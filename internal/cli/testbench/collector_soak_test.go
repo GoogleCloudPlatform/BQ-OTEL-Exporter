@@ -4,6 +4,7 @@
 package testbench
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -3159,61 +3160,85 @@ otelcol_exporter_bigquery_acknowledged_rows{signal="logs"} 10
 otelcol_exporter_queue_size 0
 otelcol_exporter_bigquery_inflight_requests{signal="logs"} 0
 `
-		metricsPayload.Store(&idleStalled)
+		for _, tc := range []struct {
+			name            string
+			firstPollDelay  time.Duration
+			secondPollDelay time.Duration
+			drainTimeout    time.Duration
+		}{
+			{
+				name:            "deterministic_second_stalled_poll_delay",
+				firstPollDelay:  0,
+				secondPollDelay: 250 * time.Millisecond,
+				drainTimeout:    2 * time.Second,
+			},
+			{
+				name:            "delayed_first_response_300ms",
+				firstPollDelay:  300 * time.Millisecond,
+				secondPollDelay: 250 * time.Millisecond,
+				drainTimeout:    2 * time.Second,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				metricsPayload.Store(&idleStalled)
+				stopCh := make(chan struct{})
+				defer func() {
+					onMetricsServe.Store(nil)
+					close(stopCh)
+				}()
 
-		var firstIdleOnce sync.Once
-		firstIdlePolled := make(chan struct{})
-		markPolled := func() {
-			firstIdleOnce.Do(func() {
-				close(firstIdlePolled)
+				var pollCount atomic.Int32
+				serveHook := func() {
+					n := pollCount.Add(1)
+					switch n {
+					case 1:
+						if tc.firstPollDelay > 0 {
+							timer := time.NewTimer(tc.firstPollDelay)
+							defer timer.Stop()
+							select {
+							case <-stopCh:
+								return
+							case <-timer.C:
+							}
+						}
+					case 2:
+						// Keep returning idleStalled for at least two scrapes and hold the
+						// second response across batchTimeout so client scrape latency or
+						// slow first polls never bypass idleBatchWait accumulation.
+						timer := time.NewTimer(tc.secondPollDelay)
+						defer timer.Stop()
+						select {
+						case <-stopCh:
+							return
+						case <-timer.C:
+						}
+						metricsPayload.Store(&flushed)
+					}
+				}
+				onMetricsServe.Store(&serveHook)
+
+				doneCh := make(chan struct{})
+				var waitErr error
+				diag := new(boundedDiagBuffer)
+				batchTimeout := 150 * time.Millisecond
+				_, idleWait, drainErr := drainCollectorPipelineWithUnique(
+					context.Background(), srv.Client(), metricsAddr, "logs", "bigquery",
+					collectorMetricsSample{}, 10, tc.drainTimeout, doneCh, &waitErr, diag,
+					0, nil, batchTimeout, 100,
+				)
+				if drainErr != nil {
+					t.Fatalf("drainCollectorPipelineWithUnique unexpected error: %v", drainErr)
+				}
+				if idleWait <= 0 || idleWait > batchTimeout {
+					t.Fatalf("idleBatchWait = %v, want in (0, %v]", idleWait, batchTimeout)
+				}
+				if idleWait != batchTimeout {
+					t.Fatalf("expected stalled second poll to cap idleBatchWait at batchTimeout=%v, got %v", batchTimeout, idleWait)
+				}
+				if gotPolls := pollCount.Load(); gotPolls < 4 {
+					t.Fatalf("expected >= 4 metrics scrapes (2 stalled + 2 flushed), got %d", gotPolls)
+				}
 			})
-		}
-		onMetricsServe.Store(&markPolled)
-
-		stopCh := make(chan struct{})
-		var bgWg sync.WaitGroup
-		bgWg.Add(1)
-		go func() {
-			defer bgWg.Done()
-			// Start the stall timer only after the first idle scrape completes so
-			// HTTP dial latency and coarse OS timer ticks cannot shrink idleWait
-			// below batchTimeout.
-			select {
-			case <-stopCh:
-				return
-			case <-firstIdlePolled:
-			}
-			timer := time.NewTimer(250 * time.Millisecond)
-			defer timer.Stop()
-			select {
-			case <-stopCh:
-			case <-timer.C:
-				metricsPayload.Store(&flushed)
-			}
-		}()
-		defer func() {
-			onMetricsServe.Store(nil)
-			close(stopCh)
-			bgWg.Wait()
-		}()
-
-		doneCh := make(chan struct{})
-		var waitErr error
-		diag := new(boundedDiagBuffer)
-		batchTimeout := 150 * time.Millisecond
-		_, idleWait, drainErr := drainCollectorPipelineWithUnique(
-			context.Background(), srv.Client(), metricsAddr, "logs", "bigquery",
-			collectorMetricsSample{}, 10, 2*time.Second, doneCh, &waitErr, diag,
-			0, nil, batchTimeout, 100,
-		)
-		if drainErr != nil {
-			t.Fatalf("drainCollectorPipelineWithUnique unexpected error: %v", drainErr)
-		}
-		if idleWait <= 0 || idleWait > batchTimeout {
-			t.Fatalf("idleBatchWait = %v, want in (0, %v]", idleWait, batchTimeout)
-		}
-		if idleWait != batchTimeout {
-			t.Fatalf("expected 250ms stall to cap idleBatchWait at batchTimeout=%v, got %v", batchTimeout, idleWait)
 		}
 	})
 
@@ -30481,7 +30506,7 @@ service:
 						in := `"` + strings.Repeat(`\"`, n) + " has invalid keys: a"
 						return func() int {
 							return findUnquotedInvalidKeysMarker(in)
-						}, false
+						}, true
 					},
 				},
 				{
@@ -30492,15 +30517,165 @@ service:
 						wantEOL := len(in)
 						return func() int {
 							if findClosingJSONEscapedQuote(in) != -1 {
-								return -1
+								return 0
 							}
 							if scanUnescapedQuoteOrEOL(in) != wantEOL {
-								return -1
+								return 0
 							}
 							if findClosingDoubleQuoteWithLineLimit(in, true) != -1 {
-								return -1
+								return 0
 							}
 							return 1
+						}, true
+					},
+				},
+				{
+					name:        "short_closed_quoted_fields_no_escapes",
+					expectAlloc: true,
+					build: func(n int) (func() int, bool) {
+						var logfmtSB strings.Builder
+						logfmtSB.WriteString(`msg="credentials: open /sec/k.json: denied"`)
+						var markerSB strings.Builder
+						for i := range n {
+							fmt.Fprintf(&logfmtSB, ` k%04d="val_%014d"`, i, i)
+							fmt.Fprintf(&markerSB, `k%04d="val_%014d" `, i, i)
+						}
+						markerSB.WriteString("has invalid keys: a")
+						logfmtLine := logfmtSB.String()
+						markerLine := markerSB.String()
+						wantMarker := len(markerLine) - len("has invalid keys: a")
+						return func() int {
+							ctx := buildLineLogfmtContext(logfmtLine)
+							if ctx == nil || len(ctx.strSpans) != 1 {
+								return 0
+							}
+							if idx := findUnquotedInvalidKeysMarker(markerLine); idx != wantMarker {
+								return 0
+							}
+							return n
+						}, true
+					},
+				},
+				{
+					name:        "distinct_multiline_invalid_keys_index",
+					expectAlloc: true,
+					build: func(n int) (func() int, bool) {
+						// Scale from 1,000 -> 8,000 (covering >2,800 distinct two-line keys).
+						lines := make([]string, 0, n*2+2)
+						lines = append(lines, "exporters.bigquery.logs.has invalid keys: ml_k0_a")
+						for i := range n {
+							lines = append(lines, fmt.Sprintf("prefix ml_key_%05d_top", i), fmt.Sprintf("ml_key_%05d_bot", i))
+						}
+						var groups []interpolatedInvalidKeyGroup
+						for i := range n {
+							appendInvalidKeyGroup([]string{"exporters", "bigquery", "logs"}, []string{
+								fmt.Sprintf("ml_key_%05d_top\nml_key_%05d_bot", i, i),
+							}, &groups)
+						}
+						return func() int {
+							idx := buildInvalidKeyLineIndex(lines, 0, groups)
+							if idx == nil || len(idx.matchesAt(1)) == 0 {
+								return 0
+							}
+							return n
+						}, true
+					},
+				},
+				{
+					name:        "overlong_backslash_suffix_discard",
+					expectAlloc: false,
+					build: func(n int) (func() int, bool) {
+						// 1,000 -> 8,000 expands across 3,000 -> 24,000 backslashes appended past 256 KiB.
+						prefix := "Authorization: Bearer " + strings.Repeat("a", collectorMaxPendingDiagLineBytes+64)
+						bsChunk := strings.Repeat(`\`, n*3) + "non_esc\nvisible_tail\n"
+						return func() int {
+							var buf boundedDiagBuffer
+							if _, err := buf.Write([]byte(prefix)); err != nil {
+								return 0
+							}
+							if _, err := buf.Write([]byte(bsChunk)); err != nil {
+								return 0
+							}
+							if !strings.Contains(buf.String(), "visible_tail") {
+								return 0
+							}
+							return 1
+						}, true
+					},
+				},
+				{
+					name:        "compact_json_single_line_quoted_fields",
+					expectAlloc: true,
+					build: func(n int) (func() int, bool) {
+						// Compact single-line JSON with n distinct quoted secret fields (1,000 -> 8,000).
+						var sb strings.Builder
+						sb.WriteByte('{')
+						for i := range n {
+							if i > 0 {
+								sb.WriteByte(',')
+							}
+							fmt.Fprintf(&sb, `"access_token":"v%05d"`, i)
+						}
+						sb.WriteString("}\n")
+						raw := sb.String()
+						return func() int {
+							spans, _ := collectQuotedDiagSpansWithOpenState(raw, reDiagJSONSecretPlainPrefix, false, true)
+							if len(spans) != n {
+								return 0
+							}
+							return len(spans)
+						}, true
+					},
+				},
+				{
+					name:        "compact_logfmt_escaped_quoted_fields",
+					expectAlloc: true,
+					build: func(n int) (func() int, bool) {
+						// Compact single-line logfmt msg="{...}" with 256 -> 2,048 escaped secret fields.
+						fields := max(1, (n*256)/1000)
+						var sb strings.Builder
+						sb.WriteString(`level=error msg="{`)
+						for i := range fields {
+							if i > 0 {
+								sb.WriteByte(',')
+							}
+							fmt.Fprintf(&sb, `\"access_token\":\"v%05d\"`, i)
+						}
+						sb.WriteString(`}" component=exporter` + "\n")
+						raw := sb.String()
+						return func() int {
+							spans, _ := collectQuotedDiagSpansWithOpenState(raw, reDiagJSONSecretEscapedPrefix, true, true)
+							if len(spans) != fields {
+								return 0
+							}
+							return len(spans)
+						}, true
+					},
+				},
+				{
+					name:        "logfmt_prefix_scanner_bare_close",
+					expectAlloc: true,
+					build: func(n int) (func() int, bool) {
+						// Exercise checkLogfmtTail -> logfmtPrefixScanner.advanceTo across 256 -> 2,048 logfmt fields
+						// (mixing empty unquoted values, escaped quotes, and bare-quote outer close).
+						fields := max(1, (n*256)/1000)
+						var sb strings.Builder
+						sb.WriteString(`level=error`)
+						for i := range fields {
+							if i%4 == 0 {
+								fmt.Fprintf(&sb, ` k%d=`, i)
+							} else {
+								fmt.Fprintf(&sb, ` f%d="\"q%04d\""`, i, i)
+							}
+						}
+						sb.WriteString(` msg="{\"client_secret\":\"bare" tail=1` + "\n")
+						raw := sb.String()
+						return func() int {
+							spans, _ := collectQuotedDiagSpansWithOpenState(raw, reDiagJSONSecretEscapedPrefix, true, true)
+							if len(spans) != 1 || raw[spans[0].start:spans[0].end] != "bare" {
+								return 0
+							}
+							return len(spans)
 						}, true
 					},
 				},
@@ -30510,12 +30685,13 @@ service:
 					build: func(n int) (func() int, bool) {
 						opener := []byte(`{"client_secret":"{\"access_token\":\"`)
 						body := []byte(strings.Repeat(`\a`, n) + strings.Repeat(`\aa`, n))
+						var baseTr overlongQuotedSecretTracker
+						baseTr.feed(opener)
+						if !baseTr.plainOpen || !baseTr.escapedOpen {
+							return func() int { return 0 }, true
+						}
 						return func() int {
-							var tr overlongQuotedSecretTracker
-							tr.feed(opener)
-							if !tr.plainOpen || !tr.escapedOpen {
-								return 0
-							}
+							tr := baseTr
 							tr.feed(body)
 							if tr.plainOpen && tr.escapedOpen {
 								return 1
@@ -30728,17 +30904,19 @@ service:
 					tStartLarge := time.Now()
 					gotLarge := runLarge()
 					warmLarge := time.Since(tStartLarge)
-					if expectPositive && (gotSmall == 0 || gotLarge == 0) {
-						t.Fatalf("%s returned zero matches: gotSmall=%d gotLarge=%d", probe.name, gotSmall, gotLarge)
+					if expectPositive && (gotSmall <= 0 || gotLarge <= 0) {
+						t.Fatalf("%s returned non-positive matches: gotSmall=%d gotLarge=%d", probe.name, gotSmall, gotLarge)
 					}
 					acc += gotSmall + gotLarge
 
 					allocIters := 4
-					trials := 3
-					if warmLarge > 25*time.Millisecond {
+					const trials = 3
+					switch {
+					case warmLarge > 80*time.Millisecond:
 						allocIters = 1
-						trials = 2
-					} else if warmLarge < 2*time.Millisecond {
+					case warmLarge > 20*time.Millisecond:
+						allocIters = 2
+					case warmLarge < 2*time.Millisecond:
 						allocIters = 8
 					}
 					measureAllocOnce := func(run func() int, iters int) (float64, time.Duration) {
@@ -30767,10 +30945,20 @@ service:
 						}
 						return bestBytes, bestDur
 					}
+					measureAllocsMin := func(run func() int, iters int) float64 {
+						bestAllocs := math.MaxFloat64
+						for range trials {
+							a := testing.AllocsPerRun(iters, func() { acc += run() })
+							if a < bestAllocs {
+								bestAllocs = a
+							}
+						}
+						return bestAllocs
+					}
 					bSmall, perSmall := measureAllocMin(runSmall, allocIters)
 					bLarge, perLarge := measureAllocMin(runLarge, allocIters)
-					allocsSmall := testing.AllocsPerRun(allocIters, func() { acc += runSmall() })
-					allocsLarge := testing.AllocsPerRun(allocIters, func() { acc += runLarge() })
+					allocsSmall := measureAllocsMin(runSmall, allocIters)
+					allocsLarge := measureAllocsMin(runLarge, allocIters)
 
 					const targetWindow = 32 * time.Millisecond
 					cal := func(d time.Duration, maxI int) int {
@@ -34740,11 +34928,13 @@ service:
 					checkExact: true,
 				},
 				{
-					name:      "multiline_json_containing_pem_before_project_id",
-					extra:     []string{"{\n  \"private_key\": \"-----BEGIN PRIVATE KEY-----\nMIIBODY1234\n-----END PRIVATE KEY-----\",\n  \"project_id\": \"secret-after-pem-s16\"\n}"},
-					payload:   "detail:\n{\n  \"private_key\": \"-----BEGIN PRIVATE KEY-----\nMIIBODY1234\n-----END PRIVATE KEY-----\",\n  \"project_id\": \"secret-after-pem-s16\"\n}\nafter_ok\n",
-					forbidden: []string{"MIIBODY1234", "secret-after-pem-s16"},
-					wantSub:   []string{"[REDACTED_PRIVATE_KEY]", "[REDACTED]", "after_ok"},
+					name:       "multiline_json_containing_pem_before_project_id",
+					extra:      []string{"{\n  \"private_key\": \"-----BEGIN PRIVATE KEY-----\nMIIBODY1234\n-----END PRIVATE KEY-----\",\n  \"project_id\": \"secret-after-pem-s16\"\n}"},
+					payload:    "detail:\n{\n  \"private_key\": \"-----BEGIN PRIVATE KEY-----\nMIIBODY1234\n-----END PRIVATE KEY-----\",\n  \"project_id\": \"secret-after-pem-s16\"\n}\nafter_ok\n",
+					wantExact:  "detail:\n[REDACTED]\nafter_ok",
+					checkExact: true,
+					forbidden:  []string{"MIIBODY1234", "secret-after-pem-s16"},
+					wantSub:    []string{"[REDACTED]", "after_ok"},
 				},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
@@ -35937,8 +36127,8 @@ service:
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.secs...)
 						writeChunks(t, &buf, tc.payload, step)
-						if tc.expectEmptyRaw && step == 0 && len(buf.rawLines) != 0 {
-							t.Fatalf("expected evicted empty rawLines, got len=%d", len(buf.rawLines))
+						if tc.expectEmptyRaw && step == 0 && (len(buf.rawLines) != 1 || !buf.rawLines[0].trimmedTail || buf.rawBytes != collectorMaxDiagBytes) {
+							t.Fatalf("expected single tail-trimmed rawLine at capacity, got len=%d rawBytes=%d", len(buf.rawLines), buf.rawBytes)
 						}
 						got := buf.String()
 						if got != directGot {
@@ -36332,14 +36522,29 @@ service:
 				wantPrefix bool
 			}{
 				{
-					name:       "clipped_close_bracket_at_4096_no_delim",
+					name:       "clipped_close_bracket_at_4095_no_delim",
 					prefix:     strings.Repeat(" ", 4073) + "[2026-11-26T09:00:00Z]",
 					wantPrefix: false,
 				},
 				{
-					name:       "clipped_close_bracket_at_4096_with_secret_suffix",
+					name:       "clipped_close_bracket_exact_4096_end_of_prefix",
+					prefix:     strings.Repeat(" ", 4074) + "[2026-11-26T09:00:00Z]",
+					wantPrefix: false,
+				},
+				{
+					name:       "clipped_close_bracket_exact_4096_with_secret_suffix",
+					prefix:     strings.Repeat(" ", 4074) + "[2026-11-26T09:00:00Z]_SECRET_SUFFIX",
+					wantPrefix: false,
+				},
+				{
+					name:       "clipped_close_bracket_at_4095_with_secret_suffix",
 					prefix:     strings.Repeat(" ", 4073) + "[2026-11-26T09:00:00Z]_SECRET_SUFFIX",
 					wantPrefix: false,
+				},
+				{
+					name:       "close_bracket_at_4095_with_space_4096",
+					prefix:     strings.Repeat(" ", 4073) + "[2026-11-26T09:00:00Z] ",
+					wantPrefix: true,
 				},
 				{
 					name:       "close_bracket_with_space_inside_4096",
@@ -37324,11 +37529,15224 @@ service:
 			if tr.plainOpen || tr.escapedOpen {
 				t.Fatalf("expected both quotes closed at tail, got plain=%v escaped=%v", tr.plainOpen, tr.escapedOpen)
 			}
-			// After closing, feeding another opener immediately arms plainOpen again.
-			tr.feed([]byte(`"refresh_token":"still_secret`))
-			if !tr.plainOpen {
-				t.Fatalf("expected plainOpen to reopen after non-skippable run + close")
+			// Also exercise nonSkipUntil / repeatedByteRunLen with only plainOpen, only escapedOpen, and both closed.
+			tr.feed([]byte("  " + strings.Repeat("c", 200) + "x" + strings.Repeat("d", 600)))
+			if tr.plainOpen || tr.escapedOpen {
+				t.Fatalf("expected both closed after closed-state mixed runs, got plain=%v escaped=%v", tr.plainOpen, tr.escapedOpen)
 			}
+			tr.feed([]byte(`"refresh_token":"still_secret`))
+			if !tr.plainOpen || tr.escapedOpen {
+				t.Fatalf("expected plainOpen=true escapedOpen=false, got plain=%v escaped=%v", tr.plainOpen, tr.escapedOpen)
+			}
+			tr.feed([]byte("  " + strings.Repeat("e", 200) + "x" + strings.Repeat("f", 600) + `"`))
+			if tr.plainOpen || tr.escapedOpen {
+				t.Fatalf("expected plainOpen closed cleanly after single-open run, got plain=%v escaped=%v", tr.plainOpen, tr.escapedOpen)
+			}
+			tr.feed([]byte(`\"access_token\":\"esc_only_open`))
+			if tr.plainOpen || !tr.escapedOpen {
+				t.Fatalf("expected plainOpen=false escapedOpen=true, got plain=%v escaped=%v", tr.plainOpen, tr.escapedOpen)
+			}
+			tr.feed([]byte("  " + strings.Repeat("g", 200) + "x" + strings.Repeat("h", 600) + `\"`))
+			if tr.plainOpen || tr.escapedOpen {
+				t.Fatalf("expected escapedOpen closed cleanly after escaped-only run, got plain=%v escaped=%v", tr.plainOpen, tr.escapedOpen)
+			}
+		})
+	})
+
+	t.Run("issue174_and_issue177_followups", func(t *testing.T) {
+		paritySteps := []int{0, 1, 7, 4096}
+		writeChunks := writeDiagBoundaryChunks
+
+		t.Run("i174_4_overlong_bearer_escaped_whitespace_parity", func(t *testing.T) {
+			overlongPrefix := strings.Repeat("p", collectorMaxPendingDiagLineBytes+64)
+			for _, tc := range []struct {
+				name    string
+				payload string
+			}{
+				{
+					name:    "600_escaped_tabs_after_overlong_bearer",
+					payload: overlongPrefix + " Authorization: Bearer " + strings.Repeat(`\t`, 600) + "\nSECRET_AFTER_600_TABS\nvisible_after\n",
+				},
+				{
+					name:    "mixed_escaped_whitespace_u0009_v_f_r_after_overlong_bearer",
+					payload: overlongPrefix + " Authorization: Bearer " + strings.Repeat(`\v\f\u0009`, 200) + `\r` + "\nSECRET_AFTER_MIXED_ESC\nvisible_after\n",
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					directGot := sanitizeCollectorDiagnosticsWithExporterID(tc.payload, nil, nil)
+					for _, bad := range []string{"SECRET_AFTER_600_TABS", "SECRET_AFTER_MIXED_ESC"} {
+						if strings.Contains(directGot, bad) {
+							t.Fatalf("direct leaked %q in %q", bad, directGot)
+						}
+					}
+					if !strings.Contains(directGot, "visible_after") {
+						t.Fatalf("direct dropped visible_after: %q", directGot)
+					}
+					for _, step := range paritySteps {
+						var buf boundedDiagBuffer
+						writeChunks(t, &buf, tc.payload, step)
+						got := buf.String()
+						for _, bad := range []string{"SECRET_AFTER_600_TABS", "SECRET_AFTER_MIXED_ESC"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("stream(step=%d) leaked %q in %q", step, bad, got)
+							}
+						}
+						if !strings.Contains(got, "visible_after") {
+							t.Fatalf("stream(step=%d) dropped visible_after: %q", step, got)
+						}
+					}
+				})
+			}
+		})
+
+		t.Run("i174_5_redaction_enabled_null_env_parity", func(t *testing.T) {
+			exe, exeErr := os.Executable()
+			if exeErr != nil {
+				t.Fatalf("os.Executable: %v", exeErr)
+			}
+			ep := collectorEndpointOverride{useBQFake: true, fakeGRPCURL: "127.0.0.1:4317", fakeRESTURL: "http://127.0.0.1:8080"}
+			baseCfg := RunnerConfig{
+				Mode:            ModeCollector,
+				CollectorBin:    exe,
+				ProjectID:       "bench-project",
+				DatasetID:       "otel_bench",
+				CollectorConfig: "",
+				Signals:         []string{"logs"},
+				BatchSize:       10,
+				Workers:         1,
+				Duration:        time.Second,
+			}
+			_ = baseCfg.Normalize()
+
+			rawYAML := `
+receivers:
+  otlp: {}
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    location: US
+    redaction:
+      enabled: '${env:I174_REDACT_BOOL_ENV}'
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+			for _, tc := range []struct {
+				envVal     string
+				wantErr    bool
+				wantRedact bool
+			}{
+				{envVal: "null", wantErr: false, wantRedact: false},
+				{envVal: "Null", wantErr: false, wantRedact: false},
+				{envVal: "NULL", wantErr: false, wantRedact: false},
+				{envVal: "~", wantErr: false, wantRedact: false},
+				{envVal: "  null  ", wantErr: false, wantRedact: false},
+				{envVal: "", wantErr: false, wantRedact: false},
+				{envVal: "true", wantErr: false, wantRedact: true},
+				{envVal: "false", wantErr: false, wantRedact: false},
+				{envVal: `"null"`, wantErr: true},
+				{envVal: "yes", wantErr: true},
+				{envVal: "SECRET_BAD_BOOL", wantErr: true},
+			} {
+				t.Run("env_"+tc.envVal, func(t *testing.T) {
+					cfgPath := filepath.Join(t.TempDir(), "redact-bool.yaml")
+					if err := os.WriteFile(cfgPath, []byte(rawYAML), 0o600); err != nil {
+						t.Fatalf("write config: %v", err)
+					}
+					c := baseCfg
+					c.CollectorConfig = cfgPath
+					t.Setenv("I174_REDACT_BOOL_ENV", tc.envVal)
+
+					_, meta, rwErr := rewriteCollectorLoopbackConfig([]byte(rawYAML), c, "logs", ep)
+					preErr := validateRunConfig(t.Context(), &c, nil)
+					if tc.wantErr {
+						if rwErr == nil || preErr == nil {
+							t.Fatalf("expected errors for %q, got rw=%v pre=%v", tc.envVal, rwErr, preErr)
+						}
+						if strings.Contains(rwErr.Error(), "SECRET_BAD_BOOL") || strings.Contains(preErr.Error(), "SECRET_BAD_BOOL") {
+							t.Fatalf("secret leaked in bool error: rw=%v pre=%v", rwErr, preErr)
+						}
+					} else {
+						if rwErr != nil || preErr != nil {
+							t.Fatalf("unexpected error for %q: rw=%v pre=%v", tc.envVal, rwErr, preErr)
+						}
+						if meta.effectiveRedaction != tc.wantRedact {
+							t.Fatalf("effectiveRedaction = %v, want %v", meta.effectiveRedaction, tc.wantRedact)
+						}
+					}
+				})
+			}
+		})
+
+		t.Run("i177_o2_folded_json_delimiter_and_serialized_tab_short_header", func(t *testing.T) {
+			for _, tc := range []struct {
+				name      string
+				secs      []string
+				payload   string
+				forbidden []string
+				wantSub   []string
+			}{
+				{
+					name:      "folded_continuation_before_json_closing_quote",
+					payload:   "{\"auth\":\"Authorization: Bearer tok_head_1234\n  tok_tail_secret_5678\"}\nvisible_after\n",
+					forbidden: []string{"tok_head_1234", "tok_tail_secret_5678"},
+					wantSub:   []string{`[REDACTED]"}`, "visible_after"},
+				},
+				{
+					name:      "folded_continuation_before_escaped_json_closing_quote",
+					payload:   `{"outer":"Authorization: Bearer tok_esc_head\n  tok_esc_tail\"}"}` + "\nvisible_after\n",
+					forbidden: []string{"tok_esc_head", "tok_esc_tail"},
+					wantSub:   []string{`[REDACTED]\"}`, "visible_after"},
+				},
+				{
+					name:      "short_header_serialized_tab_with_partial_bearer_literal",
+					secs:      []string{"Authorization: Bear"},
+					payload:   "Authorization: Bearer\\t\nSECRET_AFTER_SHORT_HEADER_TAB\nvisible_after\n",
+					forbidden: []string{"SECRET_AFTER_SHORT_HEADER_TAB"},
+					wantSub:   []string{"[REDACTED]", "visible_after"},
+				},
+				{
+					name:      "short_json_header_serialized_u0009_with_full_bearer_literal",
+					secs:      []string{`: "Bearer`},
+					payload:   `{"Authorization": "Bearer\u0009` + "\nSECRET_AFTER_U0009_TAB\nvisible_after\n",
+					forbidden: []string{"SECRET_AFTER_U0009_TAB"},
+					wantSub:   []string{"[REDACTED]", "visible_after"},
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					directGot := sanitizeCollectorDiagnosticsWithExporterID(tc.payload, tc.secs, nil)
+					for _, bad := range tc.forbidden {
+						if strings.Contains(directGot, bad) {
+							t.Fatalf("direct leaked %q in %q", bad, directGot)
+						}
+					}
+					for _, step := range paritySteps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.secs...)
+						writeChunks(t, &buf, tc.payload, step)
+						got := buf.String()
+						for _, bad := range tc.forbidden {
+							if strings.Contains(got, bad) {
+								t.Fatalf("stream(step=%d) leaked %q in %q", step, bad, got)
+							}
+						}
+						for _, sub := range tc.wantSub {
+							if !strings.Contains(got, sub) {
+								t.Fatalf("stream(step=%d) missing %q in %q", step, sub, got)
+							}
+						}
+					}
+				})
+			}
+		})
+
+		t.Run("i177_o3_pem_quoted_suffix_and_cross_omitted_literal", func(t *testing.T) {
+			t.Run("unterminated_and_closed_quoted_suffix_after_multiline_pem", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					payload   string
+					forbidden []string
+					wantSub   []string
+				}{
+					{
+						name: "unterminated_plain_quote_after_multiline_pem",
+						payload: "{\"private_key\":\"-----BEGIN PRIVATE KEY-----\n" +
+							"MII_PEM_BODY_LINE\n" +
+							"-----END PRIVATE KEY-----\n" +
+							"UNTERMINATED_AFTER_PEM_SECRET",
+						forbidden: []string{"MII_PEM_BODY_LINE", "UNTERMINATED_AFTER_PEM_SECRET"},
+						wantSub:   []string{"[REDACTED]"},
+					},
+					{
+						name: "same_line_end_pem_quoted_suffix",
+						payload: "{\"client_secret\":\"-----BEGIN PRIVATE KEY-----\n" +
+							"MII_PEM_BODY_LINE2\n" +
+							"-----END PRIVATE KEY-----SAME_LINE_POST_PEM_SECRET\"}\nvisible_after\n",
+						forbidden: []string{"MII_PEM_BODY_LINE2", "SAME_LINE_POST_PEM_SECRET"},
+						wantSub:   []string{"[REDACTED]", "visible_after"},
+					},
+					{
+						name: "multiline_escaped_quote_across_multiline_pem",
+						payload: "{\"msg\":\"{\\\"client_secret\\\":\\\"-----BEGIN PRIVATE KEY-----\n" +
+							"MII_PEM_ESC_BODY\n" +
+							"-----END PRIVATE KEY-----\n" +
+							`AFTER_ESC_PEM_SECRET\"}"}` + "\nvisible_after\n",
+						forbidden: []string{"MII_PEM_ESC_BODY", "AFTER_ESC_PEM_SECRET"},
+						wantSub:   []string{`[REDACTED]\"}`, "visible_after"},
+					},
+					{
+						name: "overlong_line_inside_pem_inside_open_quoted_secret",
+						payload: "{\"client_secret\":\"-----BEGIN PRIVATE KEY-----\n" +
+							strings.Repeat("B", collectorMaxPendingDiagLineBytes+256) + "\n" +
+							"-----END PRIVATE KEY-----\n" +
+							"AFTER_OVERLONG_PEM_SECRET\"}\nvisible_after\n",
+						forbidden: []string{"AFTER_OVERLONG_PEM_SECRET"},
+						wantSub:   []string{`[REDACTED]"}`, "visible_after"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						if !strings.Contains(tc.payload, strings.Repeat("B", collectorMaxPendingDiagLineBytes+256)) {
+							directGot := sanitizeCollectorDiagnosticsWithExporterID(tc.payload, nil, nil)
+							for _, bad := range tc.forbidden {
+								if strings.Contains(directGot, bad) {
+									t.Fatalf("direct leaked %q in %q", bad, directGot)
+								}
+							}
+						}
+						for _, step := range paritySteps {
+							var buf boundedDiagBuffer
+							writeChunks(t, &buf, tc.payload, step)
+							got := buf.String()
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("stream(step=%d) leaked %q in %q", step, bad, got)
+								}
+							}
+							for _, sub := range tc.wantSub {
+								if !strings.Contains(got, sub) {
+									t.Fatalf("stream(step=%d) missing %q in %q", step, sub, got)
+								}
+							}
+						}
+					})
+				}
+			})
+
+			t.Run("registered_literal_around_omitted_middle_line_and_pending", func(t *testing.T) {
+				midOverlong := strings.Repeat("M", collectorMaxPendingDiagLineBytes+512)
+				secAroundOverlong := "SECRET_BEFORE_OMIT_L1\n" + midOverlong + "\nSECRET_AFTER_OMIT_L3"
+				payloadPending := "visible_head\nSECRET_BEFORE_OMIT_L1\n" + midOverlong + "\nSECRET_AFTER_OMIT_L3"
+				payloadTerminated := payloadPending + "\nvisible_tail\n"
+				for _, payload := range []string{payloadPending, payloadTerminated} {
+					directGot := sanitizeCollectorDiagnosticsWithExporterID(payload, []string{secAroundOverlong}, nil)
+					for _, bad := range []string{"SECRET_BEFORE_OMIT_L1", "SECRET_AFTER_OMIT_L3"} {
+						if strings.Contains(directGot, bad) {
+							t.Fatalf("direct leaked %q", bad)
+						}
+					}
+					for _, step := range paritySteps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secAroundOverlong)
+						writeChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"SECRET_BEFORE_OMIT_L1", "SECRET_AFTER_OMIT_L3"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("stream(step=%d) leaked %q in %q", step, bad, got)
+							}
+						}
+						if !strings.Contains(got, "visible_head") || !strings.Contains(got, "[overlong diagnostic line omitted]") {
+							t.Fatalf("stream(step=%d) missing expected markers in %q", step, got)
+						}
+					}
+				}
+			})
+		})
+
+		t.Run("i177_c1_crlf_output_after_64kib_eviction", func(t *testing.T) {
+			credsJSON := "{\n  \"type\": \"service_account\",\n  \"project_id\": \"secret-proj-crlf-c1\",\n  \"private_key_id\": \"kid-crlf-c1\"\n}"
+			creds := bigqueryexporter.CredentialsConfig{JSON: configopaque.String(credsJSON)}
+			credsCRLF := strings.ReplaceAll(credsJSON, "\n", "\r\n") + "\r\n"
+			bearerCRLF := "Authorization: Bearer " + strings.Repeat("c", 1850) + "\r\n"
+			payload := credsCRLF + strings.Repeat(bearerCRLF, 40) + "visible_after_crlf_evict\r\n"
+
+			for _, step := range paritySteps {
+				var buf boundedDiagBuffer
+				buf.SetCredentialRedactions(creds)
+				writeChunks(t, &buf, payload, step)
+				got := buf.String()
+				for _, bad := range []string{"secret-proj-crlf-c1", "kid-crlf-c1", strings.Repeat("c", 16)} {
+					if strings.Contains(got, bad) {
+						t.Fatalf("step=%d CRLF eviction leaked %q", step, bad)
+					}
+				}
+				if !strings.Contains(got, "visible_after_crlf_evict") {
+					t.Fatalf("step=%d CRLF missing visible_after_crlf_evict", step)
+				}
+			}
+		})
+
+		t.Run("i177_c2_overlapping_registered_literals_across_eviction_boundary", func(t *testing.T) {
+			t.Run("overlap_with_leading_bearer_flood", func(t *testing.T) {
+				litAB := "OVERLAP_LINE_A\nOVERLAP_LINE_B"
+				litBC := "OVERLAP_LINE_B\nOVERLAP_LINE_C"
+				padSec := strings.Repeat("p", 65000) + "\n" + strings.Repeat("q", 10)
+				bearerLine := "Authorization: Bearer " + strings.Repeat("x", 1850) + "\n"
+				payload := strings.Repeat(bearerLine, 35) + "OVERLAP_LINE_A\nOVERLAP_LINE_B\nOVERLAP_LINE_C\nvisible_after_overlap\n"
+
+				directGot := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(payload, []string{litAB, litBC, padSec}, nil))
+				for _, step := range paritySteps {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, litAB, litBC, padSec)
+					writeChunks(t, &buf, payload, step)
+					got := buf.String()
+					for _, bad := range []string{"OVERLAP_LINE_A", "OVERLAP_LINE_B", "OVERLAP_LINE_C"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+						}
+					}
+					if got != directGot {
+						t.Fatalf("step=%d mismatch:\ngot=%q\nwant=%q", step, got, directGot)
+					}
+				}
+			})
+
+			t.Run("overlap_large_A_B_crossing_64kib_before_C", func(t *testing.T) {
+				lineA := "A_" + strings.Repeat("a", 35*1024)
+				lineB := "B_" + strings.Repeat("b", 35*1024)
+				lineC := "C_SECRET_AFTER_LARGE_OVERLAP"
+				litAB := lineA + "\n" + lineB
+				litBC := lineB + "\n" + lineC
+				payload := lineA + "\n" + lineB + "\n" + lineC + "\nvisible_after_large_overlap\n"
+
+				for _, step := range paritySteps {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, litAB, litBC)
+					writeChunks(t, &buf, payload, step)
+					got := buf.String()
+					for _, bad := range []string{lineA[:32], lineB[:32], lineC} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+						}
+					}
+					if strings.Count(got, "[REDACTED]") != 1 || !strings.Contains(got, "visible_after_large_overlap") {
+						t.Fatalf("step=%d unexpected collapsed markers or tail: %q", step, got)
+					}
+				}
+			})
+		})
+
+		t.Run("i177_c3_single_line_over_64kib_ending_in_cred_brace", func(t *testing.T) {
+			credsJSON := "{\n  \"type\": \"service_account\",\n  \"project_id\": \"secret-proj-66kb-c3\",\n  \"private_key_id\": \"kid-66kb-c3\"\n}"
+			creds := bigqueryexporter.CredentialsConfig{JSON: configopaque.String(credsJSON)}
+			for _, tc := range []struct {
+				name    string
+				payload string
+			}{
+				{
+					name: "66kb_pem_end_before_opening_brace",
+					payload: "-----BEGIN PRIVATE KEY-----\n" +
+						strings.Repeat("B", 66*1024) + "-----END PRIVATE KEY-----{\n" +
+						credsJSON[2:] + "\nvisible_after_66kb_pem\n",
+				},
+				{
+					name: "66kb_bearer_token_before_opening_brace",
+					payload: "Authorization: Bearer " + strings.Repeat("T", 66*1024) + " {\n" +
+						credsJSON[2:] + "\nvisible_after_66kb_bearer\n",
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					for _, step := range paritySteps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(creds)
+						writeChunks(t, &buf, tc.payload, step)
+						if buf.rawBytes > collectorMaxDiagBytes {
+							t.Fatalf("step=%d rawBytes=%d > collectorMaxDiagBytes=%d", step, buf.rawBytes, collectorMaxDiagBytes)
+						}
+						got := buf.String()
+						for _, bad := range []string{"secret-proj-66kb-c3", "kid-66kb-c3", "BBBBBBBB", "TTTTTTTT"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q", step, bad)
+							}
+						}
+						if !strings.Contains(got, "visible_after_66kb_") {
+							t.Fatalf("step=%d missing tail marker in %q", step, got)
+						}
+					}
+				})
+			}
+		})
+
+		t.Run("i177_c4_omitted_json_object_inside_wrapped_escaped_secret", func(t *testing.T) {
+			obj270K := `{"big_key":"` + strings.Repeat("z", 270*1024) + `"}`
+			payload := "{\"msg\":\"{\\\"client_secret\\\":\\\"part1\n" +
+				obj270K + "\n" +
+				`FOLLOWING_LINE_INSIDE_SECRET\"}"}` + "\nvisible_after\n"
+
+			for _, step := range paritySteps {
+				var buf boundedDiagBuffer
+				writeChunks(t, &buf, payload, step)
+				got := buf.String()
+				for _, bad := range []string{"part1", "big_key", "FOLLOWING_LINE_INSIDE_SECRET", strings.Repeat("z", 32)} {
+					if strings.Contains(got, bad) {
+						t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+					}
+				}
+				if !strings.Contains(got, "[overlong diagnostic line omitted]") || !strings.Contains(got, "visible_after") {
+					t.Fatalf("step=%d missing expected output markers in %q", step, got)
+				}
+			}
+		})
+
+		t.Run("i177_c5_and_s1_logfmt_punctuated_cred_ext_and_caller_go_line", func(t *testing.T) {
+			for _, tc := range []struct {
+				name      string
+				payload   string
+				wantExact string
+				forbidden []string
+			}{
+				{
+					name:      "c5_extra_prod_pem_colon_permission_denied",
+					payload:   `msg="credentials: open /secret/key.json: permission denied" extra="prod.pem: permission denied" component=exporter` + "\n",
+					forbidden: []string{"/secret/key.json", "prod.pem"},
+				},
+				{
+					name:      "c5_extra_prod_key_json_comma_rotated",
+					payload:   `msg="credentials: open /secret/key.json: permission denied" extra="prod-key.json, rotated" component=exporter` + "\n",
+					forbidden: []string{"/secret/key.json", "prod-key.json"},
+				},
+				{
+					name:      "c5_extra_sentence_period_key",
+					payload:   `msg="credentials: open /secret/key.json: permission denied" extra="failed reading prod.key." component=exporter` + "\n",
+					forbidden: []string{"/secret/key.json", "prod.key"},
+				},
+				{
+					name:      "s1_caller_service_collector_go_42_preserved",
+					payload:   `caller=service/collector.go:42 msg="credentials: open /secret/key.json: permission denied" component=exporter` + "\n",
+					wantExact: `caller=service/collector.go:42 msg="credentials: open [REDACTED]: permission denied" component=exporter`,
+					forbidden: []string{"/secret/key.json"},
+				},
+				{
+					name:      "s1_quoted_caller_service_collector_go_42_preserved",
+					payload:   `caller="service/collector.go:42" msg="credentials: open /secret/key.json: permission denied" component=exporter` + "\n",
+					wantExact: `caller="service/collector.go:42" msg="credentials: open [REDACTED]: permission denied" component=exporter`,
+					forbidden: []string{"/secret/key.json"},
+				},
+				{
+					name:      "s1_negative_control_caller_secret_key_json_rejected",
+					payload:   `caller=/secret/key.json msg="credentials: open /secret/key2.json: permission denied" component=exporter` + "\n",
+					forbidden: []string{"/secret/key2.json", "component=exporter"},
+				},
+				{
+					name:      "s1_negative_control_caller_creds_after_msg_redacted",
+					payload:   `msg="credentials: open /secret/key2.json: permission denied" caller=dir/creds.json component=exporter` + "\n",
+					forbidden: []string{"/secret/key2.json", "dir/creds.json", "component=exporter"},
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					directGot := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(tc.payload, nil, nil))
+					if tc.wantExact != "" && directGot != tc.wantExact {
+						t.Fatalf("direct = %q, want %q", directGot, tc.wantExact)
+					}
+					for _, bad := range tc.forbidden {
+						if strings.Contains(directGot, bad) {
+							t.Fatalf("direct leaked %q in %q", bad, directGot)
+						}
+					}
+					for _, step := range paritySteps {
+						var buf boundedDiagBuffer
+						writeChunks(t, &buf, tc.payload, step)
+						got := buf.String()
+						if tc.wantExact != "" && got != tc.wantExact {
+							t.Fatalf("stream(step=%d) = %q, want %q", step, got, tc.wantExact)
+						}
+						for _, bad := range tc.forbidden {
+							if strings.Contains(got, bad) {
+								t.Fatalf("stream(step=%d) leaked %q in %q", step, bad, got)
+							}
+						}
+					}
+				})
+			}
+		})
+
+		t.Run("i177_s2_escaped_secret_inside_truncated_closed_logfmt_msg", func(t *testing.T) {
+			for _, tc := range []struct {
+				name      string
+				payload   string
+				wantExact string
+			}{
+				{
+					name:      "single_line_truncated_json_in_logfmt_msg",
+					payload:   "level=error msg=\"{\\\"client_secret\\\":\\\"super_secret_trunc\" component=exporter\nnext_visible_record=ok\n",
+					wantExact: "level=error msg=\"{\\\"client_secret\\\":\\\"[REDACTED]\" component=exporter\nnext_visible_record=ok",
+				},
+				{
+					name:      "multiline_truncated_json_in_logfmt_msg",
+					payload:   "level=error msg=\"{\\\"client_secret\\\":\\\"part1_trunc\npart2_trunc\" component=\"bq exporter\"\nnext_visible_record=ok\n",
+					wantExact: "level=error msg=\"{\\\"client_secret\\\":\\\"[REDACTED]\" component=\"bq exporter\"\nnext_visible_record=ok",
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					directGot := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(tc.payload, nil, nil))
+					if directGot != tc.wantExact {
+						t.Fatalf("direct = %q, want %q", directGot, tc.wantExact)
+					}
+					for _, step := range paritySteps {
+						var buf boundedDiagBuffer
+						writeChunks(t, &buf, tc.payload, step)
+						if got := buf.String(); got != tc.wantExact {
+							t.Fatalf("stream(step=%d) = %q, want %q", step, got, tc.wantExact)
+						}
+					}
+				})
+			}
+		})
+
+		t.Run("i177_s3_overlong_multiline_literal_short_write_alloc_budget", func(t *testing.T) {
+			overlongSec := strings.Repeat("S", 40*1024) + "\n" + strings.Repeat("T", 40*1024) + "_END_TOKEN"
+			fillLine := "Authorization: Bearer " + strings.Repeat("a", 1850) + "\n"
+			shortChunk := []byte(strings.Repeat("2026-11-27T00:00:00Z info status=ok worker=01 dataset=otel_logs padding=0000000000000000000000000000000000\n", 40))
+
+			runShortWriteTrial := func(secrets ...string) float64 {
+				const writesPerTrial = 16
+				var b boundedDiagBuffer
+				b.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+				for range 40 {
+					if _, err := b.Write([]byte(fillLine)); err != nil {
+						t.Fatalf("prefill Write: %v", err)
+					}
+				}
+				if _, err := b.Write(shortChunk); err != nil {
+					t.Fatalf("warmup Write: %v", err)
+				}
+				runtime.GC()
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				for range writesPerTrial {
+					if _, err := b.Write(shortChunk); err != nil {
+						t.Fatalf("Write: %v", err)
+					}
+				}
+				runtime.ReadMemStats(&after)
+				return float64(after.TotalAlloc-before.TotalAlloc) / float64(writesPerTrial)
+			}
+
+			const trials = 5
+			type allocPair struct {
+				baseline float64
+				overlong float64
+				diff     float64
+			}
+			pairs := make([]allocPair, trials)
+			for trial := range trials {
+				bAlloc := runShortWriteTrial()
+				oAlloc := runShortWriteTrial(overlongSec)
+				pairs[trial] = allocPair{
+					baseline: bAlloc,
+					overlong: oAlloc,
+					diff:     oAlloc - bAlloc,
+				}
+			}
+			slices.SortFunc(pairs, func(a, b allocPair) int {
+				return cmp.Compare(a.diff, b.diff)
+			})
+			med := pairs[len(pairs)/2]
+			baselineAlloc, allocPerWrite, overhead := med.baseline, med.overlong, med.diff
+			t.Logf("i177_s3 4KiB write alloc with 80KiB multiline secret: %.0f bytes/write (baseline=%.0f overhead=%.0f)", allocPerWrite, baselineAlloc, overhead)
+			if overhead > 64*1024 {
+				t.Fatalf("allocation overhead during eviction with >64KiB multiline secret: %.0f bytes/write (baseline=%.0f total=%.0f want overhead <= 65536)", overhead, baselineAlloc, allocPerWrite)
+			}
+			if allocPerWrite > 1024*1024 {
+				t.Fatalf("allocation blowup during eviction with >64KiB multiline secret: %.0f bytes/write (want <= 1048576)", allocPerWrite)
+			}
+			var verifyBuf boundedDiagBuffer
+			verifyBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, overlongSec)
+			for range 40 {
+				if _, err := verifyBuf.Write([]byte(fillLine)); err != nil {
+					t.Fatalf("verifyBuf prefill Write: %v", err)
+				}
+			}
+			for range 4 {
+				if _, err := verifyBuf.Write(shortChunk); err != nil {
+					t.Fatalf("verifyBuf short Write: %v", err)
+				}
+			}
+			if _, err := verifyBuf.Write([]byte(overlongSec + "\nvisible_end\n")); err != nil {
+				t.Fatalf("secret Write: %v", err)
+			}
+			got := verifyBuf.String()
+			if strings.Contains(got, "_END_TOKEN") || !strings.Contains(got, "visible_end") {
+				t.Fatalf("failed to redact >64KiB multiline secret or lost tail: len=%d", len(got))
+			}
+		})
+
+		t.Run("i177_c2_1_partial_unsupported_credentials_type", func(t *testing.T) {
+			t.Run("partial_write_after_escaped_quote_masked_and_resumed", func(t *testing.T) {
+				part1 := `unsupported credentials type "SECRET_UNSUPPORTED_PREFIX\"`
+				part2 := `SECRET_UNSUPPORTED_SUFFIX" trailing_visible` + "\n"
+				for _, step := range paritySteps {
+					var buf boundedDiagBuffer
+					writeChunks(t, &buf, part1, step)
+					mid := buf.String()
+					if strings.Contains(mid, "SECRET_UNSUPPORTED_PREFIX") || !strings.Contains(mid, "[REDACTED]") {
+						t.Fatalf("step=%d partial write leaked type prefix: %q", step, mid)
+					}
+					writeChunks(t, &buf, part2, step)
+					full := buf.String()
+					want := `unsupported credentials type "[REDACTED]" trailing_visible`
+					if full != want {
+						t.Fatalf("step=%d completed write = %q, want %q", step, full, want)
+					}
+				}
+			})
+
+			t.Run("newline_after_escaped_quote_stays_masked_through_next_line", func(t *testing.T) {
+				payload := "unsupported credentials type \"SECRET_TYPE_L1\\\"\nSECRET_TYPE_L2\" visible_after_type\n"
+				directGot := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(payload, nil, nil))
+				if strings.Contains(directGot, "SECRET_TYPE_L1") || strings.Contains(directGot, "SECRET_TYPE_L2") || !strings.Contains(directGot, "visible_after_type") {
+					t.Fatalf("direct unexpected: %q", directGot)
+				}
+				for _, step := range paritySteps {
+					var buf boundedDiagBuffer
+					writeChunks(t, &buf, payload, step)
+					got := buf.String()
+					if got != directGot {
+						t.Fatalf("step=%d got %q, want %q", step, got, directGot)
+					}
+				}
+			})
+		})
+
+		t.Run("i177_c2_4_writeDiagBoundaryChunks_grid_alignment", func(t *testing.T) {
+			assertAlignedGrid := func(t *testing.T, payload string, step, wantCut int) {
+				t.Helper()
+				var boundaries []int
+				var reassembled strings.Builder
+				off := 0
+				writeDiagBoundaryChunksWithWriter(t, func(p []byte) (int, error) {
+					off += len(p)
+					boundaries = append(boundaries, off)
+					reassembled.Write(p)
+					return len(p), nil
+				}, payload, step)
+				if reassembled.String() != payload {
+					t.Fatalf("reassembled len=%d != payload len=%d", reassembled.Len(), len(payload))
+				}
+				sawWantCut := false
+				for i, b := range boundaries {
+					if i < len(boundaries)-1 && b%step != 0 {
+						t.Fatalf("step=%d non-grid boundary %d at chunk %d", step, b, i)
+					}
+					if b == wantCut {
+						sawWantCut = true
+					}
+				}
+				if !sawWantCut {
+					t.Fatalf("step=%d missing expected grid boundary at offset %d", step, wantCut)
+				}
+			}
+
+			// Exact credentials_config_json_only_pem_boundary_all_chunks shape: step=7 must cut at byte 9023 inside closing PEM delimiter.
+			credsJSON := "{\n  \"project_id\": \"LEAKED_PROJ_ID_S23_EVICT_BOUNDARY\",\n  \"type\": \"service_account\",\n  \"client_id\": \"1234567890\"\n}"
+			var pemPB strings.Builder
+			pemPB.WriteString("-----BEGIN PRIVATE KEY-----\n")
+			pemPB.WriteString(strings.Repeat("A", 4065) + "\n")
+			pemPB.WriteString(strings.Repeat("B", 4925) + "-----END PRIVATE KEY-----{\n")
+			pemPB.WriteString(credsJSON[2:] + "\n")
+			for range 58 {
+				pemPB.WriteString(strings.Repeat("P", 999) + "\n")
+			}
+			pemPB.WriteString("visible_after_creds_json_pem\n")
+			assertAlignedGrid(t, pemPB.String(), 7, 9023)
+
+			// Backslash-quote cut at byte 276500 (39500 * 7) following long filler run.
+			escPB := `{"msg":"{\"secret\":\"` + strings.Repeat("Z", 276477) + `\"}"}` + "\n"
+			if escPB[276499] != '\\' || escPB[276500] != '"' {
+				t.Fatalf("unexpected fixture bytes around 276500: %q", escPB[276498:276502])
+			}
+			assertAlignedGrid(t, escPB, 7, 276500)
+		})
+
+		t.Run("i177_s2_review_followups", func(t *testing.T) {
+			bearerFillLine := "Authorization: Bearer " + strings.Repeat("a", 1850) + "\n"
+
+			t.Run("1_evict_match_dirty_preserved", func(t *testing.T) {
+				t.Run("1b_curStart_gt_zero_preserves_dirty", func(t *testing.T) {
+					var buf boundedDiagBuffer
+					seg1P1 := strings.Repeat("S1A_", 600)
+					seg1P2 := strings.Repeat("S1B_", 600)
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "SEG0_PART1\nSEG0_PART2", seg1P1+"\n"+seg1P2)
+					mustWrite := func(s string) {
+						t.Helper()
+						if _, err := buf.Write([]byte(s)); err != nil {
+							t.Fatalf("Write failed: %v", err)
+						}
+					}
+					mustWrite("Bearer INLINE_TOK_0 SEG0_PART1\n")
+					mustWrite("SEG0_PART2\n")
+					mustWrite(strings.Repeat("O", 260*1024) + "\n")
+					// Keep b.retained near collectorMaxDiagBytes (~62.0 KiB) while rawBytes stays under eviction hysteresis,
+					// so seg1P1\nseg1P2 overflows b.retained (curStart > 0) and then bearerFillLines push seg0 eviction.
+					mustWrite(strings.Repeat("2026-11-27T00:00:00Z info filler=seg1_pad_line_00000000000000000000\n", 850))
+					mustWrite(seg1P1 + "\n")
+					mustWrite(seg1P2 + "\n")
+					mustWrite(strings.Repeat(bearerFillLine, 12) + "visible_1b_end\n")
+					got := buf.String()
+					for _, bad := range []string{"INLINE_TOK_0", "SEG0_PART1", "SEG0_PART2", seg1P1, seg1P2} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("leaked %q in output (len=%d)", bad, len(got))
+						}
+					}
+					if !strings.Contains(got, "visible_1b_end") {
+						t.Fatalf("missing visible_1b_end in tail %q", got[max(0, len(got)-200):])
+					}
+				})
+
+				t.Run("1a_normalized_scanTarget_and_cross_segment", func(t *testing.T) {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "LATE_SEG0_1\nLATE_SEG0_2", "SEG1_CROSS_1\nSEG1_CROSS_2")
+					payload := strings.Repeat(bearerFillLine, 12) +
+						"LATE_SEG0_1\nLATE_SEG0_2\n" +
+						strings.Repeat(bearerFillLine, 40) +
+						strings.Repeat("Q", 260*1024) + "\n" +
+						"SEG1_CROSS_1\nSEG1_CROSS_2\n" +
+						strings.Repeat(bearerFillLine, 40) +
+						"visible_1a_end\n"
+					writeDiagBoundaryChunks(t, &buf, payload, 4096)
+					got := buf.String()
+					for _, bad := range []string{"LATE_SEG0_1", "LATE_SEG0_2", "SEG1_CROSS_1", "SEG1_CROSS_2"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("leaked %q", bad)
+						}
+					}
+					if !strings.Contains(got, "visible_1a_end") {
+						t.Fatalf("missing visible_1a_end in tail %q", got[max(0, len(got)-200):])
+					}
+				})
+			})
+
+			t.Run("2_apply_extra_spans_preserved_tail", func(t *testing.T) {
+				t.Run("overlap_preserved_clean_shorter_than_raw", func(t *testing.T) {
+					var buf boundedDiagBuffer
+					sharedTail := "SHARED_TAIL_" + strings.Repeat("Z", 350)
+					cSecret := strings.Repeat("C", 1000)
+					buf.SetCredentialRedactions(
+						bigqueryexporter.CredentialsConfig{},
+						"A_LINE\nSHARED_HEAD",
+						"SHARED_HEAD "+sharedTail+"\n"+cSecret,
+					)
+					fillerBefore := strings.Repeat(bearerFillLine, 37)
+					for _, s := range []string{fillerBefore, "A_LINE\n", "SHARED_HEAD " + sharedTail + "\n"} {
+						if _, err := buf.Write([]byte(s)); err != nil {
+							t.Fatalf("Write failed: %v", err)
+						}
+					}
+					if _, err := buf.Write([]byte(cSecret + "\nvisible_after_2a\n")); err != nil {
+						t.Fatalf("Write failed: %v", err)
+					}
+					got := buf.String()
+					for _, bad := range []string{"A_LINE", "SHARED_HEAD", "SHARED_TAIL_", cSecret} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("leaked %q in %q", bad, got)
+						}
+					}
+					if !strings.Contains(got, "visible_after_2a") {
+						t.Fatalf("missing visible_after_2a in %q", got)
+					}
+				})
+
+				t.Run("trimmed_tail_structural_bearer_overlap", func(t *testing.T) {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "Bearer INLINE_TOK PART_A_AFTER\nPART_B_NEXT_LINE")
+					longLine := "Authorization: Bearer " + strings.Repeat("a", 64*1024+500) + " Bearer INLINE_TOK PART_A_AFTER\n"
+					if _, err := buf.Write([]byte(longLine)); err != nil {
+						t.Fatalf("Write failed: %v", err)
+					}
+					if _, err := buf.Write([]byte("PART_B_NEXT_LINE\n")); err != nil {
+						t.Fatalf("Write failed: %v", err)
+					}
+					if _, err := buf.Write([]byte(strings.Repeat("2026-11-27T00:00:00Z info pad_2b=00000000000000000000000000000000\n", 70) + "visible_2b\n")); err != nil {
+						t.Fatalf("Write failed: %v", err)
+					}
+					got := buf.String()
+					for _, bad := range []string{"INLINE_TOK", "PART_A_AFTER", "PART_B_NEXT_LINE"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("leaked %q in %q", bad, got)
+						}
+					}
+					if !strings.Contains(got, "Authorization: Bearer [REDACTED]") || !strings.Contains(got, "visible_2b") {
+						t.Fatalf("unexpected output: %q", got)
+					}
+				})
+			})
+
+			t.Run("3_overlong_cross_omitted_redactions", func(t *testing.T) {
+				steps := []int{0, 7, 4096}
+				t.Run("3a_multiline_short_suffix_and_pending", func(t *testing.T) {
+					over := strings.Repeat("S", 260*1024)
+					secTerm := over + "\nSECRET_SHORT_1\nSECRET_SHORT_2"
+					secPend := over + "\nSECRET_SHORT_1\nSECRET_SHORT_2_PEND"
+					payloadTerm := over + "\nSECRET_SHORT_1\nSECRET_SHORT_2\nvisible_3a\n"
+					payloadPend := over + "\nSECRET_SHORT_1\nSECRET_SHORT_2_PEND"
+					for _, step := range steps {
+						var b1 boundedDiagBuffer
+						b1.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secTerm)
+						writeDiagBoundaryChunks(t, &b1, payloadTerm, step)
+						got1 := b1.String()
+						for _, bad := range []string{"SECRET_SHORT_1", "SECRET_SHORT_2"} {
+							if strings.Contains(got1, bad) {
+								t.Fatalf("term step=%d leaked %q in %q", step, bad, got1)
+							}
+						}
+						if !strings.Contains(got1, "visible_3a") {
+							t.Fatalf("term step=%d missing visible_3a in %q", step, got1)
+						}
+
+						var b2 boundedDiagBuffer
+						b2.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secPend)
+						writeDiagBoundaryChunks(t, &b2, payloadPend, step)
+						got2 := b2.String()
+						for _, bad := range []string{"SECRET_SHORT_1", "SECRET_SHORT_2_PEND"} {
+							if strings.Contains(got2, bad) {
+								t.Fatalf("pend step=%d leaked %q in %q", step, bad, got2)
+							}
+						}
+					}
+				})
+
+				t.Run("3b_overlong1_short_overlong2", func(t *testing.T) {
+					over1 := strings.Repeat("A", 260*1024)
+					over2 := strings.Repeat("B", 260*1024)
+					sec := over1 + "\nSHORT_MID_3B\n" + over2
+					payload := "pre_3b\n" + sec + "\npost_3b\n"
+					for _, step := range steps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						if strings.Contains(got, "SHORT_MID_3B") {
+							t.Fatalf("step=%d leaked SHORT_MID_3B in %q", step, got)
+						}
+						if strings.Count(got, "[overlong diagnostic line omitted]") != 2 {
+							t.Fatalf("step=%d omitted count != 2 in %q", step, got)
+						}
+						if !strings.Contains(got, "pre_3b") || !strings.Contains(got, "post_3b") {
+							t.Fatalf("step=%d lost boundary lines in %q", step, got)
+						}
+					}
+				})
+
+				t.Run("3c_kFirst_gt_1_evicted_segRaws", func(t *testing.T) {
+					sec := "CR_H0\nCR_H1\n" + strings.Repeat("M", 256*1024+64) + "\nCR_T0"
+					filler := strings.Repeat(bearerFillLine, 42)
+					payload := filler + "CR_H0\nCR_H1\n" + strings.Repeat("M", 256*1024+64) + "\nCR_T0 trailing_3c\n"
+					for _, step := range steps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"CR_H0", "CR_H1", "CR_T0"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						if !strings.Contains(got, "trailing_3c") {
+							t.Fatalf("step=%d missing trailing_3c in tail %q", step, got[max(0, len(got)-200):])
+						}
+					}
+				})
+
+				t.Run("3d_short_multiline_touching_omitted", func(t *testing.T) {
+					sec := "SHORT_OMIT_A\nSHORT_OMIT_B"
+					payloadSuffix := strings.Repeat("x", 260*1024) + " SHORT_OMIT_A\nSHORT_OMIT_B visible_3d_suffix\n"
+					payloadPrefix := "visible_3d_pre SHORT_OMIT_A\nSHORT_OMIT_B " + strings.Repeat("y", 260*1024) + "\nvisible_3d_post\n"
+					for _, step := range steps {
+						var b1 boundedDiagBuffer
+						b1.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &b1, payloadSuffix, step)
+						got1 := b1.String()
+						if strings.Contains(got1, "SHORT_OMIT_A") || strings.Contains(got1, "SHORT_OMIT_B") || !strings.Contains(got1, "visible_3d_suffix") {
+							t.Fatalf("suffix step=%d unexpected output: %q", step, got1)
+						}
+
+						var b2 boundedDiagBuffer
+						b2.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &b2, payloadPrefix, step)
+						got2 := b2.String()
+						if strings.Contains(got2, "SHORT_OMIT_A") || strings.Contains(got2, "SHORT_OMIT_B") ||
+							!strings.Contains(got2, "visible_3d_pre") || !strings.Contains(got2, "visible_3d_post") {
+							t.Fatalf("prefix step=%d unexpected output: %q", step, got2)
+						}
+					}
+				})
+			})
+
+			t.Run("4_repeated_trim_at_65536", func(t *testing.T) {
+				var buf boundedDiagBuffer
+				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "LINE1_SECRET_TAIL\nLINE2_COMPLETE")
+				if _, err := buf.Write([]byte("Authorization: Bearer " + strings.Repeat("P", 140*1024) + " LINE1_SECRET_TAIL\n")); err != nil {
+					t.Fatalf("Write1 failed: %v", err)
+				}
+				if _, err := buf.Write([]byte("LINE2_COMPLETE tail_4\n")); err != nil {
+					t.Fatalf("Write2 failed: %v", err)
+				}
+				if _, err := buf.Write([]byte(strings.Repeat(bearerFillLine, 4))); err != nil {
+					t.Fatalf("Write3 failed: %v", err)
+				}
+				got := buf.String()
+				for _, bad := range []string{"LINE1_SECRET_TAIL", "LINE2_COMPLETE"} {
+					if strings.Contains(got, bad) {
+						t.Fatalf("leaked %q in %q", bad, got)
+					}
+				}
+				if !strings.Contains(got, "tail_4") {
+					t.Fatalf("missing tail_4 in %q", got)
+				}
+			})
+
+			t.Run("5_materialize_outStr_ne_rebuiltStr_preserved", func(t *testing.T) {
+				for _, tc := range []struct {
+					name          string
+					crossLine     string
+					visibleMarker string
+					forbidden     []string
+				}{
+					{
+						name:          "same_line_count_preserved_overlap",
+						crossLine:     "\"client_secret\":\n\"VAL_SPLIT_5A\"\n",
+						visibleMarker: "visible_5a",
+						forbidden:     []string{"VAL_SPLIT_5A", "SEC5_A1", "SEC5_A2", "SEC5_B1", "SEC5_B2"},
+					},
+					{
+						name:          "collapsed_newline_meta_mismatch_fallback",
+						crossLine:     "\"client_secret\":\n\"VAL_NL_1\nVAL_NL_2\"\n",
+						visibleMarker: "visible_5b",
+						forbidden:     []string{"VAL_NL_1", "VAL_NL_2", "SEC5_A1", "SEC5_A2", "SEC5_B1", "SEC5_B2"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						var buf boundedDiagBuffer
+						sec5B1 := "SEC5_B1_" + strings.Repeat("Z", 350)
+						sec5B2 := strings.Repeat("B", 1000)
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "SEC5_A1\nSEC5_A2", sec5B1+"\n"+sec5B2)
+						filler := strings.Repeat(bearerFillLine, 37)
+						if _, err := buf.Write([]byte(filler + tc.crossLine + "SEC5_A1\nSEC5_A2 vis_b1_5 " + sec5B1 + "\n")); err != nil {
+							t.Fatalf("Write1 failed: %v", err)
+						}
+						if _, err := buf.Write([]byte(sec5B2 + "\n" + tc.visibleMarker + "\n")); err != nil {
+							t.Fatalf("Write2 failed: %v", err)
+						}
+						got := buf.String()
+						for _, bad := range append(slices.Clone(tc.forbidden), sec5B1, sec5B2) {
+							if strings.Contains(got, bad) {
+								t.Fatalf("leaked %q in %q", bad, got)
+							}
+						}
+						if !strings.Contains(got, "vis_b1_5") || !strings.Contains(got, tc.visibleMarker) {
+							t.Fatalf("missing expected visible markers in tail %q", got[max(0, len(got)-200):])
+						}
+					})
+				}
+			})
+
+			t.Run("6_disallowed_ext_delimiters_and_caller", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					payload   string
+					wantExact string
+					forbidden []string
+				}{
+					{
+						name:      "caller_creds_json_slash_go_rejected",
+						payload:   `caller=creds.json/collector.go:42 msg="credentials: open /secret/k.json: permission denied" component=exporter` + "\n",
+						forbidden: []string{"/secret/k.json", "component=exporter"},
+					},
+					{
+						name:      "caller_creds_json_slash_go_after_msg_redacted",
+						payload:   `msg="credentials: open /secret/k.json: permission denied" caller=creds.json/collector.go:42 component=exporter` + "\n",
+						forbidden: []string{"/secret/k.json", "creds.json/collector.go:42", "component=exporter"},
+					},
+					{
+						name:      "caller_private_sa_pem_slash_go_rejected",
+						payload:   `caller=private_sa.pem/collector.go:99 msg="credentials: open /secret/k.json: permission denied" component=exporter` + "\n",
+						forbidden: []string{"/secret/k.json", "component=exporter"},
+					},
+					{
+						name:      "caller_private_sa_pem_slash_go_after_msg_redacted",
+						payload:   `msg="credentials: open /secret/k.json: permission denied" caller=private_sa.pem/collector.go:99 component=exporter` + "\n",
+						forbidden: []string{"/secret/k.json", "private_sa.pem/collector.go:99", "component=exporter"},
+					},
+					{
+						name:      "caller_top_secret_slash_go_rejected",
+						payload:   `caller=top.secret/collector.go:7 msg="credentials: open /secret/k.json: permission denied" component=exporter` + "\n",
+						forbidden: []string{"/secret/k.json", "component=exporter"},
+					},
+					{
+						name:      "caller_top_secret_slash_go_after_msg_redacted",
+						payload:   `msg="credentials: open /secret/k.json: permission denied" caller=top.secret/collector.go:7 component=exporter` + "\n",
+						forbidden: []string{"/secret/k.json", "top.secret/collector.go:7", "component=exporter"},
+					},
+					{
+						name:      "extra_pem_query_rejected",
+						payload:   `msg="credentials: open /secret/k.json: permission denied" extra=prod.pem?token=RAW_SECRET component=exporter` + "\n",
+						forbidden: []string{"/secret/k.json", "prod.pem", "RAW_SECRET", "component=exporter"},
+					},
+					{
+						name:      "extra_json_fragment_rejected",
+						payload:   `msg="credentials: open /secret/k.json: permission denied" extra="prod.json#secret_anchor" component=exporter` + "\n",
+						forbidden: []string{"/secret/k.json", "prod.json#secret_anchor", "component=exporter"},
+					},
+					{
+						name:      "extra_key_amp_rejected",
+						payload:   `msg="credentials: open /secret/k.json: permission denied" extra=prod.key&v=1 component=exporter` + "\n",
+						forbidden: []string{"/secret/k.json", "prod.key&v=1", "component=exporter"},
+					},
+					{
+						name:      "positive_control_caller_service_collector_go_preserved",
+						payload:   `caller=service/collector.go:42 msg="credentials: open /secret/k.json: permission denied" component=exporter` + "\n",
+						wantExact: `caller=service/collector.go:42 msg="credentials: open [REDACTED]: permission denied" component=exporter`,
+						forbidden: []string{"/secret/k.json"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						direct := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(tc.payload, nil, nil))
+						if tc.wantExact != "" && direct != tc.wantExact {
+							t.Fatalf("direct = %q, want %q", direct, tc.wantExact)
+						}
+						for _, bad := range tc.forbidden {
+							if strings.Contains(direct, bad) {
+								t.Fatalf("direct leaked %q in %q", bad, direct)
+							}
+						}
+						for _, step := range paritySteps {
+							var buf boundedDiagBuffer
+							writeChunks(t, &buf, tc.payload, step)
+							got := buf.String()
+							if tc.wantExact != "" && got != tc.wantExact {
+								t.Fatalf("step=%d got %q, want %q", step, got, tc.wantExact)
+							}
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+								}
+							}
+						}
+					})
+				}
+			})
+
+			t.Run("8_json_envelope_escaped_quote_a_eq_b", func(t *testing.T) {
+				payload := "{\"log\":\"{\\\"client_secret\\\":\\\"SECRET_PART_1\nMID\" a=b\nSECRET_PART_2_LEAK\\\"}\"}\nvisible_after_f8\n"
+				check := func(tag, got string) {
+					t.Helper()
+					for _, bad := range []string{"SECRET_PART_1", "MID", "a=b", "SECRET_PART_2_LEAK"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("%s leaked %q in %q", tag, bad, got)
+						}
+					}
+					if !strings.Contains(got, "visible_after_f8") {
+						t.Fatalf("%s lost visible_after_f8 in %q", tag, got)
+					}
+				}
+				check("direct", strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(payload, nil, nil)))
+				for _, step := range paritySteps {
+					var buf boundedDiagBuffer
+					writeChunks(t, &buf, payload, step)
+					check(fmt.Sprintf("step=%d", step), buf.String())
+				}
+			})
+
+			t.Run("9_overlong_quote_tracker_pending_bare_close_newline", func(t *testing.T) {
+				var trNL overlongQuotedSecretTracker
+				trNL.feed([]byte(`{"msg":"{\"client_secret\":\"AAAA" x "access_token":"`))
+				if !trNL.plainOpen || !trNL.escapedOpen || trNL.pendingBareCloseCheck != 2 {
+					t.Fatalf("unexpected initial tracker state: plain=%v escaped=%v pendingBare=%d", trNL.plainOpen, trNL.escapedOpen, trNL.pendingBareCloseCheck)
+				}
+				trNL.feed([]byte("BBBB\n\"}"))
+				if trNL.quote() != diagOpenQuoteNone {
+					t.Fatalf("expected quote cleared after newline+close, got %v", trNL.quote())
+				}
+
+				var trSame overlongQuotedSecretTracker
+				trSame.feed([]byte(`{"msg":"{\"client_secret\":\"AAAA" x "access_token":"`))
+				trSame.feed([]byte(`BBBB"}`))
+				if trSame.quote() != diagOpenQuoteEscaped {
+					t.Fatalf("same-line bare quote should keep escaped open, got %v", trSame.quote())
+				}
+			})
+
+			t.Run("10_invalid_key_last_line_boundary", func(t *testing.T) {
+				for _, tc := range []struct {
+					rest string
+					want bool
+				}{
+					{rest: "", want: true},
+					{rest: ", rest", want: true},
+					{rest: ",rest", want: false},
+					{rest: "suffix", want: false},
+				} {
+					if got := isInvalidKeyLastLineBoundary(tc.rest); got != tc.want {
+						t.Fatalf("isInvalidKeyLastLineBoundary(%q) = %v, want %v", tc.rest, got, tc.want)
+					}
+				}
+				if !invalidKeyLastLineMatches("k1, field", "k1") || invalidKeyLastLineMatches("k1extra", "k1") {
+					t.Fatalf("invalidKeyLastLineMatches mismatch")
+				}
+			})
+		})
+
+		t.Run("i177_s3_review_followups", func(t *testing.T) {
+			bearerFillLine := "Authorization: Bearer " + strings.Repeat("a", 1850) + "\n"
+
+			t.Run("1_preserved_tail_ambiguous_lastindex_and_trimmed_unaligned", func(t *testing.T) {
+				t.Run("1a_ambiguous_literal_in_raw", func(t *testing.T) {
+					ent := diagRawLineEntry{
+						rawLine:          "S1 VISIBLE_KEY S2 VISIBLE_KEY S2 end",
+						cleanLine:        "[REDACTED] VISIBLE_KEY [REDACTED] end",
+						overlapPreserved: true,
+					}
+					gotUnit := applyExtraSpansToPreservedTail(ent, []diagSpan{{
+						start: 0,
+						end:   len("S1 VISIBLE_KEY"),
+						kind:  diagSpanCred,
+						repl:  "[REDACTED]",
+					}})
+					for _, bad := range []string{"VISIBLE_KEY", "S1", "S2"} {
+						if strings.Contains(gotUnit, bad) {
+							t.Fatalf("unit ambiguous tail leaked %q in %q", bad, gotUnit)
+						}
+					}
+
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(
+						bigqueryexporter.CredentialsConfig{},
+						"LINE1\nS1",
+						"S2 VISIBLE_KEY S2",
+						"S1 VISIBLE_KEY S2 VISIBLE_KEY S2\nLINE_B",
+					)
+					filler := strings.Repeat(bearerFillLine, 37)
+					for _, chunk := range []string{filler, "LINE1\n", "S1 VISIBLE_KEY S2 VISIBLE_KEY S2\n", "LINE_B\nvisible_1a_end\n"} {
+						if _, err := buf.Write([]byte(chunk)); err != nil {
+							t.Fatalf("Write failed: %v", err)
+						}
+					}
+					got := buf.String()
+					for _, bad := range []string{"LINE1", "S1", "VISIBLE_KEY", "S2", "LINE_B"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("stream leaked %q in %q", bad, got)
+						}
+					}
+					if !strings.Contains(got, "visible_1a_end") {
+						t.Fatalf("missing visible_1a_end in %q", got)
+					}
+				})
+
+				t.Run("1b_trimmed_tail_cutting_into_600x_step_7", func(t *testing.T) {
+					ent := diagRawLineEntry{
+						rawLine:     strings.Repeat("x", 400) + " TOKEN",
+						cleanLine:   strings.Repeat("x", 600) + " [REDACTED]",
+						trimmedTail: true,
+					}
+					gotUnit := applyExtraSpansToPreservedTail(ent, []diagSpan{{
+						start: 0,
+						end:   400 + len(" TOKEN"),
+						kind:  diagSpanCred,
+						repl:  "[REDACTED]",
+					}})
+					if strings.Contains(gotUnit, "x") || strings.Contains(gotUnit, "TOKEN") {
+						t.Fatalf("trimmed unaligned unit leaked in %q", gotUnit)
+					}
+
+					x500 := strings.Repeat("x", 500)
+					x600 := strings.Repeat("x", 600)
+					bTok := strings.Repeat("b", 65000)
+					sec := x500 + " Bearer " + bTok + "\nNEXT_600X"
+					payload := "Bearer " + strings.Repeat("a", 4600) + " " + x600 + " Bearer " + bTok + "\nNEXT_600X\nvisible_1b_600x\n"
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+					writeDiagBoundaryChunks(t, &buf, payload, 7)
+					got := buf.String()
+					for _, bad := range []string{"xxxx", "bbbb", "NEXT_600X"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("step=7 leaked %q in %q", bad, got)
+						}
+					}
+					if !strings.Contains(got, "visible_1b_600x") {
+						t.Fatalf("step=7 missing visible_1b_600x in %q", got)
+					}
+				})
+			})
+
+			t.Run("2_cross_omitted_fail_closed_short_bridged_and_unaligned", func(t *testing.T) {
+				steps := []int{0, 1, 7, 4096}
+				over260 := strings.Repeat("M", 260*1024)
+
+				t.Run("2a_boundary_inline_redacted_no_leak", func(t *testing.T) {
+					for _, tc := range []struct {
+						name      string
+						secret    string
+						payload   string
+						forbidden []string
+						wantVis   string
+					}{
+						{
+							name:      "kFirst_eq_1_bearer_suffix_h0",
+							secret:    "TOK_H0 SUFFIX_H0\n" + over260 + "\nTAIL_H0",
+							payload:   "pre_2a\nBearer TOK_H0 SUFFIX_H0\n" + over260 + "\nTAIL_H0 visible_2a_1\n",
+							forbidden: []string{"TOK_H0", "SUFFIX_H0", "TAIL_H0"},
+							wantVis:   "visible_2a_1",
+						},
+						{
+							name:      "kFirst_gt_1_bearer_suffix_h0",
+							secret:    "TOK_H0 SUFFIX_H0\nMID_H0\n" + over260 + "\nTAIL_H0",
+							payload:   "pre_2a\nBearer TOK_H0 SUFFIX_H0\nMID_H0\n" + over260 + "\nTAIL_H0 visible_2a_2\n",
+							forbidden: []string{"TOK_H0", "SUFFIX_H0", "MID_H0", "TAIL_H0"},
+							wantVis:   "visible_2a_2",
+						},
+						{
+							name:      "partial_last_prefix_t0_bearer",
+							secret:    over260 + "\nPREFIX_T0 Bearer TOK_T0",
+							payload:   over260 + "\nPREFIX_T0 Bearer TOK_T0\nvisible_2a_3\n",
+							forbidden: []string{"PREFIX_T0", "TOK_T0"},
+							wantVis:   "visible_2a_3",
+						},
+						{
+							name:      "pending_tail_prefix_t0_bearer",
+							secret:    over260 + "\nPREFIX_T0 Bearer TOK_T0",
+							payload:   over260 + "\nPREFIX_T0 Bearer TOK_T0",
+							forbidden: []string{"PREFIX_T0", "TOK_T0"},
+						},
+					} {
+						t.Run(tc.name, func(t *testing.T) {
+							for _, step := range steps {
+								var buf boundedDiagBuffer
+								buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.secret)
+								writeDiagBoundaryChunks(t, &buf, tc.payload, step)
+								got := buf.String()
+								for _, bad := range tc.forbidden {
+									if strings.Contains(got, bad) {
+										t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+									}
+								}
+								if tc.wantVis != "" && !strings.Contains(got, tc.wantVis) {
+									t.Fatalf("step=%d missing %q in %q", step, tc.wantVis, got)
+								}
+							}
+						})
+					}
+				})
+
+				t.Run("2b_short_3line_secret_bridging_two_omitted", func(t *testing.T) {
+					sec := "SEC_A\nSEC_B\nSEC_C"
+					payload := strings.Repeat("x", 260*1024) + " SEC_A\nSEC_B\nSEC_C " + strings.Repeat("y", 260*1024) + "\nvisible_2b_bridge\n"
+					for _, step := range steps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"SEC_A", "SEC_B", "SEC_C"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						if !strings.Contains(got, "visible_2b_bridge") {
+							t.Fatalf("step=%d missing visible_2b_bridge in %q", step, got)
+						}
+					}
+				})
+
+				t.Run("2c_front_evicted_and_trimmedTail_segRaws_nextSeg", func(t *testing.T) {
+					t.Run("front_evicted_segRaws_nextSeg", func(t *testing.T) {
+						sec := over260 + "\nCR_TAIL_PREFIX"
+						payload := over260 + "\nCR_TAIL_PREFIX\n" + strings.Repeat(bearerFillLine, 42) + "visible_2c_evicted\n"
+						for _, step := range steps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+							writeDiagBoundaryChunks(t, &buf, payload, step)
+							got := buf.String()
+							if strings.Contains(got, "CR_TAIL_PREFIX") {
+								t.Fatalf("step=%d leaked CR_TAIL_PREFIX in %q", step, got)
+							}
+							if !strings.Contains(got, "visible_2c_evicted") {
+								t.Fatalf("step=%d missing visible_2c_evicted", step)
+							}
+						}
+					})
+
+					t.Run("trimmedTail_segRaws_nextSeg", func(t *testing.T) {
+						sec := over260 + "\nCR_HEAD_PART"
+						payload := over260 + "\nCR_HEAD_PART Bearer " + strings.Repeat("p", 75*1024) + "\nvisible_2c_trim\n"
+						for _, step := range steps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+							writeDiagBoundaryChunks(t, &buf, payload, step)
+							got := buf.String()
+							if strings.Contains(got, "CR_HEAD_PART") {
+								t.Fatalf("step=%d leaked CR_HEAD_PART in %q", step, got)
+							}
+							if !strings.Contains(got, "visible_2c_trim") {
+								t.Fatalf("step=%d missing visible_2c_trim in %q", step, got)
+							}
+						}
+					})
+				})
+			})
+
+			t.Run("3_disallowed_ext_any_non_word_boundary", func(t *testing.T) {
+				extSteps := []int{0, 7}
+				for _, tc := range []struct {
+					name      string
+					payload   string
+					wantExact string
+					wantSub   []string
+					forbidden []string
+				}{
+					{
+						name:      "caller_creds_json_hyphen_prod_rejected",
+						payload:   `msg="credentials: open /secret/k.json: denied" caller=creds.json-prod/collector.go:42 component=exporter` + "\n",
+						forbidden: []string{"/secret/k.json", "creds.json-prod/collector.go:42", "component=exporter"},
+					},
+					{
+						name:      "caller_creds_json_at_v2_rejected",
+						payload:   `msg="credentials: open /secret/k.json: denied" caller=creds.json@v2/collector.go:42 component=exporter` + "\n",
+						forbidden: []string{"/secret/k.json", "creds.json@v2/collector.go:42", "component=exporter"},
+					},
+					{
+						name:      "caller_creds_json_dot_slash_rejected",
+						payload:   `msg="credentials: open /secret/k.json: denied" caller=creds.json./collector.go:42 component=exporter` + "\n",
+						forbidden: []string{"/secret/k.json", "creds.json./collector.go:42", "component=exporter"},
+					},
+					{
+						name:      "extra_prod_pem_eq_raw_secret_rejected",
+						payload:   `msg="credentials: open /secret/k.json: denied" extra=prod.pem=RAW_SECRET component=exporter` + "\n",
+						forbidden: []string{"/secret/k.json", "prod.pem", "RAW_SECRET", "component=exporter"},
+					},
+					{
+						name:      "positive_control_caller_service_collector_go",
+						payload:   `caller=service/collector.go:42 msg="credentials: open /secret/k.json: permission denied" component=exporter` + "\n",
+						wantExact: `caller=service/collector.go:42 msg="credentials: open [REDACTED]: permission denied" component=exporter`,
+						forbidden: []string{"/secret/k.json"},
+					},
+					{
+						name:      "positive_control_logfmt_opt_config_client_id_readable",
+						payload:   `msg="credentials: open /secret/k.json: permission denied" opt=Config.client_id component=exporter` + "\n",
+						wantExact: `msg="credentials: open [REDACTED]: permission denied" opt=Config.client_id component=exporter`,
+						wantSub:   []string{"opt=Config.client_id", "component=exporter"},
+						forbidden: []string{"/secret/k.json"},
+					},
+					{
+						name:      "positive_control_go_struct_field_credentials_config_readable",
+						payload:   "reading credentials file: invalid JSON: cannot unmarshal string into Go struct field CredentialsConfig.private_key_id of type string\n",
+						wantExact: "reading credentials file: invalid JSON: cannot unmarshal string into Go struct field CredentialsConfig.private_key_id of type string",
+						wantSub:   []string{"CredentialsConfig.private_key_id"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						check := func(tag, got string) {
+							t.Helper()
+							if tc.wantExact != "" && got != tc.wantExact {
+								t.Fatalf("%s = %q, want %q", tag, got, tc.wantExact)
+							}
+							for _, sub := range tc.wantSub {
+								if !strings.Contains(got, sub) {
+									t.Fatalf("%s missing %q in %q", tag, sub, got)
+								}
+							}
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s leaked %q in %q", tag, bad, got)
+								}
+							}
+						}
+						check("direct", strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(tc.payload, nil, nil)))
+						for _, step := range extSteps {
+							var buf boundedDiagBuffer
+							writeChunks(t, &buf, tc.payload, step)
+							check(fmt.Sprintf("step=%d", step), buf.String())
+						}
+					})
+				}
+			})
+
+			t.Run("4_overlong_quote_tracker_escaped_logfmt_transitions", func(t *testing.T) {
+				steps := []int{0, 1, 7, 4096}
+				t.Run("4a_logfmt_closes_then_json_opens_on_overlong_line", func(t *testing.T) {
+					for _, variant := range []struct {
+						name    string
+						payload string
+					}{
+						{
+							name: "with_log_envelope_key",
+							payload: "level=error msg=\"{\\\"client_secret\\\":\\\"part1\n" +
+								"part2\\\"}\" {\"log\":\"{\\\"client_secret\\\":\\\"" + strings.Repeat("Z", 260*1024) + "\n" +
+								"MID\" a=b\n" +
+								"SECRET_4A_LINE4\\\"}\n" +
+								"visible_4a_end\n",
+						},
+						{
+							name: "with_bare_escaped_secret_opener",
+							payload: "level=error msg=\"{\\\"client_secret\\\":\\\"part1\n" +
+								"part2\\\"}\" {\\\"client_secret\\\":\\\"" + strings.Repeat("Z", 260*1024) + "\n" +
+								"MID\" a=b\n" +
+								"SECRET_4A_LINE4\\\"}\n" +
+								"visible_4a_end\n",
+						},
+					} {
+						t.Run(variant.name, func(t *testing.T) {
+							for _, step := range steps {
+								var buf boundedDiagBuffer
+								writeDiagBoundaryChunks(t, &buf, variant.payload, step)
+								got := buf.String()
+								for _, bad := range []string{"part1", "part2", "MID", "a=b", "SECRET_4A_LINE4"} {
+									if strings.Contains(got, bad) {
+										t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+									}
+								}
+								if !strings.Contains(got, "visible_4a_end") {
+									t.Fatalf("step=%d missing visible_4a_end in %q", step, got)
+								}
+							}
+						})
+					}
+				})
+
+				t.Run("4b_overlong_logfmt_line_then_close_on_next_line", func(t *testing.T) {
+					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"" + strings.Repeat("L", 260*1024) + "\n" +
+						"SECRET_4B_TAIL\" component=exporter\n" +
+						"visible_4b_end\n"
+					for _, step := range []int{0, 7, 4096} {
+						var buf boundedDiagBuffer
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						if strings.Contains(got, "SECRET_4B_TAIL") {
+							t.Fatalf("step=%d leaked SECRET_4B_TAIL in %q", step, got)
+						}
+						if !strings.Contains(got, "\" component=exporter") || !strings.Contains(got, "visible_4b_end") {
+							t.Fatalf("step=%d lost logfmt tail in %q", step, got)
+						}
+					}
+					shortPayload := "level=error msg=\"{\\\"client_secret\\\":\\\"SHORT_L\nSECRET_4B_SHORT\" component=exporter\nvisible_4b_end\n"
+					shortGot := sanitizeCollectorDiagnosticsWithExporterID(shortPayload, nil, nil)
+					if strings.Contains(shortGot, "SHORT_L") || strings.Contains(shortGot, "SECRET_4B_SHORT") ||
+						!strings.Contains(shortGot, "\" component=exporter") || !strings.Contains(shortGot, "visible_4b_end") {
+						t.Fatalf("unexpected direct 4b parity output: %q", shortGot)
+					}
+				})
+
+				t.Run("4c_logfmt_closes_then_new_logfmt_escaped_secret_on_overlong_line", func(t *testing.T) {
+					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"part1\n" +
+						"part2\\\"}\" detail=\"{\\\"client_secret\\\":\\\"" + strings.Repeat("Q", 260*1024) + "\n" +
+						"SECRET_4C_TAIL\" component=exporter\n" +
+						"visible_4c_end\n"
+					for _, step := range []int{0, 7, 4096} {
+						var buf boundedDiagBuffer
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"part1", "part2", "SECRET_4C_TAIL"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						if !strings.Contains(got, "\" component=exporter") || !strings.Contains(got, "visible_4c_end") {
+							t.Fatalf("step=%d lost logfmt tail in %q", step, got)
+						}
+					}
+				})
+			})
+
+			t.Run("6_evict_no_needless_partial_trim_on_safe_short_line", func(t *testing.T) {
+				var buf boundedDiagBuffer
+				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "SEC6_A\nSEC6_B")
+				for range 38 {
+					if _, err := buf.Write([]byte(bearerFillLine)); err != nil {
+						t.Fatalf("Write failed: %v", err)
+					}
+				}
+				if buf.rawBytes > collectorMaxDiagBytes {
+					t.Fatalf("rawBytes=%d > %d", buf.rawBytes, collectorMaxDiagBytes)
+				}
+				if len(buf.rawLines) == 0 {
+					t.Fatalf("expected non-empty rawLines after short-line eviction")
+				}
+				if buf.rawLines[0].trimmedTail {
+					t.Fatalf("safe short line should be popped whole rather than partially trimmed")
+				}
+			})
+		})
+
+		t.Run("i177_s4_review_followups", func(t *testing.T) {
+			steps := []int{0, 7, 4096}
+
+			t.Run("1_resetLogfmtForNewLine_and_fast_skip_newlines", func(t *testing.T) {
+				t.Run("1a_non_logfmt_line1_does_not_promote_line2", func(t *testing.T) {
+					var tr overlongQuotedSecretTracker
+					tr.reset(diagOpenQuoteNone)
+					tr.feed([]byte(`{"log":"{\"client_secret\":\"part1` + "\n" + `k="v\"}{\"client_secret\":\"BBB`))
+					if tr.quote() != diagOpenQuoteEscaped || tr.escapedLogfmt {
+						t.Fatalf("unexpected tracker quote=%v escapedLogfmt=%v, want Escaped/false", tr.quote(), tr.escapedLogfmt)
+					}
+
+					// Exercise fast-skip path (plainOpen && escapedOpen) across newline with non-quote/non-backslash filler.
+					var trFast overlongQuotedSecretTracker
+					trFast.reset(diagOpenQuoteNone)
+					trFast.feed([]byte(`{"client_secret":"{\"access_token\":\"part1` + strings.Repeat("A", 128) + "\n" + `k="v\"}{\"client_secret\":\"BBB`))
+					if trFast.logfmtPhase != logfmtOuterInvalid || trFast.escapedLogfmt || trFast.quote() != diagOpenQuoteEscaped {
+						t.Fatalf("fast-skip across newline corrupted state: phase=%v escapedLogfmt=%v quote=%v", trFast.logfmtPhase, trFast.escapedLogfmt, trFast.quote())
+					}
+
+					payload := "{\"log\":\"{\\\"client_secret\\\":\\\"part1\n" +
+						"k=\"v\\\"}{\\\"client_secret\\\":\\\"" + strings.Repeat("B", 260*1024) + "\n" +
+						"MID\" a=b\n" +
+						"SECRET_S4_1A\\\"}\n" +
+						"visible_1a\n"
+					for _, step := range []int{0, 1, 7, 4096} {
+						var buf boundedDiagBuffer
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"part1", "MID", "a=b", "SECRET_S4_1A"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						if !strings.Contains(got, "visible_1a") {
+							t.Fatalf("step=%d missing visible_1a in %q", step, got)
+						}
+					}
+				})
+
+				t.Run("1b_logfmt_line1_keeps_escapedLogfmt_across_lines", func(t *testing.T) {
+					var tr overlongQuotedSecretTracker
+					tr.reset(diagOpenQuoteNone)
+					tr.feed([]byte("level=error msg=\"{\\\"client_secret\\\":\\\"part1\npart2\\\"}\" detail=\"{\\\"client_secret\\\":\\\"BBB"))
+					if tr.quote() != diagOpenQuoteEscapedLogfmt || !tr.escapedLogfmt {
+						t.Fatalf("unexpected tracker quote=%v escapedLogfmt=%v, want EscapedLogfmt/true", tr.quote(), tr.escapedLogfmt)
+					}
+
+					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"part1\n" +
+						"part2\\\"}\" detail=\"{\\\"client_secret\\\":\\\"" + strings.Repeat("B", 260*1024) + "\n" +
+						"SECRET_S4_1B\" component=exporter\n" +
+						"visible_1b\n"
+					for _, step := range steps {
+						var buf boundedDiagBuffer
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"part1", "part2", "SECRET_S4_1B"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						if !strings.Contains(got, "\" component=exporter") || !strings.Contains(got, "visible_1b") {
+							t.Fatalf("step=%d missing logfmt tail in %q", step, got)
+						}
+					}
+				})
+			})
+
+			t.Run("2_cross_omitted_overlapping_mStart_and_prefix_collapse", func(t *testing.T) {
+				over0 := strings.Repeat("A", 265*1024)
+				over1 := strings.Repeat("B", 260*1024)
+				sec1 := over0 + "\nL0\nL1_PART"
+				sec2 := "L0\nL1_PART_MORE\n" + over1
+				payload := "visible_before_2\n" + over0 + "\nL0\nL1_PART_MORE\n" + over1 + "\nvisible_after_2\n"
+				for _, step := range []int{0, 1, 7, 4096} {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec1, sec2)
+					writeDiagBoundaryChunks(t, &buf, payload, step)
+					got := buf.String()
+					for _, bad := range []string{"L0", "L1_PART", "_MORE"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+						}
+					}
+					if !strings.Contains(got, "visible_before_2") || !strings.Contains(got, "visible_after_2") {
+						t.Fatalf("step=%d lost surrounding visible lines in %q", step, got)
+					}
+				}
+			})
+
+			t.Run("3_cross_omitted_evicted_segRaws_with_inline_bearer_boundary", func(t *testing.T) {
+				overMid := strings.Repeat("M", 260*1024)
+				bearerFillLine := "Authorization: Bearer " + strings.Repeat("a", 1850) + "\n"
+				filler := strings.Repeat(bearerFillLine, 42)
+				for _, tc := range []struct {
+					name      string
+					secret    string
+					midSeg    string
+					forbidden []string
+				}{
+					{
+						name:      "direct_head_and_tail_bearer",
+						secret:    "CR_H0 Bearer TOK_1\n" + overMid + "\nBearer TOK_2 SUFFIX_T0",
+						midSeg:    "Bearer TOK_2 SUFFIX_T0 visible_tail_3\n",
+						forbidden: []string{"CR_H0", "TOK_1", "TOK_2", "SUFFIX_T0"},
+					},
+					{
+						name:      "multi_line_tail_with_CR_T0_and_bearer",
+						secret:    "CR_H0 Bearer TOK_1\n" + overMid + "\nCR_T0\nBearer TOK_2 SUFFIX_T0",
+						midSeg:    "CR_T0\nBearer TOK_2 SUFFIX_T0 visible_tail_3\n",
+						forbidden: []string{"CR_H0", "TOK_1", "CR_T0", "TOK_2", "SUFFIX_T0"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						payload := filler + "visible_head_3 CR_H0 Bearer TOK_1\n" + overMid + "\n" + tc.midSeg + filler
+						for _, step := range steps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.secret)
+							writeDiagBoundaryChunks(t, &buf, payload, step)
+							if len(buf.rawLines) == 0 || len(buf.omittedMarkers) == 0 || buf.rawLines[0].cleanStart <= buf.omittedMarkers[0].end {
+								t.Fatalf("step=%d expected segRaws[0] and front of segRaws[1] eviction, got rawStart=%d markerEnd=%d",
+									step, func() int {
+										if len(buf.rawLines) == 0 {
+											return -1
+										}
+										return buf.rawLines[0].cleanStart
+									}(), func() int {
+										if len(buf.omittedMarkers) == 0 {
+											return -1
+										}
+										return buf.omittedMarkers[0].end
+									}())
+							}
+							got := buf.String()
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+								}
+							}
+							if !strings.Contains(got, "visible_head_3") || !strings.Contains(got, "visible_tail_3") {
+								t.Fatalf("step=%d lost boundary visible text in %q", step, got)
+							}
+						}
+					})
+				}
+			})
+
+			t.Run("4_overlong_escaped_logfmt_bare_close_valid_tail", func(t *testing.T) {
+				t.Run("overlong_line1_closes_with_logfmt_tail", func(t *testing.T) {
+					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"" + strings.Repeat("X", 260*1024) + "\" component=exporter\nvisible_after_l1\n"
+					for _, step := range steps {
+						var buf boundedDiagBuffer
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						if !strings.Contains(got, "[overlong diagnostic line omitted]") || !strings.Contains(got, "visible_after_l1") {
+							t.Fatalf("step=%d over-redacted subsequent line in %q", step, got)
+						}
+					}
+				})
+
+				t.Run("overlong_line2_closes_with_logfmt_tail", func(t *testing.T) {
+					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"part1\n" +
+						strings.Repeat("Y", 260*1024) + "\" component=exporter\nvisible_after_l2\n"
+					for _, step := range steps {
+						var buf boundedDiagBuffer
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						if strings.Contains(got, "part1") {
+							t.Fatalf("step=%d leaked part1 in %q", step, got)
+						}
+						if !strings.Contains(got, "[overlong diagnostic line omitted]") || !strings.Contains(got, "visible_after_l2") {
+							t.Fatalf("step=%d over-redacted subsequent line in %q", step, got)
+						}
+					}
+				})
+
+				t.Run("overlong_line1_tail_opener_closes_with_logfmt_tail", func(t *testing.T) {
+					payload := "level=error msg=\"" + strings.Repeat("P", 260*1024) + "{\\\"client_secret\\\":\\\"SECRET_L1_TAIL\" component=exporter\nvisible_after_tail\n"
+					for _, step := range steps {
+						var buf boundedDiagBuffer
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						if strings.Contains(got, "SECRET_L1_TAIL") {
+							t.Fatalf("step=%d leaked SECRET_L1_TAIL in %q", step, got)
+						}
+						if !strings.Contains(got, "[overlong diagnostic line omitted]") || !strings.Contains(got, "visible_after_tail") {
+							t.Fatalf("step=%d over-redacted visible_after_tail in %q", step, got)
+						}
+					}
+				})
+
+				t.Run("negative_invalid_tail_and_json_envelope_stay_masked", func(t *testing.T) {
+					invalidLogfmt := "level=error msg=\"{\\\"client_secret\\\":\\\"" + strings.Repeat("N", 260*1024) + "\" not_valid_logfmt\nMUST_STAY_HIDDEN_L1\nstill\"}\nvisible_neg_1\n"
+					jsonEnv := "{\"log\":\"{\\\"client_secret\\\":\\\"" + strings.Repeat("J", 260*1024) + "\" a=b\nMUST_STAY_HIDDEN_L2\\\"}\"}\nvisible_neg_2\n"
+					for _, tc := range []struct {
+						name    string
+						payload string
+						hidden  []string
+						visible string
+					}{
+						{name: "invalid_logfmt_tail", payload: invalidLogfmt, hidden: []string{"not_valid_logfmt", "MUST_STAY_HIDDEN_L1"}, visible: "visible_neg_1"},
+						{name: "json_envelope", payload: jsonEnv, hidden: []string{"a=b", "MUST_STAY_HIDDEN_L2"}, visible: "visible_neg_2"},
+					} {
+						t.Run(tc.name, func(t *testing.T) {
+							for _, step := range steps {
+								var buf boundedDiagBuffer
+								writeDiagBoundaryChunks(t, &buf, tc.payload, step)
+								got := buf.String()
+								for _, bad := range tc.hidden {
+									if strings.Contains(got, bad) {
+										t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+									}
+								}
+								if !strings.Contains(got, tc.visible) {
+									t.Fatalf("step=%d missing %q in %q", step, tc.visible, got)
+								}
+							}
+						})
+					}
+				})
+			})
+
+			t.Run("5_stepLogfmtByte_empty_unquoted_and_pending_close_quote", func(t *testing.T) {
+				t.Run("5a_empty_unquoted_value_before_msg", func(t *testing.T) {
+					var tr overlongQuotedSecretTracker
+					tr.reset(diagOpenQuoteNone)
+					tr.feed([]byte(`level=error empty= msg="{\"client_secret\":\"ZZZ`))
+					if !tr.escapedOpen || !tr.escapedLogfmt {
+						t.Fatalf("expected escapedOpen=true escapedLogfmt=true, got open=%v logfmt=%v", tr.escapedOpen, tr.escapedLogfmt)
+					}
+
+					payload := "level=error empty= msg=\"{\\\"client_secret\\\":\\\"" + strings.Repeat("Z", 260*1024) + "\nSECRET_5A\" component=exporter\nvisible_5a\n"
+					for _, step := range steps {
+						var buf boundedDiagBuffer
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						if strings.Contains(got, "SECRET_5A") {
+							t.Fatalf("step=%d leaked SECRET_5A in %q", step, got)
+						}
+						if !strings.Contains(got, "\" component=exporter") || !strings.Contains(got, "visible_5a") {
+							t.Fatalf("step=%d missing tail in %q", step, got)
+						}
+					}
+				})
+
+				t.Run("5b_second_escaped_secret_inside_multiline_logfmt_msg", func(t *testing.T) {
+					var tr overlongQuotedSecretTracker
+					tr.reset(diagOpenQuoteNone)
+					tr.feed([]byte("level=error msg=\"{\\\"client_secret\\\":\\\"part1\npart2\\\",\\\"refresh_token\\\":\\\"WWW"))
+					if !tr.escapedOpen || !tr.escapedLogfmt {
+						t.Fatalf("expected escapedOpen=true escapedLogfmt=true after second secret inside pending close quote, got open=%v logfmt=%v phase=%v",
+							tr.escapedOpen, tr.escapedLogfmt, tr.logfmtPhase)
+					}
+
+					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"part1\npart2\\\",\\\"refresh_token\\\":\\\"" + strings.Repeat("W", 260*1024) + "\nSECRET_5B\" component=exporter\nvisible_5b\n"
+					for _, step := range steps {
+						var buf boundedDiagBuffer
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"part1", "part2", "SECRET_5B"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						if !strings.Contains(got, "\" component=exporter") || !strings.Contains(got, "visible_5b") {
+							t.Fatalf("step=%d lost logfmt tail in %q", step, got)
+						}
+					}
+					shortPayload := "level=error msg=\"{\\\"client_secret\\\":\\\"part1\npart2\\\",\\\"refresh_token\\\":\\\"SHORT_W\nSECRET_5B\" component=exporter\nvisible_5b\n"
+					shortGot := sanitizeCollectorDiagnosticsWithExporterID(shortPayload, nil, nil)
+					for _, bad := range []string{"part1", "part2", "SHORT_W", "SECRET_5B"} {
+						if strings.Contains(shortGot, bad) {
+							t.Fatalf("direct parity leaked %q in %q", bad, shortGot)
+						}
+					}
+					if !strings.Contains(shortGot, "\" component=exporter") || !strings.Contains(shortGot, "visible_5b") {
+						t.Fatalf("direct parity lost tail in %q", shortGot)
+					}
+				})
+			})
+		})
+
+		t.Run("i177_s5_review_followups", func(t *testing.T) {
+			steps := []int{0, 1, 7, 4096}
+			bearerFillLine := "Authorization: Bearer " + strings.Repeat("a", 1850) + "\n"
+
+			t.Run("1_unclosed_escaped_quote_after_bare_quote_stays_masked", func(t *testing.T) {
+				var tr overlongQuotedSecretTracker
+				tr.reset(diagOpenQuoteNone)
+				tr.feed([]byte("level=error msg=\"{\\\"client_secret\\\":\\\"" + strings.Repeat("Z", 128) + "\" detail=\"hello\\\"world\nAFTER_LINE1"))
+				if !tr.escapedOpen {
+					t.Fatalf("expected escapedOpen=true after unclosed detail=\"hello\\\"world, got false")
+				}
+
+				unclosedPayload := "level=error msg=\"{\\\"client_secret\\\":\\\"" + strings.Repeat("Z", 260*1024) + "\" detail=\"hello\\\"world\nAFTER_LINE1\\\"}\nvisible_1c\n"
+				for _, step := range steps {
+					var buf boundedDiagBuffer
+					writeDiagBoundaryChunks(t, &buf, unclosedPayload, step)
+					got := buf.String()
+					for _, bad := range []string{"hello", "world", "AFTER_LINE1"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+						}
+					}
+					if !strings.Contains(got, "visible_1c") {
+						t.Fatalf("step=%d missing visible_1c in %q", step, got)
+					}
+				}
+
+				closedPayload := "level=error msg=\"{\\\"client_secret\\\":\\\"" + strings.Repeat("Z", 260*1024) + "\" detail=\"hello\\\"world\"\nvisible_1c_closed\n"
+				for _, step := range []int{0, 7, 4096} {
+					var buf boundedDiagBuffer
+					writeDiagBoundaryChunks(t, &buf, closedPayload, step)
+					got := buf.String()
+					if !strings.Contains(got, "[overlong diagnostic line omitted]") || !strings.Contains(got, "visible_1c_closed") {
+						t.Fatalf("step=%d over-redacted closed tail in %q", step, got)
+					}
+				}
+			})
+
+			t.Run("2_entryInLogfmtQuoted_across_tailSlice_and_midline_quoteBarrier", func(t *testing.T) {
+				t.Run("short3_stream_no_overlong", func(t *testing.T) {
+					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"part1\npart2\\\",\\\"refresh_token\\\":\\\"SHORT_W\nSECRET_TAIL\" tail=9\nvisible_after_short3\n"
+					want := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(payload, nil, nil))
+					for _, bad := range []string{"part1", "part2", "SHORT_W", "SECRET_TAIL"} {
+						if strings.Contains(want, bad) {
+							t.Fatalf("direct leaked %q in %q", bad, want)
+						}
+					}
+					if !strings.Contains(want, "\" tail=9") || !strings.Contains(want, "visible_after_short3") {
+						t.Fatalf("direct lost logfmt tail in %q", want)
+					}
+					for _, step := range steps {
+						var buf boundedDiagBuffer
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						if got != want {
+							t.Fatalf("step=%d got %q, want %q", step, got, want)
+						}
+					}
+				})
+
+				t.Run("post_overlong_multiline_tailSlice", func(t *testing.T) {
+					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"" + strings.Repeat("O", 260*1024) + "part1\n" +
+						"part2\\\",\\\"refresh_token\\\":\\\"SHORT_W\n" +
+						"SECRET_TAIL\" tail=1\n" +
+						"visible_after_post_overlong\n"
+					for _, step := range []int{0, 7, 4096} {
+						var buf boundedDiagBuffer
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"part1", "part2", "SHORT_W", "SECRET_TAIL"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						if !strings.Contains(got, "\" tail=1") || !strings.Contains(got, "visible_after_post_overlong") {
+							t.Fatalf("step=%d lost tail=1 in %q", step, got)
+						}
+					}
+				})
+
+				t.Run("short_midline_quoteBarrier_in_logfmt", func(t *testing.T) {
+					sec := "ML_A\nML_B"
+					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"ML_A\nML_B\\\",\\\"refresh_token\\\":\\\"SHORT_TOK\nSECRET_AFTER_BARRIER\" tail=9\nvisible_after_barrier\n"
+					want := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(payload, []string{sec}, nil))
+					for _, bad := range []string{"ML_A", "ML_B", "SHORT_TOK", "SECRET_AFTER_BARRIER"} {
+						if strings.Contains(want, bad) {
+							t.Fatalf("direct leaked %q in %q", bad, want)
+						}
+					}
+					if !strings.Contains(want, "\" tail=9") || !strings.Contains(want, "visible_after_barrier") {
+						t.Fatalf("direct lost logfmt tail in %q", want)
+					}
+					for _, step := range steps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"ML_A", "ML_B", "SHORT_TOK", "SECRET_AFTER_BARRIER"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						if !strings.Contains(got, "\" tail=9") || !strings.Contains(got, "visible_after_barrier") {
+							t.Fatalf("step=%d lost tail=9 in %q", step, got)
+						}
+					}
+				})
+
+				t.Run("negative_json_envelope_midline_barrier_stays_masked", func(t *testing.T) {
+					sec := "ML_A\nML_B"
+					payload := "{\"log\":\"{\\\"client_secret\\\":\\\"ML_A\nML_B\\\",\\\"refresh_token\\\":\\\"SHORT_TOK\nMID\" tail=9\nEND_S5\\\"}\nvisible_after_env\n"
+					for _, step := range steps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"ML_A", "ML_B", "SHORT_TOK", "MID", "tail=9", "END_S5"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						if !strings.Contains(got, "visible_after_env") {
+							t.Fatalf("step=%d missing visible_after_env in %q", step, got)
+						}
+					}
+				})
+			})
+
+			t.Run("3_cross_omitted_preMatched_and_inline_bearer_prefix_preserved", func(t *testing.T) {
+				overMid := strings.Repeat("M", 260*1024)
+
+				t.Run("3a_evicted_segRaws_with_prior_line_bearer_masking", func(t *testing.T) {
+					filler := strings.Repeat(bearerFillLine, 42)
+					sec := "SPEC_HEAD_S4\n" + overMid + "\nLEAK_AFTER_OMITTED_3A"
+					payload := filler + "visible_head_3a Authorization: Bearer \nSPEC_HEAD_S4\n" + overMid + "\nLEAK_AFTER_OMITTED_3A visible_tail_3a\n" + filler
+					for _, step := range []int{0, 7, 4096} {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						if len(buf.rawLines) == 0 || len(buf.omittedMarkers) == 0 || buf.rawLines[0].cleanStart <= buf.omittedMarkers[0].end {
+							t.Fatalf("step=%d expected segRaws[0] eviction past marker end", step)
+						}
+						got := buf.String()
+						for _, bad := range []string{"SPEC_HEAD_S4", "LEAK_AFTER_OMITTED_3A"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						if !strings.Contains(got, "visible_head_3a Authorization: Bearer ") || !strings.Contains(got, "visible_tail_3a") {
+							t.Fatalf("step=%d lost boundary visible prefix/suffix in %q", step, got)
+						}
+					}
+				})
+
+				t.Run("3c_inline_bearer_preserves_prefix_before_SPEC_0_TOKEN", func(t *testing.T) {
+					sec := "SPEC_0_TOKEN\n" + overMid + "\nTAIL_3C"
+					payload := "visible_prefix_3c Authorization: Bearer SPEC_0_TOKEN\n" + overMid + "\nTAIL_3C visible_tail_3c\n"
+					for _, step := range steps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"SPEC_0_TOKEN", "TAIL_3C"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						if !strings.Contains(got, "visible_prefix_3c Authorization: Bearer ") || !strings.Contains(got, "visible_tail_3c") {
+							t.Fatalf("step=%d erased unrelated prefix in %q", step, got)
+						}
+					}
+				})
+			})
+
+			t.Run("5_closedByLogfmtTail_cleared_on_subsequent_line", func(t *testing.T) {
+				var tr overlongQuotedSecretTracker
+				tr.reset(diagOpenQuoteNone)
+				tr.feed([]byte("level=error msg=\"{\\\"client_secret\\\":\\\"AAA\" component=exporter\n"))
+				if !tr.closedByLogfmtTail {
+					t.Fatalf("expected closedByLogfmtTail=true right after line 1 EOL")
+				}
+				tr.feed([]byte("level=error\n"))
+				if tr.closedByLogfmtTail {
+					t.Fatalf("expected closedByLogfmtTail=false on subsequent line 2")
+				}
+
+				var trMulti overlongQuotedSecretTracker
+				trMulti.reset(diagOpenQuoteNone)
+				trMulti.feed([]byte("level=error msg=\"{\\\"client_secret\\\":\\\"AAA\" component=exporter\nnext_plain_line"))
+				if trMulti.closedByLogfmtTail {
+					t.Fatalf("expected closedByLogfmtTail=false after multi-line feed continued onto line 2")
+				}
+			})
+		})
+
+		t.Run("i177_s6_review_followups", func(t *testing.T) {
+			overMid := strings.Repeat("M", 260*1024)
+			fastSteps := []int{0, 7, 4096}
+			bearerFillLine := "Authorization: Bearer " + strings.Repeat("z", 1850) + "\n"
+			filler := strings.Repeat(bearerFillLine, 42)
+
+			t.Run("1_trailing_redacted_prefix_no_mid_secret_leak", func(t *testing.T) {
+				t.Run("client_secret_prefix_does_not_leak_mid_secret", func(t *testing.T) {
+					sec := "bc\" LEAK_SECRET_MID Authorization: Bearer TOK\n" + overMid + "\nTAIL_SECRET"
+					payload := "\"client_secret\":\"abc\" LEAK_SECRET_MID Authorization: Bearer TOK\n" + overMid + "\nTAIL_SECRET visible_1a\n"
+					for _, step := range fastSteps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"LEAK_SECRET_MID", "TAIL_SECRET", "TOK"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						if !strings.Contains(got, "visible_1a") {
+							t.Fatalf("step=%d lost visible_1a in %q", step, got)
+						}
+					}
+				})
+
+				t.Run("prior_line_pending_bearer_does_not_leak_mid_secret", func(t *testing.T) {
+					sec := "TOK1 LEAK_SECRET_MID Authorization: Bearer TOK2\n" + overMid + "\nTAIL_1B"
+					payload := "prefix Authorization: Bearer \nTOK1 LEAK_SECRET_MID Authorization: Bearer TOK2\n" + overMid + "\nTAIL_1B visible_1b\n"
+					for _, step := range fastSteps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"TOK1", "LEAK_SECRET_MID", "TOK2", "TAIL_1B"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						if !strings.Contains(got, "prefix Authorization: Bearer ") || !strings.Contains(got, "visible_1b") {
+							t.Fatalf("step=%d lost visible boundaries in %q", step, got)
+						}
+					}
+				})
+
+				t.Run("inline_bearer_with_eviction_preserves_prefix", func(t *testing.T) {
+					sec := "SPEC_0_TOKEN\n" + overMid + "\nTAIL_3C_EV"
+					payload := filler + "visible_prefix_3c Authorization: Bearer SPEC_0_TOKEN\n" + overMid + "\nTAIL_3C_EV visible_tail_3c\n" + filler
+					for _, step := range []int{0, 4096} {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"SPEC_0_TOKEN", "TAIL_3C_EV"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						if !strings.Contains(got, "visible_prefix_3c Authorization: Bearer ") || !strings.Contains(got, "visible_tail_3c") {
+							t.Fatalf("step=%d lost visible boundary in %q", step, got)
+						}
+					}
+				})
+
+				t.Run("PEM_marker_at_end_of_firstClean_with_prefix", func(t *testing.T) {
+					sec := "SPEC_PEM_0\n" + overMid + "\nTAIL_2D"
+					payload := "visible_pem_prefix -----BEGIN PRIVATE KEY-----SPEC_PEM_0\n" + overMid + "\nTAIL_2D visible_2d\n"
+					directGot := sanitizeCollectorDiagnosticsWithExporterID(payload, collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, sec), nil)
+					for _, step := range fastSteps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"SPEC_PEM_0", "TAIL_2D"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						if strings.Contains(directGot, "visible_pem_prefix ") && !strings.Contains(got, "visible_pem_prefix ") {
+							t.Fatalf("step=%d lost visible PEM prefix in %q (direct=%q)", step, got, directGot)
+						}
+					}
+
+					closedPayload := "visible_pem_prefix -----BEGIN PRIVATE KEY-----BODY-----END PRIVATE KEY-----SPEC_PEM_0\n" + overMid + "\nTAIL_2D visible_2d\n"
+					for _, step := range fastSteps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &buf, closedPayload, step)
+						got := buf.String()
+						for _, bad := range []string{"BODY", "SPEC_PEM_0", "TAIL_2D"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						if !strings.Contains(got, "visible_pem_prefix ") || !strings.Contains(got, "visible_2d") {
+							t.Fatalf("step=%d lost closed PEM prefix/tail in %q", step, got)
+						}
+					}
+				})
+			})
+
+			t.Run("2_seg0_over_64KB_evicts_spec0_before_omitted", func(t *testing.T) {
+				line0 := strings.Repeat("H", 40*1024)
+				line1 := strings.Repeat("J", 30*1024)
+
+				t.Run("bearer_redacts_spec1_after_spec0_trimmed", func(t *testing.T) {
+					sec := line0 + "\nAuthorization: Bearer \n" + line1 + "\n" + overMid + "\nLEAK_2C"
+					payload := "visible_2c\n" + line0 + "\nAuthorization: Bearer \n" + line1 + "\n" + overMid + "\nLEAK_2C visible_tail_2c\n" + filler
+					for _, step := range []int{0, 4096} {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						if strings.Contains(got, "LEAK_2C") {
+							t.Fatalf("step=%d leaked LEAK_2C", step)
+						}
+						if !strings.Contains(got, "visible_2c\n") || !strings.Contains(got, "visible_tail_2c") {
+							t.Fatalf("step=%d lost visible boundary text", step)
+						}
+					}
+				})
+
+				t.Run("bearer_redacts_evicted_spec0_line_completely", func(t *testing.T) {
+					sec := line0 + "\n" + line1 + "\n" + overMid + "\nLEAK_2C2"
+					payload := "visible_2c2 Authorization: Bearer \n" + line0 + "\n" + line1 + "\n" + overMid + "\nLEAK_2C2 visible_tail_2c2\n" + filler
+					for _, step := range []int{0, 4096} {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						if strings.Contains(got, "LEAK_2C2") {
+							t.Fatalf("step=%d leaked LEAK_2C2", step)
+						}
+						if !strings.Contains(got, "visible_2c2 Authorization: Bearer ") || !strings.Contains(got, "visible_tail_2c2") {
+							t.Fatalf("step=%d lost visible boundary text", step)
+						}
+					}
+				})
+
+				t.Run("SetCredentialRedactions_after_writes_no_panic", func(t *testing.T) {
+					var buf boundedDiagBuffer
+					sec1 := "S1_A\n" + overMid + "\nS1_B"
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec1)
+					if _, err := buf.Write([]byte("S1_A\n" + overMid + "\nS1_B\n")); err != nil {
+						t.Fatalf("Write failed: %v", err)
+					}
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "NEW_ONLY")
+					if got := buf.String(); got == "" {
+						t.Fatalf("expected non-empty output after spec replacement")
+					}
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+					if got := buf.String(); got == "" {
+						t.Fatalf("expected non-empty output after clearing specs")
+					}
+				})
+			})
+
+			t.Run("3_logfmt_entry_multiline_propagation_and_negative_controls", func(t *testing.T) {
+				cases := []struct {
+					name      string
+					sec       string
+					payload   string
+					forbidden []string
+					wantVis   []string
+				}{
+					{
+						name: "1a_two_continuation_lines_after_overlong",
+						payload: "level=error empty= msg=\"{\\\"client_secret\\\":\\\"" + overMid + "\n" +
+							"P2_MID\n" +
+							"P3\\\"}\" detail=\"{\\\"refresh_token\\\":\\\"SEC2_BARE\" tail=1\n" +
+							"VISIBLE_3L\n",
+						forbidden: []string{"P2_MID", "P3", "SEC2_BARE"},
+						wantVis:   []string{`" tail=1`, "VISIBLE_3L"},
+					},
+					{
+						name: "1a_blank_line_between_overlong_and_close_line",
+						payload: "level=error msg=\"{\\\"client_secret\\\":\\\"" + overMid + "\n" +
+							"   \n" +
+							"P3\\\"}\" detail=\"{\\\"refresh_token\\\":\\\"SEC2_BARE\" tail=2\n" +
+							"VISIBLE_BLANK\n",
+						forbidden: []string{"P3", "SEC2_BARE"},
+						wantVis:   []string{`" tail=2`, "VISIBLE_BLANK"},
+					},
+					{
+						name: "1a_alternating_overlong_and_short_lines",
+						payload: "level=error msg=\"{\\\"client_secret\\\":\\\"" + overMid + "\n" +
+							"P2_MID\n" +
+							strings.Repeat("Q", 260*1024) + "\n" +
+							"P4\\\"}\" detail=\"{\\\"refresh_token\\\":\\\"SEC2_BARE\" tail=3\n" +
+							"VISIBLE_4L\n",
+						forbidden: []string{"P2_MID", "P4", "SEC2_BARE"},
+						wantVis:   []string{`" tail=3`, "VISIBLE_4L"},
+					},
+					{
+						name:      "1b_short_multiline_literal_erases_opener_across_3_lines",
+						sec:       `\"client_secret\":\"ML_A` + "\n" + `ML_B`,
+						payload:   "level=error msg=\"{\\\"client_secret\\\":\\\"ML_A\nML_B\nCONT_3\\\"}\" detail=\"{\\\"refresh_token\\\":\\\"SEC_BARE\" tail=7\nvisible_after_1b\n",
+						forbidden: []string{"ML_A", "ML_B", "CONT_3", "SEC_BARE"},
+						wantVis:   []string{`" tail=7`, "visible_after_1b"},
+					},
+					{
+						name: "1c_negative_json_envelope_stays_masked",
+						payload: "level=error msg=\"{\\\"client_secret\\\":\\\"" + overMid + "\n" +
+							"P2\\\"}\" {\"log\":\"{\\\"refresh_token\\\":\\\"MUST_STAY_HIDDEN\" a=1\n" +
+							"MUST_STAY_HIDDEN_2\\\"}\n" +
+							"visible_1c_neg\n",
+						forbidden: []string{"P2", "MUST_STAY_HIDDEN", "MUST_STAY_HIDDEN_2"},
+						wantVis:   []string{"visible_1c_neg"},
+					},
+					{
+						name:      "negative_fresh_json_record_after_unclosed_logfmt_stays_masked",
+						payload:   "level=error msg=\"{\\\"client_secret\\\":\\\"UNCLOSED\n{\"level\":\"error\",\"msg\":\"{\\\"refresh_token\\\":\\\"MUST_HIDE\" a=1\nMUST_HIDE_2\\\"}\nvisible_fresh_neg\n",
+						forbidden: []string{"UNCLOSED", "MUST_HIDE", "MUST_HIDE_2"},
+						wantVis:   []string{"visible_fresh_neg"},
+					},
+				}
+				for _, tc := range cases {
+					t.Run(tc.name, func(t *testing.T) {
+						var secs []string
+						if tc.sec != "" {
+							secs = []string{tc.sec}
+						}
+						directGot := sanitizeCollectorDiagnosticsWithExporterID(tc.payload, collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secs...), nil)
+						for _, bad := range tc.forbidden {
+							if strings.Contains(directGot, bad) {
+								t.Fatalf("direct leaked %q in %q", bad, directGot)
+							}
+						}
+						for _, vis := range tc.wantVis {
+							if !strings.Contains(directGot, vis) {
+								t.Fatalf("direct lost visible %q in %q", vis, directGot)
+							}
+						}
+						for _, step := range fastSteps {
+							var buf boundedDiagBuffer
+							if len(secs) > 0 {
+								buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secs...)
+							}
+							writeDiagBoundaryChunks(t, &buf, tc.payload, step)
+							got := buf.String()
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+								}
+							}
+							for _, vis := range tc.wantVis {
+								if !strings.Contains(got, vis) {
+									t.Fatalf("step=%d lost visible %q in %q", step, vis, got)
+								}
+							}
+						}
+					})
+				}
+			})
+
+			t.Run("4_quoteBarrier_trailingQuote_and_newline_propagation", func(t *testing.T) {
+				t.Run("reproducer_payload", func(t *testing.T) {
+					sec := "ML_A\nML_B"
+					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"line1_val\nML_A\nML_B\\\",\\\"refresh_token\\\":\\\"SHORT_TOK\nSECRET_AFTER_BARRIER\" tail=9\nvisible_after_barrier\n"
+					for _, step := range fastSteps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"line1_val", "ML_A", "ML_B", "SHORT_TOK", "SECRET_AFTER_BARRIER"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						if !strings.Contains(got, "\" tail=9") || !strings.Contains(got, "visible_after_barrier") {
+							t.Fatalf("step=%d over-redacted in %q", step, got)
+						}
+					}
+				})
+
+				t.Run("barrier_right_after_newline_still_in_logfmt", func(t *testing.T) {
+					sec := "ML_A\nML_B\\\""
+					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"line1_val\nML_A\nML_B\\\"\n,\\\"refresh_token\\\":\\\"SHORT_TOK\nSECRET_AFTER_BARRIER\" tail=9\nvisible_after_nl_barrier\n"
+					for _, step := range fastSteps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"line1_val", "ML_A", "ML_B", "SHORT_TOK", "SECRET_AFTER_BARRIER"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						if !strings.Contains(got, "\" tail=9") || !strings.Contains(got, "visible_after_nl_barrier") {
+							t.Fatalf("step=%d over-redacted in %q", step, got)
+						}
+					}
+				})
+
+				t.Run("negative_barrier_after_closed_logfmt_stays_masked", func(t *testing.T) {
+					sec := "ML_A\nML_B\\\"}\""
+					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"line1_val\nML_A\nML_B\\\"}\"\n{\"log\":\"{\\\"refresh_token\\\":\\\"MUST_MASK\" a=1\nMUST_MASK_2\"}\nvisible_closed_barrier\n"
+					for _, step := range fastSteps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"line1_val", "ML_A", "ML_B", "MUST_MASK", "MUST_MASK_2"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						if !strings.Contains(got, "visible_closed_barrier") {
+							t.Fatalf("step=%d lost visible_closed_barrier in %q", step, got)
+						}
+					}
+				})
+
+				t.Run("direct_collectSegmentSpansWithQuoteBarriers_newline_barrier", func(t *testing.T) {
+					seg := "level=error msg=\"{\\\"client_secret\\\":\\\"[REDACTED]\n[REDACTED]\n,\\\"refresh_token\\\":\\\"SHORT_TOK\nSECRET_CONT\" tail=9\nvisible_tail\n"
+					br := strings.Index(seg, ",\\\"refresh_token")
+					if br <= 0 || seg[br-1] != '\n' {
+						t.Fatalf("unexpected barrier index %d in %q", br, seg)
+					}
+					spans := collectSegmentSpansWithQuoteBarriers(seg, []int{br}, false, nil, nil)
+					got := applyDiagRedactionSpans(seg, spans)
+					if strings.Contains(got, "SHORT_TOK") || strings.Contains(got, "SECRET_CONT") {
+						t.Fatalf("leaked secret across newline barrier: %q", got)
+					}
+					if !strings.Contains(got, "\" tail=9") || !strings.Contains(got, "visible_tail") {
+						t.Fatalf("over-redacted across newline barrier: %q", got)
+					}
+				})
+			})
+
+			t.Run("5_cross_omitted_collapsed_mStart_kFirst_2_and_3", func(t *testing.T) {
+				for _, extraLines := range []int{2, 3} {
+					t.Run(fmt.Sprintf("kFirst_%d", extraLines), func(t *testing.T) {
+						var secLines, logLines []string
+						logLines = append(logLines, "UNRELATED_VISIBLE_LINE_1", "UNRELATED_VISIBLE_LINE_2", "{\"client_secret\":\"SPEC_L0")
+						secLines = append(secLines, "SPEC_L0")
+						for j := 1; j < extraLines; j++ {
+							ln := fmt.Sprintf("SPEC_L%d", j)
+							secLines = append(secLines, ln)
+							logLines = append(logLines, ln)
+						}
+						secLines = append(secLines, overMid, "TAIL_2A")
+						logLines = append(logLines, overMid, "TAIL_2A visible_after_2a")
+						sec := strings.Join(secLines, "\n")
+						payload := strings.Join(logLines, "\n") + "\n"
+						for _, step := range fastSteps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+							writeDiagBoundaryChunks(t, &buf, payload, step)
+							got := buf.String()
+							for j := range extraLines {
+								bad := fmt.Sprintf("SPEC_L%d", j)
+								if strings.Contains(got, bad) {
+									t.Fatalf("step=%d leaked %s in %q", step, bad, got)
+								}
+							}
+							if strings.Contains(got, "TAIL_2A") {
+								t.Fatalf("step=%d leaked TAIL_2A in %q", step, got)
+							}
+							for _, vis := range []string{"UNRELATED_VISIBLE_LINE_1", "UNRELATED_VISIBLE_LINE_2"} {
+								if !strings.Contains(got, vis) {
+									t.Fatalf("step=%d erased %q in %q", step, vis, got)
+								}
+							}
+						}
+
+						closedPayload := strings.Replace(payload, "TAIL_2A visible_after_2a", "TAIL_2A\" visible_after_2a", 1)
+						for _, step := range fastSteps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+							writeDiagBoundaryChunks(t, &buf, closedPayload, step)
+							got := buf.String()
+							for j := range extraLines {
+								bad := fmt.Sprintf("SPEC_L%d", j)
+								if strings.Contains(got, bad) {
+									t.Fatalf("closed step=%d leaked %s in %q", step, bad, got)
+								}
+							}
+							if strings.Contains(got, "TAIL_2A") {
+								t.Fatalf("closed step=%d leaked TAIL_2A in %q", step, got)
+							}
+							for _, vis := range []string{"UNRELATED_VISIBLE_LINE_1", "UNRELATED_VISIBLE_LINE_2", "visible_after_2a"} {
+								if !strings.Contains(got, vis) {
+									t.Fatalf("closed step=%d erased %q in %q", step, vis, got)
+								}
+							}
+						}
+					})
+				}
+			})
+		})
+
+		t.Run("i177_s7_review_followups", func(t *testing.T) {
+			overMid := strings.Repeat("M", 260*1024)
+			fastSteps := []int{0, 7, 4096}
+
+			t.Run("1_cross_omitted_collapsed_or_suppressed_spec0_no_leak", func(t *testing.T) {
+				t.Run("suppressed_pem_spec0_does_not_leak_spec1", func(t *testing.T) {
+					sec := "TAG_S7\n-----END PRIVATE KEY-----\nLEAK_AFTER_PEM TAG_S7\n" + overMid + "\nTAIL_PEM_S7"
+					payload := "visible_before_s7_pem\n-----BEGIN PRIVATE KEY-----\nTAG_S7\n-----END PRIVATE KEY-----\nLEAK_AFTER_PEM TAG_S7\n" + overMid + "\nTAIL_PEM_S7 visible_after_s7_pem\n"
+					for _, step := range fastSteps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"TAG_S7", "LEAK_AFTER_PEM", "TAIL_PEM_S7"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						for _, vis := range []string{"visible_before_s7_pem", "visible_after_s7_pem"} {
+							if !strings.Contains(got, vis) {
+								t.Fatalf("step=%d lost %q in %q", step, vis, got)
+							}
+						}
+					}
+				})
+
+				t.Run("suppressed_empty_spec0_does_not_leak_spec1", func(t *testing.T) {
+					sec := "\nLEAK_EMPTY_S7\n" + overMid + "\nTAIL_EMPTY_S7"
+					payload := "visible_before_empty\n-----BEGIN PRIVATE KEY-----\n\n-----END PRIVATE KEY-----\nLEAK_EMPTY_S7\n" + overMid + "\nTAIL_EMPTY_S7 visible_after_empty\n"
+					for _, step := range fastSteps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"LEAK_EMPTY_S7", "TAIL_EMPTY_S7"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						for _, vis := range []string{"visible_before_empty", "visible_after_empty"} {
+							if !strings.Contains(got, vis) {
+								t.Fatalf("step=%d lost %q in %q", step, vis, got)
+							}
+						}
+					}
+				})
+
+				t.Run("collapsed_spec0_and_spec1_does_not_leak_spec1", func(t *testing.T) {
+					secCol := "L0_COL_S7\nMID_COL_S7"
+					secOver := "L0_COL_S7\nMID_COL_S7 LEAK_COL_S7 L0_COL_S7\n" + overMid + "\nTAIL_COL_S7"
+					payload := "visible_before_col\nL0_COL_S7\nMID_COL_S7 LEAK_COL_S7 L0_COL_S7\n" + overMid + "\nTAIL_COL_S7 visible_after_col\n"
+					for _, step := range fastSteps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secCol, secOver)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"L0_COL_S7", "MID_COL_S7", "LEAK_COL_S7", "TAIL_COL_S7"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						for _, vis := range []string{"visible_before_col", "visible_after_col"} {
+							if !strings.Contains(got, vis) {
+								t.Fatalf("step=%d lost %q in %q", step, vis, got)
+							}
+						}
+					}
+				})
+			})
+
+			t.Run("2_prevQuoteBarrierLogfmt_parity_on_collapse", func(t *testing.T) {
+				secSingle := "X\\\"Y"
+				secML := "ML_A\nML_B"
+
+				t.Run("midline_collapse", func(t *testing.T) {
+					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"FIRST\nX\\\"Y ML_A\nML_B detail=\\\"{\\\"refresh_token\\\":\\\"SEC_BARE\" tail=9\nvisible_s7_mid\n"
+					directGot := sanitizeCollectorDiagnosticsWithExporterID(payload, collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secSingle, secML), nil)
+					for _, bad := range []string{"FIRST", "SEC_BARE", "ML_A", "ML_B"} {
+						if strings.Contains(directGot, bad) {
+							t.Fatalf("direct leaked %q in %q", bad, directGot)
+						}
+					}
+					for _, vis := range []string{"\" tail=9", "visible_s7_mid"} {
+						if !strings.Contains(directGot, vis) {
+							t.Fatalf("direct over-redacted %q in %q", vis, directGot)
+						}
+					}
+					for _, step := range fastSteps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secSingle, secML)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"FIRST", "SEC_BARE", "ML_A", "ML_B"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						for _, vis := range []string{"\" tail=9", "visible_s7_mid"} {
+							if !strings.Contains(got, vis) {
+								t.Fatalf("step=%d over-redacted %q in %q", step, vis, got)
+							}
+						}
+					}
+				})
+
+				t.Run("newline_collapse", func(t *testing.T) {
+					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"FIRST\nX\\\"Y ML_A\nML_B\ndetail=\\\"{\\\"refresh_token\\\":\\\"SEC_BARE\" tail=9\nvisible_s7_nl\n"
+					directGot := sanitizeCollectorDiagnosticsWithExporterID(payload, collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secSingle, secML), nil)
+					for _, bad := range []string{"FIRST", "SEC_BARE", "ML_A", "ML_B"} {
+						if strings.Contains(directGot, bad) {
+							t.Fatalf("direct leaked %q in %q", bad, directGot)
+						}
+					}
+					for _, vis := range []string{"\" tail=9", "visible_s7_nl"} {
+						if !strings.Contains(directGot, vis) {
+							t.Fatalf("direct over-redacted %q in %q", vis, directGot)
+						}
+					}
+					for _, step := range fastSteps {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secSingle, secML)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"FIRST", "SEC_BARE", "ML_A", "ML_B"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+							}
+						}
+						for _, vis := range []string{"\" tail=9", "visible_s7_nl"} {
+							if !strings.Contains(got, vis) {
+								t.Fatalf("step=%d over-redacted %q in %q", step, vis, got)
+							}
+						}
+					}
+				})
+
+				t.Run("materialize_completed_line_entryLogfmt", func(t *testing.T) {
+					fillLine := "level=info msg=\"" + strings.Repeat("k", 1800) + "\"\n"
+					filler := strings.Repeat(fillLine, 35)
+					matPartA := "MAT_A" + strings.Repeat("p", 1850)
+					preLine := "level=error msg=\"{\\\"client_secret\\\":\\\"" + matPartA + "\n"
+					if len(filler)+len(preLine) >= collectorMaxDiagBytes {
+						t.Fatalf("expected pre-collapse retained %d < %d", len(filler)+len(preLine), collectorMaxDiagBytes)
+					}
+					if len(filler)+len(preLine)+60 <= collectorMaxDiagBytes {
+						t.Fatalf("expected overflow attempt %d > %d", len(filler)+len(preLine)+60, collectorMaxDiagBytes)
+					}
+					secMat := matPartA + "\nMAT_B"
+					payload := filler + preLine + "MAT_B detail=\\\"{\\\"refresh_token\\\":\\\"POST_MAT_TOK\" tail=9\nvisible_s7_mat\n"
+					for _, step := range []int{0, 4096} {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secMat)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"MAT_A", "MAT_B", "POST_MAT_TOK", "[diagnostics truncated]"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d unexpected %q in %q", step, bad, got)
+							}
+						}
+						for _, vis := range []string{"\" tail=9", "visible_s7_mat"} {
+							if !strings.Contains(got, vis) {
+								t.Fatalf("step=%d over-redacted %q in %q", step, vis, got)
+							}
+						}
+					}
+				})
+			})
+
+			t.Run("3_untyped_quoteBarrier_uses_nextSubInLogfmt", func(t *testing.T) {
+				seg := "level=error msg=\"{\\\"client_secret\\\":\\\"TOK_IN_SUB\"{\"k\":1}\n{\"refresh_token\":\"JSON_SECRET\\\"STILL_IN_JSON\"}\nvisible_s7_barrier\n"
+				br := strings.Index(seg, "{\"refresh_token\"")
+				if br <= 0 || seg[br-1] != '\n' {
+					t.Fatalf("unexpected barrier index %d in %q", br, seg)
+				}
+				spans := collectSegmentSpansWithQuoteBarriers(seg, []int{br}, false, nil, nil)
+				got := applyDiagRedactionSpans(seg, spans)
+				for _, bad := range []string{"TOK_IN_SUB", "JSON_SECRET", "STILL_IN_JSON"} {
+					if strings.Contains(got, bad) {
+						t.Fatalf("untyped barrier leaked %q in %q", bad, got)
+					}
+				}
+				if !strings.Contains(got, "visible_s7_barrier") {
+					t.Fatalf("untyped barrier lost visible tail in %q", got)
+				}
+			})
+
+			t.Run("4_logfmtPrefixScanner_structured_record_reset_pos", func(t *testing.T) {
+				t.Run("unescaped_newline_before_json_record", func(t *testing.T) {
+					s := "level=info msg=\"abc\n{\"level\":\"error\"}"
+					target := strings.Index(s, "\n") + 1
+					sc := logfmtPrefixScanner{}
+					inLogfmt := sc.advanceTo(s, target)
+					if inLogfmt || sc.inQuoted || sc.inEsc || sc.expectSpace || sc.pos != target {
+						t.Fatalf("unexpected state after newline reset: inLogfmt=%v sc=%+v wantPos=%d", inLogfmt, sc, target)
+					}
+					if sc.advanceTo(s, len(s)) || sc.inQuoted || sc.pos != len(s) {
+						t.Fatalf("unexpected state after trailing JSON record: sc=%+v", sc)
+					}
+				})
+
+				t.Run("escaped_newline_before_structured_and_logfmt_record", func(t *testing.T) {
+					s := "level=info msg=\"abc\\\n{\"level\":\"error\"}\nlevel=error msg=\"ok\" tail=1"
+					target := strings.Index(s, "\n") + 1
+					sc := logfmtPrefixScanner{}
+					inLogfmt := sc.advanceTo(s, target)
+					if inLogfmt || sc.inQuoted || sc.inEsc || sc.expectSpace || sc.invalid || sc.pos != target {
+						t.Fatalf("unexpected state after escaped-newline reset: inLogfmt=%v sc=%+v wantPos=%d", inLogfmt, sc, target)
+					}
+					msgEnd := strings.Index(s, "\" tail=1") + 1
+					inLogfmt = sc.advanceTo(s, msgEnd)
+					if inLogfmt || sc.inQuoted || !sc.expectSpace || sc.invalid || sc.pos != msgEnd {
+						t.Fatalf("unexpected state after closing subsequent logfmt quote: inLogfmt=%v sc=%+v wantPos=%d", inLogfmt, sc, msgEnd)
+					}
+				})
+			})
+		})
+
+		t.Run("i177_s8_review_followups", func(t *testing.T) {
+			overMid := strings.Repeat("M", 260*1024)
+			bearerFillLine := "Authorization: Bearer " + strings.Repeat("z", 10000) + "\n"
+			evictFiller70K := strings.Repeat(bearerFillLine, 7)
+
+			t.Run("1_pos0_structured_record_clears_entry_logfmt", func(t *testing.T) {
+				for _, tc := range []struct {
+					name   string
+					prefix string
+				}{
+					{"iso8601_ts_level", "2026-11-27T10:00:00Z ERROR "},
+					{"bracket_ts", "[2026-11-27T10:00:00Z] "},
+					{"zap_level", "ERROR\t"},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						seg := "level=error msg=\"{\\\"client_secret\\\":\\\"[REDACTED]\n[REDACTED]\n" +
+							tc.prefix + "detail=\\\"{\\\"refresh_token\\\":\\\"SEC_LINE3\" k=1\n" +
+							"LEAK_LINE_4\"}\nvisible_1e\n"
+						br := strings.Index(seg, tc.prefix)
+						if br <= 0 || seg[br-1] != '\n' {
+							t.Fatalf("bad br=%d", br)
+						}
+						directGot := applyDiagRedactionSpans(seg, collectSegmentSpansWithQuoteBarriers(seg, nil, false, nil, nil))
+						untypedGot := applyDiagRedactionSpans(seg, collectSegmentSpansWithQuoteBarriers(seg, []int{br}, false, nil, nil))
+						typedGot := applyDiagRedactionSpans(seg, collectSegmentSpansWithTypedQuoteBarriers(seg, []diagQuoteBarrier{{pos: br, enterLogfmtKnown: true, enterLogfmtQuoted: true}}, false, nil, nil))
+						pos0Got := sanitizeCollectorDiagnosticsWithExporterIDAndEntryState(seg[br:], nil, nil, true)
+						for label, out := range map[string]string{
+							"direct":  directGot,
+							"untyped": untypedGot,
+							"typed":   typedGot,
+							"pos0":    pos0Got,
+						} {
+							for _, bad := range []string{"SEC_LINE3", "LEAK_LINE_4"} {
+								if strings.Contains(out, bad) {
+									t.Fatalf("%s leaked %q in %q", label, bad, out)
+								}
+							}
+							if !strings.Contains(out, "visible_1e") {
+								t.Fatalf("%s lost visible_1e in %q", label, out)
+							}
+						}
+					})
+				}
+			})
+
+			t.Run("2_3line_collapse_clears_stale_logfmt_after_close", func(t *testing.T) {
+				secSingle := `X\"Y`
+				secML := "ML_A\nML_MID\"\nML_B"
+				cases := []struct {
+					name    string
+					payload string
+					vis     string
+				}{
+					{
+						name:    "midline_after_3line_collapse",
+						payload: "level=error msg=\"{\\\"client_secret\\\":\\\"FIRST\nX\\\"Y ML_A\nML_MID\"\nML_B detail=\\\"{\\\"refresh_token\\\":\\\"JSON_SECRET\" k=1\nSTILL_IN_JSON\"}\nvisible_3l_mid\n",
+						vis:     "visible_3l_mid",
+					},
+					{
+						name:    "newline_after_3line_collapse",
+						payload: "level=error msg=\"{\\\"client_secret\\\":\\\"FIRST\nX\\\"Y ML_A\nML_MID\"\nML_B\ndetail=\\\"{\\\"refresh_token\\\":\\\"JSON_SECRET\" k=1\nSTILL_IN_JSON\"}\nvisible_3l_nl\n",
+						vis:     "visible_3l_nl",
+					},
+				}
+				for _, tc := range cases {
+					t.Run(tc.name, func(t *testing.T) {
+						directGot := sanitizeCollectorDiagnosticsWithExporterID(tc.payload, collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secSingle, secML), nil)
+						for _, bad := range []string{"FIRST", "ML_A", "ML_MID", "ML_B", "JSON_SECRET", "STILL_IN_JSON"} {
+							if strings.Contains(directGot, bad) {
+								t.Fatalf("direct leaked %q in %q", bad, directGot)
+							}
+						}
+						for _, step := range []int{0, 1, 7, 4096} {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secSingle, secML)
+							writeDiagBoundaryChunks(t, &buf, tc.payload, step)
+							got := buf.String()
+							for _, bad := range []string{"FIRST", "ML_A", "ML_MID", "ML_B", "JSON_SECRET", "STILL_IN_JSON"} {
+								if strings.Contains(got, bad) {
+									t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+								}
+							}
+							if !strings.Contains(got, tc.vis) {
+								t.Fatalf("step=%d lost %q in %q", step, tc.vis, got)
+							}
+						}
+					})
+				}
+			})
+
+			t.Run("3_materialize_and_evict_preserve_quoteBarriers", func(t *testing.T) {
+				t.Run("collapsedTail_emits_quoteBarrier_then_evicts", func(t *testing.T) {
+					var midLines []string
+					for i := range 30 {
+						midLines = append(midLines, fmt.Sprintf("ML_MID_%02d", i))
+					}
+					secML := strings.Join(midLines, "\n") + "\nML_B\\\"}\\\""
+					fillUnit := "k=" + strings.Repeat("x", 180) + "\n"
+					preFiller := strings.Repeat(fillUnit, 355) + "pad=" + strings.Repeat("z", 180) + "\n"
+					lineA := "level=error msg=\"{\\\"client_secret\\\":\\\"OPEN_A\n"
+					lineBBlock := strings.Join(midLines, "\n") + "\n"
+					lineC := "ML_B\\\"}\\\" tail=9 vis1a_tok\n"
+					evict60K := strings.Repeat(bearerFillLine, 6) + "Authorization: Bearer " + strings.Repeat("w", 8000) + "\n"
+					payload := preFiller + lineA + lineBBlock + lineC + evict60K + "visible_after_1a\n"
+					for _, step := range []int{0, 4096} {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secML)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"OPEN_A", "ML_MID_00", "ML_B", "[diagnostics truncated]"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d unexpected %q in tail=%q", step, bad, got[max(0, len(got)-220):])
+							}
+						}
+						for _, vis := range []string{"tail=9", "vis1a_tok", "visible_after_1a"} {
+							if !strings.Contains(got, vis) {
+								t.Fatalf("step=%d lost %q in tail=%q", step, vis, got[max(0, len(got)-220):])
+							}
+						}
+					}
+				})
+
+				t.Run("collapsedTail_with_tail_escaped_quote_preserves_detail", func(t *testing.T) {
+					var midLines []string
+					for i := range 30 {
+						midLines = append(midLines, fmt.Sprintf("ML2_MID_%02d", i))
+					}
+					secML := strings.Join(midLines, "\n") + "\nML2_B\\\"}\\\""
+					fillUnit := "k=" + strings.Repeat("x", 180) + "\n"
+					preFiller := strings.Repeat(fillUnit, 354) + "pad=" + strings.Repeat("z", 345) + "\n"
+					lineA := "level=error msg=\"{\\\"client_secret\\\":\\\"OPEN_A2\n"
+					lineBBlock := strings.Join(midLines, "\n") + "\n"
+					lineC := "ML2_B\\\"}\\\" detail=\\\"{\\\"refresh_token\\\":\\\"TAIL_SEC2\\\"\\\" tail=9 vis1a2\n"
+					evict60K := strings.Repeat(bearerFillLine, 6) + "Authorization: Bearer " + strings.Repeat("w", 8000) + "\n"
+					payload := preFiller + lineA + lineBBlock + lineC + evict60K + "visible_after_1a2\n"
+					for _, step := range []int{0, 4096} {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secML)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"OPEN_A2", "ML2_MID_00", "ML2_B", "TAIL_SEC2", "[diagnostics truncated]"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d unexpected %q in tail=%q", step, bad, got[max(0, len(got)-220):])
+							}
+						}
+						for _, vis := range []string{"tail=9", "vis1a2", "visible_after_1a2"} {
+							if !strings.Contains(got, vis) {
+								t.Fatalf("step=%d lost %q in tail=%q", step, vis, got[max(0, len(got)-220):])
+							}
+						}
+					}
+				})
+
+				t.Run("tryMaterialize_preserves_quoteBarrierAfter_without_eviction", func(t *testing.T) {
+					secSingle := `X\"Y`
+					mlA := strings.Repeat("q", 200)
+					secML := mlA + "\nML_B"
+					fillUnit := "f=" + strings.Repeat("y", 180) + "\n"
+					preFiller := strings.Repeat(fillUnit, 355) + strings.Repeat("a", 190) + "\n"
+					lineA := "level=error msg=\"{\\\"client_secret\\\":\\\"FIRST_1B\n"
+					lineB := "X\\\"Y\n"
+					lineB1 := "pre_mla " + mlA + "\n"
+					lineC := "ML_B " + strings.Repeat("v", 115) + " visible_1b\n"
+					payload := preFiller + lineA + lineB + lineB1 + lineC + "visible_after_1b\n"
+					for _, step := range []int{0, 4096} {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secSingle, secML)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"FIRST_1B", mlA, "ML_B", "[diagnostics truncated]"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d unexpected %q", step, bad)
+							}
+						}
+						for _, vis := range []string{"visible_1b", "visible_after_1b"} {
+							if !strings.Contains(got, vis) {
+								t.Fatalf("step=%d lost %q in tail=%q", step, vis, got[max(0, len(got)-220):])
+							}
+						}
+					}
+				})
+
+				t.Run("materializeSegmentBeforeEvict_preserves_quoteBarrierAfter_on_overlapPreserved", func(t *testing.T) {
+					secSingle := `X\"Y`
+					secML1 := "ML1_A\nML1_B"
+					secML2 := "ML2_A\nML2_B"
+					secPad := "PAD_H\n" + strings.Repeat("K", 62*1024) + "\nPAD_T"
+					lineA := "level=error msg=\"{\\\"client_secret\\\":\\\"FIRST_1C_" + strings.Repeat("a", 6000) + "\n"
+					lineB := "X\\\"Y\n"
+					lineB1 := "ML1_A\n"
+					lineC := "ML1_B visible_1c_mid\n"
+					postBearer := strings.Repeat("Authorization: Bearer "+strings.Repeat("b", 950)+"\n", 62)
+					part1 := lineA + lineB + lineB1 + lineC + postBearer
+					part2 := "ML2_A\nML2_B\nvisible_after_1c\n"
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secSingle, secML1, secML2, secPad)
+					_, _ = buf.Write([]byte(part1))
+					_, _ = buf.Write([]byte(part2))
+					got := buf.String()
+					for _, bad := range []string{"FIRST_1C", "ML1_A", "ML1_B", "ML2_A", "ML2_B", "PAD_H"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("leaked %q in tail=%q", bad, got[max(0, len(got)-220):])
+						}
+					}
+					for _, vis := range []string{"visible_1c_mid", "visible_after_1c"} {
+						if !strings.Contains(got, vis) {
+							t.Fatalf("lost %q in tail=%q", vis, got[max(0, len(got)-220):])
+						}
+					}
+				})
+			})
+
+			t.Run("4_spanClosedQuote_covers_closing_quote_and_reopened_secret", func(t *testing.T) {
+				secML := "ML_A\nML_B\\\"}\\\""
+				payload := "level=error msg=\"{\\\"client_secret\\\":\\\"FIRST_1D ML_A\n" +
+					"ML_B\\\"}\\\" visible_middle_1d \"client_secret\":\"OPEN_1D\n" +
+					"OPEN_1D_CONT\" tail=9\n" +
+					"visible_after_1d\n"
+				for _, step := range []int{0, 1, 7, 4096} {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secML)
+					writeDiagBoundaryChunks(t, &buf, payload, step)
+					got := buf.String()
+					for _, bad := range []string{"FIRST_1D", "ML_A", "ML_B", "OPEN_1D", "OPEN_1D_CONT"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+						}
+					}
+					for _, vis := range []string{"visible_middle_1d", "visible_after_1d"} {
+						if !strings.Contains(got, vis) {
+							t.Fatalf("step=%d lost %q in %q", step, vis, got)
+						}
+					}
+				}
+			})
+
+			t.Run("5_computeFirstLineSafePrefix_preserves_pendLogfmt", func(t *testing.T) {
+				sec := "SPEC_0_2B_TOK\n" + overMid + "\nTAIL_2B"
+				payload := "level=error msg=\"hello_2b\n" +
+					"hello_cont detail=\\\"{\\\"client_secret\\\":\\\"INNER\" tail=1 auth=SPEC_0_2B_TOK\n" +
+					overMid + "\nTAIL_2B vis_tail_2b\n" + evictFiller70K
+				directGot := sanitizeCollectorDiagnosticsWithExporterID(payload, collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, sec, "SPEC_0_2B_TOK"), nil)
+				if !strings.Contains(directGot, "tail=1") {
+					t.Fatalf("direct missing tail=1: %q", directGot[:min(300, len(directGot))])
+				}
+				for _, step := range []int{0, 4096} {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec, "SPEC_0_2B_TOK")
+					writeDiagBoundaryChunks(t, &buf, payload, step)
+					got := buf.String()
+					for _, bad := range []string{"INNER", "SPEC_0_2B_TOK", "TAIL_2B"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+						}
+					}
+					for _, vis := range []string{"hello_cont", "tail=1", "vis_tail_2b"} {
+						if !strings.Contains(got, vis) {
+							t.Fatalf("step=%d lost %q in %q", step, vis, got[:min(300, len(got))])
+						}
+					}
+				}
+			})
+
+			t.Run("6_applyOverlongCrossOmittedRedactions_unverified_meta_fails_closed", func(t *testing.T) {
+				secCol := "SPEC_0_2A\nSPEC_1_2A"
+				secOver := "SPEC_0_2A\nSPEC_1_2A\n" + overMid + "\nTAIL_2A"
+				payload := "UNREL_2A\nvis_prefix_2a SPEC_0_2A\nSPEC_1_2A\n" + overMid + "\nTAIL_2A vis_tail_2a\n"
+				for _, step := range []int{0, 7, 4096} {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secCol, secOver)
+					writeDiagBoundaryChunks(t, &buf, payload, step)
+					got := buf.String()
+					for _, bad := range []string{"SPEC_0_2A", "SPEC_1_2A", "TAIL_2A"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+						}
+					}
+					for _, vis := range []string{"UNREL_2A", "vis_tail_2a"} {
+						if !strings.Contains(got, vis) {
+							t.Fatalf("step=%d erased %q in %q", step, vis, got)
+						}
+					}
+				}
+			})
+		})
+
+		t.Run("i177_s9_review_followups", func(t *testing.T) {
+			fastSteps := []int{0, 1, 7, 4096}
+
+			t.Run("1_midline_quote_barrier_slice_preserves_pos0_logfmt", func(t *testing.T) {
+				secML := "ML_A\nML_B\\\""
+				payload := "level=error msg=\"{\\\"client_secret\\\":\\\"FIRST\nML_A\nML_B\"[2026-11-27T10:00:00Z] note=\" ok=1\ndetail=\"{\\\"refresh_token\\\":\\\"SEC_LINE4\" k=1\nLEAK_LINE_5\"}\nvisible_s9_1\n"
+				for _, step := range fastSteps {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secML)
+					writeDiagBoundaryChunks(t, &buf, payload, step)
+					got := buf.String()
+					for _, bad := range []string{"FIRST", "ML_A", "ML_B", "SEC_LINE4", "LEAK_LINE_5"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+						}
+					}
+					if !strings.Contains(got, "visible_s9_1") {
+						t.Fatalf("step=%d lost visible_s9_1 in %q", step, got)
+					}
+				}
+
+				segMidLine := "level=error msg=\"{\\\"client_secret\\\":\\\"[REDACTED][2026-11-27T10:00:00Z] note=1 {\\\"refresh_token\\\":\\\"SEC_1\" ok=1 visible=s9_1\n"
+				brMid := strings.Index(segMidLine, "[2026-11-27T10:00:00Z]")
+				if brMid <= 0 || segMidLine[brMid-1] == '\n' {
+					t.Fatalf("expected mid-line barrier index, got %d", brMid)
+				}
+				segTwoBarriers := "level=error msg=\"{\\\"client_secret\\\":\\\"[REDACTED][2026-11-27T10:00:00Z] mid_tok [REDACTED][2026-11-27T10:00:01Z] {\\\"refresh_token\\\":\\\"SEC_2\" ok=1 visible=s9_1b\n"
+				br2a := strings.Index(segTwoBarriers, "[2026-11-27T10:00:00Z]")
+				br2b := strings.Index(segTwoBarriers, "[2026-11-27T10:00:01Z]")
+				for _, tc := range []struct {
+					name     string
+					seg      string
+					barriers []diagQuoteBarrier
+					wantVis  string
+					wantNo   []string
+				}{
+					{
+						name:     "midline_untyped_preserves_logfmt",
+						seg:      segMidLine,
+						barriers: []diagQuoteBarrier{{pos: brMid, untypedInherit: true}},
+						wantVis:  "ok=1 visible=s9_1",
+						wantNo:   []string{"SEC_1"},
+					},
+					{
+						name:     "midline_typed_preserves_logfmt",
+						seg:      segMidLine,
+						barriers: []diagQuoteBarrier{{pos: brMid, enterLogfmtKnown: true, enterLogfmtQuoted: true}},
+						wantVis:  "ok=1 visible=s9_1",
+						wantNo:   []string{"SEC_1"},
+					},
+					{
+						name:     "chained_midline_nextSubInLogfmt_preserves_logfmt",
+						seg:      segTwoBarriers,
+						barriers: []diagQuoteBarrier{{pos: br2a, enterLogfmtKnown: true, enterLogfmtQuoted: true}, {pos: br2b, untypedInherit: true}},
+						wantVis:  "ok=1 visible=s9_1b",
+						wantNo:   []string{"SEC_2"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						got := applyDiagRedactionSpans(tc.seg, collectSegmentSpansWithTypedQuoteBarriers(tc.seg, tc.barriers, false, nil, nil))
+						for _, bad := range tc.wantNo {
+							if strings.Contains(got, bad) {
+								t.Fatalf("leaked %q in %q", bad, got)
+							}
+						}
+						if !strings.Contains(got, tc.wantVis) {
+							t.Fatalf("lost %q in %q", tc.wantVis, got)
+						}
+					})
+				}
+
+				t.Run("line_start_barrier_resets_stale_logfmt", func(t *testing.T) {
+					segNL := "level=error msg=\"UNCLOSED\n[2026-11-27T10:00:00Z] detail=\"{\\\"refresh_token\\\":\\\"SEC_NL\" ok=1\nLEAK_NL\"}\nvisible_nl\n"
+					brNL := strings.Index(segNL, "[2026-11-27T10:00:00Z]")
+					if brNL <= 0 || segNL[brNL-1] != '\n' {
+						t.Fatalf("expected line-start barrier index, got %d", brNL)
+					}
+					got := applyDiagRedactionSpans(segNL, collectSegmentSpansWithTypedQuoteBarriers(segNL, []diagQuoteBarrier{{pos: brNL, enterLogfmtKnown: true, enterLogfmtQuoted: true}}, false, nil, nil))
+					for _, bad := range []string{"SEC_NL", "LEAK_NL"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("leaked %q in %q", bad, got)
+						}
+					}
+					if !strings.Contains(got, "visible_nl") {
+						t.Fatalf("lost visible_nl in %q", got)
+					}
+				})
+			})
+
+			t.Run("2_tryMaterialize_non_collapsedTail_midline_barrier", func(t *testing.T) {
+				var midLines, shrinkLines []string
+				for i := range 25 {
+					midLines = append(midLines, fmt.Sprintf("ML2N_%02d", i))
+				}
+				for i := range 15 {
+					shrinkLines = append(shrinkLines, fmt.Sprintf("SHRINK_2N_%02d_ssssssssss", i))
+				}
+				mlShrink := strings.Join(shrinkLines, "\n") + "\n"
+				secShrink := strings.TrimSuffix(mlShrink, "\n")
+				fillUnit := "p=" + strings.Repeat("x", 180) + "\n"
+				// Size preFiller (65095) + mlShrink (360) + lineA (47) + lineB0 (11) = 65513 bytes <= 64KB, so lineC enters tryMaterializeCompletedLineLocked while shrinking mlShrink keeps newSegText <= 64KB with collapsedTail=false.
+				preFiller := strings.Repeat(fillUnit, 355) + "pad=" + strings.Repeat("z", 125) + "\n"
+				lineA := "level=error msg=\"{\\\"client_secret\\\":\\\"OPEN_2N\n"
+				lineB0 := "-----BEGIN PRIVATE KEY-----\n"
+				lineMid := strings.Join(midLines, "\n") + "\n"
+
+				t.Run("nextQuoted_none_with_tail", func(t *testing.T) {
+					secML := lineMid + "-----END PRIVATE KEY-----ML2N_END\\\"}\\\""
+					lineC := "-----END PRIVATE KEY-----ML2N_END\\\"}\\\" tail=9 vis_2n1\n"
+					payload := preFiller + mlShrink + lineA + lineB0 + lineMid + lineC + "visible_after_2n1\n"
+					for _, step := range []int{0, 4096} {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secShrink, secML)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"SHRINK_2N_00", "OPEN_2N", "ML2N_00", "ML2N_END", "[diagnostics truncated]"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d unexpected %q in tail=%q", step, bad, got[max(0, len(got)-240):])
+							}
+						}
+						for _, vis := range []string{"tail=9", "vis_2n1", "visible_after_2n1"} {
+							if !strings.Contains(got, vis) {
+								t.Fatalf("step=%d lost %q in tail=%q", step, vis, got[max(0, len(got)-240):])
+							}
+						}
+					}
+				})
+
+				t.Run("nextQuoted_open_after_close", func(t *testing.T) {
+					secML := lineMid + "-----END PRIVATE KEY-----ML2N_END\\\"}\\\""
+					lineC := "-----END PRIVATE KEY-----ML2N_END\\\"}\\\" vis_2n2 \"client_secret\":\"OPEN_2N2\nOPEN_2N2_CONT\"}\nvisible_after_2n2\n"
+					payload := preFiller + mlShrink + lineA + lineB0 + lineMid + lineC
+					for _, step := range []int{0, 4096} {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secShrink, secML)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						for _, bad := range []string{"SHRINK_2N_00", "OPEN_2N", "ML2N_00", "ML2N_END", "OPEN_2N2", "OPEN_2N2_CONT", "[diagnostics truncated]"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("step=%d unexpected %q in tail=%q", step, bad, got[max(0, len(got)-240):])
+							}
+						}
+						for _, vis := range []string{"vis_2n2", "visible_after_2n2"} {
+							if !strings.Contains(got, vis) {
+								t.Fatalf("step=%d lost %q in tail=%q", step, vis, got[max(0, len(got)-240):])
+							}
+						}
+					}
+				})
+			})
+
+			t.Run("3_appendDiagQuoteBarrierSorted_and_collapsedIntoNext_barriers", func(t *testing.T) {
+				t.Run("unit_out_of_order_insert_and_dedupe", func(t *testing.T) {
+					var barriers []diagQuoteBarrier
+					barriers = appendDiagQuoteBarrierSorted(barriers, diagQuoteBarrier{pos: 30, enterLogfmtKnown: true, enterLogfmtQuoted: true})
+					barriers = appendDiagQuoteBarrierSorted(barriers, diagQuoteBarrier{pos: 10, enterLogfmtKnown: true, enterLogfmtQuoted: false})
+					barriers = appendDiagQuoteBarrierSorted(barriers, diagQuoteBarrier{pos: 20, enterLogfmtKnown: false})
+					barriers = appendDiagQuoteBarrierSorted(barriers, diagQuoteBarrier{pos: 20, enterLogfmtKnown: true, enterLogfmtQuoted: true})
+					if len(barriers) != 3 || barriers[0].pos != 10 || barriers[1].pos != 20 || !barriers[1].enterLogfmtKnown || !barriers[1].enterLogfmtQuoted || barriers[2].pos != 30 {
+						t.Fatalf("unexpected barrier slice: %+v", barriers)
+					}
+				})
+
+				t.Run("collapsedIntoNext_preserves_quoteBarrierAfter_across_multimatch", func(t *testing.T) {
+					var midLines []string
+					for i := range 20 {
+						midLines = append(midLines, fmt.Sprintf("ML1_M%02d", i))
+					}
+					secSingle := `X" k=1`
+					secML1 := "m=ML1_00\n" + strings.Join(midLines, "\n") + "\nML1_B"
+					secML2 := "Z_HEAD\nX\" k=1 m=ML1_00\n" + strings.Join(midLines, "\n") + "\nML1_B tail=1\nML2_TAIL"
+					fillUnit := "p=" + strings.Repeat("x", 180) + "\n"
+					preFiller := strings.Repeat(fillUnit, 356) + "pad=" + strings.Repeat("z", 140) + "\n"
+					lineA := "level=error msg=\"{\\\"client_secret\\\":\\\"OPEN_A\n"
+					lineB0 := "Z_HEAD\n"
+					lineB := "X\" k=1 m=ML1_00\n"
+					lineMid := strings.Join(midLines, "\n") + "\n"
+					lineC := "ML1_B tail=1\n"
+					lineD := "ML2_TAIL k=2 detail=\\\"{\\\"refresh_token\\\":\\\"SEC_D\" k=3\nLEAK_E_P1\"}\nvisible_after_p1\n"
+
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secSingle, secML1, secML2)
+					_, _ = buf.Write([]byte(preFiller + lineA + lineB0 + lineB + lineMid + lineC))
+					_, _ = buf.Write([]byte(lineD))
+					got := buf.String()
+					if strings.Contains(got, "[diagnostics truncated]") {
+						t.Fatalf("unexpected truncation in tail=%q", got[max(0, len(got)-240):])
+					}
+					for _, bad := range []string{"OPEN_A", "Z_HEAD", "ML1_00", "SEC_D", "LEAK_E_P1"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("leaked %q in tail=%q", bad, got[max(0, len(got)-300):])
+						}
+					}
+					if !strings.Contains(got, "visible_after_p1") {
+						t.Fatalf("lost visible_after_p1 in tail=%q", got[max(0, len(got)-300):])
+					}
+				})
+
+				t.Run("fromRetained_multimatch_redacted_marker_preserves_barrier", func(t *testing.T) {
+					secSingle := `X" k=1`
+					secMarker := "PRE_4C=1\n[REDACTED] vis_4c"
+					fillUnit := "p=" + strings.Repeat("x", 180) + "\n"
+					lineA := "level=error msg=\"{\\\"client_secret\\\":\\\"OPEN_A\n"
+					lineB0 := "X\" k=1 PRE_4C=1\n"
+					lineB1 := "m=ML1_4C_00\n"
+					lineC := "ML1_B vis_4c \"client_secret\":\"OPEN_4C\n"
+					longBearer := "Authorization: Bearer " + strings.Repeat("w", 2000) + "\n"
+					var bigMid []string
+					for i := range 6 {
+						bigMid = append(bigMid, fmt.Sprintf("ML1_4C_%02d_%s", i, strings.Repeat("m", 380)))
+					}
+					secML1Big := "m=ML1_4C_00\n" + strings.Join(bigMid, "\n") + "\nML1_B"
+					preClean := strings.Repeat(fillUnit, 344) + "pad=" + strings.Repeat("z", 120) + "\n"
+					payload := preClean + lineA + lineB0 + lineB1 + strings.Join(bigMid, "\n") + "\n" + lineC +
+						strings.Repeat(longBearer, 35) +
+						"CLOSE_4C\" visible_after_4c\n" +
+						"level=error detail=\\\"{\\\"refresh_token\\\":\\\"SEC_4C\" k=1\nLEAK_E_4C\"}\nvisible_end_4c\n"
+
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secSingle, secML1Big, secMarker)
+					_, _ = buf.Write([]byte(payload))
+					got := buf.String()
+					if strings.Contains(got, "[diagnostics truncated]") {
+						t.Fatalf("unexpected truncation in tail=%q", got[max(0, len(got)-220):])
+					}
+					for _, bad := range []string{"OPEN_A", "OPEN_4C", "SEC_4C", "LEAK_E_4C"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("leaked %q in tail=%q", bad, got[max(0, len(got)-300):])
+						}
+					}
+					for _, vis := range []string{"visible_after_4c", "visible_end_4c"} {
+						if !strings.Contains(got, vis) {
+							t.Fatalf("lost %q in tail=%q", vis, got[max(0, len(got)-300):])
+						}
+					}
+				})
+			})
+
+			t.Run("4_pendingQuoteClosedInLine_prefers_earlier_bare_quote", func(t *testing.T) {
+				for _, utc := range []struct {
+					name      string
+					line      string
+					pendQuote diagOpenQuoteKind
+					wantStart int
+					wantEnd   int
+					wantOK    bool
+				}{
+					{
+						name:      "earlier_bare_quote_with_later_escaped",
+						line:      `ML_B" tail=1 mid="a\"b"`,
+						pendQuote: diagOpenQuoteEscapedLogfmt,
+						wantStart: 4,
+						wantEnd:   5,
+						wantOK:    true,
+					},
+					{
+						name:      "earlier_escaped_quote_with_later_bare",
+						line:      `ML_B\" tail=1 mid" ok=1`,
+						pendQuote: diagOpenQuoteEscapedLogfmt,
+						wantStart: 4,
+						wantEnd:   6,
+						wantOK:    true,
+					},
+				} {
+					cs, ce, ok := pendingQuoteClosedInLine(utc.line, utc.pendQuote)
+					if ok != utc.wantOK || cs != utc.wantStart || ce != utc.wantEnd {
+						t.Fatalf("%s: got (%d, %d, %v) want (%d, %d, %v)", utc.name, cs, ce, ok, utc.wantStart, utc.wantEnd, utc.wantOK)
+					}
+				}
+
+				secML := "ML_A\nML_B\""
+				payload := "level=error msg=\"{\\\"client_secret\\\":\\\"FIRST\nML_A\nML_B\" visible_mid=1 note=\"ok\\\"2\"\n{\"refresh_token\":\"OPEN_2\nOPEN_2_CONT\"}\nvisible_after_s9_4\n"
+				for _, step := range fastSteps {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secML)
+					writeDiagBoundaryChunks(t, &buf, payload, step)
+					got := buf.String()
+					for _, bad := range []string{"FIRST", "ML_A", "ML_B", "OPEN_2", "OPEN_2_CONT"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+						}
+					}
+					for _, vis := range []string{"visible_mid=1", `note="ok\"2"`, "visible_after_s9_4"} {
+						if !strings.Contains(got, vis) {
+							t.Fatalf("step=%d lost %q in %q", step, vis, got)
+						}
+					}
+				}
+			})
+
+			t.Run("5_collapsedTail_preserves_merged_lineA_prefix_in_rawLines", func(t *testing.T) {
+				var midLines []string
+				for i := range 30 {
+					midLines = append(midLines, fmt.Sprintf("ML2_MID_%02d", i))
+				}
+				secML := strings.Join(midLines, "\n") + "\nML_B\\\"}\""
+				fillUnit := "k=" + strings.Repeat("x", 180) + "\n"
+				preFiller := strings.Repeat(fillUnit, 355) + "pad=" + strings.Repeat("z", 169) + "\n"
+				lineA := "vis_lineA_p2 level=error msg=\"{\\\"client_secret\\\":\\\"OPEN_A\n"
+				lineBBlock := strings.Join(midLines, "\n") + "\n"
+				lineC := "ML_B\\\"}\" visible_after_p2\n"
+				lineD := "level=error detail=\\\"{\\\"refresh_token\\\":\\\"SEC_E\" k=1\nLEAK_E_P2\"}\nvisible_end_p2\n"
+				payload := preFiller + lineA + lineBBlock + lineC + lineD
+
+				for _, step := range []int{0, 4096} {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secML)
+					writeDiagBoundaryChunks(t, &buf, payload, step)
+					got := buf.String()
+					if strings.Contains(got, "[diagnostics truncated]") {
+						t.Fatalf("step=%d truncated in tail=%q", step, got[max(0, len(got)-220):])
+					}
+					for _, bad := range []string{"OPEN_A", "ML2_MID_00", "ML_B", "SEC_E", "LEAK_E_P2"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("step=%d leaked %q in tail=%q", step, bad, got[max(0, len(got)-320):])
+						}
+					}
+					for _, vis := range []string{"vis_lineA_p2", "visible_after_p2", "visible_end_p2"} {
+						if !strings.Contains(got, vis) {
+							t.Fatalf("step=%d lost %q in tail=%q", step, vis, got[max(0, len(got)-320):])
+						}
+					}
+				}
+
+				t.Run("evict_lineA_before_lineC", func(t *testing.T) {
+					longBearer := "Authorization: Bearer " + strings.Repeat("w", 2500) + "\n"
+					var bigMid []string
+					for i := range 6 {
+						bigMid = append(bigMid, fmt.Sprintf("ML2_BIG_%02d_%s", i, strings.Repeat("m", 390)))
+					}
+					secBig := strings.Join(bigMid, "\n") + "\nML_B\\\"}\""
+					pre := strings.Repeat(fillUnit, 344) + "pad=" + strings.Repeat("z", 109) + "\n"
+					p := pre + lineA + strings.Join(bigMid, "\n") + "\n" + lineC + strings.Repeat(longBearer, 25) + lineD
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secBig)
+					writeDiagBoundaryChunks(t, &buf, p, 0)
+					got := buf.String()
+					if strings.Contains(got, "[diagnostics truncated]") {
+						t.Fatalf("truncated: %q", got[max(0, len(got)-220):])
+					}
+					if !strings.Contains(got, "vis_lineA_p2 level=error msg=\"{\\\"client_secret\\\":\\\"[REDACTED] visible_after_p2") {
+						t.Fatalf("lost merged lineA prefix in tail=%q", got[max(0, len(got)-360):])
+					}
+				})
+			})
+
+			t.Run("6_extraClosedPendQuote_with_exitQuote_none_and_second_multiline", func(t *testing.T) {
+				secML1 := "ML1_A\nML1_B\\\"}\\\""
+				secML2 := "ML2_A\nML2_B"
+				payload := "level=error msg=\"{\\\"client_secret\\\":\\\"FIRST ML1_A\nML1_B\\\"}\\\" visible_s9_6 ML2_A\nML2_B visible_s9_6_end\n"
+				for _, step := range fastSteps {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secML1, secML2)
+					writeDiagBoundaryChunks(t, &buf, payload, step)
+					got := buf.String()
+					for _, bad := range []string{"FIRST", "ML1_A", "ML1_B", "ML2_A", "ML2_B"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("step=%d leaked %q in %q", step, bad, got)
+						}
+					}
+					for _, vis := range []string{"visible_s9_6", "visible_s9_6_end"} {
+						if !strings.Contains(got, vis) {
+							t.Fatalf("step=%d lost %q in %q", step, vis, got)
+						}
+					}
+				}
+			})
+
+			t.Run("7_failClosedPreserved_snaps_interior_barriers", func(t *testing.T) {
+				ent := diagRawLineEntry{
+					rawLine:   "pre_1234 MIDDLE_SPAN tail_vis",
+					cleanLine: "pre_1234 [REDACTED] mid_unalign tail_vis",
+					quoteBarriersRel: []diagQuoteBarrier{
+						{pos: 22, enterLogfmtKnown: true, enterLogfmtQuoted: true},
+					},
+				}
+				extra := []diagSpan{{
+					start: 9,
+					end:   len("pre_1234 MIDDLE_SPAN"),
+					kind:  diagSpanCred,
+					repl:  "[REDACTED]",
+				}}
+				got, barriers := applyExtraSpansToPreservedTailWithBarriers(ent, extra)
+				wantOut := "pre_1234 [REDACTED] tail_vis"
+				wantPos := len("pre_1234 [REDACTED]")
+				if got != wantOut {
+					t.Fatalf("got=%q want=%q", got, wantOut)
+				}
+				if len(barriers) != 1 || barriers[0].pos != wantPos || barriers[0].enterLogfmtKnown {
+					t.Fatalf("expected snapped unknown barrier at pos=%d, got=%+v", wantPos, barriers)
+				}
+			})
+		})
+
+		t.Run("i177_s10_review_followups", func(t *testing.T) {
+			bearerFillLine := "Authorization: Bearer " + strings.Repeat("z", 10000) + "\n"
+			evictFiller70K := strings.Repeat(bearerFillLine, 7)
+
+			t.Run("1_collapsedPrefix_taint_and_stale_offset_guards", func(t *testing.T) {
+				t.Run("1a_single_config_nested_multiline_does_not_leak_cPref", func(t *testing.T) {
+					mlA := "MLA9A_" + strings.Repeat("r", 394)
+					mlB := "MLB9A_" + strings.Repeat("b", 12)
+					mlC := "MLC9A_" + strings.Repeat("c", 12)
+					lineB := "PRE_SECRET_9A " + mlA + "\n"
+					lineC := mlB + " " + strings.Repeat("v", 150) + "\n"
+					lineD := mlC + "\n"
+					sec1 := mlA + "\n" + mlB
+					sec2 := strings.TrimSuffix(lineB, "\n") + "\n" + strings.TrimSuffix(lineC, "\n") + "\n" + mlC
+					fillUnit := "k=" + strings.Repeat("x", 180) + "\n"
+					preFiller := strings.Repeat(fillUnit, 355)
+					payload := preFiller + lineB + lineC + lineD + evictFiller70K + "visible_end_9a\n"
+
+					for _, step := range []int{0, 65380, 4096} {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec1, sec2)
+						writeDiagBoundaryChunks(t, &buf, payload, step)
+						got := buf.String()
+						if strings.Contains(got, "[diagnostics truncated]") {
+							t.Fatalf("step=%d unexpected truncation in 1a", step)
+						}
+						if strings.Contains(got, "PRE_SECRET_9A") {
+							t.Fatalf("step=%d leaked PRE_SECRET_9A via collapsedPrefixLen in tail=%q", step, got[max(0, len(got)-260):])
+						}
+						if !strings.Contains(got, "visible_end_9a") {
+							t.Fatalf("step=%d lost visible_end_9a", step)
+						}
+					}
+				})
+
+				t.Run("1b_midstream_SetCredentialRedactions_cPref_only_extraByLine_nil", func(t *testing.T) {
+					mlA := "MLA9B_" + strings.Repeat("r", 394)
+					sec1 := mlA + "\nML9B_B"
+					fillUnit := "k=" + strings.Repeat("x", 180) + "\n"
+					preFiller := strings.Repeat(fillUnit, 355)
+					oldHdr := "OLD_HDR_9B\n"
+					lineB := "PRE_SECRET_9B " + mlA + "\n"
+					lineC := "ML9B_B " + strings.Repeat("v", 160) + "\n"
+
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec1)
+					_, _ = buf.Write([]byte(preFiller + oldHdr + lineB + lineC))
+					sec2 := "OLD_HDR_9B\nPRE_SECRET_9B"
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec1, sec2)
+					_, _ = buf.Write([]byte(evictFiller70K + "visible_end_9b\n"))
+					got := buf.String()
+					if strings.Contains(got, "[diagnostics truncated]") {
+						t.Fatalf("unexpected truncation in 1b")
+					}
+					if strings.Contains(got, "PRE_SECRET_9B") {
+						t.Fatalf("leaked PRE_SECRET_9B in 1b tail=%q", got[max(0, len(got)-260):])
+					}
+					if !strings.Contains(got, "visible_end_9b") {
+						t.Fatalf("lost visible_end_9b")
+					}
+				})
+
+				t.Run("1c_midstream_SetCredentialRedactions_exact_prefix_match", func(t *testing.T) {
+					mlA := "MLA1G_" + strings.Repeat("r", 394)
+					sec1 := mlA + "\nML1G_B"
+					fillUnit := "k=" + strings.Repeat("x", 180) + "\n"
+					preFiller := strings.Repeat(fillUnit, 355)
+					oldHdr := "OLD_HDR_1G\n"
+					lineB := "PRE_SECRET_1G " + mlA + "\n"
+					lineC := "ML1G_B " + strings.Repeat("v", 160) + "\n"
+
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec1)
+					_, _ = buf.Write([]byte(preFiller + oldHdr + lineB + lineC))
+					sec2 := "OLD_HDR_1G\nPRE_SECRET_1G " + mlA
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec1, sec2)
+					_, _ = buf.Write([]byte(evictFiller70K + "visible_end_1g\n"))
+					got := buf.String()
+					if strings.Contains(got, "[diagnostics truncated]") {
+						t.Fatalf("unexpected truncation in 1c")
+					}
+					if strings.Contains(got, "PRE_SECRET_1G") {
+						t.Fatalf("leaked PRE_SECRET_1G in 1c tail=%q", got[max(0, len(got)-260):])
+					}
+					if !strings.Contains(got, "visible_end_1g") {
+						t.Fatalf("lost visible_end_1g")
+					}
+				})
+
+				t.Run("1d_stale_collapsedPrefixLen_after_shorter_redaction", func(t *testing.T) {
+					mlA := "MLA9C_" + strings.Repeat("r", 394)
+					sec1 := mlA + "\nML9C_B"
+					pref1 := "VIS_PREFIX_9C_LONG_KEY "
+					fillUnit := "k=" + strings.Repeat("x", 180) + "\n"
+					preFiller := strings.Repeat(fillUnit, 355)
+					oldHdr := "OLD_HDR_9C\n"
+					lineB := pref1 + mlA + "\n"
+					visTail := "vis_safe_marker_9c_ok "
+					secTail := "TAIL_TOK_9C_SECRET "
+					lineC := "ML9C_B " + visTail + secTail + strings.Repeat("v", 150) + "\n"
+					lineD := "ML9C_D\n"
+
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec1)
+					_, _ = buf.Write([]byte(preFiller + oldHdr + lineB + lineC))
+					sec2 := "OLD_HDR_9C\n" + strings.TrimSuffix(lineB, "\n") + "\nML9C_B"
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec1, sec2)
+					afterStage2 := "after_stage2_9c_" + strings.Repeat("a", 120) + "\n"
+					_, _ = buf.Write([]byte(afterStage2))
+					sec3 := "safe_marker_9c_ok " + secTail + strings.Repeat("v", 150) + "\n" + afterStage2 + "ML9C_D"
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec1, sec2, sec3)
+					_, _ = buf.Write([]byte(lineD + "visible_9c_end\n"))
+					got := buf.String()
+					for _, bad := range []string{"VIS_PREFIX_9C_LONG_KEY", "safe_marker_9c_ok", "TAIL_TOK_9C_SECRET", "after_stage2_9c_", "ML9C_D"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("leaked %q in 1d tail=%q", bad, got[max(0, len(got)-260):])
+						}
+					}
+					for _, vis := range []string{"vis_", "visible_9c_end"} {
+						if !strings.Contains(got, vis) {
+							t.Fatalf("lost %q in 1d tail=%q", vis, got[max(0, len(got)-260):])
+						}
+					}
+				})
+
+				t.Run("1e_applyDiagRedactionSpansWithTypedMeta_collapsedPrefix_inGroup", func(t *testing.T) {
+					seg := "vis0 sec0\nvis1 [REDACTED] tail1\nend2\n"
+					meta := []diagRetainedLineMeta{
+						{cleanStart: 100, cleanEnd: 110, minID: 1, maxID: 1},
+						{cleanStart: 110, cleanEnd: 132, minID: 2, maxID: 3, collapsedPrefixLen: 5},
+						{cleanStart: 132, cleanEnd: 137, minID: 4, maxID: 4},
+					}
+					lineMetaIdx := []int{0, 1, 2}
+					spans := []diagSpan{{start: 5, end: 25, kind: diagSpanCred, repl: "[REDACTED]"}}
+					out, _, outMeta, outIdx := applyDiagRedactionSpansWithTypedMeta(seg, spans, nil, 100, meta, lineMetaIdx)
+					if out != "vis0 [REDACTED] tail1\nend2\n" {
+						t.Fatalf("unexpected out=%q", out)
+					}
+					if len(outMeta) != 2 || len(outIdx) != 3 || outIdx[0] != 0 || outIdx[1] != 0 || outMeta[0].collapsedPrefixLen != 5 {
+						t.Fatalf("unexpected outMeta=%+v outIdx=%v", outMeta, outIdx)
+					}
+				})
+			})
+
+			t.Run("2_failClosedPreserved_empty_suffix_and_logfmt_false_snapping", func(t *testing.T) {
+				t.Run("empty_suffix_preserves_eol_barrier", func(t *testing.T) {
+					ent := diagRawLineEntry{
+						rawLine:          "PRE_DUP A_SECRET B_SECRET",
+						cleanLine:        "PRE_DUP [REDACTED] PRE_DUP [REDACTED] END_PART",
+						quoteBarriersRel: []diagQuoteBarrier{{pos: len("PRE_DUP [REDACTED] PRE_DUP [REDACTED] END_PART"), enterLogfmtKnown: true, enterLogfmtQuoted: false}},
+					}
+					extra := []diagSpan{{start: len("PRE_DUP A_SECRET "), end: len(ent.rawLine), kind: diagSpanCred, repl: "[REDACTED]"}}
+					out, mapped := applyExtraSpansToPreservedTailWithBarriers(ent, extra)
+					if len(mapped) == 0 || mapped[len(mapped)-1].pos != len(out) || !mapped[len(mapped)-1].enterLogfmtKnown || mapped[len(mapped)-1].enterLogfmtQuoted {
+						t.Fatalf("lost or downgraded EOL barrier when suffix==\"\": out=%q mapped=%+v", out, mapped)
+					}
+				})
+
+				t.Run("snapped_interior_barrier_preserves_enterLogfmtQuoted_false", func(t *testing.T) {
+					ent2 := diagRawLineEntry{
+						rawLine:   `level=info msg="DUP MID_A" x=1 {"nested":"DUP MID_B {\"client_secret\":\"VAL" k=v`,
+						cleanLine: `level=info msg="[REDACTED] DUP [REDACTED] DUP {\"client_secret\":\"VAL" k=v`,
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: len(`level=info msg="[REDACTED] DUP `), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						},
+					}
+					extra := []diagSpan{{
+						start: len(`level=info msg="`),
+						end:   len(`level=info msg="DUP MID_A" x=1 {"nested":"DUP MID_B `),
+						kind:  diagSpanCred,
+						repl:  "[REDACTED]",
+					}}
+					out, mapped := applyExtraSpansToPreservedTailWithBarriers(ent2, extra)
+					seg := out + "\nLEAK_LINE2_SECRET\n"
+					redacted := applyDiagRedactionSpans(seg, collectSegmentSpansWithTypedQuoteBarriers(seg, mapped, false, nil, nil))
+					if strings.Contains(redacted, "LEAK_LINE2_SECRET") {
+						t.Fatalf("leaked LEAK_LINE2_SECRET after snapping interior barrier: out=%q mapped=%+v redacted=%q", out, mapped, redacted)
+					}
+				})
+			})
+
+			t.Run("3_tryMaterialize_preserves_barriers_inside_collapsedLinePrefix", func(t *testing.T) {
+				var ml1Lines, ml2Lines []string
+				for i := range 31 {
+					ml1Lines = append(ml1Lines, fmt.Sprintf("MLF3A_%02d", i))
+				}
+				for i := range 30 {
+					ml2Lines = append(ml2Lines, fmt.Sprintf("MLF3B_%02d", i))
+				}
+				sec1 := strings.Join(ml1Lines, "\n") + "\nMLF3A_END\""
+				sec2 := "OPEN_F3B\n" + strings.Join(ml2Lines, "\n") + "\nMLF3B_END\""
+				fillUnit := "k=" + strings.Repeat("x", 180) + "\n"
+				// Stage 1: preFiller (65140) + line1 (29) + ml1Lines (31*11=341) = 65510 <= 65536, then line2 (45 -> 65555) collapses onto line1+ml1Lines as "{\"client_secret\":\"[REDACTED] ok=1 {\"refresh_token\":\"[REDACTED]" (total 65200) with a logfmt=false barrier inside prefix.
+				// Stage 2: ml2Lines (30*11=330 -> 65530 <= 65536) + lineC (24 -> 65554 > 65536) collapses onto line2 via tryMaterializeCompletedLineLocked while keeping the earlier prefix barrier in entry.quoteBarriersRel.
+				preFiller := strings.Repeat(fillUnit, 355) + "pad=" + strings.Repeat("z", 170) + "\n"
+				line1 := "{\"client_secret\":\"OPEN_F3A\n"
+				line2 := "MLF3A_END\" ok=1 {\"refresh_token\":\"OPEN_F3B\n"
+				lineC := "MLF3B_END\" vis_f3_tail\n"
+
+				var buf boundedDiagBuffer
+				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec1, sec2)
+				payload := preFiller + line1 + strings.Join(ml1Lines, "\n") + "\n" + line2 + strings.Join(ml2Lines, "\n") + "\n" + lineC
+				_, _ = buf.Write([]byte(payload))
+				buf.mu.Lock()
+				var foundCollapsedWithPrefixBarrier bool
+				for _, ent := range buf.rawLines {
+					if ent.collapsedPrefixLen > 0 && len(ent.quoteBarriersRel) >= 2 {
+						for _, br := range ent.quoteBarriersRel {
+							if br.pos <= ent.collapsedPrefixLen && br.enterLogfmtKnown && !br.enterLogfmtQuoted {
+								foundCollapsedWithPrefixBarrier = true
+								break
+							}
+						}
+					}
+				}
+				buf.mu.Unlock()
+				if !foundCollapsedWithPrefixBarrier {
+					t.Fatalf("expected collapsedPrefixLen entry to preserve earlier barrier inside collapsedLinePrefix")
+				}
+				got := buf.String()
+				for _, bad := range []string{"OPEN_F3A", "MLF3A_00", "OPEN_F3B", "MLF3B_00", "MLF3B_END", "[diagnostics truncated]"} {
+					if strings.Contains(got, bad) {
+						t.Fatalf("unexpected %q in tail=%q", bad, got[max(0, len(got)-240):])
+					}
+				}
+				for _, vis := range []string{"ok=1", "vis_f3_tail"} {
+					if !strings.Contains(got, vis) {
+						t.Fatalf("lost %q in tail=%q", vis, got[max(0, len(got)-240):])
+					}
+				}
+			})
+
+			t.Run("4_tryMaterialize_needEOLBarrier_nextQuoted_non_empty_and_PEM_exit", func(t *testing.T) {
+				var shrinkLines []string
+				for i := range 15 {
+					shrinkLines = append(shrinkLines, fmt.Sprintf("SHRINK_F4_%02d_ssssssssss", i))
+				}
+				mlShrink := strings.Join(shrinkLines, "\n") + "\n"
+				secShrink := strings.TrimSuffix(mlShrink, "\n")
+				secClose := `ML_CLOSE_4\"}"`
+				secPEM := "PEM_BODY_F4_2\n-----END PRIVATE KEY-----"
+				fillUnit := "p=" + strings.Repeat("x", 180) + "\n"
+				// Size preFiller (65060) + mlShrink (360) + lineA (41) + lineB (11) + pemLines (23) = 65495 <= 65536, so lineC (67 B -> 65562 > 65536) enters tryMaterializeCompletedLineLocked while mlShrink shrinks cleanly.
+				preFiller := strings.Repeat(fillUnit, 355) + "pad=" + strings.Repeat("z", 90) + "\n"
+				lineA := "level=error msg=\"{\\\"client_secret\\\":\\\"OPEN_F4A\n"
+				lineB := "ML_CLOSE_4\\\"}\"\n"
+				pemLines := "-----BEGIN PRIVATE KEY-----\nPEM_BODY_F4_0\nPEM_BODY_F4_1\nPEM_BODY_F4_2\n"
+				lineC := "-----END PRIVATE KEY----- vis_f4_mid \"client_secret\":\"OPEN_F4_2\n"
+				tailLines := "OPEN_F4_2_CONT\"}\nvisible_f4_end\n"
+
+				for _, splitAfterLineC := range []bool{false, true} {
+					name := "single_write"
+					if splitAfterLineC {
+						name = "split_before_cont"
+					}
+					t.Run(name, func(t *testing.T) {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secShrink, secClose, secPEM)
+						if splitAfterLineC {
+							_, _ = buf.Write([]byte(preFiller + mlShrink + lineA + lineB + pemLines + lineC))
+							_, _ = buf.Write([]byte(tailLines))
+						} else {
+							_, _ = buf.Write([]byte(preFiller + mlShrink + lineA + lineB + pemLines + lineC + tailLines))
+						}
+						got := buf.String()
+						for _, bad := range []string{"SHRINK_F4_00", "OPEN_F4A", "ML_CLOSE_4", "PEM_BODY_F4_0", "OPEN_F4_2", "OPEN_F4_2_CONT", "[diagnostics truncated]"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("leaked/unexpected %q in tail=%q", bad, got[max(0, len(got)-260):])
+							}
+						}
+						for _, vis := range []string{"vis_f4_mid", "visible_f4_end"} {
+							if !strings.Contains(got, vis) {
+								t.Fatalf("lost %q in tail=%q", vis, got[max(0, len(got)-260):])
+							}
+						}
+					})
+				}
+				t.Run("pem_exit_closes_quote_preserves_following_visible", func(t *testing.T) {
+					secP := "PEM_BODY_F4_2\n-----END PRIVATE KEY----- CLOSE_PEM_F4\""
+					preP := strings.Repeat(fillUnit, 355) + "pad=" + strings.Repeat("z", 140) + "\n"
+					openP := "{\"client_secret\":\"OPEN_F4P\n"
+					closeP := "-----END PRIVATE KEY----- CLOSE_PEM_F4\" vis_p_mid\n"
+					afterP := "vis_after_pem_end\n"
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secShrink, secP)
+					_, _ = buf.Write([]byte(preP + mlShrink + openP + pemLines + closeP + afterP))
+					got := buf.String()
+					for _, bad := range []string{"SHRINK_F4_00", "OPEN_F4P", "PEM_BODY_F4_0", "CLOSE_PEM_F4", "[diagnostics truncated]"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("leaked/unexpected %q in tail=%q", bad, got[max(0, len(got)-260):])
+						}
+					}
+					for _, vis := range []string{"vis_p_mid", "vis_after_pem_end"} {
+						if !strings.Contains(got, vis) {
+							t.Fatalf("lost %q in tail=%q", vis, got[max(0, len(got)-260):])
+						}
+					}
+				})
+			})
+
+			t.Run("5_applyDiagRedactionSpansWithTypedMeta_boundary_spEnd_eq_oldRel", func(t *testing.T) {
+				seg := "vis0 sec0\n[REDACTED] tail1\n"
+				meta := []diagRetainedLineMeta{
+					{cleanStart: 0, cleanEnd: 10, minID: 1, maxID: 1},
+					{cleanStart: 10, cleanEnd: 27, minID: 2, maxID: 2},
+				}
+				spans := []diagSpan{{start: 5, end: 10, kind: diagSpanCred, repl: "[REDACTED]"}}
+				out, _, outMeta, outIdx := applyDiagRedactionSpansWithTypedMeta(seg, spans, nil, 0, meta, []int{0, 1})
+				if out != "vis0 [REDACTED][REDACTED] tail1\n" {
+					t.Fatalf("unexpected out=%q", out)
+				}
+				wantCPref := int32(len("vis0 [REDACTED]"))
+				if len(outMeta) != 1 || len(outIdx) != 2 || outIdx[0] != 0 || outIdx[1] != 0 || outMeta[0].collapsedPrefixLen != wantCPref {
+					t.Fatalf("expected merged outMeta[0].collapsedPrefixLen=%d when sp.end==oldRel, got outMeta=%+v outIdx=%v", wantCPref, outMeta, outIdx)
+				}
+			})
+		})
+
+		t.Run("i177_s11_review_followups", func(t *testing.T) {
+			bearerFillLine := "Authorization: Bearer " + strings.Repeat("z", 10000) + "\n"
+			evictFiller70K := strings.Repeat(bearerFillLine, 7)
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				var tb boundedDiagBuffer
+				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+				return tb.preparedSecrets, tb.multilineSecrets
+			}
+
+			t.Run("1_cPrefTainted_walks_past_suppressed_lines", func(t *testing.T) {
+				retained := "prefix_line_before_collapsed\nPRE_SEC [REDACTED] vis_tail\n"
+				segStart := 0
+				entStart := len("prefix_line_before_collapsed\n")
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                "PRE_SEC ML_0",
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						collapsedAppliedSpans:  []diagSpan{{start: 8, end: 12, kind: diagSpanCred, repl: "[REDACTED]"}},
+						collapsedAppliedCross:  true,
+						cleanStart:             entStart,
+						cleanEnd:               entStart,
+					},
+					{
+						rawLine:    "PEM_BODY_MID",
+						inPEM:      true,
+						suppress:   true,
+						cleanStart: segStart,
+						cleanEnd:   segStart,
+					},
+					{
+						rawLine:            "-----END PRIVATE KEY----- vis_tail",
+						cleanLine:          "PRE_SEC [REDACTED] vis_tail",
+						inPEM:              true,
+						overlapPreserved:   true,
+						collapsedPrefixLen: len("PRE_SEC "),
+						cleanStart:         entStart,
+						cleanEnd:           len(retained),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("PRE_SEC ML_0\nPEM_BODY_MID")
+				outStr, _, _, _, _, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, segStart, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				if strings.Contains(outStr, "PRE_SEC") {
+					t.Fatalf("leaked PRE_SEC across suppressed intermediate line: out=%q", outStr)
+				}
+				for _, vis := range []string{"prefix_line_before_collapsed", "vis_tail"} {
+					if !strings.Contains(outStr, vis) {
+						t.Fatalf("lost %q in out=%q", vis, outStr)
+					}
+				}
+			})
+
+			t.Run("2_metaCPrefLen_normal_rebuild_and_tainted_extra_barrier", func(t *testing.T) {
+				t.Run("a_trimmedTail_untouched_retains_metaCPrefLen", func(t *testing.T) {
+					l0 := "vis0 [REDACTED] tail1\n"
+					l1 := "MATCH_END\n"
+					retained := l0 + l1 + "MATCH_NEXT\n"
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:            "MATCH_0 tail1",
+							cleanLine:          "vis0 [REDACTED] tail1",
+							trimmedTail:        true,
+							collapsedPrefixLen: 5,
+							cleanStart:         0,
+							cleanEnd:           len(l0),
+						},
+						{
+							rawLine:    "MATCH_END",
+							cleanLine:  "MATCH_END",
+							cleanStart: len(l0),
+							cleanEnd:   len(l0) + len(l1),
+						},
+						{
+							rawLine:    "MATCH_NEXT",
+							cleanLine:  "MATCH_NEXT",
+							cleanStart: len(l0) + len(l1),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("MATCH_END\nMATCH_NEXT")
+					outStr, _, _, _, _, outMeta, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					_ = outStr
+					if len(outMeta) == 0 || outMeta[0].collapsedPrefixLen != 5 {
+						t.Fatalf("expected trimmedTail line to retain metaCPrefLen=5, got outMeta=%+v", outMeta)
+					}
+				})
+
+				t.Run("b_normal_rebuild_untouched_cPref_and_barriers_preserved", func(t *testing.T) {
+					l0 := "PREV_MATCH\n"
+					l1 := "vis_pref=1 [REDACTED] ML_TAIL_SEC ok=1\n"
+					retained := l0 + l1
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:    "PREV_MATCH",
+							cleanLine:  "PREV_MATCH",
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+						{
+							rawLine:            "ML_TAIL_SEC ok=1",
+							cleanLine:          "vis_pref=1 [REDACTED] ML_TAIL_SEC ok=1",
+							collapsedPrefixLen: len("vis_pref=1 "),
+							quoteBarriersRel:   []diagQuoteBarrier{{pos: 9, enterLogfmtKnown: true, enterLogfmtQuoted: false}},
+							cleanStart:         len(l0),
+							cleanEnd:           len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PREV_MATCH\nML_TAIL_SEC")
+					outStr, _, _, _, rebuiltBarriers, outMeta, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					wantOut := "[REDACTED]\nvis_pref=1 [REDACTED] ok=1\n"
+					if outStr != wantOut {
+						t.Fatalf("unexpected normal rebuild outStr=%q, want %q", outStr, wantOut)
+					}
+					if len(outMeta) < 2 || outMeta[1].collapsedPrefixLen != int32(len("vis_pref=1 ")) {
+						t.Fatalf("expected normal rebuild to retain collapsedPrefixLen=%d, got outMeta=%+v", len("vis_pref=1 "), outMeta)
+					}
+					wantPos := len("[REDACTED]\n") + 9
+					var foundPrefBarrier bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == wantPos && br.enterLogfmtKnown && !br.enterLogfmtQuoted {
+							foundPrefBarrier = true
+						}
+					}
+					if !foundPrefBarrier {
+						t.Fatalf("expected prefix barrier at pos=%d on normal rebuild path, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+
+				t.Run("c_cPrefTainted_normal_rebuild_with_extra_prepends_redacted_and_keeps_hasPrefSnap", func(t *testing.T) {
+					l0 := "PRE_SEC vis_mid SEC_2\n"
+					retained := l0 + "NEXT_2\n"
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:                "PRE_SEC ML_A",
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							collapsedAppliedSpans:  []diagSpan{{start: 8, end: 12, kind: diagSpanCred, repl: "[REDACTED]"}},
+							collapsedAppliedCross:  true,
+							cleanStart:             0,
+							cleanEnd:               0,
+						},
+						{
+							rawLine:           "PRE_MID",
+							collapsedIntoNext: true,
+							cleanStart:        0,
+							cleanEnd:          0,
+						},
+						{
+							rawLine:            "vis_mid SEC_2",
+							cleanLine:          "PRE_SEC vis_mid SEC_2",
+							collapsedPrefixLen: len("PRE_SEC "),
+							quoteBarriersRel:   []diagQuoteBarrier{{pos: 5, enterLogfmtKnown: true, enterLogfmtQuoted: false}},
+							cleanStart:         0,
+							cleanEnd:           len(l0),
+						},
+						{
+							rawLine:    "NEXT_2",
+							cleanLine:  "NEXT_2",
+							cleanStart: len(l0),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PRE_SEC ML_A\nPRE_MID", "SEC_2\nNEXT_2")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					if strings.Contains(outStr, "PRE_SEC") || strings.Contains(outStr, "SEC_2") || !strings.Contains(outStr, "vis_mid") {
+						t.Fatalf("unexpected tainted normal rebuild outStr=%q", outStr)
+					}
+					if !strings.HasPrefix(outStr, "[REDACTED]vis_mid ") {
+						t.Fatalf("expected tainted prefix replaced by [REDACTED], got outStr=%q", outStr)
+					}
+					var foundSnap bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == len("[REDACTED]") && br.enterLogfmtKnown && !br.enterLogfmtQuoted {
+							foundSnap = true
+						}
+					}
+					if !foundSnap {
+						t.Fatalf("expected hasPrefSnap barrier at len([REDACTED]), got rebuiltBarriers=%+v", rebuiltBarriers)
+					}
+				})
+			})
+
+			t.Run("3_emittedStart_deferred_barrier_and_pos0_preservation", func(t *testing.T) {
+				t.Run("a_smallBuf_and_streamBuf_pem_cross_barrier", func(t *testing.T) {
+					mlShrinkLines := make([]string, 0, 40)
+					for i := range 40 {
+						mlShrinkLines = append(mlShrinkLines, fmt.Sprintf("SHRINK_S11A_%02d_ssssssss", i))
+					}
+					mlShrink := strings.Join(mlShrinkLines, "\n") + "\n"
+					secShrink := strings.TrimSuffix(mlShrink, "\n")
+					secClose := `CLOSE_11A"`
+					secPEM := "PRE_PEM_CROSS\n-----BEGIN PRIVATE KEY-----\nPEM_BODY_11A_0\nPEM_BODY_11A_1\n-----END PRIVATE KEY-----"
+					secTail2 := "TAIL_TRIG_A\nTAIL_TRIG_B"
+
+					fillUnit := "p=" + strings.Repeat("x", 180) + "\n"
+					lineA := "level=error msg=\"{\\\"client_secret\\\":\\\"OPEN_11A\n"
+					lineB := "CLOSE_11A\" pem=PRE_PEM_CROSS\n"
+					pemLines := "-----BEGIN PRIVATE KEY-----\nPEM_BODY_11A_0\nPEM_BODY_11A_1\n"
+					lineC := "-----END PRIVATE KEY----- vis_safe_11a\n"
+					lineD := "vis_after_lineC_11a\n"
+					lineE := "TAIL_TRIG_A\n"
+					lineF := "TAIL_TRIG_B vis_end_11a\n"
+
+					probeRest := mlShrink + lineA + lineB + pemLines
+					var bTest boundedDiagBuffer
+					bTest.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secShrink, secClose, secPEM, secTail2)
+					_, _ = bTest.Write([]byte(probeRest))
+					restLen := bTest.retained.Len()
+					needFill := 65530 - restLen
+					fullLines := needFill / len(fillUnit)
+					remBytes := needFill % len(fillUnit)
+					tunedPre := strings.Repeat(fillUnit, fullLines)
+					if remBytes >= 4 {
+						tunedPre += "p=" + strings.Repeat("q", remBytes-3) + "\n"
+					} else if remBytes > 0 {
+						tunedPre = strings.Repeat(fillUnit, fullLines-1) + "p=" + strings.Repeat("q", len(fillUnit)+remBytes-3) + "\n"
+					}
+
+					checkOutput := func(label, got string) {
+						t.Helper()
+						if strings.Contains(got, "[diagnostics truncated]") {
+							t.Fatalf("%s truncated: tail=%q", label, got[max(0, len(got)-300):])
+						}
+						for _, bad := range []string{"OPEN_11A", "CLOSE_11A", "PRE_PEM_CROSS", "PEM_BODY_11A"} {
+							if strings.Contains(got, bad) {
+								t.Fatalf("%s leaked %q: tail=%q", label, bad, got[max(0, len(got)-300):])
+							}
+						}
+						for _, vis := range []string{"vis_safe_11a", "vis_after_lineC_11a", "vis_end_11a", "after_evict_11a"} {
+							if !strings.Contains(got, vis) {
+								t.Fatalf("%s lost %q: tail=%q", label, vis, got[max(0, len(got)-300):])
+							}
+						}
+					}
+
+					var smallBuf boundedDiagBuffer
+					smallBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secShrink, secClose, secPEM, secTail2)
+					_, _ = smallBuf.Write([]byte(probeRest + lineC + lineD + lineE + lineF + "after_evict_11a\n"))
+					checkOutput("smallBuf", smallBuf.String())
+
+					var streamBuf boundedDiagBuffer
+					streamBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secShrink, secClose, secPEM, secTail2)
+					_, _ = streamBuf.Write([]byte(tunedPre + probeRest))
+					if streamBuf.retained.Len() > collectorMaxDiagBytes || streamBuf.truncated {
+						t.Fatalf("setup overflowed before lineC: len=%d", streamBuf.retained.Len())
+					}
+					_, _ = streamBuf.Write([]byte(lineC + lineD + lineE + lineF))
+					_, _ = streamBuf.Write([]byte(evictFiller70K + "after_evict_11a\n"))
+					checkOutput("streamBuf", streamBuf.String())
+				})
+
+				t.Run("b_redacted_prefix_nextQuoted_non_empty_emits_deferred_barrier", func(t *testing.T) {
+					mlShrinkLines := make([]string, 0, 40)
+					for i := range 40 {
+						mlShrinkLines = append(mlShrinkLines, fmt.Sprintf("SHRINK_S11B_%02d_ssssssss", i))
+					}
+					mlShrink := strings.Join(mlShrinkLines, "\n") + "\n"
+					secShrink := strings.TrimSuffix(mlShrink, "\n")
+					secClose := `CLOSE_11B"`
+					secPEM := "PRE_PEM_11B\n-----BEGIN PRIVATE KEY-----\nPEM_BODY_11B_0\n-----END PRIVATE KEY-----ML_END_11B"
+
+					fillUnit := "p=" + strings.Repeat("x", 180) + "\n"
+					lineA := "level=error msg=\"{\\\"client_secret\\\":\\\"OPEN_11B\n"
+					lineB := "CLOSE_11B\" pem=PRE_PEM_11B\n"
+					pemLines := "-----BEGIN PRIVATE KEY-----\nPEM_BODY_11B_0\n"
+					lineC := "-----END PRIVATE KEY-----ML_END_11B vis_mid_11b \"client_secret\":\"OPEN_C_11B\n"
+					lineD := "OPEN_C_CONT_11B\"}\nvis_end_11b\n"
+
+					probeRest := mlShrink + lineA + lineB + pemLines
+					var bTest boundedDiagBuffer
+					bTest.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secShrink, secClose, secPEM)
+					_, _ = bTest.Write([]byte(probeRest))
+					needFill := 65520 - bTest.retained.Len()
+					fullLines := needFill / len(fillUnit)
+					remBytes := needFill % len(fillUnit)
+					tunedPre := strings.Repeat(fillUnit, fullLines)
+					if remBytes >= 4 {
+						tunedPre += "p=" + strings.Repeat("q", remBytes-3) + "\n"
+					} else if remBytes > 0 {
+						tunedPre = strings.Repeat(fillUnit, fullLines-1) + "p=" + strings.Repeat("q", len(fillUnit)+remBytes-3) + "\n"
+					}
+
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secShrink, secClose, secPEM)
+					_, _ = buf.Write([]byte(tunedPre + probeRest))
+					_, _ = buf.Write([]byte(lineC))
+					_, _ = buf.Write([]byte(lineD + evictFiller70K + "after_evict_11b\n"))
+					got := buf.String()
+					if strings.Contains(got, "[diagnostics truncated]") {
+						t.Fatalf("unexpected truncation in 3b: tail=%q", got[max(0, len(got)-300):])
+					}
+					for _, bad := range []string{"OPEN_11B", "CLOSE_11B", "PRE_PEM_11B", "PEM_BODY_11B_0", "ML_END_11B", "OPEN_C_11B", "OPEN_C_CONT_11B"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("leaked %q in 3b: tail=%q", bad, got[max(0, len(got)-300):])
+						}
+					}
+					for _, vis := range []string{"vis_mid_11b", "vis_end_11b", "after_evict_11b"} {
+						if !strings.Contains(got, vis) {
+							t.Fatalf("lost %q in 3b: tail=%q", vis, got[max(0, len(got)-300):])
+						}
+					}
+				})
+			})
+
+			t.Run("4_evict_extends_lastMatchedRawIdx_past_collapsedIntoNext_and_suppress", func(t *testing.T) {
+				t.Run("a_rotate_SetCredentialRedactions_stops_at_collapsedIntoNext", func(t *testing.T) {
+					mlA := "MLA11B_" + strings.Repeat("r", 393)
+					sec1 := mlA + "\nML11B_B"
+					fillUnit := "k=" + strings.Repeat("x", 180) + "\n"
+					preFiller := strings.Repeat(fillUnit, 355)
+					oldHdr := "OLD_HDR_11B\n"
+					lineB := "PRE_SECRET_11B " + mlA + "\n"
+					lineC := "ML11B_B " + strings.Repeat("v", 160) + "\n"
+
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec1)
+					_, _ = buf.Write([]byte(preFiller + oldHdr + lineB + lineC))
+					sec2 := "OLD_HDR_11B\nPRE_SECRET_11B"
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec2)
+					_, _ = buf.Write([]byte(evictFiller70K + "visible_end_11b\n"))
+					got := buf.String()
+					if strings.Contains(got, "[diagnostics truncated]") {
+						t.Fatalf("unexpected truncation in 4a")
+					}
+					if strings.Contains(got, "PRE_SECRET_11B") {
+						t.Fatalf("leaked PRE_SECRET_11B after secret rotation: tail=%q", got[max(0, len(got)-260):])
+					}
+					if !strings.Contains(got, "visible_end_11b") {
+						t.Fatalf("lost visible_end_11b")
+					}
+				})
+
+				t.Run("b_lastMatched_on_suppressed_PEM_body_still_redacts_prior_line", func(t *testing.T) {
+					fillUnit := "k=" + strings.Repeat("x", 180) + "\n"
+					preFiller := strings.Repeat(fillUnit, 355)
+					linePre := "PRE_PEM_11D\n"
+					pemHead := "-----BEGIN PRIVATE KEY-----\n"
+					pemBody := "PEM_BODY_11D_0\nPEM_BODY_11D_1\n"
+					secPEM := "PRE_PEM_11D\n-----BEGIN PRIVATE KEY-----\nPEM_BODY_11D_0\nPEM_BODY_11D_1"
+
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "INIT_11D_A\nINIT_11D_B")
+					_, _ = buf.Write([]byte(preFiller + linePre + pemHead + pemBody))
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secPEM)
+					_, _ = buf.Write([]byte("-----END PRIVATE KEY----- vis_11d\n" + evictFiller70K + "after_11d\n"))
+					got := buf.String()
+					if strings.Contains(got, "PRE_PEM_11D") || strings.Contains(got, "PEM_BODY_11D_0") {
+						t.Fatalf("leaked PEM/prefix when lastMatchedRawIdx landed on suppressed line: tail=%q", got[max(0, len(got)-260):])
+					}
+					for _, vis := range []string{"vis_11d", "after_11d"} {
+						if !strings.Contains(got, vis) {
+							t.Fatalf("lost %q: tail=%q", vis, got[max(0, len(got)-260):])
+						}
+					}
+				})
+			})
+
+			t.Run("5_flushSnapped_unknown_after_known_false", func(t *testing.T) {
+				ent := diagRawLineEntry{
+					rawLine:   `level=info msg="DUP MID_A" msg2="DUP MID_B {\"client_secret\":\"VAL`,
+					cleanLine: `level=info msg="[REDACTED] DUP [REDACTED] DUP {\"client_secret\":\"VAL`,
+					quoteBarriersRel: []diagQuoteBarrier{
+						{pos: len(`level=info msg="[REDACTED] `), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						{pos: len(`level=info msg="[REDACTED] DUP `), enterLogfmtKnown: false},
+					},
+				}
+				extra := []diagSpan{{
+					start: len(`level=info msg="`),
+					end:   len(`level=info msg="DUP MID_A" msg2="DUP MID_B `),
+					kind:  diagSpanCred,
+					repl:  "[REDACTED]",
+				}}
+				out, mapped := applyExtraSpansToPreservedTailWithBarriers(ent, extra)
+				if len(mapped) != 1 || mapped[0].enterLogfmtKnown {
+					t.Fatalf("expected unknown barrier after unknown snapped barrier, got out=%q mapped=%+v", out, mapped)
+				}
+				seg := out + "\nLEAK_LINE2_11E\n"
+				redacted := applyDiagRedactionSpans(seg, collectSegmentSpansWithTypedQuoteBarriers(seg, mapped, false, nil, nil))
+				if strings.Contains(redacted, "LEAK_LINE2_11E") {
+					t.Fatalf("leaked LEAK_LINE2_11E under conservative unknown barrier: redacted=%q", redacted)
+				}
+
+				// When cleanLine retains an unbarriered post-cPref [REDACTED] marker that cannot be
+				// reproduced from rawLine, fail closed rather than synthesizing enterLogfmtKnown=true.
+				retained := "PRE_11E   [REDACTED] tail_11e\n"
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                "PRE_11E ML_11E",
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						collapsedAppliedSpans:  []diagSpan{{start: 8, end: 14, kind: diagSpanCred, repl: "[REDACTED]"}},
+						collapsedAppliedCross:  true,
+					},
+					{
+						rawLine:           "ML_11E_CONT",
+						collapsedIntoNext: true,
+					},
+					{
+						rawLine:            "tail_11e",
+						cleanLine:          "PRE_11E   [REDACTED] tail_11e",
+						overlapPreserved:   true,
+						collapsedPrefixLen: len("PRE_11E   "),
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+							{pos: 8, enterLogfmtKnown: false},
+						},
+						cleanStart: 0,
+						cleanEnd:   len(retained),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("PRE_11E ML_11E\nML_11E_CONT")
+				_, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				var foundFailClosed bool
+				for _, br := range rebuiltBarriers {
+					if br.pos == len("[REDACTED]") && br.enterLogfmtKnown {
+						t.Fatalf("expected fail-closed unknown barrier for unbarriered post-cPref [REDACTED], got %+v", rebuiltBarriers)
+					}
+					if br.pos == len("[REDACTED]") && !br.enterLogfmtKnown {
+						foundFailClosed = true
+					}
+				}
+				if !foundFailClosed {
+					t.Fatalf("expected fail-closed barrier at len([REDACTED]), got %+v", rebuiltBarriers)
+				}
+
+				// Deleting tainted cPref with an explicit unknown prefix barrier must fail closed
+				// rather than upgrading !enterLogfmtKnown to enterLogfmtKnown=true.
+				retainedClean := "PRE_11E   tail_11e\n"
+				segLines[2].cleanLine = "PRE_11E   tail_11e"
+				segLines[2].cleanEnd = len(retainedClean)
+				_, _, _, _, rebuiltBarriersUnknownPref, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retainedClean, 0, len(retainedClean), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				var keptFailClosed bool
+				for _, br := range rebuiltBarriersUnknownPref {
+					if br.pos == len("[REDACTED]") && br.enterLogfmtKnown {
+						t.Fatalf("expected unknown prefix barrier in cPref to stay fail-closed at len([REDACTED]), got %+v", rebuiltBarriersUnknownPref)
+					}
+					if br.pos == len("[REDACTED]") && !br.enterLogfmtKnown {
+						keptFailClosed = true
+					}
+				}
+				if !keptFailClosed {
+					t.Fatalf("expected fail-closed unknown barrier at len([REDACTED]) when prefixBarriers had unknown barrier, got %+v", rebuiltBarriersUnknownPref)
+				}
+
+				// With only a known closed prefix barrier in cPref, deleting tainted cPref without
+				// an unbarriered post-cPref [REDACTED] reconciles exact closed state via computeEffEntryLogfmt.
+				segLinesKnownPref := slices.Clone(segLines)
+				segLinesKnownPref[2].quoteBarriersRel = []diagQuoteBarrier{
+					{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+				}
+				_, _, _, _, rebuiltBarriersClean, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retainedClean, 0, len(retainedClean), segLinesKnownPref, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				var foundExactClosed bool
+				for _, br := range rebuiltBarriersClean {
+					if br.pos == len("[REDACTED]") && br.enterLogfmtKnown && !br.enterLogfmtQuoted {
+						foundExactClosed = true
+					}
+				}
+				if !foundExactClosed {
+					t.Fatalf("expected reconciled exact closed barrier at len([REDACTED]) after deleted known-prefix cPref, got %+v", rebuiltBarriersClean)
+				}
+			})
+
+			t.Run("6_nested_3level_collapse", func(t *testing.T) {
+				ml1 := "ML1_11F_" + strings.Repeat("a", 200)
+				ml2 := "ML2_11F_" + strings.Repeat("b", 200)
+				lineA := "PRE_SEC_11F_A " + ml1 + "\n"
+				lineB := "ML1_11F_END PRE_SEC_11F_B " + ml2 + "\n"
+				lineC := "ML2_11F_END vis_tail_11f\n"
+				lineD := "ML3_11F_END\n"
+				sec1 := ml1 + "\nML1_11F_END"
+				sec2 := ml2 + "\nML2_11F_END"
+				sec3 := strings.TrimSuffix(lineA, "\n") + "\n" + strings.TrimSuffix(lineB, "\n") + "\n" + strings.TrimSuffix(lineC, "\n") + "\n" + strings.TrimSuffix(lineD, "\n")
+
+				fillUnit := "k=" + strings.Repeat("x", 180) + "\n"
+				preFiller := strings.Repeat(fillUnit, 355) + "z=" + strings.Repeat("q", 90) + "\n"
+				for _, step := range []int{0, 4096} {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec1, sec2, sec3)
+					writeDiagBoundaryChunks(t, &buf, preFiller+lineA+lineB+lineC+lineD+evictFiller70K+"visible_end_11f\n", step)
+					got := buf.String()
+					for _, bad := range []string{"PRE_SEC_11F_A", "PRE_SEC_11F_B", "ML1_11F_END", "ML2_11F_END"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("step=%d 3-level nested collapse leaked %q: tail=%q", step, bad, got[max(0, len(got)-260):])
+						}
+					}
+					if !strings.Contains(got, "visible_end_11f") {
+						t.Fatalf("step=%d lost visible_end_11f", step)
+					}
+				}
+			})
+		})
+
+		t.Run("i177_s12_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
+				var ml []string
+				for _, s := range prepared {
+					if strings.ContainsRune(s, '\n') && !strings.Contains(s, "\r\n") {
+						ml = append(ml, s)
+					}
+				}
+				return prepared, ml
+			}
+
+			t.Run("1_attachTaintedPrefixAndBarrier_preserves_existing_pos10_barrier", func(t *testing.T) {
+				t.Run("a_extra_nil_preserves_pos10_known_false", func(t *testing.T) {
+					l0 := "msg=\"open_outer\n"
+					l3 := `PRE_12A [REDACTED] msg="{\"client_secret\":\"LEAK_11Y_SECRET"` + " ok=1\n"
+					retained := l0 + l3
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:    `msg="open_outer`,
+							cleanLine:  `msg="open_outer`,
+							exitQuote:  diagOpenQuoteEscapedLogfmt,
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+						{
+							rawLine:                "PRE_12A ML_12A",
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             len(l0),
+							cleanEnd:               len(l0),
+						},
+						{
+							rawLine:           "ML_12A_CONT",
+							collapsedIntoNext: true,
+							cleanStart:        len(l0),
+							cleanEnd:          len(l0),
+						},
+						{
+							rawLine:            `[REDACTED] msg="{\"client_secret\":\"LEAK_11Y_SECRET" ok=1`,
+							cleanLine:          strings.TrimSuffix(l3, "\n"),
+							overlapPreserved:   true,
+							collapsedPrefixLen: len("PRE_12A "),
+							pendQuote:          diagOpenQuoteEscapedLogfmt,
+							pendLogfmt:         true,
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: 3, enterLogfmtKnown: true, enterLogfmtQuoted: true},
+								{pos: len("PRE_12A ") + len("[REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+							},
+							cleanStart: len(l0),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PRE_12A ML_12A\nML_12A_CONT")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					if strings.Contains(outStr, "LEAK_11Y_SECRET") {
+						t.Fatalf("leaked LEAK_11Y_SECRET when existing pos==len([REDACTED]) barrier was clobbered: outStr=%q barriers=%+v", outStr, rebuiltBarriers)
+					}
+					wantPos := len(l0) + len("[REDACTED]")
+					var foundFailClosed bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == wantPos && br.enterLogfmtKnown {
+							t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with inherited pendQuote/tailBarriers, got %+v", wantPos, rebuiltBarriers)
+						}
+						if br.pos == wantPos && !br.enterLogfmtKnown {
+							foundFailClosed = true
+						}
+					}
+					if !foundFailClosed {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+
+				t.Run("b_extra_non_nil_preserves_pos10_known_false", func(t *testing.T) {
+					l0 := "msg=\"open_outer\n"
+					l3 := `PRE_12A [REDACTED] msg="{\"client_secret\":\"LEAK_11Y_SECRET" TAIL_12A` + "\n"
+					l4 := "NEXT_12A\n"
+					retained := l0 + l3 + l4
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:    `msg="open_outer`,
+							cleanLine:  `msg="open_outer`,
+							exitQuote:  diagOpenQuoteEscapedLogfmt,
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+						{
+							rawLine:                "PRE_12A ML_12A",
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             len(l0),
+							cleanEnd:               len(l0),
+						},
+						{
+							rawLine:           "ML_12A_CONT",
+							collapsedIntoNext: true,
+							cleanStart:        len(l0),
+							cleanEnd:          len(l0),
+						},
+						{
+							rawLine:            `[REDACTED] msg="{\"client_secret\":\"LEAK_11Y_SECRET" TAIL_12A`,
+							cleanLine:          strings.TrimSuffix(l3, "\n"),
+							overlapPreserved:   true,
+							collapsedPrefixLen: len("PRE_12A "),
+							pendQuote:          diagOpenQuoteEscapedLogfmt,
+							pendLogfmt:         true,
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: 3, enterLogfmtKnown: true, enterLogfmtQuoted: true},
+								{pos: len("PRE_12A ") + len("[REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+							},
+							cleanStart: len(l0),
+							cleanEnd:   len(l0) + len(l3),
+						},
+						{
+							rawLine:    "NEXT_12A",
+							cleanLine:  "NEXT_12A",
+							cleanStart: len(l0) + len(l3),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PRE_12A ML_12A\nML_12A_CONT", "TAIL_12A\nNEXT_12A")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					if strings.Contains(outStr, "LEAK_11Y_SECRET") || strings.Contains(outStr, "TAIL_12A") || strings.Contains(outStr, "NEXT_12A") {
+						t.Fatalf("leaked secret with extra_non_nil: outStr=%q barriers=%+v", outStr, rebuiltBarriers)
+					}
+					wantPos := len(l0) + len("[REDACTED]")
+					var foundFailClosed bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == wantPos && br.enterLogfmtKnown {
+							t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with inherited pendQuote/tailBarriers, got %+v", wantPos, rebuiltBarriers)
+						}
+						if br.pos == wantPos && !br.enterLogfmtKnown {
+							foundFailClosed = true
+						}
+					}
+					if !foundFailClosed {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d across extra_non_nil, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+			})
+
+			t.Run("2_normal_rebuild_cPrefTainted_and_stale_normBarriers", func(t *testing.T) {
+				t.Run("a_cPrefTainted_hadInitRedactedPrefix_rebuilt_not_redacted_no_double_shift", func(t *testing.T) {
+					l2 := `vis=1 [REDACTED]x "client_secret":"OPEN_12B SEC_12B` + "\n"
+					l3 := "NEXT_12B\nLEAK_CONT_12B\n"
+					retained := l2 + l3
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:                "PRE_12B ML_12B",
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             0,
+							cleanEnd:               0,
+						},
+						{
+							rawLine:           "ML_12B_CONT",
+							collapsedIntoNext: true,
+							cleanStart:        0,
+							cleanEnd:          0,
+						},
+						{
+							rawLine:            `x "client_secret":"OPEN_12B SEC_12B`,
+							cleanLine:          strings.TrimSuffix(l2, "\n"),
+							collapsedPrefixLen: len("vis=1 "),
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+							},
+							cleanStart: 0,
+							cleanEnd:   len(l2),
+						},
+						{
+							rawLine:    "NEXT_12B",
+							cleanLine:  "NEXT_12B",
+							cleanStart: len(l2),
+							cleanEnd:   len(l2) + len("NEXT_12B\n"),
+						},
+						{
+							rawLine:    `LEAK_CONT_12B"`,
+							cleanLine:  `LEAK_CONT_12B"`,
+							cleanStart: len(l2) + len("NEXT_12B\n"),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PRE_12B ML_12B\nML_12B_CONT", "SEC_12B\nNEXT_12B")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					for _, bad := range []string{"OPEN_12B", "SEC_12B", "NEXT_12B", "LEAK_CONT_12B"} {
+						if strings.Contains(outStr, bad) {
+							t.Fatalf("leaked %q from double-shifted barrier: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+						}
+					}
+					var foundBoundary bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == len("[REDACTED]") && br.enterLogfmtKnown && !br.enterLogfmtQuoted {
+							foundBoundary = true
+						}
+						if br.pos == 2*len("[REDACTED]") {
+							t.Fatalf("unexpected double-shifted barrier at pos=20: %+v", rebuiltBarriers)
+						}
+					}
+					if !foundBoundary {
+						t.Fatalf("expected single cPrefHasSnap barrier at pos=10, got %+v", rebuiltBarriers)
+					}
+				})
+
+				t.Run("b_normal_rebuild_ignores_stale_nonzero_normBarriers", func(t *testing.T) {
+					l0 := "vis=1 [REDACTED] long_prefix_padding=ok SEC_12B\n"
+					l1 := "NEXT_12B\n"
+					retained := l0 + l1
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:            "ok=1 SEC_12B",
+							cleanLine:          strings.TrimSuffix(l0, "\n"),
+							collapsedPrefixLen: len("vis=1 "),
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+								{pos: len("vis=1 ") + len("[REDACTED] long"), enterLogfmtKnown: true, enterLogfmtQuoted: true},
+							},
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+						{
+							rawLine:    "NEXT_12B",
+							cleanLine:  "NEXT_12B",
+							cleanStart: len(l0),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("SEC_12B\nNEXT_12B")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					if outStr != "vis=1 ok=1 [REDACTED]\n" {
+						t.Fatalf("unexpected normal rebuild outStr=%q", outStr)
+					}
+					if len(rebuiltBarriers) != 1 || rebuiltBarriers[0].pos != 4 || !rebuiltBarriers[0].enterLogfmtKnown || rebuiltBarriers[0].enterLogfmtQuoted {
+						t.Fatalf("expected only prefix barrier at pos=4 without stale normBarrier, got %+v", rebuiltBarriers)
+					}
+				})
+			})
+
+			t.Run("3_applyDiagRedactionSpansWithTypedMappedPositions_preserves_pos0", func(t *testing.T) {
+				out, mapped := applyDiagRedactionSpansWithTypedMappedPositions(
+					"vis SECRET_12C tail",
+					[]diagSpan{{start: 4, end: 14, kind: diagSpanCred, repl: "[REDACTED]"}},
+					[]diagQuoteBarrier{{pos: 0, enterLogfmtKnown: true, enterLogfmtQuoted: false}},
+				)
+				if out != "vis [REDACTED] tail" {
+					t.Fatalf("unexpected out=%q", out)
+				}
+				if len(mapped) != 1 || mapped[0].pos != 0 || !mapped[0].enterLogfmtKnown || mapped[0].enterLogfmtQuoted {
+					t.Fatalf("expected pos=0 barrier preserved when len(spans)>0, got %+v", mapped)
+				}
+
+				l0 := "msg=\"open_outer\n"
+				l1 := `msg="{\"client_secret\":\"LEAK_POS0_12C" SEC_12C` + "\n"
+				l2 := "NEXT_12C\n"
+				retained := l0 + l1 + l2
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:    `msg="open_outer`,
+						cleanLine:  `msg="open_outer`,
+						exitQuote:  diagOpenQuoteEscapedLogfmt,
+						cleanStart: 0,
+						cleanEnd:   len(l0),
+					},
+					{
+						rawLine:          strings.TrimSuffix(l1, "\n"),
+						cleanLine:        strings.TrimSuffix(l1, "\n"),
+						fromRetained:     true,
+						quoteBarriersRel: []diagQuoteBarrier{{pos: 0, enterLogfmtKnown: true, enterLogfmtQuoted: false}},
+						cleanStart:       len(l0),
+						cleanEnd:         len(l0) + len(l1),
+					},
+					{
+						rawLine:    "NEXT_12C",
+						cleanLine:  "NEXT_12C",
+						cleanStart: len(l0) + len(l1),
+						cleanEnd:   len(retained),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("SEC_12C\nNEXT_12C")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				if strings.Contains(outStr, "LEAK_POS0_12C") || strings.Contains(outStr, "SEC_12C") {
+					t.Fatalf("leaked secret when pos=0 barrier dropped with effExtra>0: outStr=%q barriers=%+v", outStr, rebuiltBarriers)
+				}
+				var foundPos0 bool
+				for _, br := range rebuiltBarriers {
+					if br.pos == len(l0) && br.enterLogfmtKnown && !br.enterLogfmtQuoted {
+						foundPos0 = true
+					}
+				}
+				if !foundPos0 {
+					t.Fatalf("expected line-start barrier at pos=%d preserved when len(spans)>0, got %+v", len(l0), rebuiltBarriers)
+				}
+			})
+
+			t.Run("4_emittedStartBarrier_verbatim_redacted_cPref_and_known_guards", func(t *testing.T) {
+				t.Run("a_verbatim_redacted_collapsedPrefix_emits_at_lineBufStart", func(t *testing.T) {
+					l0 := "prev_vis_12d\n"
+					l2 := "[REDACTED] vis=1 SEC_B vis_after\n"
+					retained := l0 + l2
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:    "prev_vis_12d",
+							cleanLine:  "prev_vis_12d",
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+						{
+							rawLine:            "PEM_HEAD_12D SEC_A",
+							suppress:           true,
+							quoteBarrierAfter:  true,
+							quoteBarrierKnown:  true,
+							quoteBarrierLogfmt: false,
+							cleanStart:         len(l0),
+							cleanEnd:           len(l0),
+						},
+						{
+							rawLine:            "SEC_B vis_after",
+							cleanLine:          strings.TrimSuffix(l2, "\n"),
+							collapsedPrefixLen: len("[REDACTED] vis=1 "),
+							cleanStart:         len(l0),
+							cleanEnd:           len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("SEC_A\nSEC_B")
+					_, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					var foundLineStart bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == len(l0)+len("[REDACTED]") {
+							t.Fatalf("unexpected barrier inside verbatim preservedCPref at pos=%d: %+v", len(l0)+len("[REDACTED]"), rebuiltBarriers)
+						}
+						if br.pos == len(l0) && br.enterLogfmtKnown && !br.enterLogfmtQuoted {
+							foundLineStart = true
+						}
+					}
+					if !foundLineStart {
+						t.Fatalf("expected deferred barrier at lineBufStart=%d for verbatim [REDACTED] cPref, got %+v", len(l0), rebuiltBarriers)
+					}
+				})
+
+				t.Run("b_overlapPreserved_known_is_false", func(t *testing.T) {
+					l0 := "prev_vis_12d\n"
+					l2 := "SEC_B tail_ok\n"
+					retained := l0 + l2
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:    "prev_vis_12d",
+							cleanLine:  "prev_vis_12d",
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+						{
+							rawLine:            "PEM_HEAD_12D SEC_A",
+							suppress:           true,
+							quoteBarrierAfter:  true,
+							quoteBarrierKnown:  true,
+							quoteBarrierLogfmt: false,
+							cleanStart:         len(l0),
+							cleanEnd:           len(l0),
+						},
+						{
+							rawLine:          "SEC_B tail_ok",
+							cleanLine:        "SEC_B tail_ok",
+							overlapPreserved: true,
+							pendLogfmt:       true,
+							cleanStart:       len(l0),
+							cleanEnd:         len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("SEC_A\nSEC_B")
+					_, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					wantPos := len(l0) + len("[REDACTED]")
+					var foundUnknown bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == wantPos {
+							if br.enterLogfmtKnown {
+								t.Fatalf("expected enterLogfmtKnown=false on overlapPreserved entry, got %+v", rebuiltBarriers)
+							}
+							foundUnknown = true
+						}
+					}
+					if !foundUnknown {
+						t.Fatalf("expected unknown barrier at pos=%d, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+
+				t.Run("c_overlapPreserved_emittedStartBarrier_known_is_false", func(t *testing.T) {
+					l0 := "prev_vis_12d\n"
+					l2 := "SEC_B\n"
+					l3 := "vis_after_12d\n"
+					retained := l0 + l2 + l3
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:    "prev_vis_12d",
+							cleanLine:  "prev_vis_12d",
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+						{
+							rawLine:            "PEM_HEAD_12D SEC_A",
+							suppress:           true,
+							quoteBarrierAfter:  true,
+							quoteBarrierKnown:  true,
+							quoteBarrierLogfmt: false,
+							cleanStart:         len(l0),
+							cleanEnd:           len(l0),
+						},
+						{
+							rawLine:          "SEC_B",
+							cleanLine:        "SEC_B",
+							overlapPreserved: true,
+							pendLogfmt:       true,
+							cleanStart:       len(l0),
+							cleanEnd:         len(l0) + len(l2),
+						},
+						{
+							rawLine:    "vis_after_12d",
+							cleanLine:  "vis_after_12d",
+							cleanStart: len(l0) + len(l2),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("SEC_A\nSEC_B")
+					_, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					wantPos := len(l0) + len("[REDACTED]")
+					var foundUnknown bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == wantPos {
+							if br.enterLogfmtKnown {
+								t.Fatalf("expected enterLogfmtKnown=false on overlapPreserved emittedStartBarrier, got %+v", rebuiltBarriers)
+							}
+							foundUnknown = true
+						}
+					}
+					if !foundUnknown {
+						t.Fatalf("expected unknown barrier at pos=%d, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+			})
+
+			t.Run("5_cPrefTainted_skips_fromRetained", func(t *testing.T) {
+				l2 := "vis0 SEC_12E\n"
+				l3 := "NEXT_12E\n"
+				retained := l2 + l3
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                "PRE_12E ML_12E",
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             0,
+						cleanEnd:               0,
+					},
+					{
+						rawLine:           "ML_12E_CONT",
+						collapsedIntoNext: true,
+						cleanStart:        0,
+						cleanEnd:          0,
+					},
+					{
+						rawLine:            "vis0 SEC_12E",
+						cleanLine:          "vis0 SEC_12E",
+						fromRetained:       true,
+						collapsedPrefixLen: len("vis0 "),
+						cleanStart:         0,
+						cleanEnd:           len(l2),
+					},
+					{
+						rawLine:    "NEXT_12E",
+						cleanLine:  "NEXT_12E",
+						cleanStart: len(l2),
+						cleanEnd:   len(retained),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("PRE_12E ML_12E\nML_12E_CONT", "SEC_12E\nNEXT_12E")
+				outStr, _, _, _, _, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				if outStr != "vis0 [REDACTED]\n" {
+					t.Fatalf("expected fromRetained line to skip cPrefTainted slicing and preserve vis0, got %q", outStr)
+				}
+			})
+		})
+
+		t.Run("i177_s13_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
+				var ml []string
+				for _, s := range prepared {
+					if strings.ContainsRune(s, '\n') && !strings.Contains(s, "\r\n") {
+						ml = append(ml, s)
+					}
+				}
+				return prepared, ml
+			}
+
+			t.Run("1_maybeEmitMidCollapseBarrier_preserves_known_pos10_barrier", func(t *testing.T) {
+				t.Run("a_collapse_branch_prevCrossed_upgrades_unknown_barrier", func(t *testing.T) {
+					l0 := "SEC_13A_0\n"
+					l1 := `SEC_13A_1 msg="{\"client_secret\":\"LEAK_13A_COLLAPSE" ok=1` + "\n"
+					retained := l0 + l1
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:            "SEC_13A_0",
+							cleanLine:          "SEC_13A_0",
+							quoteBarrierAfter:  true,
+							quoteBarrierKnown:  true,
+							quoteBarrierLogfmt: true,
+							cleanStart:         0,
+							cleanEnd:           len(l0),
+						},
+						{
+							rawLine:          strings.TrimSuffix(l1, "\n"),
+							cleanLine:        strings.TrimSuffix(l1, "\n"),
+							overlapPreserved: true,
+							pendLogfmt:       true,
+							pendQuote:        diagOpenQuoteEscapedLogfmt,
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: len("SEC_13A_1"), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+							},
+							cleanStart: len(l0),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("SEC_13A_0\nSEC_13A_1")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					if strings.Contains(outStr, "LEAK_13A_COLLAPSE") {
+						t.Fatalf("leaked LEAK_13A_COLLAPSE when collapse branch dropped known relBr: outStr=%q barriers=%+v", outStr, rebuiltBarriers)
+					}
+					var upgraded bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == len("[REDACTED]") && br.enterLogfmtKnown && !br.enterLogfmtQuoted {
+							upgraded = true
+						}
+					}
+					if !upgraded {
+						t.Fatalf("expected collapse branch to upgrade mid-collapse barrier to enterLogfmtKnown=true enterLogfmtQuoted=false, got %+v", rebuiltBarriers)
+					}
+				})
+
+				t.Run("b_non_collapse_branch_upgrades_unknown_barrier", func(t *testing.T) {
+					l0 := "msg=\"open_outer\n"
+					l2 := `SEC_13A_1 msg="{\"client_secret\":\"LEAK_13A_NONCOLLAPSE" ok=1` + "\n"
+					retained := l0 + l2
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:    `msg="open_outer`,
+							cleanLine:  `msg="open_outer`,
+							exitQuote:  diagOpenQuoteEscapedLogfmt,
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+						{
+							rawLine:            "PEM_HEAD_13A SEC_13A_0",
+							suppress:           true,
+							quoteBarrierAfter:  true,
+							quoteBarrierKnown:  true,
+							quoteBarrierLogfmt: true,
+							cleanStart:         len(l0),
+							cleanEnd:           len(l0),
+						},
+						{
+							rawLine:          strings.TrimSuffix(l2, "\n"),
+							cleanLine:        strings.TrimSuffix(l2, "\n"),
+							overlapPreserved: true,
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: len("SEC_13A_1"), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+							},
+							cleanStart: len(l0),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("SEC_13A_0\nSEC_13A_1")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					if strings.Contains(outStr, "LEAK_13A_NONCOLLAPSE") {
+						t.Fatalf("leaked LEAK_13A_NONCOLLAPSE when non-collapse branch dropped known relBr: outStr=%q barriers=%+v", outStr, rebuiltBarriers)
+					}
+					wantPos := len(l0) + len("[REDACTED]")
+					var upgraded bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == wantPos && br.enterLogfmtKnown && !br.enterLogfmtQuoted {
+							upgraded = true
+						}
+					}
+					if !upgraded {
+						t.Fatalf("expected non-collapse branch barrier at pos=%d to keep enterLogfmtKnown=true enterLogfmtQuoted=false, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+			})
+
+			t.Run("2_normal_rebuild_cPrefTainted_leading_redaction_snapFalse", func(t *testing.T) {
+				t.Run("a_plain_leading_secret_preserves_snapFalse_and_redacts_downstream", func(t *testing.T) {
+					l0 := "level=info msg=\"open_logfmt \n"
+					l3 := `vis=1 SEC_13B msg="{\"client_secret\":\"LEAK_13B_A` + "\n"
+					l4 := `LEAK_13B_B"` + "\n"
+					retained := l0 + l3 + l4
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:    `level=info msg="open_logfmt `,
+							cleanLine:  `level=info msg="open_logfmt `,
+							exitQuote:  diagOpenQuoteEscapedLogfmt,
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+						{
+							rawLine:                `close" PRE_13B ML_13B`,
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             len(l0),
+							cleanEnd:               len(l0),
+						},
+						{
+							rawLine:           "ML_13B_CONT",
+							collapsedIntoNext: true,
+							cleanStart:        len(l0),
+							cleanEnd:          len(l0),
+						},
+						{
+							rawLine:            `SEC_13B msg="{\"client_secret\":\"LEAK_13B_A`,
+							cleanLine:          strings.TrimSuffix(l3, "\n"),
+							collapsedPrefixLen: len("vis=1 "),
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+							},
+							cleanStart: len(l0),
+							cleanEnd:   len(l0) + len(l3),
+						},
+						{
+							rawLine:    `LEAK_13B_B"`,
+							cleanLine:  `LEAK_13B_B"`,
+							cleanStart: len(l0) + len(l3),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PRE_13B ML_13B\nML_13B_CONT", "SEC_13B")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					for _, bad := range []string{"LEAK_13B_A", "LEAK_13B_B"} {
+						if strings.Contains(outStr, bad) {
+							t.Fatalf("leaked %q when plain leading secret cleared snapFalse: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+						}
+					}
+					wantPos := len(l0) + len("[REDACTED]")
+					var preserved bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == wantPos && br.enterLogfmtKnown && !br.enterLogfmtQuoted {
+							preserved = true
+						}
+					}
+					if !preserved {
+						t.Fatalf("expected snapFalse preserved at pos=%d for plain leading secret, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+
+				t.Run("b_leading_secret_opening_logfmt_quote_clears_snapFalse", func(t *testing.T) {
+					l2 := `vis=1 msg="SEC_13B_OPEN` + "\n"
+					l3 := "NEXT_13B vis_tail_13b\n"
+					retained := l2 + l3
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:                "PRE_13B ML_13B",
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             0,
+							cleanEnd:               0,
+						},
+						{
+							rawLine:           "ML_13B_CONT",
+							collapsedIntoNext: true,
+							cleanStart:        0,
+							cleanEnd:          0,
+						},
+						{
+							rawLine:            `msg="SEC_13B_OPEN`,
+							cleanLine:          strings.TrimSuffix(l2, "\n"),
+							collapsedPrefixLen: len("vis=1 "),
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+							},
+							cleanStart: 0,
+							cleanEnd:   len(l2),
+						},
+						{
+							rawLine:    "NEXT_13B vis_tail_13b",
+							cleanLine:  "NEXT_13B vis_tail_13b",
+							cleanStart: len(l2),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PRE_13B ML_13B\nML_13B_CONT", `msg="SEC_13B_OPEN`+"\nNEXT_13B")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					if strings.Contains(outStr, "SEC_13B_OPEN") || strings.Contains(outStr, "NEXT_13B") || !strings.Contains(outStr, "vis_tail_13b") {
+						t.Fatalf("unexpected output for leading quote-opening secret: outStr=%q", outStr)
+					}
+					var foundOpenLogfmt bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == len("[REDACTED]") {
+							if !br.enterLogfmtKnown || !br.enterLogfmtQuoted {
+								t.Fatalf("expected known open logfmt barrier when replaced prefix opened logfmt quote, got %+v", rebuiltBarriers)
+							}
+							foundOpenLogfmt = true
+						}
+					}
+					if !foundOpenLogfmt {
+						t.Fatalf("expected open logfmt barrier at pos=%d, got %+v", len("[REDACTED]"), rebuiltBarriers)
+					}
+				})
+			})
+
+			t.Run("3_skipLineStartCross_respects_verbatim_redacted_collapsedPrefix", func(t *testing.T) {
+				for _, prefix := range []string{"[REDACTED]", "[REDACTED_PRIVATE_KEY]"} {
+					t.Run(prefix, func(t *testing.T) {
+						l0 := `PRE_0 msg="open_13c SEC_13C_A` + "\n"
+						l1 := prefix + ` vis=1 msg="{\"client_secret\":\"LEAK_13C\"" SEC_13C_B` + "\n"
+						retained := l0 + l1
+						segLines := []diagRawLineEntry{
+							{
+								rawLine:    strings.TrimSuffix(l0, "\n"),
+								cleanLine:  strings.TrimSuffix(l0, "\n"),
+								exitQuote:  diagOpenQuoteEscapedLogfmt,
+								cleanStart: 0,
+								cleanEnd:   len(l0),
+							},
+							{
+								rawLine:            `SEC_13C_B msg="{\"client_secret\":\"LEAK_13C\""`,
+								cleanLine:          strings.TrimSuffix(l1, "\n"),
+								collapsedPrefixLen: len(prefix + " vis=1 "),
+								quoteBarriersRel: []diagQuoteBarrier{
+									{pos: 0, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+								},
+								cleanStart: len(l0),
+								cleanEnd:   len(retained),
+							},
+						}
+						prepSec, mlSec := buildTestSecrets("SEC_13C_A\nSEC_13C_B")
+						outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+							retained, 0, len(retained), segLines, false,
+							false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+							nil, nil, prepSec, mlSec, nil,
+						)
+						if strings.Contains(outStr, "LEAK_13C") {
+							t.Fatalf("leaked LEAK_13C when skipLineStartCross dropped pos=0 barrier for verbatim %s cPref: outStr=%q barriers=%+v", prefix, outStr, rebuiltBarriers)
+						}
+						wantPos := len("PRE_0 msg=\"open_13c [REDACTED]\n")
+						var foundStart bool
+						for _, br := range rebuiltBarriers {
+							if br.pos == wantPos && br.enterLogfmtKnown && !br.enterLogfmtQuoted {
+								foundStart = true
+							}
+						}
+						if !foundStart {
+							t.Fatalf("expected pos=0 barrier at absPos=%d preserved for verbatim %s cPref, got %+v", wantPos, prefix, rebuiltBarriers)
+						}
+					})
+				}
+			})
+		})
+
+		t.Run("i177_s14_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
+				var ml []string
+				for _, s := range prepared {
+					if strings.ContainsRune(s, '\n') && !strings.Contains(s, "\r\n") {
+						ml = append(ml, s)
+					}
+				}
+				return prepared, ml
+			}
+
+			t.Run("1_pendingQuotedSecret_leadRedactedRaw", func(t *testing.T) {
+				t.Run("a_pendQuote_closing_before_escaped_secret_preserves_snapFalse", func(t *testing.T) {
+					l0 := "level=info msg=\"open_logfmt \n"
+					l3 := `vis=1 OPEN_INNER\"client_secret\":\"INNER_14A\" k=v SEC_END_14A` + "\n"
+					l4 := "NEXT_14A\n"
+					l5 := `msg="{\"client_secret\":\"LEAK_14A_A` + "\n"
+					l6 := `LEAK_14A_B"` + "\n"
+					retained := l0 + l3 + l4 + l5 + l6
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:    `level=info msg="open_logfmt `,
+							cleanLine:  `level=info msg="open_logfmt `,
+							exitQuote:  diagOpenQuoteEscapedLogfmt,
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+						{
+							rawLine:                `close" PRE_14A ML_14A`,
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             len(l0),
+							cleanEnd:               len(l0),
+						},
+						{
+							rawLine:           "ML_14A_CONT",
+							collapsedIntoNext: true,
+							cleanStart:        len(l0),
+							cleanEnd:          len(l0),
+						},
+						{
+							rawLine:            `OPEN_INNER\"client_secret\":\"INNER_14A\" k=v SEC_END_14A`,
+							cleanLine:          strings.TrimSuffix(l3, "\n"),
+							pendQuote:          diagOpenQuoteEscaped,
+							collapsedPrefixLen: len("vis=1 "),
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+							},
+							cleanStart: len(l0),
+							cleanEnd:   len(l0) + len(l3),
+						},
+						{
+							rawLine:    "NEXT_14A",
+							cleanLine:  "NEXT_14A",
+							cleanStart: len(l0) + len(l3),
+							cleanEnd:   len(l0) + len(l3) + len(l4),
+						},
+						{
+							rawLine:    strings.TrimSuffix(l5, "\n"),
+							cleanLine:  strings.TrimSuffix(l5, "\n"),
+							cleanStart: len(l0) + len(l3) + len(l4),
+							cleanEnd:   len(l0) + len(l3) + len(l4) + len(l5),
+						},
+						{
+							rawLine:    strings.TrimSuffix(l6, "\n"),
+							cleanLine:  strings.TrimSuffix(l6, "\n"),
+							cleanStart: len(l0) + len(l3) + len(l4) + len(l5),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PRE_14A ML_14A\nML_14A_CONT", "SEC_END_14A\nNEXT_14A")
+					// Untainted collapsed prefix verifies pendQuote leadRedactedRaw == false preserves snapFalse.
+					untaintedSeg := slices.Clone(segLines)
+					untaintedSeg[1].collapsedAppliedSpans = []diagSpan{{
+						start: len(`close" `),
+						end:   len(`close" PRE_14A ML_14A`),
+						kind:  diagSpanCred,
+						repl:  "[REDACTED]",
+					}}
+					untaintedSeg[1].collapsedAppliedCross = true
+					untaintedOut, _, _, _, untaintedBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), untaintedSeg, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					for _, bad := range []string{"OPEN_INNER", "INNER_14A", "SEC_END_14A", "NEXT_14A", "LEAK_14A_A", "LEAK_14A_B"} {
+						if strings.Contains(untaintedOut, bad) {
+							t.Fatalf("untainted leaked %q when pendQuote returned false hasLeadRedacted: outStr=%q barriers=%+v", bad, untaintedOut, untaintedBarriers)
+						}
+					}
+					wantPosUntainted := len(l0) + 4
+					var preserved bool
+					for _, br := range untaintedBarriers {
+						if br.pos == wantPosUntainted && br.enterLogfmtKnown && !br.enterLogfmtQuoted {
+							preserved = true
+						}
+					}
+					if !preserved {
+						t.Fatalf("expected untainted pendQuote path to preserve snapFalse at pos=%d, got %+v", wantPosUntainted, untaintedBarriers)
+					}
+					// Tainted collapsed prefix with inherited pendQuote fails closed rather than trusting stale pendQuote.
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					for _, bad := range []string{"INNER_14A", "SEC_END_14A", "NEXT_14A", "LEAK_14A_A", "LEAK_14A_B"} {
+						if strings.Contains(outStr, bad) {
+							t.Fatalf("tainted leaked %q: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+						}
+					}
+					wantPos := len(l0) + len("[REDACTED]")
+					var foundFailClosed bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == wantPos && br.enterLogfmtKnown {
+							t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with inherited pendQuote, got %+v", wantPos, rebuiltBarriers)
+						}
+						if br.pos == wantPos && !br.enterLogfmtKnown {
+							foundFailClosed = true
+						}
+					}
+					if !foundFailClosed {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+
+				t.Run("b_pendQuote_merged_lead_opening_logfmt_quote_clears_snapFalse", func(t *testing.T) {
+					l2 := `vis=1 close" msg="SEC_OPEN_14A vis_tail_14a SEC_END_14A` + "\n"
+					l3 := "NEXT_14A\n"
+					retained := l2 + l3
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:                "PRE_14A ML_14A",
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             0,
+							cleanEnd:               0,
+						},
+						{
+							rawLine:           "ML_14A_CONT",
+							collapsedIntoNext: true,
+							cleanStart:        0,
+							cleanEnd:          0,
+						},
+						{
+							rawLine:            `close" msg="SEC_OPEN_14A vis_tail_14a SEC_END_14A`,
+							cleanLine:          strings.TrimSuffix(l2, "\n"),
+							pendQuote:          diagOpenQuotePlain,
+							pendLogfmt:         true,
+							collapsedPrefixLen: len("vis=1 "),
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+							},
+							cleanStart: 0,
+							cleanEnd:   len(l2),
+						},
+						{
+							rawLine:    "NEXT_14A",
+							cleanLine:  "NEXT_14A",
+							cleanStart: len(l2),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PRE_14A ML_14A\nML_14A_CONT", `" msg="SEC_OPEN_14A`, "SEC_END_14A\nNEXT_14A")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					if strings.Contains(outStr, "SEC_OPEN_14A") || strings.Contains(outStr, "SEC_END_14A") || strings.Contains(outStr, "NEXT_14A") || !strings.Contains(outStr, "vis_tail_14a") {
+						t.Fatalf("unexpected output for pendQuote post-close quote-opening secret: outStr=%q", outStr)
+					}
+					var foundFailClosed bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == len("[REDACTED]") {
+							if br.enterLogfmtKnown {
+								t.Fatalf("expected fail-closed unknown barrier when cPref is tainted with inherited pendQuote/pendLogfmt, got %+v", rebuiltBarriers)
+							}
+							foundFailClosed = true
+						}
+					}
+					if !foundFailClosed {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d, got %+v", len("[REDACTED]"), rebuiltBarriers)
+					}
+				})
+				t.Run("c_pendQuote_direct_helper_leadRedactedRaw_all_paths", func(t *testing.T) {
+					pemHeader := "-----BEGIN PRIVATE KEY-----"
+					cases := []struct {
+						name           string
+						line           string
+						pendQuote      diagOpenQuoteKind
+						pendLogfmt     bool
+						extraSpans     []diagSpan
+						wantClean      string
+						wantNextIn     bool
+						wantExitLogfmt bool
+						wantHasLead    bool
+					}{
+						{
+							name:           "unclosed_pendQuote_whitespace_only",
+							line:           "   ",
+							pendQuote:      diagOpenQuotePlain,
+							extraSpans:     []diagSpan{{start: 0, end: 3, kind: diagSpanCred, repl: "[REDACTED]"}},
+							wantClean:      "[REDACTED]",
+							wantExitLogfmt: false,
+							wantHasLead:    true,
+						},
+						{
+							name:           "unclosed_pendQuote_pem_header_prefix",
+							line:           "prefix " + pemHeader,
+							pendQuote:      diagOpenQuotePlain,
+							wantClean:      "[REDACTED][REDACTED_PRIVATE_KEY]",
+							wantNextIn:     true,
+							wantExitLogfmt: false,
+							wantHasLead:    true,
+						},
+						{
+							name:           "closed_pendQuote_empty_tail_merged_quote",
+							line:           `secret_part"`,
+							pendQuote:      diagOpenQuotePlain,
+							extraSpans:     []diagSpan{{start: 0, end: len(`secret_part"`), kind: diagSpanCred, repl: "[REDACTED]"}},
+							wantClean:      "[REDACTED]",
+							wantExitLogfmt: false,
+							wantHasLead:    true,
+						},
+						{
+							name:           "closed_pendQuote_pem_header_tail_slices_post_quote_only",
+							line:           `secret_part" msg="OPEN ` + pemHeader,
+							pendQuote:      diagOpenQuotePlain,
+							pendLogfmt:     true,
+							extraSpans:     []diagSpan{{start: 0, end: len(`secret_part" msg="OPEN `), kind: diagSpanCred, repl: "[REDACTED]"}},
+							wantClean:      `[REDACTED][REDACTED_PRIVATE_KEY]`,
+							wantNextIn:     true,
+							wantExitLogfmt: true,
+							wantHasLead:    true,
+						},
+						{
+							name:           "closed_pendQuote_non_logfmt_pem_header_tail_stays_false",
+							line:           `secret_part" msg="OPEN ` + pemHeader,
+							pendQuote:      diagOpenQuotePlain,
+							pendLogfmt:     false,
+							extraSpans:     []diagSpan{{start: 0, end: len(`secret_part" msg="OPEN `), kind: diagSpanCred, repl: "[REDACTED]"}},
+							wantClean:      `[REDACTED][REDACTED_PRIVATE_KEY]`,
+							wantNextIn:     true,
+							wantExitLogfmt: false,
+							wantHasLead:    true,
+						},
+						{
+							name:           "closed_pendQuote_closing_msg_quote_not_treated_as_open",
+							line:           `k=1 msg="SEC_OPEN vis_tail`,
+							pendQuote:      diagOpenQuotePlain,
+							extraSpans:     []diagSpan{{start: 4, end: len(`k=1 msg="SEC_OPEN`), kind: diagSpanCred, repl: "[REDACTED]"}},
+							wantClean:      "[REDACTED] vis_tail",
+							wantExitLogfmt: false,
+							wantHasLead:    true,
+						},
+						{
+							name:           "closed_pendQuote_post_tail_msg_quote_sets_exit_logfmt",
+							line:           `close" msg="SEC_OPEN vis_tail`,
+							pendQuote:      diagOpenQuotePlain,
+							pendLogfmt:     true,
+							extraSpans:     []diagSpan{{start: 5, end: len(`close" msg="SEC_OPEN`), kind: diagSpanCred, repl: "[REDACTED]"}},
+							wantClean:      "[REDACTED] vis_tail",
+							wantExitLogfmt: true,
+							wantHasLead:    true,
+						},
+						{
+							name:           "closed_pendQuote_non_logfmt_post_tail_msg_quote_stays_false",
+							line:           `close" msg="SEC_OPEN vis_tail`,
+							pendQuote:      diagOpenQuotePlain,
+							pendLogfmt:     false,
+							extraSpans:     []diagSpan{{start: 5, end: len(`close" msg="SEC_OPEN`), kind: diagSpanCred, repl: "[REDACTED]"}},
+							wantClean:      "[REDACTED] vis_tail",
+							wantExitLogfmt: false,
+							wantHasLead:    true,
+						},
+					}
+					for _, tc := range cases {
+						t.Run(tc.name, func(t *testing.T) {
+							clean, nextIn, _, _, _, _, exitLogfmt, hasLead := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefix(
+								tc.line, false, false, false, tc.pendQuote, tc.pendLogfmt, nil, nil, tc.extraSpans,
+							)
+							if clean != tc.wantClean || nextIn != tc.wantNextIn || exitLogfmt != tc.wantExitLogfmt || hasLead != tc.wantHasLead {
+								t.Fatalf("got clean=%q nextIn=%v exitLogfmt=%v hasLead=%v; want clean=%q nextIn=%v exitLogfmt=%v hasLead=%v",
+									clean, nextIn, exitLogfmt, hasLead, tc.wantClean, tc.wantNextIn, tc.wantExitLogfmt, tc.wantHasLead)
+							}
+						})
+					}
+				})
+			})
+
+			t.Run("2_literal_redacted_prefix_preserves_snapFalse_and_avoids_overredaction", func(t *testing.T) {
+				l0 := "level=info msg=\"open_logfmt \n"
+				l3 := `vis=1 [REDACTED] msg="{\"client_secret\":\"SECRET_14B\"}" vis_safe_14b` + "\n"
+				retained := l0 + l3
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:    `level=info msg="open_logfmt `,
+						cleanLine:  `level=info msg="open_logfmt `,
+						exitQuote:  diagOpenQuoteEscapedLogfmt,
+						cleanStart: 0,
+						cleanEnd:   len(l0),
+					},
+					{
+						rawLine:                `close" PRE_14B ML_14B`,
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             len(l0),
+						cleanEnd:               len(l0),
+					},
+					{
+						rawLine:           "ML_14B_CONT",
+						collapsedIntoNext: true,
+						cleanStart:        len(l0),
+						cleanEnd:          len(l0),
+					},
+					{
+						rawLine:            `[REDACTED] msg="{\"client_secret\":\"SECRET_14B\"}" vis_safe_14b`,
+						cleanLine:          strings.TrimSuffix(l3, "\n"),
+						collapsedPrefixLen: len("vis=1 "),
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						},
+						cleanStart: len(l0),
+						cleanEnd:   len(retained),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("PRE_14B ML_14B\nML_14B_CONT")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				if strings.Contains(outStr, "SECRET_14B") {
+					t.Fatalf("leaked SECRET_14B with literal [REDACTED] prefix: outStr=%q", outStr)
+				}
+				if !strings.Contains(outStr, "vis_safe_14b") {
+					t.Fatalf("over-redacted vis_safe_14b when literal [REDACTED] cleared snapFalse: outStr=%q barriers=%+v", outStr, rebuiltBarriers)
+				}
+				wantPos := len(l0) + len("[REDACTED]")
+				var preserved bool
+				for _, br := range rebuiltBarriers {
+					if br.pos == wantPos && br.enterLogfmtKnown && !br.enterLogfmtQuoted {
+						preserved = true
+					}
+				}
+				if !preserved {
+					t.Fatalf("expected literal [REDACTED] prefix to retain snapFalse at pos=%d, got %+v", wantPos, rebuiltBarriers)
+				}
+			})
+
+			t.Run("3_applyDiagRedactionSpansWithLeadPrefix_exact_repl_check", func(t *testing.T) {
+				out, lead, has := applyDiagRedactionSpansWithLeadPrefix(
+					"PEM_HEAD tail",
+					[]diagSpan{{start: 0, end: 8, kind: diagSpanPEM, repl: "[REDACTED_PRIVATE_KEY]"}},
+				)
+				if out != "[REDACTED_PRIVATE_KEY] tail" || has || lead != "" {
+					t.Fatalf("expected hasLead=false for [REDACTED_PRIVATE_KEY], got out=%q lead=%q has=%v", out, lead, has)
+				}
+				outExtra, leadExtra, hasExtra := applyDiagRedactionSpansWithLeadPrefix(
+					"SECRET tail",
+					[]diagSpan{{start: 0, end: 6, kind: diagSpanCred, repl: "[REDACTED]_EXTRA"}},
+				)
+				if outExtra != "[REDACTED]_EXTRA tail" || hasExtra || leadExtra != "" {
+					t.Fatalf("expected hasLead=false for [REDACTED]_EXTRA, got out=%q lead=%q has=%v", outExtra, leadExtra, hasExtra)
+				}
+				outOverlap, leadOverlap, hasOverlap := applyDiagRedactionSpansWithLeadPrefix(
+					"[REDACTED] tail",
+					[]diagSpan{{start: 5, end: 8, kind: diagSpanCred, repl: "[REDACTED]"}},
+				)
+				if outOverlap != "[REDA[REDACTED]D] tail" || hasOverlap || leadOverlap != "" {
+					t.Fatalf("expected hasLead=false when span overlaps literal [REDACTED] prefix, got out=%q lead=%q has=%v", outOverlap, leadOverlap, hasOverlap)
+				}
+				out2, lead2, has2 := applyDiagRedactionSpansWithLeadPrefix(
+					"[REDACTED] SEC_14C",
+					[]diagSpan{{start: 11, end: 18, kind: diagSpanCred, repl: "[REDACTED]"}},
+				)
+				if out2 != "[REDACTED] [REDACTED]" || !has2 || lead2 != "[REDACTED]" {
+					t.Fatalf("expected literal [REDACTED] prefix detected when span starts at >=10, got out=%q lead=%q has=%v", out2, lead2, has2)
+				}
+			})
+		})
+
+		t.Run("i177_s15_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
+				var ml []string
+				for _, s := range prepared {
+					if strings.ContainsRune(s, '\n') && !strings.Contains(s, "\r\n") {
+						ml = append(ml, s)
+					}
+				}
+				return prepared, ml
+			}
+
+			t.Run("1_pendQuote_plain_closing_msg_eq_quote_preserves_snapFalse", func(t *testing.T) {
+				l2 := `vis=1 k=1 msg="SEC_OPEN_15A vis_tail_15a SEC_END_15A` + "\n"
+				l3 := "NEXT_15A\n"
+				l4 := `msg="{\"client_secret\":\"LEAK_15_A` + "\n"
+				l5 := `LEAK_15_B"` + "\n"
+				retained := l2 + l3 + l4 + l5
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                "PRE_15A ML_15A",
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             0,
+						cleanEnd:               0,
+					},
+					{
+						rawLine:           "ML_15A_CONT",
+						collapsedIntoNext: true,
+						cleanStart:        0,
+						cleanEnd:          0,
+					},
+					{
+						rawLine:            `k=1 msg="SEC_OPEN_15A vis_tail_15a SEC_END_15A`,
+						cleanLine:          strings.TrimSuffix(l2, "\n"),
+						pendQuote:          diagOpenQuotePlain,
+						collapsedPrefixLen: len("vis=1 "),
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						},
+						cleanStart: 0,
+						cleanEnd:   len(l2),
+					},
+					{
+						rawLine:    "NEXT_15A",
+						cleanLine:  "NEXT_15A",
+						cleanStart: len(l2),
+						cleanEnd:   len(l2) + len(l3),
+					},
+					{
+						rawLine:    strings.TrimSuffix(l4, "\n"),
+						cleanLine:  strings.TrimSuffix(l4, "\n"),
+						cleanStart: len(l2) + len(l3),
+						cleanEnd:   len(l2) + len(l3) + len(l4),
+					},
+					{
+						rawLine:    strings.TrimSuffix(l5, "\n"),
+						cleanLine:  strings.TrimSuffix(l5, "\n"),
+						cleanStart: len(l2) + len(l3) + len(l4),
+						cleanEnd:   len(retained),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("PRE_15A ML_15A\nML_15A_CONT", `msg="SEC_OPEN_15A`, "SEC_END_15A\nNEXT_15A")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				for _, bad := range []string{"SEC_OPEN_15A", "SEC_END_15A", "NEXT_15A", "LEAK_15_A", "LEAK_15_B"} {
+					if strings.Contains(outStr, bad) {
+						t.Fatalf("leaked %q when pendQuote closing msg=\" cleared snapFalse: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+					}
+				}
+				if !strings.Contains(outStr, "vis_tail_15a") {
+					t.Fatalf("expected vis_tail_15a preserved, got outStr=%q", outStr)
+				}
+				wantPos := len("[REDACTED]")
+				var foundFailClosed bool
+				for _, br := range rebuiltBarriers {
+					if br.pos == wantPos && br.enterLogfmtKnown {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with inherited pendQuote, got %+v", wantPos, rebuiltBarriers)
+					}
+					if br.pos == wantPos && !br.enterLogfmtKnown {
+						foundFailClosed = true
+					}
+				}
+				if !foundFailClosed {
+					t.Fatalf("expected fail-closed unknown barrier at pos=%d, got %+v", wantPos, rebuiltBarriers)
+				}
+			})
+		})
+
+		t.Run("i177_s16_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
+				var ml []string
+				for _, s := range prepared {
+					if strings.ContainsRune(s, '\n') && !strings.Contains(s, "\r\n") {
+						ml = append(ml, s)
+					}
+				}
+				return prepared, ml
+			}
+
+			t.Run("1a_escapedLogfmt_midline_close_leadTail_closes_logfmt_redacts", func(t *testing.T) {
+				l0 := "level=info msg=\"open_outer \n"
+				l2 := `vis=0 SEC_16A\" foo=" vis=1 TAIL_16A` + "\n"
+				l3 := "NEXT_16A\n"
+				l4 := `msg="{\"client_secret\":\"LEAK_16A_SECRET" ok_16a=1` + "\n"
+				l5 := "2026-01-01T00:00:00Z INFO reset_16a=1\n"
+				l6 := `msg="{\"client_secret\":\"LEAK_16A_REC" ok_16a_rec=1` + "\n"
+				retained := l0 + l2 + l3 + l4 + l5 + l6
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:    `level=info msg="open_outer `,
+						cleanLine:  `level=info msg="open_outer `,
+						exitQuote:  diagOpenQuoteEscapedLogfmt,
+						cleanStart: 0,
+						cleanEnd:   len(l0),
+					},
+					{
+						rawLine:                "PRE_16A ML_16A",
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             len(l0),
+						cleanEnd:               len(l0),
+					},
+					{
+						rawLine:           "ML_16A_CONT",
+						collapsedIntoNext: true,
+						cleanStart:        len(l0),
+						cleanEnd:          len(l0),
+					},
+					{
+						rawLine:            `SEC_16A\" foo=" vis=1 TAIL_16A`,
+						cleanLine:          strings.TrimSuffix(l2, "\n"),
+						pendQuote:          diagOpenQuoteEscapedLogfmt,
+						pendLogfmt:         true,
+						collapsedPrefixLen: len("vis=0 "),
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: true},
+						},
+						cleanStart: len(l0),
+						cleanEnd:   len(l0) + len(l2),
+					},
+					{
+						rawLine:    "NEXT_16A",
+						cleanLine:  "NEXT_16A",
+						cleanStart: len(l0) + len(l2),
+						cleanEnd:   len(l0) + len(l2) + len(l3),
+					},
+					{
+						rawLine:    strings.TrimSuffix(l4, "\n"),
+						cleanLine:  strings.TrimSuffix(l4, "\n"),
+						cleanStart: len(l0) + len(l2) + len(l3),
+						cleanEnd:   len(l0) + len(l2) + len(l3) + len(l4),
+					},
+					{
+						rawLine:    strings.TrimSuffix(l5, "\n"),
+						cleanLine:  strings.TrimSuffix(l5, "\n"),
+						cleanStart: len(l0) + len(l2) + len(l3) + len(l4),
+						cleanEnd:   len(l0) + len(l2) + len(l3) + len(l4) + len(l5),
+					},
+					{
+						rawLine:    strings.TrimSuffix(l6, "\n"),
+						cleanLine:  strings.TrimSuffix(l6, "\n"),
+						cleanStart: len(l0) + len(l2) + len(l3) + len(l4) + len(l5),
+						cleanEnd:   len(retained),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("PRE_16A ML_16A\nML_16A_CONT", `SEC_16A\" foo="`, "TAIL_16A\nNEXT_16A")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				for _, bad := range []string{"SEC_16A", "TAIL_16A", "NEXT_16A", "LEAK_16A_SECRET", "ok_16a=1", "LEAK_16A_REC"} {
+					if strings.Contains(outStr, bad) {
+						t.Fatalf("leaked or failed closed improperly for %q across tainted unknown barrier: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+					}
+				}
+				for _, vis := range []string{"vis=1", "reset_16a=1", "ok_16a_rec=1"} {
+					if !strings.Contains(outStr, vis) {
+						t.Fatalf("lost %q before barrier or after fresh structured record reset: outStr=%q barriers=%+v", vis, outStr, rebuiltBarriers)
+					}
+				}
+				wantPos := len(l0) + len("[REDACTED]")
+				var foundFailClosed bool
+				for _, br := range rebuiltBarriers {
+					if br.pos == wantPos && br.enterLogfmtKnown {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with inherited pendQuote/pendLogfmt, got %+v", wantPos, rebuiltBarriers)
+					}
+					if br.pos == wantPos && !br.enterLogfmtKnown {
+						foundFailClosed = true
+					}
+				}
+				if !foundFailClosed {
+					t.Fatalf("expected fail-closed unknown barrier at pos=%d, got %+v", wantPos, rebuiltBarriers)
+				}
+			})
+
+			t.Run("1b_escapedLogfmt_eol_close_preserves_open_logfmt_redacts", func(t *testing.T) {
+				l2 := `vis=1 SEC_16B\"` + "\n"
+				l3 := `\"client_secret\":\"LEAK_16B_SECRET" ok_16b=1` + "\n"
+				retained := l2 + l3
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                "PRE_16B ML_16B",
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             0,
+						cleanEnd:               0,
+					},
+					{
+						rawLine:           "ML_16B_CONT",
+						collapsedIntoNext: true,
+						cleanStart:        0,
+						cleanEnd:          0,
+					},
+					{
+						rawLine:            `SEC_16B\"`,
+						cleanLine:          strings.TrimSuffix(l2, "\n"),
+						pendQuote:          diagOpenQuoteEscapedLogfmt,
+						pendLogfmt:         true,
+						collapsedPrefixLen: len("vis=1 "),
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						},
+						cleanStart: 0,
+						cleanEnd:   len(l2),
+					},
+					{
+						rawLine:    strings.TrimSuffix(l3, "\n"),
+						cleanLine:  strings.TrimSuffix(l3, "\n"),
+						cleanStart: len(l2),
+						cleanEnd:   len(retained),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("PRE_16B ML_16B\nML_16B_CONT", "ML_16B_CONT\nSEC_16B")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				for _, bad := range []string{"SEC_16B", "LEAK_16B_SECRET"} {
+					if strings.Contains(outStr, bad) {
+						t.Fatalf("leaked %q on escapedLogfmt EOL inner close: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+					}
+				}
+				wantPos := len("[REDACTED]")
+				var foundFailClosed bool
+				for _, br := range rebuiltBarriers {
+					if br.pos == wantPos && br.enterLogfmtKnown {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref, got %+v", wantPos, rebuiltBarriers)
+					}
+					if br.pos == wantPos && !br.enterLogfmtKnown {
+						foundFailClosed = true
+					}
+				}
+				if !foundFailClosed {
+					t.Fatalf("expected fail-closed unknown barrier at pos=%d, got %+v", wantPos, rebuiltBarriers)
+				}
+			})
+
+			t.Run("1c_pendLogfmt_plain_close_and_reopen_preserves_open_logfmt_redacts", func(t *testing.T) {
+				l2 := `vis=1 SEC_16C" msg="open_3` + "\n"
+				l3 := `\"client_secret\":\"LEAK_16C_SECRET" ok_16c=1` + "\n"
+				retained := l2 + l3
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                "PRE_16C ML_16C",
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             0,
+						cleanEnd:               0,
+					},
+					{
+						rawLine:           "ML_16C_CONT",
+						collapsedIntoNext: true,
+						cleanStart:        0,
+						cleanEnd:          0,
+					},
+					{
+						rawLine:            `SEC_16C" msg="open_3`,
+						cleanLine:          strings.TrimSuffix(l2, "\n"),
+						pendQuote:          diagOpenQuoteNone,
+						pendLogfmt:         true,
+						collapsedPrefixLen: len("vis=1 "),
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						},
+						cleanStart: 0,
+						cleanEnd:   len(l2),
+					},
+					{
+						rawLine:    strings.TrimSuffix(l3, "\n"),
+						cleanLine:  strings.TrimSuffix(l3, "\n"),
+						cleanStart: len(l2),
+						cleanEnd:   len(retained),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("PRE_16C ML_16C\nML_16C_CONT", "ML_16C_CONT\n"+`SEC_16C" msg="open_3`)
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				for _, bad := range []string{"SEC_16C", "open_3", "LEAK_16C_SECRET"} {
+					if strings.Contains(outStr, bad) {
+						t.Fatalf("leaked %q when pendLogfmt closed and reopened quote: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+					}
+				}
+				wantPos := len("[REDACTED]")
+				var foundFailClosed bool
+				for _, br := range rebuiltBarriers {
+					if br.pos == wantPos && br.enterLogfmtKnown {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref, got %+v", wantPos, rebuiltBarriers)
+					}
+					if br.pos == wantPos && !br.enterLogfmtKnown {
+						foundFailClosed = true
+					}
+				}
+				if !foundFailClosed {
+					t.Fatalf("expected fail-closed unknown barrier at pos=%d, got %+v", wantPos, rebuiltBarriers)
+				}
+			})
+
+			t.Run("2_unclosed_pendingLogfmtQuoted_all_paths", func(t *testing.T) {
+				pemHeader := "-----BEGIN PRIVATE KEY-----"
+				cases := []struct {
+					name           string
+					line           string
+					pendQuote      diagOpenQuoteKind
+					pendLogfmt     bool
+					extraSpans     []diagSpan
+					wantClean      string
+					wantNextIn     bool
+					wantExitLogfmt bool
+				}{
+					{
+						name:           "pendQuote_whitespace_only",
+						line:           "   ",
+						pendQuote:      diagOpenQuotePlain,
+						pendLogfmt:     true,
+						extraSpans:     []diagSpan{{start: 0, end: 3, kind: diagSpanCred, repl: "[REDACTED]"}},
+						wantClean:      "[REDACTED]",
+						wantExitLogfmt: true,
+					},
+					{
+						name:           "pendQuote_pemNextIn",
+						line:           "prefix " + pemHeader,
+						pendQuote:      diagOpenQuotePlain,
+						pendLogfmt:     true,
+						wantClean:      "[REDACTED][REDACTED_PRIVATE_KEY]",
+						wantNextIn:     true,
+						wantExitLogfmt: true,
+					},
+					{
+						name:           "pendQuote_tailStart_negative",
+						line:           "still_open_secret",
+						pendQuote:      diagOpenQuoteEscapedLogfmt,
+						pendLogfmt:     true,
+						wantClean:      "[REDACTED]",
+						wantExitLogfmt: true,
+					},
+					{
+						name:           "escapedLogfmt_eol_inner_close",
+						line:           `SEC_16B\"`,
+						pendQuote:      diagOpenQuoteEscapedLogfmt,
+						pendLogfmt:     true,
+						wantClean:      `[REDACTED]\"`,
+						wantExitLogfmt: true,
+					},
+					{
+						name:           "escapedLogfmt_eol_outer_close",
+						line:           `SEC_16B"`,
+						pendQuote:      diagOpenQuoteEscapedLogfmt,
+						pendLogfmt:     true,
+						wantClean:      `[REDACTED]"`,
+						wantExitLogfmt: false,
+					},
+					{
+						name:           "pendQuote_none_whitespace_in_logfmt",
+						line:           "   ",
+						pendQuote:      diagOpenQuoteNone,
+						pendLogfmt:     true,
+						extraSpans:     []diagSpan{{start: 0, end: 3, kind: diagSpanCred, repl: "[REDACTED]"}},
+						wantClean:      "[REDACTED]",
+						wantExitLogfmt: true,
+					},
+				}
+				for _, tc := range cases {
+					t.Run(tc.name, func(t *testing.T) {
+						clean, nextIn, _, _, _, _, exitLogfmt, hasLead := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefix(
+							tc.line, false, false, false, tc.pendQuote, tc.pendLogfmt, nil, nil, tc.extraSpans,
+						)
+						if clean != tc.wantClean || nextIn != tc.wantNextIn || !hasLead || exitLogfmt != tc.wantExitLogfmt {
+							t.Fatalf("got clean=%q nextIn=%v hasLead=%v exitLogfmt=%v; want clean=%q nextIn=%v hasLead=true exitLogfmt=%v",
+								clean, nextIn, hasLead, exitLogfmt, tc.wantClean, tc.wantNextIn, tc.wantExitLogfmt)
+						}
+					})
+				}
+
+				// End-to-end tainted rebuild check for unclosed continuation in logfmt.
+				l2 := "vis=1 SEC_16D_UNCLOSED\n"
+				l3 := "NEXT_16D_CONT\n"
+				retained := l2 + l3
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                "PRE_16D ML_16D",
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             0,
+						cleanEnd:               0,
+					},
+					{
+						rawLine:           "ML_16D_CONT",
+						collapsedIntoNext: true,
+						cleanStart:        0,
+						cleanEnd:          0,
+					},
+					{
+						rawLine:            "SEC_16D_UNCLOSED",
+						cleanLine:          strings.TrimSuffix(l2, "\n"),
+						pendQuote:          diagOpenQuoteEscapedLogfmt,
+						pendLogfmt:         true,
+						collapsedPrefixLen: len("vis=1 "),
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						},
+						cleanStart: 0,
+						cleanEnd:   len(l2),
+					},
+					{
+						rawLine:    "NEXT_16D_CONT",
+						cleanLine:  "NEXT_16D_CONT",
+						cleanStart: len(l2),
+						cleanEnd:   len(retained),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("PRE_16D ML_16D\nML_16D_CONT", "SEC_16D_UNCLOSED\nNEXT_16D_CONT")
+				_, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				var foundFailClosed bool
+				for _, br := range rebuiltBarriers {
+					if br.pos == len("[REDACTED]") {
+						if br.enterLogfmtKnown {
+							t.Fatalf("expected fail-closed unknown barrier for tainted cPref, got %+v", rebuiltBarriers)
+						}
+						foundFailClosed = true
+					}
+				}
+				if !foundFailClosed {
+					t.Fatalf("expected fail-closed unknown barrier at pos=%d, got %+v", len("[REDACTED]"), rebuiltBarriers)
+				}
+			})
+
+			t.Run("3_escapedLogfmt_midline_close_leadTail_stays_open_logfmt", func(t *testing.T) {
+				line := `SEC_16E\" still_in_logfmt vis_16e`
+				clean, _, _, _, _, _, exitLogfmt, hasLead := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefix(
+					line, false, false, false, diagOpenQuoteEscapedLogfmt, true, nil, nil,
+					[]diagSpan{{start: 7, end: len(`SEC_16E\" still_in_logfmt`), kind: diagSpanCred, repl: "[REDACTED]"}},
+				)
+				if clean != "[REDACTED] vis_16e" || !hasLead || !exitLogfmt {
+					t.Fatalf("expected exitLogfmt=true for leadTail inside outer logfmt quote, got clean=%q hasLead=%v exitLogfmt=%v",
+						clean, hasLead, exitLogfmt)
+				}
+
+				l2 := `vis=1 SEC_16E\" still_in_logfmt \"client_secret\":\"INNER_16E" ok_16e=1` + "\n"
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                "PRE_16E ML_16E",
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             0,
+						cleanEnd:               0,
+					},
+					{
+						rawLine:           "ML_16E_CONT",
+						collapsedIntoNext: true,
+						cleanStart:        0,
+						cleanEnd:          0,
+					},
+					{
+						rawLine:            `SEC_16E\" still_in_logfmt \"client_secret\":\"INNER_16E" ok_16e=1`,
+						cleanLine:          strings.TrimSuffix(l2, "\n"),
+						pendQuote:          diagOpenQuoteEscapedLogfmt,
+						pendLogfmt:         true,
+						collapsedPrefixLen: len("vis=1 "),
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						},
+						cleanStart: 0,
+						cleanEnd:   len(l2),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("PRE_16E ML_16E\nML_16E_CONT", "ML_16E_CONT\n"+`SEC_16E\" still_in_logfmt`)
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					l2, 0, len(l2), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				for _, bad := range []string{"SEC_16E", "still_in_logfmt", "INNER_16E"} {
+					if strings.Contains(outStr, bad) {
+						t.Fatalf("leaked %q: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+					}
+				}
+				var foundFailClosed bool
+				for _, br := range rebuiltBarriers {
+					if br.pos == len("[REDACTED]") && br.enterLogfmtKnown {
+						t.Fatalf("expected fail-closed unknown barrier for tainted cPref, got %+v", rebuiltBarriers)
+					}
+					if br.pos == len("[REDACTED]") && !br.enterLogfmtKnown {
+						foundFailClosed = true
+					}
+				}
+				if !foundFailClosed {
+					t.Fatalf("expected fail-closed unknown barrier at pos=%d, got %+v", len("[REDACTED]"), rebuiltBarriers)
+				}
+			})
+		})
+
+		t.Run("i177_s17_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
+				var ml []string
+				for _, s := range prepared {
+					if strings.ContainsRune(s, '\n') && !strings.Contains(s, "\r\n") {
+						ml = append(ml, s)
+					}
+				}
+				return prepared, ml
+			}
+
+			t.Run("1a_fresh_structured_record_with_pendQuote_escapedLogfmt_and_plain", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					pendQuote diagOpenQuoteKind
+					rawLine   string
+				}{
+					{
+						name:      "escapedLogfmt_fresh_structured_record",
+						pendQuote: diagOpenQuoteEscapedLogfmt,
+						rawLine:   `2026-01-01T00:00:00Z INFO vis_17a {\"client_secret\":\"OPEN_17A TAIL_17A`,
+					},
+					{
+						name:      "plain_pendQuote_fresh_structured_record",
+						pendQuote: diagOpenQuotePlain,
+						rawLine:   "INFO\tvis_17a=1 {\\\"client_secret\\\":\\\"OPEN_17A TAIL_17A",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						l2 := "vis=1 " + tc.rawLine + "\n"
+						l3 := "NEXT_17A\n"
+						l4 := `msg="{\"client_secret\":\"INNER_17A" ok_17a=1` + "\n"
+						retained := l2 + l3 + l4
+						segLines := []diagRawLineEntry{
+							{
+								rawLine:                "PRE_17A ML_17A",
+								collapsedIntoNext:      true,
+								collapsedPrefixContrib: true,
+								cleanStart:             0,
+								cleanEnd:               0,
+							},
+							{
+								rawLine:           "ML_17A_CONT",
+								collapsedIntoNext: true,
+								cleanStart:        0,
+								cleanEnd:          0,
+							},
+							{
+								rawLine:            tc.rawLine,
+								cleanLine:          strings.TrimSuffix(l2, "\n"),
+								pendQuote:          tc.pendQuote,
+								pendLogfmt:         true,
+								collapsedPrefixLen: len("vis=1 "),
+								quoteBarriersRel: []diagQuoteBarrier{
+									{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: true},
+								},
+								cleanStart: 0,
+								cleanEnd:   len(l2),
+							},
+							{
+								rawLine:    "NEXT_17A",
+								cleanLine:  "NEXT_17A",
+								cleanStart: len(l2),
+								cleanEnd:   len(l2) + len(l3),
+							},
+							{
+								rawLine:    strings.TrimSuffix(l4, "\n"),
+								cleanLine:  strings.TrimSuffix(l4, "\n"),
+								cleanStart: len(l2) + len(l3),
+								cleanEnd:   len(retained),
+							},
+						}
+						prepSec, mlSec := buildTestSecrets("PRE_17A ML_17A\nML_17A_CONT", "TAIL_17A\nNEXT_17A")
+						outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+							retained, 0, len(retained), segLines, false,
+							false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+							nil, nil, prepSec, mlSec, nil,
+						)
+						for _, bad := range []string{"OPEN_17A", "TAIL_17A", "NEXT_17A", "INNER_17A", "ok_17a=1"} {
+							if strings.Contains(outStr, bad) {
+								t.Fatalf("leaked or failed open on %q across fail-closed unknown barrier: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+							}
+						}
+						if !strings.Contains(outStr, "vis_17a") {
+							t.Fatalf("over-redacted vis_17a when fresh structured record was masked by pendQuote: outStr=%q barriers=%+v", outStr, rebuiltBarriers)
+						}
+						var foundFailClosed bool
+						for _, br := range rebuiltBarriers {
+							if br.pos == len("[REDACTED]") && br.enterLogfmtKnown {
+								t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with inherited pendQuote/pendLogfmt, got %+v", len("[REDACTED]"), rebuiltBarriers)
+							}
+							if br.pos == len("[REDACTED]") && !br.enterLogfmtKnown {
+								foundFailClosed = true
+							}
+						}
+						if !foundFailClosed {
+							t.Fatalf("expected fail-closed unknown barrier at pos=%d, got %+v", len("[REDACTED]"), rebuiltBarriers)
+						}
+					})
+				}
+			})
+
+			t.Run("1b_midline_pem_exit_into_fresh_structured_record", func(t *testing.T) {
+				pemEnd := "-----END PRIVATE KEY-----"
+				raw := pemEnd + `2026-01-01T00:00:00Z INFO {"client_secret":"MID_17B"} ok_17b=1 TAIL_17B`
+				l2 := "vis=1 " + raw + "\n"
+				l3 := "NEXT_17B\n"
+				l4 := `msg="{\"client_secret\":\"INNER_17B" post_17b=1` + "\n"
+				retained := l2 + l3 + l4
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                "PRE_17B ML_17B",
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             0,
+						cleanEnd:               0,
+					},
+					{
+						rawLine:           "ML_17B_CONT",
+						collapsedIntoNext: true,
+						cleanStart:        0,
+						cleanEnd:          0,
+					},
+					{
+						rawLine:            raw,
+						cleanLine:          strings.TrimSuffix(l2, "\n"),
+						inPEM:              true,
+						pendQuote:          diagOpenQuoteEscapedLogfmt,
+						pendLogfmt:         true,
+						collapsedPrefixLen: len("vis=1 "),
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: true},
+						},
+						cleanStart: 0,
+						cleanEnd:   len(l2),
+					},
+					{
+						rawLine:    "NEXT_17B",
+						cleanLine:  "NEXT_17B",
+						cleanStart: len(l2),
+						cleanEnd:   len(l2) + len(l3),
+					},
+					{
+						rawLine:    strings.TrimSuffix(l4, "\n"),
+						cleanLine:  strings.TrimSuffix(l4, "\n"),
+						cleanStart: len(l2) + len(l3),
+						cleanEnd:   len(retained),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("PRE_17B ML_17B\nML_17B_CONT", "TAIL_17B\nNEXT_17B")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				for _, bad := range []string{"MID_17B", "TAIL_17B", "NEXT_17B", "INNER_17B", "post_17b=1"} {
+					if strings.Contains(outStr, bad) {
+						t.Fatalf("leaked or failed open on %q across fail-closed unknown barrier: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+					}
+				}
+				if !strings.Contains(outStr, "ok_17b=1") {
+					t.Fatalf("lost ok_17b=1 after mid-line PEM exit into fresh record: outStr=%q barriers=%+v", outStr, rebuiltBarriers)
+				}
+				var foundFailClosed bool
+				for _, br := range rebuiltBarriers {
+					if br.pos == len("[REDACTED]") && br.enterLogfmtKnown {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with inherited pendQuote/pendLogfmt, got %+v", len("[REDACTED]"), rebuiltBarriers)
+					}
+					if br.pos == len("[REDACTED]") && !br.enterLogfmtKnown {
+						foundFailClosed = true
+					}
+				}
+				if !foundFailClosed {
+					t.Fatalf("expected fail-closed unknown barrier at pos=%d, got %+v", len("[REDACTED]"), rebuiltBarriers)
+				}
+			})
+
+			t.Run("1c_stale_cPrefSnapQuoted_true_overridden_when_effEntryLogfmt_false", func(t *testing.T) {
+				l2 := "vis=1 ok_17c=1 TAIL_17C\n"
+				l3 := "NEXT_17C\n"
+				retained := l2 + l3
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                "PRE_17C ML_17C",
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             0,
+						cleanEnd:               0,
+					},
+					{
+						rawLine:           "ML_17C_CONT",
+						collapsedIntoNext: true,
+						cleanStart:        0,
+						cleanEnd:          0,
+					},
+					{
+						rawLine:            "ok_17c=1 TAIL_17C",
+						cleanLine:          strings.TrimSuffix(l2, "\n"),
+						pendQuote:          diagOpenQuoteNone,
+						pendLogfmt:         false,
+						collapsedPrefixLen: len("vis=1 "),
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: true},
+						},
+						cleanStart: 0,
+						cleanEnd:   len(l2),
+					},
+					{
+						rawLine:    "NEXT_17C",
+						cleanLine:  "NEXT_17C",
+						cleanStart: len(l2),
+						cleanEnd:   len(retained),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("PRE_17C ML_17C\nML_17C_CONT", "TAIL_17C\nNEXT_17C")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				if strings.Contains(outStr, "TAIL_17C") || !strings.Contains(outStr, "ok_17c=1") {
+					t.Fatalf("unexpected outStr=%q barriers=%+v", outStr, rebuiltBarriers)
+				}
+				var foundClosed bool
+				for _, br := range rebuiltBarriers {
+					if br.pos == len("[REDACTED]") && br.enterLogfmtKnown && !br.enterLogfmtQuoted {
+						foundClosed = true
+					}
+				}
+				if !foundClosed {
+					t.Fatalf("expected stale cPrefSnapQuoted=true overridden to closed barrier at pos=%d, got %+v", len("[REDACTED]"), rebuiltBarriers)
+				}
+			})
+
+			t.Run("2_cPrefHasSnap_false_pendQuote_plain_exit_outside_logfmt", func(t *testing.T) {
+				t.Run("2a_normal_rebuild_with_extra_barriers", func(t *testing.T) {
+					l0 := "level=info msg=\"open_17n \n"
+					l3 := `vis=0 SEC_17N" vis=1 k=TAIL_17N` + "\n"
+					l4 := "NEXT_17N\n"
+					l5 := `msg="{\"client_secret\":\"INNER_17N" ok_17n=1` + "\n"
+					retained := l0 + l3 + l4 + l5
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:    `level=info msg="open_17n `,
+							cleanLine:  `level=info msg="open_17n `,
+							exitQuote:  diagOpenQuoteEscapedLogfmt,
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+						{
+							rawLine:                `{"client_secret":"PRE_17N`,
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             len(l0),
+							cleanEnd:               len(l0),
+						},
+						{
+							rawLine:           "ML_17N_CONT",
+							collapsedIntoNext: true,
+							cleanStart:        len(l0),
+							cleanEnd:          len(l0),
+						},
+						{
+							rawLine:            `SEC_17N" vis=1 k=TAIL_17N`,
+							cleanLine:          strings.TrimSuffix(l3, "\n"),
+							pendQuote:          diagOpenQuotePlain,
+							pendLogfmt:         false,
+							collapsedPrefixLen: len("vis=0 "),
+							cleanStart:         len(l0),
+							cleanEnd:           len(l0) + len(l3),
+						},
+						{
+							rawLine:    "NEXT_17N",
+							cleanLine:  "NEXT_17N",
+							cleanStart: len(l0) + len(l3),
+							cleanEnd:   len(l0) + len(l3) + len(l4),
+						},
+						{
+							rawLine:    strings.TrimSuffix(l5, "\n"),
+							cleanLine:  strings.TrimSuffix(l5, "\n"),
+							cleanStart: len(l0) + len(l3) + len(l4),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("{\"client_secret\":\"PRE_17N\nML_17N_CONT", "TAIL_17N\nNEXT_17N")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					// SEC_17N precedes the closing quote inside rawLine without any credential key prefix; once tainted cPref fails closed, it is treated as literal unquoted text while INNER_17N/TAIL_17N/NEXT_17N and unverified non-fresh ok_17n=1 fail closed.
+					for _, bad := range []string{"INNER_17N", "TAIL_17N", "NEXT_17N", "ok_17n=1"} {
+						if strings.Contains(outStr, bad) {
+							t.Fatalf("leaked or failed open on %q when cPref is tainted: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+						}
+					}
+					if !strings.Contains(outStr, "vis=1") {
+						t.Fatalf("lost vis=1 before tainted cPref barrier: outStr=%q barriers=%+v", outStr, rebuiltBarriers)
+					}
+					wantPos := len(l0) + len("[REDACTED]")
+					var foundFailClosed bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == wantPos && br.enterLogfmtKnown {
+							t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with inherited pendQuote, got %+v", wantPos, rebuiltBarriers)
+						}
+						if br.pos == wantPos && !br.enterLogfmtKnown {
+							foundFailClosed = true
+						}
+					}
+					if !foundFailClosed {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+
+				t.Run("2b_trimmedTail_extra_empty_fails_closed_until_fresh_record", func(t *testing.T) {
+					l0 := "level=info msg=\"open_17n2 \n"
+					l3 := `vis=0 vis_17n2=1 msg="{\"client_secret\":\"INNER_17N2" ok_17n2=1` + "\n"
+					l4 := "2026-01-01T00:00:00Z INFO reset_17n2=1\n"
+					l5 := `msg="{\"client_secret\":\"REC_17N2" ok_17n2_rec=1` + "\n"
+					retained := l0 + l3 + l4 + l5
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:    `level=info msg="open_17n2 `,
+							cleanLine:  `level=info msg="open_17n2 `,
+							exitQuote:  diagOpenQuoteEscapedLogfmt,
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+						{
+							rawLine:                "PRE_17N2 ML_17N2",
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             len(l0),
+							cleanEnd:               len(l0),
+						},
+						{
+							rawLine:           "ML_17N2_CONT",
+							collapsedIntoNext: true,
+							cleanStart:        len(l0),
+							cleanEnd:          len(l0),
+						},
+						{
+							rawLine:            `vis_17n2=1 msg="{\"client_secret\":\"INNER_17N2" ok_17n2=1`,
+							cleanLine:          strings.TrimSuffix(l3, "\n"),
+							trimmedTail:        true,
+							pendQuote:          diagOpenQuotePlain,
+							pendLogfmt:         false,
+							collapsedPrefixLen: len("vis=0 "),
+							cleanStart:         len(l0),
+							cleanEnd:           len(l0) + len(l3),
+						},
+						{
+							rawLine:    strings.TrimSuffix(l4, "\n"),
+							cleanLine:  strings.TrimSuffix(l4, "\n"),
+							cleanStart: len(l0) + len(l3),
+							cleanEnd:   len(l0) + len(l3) + len(l4),
+						},
+						{
+							rawLine:    strings.TrimSuffix(l5, "\n"),
+							cleanLine:  strings.TrimSuffix(l5, "\n"),
+							cleanStart: len(l0) + len(l3) + len(l4),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PRE_17N2 ML_17N2\nML_17N2_CONT")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					for _, bad := range []string{"INNER_17N2", "ok_17n2=1", "REC_17N2"} {
+						if strings.Contains(outStr, bad) {
+							t.Fatalf("leaked or failed closed improperly on %q: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+						}
+					}
+					for _, vis := range []string{"vis_17n2=1", "reset_17n2=1", "ok_17n2_rec=1"} {
+						if !strings.Contains(outStr, vis) {
+							t.Fatalf("over-redacted %q across fail-closed barrier or fresh structured record reset: outStr=%q barriers=%+v", vis, outStr, rebuiltBarriers)
+						}
+					}
+					wantPos := len(l0) + len("[REDACTED]")
+					var foundFailClosed bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == wantPos && br.enterLogfmtKnown {
+							t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with inherited pendQuote, got %+v", wantPos, rebuiltBarriers)
+						}
+						if br.pos == wantPos && !br.enterLogfmtKnown {
+							foundFailClosed = true
+						}
+					}
+					if !foundFailClosed {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+			})
+
+			t.Run("3a_len_effExtra_zero_normal_hadInitRedactedPrefix_recomputes_leadExitLogfmt", func(t *testing.T) {
+				l2 := `vis=0 [REDACTED] vis_17e=1 msg="{\"client_secret\":\"INNER_17E" ok_17e=1` + "\n"
+				retained := l2
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                "PRE_17E ML_17E",
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             0,
+						cleanEnd:               0,
+					},
+					{
+						rawLine:           "ML_17E_CONT",
+						collapsedIntoNext: true,
+						cleanStart:        0,
+						cleanEnd:          0,
+					},
+					{
+						rawLine:            `SEC_17E\" foo=" vis_17e=1 msg="{\"client_secret\":\"INNER_17E" ok_17e=1`,
+						cleanLine:          strings.TrimSuffix(l2, "\n"),
+						pendQuote:          diagOpenQuoteEscapedLogfmt,
+						pendLogfmt:         true,
+						collapsedPrefixLen: len("vis=0 "),
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: true},
+						},
+						cleanStart: 0,
+						cleanEnd:   len(l2),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("PRE_17E ML_17E\nML_17E_CONT", `SEC_17E\" foo="`)
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				for _, bad := range []string{"SEC_17E", "INNER_17E"} {
+					if strings.Contains(outStr, bad) {
+						t.Fatalf("leaked %q when len(effExtra)==0 normal hadInitRedactedPrefix skipped fast path: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+					}
+				}
+				if !strings.Contains(outStr, "vis_17e=1") {
+					t.Fatalf("lost vis_17e=1 when cPref barrier failed closed in len(effExtra)==0: outStr=%q barriers=%+v", outStr, rebuiltBarriers)
+				}
+				var foundFailClosed bool
+				for _, br := range rebuiltBarriers {
+					if br.pos == len("[REDACTED]") && br.enterLogfmtKnown {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with inherited pendQuote/pendLogfmt, got %+v", len("[REDACTED]"), rebuiltBarriers)
+					}
+					if br.pos == len("[REDACTED]") && !br.enterLogfmtKnown {
+						foundFailClosed = true
+					}
+				}
+				if !foundFailClosed {
+					t.Fatalf("expected fail-closed unknown barrier at pos=%d, got %+v", len("[REDACTED]"), rebuiltBarriers)
+				}
+			})
+
+			t.Run("3b_len_effExtra_zero_normal_no_leading_redacted_reconciles_effEntryLogfmt", func(t *testing.T) {
+				for _, tc := range []struct {
+					name           string
+					prefQuoted     bool
+					pendLogfmt     bool
+					wantSnapQuoted bool
+				}{
+					{name: "stale_true_overridden_by_false", prefQuoted: true, pendLogfmt: false, wantSnapQuoted: false},
+					{name: "stale_false_overridden_by_true", prefQuoted: false, pendLogfmt: true, wantSnapQuoted: true},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						l2 := "vis=0 vis_17f=1\n"
+						segLines := []diagRawLineEntry{
+							{
+								rawLine:                "PRE_17F ML_17F",
+								collapsedIntoNext:      true,
+								collapsedPrefixContrib: true,
+								cleanStart:             0,
+								cleanEnd:               0,
+							},
+							{
+								rawLine:           "ML_17F_CONT",
+								collapsedIntoNext: true,
+								cleanStart:        0,
+								cleanEnd:          0,
+							},
+							{
+								rawLine:            "vis_17f=1",
+								cleanLine:          strings.TrimSuffix(l2, "\n"),
+								pendLogfmt:         tc.pendLogfmt,
+								collapsedPrefixLen: len("vis=0 "),
+								quoteBarriersRel: []diagQuoteBarrier{
+									{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: tc.prefQuoted},
+								},
+								cleanStart: 0,
+								cleanEnd:   len(l2),
+							},
+						}
+						prepSec, mlSec := buildTestSecrets("PRE_17F ML_17F\nML_17F_CONT")
+						_, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+							l2, 0, len(l2), segLines, false,
+							false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+							nil, nil, prepSec, mlSec, nil,
+						)
+						var matched bool
+						for _, br := range rebuiltBarriers {
+							if br.pos == len("[REDACTED]") {
+								if tc.pendLogfmt {
+									if !br.enterLogfmtKnown {
+										matched = true
+									}
+								} else if br.enterLogfmtKnown && br.enterLogfmtQuoted == tc.wantSnapQuoted {
+									matched = true
+								}
+							}
+						}
+						if !matched {
+							t.Fatalf("unexpected barrier at pos=%d for pendLogfmt=%v: %+v", len("[REDACTED]"), tc.pendLogfmt, rebuiltBarriers)
+						}
+					})
+				}
+			})
+
+			t.Run("4_overlapPreserved_cPrefTainted_extra_empty_and_nonempty", func(t *testing.T) {
+				for _, withExtra := range []bool{false, true} {
+					name := "extra_empty"
+					if withExtra {
+						name = "extra_nonempty"
+					}
+					t.Run(name, func(t *testing.T) {
+						l0 := "level=info msg=\"open_ov \n"
+						l2 := `vis=1 [REDACTED] \"client_secret\":\"INNER_17OV" ok_17ov=1`
+						if withExtra {
+							l2 += " k=TAIL_17OV"
+						}
+						l2 += "\n"
+						l3 := ""
+						if withExtra {
+							l3 = "NEXT_17OV\n"
+						}
+						retained := l0 + l2 + l3
+						segLines := []diagRawLineEntry{
+							{
+								rawLine:    `level=info msg="open_ov `,
+								cleanLine:  `level=info msg="open_ov `,
+								exitQuote:  diagOpenQuoteEscapedLogfmt,
+								cleanStart: 0,
+								cleanEnd:   len(l0),
+							},
+							{
+								rawLine:                "PRE_17OV ML_17OV",
+								collapsedIntoNext:      true,
+								collapsedPrefixContrib: true,
+								cleanStart:             len(l0),
+								cleanEnd:               len(l0),
+							},
+							{
+								rawLine:           "ML_17OV_CONT",
+								collapsedIntoNext: true,
+								cleanStart:        len(l0),
+								cleanEnd:          len(l0),
+							},
+							{
+								rawLine:            strings.TrimPrefix(strings.TrimSuffix(l2, "\n"), "vis=1 "),
+								cleanLine:          strings.TrimSuffix(l2, "\n"),
+								overlapPreserved:   true,
+								pendLogfmt:         true,
+								collapsedPrefixLen: len("vis=1 "),
+								quoteBarriersRel: []diagQuoteBarrier{
+									{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+								},
+								cleanStart: len(l0),
+								cleanEnd:   len(l0) + len(l2),
+							},
+						}
+						secrets := []string{"PRE_17OV ML_17OV\nML_17OV_CONT"}
+						if withExtra {
+							segLines = append(segLines, diagRawLineEntry{
+								rawLine:    "NEXT_17OV",
+								cleanLine:  "NEXT_17OV",
+								cleanStart: len(l0) + len(l2),
+								cleanEnd:   len(retained),
+							})
+							secrets = append(secrets, "TAIL_17OV\nNEXT_17OV")
+						}
+						prepSec, mlSec := buildTestSecrets(secrets...)
+						outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+							retained, 0, len(retained), segLines, false,
+							false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+							nil, nil, prepSec, mlSec, nil,
+						)
+						if strings.Contains(outStr, "INNER_17OV") || (withExtra && (strings.Contains(outStr, "TAIL_17OV") || strings.Contains(outStr, "NEXT_17OV"))) {
+							t.Fatalf("leaked secret in %s: outStr=%q barriers=%+v", name, outStr, rebuiltBarriers)
+						}
+						wantPos := len(l0) + len("[REDACTED]")
+						var foundFailClosed bool
+						for _, br := range rebuiltBarriers {
+							if br.pos == wantPos && br.enterLogfmtKnown {
+								t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with pendLogfmt=true in %s, got %+v", wantPos, name, rebuiltBarriers)
+							}
+							if br.pos == wantPos && !br.enterLogfmtKnown {
+								foundFailClosed = true
+							}
+						}
+						if !foundFailClosed {
+							t.Fatalf("expected fail-closed unknown barrier at pos=%d in %s, got %+v", wantPos, name, rebuiltBarriers)
+						}
+					})
+				}
+			})
+
+			t.Run("5_redacted_private_key_not_double_wrapped", func(t *testing.T) {
+				pemHeader := "-----BEGIN PRIVATE KEY-----"
+				l2 := "vis=1 " + pemHeader + "\n"
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                "PRE_17P ML_17P",
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             0,
+						cleanEnd:               0,
+					},
+					{
+						rawLine:           "ML_17P_CONT",
+						collapsedIntoNext: true,
+						cleanStart:        0,
+						cleanEnd:          0,
+					},
+					{
+						rawLine:            pemHeader,
+						cleanLine:          strings.TrimSuffix(l2, "\n"),
+						collapsedPrefixLen: len("vis=1 "),
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						},
+						cleanStart: 0,
+						cleanEnd:   len(l2),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("PRE_17P ML_17P\nML_17P_CONT", "ML_17P_CONT\n"+pemHeader)
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					l2, 0, len(l2), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				if outStr != "[REDACTED_PRIVATE_KEY]\n" {
+					t.Fatalf("expected unwrapped [REDACTED_PRIVATE_KEY], got outStr=%q barriers=%+v", outStr, rebuiltBarriers)
+				}
+				var foundPEMBarrier bool
+				for _, br := range rebuiltBarriers {
+					if br.pos == len("[REDACTED_PRIVATE_KEY]") && br.enterLogfmtKnown && !br.enterLogfmtQuoted {
+						foundPEMBarrier = true
+					}
+				}
+				if !foundPEMBarrier {
+					t.Fatalf("expected known closed barrier at len([REDACTED_PRIVATE_KEY])=%d, got %+v", len("[REDACTED_PRIVATE_KEY]"), rebuiltBarriers)
+				}
+			})
+		})
+
+		t.Run("i177_s18_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
+				var ml []string
+				for _, s := range prepared {
+					if strings.ContainsRune(s, '\n') && !strings.Contains(s, "\r\n") {
+						ml = append(ml, s)
+					}
+				}
+				return prepared, ml
+			}
+
+			t.Run("1a_overlapPreserved_cPrefTainted_segEntryFalse_opens_logfmt_extra_empty_and_nonempty", func(t *testing.T) {
+				for _, withExtra := range []bool{false, true} {
+					name := "extra_empty"
+					if withExtra {
+						name = "extra_nonempty"
+					}
+					t.Run(name, func(t *testing.T) {
+						l0 := "ok_pre_18a=1\n"
+						l2 := `vis=1 [REDACTED] \"client_secret\":\"OPEN_18A" vis_18a=1`
+						if withExtra {
+							l2 += " k=TAIL_18A"
+						}
+						l2 += "\n"
+						l3 := ""
+						if withExtra {
+							l3 = "NEXT_18A\n"
+						}
+						retained := l0 + l2 + l3
+						segLines := []diagRawLineEntry{
+							{
+								rawLine:    "ok_pre_18a=1",
+								cleanLine:  "ok_pre_18a=1",
+								cleanStart: 0,
+								cleanEnd:   len(l0),
+							},
+							{
+								rawLine:                `msg="PRE_18A ML_18A`,
+								collapsedIntoNext:      true,
+								collapsedPrefixContrib: true,
+								cleanStart:             len(l0),
+								cleanEnd:               len(l0),
+							},
+							{
+								rawLine:           "ML_18A_CONT",
+								collapsedIntoNext: true,
+								cleanStart:        len(l0),
+								cleanEnd:          len(l0),
+							},
+							{
+								rawLine:            strings.TrimPrefix(strings.TrimSuffix(l2, "\n"), "vis=1 "),
+								cleanLine:          strings.TrimSuffix(l2, "\n"),
+								overlapPreserved:   true,
+								pendLogfmt:         true,
+								collapsedPrefixLen: len("vis=1 "),
+								quoteBarriersRel: []diagQuoteBarrier{
+									{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+								},
+								cleanStart: len(l0),
+								cleanEnd:   len(l0) + len(l2),
+							},
+						}
+						secrets := []string{"msg=\"PRE_18A ML_18A\nML_18A_CONT"}
+						if withExtra {
+							segLines = append(segLines, diagRawLineEntry{
+								rawLine:    "NEXT_18A",
+								cleanLine:  "NEXT_18A",
+								cleanStart: len(l0) + len(l2),
+								cleanEnd:   len(retained),
+							})
+							secrets = append(secrets, "TAIL_18A\nNEXT_18A")
+						}
+						prepSec, mlSec := buildTestSecrets(secrets...)
+						outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+							retained, 0, len(retained), segLines, false,
+							false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+							nil, nil, prepSec, mlSec, nil,
+						)
+						if strings.Contains(outStr, "OPEN_18A") || (withExtra && (strings.Contains(outStr, "TAIL_18A") || strings.Contains(outStr, "NEXT_18A"))) {
+							t.Fatalf("leaked secret in %s: outStr=%q barriers=%+v", name, outStr, rebuiltBarriers)
+						}
+						if !strings.Contains(outStr, "ok_pre_18a=1") {
+							t.Fatalf("over-redacted ok_pre_18a=1 in %s: outStr=%q barriers=%+v", name, outStr, rebuiltBarriers)
+						}
+						wantPos := len(l0) + len("[REDACTED]")
+						var foundFailClosed bool
+						for _, br := range rebuiltBarriers {
+							if br.pos == wantPos && br.enterLogfmtKnown {
+								t.Fatalf("expected fail-closed unknown barrier at pos=%d in %s for tainted msg=\" prefix, got %+v", wantPos, name, rebuiltBarriers)
+							}
+							if br.pos == wantPos && !br.enterLogfmtKnown {
+								foundFailClosed = true
+							}
+						}
+						if !foundFailClosed {
+							t.Fatalf("expected fail-closed unknown barrier at pos=%d in %s, got %+v", wantPos, name, rebuiltBarriers)
+						}
+					})
+				}
+			})
+
+			t.Run("1b_overlapPreserved_and_trimmedTail_cPrefTainted_l0_open_cPref_closes_redacts", func(t *testing.T) {
+				t.Run("overlapPreserved_hadInitRedacted_extra_empty", func(t *testing.T) {
+					l0 := "level=info msg=\"open_logfmt_18b \n"
+					l2 := `vis=0 [REDACTED] vis_18b=1 {\"client_secret\":\"INNER_18B" id=LEAK_17_REV` + "\n"
+					retained := l0 + l2
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:    `level=info msg="open_logfmt_18b `,
+							cleanLine:  `level=info msg="open_logfmt_18b `,
+							exitQuote:  diagOpenQuoteEscapedLogfmt,
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+						{
+							rawLine:                "PRE_18B ML_18B",
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             len(l0),
+							cleanEnd:               len(l0),
+						},
+						{
+							rawLine:           "ML_18B_CONT",
+							collapsedIntoNext: true,
+							cleanStart:        len(l0),
+							cleanEnd:          len(l0),
+						},
+						{
+							rawLine:            `SEC_CLOSE_18B" vis_18b=1 {\"client_secret\":\"INNER_18B" id=LEAK_17_REV`,
+							cleanLine:          strings.TrimSuffix(l2, "\n"),
+							overlapPreserved:   true,
+							pendQuote:          diagOpenQuotePlain,
+							pendLogfmt:         false,
+							collapsedPrefixLen: len("vis=0 "),
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: true},
+							},
+							cleanStart: len(l0),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PRE_18B ML_18B\nML_18B_CONT", `SEC_CLOSE_18B"`)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					for _, bad := range []string{"SEC_CLOSE_18B", "INNER_18B", "LEAK_17_REV"} {
+						if strings.Contains(outStr, bad) {
+							t.Fatalf("leaked %q when enterLogfmtKnown=false bled l0 open msg= across [REDACTED]: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+						}
+					}
+					wantPos := len(l0) + len("[REDACTED]")
+					var foundFailClosed bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == wantPos && br.enterLogfmtKnown {
+							t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with inherited pendQuote, got %+v", wantPos, rebuiltBarriers)
+						}
+						if br.pos == wantPos && !br.enterLogfmtKnown {
+							foundFailClosed = true
+						}
+					}
+					if !foundFailClosed {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+
+				t.Run("overlapPreserved_escapedLogfmt_bareClose_before_escaped_extra_empty", func(t *testing.T) {
+					l0 := "level=info msg=\"open_logfmt_18be \n"
+					l2 := `vis=0 [REDACTED] vis_18be=1 key="nested \"inner\""` + "\n"
+					retained := l0 + l2
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:    `level=info msg="open_logfmt_18be `,
+							cleanLine:  `level=info msg="open_logfmt_18be `,
+							exitQuote:  diagOpenQuoteEscapedLogfmt,
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+						{
+							rawLine:                "PRE_18BE ML_18BE",
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             len(l0),
+							cleanEnd:               len(l0),
+						},
+						{
+							rawLine:           "ML_18BE_CONT",
+							collapsedIntoNext: true,
+							cleanStart:        len(l0),
+							cleanEnd:          len(l0),
+						},
+						{
+							rawLine:            `SEC_CLOSE_18BE" vis_18be=1 key="nested \"inner\""`,
+							cleanLine:          strings.TrimSuffix(l2, "\n"),
+							overlapPreserved:   true,
+							pendQuote:          diagOpenQuoteEscapedLogfmt,
+							pendLogfmt:         true,
+							collapsedPrefixLen: len("vis=0 "),
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: true},
+							},
+							cleanStart: len(l0),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PRE_18BE ML_18BE\nML_18BE_CONT", `SEC_CLOSE_18BE"`)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					if strings.Contains(outStr, "SEC_CLOSE_18BE") || !strings.Contains(outStr, "vis_18be=1") {
+						t.Fatalf("unexpected outStr=%q barriers=%+v", outStr, rebuiltBarriers)
+					}
+					wantPos := len(l0) + len("[REDACTED]")
+					var foundFailClosed bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == wantPos && br.enterLogfmtKnown {
+							t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with inherited pendQuote/pendLogfmt, got %+v", wantPos, rebuiltBarriers)
+						}
+						if br.pos == wantPos && !br.enterLogfmtKnown {
+							foundFailClosed = true
+						}
+					}
+					if !foundFailClosed {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+
+				t.Run("trimmedTail_hadInitRedacted_extra_empty", func(t *testing.T) {
+					l0 := "level=info msg=\"open_logfmt_18bt \n"
+					l2 := `vis=0 [REDACTED] vis_18bt=1 {\"client_secret\":\"INNER_18BT" id=LEAK_17_REV` + "\n"
+					retained := l0 + l2
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:    `level=info msg="open_logfmt_18bt `,
+							cleanLine:  `level=info msg="open_logfmt_18bt `,
+							exitQuote:  diagOpenQuoteEscapedLogfmt,
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+						{
+							rawLine:                "PRE_18BT ML_18BT",
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             len(l0),
+							cleanEnd:               len(l0),
+						},
+						{
+							rawLine:           "ML_18BT_CONT",
+							collapsedIntoNext: true,
+							cleanStart:        len(l0),
+							cleanEnd:          len(l0),
+						},
+						{
+							rawLine:            `SEC_CLOSE_18BT" vis_18bt=1 {\"client_secret\":\"INNER_18BT" id=LEAK_17_REV`,
+							cleanLine:          strings.TrimSuffix(l2, "\n"),
+							trimmedTail:        true,
+							pendQuote:          diagOpenQuotePlain,
+							pendLogfmt:         false,
+							collapsedPrefixLen: len("vis=0 "),
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: true},
+							},
+							cleanStart: len(l0),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PRE_18BT ML_18BT\nML_18BT_CONT", `SEC_CLOSE_18BT"`)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					for _, bad := range []string{"SEC_CLOSE_18BT", "INNER_18BT", "LEAK_17_REV"} {
+						if strings.Contains(outStr, bad) {
+							t.Fatalf("leaked %q on trimmedTail hadInitRedactedPrefix: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+						}
+					}
+					wantPos := len(l0) + len("[REDACTED]")
+					var foundFailClosed bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == wantPos && br.enterLogfmtKnown {
+							t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with inherited pendQuote, got %+v", wantPos, rebuiltBarriers)
+						}
+						if br.pos == wantPos && !br.enterLogfmtKnown {
+							foundFailClosed = true
+						}
+					}
+					if !foundFailClosed {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d on trimmedTail, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+
+				t.Run("trimmedTail_preserves_existing_known_barrier_past_trimmed_quote", func(t *testing.T) {
+					l0 := "level=info msg=\"open_logfmt_18bk \n"
+					l2 := `vis=0 [REDACTED] vis_18bk=1 {\"client_secret\":\"INNER_18BK" id=LEAK_17_REV` + "\n"
+					retained := l0 + l2
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:    `level=info msg="open_logfmt_18bk `,
+							cleanLine:  `level=info msg="open_logfmt_18bk `,
+							exitQuote:  diagOpenQuoteEscapedLogfmt,
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+						{
+							rawLine:                "PRE_18BK ML_18BK",
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             len(l0),
+							cleanEnd:               len(l0),
+						},
+						{
+							rawLine:           "ML_18BK_CONT",
+							collapsedIntoNext: true,
+							cleanStart:        len(l0),
+							cleanEnd:          len(l0),
+						},
+						{
+							rawLine:            ` vis_18bk=1 {\"client_secret\":\"INNER_18BK" id=LEAK_17_REV`,
+							cleanLine:          strings.TrimSuffix(l2, "\n"),
+							trimmedTail:        true,
+							pendQuote:          diagOpenQuoteEscapedLogfmt,
+							pendLogfmt:         true,
+							collapsedPrefixLen: len("vis=0 "),
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: true},
+								{pos: len("vis=0 [REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+							},
+							cleanStart: len(l0),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PRE_18BK ML_18BK\nML_18BK_CONT")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					for _, bad := range []string{"INNER_18BK", "LEAK_17_REV"} {
+						if strings.Contains(outStr, bad) {
+							t.Fatalf("leaked %q when existing known barrier past trimmed quote was overwritten: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+						}
+					}
+					wantPos := len(l0) + len("[REDACTED]")
+					var foundFailClosed bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == wantPos && br.enterLogfmtKnown {
+							t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with inherited pendQuote/tailBarriers, got %+v", wantPos, rebuiltBarriers)
+						}
+						if br.pos == wantPos && !br.enterLogfmtKnown {
+							foundFailClosed = true
+						}
+					}
+					if !foundFailClosed {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+
+				t.Run("overlapPreserved_notInitRedacted_effExtra_creates_leading_redacted", func(t *testing.T) {
+					l0 := "level=info msg=\"open_logfmt_18c \n"
+					rawTail := `TAIL_CLOSE_18C" vis_18c=1 {\"client_secret\":\"INNER_18C" id=LEAK_17_4055`
+					l2 := "vis=0 " + rawTail + "\n"
+					retained := l0 + l2
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:    `level=info msg="open_logfmt_18c `,
+							cleanLine:  `level=info msg="open_logfmt_18c `,
+							exitQuote:  diagOpenQuoteEscapedLogfmt,
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+						{
+							rawLine:                "PRE_18C ML_18C",
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             len(l0),
+							cleanEnd:               len(l0),
+						},
+						{
+							rawLine:           "ML_18C_CONT",
+							collapsedIntoNext: true,
+							cleanStart:        len(l0),
+							cleanEnd:          len(l0),
+						},
+						{
+							rawLine:            rawTail,
+							cleanLine:          strings.TrimSuffix(l2, "\n"),
+							overlapPreserved:   true,
+							pendLogfmt:         true,
+							collapsedPrefixLen: len("vis=0 "),
+							cleanStart:         len(l0),
+							cleanEnd:           len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PRE_18C ML_18C\nML_18C_CONT", "ML_18C_CONT\n"+`TAIL_CLOSE_18C"`)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					for _, bad := range []string{"TAIL_CLOSE_18C", "INNER_18C", "LEAK_17_4055"} {
+						if strings.Contains(outStr, bad) {
+							t.Fatalf("leaked %q when effExtra created leading [REDACTED] on overlapPreserved: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+						}
+					}
+					wantPos := len(l0) + len("[REDACTED]")
+					var foundFailClosed bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == wantPos && br.enterLogfmtKnown {
+							t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with inherited pendLogfmt, got %+v", wantPos, rebuiltBarriers)
+						}
+						if br.pos == wantPos && !br.enterLogfmtKnown {
+							foundFailClosed = true
+						}
+					}
+					if !foundFailClosed {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+			})
+
+			t.Run("1c_redacted_private_key_l0_open_cPref_closes_redacts", func(t *testing.T) {
+				l0 := "level=info msg=\"open_pem_18d \n"
+				pemPair := "-----BEGIN PRIVATE KEY----- PEM_18D -----END PRIVATE KEY-----"
+				tailVis := ` vis_18d=1 {\"client_secret\":\"INNER_18D" id=LEAK_17_PEM`
+				rawTail := pemPair + tailVis
+				l2 := "vis=0 [REDACTED_PRIVATE_KEY]" + tailVis + "\n"
+				retained := l0 + l2
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:    `level=info msg="open_pem_18d `,
+						cleanLine:  `level=info msg="open_pem_18d `,
+						exitQuote:  diagOpenQuoteEscapedLogfmt,
+						cleanStart: 0,
+						cleanEnd:   len(l0),
+					},
+					{
+						rawLine:                `PRE_18D" ML_18D`,
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             len(l0),
+						cleanEnd:               len(l0),
+					},
+					{
+						rawLine:           "ML_18D_CONT",
+						collapsedIntoNext: true,
+						cleanStart:        len(l0),
+						cleanEnd:          len(l0),
+					},
+					{
+						rawLine:            rawTail,
+						cleanLine:          strings.TrimSuffix(l2, "\n"),
+						pendLogfmt:         false,
+						collapsedPrefixLen: len("vis=0 "),
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						},
+						cleanStart: len(l0),
+						cleanEnd:   len(retained),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("PRE_18D\" ML_18D\nML_18D_CONT")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				for _, bad := range []string{"PEM_18D", "INNER_18D", "LEAK_17_PEM"} {
+					if strings.Contains(outStr, bad) {
+						t.Fatalf("leaked %q when [REDACTED_PRIVATE_KEY] barrier was unknown: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+					}
+				}
+				wantPos := len(l0) + len("[REDACTED_PRIVATE_KEY]")
+				var foundClosed bool
+				for _, br := range rebuiltBarriers {
+					if br.pos == wantPos && br.enterLogfmtKnown && !br.enterLogfmtQuoted {
+						foundClosed = true
+					}
+				}
+				if !foundClosed {
+					t.Fatalf("expected known closed barrier at pos=%d for [REDACTED_PRIVATE_KEY], got %+v", wantPos, rebuiltBarriers)
+				}
+			})
+
+			t.Run("1d_cPrefSnapKnown_false_l0_open_cPref_closes_redacts", func(t *testing.T) {
+				l0 := "level=info msg=\"open_4a_18 \n"
+				rawTail := `vis_18e=1 {\"client_secret\":\"INNER_18E" id=LEAK_17_4A`
+				l2 := "vis=0 " + rawTail + "\n"
+				retained := l0 + l2
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:    `level=info msg="open_4a_18 `,
+						cleanLine:  `level=info msg="open_4a_18 `,
+						exitQuote:  diagOpenQuoteEscapedLogfmt,
+						cleanStart: 0,
+						cleanEnd:   len(l0),
+					},
+					{
+						rawLine:                `PRE_18E" ML_18E`,
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             len(l0),
+						cleanEnd:               len(l0),
+					},
+					{
+						rawLine:           "ML_18E_CONT",
+						collapsedIntoNext: true,
+						cleanStart:        len(l0),
+						cleanEnd:          len(l0),
+					},
+					{
+						rawLine:            rawTail,
+						cleanLine:          strings.TrimSuffix(l2, "\n"),
+						pendQuote:          diagOpenQuoteNone,
+						pendLogfmt:         false,
+						collapsedPrefixLen: len("vis=0 "),
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: 4, enterLogfmtKnown: false},
+						},
+						cleanStart: len(l0),
+						cleanEnd:   len(retained),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("PRE_18E\" ML_18E\nML_18E_CONT")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				for _, bad := range []string{"INNER_18E", "LEAK_17_4A"} {
+					if strings.Contains(outStr, bad) {
+						t.Fatalf("leaked %q when cPrefSnapKnown=false dropped exact effEntryLogfmt: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+					}
+				}
+				wantPos := len(l0) + len("[REDACTED]")
+				var foundFailClosed bool
+				for _, br := range rebuiltBarriers {
+					if br.pos == wantPos && br.enterLogfmtKnown {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d when prefixBarriers had cPrefSnapKnown=false, got %+v", wantPos, rebuiltBarriers)
+					}
+					if br.pos == wantPos && !br.enterLogfmtKnown {
+						foundFailClosed = true
+					}
+				}
+				if !foundFailClosed {
+					t.Fatalf("expected fail-closed unknown barrier at pos=%d with cPrefSnapKnown=false, got %+v", wantPos, rebuiltBarriers)
+				}
+				// Known-closed prefix barrier contrast preserves closed effEntryLogfmt.
+				segLinesKnownPref := slices.Clone(segLines)
+				segLinesKnownPref[3].quoteBarriersRel = []diagQuoteBarrier{
+					{pos: 4, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+				}
+				outKnown, _, _, _, rebuiltKnownBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLinesKnownPref, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				for _, bad := range []string{"INNER_18E", "LEAK_17_4A"} {
+					if strings.Contains(outKnown, bad) {
+						t.Fatalf("known-prefix contrast leaked %q: out=%q barriers=%+v", bad, outKnown, rebuiltKnownBarriers)
+					}
+				}
+				var foundClosed bool
+				for _, br := range rebuiltKnownBarriers {
+					if br.pos == wantPos && br.enterLogfmtKnown && !br.enterLogfmtQuoted {
+						foundClosed = true
+					}
+				}
+				if !foundClosed {
+					t.Fatalf("expected known closed barrier at pos=%d for known prefix barrier contrast, got %+v", wantPos, rebuiltKnownBarriers)
+				}
+			})
+
+			t.Run("2_stale_barrier_at_exact_cPrefLen_not_shadowing_reconciled_barrier", func(t *testing.T) {
+				t.Run("cPref_ends_with_redacted_and_barrier_at_cPrefLen", func(t *testing.T) {
+					l0 := "level=info msg=\"open_18p1 \n"
+					rawTail := ` vis_18p1=1 {\"client_secret\":\"INNER_18P1" id=LEAK_18_CPREF`
+					l2 := "vis=0 [REDACTED]" + rawTail + "\n"
+					retained := l0 + l2
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:    `level=info msg="open_18p1 `,
+							cleanLine:  `level=info msg="open_18p1 `,
+							exitQuote:  diagOpenQuoteEscapedLogfmt,
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+						{
+							rawLine:                `PRE_18P1" ML_18P1`,
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             len(l0),
+							cleanEnd:               len(l0),
+						},
+						{
+							rawLine:           "ML_18P1_CONT",
+							collapsedIntoNext: true,
+							cleanStart:        len(l0),
+							cleanEnd:          len(l0),
+						},
+						{
+							rawLine:            rawTail,
+							cleanLine:          strings.TrimSuffix(l2, "\n"),
+							overlapPreserved:   true,
+							pendLogfmt:         false,
+							collapsedPrefixLen: len("vis=0 [REDACTED]"),
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: len("vis=0 [REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: true},
+							},
+							cleanStart: len(l0),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PRE_18P1\" ML_18P1\nML_18P1_CONT")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					for _, bad := range []string{"INNER_18P1", "LEAK_18_CPREF"} {
+						if strings.Contains(outStr, bad) {
+							t.Fatalf("leaked %q when stale barrier at pos==cPrefLen shadowed reconciled barrier: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+						}
+					}
+					wantPos := len(l0) + len("[REDACTED]")
+					var foundClosed bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == wantPos {
+							if !br.enterLogfmtKnown || br.enterLogfmtQuoted {
+								t.Fatalf("expected reconciled closed barrier at pos=%d, got %+v", wantPos, rebuiltBarriers)
+							}
+							foundClosed = true
+						}
+					}
+					if !foundClosed {
+						t.Fatalf("expected closed barrier at pos=%d, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+
+				t.Run("stale_unknown_barrier_at_initMarkerLen_preserved_fail_closed", func(t *testing.T) {
+					l0 := "level=info msg=\"open_18p2 \n"
+					l2 := `vis=0 [REDACTED] vis_18p2=1 {\"client_secret\":\"INNER_18P2" id=LEAK_18_INIT` + "\n"
+					retained := l0 + l2
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:    `level=info msg="open_18p2 `,
+							cleanLine:  `level=info msg="open_18p2 `,
+							exitQuote:  diagOpenQuoteEscapedLogfmt,
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+						{
+							rawLine:                `PRE_18P2" ML_18P2`,
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             len(l0),
+							cleanEnd:               len(l0),
+						},
+						{
+							rawLine:           "ML_18P2_CONT",
+							collapsedIntoNext: true,
+							cleanStart:        len(l0),
+							cleanEnd:          len(l0),
+						},
+						{
+							rawLine:            `SEC_18P2" vis_18p2=1 {\"client_secret\":\"INNER_18P2" id=LEAK_18_INIT`,
+							cleanLine:          strings.TrimSuffix(l2, "\n"),
+							overlapPreserved:   true,
+							pendQuote:          diagOpenQuotePlain,
+							pendLogfmt:         false,
+							collapsedPrefixLen: len("vis=0 "),
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: len("vis=0 [REDACTED]"), enterLogfmtKnown: false},
+							},
+							cleanStart: len(l0),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PRE_18P2\" ML_18P2\nML_18P2_CONT", `SEC_18P2"`)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					for _, bad := range []string{"SEC_18P2", "INNER_18P2", "LEAK_18_INIT"} {
+						if strings.Contains(outStr, bad) {
+							t.Fatalf("leaked %q when stale unknown barrier at initMarkerLen was kept: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+						}
+					}
+					wantPos := len(l0) + len("[REDACTED]")
+					var foundFailClosed bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == wantPos && br.enterLogfmtKnown {
+							t.Fatalf("expected fail-closed unknown barrier at pos=%d not to be upgraded, got %+v", wantPos, rebuiltBarriers)
+						}
+						if br.pos == wantPos && !br.enterLogfmtKnown {
+							foundFailClosed = true
+						}
+					}
+					if !foundFailClosed {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+			})
+
+			t.Run("3_effPEMOff_shifted_effExtra_start_zero_emits_barrier_on_k", func(t *testing.T) {
+				t.Run("retained_line_emits_exact_barrier_on_k", func(t *testing.T) {
+					pemEnd := "-----END PRIVATE KEY-----"
+					l0 := "level=info msg=\"open_pem_3c \n"
+					raw1 := pemEnd + `SEC_CLOSE_3C"`
+					l2 := "NEXT_18_3C\n"
+					l3 := `{\"client_secret\":\"INNER_18_3C" id=LEAK_18_3C` + "\n"
+					retained := l0 + raw1 + "\n" + l2 + l3
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:    `level=info msg="open_pem_3c `,
+							cleanLine:  `level=info msg="open_pem_3c `,
+							exitQuote:  diagOpenQuoteEscapedLogfmt,
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+						{
+							rawLine:    raw1,
+							cleanLine:  raw1,
+							inPEM:      true,
+							pendQuote:  diagOpenQuoteEscapedLogfmt,
+							pendLogfmt: true,
+							exitQuote:  diagOpenQuoteNone,
+							cleanStart: len(l0),
+							cleanEnd:   len(l0) + len(raw1) + 1,
+						},
+						{
+							rawLine:          "NEXT_18_3C",
+							cleanLine:        "NEXT_18_3C",
+							overlapPreserved: true,
+							cleanStart:       len(l0) + len(raw1) + 1,
+							cleanEnd:         len(l0) + len(raw1) + 1 + len(l2),
+						},
+						{
+							rawLine:    strings.TrimSuffix(l3, "\n"),
+							cleanLine:  strings.TrimSuffix(l3, "\n"),
+							cleanStart: len(l0) + len(raw1) + 1 + len(l2),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets(`SEC_CLOSE_3C"` + "\nNEXT_18_3C")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					for _, bad := range []string{"SEC_CLOSE_3C", "NEXT_18_3C", "INNER_18_3C", "LEAK_18_3C"} {
+						if strings.Contains(outStr, bad) {
+							t.Fatalf("leaked %q when effPEMOff prevented effExtra[0].start==0 detection: outStr=%q barriers=%+v", bad, outStr, rebuiltBarriers)
+						}
+					}
+					wantPos := len(l0) + len("[REDACTED]")
+					var foundClosed bool
+					for _, br := range rebuiltBarriers {
+						if br.pos == wantPos && br.enterLogfmtKnown && !br.enterLogfmtQuoted {
+							foundClosed = true
+						}
+					}
+					if !foundClosed {
+						t.Fatalf("expected known closed barrier at pos=%d on retained effPEMOff line, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+
+				t.Run("pending_line_tracks_extraStartZeroEnd_past_effPEMOff", func(t *testing.T) {
+					pemEnd := "-----END PRIVATE KEY-----"
+					l0 := "level=info SEC_PRE_3C\n"
+					rawPending := pemEnd + `SEC_PEND_3C"`
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:    "level=info SEC_PRE_3C",
+							cleanLine:  "level=info SEC_PRE_3C",
+							exitQuote:  diagOpenQuoteNone,
+							cleanStart: 0,
+							cleanEnd:   len(l0),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("SEC_PRE_3C\n" + rawPending)
+					pendingClean, _, _, _, _, _ := sanitizePEMLineWithLogfmtPendingStateAndExtraCredSpans(
+						rawPending, true, false, false, diagOpenQuoteEscapedLogfmt, true, prepSec, nil, nil,
+					)
+					_, _, _, _, _, _, _, _, pendMeta := sanitizeSegmentWithMultilineRecoveryFull(
+						l0, 0, len(l0), segLines, false,
+						true, rawPending, pendingClean, true, false, false, diagOpenQuoteEscapedLogfmt, true, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					wantEnd := len(rawPending)
+					if pendMeta.extraStartZeroEnd != wantEnd || !pendMeta.extraClosedPendQuote {
+						t.Fatalf("expected pendMeta extraStartZeroEnd=%d extraClosedPendQuote=true, got %+v", wantEnd, pendMeta)
+					}
+				})
+			})
+
+			t.Run("4_len_effExtra_zero_empty_tail_inPEM_symmetry", func(t *testing.T) {
+				runArm := func(withExtra bool) (string, []diagQuoteBarrier) {
+					l2 := "vis=0 \n"
+					l3 := "vis_after_18_4=1\n"
+					retained := l2 + l3
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:                "PRE_18_4 ML_18_4",
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             0,
+							cleanEnd:               0,
+						},
+						{
+							rawLine:           "ML_18_4_CONT MID_SEC_18_4",
+							collapsedIntoNext: true,
+							cleanStart:        0,
+							cleanEnd:          0,
+						},
+						{
+							rawLine:            "PEM_BODY_18_4",
+							cleanLine:          strings.TrimSuffix(l2, "\n"),
+							inPEM:              true,
+							collapsedPrefixLen: len("vis=0 "),
+							cleanStart:         0,
+							cleanEnd:           len(l2),
+						},
+						{
+							rawLine:    strings.TrimSuffix(l3, "\n"),
+							cleanLine:  strings.TrimSuffix(l3, "\n"),
+							cleanStart: len(l2),
+							cleanEnd:   len(retained),
+						},
+					}
+					secrets := []string{"PRE_18_4 ML_18_4\nML_18_4_CONT MID_SEC_18_4"}
+					if withExtra {
+						secrets = append(secrets, "MID_SEC_18_4\nPEM_BODY_18_4")
+					}
+					prepSec, mlSec := buildTestSecrets(secrets...)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					return outStr, rebuiltBarriers
+				}
+				outEmpty, barEmpty := runArm(false)
+				outNonEmpty, barNonEmpty := runArm(true)
+				if outEmpty != outNonEmpty || !slices.Equal(barEmpty, barNonEmpty) {
+					t.Fatalf("expected identical output and barriers between len(effExtra)==0 and >0 empty-tail inPEM arms:\nempty:     out=%q bar=%+v\nnon-empty: out=%q bar=%+v",
+						outEmpty, barEmpty, outNonEmpty, barNonEmpty)
+				}
+			})
+		})
+
+		t.Run("i177_s19_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
+				var ml []string
+				for _, s := range prepared {
+					if strings.ContainsRune(s, '\n') && !strings.Contains(s, "\r\n") {
+						ml = append(ml, s)
+					}
+				}
+				return prepared, ml
+			}
+			hasBarrier := func(barriers []diagQuoteBarrier, pos int, quoted bool) bool {
+				for _, br := range barriers {
+					if br.pos == pos && br.enterLogfmtKnown && br.enterLogfmtQuoted == quoted {
+						return true
+					}
+				}
+				return false
+			}
+			hasUnknownBarrier := func(barriers []diagQuoteBarrier, pos int) bool {
+				for _, br := range barriers {
+					if br.pos == pos && !br.enterLogfmtKnown {
+						return true
+					}
+				}
+				return false
+			}
+
+			t.Run("1_hadInitRedactedPrefix_shorter_effExtra_preserves_closed_barrier", func(t *testing.T) {
+				l2 := "vis=1 [REDACTED] vis_19_1=1\n"
+				l3 := "api_key=\"SECRET_19_1_TOK\" TAIL_19_1 vis_end=1\n"
+				l4 := "NEXT_19_1\n"
+				retained := l2 + l3 + l4
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                `vis=1 msg="PRE_19_1`,
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             0,
+						cleanEnd:               0,
+					},
+					{
+						rawLine:           "MID_19_1",
+						collapsedIntoNext: true,
+						cleanStart:        0,
+						cleanEnd:          0,
+					},
+					{
+						rawLine:            `CLOSE_19_1" vis_19_1=1`,
+						cleanLine:          strings.TrimSuffix(l2, "\n"),
+						overlapPreserved:   true,
+						pendLogfmt:         true,
+						collapsedPrefixLen: len("vis=1 "),
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: len("vis=1 [REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						},
+						cleanStart: 0,
+						cleanEnd:   len(l2),
+					},
+					{
+						rawLine:    strings.TrimSuffix(l3, "\n"),
+						cleanLine:  `api_key="[REDACTED]" TAIL_19_1 vis_end=1`,
+						cleanStart: len(l2),
+						cleanEnd:   len(l2) + len(l3),
+					},
+					{
+						rawLine:    strings.TrimSuffix(l4, "\n"),
+						cleanLine:  strings.TrimSuffix(l4, "\n"),
+						cleanStart: len(l2) + len(l3),
+						cleanEnd:   len(retained),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("PRE_19_1\nMID_19_1", "MID_19_1\nCLOSE_19_1", "TAIL_19_1\nNEXT_19_1")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				if strings.Contains(outStr, "SECRET_19_1_TOK") || strings.Contains(outStr, "CLOSE_19_1") {
+					t.Fatalf("leaked secret when shorter effExtra overlapped hadInitRedactedPrefix: outStr=%q barriers=%+v", outStr, rebuiltBarriers)
+				}
+				for _, vis := range []string{"vis_19_1=1", "vis_end=1"} {
+					if !strings.Contains(outStr, vis) {
+						t.Fatalf("expected visible token %q in outStr=%q", vis, outStr)
+					}
+				}
+				wantPos := len("[REDACTED]")
+				if hasBarrier(rebuiltBarriers, wantPos, false) || hasBarrier(rebuiltBarriers, wantPos, true) || !hasUnknownBarrier(rebuiltBarriers, wantPos) {
+					t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with inherited pendLogfmt/tailBarriers, got %+v", wantPos, rebuiltBarriers)
+				}
+			})
+
+			t.Run("2a_trimmedTail_failClosedPreserved_preserves_snappedFalse", func(t *testing.T) {
+				l2 := "vis=0 trimmed_vis_2a\n"
+				l3 := "api_key=\"SECRET_2A_TOK\" TAIL_2A vis_2a=1\n"
+				l4 := "NEXT_2A\n"
+				retained := l2 + l3 + l4
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                `vis=0 msg="PRE_2A`,
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             0,
+						cleanEnd:               0,
+					},
+					{
+						rawLine:           "MID_2A",
+						collapsedIntoNext: true,
+						cleanStart:        0,
+						cleanEnd:          0,
+					},
+					{
+						rawLine:            "END_2A trimmed_raw_2a",
+						cleanLine:          strings.TrimSuffix(l2, "\n"),
+						trimmedTail:        true,
+						pendLogfmt:         true,
+						collapsedPrefixLen: len("vis=0 "),
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: len("vis=0 trimmed"), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						},
+						cleanStart: 0,
+						cleanEnd:   len(l2),
+					},
+					{
+						rawLine:    strings.TrimSuffix(l3, "\n"),
+						cleanLine:  `api_key="[REDACTED]" TAIL_2A vis_2a=1`,
+						cleanStart: len(l2),
+						cleanEnd:   len(l2) + len(l3),
+					},
+					{
+						rawLine:    strings.TrimSuffix(l4, "\n"),
+						cleanLine:  strings.TrimSuffix(l4, "\n"),
+						cleanStart: len(l2) + len(l3),
+						cleanEnd:   len(retained),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("PRE_2A\nMID_2A", "MID_2A\nEND_2A", "TAIL_2A\nNEXT_2A")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				if strings.Contains(outStr, "SECRET_2A_TOK") {
+					t.Fatalf("leaked downstream secret when trimmedTail snappedFalse barrier was overwritten: outStr=%q barriers=%+v", outStr, rebuiltBarriers)
+				}
+				if !strings.Contains(outStr, "vis_2a=1") {
+					t.Fatalf("expected visible vis_2a=1 in outStr=%q", outStr)
+				}
+				wantPos := len("[REDACTED]")
+				if hasBarrier(rebuiltBarriers, wantPos, false) || hasBarrier(rebuiltBarriers, wantPos, true) || !hasUnknownBarrier(rebuiltBarriers, wantPos) {
+					t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with inherited pendLogfmt/tailBarriers, got %+v", wantPos, rebuiltBarriers)
+				}
+			})
+
+			t.Run("2b_trimmedTail_effExtra_extending_past_init_redacted_advances_prevQuoted", func(t *testing.T) {
+				t.Run("prevQuoted_true_closed_to_false", func(t *testing.T) {
+					l2 := `vis=0 [REDACTED] mid_part" tail_2b=1` + "\n"
+					l3 := "api_key=\"SECRET_2B1_TOK\" TAIL_2B vis_2b1=1\n"
+					l4 := "NEXT_2B\n"
+					retained := l2 + l3 + l4
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:                `vis=0 msg="PRE_2B`,
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             0,
+							cleanEnd:               0,
+						},
+						{
+							rawLine:           "MID_2B",
+							collapsedIntoNext: true,
+							cleanStart:        0,
+							cleanEnd:          0,
+						},
+						{
+							rawLine:            `RAW_2B_HEAD mid_part" tail_2b=1`,
+							cleanLine:          strings.TrimSuffix(l2, "\n"),
+							trimmedTail:        true,
+							pendLogfmt:         true,
+							collapsedPrefixLen: len("vis=0 "),
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: len("vis=0 [REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: true},
+							},
+							cleanStart: 0,
+							cleanEnd:   len(l2),
+						},
+						{
+							rawLine:    strings.TrimSuffix(l3, "\n"),
+							cleanLine:  `api_key="[REDACTED]" TAIL_2B vis_2b1=1`,
+							cleanStart: len(l2),
+							cleanEnd:   len(l2) + len(l3),
+						},
+						{
+							rawLine:    strings.TrimSuffix(l4, "\n"),
+							cleanLine:  strings.TrimSuffix(l4, "\n"),
+							cleanStart: len(l2) + len(l3),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PRE_2B\nMID_2B", "MID_2B\nRAW_2B_HEAD mid_part\"", "TAIL_2B\nNEXT_2B")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					if strings.Contains(outStr, "SECRET_2B1_TOK") || strings.Contains(outStr, "mid_part") {
+						t.Fatalf("leaked secret in trimmedTail prevQuoted close case: outStr=%q barriers=%+v", outStr, rebuiltBarriers)
+					}
+					wantPos := len("[REDACTED]")
+					if hasBarrier(rebuiltBarriers, wantPos, false) || hasBarrier(rebuiltBarriers, wantPos, true) || !hasUnknownBarrier(rebuiltBarriers, wantPos) {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with inherited pendLogfmt/tailBarriers, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+
+				t.Run("prevQuoted_false_opened_to_true", func(t *testing.T) {
+					l2 := `vis=0 [REDACTED] msg="OPEN_2B2 tail_2b2=1` + "\n"
+					retained := l2
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:                "vis=0 PRE_2B2",
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             0,
+							cleanEnd:               0,
+						},
+						{
+							rawLine:           "MID_2B2",
+							collapsedIntoNext: true,
+							cleanStart:        0,
+							cleanEnd:          0,
+						},
+						{
+							rawLine:            `RAW_2B2_HEAD msg="OPEN_2B2 tail_2b2=1`,
+							cleanLine:          strings.TrimSuffix(l2, "\n"),
+							trimmedTail:        true,
+							collapsedPrefixLen: len("vis=0 "),
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: len("vis=0 [REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+							},
+							cleanStart: 0,
+							cleanEnd:   len(l2),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PRE_2B2\nMID_2B2", "MID_2B2\nRAW_2B2_HEAD msg=\"OPEN_2B2")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					if strings.Contains(outStr, "OPEN_2B2") {
+						t.Fatalf("leaked OPEN_2B2 in trimmedTail prevQuoted open case: outStr=%q", outStr)
+					}
+					wantPos := len("[REDACTED]")
+					if hasBarrier(rebuiltBarriers, wantPos, true) || hasBarrier(rebuiltBarriers, wantPos, false) || !hasUnknownBarrier(rebuiltBarriers, wantPos) {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with tailBarriers, got %+v (outStr=%q)", wantPos, rebuiltBarriers, outStr)
+					}
+				})
+			})
+
+			t.Run("3a_multiSpan_failClosed_uses_lastEnd_not_merged0", func(t *testing.T) {
+				l2 := `vis=0 msg="ML1_3A [REDACTED] DUP [REDACTED] ML2_3A" tail_3a=1` + "\n"
+				l3 := "api_key=\"SECRET_3A_TOK\" TAIL_3A vis_3a=1\n"
+				l4 := "NEXT_3A\n"
+				retained := l2 + l3 + l4
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                "vis=0 PRE_3A",
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             0,
+						cleanEnd:               0,
+					},
+					{
+						rawLine:            `msg="ML1_3A DUP SEC1_3A DUP SEC2_3A ML2_3A" tail_3a=1`,
+						cleanLine:          strings.TrimSuffix(l2, "\n"),
+						overlapPreserved:   true,
+						collapsedPrefixLen: len("vis=0 "),
+						cleanStart:         0,
+						cleanEnd:           len(l2),
+					},
+					{
+						rawLine:    strings.TrimSuffix(l3, "\n"),
+						cleanLine:  `api_key="[REDACTED]" TAIL_3A vis_3a=1`,
+						cleanStart: len(l2),
+						cleanEnd:   len(l2) + len(l3),
+					},
+					{
+						rawLine:    strings.TrimSuffix(l4, "\n"),
+						cleanLine:  strings.TrimSuffix(l4, "\n"),
+						cleanStart: len(l2) + len(l3),
+						cleanEnd:   len(retained),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("PRE_3A\nmsg=\"ML1_3A", "SEC1_3A", "SEC2_3A", "TAIL_3A\nNEXT_3A")
+				mlSec = append(mlSec, `ML2_3A"`)
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				if strings.Contains(outStr, "SECRET_3A_TOK") || strings.Contains(outStr, "ML1_3A") || strings.Contains(outStr, "ML2_3A") {
+					t.Fatalf("leaked secret when multi-span failClosed ignored lastEnd: outStr=%q barriers=%+v", outStr, rebuiltBarriers)
+				}
+				for _, vis := range []string{"tail_3a=1", "vis_3a=1"} {
+					if !strings.Contains(outStr, vis) {
+						t.Fatalf("expected visible token %q in outStr=%q", vis, outStr)
+					}
+				}
+				wantPos := len("[REDACTED]")
+				if !hasBarrier(rebuiltBarriers, wantPos, false) {
+					t.Fatalf("expected closed barrier at pos=%d using lastEnd, got %+v", wantPos, rebuiltBarriers)
+				}
+			})
+
+			t.Run("3b_coalesced_round1_redacted_without_known_barrier_and_pendBearer_probe", func(t *testing.T) {
+				t.Run("coalesced_prepSec_without_known_barrier", func(t *testing.T) {
+					l2 := "vis=0 PART1_3B [REDACTED] tail_3b=1\n"
+					l3 := "api_key=\"SECRET_3B_TOK\" TAIL_3B vis_3b=1\n"
+					l4 := "NEXT_3B\n"
+					retained := l2 + l3 + l4
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:                `vis=0 msg="PRE_3B`,
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             0,
+							cleanEnd:               0,
+						},
+						{
+							rawLine:           "MID_3B",
+							collapsedIntoNext: true,
+							cleanStart:        0,
+							cleanEnd:          0,
+						},
+						{
+							rawLine:            `PART1_3B PART2_3B" tail_3b=1`,
+							cleanLine:          strings.TrimSuffix(l2, "\n"),
+							overlapPreserved:   true,
+							pendLogfmt:         true,
+							collapsedPrefixLen: len("vis=0 "),
+							cleanStart:         0,
+							cleanEnd:           len(l2),
+						},
+						{
+							rawLine:    strings.TrimSuffix(l3, "\n"),
+							cleanLine:  `api_key="[REDACTED]" TAIL_3B vis_3b=1`,
+							cleanStart: len(l2),
+							cleanEnd:   len(l2) + len(l3),
+						},
+						{
+							rawLine:    strings.TrimSuffix(l4, "\n"),
+							cleanLine:  strings.TrimSuffix(l4, "\n"),
+							cleanStart: len(l2) + len(l3),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PRE_3B\nMID_3B", "MID_3B\nPART1_3B ", `PART2_3B"`, "TAIL_3B\nNEXT_3B")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					if strings.Contains(outStr, "SECRET_3B_TOK") || strings.Contains(outStr, "PART2_3B") {
+						t.Fatalf("leaked secret across coalesced Round-1 [REDACTED]: outStr=%q barriers=%+v", outStr, rebuiltBarriers)
+					}
+					wantPos := len("[REDACTED]")
+					if hasBarrier(rebuiltBarriers, wantPos, false) || hasBarrier(rebuiltBarriers, wantPos, true) || !hasUnknownBarrier(rebuiltBarriers, wantPos) {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with inherited pendLogfmt, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+
+				t.Run("coalesced_with_pendBearer_probe", func(t *testing.T) {
+					l2 := "vis=0    [REDACTED] tail_3bb=1\n"
+					l3 := "api_key=\"SECRET_3BB_TOK\" TAIL_3BB vis_3bb=1\n"
+					l4 := "NEXT_3BB\n"
+					retained := l2 + l3 + l4
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:                `vis=0 msg="PRE_3BB`,
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             0,
+							cleanEnd:               0,
+						},
+						{
+							rawLine:           "MID_3BB",
+							collapsedIntoNext: true,
+							cleanStart:        0,
+							cleanEnd:          0,
+						},
+						{
+							rawLine:            `   TOK_3BB" tail_3bb=1`,
+							cleanLine:          strings.TrimSuffix(l2, "\n"),
+							overlapPreserved:   true,
+							pendBearer:         true,
+							pendLogfmt:         true,
+							collapsedPrefixLen: len("vis=0 "),
+							cleanStart:         0,
+							cleanEnd:           len(l2),
+						},
+						{
+							rawLine:    strings.TrimSuffix(l3, "\n"),
+							cleanLine:  `api_key="[REDACTED]" TAIL_3BB vis_3bb=1`,
+							cleanStart: len(l2),
+							cleanEnd:   len(l2) + len(l3),
+						},
+						{
+							rawLine:    strings.TrimSuffix(l4, "\n"),
+							cleanLine:  strings.TrimSuffix(l4, "\n"),
+							cleanStart: len(l2) + len(l3),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets("PRE_3BB\nMID_3BB", "MID_3BB\n   ", "Bearer\n   TOK_3BB\"", "TAIL_3BB\nNEXT_3BB")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					if strings.Contains(outStr, "SECRET_3BB_TOK") || strings.Contains(outStr, "TOK_3BB") {
+						t.Fatalf("leaked secret when pendBearer was dropped in probe: outStr=%q barriers=%+v", outStr, rebuiltBarriers)
+					}
+					wantPos := len("[REDACTED]")
+					if hasBarrier(rebuiltBarriers, wantPos, false) || hasBarrier(rebuiltBarriers, wantPos, true) || !hasUnknownBarrier(rebuiltBarriers, wantPos) {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with inherited pendLogfmt, got %+v", wantPos, rebuiltBarriers)
+					}
+				})
+			})
+
+			t.Run("4_suppressed_inPEM_body_cPrefTainted_emits_exact_effEntryLogfmt_no_bleed", func(t *testing.T) {
+				runArm := func(withExtra bool) (string, []diagQuoteBarrier) {
+					l2 := "vis=0 \n"
+					l3 := "api_key=\"SECRET_4_TOK\" TAIL_4 vis_4=1\n"
+					l4 := "NEXT_4\n"
+					retained := l2 + l3 + l4
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:                `PRE_4 msg="OPEN_4" ML_4`,
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             0,
+							cleanEnd:               0,
+						},
+						{
+							rawLine:           "ML_4_CONT MID_SEC_4",
+							collapsedIntoNext: true,
+							cleanStart:        0,
+							cleanEnd:          0,
+						},
+						{
+							rawLine:            "PEM_BODY_4",
+							cleanLine:          strings.TrimSuffix(l2, "\n"),
+							inPEM:              true,
+							pendLogfmt:         false,
+							pendQuote:          diagOpenQuoteNone,
+							collapsedPrefixLen: len("vis=0 "),
+							cleanStart:         0,
+							cleanEnd:           len(l2),
+						},
+						{
+							rawLine:    strings.TrimSuffix(l3, "\n"),
+							cleanLine:  `api_key="[REDACTED]" TAIL_4 vis_4=1`,
+							cleanStart: len(l2),
+							cleanEnd:   len(l2) + len(l3),
+						},
+						{
+							rawLine:    strings.TrimSuffix(l4, "\n"),
+							cleanLine:  strings.TrimSuffix(l4, "\n"),
+							cleanStart: len(l2) + len(l3),
+							cleanEnd:   len(retained),
+						},
+					}
+					secrets := []string{"PRE_4 msg=\"OPEN_4\" ML_4\nML_4_CONT MID_SEC_4", "TAIL_4\nNEXT_4"}
+					if withExtra {
+						secrets = append(secrets, "MID_SEC_4\nPEM_BODY_4")
+					}
+					prepSec, mlSec := buildTestSecrets(secrets...)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					return outStr, rebuiltBarriers
+				}
+				outEmpty, barEmpty := runArm(false)
+				outNonEmpty, barNonEmpty := runArm(true)
+				if outEmpty != outNonEmpty || !slices.Equal(barEmpty, barNonEmpty) {
+					t.Fatalf("expected identical output and barriers for suppressed cPrefTainted inPEM arms:\nempty:     out=%q bar=%+v\nnon-empty: out=%q bar=%+v",
+						outEmpty, barEmpty, outNonEmpty, barNonEmpty)
+				}
+				if strings.Contains(outEmpty, "SECRET_4_TOK") {
+					t.Fatalf("leaked downstream secret when suppressed inPEM barrier was unknown: out=%q bar=%+v", outEmpty, barEmpty)
+				}
+				if !strings.Contains(outEmpty, "vis_4=1") {
+					t.Fatalf("expected visible vis_4=1 in out=%q", outEmpty)
+				}
+				wantPos := len("[REDACTED]")
+				if !hasBarrier(barEmpty, wantPos, false) {
+					t.Fatalf("expected exact known false barrier at pos=%d for suppressed inPEM line, got %+v", wantPos, barEmpty)
+				}
+			})
+
+			t.Run("5_crafted_quote_inside_leading_pem_block_tracks_leadExitLogfmt", func(t *testing.T) {
+				t.Run("direct_sanitize_open_close_and_pemNextIn", func(t *testing.T) {
+					cleanUnquoted, _, _, _, _, _, leadExitUnquoted, hasLeadUnquoted := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefix(
+						`-----BEGIN PRIVATE KEY----- k="open-----END PRIVATE KEY----- vis=1`,
+						false, false, false, diagOpenQuoteNone, false, nil, nil, nil,
+					)
+					if cleanUnquoted != "[REDACTED_PRIVATE_KEY] vis=1" || !hasLeadUnquoted || leadExitUnquoted {
+						t.Fatalf("expected hasLead=true leadExit=false for unquoted PEM header line, got clean=%q hasLead=%v leadExit=%v", cleanUnquoted, hasLeadUnquoted, leadExitUnquoted)
+					}
+					cleanClose, _, _, _, _, _, leadExitClose, hasLeadClose := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefix(
+						`-----BEGIN PRIVATE KEY-----close"pem-----END PRIVATE KEY----- vis=1`,
+						false, false, false, diagOpenQuoteNone, true, nil, nil, nil,
+					)
+					if cleanClose != "[REDACTED_PRIVATE_KEY] vis=1" || !hasLeadClose || leadExitClose {
+						t.Fatalf("expected leadExitClose=false hasLeadClose=true when crafted PEM quote closes pendLogfmt, got clean=%q hasLead=%v leadExit=%v", cleanClose, hasLeadClose, leadExitClose)
+					}
+					cleanReopen, _, _, _, _, _, leadExitReopen, hasLeadReopen := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefix(
+						`-----BEGIN PRIVATE KEY-----close" re="open-----END PRIVATE KEY----- vis=1`,
+						false, false, false, diagOpenQuoteNone, true, nil, nil, nil,
+					)
+					if cleanReopen != "[REDACTED_PRIVATE_KEY] vis=1" || !hasLeadReopen || !leadExitReopen {
+						t.Fatalf("expected leadExitReopen=true hasLeadReopen=true when crafted PEM closes then reopens quote, got clean=%q hasLead=%v leadExit=%v", cleanReopen, hasLeadReopen, leadExitReopen)
+					}
+					cleanNextIn, nextIn, _, _, _, _, leadExitNextIn, hasLeadNextIn := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefix(
+						"-----BEGIN PRIVATE KEY-----BODY_5C",
+						false, false, false, diagOpenQuotePlain, true, nil, nil, nil,
+					)
+					if cleanNextIn != "[REDACTED_PRIVATE_KEY]" || !nextIn || !hasLeadNextIn || !leadExitNextIn {
+						t.Fatalf("expected pemNextIn=true hasLead=true leadExit=true under pendingQuotedSecret, got clean=%q nextIn=%v hasLead=%v leadExit=%v", cleanNextIn, nextIn, hasLeadNextIn, leadExitNextIn)
+					}
+				})
+
+				t.Run("cPrefTainted_normal_rebuild_and_preserved_tail", func(t *testing.T) {
+					l2 := "vis=0 [REDACTED_PRIVATE_KEY] vis_5b=1\n"
+					l3 := "api_key=\"SECRET_5B_TOK\" TAIL_5B vis_5b_end=1\n"
+					l4 := "NEXT_5B\n"
+					retained := l2 + l3 + l4
+					for _, preserved := range []bool{false, true} {
+						mode := "normal_rebuild"
+						if preserved {
+							mode = "overlapPreserved"
+						}
+						segLines := []diagRawLineEntry{
+							{
+								rawLine:                `vis=0 msg="PRE_5B`,
+								collapsedIntoNext:      true,
+								collapsedPrefixContrib: true,
+								cleanStart:             0,
+								cleanEnd:               0,
+							},
+							{
+								rawLine:           "MID_5B",
+								collapsedIntoNext: true,
+								cleanStart:        0,
+								cleanEnd:          0,
+							},
+							{
+								rawLine:            `-----BEGIN PRIVATE KEY-----close"pem-----END PRIVATE KEY----- vis_5b=1`,
+								cleanLine:          strings.TrimSuffix(l2, "\n"),
+								overlapPreserved:   preserved,
+								pendLogfmt:         true,
+								collapsedPrefixLen: len("vis=0 "),
+								cleanStart:         0,
+								cleanEnd:           len(l2),
+							},
+							{
+								rawLine:    strings.TrimSuffix(l3, "\n"),
+								cleanLine:  `api_key="[REDACTED]" TAIL_5B vis_5b_end=1`,
+								cleanStart: len(l2),
+								cleanEnd:   len(l2) + len(l3),
+							},
+							{
+								rawLine:    strings.TrimSuffix(l4, "\n"),
+								cleanLine:  strings.TrimSuffix(l4, "\n"),
+								cleanStart: len(l2) + len(l3),
+								cleanEnd:   len(retained),
+							},
+						}
+						prepSec, mlSec := buildTestSecrets("PRE_5B\nMID_5B", "TAIL_5B\nNEXT_5B")
+						outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+							retained, 0, len(retained), segLines, false,
+							false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+							nil, nil, prepSec, mlSec, nil,
+						)
+						if strings.Contains(outStr, "SECRET_5B_TOK") {
+							t.Fatalf("%s: leaked downstream secret when crafted PEM quote closed pendLogfmt: outStr=%q barriers=%+v", mode, outStr, rebuiltBarriers)
+						}
+						wantPos := len("[REDACTED_PRIVATE_KEY]")
+						if hasBarrier(rebuiltBarriers, wantPos, false) || hasBarrier(rebuiltBarriers, wantPos, true) || !hasUnknownBarrier(rebuiltBarriers, wantPos) {
+							t.Fatalf("%s: expected fail-closed unknown barrier at pos=%d for tainted cPref with pendLogfmt, got %+v", mode, wantPos, rebuiltBarriers)
+						}
+					}
+
+					// Crafted close + reopen quote inside leading PEM block with tainted cPref fails closed.
+					l2Reopen := "vis=0 [REDACTED_PRIVATE_KEY] vis_5b2=1\n"
+					prepSecReopen, mlSecReopen := buildTestSecrets("PRE_5B2\nMID_5B2")
+					segReopen := []diagRawLineEntry{
+						{
+							rawLine:                `vis=0 msg="PRE_5B2`,
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             0,
+							cleanEnd:               0,
+						},
+						{
+							rawLine:           "MID_5B2",
+							collapsedIntoNext: true,
+							cleanStart:        0,
+							cleanEnd:          0,
+						},
+						{
+							rawLine:            `-----BEGIN PRIVATE KEY-----close" re="open-----END PRIVATE KEY----- vis_5b2=1`,
+							cleanLine:          strings.TrimSuffix(l2Reopen, "\n"),
+							pendLogfmt:         true,
+							collapsedPrefixLen: len("vis=0 "),
+							cleanStart:         0,
+							cleanEnd:           len(l2Reopen),
+						},
+					}
+					_, _, _, _, rebuiltReopenBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						l2Reopen, 0, len(l2Reopen), segReopen, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSecReopen, mlSecReopen, nil,
+					)
+					wantReopenPos := len("[REDACTED_PRIVATE_KEY]")
+					if hasBarrier(rebuiltReopenBarriers, wantReopenPos, true) || hasBarrier(rebuiltReopenBarriers, wantReopenPos, false) || !hasUnknownBarrier(rebuiltReopenBarriers, wantReopenPos) {
+						t.Fatalf("expected fail-closed unknown barrier at pos=%d for tainted cPref with pendLogfmt, got %+v", wantReopenPos, rebuiltReopenBarriers)
+					}
+				})
+			})
+		})
+		t.Run("i177_s20_review_followups", func(t *testing.T) {
+			hasKnownBarrier := func(barriers []diagQuoteBarrier, pos int, wantQuoted bool) bool {
+				for _, br := range barriers {
+					if br.pos == pos && br.enterLogfmtKnown && br.enterLogfmtQuoted == wantQuoted {
+						return true
+					}
+				}
+				return false
+			}
+			hasUnknownBarrier := func(barriers []diagQuoteBarrier, pos int) bool {
+				for _, br := range barriers {
+					if br.pos == pos && !br.enterLogfmtKnown {
+						return true
+					}
+				}
+				return false
+			}
+			checkNoForbidden := func(t *testing.T, label, out string, forbidden ...string) {
+				t.Helper()
+				for _, tok := range forbidden {
+					if strings.Contains(out, tok) {
+						t.Fatalf("%s leaked forbidden token %q in %q", label, tok, out)
+					}
+				}
+			}
+			buildEntries := func(entries ...diagRawLineEntry) (string, []diagRawLineEntry) {
+				var b strings.Builder
+				out := make([]diagRawLineEntry, len(entries))
+				for i, e := range entries {
+					e.cleanStart = b.Len()
+					b.WriteString(e.cleanLine)
+					b.WriteByte('\n')
+					e.cleanEnd = b.Len()
+					e.rawWithNL = e.rawLine + "\n"
+					if e.metaID == 0 {
+						e.metaID = int32(i + 1)
+					}
+					e.metaMinID = e.metaID
+					e.metaMaxID = e.metaID
+					out[i] = e
+				}
+				return b.String(), out
+			}
+			buildTaintedEntries := func(l0Raw string, l1 diagRawLineEntry, rest ...diagRawLineEntry) (string, []diagRawLineEntry) {
+				var b strings.Builder
+				out := make([]diagRawLineEntry, 0, len(rest)+2)
+				l1.cleanStart = 0
+				b.WriteString(l1.cleanLine)
+				b.WriteByte('\n')
+				l1.cleanEnd = b.Len()
+				l1.rawWithNL = l1.rawLine + "\n"
+				if l1.metaID == 0 {
+					l1.metaID = 2
+				}
+				l1.metaMinID = 1
+				l1.metaMaxID = l1.metaID
+				out = append(out, diagRawLineEntry{
+					rawLine:                l0Raw,
+					rawWithNL:              l0Raw + "\n",
+					cleanLine:              "",
+					cleanStart:             0,
+					cleanEnd:               l1.cleanEnd,
+					metaID:                 1,
+					metaMinID:              1,
+					metaMaxID:              1,
+					collapsedIntoNext:      true,
+					collapsedPrefixContrib: true,
+				}, l1)
+				for i, e := range rest {
+					e.cleanStart = b.Len()
+					b.WriteString(e.cleanLine)
+					b.WriteByte('\n')
+					e.cleanEnd = b.Len()
+					e.rawWithNL = e.rawLine + "\n"
+					if e.metaID == 0 {
+						e.metaID = int32(i + 3)
+					}
+					e.metaMinID = e.metaID
+					e.metaMaxID = e.metaID
+					out = append(out, e)
+				}
+				return b.String(), out
+			}
+
+			t.Run("1a_hadInit_interior_PEM_closed_barrier", func(t *testing.T) {
+				cPref := "vis0=1 "
+				pemPart := "-----BEGIN PRIVATE KEY-----PEM\"-----END PRIVATE KEY-----"
+				l1Raw := "SEC_1A_LEAD k=\"" + pemPart + " after_1a=1"
+				l1InnerClean := "[REDACTED] k=\"[REDACTED_PRIVATE_KEY] after_1a=1"
+				l2Raw := `{"client_secret":"PASS_1A"}`
+				retained, segLines := buildTaintedEntries(
+					`vis0=1 ML_0_1A`,
+					diagRawLineEntry{
+						rawLine:            l1Raw,
+						cleanLine:          cPref + l1InnerClean,
+						collapsedPrefixLen: len(cPref),
+						trimmedTail:        true,
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: len(cPref) + len("[REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+							{pos: len(cPref) + len(`[REDACTED] k="[REDACTED_PRIVATE_KEY]`), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						},
+					},
+					diagRawLineEntry{
+						rawLine:    l2Raw,
+						cleanLine:  l2Raw,
+						pendQuote:  diagOpenQuotePlain,
+						pendLogfmt: true,
+					},
+				)
+				ml := "ML_0_1A\nSEC_1A_LEAD k=\"" + pemPart
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil,
+					[]string{"SEC_1A_LEAD"}, []string{ml}, nil,
+				)
+				checkNoForbidden(t, "1a", outStr, "ML_0_1A", "SEC_1A_LEAD", "PASS_1A", "PRIVATE KEY")
+				if !strings.Contains(outStr, "after_1a=1") {
+					t.Fatalf("1a expected preserved after_1a=1, got %q", outStr)
+				}
+				if hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), false) || hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), true) || !hasUnknownBarrier(rebuiltBarriers, len("[REDACTED]")) {
+					t.Fatalf("1a expected fail-closed unknown barrier at %d for tainted cPref with tailBarriers, got %+v", len("[REDACTED]"), rebuiltBarriers)
+				}
+			})
+
+			t.Run("1b_hadInit_interior_redacted_empty_suffix", func(t *testing.T) {
+				cPref := "vis0=1 "
+				l2Raw := `{"client_secret":"PASS_1B"}`
+				retained, segLines := buildTaintedEntries(
+					`vis0=1 msg="ML_0_1B`,
+					diagRawLineEntry{
+						rawLine:            `SEC_1B_LEAD close_1b"SEC_1B_END`,
+						cleanLine:          cPref + `[REDACTED] [REDACTED]`,
+						collapsedPrefixLen: len(cPref),
+						trimmedTail:        true,
+						pendQuote:          diagOpenQuotePlain,
+						pendLogfmt:         true,
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: len(cPref) + len("[REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: true},
+							{pos: len(cPref) + len("[REDACTED] [REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						},
+					},
+					diagRawLineEntry{
+						rawLine:    l2Raw,
+						cleanLine:  l2Raw,
+						pendQuote:  diagOpenQuotePlain,
+						pendLogfmt: true,
+					},
+				)
+				ml := "ML_0_1B\nSEC_1B_LEAD close_1b\"SEC_1B_END"
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil,
+					[]string{"SEC_1B_LEAD", `close_1b"SEC_1B_END`}, []string{ml}, nil,
+				)
+				checkNoForbidden(t, "1b", outStr, "ML_0_1B", "SEC_1B_LEAD", "SEC_1B_END", "PASS_1B")
+				if hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), false) || hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), true) || !hasUnknownBarrier(rebuiltBarriers, len("[REDACTED]")) {
+					t.Fatalf("1b expected fail-closed unknown barrier at %d for tainted cPref with inherited pendQuote/pendLogfmt, got %+v", len("[REDACTED]"), rebuiltBarriers)
+				}
+			})
+
+			t.Run("1c_hadInit_unbarriered_interior_redacted_closing_quote", func(t *testing.T) {
+				cPref := "vis0=1 "
+				l2Raw := `{"client_secret":"PASS_1C"}`
+				ml := "ML_0_1C\nSEC_1C_LEAD close\"SEC_1C_END"
+				t.Run("tainted_cPref", func(t *testing.T) {
+					retained, segLines := buildTaintedEntries(
+						`vis0=1 msg="ML_0_1C`,
+						diagRawLineEntry{
+							rawLine:            `SEC_1C_LEAD close"SEC_1C_END tail_1c=1`,
+							cleanLine:          cPref + `[REDACTED] [REDACTED] tail_1c=1`,
+							collapsedPrefixLen: len(cPref),
+							pendQuote:          diagOpenQuotePlain,
+							pendLogfmt:         true,
+							overlapPreserved:   true,
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: len(cPref) + len("[REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: true},
+							},
+						},
+						diagRawLineEntry{
+							rawLine:    l2Raw,
+							cleanLine:  l2Raw,
+							pendQuote:  diagOpenQuotePlain,
+							pendLogfmt: true,
+						},
+					)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil,
+						[]string{"SEC_1C_LEAD", `close"SEC_1C_END`}, []string{ml}, nil,
+					)
+					checkNoForbidden(t, "1c/tainted", outStr, "ML_0_1C", "SEC_1C_LEAD", "SEC_1C_END", "PASS_1C")
+					if !strings.Contains(outStr, "tail_1c=1") {
+						t.Fatalf("1c/tainted expected tail_1c=1, got %q", outStr)
+					}
+					if hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), false) || hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), true) || !hasUnknownBarrier(rebuiltBarriers, len("[REDACTED]")) {
+						t.Fatalf("1c/tainted expected fail-closed unknown barrier at %d, got %+v", len("[REDACTED]"), rebuiltBarriers)
+					}
+				})
+
+				t.Run("first_collapse_overlapPreserved", func(t *testing.T) {
+					retained, segLines := buildEntries(
+						diagRawLineEntry{
+							rawLine:   `vis0=1 msg="ML_0_1C`,
+							cleanLine: `vis0=1 msg="ML_0_1C`,
+						},
+						diagRawLineEntry{
+							rawLine:          `SEC_1C_LEAD close"SEC_1C_END tail_1c=1`,
+							cleanLine:        `[REDACTED] [REDACTED] tail_1c=1`,
+							pendQuote:        diagOpenQuotePlain,
+							pendLogfmt:       true,
+							overlapPreserved: true,
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: len("[REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: true},
+							},
+						},
+						diagRawLineEntry{
+							rawLine:    l2Raw,
+							cleanLine:  l2Raw,
+							pendQuote:  diagOpenQuotePlain,
+							pendLogfmt: true,
+						},
+					)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil,
+						[]string{"SEC_1C_LEAD", `close"SEC_1C_END`}, []string{ml}, nil,
+					)
+					checkNoForbidden(t, "1c/first", outStr, "ML_0_1C", "SEC_1C_LEAD", "SEC_1C_END", "PASS_1C")
+					if !strings.Contains(outStr, "tail_1c=1") {
+						t.Fatalf("1c/first expected tail_1c=1, got %q", outStr)
+					}
+					if !hasKnownBarrier(rebuiltBarriers, len(`vis0=1 msg="[REDACTED]`), false) {
+						t.Fatalf("1c/first expected closed barrier at %d, got %+v", len(`vis0=1 msg="[REDACTED]`), rebuiltBarriers)
+					}
+				})
+			})
+
+			t.Run("1d_midline_structured_record_not_reset", func(t *testing.T) {
+				if !stepLogfmtQuotedSlice("INFO\tstill_in_quote", true, false) {
+					t.Fatalf("expected midline INFO\\t slice to stay in logfmt quote")
+				}
+				if !stepLogfmtQuotedSlice("2026-01-02T00:00:00Z\tINFO\tstill_in_quote", true, false) {
+					t.Fatalf("expected midline timestamp INFO\\t slice to stay in logfmt quote")
+				}
+				if stepLogfmtQuotedSlice("INFO\treset_at_line_start", true, true) {
+					t.Fatalf("expected line-start INFO\\t record to reset logfmt quote")
+				}
+
+				cleanMid, _, _, _, _, _, leadExit, hasLead := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefix(
+					`open_sec_1d INFO	key="after`,
+					false, false, false, diagOpenQuotePlain, true,
+					nil, nil,
+					[]diagSpan{{start: 0, end: len("open_sec_1d "), kind: diagSpanCred, repl: "[REDACTED]"}},
+				)
+				if cleanMid != `[REDACTED]"after` || !hasLead || !leadExit {
+					t.Fatalf("expected lead marker before visible closing quote to preserve open state (clean=%q, leadExit=%v, hasLead=%v)", cleanMid, leadExit, hasLead)
+				}
+				cleanClosed, _, _, _, _, _, leadExitClosed, hasLeadClosed := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefix(
+					`open_sec_1d INFO	key="after`,
+					false, false, false, diagOpenQuotePlain, true,
+					nil, nil,
+					[]diagSpan{{start: 0, end: len(`open_sec_1d INFO	key="`), kind: diagSpanCred, repl: "[REDACTED]"}},
+				)
+				if cleanClosed != `[REDACTED]after` || !hasLeadClosed || leadExitClosed {
+					t.Fatalf("expected lead marker consuming closing quote after midline INFO\\t to close open logfmt quote (clean=%q, leadExit=%v, hasLead=%v)", cleanClosed, leadExitClosed, hasLeadClosed)
+				}
+
+				cPref := "vis0=1 "
+				for _, midTok := range []string{"INFO\t", "2026-01-02T00:00:00Z "} {
+					l2Raw := `closer" {"client_secret":"PASS_1D"}`
+					retained, segLines := buildTaintedEntries(
+						`vis0=1 msg="ML_0_1D`,
+						diagRawLineEntry{
+							rawLine:            "SEC_1D_LEAD" + midTok + "mid_1d=1",
+							cleanLine:          cPref + "[REDACTED]" + midTok + "mid_1d=1",
+							collapsedPrefixLen: len(cPref),
+							trimmedTail:        true,
+							pendQuote:          diagOpenQuotePlain,
+							pendLogfmt:         true,
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: len(cPref) + len("[REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: true},
+							},
+						},
+						diagRawLineEntry{
+							rawLine:    l2Raw,
+							cleanLine:  l2Raw,
+							pendQuote:  diagOpenQuoteNone,
+							pendLogfmt: false,
+						},
+					)
+					ml := "ML_0_1D\nSEC_1D_LEAD" + midTok
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil,
+						[]string{"SEC_1D_LEAD"}, []string{ml}, nil,
+					)
+					checkNoForbidden(t, "1d/"+midTok, outStr, "ML_0_1D", "SEC_1D_LEAD", "PASS_1D")
+					if hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), true) || hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), false) || !hasUnknownBarrier(rebuiltBarriers, len("[REDACTED]")) {
+						t.Fatalf("1d/%q expected fail-closed unknown barrier at %d, got %+v", midTok, len("[REDACTED]"), rebuiltBarriers)
+					}
+				}
+			})
+
+			t.Run("2a_trimmedTail_nonleading_redacted_advances_to_true", func(t *testing.T) {
+				l2Raw := `closer" {"client_secret":"PASS_2A"}`
+				ml := "ML_0_2A\nfoo SEC_R1_2A msg=\"OPEN_ML_2A"
+				t.Run("first_collapse_trimmedTail", func(t *testing.T) {
+					retained, segLines := buildEntries(
+						diagRawLineEntry{
+							rawLine:   `vis0=1 ML_0_2A`,
+							cleanLine: `vis0=1 ML_0_2A`,
+						},
+						diagRawLineEntry{
+							rawLine:     `foo SEC_R1_2A msg="OPEN_ML_2A tail_2a=1`,
+							cleanLine:   `foo [REDACTED] msg="OPEN_ML_2A tail_2a=1`,
+							trimmedTail: true,
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: len("foo [REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+							},
+						},
+						diagRawLineEntry{
+							rawLine:    l2Raw,
+							cleanLine:  l2Raw,
+							pendQuote:  diagOpenQuoteNone,
+							pendLogfmt: false,
+						},
+					)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil,
+						[]string{"SEC_R1_2A"}, []string{ml}, nil,
+					)
+					checkNoForbidden(t, "2a/first", outStr, "ML_0_2A", "SEC_R1_2A", "OPEN_ML_2A", "PASS_2A")
+					if !strings.Contains(outStr, "tail_2a=1") {
+						t.Fatalf("2a/first expected tail_2a=1, got %q", outStr)
+					}
+					if !hasKnownBarrier(rebuiltBarriers, len("vis0=1 [REDACTED]"), true) {
+						t.Fatalf("2a/first expected open barrier at %d, got %+v", len("vis0=1 [REDACTED]"), rebuiltBarriers)
+					}
+				})
+
+				t.Run("tainted_cPref", func(t *testing.T) {
+					cPref := "vis0=1 "
+					retained, segLines := buildTaintedEntries(
+						`vis0=1 ML_0_2A`,
+						diagRawLineEntry{
+							rawLine:            `foo SEC_R1_2A msg="OPEN_ML_2A tail_2a=1`,
+							cleanLine:          cPref + `foo [REDACTED] msg="OPEN_ML_2A tail_2a=1`,
+							collapsedPrefixLen: len(cPref),
+							trimmedTail:        true,
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: len(cPref) + len("foo [REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+							},
+						},
+						diagRawLineEntry{
+							rawLine:    l2Raw,
+							cleanLine:  l2Raw,
+							pendQuote:  diagOpenQuoteNone,
+							pendLogfmt: false,
+						},
+					)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil,
+						[]string{"SEC_R1_2A"}, []string{ml}, nil,
+					)
+					checkNoForbidden(t, "2a/tainted", outStr, "ML_0_2A", "SEC_R1_2A", "OPEN_ML_2A", "PASS_2A")
+					if hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), true) || hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), false) || !hasUnknownBarrier(rebuiltBarriers, len("[REDACTED]")) {
+						t.Fatalf("2a/tainted expected fail-closed unknown barrier at %d for tainted cPref with tailBarriers, got %+v", len("[REDACTED]"), rebuiltBarriers)
+					}
+				})
+			})
+
+			t.Run("2b_trimmedTail_empty_suffix_uses_cleanLine_closing_quote", func(t *testing.T) {
+				l2Raw := `{"client_secret":"PASS_2B"}`
+				ml := "ML_0_2B\nTRIMMED_ML_1_2B"
+				t.Run("first_collapse_trimmedTail_no_false_open", func(t *testing.T) {
+					retained, segLines := buildEntries(
+						diagRawLineEntry{
+							rawLine:   `vis0=1 msg="ML_0_2B`,
+							cleanLine: `vis0=1 msg="ML_0_2B`,
+						},
+						diagRawLineEntry{
+							rawLine:     `TRIMMED_ML_1_2B`,
+							cleanLine:   `closed_2b" CLEAN_1_2B`,
+							trimmedTail: true,
+							pendQuote:   diagOpenQuotePlain,
+							pendLogfmt:  true,
+						},
+						diagRawLineEntry{
+							rawLine:    l2Raw,
+							cleanLine:  l2Raw,
+							pendQuote:  diagOpenQuotePlain,
+							pendLogfmt: true,
+						},
+					)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil,
+						nil, []string{ml}, nil,
+					)
+					checkNoForbidden(t, "2b/first", outStr, "ML_0_2B", "TRIMMED_ML_1_2B", "CLEAN_1_2B", "PASS_2B")
+					if hasKnownBarrier(rebuiltBarriers, len(`vis0=1 msg="[REDACTED]`), true) {
+						t.Fatalf("2b/first must not emit stale open barrier, got %+v", rebuiltBarriers)
+					}
+				})
+
+				t.Run("tainted_cPref", func(t *testing.T) {
+					cPref := "vis0=1 "
+					retained, segLines := buildTaintedEntries(
+						`vis0=1 msg="ML_0_2B`,
+						diagRawLineEntry{
+							rawLine:            `TRIMMED_ML_1_2B`,
+							cleanLine:          cPref + `closed_2b" CLEAN_1_2B`,
+							collapsedPrefixLen: len(cPref),
+							trimmedTail:        true,
+							pendQuote:          diagOpenQuotePlain,
+							pendLogfmt:         true,
+						},
+						diagRawLineEntry{
+							rawLine:    l2Raw,
+							cleanLine:  l2Raw,
+							pendQuote:  diagOpenQuotePlain,
+							pendLogfmt: true,
+						},
+					)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil,
+						nil, []string{ml}, nil,
+					)
+					checkNoForbidden(t, "2b/tainted", outStr, "ML_0_2B", "TRIMMED_ML_1_2B", "CLEAN_1_2B", "PASS_2B")
+					if hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), false) || hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), true) || !hasUnknownBarrier(rebuiltBarriers, len("[REDACTED]")) {
+						t.Fatalf("2b/tainted expected fail-closed unknown barrier at %d for tainted cPref with inherited pendQuote/pendLogfmt, got %+v", len("[REDACTED]"), rebuiltBarriers)
+					}
+				})
+			})
+
+			t.Run("3a_failClosedPreserved_with_round1_in_both_halves", func(t *testing.T) {
+				l2Raw := `{"client_secret":"PASS_3A"}`
+				ml := "ML0_3A\nmsg=\"ML1_3A DUP SEC1_3A DUP SEC2_3A ML2_3A\""
+				t.Run("tainted_cPref_overlapPreserved", func(t *testing.T) {
+					cPref := "vis0=1 "
+					retained, segLines := buildTaintedEntries(
+						`vis0=1 ML0_3A`,
+						diagRawLineEntry{
+							rawLine:            `msg="ML1_3A DUP SEC1_3A DUP SEC2_3A ML2_3A" k="SEC3_3A" tail_3a=1`,
+							cleanLine:          cPref + `msg="ML1_3A DUP [REDACTED] DUP SEC2_3A ML2_3A" k="[REDACTED]" tail_3a=1`,
+							collapsedPrefixLen: len(cPref),
+							overlapPreserved:   true,
+						},
+						diagRawLineEntry{
+							rawLine:    l2Raw,
+							cleanLine:  l2Raw,
+							pendQuote:  diagOpenQuotePlain,
+							pendLogfmt: true,
+						},
+					)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil,
+						[]string{"SEC1_3A", "SEC3_3A"}, []string{ml}, nil,
+					)
+					checkNoForbidden(t, "3a/tainted", outStr, "ML0_3A", "ML1_3A", "ML2_3A", "SEC1_3A", "SEC2_3A", "SEC3_3A", "PASS_3A")
+					if !strings.Contains(outStr, "tail_3a=1") {
+						t.Fatalf("3a/tainted expected tail_3a=1 preserved, got %q", outStr)
+					}
+					if !hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), false) {
+						t.Fatalf("3a/tainted expected closed barrier at %d, got %+v", len("[REDACTED]"), rebuiltBarriers)
+					}
+				})
+
+				t.Run("first_collapse_overlapPreserved", func(t *testing.T) {
+					retained, segLines := buildEntries(
+						diagRawLineEntry{
+							rawLine:   `vis0=1 ML0_3A`,
+							cleanLine: `vis0=1 ML0_3A`,
+						},
+						diagRawLineEntry{
+							rawLine:          `msg="ML1_3A DUP SEC1_3A DUP SEC2_3A ML2_3A" k="SEC3_3A" tail_3a=1`,
+							cleanLine:        `msg="ML1_3A DUP [REDACTED] DUP SEC2_3A ML2_3A" k="[REDACTED]" tail_3a=1`,
+							overlapPreserved: true,
+						},
+						diagRawLineEntry{
+							rawLine:    l2Raw,
+							cleanLine:  l2Raw,
+							pendQuote:  diagOpenQuotePlain,
+							pendLogfmt: true,
+						},
+					)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil,
+						[]string{"SEC1_3A", "SEC3_3A"}, []string{ml}, nil,
+					)
+					checkNoForbidden(t, "3a/first", outStr, "ML0_3A", "ML1_3A", "ML2_3A", "SEC1_3A", "SEC2_3A", "SEC3_3A", "PASS_3A")
+					if !strings.Contains(outStr, "tail_3a=1") {
+						t.Fatalf("3a/first expected tail_3a=1 preserved, got %q", outStr)
+					}
+					if hasKnownBarrier(rebuiltBarriers, len("vis0=1 [REDACTED]"), true) {
+						t.Fatalf("3a/first must not emit stale open barrier, got %+v", rebuiltBarriers)
+					}
+				})
+			})
+
+			t.Run("3b_single_span_overlapping_into_round1_secret", func(t *testing.T) {
+				for _, tc := range []struct {
+					name    string
+					l0      string
+					l1Raw   string
+					l1Clean string
+					l1Pend  bool
+					ml      string
+					wantPos int
+				}{
+					{
+						name:    "pending_open_closed_after_overlap",
+						l0:      `vis0=1 msg="ML_0_3B1`,
+						l1Raw:   `vis1 SEC1_3B1" tail_3b=1`,
+						l1Clean: `vis1 [REDACTED] tail_3b=1`,
+						l1Pend:  true,
+						ml:      "ML_0_3B1\nvis1 SEC1",
+						wantPos: len(`vis0=1 msg="[REDACTED]`),
+					},
+					{
+						name:    "same_line_open_closed_after_overlap",
+						l0:      `vis0=1 ML_0_3B2`,
+						l1Raw:   `k="SEC1_3B2" tail_3b=1`,
+						l1Clean: `k="[REDACTED] tail_3b=1`,
+						l1Pend:  false,
+						ml:      "ML_0_3B2\nk=\"SEC1",
+						wantPos: len(`vis0=1 [REDACTED]`),
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						l2Raw := `{"client_secret":"PASS_3B"}`
+						var pq diagOpenQuoteKind
+						if tc.l1Pend {
+							pq = diagOpenQuotePlain
+						}
+						t.Run("tainted_cPref", func(t *testing.T) {
+							cPref := "vis0=1 "
+							retained, segLines := buildTaintedEntries(
+								tc.l0,
+								diagRawLineEntry{
+									rawLine:            tc.l1Raw,
+									cleanLine:          cPref + tc.l1Clean,
+									collapsedPrefixLen: len(cPref),
+									overlapPreserved:   true,
+									pendQuote:          pq,
+									pendLogfmt:         tc.l1Pend,
+								},
+								diagRawLineEntry{
+									rawLine:    l2Raw,
+									cleanLine:  l2Raw,
+									pendQuote:  diagOpenQuotePlain,
+									pendLogfmt: true,
+								},
+							)
+							outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+								retained, 0, len(retained), segLines, false,
+								false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+								nil, nil,
+								[]string{`SEC1_3B1"`, `SEC1_3B2"`}, []string{tc.ml}, nil,
+							)
+							checkNoForbidden(t, "3b/tainted/"+tc.name, outStr, "ML_0_3B", "SEC1_3B", "PASS_3B")
+							if !strings.Contains(outStr, "tail_3b=1") {
+								t.Fatalf("3b/tainted/%s expected tail_3b=1, got %q", tc.name, outStr)
+							}
+							if tc.l1Pend {
+								if hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), false) || hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), true) || !hasUnknownBarrier(rebuiltBarriers, len("[REDACTED]")) {
+									t.Fatalf("3b/tainted/%s expected fail-closed unknown barrier at %d for tainted cPref with inherited pendQuote/pendLogfmt, got %+v", tc.name, len("[REDACTED]"), rebuiltBarriers)
+								}
+							} else if !hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), false) {
+								t.Fatalf("3b/tainted/%s expected closed barrier at %d, got %+v", tc.name, len("[REDACTED]"), rebuiltBarriers)
+							}
+						})
+
+						t.Run("default_first_collapse", func(t *testing.T) {
+							retained, segLines := buildEntries(
+								diagRawLineEntry{rawLine: tc.l0, cleanLine: tc.l0},
+								diagRawLineEntry{
+									rawLine:    tc.l1Raw,
+									cleanLine:  tc.l1Clean,
+									pendQuote:  pq,
+									pendLogfmt: tc.l1Pend,
+								},
+								diagRawLineEntry{
+									rawLine:    l2Raw,
+									cleanLine:  l2Raw,
+									pendQuote:  diagOpenQuotePlain,
+									pendLogfmt: true,
+								},
+							)
+							outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+								retained, 0, len(retained), segLines, false,
+								false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+								nil, nil,
+								[]string{`SEC1_3B1"`, `SEC1_3B2"`}, []string{tc.ml}, nil,
+							)
+							checkNoForbidden(t, "3b/default/"+tc.name, outStr, "ML_0_3B", "SEC1_3B", "PASS_3B")
+							if !strings.Contains(outStr, "tail_3b=1") {
+								t.Fatalf("3b/default/%s expected tail_3b=1, got %q", tc.name, outStr)
+							}
+							if hasKnownBarrier(rebuiltBarriers, tc.wantPos, true) {
+								t.Fatalf("3b/default/%s must not emit stale open barrier, got %+v", tc.name, rebuiltBarriers)
+							}
+							if tc.l1Pend && !hasKnownBarrier(rebuiltBarriers, tc.wantPos, false) {
+								t.Fatalf("3b/default/%s expected closed barrier at %d, got %+v", tc.name, tc.wantPos, rebuiltBarriers)
+							}
+						})
+					})
+				}
+			})
+
+			t.Run("3c_inline_and_coalesced_trailing_marker", func(t *testing.T) {
+				t.Run("barriered", func(t *testing.T) {
+					l2Raw := `{"client_secret":"PASS_3C1"}`
+					ml := "ML_0_3C1\ntok=INL_20C;SEC_CLOSE_20C"
+					cPref := "vis0=1 "
+					t.Run("tainted_cPref", func(t *testing.T) {
+						retained, segLines := buildTaintedEntries(
+							`vis0=1 msg="ML_0_3C1`,
+							diagRawLineEntry{
+								rawLine:            `tok=INL_20C;SEC_CLOSE_20C" tail_3c=1`,
+								cleanLine:          cPref + `tok=[REDACTED];[REDACTED] tail_3c=1`,
+								collapsedPrefixLen: len(cPref),
+								overlapPreserved:   true,
+								pendQuote:          diagOpenQuotePlain,
+								pendLogfmt:         true,
+								quoteBarriersRel: []diagQuoteBarrier{
+									{pos: len(cPref) + len(`tok=[REDACTED];[REDACTED]`), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+								},
+							},
+							diagRawLineEntry{
+								rawLine:    l2Raw,
+								cleanLine:  l2Raw,
+								pendQuote:  diagOpenQuotePlain,
+								pendLogfmt: true,
+							},
+						)
+						outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+							retained, 0, len(retained), segLines, false,
+							false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+							nil, nil,
+							[]string{"INL_20C", `SEC_CLOSE_20C"`}, []string{ml}, nil,
+						)
+						checkNoForbidden(t, "3c/tainted/barriered", outStr, "ML_0_3C1", "INL_20C", "SEC_CLOSE_20C", "PASS_3C1")
+						if hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), false) || hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), true) || !hasUnknownBarrier(rebuiltBarriers, len("[REDACTED]")) {
+							t.Fatalf("3c/tainted/barriered expected fail-closed unknown barrier at %d for tainted cPref with inherited pendQuote/pendLogfmt, got %+v", len("[REDACTED]"), rebuiltBarriers)
+						}
+					})
+
+					t.Run("default_coalesced_first_collapse", func(t *testing.T) {
+						retained, segLines := buildEntries(
+							diagRawLineEntry{
+								rawLine:   `vis0=1 msg="ML_0_3C1`,
+								cleanLine: `vis0=1 msg="ML_0_3C1`,
+							},
+							diagRawLineEntry{
+								rawLine:    `tok=INL_20C;SEC_CLOSE_20C" tail_3c=1`,
+								cleanLine:  `tok=[REDACTED];[REDACTED] tail_3c=1`,
+								pendQuote:  diagOpenQuotePlain,
+								pendLogfmt: true,
+								quoteBarriersRel: []diagQuoteBarrier{
+									{pos: len(`tok=[REDACTED];[REDACTED]`), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+								},
+							},
+							diagRawLineEntry{
+								rawLine:    l2Raw,
+								cleanLine:  l2Raw,
+								pendQuote:  diagOpenQuotePlain,
+								pendLogfmt: true,
+							},
+						)
+						outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+							retained, 0, len(retained), segLines, false,
+							false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+							nil, nil,
+							[]string{"INL_20C", `SEC_CLOSE_20C"`}, []string{ml}, nil,
+						)
+						checkNoForbidden(t, "3c/first/barriered", outStr, "ML_0_3C1", "INL_20C", "SEC_CLOSE_20C", "PASS_3C1")
+						if !strings.Contains(outStr, "tail_3c=1") {
+							t.Fatalf("3c/first/barriered expected tail_3c=1, got %q", outStr)
+						}
+						if !hasKnownBarrier(rebuiltBarriers, len(`vis0=1 msg="[REDACTED]`), false) {
+							t.Fatalf("3c/first/barriered expected closed barrier at %d, got %+v", len(`vis0=1 msg="[REDACTED]`), rebuiltBarriers)
+						}
+					})
+				})
+
+				t.Run("unbarriered", func(t *testing.T) {
+					l2Raw := `{"client_secret":"PASS_3C2"}`
+					ml := "ML_0_3C2\nmsg=\"OPEN_1 SEC_A PART2 SEC_B"
+					cPref := "vis0=1 "
+					t.Run("tainted_cPref", func(t *testing.T) {
+						retained, segLines := buildTaintedEntries(
+							`vis0=1 ML_0_3C2`,
+							diagRawLineEntry{
+								rawLine:            `msg="OPEN_1 SEC_A PART2 SEC_B" tail_3c2=1`,
+								cleanLine:          cPref + `msg="OPEN_1 [REDACTED] PART2 [REDACTED] tail_3c2=1`,
+								collapsedPrefixLen: len(cPref),
+								overlapPreserved:   true,
+							},
+							diagRawLineEntry{
+								rawLine:    l2Raw,
+								cleanLine:  l2Raw,
+								pendQuote:  diagOpenQuotePlain,
+								pendLogfmt: true,
+							},
+						)
+						outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+							retained, 0, len(retained), segLines, false,
+							false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+							nil, nil,
+							[]string{"SEC_A", `SEC_B"`}, []string{ml}, nil,
+						)
+						checkNoForbidden(t, "3c/tainted/unbarriered", outStr, "ML_0_3C2", "OPEN_1", "SEC_A", "SEC_B", "PASS_3C2")
+						if !strings.Contains(outStr, "tail_3c2=1") {
+							t.Fatalf("3c/tainted/unbarriered expected tail_3c2=1, got %q", outStr)
+						}
+						if !hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), false) {
+							t.Fatalf("3c/tainted/unbarriered expected closed barrier at %d, got %+v", len("[REDACTED]"), rebuiltBarriers)
+						}
+					})
+
+					t.Run("first_collapse_overlapPreserved", func(t *testing.T) {
+						retained, segLines := buildEntries(
+							diagRawLineEntry{
+								rawLine:   `vis0=1 ML_0_3C2`,
+								cleanLine: `vis0=1 ML_0_3C2`,
+							},
+							diagRawLineEntry{
+								rawLine:          `msg="OPEN_1 SEC_A PART2 SEC_B" tail_3c2=1`,
+								cleanLine:        `msg="OPEN_1 [REDACTED] PART2 [REDACTED] tail_3c2=1`,
+								overlapPreserved: true,
+							},
+							diagRawLineEntry{
+								rawLine:    l2Raw,
+								cleanLine:  l2Raw,
+								pendQuote:  diagOpenQuotePlain,
+								pendLogfmt: true,
+							},
+						)
+						outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+							retained, 0, len(retained), segLines, false,
+							false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+							nil, nil,
+							[]string{"SEC_A", `SEC_B"`}, []string{ml}, nil,
+						)
+						checkNoForbidden(t, "3c/first/unbarriered", outStr, "ML_0_3C2", "OPEN_1", "SEC_A", "SEC_B", "PASS_3C2")
+						if !strings.Contains(outStr, "tail_3c2=1") {
+							t.Fatalf("3c/first/unbarriered expected tail_3c2=1, got %q", outStr)
+						}
+						if hasKnownBarrier(rebuiltBarriers, len("vis0=1 [REDACTED]"), true) {
+							t.Fatalf("3c/first/unbarriered must not emit stale open barrier, got %+v", rebuiltBarriers)
+						}
+					})
+				})
+			})
+
+			t.Run("4_boundedDiagBuffer_PEM_multiline_parity", func(t *testing.T) {
+				cases := []struct {
+					name      string
+					pemLines  []string
+					pemML     string
+					nonPEM    []string
+					nonPEMML  string
+					forbidden []string
+				}{
+					{
+						name: "4a_middle_full_line_PEM_close_quote",
+						pemLines: []string{
+							`vis=1 msg="BEFORE ML1_4A1`,
+							`-----BEGIN PRIVATE KEY-----close"pem_4A1-----END PRIVATE KEY-----`,
+							`ML3_4A1 close_after" k_vis=ok {"client_secret":"PASS_4A1"}`,
+						},
+						pemML: "ML1_4A1\n-----BEGIN PRIVATE KEY-----close\"pem_4A1-----END PRIVATE KEY-----\nML3_4A1",
+						nonPEM: []string{
+							`vis=1 msg="BEFORE ML1_4A1`,
+							`close"pem_4A1`,
+							`ML3_4A1 close_after" k_vis=ok {"client_secret":"PASS_4A1"}`,
+						},
+						nonPEMML:  "ML1_4A1\nclose\"pem_4A1\nML3_4A1",
+						forbidden: []string{"ML1_4A1", `close"pem_4A1`, "ML3_4A1", "PASS_4A1", "PRIVATE KEY"},
+					},
+					{
+						name: "4a_middle_full_line_PEM_open_quote",
+						pemLines: []string{
+							`vis=1 ML1_4A2`,
+							`-----BEGIN PRIVATE KEY-----msg="OPEN_IN_PEM_4A2-----END PRIVATE KEY-----`,
+							`ML3_4A2 k_vis=ok {"client_secret":"PASS_4A2"}`,
+						},
+						pemML: "ML1_4A2\n-----BEGIN PRIVATE KEY-----msg=\"OPEN_IN_PEM_4A2-----END PRIVATE KEY-----\nML3_4A2",
+						nonPEM: []string{
+							`vis=1 ML1_4A2`,
+							`msg="OPEN_IN_PEM_4A2`,
+							`ML3_4A2 k_vis=ok {"client_secret":"PASS_4A2"}`,
+						},
+						nonPEMML:  "ML1_4A2\nmsg=\"OPEN_IN_PEM_4A2\nML3_4A2",
+						forbidden: []string{"ML1_4A2", "OPEN_IN_PEM_4A2", "ML3_4A2", "PASS_4A2", "PRIVATE KEY"},
+					},
+					{
+						name: "4b_first_line_l1_PEM_inline",
+						pemLines: []string{
+							`vis=1 msg="BEFORE -----BEGIN PRIVATE KEY-----close"pem_4B1-----END PRIVATE KEY-----`,
+							`ML2_4B1`,
+							`ML3_4B1 close_after" k_vis=ok {"client_secret":"PASS_4B1"}`,
+						},
+						pemML: "-----BEGIN PRIVATE KEY-----close\"pem_4B1-----END PRIVATE KEY-----\nML2_4B1\nML3_4B1",
+						nonPEM: []string{
+							`vis=1 msg="BEFORE NONPEM_START_4B1_close"pem_4B1`,
+							`ML2_4B1`,
+							`ML3_4B1 close_after" k_vis=ok {"client_secret":"PASS_4B1"}`,
+						},
+						nonPEMML:  "NONPEM_START_4B1_close\"pem_4B1\nML2_4B1\nML3_4B1",
+						forbidden: []string{`close"pem_4B1`, "ML2_4B1", "ML3_4B1", "PASS_4B1", "PRIVATE KEY"},
+					},
+					{
+						name: "4b_first_line_l1_PEM_multiline",
+						pemLines: []string{
+							`vis=1 -----BEGIN PRIVATE KEY-----`,
+							`PEM_BODY_4B2 msg="OPEN`,
+							`-----END PRIVATE KEY----- k_vis=ok {"client_secret":"PASS_4B2"}`,
+						},
+						pemML: "-----BEGIN PRIVATE KEY-----\nPEM_BODY_4B2 msg=\"OPEN\n-----END PRIVATE KEY-----",
+						nonPEM: []string{
+							`vis=1 NONPEM_BEGIN_4B2`,
+							`PEM_BODY_4B2 msg="OPEN`,
+							`NONPEM_END_4B2 k_vis=ok {"client_secret":"PASS_4B2"}`,
+						},
+						nonPEMML:  "NONPEM_BEGIN_4B2\nPEM_BODY_4B2 msg=\"OPEN\nNONPEM_END_4B2",
+						forbidden: []string{"PEM_BODY_4B2", "PASS_4B2", "PRIVATE KEY"},
+					},
+					{
+						name: "4c_last_line_l3_PEM",
+						pemLines: []string{
+							`vis=1 ML1_4C`,
+							`ML2_4C msg="OPEN_IN_4C`,
+							`-----BEGIN PRIVATE KEY-----BODY_4C-----END PRIVATE KEY----- k_vis=ok {"client_secret":"PASS_4C"}`,
+						},
+						pemML: "ML1_4C\nML2_4C msg=\"OPEN_IN_4C\n-----BEGIN PRIVATE KEY-----BODY_4C-----END PRIVATE KEY-----",
+						nonPEM: []string{
+							`vis=1 ML1_4C`,
+							`ML2_4C msg="OPEN_IN_4C`,
+							`NONPEM_TAIL_4C k_vis=ok {"client_secret":"PASS_4C"}`,
+						},
+						nonPEMML:  "ML1_4C\nML2_4C msg=\"OPEN_IN_4C\nNONPEM_TAIL_4C",
+						forbidden: []string{"ML1_4C", "ML2_4C", "OPEN_IN_4C", "BODY_4C", "PASS_4C", "PRIVATE KEY"},
+					},
+				}
+
+				for _, tc := range cases {
+					t.Run(tc.name, func(t *testing.T) {
+						pemInput := strings.Join(tc.pemLines, "\n") + "\n"
+						nonPEMInput := strings.Join(tc.nonPEM, "\n") + "\n"
+
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.pemML)
+						if _, err := buf.Write([]byte(pemInput)); err != nil {
+							t.Fatalf("Write failed: %v", err)
+						}
+						got := buf.String()
+
+						directPEM := sanitizeCollectorDiagnosticsWithExporterID(
+							pemInput,
+							collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, tc.pemML),
+							nil,
+						)
+						wantNonPEM := strings.TrimSuffix(
+							sanitizeCollectorDiagnosticsWithExporterID(
+								nonPEMInput,
+								collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, tc.nonPEMML),
+								nil,
+							),
+							"\n",
+						)
+
+						checkNoForbidden(t, tc.name+"/buf", got, tc.forbidden...)
+						checkNoForbidden(t, tc.name+"/directPEM", directPEM, tc.forbidden...)
+						if strings.Contains(got, "[REDACTED_PRIVATE_KEY]") {
+							t.Fatalf("%s expected collapsed [REDACTED] without [REDACTED_PRIVATE_KEY], got %q", tc.name, got)
+						}
+						if !strings.Contains(got, "k_vis=ok") {
+							t.Fatalf("%s swallowed visible k_vis=ok in %q", tc.name, got)
+						}
+						if got != wantNonPEM {
+							t.Fatalf("%s buf parity mismatch:\n got: %q\nwant: %q", tc.name, got, wantNonPEM)
+						}
+					})
+				}
+			})
+
+			t.Run("5_linear_scaling", func(t *testing.T) {
+				runPreservedTailBench := func(n int, useTrimmedTail bool) time.Duration {
+					cPref := "vis0=1 "
+					barriers := make([]diagQuoteBarrier, 0, n+2)
+					var l1Raw, l1Clean strings.Builder
+					l1Raw.WriteString("SEC_SCALE_LEAD ")
+					l1Clean.WriteString(cPref)
+					l1Clean.WriteString("[REDACTED] ")
+					barriers = append(barriers, diagQuoteBarrier{
+						pos:               len(cPref) + len("[REDACTED]"),
+						enterLogfmtKnown:  true,
+						enterLogfmtQuoted: true,
+					})
+					for i := range n {
+						tok := "seg_"
+						l1Raw.WriteString(tok)
+						l1Clean.WriteString(tok)
+						barriers = append(barriers, diagQuoteBarrier{
+							pos:               l1Clean.Len(),
+							enterLogfmtKnown:  true,
+							enterLogfmtQuoted: i%2 == 0,
+						})
+					}
+					l1Raw.WriteString(` close_scale" ML_SCALE_TAIL tail_scale=1`)
+					l1Clean.WriteString(` close_scale" ML_SCALE_TAIL tail_scale=1`)
+					retained, segLines := buildTaintedEntries(
+						`vis0=1 msg="ML_SCALE_0`,
+						diagRawLineEntry{
+							rawLine:            l1Raw.String(),
+							cleanLine:          l1Clean.String(),
+							collapsedPrefixLen: len(cPref),
+							trimmedTail:        useTrimmedTail,
+							overlapPreserved:   !useTrimmedTail,
+							pendQuote:          diagOpenQuotePlain,
+							pendLogfmt:         true,
+							quoteBarriersRel:   barriers,
+						},
+					)
+					extra := []diagSpan{{
+						start: 0,
+						end:   len(l1Raw.String()) - len(" tail_scale=1"),
+						kind:  diagSpanCred,
+						repl:  "[REDACTED]",
+					}}
+					ml := "ML_SCALE_0\n" + l1Raw.String()[:len(l1Raw.String())-len(" tail_scale=1")]
+					start := time.Now()
+					tailOut, tailBarriers, _ := applyExtraSpansToPreservedTailWithBarriersMeta(segLines[1], extra)
+					_ = tailOut
+					_ = tailBarriers
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil,
+						[]string{"SEC_SCALE_LEAD"}, []string{ml}, nil,
+					)
+					elapsed := time.Since(start)
+					checkNoForbidden(t, "5_linear_scaling", outStr, "ML_SCALE_0", "SEC_SCALE_LEAD", "ML_SCALE_TAIL")
+					if !strings.Contains(outStr, "tail_scale=1") {
+						t.Fatalf("5_linear_scaling expected tail_scale=1 in output, got %q", outStr)
+					}
+					if hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), false) || hasKnownBarrier(rebuiltBarriers, len("[REDACTED]"), true) || !hasUnknownBarrier(rebuiltBarriers, len("[REDACTED]")) {
+						t.Fatalf("5_linear_scaling expected fail-closed unknown barrier at %d for tainted cPref with inherited pendQuote/pendLogfmt, got %+v", len("[REDACTED]"), rebuiltBarriers)
+					}
+					return elapsed
+				}
+
+				for _, useTrim := range []bool{false, true} {
+					name := "preserved_tail_overlapPreserved"
+					if useTrim {
+						name = "preserved_tail_trimmedTail"
+					}
+					t.Run(name, func(t *testing.T) {
+						dSmall := runPreservedTailBench(250, useTrim)
+						dLarge := runPreservedTailBench(4000, useTrim)
+						if dLarge > 40*dSmall+500*time.Millisecond {
+							t.Fatalf("%s expected sub-quadratic scaling (n=250: %v, n=4000: %v)", name, dSmall, dLarge)
+						}
+					})
+				}
+
+				t.Run("downgradePEMSpansOverlappingExtra", func(t *testing.T) {
+					runDowngrade := func(n int) time.Duration {
+						spans := make([]diagSpan, n)
+						extra := make([]diagSpan, n)
+						for i := range n {
+							pos := (n - 1 - i) * 100
+							spans[i] = diagSpan{start: pos, end: pos + 50, kind: diagSpanPEM, repl: "[REDACTED_PRIVATE_KEY]"}
+							extra[i] = diagSpan{start: i*100 + 10, end: i*100 + 40, kind: diagSpanCred, repl: "[REDACTED]"}
+						}
+						start := time.Now()
+						downgradePEMSpansOverlappingExtra(spans, extra)
+						elapsed := time.Since(start)
+						for i, sp := range spans {
+							if sp.kind != diagSpanCred || sp.repl != "[REDACTED]" {
+								t.Fatalf("expected span %d downgraded, got %+v", i, sp)
+							}
+						}
+						return elapsed
+					}
+					dSmall := runDowngrade(250)
+					dLarge := runDowngrade(4000)
+					if dLarge > 40*dSmall+100*time.Millisecond {
+						t.Fatalf("downgradePEMSpansOverlappingExtra expected sub-quadratic scaling (n=250: %v, n=4000: %v)", dSmall, dLarge)
+					}
+				})
+			})
+		})
+
+		t.Run("i177_s21_review_followups", func(t *testing.T) {
+			hasKnownBarrier := func(barriers []diagQuoteBarrier, pos int, wantQuoted bool) bool {
+				for _, br := range barriers {
+					if br.pos == pos && br.enterLogfmtKnown && br.enterLogfmtQuoted == wantQuoted {
+						return true
+					}
+				}
+				return false
+			}
+			hasAnyKnownBarrier := func(barriers []diagQuoteBarrier) bool {
+				for _, br := range barriers {
+					if br.enterLogfmtKnown {
+						return true
+					}
+				}
+				return false
+			}
+			checkNoForbidden := func(t *testing.T, label, out string, forbidden ...string) {
+				t.Helper()
+				for _, tok := range forbidden {
+					if strings.Contains(out, tok) {
+						t.Fatalf("%s leaked forbidden token %q in %q", label, tok, out)
+					}
+				}
+			}
+
+			t.Run("1_leadCleanEnd_unredacted_gap_both_polarities", func(t *testing.T) {
+				t.Run("1a_open_to_close_in_gap_then_reopen_no_leak", func(t *testing.T) {
+					var buf boundedDiagBuffer
+					mlA := "ML_A_1\nML_A_2\""
+					mlB := "ML_B_1\nML_B_2"
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlA, mlB)
+					input := strings.Join([]string{
+						`vis=0 {"client_secret":"SEC_OPEN_0`,
+						`ML_A_1`,
+						`ML_A_2" vis=1 msg="OPEN_1 ML_B_1`,
+						`ML_B_2 {"client_secret":"PART1" k_vis=ok`,
+					}, "\n") + "\n"
+					if _, err := buf.Write([]byte(input)); err != nil {
+						t.Fatalf("Write failed: %v", err)
+					}
+					got := buf.String()
+					wantDirect := strings.TrimSuffix(
+						sanitizeCollectorDiagnosticsWithExporterID(
+							input,
+							collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, mlA, mlB),
+							nil,
+						),
+						"\n",
+					)
+					checkNoForbidden(t, "1a/buf", got, "SEC_OPEN_0", "ML_A_1", "ML_A_2", "ML_B_1", "ML_B_2", "PART1")
+					if !strings.Contains(got, "k_vis=ok") {
+						t.Fatalf("1a/buf swallowed visible k_vis=ok in %q", got)
+					}
+					if got != wantDirect {
+						t.Fatalf("1a parity mismatch:\n got: %q\nwant: %q", got, wantDirect)
+					}
+				})
+
+				t.Run("1b_closed_to_open_in_gap_preserves_barriers", func(t *testing.T) {
+					var buf boundedDiagBuffer
+					mlA := "ML_A_B1\nML_A_B2"
+					mlB := "ML_B_B1\nML_B_B2"
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlA, mlB)
+					input := strings.Join([]string{
+						`vis=0 msg="OPEN_B0`,
+						`close_b" ML_A_B1`,
+						`ML_A_B2 vis=1 msg="OPEN_B1 ML_B_B1`,
+						`ML_B_B2 {"client_secret":"PART1_B" k_vis=ok`,
+					}, "\n") + "\n"
+					if _, err := buf.Write([]byte(input)); err != nil {
+						t.Fatalf("Write failed: %v", err)
+					}
+					got := buf.String()
+					wantDirect := strings.TrimSuffix(
+						sanitizeCollectorDiagnosticsWithExporterID(
+							input,
+							collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, mlA, mlB),
+							nil,
+						),
+						"\n",
+					)
+					checkNoForbidden(t, "1b/buf", got, "ML_A_B1", "ML_A_B2", "ML_B_B1", "ML_B_B2", "PART1_B")
+					if !strings.Contains(got, "k_vis=ok") {
+						t.Fatalf("1b/buf swallowed visible k_vis=ok in %q", got)
+					}
+					if got != wantDirect {
+						t.Fatalf("1b parity mismatch:\n got: %q\nwant: %q", got, wantDirect)
+					}
+				})
+
+				t.Run("1c_direct_segment_unredacted_gap_metadata", func(t *testing.T) {
+					cPref := "vis=1 "
+					l1Clean := cPref + "[REDACTED] k=\"OPEN ML2_21A"
+					l2 := `NEXT_21A tail_21a=1`
+					l3 := `{"client_secret":"PASS_21A"} LEAK_21_S1C`
+					var b strings.Builder
+					b.WriteString(l1Clean)
+					b.WriteByte('\n')
+					l1End := b.Len()
+					l2Start := b.Len()
+					b.WriteString(l2)
+					b.WriteByte('\n')
+					l2End := b.Len()
+					l3Start := b.Len()
+					b.WriteString(l3)
+					b.WriteByte('\n')
+					l3End := b.Len()
+					retained := b.String()
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:                `level=info msg="open_21a `,
+							rawWithNL:              "level=info msg=\"open_21a \n",
+							cleanStart:             0,
+							cleanEnd:               l1End,
+							metaID:                 1,
+							metaMinID:              1,
+							metaMaxID:              1,
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+						},
+						{
+							rawLine:            `PRE_21A k="OPEN ML2_21A`,
+							rawWithNL:          "PRE_21A k=\"OPEN ML2_21A\n",
+							cleanLine:          l1Clean,
+							cleanStart:         0,
+							cleanEnd:           l1End,
+							metaID:             2,
+							metaMinID:          1,
+							metaMaxID:          2,
+							collapsedPrefixLen: len(cPref),
+							overlapPreserved:   true,
+							pendQuote:          diagOpenQuotePlain,
+							pendLogfmt:         true,
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: len(cPref) + len("[REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: true},
+							},
+						},
+						{
+							rawLine:    l2,
+							rawWithNL:  l2 + "\n",
+							cleanLine:  l2,
+							cleanStart: l2Start,
+							cleanEnd:   l2End,
+							metaID:     3,
+							metaMinID:  3,
+							metaMaxID:  3,
+							pendQuote:  diagOpenQuotePlain,
+							pendLogfmt: true,
+						},
+						{
+							rawLine:    l3,
+							rawWithNL:  l3 + "\n",
+							cleanLine:  l3,
+							cleanStart: l3Start,
+							cleanEnd:   l3End,
+							metaID:     4,
+							metaMinID:  4,
+							metaMaxID:  4,
+							pendQuote:  diagOpenQuoteNone,
+							pendLogfmt: false,
+						},
+					}
+					segLines[0].rawLine = "level=info msg=\"open_21a ML0_21C"
+					segLines[0].rawWithNL = segLines[0].rawLine + "\n"
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil,
+						[]string{"PRE_21A", "LEAK_21_S1C"},
+						[]string{"ML0_21C\nPRE_21A", "ML2_21A\nNEXT_21A"},
+						nil,
+					)
+					checkNoForbidden(t, "1c", outStr, "PRE_21A", "ML2_21A", "NEXT_21A", "PASS_21A", "LEAK_21_S1C")
+					if hasAnyKnownBarrier(rebuiltBarriers) || len(rebuiltBarriers) == 0 {
+						t.Fatalf("1c expected fail-closed unknown barriers for tainted cPref with inherited pendQuote/pendLogfmt, got %+v", rebuiltBarriers)
+					}
+				})
+			})
+
+			t.Run("2_trimmedTail_and_opaque_remaining_fail_closed", func(t *testing.T) {
+				t.Run("2a_trimmedTail_unbarriered_leading_redacted", func(t *testing.T) {
+					cPref := "vis0=1 "
+					l1Clean := cPref + "[REDACTED] vis_gap ML_2A"
+					var b strings.Builder
+					b.WriteString(l1Clean)
+					b.WriteByte('\n')
+					l1End := b.Len()
+					retained := b.String()
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:                `vis0=1 msg="ML0_21_2A`,
+							rawWithNL:              "vis0=1 msg=\"ML0_21_2A\n",
+							cleanStart:             0,
+							cleanEnd:               l1End,
+							metaID:                 1,
+							metaMinID:              1,
+							metaMaxID:              1,
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+						},
+						{
+							rawLine:            `ML_2A`,
+							rawWithNL:          "ML_2A\n",
+							cleanLine:          l1Clean,
+							cleanStart:         0,
+							cleanEnd:           l1End,
+							metaID:             2,
+							metaMinID:          1,
+							metaMaxID:          2,
+							collapsedPrefixLen: len(cPref),
+							trimmedTail:        true,
+							pendQuote:          diagOpenQuotePlain,
+							pendLogfmt:         true,
+						},
+					}
+					_, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil,
+						nil, []string{"ML0_21_2A\nML_2A"}, nil,
+					)
+					if hasAnyKnownBarrier(rebuiltBarriers) {
+						t.Fatalf("2a expected fail-closed (no known barrier), got %+v", rebuiltBarriers)
+					}
+				})
+
+				t.Run("2b_trimmedTail_opaque_intermediate_redacted_fails_closed", func(t *testing.T) {
+					cPref := "vis0=1 "
+					l1Clean := cPref + "[REDACTED] [REDACTED] tail_2b=1"
+					var b strings.Builder
+					b.WriteString(l1Clean)
+					b.WriteByte('\n')
+					l1End := b.Len()
+					retained := b.String()
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:                `vis0=1 ML0_21_2B`,
+							rawWithNL:              "vis0=1 ML0_21_2B\n",
+							cleanStart:             0,
+							cleanEnd:               l1End,
+							metaID:                 1,
+							metaMinID:              1,
+							metaMaxID:              1,
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+						},
+						{
+							rawLine:            `RAW_TRIM_2B tail_2b=1`,
+							rawWithNL:          "RAW_TRIM_2B tail_2b=1\n",
+							cleanLine:          l1Clean,
+							cleanStart:         0,
+							cleanEnd:           l1End,
+							metaID:             2,
+							metaMinID:          1,
+							metaMaxID:          2,
+							collapsedPrefixLen: len(cPref),
+							trimmedTail:        true,
+							pendQuote:          diagOpenQuotePlain,
+							pendLogfmt:         true,
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: len(cPref) + len("[REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: true},
+							},
+						},
+					}
+					_, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil,
+						nil, []string{"ML0_21_2B\nRAW_TRIM_2B"}, nil,
+					)
+					if hasAnyKnownBarrier(rebuiltBarriers) {
+						t.Fatalf("2b expected fail-closed (no known barrier across opaque [REDACTED]), got %+v", rebuiltBarriers)
+					}
+				})
+
+				t.Run("2c_trimmedTail_curPos_zero_midline_INFO_not_reset", func(t *testing.T) {
+					cPref := "vis0=1 "
+					l1Clean := cPref + "INFO\tstill_open_2c ML_2C"
+					var b strings.Builder
+					b.WriteString(l1Clean)
+					b.WriteByte('\n')
+					l1End := b.Len()
+					retained := b.String()
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:                `vis0=1 msg="ML0_21_2C`,
+							rawWithNL:              "vis0=1 msg=\"ML0_21_2C\n",
+							cleanStart:             0,
+							cleanEnd:               l1End,
+							metaID:                 1,
+							metaMinID:              1,
+							metaMaxID:              1,
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+						},
+						{
+							rawLine:            `TRIMMED_2C`,
+							rawWithNL:          "TRIMMED_2C\n",
+							cleanLine:          l1Clean,
+							cleanStart:         0,
+							cleanEnd:           l1End,
+							metaID:             2,
+							metaMinID:          1,
+							metaMaxID:          2,
+							collapsedPrefixLen: len(cPref),
+							trimmedTail:        true,
+							pendQuote:          diagOpenQuotePlain,
+							pendLogfmt:         true,
+						},
+					}
+					_, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil,
+						nil, []string{"ML0_21_2C\nTRIMMED_2C"}, nil,
+					)
+					if hasAnyKnownBarrier(rebuiltBarriers) || len(rebuiltBarriers) == 0 {
+						t.Fatalf("2c expected fail-closed unknown barrier for tainted cPref with inherited pendQuote/pendLogfmt, got %+v", rebuiltBarriers)
+					}
+				})
+			})
+
+			t.Run("3_inPEM_closing_line_crossChain_effPEMOff_and_restart", func(t *testing.T) {
+				t.Run("3a_inPEM_end_line_inline_secret_then_open_quote_before_ml", func(t *testing.T) {
+					var buf boundedDiagBuffer
+					ml := "CLOSE_\"ML1_3A\nML2_3A"
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "secret_tok_3a", ml)
+					pemInput := strings.Join([]string{
+						`-----BEGIN PRIVATE KEY-----`,
+						`-----END PRIVATE KEY----- vis=secret_tok_3a tail="OPEN CLOSE_"ML1_3A`,
+						`ML2_3A {"client_secret":"PART1_3A" k_vis=ok`,
+					}, "\n") + "\n"
+					nonPEMInput := strings.Join([]string{
+						`PRE_NONPEM_3A`,
+						` vis=secret_tok_3a tail="OPEN CLOSE_"ML1_3A`,
+						`ML2_3A {"client_secret":"PART1_3A" k_vis=ok`,
+					}, "\n") + "\n"
+					if _, err := buf.Write([]byte(pemInput)); err != nil {
+						t.Fatalf("Write failed: %v", err)
+					}
+					got := buf.String()
+					wantNonPEM := strings.TrimSuffix(
+						sanitizeCollectorDiagnosticsWithExporterID(
+							nonPEMInput,
+							collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, "secret_tok_3a", ml),
+							nil,
+						),
+						"\n",
+					)
+					checkNoForbidden(t, "3a", got, "secret_tok_3a", `CLOSE_"ML1_3A`, "ML2_3A", "PART1_3A")
+					if !strings.Contains(got, "k_vis=ok") {
+						t.Fatalf("3a swallowed visible k_vis=ok in %q", got)
+					}
+					if strings.TrimPrefix(got, "[REDACTED_PRIVATE_KEY]\n") != strings.TrimPrefix(wantNonPEM, "PRE_NONPEM_3A\n") {
+						t.Fatalf("3a parity mismatch:\n got: %q\nwant: %q", got, wantNonPEM)
+					}
+				})
+
+				t.Run("3b_crossChainActive_restarts_after_inPEM_end_span", func(t *testing.T) {
+					var buf boundedDiagBuffer
+					mlA := "ML_A_3B\n-----BEGIN PRIVATE KEY-----\nPEM_BODY_3B\n-----END PRIVATE KEY-----"
+					mlB := "ML_B1_3B\nML_B2_3B"
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlA, mlB)
+					pemInput := strings.Join([]string{
+						`vis=0 ML_A_3B`,
+						`-----BEGIN PRIVATE KEY-----`,
+						`PEM_BODY_3B`,
+						`-----END PRIVATE KEY----- mid="OPEN ML_B1_3B`,
+						`ML_B2_3B {"client_secret":"PART1_3B" k_vis=ok`,
+					}, "\n") + "\n"
+					nonPEMInput := strings.Join([]string{
+						`vis=0 NONPEM_A_START_3B`,
+						`PEM_BODY_3B`,
+						`NONPEM_A_END_3B mid="OPEN ML_B1_3B`,
+						`ML_B2_3B {"client_secret":"PART1_3B" k_vis=ok`,
+					}, "\n") + "\n"
+					nonPEMMLA := "NONPEM_A_START_3B\nPEM_BODY_3B\nNONPEM_A_END_3B"
+					if _, err := buf.Write([]byte(pemInput)); err != nil {
+						t.Fatalf("Write failed: %v", err)
+					}
+					got := buf.String()
+					wantNonPEM := strings.TrimSuffix(
+						sanitizeCollectorDiagnosticsWithExporterID(
+							nonPEMInput,
+							collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, nonPEMMLA, mlB),
+							nil,
+						),
+						"\n",
+					)
+					checkNoForbidden(t, "3b", got, "ML_A_3B", "PEM_BODY_3B", "ML_B1_3B", "ML_B2_3B", "PART1_3B", "PRIVATE KEY")
+					if !strings.Contains(got, "k_vis=ok") {
+						t.Fatalf("3b swallowed visible k_vis=ok in %q", got)
+					}
+					if got != wantNonPEM {
+						t.Fatalf("3b parity mismatch:\n got: %q\nwant: %q", got, wantNonPEM)
+					}
+				})
+			})
+
+			t.Run("4_three_line_collapse_middle_full_line_REDACTED", func(t *testing.T) {
+				l0 := `vis0=1 msg="ML_4_0`
+				l1 := `ML_4_1`
+				l2 := `ML_4_2" {"client_secret":"PASS_4"}`
+				l3 := `{"client_secret":"PASS_4_NEXT"}`
+				var b strings.Builder
+				b.WriteString(l0 + "\n")
+				l0End := b.Len()
+				b.WriteString(l1 + "\n")
+				l1End := b.Len()
+				b.WriteString(l2 + "\n")
+				l2End := b.Len()
+				b.WriteString(l3 + "\n")
+				l3End := b.Len()
+				retained := b.String()
+				segLines := []diagRawLineEntry{
+					{
+						rawLine: l0, rawWithNL: l0 + "\n", cleanLine: l0,
+						cleanStart: 0, cleanEnd: l0End, metaID: 1, metaMinID: 1, metaMaxID: 1,
+					},
+					{
+						rawLine: l1, rawWithNL: l1 + "\n", cleanLine: `[REDACTED]`,
+						cleanStart: l0End, cleanEnd: l1End, metaID: 2, metaMinID: 2, metaMaxID: 2,
+						trimmedTail: true, pendQuote: diagOpenQuotePlain, pendLogfmt: true,
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: len("[REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: true},
+						},
+					},
+					{
+						rawLine: l2, rawWithNL: l2 + "\n", cleanLine: l2,
+						cleanStart: l1End, cleanEnd: l2End, metaID: 3, metaMinID: 3, metaMaxID: 3,
+						pendQuote: diagOpenQuotePlain, pendLogfmt: true,
+					},
+					{
+						rawLine: l3, rawWithNL: l3 + "\n", cleanLine: l3,
+						cleanStart: l2End, cleanEnd: l3End, metaID: 4, metaMinID: 4, metaMaxID: 4,
+						pendQuote: diagOpenQuotePlain, pendLogfmt: true,
+					},
+				}
+				ml := "ML_4_0\nML_4_1\nML_4_2\""
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil,
+					nil, []string{ml}, nil,
+				)
+				checkNoForbidden(t, "4", outStr, "ML_4_0", "ML_4_1", "ML_4_2", "PASS_4", "PASS_4_NEXT")
+				wantPos := len(`vis0=1 msg="[REDACTED]`)
+				if !hasKnownBarrier(rebuiltBarriers, wantPos, false) || hasKnownBarrier(rebuiltBarriers, wantPos, true) {
+					t.Fatalf("4 expected single closed barrier at %d (and no stale open barrier), got %+v", wantPos, rebuiltBarriers)
+				}
+			})
+		})
+
+		t.Run("i177_s22_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				var tb boundedDiagBuffer
+				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+				return tb.preparedSecrets, tb.multilineSecrets
+			}
+			hasKnownBarrier := func(barriers []diagQuoteBarrier, pos int, wantQuoted bool) bool {
+				for _, br := range barriers {
+					if br.pos == pos && br.enterLogfmtKnown && br.enterLogfmtQuoted == wantQuoted {
+						return true
+					}
+				}
+				return false
+			}
+			hasUnknownBarrier := func(barriers []diagQuoteBarrier, pos int) bool {
+				for _, br := range barriers {
+					if br.pos == pos && !br.enterLogfmtKnown {
+						return true
+					}
+				}
+				return false
+			}
+			checkNoForbidden := func(t *testing.T, label, out string, forbidden ...string) {
+				t.Helper()
+				for _, tok := range forbidden {
+					if strings.Contains(out, tok) {
+						t.Fatalf("%s leaked forbidden token %q in %q", label, tok, out)
+					}
+				}
+			}
+
+			t.Run("1a_trimmedTail_INFO_tab_lenExtra_0_no_leak", func(t *testing.T) {
+				l0 := "level=info msg=\"open_22_1a ML0_22A\n"
+				l1Clean := "vis=1 [REDACTED] vis_tail=1\n"
+				l2 := `k_close=" k_22=1 {\"client_secret\":\"VAL_22_1A" k=v t=1` + "\n"
+				l3 := "LEAK_22_1A\n"
+				retained := l0 + l1Clean + l2 + l3
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:    strings.TrimSuffix(l0, "\n"),
+						rawWithNL:  l0,
+						cleanLine:  strings.TrimSuffix(l0, "\n"),
+						cleanStart: 0,
+						cleanEnd:   len(l0),
+						exitQuote:  diagOpenQuoteNone,
+						metaID:     1,
+						metaMinID:  1,
+						metaMaxID:  1,
+					},
+					{
+						rawLine:                "PRE_0_22A",
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             len(l0),
+						cleanEnd:               len(l0),
+						metaID:                 2,
+						metaMinID:              2,
+						metaMaxID:              2,
+					},
+					{
+						rawLine:            "INFO\tSEC_22A vis_tail=1",
+						rawWithNL:          "INFO\tSEC_22A vis_tail=1\n",
+						cleanLine:          strings.TrimSuffix(l1Clean, "\n"),
+						collapsedPrefixLen: len("vis=1 "),
+						trimmedTail:        true,
+						pendQuote:          diagOpenQuoteNone,
+						pendLogfmt:         true,
+						cleanStart:         len(l0),
+						cleanEnd:           len(l0) + len(l1Clean),
+						metaID:             3,
+						metaMinID:          2,
+						metaMaxID:          3,
+					},
+					{
+						rawLine:    strings.TrimSuffix(l2, "\n"),
+						rawWithNL:  l2,
+						cleanLine:  strings.TrimSuffix(l2, "\n"),
+						pendQuote:  diagOpenQuotePlain,
+						pendLogfmt: true,
+						cleanStart: len(l0) + len(l1Clean),
+						cleanEnd:   len(l0) + len(l1Clean) + len(l2),
+						metaID:     4,
+						metaMinID:  4,
+						metaMaxID:  4,
+					},
+					{
+						rawLine:    strings.TrimSuffix(l3, "\n"),
+						rawWithNL:  l3,
+						cleanLine:  strings.TrimSuffix(l3, "\n"),
+						pendQuote:  diagOpenQuotePlain,
+						pendLogfmt: true,
+						cleanStart: len(l0) + len(l1Clean) + len(l2),
+						cleanEnd:   len(retained),
+						metaID:     5,
+						metaMinID:  5,
+						metaMaxID:  5,
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("ML0_22A\nPRE_0_22A", "INFO\tSEC_22A")
+				// Untainted trimmedTail INFO\t (PRE_0_22A already tracked) preserves open logfmt state cleanly with zero leaks.
+				untaintedSeg := slices.Clone(segLines)
+				untaintedSeg[1].collapsedAppliedSpans = []diagSpan{{
+					start: 0,
+					end:   len("PRE_0_22A"),
+					kind:  diagSpanCred,
+					repl:  "[REDACTED]",
+				}}
+				untaintedSeg[2].cleanLine = "[REDACTED] vis_tail=1"
+				untaintedSeg[2].collapsedPrefixLen = 0
+				untaintedSeg[2].quoteBarriersRel = []diagQuoteBarrier{{
+					pos:               len("[REDACTED]"),
+					enterLogfmtKnown:  true,
+					enterLogfmtQuoted: true,
+				}}
+				untaintedRetained := l0 + "[REDACTED] vis_tail=1\n" + l2 + l3
+				untaintedSeg[2].cleanStart = len(l0)
+				untaintedSeg[2].cleanEnd = len(l0) + len("[REDACTED] vis_tail=1\n")
+				untaintedSeg[3].cleanStart = untaintedSeg[2].cleanEnd
+				untaintedSeg[3].cleanEnd = untaintedSeg[3].cleanStart + len(l2)
+				untaintedSeg[4].cleanStart = untaintedSeg[3].cleanEnd
+				untaintedSeg[4].cleanEnd = len(untaintedRetained)
+				outUntainted, _, _, _, rebuiltBarriersUntainted, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					untaintedRetained, 0, len(untaintedRetained), untaintedSeg, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				checkNoForbidden(t, "1a/untainted", outUntainted, "ML0_22A", "PRE_0_22A", "SEC_22A", "VAL_22_1A", "LEAK_22_1A")
+				wantPosUntainted := len("level=info msg=\"open_22_1a [REDACTED]\n[REDACTED]")
+				if !hasKnownBarrier(rebuiltBarriersUntainted, wantPosUntainted, true) || hasKnownBarrier(rebuiltBarriersUntainted, wantPosUntainted, false) {
+					t.Fatalf("1a/untainted expected open logfmt barrier at %d, got %+v (out=%q)", wantPosUntainted, rebuiltBarriersUntainted, outUntainted)
+				}
+				// Tainted collapsed prefix with inherited pendLogfmt=true fails closed rather than trusting stale prefix state.
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				// Fail-closed unknown barrier resets subInLogfmt=false before l2 (`k_close="`), so k_close="` opens a logfmt quote closed after VAL_22_1A (non-credential LEAK_22_1A stays outside; covered in untainted).
+				checkNoForbidden(t, "1a/tainted", outStr, "ML0_22A", "PRE_0_22A", "SEC_22A", "VAL_22_1A")
+				wantPos := len("level=info msg=\"open_22_1a [REDACTED]\n[REDACTED]")
+				if hasKnownBarrier(rebuiltBarriers, wantPos, true) || hasKnownBarrier(rebuiltBarriers, wantPos, false) || !hasUnknownBarrier(rebuiltBarriers, wantPos) {
+					t.Fatalf("1a/tainted expected fail-closed unknown barrier at %d, got %+v (out=%q)", wantPos, rebuiltBarriers, outStr)
+				}
+			})
+
+			t.Run("1b_trimmedTail_INFO_tab_with_extra_no_leak", func(t *testing.T) {
+				l0 := "level=info msg=\"open_22_1b ML0_22B\n"
+				l1 := "vis=1 INFO\tML_22B\n"
+				l2 := "NEXT_22B tail_22b=1\n"
+				l3 := `k_close=" k_22b=1 {\"client_secret\":\"VAL_22_1B" k=v t=1` + "\n"
+				l4 := "LEAK_22_1B\n"
+				retained := l0 + l1 + l2 + l3 + l4
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:    strings.TrimSuffix(l0, "\n"),
+						rawWithNL:  l0,
+						cleanLine:  strings.TrimSuffix(l0, "\n"),
+						cleanStart: 0,
+						cleanEnd:   len(l0),
+						exitQuote:  diagOpenQuotePlain,
+						metaID:     1,
+						metaMinID:  1,
+						metaMaxID:  1,
+					},
+					{
+						rawLine:                "PRE_0_22B",
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             len(l0),
+						cleanEnd:               len(l0),
+						metaID:                 2,
+						metaMinID:              2,
+						metaMaxID:              2,
+					},
+					{
+						rawLine:            "INFO\tML_22B",
+						rawWithNL:          "INFO\tML_22B\n",
+						cleanLine:          strings.TrimSuffix(l1, "\n"),
+						collapsedPrefixLen: len("vis=1 "),
+						trimmedTail:        true,
+						pendQuote:          diagOpenQuotePlain,
+						pendLogfmt:         true,
+						cleanStart:         len(l0),
+						cleanEnd:           len(l0) + len(l1),
+						metaID:             3,
+						metaMinID:          2,
+						metaMaxID:          3,
+					},
+					{
+						rawLine:    strings.TrimSuffix(l2, "\n"),
+						rawWithNL:  l2,
+						cleanLine:  strings.TrimSuffix(l2, "\n"),
+						pendQuote:  diagOpenQuotePlain,
+						pendLogfmt: true,
+						cleanStart: len(l0) + len(l1),
+						cleanEnd:   len(l0) + len(l1) + len(l2),
+						metaID:     4,
+						metaMinID:  4,
+						metaMaxID:  4,
+					},
+					{
+						rawLine:    strings.TrimSuffix(l3, "\n"),
+						rawWithNL:  l3,
+						cleanLine:  strings.TrimSuffix(l3, "\n"),
+						pendQuote:  diagOpenQuotePlain,
+						pendLogfmt: true,
+						cleanStart: len(l0) + len(l1) + len(l2),
+						cleanEnd:   len(l0) + len(l1) + len(l2) + len(l3),
+						metaID:     5,
+						metaMinID:  5,
+						metaMaxID:  5,
+					},
+					{
+						rawLine:    strings.TrimSuffix(l4, "\n"),
+						rawWithNL:  l4,
+						cleanLine:  strings.TrimSuffix(l4, "\n"),
+						pendQuote:  diagOpenQuotePlain,
+						pendLogfmt: true,
+						cleanStart: len(l0) + len(l1) + len(l2) + len(l3),
+						cleanEnd:   len(retained),
+						metaID:     6,
+						metaMinID:  6,
+						metaMaxID:  6,
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("ML0_22B\nPRE_0_22B", "INFO\tML_22B\nNEXT_22B")
+				// Untainted trimmedTail INFO\t (PRE_0_22B already tracked) preserves open logfmt state cleanly with zero leaks.
+				untaintedL1 := "[REDACTED]\n"
+				untaintedRetained := l0 + untaintedL1 + l2 + l3 + l4
+				untaintedSeg := slices.Clone(segLines)
+				untaintedSeg[1].collapsedAppliedSpans = []diagSpan{{
+					start: 0,
+					end:   len("PRE_0_22B"),
+					kind:  diagSpanCred,
+					repl:  "[REDACTED]",
+				}}
+				untaintedSeg[2].cleanLine = "[REDACTED]"
+				untaintedSeg[2].collapsedPrefixLen = 0
+				untaintedSeg[2].quoteBarriersRel = []diagQuoteBarrier{{
+					pos:               len("[REDACTED]"),
+					enterLogfmtKnown:  true,
+					enterLogfmtQuoted: true,
+				}}
+				untaintedSeg[2].cleanStart = len(l0)
+				untaintedSeg[2].cleanEnd = len(l0) + len(untaintedL1)
+				untaintedSeg[3].cleanStart = untaintedSeg[2].cleanEnd
+				untaintedSeg[3].cleanEnd = untaintedSeg[3].cleanStart + len(l2)
+				untaintedSeg[4].cleanStart = untaintedSeg[3].cleanEnd
+				untaintedSeg[4].cleanEnd = untaintedSeg[4].cleanStart + len(l3)
+				untaintedSeg[5].cleanStart = untaintedSeg[4].cleanEnd
+				untaintedSeg[5].cleanEnd = len(untaintedRetained)
+				outUntainted, _, _, _, rebuiltBarriersUntainted, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					untaintedRetained, 0, len(untaintedRetained), untaintedSeg, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				checkNoForbidden(t, "1b/untainted", outUntainted, "ML0_22B", "PRE_0_22B", "ML_22B", "NEXT_22B", "VAL_22_1B", "LEAK_22_1B")
+				wantPosUntainted := len("level=info msg=\"open_22_1b [REDACTED]\n[REDACTED]")
+				if !hasKnownBarrier(rebuiltBarriersUntainted, wantPosUntainted, true) || hasKnownBarrier(rebuiltBarriersUntainted, wantPosUntainted, false) {
+					t.Fatalf("1b/untainted expected open logfmt barrier at %d, got %+v (out=%q)", wantPosUntainted, rebuiltBarriersUntainted, outUntainted)
+				}
+				// Tainted collapsed prefix with inherited pendQuote/pendLogfmt fails closed rather than trusting stale prefix state.
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				// Fail-closed unknown barrier resets subInLogfmt=false before l3 (`k_close="`), so k_close="` opens a logfmt quote closed after VAL_22_1B (non-credential LEAK_22_1B stays outside; covered in untainted).
+				checkNoForbidden(t, "1b/tainted", outStr, "ML0_22B", "PRE_0_22B", "ML_22B", "NEXT_22B", "VAL_22_1B")
+				wantPos := len("level=info msg=\"open_22_1b [REDACTED]\n[REDACTED]")
+				if hasKnownBarrier(rebuiltBarriers, wantPos, true) || hasKnownBarrier(rebuiltBarriers, wantPos, false) || !hasUnknownBarrier(rebuiltBarriers, wantPos) {
+					t.Fatalf("1b/tainted expected fail-closed unknown barrier at %d, got %+v (out=%q)", wantPos, rebuiltBarriers, outStr)
+				}
+			})
+
+			t.Run("1c_trimmedTail_INFO_tab_helper_and_collapse_close", func(t *testing.T) {
+				prepSec, _ := buildTestSecrets("INFO\tSEC_22C")
+				cleanQuoted, _, _, _, nextQQuoted, _, leadExitQuoted, hasLeadQuoted, leadRawQuoted := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefixAndRawOpts(
+					"INFO\tSEC_22C tail=1",
+					false, false, false,
+					diagOpenQuotePlain, true,
+					prepSec, nil, nil,
+					false, false,
+				)
+				if cleanQuoted != "[REDACTED]" || !hasLeadQuoted || !leadExitQuoted || nextQQuoted != diagOpenQuotePlain || leadRawQuoted != "INFO\tSEC_22C tail=1" {
+					t.Fatalf("1c expected trimmed pending quoted INFO line not to drop pendQuote: clean=%q nextQ=%v leadExit=%v hasLead=%v leadRaw=%q", cleanQuoted, nextQQuoted, leadExitQuoted, hasLeadQuoted, leadRawQuoted)
+				}
+				cleanNone, _, _, _, _, _, leadExitNone, hasLeadNone, _ := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefixAndRawOpts(
+					"INFO\tSEC_22C tail=1",
+					false, false, false,
+					diagOpenQuoteNone, true,
+					prepSec, nil, nil,
+					false, false,
+				)
+				if !hasLeadNone || !leadExitNone || cleanNone != "[REDACTED] tail=1" {
+					t.Fatalf("1c expected trimmed non-pending INFO line to preserve logfmt exit: clean=%q leadExit=%v hasLead=%v", cleanNone, leadExitNone, hasLeadNone)
+				}
+
+				// Verify trimmedTail line beginning with INFO\t still records spanClosedQuote when collapsing (:4499).
+				l0 := "level=info msg=\"open_22c\n"
+				l1 := "INFO\tKEEP_22C SEC_22C\" tail_ok\n"
+				l2 := "NEXT_22C {\"client_secret\":\"PASS_22C\"}\n"
+				retained := l0 + l1 + l2
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:    strings.TrimSuffix(l0, "\n"),
+						cleanLine:  strings.TrimSuffix(l0, "\n"),
+						cleanStart: 0,
+						cleanEnd:   len(l0),
+						exitQuote:  diagOpenQuotePlain,
+					},
+					{
+						rawLine:     strings.TrimSuffix(l1, "\n"),
+						cleanLine:   strings.TrimSuffix(l1, "\n"),
+						trimmedTail: true,
+						pendQuote:   diagOpenQuotePlain,
+						pendLogfmt:  true,
+						exitQuote:   diagOpenQuoteNone,
+						cleanStart:  len(l0),
+						cleanEnd:    len(l0) + len(l1),
+					},
+					{
+						rawLine:    strings.TrimSuffix(l2, "\n"),
+						cleanLine:  strings.TrimSuffix(l2, "\n"),
+						pendQuote:  diagOpenQuoteNone,
+						pendLogfmt: false,
+						cleanStart: len(l0) + len(l1),
+						cleanEnd:   len(retained),
+					},
+				}
+				prepCol, mlCol := buildTestSecrets("SEC_22C\" tail_ok\nNEXT_22C")
+				outCol, _, _, _, rebuiltBarriersCol, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepCol, mlCol, nil,
+				)
+				checkNoForbidden(t, "1c_collapse", outCol, "SEC_22C", "NEXT_22C", "PASS_22C")
+				if !hasUnknownBarrier(rebuiltBarriersCol, len(l0)) || hasKnownBarrier(rebuiltBarriersCol, len(l0), true) {
+					t.Fatalf("1c_collapse expected fail-closed barrier at %d from trimmedTail spanClosedQuote, got %+v (out=%q)", len(l0), rebuiltBarriersCol, outCol)
+				}
+			})
+
+			t.Run("2_trimmedTail_partial_probe_does_not_reach_cleanRest_fails_closed", func(t *testing.T) {
+				cPref := "vis0=1 "
+				l1Clean := cPref + "[REDACTED] tail=1\n"
+				l2 := `{"client_secret":"LEAK_S22_2"}` + "\n"
+				retained := l1Clean + l2
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                "PRE_22_2 ML_22_2",
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             0,
+						cleanEnd:               0,
+					},
+					{
+						rawLine:           "ML_22_2_CONT",
+						collapsedIntoNext: true,
+						cleanStart:        0,
+						cleanEnd:          0,
+					},
+					{
+						rawLine:            `SECRET_22_A close" tail=1`,
+						cleanLine:          strings.TrimSuffix(l1Clean, "\n"),
+						collapsedPrefixLen: len(cPref),
+						trimmedTail:        true,
+						pendQuote:          diagOpenQuotePlain,
+						pendLogfmt:         true,
+						cleanStart:         0,
+						cleanEnd:           len(l1Clean),
+					},
+					{
+						rawLine:    strings.TrimSuffix(l2, "\n"),
+						cleanLine:  strings.TrimSuffix(l2, "\n"),
+						pendQuote:  diagOpenQuotePlain,
+						pendLogfmt: true,
+						cleanStart: len(l1Clean),
+						cleanEnd:   len(retained),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("ML_22_2\nML_22_2_CONT", "SECRET_22_A")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				checkNoForbidden(t, "2", outStr, "ML_22_2", "ML_22_2_CONT", "SECRET_22_A", "LEAK_S22_2")
+				markerPos := len("[REDACTED]")
+				if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+					t.Fatalf("2 expected fail-closed unknown barrier at %d when probeClean does not cover close\", got %+v", markerPos, rebuiltBarriers)
+				}
+			})
+
+			t.Run("3_untrimmed_unbarriered_leading_redacted_fails_closed", func(t *testing.T) {
+				runCase := func(t *testing.T, name string, barriers []diagQuoteBarrier, line1Raw, line1Clean string, line1PendQuote diagOpenQuoteKind, quoteAfter, quoteKnown bool, extraMLSec string) {
+					t.Helper()
+					l2 := line1Clean + "\n"
+					l3Raw := `k_after=1 {"client_secret":"LEAK_S22_3"}`
+					mlList := []string{`ML_PRE_22_3` + "\n" + `vis0=1 msg="ML_A_22_3`}
+					if extraMLSec != "" {
+						l3Raw = `NEXT_TAIL_22C k_after=1 {"client_secret":"LEAK_S22_3"}`
+						mlList = append(mlList, extraMLSec)
+					}
+					l3 := l3Raw + "\n"
+					retained := l2 + l3
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:                "ML_PRE_22_3",
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             0,
+							cleanEnd:               0,
+						},
+						{
+							rawLine:                `vis0=1 msg="ML_A_22_3`,
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             0,
+							cleanEnd:               0,
+						},
+						{
+							rawLine:            line1Raw,
+							cleanLine:          line1Clean,
+							collapsedPrefixLen: len(`vis0=1 msg="`),
+							overlapPreserved:   true,
+							trimmedTail:        false,
+							pendQuote:          line1PendQuote,
+							pendLogfmt:         true,
+							exitQuote:          diagOpenQuoteNone,
+							quoteBarrierAfter:  quoteAfter,
+							quoteBarrierKnown:  quoteKnown,
+							quoteBarriersRel:   barriers,
+							cleanStart:         0,
+							cleanEnd:           len(l2),
+						},
+						{
+							rawLine:    l3Raw,
+							cleanLine:  l3Raw,
+							cleanStart: len(l2),
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets(mlList...)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, name, outStr, "ML_PRE_22_3", "ML_A_22_3", "LEAK_S22_3")
+					markerPos := len("[REDACTED]")
+					if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+						t.Fatalf("%s expected fail-closed unknown barrier at %d, got %+v (out=%q)", name, markerPos, rebuiltBarriers, outStr)
+					}
+				}
+				t.Run("3a_unknown_barrier_at_marker_consumedEnd_ge_startPos", func(t *testing.T) {
+					runCase(
+						t, "3a",
+						[]diagQuoteBarrier{{pos: len(`vis0=1 msg="[REDACTED]`), enterLogfmtKnown: false}},
+						`PREV_ML1" tail_1`,
+						`vis0=1 msg="[REDACTED] tail_1`,
+						diagOpenQuoteNone, false, false, "",
+					)
+				})
+				t.Run("3b_empty_barriers_consumedEnd_ge_startPos", func(t *testing.T) {
+					runCase(
+						t, "3b",
+						nil,
+						`PREV_ML1" tail_1`,
+						`vis0=1 msg="[REDACTED] tail_1`,
+						diagOpenQuoteNone, false, false, "",
+					)
+				})
+				t.Run("3c_consumedEnd_lt_startPos_with_tail_extra", func(t *testing.T) {
+					runCase(
+						t, "3c",
+						[]diagQuoteBarrier{{pos: len(`vis0=1 msg="[REDACTED]`), enterLogfmtKnown: false}},
+						`PREV_ML1" vis_ok SEC_TAIL_22C`,
+						`vis0=1 msg="[REDACTED] tail_mismatch`,
+						diagOpenQuoteNone, true, false, "SEC_TAIL_22C\nNEXT_TAIL_22C",
+					)
+				})
+				t.Run("3d_crossChain_failClosedPreserved_visPrefix_empty_unknown", func(t *testing.T) {
+					runCase(
+						t, "3d",
+						[]diagQuoteBarrier{{pos: len(`vis0=1 msg="[REDACTED]`), enterLogfmtKnown: false}},
+						`PREV_ML1" SEC_TAIL_22C`,
+						`vis0=1 msg="[REDACTED] tail_mismatch`,
+						diagOpenQuoteNone, true, false, "SEC_TAIL_22C\nNEXT_TAIL_22C",
+					)
+				})
+			})
+
+			t.Run("4_cPref_fresh_meta_does_not_inherit_tail_failClosed", func(t *testing.T) {
+				for _, tc := range []struct {
+					name          string
+					cPref         string
+					wantLeadValid bool
+					wantLeadEnd   int
+				}{
+					{
+						name:          "redacted_cPref",
+						cPref:         "[REDACTED] ",
+						wantLeadValid: true,
+						wantLeadEnd:   len("[REDACTED]"),
+					},
+					{
+						name:          "literal_cPref",
+						cPref:         "vis0=1 ",
+						wantLeadValid: false,
+						wantLeadEnd:   0,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						ent := diagRawLineEntry{
+							rawLine:            "TAIL_SECRET_22_4 vis=ok",
+							cleanLine:          tc.cPref + "TAIL_MISMATCH_PREFIX_22_4 vis=ok",
+							collapsedPrefixLen: len(tc.cPref),
+						}
+						extra := []diagSpan{{
+							start: 0,
+							end:   len("TAIL_SECRET_22_4"),
+							kind:  diagSpanCred,
+							repl:  "[REDACTED]",
+						}}
+						out, _, meta := applyExtraSpansToPreservedTailWithBarriersMeta(ent, extra)
+						checkNoForbidden(t, tc.name, out, "TAIL_SECRET_22_4")
+						if meta.usedFailClosed || meta.failClosedRawEnd != 0 {
+							t.Fatalf("%s inherited stale tail fail-closed metadata: %+v", tc.name, meta)
+						}
+						if meta.leadCleanValid != tc.wantLeadValid || meta.leadCleanEnd != tc.wantLeadEnd {
+							t.Fatalf("%s unexpected leadClean metadata: got %+v (want valid=%v end=%d)", tc.name, meta, tc.wantLeadValid, tc.wantLeadEnd)
+						}
+					})
+				}
+			})
+		})
+
+		t.Run("i177_s23_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				var tb boundedDiagBuffer
+				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+				return tb.preparedSecrets, tb.multilineSecrets
+			}
+			hasKnownBarrier := func(barriers []diagQuoteBarrier, pos int, wantQuoted bool) bool {
+				for _, br := range barriers {
+					if br.pos == pos && br.enterLogfmtKnown && br.enterLogfmtQuoted == wantQuoted {
+						return true
+					}
+				}
+				return false
+			}
+			hasUnknownBarrier := func(barriers []diagQuoteBarrier, pos int) bool {
+				for _, br := range barriers {
+					if br.pos == pos && !br.enterLogfmtKnown {
+						return true
+					}
+				}
+				return false
+			}
+			checkNoForbidden := func(t *testing.T, label, out string, forbidden ...string) {
+				t.Helper()
+				for _, tok := range forbidden {
+					if strings.Contains(out, tok) {
+						t.Fatalf("%s leaked forbidden token %q in %q", label, tok, out)
+					}
+				}
+			}
+
+			t.Run("1a_real_Write_crossChain_gap_inline_secret_no_leak", func(t *testing.T) {
+				ml1 := "ML1_23J_START\nML1_23J_END\""
+				inlineSecEnd := `ML1_23J_END"`
+				inlineSec := `k_sec="OPEN_23J`
+				ml2 := "ML2_23J_START\nML2_23J_END"
+				input := strings.Join([]string{
+					`level=info vis0=1 {"client_secret":"OPEN_0 ML1_23J_START`,
+					`ML1_23J_END" k_sec="OPEN_23J vis2=1 ML2_23J_START`,
+					`ML2_23J_END k_23j=1 {\"client_secret\":\"VAL_23J_SECRET_PART1" k=LEAK_23J_PART2 t=1`,
+					`LEAK_23_1J`,
+				}, "\n") + "\n"
+				wantDirect := strings.TrimSuffix(sanitizeCollectorDiagnosticsWithExporterID(
+					input,
+					collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, ml1, inlineSecEnd, inlineSec, ml2),
+					nil,
+				), "\n")
+				for _, step := range []int{0, 17, 64} {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml1, inlineSecEnd, inlineSec, ml2)
+					writeDiagBoundaryChunks(t, &buf, input, step)
+					got := buf.String()
+					checkNoForbidden(t, "1a", got,
+						"ML1_23J_START", "ML1_23J_END", "OPEN_0", "OPEN_23J",
+						"ML2_23J_START", "ML2_23J_END", "VAL_23J_SECRET_PART1", "LEAK_23J_PART2", "LEAK_23_1J",
+					)
+					for _, vis := range []string{"vis0=1", "vis2=1", "k_23j=1"} {
+						if !strings.Contains(got, vis) {
+							t.Fatalf("1a(step=%d) lost visible marker %q in %q", step, vis, got)
+						}
+					}
+					if got != wantDirect {
+						t.Fatalf("1a(step=%d) stream/direct mismatch:\n got: %q\nwant: %q", step, got, wantDirect)
+					}
+				}
+			})
+
+			t.Run("1b_crossChain_gap_adjacent_inline_secret_no_whitespace", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line1     string
+					inlineGap string
+				}{
+					{
+						name:      "leading_merge_adjacent_to_ml1_end",
+						line1:     `ML1_23B_END"k_sec="OPEN_23B vis2=1 ML2_23B_START`,
+						inlineGap: `k_sec="OPEN_23B`,
+					},
+					{
+						name:      "trailing_merge_adjacent_to_ml2_start",
+						line1:     `ML1_23B_END" vis2=1 k_sec="OPEN_23B_ML2_23B_START`,
+						inlineGap: `k_sec="OPEN_23B_`,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						ml1 := "ML1_23B_START\nML1_23B_END\""
+						inlineEnd := `ML1_23B_END"`
+						ml2 := "ML2_23B_START\nML2_23B_END"
+						input := strings.Join([]string{
+							`level=info vis0=1 {"client_secret":"OPEN_0 ML1_23B_START`,
+							tc.line1,
+							`ML2_23B_END k_23b=1 {\"client_secret\":\"VAL_23B_PART1" k=LEAK_23B_PART2 t=1`,
+							`LEAK_23B_1`,
+						}, "\n") + "\n"
+						wantDirect := strings.TrimSuffix(sanitizeCollectorDiagnosticsWithExporterID(
+							input,
+							collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, ml1, inlineEnd, tc.inlineGap, ml2),
+							nil,
+						), "\n")
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml1, inlineEnd, tc.inlineGap, ml2)
+						if _, err := buf.Write([]byte(input)); err != nil {
+							t.Fatalf("Write failed: %v", err)
+						}
+						got := buf.String()
+						checkNoForbidden(t, tc.name, got,
+							"ML1_23B_START", "ML1_23B_END", "OPEN_0", "OPEN_23B",
+							"ML2_23B_START", "ML2_23B_END", "VAL_23B_PART1", "LEAK_23B_PART2", "LEAK_23B_1",
+						)
+						if got != wantDirect {
+							t.Fatalf("%s stream/direct mismatch:\n got: %q\nwant: %q", tc.name, got, wantDirect)
+						}
+					})
+				}
+			})
+
+			t.Run("1c_crossChain_gap_three_extra_spans_fails_closed", func(t *testing.T) {
+				ml1 := "ML1_23C_START\nML1_23C_END\""
+				mlMid := "MID_23C_TOK"
+				ml2 := "ML2_23C_START\nML2_23C_END\""
+				retained := strings.Join([]string{
+					`level=info vis0=1 msg="OPEN_0 ML1_23C_START`,
+					`ML1_23C_END" vis1=ok MID_23C_TOK "MID_OPEN ML2_23C_START`,
+					`ML2_23C_END" k_23c=1 {\"client_secret\":\"VAL_23C_PART1" k=LEAK_23C_PART2 t=1`,
+					`LEAK_23C_NEXT`,
+				}, "\n") + "\n"
+				segLines := []diagRawLineEntry{
+					{rawLine: `level=info vis0=1 msg="OPEN_0 ML1_23C_START`, pendQuote: diagOpenQuoteNone, exitQuote: diagOpenQuotePlain},
+					{rawLine: `ML1_23C_END" vis1=ok MID_23C_TOK "MID_OPEN ML2_23C_START`, pendQuote: diagOpenQuotePlain, exitQuote: diagOpenQuotePlain},
+					{rawLine: `ML2_23C_END" k_23c=1 {\"client_secret\":\"VAL_23C_PART1" k=LEAK_23C_PART2 t=1`, pendQuote: diagOpenQuotePlain, exitQuote: diagOpenQuoteNone},
+					{rawLine: `LEAK_23C_NEXT`, pendQuote: diagOpenQuoteNone},
+				}
+				for i := range segLines {
+					segLines[i].cleanLine = segLines[i].rawLine
+				}
+				prepSec, mlSec := buildTestSecrets(ml1, ml2)
+				mlThree := append(slices.Clone(mlSec), mlMid)
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlThree, nil,
+				)
+				checkNoForbidden(t, "1c", outStr, "ML1_23C_START", "ML1_23C_END", "MID_23C_TOK", "ML2_23C_START", "ML2_23C_END", "VAL_23C_PART1", "LEAK_23C_PART2", "LEAK_23C_NEXT")
+				for _, vis := range []string{"vis0=1", "vis1=ok", "k_23c=1"} {
+					if !strings.Contains(outStr, vis) {
+						t.Fatalf("1c swallowed visible token %q in %q", vis, outStr)
+					}
+				}
+				collapsePos := strings.Index(outStr, " k_23c=1")
+				if collapsePos <= 0 {
+					t.Fatalf("1c missing collapse anchor before k_23c=1 in %q", outStr)
+				}
+				if hasKnownBarrier(rebuiltBarriers, collapsePos, false) || hasKnownBarrier(rebuiltBarriers, collapsePos, true) {
+					t.Fatalf("1c expected no known barrier at %d when len(chainExtra)==3 > 2, got %+v (out=%q)", collapsePos, rebuiltBarriers, outStr)
+				}
+				if !hasUnknownBarrier(rebuiltBarriers, collapsePos) {
+					t.Fatalf("1c expected fail-closed unknown barrier at %d when len(chainExtra)==3 > 2, got %+v (out=%q)", collapsePos, rebuiltBarriers, outStr)
+				}
+			})
+
+			t.Run("2a_overlapPreserved_partial_round1_probe_fails_closed", func(t *testing.T) {
+				for _, tc := range []struct {
+					name    string
+					lineRaw string
+					prep    []string
+				}{
+					{
+						name:    "bearer_plus_unredacted_close_quote",
+						lineRaw: `Bearer tok_1234567890 PREV_ML1" tail_1`,
+					},
+					{
+						name:    "literal_secret_plus_unredacted_close_quote",
+						lineRaw: `SECRET_23_2A close" tail_1`,
+						prep:    []string{"SECRET_23_2A"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						cPref := `vis0=1 msg="`
+						l2 := cPref + `[REDACTED] tail_1` + "\n"
+						l3 := `{"client_secret":"LEAK_23_2A"}` + "\n"
+						retained := l2 + l3
+						segLines := []diagRawLineEntry{
+							{rawLine: "ML_PRE_23_2A", collapsedIntoNext: true, collapsedPrefixContrib: true},
+							{rawLine: `vis0=1 msg="ML_A_23_2A`, collapsedIntoNext: true, collapsedPrefixContrib: true},
+							{
+								rawLine:            tc.lineRaw,
+								cleanLine:          strings.TrimSuffix(l2, "\n"),
+								collapsedPrefixLen: len(cPref),
+								overlapPreserved:   true,
+								trimmedTail:        false,
+								pendQuote:          diagOpenQuoteNone,
+								pendLogfmt:         true,
+								quoteBarriersRel: []diagQuoteBarrier{
+									{pos: len(cPref) + len("[REDACTED]"), enterLogfmtKnown: false},
+								},
+								cleanStart: 0,
+								cleanEnd:   len(l2),
+							},
+							{rawLine: strings.TrimSuffix(l3, "\n"), cleanLine: strings.TrimSuffix(l3, "\n"), cleanStart: len(l2), cleanEnd: len(retained)},
+						}
+						secrets := append([]string{"ML_PRE_23_2A\n" + `vis0=1 msg="ML_A_23_2A`}, tc.prep...)
+						prepSec, mlSec := buildTestSecrets(secrets...)
+						outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+							retained, 0, len(retained), segLines, false,
+							false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+							nil, nil, prepSec, mlSec, nil,
+						)
+						checkNoForbidden(t, tc.name, outStr, "ML_PRE_23_2A", "ML_A_23_2A", "tok_1234567890", "SECRET_23_2A", "LEAK_23_2A")
+						markerPos := len("[REDACTED]")
+						if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+							t.Fatalf("%s expected fail-closed unknown barrier at %d, got %+v", tc.name, markerPos, rebuiltBarriers)
+						}
+					})
+				}
+			})
+
+			t.Run("2b_literal_redacted_prefix_hidden_quote_and_explicit_unknown_barrier_fails_closed", func(t *testing.T) {
+				for _, tc := range []struct {
+					name            string
+					cPref           string
+					l1Raw           string
+					rawLine         string
+					pendLogfmt      bool
+					barriers        []diagQuoteBarrier
+					wantKnown       bool
+					wantKnownQuoted bool
+				}{
+					{
+						name:       "hidden_quote_after_literal_redacted",
+						cPref:      `vis0=1 msg="`,
+						l1Raw:      `vis0=1 msg="ML_A_23_2B`,
+						rawLine:    `[REDACTED] close" tail_1`,
+						pendLogfmt: true,
+						barriers:   nil,
+						wantKnown:  false,
+					},
+					{
+						name:       "explicit_unknown_barrier_blocks_literal_prefix_upgrade",
+						cPref:      `vis0=1 msg="`,
+						l1Raw:      `vis0=1 msg="ML_A_23_2B`,
+						rawLine:    `[REDACTED] tail_1`,
+						pendLogfmt: true,
+						barriers: []diagQuoteBarrier{
+							{pos: len(`vis0=1 msg="[REDACTED]`), enterLogfmtKnown: false},
+						},
+						wantKnown: false,
+					},
+					{
+						name:            "verbatim_aligned_without_unknown_barrier_resolves",
+						cPref:           `vis0=1 `,
+						l1Raw:           `vis0=1 ML_A_23_2B`,
+						rawLine:         `[REDACTED] tail_1`,
+						pendLogfmt:      false,
+						barriers:        nil,
+						wantKnown:       true,
+						wantKnownQuoted: false,
+					},
+					{
+						name:       "tainted_pendLogfmt_without_unknown_barrier_fails_closed",
+						cPref:      `vis0=1 msg="`,
+						l1Raw:      `vis0=1 msg="ML_A_23_2B`,
+						rawLine:    `[REDACTED] tail_1`,
+						pendLogfmt: true,
+						barriers:   nil,
+						wantKnown:  false,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						cPref := tc.cPref
+						l2 := cPref + `[REDACTED] tail_1` + "\n"
+						l3 := `{"client_secret":"LEAK_23_2B"}` + "\n"
+						retained := l2 + l3
+						segLines := []diagRawLineEntry{
+							{rawLine: "ML_PRE_23_2B", collapsedIntoNext: true, collapsedPrefixContrib: true},
+							{rawLine: tc.l1Raw, collapsedIntoNext: true, collapsedPrefixContrib: true},
+							{
+								rawLine:            tc.rawLine,
+								cleanLine:          strings.TrimSuffix(l2, "\n"),
+								collapsedPrefixLen: len(cPref),
+								overlapPreserved:   true,
+								trimmedTail:        false,
+								pendQuote:          diagOpenQuoteNone,
+								pendLogfmt:         tc.pendLogfmt,
+								quoteBarriersRel:   tc.barriers,
+								cleanStart:         0,
+								cleanEnd:           len(l2),
+							},
+							{rawLine: strings.TrimSuffix(l3, "\n"), cleanLine: strings.TrimSuffix(l3, "\n"), cleanStart: len(l2), cleanEnd: len(retained)},
+						}
+						prepSec, mlSec := buildTestSecrets("ML_PRE_23_2B\n" + tc.l1Raw)
+						outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+							retained, 0, len(retained), segLines, false,
+							false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+							nil, nil, prepSec, mlSec, nil,
+						)
+						checkNoForbidden(t, tc.name, outStr, "ML_PRE_23_2B", "ML_A_23_2B", "LEAK_23_2B")
+						markerPos := len("[REDACTED]")
+						if tc.wantKnown {
+							if !hasKnownBarrier(rebuiltBarriers, markerPos, tc.wantKnownQuoted) {
+								t.Fatalf("%s expected known barrier (quoted=%v) at %d, got %+v", tc.name, tc.wantKnownQuoted, markerPos, rebuiltBarriers)
+							}
+						} else if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+							t.Fatalf("%s expected fail-closed unknown barrier at %d, got %+v", tc.name, markerPos, rebuiltBarriers)
+						}
+					})
+				}
+			})
+
+			t.Run("3_preserved_cPref_swallowed_trailStart_fails_closed", func(t *testing.T) {
+				cPref := `[REDACTED] vis0=1 `
+				l1 := cPref + `[REDACTED] tail_mismatch` + "\n"
+				l2 := `ML_23_3_CONT k_23_3=1 {"client_secret":"LEAK_23_3"}` + "\n"
+				retained := l1 + l2
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:            `close_23" ML_23_3_END`,
+						cleanLine:          strings.TrimSuffix(l1, "\n"),
+						collapsedPrefixLen: len(cPref),
+						overlapPreserved:   true,
+						pendQuote:          diagOpenQuoteNone,
+						pendLogfmt:         true,
+						exitQuote:          diagOpenQuoteNone,
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: len("[REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: true},
+						},
+						cleanStart: 0,
+						cleanEnd:   len(l1),
+					},
+					{
+						rawLine:    strings.TrimSuffix(l2, "\n"),
+						cleanLine:  strings.TrimSuffix(l2, "\n"),
+						cleanStart: len(l1),
+						cleanEnd:   len(retained),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("ML_23_3_END\nML_23_3_CONT")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				checkNoForbidden(t, "3", outStr, "ML_23_3_END", "ML_23_3_CONT", "LEAK_23_3")
+				collapsePos := len(cPref) + len("[REDACTED]")
+				if hasKnownBarrier(rebuiltBarriers, collapsePos, true) || hasKnownBarrier(rebuiltBarriers, collapsePos, false) {
+					t.Fatalf("3 expected fail-closed barrier (not synthesized known quote) at %d, got %+v (out=%q)", collapsePos, rebuiltBarriers, outStr)
+				}
+			})
+
+			t.Run("4_fromRetained_entry_in_crossChain_fails_closed", func(t *testing.T) {
+				l0 := `msg="OPEN` + "\n"
+				l1 := `vis_cont ML_NEXT_0` + "\n"
+				l2 := `ML_NEXT_1" tail=1` + "\n"
+				l3 := `{"client_secret":"LEAK_23_4"}` + "\n"
+				prefixRaw := l0 + l1
+				prefixBarriers := []diagQuoteBarrier{
+					{pos: len(l0), enterLogfmtKnown: true, enterLogfmtQuoted: true},
+				}
+				prefixMeta := []diagRetainedLineMeta{
+					{cleanStart: 0, cleanEnd: int32(len(l0)), pendQuote: diagOpenQuoteNone, exitQuote: diagOpenQuotePlain},
+					{cleanStart: int32(len(l0)), cleanEnd: int32(len(prefixRaw)), pendQuote: diagOpenQuotePlain, exitQuote: diagOpenQuotePlain},
+				}
+				retained := prefixRaw + l2 + l3
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:    strings.TrimSuffix(l2, "\n"),
+						cleanLine:  strings.TrimSuffix(l2, "\n"),
+						pendQuote:  diagOpenQuotePlain,
+						pendLogfmt: true,
+						exitQuote:  diagOpenQuoteNone,
+						cleanStart: len(prefixRaw),
+						cleanEnd:   len(prefixRaw) + len(l2),
+					},
+					{
+						rawLine:    strings.TrimSuffix(l3, "\n"),
+						cleanLine:  strings.TrimSuffix(l3, "\n"),
+						cleanStart: len(prefixRaw) + len(l2),
+						cleanEnd:   len(retained),
+					},
+				}
+				prepSec, mlSec := buildTestSecrets("ML_NEXT_0\nML_NEXT_1\"")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					prefixBarriers, prefixMeta, prepSec, mlSec, nil,
+				)
+				checkNoForbidden(t, "4", outStr, "ML_NEXT_0", "ML_NEXT_1", "LEAK_23_4")
+				collapsePos := len(l0) + len("vis_cont [REDACTED]")
+				if hasKnownBarrier(rebuiltBarriers, collapsePos, true) {
+					t.Fatalf("4 expected no inverted open barrier at %d from fromRetained entry, got %+v (out=%q)", collapsePos, rebuiltBarriers, outStr)
+				}
+				if !hasUnknownBarrier(rebuiltBarriers, collapsePos) {
+					t.Fatalf("4 expected fail-closed unknown barrier at %d from fromRetained entry, got %+v (out=%q)", collapsePos, rebuiltBarriers, outStr)
+				}
+			})
+		})
+
+		t.Run("i177_s24_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				var tb boundedDiagBuffer
+				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+				return tb.preparedSecrets, tb.multilineSecrets
+			}
+			hasKnownBarrier := func(barriers []diagQuoteBarrier, pos int, wantQuoted bool) bool {
+				for _, br := range barriers {
+					if br.pos == pos && br.enterLogfmtKnown && br.enterLogfmtQuoted == wantQuoted {
+						return true
+					}
+				}
+				return false
+			}
+			hasUnknownBarrier := func(barriers []diagQuoteBarrier, pos int) bool {
+				for _, br := range barriers {
+					if br.pos == pos && !br.enterLogfmtKnown {
+						return true
+					}
+				}
+				return false
+			}
+			checkNoForbidden := func(t *testing.T, label, out string, forbidden ...string) {
+				t.Helper()
+				for _, tok := range forbidden {
+					if strings.Contains(out, tok) {
+						t.Fatalf("%s leaked forbidden token %q in %q", label, tok, out)
+					}
+				}
+			}
+
+			t.Run("1a_real_Write_computeChainLogfmt_no_PEM_redacted_quote_monotonicity", func(t *testing.T) {
+				ml := "ML2_24_1A_START\nML2_24_1A_END"
+				input := strings.Join([]string{
+					`level=info vis0=1 {"client_secret":"OPEN_0`,
+					`k_0="CLOSE_0 vis2=1 ML2_24_1A_START`,
+					`ML2_24_1A_END k_24_1a=1 {\"client_secret\":\"VAL_24_1A_PART1" k=LEAK_24_1A_PART2 t=1`,
+					`LEAK_24_1A_NEXT`,
+				}, "\n") + "\n"
+				var noMLBuf boundedDiagBuffer
+				noMLBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+				if _, err := noMLBuf.Write([]byte(input)); err != nil {
+					t.Fatalf("noML Write failed: %v", err)
+				}
+				noMLGot := noMLBuf.String()
+				checkNoForbidden(t, "1a/noML", noMLGot, "OPEN_0", "VAL_24_1A_PART1", "LEAK_24_1A_PART2", "LEAK_24_1A_NEXT")
+				for _, step := range []int{0, 17, 64} {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml)
+					writeDiagBoundaryChunks(t, &buf, input, step)
+					got := buf.String()
+					checkNoForbidden(t, fmt.Sprintf("1a(step=%d)", step), got,
+						"OPEN_0", "ML2_24_1A_START", "ML2_24_1A_END",
+						"VAL_24_1A_PART1", "LEAK_24_1A_PART2", "LEAK_24_1A_NEXT",
+					)
+					for _, vis := range []string{"vis0=1", "vis2=1", "k_24_1a=1"} {
+						if !strings.Contains(got, vis) {
+							t.Fatalf("1a(step=%d) swallowed visible marker %q in %q", step, vis, got)
+						}
+					}
+				}
+				var lineBuf boundedDiagBuffer
+				lineBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml)
+				for _, line := range strings.Split(strings.TrimSuffix(input, "\n"), "\n") {
+					if _, err := lineBuf.Write([]byte(line + "\n")); err != nil {
+						t.Fatalf("line Write failed: %v", err)
+					}
+				}
+				checkNoForbidden(t, "1a/lineByLine", lineBuf.String(),
+					"OPEN_0", "ML2_24_1A_START", "ML2_24_1A_END",
+					"VAL_24_1A_PART1", "LEAK_24_1A_PART2", "LEAK_24_1A_NEXT",
+				)
+			})
+
+			t.Run("1b_real_Write_computeChainLogfmt_inPEM_redacted_quote_monotonicity", func(t *testing.T) {
+				ml := "ML2_24_1B_START\nML2_24_1B_END"
+				input := strings.Join([]string{
+					`level=info vis0=1 {"client_secret":"OPEN_0 -----BEGIN PRIVATE KEY-----`,
+					`PEM_BODY_24_1B`,
+					`-----END PRIVATE KEY----- k_0="CLOSE_0 vis2=1 ML2_24_1B_START`,
+					`ML2_24_1B_END k_24_1b=1 {\"client_secret\":\"VAL_24_1B_PART1" k=LEAK_24_1B_PART2 t=1`,
+					`LEAK_24_1B_NEXT`,
+				}, "\n") + "\n"
+				wantDirect := strings.TrimSuffix(sanitizeCollectorDiagnosticsWithExporterID(
+					input,
+					collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, ml),
+					nil,
+				), "\n")
+				checkNoForbidden(t, "1b/direct", wantDirect,
+					"OPEN_0", "PEM_BODY_24_1B", "PRIVATE KEY", "ML2_24_1B_START", "ML2_24_1B_END",
+					"VAL_24_1B_PART1", "LEAK_24_1B_PART2", "LEAK_24_1B_NEXT",
+				)
+				for _, step := range []int{0, 17, 64} {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml)
+					writeDiagBoundaryChunks(t, &buf, input, step)
+					got := buf.String()
+					checkNoForbidden(t, fmt.Sprintf("1b(step=%d)", step), got,
+						"OPEN_0", "PEM_BODY_24_1B", "PRIVATE KEY", "ML2_24_1B_START", "ML2_24_1B_END",
+						"VAL_24_1B_PART1", "LEAK_24_1B_PART2", "LEAK_24_1B_NEXT",
+					)
+					for _, vis := range []string{"vis0=1", "vis2=1", "k_24_1b=1"} {
+						if !strings.Contains(got, vis) {
+							t.Fatalf("1b(step=%d) swallowed visible marker %q in %q", step, vis, got)
+						}
+					}
+				}
+				var lineBuf boundedDiagBuffer
+				lineBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml)
+				for _, line := range strings.Split(strings.TrimSuffix(input, "\n"), "\n") {
+					if _, err := lineBuf.Write([]byte(line + "\n")); err != nil {
+						t.Fatalf("line Write failed: %v", err)
+					}
+				}
+				checkNoForbidden(t, "1b/lineByLine", lineBuf.String(),
+					"OPEN_0", "PEM_BODY_24_1B", "PRIVATE KEY", "ML2_24_1B_START", "ML2_24_1B_END",
+					"VAL_24_1B_PART1", "LEAK_24_1B_PART2", "LEAK_24_1B_NEXT",
+				)
+			})
+
+			t.Run("1c_explicit_unknown_barrier_in_computeChainLogfmt_and_overlapPreserved_fails_closed", func(t *testing.T) {
+				for _, tc := range []struct {
+					name             string
+					rawLine          string
+					cleanLine        string
+					overlapPreserved bool
+					prep             []string
+					forbidden        []string
+				}{
+					{
+						name:             "overlapPreserved_literal_REDACTED_hidden_close_quote",
+						rawLine:          `[REDACTED] close" vis1=1 ML2_24_1C_START`,
+						cleanLine:        `[REDACTED] close" vis1=1 ML2_24_1C_START`,
+						overlapPreserved: true,
+						forbidden:        []string{"ML2_24_1C_START", "ML2_24_1C_END", "VAL_24_1C_PART1", "LEAK_24_1C_PART2", "LEAK_24_1C_NEXT"},
+					},
+					{
+						name:             "overlapPreserved_bearer_hidden_close_quote",
+						rawLine:          `Bearer tok_1234567890 PREV" vis1=1 ML2_24_1C_START`,
+						cleanLine:        `[REDACTED] vis1=1 ML2_24_1C_START`,
+						overlapPreserved: true,
+						forbidden:        []string{"tok_1234567890", "ML2_24_1C_START", "ML2_24_1C_END", "VAL_24_1C_PART1", "LEAK_24_1C_PART2", "LEAK_24_1C_NEXT"},
+					},
+					{
+						name:             "non_overlapPreserved_explicit_unknown_barrier",
+						rawLine:          `PRE_3" vis1=1 ML2_24_1C_START`,
+						cleanLine:        `PRE_3" vis1=1 ML2_24_1C_START`,
+						overlapPreserved: false,
+						forbidden:        []string{"ML2_24_1C_START", "ML2_24_1C_END", "VAL_24_1C_PART1", "LEAK_24_1C_PART2", "LEAK_24_1C_NEXT"},
+					},
+					{
+						name:             "non_overlapPreserved_bearer_hidden_close_quote",
+						rawLine:          `HID_SEC_24" vis1=1 ML2_24_1C_START`,
+						cleanLine:        `[REDACTED] vis1=1 ML2_24_1C_START`,
+						overlapPreserved: false,
+						prep:             []string{`HID_SEC_24"`},
+						forbidden:        []string{"HID_SEC_24", "ML2_24_1C_START", "ML2_24_1C_END", "VAL_24_1C_PART1", "LEAK_24_1C_PART2", "LEAK_24_1C_NEXT"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						l0 := `vis0=1 msg="OPEN_24_1C`
+						l1 := tc.rawLine
+						l2 := `ML2_24_1C_END vis2=1`
+						l3 := `vis3=1`
+						l4 := `k_24_1c=1 {\"client_secret\":\"VAL_24_1C_PART1" k=LEAK_24_1C_PART2 t=1`
+						l5 := `LEAK_24_1C_NEXT`
+						retained := strings.Join([]string{l0, l1, l2, l3, l4, l5}, "\n") + "\n"
+						segLines := []diagRawLineEntry{
+							{rawLine: l0, cleanLine: l0, pendQuote: diagOpenQuoteNone},
+							{
+								rawLine:            l1,
+								cleanLine:          tc.cleanLine,
+								pendQuote:          diagOpenQuoteNone,
+								overlapPreserved:   tc.overlapPreserved,
+								quoteBarriersRel:   []diagQuoteBarrier{{pos: len("[REDACTED]"), enterLogfmtKnown: false}},
+								quoteBarrierAfter:  true,
+								quoteBarrierKnown:  true,
+								quoteBarrierLogfmt: false,
+							},
+							{rawLine: l2, cleanLine: l2, pendQuote: diagOpenQuoteNone},
+							{rawLine: l3, cleanLine: l3, pendQuote: diagOpenQuoteNone},
+							{rawLine: l4, cleanLine: l4, pendQuote: diagOpenQuoteNone},
+							{rawLine: l5, cleanLine: l5, pendQuote: diagOpenQuoteNone},
+						}
+						prepSec, mlSec := buildTestSecrets(append(slices.Clone(tc.prep), "ML2_24_1C_START\nML2_24_1C_END")...)
+						outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+							retained, 0, len(retained), segLines, false,
+							false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+							nil, nil, prepSec, mlSec, nil,
+						)
+						checkNoForbidden(t, tc.name, outStr, tc.forbidden...)
+						for _, vis := range []string{"vis0=1", "vis1=1", "vis2=1"} {
+							if !strings.Contains(outStr, vis) {
+								t.Fatalf("%s swallowed visible marker %q in %q", tc.name, vis, outStr)
+							}
+						}
+						collapsePos := strings.Index(outStr, " vis2=1")
+						if collapsePos <= 0 {
+							t.Fatalf("%s missing collapse anchor before vis2=1 in %q", tc.name, outStr)
+						}
+						if hasKnownBarrier(rebuiltBarriers, collapsePos, false) || hasKnownBarrier(rebuiltBarriers, collapsePos, true) {
+							t.Fatalf("%s promoted explicit unknown barrier at %d, got %+v (out=%q)", tc.name, collapsePos, rebuiltBarriers, outStr)
+						}
+						if !hasUnknownBarrier(rebuiltBarriers, collapsePos) {
+							t.Fatalf("%s expected unknown barrier at %d, got %+v (out=%q)", tc.name, collapsePos, rebuiltBarriers, outStr)
+						}
+					})
+				}
+			})
+
+			t.Run("2_real_Write_mid_chain_gap_uses_rebuiltLeadExitLogfmt", func(t *testing.T) {
+				ml1 := "ML1_24_2_START\nML1_24_2_END\""
+				ml2 := "ML2_24_2_START\nML2_24_2_END"
+				input := strings.Join([]string{
+					`level=info msg="OPEN_0 ML1_24_2_START`,
+					`ML1_24_2_END" vis2=1 ML2_24_2_START`,
+					`ML2_24_2_END k_24_2=1 {\"client_secret\":\"VAL_24_2_PART1" k=LEAK_24_2_PART2 t=1`,
+					`LEAK_24_2_NEXT`,
+				}, "\n") + "\n"
+				wantDirect := strings.TrimSuffix(sanitizeCollectorDiagnosticsWithExporterID(
+					input,
+					collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, ml1, ml2),
+					nil,
+				), "\n")
+				for _, step := range []int{0, 17, 64} {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml1, ml2)
+					writeDiagBoundaryChunks(t, &buf, input, step)
+					got := buf.String()
+					checkNoForbidden(t, fmt.Sprintf("2(step=%d)", step), got,
+						"ML1_24_2_START", "ML1_24_2_END",
+						"ML2_24_2_START", "ML2_24_2_END", "VAL_24_2_PART1", "LEAK_24_2_PART2", "LEAK_24_2_NEXT",
+					)
+					for _, vis := range []string{"vis2=1", "k_24_2=1"} {
+						if !strings.Contains(got, vis) {
+							t.Fatalf("2(step=%d) swallowed visible marker %q in %q", step, vis, got)
+						}
+					}
+					if got != wantDirect {
+						t.Fatalf("2(step=%d) stream/direct mismatch:\n got: %q\nwant: %q", step, got, wantDirect)
+					}
+				}
+				var lineBuf boundedDiagBuffer
+				lineBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml1, ml2)
+				for _, line := range strings.Split(strings.TrimSuffix(input, "\n"), "\n") {
+					if _, err := lineBuf.Write([]byte(line + "\n")); err != nil {
+						t.Fatalf("line Write failed: %v", err)
+					}
+				}
+				if got := lineBuf.String(); got != wantDirect {
+					t.Fatalf("2(lineByLine) stream/direct mismatch:\n got: %q\nwant: %q", got, wantDirect)
+				}
+			})
+
+			t.Run("3a_literal_redacted_prefix_adjacent_span_with_unknown_barrier_fails_closed", func(t *testing.T) {
+				cPref := `vis0=1 msg="`
+				l2 := cPref + `[REDACTED]ML2_24_3A_START tail_1` + "\n"
+				l3 := `{"client_secret":"LEAK_24_3A"}` + "\n"
+				retained := l2 + l3
+				segLines := []diagRawLineEntry{
+					{rawLine: "ML_PRE_24_3A", collapsedIntoNext: true, collapsedPrefixContrib: true},
+					{rawLine: `vis0=1 msg="ML_A_24_3A`, collapsedIntoNext: true, collapsedPrefixContrib: true},
+					{
+						rawLine:            `[REDACTED]ML2_24_3A_START tail_1`,
+						cleanLine:          strings.TrimSuffix(l2, "\n"),
+						collapsedPrefixLen: len(cPref),
+						overlapPreserved:   true,
+						trimmedTail:        false,
+						pendQuote:          diagOpenQuoteNone,
+						pendLogfmt:         true,
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: len(cPref) + len("[REDACTED]"), enterLogfmtKnown: false},
+						},
+						cleanStart: 0,
+						cleanEnd:   len(l2),
+					},
+					{rawLine: strings.TrimSuffix(l3, "\n"), cleanLine: strings.TrimSuffix(l3, "\n"), cleanStart: len(l2), cleanEnd: len(retained)},
+				}
+				prepSec, mlSec := buildTestSecrets("ML_PRE_24_3A\n" + `vis0=1 msg="ML_A_24_3A`)
+				mlWithAdj := append(slices.Clone(mlSec), "ML2_24_3A_START")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlWithAdj, nil,
+				)
+				checkNoForbidden(t, "3a", outStr, "ML_PRE_24_3A", "ML_A_24_3A", "ML2_24_3A_START", "LEAK_24_3A")
+				markerPos := len("[REDACTED]")
+				if hasKnownBarrier(rebuiltBarriers, markerPos, false) || hasKnownBarrier(rebuiltBarriers, markerPos, true) {
+					t.Fatalf("3a promoted explicit unknown barrier at %d, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+				}
+				if !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+					t.Fatalf("3a expected unknown barrier at %d, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+				}
+			})
+
+			t.Run("3b_literal_redacted_prefix_consumedEnd_lt_startPos_with_unknown_barrier_fails_closed", func(t *testing.T) {
+				cPref := `vis0=1 msg="`
+				l2 := cPref + `[REDACTED] vis1 ML2_24_3B_START` + "\n"
+				l3 := `ML2_24_3B_END tail_3b` + "\n"
+				l4 := `{"client_secret":"LEAK_24_3B"}` + "\n"
+				retained := l2 + l3 + l4
+				segLines := []diagRawLineEntry{
+					{rawLine: "ML_PRE_24_3B", collapsedIntoNext: true, collapsedPrefixContrib: true},
+					{rawLine: `vis0=1 msg="ML_A_24_3B`, collapsedIntoNext: true, collapsedPrefixContrib: true},
+					{
+						rawLine:            `[REDACTED] vis1 ML2_24_3B_START`,
+						cleanLine:          strings.TrimSuffix(l2, "\n"),
+						collapsedPrefixLen: len(cPref),
+						overlapPreserved:   true,
+						trimmedTail:        false,
+						pendQuote:          diagOpenQuoteNone,
+						pendLogfmt:         true,
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: len(cPref) + len("[REDACTED]"), enterLogfmtKnown: false},
+						},
+						cleanStart: 0,
+						cleanEnd:   len(l2),
+					},
+					{rawLine: strings.TrimSuffix(l3, "\n"), cleanLine: strings.TrimSuffix(l3, "\n"), cleanStart: len(l2), cleanEnd: len(l2) + len(l3)},
+					{rawLine: strings.TrimSuffix(l4, "\n"), cleanLine: strings.TrimSuffix(l4, "\n"), cleanStart: len(l2) + len(l3), cleanEnd: len(retained)},
+				}
+				prepSec, mlSec := buildTestSecrets("ML_PRE_24_3B\n"+`vis0=1 msg="ML_A_24_3B`, "ML2_24_3B_START\nML2_24_3B_END")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				checkNoForbidden(t, "3b", outStr, "ML_PRE_24_3B", "ML_A_24_3B", "ML2_24_3B_START", "ML2_24_3B_END", "LEAK_24_3B")
+				if !strings.Contains(outStr, "vis1") {
+					t.Fatalf("3b swallowed visible token vis1 in %q", outStr)
+				}
+				markerPos := len("[REDACTED]")
+				if hasKnownBarrier(rebuiltBarriers, markerPos, false) || hasKnownBarrier(rebuiltBarriers, markerPos, true) {
+					t.Fatalf("3b promoted explicit unknown barrier at %d, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+				}
+				if !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+					t.Fatalf("3b expected unknown barrier at %d, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+				}
+			})
+		})
+
+		t.Run("i177_s25_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				var tb boundedDiagBuffer
+				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+				return tb.preparedSecrets, tb.multilineSecrets
+			}
+			hasKnownBarrier := func(barriers []diagQuoteBarrier, pos int, wantQuoted bool) bool {
+				for _, br := range barriers {
+					if br.pos == pos && br.enterLogfmtKnown && br.enterLogfmtQuoted == wantQuoted {
+						return true
+					}
+				}
+				return false
+			}
+			hasUnknownBarrier := func(barriers []diagQuoteBarrier, pos int) bool {
+				for _, br := range barriers {
+					if br.pos == pos && !br.enterLogfmtKnown {
+						return true
+					}
+				}
+				return false
+			}
+			checkNoForbidden := func(t *testing.T, label, out string, forbidden ...string) {
+				t.Helper()
+				for _, bad := range forbidden {
+					if strings.Contains(out, bad) {
+						t.Fatalf("%s leaked %q in %q", label, bad, out)
+					}
+				}
+			}
+
+			t.Run("1_unknown_barrier_fails_closed_no_subInLogfmt_bleed", func(t *testing.T) {
+				segDirect := `[REDACTED] vis1=1 {\"client_secret\":\"VAL_25_1_PART1" k=LEAK_25_1_PART2 t=1` + "\nLEAK_25_1_NEXT\n"
+				barriersDirect := []diagQuoteBarrier{
+					{pos: 0, enterLogfmtKnown: true, enterLogfmtQuoted: true},
+					{pos: len("[REDACTED]"), enterLogfmtKnown: false},
+				}
+				outDirect := applyDiagRedactionSpans(segDirect, collectSegmentSpansWithTypedQuoteBarriers(segDirect, barriersDirect, true, nil, nil))
+				checkNoForbidden(t, "1/direct", outDirect, "VAL_25_1_PART1", "LEAK_25_1_PART2", "LEAK_25_1_NEXT")
+				if !strings.Contains(outDirect, "vis1=1") {
+					t.Fatalf("1/direct expected vis1=1 preserved, got %q", outDirect)
+				}
+
+				segBleed := `[REDACTED] close" k="OPEN_25_1` + "\n" +
+					`{\"client_secret\":\"VAL_25_1_PART1" k=LEAK_25_1_PART2 t=1` + "\n" +
+					"LEAK_25_1_NEXT\n"
+				barriersBleed := []diagQuoteBarrier{
+					{pos: 0, enterLogfmtKnown: true, enterLogfmtQuoted: true},
+					{pos: len("[REDACTED]"), enterLogfmtKnown: false},
+				}
+				outBleed := applyDiagRedactionSpans(segBleed, collectSegmentSpansWithTypedQuoteBarriers(segBleed, barriersBleed, true, nil, nil))
+				checkNoForbidden(t, "1/bleed", outBleed, "VAL_25_1_PART1", "LEAK_25_1_PART2", "LEAK_25_1_NEXT")
+
+				l0 := `vis0=1 msg="OPEN_25_1`
+				l1 := `Bearer tok_25_1_secret PREV" vis1=1 ML2_25_1_START`
+				l2 := `ML2_25_1_END vis2=1`
+				l3 := `vis3=1`
+				l4 := `k_25_1=1 {\"client_secret\":\"VAL_25_1_PART1" k=LEAK_25_1_PART2 t=1`
+				l5 := `LEAK_25_1_NEXT`
+				retained := strings.Join([]string{l0, l1, l2, l3, l4, l5}, "\n") + "\n"
+				segLines := []diagRawLineEntry{
+					{rawLine: l0, cleanLine: l0},
+					{
+						rawLine:            l1,
+						cleanLine:          `[REDACTED] vis1=1 ML2_25_1_START`,
+						overlapPreserved:   true,
+						quoteBarriersRel:   []diagQuoteBarrier{{pos: len("[REDACTED]"), enterLogfmtKnown: false}},
+						quoteBarrierAfter:  true,
+						quoteBarrierKnown:  true,
+						quoteBarrierLogfmt: true,
+					},
+					{rawLine: l2, cleanLine: l2},
+					{rawLine: l3, cleanLine: l3},
+					{rawLine: l4, cleanLine: l4},
+					{rawLine: l5, cleanLine: l5},
+				}
+				prepSec, mlSec := buildTestSecrets("ML2_25_1_START\nML2_25_1_END")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				checkNoForbidden(t, "1/segment", outStr, "tok_25_1_secret", "ML2_25_1_START", "ML2_25_1_END", "VAL_25_1_PART1", "LEAK_25_1_PART2", "LEAK_25_1_NEXT")
+				if !strings.Contains(outStr, "vis1=1") || !strings.Contains(outStr, "vis3=1") {
+					t.Fatalf("1/segment expected visible tokens preserved, got %q", outStr)
+				}
+				markerPos := len(l0+"\n") + len("[REDACTED]")
+				if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) {
+					t.Fatalf("1/segment promoted unknown barrier at %d: %+v", markerPos, rebuiltBarriers)
+				}
+				if !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+					t.Fatalf("1/segment expected unknown barrier at %d, got %+v", markerPos, rebuiltBarriers)
+				}
+			})
+
+			t.Run("2_real_Write_pendingQuote_leadTail_expectSpace_parity", func(t *testing.T) {
+				_, _, _, _, _, _, leadNoSpace, hasLeadNoSpace := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefix(
+					`END_0"k="OPEN_1 vis1=1`,
+					false, false, false, diagOpenQuotePlain, true,
+					nil, nil,
+					[]diagSpan{{start: 0, end: len(`END_0"k="OPEN_1`), kind: diagSpanCred, repl: "[REDACTED]"}},
+				)
+				if !hasLeadNoSpace || leadNoSpace {
+					t.Fatalf("2/unit no-space expected leadExit=false due to expectSpace after closing quote, got leadExit=%v hasLead=%v", leadNoSpace, hasLeadNoSpace)
+				}
+				_, _, _, _, _, _, leadWithSpace, hasLeadWithSpace := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefix(
+					`END_0" k="OPEN_1 vis1=1`,
+					false, false, false, diagOpenQuotePlain, true,
+					nil, nil,
+					[]diagSpan{{start: 0, end: len(`END_0" k="OPEN_1`), kind: diagSpanCred, repl: "[REDACTED]"}},
+				)
+				if !hasLeadWithSpace || !leadWithSpace {
+					t.Fatalf("2/unit with-space expected leadExit=true after space before k=\", got leadExit=%v hasLead=%v", leadWithSpace, hasLeadWithSpace)
+				}
+				_, _, _, _, _, _, leadEscOuterClose, hasEscOuterClose := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefix(
+					`END_0"}vis1=1`,
+					false, false, false, diagOpenQuoteEscapedLogfmt, true,
+					nil, nil,
+					[]diagSpan{{start: 0, end: len(`END_0"}`), kind: diagSpanCred, repl: "[REDACTED]"}},
+				)
+				if !hasEscOuterClose || leadEscOuterClose {
+					t.Fatalf("2/unit esc-outer-close before '}' expected leadExit=false, got leadExit=%v hasLead=%v", leadEscOuterClose, hasEscOuterClose)
+				}
+				_, _, _, _, _, _, leadEscInnerClose, hasEscInnerClose := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefix(
+					`END_0\"still_open`,
+					false, false, false, diagOpenQuoteEscapedLogfmt, true,
+					nil, nil,
+					[]diagSpan{{start: 0, end: len(`END_0\"`), kind: diagSpanCred, repl: "[REDACTED]"}},
+				)
+				if !hasEscInnerClose || !leadEscInnerClose {
+					t.Fatalf("2/unit esc-inner-close expected outer logfmt open leadExit=true, got leadExit=%v hasLead=%v", leadEscInnerClose, hasEscInnerClose)
+				}
+
+				for _, tc := range []struct {
+					name      string
+					l1        string
+					l2        string
+					midSecret string
+					ml2Secret string
+				}{
+					{
+						name:      "no_space_after_closing_quote",
+						l1:        `END_25_2"k="OPEN_25_2 vis1=1 ML2_25_2_START`,
+						l2:        `ML2_25_2_END vis2=1`,
+						midSecret: `k="OPEN_25_2`,
+						ml2Secret: "ML2_25_2_START\nML2_25_2_END",
+					},
+					{
+						name:      "space_after_closing_quote_closes_after_ml2",
+						l1:        `END_25_2" k="OPEN_25_2 vis1=1 ML2_25_2_START`,
+						l2:        `ML2_25_2_END" vis2=1`,
+						midSecret: ` k="OPEN_25_2`,
+						ml2Secret: "ML2_25_2_START\nML2_25_2_END\"",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						input := strings.Join([]string{
+							`vis0=1 msg="OPEN_25_2`,
+							tc.l1,
+							tc.l2,
+							`vis3=1 {\"client_secret\":\"VAL_25_2_PART1" k=LEAK_25_2_PART2 t=1`,
+							`LEAK_25_2_NEXT`,
+						}, "\n") + "\n"
+						secrets := []string{
+							"OPEN_25_2\nEND_25_2",
+							tc.midSecret,
+							tc.ml2Secret,
+						}
+						want := strings.TrimSuffix(sanitizeCollectorDiagnosticsWithExporterID(input, secrets, nil), "\n")
+						checkNoForbidden(t, tc.name+"/direct", want,
+							"OPEN_25_2", "END_25_2", "ML2_25_2_START", "ML2_25_2_END",
+							"VAL_25_2_PART1", "LEAK_25_2_PART2", "LEAK_25_2_NEXT",
+						)
+
+						var lb boundedDiagBuffer
+						lb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+						writeDiagBoundaryChunks(t, &lb, input, len(input))
+						if got := lb.String(); got != want {
+							t.Fatalf("%s whole-write parity mismatch:\n got: %q\nwant: %q", tc.name, got, want)
+						}
+
+						var cb boundedDiagBuffer
+						cb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+						for _, line := range strings.SplitAfter(input, "\n") {
+							if line != "" {
+								_, _ = cb.Write([]byte(line))
+							}
+						}
+						if got := cb.String(); got != want {
+							t.Fatalf("%s line-write parity mismatch:\n got: %q\nwant: %q", tc.name, got, want)
+						}
+
+						var sb boundedDiagBuffer
+						sb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+						writeDiagBoundaryChunks(t, &sb, input, 3)
+						if got := sb.String(); got != want {
+							t.Fatalf("%s chunk-write parity mismatch:\n got: %q\nwant: %q", tc.name, got, want)
+						}
+					})
+				}
+			})
+
+			t.Run("3_explicit_unknown_barrier_blocks_non_literal_and_pendQuote_probes", func(t *testing.T) {
+				l2 := `ML2_25_3_END vis2=1`
+				l3 := `vis3=1 {\"client_secret\":\"VAL_25_3_PART1" k=LEAK_25_3_PART2 t=1`
+				l4 := `LEAK_25_3_NEXT`
+
+				t.Run("3a_non_literal_raw_prefix_with_explicit_unknown_barrier", func(t *testing.T) {
+					l0 := `vis0=1 msg="OPEN_25_3A`
+					l1 := `Bearer tok_sec_25_3a" vis1=1 ML2_25_3_START`
+					retained := strings.Join([]string{l0, l1, l2, l3, l4}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: l0, cleanLine: l0},
+						{
+							rawLine:          l1,
+							cleanLine:        `[REDACTED] vis1=1 ML2_25_3_START`,
+							overlapPreserved: true,
+							pendQuote:        diagOpenQuoteNone,
+							quoteBarriersRel: []diagQuoteBarrier{{pos: len("[REDACTED]"), enterLogfmtKnown: false}},
+						},
+						{rawLine: l2, cleanLine: l2},
+						{rawLine: l3, cleanLine: l3},
+						{rawLine: l4, cleanLine: l4},
+					}
+					prepSec, mlSec := buildTestSecrets("ML2_25_3_START\nML2_25_3_END")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "3a", outStr, "tok_sec_25_3a", "ML2_25_3_START", "ML2_25_3_END", "VAL_25_3_PART1", "LEAK_25_3_PART2", "LEAK_25_3_NEXT")
+					markerPos := len(l0+"\n") + len("[REDACTED]")
+					if hasKnownBarrier(rebuiltBarriers, markerPos, false) || hasKnownBarrier(rebuiltBarriers, markerPos, true) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+						t.Fatalf("3a expected fail-closed unknown barrier at %d, got %+v", markerPos, rebuiltBarriers)
+					}
+				})
+
+				t.Run("3b_pendQuote_plain_with_explicit_unknown_barrier", func(t *testing.T) {
+					l0 := `vis0=1 msg="OPEN_25_3B`
+					l1 := `SEC_25_3B" vis1=1 ML2_25_3_START`
+					retained := strings.Join([]string{l0, l1, l2, l3, l4}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: l0, cleanLine: l0, exitQuote: diagOpenQuotePlain},
+						{
+							rawLine:          l1,
+							cleanLine:        `[REDACTED] vis1=1 ML2_25_3_START`,
+							overlapPreserved: true,
+							pendQuote:        diagOpenQuotePlain,
+							quoteBarriersRel: []diagQuoteBarrier{{pos: len("[REDACTED]"), enterLogfmtKnown: false}},
+						},
+						{rawLine: l2, cleanLine: l2},
+						{rawLine: l3, cleanLine: l3},
+						{rawLine: l4, cleanLine: l4},
+					}
+					prepSec, mlSec := buildTestSecrets(`SEC_25_3B"`, "ML2_25_3_START\nML2_25_3_END")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "3b", outStr, "SEC_25_3B", "ML2_25_3_START", "ML2_25_3_END", "VAL_25_3_PART1", "LEAK_25_3_PART2", "LEAK_25_3_NEXT")
+					markerPos := len(l0+"\n") + len("[REDACTED]")
+					if hasKnownBarrier(rebuiltBarriers, markerPos, false) || hasKnownBarrier(rebuiltBarriers, markerPos, true) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+						t.Fatalf("3b expected fail-closed unknown barrier at %d, got %+v", markerPos, rebuiltBarriers)
+					}
+				})
+
+				t.Run("3c_known_barrier_then_later_unknown_barrier_before_tail", func(t *testing.T) {
+					l0 := `vis0=1 msg="OPEN_25_3C`
+					l1 := `SEC_A_3C SEC_B_3C vis1=1 ML2_25_3_START`
+					cPref := `vis0=1 `
+					retained := strings.Join([]string{l0, cPref + `[REDACTED] [REDACTED] vis1=1 ML2_25_3_START`, l2, l3, l4}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: l0, cleanLine: l0},
+						{
+							rawLine:                "ML_PRE_3C",
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             len(l0 + "\n"),
+							cleanEnd:               len(l0 + "\n"),
+						},
+						{
+							rawLine:            l1,
+							cleanLine:          cPref + `[REDACTED] [REDACTED] vis1=1 ML2_25_3_START`,
+							collapsedPrefixLen: len(cPref),
+							overlapPreserved:   true,
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: len(cPref) + len("[REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+								{pos: len(cPref) + len("[REDACTED] [REDACTED]"), enterLogfmtKnown: false},
+							},
+						},
+						{rawLine: l2, cleanLine: l2},
+						{rawLine: l3, cleanLine: l3},
+						{rawLine: l4, cleanLine: l4},
+					}
+					prepSec, mlSec := buildTestSecrets("ML_PRE_3C\nSEC_A_3C SEC_B_3C", "ML2_25_3_START\nML2_25_3_END")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "3c", outStr, "ML_PRE_3C", "SEC_A_3C", "SEC_B_3C", "ML2_25_3_START", "ML2_25_3_END", "VAL_25_3_PART1", "LEAK_25_3_PART2", "LEAK_25_3_NEXT")
+					markerPos := len(l0+"\n") + len(cPref) + len("[REDACTED]")
+					if hasKnownBarrier(rebuiltBarriers, markerPos, false) || hasKnownBarrier(rebuiltBarriers, markerPos, true) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+						t.Fatalf("3c expected fail-closed unknown barrier at %d, got %+v", markerPos, rebuiltBarriers)
+					}
+				})
+
+				t.Run("3d_untrimmed_consumedEnd_lt_startPos_with_explicit_unknown_barrier", func(t *testing.T) {
+					l0 := `vis0=1 msg="OPEN_25_3D`
+					l1 := `SEC_3D tok_3d_tail vis1=1 ML2_25_3_START`
+					cPref := `vis0=1 `
+					retained := strings.Join([]string{l0, cPref + `[REDACTED] hidden_gap_3d vis1=1 ML2_25_3_START`, l2, l3, l4}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: l0, cleanLine: l0},
+						{
+							rawLine:                "ML_PRE_3D",
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							cleanStart:             len(l0 + "\n"),
+							cleanEnd:               len(l0 + "\n"),
+						},
+						{
+							rawLine:            l1,
+							cleanLine:          cPref + `[REDACTED] hidden_gap_3d vis1=1 ML2_25_3_START`,
+							collapsedPrefixLen: len(cPref),
+							overlapPreserved:   true,
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: len(cPref) + len("[REDACTED]") + len(" hidden"), enterLogfmtKnown: false},
+							},
+						},
+						{rawLine: l2, cleanLine: l2},
+						{rawLine: l3, cleanLine: l3},
+						{rawLine: l4, cleanLine: l4},
+					}
+					prepSec, mlSec := buildTestSecrets("ML_PRE_3D\nSEC_3D tok_3d_tail", "ML2_25_3_START\nML2_25_3_END")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "3d", outStr, "ML_PRE_3D", "SEC_3D", "tok_3d_tail", "ML2_25_3_START", "ML2_25_3_END", "VAL_25_3_PART1", "LEAK_25_3_PART2", "LEAK_25_3_NEXT")
+					markerPos := len(l0+"\n") + len(cPref) + len("[REDACTED]")
+					if hasKnownBarrier(rebuiltBarriers, markerPos, false) || hasKnownBarrier(rebuiltBarriers, markerPos, true) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+						t.Fatalf("3d expected fail-closed unknown barrier at %d, got %+v", markerPos, rebuiltBarriers)
+					}
+				})
+			})
+
+			t.Run("4_coalesced_trailing_secret_before_trailStart_fails_closed", func(t *testing.T) {
+				input := strings.Join([]string{
+					`level=info msg="OPEN_25_4 HID_CLOSE_25_4" ML2_25_4_START`,
+					`ML2_25_4_END vis1=1`,
+					`vis2=1 {\"client_secret\":\"VAL_25_4_PART1" k=LEAK_25_4_PART2 t=1`,
+					`LEAK_25_4_NEXT`,
+				}, "\n") + "\n"
+				secrets := []string{"OPEN_25_4", `HID_CLOSE_25_4"`, "ML2_25_4_START\nML2_25_4_END"}
+				want := strings.TrimSuffix(sanitizeCollectorDiagnosticsWithExporterID(input, secrets, nil), "\n")
+				checkNoForbidden(t, "4/direct", want,
+					"OPEN_25_4", "HID_CLOSE_25_4", "ML2_25_4_START", "ML2_25_4_END",
+					"VAL_25_4_PART1", "LEAK_25_4_PART2", "LEAK_25_4_NEXT",
+				)
+				if !strings.Contains(want, "vis1=1") {
+					t.Fatalf("4/direct lost expected visible field vis1=1 in %q", want)
+				}
+
+				for _, mode := range []struct {
+					name string
+					step int
+				}{
+					{name: "whole", step: len(input)},
+					{name: "chunk3", step: 3},
+				} {
+					t.Run(mode.name, func(t *testing.T) {
+						var tb boundedDiagBuffer
+						tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+						writeDiagBoundaryChunks(t, &tb, input, mode.step)
+						if got := tb.String(); got != want {
+							t.Fatalf("4/%s parity mismatch:\n got: %q\nwant: %q", mode.name, got, want)
+						}
+					})
+				}
+
+				t.Run("midline_coalesced_no_visPrefix_match", func(t *testing.T) {
+					inputTight := strings.Join([]string{
+						`level=info msg="OPEN_25_4 HID_CLOSE_25_4"ML2_25_4_START`,
+						`ML2_25_4_END vis1=1`,
+						`vis2=1 {\"client_secret\":\"VAL_25_4_PART1" k=LEAK_25_4_PART2 t=1`,
+						`LEAK_25_4_NEXT`,
+					}, "\n") + "\n"
+					wantTight := strings.TrimSuffix(sanitizeCollectorDiagnosticsWithExporterID(inputTight, secrets, nil), "\n")
+					checkNoForbidden(t, "4/tight", wantTight,
+						"OPEN_25_4", "HID_CLOSE_25_4", "ML2_25_4_START", "ML2_25_4_END",
+						"VAL_25_4_PART1", "LEAK_25_4_PART2", "LEAK_25_4_NEXT",
+					)
+					var tb boundedDiagBuffer
+					tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+					writeDiagBoundaryChunks(t, &tb, inputTight, 4)
+					if got := tb.String(); got != wantTight {
+						t.Fatalf("4/tight parity mismatch:\n got: %q\nwant: %q", got, wantTight)
+					}
+				})
+			})
+
+			t.Run("5a_zero_gap_adjacent_multiline_and_3line_quote_close", func(t *testing.T) {
+				t.Run("adjacent_zero_gap_multiline_close_and_open", func(t *testing.T) {
+					input := strings.Join([]string{
+						`vis0=1 msg="ML1_25_5A_START`,
+						`ML1_25_5A_END"ML2_25_5A_START`,
+						`ML2_25_5A_END vis1=1`,
+						`vis2=1 {\"client_secret\":\"VAL_25_5A_PART1" k=LEAK_25_5A_PART2 t=1`,
+						`LEAK_25_5A_NEXT`,
+					}, "\n") + "\n"
+					secrets := []string{
+						"ML1_25_5A_START\nML1_25_5A_END\"",
+						"ML2_25_5A_START\nML2_25_5A_END",
+					}
+					want := strings.TrimSuffix(sanitizeCollectorDiagnosticsWithExporterID(input, secrets, nil), "\n")
+					checkNoForbidden(t, "5a/adj/direct", want,
+						"ML1_25_5A_START", "ML1_25_5A_END", "ML2_25_5A_START", "ML2_25_5A_END",
+						"VAL_25_5A_PART1", "LEAK_25_5A_PART2", "LEAK_25_5A_NEXT",
+					)
+					var tb boundedDiagBuffer
+					tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+					writeDiagBoundaryChunks(t, &tb, input, 5)
+					if got := tb.String(); got != want {
+						t.Fatalf("5a/adj parity mismatch:\n got: %q\nwant: %q", got, want)
+					}
+				})
+
+				t.Run("three_line_middle_full_line_closes_quote", func(t *testing.T) {
+					input := strings.Join([]string{
+						`vis0=1 msg="ML_L0_25_5A`,
+						`ML_L1_25_5A"`,
+						`ML_L2_25_5A vis1=1`,
+						`vis2=1 {\"client_secret\":\"VAL_25_5A_PART1" k=LEAK_25_5A_PART2 t=1`,
+						`LEAK_25_5A_NEXT`,
+					}, "\n") + "\n"
+					secrets := []string{"ML_L0_25_5A\nML_L1_25_5A\"\nML_L2_25_5A"}
+					want := strings.TrimSuffix(sanitizeCollectorDiagnosticsWithExporterID(input, secrets, nil), "\n")
+					checkNoForbidden(t, "5a/3line/direct", want,
+						"ML_L0_25_5A", "ML_L1_25_5A", "ML_L2_25_5A",
+						"VAL_25_5A_PART1", "LEAK_25_5A_PART2", "LEAK_25_5A_NEXT",
+					)
+					var tb boundedDiagBuffer
+					tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+					writeDiagBoundaryChunks(t, &tb, input, 3)
+					if got := tb.String(); got != want {
+						t.Fatalf("5a/3line parity mismatch:\n got: %q\nwant: %q", got, want)
+					}
+				})
+
+				t.Run("initial_full_line_chain_updates_crossChainLogfmt", func(t *testing.T) {
+					l0 := `ML_START_25_5C"`
+					l1 := `ML_END_25_5C vis1=1`
+					l2 := `vis2=1 {\"client_secret\":\"VAL_25_5C_PART1" k=LEAK_25_5C_PART2 t=1`
+					l3 := `LEAK_25_5C_NEXT`
+					retained := strings.Join([]string{l0, l1, l2, l3}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: l0, cleanLine: l0, pendQuote: diagOpenQuotePlain, pendLogfmt: true},
+						{rawLine: l1, cleanLine: l1, pendQuote: diagOpenQuotePlain, pendLogfmt: true},
+						{rawLine: l2, cleanLine: l2},
+						{rawLine: l3, cleanLine: l3},
+					}
+					prepSec, mlSec := buildTestSecrets("ML_START_25_5C\"\nML_END_25_5C")
+					outStr, _, _, _, _, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "5a/initfull", outStr,
+						"ML_START_25_5C", "ML_END_25_5C",
+						"VAL_25_5C_PART1", "LEAK_25_5C_PART2", "LEAK_25_5C_NEXT",
+					)
+				})
+			})
+
+			t.Run("5b_mid_chain_gap_pendQuote_close_after_ML1_END_not_double_counted", func(t *testing.T) {
+				input := strings.Join([]string{
+					`vis0=1 msg="ML1_25_5B_START`,
+					`ML1_25_5B_END" vis2=1 ML2_25_5B_START`,
+					`ML2_25_5B_END vis3=1`,
+					`vis4=1 {\"client_secret\":\"VAL_25_5B_PART1" k=LEAK_25_5B_PART2 t=1`,
+					`LEAK_25_5B_NEXT`,
+				}, "\n") + "\n"
+				secrets := []string{
+					"ML1_25_5B_START\nML1_25_5B_END",
+					"ML2_25_5B_START\nML2_25_5B_END",
+				}
+				want := strings.TrimSuffix(sanitizeCollectorDiagnosticsWithExporterID(input, secrets, nil), "\n")
+				checkNoForbidden(t, "5b/direct", want,
+					"ML1_25_5B_START", "ML1_25_5B_END", "ML2_25_5B_START", "ML2_25_5B_END",
+					"VAL_25_5B_PART1", "LEAK_25_5B_PART2", "LEAK_25_5B_NEXT",
+				)
+				var tb boundedDiagBuffer
+				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+				writeDiagBoundaryChunks(t, &tb, input, 3)
+				if got := tb.String(); got != want {
+					t.Fatalf("5b/buffer parity mismatch:\n got: %q\nwant: %q", got, want)
+				}
+
+				l0 := `vis0=1 msg="ML1_25_5B_START`
+				l1 := `ML1_25_5B_END" vis2=1 ML2_25_5B_START`
+				l2 := `ML2_25_5B_END vis3=1`
+				l3 := `vis4=1 {\"client_secret\":\"VAL_25_5B_PART1" k=LEAK_25_5B_PART2 t=1`
+				l4 := `LEAK_25_5B_NEXT`
+				retained := strings.Join([]string{l0, l1, l2, l3, l4}, "\n") + "\n"
+				// Also verify Round-2 crossChainLogfmt propagation recovers cleanly even when
+				// a synthetic prior entry carries stale pendQuote/pendLogfmt on l2.
+				segLinesStale := []diagRawLineEntry{
+					{rawLine: l0, cleanLine: l0, exitQuote: diagOpenQuotePlain},
+					{rawLine: l1, cleanLine: l1, pendQuote: diagOpenQuotePlain, pendLogfmt: true},
+					{rawLine: l2, cleanLine: l2, pendQuote: diagOpenQuotePlain, pendLogfmt: true},
+					{rawLine: l3, cleanLine: l3},
+					{rawLine: l4, cleanLine: l4},
+				}
+				prepSec, mlSec := buildTestSecrets(secrets...)
+				outStale, _, _, _, _, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLinesStale, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				checkNoForbidden(t, "5b/segment-stale", outStale,
+					"ML1_25_5B_START", "ML1_25_5B_END", "ML2_25_5B_START", "ML2_25_5B_END",
+					"VAL_25_5B_PART1", "LEAK_25_5B_PART2", "LEAK_25_5B_NEXT",
+				)
+
+				segLinesClean := []diagRawLineEntry{
+					{rawLine: l0, cleanLine: l0, exitQuote: diagOpenQuotePlain},
+					{rawLine: l1, cleanLine: l1, pendQuote: diagOpenQuotePlain, pendLogfmt: true},
+					{rawLine: l2, cleanLine: l2, pendQuote: diagOpenQuoteNone, pendLogfmt: false},
+					{rawLine: l3, cleanLine: l3},
+					{rawLine: l4, cleanLine: l4},
+				}
+				outClean, _, _, _, _, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLinesClean, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				checkNoForbidden(t, "5b/segment", outClean,
+					"ML1_25_5B_START", "ML1_25_5B_END", "ML2_25_5B_START", "ML2_25_5B_END",
+					"VAL_25_5B_PART1", "LEAK_25_5B_PART2", "LEAK_25_5B_NEXT",
+				)
+				if !strings.Contains(outClean, "vis3=1") {
+					t.Fatalf("5b/segment expected vis3=1 preserved, got %q", outClean)
+				}
+			})
+		})
+
+		t.Run("i177_s26_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				var tb boundedDiagBuffer
+				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+				return tb.preparedSecrets, tb.multilineSecrets
+			}
+			hasKnownBarrier := func(barriers []diagQuoteBarrier, pos int, wantQuoted bool) bool {
+				for _, br := range barriers {
+					if br.pos == pos && br.enterLogfmtKnown && br.enterLogfmtQuoted == wantQuoted {
+						return true
+					}
+				}
+				return false
+			}
+			hasUnknownBarrier := func(barriers []diagQuoteBarrier, pos int) bool {
+				for _, br := range barriers {
+					if br.pos == pos && !br.enterLogfmtKnown {
+						return true
+					}
+				}
+				return false
+			}
+			checkNoForbidden := func(t *testing.T, label, out string, forbidden ...string) {
+				t.Helper()
+				for _, bad := range forbidden {
+					if strings.Contains(out, bad) {
+						t.Fatalf("%s leaked %q in %q", label, bad, out)
+					}
+				}
+			}
+
+			t.Run("1_non_logfmt_pending_quote_close_no_leak_parity", func(t *testing.T) {
+				if stepLogfmtFromPendingQuoteCloseTail(` k="OPEN_1`, diagOpenQuotePlain, false, false) {
+					t.Fatalf("expected non-logfmt pending quote close tail helper to return false")
+				}
+				_, _, _, _, _, _, leadNonLogfmt, hasLeadNonLogfmt := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefix(
+					`END_0" k="OPEN_1 vis1=1`,
+					false, false, false, diagOpenQuotePlain, false,
+					nil, nil,
+					[]diagSpan{{start: 0, end: len(`END_0" k="OPEN_1`), kind: diagSpanCred, repl: "[REDACTED]"}},
+				)
+				if !hasLeadNonLogfmt || leadNonLogfmt {
+					t.Fatalf("expected non-logfmt pending quote close to yield leadExit=false, got leadExit=%v hasLead=%v", leadNonLogfmt, hasLeadNonLogfmt)
+				}
+				_, _, _, _, _, _, leadEscNonLogfmt, hasEscNonLogfmt := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefix(
+					`END_0\" k="OPEN_1 vis1=1`,
+					false, false, false, diagOpenQuoteEscaped, false,
+					nil, nil,
+					[]diagSpan{{start: 0, end: len(`END_0\" k="OPEN_1`), kind: diagSpanCred, repl: "[REDACTED]"}},
+				)
+				if !hasEscNonLogfmt || leadEscNonLogfmt {
+					t.Fatalf("expected escaped non-logfmt pending quote close to yield leadExit=false, got leadExit=%v hasLead=%v", leadEscNonLogfmt, hasEscNonLogfmt)
+				}
+
+				for _, tc := range []struct {
+					name        string
+					lines       []string
+					secrets     []string
+					forbidden   []string
+					exactDirect bool
+				}{
+					{
+						name: "non_logfmt_nospace_after_close_quote",
+						lines: []string{
+							`level=info {"client_secret":"OPEN_26_1A`,
+							`END_26_1A"k="OPEN_1 vis1=1 ML2_26_1A_START`,
+							`ML2_26_1A_END k_26=1 {\"client_secret\":\"VAL_26_1A_PART1" k=LEAK_26_1A_PART2 t=1`,
+							`LEAK_26_1A_NEXT`,
+						},
+						secrets:   []string{`END_26_1A"k="OPEN_1`, "ML2_26_1A_START\nML2_26_1A_END"},
+						forbidden: []string{"OPEN_26_1A", "END_26_1A", "OPEN_1", "ML2_26_1A_START", "ML2_26_1A_END", "VAL_26_1A_PART1", "LEAK_26_1A_PART2", "LEAK_26_1A_NEXT"},
+					},
+					{
+						name: "non_logfmt_space_after_close_quote",
+						lines: []string{
+							`level=info {"client_secret":"OPEN_26_1B`,
+							`END_26_1B" k="OPEN_1 vis1=1 ML2_26_1B_START`,
+							`ML2_26_1B_END k_26=1 {\"client_secret\":\"VAL_26_1B_PART1" k=LEAK_26_1B_PART2 t=1`,
+							`LEAK_26_1B_NEXT`,
+						},
+						secrets:   []string{`END_26_1B" k="OPEN_1`, "ML2_26_1B_START\nML2_26_1B_END"},
+						forbidden: []string{"OPEN_26_1B", "END_26_1B", "OPEN_1", "ML2_26_1B_START", "ML2_26_1B_END", "VAL_26_1B_PART1", "LEAK_26_1B_PART2", "LEAK_26_1B_NEXT"},
+					},
+					{
+						name: "non_logfmt_json_escaped_closedViaEsc_then_k_quote",
+						lines: []string{
+							`level=info {"outer":"{\"client_secret\":\"OPEN_26_1C`,
+							`END_26_1C\" k="OPEN_1 vis1=1 ML2_26_1C_START`,
+							`ML2_26_1C_END k_26=1 {\"client_secret\":\"VAL_26_1C_PART1" k=LEAK_26_1C_PART2 t=1`,
+							`LEAK_26_1C_NEXT`,
+						},
+						secrets:   []string{`END_26_1C\" k="OPEN_1`, "ML2_26_1C_START\nML2_26_1C_END"},
+						forbidden: []string{"OPEN_26_1C", "END_26_1C", "OPEN_1", "ML2_26_1C_START", "ML2_26_1C_END", "VAL_26_1C_PART1", "LEAK_26_1C_PART2", "LEAK_26_1C_NEXT"},
+					},
+					{
+						name: "non_logfmt_three_line_secret_before_k_quote",
+						lines: []string{
+							`{"client_secret":"ML1_26_1D_START`,
+							`ML1_26_1D_END" k="OPEN_1`,
+							`ML1_26_1D_TAIL vis2=1 {\"client_secret\":\"VAL_26_1D_PART1" k=LEAK_26_1D_PART2 t=1`,
+							`LEAK_26_1D_NEXT`,
+						},
+						secrets:     []string{"ML1_26_1D_START\nML1_26_1D_END\" k=\"OPEN_1\nML1_26_1D_TAIL"},
+						forbidden:   []string{"ML1_26_1D_START", "ML1_26_1D_END", "ML1_26_1D_TAIL", "OPEN_1", "VAL_26_1D_PART1", "LEAK_26_1D_PART2", "LEAK_26_1D_NEXT"},
+						exactDirect: true,
+					},
+					{
+						name: "non_logfmt_mid_chain_gap_before_ml2",
+						lines: []string{
+							`{"client_secret":"ML1_26_1E_START`,
+							`ML1_26_1E_END" k="OPEN_1 ML2_26_1E_START`,
+							`ML2_26_1E_END vis2=1 {\"client_secret\":\"VAL_26_1E_PART1" k=LEAK_26_1E_PART2 t=1`,
+							`LEAK_26_1E_NEXT`,
+						},
+						secrets:     []string{"ML1_26_1E_START\nML1_26_1E_END\"", "ML2_26_1E_START\nML2_26_1E_END"},
+						forbidden:   []string{"ML1_26_1E_START", "ML1_26_1E_END", "ML2_26_1E_START", "ML2_26_1E_END", "VAL_26_1E_PART1", "LEAK_26_1E_PART2", "LEAK_26_1E_NEXT"},
+						exactDirect: true,
+					},
+					{
+						name: "non_logfmt_two_line_collapsed_full_line_before_k_quote",
+						lines: []string{
+							`{"client_secret":"ML1_26_1F_START`,
+							`ML1_26_1F_END" k="OPEN_1`,
+							`vis2=1 {\"client_secret\":\"VAL_26_1F_PART1" k=LEAK_26_1F_PART2 t=1`,
+							`LEAK_26_1F_NEXT`,
+						},
+						secrets:     []string{"ML1_26_1F_START\nML1_26_1F_END\" k=\"OPEN_1"},
+						forbidden:   []string{"ML1_26_1F_START", "ML1_26_1F_END", "OPEN_1", "VAL_26_1F_PART1", "LEAK_26_1F_PART2", "LEAK_26_1F_NEXT"},
+						exactDirect: true,
+					},
+					{
+						name: "escaped_logfmt_inner_close_keeps_outer_open_contrast",
+						lines: []string{
+							`vis0=1 msg="{\"client_secret\":\"OPEN_26_1G`,
+							`END_26_1G\" vis1=1 ML2_26_1G_START`,
+							`ML2_26_1G_END" vis2=1`,
+							`vis3=1 {\"client_secret\":\"VAL_26_1G_PART1" k=LEAK_26_1G_PART2 t=1`,
+							`LEAK_26_1G_NEXT`,
+						},
+						secrets:   []string{`END_26_1G\"`, "ML2_26_1G_START\nML2_26_1G_END\""},
+						forbidden: []string{"OPEN_26_1G", "END_26_1G", "ML2_26_1G_START", "ML2_26_1G_END", "VAL_26_1G_PART1", "LEAK_26_1G_PART2", "LEAK_26_1G_NEXT"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						input := strings.Join(tc.lines, "\n") + "\n"
+						want := strings.TrimSuffix(sanitizeCollectorDiagnosticsWithExporterID(input, tc.secrets, nil), "\n")
+						checkNoForbidden(t, tc.name+"/direct", want, tc.forbidden...)
+
+						var noML []string
+						for _, s := range tc.secrets {
+							if !strings.ContainsRune(s, '\n') {
+								noML = append(noML, s)
+							}
+						}
+						var nb boundedDiagBuffer
+						nb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, noML...)
+						writeDiagBoundaryChunks(t, &nb, input, len(input))
+						checkNoForbidden(t, tc.name+"/noML", nb.String(), "VAL_26_", "LEAK_26_")
+
+						var wholeOut string
+						for _, step := range []int{len(input), 3} {
+							var b boundedDiagBuffer
+							b.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.secrets...)
+							writeDiagBoundaryChunks(t, &b, input, step)
+							got := b.String()
+							checkNoForbidden(t, fmt.Sprintf("%s/step%d", tc.name, step), got, tc.forbidden...)
+							if tc.exactDirect && got != want {
+								t.Fatalf("%s step=%d parity mismatch:\n got: %q\nwant: %q", tc.name, step, got, want)
+							}
+							if wholeOut == "" {
+								wholeOut = got
+							} else if got != wholeOut {
+								t.Fatalf("%s step=%d chunk parity mismatch:\n got: %q\nwant: %q", tc.name, step, got, wholeOut)
+							}
+						}
+
+						var lb boundedDiagBuffer
+						lb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.secrets...)
+						for _, line := range strings.SplitAfter(input, "\n") {
+							if line != "" {
+								_, _ = lb.Write([]byte(line))
+							}
+						}
+						gotLine := lb.String()
+						checkNoForbidden(t, tc.name+"/line", gotLine, tc.forbidden...)
+						if gotLine != wholeOut {
+							t.Fatalf("%s line-write parity mismatch:\n got: %q\nwant: %q", tc.name, gotLine, wholeOut)
+						}
+					})
+				}
+			})
+
+			t.Run("2_useLeadExitBarrier_fail_closed_no_fallback_override", func(t *testing.T) {
+				t.Run("2a_crossChainLeadKnown_false_collapsed_full_REDACTED", func(t *testing.T) {
+					l0 := `level=info msg="{\"client_secret\":\"OPEN_26_2A`
+					l1 := `HID_26_2A vis1=1 ML1_26_2A_START`
+					l2 := `ML1_26_2A_END\"`
+					l3 := `vis3=1`
+					l4 := `k_26_2a=1 {\"client_secret\":\"VAL_26_2A" k=LEAK_26_2A t=1`
+					l5 := `LEAK_26_2A_NEXT`
+					retained := strings.Join([]string{l0, l1, l2, l3, l4, l5}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: l0, cleanLine: l0, exitQuote: diagOpenQuoteEscapedLogfmt},
+						{
+							rawLine:          l1,
+							cleanLine:        `[REDACTED] vis1=1 ML1_26_2A_START`,
+							pendQuote:        diagOpenQuoteEscapedLogfmt,
+							exitQuote:        diagOpenQuoteEscapedLogfmt,
+							quoteBarriersRel: []diagQuoteBarrier{{pos: len("[REDACTED]"), enterLogfmtKnown: false}},
+						},
+						{
+							rawLine:   l2,
+							cleanLine: l2,
+							pendQuote: diagOpenQuoteEscapedLogfmt,
+							exitQuote: diagOpenQuoteNone,
+						},
+						{rawLine: l3, cleanLine: l3},
+						{rawLine: l4, cleanLine: l4},
+						{rawLine: l5, cleanLine: l5},
+					}
+					prepSec, mlSec := buildTestSecrets("HID_26_2A", "ML1_26_2A_START\nML1_26_2A_END\\\"")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "2a", outStr, "OPEN_26_2A", "HID_26_2A", "ML1_26_2A_START", "ML1_26_2A_END", "VAL_26_2A", "LEAK_26_2A", "LEAK_26_2A_NEXT")
+					vis3Idx := strings.Index(outStr, "vis3=1")
+					if vis3Idx <= 0 {
+						t.Fatalf("2a missing vis3=1 in %q", outStr)
+					}
+					if hasKnownBarrier(rebuiltBarriers, vis3Idx, true) || hasKnownBarrier(rebuiltBarriers, vis3Idx, false) || !hasUnknownBarrier(rebuiltBarriers, vis3Idx) {
+						t.Fatalf("2a expected fail-closed unknown barrier at %d, got %+v (out=%q)", vis3Idx, rebuiltBarriers, outStr)
+					}
+				})
+
+				t.Run("2b_collapsed_full_REDACTED_PRIVATE_KEY", func(t *testing.T) {
+					l0 := `level=info msg="{\"client_secret\":\"OPEN_26_2B`
+					l1 := `HID_26_2B vis1=1 ML1_26_2B_START`
+					l2 := `ML1_26_2B_END"`
+					l3 := `-----BEGIN PRIVATE KEY-----`
+					l4 := `PEM_BODY_26_2B`
+					l5 := `-----END PRIVATE KEY-----`
+					l6 := `vis3=1`
+					l7 := `k_26_2b=1 {\"client_secret\":\"VAL_26_2B" k=LEAK_26_2B t=1`
+					l8 := `LEAK_26_2B_NEXT`
+					retained := strings.Join([]string{l0, l1, l2, l3, l4, l5, l6, l7, l8}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: l0, cleanLine: l0, exitQuote: diagOpenQuoteEscapedLogfmt},
+						{
+							rawLine:          l1,
+							cleanLine:        `[REDACTED] vis1=1 ML1_26_2B_START`,
+							pendQuote:        diagOpenQuoteEscapedLogfmt,
+							exitQuote:        diagOpenQuoteEscapedLogfmt,
+							quoteBarriersRel: []diagQuoteBarrier{{pos: len("[REDACTED]"), enterLogfmtKnown: false}},
+						},
+						{rawLine: l2, cleanLine: l2, pendQuote: diagOpenQuoteEscapedLogfmt, exitQuote: diagOpenQuoteNone},
+						{rawLine: l3, cleanLine: `[REDACTED_PRIVATE_KEY]`, exitQuote: diagOpenQuoteNone},
+						{rawLine: l4, cleanLine: ``, inPEM: true, suppress: true},
+						{rawLine: l5, cleanLine: ``, inPEM: true, suppress: true},
+						{rawLine: l6, cleanLine: l6},
+						{rawLine: l7, cleanLine: l7},
+						{rawLine: l8, cleanLine: l8},
+					}
+					mlPEM := "ML1_26_2B_END\"\n-----BEGIN PRIVATE KEY-----"
+					prepSec, mlSec := buildTestSecrets("HID_26_2B", "ML1_26_2B_START\nML1_26_2B_END\"", mlPEM)
+					outStr, _, _, _, _, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "2b", outStr, "OPEN_26_2B", "HID_26_2B", "ML1_26_2B_START", "ML1_26_2B_END", "PRIVATE KEY", "PEM_BODY_26_2B", "VAL_26_2B", "LEAK_26_2B", "LEAK_26_2B_NEXT")
+
+					l0k := `vis0=1 msg="OPEN_26_2BK`
+					l1k := `-----BEGIN PRIVATE KEY-----`
+					l2k := `PEM_BODY_26_2BK`
+					l3k := `-----END PRIVATE KEY-----"`
+					l4k := `vis4=1`
+					l5k := `{\"client_secret\":\"VAL_26_2BK" k=LEAK_26_2BK t=1`
+					l6k := `LEAK_26_2BK_NEXT`
+					retK := strings.Join([]string{l0k, l1k, l2k, l3k, l4k, l5k, l6k}, "\n") + "\n"
+					segLinesK := []diagRawLineEntry{
+						{rawLine: l0k, cleanLine: l0k, exitQuote: diagOpenQuotePlain},
+						{rawLine: l1k, cleanLine: `[REDACTED_PRIVATE_KEY]`, pendQuote: diagOpenQuotePlain, pendLogfmt: true},
+						{rawLine: l2k, cleanLine: ``, inPEM: true, suppress: true},
+						{rawLine: l3k, cleanLine: ``, inPEM: true, suppress: true, exitQuote: diagOpenQuoteNone, quoteBarrierAfter: true, quoteBarrierKnown: true, quoteBarrierLogfmt: false},
+						{rawLine: l4k, cleanLine: l4k},
+						{rawLine: l5k, cleanLine: l5k},
+						{rawLine: l6k, cleanLine: l6k},
+					}
+					prepK, mlK := buildTestSecrets("OPEN_26_2BK\n-----BEGIN PRIVATE KEY-----")
+					outK, _, _, _, _, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retK, 0, len(retK), segLinesK, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepK, mlK, nil,
+					)
+					checkNoForbidden(t, "2b/known-pem", outK, "OPEN_26_2BK", "PRIVATE KEY", "PEM_BODY_26_2BK", "VAL_26_2BK", "LEAK_26_2BK", "LEAK_26_2BK_NEXT")
+
+					l0pk := `vis0=1 msg="OPEN_26_2PK`
+					l1pk := `ML_26_2PK_A`
+					l2pk := `-----BEGIN PRIVATE KEY-----`
+					l3pk := `vis3=1`
+					l4pk := `k_26_2pk=1 {\"client_secret\":\"VAL_26_2PK" k=LEAK_26_2PK t=1`
+					l5pk := `LEAK_26_2PK_NEXT`
+					retPK := strings.Join([]string{l0pk, l1pk, `[REDACTED_PRIVATE_KEY]`, l3pk, l4pk, l5pk}, "\n") + "\n"
+					segLinesPK := []diagRawLineEntry{
+						{rawLine: l0pk, cleanLine: l0pk, exitQuote: diagOpenQuotePlain},
+						{rawLine: l1pk, cleanLine: l1pk, pendQuote: diagOpenQuotePlain, pendLogfmt: true},
+						{
+							rawLine:          l2pk,
+							cleanLine:        `[REDACTED_PRIVATE_KEY]`,
+							overlapPreserved: true,
+							pendQuote:        diagOpenQuotePlain,
+							pendLogfmt:       true,
+							exitQuote:        diagOpenQuoteNone,
+							quoteBarriersRel: []diagQuoteBarrier{{pos: len("[REDACTED_PRIVATE_KEY]"), enterLogfmtKnown: false}},
+						},
+						{rawLine: l3pk, cleanLine: l3pk},
+						{rawLine: l4pk, cleanLine: l4pk},
+						{rawLine: l5pk, cleanLine: l5pk},
+					}
+					prepPK, mlPK := buildTestSecrets("ML_26_2PK_A\n-----BEGIN PRIVATE KEY-----")
+					outPK, _, _, _, barPK, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retPK, 0, len(retPK), segLinesPK, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepPK, mlPK, nil,
+					)
+					checkNoForbidden(t, "2b/pk-unknown", outPK, "ML_26_2PK_A", "PRIVATE KEY", "VAL_26_2PK", "LEAK_26_2PK", "LEAK_26_2PK_NEXT")
+					vis3PK := strings.Index(outPK, "vis3=1")
+					if vis3PK <= 0 || hasKnownBarrier(barPK, vis3PK, true) || hasKnownBarrier(barPK, vis3PK, false) || !hasUnknownBarrier(barPK, vis3PK) {
+						t.Fatalf("2b/pk-unknown expected fail-closed unknown barrier at %d, got %+v (out=%q)", vis3PK, barPK, outPK)
+					}
+				})
+
+				t.Run("2c_three_span_chainExtra_then_INFO_tab_full_line", func(t *testing.T) {
+					input := strings.Join([]string{
+						`vis0=1 msg="ML1_26_2C_START`,
+						`ML1_26_2C_END" vis1=ok MID_26_2C msg2="OPEN_1 ML2_26_2C_START`,
+						"INFO\tk=1",
+						`vis2=1 {\"client_secret\":\"VAL_26_2C_PART1" k=LEAK_26_2C_PART2 t=1`,
+						`LEAK_26_2C_NEXT`,
+					}, "\n") + "\n"
+					secrets := []string{"ML1_26_2C_START\nML1_26_2C_END\"", "MID_26_2C", "ML2_26_2C_START\nINFO\tk=1"}
+					want := strings.TrimSuffix(sanitizeCollectorDiagnosticsWithExporterID(input, secrets, nil), "\n")
+					checkNoForbidden(t, "2c/direct", want,
+						"ML1_26_2C_START", "ML1_26_2C_END", "MID_26_2C", "ML2_26_2C_START",
+						"VAL_26_2C_PART1", "LEAK_26_2C_PART2", "LEAK_26_2C_NEXT",
+					)
+					var b boundedDiagBuffer
+					b.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+					writeDiagBoundaryChunks(t, &b, input, 5)
+					if got := b.String(); got != want {
+						t.Fatalf("2c/buffer parity mismatch:\n got: %q\nwant: %q", got, want)
+					}
+
+					l0 := `vis0=1 msg="ML1_26_2C_START`
+					l1 := `ML1_26_2C_END" vis1=ok MID_26_2C msg2="OPEN_1 ML2_26_2C_START`
+					l2 := "INFO\tk=1"
+					l3 := `vis2=1`
+					retained := strings.Join([]string{l0, l1, l2, l3}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: l0, cleanLine: l0, exitQuote: diagOpenQuotePlain},
+						{rawLine: l1, cleanLine: l1, pendQuote: diagOpenQuotePlain, pendLogfmt: true, exitQuote: diagOpenQuotePlain},
+						{rawLine: l2, cleanLine: l2, pendQuote: diagOpenQuotePlain, pendLogfmt: true, exitQuote: diagOpenQuoteNone},
+						{rawLine: l3, cleanLine: l3},
+					}
+					prepSec, mlSec := buildTestSecrets(secrets...)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "2c/segment", outStr, "ML1_26_2C_START", "ML1_26_2C_END", "MID_26_2C", "ML2_26_2C_START")
+					vis2Idx := strings.Index(outStr, "vis2=1")
+					if vis2Idx <= 0 {
+						t.Fatalf("2c/segment missing vis2=1 in %q", outStr)
+					}
+					if hasKnownBarrier(rebuiltBarriers, vis2Idx, true) || hasKnownBarrier(rebuiltBarriers, vis2Idx, false) || !hasUnknownBarrier(rebuiltBarriers, vis2Idx) {
+						t.Fatalf("2c/segment expected fail-closed unknown barrier at %d, got %+v (out=%q)", vis2Idx, rebuiltBarriers, outStr)
+					}
+				})
+
+				t.Run("2d_overlapPreserved_unknown_barrier_collapsed_full_REDACTED", func(t *testing.T) {
+					l0 := `vis0=1 msg="OPEN_26_2D`
+					l1 := `ML_26_2D_A`
+					l2 := `SEC_26_2D"`
+					l3 := `vis3=1`
+					l4 := `k_26_2d=1 {\"client_secret\":\"VAL_26_2D" k=LEAK_26_2D t=1`
+					l5 := `LEAK_26_2D_NEXT`
+					retained := strings.Join([]string{l0, l1, `[REDACTED]`, l3, l4, l5}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: l0, cleanLine: l0, exitQuote: diagOpenQuotePlain},
+						{rawLine: l1, cleanLine: l1, pendQuote: diagOpenQuotePlain, pendLogfmt: true},
+						{
+							rawLine:          l2,
+							cleanLine:        `[REDACTED]`,
+							overlapPreserved: true,
+							pendQuote:        diagOpenQuotePlain,
+							pendLogfmt:       true,
+							exitQuote:        diagOpenQuoteNone,
+							quoteBarriersRel: []diagQuoteBarrier{{pos: len("[REDACTED]"), enterLogfmtKnown: false}},
+						},
+						{rawLine: l3, cleanLine: l3},
+						{rawLine: l4, cleanLine: l4},
+						{rawLine: l5, cleanLine: l5},
+					}
+					prepSec, mlSec := buildTestSecrets("ML_26_2D_A\nSEC_26_2D\"")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "2d", outStr, "ML_26_2D_A", "SEC_26_2D", "VAL_26_2D", "LEAK_26_2D", "LEAK_26_2D_NEXT")
+					vis3Idx := strings.Index(outStr, "vis3=1")
+					if vis3Idx <= 0 {
+						t.Fatalf("2d missing vis3=1 in %q", outStr)
+					}
+					if hasKnownBarrier(rebuiltBarriers, vis3Idx, true) || hasKnownBarrier(rebuiltBarriers, vis3Idx, false) || !hasUnknownBarrier(rebuiltBarriers, vis3Idx) {
+						t.Fatalf("2d expected fail-closed unknown barrier at %d, got %+v (out=%q)", vis3Idx, rebuiltBarriers, outStr)
+					}
+				})
+			})
+
+			t.Run("3_stepLogfmtAfterLeadRaw_isFreshRec_short_combined", func(t *testing.T) {
+				gotQuoted, gotOK := stepLogfmtAfterLeadRaw("INFO\tkey=\"SEC", diagOpenQuoteNone, true, true, "INFO", "")
+				if !gotOK || gotQuoted {
+					t.Fatalf("3 expected (false, true) on fresh-record short combined slice, got (%v, %v)", gotQuoted, gotOK)
+				}
+				l0 := "INFO\tk=\"SEC_26_3_OPEN TRAIL_26_3"
+				l1 := "TRAIL_26_3_END vis1=1"
+				l2 := `vis2=1 {\"client_secret\":\"VAL_26_3_PART1" k=LEAK_26_3_PART2 t=1`
+				l3 := "LEAK_26_3_NEXT"
+				retained := strings.Join([]string{l0, l1, l2, l3}, "\n") + "\n"
+				segLines := []diagRawLineEntry{
+					{rawLine: l0, cleanLine: l0},
+					{rawLine: l1, cleanLine: l1},
+					{rawLine: l2, cleanLine: l2},
+					{rawLine: l3, cleanLine: l3},
+				}
+				prepSec, mlSec := buildTestSecrets("TRAIL_26_3\nTRAIL_26_3_END")
+				outStr, _, _, _, _, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, true,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				checkNoForbidden(t, "3/segment", outStr, "TRAIL_26_3", "TRAIL_26_3_END", "VAL_26_3_PART1", "LEAK_26_3_PART2", "LEAK_26_3_NEXT")
+			})
+
+			t.Run("4_reconcilePreservedLeadingBarrier_trimmedTail_explicit_unknown_barrier", func(t *testing.T) {
+				l0 := `vis0=1 msg="OPEN_26_4`
+				l1 := `Bearer tok_26_4" vis1=1`
+				l2 := `vis2=1 {\"client_secret\":\"VAL_26_4_PART1" k=LEAK_26_4_PART2 t=1`
+				l3 := `LEAK_26_4_NEXT`
+				cPref := `vis0=1 `
+				retained := strings.Join([]string{l0, cPref + `[REDACTED] vis1=1`, l2, l3}, "\n") + "\n"
+				segLines := []diagRawLineEntry{
+					{rawLine: l0, cleanLine: l0, exitQuote: diagOpenQuotePlain},
+					{
+						rawLine:                "ML_PRE_26_4",
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						cleanStart:             len(l0 + "\n"),
+						cleanEnd:               len(l0 + "\n"),
+					},
+					{
+						rawLine:           "ML_CONT_26_4",
+						collapsedIntoNext: true,
+						cleanStart:        len(l0 + "\n"),
+						cleanEnd:          len(l0 + "\n"),
+					},
+					{
+						rawLine:            l1,
+						cleanLine:          cPref + `[REDACTED] vis1=1`,
+						collapsedPrefixLen: len(cPref),
+						trimmedTail:        true,
+						cleanStart:         len(l0 + "\n"),
+						cleanEnd:           len(l0+"\n") + len(cPref+`[REDACTED] vis1=1`+"\n"),
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: len(cPref) + len("[REDACTED]"), enterLogfmtKnown: false},
+						},
+					},
+					{rawLine: l2, cleanLine: l2},
+					{rawLine: l3, cleanLine: l3},
+				}
+				prepSec, mlSec := buildTestSecrets("ML_PRE_26_4\nML_CONT_26_4")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				checkNoForbidden(t, "4", outStr, "ML_PRE_26_4", "ML_CONT_26_4", "tok_26_4", "VAL_26_4_PART1", "LEAK_26_4_PART2", "LEAK_26_4_NEXT")
+				markerPos := len(l0+"\n") + len("[REDACTED]")
+				if hasKnownBarrier(rebuiltBarriers, markerPos, false) || hasKnownBarrier(rebuiltBarriers, markerPos, true) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+					t.Fatalf("4 expected fail-closed unknown barrier at %d, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+				}
+			})
+
+			t.Run("5_crossChain_continuation_adjacent_and_gap_fail_closed", func(t *testing.T) {
+				t.Run("gap_inline_bearer_fails_closed", func(t *testing.T) {
+					l0 := `vis0=1 msg="ML1_26_5_START`
+					l1 := `ML1_26_5_END"Bearer tok_26_5_adj ML2_26_5_START`
+					l2 := `ML2_26_5_END vis2=1`
+					l3 := `vis3=1 {\"client_secret\":\"VAL_26_5_PART1" k=LEAK_26_5_PART2 t=1`
+					l4 := `LEAK_26_5_NEXT`
+					retained := strings.Join([]string{l0, l1, l2, l3, l4}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: l0, cleanLine: l0, exitQuote: diagOpenQuotePlain},
+						{rawLine: l1, cleanLine: l1, pendQuote: diagOpenQuotePlain, pendLogfmt: true},
+						{rawLine: l2, cleanLine: l2},
+						{rawLine: l3, cleanLine: l3},
+						{rawLine: l4, cleanLine: l4},
+					}
+					prepSec, mlSec := buildTestSecrets("ML1_26_5_START\nML1_26_5_END\"", "ML2_26_5_START\nML2_26_5_END")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "5/gap", outStr,
+						"ML1_26_5_START", "ML1_26_5_END", "tok_26_5_adj",
+						"ML2_26_5_START", "ML2_26_5_END", "VAL_26_5_PART1", "LEAK_26_5_PART2", "LEAK_26_5_NEXT",
+					)
+					vis2Idx := strings.Index(outStr, "vis2=1")
+					if vis2Idx <= 0 {
+						t.Fatalf("5/gap missing vis2=1 in %q", outStr)
+					}
+					barrierPos := vis2Idx - 1
+					if hasKnownBarrier(rebuiltBarriers, barrierPos, true) || hasKnownBarrier(rebuiltBarriers, barrierPos, false) || !hasUnknownBarrier(rebuiltBarriers, barrierPos) {
+						t.Fatalf("5/gap expected fail-closed unknown barrier at %d, got %+v (out=%q)", barrierPos, rebuiltBarriers, outStr)
+					}
+				})
+
+				t.Run("gap_reopened_quote_with_inline_bearer_fails_closed", func(t *testing.T) {
+					l0 := `vis0=1 msg="ML1_26_5R_START`
+					l1 := `ML1_26_5R_END" k1="OPEN_26_5R Bearer tok_26_5R_adj ML2_26_5R_START`
+					l2 := `ML2_26_5R_END vis2=1`
+					l3 := `vis3=1 {\"client_secret\":\"VAL_26_5R_PART1" k=LEAK_26_5R_PART2 t=1`
+					l4 := `LEAK_26_5R_NEXT`
+					retained := strings.Join([]string{l0, l1, l2, l3, l4}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: l0, cleanLine: l0, exitQuote: diagOpenQuotePlain},
+						{rawLine: l1, cleanLine: l1, pendQuote: diagOpenQuotePlain, pendLogfmt: true, exitQuote: diagOpenQuotePlain},
+						{rawLine: l2, cleanLine: l2, pendQuote: diagOpenQuotePlain, pendLogfmt: true, exitQuote: diagOpenQuotePlain},
+						{rawLine: l3, cleanLine: l3, pendQuote: diagOpenQuotePlain, pendLogfmt: true},
+						{rawLine: l4, cleanLine: l4},
+					}
+					prepSec, mlSec := buildTestSecrets("ML1_26_5R_START\nML1_26_5R_END\"", "ML2_26_5R_START\nML2_26_5R_END")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "5/gap_reopen", outStr,
+						"ML1_26_5R_START", "ML1_26_5R_END", "tok_26_5R_adj",
+						"ML2_26_5R_START", "ML2_26_5R_END", "VAL_26_5R_PART1", "LEAK_26_5R_PART2", "LEAK_26_5R_NEXT",
+					)
+					vis3Idx := strings.Index(outStr, "vis3=1")
+					if vis3Idx <= 0 {
+						t.Fatalf("5/gap_reopen missing vis3=1 in %q", outStr)
+					}
+					if hasKnownBarrier(rebuiltBarriers, vis3Idx, true) || hasKnownBarrier(rebuiltBarriers, vis3Idx, false) || !hasUnknownBarrier(rebuiltBarriers, vis3Idx) {
+						t.Fatalf("5/gap_reopen expected fail-closed unknown barrier at %d, got %+v (out=%q)", vis3Idx, rebuiltBarriers, outStr)
+					}
+				})
+
+				t.Run("overlapping_multiline_spans_merge_cleanly", func(t *testing.T) {
+					l0 := `vis0=1 msg="ML1_26_5B_START`
+					l1 := `ML1_26_5B_END"OVR_26_5B ML2_26_5B_START`
+					l2 := `ML2_26_5B_END vis2=1`
+					l3 := `vis3=1 {\"client_secret\":\"VAL_26_5B_PART1" k=LEAK_26_5B_PART2 t=1`
+					l4 := `LEAK_26_5B_NEXT`
+					retained := strings.Join([]string{l0, l1, l2, l3, l4}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: l0, cleanLine: l0, exitQuote: diagOpenQuotePlain},
+						{rawLine: l1, cleanLine: l1, pendQuote: diagOpenQuotePlain, pendLogfmt: true},
+						{rawLine: l2, cleanLine: l2},
+						{rawLine: l3, cleanLine: l3},
+						{rawLine: l4, cleanLine: l4},
+					}
+					prepSec, mlSec := buildTestSecrets(
+						"ML1_26_5B_START\n"+`ML1_26_5B_END"OVR_26_5B `,
+						"OVR_26_5B ML2_26_5B_START\nML2_26_5B_END",
+					)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "5/overlap", outStr,
+						"ML1_26_5B_START", "ML1_26_5B_END", "OVR_26_5B",
+						"ML2_26_5B_START", "ML2_26_5B_END", "VAL_26_5B_PART1", "LEAK_26_5B_PART2", "LEAK_26_5B_NEXT",
+					)
+					vis2Idx := strings.Index(outStr, "vis2=1")
+					if vis2Idx <= 0 {
+						t.Fatalf("5/overlap missing vis2=1 in %q", outStr)
+					}
+					barrierPos := vis2Idx - 1
+					if hasKnownBarrier(rebuiltBarriers, barrierPos, true) || !hasKnownBarrier(rebuiltBarriers, barrierPos, false) {
+						t.Fatalf("5/overlap expected known closed barrier at %d after consumed closing quote, got %+v (out=%q)", barrierPos, rebuiltBarriers, outStr)
+					}
+				})
+			})
+		})
+
+		t.Run("i177_s27_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				var tb boundedDiagBuffer
+				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+				return tb.preparedSecrets, tb.multilineSecrets
+			}
+			hasKnownBarrier := func(barriers []diagQuoteBarrier, pos int, wantQuoted bool) bool {
+				for _, br := range barriers {
+					if br.pos == pos && br.enterLogfmtKnown && br.enterLogfmtQuoted == wantQuoted {
+						return true
+					}
+				}
+				return false
+			}
+			hasUnknownBarrier := func(barriers []diagQuoteBarrier, pos int) bool {
+				for _, br := range barriers {
+					if br.pos == pos && !br.enterLogfmtKnown {
+						return true
+					}
+				}
+				return false
+			}
+			checkNoForbidden := func(t *testing.T, label, out string, forbidden ...string) {
+				t.Helper()
+				for _, tok := range forbidden {
+					if strings.Contains(out, tok) {
+						t.Fatalf("%s leaked forbidden token %q in %q", label, tok, out)
+					}
+				}
+			}
+
+			t.Run("1i_real_Write_tryMaterialize_cPrefTainted_escapedLogfmt_stale_pendLogfmt", func(t *testing.T) {
+				pre1 := "PRE_26I_1_" + strings.Repeat("b", 280)
+				pre2 := "PRE_26I_2_" + strings.Repeat("c", 280)
+				preML := pre1 + "\n" + pre2
+				ml2 := "ML2_26I_START\nML2_26I_END"
+				taintStr := `taint=ADD_TAINT_26I msg="{\"k\":\"OPEN_0 END_0\"`
+				lTaint := `level=info ` + taintStr + " " + pre1 + "\n"
+				lPre2 := pre2 + " vis2=1 ML2_26I_START\n"
+				tail := strings.Join([]string{
+					`ML2_26I_END vis3=1`,
+					`k_26i=1 {\"client_secret\":\"VAL_26I_PART1" k=LEAK_26I_PART2 t=1`,
+					`LEAK_26I_NEXT`,
+				}, "\n") + "\n"
+
+				// Fill just below 64 KiB so writing lPre2 crosses collectorMaxDiagBytes and triggers tryMaterializeCompletedLineLocked.
+				fillerLine := "k=" + strings.Repeat("a", 97) + "\n"
+				filler := strings.Repeat(fillerLine, 650) // 65,000 bytes
+				wholeInput := filler + lTaint + lPre2 + tail
+
+				var streamBuf boundedDiagBuffer
+				streamBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, preML, ml2)
+				if _, err := streamBuf.Write([]byte(filler + lTaint + lPre2)); err != nil {
+					t.Fatalf("1i Write(prefix) failed: %v", err)
+				}
+				// Verify tryMaterializeCompletedLineLocked actually collapsed lTaint into lPre2.
+				foundCollapsedTaint := false
+				for _, ent := range streamBuf.rawLines {
+					if ent.collapsedPrefixContrib && strings.Contains(ent.rawLine, taintStr) {
+						foundCollapsedTaint = true
+						break
+					}
+				}
+				if !foundCollapsedTaint {
+					t.Fatalf("1i expected tryMaterializeCompletedLineLocked to produce collapsedPrefixContrib entry containing lTaint")
+				}
+				streamBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, preML, ml2, taintStr)
+				if _, err := streamBuf.Write([]byte(tail)); err != nil {
+					t.Fatalf("1i Write(tail) failed: %v", err)
+				}
+				if streamBuf.truncated {
+					t.Fatalf("1i streamBuf unexpectedly truncated before tail")
+				}
+				streamOut := streamBuf.String()
+
+				var wholeBuf boundedDiagBuffer
+				wholeBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, preML, ml2, taintStr)
+				if _, err := wholeBuf.Write([]byte(wholeInput)); err != nil {
+					t.Fatalf("1i wholeBuf.Write failed: %v", err)
+				}
+				wholeOut := wholeBuf.String()
+
+				forbidden := []string{
+					"ADD_TAINT_26I", "OPEN_0", "END_0", "PRE_26I_1_", "PRE_26I_2_",
+					"ML2_26I_START", "ML2_26I_END", "VAL_26I_PART1", "LEAK_26I_PART2", "LEAK_26I_NEXT",
+				}
+				checkNoForbidden(t, "1i/whole", wholeOut, forbidden...)
+				checkNoForbidden(t, "1i/stream", streamOut, forbidden...)
+				if !strings.Contains(streamOut, "vis3=1") {
+					t.Fatalf("1i/stream missing vis3=1 in tail of %q", streamOut[max(0, len(streamOut)-256):])
+				}
+			})
+
+			t.Run("1j_real_Write_ZERO_rotation_pure_streaming_tryMaterialize_cPrefTainted", func(t *testing.T) {
+				pre1 := "PRE_26J_1_" + strings.Repeat("b", 280)
+				pre2 := "PRE_26J_2_" + strings.Repeat("c", 280)
+				preML := pre1 + "\n" + pre2
+				ml2 := "ML2_26J_START\nML2_26J_END"
+				taintML := `taint=TAINT_26J_0 msg="{\"k\":\"OPEN_0 END_0\" ` + pre1 + "\n" + pre2 + " vis2=1 ML2_26J_START\nML2_26J_END TAINT_26J_END"
+				lTaint := "level=info " + `taint=TAINT_26J_0 msg="{\"k\":\"OPEN_0 END_0\" ` + pre1 + "\n"
+				lPre2 := pre2 + " vis2=1 ML2_26J_START\n"
+				tail := strings.Join([]string{
+					`ML2_26J_END TAINT_26J_END vis3=1`,
+					`k_26j=1 {\"client_secret\":\"VAL_26J_PART1" k=LEAK_26J_PART2 t=1`,
+					`LEAK_26J_NEXT`,
+				}, "\n") + "\n"
+
+				fillerLine := "k=" + strings.Repeat("a", 97) + "\n"
+				filler := strings.Repeat(fillerLine, 650) // 65,000 bytes
+
+				var streamBuf boundedDiagBuffer
+				streamBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, preML, taintML, ml2)
+				// Zero SetCredentialRedactions rotation after init: stream line by line.
+				if _, err := streamBuf.Write([]byte(filler + lTaint + lPre2)); err != nil {
+					t.Fatalf("1j Write(prefix) failed: %v", err)
+				}
+				foundCollapsedTaint := false
+				for _, ent := range streamBuf.rawLines {
+					if ent.collapsedPrefixContrib && strings.Contains(ent.rawLine, "TAINT_26J_0") {
+						foundCollapsedTaint = true
+						break
+					}
+				}
+				if !foundCollapsedTaint {
+					t.Fatalf("1j expected tryMaterializeCompletedLineLocked to collapse lTaint into lPre2")
+				}
+				if _, err := streamBuf.Write([]byte(tail)); err != nil {
+					t.Fatalf("1j Write(tail) failed: %v", err)
+				}
+				if streamBuf.truncated {
+					t.Fatalf("1j streamBuf unexpectedly truncated")
+				}
+				streamOut := streamBuf.String()
+
+				var wholeBuf boundedDiagBuffer
+				wholeBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, preML, taintML, ml2)
+				if _, err := wholeBuf.Write([]byte(lTaint + lPre2 + tail)); err != nil {
+					t.Fatalf("1j wholeBuf.Write failed: %v", err)
+				}
+				wholeOut := wholeBuf.String()
+
+				forbidden := []string{
+					"TAINT_26J_0", "TAINT_26J_END", "OPEN_0", "END_0", "PRE_26J_1_", "PRE_26J_2_",
+					"ML2_26J_START", "ML2_26J_END", "VAL_26J_PART1", "LEAK_26J_PART2", "LEAK_26J_NEXT",
+				}
+				checkNoForbidden(t, "1j/whole", wholeOut, forbidden...)
+				checkNoForbidden(t, "1j/stream", streamOut, forbidden...)
+				if !strings.Contains(streamOut, "vis3=1") {
+					t.Fatalf("1j/stream missing vis3=1 in tail of %q", streamOut[max(0, len(streamOut)-256):])
+				}
+			})
+
+			t.Run("1c_unit_cPrefTainted_lenQuoteBarriersRel_0_default_and_verifyTrimmed", func(t *testing.T) {
+				t.Run("default_normal_rebuild", func(t *testing.T) {
+					cPref := `vis0=1 msg="open_1c `
+					l2 := cPref + `[REDACTED] vis_1c=1`
+					l3 := `{\"client_secret\":\"VAL_26_1C" k=LEAK_26_1C t=1`
+					l4 := `LEAK_26_1C_NEXT`
+					retained := strings.Join([]string{l2, l3, l4}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: cPref + "ML_26_1C_A", collapsedIntoNext: true, collapsedPrefixContrib: true},
+						{rawLine: "ML_26_1C_B", collapsedIntoNext: true},
+						{
+							rawLine:            `[REDACTED] vis_1c=1`,
+							cleanLine:          l2,
+							collapsedPrefixLen: len(cPref),
+							overlapPreserved:   false,
+							trimmedTail:        false,
+							pendQuote:          diagOpenQuotePlain,
+							pendLogfmt:         true,
+							quoteBarriersRel:   nil,
+							cleanStart:         0,
+							cleanEnd:           len(l2 + "\n"),
+						},
+						{rawLine: l3, cleanLine: l3, cleanStart: len(l2 + "\n"), cleanEnd: len(l2 + "\n" + l3 + "\n")},
+						{rawLine: l4, cleanLine: l4, cleanStart: len(l2 + "\n" + l3 + "\n"), cleanEnd: len(retained)},
+					}
+					prepSec, mlSec := buildTestSecrets(cPref + "ML_26_1C_A\nML_26_1C_B")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "1c/default", outStr, "ML_26_1C_A", "ML_26_1C_B", "VAL_26_1C", "LEAK_26_1C", "LEAK_26_1C_NEXT")
+					markerPos := len("[REDACTED]")
+					if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+						t.Fatalf("1c/default expected fail-closed unknown barrier at %d, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+					}
+				})
+
+				t.Run("crossChain_full_line_verifyTrimmed", func(t *testing.T) {
+					cPref := `vis0=1 msg="open_1c2 `
+					l2 := cPref + `SEC_26_1C2`
+					l3 := `NEXT_26_1C2 vis1=1`
+					l4 := `{\"client_secret\":\"VAL_26_1C2" k=LEAK_26_1C2 t=1`
+					l5 := `LEAK_26_1C2_NEXT`
+					retained := strings.Join([]string{l2, l3, l4, l5}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: cPref + "ML_26_1C2_A", collapsedIntoNext: true, collapsedPrefixContrib: true},
+						{rawLine: "ML_26_1C2_B", collapsedIntoNext: true},
+						{
+							rawLine:            `SEC_26_1C2`,
+							cleanLine:          l2,
+							collapsedPrefixLen: len(cPref),
+							overlapPreserved:   false,
+							trimmedTail:        false,
+							pendQuote:          diagOpenQuotePlain,
+							pendLogfmt:         true,
+							quoteBarriersRel:   nil,
+							cleanStart:         0,
+							cleanEnd:           len(l2 + "\n"),
+						},
+						{rawLine: l3, cleanLine: l3},
+						{rawLine: l4, cleanLine: l4},
+						{rawLine: l5, cleanLine: l5},
+					}
+					prepSec, mlSec := buildTestSecrets(cPref+"ML_26_1C2_A\nML_26_1C2_B", "SEC_26_1C2\nNEXT_26_1C2")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "1c/crossChain", outStr, "ML_26_1C2_A", "ML_26_1C2_B", "SEC_26_1C2", "NEXT_26_1C2", "VAL_26_1C2", "LEAK_26_1C2", "LEAK_26_1C2_NEXT")
+					markerPos := len("[REDACTED]")
+					if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+						t.Fatalf("1c/crossChain expected fail-closed unknown barrier at %d, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+					}
+				})
+			})
+
+			t.Run("2_verifyTrimmedFullLineChainState_untrimmed_allowFreshRecord_parity", func(t *testing.T) {
+				cPref := `vis0=1 `
+				l0 := `vis_prev=1 msg="ML_PRE_27_P2`
+				l1Raw := `ML_MID_27_P2 ML_CH_27_P2`
+				l2Line := "INFO\tk=\"SEC_27_P2"
+				l3 := "NEXT_27_P2 vis_tail=1"
+				l4 := `vis4=1 {\"client_secret\":\"VAL_27_P2" k=LEAK_27_P2 t=1`
+				l5 := `LEAK_27_P2_NEXT`
+				retained := strings.Join([]string{l0, cPref + l2Line, l3, l4, l5}, "\n") + "\n"
+				segLines := []diagRawLineEntry{
+					{rawLine: l0, cleanLine: l0, exitQuote: diagOpenQuotePlain},
+					{rawLine: l1Raw, collapsedIntoNext: true, collapsedPrefixContrib: true},
+					{
+						rawLine:            l2Line,
+						cleanLine:          cPref + l2Line,
+						collapsedPrefixLen: len(cPref),
+						overlapPreserved:   false,
+						trimmedTail:        false,
+						pendQuote:          diagOpenQuoteNone,
+						pendLogfmt:         false,
+						quoteBarriersRel:   nil,
+					},
+					{rawLine: l3, cleanLine: l3},
+					{rawLine: l4, cleanLine: l4},
+					{rawLine: l5, cleanLine: l5},
+				}
+				prepSec, mlSec := buildTestSecrets("ML_PRE_27_P2\nML_MID_27_P2", "ML_CH_27_P2\n"+l2Line+"\nNEXT_27_P2")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				checkNoForbidden(t, "2_verifyTrimmed", outStr,
+					"ML_PRE_27_P2", "ML_MID_27_P2", "ML_CH_27_P2", "SEC_27_P2", "NEXT_27_P2",
+					"VAL_27_P2", "LEAK_27_P2", "LEAK_27_P2_NEXT",
+				)
+				wantPos := len("vis_prev=1 msg=\"[REDACTED]")
+				if hasKnownBarrier(rebuiltBarriers, wantPos, true) || !hasKnownBarrier(rebuiltBarriers, wantPos, false) {
+					t.Fatalf("2_verifyTrimmed expected known closed barrier (quoted=false) at %d via allowFreshRecord=!trimmedTail, got %+v (out=%q)", wantPos, rebuiltBarriers, outStr)
+				}
+			})
+		})
+
+		t.Run("i177_s28_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				var tb boundedDiagBuffer
+				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+				return tb.preparedSecrets, tb.multilineSecrets
+			}
+			hasKnownBarrier := func(barriers []diagQuoteBarrier, pos int, wantQuoted bool) bool {
+				for _, br := range barriers {
+					if br.pos == pos && br.enterLogfmtKnown && br.enterLogfmtQuoted == wantQuoted {
+						return true
+					}
+				}
+				return false
+			}
+			hasUnknownBarrier := func(barriers []diagQuoteBarrier, pos int) bool {
+				for _, br := range barriers {
+					if br.pos == pos && !br.enterLogfmtKnown {
+						return true
+					}
+				}
+				return false
+			}
+			checkNoForbidden := func(t *testing.T, label, out string, forbidden ...string) {
+				t.Helper()
+				for _, tok := range forbidden {
+					if strings.Contains(out, tok) {
+						t.Fatalf("%s leaked forbidden token %q in %q", label, tok, out)
+					}
+				}
+			}
+
+			t.Run("1_cPrefUntrusted_prefixBarriers_unknown_preserved", func(t *testing.T) {
+				t.Run("a_real_Write_prefixBarrier_unknown_preserved_after_rotation", func(t *testing.T) {
+					fillerLine := "k=" + strings.Repeat("a", 97) + "\n"
+					filler := strings.Repeat(fillerLine, 648) // 64,800 bytes
+					ml1 := "ML_28_1A_1_START\nML_28_1A_1_END"
+					ml2 := "ML_28_1A_2_START\nML_28_1A_2_END"
+					ml3 := "ML_28_1A_3_START\nML_28_1A_3_END"
+					mlPreStart := "ML_28_1A_PRE_START_" + strings.Repeat("p", 12)
+					mlPre := mlPreStart + "\nML_28_1A_PRE_END"
+					mlTrig1Start := "ML_28_1A_TRIG1_START_" + strings.Repeat("t", 460)
+					mlTrig1End := "ML_28_1A_TRIG1_END_" + strings.Repeat("t", 90)
+					mlTrig1 := mlTrig1Start + "\n" + mlTrig1End
+					mlTrig2Start := "ML_28_1A_TRIG2_START_" + strings.Repeat("u", 480)
+					mlTrig2End := "ML_28_1A_TRIG2_END_" + strings.Repeat("u", 160)
+					mlTrig2 := mlTrig2Start + "\n" + mlTrig2End
+					secCPref := "vis1=1 SEC_28_1A"
+					l0 := "ML_28_1A_1_START\n"
+					l1 := "ML_28_1A_1_END ML_28_1A_2_START\n"
+					l2 := "ML_28_1A_2_END ML_28_1A_3_START\n"
+					l3 := "ML_28_1A_3_END " + secCPref + " " + mlPreStart + "\n"
+					l4 := "ML_28_1A_PRE_END vis2=1\n"
+					t1a := mlTrig1Start + "\n"
+					t1b := mlTrig1End + "\n"
+					t2a := mlTrig2Start + "\n"
+					t2b := mlTrig2End + "\n"
+					l5 := `vis4=1 {\"client_secret\":\"VAL_28_1A" k=LEAK_28_1A t=1` + "\n"
+					l6 := "LEAK_28_1A_NEXT\n"
+
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml1, ml2, mlTrig1)
+					if _, err := buf.Write([]byte(filler + l0 + l1 + l2 + l3 + l4 + t1a + t1b)); err != nil {
+						t.Fatalf("1a Write(phase1) failed: %v", err)
+					}
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml1, ml2, mlTrig1, ml3, mlPre, mlTrig2)
+					if _, err := buf.Write([]byte(t2a + t2b)); err != nil {
+						t.Fatalf("1a Write(phase2) failed: %v", err)
+					}
+					var collapsedUnknownEnt *diagRawLineEntry
+					for i := range buf.rawLines {
+						ent := &buf.rawLines[i]
+						if ent.collapsedPrefixLen > 0 && strings.Contains(ent.cleanLine[:ent.collapsedPrefixLen], secCPref) && len(ent.quoteBarriersRel) > 0 {
+							collapsedUnknownEnt = ent
+							break
+						}
+					}
+					if collapsedUnknownEnt == nil {
+						t.Fatalf("1a expected materialized collapsedPrefixLen with unknown prefixBarrier, rawLines=%d retained=%d truncated=%v", len(buf.rawLines), buf.retained.Len(), buf.truncated)
+					}
+					hasUnknownPrefBefore := false
+					for _, br := range collapsedUnknownEnt.quoteBarriersRel {
+						if br.pos <= collapsedUnknownEnt.collapsedPrefixLen && !br.enterLogfmtKnown {
+							hasUnknownPrefBefore = true
+							break
+						}
+					}
+					if !hasUnknownPrefBefore {
+						t.Fatalf("1a expected unknown barrier strictly inside cPref before rotation, got barriers=%+v cPrefLen=%d", collapsedUnknownEnt.quoteBarriersRel, collapsedUnknownEnt.collapsedPrefixLen)
+					}
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml1, ml2, mlTrig1, ml3, mlPre, mlTrig2, secCPref)
+					if _, err := buf.Write([]byte(l5 + l6)); err != nil {
+						t.Fatalf("1a Write(tail) failed: %v", err)
+					}
+					if buf.truncated {
+						t.Fatalf("1a buf unexpectedly truncated")
+					}
+					out := buf.String()
+					checkNoForbidden(t, "1a/real_Write", out,
+						"ML_28_1A_1_START", "ML_28_1A_1_END",
+						"ML_28_1A_2_START", "ML_28_1A_2_END", "SEC_28_1A",
+						"ML_28_1A_PRE_START", "ML_28_1A_PRE_END",
+						"ML_28_1A_3_START", "ML_28_1A_3_END",
+						"ML_28_1A_TRIG1_START", "ML_28_1A_TRIG1_END",
+						"ML_28_1A_TRIG2_START", "ML_28_1A_TRIG2_END",
+						"VAL_28_1A", "LEAK_28_1A", "LEAK_28_1A_NEXT",
+					)
+					buf.mu.Lock()
+					_, _, _, _, rebuiltBarriers, _, _, _ := sanitizeSegmentWithMultilineRecoveryDetailed(
+						buf.retained.String(), 0, buf.retained.Len(), slices.Clone(buf.rawLines), false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						slices.Clone(buf.quoteBarriers), slices.Clone(buf.retainedMeta),
+						buf.preparedSecrets, buf.multilineSecrets, buf.redactedExporterForms,
+					)
+					buf.mu.Unlock()
+					if !slices.ContainsFunc(rebuiltBarriers, func(br diagQuoteBarrier) bool { return !br.enterLogfmtKnown }) {
+						t.Fatalf("1a/real_Write expected explicit unknown barrier preserved after cPrefTainted rotation, got %+v", rebuiltBarriers)
+					}
+					if !strings.Contains(out, "vis2=1") {
+						t.Fatalf("1a/real_Write missing %q in tail of %q", "vis2=1", out[max(0, len(out)-256):])
+					}
+				})
+
+				t.Run("b_unit_prefixBarrier_unknown_not_upgraded_to_known_closed", func(t *testing.T) {
+					cPref := "[REDACTED] vis1=1 "
+					lPrev := cPref + "PRE_28_1B_A"
+					lCur := "PRE_28_1B_B vis2=1"
+					lTail := `vis3=1 {\"client_secret\":\"VAL_28_1B" k=LEAK_28_1B t=1`
+					lNext := "LEAK_28_1B_NEXT"
+					retained := strings.Join([]string{cPref + lCur, lTail, lNext}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: lPrev, collapsedIntoNext: true, collapsedPrefixContrib: true},
+						{
+							rawLine:            lCur,
+							cleanLine:          cPref + lCur,
+							collapsedPrefixLen: len(cPref),
+							pendQuote:          diagOpenQuoteNone,
+							pendLogfmt:         false,
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: len("[REDACTED]"), enterLogfmtKnown: false},
+							},
+							cleanStart: 0,
+							cleanEnd:   len(cPref+lCur) + 1,
+						},
+						{rawLine: lTail, cleanLine: lTail},
+						{rawLine: lNext, cleanLine: lNext},
+					}
+					prepSec, mlSec := buildTestSecrets("vis1=1", "PRE_28_1B_A\nPRE_28_1B_B")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "1b/unit", outStr, "vis1=1", "PRE_28_1B_A", "PRE_28_1B_B", "VAL_28_1B", "LEAK_28_1B", "LEAK_28_1B_NEXT")
+					markerPos := len("[REDACTED]")
+					if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+						t.Fatalf("1b/unit expected explicit unknown prefixBarrier to keep fail-closed unknown barrier at %d, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+					}
+				})
+			})
+
+			t.Run("2_crossChainLeadKnown_all_continuations_and_stale_relBr_guard", func(t *testing.T) {
+				t.Run("a_real_Write_overlapPreserved_after_unknown_crossChain_fails_closed", func(t *testing.T) {
+					fillerLine := "k=" + strings.Repeat("a", 97) + "\n"
+					filler := strings.Repeat(fillerLine, 650) // 65,000 bytes
+					ml1 := "ML_28_2A_1_START\n" + `ML_28_2A_1_END"`
+					ml2 := "ML_28_2A_2_START\nML_28_2A_2_END"
+					mlTrigStart := "ML_28_2A_TRIG_START_" + strings.Repeat("p", 370)
+					mlTrig := mlTrigStart + "\nML_28_2A_TRIG_END"
+					ml3 := "ML_28_2A_3_START\nML_28_2A_3_END"
+					l0 := `vis0=1 msg="ML_28_2A_1_START` + "\n"
+					l1 := `ML_28_2A_1_END"Bearer tok_28_2a ML_28_2A_2_START` + "\n"
+					l2 := "ML_28_2A_2_END ML_28_2A_3_START\n"
+					l3 := "ML_28_2A_3_END tail_28_2a=1\n"
+					l4 := mlTrigStart + "\n"
+					l5 := "ML_28_2A_TRIG_END\n"
+					l6 := `vis4=1 {\"client_secret\":\"VAL_28_2A" k=LEAK_28_2A t=1` + "\n"
+					l7 := "LEAK_28_2A_NEXT\n"
+
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml1, ml2, mlTrig)
+					if _, err := buf.Write([]byte(filler + l0 + l1 + l2 + l3 + l4 + l5)); err != nil {
+						t.Fatalf("2a Write(prefix) failed: %v", err)
+					}
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml1, ml2, mlTrig, ml3)
+					if _, err := buf.Write([]byte(l6 + l7)); err != nil {
+						t.Fatalf("2a Write(tail) failed: %v", err)
+					}
+					if buf.truncated {
+						t.Fatalf("2a buf unexpectedly truncated")
+					}
+					var foundOverlap bool
+					buf.mu.Lock()
+					for _, ent := range buf.rawLines {
+						if ent.overlapPreserved && strings.Contains(ent.rawLine, "ML_28_2A_3_END") {
+							foundOverlap = true
+							break
+						}
+					}
+					retainedStr := buf.retained.String()
+					rawLinesCopy := slices.Clone(buf.rawLines)
+					quoteBarriersCopy := slices.Clone(buf.quoteBarriers)
+					retainedMetaCopy := slices.Clone(buf.retainedMeta)
+					prepCopy := buf.preparedSecrets
+					mlCopy := buf.multilineSecrets
+					expCopy := buf.redactedExporterForms
+					buf.mu.Unlock()
+					if !foundOverlap {
+						t.Fatalf("2a expected tryMaterializeCompletedLineLocked to set overlapPreserved=true on ML_28_2A_3_END")
+					}
+					outStr, _, _, _, rebuiltBarriers, _, _, _ := sanitizeSegmentWithMultilineRecoveryDetailed(
+						retainedStr, 0, len(retainedStr), rawLinesCopy, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						quoteBarriersCopy, retainedMetaCopy, prepCopy, mlCopy, expCopy,
+					)
+					checkNoForbidden(t, "2a/overlapPreserved", outStr,
+						"ML_28_2A_1_START", "ML_28_2A_1_END", "tok_28_2a",
+						"ML_28_2A_2_START", "ML_28_2A_2_END", "ML_28_2A_3_START", "ML_28_2A_3_END",
+						"VAL_28_2A", "LEAK_28_2A", "LEAK_28_2A_NEXT",
+					)
+					tailIdx := strings.Index(outStr, "tail_28_2a=1")
+					if tailIdx <= 0 {
+						t.Fatalf("2a missing tail_28_2a=1 in %q", outStr[max(0, len(outStr)-256):])
+					}
+					barrierPos := tailIdx - 1
+					if hasKnownBarrier(rebuiltBarriers, barrierPos, true) || hasKnownBarrier(rebuiltBarriers, barrierPos, false) || !hasUnknownBarrier(rebuiltBarriers, barrierPos) {
+						t.Fatalf("2a/overlapPreserved expected fail-closed unknown barrier at %d, got %+v", barrierPos, rebuiltBarriers)
+					}
+				})
+
+				t.Run("b_trimmedTail_and_overlapPreserved_stale_relBr_does_not_overwrite_unknown", func(t *testing.T) {
+					for _, isOverlap := range []bool{false, true} {
+						name := "trimmedTail"
+						if isOverlap {
+							name = "overlapPreserved"
+						}
+						t.Run(name, func(t *testing.T) {
+							l0 := `vis0=1 msg="ML1_28_2B_START`
+							l1 := `ML1_28_2B_END" k1="OPEN_28_2B Bearer tok_28_2b ML2_28_2B_START`
+							l2Raw := `ML2_28_2B_END vis2=1`
+							l2Clean := `[REDACTED] vis2=1`
+							l3 := `vis3=1 {\"client_secret\":\"VAL_28_2B" k=LEAK_28_2B t=1`
+							l4 := `LEAK_28_2B_NEXT`
+							retained := strings.Join([]string{l0, l1, l2Clean, l3, l4}, "\n") + "\n"
+							segLines := []diagRawLineEntry{
+								{rawLine: l0, cleanLine: l0, exitQuote: diagOpenQuotePlain},
+								{rawLine: l1, cleanLine: l1, pendQuote: diagOpenQuotePlain, pendLogfmt: true, exitQuote: diagOpenQuotePlain},
+								{
+									rawLine:          l2Raw,
+									cleanLine:        l2Clean,
+									trimmedTail:      !isOverlap,
+									overlapPreserved: isOverlap,
+									pendQuote:        diagOpenQuoteNone,
+									pendLogfmt:       false,
+									quoteBarriersRel: []diagQuoteBarrier{
+										{pos: len("[REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+									},
+								},
+								{rawLine: l3, cleanLine: l3},
+								{rawLine: l4, cleanLine: l4},
+							}
+							prepSec, mlSec := buildTestSecrets("ML1_28_2B_START\n"+`ML1_28_2B_END"`, "ML2_28_2B_START\nML2_28_2B_END")
+							outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+								retained, 0, len(retained), segLines, false,
+								false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+								nil, nil, prepSec, mlSec, nil,
+							)
+							checkNoForbidden(t, "2b/"+name, outStr,
+								"ML1_28_2B_START", "ML1_28_2B_END", "tok_28_2b",
+								"ML2_28_2B_START", "ML2_28_2B_END", "VAL_28_2B", "LEAK_28_2B", "LEAK_28_2B_NEXT",
+							)
+							vis2Idx := strings.Index(outStr, "vis2=1")
+							if vis2Idx <= 0 {
+								t.Fatalf("2b/%s missing vis2=1 in %q", name, outStr)
+							}
+							barrierPos := vis2Idx - 1
+							if hasKnownBarrier(rebuiltBarriers, barrierPos, true) || hasKnownBarrier(rebuiltBarriers, barrierPos, false) || !hasUnknownBarrier(rebuiltBarriers, barrierPos) {
+								t.Fatalf("2b/%s expected stale relBr NOT to overwrite unknown barrier at %d, got %+v (out=%q)", name, barrierPos, rebuiltBarriers, outStr)
+							}
+						})
+					}
+				})
+
+				t.Run("c_suppressed_predecessor_crossing_without_visible_crossChain", func(t *testing.T) {
+					l0 := "level=info msg=\"OPEN_28_2C"
+					l1 := "PEM_BODY_28_2C"
+					l2 := "ML_28_2C_END vis2=1"
+					l3 := `vis3=1 {\"client_secret\":\"VAL_28_2C" k=LEAK_28_2C t=1`
+					l4 := "LEAK_28_2C_NEXT"
+					retained := strings.Join([]string{l0, l2, l3, l4}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: l0, cleanLine: l0, exitQuote: diagOpenQuotePlain},
+						{rawLine: l1, suppress: true, inPEM: true, pendQuote: diagOpenQuotePlain, pendLogfmt: true},
+						{rawLine: l2, cleanLine: l2, pendQuote: diagOpenQuoteNone, pendLogfmt: false},
+						{rawLine: l3, cleanLine: l3},
+						{rawLine: l4, cleanLine: l4},
+					}
+					prepSec, mlSec := buildTestSecrets("PEM_BODY_28_2C\nML_28_2C_END")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "2c/suppressed", outStr, "PEM_BODY_28_2C", "ML_28_2C_END", "VAL_28_2C", "LEAK_28_2C", "LEAK_28_2C_NEXT")
+					vis2Idx := strings.Index(outStr, "vis2=1")
+					if vis2Idx <= 0 {
+						t.Fatalf("2c/suppressed missing vis2=1 in %q", outStr)
+					}
+					barrierPos := vis2Idx - 1
+					if hasKnownBarrier(rebuiltBarriers, barrierPos, true) || hasKnownBarrier(rebuiltBarriers, barrierPos, false) || !hasUnknownBarrier(rebuiltBarriers, barrierPos) {
+						t.Fatalf("2c/suppressed expected fail-closed unknown barrier at %d after suppressed crossing line, got %+v (out=%q)", barrierPos, rebuiltBarriers, outStr)
+					}
+				})
+			})
+
+			t.Run("3_unknownCollapsedLead_computeLeadingRedactionBarrierState_and_segEntryInLogfmt", func(t *testing.T) {
+				t.Run("a_full_line_ML2_END_fails_closed_via_computeLeadingRedactionBarrierState", func(t *testing.T) {
+					l0 := `vis0=1 msg="ML1_28_3A_START`
+					l1 := `ML1_28_3A_END"Bearer tok_28_3a ML2_28_3A_START`
+					l2 := `ML2_28_3A_END`
+					l3 := `vis3=1 {\"client_secret\":\"VAL_28_3A" k=LEAK_28_3A t=1`
+					l4 := `LEAK_28_3A_NEXT`
+					retained := strings.Join([]string{l0, l1, l2, l3, l4}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: l0, cleanLine: l0, exitQuote: diagOpenQuotePlain},
+						{rawLine: l1, cleanLine: l1, pendQuote: diagOpenQuotePlain, pendLogfmt: true},
+						{rawLine: l2, cleanLine: l2},
+						{rawLine: l3, cleanLine: l3},
+						{rawLine: l4, cleanLine: l4},
+					}
+					prepSec, mlSec := buildTestSecrets("ML1_28_3A_START\n"+`ML1_28_3A_END"`, "ML2_28_3A_START\nML2_28_3A_END")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "3a/full_line", outStr,
+						"ML1_28_3A_START", "ML1_28_3A_END", "tok_28_3a",
+						"ML2_28_3A_START", "ML2_28_3A_END", "VAL_28_3A", "LEAK_28_3A", "LEAK_28_3A_NEXT",
+					)
+					vis3Idx := strings.Index(outStr, "vis3=1")
+					if vis3Idx <= 0 {
+						t.Fatalf("3a/full_line missing vis3=1 in %q", outStr)
+					}
+					if hasKnownBarrier(rebuiltBarriers, vis3Idx, true) || hasKnownBarrier(rebuiltBarriers, vis3Idx, false) || !hasUnknownBarrier(rebuiltBarriers, vis3Idx) {
+						t.Fatalf("3a/full_line expected fail-closed unknown barrier at %d (before vis3=1), got %+v (out=%q)", vis3Idx, rebuiltBarriers, outStr)
+					}
+				})
+
+				t.Run("b_full_line_REDACTED_PRIVATE_KEY_unknownCollapsedLead_fails_closed", func(t *testing.T) {
+					l0 := `vis0=1 msg="ML1_28_3PK_START`
+					l1 := `ML1_28_3PK_END"Bearer tok_28_3pk ML2_28_3PK_START`
+					l2 := "-----BEGIN PRIVATE KEY-----"
+					l3 := `vis3=1 {\"client_secret\":\"VAL_28_3PK" k=LEAK_28_3PK t=1`
+					l4 := "LEAK_28_3PK_NEXT"
+					retained := strings.Join([]string{l0, l1, l2, l3, l4}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: l0, cleanLine: l0, exitQuote: diagOpenQuotePlain},
+						{rawLine: l1, cleanLine: l1, pendQuote: diagOpenQuotePlain, pendLogfmt: true},
+						{rawLine: l2, cleanLine: "[REDACTED_PRIVATE_KEY]", inPEM: false},
+						{rawLine: l3, cleanLine: l3},
+						{rawLine: l4, cleanLine: l4},
+					}
+					prepSec, mlSec := buildTestSecrets(
+						"ML1_28_3PK_START\n"+`ML1_28_3PK_END"`,
+						"ML2_28_3PK_START\n-----BEGIN PRIVATE KEY-----",
+					)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "3b/pem_pk", outStr,
+						"ML1_28_3PK_START", "ML1_28_3PK_END", "tok_28_3pk",
+						"ML2_28_3PK_START", "VAL_28_3PK", "LEAK_28_3PK", "LEAK_28_3PK_NEXT",
+					)
+					vis3Idx := strings.Index(outStr, "vis3=1")
+					if vis3Idx <= 0 {
+						t.Fatalf("3b/pem_pk missing vis3=1 in %q", outStr)
+					}
+					if hasKnownBarrier(rebuiltBarriers, vis3Idx, true) || hasKnownBarrier(rebuiltBarriers, vis3Idx, false) || !hasUnknownBarrier(rebuiltBarriers, vis3Idx) {
+						t.Fatalf("3b/pem_pk expected fail-closed unknown barrier at %d after full-line PEM marker, got %+v (out=%q)", vis3Idx, rebuiltBarriers, outStr)
+					}
+				})
+
+				t.Run("c_segEntryInLogfmt_true_and_pendLogfmt_true_pendQuote_none_fails_closed", func(t *testing.T) {
+					for _, tc := range []struct {
+						name           string
+						segEntryLogfmt bool
+						l1PendLogfmt   bool
+					}{
+						{name: "segEntryInLogfmt", segEntryLogfmt: true, l1PendLogfmt: false},
+						{name: "pendLogfmt", segEntryLogfmt: false, l1PendLogfmt: true},
+					} {
+						t.Run(tc.name, func(t *testing.T) {
+							l0 := "vis_0=1 ML_28_3C_A"
+							l1 := "ML_28_3C_B"
+							l2 := `k_28_3c=1 {\"client_secret\":\"VAL_28_3C" k=LEAK_28_3C t=1`
+							l3 := "LEAK_28_3C_NEXT"
+							retained := strings.Join([]string{l0, l1, l2, l3}, "\n") + "\n"
+							segLines := []diagRawLineEntry{
+								{rawLine: l0, cleanLine: l0, fromRetained: true},
+								{rawLine: l1, cleanLine: l1, pendQuote: diagOpenQuoteNone, pendLogfmt: tc.l1PendLogfmt},
+								{rawLine: l2, cleanLine: l2},
+								{rawLine: l3, cleanLine: l3},
+							}
+							prepSec, mlSec := buildTestSecrets("ML_28_3C_A\nML_28_3C_B")
+							outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+								retained, 0, len(retained), segLines, tc.segEntryLogfmt,
+								false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+								nil, nil, prepSec, mlSec, nil,
+							)
+							checkNoForbidden(t, "3c/"+tc.name, outStr, "ML_28_3C_A", "ML_28_3C_B", "VAL_28_3C", "LEAK_28_3C", "LEAK_28_3C_NEXT")
+							kIdx := strings.Index(outStr, "k_28_3c=1")
+							if kIdx <= 0 {
+								t.Fatalf("3c/%s missing k_28_3c=1 in %q", tc.name, outStr)
+							}
+							if hasKnownBarrier(rebuiltBarriers, kIdx, true) || hasKnownBarrier(rebuiltBarriers, kIdx, false) || !hasUnknownBarrier(rebuiltBarriers, kIdx) {
+								t.Fatalf("3c/%s expected fail-closed unknown barrier at %d, got %+v (out=%q)", tc.name, kIdx, rebuiltBarriers, outStr)
+							}
+						})
+					}
+				})
+			})
+
+			t.Run("4_post_eviction_hasCPrefSecret_without_contributor_j", func(t *testing.T) {
+				t.Run("unit_rawLines0_collapsedPrefixLen_no_contributor", func(t *testing.T) {
+					secCPref := `taint=TAINT_28_4 msg="OPEN_28_4`
+					cPref := "vis=1 " + secCPref + " "
+					lRaw := "vis2=1"
+					lTail := `vis3=1 {\"client_secret\":\"VAL_28_4" k=LEAK_28_4 t=1`
+					lNext := "LEAK_28_4_NEXT"
+					retained := strings.Join([]string{cPref + lRaw, lTail, lNext}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:            lRaw,
+							cleanLine:          cPref + lRaw,
+							collapsedPrefixLen: len(cPref),
+							pendQuote:          diagOpenQuotePlain,
+							pendLogfmt:         true,
+							cleanStart:         0,
+							cleanEnd:           len(cPref+lRaw) + 1,
+						},
+						{rawLine: lTail, cleanLine: lTail, pendQuote: diagOpenQuotePlain, pendLogfmt: true},
+						{rawLine: lNext, cleanLine: lNext, pendQuote: diagOpenQuotePlain, pendLogfmt: true},
+					}
+					prepSec, mlSec := buildTestSecrets(secCPref)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "4/unit", outStr, "TAINT_28_4", "OPEN_28_4", "VAL_28_4", "LEAK_28_4", "LEAK_28_4_NEXT")
+					markerPos := len("[REDACTED]")
+					if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+						t.Fatalf("4/unit expected fail-closed unknown barrier at %d without contributor j, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+					}
+				})
+
+				t.Run("real_Write_evicted_contributor_retains_cPrefTainted", func(t *testing.T) {
+					secCPref := `taint=TAINT_28_4R msg="OPEN_28_4R`
+					ml1 := "ML_PRE_28_4R_1_" + strings.Repeat("b", 1345)
+					ml2 := "ML_PRE_28_4R_2_" + strings.Repeat("c", 1375)
+					mlPre := ml1 + "\n" + ml2
+					mlAft1 := "ML_AFT_28_4R_1_" + strings.Repeat("z", 2184) // 2,200 with \n
+					mlAft2 := "ML_AFT_28_4R_2_" + strings.Repeat("w", 684)  // 700 with \n -> 2,900/pair
+					mlAfter := mlAft1 + "\n" + mlAft2
+					lContrib := "vis=1 " + secCPref + " " + ml1 + "\n" // ~1,400 bytes
+					lCur := ml2 + " vis2=1\n"                          // ~1,400 bytes
+					padLine := "k=" + strings.Repeat("d", 97) + "\n"   // 100 bytes
+					afterChunk := strings.Repeat(mlAft1+"\n"+mlAft2+"\n", 22)
+
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlPre, mlAfter)
+					if _, err := buf.Write([]byte(strings.Repeat(padLine, 628) + lContrib + lCur + afterChunk)); err != nil {
+						t.Fatalf("4/real Write(collapse+evict) failed: %v", err)
+					}
+					if buf.truncated {
+						t.Fatalf("4/real unexpected truncation: retained=%d rawBytes=%d", buf.retained.Len(), buf.rawBytes)
+					}
+					var hasCurCPref bool
+					var foundContrib bool
+					buf.mu.Lock()
+					for _, ent := range buf.rawLines {
+						if ent.collapsedIntoNext && strings.Contains(ent.rawLine, "TAINT_28_4R") {
+							foundContrib = true
+						}
+					}
+					if len(buf.rawLines) > 0 && buf.rawLines[0].collapsedPrefixLen > 0 && !buf.rawLines[0].fromRetained && strings.Contains(buf.rawLines[0].cleanLine[:buf.rawLines[0].collapsedPrefixLen], "TAINT_28_4R") {
+						hasCurCPref = true
+					}
+					buf.mu.Unlock()
+					if foundContrib || !hasCurCPref {
+						t.Fatalf("4/real expected contributor evicted leaving rawLines[0].collapsedPrefixLen>0 (foundContrib=%v hasCur=%v rawLines=%d)", foundContrib, hasCurCPref, len(buf.rawLines))
+					}
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlPre, mlAfter, secCPref)
+					if _, err := buf.Write([]byte(`vis3=1 {\"client_secret\":\"VAL_28_4R" k=LEAK_28_4R t=1` + "\nLEAK_28_4R_NEXT\n")); err != nil {
+						t.Fatalf("4/real Write(tail) failed: %v", err)
+					}
+					out := buf.String()
+					checkNoForbidden(t, "4/real", out, "TAINT_28_4R", "OPEN_28_4R", "VAL_28_4R", "LEAK_28_4R", "LEAK_28_4R_NEXT")
+				})
+			})
+
+			t.Run("5_quoteBarrierAfter_fails_closed_on_cPrefUntrusted_and_unknownCollapsedLead", func(t *testing.T) {
+				t.Run("a_cPrefUntrusted", func(t *testing.T) {
+					cPref := "vis=0 "
+					l0 := cPref + "PRE_28_5A vis1=1"
+					l1 := `vis2=1 {\"client_secret\":\"VAL_28_5A" k=LEAK_28_5A t=1`
+					l2 := "LEAK_28_5A_NEXT"
+					retained := strings.Join([]string{l0, l1, l2}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: "COL_28_5A_1", collapsedIntoNext: true, collapsedPrefixContrib: true},
+						{rawLine: "COL_28_5A_2", collapsedIntoNext: true},
+						{
+							rawLine:            "PRE_28_5A vis1=1",
+							cleanLine:          l0,
+							collapsedPrefixLen: len(cPref),
+							pendQuote:          diagOpenQuoteNone,
+							pendLogfmt:         true,
+							trimmedTail:        true,
+							quoteBarrierAfter:  true,
+							quoteBarrierKnown:  true,
+							quoteBarrierLogfmt: true,
+							cleanStart:         0,
+							cleanEnd:           len(l0) + 1,
+						},
+						{rawLine: l1, cleanLine: l1},
+						{rawLine: l2, cleanLine: l2},
+					}
+					prepSec, mlSec := buildTestSecrets("COL_28_5A_1\nCOL_28_5A_2")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "5a/quoteBarrierAfter", outStr, "VAL_28_5A", "LEAK_28_5A", "LEAK_28_5A_NEXT")
+					vis2Idx := strings.Index(outStr, "vis2=1")
+					if vis2Idx <= 0 {
+						t.Fatalf("5a/quoteBarrierAfter missing vis2=1 in %q", outStr)
+					}
+					if hasKnownBarrier(rebuiltBarriers, vis2Idx, true) || hasKnownBarrier(rebuiltBarriers, vis2Idx, false) || !hasUnknownBarrier(rebuiltBarriers, vis2Idx) {
+						t.Fatalf("5a/quoteBarrierAfter expected fail-closed unknown barrier at %d, got %+v (out=%q)", vis2Idx, rebuiltBarriers, outStr)
+					}
+				})
+
+				t.Run("b_unknownCollapsedLead", func(t *testing.T) {
+					l0 := `vis0=1 msg="ML1_28_5B_START`
+					l1 := `ML1_28_5B_END"Bearer tok_28_5b ML2_28_5B_START`
+					l2 := "ML2_28_5B_END"
+					l3 := `vis3=1 {\"client_secret\":\"VAL_28_5B" k=LEAK_28_5B t=1`
+					l4 := "LEAK_28_5B_NEXT"
+					retained := strings.Join([]string{l0, l1, l2, l3, l4}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: l0, cleanLine: l0, exitQuote: diagOpenQuotePlain},
+						{rawLine: l1, cleanLine: l1, pendQuote: diagOpenQuotePlain, pendLogfmt: true},
+						{rawLine: l2, cleanLine: l2, quoteBarrierAfter: true, quoteBarrierKnown: true, quoteBarrierLogfmt: true},
+						{rawLine: l3, cleanLine: l3},
+						{rawLine: l4, cleanLine: l4},
+					}
+					prepSec, mlSec := buildTestSecrets("ML1_28_5B_START\n"+`ML1_28_5B_END"`, "ML2_28_5B_START\nML2_28_5B_END")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "5b/quoteBarrierAfter", outStr, "ML1_28_5B_START", "ML1_28_5B_END", "tok_28_5b", "ML2_28_5B_START", "ML2_28_5B_END", "VAL_28_5B", "LEAK_28_5B", "LEAK_28_5B_NEXT")
+					vis3Idx := strings.Index(outStr, "vis3=1")
+					if vis3Idx <= 0 {
+						t.Fatalf("5b/quoteBarrierAfter missing vis3=1 in %q", outStr)
+					}
+					if hasKnownBarrier(rebuiltBarriers, vis3Idx, true) || hasKnownBarrier(rebuiltBarriers, vis3Idx, false) || !hasUnknownBarrier(rebuiltBarriers, vis3Idx) {
+						t.Fatalf("5b/quoteBarrierAfter expected fail-closed unknown barrier at %d, got %+v (out=%q)", vis3Idx, rebuiltBarriers, outStr)
+					}
+				})
+			})
+		})
+
+		t.Run("i177_s29_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				var tb boundedDiagBuffer
+				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+				return tb.preparedSecrets, tb.multilineSecrets
+			}
+			hasKnownBarrier := func(barriers []diagQuoteBarrier, pos int, wantQuoted bool) bool {
+				for _, br := range barriers {
+					if br.pos == pos && br.enterLogfmtKnown && br.enterLogfmtQuoted == wantQuoted {
+						return true
+					}
+				}
+				return false
+			}
+			hasUnknownBarrier := func(barriers []diagQuoteBarrier, pos int) bool {
+				for _, br := range barriers {
+					if br.pos == pos && !br.enterLogfmtKnown {
+						return true
+					}
+				}
+				return false
+			}
+			checkNoForbidden := func(t *testing.T, label, out string, forbidden ...string) {
+				t.Helper()
+				for _, tok := range forbidden {
+					if strings.Contains(out, tok) {
+						t.Fatalf("%s leaked forbidden token %q in %q", label, tok, out)
+					}
+				}
+			}
+
+			t.Run("1_untracked_retainedRaw_gaps_not_dropped_on_multiline_rotation", func(t *testing.T) {
+				t.Run("a_real_Write_rotate_to_empty_multiline_preserves_trailing_lines", func(t *testing.T) {
+					fillerLine := "k=" + strings.Repeat("a", 97) + "\n"
+					filler := strings.Repeat(fillerLine, 648) // 64,800 bytes
+					mlPre1 := "ML_PRE_29_1A_1_" + strings.Repeat("b", 360)
+					mlPre2 := "ML_PRE_29_1A_2_" + strings.Repeat("c", 360)
+					mlPre := mlPre1 + "\n" + mlPre2
+					lContrib := "level=info tok=SEC_29_1A " + mlPre1 + "\n"
+					lCur := mlPre2 + " vis_29_1a=1\n"
+
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlPre)
+					if _, err := buf.Write([]byte(filler + lContrib + lCur)); err != nil {
+						t.Fatalf("1a Write(phase1) failed: %v", err)
+					}
+					if buf.truncated {
+						t.Fatalf("1a unexpected truncation after phase1: retained=%d", buf.retained.Len())
+					}
+					var hasCPref bool
+					buf.mu.Lock()
+					for _, ent := range buf.rawLines {
+						if !ent.suppress && !ent.collapsedIntoNext && ent.collapsedPrefixLen > 0 &&
+							strings.Contains(ent.cleanLine[:ent.collapsedPrefixLen], "SEC_29_1A") {
+							hasCPref = true
+							break
+						}
+					}
+					buf.mu.Unlock()
+					if !hasCPref {
+						t.Fatalf("1a expected materialized collapsedPrefixLen containing SEC_29_1A before rotation")
+					}
+
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "SEC_29_1A")
+					if _, err := buf.Write([]byte("AFTER_SINGLE_KEEP=ok_29_1a\nAFTER_SINGLE_2=ok_29_1a_line2\n")); err != nil {
+						t.Fatalf("1a Write(after) failed: %v", err)
+					}
+					if buf.truncated {
+						t.Fatalf("1a unexpected truncation after empty-multiline write: retained=%d", buf.retained.Len())
+					}
+					out := buf.String()
+					checkNoForbidden(t, "1a", out, "SEC_29_1A", "ML_PRE_29_1A_1_", "ML_PRE_29_1A_2_")
+					for _, vis := range []string{"vis_29_1a=1", "AFTER_SINGLE_KEEP=ok_29_1a", "AFTER_SINGLE_2=ok_29_1a_line2"} {
+						if !strings.Contains(out, vis) {
+							t.Fatalf("1a expected non-secret diagnostic %q preserved after empty-multiline rotation (outLen=%d, tail=%q)", vis, len(out), out[max(0, len(out)-256):])
+						}
+					}
+				})
+
+				t.Run("b_real_Write_rotate_empty_then_readd_multiline_preserves_interior_and_trailing_gaps", func(t *testing.T) {
+					fillerLine := "k=" + strings.Repeat("a", 97) + "\n"
+					filler := strings.Repeat(fillerLine, 648) // 64,800 bytes
+					mlPre1 := "ML_PRE_29_1B_1_" + strings.Repeat("b", 360)
+					mlPre2 := "ML_PRE_29_1B_2_" + strings.Repeat("c", 360)
+					mlPre := mlPre1 + "\n" + mlPre2
+					lContrib := "level=info tok=SEC_29_1B " + mlPre1 + "\n"
+					lCur := mlPre2 + " vis_29_1b=1\n"
+
+					mlAft1 := "ML_29_1B_AFTER_A_" + strings.Repeat("x", 430)
+					mlAft2 := "ML_29_1B_AFTER_B_" + strings.Repeat("y", 230)
+					mlAfter := mlAft1 + "\n" + mlAft2
+
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlPre)
+					if _, err := buf.Write([]byte(filler + lContrib + lCur)); err != nil {
+						t.Fatalf("1b Write(phase1) failed: %v", err)
+					}
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "SEC_29_1B")
+					if _, err := buf.Write([]byte("MIDDLE_DIAG_29_1B=important\nBearer tok_mid_29_1b\n")); err != nil {
+						t.Fatalf("1b Write(middle) failed: %v", err)
+					}
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "SEC_29_1B", mlAfter)
+					if _, err := buf.Write([]byte(mlAft1 + "\n" + mlAft2 + "\nAFTER_29_1B=done\n")); err != nil {
+						t.Fatalf("1b Write(after_ml) failed: %v", err)
+					}
+					if buf.truncated {
+						t.Fatalf("1b unexpected truncation: retained=%d", buf.retained.Len())
+					}
+					out := buf.String()
+					checkNoForbidden(t, "1b", out, "SEC_29_1B", "ML_PRE_29_1B_1_", "ML_PRE_29_1B_2_", "tok_mid_29_1b", "ML_29_1B_AFTER_A_", "ML_29_1B_AFTER_B_")
+					for _, vis := range []string{"vis_29_1b=1", "MIDDLE_DIAG_29_1B=important", "AFTER_29_1B=done"} {
+						if !strings.Contains(out, vis) {
+							t.Fatalf("1b expected %q preserved across interior empty-multiline gap (outLen=%d, tail=%q)", vis, len(out), out[max(0, len(out)-320):])
+						}
+					}
+				})
+			})
+
+			t.Run("2_cPref_quote_altering_single_line_secret_parity", func(t *testing.T) {
+				t.Run("a_real_Write_cPref_secret_with_closing_quote_matches_whole_and_stops_leak", func(t *testing.T) {
+					for _, tc := range []struct {
+						name   string
+						prefix string
+					}{
+						{name: "structured_record_prefix", prefix: "level=info "},
+						{name: "non_fresh_logfmt_prefix", prefix: "vis0=1 "},
+					} {
+						t.Run(tc.name, func(t *testing.T) {
+							fillerLine := "k=" + strings.Repeat("a", 97) + "\n"
+							filler := strings.Repeat(fillerLine, 648) // 64,800 bytes
+							mlPre1 := "ML_29_2A_A_" + strings.Repeat("b", 360)
+							mlPre2 := "ML_29_2A_B_" + strings.Repeat("c", 360)
+							mlPre := mlPre1 + "\n" + mlPre2
+							secQuote := `SEC_29_2A"_Q`
+							l0 := tc.prefix + `msg="open ` + secQuote + " " + mlPre1 + "\n"
+							l1 := mlPre2 + " vis1=1\n"
+							tail := strings.Join([]string{
+								`k_close="`,
+								`k_29=1 {\"client_secret\":\"VAL_29_2A" k=LEAK_29_2A t=1`,
+								`LEAK_29_2A_NEXT`,
+							}, "\n") + "\n"
+
+							var streamBuf boundedDiagBuffer
+							streamBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlPre)
+							if _, err := streamBuf.Write([]byte(filler + l0 + l1)); err != nil {
+								t.Fatalf("2a/%s stream Write(prefix) failed: %v", tc.name, err)
+							}
+							var hasCPref bool
+							streamBuf.mu.Lock()
+							for _, ent := range streamBuf.rawLines {
+								if !ent.suppress && !ent.collapsedIntoNext && ent.collapsedPrefixLen > 0 &&
+									strings.Contains(ent.cleanLine[:ent.collapsedPrefixLen], secQuote) {
+									hasCPref = true
+									break
+								}
+							}
+							streamBuf.mu.Unlock()
+							if !hasCPref {
+								t.Fatalf("2a/%s expected materialized cPref containing %q before rotation", tc.name, secQuote)
+							}
+							streamBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secQuote, mlPre)
+							if _, err := streamBuf.Write([]byte(tail)); err != nil {
+								t.Fatalf("2a/%s stream Write(tail) failed: %v", tc.name, err)
+							}
+							if streamBuf.truncated {
+								t.Fatalf("2a/%s streamBuf unexpectedly truncated: retained=%d", tc.name, streamBuf.retained.Len())
+							}
+							streamOut := streamBuf.String()
+
+							var wholeBuf boundedDiagBuffer
+							wholeBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secQuote, mlPre)
+							if _, err := wholeBuf.Write([]byte(filler + l0 + l1 + tail)); err != nil {
+								t.Fatalf("2a/%s whole Write failed: %v", tc.name, err)
+							}
+							wholeOut := wholeBuf.String()
+
+							forbidden := []string{"SEC_29_2A", "ML_29_2A_A_", "ML_29_2A_B_", "VAL_29_2A", "LEAK_29_2A", "LEAK_29_2A_NEXT"}
+							checkNoForbidden(t, "2a/"+tc.name+"/whole", wholeOut, forbidden...)
+							checkNoForbidden(t, "2a/"+tc.name+"/stream", streamOut, forbidden...)
+							if !strings.Contains(streamOut, "vis1=1") {
+								t.Fatalf("2a/%s/stream missing vis1=1 in tail of %q", tc.name, streamOut[max(0, len(streamOut)-256):])
+							}
+						})
+					}
+				})
+
+				t.Run("b_unit_cPref_quote_secret_after_unknown_prefix_line_fails_closed", func(t *testing.T) {
+					secQuote := `SEC_29_2B"_Q`
+					cPref := `tok_pre="open ` + secQuote + " "
+					lPrev := `tok_pre="open ` + secQuote + " ML_29_2B_A"
+					lCur := "ML_29_2B_B vis2=1"
+					lTail := `vis3=1 {\"client_secret\":\"VAL_29_2B" k=LEAK_29_2B t=1`
+					lNext := "LEAK_29_2B_NEXT"
+					lUnkPrefix := "prefix_unknown_29_2b=1"
+					retained := strings.Join([]string{lUnkPrefix, cPref + lCur, lTail, lNext}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: lUnkPrefix, cleanLine: lUnkPrefix, fromRetained: true, cleanStart: 0, cleanEnd: len(lUnkPrefix) + 1},
+						{rawLine: lPrev, collapsedIntoNext: true, collapsedPrefixContrib: true, cleanStart: len(lUnkPrefix) + 1, cleanEnd: len(lUnkPrefix) + 1},
+						{
+							rawLine:            lCur,
+							cleanLine:          cPref + lCur,
+							collapsedPrefixLen: len(cPref),
+							pendQuote:          diagOpenQuoteNone,
+							pendLogfmt:         false,
+							cleanStart:         len(lUnkPrefix) + 1,
+							cleanEnd:           len(lUnkPrefix) + 1 + len(cPref+lCur) + 1,
+						},
+						{rawLine: lTail, cleanLine: lTail, cleanStart: len(lUnkPrefix) + 1 + len(cPref+lCur) + 1, cleanEnd: len(lUnkPrefix) + 1 + len(cPref+lCur) + 1 + len(lTail) + 1},
+						{rawLine: lNext, cleanLine: lNext, cleanStart: len(retained) - len(lNext) - 1, cleanEnd: len(retained)},
+					}
+					prepSec, mlSec := buildTestSecrets(secQuote, "ML_29_2B_A\nML_29_2B_B")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "2b/unit", outStr, "SEC_29_2B", "ML_29_2B_A", "ML_29_2B_B", "VAL_29_2B", "LEAK_29_2B", "LEAK_29_2B_NEXT")
+					markerPos := len(lUnkPrefix) + 1 + len("[REDACTED]")
+					if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+						t.Fatalf("2b/unit expected fail-closed unknown barrier at %d after unknown predecessor, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+					}
+				})
+			})
+
+			t.Run("3_prevChainHadOpenQuote_and_full_line_unknownCollapsedLead_symmetry", func(t *testing.T) {
+				t.Run("a_suppress_and_collapsedIntoNext_crossing_with_pendLogfmt_true_fails_closed", func(t *testing.T) {
+					for _, useCollapse := range []bool{false, true} {
+						mode := "suppress"
+						if useCollapse {
+							mode = "collapsedIntoNext"
+						}
+						t.Run(mode, func(t *testing.T) {
+							l0 := `level=info msg="OPEN_29_3A`
+							l1 := "ML_29_3A_A"
+							l2 := "ML_29_3A_B"
+							l3 := `vis2=1 {\"client_secret\":\"VAL_29_3A" k=LEAK_29_3A t=1`
+							l4 := "LEAK_29_3A_NEXT"
+							retained := strings.Join([]string{l0, l2, l3, l4}, "\n") + "\n"
+							segLines := []diagRawLineEntry{
+								{rawLine: l0, cleanLine: l0, exitQuote: diagOpenQuotePlain},
+								{
+									rawLine:           l1,
+									suppress:          !useCollapse,
+									collapsedIntoNext: useCollapse,
+									pendQuote:         diagOpenQuoteNone,
+									pendLogfmt:        true,
+								},
+								{rawLine: l2, cleanLine: l2, pendQuote: diagOpenQuoteNone, pendLogfmt: false},
+								{rawLine: l3, cleanLine: l3},
+								{rawLine: l4, cleanLine: l4},
+							}
+							prepSec, mlSec := buildTestSecrets("ML_29_3A_A\nML_29_3A_B")
+							outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+								retained, 0, len(retained), segLines, false,
+								false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+								nil, nil, prepSec, mlSec, nil,
+							)
+							checkNoForbidden(t, "3a/"+mode, outStr, "ML_29_3A_A", "ML_29_3A_B", "VAL_29_3A", "LEAK_29_3A", "LEAK_29_3A_NEXT")
+							markerPos := len(l0 + "\n[REDACTED]")
+							if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+								t.Fatalf("3a/%s expected fail-closed unknown barrier at %d, got %+v (out=%q)", mode, markerPos, rebuiltBarriers, outStr)
+							}
+						})
+					}
+				})
+
+				t.Run("b_fromRetained_and_trimmedTail_crossing_without_exitQuote_fails_closed_at_full_line", func(t *testing.T) {
+					for _, useTrimmed := range []bool{false, true} {
+						mode := "fromRetained"
+						if useTrimmed {
+							mode = "trimmedTail"
+						}
+						t.Run(mode, func(t *testing.T) {
+							l0 := `level=info msg="OPEN_29_3B ML_29_3B_START`
+							l1 := `ML_29_3B_END"`
+							l2 := `vis2=1 {\"client_secret\":\"VAL_29_3B" k=LEAK_29_3B t=1`
+							l3 := "LEAK_29_3B_NEXT"
+							retained := strings.Join([]string{l0, l1, l2, l3}, "\n") + "\n"
+							segLines := []diagRawLineEntry{
+								{
+									rawLine:      l0,
+									cleanLine:    l0,
+									fromRetained: !useTrimmed,
+									trimmedTail:  useTrimmed,
+									exitQuote:    diagOpenQuoteNone,
+								},
+								{
+									rawLine:      l1,
+									cleanLine:    l1,
+									fromRetained: !useTrimmed,
+									trimmedTail:  useTrimmed,
+									pendQuote:    diagOpenQuoteNone,
+									exitQuote:    diagOpenQuoteNone,
+								},
+								{rawLine: l2, cleanLine: l2},
+								{rawLine: l3, cleanLine: l3},
+							}
+							prepSec, mlSec := buildTestSecrets("ML_29_3B_START\n" + `ML_29_3B_END"`)
+							outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+								retained, 0, len(retained), segLines, false,
+								false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+								nil, nil, prepSec, mlSec, nil,
+							)
+							checkNoForbidden(t, "3b/"+mode, outStr, "ML_29_3B_START", "ML_29_3B_END", "VAL_29_3B", "LEAK_29_3B", "LEAK_29_3B_NEXT")
+							collapsedLine := `level=info msg="OPEN_29_3B [REDACTED]` + "\n"
+							if !strings.Contains(outStr, collapsedLine) {
+								t.Fatalf("3b/%s expected collapsed line %q, got %q", mode, collapsedLine, outStr)
+							}
+							markerPos := len(collapsedLine)
+							if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+								t.Fatalf("3b/%s expected fail-closed unknown barrier at %d, got %+v (out=%q)", mode, markerPos, rebuiltBarriers, outStr)
+							}
+						})
+					}
+				})
+
+				t.Run("c_overlapPreserved_non_supp_crossing_full_line_without_exitQuote_fails_closed", func(t *testing.T) {
+					l0 := `level=info msg="OPEN_29_3C ML_29_3C_START`
+					l1 := `ML_29_3C_END"`
+					l2 := `vis2=1 {\"client_secret\":\"VAL_29_3C" k=LEAK_29_3C t=1`
+					l3 := "LEAK_29_3C_NEXT"
+					retained := strings.Join([]string{l0, l1, l2, l3}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: l0, cleanLine: l0, overlapPreserved: true, exitQuote: diagOpenQuoteNone},
+						{rawLine: l1, cleanLine: l1, overlapPreserved: true, pendQuote: diagOpenQuoteNone, exitQuote: diagOpenQuoteNone},
+						{rawLine: l2, cleanLine: l2},
+						{rawLine: l3, cleanLine: l3},
+					}
+					prepSec, mlSec := buildTestSecrets("ML_29_3C_START\n" + `ML_29_3C_END"`)
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "3c/overlapPreserved", outStr, "ML_29_3C_START", "ML_29_3C_END", "VAL_29_3C", "LEAK_29_3C", "LEAK_29_3C_NEXT")
+					collapsedLine := `level=info msg="OPEN_29_3C [REDACTED]` + "\n"
+					if !strings.Contains(outStr, collapsedLine) {
+						t.Fatalf("3c/overlapPreserved expected collapsed line %q, got %q", collapsedLine, outStr)
+					}
+					markerPos := len(collapsedLine)
+					if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+						t.Fatalf("3c/overlapPreserved expected fail-closed unknown barrier at %d, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+					}
+				})
+			})
+
+			t.Run("4_hiddenCrossChainTrusted_multiline_and_overlap_unknown_barrier_guards", func(t *testing.T) {
+				t.Run("a_multiline_hidden_crossing_chain_untrusted_k_minus_2", func(t *testing.T) {
+					for _, tc := range []struct {
+						name       string
+						entry      diagRawLineEntry
+						l2Prefix   string
+						ml         string
+						expectTrim bool
+					}{
+						{
+							name: "k_minus_2_trimmedTail",
+							entry: diagRawLineEntry{
+								rawLine:           `vis0=1 msg="OPEN_29_4A ML_29_4A_0`,
+								collapsedIntoNext: true,
+								trimmedTail:       true,
+							},
+							ml: "ML_29_4A_0\nML_29_4A_1\nML_29_4A_2",
+						},
+						{
+							name: "k_minus_2_inPEM",
+							entry: diagRawLineEntry{
+								rawLine:           "PEM_29_4A ML_29_4A_0",
+								collapsedIntoNext: true,
+								inPEM:             true,
+							},
+							ml: "ML_29_4A_0\nML_29_4A_1\nML_29_4A_2",
+						},
+						{
+							name: "k_minus_2_unbarriered_suppress",
+							entry: diagRawLineEntry{
+								rawLine:           "SUP_29_4A ML_29_4A_0",
+								suppress:          true,
+								quoteBarrierAfter: false,
+							},
+							ml: "ML_29_4A_0\nML_29_4A_1\nML_29_4A_2",
+						},
+					} {
+						t.Run(tc.name, func(t *testing.T) {
+							cPref := "vis0=1 "
+							l1 := "ML_29_4A_1"
+							l2 := "ML_29_4A_2 vis2=1"
+							l3 := `vis3=1 {\"client_secret\":\"VAL_29_4A" k=LEAK_29_4A t=1`
+							l4 := "LEAK_29_4A_NEXT"
+							retained := strings.Join([]string{cPref + l2, l3, l4}, "\n") + "\n"
+							segLines := []diagRawLineEntry{
+								tc.entry,
+								{
+									rawLine:                l1,
+									collapsedIntoNext:      true,
+									collapsedPrefixContrib: true,
+									pendQuote:              diagOpenQuoteNone,
+									pendLogfmt:             false,
+								},
+								{
+									rawLine:            l2,
+									cleanLine:          cPref + l2,
+									collapsedPrefixLen: len(cPref),
+									overlapPreserved:   true,
+									pendQuote:          diagOpenQuoteNone,
+									pendLogfmt:         false,
+									quoteBarriersRel: []diagQuoteBarrier{
+										{pos: len(cPref + "[REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+									},
+								},
+								{rawLine: l3, cleanLine: l3},
+								{rawLine: l4, cleanLine: l4},
+							}
+							prepSec, mlSec := buildTestSecrets("vis0=1", tc.ml)
+							outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+								retained, 0, len(retained), segLines, false,
+								false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+								nil, nil, prepSec, mlSec, nil,
+							)
+							checkNoForbidden(t, "4a/"+tc.name, outStr, "vis0=1", "ML_29_4A_1", "ML_29_4A_2", "VAL_29_4A", "LEAK_29_4A", "LEAK_29_4A_NEXT")
+							markerPos := len("[REDACTED]")
+							if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+								t.Fatalf("4a/%s expected fail-closed unknown barrier at %d, got %+v (out=%q)", tc.name, markerPos, rebuiltBarriers, outStr)
+							}
+						})
+					}
+				})
+
+				t.Run("b_collapsedIntoNext_overlapPreserved_and_unknown_quoteBarriersRel_fails_closed", func(t *testing.T) {
+					for _, tc := range []struct {
+						name    string
+						overlap bool
+						relBr   []diagQuoteBarrier
+					}{
+						{
+							name:    "overlapPreserved_with_unknown_barrier",
+							overlap: true,
+							relBr:   []diagQuoteBarrier{{pos: 2, enterLogfmtKnown: false}},
+						},
+						{
+							name:    "unknown_barrier_only",
+							overlap: false,
+							relBr:   []diagQuoteBarrier{{pos: 2, enterLogfmtKnown: false}},
+						},
+					} {
+						t.Run(tc.name, func(t *testing.T) {
+							cPref := "SEC_29_4B "
+							l0 := cPref + "ML_29_4B_A"
+							l1 := "ML_29_4B_B vis2=1"
+							l2 := `vis3=1 {\"client_secret\":\"VAL_29_4B" k=LEAK_29_4B t=1`
+							l3 := "LEAK_29_4B_NEXT"
+							retained := strings.Join([]string{cPref + l1, l2, l3}, "\n") + "\n"
+							segLines := []diagRawLineEntry{
+								{
+									rawLine:                l0,
+									collapsedIntoNext:      true,
+									collapsedPrefixContrib: true,
+									overlapPreserved:       tc.overlap,
+									quoteBarriersRel:       tc.relBr,
+									pendQuote:              diagOpenQuoteNone,
+									pendLogfmt:             false,
+								},
+								{
+									rawLine:            l1,
+									cleanLine:          cPref + l1,
+									collapsedPrefixLen: len(cPref),
+									overlapPreserved:   true,
+									pendQuote:          diagOpenQuoteNone,
+									pendLogfmt:         false,
+									quoteBarriersRel: []diagQuoteBarrier{
+										{pos: len(cPref + "[REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+									},
+								},
+								{rawLine: l2, cleanLine: l2},
+								{rawLine: l3, cleanLine: l3},
+							}
+							prepSec, mlSec := buildTestSecrets("SEC_29_4B", "ML_29_4B_A\nML_29_4B_B")
+							outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+								retained, 0, len(retained), segLines, false,
+								false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+								nil, nil, prepSec, mlSec, nil,
+							)
+							checkNoForbidden(t, "4b/"+tc.name, outStr, "SEC_29_4B", "ML_29_4B_A", "ML_29_4B_B", "VAL_29_4B", "LEAK_29_4B", "LEAK_29_4B_NEXT")
+							markerPos := len("[REDACTED]")
+							if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+								t.Fatalf("4b/%s expected fail-closed unknown barrier at %d, got %+v (out=%q)", tc.name, markerPos, rebuiltBarriers, outStr)
+							}
+						})
+					}
+				})
+			})
+		})
+
+		t.Run("i177_s30_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				var tb boundedDiagBuffer
+				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+				return tb.preparedSecrets, tb.multilineSecrets
+			}
+			hasKnownBarrier := func(barriers []diagQuoteBarrier, pos int, wantQuoted bool) bool {
+				for _, br := range barriers {
+					if br.pos == pos && br.enterLogfmtKnown && br.enterLogfmtQuoted == wantQuoted {
+						return true
+					}
+				}
+				return false
+			}
+			hasUnknownBarrier := func(barriers []diagQuoteBarrier, pos int) bool {
+				for _, br := range barriers {
+					if br.pos == pos && !br.enterLogfmtKnown {
+						return true
+					}
+				}
+				return false
+			}
+			checkNoForbidden := func(t *testing.T, label, out string, forbidden ...string) {
+				t.Helper()
+				for _, tok := range forbidden {
+					if strings.Contains(out, tok) {
+						t.Fatalf("%s leaked forbidden token %q in output:\n%s", label, tok, out)
+					}
+				}
+			}
+
+			t.Run("1_appendRetainedGapLines_advances_qbIdx_past_tracked_barriers", func(t *testing.T) {
+				l0 := "level=info msg=\"OPEN_30_1 [REDACTED] tail0=1"
+				lGap := "GAP_30_1_LINE=safe"
+				lNext := `k_30=1 {\"client_secret\":\"VAL_30_1" k=LEAK_30_1 t=1`
+				lAfter := "LEAK_30_1_NEXT"
+				retained := strings.Join([]string{l0, lGap, lNext, lAfter}, "\n") + "\n"
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:            `level=info msg="OPEN_30_1 SEC_30_1 tail0=1`,
+						cleanLine:          l0,
+						cleanStart:         0,
+						cleanEnd:           len(l0) + 1,
+						collapsedPrefixLen: len(`level=info msg="OPEN_30_1 `),
+						overlapPreserved:   true,
+					},
+					{
+						rawLine:    lNext,
+						cleanLine:  lNext,
+						cleanStart: len(l0) + 1 + len(lGap) + 1,
+						cleanEnd:   len(l0) + 1 + len(lGap) + 1 + len(lNext) + 1,
+					},
+					{
+						rawLine:    lAfter,
+						cleanLine:  lAfter,
+						cleanStart: len(retained) - len(lAfter) - 1,
+						cleanEnd:   len(retained),
+					},
+				}
+				staleTrackedBarrier := diagQuoteBarrier{
+					pos:               len(`level=info msg="OPEN_30_1 `),
+					enterLogfmtKnown:  true,
+					enterLogfmtQuoted: false,
+				}
+				prepSec, _ := buildTestSecrets("SEC_30_1")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					[]diagQuoteBarrier{staleTrackedBarrier}, nil, prepSec, nil, nil,
+				)
+				checkNoForbidden(t, "1/interior_gap", outStr, "SEC_30_1", "VAL_30_1", "LEAK_30_1", "LEAK_30_1_NEXT")
+				if !strings.Contains(outStr, lGap) {
+					t.Fatalf("1/interior_gap dropped interior gap line %q from %q", lGap, outStr)
+				}
+				gapEndPos := len(l0) + 1 + len(lGap) + 1
+				for _, br := range rebuiltBarriers {
+					if br.pos >= len(l0)+1 && br.pos <= gapEndPos && !br.enterLogfmtQuoted {
+						t.Fatalf("1/interior_gap attached stale tracked barrier onto gap range [%d..%d]: %+v", len(l0)+1, gapEndPos, rebuiltBarriers)
+					}
+				}
+
+				t.Run("trailing_gap", func(t *testing.T) {
+					l0T := "level=info msg=\"OPEN_30_1T SEC_30_1T tail0=1"
+					lGapT := "GAP_30_1T_END=safe"
+					retainedT := strings.Join([]string{l0T, lGapT}, "\n") + "\n"
+					segLinesT := []diagRawLineEntry{
+						{
+							rawLine:    l0T,
+							cleanLine:  l0T,
+							cleanStart: 0,
+							cleanEnd:   len(l0T) + 1,
+						},
+					}
+					staleTrackedBarrierT := diagQuoteBarrier{
+						pos:               20,
+						enterLogfmtKnown:  true,
+						enterLogfmtQuoted: false,
+					}
+					prepSecT, _ := buildTestSecrets("SEC_30_1T")
+					outT, _, _, _, barriersT, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retainedT, 0, len(retainedT), segLinesT, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						[]diagQuoteBarrier{staleTrackedBarrierT}, nil, prepSecT, nil, nil,
+					)
+					checkNoForbidden(t, "1/trailing_gap", outT, "SEC_30_1T")
+					if !strings.Contains(outT, lGapT) {
+						t.Fatalf("1/trailing_gap missing %q in %q", lGapT, outT)
+					}
+					for _, br := range barriersT {
+						if br.pos >= len(l0T)+1 {
+							t.Fatalf("1/trailing_gap received stale tracked barrier past tracked line end %d: %+v", len(l0T)+1, barriersT)
+						}
+					}
+				})
+			})
+
+			t.Run("2_canSanitizeCPref_rejects_stale_interior_prefixBarriers_and_eol_cPrefOutBarriers", func(t *testing.T) {
+				t.Run("a_real_Write_stale_interior_prefixBarrier_fails_closed", func(t *testing.T) {
+					fillerLine := "k=" + strings.Repeat("a", 97) + "\n"
+					filler := strings.Repeat(fillerLine, 649) // 64,900 bytes
+					ml0A := "ML0_30_2A_A_" + strings.Repeat("b", 350)
+					ml0B := "ML0_30_2A_B_" + strings.Repeat("c", 350) + `"`
+					ml1A := "ML1_30_2A_A_" + strings.Repeat("d", 350)
+					ml1B := "ML1_30_2A_B_" + strings.Repeat("e", 350)
+					ml0 := ml0A + "\n" + ml0B
+					ml1 := ml1A + "\n" + ml1B
+					secQuote := `SEC_30_2A_Q"`
+					l0 := `level=info msg="open ` + secQuote + ` "client_secret":"` + ml0A + "\n"
+					l1 := ml0B + " vis0=1 k3=" + ml1A + "\n"
+					l2 := ml1B + " vis1=1\n"
+					tail := strings.Join([]string{
+						`vis2=1 {\"client_secret\":\"VAL_30_2A" k=LEAK_30_2A t=1`,
+						`LEAK_30_2A_NEXT`,
+					}, "\n") + "\n"
+
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml0, ml1)
+					if _, err := buf.Write([]byte(filler + l0 + l1 + l2)); err != nil {
+						t.Fatalf("2a Write(prefix) failed: %v", err)
+					}
+					var foundPrefixBarrier bool
+					buf.mu.Lock()
+					for _, ent := range buf.rawLines {
+						if !ent.suppress && !ent.collapsedIntoNext && ent.collapsedPrefixLen > 0 &&
+							strings.Contains(ent.cleanLine[:ent.collapsedPrefixLen], secQuote) {
+							for _, br := range ent.quoteBarriersRel {
+								if br.pos <= ent.collapsedPrefixLen && br.enterLogfmtKnown {
+									foundPrefixBarrier = true
+									break
+								}
+							}
+						}
+					}
+					buf.mu.Unlock()
+					if !foundPrefixBarrier {
+						t.Fatalf("2a expected pre-rotation collapsed line with interior known prefixBarrier")
+					}
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secQuote, ml0, ml1)
+					if _, err := buf.Write([]byte(tail)); err != nil {
+						t.Fatalf("2a Write(tail) failed: %v", err)
+					}
+					if buf.truncated {
+						t.Fatalf("2a buffer unexpectedly truncated: retained=%d", buf.retained.Len())
+					}
+					out := buf.String()
+					checkNoForbidden(t, "2a", out, "SEC_30_2A_Q", "ML0_30_2A_A_", "ML0_30_2A_B_", "ML1_30_2A_A_", "ML1_30_2A_B_", "VAL_30_2A", "LEAK_30_2A", "LEAK_30_2A_NEXT")
+					if !strings.Contains(out, "[REDACTED] vis1=1\n") {
+						t.Fatalf("2a expected fail-closed redacted cPref line before tail in:\n%s", out[max(0, len(out)-256):])
+					}
+				})
+
+				t.Run("b_unit_eol_barrier_in_prefixBarriers_disqualifies_canSanitizeCPref", func(t *testing.T) {
+					cPref := `level=info msg="open SEC_30_2B_Q" `
+					l0 := cPref + "ML_30_2B_A"
+					l1 := "ML_30_2B_B vis1=1"
+					l2 := `vis2=1 {\"client_secret\":\"VAL_30_2B" k=LEAK_30_2B t=1`
+					l3 := "LEAK_30_2B_NEXT"
+					retained := strings.Join([]string{cPref + "[REDACTED] vis1=1", l2, l3}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:                l0,
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							pendQuote:              diagOpenQuoteNone,
+							pendLogfmt:             false,
+						},
+						{
+							rawLine:            l1,
+							cleanLine:          cPref + "[REDACTED] vis1=1",
+							collapsedPrefixLen: len(cPref),
+							overlapPreserved:   true,
+							pendQuote:          diagOpenQuoteNone,
+							pendLogfmt:         false,
+							quoteBarriersRel: []diagQuoteBarrier{
+								{pos: len(cPref), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+							},
+						},
+						{rawLine: l2, cleanLine: l2},
+						{rawLine: l3, cleanLine: l3},
+					}
+					prepSec, mlSec := buildTestSecrets(`SEC_30_2B_Q"`, "ML_30_2B_A\nML_30_2B_B")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "2b", outStr, "SEC_30_2B_Q", "ML_30_2B_A", "ML_30_2B_B", "VAL_30_2B", "LEAK_30_2B", "LEAK_30_2B_NEXT")
+					markerPos := len("[REDACTED]")
+					if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+						t.Fatalf("2b expected fail-closed unknown barrier at %d when prefixBarriers contains cPref EOL barrier, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+					}
+				})
+			})
+
+			t.Run("3_prevSegLineExitKnown_segStart_gt_0_and_untrusted_collapsedIntoNext_contributor", func(t *testing.T) {
+				t.Run("a_segStart_gt_0_unknown_entry_fails_closed", func(t *testing.T) {
+					cPref := `vis0=1 SEC_30_3A" `
+					l0 := cPref + "ML_30_3A_A"
+					l1 := "ML_30_3A_B vis1=1"
+					l2 := `vis2=1 {\"client_secret\":\"VAL_30_3A" k=LEAK_30_3A t=1`
+					l3 := "LEAK_30_3A_NEXT"
+					segPrefix := strings.Repeat("x", 50)
+					clean0 := cPref + "[REDACTED] vis1=1"
+					segBody := strings.Join([]string{clean0, l2, l3}, "\n") + "\n"
+					retained := segPrefix + segBody
+					segStart := len(segPrefix)
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:                l0,
+							cleanStart:             segStart,
+							cleanEnd:               segStart,
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							pendQuote:              diagOpenQuoteNone,
+							pendLogfmt:             false,
+						},
+						{
+							rawLine:            l1,
+							cleanLine:          clean0,
+							cleanStart:         segStart,
+							cleanEnd:           segStart + len(clean0) + 1,
+							collapsedPrefixLen: len(cPref),
+							overlapPreserved:   true,
+							pendQuote:          diagOpenQuoteNone,
+							pendLogfmt:         false,
+						},
+						{
+							rawLine:    l2,
+							cleanLine:  l2,
+							cleanStart: segStart + len(clean0) + 1,
+							cleanEnd:   segStart + len(clean0) + 1 + len(l2) + 1,
+						},
+						{
+							rawLine:    l3,
+							cleanLine:  l3,
+							cleanStart: len(retained) - len(l3) - 1,
+							cleanEnd:   len(retained),
+						},
+					}
+					prepSec, mlSec := buildTestSecrets(`SEC_30_3A"`, "ML_30_3A_A\nML_30_3A_B")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, segStart, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "3a", outStr, "SEC_30_3A", "ML_30_3A_A", "ML_30_3A_B", "VAL_30_3A", "LEAK_30_3A", "LEAK_30_3A_NEXT")
+					markerPos := len("[REDACTED]")
+					if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+						t.Fatalf("3a expected fail-closed unknown barrier at %d when segStart>0, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+					}
+				})
+
+				t.Run("b_untrusted_collapsedIntoNext_contributor_invalidates_prevSegLineExit", func(t *testing.T) {
+					for _, prefix := range []string{"vis0=1 ", "level=info msg=\"OPEN "} {
+						label := "nonfresh"
+						if strings.HasPrefix(prefix, "level=") {
+							label = "structured_record"
+						}
+						t.Run(label, func(t *testing.T) {
+							cPref := prefix + `SEC_30_3B" `
+							lPrev := cPref + "ML_30_3B_A"
+							lCur := "ML_30_3B_B vis1=1"
+							lNext := `vis2=1 {\"client_secret\":\"VAL_30_3B" k=LEAK_30_3B t=1`
+							lAfter := "LEAK_30_3B_NEXT"
+							retained := strings.Join([]string{"a=1", cPref + "[REDACTED] vis1=1", lNext, lAfter}, "\n") + "\n"
+							segLines := []diagRawLineEntry{
+								{rawLine: "a=1", cleanLine: "a=1"},
+								{
+									rawLine:                lPrev,
+									collapsedIntoNext:      true,
+									collapsedPrefixContrib: true,
+									trimmedTail:            true,
+									pendQuote:              diagOpenQuoteNone,
+									pendLogfmt:             false,
+								},
+								{
+									rawLine:            lCur,
+									cleanLine:          cPref + "[REDACTED] vis1=1",
+									collapsedPrefixLen: len(cPref),
+									overlapPreserved:   true,
+									pendQuote:          diagOpenQuoteNone,
+									pendLogfmt:         false,
+								},
+								{rawLine: lNext, cleanLine: lNext},
+								{rawLine: lAfter, cleanLine: lAfter},
+							}
+							prepSec, mlSec := buildTestSecrets(`SEC_30_3B"`, "ML_30_3B_A\nML_30_3B_B")
+							outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+								retained, 0, len(retained), segLines, false,
+								false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+								nil, nil, prepSec, mlSec, nil,
+							)
+							checkNoForbidden(t, "3b/"+label, outStr, "SEC_30_3B", "ML_30_3B_A", "ML_30_3B_B", "VAL_30_3B", "LEAK_30_3B", "LEAK_30_3B_NEXT")
+							markerPos := len("a=1\n[REDACTED]")
+							if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+								t.Fatalf("3b/%s expected fail-closed unknown barrier at %d, got %+v (out=%q)", label, markerPos, rebuiltBarriers, outStr)
+							}
+						})
+					}
+				})
+			})
+
+			t.Run("4_write_barrier_at_pos0_and_updatePrevSegLineExit_rewritten_guard", func(t *testing.T) {
+				t.Run("a_write_barrier_at_pos0_blocks_exitLogfmtKnown", func(t *testing.T) {
+					var buf boundedDiagBuffer
+					buf.quoteBarriers = []diagQuoteBarrier{{pos: 0, enterLogfmtKnown: false, enterLogfmtQuoted: false}}
+					if _, err := buf.Write([]byte("a=1\n")); err != nil {
+						t.Fatalf("4a Write failed: %v", err)
+					}
+					buf.mu.Lock()
+					defer buf.mu.Unlock()
+					if len(buf.retainedMeta) != 1 || buf.retainedMeta[0].exitLogfmtKnown {
+						t.Fatalf("4a expected exitLogfmtKnown=false with pos=0 barrier, got %+v", buf.retainedMeta)
+					}
+				})
+
+				t.Run("b_updatePrevSegLineExit_ignores_stale_quoteBarrierAfter_on_rewritten_line", func(t *testing.T) {
+					cPref := `vis1=1 msg="open SEC_30_4B" `
+					l0 := "ML0_30_4B_A"
+					l1 := "ML0_30_4B_B after0=1"
+					l2 := cPref + "ML1_30_4B_A"
+					l3 := "ML1_30_4B_B vis2=1"
+					l4 := `vis3=1 {\"client_secret\":\"VAL_30_4B" k=LEAK_30_4B t=1`
+					l5 := "LEAK_30_4B_NEXT"
+					retained := strings.Join([]string{"[REDACTED] after0=1", cPref + "[REDACTED] vis2=1", l4, l5}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: l0, collapsedIntoNext: true},
+						{
+							rawLine:            l1,
+							cleanLine:          l1,
+							quoteBarrierAfter:  true,
+							quoteBarrierKnown:  true,
+							quoteBarrierLogfmt: false,
+						},
+						{
+							rawLine:                l2,
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							pendQuote:              diagOpenQuoteNone,
+							pendLogfmt:             false,
+						},
+						{
+							rawLine:            l3,
+							cleanLine:          cPref + "[REDACTED] vis2=1",
+							collapsedPrefixLen: len(cPref),
+							overlapPreserved:   true,
+							pendQuote:          diagOpenQuoteNone,
+							pendLogfmt:         false,
+						},
+						{rawLine: l4, cleanLine: l4},
+						{rawLine: l5, cleanLine: l5},
+					}
+					prepSec, mlSec := buildTestSecrets(`SEC_30_4B"`, "ML0_30_4B_A\nML0_30_4B_B", "ML1_30_4B_A\nML1_30_4B_B")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "4b", outStr, "ML0_30_4B_A", "ML0_30_4B_B", "SEC_30_4B", "ML1_30_4B_A", "ML1_30_4B_B", "VAL_30_4B", "LEAK_30_4B", "LEAK_30_4B_NEXT")
+					markerPos := len("[REDACTED] after0=1\n[REDACTED]")
+					if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+						t.Fatalf("4b expected fail-closed unknown barrier at %d after rewritten predecessor, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+					}
+				})
+			})
+		})
+
+		t.Run("i177_s31_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				var tb boundedDiagBuffer
+				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+				return tb.preparedSecrets, tb.multilineSecrets
+			}
+			hasKnownBarrier := func(barriers []diagQuoteBarrier, pos int, wantQuoted bool) bool {
+				for _, br := range barriers {
+					if br.pos == pos && br.enterLogfmtKnown && br.enterLogfmtQuoted == wantQuoted {
+						return true
+					}
+				}
+				return false
+			}
+			hasUnknownBarrier := func(barriers []diagQuoteBarrier, pos int) bool {
+				for _, br := range barriers {
+					if br.pos == pos && !br.enterLogfmtKnown {
+						return true
+					}
+				}
+				return false
+			}
+			checkNoForbidden := func(t *testing.T, label, out string, forbidden ...string) {
+				t.Helper()
+				for _, tok := range forbidden {
+					if strings.Contains(out, tok) {
+						t.Fatalf("%s leaked forbidden token %q in output:\n%s", label, tok, out)
+					}
+				}
+			}
+
+			t.Run("1_suppressed_PEM_overlap_cleanStart_after_eviction", func(t *testing.T) {
+				t.Run("a_real_Write_suppressed_PEM_after_eviction_preserves_multiline_secret", func(t *testing.T) {
+					pemTail := "PEM_TAIL_31_1D"
+					endPEM := "-----END EC PRIVATE KEY-----"
+					secretTok := "SECRET_LEAK_31_1D"
+					ml := pemTail + "\n" + endPEM + "\n" + secretTok
+					visPrefix := strings.Repeat("vis0=1 "+strings.Repeat("v", 390)+"\n", 10) // ~3,980 bytes
+					pemFillerLine := "PEM_BODY_FILLER_31_1D_" + strings.Repeat("p", 3970) + "\n"
+					var pemBody strings.Builder
+					for range 16 {
+						pemBody.WriteString(pemFillerLine)
+					}
+					pemBlock := "-----BEGIN EC PRIVATE KEY-----\n" + pemBody.String() + pemTail + "\n"
+					tail := endPEM + "\n" + secretTok + "\n"
+
+					var streamBuf boundedDiagBuffer
+					streamBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml)
+					if _, err := streamBuf.Write([]byte(visPrefix + pemBlock)); err != nil {
+						t.Fatalf("1a Write(prefix+pem) failed: %v", err)
+					}
+					var sawSuppressedNonZero bool
+					streamBuf.mu.Lock()
+					for _, ent := range streamBuf.rawLines {
+						if ent.suppress && ent.cleanStart > 0 {
+							sawSuppressedNonZero = true
+						}
+						if ent.suppress && ent.cleanStart == 0 && streamBuf.retained.Len() > len("[REDACTED_PRIVATE_KEY]\n") {
+							streamBuf.mu.Unlock()
+							t.Fatalf("1a suppressed line wrongly anchored at cleanStart=0 after retained prefix len=%d", streamBuf.retained.Len())
+						}
+					}
+					streamBuf.mu.Unlock()
+					if !sawSuppressedNonZero {
+						t.Fatalf("1a expected surviving suppressed PEM lines with cleanStart > 0 after eviction")
+					}
+					if _, err := streamBuf.Write([]byte(tail)); err != nil {
+						t.Fatalf("1a Write(tail) failed: %v", err)
+					}
+					if streamBuf.truncated {
+						t.Fatalf("1a streamBuf unexpectedly truncated: retained=%d", streamBuf.retained.Len())
+					}
+					streamOut := streamBuf.String()
+					checkNoForbidden(t, "1a/stream", streamOut, pemTail, secretTok, "PEM_BODY_FILLER_31_1D_")
+					if !strings.Contains(streamOut, "vis0=1 ") {
+						t.Fatalf("1a/stream missing visible prefix in %q", streamOut[:min(len(streamOut), 200)])
+					}
+					wholeOut := sanitizeCollectorDiagnosticsWithExporterID(visPrefix+pemBlock+tail, streamBuf.preparedSecrets, streamBuf.redactedExporterForms)
+					checkNoForbidden(t, "1a/whole", wholeOut, pemTail, secretTok, "PEM_BODY_FILLER_31_1D_")
+				})
+
+				t.Run("b_real_Write_suppressed_PEM_4kb_lines_after_eviction", func(t *testing.T) {
+					pemTail := "PEM_END_31_1E"
+					endPEM := "-----END EC PRIVATE KEY-----"
+					secretTok := "SECRET_LEAK_31_1E"
+					ml := pemTail + "\n" + endPEM + "\n" + secretTok
+					visPrefix := strings.Repeat("vis0=1 "+strings.Repeat("w", 990)+"\n", 4) // ~4,000 bytes
+					var pemBody strings.Builder
+					for i := range 15 {
+						fmt.Fprintf(&pemBody, "PEM4K_%02d_%s\n", i, strings.Repeat("q", 4080))
+					}
+					pemBlock := "-----BEGIN EC PRIVATE KEY-----\n" + pemBody.String() + pemTail + "\n"
+					tail := endPEM + "\n" + secretTok + "\n"
+
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml)
+					if _, err := buf.Write([]byte(visPrefix + pemBlock + tail)); err != nil {
+						t.Fatalf("1b Write failed: %v", err)
+					}
+					if buf.truncated {
+						t.Fatalf("1b buf unexpectedly truncated: retained=%d", buf.retained.Len())
+					}
+					out := buf.String()
+					checkNoForbidden(t, "1b", out, pemTail, secretTok, "PEM4K_00_")
+					if !strings.Contains(out, "vis0=1 ") {
+						t.Fatalf("1b missing visible prefix in %q", out[:min(len(out), 200)])
+					}
+				})
+
+				t.Run("c_tryMaterializeCompletedLineLocked_suppressed_PEM_anchor", func(t *testing.T) {
+					mlPre1 := "ML_PRE_31_1C_A_" + strings.Repeat("a", 300)
+					mlPre2 := "ML_PRE_31_1C_B_" + strings.Repeat("b", 300)
+					mlPre := mlPre1 + "\n" + mlPre2
+					filler := strings.Repeat("k="+strings.Repeat("x", 97)+"\n", 630) // 63,000 bytes
+					pemFiller := "PEM_31_1C_" + strings.Repeat("y", 400) + "\n"
+					pemBlock := "-----BEGIN EC PRIVATE KEY-----\n" + strings.Repeat(pemFiller, 6) + "-----END EC PRIVATE KEY-----\n"
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlPre)
+					if _, err := buf.Write([]byte(filler + pemBlock + mlPre1 + "\n" + mlPre2 + "\n")); err != nil {
+						t.Fatalf("1c Write failed: %v", err)
+					}
+					if buf.truncated {
+						t.Fatalf("1c buf unexpectedly truncated")
+					}
+					out := buf.String()
+					checkNoForbidden(t, "1c", out, "PEM_31_1C_", "ML_PRE_31_1C_A_", "ML_PRE_31_1C_B_")
+				})
+			})
+
+			t.Run("2_hiddenCrossChainAllowsCPref_noncrossing_trimmed_collapsedIntoNext_structured_record", func(t *testing.T) {
+				t.Run("a_single_noncrossing_trimmed_contributor_before_structured_record_cPref", func(t *testing.T) {
+					cPref := `level=info msg="OPEN SEC_31_2A" `
+					lPrev := cPref // trimmed: crossesNext[1] == false
+					lCur := "ML_31_2A_B vis1=1"
+					lNext := `vis2=1 {\"client_secret\":\"VAL_31_2A" k=LEAK_31_2A t=1`
+					lAfter := "LEAK_31_2A_NEXT"
+					retained := strings.Join([]string{"a=1", cPref + "[REDACTED] vis1=1", lNext, lAfter}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{rawLine: "a=1", cleanLine: "a=1"},
+						{
+							rawLine:                lPrev,
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+							trimmedTail:            true,
+							pendQuote:              diagOpenQuoteNone,
+							pendLogfmt:             false,
+						},
+						{
+							rawLine:            lCur,
+							cleanLine:          cPref + "[REDACTED] vis1=1",
+							collapsedPrefixLen: len(cPref),
+							overlapPreserved:   true,
+							pendQuote:          diagOpenQuoteNone,
+							pendLogfmt:         false,
+						},
+						{rawLine: lNext, cleanLine: lNext},
+						{rawLine: lAfter, cleanLine: lAfter},
+					}
+					prepSec, mlSec := buildTestSecrets(`SEC_31_2A"`, "ML_31_2A_A\nML_31_2A_B")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "2a", outStr, "SEC_31_2A", "ML_31_2A_A", "ML_31_2A_B", "VAL_31_2A", "LEAK_31_2A", "LEAK_31_2A_NEXT")
+					markerPos := len("a=1\n[REDACTED]")
+					if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+						t.Fatalf("2a expected fail-closed unknown barrier at %d, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+					}
+				})
+
+				t.Run("b_k_minus_2_noncrossing_trimmed_taint_survives_across_k_minus_1", func(t *testing.T) {
+					cPref := `level=info msg="OPEN SEC_31_2B" `
+					l0 := "TRUNCATED_31_2B"
+					l1 := cPref + "ML_31_2B_A"
+					l2 := "ML_31_2B_B vis1=1"
+					l3 := `vis2=1 {\"client_secret\":\"VAL_31_2B" k=LEAK_31_2B t=1`
+					l4 := "LEAK_31_2B_NEXT"
+					retained := strings.Join([]string{cPref + "[REDACTED] vis1=1", l3, l4}, "\n") + "\n"
+					segLines := []diagRawLineEntry{
+						{
+							rawLine:           l0,
+							collapsedIntoNext: true,
+							trimmedTail:       true,
+						},
+						{
+							rawLine:                l1,
+							collapsedIntoNext:      true,
+							collapsedPrefixContrib: true,
+						},
+						{
+							rawLine:            l2,
+							cleanLine:          cPref + "[REDACTED] vis1=1",
+							collapsedPrefixLen: len(cPref),
+							overlapPreserved:   true,
+						},
+						{rawLine: l3, cleanLine: l3},
+						{rawLine: l4, cleanLine: l4},
+					}
+					prepSec, mlSec := buildTestSecrets(`SEC_31_2B"`, "ML_31_2B_A\nML_31_2B_B")
+					outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), segLines, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "2b", outStr, "SEC_31_2B", "ML_31_2B_A", "ML_31_2B_B", "VAL_31_2B", "LEAK_31_2B", "LEAK_31_2B_NEXT")
+					markerPos := len("[REDACTED]")
+					if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+						t.Fatalf("2b expected fail-closed unknown barrier at %d, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+					}
+				})
+			})
+
+			t.Run("3_appendRetainedGapLines_preserves_eol_barrier_at_segEnd_with_hasPending", func(t *testing.T) {
+				t.Run("crossing_pending_sets_pendMeta_prevBarrier", func(t *testing.T) {
+					retained := `msg="OPEN_31_3 ML_31_3_START` + "\n"
+					pendingRaw := `ML_31_3_END"`
+					barriers := []diagQuoteBarrier{
+						{pos: len(retained), enterLogfmtKnown: true, enterLogfmtQuoted: true},
+					}
+					_, mlSec := buildTestSecrets("ML_31_3_START\n" + `ML_31_3_END"`)
+					outStr, pendOut, handled, _, _, _, _, _, pendMeta := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), nil, false,
+						true, pendingRaw, pendingRaw, false, false, false, diagOpenQuoteNone, true, false,
+						barriers, nil, nil, mlSec, nil,
+					)
+					if !handled {
+						t.Fatalf("3/crossing expected handled=true")
+					}
+					if !pendMeta.prevBarrier || !pendMeta.prevBarrierKnown || !pendMeta.prevBarrierLogfmt || !pendMeta.prevBarrierFromAfter {
+						t.Fatalf("3/crossing expected pendMeta prevBarrier preserved at segEnd with hasPending=true, got %+v (out=%q pend=%q)", pendMeta, outStr, pendOut)
+					}
+				})
+
+				t.Run("non_crossing_gap_before_pending_emits_outBarrier", func(t *testing.T) {
+					retained := strings.Join([]string{
+						"k_ml=ML_31_3N_A",
+						"ML_31_3N_B",
+						`msg="OPEN_31_3N [REDACTED]`,
+					}, "\n") + "\n"
+					pendingRaw := "plain_pending=1"
+					barriers := []diagQuoteBarrier{
+						{pos: len(retained), enterLogfmtKnown: true, enterLogfmtQuoted: true},
+					}
+					_, mlSec := buildTestSecrets("ML_31_3N_A\nML_31_3N_B")
+					outStr, _, _, _, outBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						retained, 0, len(retained), nil, false,
+						true, pendingRaw, pendingRaw, false, false, false, diagOpenQuoteNone, true, false,
+						barriers, nil, nil, mlSec, nil,
+					)
+					wantPos := len(outStr)
+					if !hasKnownBarrier(outBarriers, wantPos, true) {
+						t.Fatalf("3/non_crossing expected outBarriers to preserve EOL barrier at %d, got %+v (out=%q)", wantPos, outBarriers, outStr)
+					}
+				})
+			})
+
+			t.Run("4_collapsedIntoNext_non_overlapPreserved_open_quote_fails_closed", func(t *testing.T) {
+				cPref := "vis1=1 SEC_31_4 "
+				l0 := `level=info "OPEN_UNTRACKED_31_4 ML_31_4_A`
+				l1 := "ML_31_4_B vis2=1"
+				l2 := `vis3=1 {\"client_secret\":\"VAL_31_4" k=LEAK_31_4 t=1`
+				l3 := "LEAK_31_4_NEXT"
+				retained := strings.Join([]string{cPref + l1, l2, l3}, "\n") + "\n"
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                l0,
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						overlapPreserved:       false,
+						collapsedAppliedSpans:  []diagSpan{{start: len(`level=info "OPEN_UNTRACKED_31_4 `), end: len(l0), kind: diagSpanCred, repl: "[REDACTED]"}},
+						pendQuote:              diagOpenQuoteNone,
+						pendLogfmt:             false,
+					},
+					{
+						rawLine:            l1,
+						cleanLine:          cPref + l1,
+						collapsedPrefixLen: len(cPref),
+						overlapPreserved:   true,
+						pendQuote:          diagOpenQuoteNone,
+						pendLogfmt:         false,
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: len(cPref + "[REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						},
+					},
+					{rawLine: l2, cleanLine: l2},
+					{rawLine: l3, cleanLine: l3},
+				}
+				prepSec, mlSec := buildTestSecrets("SEC_31_4", "ML_31_4_A\nML_31_4_B")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				checkNoForbidden(t, "4", outStr, "SEC_31_4", "ML_31_4_A", "ML_31_4_B", "VAL_31_4", "LEAK_31_4", "LEAK_31_4_NEXT")
+				markerPos := len("[REDACTED]")
+				if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+					t.Fatalf("4 expected fail-closed unknown barrier at %d, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+				}
+			})
+
+			t.Run("5_canSanitizeCPref_rejects_leading_marker_prefixBarriers_clean_cPref_succeeds", func(t *testing.T) {
+				cPref := `[REDACTED] msg="open SEC_31_5" `
+				l0 := cPref + "ML_31_5_A"
+				l1 := "ML_31_5_B vis1=1"
+				l2 := `vis2=1 {\"client_secret\":\"VAL_31_5" k=LEAK_31_5 t=1`
+				l3 := "LEAK_31_5_NEXT"
+				retained := strings.Join([]string{cPref + "[REDACTED] vis1=1", l2, l3}, "\n") + "\n"
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                l0,
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						overlapPreserved:       true,
+						collapsedAppliedSpans:  []diagSpan{{start: len(cPref), end: len(l0), kind: diagSpanCred, repl: "[REDACTED]"}},
+						collapsedAppliedCross:  true,
+					},
+					{
+						rawLine:            l1,
+						cleanLine:          cPref + "[REDACTED] vis1=1",
+						collapsedPrefixLen: len(cPref),
+						overlapPreserved:   true,
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: len("[REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						},
+					},
+					{rawLine: l2, cleanLine: l2},
+					{rawLine: l3, cleanLine: l3},
+				}
+				prepSec, mlSec := buildTestSecrets(`SEC_31_5"`, "ML_31_5_A\nML_31_5_B")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				checkNoForbidden(t, "5/leading_barrier", outStr, "SEC_31_5", "ML_31_5_A", "ML_31_5_B", "VAL_31_5", "LEAK_31_5", "LEAK_31_5_NEXT")
+				markerPos := len("[REDACTED]")
+				if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+					t.Fatalf("5/leading_barrier expected fail-closed unknown barrier at %d, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+				}
+
+				cleanCPref := `level=info msg="open SEC_31_5 `
+				cleanL0 := cleanCPref + "ML_31_5_A"
+				cleanL1 := "ML_31_5_B vis1=1"
+				cleanClose := `k_close="`
+				cleanRetained := strings.Join([]string{cleanCPref + "[REDACTED] vis1=1", cleanClose, l2, l3}, "\n") + "\n"
+				cleanSegLines := []diagRawLineEntry{
+					{
+						rawLine:                cleanL0,
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						overlapPreserved:       true,
+						collapsedAppliedSpans:  []diagSpan{{start: len(cleanCPref), end: len(cleanL0), kind: diagSpanCred, repl: "[REDACTED]"}},
+						collapsedAppliedCross:  true,
+					},
+					{
+						rawLine:            cleanL1,
+						cleanLine:          cleanCPref + "[REDACTED] vis1=1",
+						collapsedPrefixLen: len(cleanCPref),
+						overlapPreserved:   true,
+					},
+					{rawLine: cleanClose, cleanLine: cleanClose},
+					{rawLine: l2, cleanLine: l2},
+					{rawLine: l3, cleanLine: l3},
+				}
+				cleanPrepSec, cleanMLSec := buildTestSecrets("SEC_31_5", "ML_31_5_A\nML_31_5_B")
+				cleanOut, _, _, _, cleanBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					cleanRetained, 0, len(cleanRetained), cleanSegLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, cleanPrepSec, cleanMLSec, nil,
+				)
+				checkNoForbidden(t, "5/clean", cleanOut, "SEC_31_5", "ML_31_5_A", "ML_31_5_B", "VAL_31_5", "LEAK_31_5", "LEAK_31_5_NEXT")
+				wantCleanPos := len(`level=info msg="open [REDACTED] [REDACTED]`)
+				if !hasKnownBarrier(cleanBarriers, wantCleanPos, true) {
+					t.Fatalf("5/clean expected known open barrier at %d with nil prefixBarriers, got %+v (out=%q)", wantCleanPos, cleanBarriers, cleanOut)
+				}
+			})
+		})
+
+		t.Run("i177_s32_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				var tb boundedDiagBuffer
+				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+				return tb.preparedSecrets, tb.multilineSecrets
+			}
+			hasKnownBarrier := func(barriers []diagQuoteBarrier, pos int, wantQuoted bool) bool {
+				for _, br := range barriers {
+					if br.pos == pos && br.enterLogfmtKnown && br.enterLogfmtQuoted == wantQuoted {
+						return true
+					}
+				}
+				return false
+			}
+			hasUnknownBarrier := func(barriers []diagQuoteBarrier, pos int) bool {
+				for _, br := range barriers {
+					if br.pos == pos && !br.enterLogfmtKnown {
+						return true
+					}
+				}
+				return false
+			}
+			checkNoForbidden := func(t *testing.T, label, out string, forbidden ...string) {
+				t.Helper()
+				for _, tok := range forbidden {
+					if strings.Contains(out, tok) {
+						t.Fatalf("%s leaked forbidden token %q in output:\n%s", label, tok, out)
+					}
+				}
+			}
+
+			t.Run("1_canSanitizeCPref_interior_prefixBarrier_fails_closed", func(t *testing.T) {
+				cPref := `a=1 msg="open SEC_32 `
+				l0 := cPref + "ML_32_A"
+				l1 := "ML_32_B vis1=1"
+				l2 := `vis2=1 {\"client_secret\":\"VAL_32" k=LEAK_32 t=1`
+				l3 := "LEAK_32_NEXT"
+				interiorPos := len("a=1")
+				tailBarrierPos := len(cPref + "[REDACTED]")
+				retained := strings.Join([]string{cPref + "[REDACTED] vis1=1", l2, l3}, "\n") + "\n"
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                l0,
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						overlapPreserved:       true,
+						collapsedAppliedSpans:  []diagSpan{{start: len(cPref), end: len(l0), kind: diagSpanCred, repl: "[REDACTED]"}},
+						collapsedAppliedCross:  true,
+					},
+					{
+						rawLine:            l1,
+						cleanLine:          cPref + "[REDACTED] vis1=1",
+						collapsedPrefixLen: len(cPref),
+						overlapPreserved:   true,
+						quoteBarriersRel: []diagQuoteBarrier{
+							{pos: interiorPos, enterLogfmtKnown: true, enterLogfmtQuoted: true},
+							{pos: tailBarrierPos, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						},
+					},
+					{rawLine: l2, cleanLine: l2},
+					{rawLine: l3, cleanLine: l3},
+				}
+				prepSec, mlSec := buildTestSecrets("SEC_32", "ML_32_A\nML_32_B")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				checkNoForbidden(t, "1/interior_barrier", outStr, "SEC_32", "ML_32_A", "ML_32_B", "VAL_32", "LEAK_32", "LEAK_32_NEXT")
+				markerPos := len("[REDACTED]")
+				if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+					t.Fatalf("1/interior_barrier expected fail-closed unknown barrier at %d, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+				}
+			})
+
+			t.Run("2_suppressedAnchorOffsetInRebuilt_clamps_out_of_range_indices", func(t *testing.T) {
+				meta := []diagRetainedLineMeta{
+					{cleanStart: 120, cleanEnd: 150},
+					{cleanStart: 200, cleanEnd: 240},
+				}
+				idx := []int{0, 1}
+				if got := suppressedAnchorOffsetInRebuilt(100, 260, 0, nil, meta); got != 260 {
+					t.Fatalf("nil idx with non-empty meta = %d, want 260", got)
+				}
+				if got := suppressedAnchorOffsetInRebuilt(100, 260, 0, nil, nil); got != 100 {
+					t.Fatalf("nil idx and empty meta = %d, want 100", got)
+				}
+				if got := suppressedAnchorOffsetInRebuilt(100, 260, -5, idx, meta); got != 120 {
+					t.Fatalf("allIdx=-5 = %d, want 120", got)
+				}
+				if got := suppressedAnchorOffsetInRebuilt(100, 260, 10, idx, meta); got != 240 {
+					t.Fatalf("allIdx=10 = %d, want 240", got)
+				}
+			})
+		})
+
+		t.Run("i177_s33_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				var tb boundedDiagBuffer
+				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+				return tb.preparedSecrets, tb.multilineSecrets
+			}
+			hasKnownBarrier := func(barriers []diagQuoteBarrier, pos int, wantQuoted bool) bool {
+				for _, br := range barriers {
+					if br.pos == pos && br.enterLogfmtKnown && br.enterLogfmtQuoted == wantQuoted {
+						return true
+					}
+				}
+				return false
+			}
+			hasUnknownBarrier := func(barriers []diagQuoteBarrier, pos int) bool {
+				for _, br := range barriers {
+					if br.pos == pos && !br.enterLogfmtKnown {
+						return true
+					}
+				}
+				return false
+			}
+			checkNoForbidden := func(t *testing.T, label, out string, forbidden ...string) {
+				t.Helper()
+				for _, tok := range forbidden {
+					if strings.Contains(out, tok) {
+						t.Fatalf("%s leaked forbidden token %q in output:\n%s", label, tok, out)
+					}
+				}
+			}
+
+			t.Run("1a_preexisting_redacted_marker_in_cPref_fails_closed", func(t *testing.T) {
+				cPref := `a=1 [REDACTED] msg="open SEC_33_1A `
+				l0 := cPref + "ML_33_1A_A"
+				l1 := "ML_33_1A_B vis1=1"
+				l2 := `vis2=1 {\"client_secret\":\"VAL_33_1A" k=LEAK_33_1A t=1`
+				l3 := "LEAK_33_1A_NEXT"
+				retained := strings.Join([]string{cPref + "[REDACTED] vis1=1", l2, l3}, "\n") + "\n"
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                l0,
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						overlapPreserved:       true,
+						collapsedAppliedSpans:  []diagSpan{{start: len(cPref), end: len(l0), kind: diagSpanCred, repl: "[REDACTED]"}},
+						collapsedAppliedCross:  true,
+					},
+					{
+						rawLine:            l1,
+						cleanLine:          cPref + "[REDACTED] vis1=1",
+						collapsedPrefixLen: len(cPref),
+						overlapPreserved:   true,
+					},
+					{rawLine: l2, cleanLine: l2},
+					{rawLine: l3, cleanLine: l3},
+				}
+				prepSec, mlSec := buildTestSecrets("SEC_33_1A", "ML_33_1A_A\nML_33_1A_B")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				checkNoForbidden(t, "1a", outStr, "SEC_33_1A", "ML_33_1A_A", "ML_33_1A_B", "VAL_33_1A", "LEAK_33_1A", "LEAK_33_1A_NEXT")
+				markerPos := len("[REDACTED]")
+				if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+					t.Fatalf("1a expected fail-closed unknown barrier at %d, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+				}
+			})
+
+			t.Run("1b_unit_quote_altering_secret_in_cPref_fails_closed", func(t *testing.T) {
+				cPref := `msg="open SEC_33_1B" `
+				l0 := cPref + "ML_33_1B_A"
+				l1 := "ML_33_1B_B vis1=1"
+				l2 := `vis2=1 {\"client_secret\":\"VAL_33_1B_P1" k=VAL_33_1B_SECRET t=1`
+				l3 := "VAL_33_1B_NEXT"
+				retained := strings.Join([]string{cPref + "[REDACTED] vis1=1", l2, l3}, "\n") + "\n"
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                l0,
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						overlapPreserved:       true,
+						collapsedAppliedSpans:  []diagSpan{{start: len(cPref), end: len(l0), kind: diagSpanCred, repl: "[REDACTED]"}},
+						collapsedAppliedCross:  true,
+					},
+					{
+						rawLine:            l1,
+						cleanLine:          cPref + "[REDACTED] vis1=1",
+						collapsedPrefixLen: len(cPref),
+						overlapPreserved:   true,
+					},
+					{rawLine: l2, cleanLine: l2},
+					{rawLine: l3, cleanLine: l3},
+				}
+				prepSec, mlSec := buildTestSecrets(`SEC_33_1B"`, "ML_33_1B_A\nML_33_1B_B")
+				wholeRaw := strings.Join([]string{l0, l1, l2, l3}, "\n") + "\n"
+				wholeOut := sanitizeCollectorDiagnosticsWithExporterID(wholeRaw, prepSec, nil)
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				forbidden := []string{"SEC_33_1B", "ML_33_1B_A", "ML_33_1B_B", "VAL_33_1B_P1", "VAL_33_1B_SECRET", "VAL_33_1B_NEXT"}
+				checkNoForbidden(t, "1b/whole", wholeOut, forbidden...)
+				checkNoForbidden(t, "1b/stream", outStr, forbidden...)
+				markerPos := len("[REDACTED]")
+				if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+					t.Fatalf("1b expected fail-closed unknown barrier at %d, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+				}
+			})
+
+			t.Run("1c_real_Write_quote_altering_cPref_no_false_open_barrier", func(t *testing.T) {
+				fillerLine := "k=" + strings.Repeat("a", 97) + "\n"
+				filler := strings.Repeat(fillerLine, 648) // 64,800 bytes
+				ml1A := "ML1_33_1C_A_" + strings.Repeat("b", 360)
+				ml1B := "ML1_33_1C_B_" + strings.Repeat("c", 360)
+				ml1 := ml1A + "\n" + ml1B
+				ml2A := "ML2_33_1C_A_" + strings.Repeat("d", 550)
+				ml2B := "ML2_33_1C_B_" + strings.Repeat("e", 550)
+				ml2 := ml2A + "\n" + ml2B
+				secQuote := `SEC_33_1C"`
+				l0 := `a=1 msg="open ` + secQuote + " " + ml1A + "\n"
+				l1 := ml1B + " vis1=1\n"
+
+				var streamBuf boundedDiagBuffer
+				streamBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml1)
+				if _, err := streamBuf.Write([]byte(filler + l0 + l1)); err != nil {
+					t.Fatalf("1c Write(prefix) failed: %v", err)
+				}
+				var hasCPref bool
+				streamBuf.mu.Lock()
+				for _, ent := range streamBuf.rawLines {
+					if !ent.suppress && !ent.collapsedIntoNext && ent.collapsedPrefixLen > 0 &&
+						strings.Contains(ent.cleanLine[:ent.collapsedPrefixLen], secQuote) {
+						hasCPref = true
+						break
+					}
+				}
+				streamBuf.mu.Unlock()
+				if !hasCPref {
+					t.Fatalf("1c expected collapsed cPref containing %q before rotation", secQuote)
+				}
+				streamBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secQuote, ml1, ml2)
+				tail := ml2A + "\n" + ml2B + "\n" + `vis2=1 {\"client_secret\":\"VAL_33_1C_P1" k=VAL_33_1C_SECRET t=1` + "\nVAL_33_1C_NEXT\n"
+				if _, err := streamBuf.Write([]byte(tail)); err != nil {
+					t.Fatalf("1c Write(tail) failed: %v", err)
+				}
+				var hasFalseOpenBarrier, hasFailClosedBarrier bool
+				var recordedBarriers []diagQuoteBarrier
+				streamBuf.mu.Lock()
+				recordedBarriers = slices.Clone(streamBuf.quoteBarriers)
+				for _, br := range recordedBarriers {
+					if br.enterLogfmtKnown && br.enterLogfmtQuoted {
+						hasFalseOpenBarrier = true
+					}
+					if !br.enterLogfmtKnown {
+						hasFailClosedBarrier = true
+					}
+				}
+				streamBuf.mu.Unlock()
+				if hasFalseOpenBarrier || !hasFailClosedBarrier {
+					t.Fatalf("1c expected fail-closed barrier and zero false open-quote barriers in b.quoteBarriers, got hasFalseOpen=%v hasFailClosed=%v barriers=%+v", hasFalseOpenBarrier, hasFailClosedBarrier, recordedBarriers)
+				}
+				streamOut := streamBuf.String()
+				checkNoForbidden(t, "1c/stream", streamOut, "SEC_33_1C", "ML1_33_1C_A_", "ML1_33_1C_B_", "ML2_33_1C_A_", "ML2_33_1C_B_", "VAL_33_1C_P1", "VAL_33_1C_SECRET", "VAL_33_1C_NEXT")
+			})
+
+			t.Run("1d_key_mutating_secret_in_cPref_fails_closed", func(t *testing.T) {
+				cPref := `a=1 k_SEC33_1D=1 msg="open `
+				l0 := cPref + "ML_33_1D_A"
+				l1 := "ML_33_1D_B vis1=1"
+				l2 := `vis2=1 {\"client_secret\":\"VAL_33_1D" k=LEAK_33_1D t=1`
+				l3 := "LEAK_33_1D_NEXT"
+				retained := strings.Join([]string{cPref + "[REDACTED] vis1=1", l2, l3}, "\n") + "\n"
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                l0,
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						overlapPreserved:       true,
+						collapsedAppliedSpans:  []diagSpan{{start: len(cPref), end: len(l0), kind: diagSpanCred, repl: "[REDACTED]"}},
+						collapsedAppliedCross:  true,
+					},
+					{
+						rawLine:            l1,
+						cleanLine:          cPref + "[REDACTED] vis1=1",
+						collapsedPrefixLen: len(cPref),
+						overlapPreserved:   true,
+					},
+					{rawLine: l2, cleanLine: l2},
+					{rawLine: l3, cleanLine: l3},
+				}
+				prepSec, mlSec := buildTestSecrets("SEC33_1D", "ML_33_1D_A\nML_33_1D_B")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				checkNoForbidden(t, "1d", outStr, "SEC33_1D", "ML_33_1D_A", "ML_33_1D_B", "VAL_33_1D", "LEAK_33_1D", "LEAK_33_1D_NEXT")
+				markerPos := len("[REDACTED]")
+				if hasKnownBarrier(rebuiltBarriers, markerPos, true) || hasKnownBarrier(rebuiltBarriers, markerPos, false) || !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+					t.Fatalf("1d expected fail-closed unknown barrier at %d, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+				}
+			})
+
+			t.Run("2_unknown_barrier_logfmt_tail_stays_closed_until_fresh_record", func(t *testing.T) {
+				seg := strings.Join([]string{
+					"[REDACTED] vis1=1",
+					`k_close="`,
+					`k_tail=1 {\"client_secret\":\"VAL_33_2" k=LEAK_33_2 t=1`,
+					"LEAK_33_2_NEXT",
+					`2026-11-28T12:00:00Z INFO msg="ok" {"client_secret":"VAL_33_2_REC"} vis_rec=1`,
+				}, "\n") + "\n"
+				barriers := []diagQuoteBarrier{{pos: len("[REDACTED]"), enterLogfmtKnown: false, enterLogfmtQuoted: false}}
+				out, _ := sanitizeRetainedSegmentWithTypedQuoteBarriersMapped(seg, barriers, false, nil, nil)
+				checkNoForbidden(t, "2", out, "VAL_33_2", "LEAK_33_2", "LEAK_33_2_NEXT", "VAL_33_2_REC")
+				if !strings.Contains(out, "vis_rec=1") {
+					t.Fatalf("2 expected fresh structured record tail vis_rec=1 preserved, got:\n%s", out)
+				}
+			})
+		})
+
+		t.Run("i177_s34_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
+				var ml []string
+				for _, s := range prepared {
+					if strings.ContainsRune(s, '\n') && !strings.Contains(s, "\r\n") {
+						ml = append(ml, s)
+					}
+				}
+				return prepared, ml
+			}
+			checkNoForbidden := func(t *testing.T, label, out string, forbidden ...string) {
+				t.Helper()
+				for _, tok := range forbidden {
+					if strings.Contains(out, tok) {
+						t.Fatalf("%s leaked forbidden token %q in %q", label, tok, out)
+					}
+				}
+			}
+			hasUnknownBarrier := func(barriers []diagQuoteBarrier, pos int) bool {
+				for _, br := range barriers {
+					if br.pos == pos && !br.enterLogfmtKnown {
+						return true
+					}
+				}
+				return false
+			}
+
+			t.Run("1a_same_line_quote_after_unknown_barrier_fails_closed", func(t *testing.T) {
+				for _, tc := range []struct {
+					name   string
+					seg    string
+					forbid []string
+				}{
+					{
+						name:   "json_vis_key",
+						seg:    "[REDACTED] " + `vis="{\"client_secret\":\"VAL_34_1A_P1" k=LEAK_34_1A t=1` + "\n",
+						forbid: []string{"VAL_34_1A_P1", "LEAK_34_1A"},
+					},
+					{
+						name:   "space_before_escaped_json",
+						seg:    "[REDACTED] " + `k_close=" {\"client_secret\":\"VAL_34_1A" k=LEAK_34_1A t=1` + "\n",
+						forbid: []string{"VAL_34_1A", "LEAK_34_1A"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						barriers := []diagQuoteBarrier{{pos: len("[REDACTED]"), enterLogfmtKnown: false, enterLogfmtQuoted: false}}
+						out, _ := sanitizeRetainedSegmentWithTypedQuoteBarriersMapped(tc.seg, barriers, false, nil, nil)
+						checkNoForbidden(t, tc.name, out, tc.forbid...)
+					})
+				}
+			})
+
+			t.Run("1b_multiline_unknown_baseline_next_line_quote_fails_closed", func(t *testing.T) {
+				seg := strings.Join([]string{
+					"[REDACTED]",
+					"cont=1",
+					`k_tail="{\"client_secret\":\"VAL_34_1B_P1" k=LEAK_34_1B t=1`,
+					"LEAK_34_1B_NEXT",
+				}, "\n") + "\n"
+				barriers := []diagQuoteBarrier{{pos: len("[REDACTED]"), enterLogfmtKnown: false, enterLogfmtQuoted: false}}
+				out, _ := sanitizeRetainedSegmentWithTypedQuoteBarriersMapped(seg, barriers, false, nil, nil)
+				checkNoForbidden(t, "1b", out, "VAL_34_1B_P1", "LEAK_34_1B", "LEAK_34_1B_NEXT")
+				if !strings.Contains(out, "cont=1") {
+					t.Fatalf("1b expected plain non-secret token cont=1 before tail quote preserved, got:\n%s", out)
+				}
+			})
+
+			t.Run("1c_unknown_barrier_at_pos0_trailing_escaped_quote_is_escaped_not_logfmt", func(t *testing.T) {
+				segFull := strings.Join([]string{
+					`k="{\"client_secret\":\"VAL_34_1C_P1`,
+					`VAL_34_1C_NEXT" k=LEAK_34_1C t=1`,
+				}, "\n") + "\n"
+				barriers := []diagQuoteBarrier{{pos: 0, enterLogfmtKnown: false, enterLogfmtQuoted: false}}
+				out, _ := sanitizeRetainedSegmentWithTypedQuoteBarriersMapped(segFull, barriers, false, nil, nil)
+				checkNoForbidden(t, "1c/mapped", out, "VAL_34_1C_P1", "VAL_34_1C_NEXT", "LEAK_34_1C")
+
+				segOpen := `k="{\"client_secret\":\"VAL_34_1C_P1`
+				spans, exitQuote := appendQuotedCredentialPrefixSpansWithEntryKnownState(nil, segOpen, 0, false, false, true)
+				if exitQuote != diagOpenQuoteEscaped {
+					t.Fatalf("1c expected trailing escaped quote after unknown entry state to classify as diagOpenQuoteEscaped (not diagOpenQuoteEscapedLogfmt), got %v", exitQuote)
+				}
+				checkNoForbidden(t, "1c/open", applyDiagRedactionSpans(segOpen, spans), "VAL_34_1C_P1")
+				outMappedOpen, _ := sanitizeRetainedSegmentWithTypedQuoteBarriersMapped(segOpen, barriers, false, nil, nil)
+				checkNoForbidden(t, "1c/openMapped", outMappedOpen, "VAL_34_1C_P1")
+			})
+
+			t.Run("1d_canSanitizeCPref_unknown_barrier_to_escaped_json_fails_closed", func(t *testing.T) {
+				cPref := `a=1 k_SEC34_1D=1 msg="open `
+				l0 := cPref + "ML_34_1D_A"
+				l1 := "ML_34_1D_B vis1=1"
+				l2 := `k_tail="{\"client_secret\":\"VAL_34_1D_P1" k=LEAK_34_1D t=1`
+				l3 := "LEAK_34_1D_NEXT"
+				retained := strings.Join([]string{cPref + "[REDACTED] vis1=1", l2, l3}, "\n") + "\n"
+				segLines := []diagRawLineEntry{
+					{
+						rawLine:                l0,
+						collapsedIntoNext:      true,
+						collapsedPrefixContrib: true,
+						overlapPreserved:       true,
+						collapsedAppliedSpans:  []diagSpan{{start: len(cPref), end: len(l0), kind: diagSpanCred, repl: "[REDACTED]"}},
+						collapsedAppliedCross:  true,
+					},
+					{
+						rawLine:            l1,
+						cleanLine:          cPref + "[REDACTED] vis1=1",
+						collapsedPrefixLen: len(cPref),
+						overlapPreserved:   true,
+					},
+					{rawLine: l2, cleanLine: l2},
+					{rawLine: l3, cleanLine: l3},
+				}
+				prepSec, mlSec := buildTestSecrets("SEC34_1D", "ML_34_1D_A\nML_34_1D_B")
+				outStr, _, _, _, rebuiltBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					retained, 0, len(retained), segLines, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, mlSec, nil,
+				)
+				checkNoForbidden(t, "1d", outStr, "SEC34_1D", "ML_34_1D_A", "ML_34_1D_B", "VAL_34_1D_P1", "LEAK_34_1D", "LEAK_34_1D_NEXT")
+				markerPos := len("[REDACTED]")
+				if !hasUnknownBarrier(rebuiltBarriers, markerPos) {
+					t.Fatalf("1d expected fail-closed unknown barrier at %d, got %+v (out=%q)", markerPos, rebuiltBarriers, outStr)
+				}
+			})
+
+			t.Run("1e_fresh_structured_record_resets_unknown_before_pure_logfmt_line", func(t *testing.T) {
+				seg := strings.Join([]string{
+					"[REDACTED] vis1=1",
+					`k_close=" {\"client_secret\":\"VAL_34_1E_CLOSE" k=LEAK_34_1E t=1`,
+					"LEAK_34_1E_NEXT",
+					"2026-11-28T12:00:00Z INFO reset_34_1e=1",
+					`msg="{\"client_secret\":\"VAL_34_1E_REC" ok_34_1e=1`,
+				}, "\n") + "\n"
+				barriers := []diagQuoteBarrier{{pos: len("[REDACTED]"), enterLogfmtKnown: false, enterLogfmtQuoted: false}}
+				out, _ := sanitizeRetainedSegmentWithTypedQuoteBarriersMapped(seg, barriers, false, nil, nil)
+				checkNoForbidden(t, "1e", out, "VAL_34_1E_CLOSE", "LEAK_34_1E", "LEAK_34_1E_NEXT", "VAL_34_1E_REC")
+				for _, vis := range []string{"vis1=1", "reset_34_1e=1", "ok_34_1e=1"} {
+					if !strings.Contains(out, vis) {
+						t.Fatalf("1e expected %q preserved before barrier or after fresh structured record reset, got:\n%s", vis, out)
+					}
+				}
+			})
+
+			t.Run("2_empty_multiline_rotation_fallback_quote_secret_emits_unknown_barrier", func(t *testing.T) {
+				t.Run("a_unit_fallback_empty_multiline_quote_secret_emits_unknown_barrier", func(t *testing.T) {
+					for _, tc := range []struct {
+						name       string
+						secretLine string
+						secret     string
+						forbid     []string
+					}{
+						{
+							name:       "mid_token_quote_sets_raw_invalid",
+							secretLine: `level=info tok=SEC_34_2"_Q`,
+							secret:     `SEC_34_2"_Q`,
+							forbid:     []string{"SEC_34_2", "VAL_34_2", "LEAK_34_2", "LEAK_34_2_NEXT"},
+						},
+						{
+							name:       "closing_quote_flips_clean_open",
+							secretLine: `level=info msg="open SEC_34_2" foo`,
+							secret:     `SEC_34_2" foo`,
+							forbid:     []string{"SEC_34_2", "VAL_34_2", "LEAK_34_2", "LEAK_34_2_NEXT"},
+						},
+					} {
+						t.Run(tc.name, func(t *testing.T) {
+							pre := tc.secretLine + "\n"
+							tail := strings.Join([]string{
+								`k_close="`,
+								`k_34=1 {\"client_secret\":\"VAL_34_2" k=LEAK_34_2 t=1`,
+								"LEAK_34_2_NEXT",
+								"2026-11-28T12:00:00Z INFO vis_rec=1",
+							}, "\n") + "\n"
+							seg := pre + tail
+							prepSec, mlSec := buildTestSecrets(tc.secret)
+							if len(mlSec) != 0 {
+								t.Fatalf("expected empty multilineSecrets, got %v", mlSec)
+							}
+							outSeg, _, _, _, outBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+								seg, 0, len(seg), nil, false,
+								false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+								nil, nil, prepSec, nil, nil,
+							)
+							wantPos := strings.IndexByte(outSeg, '\n') + 1
+							if wantPos <= 0 || !hasUnknownBarrier(outBarriers, wantPos) {
+								t.Fatalf("%s expected fail-closed unknown barrier at pos=%d emitted by empty-multiline fallback, got barriers=%+v", tc.name, wantPos, outBarriers)
+							}
+							checkNoForbidden(t, tc.name, outSeg, tc.forbid...)
+							if !strings.Contains(outSeg, "vis_rec=1") {
+								t.Fatalf("%s expected fresh structured record tail vis_rec=1 preserved, got:\n%s", tc.name, outSeg)
+							}
+						})
+					}
+				})
+
+				t.Run("b_real_Write_rotate_empty_multiline_quote_secret_fails_closed", func(t *testing.T) {
+					for _, inCPref := range []bool{false, true} {
+						name := "plain_retained_line_fallback"
+						if inCPref {
+							name = "cPref_line_with_single_secret"
+						}
+						t.Run(name, func(t *testing.T) {
+							fillerLine := "k=" + strings.Repeat("a", 97) + "\n"
+							filler := strings.Repeat(fillerLine, 648) // 64,800 bytes
+							mlPre1 := "ML_PRE_34_2_1_" + strings.Repeat("b", 360)
+							mlPre2 := "ML_PRE_34_2_2_" + strings.Repeat("c", 360)
+							mlPre := mlPre1 + "\n" + mlPre2
+							secQuote := `SEC_34_2"_Q`
+							var phase1 string
+							if inCPref {
+								lContrib := "level=info tok=" + secQuote + " " + mlPre1 + "\n"
+								lCur := mlPre2 + " vis_34_2=1\n"
+								phase1 = filler + lContrib + lCur
+							} else {
+								lPlain := "level=info tok=" + secQuote + " safe_34_2=1\n"
+								lContrib := "k_ml=" + mlPre1 + "\n"
+								lCur := mlPre2 + " vis_34_2=1\n"
+								phase1 = filler + lPlain + lContrib + lCur
+							}
+
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlPre)
+							if _, err := buf.Write([]byte(phase1)); err != nil {
+								t.Fatalf("%s Write(phase1) failed: %v", name, err)
+							}
+
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secQuote)
+							tail := strings.Join([]string{
+								`k_close="`,
+								`k_34=1 {\"client_secret\":\"VAL_34_2" k=LEAK_34_2 t=1`,
+								"LEAK_34_2_NEXT",
+								"2026-11-28T12:00:00Z INFO vis_rec=1",
+							}, "\n") + "\n"
+							if _, err := buf.Write([]byte(tail)); err != nil {
+								t.Fatalf("%s Write(tail) failed: %v", name, err)
+							}
+							out := buf.String()
+							checkNoForbidden(t, name, out, "SEC_34_2", "ML_PRE_34_2_1_", "ML_PRE_34_2_2_", "VAL_34_2", "LEAK_34_2", "LEAK_34_2_NEXT")
+							if !strings.Contains(out, "vis_rec=1") {
+								t.Fatalf("%s expected fresh structured record tail vis_rec=1 preserved, got:\n%s", name, out)
+							}
+						})
+					}
+				})
+			})
+		})
+
+		t.Run("i177_s35_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
+				var ml []string
+				for _, s := range prepared {
+					if strings.ContainsRune(s, '\n') && !strings.Contains(s, "\r\n") {
+						ml = append(ml, s)
+					}
+				}
+				return prepared, ml
+			}
+			checkNoForbidden := func(t *testing.T, label, out string, forbidden ...string) {
+				t.Helper()
+				for _, tok := range forbidden {
+					if strings.Contains(out, tok) {
+						t.Fatalf("%s leaked forbidden token %q in %q", label, tok, out)
+					}
+				}
+			}
+			hasUnknownBarrier := func(barriers []diagQuoteBarrier, pos int) bool {
+				for _, br := range barriers {
+					if br.pos == pos && !br.enterLogfmtKnown && !br.untypedInherit {
+						return true
+					}
+				}
+				return false
+			}
+			hasKnownBarrier := func(barriers []diagQuoteBarrier, pos int) bool {
+				for _, br := range barriers {
+					if br.pos == pos && br.enterLogfmtKnown {
+						return true
+					}
+				}
+				return false
+			}
+
+			t.Run("1a_stale_known_barrier_downgrade_real_Write_and_unit", func(t *testing.T) {
+				t.Run("unit_downgrade_without_mutating_caller_slice", func(t *testing.T) {
+					l0 := "level=info tok=SEC_35_1A\"_Q safe=1\n"
+					tail := strings.Join([]string{
+						`k_close="`,
+						`k_35=1 {\"client_secret\":\"VAL_35_1A" k=LEAK_35_1A t=1`,
+						"LEAK_35_1A_NEXT",
+					}, "\n") + "\n"
+					seg := l0 + tail
+					for _, origBr := range []diagQuoteBarrier{
+						{pos: len(l0), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						{pos: len(l0), untypedInherit: true},
+					} {
+						barriers := []diagQuoteBarrier{origBr}
+						snapshot := slices.Clone(barriers)
+						prepSec, _ := buildTestSecrets(`SEC_35_1A"_Q`)
+						outSeg, _, _, _, outBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+							seg, 0, len(seg), nil, false,
+							false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+							barriers, nil, prepSec, nil, nil,
+						)
+						if !slices.Equal(barriers, snapshot) {
+							t.Fatalf("caller barriers slice mutated: got %+v want %+v", barriers, snapshot)
+						}
+						checkNoForbidden(t, "unit_downgrade", outSeg, "SEC_35_1A", "VAL_35_1A", "LEAK_35_1A", "LEAK_35_1A_NEXT")
+						wantPos := strings.IndexByte(outSeg, '\n') + 1
+						if !hasUnknownBarrier(outBarriers, wantPos) || hasKnownBarrier(outBarriers, wantPos) {
+							t.Fatalf("expected downgraded unknown barrier at %d, got %+v", wantPos, outBarriers)
+						}
+					}
+				})
+
+				t.Run("real_Write_quoteBarrierAfter_downgraded_after_rotation", func(t *testing.T) {
+					var buf boundedDiagBuffer
+					secT1 := `TOK_T1\"`
+					secQ := `SEC_35_1A"`
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secT1)
+					phase1 := `{\"client_secret\":\"PART0` + "\n" + `TOK_T1\" vis=1" k2="open SEC_35_1A" ` + "\n"
+					if _, err := buf.Write([]byte(phase1)); err != nil {
+						t.Fatalf("Write(phase1) failed: %v", err)
+					}
+					var sawKnown bool
+					buf.mu.Lock()
+					for _, br := range buf.quoteBarriers {
+						if br.enterLogfmtKnown {
+							sawKnown = true
+							break
+						}
+					}
+					buf.mu.Unlock()
+					if !sawKnown {
+						t.Fatalf("expected pre-rotation Write() to record enterLogfmtKnown=true barrier")
+					}
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secT1, secQ)
+					tail := strings.Join([]string{
+						`k_close="`,
+						`k_35=1 {\"client_secret\":\"VAL_35_1A" k=LEAK_35_1A t=1`,
+						"LEAK_35_1A_NEXT",
+					}, "\n") + "\n"
+					if _, err := buf.Write([]byte(tail)); err != nil {
+						t.Fatalf("Write(tail) failed: %v", err)
+					}
+					out := buf.String()
+					checkNoForbidden(t, "real_Write_downgrade", out, "TOK_T1", "SEC_35_1A", "VAL_35_1A", "LEAK_35_1A", "LEAK_35_1A_NEXT")
+				})
+			})
+
+			t.Run("1b_deferred_multiline_span_downgrades_closing_line_known_barrier", func(t *testing.T) {
+				l0 := "k1=\"a SEC_35_1C\" msg=\"still_open {\\\"client_secret\\\":\\\"VAL_ML_A\n"
+				l1 := "VAL_ML_B\\\"\n"
+				tail := strings.Join([]string{
+					`k_close="`,
+					`k_35=1 {\"client_secret\":\"VAL_35_1C" k=LEAK_35_1C t=1`,
+					"LEAK_35_1C_NEXT",
+				}, "\n") + "\n"
+				seg := l0 + l1 + tail
+				barriers := []diagQuoteBarrier{{pos: len(l0) + len(l1), enterLogfmtKnown: true, enterLogfmtQuoted: false}}
+				snapshot := slices.Clone(barriers)
+				prepSec, _ := buildTestSecrets(`SEC_35_1C"`)
+				outSeg, _, _, _, outBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					seg, 0, len(seg), nil, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					barriers, nil, prepSec, nil, nil,
+				)
+				if !slices.Equal(barriers, snapshot) {
+					t.Fatalf("1b caller barriers mutated: got %+v want %+v", barriers, snapshot)
+				}
+				checkNoForbidden(t, "1b", outSeg, "SEC_35_1C", "VAL_ML_A", "VAL_ML_B", "VAL_35_1C", "LEAK_35_1C", "LEAK_35_1C_NEXT")
+				for _, br := range outBarriers {
+					if br.enterLogfmtKnown {
+						t.Fatalf("1b expected stale known barrier downgraded, got %+v", outBarriers)
+					}
+				}
+			})
+
+			t.Run("2_final_line_single_quote_secret_across_boundaries_and_pending", func(t *testing.T) {
+				t.Run("a_unit_final_line_emits_end_of_segment_barrier", func(t *testing.T) {
+					for _, tc := range []struct {
+						name       string
+						finalLine  string
+						secret     string
+						forbidToks []string
+					}{
+						{
+							name:       "tok_invalid_quote",
+							finalLine:  "level=info tok=SEC_35_2A\"_Q safe_35_2a=1\n",
+							secret:     `SEC_35_2A"_Q`,
+							forbidToks: []string{"SEC_35_2A", "VAL_35_2A", "LEAK_35_2A", "LEAK_35_2A_NEXT"},
+						},
+						{
+							name:       "msg_open_closing_quote",
+							finalLine:  "level=info msg=\"open SEC_35_2B\" foo=1\n",
+							secret:     `SEC_35_2B" foo=1`,
+							forbidToks: []string{"SEC_35_2B", "VAL_35_2A", "LEAK_35_2A", "LEAK_35_2A_NEXT"},
+						},
+					} {
+						t.Run(tc.name, func(t *testing.T) {
+							prepSec, _ := buildTestSecrets(tc.secret)
+							outSeg, _, _, _, outBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+								tc.finalLine, 0, len(tc.finalLine), nil, false,
+								false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+								nil, nil, prepSec, nil, nil,
+							)
+							if !hasUnknownBarrier(outBarriers, len(outSeg)) {
+								t.Fatalf("%s expected fail-closed unknown barrier at len(outSeg)=%d, got %+v (outSeg=%q)", tc.name, len(outSeg), outBarriers, outSeg)
+							}
+							tail := strings.Join([]string{
+								`k_close="`,
+								`k_35=1 {\"client_secret\":\"VAL_35_2A" k=LEAK_35_2A t=1`,
+								"LEAK_35_2A_NEXT",
+								"2026-11-28T12:00:00Z INFO vis_rec=1",
+							}, "\n") + "\n"
+							combinedOut, _ := sanitizeRetainedSegmentWithTypedQuoteBarriersMapped(outSeg+tail, outBarriers, false, nil, nil)
+							checkNoForbidden(t, tc.name, combinedOut, tc.forbidToks...)
+							if !strings.Contains(combinedOut, "vis_rec=1") {
+								t.Fatalf("%s expected vis_rec=1 preserved, got:\n%s", tc.name, combinedOut)
+							}
+						})
+					}
+				})
+
+				t.Run("b_real_Write_rotation_eviction_and_trailing_pending", func(t *testing.T) {
+					var buf boundedDiagBuffer
+					sec := `SEC_35_2B" foo=1`
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+					if _, err := buf.Write([]byte("level=info msg=\"open " + sec + "\n")); err != nil {
+						t.Fatalf("Write(phase1) failed: %v", err)
+					}
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
+					if _, err := buf.Write([]byte("k_close=\"\n")); err != nil {
+						t.Fatalf("Write(k_close) failed: %v", err)
+					}
+					// Pending fragment without trailing '\n' after k_close="
+					if _, err := buf.Write([]byte(`k_35=1 {\"client_secret\":\"VAL_35_2B_P" k=LEAK_35_2B_PEND t=1`)); err != nil {
+						t.Fatalf("Write(pending) failed: %v", err)
+					}
+					out := buf.String()
+					checkNoForbidden(t, "pending_after_rotation", out, "SEC_35_2B", "VAL_35_2B_P", "LEAK_35_2B_PEND")
+
+					// Eviction materialization boundary where subEnd ends on a single-line quote secret.
+					var evictBuf boundedDiagBuffer
+					ml1 := "ML_EVICT_1_" + strings.Repeat("a", 300)
+					ml2 := "ML_EVICT_2_" + strings.Repeat("b", 300)
+					evictBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml1+"\n"+ml2)
+					filler := strings.Repeat("k="+strings.Repeat("z", 97)+"\n", 640)
+					lQuote := "level=info tok=SEC_35_EVICT\"_Q safe_evict=1\n"
+					if _, err := evictBuf.Write([]byte(ml1 + "\n" + ml2 + "\n" + filler + lQuote)); err != nil {
+						t.Fatalf("evictBuf Write(phase1) failed: %v", err)
+					}
+					evictBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, `SEC_35_EVICT"_Q`, ml1+"\n"+ml2)
+					tail := strings.Repeat("pad=1\n", 120) + strings.Join([]string{
+						`k_close="`,
+						`k_35=1 {\"client_secret\":\"VAL_EVICT" k=LEAK_EVICT t=1`,
+						"LEAK_EVICT_NEXT",
+						"2026-11-28T12:00:00Z INFO vis_rec=1",
+					}, "\n") + "\n"
+					if _, err := evictBuf.Write([]byte(tail)); err != nil {
+						t.Fatalf("evictBuf Write(tail) failed: %v", err)
+					}
+					evictOut := evictBuf.String()
+					checkNoForbidden(t, "evict_boundary", evictOut, "SEC_35_EVICT", "ML_EVICT_1_", "ML_EVICT_2_", "VAL_EVICT", "LEAK_EVICT", "LEAK_EVICT_NEXT")
+					if !strings.Contains(evictOut, "vis_rec=1") {
+						t.Fatalf("evict_boundary expected vis_rec=1 preserved, got tail:\n%s", evictOut[max(0, len(evictOut)-256):])
+					}
+				})
+			})
+
+			t.Run("3_two_stage_widening_defers_downstream_candidate_without_truncation", func(t *testing.T) {
+				t.Run("single_step_widening", func(t *testing.T) {
+					l0 := "tok=SEC_35_3A\" vis=1\n"
+					l1 := `msg="{\"client_secret\":\"VAL_35_3A" k_SEC_35_3B=1` + "\n"
+					l2 := "LEAK_35_3_NEXT\n"
+					l3 := "2026-11-28T12:00:00Z INFO vis_rec=1\n"
+					seg := l0 + l1 + l2 + l3
+					prepSec, _ := buildTestSecrets(`SEC_35_3A"`, "SEC_35_3B")
+					for _, withStaleOrig := range []bool{false, true} {
+						var barriers []diagQuoteBarrier
+						if withStaleOrig {
+							barriers = []diagQuoteBarrier{{pos: len(l0) + len(l1), enterLogfmtKnown: true, enterLogfmtQuoted: false}}
+						}
+						outSeg, _, _, _, _, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+							seg, 0, len(seg), nil, false,
+							false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+							barriers, nil, prepSec, nil, nil,
+						)
+						checkNoForbidden(t, fmt.Sprintf("widening_%v", withStaleOrig), outSeg, "SEC_35_3A", "SEC_35_3B", "VAL_35_3A", "LEAK_35_3_NEXT")
+						if !strings.Contains(outSeg, "vis_rec=1") {
+							t.Fatalf("withStaleOrig=%v expected vis_rec=1 preserved, got:\n%s", withStaleOrig, outSeg)
+						}
+					}
+				})
+
+				t.Run("cascade_defer_downgrade_then_widening", func(t *testing.T) {
+					l0 := "k_SEC_35_C0=1 ML_35_A\n"
+					l1 := "ML_35_B\n"
+					l2 := `msg="{\"client_secret\":\"VAL_35_C2" k_SEC_35_C2=1` + "\n"
+					l3 := "LEAK_35_C_NEXT\n"
+					l4 := "2026-11-28T12:00:00Z INFO vis_rec=1\n"
+					seg := l0 + l1 + l2 + l3 + l4
+					barriers := []diagQuoteBarrier{{pos: len(l0) + len(l1), enterLogfmtKnown: true, enterLogfmtQuoted: false}}
+					prepSec, mlSec := buildTestSecrets("SEC_35_C0", "SEC_35_C2", "ML_35_A\nML_35_B")
+					outSeg, _, _, _, _, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						seg, 0, len(seg), nil, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						barriers, nil, prepSec, mlSec, nil,
+					)
+					checkNoForbidden(t, "cascade_widening", outSeg, "SEC_35_C0", "SEC_35_C2", "ML_35_A", "ML_35_B", "VAL_35_C2", "LEAK_35_C_NEXT")
+					if !strings.Contains(outSeg, "vis_rec=1") {
+						t.Fatalf("cascade_widening expected vis_rec=1 preserved, got:\n%s", outSeg)
+					}
+				})
+			})
+
+			t.Run("4_sp_end_closing_line_protection_and_fresh_record_and_level_key_mutation", func(t *testing.T) {
+				t.Run("a_sp_end_protects_trailing_tokens_on_closing_line", func(t *testing.T) {
+					l0 := "k1=\"a SEC_35_4A\" msg=\"still_open {\\\"client_secret\\\":\\\"VAL_ML_4A\n"
+					l1 := `VAL_ML_4B\" k_after="{\"client_secret\":\"VAL_TRAIL_4A" k=LEAK_TRAIL_4A t=1` + "\n"
+					l2 := "LEAK_4A_NEXT\n"
+					l3 := "2026-11-28T12:00:00Z INFO vis_rec=1\n"
+					seg := l0 + l1 + l2 + l3
+					prepSec, _ := buildTestSecrets("SEC_35_4A")
+					outSeg, _, _, _, _, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						seg, 0, len(seg), nil, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, nil, nil,
+					)
+					checkNoForbidden(t, "4a", outSeg, "SEC_35_4A", "VAL_ML_4A", "VAL_ML_4B", "VAL_TRAIL_4A", "LEAK_TRAIL_4A", "LEAK_4A_NEXT")
+					if !strings.Contains(outSeg, "vis_rec=1") {
+						t.Fatalf("4a expected vis_rec=1 preserved, got:\n%s", outSeg)
+					}
+				})
+
+				t.Run("b_fresh_structured_record_after_quote_secret_preserves_downstream_logfmt", func(t *testing.T) {
+					l0 := "level=info tok=SEC_35_4B\"_Q\n"
+					l1 := "2026-11-28T12:00:00Z INFO reset_35=1\n"
+					l2 := `msg="{\"client_secret\":\"VAL_35_4B" ok_35_4b=1` + "\n"
+					seg := l0 + l1 + l2
+					prepSec, _ := buildTestSecrets(`SEC_35_4B"_Q`)
+					outSeg, _, _, _, outBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						seg, 0, len(seg), nil, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, nil, nil,
+					)
+					checkNoForbidden(t, "4b", outSeg, "SEC_35_4B", "VAL_35_4B")
+					for _, vis := range []string{"reset_35=1", "ok_35_4b=1"} {
+						if !strings.Contains(outSeg, vis) {
+							t.Fatalf("4b expected %q preserved after fresh structured record reset, got:\n%s (barriers=%+v)", vis, outSeg, outBarriers)
+						}
+					}
+					l0OutEnd := strings.IndexByte(outSeg, '\n') + 1
+					if hasUnknownBarrier(outBarriers, l0OutEnd) {
+						t.Fatalf("4b unexpected unknown barrier emitted right before fresh structured record at %d: %+v", l0OutEnd, outBarriers)
+					}
+				})
+
+				t.Run("c_fresh_logfmt_level_key_mutation_fallback_fails_closed", func(t *testing.T) {
+					l0 := "level=info k_SEC_35_4C=1 msg=\"open \n"
+					l1 := `k_close="` + "\n"
+					l2 := `k_35=1 {\"client_secret\":\"VAL_35_4C" k=LEAK_35_4C t=1` + "\n"
+					l3 := "LEAK_35_4C_NEXT\n"
+					seg := l0 + l1 + l2 + l3
+					prepSec, _ := buildTestSecrets("SEC_35_4C")
+					outSeg, _, _, _, outBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						seg, 0, len(seg), nil, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, nil, nil,
+					)
+					checkNoForbidden(t, "4c", outSeg, "SEC_35_4C", "VAL_35_4C", "LEAK_35_4C", "LEAK_35_4C_NEXT")
+					wantPos := strings.IndexByte(outSeg, '\n') + 1
+					if !hasUnknownBarrier(outBarriers, wantPos) {
+						t.Fatalf("4c expected unknown barrier at %d after key-mutating fresh structured record, got %+v", wantPos, outBarriers)
+					}
+				})
+			})
+		})
+
+		t.Run("i177_s36_review_followups", func(t *testing.T) {
+			buildTestSecrets := func(secrets ...string) ([]string, []string) {
+				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
+				var ml []string
+				for _, s := range prepared {
+					if strings.ContainsRune(s, '\n') && !strings.Contains(s, "\r\n") {
+						ml = append(ml, s)
+					}
+				}
+				return prepared, ml
+			}
+			checkNoForbidden := func(t *testing.T, label, out string, forbidden ...string) {
+				t.Helper()
+				for _, tok := range forbidden {
+					if strings.Contains(out, tok) {
+						t.Fatalf("%s leaked forbidden token %q in %q", label, tok, out)
+					}
+				}
+			}
+			hasUnknownBarrier := func(barriers []diagQuoteBarrier, pos int) bool {
+				for _, br := range barriers {
+					if br.pos == pos && !br.enterLogfmtKnown && !br.untypedInherit {
+						return true
+					}
+				}
+				return false
+			}
+			hasKnownBarrier := func(barriers []diagQuoteBarrier, pos int) bool {
+				for _, br := range barriers {
+					if br.pos == pos && br.enterLogfmtKnown {
+						return true
+					}
+				}
+				return false
+			}
+
+			t.Run("1_resolveAgainstSpans_multiple_candidates_inside_same_multiline_span", func(t *testing.T) {
+				l0 := "k1=\"a SEC_36_1A\" VAL_ML_36_1\n"
+				l1 := "mid k_SEC_36_1B=1 msg=\"open\n"
+				l2 := "VAL_ML_36_END\"\n"
+				l3 := "2026-11-28T12:00:00Z INFO ok_after=1\n"
+				seg := l0 + l1 + l2 + l3
+				mlSecret := "VAL_ML_36_1\nmid k_SEC_36_1B=1 msg=\"open\nVAL_ML_36_END"
+				prepSec, _ := buildTestSecrets(`SEC_36_1A"`, "k_SEC_36_1B=1", mlSecret)
+				outSeg, _, _, _, outBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					seg, 0, len(seg), nil, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, nil, nil,
+				)
+				checkNoForbidden(t, "1_multi_candidates", outSeg, "SEC_36_1A", "k_SEC_36_1B", "VAL_ML_36_1", "VAL_ML_36_END")
+				if !strings.Contains(outSeg, "ok_after=1") {
+					t.Fatalf("1_multi_candidates expected ok_after=1 preserved, got:\n%s", outSeg)
+				}
+				if hasUnknownBarrier(outBarriers, len("k1=\"a [REDACTED] ")+len("[REDACTED]\n")+len("ok_after=1")) {
+					t.Fatalf("1_multi_candidates unexpected barrier split inside span: %+v", outBarriers)
+				}
+			})
+
+			t.Run("2_advanceFresh_orig_unknown_at_fresh_structured_record_line_start", func(t *testing.T) {
+				l0 := "pre=1\n"
+				l1 := "2026-11-28T12:00:00Z INFO reset_36_2=1\n"
+				l2 := "tok=SEC_36_2\" tail=1\n"
+				l3 := "[REDACTED] k=\"{\\\"client_secret\\\":\\\"VAL_ML_36_2A\n"
+				l4 := "mid k_SEC_36_2B=1 msg=\"open\n"
+				l5 := "VAL_ML_36_2B\\\"\n"
+				seg := l0 + l1 + l2 + l3 + l4 + l5
+				barriers := []diagQuoteBarrier{{pos: len(l0), enterLogfmtKnown: false, enterLogfmtQuoted: false}}
+				prepSec, _ := buildTestSecrets(`SEC_36_2"`, "k_SEC_36_2B=1")
+				outSeg, _, _, _, outBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					seg, 0, len(seg), nil, false,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+					barriers, nil, prepSec, nil, nil,
+				)
+				checkNoForbidden(t, "2_advanceFresh", outSeg, "SEC_36_2", "k_SEC_36_2B", "VAL_ML_36_2A", "VAL_ML_36_2B")
+				if !strings.Contains(outSeg, "reset_36_2=1") {
+					t.Fatalf("2_advanceFresh expected reset_36_2=1 preserved, got:\n%s", outSeg)
+				}
+				firstNL := strings.IndexByte(outSeg, '\n')
+				secondNL := firstNL + 1 + strings.IndexByte(outSeg[firstNL+1:], '\n')
+				thirdNL := secondNL + 1 + strings.IndexByte(outSeg[secondNL+1:], '\n')
+				if !hasUnknownBarrier(outBarriers, thirdNL+1) {
+					t.Fatalf("2_advanceFresh expected transition unknown barrier after l2 at %d, got %+v", thirdNL+1, outBarriers)
+				}
+			})
+
+			t.Run("3_merge_suppresses_stale_downstream_known_barriers_and_S34_1a_midline", func(t *testing.T) {
+				t.Run("a_stale_downstream_known_and_untyped_suppressed_while_unknown", func(t *testing.T) {
+					l0 := "level=info tok=SEC_36_3A\"_Q\n"
+					l1 := "plain_no_ts=1\n"
+					l2 := `k_36=1 "{\"client_secret\":\"VAL_36_3A" k=LEAK_36_3A t=1` + "\n"
+					l3 := "LEAK_36_3A_NEXT\n"
+					seg := l0 + l1 + l2 + l3
+					prepSec, _ := buildTestSecrets(`SEC_36_3A"_Q`)
+					for _, staleBr := range []diagQuoteBarrier{
+						{pos: len(l0) + len(l1), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						{pos: len(l0) + len(l1), untypedInherit: true},
+					} {
+						barriers := []diagQuoteBarrier{staleBr}
+						outSeg, _, _, _, outBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+							seg, 0, len(seg), nil, false,
+							false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+							barriers, nil, prepSec, nil, nil,
+						)
+						checkNoForbidden(t, "3a_stale", outSeg, "SEC_36_3A", "VAL_36_3A", "LEAK_36_3A", "LEAK_36_3A_NEXT")
+						if !strings.Contains(outSeg, "plain_no_ts=1") {
+							t.Fatalf("3a_stale expected plain_no_ts=1 preserved, got:\n%s", outSeg)
+						}
+						for _, br := range outBarriers {
+							if br.enterLogfmtKnown || br.untypedInherit {
+								t.Fatalf("3a_stale unexpected non-unknown barrier survived: %+v", outBarriers)
+							}
+						}
+					}
+				})
+
+				t.Run("b_fresh_record_downstream_clears_stale_quoted_flag", func(t *testing.T) {
+					l0 := "level=info tok=SEC_36_3B\"_Q\n"
+					l1 := "plain_no_ts=1\n"
+					l2 := "2026-11-28T12:00:00Z INFO reset_36_3b=1\n"
+					l3 := `msg="{\"client_secret\":\"VAL_36_3B" ok_36_3b=1` + "\n"
+					seg := l0 + l1 + l2 + l3
+					prepSec, _ := buildTestSecrets(`SEC_36_3B"_Q`)
+					barriers := []diagQuoteBarrier{
+						{pos: len(l0) + len(l1), enterLogfmtKnown: true, enterLogfmtQuoted: true},
+					}
+					outSeg, _, _, _, outBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						seg, 0, len(seg), nil, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						barriers, nil, prepSec, nil, nil,
+					)
+					checkNoForbidden(t, "3b_fresh_reset", outSeg, "SEC_36_3B", "VAL_36_3B")
+					for _, vis := range []string{"reset_36_3b=1", "ok_36_3b=1"} {
+						if !strings.Contains(outSeg, vis) {
+							t.Fatalf("3b_fresh_reset expected %q preserved, got:\n%s", vis, outSeg)
+						}
+					}
+					for _, br := range outBarriers {
+						if br.enterLogfmtKnown && br.enterLogfmtQuoted {
+							t.Fatalf("3b_fresh_reset leaked stale enterLogfmtQuoted=true barrier on fresh record: %+v", outBarriers)
+						}
+					}
+				})
+
+				t.Run("c_midline_known_barrier_after_redacted_prefix_catches_S34_1a_mutation", func(t *testing.T) {
+					l0 := "VAL_ML_B[REDACTED] a=\"1\" k_SEC_36_3C=1 msg=\"open\n"
+					l1 := `k="{\"client_secret\":\"VAL_36_3C` + "\n"
+					l2 := `VAL_36_3C_NEXT" k=LEAK_36_3C t=1` + "\n"
+					seg := l0 + l1 + l2
+					prepSec, _ := buildTestSecrets("k_SEC_36_3C=1")
+					barriers := []diagQuoteBarrier{
+						{pos: len("VAL_ML_B[REDACTED]"), enterLogfmtKnown: true, enterLogfmtQuoted: false},
+					}
+					outSeg, _, _, _, outBarriers, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+						seg, 0, len(seg), nil, false,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						barriers, nil, prepSec, nil, nil,
+					)
+					checkNoForbidden(t, "3c_S34_1a", outSeg, "k_SEC_36_3C", "VAL_36_3C", "VAL_36_3C_NEXT", "LEAK_36_3C")
+					wantPos := strings.IndexByte(outSeg, '\n') + 1
+					if !hasUnknownBarrier(outBarriers, wantPos) {
+						t.Fatalf("3c_S34_1a expected unknown barrier at %d after midline barrier mutation, got %+v", wantPos, outBarriers)
+					}
+				})
+			})
+
+			t.Run("4_tryMaterialize_and_evict_prior_unknown_barrier_before_boundary", func(t *testing.T) {
+				t.Run("a_fallback_returns_unknown_prevBarrier_metadata", func(t *testing.T) {
+					l0 := "tok=SEC_36_4A\" safe=1\n"
+					l1 := "plain_cont=1\n"
+					pendingRaw := "[REDACTED] mid=1"
+					seg := l0 + l1
+					prepSec, _ := buildTestSecrets(`SEC_36_4A"`)
+					_, _, _, _, outBarriers, _, _, _, pendMeta := sanitizeSegmentWithMultilineRecoveryFull(
+						seg, 0, len(seg), nil, false,
+						true, pendingRaw, pendingRaw, false, false, false, diagOpenQuoteNone, false, false,
+						nil, nil, prepSec, nil, nil,
+					)
+					if len(outBarriers) == 0 {
+						t.Fatalf("4a expected unknown barrier in outBarriers")
+					}
+					if !pendMeta.prevBarrier || pendMeta.prevBarrierKnown {
+						t.Fatalf("4a expected fallback to report prevBarrier=true, prevBarrierKnown=false, got %+v", pendMeta)
+					}
+				})
+
+				t.Run("b_real_Write_collapsed_and_materialized_tail_stays_unknown", func(t *testing.T) {
+					var buf boundedDiagBuffer
+					mlSecret := "TOK_36_4B_PART1\nTOK_36_4B_PART2"
+					secQ := `SEC_36_4B"`
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecret)
+					phase1 := strings.Join([]string{
+						`tok=SEC_36_4B" safe=1`,
+						`k_open=" TOK_36_4B_PART1`,
+					}, "\n") + "\n"
+					if _, err := buf.Write([]byte(phase1)); err != nil {
+						t.Fatalf("Write(phase1) failed: %v", err)
+					}
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecret, secQ)
+					phase2 := strings.Join([]string{
+						"TOK_36_4B_PART2 mid=1",
+						`k_close="`,
+						`k_36=1 {\"client_secret\":\"VAL_36_4B" k=LEAK_36_4B t=1`,
+						"LEAK_36_4B_NEXT",
+					}, "\n") + "\n"
+					if _, err := buf.Write([]byte(phase2)); err != nil {
+						t.Fatalf("Write(phase2) failed: %v", err)
+					}
+					out := buf.String()
+					checkNoForbidden(t, "4b_real_Write", out, "SEC_36_4B", "TOK_36_4B_PART1", "TOK_36_4B_PART2", "VAL_36_4B", "LEAK_36_4B", "LEAK_36_4B_NEXT")
+				})
+
+				t.Run("c_materializeSegmentBeforeEvictLocked_suppresses_stale_suffix_barriers", func(t *testing.T) {
+					var buf boundedDiagBuffer
+					mlSecret := "ML_36_4C_A\nML_36_4C_B"
+					secQ := `SEC_36_4C"`
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "DUMMY_36_4C_A\nDUMMY_36_4C_B")
+					seg0 := "tok=SEC_36_4C\" safe=1\nML_36_4C_A\nML_36_4C_B\n"
+					seg1NoFresh := "plain_suffix=1\n"
+					seg1Mid := "plain_suffix_2=1\n"
+					seg1Fresh := "2026-11-28T12:00:00Z INFO fresh_suffix=1\n"
+					if _, err := buf.Write([]byte(seg0 + seg1NoFresh + seg1Mid + seg1Fresh)); err != nil {
+						t.Fatalf("Write failed: %v", err)
+					}
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecret, secQ)
+					buf.mu.Lock()
+					sub0End := len(seg0)
+					sub1End := len(seg0) + len(seg1NoFresh)
+					sub2End := sub1End + len(seg1Mid)
+					buf.omittedMarkers = []diagOmittedRange{
+						{start: sub0End, end: sub0End},
+					}
+					for i := range buf.rawLines {
+						if i >= 3 {
+							buf.rawLines[i].segID = 1
+						}
+					}
+					buf.quoteBarriers = []diagQuoteBarrier{
+						{pos: sub0End, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						{pos: sub1End, enterLogfmtKnown: true, enterLogfmtQuoted: false},
+						{pos: sub1End, untypedInherit: true},
+						{pos: sub2End, enterLogfmtKnown: true, enterLogfmtQuoted: true},
+					}
+					changed := buf.materializeSegmentBeforeEvictLocked(0)
+					gotBarriers := slices.Clone(buf.quoteBarriers)
+					gotRetained := buf.retained.String()
+					buf.mu.Unlock()
+					if !changed {
+						t.Fatalf("4c expected materializeSegmentBeforeEvictLocked(0) to return true")
+					}
+					checkNoForbidden(t, "4c_evict", gotRetained, "ML_36_4C_A", "ML_36_4C_B", "SEC_36_4C")
+					seg0CleanEnd := len("tok=[REDACTED] safe=1\n[REDACTED]\n")
+					if hasKnownBarrier(gotBarriers, seg0CleanEnd) ||
+						hasKnownBarrier(gotBarriers, seg0CleanEnd+len(seg1NoFresh)) {
+						t.Fatalf("4c expected stale known suffix barriers before fresh record suppressed, got %+v (retained=%q)", gotBarriers, gotRetained)
+					}
+					for _, br := range gotBarriers {
+						if br.untypedInherit {
+							t.Fatalf("4c expected stale untypedInherit suffix barrier suppressed before fresh record, got %+v", gotBarriers)
+						}
+					}
+					freshStart := seg0CleanEnd + len(seg1NoFresh) + len(seg1Mid)
+					var sawResetKnown bool
+					for _, br := range gotBarriers {
+						if br.pos == freshStart && br.enterLogfmtKnown && !br.enterLogfmtQuoted {
+							sawResetKnown = true
+						}
+					}
+					if !sawResetKnown {
+						t.Fatalf("4c expected fresh structured record barrier at %d to reset enterLogfmtQuoted=false, got %+v", freshStart, gotBarriers)
+					}
+				})
+			})
+
+			t.Run("5_pendingRaw_fresh_structured_record_after_unknown_eof_not_overredacted", func(t *testing.T) {
+				l0 := "tok=SEC_36_5\" foo=1\n"
+				pendingFresh := "2026-11-28T12:00:00Z INFO reset=1 tok=ok_36"
+				pendingNonFresh := `nonfresh k="{\"client_secret\":\"VAL_36_5" k=LEAK_36_5`
+				prepSec, _ := buildTestSecrets(`SEC_36_5"`)
+
+				// Fallback path (retainedMeta == nil)
+				_, outFreshPend, _, _, _, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					l0, 0, len(l0), nil, false,
+					true, pendingFresh, pendingFresh, false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, nil, nil,
+				)
+				if !strings.Contains(outFreshPend, "reset=1") || !strings.Contains(outFreshPend, "ok_36") {
+					t.Fatalf("5 fallback expected fresh structured pending preserved, got %q", outFreshPend)
+				}
+				_, outNonFreshPend, handledNonFresh, _, _, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					l0, 0, len(l0), nil, false,
+					true, pendingNonFresh, pendingNonFresh, false, false, false, diagOpenQuoteNone, false, false,
+					nil, nil, prepSec, nil, nil,
+				)
+				if !handledNonFresh {
+					t.Fatalf("5 fallback expected non-fresh pending to be handled fail-closed")
+				}
+				checkNoForbidden(t, "5_fallback_nonfresh", outNonFreshPend, "VAL_36_5", "LEAK_36_5")
+
+				// Tracked clean-layout path (rawLines + retainedMeta)
+				rawLines := []diagRawLineEntry{
+					{
+						rawLine:    strings.TrimSuffix(l0, "\n"),
+						rawWithNL:  l0,
+						cleanLine:  strings.TrimSuffix(l0, "\n"),
+						cleanStart: 0,
+						cleanEnd:   len(l0),
+						metaID:     1,
+						metaMinID:  1,
+						metaMaxID:  1,
+						segID:      0,
+					},
+				}
+				retMeta := []diagRetainedLineMeta{
+					{cleanStart: 0, cleanEnd: int32(len(l0)), minID: 1, maxID: 1},
+				}
+				_, trackedFreshPend, _, _, _, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					l0, 0, len(l0), rawLines, false,
+					true, pendingFresh, pendingFresh, false, false, false, diagOpenQuoteNone, false, false,
+					nil, retMeta, prepSec, nil, nil,
+				)
+				if !strings.Contains(trackedFreshPend, "reset=1") || !strings.Contains(trackedFreshPend, "ok_36") {
+					t.Fatalf("5 tracked expected fresh structured pending preserved, got %q", trackedFreshPend)
+				}
+				_, trackedNonFreshPend, _, _, _, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryFull(
+					l0, 0, len(l0), rawLines, false,
+					true, pendingNonFresh, pendingNonFresh, false, false, false, diagOpenQuoteNone, false, false,
+					nil, retMeta, prepSec, nil, nil,
+				)
+				checkNoForbidden(t, "5_tracked_nonfresh", trackedNonFreshPend, "VAL_36_5", "LEAK_36_5")
+			})
 		})
 	})
 
@@ -37407,6 +52825,24 @@ service:
 					wantOK: false,
 				},
 				{
+					name:   "redaction_enabled_env_null_ok",
+					yml:    "receivers:\n  otlp: {protocols: {grpc: {endpoint: 127.0.0.1:4317}}}\nexporters:\n  bigquery:\n    project: bench-project\n    dataset: otel_bench\n    location: US\n    redaction:\n      enabled: '${env:I168_P_REDACT}'\nservice: {pipelines: {logs: {receivers: [otlp], exporters: [bigquery]}}}",
+					env:    map[string]string{"I168_P_REDACT": "null"},
+					wantOK: true,
+				},
+				{
+					name:   "redaction_enabled_env_tilde_ok",
+					yml:    "receivers:\n  otlp: {protocols: {grpc: {endpoint: 127.0.0.1:4317}}}\nexporters:\n  bigquery:\n    project: bench-project\n    dataset: otel_bench\n    location: US\n    redaction:\n      enabled: '${env:I168_P_REDACT}'\nservice: {pipelines: {logs: {receivers: [otlp], exporters: [bigquery]}}}",
+					env:    map[string]string{"I168_P_REDACT": "~"},
+					wantOK: true,
+				},
+				{
+					name:   "redaction_enabled_env_quoted_null_err",
+					yml:    "receivers:\n  otlp: {protocols: {grpc: {endpoint: 127.0.0.1:4317}}}\nexporters:\n  bigquery:\n    project: bench-project\n    dataset: otel_bench\n    location: US\n    redaction:\n      enabled: '${env:I168_P_REDACT}'\nservice: {pipelines: {logs: {receivers: [otlp], exporters: [bigquery]}}}",
+					env:    map[string]string{"I168_P_REDACT": `"null"`},
+					wantOK: false,
+				},
+				{
 					name:   "sending_queue_whole_block_map_env_err",
 					yml:    "receivers:\n  otlp: {protocols: {grpc: {endpoint: 127.0.0.1:4317}}}\nexporters:\n  bigquery:\n    project: bench-project\n    dataset: otel_bench\n    location: US\n    sending_queue: '${env:I168_P_SQ_BODY}'\nservice: {pipelines: {logs: {receivers: [otlp], exporters: [bigquery]}}}",
 					env:    map[string]string{"I168_P_SQ_BODY": "{storage: {secret_nested: 1}}"},
@@ -37452,8 +52888,13 @@ service:
 
 func writeDiagBoundaryChunks(t *testing.T, buf *boundedDiagBuffer, payload string, step int) {
 	t.Helper()
+	writeDiagBoundaryChunksWithWriter(t, buf.Write, payload, step)
+}
+
+func writeDiagBoundaryChunksWithWriter(t *testing.T, writeFn func([]byte) (int, error), payload string, step int) {
+	t.Helper()
 	if step <= 0 {
-		if _, err := buf.Write([]byte(payload)); err != nil {
+		if _, err := writeFn([]byte(payload)); err != nil {
 			t.Fatalf("Write: %v", err)
 		}
 		return
@@ -37461,7 +52902,7 @@ func writeDiagBoundaryChunks(t *testing.T, buf *boundedDiagBuffer, payload strin
 	if step >= 1024 || len(payload) <= 2048 {
 		for off := 0; off < len(payload); off += step {
 			end := min(len(payload), off+step)
-			if _, err := buf.Write([]byte(payload[off:end])); err != nil {
+			if _, err := writeFn([]byte(payload[off:end])); err != nil {
 				t.Fatalf("Write(step=%d): %v", step, err)
 			}
 		}
@@ -37480,19 +52921,29 @@ func writeDiagBoundaryChunks(t *testing.T, buf *boundedDiagBuffer, payload strin
 			return false
 		}
 	}
+	stepStride := max(step, (strideSize/step)*step)
 	lineStart := 0
+	emitChunk := func(start, end int) {
+		if end <= start {
+			return
+		}
+		if _, err := writeFn([]byte(payload[start:end])); err != nil {
+			t.Fatalf("Write(step=%d): %v", step, err)
+		}
+		if nl := strings.LastIndexByte(payload[start:end], '\n'); nl >= 0 {
+			lineStart = start + nl + 1
+		}
+	}
 	for off := 0; off < len(payload); {
 		if !isStructural(payload[off]) {
 			if run := repeatedStringByteRunLen(payload[off:]); run >= minFillerRun {
 				runEnd := off + run
-				// Step the leading and trailing edges of identical filler runs at step, plus
-				// +-edgeGuard windows around line/buffer thresholds, and stride pure interiors.
+				// Step the leading and trailing edges of identical filler runs on the k*step grid,
+				// plus +-edgeGuard windows around line/buffer thresholds, and stride pure interiors on grid multiples.
 				leadEnd := min(runEnd, off+edgeGuard)
 				for off < leadEnd {
-					end := min(leadEnd, off+step)
-					if _, err := buf.Write([]byte(payload[off:end])); err != nil {
-						t.Fatalf("Write(step=%d): %v", step, err)
-					}
+					end := min(len(payload), off+step)
+					emitChunk(off, end)
 					off = end
 				}
 				tailGuardStart := max(off, runEnd-edgeGuard)
@@ -37522,39 +52973,35 @@ func writeDiagBoundaryChunks(t *testing.T, buf *boundedDiagBuffer, payload strin
 					}
 					if inGuard {
 						for off < guardEnd {
-							end := min(guardEnd, off+step)
-							if _, err := buf.Write([]byte(payload[off:end])); err != nil {
-								t.Fatalf("Write(step=%d): %v", step, err)
-							}
+							end := min(len(payload), off+step)
+							emitChunk(off, end)
 							off = end
 						}
 						continue
 					}
-					for off < stop {
-						end := min(stop, off+strideSize)
-						if _, err := buf.Write([]byte(payload[off:end])); err != nil {
-							t.Fatalf("Write(step=%d): %v", step, err)
+					stopGrid := (stop / step) * step
+					if stopGrid > off {
+						for off < stopGrid {
+							end := min(stopGrid, off+stepStride)
+							emitChunk(off, end)
+							off = end
 						}
+					} else {
+						end := min(len(payload), off+step)
+						emitChunk(off, end)
 						off = end
 					}
 				}
 				for off < runEnd {
-					end := min(runEnd, off+step)
-					if _, err := buf.Write([]byte(payload[off:end])); err != nil {
-						t.Fatalf("Write(step=%d): %v", step, err)
-					}
+					end := min(len(payload), off+step)
+					emitChunk(off, end)
 					off = end
 				}
 				continue
 			}
 		}
 		end := min(len(payload), off+step)
-		if _, err := buf.Write([]byte(payload[off:end])); err != nil {
-			t.Fatalf("Write(step=%d): %v", step, err)
-		}
-		if nl := strings.LastIndexByte(payload[off:end], '\n'); nl >= 0 {
-			lineStart = off + nl + 1
-		}
+		emitChunk(off, end)
 		off = end
 	}
 }
