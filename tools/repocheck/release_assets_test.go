@@ -2762,6 +2762,14 @@ func TestCrossOSMatrixInCIWorkflowRejectsBrokenConfigs(t *testing.T) {
 			wantErr: "macOS baseline line count =",
 		},
 		{
+			name: "weakens macOS Bash 3.2 drift check to synthetic subtest",
+			mutate: func(t *testing.T, _, crossOS *yaml.Node) {
+				_, step, _ := yamlFindStep(t, crossOS, macBaselinePred)
+				yamlMutateStepRun(t, step, "sim32_features_live_bash32_match", "sim32_features_live_drift_check")
+			},
+			wantErr: "macOS baseline line[",
+		},
+		{
 			name: "missing operator package test step",
 			mutate: func(t *testing.T, _, crossOS *yaml.Node) {
 				steps, _, idx := yamlFindStep(t, crossOS, operatorTestPred)
@@ -5000,16 +5008,16 @@ var wantMacOSReleaseBaselineLines = []string{
 	`}`,
 	`}`,
 	`'`,
-	`go test -count=1 -json -run '^TestBashCmdSubstAndContinuationLinearScaling$/^scanBashCmdSubstWithCache_nil_vs_cached_and_bash_live_parity$/^sim32_features_live_drift_check$' ./tools/repocheck | /usr/bin/awk '`,
+	`go test -count=1 -json -run '^TestBashCmdSubstAndContinuationLinearScaling$/^scanBashCmdSubstWithCache_nil_vs_cached_and_bash_live_parity$/^sim32_features_live_bash32_match$' ./tools/repocheck | /usr/bin/awk '`,
 	`{ print }`,
 	`$0 !~ /"Output":/ && $0 ~ /"Action":"pass"/ && $0 ~ /"Package":"github\.com\/GoogleCloudPlatform\/BQ-OTEL-Exporter\/tools\/repocheck"/ {`,
 	`if ($0 ~ /"Test":"TestBashCmdSubstAndContinuationLinearScaling"[,}]/) pass_root = 1`,
 	`if ($0 ~ /"Test":"TestBashCmdSubstAndContinuationLinearScaling\/scanBashCmdSubstWithCache_nil_vs_cached_and_bash_live_parity"[,}]/) pass_parity = 1`,
-	`if ($0 ~ /"Test":"TestBashCmdSubstAndContinuationLinearScaling\/scanBashCmdSubstWithCache_nil_vs_cached_and_bash_live_parity\/sim32_features_live_drift_check"[,}]/) pass_drift = 1`,
+	`if ($0 ~ /"Test":"TestBashCmdSubstAndContinuationLinearScaling\/scanBashCmdSubstWithCache_nil_vs_cached_and_bash_live_parity\/sim32_features_live_bash32_match"[,}]/) pass_live32 = 1`,
 	`}`,
 	`END {`,
-	`if (!pass_root || !pass_parity || !pass_drift) {`,
-	`printf "::error::Missing passing go test -json event for macOS Bash 3.2 drift check (root=%d parity=%d drift=%d)\n", pass_root + 0, pass_parity + 0, pass_drift + 0 > "/dev/stderr"`,
+	`if (!pass_root || !pass_parity || !pass_live32) {`,
+	`printf "::error::Missing passing go test -json event for macOS live Bash 3.2 drift check (root=%d parity=%d live32=%d)\n", pass_root + 0, pass_parity + 0, pass_live32 + 0 > "/dev/stderr"`,
 	`exit 1`,
 	`}`,
 	`}`,

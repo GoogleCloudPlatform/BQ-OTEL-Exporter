@@ -26469,7 +26469,30 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 			t.Errorf("%v", err)
 		}
 
+		shouldRunSim32LiveBash32 := func(bin string, hasVer bool, maj, minorVer int) bool {
+			return bin != "" && hasVer && maj == 3 && minorVer == 2
+		}
+
 		t.Run("sim32_features_live_drift_check", func(t *testing.T) {
+			for _, tc := range []struct {
+				bin    string
+				hasVer bool
+				maj    int
+				min    int
+				want   bool
+			}{
+				{bin: "", hasVer: false, maj: 0, min: 0, want: false},
+				{bin: "/bin/bash", hasVer: false, maj: 3, min: 2, want: false},
+				{bin: "/bin/bash", hasVer: true, maj: 3, min: 1, want: false},
+				{bin: "/bin/bash", hasVer: true, maj: 3, min: 3, want: false},
+				{bin: "/bin/bash", hasVer: true, maj: 5, min: 2, want: false},
+				{bin: "/bin/bash", hasVer: true, maj: 5, min: 3, want: false},
+				{bin: "/bin/bash", hasVer: true, maj: 3, min: 2, want: true},
+			} {
+				if got := shouldRunSim32LiveBash32(tc.bin, tc.hasVer, tc.maj, tc.min); got != tc.want {
+					t.Fatalf("shouldRunSim32LiveBash32(%q, %v, %d, %d) = %v, want %v", tc.bin, tc.hasVer, tc.maj, tc.min, got, tc.want)
+				}
+			}
 			if err := verifySim32FeaturesMatchLive(sim32Features, nil); err == nil {
 				t.Fatal("nil evaluator error = nil, want non-nil error")
 			}
@@ -26602,11 +26625,14 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 				}
 			})
 		}
-		if bashBin != "" && bashHasVer && bashMajor == 3 && bashMinor == 2 {
+		t.Run("sim32_features_live_bash32_match", func(t *testing.T) {
+			if !shouldRunSim32LiveBash32(bashBin, bashHasVer, bashMajor, bashMinor) {
+				t.Skipf("skipping live Bash 3.2 drift check: bash %q (%d.%d, hasVer=%v) is not stock Bash 3.2", bashBin, bashMajor, bashMinor, bashHasVer)
+			}
 			if err := verifySim32FeaturesMatchLive(sim32Features, bashSupportsFeature); err != nil {
 				t.Fatalf("bash %s (%d.%d) live capability mismatch against sim32Features: %v", bashBin, bashMajor, bashMinor, err)
 			}
-		}
+		})
 		if bashBin != "" && bashVersionAtLeastPair(bashMajor, bashMinor, 5, 3, bashHasVer) {
 			for feat := range bashFeatureProbes {
 				ok, err := bashSupportsFeature(feat)
