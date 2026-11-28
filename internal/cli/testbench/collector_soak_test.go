@@ -29350,6 +29350,7 @@ service:
 				}
 				var acc int
 				measureAllocOnce := func(run func() int, iters int) (float64, time.Duration) {
+					defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 					runtime.GC()
 					var before, after runtime.MemStats
 					runtime.ReadMemStats(&before)
@@ -30920,6 +30921,7 @@ service:
 						allocIters = 8
 					}
 					measureAllocOnce := func(run func() int, iters int) (float64, time.Duration) {
+						defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 						runtime.GC()
 						var before, after runtime.MemStats
 						runtime.ReadMemStats(&before)
@@ -38102,16 +38104,23 @@ service:
 				if _, err := b.Write(shortChunk); err != nil {
 					t.Fatalf("warmup Write: %v", err)
 				}
-				runtime.GC()
-				var before, after runtime.MemStats
-				runtime.ReadMemStats(&before)
-				for range writesPerTrial {
-					if _, err := b.Write(shortChunk); err != nil {
-						t.Fatalf("Write: %v", err)
+				bytesPerWrite, err := func() (float64, error) {
+					defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+					runtime.GC()
+					var before, after runtime.MemStats
+					runtime.ReadMemStats(&before)
+					for range writesPerTrial {
+						if _, err := b.Write(shortChunk); err != nil {
+							return 0, err
+						}
 					}
+					runtime.ReadMemStats(&after)
+					return float64(after.TotalAlloc-before.TotalAlloc) / float64(writesPerTrial), nil
+				}()
+				if err != nil {
+					t.Fatalf("Write: %v", err)
 				}
-				runtime.ReadMemStats(&after)
-				return float64(after.TotalAlloc-before.TotalAlloc) / float64(writesPerTrial)
+				return bytesPerWrite
 			}
 
 			const trials = 5
@@ -52470,8 +52479,14 @@ service:
 				if !strings.Contains(outSeg, "ok_after=1") {
 					t.Fatalf("1_multi_candidates expected ok_after=1 preserved, got:\n%s", outSeg)
 				}
-				if hasUnknownBarrier(outBarriers, len("k1=\"a [REDACTED] ")+len("[REDACTED]\n")+len("ok_after=1")) {
-					t.Fatalf("1_multi_candidates unexpected barrier split inside span: %+v", outBarriers)
+				const wantCollapsedPrefix = `k1="a [REDACTED] [REDACTED]`
+				if !strings.HasPrefix(outSeg, wantCollapsedPrefix+"\"\n") {
+					t.Fatalf("1_multi_candidates unexpected outSeg layout: %q", outSeg)
+				}
+				for _, br := range outBarriers {
+					if br.pos < len(wantCollapsedPrefix) && !br.enterLogfmtKnown && !br.untypedInherit {
+						t.Fatalf("1_multi_candidates unexpected barrier split inside span (< %d): %+v", len(wantCollapsedPrefix), outBarriers)
+					}
 				}
 			})
 

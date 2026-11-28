@@ -3053,25 +3053,34 @@ func (b *boundedDiagBuffer) materializeSegmentBeforeEvictLocked(targetSegID int)
 			}
 		}
 		suffix := retainedFull[subEnd:]
+		suffixStartsLine := (len(outStr) > 0 && outStr[len(outStr)-1] == '\n') ||
+			(len(outStr) == 0 && (segStart == 0 || retainedFull[segStart-1] == '\n'))
 		suffixUnknown := false
 		if len(nextBarriers) > 0 && len(b.quoteBarriers) > 0 && b.quoteBarriers[len(b.quoteBarriers)-1].pos >= subEnd {
 			lastB := nextBarriers[len(nextBarriers)-1]
 			if !lastB.enterLogfmtKnown && !lastB.untypedInherit {
+				outStartAfterMidLine := func() int {
+					if segStart > 0 && retainedFull[segStart-1] != '\n' {
+						if nl := strings.IndexByte(outStr, '\n'); nl >= 0 {
+							return nl + 1
+						}
+						return len(outStr)
+					}
+					return 0
+				}
 				switch {
-				case lastB.pos >= segStart && lastB.pos <= segStart+len(outStr):
-					known, _ := advanceUnknownAcrossStructuredLines(outStr, false, 0, lastB.pos-segStart, len(outStr))
+				case lastB.pos > segStart && lastB.pos <= segStart+len(outStr):
+					relFrom := lastB.pos - segStart
+					known, _ := advanceUnknownAcrossStructuredLines(outStr, false, relFrom, relFrom, len(outStr))
+					suffixUnknown = !known
+				case lastB.pos == segStart:
+					outFrom := outStartAfterMidLine()
+					known, _ := advanceUnknownAcrossStructuredLines(outStr, false, outFrom, outFrom, len(outStr))
 					suffixUnknown = !known
 				case lastB.pos < segStart:
 					known, _ := advanceUnknownAcrossStructuredLines(retainedFull, false, 0, lastB.pos, segStart)
 					if !known {
-						outFrom := 0
-						if segStart > 0 && retainedFull[segStart-1] != '\n' {
-							if nl := strings.IndexByte(outStr, '\n'); nl >= 0 {
-								outFrom = nl + 1
-							} else {
-								outFrom = len(outStr)
-							}
-						}
+						outFrom := outStartAfterMidLine()
 						known, _ = advanceUnknownAcrossStructuredLines(outStr, false, outFrom, outFrom, len(outStr))
 					}
 					suffixUnknown = !known
@@ -3079,7 +3088,7 @@ func (b *boundedDiagBuffer) materializeSegmentBeforeEvictLocked(targetSegID int)
 			}
 		}
 		suffixCursor := 0
-		if subEnd > 0 && retainedFull[subEnd-1] != '\n' {
+		if !suffixStartsLine {
 			if nl := strings.IndexByte(suffix, '\n'); nl >= 0 {
 				suffixCursor = nl + 1
 			} else {
@@ -3090,7 +3099,7 @@ func (b *boundedDiagBuffer) materializeSegmentBeforeEvictLocked(targetSegID int)
 			if suffixCursor >= relPos {
 				return
 			}
-			if (relPos == 0 && (subEnd == 0 || retainedFull[subEnd-1] == '\n')) || (relPos > 0 && relPos <= len(suffix) && suffix[relPos-1] == '\n') {
+			if (relPos == 0 && suffixStartsLine) || (relPos > 0 && relPos <= len(suffix) && suffix[relPos-1] == '\n') {
 				suffixCursor = relPos
 			} else if relPos < len(suffix) {
 				if nl := strings.IndexByte(suffix[relPos:], '\n'); nl >= 0 {
@@ -3113,7 +3122,7 @@ func (b *boundedDiagBuffer) materializeSegmentBeforeEvictLocked(targetSegID int)
 
 			mappedPos := br.pos + delta
 			if suffixUnknown {
-				atLineStart := (relPos == 0 && (subEnd == 0 || retainedFull[subEnd-1] == '\n')) ||
+				atLineStart := (relPos == 0 && suffixStartsLine) ||
 					(relPos > 0 && relPos <= len(suffix) && suffix[relPos-1] == '\n')
 				if atLineStart && relPos < len(suffix) && nextLineStartsStructuredRecord(suffix, relPos) {
 					suffixUnknown = false
@@ -4026,7 +4035,7 @@ func advanceUnknownAcrossStructuredLines(s string, known bool, lineCursor, fromP
 	}
 	ls := lineCursor
 	limit := min(toPos, len(s))
-	if ls < fromPos || (ls == fromPos && fromPos > 0 && s[fromPos-1] != '\n') {
+	if ls < fromPos || (ls == fromPos && fromPos > 0 && fromPos <= len(s) && s[fromPos-1] != '\n') {
 		switch {
 		case fromPos <= 0:
 			ls = 0
