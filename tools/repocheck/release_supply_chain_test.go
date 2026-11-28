@@ -26434,14 +26434,39 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 			wantSim32FeatureGatedCount    = 28
 			wantSim32SyntaxProbedCount    = 53
 		)
-		if sim32ScannerCount != wantSim32ScannerCount ||
-			sim32UngatedCount != wantSim32UngatedCount ||
-			sim32FeatureEligibleCount != wantSim32FeatureEligibleCount ||
-			sim32FeatureGatedCount != wantSim32FeatureGatedCount ||
-			sim32SyntaxProbedCount != wantSim32SyntaxProbedCount {
-			t.Fatalf("unexpected simulated Bash 3.2 probe distribution: got scanner=%d ungated=%d featEligible=%d featGated=%d syntaxProbed=%d, want %d/%d/%d/%d/%d",
-				sim32ScannerCount, sim32UngatedCount, sim32FeatureEligibleCount, sim32FeatureGatedCount, sim32SyntaxProbedCount,
-				wantSim32ScannerCount, wantSim32UngatedCount, wantSim32FeatureEligibleCount, wantSim32FeatureGatedCount, wantSim32SyntaxProbedCount)
+		type sim32Distribution struct {
+			scannerCount         int
+			ungatedCount         int
+			featureEligibleCount int
+			featureGatedCount    int
+			syntaxProbedCount    int
+		}
+		wantSim32Dist := sim32Distribution{
+			scannerCount:         wantSim32ScannerCount,
+			ungatedCount:         wantSim32UngatedCount,
+			featureEligibleCount: wantSim32FeatureEligibleCount,
+			featureGatedCount:    wantSim32FeatureGatedCount,
+			syntaxProbedCount:    wantSim32SyntaxProbedCount,
+		}
+		checkSim32ProbeDistribution := func(got, want sim32Distribution) error {
+			if got == want {
+				return nil
+			}
+			return fmt.Errorf(
+				"simulated Bash 3.2 probe distribution changed: got scanner=%d ungated=%d featEligible=%d featGated=%d syntaxProbed=%d, want %d/%d/%d/%d/%d; update wantSim32ScannerCount, wantSim32UngatedCount, wantSim32FeatureEligibleCount, wantSim32FeatureGatedCount, and wantSim32SyntaxProbedCount if parityCases changed intentionally",
+				got.scannerCount, got.ungatedCount, got.featureEligibleCount, got.featureGatedCount, got.syntaxProbedCount,
+				want.scannerCount, want.ungatedCount, want.featureEligibleCount, want.featureGatedCount, want.syntaxProbedCount,
+			)
+		}
+		gotSim32Dist := sim32Distribution{
+			scannerCount:         sim32ScannerCount,
+			ungatedCount:         sim32UngatedCount,
+			featureEligibleCount: sim32FeatureEligibleCount,
+			featureGatedCount:    sim32FeatureGatedCount,
+			syntaxProbedCount:    sim32SyntaxProbedCount,
+		}
+		if err := checkSim32ProbeDistribution(gotSim32Dist, wantSim32Dist); err != nil {
+			t.Errorf("%v", err)
 		}
 
 		t.Run("sim32_features_live_drift_check", func(t *testing.T) {
@@ -26462,6 +26487,32 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 			}
 			if len(called) != len(bashFeatureProbes) {
 				t.Fatalf("verifySim32FeaturesMatchLive evaluated %d features, want %d", len(called), len(bashFeatureProbes))
+			}
+			for feat := range bashFeatureProbes {
+				if called[feat] != 1 {
+					t.Fatalf("verifySim32FeaturesMatchLive evaluated %s %d times, want 1", feat, called[feat])
+				}
+			}
+
+			if err := checkSim32ProbeDistribution(wantSim32Dist, wantSim32Dist); err != nil {
+				t.Fatalf("matching distribution unexpectedly failed: %v", err)
+			}
+			perturbedDist := wantSim32Dist
+			perturbedDist.scannerCount++
+			distErr := checkSim32ProbeDistribution(perturbedDist, wantSim32Dist)
+			if distErr == nil {
+				t.Fatal("perturbed distribution error = nil, want non-nil error")
+			}
+			for _, wantName := range []string{
+				"wantSim32ScannerCount",
+				"wantSim32UngatedCount",
+				"wantSim32FeatureEligibleCount",
+				"wantSim32FeatureGatedCount",
+				"wantSim32SyntaxProbedCount",
+			} {
+				if !strings.Contains(distErr.Error(), wantName) {
+					t.Fatalf("distribution mismatch error %q missing guidance constant %s", distErr.Error(), wantName)
+				}
 			}
 
 			flipped := maps.Clone(sim32Features)
