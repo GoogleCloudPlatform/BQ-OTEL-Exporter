@@ -26482,6 +26482,7 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 				want   bool
 			}{
 				{bin: "", hasVer: false, maj: 0, min: 0, want: false},
+				{bin: "", hasVer: true, maj: 3, min: 2, want: false},
 				{bin: "/bin/bash", hasVer: false, maj: 3, min: 2, want: false},
 				{bin: "/bin/bash", hasVer: true, maj: 3, min: 1, want: false},
 				{bin: "/bin/bash", hasVer: true, maj: 3, min: 3, want: false},
