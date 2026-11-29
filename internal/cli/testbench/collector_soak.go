@@ -165,33 +165,251 @@ const (
 	diagOpenQuoteNone diagOpenQuoteKind = iota
 	diagOpenQuotePlain
 	diagOpenQuoteEscaped
+	diagOpenQuoteEscapedLogfmt
 )
 
-type diagOmittedRange struct {
-	start int
-	end   int
+func (k diagOpenQuoteKind) isEscaped() bool {
+	return k == diagOpenQuoteEscaped || k == diagOpenQuoteEscapedLogfmt
 }
 
+type diagQuoteBarrier struct {
+	pos               int
+	enterLogfmtKnown  bool
+	enterLogfmtQuoted bool
+	untypedInherit    bool
+}
+
+type diagPreMatchedEntry struct {
+	matched         bool
+	firstMetaID     int32
+	hasSafePrefix   bool
+	safeCleanPrefix string
+}
+
+type diagOmittedRange struct {
+	start        int
+	end          int
+	exitQuote    diagOpenQuoteKind
+	exitLogfmt   bool
+	omittedCross []overlongLineMatchResult
+	preMatched   [][]diagPreMatchedEntry
+}
+
+type logfmtQuoteTrackerPhase uint8
+
+const (
+	logfmtOuterExpectSpaceOrKey logfmtQuoteTrackerPhase = iota
+	logfmtOuterReadingKey
+	logfmtOuterExpectVal
+	logfmtOuterQuoted
+	logfmtOuterInUnquoted
+	logfmtOuterNeedSpace
+	logfmtOuterPendingCloseQuote
+	logfmtOuterInvalid
+)
+
 type overlongQuotedSecretTracker struct {
-	plainOpen      bool
-	escapedOpen    bool
-	plainEsc       bool
-	escBSMod4      uint8
-	escSawBS       bool
-	plainRoll      [overlongQuoteRollCapBytes]byte
-	plainRollLen   int
-	escapedRoll    [overlongQuoteRollCapBytes]byte
-	escapedRollLen int
+	plainOpen                bool
+	escapedOpen              bool
+	escapedLogfmt            bool
+	plainEsc                 bool
+	escBSMod4                uint8
+	escSawBS                 bool
+	pendingBareCloseCheck    uint8
+	bareCloseTailActive      bool
+	bareCloseTailHasKV       bool
+	bareCloseTailHasEmptyVal bool
+	closedByLogfmtTail       bool
+	exitLogfmtQuoted         bool
+	logfmtPhase              logfmtQuoteTrackerPhase
+	logfmtEsc                bool
+	logfmtTrailingCR         bool
+	plainRoll                [overlongQuoteRollCapBytes]byte
+	plainRollLen             int
+	escapedRoll              [overlongQuoteRollCapBytes]byte
+	escapedRollLen           int
+}
+
+func (t *overlongQuotedSecretTracker) invalidateLogfmt() {
+	t.logfmtPhase = logfmtOuterInvalid
+	t.logfmtEsc = false
+	t.logfmtTrailingCR = false
+	t.bareCloseTailActive = false
+	t.bareCloseTailHasKV = false
+	t.bareCloseTailHasEmptyVal = false
+}
+
+func (t *overlongQuotedSecretTracker) stepLogfmtByte(b byte) {
+	if t.logfmtTrailingCR {
+		t.logfmtTrailingCR = false
+		t.logfmtPhase = logfmtOuterInvalid
+		return
+	}
+	switch t.logfmtPhase {
+	case logfmtOuterInvalid:
+		return
+	case logfmtOuterExpectSpaceOrKey:
+		if b == ' ' || b == '\t' {
+			return
+		}
+		if b == '\r' {
+			t.logfmtTrailingCR = true
+			return
+		}
+		if isLogfmtKeyByte(b) {
+			t.logfmtPhase = logfmtOuterReadingKey
+			return
+		}
+		t.logfmtPhase = logfmtOuterInvalid
+	case logfmtOuterReadingKey:
+		if b == '=' {
+			t.logfmtPhase = logfmtOuterExpectVal
+			return
+		}
+		if !isLogfmtKeyByte(b) {
+			t.logfmtPhase = logfmtOuterInvalid
+		}
+	case logfmtOuterExpectVal:
+		if b == '"' {
+			t.logfmtPhase = logfmtOuterQuoted
+			t.logfmtEsc = false
+			return
+		}
+		if b == ' ' || b == '\t' {
+			if t.bareCloseTailActive {
+				t.bareCloseTailHasEmptyVal = true
+			}
+			t.logfmtPhase = logfmtOuterExpectSpaceOrKey
+			return
+		}
+		if b == '\r' || b == '{' || b == '}' || b == '\\' {
+			t.logfmtPhase = logfmtOuterInvalid
+			return
+		}
+		if t.bareCloseTailActive {
+			t.bareCloseTailHasKV = true
+		}
+		t.logfmtPhase = logfmtOuterInUnquoted
+	case logfmtOuterQuoted:
+		if t.logfmtEsc {
+			t.logfmtEsc = false
+			return
+		}
+		if b == '\\' {
+			t.logfmtEsc = true
+			return
+		}
+		if b == '"' {
+			if t.bareCloseTailActive {
+				t.bareCloseTailHasKV = true
+			}
+			t.logfmtPhase = logfmtOuterNeedSpace
+		}
+	case logfmtOuterInUnquoted:
+		if b == ' ' || b == '\t' {
+			t.logfmtPhase = logfmtOuterExpectSpaceOrKey
+			return
+		}
+		if b == '\r' {
+			t.logfmtTrailingCR = true
+			return
+		}
+		if b == '"' || b == '{' || b == '}' || b == '\\' {
+			t.logfmtPhase = logfmtOuterInvalid
+		}
+	case logfmtOuterNeedSpace:
+		if b == ' ' || b == '\t' {
+			t.logfmtPhase = logfmtOuterExpectSpaceOrKey
+			return
+		}
+		if b == '\r' {
+			t.logfmtTrailingCR = true
+			return
+		}
+		t.logfmtPhase = logfmtOuterInvalid
+	case logfmtOuterPendingCloseQuote:
+		if t.logfmtEsc {
+			t.logfmtEsc = false
+			return
+		}
+		if b == '\\' {
+			t.logfmtEsc = true
+			return
+		}
+		if b == '"' {
+			t.logfmtPhase = logfmtOuterNeedSpace
+		}
+	}
+}
+
+func (t *overlongQuotedSecretTracker) resetLogfmtForNewLine() {
+	t.logfmtEsc = false
+	t.logfmtTrailingCR = false
+	switch t.quote() {
+	case diagOpenQuoteNone:
+		t.logfmtPhase = logfmtOuterExpectSpaceOrKey
+	case diagOpenQuoteEscapedLogfmt:
+		t.logfmtPhase = logfmtOuterPendingCloseQuote
+	default:
+		t.logfmtPhase = logfmtOuterInvalid
+	}
+}
+
+func (t *overlongQuotedSecretTracker) resolveEndOfLine() {
+	t.closedByLogfmtTail = false
+	closedFromLogfmtTail := t.escapedOpen &&
+		t.escapedLogfmt &&
+		t.bareCloseTailActive &&
+		!t.bareCloseTailHasEmptyVal &&
+		t.bareCloseTailHasKV &&
+		(t.logfmtPhase == logfmtOuterInUnquoted ||
+			t.logfmtPhase == logfmtOuterNeedSpace ||
+			t.logfmtPhase == logfmtOuterExpectSpaceOrKey)
+	if t.escapedOpen && (t.pendingBareCloseCheck == 1 || closedFromLogfmtTail) {
+		t.escapedOpen = false
+		t.escapedLogfmt = false
+		t.escBSMod4 = 0
+		t.escSawBS = false
+		t.escapedRollLen = 0
+		if closedFromLogfmtTail {
+			t.closedByLogfmtTail = true
+		}
+	}
+	t.pendingBareCloseCheck = 0
+	t.bareCloseTailActive = false
+	t.bareCloseTailHasKV = false
+	t.bareCloseTailHasEmptyVal = false
+	t.exitLogfmtQuoted = !t.closedByLogfmtTail && (t.logfmtPhase == logfmtOuterQuoted || t.logfmtPhase == logfmtOuterPendingCloseQuote)
+	t.resetLogfmtForNewLine()
 }
 
 func (t *overlongQuotedSecretTracker) reset(quote diagOpenQuoteKind) {
+	t.resetWithLogfmt(quote, quote == diagOpenQuoteEscapedLogfmt)
+}
+
+func (t *overlongQuotedSecretTracker) resetWithLogfmt(quote diagOpenQuoteKind, logfmtQuoted bool) {
 	t.plainOpen = quote == diagOpenQuotePlain
-	t.escapedOpen = quote == diagOpenQuoteEscaped
+	t.escapedOpen = quote.isEscaped()
+	t.escapedLogfmt = quote == diagOpenQuoteEscapedLogfmt
 	t.plainEsc = false
 	t.escBSMod4 = 0
 	t.escSawBS = false
+	t.pendingBareCloseCheck = 0
+	t.bareCloseTailActive = false
+	t.bareCloseTailHasKV = false
+	t.bareCloseTailHasEmptyVal = false
+	t.closedByLogfmtTail = false
+	t.exitLogfmtQuoted = (quote == diagOpenQuoteEscapedLogfmt) || (quote == diagOpenQuoteNone && logfmtQuoted)
+	t.resetLogfmtForNewLine()
+	if quote == diagOpenQuoteNone && logfmtQuoted {
+		t.logfmtPhase = logfmtOuterQuoted
+	}
 	t.plainRollLen = 0
 	t.escapedRollLen = 0
+}
+
+func (t *overlongQuotedSecretTracker) finishLine() {
+	t.resolveEndOfLine()
 }
 
 func (t *overlongQuotedSecretTracker) quote() diagOpenQuoteKind {
@@ -199,6 +417,9 @@ func (t *overlongQuotedSecretTracker) quote() diagOpenQuoteKind {
 		return diagOpenQuotePlain
 	}
 	if t.escapedOpen {
+		if t.escapedLogfmt {
+			return diagOpenQuoteEscapedLogfmt
+		}
 		return diagOpenQuoteEscaped
 	}
 	return diagOpenQuoteNone
@@ -326,8 +547,11 @@ func (t *overlongQuotedSecretTracker) feed(data []byte) {
 	nextQuote := -2
 	nextBS := -2
 	nonSkipUntil := 0
+	nextNL := -2
 	for i := 0; i < len(data); {
-		if t.plainOpen && t.escapedOpen && !t.plainEsc && !t.escSawBS && data[i] != '"' && data[i] != '\\' {
+		if t.plainOpen && t.escapedOpen && !t.plainEsc && !t.escSawBS && t.pendingBareCloseCheck != 1 &&
+			(t.logfmtPhase == logfmtOuterInvalid || (t.logfmtPhase == logfmtOuterQuoted && !t.logfmtEsc) || (t.logfmtPhase == logfmtOuterPendingCloseQuote && !t.logfmtEsc)) &&
+			data[i] != '"' && data[i] != '\\' && data[i] != '\n' {
 			if nextQuote != -1 && (nextQuote == -2 || nextQuote < i) {
 				if rel := bytes.IndexByte(data[i:], '"'); rel >= 0 {
 					nextQuote = i + rel
@@ -342,36 +566,81 @@ func (t *overlongQuotedSecretTracker) feed(data []byte) {
 					nextBS = -1
 				}
 			}
-			switch {
-			case nextQuote < 0 && nextBS < 0:
-				return
-			case nextQuote < 0:
-				i = nextBS
-			case nextBS < 0:
-				i = nextQuote
-			default:
-				i = min(nextQuote, nextBS)
+			if nextNL != -1 && (nextNL == -2 || nextNL < i) {
+				if rel := bytes.IndexByte(data[i:], '\n'); rel >= 0 {
+					nextNL = i + rel
+				} else {
+					nextNL = -1
+				}
 			}
+			nextStop := -1
+			if nextQuote >= 0 {
+				nextStop = nextQuote
+			}
+			if nextBS >= 0 && (nextStop < 0 || nextBS < nextStop) {
+				nextStop = nextBS
+			}
+			if nextNL >= 0 && (nextStop < 0 || nextNL < nextStop) {
+				nextStop = nextNL
+			}
+			if nextStop < 0 {
+				return
+			}
+			i = nextStop
 			continue
 		}
 		b := data[i]
-		if i >= nonSkipUntil && len(data)-i >= 16 && data[i+1] == b && data[i+15] == b {
+		if b == '\n' {
+			t.plainEsc = false
+			t.escBSMod4 = 0
+			t.escSawBS = false
+			appendOverlongRollByte(&t.plainRoll, &t.plainRollLen, b)
+			appendOverlongRollByte(&t.escapedRoll, &t.escapedRollLen, b)
+			t.resolveEndOfLine()
+			i++
+			continue
+		}
+		t.closedByLogfmtTail = false
+		if i >= nonSkipUntil && t.pendingBareCloseCheck != 1 && len(data)-i >= 16 && data[i+1] == b && data[i+15] == b {
 			if isHorizontalOrVerticalSpace(b) || b == '\r' {
 				if run := repeatedByteRunLen(data[i:]); run > 2 {
 					i += run - 2
 				} else {
 					nonSkipUntil = i + run
 				}
-			} else if b != '"' && len(data)-i > rollTail+rollPeriod && data[i+rollTail] == b && data[i+rollTail+rollPeriod] == b {
+			} else if b != '"' && b != '\n' && len(data)-i > rollTail+rollPeriod && data[i+rollTail] == b && data[i+rollTail+rollPeriod] == b {
 				run := repeatedByteRunLen(data[i:])
 				if run > rollTail+rollPeriod {
 					// rollPeriod (216) divides both 2 and 4 while rollTail (257) > overlongQuoteRollCapBytes,
-					// so skipping a multiple of rollPeriod preserves roll wrap phase, plainEsc, and escBSMod4.
+					// so skipping a multiple of rollPeriod preserves roll wrap phase, plainEsc, escBSMod4, and logfmtEsc.
 					skip := ((run - rollTail) / rollPeriod) * rollPeriod
 					i += skip
 					continue
 				}
 				nonSkipUntil = i + run
+			}
+		}
+
+		t.stepLogfmtByte(b)
+
+		if t.escapedOpen && t.pendingBareCloseCheck == 1 {
+			switch b {
+			case ' ', '\t', '\r':
+				// Tentatively wait across trailing spaces after the first bare quote on the line.
+			case '}', ',', ']':
+				t.escapedOpen = false
+				t.escapedLogfmt = false
+				t.escBSMod4 = 0
+				t.escSawBS = false
+				t.escapedRollLen = 0
+				t.pendingBareCloseCheck = 0
+				t.bareCloseTailActive = false
+				t.bareCloseTailHasKV = false
+				t.bareCloseTailHasEmptyVal = false
+			default:
+				// Bare quote was inside an embedded JSON key/string or trailing logfmt pairs rather than JSON close;
+				// keep escapedOpen armed for the rest of the line unless closed at EOL via valid logfmt tail.
+				t.pendingBareCloseCheck = 2
 			}
 		}
 
@@ -381,9 +650,7 @@ func (t *overlongQuotedSecretTracker) feed(data []byte) {
 		if !wasPlainOpen {
 			appendOverlongRollByte(&t.plainRoll, &t.plainRollLen, b)
 		}
-		if !wasEscapedOpen {
-			appendOverlongRollByte(&t.escapedRoll, &t.escapedRollLen, b)
-		}
+		appendOverlongRollByte(&t.escapedRoll, &t.escapedRollLen, b)
 
 		if wasPlainOpen {
 			if t.plainEsc {
@@ -411,21 +678,42 @@ func (t *overlongQuotedSecretTracker) feed(data []byte) {
 				t.escBSMod4 = (t.escBSMod4 + 1) & 3
 				t.escSawBS = true
 			case '"':
-				if t.escBSMod4 == 3 {
+				switch t.escBSMod4 {
+				case 3:
 					// Three (mod 4) backslashes + '"' is an escaped inner quote (\\\").
 					t.escBSMod4 = 0
 					t.escSawBS = false
-				} else {
-					hadBackslash := t.escSawBS
-					t.escapedOpen = false
+				case 1:
+					// Odd mod-4 == 1 (`\"`) is an actual JSON-escaped closing quote unless a bare `"` already
+					// ended the outer escaped string earlier on this line (avoid false close inside tail k="...\"...").
 					t.escBSMod4 = 0
 					t.escSawBS = false
-					t.escapedRollLen = 0
-					if hadBackslash {
-						// Any backslash run (odd mod 4 == 1 `\"`, or even `\\"`, `\\\\"`, ...) before `"`
-						// ends with `\"` that can form the opening `\"` of a subsequent `\"secret_key\":\"...` opener.
-						appendOverlongRollByte(&t.escapedRoll, &t.escapedRollLen, '\\')
-						appendOverlongRollByte(&t.escapedRoll, &t.escapedRollLen, '"')
+					if t.pendingBareCloseCheck != 0 {
+						break
+					}
+					t.escapedOpen = false
+					t.escapedLogfmt = false
+					t.pendingBareCloseCheck = 0
+					t.bareCloseTailActive = false
+					t.bareCloseTailHasKV = false
+					t.bareCloseTailHasEmptyVal = false
+					if t.matchOpenEscaped() {
+						t.escapedOpen = true
+						t.escapedLogfmt = t.logfmtPhase == logfmtOuterQuoted || t.logfmtPhase == logfmtOuterPendingCloseQuote
+						t.escapedRollLen = 0
+					}
+				default:
+					// Bare quote (0 or even backslashes): allow outer fallback close on the first bare
+					// quote when followed by optional spaces + '}', ',', ']', EOL, or valid logfmt tail.
+					t.escBSMod4 = 0
+					t.escSawBS = false
+					if t.pendingBareCloseCheck == 0 {
+						t.pendingBareCloseCheck = 1
+						if t.escapedLogfmt && t.logfmtPhase == logfmtOuterNeedSpace {
+							t.bareCloseTailActive = true
+							t.bareCloseTailHasKV = false
+							t.bareCloseTailHasEmptyVal = false
+						}
 					}
 				}
 			default:
@@ -434,8 +722,13 @@ func (t *overlongQuotedSecretTracker) feed(data []byte) {
 			}
 		} else if b == '"' && t.matchOpenEscaped() {
 			t.escapedOpen = true
+			t.escapedLogfmt = t.logfmtPhase == logfmtOuterQuoted || t.logfmtPhase == logfmtOuterPendingCloseQuote
 			t.escBSMod4 = 0
 			t.escSawBS = false
+			t.pendingBareCloseCheck = 0
+			t.bareCloseTailActive = false
+			t.bareCloseTailHasKV = false
+			t.bareCloseTailHasEmptyVal = false
 			t.escapedRollLen = 0
 		}
 		i++
@@ -797,30 +1090,88 @@ func (t *overlongBearerTracker) feed(data []byte, atEOF bool) {
 	}
 }
 
+type overlongLinePat struct {
+	pat        string
+	kmp        []int
+	wantPrefix bool
+	wantSuffix bool
+}
+
+type overlongMultilineSpec struct {
+	lines      []string
+	sanitLines []string
+	linePatIDs []int
+}
+
+type overlongLineMatchResult struct {
+	exactMask  []bool
+	prefixMask []bool
+	suffixMask []bool
+}
+
+type overlongLineMatcherState struct {
+	hasPendingCR  bool
+	prefixPos     []int
+	sawExtraAfter []bool
+	kmpPos        []int
+}
+
+type overlongPreSpecMatch struct {
+	firstMetaID      int32
+	canCapturePrefix bool
+	hasSafePrefix    bool
+	safeCleanPrefix  string
+}
+
+type overlongPreSpecTracker struct {
+	valid  []bool
+	active []overlongPreSpecMatch
+}
+
 type diagRawLineEntry struct {
-	rawLine           string
-	rawWithNL         string
-	cleanLine         string
-	cleanStart        int
-	cleanEnd          int
-	inPEM             bool
-	pendBearer        bool
-	pendFold          bool
-	pendQuote         diagOpenQuoteKind
-	exitQuote         diagOpenQuoteKind
-	suppress          bool
-	quoteBarrierAfter bool
-	quoteBarriersRel  []int
-	fromRetained      bool
-	segID             int
+	rawLine                string
+	rawWithNL              string
+	cleanLine              string
+	cleanStart             int
+	cleanEnd               int
+	metaID                 int32
+	metaMinID              int32
+	metaMaxID              int32
+	inPEM                  bool
+	pendBearer             bool
+	pendFold               bool
+	pendQuote              diagOpenQuoteKind
+	pendLogfmt             bool
+	exitQuote              diagOpenQuoteKind
+	suppress               bool
+	trimmedTail            bool
+	overlapPreserved       bool
+	collapsedIntoNext      bool
+	collapsedPrefixLen     int
+	collapsedPrefixContrib bool
+	collapsedAppliedSpans  []diagSpan
+	collapsedAppliedCross  bool
+	quoteBarrierAfter      bool
+	quoteBarrierKnown      bool
+	quoteBarrierLogfmt     bool
+	quoteBarriersRel       []diagQuoteBarrier
+	fromRetained           bool
+	exitLogfmtKnown        bool
+	exitLogfmt             bool
+	segID                  int
 }
 
 type diagRetainedLineMeta struct {
-	cleanStart int32
-	cleanEnd   int32
-	inPEM      bool
-	pendQuote  diagOpenQuoteKind
-	exitQuote  diagOpenQuoteKind
+	cleanStart         int32
+	cleanEnd           int32
+	minID              int32
+	maxID              int32
+	inPEM              bool
+	pendQuote          diagOpenQuoteKind
+	exitQuote          diagOpenQuoteKind
+	collapsedPrefixLen int32
+	exitLogfmtKnown    bool
+	exitLogfmt         bool
 }
 
 type boundedDiagBuffer struct {
@@ -836,11 +1187,14 @@ type boundedDiagBuffer struct {
 	pendingBearer              bool
 	pendingBearerFold          bool
 	pendingQuotedSecret        diagOpenQuoteKind
+	pendingLogfmtQuoted        bool
 	overlongTracker            overlongBearerTracker
 	overlongQuoteTracker       overlongQuotedSecretTracker
+	overlongLineMatcher        overlongLineMatcherState
 	omittedMarkers             []diagOmittedRange
-	quoteBarriers              []int
+	quoteBarriers              []diagQuoteBarrier
 	retainedMeta               []diagRetainedLineMeta
+	nextRetainedMetaID         int32
 	rawLines                   []diagRawLineEntry
 	rawBytes                   int
 	curSegID                   int
@@ -850,8 +1204,44 @@ type boundedDiagBuffer struct {
 	multilineSecrets           []string
 	maxMultilineSecretLen      int
 	multilineHasRedactedMarker bool
+	multilineHasOmittedMarker  bool
+	multilineMatchesBlankLine  bool
+	mlLastLinePrefixes         []string
+	mlPrevEOLSuffixes          []string
+	overlongLinePats           []overlongLinePat
+	overlongMLSpecs            []overlongMultilineSpec
+	overlongSegTrackers        []overlongPreSpecTracker
+	evictMatchDirty            bool
 	evictSafeBytes             int
 	redactedExporterForms      []string
+}
+
+func extractSingleLinePreparedSecrets(prepared []string) []string {
+	var single []string
+	for _, p := range prepared {
+		if !strings.ContainsRune(p, '\n') {
+			single = append(single, p)
+		}
+	}
+	return single
+}
+
+func buildOverlongSpecSanitLines(lines, singlePrepared, redactedExporterForms []string) []string {
+	var sanit []string
+	for idx, ln := range lines {
+		if ln == "" || len(ln) > collectorMaxPendingDiagLineBytes {
+			continue
+		}
+		clean, _, _ := sanitizePEMLineWithExporterID(ln, false, singlePrepared, redactedExporterForms)
+		if clean == ln {
+			continue
+		}
+		if sanit == nil {
+			sanit = make([]string, len(lines))
+		}
+		sanit[idx] = clean
+	}
+	return sanit
 }
 
 func (b *boundedDiagBuffer) SetExporterIDRedaction(exporterID string) {
@@ -859,13 +1249,53 @@ func (b *boundedDiagBuffer) SetExporterIDRedaction(exporterID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.redactedExporterForms = forms
+	if len(b.overlongMLSpecs) > 0 {
+		singlePrepared := extractSingleLinePreparedSecrets(b.preparedSecrets)
+		for i := range b.overlongMLSpecs {
+			b.overlongMLSpecs[i].sanitLines = buildOverlongSpecSanitLines(b.overlongMLSpecs[i].lines, singlePrepared, forms)
+		}
+	}
+}
+
+func buildStringKMPTable(pat string) []int {
+	if len(pat) == 0 {
+		return nil
+	}
+	lps := make([]int, len(pat))
+	j := 0
+	for i := 1; i < len(pat); i++ {
+		for j > 0 && pat[i] != pat[j] {
+			j = lps[j-1]
+		}
+		if pat[i] == pat[j] {
+			j++
+		}
+		lps[i] = j
+	}
+	return lps
 }
 
 func (b *boundedDiagBuffer) SetCredentialRedactions(creds bigqueryexporter.CredentialsConfig, extraSecrets ...string) {
 	prepared := collectCollectorCredentialSecrets(creds, extraSecrets...)
+	singlePrepared := extractSingleLinePreparedSecrets(prepared)
+	b.mu.Lock()
+	expForms := slices.Clone(b.redactedExporterForms)
+	b.mu.Unlock()
+
 	var multiline []string
 	maxMLLen := 0
 	hasRedactedMarker := false
+	hasOmittedMarker := false
+	matchesBlankLine := false
+	lastPrefixesSeen := make(map[string]struct{})
+	prevSuffixesSeen := make(map[string]struct{})
+	var lastPrefixes []string
+	var prevSuffixes []string
+	patIDByStr := make(map[string]int)
+	var linePats []overlongLinePat
+	needKMP := make(map[int]bool)
+	var mlSpecs []overlongMultilineSpec
+
 	for _, s := range prepared {
 		if strings.ContainsRune(s, '\n') && !strings.Contains(s, "\r\n") {
 			multiline = append(multiline, s)
@@ -875,15 +1305,108 @@ func (b *boundedDiagBuffer) SetCredentialRedactions(creds bigqueryexporter.Crede
 			if strings.Contains(s, "[REDACTED") || strings.Contains(s, interpolatedExporterPlaceholder) {
 				hasRedactedMarker = true
 			}
+			if strings.Contains(s, "[overlong diagnostic line omitted]") {
+				hasOmittedMarker = true
+			}
+			lastNL := strings.LastIndexByte(s, '\n')
+			lastLine := s[lastNL+1:]
+			if lastLine != "" {
+				if _, ok := lastPrefixesSeen[lastLine]; !ok {
+					lastPrefixesSeen[lastLine] = struct{}{}
+					lastPrefixes = append(lastPrefixes, lastLine)
+				}
+			} else {
+				prevNL := strings.LastIndexByte(s[:lastNL], '\n')
+				prevLine := s[prevNL+1 : lastNL]
+				if prevLine == "" {
+					matchesBlankLine = true
+				} else if _, ok := prevSuffixesSeen[prevLine]; !ok {
+					prevSuffixesSeen[prevLine] = struct{}{}
+					prevSuffixes = append(prevSuffixes, prevLine)
+				}
+			}
+			lines := strings.Split(s, "\n")
+			if len(lines) >= 2 {
+				patIDs := make([]int, len(lines))
+				for idx, ln := range lines {
+					isOverlongLine := len(ln) > collectorMaxPendingDiagLineBytes
+					isEdge := ln != "" && (idx == 0 || idx == len(lines)-1)
+					if isOverlongLine || isEdge {
+						id, ok := patIDByStr[ln]
+						if !ok {
+							id = len(linePats)
+							patIDByStr[ln] = id
+							linePats = append(linePats, overlongLinePat{pat: ln})
+						}
+						if isOverlongLine || idx == len(lines)-1 {
+							linePats[id].wantPrefix = true
+						}
+						if isOverlongLine || idx == 0 {
+							linePats[id].wantSuffix = true
+							if len(ln) > maxDroppedPEMTailBytes {
+								needKMP[id] = true
+							}
+						}
+						patIDs[idx] = id
+					} else {
+						patIDs[idx] = -1
+					}
+				}
+				mlSpecs = append(mlSpecs, overlongMultilineSpec{
+					lines:      lines,
+					sanitLines: buildOverlongSpecSanitLines(lines, singlePrepared, expForms),
+					linePatIDs: patIDs,
+				})
+			}
 		}
+	}
+	for id := range needKMP {
+		linePats[id].kmp = buildStringKMPTable(linePats[id].pat)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if !slices.Equal(b.redactedExporterForms, expForms) {
+		for i := range mlSpecs {
+			mlSpecs[i].sanitLines = buildOverlongSpecSanitLines(mlSpecs[i].lines, singlePrepared, b.redactedExporterForms)
+		}
+	}
 	b.preparedSecrets = prepared
 	b.multilineSecrets = multiline
 	b.maxMultilineSecretLen = maxMLLen
 	b.multilineHasRedactedMarker = hasRedactedMarker
+	b.multilineHasOmittedMarker = hasOmittedMarker
+	b.multilineMatchesBlankLine = matchesBlankLine
+	b.mlLastLinePrefixes = lastPrefixes
+	b.mlPrevEOLSuffixes = prevSuffixes
+	b.overlongLinePats = linePats
+	b.overlongMLSpecs = mlSpecs
+	for i := range b.omittedMarkers {
+		b.omittedMarkers[i].omittedCross = nil
+		b.omittedMarkers[i].preMatched = nil
+	}
+	b.seedOverlongSegTrackersLocked()
+	b.evictMatchDirty = len(multiline) > 0 && len(b.rawLines) > 0
 	b.evictSafeBytes = 0
+}
+
+func (b *boundedDiagBuffer) canLineCompleteMultilineSecretLocked(rawLine string) bool {
+	if len(b.multilineSecrets) == 0 {
+		return false
+	}
+	if b.multilineHasRedactedMarker || b.multilineMatchesBlankLine {
+		return true
+	}
+	for _, pref := range b.mlLastLinePrefixes {
+		if strings.HasPrefix(rawLine, pref) {
+			return true
+		}
+	}
+	for _, suf := range b.mlPrevEOLSuffixes {
+		if strings.HasSuffix(rawLine, suf) {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *boundedDiagBuffer) appendRetainedLineLocked(cleanLine string) bool {
@@ -893,8 +1416,10 @@ func (b *boundedDiagBuffer) appendRetainedLineLocked(cleanLine string) bool {
 	if b.retained.Len()+len(cleanLine)+1 > collectorMaxDiagBytes {
 		b.truncated = true
 		b.pending.Reset()
+		b.pendingLogfmtQuoted = false
 		b.overlongTracker = overlongBearerTracker{}
 		b.overlongQuoteTracker = overlongQuotedSecretTracker{}
+		b.overlongSegTrackers = nil
 		return false
 	}
 	b.retained.WriteString(cleanLine)
@@ -902,25 +1427,388 @@ func (b *boundedDiagBuffer) appendRetainedLineLocked(cleanLine string) bool {
 	return true
 }
 
-func (b *boundedDiagBuffer) appendOmittedMarkerLineLocked(marker string) {
+func computeFirstLineSafePrefix(
+	rawLine string,
+	inPEM, pendBearer, pendFold bool,
+	pendQuote diagOpenQuoteKind,
+	pendLogfmt bool,
+	spec0 string,
+	preparedSecrets, redactedExporterForms []string,
+) (bool, string) {
+	if spec0 == "" || len(rawLine) < len(spec0) || !strings.HasSuffix(rawLine, spec0) {
+		return false, ""
+	}
+	rawPrefix := rawLine[:len(rawLine)-len(spec0)]
+	if rawPrefix == "" {
+		return true, ""
+	}
+	cleanPrefix, _, _, _, _, _ := sanitizePEMLineWithLogfmtPendingStateAndExtraCredSpans(
+		rawPrefix, inPEM, pendBearer, pendFold, pendQuote,
+		pendLogfmt || pendQuote == diagOpenQuoteEscapedLogfmt,
+		preparedSecrets, redactedExporterForms, nil,
+	)
+	return true, cleanPrefix
+}
+
+func (b *boundedDiagBuffer) resetOverlongSegTrackersLocked() {
+	if b.truncated || len(b.overlongMLSpecs) == 0 {
+		b.overlongSegTrackers = nil
+		return
+	}
+	if len(b.overlongSegTrackers) != len(b.overlongMLSpecs) {
+		b.overlongSegTrackers = make([]overlongPreSpecTracker, len(b.overlongMLSpecs))
+	}
+	for i, spec := range b.overlongMLSpecs {
+		needLen := len(spec.lines)
+		if cap(b.overlongSegTrackers[i].valid) < needLen {
+			b.overlongSegTrackers[i].valid = make([]bool, needLen)
+			b.overlongSegTrackers[i].active = make([]overlongPreSpecMatch, needLen)
+		} else {
+			b.overlongSegTrackers[i].valid = b.overlongSegTrackers[i].valid[:needLen]
+			b.overlongSegTrackers[i].active = b.overlongSegTrackers[i].active[:needLen]
+			clear(b.overlongSegTrackers[i].valid)
+			clear(b.overlongSegTrackers[i].active)
+		}
+	}
+}
+
+func (b *boundedDiagBuffer) advanceOverlongSegTrackersLocked(rawLine string, metaID int32, canCapturePrefix bool) {
+	if b.truncated || len(b.overlongMLSpecs) == 0 {
+		return
+	}
+	if len(b.overlongSegTrackers) != len(b.overlongMLSpecs) {
+		b.resetOverlongSegTrackersLocked()
+	}
+	for sIdx, spec := range b.overlongMLSpecs {
+		tr := &b.overlongSegTrackers[sIdx]
+		L := len(spec.lines)
+		if len(tr.valid) != L {
+			continue
+		}
+		for k := L - 1; k >= 2; k-- {
+			if tr.valid[k-1] && rawLine == spec.lines[k-1] {
+				tr.valid[k] = true
+				tr.active[k] = tr.active[k-1]
+			} else {
+				tr.valid[k] = false
+				tr.active[k] = overlongPreSpecMatch{}
+			}
+		}
+		if strings.HasSuffix(rawLine, spec.lines[0]) {
+			tr.valid[1] = true
+			tr.active[1] = overlongPreSpecMatch{
+				firstMetaID:      metaID,
+				canCapturePrefix: canCapturePrefix && spec.lines[0] != "",
+			}
+		} else {
+			tr.valid[1] = false
+			tr.active[1] = overlongPreSpecMatch{}
+		}
+	}
+}
+
+func (b *boundedDiagBuffer) captureSafePrefixesBeforeRawDropLocked(entries []diagRawLineEntry) {
+	if len(b.overlongSegTrackers) == 0 || len(entries) == 0 {
+		return
+	}
+	for _, ent := range entries {
+		if ent.segID != b.curSegID || ent.trimmedTail || ent.suppress || ent.overlapPreserved || ent.collapsedIntoNext || ent.metaID == 0 {
+			continue
+		}
+		for sIdx, spec := range b.overlongMLSpecs {
+			if sIdx >= len(b.overlongSegTrackers) {
+				break
+			}
+			tr := &b.overlongSegTrackers[sIdx]
+			for k := 1; k < len(tr.valid); k++ {
+				if tr.valid[k] && tr.active[k].firstMetaID == ent.metaID && tr.active[k].canCapturePrefix && !tr.active[k].hasSafePrefix {
+					hasSafe, safePrefix := computeFirstLineSafePrefix(
+						ent.rawLine, ent.inPEM, ent.pendBearer, ent.pendFold, ent.pendQuote, ent.pendLogfmt,
+						spec.lines[0], b.preparedSecrets, b.redactedExporterForms,
+					)
+					tr.active[k].hasSafePrefix = hasSafe
+					tr.active[k].safeCleanPrefix = safePrefix
+				}
+			}
+		}
+	}
+}
+
+func (b *boundedDiagBuffer) seedOverlongSegTrackersLocked() {
+	b.resetOverlongSegTrackersLocked()
+	if b.truncated || len(b.overlongMLSpecs) == 0 {
+		return
+	}
+	segStart := 0
+	if b.curSegID > 0 && b.curSegID-1 < len(b.omittedMarkers) {
+		segStart = b.omittedMarkers[b.curSegID-1].end
+	}
+	curStart := len(b.rawLines)
+	for curStart > 0 && b.rawLines[curStart-1].segID == b.curSegID {
+		curStart--
+	}
+	firstRawStart := b.retained.Len()
+	if curStart < len(b.rawLines) && b.rawLines[curStart].cleanStart >= segStart && b.rawLines[curStart].cleanStart <= firstRawStart {
+		firstRawStart = b.rawLines[curStart].cleanStart
+	}
+	if firstRawStart > segStart {
+		retainedStr := b.retained.String()
+		for _, m := range b.retainedMeta {
+			sOff := int(m.cleanStart)
+			eOff := int(m.cleanEnd)
+			if sOff < segStart {
+				continue
+			}
+			if sOff >= firstRawStart {
+				break
+			}
+			eOff = min(eOff, firstRawStart)
+			line := strings.TrimSuffix(retainedStr[sOff:eOff], "\n")
+			b.advanceOverlongSegTrackersLocked(line, m.minID, false)
+		}
+	}
+	for i := curStart; i < len(b.rawLines); i++ {
+		ent := b.rawLines[i]
+		b.advanceOverlongSegTrackersLocked(ent.rawLine, ent.metaID, !ent.trimmedTail && !ent.suppress)
+	}
+}
+
+func diagResultMatchesAt(cross []overlongLineMatchResult, kFirst, specLen, patID int) bool {
+	if patID < 0 {
+		return false
+	}
+	for _, res := range cross {
+		switch kFirst {
+		case 0:
+			if patID < len(res.suffixMask) && res.suffixMask[patID] {
+				return true
+			}
+		case specLen - 1:
+			if patID < len(res.prefixMask) && res.prefixMask[patID] {
+				return true
+			}
+		default:
+			if patID < len(res.exactMask) && res.exactMask[patID] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func computePreMatchedOverlongSpecs(
+	rawLines []diagRawLineEntry,
+	curSegID int,
+	specs []overlongMultilineSpec,
+	trackers []overlongPreSpecTracker,
+	cross []overlongLineMatchResult,
+	preparedSecrets, redactedExporterForms []string,
+) [][]diagPreMatchedEntry {
+	if len(specs) == 0 || len(cross) == 0 {
+		return nil
+	}
+	curStart := len(rawLines)
+	for curStart > 0 && rawLines[curStart-1].segID == curSegID {
+		curStart--
+	}
+	segRaw := rawLines[curStart:]
+	var out [][]diagPreMatchedEntry
+	for specIdx, spec := range specs {
+		L := len(spec.lines)
+		var tr *overlongPreSpecTracker
+		if specIdx < len(trackers) {
+			tr = &trackers[specIdx]
+		}
+		for kFirst := 1; kFirst < L; kFirst++ {
+			if !diagResultMatchesAt(cross, kFirst, L, spec.linePatIDs[kFirst]) {
+				continue
+			}
+			if tr == nil || kFirst >= len(tr.valid) || !tr.valid[kFirst] {
+				continue
+			}
+			act := tr.active[kFirst]
+			hasSafe := act.hasSafePrefix
+			safePrefix := act.safeCleanPrefix
+			if !hasSafe && act.canCapturePrefix && kFirst <= len(segRaw) {
+				ent := segRaw[len(segRaw)-kFirst]
+				if !ent.trimmedTail && !ent.suppress && !ent.overlapPreserved && !ent.collapsedIntoNext && ent.metaID == act.firstMetaID {
+					hasSafe, safePrefix = computeFirstLineSafePrefix(
+						ent.rawLine, ent.inPEM, ent.pendBearer, ent.pendFold, ent.pendQuote, ent.pendLogfmt,
+						spec.lines[0], preparedSecrets, redactedExporterForms,
+					)
+				}
+			}
+			if out == nil {
+				out = make([][]diagPreMatchedEntry, len(specs))
+			}
+			if out[specIdx] == nil {
+				out[specIdx] = make([]diagPreMatchedEntry, L)
+			}
+			out[specIdx][kFirst] = diagPreMatchedEntry{
+				matched:         true,
+				firstMetaID:     act.firstMetaID,
+				hasSafePrefix:   hasSafe,
+				safeCleanPrefix: safePrefix,
+			}
+		}
+	}
+	return out
+}
+
+func (b *boundedDiagBuffer) appendOmittedMarkerLineLocked(marker string, cross []overlongLineMatchResult) {
+	preMatched := computePreMatchedOverlongSpecs(
+		b.rawLines, b.curSegID, b.overlongMLSpecs, b.overlongSegTrackers, cross,
+		b.preparedSecrets, b.redactedExporterForms,
+	)
+	b.resetOverlongSegTrackersLocked()
 	start := b.retained.Len()
 	if b.appendRetainedLineLocked(marker) {
 		b.omittedMarkers = append(b.omittedMarkers, diagOmittedRange{
-			start: start,
-			end:   b.retained.Len(),
+			start:        start,
+			end:          b.retained.Len(),
+			exitQuote:    b.pendingQuotedSecret,
+			exitLogfmt:   b.pendingLogfmtQuoted,
+			omittedCross: cross,
+			preMatched:   preMatched,
 		})
 		b.curSegID++
 	}
 }
 
-func (b *boundedDiagBuffer) initOverlongQuoteTrackerLocked(startedInBlock bool, pendingBytes, chunk []byte) {
+func (b *boundedDiagBuffer) resetOverlongLineMatcherLocked() {
+	if len(b.overlongLinePats) == 0 {
+		b.overlongLineMatcher = overlongLineMatcherState{}
+		return
+	}
+	n := len(b.overlongLinePats)
+	prefixPos := make([]int, n)
+	for idx, patInfo := range b.overlongLinePats {
+		if !patInfo.wantPrefix {
+			prefixPos[idx] = -1
+		}
+	}
+	b.overlongLineMatcher = overlongLineMatcherState{
+		prefixPos:     prefixPos,
+		sawExtraAfter: make([]bool, n),
+		kmpPos:        make([]int, n),
+	}
+}
+
+func (b *boundedDiagBuffer) feedOverlongLineMatcherLocked(data []byte, atEOF bool) {
+	if len(b.overlongLinePats) == 0 {
+		return
+	}
+	st := &b.overlongLineMatcher
+	if len(st.prefixPos) != len(b.overlongLinePats) {
+		b.resetOverlongLineMatcherLocked()
+		st = &b.overlongLineMatcher
+	}
+	feedChunk := func(chunk []byte) {
+		for idx, patInfo := range b.overlongLinePats {
+			pat := patInfo.pat
+			pos := st.prefixPos[idx]
+			if pos >= 0 && !st.sawExtraAfter[idx] {
+				remPat := pat[pos:]
+				switch {
+				case len(remPat) == 0:
+					if len(chunk) > 0 {
+						st.sawExtraAfter[idx] = true
+					}
+				case len(chunk) <= len(remPat):
+					if string(chunk) == remPat[:len(chunk)] {
+						st.prefixPos[idx] = pos + len(chunk)
+					} else {
+						st.prefixPos[idx] = -1
+					}
+				case string(chunk[:len(remPat)]) == remPat:
+					st.prefixPos[idx] = len(pat)
+					st.sawExtraAfter[idx] = true
+				default:
+					st.prefixPos[idx] = -1
+				}
+			}
+			if patInfo.kmp != nil {
+				j := st.kmpPos[idx]
+				for _, ch := range chunk {
+					if j == len(pat) {
+						j = patInfo.kmp[j-1]
+					}
+					for j > 0 && ch != pat[j] {
+						j = patInfo.kmp[j-1]
+					}
+					if ch == pat[j] {
+						j++
+					}
+				}
+				st.kmpPos[idx] = j
+			}
+		}
+	}
+	if st.hasPendingCR && len(data) > 0 {
+		st.hasPendingCR = false
+		feedChunk([]byte{'\r'})
+	}
+	if !atEOF && len(data) > 0 && data[len(data)-1] == '\r' {
+		st.hasPendingCR = true
+		data = data[:len(data)-1]
+	} else if atEOF && len(data) > 0 && data[len(data)-1] == '\r' {
+		data = data[:len(data)-1]
+	}
+	if len(data) > 0 {
+		feedChunk(data)
+	}
+}
+
+func (b *boundedDiagBuffer) finishOverlongLineMatcherLocked(tailStr string) []overlongLineMatchResult {
+	if len(b.overlongLinePats) == 0 {
+		return nil
+	}
+	n := len(b.overlongLinePats)
+	res := overlongLineMatchResult{
+		exactMask:  make([]bool, n),
+		prefixMask: make([]bool, n),
+		suffixMask: make([]bool, n),
+	}
+	anyHit := false
+	st := &b.overlongLineMatcher
+	for idx, patInfo := range b.overlongLinePats {
+		exactHit := false
+		if patInfo.wantPrefix && idx < len(st.prefixPos) && st.prefixPos[idx] == len(patInfo.pat) {
+			res.prefixMask[idx] = true
+			anyHit = true
+			if !st.sawExtraAfter[idx] {
+				res.exactMask[idx] = true
+				exactHit = true
+			}
+		}
+		if patInfo.wantSuffix {
+			switch {
+			case exactHit:
+				res.suffixMask[idx] = true
+				anyHit = true
+			case patInfo.kmp != nil:
+				if idx < len(st.kmpPos) && st.kmpPos[idx] == len(patInfo.pat) {
+					res.suffixMask[idx] = true
+					anyHit = true
+				}
+			case len(patInfo.pat) <= len(tailStr) && strings.HasSuffix(tailStr, patInfo.pat):
+				res.suffixMask[idx] = true
+				anyHit = true
+			}
+		}
+	}
+	b.overlongLineMatcher = overlongLineMatcherState{}
+	if !anyHit {
+		return nil
+	}
+	return []overlongLineMatchResult{res}
+}
+
+func (b *boundedDiagBuffer) initOverlongQuoteTrackerLocked(pendingBytes, chunk []byte) {
 	b.overlongQuoteTracker = overlongQuotedSecretTracker{}
 	startQuote := b.pendingQuotedSecret
-	if startedInBlock {
-		// Prior PEM blocks discard open quoted-secret state; scan from None so any
-		// secret opened after an inline -----END PRIVATE KEY----- on this line is still caught.
-		startQuote = diagOpenQuoteNone
-	} else if startQuote != diagOpenQuoteNone {
+	startLogfmt := b.pendingLogfmtQuoted || startQuote == diagOpenQuoteEscapedLogfmt
+	if (startQuote != diagOpenQuoteNone || startLogfmt) && !b.inPEMKeyBlock {
 		headLen := min(len(pendingBytes)+len(chunk), overlongFreshPrefixBytes)
 		headBuf := make([]byte, 0, headLen)
 		takePending := min(len(pendingBytes), headLen)
@@ -930,11 +1818,10 @@ func (b *boundedDiagBuffer) initOverlongQuoteTrackerLocked(startedInBlock bool, 
 		}
 		if isFreshOverlongDiagRecordPrefix(string(headBuf)) {
 			startQuote = diagOpenQuoteNone
+			startLogfmt = false
 		}
 	}
-	b.overlongQuoteTracker.reset(startQuote)
-	b.overlongQuoteTracker.feed(pendingBytes)
-	b.overlongQuoteTracker.feed(chunk)
+	b.overlongQuoteTracker.resetWithLogfmt(startQuote, startLogfmt)
 }
 
 func appendRollingDiagTail(prev string, data []byte, maxBytes int) string {
@@ -1017,35 +1904,75 @@ func sanitizePEMLineWithExporterID(
 	return clean, nextInBlock, suppress
 }
 
-func (b *boundedDiagBuffer) feedDroppedBearerChunkLocked(data []byte, atEOF bool) (sawPEM bool) {
+func (b *boundedDiagBuffer) feedDroppedTrackersLocked(data []byte, atEOF bool) (sawPEM bool) {
+	b.feedOverlongLineMatcherLocked(data, atEOF)
 	priorInBlock := b.inPEMKeyBlock
 	priorPEMTail := b.droppedPEMTail
 	nextInBlock, saw, nextPEMTail := updatePEMStateForDroppedBytes(priorInBlock, priorPEMTail, data)
 	b.inPEMKeyBlock = nextInBlock
 	b.droppedPEMTail = nextPEMTail
-	if nextInBlock {
-		b.overlongTracker.reset(false, false)
-		return saw
+	if !priorInBlock && !saw {
+		b.overlongQuoteTracker.feed(data)
+		b.overlongTracker.feed(data, atEOF)
+		return false
 	}
-	if priorInBlock || saw {
-		scan := priorPEMTail + string(data)
-		locs := reDiagPEMEnd.FindAllStringIndex(scan, -1)
-		postOffset := 0
-		if len(locs) > 0 {
-			postOffset = max(0, locs[len(locs)-1][1]-len(priorPEMTail))
+	scan := priorPEMTail + string(data)
+	pos := 0
+	curIn := priorInBlock
+	lastPost := 0
+	didResetBearer := false
+	for pos < len(scan) {
+		if curIn {
+			endLoc := reDiagPEMEnd.FindStringIndex(scan[pos:])
+			if endLoc == nil {
+				break
+			}
+			pos += endLoc[1]
+			curIn = false
+			b.overlongTracker.reset(false, false)
+			didResetBearer = true
+			lastPost = max(0, pos-len(priorPEMTail))
+			continue
 		}
-		b.overlongTracker.reset(false, false)
-		b.overlongTracker.feed(data[postOffset:], atEOF)
-		return saw
+		beginLoc := reDiagPEMBegin.FindStringIndex(scan[pos:])
+		if beginLoc == nil {
+			break
+		}
+		segEndInScan := pos + beginLoc[0]
+		rawStart := max(0, pos-len(priorPEMTail))
+		rawEnd := max(0, segEndInScan-len(priorPEMTail))
+		if rawEnd > rawStart {
+			b.overlongQuoteTracker.feed(data[rawStart:rawEnd])
+			b.overlongTracker.feed(data[rawStart:rawEnd], false)
+		}
+		pos += beginLoc[1]
+		curIn = true
+		b.overlongQuoteTracker.invalidateLogfmt()
 	}
-	b.overlongTracker.feed(data, atEOF)
+	if !curIn {
+		if !didResetBearer {
+			b.overlongTracker.reset(false, false)
+		}
+		if lastPost < len(data) {
+			b.overlongQuoteTracker.feed(data[lastPost:])
+			b.overlongTracker.feed(data[lastPost:], atEOF)
+		} else if atEOF {
+			b.overlongTracker.feed(nil, true)
+		}
+	} else {
+		b.overlongTracker.reset(false, false)
+	}
 	return saw
 }
 
 func (b *boundedDiagBuffer) finishOverlongLineLocked(omitLineStartedInBlock, nonSpace, sawPEM bool, tailStr string) {
+	b.overlongQuoteTracker.finishLine()
 	foldOK := b.overlongTracker.foldEligible()
 	streamPendingOK := b.overlongTracker.pendingBearerEligible()
 	survivingQuote := b.overlongQuoteTracker.quote()
+	closedByLogfmtTail := b.overlongQuoteTracker.closedByLogfmtTail
+	overlongExitLogfmt := b.overlongQuoteTracker.exitLogfmtQuoted
+	crossMatches := b.finishOverlongLineMatcherLocked(tailStr)
 	b.droppingLine = false
 	b.droppingSawNonSpace = false
 	b.droppedLineSawPEM = false
@@ -1057,38 +1984,51 @@ func (b *boundedDiagBuffer) finishOverlongLineLocked(omitLineStartedInBlock, non
 	case b.inPEMKeyBlock:
 		b.pendingBearer = false
 		b.pendingBearerFold = false
-		b.pendingQuotedSecret = diagOpenQuoteNone
+		b.pendingQuotedSecret = survivingQuote
+		b.pendingLogfmtQuoted = false
 	case !nonSpace && !sawPEM:
 		// Overlong whitespace-only lines preserve pending Bearer and pending quoted-secret state.
 	case foldOK:
 		b.pendingBearer = false
 		b.pendingBearerFold = true
-		if survivingQuote != diagOpenQuoteNone {
+		switch {
+		case survivingQuote != diagOpenQuoteNone:
 			b.pendingQuotedSecret = survivingQuote
-		} else {
+			b.pendingLogfmtQuoted = survivingQuote == diagOpenQuoteEscapedLogfmt || overlongExitLogfmt
+		case closedByLogfmtTail:
+			b.pendingQuotedSecret = diagOpenQuoteNone
+			b.pendingLogfmtQuoted = false
+		default:
 			nonPEMTail := rawNonPEMTail(tailStr)
 			_, _, _, _, nextQuote, _ := sanitizePEMLineWithFullPendingState(nonPEMTail, false, false, false, diagOpenQuoteNone, b.preparedSecrets, b.redactedExporterForms)
 			b.pendingQuotedSecret = nextQuote
+			b.pendingLogfmtQuoted = overlongExitLogfmt || nextQuote == diagOpenQuoteEscapedLogfmt
 		}
 	default:
 		nonPEMTail := rawNonPEMTail(tailStr)
 		_, _, nextPending, nextFold, nextQuote, _ := sanitizePEMLineWithFullPendingState(nonPEMTail, false, false, false, diagOpenQuoteNone, b.preparedSecrets, b.redactedExporterForms)
-		if !nextPending && !nextFold && streamPendingOK && strings.TrimSpace(nonPEMTail) == "" {
+		if !nextPending && !nextFold && streamPendingOK && !strings.Contains(strings.ToLower(nonPEMTail), "bearer") {
 			nextPending = true
 		}
 		b.pendingBearer = nextPending
 		b.pendingBearerFold = nextFold
-		if survivingQuote != diagOpenQuoteNone {
+		switch {
+		case survivingQuote != diagOpenQuoteNone:
 			b.pendingQuotedSecret = survivingQuote
-		} else {
+			b.pendingLogfmtQuoted = survivingQuote == diagOpenQuoteEscapedLogfmt || overlongExitLogfmt
+		case closedByLogfmtTail:
+			b.pendingQuotedSecret = diagOpenQuoteNone
+			b.pendingLogfmtQuoted = false
+		default:
 			b.pendingQuotedSecret = nextQuote
+			b.pendingLogfmtQuoted = overlongExitLogfmt || nextQuote == diagOpenQuoteEscapedLogfmt
 		}
 	}
 	switch {
 	case sawPEM:
-		b.appendOmittedMarkerLineLocked("[REDACTED_PRIVATE_KEY] [overlong diagnostic line omitted]")
+		b.appendOmittedMarkerLineLocked("[REDACTED_PRIVATE_KEY] [overlong diagnostic line omitted]", crossMatches)
 	case !omitLineStartedInBlock:
-		b.appendOmittedMarkerLineLocked("[overlong diagnostic line omitted]")
+		b.appendOmittedMarkerLineLocked("[overlong diagnostic line omitted]", crossMatches)
 	}
 }
 
@@ -1098,13 +2038,13 @@ func (b *boundedDiagBuffer) Write(p []byte) (int, error) {
 	if b.truncated {
 		return len(p), nil
 	}
+	const evictWriteBatchHysteresis = 4096
 	rem := p
 	for len(rem) > 0 && !b.truncated {
 		if b.droppingLine {
 			nl := bytes.IndexByte(rem, '\n')
 			if nl < 0 {
-				b.overlongQuoteTracker.feed(rem)
-				saw := b.feedDroppedBearerChunkLocked(rem, false)
+				saw := b.feedDroppedTrackersLocked(rem, false)
 				b.droppedTail = appendRollingDiagTail(b.droppedTail, rem, maxDroppedPEMTailBytes)
 				b.droppedLineSawPEM = b.droppedLineSawPEM || saw
 				if !b.droppingSawNonSpace {
@@ -1113,8 +2053,7 @@ func (b *boundedDiagBuffer) Write(p []byte) (int, error) {
 				break
 			}
 			seg := rem[:nl]
-			b.overlongQuoteTracker.feed(seg)
-			saw := b.feedDroppedBearerChunkLocked(seg, true)
+			saw := b.feedDroppedTrackersLocked(seg, true)
 			b.droppedTail = appendRollingDiagTail(b.droppedTail, seg, maxDroppedPEMTailBytes)
 			sawPEM := b.droppedLineSawPEM || saw
 			nonSpace := b.droppingSawNonSpace || containsNonSpaceDiagByte(seg)
@@ -1134,13 +2073,15 @@ func (b *boundedDiagBuffer) Write(p []byte) (int, error) {
 			rem = nil
 		}
 		if b.pending.Len()+len(chunk) > collectorMaxPendingDiagLineBytes {
+			b.evictOverflowRawLinesLocked()
 			startedInBlock := b.inPEMKeyBlock
-			pendingBytes := b.pending.Bytes()
+			pendingBytes := append([]byte(nil), b.pending.Bytes()...)
 			b.droppedPEMTail = ""
 			b.overlongTracker.reset(b.pendingBearer, b.pendingBearerFold)
-			b.initOverlongQuoteTrackerLocked(startedInBlock, pendingBytes, chunk)
-			saw1 := b.feedDroppedBearerChunkLocked(pendingBytes, false)
-			saw2 := b.feedDroppedBearerChunkLocked(chunk, hasNewline)
+			b.resetOverlongLineMatcherLocked()
+			b.initOverlongQuoteTrackerLocked(pendingBytes, chunk)
+			saw1 := b.feedDroppedTrackersLocked(pendingBytes, false)
+			saw2 := b.feedDroppedTrackersLocked(chunk, hasNewline)
 			tail := appendRollingDiagTail("", pendingBytes, maxDroppedPEMTailBytes)
 			tail = appendRollingDiagTail(tail, chunk, maxDroppedPEMTailBytes)
 			nonSpace := containsNonSpaceDiagByte(pendingBytes) || containsNonSpaceDiagByte(chunk)
@@ -1168,97 +2109,168 @@ func (b *boundedDiagBuffer) Write(p []byte) (int, error) {
 			entryBearer := b.pendingBearer
 			entryFold := b.pendingBearerFold
 			entryQuote := b.pendingQuotedSecret
-			clean, nextInBlock, nextPendingBearer, nextPendingFold, nextQuotedSecret, suppress := sanitizePEMLineWithFullPendingState(line, entryInPEM, entryBearer, entryFold, entryQuote, b.preparedSecrets, b.redactedExporterForms)
+			entryLogfmt := b.pendingLogfmtQuoted
+			clean, nextInBlock, nextPendingBearer, nextPendingFold, nextQuotedSecret, suppress := sanitizePEMLineWithLogfmtPendingStateAndExtraCredSpans(line, entryInPEM, entryBearer, entryFold, entryQuote, entryLogfmt, b.preparedSecrets, b.redactedExporterForms, nil)
 			b.inPEMKeyBlock = nextInBlock
 			b.pendingBearer = nextPendingBearer
 			b.pendingBearerFold = nextPendingFold
 			b.pendingQuotedSecret = nextQuotedSecret
-			cleanStart := b.retained.Len()
-			appended := !suppress && b.appendRetainedLineLocked(clean)
-			cleanEnd := b.retained.Len()
-			if !b.truncated && appended {
-				b.retainedMeta = append(b.retainedMeta, diagRetainedLineMeta{
-					cleanStart: int32(cleanStart),
-					cleanEnd:   int32(cleanEnd),
-					inPEM:      entryInPEM,
-					pendQuote:  entryQuote,
-					exitQuote:  nextQuotedSecret,
-				})
+			switch {
+			case nextInBlock:
+				b.pendingLogfmtQuoted = false
+			case nextQuotedSecret == diagOpenQuoteEscapedLogfmt:
+				b.pendingLogfmtQuoted = true
+			case suppress:
+				b.pendingLogfmtQuoted = false
+			default:
+				b.pendingLogfmtQuoted = computeLineExitLogfmtQuoted(line, entryLogfmt || entryQuote == diagOpenQuoteEscapedLogfmt)
 			}
-			barrierAfter := false
-			if appended && entryQuote != diagOpenQuoteNone && nextQuotedSecret == diagOpenQuoteNone && !nextInBlock && !isFreshDiagStructuredRecordLine(line) {
-				closedInClean := false
-				if entryQuote == diagOpenQuoteEscaped {
-					closedInClean = findClosingJSONEscapedQuote(clean) >= 0 || findEscapedQuoteOuterCloseFallback(clean) >= 0
-				} else {
-					closedInClean = findClosingDoubleQuoteOnLine(clean) >= 0
-				}
-				if !closedInClean {
-					// If a cross-boundary literal consumed this line's closing delimiter, record a
-					// quote-state barrier so String()'s open-quote scanner stops at this boundary
-					// without splitting multi-line literal/PEM redaction across adjacent retained lines.
-					b.quoteBarriers = append(b.quoteBarriers, cleanEnd)
-					barrierAfter = true
-				}
+			if b.nextRetainedMetaID == 0 {
+				b.nextRetainedMetaID = 1
 			}
-			if !b.truncated && len(b.multilineSecrets) > 0 && appended {
-				entryRawWithNL := rawPending + "\n"
-				b.rawLines = append(b.rawLines, diagRawLineEntry{
-					rawLine:           line,
-					rawWithNL:         entryRawWithNL,
-					cleanLine:         clean,
-					cleanStart:        cleanStart,
-					cleanEnd:          cleanEnd,
-					inPEM:             entryInPEM,
-					pendBearer:        entryBearer,
-					pendFold:          entryFold,
-					pendQuote:         entryQuote,
-					exitQuote:         nextQuotedSecret,
-					suppress:          false,
-					quoteBarrierAfter: barrierAfter,
-					segID:             b.curSegID,
-				})
-				b.rawBytes += len(entryRawWithNL)
-				b.evictOverflowRawLinesLocked()
-			} else if !b.truncated && len(b.multilineSecrets) > 0 && suppress {
-				entryRawWithNL := rawPending + "\n"
-				b.rawLines = append(b.rawLines, diagRawLineEntry{
-					rawLine:           line,
-					rawWithNL:         entryRawWithNL,
-					cleanLine:         clean,
-					cleanStart:        cleanStart,
-					cleanEnd:          cleanStart,
-					inPEM:             entryInPEM,
-					pendBearer:        entryBearer,
-					pendFold:          entryFold,
-					pendQuote:         entryQuote,
-					exitQuote:         nextQuotedSecret,
-					suppress:          true,
-					quoteBarrierAfter: barrierAfter,
-					segID:             b.curSegID,
-				})
-				b.rawBytes += len(entryRawWithNL)
-				b.evictOverflowRawLinesLocked()
+			curLineMetaID := b.nextRetainedMetaID
+			b.nextRetainedMetaID++
+			handledOverflow := false
+			appended := false
+			if !suppress && b.retained.Len()+len(clean)+1 > collectorMaxDiagBytes {
+				handledOverflow = b.tryMaterializeCompletedLineLocked(
+					line, rawPending, clean, curLineMetaID,
+					entryInPEM, entryBearer, entryFold, entryQuote, entryLogfmt, nextQuotedSecret,
+					evictWriteBatchHysteresis,
+				)
+			}
+			if !handledOverflow {
+				cleanStart := b.retained.Len()
+				appended = !suppress && b.appendRetainedLineLocked(clean)
+				cleanEnd := b.retained.Len()
+				if !b.truncated && appended {
+					lineSegStart := 0
+					if b.curSegID > 0 && b.curSegID-1 < len(b.omittedMarkers) {
+						lineSegStart = b.omittedMarkers[b.curSegID-1].end
+					}
+					prevKnown, prevQuoted := false, false
+					if cleanStart == lineSegStart {
+						if b.curSegID == 0 {
+							prevKnown = true
+						}
+					} else if len(b.retainedMeta) > 0 {
+						pm := b.retainedMeta[len(b.retainedMeta)-1]
+						if int(pm.cleanEnd) == cleanStart && (len(b.quoteBarriers) == 0 || b.quoteBarriers[len(b.quoteBarriers)-1].pos < cleanStart) {
+							prevKnown = pm.exitLogfmtKnown
+							prevQuoted = pm.exitLogfmt
+						}
+					}
+					lineExitKnown, lineExitLogfmt := false, false
+					if prevKnown && !entryInPEM && !nextInBlock &&
+						entryQuote == diagOpenQuoteNone && nextQuotedSecret == diagOpenQuoteNone &&
+						clean == line && !strings.Contains(clean, "[REDACTED") &&
+						(len(b.quoteBarriers) == 0 || b.quoteBarriers[len(b.quoteBarriers)-1].pos < cleanStart) {
+						lineExitKnown = true
+						lineExitLogfmt = stepLogfmtQuotedSlice(clean, prevQuoted, true)
+					}
+					b.retainedMeta = append(b.retainedMeta, diagRetainedLineMeta{
+						cleanStart:      int32(cleanStart),
+						cleanEnd:        int32(cleanEnd),
+						minID:           curLineMetaID,
+						maxID:           curLineMetaID,
+						inPEM:           entryInPEM,
+						pendQuote:       entryQuote,
+						exitQuote:       nextQuotedSecret,
+						exitLogfmtKnown: lineExitKnown,
+						exitLogfmt:      lineExitLogfmt,
+					})
+				}
+				barrierAfter := false
+				barrierEnterLogfmt := false
+				effLine, _, _ := effectiveNonPEMDiagLine(line, entryInPEM)
+				if appended && entryQuote != diagOpenQuoteNone && nextQuotedSecret == diagOpenQuoteNone && !nextInBlock && !isFreshDiagStructuredRecordLine(effLine) {
+					closedInClean := false
+					if entryQuote.isEscaped() {
+						closedInClean = findClosingJSONEscapedQuote(clean) >= 0 || findEscapedQuoteOuterCloseFallback(clean, entryQuote == diagOpenQuoteEscapedLogfmt) >= 0
+					} else {
+						closedInClean = findClosingDoubleQuoteOnLine(clean) >= 0
+					}
+					if !closedInClean {
+						// If a cross-boundary literal consumed this line's closing delimiter, record a
+						// quote-state barrier so String()'s open-quote scanner stops at this boundary
+						// without splitting multi-line literal/PEM redaction across adjacent retained lines.
+						barrierEnterLogfmt = computeLineExitLogfmtQuoted(effLine, entryLogfmt || entryQuote == diagOpenQuoteEscapedLogfmt)
+						b.quoteBarriers = append(b.quoteBarriers, diagQuoteBarrier{
+							pos:               cleanEnd,
+							enterLogfmtKnown:  true,
+							enterLogfmtQuoted: barrierEnterLogfmt,
+						})
+						barrierAfter = true
+					}
+				}
+				if !b.truncated && len(b.multilineSecrets) > 0 && (appended || suppress) {
+					entryRawWithNL := rawPending + "\n"
+					cEnd := cleanStart
+					if appended {
+						cEnd = cleanEnd
+					}
+					b.rawLines = append(b.rawLines, diagRawLineEntry{
+						rawLine:            line,
+						rawWithNL:          entryRawWithNL,
+						cleanLine:          clean,
+						cleanStart:         cleanStart,
+						cleanEnd:           cEnd,
+						metaID:             curLineMetaID,
+						metaMinID:          curLineMetaID,
+						metaMaxID:          curLineMetaID,
+						inPEM:              entryInPEM,
+						pendBearer:         entryBearer,
+						pendFold:           entryFold,
+						pendQuote:          entryQuote,
+						pendLogfmt:         entryLogfmt,
+						exitQuote:          nextQuotedSecret,
+						suppress:           suppress,
+						quoteBarrierAfter:  barrierAfter,
+						quoteBarrierKnown:  barrierAfter,
+						quoteBarrierLogfmt: barrierEnterLogfmt,
+						segID:              b.curSegID,
+					})
+					b.rawBytes += len(entryRawWithNL)
+					b.advanceOverlongSegTrackersLocked(line, curLineMetaID, !suppress)
+					if !b.evictMatchDirty && b.canLineCompleteMultilineSecretLocked(line) {
+						b.evictMatchDirty = true
+					}
+					if b.rawBytes > collectorMaxDiagBytes+evictWriteBatchHysteresis {
+						b.evictOverflowRawLinesLocked()
+					}
+				}
+			} else if !b.truncated && len(b.overlongMLSpecs) > 0 {
+				b.advanceOverlongSegTrackersLocked(line, curLineMetaID, true)
 			}
 		}
+	}
+	if !b.truncated && b.rawBytes > collectorMaxDiagBytes {
+		b.evictOverflowRawLinesLocked()
 	}
 	return len(p), nil
 }
 
-func extractRelativeQuoteBarriers(barriers []int, segStart, segEnd int) []int {
+func extractRelativeDiagQuoteBarriers(barriers []diagQuoteBarrier, segStart, segEnd int) []diagQuoteBarrier {
 	if len(barriers) == 0 || segEnd <= segStart {
 		return nil
 	}
-	var out []int
+	var out []diagQuoteBarrier
 	last := 0
 	for _, b := range barriers {
-		if b <= segStart || b >= segEnd {
+		if b.pos <= segStart || b.pos >= segEnd {
 			continue
 		}
-		rel := b - segStart
+		rel := b.pos - segStart
 		if rel > last {
-			out = append(out, rel)
+			out = append(out, diagQuoteBarrier{
+				pos:               rel,
+				enterLogfmtKnown:  b.enterLogfmtKnown,
+				enterLogfmtQuoted: b.enterLogfmtQuoted,
+			})
 			last = rel
+		} else if rel == last && len(out) > 0 {
+			out[len(out)-1].enterLogfmtKnown = b.enterLogfmtKnown
+			out[len(out)-1].enterLogfmtQuoted = b.enterLogfmtQuoted
 		}
 	}
 	return out
@@ -1289,9 +2301,9 @@ func mergeSortedDiagIntervals(spans []diagSpan) []diagSpan {
 	return append(merged, cur)
 }
 
-func (b *boundedDiagBuffer) evictWindowScanMultilineLocked(targetSegID, minScanBytes int) (matched bool, safeBytes int) {
+func (b *boundedDiagBuffer) evictWindowScanMultilineLocked(targetSegID, minScanBytes int) (matched bool, safeBytes int, scannedAll bool) {
 	if len(b.rawLines) == 0 || len(b.multilineSecrets) == 0 {
-		return false, 0
+		return false, 0, true
 	}
 	segStart := 0
 	if targetSegID > 0 && targetSegID-1 < len(b.omittedMarkers) {
@@ -1299,31 +2311,57 @@ func (b *boundedDiagBuffer) evictWindowScanMultilineLocked(targetSegID, minScanB
 	}
 	retainedBytes := b.retained.Bytes()
 	firstCleanStart := clampDiagOffset(b.rawLines[0].cleanStart, segStart, len(retainedBytes))
-	var win strings.Builder
+	prefixLen := 0
+	prefixStart := firstCleanStart
 	if firstCleanStart > segStart && b.maxMultilineSecretLen > 0 {
-		prefixStart := max(segStart, firstCleanStart-b.maxMultilineSecretLen)
-		win.Write(retainedBytes[prefixStart:firstCleanStart])
+		prefixStart = max(segStart, firstCleanStart-b.maxMultilineSecretLen)
+		prefixLen = firstCleanStart - prefixStart
 	}
 	totalRaw := 0
+	normTotal := 0
 	j := 0
-	scanTarget := max(len(b.rawLines[0].rawWithNL), minScanBytes) + b.maxMultilineSecretLen
+	firstNormLen := len(b.rawLines[0].rawLine) + 1
+	scanTarget := max(firstNormLen, minScanBytes) + b.maxMultilineSecretLen
 	for ; j < len(b.rawLines) && b.rawLines[j].segID == targetSegID; j++ {
-		if j > 0 && totalRaw >= scanTarget {
+		if j > 0 && normTotal >= scanTarget {
 			break
 		}
-		win.WriteString(b.rawLines[j].rawWithNL)
+		normTotal += len(b.rawLines[j].rawLine) + 1
 		totalRaw += len(b.rawLines[j].rawWithNL)
 	}
+	var win strings.Builder
+	win.Grow(prefixLen + normTotal)
+	if prefixLen > 0 {
+		win.Write(retainedBytes[prefixStart:firstCleanStart])
+	}
+	for k := range j {
+		win.WriteString(b.rawLines[k].rawLine)
+		win.WriteByte('\n')
+	}
 	if len(collectLiteralSecretSpans(win.String(), b.multilineSecrets)) > 0 {
-		return true, 0
+		return true, 0, false
 	}
 	if j < len(b.rawLines) && b.rawLines[j].segID != targetSegID {
-		return false, totalRaw
+		return false, totalRaw, false
 	}
-	if totalRaw > b.maxMultilineSecretLen {
-		return false, totalRaw - b.maxMultilineSecretLen
+	scannedAll = j == len(b.rawLines)
+	if normTotal > b.maxMultilineSecretLen {
+		remNorm := normTotal - b.maxMultilineSecretLen
+		safePhys := 0
+		for k := 0; k < j && remNorm > 0; k++ {
+			ent := b.rawLines[k]
+			nLen := len(ent.rawLine) + 1
+			if remNorm >= nLen {
+				safePhys += len(ent.rawWithNL)
+				remNorm -= nLen
+			} else {
+				safePhys += min(remNorm, len(ent.rawLine))
+				remNorm = 0
+			}
+		}
+		return false, safePhys, scannedAll
 	}
-	return false, 0
+	return false, 0, scannedAll
 }
 
 func clampDiagOffset(v, lo, hi int) int {
@@ -1336,13 +2374,477 @@ func clampDiagOffset(v, lo, hi int) int {
 	return v
 }
 
+func matchCleanRedactionMarkerAt(s string, pos int) (int, bool) {
+	const prefix = "[REDACTED"
+	if !strings.HasPrefix(s[pos:], prefix) {
+		return 0, false
+	}
+	maxCheck := min(len(s), pos+40)
+	for i := pos + len(prefix); i < maxCheck; i++ {
+		c := s[i]
+		if c == ']' {
+			return i + 1, true
+		}
+		if (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' {
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+func applyExtraSpansToPreservedTail(ent diagRawLineEntry, extraSpans []diagSpan) string {
+	out, _ := applyExtraSpansToPreservedTailWithBarriers(ent, extraSpans)
+	return out
+}
+
+type diagPreservedTailApplyMeta struct {
+	usedFailClosed   bool
+	failClosedRawEnd int
+	leadCleanValid   bool
+	leadCleanEnd     int
+}
+
+func applyExtraSpansToPreservedTailWithBarriers(ent diagRawLineEntry, extraSpans []diagSpan) (string, []diagQuoteBarrier) {
+	out, mapped, _ := applyExtraSpansToPreservedTailWithBarriersMeta(ent, extraSpans)
+	return out, mapped
+}
+
+func applyExtraSpansToPreservedTailWithBarriersMeta(ent diagRawLineEntry, extraSpans []diagSpan) (string, []diagQuoteBarrier, diagPreservedTailApplyMeta) {
+	if ent.suppress {
+		return "", nil, diagPreservedTailApplyMeta{}
+	}
+	if len(extraSpans) == 0 {
+		var meta diagPreservedTailApplyMeta
+		if mLen := leadingRedactedMarkerLen(ent.cleanLine); mLen > 0 {
+			meta = diagPreservedTailApplyMeta{leadCleanValid: true, leadCleanEnd: mLen}
+		}
+		return ent.cleanLine, ent.quoteBarriersRel, meta
+	}
+	if ent.collapsedPrefixLen > 0 && ent.collapsedPrefixLen <= len(ent.cleanLine) {
+		cPref := ent.cleanLine[:ent.collapsedPrefixLen]
+		var prefBarriers, tailBarriers []diagQuoteBarrier
+		for _, br := range ent.quoteBarriersRel {
+			if br.pos <= ent.collapsedPrefixLen {
+				prefBarriers = append(prefBarriers, br)
+			} else {
+				tailBarriers = append(tailBarriers, diagQuoteBarrier{
+					pos:               br.pos - ent.collapsedPrefixLen,
+					enterLogfmtKnown:  br.enterLogfmtKnown,
+					enterLogfmtQuoted: br.enterLogfmtQuoted,
+				})
+			}
+		}
+		tailEnt := ent
+		tailEnt.cleanLine = ent.cleanLine[ent.collapsedPrefixLen:]
+		tailEnt.collapsedPrefixLen = 0
+		tailEnt.quoteBarriersRel = tailBarriers
+		tailOut, mappedTailBarriers, _ := applyExtraSpansToPreservedTailWithBarriersMeta(tailEnt, extraSpans)
+		for _, br := range mappedTailBarriers {
+			prefBarriers = appendDiagQuoteBarrierRelSorted(prefBarriers, diagQuoteBarrier{
+				pos:               ent.collapsedPrefixLen + br.pos,
+				enterLogfmtKnown:  br.enterLogfmtKnown,
+				enterLogfmtQuoted: br.enterLogfmtQuoted,
+			})
+		}
+		var meta diagPreservedTailApplyMeta
+		if mPref := leadingRedactedMarkerLen(cPref); mPref > 0 {
+			meta = diagPreservedTailApplyMeta{
+				leadCleanValid: true,
+				leadCleanEnd:   mPref,
+			}
+		}
+		return cPref + tailOut, prefBarriers, meta
+	}
+	merged := mergeSortedDiagIntervals(extraSpans)
+	earliest := merged[0].start
+	if earliest < 0 {
+		earliest = 0
+	}
+	if earliest < len(ent.rawLine) {
+		rawTail := ent.rawLine[earliest:]
+		if len(ent.cleanLine) >= len(rawTail) && ent.cleanLine[len(ent.cleanLine)-len(rawTail):] == rawTail {
+			shifted := make([]diagSpan, 0, len(merged))
+			for _, sp := range merged {
+				s := max(0, sp.start-earliest)
+				e := min(len(rawTail), sp.end-earliest)
+				if e > s {
+					shifted = append(shifted, diagSpan{
+						start: s,
+						end:   e,
+						kind:  sp.kind,
+						repl:  sp.repl,
+					})
+				}
+			}
+			prefixLen := len(ent.cleanLine) - len(rawTail)
+			mergedShifted := mergeDiagRedactionSpans(shifted)
+			var meta diagPreservedTailApplyMeta
+			if prefixLen == 0 {
+				if len(mergedShifted) > 0 && mergedShifted[0].start == 0 {
+					meta = diagPreservedTailApplyMeta{leadCleanValid: true, leadCleanEnd: mergedShifted[0].end}
+				}
+			} else if mLen := leadingRedactedMarkerLen(ent.cleanLine); mLen > 0 && mLen <= prefixLen {
+				// ent.cleanLine[:prefixLen] is prepended verbatim ahead of newTail, so the
+				// leading marker in out corresponds only to ent.cleanLine[:mLen].
+				meta = diagPreservedTailApplyMeta{leadCleanValid: true, leadCleanEnd: mLen}
+			}
+			if len(ent.quoteBarriersRel) == 0 {
+				newTail, _, _, _ := applyDiagRedactionMergedSpansWithTypedMeta(rawTail, mergedShifted, nil, 0, nil, nil, 1)
+				return ent.cleanLine[:prefixLen] + newTail, nil, meta
+			}
+			var outBarriers, tailBarriers []diagQuoteBarrier
+			for _, br := range ent.quoteBarriersRel {
+				if br.pos <= prefixLen {
+					outBarriers = append(outBarriers, br)
+				} else {
+					tailBarriers = append(tailBarriers, diagQuoteBarrier{
+						pos:               br.pos - prefixLen,
+						enterLogfmtKnown:  br.enterLogfmtKnown,
+						enterLogfmtQuoted: br.enterLogfmtQuoted,
+					})
+				}
+			}
+			newTail, mappedTail, _, _ := applyDiagRedactionMergedSpansWithTypedMeta(rawTail, mergedShifted, tailBarriers, 0, nil, nil, 1)
+			for _, br := range mappedTail {
+				outBarriers = appendDiagQuoteBarrierRelSorted(outBarriers, diagQuoteBarrier{
+					pos:               prefixLen + br.pos,
+					enterLogfmtKnown:  br.enterLogfmtKnown,
+					enterLogfmtQuoted: br.enterLogfmtQuoted,
+				})
+			}
+			return ent.cleanLine[:prefixLen] + newTail, outBarriers, meta
+		}
+	}
+
+	type diagCleanSeg struct {
+		isMarker bool
+		cStart   int
+		cEnd     int
+		rStart   int
+		rEnd     int
+		hasRaw   bool
+	}
+	clean := ent.cleanLine
+	raw := ent.rawLine
+	var segs []diagCleanSeg
+	litStart := 0
+	for pos := 0; pos < len(clean); {
+		rel := strings.Index(clean[pos:], "[REDACTED")
+		if rel < 0 {
+			break
+		}
+		mStart := pos + rel
+		if mEnd, ok := matchCleanRedactionMarkerAt(clean, mStart); ok {
+			segs = append(segs, diagCleanSeg{cStart: litStart, cEnd: mStart})
+			segs = append(segs, diagCleanSeg{isMarker: true, cStart: mStart, cEnd: mEnd})
+			litStart = mEnd
+			pos = mEnd
+			continue
+		}
+		pos = mStart + len("[REDACTED")
+	}
+	segs = append(segs, diagCleanSeg{cStart: litStart, cEnd: len(clean)})
+	numMarkers := (len(segs) - 1) / 2
+
+	lastEnd := min(len(raw), merged[len(merged)-1].end)
+	failClosedPreserved := func() (string, []diagQuoteBarrier, diagPreservedTailApplyMeta) {
+		prefix := ""
+		if !ent.trimmedTail && earliest <= len(raw) && strings.HasPrefix(clean, raw[:earliest]) {
+			prefix = raw[:earliest]
+		}
+		suffix := ""
+		if lastEnd <= len(raw) && strings.HasSuffix(clean, raw[lastEnd:]) {
+			suffix = raw[lastEnd:]
+		}
+		outStr := prefix + "[REDACTED]" + suffix
+		var failMeta diagPreservedTailApplyMeta
+		if prefix == "" {
+			rawEnd := len(raw)
+			if suffix != "" {
+				rawEnd = lastEnd
+			}
+			failMeta = diagPreservedTailApplyMeta{
+				usedFailClosed:   true,
+				failClosedRawEnd: rawEnd,
+				leadCleanValid:   true,
+				leadCleanEnd:     len(clean) - len(suffix),
+			}
+		} else if mLen := leadingRedactedMarkerLen(prefix); mLen > 0 {
+			failMeta = diagPreservedTailApplyMeta{leadCleanValid: true, leadCleanEnd: mLen}
+		}
+		if len(ent.quoteBarriersRel) == 0 {
+			return outStr, nil, failMeta
+		}
+		suffixCleanStart := len(clean) - len(suffix)
+		newSuffixStart := len(prefix) + len("[REDACTED]")
+		var mapped []diagQuoteBarrier
+		hasSnapped := false
+		snappedFalse := false
+		snappedEmitted := false
+		flushSnapped := func() {
+			if hasSnapped && !snappedEmitted {
+				mapped = appendDiagQuoteBarrierRelSorted(mapped, diagQuoteBarrier{
+					pos:              newSuffixStart,
+					enterLogfmtKnown: snappedFalse,
+				})
+				snappedEmitted = true
+			}
+		}
+		for _, br := range ent.quoteBarriersRel {
+			switch {
+			case br.pos <= len(prefix):
+				mapped = appendDiagQuoteBarrierRelSorted(mapped, br)
+			case suffix != "" && br.pos >= suffixCleanStart:
+				flushSnapped()
+				mapped = appendDiagQuoteBarrierRelSorted(mapped, diagQuoteBarrier{
+					pos:               newSuffixStart + (br.pos - suffixCleanStart),
+					enterLogfmtKnown:  br.enterLogfmtKnown,
+					enterLogfmtQuoted: br.enterLogfmtQuoted,
+				})
+			default:
+				hasSnapped = true
+				snappedFalse = br.enterLogfmtKnown && !br.enterLogfmtQuoted
+			}
+		}
+		flushSnapped()
+		return outStr, mapped, failMeta
+	}
+
+	if numMarkers == 0 {
+		return failClosedPreserved()
+	}
+
+	tailIdx := 2 * numMarkers
+	tailLit := clean[segs[tailIdx].cStart:segs[tailIdx].cEnd]
+	if !strings.HasSuffix(raw, tailLit) {
+		return failClosedPreserved()
+	}
+	rawRight := len(raw) - len(tailLit)
+	segs[tailIdx].rStart = rawRight
+	segs[tailIdx].rEnd = len(raw)
+	segs[tailIdx].hasRaw = true
+
+	unalignedRawRight := -1
+	for i := numMarkers - 1; i >= 0; i-- {
+		groupEnd := i
+		for i > 0 && segs[2*i].cStart == segs[2*i].cEnd {
+			i--
+		}
+		litIdx := 2 * i
+		litStr := clean[segs[litIdx].cStart:segs[litIdx].cEnd]
+		if litStr == "" {
+			rLo := -1
+			if !ent.trimmedTail {
+				rLo = 0
+				segs[litIdx].rStart = 0
+				segs[litIdx].rEnd = 0
+				segs[litIdx].hasRaw = true
+			}
+			for m := i; m <= groupEnd; m++ {
+				mIdx := 2*m + 1
+				segs[mIdx].rStart = rLo
+				segs[mIdx].rEnd = rawRight
+				segs[mIdx].hasRaw = true
+			}
+			break
+		}
+		matchedLit := false
+		matchedStart := -1
+		if rawRight >= 1 {
+			if !ent.trimmedTail && i == 0 {
+				if len(litStr) <= rawRight-1 && strings.HasPrefix(raw, litStr) {
+					matchedStart = 0
+					matchedLit = true
+				}
+			} else if idx := strings.LastIndex(raw[:rawRight-1], litStr); idx >= 0 {
+				if strings.Index(raw[:rawRight-1], litStr) != idx {
+					return failClosedPreserved()
+				}
+				matchedStart = idx
+				matchedLit = true
+			}
+		}
+		if !matchedLit {
+			unalignedRawRight = rawRight
+			for m := i; m <= groupEnd; m++ {
+				mIdx := 2*m + 1
+				segs[mIdx].rStart = -1
+				segs[mIdx].rEnd = rawRight
+				segs[mIdx].hasRaw = true
+			}
+			break
+		}
+		segs[litIdx].rStart = matchedStart
+		segs[litIdx].rEnd = matchedStart + len(litStr)
+		segs[litIdx].hasRaw = true
+		for m := i; m <= groupEnd; m++ {
+			mIdx := 2*m + 1
+			segs[mIdx].rStart = matchedStart + len(litStr)
+			segs[mIdx].rEnd = rawRight
+			segs[mIdx].hasRaw = true
+		}
+		rawRight = matchedStart
+	}
+
+	var cleanSpans []diagSpan
+	for _, sp := range merged {
+		if unalignedRawRight >= 0 && sp.start < unalignedRawRight {
+			return failClosedPreserved()
+		}
+		cMin := len(clean) + 1
+		cMax := -1
+		for _, seg := range segs {
+			if !seg.hasRaw {
+				continue
+			}
+			if !seg.isMarker {
+				if sp.end > seg.rStart && sp.start < seg.rEnd {
+					sOff := max(0, sp.start-seg.rStart)
+					eOff := min(seg.rEnd-seg.rStart, sp.end-seg.rStart)
+					cMin = min(cMin, seg.cStart+sOff)
+					cMax = max(cMax, seg.cStart+eOff)
+				}
+				continue
+			}
+			if sp.start < seg.rEnd && sp.end > seg.rStart {
+				cMin = min(cMin, seg.cStart)
+				cMax = max(cMax, seg.cEnd)
+			}
+		}
+		if cMax <= cMin || cMin < 0 || cMax > len(clean) {
+			return failClosedPreserved()
+		}
+		for _, seg := range segs {
+			if !seg.isMarker || clean[seg.cStart:seg.cEnd] != sp.repl {
+				continue
+			}
+			if seg.cEnd == cMin {
+				cMin = seg.cStart
+			} else if seg.cStart == cMax {
+				cMax = seg.cEnd
+			}
+		}
+		cleanSpans = append(cleanSpans, diagSpan{
+			start: cMin,
+			end:   cMax,
+			kind:  sp.kind,
+			repl:  sp.repl,
+		})
+	}
+	mergedClean := mergeDiagRedactionSpans(cleanSpans)
+	out, mapped, _, _ := applyDiagRedactionMergedSpansWithTypedMeta(clean, mergedClean, ent.quoteBarriersRel, 0, nil, nil, 1)
+	var meta diagPreservedTailApplyMeta
+	if len(mergedClean) > 0 && mergedClean[0].start == 0 {
+		meta = diagPreservedTailApplyMeta{leadCleanValid: true, leadCleanEnd: mergedClean[0].end}
+	} else if mLen := leadingRedactedMarkerLen(clean); mLen > 0 {
+		meta = diagPreservedTailApplyMeta{leadCleanValid: true, leadCleanEnd: mLen}
+	}
+	return out, mapped, meta
+}
+
+func appendDiagQuoteBarrierWithMinPosSorted(barriers []diagQuoteBarrier, br diagQuoteBarrier, minPos int) []diagQuoteBarrier {
+	if br.pos < minPos {
+		return barriers
+	}
+	n := len(barriers)
+	if n == 0 || br.pos > barriers[n-1].pos {
+		return append(barriers, br)
+	}
+	idx, found := slices.BinarySearchFunc(barriers, br.pos, func(item diagQuoteBarrier, target int) int {
+		return cmp.Compare(item.pos, target)
+	})
+	if found {
+		barriers[idx] = br
+		return barriers
+	}
+	return slices.Insert(barriers, idx, br)
+}
+
+func appendDiagQuoteBarrierSorted(barriers []diagQuoteBarrier, br diagQuoteBarrier) []diagQuoteBarrier {
+	return appendDiagQuoteBarrierWithMinPosSorted(barriers, br, 1)
+}
+
+func appendDiagQuoteBarrierRelSorted(barriers []diagQuoteBarrier, br diagQuoteBarrier) []diagQuoteBarrier {
+	return appendDiagQuoteBarrierWithMinPosSorted(barriers, br, 0)
+}
+
+func splitCollapsedPrefixBarriers(barriers []diagQuoteBarrier, cPrefLen int) (prefixBarriers, tailBarriers []diagQuoteBarrier, hasPrefSnap, prefSnapKnown, prefSnapQuoted bool) {
+	for _, br := range barriers {
+		if br.pos <= cPrefLen {
+			prefixBarriers = append(prefixBarriers, br)
+			hasPrefSnap = true
+			prefSnapKnown = br.enterLogfmtKnown
+			prefSnapQuoted = br.enterLogfmtKnown && br.enterLogfmtQuoted
+		} else {
+			tailBarriers = append(tailBarriers, diagQuoteBarrier{
+				pos:               br.pos - cPrefLen,
+				enterLogfmtKnown:  br.enterLogfmtKnown,
+				enterLogfmtQuoted: br.enterLogfmtQuoted,
+			})
+		}
+	}
+	return prefixBarriers, tailBarriers, hasPrefSnap, prefSnapKnown, prefSnapQuoted
+}
+
+func populateEntryBarriersFromRebuilt(
+	ent *diagRawLineEntry,
+	segStart int,
+	rm diagRetainedLineMeta,
+	lineLen int,
+	rebuiltBarriers []diagQuoteBarrier,
+) {
+	ent.quoteBarriersRel = nil
+	ent.quoteBarrierAfter = false
+	ent.quoteBarrierKnown = false
+	ent.quoteBarrierLogfmt = false
+	relStart := int(rm.cleanStart) - segStart
+	relEnd := int(rm.cleanEnd) - segStart
+	for _, br := range rebuiltBarriers {
+		if (br.pos > relStart || (br.pos == relStart && relStart > 0)) && br.pos <= relStart+lineLen {
+			ent.quoteBarriersRel = appendDiagQuoteBarrierRelSorted(ent.quoteBarriersRel, diagQuoteBarrier{
+				pos:               br.pos - relStart,
+				enterLogfmtKnown:  br.enterLogfmtKnown,
+				enterLogfmtQuoted: br.enterLogfmtQuoted,
+			})
+		} else if br.pos == relEnd {
+			ent.quoteBarrierAfter = true
+			ent.quoteBarrierKnown = br.enterLogfmtKnown
+			ent.quoteBarrierLogfmt = br.enterLogfmtQuoted
+		}
+	}
+}
+
+func suppressedAnchorOffsetInRebuilt(
+	segStart, fallbackEnd, allIdx int,
+	rebuiltLineMetaIdx []int,
+	rebuiltMeta []diagRetainedLineMeta,
+) int {
+	for nextAll := max(allIdx+1, 0); nextAll < len(rebuiltLineMetaIdx); nextAll++ {
+		if nm := rebuiltLineMetaIdx[nextAll]; nm >= 0 && nm < len(rebuiltMeta) {
+			return int(rebuiltMeta[nm].cleanStart)
+		}
+	}
+	for prevAll := min(allIdx-1, len(rebuiltLineMetaIdx)-1); prevAll >= 0; prevAll-- {
+		if pm := rebuiltLineMetaIdx[prevAll]; pm >= 0 && pm < len(rebuiltMeta) {
+			return int(rebuiltMeta[pm].cleanEnd)
+		}
+	}
+	if len(rebuiltMeta) > 0 {
+		return fallbackEnd
+	}
+	return segStart
+}
+
 func (b *boundedDiagBuffer) materializeSegmentBeforeEvictLocked(targetSegID int) bool {
 	if len(b.rawLines) == 0 || len(b.multilineSecrets) == 0 {
 		return false
 	}
 	segStart := 0
+	segEntryInLogfmt := false
 	if targetSegID > 0 && targetSegID-1 < len(b.omittedMarkers) {
 		segStart = b.omittedMarkers[targetSegID-1].end
+		mPrev := b.omittedMarkers[targetSegID-1]
+		segEntryInLogfmt = mPrev.exitLogfmt || mPrev.exitQuote == diagOpenQuoteEscapedLogfmt
 	}
 	segEnd := b.retained.Len()
 	if targetSegID < len(b.omittedMarkers) {
@@ -1356,12 +2858,13 @@ func (b *boundedDiagBuffer) materializeSegmentBeforeEvictLocked(targetSegID int)
 		return false
 	}
 	retainedFull := b.retained.String()
-	outStr, _, _, _, rebuiltBarriers, rebuiltMeta, lastMatchedRawIdx := sanitizeSegmentWithMultilineRecoveryDetailed(
+	outStr, _, _, _, rebuiltBarriers, rebuiltMeta, lastMatchedRawIdx, rebuiltLineMetaIdx, evictMeta := sanitizeSegmentWithMultilineRecoveryFull(
 		retainedFull,
 		segStart,
 		segEnd,
 		b.rawLines[:kEnd],
-		false, "", "", false, false, false, diagOpenQuoteNone, false,
+		segEntryInLogfmt,
+		false, "", "", false, false, false, diagOpenQuoteNone, false, false,
 		b.quoteBarriers,
 		b.retainedMeta,
 		b.preparedSecrets,
@@ -1372,8 +2875,10 @@ func (b *boundedDiagBuffer) materializeSegmentBeforeEvictLocked(targetSegID int)
 	// Re-materialize only through the last matched raw line so unclosed trailing lines for a
 	// subsequent multiline secret are not collapsed or dropped from b.rawLines.
 	subEnd := segEnd
+	matCount := kEnd
 	dropCount := kEnd
 	if lastMatchedRawIdx < 0 {
+		matCount = 0
 		dropCount = 0
 		pEnd := clampDiagOffset(b.rawLines[0].cleanEnd, segStart, segEnd)
 		if pEnd <= segStart {
@@ -1381,12 +2886,13 @@ func (b *boundedDiagBuffer) materializeSegmentBeforeEvictLocked(targetSegID int)
 		}
 		if pEnd < segEnd {
 			subEnd = pEnd
-			outStr, _, _, _, rebuiltBarriers, rebuiltMeta, _ = sanitizeSegmentWithMultilineRecoveryDetailed(
+			outStr, _, _, _, rebuiltBarriers, rebuiltMeta, _, rebuiltLineMetaIdx, evictMeta = sanitizeSegmentWithMultilineRecoveryFull(
 				retainedFull,
 				segStart,
 				subEnd,
 				b.rawLines[:1],
-				false, "", "", false, false, false, diagOpenQuoteNone, false,
+				segEntryInLogfmt,
+				false, "", "", false, false, false, diagOpenQuoteNone, false, false,
 				b.quoteBarriers,
 				b.retainedMeta,
 				b.preparedSecrets,
@@ -1395,26 +2901,84 @@ func (b *boundedDiagBuffer) materializeSegmentBeforeEvictLocked(targetSegID int)
 			)
 		}
 	} else {
-		dropCount = lastMatchedRawIdx + 1
+		needOwnerExtension := b.rawLines[lastMatchedRawIdx].collapsedIntoNext
+		if !needOwnerExtension && b.rawLines[lastMatchedRawIdx].suppress {
+			for prev := lastMatchedRawIdx - 1; prev >= 0; prev-- {
+				if b.rawLines[prev].suppress {
+					continue
+				}
+				needOwnerExtension = b.rawLines[prev].collapsedIntoNext || b.rawLines[prev].quoteBarrierAfter
+				break
+			}
+		}
+		if needOwnerExtension {
+			for lastMatchedRawIdx+1 < kEnd && (b.rawLines[lastMatchedRawIdx].collapsedIntoNext || b.rawLines[lastMatchedRawIdx].suppress) {
+				lastMatchedRawIdx++
+			}
+		}
+		matCount = lastMatchedRawIdx + 1
 		if lastMatchedRawIdx+1 < kEnd {
-			pEnd := clampDiagOffset(b.rawLines[lastMatchedRawIdx].cleanEnd, segStart, segEnd)
+			pEnd := segStart
+			for j := lastMatchedRawIdx; j >= 0; j-- {
+				if !b.rawLines[j].suppress {
+					pEnd = clampDiagOffset(b.rawLines[j].cleanEnd, segStart, segEnd)
+					break
+				}
+			}
 			if pEnd <= segStart {
-				// All matched lines were suppressed in b.retained; drop their rawLines without altering retained.
-				for j := range dropCount {
+				b.captureSafePrefixesBeforeRawDropLocked(b.rawLines[:matCount])
+				// All matched lines were suppressed in b.retained; keep trailing overlap lines within maxMLLen if rawBytes fits.
+				keepFrom := matCount
+				rawAfterMatched := b.rawBytes
+				for j := range matCount {
+					rawAfterMatched -= len(b.rawLines[j].rawWithNL)
+				}
+				if b.maxMultilineSecretLen > 0 && rawAfterMatched < b.maxMultilineSecretLen {
+					accNorm := 0
+					for j := matCount; j < kEnd; j++ {
+						accNorm += len(b.rawLines[j].rawLine) + 1
+					}
+					for cand := lastMatchedRawIdx; cand >= 1; cand-- {
+						candPhys := len(b.rawLines[cand].rawWithNL)
+						candNorm := len(b.rawLines[cand].rawLine) + 1
+						if rawAfterMatched+candPhys > collectorMaxDiagBytes || accNorm+candNorm > b.maxMultilineSecretLen {
+							break
+						}
+						rawAfterMatched += candPhys
+						accNorm += candNorm
+						keepFrom = cand
+					}
+				}
+				if keepFrom == 0 {
+					keepFrom = 1
+				}
+				for j := range keepFrom {
 					b.rawBytes -= len(b.rawLines[j].rawWithNL)
 					b.rawLines[j] = diagRawLineEntry{}
 				}
-				b.rawLines = b.rawLines[dropCount:]
+				for j := keepFrom; j < matCount; j++ {
+					anchor := clampDiagOffset(b.rawLines[j].cleanStart, segStart, segEnd)
+					b.rawLines[j].overlapPreserved = true
+					b.rawLines[j].collapsedPrefixLen = 0
+					b.rawLines[j].collapsedPrefixContrib = false
+					b.rawLines[j].collapsedAppliedSpans = nil
+					b.rawLines[j].collapsedAppliedCross = false
+					b.rawLines[j].cleanLine = ""
+					b.rawLines[j].cleanStart = anchor
+					b.rawLines[j].cleanEnd = anchor
+				}
+				b.rawLines = b.rawLines[keepFrom:]
 				return true
 			}
 			if pEnd < segEnd {
 				subEnd = pEnd
-				outStr, _, _, _, rebuiltBarriers, rebuiltMeta, _ = sanitizeSegmentWithMultilineRecoveryDetailed(
+				outStr, _, _, _, rebuiltBarriers, rebuiltMeta, _, rebuiltLineMetaIdx, evictMeta = sanitizeSegmentWithMultilineRecoveryFull(
 					retainedFull,
 					segStart,
 					subEnd,
-					b.rawLines[:dropCount],
-					false, "", "", false, false, false, diagOpenQuoteNone, false,
+					b.rawLines[:matCount],
+					segEntryInLogfmt,
+					false, "", "", false, false, false, diagOpenQuoteNone, false, false,
 					b.quoteBarriers,
 					b.retainedMeta,
 					b.preparedSecrets,
@@ -1423,69 +2987,279 @@ func (b *boundedDiagBuffer) materializeSegmentBeforeEvictLocked(targetSegID int)
 				)
 			}
 		}
+		b.captureSafePrefixesBeforeRawDropLocked(b.rawLines[:matCount])
+		// Keep matched trailing lines whose normalized bytes lie within maxMultilineSecretLen of the
+		// active raw window end so overlapping multiline literals (e.g. A\nB and B\nC) retain shared lines.
+		keepFrom := matCount
+		rawAfter := b.rawBytes
+		for j := range matCount {
+			rawAfter -= len(b.rawLines[j].rawWithNL)
+		}
+		if b.maxMultilineSecretLen > 0 && rawAfter <= collectorMaxDiagBytes {
+			accNorm := 0
+			for j := matCount; j < len(b.rawLines); j++ {
+				accNorm += len(b.rawLines[j].rawLine) + 1
+			}
+			for cand := lastMatchedRawIdx; cand >= 1; cand-- {
+				candPhys := len(b.rawLines[cand].rawWithNL)
+				candNorm := len(b.rawLines[cand].rawLine) + 1
+				if rawAfter+candPhys > collectorMaxDiagBytes || accNorm >= b.maxMultilineSecretLen {
+					break
+				}
+				rawAfter += candPhys
+				accNorm += candNorm
+				keepFrom = cand
+			}
+		}
+		dropCount = keepFrom
 	}
 
 	oldSegLen := subEnd - segStart
-	if len(outStr) == oldSegLen && outStr == retainedFull[segStart:subEnd] {
+	retainedChanged := len(outStr) != oldSegLen || outStr != retainedFull[segStart:subEnd]
+	if !retainedChanged && dropCount == 0 {
 		return false
 	}
 	delta := len(outStr) - oldSegLen
 
-	var nextBuf bytes.Buffer
-	if newLen := b.retained.Len() + delta; newLen > 0 {
-		nextBuf.Grow(newLen)
-	}
-	nextBuf.WriteString(retainedFull[:segStart])
-	nextBuf.WriteString(outStr)
-	nextBuf.WriteString(retainedFull[subEnd:])
-	b.retained = nextBuf
-
-	for i := targetSegID; i < len(b.omittedMarkers); i++ {
-		b.omittedMarkers[i].start += delta
-		b.omittedMarkers[i].end += delta
-	}
-
-	var nextBarriers []int
-	for _, br := range b.quoteBarriers {
-		if br <= segStart {
-			nextBarriers = append(nextBarriers, br)
+	if retainedChanged {
+		var nextBuf bytes.Buffer
+		if newLen := b.retained.Len() + delta; newLen > 0 {
+			nextBuf.Grow(newLen)
 		}
+		nextBuf.WriteString(retainedFull[:segStart])
+		nextBuf.WriteString(outStr)
+		nextBuf.WriteString(retainedFull[subEnd:])
+		b.retained = nextBuf
+
+		for i := targetSegID; i < len(b.omittedMarkers); i++ {
+			b.omittedMarkers[i].start += delta
+			b.omittedMarkers[i].end += delta
+		}
+
+		var nextBarriers []diagQuoteBarrier
+		for _, br := range b.quoteBarriers {
+			if br.pos <= segStart {
+				nextBarriers = append(nextBarriers, br)
+			}
+		}
+		for _, relBr := range rebuiltBarriers {
+			absBr := diagQuoteBarrier{
+				pos:               segStart + relBr.pos,
+				enterLogfmtKnown:  relBr.enterLogfmtKnown,
+				enterLogfmtQuoted: relBr.enterLogfmtQuoted,
+			}
+			if absBr.pos > segStart && absBr.pos <= segStart+len(outStr) {
+				nextBarriers = appendDiagQuoteBarrierSorted(nextBarriers, absBr)
+			}
+		}
+		suffix := retainedFull[subEnd:]
+		suffixStartsLine := (len(outStr) > 0 && outStr[len(outStr)-1] == '\n') ||
+			(len(outStr) == 0 && (segStart == 0 || retainedFull[segStart-1] == '\n'))
+		suffixUnknown := false
+		if len(nextBarriers) > 0 && len(b.quoteBarriers) > 0 && b.quoteBarriers[len(b.quoteBarriers)-1].pos >= subEnd {
+			lastB := nextBarriers[len(nextBarriers)-1]
+			if !lastB.enterLogfmtKnown && !lastB.untypedInherit {
+				outStartAfterMidLine := func() int {
+					if segStart > 0 && retainedFull[segStart-1] != '\n' {
+						if nl := strings.IndexByte(outStr, '\n'); nl >= 0 {
+							return nl + 1
+						}
+						return len(outStr)
+					}
+					return 0
+				}
+				switch {
+				case lastB.pos > segStart && lastB.pos <= segStart+len(outStr):
+					relFrom := lastB.pos - segStart
+					known, _ := advanceUnknownAcrossStructuredLines(outStr, false, relFrom, relFrom, len(outStr))
+					suffixUnknown = !known
+				case lastB.pos == segStart:
+					outFrom := outStartAfterMidLine()
+					known, _ := advanceUnknownAcrossStructuredLines(outStr, false, outFrom, outFrom, len(outStr))
+					suffixUnknown = !known
+				case lastB.pos < segStart:
+					known, _ := advanceUnknownAcrossStructuredLines(retainedFull, false, 0, lastB.pos, segStart)
+					if !known {
+						outFrom := outStartAfterMidLine()
+						known, _ = advanceUnknownAcrossStructuredLines(outStr, false, outFrom, outFrom, len(outStr))
+					}
+					suffixUnknown = !known
+				}
+			}
+		}
+		suffixCursor := 0
+		if !suffixStartsLine {
+			if nl := strings.IndexByte(suffix, '\n'); nl >= 0 {
+				suffixCursor = nl + 1
+			} else {
+				suffixCursor = len(suffix)
+			}
+		}
+		advanceSuffixCursorPastRel := func(relPos int) {
+			if suffixCursor >= relPos {
+				return
+			}
+			if (relPos == 0 && suffixStartsLine) || (relPos > 0 && relPos <= len(suffix) && suffix[relPos-1] == '\n') {
+				suffixCursor = relPos
+			} else if relPos < len(suffix) {
+				if nl := strings.IndexByte(suffix[relPos:], '\n'); nl >= 0 {
+					suffixCursor = relPos + nl + 1
+				} else {
+					suffixCursor = len(suffix)
+				}
+			}
+		}
+		prevRel := 0
+		for _, br := range b.quoteBarriers {
+			if br.pos < subEnd {
+				continue
+			}
+			relPos := br.pos - subEnd
+			suffixKnown := !suffixUnknown
+			suffixKnown, suffixCursor = advanceUnknownAcrossStructuredLines(suffix, suffixKnown, suffixCursor, prevRel, relPos)
+			suffixUnknown = !suffixKnown
+			prevRel = relPos
+
+			mappedPos := br.pos + delta
+			if suffixUnknown {
+				atLineStart := (relPos == 0 && suffixStartsLine) ||
+					(relPos > 0 && relPos <= len(suffix) && suffix[relPos-1] == '\n')
+				if atLineStart && relPos < len(suffix) && nextLineStartsStructuredRecord(suffix, relPos) {
+					suffixUnknown = false
+					nextBarriers = appendDiagQuoteBarrierSorted(nextBarriers, diagQuoteBarrier{
+						pos:               mappedPos,
+						enterLogfmtKnown:  true,
+						enterLogfmtQuoted: false,
+					})
+					continue
+				}
+				if br.enterLogfmtKnown || br.untypedInherit {
+					continue
+				}
+			}
+			if !br.enterLogfmtKnown && !br.untypedInherit {
+				suffixUnknown = true
+				advanceSuffixCursorPastRel(relPos)
+			}
+			if br.pos == subEnd && len(nextBarriers) > 0 && nextBarriers[len(nextBarriers)-1].pos == mappedPos &&
+				!nextBarriers[len(nextBarriers)-1].enterLogfmtKnown && !nextBarriers[len(nextBarriers)-1].untypedInherit {
+				continue
+			}
+			nextBarriers = appendDiagQuoteBarrierSorted(nextBarriers, diagQuoteBarrier{
+				pos:               mappedPos,
+				enterLogfmtKnown:  br.enterLogfmtKnown,
+				enterLogfmtQuoted: br.enterLogfmtQuoted,
+				untypedInherit:    br.untypedInherit,
+			})
+		}
+		b.quoteBarriers = nextBarriers
+
+		var nextMeta []diagRetainedLineMeta
+		for _, m := range b.retainedMeta {
+			if int(m.cleanEnd) <= segStart {
+				nextMeta = append(nextMeta, m)
+			}
+		}
+		nextMeta = append(nextMeta, rebuiltMeta...)
+		for _, m := range b.retainedMeta {
+			if int(m.cleanStart) >= subEnd {
+				m.cleanStart += int32(delta)
+				m.cleanEnd += int32(delta)
+				nextMeta = append(nextMeta, m)
+			}
+		}
+		b.retainedMeta = nextMeta
 	}
-	for _, relBr := range rebuiltBarriers {
-		absBr := segStart + relBr
-		if absBr > segStart && absBr <= segStart+len(outStr) {
-			if len(nextBarriers) == 0 || absBr > nextBarriers[len(nextBarriers)-1] {
-				nextBarriers = append(nextBarriers, absBr)
+
+	if dropCount < matCount {
+		if len(rebuiltLineMetaIdx) == 0 || len(rebuiltMeta) == 0 {
+			dropCount = matCount
+		} else {
+			prefixCount := len(rebuiltLineMetaIdx) - matCount
+			if prefixCount < 0 {
+				prefixCount = 0
+			}
+			// Compute last line index contributing to each rebuiltMeta entry so collapsed runs emit cleanLine once.
+			lastLineForMeta := make([]int, len(rebuiltMeta))
+			for i := range lastLineForMeta {
+				lastLineForMeta[i] = -1
+			}
+			for allIdx, mIdx := range rebuiltLineMetaIdx {
+				if mIdx >= 0 && mIdx < len(lastLineForMeta) {
+					lastLineForMeta[mIdx] = allIdx
+				}
+			}
+			for j := dropCount; j < matCount; j++ {
+				allIdx := prefixCount + j
+				if j < len(evictMeta.segLineAllIdx) {
+					allIdx = evictMeta.segLineAllIdx[j]
+				}
+				mIdx := -1
+				if allIdx < len(rebuiltLineMetaIdx) {
+					mIdx = rebuiltLineMetaIdx[allIdx]
+				}
+				b.rawLines[j].overlapPreserved = true
+				b.rawLines[j].trimmedTail = false
+				if mIdx < 0 || mIdx >= len(rebuiltMeta) {
+					b.rawLines[j].quoteBarriersRel = nil
+					b.rawLines[j].quoteBarrierAfter = false
+					b.rawLines[j].quoteBarrierKnown = false
+					b.rawLines[j].quoteBarrierLogfmt = false
+					b.rawLines[j].suppress = true
+					b.rawLines[j].collapsedIntoNext = false
+					b.rawLines[j].collapsedPrefixLen = 0
+					b.rawLines[j].collapsedPrefixContrib = false
+					b.rawLines[j].collapsedAppliedSpans = nil
+					b.rawLines[j].collapsedAppliedCross = false
+					anchor := suppressedAnchorOffsetInRebuilt(segStart, segStart+len(outStr), allIdx, rebuiltLineMetaIdx, rebuiltMeta)
+					b.rawLines[j].cleanLine = ""
+					b.rawLines[j].cleanStart = anchor
+					b.rawLines[j].cleanEnd = anchor
+					continue
+				}
+				rm := rebuiltMeta[mIdx]
+				b.rawLines[j].suppress = false
+				b.rawLines[j].metaMinID = rm.minID
+				b.rawLines[j].metaMaxID = rm.maxID
+				if lastLineForMeta[mIdx] != allIdx {
+					b.rawLines[j].quoteBarriersRel = nil
+					b.rawLines[j].quoteBarrierAfter = false
+					b.rawLines[j].quoteBarrierKnown = false
+					b.rawLines[j].quoteBarrierLogfmt = false
+					if !b.rawLines[j].collapsedIntoNext {
+						if allIdx < len(evictMeta.collapsedAppliedSpans) {
+							b.rawLines[j].collapsedAppliedSpans = evictMeta.collapsedAppliedSpans[allIdx]
+						}
+						b.rawLines[j].collapsedAppliedCross = allIdx < len(evictMeta.collapsedAppliedCross) && evictMeta.collapsedAppliedCross[allIdx]
+					}
+					b.rawLines[j].collapsedIntoNext = true
+					b.rawLines[j].collapsedPrefixLen = 0
+					b.rawLines[j].collapsedPrefixContrib = b.rawLines[j].collapsedPrefixContrib || (allIdx < len(evictMeta.collapsedContribs) && evictMeta.collapsedContribs[allIdx])
+					b.rawLines[j].cleanLine = ""
+					b.rawLines[j].cleanStart = int(rm.cleanStart)
+					b.rawLines[j].cleanEnd = int(rm.cleanStart)
+				} else {
+					relStart := int(rm.cleanStart) - segStart
+					relEnd := int(rm.cleanEnd) - segStart
+					var lineStr string
+					if relStart >= 0 && relEnd <= len(outStr) && relStart < relEnd {
+						lineStr = strings.TrimSuffix(outStr[relStart:relEnd], "\n")
+					}
+					b.rawLines[j].collapsedIntoNext = false
+					b.rawLines[j].collapsedPrefixLen = int(rm.collapsedPrefixLen)
+					b.rawLines[j].collapsedPrefixContrib = false
+					b.rawLines[j].collapsedAppliedSpans = nil
+					b.rawLines[j].collapsedAppliedCross = false
+					b.rawLines[j].cleanLine = lineStr
+					b.rawLines[j].cleanStart = int(rm.cleanStart)
+					b.rawLines[j].cleanEnd = int(rm.cleanEnd)
+					populateEntryBarriersFromRebuilt(&b.rawLines[j], segStart, rm, len(lineStr), rebuiltBarriers)
+				}
 			}
 		}
 	}
-	for _, br := range b.quoteBarriers {
-		if br >= subEnd {
-			shifted := br + delta
-			if len(nextBarriers) == 0 || shifted > nextBarriers[len(nextBarriers)-1] {
-				nextBarriers = append(nextBarriers, shifted)
-			}
-		}
-	}
-	b.quoteBarriers = nextBarriers
 
-	var nextMeta []diagRetainedLineMeta
-	for _, m := range b.retainedMeta {
-		if int(m.cleanEnd) <= segStart {
-			nextMeta = append(nextMeta, m)
-		}
-	}
-	nextMeta = append(nextMeta, rebuiltMeta...)
-	for _, m := range b.retainedMeta {
-		if int(m.cleanStart) >= subEnd {
-			m.cleanStart += int32(delta)
-			m.cleanEnd += int32(delta)
-			nextMeta = append(nextMeta, m)
-		}
-	}
-	b.retainedMeta = nextMeta
-
-	for j := dropCount; j < len(b.rawLines); j++ {
+	for j := matCount; j < len(b.rawLines); j++ {
 		b.rawLines[j].cleanStart += delta
 		b.rawLines[j].cleanEnd += delta
 	}
@@ -1500,8 +3274,10 @@ func (b *boundedDiagBuffer) materializeSegmentBeforeEvictLocked(targetSegID int)
 	if b.retained.Len() > collectorMaxDiagBytes {
 		b.truncated = true
 		b.pending.Reset()
+		b.pendingLogfmtQuoted = false
 		b.overlongTracker = overlongBearerTracker{}
 		b.overlongQuoteTracker = overlongQuotedSecretTracker{}
+		b.overlongSegTrackers = nil
 		kept := b.retained.Bytes()[:collectorMaxDiagBytes]
 		truncEnd := len(kept)
 		if lastNL := bytes.LastIndexByte(kept, '\n'); lastNL >= 0 {
@@ -1520,9 +3296,9 @@ func (b *boundedDiagBuffer) materializeSegmentBeforeEvictLocked(targetSegID int)
 			b.curSegID = keepMarkers
 		}
 
-		var prunedBarriers []int
+		var prunedBarriers []diagQuoteBarrier
 		for _, br := range b.quoteBarriers {
-			if br <= truncEnd {
+			if br.pos <= truncEnd {
 				prunedBarriers = append(prunedBarriers, br)
 			}
 		}
@@ -1552,19 +3328,429 @@ func (b *boundedDiagBuffer) materializeSegmentBeforeEvictLocked(targetSegID int)
 	return true
 }
 
+func (b *boundedDiagBuffer) tryMaterializeCompletedLineLocked(
+	line, rawPending, clean string,
+	curLineMetaID int32,
+	entryInPEM, entryBearer, entryFold bool,
+	entryQuote diagOpenQuoteKind,
+	entryLogfmt bool,
+	nextQuotedSecret diagOpenQuoteKind,
+	evictHysteresis int,
+) bool {
+	if b.truncated || len(b.multilineSecrets) == 0 || !b.canLineCompleteMultilineSecretLocked(line) {
+		return false
+	}
+	segID := b.curSegID
+	segStart := 0
+	segEntryInLogfmt := false
+	if segID > 0 && segID-1 < len(b.omittedMarkers) {
+		segStart = b.omittedMarkers[segID-1].end
+		mPrev := b.omittedMarkers[segID-1]
+		segEntryInLogfmt = mPrev.exitLogfmt || mPrev.exitQuote == diagOpenQuoteEscapedLogfmt
+	}
+	segEnd := b.retained.Len()
+	if segEnd <= segStart {
+		return false
+	}
+	curStart := len(b.rawLines)
+	for curStart > 0 && b.rawLines[curStart-1].segID == segID {
+		curStart--
+	}
+	curSegRawLines := b.rawLines[curStart:]
+	if len(curSegRawLines) == 0 {
+		return false
+	}
+	outStr, rebuiltPending, pendingHandled, pendingCrossed, rebuiltBarriers, rebuiltMeta, lastMatchedSegIdx, rebuiltLineMetaIdx, pendingMeta := sanitizeSegmentWithMultilineRecoveryFull(
+		b.retained.String(),
+		segStart,
+		segEnd,
+		curSegRawLines,
+		segEntryInLogfmt,
+		true, rawPending, clean, entryInPEM, entryBearer, entryFold, entryQuote, entryLogfmt, false,
+		b.quoteBarriers,
+		b.retainedMeta,
+		b.preparedSecrets,
+		b.multilineSecrets,
+		b.redactedExporterForms,
+	)
+	if !pendingHandled || len(rebuiltLineMetaIdx) == 0 {
+		return false
+	}
+
+	var newLineClean string
+	var newLineStart, newLineEnd int
+	var newSegText string
+	var collapsedLinePrefix string
+	collapsedTail := pendingCrossed && strings.HasSuffix(outStr, "[REDACTED]\n") && strings.HasPrefix(rebuiltPending, "[REDACTED]")
+	if collapsedTail {
+		newLineClean = "[REDACTED]" + rebuiltPending[len("[REDACTED]"):]
+		prefixOut := outStr[:len(outStr)-len("[REDACTED]\n")]
+		newLineStart = segStart + len(prefixOut)
+		newSegText = prefixOut + newLineClean + "\n"
+		newLineEnd = segStart + len(newSegText)
+		if nl := strings.LastIndexByte(prefixOut, '\n'); nl >= 0 {
+			collapsedLinePrefix = prefixOut[nl+1:]
+		} else {
+			collapsedLinePrefix = prefixOut
+		}
+	} else {
+		newLineClean = rebuiltPending
+		newLineStart = segStart + len(outStr)
+		newSegText = outStr + rebuiltPending + "\n"
+		newLineEnd = segStart + len(newSegText)
+	}
+	if segStart+len(newSegText) > collectorMaxDiagBytes {
+		return false
+	}
+
+	b.retained.Truncate(segStart)
+	b.retained.WriteString(newSegText)
+
+	var nextBarriers []diagQuoteBarrier
+	for _, br := range b.quoteBarriers {
+		if br.pos <= segStart {
+			nextBarriers = append(nextBarriers, br)
+		}
+	}
+	for _, relBr := range rebuiltBarriers {
+		absBr := diagQuoteBarrier{
+			pos:               min(segStart+relBr.pos, newLineEnd),
+			enterLogfmtKnown:  relBr.enterLogfmtKnown,
+			enterLogfmtQuoted: relBr.enterLogfmtQuoted,
+		}
+		if absBr.pos > segStart {
+			nextBarriers = appendDiagQuoteBarrierSorted(nextBarriers, absBr)
+		}
+	}
+	barrierAfter := false
+	barrierKnown := false
+	barrierEnterLogfmt := false
+	effLine, effPEMOff, effPEMExited := effectiveNonPEMDiagLine(line, entryInPEM)
+	needBarrierFromLine := entryQuote != diagOpenQuoteNone && !b.inPEMKeyBlock && effPEMExited && !isFreshDiagStructuredRecordLine(effLine)
+	closedInClean := false
+	if needBarrierFromLine && nextQuotedSecret == diagOpenQuoteNone && !pendingMeta.extraClosedPendQuote {
+		if entryQuote.isEscaped() {
+			closedInClean = findClosingJSONEscapedQuote(newLineClean) >= 0 || findEscapedQuoteOuterCloseFallback(newLineClean, entryQuote == diagOpenQuoteEscapedLogfmt) >= 0
+		} else {
+			closedInClean = findClosingDoubleQuoteOnLine(newLineClean) >= 0
+		}
+	}
+	lineClosedBarrierNeeded := needBarrierFromLine && (pendingMeta.extraClosedPendQuote || (nextQuotedSecret == diagOpenQuoteNone && !closedInClean))
+	alreadyUnknownAtOutEOF := segEndsUnknownAtEOF(outStr, rebuiltBarriers)
+	outEndUnknown := !collapsedTail && (alreadyUnknownAtOutEOF || (pendingMeta.prevBarrier && !pendingMeta.prevBarrierKnown))
+	emitCollapsedMidBarrier := func() {
+		known := !alreadyUnknownAtOutEOF && !outEndUnknown && !b.inPEMKeyBlock && effPEMExited && !isFreshDiagStructuredRecordLine(effLine) && (!pendingMeta.prevBarrier || pendingMeta.prevBarrierKnown) && pendingMeta.extraStartZeroEnd > 0
+		atLogfmt := false
+		if known {
+			effEnd := max(0, pendingMeta.extraStartZeroEnd-effPEMOff)
+			prefixEnd := min(len(effLine), effEnd)
+			atLogfmt = computeLineExitLogfmtQuoted(effLine[:prefixEnd], entryLogfmt || entryQuote == diagOpenQuoteEscapedLogfmt)
+		}
+		collapsePos := newLineStart + len("[REDACTED]")
+		if collapsePos > segStart && collapsePos < newLineEnd {
+			nextBarriers = appendDiagQuoteBarrierSorted(nextBarriers, diagQuoteBarrier{
+				pos:               collapsePos,
+				enterLogfmtKnown:  known,
+				enterLogfmtQuoted: atLogfmt,
+			})
+		}
+	}
+	emittedMid := false
+	if strings.HasPrefix(newLineClean, "[REDACTED]") && len(newLineClean) > len("[REDACTED]") &&
+		(pendingMeta.prevBarrier || lineClosedBarrierNeeded) &&
+		(collapsedTail || pendingMeta.extraStartZeroEnd > 0) {
+		emitCollapsedMidBarrier()
+		emittedMid = true
+	}
+	emittedStart := false
+	emitNewLineStartBarrier := func() {
+		if newLineStart > segStart && !alreadyUnknownAtOutEOF && !collapsedTail {
+			nextBarriers = appendDiagQuoteBarrierSorted(nextBarriers, diagQuoteBarrier{
+				pos:               newLineStart,
+				enterLogfmtKnown:  pendingMeta.prevBarrierFromAfter && pendingMeta.prevBarrierKnown,
+				enterLogfmtQuoted: pendingMeta.prevBarrierLogfmt,
+			})
+			emittedStart = true
+		}
+	}
+	if !emittedMid && pendingMeta.prevBarrier {
+		if !strings.HasPrefix(newLineClean, "[REDACTED]") {
+			emitNewLineStartBarrier()
+		} else if nextQuotedSecret != diagOpenQuoteNone {
+			if pendingMeta.extraStartZeroEnd > 0 {
+				emitCollapsedMidBarrier()
+				emittedStart = true
+			} else {
+				emitNewLineStartBarrier()
+			}
+		}
+	}
+	prevSatisfied := pendingMeta.prevBarrier && !emittedStart && (collapsedTail || !isFreshDiagStructuredRecordLine(effLine))
+	needEOLBarrier := !emittedMid && nextQuotedSecret == diagOpenQuoteNone &&
+		((collapsedTail && (prevSatisfied || lineClosedBarrierNeeded)) ||
+			(!collapsedTail && (prevSatisfied || (needBarrierFromLine && !closedInClean))))
+	if needEOLBarrier && (len(nextBarriers) == 0 || newLineEnd > nextBarriers[len(nextBarriers)-1].pos) {
+		barrierKnown = !alreadyUnknownAtOutEOF && !outEndUnknown && !b.inPEMKeyBlock && effPEMExited && !isFreshDiagStructuredRecordLine(effLine) && (!pendingMeta.prevBarrier || pendingMeta.prevBarrierKnown)
+		if barrierKnown {
+			barrierEnterLogfmt = computeLineExitLogfmtQuoted(effLine, entryLogfmt || entryQuote == diagOpenQuoteEscapedLogfmt)
+		}
+		nextBarriers = appendDiagQuoteBarrierSorted(nextBarriers, diagQuoteBarrier{
+			pos:               newLineEnd,
+			enterLogfmtKnown:  barrierKnown,
+			enterLogfmtQuoted: barrierEnterLogfmt,
+		})
+		barrierAfter = true
+	}
+	b.quoteBarriers = nextBarriers
+
+	var nextMeta []diagRetainedLineMeta
+	for _, m := range b.retainedMeta {
+		if int(m.cleanEnd) <= segStart {
+			nextMeta = append(nextMeta, m)
+		}
+	}
+	origRebuiltMeta := slices.Clone(rebuiltMeta)
+	newEntryMinID := curLineMetaID
+	if collapsedTail && len(rebuiltMeta) > 0 {
+		last := &rebuiltMeta[len(rebuiltMeta)-1]
+		last.cleanEnd = int32(newLineEnd)
+		last.exitQuote = nextQuotedSecret
+		last.collapsedPrefixLen = int32(len(collapsedLinePrefix))
+		if last.minID == 0 || curLineMetaID < last.minID {
+			last.minID = curLineMetaID
+		}
+		if curLineMetaID > last.maxID {
+			last.maxID = curLineMetaID
+		}
+		newEntryMinID = last.minID
+		nextMeta = append(nextMeta, rebuiltMeta...)
+	} else {
+		prevKnown, prevQuoted := false, false
+		if newLineStart == segStart {
+			if segStart == 0 {
+				prevKnown = true
+			}
+		} else if len(rebuiltMeta) > 0 {
+			pm := rebuiltMeta[len(rebuiltMeta)-1]
+			if int(pm.cleanEnd) == newLineStart {
+				prevKnown = pm.exitLogfmtKnown
+				prevQuoted = pm.exitLogfmt
+			}
+		}
+		hasBarrierForNewLine := false
+		for _, br := range nextBarriers {
+			if br.pos >= newLineStart {
+				hasBarrierForNewLine = true
+				break
+			}
+		}
+		newExitKnown, newExitLogfmt := false, false
+		if prevKnown && !entryInPEM && !b.inPEMKeyBlock &&
+			entryQuote == diagOpenQuoteNone && nextQuotedSecret == diagOpenQuoteNone &&
+			!barrierAfter && !hasBarrierForNewLine &&
+			newLineClean == line && !strings.Contains(newLineClean, "[REDACTED") {
+			newExitKnown = true
+			newExitLogfmt = stepLogfmtQuotedSlice(newLineClean, prevQuoted, true)
+		}
+		nextMeta = append(nextMeta, rebuiltMeta...)
+		nextMeta = append(nextMeta, diagRetainedLineMeta{
+			cleanStart:      int32(newLineStart),
+			cleanEnd:        int32(newLineEnd),
+			minID:           curLineMetaID,
+			maxID:           curLineMetaID,
+			inPEM:           entryInPEM,
+			pendQuote:       entryQuote,
+			exitQuote:       nextQuotedSecret,
+			exitLogfmtKnown: newExitKnown,
+			exitLogfmt:      newExitLogfmt,
+		})
+	}
+	b.retainedMeta = nextMeta
+
+	if len(rebuiltLineMetaIdx) == 0 || len(rebuiltMeta) == 0 {
+		b.captureSafePrefixesBeforeRawDropLocked(curSegRawLines)
+		for j := range curSegRawLines {
+			b.rawBytes -= len(curSegRawLines[j].rawWithNL)
+			curSegRawLines[j] = diagRawLineEntry{}
+		}
+		b.rawLines = b.rawLines[:curStart]
+	} else {
+		prefixCount := max(0, len(rebuiltLineMetaIdx)-len(curSegRawLines))
+		lastLineForMeta := make([]int, len(rebuiltMeta))
+		for i := range lastLineForMeta {
+			lastLineForMeta[i] = -1
+		}
+		for allIdx, mIdx := range rebuiltLineMetaIdx {
+			if mIdx >= 0 && mIdx < len(lastLineForMeta) {
+				lastLineForMeta[mIdx] = allIdx
+			}
+		}
+		for j := range curSegRawLines {
+			allIdx := prefixCount + j
+			if j < len(pendingMeta.segLineAllIdx) {
+				allIdx = pendingMeta.segLineAllIdx[j]
+			}
+			mIdx := -1
+			if allIdx < len(rebuiltLineMetaIdx) {
+				mIdx = rebuiltLineMetaIdx[allIdx]
+			}
+			if j <= lastMatchedSegIdx || collapsedTail {
+				b.captureSafePrefixesBeforeRawDropLocked(curSegRawLines[j : j+1])
+				curSegRawLines[j].overlapPreserved = true
+				curSegRawLines[j].trimmedTail = false
+			}
+			if mIdx < 0 || mIdx >= len(rebuiltMeta) {
+				if curSegRawLines[j].overlapPreserved {
+					curSegRawLines[j].quoteBarriersRel = nil
+					curSegRawLines[j].quoteBarrierAfter = false
+					curSegRawLines[j].quoteBarrierKnown = false
+					curSegRawLines[j].quoteBarrierLogfmt = false
+				}
+				curSegRawLines[j].suppress = true
+				curSegRawLines[j].collapsedIntoNext = false
+				curSegRawLines[j].collapsedPrefixLen = 0
+				curSegRawLines[j].collapsedPrefixContrib = false
+				curSegRawLines[j].collapsedAppliedSpans = nil
+				curSegRawLines[j].collapsedAppliedCross = false
+				anchor := suppressedAnchorOffsetInRebuilt(segStart, segStart+len(outStr), allIdx, rebuiltLineMetaIdx, origRebuiltMeta)
+				curSegRawLines[j].cleanLine = ""
+				curSegRawLines[j].cleanStart = anchor
+				curSegRawLines[j].cleanEnd = anchor
+				continue
+			}
+			rm := rebuiltMeta[mIdx]
+			curSegRawLines[j].suppress = false
+			curSegRawLines[j].metaMinID = rm.minID
+			curSegRawLines[j].metaMaxID = rm.maxID
+			isCollapsed := (collapsedTail && mIdx == len(rebuiltMeta)-1) || lastLineForMeta[mIdx] != allIdx
+			if isCollapsed {
+				if curSegRawLines[j].overlapPreserved {
+					curSegRawLines[j].quoteBarriersRel = nil
+					curSegRawLines[j].quoteBarrierAfter = false
+					curSegRawLines[j].quoteBarrierKnown = false
+					curSegRawLines[j].quoteBarrierLogfmt = false
+				}
+				if !curSegRawLines[j].collapsedIntoNext {
+					if allIdx < len(pendingMeta.collapsedAppliedSpans) {
+						curSegRawLines[j].collapsedAppliedSpans = pendingMeta.collapsedAppliedSpans[allIdx]
+					}
+					curSegRawLines[j].collapsedAppliedCross = allIdx < len(pendingMeta.collapsedAppliedCross) && pendingMeta.collapsedAppliedCross[allIdx]
+				}
+				curSegRawLines[j].collapsedIntoNext = true
+				curSegRawLines[j].collapsedPrefixLen = 0
+				curSegRawLines[j].collapsedPrefixContrib = curSegRawLines[j].collapsedPrefixContrib || (allIdx < len(pendingMeta.collapsedContribs) && pendingMeta.collapsedContribs[allIdx])
+				curSegRawLines[j].cleanLine = ""
+				curSegRawLines[j].cleanStart = int(rm.cleanStart)
+				curSegRawLines[j].cleanEnd = int(rm.cleanStart)
+			} else {
+				relStart := int(rm.cleanStart) - segStart
+				relEnd := int(rm.cleanEnd) - segStart
+				var lineStr string
+				if relStart >= 0 && relEnd <= len(outStr) && relStart < relEnd {
+					lineStr = strings.TrimSuffix(outStr[relStart:relEnd], "\n")
+				}
+				curSegRawLines[j].collapsedIntoNext = false
+				curSegRawLines[j].collapsedPrefixLen = int(rm.collapsedPrefixLen)
+				curSegRawLines[j].collapsedPrefixContrib = false
+				curSegRawLines[j].collapsedAppliedSpans = nil
+				curSegRawLines[j].collapsedAppliedCross = false
+				curSegRawLines[j].cleanLine = lineStr
+				curSegRawLines[j].cleanStart = int(rm.cleanStart)
+				curSegRawLines[j].cleanEnd = int(rm.cleanEnd)
+				if curSegRawLines[j].overlapPreserved {
+					populateEntryBarriersFromRebuilt(&curSegRawLines[j], segStart, rm, len(lineStr), rebuiltBarriers)
+				}
+			}
+		}
+	}
+
+	entryCleanLine := newLineClean
+	entryCleanStart := newLineStart
+	if collapsedLinePrefix != "" {
+		entryCleanLine = collapsedLinePrefix + newLineClean
+		entryCleanStart -= len(collapsedLinePrefix)
+	}
+	var entryQuoteBarriersRel []diagQuoteBarrier
+	for _, br := range nextBarriers {
+		if br.pos >= entryCleanStart && br.pos < newLineEnd {
+			entryQuoteBarriersRel = appendDiagQuoteBarrierRelSorted(entryQuoteBarriersRel, diagQuoteBarrier{
+				pos:               br.pos - entryCleanStart,
+				enterLogfmtKnown:  br.enterLogfmtKnown,
+				enterLogfmtQuoted: br.enterLogfmtQuoted,
+			})
+		}
+	}
+	entryRawWithNL := rawPending + "\n"
+	b.rawLines = append(b.rawLines, diagRawLineEntry{
+		rawLine:            line,
+		rawWithNL:          entryRawWithNL,
+		cleanLine:          entryCleanLine,
+		cleanStart:         entryCleanStart,
+		cleanEnd:           newLineEnd,
+		metaID:             curLineMetaID,
+		metaMinID:          newEntryMinID,
+		metaMaxID:          curLineMetaID,
+		inPEM:              entryInPEM,
+		pendBearer:         entryBearer,
+		pendFold:           entryFold,
+		pendQuote:          entryQuote,
+		pendLogfmt:         entryLogfmt,
+		exitQuote:          nextQuotedSecret,
+		suppress:           false,
+		overlapPreserved:   true,
+		collapsedPrefixLen: len(collapsedLinePrefix),
+		quoteBarrierAfter:  barrierAfter,
+		quoteBarrierKnown:  barrierKnown,
+		quoteBarrierLogfmt: barrierEnterLogfmt,
+		quoteBarriersRel:   entryQuoteBarriersRel,
+		segID:              segID,
+	})
+	b.rawBytes += len(entryRawWithNL)
+	b.evictMatchDirty = b.multilineHasRedactedMarker || curStart > 0
+	b.evictSafeBytes = 0
+	if b.rawBytes > collectorMaxDiagBytes+evictHysteresis {
+		b.evictOverflowRawLinesLocked()
+	}
+	return true
+}
+
 func (b *boundedDiagBuffer) evictOverflowRawLinesLocked() {
 	const evictMultilineScanStride = 4096
 	for b.rawBytes > collectorMaxDiagBytes && len(b.rawLines) > 0 {
 		ent0 := b.rawLines[0]
-		if len(b.multilineSecrets) > 0 && (b.evictSafeBytes < len(ent0.rawWithNL) || b.multilineHasRedactedMarker) {
-			matched, safeBytes := b.evictWindowScanMultilineLocked(ent0.segID, evictMultilineScanStride)
+		if len(b.multilineSecrets) > 0 && (b.evictMatchDirty || b.multilineHasRedactedMarker) && (b.evictSafeBytes < len(ent0.rawWithNL) || b.multilineHasRedactedMarker) {
+			matched, safeBytes, scannedAll := b.evictWindowScanMultilineLocked(ent0.segID, evictMultilineScanStride)
 			if matched && b.materializeSegmentBeforeEvictLocked(ent0.segID) {
 				b.evictSafeBytes = 0
+				b.evictMatchDirty = len(b.rawLines) > 0
 				continue
 			}
 			b.evictSafeBytes = safeBytes
+			if !matched && safeBytes == 0 && scannedAll {
+				b.evictMatchDirty = false
+			}
 		}
-		popLen := len(b.rawLines[0].rawWithNL)
+		b.captureSafePrefixesBeforeRawDropLocked(b.rawLines[:1])
+		ent0Len := len(b.rawLines[0].rawWithNL)
+		need := b.rawBytes - collectorMaxDiagBytes
+		// Normalize-lower-bound check: rawLine is split at '\n' (no interior "\r\n"), so each
+		// trailing line loses at most 1 '\r' byte upon CRLF normalization. When dirty/redacted-marker
+		// tracking is clear and remaining buffer bytes already exceed maxMultilineSecretLen, pop whole.
+		normAfterLowerBound := (b.rawBytes - ent0Len) - max(0, len(b.rawLines)-1)
+		needSafeTailTrim := b.evictMatchDirty || b.multilineHasRedactedMarker || normAfterLowerBound < b.maxMultilineSecretLen
+		if len(b.multilineSecrets) > 0 && needSafeTailTrim && b.evictSafeBytes < ent0Len && need > 0 && need <= len(b.rawLines[0].rawLine) {
+			trim := need
+			if b.evictSafeBytes > 0 && b.evictSafeBytes < ent0Len {
+				trim = max(need, min(b.evictSafeBytes, len(b.rawLines[0].rawLine)))
+			}
+			b.rawLines[0].rawLine = b.rawLines[0].rawLine[trim:]
+			b.rawLines[0].rawWithNL = b.rawLines[0].rawWithNL[trim:]
+			b.rawLines[0].trimmedTail = true
+			b.rawBytes -= trim
+			b.evictSafeBytes = max(0, b.evictSafeBytes-trim)
+			continue
+		}
+		popLen := ent0Len
 		b.rawBytes -= popLen
 		b.evictSafeBytes = max(0, b.evictSafeBytes-popLen)
 		b.rawLines[0] = diagRawLineEntry{}
@@ -1573,6 +3759,7 @@ func (b *boundedDiagBuffer) evictOverflowRawLinesLocked() {
 	if len(b.rawLines) == 0 {
 		b.rawLines = nil
 		b.evictSafeBytes = 0
+		b.evictMatchDirty = false
 	}
 }
 
@@ -1580,6 +3767,7 @@ func sanitizeSegmentWithMultilineRecovery(
 	retainedRaw string,
 	segStart, segEnd int,
 	segLines []diagRawLineEntry,
+	segEntryInLogfmt bool,
 	hasPending bool,
 	pendingRaw string,
 	pendingClean string,
@@ -1587,16 +3775,18 @@ func sanitizeSegmentWithMultilineRecovery(
 	pendingBearer bool,
 	pendingBearerFold bool,
 	pendingQuotedSecret diagOpenQuoteKind,
+	pendingLogfmt bool,
 	pendingSuppress bool,
-	quoteBarriers []int,
+	quoteBarriers []diagQuoteBarrier,
 	retainedMeta []diagRetainedLineMeta,
 	preparedSecrets, multilineSecrets, redactedExporterForms []string,
 ) (cleanSeg string, rebuiltPending string, pendingHandled bool, pendingCrossesFromRetained bool) {
-	outStr, pendingOut, handled, crossed, _, _, _ := sanitizeSegmentWithMultilineRecoveryDetailed(
+	outStr, pendingOut, handled, crossed, _, _, _, _ := sanitizeSegmentWithMultilineRecoveryDetailed(
 		retainedRaw,
 		segStart, segEnd,
 		segLines,
-		hasPending, pendingRaw, pendingClean, pendingInPEM, pendingBearer, pendingBearerFold, pendingQuotedSecret, pendingSuppress,
+		segEntryInLogfmt,
+		hasPending, pendingRaw, pendingClean, pendingInPEM, pendingBearer, pendingBearerFold, pendingQuotedSecret, pendingLogfmt, pendingSuppress,
 		quoteBarriers, retainedMeta, preparedSecrets, multilineSecrets, redactedExporterForms,
 	)
 	return outStr, pendingOut, handled, crossed
@@ -1622,10 +3812,591 @@ func buildPlainRetainedLineMeta(segStart int, text string) []diagRetainedLineMet
 	return out
 }
 
+func computeLineExitLogfmtQuoted(rawLine string, entryInLogfmt bool) bool {
+	return stepLogfmtQuotedSlice(rawLine, entryInLogfmt, true)
+}
+
+func stepLogfmtQuotedSlice(slice string, entryInLogfmt, atLineStart bool) bool {
+	if atLineStart && entryInLogfmt && isFreshDiagStructuredRecordLine(slice) {
+		entryInLogfmt = false
+	}
+	sc := logfmtPrefixScanner{
+		pos:      0,
+		inQuoted: entryInLogfmt,
+	}
+	return sc.advanceTo(slice, len(slice))
+}
+
+func stepLogfmtQuotedSliceWithValidity(slice string, entryInLogfmt, atLineStart bool) (known, quoted bool) {
+	if atLineStart && entryInLogfmt && isFreshDiagStructuredRecordLine(slice) {
+		entryInLogfmt = false
+	}
+	sc := logfmtPrefixScanner{
+		pos:      0,
+		inQuoted: entryInLogfmt,
+	}
+	quoted = sc.advanceTo(slice, len(slice))
+	return !sc.invalid, quoted
+}
+
+func cPrefSpansAlterLogfmtQuoteState(cPref string, spans []diagSpan) bool {
+	for _, sp := range spans {
+		if sp.start < 0 || sp.end > len(cPref) || sp.start > sp.end {
+			return true
+		}
+		if sp.start > 0 && cPref[sp.start-1] == '\\' {
+			return true
+		}
+		if strings.ContainsAny(cPref[sp.start:sp.end], "\"\\{}=\t\r\n ") {
+			return true
+		}
+	}
+	return false
+}
+
+func stepLogfmtWithTypedBarriers(text string, barriers []diagQuoteBarrier, entryKnown, entryQuoted bool) (known, quoted bool) {
+	curPos := 0
+	curKnown := entryKnown
+	curQuoted := entryKnown && entryQuoted
+	for _, br := range barriers {
+		if br.pos < curPos || br.pos > len(text) {
+			continue
+		}
+		if !br.enterLogfmtKnown {
+			curKnown = false
+			curQuoted = false
+			curPos = br.pos
+			continue
+		}
+		curPos = br.pos
+		curKnown = true
+		curQuoted = br.enterLogfmtQuoted
+	}
+	if !curKnown {
+		return false, false
+	}
+	return true, stepLogfmtQuotedSlice(text[curPos:], curQuoted, curPos == 0)
+}
+
+type diagPendingCollapseMeta struct {
+	extraStartZeroEnd     int
+	extraClosedPendQuote  bool
+	prevBarrier           bool
+	prevBarrierKnown      bool
+	prevBarrierLogfmt     bool
+	prevBarrierFromAfter  bool
+	collapsedContribs     []bool
+	collapsedAppliedSpans [][]diagSpan
+	collapsedAppliedCross []bool
+	segLineAllIdx         []int
+}
+
+func shiftDiagSpansByOffset(spans []diagSpan, offset int) []diagSpan {
+	if offset <= 0 || len(spans) == 0 {
+		return spans
+	}
+	var out []diagSpan
+	for _, sp := range spans {
+		if sp.end > offset {
+			out = append(out, diagSpan{
+				start: max(0, sp.start-offset),
+				end:   sp.end - offset,
+				kind:  sp.kind,
+				repl:  sp.repl,
+			})
+		}
+	}
+	return out
+}
+
+func effectiveNonPEMDiagLine(line string, entryInPEM bool) (effLine string, offset int, pemExited bool) {
+	if !entryInPEM {
+		return line, 0, true
+	}
+	endLoc := reDiagPEMEnd.FindStringIndex(line)
+	if endLoc == nil {
+		return "", 0, false
+	}
+	return line[endLoc[1]:], endLoc[1], true
+}
+
+func computeEffEntryLogfmtWithFreshRecordCheck(line string, entryInPEM bool, pendQuote diagOpenQuoteKind, pendLogfmt, allowFreshRecord bool) (effEntryLogfmt, isFreshRecord bool) {
+	rem := line
+	if entryInPEM {
+		effLine, _, pemExited := effectiveNonPEMDiagLine(line, true)
+		if !pemExited || effLine == "" {
+			return pendLogfmt || pendQuote == diagOpenQuoteEscapedLogfmt, false
+		}
+		rem = effLine
+	}
+	if allowFreshRecord {
+		isFreshRecord = isFreshDiagStructuredRecordLine(rem)
+	}
+	effEntryLogfmt = !isFreshRecord && (pendLogfmt || pendQuote == diagOpenQuoteEscapedLogfmt)
+	return effEntryLogfmt, isFreshRecord
+}
+
+func computeEffEntryLogfmt(line string, entryInPEM bool, pendQuote diagOpenQuoteKind, pendLogfmt bool) (effEntryLogfmt, isFreshRecord bool) {
+	return computeEffEntryLogfmtWithFreshRecordCheck(line, entryInPEM, pendQuote, pendLogfmt, true)
+}
+
+func leadingRedactedMarkerLen(s string) int {
+	if strings.HasPrefix(s, "[REDACTED]") {
+		return len("[REDACTED]")
+	}
+	if strings.HasPrefix(s, "[REDACTED_PRIVATE_KEY]") {
+		return len("[REDACTED_PRIVATE_KEY]")
+	}
+	return 0
+}
+
+func pendingQuoteClosedInLineKind(rawLine string, pendQuote diagOpenQuoteKind) (closedStart, closedEnd int, viaJSONEscaped, ok bool) {
+	if pendQuote == diagOpenQuoteNone {
+		return -1, -1, false, false
+	}
+	if pendQuote.isEscaped() {
+		escRel := findClosingJSONEscapedQuote(rawLine)
+		bareRel := findEscapedQuoteOuterCloseFallback(rawLine, pendQuote == diagOpenQuoteEscapedLogfmt)
+		if escRel >= 0 && (bareRel < 0 || escRel <= bareRel) {
+			return escRel, escRel + 2, true, true
+		}
+		if bareRel >= 0 {
+			return bareRel, bareRel + 1, false, true
+		}
+		return -1, -1, false, false
+	}
+	if endRel := findClosingDoubleQuoteOnLine(rawLine); endRel >= 0 {
+		return endRel, endRel + 1, false, true
+	}
+	return -1, -1, false, false
+}
+
+func pendingQuoteClosedInLine(rawLine string, pendQuote diagOpenQuoteKind) (closedStart, closedEnd int, ok bool) {
+	cs, ce, _, ok := pendingQuoteClosedInLineKind(rawLine, pendQuote)
+	return cs, ce, ok
+}
+
+func stepLogfmtFromPendingQuoteCloseTail(sliceAfterClose string, pendQuote diagOpenQuoteKind, inPendingLogfmt, closedViaEsc bool) bool {
+	if !inPendingLogfmt {
+		return false
+	}
+	if pendQuote == diagOpenQuoteEscapedLogfmt && closedViaEsc {
+		return stepLogfmtQuotedSlice(sliceAfterClose, true, false)
+	}
+	sc := logfmtPrefixScanner{
+		pos:         0,
+		inQuoted:    false,
+		expectSpace: true,
+	}
+	return sc.advanceTo(sliceAfterClose, len(sliceAfterClose))
+}
+
+func stepLogfmtAfterLeadRaw(effRaw string, pendQuote diagOpenQuoteKind, entryLogfmt, allowFreshRecord bool, leadRaw, tailGap string) (exitQuoted, ok bool) {
+	combined := leadRaw + tailGap
+	inPendingLogfmt := entryLogfmt || pendQuote == diagOpenQuoteEscapedLogfmt
+	effEntryLogfmt, isFreshRec := computeEffEntryLogfmtWithFreshRecordCheck(effRaw, false, pendQuote, entryLogfmt, allowFreshRecord)
+	if pendQuote != diagOpenQuoteNone && !isFreshRec {
+		if !inPendingLogfmt {
+			return false, true
+		}
+		closeStart, closeEnd, closedViaEsc, closed := pendingQuoteClosedInLineKind(effRaw, pendQuote)
+		if !closed || len(combined) <= closeStart {
+			return true, true
+		}
+		if len(combined) < closeEnd {
+			return false, false
+		}
+		return stepLogfmtFromPendingQuoteCloseTail(
+			combined[closeEnd:],
+			pendQuote,
+			true,
+			closedViaEsc,
+		), true
+	}
+	return stepLogfmtQuotedSlice(combined, effEntryLogfmt, allowFreshRecord), true
+}
+
+func spansCoverRange(spans []diagSpan, start, end int) bool {
+	for _, sp := range spans {
+		if sp.start <= start && sp.end >= end {
+			return true
+		}
+	}
+	return false
+}
+
+func isFreshStructuredRecordAtPos(s string, pos int) bool {
+	return pos >= 0 && pos < len(s) && (pos == 0 || s[pos-1] == '\n') && nextLineStartsStructuredRecord(s, pos)
+}
+
+func advanceUnknownAcrossStructuredLines(s string, known bool, lineCursor, fromPos, toPos int) (bool, int) {
+	if known || toPos <= fromPos {
+		return known, lineCursor
+	}
+	ls := lineCursor
+	limit := min(toPos, len(s))
+	if ls < fromPos || (ls == fromPos && fromPos > 0 && fromPos <= len(s) && s[fromPos-1] != '\n') {
+		switch {
+		case fromPos <= 0:
+			ls = 0
+		case fromPos <= len(s) && s[fromPos-1] == '\n':
+			ls = fromPos
+		default:
+			if fromPos >= limit {
+				return false, limit
+			}
+			nl := strings.IndexByte(s[fromPos:limit], '\n')
+			if nl < 0 {
+				return false, limit
+			}
+			ls = fromPos + nl + 1
+		}
+	}
+	for ls < limit {
+		if nextLineStartsStructuredRecord(s, ls) {
+			return true, ls
+		}
+		nl := strings.IndexByte(s[ls:limit], '\n')
+		if nl < 0 {
+			return false, limit
+		}
+		ls = ls + nl + 1
+	}
+	return false, ls
+}
+
+func reSanitizePendingAfterUnknownEOF(pendingRaw string, preparedSecrets, redactedExporterForms []string) (string, bool) {
+	if pendingRaw == "" || nextLineStartsStructuredRecord(pendingRaw, 0) {
+		return "", false
+	}
+	pendSpans := mergeDiagRedactionSpans(collectSegmentSpansWithTypedQuoteBarriers(pendingRaw, []diagQuoteBarrier{{pos: 0, enterLogfmtKnown: false}}, false, preparedSecrets, redactedExporterForms))
+	return applyDiagRedactionSpans(pendingRaw, pendSpans), true
+}
+
+func collectSingleLineQuoteMutationPositions(seg string, barriers []diagQuoteBarrier, singlePrepared, redactedExporterForms []string) []int {
+	if len(seg) == 0 || (len(singlePrepared) == 0 && len(redactedExporterForms) == 0) {
+		return nil
+	}
+	singleSpans := mergeDiagRedactionSpans(append(
+		collectLiteralSecretSpans(seg, singlePrepared),
+		collectExporterIDSpans(seg, redactedExporterForms)...,
+	))
+	if len(singleSpans) == 0 {
+		return nil
+	}
+	var candidates []int
+	spIdx := 0
+	brIdx := 0
+	for lStart := 0; lStart < len(seg); {
+		nl := strings.IndexByte(seg[lStart:], '\n')
+		lEnd := len(seg)
+		lEndWithNL := len(seg)
+		if nl >= 0 {
+			lEnd = lStart + nl
+			lEndWithNL = lEnd + 1
+		}
+		for spIdx < len(singleSpans) && singleSpans[spIdx].end <= lStart {
+			spIdx++
+		}
+		for brIdx < len(barriers) && barriers[brIdx].pos < lStart {
+			brIdx++
+		}
+		var lineBarriers []diagQuoteBarrier
+		for b := brIdx; b < len(barriers) && barriers[b].pos < lEnd; b++ {
+			lineBarriers = append(lineBarriers, barriers[b])
+		}
+		var lineSpans []diagSpan
+		for j := spIdx; j < len(singleSpans) && singleSpans[j].start < lEnd; j++ {
+			sOff := max(0, singleSpans[j].start-lStart)
+			eOff := min(lEnd-lStart, singleSpans[j].end-lStart)
+			if eOff > sOff {
+				lineSpans = append(lineSpans, diagSpan{
+					start: sOff,
+					end:   eOff,
+					kind:  singleSpans[j].kind,
+					repl:  singleSpans[j].repl,
+				})
+			}
+		}
+		if len(lineSpans) > 0 {
+			line := seg[lStart:lEnd]
+			checkSlice := func(subStart int, entryInLogfmt, atLineStart bool) bool {
+				var subSpans []diagSpan
+				for _, sp := range lineSpans {
+					if sp.end <= subStart {
+						continue
+					}
+					subSpans = append(subSpans, diagSpan{
+						start: max(0, sp.start-subStart),
+						end:   sp.end - subStart,
+						kind:  sp.kind,
+						repl:  sp.repl,
+					})
+				}
+				if len(subSpans) == 0 {
+					return false
+				}
+				subRaw := line[subStart:]
+				if cPrefSpansAlterLogfmtQuoteState(subRaw, subSpans) {
+					return true
+				}
+				subClean := strings.TrimSuffix(applyDiagRedactionSpans(subRaw+"\n", subSpans), "\n")
+				rawKnown, rawQuoted := stepLogfmtQuotedSliceWithValidity(subRaw, entryInLogfmt, atLineStart)
+				cleanKnown, cleanQuoted := stepLogfmtQuotedSliceWithValidity(subClean, entryInLogfmt, atLineStart)
+				return rawKnown != cleanKnown || rawQuoted != cleanQuoted
+			}
+			needsUnknown := checkSlice(0, false, true)
+			if !needsUnknown {
+				for _, br := range lineBarriers {
+					if !br.enterLogfmtKnown {
+						continue
+					}
+					subStart := br.pos - lStart
+					if subStart == 0 && !br.enterLogfmtQuoted {
+						continue
+					}
+					if checkSlice(subStart, br.enterLogfmtQuoted, subStart == 0) {
+						needsUnknown = true
+						break
+					}
+				}
+			}
+			if needsUnknown {
+				candidates = append(candidates, lEndWithNL)
+			}
+		}
+		lStart = lEndWithNL
+	}
+	return candidates
+}
+
+func mergeDiagQuoteBarriersWithUnknownPositions(seg string, orig []diagQuoteBarrier, downgraded []bool, positions []int, onlyTransitions bool) []diagQuoteBarrier {
+	merged := make([]diagQuoteBarrier, 0, len(orig)+len(positions))
+	curKnown := true
+	prevPos := 0
+	lineCursor := 0
+
+	i, k := 0, 0
+	for i < len(orig) || k < len(positions) {
+		var pos int
+		switch {
+		case i >= len(orig):
+			pos = positions[k]
+		case k >= len(positions):
+			pos = orig[i].pos
+		case orig[i].pos <= positions[k]:
+			pos = orig[i].pos
+		default:
+			pos = positions[k]
+		}
+		hasOrig := false
+		allDowngraded := true
+		var origBr diagQuoteBarrier
+		for i < len(orig) && orig[i].pos == pos {
+			hasOrig = true
+			if !downgraded[i] {
+				allDowngraded = false
+				origBr = orig[i]
+			}
+			i++
+		}
+		hasPos := false
+		for k < len(positions) && positions[k] == pos {
+			hasPos = true
+			k++
+		}
+		if onlyTransitions && pos >= len(seg) {
+			continue
+		}
+		if hasPos {
+			curKnown, lineCursor = advanceUnknownAcrossStructuredLines(seg, curKnown, lineCursor, prevPos, pos)
+			startsFresh := isFreshStructuredRecordAtPos(seg, pos)
+			if startsFresh {
+				if hasOrig {
+					merged = append(merged, diagQuoteBarrier{
+						pos:               pos,
+						enterLogfmtKnown:  true,
+						enterLogfmtQuoted: false,
+					})
+				}
+				curKnown = true
+			} else {
+				if !onlyTransitions || curKnown || pos == 0 {
+					merged = append(merged, diagQuoteBarrier{
+						pos:               pos,
+						enterLogfmtKnown:  false,
+						enterLogfmtQuoted: false,
+					})
+				}
+				curKnown = false
+			}
+			prevPos = pos
+			continue
+		}
+		if hasOrig && !allDowngraded {
+			curKnown, lineCursor = advanceUnknownAcrossStructuredLines(seg, curKnown, lineCursor, prevPos, pos)
+			if !curKnown {
+				switch {
+				case isFreshStructuredRecordAtPos(seg, pos):
+					merged = append(merged, diagQuoteBarrier{
+						pos:               pos,
+						enterLogfmtKnown:  true,
+						enterLogfmtQuoted: false,
+					})
+					curKnown = true
+				case origBr.enterLogfmtKnown || origBr.untypedInherit:
+					prevPos = pos
+					continue
+				default:
+					if !onlyTransitions || pos == 0 {
+						merged = append(merged, origBr)
+					}
+					curKnown = false
+				}
+				prevPos = pos
+				continue
+			}
+			merged = append(merged, origBr)
+			if origBr.enterLogfmtKnown || origBr.untypedInherit {
+				curKnown = true
+			} else {
+				curKnown = false
+			}
+			prevPos = pos
+		}
+	}
+	return merged
+}
+
+func sortAndDedupePositiveInts(vals []int) []int {
+	if len(vals) <= 1 {
+		return vals
+	}
+	slices.Sort(vals)
+	out := vals[:1]
+	for _, v := range vals[1:] {
+		if v != out[len(out)-1] {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func segEndsUnknownAtEOF(outStr string, barriers []diagQuoteBarrier) bool {
+	if len(barriers) == 0 {
+		return false
+	}
+	last := barriers[len(barriers)-1]
+	if last.enterLogfmtKnown || last.untypedInherit || last.pos > len(outStr) {
+		return false
+	}
+	ls := last.pos
+	if ls > 0 && outStr[ls-1] != '\n' {
+		nl := strings.IndexByte(outStr[ls:], '\n')
+		if nl < 0 {
+			return true
+		}
+		ls = ls + nl + 1
+	}
+	for ls < len(outStr) {
+		if nextLineStartsStructuredRecord(outStr, ls) {
+			return false
+		}
+		nl := strings.IndexByte(outStr[ls:], '\n')
+		if nl < 0 {
+			break
+		}
+		ls = ls + nl + 1
+	}
+	return true
+}
+
+func injectSingleLineQuoteSecretUnknownBarriers(seg string, barriers []diagQuoteBarrier, entryInLogfmtQuoted bool, preparedSecrets, singlePrepared, redactedExporterForms []string) []diagQuoteBarrier {
+	rawCandidates := collectSingleLineQuoteMutationPositions(seg, barriers, singlePrepared, redactedExporterForms)
+	if len(rawCandidates) == 0 {
+		return barriers
+	}
+	curPositions := slices.Clone(rawCandidates)
+	downgradedOrig := make([]bool, len(barriers))
+	j := 0
+	for _, cand := range rawCandidates {
+		for j < len(barriers) && barriers[j].pos < cand {
+			j++
+		}
+		for j < len(barriers) && barriers[j].pos == cand {
+			downgradedOrig[j] = true
+			j++
+		}
+	}
+
+	resolveAgainstSpans := func(baseSpans []diagSpan) (bool, []int) {
+		changed := false
+		spIdx := 0
+		nextPositions := make([]int, 0, len(curPositions))
+		for _, p := range curPositions {
+			for spIdx < len(baseSpans) && baseSpans[spIdx].end <= p {
+				spIdx++
+			}
+			newP := p
+			probe := spIdx
+			for probe < len(baseSpans) && baseSpans[probe].start < newP && newP < baseSpans[probe].end {
+				newP = baseSpans[probe].end
+				changed = true
+				for probe < len(baseSpans) && baseSpans[probe].end <= newP {
+					probe++
+				}
+			}
+			if newP != p && newP > 0 && newP < len(seg) {
+				closingLineEnd := len(seg)
+				if seg[newP-1] == '\n' {
+					closingLineEnd = newP
+				} else if nl := strings.IndexByte(seg[newP:], '\n'); nl >= 0 {
+					closingLineEnd = newP + nl + 1
+				}
+				if closingLineEnd > newP {
+					origIdx, _ := slices.BinarySearchFunc(barriers, newP+1, func(item diagQuoteBarrier, target int) int {
+						return cmp.Compare(item.pos, target)
+					})
+					for origIdx < len(barriers) && barriers[origIdx].pos <= closingLineEnd {
+						if !downgradedOrig[origIdx] && (barriers[origIdx].enterLogfmtKnown || barriers[origIdx].untypedInherit) {
+							downgradedOrig[origIdx] = true
+							nextPositions = append(nextPositions, barriers[origIdx].pos)
+							changed = true
+						}
+						origIdx++
+					}
+				}
+			}
+			nextPositions = append(nextPositions, newP)
+		}
+		return changed, sortAndDedupePositiveInts(nextPositions)
+	}
+
+	// Pass 0 evaluates unsplit spans from existing barriers so candidates crossing an existing multiline span defer before activation.
+	initialBarriers := mergeDiagQuoteBarriersWithUnknownPositions(seg, barriers, downgradedOrig, nil, true)
+	initialSpans := mergeDiagRedactionSpans(collectSegmentSpansWithTypedQuoteBarriers(seg, initialBarriers, entryInLogfmtQuoted, preparedSecrets, redactedExporterForms))
+	_, curPositions = resolveAgainstSpans(initialSpans)
+
+	// Recompute spans with transition barriers until fixed point so earlier unknown barriers that widen downstream spans defer later candidates.
+	maxPasses := len(curPositions) + len(barriers) + 2
+	for pass := 0; pass < maxPasses; pass++ {
+		scanBarriers := mergeDiagQuoteBarriersWithUnknownPositions(seg, barriers, downgradedOrig, curPositions, true)
+		baseSpans := mergeDiagRedactionSpans(collectSegmentSpansWithTypedQuoteBarriers(seg, scanBarriers, entryInLogfmtQuoted, preparedSecrets, redactedExporterForms))
+		changed, nextPositions := resolveAgainstSpans(baseSpans)
+		curPositions = nextPositions
+		if !changed {
+			break
+		}
+	}
+
+	return mergeDiagQuoteBarriersWithUnknownPositions(seg, barriers, downgradedOrig, curPositions, false)
+}
+
 func sanitizeSegmentWithMultilineRecoveryDetailed(
 	retainedRaw string,
 	segStart, segEnd int,
 	segLines []diagRawLineEntry,
+	segEntryInLogfmt bool,
 	hasPending bool,
 	pendingRaw string,
 	pendingClean string,
@@ -1633,95 +4404,264 @@ func sanitizeSegmentWithMultilineRecoveryDetailed(
 	pendingBearer bool,
 	pendingBearerFold bool,
 	pendingQuotedSecret diagOpenQuoteKind,
+	pendingLogfmt bool,
 	pendingSuppress bool,
-	quoteBarriers []int,
+	quoteBarriers []diagQuoteBarrier,
 	retainedMeta []diagRetainedLineMeta,
 	preparedSecrets, multilineSecrets, redactedExporterForms []string,
-) (cleanSeg string, rebuiltPending string, pendingHandled bool, pendingCrossesFromRetained bool, outBarriers []int, outMeta []diagRetainedLineMeta, lastMatchedSegLineIdx int) {
-	fallback := func() (string, string, bool, bool, []int, []diagRetainedLineMeta, int) {
+) (cleanSeg string, rebuiltPending string, pendingHandled bool, pendingCrossesFromRetained bool, outBarriers []diagQuoteBarrier, outMeta []diagRetainedLineMeta, lastMatchedSegLineIdx int, lineMetaIdx []int) {
+	cleanSeg, rebuiltPending, pendingHandled, pendingCrossesFromRetained, outBarriers, outMeta, lastMatchedSegLineIdx, lineMetaIdx, _ = sanitizeSegmentWithMultilineRecoveryFull(
+		retainedRaw, segStart, segEnd, segLines, segEntryInLogfmt,
+		hasPending, pendingRaw, pendingClean, pendingInPEM, pendingBearer, pendingBearerFold, pendingQuotedSecret, pendingLogfmt, pendingSuppress,
+		quoteBarriers, retainedMeta, preparedSecrets, multilineSecrets, redactedExporterForms,
+	)
+	return
+}
+
+func sanitizeSegmentWithMultilineRecoveryFull(
+	retainedRaw string,
+	segStart, segEnd int,
+	segLines []diagRawLineEntry,
+	segEntryInLogfmt bool,
+	hasPending bool,
+	pendingRaw string,
+	pendingClean string,
+	pendingInPEM bool,
+	pendingBearer bool,
+	pendingBearerFold bool,
+	pendingQuotedSecret diagOpenQuoteKind,
+	pendingLogfmt bool,
+	pendingSuppress bool,
+	quoteBarriers []diagQuoteBarrier,
+	retainedMeta []diagRetainedLineMeta,
+	preparedSecrets, multilineSecrets, redactedExporterForms []string,
+) (cleanSeg string, rebuiltPending string, pendingHandled bool, pendingCrossesFromRetained bool, outBarriers []diagQuoteBarrier, outMeta []diagRetainedLineMeta, lastMatchedSegLineIdx int, lineMetaIdx []int, pendingMeta diagPendingCollapseMeta) {
+	fallback := func() (string, string, bool, bool, []diagQuoteBarrier, []diagRetainedLineMeta, int, []int, diagPendingCollapseMeta) {
 		if segEnd <= segStart {
-			return "", pendingClean, false, false, nil, nil, -1
+			return "", pendingClean, false, false, nil, nil, -1, nil, diagPendingCollapseMeta{}
 		}
-		relBarriers := extractRelativeQuoteBarriers(quoteBarriers, segStart, segEnd)
-		outStr, mappedBarriers := sanitizeRetainedSegmentWithQuoteBarriersMapped(
-			retainedRaw[segStart:segEnd],
-			relBarriers,
-			preparedSecrets,
-			redactedExporterForms,
-		)
-		return outStr, pendingClean, false, false, mappedBarriers, buildPlainRetainedLineMeta(segStart, outStr), -1
+		seg := retainedRaw[segStart:segEnd]
+		relBarriers := extractRelativeDiagQuoteBarriers(quoteBarriers, segStart, segEnd)
+		singlePrepared := extractSingleLinePreparedSecrets(preparedSecrets)
+		relBarriers = injectSingleLineQuoteSecretUnknownBarriers(seg, relBarriers, segEntryInLogfmt, preparedSecrets, singlePrepared, redactedExporterForms)
+		var segMeta []diagRetainedLineMeta
+		for _, m := range retainedMeta {
+			if int(m.cleanStart) >= segStart && int(m.cleanEnd) <= segEnd {
+				segMeta = append(segMeta, m)
+			} else if int(m.cleanStart) >= segEnd {
+				break
+			}
+		}
+		var outStr string
+		var mappedBarriers []diagQuoteBarrier
+		var outSegMeta []diagRetainedLineMeta
+		if len(segMeta) > 0 {
+			inIdx := make([]int, len(segMeta))
+			for i := range inIdx {
+				inIdx[i] = i
+			}
+			outStr, mappedBarriers, outSegMeta, _ = sanitizeRetainedSegmentWithTypedQuoteBarriersAndMeta(
+				seg,
+				relBarriers,
+				segStart,
+				segMeta,
+				inIdx,
+				segEntryInLogfmt,
+				preparedSecrets,
+				redactedExporterForms,
+			)
+		} else {
+			outStr, mappedBarriers = sanitizeRetainedSegmentWithTypedQuoteBarriersMapped(
+				seg,
+				relBarriers,
+				segEntryInLogfmt,
+				preparedSecrets,
+				redactedExporterForms,
+			)
+			outSegMeta = buildPlainRetainedLineMeta(segStart, outStr)
+		}
+		outPending := pendingClean
+		pendHandled := false
+		var pendMeta diagPendingCollapseMeta
+		if hasPending && segEndsUnknownAtEOF(outStr, mappedBarriers) {
+			pendMeta.prevBarrier = true
+			pendMeta.prevBarrierKnown = false
+			if !pendingInPEM && !pendingSuppress && !pendingBearer && !pendingBearerFold &&
+				pendingQuotedSecret == diagOpenQuoteNone {
+				if sanPending, ok := reSanitizePendingAfterUnknownEOF(pendingRaw, preparedSecrets, redactedExporterForms); ok {
+					outPending = sanPending
+					pendHandled = true
+				}
+			}
+		}
+		return outStr, outPending, pendHandled, false, mappedBarriers, outSegMeta, -1, nil, pendMeta
+	}
+
+	singlePreparedSecrets := extractSingleLinePreparedSecrets(preparedSecrets)
+	hasCPrefSecret := func(cPref string) bool {
+		if cPref == "" {
+			return false
+		}
+		return len(collectLiteralSecretSpans(cPref, singlePreparedSecrets)) > 0 ||
+			len(collectExporterIDSpans(cPref, redactedExporterForms)) > 0
+	}
+	segHasCPrefSecret := false
+	for _, ent := range segLines {
+		if !ent.suppress && !ent.collapsedIntoNext && !ent.fromRetained &&
+			ent.collapsedPrefixLen > 0 && ent.collapsedPrefixLen <= len(ent.cleanLine) &&
+			hasCPrefSecret(ent.cleanLine[:ent.collapsedPrefixLen]) {
+			segHasCPrefSecret = true
+			break
+		}
 	}
 
 	firstCleanStart := segEnd
 	if len(segLines) > 0 && segLines[0].cleanStart >= segStart && segLines[0].cleanStart <= segEnd {
 		firstCleanStart = segLines[0].cleanStart
 	}
-	if len(multilineSecrets) == 0 || (len(segLines) == 0 && (!hasPending || firstCleanStart <= segStart)) {
+	if (len(multilineSecrets) == 0 && !segHasCPrefSecret) || (len(segLines) == 0 && (!hasPending || firstCleanStart <= segStart)) {
 		return fallback()
 	}
 
+	hasTrackedCleanLayout := false
+	if len(segLines) > 0 {
+		hasTrackedCleanLayout = true
+		layoutCursor := firstCleanStart
+		for _, ent := range segLines {
+			if ent.suppress || ent.collapsedIntoNext {
+				if ent.cleanStart < segStart || ent.cleanStart > segEnd {
+					hasTrackedCleanLayout = false
+					break
+				}
+				continue
+			}
+			if ent.cleanStart < layoutCursor || ent.cleanEnd <= ent.cleanStart || ent.cleanEnd > segEnd {
+				hasTrackedCleanLayout = false
+				break
+			}
+			layoutCursor = ent.cleanEnd
+		}
+	}
+
 	var allLines []diagRawLineEntry
-	if firstCleanStart > segStart {
-		qbIdx := 0
-		for qbIdx < len(quoteBarriers) && quoteBarriers[qbIdx] <= segStart {
-			qbIdx++
+	var segIdxForAllLine []int
+	segLineAllIdx := make([]int, len(segLines))
+	qbIdx := 0
+	for qbIdx < len(quoteBarriers) && quoteBarriers[qbIdx].pos <= segStart {
+		qbIdx++
+	}
+	rmIdx := 0
+	for rmIdx < len(retainedMeta) && int(retainedMeta[rmIdx].cleanStart) < segStart {
+		rmIdx++
+	}
+	appendRetainedGapLines := func(gapStart, gapEnd int) {
+		if gapStart >= gapEnd || gapStart < segStart || gapEnd > segEnd {
+			return
 		}
-		rmIdx := 0
-		for rmIdx < len(retainedMeta) && int(retainedMeta[rmIdx].cleanStart) < segStart {
-			rmIdx++
-		}
-		prefixRaw := retainedRaw[segStart:firstCleanStart]
-		for rel := 0; rel < len(prefixRaw); {
-			nl := strings.IndexByte(prefixRaw[rel:], '\n')
-			lineEndRel := len(prefixRaw)
-			nextRel := len(prefixRaw)
+		gapRaw := retainedRaw[gapStart:gapEnd]
+		for rel := 0; rel < len(gapRaw); {
+			nl := strings.IndexByte(gapRaw[rel:], '\n')
+			lineEndRel := len(gapRaw)
+			nextRel := len(gapRaw)
 			if nl >= 0 {
 				lineEndRel = rel + nl
 				nextRel = lineEndRel + 1
 			}
-			absStart := segStart + rel
-			absEnd := segStart + nextRel
+			absStart := gapStart + rel
+			absEnd := gapStart + nextRel
 			barrierAfter := false
-			var lineBarriersRel []int
-			for qbIdx < len(quoteBarriers) && quoteBarriers[qbIdx] <= absEnd {
+			barrierKnown := false
+			barrierLogfmt := false
+			var lineBarriersRel []diagQuoteBarrier
+			for qbIdx < len(quoteBarriers) && quoteBarriers[qbIdx].pos <= absStart {
+				qbIdx++
+			}
+			for qbIdx < len(quoteBarriers) && quoteBarriers[qbIdx].pos <= absEnd {
 				br := quoteBarriers[qbIdx]
-				if br > absStart && br < absEnd {
-					lineBarriersRel = append(lineBarriersRel, br-absStart)
-				} else if br == absEnd && br < segEnd {
+				if br.pos > absStart && br.pos < absEnd {
+					lineBarriersRel = append(lineBarriersRel, diagQuoteBarrier{
+						pos:               br.pos - absStart,
+						enterLogfmtKnown:  br.enterLogfmtKnown,
+						enterLogfmtQuoted: br.enterLogfmtQuoted,
+					})
+				} else if br.pos == absEnd && (br.pos < segEnd || hasPending) {
 					barrierAfter = true
+					barrierKnown = br.enterLogfmtKnown
+					barrierLogfmt = br.enterLogfmtQuoted
 				}
 				qbIdx++
 			}
-			var lineInPEM bool
+			var lineInPEM, lineExitLogfmtKnown, lineExitLogfmt bool
 			var linePendQuote, lineExitQuote diagOpenQuoteKind
+			var lineMinID, lineMaxID int32
 			for rmIdx < len(retainedMeta) && int(retainedMeta[rmIdx].cleanStart) < absStart {
 				rmIdx++
 			}
+			pLine := gapRaw[rel:lineEndRel]
 			if rmIdx < len(retainedMeta) && int(retainedMeta[rmIdx].cleanStart) == absStart && int(retainedMeta[rmIdx].cleanEnd) == absEnd {
 				lineInPEM = retainedMeta[rmIdx].inPEM
 				linePendQuote = retainedMeta[rmIdx].pendQuote
 				lineExitQuote = retainedMeta[rmIdx].exitQuote
+				lineMinID = retainedMeta[rmIdx].minID
+				lineMaxID = retainedMeta[rmIdx].maxID
+				if !lineInPEM && linePendQuote == diagOpenQuoteNone && lineExitQuote == diagOpenQuoteNone &&
+					!barrierAfter && len(lineBarriersRel) == 0 && !strings.Contains(pLine, "[REDACTED") {
+					lineExitLogfmtKnown = retainedMeta[rmIdx].exitLogfmtKnown
+					lineExitLogfmt = lineExitLogfmtKnown && retainedMeta[rmIdx].exitLogfmt
+				}
 				rmIdx++
 			}
-			pLine := prefixRaw[rel:lineEndRel]
+			segIdxForAllLine = append(segIdxForAllLine, -1)
 			allLines = append(allLines, diagRawLineEntry{
-				rawLine:           pLine,
-				cleanLine:         pLine,
-				inPEM:             lineInPEM,
-				pendQuote:         linePendQuote,
-				exitQuote:         lineExitQuote,
-				quoteBarrierAfter: barrierAfter,
-				quoteBarriersRel:  lineBarriersRel,
-				fromRetained:      true,
+				rawLine:            pLine,
+				cleanLine:          pLine,
+				metaMinID:          lineMinID,
+				metaMaxID:          lineMaxID,
+				inPEM:              lineInPEM,
+				pendQuote:          linePendQuote,
+				exitQuote:          lineExitQuote,
+				quoteBarrierAfter:  barrierAfter,
+				quoteBarrierKnown:  barrierKnown,
+				quoteBarrierLogfmt: barrierLogfmt,
+				quoteBarriersRel:   lineBarriersRel,
+				fromRetained:       true,
+				exitLogfmtKnown:    lineExitLogfmtKnown,
+				exitLogfmt:         lineExitLogfmt,
 			})
 			rel = nextRel
 		}
 	}
-	prefixCount := len(allLines)
-	allLines = append(allLines, segLines...)
+	if firstCleanStart > segStart {
+		appendRetainedGapLines(segStart, firstCleanStart)
+	}
+	if hasTrackedCleanLayout {
+		cleanCursor := firstCleanStart
+		for j, ent := range segLines {
+			if ent.cleanStart > cleanCursor && ent.cleanStart <= segEnd {
+				appendRetainedGapLines(cleanCursor, ent.cleanStart)
+				cleanCursor = ent.cleanStart
+			}
+			segLineAllIdx[j] = len(allLines)
+			segIdxForAllLine = append(segIdxForAllLine, j)
+			allLines = append(allLines, ent)
+			if !ent.suppress && !ent.collapsedIntoNext && ent.cleanEnd > cleanCursor && ent.cleanEnd <= segEnd {
+				cleanCursor = ent.cleanEnd
+			}
+		}
+		if cleanCursor < segEnd {
+			appendRetainedGapLines(cleanCursor, segEnd)
+		}
+	} else {
+		for j, ent := range segLines {
+			segLineAllIdx[j] = len(allLines)
+			segIdxForAllLine = append(segIdxForAllLine, j)
+			allLines = append(allLines, ent)
+		}
+	}
 	retainedCount := len(allLines)
 	if hasPending {
 		pendingLine := strings.TrimSuffix(pendingRaw, "\r")
+		segIdxForAllLine = append(segIdxForAllLine, -1)
 		allLines = append(allLines, diagRawLineEntry{
 			rawLine:    pendingLine,
 			rawWithNL:  pendingRaw,
@@ -1730,6 +4670,7 @@ func sanitizeSegmentWithMultilineRecoveryDetailed(
 			pendBearer: pendingBearer,
 			pendFold:   pendingBearerFold,
 			pendQuote:  pendingQuotedSecret,
+			pendLogfmt: pendingLogfmt,
 			suppress:   pendingSuppress,
 		})
 	}
@@ -1746,7 +4687,21 @@ func sanitizeSegmentWithMultilineRecoveryDetailed(
 	}
 	normJoined := normBuf.String()
 	mlSpans := mergeSortedDiagIntervals(collectLiteralSecretSpans(normJoined, multilineSecrets))
-	if len(mlSpans) == 0 {
+	cPrefTainted := make([]bool, len(allLines))
+	cPrefSingleTainted := make([]bool, len(allLines))
+	cPrefMultiTainted := make([]bool, len(allLines))
+	anyCPrefTainted := false
+	for k, ent := range allLines {
+		if ent.suppress || ent.collapsedIntoNext || ent.fromRetained || ent.collapsedPrefixLen <= 0 || ent.collapsedPrefixLen > len(ent.cleanLine) {
+			continue
+		}
+		if hasCPrefSecret(ent.cleanLine[:ent.collapsedPrefixLen]) {
+			cPrefTainted[k] = true
+			cPrefSingleTainted[k] = true
+			anyCPrefTainted = true
+		}
+	}
+	if len(mlSpans) == 0 && !anyCPrefTainted {
 		return fallback()
 	}
 
@@ -1768,8 +4723,8 @@ func sanitizeSegmentWithMultilineRecoveryDetailed(
 					kind:  diagSpanCred,
 					repl:  "[REDACTED]",
 				})
-				if j >= prefixCount && j < retainedCount && j-prefixCount > lastMatchedSegIdx {
-					lastMatchedSegIdx = j - prefixCount
+				if j < retainedCount && segIdxForAllLine[j] > lastMatchedSegIdx {
+					lastMatchedSegIdx = segIdxForAllLine[j]
 				}
 			}
 			if sp.end > lineEnds[j] {
@@ -1781,120 +4736,1327 @@ func sanitizeSegmentWithMultilineRecoveryDetailed(
 		}
 	}
 
-	rebuiltLines := make([]string, len(allLines))
-	rebuiltLineBarriers := make([][]int, len(allLines))
+	diagSpansCoveredBy := func(applied, cur []diagSpan) bool {
+		if len(cur) == 0 {
+			return true
+		}
+		if len(applied) == 0 {
+			return false
+		}
+		ai := 0
+		for _, sp := range cur {
+			for ai < len(applied) && applied[ai].end < sp.end {
+				ai++
+			}
+			if ai >= len(applied) || applied[ai].start > sp.start || sp.end > applied[ai].end {
+				return false
+			}
+		}
+		return true
+	}
+
 	for k, ent := range allLines {
-		if ent.suppress {
-			rebuiltLines[k] = ""
+		if ent.suppress || ent.collapsedIntoNext || ent.fromRetained || ent.collapsedPrefixLen <= 0 || ent.collapsedPrefixLen > len(ent.cleanLine) {
 			continue
 		}
-		if len(extraByLine[k]) == 0 {
-			rebuiltLines[k] = ent.cleanLine
-			rebuiltLineBarriers[k] = ent.quoteBarriersRel
-			continue
+		for j := k - 1; j >= 0 && ((allLines[j].collapsedIntoNext && allLines[j].cleanStart == ent.cleanStart) || allLines[j].suppress); j-- {
+			if allLines[j].collapsedIntoNext && allLines[j].collapsedPrefixContrib {
+				hasUntrackedExtra := len(extraByLine[j]) > 0 && !diagSpansCoveredBy(allLines[j].collapsedAppliedSpans, extraByLine[j])
+				hasUntrackedCross := crossesNext[j] && !allLines[j].collapsedAppliedCross
+				if hasUntrackedExtra || hasUntrackedCross {
+					cPrefTainted[k] = true
+					cPrefMultiTainted[k] = true
+					break
+				}
+			}
+		}
+	}
+
+	rebuiltLines := make([]string, len(allLines))
+	rebuiltLineBarriers := make([][]diagQuoteBarrier, len(allLines))
+	hasBarrierAtPos := func(barriers []diagQuoteBarrier, pos int) bool {
+		for _, br := range barriers {
+			if br.pos == pos {
+				return true
+			}
+		}
+		return false
+	}
+	attachTaintedPrefixAndBarrier := func(line string, barriers []diagQuoteBarrier, hadPrefSnap, snapKnown, snapQuoted bool) (string, []diagQuoteBarrier) {
+		markerLen := leadingRedactedMarkerLen(line)
+		if markerLen == 0 {
+			shifted := make([]diagQuoteBarrier, len(barriers))
+			for i, br := range barriers {
+				shifted[i] = br
+				shifted[i].pos += len("[REDACTED]")
+			}
+			barriers = shifted
+			line = "[REDACTED]" + line
+			markerLen = len("[REDACTED]")
+		}
+		if hadPrefSnap && !hasBarrierAtPos(barriers, markerLen) {
+			barriers = appendDiagQuoteBarrierRelSorted(barriers, diagQuoteBarrier{
+				pos:               markerLen,
+				enterLogfmtKnown:  snapKnown,
+				enterLogfmtQuoted: snapKnown && snapQuoted,
+			})
+		}
+		return line, barriers
+	}
+	findKnownBarrierAtPos := func(barriers []diagQuoteBarrier, pos int) (bool, bool) {
+		for _, br := range barriers {
+			if br.pos == pos && br.enterLogfmtKnown {
+				return br.enterLogfmtQuoted, true
+			}
+		}
+		return false, false
+	}
+	reconcilePreservedLeadingBarrier := func(
+		effEnt diagRawLineEntry,
+		effExtra []diagSpan,
+		tailClean string,
+		tailBarriers []diagQuoteBarrier,
+		tailMeta diagPreservedTailApplyMeta,
+		hadInitRedactedPrefix bool,
+		atRawLineStart bool,
+		isCPrefUntrusted bool,
+	) (string, []diagQuoteBarrier) {
+		effEntryLogfmt, _ := computeEffEntryLogfmtWithFreshRecordCheck(effEnt.rawLine, effEnt.inPEM, effEnt.pendQuote, effEnt.pendLogfmt, !effEnt.trimmedTail)
+		markerLen := leadingRedactedMarkerLen(tailClean)
+		if markerLen == 0 {
+			if isCPrefUntrusted {
+				return attachTaintedPrefixAndBarrier(tailClean, tailBarriers, true, false, false)
+			}
+			return attachTaintedPrefixAndBarrier(tailClean, tailBarriers, true, true, effEntryLogfmt)
+		}
+		probeLeadExitWithSpans := func(probeSpans []diagSpan) (string, bool, bool, string) {
+			clean, _, _, _, _, _, leadExit, hasLead, leadRaw := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefixAndRawOpts(
+				effEnt.rawLine,
+				effEnt.inPEM,
+				effEnt.pendBearer,
+				effEnt.pendFold,
+				effEnt.pendQuote,
+				effEnt.pendLogfmt || effEnt.pendQuote == diagOpenQuoteEscapedLogfmt,
+				preparedSecrets,
+				redactedExporterForms,
+				probeSpans,
+				false,
+				!effEnt.trimmedTail,
+			)
+			return clean, leadExit, hasLead, leadRaw
+		}
+		probeConsumesLeadingTailGap := func(probeClean, leadRaw string) bool {
+			tailRest := tailClean[markerLen:]
+			if tailRest == "" {
+				return len(leadRaw) == len(effEnt.rawLine)
+			}
+			if len(effEnt.rawLine) > len(tailRest) && strings.HasSuffix(effEnt.rawLine, tailRest) {
+				return len(leadRaw) == len(effEnt.rawLine)-len(tailRest)
+			}
+			if pLen := leadingRedactedMarkerLen(probeClean); pLen > 0 && probeClean[pLen:] == tailRest {
+				return true
+			}
+			return false
+		}
+		exactKnown := true
+		exactQuoted := effEntryLogfmt
+		keepExisting := false
+		switch markerLen {
+		case len("[REDACTED]"), len("[REDACTED_PRIVATE_KEY]"):
+			if isCPrefUntrusted {
+				exactKnown = false
+				exactQuoted = false
+				break
+			}
+			_, hasKnownTail := findKnownBarrierAtPos(tailBarriers, markerLen)
+			startPos := 0
+			startKnown := true
+			startQuoted := effEntryLogfmt
+			if hadInitRedactedPrefix {
+				startPos = leadingRedactedMarkerLen(effEnt.cleanLine)
+				startQuoted, startKnown = findKnownBarrierAtPos(effEnt.quoteBarriersRel, startPos)
+			}
+			consumedEnd := -1
+			if tailMeta.leadCleanValid && tailMeta.leadCleanEnd >= startPos && tailMeta.leadCleanEnd <= len(effEnt.cleanLine) {
+				consumedEnd = tailMeta.leadCleanEnd
+			} else if tailSuffix := tailClean[markerLen:]; tailSuffix == "" || strings.HasSuffix(effEnt.cleanLine[startPos:], tailSuffix) {
+				consumedEnd = len(effEnt.cleanLine) - len(tailSuffix)
+			}
+			hasExplicitUnknownBarrierInRange := func(lo, hi int) bool {
+				for _, br := range effEnt.quoteBarriersRel {
+					if br.pos >= lo && br.pos <= hi && !br.enterLogfmtKnown {
+						return true
+					}
+				}
+				return false
+			}
+			if consumedEnd >= startPos {
+				curPos := startPos
+				curKnown := startKnown
+				curQuoted := startQuoted
+				for _, br := range effEnt.quoteBarriersRel {
+					if br.pos >= startPos && br.pos <= consumedEnd && br.pos >= curPos {
+						if !br.enterLogfmtKnown {
+							curPos = br.pos
+							curKnown = false
+							curQuoted = false
+							continue
+						}
+						curPos = br.pos
+						curQuoted = br.enterLogfmtQuoted
+						curKnown = true
+					}
+				}
+				remaining := effEnt.cleanLine[curPos:consumedEnd]
+				switch {
+				case curKnown && !strings.Contains(remaining, "[REDACTED"):
+					if remaining == "" {
+						exactQuoted = curQuoted
+					} else {
+						exactQuoted = stepLogfmtQuotedSlice(remaining, curQuoted, curPos == 0 && !effEnt.trimmedTail)
+					}
+				case !effEnt.trimmedTail:
+					probeSpans := effExtra
+					usedFailClosedResolved := tailMeta.usedFailClosed && tailMeta.failClosedRawEnd > 0
+					if usedFailClosedResolved {
+						probeSpans = []diagSpan{{
+							start: 0,
+							end:   min(len(effEnt.rawLine), tailMeta.failClosedRawEnd),
+							kind:  diagSpanCred,
+							repl:  "[REDACTED]",
+						}}
+					}
+					probeClean, leadExit, hasLead, leadRaw := probeLeadExitWithSpans(probeSpans)
+					hasExplicitUnknownInGap := hasExplicitUnknownBarrierInRange(startPos, consumedEnd)
+					verbatimAlignedPrefix := hadInitRedactedPrefix &&
+						startPos > 0 &&
+						!hasExplicitUnknownInGap &&
+						!effEnt.inPEM &&
+						!strings.Contains(remaining, "[REDACTED") &&
+						len(effEnt.rawLine) >= consumedEnd &&
+						effEnt.rawLine[:consumedEnd] == effEnt.cleanLine[:consumedEnd] &&
+						((effEnt.cleanLine[consumedEnd:] == "" && len(effEnt.rawLine) == consumedEnd) ||
+							(effEnt.cleanLine[consumedEnd:] != "" && effEnt.rawLine[consumedEnd:] == effEnt.cleanLine[consumedEnd:]))
+					switch {
+					case hasLead && !hasExplicitUnknownInGap && (usedFailClosedResolved || probeConsumesLeadingTailGap(probeClean, leadRaw)):
+						exactQuoted = leadExit
+					case hasKnownTail:
+						keepExisting = true
+					case verbatimAlignedPrefix:
+						exactQuoted = stepLogfmtQuotedSlice(effEnt.cleanLine[:consumedEnd], effEntryLogfmt, atRawLineStart)
+					default:
+						// Untrimmed probe yielded no leading redaction covering the full gap
+						// without bypassing an explicit unknown barrier, and no known barrier
+						// or verbatim prefix explains the marker; fail closed.
+						exactKnown = false
+						exactQuoted = false
+					}
+				case hasKnownTail:
+					keepExisting = true
+				default:
+					// Trimmed line lost prefix bytes and has no known barrier across its leading
+					// or intermediate [REDACTED] marker. Only resolve via Round-1 rawLine probing
+					// when effExtra is empty and the leading redaction in rawLine consumes all
+					// bytes immediately preceding cleanRest; otherwise fail closed.
+					resolved := false
+					if len(effExtra) == 0 && hadInitRedactedPrefix && startPos > 0 && !strings.Contains(remaining, "[REDACTED") && !hasExplicitUnknownBarrierInRange(startPos, consumedEnd) {
+						cleanRest := effEnt.cleanLine[startPos:]
+						if cleanRest != "" && len(effEnt.rawLine) > len(cleanRest) && strings.HasSuffix(effEnt.rawLine, cleanRest) {
+							rawPrefixLen := len(effEnt.rawLine) - len(cleanRest)
+							if _, leadExit, hasLead, leadRaw := probeLeadExitWithSpans(nil); hasLead && len(leadRaw) == rawPrefixLen {
+								exactQuoted = leadExit
+								resolved = true
+							}
+						}
+					}
+					if !resolved {
+						exactKnown = false
+						exactQuoted = false
+					}
+				}
+			} else {
+				switch {
+				case !effEnt.trimmedTail:
+					probeClean, leadExit, hasLead, leadRaw := probeLeadExitWithSpans(effExtra)
+					hasExplicitUnknownAtLead := hasExplicitUnknownBarrierInRange(startPos, len(effEnt.cleanLine))
+					switch {
+					case hasLead && !hasExplicitUnknownAtLead && probeConsumesLeadingTailGap(probeClean, leadRaw):
+						exactQuoted = leadExit
+					case hasKnownTail:
+						keepExisting = true
+					default:
+						exactKnown = false
+						exactQuoted = false
+					}
+				case hasKnownTail:
+					keepExisting = true
+				default:
+					exactKnown = false
+					exactQuoted = false
+				}
+			}
+		}
+		if !keepExisting {
+			tailBarriers = appendDiagQuoteBarrierRelSorted(tailBarriers, diagQuoteBarrier{
+				pos:               markerLen,
+				enterLogfmtKnown:  exactKnown,
+				enterLogfmtQuoted: exactKnown && exactQuoted,
+			})
+		}
+		return tailClean, tailBarriers
+	}
+
+	prevVisibleCrossed := false
+	crossChainActive := false
+	crossChainLogfmt := false
+	crossChainKnown := false
+	computeChainLogfmtBeforeTrailingRedaction := func(lineClean string, lineBarriers []diagQuoteBarrier, effRaw string, trailStart, preservedPrefixLen int, entryLogfmt, entryKnown, atLineStart, opaqueRawFallback, canUseLeadExit bool, leadRaw string, leadExitKnown bool, pendQuote diagOpenQuoteKind) (bool, bool) {
+		if !strings.Contains(lineClean, "[REDACTED") {
+			if opaqueRawFallback || !entryKnown || lineClean == "" {
+				return false, false
+			}
+			for _, br := range lineBarriers {
+				if br.pos <= len(lineClean) && !br.enterLogfmtKnown {
+					return false, false
+				}
+			}
+			return stepLogfmtQuotedSlice(effRaw[:min(len(effRaw), trailStart)], entryLogfmt, atLineStart), true
+		}
+		visLen := len(lineClean)
+		if strings.HasSuffix(lineClean, "[REDACTED]") {
+			visLen -= len("[REDACTED]")
+		} else if strings.HasSuffix(lineClean, "[REDACTED_PRIVATE_KEY]") {
+			visLen -= len("[REDACTED_PRIVATE_KEY]")
+		}
+		visPrefix := lineClean[:max(0, visLen)]
+		if len(visPrefix) < preservedPrefixLen || (len(visPrefix) <= preservedPrefixLen && trailStart > 0 && preservedPrefixLen <= len(lineClean) &&
+			(strings.HasPrefix(lineClean[preservedPrefixLen:], "[REDACTED]") || strings.HasPrefix(lineClean[preservedPrefixLen:], "[REDACTED_PRIVATE_KEY]"))) {
+			return false, false
+		}
+		curPos := 0
+		curQuoted := entryLogfmt
+		curKnown := entryKnown
+		for _, br := range lineBarriers {
+			if br.pos >= curPos && br.pos <= len(visPrefix) {
+				if !br.enterLogfmtKnown {
+					curKnown = false
+					curQuoted = false
+					curPos = br.pos
+					continue
+				}
+				curPos = br.pos
+				curQuoted = br.enterLogfmtQuoted
+				curKnown = true
+			}
+		}
+		rem := visPrefix[curPos:]
+		if !curKnown {
+			return false, false
+		}
+		if strings.Contains(rem, "[REDACTED") {
+			leadMLen := leadingRedactedMarkerLen(visPrefix)
+			leadRawLen := len(leadRaw)
+			if canUseLeadExit && curPos == 0 && !opaqueRawFallback && atLineStart && leadExitKnown &&
+				leadMLen > 0 && !strings.Contains(visPrefix[leadMLen:], "[REDACTED") &&
+				leadRawLen > 0 && leadRawLen <= trailStart && trailStart <= len(effRaw) &&
+				visPrefix[leadMLen:] == effRaw[leadRawLen:trailStart] {
+				return stepLogfmtAfterLeadRaw(effRaw, pendQuote, entryLogfmt, true, leadRaw, visPrefix[leadMLen:])
+			}
+			return false, false
+		}
+		if opaqueRawFallback || !atLineStart || curPos != 0 || trailStart > len(effRaw) || visPrefix != effRaw[:trailStart] {
+			return false, false
+		}
+		if rem == "" {
+			return curQuoted, true
+		}
+		return stepLogfmtQuotedSlice(rem, curQuoted, true), true
+	}
+	rebuiltLeadExitKnown := make([]bool, len(allLines))
+	rebuiltLeadExitLogfmt := make([]bool, len(allLines))
+	rebuiltLeadRaw := make([]string, len(allLines))
+	rebuiltHasLeadRaw := make([]bool, len(allLines))
+	crossChainLeadKnown := make([]bool, len(allLines))
+	for i := range crossChainLeadKnown {
+		crossChainLeadKnown[i] = true
+	}
+	cPrefUntrustedByLine := make([]bool, len(allLines))
+	cPrefCleanLen := make([]int, len(allLines))
+	hiddenCrossChainTrusted := true
+	isCleanOverlapCollapsedHead := func(idx int) bool {
+		if idx < 0 || idx+1 >= len(allLines) || !crossesNext[idx] || (idx > 0 && crossesNext[idx-1]) {
+			return false
+		}
+		h := allLines[idx]
+		nextEnt := allLines[idx+1]
+		cLen := nextEnt.collapsedPrefixLen
+		if !h.collapsedIntoNext || !h.overlapPreserved || h.suppress || h.inPEM || h.trimmedTail || h.fromRetained ||
+			h.pendQuote != diagOpenQuoteNone || h.exitQuote != diagOpenQuoteNone || h.pendLogfmt ||
+			h.quoteBarrierAfter || len(h.quoteBarriersRel) > 0 ||
+			cLen <= 0 || cLen > len(h.rawLine) || len(nextEnt.cleanLine) < cLen ||
+			h.rawLine[:cLen] != nextEnt.cleanLine[:cLen] ||
+			len(extraByLine[idx]) == 0 || extraByLine[idx][0].start != cLen ||
+			strings.Contains(nextEnt.cleanLine[:cLen], "[REDACTED") {
+			return false
+		}
+		for _, sp := range h.collapsedAppliedSpans {
+			if sp.start < cLen {
+				return false
+			}
+		}
+		return true
+	}
+	hasQuoteOrSlash := func(s string) bool {
+		return strings.IndexByte(s, '"') >= 0 || strings.IndexByte(s, '\\') >= 0
+	}
+	isCleanLegacyCollapsedLine := func(idx int, h diagRawLineEntry) bool {
+		if !h.collapsedIntoNext || h.overlapPreserved || h.suppress || h.collapsedAppliedCross || len(h.collapsedAppliedSpans) > 0 || len(extraByLine[idx]) == 0 {
+			return false
+		}
+		pos := 0
+		for _, sp := range extraByLine[idx] {
+			s := max(pos, min(sp.start, len(h.rawLine)))
+			if s > pos && hasQuoteOrSlash(h.rawLine[pos:s]) {
+				return false
+			}
+			if sp.end > pos {
+				pos = min(sp.end, len(h.rawLine))
+			}
+		}
+		return pos >= len(h.rawLine) || !hasQuoteOrSlash(h.rawLine[pos:])
+	}
+	isCleanHiddenCrossLine := func(idx int, h diagRawLineEntry) bool {
+		if h.inPEM || h.trimmedTail || h.fromRetained ||
+			(h.overlapPreserved && !isCleanOverlapCollapsedHead(idx)) ||
+			(!h.overlapPreserved && h.collapsedIntoNext && !isCleanLegacyCollapsedLine(idx, h)) ||
+			(h.suppress && h.collapsedIntoNext) ||
+			h.pendQuote != diagOpenQuoteNone || h.pendLogfmt ||
+			(h.quoteBarrierAfter && !h.quoteBarrierKnown) ||
+			(h.suppress && !h.quoteBarrierAfter) {
+			return false
+		}
+		for _, br := range h.quoteBarriersRel {
+			if !br.enterLogfmtKnown {
+				return false
+			}
+		}
+		return true
+	}
+	prevSegLineExitKnown := segStart == 0
+	prevSegLineExitLogfmt := prevSegLineExitKnown && segEntryInLogfmt
+	updatePrevSegLineExit := func(ent diagRawLineEntry, cleanLine string, barriers []diagQuoteBarrier, crossing, isUntrusted, rewritten bool) {
+		if crossing || isUntrusted || rewritten || ent.trimmedTail || ent.inPEM || ent.pendQuote != diagOpenQuoteNone || ent.exitQuote != diagOpenQuoteNone {
+			prevSegLineExitKnown = false
+			prevSegLineExitLogfmt = false
+			return
 		}
 		if ent.fromRetained {
-			rebuiltLines[k], rebuiltLineBarriers[k] = applyDiagRedactionSpansWithMappedPositions(ent.cleanLine, extraByLine[k], ent.quoteBarriersRel)
+			if ent.exitLogfmtKnown && !ent.quoteBarrierAfter && len(barriers) == 0 && !strings.Contains(cleanLine, "[REDACTED") {
+				prevSegLineExitKnown = true
+				prevSegLineExitLogfmt = ent.exitLogfmt
+			} else {
+				prevSegLineExitKnown = false
+				prevSegLineExitLogfmt = false
+			}
+			return
+		}
+		if ent.overlapPreserved {
+			if ent.collapsedPrefixLen == 0 && !ent.quoteBarrierAfter && len(barriers) == 0 &&
+				cleanLine == ent.rawLine && !strings.Contains(cleanLine, "[REDACTED") {
+				prevSegLineExitKnown, prevSegLineExitLogfmt = stepLogfmtWithTypedBarriers(cleanLine, nil, prevSegLineExitKnown, prevSegLineExitLogfmt)
+			} else {
+				prevSegLineExitKnown = false
+				prevSegLineExitLogfmt = false
+			}
+			return
+		}
+		if ent.quoteBarrierAfter {
+			prevSegLineExitKnown = ent.quoteBarrierKnown
+			prevSegLineExitLogfmt = ent.quoteBarrierKnown && ent.quoteBarrierLogfmt
+			return
+		}
+		if len(barriers) == 0 && !strings.Contains(cleanLine, "[REDACTED") {
+			prevSegLineExitKnown, prevSegLineExitLogfmt = stepLogfmtWithTypedBarriers(cleanLine, nil, prevSegLineExitKnown, prevSegLineExitLogfmt)
+			return
+		}
+		prevSegLineExitKnown = false
+		prevSegLineExitLogfmt = false
+	}
+	for k, ent := range allLines {
+		if ent.suppress || ent.collapsedIntoNext {
+			rebuiltLines[k] = ""
+			prevVisibleCrossed = prevVisibleCrossed && crossesNext[k]
+			if !crossesNext[k] {
+				crossChainActive = false
+				crossChainKnown = false
+				hiddenCrossChainTrusted = true
+			} else {
+				hiddenCrossChainTrusted = hiddenCrossChainTrusted && isCleanHiddenCrossLine(k, ent) && ent.exitQuote == diagOpenQuoteNone
+			}
+			if !ent.collapsedIntoNext {
+				if !crossesNext[k] && ent.quoteBarrierAfter {
+					prevSegLineExitKnown = ent.quoteBarrierKnown
+					prevSegLineExitLogfmt = ent.quoteBarrierKnown && ent.quoteBarrierLogfmt
+				} else {
+					prevSegLineExitKnown = false
+					prevSegLineExitLogfmt = false
+				}
+			} else if !crossesNext[k] || !isCleanHiddenCrossLine(k, ent) || ent.exitQuote != diagOpenQuoteNone {
+				prevSegLineExitKnown = false
+				prevSegLineExitLogfmt = false
+				hiddenCrossChainTrusted = false
+			}
 			continue
 		}
-		rebuilt, _, _, _, _, sup := sanitizePEMLineWithFullPendingStateAndExtraCredSpans(
-			ent.rawLine,
-			ent.inPEM,
-			ent.pendBearer,
-			ent.pendFold,
-			ent.pendQuote,
-			preparedSecrets,
-			redactedExporterForms,
-			extraByLine[k],
-		)
-		if sup {
-			rebuiltLines[k] = ""
-		} else {
-			rebuiltLines[k] = rebuilt
+		if !cPrefTainted[k] && len(extraByLine[k]) == 0 {
+			rebuiltLines[k] = ent.cleanLine
+			rebuiltLineBarriers[k] = ent.quoteBarriersRel
+			prevVisibleCrossed = false
+			crossChainActive = false
+			crossChainKnown = false
+			hiddenCrossChainTrusted = true
+			updatePrevSegLineExit(ent, rebuiltLines[k], rebuiltLineBarriers[k], false, false, false)
+			continue
+		}
+		effEnt := ent
+		effExtra := extraByLine[k]
+		if effEnt.inPEM && (effEnt.trimmedTail || effEnt.overlapPreserved) {
+			if effPEMLine, effPEMOff, effPEMExited := effectiveNonPEMDiagLine(effEnt.rawLine, true); effPEMExited && effPEMOff > 0 {
+				effEnt.rawLine = effPEMLine
+				effEnt.inPEM = false
+				effExtra = shiftDiagSpansByOffset(effExtra, effPEMOff)
+				if !cPrefTainted[k] && len(effExtra) == 0 {
+					rebuiltLines[k] = effEnt.cleanLine
+					rebuiltLineBarriers[k] = effEnt.quoteBarriersRel
+					prevVisibleCrossed = false
+					crossChainActive = false
+					crossChainKnown = false
+					hiddenCrossChainTrusted = true
+					updatePrevSegLineExit(effEnt, rebuiltLines[k], rebuiltLineBarriers[k], false, false, false)
+					continue
+				}
+			}
+		}
+		collapseFromPrev := prevVisibleCrossed
+		collapseIntoNext := crossesNext[k]
+		preferExtraCredOverPEM := collapseFromPrev || collapseIntoNext
+		var hadInitRedactedPrefix bool
+		cPrefUntrusted := false
+		var sanitizedCPref string
+		var sanitizedPrefBarriers []diagQuoteBarrier
+		cPrefExitLogfmt := false
+		prependSanitizedCPref := func(tailLine string, tailBarriers []diagQuoteBarrier) (string, []diagQuoteBarrier) {
+			if sanitizedCPref == "" {
+				return tailLine, tailBarriers
+			}
+			merged := slices.Clone(sanitizedPrefBarriers)
+			for _, br := range tailBarriers {
+				merged = appendDiagQuoteBarrierRelSorted(merged, diagQuoteBarrier{
+					pos:               len(sanitizedCPref) + br.pos,
+					enterLogfmtKnown:  br.enterLogfmtKnown,
+					enterLogfmtQuoted: br.enterLogfmtQuoted,
+				})
+			}
+			return sanitizedCPref + tailLine, merged
+		}
+		skipToCrossUpdate := false
+		if cPrefTainted[k] {
+			cPrefLen := ent.collapsedPrefixLen
+			cPref := ent.cleanLine[:cPrefLen]
+			prefixBarriers, rawTailBarriers, hasPrefSnap, prefSnapKnown, _ := splitCollapsedPrefixBarriers(ent.quoteBarriersRel, cPrefLen)
+			hasUnknownPrefBarrier := false
+			for _, br := range prefixBarriers {
+				if !br.enterLogfmtKnown {
+					hasUnknownPrefBarrier = true
+					break
+				}
+			}
+			cPrefEntryKnown, cPrefEntryLogfmt := prevSegLineExitKnown, prevSegLineExitLogfmt
+			if isFreshDiagStructuredRecordLine(cPref) {
+				cPrefEntryKnown = true
+				cPrefEntryLogfmt = false
+			}
+			cPrefHasQuote := strings.IndexByte(cPref, '"') >= 0
+			mPrefLeadLen := leadingRedactedMarkerLen(cPref)
+			mTailLeadLen := leadingRedactedMarkerLen(ent.cleanLine[cPrefLen:])
+			tailBarriersAllowCPref := len(rawTailBarriers) == 0 ||
+				(!effEnt.trimmedTail &&
+					mTailLeadLen > 0 &&
+					len(rawTailBarriers) == 1 &&
+					rawTailBarriers[0].pos == mTailLeadLen &&
+					rawTailBarriers[0].enterLogfmtKnown)
+			hiddenCrossChainAllowsCPref := k == 0 ||
+				(!allLines[k-1].collapsedIntoNext && (!crossesNext[k-1] || !allLines[k-1].suppress)) ||
+				hiddenCrossChainTrusted
+			canSanitizeCPref := cPrefSingleTainted[k] &&
+				!cPrefMultiTainted[k] &&
+				cPrefHasQuote &&
+				effEnt.pendQuote == diagOpenQuoteNone &&
+				tailBarriersAllowCPref &&
+				hiddenCrossChainAllowsCPref &&
+				!effEnt.trimmedTail &&
+				!effEnt.fromRetained &&
+				!hasUnknownPrefBarrier &&
+				!hasPrefSnap &&
+				len(prefixBarriers) == 0 &&
+				mPrefLeadLen == 0 &&
+				(len(effExtra) > 0 || leadingRedactedMarkerLen(ent.cleanLine[cPrefLen:]) > 0) &&
+				cPrefEntryKnown &&
+				!strings.Contains(cPref, "[REDACTED")
+			if canSanitizeCPref {
+				cPrefSpans := mergeDiagRedactionSpans(collectSegmentSpansWithTypedQuoteBarriers(
+					cPref+"\n", nil, cPrefEntryLogfmt, preparedSecrets, redactedExporterForms,
+				))
+				// Passing positions=nil produces nil mapped barriers; quote/validity parity is verified directly below.
+				cleanCPrefNL, _, _, _ := applyDiagRedactionMergedSpansWithTypedMeta(
+					cPref+"\n", cPrefSpans, nil, 0, nil, nil, 1,
+				)
+				cleanCPref := strings.TrimSuffix(cleanCPrefNL, "\n")
+				rawExitKnown, rawExitLogfmt := stepLogfmtQuotedSliceWithValidity(cPref, cPrefEntryLogfmt, true)
+				cleanExitKnown, cleanExitLogfmt := stepLogfmtQuotedSliceWithValidity(cleanCPref, cPrefEntryLogfmt, true)
+				if !rawExitKnown || !cleanExitKnown || cleanExitLogfmt != rawExitLogfmt ||
+					cPrefSpansAlterLogfmtQuoteState(cPref, cPrefSpans) ||
+					len(cPrefSpans) == 0 {
+					canSanitizeCPref = false
+				} else {
+					sanitizedCPref = cleanCPref
+					sanitizedPrefBarriers = nil
+					cPrefExitLogfmt = cleanExitLogfmt
+					cPrefCleanLen[k] = len(cleanCPref)
+					effEnt.pendLogfmt = cPrefExitLogfmt
+				}
+			}
+			cPrefUntrusted = effEnt.pendQuote != diagOpenQuoteNone ||
+				(!canSanitizeCPref && effEnt.pendLogfmt) ||
+				!tailBarriersAllowCPref ||
+				(len(rawTailBarriers) > 0 && sanitizedCPref == "") ||
+				hasUnknownPrefBarrier ||
+				(hasPrefSnap && !prefSnapKnown) ||
+				(!canSanitizeCPref && cPrefSingleTainted[k] && cPrefHasQuote)
+			cPrefUntrustedByLine[k] = cPrefUntrusted
+			dropStaleTailLeadBarrier := sanitizedCPref != "" && tailBarriersAllowCPref && mTailLeadLen > 0 &&
+				len(rawTailBarriers) == 1 && rawTailBarriers[0].pos == mTailLeadLen &&
+				(effEnt.overlapPreserved || len(effExtra) > 0)
+			var tailBarriers []diagQuoteBarrier
+			for _, br := range rawTailBarriers {
+				if br.pos > 0 {
+					if dropStaleTailLeadBarrier && br.pos == mTailLeadLen {
+						continue
+					}
+					if cPrefUntrusted {
+						br.enterLogfmtKnown = false
+						br.enterLogfmtQuoted = false
+					}
+					tailBarriers = append(tailBarriers, br)
+				}
+			}
+			effEnt.cleanLine = ent.cleanLine[cPrefLen:]
+			effEnt.collapsedPrefixLen = 0
+			effEnt.quoteBarriersRel = tailBarriers
+			initMarkerLen := leadingRedactedMarkerLen(effEnt.cleanLine)
+			hadInitRedactedPrefix = initMarkerLen > 0
+			if len(effExtra) == 0 && (effEnt.trimmedTail || effEnt.overlapPreserved || !hadInitRedactedPrefix) {
+				emptyMeta := diagPreservedTailApplyMeta{leadCleanValid: initMarkerLen > 0, leadCleanEnd: initMarkerLen}
+				tailLine, tailBarriersOut := reconcilePreservedLeadingBarrier(effEnt, nil, effEnt.cleanLine, effEnt.quoteBarriersRel, emptyMeta, hadInitRedactedPrefix, false, cPrefUntrusted)
+				rebuiltLines[k], rebuiltLineBarriers[k] = prependSanitizedCPref(tailLine, tailBarriersOut)
+				skipToCrossUpdate = true
+			}
+		}
+		prevSuppressedKnown := k > 0 && allLines[k-1].suppress && allLines[k-1].quoteBarrierAfter && allLines[k-1].quoteBarrierKnown && !allLines[k-1].trimmedTail && !allLines[k-1].fromRetained
+		prevCollapsedTrusted := k > 0 && allLines[k-1].collapsedIntoNext && hiddenCrossChainTrusted && cPrefTainted[k] && !cPrefUntrusted
+		hasUnverifiedPrevCross := (collapseFromPrev && !crossChainKnown) ||
+			((!collapseFromPrev || !crossChainActive) && k > 0 && crossesNext[k-1] && !prevSuppressedKnown && !prevCollapsedTrusted)
+		hiddenCrossChainTrusted = true
+		if !skipToCrossUpdate {
+			if len(effExtra) > 0 && effExtra[0].start == 0 && (cPrefUntrusted || hasUnverifiedPrevCross) {
+				crossChainLeadKnown[k] = false
+			}
+			switch {
+			case effEnt.trimmedTail || effEnt.overlapPreserved:
+				if cPrefLen := effEnt.collapsedPrefixLen; cPrefLen > 0 && cPrefLen <= len(effEnt.cleanLine) {
+					preservedCPref := effEnt.cleanLine[:cPrefLen]
+					prefixBarriers, tailBarriers, _, _, _ := splitCollapsedPrefixBarriers(effEnt.quoteBarriersRel, cPrefLen)
+					tailEnt := effEnt
+					tailEnt.cleanLine = effEnt.cleanLine[cPrefLen:]
+					tailEnt.collapsedPrefixLen = 0
+					tailEnt.quoteBarriersRel = tailBarriers
+					tailClean, mappedTailBarriers := applyExtraSpansToPreservedTailWithBarriers(tailEnt, effExtra)
+					rebuiltLines[k] = preservedCPref + tailClean
+					mergedBarriers := prefixBarriers
+					for _, br := range mappedTailBarriers {
+						mergedBarriers = appendDiagQuoteBarrierRelSorted(mergedBarriers, diagQuoteBarrier{
+							pos:               cPrefLen + br.pos,
+							enterLogfmtKnown:  br.enterLogfmtKnown,
+							enterLogfmtQuoted: br.enterLogfmtQuoted,
+						})
+					}
+					rebuiltLineBarriers[k] = mergedBarriers
+				} else {
+					tailClean, tailBarriers, tailMeta := applyExtraSpansToPreservedTailWithBarriersMeta(effEnt, effExtra)
+					hasMappedLeadBarrier := false
+					if mLen := leadingRedactedMarkerLen(tailClean); mLen > 0 {
+						_, hasMappedLeadBarrier = findKnownBarrierAtPos(tailBarriers, mLen)
+					}
+					if cPrefTainted[k] || (len(effExtra) > 0 && hasMappedLeadBarrier) {
+						initHadRedacted := hadInitRedactedPrefix
+						if !cPrefTainted[k] {
+							initHadRedacted = leadingRedactedMarkerLen(effEnt.cleanLine) > 0
+						}
+						tailClean, tailBarriers = reconcilePreservedLeadingBarrier(effEnt, effExtra, tailClean, tailBarriers, tailMeta, initHadRedacted, !cPrefTainted[k] && ent.collapsedPrefixLen == 0, cPrefUntrusted)
+					}
+					rebuiltLines[k], rebuiltLineBarriers[k] = prependSanitizedCPref(tailClean, tailBarriers)
+				}
+			case effEnt.fromRetained:
+				rebuiltLines[k], rebuiltLineBarriers[k] = applyDiagRedactionSpansWithTypedMappedPositions(effEnt.cleanLine, effExtra, effEnt.quoteBarriersRel)
+			default:
+				var preservedCPref string
+				var prefixBarriers []diagQuoteBarrier
+				normBarriers := effEnt.quoteBarriersRel
+				if !cPrefTainted[k] && effEnt.collapsedPrefixLen > 0 && effEnt.collapsedPrefixLen <= len(effEnt.cleanLine) {
+					preservedCPref = effEnt.cleanLine[:effEnt.collapsedPrefixLen]
+					prefixBarriers, normBarriers, _, _, _ = splitCollapsedPrefixBarriers(effEnt.quoteBarriersRel, effEnt.collapsedPrefixLen)
+				}
+				pendQuoteForBuild := effEnt.pendQuote
+				pendLogfmtForBuild := effEnt.pendLogfmt || effEnt.pendQuote == diagOpenQuoteEscapedLogfmt
+				if cPrefUntrusted {
+					pendQuoteForBuild = diagOpenQuoteNone
+					pendLogfmtForBuild = false
+				} else if crossChainActive && collapseFromPrev && !cPrefTainted[k] && len(effExtra) > 0 && effExtra[0].start == 0 {
+					pendLogfmtForBuild = crossChainLogfmt
+					crossChainLeadKnown[k] = crossChainKnown
+				}
+				rebuilt, _, _, _, _, sup, leadExitLogfmt, hasLeadRedacted, leadRaw := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefixAndRawOpts(
+					effEnt.rawLine,
+					effEnt.inPEM,
+					effEnt.pendBearer,
+					effEnt.pendFold,
+					pendQuoteForBuild,
+					pendLogfmtForBuild,
+					preparedSecrets,
+					redactedExporterForms,
+					effExtra,
+					preferExtraCredOverPEM,
+					!effEnt.trimmedTail,
+				)
+				if sup {
+					rebuilt = ""
+				}
+				switch {
+				case cPrefTainted[k] && sanitizedCPref != "":
+					mLen := leadingRedactedMarkerLen(rebuilt)
+					if mLen > 0 && hasLeadRedacted {
+						normBarriers = appendDiagQuoteBarrierRelSorted(slices.Clone(normBarriers), diagQuoteBarrier{
+							pos:               mLen,
+							enterLogfmtKnown:  true,
+							enterLogfmtQuoted: leadExitLogfmt,
+						})
+					} else if mLen == 0 {
+						normBarriers = appendDiagQuoteBarrierRelSorted(slices.Clone(normBarriers), diagQuoteBarrier{
+							pos:               0,
+							enterLogfmtKnown:  true,
+							enterLogfmtQuoted: cPrefExitLogfmt,
+						})
+					}
+					var validBarriers []diagQuoteBarrier
+					for _, br := range normBarriers {
+						if br.pos >= 0 && br.pos <= len(rebuilt) {
+							validBarriers = appendDiagQuoteBarrierRelSorted(validBarriers, br)
+						}
+					}
+					rebuiltLines[k], rebuiltLineBarriers[k] = prependSanitizedCPref(rebuilt, validBarriers)
+				case cPrefTainted[k]:
+					snapKnown, snapQuoted := !cPrefUntrusted, false
+					if !cPrefUntrusted {
+						effEntryLogfmt, _ := computeEffEntryLogfmtWithFreshRecordCheck(effEnt.rawLine, effEnt.inPEM, effEnt.pendQuote, effEnt.pendLogfmt, !effEnt.trimmedTail)
+						switch leadingRedactedMarkerLen(rebuilt) {
+						case len("[REDACTED]"), len("[REDACTED_PRIVATE_KEY]"):
+							if hasLeadRedacted {
+								snapQuoted = leadExitLogfmt
+							} else {
+								snapQuoted = effEntryLogfmt
+							}
+						default:
+							snapQuoted = effEntryLogfmt
+						}
+					}
+					rebuilt, normBarriers = attachTaintedPrefixAndBarrier(rebuilt, nil, true, snapKnown, snapQuoted)
+					var validBarriers []diagQuoteBarrier
+					for _, br := range normBarriers {
+						if br.pos <= len(rebuilt) {
+							validBarriers = appendDiagQuoteBarrierRelSorted(validBarriers, br)
+						}
+					}
+					rebuiltLines[k] = rebuilt
+					rebuiltLineBarriers[k] = validBarriers
+				case preservedCPref != "":
+					rebuiltLines[k] = preservedCPref + rebuilt
+					mergedBarriers := slices.Clone(prefixBarriers)
+					for _, br := range normBarriers {
+						if br.pos == 0 {
+							mergedBarriers = appendDiagQuoteBarrierRelSorted(mergedBarriers, diagQuoteBarrier{
+								pos:               len(preservedCPref),
+								enterLogfmtKnown:  br.enterLogfmtKnown,
+								enterLogfmtQuoted: br.enterLogfmtQuoted,
+							})
+						}
+					}
+					rebuiltLineBarriers[k] = mergedBarriers
+				default:
+					rebuiltLines[k] = rebuilt
+					rebuiltHasLeadRaw[k] = !sup && hasLeadRedacted
+					if rebuiltHasLeadRaw[k] {
+						rebuiltLeadRaw[k] = leadRaw
+					}
+					if !sup && hasLeadRedacted && crossChainLeadKnown[k] {
+						rebuiltLeadExitKnown[k] = true
+						rebuiltLeadExitLogfmt[k] = leadExitLogfmt
+					}
+					var validBarriers []diagQuoteBarrier
+					for _, br := range normBarriers {
+						if br.pos == 0 && br.pos <= len(rebuilt) {
+							validBarriers = appendDiagQuoteBarrierRelSorted(validBarriers, br)
+						}
+					}
+					rebuiltLineBarriers[k] = validBarriers
+				}
+			}
+			if (effEnt.trimmedTail || effEnt.overlapPreserved || effEnt.fromRetained) && len(effExtra) > 0 && effExtra[0].start == 0 {
+				leadOff := cPrefCleanLen[k]
+				leadPos := leadOff + leadingRedactedMarkerLen(rebuiltLines[k][min(len(rebuiltLines[k]), leadOff):])
+				_, hasKnownLeadAtMarker := findKnownBarrierAtPos(rebuiltLineBarriers[k], leadPos)
+				if !hasKnownLeadAtMarker || hasUnverifiedPrevCross || cPrefUntrusted || effEnt.fromRetained || (effEnt.trimmedTail && collapseFromPrev && leadingRedactedMarkerLen(effEnt.cleanLine) > 0) {
+					crossChainLeadKnown[k] = false
+				}
+			}
+		}
+
+		prevVisibleCrossed = crossesNext[k]
+		if !crossesNext[k] {
+			crossChainActive = false
+			crossChainKnown = false
+			updatePrevSegLineExit(effEnt, rebuiltLines[k], rebuiltLineBarriers[k], false, cPrefUntrustedByLine[k], cPrefTainted[k] || len(effExtra) > 0)
+			continue
+		}
+		mergedExtra := mergeSortedDiagIntervals(slices.Clone(effExtra))
+		if len(mergedExtra) == 0 {
+			prevVisibleCrossed = false
+			crossChainActive = false
+			crossChainKnown = false
+			updatePrevSegLineExit(effEnt, rebuiltLines[k], rebuiltLineBarriers[k], false, cPrefUntrustedByLine[k], cPrefTainted[k] || len(effExtra) > 0)
+			continue
+		}
+		effRawForChain, effPEMOffForChain, effPEMClosedForChain := effectiveNonPEMDiagLine(effEnt.rawLine, effEnt.inPEM)
+		chainExtra := mergedExtra
+		if effPEMClosedForChain && effPEMOffForChain > 0 {
+			chainExtra = shiftDiagSpansByOffset(slices.Clone(mergedExtra), effPEMOffForChain)
+		}
+		preservedPrefixLen := 0
+		if cPrefCleanLen[k] > 0 && cPrefCleanLen[k] <= len(rebuiltLines[k]) {
+			preservedPrefixLen = cPrefCleanLen[k]
+		} else if !cPrefTainted[k] && ent.collapsedPrefixLen > 0 && ent.collapsedPrefixLen <= len(ent.cleanLine) {
+			preservedPrefixLen = ent.collapsedPrefixLen
+		}
+		hasUnknownRelBarrier := false
+		for _, br := range ent.quoteBarriersRel {
+			if !br.enterLogfmtKnown {
+				hasUnknownRelBarrier = true
+				break
+			}
+		}
+		if !hasUnknownRelBarrier {
+			for _, br := range effEnt.quoteBarriersRel {
+				if !br.enterLogfmtKnown {
+					hasUnknownRelBarrier = true
+					break
+				}
+			}
+		}
+		opaqueChainFallback := effEnt.trimmedTail || effEnt.overlapPreserved || effEnt.fromRetained || cPrefTainted[k] || ent.collapsedPrefixLen > 0 || hasUnknownRelBarrier
+		verifyTrimmedFullLineChainState := func(candLogfmt bool) (bool, bool) {
+			if effPEMOffForChain > 0 || effEnt.overlapPreserved || effEnt.fromRetained || hasUnknownRelBarrier {
+				return false, false
+			}
+			if cPrefUntrusted {
+				return false, false
+			}
+			if !effEnt.trimmedTail && ent.collapsedPrefixLen > 0 && !cPrefTainted[k] {
+				return false, false
+			}
+			mLen := leadingRedactedMarkerLen(rebuiltLines[k])
+			barQuoted, barKnown := findKnownBarrierAtPos(rebuiltLineBarriers[k], mLen)
+			if mLen == 0 || mLen != len(rebuiltLines[k]) || !barKnown {
+				return false, false
+			}
+			_, _, _, _, _, supProbe, probeExit, probeHasLead, probeLeadRaw := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefixAndRawOpts(
+				effRawForChain,
+				false,
+				effEnt.pendBearer,
+				effEnt.pendFold,
+				effEnt.pendQuote,
+				candLogfmt,
+				preparedSecrets,
+				redactedExporterForms,
+				effExtra,
+				collapseFromPrev || collapseIntoNext,
+				!effEnt.trimmedTail,
+			)
+			if supProbe || !probeHasLead || len(probeLeadRaw) != chainExtra[0].end || probeExit != barQuoted {
+				return false, false
+			}
+			return probeExit, true
+		}
+		if !crossChainActive {
+			kEntryLogfmt, _ := computeEffEntryLogfmtWithFreshRecordCheck(effEnt.rawLine, effEnt.inPEM, effEnt.pendQuote, effEnt.pendLogfmt, !effEnt.trimmedTail)
+			kEntryKnown := !opaqueChainFallback
+			if !effPEMClosedForChain || len(chainExtra) == 0 {
+				crossChainLogfmt = kEntryLogfmt
+				crossChainKnown = kEntryKnown
+			} else {
+				trailStart := min(len(effRawForChain), chainExtra[len(chainExtra)-1].start)
+				if trailStart == 0 && len(chainExtra) == 1 {
+					switch {
+					case !opaqueChainFallback && effPEMOffForChain == 0 && chainExtra[0].end == len(effRawForChain) &&
+						rebuiltHasLeadRaw[k] && rebuiltLeadExitKnown[k] && len(rebuiltLeadRaw[k]) == chainExtra[0].end:
+						crossChainLogfmt = rebuiltLeadExitLogfmt[k]
+						crossChainKnown = true
+					case chainExtra[0].end == len(effRawForChain):
+						crossChainLogfmt, crossChainKnown = verifyTrimmedFullLineChainState(kEntryLogfmt)
+					default:
+						crossChainLogfmt = false
+						crossChainKnown = false
+					}
+				} else {
+					atStart := !opaqueChainFallback && effPEMOffForChain == 0 && !ent.inPEM
+					crossChainLogfmt, crossChainKnown = computeChainLogfmtBeforeTrailingRedaction(
+						rebuiltLines[k], rebuiltLineBarriers[k], effRawForChain, trailStart, preservedPrefixLen,
+						kEntryLogfmt, kEntryKnown, atStart, opaqueChainFallback,
+						rebuiltHasLeadRaw[k], rebuiltLeadRaw[k], rebuiltLeadExitKnown[k], effEnt.pendQuote,
+					)
+				}
+			}
+			crossChainActive = true
+		} else if effPEMClosedForChain && len(chainExtra) > 0 {
+			if chainExtra[0].start == 0 {
+				switch {
+				case len(chainExtra) > 1 || chainExtra[len(chainExtra)-1].end < len(effRawForChain):
+					gapStart := min(len(effRawForChain), chainExtra[0].end)
+					gapEnd := len(effRawForChain)
+					if len(chainExtra) > 1 {
+						gapEnd = min(len(effRawForChain), chainExtra[len(chainExtra)-1].start)
+					}
+					if gapEnd > gapStart {
+						switch {
+						case !crossChainKnown || opaqueChainFallback || effPEMOffForChain > 0 || len(chainExtra) > 2:
+							crossChainLogfmt = false
+							crossChainKnown = false
+						default:
+							lineClean := rebuiltLines[k]
+							leadMLen := leadingRedactedMarkerLen(lineClean)
+							gapCleanEnd := len(lineClean)
+							trailingCleanOK := true
+							if len(chainExtra) == 2 {
+								trailMLen := 0
+								if strings.HasSuffix(lineClean, "[REDACTED]") {
+									trailMLen = len("[REDACTED]")
+								} else if strings.HasSuffix(lineClean, "[REDACTED_PRIVATE_KEY]") {
+									trailMLen = len("[REDACTED_PRIVATE_KEY]")
+								}
+								if trailMLen == 0 || len(lineClean)-trailMLen < leadMLen {
+									trailingCleanOK = false
+								} else {
+									gapCleanEnd = len(lineClean) - trailMLen
+								}
+							}
+							if !trailingCleanOK || leadMLen == 0 || !rebuiltHasLeadRaw[k] || !rebuiltLeadExitKnown[k] || len(rebuiltLeadRaw[k]) != chainExtra[0].end || gapCleanEnd < leadMLen {
+								crossChainLogfmt = false
+								crossChainKnown = false
+							} else {
+								curPos := leadMLen
+								curQuoted := rebuiltLeadExitLogfmt[k]
+								curKnown := rebuiltLeadExitKnown[k]
+								for _, br := range rebuiltLineBarriers[k] {
+									if br.pos > leadMLen && br.pos <= gapCleanEnd {
+										if !br.enterLogfmtKnown {
+											curKnown = false
+											break
+										}
+										curPos = br.pos
+										curQuoted = br.enterLogfmtQuoted
+									}
+								}
+								rem := lineClean[curPos:gapCleanEnd]
+								gapMatchesRaw := lineClean[leadMLen:gapCleanEnd] == effRawForChain[gapStart:gapEnd]
+								switch {
+								case !curKnown || strings.Contains(rem, "[REDACTED") || !gapMatchesRaw:
+									crossChainLogfmt = false
+									crossChainKnown = false
+								case curPos == leadMLen:
+									nextQuoted, ok := stepLogfmtAfterLeadRaw(effRawForChain, effEnt.pendQuote, crossChainLogfmt, !effEnt.trimmedTail, rebuiltLeadRaw[k], rem)
+									if !ok {
+										crossChainLogfmt = false
+										crossChainKnown = false
+									} else {
+										crossChainLogfmt = nextQuoted
+										crossChainKnown = true
+									}
+								case rem == "":
+									crossChainLogfmt = curQuoted
+									crossChainKnown = true
+								default:
+									crossChainLogfmt = stepLogfmtQuotedSlice(rem, curQuoted, false)
+									crossChainKnown = true
+								}
+							}
+						}
+					} else {
+						crossChainLogfmt = false
+						crossChainKnown = false
+					}
+				case !crossChainKnown || effEnt.overlapPreserved || effEnt.fromRetained || hasUnknownRelBarrier || effPEMOffForChain > 0:
+					crossChainLogfmt = false
+					crossChainKnown = false
+				case cPrefUntrusted:
+					crossChainLogfmt = false
+					crossChainKnown = false
+				case !effEnt.trimmedTail && !cPrefTainted[k] && ent.collapsedPrefixLen == 0:
+					if !rebuiltHasLeadRaw[k] || !rebuiltLeadExitKnown[k] || len(rebuiltLeadRaw[k]) != chainExtra[0].end {
+						crossChainLogfmt = false
+						crossChainKnown = false
+					} else {
+						crossChainLogfmt = rebuiltLeadExitLogfmt[k]
+						crossChainKnown = true
+					}
+				default:
+					crossChainLogfmt, crossChainKnown = verifyTrimmedFullLineChainState(crossChainLogfmt)
+				}
+			} else {
+				trailStart := min(len(effRawForChain), chainExtra[len(chainExtra)-1].start)
+				atStart := !opaqueChainFallback && effPEMOffForChain == 0 && !ent.inPEM
+				crossChainLogfmt, crossChainKnown = computeChainLogfmtBeforeTrailingRedaction(
+					rebuiltLines[k], rebuiltLineBarriers[k], effRawForChain, trailStart, preservedPrefixLen,
+					crossChainLogfmt, crossChainKnown, atStart, opaqueChainFallback,
+					false, "", false, effEnt.pendQuote,
+				)
+			}
+		}
+		prevSegLineExitKnown = false
+		prevSegLineExitLogfmt = false
+	}
+	rebuiltContribs := make([]bool, retainedCount)
+	rebuiltAppliedSpans := make([][]diagSpan, retainedCount)
+	rebuiltAppliedCross := make([]bool, retainedCount)
+	for k := range retainedCount {
+		ent := allLines[k]
+		rebuiltContribs[k] = ent.collapsedPrefixContrib ||
+			(!ent.suppress && !ent.collapsedIntoNext && (!isPureRedactedMarker(rebuiltLines[k]) || ent.trimmedTail || ent.collapsedPrefixLen > 0))
+		if !ent.collapsedIntoNext {
+			if len(extraByLine[k]) > 0 {
+				rebuiltAppliedSpans[k] = mergeSortedDiagIntervals(slices.Clone(extraByLine[k]))
+			}
+			rebuiltAppliedCross[k] = crossesNext[k]
 		}
 	}
 
 	rebuiltBuf := make([]byte, 0, max(0, segEnd-segStart))
-	var rebuiltBarriers []int
+	var rebuiltBarriers []diagQuoteBarrier
 	var rebuiltMeta []diagRetainedLineMeta
-	appendBarrier := func(pos int) {
-		if pos > 0 && (len(rebuiltBarriers) == 0 || pos > rebuiltBarriers[len(rebuiltBarriers)-1]) {
-			rebuiltBarriers = append(rebuiltBarriers, pos)
-		}
+	rebuiltLineMetaIdx := make([]int, retainedCount)
+	for i := range rebuiltLineMetaIdx {
+		rebuiltLineMetaIdx[i] = -1
+	}
+	appendBarrier := func(br diagQuoteBarrier) {
+		rebuiltBarriers = appendDiagQuoteBarrierSorted(rebuiltBarriers, br)
 	}
 	prevCrossed := false
+	prevChainHadOpenQuote := false
 	spanClosedQuote := false
 	prevQuoteBarrier := false
+	prevQuoteBarrierKnown := false
+	prevQuoteBarrierLogfmt := false
 	for k := 0; k < retainedCount; k++ {
-		if allLines[k].suppress {
+		if allLines[k].suppress || allLines[k].collapsedIntoNext {
 			if allLines[k].quoteBarrierAfter {
 				prevQuoteBarrier = true
+				prevQuoteBarrierKnown = allLines[k].quoteBarrierKnown
+				prevQuoteBarrierLogfmt = allLines[k].quoteBarrierLogfmt
 			}
 			if !crossesNext[k] {
 				if prevQuoteBarrier {
-					appendBarrier(len(rebuiltBuf))
+					appendBarrier(diagQuoteBarrier{
+						pos:               len(rebuiltBuf),
+						enterLogfmtKnown:  prevQuoteBarrierKnown,
+						enterLogfmtQuoted: prevQuoteBarrierLogfmt,
+					})
 					prevQuoteBarrier = false
+					prevQuoteBarrierKnown = false
+					prevQuoteBarrierLogfmt = false
 				}
 				spanClosedQuote = false
+				prevChainHadOpenQuote = false
+			} else if allLines[k].exitQuote != diagOpenQuoteNone || allLines[k].pendQuote != diagOpenQuoteNone || allLines[k].pendLogfmt || allLines[k].fromRetained || allLines[k].trimmedTail || (allLines[k].overlapPreserved && !isCleanOverlapCollapsedHead(k)) {
+				prevChainHadOpenQuote = true
 			}
-			prevCrossed = crossesNext[k]
+			prevCrossed = prevCrossed && crossesNext[k]
 			continue
 		}
-		if len(extraByLine[k]) > 0 && allLines[k].pendQuote != diagOpenQuoteNone &&
-			allLines[k].exitQuote == diagOpenQuoteNone && !allLines[k].inPEM &&
-			(!isFreshDiagStructuredRecordLine(allLines[k].rawLine) || !isFreshDiagStructuredRecordLine(rebuiltLines[k])) {
-			spanClosedQuote = true
+		effRaw, effPEMOff, effPEMClosed := effectiveNonPEMDiagLine(allLines[k].rawLine, allLines[k].inPEM)
+		effExtra := shiftDiagSpansByOffset(extraByLine[k], effPEMOff)
+		extraClosedPendQuote := false
+		if len(extraByLine[k]) > 0 && (allLines[k].pendQuote != diagOpenQuoteNone || ((prevCrossed || (k > 0 && crossesNext[k-1])) && prevChainHadOpenQuote)) &&
+			effPEMClosed &&
+			(allLines[k].trimmedTail || !isFreshDiagStructuredRecordLine(effRaw) || !isFreshDiagStructuredRecordLine(rebuiltLines[k])) {
+			if len(effExtra) > 0 && allLines[k].pendQuote != diagOpenQuoteNone {
+				if cs, ce, ok := pendingQuoteClosedInLine(effRaw, allLines[k].pendQuote); ok && spansCoverRange(effExtra, cs, ce) {
+					spanClosedQuote = true
+					extraClosedPendQuote = true
+				}
+			}
+			if allLines[k].exitQuote == diagOpenQuoteNone {
+				spanClosedQuote = true
+			}
 		}
 		lineClean := rebuiltLines[k]
 		barrierAtCollapseEnd := -1
-		if prevCrossed && bytes.HasSuffix(rebuiltBuf, []byte("[REDACTED]\n")) && strings.HasPrefix(lineClean, "[REDACTED]") {
+		emittedMidCollapseBarrier := false
+		emittedMidCollapseKnown := false
+		unknownCollapsedLead := (prevCrossed || (k > 0 && crossesNext[k-1])) && !crossChainLeadKnown[k] && len(effExtra) > 0 && effExtra[0].start == 0
+		computeLeadingRedactionBarrierState := func() (known, atLogfmt bool) {
+			if unknownCollapsedLead {
+				return false, false
+			}
+			if effPEMClosed &&
+				!allLines[k].trimmedTail &&
+				!allLines[k].fromRetained &&
+				!allLines[k].overlapPreserved &&
+				!cPrefTainted[k] &&
+				allLines[k].collapsedPrefixLen == 0 &&
+				(!prevQuoteBarrier || prevQuoteBarrierKnown) {
+				if rebuiltLeadExitKnown[k] {
+					return true, rebuiltLeadExitLogfmt[k]
+				}
+				if crossChainLeadKnown[k] && len(effExtra) > 0 && effExtra[0].start == 0 {
+					prefixEnd := max(0, min(len(effRaw), effExtra[0].end))
+					entryInLogfmt, _ := computeEffEntryLogfmt(allLines[k].rawLine, allLines[k].inPEM, allLines[k].pendQuote, allLines[k].pendLogfmt)
+					return true, computeLineExitLogfmtQuoted(effRaw[:prefixEnd], entryInLogfmt)
+				}
+			}
+			return false, false
+		}
+		maybeEmitMidCollapseBarrier := func(collapseEnd int) (bool, bool) {
+			leadMLen := leadingRedactedMarkerLen(lineClean)
+			if collapseEnd <= 0 || leadMLen == 0 || len(lineClean) <= leadMLen {
+				return false, false
+			}
+			if !prevQuoteBarrier && (!spanClosedQuote || (!extraClosedPendQuote && crossesNext[k])) && !unknownCollapsedLead {
+				return false, false
+			}
+			known, atLogfmt := computeLeadingRedactionBarrierState()
+			appendBarrier(diagQuoteBarrier{
+				pos:               collapseEnd,
+				enterLogfmtKnown:  known,
+				enterLogfmtQuoted: atLogfmt,
+			})
+			prevQuoteBarrier = false
+			prevQuoteBarrierKnown = false
+			prevQuoteBarrierLogfmt = false
+			spanClosedQuote = false
+			return true, known
+		}
+		canConsumeLeadingRedaction := allLines[k].collapsedPrefixLen == 0 || cPrefTainted[k]
+		leadingRedactedEligible := strings.HasPrefix(lineClean, "[REDACTED]") && canConsumeLeadingRedaction
+		if prevCrossed && bytes.HasSuffix(rebuiltBuf, []byte("[REDACTED]\n")) && leadingRedactedEligible {
 			// Collapse consecutive full-line spans from one multiline literal across retained lines.
 			rebuiltBuf = rebuiltBuf[:len(rebuiltBuf)-1]
 			barrierAtCollapseEnd = len(rebuiltBuf)
+			emittedMidCollapseBarrier, emittedMidCollapseKnown = maybeEmitMidCollapseBarrier(barrierAtCollapseEnd)
 			rebuiltBuf = append(rebuiltBuf, lineClean[len("[REDACTED]"):]...)
+			emittedFromLine := false
+			emittedFromLineKnown := false
 			for _, relBr := range rebuiltLineBarriers[k] {
-				if relBr > len("[REDACTED]") {
-					appendBarrier(barrierAtCollapseEnd + (relBr - len("[REDACTED]")))
+				allowLineEndBarrier := len(lineClean) > len("[REDACTED]") || !crossesNext[k]
+				if relBr.pos > len("[REDACTED]") || (allowLineEndBarrier && relBr.pos == len("[REDACTED]") &&
+					((!unknownCollapsedLead && (!emittedMidCollapseBarrier || (!emittedMidCollapseKnown && relBr.enterLogfmtKnown))) ||
+						(unknownCollapsedLead && !emittedMidCollapseBarrier && !relBr.enterLogfmtKnown))) {
+					appendBarrier(diagQuoteBarrier{
+						pos:               barrierAtCollapseEnd + (relBr.pos - len("[REDACTED]")),
+						enterLogfmtKnown:  relBr.enterLogfmtKnown,
+						enterLogfmtQuoted: relBr.enterLogfmtQuoted,
+					})
+					if relBr.pos == len("[REDACTED]") {
+						emittedFromLine = true
+						emittedFromLineKnown = emittedFromLineKnown || relBr.enterLogfmtKnown
+					}
 				}
 			}
+			if !crossesNext[k] && len(lineClean) == len("[REDACTED]") && emittedFromLine && emittedFromLineKnown && !emittedMidCollapseBarrier {
+				emittedMidCollapseBarrier = true
+				emittedMidCollapseKnown = true
+				prevQuoteBarrier = false
+				prevQuoteBarrierKnown = false
+				prevQuoteBarrierLogfmt = false
+				spanClosedQuote = false
+			}
 			if len(rebuiltMeta) > 0 {
-				rebuiltMeta[len(rebuiltMeta)-1].cleanEnd = int32(segStart + len(rebuiltBuf) + 1)
-				rebuiltMeta[len(rebuiltMeta)-1].exitQuote = allLines[k].exitQuote
+				last := &rebuiltMeta[len(rebuiltMeta)-1]
+				rebuiltLineMetaIdx[k] = len(rebuiltMeta) - 1
+				last.cleanEnd = int32(segStart + len(rebuiltBuf) + 1)
+				last.exitQuote = allLines[k].exitQuote
+				last.collapsedPrefixLen = int32(barrierAtCollapseEnd - len("[REDACTED]") - (int(last.cleanStart) - segStart))
+				if allLines[k].metaMinID > 0 && (last.minID == 0 || allLines[k].metaMinID < last.minID) {
+					last.minID = allLines[k].metaMinID
+				}
+				if allLines[k].metaMaxID > last.maxID {
+					last.maxID = allLines[k].metaMaxID
+				}
 			}
 		} else {
 			lineBufStart := len(rebuiltBuf)
-			if strings.HasPrefix(lineClean, "[REDACTED]") {
-				barrierAtCollapseEnd = len(rebuiltBuf) + len("[REDACTED]")
+			leadMLen := leadingRedactedMarkerLen(lineClean)
+			if canConsumeLeadingRedaction && leadMLen > 0 {
+				barrierAtCollapseEnd = len(rebuiltBuf) + leadMLen
+				emittedMidCollapseBarrier, emittedMidCollapseKnown = maybeEmitMidCollapseBarrier(barrierAtCollapseEnd)
 			}
-			rebuiltBuf = append(rebuiltBuf, lineClean...)
-			for _, relBr := range rebuiltLineBarriers[k] {
-				if relBr > 0 && relBr <= len(lineClean) {
-					appendBarrier(lineBufStart + relBr)
+			emittedStartBarrier := false
+			emittedStartKnown := false
+			if !emittedMidCollapseBarrier && (prevQuoteBarrier || spanClosedQuote) {
+				if canConsumeLeadingRedaction && leadMLen > 0 {
+					if len(effExtra) > 0 && effExtra[0].start == 0 {
+						known, atLogfmt := computeLeadingRedactionBarrierState()
+						appendBarrier(diagQuoteBarrier{
+							pos:               lineBufStart + leadMLen,
+							enterLogfmtKnown:  known,
+							enterLogfmtQuoted: atLogfmt,
+						})
+						emittedStartBarrier = true
+					} else if allLines[k].exitQuote != diagOpenQuoteNone {
+						emittedStartKnown = prevQuoteBarrier && prevQuoteBarrierKnown
+						appendBarrier(diagQuoteBarrier{
+							pos:               lineBufStart,
+							enterLogfmtKnown:  emittedStartKnown,
+							enterLogfmtQuoted: prevQuoteBarrier && prevQuoteBarrierLogfmt,
+						})
+						emittedStartBarrier = true
+					}
+				} else {
+					emittedStartKnown = prevQuoteBarrier && prevQuoteBarrierKnown
+					appendBarrier(diagQuoteBarrier{
+						pos:               lineBufStart,
+						enterLogfmtKnown:  emittedStartKnown,
+						enterLogfmtQuoted: prevQuoteBarrier && prevQuoteBarrierLogfmt,
+					})
+					emittedStartBarrier = true
+				}
+				if emittedStartBarrier {
+					prevQuoteBarrier = false
+					prevQuoteBarrierKnown = false
+					prevQuoteBarrierLogfmt = false
+					spanClosedQuote = false
 				}
 			}
+			rebuiltBuf = append(rebuiltBuf, lineClean...)
+			skipLineStartCross := k > 0 && crossesNext[k-1] && canConsumeLeadingRedaction && (strings.HasPrefix(lineClean, "[REDACTED]") || strings.HasPrefix(lineClean, "[REDACTED_PRIVATE_KEY]"))
+			for _, relBr := range rebuiltLineBarriers[k] {
+				if relBr.pos >= 0 && relBr.pos <= len(lineClean) {
+					if relBr.pos == 0 && skipLineStartCross {
+						continue
+					}
+					absPos := lineBufStart + relBr.pos
+					if emittedMidCollapseBarrier && absPos == barrierAtCollapseEnd && (emittedMidCollapseKnown || unknownCollapsedLead || !relBr.enterLogfmtKnown) {
+						continue
+					}
+					if unknownCollapsedLead && leadMLen > 0 && absPos == lineBufStart+leadMLen {
+						relBr.enterLogfmtKnown = false
+						relBr.enterLogfmtQuoted = false
+					}
+					if emittedStartBarrier && absPos == lineBufStart && emittedStartKnown && !relBr.enterLogfmtKnown {
+						continue
+					}
+					appendBarrier(diagQuoteBarrier{
+						pos:               absPos,
+						enterLogfmtKnown:  relBr.enterLogfmtKnown,
+						enterLogfmtQuoted: relBr.enterLogfmtQuoted,
+					})
+				}
+			}
+			rebuiltLineMetaIdx[k] = len(rebuiltMeta)
+			metaCPrefLen := 0
+			if cPrefCleanLen[k] > 0 && len(lineClean) >= cPrefCleanLen[k] {
+				metaCPrefLen = cPrefCleanLen[k]
+			} else if !cPrefTainted[k] &&
+				allLines[k].collapsedPrefixLen > 0 &&
+				len(lineClean) >= allLines[k].collapsedPrefixLen &&
+				len(allLines[k].cleanLine) >= allLines[k].collapsedPrefixLen &&
+				lineClean[:allLines[k].collapsedPrefixLen] == allLines[k].cleanLine[:allLines[k].collapsedPrefixLen] {
+				metaCPrefLen = allLines[k].collapsedPrefixLen
+			}
 			rebuiltMeta = append(rebuiltMeta, diagRetainedLineMeta{
-				cleanStart: int32(segStart + lineBufStart),
-				cleanEnd:   int32(segStart + len(rebuiltBuf) + 1),
-				inPEM:      allLines[k].inPEM,
-				pendQuote:  allLines[k].pendQuote,
-				exitQuote:  allLines[k].exitQuote,
+				cleanStart:         int32(segStart + lineBufStart),
+				cleanEnd:           int32(segStart + len(rebuiltBuf) + 1),
+				minID:              allLines[k].metaMinID,
+				maxID:              allLines[k].metaMaxID,
+				inPEM:              allLines[k].inPEM,
+				pendQuote:          allLines[k].pendQuote,
+				exitQuote:          allLines[k].exitQuote,
+				collapsedPrefixLen: int32(metaCPrefLen),
 			})
 		}
 		rebuiltBuf = append(rebuiltBuf, '\n')
 		if !crossesNext[k] {
-			if allLines[k].quoteBarrierAfter {
-				appendBarrier(len(rebuiltBuf))
-			} else if prevQuoteBarrier || (spanClosedQuote && (allLines[k].exitQuote == diagOpenQuoteNone || (barrierAtCollapseEnd > 0 && len(lineClean) > len("[REDACTED]")))) {
-				if barrierAtCollapseEnd > 0 && len(lineClean) > len("[REDACTED]") {
-					appendBarrier(barrierAtCollapseEnd)
-				} else if allLines[k].exitQuote == diagOpenQuoteNone {
-					appendBarrier(len(rebuiltBuf))
+			switch {
+			case allLines[k].quoteBarrierAfter:
+				known := allLines[k].quoteBarrierKnown && !cPrefUntrustedByLine[k] && !unknownCollapsedLead
+				quoted := known && allLines[k].quoteBarrierLogfmt
+				appendBarrier(diagQuoteBarrier{
+					pos:               len(rebuiltBuf),
+					enterLogfmtKnown:  known,
+					enterLogfmtQuoted: quoted,
+				})
+			case !emittedMidCollapseBarrier && (prevQuoteBarrier || spanClosedQuote) && allLines[k].exitQuote == diagOpenQuoteNone:
+				known, atLogfmt := computeLeadingRedactionBarrierState()
+				mLen := leadingRedactedMarkerLen(lineClean)
+				useLeadExitBarrier := canConsumeLeadingRedaction && mLen > 0 && mLen == len(lineClean) && len(effExtra) > 0 && effExtra[0].start == 0
+				if !useLeadExitBarrier {
+					known = effPEMClosed &&
+						!allLines[k].trimmedTail &&
+						!allLines[k].fromRetained &&
+						!allLines[k].overlapPreserved &&
+						!cPrefTainted[k] &&
+						allLines[k].collapsedPrefixLen == 0 &&
+						(!prevQuoteBarrier || prevQuoteBarrierKnown) &&
+						(len(effExtra) == 0 || effExtra[0].start > 0 || crossChainLeadKnown[k])
+					atLogfmt = false
+					if known {
+						entryInLogfmt, _ := computeEffEntryLogfmtWithFreshRecordCheck(allLines[k].rawLine, allLines[k].inPEM, allLines[k].pendQuote, allLines[k].pendLogfmt, !allLines[k].trimmedTail)
+						atLogfmt = computeLineExitLogfmtQuoted(effRaw, entryInLogfmt)
+					}
 				}
+				appendBarrier(diagQuoteBarrier{
+					pos:               len(rebuiltBuf),
+					enterLogfmtKnown:  known,
+					enterLogfmtQuoted: atLogfmt,
+				})
+			case !emittedMidCollapseBarrier && canConsumeLeadingRedaction && unknownCollapsedLead &&
+				(prevChainHadOpenQuote || allLines[k].pendQuote != diagOpenQuoteNone || allLines[k].exitQuote != diagOpenQuoteNone || allLines[k].pendLogfmt || segEntryInLogfmt || allLines[k].fromRetained || allLines[k].trimmedTail):
+				appendBarrier(diagQuoteBarrier{
+					pos:               len(rebuiltBuf),
+					enterLogfmtKnown:  false,
+					enterLogfmtQuoted: false,
+				})
 			}
 			prevQuoteBarrier = false
+			prevQuoteBarrierKnown = false
+			prevQuoteBarrierLogfmt = false
 			spanClosedQuote = false
-		} else if allLines[k].quoteBarrierAfter {
-			prevQuoteBarrier = true
+			prevChainHadOpenQuote = false
+		} else {
+			if allLines[k].exitQuote != diagOpenQuoteNone || allLines[k].pendQuote != diagOpenQuoteNone || allLines[k].pendLogfmt || allLines[k].fromRetained || allLines[k].trimmedTail || allLines[k].overlapPreserved {
+				prevChainHadOpenQuote = true
+			}
+			if allLines[k].quoteBarrierAfter {
+				prevQuoteBarrier = true
+				prevQuoteBarrierKnown = allLines[k].quoteBarrierKnown && !cPrefUntrustedByLine[k] && !unknownCollapsedLead
+				prevQuoteBarrierLogfmt = prevQuoteBarrierKnown && allLines[k].quoteBarrierLogfmt
+			}
 		}
 		prevCrossed = crossesNext[k]
 	}
@@ -1902,22 +6064,612 @@ func sanitizeSegmentWithMultilineRecoveryDetailed(
 	var rebuiltStr string
 	if len(rebuiltBuf) > 0 {
 		rebuiltStr = string(rebuiltBuf)
-		outStr, rebuiltBarriers = sanitizeRetainedSegmentWithQuoteBarriersMapped(
+		rebuiltBarriers = injectSingleLineQuoteSecretUnknownBarriers(rebuiltStr, rebuiltBarriers, segEntryInLogfmt, preparedSecrets, singlePreparedSecrets, redactedExporterForms)
+		outStr, rebuiltBarriers, rebuiltMeta, rebuiltLineMetaIdx = sanitizeRetainedSegmentWithTypedQuoteBarriersAndMeta(
 			rebuiltStr,
 			rebuiltBarriers,
+			segStart,
+			rebuiltMeta,
+			rebuiltLineMetaIdx,
+			segEntryInLogfmt,
 			preparedSecrets,
 			redactedExporterForms,
 		)
-	}
-	if outStr != rebuiltStr {
-		rebuiltMeta = buildPlainRetainedLineMeta(segStart, outStr)
+		curExitKnown := segStart == 0
+		curExitQuoted := curExitKnown && segEntryInLogfmt
+		rbIdx := 0
+		for i := range rebuiltMeta {
+			relStart := int(rebuiltMeta[i].cleanStart) - segStart
+			relEnd := int(rebuiltMeta[i].cleanEnd) - segStart
+			hasLineBarrier := false
+			for rbIdx < len(rebuiltBarriers) && rebuiltBarriers[rbIdx].pos < relStart {
+				rbIdx++
+			}
+			for rbIdx < len(rebuiltBarriers) && rebuiltBarriers[rbIdx].pos <= relEnd {
+				hasLineBarrier = true
+				rbIdx++
+			}
+			if curExitKnown && relStart >= 0 && relEnd <= len(outStr) && relEnd > relStart &&
+				!rebuiltMeta[i].inPEM && rebuiltMeta[i].pendQuote == diagOpenQuoteNone && rebuiltMeta[i].exitQuote == diagOpenQuoteNone &&
+				!hasLineBarrier {
+				lineBody := strings.TrimSuffix(outStr[relStart:relEnd], "\n")
+				if !strings.Contains(lineBody, "[REDACTED") {
+					curExitQuoted = stepLogfmtQuotedSlice(lineBody, curExitQuoted, true)
+					rebuiltMeta[i].exitLogfmtKnown = true
+					rebuiltMeta[i].exitLogfmt = curExitQuoted
+					continue
+				}
+			}
+			curExitKnown = false
+			curExitQuoted = false
+		}
 	}
 	if !hasPending {
-		return outStr, pendingClean, false, false, rebuiltBarriers, rebuiltMeta, lastMatchedSegIdx
+		return outStr, pendingClean, false, false, rebuiltBarriers, rebuiltMeta, lastMatchedSegIdx, rebuiltLineMetaIdx, diagPendingCollapseMeta{
+			collapsedContribs:     rebuiltContribs,
+			collapsedAppliedSpans: rebuiltAppliedSpans,
+			collapsedAppliedCross: rebuiltAppliedCross,
+			segLineAllIdx:         segLineAllIdx,
+		}
 	}
-	pendingOut := rebuiltLines[retainedCount]
+	pendingIdx := retainedCount
+	pendingOut := rebuiltLines[pendingIdx]
 	crossFromRetained := prevCrossed && strings.HasSuffix(outStr, "[REDACTED]\n") && strings.HasPrefix(pendingOut, "[REDACTED]")
-	return outStr, pendingOut, true, crossFromRetained, rebuiltBarriers, rebuiltMeta, lastMatchedSegIdx
+	pendCollapse := diagPendingCollapseMeta{
+		collapsedContribs:     rebuiltContribs,
+		collapsedAppliedSpans: rebuiltAppliedSpans,
+		collapsedAppliedCross: rebuiltAppliedCross,
+		segLineAllIdx:         segLineAllIdx,
+	}
+	if prevQuoteBarrier || spanClosedQuote {
+		pendCollapse.prevBarrier = true
+		pendCollapse.prevBarrierKnown = !prevQuoteBarrier || prevQuoteBarrierKnown
+		pendCollapse.prevBarrierLogfmt = prevQuoteBarrier && prevQuoteBarrierLogfmt
+		pendCollapse.prevBarrierFromAfter = prevQuoteBarrier
+	}
+	if segEndsUnknownAtEOF(outStr, rebuiltBarriers) {
+		pendCollapse.prevBarrier = true
+		pendCollapse.prevBarrierKnown = false
+		pendCollapse.prevBarrierLogfmt = false
+		pendCollapse.prevBarrierFromAfter = false
+		if !crossFromRetained && len(extraByLine[pendingIdx]) == 0 &&
+			!allLines[pendingIdx].inPEM && !allLines[pendingIdx].suppress &&
+			!allLines[pendingIdx].pendBearer && !allLines[pendingIdx].pendFold &&
+			allLines[pendingIdx].pendQuote == diagOpenQuoteNone {
+			if sanPending, ok := reSanitizePendingAfterUnknownEOF(pendingRaw, preparedSecrets, redactedExporterForms); ok {
+				pendingOut = sanPending
+			}
+		}
+	}
+	if len(extraByLine[pendingIdx]) > 0 {
+		pendEffRaw, pendPEMOff, pendPEMClosed := effectiveNonPEMDiagLine(allLines[pendingIdx].rawLine, allLines[pendingIdx].inPEM)
+		if pendPEMClosed {
+			pendEffExtra := shiftDiagSpansByOffset(extraByLine[pendingIdx], pendPEMOff)
+			if len(pendEffExtra) > 0 {
+				if pendEffExtra[0].start == 0 {
+					pendCollapse.extraStartZeroEnd = pendEffExtra[0].end + pendPEMOff
+				}
+				if cs, ce, ok := pendingQuoteClosedInLine(pendEffRaw, allLines[pendingIdx].pendQuote); ok && spansCoverRange(pendEffExtra, cs, ce) {
+					pendCollapse.extraClosedPendQuote = true
+				}
+			}
+		} else if extraByLine[pendingIdx][0].start == 0 {
+			pendCollapse.extraStartZeroEnd = extraByLine[pendingIdx][0].end
+		}
+	}
+	return outStr, pendingOut, true, crossFromRetained, rebuiltBarriers, rebuiltMeta, lastMatchedSegIdx, rebuiltLineMetaIdx, pendCollapse
+}
+
+func splitDiagLinesKeepNL(s string) []string {
+	if s == "" {
+		return nil
+	}
+	lines := strings.SplitAfter(s, "\n")
+	if lines[len(lines)-1] == "" {
+		return lines[:len(lines)-1]
+	}
+	return lines
+}
+
+func isPureRedactedMarker(s string) bool {
+	return s == "[REDACTED]" || s == "[REDACTED_PRIVATE_KEY]"
+}
+
+func matchesCrossOmittedFirstLineOut(candOut, rawTarget, sanitTarget string) bool {
+	if strings.HasSuffix(candOut, rawTarget) {
+		return true
+	}
+	if sanitTarget != "" && sanitTarget != rawTarget && strings.HasSuffix(candOut, sanitTarget) {
+		return !isPureRedactedMarker(sanitTarget) || candOut == sanitTarget || !isASCIIWordByte(candOut[len(candOut)-len(sanitTarget)-1])
+	}
+	return false
+}
+
+func matchesCrossOmittedLastLineOut(candOut, rawTarget, sanitTarget string) bool {
+	if strings.HasPrefix(candOut, rawTarget) {
+		return true
+	}
+	return sanitTarget != "" && sanitTarget != rawTarget && strings.HasPrefix(candOut, sanitTarget)
+}
+
+func matchesCrossOmittedExactLineOut(candOut, rawTarget, sanitTarget string) bool {
+	return candOut == rawTarget || (sanitTarget != "" && sanitTarget != rawTarget && candOut == sanitTarget)
+}
+
+func appendCrossOmittedSpan(segOut string, spans []diagSpan, start, end int) []diagSpan {
+	if start < 0 {
+		start = 0
+	}
+	if end < start {
+		end = start
+	}
+	if end > len(segOut) {
+		end = len(segOut)
+	}
+	const marker = "[REDACTED]"
+	if start >= len(marker) && segOut[start-len(marker):start] == marker {
+		start -= len(marker)
+	}
+	if end+len(marker) <= len(segOut) && segOut[end:end+len(marker)] == marker {
+		end += len(marker)
+	}
+	return append(spans, diagSpan{start: start, end: end, kind: diagSpanCred, repl: marker})
+}
+
+func safeCrossOmittedFirstMatchStart(
+	candRaw string,
+	ent diagRawLineEntry,
+	hasRawEnt bool,
+	pre diagPreMatchedEntry,
+	firstClean, spec0, sanit0 string,
+	preparedSecrets, redactedExporterForms []string,
+) int {
+	if spec0 == "" {
+		return len(firstClean)
+	}
+	if strings.HasSuffix(firstClean, spec0) {
+		return len(firstClean) - len(spec0)
+	}
+	if sanit0 != "" && sanit0 != spec0 && strings.HasSuffix(firstClean, sanit0) {
+		return len(firstClean) - len(sanit0)
+	}
+	hasSafe := pre.hasSafePrefix
+	safePrefix := pre.safeCleanPrefix
+	if !hasSafe && hasRawEnt && !ent.trimmedTail && !ent.suppress && !ent.overlapPreserved && !ent.collapsedIntoNext {
+		hasSafe, safePrefix = computeFirstLineSafePrefix(
+			candRaw, ent.inPEM, ent.pendBearer, ent.pendFold, ent.pendQuote, ent.pendLogfmt,
+			spec0, preparedSecrets, redactedExporterForms,
+		)
+	}
+	if hasSafe && strings.HasPrefix(firstClean, safePrefix) {
+		rem := firstClean[len(safePrefix):]
+		switch rem {
+		case "[REDACTED]", "[REDACTED_PRIVATE_KEY]":
+			return len(safePrefix)
+		case "":
+			if strings.HasSuffix(safePrefix, "[REDACTED]") {
+				return len(safePrefix) - len("[REDACTED]")
+			}
+			if strings.HasSuffix(safePrefix, "[REDACTED_PRIVATE_KEY]") {
+				return len(safePrefix) - len("[REDACTED_PRIVATE_KEY]")
+			}
+		}
+	}
+	return 0
+}
+
+func findSegMetaIdxForTargetID(meta []diagRetainedLineMeta, targetID int32) int {
+	if len(meta) == 0 || targetID <= 0 {
+		return -1
+	}
+	lo, hi := 0, len(meta)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if meta[mid].maxID >= targetID {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return lo
+}
+
+func applyOverlongCrossOmittedRedactions(
+	segOuts []string,
+	segRaws [][]diagRawLineEntry,
+	segMetas [][]diagRetainedLineMeta,
+	omittedMarkers []diagOmittedRange,
+	hasPending bool,
+	pendingRaw string,
+	pendingClean string,
+	curSegID int,
+	specs []overlongMultilineSpec,
+	preparedSecrets, redactedExporterForms []string,
+) ([]string, string) {
+	if len(specs) == 0 || len(omittedMarkers) == 0 {
+		return segOuts, pendingClean
+	}
+	type segMatchEdit struct {
+		segIdx          int
+		lineCount       int
+		partialLast     bool
+		lastPrefix      string
+		lastSanitPrefix string
+		rawLastMatched  bool
+		rawLastLine     string
+	}
+	type segLineSliceInfo struct {
+		loaded  bool
+		lines   []string
+		offsets []int
+	}
+	segInfo := make([]segLineSliceInfo, len(segOuts))
+	loadSegLines := func(s int) ([]string, []int) {
+		if !segInfo[s].loaded {
+			segInfo[s].loaded = true
+			lines := splitDiagLinesKeepNL(segOuts[s])
+			offsets := make([]int, len(lines))
+			off := 0
+			for idx, ln := range lines {
+				offsets[idx] = off
+				off += len(ln)
+			}
+			segInfo[s].lines = lines
+			segInfo[s].offsets = offsets
+		}
+		return segInfo[s].lines, segInfo[s].offsets
+	}
+	specSanitAt := func(spec overlongMultilineSpec, idx int) string {
+		if idx >= 0 && idx < len(spec.sanitLines) {
+			return spec.sanitLines[idx]
+		}
+		return ""
+	}
+	diagMarkerPreMatched := func(m diagOmittedRange, specIdx, kFirst int) (diagPreMatchedEntry, bool) {
+		if specIdx >= 0 && specIdx < len(m.preMatched) && kFirst >= 0 && kFirst < len(m.preMatched[specIdx]) && m.preMatched[specIdx][kFirst].matched {
+			return m.preMatched[specIdx][kFirst], true
+		}
+		return diagPreMatchedEntry{}, false
+	}
+	segSpans := make([][]diagSpan, len(segOuts))
+	pendingKeepFrom := -1
+	pendingLine := strings.TrimSuffix(pendingRaw, "\r")
+	for specListIdx, spec := range specs {
+		L := len(spec.lines)
+		if L < 2 {
+			continue
+		}
+		for mStart := 0; mStart < len(omittedMarkers); mStart++ {
+			for kFirst := 0; kFirst < L; kFirst++ {
+				patID := spec.linePatIDs[kFirst]
+				if !diagResultMatchesAt(omittedMarkers[mStart].omittedCross, kFirst, L, patID) {
+					continue
+				}
+				// Verify all lines before kFirst back into segment mStart against original rawLines,
+				// pre-omission snapshots (for evicted segRaws[mStart]), or un-mutated segOuts.
+				matchedBefore := true
+				segBeforeLinesToRedact := 0
+				var preEntry diagPreMatchedEntry
+				var hasFirstRawEnt bool
+				var firstRawEnt diagRawLineEntry
+				var targetFirstMetaID int32
+				if kFirst > 0 {
+					rawList := segRaws[mStart]
+					if entPre, ok := diagMarkerPreMatched(omittedMarkers[mStart], specListIdx, kFirst); ok {
+						preEntry = entPre
+						targetFirstMetaID = entPre.firstMetaID
+						if rIdx := len(rawList) - kFirst; rIdx >= 0 && rawList[rIdx].metaID == targetFirstMetaID {
+							hasFirstRawEnt = true
+							firstRawEnt = rawList[rIdx]
+						}
+					} else {
+						for off := 1; off <= kFirst; off++ {
+							specIdx := kFirst - off
+							target := spec.lines[specIdx]
+							sanitTarget := specSanitAt(spec, specIdx)
+							rIdx := len(rawList) - off
+							if rIdx >= 0 && (rIdx != 0 || !rawList[0].trimmedTail || (off == kFirst && len(rawList[0].rawLine) >= len(target))) {
+								candRaw := rawList[rIdx].rawLine
+								if off == kFirst {
+									if !strings.HasSuffix(candRaw, target) {
+										matchedBefore = false
+										break
+									}
+									hasFirstRawEnt = true
+									firstRawEnt = rawList[rIdx]
+									targetFirstMetaID = rawList[rIdx].metaID
+								} else if candRaw != target {
+									matchedBefore = false
+									break
+								}
+								continue
+							}
+							ol, _ := loadSegLines(mStart)
+							oIdx := len(ol) - off
+							if oIdx < 0 {
+								matchedBefore = false
+								break
+							}
+							candOut := strings.TrimSuffix(ol[oIdx], "\n")
+							if off == kFirst {
+								if !matchesCrossOmittedFirstLineOut(candOut, target, sanitTarget) {
+									matchedBefore = false
+									break
+								}
+							} else if !matchesCrossOmittedExactLineOut(candOut, target, sanitTarget) {
+								matchedBefore = false
+								break
+							}
+						}
+					}
+					if matchedBefore {
+						segBeforeLinesToRedact = kFirst
+					}
+				}
+				if !matchedBefore {
+					continue
+				}
+
+				// Match lines after kFirst across subsequent omitted markers and/or un-mutated segOutputs.
+				mEnd := mStart
+				k := kFirst + 1
+				consumedSeg := -1
+				var segEdits []segMatchEdit
+				tailPendingMatched := false
+				for k < L {
+					nextM := mEnd + 1
+					mustUseMarker := spec.linePatIDs[k] >= 0 &&
+						(len(spec.lines[k]) > collectorMaxPendingDiagLineBytes ||
+							consumedSeg == nextM ||
+							(nextM < len(omittedMarkers) && len(segRaws[nextM]) == 0 && segOuts[nextM] == ""))
+					if mustUseMarker {
+						if nextM >= len(omittedMarkers) {
+							break
+						}
+						if consumedSeg != nextM && (len(segRaws[nextM]) > 0 || segOuts[nextM] != "") {
+							break
+						}
+						pid := spec.linePatIDs[k]
+						if !diagResultMatchesAt(omittedMarkers[nextM].omittedCross, k, L, pid) {
+							break
+						}
+						mEnd = nextM
+						consumedSeg = -1
+						k++
+						continue
+					}
+					nextSeg := mEnd + 1
+					if consumedSeg == nextSeg || nextSeg >= len(segOuts) || len(spec.lines[k]) > collectorMaxPendingDiagLineBytes {
+						break
+					}
+					rawList := segRaws[nextSeg]
+					segStartOffset := omittedMarkers[nextSeg-1].end
+					useRawList := len(rawList) > 0 && !rawList[0].trimmedTail && rawList[0].cleanStart == segStartOffset
+					var outLines []string
+					var lineCount int
+					if useRawList {
+						lineCount = len(rawList)
+					} else if segOuts[nextSeg] != "" {
+						outLines, _ = loadSegLines(nextSeg)
+						lineCount = len(outLines)
+					}
+					if lineCount == 0 {
+						if hasPending && nextSeg == curSegID && k == L-1 &&
+							(strings.HasPrefix(pendingLine, spec.lines[k]) ||
+								(pendingClean != "" && matchesCrossOmittedLastLineOut(pendingClean, spec.lines[k], specSanitAt(spec, k)))) {
+							tailPendingMatched = true
+							k = L
+						}
+						break
+					}
+					matchedRun := true
+					partialLast := false
+					rawLastMatched := false
+					rawLastLine := ""
+					idx := 0
+					for k < L && idx < lineCount {
+						if len(spec.lines[k]) > collectorMaxPendingDiagLineBytes {
+							break
+						}
+						target := spec.lines[k]
+						sanitTarget := specSanitAt(spec, k)
+						if useRawList {
+							candRaw := rawList[idx].rawLine
+							if k == L-1 {
+								if strings.HasPrefix(candRaw, target) {
+									partialLast = true
+									rawLastMatched = true
+									rawLastLine = candRaw
+									idx++
+									k = L
+								} else {
+									matchedRun = false
+								}
+								break
+							}
+							if candRaw != target {
+								matchedRun = false
+								break
+							}
+						} else {
+							candOut := strings.TrimSuffix(outLines[idx], "\n")
+							if k == L-1 {
+								if matchesCrossOmittedLastLineOut(candOut, target, sanitTarget) {
+									partialLast = true
+									idx++
+									k = L
+								} else {
+									matchedRun = false
+								}
+								break
+							}
+							if !matchesCrossOmittedExactLineOut(candOut, target, sanitTarget) {
+								matchedRun = false
+								break
+							}
+						}
+						idx++
+						k++
+					}
+					if !matchedRun {
+						break
+					}
+					if partialLast {
+						segEdits = append(segEdits, segMatchEdit{
+							segIdx:          nextSeg,
+							lineCount:       idx,
+							partialLast:     true,
+							lastPrefix:      spec.lines[L-1],
+							lastSanitPrefix: specSanitAt(spec, L-1),
+							rawLastMatched:  rawLastMatched,
+							rawLastLine:     rawLastLine,
+						})
+						break
+					}
+					if k == L {
+						break
+					}
+					if spec.linePatIDs[k] >= 0 && (len(spec.lines[k]) > collectorMaxPendingDiagLineBytes || (idx == lineCount && nextSeg < len(omittedMarkers))) {
+						if idx != lineCount {
+							break
+						}
+						if idx > 0 {
+							segEdits = append(segEdits, segMatchEdit{
+								segIdx:    nextSeg,
+								lineCount: idx,
+							})
+						}
+						consumedSeg = nextSeg
+						continue
+					}
+					// k < L and non-overlong: ran out of lines in nextSeg; check trailing pending line.
+					if idx > 0 {
+						segEdits = append(segEdits, segMatchEdit{
+							segIdx:    nextSeg,
+							lineCount: idx,
+						})
+					}
+					if hasPending && nextSeg == curSegID && k == L-1 &&
+						(strings.HasPrefix(pendingLine, spec.lines[k]) ||
+							(pendingClean != "" && matchesCrossOmittedLastLineOut(pendingClean, spec.lines[k], specSanitAt(spec, k)))) {
+						tailPendingMatched = true
+						k = L
+					}
+					break
+				}
+				if k != L {
+					continue
+				}
+
+				if segBeforeLinesToRedact > 1 || (segBeforeLinesToRedact == 1 && spec.lines[0] != "") {
+					ol, offsets := loadSegLines(mStart)
+					if len(ol) > 0 {
+						firstIdx := -1
+						skipFirstSafePrefix := false
+						switch {
+						case targetFirstMetaID > 0 && mStart < len(segMetas) && len(segMetas[mStart]) == len(ol):
+							idx := findSegMetaIdxForTargetID(segMetas[mStart], targetFirstMetaID)
+							if idx >= 0 && idx < len(ol) {
+								firstIdx = idx
+								m := segMetas[mStart][idx]
+								if m.minID > targetFirstMetaID || m.maxID > targetFirstMetaID {
+									skipFirstSafePrefix = true
+								}
+							}
+						case targetFirstMetaID <= 0 || (!hasFirstRawEnt && !preEntry.matched) || mStart >= len(segMetas) || len(segMetas[mStart]) != len(ol):
+							firstIdx = max(0, len(ol)-segBeforeLinesToRedact)
+							skipFirstSafePrefix = true
+						}
+						if firstIdx >= 0 && firstIdx < len(ol) {
+							lastIdx := len(ol) - 1
+							firstClean := strings.TrimSuffix(ol[firstIdx], "\n")
+							lastClean := strings.TrimSuffix(ol[lastIdx], "\n")
+							matchStart := 0
+							if !skipFirstSafePrefix {
+								sanit0 := specSanitAt(spec, 0)
+								candRaw := ""
+								if hasFirstRawEnt {
+									candRaw = firstRawEnt.rawLine
+								}
+								matchStart = safeCrossOmittedFirstMatchStart(
+									candRaw, firstRawEnt, hasFirstRawEnt, preEntry,
+									firstClean, spec.lines[0], sanit0,
+									preparedSecrets, redactedExporterForms,
+								)
+							}
+							segSpans[mStart] = appendCrossOmittedSpan(
+								segOuts[mStart], segSpans[mStart],
+								offsets[firstIdx]+matchStart,
+								offsets[lastIdx]+len(lastClean),
+							)
+						}
+					}
+				}
+				for _, edit := range segEdits {
+					s := edit.segIdx
+					ol, offsets := loadSegLines(s)
+					if len(ol) == 0 || edit.lineCount <= 0 {
+						continue
+					}
+					lastIdx := min(len(ol), edit.lineCount) - 1
+					lastClean := strings.TrimSuffix(ol[lastIdx], "\n")
+					matchEnd := len(lastClean)
+					if edit.partialLast {
+						switch {
+						case edit.lastPrefix == "":
+							matchEnd = 0
+						case strings.HasPrefix(lastClean, edit.lastPrefix):
+							matchEnd = len(edit.lastPrefix)
+						case edit.lastSanitPrefix != "" && edit.lastSanitPrefix != edit.lastPrefix && strings.HasPrefix(lastClean, edit.lastSanitPrefix):
+							matchEnd = len(edit.lastSanitPrefix)
+						case edit.rawLastMatched && len(edit.rawLastLine) >= len(edit.lastPrefix) &&
+							len(lastClean) == len("[REDACTED]")+(len(edit.rawLastLine)-len(edit.lastPrefix)) &&
+							strings.HasPrefix(lastClean, "[REDACTED]") &&
+							strings.HasSuffix(lastClean, edit.rawLastLine[len(edit.lastPrefix):]):
+							matchEnd = len("[REDACTED]")
+						}
+					}
+					segSpans[s] = appendCrossOmittedSpan(
+						segOuts[s], segSpans[s],
+						offsets[0],
+						offsets[lastIdx]+matchEnd,
+					)
+				}
+				if tailPendingMatched && pendingClean != "" {
+					keepFrom := len(pendingClean)
+					sanitLast := specSanitAt(spec, L-1)
+					switch {
+					case spec.lines[L-1] == "":
+						keepFrom = 0
+					case strings.HasPrefix(pendingClean, spec.lines[L-1]):
+						keepFrom = len(spec.lines[L-1])
+					case sanitLast != "" && sanitLast != spec.lines[L-1] && strings.HasPrefix(pendingClean, sanitLast):
+						keepFrom = len(sanitLast)
+					case strings.HasPrefix(pendingLine, spec.lines[L-1]) &&
+						len(pendingClean) == len("[REDACTED]")+(len(pendingLine)-len(spec.lines[L-1])) &&
+						strings.HasPrefix(pendingClean, "[REDACTED]") &&
+						strings.HasSuffix(pendingClean, pendingLine[len(spec.lines[L-1]):]):
+						keepFrom = len("[REDACTED]")
+					}
+					if keepFrom > pendingKeepFrom {
+						pendingKeepFrom = keepFrom
+					}
+				}
+			}
+		}
+	}
+	for s, spans := range segSpans {
+		if len(spans) > 0 {
+			segOuts[s] = applyDiagRedactionSpans(segOuts[s], spans)
+		}
+	}
+	if pendingKeepFrom >= 0 && pendingClean != "" {
+		if pendingKeepFrom <= len(pendingClean) && strings.HasPrefix(pendingClean[pendingKeepFrom:], "[REDACTED]") {
+			pendingKeepFrom += len("[REDACTED]")
+		}
+		pendingClean = "[REDACTED]" + pendingClean[pendingKeepFrom:]
+	}
+	return segOuts, pendingClean
 }
 
 func (b *boundedDiagBuffer) String() string {
@@ -1930,6 +6682,7 @@ func (b *boundedDiagBuffer) String() string {
 	pendingBearer := b.pendingBearer
 	pendingBearerFold := b.pendingBearerFold
 	pendingQuotedSecret := b.pendingQuotedSecret
+	pendingLogfmtQuoted := b.pendingLogfmtQuoted
 	omittedMarkers := slices.Clone(b.omittedMarkers)
 	quoteBarriers := slices.Clone(b.quoteBarriers)
 	retainedMeta := slices.Clone(b.retainedMeta)
@@ -1938,6 +6691,8 @@ func (b *boundedDiagBuffer) String() string {
 	truncated := b.truncated
 	preparedSecrets := b.preparedSecrets
 	multilineSecrets := b.multilineSecrets
+	multilineHasOmitted := b.multilineHasOmittedMarker
+	overlongMLSpecs := b.overlongMLSpecs
 	redactedExporterForms := b.redactedExporterForms
 	b.mu.Unlock()
 
@@ -1945,10 +6700,10 @@ func (b *boundedDiagBuffer) String() string {
 	var pendingClean string
 	var pendingSuppress bool
 	if hasPendingLine {
-		pendingClean, _, _, _, _, pendingSuppress = sanitizePEMLineWithFullPendingState(
+		pendingClean, _, _, _, _, pendingSuppress = sanitizePEMLineWithLogfmtPendingStateAndExtraCredSpans(
 			strings.TrimSuffix(pendingRaw, "\r"),
-			inPEMBlock, pendingBearer, pendingBearerFold, pendingQuotedSecret,
-			preparedSecrets, redactedExporterForms,
+			inPEMBlock, pendingBearer, pendingBearerFold, pendingQuotedSecret, pendingLogfmtQuoted,
+			preparedSecrets, redactedExporterForms, nil,
 		)
 	}
 	pendingCrossed := false
@@ -1967,37 +6722,94 @@ func (b *boundedDiagBuffer) String() string {
 
 	var out strings.Builder
 	if retainedRaw != "" || (hasPendingLine && len(multilineSecrets) > 0) {
+		needSegSlice := len(overlongMLSpecs) > 0 && len(omittedMarkers) > 0
+		var segOuts []string
+		var segRaws [][]diagRawLineEntry
+		var segMetas [][]diagRetainedLineMeta
+		var markerStrs []string
+		if needSegSlice {
+			segOuts = make([]string, len(omittedMarkers)+1)
+			segRaws = make([][]diagRawLineEntry, len(omittedMarkers)+1)
+			segMetas = make([][]diagRetainedLineMeta, len(omittedMarkers)+1)
+			markerStrs = make([]string, len(omittedMarkers))
+		}
 		pos := 0
 		segID := 0
-		for _, m := range omittedMarkers {
+		segEntryInLogfmt := false
+		for i, m := range omittedMarkers {
 			segRaw := takeSegRawLines(segID)
+			var segOut string
+			var segMeta []diagRetainedLineMeta
 			if (m.start > pos && m.start <= len(retainedRaw)) || len(segRaw) > 0 {
-				segOut, _, _, _ := sanitizeSegmentWithMultilineRecovery(
-					retainedRaw, pos, m.start, segRaw,
-					false, "", "", false, false, false, diagOpenQuoteNone, false,
-					quoteBarriers, retainedMeta, preparedSecrets, multilineSecrets, redactedExporterForms,
-				)
-				out.WriteString(segOut)
+				if needSegSlice {
+					segOut, _, _, _, _, segMeta, _, _ = sanitizeSegmentWithMultilineRecoveryDetailed(
+						retainedRaw, pos, m.start, segRaw, segEntryInLogfmt,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						quoteBarriers, retainedMeta, preparedSecrets, multilineSecrets, redactedExporterForms,
+					)
+				} else {
+					segOut, _, _, _ = sanitizeSegmentWithMultilineRecovery(
+						retainedRaw, pos, m.start, segRaw, segEntryInLogfmt,
+						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
+						quoteBarriers, retainedMeta, preparedSecrets, multilineSecrets, redactedExporterForms,
+					)
+				}
 			}
+			var markerStr string
 			if m.start <= m.end && m.end <= len(retainedRaw) {
-				out.WriteString(retainedRaw[m.start:m.end])
+				markerStr = retainedRaw[m.start:m.end]
 				pos = m.end
 			}
+			if needSegSlice {
+				segOuts[i] = segOut
+				segRaws[i] = segRaw
+				segMetas[i] = segMeta
+				markerStrs[i] = markerStr
+			} else {
+				out.WriteString(segOut)
+				out.WriteString(markerStr)
+			}
+			segEntryInLogfmt = m.exitLogfmt || m.exitQuote == diagOpenQuoteEscapedLogfmt
 			segID++
 		}
+		var tailSegOut string
+		var tailSegRaw []diagRawLineEntry
+		var tailSegMeta []diagRetainedLineMeta
 		if pos < len(retainedRaw) || (hasPendingLine && segID == curSegID && len(multilineSecrets) > 0) {
-			segRaw := takeSegRawLines(segID)
+			tailSegRaw = takeSegRawLines(segID)
 			usePending := hasPendingLine && segID == curSegID
-			segOut, rebuiltPending, handledPending, crossed := sanitizeSegmentWithMultilineRecovery(
-				retainedRaw, pos, len(retainedRaw), segRaw,
-				usePending, pendingRaw, pendingClean, inPEMBlock, pendingBearer, pendingBearerFold, pendingQuotedSecret, pendingSuppress,
+			segOut, rebuiltPending, handledPending, crossed, _, segMeta, _, _ := sanitizeSegmentWithMultilineRecoveryDetailed(
+				retainedRaw, pos, len(retainedRaw), tailSegRaw, segEntryInLogfmt,
+				usePending, pendingRaw, pendingClean, inPEMBlock, pendingBearer, pendingBearerFold, pendingQuotedSecret, pendingLogfmtQuoted, pendingSuppress,
 				quoteBarriers, retainedMeta, preparedSecrets, multilineSecrets, redactedExporterForms,
 			)
-			out.WriteString(segOut)
+			tailSegOut = segOut
+			tailSegMeta = segMeta
 			if handledPending {
 				pendingClean = rebuiltPending
 				pendingCrossed = crossed
 			}
+		}
+		if needSegSlice {
+			if segID < len(segOuts) {
+				segOuts[segID] = tailSegOut
+				segRaws[segID] = tailSegRaw
+				segMetas[segID] = tailSegMeta
+			}
+			segOuts, pendingClean = applyOverlongCrossOmittedRedactions(
+				segOuts, segRaws, segMetas, omittedMarkers,
+				hasPendingLine, pendingRaw, pendingClean, curSegID,
+				overlongMLSpecs, preparedSecrets, redactedExporterForms,
+			)
+			for i := 0; i < len(markerStrs); i++ {
+				out.WriteString(segOuts[i])
+				out.WriteString(markerStrs[i])
+			}
+			if len(segOuts) > len(markerStrs) {
+				out.WriteString(segOuts[len(markerStrs)])
+			}
+		} else {
+			out.WriteString(tailSegOut)
 		}
 	}
 	switch {
@@ -2039,7 +6851,19 @@ func (b *boundedDiagBuffer) String() string {
 			}
 		}
 	}
-	return strings.TrimSpace(out.String())
+	res := out.String()
+	if multilineHasOmitted && len(omittedMarkers) > 0 {
+		var omittedSecrets []string
+		for _, s := range multilineSecrets {
+			if strings.Contains(s, "[overlong diagnostic line omitted]") {
+				omittedSecrets = append(omittedSecrets, s)
+			}
+		}
+		if len(omittedSecrets) > 0 {
+			res = applyDiagRedactionSpans(res, collectLiteralSecretSpans(res, omittedSecrets))
+		}
+	}
+	return strings.TrimSpace(res)
 }
 
 func isBearerTokenByte(b byte) bool {
@@ -2208,20 +7032,60 @@ func collectFoldedBearerContinuationSpan(line string) (diagSpan, bool) {
 	if indent >= len(line) {
 		return diagSpan{}, false
 	}
-	for i := indent; i < len(line); i++ {
-		if !isBearerTokenByte(line[i]) {
-			return diagSpan{}, false
+	curEnd := indent
+	for curEnd < len(line) && isBearerTokenByte(line[curEnd]) {
+		curEnd++
+	}
+	if curEnd == indent {
+		return diagSpan{}, false
+	}
+	for curEnd < len(line) && isFoldContinuationBoundary(line, curEnd) {
+		gap := matchBearerFoldedGap(line[curEnd:])
+		if gap == 0 {
+			break
 		}
+		segStart := curEnd + gap
+		segEnd := segStart
+		for segEnd < len(line) && isBearerTokenByte(line[segEnd]) {
+			segEnd++
+		}
+		if segEnd == segStart || !isFoldContinuationBoundary(line, segEnd) {
+			break
+		}
+		curEnd = segEnd
+	}
+	if !isFoldContinuationBoundary(line, curEnd) {
+		return diagSpan{}, false
 	}
 	return diagSpan{
 		start: indent,
-		end:   len(line),
+		end:   curEnd,
 		kind:  diagSpanCred,
 		repl:  "[REDACTED]",
 	}, true
 }
 
+func isBearerTrailerSpaceOnly(s string) bool {
+	for i := 0; i < len(s); {
+		if isHorizontalOrVerticalSpace(s[i]) || s[i] == '\r' || s[i] == '\n' {
+			i++
+			continue
+		}
+		if s[i] == '\\' {
+			if escLen := matchBearerEscapedSepLen(s[i:], true); escLen > 0 {
+				i += escLen
+				continue
+			}
+		}
+		return false
+	}
+	return true
+}
+
 func rawNonPEMTail(line string) string {
+	if !strings.Contains(line, "-----") {
+		return line
+	}
 	locs := reDiagPEMEnd.FindAllStringIndex(line, -1)
 	if len(locs) == 0 {
 		return line
@@ -2288,7 +7152,7 @@ func overlappingSpanDisarmsPendingBearer(rawTail string, bStart, bEnd int, sp di
 	if sp.start >= bEnd || sp.end <= bStart {
 		return false
 	}
-	if sp.end > bEnd && strings.TrimSpace(rawTail[bEnd:sp.end]) != "" {
+	if sp.end > bEnd && !isBearerTrailerSpaceOnly(rawTail[bEnd:sp.end]) {
 		return true
 	}
 	if sp.end < bEnd {
@@ -2309,8 +7173,11 @@ func pendingBearerHeaderSurvives(
 	preparedSecrets, redactedExporterForms []string,
 	extraConsumedSpans ...diagSpan,
 ) bool {
-	if reDiagPendingBearerLine.MatchString(clean) {
+	if (strings.IndexByte(clean, 'b') >= 0 || strings.IndexByte(clean, 'B') >= 0) && reDiagPendingBearerLine.MatchString(clean) {
 		return true
+	}
+	if strings.IndexByte(rawTail, 'b') < 0 && strings.IndexByte(rawTail, 'B') < 0 {
+		return false
 	}
 	m := reDiagPendingBearerLine.FindStringSubmatchIndex(rawTail)
 	if len(m) < 4 {
@@ -2376,49 +7243,207 @@ func sanitizePEMLineWithFullPendingStateAndExtraCredSpans(
 	preparedSecrets, redactedExporterForms []string,
 	extraCredSpans []diagSpan,
 ) (clean string, nextInBlock, nextPendingBearer, nextPendingBearerFold bool, nextQuotedSecret diagOpenQuoteKind, suppress bool) {
+	return sanitizePEMLineWithLogfmtPendingStateAndExtraCredSpans(
+		line,
+		inPEMBlock, pendingBearer, pendingBearerFold, pendingQuotedSecret,
+		pendingQuotedSecret == diagOpenQuoteEscapedLogfmt,
+		preparedSecrets, redactedExporterForms, extraCredSpans,
+	)
+}
+
+func sanitizePEMLineWithLogfmtPendingStateAndExtraCredSpans(
+	line string,
+	inPEMBlock, pendingBearer, pendingBearerFold bool,
+	pendingQuotedSecret diagOpenQuoteKind,
+	pendingLogfmtQuoted bool,
+	preparedSecrets, redactedExporterForms []string,
+	extraCredSpans []diagSpan,
+) (clean string, nextInBlock, nextPendingBearer, nextPendingBearerFold bool, nextQuotedSecret diagOpenQuoteKind, suppress bool) {
+	clean, nextInBlock, nextPendingBearer, nextPendingBearerFold, nextQuotedSecret, suppress, _, _ = sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefix(
+		line,
+		inPEMBlock,
+		pendingBearer,
+		pendingBearerFold,
+		pendingQuotedSecret,
+		pendingLogfmtQuoted,
+		preparedSecrets,
+		redactedExporterForms,
+		extraCredSpans,
+	)
+	return clean, nextInBlock, nextPendingBearer, nextPendingBearerFold, nextQuotedSecret, suppress
+}
+
+func downgradePEMSpansOverlappingExtra(spans, extraCredSpans []diagSpan) {
+	if len(extraCredSpans) == 0 {
+		return
+	}
+	hasPEM := false
+	for i := range spans {
+		if spans[i].kind == diagSpanPEM {
+			hasPEM = true
+			break
+		}
+	}
+	if !hasPEM {
+		return
+	}
+	mergedExtra := mergeSortedDiagIntervals(slices.Clone(extraCredSpans))
+	if len(mergedExtra) == 0 {
+		return
+	}
+	for i := range spans {
+		if spans[i].kind != diagSpanPEM {
+			continue
+		}
+		spStart, spEnd := spans[i].start, spans[i].end
+		idx, _ := slices.BinarySearchFunc(mergedExtra, spStart, func(ex diagSpan, target int) int {
+			if ex.end <= target {
+				return -1
+			}
+			return 1
+		})
+		if idx < len(mergedExtra) && mergedExtra[idx].start < spEnd && spStart < mergedExtra[idx].end {
+			spans[i].kind = diagSpanCred
+			spans[i].repl = "[REDACTED]"
+		}
+	}
+}
+
+func sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefix(
+	line string,
+	inPEMBlock, pendingBearer, pendingBearerFold bool,
+	pendingQuotedSecret diagOpenQuoteKind,
+	pendingLogfmtQuoted bool,
+	preparedSecrets, redactedExporterForms []string,
+	extraCredSpans []diagSpan,
+) (clean string, nextInBlock, nextPendingBearer, nextPendingBearerFold bool, nextQuotedSecret diagOpenQuoteKind, suppress bool, leadExitLogfmt bool, hasLeadRedacted bool) {
+	return sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefixOpts(
+		line,
+		inPEMBlock, pendingBearer, pendingBearerFold,
+		pendingQuotedSecret, pendingLogfmtQuoted,
+		preparedSecrets, redactedExporterForms,
+		extraCredSpans,
+		false,
+	)
+}
+
+func sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefixOpts(
+	line string,
+	inPEMBlock, pendingBearer, pendingBearerFold bool,
+	pendingQuotedSecret diagOpenQuoteKind,
+	pendingLogfmtQuoted bool,
+	preparedSecrets, redactedExporterForms []string,
+	extraCredSpans []diagSpan,
+	preferExtraCredOverPEM bool,
+) (clean string, nextInBlock, nextPendingBearer, nextPendingBearerFold bool, nextQuotedSecret diagOpenQuoteKind, suppress bool, leadExitLogfmt bool, hasLeadRedacted bool) {
+	return sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefixFullOpts(
+		line,
+		inPEMBlock, pendingBearer, pendingBearerFold,
+		pendingQuotedSecret, pendingLogfmtQuoted,
+		preparedSecrets, redactedExporterForms,
+		extraCredSpans,
+		preferExtraCredOverPEM,
+		true,
+	)
+}
+
+func sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefixFullOpts(
+	line string,
+	inPEMBlock, pendingBearer, pendingBearerFold bool,
+	pendingQuotedSecret diagOpenQuoteKind,
+	pendingLogfmtQuoted bool,
+	preparedSecrets, redactedExporterForms []string,
+	extraCredSpans []diagSpan,
+	preferExtraCredOverPEM bool,
+	allowFreshRecord bool,
+) (clean string, nextInBlock, nextPendingBearer, nextPendingBearerFold bool, nextQuotedSecret diagOpenQuoteKind, suppress bool, leadExitLogfmt bool, hasLeadRedacted bool) {
+	clean, nextInBlock, nextPendingBearer, nextPendingBearerFold, nextQuotedSecret, suppress, leadExitLogfmt, hasLeadRedacted, _ = sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefixAndRawOpts(
+		line,
+		inPEMBlock, pendingBearer, pendingBearerFold,
+		pendingQuotedSecret, pendingLogfmtQuoted,
+		preparedSecrets, redactedExporterForms,
+		extraCredSpans,
+		preferExtraCredOverPEM,
+		allowFreshRecord,
+	)
+	return clean, nextInBlock, nextPendingBearer, nextPendingBearerFold, nextQuotedSecret, suppress, leadExitLogfmt, hasLeadRedacted
+}
+
+func sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefixAndRawOpts(
+	line string,
+	inPEMBlock, pendingBearer, pendingBearerFold bool,
+	pendingQuotedSecret diagOpenQuoteKind,
+	pendingLogfmtQuoted bool,
+	preparedSecrets, redactedExporterForms []string,
+	extraCredSpans []diagSpan,
+	preferExtraCredOverPEM bool,
+	allowFreshRecord bool,
+) (clean string, nextInBlock, nextPendingBearer, nextPendingBearerFold bool, nextQuotedSecret diagOpenQuoteKind, suppress bool, leadExitLogfmt bool, hasLeadRedacted bool, leadRawOut string) {
 	if inPEMBlock {
 		endLoc := reDiagPEMEnd.FindStringIndex(line)
 		if endLoc == nil {
-			return "", true, false, false, diagOpenQuoteNone, true
+			return "", true, false, false, pendingQuotedSecret, true, false, false, ""
 		}
 		rem := line[endLoc[1]:]
 		if rem == "" {
-			return "", false, false, false, diagOpenQuoteNone, true
+			return "", false, false, false, pendingQuotedSecret, true, false, false, ""
 		}
-		var shiftedExtra []diagSpan
-		for _, sp := range extraCredSpans {
-			if sp.end > endLoc[1] {
-				shiftedExtra = append(shiftedExtra, diagSpan{
-					start: max(0, sp.start-endLoc[1]),
-					end:   sp.end - endLoc[1],
-					kind:  sp.kind,
-					repl:  sp.repl,
-				})
+		extraOverlapsEnd := false
+		if preferExtraCredOverPEM {
+			for _, ex := range extraCredSpans {
+				if ex.start < endLoc[1] && ex.end > 0 {
+					extraOverlapsEnd = true
+					break
+				}
 			}
 		}
-		return sanitizePEMLineWithFullPendingStateAndExtraCredSpans(rem, false, false, false, diagOpenQuoteNone, preparedSecrets, redactedExporterForms, shiftedExtra)
+		shiftedExtra := shiftDiagSpansByOffset(extraCredSpans, endLoc[1])
+		cleanRem, nextIn, nextBearer, nextFold, nextQuote, sup, leadExit, hasLead, subLeadRaw := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefixAndRawOpts(
+			rem, false, false, false, pendingQuotedSecret,
+			pendingLogfmtQuoted || pendingQuotedSecret == diagOpenQuoteEscapedLogfmt,
+			preparedSecrets, redactedExporterForms, shiftedExtra, preferExtraCredOverPEM, allowFreshRecord,
+		)
+		leadRaw := ""
+		if hasLead && subLeadRaw != "" {
+			leadRaw = line[:endLoc[1]] + subLeadRaw
+		}
+		if extraOverlapsEnd && !sup && !strings.HasPrefix(cleanRem, "[REDACTED]") && !strings.HasPrefix(cleanRem, "[REDACTED_PRIVATE_KEY]") {
+			cleanRem = "[REDACTED]" + cleanRem
+			if !hasLead {
+				hasLead = true
+				leadExit = pendingLogfmtQuoted || pendingQuotedSecret == diagOpenQuoteEscapedLogfmt
+				leadRaw = line[:endLoc[1]]
+			}
+		}
+		return cleanRem, nextIn, nextBearer, nextFold, nextQuote, sup, leadExit, hasLead, leadRaw
 	}
 	if pendingQuotedSecret != diagOpenQuoteNone {
-		if isFreshDiagStructuredRecordLine(line) {
+		inPendingLogfmt, isFreshRecord := computeEffEntryLogfmtWithFreshRecordCheck(line, false, pendingQuotedSecret, pendingLogfmtQuoted, allowFreshRecord)
+		if isFreshRecord {
 			pendingQuotedSecret = diagOpenQuoteNone
 		} else {
 			if strings.TrimSpace(line) == "" {
 				if len(extraCredSpans) > 0 {
-					return applyDiagRedactionSpans(line, extraCredSpans), false, false, false, pendingQuotedSecret, false
+					clean, leadRaw, hasLead := applyDiagRedactionSpansWithLeadMarker(line, extraCredSpans)
+					return clean, false, false, false, pendingQuotedSecret, false, hasLead && inPendingLogfmt, hasLead, leadRaw
 				}
-				return line, false, false, false, pendingQuotedSecret, false
+				return line, false, false, false, pendingQuotedSecret, false, false, false, ""
 			}
 			contEnd := len(line)
 			tailStart := -1
 			nextContQuote := pendingQuotedSecret
-			if pendingQuotedSecret == diagOpenQuoteEscaped {
-				if endRel := findClosingJSONEscapedQuote(line); endRel >= 0 {
-					contEnd = endRel
-					tailStart = endRel + 2
+			closedInnerViaJSONEscapedQuote := false
+			if pendingQuotedSecret.isEscaped() {
+				escRel := findClosingJSONEscapedQuote(line)
+				bareRel := findEscapedQuoteOuterCloseFallback(line, pendingQuotedSecret == diagOpenQuoteEscapedLogfmt)
+				if escRel >= 0 && (bareRel < 0 || escRel <= bareRel) {
+					contEnd = escRel
+					tailStart = escRel + 2
 					nextContQuote = diagOpenQuoteNone
-				} else if segEnd := findEscapedQuoteOuterCloseFallback(line); segEnd >= 0 {
-					contEnd = segEnd
-					tailStart = segEnd
+					closedInnerViaJSONEscapedQuote = true
+				} else if bareRel >= 0 {
+					contEnd = bareRel
+					tailStart = bareRel + 1
 					nextContQuote = diagOpenQuoteNone
 				}
 			} else if endRel := findClosingDoubleQuoteOnLine(line); endRel >= 0 {
@@ -2443,7 +7468,11 @@ func sanitizePEMLineWithFullPendingStateAndExtraCredSpans(
 						})
 					}
 				}
-				return applyDiagRedactionSpans(line[:contEnd], cSpans), true, false, false, diagOpenQuoteNone, false
+				if preferExtraCredOverPEM {
+					downgradePEMSpansOverlappingExtra(cSpans, extraCredSpans)
+				}
+				clean, leadRaw, hasLead := applyDiagRedactionSpansWithLeadMarker(line[:contEnd], cSpans)
+				return clean, true, false, false, pendingQuotedSecret, false, hasLead && inPendingLogfmt, hasLead, leadRaw
 			}
 			var spans []diagSpan
 			if contEnd > 0 {
@@ -2455,8 +7484,17 @@ func sanitizePEMLineWithFullPendingStateAndExtraCredSpans(
 			spans = append(spans, collectLiteralSecretSpans(line, preparedSecrets)...)
 			spans = append(spans, collectExporterIDSpans(line, redactedExporterForms)...)
 			spans = append(spans, extraCredSpans...)
+			tailEntryInLogfmt := pendingQuotedSecret == diagOpenQuoteEscapedLogfmt && closedInnerViaJSONEscapedQuote
 			if tailStart < 0 || tailStart >= len(line) {
-				return applyDiagRedactionSpans(line, spans), false, false, false, nextContQuote, false
+				if preferExtraCredOverPEM {
+					downgradePEMSpansOverlappingExtra(spans, extraCredSpans)
+				}
+				clean, leadRaw, hasLead := applyDiagRedactionSpansWithLeadMarker(line, spans)
+				exitLogfmt := tailEntryInLogfmt
+				if tailStart < 0 {
+					exitLogfmt = inPendingLogfmt
+				}
+				return clean, false, false, false, nextContQuote, false, hasLead && exitLogfmt, hasLead, leadRaw
 			}
 			tailSlice := line[tailStart:]
 			tailOffset := tailStart
@@ -2473,7 +7511,7 @@ func sanitizePEMLineWithFullPendingStateAndExtraCredSpans(
 					repl:  sp.repl,
 				})
 			}
-			tailCredSpans, tailQuote := collectStructuralCredentialSpansWithOpenState(tailSlice, false)
+			tailCredSpans, tailQuote := collectStructuralCredentialSpansWithEntryState(tailSlice, false, tailEntryInLogfmt)
 			for _, sp := range tailCredSpans {
 				spans = append(spans, diagSpan{
 					start: sp.start + tailOffset,
@@ -2482,9 +7520,30 @@ func sanitizePEMLineWithFullPendingStateAndExtraCredSpans(
 					repl:  sp.repl,
 				})
 			}
-			cleanLine := applyDiagRedactionSpans(line, spans)
+			if preferExtraCredOverPEM {
+				downgradePEMSpansOverlappingExtra(spans, extraCredSpans)
+			}
+			cleanLine, leadRaw, hasLead := applyDiagRedactionSpansWithLeadMarker(line, spans)
+			// Model pending entry quote transitions at tailStart so non-logfmt prefixes before
+			// the closing quote do not trigger invalid logfmt, while closed logfmt quotes keep expectSpace.
+			var leadExit bool
+			if hasLead {
+				switch {
+				case !inPendingLogfmt:
+					leadExit = false
+				case len(leadRaw) < tailStart:
+					leadExit = true
+				default:
+					leadExit = stepLogfmtFromPendingQuoteCloseTail(
+						leadRaw[tailStart:],
+						pendingQuotedSecret,
+						true,
+						closedInnerViaJSONEscapedQuote,
+					)
+				}
+			}
 			if tailNextIn {
-				return cleanLine, true, false, false, diagOpenQuoteNone, false
+				return cleanLine, true, false, false, tailQuote, false, leadExit, hasLead, leadRaw
 			}
 			rawTail := rawNonPEMTail(line)
 			nextTailPend := pendingBearerHeaderSurvives(rawTail, cleanLine, preparedSecrets, redactedExporterForms)
@@ -2498,22 +7557,29 @@ func sanitizePEMLineWithFullPendingStateAndExtraCredSpans(
 					}
 				}
 			}
-			return cleanLine, false, nextTailPend, nextTailFold, tailQuote, false
+			return cleanLine, false, nextTailPend, nextTailFold, tailQuote, false, leadExit, hasLead, leadRaw
 		}
 	}
 	if strings.TrimSpace(line) == "" {
+		spans := collectLiteralSecretSpans(line, preparedSecrets)
+		spans = append(spans, collectExporterIDSpans(line, redactedExporterForms)...)
 		if len(extraCredSpans) > 0 {
-			spans := collectLiteralSecretSpans(line, preparedSecrets)
-			spans = append(spans, collectExporterIDSpans(line, redactedExporterForms)...)
 			spans = append(spans, extraCredSpans...)
-			return applyDiagRedactionSpans(line, spans), false, pendingBearer, pendingBearerFold, diagOpenQuoteNone, false
+		} else {
+			structSpans, _ := collectStructuralCredentialSpansWithEntryState(line, true, false)
+			spans = append(spans, structSpans...)
 		}
-		clean = sanitizeCollectorDiagnosticsWithExporterID(line, preparedSecrets, redactedExporterForms)
-		return clean, false, pendingBearer, pendingBearerFold, diagOpenQuoteNone, false
+		if preferExtraCredOverPEM {
+			downgradePEMSpansOverlappingExtra(spans, extraCredSpans)
+		}
+		var leadRaw string
+		clean, leadRaw, hasLeadRedacted = applyDiagRedactionSpansWithLeadMarker(line, spans)
+		return clean, false, pendingBearer, pendingBearerFold, diagOpenQuoteNone, false, hasLeadRedacted && stepLogfmtQuotedSlice(leadRaw, pendingLogfmtQuoted, allowFreshRecord), hasLeadRedacted, leadRaw
 	}
 
 	spans, nextIn := collectPEMLineSpans(line)
-	credSpans, trailingQuoteKind := collectCollectorCredentialSpansWithOpenState(line, preparedSecrets, false)
+	entryLogfmt, _ := computeEffEntryLogfmtWithFreshRecordCheck(line, false, pendingQuotedSecret, pendingLogfmtQuoted, allowFreshRecord)
+	credSpans, trailingQuoteKind := collectCollectorCredentialSpansWithEntryState(line, preparedSecrets, false, entryLogfmt)
 	spans = append(spans, credSpans...)
 	var wrappedSpans []diagSpan
 	if pendingBearer {
@@ -2527,12 +7593,17 @@ func sanitizePEMLineWithFullPendingStateAndExtraCredSpans(
 	}
 	spans = append(spans, collectExporterIDSpans(line, redactedExporterForms)...)
 	spans = append(spans, extraCredSpans...)
-	clean = applyDiagRedactionSpans(line, spans)
-	if clean == "" {
-		return "", nextIn, false, false, diagOpenQuoteNone, true
+	if preferExtraCredOverPEM {
+		downgradePEMSpansOverlappingExtra(spans, extraCredSpans)
 	}
+	var leadRaw string
+	clean, leadRaw, hasLeadRedacted = applyDiagRedactionSpansWithLeadMarker(line, spans)
+	if clean == "" {
+		return "", nextIn, false, false, diagOpenQuoteNone, true, false, false, ""
+	}
+	leadExitLogfmt = hasLeadRedacted && stepLogfmtQuotedSlice(leadRaw, entryLogfmt, allowFreshRecord)
 	if nextIn {
-		return clean, true, false, false, diagOpenQuoteNone, false
+		return clean, true, false, false, trailingQuoteKind, false, leadExitLogfmt, hasLeadRedacted, leadRaw
 	}
 	tail := rawNonPEMTail(line)
 	tailOffset := len(line) - len(tail)
@@ -2564,7 +7635,7 @@ func sanitizePEMLineWithFullPendingStateAndExtraCredSpans(
 			}
 		}
 	}
-	return clean, false, nextPendingBearer, nextPendingBearerFold, trailingQuoteKind, false
+	return clean, false, nextPendingBearer, nextPendingBearerFold, trailingQuoteKind, false, leadExitLogfmt, hasLeadRedacted, leadRaw
 }
 
 var (
@@ -2582,7 +7653,7 @@ var (
 	reDiagOverlongOpenEscaped          = regexp.MustCompile(`(?:\\"(?:private_key|private_key_id|client_secret|client_email|client_id|refresh_token|access_token|id_token|credentials_json|audience)\\"\s*:\s*|(?:unsupported(?:\s+credentials)?\s+type|unknown\s+credentials\s+type|has\s+unsupported\s+type|(?:(?:reading|parsing|loading)\s+)?credentials(?:\s+file|\.file):?)\s+)\\"$`)
 	reDiagOverlongOpenPlain            = regexp.MustCompile(`(?:"(?:private_key|private_key_id|client_secret|client_email|client_id|refresh_token|access_token|id_token|credentials_json|audience)"\s*:\s*|(?:unsupported(?:\s+credentials)?\s+type|unknown\s+credentials\s+type|has\s+unsupported\s+type|(?:(?:reading|parsing|loading)\s+)?credentials(?:\s+file|\.file):?)\s+)"$`)
 	reDiagPathOpPrefix                 = regexp.MustCompile(`(?:open|lstat|stat|CreateFile|(?:(?:reading|parsing|loading)\s+)?credentials(?:\s+file|\.file):?)\s+`)
-	reDiagPendingBearerLine            = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.~+/-]|\\+[nrtfv]|\\+u000[9a-dA-D])(Bearer)[ \t\v\f\r]*$`)
+	reDiagPendingBearerLine            = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.~+/-]|\\+[nrtfv]|\\+u000[9a-dA-D])(Bearer)(?:[ \t\v\f\r]|\\+[nrtfv]|\\+u000[9a-dA-D])*$`)
 )
 
 func collectCollectorCredentialSecrets(creds bigqueryexporter.CredentialsConfig, extraSecrets ...string) []string {
@@ -2798,22 +7869,34 @@ func collectEndpointURLSecrets(ep bigqueryexporter.EndpointConfig) []string {
 }
 
 func nextQuoteEscapeOrNewline(s string, stopOnNewline bool) int {
-	best := len(s)
-	if bs := strings.IndexByte(s, '\\'); bs >= 0 {
-		best = bs
-	}
-	if q := strings.IndexByte(s[:best], '"'); q >= 0 {
-		best = q
-	}
-	if stopOnNewline {
-		if nl := strings.IndexByte(s[:best], '\n'); nl >= 0 {
-			best = nl
+	limit := min(len(s), 64)
+	for i := 0; i < limit; i++ {
+		b := s[i]
+		if b == '"' || b == '\\' || (stopOnNewline && b == '\n') {
+			return i
 		}
 	}
-	if best == len(s) {
-		return -1
+	for off := limit; off < len(s); {
+		end := min(len(s), off+4096)
+		chunk := s[off:end]
+		best := len(chunk)
+		if bs := strings.IndexByte(chunk, '\\'); bs >= 0 {
+			best = bs
+		}
+		if q := strings.IndexByte(chunk[:best], '"'); q >= 0 {
+			best = q
+		}
+		if stopOnNewline {
+			if nl := strings.IndexByte(chunk[:best], '\n'); nl >= 0 {
+				best = nl
+			}
+		}
+		if best < len(chunk) {
+			return off + best
+		}
+		off = end
 	}
-	return best
+	return -1
 }
 
 func findClosingJSONEscapedQuote(s string) int {
@@ -3507,11 +8590,50 @@ func isSafeLogfmtKeyName(key string) bool {
 }
 
 func hasDisallowedCredentialFileExt(val string) bool {
-	dot := strings.LastIndexByte(val, '.')
-	if dot < 0 || dot == len(val)-1 {
+	for i := 0; i < len(val); i++ {
+		if val[i] != '.' {
+			continue
+		}
+		end := i + 1
+		for end < len(val) && isASCIIWordByte(val[end]) {
+			end++
+		}
+		if end == i+1 || !isDisallowedGoFieldExtension(val[i+1:end]) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func isSafeLogfmtCallerSourceLocation(key, val string) bool {
+	if !strings.EqualFold(key, "caller") || val == "" || hasExplicitLogfmtPathPrefixOrDrive(val) || hasDisallowedCredentialFileExt(val) {
 		return false
 	}
-	return isDisallowedGoFieldExtension(val[dot+1:])
+	if strings.Contains(val, "..") || strings.Contains(val, "//") || strings.ContainsAny(val, `\"{}'`) {
+		return false
+	}
+	colon := strings.LastIndexByte(val, ':')
+	if colon <= 0 || colon == len(val)-1 {
+		return false
+	}
+	filePart := val[:colon]
+	linePart := val[colon+1:]
+	for i := 0; i < len(linePart); i++ {
+		if linePart[i] < '0' || linePart[i] > '9' {
+			return false
+		}
+	}
+	if !strings.HasSuffix(strings.ToLower(filePart), ".go") || len(filePart) <= 3 {
+		return false
+	}
+	for i := 0; i < len(filePart); i++ {
+		b := filePart[i]
+		if !isASCIIWordByte(b) && b != '/' && b != '.' && b != '-' && b != '@' {
+			return false
+		}
+	}
+	return true
 }
 
 func hasExplicitLogfmtPathPrefixOrDrive(val string) bool {
@@ -3522,8 +8644,14 @@ func hasExplicitLogfmtPathPrefixOrDrive(val string) bool {
 		hasWindowsDrivePrefixAnywhere(val)
 }
 
-func isUnsafeLogfmtSiblingValue(val string) bool {
-	if strings.ContainsAny(val, `/\`) || hasWindowsDrivePrefixAnywhere(val) || hasDisallowedCredentialFileExt(val) {
+func isUnsafeLogfmtSiblingValue(key, val string) bool {
+	if hasDisallowedCredentialFileExt(val) {
+		return true
+	}
+	if isSafeLogfmtCallerSourceLocation(key, val) {
+		return false
+	}
+	if strings.ContainsAny(val, `/\`) || hasWindowsDrivePrefixAnywhere(val) {
 		return true
 	}
 	return strings.Contains(strings.ToLower(val), "credentials")
@@ -3579,7 +8707,7 @@ func buildLineLogfmtContext(line string) *lineLogfmtContext {
 					}
 					sp := lineJSONStringSpan{start: valStart, end: closeQ}
 					targetSpan = &sp
-				} else if isUnsafeLogfmtSiblingValue(val) {
+				} else if isUnsafeLogfmtSiblingValue(key, val) {
 					return nil
 				}
 				i = closeQ + 1
@@ -3590,7 +8718,7 @@ func buildLineLogfmtContext(line string) *lineLogfmtContext {
 				vEnd++
 			}
 			val := line[valStart:vEnd]
-			if !isSafeLogfmtKeyName(key) || val == "" || strings.ContainsAny(val, "\"{}\\,") || isUnsafeLogfmtSiblingValue(val) {
+			if !isSafeLogfmtKeyName(key) || val == "" || strings.ContainsAny(val, "\"{}\\,") || isUnsafeLogfmtSiblingValue(key, val) {
 				return nil
 			}
 			i = vEnd
@@ -4419,7 +9547,219 @@ func isFreshDiagStructuredRecordLine(line string) bool {
 	return hasISO8601TimestampPrefix(trimmed) || hasZapLogLevelPrefix(trimmed)
 }
 
-func findEscapedQuoteOuterCloseFallback(line string) int {
+func isValidLogfmtTail(after string) bool {
+	if after == "" {
+		return false
+	}
+	i := 0
+	count := 0
+	for i < len(after) {
+		for i < len(after) && (after[i] == ' ' || after[i] == '\t') {
+			i++
+		}
+		if i >= len(after) || isTrailingLineCR(after, i) {
+			break
+		}
+		kEnd := i
+		for kEnd < len(after) && isLogfmtKeyByte(after[kEnd]) {
+			kEnd++
+		}
+		if kEnd == i || kEnd >= len(after) || after[kEnd] != '=' {
+			return false
+		}
+		valStart := kEnd + 1
+		if valStart >= len(after) || isTrailingLineCR(after, valStart) {
+			return false
+		}
+		if after[valStart] == '"' {
+			rel := scanUnescapedQuoteOrEOL(after[valStart+1:])
+			closeQ := valStart + 1 + rel
+			if closeQ >= len(after) {
+				return false
+			}
+			if closeQ+1 < len(after) && after[closeQ+1] != ' ' && after[closeQ+1] != '\t' && !isTrailingLineCR(after, closeQ+1) {
+				return false
+			}
+			i = closeQ + 1
+		} else {
+			vEnd := valStart
+			for vEnd < len(after) && after[vEnd] != ' ' && after[vEnd] != '\t' && !isTrailingLineCR(after, vEnd) {
+				vEnd++
+			}
+			if vEnd == valStart || strings.ContainsAny(after[valStart:vEnd], `"{}\`) {
+				return false
+			}
+			i = vEnd
+		}
+		count++
+	}
+	return count > 0
+}
+
+type logfmtPrefixScanner struct {
+	pos         int
+	inQuoted    bool
+	inEsc       bool
+	expectSpace bool
+	invalid     bool
+	unknown     bool
+}
+
+func nextLineStartsStructuredRecord(s string, lineStart int) bool {
+	if lineStart >= len(s) {
+		return false
+	}
+	lineEnd := len(s)
+	if nl := strings.IndexByte(s[lineStart:], '\n'); nl >= 0 {
+		lineEnd = lineStart + nl
+	}
+	return isFreshDiagStructuredRecordLine(s[lineStart:lineEnd])
+}
+
+func (sc *logfmtPrefixScanner) advanceTo(s string, target int) bool {
+	if target <= sc.pos {
+		return sc.inQuoted && !sc.invalid && !sc.unknown
+	}
+	resetAtLineStart := func(lineStart int) {
+		*sc = logfmtPrefixScanner{
+			pos:     lineStart,
+			unknown: sc.unknown && !nextLineStartsStructuredRecord(s, lineStart),
+		}
+	}
+	for sc.pos < target {
+		if sc.unknown || sc.invalid {
+			nl := strings.IndexByte(s[sc.pos:target], '\n')
+			if nl < 0 {
+				sc.pos = target
+				return false
+			}
+			resetAtLineStart(sc.pos + nl + 1)
+			continue
+		}
+		if sc.inQuoted {
+			p := sc.pos
+			didReset := false
+			for p < target {
+				b := s[p]
+				if sc.inEsc {
+					sc.inEsc = false
+					if b == '\n' {
+						if nextLineStartsStructuredRecord(s, p+1) {
+							resetAtLineStart(p + 1)
+							didReset = true
+							break
+						}
+					}
+					p++
+					continue
+				}
+				if b == '\n' {
+					if nextLineStartsStructuredRecord(s, p+1) {
+						resetAtLineStart(p + 1)
+						didReset = true
+						break
+					}
+					p++
+					continue
+				}
+				if b == '\\' {
+					sc.inEsc = true
+					p++
+					continue
+				}
+				if b == '"' {
+					sc.inQuoted = false
+					sc.expectSpace = true
+					p++
+					break
+				}
+				p++
+			}
+			if !didReset {
+				sc.pos = p
+			}
+			continue
+		}
+		if sc.expectSpace {
+			if s[sc.pos] == '\n' {
+				resetAtLineStart(sc.pos + 1)
+				continue
+			}
+			if s[sc.pos] == '\r' && sc.pos+1 < target && s[sc.pos+1] == '\n' {
+				resetAtLineStart(sc.pos + 2)
+				continue
+			}
+			if s[sc.pos] != ' ' && s[sc.pos] != '\t' {
+				sc.invalid = true
+				continue
+			}
+			sc.expectSpace = false
+		}
+		for sc.pos < target && (s[sc.pos] == ' ' || s[sc.pos] == '\t') {
+			sc.pos++
+		}
+		if sc.pos >= target {
+			return false
+		}
+		if s[sc.pos] == '\n' {
+			resetAtLineStart(sc.pos + 1)
+			continue
+		}
+		if s[sc.pos] == '\r' {
+			if sc.pos+1 < target && s[sc.pos+1] == '\n' {
+				resetAtLineStart(sc.pos + 2)
+				continue
+			}
+			sc.invalid = true
+			continue
+		}
+		kEnd := sc.pos
+		for kEnd < target && isLogfmtKeyByte(s[kEnd]) {
+			kEnd++
+		}
+		if kEnd == target {
+			return false
+		}
+		if kEnd == sc.pos || s[kEnd] != '=' {
+			sc.invalid = true
+			continue
+		}
+		valStart := kEnd + 1
+		if valStart >= target {
+			return false
+		}
+		if s[valStart] == '"' {
+			sc.inQuoted = true
+			sc.inEsc = false
+			sc.pos = valStart + 1
+			continue
+		}
+		vEnd := valStart
+		invalidVal := false
+		for vEnd < target && s[vEnd] != ' ' && s[vEnd] != '\t' && s[vEnd] != '\n' && s[vEnd] != '\r' {
+			switch s[vEnd] {
+			case '"', '{', '}', '\\':
+				sc.invalid = true
+				sc.pos = vEnd + 1
+				invalidVal = true
+			}
+			if invalidVal {
+				break
+			}
+			vEnd++
+		}
+		if invalidVal {
+			continue
+		}
+		if vEnd == target {
+			return false
+		}
+		sc.pos = vEnd
+	}
+	return sc.inQuoted && !sc.invalid && !sc.unknown
+}
+
+func findEscapedQuoteOuterCloseFallback(line string, allowLogfmtTail bool) int {
 	trimmed := strings.Trim(line, " \t\r")
 	if len(trimmed) >= 2 && ((trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}') || (trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']')) && json.Valid([]byte(trimmed)) {
 		return -1
@@ -4432,27 +9772,82 @@ func findEscapedQuoteOuterCloseFallback(line string) int {
 	if after == "" || after[0] == '}' || after[0] == ',' || after[0] == ']' {
 		return bareRel
 	}
+	if allowLogfmtTail && bareRel+1 < len(line) && (line[bareRel+1] == ' ' || line[bareRel+1] == '\t') && isValidLogfmtTail(after) {
+		return bareRel
+	}
 	return -1
 }
 
 func collectQuotedDiagSpansWithOpenState(raw string, prefixRe *regexp.Regexp, escapedJSON, unclosedFallback bool) ([]diagSpan, int) {
+	return collectQuotedDiagSpansWithEntryKnownState(raw, prefixRe, escapedJSON, unclosedFallback, false, true, true)
+}
+
+func collectQuotedDiagSpansWithEntryKnownState(raw string, prefixRe *regexp.Regexp, escapedJSON, unclosedFallback, entryInLogfmtQuoted, entryInLogfmtKnown, atLineStart bool) ([]diagSpan, int) {
+	if atLineStart && nextLineStartsStructuredRecord(raw, 0) {
+		entryInLogfmtQuoted = false
+		entryInLogfmtKnown = true
+	}
 	var spans []diagSpan
 	trailingOpenStart := -1
+	cachedNL := -2
+	lineStart := 0
+	logfmtSc := logfmtPrefixScanner{
+		pos:      0,
+		inQuoted: entryInLogfmtKnown && entryInLogfmtQuoted,
+		unknown:  !entryInLogfmtKnown,
+	}
+	checkLogfmtTail := func(valStart int) bool {
+		if !escapedJSON {
+			return false
+		}
+		if valStart < logfmtSc.pos {
+			logfmtSc = logfmtPrefixScanner{
+				pos:      0,
+				inQuoted: entryInLogfmtKnown && entryInLogfmtQuoted,
+				unknown:  !entryInLogfmtKnown,
+			}
+		}
+		return logfmtSc.advanceTo(raw, valStart)
+	}
 	for cursor := 0; cursor < len(raw); {
 		m := prefixRe.FindStringSubmatchIndex(raw[cursor:])
 		if m == nil {
 			break
 		}
 		valStart := cursor + m[1]
-		line1NL := strings.IndexByte(raw[valStart:], '\n')
+		if cachedNL == -2 {
+			if nl := strings.LastIndexByte(raw[:valStart], '\n'); nl >= 0 {
+				lineStart = nl + 1
+			} else {
+				lineStart = 0
+			}
+		} else if cachedNL >= 0 && valStart > cachedNL {
+			startSearch := cachedNL + 1
+			if nl := strings.LastIndexByte(raw[startSearch:valStart], '\n'); nl >= 0 {
+				lineStart = startSearch + nl + 1
+			} else {
+				lineStart = startSearch
+			}
+		}
+		if cachedNL != -1 && (cachedNL == -2 || cachedNL < valStart) {
+			if rel := strings.IndexByte(raw[valStart:], '\n'); rel >= 0 {
+				cachedNL = valStart + rel
+			} else {
+				cachedNL = -1
+			}
+		}
+		_ = lineStart
+		line1NL := -1
 		line1End := len(raw)
-		if line1NL >= 0 {
-			line1End = valStart + line1NL
+		if cachedNL >= 0 {
+			line1NL = cachedNL - valStart
+			line1End = cachedNL
 		}
 		seg1 := strings.TrimSuffix(raw[valStart:line1End], "\r")
 
 		closedOnLine := false
 		stoppedAtBareQuote := false
+		allowLogfmtTail := false
 		if escapedJSON {
 			if endRel := findClosingJSONEscapedQuote(seg1); endRel >= 0 {
 				if endRel > 0 {
@@ -4460,15 +9855,18 @@ func collectQuotedDiagSpansWithOpenState(raw string, prefixRe *regexp.Regexp, es
 				}
 				cursor = valStart + endRel + 2
 				closedOnLine = true
-			} else if bareRel := findEscapedQuoteOuterCloseFallback(seg1); bareRel >= 0 {
-				stoppedAtBareQuote = true
-				if unclosedFallback {
-					if bareRel > 0 {
-						spans = append(spans, diagSpan{start: valStart, end: valStart + bareRel, kind: diagSpanCred, repl: "[REDACTED]"})
+			} else {
+				allowLogfmtTail = checkLogfmtTail(valStart)
+				if bareRel := findEscapedQuoteOuterCloseFallback(seg1, allowLogfmtTail); bareRel >= 0 {
+					stoppedAtBareQuote = true
+					if unclosedFallback {
+						if bareRel > 0 {
+							spans = append(spans, diagSpan{start: valStart, end: valStart + bareRel, kind: diagSpanCred, repl: "[REDACTED]"})
+						}
+						cursor = max(valStart+1, valStart+bareRel)
+					} else {
+						cursor = valStart
 					}
-					cursor = max(valStart+1, valStart+bareRel)
-				} else {
-					cursor = valStart
 				}
 			}
 		} else {
@@ -4533,7 +9931,7 @@ func collectQuotedDiagSpansWithOpenState(raw string, prefixRe *regexp.Regexp, es
 					resolved = true
 					break
 				}
-				if bareRel := findEscapedQuoteOuterCloseFallback(nextLine); bareRel >= 0 {
+				if bareRel := findEscapedQuoteOuterCloseFallback(nextLine, allowLogfmtTail); bareRel >= 0 {
 					if unclosedFallback {
 						if pos+bareRel > valStart {
 							spans = append(spans, diagSpan{start: valStart, end: pos + bareRel, kind: diagSpanCred, repl: "[REDACTED]"})
@@ -4621,14 +10019,22 @@ func appendNonQuotedStructuralSpans(spans []diagSpan, raw string, includePEMRege
 	return spans
 }
 
-func appendQuotedCredentialPrefixSpans(spans []diagSpan, raw string, baseOffset int) ([]diagSpan, diagOpenQuoteKind) {
+func appendQuotedCredentialPrefixSpansWithEntryState(spans []diagSpan, raw string, baseOffset int, entryInLogfmtQuoted, atLineStart bool) ([]diagSpan, diagOpenQuoteKind) {
+	return appendQuotedCredentialPrefixSpansWithEntryKnownState(spans, raw, baseOffset, entryInLogfmtQuoted, true, atLineStart)
+}
+
+func appendQuotedCredentialPrefixSpansWithEntryKnownState(spans []diagSpan, raw string, baseOffset int, entryInLogfmtQuoted, entryInLogfmtKnown, atLineStart bool) ([]diagSpan, diagOpenQuoteKind) {
 	if strings.IndexByte(raw, '"') < 0 {
 		return spans, diagOpenQuoteNone
+	}
+	if atLineStart && nextLineStartsStructuredRecord(raw, 0) {
+		entryInLogfmtQuoted = false
+		entryInLogfmtKnown = true
 	}
 	bestOpenStart := -1
 	trailingQuote := diagOpenQuoteNone
 	appendQuoted := func(prefixRe *regexp.Regexp, escapedJSON, unclosedFallback bool) {
-		qSpans, openStart := collectQuotedDiagSpansWithOpenState(raw, prefixRe, escapedJSON, unclosedFallback)
+		qSpans, openStart := collectQuotedDiagSpansWithEntryKnownState(raw, prefixRe, escapedJSON, unclosedFallback, entryInLogfmtQuoted, entryInLogfmtKnown, atLineStart)
 		for _, sp := range qSpans {
 			spans = append(spans, diagSpan{
 				start: sp.start + baseOffset,
@@ -4640,7 +10046,12 @@ func appendQuotedCredentialPrefixSpans(spans []diagSpan, raw string, baseOffset 
 		if openStart >= 0 && (bestOpenStart < 0 || openStart < bestOpenStart) {
 			bestOpenStart = openStart
 			if escapedJSON {
-				trailingQuote = diagOpenQuoteEscaped
+				sc := logfmtPrefixScanner{pos: 0, inQuoted: entryInLogfmtKnown && entryInLogfmtQuoted, unknown: !entryInLogfmtKnown}
+				if sc.advanceTo(raw, openStart) {
+					trailingQuote = diagOpenQuoteEscapedLogfmt
+				} else {
+					trailingQuote = diagOpenQuoteEscaped
+				}
 			} else {
 				trailingQuote = diagOpenQuotePlain
 			}
@@ -4657,7 +10068,7 @@ func appendQuotedCredentialPrefixSpans(spans []diagSpan, raw string, baseOffset 
 		if hasEscaped {
 			appendQuoted(reDiagUnsupportedTypeEscapedPrefix, true, true)
 		}
-		appendQuoted(reDiagUnsupportedTypePlainPrefix, false, false)
+		appendQuoted(reDiagUnsupportedTypePlainPrefix, false, true)
 	}
 	if strings.Contains(raw, "credentials") {
 		if hasEscaped {
@@ -4669,24 +10080,23 @@ func appendQuotedCredentialPrefixSpans(spans []diagSpan, raw string, baseOffset 
 }
 
 func collectStructuralCredentialSpansWithOpenState(raw string, includePEMRegex bool) ([]diagSpan, diagOpenQuoteKind) {
+	return collectStructuralCredentialSpansWithEntryState(raw, includePEMRegex, false)
+}
+
+func collectStructuralCredentialSpansWithEntryState(raw string, includePEMRegex, entryInLogfmtQuoted bool) ([]diagSpan, diagOpenQuoteKind) {
 	if raw == "" {
 		return nil, diagOpenQuoteNone
 	}
 	spans := appendNonQuotedStructuralSpans(nil, raw, includePEMRegex)
-	return appendQuotedCredentialPrefixSpans(spans, raw, 0)
+	return appendQuotedCredentialPrefixSpansWithEntryState(spans, raw, 0, entryInLogfmtQuoted, true)
 }
 
-func collectCollectorCredentialSpans(raw string, secrets []string, includePEMRegex bool) []diagSpan {
-	spans, _ := collectCollectorCredentialSpansWithOpenState(raw, secrets, includePEMRegex)
-	return spans
-}
-
-func collectCollectorCredentialSpansWithOpenState(raw string, secrets []string, includePEMRegex bool) ([]diagSpan, diagOpenQuoteKind) {
+func collectCollectorCredentialSpansWithEntryState(raw string, secrets []string, includePEMRegex, entryInLogfmtQuoted bool) ([]diagSpan, diagOpenQuoteKind) {
 	if raw == "" {
 		return nil, diagOpenQuoteNone
 	}
 	spans := collectLiteralSecretSpans(raw, secrets)
-	structSpans, trailingQuote := collectStructuralCredentialSpansWithOpenState(raw, includePEMRegex)
+	structSpans, trailingQuote := collectStructuralCredentialSpansWithEntryState(raw, includePEMRegex, entryInLogfmtQuoted)
 	spans = append(spans, structSpans...)
 	return spans, trailingQuote
 }
@@ -4697,11 +10107,55 @@ func applyDiagRedactionSpans(raw string, spans []diagSpan) string {
 }
 
 func applyDiagRedactionSpansWithMappedPositions(raw string, spans []diagSpan, positions []int) (string, []int) {
-	if len(spans) == 0 {
-		if len(positions) == 0 {
-			return raw, nil
+	out, mapped, _, _ := applyDiagRedactionSpansWithMeta(raw, spans, positions, 0, nil, nil)
+	return out, mapped
+}
+
+func applyDiagRedactionSpansWithTypedMappedPositions(raw string, spans []diagSpan, barriers []diagQuoteBarrier) (string, []diagQuoteBarrier) {
+	out, mapped, _, _ := applyDiagRedactionSpansWithTypedMetaWithMinPos(raw, spans, barriers, 0, nil, nil, 0)
+	return out, mapped
+}
+
+func applyDiagRedactionSpansWithMeta(
+	raw string,
+	spans []diagSpan,
+	positions []int,
+	segStart int,
+	meta []diagRetainedLineMeta,
+	lineMetaIdx []int,
+) (string, []int, []diagRetainedLineMeta, []int) {
+	var barriers []diagQuoteBarrier
+	if len(positions) > 0 {
+		barriers = make([]diagQuoteBarrier, len(positions))
+		for i, p := range positions {
+			barriers[i] = diagQuoteBarrier{pos: p}
 		}
-		return raw, slices.Clone(positions)
+	}
+	out, mappedBarriers, outMeta, outIdx := applyDiagRedactionSpansWithTypedMetaWithMinPos(raw, spans, barriers, segStart, meta, lineMetaIdx, 1)
+	var mapped []int
+	if len(mappedBarriers) > 0 {
+		mapped = make([]int, len(mappedBarriers))
+		for i, b := range mappedBarriers {
+			mapped[i] = b.pos
+		}
+	}
+	return out, mapped, outMeta, outIdx
+}
+
+func applyDiagRedactionSpansWithTypedMeta(
+	raw string,
+	spans []diagSpan,
+	positions []diagQuoteBarrier,
+	segStart int,
+	meta []diagRetainedLineMeta,
+	lineMetaIdx []int,
+) (string, []diagQuoteBarrier, []diagRetainedLineMeta, []int) {
+	return applyDiagRedactionSpansWithTypedMetaWithMinPos(raw, spans, positions, segStart, meta, lineMetaIdx, 1)
+}
+
+func mergeDiagRedactionSpans(spans []diagSpan) []diagSpan {
+	if len(spans) == 0 {
+		return nil
 	}
 	slices.SortFunc(spans, func(a, b diagSpan) int {
 		if a.start != b.start {
@@ -4728,74 +10182,374 @@ func applyDiagRedactionSpansWithMappedPositions(raw string, spans []diagSpan, po
 		merged = append(merged, cur)
 		cur = next
 	}
-	merged = append(merged, cur)
+	return append(merged, cur)
+}
 
-	var mapped []int
+func applyDiagRedactionSpansWithLeadPrefix(raw string, spans []diagSpan) (string, string, bool) {
+	return applyDiagRedactionSpansWithAllowedLeadMarkers(raw, spans, false)
+}
+
+func applyDiagRedactionSpansWithLeadMarker(raw string, spans []diagSpan) (string, string, bool) {
+	return applyDiagRedactionSpansWithAllowedLeadMarkers(raw, spans, true)
+}
+
+func applyDiagRedactionSpansWithAllowedLeadMarkers(raw string, spans []diagSpan, allowPEMMarker bool) (string, string, bool) {
+	merged := mergeDiagRedactionSpans(spans)
+	out, _, _, _ := applyDiagRedactionMergedSpansWithTypedMeta(raw, merged, nil, 0, nil, nil, 0)
+	isAllowedMarker := func(repl string) bool {
+		return repl == "[REDACTED]" || (allowPEMMarker && repl == "[REDACTED_PRIVATE_KEY]")
+	}
+	if len(merged) > 0 && merged[0].start == 0 {
+		if isAllowedMarker(merged[0].repl) && merged[0].end <= len(raw) {
+			return out, raw[:merged[0].end], true
+		}
+		return out, "", false
+	}
+	for _, marker := range []string{"[REDACTED]", "[REDACTED_PRIVATE_KEY]"} {
+		if isAllowedMarker(marker) && strings.HasPrefix(raw, marker) && (len(merged) == 0 || merged[0].start >= len(marker)) {
+			return out, raw[:len(marker)], true
+		}
+	}
+	return out, "", false
+}
+
+func applyDiagRedactionSpansWithTypedMetaWithMinPos(
+	raw string,
+	spans []diagSpan,
+	positions []diagQuoteBarrier,
+	segStart int,
+	meta []diagRetainedLineMeta,
+	lineMetaIdx []int,
+	minPos int,
+) (string, []diagQuoteBarrier, []diagRetainedLineMeta, []int) {
+	return applyDiagRedactionMergedSpansWithTypedMeta(raw, mergeDiagRedactionSpans(spans), positions, segStart, meta, lineMetaIdx, minPos)
+}
+
+func applyDiagRedactionMergedSpansWithTypedMeta(
+	raw string,
+	merged []diagSpan,
+	positions []diagQuoteBarrier,
+	segStart int,
+	meta []diagRetainedLineMeta,
+	lineMetaIdx []int,
+	minPos int,
+) (string, []diagQuoteBarrier, []diagRetainedLineMeta, []int) {
+	if len(merged) == 0 {
+		var mapped []diagQuoteBarrier
+		if len(positions) > 0 {
+			mapped = slices.Clone(positions)
+		}
+		var outMeta []diagRetainedLineMeta
+		if len(meta) > 0 {
+			outMeta = slices.Clone(meta)
+		}
+		var outIdx []int
+		if len(lineMetaIdx) > 0 {
+			outIdx = slices.Clone(lineMetaIdx)
+		}
+		return raw, mapped, outMeta, outIdx
+	}
+
+	var mapped []diagQuoteBarrier
 	if len(positions) > 0 {
-		mapped = make([]int, 0, len(positions))
+		mapped = make([]diagQuoteBarrier, 0, len(positions))
 	}
 	pIdx := 0
 	var b strings.Builder
 	b.Grow(len(raw))
 	pos := 0
-	appendMapped := func(val int) {
-		if val > 0 && (len(mapped) == 0 || val > mapped[len(mapped)-1]) {
-			mapped = append(mapped, val)
+	appendMapped := func(val int, src diagQuoteBarrier) {
+		if val >= minPos {
+			nextBr := diagQuoteBarrier{
+				pos:               val,
+				enterLogfmtKnown:  src.enterLogfmtKnown,
+				enterLogfmtQuoted: src.enterLogfmtQuoted,
+				untypedInherit:    src.untypedInherit,
+			}
+			if len(mapped) == 0 || val > mapped[len(mapped)-1].pos {
+				mapped = append(mapped, nextBr)
+			} else if val == mapped[len(mapped)-1].pos {
+				mapped[len(mapped)-1] = nextBr
+			}
 		}
 	}
+
+	hasMeta := len(meta) > 0
+	var outMeta []diagRetainedLineMeta
+	var remap []int
+	var mappedStarts []int
+	mIdx := 0
+	cIdx := 0
+	curNewStart := segStart
+	inGroup := false
+	groupFirstInPEM := false
+	groupFirstPendQuote := diagOpenQuoteNone
+	var groupMinID, groupMaxID int32
+	if hasMeta {
+		outMeta = make([]diagRetainedLineMeta, 0, len(meta))
+		remap = make([]int, len(meta))
+		mappedStarts = make([]int, len(meta))
+	}
+	emitMeta := func(endAbs int, tailIdx int) {
+		tail := meta[tailIdx]
+		firstInPEM := tail.inPEM
+		firstPend := tail.pendQuote
+		minID := tail.minID
+		maxID := tail.maxID
+		if inGroup {
+			firstInPEM = groupFirstInPEM
+			firstPend = groupFirstPendQuote
+			if groupMinID > 0 && (minID == 0 || groupMinID < minID) {
+				minID = groupMinID
+			}
+			if groupMaxID > maxID {
+				maxID = groupMaxID
+			}
+		}
+		cPrefLen := min(max(0, mappedStarts[tailIdx]-(curNewStart-segStart)), max(0, endAbs-curNewStart))
+		outMeta = append(outMeta, diagRetainedLineMeta{
+			cleanStart:         int32(curNewStart),
+			cleanEnd:           int32(endAbs),
+			minID:              minID,
+			maxID:              maxID,
+			inPEM:              firstInPEM,
+			pendQuote:          firstPend,
+			exitQuote:          tail.exitQuote,
+			collapsedPrefixLen: int32(cPrefLen),
+		})
+		remap[mIdx] = len(outMeta) - 1
+		curNewStart = endAbs
+		inGroup = false
+		groupMinID = 0
+		groupMaxID = 0
+	}
+
 	for _, sp := range merged {
-		for pIdx < len(positions) && positions[pIdx] <= sp.start {
-			if positions[pIdx] >= pos {
-				appendMapped(b.Len() + (positions[pIdx] - pos))
+		for pIdx < len(positions) && positions[pIdx].pos <= sp.start {
+			if positions[pIdx].pos >= pos {
+				appendMapped(b.Len()+(positions[pIdx].pos-pos), positions[pIdx])
 			}
 			pIdx++
+		}
+		for cIdx < len(meta) {
+			oldRel := int(meta[cIdx].cleanStart) - segStart + int(meta[cIdx].collapsedPrefixLen)
+			if oldRel > sp.start {
+				break
+			}
+			mappedStarts[cIdx] = b.Len() + (oldRel - pos)
+			cIdx++
+		}
+		for hasMeta && mIdx < len(meta) {
+			oldEnd := int(meta[mIdx].cleanEnd) - segStart
+			if oldEnd > sp.start {
+				break
+			}
+			emitMeta(segStart+b.Len()+(oldEnd-pos), mIdx)
+			mIdx++
 		}
 		if sp.start > pos {
 			b.WriteString(raw[pos:sp.start])
 		}
+		spStartOut := b.Len()
 		b.WriteString(sp.repl)
 		pos = sp.end
-		for pIdx < len(positions) && positions[pIdx] <= sp.end {
-			appendMapped(b.Len())
+		for pIdx < len(positions) && positions[pIdx].pos <= sp.end {
+			appendMapped(b.Len(), positions[pIdx])
 			pIdx++
+		}
+		for cIdx < len(meta) {
+			oldRel := int(meta[cIdx].cleanStart) - segStart + int(meta[cIdx].collapsedPrefixLen)
+			if oldRel >= sp.end {
+				break
+			}
+			mappedStarts[cIdx] = spStartOut
+			cIdx++
+		}
+		for hasMeta && mIdx < len(meta) {
+			oldEnd := int(meta[mIdx].cleanEnd) - segStart
+			if oldEnd > sp.end {
+				break
+			}
+			if !inGroup {
+				inGroup = true
+				groupFirstInPEM = meta[mIdx].inPEM
+				groupFirstPendQuote = meta[mIdx].pendQuote
+				groupMinID = meta[mIdx].minID
+				groupMaxID = meta[mIdx].maxID
+			} else {
+				if meta[mIdx].minID > 0 && (groupMinID == 0 || meta[mIdx].minID < groupMinID) {
+					groupMinID = meta[mIdx].minID
+				}
+				if meta[mIdx].maxID > groupMaxID {
+					groupMaxID = meta[mIdx].maxID
+				}
+			}
+			remap[mIdx] = len(outMeta)
+			mIdx++
 		}
 	}
 	for pIdx < len(positions) {
-		if positions[pIdx] >= pos {
-			appendMapped(b.Len() + (positions[pIdx] - pos))
+		if positions[pIdx].pos >= pos {
+			appendMapped(b.Len()+(positions[pIdx].pos-pos), positions[pIdx])
 		}
 		pIdx++
+	}
+	for cIdx < len(meta) {
+		oldRel := int(meta[cIdx].cleanStart) - segStart + int(meta[cIdx].collapsedPrefixLen)
+		mappedStarts[cIdx] = b.Len() + (oldRel - pos)
+		cIdx++
+	}
+	for hasMeta && mIdx < len(meta) {
+		oldEnd := int(meta[mIdx].cleanEnd) - segStart
+		emitMeta(segStart+b.Len()+(oldEnd-pos), mIdx)
+		mIdx++
 	}
 	if pos < len(raw) {
 		b.WriteString(raw[pos:])
 	}
-	return b.String(), mapped
+	outStr := b.String()
+	var outIdx []int
+	if hasMeta {
+		if inGroup {
+			if segStart+len(outStr) > curNewStart {
+				mIdx = len(meta) - 1
+				emitMeta(segStart+len(outStr), len(meta)-1)
+			} else if len(outMeta) > 0 {
+				prev := &outMeta[len(outMeta)-1]
+				if groupMinID > 0 && (prev.minID == 0 || groupMinID < prev.minID) {
+					prev.minID = groupMinID
+				}
+				if groupMaxID > prev.maxID {
+					prev.maxID = groupMaxID
+				}
+				for k := range remap {
+					if remap[k] >= len(outMeta) {
+						remap[k] = len(outMeta) - 1
+					}
+				}
+			}
+		}
+		if len(lineMetaIdx) > 0 {
+			outIdx = make([]int, len(lineMetaIdx))
+			for k, oldM := range lineMetaIdx {
+				if oldM >= 0 && oldM < len(remap) && remap[oldM] >= 0 && remap[oldM] < len(outMeta) {
+					outIdx[k] = remap[oldM]
+				} else {
+					outIdx[k] = -1
+				}
+			}
+		}
+	}
+	return outStr, mapped, outMeta, outIdx
+}
+
+func collectSegmentSpansWithQuoteBarriers(seg string, quoteBarriers []int, entryInLogfmtQuoted bool, secrets, redactedExporterForms []string) []diagSpan {
+	if len(quoteBarriers) == 0 {
+		return collectSegmentSpansWithTypedQuoteBarriers(seg, nil, entryInLogfmtQuoted, secrets, redactedExporterForms)
+	}
+	barriers := make([]diagQuoteBarrier, len(quoteBarriers))
+	for i, br := range quoteBarriers {
+		barriers[i] = diagQuoteBarrier{pos: br, untypedInherit: true}
+	}
+	return collectSegmentSpansWithTypedQuoteBarriers(seg, barriers, entryInLogfmtQuoted, secrets, redactedExporterForms)
+}
+
+func collectSegmentSpansWithTypedQuoteBarriers(seg string, quoteBarriers []diagQuoteBarrier, entryInLogfmtQuoted bool, secrets, redactedExporterForms []string) []diagSpan {
+	spans := collectLiteralSecretSpans(seg, secrets)
+	spans = append(spans, collectExporterIDSpans(seg, redactedExporterForms)...)
+	spans = appendNonQuotedStructuralSpans(spans, seg, true)
+	if len(quoteBarriers) == 0 {
+		spans, _ = appendQuotedCredentialPrefixSpansWithEntryState(spans, seg, 0, entryInLogfmtQuoted, true)
+		return spans
+	}
+	nextSubInLogfmt := func(sub string, subEntryLogfmt, subEntryKnown, atLineStart bool) (bool, bool) {
+		if sub == "" {
+			return subEntryLogfmt, subEntryKnown
+		}
+		if atLineStart && nextLineStartsStructuredRecord(sub, 0) {
+			subEntryLogfmt = false
+			subEntryKnown = true
+		}
+		sc := logfmtPrefixScanner{
+			pos:      0,
+			inQuoted: subEntryKnown && subEntryLogfmt,
+			unknown:  !subEntryKnown,
+		}
+		quoted := sc.advanceTo(sub, len(sub))
+		return quoted, !sc.unknown
+	}
+	subStart := 0
+	subInLogfmt := entryInLogfmtQuoted && !nextLineStartsStructuredRecord(seg, 0)
+	subLogfmtKnown := true
+	for _, br := range quoteBarriers {
+		if br.pos == 0 && subStart == 0 {
+			switch {
+			case br.enterLogfmtKnown:
+				subInLogfmt = br.enterLogfmtQuoted && !nextLineStartsStructuredRecord(seg, 0)
+				subLogfmtKnown = true
+			case !br.untypedInherit:
+				subInLogfmt = false
+				subLogfmtKnown = false
+			}
+			continue
+		}
+		if br.pos > subStart && br.pos < len(seg) {
+			sub := seg[subStart:br.pos]
+			atLineStart := subStart == 0 || seg[subStart-1] == '\n'
+			spans, _ = appendQuotedCredentialPrefixSpansWithEntryKnownState(spans, sub, subStart, subInLogfmt, subLogfmtKnown, atLineStart)
+			switch {
+			case br.enterLogfmtKnown:
+				subInLogfmt = br.enterLogfmtQuoted
+				subLogfmtKnown = true
+			case br.untypedInherit:
+				subInLogfmt, subLogfmtKnown = nextSubInLogfmt(sub, subInLogfmt, subLogfmtKnown, atLineStart)
+			default:
+				subInLogfmt = false
+				subLogfmtKnown = false
+			}
+			subStart = br.pos
+		}
+	}
+	if subStart < len(seg) {
+		atLineStart := subStart == 0 || seg[subStart-1] == '\n'
+		spans, _ = appendQuotedCredentialPrefixSpansWithEntryKnownState(spans, seg[subStart:], subStart, subInLogfmt, subLogfmtKnown, atLineStart)
+	}
+	return spans
 }
 
 func sanitizeCollectorDiagnosticsWithExporterID(raw string, secrets, redactedExporterForms []string) string {
-	spans := collectCollectorCredentialSpans(raw, secrets, true)
+	return sanitizeCollectorDiagnosticsWithExporterIDAndEntryState(raw, secrets, redactedExporterForms, false)
+}
+
+func sanitizeCollectorDiagnosticsWithExporterIDAndEntryState(raw string, secrets, redactedExporterForms []string, entryInLogfmtQuoted bool) string {
+	spans, _ := collectCollectorCredentialSpansWithEntryState(raw, secrets, true, entryInLogfmtQuoted)
 	spans = append(spans, collectExporterIDSpans(raw, redactedExporterForms)...)
 	return applyDiagRedactionSpans(raw, spans)
 }
 
-func sanitizeRetainedSegmentWithQuoteBarriersMapped(seg string, quoteBarriers []int, secrets, redactedExporterForms []string) (string, []int) {
+func sanitizeRetainedSegmentWithTypedQuoteBarriersMapped(seg string, quoteBarriers []diagQuoteBarrier, entryInLogfmtQuoted bool, secrets, redactedExporterForms []string) (string, []diagQuoteBarrier) {
 	if len(quoteBarriers) == 0 {
-		return sanitizeCollectorDiagnosticsWithExporterID(seg, secrets, redactedExporterForms), nil
+		return sanitizeCollectorDiagnosticsWithExporterIDAndEntryState(seg, secrets, redactedExporterForms, entryInLogfmtQuoted), nil
 	}
-	spans := collectLiteralSecretSpans(seg, secrets)
-	spans = append(spans, collectExporterIDSpans(seg, redactedExporterForms)...)
-	spans = appendNonQuotedStructuralSpans(spans, seg, true)
-	subStart := 0
-	for _, b := range quoteBarriers {
-		if b > subStart && b < len(seg) {
-			spans, _ = appendQuotedCredentialPrefixSpans(spans, seg[subStart:b], subStart)
-			subStart = b
-		}
+	spans := collectSegmentSpansWithTypedQuoteBarriers(seg, quoteBarriers, entryInLogfmtQuoted, secrets, redactedExporterForms)
+	return applyDiagRedactionSpansWithTypedMappedPositions(seg, spans, quoteBarriers)
+}
+
+func sanitizeRetainedSegmentWithTypedQuoteBarriersAndMeta(
+	seg string,
+	quoteBarriers []diagQuoteBarrier,
+	segStart int,
+	meta []diagRetainedLineMeta,
+	lineMetaIdx []int,
+	entryInLogfmtQuoted bool,
+	secrets, redactedExporterForms []string,
+) (string, []diagQuoteBarrier, []diagRetainedLineMeta, []int) {
+	spans := collectSegmentSpansWithTypedQuoteBarriers(seg, quoteBarriers, entryInLogfmtQuoted, secrets, redactedExporterForms)
+	out, mappedBarriers, outMeta, outIdx := applyDiagRedactionSpansWithTypedMeta(seg, spans, quoteBarriers, segStart, meta, lineMetaIdx)
+	if len(quoteBarriers) == 0 {
+		mappedBarriers = nil
 	}
-	if subStart < len(seg) {
-		spans, _ = appendQuotedCredentialPrefixSpans(spans, seg[subStart:], subStart)
-	}
-	return applyDiagRedactionSpansWithMappedPositions(seg, spans, quoteBarriers)
+	return out, mappedBarriers, outMeta, outIdx
 }
 
 type collectorPreparedBatch struct {
@@ -6317,30 +12071,44 @@ func resolveCollectorYAMLBoolWithLookupWithOptions(raw any, fieldPath string, lo
 		return v, nil
 	case string:
 		hasInterpolated := forceRedact || hasUnescapedConfmapInterpolation(v)
+		if isSingleStandaloneConfmapExpr(v) {
+			resolvedVal, resErr := resolveCollectorEnvYAMLValueWithOptions(v, fieldPath, lookupEnv, hasInterpolated)
+			if resErr != nil {
+				return false, resErr
+			}
+			var boolDst struct {
+				Enabled bool `mapstructure:"enabled"`
+			}
+			if uErr := confmap.NewFromStringMap(map[string]any{"enabled": resolvedVal}).Unmarshal(&boolDst); uErr != nil {
+				if hasInterpolated {
+					return false, fmt.Errorf("parsing %s boolean: %w", fieldPath, strconv.ErrSyntax)
+				}
+				return false, fmt.Errorf("parsing %s boolean %v: %w", fieldPath, resolvedVal, uErr)
+			}
+			return boolDst.Enabled, nil
+		}
 		resolved, err := resolveCollectorEnvStringWithOptions(v, lookupEnv, hasInterpolated)
 		if err != nil {
 			return false, fmt.Errorf("resolving %s: %w", fieldPath, err)
 		}
-		standalone := isSingleStandaloneConfmapExpr(v)
-		if !standalone && strings.TrimSpace(resolved) != resolved {
+		if strings.TrimSpace(resolved) != resolved {
 			if hasInterpolated {
 				return false, fmt.Errorf("parsing %s boolean: %w", fieldPath, strconv.ErrSyntax)
 			}
 			return false, fmt.Errorf("parsing %s boolean %q: %w", fieldPath, resolved, strconv.ErrSyntax)
 		}
-		trimmed := strings.TrimSpace(resolved)
-		if trimmed == "" {
-			if !standalone {
-				return false, fmt.Errorf("parsing %s boolean %q: %w", fieldPath, resolved, strconv.ErrSyntax)
+		if resolved == "" {
+			if hasInterpolated {
+				return false, fmt.Errorf("parsing %s boolean: %w", fieldPath, strconv.ErrSyntax)
 			}
-			return false, nil
+			return false, fmt.Errorf("parsing %s boolean %q: %w", fieldPath, resolved, strconv.ErrSyntax)
 		}
-		parsed, err := strconv.ParseBool(trimmed)
+		parsed, err := strconv.ParseBool(resolved)
 		if err != nil {
 			if hasInterpolated {
 				return false, fmt.Errorf("parsing %s boolean: %w", fieldPath, strconv.ErrSyntax)
 			}
-			return false, fmt.Errorf("parsing %s boolean %q: %w", fieldPath, trimmed, err)
+			return false, fmt.Errorf("parsing %s boolean %q: %w", fieldPath, resolved, err)
 		}
 		return parsed, nil
 	default:
@@ -8854,8 +14622,12 @@ func entryMatchesLineWithSets(entry interpolatedFieldRedaction, line string, lin
 	return false
 }
 
+func isInvalidKeyLastLineBoundary(rest string) bool {
+	return rest == "" || strings.HasPrefix(rest, ", ")
+}
+
 func invalidKeyLastLineMatches(line, lastPattern string) bool {
-	return line == lastPattern || strings.HasPrefix(line, lastPattern+", ")
+	return strings.HasPrefix(line, lastPattern) && isInvalidKeyLastLineBoundary(line[len(lastPattern):])
 }
 
 func isNewlineInvalidKeyBridging(lines []string, li, end int, groups []interpolatedInvalidKeyGroup) bool {
@@ -9003,21 +14775,219 @@ func buildInvalidKeyLineIndex(lines []string, baseOffset int, groups []interpola
 		})
 	}
 
+	type twoLineKeyItem struct {
+		groupIdx int
+		nk0      string
+		nk1      string
+	}
+	var twoLineItems []twoLineKeyItem
+	for gIdx, grp := range groups {
+		if grp.maxKeyNewlines <= 0 {
+			continue
+		}
+		for _, entry := range grp.newlineEntries {
+			if len(entry.lines) == 2 {
+				twoLineItems = append(twoLineItems, twoLineKeyItem{
+					groupIdx: gIdx,
+					nk0:      entry.lines[0],
+					nk1:      entry.lines[1],
+				})
+			}
+		}
+		for _, entry := range grp.bridgeNewlineEntries {
+			if len(entry.lines) == 2 {
+				twoLineItems = append(twoLineItems, twoLineKeyItem{
+					groupIdx: gIdx,
+					nk0:      entry.lines[0],
+					nk1:      entry.lines[1],
+				})
+			}
+		}
+	}
+
+	if len(twoLineItems) <= 4 {
+		for _, item := range twoLineItems {
+			for s := baseOffset; s < len(lines)-1; s++ {
+				if strings.HasSuffix(lines[s], item.nk0) && invalidKeyLastLineMatches(lines[s+1], item.nk1) {
+					recordMatch(s, item.groupIdx, s+1)
+				}
+			}
+		}
+	} else {
+		type keyByteTrieNode struct {
+			ch          byte
+			matchID     int32
+			firstChild  int32
+			nextSibling int32
+		}
+		type keyByteTrie struct {
+			root    [256]int32
+			nodes   []keyByteTrieNode
+			nextID  int32
+			idsByS  map[string]int32
+			emptyID int32
+		}
+		newTrie := func(capHint int) keyByteTrie {
+			t := keyByteTrie{
+				nodes:   make([]keyByteTrieNode, 0, capHint),
+				idsByS:  make(map[string]int32, capHint),
+				emptyID: -1,
+			}
+			for i := range t.root {
+				t.root[i] = -1
+			}
+			return t
+		}
+		insertTrie := func(t *keyByteTrie, s string, reverse bool) int32 {
+			if id, ok := t.idsByS[s]; ok {
+				return id
+			}
+			if s == "" {
+				id := t.nextID
+				t.nextID++
+				t.emptyID = id
+				t.idsByS[s] = id
+				return id
+			}
+			var firstByte byte
+			if reverse {
+				firstByte = s[len(s)-1]
+			} else {
+				firstByte = s[0]
+			}
+			cur := t.root[firstByte]
+			if cur < 0 {
+				cur = int32(len(t.nodes))
+				t.nodes = append(t.nodes, keyByteTrieNode{
+					ch:          firstByte,
+					matchID:     -1,
+					firstChild:  -1,
+					nextSibling: -1,
+				})
+				t.root[firstByte] = cur
+			}
+			for step := 1; step < len(s); step++ {
+				var b byte
+				if reverse {
+					b = s[len(s)-1-step]
+				} else {
+					b = s[step]
+				}
+				child := t.nodes[cur].firstChild
+				for child >= 0 && t.nodes[child].ch != b {
+					child = t.nodes[child].nextSibling
+				}
+				if child < 0 {
+					child = int32(len(t.nodes))
+					t.nodes = append(t.nodes, keyByteTrieNode{
+						ch:          b,
+						matchID:     -1,
+						firstChild:  -1,
+						nextSibling: t.nodes[cur].firstChild,
+					})
+					t.nodes[cur].firstChild = child
+				}
+				cur = child
+			}
+			if t.nodes[cur].matchID < 0 {
+				t.nodes[cur].matchID = t.nextID
+				t.nextID++
+			}
+			id := t.nodes[cur].matchID
+			t.idsByS[s] = id
+			return id
+		}
+
+		revTrie := newTrie(len(twoLineItems))
+		fwdTrie := newTrie(len(twoLineItems))
+		pairGroups := make(map[uint64][]int, len(twoLineItems))
+		for _, item := range twoLineItems {
+			id0 := insertTrie(&revTrie, item.nk0, true)
+			id1 := insertTrie(&fwdTrie, item.nk1, false)
+			pk := (uint64(uint32(id0)) << 32) | uint64(uint32(id1))
+			gs := pairGroups[pk]
+			if !slices.Contains(gs, item.groupIdx) {
+				pairGroups[pk] = append(gs, item.groupIdx)
+			}
+		}
+
+		var matched0, matched1 []int32
+		for s := baseOffset; s < len(lines)-1; s++ {
+			line0 := lines[s]
+			matched0 = matched0[:0]
+			if revTrie.emptyID >= 0 {
+				matched0 = append(matched0, revTrie.emptyID)
+			}
+			if len(line0) > 0 {
+				if idx := revTrie.root[line0[len(line0)-1]]; idx >= 0 {
+					pos := len(line0) - 1
+					for idx >= 0 {
+						if revTrie.nodes[idx].matchID >= 0 {
+							matched0 = append(matched0, revTrie.nodes[idx].matchID)
+						}
+						if pos == 0 {
+							break
+						}
+						pos--
+						b := line0[pos]
+						child := revTrie.nodes[idx].firstChild
+						for child >= 0 && revTrie.nodes[child].ch != b {
+							child = revTrie.nodes[child].nextSibling
+						}
+						idx = child
+					}
+				}
+			}
+			if len(matched0) == 0 {
+				continue
+			}
+
+			line1 := lines[s+1]
+			matched1 = matched1[:0]
+			if fwdTrie.emptyID >= 0 && isInvalidKeyLastLineBoundary(line1) {
+				matched1 = append(matched1, fwdTrie.emptyID)
+			}
+			if len(line1) > 0 {
+				if idx := fwdTrie.root[line1[0]]; idx >= 0 {
+					pos := 0
+					for idx >= 0 {
+						if fwdTrie.nodes[idx].matchID >= 0 && isInvalidKeyLastLineBoundary(line1[pos+1:]) {
+							matched1 = append(matched1, fwdTrie.nodes[idx].matchID)
+						}
+						pos++
+						if pos >= len(line1) {
+							break
+						}
+						b := line1[pos]
+						child := fwdTrie.nodes[idx].firstChild
+						for child >= 0 && fwdTrie.nodes[child].ch != b {
+							child = fwdTrie.nodes[child].nextSibling
+						}
+						idx = child
+					}
+				}
+			}
+			if len(matched1) == 0 {
+				continue
+			}
+			for _, id0 := range matched0 {
+				for _, id1 := range matched1 {
+					pk := (uint64(uint32(id0)) << 32) | uint64(uint32(id1))
+					for _, gIdx := range pairGroups[pk] {
+						recordMatch(s, gIdx, s+1)
+					}
+				}
+			}
+		}
+	}
+
 	markEntry := func(groupIdx int, entry newlineInvalidKeyEntry) {
 		nkLines := entry.lines
 		L := len(nkLines)
-		if L < 2 || L > nLines {
+		if L < 3 || L > nLines {
 			return
 		}
 		lastIdx := L - 1
-		if L == 2 {
-			for s := baseOffset; s < len(lines)-1; s++ {
-				if strings.HasSuffix(lines[s], nkLines[0]) && invalidKeyLastLineMatches(lines[s+1], nkLines[lastIdx]) {
-					recordMatch(s, groupIdx, s+1)
-				}
-			}
-			return
-		}
 		interior := nkLines[1:lastIdx]
 		M := len(interior)
 		lps := make([]int, M)
@@ -9052,7 +15022,7 @@ func buildInvalidKeyLineIndex(lines []string, baseOffset int, groups []interpola
 	}
 
 	for gIdx, grp := range groups {
-		if grp.maxKeyNewlines <= 0 {
+		if grp.maxKeyNewlines <= 1 {
 			continue
 		}
 		for _, entry := range grp.newlineEntries {
