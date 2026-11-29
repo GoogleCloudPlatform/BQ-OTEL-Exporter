@@ -30892,6 +30892,25 @@ service:
 						}, true
 					},
 				},
+				{
+					name:        "repeated_escaped_logfmt_tail_fields",
+					expectAlloc: true,
+					build: func(n int) (func() int, bool) {
+						parts := make([]string, 0, n+1)
+						for i := range n {
+							parts = append(parts, `k`+strconv.Itoa(i)+`="{\"access_token\":\"SEC_LIN_`+strconv.Itoa(i)+`"`)
+						}
+						parts = append(parts, "tail=ok")
+						line := strings.Join(parts, " ")
+						return func() int {
+							spans, _ := collectQuotedDiagSpansWithOpenState(line, reDiagJSONSecretEscapedPrefix, true, true)
+							if len(spans) != n {
+								return 0
+							}
+							return len(spans)
+						}, true
+					},
+				},
 			} {
 				t.Run(probe.name, func(t *testing.T) {
 					runSmall, expectPositive := probe.build(1000)
@@ -52761,6 +52780,914 @@ service:
 					nil, retMeta, prepSec, nil, nil,
 				)
 				checkNoForbidden(t, "5_tracked_nonfresh", trackedNonFreshPend, "VAL_36_5", "LEAK_36_5")
+			})
+		})
+	})
+
+	t.Run("issue191_followups", func(t *testing.T) {
+		assertParity := func(t *testing.T, label, input string, creds bigqueryexporter.CredentialsConfig, extraSecrets []string, forbidden, required []string) string {
+			t.Helper()
+			prepared := collectCollectorCredentialSecrets(creds, extraSecrets...)
+			whole := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(input, prepared, nil))
+			for _, bad := range forbidden {
+				if strings.Contains(whole, bad) {
+					t.Fatalf("%s whole output leaked %q:\n%s", label, bad, whole)
+				}
+			}
+			for _, want := range required {
+				if !strings.Contains(whole, want) {
+					t.Fatalf("%s whole output missing %q:\n%s", label, want, whole)
+				}
+			}
+			for _, step := range []int{0, 1, 7, 64} {
+				var buf boundedDiagBuffer
+				buf.SetCredentialRedactions(creds, extraSecrets...)
+				writeDiagBoundaryChunks(t, &buf, input, step)
+				got := buf.String()
+				if got != whole {
+					t.Fatalf("%s stream/whole mismatch (step=%d):\ngot:\n%s\nwant:\n%s", label, step, got, whole)
+				}
+			}
+			return whole
+		}
+
+		t.Run("1_sibling_credentials_after_escaped_quote_fallback", func(t *testing.T) {
+			line := "ts=2026-11-28T00:00:00Z level=error msg=\"oauth failed: {\\\"access_token\\\":\\\"ACC_191_1\" refresh_token=RT_191_1 client_secret=\"CS_191_1\" credentials.file=/tmp/sa-191.json authorization=\"Bearer BR_191_1\" component=bq\n" +
+				"ts=2026-11-28T00:00:00Z level=info component=next_rec status=ok\n"
+			assertParity(
+				t,
+				"single_line_escaped_logfmt_suffix",
+				line,
+				bigqueryexporter.CredentialsConfig{},
+				nil,
+				[]string{"ACC_191_1", "RT_191_1", "CS_191_1", "/tmp/sa-191.json", "BR_191_1"},
+				[]string{"[REDACTED]", "component=bq", "component=next_rec", "status=ok"},
+			)
+
+			// Split across lines inside an open escaped logfmt value that later closes via bare quote + sibling credentials.
+			splitInput := "ts=2026-11-28T00:00:00Z level=error msg=\"oauth failed: {\\\"access_token\\\":\\\"PART1_191_1\n" +
+				"PART2_191_1\" refresh_token=RT_SPLIT_191_1 credentials_file=\"creds-split.json\" component=bq\n" +
+				"2026-11-28T00:00:00Z info next=visible_split_ok\n"
+			assertParity(
+				t,
+				"multiline_escaped_logfmt_suffix",
+				splitInput,
+				bigqueryexporter.CredentialsConfig{},
+				nil,
+				[]string{"PART1_191_1", "PART2_191_1", "RT_SPLIT_191_1", "creds-split.json"},
+				[]string{"[REDACTED]", "component=bq", "next=visible_split_ok"},
+			)
+		})
+
+		t.Run("2_standalone_ext_hint_and_dotted_logger_preserve_context", func(t *testing.T) {
+			safeCtxLine := "level=error msg=\"credentials: open /tmp/sa-191-2.json: permission denied\" hint=\"expected a .json file\" logger=\"collector.bq.log\" component=bq\n"
+			assertParity(
+				t,
+				"hint_and_dotted_logger",
+				safeCtxLine,
+				bigqueryexporter.CredentialsConfig{},
+				nil,
+				[]string{"/tmp/sa-191-2.json"},
+				[]string{"[REDACTED]: permission denied", `hint="expected a .json file"`, `logger="collector.bq.log"`, "component=bq"},
+			)
+
+			for _, safeLogger := range []struct {
+				name   string
+				logger string
+			}{
+				{name: "collector_bq_log", logger: `"collector.bq.log"`},
+				{name: "otel_exporter_bq", logger: `"otel.exporter.bq"`},
+				{name: "cloud_google_com_bq", logger: `cloud.google.com.bq`},
+			} {
+				t.Run(safeLogger.name, func(t *testing.T) {
+					line := "level=error msg=\"credentials: open /tmp/sa-191-2b.json: permission denied\" logger=" + safeLogger.logger + " component=bq\n"
+					assertParity(
+						t,
+						safeLogger.name,
+						line,
+						bigqueryexporter.CredentialsConfig{},
+						nil,
+						[]string{"/tmp/sa-191-2b.json"},
+						[]string{"[REDACTED]: permission denied", "logger=" + safeLogger.logger, "component=bq"},
+					)
+				})
+			}
+
+			// Negative safety controls: unsafe/config logger identifiers, dotfiles, and non-word-stem filenames stay redacted.
+			for _, tc := range []struct {
+				name      string
+				line      string
+				forbidden []string
+				required  []string
+			}{
+				{
+					name:      "unsafe_pem_logger",
+					line:      "level=error msg=\"credentials: open /tmp/sa-191-2c.json: permission denied\" logger=\"prod.pem\" component=bq\n",
+					forbidden: []string{"/tmp/sa-191-2c.json", "prod.pem"},
+					required:  []string{"[REDACTED]: permission denied", "component=bq"},
+				},
+				{
+					name:      "unsafe_creds_segment_logger",
+					line:      "level=error msg=\"credentials: open /tmp/sa-191-2d.json: permission denied\" logger=\"secret.creds.json\" component=bq\n",
+					forbidden: []string{"/tmp/sa-191-2d.json", "secret.creds.json"},
+					required:  []string{"[REDACTED]: permission denied", "component=bq"},
+				},
+				{
+					name:      "unsafe_foo_json_config_ext_logger",
+					line:      "level=error msg=\"credentials: open /tmp/sa-191-2e.json: permission denied\" logger=\"foo.json\" component=bq\n",
+					forbidden: []string{"/tmp/sa-191-2e.json", "foo.json"},
+					required:  []string{"[REDACTED]: permission denied", `logger="[REDACTED]"`, "component=bq"},
+				},
+				{
+					name:      "unsafe_unquoted_prod_key_json_logger",
+					line:      "level=error msg=\"credentials: open /tmp/sa-191-2f.json: permission denied\" logger=prod-key.json component=bq\n",
+					forbidden: []string{"/tmp/sa-191-2f.json", "prod-key.json"},
+					required:  []string{"[REDACTED]: permission denied", "logger=[REDACTED]", "component=bq"},
+				},
+				{
+					name:      "unsafe_quoted_my_secret_json_logger",
+					line:      "level=error msg=\"credentials: open /tmp/sa-191-2g.json: permission denied\" logger=\"my_secret.json\" component=bq\n",
+					forbidden: []string{"/tmp/sa-191-2g.json", "my_secret.json"},
+					required:  []string{"[REDACTED]: permission denied", `logger="[REDACTED]"`, "component=bq"},
+				},
+				{
+					name:      "unsafe_unquoted_oauth_token_json_logger",
+					line:      "level=error msg=\"credentials: open /tmp/sa-191-2h.json: permission denied\" logger=oauth_token.json component=bq\n",
+					forbidden: []string{"/tmp/sa-191-2h.json", "oauth_token.json"},
+					required:  []string{"[REDACTED]: permission denied", "logger=[REDACTED]", "component=bq"},
+				},
+				{
+					name:      "real_pem_extra_with_errno",
+					line:      "level=error msg=\"credentials: open /tmp/sa-191-2i.json: permission denied\" extra=\"prod.pem: permission denied\" component=bq\n",
+					forbidden: []string{"/tmp/sa-191-2i.json", "prod.pem"},
+					required:  []string{"[REDACTED]: permission denied", `extra="[REDACTED]"`, "component=bq"},
+				},
+				{
+					name:      "real_json_key_extra",
+					line:      "level=error msg=\"credentials: open /tmp/sa-191-2j.json: permission denied\" extra=\"prod-key.json, rotated\" component=bq\n",
+					forbidden: []string{"/tmp/sa-191-2j.json", "prod-key.json"},
+					required:  []string{"[REDACTED]: permission denied", `extra="[REDACTED]"`, "component=bq"},
+				},
+				{
+					name:      "dotfile_env_with_errno",
+					line:      "level=error msg=\"credentials: open /tmp/sa-191-2k.json: permission denied\" extra=\".env: permission denied\" component=bq\n",
+					forbidden: []string{"/tmp/sa-191-2k.json", ".env"},
+					required:  []string{"[REDACTED]: permission denied", `extra="[REDACTED]"`, "component=bq"},
+				},
+				{
+					name:      "parenthesized_stem_sa_json",
+					line:      "level=error msg=\"credentials: open /tmp/sa-191-2l.json: permission denied\" note=\"sa (1).json\" component=bq\n",
+					forbidden: []string{"/tmp/sa-191-2l.json", "sa (1).json"},
+					required:  []string{"[REDACTED]: permission denied", `note="[REDACTED]"`, "component=bq"},
+				},
+				{
+					name:      "bracketed_stem_key_pem",
+					line:      "level=error msg=\"credentials: open /tmp/sa-191-2m.json: permission denied\" note=\"key[prod].pem\" component=bq\n",
+					forbidden: []string{"/tmp/sa-191-2m.json", "key[prod].pem"},
+					required:  []string{"[REDACTED]: permission denied", `note="[REDACTED]"`, "component=bq"},
+				},
+				{
+					name:      "parenthesized_creds_prod_json",
+					line:      "level=error msg=\"credentials: open /tmp/sa-191-2n.json: permission denied\" note=\"creds (prod).json\" component=bq\n",
+					forbidden: []string{"/tmp/sa-191-2n.json", "creds (prod).json"},
+					required:  []string{"[REDACTED]: permission denied", `note="[REDACTED]"`, "component=bq"},
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					assertParity(t, tc.name, tc.line, bigqueryexporter.CredentialsConfig{}, nil, tc.forbidden, tc.required)
+				})
+			}
+		})
+
+		t.Run("3_repeated_truncated_escaped_logfmt_fields", func(t *testing.T) {
+			const fieldCount = 2048
+			parts := make([]string, 0, fieldCount+3)
+			parts = append(parts, "level=error")
+			for i := range fieldCount {
+				parts = append(parts, `k`+strconv.Itoa(i)+`="{\"access_token\":\"SEC_191_3_`+strconv.Itoa(i)+`"`)
+			}
+			parts = append(parts, "refresh_token=RT_191_3_END", "component=visible_191_3")
+			line := strings.Join(parts, " ") + "\n"
+			spans, _ := collectQuotedDiagSpansWithOpenState(line, reDiagJSONSecretEscapedPrefix, true, true)
+			if len(spans) <= fieldCount {
+				t.Fatalf("expected inner + suffix spans (> %d), got %d", fieldCount, len(spans))
+			}
+			out := sanitizeCollectorDiagnosticsWithExporterID(line, nil, nil)
+			if strings.Contains(out, "SEC_191_3_") || strings.Contains(out, "RT_191_3_END") {
+				t.Fatalf("repeated truncated fields leaked secret: %q", out[max(0, len(out)-200):])
+			}
+			if !strings.Contains(out, "component=visible_191_3") {
+				t.Fatalf("repeated truncated fields swallowed component=visible_191_3: %q", out[max(0, len(out)-200):])
+			}
+		})
+
+		t.Run("4_eviction_common_last_line_no_rebuild_alloc_storm", func(t *testing.T) {
+			mlSecret := "{\n  \"type\": \"service_account\",\n  \"private_key_id\": \"SECRET_KID_191_4\",\n  \"private_key\": \"BODY_191_4\"\n}"
+			fillLine := "k=" + strings.Repeat("x", 500) + "\n"
+			filler := strings.Repeat(fillLine, 140) // > collectorMaxDiagBytes + hysteresis (~70 KB)
+
+			t.Run("no_alloc_storm_on_lone_brace_evictions", func(t *testing.T) {
+				defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+				var buf boundedDiagBuffer
+				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecret)
+				if _, err := buf.Write([]byte(filler)); err != nil {
+					t.Fatalf("fill write failed: %v", err)
+				}
+				// Pad right up to collectorMaxDiagBytes so each 2-byte "}\n" write hits eviction.
+				if rem := collectorMaxDiagBytes - buf.rawBytes; rem >= 3 {
+					padLine := "p=" + strings.Repeat("y", rem-3) + "\n"
+					if _, err := buf.Write([]byte(padLine)); err != nil {
+						t.Fatalf("pad write failed: %v", err)
+					}
+				}
+				braceChunk := []byte("}\n")
+				runtime.GC()
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				for range 8 {
+					if _, err := buf.Write(braceChunk); err != nil {
+						t.Fatalf("brace write failed: %v", err)
+					}
+					if buf.evictMatchDirty {
+						t.Fatalf("expected lone '}' write without preceding spec lines to keep evictMatchDirty=false")
+					}
+				}
+				runtime.ReadMemStats(&after)
+				allocDelta := after.TotalAlloc - before.TotalAlloc
+				const maxAllowedBytes = 32 * 1024 // < 4 KiB per 2-byte write (rebuild storm was ~65 KiB/write)
+				if allocDelta > maxAllowedBytes {
+					t.Fatalf("unexpected eviction rebuild allocation on lone '}': got %d bytes > %d", allocDelta, maxAllowedBytes)
+				}
+			})
+
+			t.Run("real_multiline_match_during_eviction_still_redacts", func(t *testing.T) {
+				compactFiller := strings.Repeat(fillLine, 60) // ~30 KB retained (< 64 KB limit)
+				bearerEvict := strings.Repeat("Authorization: Bearer "+strings.Repeat("z", 10000)+"\n", 7)
+				for _, step := range []int{0, 1, 64} {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecret)
+					payload := compactFiller + mlSecret + "\n" + bearerEvict + "visible_191_4_end\n"
+					writeDiagBoundaryChunks(t, &buf, payload, step)
+					got := buf.String()
+					for _, bad := range []string{"SECRET_KID_191_4", "BODY_191_4"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("step=%d leaked real multiline secret %q during eviction", step, bad)
+						}
+					}
+					if !strings.Contains(got, "visible_191_4_end") {
+						t.Fatalf("step=%d lost visible_191_4_end", step)
+					}
+				}
+			})
+		})
+
+		t.Run("5_sibling_filename_masking_order_independent", func(t *testing.T) {
+			extraBefore := "extra=\"sample.pem: permission denied\" msg=\"credentials: open /secret/key-191-5.json: permission denied\" component=bq\n"
+			extraAfter := "msg=\"credentials: open /secret/key-191-5.json: permission denied\" extra=\"sample.pem: permission denied\" component=bq\n"
+
+			gotBefore := assertParity(
+				t,
+				"extra_before_msg",
+				extraBefore,
+				bigqueryexporter.CredentialsConfig{},
+				nil,
+				[]string{"sample.pem", "/secret/key-191-5.json"},
+				[]string{`extra="[REDACTED]"`, `msg="credentials: open [REDACTED]: permission denied"`, "component=bq"},
+			)
+			gotAfter := assertParity(
+				t,
+				"extra_after_msg",
+				extraAfter,
+				bigqueryexporter.CredentialsConfig{},
+				nil,
+				[]string{"sample.pem", "/secret/key-191-5.json"},
+				[]string{`msg="credentials: open [REDACTED]: permission denied"`, `extra="[REDACTED]"`, "component=bq"},
+			)
+			if !strings.Contains(gotBefore, `msg="credentials: open [REDACTED]: permission denied"`) ||
+				!strings.Contains(gotAfter, `msg="credentials: open [REDACTED]: permission denied"`) {
+				t.Fatalf("expected redaction with preserved msg/component context in both field orders: before=%q after=%q", gotBefore, gotAfter)
+			}
+		})
+
+		t.Run("6_pending_explicit_bearer_header_redacts_before_newline", func(t *testing.T) {
+			for _, tc := range []struct {
+				name      string
+				chunks    []string
+				forbidden []string
+				wantExact string
+			}{
+				{
+					name:      "1_byte_token",
+					chunks:    []string{"Authorization: Bearer a"},
+					forbidden: []string{" a"},
+					wantExact: "Authorization: Bearer [REDACTED]",
+				},
+				{
+					name:      "7_byte_token",
+					chunks:    []string{"Authorization: Bearer abc1234"},
+					forbidden: []string{"abc1234"},
+					wantExact: "Authorization: Bearer [REDACTED]",
+				},
+				{
+					name:      "proxy_auth_short_token_trailing_spaces",
+					chunks:    []string{"Proxy-Authorization: Bearer x_1  "},
+					forbidden: []string{"x_1"},
+					wantExact: "Proxy-Authorization: Bearer [REDACTED]",
+				},
+				{
+					name:      "folded_multiline_short_pending_token",
+					chunks:    []string{"Authorization: Bearer\n", "  ab12"},
+					forbidden: []string{"ab12"},
+					wantExact: "Authorization: Bearer\n  [REDACTED]",
+				},
+				{
+					name:      "non_auth_prose_short_word_preserved",
+					chunks:    []string{"waiting for bearer tok"},
+					wantExact: "waiting for bearer tok",
+				},
+				{
+					name:      "completed_auth_header_multiword_prose_preserved",
+					chunks:    []string{"Authorization: Bearer token is ok\n"},
+					wantExact: "Authorization: Bearer token is ok",
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var buf boundedDiagBuffer
+					for _, ch := range tc.chunks {
+						if _, err := buf.Write([]byte(ch)); err != nil {
+							t.Fatalf("write failed: %v", err)
+						}
+					}
+					got := buf.String()
+					for _, bad := range tc.forbidden {
+						if strings.Contains(got, bad) {
+							t.Fatalf("%s leaked %q in %q", tc.name, bad, got)
+						}
+					}
+					if got != tc.wantExact {
+						t.Fatalf("%s got=%q want=%q", tc.name, got, tc.wantExact)
+					}
+				})
+			}
+
+			// Split across lines where a trailing escaped JSON quote ends before an explicit Bearer pending segment.
+			var splitBuf boundedDiagBuffer
+			_, _ = splitBuf.Write([]byte("msg=\"open\n"))
+			_, _ = splitBuf.Write([]byte("close\" Authorization: Bearer ab99"))
+			gotSplit := splitBuf.String()
+			if strings.Contains(gotSplit, "ab99") || !strings.Contains(gotSplit, "Authorization: Bearer [REDACTED]") {
+				t.Fatalf("pending explicit bearer after line-closing quote leaked: %q", gotSplit)
+			}
+		})
+
+		t.Run("7_trailing_connection_errno_suffixes_preserved", func(t *testing.T) {
+			for _, suffix := range []string{
+				"connection reset by peer",
+				"connection refused",
+				"connection timed out",
+				"connection aborted",
+				"network is unreachable",
+				"no route to host",
+				"host is down",
+				"software caused connection abort",
+				"an existing connection was forcibly closed by the remote host",
+				"no connection could be made because the target machine actively refused it",
+			} {
+				if !shouldStripTrailingErrnoSuffix("/x/y.json", suffix) {
+					t.Fatalf("expected shouldStripTrailingErrnoSuffix true for %q", suffix)
+				}
+			}
+			if shouldStripTrailingErrnoSuffix("/x/y.json", "unexpected custom explanation") {
+				t.Fatalf("expected shouldStripTrailingErrnoSuffix false for arbitrary non-errno prose")
+			}
+
+			line := "level=error msg=\"credentials: open /x/y-191-7.json: connection reset by peer\" component=bq\n"
+			assertParity(
+				t,
+				"connection_reset_by_peer",
+				line,
+				bigqueryexporter.CredentialsConfig{},
+				nil,
+				[]string{"/x/y-191-7.json"},
+				[]string{`msg="credentials: open [REDACTED]: connection reset by peer"`, "component=bq"},
+			)
+		})
+
+		t.Run("8_s2_review_regressions", func(t *testing.T) {
+			t.Run("A_tail_cache_negative_isolation_and_suffix_collect", func(t *testing.T) {
+				// Invalid probe earlier on a line must not poison subsequent valid escaped JSON+logfmt fields.
+				negThenValidLine := `a="foo" bad_tok b="bar" refresh_token=RT_NEG_ISOLATE component=visible_a1`
+				var negTC logfmtTailLineCache
+				negTC.lineStart = -1
+				negTC.invalidAtAbs = -1
+				posA := strings.Index(negThenValidLine, `a="`) + 3
+				posB := strings.Index(negThenValidLine, `b="`) + 3
+				relBad, extraBad := findEscapedQuoteOuterCloseWithTailCache(negThenValidLine, 0, len(negThenValidLine), posA, true, true, &negTC)
+				if relBad >= 0 || len(extraBad) != 0 {
+					t.Fatalf("expected invalid tail probe to fail, got rel=%d extra=%d", relBad, len(extraBad))
+				}
+				relGood, extraGood := findEscapedQuoteOuterCloseWithTailCache(negThenValidLine, 0, len(negThenValidLine), posB, true, true, &negTC)
+				if relGood < 0 || len(extraGood) == 0 {
+					t.Fatalf("negative cache poisoned later valid field on same line: rel=%d extra=%d", relGood, len(extraGood))
+				}
+
+				truncatedPair := `level=error a="{\"access_token\":\"AT_191_A1\"" b="{\"client_secret\":\"CS_191_A1" refresh_token=RT_191_A1 component=visible_a1` + "\n"
+				assertParity(
+					t,
+					"truncated_second_field_tail_secret",
+					truncatedPair,
+					bigqueryexporter.CredentialsConfig{},
+					nil,
+					[]string{"AT_191_A1", "CS_191_A1", "RT_191_A1"},
+					[]string{"component=visible_a1", "[REDACTED]"},
+				)
+
+				// Cross-pass right-to-left scan: later JSON secret field runs first, then earlier cred-file field
+				// runs before middle sibling secret; neither middle nor tail suffix secrets may be dropped.
+				crossPass := `level=error a="credentials file: \"TOK_191_A2_A" refresh_token=RT_MID_191_A2 b="{\"access_token\":\"TOK_191_A2_B\"" client_secret=CS_END_191_A2 component=visible_a2` + "\n"
+				assertParity(
+					t,
+					"cross_pass_right_to_left_suffix_spans",
+					crossPass,
+					bigqueryexporter.CredentialsConfig{},
+					nil,
+					[]string{"TOK_191_A2_A", "RT_MID_191_A2", "TOK_191_A2_B", "CS_END_191_A2"},
+					[]string{"component=visible_a2", "[REDACTED]"},
+				)
+
+				// Direct tail-cache call order: collectSuffixSpans=false followed by collectSuffixSpans=true at a later offset
+				// must still return suffix spans, and an earlier valid offset must backtrack and collect missing spans.
+				directLine := `a="foo" b="bar" c="baz" refresh_token=RT_DIRECT_S2 component=ok`
+				var tc logfmtTailLineCache
+				tc.lineStart = -1
+				tc.invalidAtAbs = -1
+				gap0 := strings.Index(directLine, ` b=`) + 1
+				gap1 := strings.Index(directLine, ` c=`) + 1
+				rel0, extra0 := findEscapedQuoteOuterCloseWithTailCache(directLine, 0, len(directLine), 3, true, false, &tc)
+				if rel0 < 0 || len(extra0) != 0 {
+					t.Fatalf("collectSuffixSpans=false returned rel=%d extra=%d, want rel>=0 extra=0", rel0, len(extra0))
+				}
+				rel1, extra1 := findEscapedQuoteOuterCloseWithTailCache(directLine, 0, len(directLine), gap0+3, true, true, &tc)
+				if rel1 < 0 || len(extra1) == 0 {
+					t.Fatalf("collectSuffixSpans=true after false cache hit dropped suffix spans: rel=%d extra=%d (gap1=%d)", rel1, len(extra1), gap1)
+				}
+				rel2, extra2 := findEscapedQuoteOuterCloseWithTailCache(directLine, 0, len(directLine), gap1+3, true, true, &tc)
+				if rel2 < 0 || len(extra2) != 0 {
+					t.Fatalf("already-emitted later offset expected O(1) cache hit without dup spans: rel=%d extra=%d", rel2, len(extra2))
+				}
+			})
+
+			t.Run("B_crossed_multiline_pending_explicit_bearer", func(t *testing.T) {
+				mlSecret := "{\n  \"type\": \"service_account\",\n  \"private_key_id\": \"ML_S2_B_KID\"\n}"
+				for _, step := range []int{0, 1, 13} {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecret)
+					payload := mlSecret + " Authorization: Bearer ab"
+					writeDiagBoundaryChunks(t, &buf, payload, step)
+					got := buf.String()
+					if strings.Contains(got, "ML_S2_B_KID") || strings.Contains(got, " ab") {
+						t.Fatalf("step=%d leaked crossed multiline or pending explicit bearer: %q", step, got)
+					}
+					if !strings.Contains(got, "Authorization: Bearer [REDACTED]") {
+						t.Fatalf("step=%d missing redacted pending explicit bearer: %q", step, got)
+					}
+				}
+
+				// Crossed multiline boundary must not bleed prior retained line's pending Bearer into rebuilt pending prose.
+				mlSplit := "START_S2_B\nEND_S2_B"
+				var proseBuf boundedDiagBuffer
+				proseBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSplit)
+				_, _ = proseBuf.Write([]byte("Authorization: Bearer\nSTART_S2_B\nEND_S2_B tok ok\n"))
+				// Verify single-line non-crossed vs crossed pending without trailing \n.
+				var crossedBuf boundedDiagBuffer
+				crossedBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSplit)
+				_, _ = crossedBuf.Write([]byte("Authorization: Bearer\nSTART_S2_B\nEND_S2_B word Authorization: Bearer xy"))
+				gotCross := crossedBuf.String()
+				if strings.Contains(gotCross, "START_S2_B") || strings.Contains(gotCross, "END_S2_B") || strings.Contains(gotCross, " xy") {
+					t.Fatalf("crossed pending leaked secret: %q", gotCross)
+				}
+				if !strings.Contains(gotCross, " word Authorization: Bearer [REDACTED]") {
+					t.Fatalf("crossed pending altered non-bearer word or missed inline header bearer: %q", gotCross)
+				}
+			})
+
+			t.Run("C_logfmt_target_isolation_and_unsafe_siblings", func(t *testing.T) {
+				// 1. Safe credentials prose must not steal targetSpan or get masked.
+				assertParity(
+					t,
+					"cred_prose_before_real_open",
+					"msg=\"credentials: invalid json\" err=\"credentials: open /sec/k-191-c1.json: permission denied\" component=bq\n",
+					bigqueryexporter.CredentialsConfig{},
+					nil,
+					[]string{"/sec/k-191-c1.json"},
+					[]string{`msg="credentials: invalid json"`, `err="credentials: open [REDACTED]: permission denied"`, "component=bq"},
+				)
+
+				// 2. Unsafe key with open operand must still redact when paired with real target or cred prose.
+				assertParity(
+					t,
+					"secret_open_token_before_real_open",
+					"secret=\"open MY_SECRET_TOKEN_C2\" msg=\"credentials: open /sec/k-191-c2.json: permission denied\" component=bq\n",
+					bigqueryexporter.CredentialsConfig{},
+					nil,
+					[]string{"MY_SECRET_TOKEN_C2", "/sec/k-191-c2.json"},
+					[]string{`secret="[REDACTED]"`, `msg="credentials: open [REDACTED]: permission denied"`, "component=bq"},
+				)
+				assertParity(
+					t,
+					"secret_open_token_with_cred_prose_only",
+					"msg=\"credentials: invalid json\" secret=\"open MY_SECRET_TOKEN_C2B\" component=bq\n",
+					bigqueryexporter.CredentialsConfig{},
+					nil,
+					[]string{"MY_SECRET_TOKEN_C2B"},
+					[]string{`msg="credentials: invalid json"`, `secret="[REDACTED]"`, "component=bq"},
+				)
+
+				// 3. Non-target open prose in extra= before or after real msg= must redact extra without stealing targetSpan.
+				for _, tc := range []struct {
+					name string
+					line string
+				}{
+					{
+						name: "open_prose_before_msg",
+						line: "extra=\"open failed for prod-c3.pem\" msg=\"credentials: open /sec/k-191-c3.json: permission denied\" component=bq\n",
+					},
+					{
+						name: "open_prose_after_msg",
+						line: "msg=\"credentials: open /sec/k-191-c3.json: permission denied\" extra=\"open failed for prod-c3.pem\" component=bq\n",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(
+							t,
+							tc.name,
+							tc.line,
+							bigqueryexporter.CredentialsConfig{},
+							nil,
+							[]string{"prod-c3.pem", "/sec/k-191-c3.json"},
+							[]string{`extra="[REDACTED]"`, `msg="credentials: open [REDACTED]: permission denied"`, "component=bq"},
+						)
+					})
+				}
+
+				// 4. Two valid path-error targets on one line must fail closed safely without leaks.
+				assertParity(
+					t,
+					"ambiguous_dual_targets_fail_closed",
+					"err=\"credentials: open /sec/a-c4.json: permission denied\" msg=\"credentials: open /sec/b-c4.json: permission denied\" component=bq\n",
+					bigqueryexporter.CredentialsConfig{},
+					nil,
+					[]string{"/sec/a-c4.json", "/sec/b-c4.json"},
+					[]string{"[REDACTED]"},
+				)
+			})
+
+			t.Run("E_folded_auth_header_across_newline", func(t *testing.T) {
+				for _, tc := range []struct {
+					name   string
+					chunks []string
+					want   string
+				}{
+					{
+						name:   "single_write_auth_newline_bearer_abc",
+						chunks: []string{"Authorization:\n  Bearer abc"},
+						want:   "Authorization:\n  Bearer [REDACTED]",
+					},
+					{
+						name:   "split_chunks_auth_newline_bearer_abc",
+						chunks: []string{"Authorization:\n", "  Bearer abc"},
+						want:   "Authorization:\n  Bearer [REDACTED]",
+					},
+					{
+						name:   "proxy_auth_blank_line_folded_short_tok",
+						chunks: []string{"Proxy-Authorization:\n", "   \n", "  Bearer x12"},
+						want:   "Proxy-Authorization:\n   \n  Bearer [REDACTED]",
+					},
+					{
+						name:   "three_line_folded_header_bearer_short_tok",
+						chunks: []string{"Authorization:\n", "  Bearer\n", "  ab2"},
+						want:   "Authorization:\n  Bearer\n  [REDACTED]",
+					},
+					{
+						name:   "non_auth_colon_newline_not_redacted",
+						chunks: []string{"status:\n", "  Bearer abc"},
+						want:   "status:\n  Bearer abc",
+					},
+					{
+						name:   "folded_multiword_prose_not_redacted",
+						chunks: []string{"Authorization:\n", "  Bearer token is ok"},
+						want:   "Authorization:\n  Bearer token is ok",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						var buf boundedDiagBuffer
+						for _, ch := range tc.chunks {
+							if _, err := buf.Write([]byte(ch)); err != nil {
+								t.Fatalf("write failed: %v", err)
+							}
+						}
+						if got := buf.String(); got != tc.want {
+							t.Fatalf("%s = %q, want %q", tc.name, got, tc.want)
+						}
+					})
+				}
+			})
+
+			t.Run("F_overlong_bearer_explicit_provenance", func(t *testing.T) {
+				// 1. Stale explicit header from prior line must not poison non-auth overlong line.
+				var nonAuthOverlong boundedDiagBuffer
+				_, _ = nonAuthOverlong.Write([]byte("Authorization: Bearer\n"))
+				_, _ = nonAuthOverlong.Write([]byte("note bearer " + strings.Repeat(" ", collectorMaxPendingDiagLineBytes+256) + "\n"))
+				_, _ = nonAuthOverlong.Write([]byte("tok"))
+				if got := nonAuthOverlong.String(); !strings.HasSuffix(got, "\ntok") {
+					t.Fatalf("stale explicit header leaked across non-auth overlong line: %q", got)
+				}
+
+				// 2. Explicit auth header before 70KB trailing spaces on an overlong line must preserve explicit provenance.
+				var authOverlong boundedDiagBuffer
+				_, _ = authOverlong.Write([]byte("log prefix Authorization: Bearer" + strings.Repeat(" ", collectorMaxPendingDiagLineBytes+256) + "\n"))
+				_, _ = authOverlong.Write([]byte("  abc"))
+				gotAuth := authOverlong.String()
+				if strings.Contains(gotAuth, "abc") || !strings.HasSuffix(gotAuth, "\n  [REDACTED]") {
+					t.Fatalf("overlong explicit Authorization header lost provenance and leaked short token: %q", gotAuth)
+				}
+
+				// 3. Folded Authorization:\n followed by >64KB spaces + Bearer must keep explicit provenance.
+				var foldedAuthOverlong boundedDiagBuffer
+				_, _ = foldedAuthOverlong.Write([]byte("Authorization:\n"))
+				_, _ = foldedAuthOverlong.Write([]byte(strings.Repeat(" ", collectorMaxPendingDiagLineBytes+256) + "Bearer\n"))
+				_, _ = foldedAuthOverlong.Write([]byte("  xyz"))
+				gotFolded := foldedAuthOverlong.String()
+				if strings.Contains(gotFolded, "xyz") || !strings.HasSuffix(gotFolded, "\n  [REDACTED]") {
+					t.Fatalf("folded Authorization + overlong spaces + Bearer leaked short token: %q", gotFolded)
+				}
+			})
+		})
+
+		t.Run("9_s3_review_regressions", func(t *testing.T) {
+			t.Run("unquoted_fail_closed_siblings_match_quoted_parity", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					required  []string
+				}{
+					{
+						name:      "unquoted_eq_sibling",
+						line:      "level=error msg=\"credentials: open /sec/k-s3-1.json: permission denied\" extra=key_file=sa_secret component=bq\n",
+						forbidden: []string{"key_file=sa_secret", "/sec/k-s3-1.json", "component=bq"},
+						required:  []string{"[REDACTED]"},
+					},
+					{
+						name:      "unquoted_query_and_fragment_sibling",
+						line:      "level=error msg=\"credentials: open /sec/k-s3-2.json: permission denied\" query=a?sa=prod_account#frag component=bq\n",
+						forbidden: []string{"a?sa=prod_account#frag", "/sec/k-s3-2.json", "component=bq"},
+						required:  []string{"[REDACTED]"},
+					},
+					{
+						name:      "unquoted_unsafe_caller_sibling",
+						line:      "level=error msg=\"credentials: open /sec/k-s3-3.json: permission denied\" caller=sa_prod_key component=bq\n",
+						forbidden: []string{"sa_prod_key", "/sec/k-s3-3.json", "component=bq"},
+						required:  []string{"[REDACTED]"},
+					},
+					{
+						name:      "unquoted_safe_caller_source_location_preserved",
+						line:      "level=error msg=\"credentials: open /sec/k-s3-4.json: permission denied\" caller=collector/soak.go:42 component=bq\n",
+						forbidden: []string{"/sec/k-s3-4.json"},
+						required:  []string{`msg="credentials: open [REDACTED]: permission denied"`, "caller=collector/soak.go:42", "component=bq"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, bigqueryexporter.CredentialsConfig{}, nil, tc.forbidden, tc.required)
+					})
+				}
+			})
+
+			t.Run("invalid_logfmt_prose_line_preserves_earlier_eq_hint", func(t *testing.T) {
+				for _, tc := range []struct {
+					name string
+					line string
+				}{
+					{
+						name: "hint_before_freeform_cred_prose",
+						line: `hint="a=b" failed while loading credentials: invalid json` + "\n",
+					},
+					{
+						name: "freeform_word_between_hint_and_cred_prose",
+						line: `failed while hint="a=b" loading credentials: invalid json` + "\n",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						want := strings.TrimSpace(tc.line)
+						got := assertParity(t, tc.name, tc.line, bigqueryexporter.CredentialsConfig{}, nil, nil, []string{`hint="a=b"`, "credentials: invalid json"})
+						if got != want {
+							t.Fatalf("%s altered non-logfmt line: got=%q want=%q", tc.name, got, want)
+						}
+					})
+				}
+			})
+
+			t.Run("overlong_header_only_provenance", func(t *testing.T) {
+				overSpaces := strings.Repeat(" ", collectorMaxPendingDiagLineBytes+256)
+				for _, tc := range []struct {
+					name      string
+					chunks    []string
+					forbidden []string
+					wantTail  string
+				}{
+					{
+						name:      "authorization_colon_overlong_spaces_then_folded_short_bearer",
+						chunks:    []string{"Authorization:" + overSpaces + "\n", "  Bearer abc"},
+						forbidden: []string{"abc"},
+						wantTail:  "\n  Bearer [REDACTED]",
+					},
+					{
+						name:      "proxy_auth_indented_overlong_spaces_then_crlf_folded_short_bearer",
+						chunks:    []string{"  \tProxy-Authorization:" + overSpaces + "\r\n", "  Bearer r12"},
+						forbidden: []string{"r12"},
+						wantTail:  "\n  Bearer [REDACTED]",
+					},
+					{
+						name:     "authorization_with_nonspace_value_clears_header_only_provenance",
+						chunks:   []string{"Authorization: foo" + overSpaces + "\n", "  Bearer abc"},
+						wantTail: "\n  Bearer abc",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						var buf boundedDiagBuffer
+						for _, ch := range tc.chunks {
+							if _, err := buf.Write([]byte(ch)); err != nil {
+								t.Fatalf("write failed: %v", err)
+							}
+						}
+						got := buf.String()
+						for _, bad := range tc.forbidden {
+							if strings.Contains(got, bad) {
+								t.Fatalf("%s leaked %q in %q", tc.name, bad, got)
+							}
+						}
+						if !strings.HasSuffix(got, tc.wantTail) {
+							t.Fatalf("%s got=%q want suffix %q", tc.name, got, tc.wantTail)
+						}
+					})
+				}
+			})
+		})
+
+		t.Run("10_s4_review_regressions", func(t *testing.T) {
+			t.Run("invalid_logfmt_retains_hard_unsafe_spans_without_overredacting_eq_hint", func(t *testing.T) {
+				assertChunkParityWithStep3 := func(t *testing.T, name, line string, forbidden, required []string, wantExact string) {
+					t.Helper()
+					gotWhole := assertParity(t, name, line, bigqueryexporter.CredentialsConfig{}, nil, forbidden, required)
+					if wantExact != "" && gotWhole != wantExact {
+						t.Fatalf("%s whole output = %q, want %q", name, gotWhole, wantExact)
+					}
+					var buf3 boundedDiagBuffer
+					buf3.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+					writeDiagBoundaryChunks(t, &buf3, line, 3)
+					got3 := buf3.String()
+					if got3 != gotWhole {
+						t.Fatalf("%s 3-byte chunk parity mismatch:\ngot:\n%s\nwant:\n%s", name, got3, gotWhole)
+					}
+				}
+
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					required  []string
+					wantExact string
+				}{
+					{
+						name:      "unsafe_pem_sibling_before_freeform_cred_prose",
+						line:      "level=error extra=\"sample.pem\" failed while loading credentials: invalid json\n",
+						forbidden: []string{"sample.pem"},
+						required:  []string{`extra="[REDACTED]"`, "failed while loading credentials: invalid json"},
+					},
+					{
+						name:      "cred_file_key_before_freeform_cred_prose",
+						line:      "credentials_file=\"/sec/sa-key.json\" failed while loading credentials: invalid json\n",
+						forbidden: []string{"/sec/sa-key.json"},
+						required:  []string{`credentials_file="[REDACTED]"`, "failed while loading credentials: invalid json"},
+					},
+					{
+						name:      "unsafe_path_sibling_before_garbage_and_open_msg",
+						line:      "level=error extra=\"/sec/secret-key.json\" garbage msg=\"credentials: open /sec/k-s3-1.json: permission denied\"\n",
+						forbidden: []string{"/sec/secret-key.json", "/sec/k-s3-1.json"},
+						required:  []string{`extra="[REDACTED]"`, "[REDACTED]"},
+					},
+					{
+						name:      "unsafe_pem_before_open_msg_and_unclosed_quote",
+						line:      "level=error extra=\"sample.pem\" msg=\"credentials: open /sec/k-s3-1.json: permission denied\" note=\"unclosed\n",
+						forbidden: []string{"sample.pem", "/sec/k-s3-1.json"},
+						required:  []string{`extra="[REDACTED]"`, "[REDACTED]"},
+					},
+					{
+						name:      "unquoted_unsafe_caller_before_open_msg_and_comma_tags",
+						line:      "level=error caller=sa_prod_key msg=\"credentials: open /sec/k-s3-1.json: permission denied\" tags=a,b\n",
+						forbidden: []string{"sa_prod_key", "/sec/k-s3-1.json"},
+						required:  []string{"caller=[REDACTED]", "[REDACTED]"},
+					},
+					{
+						name:      "benign_eq_hint_before_freeform_cred_prose_preserved",
+						line:      `hint="a=b" failed while loading credentials: invalid json` + "\n",
+						required:  []string{`hint="a=b"`, "failed while loading credentials: invalid json"},
+						wantExact: `hint="a=b" failed while loading credentials: invalid json`,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertChunkParityWithStep3(t, tc.name, tc.line, tc.forbidden, tc.required, tc.wantExact)
+					})
+				}
+			})
+
+			t.Run("overlong_crlf_prefix_spaced_bearer_and_pem_parity", func(t *testing.T) {
+				overSpaces := strings.Repeat(" ", collectorMaxPendingDiagLineBytes+256)
+				spaces70 := strings.Repeat(" ", 70)
+				for _, tc := range []struct {
+					name      string
+					chunks    []string
+					forbidden []string
+					wantTail  string
+				}{
+					{
+						name:      "crlf_split_across_write_calls_preserves_header_only",
+						chunks:    []string{"  \tProxy-Authorization:" + overSpaces + "\r", "\n", "  Bearer r12"},
+						forbidden: []string{"r12"},
+						wantTail:  "\n  Bearer [REDACTED]",
+					},
+					{
+						name:      "log_prefix_authorization_overlong_spaces",
+						chunks:    []string{"log prefix Authorization:" + overSpaces + "\n", "  Bearer abc"},
+						forbidden: []string{"abc"},
+						wantTail:  "\n  Bearer [REDACTED]",
+					},
+					{
+						name:      "timestamp_prefix_authorization_overlong_spaces",
+						chunks:    []string{"2026-11-28T00:00:00Z Authorization:" + overSpaces + "\n", "  Bearer abc"},
+						forbidden: []string{"abc"},
+						wantTail:  "\n  Bearer [REDACTED]",
+					},
+					{
+						name:      "auth_70_spaces_bearer_overlong_spaces_short_tok",
+						chunks:    []string{"Authorization:" + spaces70 + "Bearer " + overSpaces + "\n", "  abc"},
+						forbidden: []string{"abc"},
+						wantTail:  "\n  [REDACTED]",
+					},
+					{
+						name:      "auth_overlong_spaces_bearer_at_eol",
+						chunks:    []string{"Authorization:" + overSpaces + "Bearer\n", "  abc"},
+						forbidden: []string{"abc"},
+						wantTail:  "\n  [REDACTED]",
+					},
+					{
+						name:      "proxy_auth_70_spaces_bearer_overlong_spaces_short_tok",
+						chunks:    []string{"Proxy-Authorization:" + spaces70 + "Bearer " + overSpaces + "\n", "  xyz"},
+						forbidden: []string{"xyz"},
+						wantTail:  "\n  [REDACTED]",
+					},
+					{
+						name:     "non_auth_x_other_70_spaces_bearer_negative_control",
+						chunks:   []string{"X-Other:" + spaces70 + "Bearer " + overSpaces + "\n", "  abc"},
+						wantTail: "\n  abc",
+					},
+					{
+						name:      "mid_line_pem_end_followed_by_overlong_auth_header",
+						chunks:    []string{"-----END PRIVATE KEY----- Authorization:" + overSpaces + "\n", "  Bearer abc"},
+						forbidden: []string{"abc"},
+						wantTail:  "\n  Bearer [REDACTED]",
+					},
+					{
+						name:      "closed_pem_block_followed_by_overlong_auth_header",
+						chunks:    []string{"-----BEGIN PRIVATE KEY-----\nMIISECRET\n-----END PRIVATE KEY----- Authorization:" + overSpaces + "\n", "  Bearer abc"},
+						forbidden: []string{"MIISECRET", "abc"},
+						wantTail:  "\n  Bearer [REDACTED]",
+					},
+					{
+						name:      "overlong_auth_header_before_closed_pem_does_not_bleed_after_pem",
+						chunks:    []string{"Authorization:" + overSpaces + "-----BEGIN PRIVATE KEY-----MIISECRET-----END PRIVATE KEY-----\n", "  Bearer abc"},
+						forbidden: []string{"MIISECRET"},
+						wantTail:  "\n  Bearer abc",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						var buf boundedDiagBuffer
+						for _, ch := range tc.chunks {
+							if _, err := buf.Write([]byte(ch)); err != nil {
+								t.Fatalf("write failed: %v", err)
+							}
+						}
+						got := buf.String()
+						for _, bad := range tc.forbidden {
+							if strings.Contains(got, bad) {
+								t.Fatalf("%s leaked %q in %q", tc.name, bad, got)
+							}
+						}
+						if !strings.HasSuffix(got, tc.wantTail) {
+							t.Fatalf("%s got=%q want suffix %q", tc.name, got, tc.wantTail)
+						}
+					})
+				}
 			})
 		})
 	})
