@@ -31623,12 +31623,13 @@ service:
 				{
 					name: "split_write_overflow_stays_below_8_not_overmasked",
 					chunks: []string{
-						strings.Repeat("x", collectorMaxPendingDiagLineBytes-len(" Authorization: Bearer ab")) + " Authorization: Bearer ab",
+						strings.Repeat("x", collectorMaxPendingDiagLineBytes-len(" note: Bearer ab")) + " note: Bearer ab",
 						"cd\r",
 						"\n",
-						"  safe_short_non_secret\n",
+						"  xy\n",
+						"safe_short_non_secret\n",
 					},
-					wantSub: []string{"[overlong diagnostic line omitted]", "safe_short_non_secret"},
+					wantSub: []string{"[overlong diagnostic line omitted]", "  xy\nsafe_short_non_secret"},
 				},
 				{
 					name: "pending_bearer_whitespace_overflow_then_completed",
@@ -31814,11 +31815,12 @@ service:
 				{
 					name: "split_overlong_bearer_u0009_2_bytes_stays_below_8",
 					chunks: []string{
-						strings.Repeat("x", collectorMaxPendingDiagLineBytes-len(` Authorization: Bearer\u0009ab`)) + ` Authorization: Bearer\u0009ab`,
+						strings.Repeat("x", collectorMaxPendingDiagLineBytes-len(` note: Bearer\u0009ab`)) + ` note: Bearer\u0009ab`,
 						"c\n",
-						"  safe_short_non_secret\n",
+						"  xy\n",
+						"safe_short_non_secret\n",
 					},
-					wantSub: []string{"[overlong diagnostic line omitted]", "safe_short_non_secret"},
+					wantSub: []string{"[overlong diagnostic line omitted]", "  xy\nsafe_short_non_secret"},
 				},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
@@ -53135,7 +53137,11 @@ service:
 					payload := compactFiller + mlSecret + "\n" + bearerEvict + "visible_191_4_end\n"
 					writeDiagBoundaryChunks(t, &buf, payload, step)
 					got := buf.String()
-					for _, bad := range []string{"SECRET_KID_191_4", "BODY_191_4"} {
+					secretBodyFrag := strings.Repeat("B", 64)
+					if !strings.Contains(mlSecret, secretBodyFrag) {
+						t.Fatalf("test invariant broken: mlSecret missing body fragment")
+					}
+					for _, bad := range []string{"SECRET_KID_191_4", secretBodyFrag} {
 						if strings.Contains(got, bad) {
 							t.Fatalf("step=%d leaked real multiline secret %q during eviction", step, bad)
 						}
@@ -54773,6 +54779,7124 @@ service:
 						}
 					})
 				}
+			})
+		})
+	})
+
+	t.Run("issue197_followups", func(t *testing.T) {
+		paritySteps := []int{0, 1, 3, 7, 64}
+		assertParity := func(t *testing.T, name, line string, extraSecrets []string, forbidden, required []string, wantExact string) string {
+			t.Helper()
+			direct := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(line, extraSecrets, nil))
+			if wantExact != "" && direct != wantExact {
+				t.Fatalf("%s whole output = %q, want %q", name, direct, wantExact)
+			}
+			for _, bad := range forbidden {
+				if strings.Contains(direct, bad) {
+					t.Fatalf("%s whole output leaked %q:\n%s", name, bad, direct)
+				}
+			}
+			for _, req := range required {
+				if !strings.Contains(direct, req) {
+					t.Fatalf("%s whole output missing %q:\n%s", name, req, direct)
+				}
+			}
+			for _, step := range paritySteps {
+				var buf boundedDiagBuffer
+				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, extraSecrets...)
+				writeDiagBoundaryChunks(t, &buf, line, step)
+				got := buf.String()
+				if got != direct {
+					t.Fatalf("%s chunk parity mismatch (step=%d):\ngot:\n%s\nwant:\n%s", name, step, got, direct)
+				}
+			}
+			return direct
+		}
+
+		t.Run("1_http_header_iap_jwt_assertion_and_leaf_suffixes", func(t *testing.T) {
+			for _, leaf := range []string{
+				"x-goog-iap-jwt-assertion",
+				"x_goog_iap_jwt_assertion",
+				"x-goog-iap-jwt-assertion[0]",
+				"iap-jwt-assertion",
+				"jwt-assertion",
+				"x-goog-api-key",
+				"x-auth-token",
+				"x-api-token",
+				"x-csrf-token",
+				"x-xsrf-token",
+				"x-amz-security-token",
+				"custom_jwt_assertion",
+				"custom-api-key",
+				"custom_access_token",
+			} {
+				if !isHTTPHeaderCredentialLeaf(leaf) {
+					t.Fatalf("isHTTPHeaderCredentialLeaf(%q) = false, want true", leaf)
+				}
+			}
+			for _, leaf := range []string{"x-request-id", "content-type", "prompt_tokens", "x-page-token"} {
+				if isHTTPHeaderCredentialLeaf(leaf) {
+					t.Fatalf("isHTTPHeaderCredentialLeaf(%q) = true, want false", leaf)
+				}
+			}
+			for _, key := range []string{
+				"http.request.header.x-goog-iap-jwt-assertion[0]",
+				"x-goog-iap-jwt-assertion",
+				"http.header.x-goog-api-key",
+				"http.request.header.x-csrf-token",
+				"http.request.header.x-amz-security-token",
+				"upstream.x-api-token",
+			} {
+				if !isCredentialBearingLogfmtKey(key) {
+					t.Fatalf("isCredentialBearingLogfmtKey(%q) = false, want true", key)
+				}
+			}
+			if !hasCredentialLeafSuffix("foo_jwt_assertion") || !hasCredentialLeafSuffix("bar-api-key") || hasCredentialLeafSuffix("prompt_tokens") {
+				t.Fatalf("unexpected hasCredentialLeafSuffix results")
+			}
+
+			assertParity(
+				t,
+				"iap_assertion_and_headers_in_cred_error",
+				`level=error msg="credentials: open /sec/k-197-1.json: permission denied" http.request.header.x-goog-iap-jwt-assertion[0]=eyJhbGciOiJSUzI1NiJ9.p1.s1 http.header.x-goog-api-key="gak_197" http.request.header.x-csrf-token=csrf_197 x-request-id=req_197 component=bq`+"\n",
+				nil,
+				[]string{"/sec/k-197-1.json", "eyJhbGciOiJSUzI1NiJ9", "gak_197", "csrf_197"},
+				[]string{"x-request-id=req_197", "component=bq"},
+				`level=error msg="credentials: open [REDACTED]: permission denied" http.request.header.x-goog-iap-jwt-assertion[0]=[REDACTED] http.header.x-goog-api-key="[REDACTED]" http.request.header.x-csrf-token=[REDACTED] x-request-id=req_197 component=bq`,
+			)
+		})
+
+		t.Run("2_status_prose_path_op_errno_precedence", func(t *testing.T) {
+			for _, unsafeVal := range []string{
+				"open config: permission denied",
+				"open identity: permission denied",
+				"failed to open identity: permission denied",
+				"stat config.json: no such file or directory",
+				"CreateFile identity: access is denied.",
+			} {
+				if isSafePrimaryCredentialsStatusProse(unsafeVal) {
+					t.Fatalf("isSafePrimaryCredentialsStatusProse(%q) = true, want false", unsafeVal)
+				}
+			}
+			for _, safeVal := range []string{
+				"failed to refresh application default credentials",
+				"default-credentials failed",
+				"could not find default credentials",
+			} {
+				if !isSafePrimaryCredentialsStatusProse(safeVal) {
+					t.Fatalf("isSafePrimaryCredentialsStatusProse(%q) = false, want true", safeVal)
+				}
+			}
+
+			for _, tc := range []struct {
+				name      string
+				line      string
+				forbidden []string
+				wantExact string
+			}{
+				{
+					name:      "open_config_permission_denied_redacts_operand",
+					line:      `level=error msg="credentials: open config: permission denied" component=bq` + "\n",
+					forbidden: []string{"open config"},
+					wantExact: `level=error msg="credentials: open [REDACTED]: permission denied" component=bq`,
+				},
+				{
+					name:      "open_identity_permission_denied_redacts_operand",
+					line:      `level=error msg="credentials: failed to open identity: permission denied" component=bq` + "\n",
+					forbidden: []string{"open identity"},
+					wantExact: `level=error msg="credentials: failed to open [REDACTED]: permission denied" component=bq`,
+				},
+				{
+					name:      "standalone_status_prose_remains_visible",
+					line:      `level=error msg="failed to refresh application default credentials" error="could not find default credentials" component=bq` + "\n",
+					wantExact: `level=error msg="failed to refresh application default credentials" error="could not find default credentials" component=bq`,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					assertParity(t, tc.name, tc.line, nil, tc.forbidden, nil, tc.wantExact)
+				})
+			}
+		})
+
+		t.Run("3_logger_identifier_real_last_segment_rejection", func(t *testing.T) {
+			for _, bad := range []string{
+				"collector.bq.log.bak",
+				"collector.bq.tmp",
+				"collector.bq.old_1",
+				"collector.bq.gz",
+				"creds.json",
+				"auth.key",
+			} {
+				if isSafeLogfmtLoggerIdentifier("logger", bad) {
+					t.Fatalf("isSafeLogfmtLoggerIdentifier(%q) = true, want false", bad)
+				}
+			}
+			for _, safe := range []string{
+				"collector.bq.log",
+				"otel.exporter.bq",
+				"cloud.google.com.bq",
+				"v1.2.collector",
+			} {
+				if !isSafeLogfmtLoggerIdentifier("logger", safe) {
+					t.Fatalf("isSafeLogfmtLoggerIdentifier(%q) = false, want true", safe)
+				}
+			}
+
+			assertParity(
+				t,
+				"rotation_suffix_logger_redacted_real_logger_preserved",
+				`level=error logger=collector.bq.log.bak msg="credentials: open /sec/k-197-3.json: permission denied"`+"\n"+`level=error logger=collector.bq.log msg="credentials: open /sec/k-197-3b.json: permission denied"`+"\n",
+				nil,
+				[]string{"collector.bq.log.bak", "/sec/k-197-3.json", "/sec/k-197-3b.json"},
+				[]string{"logger=collector.bq.log"},
+				`level=error logger=[REDACTED] msg="credentials: open [REDACTED]: permission denied"`+"\n"+`level=error logger=collector.bq.log msg="credentials: open [REDACTED]: permission denied"`,
+			)
+		})
+
+		t.Run("4_logfmt_unquoted_comma_empty_and_unclosed_quote", func(t *testing.T) {
+			for _, tc := range []struct {
+				name      string
+				line      string
+				forbidden []string
+				wantExact string
+			}{
+				{
+					name:      "all_unquoted_credentials_line_no_eq_quote",
+					line:      "level=info credentials_file=sample.json password=secret197 component=bq\n",
+					forbidden: []string{"sample.json", "secret197"},
+					wantExact: "level=info credentials_file=[REDACTED] password=[REDACTED] component=bq",
+				},
+				{
+					name:      "comma_separated_unquoted_kv_and_empty_and_internal_commas",
+					line:      "credentials_file=sample.json,password=s2,empty=,tags=a,b, a=,b empty2= component=bq\n",
+					forbidden: []string{"sample.json", "s2"},
+					wantExact: "credentials_file=[REDACTED],password=[REDACTED],empty=,tags=a,b, a=,b empty2= component=bq",
+				},
+				{
+					name:      "quoted_field_comma_before_credential_sibling",
+					line:      `msg="credentials: open /sec/k-197-4.json: permission denied", password="pw_197_comma" component=bq` + "\n",
+					forbidden: []string{"/sec/k-197-4.json", "pw_197_comma"},
+					wantExact: `msg="credentials: open [REDACTED]: permission denied", password="[REDACTED]" component=bq`,
+				},
+				{
+					name:      "unclosed_credential_quote_redacts_on_invalid_break",
+					line:      `level=error extra="sample.pem" msg="failed to refresh application default credentials" password="unclosed_secret_197` + "\n",
+					forbidden: []string{"sample.pem", "unclosed_secret_197"},
+					wantExact: `level=error extra="[REDACTED]" msg="failed to refresh application default credentials" password="[REDACTED]`,
+				},
+				{
+					name:      "unclosed_credential_quote_after_unquoted_creds_field",
+					line:      `level=info credentials_file=sample.json password="unclosed_secret_197b` + "\n",
+					forbidden: []string{"sample.json", "unclosed_secret_197b"},
+					wantExact: `level=info credentials_file=[REDACTED] password="[REDACTED]`,
+				},
+				{
+					name:      "unclosed_credential_quote_after_open_msg_fails_closed",
+					line:      `level=error extra="sample.pem" msg="credentials: open /sec/k-197-4b.json" password="unclosed_secret_197c` + "\n",
+					forbidden: []string{"sample.pem", "/sec/k-197-4b.json", "unclosed_secret_197c"},
+				},
+				{
+					name:      "non_logfmt_comma_path_after_quote_preserved_behavior",
+					line:      `note="\" credentials.file: required",secret_dir/sa.json` + "\n",
+					forbidden: []string{"secret_dir", "sa.json", "required"},
+					wantExact: `note="\" credentials.file: [REDACTED]`,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					assertParity(t, tc.name, tc.line, nil, tc.forbidden, nil, tc.wantExact)
+				})
+			}
+		})
+
+		t.Run("5_unicode_number_filename_stems", func(t *testing.T) {
+			for _, stem := range []string{"部署①", "service²", "keyⅢ"} {
+				if !isLogfmtFilenameStemBeforeDot(stem) {
+					t.Fatalf("isLogfmtFilenameStemBeforeDot(%q) = false, want true", stem)
+				}
+			}
+			for _, nonStem := range []string{"", "expected ", "prefix\t"} {
+				if isLogfmtFilenameStemBeforeDot(nonStem) {
+					t.Fatalf("isLogfmtFilenameStemBeforeDot(%q) = true, want false", nonStem)
+				}
+			}
+
+			assertParity(
+				t,
+				"unicode_number_stems_with_disallowed_exts_redacted",
+				`msg="credentials: open /sec/k-197-5.json: permission denied" a="部署①.json" b="service².pem" c="keyⅢ.json" component=bq`+"\n",
+				nil,
+				[]string{"/sec/k-197-5.json", "部署①.json", "service².pem", "keyⅢ.json"},
+				[]string{"component=bq"},
+				`msg="credentials: open [REDACTED]: permission denied" a="[REDACTED]" b="[REDACTED]" c="[REDACTED]" component=bq`,
+			)
+		})
+
+		t.Run("6_escaped_nl_http_header_and_json_array_bearer", func(t *testing.T) {
+			for _, prefix := range []string{
+				`"Authorization": ["`,
+				`"Authorization":["`,
+				`\"Authorization\": [\"`,
+				`\"Proxy-Authorization\": [\"`,
+			} {
+				if !isHTTPAuthHeaderPrefixBeforeBearer(prefix) {
+					t.Fatalf("isHTTPAuthHeaderPrefixBeforeBearer(%q) = false, want true", prefix)
+				}
+				allocs := testing.AllocsPerRun(20, func() {
+					_ = isHTTPAuthHeaderPrefixBeforeBearer(prefix)
+				})
+				if allocs != 0 {
+					t.Fatalf("isHTTPAuthHeaderPrefixBeforeBearer(%q) allocs=%v, want 0", prefix, allocs)
+				}
+			}
+
+			for _, tc := range []struct {
+				name      string
+				line      string
+				forbidden []string
+				wantExact string
+			}{
+				{
+					name:      "escaped_nl_zero_indent_http_header_terminates_short_bearer",
+					line:      `{"err":"Authorization: Bearer qk\nX-Trace-Id: trace_197"}` + "\n",
+					forbidden: []string{"qk"},
+					wantExact: `{"err":"Authorization: Bearer [REDACTED]\nX-Trace-Id: trace_197"}`,
+				},
+				{
+					name:      "double_escaped_crlf_zero_indent_http_header_terminates_short_bearer",
+					line:      `{"msg":"{\"err\":\"Authorization: Bearer qk\\r\\nContent-Type: application/json\"}"}` + "\n",
+					forbidden: []string{"qk"},
+					wantExact: `{"msg":"{\"err\":\"Authorization: Bearer [REDACTED]\\r\\nContent-Type: application/json\"}"}`,
+				},
+				{
+					name:      "u000d_u000a_zero_indent_http_header_terminates_short_bearer",
+					line:      `{"err":"Authorization: Bearer qk\u000d\u000aHost: example.com"}` + "\n",
+					forbidden: []string{"qk"},
+					wantExact: `{"err":"Authorization: Bearer [REDACTED]\u000d\u000aHost: example.com"}`,
+				},
+				{
+					name:      "indented_escaped_nl_words_remain_prose",
+					line:      `{"err":"Authorization: Bearer abc\n  connection\trefused"}` + "\n",
+					wantExact: `{"err":"Authorization: Bearer abc\n  connection\trefused"}`,
+				},
+				{
+					name:      "indented_escaped_nl_header_lookalike_remains_prose",
+					line:      `{"err":"Authorization: Bearer abc\n  X-Trace-Id: trace_197"}` + "\n",
+					wantExact: `{"err":"Authorization: Bearer abc\n  X-Trace-Id: trace_197"}`,
+				},
+				{
+					name:      "json_array_wrapped_short_bearer_redacted",
+					line:      `{"headers":{"Authorization":["Bearer qk"]}}` + "\n",
+					forbidden: []string{"qk"},
+					wantExact: `{"headers":{"Authorization":["Bearer [REDACTED]"]}}`,
+				},
+				{
+					name:      "escaped_json_array_wrapped_short_bearer_redacted",
+					line:      `{"msg":"{\"headers\":{\"Authorization\":[\"Bearer qk\"]}}"}` + "\n",
+					forbidden: []string{"qk"},
+					wantExact: `{"msg":"{\"headers\":{\"Authorization\":[\"Bearer [REDACTED]\"]}}"}`,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					assertParity(t, tc.name, tc.line, nil, tc.forbidden, nil, tc.wantExact)
+				})
+			}
+		})
+
+		t.Run("7_tail_cache_direct_trim_work_and_invalid_at_abs", func(t *testing.T) {
+			const (
+				fieldCount = 64
+				paddingLen = 16384
+			)
+			field := `f=\"hello\" `
+			body := strings.TrimRight(strings.Repeat(field, fieldCount), " ")
+			line1 := body + strings.Repeat(" ", paddingLen)
+			line2 := body + strings.Repeat(" ", 128)
+			raw := line1 + "\n" + line2
+			line2Start := len(line1) + 1
+
+			cache := logfmtTailLineCache{lineStart: -1, invalidAtAbs: -1}
+			for i := 0; i < fieldCount; i++ {
+				sliceStart := i * len(field)
+				bareRel, _ := findEscapedQuoteOuterCloseWithTailCache(raw, 0, len(line1), sliceStart, false, false, &cache)
+				if bareRel >= 0 {
+					t.Fatalf("field %d unexpectedly matched outer close at %d", i, bareRel)
+				}
+			}
+			if cache.trimScans != 1 || cache.trimBytesScanned != paddingLen {
+				t.Fatalf("same-line repeated misses scanned trimScans=%d trimBytesScanned=%d, want 1 and %d",
+					cache.trimScans, cache.trimBytesScanned, paddingLen)
+			}
+			if cache.invalidAtAbs != -1 {
+				t.Fatalf("cache.invalidAtAbs = %d after init, want -1", cache.invalidAtAbs)
+			}
+
+			_, _ = findEscapedQuoteOuterCloseWithTailCache(raw, line2Start, len(raw), line2Start, false, false, &cache)
+			if cache.trimScans != 2 || cache.trimBytesScanned != paddingLen+128 {
+				t.Fatalf("second line scanned trimScans=%d trimBytesScanned=%d, want 2 and %d",
+					cache.trimScans, cache.trimBytesScanned, paddingLen+128)
+			}
+			if cache.invalidAtAbs != -1 {
+				t.Fatalf("second line cache.invalidAtAbs = %d, want -1", cache.invalidAtAbs)
+			}
+		})
+
+		t.Run("8_standalone_non_credentials_logfmt_credentials", func(t *testing.T) {
+			for _, tc := range []struct {
+				name      string
+				line      string
+				forbidden []string
+				required  []string
+				wantExact string
+			}{
+				{
+					name:      "standalone_explicit_credential_fields_quoted_and_unquoted",
+					line:      `level=info password=pw_197 passwd="pw2_197" passphrase=pp_197 client_secret=cs_197 api_key=ak_197 x-api-key="xak_197" access_token=at_197 refresh_token=rt_197 cookie="sid=ck_197" set-cookie=sc_197 authorization="Basic b197" proxy-authorization="Bearer ptok_197" client_email=sa@proj.iam.gserviceaccount.com impersonate=imp@proj.iam.gserviceaccount.com db.password="dbpw_197" http.request.header.x-goog-iap-jwt-assertion[0]=eyJhbGciOiJSUzI1NiJ9.sa.sb component=bq` + "\n",
+					forbidden: []string{"pw_197", "pw2_197", "pp_197", "cs_197", "ak_197", "xak_197", "at_197", "rt_197", "sid=ck_197", "sc_197", "Basic b197", "Bearer ptok_197", "sa@proj", "imp@proj", "dbpw_197", "eyJhbGciOiJSUzI1NiJ9"},
+					wantExact: `level=info password=[REDACTED] passwd="[REDACTED]" passphrase=[REDACTED] client_secret=[REDACTED] api_key=[REDACTED] x-api-key="[REDACTED]" access_token=[REDACTED] refresh_token=[REDACTED] cookie="[REDACTED]" set-cookie=[REDACTED] authorization="[REDACTED]" proxy-authorization="[REDACTED]" client_email=[REDACTED] impersonate=[REDACTED] db.password="[REDACTED]" http.request.header.x-goog-iap-jwt-assertion[0]=[REDACTED] component=bq`,
+				},
+				{
+					name:      "standalone_pending_unclosed_quoted_password_redacted",
+					line:      `level=info component=bq password="unclosed_standalone_197` + "\n",
+					forbidden: []string{"unclosed_standalone_197"},
+					wantExact: `level=info component=bq password="[REDACTED]`,
+				},
+				{
+					name:      "standalone_comma_and_empty_before_secret",
+					line:      "level=info empty=,tags=a,b,password=comma_sec_197 component=bq\n",
+					forbidden: []string{"comma_sec_197"},
+					wantExact: "level=info empty=,tags=a,b,password=[REDACTED] component=bq",
+				},
+				{
+					name:      "standalone_trailing_bearer_intro_preserved",
+					line:      "level=info authorization=Bearer\n",
+					wantExact: "level=info authorization=Bearer",
+				},
+				{
+					name:      "standalone_benign_keys_preserved_verbatim",
+					line:      `level=info component=bq auth.mode=mtls x-request-id=req_197 prompt_tokens=15 path=/readyz file=otel.yaml key="nested \"inner\""` + "\n",
+					wantExact: `level=info component=bq auth.mode=mtls x-request-id=req_197 prompt_tokens=15 path=/readyz file=otel.yaml key="nested \"inner\""`,
+				},
+				{
+					name:      "pem_end_with_trailing_non_kv_word_preserved",
+					line:      "-----END PRIVATE KEY----- trailing_ok token=bearer_val_s17\n",
+					wantExact: "-----END PRIVATE KEY----- trailing_ok token=bearer_val_s17",
+				},
+				{
+					name:      "standalone_no_c_explicit_credential_fields_redacted",
+					line:      `level=info password=pw_197 api_key=ak_197 x-api-key="xak_197" authorization="Bearer ptok_197" worker=api` + "\n",
+					forbidden: []string{"pw_197", "ak_197", "xak_197", "ptok_197"},
+					wantExact: `level=info password=[REDACTED] api_key=[REDACTED] x-api-key="[REDACTED]" authorization="[REDACTED]" worker=api`,
+				},
+				{
+					name:      "standalone_no_c_benign_keys_and_token_ok_preserved",
+					line:      `level=warn worker=api mode=mtls token_ok=bar path=/readyz key="val"` + "\n",
+					wantExact: `level=warn worker=api mode=mtls token_ok=bar path=/readyz key="val"`,
+				},
+				{
+					name:      "standalone_no_c_malformed_brackets_and_comma_redacted",
+					line:      `level=info [user=bob password=pw_bare_197] {"ok":1},api_key=ak_bare_197` + "\n",
+					forbidden: []string{"pw_bare_197", "ak_bare_197"},
+					wantExact: `level=info [user=bob password=[REDACTED] {"ok":1},api_key=[REDACTED]`,
+				},
+				{
+					name:      "standalone_no_c_json_secret_value_redacted_as_container",
+					line:      `level=info api_key={"k": "ak_json_197"} worker=api` + "\n",
+					forbidden: []string{"ak_json_197"},
+					wantExact: `level=info api_key=[REDACTED] worker=api`,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					if strings.HasPrefix(tc.name, "standalone_no_c_") && strings.ContainsAny(tc.line, "cC") {
+						t.Fatalf("test %s unexpectedly contains c/C: %q", tc.name, tc.line)
+					}
+					assertParity(t, tc.name, tc.line, nil, tc.forbidden, tc.required, tc.wantExact)
+				})
+			}
+		})
+
+		t.Run("9_s1_review_regressions", func(t *testing.T) {
+			t.Run("cred_context_key_parity_including_unclosed_quotes", func(t *testing.T) {
+				for _, key := range []string{
+					"access_token", "access-token", "refresh_token", "id_token",
+					"session_token", "auth_token", "bearer_token", "api_token", "oauth_token",
+					"api_key", "secret", "app.secret", "x-csrf-token", "x-xsrf-token",
+					"x-amz-security-token", "cookie2", "set-cookie2", "private_key",
+					"private_key_id", "credentials_json", "credentials_file", "credential_file",
+				} {
+					if !isCredentialBearingLogfmtKey(key) {
+						t.Fatalf("isCredentialBearingLogfmtKey(%q) = false, want true", key)
+					}
+				}
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					wantExact string
+				}{
+					{
+						name:      "cred_context_well_formed_bare_keys",
+						line:      `level=error msg="credentials: open /sec/k1.json: permission denied" access_token=at1 api_key=ak1 secret=sec1 x-csrf-token=ct1 x-amz-security-token=ast1 cookie2=ck2 component=bq` + "\n",
+						forbidden: []string{"/sec/k1.json", "at1", "ak1", "sec1", "ct1", "ast1", "ck2"},
+						wantExact: `level=error msg="credentials: open [REDACTED]: permission denied" access_token=[REDACTED] api_key=[REDACTED] secret=[REDACTED] x-csrf-token=[REDACTED] x-amz-security-token=[REDACTED] cookie2=[REDACTED] component=bq`,
+					},
+					{
+						name:      "cred_context_unclosed_access_token",
+						line:      `level=error msg="failed to refresh application default credentials" access_token="unclosed_tok_197` + "\n",
+						forbidden: []string{"unclosed_tok_197"},
+						wantExact: `level=error msg="failed to refresh application default credentials" access_token="[REDACTED]`,
+					},
+					{
+						name:      "cred_context_unclosed_x_csrf_token",
+						line:      `level=error msg="failed to refresh application default credentials" x-csrf-token="unclosed_csrf_197` + "\n",
+						forbidden: []string{"unclosed_csrf_197"},
+						wantExact: `level=error msg="failed to refresh application default credentials" x-csrf-token="[REDACTED]`,
+					},
+					{
+						name:      "cred_context_unclosed_api_key",
+						line:      `level=error msg="failed to refresh application default credentials" api_key="unclosed_ak_197` + "\n",
+						forbidden: []string{"unclosed_ak_197"},
+						wantExact: `level=error msg="failed to refresh application default credentials" api_key="[REDACTED]`,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, nil, tc.wantExact)
+					})
+				}
+			})
+
+			t.Run("wrapped_status_prose_after_errno_redacts_path_operand", func(t *testing.T) {
+				for _, unsafeVal := range []string{
+					"open config: permission denied: default credentials failed",
+					"open identity: permission denied: failed to refresh application default credentials",
+					"open config: permission denied: credentials load failed",
+					"open identity: permission denied: default credentials unavailable",
+				} {
+					if isSafePrimaryCredentialsStatusProse(unsafeVal) {
+						t.Fatalf("isSafePrimaryCredentialsStatusProse(%q) = true, want false", unsafeVal)
+					}
+				}
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					required  []string
+					wantExact string
+				}{
+					{
+						name:      "wrapped_open_config_permission_denied",
+						line:      `level=error msg="credentials: open config: permission denied: default credentials failed" component=bq` + "\n",
+						forbidden: []string{"open config"},
+						required:  []string{"[REDACTED]", "component=bq"},
+					},
+					{
+						name:      "wrapped_reading_credentials_open_identity",
+						line:      `level=error msg="reading credentials file: open identity: permission denied: default credentials unavailable" component=bq` + "\n",
+						forbidden: []string{"open identity"},
+						required:  []string{"[REDACTED]", "component=bq"},
+					},
+					{
+						name:      "wrapped_status_prose_without_path_op_preserved",
+						line:      `level=error msg="failed to refresh application default credentials: default credentials unavailable" component=bq` + "\n",
+						wantExact: `level=error msg="failed to refresh application default credentials: default credentials unavailable" component=bq`,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, tc.required, tc.wantExact)
+					})
+				}
+			})
+
+			t.Run("multi_element_and_multiline_json_array_bearer_headers", func(t *testing.T) {
+				for _, p := range []string{
+					`{"headers":{"Authorization":["other","`,
+					`{"headers":{"Proxy-Authorization":["Basic x","`,
+					"{\"headers\":{\"Authorization\":[\n  \"other\",\n  \"",
+					`{\"headers\":{\"Proxy-Authorization\":[\"Basic x\",\"`,
+				} {
+					if !isHTTPAuthHeaderPrefixBeforeBearer(p) {
+						t.Fatalf("isHTTPAuthHeaderPrefixBeforeBearer(%q) = false, want true", p)
+					}
+					if allocs := testing.AllocsPerRun(20, func() { _ = isHTTPAuthHeaderPrefixBeforeBearer(p) }); allocs != 0 {
+						t.Fatalf("isHTTPAuthHeaderPrefixBeforeBearer(%q) allocs=%v, want 0", p, allocs)
+					}
+				}
+				for _, neg := range []string{
+					`{"other":["not_auth","`,
+					`["other","`,
+					`{"headers":{"Authorization":[not_a_string,"`,
+				} {
+					if isHTTPAuthHeaderPrefixBeforeBearer(neg) {
+						t.Fatalf("isHTTPAuthHeaderPrefixBeforeBearer(%q) = true, want false", neg)
+					}
+				}
+
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					wantExact string
+				}{
+					{
+						name:      "second_element_json_array",
+						line:      `{"headers":{"Authorization":["other","Bearer qk2"]}}` + "\n",
+						forbidden: []string{"qk2"},
+						wantExact: `{"headers":{"Authorization":["other","Bearer [REDACTED]"]}}`,
+					},
+					{
+						name:      "two_bearer_elements_json_array",
+						line:      `{"headers":{"Authorization":["Bearer q1","Bearer qk2"]}}` + "\n",
+						forbidden: []string{"q1", "qk2"},
+						wantExact: `{"headers":{"Authorization":["Bearer [REDACTED]","Bearer [REDACTED]"]}}`,
+					},
+					{
+						name:      "escaped_proxy_auth_second_element",
+						line:      `{"msg":"{\"headers\":{\"Proxy-Authorization\":[\"Basic x\",\"Bearer qk2\"]}}"}` + "\n",
+						forbidden: []string{"qk2"},
+						wantExact: `{"msg":"{\"headers\":{\"Proxy-Authorization\":[\"Basic x\",\"Bearer [REDACTED]\"]}}"}`,
+					},
+					{
+						name:      "multiline_json_array_single_element",
+						line:      "{\"headers\":{\"Authorization\":[\n  \"Bearer qk2\"\n]}}\n",
+						forbidden: []string{"qk2"},
+						wantExact: "{\"headers\":{\"Authorization\":[\n  \"Bearer [REDACTED]\"\n]}}",
+					},
+					{
+						name:      "multiline_json_array_multi_element_separate_lines",
+						line:      "{\"headers\":{\"Authorization\":[\n  \"other\",\n  \"Bearer qk2\"\n]}}\n",
+						forbidden: []string{"qk2"},
+						wantExact: "{\"headers\":{\"Authorization\":[\n  \"other\",\n  \"Bearer [REDACTED]\"\n]}}",
+					},
+					{
+						name:      "multiline_json_array_multi_element_same_line",
+						line:      "{\"headers\":{\"Authorization\":[\n  \"other\", \"Bearer qk2\"\n]}}\n",
+						forbidden: []string{"qk2"},
+						wantExact: "{\"headers\":{\"Authorization\":[\n  \"other\", \"Bearer [REDACTED]\"\n]}}",
+					},
+					{
+						name:      "non_auth_json_array_short_token_preserved",
+						line:      `{"other":["not_auth","Bearer qk2"]}` + "\n",
+						wantExact: `{"other":["not_auth","Bearer qk2"]}`,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						direct := assertParity(t, tc.name, tc.line, nil, tc.forbidden, nil, tc.wantExact)
+						for _, step := range []int{2, 5, 13, 17} {
+							var buf boundedDiagBuffer
+							writeDiagBoundaryChunks(t, &buf, tc.line, step)
+							if got := buf.String(); got != direct {
+								t.Fatalf("%s extra step=%d mismatch:\ngot:\n%s\nwant:\n%s", tc.name, step, got, direct)
+							}
+						}
+					})
+				}
+
+				t.Run("bounded_large_array_zero_alloc_prefix_and_redaction", func(t *testing.T) {
+					elems50 := strings.Repeat(`"other",`, 50)
+					prefix50 := `{"headers":{"Authorization":[` + elems50 + `"`
+					if !isHTTPAuthHeaderPrefixBeforeBearer(prefix50) {
+						t.Fatalf("isHTTPAuthHeaderPrefixBeforeBearer(50 elems) = false, want true")
+					}
+					if allocs := testing.AllocsPerRun(20, func() { _ = isHTTPAuthHeaderPrefixBeforeBearer(prefix50) }); allocs != 0 {
+						t.Fatalf("isHTTPAuthHeaderPrefixBeforeBearer(50 elems) allocs=%v, want 0", allocs)
+					}
+					line50 := prefix50 + `Bearer qk50"]}}` + "\n"
+					assertParity(t, "50_element_array", line50, nil, []string{"qk50"}, []string{`"Bearer [REDACTED]"`}, prefix50+`Bearer [REDACTED]"]}}`)
+
+					// Adversarial 2,000-element short Bearer array triggers bounded lookback cleanly with 0 allocs in prefix check.
+					longArr := `{"headers":{"Authorization":[` + strings.Repeat(`"Bearer q",`, 2000) + `"end"]}}`
+					longPrefix := `{"headers":{"Authorization":[` + strings.Repeat(`"other",`, 2000) + `"`
+					if allocs := testing.AllocsPerRun(10, func() { _ = isHTTPAuthHeaderPrefixBeforeBearer(longPrefix) }); allocs != 0 {
+						t.Fatalf("isHTTPAuthHeaderPrefixBeforeBearer(2000 elems) allocs=%v, want 0", allocs)
+					}
+					gotLong := applyDiagRedactionSpans(longArr, collectBearerTokenSpans(longArr))
+					if !strings.Contains(gotLong, `"Bearer [REDACTED]"`) || !strings.Contains(gotLong, `"end"`) {
+						t.Fatalf("unexpected 2000-element array redaction tail: %q", gotLong[max(0, len(gotLong)-120):])
+					}
+				})
+
+				t.Run("overflow_materialized_second_array_element", func(t *testing.T) {
+					mlHead := "ML_ARR_OV_" + strings.Repeat("H", 200)
+					mlTail := "ML_ARR_TAIL_" + strings.Repeat("T", 40)
+					mlBig := mlHead + "\n" + mlTail
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlBig)
+					padLine := "pad_" + strings.Repeat("p", 500) + "\n"
+					ovCont := mlTail + ` {"headers":{"Authorization":["other","Bearer qk_ov"]}}` + "\n"
+					targetBefore := collectorMaxDiagBytes - len(mlHead) - 1 - len(ovCont)/2
+					for buf.retained.Len()+len(padLine) <= targetBefore {
+						if _, err := buf.Write([]byte(padLine)); err != nil {
+							t.Fatalf("pad write failed: %v", err)
+						}
+					}
+					if _, err := buf.Write([]byte(mlHead + "\n" + ovCont)); err != nil {
+						t.Fatalf("overflow write failed: %v", err)
+					}
+					got := buf.String()
+					if strings.Contains(got, "qk_ov") || !strings.Contains(got, "Bearer [REDACTED]") {
+						t.Fatalf("overflow array element leaked or missing redaction in tail: %q", got[max(0, len(got)-140):])
+					}
+				})
+			})
+
+			t.Run("logfmt_malformed_tokens_unclosed_prefix_and_structured_commas", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					wantExact string
+				}{
+					{
+						name:      "unquoted_backslash_password",
+						line:      `level=info password=dom\sec197 component=bq` + "\n",
+						forbidden: []string{`dom\sec197`},
+						wantExact: `level=info password=[REDACTED] component=bq`,
+					},
+					{
+						name:      "unquoted_backslash_after_cred_file",
+						line:      `level=info credentials_file=sa.json password=dom\sec197 component=bq` + "\n",
+						forbidden: []string{"sa.json", `dom\sec197`},
+						wantExact: `level=info credentials_file=[REDACTED] password=[REDACTED] component=bq`,
+					},
+					{
+						name:      "unquoted_braces_client_secret",
+						line:      `level=info client_secret={raw_cs_197} component=bq` + "\n",
+						forbidden: []string{"raw_cs_197"},
+						wantExact: `level=info client_secret=[REDACTED] component=bq`,
+					},
+					{
+						name:      "unquoted_quote_api_key",
+						line:      `level=info api_key=key"quoted197 component=bq` + "\n",
+						forbidden: []string{"quoted197"},
+						wantExact: `level=info api_key=[REDACTED] component=bq`,
+					},
+					{
+						name:      "malformed_json_value_before_password",
+						line:      `level=info err={"msg":"bad"} password=pw_after_json_197 component=bq` + "\n",
+						forbidden: []string{"pw_after_json_197"},
+						wantExact: `level=info err={"msg":"bad"} password=[REDACTED] component=bq`,
+					},
+					{
+						name:      "malformed_backslash_msg_before_password",
+						line:      `level=info msg=a\b password=pw_after_bs_197 component=bq` + "\n",
+						forbidden: []string{"pw_after_bs_197"},
+						wantExact: `level=info msg=a\b password=[REDACTED] component=bq`,
+					},
+					{
+						name:      "malformed_token_after_safe_cred_status_before_pem",
+						line:      `level=error msg="failed to refresh application default credentials" b=x\y extra="sample.pem"` + "\n",
+						forbidden: []string{`x\y`, "sample.pem"},
+						wantExact: `level=error msg="failed to refresh application default credentials" b=[REDACTED] extra="[REDACTED]"`,
+					},
+					{
+						name:      "closed_quoted_password_followed_by_comma_not_kv",
+						line:      `level=info password="pw_quoted_197",not_kv` + "\n",
+						forbidden: []string{"pw_quoted_197"},
+						wantExact: `level=info password="[REDACTED]",not_kv`,
+					},
+					{
+						name:      "closed_quoted_password_followed_by_trailing_word",
+						line:      `level=info password="pw_quoted_junk"trailing` + "\n",
+						forbidden: []string{"pw_quoted_junk"},
+						wantExact: `level=info password="[REDACTED]"trailing`,
+					},
+					{
+						name:      "unclosed_quote_unsafe_ext_prefix_before_open",
+						line:      `level=error msg="credentials: open /sec/k-unclosed.json" extra="secret.pem open /sec/k2.json` + "\n",
+						forbidden: []string{"/sec/k-unclosed.json", "secret.pem", "/sec/k2.json"},
+					},
+					{
+						name:      "structured_set_cookie_comma_no_split",
+						line:      `level=info set-cookie=Path=/,sid=secret_197 component=bq` + "\n",
+						forbidden: []string{"secret_197"},
+						wantExact: `level=info set-cookie=[REDACTED] component=bq`,
+					},
+					{
+						name:      "structured_cookie_sub_assignments_no_split",
+						line:      `level=info cookie=a=secret1,b=secret2 component=bq` + "\n",
+						forbidden: []string{"secret1", "secret2"},
+						wantExact: `level=info cookie=[REDACTED] component=bq`,
+					},
+					{
+						name:      "structured_authorization_sigv4_comma_no_split",
+						line:      `level=info authorization=AWS4-HMAC-SHA256,Signature=deadbeef component=bq` + "\n",
+						forbidden: []string{"deadbeef"},
+						wantExact: `level=info authorization=[REDACTED] component=bq`,
+					},
+					{
+						name:      "custom_secret_eq_before_comma_no_split",
+						line:      `level=info custom_secret=k1=v1,k2=v2 component=bq` + "\n",
+						forbidden: []string{"v1", "v2"},
+						wantExact: `level=info custom_secret=[REDACTED] component=bq`,
+					},
+					{
+						name:      "hint_eq_with_non_logfmt_credentials_json_prose_preserved",
+						line:      `level=error hint="a=b" failed while loading credentials: invalid json` + "\n",
+						wantExact: `level=error hint="a=b" failed while loading credentials: invalid json`,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, nil, tc.wantExact)
+					})
+				}
+			})
+
+			t.Run("logger_intermediate_ext_and_rejected_suffixes_redacted", func(t *testing.T) {
+				for _, bad := range []string{
+					"service-account.json.log",
+					"collector.bq.gz",
+					"collector.bq.bak_1",
+					"service-account.bak",
+					"service-account.tmp",
+				} {
+					if isSafeLogfmtLoggerIdentifier("logger", bad) {
+						t.Fatalf("isSafeLogfmtLoggerIdentifier(%q) = true, want false", bad)
+					}
+					if !isUnsafeLogfmtSiblingValue("logger", bad) {
+						t.Fatalf("isUnsafeLogfmtSiblingValue(logger, %q) = false, want true", bad)
+					}
+				}
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					wantExact string
+				}{
+					{
+						name:      "logger_service_account_json_log",
+						line:      `level=error msg="credentials: open /sec/k3c.json: permission denied" logger=service-account.json.log component=bq` + "\n",
+						forbidden: []string{"service-account.json.log", "/sec/k3c.json"},
+						wantExact: `level=error msg="credentials: open [REDACTED]: permission denied" logger=[REDACTED] component=bq`,
+					},
+					{
+						name:      "logger_collector_bq_gz_and_bak_1",
+						line:      `level=error msg="credentials: open /sec/k3d.json: permission denied" logger=collector.bq.gz component=bq` + "\n" + `level=error msg="credentials: open /sec/k3e.json: permission denied" logger=collector.bq.bak_1 component=bq` + "\n",
+						forbidden: []string{"collector.bq.gz", "collector.bq.bak_1", "/sec/k3d.json", "/sec/k3e.json"},
+						wantExact: `level=error msg="credentials: open [REDACTED]: permission denied" logger=[REDACTED] component=bq` + "\n" + `level=error msg="credentials: open [REDACTED]: permission denied" logger=[REDACTED] component=bq`,
+					},
+					{
+						name:      "clean_loggers_preserved",
+						line:      `level=error msg="credentials: open /sec/k3f.json: permission denied" logger=collector.bq.log component=bq` + "\n" + `level=error msg="credentials: open /sec/k3g.json: permission denied" logger=v1.2.collector component=bq` + "\n",
+						forbidden: []string{"/sec/k3f.json", "/sec/k3g.json"},
+						wantExact: `level=error msg="credentials: open [REDACTED]: permission denied" logger=collector.bq.log component=bq` + "\n" + `level=error msg="credentials: open [REDACTED]: permission denied" logger=v1.2.collector component=bq`,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, nil, tc.wantExact)
+					})
+				}
+			})
+
+			t.Run("standalone_logfmt_before_trailing_json_object", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					wantExact string
+				}{
+					{
+						name:      "colon_space_trailing_json",
+						line:      `level=info password=pw_197 detail: {"ok":1}` + "\n",
+						forbidden: []string{"pw_197"},
+						wantExact: `level=info password=[REDACTED] detail: {"ok":1}`,
+					},
+					{
+						name:      "space_trailing_json",
+						line:      `level=info password=pw_197 {"ok":1}` + "\n",
+						forbidden: []string{"pw_197"},
+						wantExact: `level=info password=[REDACTED] {"ok":1}`,
+					},
+					{
+						name:      "standalone_prefix_and_json_secret",
+						line:      `level=info password=pw_197 detail: {"client_secret":"cs_197"}` + "\n",
+						forbidden: []string{"pw_197", "cs_197"},
+						wantExact: `level=info password=[REDACTED] detail: {"client_secret":"[REDACTED]"}`,
+					},
+					{
+						name:      "json_only_with_eq_preserved",
+						line:      `{"level":"info","msg":"a=b","k":"v"}` + "\n",
+						wantExact: `{"level":"info","msg":"a=b","k":"v"}`,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, nil, tc.wantExact)
+					})
+				}
+			})
+
+			t.Run("looks_like_http_header_prefix_after_newline_direct", func(t *testing.T) {
+				if !looksLikeHTTPHeaderPrefixAfterNewline("X-Trace-Id: abc") {
+					t.Fatalf("expected valid header prefix")
+				}
+				for _, bad := range []string{"", ": abc", "http://example.com", "1-Header: v", "NoColon"} {
+					if looksLikeHTTPHeaderPrefixAfterNewline(bad) {
+						t.Fatalf("looksLikeHTTPHeaderPrefixAfterNewline(%q) = true, want false", bad)
+					}
+				}
+			})
+		})
+
+		t.Run("10_s2_review_regressions", func(t *testing.T) {
+			t.Run("folded_json_array_continuation_multiple_bearer_elements", func(t *testing.T) {
+				directLine := `  "Bearer q1", "Bearer qk2"`
+				gotSpans := collectFoldedAuthHeaderBearerSpans(directLine)
+				if got := applyDiagRedactionSpans(directLine, gotSpans); got != `  "Bearer [REDACTED]", "Bearer [REDACTED]"` {
+					t.Fatalf("collectFoldedAuthHeaderBearerSpans(%q) -> %q", directLine, got)
+				}
+				escLine := `  \"Bearer q1\", \"Bearer qk2\"`
+				if got := applyDiagRedactionSpans(escLine, collectFoldedAuthHeaderBearerSpans(escLine)); got != `  \"Bearer [REDACTED]\", \"Bearer [REDACTED]\"` {
+					t.Fatalf("collectFoldedAuthHeaderBearerSpans(%q) -> %q", escLine, got)
+				}
+
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					wantExact string
+				}{
+					{
+						name:      "multiline_two_short_bearer_same_line",
+						line:      "{\"headers\":{\"Authorization\":[\n  \"Bearer qk1\", \"Bearer qk2\"\n]}}\n",
+						forbidden: []string{"qk1", "qk2"},
+						wantExact: "{\"headers\":{\"Authorization\":[\n  \"Bearer [REDACTED]\", \"Bearer [REDACTED]\"\n]}}",
+					},
+					{
+						name:      "multiline_long_then_short_bearer_same_line",
+						line:      "{\"headers\":{\"Authorization\":[\n  \"Bearer long_tok_1234\", \"Bearer qk2\"\n]}}\n",
+						forbidden: []string{"long_tok_1234", "qk2"},
+						wantExact: "{\"headers\":{\"Authorization\":[\n  \"Bearer [REDACTED]\", \"Bearer [REDACTED]\"\n]}}",
+					},
+					{
+						name:      "multiline_three_elements_short_bearer_same_line",
+						line:      "{\"headers\":{\"Proxy-Authorization\":[\n  \"Bearer q1\", \"other\", \"Bearer qk3\"\n]}}\n",
+						forbidden: []string{"q1", "qk3"},
+						wantExact: "{\"headers\":{\"Proxy-Authorization\":[\n  \"Bearer [REDACTED]\", \"other\", \"Bearer [REDACTED]\"\n]}}",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						direct := assertParity(t, tc.name, tc.line, nil, tc.forbidden, nil, tc.wantExact)
+						for _, step := range []int{2, 5, 13, 17} {
+							var buf boundedDiagBuffer
+							writeDiagBoundaryChunks(t, &buf, tc.line, step)
+							if got := buf.String(); got != direct {
+								t.Fatalf("%s step=%d mismatch:\ngot:\n%s\nwant:\n%s", tc.name, step, got, direct)
+							}
+						}
+					})
+				}
+			})
+
+			t.Run("cred_context_logfmt_prefix_before_trailing_json_object", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					wantExact string
+				}{
+					{
+						name:      "trailing_json_carries_credentials_context",
+						line:      `level=info password=pw_197 detail: {"msg":"credentials: failed to load"}` + "\n",
+						forbidden: []string{"pw_197"},
+						wantExact: `level=info password=[REDACTED] detail: {"msg":"credentials: failed to load"}`,
+					},
+					{
+						name:      "leading_credentials_file_and_password_before_trailing_json",
+						line:      `level=info credentials_file=sample.json password=pw_197 detail: {"ok":1}` + "\n",
+						forbidden: []string{"sample.json", "pw_197"},
+						wantExact: `level=info credentials_file=[REDACTED] password=[REDACTED] detail: {"ok":1}`,
+					},
+					{
+						name:      "extra_pem_and_msg_open_path_preserves_quote_framing_before_detail_json",
+						line:      `level=error extra="sample.pem" msg="credentials: open /sec/k1.json: permission denied" detail: {"ok":1}` + "\n",
+						forbidden: []string{"sample.pem", "/sec/k1.json"},
+						wantExact: `level=error extra="[REDACTED]" msg="credentials: open [REDACTED]: permission denied" detail: {"ok":1}`,
+					},
+					{
+						name:      "unsafe_credentials_colon_label_not_trimmed_fails_closed",
+						line:      `level=error extra="sample.pem" msg="credentials: open /sec/k1.json" credentials: {"ok":1}` + "\n",
+						forbidden: []string{"sample.pem", "/sec/k1.json"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, nil, tc.wantExact)
+					})
+				}
+			})
+
+			t.Run("malformed_logfmt_unmatched_quote_does_not_swallow_downstream_creds", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					wantExact string
+				}{
+					{
+						name:      "unmatched_quote_12_before_password",
+						line:      `level=info 12" password=pw_after_quote_197 component=bq` + "\n",
+						forbidden: []string{"pw_after_quote_197"},
+						wantExact: `level=info 12" password=[REDACTED] component=bq`,
+					},
+					{
+						name:      "paired_unmatched_quotes_around_password_still_redacted",
+						line:      `level=info 12" password=pw_after_quote2_197 34" component=bq` + "\n",
+						forbidden: []string{"pw_after_quote2_197"},
+						wantExact: `level=info 12" password=[REDACTED] 34" component=bq`,
+					},
+					{
+						name:      "double_quote_trailing_garbage_before_password",
+						line:      `level=info msg="ok""trailing password=pw_after_q2_197 component=bq` + "\n",
+						forbidden: []string{"pw_after_q2_197"},
+						wantExact: `level=info msg="ok""trailing password=[REDACTED] component=bq`,
+					},
+					{
+						name:      "comma_bad_quote_before_password",
+						line:      `level=info a="x",bad" password=pw_after_q3_197 component=bq` + "\n",
+						forbidden: []string{"pw_after_q3_197"},
+						wantExact: `level=info a="x",bad" password=[REDACTED] component=bq`,
+					},
+					{
+						name:      "balanced_json_container_with_spaced_string_before_password",
+						line:      `err={"msg":"bad foo"} password=pw_after_json_197 component=bq` + "\n",
+						forbidden: []string{"pw_after_json_197"},
+						wantExact: `err={"msg":"bad foo"} password=[REDACTED] component=bq`,
+					},
+					{
+						name:      "balanced_json_container_in_credential_key_redacted_whole",
+						line:      `level=info client_secret={"k": "v"} component=bq` + "\n",
+						forbidden: []string{`"k"`, `"v"`},
+						wantExact: `level=info client_secret=[REDACTED] component=bq`,
+					},
+					{
+						name:      "unclosed_brace_before_password_still_redacted",
+						line:      `err={unclosed password=pw_after_unclosed_197 component=bq` + "\n",
+						forbidden: []string{"pw_after_unclosed_197"},
+						wantExact: `err={unclosed password=[REDACTED] component=bq`,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, nil, tc.wantExact)
+					})
+				}
+			})
+
+			t.Run("bounded_array_continuation_even_backslash_and_escaped_comma_pending", func(t *testing.T) {
+				longContPrefix := `  ` + strings.Repeat(`"other",`, 600) + `"`
+				bStart := len(longContPrefix)
+				longContFull := longContPrefix + `Bearer q"`
+				if isJSONArrayElementsOnlyPrefix(longContFull, 2, bStart) {
+					t.Fatalf("expected 600-elem (>4096B) continuation prefix to obey lookback bound")
+				}
+				if allocs := testing.AllocsPerRun(20, func() {
+					_ = isJSONArrayElementsOnlyPrefix(longContFull, 2, bStart)
+				}); allocs != 0 {
+					t.Fatalf("isJSONArrayElementsOnlyPrefix bounded lookback allocs=%v, want 0", allocs)
+				}
+				longContLine := "{\"headers\":{\"Authorization\":[\n  " + strings.Repeat(`"other",`, 600) + "\"Bearer qk\"\n]}}\n"
+				assertParity(t, "long_continuation_direct_stream_parity", longContLine, nil, nil, []string{`"Bearer qk"`}, "")
+
+				if isJSONArrayElementsOnlyPrefix(`  \\"Bearer q"`, 2, 5) {
+					t.Fatalf("expected even-backslash quote prefix to return false")
+				}
+				if isJSONArrayElementsOnlyPrefix(`  "x",\\"Bearer q"`, 2, 9) {
+					t.Fatalf("expected even-backslash quote after comma to return false")
+				}
+
+				for _, arrLine := range []string{
+					`{"headers":{"Authorization":["other",`,
+					`{\"headers\":{\"Authorization\":[\"other\",`,
+				} {
+					if isPendingExplicitAuthHeaderOnlyLine("", arrLine) {
+						t.Fatalf("array opener %q must not arm plain header-only state", arrLine)
+					}
+					hdrOnly, arrState := detectPendingExplicitAuthHeaderAndArrayState("", arrLine, 1)
+					if hdrOnly || !arrState.active {
+						t.Fatalf("detectPendingExplicitAuthHeaderAndArrayState(%q) = (hdr=%v, active=%v), want (false, true)", arrLine, hdrOnly, arrState.active)
+					}
+				}
+				escMultiLine := `{\"headers\":{\"Authorization\":[\"other\",` + "\n" + `  \"Bearer qk2\"` + "\n]}}\n"
+				assertParity(t, "escaped_quote_comma_split_array", escMultiLine, nil, []string{"qk2"}, nil, `{\"headers\":{\"Authorization\":[\"other\",`+"\n"+`  \"Bearer [REDACTED]\"`+"\n]}}")
+			})
+
+			t.Run("escaped_trailing_backslash_array_element_before_bearer", func(t *testing.T) {
+				if _, ok := findPrevJSONArrayStringStart(`[\"a\\\\\",`, 9, true, 1, 0); !ok {
+					t.Fatalf("expected findPrevJSONArrayStringStart to accept escaped trailing backslash (bsClose=5, valQuoteBS=1)")
+				}
+				if _, ok := findPrevJSONArrayStringStart(`[\"a\"\",`, 6, true, 1, 0); ok {
+					t.Fatalf("expected findPrevJSONArrayStringStart to reject even bsClose=2 when valQuoteBS=1")
+				}
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					wantExact string
+				}{
+					{
+						name:      "escaped_single_trailing_backslash",
+						line:      `{"msg":"{\"headers\":{\"Authorization\":[\"a\\\\\",\"Bearer qk2\"]}}"}` + "\n",
+						forbidden: []string{"qk2"},
+						wantExact: `{"msg":"{\"headers\":{\"Authorization\":[\"a\\\\\",\"Bearer [REDACTED]\"]}}"}`,
+					},
+					{
+						name:      "escaped_double_trailing_backslash",
+						line:      `{"msg":"{\"headers\":{\"Authorization\":[\"a\\\\\\\\\",\"Bearer qk2\"]}}"}` + "\n",
+						forbidden: []string{"qk2"},
+						wantExact: `{"msg":"{\"headers\":{\"Authorization\":[\"a\\\\\\\\\",\"Bearer [REDACTED]\"]}}"}`,
+					},
+					{
+						name:      "plain_trailing_backslash",
+						line:      `{"headers":{"Authorization":["a\\","Bearer qk2"]}}` + "\n",
+						forbidden: []string{"qk2"},
+						wantExact: `{"headers":{"Authorization":["a\\","Bearer [REDACTED]"]}}`,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, nil, tc.wantExact)
+					})
+				}
+			})
+		})
+
+		t.Run("11_s3_review_regressions", func(t *testing.T) {
+			t.Run("folded_auth_header_only_vs_json_array_lookback_parity", func(t *testing.T) {
+				b4095A := strings.Repeat("a", 2045)
+				b4095B := strings.Repeat("b", 2041)
+				b4096B := strings.Repeat("b", 2042)
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					preserved []string
+					wantExact string
+				}{
+					{
+						name:      "plain_header_colon_does_not_arm_json_array_elements",
+						line:      "Authorization:\n  \"other\", \"Bearer qk\"\n",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: "Authorization:\n  \"other\", \"Bearer qk\"",
+					},
+					{
+						name:      "plain_header_colon_only_redacts_element_zero_not_second_array_element",
+						line:      "Authorization:\n  \"Bearer qk1\", \"Bearer qk2\"\n",
+						forbidden: []string{"qk1"},
+						preserved: []string{`"Bearer qk2"`},
+						wantExact: "Authorization:\n  \"Bearer [REDACTED]\", \"Bearer qk2\"",
+					},
+					{
+						name:      "plain_header_colon_redacts_unquoted_and_quoted_folded_bearer",
+						line:      "Authorization:\n  Bearer qk1\nProxy-Authorization:\n  \"Bearer qk2\"\n",
+						forbidden: []string{"qk1", "qk2"},
+						wantExact: "Authorization:\n  Bearer [REDACTED]\nProxy-Authorization:\n  \"Bearer [REDACTED]\"",
+					},
+					{
+						name:      "array_opener_does_not_redact_unquoted_bearer",
+						line:      "{\"headers\":{\"Authorization\":[\n  Bearer qk1\n]}}\n",
+						preserved: []string{"Bearer qk1"},
+						wantExact: "{\"headers\":{\"Authorization\":[\n  Bearer qk1\n]}}",
+					},
+					{
+						name:      "multiline_array_boundary_4095_redacted",
+						line:      `{"Authorization":["` + b4095A + `",` + "\n" + `  "` + b4095B + `", "Bearer qk"` + "\n]}\n",
+						forbidden: []string{"qk"},
+						wantExact: `{"Authorization":["` + b4095A + `",` + "\n" + `  "` + b4095B + `", "Bearer [REDACTED]"` + "\n]}",
+					},
+					{
+						name:      "multiline_array_boundary_4096_preserved",
+						line:      `{"Authorization":["` + b4095A + `",` + "\n" + `  "` + b4096B + `", "Bearer qk"` + "\n]}\n",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: `{"Authorization":["` + b4095A + `",` + "\n" + `  "` + b4096B + `", "Bearer qk"` + "\n]}",
+					},
+					{
+						name:      "multiline_array_element_zero_after_4096_bytes_across_lines_preserved",
+						line:      `{"Authorization":["` + b4095A + `",` + "\n" + `  "` + strings.Repeat("b", 2048) + `",` + "\n" + `  "Bearer qk"` + "\n]}\n",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: `{"Authorization":["` + b4095A + `",` + "\n" + `  "` + strings.Repeat("b", 2048) + `",` + "\n" + `  "Bearer qk"` + "\n]}",
+					},
+					{
+						name:      "array_blank_line_5000_spaces_before_elem0_redacted_before_elem1_preserved",
+						line:      "{\"headers\":{\"Authorization\":[\n" + strings.Repeat(" ", 5000) + "\n  \"Bearer qk1\"\n]}}\n{\"headers\":{\"Authorization\":[\n" + strings.Repeat(" ", 5000) + "\n  \"other\", \"Bearer qk2\"\n]}}\n",
+						forbidden: []string{"qk1"},
+						preserved: []string{`"Bearer qk2"`},
+						wantExact: "{\"headers\":{\"Authorization\":[\n" + strings.Repeat(" ", 5000) + "\n  \"Bearer [REDACTED]\"\n]}}\n{\"headers\":{\"Authorization\":[\n" + strings.Repeat(" ", 5000) + "\n  \"other\", \"Bearer qk2\"\n]}}",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, tc.preserved, tc.wantExact)
+					})
+				}
+			})
+
+			t.Run("logfmt_container_and_malformed_sibling_redaction", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					wantExact string
+				}{
+					{
+						name:      "bracket_container_on_non_credential_key",
+						line:      "fields=[user=alice password=secret_197] component=bq\n",
+						forbidden: []string{"secret_197"},
+						wantExact: "fields=[user=alice password=[REDACTED] component=bq",
+					},
+					{
+						name:      "bracket_container_with_comma_on_non_credential_key",
+						line:      "fields=[user=alice, password=secret_197] component=bq\n",
+						forbidden: []string{"secret_197"},
+						wantExact: "fields=[user=alice, password=[REDACTED] component=bq",
+					},
+					{
+						name:      "standalone_malformed_brackets",
+						line:      "[user=alice password=secret_197]\n",
+						forbidden: []string{"secret_197"},
+						wantExact: "[user=alice password=[REDACTED]",
+					},
+					{
+						name:      "standalone_malformed_braces",
+						line:      "{user=alice password=secret_197}\n",
+						forbidden: []string{"secret_197"},
+						wantExact: "{user=alice password=[REDACTED]",
+					},
+					{
+						name:      "malformed_json_then_comma_password",
+						line:      `{"ok":1},password=secret_197` + "\n",
+						forbidden: []string{"secret_197"},
+						wantExact: `{"ok":1},password=[REDACTED]`,
+					},
+					{
+						name:      "json_value_followed_by_password_sibling",
+						line:      `err={"msg":"bad foo"} password=pw_after_json_197` + "\n",
+						forbidden: []string{"pw_after_json_197"},
+						wantExact: `err={"msg":"bad foo"} password=[REDACTED]`,
+					},
+					{
+						name:      "standalone_credential_key_json_container_still_redacted_whole",
+						line:      `level=info client_secret={"k": "secret_197"} component=bq` + "\n",
+						forbidden: []string{"secret_197"},
+						wantExact: `level=info client_secret=[REDACTED] component=bq`,
+					},
+					{
+						name:      "cred_context_non_credential_container_sibling_redacted",
+						line:      `msg="default credentials failed" err=[user=alice password=secret_197] component=bq` + "\n",
+						forbidden: []string{"secret_197"},
+						wantExact: `msg="default credentials failed" err=[REDACTED] password=[REDACTED] component=bq`,
+					},
+					{
+						name:      "cred_context_credential_key_json_container_redacted_whole",
+						line:      `msg="default credentials failed" secret={"k": "secret_197"} component=bq` + "\n",
+						forbidden: []string{"secret_197"},
+						wantExact: `msg="default credentials failed" secret=[REDACTED] component=bq`,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, nil, tc.wantExact)
+					})
+				}
+			})
+
+			t.Run("path_op_recognized_errno_linear_time", func(t *testing.T) {
+				if !hasPathOpWithRecognizedErrno("credentials: open config.json: permission denied") {
+					t.Fatalf("expected hasPathOpWithRecognizedErrno to match recognized errno")
+				}
+				if !hasPathOpWithRecognizedErrno("open a: open b: permission denied") {
+					t.Fatalf("expected nested path op with trailing errno to match")
+				}
+				if hasPathOpWithRecognizedErrno("credentials: open a: unknown detail") {
+					t.Fatalf("expected unrecognized errno to return false")
+				}
+				if isSafePrimaryCredentialsStatusProse("credentials: open config.json: permission denied") {
+					t.Fatalf("expected path op errno prose to be unsafe")
+				}
+				if !isSafePrimaryCredentialsStatusProse("failed to refresh application default credentials") {
+					t.Fatalf("expected plain credentials status prose to stay safe")
+				}
+				for _, pat := range []struct {
+					name   string
+					prefix string
+					rep    string
+				}{
+					{name: "repeated_open_a", prefix: "credentials: ", rep: "open a: "},
+					{name: "single_open_repeated_colons", prefix: "open ", rep: "a: "},
+				} {
+					small := pat.prefix + strings.Repeat(pat.rep, 500)
+					large := pat.prefix + strings.Repeat(pat.rep, 4000)
+					_ = hasPathOpWithRecognizedErrno(small)
+					startSmall := time.Now()
+					for range 4 {
+						if hasPathOpWithRecognizedErrno(small) {
+							t.Fatalf("%s(small) unexpectedly matched", pat.name)
+						}
+					}
+					durSmall := time.Since(startSmall)
+
+					startLarge := time.Now()
+					for range 4 {
+						if hasPathOpWithRecognizedErrno(large) {
+							t.Fatalf("%s(large) unexpectedly matched", pat.name)
+						}
+					}
+					durLarge := time.Since(startLarge)
+					t.Logf("%s: 4x(500)=%v 4x(4000)=%v", pat.name, durSmall, durLarge)
+					maxLinear := max(80*time.Millisecond, 24*durSmall)
+					if durLarge > maxLinear || durLarge > 2*time.Second {
+						t.Fatalf("%s 8x linear bound exceeded: 4x(500)=%v 4x(4000)=%v (max=%v)", pat.name, durSmall, durLarge, maxLinear)
+					}
+				}
+				smallPayload := `msg="credentials: ` + strings.Repeat("open a: ", 500) + "\"\n"
+				fullPayload := `msg="credentials: ` + strings.Repeat("open a: ", 4000) + "\"\n"
+				_ = sanitizeCollectorDiagnosticsWithExporterID(smallPayload, nil, nil)
+				startSmallSan := time.Now()
+				gotSmall := sanitizeCollectorDiagnosticsWithExporterID(smallPayload, nil, nil)
+				durSmallSan := time.Since(startSmallSan)
+				startSan := time.Now()
+				got := sanitizeCollectorDiagnosticsWithExporterID(fullPayload, nil, nil)
+				durSan := time.Since(startSan)
+				t.Logf("sanitizeCollectorDiagnosticsWithExporterID repeated open a: 500=%v (len=%d) 4000=%v (len=%d)", durSmallSan, len(gotSmall), durSan, len(got))
+				maxSanLinear := max(100*time.Millisecond, 24*durSmallSan)
+				if durSan > maxSanLinear || durSan > 4*time.Second {
+					t.Fatalf("sanitizeCollectorDiagnosticsWithExporterID exceeded linear bound: 500=%v 4000=%v (max=%v)", durSmallSan, durSan, maxSanLinear)
+				}
+			})
+		})
+
+		t.Run("12_s4_review_regressions", func(t *testing.T) {
+			t.Run("scanLogfmtUnquotedFieldEnd_comma_heavy_linear_time", func(t *testing.T) {
+				assertParity(t, "comma_before_eq_splits", "level=info password=sec_val,a=1\n", nil, []string{"sec_val"}, nil, "level=info password=[REDACTED],a=1")
+				assertParity(t, "eq_before_comma_keeps_whole_cred_token", "level=info password=k=sec_v_197,a=1\n", nil, []string{"sec_v_197", "a=1"}, nil, "level=info password=[REDACTED]")
+
+				smallTok := strings.Repeat("a,", 4000)
+				largeTok := strings.Repeat("a,", 32000)
+				_, _, _ = scanLogfmtUnquotedFieldEnd("password="+smallTok, "password", len("password="), false)
+				startSmall := time.Now()
+				for range 4 {
+					vEnd, nextIdx, _ := scanLogfmtUnquotedFieldEnd("password="+smallTok, "password", len("password="), false)
+					if vEnd == 0 || nextIdx == 0 {
+						t.Fatalf("unexpected zero scan result")
+					}
+				}
+				durSmall := time.Since(startSmall)
+
+				startLarge := time.Now()
+				for range 4 {
+					vEnd, nextIdx, _ := scanLogfmtUnquotedFieldEnd("password="+largeTok, "password", len("password="), false)
+					if vEnd == 0 || nextIdx == 0 {
+						t.Fatalf("unexpected zero scan result")
+					}
+				}
+				durLarge := time.Since(startLarge)
+				t.Logf("scanLogfmtUnquotedFieldEnd comma-heavy: 4x(4k)=%v 4x(32k)=%v", durSmall, durLarge)
+				maxLinear := max(80*time.Millisecond, 24*durSmall)
+				if durLarge > maxLinear || durLarge > 1*time.Second {
+					t.Fatalf("scanLogfmtUnquotedFieldEnd exceeded linear bound: 4k=%v 32k=%v (max=%v)", durSmall, durLarge, maxLinear)
+				}
+
+				heavy50k := "level=info password=" + strings.Repeat("a,", 50000) + "a\n"
+				startFull := time.Now()
+				out50k := sanitizeCollectorDiagnosticsWithExporterID(heavy50k, nil, nil)
+				durFull := time.Since(startFull)
+				t.Logf("sanitizeCollectorDiagnosticsWithExporterID 50k commas: %v len=%d", durFull, len(out50k))
+				if strings.TrimSpace(out50k) != "level=info password=[REDACTED]" {
+					t.Fatalf("unexpected 50k comma output: %q", out50k)
+				}
+				if durFull > 2*time.Second {
+					t.Fatalf("50k comma full sanitize exceeded linear bound: %v", durFull)
+				}
+			})
+
+			t.Run("hasPathOpWithRecognizedErrno_action_prefix_linear_time", func(t *testing.T) {
+				if !hasPathOpWithRecognizedErrno("failed to open identity: permission denied") {
+					t.Fatalf("expected failed to open identity with errno to still match")
+				}
+				smallAction := "credentials: open failed to load: " + strings.Repeat("permission denied: ", 500)
+				largeAction := "credentials: open failed to load: " + strings.Repeat("permission denied: ", 4000)
+				_ = hasPathOpWithRecognizedErrno(smallAction)
+				startSmall := time.Now()
+				for range 2 {
+					if hasPathOpWithRecognizedErrno(smallAction) {
+						t.Fatalf("expected action-prefix window to short-circuit false")
+					}
+				}
+				durSmall := time.Since(startSmall)
+
+				startLarge := time.Now()
+				for range 2 {
+					if hasPathOpWithRecognizedErrno(largeAction) {
+						t.Fatalf("expected action-prefix window to short-circuit false")
+					}
+				}
+				durLarge := time.Since(startLarge)
+				t.Logf("hasPathOpWithRecognizedErrno action prefix: 2x(500)=%v 2x(4000)=%v", durSmall, durLarge)
+				maxLinear := max(150*time.Millisecond, 24*durSmall)
+				if durLarge > maxLinear || durLarge > 3*time.Second {
+					t.Fatalf("hasPathOpWithRecognizedErrno action-prefix exceeded linear bound: 500=%v 4000=%v (max=%v)", durSmall, durLarge, maxLinear)
+				}
+
+				minAllocs := func(s string) float64 {
+					best := math.MaxFloat64
+					for range 6 {
+						if a := testing.AllocsPerRun(1, func() { _ = hasPathOpWithRecognizedErrno(s) }); a < best {
+							best = a
+						}
+					}
+					return best
+				}
+				allocSmall := minAllocs(smallAction)
+				allocLarge := minAllocs(largeAction)
+				t.Logf("hasPathOpWithRecognizedErrno allocs: 500=%.1f 4000=%.1f", allocSmall, allocLarge)
+				if allocLarge > max(32, 4*allocSmall) {
+					t.Fatalf("unexpected non-linear allocs on action-prefix input: 500=%.1f 4000=%.1f", allocSmall, allocLarge)
+				}
+
+				smallPayload := `msg="` + smallAction + "\"\n"
+				largePayload := `msg="` + largeAction + "\"\n"
+				_ = sanitizeCollectorDiagnosticsWithExporterID(smallPayload, nil, nil)
+				startSanSmall := time.Now()
+				_ = sanitizeCollectorDiagnosticsWithExporterID(smallPayload, nil, nil)
+				durSanSmall := time.Since(startSanSmall)
+				startSanLarge := time.Now()
+				_ = sanitizeCollectorDiagnosticsWithExporterID(largePayload, nil, nil)
+				durSanLarge := time.Since(startSanLarge)
+				t.Logf("sanitizeCollectorDiagnosticsWithExporterID action prefix: 500=%v 4000=%v", durSanSmall, durSanLarge)
+				maxSan := max(200*time.Millisecond, 24*durSanSmall)
+				if durSanLarge > maxSan || durSanLarge > 4*time.Second {
+					t.Fatalf("full sanitize action-prefix exceeded linear bound: 500=%v 4000=%v (max=%v)", durSanSmall, durSanLarge, maxSan)
+				}
+			})
+
+			t.Run("container_fail_budget_rejected_containers_linear_time", func(t *testing.T) {
+				assertParity(t, "rejected_container_still_redacts_trailing_secret", "level=info secret=[ a ]x password=tok_197 component=bq\n", nil, []string{"tok_197"}, nil, "level=info secret=[REDACTED] a ]x password=[REDACTED] component=bq")
+
+				smallLine := strings.Repeat("secret=[ a ", 200) + strings.Repeat("]x ", 200) + "\n"
+				largeLine := strings.Repeat("secret=[ a ", 1600) + strings.Repeat("]x ", 1600) + "\n"
+				_ = sanitizeCollectorDiagnosticsWithExporterID(smallLine, nil, nil)
+				startSmall := time.Now()
+				_ = sanitizeCollectorDiagnosticsWithExporterID(smallLine, nil, nil)
+				durSmall := time.Since(startSmall)
+				startLarge := time.Now()
+				_ = sanitizeCollectorDiagnosticsWithExporterID(largeLine, nil, nil)
+				durLarge := time.Since(startLarge)
+				t.Logf("rejected containers scaling: 200=%v 1600=%v", durSmall, durLarge)
+				maxLinear := max(100*time.Millisecond, 24*durSmall)
+				if durLarge > maxLinear || durLarge > 2*time.Second {
+					t.Fatalf("rejected container scan exceeded linear bound: 200=%v 1600=%v (max=%v)", durSmall, durLarge, maxLinear)
+				}
+			})
+
+			t.Run("multiline_json_auth_array_quote_escaping_parity", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					preserved []string
+					wantExact string
+				}{
+					{
+						name:      "triple_escaped_comma_opener",
+						line:      `{\\\"headers\\\":{\\\"Authorization\\\":[\\\"other\\\",` + "\n" + `  \\\"Bearer qk2\\\"` + "\n]}}\n",
+						forbidden: []string{"qk2"},
+						wantExact: `{\\\"headers\\\":{\\\"Authorization\\\":[\\\"other\\\",` + "\n" + `  \\\"Bearer [REDACTED]\\\"` + "\n]}}",
+					},
+					{
+						name:      "triple_escaped_multiline_continuation",
+						line:      `{\\\"headers\\\":{\\\"Authorization\\\":[` + "\n" + `  \\\"other1\\\",` + "\n" + `  \\\"other2\\\", \\\"Bearer qk2\\\"` + "\n]}}\n",
+						forbidden: []string{"qk2"},
+						wantExact: `{\\\"headers\\\":{\\\"Authorization\\\":[` + "\n" + `  \\\"other1\\\",` + "\n" + `  \\\"other2\\\", \\\"Bearer [REDACTED]\\\"` + "\n]}}",
+					},
+					{
+						name:      "triple_escaped_trailing_backslash_comma_opener",
+						line:      `{\\\"headers\\\":{\\\"Authorization\\\":[\\\"a` + strings.Repeat(`\`, 11) + `",` + "\n" + `  \\\"Bearer qk2\\\"` + "\n]}}\n",
+						forbidden: []string{"qk2"},
+						wantExact: `{\\\"headers\\\":{\\\"Authorization\\\":[\\\"a` + strings.Repeat(`\`, 11) + `",` + "\n" + `  \\\"Bearer [REDACTED]\\\"` + "\n]}}",
+					},
+					{
+						name:      "mixed_escaping_plain_opener_escaped_elem_then_plain_bearer",
+						line:      `{"Authorization":[` + "\n" + `  \"other\",` + "\n" + `  "Bearer qk"` + "\n]}\n",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: `{"Authorization":[` + "\n" + `  \"other\",` + "\n" + `  "Bearer qk"` + "\n]}",
+					},
+					{
+						name:      "mixed_escaping_plain_elem_then_escaped_bearer",
+						line:      `{"Authorization":[` + "\n" + `  "other",` + "\n" + `  \"Bearer qk\"` + "\n]}\n",
+						preserved: []string{`\"Bearer qk\"`},
+						wantExact: `{"Authorization":[` + "\n" + `  "other",` + "\n" + `  \"Bearer qk\"` + "\n]}",
+					},
+					{
+						name:      "mixed_escaping_opener_plain_elem_then_escaped_bearer",
+						line:      `{"Authorization":["other",` + "\n" + `  \"Bearer qk\"` + "\n]}\n",
+						preserved: []string{`\"Bearer qk\"`},
+						wantExact: `{"Authorization":["other",` + "\n" + `  \"Bearer qk\"` + "\n]}",
+					},
+					{
+						name:      "mixed_escaping_latched_elem0_bearer_then_escaped_bearer",
+						line:      `{"Authorization":[` + "\n" + `  "Bearer qk1",` + "\n" + `  \"Bearer qk2\"` + "\n]}\n",
+						forbidden: []string{"qk1"},
+						preserved: []string{`\"Bearer qk2\"`},
+						wantExact: `{"Authorization":[` + "\n" + `  "Bearer [REDACTED]",` + "\n" + `  \"Bearer qk2\"` + "\n]}",
+					},
+					{
+						name:      "plain_opener_consistent_escaped_array_redacts_matching_direct",
+						line:      `{"Authorization":[` + "\n" + `  \"other\",` + "\n" + `  \"Bearer qk\"` + "\n]}\n",
+						forbidden: []string{"qk"},
+						wantExact: `{"Authorization":[` + "\n" + `  \"other\",` + "\n" + `  \"Bearer [REDACTED]\"` + "\n]}",
+					},
+					{
+						name:      "triple_escaped_mixed_with_plain_bearer_preserved",
+						line:      `{\\\"Authorization\\\":[` + "\n" + `  \\\"other\\\",` + "\n" + `  "Bearer qk"` + "\n]}\n",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: `{\\\"Authorization\\\":[` + "\n" + `  \\\"other\\\",` + "\n" + `  "Bearer qk"` + "\n]}",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, tc.preserved, tc.wantExact)
+					})
+				}
+			})
+		})
+
+		t.Run("13_s5_review_regressions", func(t *testing.T) {
+			t.Run("comma_separated_logfmt_pairs_linear_time", func(t *testing.T) {
+				assertParity(t, "cookie_comma_suppresses_internal_split", "cookie=sid=123,password=sec_197 bar=ok\n", nil, []string{"123", "sec_197"}, nil, "cookie=[REDACTED] bar=ok")
+				assertParity(t, "cred_eq_before_comma_redacts_whole", "level=info password=k=sec_197,a=1\n", nil, []string{"sec_197", "a=1"}, nil, "level=info password=[REDACTED]")
+
+				for _, pat := range []struct {
+					name  string
+					unit  string
+					want  string
+					small int
+					large int
+				}{
+					{name: "benign_kv_pairs", unit: "a=1,", want: "a=1,", small: 2000, large: 16000},
+					{name: "password_kv_pairs", unit: "password=x,", want: "password=[REDACTED],", small: 2000, large: 16000},
+				} {
+					t.Run(pat.name, func(t *testing.T) {
+						smallIn := strings.Repeat(pat.unit, pat.small) + "tail=ok\n"
+						largeIn := strings.Repeat(pat.unit, pat.large) + "tail=ok\n"
+						wantSmall := strings.Repeat(pat.want, pat.small) + "tail=ok"
+						wantLarge := strings.Repeat(pat.want, pat.large) + "tail=ok"
+
+						if got := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(smallIn, nil, nil)); got != wantSmall {
+							t.Fatalf("%s small mismatch (len=%d vs %d)", pat.name, len(got), len(wantSmall))
+						}
+						startSmall := time.Now()
+						_ = sanitizeCollectorDiagnosticsWithExporterID(smallIn, nil, nil)
+						durSmall := time.Since(startSmall)
+
+						startLarge := time.Now()
+						gotLarge := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(largeIn, nil, nil))
+						durLarge := time.Since(startLarge)
+						if gotLarge != wantLarge {
+							t.Fatalf("%s large mismatch (len=%d vs %d)", pat.name, len(gotLarge), len(wantLarge))
+						}
+						t.Logf("%s scaling: %d=%v %d=%v", pat.name, pat.small, durSmall, pat.large, durLarge)
+						maxLinear := max(100*time.Millisecond, 24*durSmall)
+						if durLarge > maxLinear || durLarge > 3*time.Second {
+							t.Fatalf("%s 8x linear bound exceeded: %d=%v %d=%v (max=%v)", pat.name, pat.small, durSmall, pat.large, durLarge, maxLinear)
+						}
+					})
+				}
+			})
+
+			t.Run("escaped_array_bare_and_outer_quote_fail_closed_parity", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					preserved []string
+					wantExact string
+				}{
+					{
+						name:      "triple_escaped_bare_quote_in_element_fails_closed",
+						line:      `{\\\"Authorization\\\":[` + "\n" + `  \\\"a", "b\\\",` + "\n" + `  \\\"Bearer qk\\\"` + "\n]}\n",
+						preserved: []string{`\\\"Bearer qk\\\"`},
+						wantExact: `{\\\"Authorization\\\":[` + "\n" + `  \\\"a", "b\\\",` + "\n" + `  \\\"Bearer qk\\\"` + "\n]}",
+					},
+					{
+						name:      "cross_object_bare_quote_bleed_fails_closed",
+						line:      `{"msg":"{\"Authorization\":[\"foo"} {"other":"bar\",\"Bearer qk\"]}"}` + "\n",
+						preserved: []string{`\"Bearer qk\"`},
+						wantExact: `{"msg":"{\"Authorization\":[\"foo"} {"other":"bar\",\"Bearer qk\"]}"}`,
+					},
+					{
+						name:      "singleline_nested_outer_quote_terminator_fails_closed",
+						line:      `{\\\"Authorization\\\":[\\\"a\", \"b\\\",\\\"Bearer qk\\\"]}` + "\n",
+						preserved: []string{`\\\"Bearer qk\\\"`},
+						wantExact: `{\\\"Authorization\\\":[\\\"a\", \"b\\\",\\\"Bearer qk\\\"]}`,
+					},
+					{
+						name:      "multiline_nested_outer_quote_terminator_fails_closed",
+						line:      `{\\\"Authorization\\\":[` + "\n" + `  \\\"a\", \"b\\\",` + "\n" + `  \\\"Bearer qk\\\"` + "\n]}\n",
+						preserved: []string{`\\\"Bearer qk\\\"`},
+						wantExact: `{\\\"Authorization\\\":[` + "\n" + `  \\\"a\", \"b\\\",` + "\n" + `  \\\"Bearer qk\\\"` + "\n]}",
+					},
+					{
+						name:      "outer_even_two_backslashes_quote_fails_closed",
+						line:      `{"msg":"{\"Authorization\":[\"foo\\"} other:\"bar\",\"Bearer qk\"]}"}` + "\n",
+						preserved: []string{`\"Bearer qk\"`},
+						wantExact: `{"msg":"{\"Authorization\":[\"foo\\"} other:\"bar\",\"Bearer qk\"]}"}`,
+					},
+					{
+						name:      "valid_inner_escaped_quote_inside_single_escaped_array_redacts",
+						line:      `{"msg":"{\"Authorization\":[\"a\\\"b\",\"Bearer qk\"]}"}` + "\n",
+						forbidden: []string{"qk"},
+						wantExact: `{"msg":"{\"Authorization\":[\"a\\\"b\",\"Bearer [REDACTED]\"]}"}`,
+					},
+					{
+						name:      "multiline_valid_inner_escaped_quote_inside_single_escaped_array_redacts",
+						line:      "{\\\"Authorization\\\":[\n  \\\"a\\\\\\\"b\\\",\n  \\\"Bearer qk\\\"\n]}\n",
+						forbidden: []string{"qk"},
+						wantExact: "{\\\"Authorization\\\":[\n  \\\"a\\\\\\\"b\\\",\n  \\\"Bearer [REDACTED]\\\"\n]}",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, tc.preserved, tc.wantExact)
+					})
+				}
+			})
+
+			t.Run("container_fail_budget_compact_no_whitespace_does_not_starve_later_secret", func(t *testing.T) {
+				compact400 := strings.Repeat("secret=[abcdefghij] ", 400) + `client_secret={"k": "sec_after"}` + "\n"
+				wantCompact := strings.Repeat("secret=[REDACTED] ", 400) + "client_secret=[REDACTED]"
+				assertParity(t, "compact_non_ws_containers_preserve_budget", compact400, nil, []string{"sec_after"}, nil, wantCompact)
+
+				compactBadDelim400 := strings.Repeat("secret=[abcdefghij]x ", 400) + `client_secret={"k": "sec_after"}` + "\n"
+				wantCompactBadDelim := strings.Repeat("secret=[REDACTED] ", 400) + "client_secret=[REDACTED]"
+				assertParity(t, "compact_non_ws_rejected_delim_containers_preserve_budget", compactBadDelim400, nil, []string{"sec_after"}, nil, wantCompactBadDelim)
+
+				smallWS := strings.Repeat("secret=[ a ", 200) + strings.Repeat("]x ", 200) + "\n"
+				largeWS := strings.Repeat("secret=[ a ", 1600) + strings.Repeat("]x ", 1600) + "\n"
+				_ = sanitizeCollectorDiagnosticsWithExporterID(smallWS, nil, nil)
+				startSmall := time.Now()
+				_ = sanitizeCollectorDiagnosticsWithExporterID(smallWS, nil, nil)
+				durSmall := time.Since(startSmall)
+				startLarge := time.Now()
+				_ = sanitizeCollectorDiagnosticsWithExporterID(largeWS, nil, nil)
+				durLarge := time.Since(startLarge)
+				t.Logf("rejected ws containers scaling: 200=%v 1600=%v", durSmall, durLarge)
+				maxLinear := max(100*time.Millisecond, 24*durSmall)
+				if durLarge > maxLinear || durLarge > 2*time.Second {
+					t.Fatalf("rejected ws container scan exceeded linear bound: 200=%v 1600=%v (max=%v)", durSmall, durLarge, maxLinear)
+				}
+			})
+		})
+
+		t.Run("14_s6_review_regressions", func(t *testing.T) {
+			t.Run("double_escaped_inner_quote_and_depth1_backslash_outer_parity", func(t *testing.T) {
+				sl11 := strings.Repeat(`\`, 11)
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					preserved []string
+					wantExact string
+				}{
+					{
+						name:      "valid_double_escaped_inner_quote_redacts",
+						line:      `{\\\"Authorization\\\":[` + "\n" + `  \\\"a\\\\\\\"b\\\",` + "\n" + `  \\\"Bearer qk\\\"` + "\n]}\n",
+						forbidden: []string{"qk"},
+						wantExact: `{\\\"Authorization\\\":[` + "\n" + `  \\\"a\\\\\\\"b\\\",` + "\n" + `  \\\"Bearer [REDACTED]\\\"` + "\n]}",
+					},
+					{
+						name:      "valid_double_escaped_trailing_backslash_redacts",
+						line:      `{\\\"Authorization\\\":[` + "\n" + `  \\\"a` + sl11 + `",` + "\n" + `  \\\"Bearer qk\\\"` + "\n]}\n",
+						forbidden: []string{"qk"},
+						wantExact: `{\\\"Authorization\\\":[` + "\n" + `  \\\"a` + sl11 + `",` + "\n" + `  \\\"Bearer [REDACTED]\\\"` + "\n]}",
+					},
+					{
+						name:      "depth1_backslash_terminated_outer_quote_singleline_fails_closed",
+						line:      `{\\\"Authorization\\\":[\\\"foo\\\\\"} {\"other\":\\\"bar\\\",\\\"Bearer qk\\\"]}` + "\n",
+						preserved: []string{`\\\"Bearer qk\\\"`},
+						wantExact: `{\\\"Authorization\\\":[\\\"foo\\\\\"} {\"other\":\\\"bar\\\",\\\"Bearer qk\\\"]}`,
+					},
+					{
+						name:      "depth1_backslash_terminated_outer_quote_multiline_inner_fails_closed",
+						line:      `{\\\"Authorization\\\":[` + "\n" + `  \\\"a\\\\\"b\\\",` + "\n" + `  \\\"Bearer qk\\\"` + "\n]}\n",
+						preserved: []string{`\\\"Bearer qk\\\"`},
+						wantExact: `{\\\"Authorization\\\":[` + "\n" + `  \\\"a\\\\\"b\\\",` + "\n" + `  \\\"Bearer qk\\\"` + "\n]}",
+					},
+					{
+						name:      "depth1_backslash_terminated_outer_quote_multiline_close_fails_closed",
+						line:      `{\\\"Authorization\\\":[` + "\n" + `  \\\"a\\\\\",` + "\n" + `  \\\"Bearer qk\\\"` + "\n]}\n",
+						preserved: []string{`\\\"Bearer qk\\\"`},
+						wantExact: `{\\\"Authorization\\\":[` + "\n" + `  \\\"a\\\\\",` + "\n" + `  \\\"Bearer qk\\\"` + "\n]}",
+					},
+					{
+						name:      "double_escaped_comma_opener_7bs_inner_quote_unclosed_fails_closed",
+						line:      `{\\\"headers\\\":{\\\"Authorization\\\":[\\\"a\\\\\\\",` + "\n" + `  \\\"Bearer qk2\\\"` + "\n]}}\n",
+						preserved: []string{`\\\"Bearer qk2\\\"`},
+						wantExact: `{\\\"headers\\\":{\\\"Authorization\\\":[\\\"a\\\\\\\",` + "\n" + `  \\\"Bearer qk2\\\"` + "\n]}}",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, tc.preserved, tc.wantExact)
+					})
+				}
+			})
+
+			t.Run("container_fail_budget_comma_split_containers_linear_time", func(t *testing.T) {
+				assertParity(t, "comma_container_with_secret_still_redacts", "jwt=[,secret_tok_197,]x password=pw_after_197\n", nil, []string{"secret_tok_197", "pw_after_197"}, nil, "")
+
+				smallComma := strings.Repeat("jwt=[,", 125) + strings.Repeat("]x", 125) + "\n"
+				largeComma := strings.Repeat("jwt=[,", 1000) + strings.Repeat("]x", 1000) + "\n"
+				_ = sanitizeCollectorDiagnosticsWithExporterID(smallComma, nil, nil)
+				startSmall := time.Now()
+				_ = sanitizeCollectorDiagnosticsWithExporterID(smallComma, nil, nil)
+				durSmall := time.Since(startSmall)
+				startLarge := time.Now()
+				_ = sanitizeCollectorDiagnosticsWithExporterID(largeComma, nil, nil)
+				durLarge := time.Since(startLarge)
+				t.Logf("rejected comma containers scaling: 125=%v 1000=%v", durSmall, durLarge)
+				maxLinear := max(100*time.Millisecond, 24*durSmall)
+				if durLarge > maxLinear || durLarge > 2*time.Second {
+					t.Fatalf("rejected comma container scan exceeded linear bound: 125=%v 1000=%v (max=%v)", durSmall, durLarge, maxLinear)
+				}
+			})
+
+			t.Run("multiline_json_auth_array_inter_element_whitespace_parity", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					preserved []string
+					wantExact string
+				}{
+					{
+						name:      "plain_vertical_and_tab_between_elements",
+						line:      "{\"Authorization\":[\n  \"a\",\v\"b\",\f\"c\",\t\"d\",\n  \"Bearer qk\"\n]}\n",
+						forbidden: []string{"qk"},
+						wantExact: "{\"Authorization\":[\n  \"a\",\v\"b\",\f\"c\",\t\"d\",\n  \"Bearer [REDACTED]\"\n]}",
+					},
+					{
+						name:      "escaped_literal_tab_nl_cr_between_elements",
+						line:      "{\\\"Authorization\\\":[\n  \\\"a\\\",\\t\\\"b\\\",\\n\\\"c\\\",\\r\\\"d\\\",\n  \\\"Bearer qk\\\"\n]}\n",
+						forbidden: []string{"qk"},
+						wantExact: "{\\\"Authorization\\\":[\n  \\\"a\\\",\\t\\\"b\\\",\\n\\\"c\\\",\\r\\\"d\\\",\n  \\\"Bearer [REDACTED]\\\"\n]}",
+					},
+					{
+						name:      "escaped_literal_tab_before_elem0_after_bracket",
+						line:      "{\"Authorization\":[\n  \\t\\\"a\\\",\n  \\\"Bearer qk\\\"\n]}\n",
+						forbidden: []string{"qk"},
+						wantExact: "{\"Authorization\":[\n  \\t\\\"a\\\",\n  \\\"Bearer [REDACTED]\\\"\n]}",
+					},
+					{
+						name:      "plain_array_rejects_escaped_tab_between_elements",
+						line:      "{\"Authorization\":[\n  \"a\",\\t\"b\",\n  \"Bearer qk\"\n]}\n",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: "{\"Authorization\":[\n  \"a\",\\t\"b\",\n  \"Bearer qk\"\n]}",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, tc.preserved, tc.wantExact)
+					})
+				}
+			})
+		})
+
+		t.Run("15_s7_review_regressions", func(t *testing.T) {
+			t.Run("escaped_whitespace_symmetry_parity", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					preserved []string
+					wantExact string
+				}{
+					{
+						name:      "plain_array_escaped_tab_before_bearer_preserved",
+						line:      `{"Authorization":[` + "\n" + `  "\t Bearer qk"` + "\n]}\n",
+						preserved: []string{`"\t Bearer qk"`},
+						wantExact: `{"Authorization":[` + "\n" + `  "\t Bearer qk"` + "\n]}",
+					},
+					{
+						name:      "escaped_array_escaped_tab_before_bearer_preserved",
+						line:      `{\"Authorization\":[` + "\n" + `  \"\t Bearer qk\"` + "\n]}\n",
+						preserved: []string{`\"\t Bearer qk\"`},
+						wantExact: `{\"Authorization\":[` + "\n" + `  \"\t Bearer qk\"` + "\n]}",
+					},
+					{
+						name:      "double_escaped_array_escaped_tab_before_open_bracket_redacts",
+						line:      `{\\\"Authorization\\\":\t[` + "\n" + `  \\\"Bearer qk\\\"` + "\n]}\n",
+						forbidden: []string{"qk"},
+						wantExact: `{\\\"Authorization\\\":\t[` + "\n" + `  \\\"Bearer [REDACTED]\\\"` + "\n]}",
+					},
+					{
+						name:      "single_escaped_array_escaped_tab_before_open_bracket_redacts",
+						line:      `{\"Authorization\":\t[` + "\n" + `  \"other\",` + "\n" + `  \"Bearer qk\"` + "\n]}\n",
+						forbidden: []string{"qk"},
+						wantExact: `{\"Authorization\":\t[` + "\n" + `  \"other\",` + "\n" + `  \"Bearer [REDACTED]\"` + "\n]}",
+					},
+					{
+						name:      "plain_array_escaped_tab_before_open_bracket_preserved",
+						line:      `{"Authorization":\t[` + "\n" + `  "Bearer qk"` + "\n]}\n",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: `{"Authorization":\t[` + "\n" + `  "Bearer qk"` + "\n]}",
+					},
+					{
+						name:      "escaped_key_escaped_tab_before_open_bracket_plain_elem_preserved",
+						line:      `{\"Authorization\":\t[` + "\n" + `  "Bearer qk"` + "\n]}\n",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: `{\"Authorization\":\t[` + "\n" + `  "Bearer qk"` + "\n]}",
+					},
+					{
+						name:      "double_escaped_array_escaped_tab_after_continuation_comma_redacts",
+						line:      `{\\\"Authorization\\\":[` + "\n" + `  \\\"other\\\",\t` + "\n" + `  \\\"Bearer qk\\\"` + "\n]}\n",
+						forbidden: []string{"qk"},
+						wantExact: `{\\\"Authorization\\\":[` + "\n" + `  \\\"other\\\",\t` + "\n" + `  \\\"Bearer [REDACTED]\\\"` + "\n]}",
+					},
+					{
+						name:      "plain_array_escaped_tab_after_continuation_comma_preserved",
+						line:      `{"Authorization":[` + "\n" + `  "other",\t` + "\n" + `  "Bearer qk"` + "\n]}\n",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: `{"Authorization":[` + "\n" + `  "other",\t` + "\n" + `  "Bearer qk"` + "\n]}",
+					},
+					{
+						name:      "escaped_array_escaped_tab_after_open_bracket_redacts",
+						line:      `{\"Authorization\":[\t` + "\n" + `  \"Bearer qk\"` + "\n]}\n",
+						forbidden: []string{"qk"},
+						wantExact: `{\"Authorization\":[\t` + "\n" + `  \"Bearer [REDACTED]\"` + "\n]}",
+					},
+					{
+						name:      "plain_array_escaped_tab_after_open_bracket_preserved",
+						line:      `{"Authorization":[\t` + "\n" + `  "Bearer qk"` + "\n]}\n",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: `{"Authorization":[\t` + "\n" + `  "Bearer qk"` + "\n]}",
+					},
+					{
+						name:      "escaped_array_escaped_tab_after_comma_opener_redacts",
+						line:      `{\"Authorization\":[\"other\",\t` + "\n" + `  \"Bearer qk\"` + "\n]}\n",
+						forbidden: []string{"qk"},
+						wantExact: `{\"Authorization\":[\"other\",\t` + "\n" + `  \"Bearer [REDACTED]\"` + "\n]}",
+					},
+					{
+						name:      "plain_array_escaped_tab_after_comma_opener_preserved",
+						line:      `{"Authorization":["other",\t` + "\n" + `  "Bearer qk"` + "\n]}\n",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: `{"Authorization":["other",\t` + "\n" + `  "Bearer qk"` + "\n]}",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, tc.preserved, tc.wantExact)
+					})
+				}
+			})
+
+			t.Run("compact_bracket_comma_kv_redacted_whole", func(t *testing.T) {
+				assertParity(t, "api_key_comma_kv_bracket_whole", "level=info api_key=[v1,sig=secret_197] component=bq\n", nil, []string{"secret_197", "v1", "sig"}, nil, "level=info api_key=[REDACTED] component=bq")
+				assertParity(t, "secret_comma_kv_bracket_whole", "level=info secret=[a,b=secret_197] component=bq\n", nil, []string{"secret_197", "b="}, nil, "level=info secret=[REDACTED] component=bq")
+				assertParity(t, "compact_comma_free_bracket_preserves_safe_status_fast_path", `level=info secret=[abcdefghij] msg="default credentials failed"`+"\n", nil, []string{"abcdefghij"}, []string{`msg="default credentials failed"`}, `level=info secret=[REDACTED] msg="default credentials failed"`)
+			})
+
+			t.Run("depth3_escaped_comma_opener_and_inner_quote_parity", func(t *testing.T) {
+				sl7 := strings.Repeat(`\`, 7)
+				sl15 := strings.Repeat(`\`, 15)
+				sl19 := strings.Repeat(`\`, 19)
+				sl23 := strings.Repeat(`\`, 23)
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					preserved []string
+					wantExact string
+				}{
+					{
+						name:      "depth3_trailing_backslash_comma_opener_23bs_redacts",
+						line:      `{` + sl7 + `"Authorization` + sl7 + `":[` + sl7 + `"a` + sl23 + `",` + "\n" + `  ` + sl7 + `"Bearer qk` + sl7 + `"` + "\n]}\n",
+						forbidden: []string{"qk"},
+						wantExact: `{` + sl7 + `"Authorization` + sl7 + `":[` + sl7 + `"a` + sl23 + `",` + "\n" + `  ` + sl7 + `"Bearer [REDACTED]` + sl7 + `"` + "\n]}",
+					},
+					{
+						name:      "depth3_inner_escaped_quote_15bs_continuation_redacts",
+						line:      `{` + sl7 + `"Authorization` + sl7 + `":[` + "\n" + `  ` + sl7 + `"a` + sl15 + `"b` + sl7 + `",` + "\n" + `  ` + sl7 + `"Bearer qk` + sl7 + `"` + "\n]}\n",
+						forbidden: []string{"qk"},
+						wantExact: `{` + sl7 + `"Authorization` + sl7 + `":[` + "\n" + `  ` + sl7 + `"a` + sl15 + `"b` + sl7 + `",` + "\n" + `  ` + sl7 + `"Bearer [REDACTED]` + sl7 + `"` + "\n]}",
+					},
+					{
+						name:      "depth3_non_period_19bs_comma_opener_fails_closed",
+						line:      `{` + sl7 + `"Authorization` + sl7 + `":[` + sl7 + `"a` + sl19 + `",` + "\n" + `  ` + sl7 + `"Bearer qk` + sl7 + `"` + "\n]}\n",
+						preserved: []string{"Bearer qk"},
+						wantExact: `{` + sl7 + `"Authorization` + sl7 + `":[` + sl7 + `"a` + sl19 + `",` + "\n" + `  ` + sl7 + `"Bearer qk` + sl7 + `"` + "\n]}",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, tc.preserved, tc.wantExact)
+					})
+				}
+			})
+		})
+
+		t.Run("16_s8_review_regressions", func(t *testing.T) {
+			t.Run("escaped_ws_only_continuation_lines_parity", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					preserved []string
+					wantExact string
+				}{
+					{
+						name:      "comma_opener_escaped_nl_only_line_redacts",
+						line:      `{\"headers\":{\"Authorization\":[\"other\",` + "\n" + `\n` + "\n" + `  \"Bearer qk\"` + "\n]}}\n",
+						forbidden: []string{"qk"},
+						wantExact: `{\"headers\":{\"Authorization\":[\"other\",` + "\n" + `\n` + "\n" + `  \"Bearer [REDACTED]\"` + "\n]}}",
+					},
+					{
+						name:      "open_bracket_escaped_tab_only_line_redacts",
+						line:      `{\"Authorization\":[` + "\n" + `  \t` + "\n" + `  \"Bearer qk\"` + "\n]}\n",
+						forbidden: []string{"qk"},
+						wantExact: `{\"Authorization\":[` + "\n" + `  \t` + "\n" + `  \"Bearer [REDACTED]\"` + "\n]}",
+					},
+					{
+						name:      "open_bracket_escaped_ws_line_rejects_following_plain_bearer",
+						line:      `{"Authorization":[` + "\n" + `  \t` + "\n" + `  "Bearer qk"` + "\n]}\n",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: `{"Authorization":[` + "\n" + `  \t` + "\n" + `  "Bearer qk"` + "\n]}",
+					},
+					{
+						name:      "plain_latched_comma_opener_drops_on_escaped_ws_line",
+						line:      `{"Authorization":["other",` + "\n" + `  \t` + "\n" + `  \"Bearer qk\"` + "\n]}\n",
+						preserved: []string{`\"Bearer qk\"`},
+						wantExact: `{"Authorization":["other",` + "\n" + `  \t` + "\n" + `  \"Bearer qk\"` + "\n]}",
+					},
+					{
+						name:      "escaped_even_backslash_n_not_treated_as_escaped_ws",
+						line:      `{\"Authorization\":[` + "\n" + `  \\n` + "\n" + `  \"Bearer qk\"` + "\n]}\n",
+						preserved: []string{`\"Bearer qk\"`},
+						wantExact: `{\"Authorization\":[` + "\n" + `  \\n` + "\n" + `  \"Bearer qk\"` + "\n]}",
+					},
+					{
+						name:      "header_colon_escaped_ws_only_line_redacts_escaped",
+						line:      `{\"Authorization\":` + "\n" + `  \t` + "\n" + `  \"Bearer qk\"` + "\n}\n",
+						forbidden: []string{"qk"},
+						wantExact: `{\"Authorization\":` + "\n" + `  \t` + "\n" + `  \"Bearer [REDACTED]\"` + "\n}",
+					},
+					{
+						name:      "header_colon_escaped_ws_only_line_preserves_plain_quoted",
+						line:      `{\"Authorization\":` + "\n" + `  \t` + "\n" + `  "Bearer qk"` + "\n}\n",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: `{\"Authorization\":` + "\n" + `  \t` + "\n" + `  "Bearer qk"` + "\n}",
+					},
+					{
+						name:      "header_colon_escaped_ws_only_line_preserves_bare_bearer",
+						line:      `{\"Authorization\":` + "\n" + `  \t` + "\n" + `  Bearer qk` + "\n",
+						preserved: []string{"Bearer qk"},
+						wantExact: `{\"Authorization\":` + "\n" + `  \t` + "\n" + `  Bearer qk`,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, tc.preserved, tc.wantExact)
+					})
+				}
+
+				t.Run("overflow_materialization_with_escaped_ws_only_line_and_unterminated_bearer", func(t *testing.T) {
+					secretLine1 := "ML_ESC_OV_" + strings.Repeat("H", 200)
+					secretLine2 := "ML_ESC_TAIL_" + strings.Repeat("T", 40)
+					mlSecret := secretLine1 + "\n" + secretLine2
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecret)
+					padLine := "pad_" + strings.Repeat("p", 500) + "\n"
+					ovOpener := secretLine2 + ` {\"headers\":{\"Authorization\":[\"other\",` + "\n"
+					targetBefore := collectorMaxDiagBytes - len(secretLine1) - 1 - len(ovOpener)/2
+					for buf.retained.Len()+len(padLine) <= targetBefore {
+						if _, err := buf.Write([]byte(padLine)); err != nil {
+							t.Fatalf("pad write failed: %v", err)
+						}
+					}
+					tailSeq := secretLine1 + "\n" + ovOpener +
+						`  \t` + "\n" +
+						`  \"Bearer qk_overflow\"` + "\n]}}\n" +
+						`\"Authorization\":\t` + "\n" +
+						`  \"Bearer qk_unterm\"`
+					writeDiagBoundaryChunks(t, &buf, tailSeq, 17)
+					got := buf.String()
+					if strings.Contains(got, "[diagnostics truncated]") {
+						t.Fatalf("overflow test unexpectedly hit hard truncation instead of overflow recovery")
+					}
+					if strings.Contains(got, secretLine1) || strings.Contains(got, secretLine2) {
+						t.Fatalf("overflow path leaked multiline secret:\n%s", got[max(0, len(got)-300):])
+					}
+					if strings.Contains(got, "qk_overflow") || strings.Contains(got, "qk_unterm") {
+						t.Fatalf("overflow path leaked Bearer secret across escaped-WS-only or unterminated lines:\n%s", got[max(0, len(got)-300):])
+					}
+					if strings.Count(got, `\"Bearer [REDACTED]\"`) != 2 {
+						t.Fatalf("expected 2 redacted Bearer markers in overflow tail, got:\n%s", got[max(0, len(got)-300):])
+					}
+				})
+			})
+
+			t.Run("equals_delimited_openers_and_escaped_ws_header_colons_parity", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					preserved []string
+					wantExact string
+				}{
+					{
+						name:      "auth_eq_open_bracket_redacts",
+						line:      "auth=[\n  \"Bearer qk\"\n]\n",
+						forbidden: []string{"qk"},
+						wantExact: "auth=[\n  \"Bearer [REDACTED]\"\n]",
+					},
+					{
+						name:      "authorization_eq_open_bracket_redacts",
+						line:      "Authorization=[\n  \"Bearer qk\"\n]\n",
+						forbidden: []string{"qk"},
+						wantExact: "Authorization=[REDACTED]\n  \"Bearer [REDACTED]\"\n]",
+					},
+					{
+						name:      "proxy_authorization_eq_open_bracket_redacts",
+						line:      "Proxy-Authorization=[\n  \"Bearer qk\"\n]\n",
+						forbidden: []string{"qk"},
+						wantExact: "Proxy-Authorization=[REDACTED]\n  \"Bearer [REDACTED]\"\n]",
+					},
+					{
+						name:      "auth_colon_not_matched",
+						line:      "auth:[\n  \"Bearer qk\"\n]\n",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: "auth:[\n  \"Bearer qk\"\n]",
+					},
+					{
+						name:      "escaped_auth_header_colon_trailing_escaped_tab_redacts",
+						line:      `\"Authorization\":\t` + "\n" + `  \"Bearer qk\"` + "\n",
+						forbidden: []string{"qk"},
+						wantExact: `\"Authorization\":\t` + "\n" + `  \"Bearer [REDACTED]\"`,
+					},
+					{
+						name:      "escaped_auth_header_colon_trailing_escaped_tab_bare_bearer_preserved",
+						line:      `\"Authorization\":\t` + "\n" + `  Bearer qk` + "\n",
+						preserved: []string{"Bearer qk"},
+						wantExact: `\"Authorization\":\t` + "\n" + `  Bearer qk`,
+					},
+					{
+						name:      "escaped_auth_header_colon_trailing_escaped_tab_plain_quoted_preserved",
+						line:      `\"Authorization\":\t` + "\n" + `  "Bearer qk"` + "\n",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: `\"Authorization\":\t` + "\n" + `  "Bearer qk"`,
+					},
+					{
+						name:      "auth_eq_trailing_escaped_tab_escaped_bearer_redacts",
+						line:      `auth=\t` + "\n" + `  \"Bearer qk\"` + "\n",
+						forbidden: []string{"qk"},
+						wantExact: `auth=\t` + "\n" + `  \"Bearer [REDACTED]\"`,
+					},
+					{
+						name:      "auth_eq_no_bracket_bare_bearer_preserved",
+						line:      "auth=\n  Bearer qk\n",
+						preserved: []string{"Bearer qk"},
+						wantExact: "auth=\n  Bearer qk",
+					},
+					{
+						name:      "auth_eq_no_bracket_plain_quoted_redacts",
+						line:      "auth=\n  \"Bearer qk\"\n",
+						forbidden: []string{"qk"},
+						wantExact: "auth=\n  \"Bearer [REDACTED]\"",
+					},
+					{
+						name:      "authorization_eq_escaped_tab_before_open_bracket_redacts",
+						line:      `Authorization=\t[` + "\n" + `  \"Bearer qk\"` + "\n]\n",
+						forbidden: []string{"qk"},
+						wantExact: "Authorization=[REDACTED]\n  \\\"Bearer [REDACTED]\\\"\n]",
+					},
+					{
+						name:      "authorization_eq_escaped_tab_before_open_bracket_plain_preserved",
+						line:      `Authorization=\t[` + "\n" + `  "Bearer qk"` + "\n]\n",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: "Authorization=[REDACTED]\n  \"Bearer qk\"\n]",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, tc.preserved, tc.wantExact)
+					})
+				}
+			})
+
+			t.Run("val_quote_bs1_unified_fail_closed_parity", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					preserved []string
+					wantExact string
+				}{
+					{
+						name:      "single_escaped_bare_quote_in_array_element_fails_closed",
+						line:      `{\"Authorization\":[` + "\n" + `  \"a" "b\",` + "\n" + `  \"Bearer qk\"` + "\n]}\n",
+						preserved: []string{`\"Bearer qk\"`},
+						wantExact: `{\"Authorization\":[` + "\n" + `  \"a" "b\",` + "\n" + `  \"Bearer qk\"` + "\n]}",
+					},
+					{
+						name:      "single_escaped_even_2bs_outer_quote_multiline_inner_fails_closed",
+						line:      `{\"Authorization\":[` + "\n" + `  \"a\\"b\",` + "\n" + `  \"Bearer qk\"` + "\n]}\n",
+						preserved: []string{`\"Bearer qk\"`},
+						wantExact: `{\"Authorization\":[` + "\n" + `  \"a\\"b\",` + "\n" + `  \"Bearer qk\"` + "\n]}",
+					},
+					{
+						name:      "single_escaped_even_2bs_outer_quote_multiline_close_fails_closed",
+						line:      `{\"Authorization\":[` + "\n" + `  \"a\\",` + "\n" + `  \"Bearer qk\"` + "\n]}\n",
+						preserved: []string{`\"Bearer qk\"`},
+						wantExact: `{\"Authorization\":[` + "\n" + `  \"a\\",` + "\n" + `  \"Bearer qk\"` + "\n]}",
+					},
+					{
+						name:      "single_escaped_valid_trailing_backslash_5bs_redacts",
+						line:      `{\"Authorization\":[` + "\n" + `  \"a\\\\\",` + "\n" + `  \"Bearer qk\"` + "\n]}\n",
+						forbidden: []string{"qk"},
+						wantExact: `{\"Authorization\":[` + "\n" + `  \"a\\\\\",` + "\n" + `  \"Bearer [REDACTED]\"` + "\n]}",
+					},
+					{
+						name:      "single_escaped_valid_inner_quote_3bs_redacts",
+						line:      `{\"Authorization\":[` + "\n" + `  \"a\\\"b\",` + "\n" + `  \"Bearer qk\"` + "\n]}\n",
+						forbidden: []string{"qk"},
+						wantExact: `{\"Authorization\":[` + "\n" + `  \"a\\\"b\",` + "\n" + `  \"Bearer [REDACTED]\"` + "\n]}",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, tc.preserved, tc.wantExact)
+					})
+				}
+			})
+		})
+
+		t.Run("17_s9_review_regressions", func(t *testing.T) {
+			t.Run("next_line_open_bracket_continuation_parity", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					preserved []string
+					wantExact string
+				}{
+					{
+						name:      "json_header_next_line_single_elem_array_redacts",
+						line:      `"Authorization":` + "\n" + `  ["Bearer qk"]` + "\n",
+						forbidden: []string{"qk"},
+						wantExact: `"Authorization":` + "\n" + `  ["Bearer [REDACTED]"]`,
+					},
+					{
+						name:      "json_header_next_line_multi_elem_array_redacts",
+						line:      `"Authorization":` + "\n" + `  ["other", "Bearer qk"]` + "\n",
+						forbidden: []string{"qk"},
+						wantExact: `"Authorization":` + "\n" + `  ["other", "Bearer [REDACTED]"]`,
+					},
+					{
+						name:      "json_header_next_line_two_bearer_elems_redacts_both",
+						line:      `"Authorization":` + "\n" + `  ["Bearer qk1", "Bearer qk2"]` + "\n",
+						forbidden: []string{"qk1", "qk2"},
+						wantExact: `"Authorization":` + "\n" + `  ["Bearer [REDACTED]", "Bearer [REDACTED]"]`,
+					},
+					{
+						name:      "json_header_next_line_bearer_comma_then_third_line_bearer_redacts_both",
+						line:      `"Authorization":` + "\n" + `  ["Bearer qk1",` + "\n" + `  "Bearer qk2"]` + "\n",
+						forbidden: []string{"qk1", "qk2"},
+						wantExact: `"Authorization":` + "\n" + `  ["Bearer [REDACTED]",` + "\n" + `  "Bearer [REDACTED]"]`,
+					},
+					{
+						name:      "json_header_next_line_open_bracket_then_bearer_redacts",
+						line:      `"Authorization":` + "\n" + `  [` + "\n" + `    "Bearer qk"` + "\n  ]\n",
+						forbidden: []string{"qk"},
+						wantExact: `"Authorization":` + "\n" + `  [` + "\n" + `    "Bearer [REDACTED]"` + "\n  ]",
+					},
+					{
+						name:      "json_header_next_line_comma_elem_then_bearer_redacts",
+						line:      `"Authorization":` + "\n" + `  ["other",` + "\n" + `    "Bearer qk"` + "\n  ]\n",
+						forbidden: []string{"qk"},
+						wantExact: `"Authorization":` + "\n" + `  ["other",` + "\n" + `    "Bearer [REDACTED]"` + "\n  ]",
+					},
+					{
+						name:      "unquoted_header_next_line_open_bracket_unterminated_redacts",
+						line:      "Authorization:\n  [\n  \"Bearer qk\"",
+						forbidden: []string{"qk"},
+						wantExact: "Authorization:\n  [\n  \"Bearer [REDACTED]\"",
+					},
+					{
+						name:      "unquoted_header_next_line_comma_elem_unterminated_redacts",
+						line:      "Authorization:\n  [\"other\",\n  \"Bearer qk\"",
+						forbidden: []string{"qk"},
+						wantExact: "Authorization:\n  [\"other\",\n  \"Bearer [REDACTED]\"",
+					},
+					{
+						name:      "auth_eq_next_line_open_bracket_unterminated_redacts",
+						line:      "auth=\n  [\n  \"Bearer qk\"",
+						forbidden: []string{"qk"},
+						wantExact: "auth=\n  [\n  \"Bearer [REDACTED]\"",
+					},
+					{
+						name:      "auth_eq_next_line_single_elem_unterminated_redacts",
+						line:      "auth=\n  [\"Bearer qk\"",
+						forbidden: []string{"qk"},
+						wantExact: "auth=\n  [\"Bearer [REDACTED]\"",
+					},
+					{
+						name:      "escaped_header_next_line_open_bracket_unterminated_redacts",
+						line:      `\"Authorization\":` + "\n" + `  [` + "\n" + `  \"Bearer qk\"`,
+						forbidden: []string{"qk"},
+						wantExact: `\"Authorization\":` + "\n" + `  [` + "\n" + `  \"Bearer [REDACTED]\"`,
+					},
+					{
+						name:      "escaped_header_next_line_escaped_tab_before_bracket_redacts_escaped",
+						line:      `\"Authorization\":` + "\n" + `  \t[` + "\n" + `  \"Bearer qk\"` + "\n]\n",
+						forbidden: []string{"qk"},
+						wantExact: `\"Authorization\":` + "\n" + `  \t[` + "\n" + `  \"Bearer [REDACTED]\"` + "\n]",
+					},
+					{
+						name:      "escaped_header_next_line_escaped_tab_before_bracket_preserves_plain",
+						line:      `\"Authorization\":` + "\n" + `  \t[` + "\n" + `  "Bearer qk"` + "\n]\n",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: `\"Authorization\":` + "\n" + `  \t[` + "\n" + `  "Bearer qk"` + "\n]",
+					},
+					{
+						name:      "escaped_header_next_line_open_bracket_trailing_escaped_tab_redacts",
+						line:      `\"Authorization\":` + "\n" + `  [\t` + "\n" + `  \"Bearer qk\"` + "\n]\n",
+						forbidden: []string{"qk"},
+						wantExact: `\"Authorization\":` + "\n" + `  [\t` + "\n" + `  \"Bearer [REDACTED]\"` + "\n]",
+					},
+					{
+						name:      "escaped_tab_header_next_line_plain_single_elem_preserved",
+						line:      `\"Authorization\":\t` + "\n" + `  ["Bearer qk"]` + "\n",
+						preserved: []string{`["Bearer qk"]`},
+						wantExact: `\"Authorization\":\t` + "\n" + `  ["Bearer qk"]`,
+					},
+					{
+						name:      "escaped_tab_header_next_line_escaped_single_elem_redacts",
+						line:      `\"Authorization\":\t` + "\n" + `  [\"Bearer qk\"]` + "\n",
+						forbidden: []string{"qk"},
+						wantExact: `\"Authorization\":\t` + "\n" + `  [\"Bearer [REDACTED]\"]`,
+					},
+					{
+						name:      "header_next_line_unquoted_bearer_in_bracket_preserved",
+						line:      `"Authorization":` + "\n" + `  [Bearer qk]` + "\n",
+						preserved: []string{"[Bearer qk]"},
+						wantExact: `"Authorization":` + "\n" + `  [Bearer qk]`,
+					},
+					{
+						name:      "header_next_line_closed_array_then_bearer_preserved",
+						line:      `"Authorization":` + "\n" + `  ["other"] "Bearer qk"` + "\n",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: `"Authorization":` + "\n" + `  ["other"] "Bearer qk"`,
+					},
+					{
+						name:      "escaped_tab_before_bracket_mixed_plain_elem_and_escaped_bearer_preserved",
+						line:      `\"Authorization\":` + "\n" + `  \t["other", \"Bearer qk\"]` + "\n",
+						preserved: []string{`\"Bearer qk\"`},
+						wantExact: `\"Authorization\":` + "\n" + `  \t["other", \"Bearer qk\"]`,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, tc.preserved, tc.wantExact)
+					})
+				}
+
+				t.Run("overflow_materialization_with_next_line_open_bracket_and_unterminated_bearer", func(t *testing.T) {
+					secretLine1 := "ML_BRK_OV_" + strings.Repeat("H", 200)
+					secretLine2 := "ML_BRK_TAIL_" + strings.Repeat("T", 40)
+					mlSecret := secretLine1 + "\n" + secretLine2
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecret)
+					padLine := "pad_" + strings.Repeat("p", 500) + "\n"
+					ovHeader := secretLine2 + " {\"Authorization\":\n"
+					targetBefore := collectorMaxDiagBytes - len(secretLine1) - 1 - len(ovHeader)/2
+					for buf.retained.Len()+len(padLine) <= targetBefore {
+						if _, err := buf.Write([]byte(padLine)); err != nil {
+							t.Fatalf("pad write failed: %v", err)
+						}
+					}
+					tailSeq := secretLine1 + "\n" + ovHeader +
+						`  ["other",` + "\n" +
+						`  "Bearer qk_ov_unterm"`
+					writeDiagBoundaryChunks(t, &buf, tailSeq, 19)
+					got := buf.String()
+					if strings.Contains(got, "[diagnostics truncated]") {
+						t.Fatalf("overflow test unexpectedly hit hard truncation instead of overflow recovery")
+					}
+					if strings.Contains(got, secretLine1) || strings.Contains(got, secretLine2) {
+						t.Fatalf("overflow path leaked multiline secret:\n%s", got[max(0, len(got)-300):])
+					}
+					if strings.Contains(got, "qk_ov_unterm") {
+						t.Fatalf("overflow path leaked Bearer token on unterminated continuation line:\n%s", got[max(0, len(got)-300):])
+					}
+					if !strings.Contains(got, `"Bearer [REDACTED]"`) {
+						t.Fatalf("expected redacted Bearer token in overflow tail:\n%s", got[max(0, len(got)-300):])
+					}
+				})
+			})
+
+			t.Run("folded_quoted_leading_http_whitespace_parity", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					preserved []string
+					wantExact string
+				}{
+					{
+						name:      "authorization_colon_quoted_leading_spaces_redacts",
+						line:      "Authorization:\n  \"  Bearer qk\"\n",
+						forbidden: []string{"qk"},
+						wantExact: "Authorization:\n  \"  Bearer [REDACTED]\"",
+					},
+					{
+						name:      "auth_eq_quoted_leading_spaces_redacts",
+						line:      "auth=\n  \"  Bearer qk\"\n",
+						forbidden: []string{"qk"},
+						wantExact: "auth=\n  \"  Bearer [REDACTED]\"",
+					},
+					{
+						name:      "escaped_authorization_colon_quoted_leading_spaces_redacts",
+						line:      `\"Authorization\":` + "\n" + `  \"  Bearer qk\"` + "\n",
+						forbidden: []string{"qk"},
+						wantExact: `\"Authorization\":` + "\n" + `  \"  Bearer [REDACTED]\"`,
+					},
+					{
+						name:      "authorization_colon_quoted_leading_http_tabs_spaces_redacts",
+						line:      "Authorization:\n  \"\t\v\f Bearer qk\"\n",
+						forbidden: []string{"qk"},
+						wantExact: "Authorization:\n  \"\t\v\f Bearer [REDACTED]\"",
+					},
+					{
+						name:      "authorization_colon_quoted_escaped_tab_before_bearer_preserved",
+						line:      "Authorization:\n  \"\\t Bearer qk\"\n",
+						preserved: []string{`"\t Bearer qk"`},
+						wantExact: "Authorization:\n  \"\\t Bearer qk\"",
+					},
+					{
+						name:      "auth_eq_quoted_escaped_tab_before_bearer_preserved",
+						line:      "auth=\n  \"\\t Bearer qk\"\n",
+						preserved: []string{`"\t Bearer qk"`},
+						wantExact: "auth=\n  \"\\t Bearer qk\"",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, tc.preserved, tc.wantExact)
+					})
+				}
+			})
+
+			t.Run("plain_quoted_equals_quote_escaping_parity", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					preserved []string
+					wantExact string
+				}{
+					{
+						name:      "plain_quoted_key_eq_array_rejects_escaped_bearer",
+						line:      `"Authorization"=[` + "\n" + `  \"Bearer qk\"` + "\n]\n",
+						preserved: []string{`\"Bearer qk\"`},
+						wantExact: `"Authorization"=[` + "\n" + `  \"Bearer qk\"` + "\n]",
+					},
+					{
+						name:      "plain_quoted_key_eq_header_rejects_escaped_bearer",
+						line:      `"Authorization"=` + "\n" + `  \"Bearer qk\"` + "\n",
+						preserved: []string{`\"Bearer qk\"`},
+						wantExact: `"Authorization"=` + "\n" + `  \"Bearer qk\"`,
+					},
+					{
+						name:      "plain_quoted_key_eq_header_with_escaped_ws_line_rejects_escaped_bearer",
+						line:      `"Authorization"=` + "\n" + `  \t` + "\n" + `  \"Bearer qk\"` + "\n",
+						preserved: []string{`\"Bearer qk\"`},
+						wantExact: `"Authorization"=` + "\n" + `  \t` + "\n" + `  \"Bearer qk\"`,
+					},
+					{
+						name:      "plain_quoted_key_eq_header_next_line_bracket_rejects_escaped_bearer",
+						line:      `"Authorization"=` + "\n" + `  [` + "\n" + `  \"Bearer qk\"` + "\n]\n",
+						preserved: []string{`\"Bearer qk\"`},
+						wantExact: `"Authorization"=` + "\n" + `  [` + "\n" + `  \"Bearer qk\"` + "\n]",
+					},
+					{
+						name:      "plain_quoted_key_eq_array_escaped_ws_elem_rejects_escaped_bearer",
+						line:      `"Authorization"=[` + "\n" + `  \t \"Bearer qk\"` + "\n]\n",
+						preserved: []string{`\"Bearer qk\"`},
+						wantExact: `"Authorization"=[` + "\n" + `  \t \"Bearer qk\"` + "\n]",
+					},
+					{
+						name:      "plain_quoted_key_eq_array_redacts_plain_bearer",
+						line:      `"Authorization"=[` + "\n" + `  "Bearer qk"` + "\n]\n",
+						forbidden: []string{"qk"},
+						wantExact: `"Authorization"=[` + "\n" + `  "Bearer [REDACTED]"` + "\n]",
+					},
+					{
+						name:      "plain_quoted_key_eq_header_redacts_plain_bearer",
+						line:      `"Authorization"=` + "\n" + `  "Bearer qk"` + "\n",
+						forbidden: []string{"qk"},
+						wantExact: `"Authorization"=` + "\n" + `  "Bearer [REDACTED]"`,
+					},
+					{
+						name:      "escaped_quoted_key_eq_array_redacts_escaped_and_preserves_plain",
+						line:      `\"Authorization\"=[` + "\n" + `  \"Bearer qk\"` + "\n]\n",
+						forbidden: []string{"qk"},
+						wantExact: `\"Authorization\"=[` + "\n" + `  \"Bearer [REDACTED]\"` + "\n]",
+					},
+					{
+						name:      "escaped_quoted_key_eq_array_preserves_plain_bearer",
+						line:      `\"Authorization\"=[` + "\n" + `  "Bearer qk"` + "\n]\n",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: `\"Authorization\"=[` + "\n" + `  "Bearer qk"` + "\n]",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, tc.preserved, tc.wantExact)
+					})
+				}
+			})
+
+			t.Run("raw_newline_json_string_boundary_parity", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					preserved []string
+					wantExact string
+				}{
+					{
+						name:      "unterminated_raw_newline_first_element_preserves_parity",
+						line:      "{\"Authorization\":[\"unterminated\nfoo\",\n  \"Bearer qk\"",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: "{\"Authorization\":[\"unterminated\nfoo\",\n  \"Bearer qk\"",
+					},
+					{
+						name:      "unterminated_raw_newline_middle_element_preserves_parity",
+						line:      "{\"Authorization\":[\"a\",\n  \"unterminated\nfoo\",\n  \"Bearer qk\"",
+						preserved: []string{`"Bearer qk"`},
+						wantExact: "{\"Authorization\":[\"a\",\n  \"unterminated\nfoo\",\n  \"Bearer qk\"",
+					},
+					{
+						name:      "escaped_newline_inside_single_escaped_element_redacts_parity",
+						line:      `{\"Authorization\":[\"a\",` + "\n" + `  \"ok\nfoo\",` + "\n" + `  \"Bearer qk\"`,
+						forbidden: []string{"qk"},
+						wantExact: `{\"Authorization\":[\"a\",` + "\n" + `  \"ok\nfoo\",` + "\n" + `  \"Bearer [REDACTED]\"`,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, tc.preserved, tc.wantExact)
+					})
+				}
+			})
+		})
+
+		t.Run("18_s10_review_regressions", func(t *testing.T) {
+			t.Run("folded_quoted_or_bracketed_bearer_intro_parity", func(t *testing.T) {
+				redactedElemSecret := strings.Repeat("S", 100)
+				for _, tc := range []struct {
+					name         string
+					line         string
+					extraSecrets []string
+					forbidden    []string
+					preserved    []string
+					wantExact    string
+				}{
+					{
+						name:      "authorization_colon_quoted_folded_bearer_token",
+						line:      "\"Authorization\":\n  \"Bearer\n  qk\"\n",
+						forbidden: []string{"qk"},
+						wantExact: "\"Authorization\":\n  \"Bearer\n  [REDACTED]\"",
+					},
+					{
+						name:      "authorization_colon_escaped_quoted_folded_bearer_token",
+						line:      `\"Authorization\":` + "\n" + `  \"Bearer` + "\n" + `  qk\"` + "\n",
+						forbidden: []string{"qk"},
+						wantExact: `\"Authorization\":` + "\n" + `  \"Bearer` + "\n" + `  [REDACTED]\"`,
+					},
+					{
+						name:      "authorization_colon_unquoted_folded_bearer_token",
+						line:      "Authorization:\n  Bearer\n  qk\n",
+						forbidden: []string{"qk"},
+						wantExact: "Authorization:\n  Bearer\n  [REDACTED]",
+					},
+					{
+						name:      "authorization_colon_escaped_ws_escaped_quoted_folded_bearer_token",
+						line:      `\"Authorization\":` + "\n" + `  \n  \"Bearer` + "\n" + `  qk\"` + "\n",
+						forbidden: []string{"qk"},
+						wantExact: `\"Authorization\":` + "\n" + `  \n  \"Bearer` + "\n" + `  [REDACTED]\"`,
+					},
+					{
+						name:      "authorization_colon_escaped_ws_blank_line_then_escaped_folded_bearer",
+						line:      `\"Authorization\":` + "\n" + `  \n` + "\n" + `  \"Bearer` + "\n" + `  qk\"` + "\n",
+						forbidden: []string{"qk"},
+						wantExact: `\"Authorization\":` + "\n" + `  \n` + "\n" + `  \"Bearer` + "\n" + `  [REDACTED]\"`,
+					},
+					{
+						name:      "authorization_colon_escaped_ws_plain_quoted_folded_bearer_rejected",
+						line:      `"Authorization":` + "\n" + `  \n  "Bearer` + "\n" + `  qk"` + "\n",
+						preserved: []string{"qk"},
+						wantExact: `"Authorization":` + "\n" + `  \n  "Bearer` + "\n" + `  qk"`,
+					},
+					{
+						name:      "authorization_colon_same_line_bracket_folded_bearer_token",
+						line:      "\"Authorization\":\n  [\"Bearer\n  qk\"]\n",
+						forbidden: []string{"qk"},
+						wantExact: "\"Authorization\":\n  [\"Bearer\n  [REDACTED]\"]",
+					},
+					{
+						name:      "authorization_colon_same_line_bracket_comma_folded_bearer_token",
+						line:      "\"Authorization\":\n  [\"other\", \"Bearer\n  qk\"]\n",
+						forbidden: []string{"qk"},
+						wantExact: "\"Authorization\":\n  [\"other\", \"Bearer\n  [REDACTED]\"]",
+					},
+					{
+						name:      "authorization_array_open_then_quoted_folded_bearer_token",
+						line:      "\"Authorization\": [\n  \"Bearer\n  qk\"]\n",
+						forbidden: []string{"qk"},
+						wantExact: "\"Authorization\": [\n  \"Bearer\n  [REDACTED]\"]",
+					},
+					{
+						name:      "authorization_array_open_then_comma_folded_bearer_token",
+						line:      "\"Authorization\": [\n  \"other\", \"Bearer\n  qk\"]\n",
+						forbidden: []string{"qk"},
+						wantExact: "\"Authorization\": [\n  \"other\", \"Bearer\n  [REDACTED]\"]",
+					},
+					{
+						name:      "authorization_array_comma_then_escaped_quoted_folded_bearer_token",
+						line:      `\"Authorization\":[\"a\",` + "\n" + `  \"Bearer` + "\n" + `  qk\"` + "\n",
+						forbidden: []string{"qk"},
+						wantExact: `\"Authorization\":[\"a\",` + "\n" + `  \"Bearer` + "\n" + `  [REDACTED]\"`,
+					},
+					{
+						name:      "authorization_array_unquoted_folded_bearer_rejected",
+						line:      "\"Authorization\": [\n  Bearer\n  qk]\n",
+						preserved: []string{"qk"},
+						wantExact: "\"Authorization\": [\n  Bearer\n  qk]",
+					},
+					{
+						name:      "authorization_eq_quoted_folded_bearer_token",
+						line:      "\"Authorization\"=\n  \"Bearer\n  qk\"\n",
+						forbidden: []string{"qk"},
+						wantExact: "\"Authorization\"=\n  \"Bearer\n  [REDACTED]\"",
+					},
+					{
+						name:      "authorization_eq_escaped_rejected",
+						line:      `"Authorization"=` + "\n" + `  \"Bearer` + "\n" + `  qk\"` + "\n",
+						preserved: []string{"qk"},
+						wantExact: `"Authorization"=` + "\n" + `  \"Bearer` + "\n" + `  qk\"`,
+					},
+					{
+						name:      "escaped_authorization_eq_escaped_folded_bearer_token",
+						line:      `\"Authorization\"=` + "\n" + `  \"Bearer` + "\n" + `  qk\"` + "\n",
+						forbidden: []string{"qk"},
+						wantExact: `\"Authorization\"=` + "\n" + `  \"Bearer` + "\n" + `  [REDACTED]\"`,
+					},
+					{
+						name:      "unquoted_auth_eq_quoted_folded_bearer_token",
+						line:      "auth=\n  \"Bearer\n  qk\"\n",
+						forbidden: []string{"qk"},
+						wantExact: "auth=\n  \"Bearer\n  [REDACTED]\"",
+					},
+					{
+						name:      "unquoted_auth_eq_unquoted_folded_bearer_rejected",
+						line:      "auth=\n  Bearer\n  qk\n",
+						preserved: []string{"qk"},
+						wantExact: "auth=\n  Bearer\n  qk",
+					},
+					{
+						name:      "authorization_array_over_4096_lookback_comma_folded_bearer_rejected",
+						line:      "\"Authorization\": [\n  \"" + strings.Repeat("x", 4100) + "\", \"Bearer\n  qk\"]\n",
+						preserved: []string{"qk"},
+						wantExact: "\"Authorization\": [\n  \"" + strings.Repeat("x", 4100) + "\", \"Bearer\n  qk\"]",
+					},
+					{
+						name:         "authorization_array_redacted_elem_then_folded_bearer_redacts_parity",
+						line:         "\"Authorization\": [\n  \"" + redactedElemSecret + "\", \"Bearer\n  qk\"]\n",
+						extraSecrets: []string{redactedElemSecret},
+						forbidden:    []string{redactedElemSecret, "qk"},
+						wantExact:    "\"Authorization\": [\n  \"[REDACTED]\", \"Bearer\n  [REDACTED]\"]",
+					},
+					{
+						name:      "unterminated_trailing_token_after_folded_bracket_bearer",
+						line:      "\"Authorization\": [\n  \"other\", \"Bearer\n  qk_eof\"",
+						forbidden: []string{"qk_eof"},
+						wantExact: "\"Authorization\": [\n  \"other\", \"Bearer\n  [REDACTED]\"",
+					},
+					{
+						name:      "folded_quoted_bearer_with_blank_line_before_token",
+						line:      "\"Authorization\": [\n  \"Bearer\n    \n  qk\"]\n",
+						forbidden: []string{"qk"},
+						wantExact: "\"Authorization\": [\n  \"Bearer\n    \n  [REDACTED]\"]",
+					},
+					{
+						name:      "multiple_bearers_same_continuation_line_last_folded",
+						line:      "\"Authorization\":\n  [\"Bearer qk1\", \"Bearer\n  qk2\"]\n",
+						forbidden: []string{"qk1", "qk2"},
+						wantExact: "\"Authorization\":\n  [\"Bearer [REDACTED]\", \"Bearer\n  [REDACTED]\"]",
+					},
+					{
+						name:      "authorization_colon_comma_without_bracket_preserves_token",
+						line:      "\"Authorization\":\n  \"other\", \"Bearer\n  qk\"\n",
+						preserved: []string{"qk"},
+						wantExact: "\"Authorization\":\n  \"other\", \"Bearer\n  qk\"",
+					},
+					{
+						name:      "folded_non_array_prefix_before_quoted_bearer_preserves_token",
+						line:      "\"Authorization\":\n  prefix_junk \"Bearer\n  qk\"\n",
+						preserved: []string{"qk"},
+						wantExact: "\"Authorization\":\n  prefix_junk \"Bearer\n  qk\"",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, tc.extraSecrets, tc.forbidden, tc.preserved, tc.wantExact)
+					})
+				}
+
+				t.Run("overflow_materialization_with_folded_bracket_bearer_unterminated", func(t *testing.T) {
+					secretLine1 := "ML_FOLD_OV_" + strings.Repeat("H", 200)
+					secretLine2 := "ML_FOLD_TAIL_" + strings.Repeat("T", 40)
+					mlSecret := secretLine1 + "\n" + secretLine2
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecret)
+					padLine := "pad_" + strings.Repeat("p", 500) + "\n"
+					ovHeader := secretLine2 + " {\"Authorization\": [\n"
+					targetBefore := collectorMaxDiagBytes - len(secretLine1) - 1 - len(ovHeader)/2
+					for buf.retained.Len()+len(padLine) <= targetBefore {
+						if _, err := buf.Write([]byte(padLine)); err != nil {
+							t.Fatalf("pad write failed: %v", err)
+						}
+					}
+					tailSeq := secretLine1 + "\n" + ovHeader +
+						`  "other", "Bearer` + "\n" +
+						`  qk_ov_folded_eof`
+					writeDiagBoundaryChunks(t, &buf, tailSeq, 19)
+					got := buf.String()
+					if strings.Contains(got, "[diagnostics truncated]") {
+						t.Fatalf("overflow test unexpectedly hit hard truncation instead of overflow recovery")
+					}
+					if strings.Contains(got, secretLine1) || strings.Contains(got, secretLine2) {
+						t.Fatalf("overflow path leaked multiline secret:\n%s", got[max(0, len(got)-300):])
+					}
+					if strings.Contains(got, "qk_ov_folded_eof") {
+						t.Fatalf("overflow path leaked folded Bearer token on unterminated trailing line:\n%s", got[max(0, len(got)-300):])
+					}
+					if !strings.Contains(got, "  [REDACTED]") {
+						t.Fatalf("expected redacted folded Bearer token in overflow tail:\n%s", got[max(0, len(got)-300):])
+					}
+				})
+			})
+
+			t.Run("embedded_cr_folded_header_and_array_parity", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					preserved []string
+					wantExact string
+				}{
+					{
+						name:      "folded_unquoted_cr_before_bearer_redacts",
+						line:      "Authorization:\n  \rBearer qk\n",
+						forbidden: []string{"qk"},
+						wantExact: "Authorization:\n  \rBearer [REDACTED]",
+					},
+					{
+						name:      "folded_plain_quoted_cr_before_quote_redacts",
+						line:      "\"Authorization\":\n  \r\"Bearer qk\"\n",
+						forbidden: []string{"qk"},
+						wantExact: "\"Authorization\":\n  \r\"Bearer [REDACTED]\"",
+					},
+					{
+						name:      "folded_escaped_quoted_cr_before_quote_redacts",
+						line:      `\"Authorization\":` + "\n  \r" + `\"Bearer qk\"` + "\n",
+						forbidden: []string{"qk"},
+						wantExact: `\"Authorization\":` + "\n  \r" + `\"Bearer [REDACTED]\"`,
+					},
+					{
+						name:      "folded_cr_before_bracket_array_redacts",
+						line:      "\"Authorization\":\n  \r[\"a\",\n  \r\"Bearer qk\"]\n",
+						forbidden: []string{"qk"},
+						wantExact: "\"Authorization\":\n  \r[\"a\",\n  \r\"Bearer [REDACTED]\"]",
+					},
+					{
+						name:      "folded_array_element_cr_before_elem_redacts",
+						line:      "\"Authorization\": [\n  \r\"a\",\n  \"Bearer qk\"]\n",
+						forbidden: []string{"qk"},
+						wantExact: "\"Authorization\": [\n  \r\"a\",\n  \"Bearer [REDACTED]\"]",
+					},
+					{
+						name:      "folded_array_cr_before_folded_bearer_then_token_redacts",
+						line:      "\"Authorization\": [\n  \r\"Bearer\n  qk\"]\n",
+						forbidden: []string{"qk"},
+						wantExact: "\"Authorization\": [\n  \r\"Bearer\n  [REDACTED]\"]",
+					},
+					{
+						name:      "folded_cr_inside_quotes_before_bearer_preserved",
+						line:      "\"Authorization\": [\n  \"\rBearer qk\"]\n",
+						preserved: []string{`Bearer qk`},
+						wantExact: "\"Authorization\": [\n  \"\rBearer qk\"]",
+					},
+					{
+						name:      "folded_cr_inside_quotes_before_folded_bearer_preserved",
+						line:      "\"Authorization\": [\n  \"\rBearer\n  qk\"]\n",
+						preserved: []string{"qk"},
+						wantExact: "\"Authorization\": [\n  \"\rBearer\n  qk\"]",
+					},
+					{
+						name:      "header_only_cr_inside_quotes_before_bearer_preserved",
+						line:      "\"Authorization\":\n  \"\rBearer qk\"\n",
+						preserved: []string{`Bearer qk`},
+						wantExact: "\"Authorization\":\n  \"\rBearer qk\"",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, tc.preserved, tc.wantExact)
+					})
+				}
+			})
+
+			t.Run("escaped_quote_depth_power_of_two_minus_one_parity", func(t *testing.T) {
+				bs3 := strings.Repeat(`\`, 3)
+				bs5 := strings.Repeat(`\`, 5)
+				bs7 := strings.Repeat(`\`, 7)
+				bs11 := strings.Repeat(`\`, 11)
+				bs17 := strings.Repeat(`\`, 17)
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					preserved []string
+					wantExact string
+				}{
+					{
+						name:      "val_bs5_close_bs17_rejected_parity",
+						line:      `{\"Authorization\":[` + bs5 + `"a` + bs17 + `",` + "\n" + `  ` + bs5 + `"Bearer qk` + bs5 + `"` + "\n",
+						preserved: []string{"Bearer qk"},
+						wantExact: `{\"Authorization\":[` + bs5 + `"a` + bs17 + `",` + "\n" + `  ` + bs5 + `"Bearer qk` + bs5 + `"`,
+					},
+					{
+						name:      "val_bs5_after_escaped_ws_comma_rejected_parity",
+						line:      `{\"Authorization\":[` + "\n" + `  \"a\",` + "\n" + `  ` + bs5 + `"Bearer qk` + bs5 + `"` + "\n",
+						preserved: []string{"Bearer qk"},
+						wantExact: `{\"Authorization\":[` + "\n" + `  \"a\",` + "\n" + `  ` + bs5 + `"Bearer qk` + bs5 + `"`,
+					},
+					{
+						name:      "val_bs5_same_line_comma_rejected_parity",
+						line:      `{\"Authorization\":[\"a\", ` + bs5 + `"Bearer qk` + bs5 + `"` + "\n",
+						preserved: []string{"Bearer qk"},
+						wantExact: `{\"Authorization\":[\"a\", ` + bs5 + `"Bearer qk` + bs5 + `"`,
+					},
+					{
+						name:      "val_bs1_close_bs5_valid_inner_literal_backslash_redacts_parity",
+						line:      `{\"Authorization\":[\"a\\\\\",` + "\n" + `  \"Bearer qk\"` + "\n",
+						forbidden: []string{"qk"},
+						wantExact: `{\"Authorization\":[\"a\\\\\",` + "\n" + `  \"Bearer [REDACTED]\"`,
+					},
+					{
+						name:      "val_bs3_close_bs11_valid_double_escaped_literal_backslash_redacts_parity",
+						line:      `\"Authorization\":[` + bs3 + `"a` + bs11 + `",` + "\n" + `  ` + bs3 + `"Bearer qk` + bs3 + `"` + "\n",
+						forbidden: []string{"qk"},
+						wantExact: `\"Authorization\":[` + bs3 + `"a` + bs11 + `",` + "\n" + `  ` + bs3 + `"Bearer [REDACTED]` + bs3 + `"`,
+					},
+					{
+						name:      "val_bs7_valid_triple_escaped_redacts_parity",
+						line:      `\"Authorization\":[` + bs7 + `"a` + bs7 + `",` + "\n" + `  ` + bs7 + `"Bearer qk` + bs7 + `"` + "\n",
+						forbidden: []string{"qk"},
+						wantExact: `\"Authorization\":[` + bs7 + `"a` + bs7 + `",` + "\n" + `  ` + bs7 + `"Bearer [REDACTED]` + bs7 + `"`,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, tc.preserved, tc.wantExact)
+					})
+				}
+			})
+		})
+
+		t.Run("19_s11_review_regressions", func(t *testing.T) {
+			t.Run("escaped_ws_separator_lines_between_folded_bearer_and_token_parity", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					forbidden []string
+					preserved []string
+					wantExact string
+				}{
+					{
+						name:      "colon_folded_bearer_then_escaped_tab_line_then_qk_unterminated",
+						line:      `\"Authorization\":` + "\n" + `  \"Bearer` + "\n" + `  \t` + "\n" + `  qk\"`,
+						forbidden: []string{"qk"},
+						wantExact: `\"Authorization\":` + "\n" + `  \"Bearer` + "\n" + `  \t` + "\n" + `  [REDACTED]\"`,
+					},
+					{
+						name:      "colon_folded_bearer_then_escaped_nl_line_then_qk_unterminated",
+						line:      `\"Authorization\":` + "\n" + `  \"Bearer` + "\n" + `  \n` + "\n" + `  qk\"`,
+						forbidden: []string{"qk"},
+						wantExact: `\"Authorization\":` + "\n" + `  \"Bearer` + "\n" + `  \n` + "\n" + `  [REDACTED]\"`,
+					},
+					{
+						name:      "array_folded_bearer_then_escaped_tab_line_then_qk_unterminated",
+						line:      `"Authorization": [` + "\n" + `  "Bearer` + "\n" + `  \t` + "\n" + `  qk"`,
+						forbidden: []string{"qk"},
+						wantExact: `"Authorization": [` + "\n" + `  "Bearer` + "\n" + `  \t` + "\n" + `  [REDACTED]"`,
+					},
+					{
+						name:      "unquoted_colon_folded_bearer_then_escaped_tab_line_then_qk_unterminated",
+						line:      "Authorization:\n  Bearer\n" + `  \t` + "\n  qk",
+						forbidden: []string{"qk"},
+						wantExact: "Authorization:\n  Bearer\n" + `  \t` + "\n  [REDACTED]",
+					},
+					{
+						name:      "colon_folded_bearer_then_escaped_tab_line_then_qk_terminated",
+						line:      `\"Authorization\":` + "\n" + `  \"Bearer` + "\n" + `  \t` + "\n" + `  qk\"` + "\n",
+						forbidden: []string{"qk"},
+						wantExact: `\"Authorization\":` + "\n" + `  \"Bearer` + "\n" + `  \t` + "\n" + `  [REDACTED]\"`,
+					},
+					{
+						name:      "array_folded_bearer_then_multiple_escaped_ws_lines_then_qk",
+						line:      `"Authorization": [` + "\n" + `  "Bearer` + "\n" + `  \t` + "\n" + `  \r` + "\n" + `  \u000a` + "\n" + `  \\n` + "\n" + `  qk"]` + "\n",
+						forbidden: []string{"qk"},
+						wantExact: `"Authorization": [` + "\n" + `  "Bearer` + "\n" + `  \t` + "\n" + `  \r` + "\n" + `  \u000a` + "\n" + `  \\n` + "\n" + `  [REDACTED]"]`,
+					},
+					{
+						name:      "inline_explicit_bearer_then_escaped_ws_line_then_qk",
+						line:      `"Authorization": "Bearer` + "\n" + `  \t` + "\n" + `  qk"` + "\n",
+						forbidden: []string{"qk"},
+						wantExact: `"Authorization": "Bearer` + "\n" + `  \t` + "\n" + `  [REDACTED]"`,
+					},
+					{
+						name:      "unquoted_colon_folded_bearer_then_escaped_fv_u000d_lines_then_qk",
+						line:      "Authorization:\n  Bearer\n" + `  \f \v \u000d` + "\n  qk\n",
+						forbidden: []string{"qk"},
+						wantExact: "Authorization:\n  Bearer\n" + `  \f \v \u000d` + "\n  [REDACTED]",
+					},
+					{
+						name:      "non_explicit_folded_bearer_then_escaped_tab_line_preserves_short_token",
+						line:      "foo Bearer\n" + `  \t` + "\n  qk\n",
+						preserved: []string{"qk"},
+						wantExact: "foo Bearer\n" + `  \t` + "\n  qk",
+					},
+					{
+						name:      "non_explicit_folded_bearer_then_escaped_tab_line_redacts_long_token",
+						line:      "foo Bearer\n" + `  \t` + "\n  tok123456\n",
+						forbidden: []string{"tok123456"},
+						wantExact: "foo Bearer\n" + `  \t` + "\n  [REDACTED]",
+					},
+					{
+						name:      "folded_bearer_then_unterminated_escaped_ws_line_only",
+						line:      `\"Authorization\":` + "\n" + `  \"Bearer` + "\n" + `  \t`,
+						preserved: []string{"Bearer", `\t`},
+						wantExact: `\"Authorization\":` + "\n" + `  \"Bearer` + "\n" + `  \t`,
+					},
+					{
+						name:      "negative_non_whitespace_escape_drops_pending_bearer",
+						line:      `\"Authorization\":` + "\n" + `  \"Bearer` + "\n" + `  \x` + "\n" + `  qk\"` + "\n",
+						preserved: []string{"qk"},
+						wantExact: `\"Authorization\":` + "\n" + `  \"Bearer` + "\n" + `  \x` + "\n" + `  qk\"`,
+					},
+					{
+						name:      "negative_plain_text_line_drops_pending_bearer",
+						line:      `"Authorization": [` + "\n" + `  "Bearer` + "\n  @other\n" + `  qk"` + "\n",
+						preserved: []string{"@other", "qk"},
+						wantExact: `"Authorization": [` + "\n" + `  "Bearer` + "\n  @other\n" + `  qk"`,
+					},
+					{
+						name:      "negative_closing_quote_line_drops_pending_bearer",
+						line:      `\"Authorization\":` + "\n" + `  \"Bearer` + "\n" + `  \"` + "\n" + `  qk\"` + "\n",
+						preserved: []string{"qk"},
+						wantExact: `\"Authorization\":` + "\n" + `  \"Bearer` + "\n" + `  \"` + "\n" + `  qk\"`,
+					},
+					{
+						name:      "negative_trailing_lone_backslash_line_drops_pending_bearer",
+						line:      `\"Authorization\":` + "\n" + `  \"Bearer` + "\n" + `  \` + "\n" + `  qk\"` + "\n",
+						preserved: []string{"qk"},
+						wantExact: `\"Authorization\":` + "\n" + `  \"Bearer` + "\n" + `  \` + "\n" + `  qk\"`,
+					},
+					{
+						name:      "negative_non_sep_unicode_escape_u0008_drops_pending_bearer",
+						line:      "Authorization:\n  Bearer\n" + `  \u0008` + "\n  qk\n",
+						preserved: []string{"qk"},
+						wantExact: "Authorization:\n  Bearer\n" + `  \u0008` + "\n  qk",
+					},
+					{
+						name:      "negative_bearer_fold_long_token_does_not_bridge_across_escaped_nl_line",
+						line:      "Authorization: Bearer tok_12345678\n" + `  \n` + "\n  suffix99\n",
+						forbidden: []string{"tok_12345678"},
+						preserved: []string{"suffix99"},
+						wantExact: "Authorization: Bearer [REDACTED]\n" + `  \n` + "\n  suffix99",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, tc.forbidden, tc.preserved, tc.wantExact)
+					})
+				}
+
+				for _, term := range []struct {
+					name   string
+					suffix string
+				}{
+					{name: "unterminated", suffix: ""},
+					{name: "terminated", suffix: "\n"},
+				} {
+					t.Run("overflow_materialization_escaped_ws_after_folded_bearer_"+term.name, func(t *testing.T) {
+						secretLine1 := "ML_ESCWS_OV_" + strings.Repeat("H", 200)
+						secretLine2 := "ML_ESCWS_TAIL_" + strings.Repeat("T", 40)
+						mlSecret := secretLine1 + "\n" + secretLine2
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecret)
+						padLine := "pad_" + strings.Repeat("p", 500) + "\n"
+						ovHeader := secretLine2 + ` \"Authorization\":` + "\n"
+						targetBefore := collectorMaxDiagBytes - len(secretLine1) - 1 - len(ovHeader)/2
+						for buf.retained.Len()+len(padLine) <= targetBefore {
+							if _, err := buf.Write([]byte(padLine)); err != nil {
+								t.Fatalf("pad write failed: %v", err)
+							}
+						}
+						tok := "qk_ov_esc_" + term.name
+						tailSeq := secretLine1 + "\n" + ovHeader +
+							`  \"Bearer` + "\n" +
+							`  \t` + "\n" +
+							`  ` + tok + `\"` + term.suffix
+						writeDiagBoundaryChunks(t, &buf, tailSeq, 19)
+						got := buf.String()
+						if strings.Contains(got, "[diagnostics truncated]") {
+							t.Fatalf("overflow test unexpectedly hit hard truncation instead of overflow recovery")
+						}
+						if strings.Contains(got, secretLine1) || strings.Contains(got, secretLine2) {
+							t.Fatalf("overflow path leaked multiline secret:\n%s", got[max(0, len(got)-300):])
+						}
+						if strings.Contains(got, tok) {
+							t.Fatalf("overflow path leaked Bearer token after escaped-ws line:\n%s", got[max(0, len(got)-300):])
+						}
+						if !strings.Contains(got, `  [REDACTED]\"`) {
+							t.Fatalf("expected redacted Bearer token in overflow tail:\n%s", got[max(0, len(got)-300):])
+						}
+					})
+				}
+
+				t.Run("overlong_escaped_ws_continuation_line_preserves_explicit_bearer", func(t *testing.T) {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+					payload := `\"Authorization\":` + "\n" + `  \"Bearer` + "\n" +
+						strings.Repeat(` \t`, 90000) + "\n" +
+						`  qk_after_overlong\"` + "\n"
+					writeDiagBoundaryChunks(t, &buf, payload, 4096)
+					got := buf.String()
+					if !strings.Contains(got, "[overlong diagnostic line omitted]") {
+						t.Fatalf("expected overlong marker in output:\n%s", got)
+					}
+					if strings.Contains(got, "qk_after_overlong") {
+						t.Fatalf("leaked Bearer token after overlong escaped-ws continuation line:\n%s", got)
+					}
+					if !strings.Contains(got, `  [REDACTED]\"`) {
+						t.Fatalf("expected redacted Bearer token after overlong escaped-ws line:\n%s", got)
+					}
+				})
+			})
+		})
+
+		t.Run("20_s12_review_regressions", func(t *testing.T) {
+			t.Run("overlong_escaped_ws_continuation_lines", func(t *testing.T) {
+				t.Run("explicit_bearer_overlong_escaped_ws_variants", func(t *testing.T) {
+					for _, tc := range []struct {
+						name      string
+						header    string
+						body      string
+						tail      string
+						step      int
+						wantSub   []string
+						forbidden []string
+						preserved []string
+					}{
+						{
+							name:      "short_qk_after_90k_escaped_tab_terminated",
+							header:    `\"Authorization\":` + "\n" + `  \"Bearer` + "\n",
+							body:      strings.Repeat(` \t`, 90000) + "\n",
+							tail:      `  qk_t\"` + "\n",
+							step:      4096,
+							wantSub:   []string{"[overlong diagnostic line omitted]", `  [REDACTED]\"`},
+							forbidden: []string{"qk_t"},
+						},
+						{
+							name:      "short_qk_after_90k_escaped_tab_unterminated",
+							header:    `\"Authorization\":` + "\n" + `  \"Bearer` + "\n",
+							body:      strings.Repeat(` \t`, 90000) + "\n",
+							tail:      `  qk_u\"`,
+							step:      4096,
+							wantSub:   []string{"[overlong diagnostic line omitted]", `  [REDACTED]\"`},
+							forbidden: []string{"qk_u"},
+						},
+						{
+							name:      "short_qk_after_90k_uppercase_escaped_T",
+							header:    `\"Authorization\":` + "\n" + `  \"Bearer` + "\n",
+							body:      strings.Repeat(` \T`, 90000) + "\n",
+							tail:      `  qk_T\"` + "\n",
+							step:      4096,
+							wantSub:   []string{"[overlong diagnostic line omitted]", `  [REDACTED]\"`},
+							forbidden: []string{"qk_T"},
+						},
+						{
+							name:      "short_qk_after_90k_escaped_nl",
+							header:    `\"Authorization\":` + "\n" + `  \"Bearer` + "\n",
+							body:      strings.Repeat(` \n`, 90000) + "\n",
+							tail:      `  qk_n\"` + "\n",
+							step:      4096,
+							wantSub:   []string{"[overlong diagnostic line omitted]", `  [REDACTED]\"`},
+							forbidden: []string{"qk_n"},
+						},
+						{
+							name:      "chunk_split_across_escaped_tab_and_u000a",
+							header:    "Authorization:\n  Bearer\n",
+							body:      strings.Repeat(` \t`, 50000) + strings.Repeat(` \u000a`, 25000) + "\n",
+							tail:      "  qk_s\n",
+							step:      257,
+							wantSub:   []string{"[overlong diagnostic line omitted]", "  [REDACTED]"},
+							forbidden: []string{"qk_s"},
+						},
+						{
+							name:      "non_explicit_after_90k_escaped_tab_preserves_short",
+							header:    "foo Bearer\n",
+							body:      strings.Repeat(` \t`, 90000) + "\n",
+							tail:      "  qk\n",
+							step:      4096,
+							wantSub:   []string{"[overlong diagnostic line omitted]", "  qk"},
+							preserved: []string{"qk"},
+						},
+						{
+							name:      "non_explicit_after_90k_escaped_tab_redacts_long",
+							header:    "foo Bearer\n",
+							body:      strings.Repeat(` \t`, 90000) + "\n",
+							tail:      "  tok123456\n",
+							step:      4096,
+							wantSub:   []string{"[overlong diagnostic line omitted]", "  [REDACTED]"},
+							forbidden: []string{"tok123456"},
+						},
+						{
+							name:      "negative_non_escaped_ws_prefix_before_90k_escaped_tab_drops_bearer",
+							header:    `\"Authorization\":` + "\n" + `  \"Bearer` + "\n",
+							body:      "benign_non_token_prefix " + strings.Repeat(` \t`, 90000) + "\n",
+							tail:      `  qk_p\"` + "\n",
+							step:      4096,
+							wantSub:   []string{"[overlong diagnostic line omitted]", `  qk_p\"`},
+							preserved: []string{"qk_p"},
+						},
+						{
+							name:      "negative_non_escaped_ws_prefix_long_token_after_dropped_bearer",
+							header:    `\"Authorization\":` + "\n" + `  \"Bearer` + "\n",
+							body:      "benign_non_token_prefix " + strings.Repeat(` \t`, 90000) + "\n",
+							tail:      `  tok_dropped_999\"` + "\n",
+							step:      4096,
+							wantSub:   []string{"[overlong diagnostic line omitted]", `  tok_dropped_999\"`},
+							preserved: []string{"tok_dropped_999"},
+						},
+					} {
+						t.Run(tc.name, func(t *testing.T) {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							writeDiagBoundaryChunks(t, &buf, tc.header+tc.body+tc.tail, tc.step)
+							got := buf.String()
+							for _, sub := range tc.wantSub {
+								if !strings.Contains(got, sub) {
+									t.Fatalf("%s missing %q:\n%s", tc.name, sub, got)
+								}
+							}
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s leaked %q:\n%s", tc.name, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s over-redacted %q:\n%s", tc.name, keep, got)
+								}
+							}
+						})
+					}
+				})
+
+				t.Run("auth_header_only_and_auth_array_overlong_escaped_ws", func(t *testing.T) {
+					for _, tc := range []struct {
+						name      string
+						payload   string
+						forbidden []string
+						preserved []string
+					}{
+						{
+							name:      "header_only_escaped_tab_allows_escaped_quoted_bearer",
+							payload:   `\"Authorization\":` + "\n" + strings.Repeat(` \t`, 90000) + "\n" + `  \"Bearer qk_e\"` + "\n",
+							forbidden: []string{"qk_e"},
+						},
+						{
+							name:      "header_only_escaped_tab_rejects_plain_quoted_bearer",
+							payload:   `\"Authorization\":` + "\n" + strings.Repeat(` \t`, 90000) + "\n" + `  "Bearer qk_p"` + "\n",
+							preserved: []string{"qk_p"},
+						},
+						{
+							name:      "header_only_uppercase_T_drops_header_only_state",
+							payload:   `\"Authorization\":` + "\n" + strings.Repeat(` \T`, 90000) + "\n" + `  \"Bearer qk_uT\"` + "\n",
+							preserved: []string{"qk_uT"},
+						},
+						{
+							name:      "auth_array_comma_escaped_tab_allows_first_element_quoted_bearer",
+							payload:   `\"Authorization\": [\"a\",` + "\n" + strings.Repeat(` \t`, 90000) + "\n" + `  \"Bearer qk_1\"]` + "\n",
+							forbidden: []string{"qk_1"},
+						},
+						{
+							name:      "auth_array_comma_escaped_tab_rejects_second_element_over_lookback",
+							payload:   `\"Authorization\": [\"a\",` + "\n" + strings.Repeat(` \t`, 90000) + "\n" + `  \"b\", \"Bearer qk_2\"]` + "\n",
+							preserved: []string{"qk_2"},
+						},
+					} {
+						t.Run(tc.name, func(t *testing.T) {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							writeDiagBoundaryChunks(t, &buf, tc.payload, 4096)
+							got := buf.String()
+							if !strings.Contains(got, "[overlong diagnostic line omitted]") {
+								t.Fatalf("%s missing overlong marker:\n%s", tc.name, got)
+							}
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s leaked %q:\n%s", tc.name, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s over-redacted %q:\n%s", tc.name, keep, got)
+								}
+							}
+						})
+					}
+				})
+			})
+
+			t.Run("folded_short_bearer_head_and_multiline_splits", func(t *testing.T) {
+				t.Run("multi_segment_redaction_and_non_leak_parity", func(t *testing.T) {
+					for _, tc := range []struct {
+						name      string
+						input     string
+						forbidden []string
+						preserved []string
+					}{
+						{
+							name:      "explicit_escaped_tab_bearer_token_bearer_plus_qk_terminated",
+							input:     `\"Authorization\":` + "\n" + `  \"Bearer` + "\n" + `  \t` + "\n" + `  Bearer` + "\n" + `  qk_2b\"` + "\n",
+							forbidden: []string{"qk_2b"},
+						},
+						{
+							name:      "explicit_escaped_tab_bearer_token_bearer_plus_qk_unterminated",
+							input:     `\"Authorization\":` + "\n" + `  \"Bearer` + "\n" + `  \t` + "\n" + `  Bearer` + "\n" + `  qk_2b\"`,
+							forbidden: []string{"qk_2b"},
+						},
+						{
+							name:      "folded_bearer_4_plus_4_terminated",
+							input:     `"Authorization": "Bearer` + "\n  abcd\n  efgh\"\n",
+							forbidden: []string{"abcd", "efgh"},
+						},
+						{
+							name:      "folded_bearer_4_plus_4_unterminated",
+							input:     `"Authorization": "Bearer` + "\n  abcd\n  efgh\"",
+							forbidden: []string{"abcd", "efgh"},
+						},
+						{
+							name:      "same_line_explicit_4_plus_4_terminated",
+							input:     `"Authorization": "Bearer abcd` + "\n  efgh\"\n",
+							forbidden: []string{"abcd", "efgh"},
+						},
+						{
+							name:      "same_line_explicit_4_plus_4_unterminated",
+							input:     `"Authorization": "Bearer abcd` + "\n  efgh\"",
+							forbidden: []string{"abcd", "efgh"},
+						},
+						{
+							name:      "same_line_explicit_bearer_word_plus_qk",
+							input:     "Authorization: Bearer Bearer\n  qk\n",
+							forbidden: []string{"qk"},
+						},
+						{
+							name:      "folded_auth_header_then_same_line_bearer_4_plus_4",
+							input:     "Authorization:\n  Bearer abcd\n  efgh\n",
+							forbidden: []string{"abcd", "efgh"},
+						},
+						{
+							name:      "auth_array_same_line_bearer_4_plus_4",
+							input:     "\"Authorization\": [\n  \"Bearer abcd\n  efgh\"]\n",
+							forbidden: []string{"abcd", "efgh"},
+						},
+						{
+							name:      "explicit_3_line_split_2_2_4_terminated",
+							input:     "Authorization: Bearer\n  ab\n  cd\n  efgh\nafter prose\n",
+							forbidden: []string{"\n  ab", "\n  cd", "\n  efgh"},
+							preserved: []string{"after prose"},
+						},
+						{
+							name:      "explicit_3_line_split_2_2_4_unterminated",
+							input:     "Authorization: Bearer\n  ab\n  cd\n  efgh",
+							forbidden: []string{"\n  ab", "\n  cd", "\n  efgh"},
+						},
+						{
+							name:      "same_line_explicit_3_line_split_2_2_4",
+							input:     "Authorization: Bearer ab\n  cd\n  efgh\nafter prose\n",
+							forbidden: []string{"Bearer ab", "\n  cd", "\n  efgh"},
+							preserved: []string{"after prose"},
+						},
+						{
+							name:      "non_explicit_2_line_split_4_4",
+							input:     "foo Bearer\n  abcd\n  efgh\nafter prose\n",
+							forbidden: []string{"abcd", "efgh"},
+							preserved: []string{"after prose"},
+						},
+						{
+							name:      "non_explicit_3_line_split_2_2_4_terminated",
+							input:     "foo Bearer\n  ab\n  cd\n  efgh\nafter prose\n",
+							forbidden: []string{"\n  ab", "\n  cd", "\n  efgh"},
+							preserved: []string{"after prose"},
+						},
+						{
+							name:      "non_explicit_3_line_split_2_2_4_unterminated",
+							input:     "foo Bearer\n  ab\n  cd\n  efgh",
+							forbidden: []string{"\n  ab", "\n  cd", "\n  efgh"},
+						},
+						{
+							name:      "non_explicit_same_line_4_plus_4",
+							input:     "foo Bearer abcd\n  efgh\nafter prose\n",
+							forbidden: []string{"abcd", "efgh"},
+							preserved: []string{"after prose"},
+						},
+					} {
+						t.Run(tc.name, func(t *testing.T) {
+							direct := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(tc.input, nil, nil))
+							for _, bad := range tc.forbidden {
+								if strings.Contains(direct, bad) {
+									t.Fatalf("%s whole output unexpectedly kept %q:\n%s", tc.name, bad, direct)
+								}
+							}
+							for _, step := range paritySteps {
+								var buf boundedDiagBuffer
+								buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+								writeDiagBoundaryChunks(t, &buf, tc.input, step)
+								got := buf.String()
+								for _, bad := range tc.forbidden {
+									if strings.Contains(got, bad) {
+										t.Fatalf("%s step=%d leaked %q:\n%s", tc.name, step, bad, got)
+									}
+								}
+								for _, keep := range tc.preserved {
+									if !strings.Contains(got, keep) {
+										t.Fatalf("%s step=%d over-redacted %q:\n%s", tc.name, step, keep, got)
+									}
+								}
+							}
+						})
+					}
+				})
+
+				t.Run("negative_exact_parity_lt8_and_prose_boundaries", func(t *testing.T) {
+					for _, tc := range []struct {
+						name      string
+						input     string
+						wantExact string
+					}{
+						{
+							name:      "explicit_4_plus_2_preserves_tail_terminated",
+							input:     "Authorization: Bearer abcd\n  xy\n",
+							wantExact: "Authorization: Bearer [REDACTED]\n  xy",
+						},
+						{
+							name:      "explicit_4_plus_2_preserves_tail_unterminated",
+							input:     "Authorization: Bearer abcd\n  xy",
+							wantExact: "Authorization: Bearer [REDACTED]\n  xy",
+						},
+						{
+							name:      "explicit_2_plus_2_plus_1_preserves_cd_and_x",
+							input:     "Authorization: Bearer ab\n  cd\n  x\n",
+							wantExact: "Authorization: Bearer [REDACTED]\n  cd\n  x",
+						},
+						{
+							name:      "non_explicit_2_plus_2_plus_1_preserves_all",
+							input:     "foo Bearer ab\n  cd\n  x\n",
+							wantExact: "foo Bearer ab\n  cd\n  x",
+						},
+						{
+							name:      "closing_quote_before_eol_does_not_fold",
+							input:     "\"Authorization\": \"Bearer abcd\"\n  efgh\n",
+							wantExact: "\"Authorization\": \"Bearer [REDACTED]\"\n  efgh",
+						},
+						{
+							name:      "explicit_4_followed_by_prose_with_space_preserved",
+							input:     "Authorization: Bearer abcd\n  connection refused\n",
+							wantExact: "Authorization: Bearer [REDACTED]\n  connection refused",
+						},
+						{
+							name:      "explicit_4_with_trailing_space_before_nl_does_not_fold",
+							input:     "Authorization: Bearer abcd \n  efgh\n",
+							wantExact: "Authorization: Bearer [REDACTED] \n  efgh",
+						},
+						{
+							name:      "explicit_bearer_word_plus_1b_preserved",
+							input:     "Authorization: Bearer Bearer\n  x\n",
+							wantExact: "Authorization: Bearer [REDACTED]\n  x",
+						},
+					} {
+						t.Run(tc.name, func(t *testing.T) {
+							assertParity(t, tc.name, tc.input, nil, nil, nil, tc.wantExact)
+						})
+					}
+				})
+
+				t.Run("overflow_materialization_3line_short_splits", func(t *testing.T) {
+					for _, variant := range []struct {
+						name       string
+						bearerLine string
+						seqLines   string
+						forbidden  []string
+					}{
+						{
+							name:       "explicit_3line_split",
+							bearerLine: "Authorization: Bearer\n",
+							seqLines:   "  ab\n  cd\n",
+							forbidden:  []string{"\n  ab", "\n  cd", "  efgh"},
+						},
+						{
+							name:       "non_explicit_3line_split",
+							bearerLine: "foo Bearer\n",
+							seqLines:   "  ab\n  cd\n",
+							forbidden:  []string{"\n  ab", "\n  cd", "  efgh"},
+						},
+					} {
+						for _, term := range []struct {
+							name   string
+							suffix string
+						}{
+							{name: "terminated", suffix: "\n"},
+							{name: "unterminated", suffix: ""},
+						} {
+							t.Run(variant.name+"_"+term.name, func(t *testing.T) {
+								secretLine1 := "ML_SFOLD_" + strings.Repeat("H", 200)
+								secretLine2 := "ML_SFOLD_T_" + strings.Repeat("T", 40)
+								mlSecret := secretLine1 + "\n" + secretLine2
+								var buf boundedDiagBuffer
+								buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecret)
+								padLine := "pad_" + strings.Repeat("p", 500) + "\n"
+								ovLine := secretLine2 + " " + variant.bearerLine
+								targetBefore := collectorMaxDiagBytes - len(secretLine1) - 1 - len(ovLine)/2
+								for buf.retained.Len()+len(padLine) <= targetBefore {
+									if _, err := buf.Write([]byte(padLine)); err != nil {
+										t.Fatalf("pad write failed: %v", err)
+									}
+								}
+								tailSeq := secretLine1 + "\n" + ovLine + variant.seqLines + "  efgh" + term.suffix
+								writeDiagBoundaryChunks(t, &buf, tailSeq, 17)
+								got := buf.String()
+								if strings.Contains(got, "[diagnostics truncated]") {
+									t.Fatalf("overflow test hit unexpected truncation:\n%s", got[max(0, len(got)-300):])
+								}
+								if strings.Contains(got, secretLine1) || strings.Contains(got, secretLine2) {
+									t.Fatalf("overflow test leaked multiline secret:\n%s", got[max(0, len(got)-300):])
+								}
+								for _, bad := range variant.forbidden {
+									if strings.Contains(got, bad) {
+										t.Fatalf("overflow test leaked %q:\n%s", bad, got[max(0, len(got)-300):])
+									}
+								}
+								if !strings.Contains(got, "  [REDACTED]") {
+									t.Fatalf("expected redacted tail in overflow test:\n%s", got[max(0, len(got)-300):])
+								}
+							})
+						}
+					}
+				})
+			})
+
+			t.Run("uppercase_escaped_bearer_separators_parity", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					wantExact string
+				}{
+					{
+						name:      "explicit_upper_T_terminated",
+						line:      `Authorization: Bearer\Tqk_uT` + "\n",
+						wantExact: `Authorization: Bearer\T[REDACTED]`,
+					},
+					{
+						name:      "explicit_upper_N_unterminated",
+						line:      `Authorization: Bearer\N  qk_uN`,
+						wantExact: `Authorization: Bearer\N  [REDACTED]`,
+					},
+					{
+						name:      "explicit_upper_R_F_V_U000A_U000D_terminated",
+						line:      `Authorization: Bearer\R\F\V\U000A\U000D  qk_mix` + "\n",
+						wantExact: `Authorization: Bearer\R\F\V\U000A\U000D  [REDACTED]`,
+					},
+					{
+						name:      "folded_upper_F_V_U000C_U0009_lines",
+						line:      "Authorization:\n  Bearer\n" + `  \F \V \U0009 \U000C \u000A \u000B \u000D` + "\n  qk_fold\n",
+						wantExact: "Authorization:\n  Bearer\n" + `  \F \V \U0009 \U000C \u000A \u000B \u000D` + "\n  [REDACTED]",
+					},
+					{
+						name:      "non_explicit_upper_T_long_token",
+						line:      `foo Bearer\Ttok_upper_1234` + "\n",
+						wantExact: `foo Bearer\T[REDACTED]`,
+					},
+					{
+						name:      "non_explicit_upper_R_short_token_preserved",
+						line:      `foo Bearer\Rqk` + "\n",
+						wantExact: `foo Bearer\Rqk`,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, nil, nil, tc.wantExact)
+					})
+				}
+			})
+
+			t.Run("unicode_non_ascii_whitespace_blank_line_parity", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					line      string
+					wantExact string
+				}{
+					{
+						name:      "nbsp_breaks_auth_array_lookback",
+						line:      "\"Authorization\": [\"a\",\n\u00a0\n  \"Bearer qk_nbsp\"]\n",
+						wantExact: "\"Authorization\": [\"a\",\n\u00a0\n  \"Bearer qk_nbsp\"]",
+					},
+					{
+						name:      "ideographic_space_breaks_auth_header_only",
+						line:      "\"Authorization\":\n\u3000\n  \"Bearer qk_ideo\"\n",
+						wantExact: "\"Authorization\":\n\u3000\n  \"Bearer qk_ideo\"",
+					},
+					{
+						name:      "nbsp_breaks_pending_bearer",
+						line:      "Authorization: Bearer\n\u00a0\n  tok_nbsp_12345\n",
+						wantExact: "Authorization: Bearer\n\u00a0\n  tok_nbsp_12345",
+					},
+					{
+						name:      "ideographic_space_breaks_pending_bearer_fold",
+						line:      "Authorization: Bearer tok_head_12345\n\u3000\n  tok_cont_12345\n",
+						wantExact: "Authorization: Bearer [REDACTED]\n\u3000\n  tok_cont_12345",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.line, nil, nil, nil, tc.wantExact)
+					})
+				}
+			})
+		})
+
+		t.Run("21_s13_review_regressions", func(t *testing.T) {
+			assertRedactedStreamingAndDirect := func(t *testing.T, name, input string, extraSecrets, forbidden, preserved []string) {
+				t.Helper()
+				direct := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(input, extraSecrets, nil))
+				for _, bad := range forbidden {
+					if strings.Contains(direct, bad) {
+						t.Fatalf("%s direct output leaked %q:\n%s", name, bad, direct)
+					}
+				}
+				for _, keep := range preserved {
+					if !strings.Contains(direct, keep) {
+						t.Fatalf("%s direct output missing %q:\n%s", name, keep, direct)
+					}
+				}
+				for _, step := range paritySteps {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, extraSecrets...)
+					writeDiagBoundaryChunks(t, &buf, input, step)
+					got := buf.String()
+					for _, bad := range forbidden {
+						if strings.Contains(got, bad) {
+							t.Fatalf("%s step=%d leaked %q:\n%s", name, step, bad, got)
+						}
+					}
+					for _, keep := range preserved {
+						if !strings.Contains(got, keep) {
+							t.Fatalf("%s step=%d missing %q:\n%s", name, step, keep, got)
+						}
+					}
+				}
+			}
+
+			runOverflowFoldCase := func(t *testing.T, name, seq string, forbidden, preserved []string, wantExactRedacted bool) {
+				t.Helper()
+				secretLine1 := "ML_S13_" + strings.Repeat("H", 200)
+				secretLine2 := "ML_S13_T_" + strings.Repeat("T", 40)
+				mlSecret := secretLine1 + "\n" + secretLine2
+				for _, step := range []int{0, 17} {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecret)
+					padLine := "pad13_" + strings.Repeat("p", 500) + "\n"
+					ovLine := secretLine2 + " " + seq
+					targetBefore := collectorMaxDiagBytes - len(secretLine1) - 1 - len(ovLine)/2
+					for buf.retained.Len()+len(padLine) <= targetBefore {
+						if _, err := buf.Write([]byte(padLine)); err != nil {
+							t.Fatalf("%s pad write failed: %v", name, err)
+						}
+					}
+					tailSeq := secretLine1 + "\n" + ovLine
+					writeDiagBoundaryChunks(t, &buf, tailSeq, step)
+					got := buf.String()
+					if strings.Contains(got, "[diagnostics truncated]") {
+						t.Fatalf("%s step=%d unexpected truncation:\n%s", name, step, got[max(0, len(got)-300):])
+					}
+					if strings.Contains(got, secretLine1) || strings.Contains(got, secretLine2) {
+						t.Fatalf("%s step=%d leaked multiline secret:\n%s", name, step, got[max(0, len(got)-300):])
+					}
+					for _, bad := range forbidden {
+						if strings.Contains(got, bad) {
+							t.Fatalf("%s step=%d leaked %q:\n%s", name, step, bad, got[max(0, len(got)-300):])
+						}
+					}
+					for _, keep := range preserved {
+						if !strings.Contains(got, keep) {
+							t.Fatalf("%s step=%d missing %q:\n%s", name, step, keep, got[max(0, len(got)-300):])
+						}
+					}
+					if wantExactRedacted && !strings.Contains(got, "[REDACTED]") {
+						t.Fatalf("%s step=%d missing [REDACTED]:\n%s", name, step, got[max(0, len(got)-300):])
+					}
+				}
+			}
+
+			t.Run("p1_1_7byte_min1_splits", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					input     string
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "same_line_7_plus_1_terminated",
+						input:     "foo Bearer 1234567\n  8\nafter prose\n",
+						forbidden: []string{"1234567", "\n  8"},
+						preserved: []string{"after prose"},
+					},
+					{
+						name:      "same_line_7_plus_1_unterminated",
+						input:     "foo Bearer 1234567\n  8",
+						forbidden: []string{"1234567", "\n  8"},
+					},
+					{
+						name:      "3_line_4_3_1_terminated",
+						input:     "foo Bearer\n  abcd\n  efg\n  h\nafter prose\n",
+						forbidden: []string{"abcd", "efg", "\n  h"},
+						preserved: []string{"after prose"},
+					},
+					{
+						name:      "3_line_4_3_1_unterminated",
+						input:     "foo Bearer\n  abcd\n  efg\n  h",
+						forbidden: []string{"abcd", "efg", "\n  h"},
+					},
+					{
+						name:      "4_line_2_2_3_1_terminated",
+						input:     "foo Bearer\n  ab\n  cd\n  efg\n  h\nafter prose\n",
+						forbidden: []string{"\n  ab", "\n  cd", "\n  efg", "\n  h"},
+						preserved: []string{"after prose"},
+					},
+					{
+						name:      "same_line_4_3_1_terminated",
+						input:     "foo Bearer abcd\n  efg\n  h\nafter prose\n",
+						forbidden: []string{"abcd", "efg", "\n  h"},
+						preserved: []string{"after prose"},
+					},
+					{
+						name:      "same_line_2_2_3_1_terminated",
+						input:     "foo Bearer ab\n  cd\n  efg\n  h\nafter prose\n",
+						forbidden: []string{"ab", "cd", "efg", "\n  h"},
+						preserved: []string{"after prose"},
+					},
+					{
+						name:      "1_plus_7_terminated",
+						input:     "foo Bearer 1\n  2345678\nafter prose\n",
+						forbidden: []string{"Bearer 1", "2345678"},
+						preserved: []string{"after prose"},
+					},
+					{
+						name:      "explicit_2_plus_5_plus_1_terminated",
+						input:     "Authorization: Bearer ab\n  cdefg\n  h\nafter prose\n",
+						forbidden: []string{"Bearer ab", "cdefg", "\n  h"},
+						preserved: []string{"after prose"},
+					},
+					{
+						name:      "explicit_2_plus_5_plus_1_unterminated",
+						input:     "Authorization: Bearer ab\n  cdefg\n  h",
+						forbidden: []string{"Bearer ab", "cdefg", "\n  h"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertRedactedStreamingAndDirect(t, tc.name, tc.input, nil, tc.forbidden, tc.preserved)
+					})
+				}
+
+				for _, tc := range []struct {
+					name      string
+					input     string
+					wantExact string
+				}{
+					{
+						name:      "negative_7_byte_alone_terminated",
+						input:     "foo Bearer 1234567\nafter prose\n",
+						wantExact: "foo Bearer 1234567\nafter prose",
+					},
+					{
+						name:      "negative_7_byte_alone_unterminated",
+						input:     "foo Bearer 1234567",
+						wantExact: "foo Bearer 1234567",
+					},
+					{
+						name:      "negative_4_plus_3_terminated",
+						input:     "foo Bearer\n  abcd\n  efg\nafter prose\n",
+						wantExact: "foo Bearer\n  abcd\n  efg\nafter prose",
+					},
+					{
+						name:      "negative_explicit_2_plus_5_terminated",
+						input:     "Authorization: Bearer ab\n  cdefg\nafter prose\n",
+						wantExact: "Authorization: Bearer [REDACTED]\n  cdefg\nafter prose",
+					},
+					{
+						name:      "negative_explicit_2_plus_5_unterminated",
+						input:     "Authorization: Bearer ab\n  cdefg",
+						wantExact: "Authorization: Bearer [REDACTED]\n  cdefg",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.input, nil, nil, nil, tc.wantExact)
+					})
+				}
+
+				for _, tc := range []struct {
+					name      string
+					seq       string
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "overflow_7_plus_1_terminated",
+						seq:       "foo Bearer 1234567\n  8\nafter prose\n",
+						forbidden: []string{"1234567", "\n  8"},
+						preserved: []string{"after prose"},
+					},
+					{
+						name:      "overflow_7_plus_1_unterminated",
+						seq:       "foo Bearer 1234567\n  8",
+						forbidden: []string{"1234567", "\n  8"},
+					},
+					{
+						name:      "overflow_explicit_2_5_1_unterminated",
+						seq:       "Authorization: Bearer ab\n  cdefg\n  h",
+						forbidden: []string{"cdefg", "\n  h"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						runOverflowFoldCase(t, tc.name, tc.seq, tc.forbidden, tc.preserved, true)
+					})
+				}
+			})
+
+			t.Run("p1_2_abandoned_short_fold_bleed", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					input     string
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "abandoned_non_indented_second_bearer_resolves",
+						input:     "foo Bearer abcd\nbar Bearer wxyz\n  1234\n",
+						forbidden: []string{"wxyz", "1234"},
+						preserved: []string{"foo Bearer abcd"},
+					},
+					{
+						name:      "abandoned_non_indented_second_bearer_unterminated",
+						input:     "foo Bearer abcd\nbar Bearer wxyz\n  1234",
+						forbidden: []string{"wxyz", "1234"},
+						preserved: []string{"foo Bearer abcd"},
+					},
+					{
+						name:      "abandoned_space_broken_second_bearer_resolves",
+						input:     "foo Bearer abcd\n  bar Bearer wxyz\n  1234\n",
+						forbidden: []string{"wxyz", "1234"},
+						preserved: []string{"foo Bearer abcd", "  bar Bearer"},
+					},
+					{
+						name:      "positive_consecutive_resolved_plus_new_fold",
+						input:     "foo Bearer abcd\n  efgh\" foo Bearer wxyz\n  1234\n",
+						forbidden: []string{"abcd", "efgh", "wxyz", "1234"},
+					},
+					{
+						name:      "positive_consecutive_resolved_plus_new_fold_unterminated",
+						input:     "foo Bearer abcd\n  efgh\" foo Bearer wxyz\n  1234",
+						forbidden: []string{"abcd", "efgh", "wxyz", "1234"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertRedactedStreamingAndDirect(t, tc.name, tc.input, nil, tc.forbidden, tc.preserved)
+					})
+				}
+
+				assertParity(
+					t,
+					"abandoned_both_short_exact_parity",
+					"foo Bearer abcd\nbar Bearer wxyz\nafter prose\n",
+					nil,
+					nil,
+					nil,
+					"foo Bearer abcd\nbar Bearer wxyz\nafter prose",
+				)
+
+				runOverflowFoldCase(
+					t,
+					"overflow_abandoned_fold_unterminated",
+					"foo Bearer abcd\nbar Bearer wxyz\n  1234",
+					[]string{"wxyz", "1234"},
+					[]string{"foo Bearer abcd"},
+					true,
+				)
+				runOverflowFoldCase(
+					t,
+					"overflow_positive_consecutive_resolved_unterminated",
+					"foo Bearer abcd\n  efgh\" foo Bearer wxyz\n  1234",
+					[]string{"abcd", "efgh", "wxyz", "1234"},
+					nil,
+					true,
+				)
+			})
+
+			t.Run("p1_3_intraline_escaped_fold_and_ge10_token_defers", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					input     string
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "explicit_wrapped_intraline_escaped_nl_terminated",
+						input:     "Authorization:\n  Bearer\n" + `  xyzw\n  pq` + "\n  rs\nafter prose\n",
+						forbidden: []string{"xyzw", "pq", "\n  rs"},
+						preserved: []string{"after prose"},
+					},
+					{
+						name:      "explicit_wrapped_intraline_escaped_nl_unterminated",
+						input:     "Authorization:\n  Bearer\n" + `  xyzw\n  pq` + "\n  rs",
+						forbidden: []string{"xyzw", "pq", "\n  rs"},
+					},
+					{
+						name:      "trailing_intraline_escaped_nl_terminated",
+						input:     `foo Bearer x123\n  y4` + "\n  z56\n",
+						forbidden: []string{"x123", "y4", "z56"},
+					},
+					{
+						name:      "trailing_intraline_u000a_terminated",
+						input:     `foo Bearer x123\u000a  y4` + "\n  z56\n",
+						forbidden: []string{"x123", "y4", "z56"},
+					},
+					{
+						name:      "ge10_raw_deferred_midline_segment",
+						input:     "foo Bearer abc\n" + `  d\u000a   ef` + "\n  gh\nafter prose\n",
+						forbidden: []string{"abc", "ef", "gh"},
+						preserved: []string{"after prose"},
+					},
+					{
+						name:      "ge10_raw_deferred_midline_segment_unterminated",
+						input:     "foo Bearer abc\n" + `  d\u000a   ef` + "\n  gh",
+						forbidden: []string{"abc", "ef", "gh"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertRedactedStreamingAndDirect(t, tc.name, tc.input, nil, tc.forbidden, tc.preserved)
+					})
+				}
+
+				assertParity(
+					t,
+					"explicit_wrapped_intraline_lt8_preserved",
+					"Authorization:\n  Bearer\n"+`  xyzw\n  pq`+"\nafter prose\n",
+					nil,
+					nil,
+					nil,
+					"Authorization:\n  Bearer\n"+`  xyzw\n  pq`+"\nafter prose",
+				)
+				assertParity(
+					t,
+					"ge10_raw_deferred_lt8_preserved",
+					"foo Bearer abc\n"+`  d\u000a   ef`+"\nafter prose\n",
+					nil,
+					nil,
+					nil,
+					"foo Bearer abc\n"+`  d\u000a   ef`+"\nafter prose",
+				)
+
+				runOverflowFoldCase(
+					t,
+					"overflow_explicit_intraline_escaped_nl_unterminated",
+					"Authorization:\n  Bearer\n"+`  xyzw\n  pq`+"\n  rs",
+					[]string{"xyzw", "pq", "\n  rs"},
+					nil,
+					true,
+				)
+				runOverflowFoldCase(
+					t,
+					"overflow_ge10_raw_deferred_unterminated",
+					"foo Bearer abc\n"+`  d\u000a   ef`+"\n  gh",
+					[]string{"abc", "ef", "gh"},
+					nil,
+					true,
+				)
+			})
+
+			t.Run("p1_4_blank_lines_and_overlong_fold_completion", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					input     string
+					wantExact string
+				}{
+					{
+						name:      "ascii_blank_line_breaks_short_fold_terminated",
+						input:     "foo Bearer\n  ab\n  \n  cdefgh\n",
+						wantExact: "foo Bearer\n  ab\n  \n  cdefgh",
+					},
+					{
+						name:      "ascii_blank_line_breaks_short_fold_unterminated",
+						input:     "foo Bearer\n  ab\n  \n  cdefgh",
+						wantExact: "foo Bearer\n  ab\n  \n  cdefgh",
+					},
+					{
+						name:      "ascii_blank_line_breaks_long_bearer_fold",
+						input:     "Authorization: Bearer tok_head_12345\n  \n  tok_cont_12345\n",
+						wantExact: "Authorization: Bearer [REDACTED]\n  \n  tok_cont_12345",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.input, nil, nil, nil, tc.wantExact)
+					})
+				}
+
+				for _, tc := range []struct {
+					name      string
+					input     string
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "overlong_eol_resolves_short_fold",
+						input:     "foo Bearer\n  abcd\n  efgh" + strings.Repeat("A", 300000) + "\n",
+						forbidden: []string{"abcd"},
+					},
+					{
+						name:      "overlong_escaped_nl_resolves_short_fold",
+						input:     "foo Bearer\n  abcd\n  efgh" + strings.Repeat(`\n  ijkl`, 50000) + "\n",
+						forbidden: []string{"abcd"},
+					},
+					{
+						name:      "overlong_trailing_spaces_preserves_abcd",
+						input:     "foo Bearer\n  abcd\n  efgh" + strings.Repeat(" ", 300000) + "\n",
+						preserved: []string{"foo Bearer\n  abcd"},
+					},
+					{
+						name:      "overlong_quote_boundary_resolves_short_fold",
+						input:     "foo Bearer\n  abcd\n  efgh\" " + strings.Repeat("x", 300000) + "\n",
+						forbidden: []string{"abcd"},
+					},
+					{
+						name:      "overlong_negative_space_after_short_piece_keeps_abcd",
+						input:     "foo Bearer\n  abcd\n  efgh " + strings.Repeat("x", 300000) + "\n",
+						preserved: []string{"foo Bearer\n  abcd"},
+					},
+					{
+						name:      "overlong_spaces_between_abcd_and_efgh_keeps_abcd",
+						input:     "foo Bearer\n  abcd\n" + strings.Repeat(" ", 300000) + "\n  efgh\n",
+						preserved: []string{"foo Bearer\n  abcd", "  efgh"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+						writeDiagBoundaryChunks(t, &buf, tc.input, 4096)
+						got := buf.String()
+						if !strings.Contains(got, "[overlong diagnostic line omitted]") {
+							t.Fatalf("%s missing overlong marker:\n%s", tc.name, got)
+						}
+						for _, bad := range tc.forbidden {
+							if strings.Contains(got, bad) {
+								t.Fatalf("%s leaked %q:\n%s", tc.name, bad, got)
+							}
+						}
+						for _, keep := range tc.preserved {
+							if !strings.Contains(got, keep) {
+								t.Fatalf("%s missing %q:\n%s", tc.name, keep, got)
+							}
+						}
+					})
+				}
+			})
+
+			t.Run("p1_5_short_fold_expansion_respects_collectorMaxDiagBytes_cap", func(t *testing.T) {
+				for _, term := range []struct {
+					name   string
+					suffix string
+				}{
+					{name: "terminated", suffix: "\n"},
+					{name: "unterminated", suffix: ""},
+				} {
+					t.Run("expand_short_folds_near_cap_"+term.name, func(t *testing.T) {
+						for _, step := range []int{0, 64} {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							padLine := "p13_" + strings.Repeat("x", 1020) + "\n"
+							head := "foo Bearer ab\n  cd\n"
+							tail := "  efgh" + term.suffix
+							// Keep retained right below collectorMaxDiagBytes before expanding 2B -> 10B folds.
+							reserve := len(head) + len(tail) + 6
+							for buf.retained.Len()+len(padLine) <= collectorMaxDiagBytes-reserve {
+								if _, err := buf.Write([]byte(padLine)); err != nil {
+									t.Fatalf("pad write failed: %v", err)
+								}
+							}
+							rem := (collectorMaxDiagBytes - reserve) - buf.retained.Len()
+							if rem > 1 {
+								if _, err := buf.Write([]byte(strings.Repeat("q", rem-1) + "\n")); err != nil {
+									t.Fatalf("exact pad write failed: %v", err)
+								}
+							}
+							writeDiagBoundaryChunks(t, &buf, head+tail, step)
+							got := buf.String()
+							if buf.retained.Len() > collectorMaxDiagBytes {
+								t.Fatalf("step=%d retained.Len()=%d > cap=%d", step, buf.retained.Len(), collectorMaxDiagBytes)
+							}
+							if len(got) > collectorMaxDiagBytes+len("\n[diagnostics truncated]") {
+								t.Fatalf("step=%d output len=%d exceeded max=%d", step, len(got), collectorMaxDiagBytes+len("\n[diagnostics truncated]"))
+							}
+							if !strings.Contains(got, "[diagnostics truncated]") {
+								t.Fatalf("step=%d expected [diagnostics truncated] in capped output tail:\n%s", step, got[max(0, len(got)-200):])
+							}
+							for _, bad := range []string{"Bearer ab", "\n  cd", "efgh"} {
+								if strings.Contains(got, bad) {
+									t.Fatalf("step=%d leaked %q:\n%s", step, bad, got[max(0, len(got)-200):])
+								}
+							}
+						}
+					})
+				}
+
+				t.Run("expand_short_folds_at_cap_with_multiline_secret_trigger", func(t *testing.T) {
+					secretLine1 := "ML_CAP13_" + strings.Repeat("A", 180)
+					secretLine2 := "ML_CAP13_B_" + strings.Repeat("B", 40)
+					mlSecret := secretLine1 + "\n" + secretLine2
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecret)
+					padLine := "pcap_" + strings.Repeat("y", 500) + "\n"
+					ovLine := secretLine2 + " foo Bearer ab\n"
+					// Push retained close enough to collectorMaxDiagBytes that rewriting secretLine1 -> [REDACTED]
+					// or keeping long tail still redacts mlSecret while remaining strictly capped.
+					for buf.retained.Len()+len(padLine) <= collectorMaxDiagBytes-len(secretLine1)-1-len(ovLine)-20 {
+						if _, err := buf.Write([]byte(padLine)); err != nil {
+							t.Fatalf("pad write failed: %v", err)
+						}
+					}
+					rem := (collectorMaxDiagBytes - len(secretLine1) - 1 - len(ovLine) - 20) - buf.retained.Len()
+					if rem > 1 {
+						if _, err := buf.Write([]byte(strings.Repeat("z", rem-1) + "\n")); err != nil {
+							t.Fatalf("exact pad write failed: %v", err)
+						}
+					}
+					// Exceed rawBytes hysteresis / collectorMaxDiagBytes with multiline trigger + short fold tail.
+					payload := secretLine1 + "\n" + ovLine + "  cd\n  efgh\n" + strings.Repeat("w", 200) + "\n"
+					writeDiagBoundaryChunks(t, &buf, payload, 19)
+					got := buf.String()
+					if buf.retained.Len() > collectorMaxDiagBytes {
+						t.Fatalf("retained.Len()=%d > cap=%d", buf.retained.Len(), collectorMaxDiagBytes)
+					}
+					if len(got) > collectorMaxDiagBytes+len("\n[diagnostics truncated]") {
+						t.Fatalf("output len=%d exceeded max=%d", len(got), collectorMaxDiagBytes+len("\n[diagnostics truncated]"))
+					}
+					if strings.Contains(got, secretLine1) || strings.Contains(got, secretLine2) {
+						t.Fatalf("leaked multiline secret at collectorMaxDiagBytes boundary:\n%s", got[max(0, len(got)-300):])
+					}
+					for _, bad := range []string{"Bearer ab", "\n  cd", "efgh"} {
+						if strings.Contains(got, bad) {
+							t.Fatalf("leaked short fold token %q near cap:\n%s", bad, got[max(0, len(got)-300):])
+						}
+					}
+				})
+			})
+		})
+
+		t.Run("22_s14_review_regressions", func(t *testing.T) {
+			assertRedactedStreamAndDirect := func(t *testing.T, name, input string, forbidden, preserved []string) {
+				t.Helper()
+				direct := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(input, nil, nil))
+				for _, bad := range forbidden {
+					if strings.Contains(direct, bad) {
+						t.Fatalf("%s direct output leaked %q:\n%s", name, bad, direct)
+					}
+				}
+				for _, keep := range preserved {
+					if !strings.Contains(direct, keep) {
+						t.Fatalf("%s direct output missing %q:\n%s", name, keep, direct)
+					}
+				}
+				for _, step := range paritySteps {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+					writeDiagBoundaryChunks(t, &buf, input, step)
+					got := buf.String()
+					for _, bad := range forbidden {
+						if strings.Contains(got, bad) {
+							t.Fatalf("%s step=%d leaked %q:\n%s", name, step, bad, got)
+						}
+					}
+					for _, keep := range preserved {
+						if !strings.Contains(got, keep) {
+							t.Fatalf("%s step=%d missing %q:\n%s", name, step, keep, got)
+						}
+					}
+				}
+			}
+
+			t.Run("nested_bearer_after_short_token_parity", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					input     string
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "foo_bearer_bearer_abcd_folded_terminated",
+						input:     "foo Bearer Bearer abcd\n  efgh\nafter prose\n",
+						forbidden: []string{"abcd", "efgh"},
+						preserved: []string{"foo Bearer Bearer", "after prose"},
+					},
+					{
+						name:      "foo_bearer_bearer_abcd_folded_unterminated",
+						input:     "foo Bearer Bearer abcd\n  efgh",
+						forbidden: []string{"abcd", "efgh"},
+						preserved: []string{"foo Bearer Bearer"},
+					},
+					{
+						name:      "auth_bearer_bearer_abcd_folded_terminated",
+						input:     "Authorization: Bearer Bearer abcd\n  efgh\nafter prose\n",
+						forbidden: []string{"abcd", "efgh"},
+						preserved: []string{"after prose"},
+					},
+					{
+						name:      "auth_bearer_bearer_abcd_folded_unterminated",
+						input:     "Authorization: Bearer Bearer abcd\n  efgh",
+						forbidden: []string{"abcd", "efgh"},
+					},
+					{
+						name:      "escaped_nl_short_token_then_bearer_abcd_folded_terminated",
+						input:     `foo Bearer x\n  Bearer abcd` + "\n  efgh\nafter prose\n",
+						forbidden: []string{"abcd", "efgh"},
+						preserved: []string{"foo Bearer x", "after prose"},
+					},
+					{
+						name:      "escaped_nl_short_token_then_bearer_abcd_folded_unterminated",
+						input:     `foo Bearer x\n  Bearer abcd` + "\n  efgh",
+						forbidden: []string{"abcd", "efgh"},
+						preserved: []string{"foo Bearer x"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertRedactedStreamAndDirect(t, tc.name, tc.input, tc.forbidden, tc.preserved)
+					})
+				}
+
+				for _, tc := range []struct {
+					name      string
+					input     string
+					wantExact string
+				}{
+					{
+						name:      "negative_nested_bearer_lt8_exact_parity",
+						input:     "foo Bearer Bearer ab\n  cd\nafter prose\n",
+						wantExact: "foo Bearer Bearer ab\n  cd\nafter prose",
+					},
+					{
+						name:      "negative_escaped_nl_nested_bearer_lt8_exact_parity",
+						input:     `foo Bearer x\n  Bearer ab` + "\n  cd\nafter prose\n",
+						wantExact: `foo Bearer x\n  Bearer ab` + "\n  cd\nafter prose",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.input, nil, nil, nil, tc.wantExact)
+					})
+				}
+
+				small := strings.Repeat("Bearer x ", 500) + "Bearer abcd"
+				large := strings.Repeat("Bearer x ", 4000) + "Bearer abcd"
+				_, _, _ = detectTrailingBearerFoldAtEOL(small, small, 0, nil, false, 0, nil, nil, true)
+				startSmall := time.Now()
+				foldS, minS, _ := detectTrailingBearerFoldAtEOL(small, small, 0, nil, false, 0, nil, nil, true)
+				durSmall := time.Since(startSmall)
+				startLarge := time.Now()
+				foldL, minL, _ := detectTrailingBearerFoldAtEOL(large, large, 0, nil, false, 0, nil, nil, true)
+				durLarge := time.Since(startLarge)
+				if !foldS || minS != 4 || !foldL || minL != 4 {
+					t.Fatalf("unexpected nested Bearer fold detect result: small=(%v,%d) large=(%v,%d)", foldS, minS, foldL, minL)
+				}
+				maxLinear := max(50*time.Millisecond, 24*durSmall)
+				if durLarge > maxLinear || durLarge > time.Second {
+					t.Fatalf("detectTrailingBearerFoldAtEOL nested Bearer exceeded linear bound: 500=%v 4000=%v (max=%v)", durSmall, durLarge, maxLinear)
+				}
+			})
+
+			t.Run("overlong_midline_pem_preserves_resolved_short_fold", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					input     string
+					steps     []int
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "open_pem_after_short_fold_terminated",
+						input:     "foo Bearer abcd\n  efgh\" -----BEGIN PRIVATE KEY-----" + strings.Repeat("A", 300000) + "\n",
+						steps:     []int{0, 7, 13, 4096},
+						forbidden: []string{"abcd", "efgh"},
+					},
+					{
+						name:      "open_pem_after_short_fold_unterminated",
+						input:     "foo Bearer abcd\n  efgh\" -----BEGIN PRIVATE KEY-----" + strings.Repeat("A", 300000),
+						steps:     []int{0, 7, 4096},
+						forbidden: []string{"abcd", "efgh"},
+					},
+					{
+						name:      "closed_pem_after_short_fold_terminated",
+						input:     "foo Bearer abcd\n  efgh\" -----BEGIN PRIVATE KEY-----SECRET_PEM_14-----END PRIVATE KEY----- " + strings.Repeat("A", 300000) + "\n",
+						steps:     []int{0, 7, 4096},
+						forbidden: []string{"abcd", "efgh", "SECRET_PEM_14"},
+					},
+					{
+						name:      "chunk_split_between_quote_and_open_pem",
+						input:     "foo Bearer abcd\n  efgh\" -----BEGIN PRIVATE KEY-----" + strings.Repeat("B", 300000) + "\n",
+						steps:     []int{8, 17, 23},
+						forbidden: []string{"abcd", "efgh"},
+					},
+					{
+						name:      "negative_space_before_open_pem_keeps_abcd",
+						input:     "foo Bearer abcd\n  efgh -----BEGIN PRIVATE KEY-----" + strings.Repeat("A", 300000) + "\n",
+						steps:     []int{0, 4096},
+						preserved: []string{"foo Bearer abcd"},
+					},
+					{
+						name:      "negative_short_before_open_pem_keeps_abcd",
+						input:     "foo Bearer abcd\n  xy\" -----BEGIN PRIVATE KEY-----" + strings.Repeat("A", 300000) + "\n",
+						steps:     []int{0, 4096},
+						preserved: []string{"foo Bearer abcd"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						for _, step := range tc.steps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							writeDiagBoundaryChunks(t, &buf, tc.input, step)
+							got := buf.String()
+							if buf.retained.Len() > collectorMaxDiagBytes {
+								t.Fatalf("%s step=%d retained.Len()=%d > cap=%d", tc.name, step, buf.retained.Len(), collectorMaxDiagBytes)
+							}
+							if !strings.Contains(got, "[overlong diagnostic line omitted]") {
+								t.Fatalf("%s step=%d missing overlong marker:\n%s", tc.name, step, got)
+							}
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s step=%d leaked %q:\n%s", tc.name, step, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s step=%d missing %q:\n%s", tc.name, step, keep, got)
+								}
+							}
+						}
+					})
+				}
+
+				t.Run("open_pem_resolves_short_fold_near_collectorMaxDiagBytes_cap", func(t *testing.T) {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+					head := "foo Bearer ab\n"
+					padLine := "p14_" + strings.Repeat("x", 1020) + "\n"
+					for buf.retained.Len()+len(padLine) <= collectorMaxDiagBytes-len(head)-6 {
+						if _, err := buf.Write([]byte(padLine)); err != nil {
+							t.Fatalf("pad write failed: %v", err)
+						}
+					}
+					rem := (collectorMaxDiagBytes - len(head) - 6) - buf.retained.Len()
+					if rem > 1 {
+						if _, err := buf.Write([]byte(strings.Repeat("q", rem-1) + "\n")); err != nil {
+							t.Fatalf("exact pad write failed: %v", err)
+						}
+					}
+					payload := head + "  cdefgh\" -----BEGIN PRIVATE KEY-----" + strings.Repeat("A", 300000) + "\n"
+					writeDiagBoundaryChunks(t, &buf, payload, 17)
+					got := buf.String()
+					if buf.retained.Len() > collectorMaxDiagBytes {
+						t.Fatalf("retained.Len()=%d > cap=%d", buf.retained.Len(), collectorMaxDiagBytes)
+					}
+					if len(got) > collectorMaxDiagBytes+len("\n[diagnostics truncated]") {
+						t.Fatalf("output len=%d exceeded max=%d", len(got), collectorMaxDiagBytes+len("\n[diagnostics truncated]"))
+					}
+					if strings.Contains(got, "Bearer ab") {
+						t.Fatalf("leaked short fold near cap with open PEM:\n%s", got[max(0, len(got)-200):])
+					}
+				})
+			})
+
+			t.Run("overlong_tryConsumeBearerIntro_start_fold_preservation", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					input     string
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "sep_4byte_then_overlong_Bearer_formfeed_x",
+						input:     "Bearer abcd\n  Bearer\fx " + strings.Repeat("z", 262272) + "\n",
+						forbidden: []string{"abcd"},
+					},
+					{
+						name:      "sep_4byte_then_overlong_Bearer_vtab_x",
+						input:     "Bearer abcd\n  Bearer\vx " + strings.Repeat("z", 262272) + "\n",
+						forbidden: []string{"abcd"},
+					},
+					{
+						name:      "tok_7byte_min1_then_overlong_eq_Bearer_formfeed_x",
+						input:     "Bearer sec1234\n  =Bearer\fx " + strings.Repeat("z", 262272) + "\n",
+						forbidden: []string{"sec1234"},
+					},
+					{
+						name:      "tok_6byte_then_overlong_ab_eq_Bearer_escR_x",
+						input:     "Bearer 123456\n" + `  ab=Bearer\rx ` + strings.Repeat("z", 262272) + "\n",
+						forbidden: []string{"123456"},
+					},
+					{
+						name:      "tok_6byte_then_overlong_ab_eq_Bearer_rawCR_x",
+						input:     "Bearer 123456\n  ab=Bearer\rx " + strings.Repeat("z", 262272) + "\n",
+						forbidden: []string{"123456"},
+					},
+					{
+						name:      "tok_7byte_min1_then_overlong_eq_Bearer_u000b_x",
+						input:     "Bearer sec1234\n" + `  =Bearer\u000bx ` + strings.Repeat("z", 262272) + "\n",
+						forbidden: []string{"sec1234"},
+					},
+					{
+						name:      "foldgap_4byte_then_overlong_ab_escNL_Bearer_formfeed_x",
+						input:     "Bearer 1234\n" + `  ab\n  Bearer` + "\fx " + strings.Repeat("z", 262272) + "\n",
+						forbidden: []string{"1234"},
+					},
+					{
+						name:      "tok_6byte_then_overlong_eq_Bearer_exact_EOL_terminated",
+						input:     "Bearer 123456\n  " + strings.Repeat("=", 262272) + "Bearer\n",
+						forbidden: []string{"123456"},
+					},
+					{
+						name:      "control_space_after_Bearer_preserves_abcd",
+						input:     "Bearer abcd\n  Bearer" + strings.Repeat(" ", 262272) + "\n",
+						preserved: []string{"Bearer abcd"},
+					},
+					{
+						name:      "control_1byte_plus_6byte_Bearer_lt8_preserves_a",
+						input:     "Bearer a\n  Bearer\fx " + strings.Repeat("z", 262272) + "\n",
+						preserved: []string{"Bearer a"},
+					},
+					{
+						name:      "control_eq_Bearer_followed_by_spaces_preserves_1234567",
+						input:     "Bearer 1234567\n  " + strings.Repeat("=", 262272) + "Bearer   \n",
+						preserved: []string{"Bearer 1234567"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						direct := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(tc.input, nil, nil))
+						for _, bad := range tc.forbidden {
+							if strings.Contains(direct, bad) {
+								t.Fatalf("%s direct output leaked %q", tc.name, bad)
+							}
+						}
+						for _, keep := range tc.preserved {
+							if !strings.Contains(direct, keep) {
+								t.Fatalf("%s direct output missing %q", tc.name, keep)
+							}
+						}
+						for _, step := range []int{0, 4096} {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							writeDiagBoundaryChunks(t, &buf, tc.input, step)
+							got := buf.String()
+							if !strings.Contains(got, "[overlong diagnostic line omitted]") {
+								t.Fatalf("%s step=%d missing overlong marker:\n%s", tc.name, step, got)
+							}
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s step=%d leaked %q:\n%s", tc.name, step, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s step=%d missing %q:\n%s", tc.name, step, keep, got)
+								}
+							}
+						}
+					})
+				}
+			})
+
+			t.Run("unterminated_overlong_dropping_string_resolution", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					input     string
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "overlong_pure_token_atEOF_completes_min4",
+						input:     "Bearer abcd\n  " + strings.Repeat("x", 262272),
+						forbidden: []string{"abcd"},
+					},
+					{
+						name:      "overlong_completed_boundary_unterminated_atEOF_min1",
+						input:     "Bearer sec1234\n  x\" " + strings.Repeat("z", 262272),
+						forbidden: []string{"sec1234"},
+					},
+					{
+						name:      "overlong_eq_Bearer_unterminated_atEOF_min2",
+						input:     "Bearer 123456\n  " + strings.Repeat("=", 262272) + "Bearer",
+						forbidden: []string{"123456"},
+					},
+					{
+						name:      "overlong_open_pem_unterminated_atEOF_after_quote_boundary",
+						input:     "Bearer abcd\n  efgh\" -----BEGIN PRIVATE KEY-----" + strings.Repeat("P", 262272),
+						forbidden: []string{"abcd", "efgh"},
+					},
+					{
+						name:      "negative_overlong_space_broken_unterminated_atEOF_preserves_abcd",
+						input:     "Bearer abcd\n  xx" + strings.Repeat(" ", 262272),
+						preserved: []string{"Bearer abcd"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						for _, step := range []int{0, 17, 4096} {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							writeDiagBoundaryChunks(t, &buf, tc.input, step)
+							got := buf.String()
+							if !strings.Contains(got, "[overlong diagnostic line omitted]") {
+								t.Fatalf("%s step=%d missing overlong marker:\n%s", tc.name, step, got)
+							}
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s step=%d leaked %q:\n%s", tc.name, step, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s step=%d missing %q:\n%s", tc.name, step, keep, got)
+								}
+							}
+						}
+					})
+				}
+
+				t.Run("unterminated_overlong_near_collectorMaxDiagBytes_cap", func(t *testing.T) {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+					head := "Bearer ab\n"
+					padLine := "uov_" + strings.Repeat("p", 1020) + "\n"
+					for buf.retained.Len()+len(padLine) <= collectorMaxDiagBytes-len(head)-6 {
+						if _, err := buf.Write([]byte(padLine)); err != nil {
+							t.Fatalf("pad write failed: %v", err)
+						}
+					}
+					rem := (collectorMaxDiagBytes - len(head) - 6) - buf.retained.Len()
+					if rem > 1 {
+						if _, err := buf.Write([]byte(strings.Repeat("q", rem-1) + "\n")); err != nil {
+							t.Fatalf("exact pad write failed: %v", err)
+						}
+					}
+					payload := head + "  " + strings.Repeat("x", 262272)
+					writeDiagBoundaryChunks(t, &buf, payload, 4096)
+					got := buf.String()
+					if len(got) > collectorMaxDiagBytes+len("\n[diagnostics truncated]") {
+						t.Fatalf("output len=%d exceeded max=%d", len(got), collectorMaxDiagBytes+len("\n[diagnostics truncated]"))
+					}
+					if strings.Contains(got, "Bearer ab") {
+						t.Fatalf("leaked short fold near cap on unterminated overlong:\n%s", got[max(0, len(got)-200):])
+					}
+				})
+			})
+		})
+
+		t.Run("23_s15_review_regressions", func(t *testing.T) {
+			t.Run("trailing_bearer_coexists_with_deferred_short_fold", func(t *testing.T) {
+				for _, tc := range []struct {
+					name        string
+					input       string
+					steps       []int
+					exactDirect bool
+					forbidden   []string
+					preserved   []string
+					bearerCount int
+				}{
+					{
+						name:        "foo_bearer_bearer_cont_xy_terminated",
+						input:       "foo Bearer Bearer\n  xy\n",
+						steps:       []int{0, 1, 7, 17, 64},
+						forbidden:   []string{"Bearer Bearer", "xy"},
+						preserved:   []string{"foo Bearer", "[REDACTED]"},
+						bearerCount: 1,
+					},
+					{
+						name:        "foo_bearer_bearer_cont_xy_unterminated",
+						input:       "foo Bearer Bearer\n  xy",
+						steps:       []int{0, 1, 7, 17, 64},
+						forbidden:   []string{"Bearer Bearer", "xy"},
+						preserved:   []string{"foo Bearer", "[REDACTED]"},
+						bearerCount: 1,
+					},
+					{
+						name:        "foo_bearer_bearer_unindented_tok123456_terminated",
+						input:       "foo Bearer Bearer\ntok123456\n",
+						steps:       []int{0, 1, 7, 17, 64},
+						exactDirect: true,
+						forbidden:   []string{"tok123456"},
+						preserved:   []string{"foo Bearer Bearer", "[REDACTED]"},
+						bearerCount: 2,
+					},
+					{
+						name:        "foo_bearer_bearer_unindented_tok123456_unterminated",
+						input:       "foo Bearer Bearer\ntok123456",
+						steps:       []int{0, 1, 7, 17, 64},
+						exactDirect: true,
+						forbidden:   []string{"tok123456"},
+						preserved:   []string{"foo Bearer Bearer", "[REDACTED]"},
+						bearerCount: 2,
+					},
+					{
+						name:        "foo_bearer_folded_bearer_cont_xy",
+						input:       "foo Bearer\n  Bearer\n  xy\n",
+						steps:       []int{0, 1, 7, 17, 64},
+						forbidden:   []string{"xy"},
+						preserved:   []string{"foo Bearer", "[REDACTED]"},
+						bearerCount: 1,
+					},
+					{
+						name:        "foo_bearer_a_folded_bearer_cont_bc",
+						input:       "foo Bearer a\n  Bearer\n  bc\n",
+						steps:       []int{0, 1, 7, 17, 64},
+						forbidden:   []string{"Bearer a", "bc"},
+						preserved:   []string{"foo Bearer", "[REDACTED]"},
+						bearerCount: 1,
+					},
+					{
+						name:        "explicit_auth_bearer_a_folded_bearer_cont_bc",
+						input:       "Authorization: Bearer a\n  Bearer\n  bc\n",
+						steps:       []int{0, 1, 7, 17, 64},
+						forbidden:   []string{"Bearer a", "bc"},
+						preserved:   []string{"Authorization: Bearer", "[REDACTED]"},
+						bearerCount: 1,
+					},
+					{
+						name:        "negative_foo_bearer_bearer_unindented_keyval_lt8",
+						input:       "foo Bearer Bearer\nok=1\n",
+						steps:       []int{0, 1, 7, 17, 64},
+						exactDirect: true,
+						preserved:   []string{"foo Bearer Bearer\nok=1"},
+						bearerCount: 2,
+					},
+					{
+						name:        "negative_foo_bearer_a_folded_bearer_unindented_lt8",
+						input:       "foo Bearer a\n  Bearer\nsafe=1\n",
+						steps:       []int{0, 1, 7, 17, 64},
+						exactDirect: true,
+						preserved:   []string{"foo Bearer a\n  Bearer\nsafe=1"},
+						bearerCount: 2,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						direct := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(tc.input, nil, nil))
+						for _, bad := range tc.forbidden {
+							if strings.Contains(direct, bad) {
+								t.Fatalf("%s direct output leaked %q:\n%s", tc.name, bad, direct)
+							}
+						}
+						for _, keep := range tc.preserved {
+							if !strings.Contains(direct, keep) {
+								t.Fatalf("%s direct output missing %q:\n%s", tc.name, keep, direct)
+							}
+						}
+						if tc.bearerCount > 0 && strings.Count(direct, "Bearer") != tc.bearerCount {
+							t.Fatalf("%s direct Bearer count=%d want=%d:\n%s", tc.name, strings.Count(direct, "Bearer"), tc.bearerCount, direct)
+						}
+						for _, step := range tc.steps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							writeDiagBoundaryChunks(t, &buf, tc.input, step)
+							got := buf.String()
+							if tc.exactDirect && got != direct {
+								t.Fatalf("%s step=%d parity mismatch:\ngot:\n%s\ndirect:\n%s", tc.name, step, got, direct)
+							}
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s step=%d leaked %q:\n%s", tc.name, step, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s step=%d missing %q:\n%s", tc.name, step, keep, got)
+								}
+							}
+							if tc.bearerCount > 0 && strings.Count(got, "Bearer") != tc.bearerCount {
+								t.Fatalf("%s step=%d Bearer count=%d want=%d:\n%s", tc.name, step, strings.Count(got, "Bearer"), tc.bearerCount, got)
+							}
+						}
+					})
+				}
+
+				for _, tc := range []struct {
+					name      string
+					input     string
+					steps     []int
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "overlong_spaces_trailing_bearer_cont_xy_terminated",
+						input:     "foo Bearer abcd\n" + strings.Repeat(" ", 262272) + "Bearer\n  xy\n",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"abcd", "xy"},
+						preserved: []string{"foo Bearer [REDACTED]", "[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "overlong_spaces_trailing_bearer_cont_xy_unterminated",
+						input:     "foo Bearer abcd\n" + strings.Repeat(" ", 262272) + "Bearer\n  xy",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"abcd", "xy"},
+						preserved: []string{"foo Bearer [REDACTED]", "[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "overlong_eq_trailing_bearer_cont_xy",
+						input:     "foo Bearer 123456\n  " + strings.Repeat("=", 262272) + "Bearer\n  xy\n",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"123456", "xy"},
+						preserved: []string{"foo Bearer [REDACTED]", "[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "overlong_1byte_plus_trailing_bearer_cont_bc",
+						input:     "foo Bearer a\n" + strings.Repeat(" ", 262272) + "Bearer\n  bc\n",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"Bearer a", "bc"},
+						preserved: []string{"foo Bearer [REDACTED]", "[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "overlong_1byte_plus_trailing_bearer_unindented_tok123456",
+						input:     "foo Bearer a\n" + strings.Repeat(" ", 262272) + "Bearer\ntok123456\n",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"tok123456"},
+						preserved: []string{"foo Bearer a", "[overlong diagnostic line omitted]", "[REDACTED]"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						direct := sanitizeCollectorDiagnosticsWithExporterID(tc.input, nil, nil)
+						for _, bad := range tc.forbidden {
+							if strings.Contains(direct, bad) {
+								t.Fatalf("%s direct output leaked %q", tc.name, bad)
+							}
+						}
+						for _, step := range tc.steps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							writeDiagBoundaryChunks(t, &buf, tc.input, step)
+							got := buf.String()
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s step=%d leaked %q:\n%s", tc.name, step, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s step=%d missing %q:\n%s", tc.name, step, keep, got)
+								}
+							}
+						}
+					})
+				}
+			})
+
+			t.Run("crlf_overflow_materialization_and_segment_rebuild", func(t *testing.T) {
+				mlSecret := "ML_HEAD\nML_TAIL"
+				t.Run("crlf_near_cap_eviction_and_unterminated_overflow", func(t *testing.T) {
+					for _, tc := range []struct {
+						name       string
+						tail       string
+						padRoom    int
+						extraSec   string
+						steps      []int
+						forbidden  []string
+						preserved  []string
+						tailParity bool
+					}{
+						{
+							name:      "terminated_crlf_short_fold",
+							tail:      "ML_HEAD\r\nML_TAIL foo Bearer ab\r\n  cdefgh\r\nnext=safe\r\n",
+							padRoom:   24,
+							steps:     []int{0, 1, 7, 17, 64},
+							forbidden: []string{"cdefgh"},
+							preserved: []string{"ML_HEAD\nML_TAIL foo Bearer [REDACTED]\n  [REDACTED]\nnext=safe"},
+						},
+						{
+							name:      "unterminated_crlf_short_fold",
+							tail:      "ML_HEAD\r\nML_TAIL foo Bearer ab\r\n  cdefgh\r",
+							padRoom:   24,
+							steps:     []int{0, 1, 7, 17, 64},
+							forbidden: []string{"cdefgh"},
+							preserved: []string{"ML_HEAD\nML_TAIL foo Bearer [REDACTED]\n  [REDACTED]"},
+						},
+						{
+							name:      "multiline_secret_segment_rebuild_with_crlf",
+							tail:      "ML_HEAD\r\nML_TAIL foo Bearer ab\r\n  cdefgh\r\nok=1\r\n",
+							padRoom:   256,
+							extraSec:  mlSecret,
+							steps:     []int{0, 1, 7, 17, 64},
+							forbidden: []string{"ML_HEAD", "ML_TAIL", "Bearer ab", "cdefgh"},
+							preserved: []string{"[REDACTED]", "ok=1"},
+						},
+						{
+							name:      "multiline_secret_segment_rebuild_unterminated_crlf",
+							tail:      "ML_HEAD\r\nML_TAIL foo Bearer ab\r\n  cdefgh",
+							padRoom:   256,
+							extraSec:  mlSecret,
+							steps:     []int{0, 1, 7, 17, 64},
+							forbidden: []string{"ML_HEAD", "ML_TAIL", "Bearer ab", "cdefgh"},
+							preserved: []string{"[REDACTED]"},
+						},
+						{
+							name:       "negative_crlf_lt8_preserved",
+							tail:       "ML_HEAD\r\nML_TAIL foo Bearer ab\r\n  cde\r\n",
+							padRoom:    128,
+							steps:      []int{0, 1, 7, 17, 64},
+							preserved:  []string{"ML_HEAD\nML_TAIL foo Bearer ab\n  cde"},
+							tailParity: true,
+						},
+					} {
+						t.Run(tc.name, func(t *testing.T) {
+							var secrets []string
+							var directSecrets []string
+							if tc.extraSec != "" {
+								secrets = []string{tc.extraSec}
+								directSecrets = []string{strings.ReplaceAll(tc.extraSec, "\n", "\r\n")}
+							}
+							directTail := strings.ReplaceAll(strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(tc.tail, directSecrets, nil), "\r\n"), "\r\n", "\n")
+							for _, bad := range tc.forbidden {
+								if strings.Contains(directTail, bad) {
+									t.Fatalf("%s direct leaked %q:\n%s", tc.name, bad, directTail)
+								}
+							}
+							for _, step := range tc.steps {
+								var buf boundedDiagBuffer
+								buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+								padLine := "c16_" + strings.Repeat("p", 1018) + "\r\n"
+								for buf.retained.Len()+len(padLine) <= collectorMaxDiagBytes-tc.padRoom {
+									if _, err := buf.Write([]byte(padLine)); err != nil {
+										t.Fatalf("pad write failed: %v", err)
+									}
+								}
+								writeDiagBoundaryChunks(t, &buf, tc.tail, step)
+								got := buf.String()
+								for _, bad := range tc.forbidden {
+									if strings.Contains(got, bad) {
+										t.Fatalf("%s step=%d leaked %q:\n%s", tc.name, step, bad, got[max(0, len(got)-300):])
+									}
+								}
+								for _, keep := range tc.preserved {
+									if !strings.Contains(got, keep) {
+										t.Fatalf("%s step=%d missing %q:\n%s", tc.name, step, keep, got[max(0, len(got)-300):])
+									}
+								}
+								if tc.tailParity && !strings.HasSuffix(got, directTail) {
+									t.Fatalf("%s step=%d tail parity mismatch:\ngot tail:\n%s\nwant suffix:\n%s", tc.name, step, got[max(0, len(got)-len(directTail)-40):], directTail)
+								}
+							}
+						})
+					}
+				})
+
+				t.Run("crlf_overflow_materialization_without_panic_or_leak", func(t *testing.T) {
+					for _, terminated := range []bool{true, false} {
+						name := "unterminated"
+						suffix := ""
+						if terminated {
+							name = "terminated"
+							suffix = "\r\n"
+						}
+						t.Run(name, func(t *testing.T) {
+							for _, step := range []int{0, 1, 17, 4096} {
+								var buf boundedDiagBuffer
+								buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecret)
+								padLine := "ov16_" + strings.Repeat("x", 1017) + "\r\n"
+								for buf.retained.Len()+len(padLine) <= collectorMaxDiagBytes-12 {
+									if _, err := buf.Write([]byte(padLine)); err != nil {
+										t.Fatalf("pad write failed: %v", err)
+									}
+								}
+								payload := "ML_HEAD\r\nML_TAIL foo Bearer ab\r\n  cdefgh" + suffix
+								writeDiagBoundaryChunks(t, &buf, payload, step)
+								got := buf.String()
+								if strings.Contains(got, "cdefgh") || strings.Contains(got, "Bearer ab") || strings.Contains(got, "ML_HEAD") || strings.Contains(got, "ML_TAIL") {
+									t.Fatalf("step=%d leaked secret:\n%s", step, got[max(0, len(got)-300):])
+								}
+								if !strings.Contains(got, "[REDACTED]") {
+									t.Fatalf("step=%d missing redaction marker:\n%s", step, got[max(0, len(got)-300):])
+								}
+							}
+						})
+					}
+				})
+			})
+
+			t.Run("overlong_trailing_short_bearer_fold", func(t *testing.T) {
+				for _, tc := range []struct {
+					name       string
+					input      string
+					steps      []int
+					forbidden  []string
+					preserved  []string
+					tailParity bool
+				}{
+					{
+						name:      "terminated_foo_bearer_4_plus_cont",
+						input:     strings.Repeat("x", 300000) + " foo Bearer abc1\n  def2secret_xyz999\n",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"abc1", "def2secret_xyz999"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "unterminated_at_eof_foo_bearer_4_plus_cont",
+						input:     strings.Repeat("x", 300000) + " foo Bearer abc1\n  def2secret_xyz999",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"abc1", "def2secret_xyz999"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "two_hop_continuation_reaches_8",
+						input:     strings.Repeat("x", 300000) + " foo Bearer abcd\n  ef\n  ghij\n",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"abcd", "ef", "ghij"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]\n  [REDACTED]"},
+					},
+					{
+						name:      "explicit_auth_bearer_4_plus_16_cont",
+						input:     strings.Repeat("x", 300000) + " Authorization: Bearer abcd\n  efgh_cont_secret\n",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"abcd", "efgh_cont_secret"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "closed_pem_plus_trailing_short_bearer",
+						input:     "-----BEGIN PRIVATE KEY-----sec-----END PRIVATE KEY----- " + strings.Repeat("x", 300000) + " foo Bearer ijkl\n  mnop\n",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"sec", "ijkl", "mnop"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:       "negative_overlong_trailing_short_bearer_lt8_preserves_short_cont",
+						input:      strings.Repeat("x", 300000) + " foo Bearer abc1\n  xy\nnext=safe\n",
+						steps:      []int{0, 17, 4096},
+						preserved:  []string{"[overlong diagnostic line omitted]\n  xy\nnext=safe"},
+						tailParity: true,
+					},
+					{
+						name:       "parity_explicit_auth_bearer_4_plus_2_overlong_preserves_short_cont",
+						input:      strings.Repeat("x", 300000) + " Authorization: Bearer abcd\n  xy\n",
+						steps:      []int{0, 17, 4096},
+						forbidden:  []string{"abcd"},
+						preserved:  []string{"[overlong diagnostic line omitted]\n  xy"},
+						tailParity: true,
+					},
+					{
+						name:       "parity_explicit_auth_header_only_overlong_redacts_short_cont",
+						input:      strings.Repeat("x", 300000) + " Authorization: Bearer\n  xy\n",
+						steps:      []int{0, 17, 4096},
+						forbidden:  []string{"xy"},
+						preserved:  []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+						tailParity: true,
+					},
+					{
+						name:       "parity_s3_non_explicit_crlf_lt8",
+						input:      strings.Repeat("x", 300000) + " note: Bearer abcd\r\n  xy\nsafe_short_non_secret\n",
+						steps:      []int{0, 17, 4096},
+						preserved:  []string{"[overlong diagnostic line omitted]\n  xy\nsafe_short_non_secret"},
+						tailParity: true,
+					},
+					{
+						name:       "parity_s4_non_explicit_u0009_lt8",
+						input:      strings.Repeat("x", 300000) + " note: Bearer\\u0009abc\n  xy\nsafe_short_non_secret\n",
+						steps:      []int{0, 17, 4096},
+						preserved:  []string{"[overlong diagnostic line omitted]\n  xy\nsafe_short_non_secret"},
+						tailParity: true,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						direct := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(tc.input, nil, nil))
+						for _, bad := range tc.forbidden {
+							if strings.Contains(direct, bad) {
+								t.Fatalf("%s direct leaked %q", tc.name, bad)
+							}
+						}
+						var directTail string
+						if idx := strings.IndexByte(direct, '\n'); idx >= 0 {
+							directTail = direct[idx+1:]
+						}
+						for _, step := range tc.steps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							writeDiagBoundaryChunks(t, &buf, tc.input, step)
+							got := buf.String()
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s step=%d leaked %q:\n%s", tc.name, step, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s step=%d missing %q:\n%s", tc.name, step, keep, got)
+								}
+							}
+							if tc.tailParity {
+								gotIdx := strings.IndexByte(got, '\n')
+								if gotIdx < 0 || got[gotIdx+1:] != directTail {
+									t.Fatalf("%s step=%d overlong tail parity mismatch:\ngot tail:\n%q\nwant tail:\n%q", tc.name, step, got, directTail)
+								}
+							}
+						}
+					})
+				}
+
+				t.Run("parity_normal_explicit_auth_bearer_4_plus_2", func(t *testing.T) {
+					input := "tag=1 Authorization: Bearer abcd\n  xy\n"
+					direct := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(input, nil, nil))
+					for _, step := range []int{0, 1, 7, 17, 64} {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+						writeDiagBoundaryChunks(t, &buf, input, step)
+						if got := buf.String(); got != direct {
+							t.Fatalf("step=%d parity mismatch:\ngot:\n%s\ndirect:\n%s", step, got, direct)
+						}
+					}
+				})
+			})
+
+			t.Run("json_auth_array_raw_tail_pem_guard", func(t *testing.T) {
+				for _, tc := range []struct {
+					name        string
+					input       string
+					wantExact   string
+					matchDirect bool
+					forbidden   []string
+					preserved   []string
+				}{
+					{
+						name:      "negative_closed_pem_before_array_element_preserves_bearer",
+						input:     "\"Authorization\": [\n  -----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY----- \"other\",\n  \"Bearer qk_arr\"\n",
+						wantExact: "\"Authorization\": [\n  [REDACTED_PRIVATE_KEY] \"other\",\n  \"Bearer qk_arr\"",
+						forbidden: []string{"abc"},
+						preserved: []string{"Bearer qk_arr"},
+					},
+					{
+						name:      "positive_json_string_wrapped_pem_element_redacts_bearer",
+						input:     "\"Authorization\": [\n  \"-----BEGIN PRIVATE KEY-----x-----END PRIVATE KEY-----\",\n  \"Bearer qk_str\"\n",
+						wantExact: "\"Authorization\": [\n  \"[REDACTED_PRIVATE_KEY]\",\n  \"Bearer [REDACTED]\"",
+						forbidden: []string{"-----BEGIN PRIVATE KEY-----", "qk_str"},
+						preserved: []string{"[REDACTED_PRIVATE_KEY]", "[REDACTED]"},
+					},
+					{
+						name:        "parity_valid_quoted_array_element_without_pem",
+						input:       "\"Authorization\": [\n  \"other\",\n  \"Bearer qk_yes\"\n",
+						matchDirect: true,
+						forbidden:   []string{"qk_yes"},
+						preserved:   []string{"\"other\"", "\"Bearer [REDACTED]\""},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						direct := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(tc.input, nil, nil))
+						for _, step := range []int{0, 1, 7, 17, 64} {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							writeDiagBoundaryChunks(t, &buf, tc.input, step)
+							got := buf.String()
+							if tc.wantExact != "" && got != tc.wantExact {
+								t.Fatalf("%s step=%d got:\n%s\nwant:\n%s", tc.name, step, got, tc.wantExact)
+							}
+							if tc.matchDirect && got != direct {
+								t.Fatalf("%s step=%d parity mismatch:\ngot:\n%s\ndirect:\n%s", tc.name, step, got, direct)
+							}
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s step=%d leaked %q:\n%s", tc.name, step, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s step=%d missing %q:\n%s", tc.name, step, keep, got)
+								}
+							}
+						}
+					})
+				}
+			})
+		})
+
+		t.Run("24_s16_review_regressions", func(t *testing.T) {
+			t.Run("feedwithlimit_coexisting_pending_and_short_fold", func(t *testing.T) {
+				for _, tc := range []struct {
+					name        string
+					input       string
+					steps       []int
+					forbidden   []string
+					preserved   []string
+					bearerCount int
+				}{
+					{
+						name:        "indented_overlong_after_folded_bearer_resolves_short_prefixes",
+						input:       "foo Bearer a\n  Bearer\n  " + strings.Repeat("x", 300000) + "\n",
+						steps:       []int{0, 17, 4096},
+						forbidden:   []string{"Bearer a", "\n  Bearer"},
+						preserved:   []string{"foo Bearer [REDACTED]", "[overlong diagnostic line omitted]"},
+						bearerCount: 1,
+					},
+					{
+						name:        "indented_overlong_with_quote_after_foo_bearer_bearer_resolves_bearer",
+						input:       "foo Bearer Bearer\n  xy\" " + strings.Repeat("z", 300000) + "\n",
+						steps:       []int{0, 17, 4096},
+						forbidden:   []string{"Bearer Bearer", "xy"},
+						preserved:   []string{"foo Bearer [REDACTED]", "[overlong diagnostic line omitted]"},
+						bearerCount: 1,
+					},
+					{
+						name:        "indented_escaped_tab_overlong_after_foo_bearer_bearer_resolves_bearer",
+						input:       "foo Bearer Bearer\n\\t" + strings.Repeat("x", 300000) + "\n",
+						steps:       []int{0, 17, 4096},
+						forbidden:   []string{"Bearer Bearer"},
+						preserved:   []string{"foo Bearer [REDACTED]", "[overlong diagnostic line omitted]"},
+						bearerCount: 1,
+					},
+					{
+						name:        "unindented_overlong_after_foo_bearer_bearer_preserves_bearer2_and_redacts_cont",
+						input:       "foo Bearer Bearer\n" + strings.Repeat("x", 300000) + "\n  cont_secret\n",
+						steps:       []int{0, 17, 4096},
+						forbidden:   []string{"cont_secret"},
+						preserved:   []string{"foo Bearer Bearer", "[overlong diagnostic line omitted]", "  [REDACTED]"},
+						bearerCount: 2,
+					},
+					{
+						name:        "unindented_overlong_after_foo_bearer_bearer_preserves_non_folded_tail",
+						input:       "foo Bearer Bearer\n" + strings.Repeat("x", 300000) + "\nok=1\n",
+						steps:       []int{0, 17, 4096},
+						preserved:   []string{"foo Bearer Bearer\n[overlong diagnostic line omitted]\nok=1"},
+						bearerCount: 2,
+					},
+					{
+						name:        "escaped_newline_prefix_overlong_after_foo_bearer_bearer_falls_through_to_pending_bearer",
+						input:       "foo Bearer Bearer\n\\n" + strings.Repeat("x", 300000) + "\n  xy\n",
+						steps:       []int{0, 17, 4096},
+						forbidden:   []string{"xy"},
+						preserved:   []string{"foo Bearer Bearer", "[overlong diagnostic line omitted]", "  [REDACTED]"},
+						bearerCount: 2,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						direct := sanitizeCollectorDiagnosticsWithExporterID(tc.input, nil, nil)
+						for _, bad := range tc.forbidden {
+							if strings.Contains(direct, bad) {
+								t.Fatalf("%s direct leaked %q", tc.name, bad)
+							}
+						}
+						for _, step := range tc.steps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							writeDiagBoundaryChunks(t, &buf, tc.input, step)
+							got := buf.String()
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s step=%d leaked %q:\n%s", tc.name, step, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s step=%d missing %q:\n%s", tc.name, step, keep, got)
+								}
+							}
+							if tc.bearerCount > 0 && strings.Count(got, "Bearer") != tc.bearerCount {
+								t.Fatalf("%s step=%d Bearer count=%d want=%d:\n%s", tc.name, step, strings.Count(got, "Bearer"), tc.bearerCount, got)
+							}
+						}
+					})
+				}
+			})
+
+			t.Run("active_trailing_short_bearer_and_distant_bearer", func(t *testing.T) {
+				for _, tc := range []struct {
+					name       string
+					input      string
+					steps      []int
+					forbidden  []string
+					preserved  []string
+					tailParity bool
+				}{
+					{
+						name:      "overlong_trailing_short_token_containing_bearer_substring",
+						input:     strings.Repeat("x", 300000) + " foo Bearer" + strings.Repeat(" ", 600) + "bearer1\n  SECRET_CONTINUATION_999\n",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"bearer1", "SECRET_CONTINUATION_999"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "overlong_distant_foo_bearer_spaces_Bearer_xy_terminated",
+						input:     "foo Bearer " + strings.Repeat(" ", 262272) + "Bearer\n  xy\n",
+						steps:     []int{0, 1, 7, 17, 64, 4096},
+						forbidden: []string{"xy"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "overlong_distant_foo_bearer_spaces_Bearer_xy_unterminated",
+						input:     "foo Bearer " + strings.Repeat(" ", 262272) + "Bearer\n  xy",
+						steps:     []int{0, 1, 7, 17, 64, 4096},
+						forbidden: []string{"xy"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "overlong_distant_foo_bearer_spaces_Bearer_2hop_x_y",
+						input:     "foo Bearer " + strings.Repeat(" ", 262272) + "Bearer\n  x\n  y\n",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"x", "y"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]\n  [REDACTED]"},
+					},
+					{
+						name:      "overlong_distant_auth_bearer_spaces_Bearer_xy",
+						input:     "Authorization: Bearer " + strings.Repeat(" ", 262272) + "Bearer\n  xy\n",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"xy"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "overlong_distant_foo_bearer_spaces_a_escNL_Bearer_x",
+						input:     "foo Bearer " + strings.Repeat(" ", 262272) + "a\\n  Bearer\n  x\n",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"\n  x"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "overlong_distant_foo_bearer_spaces_eq_Bearer_xy",
+						input:     "foo Bearer " + strings.Repeat(" ", 262272) + "=Bearer\n  xy\n",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"xy"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "overlong_distant_foo_bearer_spaces_x_eq_Bearer_xy",
+						input:     "foo Bearer " + strings.Repeat(" ", 262272) + "x=Bearer\n  xy\n",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"xy"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:       "overlong_distant_foo_bearer_spaces_Bearer_unindented_tok123456",
+						input:      "foo Bearer " + strings.Repeat(" ", 262272) + "Bearer\ntok123456\n",
+						steps:      []int{0, 17, 4096},
+						forbidden:  []string{"tok123456"},
+						preserved:  []string{"[overlong diagnostic line omitted]\n[REDACTED]"},
+						tailParity: true,
+					},
+					{
+						name:       "negative_overlong_distant_foo_bearer_spaces_Bearer_z_lt8_preserved",
+						input:      "foo Bearer " + strings.Repeat(" ", 262272) + "Bearer\n  z\n",
+						steps:      []int{0, 17, 4096},
+						preserved:  []string{"[overlong diagnostic line omitted]\n  z"},
+						tailParity: true,
+					},
+					{
+						name:       "negative_overlong_distant_foo_bearer_spaces_Bearer_unindented_ok1_preserved",
+						input:      "foo Bearer " + strings.Repeat(" ", 262272) + "Bearer\nok=1\n",
+						steps:      []int{0, 17, 4096},
+						preserved:  []string{"[overlong diagnostic line omitted]\nok=1"},
+						tailParity: true,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						direct := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(tc.input, nil, nil))
+						for _, bad := range tc.forbidden {
+							if strings.Contains(direct, bad) {
+								t.Fatalf("%s direct leaked %q", tc.name, bad)
+							}
+						}
+						var directTail string
+						if idx := strings.IndexByte(direct, '\n'); idx >= 0 {
+							directTail = direct[idx+1:]
+						}
+						for _, step := range tc.steps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							writeDiagBoundaryChunks(t, &buf, tc.input, step)
+							got := buf.String()
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s step=%d leaked %q:\n%s", tc.name, step, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s step=%d missing %q:\n%s", tc.name, step, keep, got)
+								}
+							}
+							if tc.tailParity {
+								gotIdx := strings.IndexByte(got, '\n')
+								if gotIdx < 0 || got[gotIdx+1:] != directTail {
+									t.Fatalf("%s step=%d tail parity mismatch:\ngot:\n%q\nwant tail:\n%q", tc.name, step, got, directTail)
+								}
+							}
+						}
+					})
+				}
+			})
+
+			t.Run("string_patches_earlier_segments_before_omitted_markers", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					input     string
+					steps     []int
+					wantExact string
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "empty_tail_seg_unterminated_normal_completing_line",
+						input:     "foo Bearer ab\n  " + strings.Repeat(" ", 262272) + "cd\n  efgh",
+						steps:     []int{0, 17, 4096},
+						wantExact: "foo Bearer [REDACTED]\n[overlong diagnostic line omitted]\n  [REDACTED]",
+						forbidden: []string{"Bearer ab", "efgh"},
+					},
+					{
+						name:      "empty_tail_seg_unterminated_overlong_completing_line",
+						input:     "foo Bearer ab\n  " + strings.Repeat(" ", 262272) + "cd\n  " + strings.Repeat("x", 262272),
+						steps:     []int{0, 17, 4096},
+						wantExact: "foo Bearer [REDACTED]\n[overlong diagnostic line omitted]\n[overlong diagnostic line omitted]",
+						forbidden: []string{"Bearer ab"},
+					},
+					{
+						name:      "nonempty_tail_seg_short_hop_then_unterminated_normal_completing_line",
+						input:     "foo Bearer ab\n  " + strings.Repeat(" ", 262272) + "cd\n  ef\n  gh",
+						steps:     []int{0, 17, 4096},
+						wantExact: "foo Bearer [REDACTED]\n[overlong diagnostic line omitted]\n  [REDACTED]\n  [REDACTED]",
+						forbidden: []string{"Bearer ab", "  ef", "  gh"},
+					},
+					{
+						name:      "nonempty_tail_seg_short_hop_then_unterminated_overlong_completing_line",
+						input:     "foo Bearer ab\n  " + strings.Repeat(" ", 262272) + "cd\n  ef\n  " + strings.Repeat("x", 262272),
+						steps:     []int{0, 17, 4096},
+						wantExact: "foo Bearer [REDACTED]\n[overlong diagnostic line omitted]\n  [REDACTED]\n[overlong diagnostic line omitted]",
+						forbidden: []string{"Bearer ab", "  ef"},
+					},
+					{
+						name:      "multiple_omitted_markers_before_unterminated_normal_completing_line",
+						input:     "foo Bearer ab\n  " + strings.Repeat(" ", 262272) + "c\n  " + strings.Repeat(" ", 262272) + "d\n  efgh",
+						steps:     []int{0, 4096},
+						wantExact: "foo Bearer [REDACTED]\n[overlong diagnostic line omitted]\n[overlong diagnostic line omitted]\n  [REDACTED]",
+						forbidden: []string{"Bearer ab", "efgh"},
+					},
+					{
+						name:      "negative_unterminated_short_lt8_across_omitted_marker_preserves_ab",
+						input:     "foo Bearer ab\n  " + strings.Repeat(" ", 262272) + "cd\n  x",
+						steps:     []int{0, 17, 4096},
+						wantExact: "foo Bearer ab\n[overlong diagnostic line omitted]\n  x",
+						preserved: []string{"foo Bearer ab", "  x"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						direct := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(tc.input, nil, nil))
+						for _, bad := range tc.forbidden {
+							if strings.Contains(direct, bad) {
+								t.Fatalf("%s direct leaked %q", tc.name, bad)
+							}
+						}
+						for _, step := range tc.steps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							writeDiagBoundaryChunks(t, &buf, tc.input, step)
+							got := buf.String()
+							if tc.wantExact != "" && got != tc.wantExact {
+								t.Fatalf("%s step=%d got:\n%s\nwant:\n%s", tc.name, step, got, tc.wantExact)
+							}
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s step=%d leaked %q:\n%s", tc.name, step, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s step=%d missing %q:\n%s", tc.name, step, keep, got)
+								}
+							}
+						}
+					})
+				}
+
+				t.Run("earlier_segment_patch_near_collectorMaxDiagBytes_cap_stays_bounded", func(t *testing.T) {
+					for _, unterminatedOverlong := range []bool{false, true} {
+						subName := "unterminated_normal"
+						tail := "  efgh"
+						if unterminatedOverlong {
+							subName = "unterminated_overlong"
+							tail = "  " + strings.Repeat("x", 262272)
+						}
+						t.Run(subName, func(t *testing.T) {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							padLine := "c17_" + strings.Repeat("z", 1019) + "\n"
+							head := "foo Bearer ab\n"
+							omitted := "  " + strings.Repeat(" ", 262272) + "cd\n"
+							markerLen := len("[overlong diagnostic line omitted]\n")
+							for buf.retained.Len()+len(padLine) <= collectorMaxDiagBytes-len(head)-markerLen-6 {
+								if _, err := buf.Write([]byte(padLine)); err != nil {
+									t.Fatalf("pad write failed: %v", err)
+								}
+							}
+							rem := (collectorMaxDiagBytes - len(head) - markerLen - 6) - buf.retained.Len()
+							if rem > 1 {
+								if _, err := buf.Write([]byte(strings.Repeat("q", rem-1) + "\n")); err != nil {
+									t.Fatalf("exact pad write failed: %v", err)
+								}
+							}
+							writeDiagBoundaryChunks(t, &buf, head+omitted+tail, 4096)
+							got := buf.String()
+							if buf.retained.Len() > collectorMaxDiagBytes {
+								t.Fatalf("retained.Len()=%d > cap=%d", buf.retained.Len(), collectorMaxDiagBytes)
+							}
+							if len(got) > collectorMaxDiagBytes+len("\n[diagnostics truncated]") {
+								t.Fatalf("output len=%d exceeded max=%d", len(got), collectorMaxDiagBytes+len("\n[diagnostics truncated]"))
+							}
+							if strings.Contains(got, "Bearer ab") || strings.Contains(got, "efgh") {
+								t.Fatalf("leaked short fold across cap:\n%s", got[max(0, len(got)-250):])
+							}
+						})
+					}
+				})
+			})
+
+			t.Run("escaped_whitespace_folded_continuation_parity", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					input     string
+					steps     []int
+					forbidden []string
+					preserved []string
+					exactFull bool
+				}{
+					{
+						name:      "short_4byte_then_spaces_u0009_4byte_unterminated",
+						input:     "foo Bearer abcd\n  \\u0009efgh",
+						steps:     []int{0, 1, 7, 17, 64},
+						forbidden: []string{"abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n  \\u0009[REDACTED]"},
+					},
+					{
+						name:      "short_4byte_then_spaces_esc_tab_4byte_unterminated",
+						input:     "foo Bearer abcd\n  \\tefgh",
+						steps:     []int{0, 1, 7, 17, 64},
+						forbidden: []string{"abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n  \\t[REDACTED]"},
+					},
+					{
+						name:      "short_4byte_then_bare_esc_tab_4byte_unterminated",
+						input:     "foo Bearer abcd\n\\tefgh",
+						steps:     []int{0, 1, 7, 17, 64},
+						forbidden: []string{"abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n\\t[REDACTED]"},
+					},
+					{
+						name:      "short_4byte_then_spaces_esc_f_4byte_unterminated",
+						input:     "foo Bearer abcd\n  \\fefgh",
+						steps:     []int{0, 1, 7, 17, 64},
+						forbidden: []string{"abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n  \\f[REDACTED]"},
+					},
+					{
+						name:      "short_4byte_then_spaces_u000b_4byte_unterminated",
+						input:     "foo Bearer abcd\n  \\u000befgh",
+						steps:     []int{0, 1, 7, 17, 64},
+						forbidden: []string{"abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n  \\u000b[REDACTED]"},
+					},
+					{
+						name:      "short_4byte_then_double_escaped_tab_4byte_unterminated",
+						input:     "foo Bearer abcd\n\\\\tefgh",
+						steps:     []int{0, 1, 7, 17, 64},
+						forbidden: []string{"abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n\\\\t[REDACTED]"},
+					},
+					{
+						name:      "multihop_escaped_tab_and_u0009_unterminated",
+						input:     "foo Bearer a\n  \\tbc\n  \\u0009defgh",
+						steps:     []int{0, 1, 7, 17, 64},
+						forbidden: []string{"Bearer a", "bc", "defgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n  \\t[REDACTED]\n  \\u0009[REDACTED]"},
+					},
+					{
+						name:      "multihop_escaped_tab_and_u0009_terminated",
+						input:     "foo Bearer a\n  \\tbc\n  \\u0009defgh\n",
+						steps:     []int{0, 1, 7, 17, 64},
+						forbidden: []string{"Bearer a", "bc", "defgh"},
+						preserved: []string{"foo Bearer [REDACTED]"},
+					},
+					{
+						name:      "overlong_4byte_then_spaces_esc_tab_4byte_terminated",
+						input:     "foo Bearer " + strings.Repeat(" ", 262272) + "abcd\n  \\tefgh\n",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"abcd", "efgh"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  \\t[REDACTED]"},
+					},
+					{
+						name:      "overlong_4byte_then_spaces_u0009_4byte_terminated",
+						input:     "foo Bearer " + strings.Repeat(" ", 262272) + "abcd\n  \\u0009efgh\n",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"abcd", "efgh"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  \\u0009[REDACTED]"},
+					},
+					{
+						name:      "overlong_4byte_then_bare_esc_tab_4byte_terminated",
+						input:     "foo Bearer " + strings.Repeat(" ", 262272) + "abcd\n\\tefgh\n",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"abcd", "efgh"},
+						preserved: []string{"[overlong diagnostic line omitted]\n\\t[REDACTED]"},
+					},
+					{
+						name:      "overlong_continuation_starting_with_spaces_u0009_resolves_short_fold",
+						input:     "foo Bearer abcd\n  \\u0009" + strings.Repeat("x", 262272) + "\n  xy\n",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"Bearer abcd", "xy"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "negative_escaped_ws_only_line_terminates_fold",
+						input:     "foo Bearer abcd\n  \\u0009  \n  efgh\n",
+						steps:     []int{0, 1, 7, 17, 64},
+						preserved: []string{"foo Bearer abcd\n  \\u0009  \n  efgh"},
+						exactFull: true,
+					},
+					{
+						name:      "negative_escaped_newline_prefix_does_not_fold",
+						input:     "foo Bearer abcd\n\\n  efgh\n",
+						steps:     []int{0, 1, 7, 17, 64},
+						preserved: []string{"foo Bearer abcd\n\\n  efgh"},
+						exactFull: true,
+					},
+					{
+						name:      "negative_escaped_tab_short_lt8_stays_preserved",
+						input:     "foo Bearer abcd\n  \\tefg\n",
+						steps:     []int{0, 1, 7, 17, 64},
+						preserved: []string{"foo Bearer abcd\n  \\tefg"},
+						exactFull: true,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						direct := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(tc.input, nil, nil))
+						for _, bad := range tc.forbidden {
+							if strings.Contains(direct, bad) {
+								t.Fatalf("%s direct leaked %q:\n%s", tc.name, bad, direct)
+							}
+						}
+						for _, step := range tc.steps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							writeDiagBoundaryChunks(t, &buf, tc.input, step)
+							got := buf.String()
+							if tc.exactFull && got != direct {
+								t.Fatalf("%s step=%d parity mismatch:\ngot:\n%s\ndirect:\n%s", tc.name, step, got, direct)
+							}
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s step=%d leaked %q:\n%s", tc.name, step, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s step=%d missing %q:\n%s", tc.name, step, keep, got)
+								}
+							}
+						}
+					})
+				}
+
+				t.Run("chunk_split_inside_leading_u0009_on_overlong_continuation", func(t *testing.T) {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+					chunks := []string{
+						"foo Bearer abcd\n  \\",
+						"u0009",
+						strings.Repeat("x", 262272) + "\n",
+						"  xy\n",
+					}
+					for _, ch := range chunks {
+						if _, err := buf.Write([]byte(ch)); err != nil {
+							t.Fatalf("Write: %v", err)
+						}
+					}
+					got := buf.String()
+					if strings.Contains(got, "Bearer abcd") || strings.Contains(got, "xy") {
+						t.Fatalf("leaked across chunk-split u0009 overlong continuation:\n%s", got)
+					}
+					if got != "foo Bearer [REDACTED]\n[overlong diagnostic line omitted]\n  [REDACTED]" {
+						t.Fatalf("unexpected output:\n%s", got)
+					}
+				})
+			})
+		})
+
+		t.Run("25_s17_review_regressions", func(t *testing.T) {
+			t.Run("multiline_rebuild_resolved_short_fold_trimmed_and_crlf", func(t *testing.T) {
+				ml1 := "ML_HEAD\nML_TAIL"
+				ml2 := "OK1_HEAD\nOK1_TAIL"
+				for _, tc := range []struct {
+					name      string
+					input     string
+					secrets   []string
+					steps     []int
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "lf_multiline_prefix_with_resolved_7byte_bearer_and_second_rebuild",
+						input:     "ML_HEAD\nML_TAIL foo Bearer sec1234\n  8\nOK1_HEAD\nOK1_TAIL\n",
+						secrets:   []string{ml1, ml2},
+						steps:     []int{0, 1, 7, 17, 64},
+						forbidden: []string{"ML_HEAD", "ML_TAIL", "Bearer sec1234", "sec1234", "OK1_HEAD", "OK1_TAIL"},
+						preserved: []string{"foo Bearer [REDACTED]\n  [REDACTED]"},
+					},
+					{
+						name:      "crlf_multiline_prefix_with_resolved_7byte_bearer_and_second_rebuild",
+						input:     "ML_HEAD\r\nML_TAIL foo Bearer sec1234\r\n  8\r\nOK1_HEAD\r\nOK1_TAIL\r\n",
+						secrets:   []string{ml1, ml2},
+						steps:     []int{0, 1, 7, 17, 64},
+						forbidden: []string{"ML_HEAD", "ML_TAIL", "Bearer sec1234", "sec1234", "OK1_HEAD", "OK1_TAIL"},
+						preserved: []string{"foo Bearer [REDACTED]\n  [REDACTED]"},
+					},
+					{
+						name:      "lf_multiline_prefix_resolved_fold_precedes_later_line_trigger",
+						input:     "ML_HEAD\nfoo Bearer sec1234\n  8\nML_TAIL\n",
+						secrets:   []string{"  8\nML_TAIL"},
+						steps:     []int{0, 1, 7, 17, 64},
+						forbidden: []string{"Bearer sec1234", "sec1234", "ML_TAIL"},
+						preserved: []string{"ML_HEAD\nfoo Bearer [REDACTED]"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						directSecrets := slices.Clone(tc.secrets)
+						if strings.Contains(tc.input, "\r\n") {
+							for _, s := range tc.secrets {
+								directSecrets = append(directSecrets, strings.ReplaceAll(s, "\n", "\r\n"))
+							}
+						}
+						direct := sanitizeCollectorDiagnosticsWithExporterID(tc.input, directSecrets, nil)
+						for _, bad := range tc.forbidden {
+							if strings.Contains(direct, bad) {
+								t.Fatalf("%s direct leaked %q:\n%s", tc.name, bad, direct)
+							}
+						}
+						for _, step := range tc.steps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.secrets...)
+							writeDiagBoundaryChunks(t, &buf, tc.input, step)
+							got := buf.String()
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s step=%d leaked %q:\n%s", tc.name, step, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s step=%d missing %q:\n%s", tc.name, step, keep, got)
+								}
+							}
+						}
+					})
+				}
+
+				t.Run("eviction_trimmed_prefix_with_resolved_short_fold_and_multiline_secret", func(t *testing.T) {
+					trigHead := "TR18_HEAD_" + strings.Repeat("h", 40)
+					trigTail := "TR18_TAIL_" + strings.Repeat("t", 20)
+					targetLine := "ML_TRIM_PREF foo Bearer sec1234\n"
+					for _, useCRLFTail := range []bool{false, true} {
+						subName := "lf"
+						eol := "\n"
+						if useCRLFTail {
+							subName = "crlf"
+							eol = "\r\n"
+						}
+						t.Run(subName, func(t *testing.T) {
+							for _, step := range []int{0, 1, 17, 64} {
+								var buf boundedDiagBuffer
+								buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "ML_TRIM_PREF foo", trigHead+"\n"+trigTail)
+								padLine := "p18_" + strings.Repeat("x", 1019) + "\n"
+								for buf.retained.Len()+len(padLine) <= collectorMaxDiagBytes-20 {
+									if _, err := buf.Write([]byte(padLine)); err != nil {
+										t.Fatalf("pad write failed: %v", err)
+									}
+								}
+								payload := strings.ReplaceAll(targetLine, "\n", eol) + "  8" + eol + trigHead + eol + trigTail + eol
+								writeDiagBoundaryChunks(t, &buf, payload, step)
+								got := buf.String()
+								for _, bad := range []string{"Bearer sec1234", "sec1234", trigHead, trigTail} {
+									if strings.Contains(got, bad) {
+										t.Fatalf("step=%d leaked %q:\n%s", step, bad, got[max(0, len(got)-300):])
+									}
+								}
+								if !strings.Contains(got, "[REDACTED]") {
+									t.Fatalf("step=%d missing [REDACTED]:\n%s", step, got[max(0, len(got)-300):])
+								}
+							}
+						})
+					}
+				})
+			})
+
+			t.Run("overlongmlspecs_with_apply_resolved_short_fold_meta_shift", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					secret    string
+					input     string
+					steps     []int
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "delta_pos_seg0_overlong_ml_and_unterminated_short_fold",
+						secret:    "  m1\n[overlong diagnostic line omitted]\n  efgh",
+						input:     "foo Bearer ab\n  m1\n  " + strings.Repeat(" ", 262272) + "c\n  efgh",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"Bearer ab", "m1", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n  [REDACTED]\n[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "delta_neg_seg0_overlong_ml_and_unterminated_short_fold",
+						secret:    "  m1\n[overlong diagnostic line omitted]\n  ghijk",
+						input:     "foo Bearer d\\u000a   ef\n  m1\n  " + strings.Repeat(" ", 262272) + "c\n  ghijk",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"d\\u000a   ef", "m1", "ghijk"},
+						preserved: []string{"foo Bearer [REDACTED]\n  [REDACTED]\n[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "delta_neg_middle_seg_non_zero_seg_start",
+						secret:    "  m1\n[overlong diagnostic line omitted]\n  ghijk",
+						input:     "pre_seg0\n" + strings.Repeat("X", 262272) + "\nfoo Bearer d\\u000a   ef\n  m1\n  " + strings.Repeat(" ", 262272) + "c\n  ghijk",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"d\\u000a   ef", "m1", "ghijk"},
+						preserved: []string{"pre_seg0\n[overlong diagnostic line omitted]\nfoo Bearer [REDACTED]\n  [REDACTED]\n[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "delta_neg_extreme_18byte_token_unterminated_overlong",
+						secret:    "  m1\n[overlong diagnostic line omitted]\n[overlong diagnostic line omitted]",
+						input:     "foo Bearer d\\u000d\\u000a   ef\n  m1\n  " + strings.Repeat(" ", 262272) + "c\n  " + strings.Repeat("x", 262272),
+						steps:     []int{0, 4096},
+						forbidden: []string{"d\\u000d\\u000a   ef", "m1"},
+						preserved: []string{"foo Bearer [REDACTED]\n  [REDACTED]\n[overlong diagnostic line omitted]\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "delta_pos_unredacted_prefix_same_line_and_tail_seg",
+						secret:    "OML18E_HEAD\n" + strings.Repeat("B", 262272) + "\nfoo Bearer ab",
+						input:     "OML18E_HEAD\n" + strings.Repeat("B", 262272) + "\nfoo Bearer ab\n  " + strings.Repeat(" ", 262272) + "c\n  ghijk",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"OML18E_HEAD", "Bearer ab", "ghijk"},
+						preserved: []string{"[REDACTED]\n[overlong diagnostic line omitted]\n[REDACTED]\n[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "delta_neg_unredacted_prefix_same_line_with_short_fold",
+						secret:    "OML18F_PREFIX foo Bearer d\\u000a   ef\n  " + strings.Repeat(" ", 262272) + "c\n  ghijk",
+						input:     "OML18F_PREFIX foo Bearer d\\u000a   ef\n  " + strings.Repeat(" ", 262272) + "c\n  ghijk",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"OML18F_PREFIX", "d\\u000a   ef", "ghijk"},
+						preserved: []string{"[REDACTED]"},
+					},
+					{
+						name:      "delta_pos_unredacted_prefix_same_line_with_short_fold",
+						secret:    "OML18G_PREFIX foo Bearer ab\n  " + strings.Repeat(" ", 262272) + "c\n  efgh",
+						input:     "OML18G_PREFIX foo Bearer ab\n  " + strings.Repeat(" ", 262272) + "c\n  efgh",
+						steps:     []int{0, 17, 4096},
+						forbidden: []string{"OML18G_PREFIX", "Bearer ab", "efgh"},
+						preserved: []string{"[REDACTED]"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						for _, step := range tc.steps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.secret)
+							writeDiagBoundaryChunks(t, &buf, tc.input, step)
+							got := buf.String()
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s step=%d leaked %q:\n%s", tc.name, step, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s step=%d missing %q:\n%s", tc.name, step, keep, got)
+								}
+							}
+						}
+					})
+				}
+			})
+
+			t.Run("overlong_backslash_run_chunk_splits", func(t *testing.T) {
+				for _, tc := range []struct {
+					name        string
+					input       string
+					steps       []int
+					forbidden   []string
+					preserved   []string
+					bearerCount int
+				}{
+					{
+						name:      "col0_262k_backslashes_then_t_efgh",
+						input:     "foo Bearer abcd\n" + strings.Repeat("\\", 262272) + "tefgh\n",
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"Bearer abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "spaces_262k_backslashes_then_t_efgh",
+						input:     "foo Bearer abcd\n  " + strings.Repeat("\\", 262272) + "tefgh\n",
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"Bearer abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "spaces_262k_spaces_then_140_backslashes_split_before_t",
+						input:     "foo Bearer abcd\n  " + strings.Repeat(" ", 262144) + strings.Repeat("\\", 140) + "tefgh\n",
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"Bearer abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "col0_262k_backslashes_then_u0009_efgh",
+						input:     "foo Bearer abcd\n" + strings.Repeat("\\", 262272) + "u0009efgh\n",
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"Bearer abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "overlong_bearer_sep_262k_backslashes_then_t_sec12345",
+						input:     "foo Bearer " + strings.Repeat("\\", 262272) + "tsec12345\n  xy\n",
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"sec12345", "xy"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "overlong_fold_gap_after_a_escNL_262k_backslashes_then_t_bcdefgh",
+						input:     "foo Bearer a\\n" + strings.Repeat("\\", 262272) + "tbcdefgh\n  xy\n",
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"Bearer a", "bcdefgh", "xy"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "negative_col0_262k_backslashes_then_x_preserves_abcd",
+						input:     "foo Bearer abcd\n" + strings.Repeat("\\", 262272) + "xefgh\n",
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "negative_col0_262k_backslashes_then_n_preserves_abcd",
+						input:     "foo Bearer abcd\n" + strings.Repeat("\\", 262272) + "nefgh\n",
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "negative_col0_262k_backslashes_at_eof_preserves_abcd",
+						input:     "foo Bearer abcd\n" + strings.Repeat("\\", 262272),
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "negative_140_backslashes_then_r_not_folded_indent",
+						input:     "foo Bearer abcd\n  " + strings.Repeat(" ", 262144) + strings.Repeat("\\", 140) + "refgh\n",
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:        "negative_coexisting_pending_262k_backslashes_then_n_falls_through_to_pending_bearer",
+						input:       "foo Bearer Bearer\n" + strings.Repeat("\\", 262272) + "n" + strings.Repeat("x", 262272) + "\n",
+						steps:       []int{0, 1, 4096},
+						preserved:   []string{"foo Bearer Bearer\n[overlong diagnostic line omitted]"},
+						bearerCount: 2,
+					},
+					{
+						name:      "negative_overlong_fold_gap_after_a_escNL_262k_backslashes_then_x_preserves_xy",
+						input:     "foo Bearer a\\n" + strings.Repeat("\\", 262272) + "xbcdefgh\n  xy\n",
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  xy"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						direct := sanitizeCollectorDiagnosticsWithExporterID(tc.input, nil, nil)
+						for _, bad := range tc.forbidden {
+							if strings.Contains(direct, bad) {
+								t.Fatalf("%s direct leaked %q", tc.name, bad)
+							}
+						}
+						for _, step := range tc.steps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							writeDiagBoundaryChunks(t, &buf, tc.input, step)
+							got := buf.String()
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s step=%d leaked %q:\n%s", tc.name, step, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s step=%d missing %q:\n%s", tc.name, step, keep, got)
+								}
+							}
+							if tc.bearerCount > 0 && strings.Count(got, "Bearer") != tc.bearerCount {
+								t.Fatalf("%s step=%d Bearer count=%d want=%d:\n%s", tc.name, step, strings.Count(got, "Bearer"), tc.bearerCount, got)
+							}
+						}
+					})
+				}
+
+				for _, tc := range []struct {
+					name   string
+					chunks []string
+				}{
+					{
+						name: "explicit_chunk_split_140_bs_before_t",
+						chunks: []string{
+							"foo Bearer abcd\n  " + strings.Repeat(" ", 262144) + strings.Repeat("\\", 140),
+							"tefgh\n",
+						},
+					},
+					{
+						name: "explicit_chunk_split_262k_bs_mid_u0009",
+						chunks: []string{
+							"foo Bearer abcd\n" + strings.Repeat("\\", 262272) + "u0",
+							"009efgh\n",
+						},
+					},
+					{
+						name: "explicit_chunk_split_140_bs_mid_u0009",
+						chunks: []string{
+							"foo Bearer abcd\n  " + strings.Repeat(" ", 262144) + strings.Repeat("\\", 140) + "u0",
+							"009efgh\n",
+						},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+						for _, ch := range tc.chunks {
+							if _, err := buf.Write([]byte(ch)); err != nil {
+								t.Fatalf("Write: %v", err)
+							}
+						}
+						got := buf.String()
+						if got != "foo Bearer [REDACTED]\n[overlong diagnostic line omitted]" {
+							t.Fatalf("%s unexpected output:\n%s", tc.name, got)
+						}
+					})
+				}
+			})
+		})
+
+		t.Run("26_s18_review_regressions", func(t *testing.T) {
+			runParityCases := func(t *testing.T, cases []struct {
+				name      string
+				input     string
+				steps     []int
+				forbidden []string
+				preserved []string
+			}) {
+				t.Helper()
+				for _, tc := range cases {
+					t.Run(tc.name, func(t *testing.T) {
+						direct := sanitizeCollectorDiagnosticsWithExporterID(tc.input, nil, nil)
+						for _, bad := range tc.forbidden {
+							if strings.Contains(direct, bad) {
+								t.Fatalf("%s direct leaked %q", tc.name, bad)
+							}
+						}
+						if len(tc.forbidden) == 0 {
+							for _, keep := range tc.preserved {
+								prefix := strings.Split(keep, "[overlong diagnostic line omitted]")[0]
+								if prefix != "" && !strings.Contains(direct, prefix) {
+									t.Fatalf("%s direct missing preserved prefix %q", tc.name, prefix)
+								}
+							}
+						}
+						for _, step := range tc.steps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							writeDiagBoundaryChunks(t, &buf, tc.input, step)
+							got := buf.String()
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s step=%d leaked %q:\n%s", tc.name, step, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s step=%d missing %q:\n%s", tc.name, step, keep, got)
+								}
+							}
+						}
+					})
+				}
+			}
+
+			t.Run("start_fold_completed_escNL_and_deferred_fold_gap_parity", func(t *testing.T) {
+				runParityCases(t, []struct {
+					name      string
+					input     string
+					steps     []int
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "efgh_escNL_262k_bs_x_matches_direct_boundary_redaction",
+						input:     "foo Bearer abcd\n  efgh\\n" + strings.Repeat("\\", 262272) + "x" + strings.Repeat("z", 100) + "\n",
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"Bearer abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "efgh_escNL_262k_bs_unterminated_matches_direct_boundary_redaction",
+						input:     "foo Bearer abcd\n  efgh\\n" + strings.Repeat("\\", 262272),
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"Bearer abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "efgh_escNL_262k_bs_t_redacts",
+						input:     "foo Bearer abcd\n  efgh\\n" + strings.Repeat("\\", 262272) + "t" + strings.Repeat("z", 100) + "\n",
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"Bearer abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "short_ef_escNL_262k_bs_x_preserves_abcd",
+						input:     "foo Bearer abcd\n  ef\\n" + strings.Repeat("\\", 262272) + "x" + strings.Repeat("z", 100) + "\n",
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "short_ef_escNL_262k_bs_unterminated_preserves_abcd",
+						input:     "foo Bearer abcd\n  ef\\n" + strings.Repeat("\\", 262272),
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "short_ef_escNL_262k_bs_t_gh_redacts_abcd",
+						input:     "foo Bearer abcd\n  ef\\n" + strings.Repeat("\\", 262272) + "tgh" + strings.Repeat("z", 100) + "\n",
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"Bearer abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"},
+					},
+				})
+			})
+
+			t.Run("token_boundary_overlong_backslash_run_parity", func(t *testing.T) {
+				runParityCases(t, []struct {
+					name      string
+					input     string
+					steps     []int
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "efgh_262k_bs_n_gh_redacts_abcd",
+						input:     "foo Bearer abcd\n  efgh" + strings.Repeat("\\", 262272) + "n  gh\n",
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"Bearer abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "efgh_262k_bs_quote_zzz_redacts_abcd",
+						input:     "foo Bearer abcd\n  efgh" + strings.Repeat("\\", 262272) + `"` + strings.Repeat("z", 100) + "\n",
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"Bearer abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "efgh_262k_bs_r_zzz_redacts_abcd",
+						input:     "foo Bearer abcd\n  efgh" + strings.Repeat("\\", 262272) + "r" + strings.Repeat("z", 100) + "\n",
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"Bearer abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "efgh_262k_bs_v_zzz_redacts_abcd",
+						input:     "foo Bearer abcd\n  efgh" + strings.Repeat("\\", 262272) + "v" + strings.Repeat("z", 100) + "\n",
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"Bearer abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "efgh_262k_bs_u000A_zzz_redacts_abcd",
+						input:     "foo Bearer abcd\n  efgh" + strings.Repeat("\\", 262272) + "u000A" + strings.Repeat("z", 100) + "\n",
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"Bearer abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "efgh_262k_bs_u000d_zzz_redacts_abcd",
+						input:     "foo Bearer abcd\n  efgh" + strings.Repeat("\\", 262272) + "u000d" + strings.Repeat("z", 100) + "\n",
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"Bearer abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "padded_140_bs_split_after_efgh_then_quote_redacts_abcd",
+						input:     "foo Bearer abcd\n  efgh" + strings.Repeat("\\", 140) + `"` + strings.Repeat("z", 262272) + "\n",
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"Bearer abcd", "efgh"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "multi_hop_fold_then_262k_bs_n_redacts_abcd",
+						input:     "foo Bearer abcd\n  ef\\n" + strings.Repeat("\\", 262272) + "tgh" + strings.Repeat("\\", 262272) + "n  ij\n",
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"Bearer abcd", "ef", "gh"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "multi_hop_fold_then_262k_bs_n_newline_xy",
+						input:     "foo Bearer abcd\n  ef\\n" + strings.Repeat("\\", 262272) + "tgh" + strings.Repeat("\\", 262272) + "n\n  xy\n",
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"Bearer abcd", "ef", "gh"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]\n  xy"},
+					},
+					{
+						name:      "efgh_262k_bs_n_Bearer_next_line_redacts_both",
+						input:     "foo Bearer abcd\n  efgh" + strings.Repeat("\\", 262272) + "nBearer 12\n  345678\n",
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"Bearer abcd", "efgh", "Bearer 12", "345678"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "negative_ef_262k_bs_n_gh_preserves_abcd",
+						input:     "foo Bearer abcd\n  ef" + strings.Repeat("\\", 262272) + "n  gh\n",
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "negative_a_262k_bs_n_bcdefgh_xy_preserves_xy",
+						input:     "foo Bearer a" + strings.Repeat("\\", 262272) + "n  bcdefgh\n  xy\n",
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  xy"},
+					},
+					{
+						name:      "negative_efgh_262k_bs_x_zzz_preserves_abcd",
+						input:     "foo Bearer abcd\n  efgh" + strings.Repeat("\\", 262272) + "x" + strings.Repeat("z", 100) + "\n",
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "negative_efgh_262k_bs_t_zzz_preserves_abcd",
+						input:     "foo Bearer abcd\n  efgh" + strings.Repeat("\\", 262272) + "t" + strings.Repeat("z", 100) + "\n",
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "negative_efgh_262k_bs_u0009_zzz_preserves_abcd",
+						input:     "foo Bearer abcd\n  efgh" + strings.Repeat("\\", 262272) + "u0009" + strings.Repeat("z", 100) + "\n",
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "negative_efgh_262k_bs_eof_preserves_abcd",
+						input:     "foo Bearer abcd\n  efgh" + strings.Repeat("\\", 262272),
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "negative_efgh_262k_bs_xBearer_12_345678_preserves_both",
+						input:     "foo Bearer abcd\n  efgh" + strings.Repeat("\\", 262272) + "xBearer 12\n  345678\n",
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]\n  345678"},
+					},
+					{
+						name:      "negative_auth_header_sep_fail_clears_explicitness",
+						input:     "Authorization: Bearer \n  " + strings.Repeat("\\", 262272) + "x Bearer ab\n  cd\n",
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"Authorization: Bearer \n[overlong diagnostic line omitted]\n  cd"},
+					},
+				})
+			})
+
+			t.Run("explicit_chunk_splits_and_boundary_cases", func(t *testing.T) {
+				for _, tc := range []struct {
+					name   string
+					chunks []string
+					want   string
+				}{
+					{
+						name: "chunk_split_262k_bs_then_quote",
+						chunks: []string{
+							"foo Bearer abcd\n  efgh" + strings.Repeat("\\", 262272),
+							`"` + strings.Repeat("z", 100) + "\n",
+						},
+						want: "foo Bearer [REDACTED]\n[overlong diagnostic line omitted]",
+					},
+					{
+						name: "chunk_split_262k_bs_mid_u000a",
+						chunks: []string{
+							"foo Bearer abcd\n  efgh" + strings.Repeat("\\", 262272) + "u00",
+							"0a" + strings.Repeat("z", 100) + "\n",
+						},
+						want: "foo Bearer [REDACTED]\n[overlong diagnostic line omitted]",
+					},
+					{
+						name: "chunk_split_efgh_140_bs_mid_n",
+						chunks: []string{
+							"foo Bearer abcd\n  efgh" + strings.Repeat("\\", 140),
+							"n" + strings.Repeat("z", 262272) + "\n",
+						},
+						want: "foo Bearer [REDACTED]\n[overlong diagnostic line omitted]",
+					},
+					{
+						name: "chunk_split_262k_bs_eof_after_u000_negative",
+						chunks: []string{
+							"foo Bearer abcd\n  efgh" + strings.Repeat("\\", 262272) + "u0",
+							"00",
+						},
+						want: "foo Bearer abcd\n[overlong diagnostic line omitted]",
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						direct := sanitizeCollectorDiagnosticsWithExporterID(strings.Join(tc.chunks, ""), nil, nil)
+						if strings.HasPrefix(tc.want, "foo Bearer [REDACTED]") && strings.Contains(direct, "Bearer abcd") {
+							t.Fatalf("%s direct unexpectedly preserved secret: %q", tc.name, direct[:min(60, len(direct))])
+						}
+						if strings.HasPrefix(tc.want, "foo Bearer abcd") && !strings.HasPrefix(direct, "foo Bearer abcd") {
+							t.Fatalf("%s direct unexpectedly redacted: %q", tc.name, direct[:min(60, len(direct))])
+						}
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+						for _, ch := range tc.chunks {
+							if _, err := buf.Write([]byte(ch)); err != nil {
+								t.Fatalf("Write: %v", err)
+							}
+						}
+						got := buf.String()
+						if got != tc.want {
+							t.Fatalf("%s mismatch:\ngot:  %q\nwant: %q", tc.name, got, tc.want)
+						}
+					})
+				}
+			})
+		})
+
+		t.Run("27_s19_review_regressions", func(t *testing.T) {
+			runParityCases := func(t *testing.T, cases []struct {
+				name      string
+				input     string
+				steps     []int
+				forbidden []string
+				preserved []string
+			}) {
+				t.Helper()
+				for _, tc := range cases {
+					t.Run(tc.name, func(t *testing.T) {
+						direct := sanitizeCollectorDiagnosticsWithExporterID(tc.input, nil, nil)
+						for _, bad := range tc.forbidden {
+							if strings.Contains(direct, bad) {
+								t.Fatalf("%s direct leaked %q", tc.name, bad)
+							}
+						}
+						for _, keep := range tc.preserved {
+							if keep == "SECRET_CONT_999" || strings.HasPrefix(keep, "foo Bearer ") {
+								prefix := strings.TrimSuffix(strings.Split(keep, "[overlong diagnostic line omitted]")[0], "\n")
+								if prefix != "" && !strings.Contains(direct, prefix) {
+									t.Fatalf("%s direct missing preserved %q", tc.name, prefix)
+								}
+							}
+						}
+						for _, step := range tc.steps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							writeDiagBoundaryChunks(t, &buf, tc.input, step)
+							got := buf.String()
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s step=%d leaked %q:\n%s", tc.name, step, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s step=%d missing %q:\n%s", tc.name, step, keep, got)
+								}
+							}
+						}
+					})
+				}
+			}
+
+			t.Run("escaped_sep_reset_preserves_canStartBearer_parity", func(t *testing.T) {
+				runParityCases(t, []struct {
+					name      string
+					input     string
+					steps     []int
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "token_single_escNL_Bearer",
+						input:     "foo Bearer 12345678\\nBearer " + strings.Repeat("1", 300000) + "\n  SECRET_CONT_999\n",
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_CONT_999"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "token_single_escTab_Bearer",
+						input:     "foo Bearer 12345678\\tBearer " + strings.Repeat("1", 300000) + "\n  SECRET_CONT_999\n",
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_CONT_999"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "sep_single_escNL_Bearer",
+						input:     "foo Bearer abcd\n  \\nBearer " + strings.Repeat("1", 300000) + "\n  SECRET_CONT_999\n",
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_CONT_999"},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "defer_sep_262k_nBearer",
+						input:     "foo Bearer abcd\n  " + strings.Repeat("\\", 262272) + "nBearer " + strings.Repeat("1", 10000) + "\n  SECRET_CONT_999\n",
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_CONT_999"},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "defer_linestart_262k_nBearer",
+						input:     "foo Bearer abcd\n" + strings.Repeat("\\", 262272) + "nBearer " + strings.Repeat("1", 10000) + "\n  SECRET_CONT_999\n",
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_CONT_999"},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "defer_foldgap_262k_nBearer",
+						input:     "foo Bearer a\\n" + strings.Repeat("\\", 262272) + "nBearer " + strings.Repeat("1", 10000) + "\n  SECRET_CONT_999\n",
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_CONT_999"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "defer_token_262k_u000aBearer",
+						input:     "foo Bearer abcd\n  efgh" + strings.Repeat("\\", 262272) + "u000aBearer " + strings.Repeat("1", 10000) + "\n  SECRET_CONT_999\n",
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"Bearer abcd", "SECRET_CONT_999"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "defer_sep_262k_u000dBearer",
+						input:     "foo Bearer abcd\n  " + strings.Repeat("\\", 262272) + "u000dBearer " + strings.Repeat("1", 10000) + "\n  SECRET_CONT_999\n",
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"SECRET_CONT_999"},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "none_262k_nBearer",
+						input:     "foo" + strings.Repeat("\\", 262272) + "nBearer " + strings.Repeat("1", 10000) + "\n  SECRET_CONT_999\n",
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_CONT_999"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "none_single_escNL_Bearer",
+						input:     "foo\\nBearer " + strings.Repeat("1", 300000) + "\n  SECRET_CONT_999\n",
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_CONT_999"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "none_262k_u000aBearer",
+						input:     "foo" + strings.Repeat("\\", 262272) + "u000aBearer " + strings.Repeat("1", 10000) + "\n  SECRET_CONT_999\n",
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"SECRET_CONT_999"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "negative_defer_sep_262k_xBearer",
+						input:     "foo Bearer abcd\n  " + strings.Repeat("\\", 262272) + "xBearer " + strings.Repeat("1", 10000) + "\n  SECRET_CONT_999\n",
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]\n  SECRET_CONT_999", "SECRET_CONT_999"},
+					},
+					{
+						name:      "negative_defer_linestart_262k_xBearer",
+						input:     "foo Bearer abcd\n" + strings.Repeat("\\", 262272) + "xBearer " + strings.Repeat("1", 10000) + "\n  SECRET_CONT_999\n",
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]\n  SECRET_CONT_999", "SECRET_CONT_999"},
+					},
+					{
+						name:      "negative_defer_foldgap_262k_xBearer",
+						input:     "foo Bearer a\\n" + strings.Repeat("\\", 262272) + "xBearer " + strings.Repeat("1", 10000) + "\n  SECRET_CONT_999\n",
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  SECRET_CONT_999", "SECRET_CONT_999"},
+					},
+					{
+						name:      "negative_none_262k_xBearer",
+						input:     "foo" + strings.Repeat("\\", 262272) + "xBearer " + strings.Repeat("1", 10000) + "\n  SECRET_CONT_999\n",
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  SECRET_CONT_999", "SECRET_CONT_999"},
+					},
+					{
+						name:      "negative_tok_single_xBearer",
+						input:     "foo Bearer 12345678\\xBearer " + strings.Repeat("1", 300000) + "\n  SECRET_CONT_999\n",
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  SECRET_CONT_999", "SECRET_CONT_999"},
+					},
+					{
+						name:      "negative_sep_single_xBearer",
+						input:     "foo Bearer abcd\n  \\xBearer " + strings.Repeat("1", 300000) + "\n  SECRET_CONT_999\n",
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]\n  SECRET_CONT_999", "SECRET_CONT_999"},
+					},
+					{
+						name:      "negative_foldgap_single_xBearer",
+						input:     "foo Bearer a\\n\\xBearer " + strings.Repeat("1", 300000) + "\n  SECRET_CONT_999\n",
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  SECRET_CONT_999", "SECRET_CONT_999"},
+					},
+				})
+			})
+
+			t.Run("bearer_intro_unresolved_backslash_after_escNL_parity", func(t *testing.T) {
+				runParityCases(t, []struct {
+					name      string
+					input     string
+					steps     []int
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "positive_Bearer_escNL_262k_tgh",
+						input:     "foo Bearer a\n  Bearer\\n" + strings.Repeat("\\", 262272) + "tgh" + strings.Repeat("x", 100) + "\n",
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"Bearer a", "Bearer\\n"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "positive_Bearer_escNL_262k_u0009gh",
+						input:     "foo Bearer a\n  Bearer\\n" + strings.Repeat("\\", 262272) + "u0009gh" + strings.Repeat("x", 100) + "\n",
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"Bearer a", "Bearer\\n"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "positive_Bearer_escRN_262k_tgh",
+						input:     "foo Bearer a\n  Bearer\\r\\n" + strings.Repeat("\\", 262272) + "tgh" + strings.Repeat("x", 100) + "\n",
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"Bearer a", "Bearer\\r\\n"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "negative_Bearer_escNL_262k_xgh",
+						input:     "foo Bearer a\n  Bearer\\n" + strings.Repeat("\\", 262272) + "xgh" + strings.Repeat("x", 100) + "\n",
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"foo Bearer a\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "negative_Bearer_escNL_262k_eof",
+						input:     "foo Bearer a\n  Bearer\\n" + strings.Repeat("\\", 262272),
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"foo Bearer a\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "Bearer_escNL_262k_nBearer_next_line",
+						input:     "foo Bearer a\n  Bearer\\n" + strings.Repeat("\\", 262272) + "nBearer " + strings.Repeat("1", 10000) + "\n  SECRET_CONT_999\n",
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"SECRET_CONT_999"},
+						preserved: []string{"foo Bearer a\n[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+				})
+
+				t.Run("explicit_chunk_split_Bearer_escNL_140_bs_then_tgh", func(t *testing.T) {
+					chunks := []string{
+						"foo Bearer a\n  Bearer\\n" + strings.Repeat("\\", 140),
+						"tgh" + strings.Repeat("x", 262272) + "\n",
+					}
+					direct := sanitizeCollectorDiagnosticsWithExporterID(strings.Join(chunks, ""), nil, nil)
+					if strings.Contains(direct, "Bearer a") {
+						t.Fatalf("direct unexpectedly preserved secret: %q", direct[:min(60, len(direct))])
+					}
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+					for _, ch := range chunks {
+						if _, err := buf.Write([]byte(ch)); err != nil {
+							t.Fatalf("Write: %v", err)
+						}
+					}
+					if got, want := buf.String(), "foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"; got != want {
+						t.Fatalf("mismatch:\ngot:  %q\nwant: %q", got, want)
+					}
+				})
+			})
+		})
+
+		t.Run("28_s20_review_regressions", func(t *testing.T) {
+			runChunkParity := func(t *testing.T, cases []struct {
+				name      string
+				chunks    []string
+				steps     []int
+				forbidden []string
+				preserved []string
+			}) {
+				t.Helper()
+				for _, tc := range cases {
+					t.Run(tc.name, func(t *testing.T) {
+						full := strings.Join(tc.chunks, "")
+						direct := sanitizeCollectorDiagnosticsWithExporterID(full, nil, nil)
+						for _, bad := range tc.forbidden {
+							if strings.Contains(direct, bad) {
+								t.Fatalf("%s direct leaked %q", tc.name, bad)
+							}
+						}
+						for _, keep := range tc.preserved {
+							if strings.HasPrefix(keep, "SECRET_") || strings.HasPrefix(keep, "  ") || strings.HasPrefix(keep, "qk") {
+								if !strings.Contains(direct, keep) {
+									t.Fatalf("%s direct missing preserved %q", tc.name, keep)
+								}
+							} else if strings.HasPrefix(keep, "foo Bearer ") {
+								prefix := strings.TrimSuffix(strings.Split(keep, "[overlong diagnostic line omitted]")[0], "\n")
+								if prefix != "" && !strings.Contains(direct, prefix) {
+									t.Fatalf("%s direct missing preserved %q", tc.name, prefix)
+								}
+							}
+						}
+						verifyGot := func(label, got string) {
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s %s leaked %q:\n%s", tc.name, label, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s %s missing %q:\n%s", tc.name, label, keep, got)
+								}
+							}
+						}
+						if len(tc.chunks) > 1 {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							for _, ch := range tc.chunks {
+								if _, err := buf.Write([]byte(ch)); err != nil {
+									t.Fatalf("Write: %v", err)
+								}
+							}
+							verifyGot("chunks", buf.String())
+						}
+						for _, step := range tc.steps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							writeDiagBoundaryChunks(t, &buf, full, step)
+							verifyGot(fmt.Sprintf("step=%d", step), buf.String())
+						}
+					})
+				}
+			}
+
+			t.Run("p1_1_overlongBSIntro_direct_backslash_sep", func(t *testing.T) {
+				runChunkParity(t, []struct {
+					name      string
+					chunks    []string
+					steps     []int
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "auth_bearer_262k_bs_t_folded_tok_line2",
+						chunks:    []string{"Authorization: Bearer" + strings.Repeat("\\", 262272), "t12345678\n  SECRET_LEAK_99\n"},
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"SECRET_LEAK_99"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "auth_bearer_262k_bs_t_eol_then_unindented_tok",
+						chunks:    []string{"Authorization: Bearer" + strings.Repeat("\\", 262272), "t\nSECRET_LEAK_99\n"},
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"SECRET_LEAK_99"},
+						preserved: []string{"[overlong diagnostic line omitted]\n[REDACTED]"},
+					},
+					{
+						name:      "step1_auth_bearer_262k_bs_n_folded_tok_line2",
+						chunks:    []string{"Authorization: Bearer" + strings.Repeat("\\", 262272) + "n12345678\n  SECRET_LEAK_STEP1\n"},
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"SECRET_LEAK_STEP1"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "step1_foo_bearer_262k_bs_t_eol_then_unindented_tok",
+						chunks:    []string{"foo Bearer" + strings.Repeat("\\", 262272) + "t\nSECRET_LEAK_STEP1\n"},
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"SECRET_LEAK_STEP1"},
+						preserved: []string{"[overlong diagnostic line omitted]\n[REDACTED]"},
+					},
+					{
+						name:      "sep_none_Bearer_1100_bs_t_folded_tok_line2",
+						chunks:    []string{"foo " + strings.Repeat(" ", 262144) + "Bearer" + strings.Repeat("\\", 1100), "t\n  SECRET_LEAK_NONE\n"},
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"SECRET_LEAK_NONE"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "sep_Bearer_1100_bs_t_eol_line2",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer" + strings.Repeat("\\", 1100), "t\n  SECRET_LEAK_SEP\n"},
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"SECRET_LEAK_SEP"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "token_eq_Bearer_1100_bs_t_eol_line2",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "=Bearer" + strings.Repeat("\\", 1100), "t\n  SECRET_LEAK_TOK\n"},
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"SECRET_LEAK_TOK"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "foldGap_Bearer_1100_bs_t_eol_line2",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "ab\\n  Bearer" + strings.Repeat("\\", 1100), "t\n  SECRET_LEAK_GAP\n"},
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"SECRET_LEAK_GAP"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "sep_Bearer_1100_bs_u000_split_9_line2",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer" + strings.Repeat("\\", 1100) + "u000", "9\n  SECRET_LEAK_U0009\n"},
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"SECRET_LEAK_U0009"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "negative_auth_bearer_262k_bs_x_line2",
+						chunks:    []string{"Authorization: Bearer" + strings.Repeat("\\", 262272), "x\n  SECRET_KEEP_99\n"},
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"  SECRET_KEEP_99", "[overlong diagnostic line omitted]\n  SECRET_KEEP_99"},
+					},
+					{
+						name:      "negative_sep_Bearer_1100_bs_eof_line2",
+						chunks:    []string{"foo Bearer abcd\n  " + strings.Repeat(" ", 262144) + "Bearer" + strings.Repeat("\\", 1100)},
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "negative_sep_Bearer_1100_bs_x_preserves_abcd",
+						chunks:    []string{"foo Bearer abcd\n  " + strings.Repeat(" ", 262144) + "Bearer" + strings.Repeat("\\", 1100), "x" + strings.Repeat("z", 100) + "\n"},
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"foo Bearer abcd\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "positive_sep_Bearer_1100_bs_quote_redacts_abcd",
+						chunks:    []string{"foo Bearer abcd\n  " + strings.Repeat(" ", 262144) + "Bearer" + strings.Repeat("\\", 1100), `"` + strings.Repeat("z", 100) + "\n"},
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"Bearer abcd"},
+						preserved: []string{"foo Bearer [REDACTED]\n[overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "negative_none_262k_bs_x_preserves_yy",
+						chunks:    []string{"foo " + strings.Repeat(" ", 262144) + "Bearer" + strings.Repeat("\\", 1100), "x\n  yy\n"},
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"  yy", "[overlong diagnostic line omitted]\n  yy"},
+					},
+				})
+			})
+
+			t.Run("p1_2_finish_overlong_trailing_short_bearer_tighter_min", func(t *testing.T) {
+				runChunkParity(t, []struct {
+					name      string
+					chunks    []string
+					steps     []int
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "overlong_sep_Bearer_escNL_140_bs_t_xy_then_z",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer\\n" + strings.Repeat("\\", 140), "tx\n  y\n"},
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"  y"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "single_write_overlong_sep_Bearer_escNL_140_bs_t_x_then_y",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer\\n" + strings.Repeat("\\", 140) + "tx\n  y\n"},
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"  y"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "negative_overlong_sep_Bearer_escNL_140_bs_t_empty_short_line2",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer\\n" + strings.Repeat("\\", 140) + "t\n  y\n"},
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"  y", "[overlong diagnostic line omitted]\n  y"},
+					},
+					{
+						name:      "positive_nonPEMTail_full_0_not_weakened_by_trailingShortBearerMin",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer 12345678\n  y\n"},
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"  y"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+				})
+			})
+
+			t.Run("p1_3_fold_gap_at_eol_pending_bearer_parity", func(t *testing.T) {
+				runChunkParity(t, []struct {
+					name      string
+					chunks    []string
+					steps     []int
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "sep_Bearer_escNL_1100_bs_t_eol_line2",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer\\n" + strings.Repeat("\\", 1100), "t\n  SECRET_LEAK_ESCNL1\n"},
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"SECRET_LEAK_ESCNL1"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "single_write_sep_Bearer_escNL_1100_bs_t_eol_line2",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer\\n" + strings.Repeat("\\", 1100) + "t\n  SECRET_LEAK_ESCNL1\n"},
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"SECRET_LEAK_ESCNL1"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "sep_Bearer_escNL_1100_bs_t_eol_unindented_line2",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer\\n" + strings.Repeat("\\", 1100) + "t\nSECRET_LEAK_ESCNL1\n"},
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"SECRET_LEAK_ESCNL1"},
+						preserved: []string{"[overlong diagnostic line omitted]\n[REDACTED]"},
+					},
+					{
+						name:      "sep_Auth_colon_Bearer_escNL_1100_bs_t_eol_explicit_y",
+						chunks:    []string{"Authorization:\n  " + strings.Repeat(" ", 262144) + "Bearer\\n" + strings.Repeat("\\", 1100), "t\n  y\n"},
+						steps:     []int{0, 1, 4096},
+						forbidden: []string{"  y"},
+						preserved: []string{"Authorization:\n[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "negative_Bearer_escNL_1100_bs_t_eol_short_xy",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer\\n" + strings.Repeat("\\", 1100) + "t\n  xy\n"},
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"  xy", "[overlong diagnostic line omitted]\n  xy"},
+					},
+					{
+						name:      "negative_abcdef_escNL_1100_bs_t_eol_short_xy",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "abcdef\\n" + strings.Repeat("\\", 1100) + "t\n  xy\n"},
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"  xy", "[overlong diagnostic line omitted]\n  xy"},
+					},
+					{
+						name:      "negative_ab_escNL_1100_bs_t_eol_123456",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "ab\\n" + strings.Repeat("\\", 1100) + "t\n  123456\n"},
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"  123456", "[overlong diagnostic line omitted]\n  123456"},
+					},
+					{
+						name:      "negative_x_dash_Bearer_escNL_1100_bs_t_eol",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "x-Bearer\\n" + strings.Repeat("\\", 1100) + "t\n  SECRET_KEEP_99\n"},
+						steps:     []int{0, 1, 4096},
+						preserved: []string{"  SECRET_KEEP_99", "[overlong diagnostic line omitted]\n  SECRET_KEEP_99"},
+					},
+				})
+			})
+
+			t.Run("lane1_p2_inline_pem_before_auth_array_bracket_parity", func(t *testing.T) {
+				runChunkParity(t, []struct {
+					name      string
+					chunks    []string
+					steps     []int
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "inline_pem_before_bracket_preserves_qk",
+						chunks:    []string{"\"Authorization\":\n  -----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY----- [\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"\"Authorization\":\n  [REDACTED_PRIVATE_KEY] [\n  \"Bearer qk\""},
+					},
+					{
+						name:      "inline_pem_before_bracket_elem_preserves_qk",
+						chunks:    []string{"\"Authorization\":\n  -----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY----- [\"other\",\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"\"Authorization\":\n  [REDACTED_PRIVATE_KEY] [\"other\",\n  \"Bearer qk\""},
+					},
+					{
+						name:      "positive_json_string_quoted_pem_inside_array_redacts_qk",
+						chunks:    []string{"\"Authorization\":\n  [\"-----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY-----\",\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"qk"},
+						preserved: []string{"\"Authorization\":\n  [\"[REDACTED_PRIVATE_KEY]\",\n  \"Bearer [REDACTED]\""},
+					},
+				})
+			})
+		})
+
+		t.Run("29_s21_review_regressions", func(t *testing.T) {
+			runChunkParity := func(t *testing.T, cases []struct {
+				name      string
+				chunks    []string
+				steps     []int
+				forbidden []string
+				preserved []string
+			}) {
+				t.Helper()
+				for _, tc := range cases {
+					t.Run(tc.name, func(t *testing.T) {
+						full := strings.Join(tc.chunks, "")
+						direct := sanitizeCollectorDiagnosticsWithExporterID(full, nil, nil)
+						for _, bad := range tc.forbidden {
+							if strings.Contains(direct, bad) {
+								t.Fatalf("%s direct leaked %q", tc.name, bad)
+							}
+						}
+						for _, keep := range tc.preserved {
+							if idx := strings.Index(keep, "[overlong diagnostic line omitted]"); idx >= 0 {
+								suffix := strings.TrimPrefix(keep[idx+len("[overlong diagnostic line omitted]"):], "\n")
+								if strings.Contains(keep, "[REDACTED_PRIVATE_KEY]") {
+									var normalBuf boundedDiagBuffer
+									normalBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+									_, _ = normalBuf.Write([]byte(strings.ReplaceAll(full, strings.Repeat(" ", 262144), "")))
+									normalOut := normalBuf.String()
+									if suffix != "" && !strings.Contains(normalOut, suffix) {
+										t.Fatalf("%s non-overlong baseline missing %q:\n%s", tc.name, suffix, normalOut)
+									}
+									continue
+								}
+								wantDirect := suffix
+								if len(tc.forbidden) > 0 && strings.Contains(suffix, "[REDACTED]") {
+									wantDirect = "[REDACTED]"
+								}
+								if wantDirect != "" && !strings.Contains(direct, wantDirect) {
+									t.Fatalf("%s direct missing %q", tc.name, wantDirect)
+								}
+							} else if !strings.Contains(direct, keep) {
+								t.Fatalf("%s direct missing preserved %q", tc.name, keep)
+							}
+						}
+						verifyGot := func(label, got string) {
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s %s leaked %q:\n%s", tc.name, label, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s %s missing %q:\n%s", tc.name, label, keep, got)
+								}
+							}
+						}
+						if len(tc.chunks) > 1 {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							for _, ch := range tc.chunks {
+								if _, err := buf.Write([]byte(ch)); err != nil {
+									t.Fatalf("Write: %v", err)
+								}
+							}
+							verifyGot("chunks", buf.String())
+						}
+						for _, step := range tc.steps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							writeDiagBoundaryChunks(t, &buf, full, step)
+							verifyGot(fmt.Sprintf("step=%d", step), buf.String())
+						}
+					})
+				}
+			}
+
+			t.Run("p1_1_fold_gap_pending_bearer_and_outer_fold_parity", func(t *testing.T) {
+				runChunkParity(t, []struct {
+					name      string
+					chunks    []string
+					steps     []int
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "lane1_foldGapPendingBearer_escNL_indented_cont",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer\\n  \\n" + strings.Repeat(" ", 600) + "12345678\n  SECRET_CONT_999\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_CONT_999"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "lane1_foldGapPendingBearer_escNL_unindented_next_line_preserved",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer\\n  \\n" + strings.Repeat(" ", 600) + "12345678\nSECRET_CONT_999\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\nSECRET_CONT_999"},
+					},
+					{
+						name:      "lane1_foldGapPendingBearer_raw_CR_indented_cont",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer\\n  \r" + strings.Repeat(" ", 600) + "12345678\n  SECRET_CONT_999\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_CONT_999"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "lane1_foldGapPendingBearer_chunk_split_1100_bs_n_12345678",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer\\n" + strings.Repeat("\\", 1100), "n12345678\n  SECRET_CONT_999\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_CONT_999"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "lane1_auth_colon_foldGapPendingBearer_escNL_y",
+						chunks:    []string{"Authorization:\n  " + strings.Repeat(" ", 262144) + "Bearer\\n  \\n\n  y\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"  y"},
+						preserved: []string{"Authorization:\n[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "lane1_auth_colon_foldGapPendingBearer_raw_CR_y",
+						chunks:    []string{"Authorization:\n  " + strings.Repeat(" ", 262144) + "Bearer\\n  \r\n  y\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"  y"},
+						preserved: []string{"Authorization:\n[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "lane1_auth_colon_foldGapPendingBearer_chunk_split_1100_bs_n_y",
+						chunks:    []string{"Authorization:\n  " + strings.Repeat(" ", 262144) + "Bearer\\n" + strings.Repeat("\\", 1100), "n\n  y\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"  y"},
+						preserved: []string{"Authorization:\n[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "lane4_sep_Bearer_escNL_1100_bs_n_line2",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer\\n" + strings.Repeat("\\", 1100), "n\n  SECRET_CONT_1100N\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_CONT_1100N"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "lane4_sep_Bearer_escNL_1100_bs_r_line2",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer\\n" + strings.Repeat("\\", 1100), "r\n  SECRET_CONT_1100R\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_CONT_1100R"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "lane4_sep_Bearer_escNL_1100_bs_u000a_line2",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer\\n" + strings.Repeat("\\", 1100), "u000a\n  SECRET_CONT_1100U\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_CONT_1100U"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "lane4_sep_Bearer_escCRLF_1100_bs_n_line2",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer\\r\\n" + strings.Repeat("\\", 1100), "n\n  SECRET_CONT_CRLF\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_CONT_CRLF"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "lane4_sep_Bearer_escNL_140_bs_n_1100_spaces_line2",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer\\n" + strings.Repeat("\\", 140), "n" + strings.Repeat(" ", 1100) + "\n  SECRET_CONT_140SP\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_CONT_140SP"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "lane4_token_eq_Bearer_escNL_1100_bs_n_line2",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "=Bearer\\n" + strings.Repeat("\\", 1100), "n\n  SECRET_CONT_TOK_EQ\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_CONT_TOK_EQ"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "outer_tok_eq_Bearer_ge8_escNL_1100_bs_n_preserved",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "tok=Bearer\\n" + strings.Repeat("\\", 1100), "n\n  SECRET_KEEP_TOK_EQ\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  SECRET_KEEP_TOK_EQ"},
+					},
+					{
+						name:      "lane4_foldGap_ab_Bearer_escNL_1100_bs_n_preserved",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "ab\\n  Bearer\\n" + strings.Repeat("\\", 1100), "n\n  SECRET_KEEP_GAP_NL\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  SECRET_KEEP_GAP_NL"},
+					},
+					{
+						name:      "foldGap_ab_Bearer_split_after_single_bs_escNL_1100_preserved",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "ab\\n  Bearer\\", "n" + strings.Repeat("\\", 1100) + "n\n  SECRET_KEEP_GAP_NL2\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  SECRET_KEEP_GAP_NL2"},
+					},
+					{
+						name:      "foldGap_ab_Bearer_escT_starts_new_intro_redacted",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "ab\\n  Bearer\\t\n  SECRET_TAB_NEW_INTRO\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_TAB_NEW_INTRO"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "foldGap_a_Bearer_below_8_starts_new_intro_redacted",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "a\\n  Bearer\\n  \\n  12345678\n  SECRET_A_NEW_INTRO\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_A_NEW_INTRO"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "negative_ab_escNL_escNL_no_Bearer_preserved",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "ab\\n  \\n" + strings.Repeat(" ", 600) + "\n  SECRET_KEEP_AB_NL\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  SECRET_KEEP_AB_NL"},
+					},
+				})
+			})
+
+			t.Run("p1_2_overlong_ws_prefixed_auth_array_continuation", func(t *testing.T) {
+				runChunkParity(t, []struct {
+					name      string
+					chunks    []string
+					steps     []int
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "auth_overlong_ws_bracket_then_Bearer_qk",
+						chunks:    []string{"\"Authorization\":\n  " + strings.Repeat(" ", 262144) + "[\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"qk"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  \"Bearer [REDACTED]\""},
+					},
+					{
+						name:      "auth_overlong_ws_bracket_262k_after_then_Bearer_qk",
+						chunks:    []string{"\"Authorization\":\n  [" + strings.Repeat(" ", 262144) + "\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"qk"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  \"Bearer [REDACTED]\""},
+					},
+					{
+						name:      "auth_overlong_ws_bracket_elem_crlf_then_Bearer_qk",
+						chunks:    []string{"\"Authorization\":\n  " + strings.Repeat(" ", 262144) + "[\"safe1\",\r\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"qk"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  \"Bearer [REDACTED]\""},
+					},
+					{
+						name:      "auth_overlong_escaped_ws_prefix_plain_qk_preserved",
+						chunks:    []string{"\"Authorization\":\n  \\t" + strings.Repeat(" ", 262144) + "[\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  \"Bearer qk\""},
+					},
+					{
+						name:      "auth_overlong_escaped_ws_prefix_escaped_qk_redacted",
+						chunks:    []string{"\"Authorization\":\n  \\t" + strings.Repeat(" ", 262144) + "[\n  \\\"Bearer qk\\\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"qk"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  \\\"Bearer [REDACTED]\\\""},
+					},
+					{
+						name:      "auth_eq_overlong_ws_bracket_then_Bearer_qk",
+						chunks:    []string{"Authorization=\n  " + strings.Repeat(" ", 262144) + "[\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"qk"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  \"Bearer [REDACTED]\""},
+					},
+					{
+						name:      "auth_overlong_ws_bracket_5000_spaces_single_elem_redacted",
+						chunks:    []string{"\"Authorization\":\n  " + strings.Repeat(" ", 262144) + "[" + strings.Repeat(" ", 5000) + "\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"qk"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  \"Bearer [REDACTED]\""},
+					},
+					{
+						name:      "auth_overlong_ws_bracket_5000_spaces_second_elem_preserved",
+						chunks:    []string{"\"Authorization\":\n  " + strings.Repeat(" ", 262144) + "[" + strings.Repeat(" ", 5000) + "\n  \"safe\", \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  \"safe\", \"Bearer qk\""},
+					},
+					{
+						name:      "negative_benign_before_overlong_bracket_preserves_qk",
+						chunks:    []string{"\"Authorization\":\n  benign " + strings.Repeat(" ", 262144) + "[\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  \"Bearer qk\""},
+					},
+					{
+						name:      "negative_nested_second_bracket_after_overflow_preserves_qk",
+						chunks:    []string{"\"Authorization\":\n  " + strings.Repeat(" ", 262144) + "[\"x\", " + strings.Repeat(" ", 1500) + "[\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  \"Bearer qk\""},
+					},
+					{
+						name:      "negative_double_backslash_ws_before_overlong_bracket_preserves_qk",
+						chunks:    []string{"\"Authorization\":\n  \\\\n" + strings.Repeat(" ", 262144) + "[\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  \"Bearer qk\""},
+					},
+				})
+			})
+		})
+
+		t.Run("30_s22_review_regressions", func(t *testing.T) {
+			runChunkParity := func(t *testing.T, cases []struct {
+				name      string
+				chunks    []string
+				steps     []int
+				forbidden []string
+				preserved []string
+			}) {
+				t.Helper()
+				for _, tc := range cases {
+					t.Run(tc.name, func(t *testing.T) {
+						full := strings.Join(tc.chunks, "")
+						direct := sanitizeCollectorDiagnosticsWithExporterID(full, nil, nil)
+						for _, bad := range tc.forbidden {
+							if strings.Contains(direct, bad) {
+								t.Fatalf("%s direct leaked %q", tc.name, bad)
+							}
+						}
+						for _, keep := range tc.preserved {
+							if idx := strings.Index(keep, "[overlong diagnostic line omitted]"); idx >= 0 {
+								suffix := strings.TrimPrefix(keep[idx+len("[overlong diagnostic line omitted]"):], "\n")
+								if strings.Contains(keep, "[REDACTED_PRIVATE_KEY]") {
+									var normalBuf boundedDiagBuffer
+									normalBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+									_, _ = normalBuf.Write([]byte(strings.ReplaceAll(full, strings.Repeat(" ", 262144), "")))
+									normalOut := normalBuf.String()
+									if suffix != "" && !strings.Contains(normalOut, suffix) {
+										t.Fatalf("%s non-overlong baseline missing %q:\n%s", tc.name, suffix, normalOut)
+									}
+									continue
+								}
+								wantDirect := suffix
+								if len(tc.forbidden) > 0 && strings.Contains(suffix, "[REDACTED]") {
+									wantDirect = "[REDACTED]"
+								}
+								if wantDirect != "" && !strings.Contains(direct, wantDirect) {
+									t.Fatalf("%s direct missing %q", tc.name, wantDirect)
+								}
+							} else if !strings.Contains(direct, keep) {
+								t.Fatalf("%s direct missing preserved %q", tc.name, keep)
+							}
+						}
+						verifyGot := func(label, got string) {
+							for _, bad := range tc.forbidden {
+								if strings.Contains(got, bad) {
+									t.Fatalf("%s %s leaked %q:\n%s", tc.name, label, bad, got)
+								}
+							}
+							for _, keep := range tc.preserved {
+								if !strings.Contains(got, keep) {
+									t.Fatalf("%s %s missing %q:\n%s", tc.name, label, keep, got)
+								}
+							}
+						}
+						if len(tc.chunks) > 1 {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							for _, ch := range tc.chunks {
+								if _, err := buf.Write([]byte(ch)); err != nil {
+									t.Fatalf("Write: %v", err)
+								}
+							}
+							verifyGot("chunks", buf.String())
+						}
+						for _, step := range tc.steps {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							writeDiagBoundaryChunks(t, &buf, full, step)
+							verifyGot(fmt.Sprintf("step=%d", step), buf.String())
+						}
+					})
+				}
+			}
+
+			t.Run("p1_1_bearer_straddle_limit_fold_gap_promotion", func(t *testing.T) {
+				runChunkParity(t, []struct {
+					name      string
+					chunks    []string
+					steps     []int
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "straddle_limit_57_bs_n_line2",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer\\n" + strings.Repeat("\\", overlongCarryReserveBytes-7), "n\n  SECRET_STRADDLE\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_STRADDLE"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "straddle_limit_57_bs_n123456789012_line2",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer\\n" + strings.Repeat("\\", overlongCarryReserveBytes-7), "n123456789012\n  SECRET_STRADDLE\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_STRADDLE"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "straddle_limit_57_bs_n_explicit_auth_y",
+						chunks:    []string{"Authorization:\n  " + strings.Repeat(" ", 262144) + "Bearer\\n" + strings.Repeat("\\", overlongCarryReserveBytes-7), "n\n  y\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"  y"},
+						preserved: []string{"Authorization:\n[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "straddle_limit_55_bs_crlf_n_line2",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "Bearer\\r\\n" + strings.Repeat("\\", overlongCarryReserveBytes-9), "n\n  SECRET_STRADDLE\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_STRADDLE"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+				})
+			})
+
+			t.Run("p1_2_overlong_bracket_inline_pem_parity", func(t *testing.T) {
+				runChunkParity(t, []struct {
+					name      string
+					chunks    []string
+					steps     []int
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "quoted_hdr_overlong_bracket_inline_pem_comma_qk",
+						chunks:    []string{"\"Authorization\":\n  " + strings.Repeat(" ", 262144) + "[\"-----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY-----\",\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"qk"},
+						preserved: []string{"[REDACTED_PRIVATE_KEY] [overlong diagnostic line omitted]\n  \"Bearer [REDACTED]\""},
+					},
+					{
+						name:      "quoted_hdr_overlong_bracket_safe_and_inline_pem_comma_qk",
+						chunks:    []string{"\"Authorization\":\n  " + strings.Repeat(" ", 262144) + "[\"a\", \"-----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY-----\",\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"qk"},
+						preserved: []string{"[REDACTED_PRIVATE_KEY] [overlong diagnostic line omitted]\n  \"Bearer [REDACTED]\""},
+					},
+					{
+						name:      "quoted_hdr_escaped_ws_overlong_bracket_escaped_pem_comma_escaped_qk_redacted",
+						chunks:    []string{"\"Authorization\":\n  \\t" + strings.Repeat(" ", 262144) + "[\\\"-----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY-----\\\",\n  \\\"Bearer qk\\\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"qk"},
+						preserved: []string{"[REDACTED_PRIVATE_KEY] [overlong diagnostic line omitted]\n  \\\"Bearer [REDACTED]\\\""},
+					},
+					{
+						name:      "quoted_hdr_escaped_ws_overlong_bracket_escaped_pem_comma_plain_qk_preserved",
+						chunks:    []string{"\"Authorization\":\n  \\t" + strings.Repeat(" ", 262144) + "[\\\"-----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY-----\\\",\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[REDACTED_PRIVATE_KEY] [overlong diagnostic line omitted]\n  \"Bearer qk\""},
+					},
+					{
+						name:      "negative_pem_before_overlong_bracket_preserves_qk",
+						chunks:    []string{"\"Authorization\":\n  " + strings.Repeat(" ", 262144) + "-----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY----- [\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[REDACTED_PRIVATE_KEY] [overlong diagnostic line omitted]\n  \"Bearer qk\""},
+					},
+					{
+						name:      "negative_unquoted_pem_inside_overlong_bracket_preserves_qk",
+						chunks:    []string{"\"Authorization\":\n  " + strings.Repeat(" ", 262144) + "[-----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY-----,\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[REDACTED_PRIVATE_KEY] [overlong diagnostic line omitted]\n  \"Bearer qk\""},
+					},
+					{
+						name:      "negative_unclosed_quoted_pem_inside_overlong_bracket_suppresses_line3",
+						chunks:    []string{"\"Authorization\":\n  " + strings.Repeat(" ", 262144) + "[\"-----BEGIN PRIVATE KEY-----abc\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"qk"},
+						preserved: []string{"[REDACTED_PRIVATE_KEY] [overlong diagnostic line omitted]"},
+					},
+					{
+						name:      "negative_closed_bracket_inline_pem_preserves_qk",
+						chunks:    []string{"\"Authorization\":\n  " + strings.Repeat(" ", 262144) + "[\"-----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY-----\"]\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[REDACTED_PRIVATE_KEY] [overlong diagnostic line omitted]\n  \"Bearer qk\""},
+					},
+				})
+			})
+
+			t.Run("p2_1_bracket_tail_overflow_fails_closed", func(t *testing.T) {
+				runChunkParity(t, []struct {
+					name      string
+					chunks    []string
+					steps     []int
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "exact_1024_window_with_cr_valid_bracket_redacts_qk",
+						chunks:    []string{"\"Authorization\":\n  " + strings.Repeat(" ", 262144) + "[" + strings.Repeat(" ", 1018) + "\"a\",\r\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"qk"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  \"Bearer [REDACTED]\""},
+					},
+					{
+						name:      "nested_bracket_after_1024_bytes_with_cr_fails_closed",
+						chunks:    []string{"\"Authorization\":\n  " + strings.Repeat(" ", 262144) + "[\"x\"," + strings.Repeat(" ", 1018) + "[\r\n  \"Bearer qk\"\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  \"Bearer qk\""},
+					},
+				})
+			})
+
+			t.Run("p2_2_nonPEMTail_does_not_reopen_outer_consumed_bearer", func(t *testing.T) {
+				runChunkParity(t, []struct {
+					name      string
+					chunks    []string
+					steps     []int
+					forbidden []string
+					preserved []string
+				}{
+					{
+						name:      "foldGap_ab_Bearer_esc_f",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "ab\\n  Bearer\\f\n  SECRET_LEAK_FF\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  SECRET_LEAK_FF"},
+					},
+					{
+						name:      "foldGap_ab_Bearer_esc_v",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "ab\\n  Bearer\\v\n  SECRET_LEAK_VT\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  SECRET_LEAK_VT"},
+					},
+					{
+						name:      "foldGap_ab_Bearer_raw_ff",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "ab\\n  Bearer\f\n  SECRET_LEAK_RAWFF\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  SECRET_LEAK_RAWFF"},
+					},
+					{
+						name:      "foldGap_ab_Bearer_esc_u000b",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "ab\\n  Bearer\\u000b\n  SECRET_LEAK_UB\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  SECRET_LEAK_UB"},
+					},
+					{
+						name:      "token_tok_eq_Bearer_esc_f",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "tok=Bearer\\f\n  SECRET_LEAK_TOKFF\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  SECRET_LEAK_TOKFF"},
+					},
+					{
+						name:      "foldGap_ab_Bearer_u000d_u000a_t",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "ab\\n  Bearer\\u000d\\u000a\\t\n  SECRET_TAB_UD\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  SECRET_TAB_UD"},
+					},
+					{
+						name:      "foldGap_ab_Bearer_escNL_escNL_eol",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "ab\\n  Bearer\\n  \\n\n  SECRET_AB_NL2\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  SECRET_AB_NL2"},
+					},
+					{
+						name:      "foldGap_ab_Bearer_escCRLF_t_eol",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "ab\\n  Bearer\\r\\n\\t\n  SECRET_RN_T\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  SECRET_RN_T"},
+					},
+					{
+						name:      "foldGap_ab_Bearer_esc_f_123_preserves_short_cont",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "ab\\n  Bearer\\f123\n  123456\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  123456"},
+					},
+					{
+						name:      "foldGap_ab_Bearer_esc_f_followed_by_real_Bearer_redacts",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "ab\\n  Bearer\\f Bearer \n  SECRET_REAL_INTRO\n"},
+						steps:     []int{0, 1, 7, 4096},
+						forbidden: []string{"SECRET_REAL_INTRO"},
+						preserved: []string{"[overlong diagnostic line omitted]\n  [REDACTED]"},
+					},
+					{
+						name:      "word_prefixed_fooBearer_1018_spaces_preserves",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "fooBearer" + strings.Repeat(" ", 1018) + "\n  SECRET_TAIL_BOUNDARY\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  SECRET_TAIL_BOUNDARY"},
+					},
+					{
+						name:      "foldGap_ab_Bearer_escNL_escT_preserves",
+						chunks:    []string{"foo Bearer " + strings.Repeat(" ", 262144) + "ab\\n  Bearer\\n\\t\n  SECRET_AB_NLT\n"},
+						steps:     []int{0, 1, 7, 4096},
+						preserved: []string{"[overlong diagnostic line omitted]\n  SECRET_AB_NLT"},
+					},
+				})
 			})
 		})
 	})

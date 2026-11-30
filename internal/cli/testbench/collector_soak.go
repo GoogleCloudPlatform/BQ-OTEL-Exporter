@@ -782,6 +782,17 @@ const (
 	overlongHeaderOnlyTrailingCR
 )
 
+type overlongBackslashPhase uint8
+
+const (
+	overlongBSNone overlongBackslashPhase = iota
+	overlongBSLineStart
+	overlongBSSep
+	overlongBSToken
+	overlongBSFoldGap
+	overlongBSIntro
+)
+
 type overlongBearerTracker struct {
 	phase                      overlongBearerPhase
 	tokenBytes                 int
@@ -792,6 +803,9 @@ type overlongBearerTracker struct {
 	atIndentOnly               bool
 	startPendingBearer         bool
 	startPendingBearerFold     bool
+	startPendingBearerFoldMin  uint8
+	trackingStartFold          bool
+	startFoldCompleted         bool
 	startPendingExplicit       bool
 	startPendingAuthHeaderOnly bool
 	canStartBearer             bool
@@ -799,10 +813,14 @@ type overlongBearerTracker struct {
 	introExplicit              bool
 	sepAllowsPendingBearer     bool
 	sepExplicit                bool
+	foldGapPendingBearer       bool
+	foldGapPendingExplicit     bool
 	headerOnlyState            overlongHeaderOnlyPhase
+	pendingBS                  overlongBackslashPhase
+	pendingBSCount             uint8
 }
 
-func (t *overlongBearerTracker) reset(pendingBearer, pendingBearerFold, pendingExplicitBearer, pendingExplicitAuthHeaderOnly bool) {
+func (t *overlongBearerTracker) reset(pendingBearer, pendingBearerFold bool, pendingBearerFoldMin uint8, pendingExplicitBearer, pendingExplicitAuthHeaderOnly bool) {
 	t.phase = overlongBearerNone
 	t.tokenBytes = 0
 	t.minFoldBytes = 8
@@ -812,6 +830,9 @@ func (t *overlongBearerTracker) reset(pendingBearer, pendingBearerFold, pendingE
 	t.atIndentOnly = true
 	t.startPendingBearer = pendingBearer
 	t.startPendingBearerFold = pendingBearerFold
+	t.startPendingBearerFoldMin = pendingBearerFoldMin
+	t.trackingStartFold = false
+	t.startFoldCompleted = false
 	t.startPendingExplicit = pendingBearer && pendingExplicitBearer
 	t.startPendingAuthHeaderOnly = !pendingBearer && !pendingBearerFold && pendingExplicitAuthHeaderOnly
 	t.canStartBearer = true
@@ -819,11 +840,17 @@ func (t *overlongBearerTracker) reset(pendingBearer, pendingBearerFold, pendingE
 	t.introExplicit = false
 	t.sepAllowsPendingBearer = false
 	t.sepExplicit = false
+	t.foldGapPendingBearer = false
+	t.foldGapPendingExplicit = false
 	t.headerOnlyState = overlongHeaderOnlyNone
+	t.pendingBS = overlongBSNone
+	t.pendingBSCount = 0
 }
 
 func (t *overlongBearerTracker) resetAfterMidLinePEM() {
-	t.reset(false, false, false, false)
+	completed := t.startFoldCompleted
+	t.reset(false, false, 0, false, false)
+	t.startFoldCompleted = completed
 }
 
 func (t *overlongBearerTracker) explicitAuthHeaderOnlyEligible() bool {
@@ -853,11 +880,52 @@ func (t *overlongBearerTracker) foldEligible() bool {
 	return t.phase == overlongBearerToken && t.tokenBytes >= t.minFoldBytes
 }
 
+func (t *overlongBearerTracker) startFoldCompletedEligible() bool {
+	return t.startFoldCompleted || (t.trackingStartFold && t.foldEligible())
+}
+
+func (t *overlongBearerTracker) activeShortStartFoldRemaining() (bool, uint8) {
+	if !t.trackingStartFold || t.startFoldCompletedEligible() {
+		return false, 0
+	}
+	switch t.phase {
+	case overlongBearerToken:
+		if t.tokenBytes > 0 && t.tokenBytes < t.minFoldBytes {
+			return true, uint8(max(1, t.minFoldBytes-t.tokenBytes))
+		}
+	case overlongBearerIntroWord:
+		if t.minFoldBytes > 0 {
+			return true, uint8(t.minFoldBytes)
+		}
+	}
+	return false, 0
+}
+
+func (t *overlongBearerTracker) activeTrailingShortBearerMin() (bool, uint8) {
+	if t.trackingStartFold || t.minFoldBytes <= 0 {
+		return false, 0
+	}
+	switch t.phase {
+	case overlongBearerToken:
+		if t.tokenBytes > 0 && t.tokenBytes < t.minFoldBytes {
+			return true, uint8(t.minFoldBytes - t.tokenBytes)
+		}
+	case overlongBearerIntroWord:
+		if t.minFoldBytes < 8 {
+			return true, uint8(t.minFoldBytes)
+		}
+	}
+	return false, 0
+}
+
 func (t *overlongBearerTracker) pendingBearerEligible() bool {
 	if t.foldEligible() {
 		return false
 	}
-	if t.phase == overlongBearerSep && t.minFoldBytes == 8 {
+	if t.phase == overlongBearerFoldGap {
+		return t.foldGapPendingBearer
+	}
+	if !t.trackingStartFold && t.phase == overlongBearerSep && t.minFoldBytes == 8 {
 		return t.sepAllowsPendingBearer
 	}
 	return t.phase == overlongBearerIntroWord && t.canStartPendingBearer
@@ -867,7 +935,10 @@ func (t *overlongBearerTracker) explicitPendingBearerEligible() bool {
 	if t.foldEligible() {
 		return false
 	}
-	if t.phase == overlongBearerSep && t.minFoldBytes == 8 {
+	if t.phase == overlongBearerFoldGap {
+		return t.foldGapPendingBearer && t.foldGapPendingExplicit
+	}
+	if !t.trackingStartFold && t.phase == overlongBearerSep && t.minFoldBytes == 8 {
 		return t.sepAllowsPendingBearer && t.sepExplicit
 	}
 	return t.phase == overlongBearerIntroWord && t.canStartPendingBearer && t.introExplicit
@@ -904,7 +975,11 @@ func matchBearerEscapedSepLen(s string, allowNewline bool) int {
 	if bs >= len(s) {
 		return 0
 	}
-	switch s[bs] {
+	esc := s[bs]
+	if esc >= 'A' && esc <= 'Z' {
+		esc += 'a' - 'A'
+	}
+	switch esc {
 	case 't', 'f', 'v':
 		return bs + 1
 	case 'n', 'r':
@@ -912,14 +987,19 @@ func matchBearerEscapedSepLen(s string, allowNewline bool) int {
 			return bs + 1
 		}
 		return 0
-	}
-	if strings.HasPrefix(s[bs:], "u000") && bs+4 < len(s) {
-		switch s[bs+4] {
-		case '9', 'b', 'B', 'c', 'C':
-			return bs + 5
-		case 'a', 'A', 'd', 'D':
-			if allowNewline {
+	case 'u':
+		if bs+4 < len(s) && s[bs+1] == '0' && s[bs+2] == '0' && s[bs+3] == '0' {
+			d := s[bs+4]
+			if d >= 'A' && d <= 'Z' {
+				d += 'a' - 'A'
+			}
+			switch d {
+			case '9', 'b', 'c':
 				return bs + 5
+			case 'a', 'd':
+				if allowNewline {
+					return bs + 5
+				}
 			}
 		}
 	}
@@ -971,57 +1051,342 @@ func matchBearerIntroSepAt(s string) int {
 	return 0
 }
 
-func (t *overlongBearerTracker) tryConsumeBearerIntro(buf string, i int, allowIntroWordAtEOF, allowFoldedGapIntro bool) (int, bool) {
+func (t *overlongBearerTracker) tryConsumeBearerIntro(buf string, i int, allowIntroWordAtEOF, allowFoldedGapIntro, atEOF, flushBeforePEM bool) (int, bool, bool) {
 	if !t.canStartBearer || len(buf)-i < 6 || !strings.EqualFold(buf[i:i+6], "Bearer") {
-		return i, false
+		return i, false, false
 	}
 	explicit := (t.atIndentOnly && t.startPendingAuthHeaderOnly) ||
 		t.headerOnlyState == overlongHeaderOnlyTrailingWS ||
 		isHTTPAuthHeaderPrefixBeforeBearer(overlongBearerPrefixTail(t.hist, buf[:i]))
 	if i+6 == len(buf) {
-		if !allowIntroWordAtEOF {
-			return i, false
+		if !atEOF || !allowIntroWordAtEOF {
+			return i, false, false
+		}
+		if t.trackingStartFold || t.phase == overlongBearerSep || t.phase == overlongBearerToken {
+			candBytes := min(8, t.tokenBytes+6)
+			if candBytes >= t.minFoldBytes {
+				return i, false, false
+			}
+			t.minFoldBytes -= candBytes
+			t.tokenBytes = 0
+		} else {
+			t.minFoldBytes = 8
+			t.tokenBytes = 0
+			t.trackingStartFold = false
 		}
 		t.phase = overlongBearerIntroWord
-		t.tokenBytes = 0
-		t.minFoldBytes = 8
 		t.atIndentOnly = false
 		t.headerOnlyState = overlongHeaderOnlyNone
 		t.introExplicit = explicit
 		t.sepExplicit = false
-		return i + 6, true
+		t.foldGapPendingBearer = false
+		t.foldGapPendingExplicit = false
+		return i + 6, true, false
 	}
-	if !allowFoldedGapIntro && hasBearerFoldedGapPrefix(buf[i+6:]) {
-		return i, false
+	if !allowFoldedGapIntro {
+		if nlLen := matchBearerFoldedNewlinePrefix(buf[i+6:]); nlLen > 0 {
+			deferFoldedGap := false
+			if !hasBearerFoldedGapPrefix(buf[i+6:]) && !atEOF && !flushBeforePEM {
+				afterNL := buf[i+6+nlLen:]
+				k := 0
+				for k < len(afterNL) && afterNL[k] == '\\' {
+					k++
+				}
+				if k > 0 && (k == len(afterNL) || len(afterNL)-k < 12) {
+					deferFoldedGap = true
+				}
+			}
+			if hasBearerFoldedGapPrefix(buf[i+6:]) || deferFoldedGap {
+				candBytes := min(8, t.tokenBytes+6)
+				t.phase = overlongBearerToken
+				t.tokenBytes = candBytes
+				t.atIndentOnly = false
+				t.headerOnlyState = overlongHeaderOnlyNone
+				t.sepExplicit = false
+				t.foldGapPendingBearer = candBytes < t.minFoldBytes && t.canStartPendingBearer
+				t.foldGapPendingExplicit = t.foldGapPendingBearer && explicit
+				t.canStartBearer = false
+				t.canStartPendingBearer = false
+				return i + 6, true, false
+			}
+		}
+		if t.phase == overlongBearerFoldGap || t.phase == overlongBearerToken {
+			candBytes := min(8, t.tokenBytes+6)
+			if candBytes >= t.minFoldBytes && isFoldContinuationBoundary(buf, i+6) {
+				t.phase = overlongBearerToken
+				t.tokenBytes = candBytes
+				t.atIndentOnly = false
+				t.headerOnlyState = overlongHeaderOnlyNone
+				t.sepExplicit = false
+				t.foldGapPendingBearer = false
+				t.foldGapPendingExplicit = false
+				t.canStartBearer = false
+				t.canStartPendingBearer = false
+				return i + 6, true, false
+			}
+		}
 	}
 	if sepLen := matchBearerIntroSepAt(buf[i+6:]); sepLen > 0 {
+		if t.trackingStartFold && min(8, t.tokenBytes+6) >= t.minFoldBytes && isFoldContinuationBoundary(buf, i+6) {
+			t.startFoldCompleted = true
+		}
 		t.phase = overlongBearerSep
 		t.tokenBytes = 0
 		t.minFoldBytes = 8
+		t.trackingStartFold = false
 		t.atIndentOnly = false
 		t.headerOnlyState = overlongHeaderOnlyNone
 		t.introExplicit = false
+		t.foldGapPendingBearer = false
+		t.foldGapPendingExplicit = false
 		t.sepAllowsPendingBearer = t.canStartPendingBearer
 		t.sepExplicit = t.canStartPendingBearer && explicit
 		t.canStartBearer = true
 		t.canStartPendingBearer = true
-		return i + 6 + sepLen, true
+		return i + 6 + sepLen, true, false
 	}
-	return i, false
+	if buf[i+6] == '\\' && t.tryDeferBackslashRun(buf, i+6, overlongBSIntro, atEOF, flushBeforePEM) {
+		t.introExplicit = explicit
+		return len(buf), false, true
+	}
+	return i, false, false
 }
 
 func (t *overlongBearerTracker) feed(data []byte, atEOF bool) {
+	t.feedWithLimit(data, atEOF, false)
+}
+
+func (t *overlongBearerTracker) feedBeforeMidLinePEM(data []byte) {
+	t.feedWithLimit(data, false, true)
+}
+
+func (t *overlongBearerTracker) resetFromBackslashFail(phase overlongBackslashPhase) {
+	t.phase = overlongBearerNone
+	t.headerOnlyState = overlongHeaderOnlyNone
+	t.atIndentOnly = false
+	t.canStartBearer = true
+	t.canStartPendingBearer = true
+	t.foldGapPendingBearer = false
+	t.foldGapPendingExplicit = false
+	switch phase {
+	case overlongBSSep:
+		t.minFoldBytes = 8
+		t.trackingStartFold = false
+		t.introExplicit = false
+		t.sepExplicit = false
+	case overlongBSToken, overlongBSFoldGap, overlongBSIntro:
+		t.tokenBytes = 0
+		t.minFoldBytes = 8
+		t.trackingStartFold = false
+		t.introExplicit = false
+		t.sepExplicit = false
+	}
+}
+
+func (t *overlongBearerTracker) promoteFoldGapPendingToSep() {
+	explicit := t.foldGapPendingExplicit
+	t.phase = overlongBearerSep
+	t.tokenBytes = 0
+	t.minFoldBytes = 8
+	t.trackingStartFold = false
+	t.atIndentOnly = false
+	t.headerOnlyState = overlongHeaderOnlyNone
+	t.introExplicit = false
+	t.foldGapPendingBearer = false
+	t.foldGapPendingExplicit = false
+	t.sepAllowsPendingBearer = true
+	t.sepExplicit = explicit
+	t.canStartBearer = true
+	t.canStartPendingBearer = true
+}
+
+func (t *overlongBearerTracker) tryDeferBackslashRun(buf string, i int, phase overlongBackslashPhase, atEOF, flushBeforePEM bool) bool {
+	if atEOF || flushBeforePEM || i >= len(buf) || buf[i] != '\\' {
+		return false
+	}
+	j := i
+	for j < len(buf) && buf[j] == '\\' {
+		j++
+	}
+	if j < len(buf) && len(buf)-j >= 12 {
+		return false
+	}
+	if i > 0 {
+		t.hist = overlongBearerPrefixTail(t.hist, buf[:i])
+	}
+	t.hist = overlongBearerPrefixTail(t.hist, "\\")
+	t.pendingBS = phase
+	t.pendingBSCount = uint8(min(3, j-i))
+	if j < len(buf) {
+		t.carry = buf[j:]
+	}
+	return true
+}
+
+func (t *overlongBearerTracker) resolvePendingBackslash(buf string, atEOF, flushBeforePEM bool) (nextIdx int, stopped bool) {
+	phase := t.pendingBS
+	j := 0
+	for j < len(buf) && buf[j] == '\\' {
+		j++
+	}
+	totalBS := min(3, int(t.pendingBSCount)+j)
+	if j == len(buf) || (!atEOF && !flushBeforePEM && len(buf)-j < 12) {
+		if !atEOF && !flushBeforePEM {
+			t.hist = overlongBearerPrefixTail(t.hist, "\\")
+			t.pendingBSCount = uint8(totalBS)
+			if j < len(buf) {
+				t.carry = buf[j:]
+			}
+			return 0, true
+		}
+		t.pendingBS = overlongBSNone
+		t.pendingBSCount = 0
+		t.resetFromBackslashFail(phase)
+		return len(buf), false
+	}
+	t.pendingBS = overlongBSNone
+	t.pendingBSCount = 0
+	var scratch [13]byte
+	scratch[0] = '\\'
+	n := copy(scratch[1:], buf[j:])
+	tailSample := string(scratch[:1+n])
+	escNonNL := matchBearerEscapedSepLen(tailSample, false)
+	switch phase {
+	case overlongBSLineStart:
+		t.atLineStart = false
+		switch {
+		case t.startPendingBearerFold && escNonNL > 0:
+			t.phase = overlongBearerSep
+			t.minFoldBytes = max(1, int(t.startPendingBearerFoldMin))
+			t.trackingStartFold = true
+			t.sepAllowsPendingBearer = false
+			t.sepExplicit = false
+			return j + escNonNL - 1, false
+		case t.startPendingBearer:
+			if escAllowNL := matchBearerEscapedSepLen(tailSample, true); escAllowNL > 0 {
+				t.phase = overlongBearerSep
+				t.minFoldBytes = 8
+				t.sepAllowsPendingBearer = true
+				t.sepExplicit = t.startPendingExplicit
+				t.headerOnlyState = overlongHeaderOnlyNone
+				t.canStartBearer = true
+				t.canStartPendingBearer = true
+				return j + escAllowNL - 1, false
+			}
+		}
+	case overlongBSSep:
+		allowNL := !t.trackingStartFold && t.minFoldBytes == 8
+		escLen := escNonNL
+		if allowNL {
+			escLen = matchBearerEscapedSepLen(tailSample, true)
+		}
+		if escLen > 0 {
+			t.headerOnlyState = overlongHeaderOnlyNone
+			t.canStartBearer = true
+			t.canStartPendingBearer = true
+			return j + escLen - 1, false
+		}
+	case overlongBSToken:
+		if t.trackingStartFold && t.tokenBytes >= t.minFoldBytes && isFoldContinuationBoundary(tailSample, 0) {
+			t.startFoldCompleted = true
+		}
+	case overlongBSFoldGap:
+		if escNonNL > 0 {
+			t.headerOnlyState = overlongHeaderOnlyNone
+			t.canStartBearer = true
+			t.canStartPendingBearer = true
+			return j + escNonNL - 1, false
+		}
+		if t.foldGapPendingBearer {
+			if escAllowNL := matchBearerEscapedSepLen(tailSample, true); escAllowNL > 0 {
+				t.promoteFoldGapPendingToSep()
+				return j + escAllowNL - 1, false
+			}
+		}
+	case overlongBSIntro:
+		if t.phase == overlongBearerFoldGap || t.phase == overlongBearerToken {
+			candBytes := min(8, t.tokenBytes+6)
+			if candBytes >= t.minFoldBytes && isFoldContinuationBoundary(tailSample, 0) {
+				escAllowNL := matchBearerEscapedSepLen(tailSample, true)
+				if totalBS <= 2 && escNonNL == 0 && escAllowNL > 0 {
+					rest := buf[j+escAllowNL-1:]
+					hasIndent := len(rest) > 0 && (isHorizontalOrVerticalSpace(rest[0]) || matchBearerEscapedSepLen(rest, false) > 0)
+					pairNL := 0
+					if !hasIndent && len(rest) > 0 && rest[0] == '\\' {
+						isCR := len(tailSample) > 1 && (tailSample[1] == 'r' || tailSample[1] == 'R' ||
+							strings.HasPrefix(tailSample[1:], "u000d") || strings.HasPrefix(tailSample[1:], "u000D"))
+						if isCR && ((totalBS == 1 && (strings.HasPrefix(rest, `\n`) || strings.HasPrefix(rest, `\u000a`) || strings.HasPrefix(rest, `\u000A`))) ||
+							(totalBS == 2 && strings.HasPrefix(rest, `\\n`))) && hasBearerFoldedGapPrefix(rest) {
+							pairNL = matchBearerFoldedNewlinePrefix(rest)
+						}
+					}
+					if hasIndent || pairNL > 0 {
+						if t.trackingStartFold {
+							t.startFoldCompleted = true
+						}
+						t.phase = overlongBearerFoldGap
+						t.tokenBytes = candBytes
+						t.headerOnlyState = overlongHeaderOnlyNone
+						t.foldGapPendingBearer = false
+						t.foldGapPendingExplicit = false
+						t.canStartBearer = true
+						t.canStartPendingBearer = true
+						return j + escAllowNL - 1 + pairNL, false
+					}
+				}
+				if t.trackingStartFold {
+					t.startFoldCompleted = true
+				}
+				t.resetFromBackslashFail(phase)
+				if escAllowNL > 0 {
+					return j + escAllowNL - 1, false
+				}
+				return j, false
+			}
+		}
+		if escAllowNL := matchBearerEscapedSepLen(tailSample, true); escAllowNL > 0 {
+			if t.trackingStartFold && min(8, t.tokenBytes+6) >= t.minFoldBytes && isFoldContinuationBoundary(tailSample, 0) {
+				t.startFoldCompleted = true
+			}
+			explicit := t.introExplicit
+			t.phase = overlongBearerSep
+			t.tokenBytes = 0
+			t.minFoldBytes = 8
+			t.trackingStartFold = false
+			t.atIndentOnly = false
+			t.headerOnlyState = overlongHeaderOnlyNone
+			t.introExplicit = false
+			t.foldGapPendingBearer = false
+			t.foldGapPendingExplicit = false
+			t.sepAllowsPendingBearer = t.canStartPendingBearer
+			t.sepExplicit = t.canStartPendingBearer && explicit
+			t.canStartBearer = true
+			t.canStartPendingBearer = true
+			return j + escAllowNL - 1, false
+		}
+		if t.phase != overlongBearerNone && t.trackingStartFold && min(8, t.tokenBytes+6) >= t.minFoldBytes && isFoldContinuationBoundary(tailSample, 0) {
+			t.startFoldCompleted = true
+		}
+	}
+	t.resetFromBackslashFail(phase)
+	if escAllowNL := matchBearerEscapedSepLen(tailSample, true); escAllowNL > 0 {
+		return j + escAllowNL - 1, false
+	}
+	return j, false
+}
+
+func (t *overlongBearerTracker) feedWithLimit(data []byte, atEOF, flushBeforePEM bool) {
 	buf := t.carry + string(data)
 	t.carry = ""
 	if atEOF && len(buf) > 0 && buf[len(buf)-1] == '\r' {
 		buf = buf[:len(buf)-1]
 	}
-	if !atEOF && len(buf) <= overlongCarryReserveBytes {
+	if !atEOF && !flushBeforePEM && len(buf) <= overlongCarryReserveBytes {
 		t.carry = buf
 		return
 	}
 	limit := len(buf)
-	if !atEOF {
+	if !atEOF && !flushBeforePEM {
 		limit = len(buf) - overlongCarryReserveBytes
 		for limit > 0 && buf[limit] == '\\' && len(buf)-limit < 128 {
 			limit--
@@ -1032,16 +1397,27 @@ func (t *overlongBearerTracker) feed(data []byte, atEOF bool) {
 			}
 		}
 	}
+	i := 0
+	if t.pendingBS != overlongBSNone {
+		var stopped bool
+		i, stopped = t.resolvePendingBackslash(buf, atEOF, flushBeforePEM)
+		if stopped {
+			return
+		}
+	}
 	if t.atLineStart && limit > 0 {
 		t.atLineStart = false
+		if buf[0] == '\\' && (t.startPendingBearerFold || t.startPendingBearer) &&
+			t.tryDeferBackslashRun(buf, 0, overlongBSLineStart, atEOF, flushBeforePEM) {
+			return
+		}
 		switch {
-		case t.startPendingBearerFold:
-			if isHorizontalOrVerticalSpace(buf[0]) {
-				t.phase = overlongBearerSep
-				t.minFoldBytes = 1
-				t.sepAllowsPendingBearer = false
-				t.sepExplicit = false
-			}
+		case t.startPendingBearerFold && (isHorizontalOrVerticalSpace(buf[0]) || matchBearerEscapedSepLen(buf, false) > 0):
+			t.phase = overlongBearerSep
+			t.minFoldBytes = max(1, int(t.startPendingBearerFoldMin))
+			t.trackingStartFold = true
+			t.sepAllowsPendingBearer = false
+			t.sepExplicit = false
 		case t.startPendingBearer:
 			t.phase = overlongBearerSep
 			t.minFoldBytes = 8
@@ -1049,7 +1425,6 @@ func (t *overlongBearerTracker) feed(data []byte, atEOF bool) {
 			t.sepExplicit = t.startPendingExplicit
 		}
 	}
-	i := 0
 	for i < limit {
 		if i+16 <= limit {
 			c := buf[i]
@@ -1063,7 +1438,9 @@ func (t *overlongBearerTracker) feed(data []byte, atEOF bool) {
 		switch t.phase {
 		case overlongBearerNone:
 			if buf[i] == 'b' || buf[i] == 'B' {
-				if nextIdx, ok := t.tryConsumeBearerIntro(buf, i, true, true); ok {
+				if nextIdx, ok, deferred := t.tryConsumeBearerIntro(buf, i, true, true, atEOF, flushBeforePEM); deferred {
+					return
+				} else if ok {
 					i = nextIdx
 					continue
 				}
@@ -1097,6 +1474,7 @@ func (t *overlongBearerTracker) feed(data []byte, atEOF bool) {
 				t.phase = overlongBearerSep
 				t.tokenBytes = 0
 				t.minFoldBytes = 8
+				t.trackingStartFold = false
 				t.headerOnlyState = overlongHeaderOnlyNone
 				t.sepAllowsPendingBearer = t.canStartPendingBearer
 				t.sepExplicit = t.canStartPendingBearer && t.introExplicit
@@ -1108,27 +1486,33 @@ func (t *overlongBearerTracker) feed(data []byte, atEOF bool) {
 			}
 			t.phase = overlongBearerNone
 			t.minFoldBytes = 8
+			t.trackingStartFold = false
 			t.introExplicit = false
 			t.sepExplicit = false
 		case overlongBearerSep:
-			if isHorizontalOrVerticalSpace(buf[i]) || (t.minFoldBytes == 8 && buf[i] == '\r') {
+			if isHorizontalOrVerticalSpace(buf[i]) || (!t.trackingStartFold && t.minFoldBytes == 8 && buf[i] == '\r') {
 				t.advanceHeaderOnlyByte(buf, i)
 				t.canStartBearer = true
 				t.canStartPendingBearer = true
 				i++
 				continue
 			}
-			if t.minFoldBytes == 8 && buf[i] == '\\' {
-				if escLen := matchBearerEscapedSepLen(buf[i:], true); escLen > 0 {
+			if buf[i] == '\\' {
+				if escLen := matchBearerEscapedSepLen(buf[i:], !t.trackingStartFold && t.minFoldBytes == 8); escLen > 0 {
 					t.headerOnlyState = overlongHeaderOnlyNone
 					t.canStartBearer = true
 					t.canStartPendingBearer = true
 					i += escLen
 					continue
 				}
+				if t.tryDeferBackslashRun(buf, i, overlongBSSep, atEOF, flushBeforePEM) {
+					return
+				}
 			}
 			if buf[i] == 'b' || buf[i] == 'B' {
-				if nextIdx, ok := t.tryConsumeBearerIntro(buf, i, true, false); ok {
+				if nextIdx, ok, deferred := t.tryConsumeBearerIntro(buf, i, true, false, atEOF, flushBeforePEM); deferred {
+					return
+				} else if ok {
 					i = nextIdx
 					continue
 				}
@@ -1143,12 +1527,23 @@ func (t *overlongBearerTracker) feed(data []byte, atEOF bool) {
 				i++
 				continue
 			}
-			t.phase = overlongBearerNone
-			t.minFoldBytes = 8
-			t.sepExplicit = false
+			if buf[i] == '\\' {
+				t.resetFromBackslashFail(overlongBSSep)
+				if escLen := matchBearerEscapedSepLen(buf[i:], true); escLen > 0 {
+					i += escLen
+					continue
+				}
+			} else {
+				t.phase = overlongBearerNone
+				t.minFoldBytes = 8
+				t.trackingStartFold = false
+				t.sepExplicit = false
+			}
 		case overlongBearerToken:
 			if buf[i] == 'b' || buf[i] == 'B' {
-				if nextIdx, ok := t.tryConsumeBearerIntro(buf, i, t.canStartPendingBearer, false); ok {
+				if nextIdx, ok, deferred := t.tryConsumeBearerIntro(buf, i, t.canStartPendingBearer, false, atEOF, flushBeforePEM); deferred {
+					return
+				} else if ok {
 					i = nextIdx
 					continue
 				}
@@ -1158,28 +1553,64 @@ func (t *overlongBearerTracker) feed(data []byte, atEOF bool) {
 				if t.tokenBytes < 8 {
 					t.tokenBytes++
 				}
+				t.foldGapPendingBearer = false
+				t.foldGapPendingExplicit = false
 				t.canStartBearer = !isASCIIWordByte(buf[i])
 				t.canStartPendingBearer = buf[i] == '='
 				i++
 				continue
 			}
 			if buf[i] == '\\' {
-				if nlLen := matchBearerFoldedNewlinePrefix(buf[i:]); nlLen > 0 && hasBearerFoldedGapPrefix(buf[i:]) {
-					t.headerOnlyState = overlongHeaderOnlyNone
-					t.phase = overlongBearerFoldGap
-					t.canStartBearer = true
-					// Keep canStartPendingBearer=true so tryConsumeBearerIntro after
-					// whitespace/escaped-space sets sepAllowsPendingBearer=true cleanly.
-					t.canStartPendingBearer = true
-					i += nlLen
-					continue
+				if nlLen := matchBearerFoldedNewlinePrefix(buf[i:]); nlLen > 0 {
+					gapReady := hasBearerFoldedGapPrefix(buf[i:])
+					deferGap := !gapReady && t.tryDeferBackslashRun(buf, i+nlLen, overlongBSFoldGap, atEOF, flushBeforePEM)
+					if gapReady || deferGap {
+						// Every matchBearerFoldedNewlinePrefix arm already satisfies
+						// isFoldContinuationBoundary(buf, i), so a completed start-fold
+						// remains valid regardless of how a deferred trailing backslash gap resolves.
+						if t.trackingStartFold && t.tokenBytes >= t.minFoldBytes {
+							t.startFoldCompleted = true
+						}
+						t.headerOnlyState = overlongHeaderOnlyNone
+						t.phase = overlongBearerFoldGap
+						t.canStartBearer = true
+						// Keep canStartPendingBearer=true so tryConsumeBearerIntro after
+						// whitespace/escaped-space sets sepAllowsPendingBearer=true cleanly.
+						t.canStartPendingBearer = true
+						if deferGap {
+							return
+						}
+						i += nlLen
+						continue
+					}
+					if t.foldGapPendingBearer {
+						t.promoteFoldGapPendingToSep()
+						i += nlLen
+						continue
+					}
+				} else if t.tryDeferBackslashRun(buf, i, overlongBSToken, atEOF, flushBeforePEM) {
+					return
 				}
 			}
-			t.phase = overlongBearerNone
-			t.tokenBytes = 0
-			t.minFoldBytes = 8
-			t.introExplicit = false
-			t.sepExplicit = false
+			if t.trackingStartFold && t.tokenBytes >= t.minFoldBytes && isFoldContinuationBoundary(buf, i) {
+				t.startFoldCompleted = true
+			}
+			if buf[i] == '\\' {
+				t.resetFromBackslashFail(overlongBSToken)
+				if escLen := matchBearerEscapedSepLen(buf[i:], true); escLen > 0 {
+					i += escLen
+					continue
+				}
+			} else {
+				t.phase = overlongBearerNone
+				t.tokenBytes = 0
+				t.minFoldBytes = 8
+				t.trackingStartFold = false
+				t.introExplicit = false
+				t.sepExplicit = false
+				t.foldGapPendingBearer = false
+				t.foldGapPendingExplicit = false
+			}
 		case overlongBearerFoldGap:
 			if isHorizontalOrVerticalSpace(buf[i]) {
 				t.advanceHeaderOnlyByte(buf, i)
@@ -1196,11 +1627,30 @@ func (t *overlongBearerTracker) feed(data []byte, atEOF bool) {
 					i += escLen
 					continue
 				}
+				if t.tryDeferBackslashRun(buf, i, overlongBSFoldGap, atEOF, flushBeforePEM) {
+					return
+				}
+			}
+			if t.foldGapPendingBearer {
+				if buf[i] == '\r' {
+					t.promoteFoldGapPendingToSep()
+					i++
+					continue
+				}
+				if buf[i] == '\\' {
+					if escLen := matchBearerEscapedSepLen(buf[i:], true); escLen > 0 {
+						t.promoteFoldGapPendingToSep()
+						i += escLen
+						continue
+					}
+				}
 			}
 			// Keep allowIntroWordAtEOF=false so a bare "Bearer" after an outer folded
 			// gap stays in outer tokenBytes instead of converting into an intro word.
 			if buf[i] == 'b' || buf[i] == 'B' {
-				if nextIdx, ok := t.tryConsumeBearerIntro(buf, i, false, false); ok {
+				if nextIdx, ok, deferred := t.tryConsumeBearerIntro(buf, i, false, false, atEOF, flushBeforePEM); deferred {
+					return
+				} else if ok {
 					i = nextIdx
 					continue
 				}
@@ -1211,16 +1661,29 @@ func (t *overlongBearerTracker) feed(data []byte, atEOF bool) {
 				if t.tokenBytes < 8 {
 					t.tokenBytes++
 				}
+				t.foldGapPendingBearer = false
+				t.foldGapPendingExplicit = false
 				t.canStartBearer = !isASCIIWordByte(buf[i])
 				t.canStartPendingBearer = buf[i] == '='
 				i++
 				continue
 			}
-			t.phase = overlongBearerNone
-			t.tokenBytes = 0
-			t.minFoldBytes = 8
-			t.introExplicit = false
-			t.sepExplicit = false
+			if buf[i] == '\\' {
+				t.resetFromBackslashFail(overlongBSFoldGap)
+				if escLen := matchBearerEscapedSepLen(buf[i:], true); escLen > 0 {
+					i += escLen
+					continue
+				}
+			} else {
+				t.phase = overlongBearerNone
+				t.tokenBytes = 0
+				t.minFoldBytes = 8
+				t.trackingStartFold = false
+				t.introExplicit = false
+				t.sepExplicit = false
+				t.foldGapPendingBearer = false
+				t.foldGapPendingExplicit = false
+			}
 		}
 	}
 	if i > 0 {
@@ -1229,6 +1692,265 @@ func (t *overlongBearerTracker) feed(data []byte, atEOF bool) {
 	if !atEOF && i < len(buf) {
 		t.carry = buf[i:]
 	}
+}
+
+type overlongSpacePhase uint8
+
+const (
+	overlongSpaceBase overlongSpacePhase = iota
+	overlongSpaceBS
+	overlongSpaceU0
+	overlongSpaceU1
+	overlongSpaceU2
+	overlongSpaceU3
+	overlongSpaceFail
+)
+
+type overlongSpaceOnlyTracker struct {
+	phase                overlongSpacePhase
+	bsClamped            uint8
+	jsonEscFail          bool
+	bracketState         uint8 // 0=before '[', 1=after '[' WS/escWS, 2=after '[' non-WS, 3=failed
+	bracketEscBS         uint8
+	bracketPrefixEscWS   bool
+	bracketAfterEscWS    bool
+	lastByteWasCR        bool
+	bracketTailOverflow  bool
+	bracketAfterBytesCap uint16
+	bracketTailBytes     uint16
+}
+
+func (t *overlongSpaceOnlyTracker) markBracketNonWS(rem int) {
+	if t.bracketTailOverflow || int(t.bracketTailBytes)+rem >= maxDroppedPEMTailBytes {
+		t.bracketTailOverflow = true
+		t.bracketState = 3
+		return
+	}
+	t.bracketTailBytes += uint16(rem)
+	t.bracketState = 2
+}
+
+func (t *overlongSpaceOnlyTracker) feed(data []byte) {
+	if len(data) > 0 {
+		t.lastByteWasCR = data[len(data)-1] == '\r'
+	}
+	if t.phase == overlongSpaceFail && t.bracketState >= 2 {
+		if t.bracketState == 2 {
+			t.markBracketNonWS(len(data))
+		}
+		return
+	}
+	for idx, b := range data {
+		if t.phase == overlongSpaceFail {
+			if t.bracketState != 1 {
+				return
+			}
+			if int(t.bracketTailBytes) >= maxDroppedPEMTailBytes-1 {
+				t.bracketTailOverflow = true
+			} else {
+				t.bracketTailBytes++
+			}
+			if t.bracketEscBS == 1 {
+				t.bracketEscBS = 0
+				if b == 'n' || b == 'r' || b == 't' {
+					t.bracketAfterEscWS = true
+					t.bracketAfterBytesCap = uint16(min(int(t.bracketAfterBytesCap)+2, maxJSONAuthArrayLookbackBytes))
+					continue
+				}
+				t.markBracketNonWS(len(data) - idx - 1)
+				return
+			}
+			if isHorizontalOrVerticalSpace(b) || b == '\r' || b == '\n' {
+				t.bracketAfterBytesCap = uint16(min(int(t.bracketAfterBytesCap)+1, maxJSONAuthArrayLookbackBytes))
+				continue
+			}
+			if b == '\\' {
+				t.bracketEscBS = 1
+				continue
+			}
+			t.markBracketNonWS(len(data) - idx - 1)
+			return
+		}
+		switch t.phase {
+		case overlongSpaceFail:
+			return
+		case overlongSpaceBase:
+			if isHorizontalOrVerticalSpace(b) || b == '\r' || b == '\n' {
+				continue
+			}
+			if b == '\\' {
+				t.phase = overlongSpaceBS
+				t.bsClamped = 1
+				continue
+			}
+			if b == '[' && t.bracketState == 0 {
+				t.bracketState = 1
+				t.bracketEscBS = 0
+				t.bracketAfterEscWS = t.bracketPrefixEscWS
+				t.bracketAfterBytesCap = 0
+				t.bracketTailBytes = 0
+			} else {
+				t.bracketState = 3
+			}
+			t.phase = overlongSpaceFail
+			t.jsonEscFail = true
+			if t.bracketState != 1 {
+				return
+			}
+		case overlongSpaceBS:
+			if b == '\\' {
+				t.bsClamped = 2
+				t.jsonEscFail = true
+				t.bracketState = 3
+				continue
+			}
+			low := b
+			if low >= 'A' && low <= 'Z' {
+				low += 'a' - 'A'
+			}
+			switch low {
+			case 'n', 'r', 't':
+				if t.bsClamped != 1 || b != low {
+					t.jsonEscFail = true
+					t.bracketState = 3
+				} else if t.bracketState == 0 {
+					t.bracketPrefixEscWS = true
+				}
+				t.phase = overlongSpaceBase
+				t.bsClamped = 0
+			case 'f', 'v':
+				t.jsonEscFail = true
+				t.bracketState = 3
+				t.phase = overlongSpaceBase
+				t.bsClamped = 0
+			case 'u':
+				t.jsonEscFail = true
+				t.bracketState = 3
+				t.phase = overlongSpaceU0
+				t.bsClamped = 0
+			default:
+				t.bracketState = 3
+				t.phase = overlongSpaceFail
+				t.jsonEscFail = true
+				return
+			}
+		case overlongSpaceU0:
+			if b == '0' {
+				t.phase = overlongSpaceU1
+			} else {
+				t.phase = overlongSpaceFail
+				return
+			}
+		case overlongSpaceU1:
+			if b == '0' {
+				t.phase = overlongSpaceU2
+			} else {
+				t.phase = overlongSpaceFail
+				return
+			}
+		case overlongSpaceU2:
+			if b == '0' {
+				t.phase = overlongSpaceU3
+			} else {
+				t.phase = overlongSpaceFail
+				return
+			}
+		case overlongSpaceU3:
+			low := b
+			if low >= 'A' && low <= 'Z' {
+				low += 'a' - 'A'
+			}
+			switch low {
+			case '9', 'a', 'b', 'c', 'd':
+				t.phase = overlongSpaceBase
+			default:
+				t.phase = overlongSpaceFail
+				return
+			}
+		}
+	}
+}
+
+func (t *overlongSpaceOnlyTracker) status() (bearerSepOnly, jsonEscWSOnly bool) {
+	if t.phase != overlongSpaceBase {
+		return false, false
+	}
+	return true, !t.jsonEscFail
+}
+
+func (t *overlongSpaceOnlyTracker) authArrayContinuation(tail string, sawPEM, entryAllowPlain bool, entryHeaderMode uint8) (pendingAuthArrayState, bool) {
+	if !entryAllowPlain && entryHeaderMode == pendingAuthHeaderNone {
+		return pendingAuthArrayState{}, false
+	}
+	switch t.bracketState {
+	case 1:
+		if sawPEM || t.bracketEscBS != 0 {
+			return pendingAuthArrayState{}, false
+		}
+		afterEscWS := t.bracketPrefixEscWS || t.bracketAfterEscWS
+		if entryHeaderMode == pendingAuthHeaderPlainQuotedOnly && afterEscWS {
+			return pendingAuthArrayState{}, false
+		}
+		var openQuoteBS int32
+		switch {
+		case entryHeaderMode == pendingAuthHeaderEscapedOnly || afterEscWS:
+			openQuoteBS = -2
+		case entryHeaderMode == pendingAuthHeaderPlainQuotedOnly:
+			openQuoteBS = 0
+		default:
+			openQuoteBS = -1
+		}
+		return pendingAuthArrayState{
+			active:          true,
+			distToLastDelim: 0,
+			distToEOL:       uint16(min(int(t.bracketAfterBytesCap)+1, maxJSONAuthArrayLookbackBytes)),
+			quoteBS:         openQuoteBS,
+		}, true
+	case 2:
+		if t.bracketTailOverflow || int(t.bracketTailBytes) >= maxDroppedPEMTailBytes {
+			return pendingAuthArrayState{}, false
+		}
+		rawLen := len(tail)
+		if t.lastByteWasCR {
+			rawLen++
+		}
+		if int(t.bracketTailBytes) >= rawLen {
+			return pendingAuthArrayState{}, false
+		}
+		pos := rawLen - 1 - int(t.bracketTailBytes)
+		if pos < 0 || pos >= len(tail) || tail[pos] != '[' {
+			return pendingAuthArrayState{}, false
+		}
+		sub := tail[pos:]
+		cleanSub := sub
+		if sawPEM {
+			pemSpans, stillInPEM := collectPEMLineSpans(sub)
+			if stillInPEM {
+				return pendingAuthArrayState{}, false
+			}
+			if len(pemSpans) > 0 {
+				cleanSub = applyDiagRedactionSpans(sub, pemSpans)
+			}
+		}
+		eolBytes := 1
+		if t.lastByteWasCR {
+			eolBytes = 2
+		}
+		if t.bracketPrefixEscWS {
+			if entryHeaderMode == pendingAuthHeaderPlainQuotedOnly {
+				return pendingAuthArrayState{}, false
+			}
+			entryAllowPlain = false
+			entryHeaderMode = pendingAuthHeaderEscapedOnly
+		}
+		return detectContinuationAuthArrayFromPendingHeader(sub, cleanSub, eolBytes, entryAllowPlain, entryHeaderMode)
+	}
+	return pendingAuthArrayState{}, false
+}
+
+type diagPendingShortFoldLine struct {
+	metaID int32
+	token  string
 }
 
 type overlongLinePat struct {
@@ -1269,39 +1991,62 @@ type overlongPreSpecTracker struct {
 	active []overlongPreSpecMatch
 }
 
+const maxJSONAuthArrayLookbackBytes = 4096
+
+const (
+	pendingAuthHeaderNone uint8 = iota
+	pendingAuthHeaderEscapedOnly
+	pendingAuthHeaderQuotedOnly
+	pendingAuthHeaderPlainQuotedOnly
+)
+
+type pendingAuthArrayState struct {
+	distToLastDelim uint16
+	distToEOL       uint16
+	quoteBS         int32
+	active          bool
+	headerMode      uint8
+}
+
 type diagRawLineEntry struct {
 	rawLine                    string
 	rawWithNL                  string
 	cleanLine                  string
+	deferShortFoldTok          string
+	collapsedAppliedSpans      []diagSpan
+	quoteBarriersRel           []diagQuoteBarrier
 	cleanStart                 int
 	cleanEnd                   int
+	resolvedShortFoldStart     int
+	resolvedShortFoldEnd       int
+	collapsedPrefixLen         int
+	segID                      int
 	metaID                     int32
 	metaMinID                  int32
 	metaMaxID                  int32
+	pendExplicitAuthArray      pendingAuthArrayState
+	pendFoldMin                uint8
+	pendQuote                  diagOpenQuoteKind
+	exitQuote                  diagOpenQuoteKind
 	inPEM                      bool
 	pendBearer                 bool
 	pendFold                   bool
+	continuedShortFold         bool
 	pendExplicitBearer         bool
 	pendExplicitAuthHeaderOnly bool
-	pendQuote                  diagOpenQuoteKind
 	pendLogfmt                 bool
-	exitQuote                  diagOpenQuoteKind
 	suppress                   bool
 	trimmedTail                bool
 	overlapPreserved           bool
 	collapsedIntoNext          bool
-	collapsedPrefixLen         int
 	collapsedPrefixContrib     bool
-	collapsedAppliedSpans      []diagSpan
 	collapsedAppliedCross      bool
 	quoteBarrierAfter          bool
 	quoteBarrierKnown          bool
 	quoteBarrierLogfmt         bool
-	quoteBarriersRel           []diagQuoteBarrier
 	fromRetained               bool
 	exitLogfmtKnown            bool
 	exitLogfmt                 bool
-	segID                      int
 }
 
 type diagRetainedLineMeta struct {
@@ -1329,11 +2074,15 @@ type boundedDiagBuffer struct {
 	inPEMKeyBlock                 bool
 	pendingBearer                 bool
 	pendingBearerFold             bool
+	pendingBearerFoldMin          uint8
+	pendingShortFold              []diagPendingShortFoldLine
 	pendingQuotedSecret           diagOpenQuoteKind
 	pendingLogfmtQuoted           bool
 	pendingExplicitBearer         bool
 	pendingExplicitAuthHeaderOnly bool
+	pendingExplicitAuthArray      pendingAuthArrayState
 	overlongTracker               overlongBearerTracker
+	overlongSpaceTracker          overlongSpaceOnlyTracker
 	overlongQuoteTracker          overlongQuotedSecretTracker
 	overlongLineMatcher           overlongLineMatcherState
 	omittedMarkers                []diagOmittedRange
@@ -1341,6 +2090,7 @@ type boundedDiagBuffer struct {
 	retainedMeta                  []diagRetainedLineMeta
 	nextRetainedMetaID            int32
 	rawLines                      []diagRawLineEntry
+	rawLinesBacking               []diagRawLineEntry
 	rawBytes                      int
 	curSegID                      int
 	truncated                     bool
@@ -1550,24 +2300,55 @@ func (b *boundedDiagBuffer) canLineCompleteMultilineSecretLocked(rawLine string)
 	return false
 }
 
+func (b *boundedDiagBuffer) markTruncatedLocked() {
+	b.truncated = true
+	b.pending.Reset()
+	b.pendingBearer = false
+	b.pendingBearerFold = false
+	b.pendingBearerFoldMin = 0
+	b.pendingShortFold = nil
+	b.pendingExplicitBearer = false
+	b.pendingExplicitAuthHeaderOnly = false
+	b.pendingExplicitAuthArray = pendingAuthArrayState{}
+	b.pendingLogfmtQuoted = false
+	b.overlongTracker = overlongBearerTracker{}
+	b.overlongSpaceTracker = overlongSpaceOnlyTracker{}
+	b.overlongQuoteTracker = overlongQuotedSecretTracker{}
+	b.overlongSegTrackers = nil
+}
+
 func (b *boundedDiagBuffer) appendRetainedLineLocked(cleanLine string) bool {
 	if b.truncated {
 		return false
 	}
 	if b.retained.Len()+len(cleanLine)+1 > collectorMaxDiagBytes {
-		b.truncated = true
-		b.pending.Reset()
-		b.pendingLogfmtQuoted = false
-		b.pendingExplicitBearer = false
-		b.pendingExplicitAuthHeaderOnly = false
-		b.overlongTracker = overlongBearerTracker{}
-		b.overlongQuoteTracker = overlongQuotedSecretTracker{}
-		b.overlongSegTrackers = nil
+		b.markTruncatedLocked()
+		b.truncateRetainedOverflowLocked()
 		return false
 	}
 	b.retained.WriteString(cleanLine)
 	b.retained.WriteByte('\n')
 	return true
+}
+
+func (b *boundedDiagBuffer) appendRawLineLocked(ent diagRawLineEntry) {
+	if len(b.rawLines) < cap(b.rawLines) {
+		b.rawLines = append(b.rawLines, ent)
+		return
+	}
+	if cap(b.rawLines) > 0 && cap(b.rawLinesBacking) > len(b.rawLines) {
+		headOffset := cap(b.rawLinesBacking) - cap(b.rawLines)
+		if headOffset > 0 && headOffset <= len(b.rawLinesBacking) {
+			n := len(b.rawLines)
+			copy(b.rawLinesBacking, b.rawLines)
+			clear(b.rawLinesBacking[n:])
+			b.rawLines = b.rawLinesBacking[:n]
+			b.rawLines = append(b.rawLines, ent)
+			return
+		}
+	}
+	b.rawLines = append(b.rawLines, ent)
+	b.rawLinesBacking = b.rawLines[:cap(b.rawLines)]
 }
 
 func computeFirstLineSafePrefix(
@@ -2049,6 +2830,7 @@ func sanitizePEMLineWithExporterID(
 
 func (b *boundedDiagBuffer) feedDroppedTrackersLocked(data []byte, atEOF bool) (sawPEM bool) {
 	b.feedOverlongLineMatcherLocked(data, atEOF)
+	b.overlongSpaceTracker.feed(data)
 	priorInBlock := b.inPEMKeyBlock
 	priorPEMTail := b.droppedPEMTail
 	nextInBlock, saw, nextPEMTail := updatePEMStateForDroppedBytes(priorInBlock, priorPEMTail, data)
@@ -2086,7 +2868,9 @@ func (b *boundedDiagBuffer) feedDroppedTrackersLocked(data []byte, atEOF bool) (
 		rawEnd := max(0, segEndInScan-len(priorPEMTail))
 		if rawEnd > rawStart {
 			b.overlongQuoteTracker.feed(data[rawStart:rawEnd])
-			b.overlongTracker.feed(data[rawStart:rawEnd], false)
+			b.overlongTracker.feedBeforeMidLinePEM(data[rawStart:rawEnd])
+		} else {
+			b.overlongTracker.feedBeforeMidLinePEM(nil)
 		}
 		pos += beginLoc[1]
 		curIn = true
@@ -2110,7 +2894,14 @@ func (b *boundedDiagBuffer) feedDroppedTrackersLocked(data []byte, atEOF bool) (
 
 func (b *boundedDiagBuffer) finishOverlongLineLocked(omitLineStartedInBlock, nonSpace, sawPEM bool, tailStr string) {
 	b.overlongQuoteTracker.finishLine()
+	entryExplicitAuthHeaderOnly := b.pendingExplicitAuthHeaderOnly
+	entryExplicitAuthArray := b.pendingExplicitAuthArray
+	spaceTracker := b.overlongSpaceTracker
+	bearerSepOnly, jsonEscWSOnly := spaceTracker.status()
 	foldOK := b.overlongTracker.foldEligible()
+	startFoldCompleted := b.overlongTracker.startFoldCompletedEligible()
+	activeStartFold, startFoldRemMin := b.overlongTracker.activeShortStartFoldRemaining()
+	trailingShortBearer, trailingShortBearerMin := b.overlongTracker.activeTrailingShortBearerMin()
 	streamPendingOK := b.overlongTracker.pendingBearerEligible()
 	explicitPendingOK := b.overlongTracker.explicitPendingBearerEligible()
 	explicitAuthHeaderOnlyOK := b.overlongTracker.explicitAuthHeaderOnlyEligible()
@@ -2125,56 +2916,147 @@ func (b *boundedDiagBuffer) finishOverlongLineLocked(omitLineStartedInBlock, non
 	b.droppedTail = ""
 	b.overlongTracker = overlongBearerTracker{}
 	b.overlongQuoteTracker = overlongQuotedSecretTracker{}
+	b.overlongSpaceTracker = overlongSpaceOnlyTracker{}
+	applyOverlongQuoteExit := func(nextQuote diagOpenQuoteKind) {
+		switch {
+		case survivingQuote != diagOpenQuoteNone:
+			b.pendingQuotedSecret = survivingQuote
+			b.pendingLogfmtQuoted = survivingQuote == diagOpenQuoteEscapedLogfmt || overlongExitLogfmt
+		case closedByLogfmtTail:
+			b.pendingQuotedSecret = diagOpenQuoteNone
+			b.pendingLogfmtQuoted = false
+		default:
+			b.pendingQuotedSecret = nextQuote
+			b.pendingLogfmtQuoted = overlongExitLogfmt || nextQuote == diagOpenQuoteEscapedLogfmt
+		}
+	}
 	switch {
 	case b.inPEMKeyBlock:
+		if startFoldCompleted && len(b.pendingShortFold) > 0 {
+			b.resolvePendingShortFoldLocked()
+		} else {
+			b.pendingShortFold = nil
+		}
 		b.pendingBearer = false
 		b.pendingBearerFold = false
+		b.pendingBearerFoldMin = 0
 		b.pendingExplicitBearer = false
 		b.pendingExplicitAuthHeaderOnly = false
+		b.pendingExplicitAuthArray = pendingAuthArrayState{}
 		b.pendingQuotedSecret = survivingQuote
 		b.pendingLogfmtQuoted = false
 	case !nonSpace && !sawPEM:
-		// Overlong whitespace-only lines preserve pending Bearer and pending quoted-secret state.
+		// Overlong whitespace-only lines preserve pending Bearer and pending quoted-secret state,
+		// while clearing an active token fold so it does not bridge across an omitted blank line.
+		b.pendingBearerFold = false
+		b.pendingBearerFoldMin = 0
+		b.pendingShortFold = nil
+		if b.pendingExplicitAuthArray.active {
+			b.pendingExplicitAuthArray.distToEOL = maxJSONAuthArrayLookbackBytes
+		}
+	case !sawPEM && survivingQuote == diagOpenQuoteNone && !closedByLogfmtTail && (bearerSepOnly || jsonEscWSOnly):
+		b.pendingBearerFold = false
+		b.pendingBearerFoldMin = 0
+		b.pendingShortFold = nil
+		if b.pendingBearer && bearerSepOnly {
+			b.pendingExplicitAuthHeaderOnly = false
+			b.pendingExplicitAuthArray = pendingAuthArrayState{}
+		} else {
+			b.pendingBearer = false
+			b.pendingExplicitBearer = false
+			if jsonEscWSOnly {
+				switch {
+				case b.pendingExplicitAuthArray.active && b.pendingExplicitAuthArray.quoteBS != 0:
+					if b.pendingExplicitAuthArray.quoteBS == -1 {
+						b.pendingExplicitAuthArray.quoteBS = -2
+					}
+					b.pendingExplicitAuthArray.distToEOL = maxJSONAuthArrayLookbackBytes
+				case b.pendingExplicitAuthHeaderOnly ||
+					b.pendingExplicitAuthArray.headerMode == pendingAuthHeaderQuotedOnly ||
+					b.pendingExplicitAuthArray.headerMode == pendingAuthHeaderEscapedOnly:
+					b.pendingExplicitAuthHeaderOnly = false
+					b.pendingExplicitAuthArray = pendingAuthArrayState{headerMode: pendingAuthHeaderEscapedOnly}
+				default:
+					b.pendingExplicitAuthHeaderOnly = false
+					b.pendingExplicitAuthArray = pendingAuthArrayState{}
+				}
+			} else {
+				b.pendingExplicitAuthHeaderOnly = false
+				b.pendingExplicitAuthArray = pendingAuthArrayState{}
+			}
+		}
 	case foldOK:
+		if startFoldCompleted && len(b.pendingShortFold) > 0 {
+			b.resolvePendingShortFoldLocked()
+		} else {
+			b.pendingShortFold = nil
+		}
 		b.pendingBearer = false
 		b.pendingBearerFold = true
+		b.pendingBearerFoldMin = 0
 		b.pendingExplicitBearer = false
 		b.pendingExplicitAuthHeaderOnly = false
-		switch {
-		case survivingQuote != diagOpenQuoteNone:
-			b.pendingQuotedSecret = survivingQuote
-			b.pendingLogfmtQuoted = survivingQuote == diagOpenQuoteEscapedLogfmt || overlongExitLogfmt
-		case closedByLogfmtTail:
-			b.pendingQuotedSecret = diagOpenQuoteNone
-			b.pendingLogfmtQuoted = false
-		default:
+		b.pendingExplicitAuthArray = pendingAuthArrayState{}
+		nextQuote := diagOpenQuoteNone
+		if survivingQuote == diagOpenQuoteNone && !closedByLogfmtTail {
 			nonPEMTail := rawNonPEMTail(tailStr)
-			_, _, _, _, nextQuote, _ := sanitizePEMLineWithFullPendingState(nonPEMTail, false, false, false, diagOpenQuoteNone, b.preparedSecrets, b.redactedExporterForms)
-			b.pendingQuotedSecret = nextQuote
-			b.pendingLogfmtQuoted = overlongExitLogfmt || nextQuote == diagOpenQuoteEscapedLogfmt
+			_, _, _, _, _, _, _, _, nextQuote, _, _, _, _ = sanitizePEMLineWithExplicitFoldMinOpts(nonPEMTail, false, false, false, 0, false, false, pendingAuthArrayState{}, diagOpenQuoteNone, false, b.preparedSecrets, b.redactedExporterForms, nil, false, true, false, false)
 		}
+		applyOverlongQuoteExit(nextQuote)
 	default:
+		switch {
+		case startFoldCompleted && len(b.pendingShortFold) > 0:
+			b.resolvePendingShortFoldLocked()
+		case activeStartFold && survivingQuote == diagOpenQuoteNone:
+			// Preserve b.pendingShortFold across omitted short continuations (< minFoldBytes).
+		default:
+			b.pendingShortFold = nil
+		}
 		nonPEMTail := rawNonPEMTail(tailStr)
-		_, _, nextPending, nextFold, nextQuote, _ := sanitizePEMLineWithFullPendingState(nonPEMTail, false, false, false, diagOpenQuoteNone, b.preparedSecrets, b.redactedExporterForms)
-		if !nextPending && !nextFold && streamPendingOK && !strings.Contains(strings.ToLower(nonPEMTail), "bearer") {
+		_, _, nextPending, nextFold, nextFoldMin, _, _, _, nextQuote, _, _, _, _ := sanitizePEMLineWithExplicitFoldMinOpts(nonPEMTail, false, false, false, 0, false, false, pendingAuthArrayState{}, diagOpenQuoteNone, false, b.preparedSecrets, b.redactedExporterForms, nil, false, true, false, survivingQuote == diagOpenQuoteNone)
+		if !streamPendingOK {
+			nextPending = false
+		} else if !nextPending && !nextFold && !strings.Contains(strings.ToLower(nonPEMTail), "bearer") {
 			nextPending = true
+		}
+		switch {
+		case activeStartFold && survivingQuote == diagOpenQuoteNone:
+			nextFold = true
+			nextFoldMin = startFoldRemMin
+		case survivingQuote == diagOpenQuoteNone && trailingShortBearer:
+			if !nextFold || trailingShortBearerMin < nextFoldMin {
+				nextFoldMin = trailingShortBearerMin
+			}
+			nextFold = true
+		default:
+			nextFold = false
+			nextFoldMin = 0
 		}
 		b.pendingBearer = nextPending
 		b.pendingBearerFold = nextFold
+		b.pendingBearerFoldMin = nextFoldMin
 		b.pendingExplicitBearer = nextPending && (explicitPendingOK || isPendingExplicitBearerHeaderLine(nonPEMTail, nonPEMTail))
-		b.pendingExplicitAuthHeaderOnly = !nextPending && !nextFold && nextQuote == diagOpenQuoteNone &&
-			(explicitAuthHeaderOnlyOK || isPendingExplicitAuthHeaderOnlyLine(nonPEMTail, nonPEMTail))
-		switch {
-		case survivingQuote != diagOpenQuoteNone:
-			b.pendingQuotedSecret = survivingQuote
-			b.pendingLogfmtQuoted = survivingQuote == diagOpenQuoteEscapedLogfmt || overlongExitLogfmt
-		case closedByLogfmtTail:
-			b.pendingQuotedSecret = diagOpenQuoteNone
-			b.pendingLogfmtQuoted = false
-		default:
-			b.pendingQuotedSecret = nextQuote
-			b.pendingLogfmtQuoted = overlongExitLogfmt || nextQuote == diagOpenQuoteEscapedLogfmt
+		if !nextPending && !nextFold && nextQuote == diagOpenQuoteNone {
+			headerOnly, nextArr := detectPendingExplicitAuthHeaderAndArrayState(nonPEMTail, nonPEMTail, 1)
+			if !explicitAuthHeaderOnlyOK && !headerOnly && !nextArr.active && nextArr.headerMode == pendingAuthHeaderNone {
+				if contArr, ok := spaceTracker.authArrayContinuation(tailStr, sawPEM, entryExplicitAuthHeaderOnly, entryExplicitAuthArray.headerMode); ok {
+					nextArr = contArr
+				}
+			}
+			b.pendingExplicitAuthHeaderOnly = explicitAuthHeaderOnlyOK || headerOnly
+			if !b.pendingExplicitAuthHeaderOnly {
+				b.pendingExplicitAuthArray = nextArr
+			} else {
+				b.pendingExplicitAuthArray = pendingAuthArrayState{}
+			}
+		} else {
+			b.pendingExplicitAuthHeaderOnly = false
+			b.pendingExplicitAuthArray = pendingAuthArrayState{}
 		}
+		applyOverlongQuoteExit(nextQuote)
+	}
+	if b.retained.Len() > collectorMaxDiagBytes {
+		b.truncateRetainedOverflowLocked()
 	}
 	switch {
 	case sawPEM:
@@ -2229,7 +3111,8 @@ func (b *boundedDiagBuffer) Write(p []byte) (int, error) {
 			startedInBlock := b.inPEMKeyBlock
 			pendingBytes := append([]byte(nil), b.pending.Bytes()...)
 			b.droppedPEMTail = ""
-			b.overlongTracker.reset(b.pendingBearer, b.pendingBearerFold, b.pendingExplicitBearer, b.pendingExplicitAuthHeaderOnly)
+			b.overlongTracker.reset(b.pendingBearer, b.pendingBearerFold, b.pendingBearerFoldMin, b.pendingExplicitBearer, b.pendingExplicitAuthHeaderOnly)
+			b.overlongSpaceTracker = overlongSpaceOnlyTracker{}
 			b.resetOverlongLineMatcherLocked()
 			b.initOverlongQuoteTrackerLocked(pendingBytes, chunk)
 			saw1 := b.feedDroppedTrackersLocked(pendingBytes, false)
@@ -2260,31 +3143,92 @@ func (b *boundedDiagBuffer) Write(p []byte) (int, error) {
 			entryInPEM := b.inPEMKeyBlock
 			entryBearer := b.pendingBearer
 			entryFold := b.pendingBearerFold
+			entryFoldMin := b.pendingBearerFoldMin
 			entryExplicitBearer := b.pendingExplicitBearer
 			entryExplicitAuthHeaderOnly := b.pendingExplicitAuthHeaderOnly
+			entryExplicitAuthArray := b.pendingExplicitAuthArray
 			entryQuote := b.pendingQuotedSecret
 			entryLogfmt := b.pendingLogfmtQuoted
-			clean, nextInBlock, nextPendingBearer, nextPendingFold, nextQuotedSecret, suppress := sanitizePEMLineWithLogfmtAndExplicitBearer(line, entryInPEM, entryBearer, entryFold, entryExplicitBearer, entryExplicitAuthHeaderOnly, entryQuote, entryLogfmt, b.preparedSecrets, b.redactedExporterForms, nil)
+			clean, nextInBlock, nextPendingBearer, nextPendingFold, nextPendingFoldMin, continuedPrevFold, deferShortFold, resolvedShortFold, nextQuotedSecret, suppress, _, _, _ := sanitizePEMLineWithExplicitFoldMinOpts(
+				line, entryInPEM, entryBearer, entryFold, entryFoldMin, entryExplicitBearer, entryExplicitAuthHeaderOnly, entryExplicitAuthArray, entryQuote, entryLogfmt,
+				b.preparedSecrets, b.redactedExporterForms, nil, false, true, true, true,
+			)
 			b.inPEMKeyBlock = nextInBlock
 			b.pendingBearer = nextPendingBearer
 			b.pendingBearerFold = nextPendingFold
+			b.pendingBearerFoldMin = nextPendingFoldMin
 			rawTail := rawNonPEMTail(line)
+			eolBytes := len(rawPending) + 1 - len(line)
 			switch {
 			case nextInBlock:
 				b.pendingExplicitBearer = false
 				b.pendingExplicitAuthHeaderOnly = false
+				b.pendingExplicitAuthArray = pendingAuthArrayState{}
 			case nextPendingBearer:
 				b.pendingExplicitAuthHeaderOnly = false
-				if strings.TrimSpace(line) != "" {
+				b.pendingExplicitAuthArray = pendingAuthArrayState{}
+				if !isBearerTrailerSpaceOnly(line) {
 					b.pendingExplicitBearer = isPendingExplicitBearerHeaderLine(rawTail, clean) ||
-						(entryExplicitAuthHeaderOnly && isFoldedBearerIntroOnlyLine(rawTail, clean))
+						isFoldedBearerContinuationIntroLine(line, rawTail, clean, entryExplicitAuthHeaderOnly, entryExplicitAuthArray)
 				}
 			default:
 				b.pendingExplicitBearer = false
-				if nextQuotedSecret != diagOpenQuoteNone || nextPendingFold {
+				switch {
+				case nextQuotedSecret != diagOpenQuoteNone || nextPendingFold:
 					b.pendingExplicitAuthHeaderOnly = false
-				} else if strings.TrimSpace(line) != "" {
-					b.pendingExplicitAuthHeaderOnly = isPendingExplicitAuthHeaderOnlyLine(rawTail, clean)
+					b.pendingExplicitAuthArray = pendingAuthArrayState{}
+				case trimRightJSONWhitespaceEndFrom(line, len(line), 0, false) == 0:
+					if b.pendingExplicitAuthArray.active {
+						b.pendingExplicitAuthArray.distToEOL = uint16(min(int(b.pendingExplicitAuthArray.distToEOL)+len(rawPending)+1, maxJSONAuthArrayLookbackBytes))
+					}
+				case trimRightJSONWhitespaceEndFrom(line, len(line), 0, true) == 0:
+					switch {
+					case b.pendingExplicitAuthArray.active && b.pendingExplicitAuthArray.quoteBS != 0:
+						if b.pendingExplicitAuthArray.quoteBS == -1 {
+							b.pendingExplicitAuthArray.quoteBS = -2
+						}
+						b.pendingExplicitAuthArray.distToEOL = uint16(min(int(b.pendingExplicitAuthArray.distToEOL)+len(rawPending)+1, maxJSONAuthArrayLookbackBytes))
+					case b.pendingExplicitAuthHeaderOnly ||
+						b.pendingExplicitAuthArray.headerMode == pendingAuthHeaderQuotedOnly ||
+						b.pendingExplicitAuthArray.headerMode == pendingAuthHeaderEscapedOnly:
+						b.pendingExplicitAuthHeaderOnly = false
+						b.pendingExplicitAuthArray = pendingAuthArrayState{headerMode: pendingAuthHeaderEscapedOnly}
+					default:
+						b.pendingExplicitAuthHeaderOnly = false
+						b.pendingExplicitAuthArray = pendingAuthArrayState{}
+					}
+				default:
+					headerOnly, nextArr := detectPendingExplicitAuthHeaderAndArrayState(rawTail, clean, eolBytes)
+					if !headerOnly && !nextArr.active && nextArr.headerMode == pendingAuthHeaderNone {
+						switch {
+						case entryExplicitAuthHeaderOnly || entryExplicitAuthArray.headerMode != pendingAuthHeaderNone:
+							contTail := rawTail
+							if rawTail != line {
+								contTail = clean
+							}
+							if contArr, ok := detectContinuationAuthArrayFromPendingHeader(contTail, clean, eolBytes, entryExplicitAuthHeaderOnly, entryExplicitAuthArray.headerMode); ok {
+								nextArr = contArr
+							}
+						case entryExplicitAuthArray.active:
+							elemTail := rawTail
+							if rawTail != line {
+								elemTail = clean
+							}
+							if commaEnd, matchedCand, latchedQuoteBS, ok := matchPendingExplicitAuthArrayElementLine(elemTail, clean, int(entryExplicitAuthArray.quoteBS)); ok {
+								nextDistToDelim := int(entryExplicitAuthArray.distToEOL) + commaEnd
+								if nextDistToDelim < maxJSONAuthArrayLookbackBytes {
+									nextArr = pendingAuthArrayState{
+										active:          true,
+										distToLastDelim: uint16(nextDistToDelim),
+										distToEOL:       uint16(min(int(entryExplicitAuthArray.distToEOL)+len(matchedCand)+eolBytes, maxJSONAuthArrayLookbackBytes)),
+										quoteBS:         int32(latchedQuoteBS),
+									}
+								}
+							}
+						}
+					}
+					b.pendingExplicitAuthHeaderOnly = headerOnly
+					b.pendingExplicitAuthArray = nextArr
 				}
 			}
 			b.pendingQuotedSecret = nextQuotedSecret
@@ -2302,14 +3246,29 @@ func (b *boundedDiagBuffer) Write(p []byte) (int, error) {
 				b.nextRetainedMetaID = 1
 			}
 			curLineMetaID := b.nextRetainedMetaID
+			if resolvedShortFold {
+				b.resolvePendingShortFoldLocked()
+			} else if !continuedPrevFold || !nextPendingFold {
+				b.pendingShortFold = nil
+			}
+			deferTok := ""
+			if !b.truncated && !suppress && !nextInBlock && deferShortFold != nil && nextPendingFold {
+				tokLen := deferShortFold.end - deferShortFold.start
+				if tokLen > 0 && deferShortFold.end == len(line) && len(clean) >= tokLen {
+					candTok := line[deferShortFold.start:deferShortFold.end]
+					if clean[len(clean)-tokLen:] == candTok {
+						deferTok = candTok
+					}
+				}
+			}
 			b.nextRetainedMetaID++
 			handledOverflow := false
 			appended := false
 			if !suppress && b.retained.Len()+len(clean)+1 > collectorMaxDiagBytes {
 				handledOverflow = b.tryMaterializeCompletedLineLocked(
 					line, rawPending, clean, curLineMetaID,
-					entryInPEM, entryBearer, entryFold, entryExplicitBearer, entryExplicitAuthHeaderOnly,
-					entryQuote, entryLogfmt, nextQuotedSecret,
+					entryInPEM, entryBearer, entryFold, entryFoldMin, entryExplicitBearer, entryExplicitAuthHeaderOnly, entryExplicitAuthArray,
+					entryQuote, entryLogfmt, nextQuotedSecret, nextPendingFold, continuedPrevFold, deferTok,
 					evictWriteBatchHysteresis,
 				)
 			}
@@ -2317,6 +3276,12 @@ func (b *boundedDiagBuffer) Write(p []byte) (int, error) {
 				cleanStart := b.retained.Len()
 				appended = !suppress && b.appendRetainedLineLocked(clean)
 				cleanEnd := b.retained.Len()
+				if !b.truncated && appended && deferTok != "" {
+					b.pendingShortFold = append(b.pendingShortFold, diagPendingShortFoldLine{
+						metaID: curLineMetaID,
+						token:  deferTok,
+					})
+				}
 				if !b.truncated && appended {
 					lineSegStart := 0
 					if b.curSegID > 0 && b.curSegID-1 < len(b.omittedMarkers) {
@@ -2383,7 +3348,7 @@ func (b *boundedDiagBuffer) Write(p []byte) (int, error) {
 					if appended {
 						cEnd = cleanEnd
 					}
-					b.rawLines = append(b.rawLines, diagRawLineEntry{
+					b.appendRawLineLocked(diagRawLineEntry{
 						rawLine:                    line,
 						rawWithNL:                  entryRawWithNL,
 						cleanLine:                  clean,
@@ -2395,8 +3360,12 @@ func (b *boundedDiagBuffer) Write(p []byte) (int, error) {
 						inPEM:                      entryInPEM,
 						pendBearer:                 entryBearer,
 						pendFold:                   entryFold,
+						pendFoldMin:                entryFoldMin,
+						continuedShortFold:         continuedPrevFold,
+						deferShortFoldTok:          deferTok,
 						pendExplicitBearer:         entryExplicitBearer,
 						pendExplicitAuthHeaderOnly: entryExplicitAuthHeaderOnly,
+						pendExplicitAuthArray:      entryExplicitAuthArray,
 						pendQuote:                  entryQuote,
 						pendLogfmt:                 entryLogfmt,
 						exitQuote:                  nextQuotedSecret,
@@ -2418,6 +3387,9 @@ func (b *boundedDiagBuffer) Write(p []byte) (int, error) {
 				}
 			} else if !b.truncated && len(b.overlongMLSpecs) > 0 {
 				b.advanceOverlongSegTrackersLocked(line, curLineMetaID, true)
+			}
+			if b.retained.Len() > collectorMaxDiagBytes {
+				b.truncateRetainedOverflowLocked()
 			}
 		}
 	}
@@ -3449,69 +4421,243 @@ func (b *boundedDiagBuffer) materializeSegmentBeforeEvictLocked(targetSegID int)
 	// Fail closed when replacement expands past collectorMaxDiagBytes: apply the redaction
 	// and truncate the excess retained suffix cleanly rather than popping unredacted lines.
 	if b.retained.Len() > collectorMaxDiagBytes {
-		b.truncated = true
-		b.pending.Reset()
-		b.pendingLogfmtQuoted = false
-		b.overlongTracker = overlongBearerTracker{}
-		b.overlongQuoteTracker = overlongQuotedSecretTracker{}
-		b.overlongSegTrackers = nil
-		kept := b.retained.Bytes()[:collectorMaxDiagBytes]
-		truncEnd := len(kept)
-		if lastNL := bytes.LastIndexByte(kept, '\n'); lastNL >= 0 {
-			truncEnd = lastNL + 1
-		}
-		truncatedCopy := append([]byte(nil), kept[:truncEnd]...)
-		b.retained.Reset()
-		b.retained.Write(truncatedCopy)
-
-		keepMarkers := 0
-		for keepMarkers < len(b.omittedMarkers) && b.omittedMarkers[keepMarkers].end <= truncEnd {
-			keepMarkers++
-		}
-		b.omittedMarkers = b.omittedMarkers[:keepMarkers]
-		if b.curSegID > keepMarkers {
-			b.curSegID = keepMarkers
-		}
-
-		var prunedBarriers []diagQuoteBarrier
-		for _, br := range b.quoteBarriers {
-			if br.pos <= truncEnd {
-				prunedBarriers = append(prunedBarriers, br)
-			}
-		}
-		b.quoteBarriers = prunedBarriers
-
-		var prunedMeta []diagRetainedLineMeta
-		for _, m := range b.retainedMeta {
-			if int(m.cleanEnd) <= truncEnd {
-				prunedMeta = append(prunedMeta, m)
-			}
-		}
-		b.retainedMeta = prunedMeta
-
-		keepRaw := 0
-		for keepRaw < len(b.rawLines) {
-			if b.rawLines[keepRaw].cleanEnd > truncEnd || b.rawLines[keepRaw].cleanStart > truncEnd {
-				break
-			}
-			keepRaw++
-		}
-		for j := keepRaw; j < len(b.rawLines); j++ {
-			b.rawBytes -= len(b.rawLines[j].rawWithNL)
-			b.rawLines[j] = diagRawLineEntry{}
-		}
-		b.rawLines = b.rawLines[:keepRaw]
+		b.truncateRetainedOverflowLocked()
 	}
 	return true
+}
+
+func (b *boundedDiagBuffer) truncateRetainedOverflowLocked() {
+	if b.retained.Len() <= collectorMaxDiagBytes {
+		return
+	}
+	b.markTruncatedLocked()
+	kept := b.retained.Bytes()[:collectorMaxDiagBytes]
+	truncEnd := len(kept)
+	if lastNL := bytes.LastIndexByte(kept, '\n'); lastNL >= 0 {
+		truncEnd = lastNL + 1
+	}
+	truncatedCopy := append([]byte(nil), kept[:truncEnd]...)
+	b.retained.Reset()
+	b.retained.Write(truncatedCopy)
+
+	keepMarkers := 0
+	for keepMarkers < len(b.omittedMarkers) && b.omittedMarkers[keepMarkers].end <= truncEnd {
+		keepMarkers++
+	}
+	b.omittedMarkers = b.omittedMarkers[:keepMarkers]
+	if b.curSegID > keepMarkers {
+		b.curSegID = keepMarkers
+	}
+
+	var prunedBarriers []diagQuoteBarrier
+	for _, br := range b.quoteBarriers {
+		if br.pos <= truncEnd {
+			prunedBarriers = append(prunedBarriers, br)
+		}
+	}
+	b.quoteBarriers = prunedBarriers
+
+	var prunedMeta []diagRetainedLineMeta
+	for _, m := range b.retainedMeta {
+		if int(m.cleanEnd) <= truncEnd {
+			prunedMeta = append(prunedMeta, m)
+		}
+	}
+	b.retainedMeta = prunedMeta
+
+	keepRaw := 0
+	for keepRaw < len(b.rawLines) {
+		if b.rawLines[keepRaw].cleanEnd > truncEnd || b.rawLines[keepRaw].cleanStart > truncEnd {
+			break
+		}
+		keepRaw++
+	}
+	for j := keepRaw; j < len(b.rawLines); j++ {
+		b.rawBytes -= len(b.rawLines[j].rawWithNL)
+		b.rawLines[j] = diagRawLineEntry{}
+	}
+	b.rawLines = b.rawLines[:keepRaw]
+}
+
+func (b *boundedDiagBuffer) resolvePendingShortFoldLocked() {
+	if len(b.pendingShortFold) == 0 || b.truncated {
+		b.pendingShortFold = nil
+		return
+	}
+	pending := b.pendingShortFold
+	b.pendingShortFold = nil
+
+	buf := b.retained.Bytes()
+	type foldPatch struct {
+		metaID   int32
+		metaIdx  int
+		posStart int
+		posEnd   int
+		delta    int
+		tokLen   int
+		token    string
+	}
+	var patches []foldPatch
+	for _, ps := range pending {
+		if ps.token == "" {
+			continue
+		}
+		mIdx, found := slices.BinarySearchFunc(b.retainedMeta, ps.metaID, func(m diagRetainedLineMeta, id int32) int {
+			if m.maxID < id {
+				return -1
+			}
+			if m.minID > id {
+				return 1
+			}
+			return 0
+		})
+		if !found {
+			continue
+		}
+		m := b.retainedMeta[mIdx]
+		posEnd := int(m.cleanEnd)
+		if posEnd > int(m.cleanStart) && posEnd <= len(buf) && buf[posEnd-1] == '\n' {
+			posEnd--
+		}
+		if posEnd > int(m.cleanStart) && posEnd <= len(buf) && buf[posEnd-1] == '\r' {
+			posEnd--
+		}
+		tokLen := len(ps.token)
+		posStart := posEnd - tokLen
+		if posStart < int(m.cleanStart)+int(m.collapsedPrefixLen) || posEnd > len(buf) {
+			continue
+		}
+		if string(buf[posStart:posEnd]) != ps.token {
+			continue
+		}
+		if len(patches) > 0 && posStart < patches[len(patches)-1].posEnd {
+			continue
+		}
+		patches = append(patches, foldPatch{
+			metaID:   ps.metaID,
+			metaIdx:  mIdx,
+			posStart: posStart,
+			posEnd:   posEnd,
+			delta:    len("[REDACTED]") - tokLen,
+			tokLen:   tokLen,
+			token:    ps.token,
+		})
+	}
+	if len(patches) == 0 {
+		return
+	}
+
+	firstPos := patches[0].posStart
+	tailCopy := append([]byte(nil), buf[firstPos:]...)
+	b.retained.Truncate(firstPos)
+	cursor := firstPos
+	for _, pt := range patches {
+		if pt.posStart > cursor {
+			b.retained.Write(tailCopy[cursor-firstPos : pt.posStart-firstPos])
+		}
+		b.retained.WriteString("[REDACTED]")
+		cursor = pt.posEnd
+	}
+	if cursor < len(buf) {
+		b.retained.Write(tailCopy[cursor-firstPos:])
+	}
+
+	shiftStartPos := func(oldPos int) int {
+		s := 0
+		for _, pt := range patches {
+			if oldPos > pt.posStart {
+				s += pt.delta
+			}
+		}
+		return oldPos + s
+	}
+	shiftEndPos := func(oldPos int) int {
+		s := 0
+		for _, pt := range patches {
+			if oldPos >= pt.posEnd {
+				s += pt.delta
+			}
+		}
+		return oldPos + s
+	}
+
+	for i := patches[0].metaIdx; i < len(b.retainedMeta); i++ {
+		b.retainedMeta[i].cleanStart = int32(shiftStartPos(int(b.retainedMeta[i].cleanStart)))
+		b.retainedMeta[i].cleanEnd = int32(shiftEndPos(int(b.retainedMeta[i].cleanEnd)))
+	}
+	for i := len(b.quoteBarriers) - 1; i >= 0; i-- {
+		if b.quoteBarriers[i].pos < firstPos {
+			break
+		}
+		b.quoteBarriers[i].pos = shiftEndPos(b.quoteBarriers[i].pos)
+	}
+	for i := len(b.omittedMarkers) - 1; i >= 0; i-- {
+		if b.omittedMarkers[i].end < firstPos {
+			break
+		}
+		b.omittedMarkers[i].start = shiftStartPos(b.omittedMarkers[i].start)
+		b.omittedMarkers[i].end = shiftEndPos(b.omittedMarkers[i].end)
+	}
+	firstRaw := len(b.rawLines)
+	minID := patches[0].metaID
+	for firstRaw > 0 {
+		r := b.rawLines[firstRaw-1]
+		if r.cleanEnd <= firstPos && r.metaMaxID < minID {
+			break
+		}
+		firstRaw--
+	}
+	for i := firstRaw; i < len(b.rawLines); i++ {
+		r := &b.rawLines[i]
+		if !r.suppress && !r.collapsedIntoNext {
+			for _, pt := range patches {
+				if r.metaMinID <= pt.metaID && pt.metaID <= r.metaMaxID {
+					cleanNoCRLen := len(r.cleanLine)
+					if cleanNoCRLen > 0 && r.cleanLine[cleanNoCRLen-1] == '\r' {
+						cleanNoCRLen--
+					}
+					if cleanNoCRLen >= pt.tokLen && r.cleanLine[cleanNoCRLen-pt.tokLen:cleanNoCRLen] == pt.token {
+						tokStart := cleanNoCRLen - pt.tokLen
+						r.cleanLine = r.cleanLine[:tokStart] + "[REDACTED]" + r.cleanLine[cleanNoCRLen:]
+						for bi := range r.quoteBarriersRel {
+							if r.quoteBarriersRel[bi].pos >= cleanNoCRLen {
+								r.quoteBarriersRel[bi].pos += pt.delta
+							} else if r.quoteBarriersRel[bi].pos > tokStart {
+								r.quoteBarriersRel[bi].pos = tokStart + len("[REDACTED]")
+							}
+						}
+					}
+					rawNoCRLen := len(r.rawLine)
+					if rawNoCRLen > 0 && r.rawLine[rawNoCRLen-1] == '\r' {
+						rawNoCRLen--
+					}
+					if rawNoCRLen >= pt.tokLen && r.rawLine[rawNoCRLen-pt.tokLen:rawNoCRLen] == pt.token {
+						r.resolvedShortFoldStart = rawNoCRLen - pt.tokLen
+						r.resolvedShortFoldEnd = rawNoCRLen
+					}
+					r.deferShortFoldTok = ""
+					break
+				}
+			}
+		}
+		r.cleanStart = shiftStartPos(r.cleanStart)
+		r.cleanEnd = shiftEndPos(r.cleanEnd)
+	}
 }
 
 func (b *boundedDiagBuffer) tryMaterializeCompletedLineLocked(
 	line, rawPending, clean string,
 	curLineMetaID int32,
-	entryInPEM, entryBearer, entryFold, entryExplicitBearer, entryExplicitAuthHeaderOnly bool,
+	entryInPEM, entryBearer, entryFold bool,
+	entryFoldMin uint8,
+	entryExplicitBearer, entryExplicitAuthHeaderOnly bool,
+	entryExplicitAuthArray pendingAuthArrayState,
 	entryQuote diagOpenQuoteKind,
 	entryLogfmt bool,
 	nextQuotedSecret diagOpenQuoteKind,
+	nextPendingFold bool,
+	continuedPrevFold bool,
+	deferTok string,
 	evictHysteresis int,
 ) bool {
 	if b.truncated || len(b.multilineSecrets) == 0 || !b.canLineCompleteMultilineSecretLocked(line) {
@@ -3543,7 +4689,7 @@ func (b *boundedDiagBuffer) tryMaterializeCompletedLineLocked(
 		segEnd,
 		curSegRawLines,
 		segEntryInLogfmt,
-		true, rawPending, clean, entryInPEM, entryBearer, entryFold, entryExplicitBearer, entryExplicitAuthHeaderOnly, entryQuote, entryLogfmt, false,
+		true, rawPending, clean, entryInPEM, entryBearer, entryFold, entryFoldMin, entryExplicitBearer, entryExplicitAuthHeaderOnly, entryExplicitAuthArray, entryQuote, entryLogfmt, false,
 		b.quoteBarriers,
 		b.retainedMeta,
 		b.preparedSecrets,
@@ -3557,15 +4703,18 @@ func (b *boundedDiagBuffer) tryMaterializeCompletedLineLocked(
 		hasTrailingCR := strings.HasSuffix(rebuiltPending, "\r")
 		rebuiltPendingTrim := strings.TrimSuffix(rebuiltPending, "\r")
 		pendingExplicitQuote := entryQuote
+		pendingAuthArr := entryExplicitAuthArray
 		if pendingCrossed {
 			pendingExplicitQuote = diagOpenQuoteNone
+			pendingAuthArr = pendingAuthArrayState{}
 		}
-		if remSpans := collectPendingExplicitBearerSpans(
+		if remSpans := collectPendingExplicitBearerSpansWithAuthArray(
 			rebuiltPendingTrim,
 			false,
 			entryBearer && !pendingCrossed,
 			entryExplicitBearer && !pendingCrossed,
 			entryExplicitAuthHeaderOnly && !pendingCrossed,
+			pendingAuthArr,
 			pendingExplicitQuote,
 		); len(remSpans) > 0 {
 			rebuiltPending = applyDiagRedactionSpans(rebuiltPendingTrim, remSpans)
@@ -3596,9 +4745,6 @@ func (b *boundedDiagBuffer) tryMaterializeCompletedLineLocked(
 		newLineStart = segStart + len(outStr)
 		newSegText = outStr + rebuiltPending + "\n"
 		newLineEnd = segStart + len(newSegText)
-	}
-	if segStart+len(newSegText) > collectorMaxDiagBytes {
-		return false
 	}
 
 	b.retained.Truncate(segStart)
@@ -3879,7 +5025,16 @@ func (b *boundedDiagBuffer) tryMaterializeCompletedLineLocked(
 		}
 	}
 	entryRawWithNL := rawPending + "\n"
-	b.rawLines = append(b.rawLines, diagRawLineEntry{
+	keepDeferTok := ""
+	entryCleanNoCR := strings.TrimSuffix(entryCleanLine, "\r")
+	if deferTok != "" && nextPendingFold && b.retained.Len() <= collectorMaxDiagBytes && len(entryCleanNoCR) >= len(deferTok) && entryCleanNoCR[len(entryCleanNoCR)-len(deferTok):] == deferTok {
+		keepDeferTok = deferTok
+		b.pendingShortFold = append(b.pendingShortFold, diagPendingShortFoldLine{
+			metaID: curLineMetaID,
+			token:  deferTok,
+		})
+	}
+	b.appendRawLineLocked(diagRawLineEntry{
 		rawLine:                    line,
 		rawWithNL:                  entryRawWithNL,
 		cleanLine:                  entryCleanLine,
@@ -3891,8 +5046,12 @@ func (b *boundedDiagBuffer) tryMaterializeCompletedLineLocked(
 		inPEM:                      entryInPEM,
 		pendBearer:                 entryBearer,
 		pendFold:                   entryFold,
+		pendFoldMin:                entryFoldMin,
+		continuedShortFold:         continuedPrevFold,
+		deferShortFoldTok:          keepDeferTok,
 		pendExplicitBearer:         entryExplicitBearer,
 		pendExplicitAuthHeaderOnly: entryExplicitAuthHeaderOnly,
+		pendExplicitAuthArray:      entryExplicitAuthArray,
 		pendQuote:                  entryQuote,
 		pendLogfmt:                 entryLogfmt,
 		exitQuote:                  nextQuotedSecret,
@@ -3908,7 +5067,9 @@ func (b *boundedDiagBuffer) tryMaterializeCompletedLineLocked(
 	b.rawBytes += len(entryRawWithNL)
 	b.evictMatchDirty = b.multilineHasRedactedMarker || curStart > 0
 	b.evictSafeBytes = 0
-	if b.rawBytes > collectorMaxDiagBytes+evictHysteresis {
+	if b.retained.Len() > collectorMaxDiagBytes {
+		b.truncateRetainedOverflowLocked()
+	} else if b.rawBytes > collectorMaxDiagBytes+evictHysteresis {
 		b.evictOverflowRawLinesLocked()
 	}
 	return true
@@ -3958,6 +5119,7 @@ func (b *boundedDiagBuffer) evictOverflowRawLinesLocked() {
 	}
 	if len(b.rawLines) == 0 {
 		b.rawLines = nil
+		b.rawLinesBacking = nil
 		b.evictSafeBytes = 0
 		b.evictMatchDirty = false
 	}
@@ -4612,7 +5774,7 @@ func sanitizeSegmentWithMultilineRecoveryDetailed(
 ) (cleanSeg string, rebuiltPending string, pendingHandled bool, pendingCrossesFromRetained bool, outBarriers []diagQuoteBarrier, outMeta []diagRetainedLineMeta, lastMatchedSegLineIdx int, lineMetaIdx []int) {
 	return sanitizeSegmentWithMultilineRecoveryDetailedWithExplicitBearer(
 		retainedRaw, segStart, segEnd, segLines, segEntryInLogfmt,
-		hasPending, pendingRaw, pendingClean, pendingInPEM, pendingBearer, pendingBearerFold, false, false, pendingQuotedSecret, pendingLogfmt, pendingSuppress,
+		hasPending, pendingRaw, pendingClean, pendingInPEM, pendingBearer, pendingBearerFold, 0, false, false, pendingAuthArrayState{}, pendingQuotedSecret, pendingLogfmt, pendingSuppress,
 		quoteBarriers, retainedMeta, preparedSecrets, multilineSecrets, redactedExporterForms,
 	)
 }
@@ -4628,8 +5790,10 @@ func sanitizeSegmentWithMultilineRecoveryDetailedWithExplicitBearer(
 	pendingInPEM bool,
 	pendingBearer bool,
 	pendingBearerFold bool,
+	pendingBearerFoldMin uint8,
 	pendingExplicitBearer bool,
 	pendingExplicitAuthHeaderOnly bool,
+	pendingExplicitAuthArray pendingAuthArrayState,
 	pendingQuotedSecret diagOpenQuoteKind,
 	pendingLogfmt bool,
 	pendingSuppress bool,
@@ -4639,7 +5803,7 @@ func sanitizeSegmentWithMultilineRecoveryDetailedWithExplicitBearer(
 ) (cleanSeg string, rebuiltPending string, pendingHandled bool, pendingCrossesFromRetained bool, outBarriers []diagQuoteBarrier, outMeta []diagRetainedLineMeta, lastMatchedSegLineIdx int, lineMetaIdx []int) {
 	cleanSeg, rebuiltPending, pendingHandled, pendingCrossesFromRetained, outBarriers, outMeta, lastMatchedSegLineIdx, lineMetaIdx, _ = sanitizeSegmentWithMultilineRecoveryFullWithExplicitBearer(
 		retainedRaw, segStart, segEnd, segLines, segEntryInLogfmt,
-		hasPending, pendingRaw, pendingClean, pendingInPEM, pendingBearer, pendingBearerFold, pendingExplicitBearer, pendingExplicitAuthHeaderOnly, pendingQuotedSecret, pendingLogfmt, pendingSuppress,
+		hasPending, pendingRaw, pendingClean, pendingInPEM, pendingBearer, pendingBearerFold, pendingBearerFoldMin, pendingExplicitBearer, pendingExplicitAuthHeaderOnly, pendingExplicitAuthArray, pendingQuotedSecret, pendingLogfmt, pendingSuppress,
 		quoteBarriers, retainedMeta, preparedSecrets, multilineSecrets, redactedExporterForms,
 	)
 	return
@@ -4665,7 +5829,7 @@ func sanitizeSegmentWithMultilineRecoveryFull(
 ) (cleanSeg string, rebuiltPending string, pendingHandled bool, pendingCrossesFromRetained bool, outBarriers []diagQuoteBarrier, outMeta []diagRetainedLineMeta, lastMatchedSegLineIdx int, lineMetaIdx []int, pendingMeta diagPendingCollapseMeta) {
 	return sanitizeSegmentWithMultilineRecoveryFullWithExplicitBearer(
 		retainedRaw, segStart, segEnd, segLines, segEntryInLogfmt,
-		hasPending, pendingRaw, pendingClean, pendingInPEM, pendingBearer, pendingBearerFold, false, false, pendingQuotedSecret, pendingLogfmt, pendingSuppress,
+		hasPending, pendingRaw, pendingClean, pendingInPEM, pendingBearer, pendingBearerFold, 0, false, false, pendingAuthArrayState{}, pendingQuotedSecret, pendingLogfmt, pendingSuppress,
 		quoteBarriers, retainedMeta, preparedSecrets, multilineSecrets, redactedExporterForms,
 	)
 }
@@ -4681,8 +5845,10 @@ func sanitizeSegmentWithMultilineRecoveryFullWithExplicitBearer(
 	pendingInPEM bool,
 	pendingBearer bool,
 	pendingBearerFold bool,
+	pendingBearerFoldMin uint8,
 	pendingExplicitBearer bool,
 	pendingExplicitAuthHeaderOnly bool,
+	pendingExplicitAuthArray pendingAuthArrayState,
 	pendingQuotedSecret diagOpenQuoteKind,
 	pendingLogfmt bool,
 	pendingSuppress bool,
@@ -4923,8 +6089,10 @@ func sanitizeSegmentWithMultilineRecoveryFullWithExplicitBearer(
 			inPEM:                      pendingInPEM,
 			pendBearer:                 pendingBearer,
 			pendFold:                   pendingBearerFold,
+			pendFoldMin:                pendingBearerFoldMin,
 			pendExplicitBearer:         pendingExplicitBearer,
 			pendExplicitAuthHeaderOnly: pendingExplicitAuthHeaderOnly,
+			pendExplicitAuthArray:      pendingExplicitAuthArray,
 			pendQuote:                  pendingQuotedSecret,
 			pendLogfmt:                 pendingLogfmt,
 			suppress:                   pendingSuppress,
@@ -5093,6 +6261,7 @@ func sanitizeSegmentWithMultilineRecoveryFullWithExplicitBearer(
 				effEnt.pendFold,
 				effEnt.pendExplicitBearer,
 				effEnt.pendExplicitAuthHeaderOnly,
+				effEnt.pendExplicitAuthArray,
 				effEnt.pendQuote,
 				effEnt.pendLogfmt || effEnt.pendQuote == diagOpenQuoteEscapedLogfmt,
 				preparedSecrets,
@@ -5440,8 +6609,16 @@ func sanitizeSegmentWithMultilineRecoveryFullWithExplicitBearer(
 		prevSegLineExitKnown = false
 		prevSegLineExitLogfmt = false
 	}
+	type segShortFoldDefer struct {
+		lineIdx int
+		token   string
+	}
+	var segDefers []segShortFoldDefer
 	for k, ent := range allLines {
 		if ent.suppress || ent.collapsedIntoNext {
+			if k < retainedCount && !ent.continuedShortFold {
+				segDefers = nil
+			}
 			rebuiltLines[k] = ""
 			prevVisibleCrossed = prevVisibleCrossed && crossesNext[k]
 			if !crossesNext[k] {
@@ -5469,6 +6646,14 @@ func sanitizeSegmentWithMultilineRecoveryFullWithExplicitBearer(
 		if !cPrefTainted[k] && len(extraByLine[k]) == 0 {
 			rebuiltLines[k] = ent.cleanLine
 			rebuiltLineBarriers[k] = ent.quoteBarriersRel
+			if k < retainedCount {
+				if !ent.continuedShortFold {
+					segDefers = nil
+				}
+				if ent.deferShortFoldTok != "" && ent.resolvedShortFoldEnd == 0 {
+					segDefers = append(segDefers, segShortFoldDefer{lineIdx: k, token: ent.deferShortFoldTok})
+				}
+			}
 			prevVisibleCrossed = false
 			crossChainActive = false
 			crossChainKnown = false
@@ -5486,6 +6671,14 @@ func sanitizeSegmentWithMultilineRecoveryFullWithExplicitBearer(
 				if !cPrefTainted[k] && len(effExtra) == 0 {
 					rebuiltLines[k] = effEnt.cleanLine
 					rebuiltLineBarriers[k] = effEnt.quoteBarriersRel
+					if k < retainedCount {
+						if !ent.continuedShortFold {
+							segDefers = nil
+						}
+						if ent.deferShortFoldTok != "" && ent.resolvedShortFoldEnd == 0 {
+							segDefers = append(segDefers, segShortFoldDefer{lineIdx: k, token: ent.deferShortFoldTok})
+						}
+					}
 					prevVisibleCrossed = false
 					crossChainActive = false
 					crossChainKnown = false
@@ -5683,23 +6876,85 @@ func sanitizeSegmentWithMultilineRecoveryFullWithExplicitBearer(
 					pendLogfmtForBuild = crossChainLogfmt
 					crossChainLeadKnown[k] = crossChainKnown
 				}
-				rebuilt, _, _, _, _, sup, leadExitLogfmt, hasLeadRedacted, leadRaw := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansLeadAndExplicitBearerOpts(
+				callExtra := effExtra
+				if !effEnt.fromRetained && ent.resolvedShortFoldEnd > ent.resolvedShortFoldStart {
+					switch {
+					case !effEnt.trimmedTail && effEnt.rawLine == ent.rawLine && ent.resolvedShortFoldEnd <= len(effEnt.rawLine):
+						callExtra = append(slices.Clone(effExtra), diagSpan{
+							start: ent.resolvedShortFoldStart,
+							end:   ent.resolvedShortFoldEnd,
+							kind:  diagSpanCred,
+							repl:  "[REDACTED]",
+						})
+					case effEnt.trimmedTail || effEnt.rawLine != ent.rawLine:
+						trimOff := len(ent.rawLine) - len(effEnt.rawLine)
+						if trimOff >= 0 && strings.HasSuffix(ent.rawLine, effEnt.rawLine) && ent.resolvedShortFoldEnd > trimOff {
+							callExtra = append(slices.Clone(effExtra), diagSpan{
+								start: max(0, ent.resolvedShortFoldStart-trimOff),
+								end:   ent.resolvedShortFoldEnd - trimOff,
+								kind:  diagSpanCred,
+								repl:  "[REDACTED]",
+							})
+						}
+					}
+				}
+				rebuilt, _, _, rebuiltNextFold, _, rebuiltContinuedFold, rebuiltDeferFold, rebuiltResolvedFold, _, sup, leadExitLogfmt, hasLeadRedacted, leadRaw := sanitizePEMLineWithExplicitFoldMinOpts(
 					effEnt.rawLine,
 					effEnt.inPEM,
 					effEnt.pendBearer,
 					effEnt.pendFold,
+					effEnt.pendFoldMin,
 					effEnt.pendExplicitBearer,
 					effEnt.pendExplicitAuthHeaderOnly,
+					effEnt.pendExplicitAuthArray,
 					pendQuoteForBuild,
 					pendLogfmtForBuild,
 					preparedSecrets,
 					redactedExporterForms,
-					effExtra,
+					callExtra,
 					preferExtraCredOverPEM,
 					!effEnt.trimmedTail,
+					true,
+					true,
 				)
+				if rebuiltResolvedFold && len(segDefers) > 0 {
+					for _, d := range segDefers {
+						dk := d.lineIdx
+						if allLines[dk].suppress || allLines[dk].collapsedIntoNext || d.token == "" {
+							continue
+						}
+						oldLine := rebuiltLines[dk]
+						oldNoCRLen := len(oldLine)
+						if oldNoCRLen > 0 && oldLine[oldNoCRLen-1] == '\r' {
+							oldNoCRLen--
+						}
+						if oldNoCRLen >= len(d.token) && oldLine[oldNoCRLen-len(d.token):oldNoCRLen] == d.token {
+							delta := len("[REDACTED]") - len(d.token)
+							tokStart := oldNoCRLen - len(d.token)
+							rebuiltLines[dk] = oldLine[:tokStart] + "[REDACTED]" + oldLine[oldNoCRLen:]
+							for bi := range rebuiltLineBarriers[dk] {
+								if rebuiltLineBarriers[dk][bi].pos >= oldNoCRLen {
+									rebuiltLineBarriers[dk][bi].pos += delta
+								} else if rebuiltLineBarriers[dk][bi].pos > tokStart {
+									rebuiltLineBarriers[dk][bi].pos = tokStart + len("[REDACTED]")
+								}
+							}
+						}
+					}
+					segDefers = nil
+				} else if !rebuiltContinuedFold || !rebuiltNextFold {
+					segDefers = nil
+				}
 				if sup {
 					rebuilt = ""
+				} else if k < retainedCount && rebuiltDeferFold != nil && rebuiltNextFold && ent.resolvedShortFoldEnd == 0 {
+					tokLen := rebuiltDeferFold.end - rebuiltDeferFold.start
+					if tokLen > 0 && rebuiltDeferFold.end == len(effEnt.rawLine) && len(rebuilt) >= tokLen {
+						candTok := effEnt.rawLine[rebuiltDeferFold.start:rebuiltDeferFold.end]
+						if rebuilt[len(rebuilt)-tokLen:] == candTok {
+							segDefers = append(segDefers, segShortFoldDefer{lineIdx: k, token: candTok})
+						}
+					}
 				}
 				switch {
 				case cPrefTainted[k] && sanitizedCPref != "":
@@ -5854,6 +7109,7 @@ func sanitizeSegmentWithMultilineRecoveryFullWithExplicitBearer(
 				effEnt.pendFold,
 				effEnt.pendExplicitBearer,
 				effEnt.pendExplicitAuthHeaderOnly,
+				effEnt.pendExplicitAuthArray,
 				effEnt.pendQuote,
 				candLogfmt,
 				preparedSecrets,
@@ -6943,8 +8199,11 @@ func (b *boundedDiagBuffer) String() string {
 	inPEMBlock := b.inPEMKeyBlock
 	pendingBearer := b.pendingBearer
 	pendingBearerFold := b.pendingBearerFold
+	pendingBearerFoldMin := b.pendingBearerFoldMin
+	pendingShortFold := slices.Clone(b.pendingShortFold)
 	pendingExplicitBearer := b.pendingExplicitBearer
 	pendingExplicitAuthHeaderOnly := b.pendingExplicitAuthHeaderOnly
+	pendingExplicitAuthArray := b.pendingExplicitAuthArray
 	pendingQuotedSecret := b.pendingQuotedSecret
 	pendingLogfmtQuoted := b.pendingLogfmtQuoted
 	omittedMarkers := slices.Clone(b.omittedMarkers)
@@ -6953,6 +8212,10 @@ func (b *boundedDiagBuffer) String() string {
 	rawLines := slices.Clone(b.rawLines)
 	curSegID := b.curSegID
 	truncated := b.truncated
+	var overlongTrackerCopy overlongBearerTracker
+	if !truncated && dropping && len(pendingShortFold) > 0 {
+		overlongTrackerCopy = b.overlongTracker
+	}
 	preparedSecrets := b.preparedSecrets
 	multilineSecrets := b.multilineSecrets
 	multilineHasOmitted := b.multilineHasOmittedMarker
@@ -6963,16 +8226,24 @@ func (b *boundedDiagBuffer) String() string {
 	hasPendingLine := !truncated && !dropping && pendingRaw != ""
 	var pendingClean string
 	var pendingSuppress bool
+	var pendingResolvedShortFold bool
 	if hasPendingLine {
 		pendingTrim := strings.TrimSuffix(pendingRaw, "\r")
-		pendingBearerSpans := collectPendingExplicitBearerSpans(
-			pendingTrim, inPEMBlock, pendingBearer, pendingExplicitBearer, pendingExplicitAuthHeaderOnly, pendingQuotedSecret,
+		pendingBearerSpans := collectPendingExplicitBearerSpansWithAuthArray(
+			pendingTrim, inPEMBlock, pendingBearer, pendingExplicitBearer, pendingExplicitAuthHeaderOnly, pendingExplicitAuthArray, pendingQuotedSecret,
 		)
-		pendingClean, _, _, _, _, pendingSuppress = sanitizePEMLineWithLogfmtPendingStateAndExtraCredSpans(
+		pendingClean, _, _, _, _, _, _, pendingResolvedShortFold, _, pendingSuppress, _, _, _ = sanitizePEMLineWithExplicitFoldMinOpts(
 			pendingTrim,
-			inPEMBlock, pendingBearer, pendingBearerFold, pendingQuotedSecret, pendingLogfmtQuoted,
+			inPEMBlock, pendingBearer, pendingBearerFold, pendingBearerFoldMin, false, false, pendingAuthArrayState{},
+			pendingQuotedSecret, pendingLogfmtQuoted,
 			preparedSecrets, redactedExporterForms, pendingBearerSpans,
+			false, true, true, true,
 		)
+	} else if !truncated && dropping && len(pendingShortFold) > 0 {
+		overlongTrackerCopy.feed(nil, true)
+		if overlongTrackerCopy.startFoldCompletedEligible() {
+			pendingResolvedShortFold = true
+		}
 	}
 	pendingCrossed := false
 
@@ -6991,6 +8262,7 @@ func (b *boundedDiagBuffer) String() string {
 	var out strings.Builder
 	if retainedRaw != "" || (hasPendingLine && len(multilineSecrets) > 0) {
 		needSegSlice := len(overlongMLSpecs) > 0 && len(omittedMarkers) > 0
+		needSegMeta := needSegSlice || (pendingResolvedShortFold && len(pendingShortFold) > 0)
 		var segOuts []string
 		var segRaws [][]diagRawLineEntry
 		var segMetas [][]diagRetainedLineMeta
@@ -7009,12 +8281,15 @@ func (b *boundedDiagBuffer) String() string {
 			var segOut string
 			var segMeta []diagRetainedLineMeta
 			if (m.start > pos && m.start <= len(retainedRaw)) || len(segRaw) > 0 {
-				if needSegSlice {
+				if needSegMeta {
 					segOut, _, _, _, _, segMeta, _, _ = sanitizeSegmentWithMultilineRecoveryDetailed(
 						retainedRaw, pos, m.start, segRaw, segEntryInLogfmt,
 						false, "", "", false, false, false, diagOpenQuoteNone, false, false,
 						quoteBarriers, retainedMeta, preparedSecrets, multilineSecrets, redactedExporterForms,
 					)
+					if pendingResolvedShortFold && len(pendingShortFold) > 0 && segOut != "" {
+						segOut, segMeta = applyResolvedShortFoldToTailSegOut(segOut, pos, segMeta, pendingShortFold)
+					}
 				} else {
 					segOut, _, _, _ = sanitizeSegmentWithMultilineRecovery(
 						retainedRaw, pos, m.start, segRaw, segEntryInLogfmt,
@@ -7046,13 +8321,20 @@ func (b *boundedDiagBuffer) String() string {
 		if pos < len(retainedRaw) || (hasPendingLine && segID == curSegID && len(multilineSecrets) > 0) {
 			tailSegRaw = takeSegRawLines(segID)
 			usePending := hasPendingLine && segID == curSegID
+			var tailSegAuthArray pendingAuthArrayState
+			if usePending {
+				tailSegAuthArray = pendingExplicitAuthArray
+			}
 			segOut, rebuiltPending, handledPending, crossed, _, segMeta, _, _ := sanitizeSegmentWithMultilineRecoveryDetailedWithExplicitBearer(
 				retainedRaw, pos, len(retainedRaw), tailSegRaw, segEntryInLogfmt,
-				usePending, pendingRaw, pendingClean, inPEMBlock, pendingBearer, pendingBearerFold,
-				pendingExplicitBearer && usePending, pendingExplicitAuthHeaderOnly && usePending,
+				usePending, pendingRaw, pendingClean, inPEMBlock, pendingBearer, pendingBearerFold, pendingBearerFoldMin,
+				pendingExplicitBearer && usePending, pendingExplicitAuthHeaderOnly && usePending, tailSegAuthArray,
 				pendingQuotedSecret, pendingLogfmtQuoted, pendingSuppress,
 				quoteBarriers, retainedMeta, preparedSecrets, multilineSecrets, redactedExporterForms,
 			)
+			if pendingResolvedShortFold && len(pendingShortFold) > 0 && segOut != "" {
+				segOut, segMeta = applyResolvedShortFoldToTailSegOut(segOut, pos, segMeta, pendingShortFold)
+			}
 			tailSegOut = segOut
 			tailSegMeta = segMeta
 			if handledPending {
@@ -7062,15 +8344,18 @@ func (b *boundedDiagBuffer) String() string {
 					hasTrailingCR := strings.HasSuffix(pendingClean, "\r")
 					pendingCleanTrim := strings.TrimSuffix(pendingClean, "\r")
 					pendingExplicitQuote := pendingQuotedSecret
+					pendingAuthArr := pendingExplicitAuthArray
 					if crossed {
 						pendingExplicitQuote = diagOpenQuoteNone
+						pendingAuthArr = pendingAuthArrayState{}
 					}
-					if remSpans := collectPendingExplicitBearerSpans(
+					if remSpans := collectPendingExplicitBearerSpansWithAuthArray(
 						pendingCleanTrim,
 						false,
 						pendingBearer && !crossed,
 						pendingExplicitBearer && !crossed,
 						pendingExplicitAuthHeaderOnly && !crossed,
+						pendingAuthArr,
 						pendingExplicitQuote,
 					); len(remSpans) > 0 {
 						pendingClean = applyDiagRedactionSpans(pendingCleanTrim, remSpans)
@@ -7102,6 +8387,15 @@ func (b *boundedDiagBuffer) String() string {
 		} else {
 			out.WriteString(tailSegOut)
 		}
+	}
+	if out.Len() > collectorMaxDiagBytes {
+		cur := out.String()[:collectorMaxDiagBytes]
+		if lastNL := strings.LastIndexByte(cur, '\n'); lastNL >= 0 {
+			cur = cur[:lastNL+1]
+		}
+		out.Reset()
+		out.WriteString(cur)
+		truncated = true
 	}
 	switch {
 	case truncated:
@@ -7164,12 +8458,8 @@ func isBearerTokenByte(b byte) bool {
 		b == '.' || b == '_' || b == '~' || b == '+' || b == '/' || b == '=' || b == '-'
 }
 
-func matchBearerFoldedGap(s string) int {
-	pos := matchBearerFoldedNewlinePrefix(s)
-	if pos == 0 {
-		return 0
-	}
-	ws := pos
+func skipFoldedBearerIndent(s string) int {
+	ws := 0
 	for ws < len(s) {
 		switch {
 		case isHorizontalOrVerticalSpace(s[ws]):
@@ -7179,16 +8469,24 @@ func matchBearerFoldedGap(s string) int {
 				ws += escLen
 				continue
 			}
-			goto doneWS
+			return ws
 		default:
-			goto doneWS
+			return ws
 		}
 	}
-doneWS:
-	if ws == pos {
+	return ws
+}
+
+func matchBearerFoldedGap(s string) int {
+	pos := matchBearerFoldedNewlinePrefix(s)
+	if pos == 0 {
 		return 0
 	}
-	return ws
+	ws := skipFoldedBearerIndent(s[pos:])
+	if ws == 0 {
+		return 0
+	}
+	return pos + ws
 }
 
 func isFoldContinuationBoundary(s string, pos int) bool {
@@ -7220,20 +8518,135 @@ func isFoldContinuationBoundary(s string, pos int) bool {
 	return matchBearerFoldedGap(s[pos:]) > 0
 }
 
+func applyResolvedShortFoldToTailSegOut(tailSegOut string, segStart int, segMeta []diagRetainedLineMeta, pending []diagPendingShortFoldLine) (string, []diagRetainedLineMeta) {
+	type tailPatch struct {
+		start    int
+		end      int
+		absStart int
+		absEnd   int
+		delta    int
+		metaIdx  int
+	}
+	var patches []tailPatch
+	for _, ps := range pending {
+		if ps.token == "" {
+			continue
+		}
+		mIdx, found := slices.BinarySearchFunc(segMeta, ps.metaID, func(m diagRetainedLineMeta, id int32) int {
+			if m.maxID < id {
+				return -1
+			}
+			if m.minID > id {
+				return 1
+			}
+			return 0
+		})
+		if !found {
+			continue
+		}
+		m := segMeta[mIdx]
+		relStart := int(m.cleanStart) - segStart
+		relEnd := int(m.cleanEnd) - segStart
+		if relEnd > relStart && relEnd <= len(tailSegOut) && tailSegOut[relEnd-1] == '\n' {
+			relEnd--
+		}
+		if relEnd > relStart && relEnd <= len(tailSegOut) && tailSegOut[relEnd-1] == '\r' {
+			relEnd--
+		}
+		posStart := relEnd - len(ps.token)
+		if posStart < relStart+int(m.collapsedPrefixLen) || relEnd > len(tailSegOut) {
+			continue
+		}
+		if tailSegOut[posStart:relEnd] != ps.token {
+			continue
+		}
+		if len(patches) > 0 && posStart < patches[len(patches)-1].end {
+			continue
+		}
+		patches = append(patches, tailPatch{
+			start:    posStart,
+			end:      relEnd,
+			absStart: segStart + posStart,
+			absEnd:   segStart + relEnd,
+			delta:    len("[REDACTED]") - (relEnd - posStart),
+			metaIdx:  mIdx,
+		})
+	}
+	if len(patches) == 0 {
+		return tailSegOut, segMeta
+	}
+	var sb strings.Builder
+	delta := 0
+	minMetaIdx := patches[0].metaIdx
+	for _, pt := range patches {
+		delta += pt.delta
+		if pt.metaIdx < minMetaIdx {
+			minMetaIdx = pt.metaIdx
+		}
+	}
+	if growCap := len(tailSegOut) + delta; growCap > 0 {
+		sb.Grow(growCap)
+	}
+	cur := 0
+	for _, pt := range patches {
+		if pt.start > cur {
+			sb.WriteString(tailSegOut[cur:pt.start])
+		}
+		sb.WriteString("[REDACTED]")
+		cur = pt.end
+	}
+	if cur < len(tailSegOut) {
+		sb.WriteString(tailSegOut[cur:])
+	}
+	outStr := sb.String()
+	outMaxEnd := segStart + len(outStr)
+	outMeta := slices.Clone(segMeta)
+	shiftStartPos := func(oldPos int) int {
+		s := 0
+		for _, pt := range patches {
+			if oldPos > pt.absStart {
+				s += pt.delta
+			}
+		}
+		return min(outMaxEnd, max(segStart, oldPos+s))
+	}
+	shiftEndPos := func(oldPos int) int {
+		s := 0
+		for _, pt := range patches {
+			if oldPos >= pt.absEnd {
+				s += pt.delta
+			}
+		}
+		return min(outMaxEnd, max(segStart, oldPos+s))
+	}
+	for i := minMetaIdx; i < len(outMeta); i++ {
+		shiftedStart := shiftStartPos(int(outMeta[i].cleanStart))
+		shiftedEnd := max(shiftedStart, shiftEndPos(int(outMeta[i].cleanEnd)))
+		outMeta[i].cleanStart = int32(shiftedStart)
+		outMeta[i].cleanEnd = int32(shiftedEnd)
+	}
+	return outStr, outMeta
+}
+
 func scanBearerTokenSpanFrom(raw string, tokStart int) (diagSpan, int, bool) {
 	return scanBearerTokenSpanMinBytes(raw, tokStart, 8)
 }
 
 func scanBearerTokenSpanMinBytes(raw string, tokStart, minTokenBytes int) (diagSpan, int, bool) {
+	sp, end, _, ok := scanBearerTokenSpanMinBytesWithLen(raw, tokStart, minTokenBytes)
+	return sp, end, ok
+}
+
+func scanBearerTokenSpanMinBytesWithLen(raw string, tokStart, minTokenBytes int) (diagSpan, int, int, bool) {
 	if tokStart >= len(raw) {
-		return diagSpan{}, tokStart, false
+		return diagSpan{}, tokStart, 0, false
 	}
 	tok1End := tokStart
 	for tok1End < len(raw) && isBearerTokenByte(raw[tok1End]) {
 		tok1End++
 	}
 	if tok1End == tokStart {
-		return diagSpan{}, tokStart, false
+		return diagSpan{}, tokStart, 0, false
 	}
 	curEnd := tok1End
 	tokenBytes := tok1End - tokStart
@@ -7259,9 +8672,9 @@ func scanBearerTokenSpanMinBytes(raw string, tokStart, minTokenBytes int) (diagS
 			end:   curEnd,
 			kind:  diagSpanCred,
 			repl:  "[REDACTED]",
-		}, curEnd, true
+		}, curEnd, tokenBytes, true
 	}
-	return diagSpan{}, tokStart, false
+	return diagSpan{}, tokStart, 0, false
 }
 
 func hasBearerWordFoldASCII(s string, pos int) bool {
@@ -7304,32 +8717,9 @@ func consumeBearerIntroSepEnd(s string, p int) int {
 			continue
 		}
 		if ch == '\\' {
-			bs := 1
-			for p+bs < len(s) && s[p+bs] == '\\' {
-				bs++
-			}
-			if p+bs >= len(s) {
-				break
-			}
-			esc := s[p+bs]
-			if esc >= 'A' && esc <= 'Z' {
-				esc += 'a' - 'A'
-			}
-			switch esc {
-			case 'n', 'r', 't', 'f', 'v':
-				p += bs + 1
+			if escLen := matchBearerEscapedSepLen(s[p:], true); escLen > 0 {
+				p += escLen
 				continue
-			case 'u':
-				if p+bs+4 < len(s) && s[p+bs+1] == '0' && s[p+bs+2] == '0' && s[p+bs+3] == '0' {
-					d := s[p+bs+4]
-					if d >= 'A' && d <= 'Z' {
-						d += 'a' - 'A'
-					}
-					if d == '9' || (d >= 'a' && d <= 'd') {
-						p += bs + 5
-						continue
-					}
-				}
 			}
 		}
 		break
@@ -7407,6 +8797,19 @@ func collectPendingExplicitBearerSpans(
 	inPEMBlock, pendingBearer, pendingExplicitBearer, pendingExplicitAuthHeaderOnly bool,
 	pendingQuotedSecret diagOpenQuoteKind,
 ) []diagSpan {
+	return collectPendingExplicitBearerSpansWithAuthArray(
+		pendingTrim,
+		inPEMBlock, pendingBearer, pendingExplicitBearer, pendingExplicitAuthHeaderOnly, pendingAuthArrayState{},
+		pendingQuotedSecret,
+	)
+}
+
+func collectPendingExplicitBearerSpansWithAuthArray(
+	pendingTrim string,
+	inPEMBlock, pendingBearer, pendingExplicitBearer, pendingExplicitAuthHeaderOnly bool,
+	pendingExplicitAuthArray pendingAuthArrayState,
+	pendingQuotedSecret diagOpenQuoteKind,
+) []diagSpan {
 	if pendingTrim == "" {
 		return nil
 	}
@@ -7437,24 +8840,8 @@ func collectPendingExplicitBearerSpans(
 			}
 		}
 	}
-	if !inPEMBlock && !pendingBearer && pendingExplicitAuthHeaderOnly && pendingQuotedSecret == diagOpenQuoteNone {
-		leadWS := 0
-		for leadWS < len(slice) && isHorizontalOrVerticalSpace(slice[leadWS]) {
-			leadWS++
-		}
-		if leadWS < len(slice) {
-			if tokStart, ok := matchBearerIntroAt(slice, leadWS); ok && tokStart < len(slice) {
-				if tokEnd := scanSingleBearerTokenEnd(slice, tokStart); tokEnd > tokStart &&
-					isShortExplicitBearerEndTrailer(slice, tokEnd) {
-					out = append(out, diagSpan{
-						start: baseOff + tokStart,
-						end:   baseOff + tokEnd,
-						kind:  diagSpanCred,
-						repl:  "[REDACTED]",
-					})
-				}
-			}
-		}
+	if !inPEMBlock && !pendingBearer && (pendingExplicitAuthHeaderOnly || pendingExplicitAuthArray.active || pendingExplicitAuthArray.headerMode != pendingAuthHeaderNone) && pendingQuotedSecret == diagOpenQuoteNone {
+		out = append(out, collectFoldedAuthHeaderBearerSpansWithMode(slice, baseOff, pendingExplicitAuthHeaderOnly, pendingExplicitAuthArray)...)
 	}
 	if strings.IndexByte(slice, 'b') < 0 && strings.IndexByte(slice, 'B') < 0 {
 		return out
@@ -7495,31 +8882,468 @@ func isPendingExplicitBearerHeaderLine(tail, clean string) bool {
 	return false
 }
 
-func isPendingExplicitAuthHeaderOnlyLine(tail, clean string) bool {
+func isJSONEscapedQuoteBS(bs int) bool {
+	return bs > 0 && (bs&(bs+1)) == 0
+}
+
+func authArrayQuoteMatches(expectedQuoteBS, actualQuoteBS int) bool {
+	switch expectedQuoteBS {
+	case -1:
+		return true
+	case -2:
+		return isJSONEscapedQuoteBS(actualQuoteBS)
+	default:
+		return actualQuoteBS == expectedQuoteBS
+	}
+}
+
+func findPendingExplicitAuthArrayCommaBracket(trimmed string) (bracketIdx, valQuoteBS int, ok bool) {
+	if !strings.ContainsRune(trimmed, '[') || len(trimmed) < 2 || trimmed[len(trimmed)-1] != ',' {
+		return -1, -1, false
+	}
+	elemEnd := trimRightJSONWhitespaceEndFrom(trimmed, len(trimmed)-1, 0, true)
+	if elemEnd <= 0 || trimmed[elemEnd-1] != '"' {
+		return -1, -1, false
+	}
+	bsClose := countBackslashesBefore(trimmed, elemEnd-1)
+	if len(trimmed)-(elemEnd-1) >= maxJSONAuthArrayLookbackBytes || bsClose >= maxJSONAuthArrayLookbackBytes {
+		return -1, -1, false
+	}
+	var candBS [13]int
+	candCount := 0
+	if bsClose%2 == 0 {
+		candBS[candCount] = 0
+		candCount++
+	} else {
+		for d := 1; d <= bsClose && candCount < len(candBS); d = 2*d + 1 {
+			if d == bsClose || classifyJSONEscapedQuoteBS(bsClose, d) == jsonEscapedQuoteClose {
+				candBS[candCount] = d
+				candCount++
+			}
+		}
+	}
+	for _, bs := range candBS[:candCount] {
+		probeSuffix := `"`
+		if bs > 0 {
+			probeSuffix = strings.Repeat(`\`, bs) + `"`
+		}
+		matched, bIdx := isHTTPAuthHeaderPrefixBeforeBearerWithBracket(trimmed + probeSuffix)
+		if matched && bIdx >= 0 && len(trimmed)-(bIdx+1) < maxJSONAuthArrayLookbackBytes {
+			return bIdx, bs, true
+		}
+	}
+	return -1, -1, false
+}
+
+func classifyAuthArrayOpenBracketPrefix(beforeBracket string, escapedWS bool) (quoteBS int, ok bool) {
+	if len(beforeBracket) < 2 || (beforeBracket[len(beforeBracket)-1] != ':' && beforeBracket[len(beforeBracket)-1] != '=') {
+		return -1, false
+	}
+	if isHTTPAuthHeaderPrefixBeforeBearer(beforeBracket) {
+		if escapedWS {
+			return -2, true
+		}
+		return -1, true
+	}
+	if beforeBracket[len(beforeBracket)-1] == '=' {
+		hasPlain := !escapedWS && isHTTPAuthHeaderPrefixBeforeBearer(beforeBracket+`"`)
+		hasEscaped := isHTTPAuthHeaderPrefixBeforeBearer(beforeBracket + `\"`)
+		switch {
+		case hasPlain && hasEscaped:
+			return -1, true
+		case hasPlain:
+			return 0, true
+		case hasEscaped:
+			return -2, true
+		}
+	}
+	return -1, false
+}
+
+func classifyExplicitAuthHeaderOrArrayOpener(candidate string) (headerOnly bool, headerMode uint8, bracketIdx, trimmedLen, quoteBS int, isArray bool) {
+	trimmed := strings.TrimRight(candidate, " \t\v\f\r")
+	if len(trimmed) < 2 {
+		return false, pendingAuthHeaderNone, -1, 0, -1, false
+	}
+	switch trimmed[len(trimmed)-1] {
+	case ':':
+		if isHTTPAuthHeaderPrefixBeforeBearer(trimmed) {
+			return true, pendingAuthHeaderNone, -1, len(trimmed), -1, false
+		}
+	case '=':
+		if isHTTPAuthHeaderPrefixBeforeBearer(trimmed) {
+			return false, pendingAuthHeaderQuotedOnly, -1, len(trimmed), -1, false
+		}
+		hasPlain := isHTTPAuthHeaderPrefixBeforeBearer(trimmed + `"`)
+		hasEscaped := isHTTPAuthHeaderPrefixBeforeBearer(trimmed + `\"`)
+		switch {
+		case hasPlain && hasEscaped:
+			return false, pendingAuthHeaderQuotedOnly, -1, len(trimmed), -1, false
+		case hasPlain:
+			return false, pendingAuthHeaderPlainQuotedOnly, -1, len(trimmed), -1, false
+		case hasEscaped:
+			return false, pendingAuthHeaderEscapedOnly, -1, len(trimmed), -1, false
+		}
+	case '[':
+		beforeBracketRaw := strings.TrimRight(trimmed[:len(trimmed)-1], " \t\v\f\r")
+		if qBS, ok := classifyAuthArrayOpenBracketPrefix(beforeBracketRaw, false); ok {
+			return false, pendingAuthHeaderNone, len(trimmed) - 1, len(trimmed), qBS, true
+		}
+		beforeBracketEsc := trimRightJSONWhitespaceEndFrom(trimmed, len(trimmed)-1, 0, true)
+		if beforeBracketEsc < len(beforeBracketRaw) {
+			if qBS, ok := classifyAuthArrayOpenBracketPrefix(trimmed[:beforeBracketEsc], true); ok {
+				return false, pendingAuthHeaderNone, len(trimmed) - 1, len(trimmed), qBS, true
+			}
+		}
+	case ',':
+		if bIdx, qBS, ok := findPendingExplicitAuthArrayCommaBracket(trimmed); ok {
+			return false, pendingAuthHeaderNone, bIdx, len(trimmed), qBS, true
+		}
+	default:
+		escEnd := trimRightJSONWhitespaceEndFrom(trimmed, len(trimmed), 0, true)
+		if escEnd < len(trimmed) && escEnd >= 2 {
+			switch trimmed[escEnd-1] {
+			case ':', '=':
+				hdr := trimmed[:escEnd]
+				if isHTTPAuthHeaderPrefixBeforeBearer(hdr) || (trimmed[escEnd-1] == '=' && isHTTPAuthHeaderPrefixBeforeBearer(hdr+`\"`)) {
+					return false, pendingAuthHeaderEscapedOnly, -1, escEnd, -1, false
+				}
+			case '[':
+				beforeBracketEsc := trimRightJSONWhitespaceEndFrom(trimmed, escEnd-1, 0, true)
+				if qBS, ok := classifyAuthArrayOpenBracketPrefix(trimmed[:beforeBracketEsc], true); ok {
+					return false, pendingAuthHeaderNone, escEnd - 1, escEnd, qBS, true
+				}
+			case ',':
+				if bIdx, qBS, ok := findPendingExplicitAuthArrayCommaBracket(trimmed[:escEnd]); ok && qBS > 0 {
+					return false, pendingAuthHeaderNone, bIdx, escEnd, qBS, true
+				}
+			}
+		}
+	}
+	return false, pendingAuthHeaderNone, -1, 0, -1, false
+}
+
+func detectPendingExplicitAuthHeaderAndArrayState(tail, clean string, eolBytes int) (headerOnly bool, arr pendingAuthArrayState) {
 	for _, candidate := range []string{clean, tail} {
-		trimmed := strings.TrimRight(candidate, " \t\v\f\r")
-		if len(trimmed) < 2 || trimmed[len(trimmed)-1] != ':' {
+		if candidate == "" {
 			continue
 		}
-		if isHTTPAuthHeaderPrefixBeforeBearer(trimmed) {
+		isHdr, hMode, bIdx, tLen, qBS, isArr := classifyExplicitAuthHeaderOrArrayOpener(candidate)
+		if isHdr {
+			return true, pendingAuthArrayState{}
+		}
+		if hMode != pendingAuthHeaderNone {
+			return false, pendingAuthArrayState{headerMode: hMode}
+		}
+		if !isArr {
+			continue
+		}
+		// Measure byte distances from raw tail when it also classifies as the array opener,
+		// matching direct span offsets across lines containing earlier redacted values.
+		offCand := candidate
+		if tail != "" && tail != candidate {
+			if _, _, tailBIdx, tailTLen, tailQBS, tailArr := classifyExplicitAuthHeaderOrArrayOpener(tail); tailArr {
+				offCand = tail
+				bIdx = tailBIdx
+				tLen = tailTLen
+				qBS = tailQBS
+			}
+		}
+		distToDelim := tLen - (bIdx + 1)
+		if distToDelim >= maxJSONAuthArrayLookbackBytes {
+			return false, pendingAuthArrayState{}
+		}
+		return false, pendingAuthArrayState{
+			active:          true,
+			distToLastDelim: uint16(distToDelim),
+			distToEOL:       uint16(min((len(offCand)-(bIdx+1))+eolBytes, maxJSONAuthArrayLookbackBytes)),
+			quoteBS:         int32(qBS),
+		}
+	}
+	return false, pendingAuthArrayState{}
+}
+
+func findLeadingAuthArrayBracketFromPendingHeader(line string, leadWS int, allowPlainHeaderOnly bool, headerMode uint8) (bracketPos, openQuoteBS int, ok bool) {
+	if !allowPlainHeaderOnly && headerMode == pendingAuthHeaderNone {
+		return -1, -1, false
+	}
+	if leadWS >= len(line) {
+		return -1, -1, false
+	}
+	pos := leadWS
+	usedEscBeforeBracket := false
+	if line[pos] != '[' {
+		if headerMode == pendingAuthHeaderPlainQuotedOnly {
+			return -1, -1, false
+		}
+		pEsc := skipJSONArrayWhitespaceForward(line, pos, true)
+		if pEsc <= pos || pEsc >= len(line) || line[pEsc] != '[' {
+			return -1, -1, false
+		}
+		pos = pEsc
+		usedEscBeforeBracket = true
+	}
+	switch {
+	case headerMode == pendingAuthHeaderEscapedOnly || usedEscBeforeBracket:
+		openQuoteBS = -2
+	case headerMode == pendingAuthHeaderPlainQuotedOnly:
+		openQuoteBS = 0
+	default:
+		openQuoteBS = -1
+	}
+	return pos, openQuoteBS, true
+}
+
+func detectContinuationAuthArrayFromPendingHeader(tail, clean string, eolBytes int, allowPlainHeaderOnly bool, headerMode uint8) (pendingAuthArrayState, bool) {
+	if !allowPlainHeaderOnly && headerMode == pendingAuthHeaderNone {
+		return pendingAuthArrayState{}, false
+	}
+	matchCand := func(cand string) (distToDelim, distToEOL int, qBS int, matched bool) {
+		if cand == "" {
+			return 0, 0, -1, false
+		}
+		leadWS := skipJSONArrayWhitespaceForward(cand, 0, false)
+		bPos, openQuoteBS, ok := findLeadingAuthArrayBracketFromPendingHeader(cand, leadWS, allowPlainHeaderOnly, headerMode)
+		if !ok {
+			return 0, 0, -1, false
+		}
+		afterBracket := cand[bPos+1:]
+		if strings.TrimRight(afterBracket, " \t\v\f\r") == "" {
+			return 0, len(afterBracket) + eolBytes, openQuoteBS, true
+		}
+		if trimRightJSONWhitespaceEndFrom(afterBracket, len(afterBracket), 0, true) == 0 {
+			if openQuoteBS == 0 {
+				return 0, 0, -1, false
+			}
+			if openQuoteBS == -1 {
+				openQuoteBS = -2
+			}
+			return 0, len(afterBracket) + eolBytes, openQuoteBS, true
+		}
+		commaEnd, outBS, ok := matchJSONArrayElementsOnlyLine(afterBracket, openQuoteBS)
+		if !ok || commaEnd >= maxJSONAuthArrayLookbackBytes {
+			return 0, 0, -1, false
+		}
+		return commaEnd, len(afterBracket) + eolBytes, outBS, true
+	}
+	for _, cand := range []string{clean, tail} {
+		if dDelim, dEOL, qBS, ok := matchCand(cand); ok {
+			if tail != "" && tail != cand {
+				if tDelim, tEOL, tQBS, tailOK := matchCand(tail); tailOK {
+					dDelim, dEOL, qBS = tDelim, tEOL, tQBS
+				}
+			}
+			return pendingAuthArrayState{
+				active:          true,
+				distToLastDelim: uint16(dDelim),
+				distToEOL:       uint16(min(dEOL, maxJSONAuthArrayLookbackBytes)),
+				quoteBS:         int32(qBS),
+			}, true
+		}
+	}
+	return pendingAuthArrayState{}, false
+}
+
+func isPendingExplicitAuthHeaderOnlyLine(tail, clean string) bool {
+	for _, candidate := range []string{clean, tail} {
+		if candidate == "" {
+			continue
+		}
+		isHdr, hMode, _, _, _, _ := classifyExplicitAuthHeaderOrArrayOpener(candidate)
+		if isHdr || hMode != pendingAuthHeaderNone {
 			return true
 		}
 	}
 	return false
 }
 
-func isFoldedBearerIntroOnlyLine(tail, clean string) bool {
-	for _, candidate := range []string{clean, tail} {
-		if candidate == "" || (strings.IndexByte(candidate, 'b') < 0 && strings.IndexByte(candidate, 'B') < 0) {
+func findClosingJSONQuoteForBS(s string, valQuoteBS int) int {
+	if valQuoteBS == 0 {
+		rel := scanUnescapedQuoteOrEOL(s)
+		if rel >= len(s) {
+			return -1
+		}
+		return rel + 1
+	}
+	bsRun := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' {
+			bsRun++
 			continue
 		}
-		if m := reDiagPendingBearerLine.FindStringSubmatchIndex(candidate); len(m) >= 4 {
-			if strings.TrimRight(candidate[:m[2]], " \t\v\f") == "" {
+		if s[i] == '\n' {
+			return -1
+		}
+		if s[i] == '"' {
+			switch classifyJSONEscapedQuoteBS(bsRun, valQuoteBS) {
+			case jsonEscapedQuoteClose:
+				return i + 1
+			case jsonEscapedQuoteInner:
+			default:
+				return -1
+			}
+		}
+		bsRun = 0
+	}
+	return -1
+}
+
+func skipJSONArrayWhitespaceForward(s string, pos int, allowEscapedWS bool) int {
+	for pos < len(s) {
+		if isHorizontalOrVerticalSpace(s[pos]) || s[pos] == '\r' {
+			pos++
+			continue
+		}
+		if allowEscapedWS && pos+1 < len(s) && s[pos] == '\\' && (s[pos+1] == 'n' || s[pos+1] == 'r' || s[pos+1] == 't') {
+			pos += 2
+			continue
+		}
+		break
+	}
+	return pos
+}
+
+func matchJSONArrayElementsOnlyLine(candidate string, expectedQuoteBS int) (commaEnd, outQuoteBS int, ok bool) {
+	rightTrimmed := strings.TrimRight(candidate, " \t\v\f\r")
+	workEnd := len(rightTrimmed)
+	trimmedEscTrail := false
+	if workEnd < 3 || rightTrimmed[workEnd-1] != ',' {
+		if expectedQuoteBS == 0 {
+			return 0, -1, false
+		}
+		escEnd := trimRightJSONWhitespaceEndFrom(rightTrimmed, workEnd, 0, true)
+		if escEnd == workEnd || escEnd < 3 || rightTrimmed[escEnd-1] != ',' {
+			return 0, -1, false
+		}
+		workEnd = escEnd
+		trimmedEscTrail = true
+	}
+	work := rightTrimmed[:workEnd]
+	pos := skipJSONArrayWhitespaceForward(work, 0, expectedQuoteBS > 0 || expectedQuoteBS == -2)
+	if expectedQuoteBS == -1 {
+		if pEsc := skipJSONArrayWhitespaceForward(work, pos, true); pEsc > pos {
+			bs := 0
+			for pEsc+bs < len(work) && work[pEsc+bs] == '\\' {
+				bs++
+			}
+			if isJSONEscapedQuoteBS(bs) && pEsc+bs < len(work) && work[pEsc+bs] == '"' {
+				pos = pEsc
+			}
+		}
+	}
+	elemCount := 0
+	outBS := expectedQuoteBS
+	for pos < len(work) {
+		if elemCount > 0 {
+			pos = skipJSONArrayWhitespaceForward(work, pos, outBS > 0)
+		}
+		if pos >= len(work) {
+			return 0, -1, false
+		}
+		bs := 0
+		for pos+bs < len(work) && work[pos+bs] == '\\' {
+			bs++
+		}
+		if (bs > 0 && !isJSONEscapedQuoteBS(bs)) || pos+bs >= len(work) || work[pos+bs] != '"' {
+			return 0, -1, false
+		}
+		if !authArrayQuoteMatches(outBS, bs) {
+			return 0, -1, false
+		}
+		if outBS < 0 {
+			outBS = bs
+		}
+		pos += bs + 1
+		step := findClosingJSONQuoteForBS(work[pos:], bs)
+		if step < 0 {
+			return 0, -1, false
+		}
+		pos += step
+		elemCount++
+		pos = skipJSONArrayWhitespaceForward(work, pos, outBS > 0)
+		if pos >= len(work) || work[pos] != ',' {
+			return 0, -1, false
+		}
+		pos++
+		if pos == len(work) {
+			break
+		}
+	}
+	if elemCount > 0 && (!trimmedEscTrail || outBS > 0) {
+		return len(work), outBS, true
+	}
+	return 0, -1, false
+}
+
+func matchPendingExplicitAuthArrayElementLine(tail, clean string, expectedQuoteBS int) (commaEnd int, matched string, outQuoteBS int, ok bool) {
+	for _, candidate := range []string{clean, tail} {
+		if candidate == "" {
+			continue
+		}
+		cEnd, cBS, matchedOK := matchJSONArrayElementsOnlyLine(candidate, expectedQuoteBS)
+		if !matchedOK {
+			continue
+		}
+		if tail != "" && tail != candidate {
+			if tailCEnd, tailBS, tailOK := matchJSONArrayElementsOnlyLine(tail, expectedQuoteBS); tailOK {
+				return tailCEnd, tail, tailBS, true
+			}
+		}
+		return cEnd, candidate, cBS, true
+	}
+	return 0, "", -1, false
+}
+
+func hasFoldedAuthHeaderBearerIntroAt(s string, bStart int, allowPlainHeaderOnly bool, authArray pendingAuthArrayState) bool {
+	hasPendingHeader := allowPlainHeaderOnly || authArray.headerMode != pendingAuthHeaderNone
+	if !hasPendingHeader && !authArray.active {
+		return false
+	}
+	leadWS := skipJSONArrayWhitespaceForward(s, 0, false)
+	if bStart < leadWS || leadWS >= len(s) {
+		return false
+	}
+	elemZeroOK := false
+	if wordStart, leadQuoteBS, quotedStart, ok := matchFoldedBearerQuotePrefixAt(s, leadWS); ok && wordStart == bStart {
+		elemZeroOK = canMatchFoldedBearerElementZero(allowPlainHeaderOnly, authArray, quotedStart, false, leadQuoteBS)
+	} else if leadEsc := skipJSONArrayWhitespaceForward(s, leadWS, true); leadEsc > leadWS {
+		if wordStart, leadQuoteBS, quotedStart, escOK := matchFoldedBearerQuotePrefixAt(s, leadEsc); escOK && quotedStart && isJSONEscapedQuoteBS(leadQuoteBS) && wordStart == bStart {
+			elemZeroOK = canMatchFoldedBearerElementZero(allowPlainHeaderOnly, authArray, true, true, leadQuoteBS)
+		}
+	}
+	if elemZeroOK {
+		return true
+	}
+	if !authArray.active && hasPendingHeader {
+		if bPos, openQuoteBS, bOK := findLeadingAuthArrayBracketFromPendingHeader(s, leadWS, allowPlainHeaderOnly, authArray.headerMode); bOK && bPos+1 < bStart {
+			subState := pendingAuthArrayState{active: true, quoteBS: int32(openQuoteBS)}
+			if isJSONArrayElementsOnlyPrefixWithAuthState(s[bPos+1:], 0, bStart-(bPos+1), subState) {
 				return true
 			}
 		}
 	}
+	if authArray.active && bStart > leadWS {
+		return isJSONArrayElementsOnlyPrefixWithAuthState(s, leadWS, bStart, authArray)
+	}
 	return false
+}
+
+func isFoldedBearerContinuationIntroLine(line, tail, clean string, allowPlainHeaderOnly bool, authArray pendingAuthArrayState) bool {
+	if !allowPlainHeaderOnly && !authArray.active && authArray.headerMode == pendingAuthHeaderNone {
+		return false
+	}
+	cand := tail
+	if tail != line {
+		cand = clean
+	}
+	if cand == "" || (strings.IndexByte(cand, 'b') < 0 && strings.IndexByte(cand, 'B') < 0) {
+		return false
+	}
+	m := reDiagPendingBearerLine.FindStringSubmatchIndex(cand)
+	if len(m) < 4 {
+		return false
+	}
+	return hasFoldedAuthHeaderBearerIntroAt(cand, m[2], allowPlainHeaderOnly, authArray)
 }
 
 func scanSingleBearerTokenEnd(raw string, tokStart int) int {
@@ -7539,15 +9363,52 @@ func isExplicitBearerTrailerDelimiter(b byte) bool {
 	}
 }
 
+func looksLikeHTTPHeaderPrefixAfterNewline(rem string) bool {
+	if rem == "" {
+		return false
+	}
+	first := rem[0]
+	if (first < 'a' || first > 'z') && (first < 'A' || first > 'Z') {
+		return false
+	}
+	i := 1
+	for i < len(rem) && i < 64 {
+		b := rem[i]
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' {
+			i++
+			continue
+		}
+		break
+	}
+	if i >= len(rem) || rem[i] != ':' {
+		return false
+	}
+	if i+1 < len(rem) && (rem[i+1] == '/' || rem[i+1] == ':') {
+		return false
+	}
+	return true
+}
+
 func isShortExplicitBearerEndTrailer(s string, pos int) bool {
 	p := pos
+	sawEscapedNL := false
+	hadIndentAfterLastEscNL := false
 	for p < len(s) {
 		if isHorizontalOrVerticalSpace(s[p]) {
+			if sawEscapedNL {
+				hadIndentAfterLastEscNL = true
+			}
 			p++
 			continue
 		}
-		if escLen := matchBearerEscapedSepLen(s[p:], true); escLen > 0 {
-			p += escLen
+		if escAll := matchBearerEscapedSepLen(s[p:], true); escAll > 0 {
+			if matchBearerEscapedSepLen(s[p:], false) == 0 {
+				sawEscapedNL = true
+				hadIndentAfterLastEscNL = false
+			} else if sawEscapedNL {
+				hadIndentAfterLastEscNL = true
+			}
+			p += escAll
 			continue
 		}
 		break
@@ -7560,6 +9421,9 @@ func isShortExplicitBearerEndTrailer(s string, pos int) bool {
 		if q < len(s) && s[q] == '"' {
 			return true
 		}
+	}
+	if sawEscapedNL && !hadIndentAfterLastEscNL && looksLikeHTTPHeaderPrefixAfterNewline(s[p:]) {
+		return true
 	}
 	return p >= len(s) || s[p] == '\n' || s[p] == '\r' ||
 		isExplicitBearerTrailerDelimiter(s[p])
@@ -7628,33 +9492,258 @@ func collectLongBearerTokenSpans(raw string) []diagSpan {
 	return collectBearerTokenSpansWithShortExplicit(raw, false)
 }
 
-func collectFoldedAuthHeaderBearerSpans(line string) []diagSpan {
-	if line == "" || (strings.IndexByte(line, 'b') < 0 && strings.IndexByte(line, 'B') < 0) {
+func matchFoldedBearerQuotePrefixAt(s string, start int) (wordStart, leadQuoteBS int, quoted, ok bool) {
+	if start >= len(s) {
+		return 0, 0, false, false
+	}
+	bs := 0
+	for start+bs < len(s) && s[start+bs] == '\\' {
+		bs++
+	}
+	if (bs == 0 || isJSONEscapedQuoteBS(bs)) && start+bs < len(s) && s[start+bs] == '"' {
+		quoted = true
+		leadQuoteBS = bs
+		wordStart = start + bs + 1
+		for wordStart < len(s) && isHorizontalOrVerticalSpace(s[wordStart]) {
+			wordStart++
+		}
+		return wordStart, leadQuoteBS, true, true
+	}
+	if bs > 0 {
+		return 0, 0, false, false
+	}
+	return start, 0, false, true
+}
+
+func matchFoldedAuthHeaderBearerIntroAt(s string, leadWS int) (tokStart, leadQuoteBS int, quoted, ok bool) {
+	wordStart, leadQuoteBS, quoted, ok := matchFoldedBearerQuotePrefixAt(s, leadWS)
+	if !ok || wordStart >= len(s) {
+		return 0, 0, false, false
+	}
+	tokStart, matched := matchBearerIntroAt(s, wordStart)
+	return tokStart, leadQuoteBS, quoted, matched
+}
+
+func isJSONArrayElementsOnlyPrefixWithAuthState(s string, leadWS, bStart int, authArray pendingAuthArrayState) bool {
+	if !authArray.active || bStart <= leadWS {
+		return false
+	}
+	end := bStart
+	for end > leadWS && isHorizontalOrVerticalSpace(s[end-1]) {
+		end--
+	}
+	if end <= leadWS || s[end-1] != '"' {
+		return false
+	}
+	valQuoteBS := countBackslashesBefore(s, end-1)
+	if valQuoteBS > 0 && !isJSONEscapedQuoteBS(valQuoteBS) {
+		return false
+	}
+	if !authArrayQuoteMatches(int(authArray.quoteBS), valQuoteBS) {
+		return false
+	}
+	hasEscapedValQuote := valQuoteBS > 0
+	cur := trimRightJSONWhitespaceEndFrom(s, end-1-valQuoteBS, leadWS, hasEscapedValQuote)
+	if cur == leadWS {
+		return int(authArray.distToLastDelim) < maxJSONAuthArrayLookbackBytes
+	}
+	if int(authArray.distToEOL)+cur >= maxJSONAuthArrayLookbackBytes {
+		return false
+	}
+	minBound := leadWS
+	for cur > minBound {
+		if cur <= minBound || s[cur-1] != ',' {
+			return false
+		}
+		elemEnd := trimRightJSONWhitespaceEndFrom(s, cur-1, minBound, hasEscapedValQuote)
+		if elemEnd <= minBound || s[elemEnd-1] != '"' {
+			return false
+		}
+		elemStart, ok := findPrevJSONArrayStringStart(s, elemEnd-1, hasEscapedValQuote, valQuoteBS, minBound)
+		if !ok {
+			return false
+		}
+		cur = trimRightJSONWhitespaceEndFrom(s, elemStart, minBound, hasEscapedValQuote)
+	}
+	return cur == leadWS
+}
+
+func isJSONArrayElementsOnlyPrefix(s string, leadWS, bStart int) bool {
+	return isJSONArrayElementsOnlyPrefixWithAuthState(s, leadWS, bStart, pendingAuthArrayState{active: true, quoteBS: -1})
+}
+
+func canMatchFoldedBearerElementZero(
+	allowPlainHeaderOnly bool,
+	authArray pendingAuthArrayState,
+	quotedStart, usedEscapedLeadWS bool,
+	leadQuoteBS int,
+) bool {
+	switch {
+	case allowPlainHeaderOnly:
+		return !usedEscapedLeadWS || (quotedStart && leadQuoteBS > 0)
+	case authArray.headerMode == pendingAuthHeaderQuotedOnly:
+		return quotedStart && (!usedEscapedLeadWS || leadQuoteBS > 0)
+	case authArray.headerMode == pendingAuthHeaderPlainQuotedOnly:
+		return quotedStart && !usedEscapedLeadWS && leadQuoteBS == 0
+	case authArray.headerMode == pendingAuthHeaderEscapedOnly:
+		return quotedStart && isJSONEscapedQuoteBS(leadQuoteBS)
+	}
+	if authArray.active && quotedStart && int(authArray.distToLastDelim) < maxJSONAuthArrayLookbackBytes {
+		return authArrayQuoteMatches(int(authArray.quoteBS), leadQuoteBS) && (!usedEscapedLeadWS || leadQuoteBS > 0)
+	}
+	return false
+}
+
+func collectFoldedAuthHeaderBearerSpansWithMode(line string, baseOff int, allowPlainHeaderOnly bool, authArray pendingAuthArrayState) []diagSpan {
+	hasPendingHeader := allowPlainHeaderOnly || authArray.headerMode != pendingAuthHeaderNone
+	if (!hasPendingHeader && !authArray.active) || line == "" || (strings.IndexByte(line, 'b') < 0 && strings.IndexByte(line, 'B') < 0) {
 		return nil
 	}
-	leadWS := 0
-	for leadWS < len(line) && isHorizontalOrVerticalSpace(line[leadWS]) {
-		leadWS++
-	}
+	leadWS := skipJSONArrayWhitespaceForward(line, 0, false)
 	if leadWS >= len(line) {
 		return nil
 	}
-	tokStart, ok := matchBearerIntroAt(line, leadWS)
-	if !ok || tokStart >= len(line) {
-		return nil
+	var out []diagSpan
+	scanFrom := 0
+	tokStart, leadQuoteBS, quotedStart, ok := matchFoldedAuthHeaderBearerIntroAt(line, leadWS)
+	usedEscapedLeadWS := false
+	if !ok {
+		if leadEsc := skipJSONArrayWhitespaceForward(line, leadWS, true); leadEsc > leadWS {
+			if tStart, lBS, qStart, escOK := matchFoldedAuthHeaderBearerIntroAt(line, leadEsc); escOK && qStart && isJSONEscapedQuoteBS(lBS) {
+				tokStart, leadQuoteBS, quotedStart, ok = tStart, lBS, qStart, true
+				usedEscapedLeadWS = true
+			}
+		}
 	}
-	if tokEnd := scanSingleBearerTokenEnd(line, tokStart); tokEnd > tokStart && isShortExplicitBearerEndTrailer(line, tokEnd) {
-		return []diagSpan{{
-			start: tokStart,
-			end:   tokEnd,
-			kind:  diagSpanCred,
-			repl:  "[REDACTED]",
-		}}
+	if ok && tokStart < len(line) {
+		if canMatchFoldedBearerElementZero(allowPlainHeaderOnly, authArray, quotedStart, usedEscapedLeadWS, leadQuoteBS) {
+			if tokEnd := scanSingleBearerTokenEnd(line, tokStart); tokEnd > tokStart && isShortExplicitBearerEndTrailer(line, tokEnd) {
+				out = append(out, diagSpan{
+					start: baseOff + tokStart,
+					end:   baseOff + tokEnd,
+					kind:  diagSpanCred,
+					repl:  "[REDACTED]",
+				})
+				if !authArray.active {
+					return out
+				}
+				scanFrom = tokEnd
+			}
+		}
 	}
-	return nil
+	if !authArray.active && hasPendingHeader {
+		if bPos, openQuoteBS, bOK := findLeadingAuthArrayBracketFromPendingHeader(line, leadWS, allowPlainHeaderOnly, authArray.headerMode); bOK && bPos+1 < len(line) {
+			sub := line[bPos+1:]
+			subBase := baseOff + bPos + 1
+			subState := pendingAuthArrayState{active: true, quoteBS: int32(openQuoteBS)}
+			for sc := newBearerIntroScanner(sub); ; {
+				bStart, tokStart, ok := sc.next()
+				if !ok {
+					break
+				}
+				if tokStart >= len(sub) || !isJSONArrayElementsOnlyPrefixWithAuthState(sub, 0, bStart, subState) {
+					continue
+				}
+				if tokEnd := scanSingleBearerTokenEnd(sub, tokStart); tokEnd > tokStart && isShortExplicitBearerEndTrailer(sub, tokEnd) {
+					out = append(out, diagSpan{
+						start: subBase + tokStart,
+						end:   subBase + tokEnd,
+						kind:  diagSpanCred,
+						repl:  "[REDACTED]",
+					})
+					sc.pos = tokEnd
+				}
+			}
+		}
+	}
+	if !authArray.active {
+		return out
+	}
+	sc := newBearerIntroScanner(line)
+	sc.pos = scanFrom
+	for {
+		bStart, tokStart, ok := sc.next()
+		if !ok {
+			break
+		}
+		if bStart <= leadWS || tokStart >= len(line) {
+			continue
+		}
+		if !isJSONArrayElementsOnlyPrefixWithAuthState(line, leadWS, bStart, authArray) {
+			continue
+		}
+		if tokEnd := scanSingleBearerTokenEnd(line, tokStart); tokEnd > tokStart && isShortExplicitBearerEndTrailer(line, tokEnd) {
+			out = append(out, diagSpan{
+				start: baseOff + tokStart,
+				end:   baseOff + tokEnd,
+				kind:  diagSpanCred,
+				repl:  "[REDACTED]",
+			})
+			sc.pos = tokEnd
+		}
+	}
+	return out
 }
 
-func collectWrappedBearerSpansWithExplicit(line string, preparedSecrets []string, explicitBearer bool) (spans []diagSpan, allowFoldAtEOL bool) {
+func collectFoldedAuthHeaderBearerSpansWithBase(line string, baseOff int) []diagSpan {
+	return collectFoldedAuthHeaderBearerSpansWithMode(line, baseOff, true, pendingAuthArrayState{active: true, quoteBS: -1})
+}
+
+func collectFoldedAuthHeaderBearerSpans(line string) []diagSpan {
+	return collectFoldedAuthHeaderBearerSpansWithBase(line, 0)
+}
+
+func spanOverlapsAny(target diagSpan, spans []diagSpan) bool {
+	for _, sp := range spans {
+		if sp.start < target.end && target.start < sp.end {
+			return true
+		}
+	}
+	return false
+}
+
+func trimUncoveredBearerFoldSpan(fullLine string, cand diagSpan, existing []diagSpan) *diagSpan {
+	if cand.start >= cand.end || spansCoverRange(existing, cand.start, cand.end) {
+		return nil
+	}
+	if !spanOverlapsAny(cand, existing) {
+		trimmed := cand
+		return &trimmed
+	}
+	uncoveredStart := cand.start
+	for {
+		advanced := false
+		for _, sp := range existing {
+			if sp.start <= uncoveredStart && sp.end > uncoveredStart {
+				uncoveredStart = sp.end
+				advanced = true
+			}
+		}
+		if !advanced {
+			break
+		}
+	}
+	if uncoveredStart > cand.start && uncoveredStart < cand.end {
+		if gap := matchBearerFoldedGap(fullLine[uncoveredStart:cand.end]); gap > 0 {
+			uncoveredStart += gap
+		}
+	}
+	if uncoveredStart >= cand.end {
+		return nil
+	}
+	trimmed := diagSpan{
+		start: uncoveredStart,
+		end:   cand.end,
+		kind:  cand.kind,
+		repl:  cand.repl,
+	}
+	if spanOverlapsAny(trimmed, existing) {
+		return nil
+	}
+	return &trimmed
+}
+
+func collectWrappedBearerSpansWithExplicitAndDefer(line string, preparedSecrets []string, explicitBearer bool) (spans []diagSpan, foldActiveAtEOL bool, foldMinAtEOL uint8, deferSpan *diagSpan) {
 	const bearerPrefix = "Bearer\n"
 	rawCombined := bearerPrefix + line
 	var out []diagSpan
@@ -7662,7 +9751,8 @@ func collectWrappedBearerSpansWithExplicit(line string, preparedSecrets []string
 		if sp.start < len(bearerPrefix) && sp.end > len(bearerPrefix) {
 			end := sp.end - len(bearerPrefix)
 			if end == len(line) {
-				allowFoldAtEOL = true
+				foldActiveAtEOL = true
+				foldMinAtEOL = 0
 			}
 			out = append(out, diagSpan{
 				start: 0,
@@ -7676,7 +9766,8 @@ func collectWrappedBearerSpansWithExplicit(line string, preparedSecrets []string
 		if sp, _, ok := scanBearerTokenSpanFrom(rawCombined, tokStart); ok && sp.end > len(bearerPrefix) {
 			end := sp.end - len(bearerPrefix)
 			if end == len(line) {
-				allowFoldAtEOL = true
+				foldActiveAtEOL = true
+				foldMinAtEOL = 0
 			}
 			out = append(out, diagSpan{
 				start: max(0, sp.start-len(bearerPrefix)),
@@ -7684,38 +9775,121 @@ func collectWrappedBearerSpansWithExplicit(line string, preparedSecrets []string
 				kind:  sp.kind,
 				repl:  sp.repl,
 			})
-		} else if explicitBearer {
-			if tokEnd := scanSingleBearerTokenEnd(rawCombined, tokStart); tokEnd > tokStart && isShortExplicitBearerEndTrailer(rawCombined, tokEnd) {
-				out = append(out, diagSpan{
-					start: max(0, tokStart-len(bearerPrefix)),
-					end:   tokEnd - len(bearerPrefix),
-					kind:  diagSpanCred,
-					repl:  "[REDACTED]",
-				})
+		} else {
+			handledExplicit := false
+			if explicitBearer {
+				if tokEnd := scanSingleBearerTokenEnd(rawCombined, tokStart); tokEnd > tokStart && isShortExplicitBearerEndTrailer(rawCombined, tokEnd) {
+					handledExplicit = true
+					end := tokEnd - len(bearerPrefix)
+					if end == len(line) && tokEnd > len(bearerPrefix) {
+						foldActiveAtEOL = true
+						foldMinAtEOL = uint8(max(0, 8-(tokEnd-tokStart)))
+					}
+					out = append(out, diagSpan{
+						start: max(0, tokStart-len(bearerPrefix)),
+						end:   end,
+						kind:  diagSpanCred,
+						repl:  "[REDACTED]",
+					})
+				}
+			}
+			if !handledExplicit {
+				if candSp, candEnd, tokBytes, ok := scanBearerTokenSpanMinBytesWithLen(rawCombined, tokStart, 1); ok && candEnd == len(rawCombined) && candEnd > len(bearerPrefix) {
+					dStart := max(0, candSp.start-len(bearerPrefix))
+					dEnd := candEnd - len(bearerPrefix)
+					remMin := uint8(max(0, 8-tokBytes))
+					foldActiveAtEOL = true
+					foldMinAtEOL = remMin
+					if remMin > 0 {
+						cand := diagSpan{
+							start: dStart,
+							end:   dEnd,
+							kind:  diagSpanCred,
+							repl:  "[REDACTED]",
+						}
+						deferSpan = trimUncoveredBearerFoldSpan(line, cand, out)
+					}
+				}
 			}
 		}
 	}
-	return out, allowFoldAtEOL
+	return out, foldActiveAtEOL, foldMinAtEOL, deferSpan
 }
 
-func collectFoldedBearerContinuationSpan(line string) (diagSpan, bool) {
-	if len(line) == 0 || !isHorizontalOrVerticalSpace(line[0]) {
-		return diagSpan{}, false
+func detectTrailingBearerFoldAtEOL(
+	tail, fullLine string,
+	tailOffset int,
+	existingLineSpans []diagSpan,
+	wrappedAllowFold bool,
+	wrappedFoldMin uint8,
+	wrappedDefer *diagSpan,
+	authHeaderSpans []diagSpan,
+	allowShortTrailingFold bool,
+) (foldActive bool, foldMin uint8, deferFold *diagSpan) {
+	for _, sp := range collectLongBearerTokenSpans(tail) {
+		if sp.end == len(tail) {
+			return true, 0, nil
+		}
 	}
-	indent := 0
-	for indent < len(line) && isHorizontalOrVerticalSpace(line[indent]) {
-		indent++
+	if wrappedAllowFold && wrappedFoldMin == 0 {
+		return true, 0, nil
 	}
-	if indent >= len(line) {
-		return diagSpan{}, false
+	if !allowShortTrailingFold {
+		return false, 0, nil
+	}
+	if wrappedAllowFold {
+		return true, wrappedFoldMin, wrappedDefer
+	}
+	for _, sp := range authHeaderSpans {
+		if sp.end == len(fullLine) && sp.end > sp.start {
+			return true, uint8(max(0, 8-(sp.end-sp.start))), nil
+		}
+	}
+	if strings.IndexByte(tail, 'b') < 0 && strings.IndexByte(tail, 'B') < 0 {
+		return false, 0, nil
+	}
+	for sc := newBearerIntroScanner(tail); ; {
+		_, tokStart, ok := sc.next()
+		if !ok {
+			break
+		}
+		sp, tokEnd, tokBytes, matched := scanBearerTokenSpanMinBytesWithLen(tail, tokStart, 1)
+		if !matched {
+			continue
+		}
+		if tokEnd == len(tail) {
+			remMin := uint8(max(0, 8-tokBytes))
+			if remMin == 0 {
+				return true, 0, nil
+			}
+			absSpan := diagSpan{
+				start: tailOffset + sp.start,
+				end:   tailOffset + sp.end,
+				kind:  diagSpanCred,
+				repl:  "[REDACTED]",
+			}
+			return true, remMin, trimUncoveredBearerFoldSpan(fullLine, absSpan, existingLineSpans)
+		}
+		if tokBytes >= 8 {
+			sc.pos = tokEnd
+		}
+	}
+	return false, 0, nil
+}
+
+func collectFoldedBearerContinuationSpanWithMin(line string, minBytes uint8) (span diagSpan, matched bool, segBytes int, endsAtEOL bool) {
+	indent := skipFoldedBearerIndent(line)
+	if indent == 0 || indent >= len(line) {
+		return diagSpan{}, false, 0, false
 	}
 	curEnd := indent
 	for curEnd < len(line) && isBearerTokenByte(line[curEnd]) {
 		curEnd++
 	}
 	if curEnd == indent {
-		return diagSpan{}, false
+		return diagSpan{}, false, 0, false
 	}
+	segBytes = curEnd - indent
 	for curEnd < len(line) && isFoldContinuationBoundary(line, curEnd) {
 		gap := matchBearerFoldedGap(line[curEnd:])
 		if gap == 0 {
@@ -7729,17 +9903,26 @@ func collectFoldedBearerContinuationSpan(line string) (diagSpan, bool) {
 		if segEnd == segStart || !isFoldContinuationBoundary(line, segEnd) {
 			break
 		}
+		segBytes += segEnd - segStart
 		curEnd = segEnd
 	}
 	if !isFoldContinuationBoundary(line, curEnd) {
-		return diagSpan{}, false
+		return diagSpan{}, false, 0, false
 	}
-	return diagSpan{
+	endsAtEOL = curEnd == len(line)
+	span = diagSpan{
 		start: indent,
 		end:   curEnd,
 		kind:  diagSpanCred,
 		repl:  "[REDACTED]",
-	}, true
+	}
+	if segBytes >= int(max(1, minBytes)) {
+		return span, true, segBytes, endsAtEOL
+	}
+	if endsAtEOL {
+		return span, false, segBytes, true
+	}
+	return diagSpan{}, false, 0, false
 }
 
 func isBearerTrailerSpaceOnly(s string) bool {
@@ -7794,10 +9977,130 @@ func hasSuffixEqualFoldASCII(s string, end int, lowerSuffix string) bool {
 	return true
 }
 
-func isHTTPAuthHeaderPrefixBeforeBearer(prefix string) bool {
+func countBackslashesBefore(s string, idx int) int {
+	bs := 0
+	for idx-bs > 0 && s[idx-1-bs] == '\\' {
+		bs++
+	}
+	return bs
+}
+
+func trimRightJSONWhitespaceEndFrom(s string, end, minIdx int, allowEscapedWS bool) int {
+	for end > minIdx {
+		b := s[end-1]
+		if isHorizontalOrVerticalSpace(b) || b == '\r' || b == '\n' {
+			end--
+			continue
+		}
+		if allowEscapedWS && end-2 >= minIdx && (b == 'n' || b == 'r' || b == 't') && s[end-2] == '\\' {
+			if countBackslashesBefore(s, end-1)%2 == 1 {
+				end -= 2
+				continue
+			}
+		}
+		break
+	}
+	return end
+}
+
+type jsonEscapedQuoteKind uint8
+
+const (
+	jsonEscapedQuoteInvalid jsonEscapedQuoteKind = iota
+	jsonEscapedQuoteClose
+	jsonEscapedQuoteInner
+)
+
+func classifyJSONEscapedQuoteBS(bs, valQuoteBS int) jsonEscapedQuoteKind {
+	if valQuoteBS <= 0 {
+		if bs%2 == 0 {
+			return jsonEscapedQuoteClose
+		}
+		return jsonEscapedQuoteInvalid
+	}
+	if !isJSONEscapedQuoteBS(valQuoteBS) || bs%2 == 0 || bs < valQuoteBS {
+		return jsonEscapedQuoteInvalid
+	}
+	period := 2 * (valQuoteBS + 1)
+	if (bs-valQuoteBS)%period == 0 {
+		return jsonEscapedQuoteClose
+	}
+	innerBS := 2*valQuoteBS + 1
+	if bs >= innerBS && (bs-innerBS)%period == 0 {
+		return jsonEscapedQuoteInner
+	}
+	return jsonEscapedQuoteInvalid
+}
+
+func findPrevJSONArrayStringStart(s string, closeQuoteIdx int, hasEscapedValQuote bool, valQuoteBS, minBound int) (int, bool) {
+	if closeQuoteIdx < minBound {
+		return -1, false
+	}
+	bsClose := countBackslashesBefore(s, closeQuoteIdx)
+	checkBS := 0
+	if hasEscapedValQuote {
+		checkBS = valQuoteBS
+	}
+	if classifyJSONEscapedQuoteBS(bsClose, checkBS) != jsonEscapedQuoteClose {
+		return -1, false
+	}
+	for i := closeQuoteIdx - bsClose - 1; i >= minBound; i-- {
+		if s[i] == '\n' {
+			return -1, false
+		}
+		if s[i] != '"' {
+			continue
+		}
+		bsOpen := countBackslashesBefore(s, i)
+		if hasEscapedValQuote {
+			if bsOpen == valQuoteBS {
+				return i - bsOpen, true
+			}
+			if classifyJSONEscapedQuoteBS(bsOpen, checkBS) == jsonEscapedQuoteInner {
+				continue
+			}
+			return -1, false
+		}
+		if bsOpen%2 == 0 {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+func unwrapJSONArrayPrefixBeforeQuoteWithBracket(prefix string, end int, hasEscapedValQuote bool, valQuoteBS int) (headerEnd, bracketIdx int) {
+	end = trimRightJSONWhitespaceEndFrom(prefix, end, 0, hasEscapedValQuote)
+	minBound := max(0, end-maxJSONAuthArrayLookbackBytes)
+	cur := end
+	for cur > minBound {
+		cur = trimRightJSONWhitespaceEndFrom(prefix, cur, minBound, hasEscapedValQuote)
+		if cur <= minBound {
+			break
+		}
+		if prefix[cur-1] == '[' {
+			return trimRightJSONWhitespaceEndFrom(prefix, cur-1, 0, hasEscapedValQuote), cur - 1
+		}
+		if prefix[cur-1] != ',' {
+			break
+		}
+		elemEnd := trimRightJSONWhitespaceEndFrom(prefix, cur-1, minBound, hasEscapedValQuote)
+		if elemEnd <= minBound || prefix[elemEnd-1] != '"' {
+			break
+		}
+		elemStart, ok := findPrevJSONArrayStringStart(prefix, elemEnd-1, hasEscapedValQuote, valQuoteBS, minBound)
+		if !ok {
+			break
+		}
+		cur = elemStart
+	}
+	return end, -1
+}
+
+func isHTTPAuthHeaderPrefixBeforeBearerWithBracket(prefix string) (ok bool, bracketIdx int) {
 	end := trimRightHTTPWhitespaceEnd(prefix, len(prefix))
 	hasEscapedValQuote := false
 	hasPlainValQuote := false
+	bracketIdx = -1
 	if end >= 1 && prefix[end-1] == '"' {
 		qEnd := end - 1
 		bs := 0
@@ -7805,16 +10108,20 @@ func isHTTPAuthHeaderPrefixBeforeBearer(prefix string) bool {
 			qEnd--
 			bs++
 		}
-		end = trimRightHTTPWhitespaceEnd(prefix, qEnd)
-		hasEscapedValQuote = bs > 0
+		hasEscapedValQuote = isJSONEscapedQuoteBS(bs)
 		hasPlainValQuote = bs == 0
+		if hasEscapedValQuote || hasPlainValQuote {
+			end, bracketIdx = unwrapJSONArrayPrefixBeforeQuoteWithBracket(prefix, qEnd, hasEscapedValQuote, bs)
+		} else {
+			end = trimRightHTTPWhitespaceEnd(prefix, qEnd)
+		}
 	}
 	if end == 0 {
-		return false
+		return false, -1
 	}
 	sep := prefix[end-1]
 	if sep != ':' && sep != '=' {
-		return false
+		return false, -1
 	}
 	end = trimRightHTTPWhitespaceEnd(prefix, end-1)
 	if (hasEscapedValQuote || sep == ':') && end >= 2 && prefix[end-2] == '\\' && prefix[end-1] == '"' {
@@ -7822,15 +10129,21 @@ func isHTTPAuthHeaderPrefixBeforeBearer(prefix string) bool {
 		for innerEnd > 0 && prefix[innerEnd-1] == '\\' {
 			innerEnd--
 		}
-		return hasSuffixEqualFoldASCII(prefix, innerEnd, `\"proxy-authorization`) ||
+		if hasSuffixEqualFoldASCII(prefix, innerEnd, `\"proxy-authorization`) ||
 			hasSuffixEqualFoldASCII(prefix, innerEnd, `\"authorization`) ||
 			hasSuffixEqualFoldASCII(prefix, innerEnd, `"proxy-authorization`) ||
-			hasSuffixEqualFoldASCII(prefix, innerEnd, `"authorization`)
+			hasSuffixEqualFoldASCII(prefix, innerEnd, `"authorization`) {
+			return true, bracketIdx
+		}
+		return false, -1
 	}
 	if (hasPlainValQuote || sep == ':') && end >= 1 && prefix[end-1] == '"' {
 		innerEnd := end - 1
-		return hasSuffixEqualFoldASCII(prefix, innerEnd, `"proxy-authorization`) ||
-			hasSuffixEqualFoldASCII(prefix, innerEnd, `"authorization`)
+		if hasSuffixEqualFoldASCII(prefix, innerEnd, `"proxy-authorization`) ||
+			hasSuffixEqualFoldASCII(prefix, innerEnd, `"authorization`) {
+			return true, bracketIdx
+		}
+		return false, -1
 	}
 	matchKey := func(key string) bool {
 		if !hasSuffixEqualFoldASCII(prefix, end, key) {
@@ -7843,7 +10156,15 @@ func isHTTPAuthHeaderPrefixBeforeBearer(prefix string) bool {
 		prev := prefix[idx-1]
 		return !isASCIIWordByte(prev) && prev != '-'
 	}
-	return matchKey("proxy-authorization") || matchKey("authorization") || (sep == '=' && matchKey("auth"))
+	if matchKey("proxy-authorization") || matchKey("authorization") || (sep == '=' && matchKey("auth")) {
+		return true, bracketIdx
+	}
+	return false, -1
+}
+
+func isHTTPAuthHeaderPrefixBeforeBearer(prefix string) bool {
+	ok, _ := isHTTPAuthHeaderPrefixBeforeBearerWithBracket(prefix)
+	return ok
 }
 
 func overlappingSpanDisarmsPendingBearer(rawTail string, bStart, bEnd int, sp diagSpan) bool {
@@ -7973,13 +10294,31 @@ func sanitizePEMLineWithLogfmtAndExplicitBearer(
 	preparedSecrets, redactedExporterForms []string,
 	extraCredSpans []diagSpan,
 ) (clean string, nextInBlock, nextPendingBearer, nextPendingBearerFold bool, nextQuotedSecret diagOpenQuoteKind, suppress bool) {
-	clean, nextInBlock, nextPendingBearer, nextPendingBearerFold, nextQuotedSecret, suppress, _, _ = sanitizePEMLineWithLogfmtPendingStateExtraCredSpansLeadAndFullExplicitBearer(
+	return sanitizePEMLineWithLogfmtAndExplicitBearerAndAuthArray(
+		line,
+		inPEMBlock, pendingBearer, pendingBearerFold, entryExplicitBearer, entryExplicitAuthHeaderOnly, pendingAuthArrayState{},
+		pendingQuotedSecret, pendingLogfmtQuoted,
+		preparedSecrets, redactedExporterForms, extraCredSpans,
+	)
+}
+
+func sanitizePEMLineWithLogfmtAndExplicitBearerAndAuthArray(
+	line string,
+	inPEMBlock, pendingBearer, pendingBearerFold, entryExplicitBearer, entryExplicitAuthHeaderOnly bool,
+	entryExplicitAuthArray pendingAuthArrayState,
+	pendingQuotedSecret diagOpenQuoteKind,
+	pendingLogfmtQuoted bool,
+	preparedSecrets, redactedExporterForms []string,
+	extraCredSpans []diagSpan,
+) (clean string, nextInBlock, nextPendingBearer, nextPendingBearerFold bool, nextQuotedSecret diagOpenQuoteKind, suppress bool) {
+	clean, nextInBlock, nextPendingBearer, nextPendingBearerFold, nextQuotedSecret, suppress, _, _, _ = sanitizePEMLineWithLogfmtPendingStateExtraCredSpansLeadAndExplicitBearerOpts(
 		line,
 		inPEMBlock,
 		pendingBearer,
 		pendingBearerFold,
 		entryExplicitBearer,
 		entryExplicitAuthHeaderOnly,
+		entryExplicitAuthArray,
 		pendingQuotedSecret,
 		pendingLogfmtQuoted,
 		preparedSecrets,
@@ -8099,40 +10438,19 @@ func sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefixAndRawOpts(
 ) (clean string, nextInBlock, nextPendingBearer, nextPendingBearerFold bool, nextQuotedSecret diagOpenQuoteKind, suppress bool, leadExitLogfmt bool, hasLeadRedacted bool, leadRawOut string) {
 	return sanitizePEMLineWithLogfmtPendingStateExtraCredSpansLeadAndExplicitBearerOpts(
 		line,
-		inPEMBlock, pendingBearer, pendingBearerFold, false, false,
+		inPEMBlock, pendingBearer, pendingBearerFold, false, false, pendingAuthArrayState{},
 		pendingQuotedSecret, pendingLogfmtQuoted,
 		preparedSecrets, redactedExporterForms,
 		extraCredSpans,
 		preferExtraCredOverPEM,
 		allowFreshRecord,
 	)
-}
-
-func sanitizePEMLineWithLogfmtPendingStateExtraCredSpansLeadAndFullExplicitBearer(
-	line string,
-	inPEMBlock, pendingBearer, pendingBearerFold, entryExplicitBearer, entryExplicitAuthHeaderOnly bool,
-	pendingQuotedSecret diagOpenQuoteKind,
-	pendingLogfmtQuoted bool,
-	preparedSecrets, redactedExporterForms []string,
-	extraCredSpans []diagSpan,
-	preferExtraCredOverPEM bool,
-	allowFreshRecord bool,
-) (clean string, nextInBlock, nextPendingBearer, nextPendingBearerFold bool, nextQuotedSecret diagOpenQuoteKind, suppress bool, leadExitLogfmt bool, hasLeadRedacted bool) {
-	clean, nextInBlock, nextPendingBearer, nextPendingBearerFold, nextQuotedSecret, suppress, leadExitLogfmt, hasLeadRedacted, _ = sanitizePEMLineWithLogfmtPendingStateExtraCredSpansLeadAndExplicitBearerOpts(
-		line,
-		inPEMBlock, pendingBearer, pendingBearerFold, entryExplicitBearer, entryExplicitAuthHeaderOnly,
-		pendingQuotedSecret, pendingLogfmtQuoted,
-		preparedSecrets, redactedExporterForms,
-		extraCredSpans,
-		preferExtraCredOverPEM,
-		allowFreshRecord,
-	)
-	return clean, nextInBlock, nextPendingBearer, nextPendingBearerFold, nextQuotedSecret, suppress, leadExitLogfmt, hasLeadRedacted
 }
 
 func sanitizePEMLineWithLogfmtPendingStateExtraCredSpansLeadAndExplicitBearerOpts(
 	line string,
 	inPEMBlock, pendingBearer, pendingBearerFold, entryExplicitBearer, entryExplicitAuthHeaderOnly bool,
+	entryExplicitAuthArray pendingAuthArrayState,
 	pendingQuotedSecret diagOpenQuoteKind,
 	pendingLogfmtQuoted bool,
 	preparedSecrets, redactedExporterForms []string,
@@ -8140,14 +10458,38 @@ func sanitizePEMLineWithLogfmtPendingStateExtraCredSpansLeadAndExplicitBearerOpt
 	preferExtraCredOverPEM bool,
 	allowFreshRecord bool,
 ) (clean string, nextInBlock, nextPendingBearer, nextPendingBearerFold bool, nextQuotedSecret diagOpenQuoteKind, suppress bool, leadExitLogfmt bool, hasLeadRedacted bool, leadRawOut string) {
+	var nextFold bool
+	clean, nextInBlock, nextPendingBearer, nextFold, _, _, _, _, nextQuotedSecret, suppress, leadExitLogfmt, hasLeadRedacted, leadRawOut = sanitizePEMLineWithExplicitFoldMinOpts(
+		line,
+		inPEMBlock, pendingBearer, pendingBearerFold, 0, entryExplicitBearer, entryExplicitAuthHeaderOnly, entryExplicitAuthArray,
+		pendingQuotedSecret, pendingLogfmtQuoted,
+		preparedSecrets, redactedExporterForms,
+		extraCredSpans,
+		preferExtraCredOverPEM, allowFreshRecord, true, true,
+	)
+	return clean, nextInBlock, nextPendingBearer, nextFold, nextQuotedSecret, suppress, leadExitLogfmt, hasLeadRedacted, leadRawOut
+}
+
+func sanitizePEMLineWithExplicitFoldMinOpts(
+	line string,
+	inPEMBlock, pendingBearer, pendingBearerFold bool,
+	pendingBearerFoldMin uint8,
+	entryExplicitBearer, entryExplicitAuthHeaderOnly bool,
+	entryExplicitAuthArray pendingAuthArrayState,
+	pendingQuotedSecret diagOpenQuoteKind,
+	pendingLogfmtQuoted bool,
+	preparedSecrets, redactedExporterForms []string,
+	extraCredSpans []diagSpan,
+	preferExtraCredOverPEM, allowFreshRecord, allowSpaceOnlyContinuation, allowShortTrailingFold bool,
+) (clean string, nextInBlock, nextPendingBearer, nextPendingBearerFold bool, nextPendingBearerFoldMin uint8, continuedPrevFold bool, deferShortFold *diagSpan, resolvedShortFold bool, nextQuotedSecret diagOpenQuoteKind, suppress bool, leadExitLogfmt bool, hasLeadRedacted bool, leadRawOut string) {
 	if inPEMBlock {
 		endLoc := reDiagPEMEnd.FindStringIndex(line)
 		if endLoc == nil {
-			return "", true, false, false, pendingQuotedSecret, true, false, false, ""
+			return "", true, false, false, 0, false, nil, false, pendingQuotedSecret, true, false, false, ""
 		}
 		rem := line[endLoc[1]:]
 		if rem == "" {
-			return "", false, false, false, pendingQuotedSecret, true, false, false, ""
+			return "", false, false, false, 0, false, nil, false, pendingQuotedSecret, true, false, false, ""
 		}
 		extraOverlapsEnd := false
 		if preferExtraCredOverPEM {
@@ -8159,11 +10501,20 @@ func sanitizePEMLineWithLogfmtPendingStateExtraCredSpansLeadAndExplicitBearerOpt
 			}
 		}
 		shiftedExtra := shiftDiagSpansByOffset(extraCredSpans, endLoc[1])
-		cleanRem, nextIn, nextBearer, nextFold, nextQuote, sup, leadExit, hasLead, subLeadRaw := sanitizePEMLineWithLogfmtPendingStateExtraCredSpansAndLeadPrefixAndRawOpts(
-			rem, false, false, false, pendingQuotedSecret,
+		cleanRem, nextIn, nextBearer, nextFold, nextFoldMin, _, remDefer, remResolved, nextQuote, sup, leadExit, hasLead, subLeadRaw := sanitizePEMLineWithExplicitFoldMinOpts(
+			rem, false, false, false, 0, false, false, pendingAuthArrayState{}, pendingQuotedSecret,
 			pendingLogfmtQuoted || pendingQuotedSecret == diagOpenQuoteEscapedLogfmt,
-			preparedSecrets, redactedExporterForms, shiftedExtra, preferExtraCredOverPEM, allowFreshRecord,
+			preparedSecrets, redactedExporterForms, shiftedExtra, preferExtraCredOverPEM, allowFreshRecord, allowSpaceOnlyContinuation, allowShortTrailingFold,
 		)
+		if remDefer != nil {
+			shifted := diagSpan{
+				start: remDefer.start + endLoc[1],
+				end:   remDefer.end + endLoc[1],
+				kind:  remDefer.kind,
+				repl:  remDefer.repl,
+			}
+			remDefer = &shifted
+		}
 		leadRaw := ""
 		if hasLead && subLeadRaw != "" {
 			leadRaw = line[:endLoc[1]] + subLeadRaw
@@ -8176,7 +10527,7 @@ func sanitizePEMLineWithLogfmtPendingStateExtraCredSpansLeadAndExplicitBearerOpt
 				leadRaw = line[:endLoc[1]]
 			}
 		}
-		return cleanRem, nextIn, nextBearer, nextFold, nextQuote, sup, leadExit, hasLead, leadRaw
+		return cleanRem, nextIn, nextBearer, nextFold, nextFoldMin, false, remDefer, remResolved, nextQuote, sup, leadExit, hasLead, leadRaw
 	}
 	if pendingQuotedSecret != diagOpenQuoteNone {
 		inPendingLogfmt, isFreshRecord := computeEffEntryLogfmtWithFreshRecordCheck(line, false, pendingQuotedSecret, pendingLogfmtQuoted, allowFreshRecord)
@@ -8186,9 +10537,9 @@ func sanitizePEMLineWithLogfmtPendingStateExtraCredSpansLeadAndExplicitBearerOpt
 			if strings.TrimSpace(line) == "" {
 				if len(extraCredSpans) > 0 {
 					clean, leadRaw, hasLead := applyDiagRedactionSpansWithLeadMarker(line, extraCredSpans)
-					return clean, false, false, false, pendingQuotedSecret, false, hasLead && inPendingLogfmt, hasLead, leadRaw
+					return clean, false, false, false, 0, false, nil, false, pendingQuotedSecret, false, hasLead && inPendingLogfmt, hasLead, leadRaw
 				}
-				return line, false, false, false, pendingQuotedSecret, false, false, false, ""
+				return line, false, false, false, 0, false, nil, false, pendingQuotedSecret, false, false, false, ""
 			}
 			contEnd := len(line)
 			tailStart := -1
@@ -8240,7 +10591,7 @@ func sanitizePEMLineWithLogfmtPendingStateExtraCredSpansLeadAndExplicitBearerOpt
 					downgradePEMSpansOverlappingExtra(cSpans, extraCredSpans)
 				}
 				clean, leadRaw, hasLead := applyDiagRedactionSpansWithLeadMarker(line[:contEnd], cSpans)
-				return clean, true, false, false, pendingQuotedSecret, false, hasLead && inPendingLogfmt, hasLead, leadRaw
+				return clean, true, false, false, 0, false, nil, false, pendingQuotedSecret, false, hasLead && inPendingLogfmt, hasLead, leadRaw
 			}
 			var spans []diagSpan
 			if contEnd > 0 {
@@ -8263,7 +10614,7 @@ func sanitizePEMLineWithLogfmtPendingStateExtraCredSpansLeadAndExplicitBearerOpt
 				if tailStart < 0 {
 					exitLogfmt = inPendingLogfmt
 				}
-				return clean, false, false, false, nextContQuote, false, hasLead && exitLogfmt, hasLead, leadRaw
+				return clean, false, false, false, 0, false, nil, false, nextContQuote, false, hasLead && exitLogfmt, hasLead, leadRaw
 			}
 			tailSlice := line[tailStart:]
 			tailOffset := tailStart
@@ -8312,24 +10663,37 @@ func sanitizePEMLineWithLogfmtPendingStateExtraCredSpansLeadAndExplicitBearerOpt
 				}
 			}
 			if tailNextIn {
-				return cleanLine, true, false, false, tailQuote, false, leadExit, hasLead, leadRaw
+				return cleanLine, true, false, false, 0, false, nil, false, tailQuote, false, leadExit, hasLead, leadRaw
 			}
 			rawTail := rawNonPEMTail(line)
 			nextTailPend := pendingBearerHeaderSurvives(rawTail, cleanLine, preparedSecrets, redactedExporterForms)
-			nextTailFold := false
+			var nextTailFold bool
+			var nextTailFoldMin uint8
+			var nextTailDefer *diagSpan
 			if !nextTailPend {
 				rawTailTail := rawNonPEMTail(line[tailStart:])
-				for _, sp := range collectLongBearerTokenSpans(rawTailTail) {
-					if sp.end == len(rawTailTail) {
-						nextTailFold = true
-						break
+				tailTailOff := len(line) - len(rawTailTail)
+				var tailSpansInTail []diagSpan
+				if tailTailOff >= tailOffset {
+					for _, sp := range tailCredSpans {
+						absStart := sp.start + tailOffset
+						absEnd := sp.end + tailOffset
+						if absEnd > tailTailOff {
+							tailSpansInTail = append(tailSpansInTail, diagSpan{
+								start: absStart,
+								end:   absEnd,
+								kind:  sp.kind,
+								repl:  sp.repl,
+							})
+						}
 					}
 				}
+				nextTailFold, nextTailFoldMin, nextTailDefer = detectTrailingBearerFoldAtEOL(rawTailTail, line, tailTailOff, tailSpansInTail, false, 0, nil, nil, allowShortTrailingFold)
 			}
-			return cleanLine, false, nextTailPend, nextTailFold, tailQuote, false, leadExit, hasLead, leadRaw
+			return cleanLine, false, nextTailPend, nextTailFold, nextTailFoldMin, false, nextTailDefer, false, tailQuote, false, leadExit, hasLead, leadRaw
 		}
 	}
-	if strings.TrimSpace(line) == "" {
+	if trimRightJSONWhitespaceEndFrom(line, len(line), 0, false) == 0 {
 		spans := collectLiteralSecretSpans(line, preparedSecrets)
 		spans = append(spans, collectExporterIDSpans(line, redactedExporterForms)...)
 		if len(extraCredSpans) > 0 {
@@ -8343,7 +10707,7 @@ func sanitizePEMLineWithLogfmtPendingStateExtraCredSpansLeadAndExplicitBearerOpt
 		}
 		var leadRaw string
 		clean, leadRaw, hasLeadRedacted = applyDiagRedactionSpansWithLeadMarker(line, spans)
-		return clean, false, pendingBearer, pendingBearerFold, diagOpenQuoteNone, false, hasLeadRedacted && stepLogfmtQuotedSlice(leadRaw, pendingLogfmtQuoted, allowFreshRecord), hasLeadRedacted, leadRaw
+		return clean, false, pendingBearer, false, 0, false, nil, false, diagOpenQuoteNone, false, hasLeadRedacted && stepLogfmtQuotedSlice(leadRaw, pendingLogfmtQuoted, allowFreshRecord), hasLeadRedacted, leadRaw
 	}
 
 	spans, nextIn := collectPEMLineSpans(line)
@@ -8352,18 +10716,33 @@ func sanitizePEMLineWithLogfmtPendingStateExtraCredSpansLeadAndExplicitBearerOpt
 	spans = append(spans, credSpans...)
 	var wrappedSpans []diagSpan
 	wrappedAllowFold := false
+	var wrappedFoldMin uint8
+	var wrappedDeferFold *diagSpan
+	var authHeaderSpans []diagSpan
 	switch {
-	case pendingBearer:
-		wrappedSpans, wrappedAllowFold = collectWrappedBearerSpansWithExplicit(line, preparedSecrets, entryExplicitBearer)
-		spans = append(spans, wrappedSpans...)
 	case pendingBearerFold:
-		if foldSpan, ok := collectFoldedBearerContinuationSpan(line); ok {
+		if foldSpan, ok, segBytes, endsAtEOL := collectFoldedBearerContinuationSpanWithMin(line, pendingBearerFoldMin); ok {
 			wrappedSpans = append(wrappedSpans, foldSpan)
-			wrappedAllowFold = true
+			wrappedAllowFold = endsAtEOL
+			wrappedFoldMin = 0
 			spans = append(spans, foldSpan)
+			resolvedShortFold = true
+			continuedPrevFold = true
+		} else if endsAtEOL && segBytes > 0 {
+			wrappedAllowFold = true
+			wrappedFoldMin = uint8(max(1, int(pendingBearerFoldMin)-segBytes))
+			wrappedDeferFold = trimUncoveredBearerFoldSpan(line, foldSpan, spans)
+			continuedPrevFold = true
+		} else if pendingBearer {
+			wrappedSpans, wrappedAllowFold, wrappedFoldMin, wrappedDeferFold = collectWrappedBearerSpansWithExplicitAndDefer(line, preparedSecrets, entryExplicitBearer)
+			spans = append(spans, wrappedSpans...)
 		}
-	case entryExplicitAuthHeaderOnly:
-		spans = append(spans, collectFoldedAuthHeaderBearerSpans(line)...)
+	case pendingBearer:
+		wrappedSpans, wrappedAllowFold, wrappedFoldMin, wrappedDeferFold = collectWrappedBearerSpansWithExplicitAndDefer(line, preparedSecrets, entryExplicitBearer)
+		spans = append(spans, wrappedSpans...)
+	case entryExplicitAuthHeaderOnly || entryExplicitAuthArray.active || entryExplicitAuthArray.headerMode != pendingAuthHeaderNone:
+		authHeaderSpans = collectFoldedAuthHeaderBearerSpansWithMode(line, 0, entryExplicitAuthHeaderOnly, entryExplicitAuthArray)
+		spans = append(spans, authHeaderSpans...)
 	}
 	spans = append(spans, collectExporterIDSpans(line, redactedExporterForms)...)
 	spans = append(spans, extraCredSpans...)
@@ -8373,11 +10752,11 @@ func sanitizePEMLineWithLogfmtPendingStateExtraCredSpansLeadAndExplicitBearerOpt
 	var leadRaw string
 	clean, leadRaw, hasLeadRedacted = applyDiagRedactionSpansWithLeadMarker(line, spans)
 	if clean == "" {
-		return "", nextIn, false, false, diagOpenQuoteNone, true, false, false, ""
+		return "", nextIn, false, false, 0, false, nil, false, diagOpenQuoteNone, true, false, false, ""
 	}
 	leadExitLogfmt = hasLeadRedacted && stepLogfmtQuotedSlice(leadRaw, entryLogfmt, allowFreshRecord)
 	if nextIn {
-		return clean, true, false, false, trailingQuoteKind, false, leadExitLogfmt, hasLeadRedacted, leadRaw
+		return clean, true, false, false, 0, continuedPrevFold, nil, resolvedShortFold, trailingQuoteKind, false, leadExitLogfmt, hasLeadRedacted, leadRaw
 	}
 	tail := rawNonPEMTail(line)
 	tailOffset := len(line) - len(tail)
@@ -8393,23 +10772,11 @@ func sanitizePEMLineWithLogfmtPendingStateExtraCredSpansLeadAndExplicitBearerOpt
 		}
 	}
 	nextPendingBearer = pendingBearerHeaderSurvives(tail, clean, preparedSecrets, redactedExporterForms, tailWrappedSpans...)
-	if !nextPendingBearer {
-		for _, sp := range collectLongBearerTokenSpans(tail) {
-			if sp.end == len(tail) {
-				nextPendingBearerFold = true
-				break
-			}
-		}
-		if !nextPendingBearerFold && wrappedAllowFold {
-			for _, sp := range wrappedSpans {
-				if sp.end == len(line) {
-					nextPendingBearerFold = true
-					break
-				}
-			}
-		}
+	if !nextPendingBearer && allowSpaceOnlyContinuation && pendingBearer && isBearerTrailerSpaceOnly(line) {
+		nextPendingBearer = true
 	}
-	return clean, false, nextPendingBearer, nextPendingBearerFold, trailingQuoteKind, false, leadExitLogfmt, hasLeadRedacted, leadRaw
+	nextPendingBearerFold, nextPendingBearerFoldMin, deferShortFold = detectTrailingBearerFoldAtEOL(tail, line, tailOffset, spans, wrappedAllowFold, wrappedFoldMin, wrappedDeferFold, authHeaderSpans, allowShortTrailingFold)
+	return clean, false, nextPendingBearer, nextPendingBearerFold, nextPendingBearerFoldMin, continuedPrevFold, deferShortFold, resolvedShortFold, trailingQuoteKind, false, leadExitLogfmt, hasLeadRedacted, leadRaw
 }
 
 var (
@@ -9009,15 +11376,11 @@ func isCredentialsProseOperand(op string) bool {
 	return isCredentialsProseNoLabel(origNorm, norm)
 }
 
-func shouldStripTrailingErrnoSuffix(lhs, errnoSuffix string) bool {
-	if errnoSuffix == "" {
+func isRecognizedErrnoSuffix(errnoSuffix string) bool {
+	if errnoSuffix == "" || strings.IndexByte(errnoSuffix, ':') >= 0 {
 		return false
 	}
 	if (errnoSuffix[0] < 'a' || errnoSuffix[0] > 'z') && (errnoSuffix[0] < 'A' || errnoSuffix[0] > 'Z') {
-		return false
-	}
-	lhsNorm := strings.Join(strings.Fields(strings.ToLower(strings.TrimRight(lhs, ".;!"))), " ")
-	if lhsNorm != "" && (isCredentialsProseLabelChain(lhsNorm) || reCredProseActionPrefix.MatchString(lhsNorm) || isCredentialsProseOperand(lhsNorm)) {
 		return false
 	}
 	orig := strings.Join(strings.Fields(strings.TrimRight(errnoSuffix, ".;!")), " ")
@@ -9083,6 +11446,17 @@ func shouldStripTrailingErrnoSuffix(lhs, errnoSuffix string) bool {
 		}
 		return reCredProseInvalidDetail.MatchString(low)
 	}
+}
+
+func shouldStripTrailingErrnoSuffix(lhs, errnoSuffix string) bool {
+	if !isRecognizedErrnoSuffix(errnoSuffix) {
+		return false
+	}
+	lhsNorm := strings.Join(strings.Fields(strings.ToLower(strings.TrimRight(lhs, ".;!"))), " ")
+	if lhsNorm != "" && (isCredentialsProseLabelChain(lhsNorm) || reCredProseActionPrefix.MatchString(lhsNorm) || isCredentialsProseOperand(lhsNorm)) {
+		return false
+	}
+	return true
 }
 
 func startsWithInnerPathOp(s string) bool {
@@ -9430,7 +11804,7 @@ func isLogfmtFilenameStemBeforeDot(prefix string) bool {
 	r, _ := utf8.DecodeLastRuneInString(prefix)
 	return r == utf8.RuneError ||
 		unicode.IsLetter(r) ||
-		unicode.IsDigit(r) ||
+		unicode.IsNumber(r) ||
 		unicode.IsMark(r) ||
 		unicode.IsSymbol(r) ||
 		unicode.Is(unicode.Pe, r) ||
@@ -9554,18 +11928,16 @@ func isSafeLogfmtLoggerIdentifier(key, val string) bool {
 		if isUnsafeLoggerSegmentName(seg) {
 			return false
 		}
-		if i > 0 && isDisallowedDotfileCredExtension(seg) {
+		if i > 0 && (isDisallowedDotfileCredExtension(seg) ||
+			(i < len(segs)-1 && !strings.EqualFold(seg, "log") && isDisallowedGoFieldExtension(seg))) {
 			return false
 		}
 	}
-	effLen := len(segs)
-	strippedRotationOrArchive := false
-	for effLen >= 2 && isLoggerRotationOrCompressionSuffix(strings.ToLower(segs[effLen-1])) {
-		strippedRotationOrArchive = true
-		effLen--
+	lastLow := strings.ToLower(segs[len(segs)-1])
+	if isLoggerRotationOrCompressionSuffix(lastLow) {
+		return false
 	}
-	lastLow := strings.ToLower(segs[effLen-1])
-	if (lastLow != "log" || strippedRotationOrArchive) &&
+	if lastLow != "log" &&
 		(isDisallowedGoFieldExtension(lastLow) || isDisallowedDotfileCredExtension(lastLow)) {
 		return false
 	}
@@ -9678,8 +12050,58 @@ func isSafeCredentialsStatusWord(low string) bool {
 	}
 }
 
+func hasPathOpWithRecognizedErrno(val string) bool {
+	if !strings.Contains(val, ": ") {
+		return false
+	}
+	opLocs := reDiagPathOpPrefix.FindAllStringIndex(val, -1)
+	var nonCredLocs [][2]int
+	for _, loc := range opLocs {
+		if loc[1]-loc[0] >= len("credentials") && strings.Contains(strings.ToLower(val[loc[0]:loc[1]]), "credentials") {
+			continue
+		}
+		nonCredLocs = append(nonCredLocs, [2]int{loc[0], loc[1]})
+	}
+	for idx, loc := range nonCredLocs {
+		winEnd := len(val)
+		if idx+1 < len(nonCredLocs) {
+			winEnd = nonCredLocs[idx+1][0]
+		}
+		after := val[loc[1]:winEnd]
+		firstRel := strings.Index(after, ": ")
+		if firstRel < 0 {
+			continue
+		}
+		firstLHSNorm := strings.Join(strings.Fields(strings.ToLower(strings.TrimRight(after[:firstRel], ".;!"))), " ")
+		if firstLHSNorm != "" && reCredProseActionPrefix.MatchString(firstLHSNorm) {
+			continue
+		}
+		for off := firstRel; off < len(after); {
+			rel := strings.Index(after[off:], ": ")
+			if rel < 0 {
+				break
+			}
+			colonIdx := off + rel
+			lhs := strings.TrimSpace(after[:colonIdx])
+			rest := after[colonIdx+2:]
+			nextRel := strings.Index(rest, ": ")
+			var errnoCand string
+			if nextRel < 0 {
+				errnoCand = rest
+			} else if nextRel > 0 {
+				errnoCand = rest[:nextRel]
+			}
+			if errnoCand != "" && shouldStripTrailingErrnoSuffix(lhs, errnoCand) {
+				return true
+			}
+			off = colonIdx + 2
+		}
+	}
+	return false
+}
+
 func isSafePrimaryCredentialsStatusProse(val string) bool {
-	if val == "" || hasDisallowedCredentialFileExt(val) || hasWindowsDrivePrefixAnywhere(val) {
+	if val == "" || hasDisallowedCredentialFileExt(val) || hasWindowsDrivePrefixAnywhere(val) || hasPathOpWithRecognizedErrno(val) {
 		return false
 	}
 	if strings.ContainsAny(val, `/\?#&={}[]"()<>|*$@;~`+"`"+`_+'0123456789`) {
@@ -9734,6 +12156,9 @@ func isSafePrimaryCredentialsStatusProse(val string) bool {
 func isUnsafeLogfmtSiblingValue(key, val string) bool {
 	if isSafeLogfmtCallerSourceLocation(key, val) || isSafeLogfmtLoggerIdentifier(key, val) {
 		return false
+	}
+	if strings.EqualFold(key, "logger") && strings.ContainsRune(val, '.') {
+		return true
 	}
 	if hasDisallowedCredentialFileExt(val) {
 		return true
@@ -9822,140 +12247,431 @@ func isRealLogfmtPathErrorTarget(key, val string, locs [][]int) (isTarget, safeC
 	return false, false
 }
 
+type logfmtCredEvalState struct {
+	line                   string
+	credContext            bool
+	targetSpan             *lineJSONStringSpan
+	framedSpans            []lineJSONStringSpan
+	safeStatusSpans        []lineJSONStringSpan
+	hardUnsafeSpans        []diagSpan
+	framingOnlyUnsafeSpans []diagSpan
+	failClosedCtx          bool
+}
+
+func isTrailingUnquotedBearerIntro(key, val string, atEOL bool) bool {
+	if !atEOL || !strings.EqualFold(val, "bearer") {
+		return false
+	}
+	low := stripHTTPHeaderLeafIndexSuffix(strings.ToLower(key))
+	if leaf, hasHeader := stripHTTPHeaderKeyPrefix(low); hasHeader {
+		low = leaf
+	} else if dot := strings.LastIndexByte(low, '.'); dot >= 0 && dot+1 < len(low) {
+		low = low[dot+1:]
+	}
+	switch low {
+	case "auth", "authorization", "proxy-authorization", "proxy_authorization":
+		return true
+	}
+	return strings.HasSuffix(low, "_authorization") || strings.HasSuffix(low, "-authorization")
+}
+
+func hasOnlyHorizontalSpaceToEOL(line string, idx int) bool {
+	for i := idx; i < len(line); i++ {
+		b := line[i]
+		if b != ' ' && b != '\t' && !isTrailingLineCR(line, i) {
+			return false
+		}
+	}
+	return true
+}
+
+func isStructuredCommaUnquotedLogfmtKey(key string) bool {
+	low := stripHTTPHeaderLeafIndexSuffix(strings.ToLower(key))
+	if hdrLeaf, ok := stripHTTPHeaderKeyPrefix(low); ok {
+		low = stripHTTPHeaderLeafIndexSuffix(hdrLeaf)
+	} else if dot := strings.LastIndexByte(low, '.'); dot >= 0 && dot+1 < len(low) {
+		low = low[dot+1:]
+	}
+	switch low {
+	case "cookie", "cookie2", "set-cookie", "set_cookie", "set-cookie2", "set_cookie2",
+		"authorization", "proxy-authorization", "proxy_authorization":
+		return true
+	}
+	return strings.HasSuffix(low, "_cookie") || strings.HasSuffix(low, "-cookie") ||
+		strings.HasSuffix(low, "_authorization") || strings.HasSuffix(low, "-authorization")
+}
+
+func scanLogfmtUnquotedFieldEnd(line, key string, valStart int, credContext bool) (vEnd, nextIdx int, commaConsumed bool) {
+	credKey := isExplicitStandaloneCredentialLogfmtKey(key) || (credContext && isCredentialBearingLogfmtKey(key))
+	suppressInternalSplit := isStructuredCommaUnquotedLogfmtKey(key)
+	seenEq := false
+	lastComma := -1
+	j := valStart
+	for j < len(line) && line[j] != ' ' && line[j] != '\t' && !isTrailingLineCR(line, j) {
+		switch line[j] {
+		case '=':
+			seenEq = true
+		case ',':
+			lastComma = j
+			if !suppressInternalSplit && (!credKey || !seenEq) {
+				kEnd, _ := scanLogfmtKeyEnd(line, j+1, len(line))
+				if kEnd > j+1 && kEnd < len(line) && line[kEnd] == '=' {
+					return j, j + 1, true
+				}
+			}
+		}
+		j++
+	}
+	if j > valStart && lastComma == j-1 {
+		return j - 1, j, true
+	}
+	return j, j, false
+}
+
+func findBalancedLogfmtContainerEnd(line string, start int, failBudget *int) (int, bool) {
+	if start >= len(line) || (line[start] != '{' && line[start] != '[') {
+		return 0, false
+	}
+	if failBudget != nil && *failBudget <= 0 {
+		return 0, false
+	}
+	const maxContainerLookahead = 4096
+	limit := min(len(line), start+maxContainerLookahead)
+	if failBudget != nil {
+		limit = min(limit, start+*failBudget)
+	}
+	depth := 0
+	inQuote := false
+	for i := start; i < limit; {
+		b := line[i]
+		if b == '\n' || isTrailingLineCR(line, i) {
+			break
+		}
+		if inQuote {
+			if b == '\\' && i+1 < limit {
+				i += 2
+				continue
+			}
+			if b == '"' {
+				inQuote = false
+			}
+			i++
+			continue
+		}
+		switch b {
+		case '"':
+			inQuote = true
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+			if depth == 0 {
+				return i + 1, true
+			}
+		}
+		i++
+	}
+	if failBudget != nil {
+		*failBudget -= limit - start
+	}
+	return 0, false
+}
+
+func skipMalformedLogfmtToken(line string, start int) int {
+	i := start
+	for i < len(line) {
+		b := line[i]
+		if b == ' ' || b == '\t' || isTrailingLineCR(line, i) {
+			break
+		}
+		if b == ',' && hasValidLogfmtKeyAfterComma(line, i) {
+			break
+		}
+		i++
+	}
+	if i == start && start < len(line) {
+		return start + 1
+	}
+	return i
+}
+
+func advancePastMalformedLogfmtToken(line string, start int) int {
+	i := skipMalformedLogfmtToken(line, start)
+	if i < len(line) && line[i] == ',' && hasValidLogfmtKeyAfterComma(line, i) {
+		return i + 1
+	}
+	return i
+}
+
+func (s *logfmtCredEvalState) appendHardUnsafe(start, end int) {
+	if end > start {
+		s.hardUnsafeSpans = append(s.hardUnsafeSpans, diagSpan{start: start, end: end, kind: diagSpanCred, repl: "[REDACTED]"})
+	}
+}
+
+func (s *logfmtCredEvalState) appendFramingUnsafe(start, end int) {
+	if end > start {
+		s.framingOnlyUnsafeSpans = append(s.framingOnlyUnsafeSpans, diagSpan{start: start, end: end, kind: diagSpanCred, repl: "[REDACTED]"})
+	}
+}
+
+func hasValidLogfmtKeyAfterComma(line string, commaIdx int) bool {
+	restStart := commaIdx + 1
+	for restStart < len(line) && (line[restStart] == ' ' || line[restStart] == '\t') {
+		restStart++
+	}
+	if restStart >= len(line) || isTrailingLineCR(line, restStart) {
+		return true
+	}
+	k2, _ := scanLogfmtKeyEnd(line, restStart, len(line))
+	return k2 > restStart && k2 < len(line) && line[k2] == '='
+}
+
+func (s *logfmtCredEvalState) evalHardUnsafeSlice(key string, start, end int) {
+	if end <= start {
+		return
+	}
+	val := s.line[start:end]
+	if !s.credContext {
+		if isExplicitStandaloneCredentialLogfmtKey(key) {
+			s.appendHardUnsafe(start, end)
+		}
+		return
+	}
+	safeCaller := strings.EqualFold(key, "caller") && isSafeLogfmtCallerSourceLocation(key, val)
+	unsafeCaller := strings.EqualFold(key, "caller") && !safeCaller
+	hasRawPathPrefix := hasExplicitLogfmtPathPrefixOrDrive(val) && !strings.HasPrefix(val, `\"`)
+	if unsafeCaller || hasRawPathPrefix || isCredentialBearingLogfmtKey(key) {
+		s.appendHardUnsafe(start, end)
+		return
+	}
+	if opLoc := reDiagPathOpPrefix.FindStringIndex(val); opLoc != nil {
+		prefix := strings.ReplaceAll(val[:opLoc[0]], `\"`, "")
+		prefixUnsafe := strings.ContainsAny(prefix, `/\`) || hasDisallowedCredentialFileExt(strings.TrimRight(prefix, ": \t"))
+		if !prefixUnsafe {
+			return
+		}
+	}
+	if isUnsafeLogfmtSiblingValue(key, val) {
+		s.appendHardUnsafe(start, end)
+	}
+}
+
+func (s *logfmtCredEvalState) evalQuotedField(key string, valStart, closeQ int) {
+	val := s.line[valStart+1 : closeQ]
+	if !s.credContext {
+		if isExplicitStandaloneCredentialLogfmtKey(key) {
+			s.appendHardUnsafe(valStart+1, closeQ)
+		}
+		return
+	}
+	safeCaller := strings.EqualFold(key, "caller") && isSafeLogfmtCallerSourceLocation(key, val)
+	unsafeCaller := strings.EqualFold(key, "caller") && !safeCaller
+	failClosed := isFailClosedUnsafeLogfmtSibling(key, val) && !safeCaller
+	if unsafeCaller || hasExplicitLogfmtPathPrefixOrDrive(val) || isCredentialBearingLogfmtKey(key) {
+		s.appendHardUnsafe(valStart+1, closeQ)
+		return
+	}
+	isSafePrimaryStatus := isPrimaryStatusLogfmtKey(key) && isSafePrimaryCredentialsStatusProse(val)
+	opLocs := reDiagPathOpPrefix.FindAllStringIndex(val, -1)
+	switch {
+	case len(opLocs) > 0:
+		prefix := val[:opLocs[0][0]]
+		prefixUnsafe := strings.ContainsAny(prefix, `/\`) || hasDisallowedCredentialFileExt(strings.TrimRight(prefix, ": \t"))
+		isTarget, safeCredProse := isRealLogfmtPathErrorTarget(key, val, opLocs)
+		switch {
+		case failClosed:
+			if prefixUnsafe || !isTarget || isUnsafeLogfmtSiblingValue(key, val) {
+				s.appendHardUnsafe(valStart+1, closeQ)
+			} else {
+				s.appendFramingUnsafe(valStart+1, closeQ)
+			}
+		case isSafePrimaryStatus:
+			sp := lineJSONStringSpan{start: valStart, end: closeQ}
+			s.framedSpans = append(s.framedSpans, sp)
+			s.safeStatusSpans = append(s.safeStatusSpans, sp)
+		case safeCredProse && !prefixUnsafe:
+			s.framedSpans = append(s.framedSpans, lineJSONStringSpan{start: valStart, end: closeQ})
+		case !prefixUnsafe && isTarget && s.targetSpan == nil:
+			sp := lineJSONStringSpan{start: valStart, end: closeQ}
+			s.targetSpan = &sp
+			s.framedSpans = append(s.framedSpans, sp)
+		default:
+			if prefixUnsafe || !isTarget {
+				s.appendHardUnsafe(valStart+1, closeQ)
+			} else {
+				s.failClosedCtx = true
+				s.appendHardUnsafe(s.targetSpan.start+1, s.targetSpan.end)
+				s.appendHardUnsafe(valStart+1, closeQ)
+			}
+		}
+	case isSafePrimaryStatus:
+		s.safeStatusSpans = append(s.safeStatusSpans, lineJSONStringSpan{start: valStart, end: closeQ})
+	case isUnsafeLogfmtSiblingValue(key, val):
+		s.appendHardUnsafe(valStart+1, closeQ)
+	case failClosed:
+		s.appendFramingUnsafe(valStart+1, closeQ)
+	}
+}
+
+func (s *logfmtCredEvalState) evalUnquotedField(key string, valStart, vEnd, nextIdx int) {
+	val := s.line[valStart:vEnd]
+	atEOL := hasOnlyHorizontalSpaceToEOL(s.line, nextIdx)
+	if !s.credContext {
+		if isExplicitStandaloneCredentialLogfmtKey(key) && !isTrailingUnquotedBearerIntro(key, val, atEOL) {
+			s.appendHardUnsafe(valStart, vEnd)
+		}
+		return
+	}
+	safeCaller := strings.EqualFold(key, "caller") && isSafeLogfmtCallerSourceLocation(key, val)
+	unsafeCaller := strings.EqualFold(key, "caller") && !safeCaller
+	failClosed := isFailClosedUnsafeLogfmtSibling(key, val) && !safeCaller
+	if unsafeCaller || isCredentialBearingLogfmtKey(key) || isUnsafeLogfmtSiblingValue(key, val) {
+		if !isTrailingUnquotedBearerIntro(key, val, atEOL) {
+			s.appendHardUnsafe(valStart, vEnd)
+		}
+	} else if failClosed {
+		s.appendFramingUnsafe(valStart, vEnd)
+	}
+}
+
 func buildLineLogfmtContextWithSiblingSpans(line string) (*lineLogfmtContext, []diagSpan) {
-	if !strings.Contains(line, `="`) {
+	return buildLineLogfmtContextAndCredentialSpans(line, true)
+}
+
+func collectStandaloneLogfmtCredentialSpans(line string, lineOffset int) []diagSpan {
+	_, spans := buildLineLogfmtContextAndCredentialSpans(line, false)
+	if len(spans) == 0 {
+		return nil
+	}
+	if lineOffset == 0 {
+		return spans
+	}
+	for i := range spans {
+		spans[i].start += lineOffset
+		spans[i].end += lineOffset
+	}
+	return spans
+}
+
+func buildLineLogfmtContextAndCredentialSpans(line string, credContext bool) (*lineLogfmtContext, []diagSpan) {
+	if !strings.ContainsRune(line, '=') {
 		return nil, nil
 	}
-	var targetSpan *lineJSONStringSpan
-	var framedSpans []lineJSONStringSpan
-	var safeStatusSpans []lineJSONStringSpan
-	var hardUnsafeSpans []diagSpan
-	var framingOnlyUnsafeSpans []diagSpan
-	failClosedCtx := false
+	st := logfmtCredEvalState{
+		line:        line,
+		credContext: credContext,
+	}
 	invalidLogfmt := false
+	afterField := false
+	containerFailBudget := 4096
 	for i := 0; i < len(line); {
 		for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
 			i++
+		}
+		if afterField && i < len(line) && line[i] == ',' {
+			if !hasValidLogfmtKeyAfterComma(line, i) {
+				invalidLogfmt = true
+				i = advancePastMalformedLogfmtToken(line, i)
+				afterField = false
+				continue
+			}
+			i++
+			afterField = false
+			for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+				i++
+			}
 		}
 		if i >= len(line) || isTrailingLineCR(line, i) {
 			break
 		}
 		kEnd, _ := scanLogfmtKeyEnd(line, i, len(line))
-		if kEnd > i && kEnd < len(line) && line[kEnd] == '=' {
-			key := line[i:kEnd]
-			valStart := kEnd + 1
-			if valStart < len(line) && line[valStart] == '"' {
-				rel := scanUnescapedQuoteOrEOL(line[valStart+1:])
-				closeQ := valStart + 1 + rel
-				if closeQ >= len(line) {
-					invalidLogfmt = true
-					break
-				}
-				if closeQ+1 < len(line) && line[closeQ+1] != ' ' && line[closeQ+1] != '\t' && !isTrailingLineCR(line, closeQ+1) {
-					invalidLogfmt = true
-					break
-				}
-				val := line[valStart+1 : closeQ]
-				safeCaller := strings.EqualFold(key, "caller") && isSafeLogfmtCallerSourceLocation(key, val)
-				unsafeCaller := strings.EqualFold(key, "caller") && !safeCaller
-				failClosed := isFailClosedUnsafeLogfmtSibling(key, val) && !safeCaller
-				if unsafeCaller || hasExplicitLogfmtPathPrefixOrDrive(val) || isCredentialBearingLogfmtKey(key) {
-					if closeQ > valStart+1 {
-						hardUnsafeSpans = append(hardUnsafeSpans, diagSpan{start: valStart + 1, end: closeQ, kind: diagSpanCred, repl: "[REDACTED]"})
-					}
-					i = closeQ + 1
-					continue
-				}
-				isSafePrimaryStatus := isPrimaryStatusLogfmtKey(key) && isSafePrimaryCredentialsStatusProse(val)
-				opLocs := reDiagPathOpPrefix.FindAllStringIndex(val, -1)
-				switch {
-				case len(opLocs) > 0:
-					prefix := val[:opLocs[0][0]]
-					prefixUnsafe := strings.ContainsAny(prefix, `/\`) || hasDisallowedCredentialFileExt(strings.TrimRight(prefix, ": \t"))
-					isTarget, safeCredProse := isRealLogfmtPathErrorTarget(key, val, opLocs)
-					switch {
-					case failClosed:
-						if closeQ > valStart+1 {
-							if prefixUnsafe || !isTarget || isUnsafeLogfmtSiblingValue(key, val) {
-								hardUnsafeSpans = append(hardUnsafeSpans, diagSpan{start: valStart + 1, end: closeQ, kind: diagSpanCred, repl: "[REDACTED]"})
-							} else {
-								framingOnlyUnsafeSpans = append(framingOnlyUnsafeSpans, diagSpan{start: valStart + 1, end: closeQ, kind: diagSpanCred, repl: "[REDACTED]"})
-							}
-						}
-					case isSafePrimaryStatus:
-						sp := lineJSONStringSpan{start: valStart, end: closeQ}
-						framedSpans = append(framedSpans, sp)
-						safeStatusSpans = append(safeStatusSpans, sp)
-					case safeCredProse && !prefixUnsafe:
-						framedSpans = append(framedSpans, lineJSONStringSpan{start: valStart, end: closeQ})
-					case !prefixUnsafe && isTarget && targetSpan == nil:
-						sp := lineJSONStringSpan{start: valStart, end: closeQ}
-						targetSpan = &sp
-						framedSpans = append(framedSpans, sp)
-					default:
-						if prefixUnsafe || !isTarget {
-							if closeQ > valStart+1 {
-								hardUnsafeSpans = append(hardUnsafeSpans, diagSpan{start: valStart + 1, end: closeQ, kind: diagSpanCred, repl: "[REDACTED]"})
-							}
-						} else {
-							failClosedCtx = true
-							if targetSpan.end > targetSpan.start+1 {
-								hardUnsafeSpans = append(hardUnsafeSpans, diagSpan{start: targetSpan.start + 1, end: targetSpan.end, kind: diagSpanCred, repl: "[REDACTED]"})
-							}
-							if closeQ > valStart+1 {
-								hardUnsafeSpans = append(hardUnsafeSpans, diagSpan{start: valStart + 1, end: closeQ, kind: diagSpanCred, repl: "[REDACTED]"})
-							}
-						}
-					}
-				case isSafePrimaryStatus:
-					safeStatusSpans = append(safeStatusSpans, lineJSONStringSpan{start: valStart, end: closeQ})
-				case isUnsafeLogfmtSiblingValue(key, val):
-					if closeQ > valStart+1 {
-						hardUnsafeSpans = append(hardUnsafeSpans, diagSpan{start: valStart + 1, end: closeQ, kind: diagSpanCred, repl: "[REDACTED]"})
-					}
-				case failClosed:
-					if closeQ > valStart+1 {
-						framingOnlyUnsafeSpans = append(framingOnlyUnsafeSpans, diagSpan{start: valStart + 1, end: closeQ, kind: diagSpanCred, repl: "[REDACTED]"})
-					}
-				}
-				i = closeQ + 1
-				continue
-			}
-			vEnd := valStart
-			for vEnd < len(line) && line[vEnd] != ' ' && line[vEnd] != '\t' && !isTrailingLineCR(line, vEnd) {
-				vEnd++
-			}
-			val := line[valStart:vEnd]
-			if val == "" || strings.ContainsAny(val, "\"{}\\,") {
+		if kEnd <= i || kEnd >= len(line) || line[kEnd] != '=' {
+			invalidLogfmt = true
+			i = advancePastMalformedLogfmtToken(line, i)
+			afterField = false
+			continue
+		}
+		key := line[i:kEnd]
+		valStart := kEnd + 1
+		if valStart < len(line) && line[valStart] == '"' {
+			rel := scanUnescapedQuoteOrEOL(line[valStart+1:])
+			closeQ := valStart + 1 + rel
+			if closeQ >= len(line) {
+				st.evalHardUnsafeSlice(key, valStart+1, stripSingleTrailingCR(line, len(line)))
 				invalidLogfmt = true
 				break
 			}
-			safeCaller := strings.EqualFold(key, "caller") && isSafeLogfmtCallerSourceLocation(key, val)
-			unsafeCaller := strings.EqualFold(key, "caller") && !safeCaller
-			failClosed := isFailClosedUnsafeLogfmtSibling(key, val) && !safeCaller
-			if unsafeCaller || isCredentialBearingLogfmtKey(key) || isUnsafeLogfmtSiblingValue(key, val) {
-				hardUnsafeSpans = append(hardUnsafeSpans, diagSpan{start: valStart, end: vEnd, kind: diagSpanCred, repl: "[REDACTED]"})
-			} else if failClosed {
-				framingOnlyUnsafeSpans = append(framingOnlyUnsafeSpans, diagSpan{start: valStart, end: vEnd, kind: diagSpanCred, repl: "[REDACTED]"})
+			if closeQ+1 < len(line) && line[closeQ+1] != ' ' && line[closeQ+1] != '\t' && !isTrailingLineCR(line, closeQ+1) {
+				if line[closeQ+1] != ',' || !hasValidLogfmtKeyAfterComma(line, closeQ+1) {
+					st.evalHardUnsafeSlice(key, valStart+1, closeQ)
+					invalidLogfmt = true
+					i = advancePastMalformedLogfmtToken(line, closeQ+1)
+					afterField = false
+					continue
+				}
+			} else if closeQ+1 < len(line) && (line[closeQ+1] == ' ' || line[closeQ+1] == '\t') {
+				nextNS := closeQ + 1
+				for nextNS < len(line) && (line[nextNS] == ' ' || line[nextNS] == '\t') {
+					nextNS++
+				}
+				if nextNS < len(line) && line[nextNS] == ',' && !hasValidLogfmtKeyAfterComma(line, nextNS) {
+					st.evalHardUnsafeSlice(key, valStart+1, closeQ)
+					invalidLogfmt = true
+					i = advancePastMalformedLogfmtToken(line, nextNS)
+					afterField = false
+					continue
+				}
 			}
-			i = vEnd
+			st.evalQuotedField(key, valStart, closeQ)
+			i = closeQ + 1
+			afterField = true
 			continue
 		}
-		invalidLogfmt = true
-		break
+		if valStart < len(line) && (line[valStart] == '{' || line[valStart] == '[') &&
+			(isExplicitStandaloneCredentialLogfmtKey(key) || (credContext && isCredentialBearingLogfmtKey(key))) {
+			if end, ok := findBalancedLogfmtContainerEnd(line, valStart, &containerFailBudget); ok {
+				if (end >= len(line) || line[end] == ' ' || line[end] == '\t' || line[end] == ',' || isTrailingLineCR(line, end)) &&
+					strings.ContainsAny(line[valStart:end], " \t,\"{}\\\r\n") {
+					st.evalUnquotedField(key, valStart, end, end)
+					invalidLogfmt = true
+					i = end
+					afterField = true
+					continue
+				}
+				if strings.ContainsAny(line[valStart:end], " \t,\r\n") {
+					if containerFailBudget > end-valStart {
+						containerFailBudget -= end - valStart
+					} else {
+						containerFailBudget = 0
+					}
+				}
+			}
+		}
+		vEnd, nextIdx, commaConsumed := scanLogfmtUnquotedFieldEnd(line, key, valStart, credContext)
+		val := line[valStart:vEnd]
+		st.evalUnquotedField(key, valStart, vEnd, nextIdx)
+		if strings.ContainsAny(val, `"{}\`) {
+			invalidLogfmt = true
+		}
+		i = nextIdx
+		afterField = !commaConsumed
+	}
+	if !credContext {
+		return nil, st.hardUnsafeSpans
 	}
 	if invalidLogfmt {
-		return nil, hardUnsafeSpans
+		return nil, st.hardUnsafeSpans
 	}
-	hardUnsafeSpans = append(hardUnsafeSpans, framingOnlyUnsafeSpans...)
-	if failClosedCtx || (len(framedSpans) == 0 && len(safeStatusSpans) == 0) {
-		return nil, hardUnsafeSpans
+	st.hardUnsafeSpans = append(st.hardUnsafeSpans, st.framingOnlyUnsafeSpans...)
+	if st.failClosedCtx || (len(st.framedSpans) == 0 && len(st.safeStatusSpans) == 0) {
+		return nil, st.hardUnsafeSpans
 	}
 	return &lineLogfmtContext{
 		line:            line,
-		strSpans:        framedSpans,
-		safeStatusSpans: safeStatusSpans,
-	}, hardUnsafeSpans
+		strSpans:        st.framedSpans,
+		safeStatusSpans: st.safeStatusSpans,
+	}, st.hardUnsafeSpans
 }
 
 func (c *lineLogfmtContext) isSafeStatusString(opStart int) bool {
@@ -10080,19 +12796,63 @@ func coveringUnsafeLogfmtSpan(unsafeSpans []diagSpan, pos int) (diagSpan, bool) 
 	return diagSpan{}, false
 }
 
+func trimTrailingJSONSuffixLabel(prefix string) string {
+	trimmed := strings.TrimRight(prefix, " \t")
+	if !strings.HasSuffix(trimmed, ":") {
+		return prefix
+	}
+	labelEnd := len(trimmed) - 1
+	labelStart := labelEnd
+	for labelStart > 0 && trimmed[labelStart-1] != ' ' && trimmed[labelStart-1] != '\t' {
+		labelStart--
+	}
+	label := trimmed[labelStart:labelEnd]
+	if label == "" || !isSafeLogfmtKeyName(label) || isUnsafeLoggerSegmentName(label) ||
+		strings.ContainsAny(label, `="'/\:`) || hasDisallowedCredentialFileExt(label) {
+		return prefix
+	}
+	if reDiagPathOpPrefix.MatchString(label + ": ") {
+		return prefix
+	}
+	for i := 0; i < len(label); i++ {
+		if !isLogfmtKeyByte(label[i]) {
+			return prefix
+		}
+	}
+	return strings.TrimRight(trimmed[:labelStart], " \t")
+}
+
 func collectCollectorPathErrorSpansInLine(line string, lineOffset int) []diagSpan {
-	if strings.IndexByte(line, 'c') < 0 && strings.IndexByte(line, 'C') < 0 &&
-		!strings.Contains(line, "open {") {
+	hasCandOrOp := strings.IndexByte(line, 'c') >= 0 || strings.IndexByte(line, 'C') >= 0 ||
+		strings.Contains(line, "open {")
+	hasEq := strings.IndexByte(line, '=') >= 0
+	if !hasCandOrOp && !hasEq {
 		return nil
 	}
-	lower := strings.ToLower(line)
-	hasCredContext := strings.Contains(lower, "credentials") ||
-		strings.Contains(line, "open {") ||
-		strings.Contains(line, `open {\"`) ||
-		strings.Contains(line, "CreateFile {") ||
-		strings.Contains(line, `CreateFile {\"`)
+	hasCredContext := false
+	if hasCandOrOp {
+		lower := strings.ToLower(line)
+		hasCredContext = strings.Contains(lower, "credentials") ||
+			strings.Contains(line, "open {") ||
+			strings.Contains(line, `open {\"`) ||
+			strings.Contains(line, "CreateFile {") ||
+			strings.Contains(line, `CreateFile {\"`)
+	}
 	if !hasCredContext {
-		return nil
+		if !hasEq {
+			return nil
+		}
+		scanLine := line
+		if jsonCtx := buildLineJSONObjectContext(line); jsonCtx != nil {
+			if jsonCtx.objStart <= 0 {
+				return nil
+			}
+			scanLine = line[:jsonCtx.objStart]
+			if strings.IndexByte(scanLine, '=') < 0 {
+				return nil
+			}
+		}
+		return collectStandaloneLogfmtCredentialSpans(scanLine, lineOffset)
 	}
 
 	jsonCtx := buildLineJSONObjectContext(line)
@@ -10100,6 +12860,9 @@ func collectCollectorPathErrorSpansInLine(line string, lineOffset int) []diagSpa
 	var unsafeLogfmtSiblingSpans []diagSpan
 	if jsonCtx == nil {
 		logfmtCtx, unsafeLogfmtSiblingSpans = buildLineLogfmtContextWithSiblingSpans(line)
+	} else if jsonCtx.objStart > 0 && hasEq && strings.IndexByte(line[:jsonCtx.objStart], '=') >= 0 {
+		prefix := trimTrailingJSONSuffixLabel(line[:jsonCtx.objStart])
+		logfmtCtx, unsafeLogfmtSiblingSpans = buildLineLogfmtContextWithSiblingSpans(prefix)
 	}
 	var spans []diagSpan
 	cursor := 0
@@ -10833,15 +13596,7 @@ func stripHTTPHeaderLeafIndexSuffix(leaf string) string {
 	return leaf
 }
 
-func isHTTPHeaderCredentialLeaf(leaf string) bool {
-	leaf = stripHTTPHeaderLeafIndexSuffix(leaf)
-	switch leaf {
-	case "authorization", "proxy-authorization", "proxy_authorization",
-		"cookie", "cookie2", "set-cookie", "set_cookie", "set-cookie2", "set_cookie2",
-		"x-api-key", "x_api_key", "api-key", "api_key",
-		"password", "passwd", "passphrase", "auth", "bearer", "jwt":
-		return true
-	}
+func hasCredentialLeafSuffix(leaf string) bool {
 	for _, suf := range []string{
 		"_authorization", "-authorization",
 		"_password", "-password",
@@ -10850,6 +13605,18 @@ func isHTTPHeaderCredentialLeaf(leaf string) bool {
 		"_cookie", "-cookie",
 		"_bearer", "-bearer",
 		"_jwt", "-jwt",
+		"_jwt_assertion", "-jwt-assertion",
+		"_secret", "-secret",
+		"_api_key", "-api-key",
+		"_auth_token", "-auth-token",
+		"_access_token", "-access-token",
+		"_refresh_token", "-refresh-token",
+		"_id_token", "-id-token",
+		"_subject_token", "-subject-token",
+		"_actor_token", "-actor-token",
+		"_session_token", "-session-token",
+		"_bearer_token", "-bearer-token",
+		"_api_token", "-api-token",
 	} {
 		if strings.HasSuffix(leaf, suf) {
 			return true
@@ -10858,20 +13625,7 @@ func isHTTPHeaderCredentialLeaf(leaf string) bool {
 	return false
 }
 
-func isCredentialBearingLogfmtKey(key string) bool {
-	if !isSafeLogfmtKeyName(key) {
-		return true
-	}
-	low := strings.ToLower(key)
-	baseLow := stripHTTPHeaderLeafIndexSuffix(low)
-	switch baseLow {
-	case "authorization", "proxy-authorization", "proxy_authorization", "auth",
-		"bearer", "jwt", "password", "passwd", "passphrase", "client_id", "client_email",
-		"audience", "impersonate", "impersonate_service_account", "subject_token",
-		"actor_token", "cookie", "set-cookie", "set_cookie", "private",
-		"x-api-key", "x_api_key":
-		return true
-	}
+func stripHTTPHeaderKeyPrefix(low string) (leaf string, ok bool) {
 	for _, hdrPrefix := range []string{
 		"http.request.header.", "http.request.headers.",
 		"http.response.header.", "http.response.headers.",
@@ -10891,32 +13645,87 @@ func isCredentialBearingLogfmtKey(key string) bool {
 		"http-request-header-", "http-response-header-",
 		"http-header-", "request-header-", "response-header-",
 	} {
-		if strings.HasPrefix(low, hdrPrefix) && isHTTPHeaderCredentialLeaf(low[len(hdrPrefix):]) {
-			return true
+		if strings.HasPrefix(low, hdrPrefix) {
+			return low[len(hdrPrefix):], true
 		}
 	}
-	leaf := baseLow
+	return "", false
+}
+
+func isHTTPHeaderCredentialLeaf(leaf string) bool {
+	leaf = stripHTTPHeaderLeafIndexSuffix(leaf)
+	switch leaf {
+	case "authorization", "proxy-authorization", "proxy_authorization",
+		"cookie", "cookie2", "set-cookie", "set_cookie", "set-cookie2", "set_cookie2",
+		"x-api-key", "x_api_key", "api-key", "api_key",
+		"x-goog-api-key", "x_goog_api_key",
+		"x-goog-iap-jwt-assertion", "x_goog_iap_jwt_assertion",
+		"iap-jwt-assertion", "iap_jwt_assertion", "jwt-assertion", "jwt_assertion",
+		"x-auth-token", "x_auth_token", "x-api-token", "x_api_token",
+		"x-csrf-token", "x_csrf_token", "x-xsrf-token", "x_xsrf_token",
+		"x-amz-security-token", "x_amz_security_token",
+		"secret", "client_secret", "client-secret",
+		"password", "passwd", "passphrase", "auth", "bearer", "jwt":
+		return true
+	}
+	return hasCredentialLeafSuffix(leaf)
+}
+
+func isExplicitStandaloneCredentialLeaf(leaf string) bool {
+	switch leaf {
+	case "password", "passwd", "passphrase", "secret", "client_secret",
+		"signing_secret", "hmac_secret", "webhook_secret", "jwt_secret",
+		"session_secret", "shared_secret", "api_secret",
+		"authorization", "proxy-authorization", "proxy_authorization",
+		"bearer", "jwt",
+		"x-goog-iap-jwt-assertion", "x_goog_iap_jwt_assertion",
+		"iap-jwt-assertion", "iap_jwt_assertion", "jwt-assertion", "jwt_assertion",
+		"x-api-key", "x_api_key", "api-key", "api_key",
+		"x-goog-api-key", "x_goog_api_key",
+		"x-auth-token", "x_auth_token", "x-api-token", "x_api_token",
+		"x-csrf-token", "x_csrf_token", "x-xsrf-token", "x_xsrf_token",
+		"x-amz-security-token", "x_amz_security_token",
+		"access_token", "access-token", "refresh_token", "refresh-token",
+		"id_token", "id-token", "subject_token", "subject-token",
+		"actor_token", "actor-token", "session_token", "session-token",
+		"auth_token", "auth-token", "bearer_token", "bearer-token",
+		"api_token", "api-token", "oauth_token", "oauth-token",
+		"private_key", "private_key_id",
+		"credentials_json", "credentials_file", "credential_file",
+		"cookie", "cookie2", "set-cookie", "set_cookie", "set-cookie2", "set_cookie2",
+		"client_email", "impersonate", "impersonate_service_account":
+		return true
+	}
+	return hasCredentialLeafSuffix(leaf)
+}
+
+func isExplicitStandaloneCredentialLogfmtKey(key string) bool {
+	low := strings.ToLower(key)
+	if hdrLeaf, ok := stripHTTPHeaderKeyPrefix(low); ok && isHTTPHeaderCredentialLeaf(hdrLeaf) {
+		return true
+	}
+	baseLow := stripHTTPHeaderLeafIndexSuffix(low)
+	if isExplicitStandaloneCredentialLeaf(baseLow) {
+		return true
+	}
 	if dot := strings.LastIndexByte(baseLow, '.'); dot >= 0 && dot+1 < len(baseLow) {
-		leaf = baseLow[dot+1:]
-		switch leaf {
-		case "password", "passwd", "passphrase", "authorization",
-			"proxy-authorization", "proxy_authorization", "bearer", "jwt",
-			"x-api-key", "x_api_key", "api-key", "api_key",
-			"cookie", "set-cookie", "set_cookie", "client_id", "client_email",
-			"impersonate_service_account", "subject_token", "actor_token":
-			return true
-		}
+		return isExplicitStandaloneCredentialLeaf(baseLow[dot+1:])
 	}
-	for _, suf := range []string{
-		"_authorization", "-authorization",
-		"_password", "-password",
-		"_passwd", "-passwd",
-		"_passphrase", "-passphrase",
-		"_cookie", "-cookie",
-		"_bearer", "-bearer",
-		"_jwt", "-jwt",
-	} {
-		if strings.HasSuffix(leaf, suf) {
+	return false
+}
+
+func isCredentialBearingLogfmtKey(key string) bool {
+	if !isSafeLogfmtKeyName(key) || isExplicitStandaloneCredentialLogfmtKey(key) {
+		return true
+	}
+	low := strings.ToLower(key)
+	baseLow := stripHTTPHeaderLeafIndexSuffix(low)
+	switch baseLow {
+	case "auth", "client_id", "audience", "private":
+		return true
+	}
+	if dot := strings.LastIndexByte(baseLow, '.'); dot >= 0 && dot+1 < len(baseLow) {
+		if baseLow[dot+1:] == "client_id" {
 			return true
 		}
 	}
@@ -10950,6 +13759,9 @@ func hasExplicitBackslashPath(val string) bool {
 func hasUnsafeLogfmtFilenameOperandInSuffix(key, val string) bool {
 	if isSafeLogfmtCallerSourceLocation(key, val) || isSafeLogfmtLoggerIdentifier(key, val) {
 		return false
+	}
+	if strings.EqualFold(key, "logger") && strings.ContainsRune(val, '.') {
+		return true
 	}
 	if hasDisallowedCredentialFileExt(val) || strings.IndexByte(val, '/') >= 0 || hasWindowsDrivePrefixAnywhere(val) || hasExplicitBackslashPath(val) {
 		return true
@@ -11200,6 +14012,8 @@ type logfmtTailLineCache struct {
 	emitted           bool
 	emittedFromAbs    int
 	invalidAtAbs      int
+	trimScans         int
+	trimBytesScanned  int
 }
 
 func isJSONContainerString(s string) bool {
@@ -11237,13 +14051,18 @@ func findEscapedQuoteOuterCloseWithTailCache(
 			trimmedEndAbs--
 		}
 		if tailCache != nil {
-			*tailCache = logfmtTailLineCache{
-				lineStart:     lineAbsStart,
-				lineEnd:       lineAbsEndNoCR,
-				hasTrimmedEnd: true,
-				trimmedEndAbs: trimmedEndAbs,
-				invalidAtAbs:  -1,
-			}
+			tailCache.lineStart = lineAbsStart
+			tailCache.lineEnd = lineAbsEndNoCR
+			tailCache.hasTrimmedEnd = true
+			tailCache.trimmedEndAbs = trimmedEndAbs
+			tailCache.valid = false
+			tailCache.validFromAbs = 0
+			tailCache.lastFieldAbsStart = 0
+			tailCache.emitted = false
+			tailCache.emittedFromAbs = 0
+			tailCache.invalidAtAbs = -1
+			tailCache.trimScans++
+			tailCache.trimBytesScanned += lineAbsEndNoCR - trimmedEndAbs
 			sameLine = true
 		}
 	}
@@ -11323,18 +14142,16 @@ func findEscapedQuoteOuterCloseWithTailCache(
 		}
 	}
 	if tailCache != nil {
-		*tailCache = logfmtTailLineCache{
-			lineStart:         lineAbsStart,
-			lineEnd:           lineAbsEndNoCR,
-			hasTrimmedEnd:     true,
-			trimmedEndAbs:     trimmedEndAbs,
-			valid:             true,
-			validFromAbs:      newValidFrom,
-			lastFieldAbsStart: newLastField,
-			emitted:           newEmitted,
-			emittedFromAbs:    newEmittedFrom,
-			invalidAtAbs:      prevInvalid,
-		}
+		tailCache.lineStart = lineAbsStart
+		tailCache.lineEnd = lineAbsEndNoCR
+		tailCache.hasTrimmedEnd = true
+		tailCache.trimmedEndAbs = trimmedEndAbs
+		tailCache.valid = true
+		tailCache.validFromAbs = newValidFrom
+		tailCache.lastFieldAbsStart = newLastField
+		tailCache.emitted = newEmitted
+		tailCache.emittedFromAbs = newEmittedFrom
+		tailCache.invalidAtAbs = prevInvalid
 	}
 	return bareRel, extraSpans
 }
@@ -11588,7 +14405,7 @@ func appendNonQuotedStructuralSpans(spans []diagSpan, raw string, includePEMRege
 	}
 	spans = append(spans, collectBearerTokenSpans(raw)...)
 	if strings.IndexByte(raw, 'c') < 0 && strings.IndexByte(raw, 'C') < 0 &&
-		!strings.Contains(raw, "open {") {
+		strings.IndexByte(raw, '=') < 0 && !strings.Contains(raw, "open {") {
 		return spans
 	}
 	offset := 0
