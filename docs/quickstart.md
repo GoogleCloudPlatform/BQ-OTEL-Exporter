@@ -1,0 +1,130 @@
+# BigQuery OpenTelemetry Exporter (`v0.2.0`) — Quickstart & Evaluation Guide
+
+Exports OTLP **traces, logs, and metrics** directly to BigQuery over the **Storage Write API default stream** using the frozen **`v1.0.0` table contract** (`otel_spans`, `otel_logs`, `otel_metrics`, optional `otel_quarantine`).
+
+> [!NOTE]
+> Stock `otelcol-contrib` does **not** include this exporter yet. Run the custom image `ghcr.io/googlecloudplatform/bq-otel-collector:0.2.0` or build `otelcol-bq` from source via [`example/otelcol-builder.yaml`](../example/otelcol-builder.yaml) (`make collector-check`). This is an open-source project (`github.com/GoogleCloudPlatform/BQ-OTEL-Exporter`), not an officially supported Google Cloud product.
+
+---
+
+## 1. Provision BigQuery & Least-Privilege IAM (Recommended: Terraform)
+
+The [`deploy/terraform/`](../deploy/terraform/) module creates the `v1.0.0` tables, `_dedup` views, GenAI/MCP companion views, and a least-privilege Collector service account (`bigquery.datasets.get`, `bigquery.tables.get`, `bigquery.tables.updateData`).
+
+```bash
+export BQ_PROJECT="my-project"
+export BQ_DATASET="otel"
+export BQ_LOCATION="US"
+
+cd deploy/terraform
+terraform init
+terraform apply \
+  -var="project_id=$BQ_PROJECT" \
+  -var="dataset_id=$BQ_DATASET" \
+  -var="location=$BQ_LOCATION"
+```
+
+- **High-volume log deployments (10–20+ TB/day):** add `-var="logs_partition_type=HOUR"` and `-var='logs_clustering=["service_name","log_name","severity_number"]'` (all `*_clustering` columns must come from each signal's `_dedup` `PARTITION BY` window). Add `-var="enable_search_indexes=true"` (and `-var="enable_background_reservation=true"` above the free 20 TB regional / 100 TB US-EU org cap) for `(trace_id, span_id)` point lookups.
+- **Dev / Sandbox shortcut (`auto_create`):** omit Terraform by setting `location`, `auto_create.dataset: true`, and `auto_create.tables: true` in the Collector YAML (requires project-level `bigquery.datasets.create`, dataset-level `bigquery.tables.create` and `bigquery.tables.update`, plus dataset-level `bigquery.tables.createIndex` and project-level `bigquery.jobs.create` if `auto_create.search_indexes: true`).
+- **Optional GCS payload offload (`offload.enabled: true`):** set `-var="offload_bucket=my-offload-bucket"` (grants `roles/storage.objectCreator` + `roles/storage.objectViewer`; stores BigQuery `ObjectRef` entries in `object_refs`).
+
+---
+
+## 2. Choose Your Collector Track & Deploy
+
+### Track A — General OTLP & AI Agent Frameworks ([`example/otel-collector-config.yml`](../example/otel-collector-config.yml))
+
+Keep **both** OTLP receivers enabled (**gRPC `:4317`** and **HTTP `:4318`**): Google ADK (`adk web` / `api_server`) and LangGraph send OTLP/HTTP (`:4318`) only, while other SDKs/frameworks default to gRPC (`:4317`). Keep `logs` enabled alongside `traces` so model content and cost events land.
+
+- **Kubernetes / GKE (Helm v3.4+, [`deploy/helm/bigquery-otel-collector/`](../deploy/helm/bigquery-otel-collector/)):**
+  ```bash
+  helm install otel-collector deploy/helm/bigquery-otel-collector \
+    --set bigquery.project="$BQ_PROJECT" \
+    --set bigquery.dataset="$BQ_DATASET"
+  ```
+- **Cloud Run ([`deploy/cloudrun/service.yaml`](../deploy/cloudrun/service.yaml)):** copy `ghcr.io/googlecloudplatform/bq-otel-collector:0.2.0` to Artifact Registry with `gcrane cp`, update `image`, `serviceAccountName`, and `BQ_*` env vars in `deploy/cloudrun/service.yaml`, and deploy via `gcloud run services replace deploy/cloudrun/service.yaml` (listens on HTTP `:4318` by default).
+- **Single host (Docker Compose, [`example/docker-compose.yml`](../example/docker-compose.yml)):**
+  ```bash
+  export BQ_ADC_PATH="$HOME/.config/gcloud/application_default_credentials.json"
+  export BQ_CONTAINER_USER="$(id -u):$(id -g)"
+  docker compose -f example/docker-compose.yml up --build
+  ```
+
+### Track B — High-Volume Platform / Training Logs ([`example/otel-collector-high-volume-logs.yaml`](../example/otel-collector-high-volume-logs.yaml))
+
+Start from [`example/otel-collector-high-volume-logs.yaml`](../example/otel-collector-high-volume-logs.yaml) (attaches `resource`, `attributes`, and `transform` trimming processors while preserving `_AllLogs` and `log_name` identity keys such as `service.name`, `log.iostream`, `log.file.name`) and apply these `v0.2.0` settings:
+
+```yaml
+processors:
+  batch:
+    timeout: 2s
+    send_batch_size: 4096   # Omit send_batch_max_size when logs.synthesize_insert_id is true
+
+exporters:
+  bigquery:
+    project: ${env:BQ_PROJECT}
+    dataset: ${env:BQ_DATASET}
+    location: ${env:BQ_LOCATION}
+    logs:
+      table: otel_logs
+      partition_granularity: HOUR   # Used on collector-created tables; use Terraform var in prod
+      clustering: [service_name, log_name, severity_number]
+      synthesize_insert_id: true    # Set false (NULL insert_id) to skip hashing if retries need no dedup
+    write:
+      stream_pool_size: 8           # Range 1..16; keep connection_pool_size >= stream_pool_size
+      connection_pool_size: 8
+      max_inflight_requests: 16
+      max_inflight_bytes: 67108864
+      backpressure:
+        enabled: true
+        min_request_bytes: 524288
+        min_inflight_requests: 2
+    quarantine:
+      enabled: true                 # Routes permanently rejected rows to otel_quarantine (30d TTL default)
+    # redaction: { enabled: true, redact_log_body: true }
+```
+
+---
+
+## 3. Verify Schema, Ingestion & Load Sizing
+
+**Validate live tables, views, IAM, and Storage Write API reachability:**
+```bash
+go run ./cmd/bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"
+# Pass -quarantine=false if otel_quarantine was not provisioned.
+```
+
+**Send a test span + log (`:4318`) and check `_dedup` views:**
+```bash
+TRACE_ID=$(openssl rand -hex 16); SPAN_ID=$(openssl rand -hex 8); NOW="$(date +%s)000000000"
+curl -fsS -H 'Content-Type: application/json' --data-binary @- http://localhost:4318/v1/traces <<EOF
+{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"smoke"}}]},
+  "scopeSpans":[{"spans":[{"traceId":"$TRACE_ID","spanId":"$SPAN_ID","name":"smoke","kind":1,
+  "startTimeUnixNano":"$NOW","endTimeUnixNano":"$NOW"}]}]}]}
+EOF
+curl -fsS -H 'Content-Type: application/json' --data-binary @- http://localhost:4318/v1/logs <<EOF
+{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"smoke"}}]},
+  "scopeLogs":[{"logRecords":[{"timeUnixNano":"$NOW","traceId":"$TRACE_ID","spanId":"$SPAN_ID",
+  "severityText":"INFO","body":{"stringValue":"smoke"}}]}]}]}
+EOF
+sleep 10
+bq query --project_id="$BQ_PROJECT" --nouse_legacy_sql \
+  --parameter="trace_id::$TRACE_ID" --parameter="span_id::$SPAN_ID" \
+  "SELECT COUNT(*) AS spans FROM \`$BQ_PROJECT.$BQ_DATASET.otel_spans_dedup\` WHERE trace_id=@trace_id AND span_id=@span_id"
+```
+
+**Pre-rollout sizing & dead-letter recovery:**
+```bash
+./scripts/run_collector_soak.sh   # Builds ./otelcol-bq-dist/otelcol-bq and runs access-logs soak
+go run ./cmd/bq-otel-testbench -mode=live -project="$BQ_PROJECT" -ephemeral-dataset -location="$BQ_LOCATION" -signals=traces,logs,metrics -duration=60s -stream-pool-size=8 -connection-pool-size=8
+go run ./cmd/bq-quarantine-replay -bq-project="$BQ_PROJECT" -bq-dataset="$BQ_DATASET" -dry-run   # Replace -dry-run with -otlp-endpoint=http://localhost:4318 to replay
+```
+
+---
+
+## 4. Querying, Upgrades & Reference Docs
+
+- **General OTLP & AI Agents:** query `otel_spans_dedup`, `otel_logs_dedup`, `otel_metrics_dedup`, plus `v_gen_ai_*` / `v_mcp_*` views ([`dashboards/`](../dashboards/README.md) includes ready-made Grafana and Looker Studio templates). Note: when `require_partition_filter` is enabled on `otel_spans`, BigQuery rejects queries over `v_gen_ai_logs`, `v_gen_ai_metric_exemplars`, and `v_gen_ai_agent_trajectory`, so Terraform and `auto_create.companion_views` skip creating those three views by default unless `allow_unprunable_views` / `auto_create.allow_unprunable_views` is enabled.
+- **High-volume logs three-tier read stance:** **(1)** scan raw `otel_logs` or `otel_logs_as_alllogs` for high-volume search/aggregates without a `ROW_NUMBER()` sort barrier; **(2)** query `otel_logs_dedup` only with tight `timestamp`, `service_name`, `trace_id`, or `log_name` filters; **(3)** materialize recurring hourly rollups via [`deploy/dataform/definitions/marts/m_otel_log_volume_rollup.sqlx`](../deploy/dataform/definitions/marts/m_otel_log_volume_rollup.sqlx) (`vars.enable_log_volume_rollup`, tag `otel_log_marts`).
+- **Upgrading from `v0.1.0` (`v0alpha2`):** `v0.2.0` startup refuses legacy `v0alpha2` tables — run [`docs/migration.md#v0alpha2--v100`](migration.md#v0alpha2--v100) before cutover.
+- **Full reference & support:** [`README.md`](../README.md) ([Startup errors](../README.md#startup-errors), [IAM](../README.md#iam)), [`deploy/README.md`](../deploy/README.md), [`docs/config-inventory.md`](config-inventory.md), [`docs/operator-guides/`](operator-guides/README.md), [`docs/agent-frameworks.md`](agent-frameworks.md), and [`SUPPORT.md`](../SUPPORT.md). Report bugs on GitHub Issues with `v0.2.0`, sanitized Collector YAML, and logs; follow [`SECURITY.md`](../SECURITY.md) for security findings.
