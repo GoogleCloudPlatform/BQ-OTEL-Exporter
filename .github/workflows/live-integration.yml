@@ -18,7 +18,7 @@ jobs:
   live-integration:
     name: Live BigQuery Integration Suite
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - name: Validate Live BigQuery configuration
         id: check-config

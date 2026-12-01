@@ -17,11 +17,12 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    # The race-enabled test suite runs twice here (plain with -cover, then with
-    # a client certificate advertised), and large contract packages exceed Go's
-    # default 10m per-package timeout under -race. Allow 45 minutes overall so
-    # healthy runs are not cancelled during the second pass.
-    timeout-minutes: 45
+    # Runs two sequential `go test -race ... -timeout=25m ./...` passes (plain
+    # with -cover, then with a client certificate advertised) plus setup,
+    # mdatagen, build, vet, and Helm validation. Large contract packages exceed
+    # Go's default 10m per-package limit under -race, so allow 65 minutes
+    # overall (both 25m per-package allowances plus setup and Helm headroom).
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # CI runs on the patched Go release that release.yml and example/Dockerfile
@@ -485,7 +486,7 @@ jobs:
   # generates the distribution from the stamped manifest, as a release would.
   release-stamping:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -539,7 +540,7 @@ jobs:
         run: |
           rm -rf otelcol-bq-dist
           ocb --config=example/otelcol-builder.yaml
-          go test -race -count=1 -v -run '^TestCollector(Integration.*|MultiSignalPrebuiltCrossJoinParity|UniquePayloadsWarmupDisjointFromSteadyStateAndZeroTier2Hashes|RewritePreservesEscapedHealthCheckPathAndRealBinaryStarts|PacedTracesPreserveParentLinksAndBatchSizeOneCoversAllFrameworks|PipelineIdentityEffectAndSanitizeDiagnostics)$' ./internal/cli/testbench
+          go test -race -count=1 -timeout=12m -v -run '^TestCollector(Integration.*|MultiSignalPrebuiltCrossJoinParity|UniquePayloadsWarmupDisjointFromSteadyStateAndZeroTier2Hashes|RewritePreservesEscapedHealthCheckPathAndRealBinaryStarts|PacedTracesPreserveParentLinksAndBatchSizeOneCoversAllFrameworks|PipelineIdentityEffectAndSanitizeDiagnostics)$' ./internal/cli/testbench
 
   # The build job runs on ubuntu-latest, which is the release platform. This
   # job repeats a subset of build on macOS and Windows so a path separator or
