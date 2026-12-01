@@ -32,7 +32,7 @@ sample, downsample, or interpret telemetry.
 > This is not an officially supported Google product. This project is not eligible for the [Google Open Source Software Vulnerability Rewards Program](https://bughunters.google.com/open-source-security). See [SUPPORT.md](SUPPORT.md) for support and community channels.
 
 
-The current release is `v0.1.0`, at development component stability. The exporter runs inside a custom OpenTelemetry Collector distribution built with the OpenTelemetry Collector Builder (see [Examples](#examples)), maps each record onto the documented `v1.0.0` tables, and appends rows through the BigQuery Storage Write API default stream.
+The current release is `v0.2.0`, at development component stability. The exporter runs inside a custom OpenTelemetry Collector distribution built with the OpenTelemetry Collector Builder (see [Examples](#examples)), maps each record onto the documented `v1.0.0` tables, and appends rows through the BigQuery Storage Write API default stream.
 
 <a id="architecture-overview"></a>
 

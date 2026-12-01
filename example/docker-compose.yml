@@ -1,6 +1,6 @@
 services:
   otelcollector:
-    image: bq-otel-collector:0.1.0-dev
+    image: bq-otel-collector:0.2.0-dev
     build:
       context: ..
       dockerfile: example/Dockerfile

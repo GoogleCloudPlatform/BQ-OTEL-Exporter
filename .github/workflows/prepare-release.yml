@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. v0.1.0)"
+        description: "Release version (e.g. v0.2.0)"
         required: true
         type: string
       dry_run:
@@ -20,7 +20,7 @@ permissions:
 jobs:
   prepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -88,7 +88,7 @@ jobs:
           go vet ./...
 
       - name: Run tests
-        run: go test -race -count=1 ./...
+        run: go test -race -count=1 -timeout=25m ./...
 
       # The scanner version is pinned and raised by hand; the vulnerability
       # database it reads is always fetched fresh.

@@ -25,7 +25,7 @@ body:
     attributes:
       label: Exporter & Collector Version
       description: Release tag or module version of `bigqueryexporter` and the OpenTelemetry Collector distribution.
-      placeholder: "e.g., bigqueryexporter v0.1.0 / otelcol-contrib v0.164.0"
+      placeholder: "e.g., bigqueryexporter v0.2.0 / otelcol-contrib v0.166.0"
     validations:
       required: true
   - type: input

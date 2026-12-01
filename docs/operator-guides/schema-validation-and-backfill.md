@@ -64,9 +64,10 @@ exporter's ingestion contract:
   partitioning column (such as `_PARTITIONTIME` or `receive_time` instead of
   `timestamp`), or incompatible column schema.
 
-For high-volume log workloads that require `HOUR` partitioning or custom log
-clustering today, pre-create the table and run the exporter with
-`auto_create.tables: false`:
+Starting in `v0.2.0`, set `logs.partition_granularity: HOUR` and
+`logs.clustering` directly under `auto_create.tables: true` for high-volume log
+workloads; if your organization owns table and view DDL separately, pre-create
+the table instead and run the exporter with `auto_create.tables: false`:
 
 ```sql
 CREATE TABLE IF NOT EXISTS `my-project.otel.otel_logs` (

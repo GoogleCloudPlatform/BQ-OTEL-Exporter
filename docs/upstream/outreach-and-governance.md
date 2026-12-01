@@ -7,9 +7,9 @@ to those steps, not a record that they happened.
 The steps come from contrib's `docs/new-components.md` and from the "Component
 donation" issue form, `.github/ISSUE_TEMPLATE/new_component.yaml`, both at the
 [pinned commit](contrib-pr-staging.md#pinned-references)
-(`87eb65f5e96d9d70315ee401515c330c105d2a63`). Line numbers below
+(`e70e729ba001613ee170c5afb025d51546416b20`). Line numbers below
 refer to those files at that commit. "Milestone item 5.4" is item 5.4 of the
-v0.1.0 milestone issue, [#23](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/23).
+donation milestone issue, [#23](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/23).
 
 ## Human gates
 
@@ -24,7 +24,7 @@ comment, an issue, a pull request, or meeting notes.
 | 4 | Post the [announcement](#announcement-draft) in `#otel-collector-dev` on CNCF Slack and present the proposal at a Collector SIG meeting. | 1 | `new-components.md` lines 95-97 | not sent |
 | 5 | Find a sponsor: an approver or maintainer from a different company than the issue author who agrees to review the component. | 4 | `new-components.md` lines 91-100; form lines 55-58 | not started |
 | 6 | File the [donation issue](new-component-issue-draft.md) once its [pre-filing checklist](new-component-issue-draft.md#pre-filing-checklist) is complete and external/custom-OCB usage outside `opentelemetry-collector-contrib` is recorded in the [adopter evidence log](contrib-alpha-and-releases.md#adopter-and-production-exposure-evidence-log-42). | 1, 2, 4 | `new-components.md` lines 86-89 | not filed |
-| 7 | Run the contrib make gates in a contrib checkout, on the branch of each staged pull request. | 6 accepted; the library tag `v0.1.0` | `new-components.md` lines 195-211 | not started |
+| 7 | Run the contrib make gates in a contrib checkout, on the branch of each staged pull request. | 6 accepted; the library tag `v0.2.0` | `new-components.md` lines 195-211 | not started |
 | 8 | Open [pull requests 1 and 2](contrib-pr-staging.md). | 7 | `new-components.md` lines 187-214 | not filed |
 | 9 | Open [pull request 3](contrib-alpha-and-releases.md), the alpha promotion. | 8 merged; the component meets the alpha stability requirements | `new-components.md` lines 215-224 | not filed |
 | 10 | Open the releases manifest pull request, staged in [contrib-alpha-and-releases.md](contrib-alpha-and-releases.md). | 9 merged and in a contrib release | `new-components.md` lines 225 and 236-238 | not filed |
@@ -75,7 +75,7 @@ opentelemetry-collector-contrib: https://github.com/GoogleCloudPlatform/BQ-OTEL-
 
 It writes traces, logs, and metrics to BigQuery through the Storage Write API,
 into tables with a documented, versioned schema, and ships SQL views for
-reading them. The library is at development stability today (published at v0.0.3, targeting v0.1.0 for the donation; BigQuery table schema v0alpha2);
+reading them. The library is at development stability today (published at `v0.2.0` for the donation; BigQuery table schema `v1.0.0`);
 the contrib component would start at development stability as a thin wrapper
 around it. Earlier proposals were
 https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/34809
@@ -267,7 +267,7 @@ Title: `REQUEST: New membership for haiyuan-eng-google`
 - @<second-sponsor>
 
 ### List of contributions to the OpenTelemetry project
-- Lead author and maintainer of the OpenTelemetry Collector BigQuery Exporter (`https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter`, published at `v0.0.3` and staged for donation as `exporter/bigqueryexporter` in `open-telemetry/opentelemetry-collector-contrib`).
+- Lead author and maintainer of the OpenTelemetry Collector BigQuery Exporter (`https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter`, published at `v0.2.0` and staged for donation as `exporter/bigqueryexporter` in `open-telemetry/opentelemetry-collector-contrib`).
 - Staged the 3-PR `opentelemetry-collector-contrib` component donation (`docs/upstream/contrib-pr-staging.md`, `docs/upstream/contrib-alpha-and-releases.md`) and `testbed` harness (`docs/upstream/contrib-testbed-staging.md`) tracked under `GoogleCloudPlatform/BQ-OTEL-Exporter#23`.
 - Requesting `open-telemetry` organization membership and addition to `@open-telemetry/collector-contrib-contributors` to serve as an active codeowner of `exporter/bigqueryexporter`.
 ```
@@ -296,7 +296,7 @@ Title: `REQUEST: New membership for schan1031`
 - @<second-sponsor>
 
 ### List of contributions to the OpenTelemetry project
-- Co-maintainer and codeowner of the OpenTelemetry Collector BigQuery Exporter (`https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter`, published at `v0.0.3` and staged for donation as `exporter/bigqueryexporter` in `open-telemetry/opentelemetry-collector-contrib`).
+- Co-maintainer and codeowner of the OpenTelemetry Collector BigQuery Exporter (`https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter`, published at `v0.2.0` and staged for donation as `exporter/bigqueryexporter` in `open-telemetry/opentelemetry-collector-contrib`).
 - Reviewed and verified the BigQuery Storage Write API exporter architecture, schema views, and `opentelemetry-collector-contrib` donation staging tracked under `GoogleCloudPlatform/BQ-OTEL-Exporter#23`.
 - Requesting `open-telemetry` organization membership and addition to `@open-telemetry/collector-contrib-contributors` to serve as an active codeowner of `exporter/bigqueryexporter`.
 ```

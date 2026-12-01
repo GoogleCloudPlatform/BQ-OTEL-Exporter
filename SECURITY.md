@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes are applied to the `main` branch and to the latest `v0.1.x`
+Security fixes are applied to the `main` branch and to the latest `v0.2.x`
 release series. The component is at development component stability.
 
 ## Reporting a vulnerability

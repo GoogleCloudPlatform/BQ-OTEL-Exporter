@@ -162,6 +162,8 @@ func TestOpenTelemetryRegistryEntryAndReleaseDocs(t *testing.T) {
 		"v0alpha1",
 		"v0alpha2",
 		"v0.1.0",
+		"v0.2.0",
+		"v1.0.0",
 	} {
 		if !strings.Contains(provenance, want) {
 			t.Errorf("docs/provenance.md missing %q", want)

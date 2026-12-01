@@ -60,7 +60,7 @@ func TestRunStageAllPRs(t *testing.T) {
 					repoDir:        repoRoot,
 					pr:             tc.pr,
 					outDir:         out,
-					libraryVersion: "v0.1.0",
+					libraryVersion: "v0.2.0",
 					localRepoDir:   repoRoot,
 					chlogOut:       chlogPath,
 					issueNumber:    "54321",
