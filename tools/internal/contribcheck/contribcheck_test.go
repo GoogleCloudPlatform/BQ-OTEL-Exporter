@@ -527,7 +527,7 @@ func TestCheckTreeMutations(t *testing.T) {
 	}
 }
 
-// issueGates are the gates that item 5.6 of the v0.1.0 milestone issue
+// issueGates are the gates that item 5.6 of the donation milestone issue
 // names, in its order.
 var issueGates = []string{
 	"checkdoc", "checkmetadata", "checkapi", "goporto", "crosslink", "tidylist", "gotidy", "genotelcontribcol",
@@ -703,8 +703,8 @@ func TestIssueDraft(t *testing.T) {
 		t.Errorf("body headings = %q; want the form labels %q", headings, labels)
 	}
 	for _, s := range []string{
-		"https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/releases/tag/v0.1.0",
-		"https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.1.0/docs/benchmarks/v0.1.0-performance-envelope.md",
+		"https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/releases/tag/v0.2.0",
+		"https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/docs/benchmarks/v0.1.0-performance-envelope.md",
 		"exporter/googlecloudexporter",
 		"`" + ComponentDir + "`",
 		"`" + ModulePath + "`",
@@ -1119,7 +1119,7 @@ func TestOutreachAndGovernanceOtelcolGoogleBundle(t *testing.T) {
 
 var (
 	collectorModVerRE     = regexp.MustCompile(`go\.opentelemetry\.io/collector(?:/[A-Za-z0-9_./-]+)?\s+(v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)`)
-	snapshotObservationRE = regexp.MustCompile("(?is)(?:`versions\\.yaml`\\s+at\\s+that\\s+commit\\s+is\\s+at\\s+v0\\.163\\.0|`87eb65f5e96d9d70315ee401515c330c105d2a63`\\s+had\\s+`contrib-base:\\s+v0\\.163\\.0`|fa7050c4b41e762f0d986b491438bf46bd3a6005/distributions/otelcol-contrib/manifest\\.yaml\\)\\s*\\(2026-10-22\\)\\.\\s*There,\\s+the\\s+distribution\\s+version\\s+is\\s+0\\.163\\.1\\s+\\(line\\s+5\\),\\s+and\\s+the\\s+contrib\\s+modules\\s+are\\s+at\\s+v0\\.163\\.0\\b)")
+	snapshotObservationRE = regexp.MustCompile("(?is)(?:`versions\\.yaml`\\s+at\\s+that\\s+commit\\s+is\\s+at\\s+v0\\.166\\.0|`e70e729ba001613ee170c5afb025d51546416b20`\\s+had\\s+`contrib-base:\\s+v0\\.166\\.0`|8d961f25bcc4626a4e5e86eb0b516154f000684d/distributions/otelcol-contrib/manifest\\.yaml\\)\\s*\\(2026-11-30\\)\\.\\s*There,\\s+the\\s+distribution\\s+version\\s+is\\s+0\\.166\\.0\\s+\\(line\\s+5\\),\\s+and\\s+the\\s+contrib\\s+modules\\s+are\\s+at\\s+v0\\.166\\.0\\b)")
 )
 
 func validateCollectorVersionParity(docs map[string]string, coreStableVer, coreBetaVer string) error {
@@ -1259,10 +1259,10 @@ func TestUpstreamDocsCollectorVersions(t *testing.T) {
 			wantErr: "active prose references stale Collector version v0.163.0",
 		},
 		{
-			name: "CV_E1_87eb65f5_in_unrelated_active_sentence_with_stale_v01630",
+			name: "CV_E1_pinned_sha_in_unrelated_active_sentence_with_stale_v01630",
 			doc:  "outreach-and-governance.md",
 			mutate: func(s string) string {
-				return s + "\n## Collector baseline\n\nUnlike commit 87eb65f5, the active Collector target for this release is v0.163.0 and v1.69.0.\n"
+				return s + "\n## Collector baseline\n\nUnlike commit " + PinnedCommit[:9] + ", the active Collector target for this release is v0.163.0 and v1.69.0.\n"
 			},
 			wantErr: "active prose references stale Collector version v0.163.0",
 		},
@@ -1286,7 +1286,7 @@ func TestUpstreamDocsCollectorVersions(t *testing.T) {
 			name: "CV_E4_snapshot_sentence_plus_second_stale_sentence_in_same_paragraph",
 			doc:  "contrib-alpha-and-releases.md",
 			mutate: func(s string) string {
-				return s + "\n## Collector baseline\n\n`87eb65f5e96d9d70315ee401515c330c105d2a63` had `contrib-base: v0.163.0`. Therefore this library's active go.mod also requires v0.163.0 and v1.69.0.\n"
+				return s + "\n## Collector baseline\n\n`" + PinnedCommit + "` had `contrib-base: v0.166.0`. Therefore this library's active go.mod also requires v0.163.0 and v1.69.0.\n"
 			},
 			wantErr: "active prose references stale Collector version v0.163.0",
 		},
@@ -1294,7 +1294,7 @@ func TestUpstreamDocsCollectorVersions(t *testing.T) {
 			name: "CV_E4b_unquoted_snapshot_sentence_plus_stale_sentence",
 			doc:  "contrib-alpha-and-releases.md",
 			mutate: func(s string) string {
-				return s + "\n## Collector baseline\n\n`versions.yaml` at 87eb65f5 had v0.163.0. Therefore this library's active go.mod also requires v0.163.0 and v1.69.0.\n"
+				return s + "\n## Collector baseline\n\n`versions.yaml` at " + PinnedCommit[:9] + " had v0.166.0. Therefore this library's active go.mod also requires v0.163.0 and v1.69.0.\n"
 			},
 			wantErr: "active prose references stale Collector version v0.163.0",
 		},
@@ -1576,7 +1576,7 @@ func validateUpstreamDocsParity(docs map[string]string) error {
 					}
 					continue
 				}
-				if isHist && (v == "v0.0.1" || v == "v0.0.2" || v == "v0.0.3") {
+				if isHist && (v == "v0.0.1" || v == "v0.0.2" || v == "v0.0.3" || v == "v0.1.0") {
 					continue
 				}
 				return fmt.Errorf("%s cites BQ-OTEL-Exporter %s outside explicit historical record (want %s)", name, v, LibraryVersion)
@@ -1626,16 +1626,16 @@ func TestUpstreamDocsLibraryVersionAndContribSHAParity(t *testing.T) {
 		{
 			name:    "staged_readme_blob_url_library_version_drift",
 			doc:     "contrib-alpha-and-releases.md",
-			mutate:  func(s string) string { return strings.Replace(s, "blob/"+LibraryVersion+"/", "blob/v0.2.0/", 1) },
-			wantErr: "staged PR 3 exporter/bigqueryexporter/README.md requires v0.2.0",
+			mutate:  func(s string) string { return strings.Replace(s, "blob/"+LibraryVersion+"/", "blob/v0.3.0/", 1) },
+			wantErr: "staged PR 3 exporter/bigqueryexporter/README.md requires v0.3.0",
 		},
 		{
 			name: "prose_blob_url_library_version_drift",
 			doc:  "outreach-and-governance.md",
 			mutate: func(s string) string {
-				return s + "\n## Active docs link\n\nSee https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/README.md.\n"
+				return s + "\n## Active docs link\n\nSee https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.3.0/README.md.\n"
 			},
-			wantErr: "cites BQ-OTEL-Exporter v0.2.0 outside explicit historical record",
+			wantErr: "cites BQ-OTEL-Exporter v0.3.0 outside explicit historical record",
 		},
 		{
 			name: "cross_doc_pinned_sha_mismatch",
@@ -1649,33 +1649,33 @@ func TestUpstreamDocsLibraryVersionAndContribSHAParity(t *testing.T) {
 			name: "V1_go_get_at_version_drift",
 			doc:  "contrib-pr-staging.md",
 			mutate: func(s string) string {
-				return s + "\n## Active install check\n\nRun `go get github.com/GoogleCloudPlatform/BQ-OTEL-Exporter@v0.2.0`.\n"
+				return s + "\n## Active install check\n\nRun `go get github.com/GoogleCloudPlatform/BQ-OTEL-Exporter@v0.3.0`.\n"
 			},
-			wantErr: "cites BQ-OTEL-Exporter v0.2.0 outside explicit historical record",
+			wantErr: "cites BQ-OTEL-Exporter v0.3.0 outside explicit historical record",
 		},
 		{
 			name: "V2_prose_library_version_drift",
 			doc:  "outreach-and-governance.md",
 			mutate: func(s string) string {
-				return s + "\n## Active prose check\n\nThis release wraps BQ-OTEL-Exporter v0.2.0 directly.\n"
+				return s + "\n## Active prose check\n\nThis release wraps BQ-OTEL-Exporter v0.3.0 directly.\n"
 			},
-			wantErr: "cites BQ-OTEL-Exporter v0.2.0 outside explicit historical record",
+			wantErr: "cites BQ-OTEL-Exporter v0.3.0 outside explicit historical record",
 		},
 		{
 			name: "V3_releases_download_url_version_drift",
 			doc:  "new-component-issue-draft.md",
 			mutate: func(s string) string {
-				return s + "\nDownload https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/releases/download/v0.2.0/checksums.txt.\n"
+				return s + "\nDownload https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/releases/download/v0.3.0/checksums.txt.\n"
 			},
-			wantErr: "cites BQ-OTEL-Exporter v0.2.0 outside explicit historical record",
+			wantErr: "cites BQ-OTEL-Exporter v0.3.0 outside explicit historical record",
 		},
 		{
 			name: "V4_archive_refs_tags_url_version_drift",
 			doc:  "new-component-issue-draft.md",
 			mutate: func(s string) string {
-				return s + "\nDownload https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/archive/refs/tags/v0.2.0.tar.gz.\n"
+				return s + "\nDownload https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/archive/refs/tags/v0.3.0.tar.gz.\n"
 			},
-			wantErr: "cites BQ-OTEL-Exporter v0.2.0 outside explicit historical record",
+			wantErr: "cites BQ-OTEL-Exporter v0.3.0 outside explicit historical record",
 		},
 		{
 			name: "active_releases_tag_prerelease_url_rejected",
@@ -1688,7 +1688,7 @@ func TestUpstreamDocsLibraryVersionAndContribSHAParity(t *testing.T) {
 		{
 			name:    "doc_drops_target_library_version",
 			doc:     "contrib-testbed-staging.md",
-			mutate:  func(s string) string { return strings.ReplaceAll(s, LibraryVersion, "v0.2.0") },
+			mutate:  func(s string) string { return strings.ReplaceAll(s, LibraryVersion, "v0.3.0") },
 			wantErr: "does not reference target LibraryVersion " + LibraryVersion,
 		},
 		{
@@ -1711,7 +1711,7 @@ func TestUpstreamDocsLibraryVersionAndContribSHAParity(t *testing.T) {
 			name: "E1_keyword_v003_in_active_sentence_with_wrong_sha",
 			doc:  "contrib-pr-staging.md",
 			mutate: func(s string) string {
-				return s + "\n## Active base\n\nUnlike the v0.0.3 pre-release, PR 1 for the v0.1.0 donation baseline is cut from contrib commit `0123456789abcdef0123456789abcdef01234567`.\n"
+				return s + "\n## Active base\n\nUnlike the v0.0.3 pre-release, PR 1 for the v0.2.0 donation baseline is cut from contrib commit `0123456789abcdef0123456789abcdef01234567`.\n"
 			},
 			wantErr: "cites unpinned contrib SHA \"0123456789abcdef0123456789abcdef01234567\"",
 		},
@@ -1736,7 +1736,7 @@ func TestUpstreamDocsLibraryVersionAndContribSHAParity(t *testing.T) {
 			name: "E3_table_active_row_under_historical_row",
 			doc:  "contrib-pr-staging.md",
 			mutate: func(s string) string {
-				return s + "\n## Matrix\n\n| Milestone | Commit |\n| --- | --- |\n| Historical dry-run (`v0.0.3`) | `96567c08` |\n| `v0.1.0` (active) | `0123456789abcdef0123456789abcdef01234567` |\n"
+				return s + "\n## Matrix\n\n| Milestone | Commit |\n| --- | --- |\n| Historical dry-run (`v0.0.3`) | `96567c08` |\n| `v0.2.0` (active) | `0123456789abcdef0123456789abcdef01234567` |\n"
 			},
 			wantErr: "cites unpinned contrib SHA \"0123456789abcdef0123456789abcdef01234567\"",
 		},
@@ -1744,7 +1744,7 @@ func TestUpstreamDocsLibraryVersionAndContribSHAParity(t *testing.T) {
 			name: "E4_wrong_contrib_sha_alongside_releases_url",
 			doc:  "contrib-alpha-and-releases.md",
 			mutate: func(s string) string {
-				return s + "\n## Manifest sync\n\nPair contrib commit `deadbeefcafe1234` with https://github.com/open-telemetry/opentelemetry-collector-releases/blob/fa7050c4b41e762f0d986b491438bf46bd3a6005/distributions/otelcol-contrib/manifest.yaml.\n"
+				return s + "\n## Manifest sync\n\nPair contrib commit `deadbeefcafe1234` with https://github.com/open-telemetry/opentelemetry-collector-releases/blob/8d961f25bcc4626a4e5e86eb0b516154f000684d/distributions/otelcol-contrib/manifest.yaml.\n"
 			},
 			wantErr: "cites unpinned contrib SHA \"deadbeefcafe1234\"",
 		},
@@ -1821,7 +1821,7 @@ func TestUpstreamDocsLibraryVersionAndContribSHAParity(t *testing.T) {
 		{
 			name:   "historical_table_row_explicitly_labeled",
 			doc:    "contrib-pr-staging.md",
-			append: "\n## Summary matrix\n\n| Record | Commit |\n| --- | --- |\n| Historical dry-run (`v0.0.3`) | `96567c08` |\n| Active donation baseline (`v0.1.0`) | `" + PinnedCommit[:8] + "` |\n",
+			append: "\n## Summary matrix\n\n| Record | Commit |\n| --- | --- |\n| Historical dry-run (`v0.0.3`) | `96567c08` |\n| Active donation baseline (`v0.2.0`) | `" + PinnedCommit[:8] + "` |\n",
 		},
 	}
 	for _, tc := range positives {

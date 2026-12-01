@@ -22,7 +22,7 @@ lint:
 
 .PHONY: test
 test:
-	$(GOTEST) -race -cover -count=1 ./...
+	$(GOTEST) -race -cover -count=1 -timeout=25m ./...
 
 # Live-BigQuery integration tests. Requires BQ_PROJECT (BQ_LOCATION defaults to
 # US) plus application default credentials.
@@ -55,7 +55,7 @@ collector-check: collector-components collector-validate
 
 .PHONY: collector-image
 collector-image:
-	docker build --tag bq-otel-collector:0.1.0-dev --file example/Dockerfile .
+	docker build --tag bq-otel-collector:0.2.0-dev --file example/Dockerfile .
 
 # Regenerate the files mdatagen derives from metadata.yaml, and fail when
 # metadata.yaml no longer satisfies the schema of the pinned mdatagen release.

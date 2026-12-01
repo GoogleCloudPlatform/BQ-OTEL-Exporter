@@ -262,7 +262,7 @@ func TestReleaseBuildUsesPinnedPatchedGoAndStampedVersion(t *testing.T) {
 	if strings.Contains(string(gr), "-X main.") {
 		t.Error(".goreleaser.yaml sets -X main.* flags, which OCB's generated main.go ignores")
 	}
-	if !strings.Contains(string(wf), "s/version: 0.1.0-dev/version: ${VERSION}/g") {
+	if !strings.Contains(string(wf), "s/version: 0.2.0-dev/version: ${VERSION}/g") {
 		t.Error("release.yml must stamp the release version into the OCB manifest's dist.version")
 	}
 }
@@ -7637,11 +7637,11 @@ func TestReleaseDocsAndHelmCISync(t *testing.T) {
 			t.Errorf("SECURITY.md still contains stale pre-release wording %q", forbidden)
 		}
 	}
-	if !strings.Contains(readme, "current release is `v0.1.0`") {
-		t.Error("README.md must state that the current release is `v0.1.0`")
+	if !strings.Contains(readme, "current release is `v0.2.0`") {
+		t.Error("README.md must state that the current release is `v0.2.0`")
 	}
-	if !strings.Contains(security, "`v0.1.x`") || !strings.Contains(security, "`main`") || !strings.Contains(security, "development component stability") {
-		t.Error("SECURITY.md must document support for `main`, the `v0.1.x` release series, and development component stability")
+	if !strings.Contains(security, "`v0.2.x`") || !strings.Contains(security, "`main`") || !strings.Contains(security, "development component stability") {
+		t.Error("SECURITY.md must document support for `main`, the `v0.2.x` release series, and development component stability")
 	}
 
 	if !strings.Contains(chart, "3.4.0") && !strings.Contains(chart, "v3.4+") {

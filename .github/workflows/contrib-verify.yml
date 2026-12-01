@@ -10,12 +10,12 @@ on:
         description: Pinned opentelemetry-collector-contrib commit SHA to verify against
         required: false
         type: string
-        default: '87eb65f5e96d9d70315ee401515c330c105d2a63'
+        default: 'e70e729ba001613ee170c5afb025d51546416b20'
       library_version:
         description: Target github.com/GoogleCloudPlatform/BQ-OTEL-Exporter tag
         required: false
         type: string
-        default: 'v0.1.0'
+        default: 'v0.2.0'
       use_local_checkout:
         description: Wire checked-out repository via an ephemeral replace inside the contrib clone (pre-tag validation only)
         required: false

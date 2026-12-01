@@ -40,9 +40,9 @@ func TestStagedContribReadmesLinkDocumentationAndReferenceValidKeys(t *testing.T
 	}
 
 	const (
-		contribMigrationURL = "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.1.0/docs/migration.md"
-		contribInventoryURL = "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.1.0/docs/config-inventory.md"
-		contribCostURL      = "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.1.0/docs/cost-estimation.md"
+		contribMigrationURL = "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/docs/migration.md"
+		contribInventoryURL = "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/docs/config-inventory.md"
+		contribCostURL      = "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/docs/cost-estimation.md"
 	)
 
 	stagedDocs := []struct {
