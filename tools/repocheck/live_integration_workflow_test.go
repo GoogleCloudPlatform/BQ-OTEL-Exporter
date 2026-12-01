@@ -118,6 +118,9 @@ func checkLiveIntegrationWorkflow(raw string) (string, error) {
 	if job.RunsOn != "ubuntu-latest" {
 		return "", fmt.Errorf("live-integration runs-on = %q, want ubuntu-latest", job.RunsOn)
 	}
+	if job.TimeoutMin < 30 {
+		return "", fmt.Errorf("live-integration job timeout-minutes = %d, want >= 30 so -timeout=20m has setup headroom", job.TimeoutMin)
+	}
 	if continueOnErrorSet(job.ContinueOnError) {
 		return "", fmt.Errorf("live-integration job sets continue-on-error: %v; a failed job must stay red", job.ContinueOnError)
 	}
@@ -720,7 +723,7 @@ func TestLiveIntegrationWorkflowRejectsBrokenMutants(t *testing.T) {
 	// Positive controls for the inherited and masking fields: an explicit
 	// `defaults.run.shell: bash` and an explicit `continue-on-error: false`
 	// change nothing and must be accepted.
-	bashDefaults := replaceOnce(t, base, "    timeout-minutes: 25\n", "    timeout-minutes: 25\n    defaults:\n      run:\n        shell: bash\n")
+	bashDefaults := replaceOnce(t, base, "    timeout-minutes: 30\n", "    timeout-minutes: 30\n    defaults:\n      run:\n        shell: bash\n")
 	if _, err := checkLiveIntegrationWorkflow(bashDefaults); err != nil {
 		t.Fatalf("job-level defaults.run.shell: bash unexpectedly rejected: %v", err)
 	}
@@ -735,6 +738,12 @@ func TestLiveIntegrationWorkflowRejectsBrokenMutants(t *testing.T) {
 		name   string
 		mutate func(t *testing.T) string
 	}{
+		{
+			name: "job timeout-minutes too small for -timeout=20m",
+			mutate: func(t *testing.T) string {
+				return replaceOnce(t, base, "    timeout-minutes: 30\n", "    timeout-minutes: 25\n")
+			},
+		},
 		{
 			name: "check-config step sets continue-on-error true",
 			mutate: func(t *testing.T) string {
@@ -756,13 +765,13 @@ func TestLiveIntegrationWorkflowRejectsBrokenMutants(t *testing.T) {
 		{
 			name: "job sets continue-on-error true",
 			mutate: func(t *testing.T) string {
-				return replaceOnce(t, base, "    timeout-minutes: 25\n", "    timeout-minutes: 25\n    continue-on-error: true\n")
+				return replaceOnce(t, base, "    timeout-minutes: 30\n", "    timeout-minutes: 30\n    continue-on-error: true\n")
 			},
 		},
 		{
 			name: "job-level defaults.run.shell true {0}",
 			mutate: func(t *testing.T) string {
-				return replaceOnce(t, base, "    timeout-minutes: 25\n", "    timeout-minutes: 25\n    defaults:\n      run:\n        shell: 'true {0}'\n")
+				return replaceOnce(t, base, "    timeout-minutes: 30\n", "    timeout-minutes: 30\n    defaults:\n      run:\n        shell: 'true {0}'\n")
 			},
 		},
 		{
@@ -774,13 +783,13 @@ func TestLiveIntegrationWorkflowRejectsBrokenMutants(t *testing.T) {
 		{
 			name: "job-level defaults.run.shell sh",
 			mutate: func(t *testing.T) string {
-				return replaceOnce(t, base, "    timeout-minutes: 25\n", "    timeout-minutes: 25\n    defaults:\n      run:\n        shell: sh\n")
+				return replaceOnce(t, base, "    timeout-minutes: 30\n", "    timeout-minutes: 30\n    defaults:\n      run:\n        shell: sh\n")
 			},
 		},
 		{
 			name: "job-level defaults.run.working-directory set",
 			mutate: func(t *testing.T) string {
-				return replaceOnce(t, base, "    timeout-minutes: 25\n", "    timeout-minutes: 25\n    defaults:\n      run:\n        working-directory: /tmp\n")
+				return replaceOnce(t, base, "    timeout-minutes: 30\n", "    timeout-minutes: 30\n    defaults:\n      run:\n        working-directory: /tmp\n")
 			},
 		},
 		{

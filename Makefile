@@ -28,7 +28,7 @@ test:
 # US) plus application default credentials.
 .PHONY: integration-test
 integration-test:
-	$(GOTEST) -tags=integration -race ./...
+	$(GOTEST) -tags=integration -race -timeout=20m ./...
 
 # Build and check the repository's custom Collector distribution. The stock
 # otelcol-contrib binary does not contain this exporter.

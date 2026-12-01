@@ -1182,8 +1182,8 @@ func validateCollectorVersionParity(docs map[string]string, coreStableVer, coreB
 
 // TestUpstreamDocsCollectorVersions verifies that active staged and fenced
 // Collector module baselines in docs/upstream/*.md match the root go.mod while
-// permitting verbatim observations of upstream snapshot commits (87eb65f5,
-// fa7050c4).
+// permitting verbatim observations of upstream snapshot commits (e70e729b,
+// 8d961f25).
 func TestUpstreamDocsCollectorVersions(t *testing.T) {
 	goMod, err := os.ReadFile(filepath.Join("..", "..", "..", "go.mod"))
 	if err != nil {

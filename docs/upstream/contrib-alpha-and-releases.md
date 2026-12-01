@@ -317,8 +317,9 @@ The neighbouring entries carry v0.159.0 at the pinned commit, while the
 `contrib-base` module set in `versions.yaml` at that commit is at v0.166.0
 (line 12; `stable-base` is at `v1.5.0`, line 6). Use the
 version that the neighbouring entries carry at filing time. Then run
-`make generate`, `make gendistributions`, and `make genotelcontribcol`
-(`docs/new-components.md` lines 220-222), and check that
+`make generate` and `make genotelcontribcol` (`docs/new-components.md` lines
+220-222), plus `make gendistributions` (which updates
+`reports/distributions/contrib.yaml`), and check that
 `cmd/otelcontribcol/components.go` imports the component and
 `reports/distributions/contrib.yaml` includes `- bigquery`: checkdoc and
 checkmetadata read `components.go` (`COMP_REL_PATH`, Makefile:12).
