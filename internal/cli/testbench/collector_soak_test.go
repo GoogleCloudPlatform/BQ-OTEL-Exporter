@@ -70544,6 +70544,36 @@ service:
 					[]string{"qk"},
 					[]string{"qk"},
 				)
+				assertParity(
+					t,
+					"short_fold_overlong_bearer_1100bs_crlf_preserves_abcd_redacts_line3",
+					"foo Bearer abcd\n  "+strings.Repeat(" ", 262144)+"Bearer"+strings.Repeat("\\", 1100)+"\r\n  SECRET_LINE3_1100BS\r\n",
+					nil,
+					[]int{0, 1, 4096},
+					[]string{"SECRET_LINE3_1100BS"},
+					[]string{"foo Bearer abcd", "[REDACTED]"},
+					[]string{"foo Bearer abcd\n[overlong diagnostic line omitted]\n  [REDACTED]"},
+				)
+				assertParity(
+					t,
+					"short_fold_overlong_bearer_2bs_crlf_preserves_abcd_redacts_line3",
+					"foo Bearer abcd\n  "+strings.Repeat(" ", 262144)+"Bearer\\\\\r\n  SECRET_LINE3_2BS\r\n",
+					nil,
+					[]int{0, 1, 4096},
+					[]string{"SECRET_LINE3_2BS"},
+					[]string{"foo Bearer abcd", "[REDACTED]"},
+					[]string{"foo Bearer abcd\n[overlong diagnostic line omitted]\n  [REDACTED]"},
+				)
+				assertParity(
+					t,
+					"short_fold_overlong_bearer_1100bs_unterminated_cr_preserves_abcd",
+					"foo Bearer abcd\n  "+strings.Repeat(" ", 262144)+"Bearer"+strings.Repeat("\\", 1100)+"\r",
+					nil,
+					[]int{0, 1, 4096},
+					nil,
+					[]string{"foo Bearer abcd"},
+					[]string{"foo Bearer abcd\n[overlong diagnostic line omitted]"},
+				)
 			})
 		})
 	})

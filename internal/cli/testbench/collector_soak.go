@@ -4110,9 +4110,6 @@ func (t *overlongBearerTracker) tryConsumeBearerIntro(buf string, i int, allowIn
 	}
 	if buf[i+6] == '\\' {
 		if atEOF && !flushBeforePEM && hasOnlyTrailingBackslashesToEOL(buf, i+6) {
-			if t.trackingStartFold && min(8, t.tokenBytes+6) >= t.minFoldBytes && isFoldContinuationBoundary(buf, i+6) {
-				t.startFoldCompleted = true
-			}
 			t.enterSepFromCurrentLineIntro(explicit)
 			return len(buf), true, false
 		}
@@ -4228,9 +4225,6 @@ func (t *overlongBearerTracker) resolvePendingBackslash(buf string, atEOF, flush
 					return len(buf), false
 				}
 			case overlongBSIntro:
-				if t.trackingStartFold && min(8, t.tokenBytes+6) >= t.minFoldBytes {
-					t.startFoldCompleted = true
-				}
 				t.enterSepFromCurrentLineIntro(t.introExplicit)
 				return len(buf), false
 			}
@@ -4399,9 +4393,6 @@ func (t *overlongBearerTracker) resolvePendingBackslash(buf string, atEOF, flush
 			}
 		}
 		if atEOF && !flushBeforePEM && j+1 == len(buf) && buf[j] == '\r' {
-			if t.trackingStartFold && min(8, t.tokenBytes+6) >= t.minFoldBytes {
-				t.startFoldCompleted = true
-			}
 			t.enterSepFromCurrentLineIntro(t.introExplicit)
 			return len(buf), false
 		}
