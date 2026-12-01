@@ -248,6 +248,9 @@ func docsAndDeployAlignmentProblems(schemaRationale, agentFrameworks, deployREAD
 	if !strings.Contains(changelog, "## [0.1.0] - 2026-11-09") {
 		problems = append(problems, "CHANGELOG.md missing release heading ## [0.1.0] - 2026-11-09")
 	}
+	if !strings.Contains(changelog, "## [0.2.0] - 2026-12-01") {
+		problems = append(problems, "CHANGELOG.md missing release heading ## [0.2.0] - 2026-12-01")
+	}
 	return problems
 }
 
@@ -387,6 +390,15 @@ func TestDocsAndDeployAlignmentRejectsMutations(t *testing.T) {
 			exposure:  baseExposure,
 			changelog: strings.ReplaceAll(baseChangelog, "## [0.1.0] - 2026-11-09", "## [Unreleased]"),
 			wantSubs:  "CHANGELOG.md missing release heading ## [0.1.0] - 2026-11-09",
+		},
+		{
+			name:      "missing_v020_heading_in_changelog",
+			schema:    baseSchema,
+			frame:     baseFrameworks,
+			deploy:    baseDeploy,
+			exposure:  baseExposure,
+			changelog: strings.ReplaceAll(baseChangelog, "## [0.2.0] - 2026-12-01", "## [Unreleased]"),
+			wantSubs:  "CHANGELOG.md missing release heading ## [0.2.0] - 2026-12-01",
 		},
 		{
 			name:      "empty_description_in_alpha_exposure_template",

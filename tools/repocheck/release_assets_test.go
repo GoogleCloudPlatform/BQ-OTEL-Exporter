@@ -7665,3 +7665,131 @@ func TestReleaseDocsAndHelmCISync(t *testing.T) {
 		}
 	}
 }
+
+func checkCIBuildAndRaceTimeouts(ciYAML, makefileText string) error {
+	var wf struct {
+		Jobs map[string]struct {
+			TimeoutMin int `yaml:"timeout-minutes"`
+			Steps      []struct {
+				Name string            `yaml:"name"`
+				Env  map[string]string `yaml:"env"`
+				Run  string            `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal([]byte(ciYAML), &wf); err != nil {
+		return fmt.Errorf("unmarshaling ci.yml: %w", err)
+	}
+
+	buildJob, ok := wf.Jobs["build"]
+	if !ok {
+		return errors.New("ci.yml is missing the build job")
+	}
+	if buildJob.TimeoutMin < 60 {
+		return fmt.Errorf("ci.yml build job timeout-minutes = %d, want >= 60 for two sequential -timeout=25m -race passes plus setup and Helm checks", buildJob.TimeoutMin)
+	}
+	var foundPlainRace, foundClientCertRace bool
+	for _, step := range buildJob.Steps {
+		run := strings.TrimSpace(step.Run)
+		if run == "go test -race -cover -count=1 -timeout=25m ./..." && step.Env["REPOCHECK_REQUIRE_GAWK"] == "1" {
+			foundPlainRace = true
+		}
+		if run == "go test -race -count=1 -timeout=25m ./..." && step.Env["GOOGLE_API_USE_CLIENT_CERTIFICATE"] == "true" {
+			foundClientCertRace = true
+		}
+	}
+	if !foundPlainRace {
+		return errors.New("ci.yml build job missing plain race test step with exact command \"go test -race -cover -count=1 -timeout=25m ./...\" and REPOCHECK_REQUIRE_GAWK=1")
+	}
+	if !foundClientCertRace {
+		return errors.New("ci.yml build job missing client-certificate race test step with exact command \"go test -race -count=1 -timeout=25m ./...\" and GOOGLE_API_USE_CLIENT_CERTIFICATE=true")
+	}
+
+	stampingJob, ok := wf.Jobs["release-stamping"]
+	if !ok {
+		return errors.New("ci.yml is missing the release-stamping job")
+	}
+	if stampingJob.TimeoutMin < 20 {
+		return fmt.Errorf("ci.yml release-stamping job timeout-minutes = %d, want >= 20 so the selective -race test (-timeout=12m) has build headroom", stampingJob.TimeoutMin)
+	}
+	var foundCollectorRace bool
+	for _, step := range stampingJob.Steps {
+		if step.Env["BQ_TEST_COLLECTOR_INTEGRATION"] == "1" &&
+			strings.Contains(step.Run, "go test -race -count=1 -timeout=12m ") &&
+			strings.Contains(step.Run, "./internal/cli/testbench") {
+			foundCollectorRace = true
+		}
+	}
+	if !foundCollectorRace {
+		return errors.New("ci.yml release-stamping job missing BQ_TEST_COLLECTOR_INTEGRATION=1 race test with explicit -timeout=12m")
+	}
+
+	if !regexp.MustCompile(`(?m)^\t\$\(GOTEST\) -tags=integration -race -timeout=20m \./\.\.\.$`).MatchString(docsNormalizeEOL(makefileText)) {
+		return errors.New("makefile integration-test target must pass -timeout=20m with -tags=integration -race")
+	}
+	return nil
+}
+
+// TestCIBuildAndRaceTimeouts mirrors TestPrepareReleaseWorkflow by pinning the
+// job-level and per-package -race timeouts across ci.yml (build and
+// release-stamping) and Makefile (integration-test) and proving negative
+// mutations are rejected.
+func TestCIBuildAndRaceTimeouts(t *testing.T) {
+	ci := testsupport.ReadRepoText(t, ".github/workflows/ci.yml")
+	makefile := testsupport.ReadRepoText(t, "Makefile")
+	if err := checkCIBuildAndRaceTimeouts(ci, makefile); err != nil {
+		t.Fatal(err)
+	}
+
+	replaceOnce := func(t *testing.T, src, old, rep string) string {
+		t.Helper()
+		if strings.Count(src, old) != 1 {
+			t.Fatalf("expected 1 occurrence of %q, found %d", old, strings.Count(src, old))
+		}
+		return strings.Replace(src, old, rep, 1)
+	}
+
+	mutants := []struct {
+		name     string
+		ci       string
+		makefile string
+	}{
+		{
+			name:     "build_timeout_below_60",
+			ci:       replaceOnce(t, ci, "    timeout-minutes: 65\n", "    timeout-minutes: 45\n"),
+			makefile: makefile,
+		},
+		{
+			name:     "build_plain_race_drops_timeout_25m",
+			ci:       replaceOnce(t, ci, "run: go test -race -cover -count=1 -timeout=25m ./...", "run: go test -race -cover -count=1 -timeout=15m ./..."),
+			makefile: makefile,
+		},
+		{
+			name:     "build_client_cert_race_drops_timeout_25m",
+			ci:       replaceOnce(t, ci, "run: go test -race -count=1 -timeout=25m ./...", "run: go test -race -count=1 ./..."),
+			makefile: makefile,
+		},
+		{
+			name:     "release_stamping_timeout_below_20",
+			ci:       replaceOnce(t, ci, "  release-stamping:\n    runs-on: ubuntu-latest\n    timeout-minutes: 20\n", "  release-stamping:\n    runs-on: ubuntu-latest\n    timeout-minutes: 15\n"),
+			makefile: makefile,
+		},
+		{
+			name:     "release_stamping_drops_race_timeout",
+			ci:       replaceOnce(t, ci, "go test -race -count=1 -timeout=12m -v", "go test -race -count=1 -v"),
+			makefile: makefile,
+		},
+		{
+			name:     "makefile_integration_test_drops_timeout",
+			ci:       ci,
+			makefile: replaceOnce(t, makefile, "$(GOTEST) -tags=integration -race -timeout=20m ./...", "$(GOTEST) -tags=integration -race ./..."),
+		},
+	}
+	for _, tc := range mutants {
+		t.Run("rejects_"+tc.name, func(t *testing.T) {
+			if err := checkCIBuildAndRaceTimeouts(tc.ci, tc.makefile); err == nil {
+				t.Fatalf("checkCIBuildAndRaceTimeouts unexpectedly accepted mutant %q", tc.name)
+			}
+		})
+	}
+}
