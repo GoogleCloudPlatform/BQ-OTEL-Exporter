@@ -16,6 +16,7 @@ custom OCB and container builds today and upstream `otelcol-contrib` and standal
 
 ## Runbooks
 
+- [Quickstart & Evaluation Guide](../quickstart.md) — 1-page end-to-end BigQuery provisioning, Collector deployment (general OTLP/AI agents and high-volume logs), validation, smoke test, and sizing walkthrough.
 - [Quarantine Replay and DLQ](quarantine-replay-and-dlq.md) — Dead-letter inspection, dry-run validation, bounded rate-limited replay, idempotent deduplication, and error triage.
 - [Schema Validation and Backfill](schema-validation-and-backfill.md) — Live table/view/TVF schema conformance checks, partition/clustering verification, safe historical schema backfill and migration.
 - [Load Testbench and Sizing](load-testbench-and-sizing.md) — Synthetic OTLP trace/log/metric/GenAI load generation, Storage Write stream sizing, memory/CPU envelope tuning.

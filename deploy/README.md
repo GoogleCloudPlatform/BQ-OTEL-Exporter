@@ -28,6 +28,9 @@ comparison of the four deployment models:
 
 ## Quick Start
 
+For a 1-page end-to-end provisioning, deployment, smoke-test, and sizing
+walkthrough, see [`docs/quickstart.md`](../docs/quickstart.md).
+
 Both `deploy/terraform/` and the release-aligned deployment manifests
 (`deploy/helm/bigquery-otel-collector/Chart.yaml` `appVersion: "0.2.0"`,
 `values.yaml` `image.tag: "0.2.0"`, and `deploy/cloudrun/service.yaml`
