@@ -20848,6 +20848,9 @@ func TestPrepareReleaseWorkflow(t *testing.T) {
 	if job.RunsOn != "ubuntu-latest" {
 		t.Errorf("prepare job runs-on = %q, want ubuntu-latest", job.RunsOn)
 	}
+	if job.TimeoutMin < 45 {
+		t.Errorf("prepare job timeout-minutes = %d, want >= 45 so -race -count=1 ./... (-timeout=25m) does not time out", job.TimeoutMin)
+	}
 
 	// Both actions must use the same full-SHA pins as the release job.
 	checkoutPin := "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
@@ -20889,7 +20892,7 @@ func TestPrepareReleaseWorkflow(t *testing.T) {
 		"go mod verify",
 		"go mod tidy -diff",
 		"go vet ./...",
-		"go test -race -count=1 ./...",
+		"go test -race -count=1 -timeout=25m ./...",
 		"go install golang.org/x/vuln/cmd/govulncheck@v1.8.0",
 		"govulncheck ./...",
 		`^## \[`,
@@ -21031,7 +21034,7 @@ func TestPrepareReleaseWorkflowRejectsBrokenVulncheckGate(t *testing.T) {
 	yamlContinueOnErrorWF := parseMutatedPrepare(t, "        run: govulncheck ./...", "        continue-on-error: true\n        run: govulncheck ./...")
 	yamlCustomShellWF := parseMutatedPrepare(t, "        run: govulncheck ./...", "        shell: 'true {0}'\n        run: govulncheck ./...")
 	yamlEarlyExitWF := parseMutatedPrepare(t, "        run: govulncheck ./...", "        run: |\n          exit 0\n          govulncheck ./...")
-	yamlJobDefaultsShellWF := parseMutatedPrepare(t, "    timeout-minutes: 15\n", "    timeout-minutes: 15\n    defaults:\n      run:\n        shell: 'true {0}'\n")
+	yamlJobDefaultsShellWF := parseMutatedPrepare(t, "    timeout-minutes: 45\n", "    timeout-minutes: 45\n    defaults:\n      run:\n        shell: 'true {0}'\n")
 	yamlWorkflowDefaultsShellWF := parseMutatedPrepare(t, "jobs:\n", "defaults:\n  run:\n    shell: 'true {0}'\n\njobs:\n")
 	yamlScanWorkingDirectoryWF := parseMutatedPrepare(t, "        run: govulncheck ./...", "        working-directory: /tmp\n        run: govulncheck ./...")
 	yamlInstallShimWF := parseMutatedPrepare(t,

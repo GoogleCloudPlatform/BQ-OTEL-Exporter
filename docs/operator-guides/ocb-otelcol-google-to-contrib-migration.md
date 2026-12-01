@@ -1,7 +1,7 @@
 # OCB, Standalone otelcol-google, and Contrib Migration Guide
 
 The BigQuery exporter uses the identical `exporters: bigquery:` YAML
-configuration block and `v0alpha2` BigQuery table schema across custom builds
+configuration block and `v1.0.0` BigQuery table schema across custom builds
 today and upstream distributions after Contrib Alpha. Migrating between
 deployments requires zero collector pipeline YAML or BigQuery table changes.
 
@@ -16,8 +16,7 @@ OpenTelemetry Collector Builder (`ocb`).
 
 In a local checkout of this repository, [`example/otelcol-builder.yaml`](../../example/otelcol-builder.yaml)
 builds directly from source (`v0.0.0` with `path: .`). When building outside a
-local clone, replace that entry with the published module version (`v0.0.3`
-today, or `v0.1.0` once the donation baseline is tagged):
+local clone, replace that entry with the published module version (`v0.2.0`):
 
 ```yaml
 # otelcol-builder.yaml (remote module build without a local checkout)
@@ -25,8 +24,8 @@ receivers:
   - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver v0.165.0
 exporters:
   # Replace example/otelcol-builder.yaml's local v0.0.0 + path: . entry
-  # with v0.0.3 today, or v0.1.0 once the donation-baseline tag is published.
-  - gomod: github.com/GoogleCloudPlatform/BQ-OTEL-Exporter v0.0.3
+  # with the published v0.2.0 library tag.
+  - gomod: github.com/GoogleCloudPlatform/BQ-OTEL-Exporter v0.2.0
     name: bigqueryexporter
     import: github.com/GoogleCloudPlatform/BQ-OTEL-Exporter
 processors:
@@ -112,18 +111,18 @@ exporters:
       search_indexes: true
 ```
 
-The `v0alpha2` configuration schema (the `Config` struct) is the same Go type
-across all deployment modes. No configuration or schema migration is needed when
-switching binaries.
+The BigQuery exporter configuration schema (the `Config` struct) is the same Go
+type across all deployment modes. No configuration or schema migration is needed
+when switching binaries.
 
 ## Migration Path
 
 1. **Today (Pre-Contrib Alpha)**: Deploy with a custom OCB build
    (`example/otelcol-builder.yaml` for a local source checkout, or pinned to
-   published `v0.0.3` today / `v0.1.0` once tagged for remote module builds) or
-   the Cloud Run, GKE, and Helm deployment templates in `deploy/`.
+   published `v0.2.0` for remote module builds) or the Cloud Run, GKE, and Helm
+   deployment templates in `deploy/`.
 2. **Post-Contrib Alpha**: Switch the collector image or binary to upstream
    `otelcol-contrib` — or to standalone `otelcol-google` if accepted through its
    post-Alpha component-addition intake — while keeping the exact same
-   `exporters: bigquery:` pipeline YAML and `v0alpha2` BigQuery tables and
+   `exporters: bigquery:` pipeline YAML and `v1.0.0` BigQuery tables and
    companion views.

@@ -603,7 +603,7 @@ func renderHelmTemplateWithValuesErr(t *testing.T, templateName string, values m
 	var out bytes.Buffer
 	data := map[string]any{
 		"Release":  map[string]any{"Name": "bq-otel", "Namespace": "observability"},
-		"Chart":    map[string]any{"AppVersion": "0.1.0"},
+		"Chart":    map[string]any{"AppVersion": "0.2.0"},
 		"Template": map[string]any{"BasePath": helmChartDir + "/templates"},
 		"Values":   values,
 	}
@@ -1164,10 +1164,10 @@ var helmFreeformLabelMapKeys = map[string]bool{
 // accepted under exporters.bigquery by each released image version that
 // Chart.yaml's appVersion pins. Updating Chart.yaml appVersion requires adding
 // the corresponding image release's exporter key set here.
-var helmAppVersionExporterKeys = map[string]map[string]bool{
+var helmAppVersionExporterKeys = func() map[string]map[string]bool {
 	// Verified directly from v0.1.0 config.go plus Collector v0.164.0
 	// exporterhelper.QueueBatchConfig and configretry.BackOffConfig.
-	"0.1.0": {
+	v010 := map[string]bool{
 		"timeout":      true,
 		"project":      true,
 		"dataset":      true,
@@ -1290,8 +1290,30 @@ var helmAppVersionExporterKeys = map[string]map[string]bool{
 		"retry_on_failure.multiplier":           true,
 		"retry_on_failure.max_interval":         true,
 		"retry_on_failure.max_elapsed_time":     true,
-	},
-}
+	}
+	v020 := maps.Clone(v010)
+	for _, key := range []string{
+		"traces.partition_granularity",
+		"traces.clustering",
+		"traces.search_index.columns",
+		"traces.search_index.analyzer",
+		"logs.partition_granularity",
+		"logs.clustering",
+		"logs.synthesize_insert_id",
+		"logs.search_index.columns",
+		"logs.search_index.analyzer",
+		"metrics.partition_granularity",
+		"metrics.clustering",
+		"metrics.search_index.columns",
+		"metrics.search_index.analyzer",
+	} {
+		v020[key] = true
+	}
+	return map[string]map[string]bool{
+		"0.1.0": v010,
+		"0.2.0": v020,
+	}
+}()
 
 // renderedExporterKeyPaths walks every nested map under exporters.bigquery and
 // returns every leaf key path (stopping at free-form label maps, while still
@@ -1328,6 +1350,7 @@ func renderedExporterKeyPaths(section map[string]any) []string {
 // (deploy/cloudrun/service.yaml).
 var pinnedImageSchemaVersion = map[string]string{
 	"0.1.0": "v0alpha2",
+	"0.2.0": "v1.0.0",
 }
 
 func checkPinnedImageSchemaContract(
@@ -1449,8 +1472,9 @@ func TestHelmDefaultRenderMatchesChartAppVersion(t *testing.T) {
 		t.Errorf("values.yaml image.tag = %q, want %q matching Chart.yaml appVersion", tag, chart.AppVersion)
 	}
 
-	// Cross-check the 0.1.0 allowlist against docs/config-inventory.md so a
-	// post-0.1.0 exporter option cannot be added to the 0.1.0 allowlist by mistake.
+	// Cross-check versioned allowlists against docs/config-inventory.md so an
+	// option introduced in a later release cannot slip into an earlier allowlist,
+	// and verify the current appVersion allowlist covers every live inventory key.
 	inventorySince := configInventorySinceByKey(t)
 	for key := range helmAppVersionExporterKeys["0.1.0"] {
 		if strings.HasPrefix(key, "sending_queue.") || strings.HasPrefix(key, "retry_on_failure.") {
@@ -1463,6 +1487,29 @@ func TestHelmDefaultRenderMatchesChartAppVersion(t *testing.T) {
 		}
 		if since != "v0.0.1" && since != "v0.1.0" {
 			t.Errorf("helmAppVersionExporterKeys[\"0.1.0\"] lists %q (introduced in %s), which did not exist in v0.1.0", key, since)
+		}
+	}
+	for key := range helmAppVersionExporterKeys["0.2.0"] {
+		if strings.HasPrefix(key, "sending_queue.") || strings.HasPrefix(key, "retry_on_failure.") {
+			continue
+		}
+		since, ok := inventorySince[key]
+		if !ok {
+			t.Errorf("helmAppVersionExporterKeys[\"0.2.0\"] lists unknown exporter key %q", key)
+			continue
+		}
+		if since != "v0.0.1" && since != "v0.1.0" && since != "v0.2.0" {
+			t.Errorf("helmAppVersionExporterKeys[\"0.2.0\"] lists %q (introduced in %s), which did not exist in v0.2.0", key, since)
+		}
+	}
+	for key, since := range inventorySince {
+		if key == "sending_queue" || key == "retry_on_failure" {
+			continue
+		}
+		if since == "v0.0.1" || since == "v0.1.0" || since == "v0.2.0" {
+			if !helmAppVersionExporterKeys["0.2.0"][key] {
+				t.Errorf("docs/config-inventory.md key %q (since %s) is missing from helmAppVersionExporterKeys[\"0.2.0\"]", key, since)
+			}
 		}
 	}
 
@@ -1525,9 +1572,9 @@ func TestHelmDefaultRenderMatchesChartAppVersion(t *testing.T) {
 			t.Fatalf("exporters.bigquery.logs is %T, want map[string]any", mutatedSection["logs"])
 		}
 		logsMap["synthesize_insert_id"] = true
-		err := checkExporterSectionMatchesAppVersion(chart.AppVersion, mutatedSection)
+		err := checkExporterSectionMatchesAppVersion("0.1.0", mutatedSection)
 		if err == nil || !strings.Contains(err.Error(), "logs.synthesize_insert_id") {
-			t.Fatalf("checkExporterSectionMatchesAppVersion with injected logs.synthesize_insert_id = %v, want error naming logs.synthesize_insert_id", err)
+			t.Fatalf("checkExporterSectionMatchesAppVersion(0.1.0) with injected logs.synthesize_insert_id = %v, want error naming logs.synthesize_insert_id", err)
 		}
 
 		tracesMap, ok := mutatedSection["traces"].(map[string]any)
@@ -1536,9 +1583,15 @@ func TestHelmDefaultRenderMatchesChartAppVersion(t *testing.T) {
 		}
 		tracesMap["partition_granularity"] = "HOUR"
 		logsMap["search_index"] = map[string]any{"analyzer": "LOG_ANALYZER"}
-		err = checkExporterSectionMatchesAppVersion(chart.AppVersion, mutatedSection)
+		err = checkExporterSectionMatchesAppVersion("0.1.0", mutatedSection)
 		if err == nil || !strings.Contains(err.Error(), "traces.partition_granularity") || !strings.Contains(err.Error(), "logs.search_index.analyzer") {
-			t.Fatalf("checkExporterSectionMatchesAppVersion with injected layout/search keys = %v, want error naming traces.partition_granularity and logs.search_index.analyzer", err)
+			t.Fatalf("checkExporterSectionMatchesAppVersion(0.1.0) with injected layout/search keys = %v, want error naming traces.partition_granularity and logs.search_index.analyzer", err)
+		}
+
+		tracesMap["future_option"] = true
+		err = checkExporterSectionMatchesAppVersion(chart.AppVersion, mutatedSection)
+		if err == nil || !strings.Contains(err.Error(), "traces.future_option") {
+			t.Fatalf("checkExporterSectionMatchesAppVersion(%q) with injected traces.future_option = %v, want error naming traces.future_option", chart.AppVersion, err)
 		}
 	})
 
@@ -1603,9 +1656,18 @@ func TestPinnedImageSchemaMatchesRepoOrDocumentedSkew(t *testing.T) {
 	})
 
 	t.Run("negative control rejects undocumented schema skew in any deploy doc", func(t *testing.T) {
-		for path := range deployDocs {
+		skewNotice := "0.1.0 image writes v0alpha2 against v1.0.0 tables; build from the same revision"
+		skewDocs := map[string]string{
+			"deploy/README.md":             skewNotice,
+			helmChartDir + "/values.yaml":  skewNotice,
+			"deploy/cloudrun/service.yaml": skewNotice,
+		}
+		if err := checkPinnedImageSchemaContract("0.1.0", schema.Version, pinnedImageSchemaVersion, skewDocs); err != nil {
+			t.Fatalf("explicitly documented skew fixture failed: %v", err)
+		}
+		for path := range skewDocs {
 			t.Run(path, func(t *testing.T) {
-				incomplete := maps.Clone(deployDocs)
+				incomplete := maps.Clone(skewDocs)
 				incomplete[path] = "# no schema skew notice here"
 				err := checkPinnedImageSchemaContract("0.1.0", schema.Version, pinnedImageSchemaVersion, incomplete)
 				if err == nil || !strings.Contains(err.Error(), path) {

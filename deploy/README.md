@@ -28,41 +28,32 @@ comparison of the four deployment models:
 
 ## Quick Start
 
-> **Important (Schema Skew on Unreleased Revisions)**: At this revision,
-> `deploy/terraform/` provisions **`v1.0.0`** BigQuery tables (stamped with
-> `otel_schema_*` labels `1.0.0/default`), whereas the pinned `0.1.0` collector
-> release image in `deploy/helm/bigquery-otel-collector/values.yaml`
-> (`Chart.yaml` `appVersion: "0.1.0"`) and `deploy/cloudrun/service.yaml` writes
-> **`v0alpha2`**. Because `auto_create.tables` is `false` on both deployment
-> paths, running the `0.1.0` release image against `deploy/terraform/` tables
-> fails closed at startup during schema validation. Until the next tagged
-> release bumps the pinned image tags, operators deploying from this revision
-> **must build and push a collector image from the same revision** (and override
-> `image.repository`/`image.tag` in Helm or `image` in
-> `deploy/cloudrun/service.yaml`), or check out the `v0.1.0` tag to deploy with
-> the `0.1.0` release image.
+Both `deploy/terraform/` and the release-aligned deployment manifests
+(`deploy/helm/bigquery-otel-collector/Chart.yaml` `appVersion: "0.2.0"`,
+`values.yaml` `image.tag: "0.2.0"`, and `deploy/cloudrun/service.yaml`
+`:0.2.0`) target the **`v1.0.0`** BigQuery table contract (`otel_schema_*`
+labels `1.0.0/default`). If upgrading from a historical `0.1.0` (`v0alpha2`)
+deployment, follow [`docs/migration.md#v0alpha2--v100`](../docs/migration.md#v0alpha2--v100)
+before pointing collectors at `v1.0.0` tables.
 
 ### Kubernetes / GKE with Helm
 
 Requires Helm v3.4+ (`>= 3.4.0`).
 
-Override `image.repository` and `image.tag` to point at a collector image
-built from the same revision as `deploy/terraform/` (`v1.0.0`); the chart's
-pinned `0.1.0` tag writes `v0alpha2` and fails startup validation against
-`v1.0.0` tables.
+The chart defaults to `appVersion: "0.2.0"` / `image.tag: "0.2.0"` matching
+`deploy/terraform/` (`v1.0.0`), or you can override `image.repository` and
+`image.tag` to deploy a custom image built from source.
 
 ```bash
-# Provision BigQuery tables first (v1.0.0 at this revision)
+# Provision BigQuery tables first (v1.0.0)
 cd deploy/terraform
 terraform init
 terraform apply -var="project_id=my-project"
 
-# Install the collector using an image built from the same revision
+# Install the collector using the release image (or override image.repository / image.tag)
 helm install otel-collector deploy/helm/bigquery-otel-collector \
   --set bigquery.project=my-project \
-  --set bigquery.dataset=otel \
-  --set image.repository=us-central1-docker.pkg.dev/my-project/otel/bq-otel-collector \
-  --set image.tag=dev
+  --set bigquery.dataset=otel
 ```
 
 Helm chart defaults (`deploy/helm/bigquery-otel-collector/values.yaml` and `templates/deployment.yaml`):
@@ -74,17 +65,17 @@ Helm chart defaults (`deploy/helm/bigquery-otel-collector/values.yaml` and `temp
 
 ### Cloud Run
 
-Update `spec.template.spec.containers[0].image` in `deploy/cloudrun/service.yaml`
-to a collector image built from the same revision as `deploy/terraform/`
-(`v1.0.0`); the manifest's pinned `0.1.0` tag writes `v0alpha2` and fails
-startup validation against `v1.0.0` tables.
+Copy the `0.2.0` release image into Artifact Registry (see the `gcrane cp`
+command in `deploy/cloudrun/service.yaml`) or update
+`spec.template.spec.containers[0].image` to your custom image matching
+`deploy/terraform/` (`v1.0.0`).
 
 ```bash
-# Provision BigQuery and IAM (v1.0.0 at this revision)
+# Provision BigQuery and IAM (v1.0.0)
 cd deploy/terraform
 terraform apply -var="project_id=my-project"
 
-# Deploy the collector (after updating image to a same-revision build)
+# Deploy the collector (after copying or pushing the 0.2.0 image to Artifact Registry)
 gcloud run services replace deploy/cloudrun/service.yaml
 ```
 

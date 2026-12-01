@@ -11,7 +11,7 @@ dist:
   name: otelcol-bq
   description: OpenTelemetry Collector with the BigQuery exporter
   output_path: ./otelcol-bq-dist
-  version: 0.1.0-dev
+  version: 0.2.0-dev
 
 receivers:
   - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver v0.165.0

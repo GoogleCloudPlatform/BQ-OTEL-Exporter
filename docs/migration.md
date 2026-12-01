@@ -153,7 +153,7 @@ donated, the first contrib release) that writes it.
 | --- | --- | --- | --- |
 | `v0alpha2` | v0.0.1 | initial tagged contract | legacy pre-v1 layout with `*_schema` sidecars, per-row `schema_version`, `record_fingerprint`, and 7-field `payload_refs` |
 | `v0alpha3` | unreleased (`v1.0.0-candidate`) | breaking alpha cutover (`otel_schema_*` labels `0.3.0/default`) | See [`v0alpha3` → `v1.0.0`](#v0alpha3--v100) below. |
-| `v1.0.0` | unreleased | frozen v1 schema contract (`otel_schema_*` labels `1.0.0/default`) | Zero-rewrite label promotion from `v0alpha3`; full cutover from `v0alpha2` via [`v0alpha2` → `v1.0.0`](#v0alpha2--v100). |
+| `v1.0.0` | v0.2.0 | frozen v1 schema contract (`otel_schema_*` labels `1.0.0/default`) | Zero-rewrite label promotion from `v0alpha3`; full cutover from `v0alpha2` via [`v0alpha2` → `v1.0.0`](#v0alpha2--v100). |
 
 ### Upgrading across a schema version change
 
@@ -236,11 +236,13 @@ existing tables in place.
 
 **Cutover and backfill steps**
 
-1. **Align collector and Terraform revisions**: At unreleased revisions carrying
-   `v1.0.0`, `deploy/terraform/` provisions `v1.0.0` tables while the
-   pinned `0.1.0` release image writes `v0alpha2` and fails closed at startup
-   when `auto_create.tables` is `false`. Build and push a collector image from
-   the matching revision (see [`deploy/README.md`](../deploy/README.md#quick-start)).
+1. **Align collector and Terraform revisions**: From `v0.2.0` onward,
+   `deploy/terraform/`, Helm (`Chart.yaml` / `values.yaml`), and
+   `deploy/cloudrun/service.yaml` all target `v1.0.0`. Historical `0.1.0`
+   release images write `v0alpha2` and fail closed at startup against
+   `v1.0.0` tables when `auto_create.tables` is `false`; upgrade to `0.2.0` (or
+   build and push a collector image from the matching revision, see
+   [`deploy/README.md`](../deploy/README.md#quick-start)).
 2. **Provision fresh `v1.0.0` tables**: Create the `v1.0.0` tables in a new
    dataset or under new table names (`traces.table`, `logs.table`,
    `metrics.table`, `quarantine.table`) using `auto_create.tables: true` or the

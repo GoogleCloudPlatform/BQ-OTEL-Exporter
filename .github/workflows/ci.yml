@@ -17,11 +17,11 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    # The race-enabled test suite runs twice here (plain, then with a client
-    # certificate advertised), which can push the Linux build past the former
-    # 15-minute limit on slower hosted runners. Leave headroom so healthy runs
-    # are not cancelled during the second pass.
-    timeout-minutes: 30
+    # The race-enabled test suite runs twice here (plain with -cover, then with
+    # a client certificate advertised), and large contract packages exceed Go's
+    # default 10m per-package timeout under -race. Allow 45 minutes overall so
+    # healthy runs are not cancelled during the second pass.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # CI runs on the patched Go release that release.yml and example/Dockerfile
@@ -68,7 +68,7 @@ jobs:
         # parity cases fail closed instead of silently skipping.
         env:
           REPOCHECK_REQUIRE_GAWK: '1'
-        run: go test -race -cover -count=1 ./...
+        run: go test -race -cover -count=1 -timeout=25m ./...
       - name: Test with a client certificate advertised in the environment
         # The unit-test binaries clear this setting before they build any Google
         # client, so a workstation or runner that exports it cannot change the
@@ -76,7 +76,7 @@ jobs:
         # credential or mTLS environment.
         env:
           GOOGLE_API_USE_CLIENT_CERTIFICATE: 'true'
-        run: go test -race -count=1 ./...
+        run: go test -race -count=1 -timeout=25m ./...
       - name: Validate Helm chart templates
         run: |
           set -euo pipefail
@@ -270,7 +270,7 @@ jobs:
       BQ_PROJECT: my-project
       BQ_DATASET: otel
       BQ_LOCATION: US
-      IMAGE: bq-otel-collector:0.1.0-dev
+      IMAGE: bq-otel-collector:0.2.0-dev
       # Track when upstream otel/opentelemetry-collector-contrib first includes bigqueryexporter.
       # Empty means upstream releases up to STOCK_IMAGE do not yet ship the exporter and must reject the example.
       STOCK_IMAGE: otel/opentelemetry-collector-contrib:0.165.0@sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea

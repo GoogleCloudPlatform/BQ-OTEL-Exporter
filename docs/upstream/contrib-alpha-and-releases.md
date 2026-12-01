@@ -2,7 +2,7 @@
 
 Status: draft. Nothing on this page has been filed upstream. Contrib files are
 cited at the commit pinned in [contrib-pr-staging.md](contrib-pr-staging.md#pinned-references)
-(`87eb65f5e96d9d70315ee401515c330c105d2a63`).
+(`e70e729ba001613ee170c5afb025d51546416b20`).
 
 This page stages the last two steps of the donation:
 
@@ -271,10 +271,10 @@ exporters:
 The full option reference covers credentials, dataset and table creation,
 write tuning, structural limits, quarantine, payload offload to Cloud Storage,
 and redaction. See the
-[library README](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.1.0/README.md#configuration),
-the [configuration inventory](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.1.0/docs/config-inventory.md)
+[library README](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/README.md#configuration),
+the [configuration inventory](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/docs/config-inventory.md)
 (stability levels and defaults), and the
-[migration guide](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.1.0/docs/migration.md)
+[migration guide](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/docs/migration.md)
 (deprecation rules and schema versions).
 
 ## Delivery semantics
@@ -292,7 +292,7 @@ library documents the read-time deduplication views for that case.
 - **Row and append request size limits.** Storage Write API enforces a `10 MB` (`10,000,000`-byte) `AppendRows` request limit. Validation requires `write.max_request_bytes` (default `8388608` / `8 MiB`) to remain below `10 MB`, `write.max_row_bytes <= write.max_request_bytes`, and `write.max_inflight_bytes >= write.max_request_bytes`. Individual serialized rows exceeding `write.max_row_bytes` are rejected; enable `offload.enabled: true` for large prompt or log payloads.
 - **Control-plane IAM for `auto_create` vs. steady-state least privilege.** Steady-state exporting with `auto_create.*` disabled needs only read metadata (`bigquery.datasets.get`, `bigquery.tables.get`, read scope) and `bigquery.tables.updateData`. Enabling `auto_create.dataset`, `auto_create.tables`, `auto_create.companion_views`, or `auto_create.search_indexes` upgrades the metadata scope to full BigQuery and requires creation/update/index/job IAM (`bigquery.datasets.create`, `bigquery.tables.create`, `bigquery.tables.update`, `bigquery.tables.createIndex`, `bigquery.jobs.create`).
 - **Loopback guard on `endpoint.insecure` and `endpoint.without_authentication`.** Validation rejects `endpoint.insecure: true` and `endpoint.without_authentication: true` unless `endpoint.url` is set and resolves to a loopback address, and rejects combining `endpoint.without_authentication: true` with `auto_create.dataset`, `auto_create.tables`, or `auto_create.search_indexes`.
-- **Cost drivers.** Primary cost drivers are Storage Write API ingestion bytes, BigQuery table and search-index storage, Cloud Storage operations/storage when `offload.enabled` is on, and unpruned scans missing partition filters (`start_time` on `otel_spans`, `timestamp` on `otel_logs` and `otel_metrics`, `ingest_time` on `otel_quarantine`). See the [cost estimation guide](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.1.0/docs/cost-estimation.md).
+- **Cost drivers.** Primary cost drivers are Storage Write API ingestion bytes, BigQuery table and search-index storage, Cloud Storage operations/storage when `offload.enabled` is on, and unpruned scans missing partition filters (`start_time` on `otel_spans`, `timestamp` on `otel_logs` and `otel_metrics`, `ingest_time` on `otel_quarantine`). See the [cost estimation guide](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/docs/cost-estimation.md).
 - **Redaction is off by default.** Client-side PII/secret redaction (`redaction.enabled`) defaults to `false`; enable `redaction.enabled: true` before exporting unscreened prompts, secrets, or sensitive attributes.
 
 ## Feature gates
@@ -305,7 +305,7 @@ Queue batching and persistent-queue behavior depend on the OpenTelemetry Collect
 ### cmd/otelcontribcol/builder-config.yaml
 
 `docs/new-components.md` line 219 says to add the component to this file.
-Insert it between lines 79 and 80:
+Insert it between lines 78 and 79:
 
 ```diff
    - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/exporter/azuremonitorexporter v0.159.0
@@ -314,13 +314,14 @@ Insert it between lines 79 and 80:
 ```
 
 The neighbouring entries carry v0.159.0 at the pinned commit, while the
-`contrib-base` module set in `versions.yaml` at that commit is at v0.163.0
-(line 12; rebased checkouts advance `contrib-base`, e.g. v0.164.0+). Use the
+`contrib-base` module set in `versions.yaml` at that commit is at v0.166.0
+(line 12; `stable-base` is at `v1.5.0`, line 6). Use the
 version that the neighbouring entries carry at filing time. Then run
-`make generate` and `make genotelcontribcol` (`docs/new-components.md` lines
-220-222), and check that `cmd/otelcontribcol/components.go` imports the
-component: checkdoc and checkmetadata read that file (`COMP_REL_PATH`,
-Makefile:12).
+`make generate`, `make gendistributions`, and `make genotelcontribcol`
+(`docs/new-components.md` lines 220-222), and check that
+`cmd/otelcontribcol/components.go` imports the component and
+`reports/distributions/contrib.yaml` includes `- bigquery`: checkdoc and
+checkmetadata read `components.go` (`COMP_REL_PATH`, Makefile:12).
 
 ### Testing harness
 
@@ -390,16 +391,16 @@ added to the contrib release `manifest.yaml` to be part of the distributed
 binaries and images.
 
 The manifest was read at releases commit
-[`fa7050c4b41e762f0d986b491438bf46bd3a6005`](https://github.com/open-telemetry/opentelemetry-collector-releases/blob/fa7050c4b41e762f0d986b491438bf46bd3a6005/distributions/otelcol-contrib/manifest.yaml)
-(2026-10-22). There, the distribution version is 0.163.1 (line 5), and the
-contrib modules are at v0.163.0. In
+[`8d961f25bcc4626a4e5e86eb0b516154f000684d`](https://github.com/open-telemetry/opentelemetry-collector-releases/blob/8d961f25bcc4626a4e5e86eb0b516154f000684d/distributions/otelcol-contrib/manifest.yaml)
+(2026-11-30). There, the distribution version is 0.166.0 (line 5), and the
+contrib modules are at v0.166.0. In
 `distributions/otelcol-contrib/manifest.yaml`, insert the component between
 lines 65 and 66:
 
 ```diff
-   - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/exporter/azuremonitorexporter v0.163.0
+   - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/exporter/azuremonitorexporter v0.166.0
 +  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/exporter/bigqueryexporter <first-contrib-release-with-alpha>
-   - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/exporter/bmchelixexporter v0.163.0
+   - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/exporter/bmchelixexporter v0.166.0
 ```
 
 Replace `<first-contrib-release-with-alpha>` with the version that the other
@@ -442,7 +443,7 @@ and enters a contrib release.
 > (`v0.0.2` at `77dcaea05770` and `v0.0.3` at `96567c08`, outside CI; see
 > [contrib-pr-staging.md](contrib-pr-staging.md#historical-20-gate-pre-release-dry-run-table))
 > exercised the contrib Makefile and lint targets ahead of the repeatable
-> `v0.1.0` CI verification tracked in
+> `v0.1.0` / `v0.2.0` CI verification tracked in
 > [#36](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/36).
 
 ## Evidence-Driven Upstream Graduation (`development` -> `alpha` -> `beta` -> `stable`)
@@ -460,16 +461,16 @@ from upstream `beta` and `stable` labels.
 
 ### Stage 1: `development` -> `alpha` (PRs 1–3)
 
-- **Shipped pre-release baselines (`development`)**: `v0.0.1` (2026-11-03), `v0.0.2` (2026-11-05, `go 1.26.0` alignment), and `v0.0.3` (2026-11-05, operator runbooks, cross-OS CI, and `testbed` staging).
+- **Shipped pre-release baselines (`development`)**: `v0.0.1` (2026-11-03), `v0.0.2` (2026-11-05, `go 1.26.0` alignment), `v0.0.3` (2026-11-05, operator runbooks, cross-OS CI, and `testbed` staging), and `v0.1.0` (2026-11-09, pre-cutover `v0alpha2` library release).
 - **Pre-donation external usage (`docs/new-components.md`)**: Prior component usage outside `opentelemetry-collector-contrib` (via custom OCB builds or standalone library deployments) recorded in the [evidence log](#adopter-and-production-exposure-evidence-log-42) before filing the donation issue.
-- **Alpha exit criteria**: Tagged `v0.1.0` donation baseline ([#32](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/32)) with clean `govulncheck` ([#33](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/33)), deterministic load testbench ([#34](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/34)), passing live BigQuery integration ([#35](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/35)), 20/20 contrib gates verified against `v0.1.0` ([#36](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/36)), hermetic `testbed` harness wired ([#37](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/37)), verified self-telemetry documentation ([#38](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/38)), and at least three active OpenTelemetry-member codeowners including a cross-company Collector sponsor ([#23](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/23)).
+- **Alpha exit criteria**: Tagged `v0.2.0` donation baseline ([#32](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/32)) with clean `govulncheck` ([#33](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/33)), deterministic load testbench ([#34](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/34)), passing live BigQuery integration ([#35](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/35)), contrib gates verified against `v0.2.0` ([#36](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/36)), hermetic `testbed` harness wired ([#37](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/37)), verified self-telemetry documentation ([#38](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/38)), and at least three active OpenTelemetry-member codeowners including a cross-company Collector sponsor ([#23](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/23)).
 
 ### Stage 2: `alpha` -> `beta` (Evidence-Gated)
 
 Promotion from `alpha` to `beta` is requested only after real production exposure and documentation readiness are demonstrated:
 
 - **Production exposure ([#42](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/42))**: Documented real-world deployments across `otelcol-contrib`, custom OCB builds, or standalone collector distributions recorded in the evidence log below, plus sustained responsive codeowner triage on issues and pull requests.
-- **Configuration & documentation readiness**: Complete configuration surface inventory and deprecation policy ([#41](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/41)), known limitations/misuse, GCP deployment guidance, and Collector feature-gate documentation ([#43](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/43)), and optional table-schema compatibility policy if promoted beyond `v0alpha2` ([#40](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/40)).
+- **Configuration & documentation readiness**: Complete configuration surface inventory and deprecation policy ([#41](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/41)), known limitations/misuse, GCP deployment guidance, and Collector feature-gate documentation ([#43](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/43)), and the frozen `v1.0.0` table-schema compatibility policy shipped in `v0.2.0` ([#40](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/40)).
 - **Measured performance baseline**: Single-collector measurements in [`docs/benchmarks/v0.1.0-performance-envelope.md`](../benchmarks/v0.1.0-performance-envelope.md) establish `10,404` spans/s, `9,594` logs/s, and `9,185` metric points/s against the live BigQuery Storage Write API (`86.8 MiB` peak RSS, `0` goroutine leaks) and `27,896` spans/s, `28,983` logs/s, and `23,544` metric points/s against `bqfake` (`stream_pool_size=4`); higher multi-stream figures are horizontal scale targets rather than single-instance baselines.
 
 ### Stage 3: `beta` -> `stable`
@@ -493,4 +494,4 @@ requesting `beta` promotion). Submit new reports using
 | --- | --- | --- | --- | --- | --- |
 | `2026-10-25` | Standalone Go library (`cmd/bq-otel-testbench`) & historical pre-`v0.1.0` custom OCB (`oteltestbedcol`, pre-donation) | `v0.1.0` candidate (pre-tag baseline) | 4-profile `cmd/bq-otel-testbench` live BigQuery suite (`10,404` spans/s, `9,594` logs/s, `9,185` metric pts/s; `86.8 MiB` RSS; `0` data loss); `2026-11-08` historical pre-`v0.1.0` `USE_LOCAL_REPLACE=1` custom OCB `oteltestbedcol` loopback mock suite (`~9.9k` items/s, `133–134 MiB` RAM Max) | `US` multi-region (`HOUR` trace / `DAY` log & metric partitioning + clustering) & loopback mock receiver/backend | [`v0.1.0-performance-envelope.md`](../benchmarks/v0.1.0-performance-envelope.md) & [`contrib-testbed-staging.md`](contrib-testbed-staging.md) |
 | `2026-11-09` | Standalone Go library & custom OCB collector distribution (`example/otelcol-builder.yaml`, pre-donation) | `v0.1.0` candidate (`main` pre-tag verification) | 12-suite `-tags=integration` live BigQuery + GCS verification (Storage Write API `_default` stream, DLQ/quarantine replay with regional `Location` resolution, Dataform/Looker/Grafana SQL parity, 279-span / 9-trace 16-hop `tvf_gen_ai_agent_trajectory` `~1.2s–1.35s` across `9` stages in commit `3120079` vs `< 15s` / `< 100`-stage SLO bound) & `ci.yml` `collector-example` OCB build/validate check | `US` & `EU` multi-regions (`HOUR` trace / `DAY` log & metric partitioning + clustering + `require_partition_filter`) | [`live-integration.yml`](../../.github/workflows/live-integration.yml) & [`ci.yml`](../../.github/workflows/ci.yml) |
-| _Ongoing (`alpha`)_ | _Upstream `otelcol-contrib` or custom OCB adopter deployments (`alpha`)_ | _`v0.1.0`+ / `otelcol-contrib`_ | _Production `traces`, `logs`, and `metrics` workloads (`>= 1` release cycle; issue template + alpha milestone tracking)_ | _Reporter-specified BigQuery region & partitioning_ | [`alpha_exposure_report.yml`](../../.github/ISSUE_TEMPLATE/alpha_exposure_report.yml) & [#23](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/23) |
+| _Ongoing (`alpha`)_ | _Upstream `otelcol-contrib` or custom OCB adopter deployments (`alpha`)_ | _`v0.2.0`+ / `otelcol-contrib`_ | _Production `traces`, `logs`, and `metrics` workloads (`>= 1` release cycle; issue template + alpha milestone tracking)_ | _Reporter-specified BigQuery region & partitioning_ | [`alpha_exposure_report.yml`](../../.github/ISSUE_TEMPLATE/alpha_exposure_report.yml) & [#23](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/23) |

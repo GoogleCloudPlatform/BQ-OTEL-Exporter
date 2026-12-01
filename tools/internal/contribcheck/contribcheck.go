@@ -46,10 +46,10 @@ const (
 	// LibraryPath is the module that the component wraps.
 	LibraryPath = "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 	// LibraryVersion is the library release that the component requires.
-	LibraryVersion = "v0.1.0"
+	LibraryVersion = "v0.2.0"
 	// PinnedCommit is the opentelemetry-collector-contrib commit whose
 	// Makefiles, configuration files, and templates the drafts cite.
-	PinnedCommit = "87eb65f5e96d9d70315ee401515c330c105d2a63"
+	PinnedCommit = "e70e729ba001613ee170c5afb025d51546416b20"
 	// ContribGoVersion is the go directive of the contrib root go.mod at
 	// PinnedCommit. The gotidy recipe passes the root go directive to
 	// `go mod tidy -compat`.
@@ -968,7 +968,7 @@ type Gate struct {
 	// Status says how far contribcheck can establish the gate.
 	Status Status
 	// InIssue reports whether the gate is one of the fifteen listed in
-	// item 5.6 of the v0.1.0 milestone issue. The others come from the
+	// item 5.6 of the milestone issue. The others come from the
 	// first-PR checklist of docs/new-components.md at PinnedCommit.
 	InIssue bool
 }
@@ -977,21 +977,21 @@ type Gate struct {
 // of the milestone issue in its order, then the checklist gates it omits.
 func Gates() []Gate {
 	return []Gate{
-		{Target: "checkdoc", Source: "Makefile:663", Recipe: `$(CHECKFILE) --project-path $(CURDIR) --component-rel-path $(COMP_REL_PATH) --module-name $(MOD_NAME) --file-name "README.md"`, Status: StaticPrecondition, InIssue: true},
-		{Target: "checkmetadata", Source: "Makefile:668", Recipe: `$(CHECKFILE) --project-path $(CURDIR) --component-rel-path $(COMP_REL_PATH) --module-name $(MOD_NAME) --file-name "metadata.yaml"`, Status: StaticPrecondition, InIssue: true},
-		{Target: "checkapi", Source: "Makefile:672", Recipe: `$(CHECKAPI) -folder . -config .checkapi.yaml`, Status: StaticPrecondition, InIssue: true},
-		{Target: "goporto", Source: "Makefile:261", Recipe: `$(PORTO) -w --include-internal --skip-dirs "^cmd$$" ./`, Status: StaticPrecondition, InIssue: true},
-		{Target: "crosslink", Source: "Makefile:767", Recipe: `$(CROSSLINK) --root=$(shell pwd) --prune`, Status: NeedsCheckout, InIssue: true},
-		{Target: "tidylist", Source: "Makefile:157", Recipe: `$(CROSSLINK) tidylist`, Status: NeedsCheckout, InIssue: true},
-		{Target: "gotidy", Source: "Makefile:169", Recipe: `$(GOCMD) mod tidy -compat=$(GO_COMPAT_VERSION)`, Status: StaticPrecondition, InIssue: true},
-		{Target: "genotelcontribcol", Source: "Makefile:501", Recipe: `$(BUILDER) --skip-compilation --config cmd/otelcontribcol/builder-config-replaced.yaml`, Status: NeedsCheckout, InIssue: true},
+		{Target: "checkdoc", Source: "Makefile:676", Recipe: `$(CHECKFILE) --project-path $(CURDIR) --component-rel-path $(COMP_REL_PATH) --module-name $(MOD_NAME) --file-name "README.md"`, Status: StaticPrecondition, InIssue: true},
+		{Target: "checkmetadata", Source: "Makefile:681", Recipe: `$(CHECKFILE) --project-path $(CURDIR) --component-rel-path $(COMP_REL_PATH) --module-name $(MOD_NAME) --file-name "metadata.yaml"`, Status: StaticPrecondition, InIssue: true},
+		{Target: "checkapi", Source: "Makefile:685", Recipe: `$(CHECKAPI) -folder . -config .checkapi.yaml`, Status: StaticPrecondition, InIssue: true},
+		{Target: "goporto", Source: "Makefile:273", Recipe: `$(PORTO) -w --include-internal --skip-dirs "^cmd$$" ./`, Status: StaticPrecondition, InIssue: true},
+		{Target: "crosslink", Source: "Makefile:779", Recipe: `$(CROSSLINK) --root=$(shell pwd) --prune`, Status: NeedsCheckout, InIssue: true},
+		{Target: "tidylist", Source: "Makefile:169", Recipe: `$(CROSSLINK) tidylist`, Status: NeedsCheckout, InIssue: true},
+		{Target: "gotidy", Source: "Makefile:181", Recipe: `$(GOCMD) mod tidy -compat=$(GO_COMPAT_VERSION)`, Status: StaticPrecondition, InIssue: true},
+		{Target: "genotelcontribcol", Source: "Makefile:514", Recipe: `$(BUILDER) --skip-compilation --config cmd/otelcontribcol/builder-config-replaced.yaml`, Status: NeedsCheckout, InIssue: true},
 		{Target: "generate", Source: "Makefile.Common:320", Recipe: `$(MAKE) for-all CMD="$(GOCMD) generate ./..."`, Status: StaticPrecondition, InIssue: true},
-		{Target: "multimod-verify", Source: "Makefile:751", Recipe: `$(MULTIMOD) verify`, Status: NeedsCheckout, InIssue: true},
-		{Target: "generate-gh-issue-templates", Source: "Makefile:790", Recipe: `$(GITHUBGEN) issue-templates`, Status: NeedsCheckout, InIssue: true},
-		{Target: "gengithub", Source: "Makefile:446", Recipe: `$(GITHUBGEN) $(GITHUBGEN_ARGS)`, Status: NeedsCheckout, InIssue: true},
-		{Target: "genlabels", Source: "Makefile:127", Recipe: `@echo "# This file is auto-generated. Do not edit manually." > .github/component_labels.txt`, Status: NeedsCheckout, InIssue: true},
-		{Target: "gencodecov", Source: "Makefile:455", Recipe: `cd $(SRC_ROOT)/cmd/codecovgen && go run . --base-prefix github.com/open-telemetry/opentelemetry-collector-contrib`, Status: NeedsCheckout, InIssue: true},
+		{Target: "multimod-verify", Source: "Makefile:763", Recipe: `$(MULTIMOD) verify`, Status: NeedsCheckout, InIssue: true},
+		{Target: "generate-gh-issue-templates", Source: "Makefile:802", Recipe: `$(GITHUBGEN) issue-templates`, Status: NeedsCheckout, InIssue: true},
+		{Target: "gengithub", Source: "Makefile:459", Recipe: `$(GITHUBGEN) $(GITHUBGEN_ARGS)`, Status: NeedsCheckout, InIssue: true},
+		{Target: "genlabels", Source: "Makefile:139", Recipe: `@echo "# This file is auto-generated. Do not edit manually." > .github/component_labels.txt`, Status: NeedsCheckout, InIssue: true},
+		{Target: "gencodecov", Source: "Makefile:468", Recipe: `cd $(SRC_ROOT)/cmd/codecovgen && go run . --base-prefix github.com/open-telemetry/opentelemetry-collector-contrib`, Status: NeedsCheckout, InIssue: true},
 		{Target: "addlicense", Source: "Makefile.Common:124", Recipe: `ADDLICENSE_CMD := $(ADDLICENSE) -s=only -y "" -c "The OpenTelemetry Authors"`, Status: StaticPrecondition, InIssue: true},
-		{Target: "genoteltestbedcol", Source: "Makefile:519", Recipe: `$(BUILDER) --skip-compilation --config cmd/oteltestbedcol/builder-config-replaced.yaml`, Status: NeedsCheckout, InIssue: false},
+		{Target: "genoteltestbedcol", Source: "Makefile:532", Recipe: `$(BUILDER) --skip-compilation --config cmd/oteltestbedcol/builder-config-replaced.yaml`, Status: NeedsCheckout, InIssue: false},
 	}
 }
