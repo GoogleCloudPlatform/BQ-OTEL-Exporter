@@ -7666,6 +7666,39 @@ func TestReleaseDocsAndHelmCISync(t *testing.T) {
 	}
 }
 
+func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
+	lines := strings.Split(docsNormalizeEOL(makefileText), "\n")
+	headerPrefix := target + ":"
+	var recipes []string
+	found := false
+	inTarget := false
+	for _, line := range lines {
+		if inTarget {
+			if strings.HasPrefix(line, "\t") {
+				recipes = append(recipes, strings.TrimSpace(line[1:]))
+				continue
+			}
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			inTarget = false
+		}
+		if !strings.HasPrefix(line, headerPrefix) {
+			continue
+		}
+		rest := line[len(headerPrefix):]
+		if strings.HasPrefix(rest, "=") || strings.HasPrefix(rest, ":=") {
+			continue
+		}
+		if rest == "" || rest[0] == ' ' || rest[0] == '\t' || rest[0] == '#' {
+			found = true
+			inTarget = true
+		}
+	}
+	return recipes, found
+}
+
 func checkCIBuildAndRaceTimeouts(ciYAML, makefileText string) error {
 	var wf struct {
 		Jobs map[string]struct {
@@ -7685,8 +7718,8 @@ func checkCIBuildAndRaceTimeouts(ciYAML, makefileText string) error {
 	if !ok {
 		return errors.New("ci.yml is missing the build job")
 	}
-	if buildJob.TimeoutMin < 60 {
-		return fmt.Errorf("ci.yml build job timeout-minutes = %d, want >= 60 for two sequential -timeout=25m -race passes plus setup and Helm checks", buildJob.TimeoutMin)
+	if buildJob.TimeoutMin < 65 {
+		return fmt.Errorf("ci.yml build job timeout-minutes = %d, want >= 65 for two sequential -timeout=25m -race passes plus setup and Helm checks", buildJob.TimeoutMin)
 	}
 	var foundPlainRace, foundClientCertRace bool
 	for _, step := range buildJob.Steps {
@@ -7714,26 +7747,46 @@ func checkCIBuildAndRaceTimeouts(ciYAML, makefileText string) error {
 	}
 	var foundCollectorRace bool
 	for _, step := range stampingJob.Steps {
-		if step.Env["BQ_TEST_COLLECTOR_INTEGRATION"] == "1" &&
-			strings.Contains(step.Run, "go test -race -count=1 -timeout=12m ") &&
-			strings.Contains(step.Run, "./internal/cli/testbench") {
-			foundCollectorRace = true
+		if step.Env["BQ_TEST_COLLECTOR_INTEGRATION"] != "1" {
+			continue
+		}
+		activeLines, err := activeBashCodeLinesChecked(step.Run)
+		if err != nil {
+			return fmt.Errorf("parsing ci.yml release-stamping step %q shell script: %w", step.Name, err)
+		}
+		for _, activeLine := range activeLines {
+			fields := strings.Fields(activeLine)
+			if len(fields) >= 6 &&
+				fields[0] == "go" &&
+				fields[1] == "test" &&
+				slices.Contains(fields[2:], "-race") &&
+				slices.Contains(fields[2:], "-count=1") &&
+				slices.Contains(fields[2:], "-timeout=12m") &&
+				slices.Contains(fields[2:], "./internal/cli/testbench") {
+				foundCollectorRace = true
+				break
+			}
 		}
 	}
 	if !foundCollectorRace {
-		return errors.New("ci.yml release-stamping job missing BQ_TEST_COLLECTOR_INTEGRATION=1 race test with explicit -timeout=12m")
+		return errors.New("ci.yml release-stamping job missing active BQ_TEST_COLLECTOR_INTEGRATION=1 go test -race -count=1 -timeout=12m command targeting ./internal/cli/testbench")
 	}
 
-	if !regexp.MustCompile(`(?m)^\t\$\(GOTEST\) -tags=integration -race -timeout=20m \./\.\.\.$`).MatchString(docsNormalizeEOL(makefileText)) {
-		return errors.New("makefile integration-test target must pass -timeout=20m with -tags=integration -race")
+	testRecipes, ok := makefileTargetRecipeLines(makefileText, "test")
+	if !ok || !slices.Contains(testRecipes, "$(GOTEST) -race -cover -count=1 -timeout=25m ./...") {
+		return errors.New("makefile test target must run \"$(GOTEST) -race -cover -count=1 -timeout=25m ./...\"")
+	}
+	integrationRecipes, ok := makefileTargetRecipeLines(makefileText, "integration-test")
+	if !ok || !slices.Contains(integrationRecipes, "$(GOTEST) -tags=integration -race -timeout=20m ./...") {
+		return errors.New("makefile integration-test target must run \"$(GOTEST) -tags=integration -race -timeout=20m ./...\"")
 	}
 	return nil
 }
 
 // TestCIBuildAndRaceTimeouts mirrors TestPrepareReleaseWorkflow by pinning the
 // job-level and per-package -race timeouts across ci.yml (build and
-// release-stamping) and Makefile (integration-test) and proving negative
-// mutations are rejected.
+// release-stamping) and Makefile (test and integration-test) and proving
+// negative mutations are rejected.
 func TestCIBuildAndRaceTimeouts(t *testing.T) {
 	ci := testsupport.ReadRepoText(t, ".github/workflows/ci.yml")
 	makefile := testsupport.ReadRepoText(t, "Makefile")
@@ -7755,8 +7808,8 @@ func TestCIBuildAndRaceTimeouts(t *testing.T) {
 		makefile string
 	}{
 		{
-			name:     "build_timeout_below_60",
-			ci:       replaceOnce(t, ci, "    timeout-minutes: 65\n", "    timeout-minutes: 45\n"),
+			name:     "build_timeout_below_65",
+			ci:       replaceOnce(t, ci, "    timeout-minutes: 65\n", "    timeout-minutes: 60\n"),
 			makefile: makefile,
 		},
 		{
@@ -7780,9 +7833,42 @@ func TestCIBuildAndRaceTimeouts(t *testing.T) {
 			makefile: makefile,
 		},
 		{
+			name:     "release_stamping_commented_out_race_test",
+			ci:       replaceOnce(t, ci, "go test -race -count=1 -timeout=12m -v", "# go test -race -count=1 -timeout=12m -v"),
+			makefile: makefile,
+		},
+		{
+			name:     "release_stamping_inline_comment_pkg",
+			ci:       replaceOnce(t, ci, "./internal/cli/testbench", "./internal/schema # ./internal/cli/testbench"),
+			makefile: makefile,
+		},
+		{
+			name:     "makefile_test_drops_timeout",
+			ci:       ci,
+			makefile: replaceOnce(t, makefile, "$(GOTEST) -race -cover -count=1 -timeout=25m ./...", "$(GOTEST) -race -cover -count=1 ./..."),
+		},
+		{
+			name: "makefile_test_moved_under_other_target",
+			ci:   ci,
+			makefile: replaceOnce(t,
+				replaceOnce(t, makefile, "\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...", "\t$(GOTEST) -race -cover -count=1 ./..."),
+				"vet:\n\t$(GOCMD) vet ./...",
+				"vet:\n\t$(GOCMD) vet ./...\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...",
+			),
+		},
+		{
 			name:     "makefile_integration_test_drops_timeout",
 			ci:       ci,
 			makefile: replaceOnce(t, makefile, "$(GOTEST) -tags=integration -race -timeout=20m ./...", "$(GOTEST) -tags=integration -race ./..."),
+		},
+		{
+			name: "makefile_integration_test_moved_under_other_target",
+			ci:   ci,
+			makefile: replaceOnce(t,
+				replaceOnce(t, makefile, "\t$(GOTEST) -tags=integration -race -timeout=20m ./...", "\t$(GOTEST) -tags=integration -race ./..."),
+				"vet:\n\t$(GOCMD) vet ./...",
+				"vet:\n\t$(GOCMD) vet ./...\n\t$(GOTEST) -tags=integration -race -timeout=20m ./...",
+			),
 		},
 	}
 	for _, tc := range mutants {
