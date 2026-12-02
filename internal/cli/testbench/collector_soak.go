@@ -201,15 +201,18 @@ type diagSecretArrayNode struct {
 }
 
 const (
-	diagSecretArrPendingNone  uint8 = 0
-	diagSecretArrPendingKey   uint8 = 1
-	diagSecretArrPendingColon uint8 = 2
+	diagSecretArrPendingNone      uint8 = 0
+	diagSecretArrPendingKey       uint8 = 1
+	diagSecretArrPendingColon     uint8 = 2
+	diagSecretArrPendingAuthKey   uint8 = 3
+	diagSecretArrPendingAuthColon uint8 = 4
 )
 
 type diagSecretArrayState struct {
 	inlineFrames    uint64
 	deepTop         *diagSecretArrayNode
 	depth           int
+	secretObjCount  uint16
 	kind            diagOpenQuoteKind
 	objInQuote      bool
 	depthPinned     bool
@@ -221,7 +224,12 @@ func (s diagSecretArrayState) active() bool {
 }
 
 func (s diagSecretArrayState) hasTopPendingColon() bool {
-	return !s.depthPinned && s.depth == 0 && s.kind != diagOpenQuoteNone && s.pendingKeyState == diagSecretArrPendingColon
+	return !s.depthPinned && s.depth == 0 && s.kind != diagOpenQuoteNone &&
+		(s.pendingKeyState == diagSecretArrPendingColon || s.pendingKeyState == diagSecretArrPendingAuthColon)
+}
+
+func (s diagSecretArrayState) inSecretObjAncestor() bool {
+	return s.active() && !s.depthPinned && s.secretObjCount > 0
 }
 
 func (s diagSecretArrayState) isEscaped() bool {
@@ -269,6 +277,7 @@ func (s *diagSecretArrayState) pushFrame(frame diagJSONArrayFrameKind) {
 	if s.depth >= maxDiagJSONTrackedDepth {
 		s.depthPinned = true
 		s.deepTop = nil
+		s.secretObjCount = 0
 		s.objInQuote = false
 		s.pendingKeyState = diagSecretArrPendingNone
 		return
@@ -281,6 +290,9 @@ func (s *diagSecretArrayState) pushFrame(frame diagJSONArrayFrameKind) {
 			parent: s.deepTop,
 			frame:  frame,
 		}
+	}
+	if frame == diagJSONFrameSecretObj {
+		s.secretObjCount++
 	}
 	s.depth++
 }
@@ -301,11 +313,17 @@ func (s *diagSecretArrayState) popFrame() diagJSONArrayFrameKind {
 		} else {
 			top = diagJSONFrameSecretArr
 		}
+		if top == diagJSONFrameSecretObj && s.secretObjCount > 0 {
+			s.secretObjCount--
+		}
 		return top
 	}
 	shift := uint(s.depth * 2)
 	top := diagJSONArrayFrameKind(((s.inlineFrames >> shift) & 3) + 1)
 	s.inlineFrames &^= uint64(3) << shift
+	if top == diagJSONFrameSecretObj && s.secretObjCount > 0 {
+		s.secretObjCount--
+	}
 	if s.depth == 0 {
 		s.reset()
 	}
@@ -975,6 +993,7 @@ func stepNonCredJSONLine(line string, entry diagNonCredJSONState, allowFreshReco
 			}
 		}
 		wasCred := cur.topEffCred()
+		atDepthCap := cur.depth >= maxDiagJSONTrackedDepth && !cur.inString && (b == '{' || b == '[')
 		validActive, closedRoot := cur.stepByte(b)
 		if cur.inString {
 			strStart = i
@@ -986,6 +1005,9 @@ func stepNonCredJSONLine(line string, entry diagNonCredJSONState, allowFreshReco
 		}
 		if !validActive {
 			strStart = -1
+			if atDepthCap {
+				return skipSpans, diagNonCredJSONState{}
+			}
 			// Do not consume b if it begins a fresh container on abort, unless aborting inside a
 			// credential-bearing frame (where a blocked literal may have consumed a delimiter before
 			// an inner object/array that must remain redacted fail-closed).
@@ -1068,7 +1090,8 @@ func singularizeDiagKeyToken(low string) string {
 		"authorizations",
 		"apikeys", "accesstokens", "refreshtokens", "idtokens",
 		"subjecttokens", "actortokens", "sessiontokens", "authtokens",
-		"bearertokens", "apitokens", "oauthtokens", "csrftokens",
+		"bearertokens", "apitokens", "oauthtokens", "oauth2tokens",
+		"oauthkeys", "oauth2keys", "csrftokens",
 		"xsrftokens", "securitytokens", "privatekeys", "secretkeys",
 		"clientsecrets", "apisecrets", "signingsecrets", "hmacsecrets",
 		"webhooksecrets", "jwtsecrets", "sessionsecrets", "sharedsecrets":
@@ -1084,7 +1107,7 @@ type diagKeyTokenSlice struct {
 	totalToks int
 }
 
-func tokenizeNormalizedDiagKeyLeaf(leaf string) diagKeyTokenSlice {
+func tokenizeNormalizedDiagKeyLeaf(leaf string, splitCamel bool) diagKeyTokenSlice {
 	var rawBuf [4][48]byte
 	var rawLen [4]int
 	var out diagKeyTokenSlice
@@ -1101,13 +1124,20 @@ func tokenizeNormalizedDiagKeyLeaf(leaf string) diagKeyTokenSlice {
 		for i := 0; i < n; i++ {
 			tmp[i] = foldASCIILowerByte(leaf[start+i])
 		}
-		// Merge camelCase split of "OAuth" ("o" + "auth") into a single "oauth" token.
-		if out.count > 0 {
+		// Merge camelCase split of "OAuth" / "OAuth2" ("o" + "auth"/"auth2") into a single token.
+		if splitCamel && out.count > 0 {
 			prevIdx := out.count - 1
-			if rawLen[prevIdx] == 1 && rawBuf[prevIdx][0] == 'o' && n == 4 && string(tmp[:4]) == "auth" {
-				copy(rawBuf[prevIdx][:], "oauth")
-				rawLen[prevIdx] = 5
-				return
+			if rawLen[prevIdx] == 1 && rawBuf[prevIdx][0] == 'o' {
+				switch {
+				case n == 4 && string(tmp[:4]) == "auth":
+					copy(rawBuf[prevIdx][:], "oauth")
+					rawLen[prevIdx] = 5
+					return
+				case n == 5 && string(tmp[:5]) == "auth2":
+					copy(rawBuf[prevIdx][:], "oauth2")
+					rawLen[prevIdx] = 6
+					return
+				}
 			}
 		}
 		out.totalToks++
@@ -1138,7 +1168,7 @@ func tokenizeNormalizedDiagKeyLeaf(leaf string) diagKeyTokenSlice {
 			tokStart = i
 			continue
 		}
-		if b >= 'A' && b <= 'Z' {
+		if splitCamel && b >= 'A' && b <= 'Z' {
 			prev := leaf[i-1]
 			prevLowerOrDigit := (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')
 			nextLower := i+1 < len(leaf) && leaf[i+1] >= 'a' && leaf[i+1] <= 'z'
@@ -1163,16 +1193,25 @@ func isSafeNonSecretTelemetryTokens(t diagKeyTokenSlice) bool {
 	}
 	last := t.toks[t.count-1]
 	prev := t.toks[t.count-2]
-	if last == "token" || last == "tokens" {
+	if last == "tokens" {
 		switch prev {
 		case "prompt", "completion", "input", "output", "total", "cached", "cache",
+			"audio", "image", "video", "text", "tool", "system",
 			"candidate", "candidates", "thought", "thoughts", "thinking", "reasoning",
+			"prediction", "predictions",
 			"billable", "billed", "max", "min", "avg", "context", "window",
 			"used", "remaining", "consumed", "generated", "processed", "num", "n",
-			"page", "next", "prev", "previous", "continuation", "cursor", "sync",
-			"resume", "pagination", "offset", "scroll", "list", "batch", "stream",
 			"chunk", "word", "subword", "char", "byte":
 			return true
+		}
+		if t.count >= 3 {
+			prev2 := t.toks[t.count-3]
+			if prev2 == "cache" && (prev == "read" || prev == "creation" || prev == "write") {
+				return true
+			}
+			if (prev2 == "accepted" || prev2 == "rejected") && prev == "prediction" {
+				return true
+			}
 		}
 	}
 	if prev == "token" || prev == "tokens" {
@@ -1194,31 +1233,21 @@ func isSafeNonSecretTelemetryKey(key string) bool {
 	if base == "" {
 		return false
 	}
-	return isSafeNonSecretTelemetryTokens(tokenizeNormalizedDiagKeyLeaf(base))
+	return isSafeNonSecretTelemetryTokens(tokenizeNormalizedDiagKeyLeaf(base, true)) ||
+		isSafeNonSecretTelemetryTokens(tokenizeNormalizedDiagKeyLeaf(base, false))
 }
 
-func classifyNormalizedDiagKeyLeaf(leaf string, allowJSONOnly bool) overlongKeyMatchKind {
-	if leaf == "" {
-		return overlongKeyMatchNone
-	}
-	t := tokenizeNormalizedDiagKeyLeaf(leaf)
-	if t.count == 0 {
-		return overlongKeyMatchNone
-	}
-	if isSafeNonSecretTelemetryTokens(t) {
-		return overlongKeyMatchNone
-	}
-	last := t.toks[t.count-1]
-	singLast := singularizeDiagKeyToken(last)
-	if singLast == "authorization" {
+func classifySingleSecretToken(sing string, allowJSONOnly bool, totalToks int) overlongKeyMatchKind {
+	if sing == "authorization" {
 		return overlongKeyMatchAuth
 	}
-	switch singLast {
+	switch sing {
 	case "password", "passwd", "passphrase", "pwd",
 		"secret", "cookie", "cookie2", "bearer", "jwt",
 		"apikey", "accesstoken", "refreshtoken", "idtoken",
 		"subjecttoken", "actortoken", "sessiontoken", "authtoken",
-		"bearertoken", "apitoken", "oauthtoken", "csrftoken",
+		"bearertoken", "apitoken", "oauthtoken", "oauth2token",
+		"oauthkey", "oauth2key", "csrftoken",
 		"xsrftoken", "securitytoken", "tokenjson",
 		"privatekey", "privatekeyid", "secretkey",
 		"clientsecret", "clientemail",
@@ -1228,9 +1257,21 @@ func classifyNormalizedDiagKeyLeaf(leaf string, allowJSONOnly bool) overlongKeyM
 		"impersonate", "impersonateserviceaccount", "jwtassertion":
 		return overlongKeyMatchSecret
 	case "clientid":
-		if allowJSONOnly || t.totalToks >= 2 {
+		if allowJSONOnly || totalToks >= 2 {
 			return overlongKeyMatchSecret
 		}
+	}
+	return overlongKeyMatchNone
+}
+
+func classifyDiagKeyTokenSlice(t diagKeyTokenSlice, allowJSONOnly bool) overlongKeyMatchKind {
+	if t.count == 0 {
+		return overlongKeyMatchNone
+	}
+	last := t.toks[t.count-1]
+	singLast := singularizeDiagKeyToken(last)
+	if kind := classifySingleSecretToken(singLast, allowJSONOnly, t.totalToks); kind != overlongKeyMatchNone {
+		return kind
 	}
 	// Bare plural "tokens" (after excluding safe telemetry keys like prompt_tokens) is secret.
 	if last == "tokens" {
@@ -1250,7 +1291,7 @@ func classifyNormalizedDiagKeyLeaf(leaf string, allowJSONOnly bool) overlongKeyM
 				"decrypt", "decryption", "master", "access", "auth", "client",
 				"service", "session", "ssh", "tls", "ssl", "kms", "pem",
 				"rsa", "ecdsa", "ed25519", "gcp", "goog", "aws", "bearer",
-				"oauth", "webhook", "shared":
+				"oauth", "oauth2", "webhook", "shared":
 				return overlongKeyMatchSecret
 			}
 		case "token":
@@ -1294,6 +1335,42 @@ func classifyNormalizedDiagKeyLeaf(leaf string, allowJSONOnly bool) overlongKeyM
 		}
 	}
 	return overlongKeyMatchNone
+}
+
+func classifyNormalizedDiagKeyLeaf(leaf string, allowJSONOnly bool) overlongKeyMatchKind {
+	if leaf == "" {
+		return overlongKeyMatchNone
+	}
+	tCamel := tokenizeNormalizedDiagKeyLeaf(leaf, true)
+	if tCamel.count == 0 {
+		return overlongKeyMatchNone
+	}
+	if isSafeNonSecretTelemetryTokens(tCamel) {
+		return overlongKeyMatchNone
+	}
+	if kind := classifyDiagKeyTokenSlice(tCamel, allowJSONOnly); kind != overlongKeyMatchNone {
+		return kind
+	}
+	// Catch camelCase splits of compound secret words (e.g. passWord, passPhrase, passWd, userPassWord).
+	if tCamel.count >= 2 {
+		prev := tCamel.toks[tCamel.count-2]
+		last := tCamel.toks[tCamel.count-1]
+		if len(prev)+len(last) <= 64 {
+			var joinBuf [64]byte
+			n := copy(joinBuf[:], prev)
+			n += copy(joinBuf[n:], last)
+			joined := singularizeDiagKeyToken(string(joinBuf[:n]))
+			if kind := classifySingleSecretToken(joined, allowJSONOnly, tCamel.totalToks); kind != overlongKeyMatchNone {
+				return kind
+			}
+		}
+	}
+	// Fallback to separator-only tokenization so arbitrary mixed-case legacy keys (e.g. PASSword, access_ToKen) always match.
+	tSep := tokenizeNormalizedDiagKeyLeaf(leaf, false)
+	if isSafeNonSecretTelemetryTokens(tSep) {
+		return overlongKeyMatchNone
+	}
+	return classifyDiagKeyTokenSlice(tSep, allowJSONOnly)
 }
 
 func isValidDiagJSONKeyShape(key string) bool {
@@ -1348,17 +1425,23 @@ func classifyDiagJSONKeyBytes(key []byte) overlongKeyMatchKind {
 }
 
 type overlongSecretKeyTracker struct {
-	active       bool
-	invalid      bool
-	hasPrevSeg   bool
-	prevSegMatch overlongKeyMatchKind
-	hasSeg       bool
-	inBracket    bool
-	bracketDigs  bool
-	afterBracket bool
-	dotDigits    bool
-	segBufLen    uint8
-	segBuf       [64]byte
+	active           bool
+	invalid          bool
+	hasPrevSeg       bool
+	prevSegMatch     overlongKeyMatchKind
+	baseMatch        overlongKeyMatchKind
+	hasSeg           bool
+	inBracket        bool
+	bracketDigs      bool
+	afterBracket     bool
+	hasIndexSuffix   bool
+	requireDotDigits bool
+	dotDigits        bool
+	segBufLen        uint8
+	segBuf           [64]byte
+	fullKeyOverflow  bool
+	fullKeyLen       uint8
+	fullKeyBuf       [48]byte
 }
 
 func (k *overlongSecretKeyTracker) reset() {
@@ -1373,19 +1456,42 @@ func (k *overlongSecretKeyTracker) invalidate() {
 	k.invalid = true
 }
 
+func (k *overlongSecretKeyTracker) appendFullKeyByte(b byte) {
+	if k.fullKeyOverflow {
+		return
+	}
+	if int(k.fullKeyLen) < len(k.fullKeyBuf) {
+		k.fullKeyBuf[k.fullKeyLen] = b
+		k.fullKeyLen++
+	} else {
+		k.fullKeyOverflow = true
+	}
+}
+
 func (k *overlongSecretKeyTracker) currentSegMatches() overlongKeyMatchKind {
 	if !k.hasSeg || k.segBufLen == 0 {
 		return overlongKeyMatchNone
 	}
+	if !k.fullKeyOverflow && k.fullKeyLen > 0 {
+		if kind := classifyDiagJSONKeyBytes(k.fullKeyBuf[:k.fullKeyLen]); kind != overlongKeyMatchNone {
+			return kind
+		}
+	}
 	return classifyDiagJSONKeyBytes(k.segBuf[:k.segBufLen])
+}
+
+func (k *overlongSecretKeyTracker) evalMatchBeforeIndex() overlongKeyMatchKind {
+	if k.hasIndexSuffix {
+		return k.baseMatch
+	}
+	if k.hasPrevSeg && k.dotDigits && k.prevSegMatch != overlongKeyMatchNone {
+		return k.prevSegMatch
+	}
+	return k.currentSegMatches()
 }
 
 func (k *overlongSecretKeyTracker) stepByte(b byte) {
 	if !k.active || k.invalid {
-		return
-	}
-	if k.afterBracket {
-		k.invalid = true
 		return
 	}
 	if k.inBracket {
@@ -1401,12 +1507,44 @@ func (k *overlongSecretKeyTracker) stepByte(b byte) {
 		k.invalid = true
 		return
 	}
+	if k.afterBracket {
+		switch b {
+		case '[':
+			k.inBracket = true
+			k.bracketDigs = false
+			k.afterBracket = false
+		case '.':
+			k.afterBracket = false
+			k.requireDotDigits = true
+			k.hasSeg = false
+		default:
+			k.invalid = true
+		}
+		return
+	}
+	if k.requireDotDigits {
+		switch {
+		case b >= '0' && b <= '9':
+			k.hasSeg = true
+		case b == '[' && k.hasSeg:
+			k.requireDotDigits = false
+			k.inBracket = true
+			k.bracketDigs = false
+		case b == '.' && k.hasSeg:
+			k.hasSeg = false
+		default:
+			k.invalid = true
+		}
+		return
+	}
 	switch {
 	case b == '[':
 		if !k.hasSeg {
 			k.invalid = true
 			return
 		}
+		k.baseMatch = k.evalMatchBeforeIndex()
+		k.hasIndexSuffix = true
 		k.inBracket = true
 		k.bracketDigs = false
 	case b == '.':
@@ -1414,11 +1552,14 @@ func (k *overlongSecretKeyTracker) stepByte(b byte) {
 			k.invalid = true
 			return
 		}
-		k.prevSegMatch = k.currentSegMatches()
+		if !k.hasPrevSeg || !k.dotDigits {
+			k.prevSegMatch = k.currentSegMatches()
+		}
 		k.hasPrevSeg = true
 		k.hasSeg = false
 		k.segBufLen = 0
 		k.dotDigits = true
+		k.appendFullKeyByte('.')
 	case isDiagSecretKeySegByte(b):
 		if b < '0' || b > '9' {
 			k.dotDigits = false
@@ -1431,17 +1572,24 @@ func (k *overlongSecretKeyTracker) stepByte(b byte) {
 			copy(k.segBuf[:], k.segBuf[1:])
 			k.segBuf[len(k.segBuf)-1] = b
 		}
+		k.appendFullKeyByte(b)
 	default:
 		k.invalid = true
 	}
 }
 
 func (k *overlongSecretKeyTracker) matchKind() overlongKeyMatchKind {
-	if !k.active || k.invalid || k.inBracket || !k.hasSeg {
+	if !k.active || k.invalid || k.inBracket {
 		return overlongKeyMatchNone
 	}
-	if k.afterBracket {
-		return k.currentSegMatches()
+	if k.hasIndexSuffix {
+		if k.afterBracket || (k.requireDotDigits && k.hasSeg) {
+			return k.baseMatch
+		}
+		return overlongKeyMatchNone
+	}
+	if !k.hasSeg {
+		return overlongKeyMatchNone
 	}
 	if k.hasPrevSeg && k.dotDigits && k.prevSegMatch != overlongKeyMatchNone {
 		return k.prevSegMatch
@@ -1511,6 +1659,7 @@ type overlongQuotedSecretTracker struct {
 	topEscKeyWSBS             bool
 	topEscKey                 overlongSecretKeyTracker
 	topPendingColonKind       diagOpenQuoteKind
+	topPendingColonState      uint8
 	nonCredJSON               diagNonCredJSONState
 	nonCredKeySawEsc          bool
 	nonCredJSONDisabled       bool
@@ -2462,6 +2611,7 @@ func (t *overlongQuotedSecretTracker) resetLogfmtForNewLine() {
 func (t *overlongQuotedSecretTracker) resolveEndOfLine() {
 	t.closedByLogfmtTail = false
 	t.topPendingColonKind = diagOpenQuoteNone
+	t.topPendingColonState = diagSecretArrPendingNone
 	tailValid := t.bareCloseTailActive &&
 		!t.bareCloseTailFailed &&
 		!t.bareCloseTailHasEmptyVal &&
@@ -2526,13 +2676,23 @@ func (t *overlongQuotedSecretTracker) resolveEndOfLine() {
 	}
 	if !t.secretArr.active() && !t.credContainer.active && !t.plainOpen && !t.escapedOpen && !t.authOpenQuote.active() {
 		switch {
-		case t.topPlainKeyPhase == 3 && t.topPlainKeyKind == overlongKeyMatchSecret:
+		case t.topPlainKeyPhase == 3 && (t.topPlainKeyKind == overlongKeyMatchSecret || t.topPlainKeyKind == overlongKeyMatchAuth):
 			t.topPendingColonKind = diagOpenQuotePlain
-		case t.topEscKeyPhase == 3 && !t.topEscKeyWSBS && t.topEscKeyKind == overlongKeyMatchSecret:
+			if t.topPlainKeyKind == overlongKeyMatchAuth {
+				t.topPendingColonState = diagSecretArrPendingAuthColon
+			} else {
+				t.topPendingColonState = diagSecretArrPendingColon
+			}
+		case t.topEscKeyPhase == 3 && !t.topEscKeyWSBS && (t.topEscKeyKind == overlongKeyMatchSecret || t.topEscKeyKind == overlongKeyMatchAuth):
 			if t.inTrustedLogfmtQuote() {
 				t.topPendingColonKind = diagOpenQuoteEscapedLogfmt
 			} else {
 				t.topPendingColonKind = diagOpenQuoteEscaped
+			}
+			if t.topEscKeyKind == overlongKeyMatchAuth {
+				t.topPendingColonState = diagSecretArrPendingAuthColon
+			} else {
+				t.topPendingColonState = diagSecretArrPendingColon
 			}
 		}
 	}
@@ -2714,13 +2874,18 @@ func (t *overlongQuotedSecretTracker) resetWithContainerAndNonCredJSONState(quot
 	t.topEscKeyWSBS = false
 	t.topEscKey.reset()
 	t.topPendingColonKind = diagOpenQuoteNone
+	t.topPendingColonState = diagSecretArrPendingNone
 	if secretArray.hasTopPendingColon() && !credContainer.active && quote == diagOpenQuoteNone {
+		keyMatch := overlongKeyMatchSecret
+		if secretArray.pendingKeyState == diagSecretArrPendingAuthColon {
+			keyMatch = overlongKeyMatchAuth
+		}
 		if secretArray.kind.isEscaped() {
 			t.topEscKeyPhase = 3
-			t.topEscKeyKind = overlongKeyMatchSecret
+			t.topEscKeyKind = keyMatch
 		} else {
 			t.topPlainKeyPhase = 3
-			t.topPlainKeyKind = overlongKeyMatchSecret
+			t.topPlainKeyKind = keyMatch
 		}
 	}
 	t.exitLogfmtQuoted = !credContainer.active && ((quote == diagOpenQuoteEscapedLogfmt) || (quote == diagOpenQuoteNone && logfmtQuoted))
@@ -2755,9 +2920,13 @@ func (t *overlongQuotedSecretTracker) quote() diagOpenQuoteKind {
 func (t *overlongQuotedSecretTracker) secretArray() diagSecretArrayState {
 	if !t.secretArr.active() {
 		if t.topPendingColonKind != diagOpenQuoteNone {
+			pendState := t.topPendingColonState
+			if pendState == diagSecretArrPendingNone {
+				pendState = diagSecretArrPendingColon
+			}
 			return diagSecretArrayState{
 				kind:            t.topPendingColonKind,
-				pendingKeyState: diagSecretArrPendingColon,
+				pendingKeyState: pendState,
 			}
 		}
 		return diagSecretArrayState{}
@@ -3183,26 +3352,30 @@ func (t *overlongQuotedSecretTracker) matchOpenEscaped() (matched, isAuthHeader 
 	return false, false
 }
 
-func (t *overlongQuotedSecretTracker) matchArrayOpenPlain() bool {
-	if t.topPlainKeyPhase == 3 && t.topPlainKeyKind == overlongKeyMatchSecret {
+func (t *overlongQuotedSecretTracker) matchContainerOpenPlain(allowAuth bool) bool {
+	if t.topPlainKeyPhase == 3 &&
+		(t.topPlainKeyKind == overlongKeyMatchSecret || (allowAuth && t.topPlainKeyKind == overlongKeyMatchAuth)) {
 		return true
 	}
 	roll := t.plainRoll[:t.plainRollLen]
 	if !canMatchOverlongArrayOpenAtRollEnd(roll, false) {
 		return false
 	}
-	return matchTrailingJSONKeyKindInRoll(roll, len(roll)-1, false, true) == overlongKeyMatchSecret
+	kind := matchTrailingJSONKeyKindInRoll(roll, len(roll)-1, false, true)
+	return kind == overlongKeyMatchSecret || (allowAuth && kind == overlongKeyMatchAuth)
 }
 
-func (t *overlongQuotedSecretTracker) matchArrayOpenEscaped() bool {
-	if t.topEscKeyPhase == 3 && !t.topEscKeyWSBS && t.topEscKeyKind == overlongKeyMatchSecret {
+func (t *overlongQuotedSecretTracker) matchContainerOpenEscaped(allowAuth bool) bool {
+	if t.topEscKeyPhase == 3 && !t.topEscKeyWSBS &&
+		(t.topEscKeyKind == overlongKeyMatchSecret || (allowAuth && t.topEscKeyKind == overlongKeyMatchAuth)) {
 		return true
 	}
 	roll := t.escapedRoll[:t.escapedRollLen]
 	if !canMatchOverlongArrayOpenAtRollEnd(roll, true) {
 		return false
 	}
-	return matchTrailingJSONKeyKindInRoll(roll, len(roll)-1, true, true) == overlongKeyMatchSecret
+	kind := matchTrailingJSONKeyKindInRoll(roll, len(roll)-1, true, true)
+	return kind == overlongKeyMatchSecret || (allowAuth && kind == overlongKeyMatchAuth)
 }
 
 func foldASCIILowerByte(b byte) byte {
@@ -3355,10 +3528,10 @@ func (t *overlongQuotedSecretTracker) stepEscapedAuthBearerCheck(b byte) {
 	t.escapedAuthPending = false
 }
 
-func hasTrailingSecretKeyInRoll(roll []byte, escapedJSON bool) bool {
+func trailingJSONKeyKindInRoll(roll []byte, escapedJSON bool) overlongKeyMatchKind {
 	if escapedJSON {
 		if len(roll) < 5 || roll[len(roll)-1] != '"' || roll[len(roll)-2] != '\\' {
-			return false
+			return overlongKeyMatchNone
 		}
 		for i := len(roll) - 3; i >= 1; i-- {
 			if roll[i] == '"' && roll[i-1] == '\\' {
@@ -3368,14 +3541,17 @@ func hasTrailingSecretKeyInRoll(roll []byte, escapedJSON bool) bool {
 				}
 				if bs%4 == 1 {
 					key := roll[i+1 : len(roll)-2]
-					return len(key) > 0 && classifyDiagJSONKeyBytes(key) == overlongKeyMatchSecret
+					if len(key) > 0 {
+						return classifyDiagJSONKeyBytes(key)
+					}
+					return overlongKeyMatchNone
 				}
 			}
 		}
-		return false
+		return overlongKeyMatchNone
 	}
 	if len(roll) < 3 || roll[len(roll)-1] != '"' {
-		return false
+		return overlongKeyMatchNone
 	}
 	for i := len(roll) - 2; i >= 0; i-- {
 		if roll[i] == '"' {
@@ -3385,11 +3561,14 @@ func hasTrailingSecretKeyInRoll(roll []byte, escapedJSON bool) bool {
 			}
 			if bs%2 == 0 {
 				key := roll[i+1 : len(roll)-1]
-				return len(key) > 0 && classifyDiagJSONKeyBytes(key) == overlongKeyMatchSecret
+				if len(key) > 0 {
+					return classifyDiagJSONKeyBytes(key)
+				}
+				return overlongKeyMatchNone
 			}
 		}
 	}
-	return false
+	return overlongKeyMatchNone
 }
 
 func (t *overlongQuotedSecretTracker) stepSecretArrayByte(b byte, wasPlainOpen, wasEscapedOpen bool) {
@@ -3424,9 +3603,19 @@ func (t *overlongQuotedSecretTracker) stepSecretArrayByte(b byte, wasPlainOpen, 
 				switch {
 				case top == diagJSONFrameSecretObj && !wasPlainOpen:
 					t.secretArr.pendingKeyState = diagSecretArrPendingKey
-				case top == diagJSONFrameObj && !wasPlainOpen &&
-					(t.secretArrayKey.matches() || hasTrailingSecretKeyInRoll(t.plainRoll[:t.plainRollLen], false)):
-					t.secretArr.pendingKeyState = diagSecretArrPendingKey
+				case top == diagJSONFrameObj && !wasPlainOpen:
+					kind := t.secretArrayKey.matchKind()
+					if kind == overlongKeyMatchNone {
+						kind = trailingJSONKeyKindInRoll(t.plainRoll[:t.plainRollLen], false)
+					}
+					switch kind {
+					case overlongKeyMatchSecret:
+						t.secretArr.pendingKeyState = diagSecretArrPendingKey
+					case overlongKeyMatchAuth:
+						t.secretArr.pendingKeyState = diagSecretArrPendingAuthKey
+					default:
+						t.secretArr.pendingKeyState = diagSecretArrPendingNone
+					}
 				default:
 					t.secretArr.pendingKeyState = diagSecretArrPendingNone
 				}
@@ -3460,9 +3649,22 @@ func (t *overlongQuotedSecretTracker) stepSecretArrayByte(b byte, wasPlainOpen, 
 					switch {
 					case top == diagJSONFrameSecretObj && !wasEscapedOpen:
 						t.secretArr.pendingKeyState = diagSecretArrPendingKey
-					case top == diagJSONFrameObj && !wasEscapedOpen &&
-						((bsRun == 1 && t.secretArrayKey.matches()) || hasTrailingSecretKeyInRoll(t.escapedRoll[:t.escapedRollLen], true)):
-						t.secretArr.pendingKeyState = diagSecretArrPendingKey
+					case top == diagJSONFrameObj && !wasEscapedOpen:
+						var kind overlongKeyMatchKind
+						if bsRun == 1 {
+							kind = t.secretArrayKey.matchKind()
+						}
+						if kind == overlongKeyMatchNone {
+							kind = trailingJSONKeyKindInRoll(t.escapedRoll[:t.escapedRollLen], true)
+						}
+						switch kind {
+						case overlongKeyMatchSecret:
+							t.secretArr.pendingKeyState = diagSecretArrPendingKey
+						case overlongKeyMatchAuth:
+							t.secretArr.pendingKeyState = diagSecretArrPendingAuthKey
+						default:
+							t.secretArr.pendingKeyState = diagSecretArrPendingNone
+						}
 					default:
 						t.secretArr.pendingKeyState = diagSecretArrPendingNone
 					}
@@ -3549,18 +3751,22 @@ func (t *overlongQuotedSecretTracker) stepSecretArrayByte(b byte, wasPlainOpen, 
 	case ' ', '\t', '\r':
 	case ':':
 		top := t.secretArr.topFrame()
-		if (top == diagJSONFrameObj || top == diagJSONFrameSecretObj) && t.secretArr.pendingKeyState == diagSecretArrPendingKey {
+		switch {
+		case (top == diagJSONFrameObj || top == diagJSONFrameSecretObj) && t.secretArr.pendingKeyState == diagSecretArrPendingKey:
 			t.secretArr.pendingKeyState = diagSecretArrPendingColon
-		} else {
+		case top == diagJSONFrameObj && t.secretArr.pendingKeyState == diagSecretArrPendingAuthKey:
+			t.secretArr.pendingKeyState = diagSecretArrPendingAuthColon
+		default:
 			t.secretArr.pendingKeyState = diagSecretArrPendingNone
 		}
 	case '{':
 		top := t.secretArr.topFrame()
-		isSecretObj := top == diagJSONFrameSecretObj ||
+		isSecretObj := top == diagJSONFrameSecretObj || t.secretArr.inSecretObjAncestor() ||
 			(top == diagJSONFrameObj &&
 				(t.secretArr.pendingKeyState == diagSecretArrPendingColon ||
-					(!escMode && !wasPlainOpen && t.matchArrayOpenPlain()) ||
-					(escMode && !wasEscapedOpen && t.matchArrayOpenEscaped())))
+					t.secretArr.pendingKeyState == diagSecretArrPendingAuthColon ||
+					(!escMode && !wasPlainOpen && t.matchContainerOpenPlain(true)) ||
+					(escMode && !wasEscapedOpen && t.matchContainerOpenEscaped(true))))
 		t.secretArr.pendingKeyState = diagSecretArrPendingNone
 		if isSecretObj {
 			t.secretArr.pushFrame(diagJSONFrameSecretObj)
@@ -3585,8 +3791,8 @@ func (t *overlongQuotedSecretTracker) stepSecretArrayByte(b byte, wasPlainOpen, 
 		}
 		isNestedSecret := (top == diagJSONFrameObj || top == diagJSONFrameSecretObj) &&
 			(t.secretArr.pendingKeyState == diagSecretArrPendingColon ||
-				(!escMode && !wasPlainOpen && t.matchArrayOpenPlain()) ||
-				(escMode && !wasEscapedOpen && t.matchArrayOpenEscaped()))
+				(!escMode && !wasPlainOpen && t.matchContainerOpenPlain(false)) ||
+				(escMode && !wasEscapedOpen && t.matchContainerOpenEscaped(false)))
 		t.secretArr.pendingKeyState = diagSecretArrPendingNone
 		if isNestedSecret {
 			t.secretArr.pushFrame(diagJSONFrameSecretArr)
@@ -3841,12 +4047,16 @@ func (t *overlongQuotedSecretTracker) feed(data []byte) {
 			} else if inKeyPhase && b == '"' {
 				t.nonCredKeySawEsc = false
 			}
+			atDepthCap := t.nonCredJSON.depth >= maxDiagJSONTrackedDepth && !t.nonCredJSON.inString && (b == '{' || b == '[')
 			validActive, closedRoot := t.nonCredJSON.stepByte(b)
 			switch {
 			case !validActive || closedRoot:
 				t.nonCredStrOpenPos = -1
 				t.nonCredKeySawEsc = false
 				t.nonCredOpenedAfterPathOp = false
+				if !validActive && atDepthCap {
+					t.disableNonCredJSONMidLine()
+				}
 			case !wasInStr && t.nonCredJSON.inString:
 				t.nonCredStrOpenPos = t.lineBytePos
 			case wasInStr && !t.nonCredJSON.inString:
@@ -3949,17 +4159,19 @@ func (t *overlongQuotedSecretTracker) feed(data []byte) {
 			}
 		} else if (b == '[' || b == '{') && !t.credContainer.active {
 			frame := diagJSONFrameSecretArr
+			allowAuth := false
 			if b == '{' {
 				frame = diagJSONFrameSecretObj
+				allowAuth = true
 			}
-			if !wasPlainOpen && t.matchArrayOpenPlain() {
+			if !wasPlainOpen && t.matchContainerOpenPlain(allowAuth) {
 				t.secretArr = diagSecretArrayState{kind: diagOpenQuotePlain}
 				t.secretArr.pushFrame(frame)
 				t.secretArrayElemQuote = false
 				t.secretArrayElemEsc = false
 				t.secretArrayElemBSMod4 = 0
 				t.secretArrayBareCloseCheck = 0
-			} else if !wasEscapedOpen && t.matchArrayOpenEscaped() {
+			} else if !wasEscapedOpen && t.matchContainerOpenEscaped(allowAuth) {
 				initKind := diagOpenQuoteEscaped
 				if t.inTrustedLogfmtQuote() {
 					initKind = diagOpenQuoteEscapedLogfmt
@@ -14989,13 +15201,14 @@ func collectFoldedAuthHeaderBearerSpansWithMode(line string, baseOff int, allowP
 				scheme := line[leadWS:schemeEnd]
 				afterScheme := strings.TrimSpace(line[schemeEnd:eol])
 				hasUnclosedQuote := strings.HasPrefix(afterScheme, `"`) && findClosingDoubleQuoteOnLine(afterScheme[1:]) < 0
-				if isHTTPAuthSchemeToken(scheme) || !hasUnclosedQuote {
+				isKnown := isHTTPAuthSchemeToken(scheme)
+				if isKnown || !hasUnclosedQuote {
 					firstTokEnd := schemeEnd
 					if firstTokEnd < eol && line[firstTokEnd] == ',' {
 						firstTokEnd++
 					}
 					vEnd, _, _, sawAuthParam, tokenCount := scanHTTPAuthSchemePayloadEndWithMeta(line[:eol], leadWS, firstTokEnd)
-					if vEnd > schemeEnd && (sawAuthParam || (tokenCount == 1 && looksLikeColonHTTPAuthSingleTokenPayload(line[:eol], schemeEnd, vEnd))) {
+					if vEnd > schemeEnd && (sawAuthParam || (tokenCount == 1 && looksLikeColonHTTPAuthSingleTokenPayload(line[:eol], schemeEnd, vEnd, isKnown))) {
 						out = append(out, diagSpan{
 							start: baseOff + leadWS,
 							end:   baseOff + vEnd,
@@ -18888,9 +19101,10 @@ func isHTTPAuthSchemeLogfmtKey(key string, credContext bool) bool {
 func isHTTPAuthSchemeToken(tok string) bool {
 	switch strings.ToLower(tok) {
 	case "basic", "bearer", "digest", "hoba", "mutual", "negotiate", "oauth",
-		"ntlm", "kerberos", "dpop", "hawk", "vapid", "gnap", "privatetoken",
+		"ntlm", "kerberos", "dpop", "hawk", "mac", "vapid", "gnap", "privatetoken",
+		"googlelogin", "sharedkey", "sharedkeylite", "aws",
 		"scram-sha-1", "scram-sha-1-plus", "scram-sha-256", "scram-sha-256-plus",
-		"aws4-hmac-sha256", "aws4-ecdsa-p256-sha256",
+		"aws4-hmac-sha256", "aws4-ecdsa-p256-sha256", "tc3-hmac-sha256",
 		"token", "apikey", "api-key", "hmac", "signature":
 		return true
 	default:
@@ -18924,7 +19138,14 @@ func isNonAuthSchemeProseWord(low string) bool {
 		"the", "a", "an", "for", "from", "with", "without", "cannot", "could",
 		"must", "should", "unable", "please", "check", "see", "use", "try",
 		"get", "set", "bad", "wrong", "too", "in", "on", "at", "by", "to",
-		"of", "or", "and", "will", "would", "may", "can", "do", "does", "did":
+		"of", "or", "and", "will", "would", "may", "can", "do", "does", "did",
+		"proxy", "client", "server", "request", "response", "service", "backend",
+		"upstream", "downstream", "account", "project", "endpoint", "connection",
+		"session", "network", "gateway", "access", "identity", "provider",
+		"metadata", "context", "config", "configuration", "setting", "settings",
+		"policy", "permission", "permissions", "role", "scope", "scopes", "user",
+		"caller", "target", "source", "local", "remote", "default", "fallback",
+		"primary", "secondary", "internal", "external":
 		return true
 	default:
 		return false
@@ -18935,7 +19156,8 @@ func isHTTPAuthParamListScheme(schemeLow string) bool {
 	switch schemeLow {
 	case "digest", "oauth", "hoba", "mutual", "hmac", "signature",
 		"scram-sha-1", "scram-sha-1-plus", "scram-sha-256", "scram-sha-256-plus",
-		"aws4-hmac-sha256", "aws4-ecdsa-p256-sha256", "hawk", "vapid":
+		"aws4-hmac-sha256", "aws4-ecdsa-p256-sha256", "tc3-hmac-sha256",
+		"hawk", "mac", "googlelogin", "vapid":
 		return true
 	default:
 		return strings.HasPrefix(schemeLow, "hmac-") || strings.HasPrefix(schemeLow, "aws4-")
@@ -19035,6 +19257,12 @@ func isHTTPAuthParamNameForScheme(schemeLow, paramLow string) bool {
 			schemeLow == "scram-sha-256" || schemeLow == "scram-sha-256-plus"
 	case "result":
 		return schemeLow == "hoba"
+	case "id", "ts", "mac", "ext", "hash", "dlg", "app", "alg", "bodyhash":
+		return schemeLow == "hawk" || schemeLow == "mac"
+	case "auth":
+		return schemeLow == "googlelogin"
+	case "t", "k":
+		return schemeLow == "vapid"
 	default:
 		return strings.HasPrefix(paramLow, "oauth_") && len(paramLow) > len("oauth_")
 	}
@@ -19072,9 +19300,17 @@ func looksLikeBase64AuthPayloadTokenForContext(schemeLow, cand string, sawAuthPa
 	// Base64 padding ends in `=` / `==` or has empty value, unlike `component=bq`.
 	afterEq := cand[eq+1:]
 	if afterEq == "" || afterEq[0] == '=' {
+		colons := 0
 		for i := 0; i < eq; i++ {
 			b := cand[i]
-			if !isASCIIAlnum(b) && b != '+' && b != '/' && b != '-' && b != '_' {
+			if b == ':' {
+				if i == 0 || i+1 == eq || colons > 0 {
+					return false
+				}
+				colons++
+				continue
+			}
+			if !isASCIIAlnum(b) && b != '+' && b != '/' && b != '-' && b != '_' && b != '.' {
 				return false
 			}
 		}
@@ -19381,7 +19617,10 @@ func isSafeHTTPAuthSingleTokenProseWord(low string) bool {
 	switch low {
 	case "unauthorized", "mismatch", "rejected", "expired", "failed", "failure", "invalid", "missing",
 		"denied", "forbidden", "required", "unknown", "unsupported", "accepted", "verified", "disabled",
-		"enabled", "expected", "unexpected", "configured", "unconfigured", "authenticated", "unauthenticated",
+		"enabled", "expected", "unexpected", "configured", "unconfigured", "misconfigured",
+		"unrecognized", "unspecified", "unimplemented", "disconnected", "terminated", "interrupted",
+		"exhausted", "overloaded", "throttled", "blocked", "dropped", "skipped", "ignored",
+		"retrying", "resolved", "authenticated", "unauthenticated",
 		"authorized", "succeeded", "completed", "pending", "processing", "validated", "unverified", "malformed",
 		"corrupted", "revoked", "unavailable", "unreachable", "timeout", "timedout", "canceled", "cancelled",
 		"provided", "supplied", "received", "returned", "detected", "present", "absent", "empty", "redacted",
@@ -19394,7 +19633,7 @@ func isSafeHTTPAuthSingleTokenProseWord(low string) bool {
 	}
 }
 
-func looksLikeColonHTTPAuthSingleTokenPayload(line string, schemeEnd, vEnd int) bool {
+func looksLikeColonHTTPAuthSingleTokenPayload(line string, schemeEnd, vEnd int, isKnownScheme bool) bool {
 	i := schemeEnd
 	for i < vEnd && (line[i] == ' ' || line[i] == '\t' || line[i] == ',') {
 		i++
@@ -19428,7 +19667,7 @@ func looksLikeColonHTTPAuthSingleTokenPayload(line string, schemeEnd, vEnd int) 
 			hasUpper = true
 		case c >= '0' && c <= '9':
 			hasDigit = true
-		case c == '=' || c == '+' || c == '/' || c == '_' || c == '-':
+		case c == '=' || c == '+' || c == '/' || c == '_' || c == '-' || c == ':':
 			hasTokSym = true
 		case c == '.' && k > 0 && k+1 < len(trimmed):
 			hasDotInside = true
@@ -19437,7 +19676,7 @@ func looksLikeColonHTTPAuthSingleTokenPayload(line string, schemeEnd, vEnd int) 
 	if hasUpper || hasDigit || hasTokSym || hasDotInside {
 		return true
 	}
-	if len(trimmed) >= 8 && allLowerASCII {
+	if isKnownScheme && len(trimmed) >= 8 && allLowerASCII {
 		return !isSafeHTTPAuthSingleTokenProseWord(trimmed)
 	}
 	return false
@@ -19620,12 +19859,30 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 			if isPosCoveredBySortedMasks(lineOffset+schemeStart, enclosingMasks) {
 				continue
 			}
+			alreadyRedacted := false
+			for _, marker := range []string{"[REDACTED_PRIVATE_KEY]", "[REDACTED]"} {
+				if strings.HasPrefix(line[schemeStart:], marker) {
+					end := schemeStart + len(marker)
+					if end >= len(line) || line[end] == '\\' || isLogfmtContainerTrailingDelim(line[end]) {
+						pos = max(pos, end)
+						alreadyRedacted = true
+						break
+					}
+				}
+			}
+			if alreadyRedacted {
+				continue
+			}
 			vEnd := scanDirectColonAuthHeaderTokenEnd(line, schemeStart)
 			if vEnd <= schemeStart {
 				continue
 			}
 			tok := line[schemeStart:vEnd]
 			inner, quoted := unwrapHTTPAuthQuoteToken(tok)
+			if inner == "[REDACTED]" || inner == "[REDACTED_PRIVATE_KEY]" {
+				pos = max(pos, vEnd)
+				continue
+			}
 			if !quoted && isSafeHTTPAuthSingleTokenProseWord(strings.ToLower(inner)) {
 				continue
 			}
@@ -19672,7 +19929,7 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 			continue
 		}
 		if !sawAuthParam {
-			if tokenCount != 1 || !looksLikeColonHTTPAuthSingleTokenPayload(line, schemeEnd, vEnd) {
+			if tokenCount != 1 || !looksLikeColonHTTPAuthSingleTokenPayload(line, schemeEnd, vEnd, isKnownScheme) {
 				continue
 			}
 			if !isKnownScheme {
@@ -21694,20 +21951,20 @@ func stripHTTPHeaderKeyPrefix(low string) (leaf string, ok bool) {
 
 func isHTTPHeaderCredentialLeaf(leaf string) bool {
 	leaf = stripHTTPHeaderLeafIndexSuffix(leaf)
-	if leaf == "auth" {
+	if strings.EqualFold(leaf, "auth") {
 		return true
 	}
 	if classifyNormalizedDiagKeyLeaf(leaf, false) != overlongKeyMatchNone {
 		return true
 	}
-	return hasCredentialLeafSuffix(leaf)
+	return hasCredentialLeafSuffix(strings.ToLower(leaf))
 }
 
 func isExplicitStandaloneCredentialLeaf(leaf string) bool {
 	if classifyNormalizedDiagKeyLeaf(leaf, false) != overlongKeyMatchNone {
 		return true
 	}
-	return hasCredentialLeafSuffix(leaf)
+	return hasCredentialLeafSuffix(strings.ToLower(leaf))
 }
 
 func isExplicitStandaloneCredentialLogfmtKey(key string) bool {
@@ -22477,7 +22734,8 @@ func findNextJSONContainerSecretPrefix(raw string, cursor int, escapedJSON bool)
 		if afterColon >= len(raw) || (raw[afterColon] != '[' && raw[afterColon] != '{') {
 			continue
 		}
-		if matchJSONKeyBeforeColon(raw, colonIdx, cursor, escapedJSON, true) != overlongKeyMatchSecret {
+		keyKind := matchJSONKeyBeforeColon(raw, colonIdx, cursor, escapedJSON, true)
+		if keyKind != overlongKeyMatchSecret && (raw[afterColon] != '{' || keyKind != overlongKeyMatchAuth) {
 			continue
 		}
 		return afterColon + 1, raw[afterColon], true
@@ -23280,15 +23538,15 @@ func scanJSONArrayNonStringScalarEnd(raw string, start int, escapedJSON bool) (i
 	return start, false
 }
 
-func isJSONSecretArrayKeyRange(raw string, start, end int, escapedJSON bool) bool {
+func classifyJSONSecretArrayKeyRange(raw string, start, end int, escapedJSON bool) overlongKeyMatchKind {
 	qLen := 1
 	if escapedJSON {
 		qLen = 2
 	}
 	if start < 0 || end-start <= 2*qLen || end > len(raw) {
-		return false
+		return overlongKeyMatchNone
 	}
-	return classifyDiagJSONKey(raw[start+qLen:end-qLen]) == overlongKeyMatchSecret
+	return classifyDiagJSONKey(raw[start+qLen : end-qLen])
 }
 
 func stepJSONSecretArrayNonElem(
@@ -23337,8 +23595,15 @@ func stepJSONSecretArrayNonElem(
 					switch {
 					case top == diagJSONFrameSecretObj:
 						state.pendingKeyState = diagSecretArrPendingKey
-					case top == diagJSONFrameObj && lastStrStart >= 0 && isJSONSecretArrayKeyRange(raw, lastStrStart, j+1, false):
-						state.pendingKeyState = diagSecretArrPendingKey
+					case top == diagJSONFrameObj && lastStrStart >= 0:
+						switch classifyJSONSecretArrayKeyRange(raw, lastStrStart, j+1, false) {
+						case overlongKeyMatchSecret:
+							state.pendingKeyState = diagSecretArrPendingKey
+						case overlongKeyMatchAuth:
+							state.pendingKeyState = diagSecretArrPendingAuthKey
+						default:
+							state.pendingKeyState = diagSecretArrPendingNone
+						}
 					default:
 						state.pendingKeyState = diagSecretArrPendingNone
 					}
@@ -23361,8 +23626,15 @@ func stepJSONSecretArrayNonElem(
 					switch {
 					case top == diagJSONFrameSecretObj:
 						state.pendingKeyState = diagSecretArrPendingKey
-					case top == diagJSONFrameObj && lastStrStart >= 0 && isJSONSecretArrayKeyRange(raw, lastStrStart, j+1, true):
-						state.pendingKeyState = diagSecretArrPendingKey
+					case top == diagJSONFrameObj && lastStrStart >= 0:
+						switch classifyJSONSecretArrayKeyRange(raw, lastStrStart, j+1, true) {
+						case overlongKeyMatchSecret:
+							state.pendingKeyState = diagSecretArrPendingKey
+						case overlongKeyMatchAuth:
+							state.pendingKeyState = diagSecretArrPendingAuthKey
+						default:
+							state.pendingKeyState = diagSecretArrPendingNone
+						}
 					default:
 						state.pendingKeyState = diagSecretArrPendingNone
 					}
@@ -23393,9 +23665,12 @@ func stepJSONSecretArrayNonElem(
 		case ' ', '\t', '\r':
 		case ':':
 			top := state.topFrame()
-			if (top == diagJSONFrameObj || top == diagJSONFrameSecretObj) && state.pendingKeyState == diagSecretArrPendingKey {
+			switch {
+			case (top == diagJSONFrameObj || top == diagJSONFrameSecretObj) && state.pendingKeyState == diagSecretArrPendingKey:
 				state.pendingKeyState = diagSecretArrPendingColon
-			} else {
+			case top == diagJSONFrameObj && state.pendingKeyState == diagSecretArrPendingAuthKey:
+				state.pendingKeyState = diagSecretArrPendingAuthColon
+			default:
 				state.pendingKeyState = diagSecretArrPendingNone
 			}
 		case '"':
@@ -23423,7 +23698,8 @@ func stepJSONSecretArrayNonElem(
 			}
 		case '{':
 			top := state.topFrame()
-			isSecretObj := top == diagJSONFrameSecretObj || (top == diagJSONFrameObj && state.pendingKeyState == diagSecretArrPendingColon)
+			isSecretObj := top == diagJSONFrameSecretObj || state.inSecretObjAncestor() ||
+				(top == diagJSONFrameObj && (state.pendingKeyState == diagSecretArrPendingColon || state.pendingKeyState == diagSecretArrPendingAuthColon))
 			if isSecretObj {
 				state.pushFrame(diagJSONFrameSecretObj)
 			} else {
@@ -23631,7 +23907,11 @@ elemLoop:
 			}
 			continue
 		case '{':
-			state.pushFrame(diagJSONFrameObj)
+			if state.inSecretObjAncestor() {
+				state.pushFrame(diagJSONFrameSecretObj)
+			} else {
+				state.pushFrame(diagJSONFrameObj)
+			}
 			state.pendingKeyState = diagSecretArrPendingNone
 			j++
 			continue
@@ -24278,6 +24558,7 @@ func collectStructuralCredentialSpansCoreWithCarry(
 	arrStartPos := 0
 	if entrySecretArray.hasTopPendingColon() {
 		pendKind := entrySecretArray.kind
+		pendState := entrySecretArray.pendingKeyState
 		entrySecretArray = diagSecretArrayState{}
 		j := 0
 		if pendKind.isEscaped() {
@@ -24299,8 +24580,8 @@ func collectStructuralCredentialSpansCoreWithCarry(
 		}
 		switch {
 		case j >= len(raw):
-			return nil, diagOpenQuoteNone, diagSecretArrayState{kind: pendKind, pendingKeyState: diagSecretArrPendingColon}, entryCredContainer, entryNonCredJSON
-		case raw[j] == '[':
+			return nil, diagOpenQuoteNone, diagSecretArrayState{kind: pendKind, pendingKeyState: pendState}, entryCredContainer, entryNonCredJSON
+		case pendState == diagSecretArrPendingColon && raw[j] == '[':
 			entrySecretArray = diagSecretArrayState{kind: pendKind}
 			entrySecretArray.pushFrame(diagJSONFrameSecretArr)
 			arrStartPos = j + 1
@@ -24308,7 +24589,7 @@ func collectStructuralCredentialSpansCoreWithCarry(
 			entrySecretArray = diagSecretArrayState{kind: pendKind}
 			entrySecretArray.pushFrame(diagJSONFrameSecretObj)
 			arrStartPos = j + 1
-		case !pendKind.isEscaped() && raw[j] == '"':
+		case pendState == diagSecretArrPendingColon && !pendKind.isEscaped() && raw[j] == '"':
 			valStart := j + 1
 			if closeRel := findClosingDoubleQuoteOnLine(raw[valStart:]); closeRel >= 0 {
 				valEnd := valStart + closeRel
@@ -24363,7 +24644,7 @@ func collectStructuralCredentialSpansCoreWithCarry(
 				_, nextNonCred = stepNonCredJSONLine(raw, nextNonCred, allowFreshRecord, extraNonCredBlocked)
 			}
 			return spans, diagOpenQuotePlain, diagSecretArrayState{}, diagCredContainerState{}, nextNonCred
-		case pendKind.isEscaped() && j+1 < len(raw) && raw[j] == '\\' && raw[j+1] == '"':
+		case pendState == diagSecretArrPendingColon && pendKind.isEscaped() && j+1 < len(raw) && raw[j] == '\\' && raw[j+1] == '"':
 			valStart := j + 2
 			escRel := findClosingJSONEscapedQuote(raw[valStart:])
 			bareRel := findEscapedQuoteOuterCloseFallback(raw[valStart:], pendKind == diagOpenQuoteEscapedLogfmt)
@@ -24732,13 +25013,21 @@ func detectTrailingJSONSecretPendingColon(
 				break
 			}
 		}
-		if openQ < lineStart || classifyDiagJSONKey(raw[openQ+1:qEnd-1]) != overlongKeyMatchSecret {
+		if openQ < lineStart {
+			return diagSecretArrayState{}
+		}
+		keyKind := classifyDiagJSONKey(raw[openQ+1 : qEnd-1])
+		if keyKind != overlongKeyMatchSecret && keyKind != overlongKeyMatchAuth {
 			return diagSecretArrayState{}
 		}
 		if hasBlockedOverlap(openQ, colonPos+1) {
 			return diagSecretArrayState{}
 		}
-		return diagSecretArrayState{kind: diagOpenQuotePlain, pendingKeyState: diagSecretArrPendingColon}
+		pendState := diagSecretArrPendingColon
+		if keyKind == overlongKeyMatchAuth {
+			pendState = diagSecretArrPendingAuthColon
+		}
+		return diagSecretArrayState{kind: diagOpenQuotePlain, pendingKeyState: pendState}
 	}
 	if closeBS == 1 {
 		openQ := -1
@@ -24758,7 +25047,11 @@ func detectTrailingJSONSecretPendingColon(
 				break
 			}
 		}
-		if openQ < lineStart || classifyDiagJSONKey(raw[openQ+2:qEnd-2]) != overlongKeyMatchSecret {
+		if openQ < lineStart {
+			return diagSecretArrayState{}
+		}
+		keyKind := classifyDiagJSONKey(raw[openQ+2 : qEnd-2])
+		if keyKind != overlongKeyMatchSecret && keyKind != overlongKeyMatchAuth {
 			return diagSecretArrayState{}
 		}
 		if hasBlockedOverlap(openQ, colonPos+1) {
@@ -24772,7 +25065,11 @@ func detectTrailingJSONSecretPendingColon(
 		if logfmtSc.advanceTo(raw, openQ) {
 			kind = diagOpenQuoteEscapedLogfmt
 		}
-		return diagSecretArrayState{kind: kind, pendingKeyState: diagSecretArrPendingColon}
+		pendState := diagSecretArrPendingColon
+		if keyKind == overlongKeyMatchAuth {
+			pendState = diagSecretArrPendingAuthColon
+		}
+		return diagSecretArrayState{kind: kind, pendingKeyState: pendState}
 	}
 	return diagSecretArrayState{}
 }

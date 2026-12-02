@@ -67313,7 +67313,7 @@ service:
 					for i := 0; i < len(key); i++ {
 						tr.stepByte(key[i])
 					}
-					want := reDiagJSONSecretKeyExact.MatchString(key)
+					want := classifyDiagJSONKey(key) == overlongKeyMatchSecret
 					if got := tr.matches(); got != want {
 						t.Fatalf("overlongSecretKeyTracker mismatch for key len=%d (%q): got=%v want=%v", len(key), key[:min(len(key), 64)], got, want)
 					}
@@ -71251,6 +71251,284 @@ func TestCollectorIssue204FollowUps(t *testing.T) {
 		} {
 			assertParity(t, tc.name, tc.input, tc.forbidden, tc.required)
 		}
+	})
+
+	t.Run("review_followups", func(t *testing.T) {
+		overlongPad := strings.Repeat("p", collectorMaxPendingDiagLineBytes+2048)
+
+		t.Run("p1_1_noncred_depth_cap_latch_and_boundaries", func(t *testing.T) {
+			const deepN = 250_000
+			objSpam := strings.Repeat(`{"a":`, deepN)
+			arrSpam := strings.Repeat(`[ `, deepN)
+
+			objAllocs := testing.AllocsPerRun(2, func() {
+				_, st := stepNonCredJSONLine(objSpam, diagNonCredJSONState{}, true, nil)
+				if st.active {
+					t.Fatalf("expected inactive state for deep object spam, got depth=%d", st.depth)
+				}
+			})
+			if objAllocs > 1000 {
+				t.Fatalf("stepNonCredJSONLine deep object spam allocated %.0f objects for N=%d, want <= 1000", objAllocs, deepN)
+			}
+			arrAllocs := testing.AllocsPerRun(2, func() {
+				_, st := stepNonCredJSONLine(arrSpam, diagNonCredJSONState{}, true, nil)
+				if st.active {
+					t.Fatalf("expected inactive state for deep array spam, got depth=%d", st.depth)
+				}
+			})
+			if arrAllocs > 1000 {
+				t.Fatalf("stepNonCredJSONLine deep array spam allocated %.0f objects for N=%d, want <= 1000", arrAllocs, deepN)
+			}
+
+			// Credential-chain depth cap abort must not restart a fresh non-cred container past depth 256.
+			credDeepCont := `{"a\\b":` + strings.Repeat(`{"a":`, 255) + `{"x":{"note":"line1` + "\n" + `  token_json={secret=LEAKED_PAST_256}` + "\n" + `  password=LEAKED_PW_PAST_256"` + "\n"
+			assertParity(
+				t,
+				"cred_chain_depth_cap_no_restart",
+				credDeepCont,
+				[]string{"LEAKED_PAST_256", "LEAKED_PW_PAST_256"},
+				[]string{"[REDACTED]"},
+			)
+
+			// Overlong streaming variant of credential-chain depth cap abort.
+			credDeepOverlong := `{"a\\b":` + strings.Repeat(`{"a":`, 255) + `{"x":{"pad":"` + overlongPad + `","note":"line1` + "\n" + `  token_json={secret=LEAKED_OVERLONG_256}` + "\n" + `  password=LEAKED_OVERLONG_PW_256"` + "\n"
+			assertParity(
+				t,
+				"cred_chain_depth_cap_overlong_no_restart",
+				credDeepOverlong,
+				[]string{"LEAKED_OVERLONG_256", "LEAKED_OVERLONG_PW_256"},
+				[]string{"[REDACTED]"},
+			)
+
+			// Exact depth boundary checks: 254 (within cap secret container), 255, 256 (max tracked), 257 (cap exceeded).
+			credWithin254 := `{"a\\b":` + strings.Repeat(`{"a":`, 252) + `{"note":"line1` + "\n" + `  password=WITHIN_254_SECRET"` + strings.Repeat("}", 254) + "\n"
+			assertParity(
+				t,
+				"within_cap_254_cred_container_redacts",
+				credWithin254,
+				[]string{"WITHIN_254_SECRET"},
+				[]string{"[REDACTED]"},
+			)
+
+			for _, depth := range []int{255, 256, 257} {
+				line := strings.Repeat(`{"a":`, depth-1) + `{"note":"line1` + "\n" + `  password=BOUNDARY_VAL"` + strings.Repeat("}", depth) + "\n"
+				got := sanitizeCollectorDiagnosticsWithExporterID(line, nil, nil)
+				if depth <= maxDiagJSONTrackedDepth {
+					if !strings.Contains(got, `  password=BOUNDARY_VAL"`) {
+						t.Fatalf("depth=%d (<= cap %d) benign non-cred container unexpectedly redacted:\n%s", depth, maxDiagJSONTrackedDepth, got)
+					}
+				} else if strings.Contains(got, "BOUNDARY_VAL") {
+					t.Fatalf("depth=%d (> cap %d) failed to fail-closed and leaked BOUNDARY_VAL:\n%s", depth, maxDiagJSONTrackedDepth, got)
+				}
+			}
+		})
+
+		t.Run("p1_2_camel_compound_and_oauth2_key_matcher", func(t *testing.T) {
+			for _, tc := range []struct {
+				name      string
+				input     string
+				forbidden []string
+				required  []string
+			}{
+				{
+					name:      "json_camel_compound_and_oauth2",
+					input:     `{"passWord":"PW_C1","PassWord":"PW_C2","PASSword":"PW_C3","passPhrase":"PP_C1","PassPhrase":"PP_C2","passWd":"PWD_C1","PassWd":"PWD_C2","userPassWord":"UPW_C1","myPassPhrase":"MPP_C1","dbPassWd":"DPW_C1","OAuth2Token":"OA2_T1","OAuth2Key":"OA2_K1","oauth2token":"OA2_T2","oauth2key":"OA2_K2","OAuth2Tokens":["OA2_PL1"],"OAuth2Keys":["OA2_PK1"],"component":"bq"}` + "\n",
+					forbidden: []string{"PW_C1", "PW_C2", "PW_C3", "PP_C1", "PP_C2", "PWD_C1", "PWD_C2", "UPW_C1", "MPP_C1", "DPW_C1", "OA2_T1", "OA2_K1", "OA2_T2", "OA2_K2", "OA2_PL1", "OA2_PK1"},
+					required:  []string{`"passWord":"[REDACTED]"`, `"passPhrase":"[REDACTED]"`, `"passWd":"[REDACTED]"`, `"OAuth2Token":"[REDACTED]"`, `"OAuth2Key":"[REDACTED]"`, `"component":"bq"`},
+				},
+				{
+					name:      "logfmt_and_escaped_json_camel_compound_and_oauth2",
+					input:     "level=info passWord=PW_LF1 passPhrase=PP_LF1 passWd=PWD_LF1 PASSword=PW_LF2 OAuth2Token=OA2_LF1 OAuth2Key=OA2_LF2 component=bq\n" + `level=info msg="{\"passWord\":\"PW_ESC1\",\"passPhrase\":\"PP_ESC1\",\"OAuth2Token\":\"OA2_ESC1\"}" component=bq` + "\n",
+					forbidden: []string{"PW_LF1", "PP_LF1", "PWD_LF1", "PW_LF2", "OA2_LF1", "OA2_LF2", "PW_ESC1", "PP_ESC1", "OA2_ESC1"},
+					required:  []string{"passWord=[REDACTED]", "passPhrase=[REDACTED]", "passWd=[REDACTED]", "OAuth2Token=[REDACTED]", "OAuth2Key=[REDACTED]", "component=bq"},
+				},
+				{
+					name:      "overlong_camel_compound_and_oauth2",
+					input:     `{"pad":"` + overlongPad + `","passWord":"` + "\nOVERLONG_PW_CAMEL\"\n" + `{"pad":"` + overlongPad + `","OAuth2Token":"` + "\nOVERLONG_OA2_TOK\"\n",
+					forbidden: []string{"OVERLONG_PW_CAMEL", "OVERLONG_OA2_TOK"},
+					required:  []string{"[REDACTED]"},
+				},
+			} {
+				assertParity(t, tc.name, tc.input, tc.forbidden, tc.required)
+			}
+
+			// Backwards-compatibility invariant: every representative legacy key matched by
+			// reDiagJSONSecretKeyExact must match classifyDiagJSONKey in lower, UPPER, camel, and mixed case.
+			legacyKeys := []string{
+				"password", "passWord", "PassWord", "PASSword", "PASSWORD", "db_passWord", "db-PassWord",
+				"passwd", "passWd", "PassWd", "PASSwd", "PASSWD", "db_passWd",
+				"passphrase", "passPhrase", "PassPhrase", "PASSphrase", "PASSPHRASE", "key_passPhrase",
+				"secret", "SecRet", "SECRET", "my_SecRet",
+				"private_key", "private_Key", "PRIVATE_KEY", "private_key_id", "private_Key_Id",
+				"client_secret", "client_Secret", "client_email", "client_Email", "client_id", "client_Id",
+				"access_token", "access_ToKen", "refresh_token", "id_token", "subject_token", "actor_token",
+				"session_token", "auth_token", "bearer_token", "api_token", "oauth_token",
+				"token_json", "credentials_json", "credentials_file", "credential_file",
+				"impersonate", "impersonate_service_account", "audience",
+				"api_key", "x-api-key", "x-goog-api-key", "x-goog-iap-jwt-assertion", "iap-jwt-assertion",
+				"x-auth-token", "x-csrf-token", "x-xsrf-token", "x-amz-security-token",
+				"cookie", "cookie2", "set-cookie", "set-cookie2", "bearer", "jwt",
+				"signing_secret", "hmac_secret", "webhook_secret", "jwt_secret", "session_secret", "shared_secret", "api_secret",
+			}
+			for _, k := range legacyKeys {
+				if reDiagJSONSecretKeyExact.MatchString(k) && classifyDiagJSONKey(k) == overlongKeyMatchNone {
+					t.Fatalf("legacy key %q matched reDiagJSONSecretKeyExact but missed classifyDiagJSONKey", k)
+				}
+			}
+		})
+
+		t.Run("p1_3_case_insensitive_header_auth_and_overlong_pending_colon", func(t *testing.T) {
+			for _, tc := range []struct {
+				name      string
+				input     string
+				forbidden []string
+				required  []string
+			}{
+				{
+					name:      "mixed_case_header_prefixed_auth_logfmt",
+					input:     "level=info http.request.header.Auth=s3cr3tBareValue99 HTTP.REQUEST.HEADER.AUTH=s3cr3tUpper99 header.Auth=s3cr3tHdr99 http_request_header_Auth=s3cr3tUnder99 request.headers.Auth=s3cr3tReq99 component=bq\n" + "level=info http.request.header.Auth=Basic dTpwdw== component=bq\n",
+					forbidden: []string{"s3cr3tBareValue99", "s3cr3tUpper99", "s3cr3tHdr99", "s3cr3tUnder99", "s3cr3tReq99", "dTpwdw=="},
+					required:  []string{"http.request.header.Auth=[REDACTED]", "HTTP.REQUEST.HEADER.AUTH=[REDACTED]", "header.Auth=[REDACTED]", "http_request_header_Auth=[REDACTED]", "request.headers.Auth=[REDACTED]", "component=bq"},
+				},
+				{
+					name:      "overlong_pending_colon_http_header_auth_plain_and_escaped",
+					input:     `{"pad":"` + overlongPad + `","http.request.header.auth":` + "\n\"OVERLONG_HDR_AUTH_PLAIN\"\n" + `{"pad":"` + overlongPad + `","http.request.header.Auth":` + "\n\"OVERLONG_HDR_AUTH_MIXED\"\n" + `level=info msg="{\"pad\":\"` + overlongPad + `\",\"http.request.header.auth\":` + "\n\\\"OVERLONG_HDR_AUTH_ESC\\\"}\"\n",
+					forbidden: []string{"OVERLONG_HDR_AUTH_PLAIN", "OVERLONG_HDR_AUTH_MIXED", "OVERLONG_HDR_AUTH_ESC"},
+					required:  []string{"[REDACTED]"},
+				},
+				{
+					name:      "overlong_chained_index_suffixes",
+					input:     `{"pad":"` + overlongPad + `","api_key[0][1]":` + "\n\"OVERLONG_BRACKET_CHAIN\"\n" + `{"pad":"` + overlongPad + `","api_key.0.1":` + "\n\"OVERLONG_DOT_CHAIN\"\n" + `{"pad":"` + overlongPad + `","http.request.header.Auth[0][1]":` + "\n\"OVERLONG_HDR_IDX_CHAIN\"\n",
+					forbidden: []string{"OVERLONG_BRACKET_CHAIN", "OVERLONG_DOT_CHAIN", "OVERLONG_HDR_IDX_CHAIN"},
+					required:  []string{"[REDACTED]"},
+				},
+			} {
+				assertParity(t, tc.name, tc.input, tc.forbidden, tc.required)
+			}
+		})
+
+		t.Run("p1_4_auth_object_containers_and_secret_obj_array_obj", func(t *testing.T) {
+			for _, tc := range []struct {
+				name      string
+				input     string
+				forbidden []string
+				required  []string
+			}{
+				{
+					name:      "authorization_object_containers_single_multiline_overlong",
+					input:     `{"authorization":{"scheme":"Basic","raw":"MY_AUTH_OBJ_SECRET","token":"MY_AUTH_OBJ_TOK"},"proxy_authorization":{"raw":"MY_PROXY_AUTH_OBJ"},"http.request.header.authorization":{"val":"MY_HDR_AUTH_OBJ"},"component":"bq"}` + "\n" + "{\"authorization\":\n{\"raw\":\"ML_AUTH_OBJ_SEC\"}}\n" + `{"pad":"` + overlongPad + `","authorization":` + "\n{\"raw\":\"OV_AUTH_OBJ_SEC\"}\n",
+					forbidden: []string{"MY_AUTH_OBJ_SECRET", "MY_AUTH_OBJ_TOK", "MY_PROXY_AUTH_OBJ", "MY_HDR_AUTH_OBJ", "ML_AUTH_OBJ_SEC", "OV_AUTH_OBJ_SEC"},
+					required:  []string{`"raw":"[REDACTED]"`, `"token":"[REDACTED]"`, `"component":"bq"`},
+				},
+				{
+					name:      "secret_obj_nested_array_of_objects",
+					input:     `{"credentials":{"entries":[{"value":"SECRET_IN_OBJ_IN_ARR"}]},"apiKey":{"keys":[{"raw":"AK_NESTED_SECRET"}]},"secrets":{"matrix":[[{"deep":"SECRET_2D_ARR_OBJ"}]]},"component":"bq"}` + "\n" + `{"pad":"` + overlongPad + `","credentials":{"entries":[` + "\n{\"value\":\"OV_SECRET_IN_OBJ_IN_ARR\"}\n]}}\n",
+					forbidden: []string{"SECRET_IN_OBJ_IN_ARR", "AK_NESTED_SECRET", "SECRET_2D_ARR_OBJ", "OV_SECRET_IN_OBJ_IN_ARR"},
+					required:  []string{`"value":"[REDACTED]"`, `"raw":"[REDACTED]"`, `"deep":"[REDACTED]"`, `"component":"bq"`},
+				},
+				{
+					name:      "controls_auth_array_and_top_secret_array_obj_preserved",
+					input:     `{"headers":{"Authorization":["other","Basic dTpwdw=="]},"X-API-Key":[{"note":"safe_note","api_secret":"SEC_INNER"}],"component":"bq"}` + "\n",
+					forbidden: []string{"dTpwdw==", "SEC_INNER"},
+					required:  []string{`"other"`, `"note":"safe_note"`, `"api_secret":"[REDACTED]"`, `"component":"bq"`},
+				},
+			} {
+				assertParity(t, tc.name, tc.input, tc.forbidden, tc.required)
+			}
+		})
+
+		t.Run("p2_1_iap_header_idempotency_exact", func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				in   string
+				want string
+			}{
+				{
+					name: "plain_colon",
+					in:   "X-Goog-Iap-Jwt-Assertion: eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig_iap_idemp\n",
+					want: "X-Goog-Iap-Jwt-Assertion: [REDACTED]",
+				},
+				{
+					name: "escaped_json_colon",
+					in:   `level=info msg="{\"hdr\":\"X-Goog-Iap-Jwt-Assertion: eyJhbGciOiJFUzI1NiJ9.payload.sig_esc\"}" component=bq` + "\n",
+					want: `level=info msg="{\"hdr\":\"X-Goog-Iap-Jwt-Assertion: [REDACTED]\"}" component=bq`,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					direct := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(tc.in, nil, nil))
+					if direct != tc.want {
+						t.Fatalf("direct IAP header = %q, want %q", direct, tc.want)
+					}
+					doubleDirect := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(direct+"\n", nil, nil))
+					if doubleDirect != tc.want {
+						t.Fatalf("double-sanitized IAP header = %q, want %q", doubleDirect, tc.want)
+					}
+					for _, step := range []int{0, 1, 7, 64, 4096} {
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+						writeDiagBoundaryChunks(t, &buf, tc.in, step)
+						got := buf.String()
+						if got != tc.want {
+							t.Fatalf("stream(step=%d) IAP header = %q, want %q", step, got, tc.want)
+						}
+					}
+				})
+			}
+		})
+
+		t.Run("p2_2_hawk_mac_googlelogin_sharedkey_and_proxy_prose", func(t *testing.T) {
+			for _, tc := range []struct {
+				name      string
+				input     string
+				forbidden []string
+				required  []string
+			}{
+				{
+					name:      "hawk_id_ts_nonce_mac_colon_and_logfmt",
+					input:     `level=error msg="Authorization: Hawk id=\"dh37fgj492je\", ts=\"1353832234\", nonce=\"j4h3g2\", mac=\"aB3dE5fG7h==\"" component=bq` + "\n" + `level=info authorization=Hawk id="dh37fgj492je", ts="1353832234", nonce="j4h3g2", mac="aB3dE5fG7h==" component=bq` + "\n",
+					forbidden: []string{"dh37fgj492je", "j4h3g2", "aB3dE5fG7h=="},
+					required:  []string{`msg="Authorization: [REDACTED]"`, `authorization=[REDACTED]`, "component=bq"},
+				},
+				{
+					name:      "mac_googlelogin_sharedkey_schemes",
+					input:     "Authorization: MAC id=\"h480djs93hd8\", ts=\"1336363200\", nonce=\"dj83hs9s\", mac=\"bhCQXTVyfj5cmA9uKkPFx1zeOXM=\"\nAuthorization: GoogleLogin auth=DQAAAGgA_GOOGLE_LOGIN_SECRET\nAuthorization: SharedKey myaccount:ctzMq410TV3wS7upTBcunJTDLExehWrFP8gm7rA4=\n",
+					forbidden: []string{"h480djs93hd8", "dj83hs9s", "bhCQXTVyfj5cmA9uKkPFx1zeOXM=", "DQAAAGgA_GOOGLE_LOGIN_SECRET", "ctzMq410TV3wS7upTBcunJTDLExehWrFP8gm7rA4="},
+					required:  []string{"Authorization: [REDACTED]"},
+				},
+				{
+					name:      "proxy_misconfigured_prose_preserved",
+					input:     `level=error msg="Authorization: Proxy misconfigured" component=bq` + "\n",
+					forbidden: nil,
+					required:  []string{`msg="Authorization: Proxy misconfigured"`, "component=bq"},
+				},
+			} {
+				assertParity(t, tc.name, tc.input, tc.forbidden, tc.required)
+			}
+		})
+
+		t.Run("p2_3_telemetry_exemption_and_llm_tokens", func(t *testing.T) {
+			for _, tc := range []struct {
+				name      string
+				input     string
+				forbidden []string
+				required  []string
+			}{
+				{
+					name:      "singular_token_keys_redacted_on_cred_lines",
+					input:     `level=error msg="credentials: open /sec/k.json: permission denied" generated_token=SECRET_GEN_TOK input_token=SECRET_IN_TOK context_token=SECRET_CTX_TOK component=bq` + "\n",
+					forbidden: []string{"/sec/k.json", "SECRET_GEN_TOK", "SECRET_IN_TOK", "SECRET_CTX_TOK"},
+					required:  []string{"generated_token=[REDACTED]", "input_token=[REDACTED]", "context_token=[REDACTED]", "component=bq"},
+				},
+				{
+					name:      "llm_plural_token_telemetry_preserved_and_secret_tokens_redacted",
+					input:     `level=error msg="credentials: open /sec/k.json: permission denied" prompt_tokens=120 completion_tokens=45 total_tokens=165 token_count=42 audio_tokens=10 image_tokens=5 cache_read_tokens=50 cache_creation_tokens=20 reasoning_tokens=30 thinking_tokens=15 thought_tokens=15 prediction_tokens=12 accepted_prediction_tokens=10 rejected_prediction_tokens=2 component=bq` + "\n" + `{"api_tokens":"SECRET_API_TOKS","tokens":["SECRET_BARE_TOKS"],"audioTokens":10,"cacheReadTokens":50,"acceptedPredictionTokens":12,"component":"bq"}` + "\n",
+					forbidden: []string{"/sec/k.json", "SECRET_API_TOKS", "SECRET_BARE_TOKS"},
+					required:  []string{"prompt_tokens=120", "audio_tokens=10", "image_tokens=5", "cache_read_tokens=50", "cache_creation_tokens=20", "reasoning_tokens=30", "thinking_tokens=15", "thought_tokens=15", "prediction_tokens=12", "accepted_prediction_tokens=10", "rejected_prediction_tokens=2", `"api_tokens":"[REDACTED]"`, `"audioTokens":10`, `"cacheReadTokens":50`, `"acceptedPredictionTokens":12`},
+				},
+			} {
+				assertParity(t, tc.name, tc.input, tc.forbidden, tc.required)
+			}
+		})
 	})
 }
 
