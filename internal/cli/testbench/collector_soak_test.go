@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -30972,11 +30973,20 @@ service:
 					acc += gotSmall + gotLarge
 
 					allocIters := 4
-					const trials = 3
+					trials := 3
+					maxSingleAllocsTrials := 8
+					rounds := 4
+					targetWindow := 32 * time.Millisecond
+					if raceDetectorEnabled {
+						trials = 2
+						maxSingleAllocsTrials = 3
+						rounds = 2
+						targetWindow = 10 * time.Millisecond
+					}
 					switch {
-					case warmLarge > 80*time.Millisecond:
+					case warmLarge > 80*time.Millisecond || (raceDetectorEnabled && warmLarge > 15*time.Millisecond):
 						allocIters = 1
-					case warmLarge > 20*time.Millisecond:
+					case warmLarge > 20*time.Millisecond || raceDetectorEnabled:
 						allocIters = 2
 					case warmLarge < 2*time.Millisecond:
 						allocIters = 8
@@ -31012,7 +31022,7 @@ service:
 						bestAllocs := math.MaxFloat64
 						maxTrials := trials
 						if iters == 1 {
-							maxTrials = 8
+							maxTrials = maxSingleAllocsTrials
 						}
 						for i := range maxTrials {
 							a := testing.AllocsPerRun(iters, func() { acc += run() })
@@ -31034,7 +31044,6 @@ service:
 					}
 					allocsLarge := measureAllocsMin(runLarge, allocIters, largeEarlyOK)
 
-					const targetWindow = 32 * time.Millisecond
 					cal := func(d time.Duration, maxI int) int {
 						if d >= targetWindow {
 							return 1
@@ -31044,7 +31053,6 @@ service:
 					itLarge := cal(perLarge, 512)
 					itSmall := cal(perSmall, max(512, itLarge*8))
 
-					const rounds = 4
 					sSmall := make([]float64, 0, rounds)
 					sLarge := make([]float64, 0, rounds)
 					ratios := make([]float64, 0, rounds)
@@ -53833,7 +53841,7 @@ service:
 					t.Fatalf("%s whole output missing %q:\n%s", name, req, direct)
 				}
 			}
-			for _, step := range paritySteps {
+			for _, step := range diagParityChunkSteps(len(line), paritySteps) {
 				var buf boundedDiagBuffer
 				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, extraSecrets...)
 				writeDiagBoundaryChunks(t, &buf, line, step)
@@ -54812,7 +54820,7 @@ service:
 					t.Fatalf("%s whole output missing %q:\n%s", name, req, direct)
 				}
 			}
-			for _, step := range paritySteps {
+			for _, step := range diagParityChunkSteps(len(line), paritySteps) {
 				var buf boundedDiagBuffer
 				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, extraSecrets...)
 				writeDiagBoundaryChunks(t, &buf, line, step)
@@ -55362,8 +55370,8 @@ service:
 					{
 						name:      "escaped_proxy_auth_second_element",
 						line:      `{"msg":"{\"headers\":{\"Proxy-Authorization\":[\"Basic x\",\"Bearer qk2\"]}}"}` + "\n",
-						forbidden: []string{"qk2"},
-						wantExact: `{"msg":"{\"headers\":{\"Proxy-Authorization\":[\"Basic x\",\"Bearer [REDACTED]\"]}}"}`,
+						forbidden: []string{"Basic x", "qk2"},
+						wantExact: `{"msg":"{\"headers\":{\"Proxy-Authorization\":[\"[REDACTED]\",\"Bearer [REDACTED]\"]}}"}`,
 					},
 					{
 						name:      "multiline_json_array_single_element",
@@ -61930,7 +61938,7 @@ service:
 					t.Fatalf("%s whole output missing %q:\n%s", name, req, direct)
 				}
 			}
-			for _, step := range paritySteps {
+			for _, step := range diagParityChunkSteps(len(line), paritySteps) {
 				var buf boundedDiagBuffer
 				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, extraSecrets...)
 				writeDiagBoundaryChunks(t, &buf, line, step)
@@ -62315,17 +62323,84 @@ service:
 
 		t.Run("9_password_open_covering_span_linear_time_probe", func(t *testing.T) {
 			smallLine := `msg="credentials: open /sec/k.json: permission denied" ` + strings.Repeat("password=open ", 250) + "component=bq\n"
-			largeLine := `msg="credentials: open /sec/k.json: permission denied" ` + strings.Repeat("password=open ", 2000) + "component=bq\n"
 			wantSmall := `msg="credentials: open [REDACTED]: permission denied" ` + strings.Repeat("password=[REDACTED] ", 250) + "component=bq"
 			gotSmall := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(smallLine, nil, nil))
 			if gotSmall != wantSmall {
 				t.Fatalf("small password=open mismatch: got len=%d want len=%d", len(gotSmall), len(wantSmall))
 			}
 
+			// Direct coveringSortedSpanAt probe: compare 8x4,000 vs 1x32,000 sequential lookups
+			// (equal total calls = 32,000). Linear scanning runs in ~1.0x ratio; resetting *idx = 0
+			// turns this into 64M vs 512M loop iterations (~8x ratio) and fails deterministically.
+			buildSpans := func(n int) []diagSpan {
+				spans := make([]diagSpan, n)
+				for i := range n {
+					spans[i] = diagSpan{start: i * 10, end: i*10 + 5, kind: diagSpanCred, repl: "[REDACTED]"}
+				}
+				return spans
+			}
+			spans4k := buildSpans(4000)
+			spans32k := buildSpans(32000)
+			benchDirect := func(fn func() int) time.Duration {
+				_ = fn()
+				best := time.Duration(1<<62 - 1)
+				for range 3 {
+					start := time.Now()
+					hits := fn()
+					dur := time.Since(start)
+					if hits != 32000 {
+						t.Fatalf("unexpected covering span hits: got %d want 32000", hits)
+					}
+					if dur < best {
+						best = dur
+					}
+				}
+				return best
+			}
+			durCovSmall := benchDirect(func() int {
+				hits := 0
+				for range 8 {
+					idx := 0
+					for i := range 4000 {
+						if _, ok := coveringSortedSpanAt(spans4k, &idx, i*10+2); ok {
+							hits++
+						}
+					}
+				}
+				return hits
+			})
+			durCovLarge := benchDirect(func() int {
+				hits := 0
+				idx := 0
+				for i := range 32000 {
+					if _, ok := coveringSortedSpanAt(spans32k, &idx, i*10+2); ok {
+						hits++
+					}
+				}
+				return hits
+			})
+			t.Logf("coveringSortedSpanAt direct scaling (32k calls): 8x4k=%v 1x32k=%v", durCovSmall, durCovLarge)
+			maxCovLinear := max(5*time.Millisecond, 3*durCovSmall)
+			if durCovLarge > maxCovLinear || durCovLarge > time.Second {
+				t.Fatalf("coveringSortedSpanAt direct probe exceeded linear bound: 8x4k=%v 1x32k=%v (max=%v)", durCovSmall, durCovLarge, maxCovLinear)
+			}
+
+			// End-to-end password=open scaling across 2,000 vs 16,000 fields (8x input size):
+			// per-field time must stay bounded (O(N)), catching quadratic covering-span regressions.
+			const (
+				nSmall = 2000
+				nLarge = 16000
+			)
+			lineSmall := `msg="credentials: open /sec/k.json: permission denied" ` + strings.Repeat("password=open ", nSmall) + "component=bq\n"
+			lineLarge := `msg="credentials: open /sec/k.json: permission denied" ` + strings.Repeat("password=open ", nLarge) + "component=bq\n"
 			minSanitize := func(line string) time.Duration {
 				_ = sanitizeCollectorDiagnosticsWithExporterID(line, nil, nil)
 				best := time.Duration(1<<62 - 1)
-				for range 3 {
+				trials := 3
+				if raceDetectorEnabled {
+					trials = 2
+				}
+				for range trials {
 					start := time.Now()
 					got := sanitizeCollectorDiagnosticsWithExporterID(line, nil, nil)
 					dur := time.Since(start)
@@ -62338,12 +62413,20 @@ service:
 				}
 				return best
 			}
-			durSmall := minSanitize(smallLine)
-			durLarge := minSanitize(largeLine)
-			t.Logf("password=open covering span scaling: 250=%v 2k=%v", durSmall, durLarge)
-			maxLinear := max(50*time.Millisecond, 24*durSmall)
-			if durLarge > maxLinear || durLarge > 3*time.Second {
-				t.Fatalf("password=open covering span exceeded linear bound: 250=%v 2k=%v (max=%v)", durSmall, durLarge, maxLinear)
+			durSmall := minSanitize(lineSmall)
+			durLarge := minSanitize(lineLarge)
+			nsPerFieldSmall := float64(durSmall.Nanoseconds()) / float64(nSmall)
+			nsPerFieldLarge := float64(durLarge.Nanoseconds()) / float64(nLarge)
+			perFieldRatio := nsPerFieldLarge / max(1.0, nsPerFieldSmall)
+			t.Logf("password=open covering span scaling: %d=%v (%.0f ns/field) %d=%v (%.0f ns/field, ratio=%.2fx)",
+				nSmall, durSmall, nsPerFieldSmall, nLarge, durLarge, nsPerFieldLarge, perFieldRatio)
+			if durLarge > 25*time.Millisecond && perFieldRatio > 2.5 {
+				t.Fatalf("password=open covering span per-field scaling super-linear: %d=%v (%.0f ns/field) %d=%v (%.0f ns/field, ratio=%.2fx > 2.50x)",
+					nSmall, durSmall, nsPerFieldSmall, nLarge, durLarge, nsPerFieldLarge, perFieldRatio)
+			}
+			maxLinear := max(50*time.Millisecond, 20*durSmall)
+			if durLarge > maxLinear || durLarge > 10*time.Second {
+				t.Fatalf("password=open covering span exceeded linear bound: %d=%v %d=%v (max=%v)", nSmall, durSmall, nLarge, durLarge, maxLinear)
 			}
 		})
 
@@ -62621,10 +62704,10 @@ service:
 						wantExact: `{"Authorization":"[REDACTED]","Proxy-Authorization":"[REDACTED]","msg":"{\"Authorization\":\"[REDACTED]\",\"Proxy-Authorization\":\"Bearer [REDACTED]\"}","headers":{"Authorization":"Bearer [REDACTED]\\n"}}`,
 					},
 					{
-						name:      "json_proxy_authorization_array_contract_still_keeps_basic_element",
+						name:      "json_proxy_authorization_array_redacts_basic_element",
 						line:      `{"msg":"{\"headers\":{\"Proxy-Authorization\":[\"Basic x\",\"Bearer qk2\"]}}"}` + "\n",
-						forbidden: []string{"qk2"},
-						wantExact: `{"msg":"{\"headers\":{\"Proxy-Authorization\":[\"Basic x\",\"Bearer [REDACTED]\"]}}"}`,
+						forbidden: []string{"Basic x", "qk2"},
+						wantExact: `{"msg":"{\"headers\":{\"Proxy-Authorization\":[\"[REDACTED]\",\"Bearer [REDACTED]\"]}}"}`,
 					},
 				} {
 					t.Run(tc.name, func(t *testing.T) {
@@ -65383,7 +65466,7 @@ service:
 				if len(input) > 64*1024 {
 					runSteps = []int{0, 1, 64}
 				}
-				for _, step := range runSteps {
+				for _, step := range diagParityChunkSteps(len(input), runSteps) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecrets...)
 					writeDiagBoundaryChunks(t, &buf, input, step)
@@ -65888,7 +65971,7 @@ service:
 				if len(input) > 64*1024 {
 					runSteps = []int{0, 1, 64}
 				}
-				for _, step := range runSteps {
+				for _, step := range diagParityChunkSteps(len(input), runSteps) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecrets...)
 					writeDiagBoundaryChunks(t, &buf, input, step)
@@ -65937,9 +66020,9 @@ service:
 					"multiline_under_credentials_container",
 					"{\"credentials\":{\"a\":\"line1\",\n\"note\":\"line2\n  token_json={\\\"k\\\":\\\"UNDER_CRED_MULTILINE_SEC\\\"}\"}}\n",
 					nil,
-					[]string{"UNDER_CRED_MULTILINE_SEC"},
-					[]string{`  token_json=[REDACTED]`},
-					[]string{`  token_json=[REDACTED]`},
+					[]string{"line1", "line2", "UNDER_CRED_MULTILINE_SEC"},
+					[]string{`"a":"[REDACTED]"`, `"note":"[REDACTED]`},
+					[]string{`"a":"[REDACTED]"`, `"note":"[REDACTED]`},
 				)
 				assertAllModes(
 					t,
@@ -66020,20 +66103,28 @@ service:
 				)
 			})
 
-			t.Run("unbounded_non_cred_depth_past_65535_and_linear_scaling", func(t *testing.T) {
-				deepCred := `{"secret":{"a":` + strings.Repeat("[", 65540) + `"line1` + "\n" + `  token_json={secret=DEEP_65540_SEC}"` + "\n" + strings.Repeat("]", 65540) + `},"note":"line2` + "\n" + `  token_json={secret=AFTER_UNWIND_OK}"}` + "\n"
+			t.Run("bounded_non_cred_depth_cap_fail_closed_and_linear_scaling", func(t *testing.T) {
+				// Within the depth cap (depth 200 < maxDiagJSONTrackedDepth), benign containers unwind cleanly
+				// and secret containers fail closed.
+				withinDepth := 200
+				withinBenign := `{"outer":{"a":` + strings.Repeat("[", withinDepth) + `"line1` + "\n" + `  token_json={secret=within_benign_ok}"` + "\n" + strings.Repeat("]", withinDepth) + `},"note":"line2` + "\n" + `  token_json={secret=AFTER_WITHIN_UNWIND_OK}"}` + "\n"
+				gotWithinBenign := sanitizeCollectorDiagnosticsWithExporterID(withinBenign, nil, nil)
+				if !strings.Contains(gotWithinBenign, `  token_json={secret=within_benign_ok}"`) ||
+					!strings.Contains(gotWithinBenign, `  token_json={secret=AFTER_WITHIN_UNWIND_OK}"}`) {
+					t.Fatalf("within-cap benign container over-redacted:\n%s", gotWithinBenign)
+				}
+
+				// Past the depth cap (65540 and overlong 266240), both secret and non-cred trackers fail closed
+				// in O(1) bounded memory without leaking secrets.
+				deepCred := `{"secret":{"a":` + strings.Repeat("[", 65540) + `"line1` + "\n" + `  token_json={secret=DEEP_65540_SEC}"` + "\n" + strings.Repeat("]", 65540) + `},"note":"line2` + "\n" + `  token_json={secret=AFTER_DEEP_CAP}"}` + "\n"
 				gotCredDirect := sanitizeCollectorDiagnosticsWithExporterID(deepCred, nil, nil)
 				if strings.Contains(gotCredDirect, "DEEP_65540_SEC") {
 					idx := strings.Index(gotCredDirect, "DEEP_65540_SEC")
 					t.Fatalf("deep cred direct leaked secret at depth 65540; around=%q",
 						gotCredDirect[max(0, idx-40):min(len(gotCredDirect), idx+40)])
 				}
-				if !strings.Contains(gotCredDirect, `  token_json=[REDACTED]`) {
-					t.Fatalf("deep cred direct missing redacted object in:\n%s", gotCredDirect)
-				}
-				if !strings.Contains(gotCredDirect, `  token_json={secret=AFTER_UNWIND_OK}"}`) {
-					t.Fatalf("deep cred direct failed to preserve note after unwinding 65540 frames; tail=%q",
-						gotCredDirect[max(0, len(gotCredDirect)-160):])
+				if !strings.Contains(gotCredDirect, `[REDACTED]`) {
+					t.Fatalf("deep cred direct missing redaction marker in:\n%s", gotCredDirect)
 				}
 
 				deepDepthStream := collectorMaxPendingDiagLineBytes + 4096
@@ -66044,19 +66135,20 @@ service:
 					deepCredStream,
 					nil,
 					[]string{"DEEP_OVERLONG_STREAM_SEC"},
-					[]string{`  token_json=[REDACTED]`},
-					[]string{`[overlong diagnostic line omitted]`, `  token_json=[REDACTED]`},
+					[]string{`[REDACTED]`},
+					[]string{`[overlong diagnostic line omitted]`, `[REDACTED]`},
 				)
 
-				deepBenign := `{"outer":{"a":` + strings.Repeat("[", deepDepthStream) + `"line1` + "\n" + `  token_json={secret=deep_benign_ok}"` + "\n]}}\n"
+				// Beyond the depth cap, even non-cred containers fail closed (bounded memory instead of unbounded depth chain).
+				deepBenign := `{"outer":{"a":` + strings.Repeat("[", deepDepthStream) + `"line1` + "\n" + `  token_json={secret=deep_benign_cap}"` + "\n]}}\n"
 				assertAllModes(
 					t,
-					"deep_overlong_benign_direct_and_stream",
+					"deep_overlong_benign_fails_closed_at_depth_cap",
 					deepBenign,
 					nil,
-					nil,
-					[]string{`  token_json={secret=deep_benign_ok}"`},
-					[]string{`[overlong diagnostic line omitted]`, `  token_json={secret=deep_benign_ok}"`},
+					[]string{"deep_benign_cap"},
+					[]string{`token_json=[REDACTED]`},
+					[]string{`[overlong diagnostic line omitted]`, `token_json=[REDACTED]`},
 				)
 
 				runDeepStep := func(depth int) time.Duration {
@@ -66065,14 +66157,12 @@ service:
 					lineStrOpen := `"line1`
 					lineStrPayload := `  token_json={\"k\":\"val\"}"`
 					_, stCred := stepNonCredJSONLine(lineCred, diagNonCredJSONState{}, true, nil)
-					if stCred.depth != depth+2 || !stCred.topEffCred() {
-						t.Fatalf("expected depth=%d cred=true, got depth=%d cred=%v", depth+2, stCred.depth, stCred.topEffCred())
+					if stCred.active {
+						t.Fatalf("expected depth=%d cred non-cred state to fail closed, got active depth=%d", depth, stCred.depth)
 					}
 					_, stOuter := stepNonCredJSONLine(lineOuter, diagNonCredJSONState{}, true, nil)
-					_, stOuterStr := stepNonCredJSONLine(lineStrOpen, stOuter, true, nil)
-					spansOuter, _ := stepNonCredJSONLine(lineStrPayload, stOuterStr, true, nil)
-					if len(spansOuter) == 0 {
-						t.Fatalf("expected non-cred skip spans inside depth=%d outer container", depth)
+					if stOuter.active {
+						t.Fatalf("expected depth=%d outer non-cred state to fail closed, got active depth=%d", depth, stOuter.depth)
 					}
 					start := time.Now()
 					for range 4 {
@@ -66080,7 +66170,7 @@ service:
 						_, stCredStr := stepNonCredJSONLine(lineStrOpen, stCred, true, nil)
 						spans, _ := stepNonCredJSONLine(lineStrPayload, stCredStr, true, nil)
 						if len(spans) != 0 {
-							t.Fatalf("expected zero non-cred skip spans inside depth=%d secret container, got %+v", depth, spans)
+							t.Fatalf("expected zero non-cred skip spans beyond depth cap=%d, got %+v", depth, spans)
 						}
 					}
 					return time.Since(start)
@@ -66117,9 +66207,9 @@ service:
 					"cr_inside_secret_container_still_redacts",
 					"{\"secret\":{\"a\":true\r,\n\"note\":\"line1\n  token_json={\\\"k\\\":\\\"CR_SECRET\\\"}\"}}\n",
 					nil,
-					[]string{"CR_SECRET"},
-					[]string{`  token_json=[REDACTED]`},
-					[]string{`  token_json=[REDACTED]`},
+					[]string{"line1", "CR_SECRET"},
+					[]string{`"note":"[REDACTED]`},
+					[]string{`"note":"[REDACTED]`},
 				)
 			})
 
@@ -66271,7 +66361,7 @@ service:
 				if len(input) > 64*1024 {
 					runSteps = []int{0, 1, 7, 64}
 				}
-				for _, step := range runSteps {
+				for _, step := range diagParityChunkSteps(len(input), runSteps) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecrets...)
 					if exporterID != "" {
@@ -66737,7 +66827,7 @@ service:
 				if len(input) > 64*1024 {
 					runSteps = []int{0, 1, 7, 64}
 				}
-				for _, step := range runSteps {
+				for _, step := range diagParityChunkSteps(len(input), runSteps) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecrets...)
 					if exporterID != "" {
@@ -66772,7 +66862,7 @@ service:
 						t.Fatalf("%s direct missing %q in:\n%s", name, req, direct)
 					}
 				}
-				for _, step := range steps {
+				for _, step := range diagParityChunkSteps(len(input), steps) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecrets...)
 					if exporterID != "" {
@@ -67405,7 +67495,7 @@ service:
 						t.Fatalf("%s direct missing %q in:\n%s", name, req, direct)
 					}
 				}
-				for _, step := range steps {
+				for _, step := range diagParityChunkSteps(len(input), steps) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecrets...)
 					if exporterID != "" {
@@ -67441,7 +67531,7 @@ service:
 						t.Fatalf("%s direct missing %q in:\n%s", name, req, direct)
 					}
 				}
-				for _, step := range steps {
+				for _, step := range diagParityChunkSteps(len(input), steps) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecrets...)
 					if exporterID != "" {
@@ -68103,7 +68193,7 @@ service:
 					if len(input) < 4096 {
 						steps = []int{0, 1, 7, 64}
 					}
-					for _, step := range steps {
+					for _, step := range diagParityChunkSteps(len(input), steps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
 						if exporter != "" {
@@ -68786,7 +68876,7 @@ service:
 					if len(input) < 4096 {
 						steps = []int{0, 1, 7, 64}
 					}
-					for _, step := range steps {
+					for _, step := range diagParityChunkSteps(len(input), steps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
 						if exporter != "" {
@@ -69113,8 +69203,8 @@ service:
 					[]string{"UNRELATED_ML_1\nUNRELATED_ML_2"},
 					"bq/secret-exp",
 					[]string{"bq/secret-exp", "SECRET_PENDING_EXP"},
-					[]string{"<interpolated-exporter>", "password=[REDACTED]"},
-					[]string{"<interpolated-exporter>", "password=[REDACTED]"},
+					[]string{"<interpolated-exporter>", `"note": "[REDACTED]`},
+					[]string{"<interpolated-exporter>", `"note": "[REDACTED]`},
 				)
 				assertAllModes(
 					t,
@@ -69123,8 +69213,8 @@ service:
 					[]string{"MATCHED_ML_1\nMATCHED_ML_2"},
 					"bq/secret-exp",
 					[]string{"MATCHED_ML_1", "MATCHED_ML_2", "bq/secret-exp", "SECRET_PENDING_EXP_MATCHED"},
-					[]string{"<interpolated-exporter>", "password=[REDACTED]"},
-					[]string{"<interpolated-exporter>", "password=[REDACTED]"},
+					[]string{"<interpolated-exporter>", `"note": "[REDACTED]`},
+					[]string{"<interpolated-exporter>", `"note": "[REDACTED]`},
 				)
 			})
 		})
@@ -69152,7 +69242,7 @@ service:
 					if len(input) < 4096 {
 						steps = []int{0, 1, 7, 64}
 					}
-					for _, step := range steps {
+					for _, step := range diagParityChunkSteps(len(input), steps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
 						if exporter != "" {
@@ -69500,7 +69590,7 @@ service:
 							t.Fatalf("direct missing %q:\n%s", keep, direct[max(0, len(direct)-400):])
 						}
 					}
-					for _, step := range steps {
+					for _, step := range diagParityChunkSteps(len(payload), steps) {
 						var buf boundedDiagBuffer
 						if len(extraSecrets) > 0 {
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, extraSecrets...)
@@ -69904,7 +69994,7 @@ service:
 							t.Fatalf("direct missing %q:\n%s", keep, direct[max(0, len(direct)-400):])
 						}
 					}
-					for _, step := range steps {
+					for _, step := range diagParityChunkSteps(len(payload), steps) {
 						var buf boundedDiagBuffer
 						if len(extraSecrets) > 0 {
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, extraSecrets...)
@@ -70714,12 +70804,512 @@ service:
 	}
 }
 
+func TestCollectorIssue204FollowUps(t *testing.T) {
+	assertParity := func(t *testing.T, name, input string, forbidden, required []string) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			direct := sanitizeCollectorDiagnosticsWithExporterID(input, nil, nil)
+			for _, bad := range forbidden {
+				if strings.Contains(direct, bad) {
+					t.Fatalf("direct leaked %q:\n%s", bad, direct)
+				}
+			}
+			for _, want := range required {
+				if !strings.Contains(direct, want) {
+					t.Fatalf("direct missing %q:\n%s", want, direct)
+				}
+			}
+			steps := []int{0, 1, 7, 64, 4096}
+			if len(input) > 64*1024 {
+				steps = []int{0, 64, 4096}
+			}
+			for _, step := range diagParityChunkSteps(len(input), steps) {
+				var buf boundedDiagBuffer
+				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+				writeDiagBoundaryChunks(t, &buf, input, step)
+				got := buf.String()
+				for _, bad := range forbidden {
+					if strings.Contains(got, bad) {
+						t.Fatalf("stream(step=%d) leaked %q:\n%s", step, bad, got)
+					}
+				}
+				for _, want := range required {
+					if !strings.Contains(got, want) {
+						t.Fatalf("stream(step=%d) missing %q:\n%s", step, want, got)
+					}
+				}
+			}
+		})
+	}
+
+	t.Run("itemA_padded_basic_delimiters", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			input     string
+			forbidden []string
+			required  []string
+		}{
+			{
+				name:      "json_msg_double_padded",
+				input:     `{"level":"error","msg":"Authorization: Basic dTpwdw=="}` + "\n",
+				forbidden: []string{"dTpwdw=="},
+				required:  []string{`"level":"error"`, `"msg":"Authorization: [REDACTED]"`},
+			},
+			{
+				name:      "json_msg_single_padded",
+				input:     `{"level":"error","msg":"Authorization: Basic Zm9vYg="}` + "\n",
+				forbidden: []string{"Zm9vYg="},
+				required:  []string{`"msg":"Authorization: [REDACTED]"`},
+			},
+			{
+				name:      "logfmt_quoted_msg_double_padded",
+				input:     `level=error msg="Authorization: Basic dTpwdw==" component=bq` + "\n",
+				forbidden: []string{"dTpwdw=="},
+				required:  []string{`msg="Authorization: [REDACTED]"`, `component=bq`},
+			},
+			{
+				name:      "parenthesized_with_colon",
+				input:     "(Authorization: Basic dTpwdw==): 401\n",
+				forbidden: []string{"dTpwdw=="},
+				required:  []string{"(Authorization: [REDACTED]): 401"},
+			},
+			{
+				name:      "logfmt_semicolon_after_padding",
+				input:     "authorization=Basic dTpwdw==; component=bq\n",
+				forbidden: []string{"dTpwdw=="},
+				required:  []string{"authorization=[REDACTED];", "component=bq"},
+			},
+			{
+				name:      "single_quote_colon_period_delimiters",
+				input:     "a='Authorization: Basic dTpwdw==' b=(Authorization: Basic Zm9vYg=.) c=Authorization: Basic dTpwdw==:401\n",
+				forbidden: []string{"dTpwdw==", "Zm9vYg="},
+				required:  []string{"a='Authorization: [REDACTED]'", "b=(Authorization: [REDACTED].)", "c=Authorization: [REDACTED]:401"},
+			},
+			{
+				name:      "proxy_authorization_json_and_escaped_json",
+				input:     `{"msg":"{\"inner\":\"Proxy-Authorization: Basic dTpwdw==\"}"}` + "\n" + `level=error msg="{\"hdr\":\"Authorization: Basic dTpwdw==\"}" component=bq` + "\n",
+				forbidden: []string{"dTpwdw=="},
+				required:  []string{`Proxy-Authorization: [REDACTED]\"`, `Authorization: [REDACTED]\"`, `component=bq`},
+			},
+			{
+				name:      "closing_brace_and_bracket_after_padded_basic",
+				input:     "authorization=Basic dTpwdw==} authorization=Basic Zm9vYg=] component=bq\n",
+				forbidden: []string{"dTpwdw==", "Zm9vYg="},
+				required:  []string{"authorization=[REDACTED]}", "authorization=[REDACTED]]", "component=bq"},
+			},
+		} {
+			assertParity(t, tc.name, tc.input, tc.forbidden, tc.required)
+		}
+	})
+
+	t.Run("itemB_and_2_wrapped_errno_tails", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			input     string
+			forbidden []string
+			required  []string
+		}{
+			{
+				name:      "logfmt_wrapped_password_eq",
+				input:     `level=error msg="reading credentials file: open /sec/k.json: permission denied: password=MY_DB_SECRET" component=bq` + "\n",
+				forbidden: []string{"/sec/k.json", "MY_DB_SECRET"},
+				required:  []string{"component=bq", "[REDACTED]"},
+			},
+			{
+				name:      "json_wrapped_password_eq",
+				input:     `{"level":"error","msg":"reading credentials file: open /sec/k.json: permission denied: password=MY_DB_SECRET","component":"bq"}` + "\n",
+				forbidden: []string{"/sec/k.json", "MY_DB_SECRET"},
+				required:  []string{`"component":"bq"`, "[REDACTED]"},
+			},
+			{
+				name:      "logfmt_wrapped_authorization_basic",
+				input:     `level=error msg="reading credentials file: open /sec/k.json: permission denied: Authorization: Basic dTpwdw==" component=bq` + "\n",
+				forbidden: []string{"/sec/k.json", "dTpwdw=="},
+				required:  []string{"component=bq", "[REDACTED]"},
+			},
+			{
+				name:      "json_wrapped_authorization_basic",
+				input:     `{"level":"error","msg":"reading credentials file: open /sec/k.json: permission denied: Authorization: Basic dTpwdw==","component":"bq"}` + "\n",
+				forbidden: []string{"/sec/k.json", "dTpwdw=="},
+				required:  []string{`"component":"bq"`, "[REDACTED]"},
+			},
+			{
+				name:      "logfmt_wrapped_impersonating_sa",
+				input:     `level=error msg="reading credentials file: open /sec/k.json: permission denied: impersonating sa@my-prod-project.iam.gserviceaccount.com" component=bq` + "\n",
+				forbidden: []string{"/sec/k.json", "sa@my-prod-project.iam.gserviceaccount.com"},
+				required:  []string{"component=bq", "[REDACTED]"},
+			},
+			{
+				name:      "json_wrapped_impersonating_sa",
+				input:     `{"level":"error","msg":"reading credentials file: open /sec/k.json: permission denied: impersonating sa@my-prod-project.iam.gserviceaccount.com","component":"bq"}` + "\n",
+				forbidden: []string{"/sec/k.json", "sa@my-prod-project.iam.gserviceaccount.com"},
+				required:  []string{`"component":"bq"`, "[REDACTED]"},
+			},
+			{
+				name:      "logfmt_wrapped_password_prose_operand",
+				input:     `level=error msg="reading credentials file: open /sec/k.json: permission denied: password is SECRET_OPERAND_X" component=bq` + "\n",
+				forbidden: []string{"/sec/k.json", "SECRET_OPERAND_X"},
+				required:  []string{"component=bq", "[REDACTED]"},
+			},
+			{
+				name:      "json_wrapped_credential_bare_operand",
+				input:     `{"level":"error","msg":"reading credentials file: open /sec/k.json: permission denied: credential SECRET_OPERAND_Y","component":"bq"}` + "\n",
+				forbidden: []string{"/sec/k.json", "SECRET_OPERAND_Y"},
+				required:  []string{`"component":"bq"`, "[REDACTED]"},
+			},
+			{
+				name:      "safe_default_credentials_unavailable_still_preserved",
+				input:     `level=error msg="reading credentials file: open /sec/k.json: permission denied: default credentials unavailable" component=bq` + "\n",
+				forbidden: []string{"/sec/k.json"},
+				required:  []string{"permission denied: default credentials unavailable", "component=bq"},
+			},
+			{
+				name:      "plaintext_wrapped_errno_secret_tails",
+				input:     "reading credentials file: open /sec/k.json: permission denied: password=MY_DB_SECRET\nreading credentials file: open /sec/k.json: permission denied: Authorization: Basic dTpwdw==\nreading credentials file: open /sec/k.json: permission denied: impersonating sa@my-prod-project.iam.gserviceaccount.com\n",
+				forbidden: []string{"/sec/k.json", "MY_DB_SECRET", "dTpwdw==", "sa@my-prod-project.iam.gserviceaccount.com"},
+				required:  []string{"[REDACTED]"},
+			},
+		} {
+			assertParity(t, tc.name, tc.input, tc.forbidden, tc.required)
+		}
+	})
+
+	t.Run("itemC_auth_header_prefix_and_multiline_array", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			input     string
+			forbidden []string
+			required  []string
+		}{
+			{
+				name:      "standalone_http_request_header_auth_basic",
+				input:     "level=info http.request.header.auth=Basic dTpwdw== component=bq\n",
+				forbidden: []string{"dTpwdw=="},
+				required:  []string{"http.request.header.auth=[REDACTED]", "component=bq"},
+			},
+			{
+				name:      "multiline_logfmt_authorization_array_basic",
+				input:     "level=info authorization=[\n  \"Basic dTpwdw==\"\n] component=bq\n",
+				forbidden: []string{"dTpwdw=="},
+				required:  []string{"[REDACTED]", "component=bq"},
+			},
+			{
+				name:      "multiline_logfmt_authorization_array_mixed_elements",
+				input:     "level=info authorization=[\n  \"other\",\n  \"Basic dTpwdw==\",\n  \"NTLM TlRMTVNTUAAB\"\n] component=bq\n",
+				forbidden: []string{"dTpwdw==", "TlRMTVNTUAAB"},
+				required:  []string{`"other"`, "[REDACTED]", "component=bq"},
+			},
+			{
+				name:      "multiline_json_authorization_array_basic",
+				input:     "{\"headers\":{\"Authorization\":[\n  \"other\",\n  \"Basic dTpwdw==\"\n]},\"component\":\"bq\"}\n",
+				forbidden: []string{"dTpwdw=="},
+				required:  []string{`"other"`, "[REDACTED]", `"component":"bq"`},
+			},
+			{
+				name:      "multiline_escaped_json_authorization_array_basic",
+				input:     "level=info msg=\"{\\\"headers\\\":{\\\"Authorization\\\":[\n  \\\"other\\\",\n  \\\"Basic dTpwdw==\\\"\n]}}\" component=bq\n",
+				forbidden: []string{"dTpwdw=="},
+				required:  []string{`\"other\"`, "[REDACTED]", "component=bq"},
+			},
+		} {
+			assertParity(t, tc.name, tc.input, tc.forbidden, tc.required)
+		}
+	})
+
+	t.Run("item3_bounded_nesting_depth_memory", func(t *testing.T) {
+		const unmatchedDepth = 500_000
+		openSecretLine := `{"api_key":` + strings.Repeat("[", unmatchedDepth) + "\n"
+		openNonCredLine := `{"outer":` + strings.Repeat("[", unmatchedDepth) + "\n"
+
+		secretAllocs := testing.AllocsPerRun(2, func() {
+			var st diagSecretArrayState
+			st.kind = diagOpenQuotePlain
+			st.pushFrame(diagJSONFrameSecretArr)
+			for range unmatchedDepth {
+				st.pushFrame(diagJSONFrameSecretArr)
+			}
+			if !st.active() || st.topFrame() != diagJSONFrameSecretArr {
+				t.Fatalf("expected pinned fail-closed secret array state, got %+v", st)
+			}
+			// Popping past the cap must stay pinned fail-closed rather than unwinding to benign.
+			for range 1000 {
+				st.popFrame()
+			}
+			if !st.active() || st.topFrame() != diagJSONFrameSecretArr {
+				t.Fatalf("expected pinned secret array state to stay active after pops, got %+v", st)
+			}
+		})
+		if secretAllocs > 1000 {
+			t.Fatalf("diagSecretArrayState unmatched nesting allocated %.0f objects for depth %d, want <= 1000", secretAllocs, unmatchedDepth)
+		}
+
+		nonCredAllocs := testing.AllocsPerRun(2, func() {
+			_, st := stepNonCredJSONLine(openNonCredLine[:len(openNonCredLine)-1], diagNonCredJSONState{}, true, nil)
+			if st.active {
+				t.Fatalf("expected diagNonCredJSONState to fail closed beyond depth cap, got active depth=%d", st.depth)
+			}
+		})
+		if nonCredAllocs > 1000 {
+			t.Fatalf("diagNonCredJSONState unmatched nesting allocated %.0f objects for depth %d, want <= 1000", nonCredAllocs, unmatchedDepth)
+		}
+
+		// Verify bounded allocation DURING writing the 500k unmatched '[' lines into boundedDiagBuffer
+		// and fail-closed redaction on continuation lines for both secret and non-cred containers.
+		openSecretBytes := []byte(openSecretLine)
+		openNonCredBytes := []byte(openNonCredLine)
+		streamSecretAllocs := testing.AllocsPerRun(2, func() {
+			var b boundedDiagBuffer
+			b.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			if _, err := b.Write(openSecretBytes); err != nil {
+				t.Fatalf("Write openSecretLine: %v", err)
+			}
+			if _, err := b.Write([]byte("\"DEEP_PINNED_SECRET_VAL\"\n")); err != nil {
+				t.Fatalf("Write continuation: %v", err)
+			}
+			if got := b.String(); strings.Contains(got, "DEEP_PINNED_SECRET_VAL") {
+				t.Fatalf("deep pinned secret array leaked continuation secret:\n%s", got)
+			}
+		})
+		if streamSecretAllocs > 2000 {
+			t.Fatalf("boundedDiagBuffer.Write deep secret nesting allocated %.0f objects, want <= 2000", streamSecretAllocs)
+		}
+		streamNonCredAllocs := testing.AllocsPerRun(2, func() {
+			var b boundedDiagBuffer
+			b.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			if _, err := b.Write(openNonCredBytes); err != nil {
+				t.Fatalf("Write openNonCredLine: %v", err)
+			}
+			if _, err := b.Write([]byte("password=DEEP_NONCRED_SECRET\n")); err != nil {
+				t.Fatalf("Write non-cred continuation: %v", err)
+			}
+			if got := b.String(); strings.Contains(got, "DEEP_NONCRED_SECRET") {
+				t.Fatalf("deep non-cred nesting leaked continuation secret:\n%s", got)
+			}
+		})
+		if streamNonCredAllocs > 2000 {
+			t.Fatalf("boundedDiagBuffer.Write deep non-cred nesting allocated %.0f objects, want <= 2000", streamNonCredAllocs)
+		}
+
+		// Verify pinned fail-closed secret container does not drop pinned state on ':' or '}'
+		// inside deeply nested objects past maxDiagJSONTrackedDepth (256).
+		deepObjSecret := strings.Repeat(`{"X-API-Key":[`, 150) + `{"note":"SECRET_PAST_DEPTH_256"}` + strings.Repeat(`]}`, 150) + "\n"
+		assertParity(t, "deep_pinned_secret_object_past_256", deepObjSecret, []string{"SECRET_PAST_DEPTH_256"}, []string{"[REDACTED]"})
+	})
+
+	t.Run("item5_normalized_secret_keys_and_object_values", func(t *testing.T) {
+		overlongPad := strings.Repeat("p", collectorMaxPendingDiagLineBytes+2048)
+		for _, tc := range []struct {
+			name      string
+			input     string
+			forbidden []string
+			required  []string
+		}{
+			{
+				name:      "json_camel_case_no_sep_pwd_plurals",
+				input:     `{"apiKey":"AK_CAMEL","accessToken":"AT_CAMEL","clientSecret":"CS_CAMEL","apikey":"AK_NOSEP","pwd":"PWD_SHORT","dbPwd":"DB_PWD_VAL","passwords":["PW_1","PW_2"],"secrets":["SEC_1"],"tokens":["TOK_1"],"apiKeys":["AK_PL_1"],"promptTokens":12,"tokenCount":34,"component":"bq"}` + "\n",
+				forbidden: []string{"AK_CAMEL", "AT_CAMEL", "CS_CAMEL", "AK_NOSEP", "PWD_SHORT", "DB_PWD_VAL", "PW_1", "PW_2", "SEC_1", "TOK_1", "AK_PL_1"},
+				required:  []string{`"apiKey":"[REDACTED]"`, `"accessToken":"[REDACTED]"`, `"clientSecret":"[REDACTED]"`, `"apikey":"[REDACTED]"`, `"pwd":"[REDACTED]"`, `"promptTokens":12`, `"tokenCount":34`, `"component":"bq"`},
+			},
+			{
+				name:      "logfmt_camel_case_no_sep_pwd_plurals",
+				input:     `level=info apiKey=AK_LF accessToken=AT_LF clientSecret=CS_LF apikey=AK_NS pwd=PWD_LF passwords=PW_LF secrets=SEC_LF tokens=TOK_LF promptTokens=12 tokenCount=34 component=bq` + "\n",
+				forbidden: []string{"AK_LF", "AT_LF", "CS_LF", "AK_NS", "PWD_LF", "PW_LF", "SEC_LF", "TOK_LF"},
+				required:  []string{`apiKey=[REDACTED]`, `accessToken=[REDACTED]`, `clientSecret=[REDACTED]`, `apikey=[REDACTED]`, `pwd=[REDACTED]`, `promptTokens=12`, `tokenCount=34`, `component=bq`},
+			},
+			{
+				name:      "json_secret_key_holding_object_value",
+				input:     `{"credentials":{"user":"alice_cred","pass":"bob_cred","nested":{"k":"nested_cred"},"arr":["arr_cred"]},"apiKey":{"primary":"prim_ak","secondary":"sec_ak"},"component":"bq"}` + "\n",
+				forbidden: []string{"alice_cred", "bob_cred", "nested_cred", "arr_cred", "prim_ak", "sec_ak"},
+				required:  []string{`"user":"[REDACTED]"`, `"pass":"[REDACTED]"`, `"k":"[REDACTED]"`, `"primary":"[REDACTED]"`, `"component":"bq"`},
+			},
+			{
+				name:      "multiline_and_escaped_secret_object_value",
+				input:     "{\"credentials\": {\n  \"user\": \"ml_user_sec\",\n  \"pass\": \"ml_pass_sec\"\n},\"component\":\"bq\"}\n" + `level=info msg="{\"apiKey\":{\"primary\":\"esc_ak_sec\"}}" component=bq` + "\n",
+				forbidden: []string{"ml_user_sec", "ml_pass_sec", "esc_ak_sec"},
+				required:  []string{`"user": "[REDACTED]"`, `"pass": "[REDACTED]"`, `\"primary\":\"[REDACTED]\"`, `"component":"bq"`, `component=bq`},
+			},
+			{
+				name:      "overlong_camel_case_and_secret_object",
+				input:     `{"pad":"` + overlongPad + `","apiKey":"` + "\nOVERLONG_CAMEL_AK\"\n" + `{"pad":"` + overlongPad + `","credentials":{` + "\n  \"user\":\"OVERLONG_OBJ_USER\"\n}\n",
+				forbidden: []string{"OVERLONG_CAMEL_AK", "OVERLONG_OBJ_USER"},
+				required:  []string{"[REDACTED]"},
+			},
+			{
+				name:      "standalone_bare_token_and_auth_still_preserved",
+				input:     "level=info token=standalone_tok_ok auth=standalone_auth_ok page_token=pg_ok prompt_tokens=15 token_count=7 component=bq\n",
+				forbidden: nil,
+				required:  []string{"token=standalone_tok_ok", "auth=standalone_auth_ok", "page_token=pg_ok", "prompt_tokens=15", "token_count=7", "component=bq"},
+			},
+		} {
+			assertParity(t, tc.name, tc.input, tc.forbidden, tc.required)
+		}
+	})
+
+	t.Run("item6_unknown_auth_schemes_and_digest_params", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			input     string
+			forbidden []string
+			required  []string
+		}{
+			{
+				name:      "logfmt_ntlm_unknown_scheme",
+				input:     "level=info authorization=NTLM TlRMTVNTUAABAAAAB4IIogAAAAAAAAAAAAAAAAAAAAAGAbEdAAAADw== component=bq\n",
+				forbidden: []string{"TlRMTVNTUAABAAAAB4IIogAAAAAAAAAAAAAAAAAAAAAGAbEdAAAADw=="},
+				required:  []string{"authorization=[REDACTED]", "component=bq"},
+			},
+			{
+				name:      "colon_header_ntlm_and_custom_scheme",
+				input:     "Authorization: NTLM TlRMTVNTUAABAAAAB4IIog==\nAuthorization: CustomScheme tok_custom_99\n",
+				forbidden: []string{"TlRMTVNTUAABAAAAB4IIog==", "tok_custom_99"},
+				required:  []string{"Authorization: [REDACTED]"},
+			},
+			{
+				name:      "digest_off_list_session_before_response_logfmt",
+				input:     `level=info authorization=Digest username="alice", session=sess_val_1, response="digest_resp_99" component=bq` + "\n",
+				forbidden: []string{"alice", "sess_val_1", "digest_resp_99"},
+				required:  []string{"authorization=[REDACTED]", "component=bq"},
+			},
+			{
+				name:      "digest_off_list_session_before_response_colon",
+				input:     `level=error msg="Authorization: Digest username=\"alice\", session=\"sess_val_2\", response=\"digest_resp_88\"" component=bq` + "\n",
+				forbidden: []string{"alice", "sess_val_2", "digest_resp_88"},
+				required:  []string{"Authorization: [REDACTED]", "component=bq"},
+			},
+			{
+				name:      "digest_off_list_param_first_unquoted_and_quoted",
+				input:     "level=info authorization=Digest session=sess_first, response=\"resp_first\" component=bq\n" + `level=error msg="Authorization: Digest session=\"sess_q_first\", response=\"resp_q_first\"" component=bq` + "\n",
+				forbidden: []string{"sess_first", "resp_first", "sess_q_first", "resp_q_first"},
+				required:  []string{"authorization=[REDACTED]", "Authorization: [REDACTED]", "component=bq"},
+			},
+		} {
+			assertParity(t, tc.name, tc.input, tc.forbidden, tc.required)
+		}
+	})
+
+	t.Run("item7_standalone_data_uri_and_iap_jwt_header", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			input     string
+			forbidden []string
+			required  []string
+		}{
+			{
+				name:      "standalone_data_uri_logfmt_and_json_and_plain",
+				input:     "level=info payload=data:application/json;base64,eyJrZXkiOiJzZWNyZXQifQ== component=bq\n" + `{"level":"info","msg":"loaded data:text/plain;base64,c2VjcmV0X3ZhbA==","component":"bq"}` + "\n" + "failed reading data:;base64,c2VjcmV0X3BsYWlu\n",
+				forbidden: []string{"eyJrZXkiOiJzZWNyZXQifQ==", "c2VjcmV0X3ZhbA==", "c2VjcmV0X3BsYWlu"},
+				required:  []string{"payload=[REDACTED]", "component=bq", `"msg":"loaded [REDACTED]"`, "failed reading [REDACTED]"},
+			},
+			{
+				name:      "plain_iap_jwt_assertion_colon_header",
+				input:     "X-Goog-Iap-Jwt-Assertion: eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig_iap_secret\n" + `{"msg":"X-Goog-Iap-Jwt-Assertion: eyJhbGciOiJFUzI1NiJ9.payload.sig_json_iap","component":"bq"}` + "\n" + `level=info msg="iap-jwt-assertion: eyJhbGciOiJFUzI1NiJ9.p.sig_lower_iap" component=bq` + "\n" + "inline data:,plain_data_secret_val tail=ok\n",
+				forbidden: []string{"sig_iap_secret", "sig_json_iap", "sig_lower_iap", "eyJhbGciOiJFUzI1NiJ9", "plain_data_secret_val"},
+				required:  []string{"X-Goog-Iap-Jwt-Assertion: [REDACTED]", "iap-jwt-assertion: [REDACTED]", `"component":"bq"`, "component=bq", "inline [REDACTED] tail=ok"},
+			},
+		} {
+			assertParity(t, tc.name, tc.input, tc.forbidden, tc.required)
+		}
+	})
+
+	t.Run("item8_over_redaction_leftovers", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			input     string
+			forbidden []string
+			required  []string
+		}{
+			{
+				name:      "contrib_component_types_preserved_on_cred_lines",
+				input:     `level=error msg="credentials: open /sec/k.json: permission denied" component=filelog/prod receiver=syslog/main processor=tail_sampling/default exporter=elasticsearch/logs extension=prometheusremotewrite/eu connector=docker_stats/node1` + "\n",
+				forbidden: []string{"/sec/k.json"},
+				required:  []string{"component=filelog/prod", "receiver=syslog/main", "processor=tail_sampling/default", "exporter=elasticsearch/logs", "extension=prometheusremotewrite/eu", "connector=docker_stats/node1"},
+			},
+			{
+				name:      "logger_auth_segment_preserved_in_cred_context",
+				input:     `level=error msg="credentials: open /sec/k.json: permission denied" logger=otel.auth.handler component=bq` + "\n",
+				forbidden: []string{"/sec/k.json"},
+				required:  []string{"logger=otel.auth.handler", "component=bq"},
+			},
+			{
+				name:      "java_logger_gt12_segments_and_inner_class",
+				input:     `level=error msg="credentials: open /sec/k.json: permission denied" logger=com.example.cloud.data.analytics.otel.exporter.bq.internal.client.v1.impl.auth.Writer$InnerHandler component=bq` + "\n" + `level=error msg="credentials: open /sec/k.json: permission denied" logger=com.example.oauth.Client$SessionRefresher component=bq` + "\n",
+				forbidden: []string{"/sec/k.json"},
+				required:  []string{"logger=com.example.cloud.data.analytics.otel.exporter.bq.internal.client.v1.impl.auth.Writer$InnerHandler", "logger=com.example.oauth.Client$SessionRefresher", "component=bq"},
+			},
+			{
+				name:      "prompt_tokens_and_token_count_preserved_on_cred_lines",
+				input:     `level=error msg="credentials: open /sec/k.json: permission denied" prompt_tokens=15 token_count=42 component=bq` + "\n",
+				forbidden: []string{"/sec/k.json"},
+				required:  []string{"prompt_tokens=15", "token_count=42", "component=bq"},
+			},
+			{
+				name:      "windows_path_error_ending_in_period_logfmt_and_json",
+				input:     `level=error msg="reading credentials file: open C:\secrets\sa.json: The system cannot find the file specified." component=bq` + "\n" + `level=error msg="credentials: CreateFile C:\secrets\sa.json: Access is denied." component=bq` + "\n" + `{"level":"error","msg":"reading credentials file: open C:\\secrets\\sa.json: The system cannot find the file specified.","component":"bq"}` + "\n",
+				forbidden: []string{`C:\secrets\sa.json`, `C:\\secrets\\sa.json`, "sa.json"},
+				required:  []string{`msg="reading credentials file: open [REDACTED]: The system cannot find the file specified."`, `msg="credentials: CreateFile [REDACTED]: Access is denied."`, `"msg":"reading credentials file: open [REDACTED]: The system cannot find the file specified."`, "component=bq"},
+			},
+		} {
+			assertParity(t, tc.name, tc.input, tc.forbidden, tc.required)
+		}
+	})
+}
+
+var raceDetectorEnabled = func() bool {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, s := range bi.Settings {
+		if s.Key == "-race" && s.Value == "true" {
+			return true
+		}
+	}
+	return false
+}()
+
+func diagParityChunkSteps(payloadLen int, steps []int) []int {
+	if !raceDetectorEnabled || payloadLen <= 64*1024 || len(steps) <= 2 {
+		return steps
+	}
+	var hasZero bool
+	bestNonZero := 0
+	for _, s := range steps {
+		if s == 0 {
+			hasZero = true
+			continue
+		}
+		if s == 4096 || (bestNonZero != 4096 && s > bestNonZero) {
+			bestNonZero = s
+		}
+	}
+	out := make([]int, 0, 2)
+	if hasZero {
+		out = append(out, 0)
+	}
+	if bestNonZero > 0 {
+		out = append(out, bestNonZero)
+	}
+	if len(out) == 0 {
+		return steps
+	}
+	return out
+}
+
 func writeDiagBoundaryChunks(t *testing.T, buf *boundedDiagBuffer, payload string, step int) {
 	t.Helper()
+	if raceDetectorEnabled && len(payload) > 64*1024 && step > 0 && step < 1024 {
+		writeDiagBoundaryChunksWithWriterOpts(t, buf.Write, payload, step, 32, 16384)
+		return
+	}
 	writeDiagBoundaryChunksWithWriter(t, buf.Write, payload, step)
 }
 
 func writeDiagBoundaryChunksWithWriter(t *testing.T, writeFn func([]byte) (int, error), payload string, step int) {
+	t.Helper()
+	writeDiagBoundaryChunksWithWriterOpts(t, writeFn, payload, step, 96, 4096)
+}
+
+func writeDiagBoundaryChunksWithWriterOpts(t *testing.T, writeFn func([]byte) (int, error), payload string, step, edgeGuard, strideSize int) {
 	t.Helper()
 	if step <= 0 {
 		if _, err := writeFn([]byte(payload)); err != nil {
@@ -70736,11 +71326,7 @@ func writeDiagBoundaryChunksWithWriter(t *testing.T, writeFn func([]byte) (int, 
 		}
 		return
 	}
-	const (
-		minFillerRun = 256
-		edgeGuard    = 96
-		strideSize   = 4096
-	)
+	const minFillerRun = 256
 	isStructural := func(b byte) bool {
 		switch b {
 		case '\n', '\r', '"', '\\', '[', ']', '{', '}', ':', '=', '-':

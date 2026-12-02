@@ -190,7 +190,10 @@ const (
 	diagJSONFrameSecretArr diagJSONArrayFrameKind = iota + 1
 	diagJSONFrameObj
 	diagJSONFrameBenignArr
+	diagJSONFrameSecretObj
 )
+
+const maxDiagJSONTrackedDepth = 256
 
 type diagSecretArrayNode struct {
 	parent *diagSecretArrayNode
@@ -209,15 +212,16 @@ type diagSecretArrayState struct {
 	depth           int
 	kind            diagOpenQuoteKind
 	objInQuote      bool
+	depthPinned     bool
 	pendingKeyState uint8
 }
 
 func (s diagSecretArrayState) active() bool {
-	return s.kind != diagOpenQuoteNone && s.depth > 0
+	return s.kind != diagOpenQuoteNone && (s.depth > 0 || s.depthPinned)
 }
 
 func (s diagSecretArrayState) hasTopPendingColon() bool {
-	return s.depth == 0 && s.kind != diagOpenQuoteNone && s.pendingKeyState == diagSecretArrPendingColon
+	return !s.depthPinned && s.depth == 0 && s.kind != diagOpenQuoteNone && s.pendingKeyState == diagSecretArrPendingColon
 }
 
 func (s diagSecretArrayState) isEscaped() bool {
@@ -232,6 +236,9 @@ func (s diagSecretArrayState) topFrame() diagJSONArrayFrameKind {
 	if !s.active() {
 		return 0
 	}
+	if s.depthPinned {
+		return diagJSONFrameSecretArr
+	}
 	if s.depth <= 32 {
 		return diagJSONArrayFrameKind(((s.inlineFrames >> uint((s.depth-1)*2)) & 3) + 1)
 	}
@@ -242,7 +249,7 @@ func (s diagSecretArrayState) topFrame() diagJSONArrayFrameKind {
 }
 
 func (s diagSecretArrayState) topIsObjectOrBenign() bool {
-	if !s.active() {
+	if !s.active() || s.depthPinned {
 		return false
 	}
 	return s.topFrame() != diagJSONFrameSecretArr
@@ -253,7 +260,17 @@ func (s *diagSecretArrayState) reset() {
 }
 
 func (s *diagSecretArrayState) pushFrame(frame diagJSONArrayFrameKind) {
-	if frame < diagJSONFrameSecretArr || frame > diagJSONFrameBenignArr {
+	if frame < diagJSONFrameSecretArr || frame > diagJSONFrameSecretObj {
+		return
+	}
+	if s.depthPinned {
+		return
+	}
+	if s.depth >= maxDiagJSONTrackedDepth {
+		s.depthPinned = true
+		s.deepTop = nil
+		s.objInQuote = false
+		s.pendingKeyState = diagSecretArrPendingNone
 		return
 	}
 	if s.depth < 32 {
@@ -269,6 +286,9 @@ func (s *diagSecretArrayState) pushFrame(frame diagJSONArrayFrameKind) {
 }
 
 func (s *diagSecretArrayState) popFrame() diagJSONArrayFrameKind {
+	if s.depthPinned {
+		return diagJSONFrameSecretArr
+	}
 	if s.depth <= 0 {
 		return 0
 	}
@@ -433,6 +453,10 @@ func (s *diagNonCredJSONState) setCurrentObjKeyCred(isCred bool) {
 }
 
 func (s *diagNonCredJSONState) pushFrame(isArray bool) bool {
+	if s.depth >= maxDiagJSONTrackedDepth {
+		s.reset()
+		return false
+	}
 	childChainCred := false
 	if s.depth > 0 {
 		parentEff := s.topEffCred()
@@ -1036,6 +1060,293 @@ const (
 	overlongKeyMatchAuth
 )
 
+func singularizeDiagKeyToken(low string) string {
+	switch low {
+	case "passwords", "passwds", "passphrases", "pwds",
+		"secrets", "cookies", "jwts", "bearers",
+		"tokens", "keys", "credentials", "assertions",
+		"authorizations",
+		"apikeys", "accesstokens", "refreshtokens", "idtokens",
+		"subjecttokens", "actortokens", "sessiontokens", "authtokens",
+		"bearertokens", "apitokens", "oauthtokens", "csrftokens",
+		"xsrftokens", "securitytokens", "privatekeys", "secretkeys",
+		"clientsecrets", "apisecrets", "signingsecrets", "hmacsecrets",
+		"webhooksecrets", "jwtsecrets", "sessionsecrets", "sharedsecrets":
+		return low[:len(low)-1]
+	default:
+		return low
+	}
+}
+
+type diagKeyTokenSlice struct {
+	toks      [4]string
+	count     int
+	totalToks int
+}
+
+func tokenizeNormalizedDiagKeyLeaf(leaf string) diagKeyTokenSlice {
+	var rawBuf [4][48]byte
+	var rawLen [4]int
+	var out diagKeyTokenSlice
+	pushTok := func(start, end int) {
+		if end <= start {
+			return
+		}
+		var tmp [48]byte
+		n := end - start
+		if n > len(tmp) {
+			n = len(tmp)
+			start = end - n
+		}
+		for i := 0; i < n; i++ {
+			tmp[i] = foldASCIILowerByte(leaf[start+i])
+		}
+		// Merge camelCase split of "OAuth" ("o" + "auth") into a single "oauth" token.
+		if out.count > 0 {
+			prevIdx := out.count - 1
+			if rawLen[prevIdx] == 1 && rawBuf[prevIdx][0] == 'o' && n == 4 && string(tmp[:4]) == "auth" {
+				copy(rawBuf[prevIdx][:], "oauth")
+				rawLen[prevIdx] = 5
+				return
+			}
+		}
+		out.totalToks++
+		if out.count < 4 {
+			copy(rawBuf[out.count][:], tmp[:n])
+			rawLen[out.count] = n
+			out.count++
+		} else {
+			for k := 0; k < 3; k++ {
+				rawBuf[k] = rawBuf[k+1]
+				rawLen[k] = rawLen[k+1]
+			}
+			copy(rawBuf[3][:], tmp[:n])
+			rawLen[3] = n
+		}
+	}
+	tokStart := -1
+	for i := 0; i < len(leaf); i++ {
+		b := leaf[i]
+		if b == '_' || b == '-' || b == '/' {
+			if tokStart >= 0 {
+				pushTok(tokStart, i)
+				tokStart = -1
+			}
+			continue
+		}
+		if tokStart < 0 {
+			tokStart = i
+			continue
+		}
+		if b >= 'A' && b <= 'Z' {
+			prev := leaf[i-1]
+			prevLowerOrDigit := (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')
+			nextLower := i+1 < len(leaf) && leaf[i+1] >= 'a' && leaf[i+1] <= 'z'
+			if prevLowerOrDigit || nextLower {
+				pushTok(tokStart, i)
+				tokStart = i
+			}
+		}
+	}
+	if tokStart >= 0 {
+		pushTok(tokStart, len(leaf))
+	}
+	for i := 0; i < out.count; i++ {
+		out.toks[i] = string(rawBuf[i][:rawLen[i]])
+	}
+	return out
+}
+
+func isSafeNonSecretTelemetryTokens(t diagKeyTokenSlice) bool {
+	if t.count < 2 {
+		return false
+	}
+	last := t.toks[t.count-1]
+	prev := t.toks[t.count-2]
+	if last == "token" || last == "tokens" {
+		switch prev {
+		case "prompt", "completion", "input", "output", "total", "cached", "cache",
+			"candidate", "candidates", "thought", "thoughts", "thinking", "reasoning",
+			"billable", "billed", "max", "min", "avg", "context", "window",
+			"used", "remaining", "consumed", "generated", "processed", "num", "n",
+			"page", "next", "prev", "previous", "continuation", "cursor", "sync",
+			"resume", "pagination", "offset", "scroll", "list", "batch", "stream",
+			"chunk", "word", "subword", "char", "byte":
+			return true
+		}
+	}
+	if prev == "token" || prev == "tokens" {
+		switch last {
+		case "count", "counts", "usage", "limit", "limits", "budget", "rate",
+			"size", "len", "length", "num", "total", "metric", "metrics",
+			"stats", "latency", "ms", "sec", "seconds":
+			return true
+		}
+	}
+	return false
+}
+
+func isSafeNonSecretTelemetryKey(key string) bool {
+	base := stripHTTPHeaderLeafIndexSuffix(key)
+	if dot := strings.LastIndexByte(base, '.'); dot >= 0 && dot+1 < len(base) {
+		base = base[dot+1:]
+	}
+	if base == "" {
+		return false
+	}
+	return isSafeNonSecretTelemetryTokens(tokenizeNormalizedDiagKeyLeaf(base))
+}
+
+func classifyNormalizedDiagKeyLeaf(leaf string, allowJSONOnly bool) overlongKeyMatchKind {
+	if leaf == "" {
+		return overlongKeyMatchNone
+	}
+	t := tokenizeNormalizedDiagKeyLeaf(leaf)
+	if t.count == 0 {
+		return overlongKeyMatchNone
+	}
+	if isSafeNonSecretTelemetryTokens(t) {
+		return overlongKeyMatchNone
+	}
+	last := t.toks[t.count-1]
+	singLast := singularizeDiagKeyToken(last)
+	if singLast == "authorization" {
+		return overlongKeyMatchAuth
+	}
+	switch singLast {
+	case "password", "passwd", "passphrase", "pwd",
+		"secret", "cookie", "cookie2", "bearer", "jwt",
+		"apikey", "accesstoken", "refreshtoken", "idtoken",
+		"subjecttoken", "actortoken", "sessiontoken", "authtoken",
+		"bearertoken", "apitoken", "oauthtoken", "csrftoken",
+		"xsrftoken", "securitytoken", "tokenjson",
+		"privatekey", "privatekeyid", "secretkey",
+		"clientsecret", "clientemail",
+		"signingsecret", "hmacsecret", "webhooksecret",
+		"jwtsecret", "sessionsecret", "sharedsecret", "apisecret",
+		"credentialsjson", "credentialsfile", "credentialfile",
+		"impersonate", "impersonateserviceaccount", "jwtassertion":
+		return overlongKeyMatchSecret
+	case "clientid":
+		if allowJSONOnly || t.totalToks >= 2 {
+			return overlongKeyMatchSecret
+		}
+	}
+	// Bare plural "tokens" (after excluding safe telemetry keys like prompt_tokens) is secret.
+	if last == "tokens" {
+		return overlongKeyMatchSecret
+	}
+	if allowJSONOnly {
+		if singLast == "credential" || last == "audience" {
+			return overlongKeyMatchSecret
+		}
+	}
+	if t.count >= 2 {
+		prev := t.toks[t.count-2]
+		switch singLast {
+		case "key":
+			switch prev {
+			case "api", "secret", "private", "signing", "hmac", "encryption",
+				"decrypt", "decryption", "master", "access", "auth", "client",
+				"service", "session", "ssh", "tls", "ssl", "kms", "pem",
+				"rsa", "ecdsa", "ed25519", "gcp", "goog", "aws", "bearer",
+				"oauth", "webhook", "shared":
+				return overlongKeyMatchSecret
+			}
+		case "token":
+			switch prev {
+			case "access", "refresh", "id", "subject", "actor", "session",
+				"auth", "bearer", "api", "oauth", "oauth2", "csrf", "xsrf",
+				"security", "jwt", "secret", "private", "client", "service",
+				"identity", "impersonation", "delegation", "federation",
+				"bootstrap", "enrollment", "invite", "reset", "recovery",
+				"verify", "verification", "pat", "personal", "bot", "user",
+				"app", "webhook", "signing", "hmac":
+				return overlongKeyMatchSecret
+			}
+		case "assertion":
+			if prev == "jwt" {
+				return overlongKeyMatchSecret
+			}
+		case "email":
+			if prev == "client" {
+				return overlongKeyMatchSecret
+			}
+		case "id":
+			if prev == "client" && (allowJSONOnly || t.totalToks >= 3) {
+				return overlongKeyMatchSecret
+			}
+			if t.count >= 3 && t.toks[t.count-3] == "private" && prev == "key" {
+				return overlongKeyMatchSecret
+			}
+		case "json":
+			if prev == "token" || prev == "credential" || prev == "credentials" {
+				return overlongKeyMatchSecret
+			}
+		case "file":
+			if prev == "credential" || prev == "credentials" {
+				return overlongKeyMatchSecret
+			}
+		case "account":
+			if t.count >= 3 && t.toks[t.count-3] == "impersonate" && prev == "service" {
+				return overlongKeyMatchSecret
+			}
+		}
+	}
+	return overlongKeyMatchNone
+}
+
+func isValidDiagJSONKeyShape(key string) bool {
+	if key == "" {
+		return false
+	}
+	base := stripHTTPHeaderLeafIndexSuffix(key)
+	if base == "" {
+		return false
+	}
+	segLen := 0
+	for i := 0; i < len(base); i++ {
+		b := base[i]
+		if b == '.' {
+			if segLen == 0 {
+				return false
+			}
+			segLen = 0
+			continue
+		}
+		if !isDiagSecretKeySegByte(b) {
+			return false
+		}
+		segLen++
+	}
+	return segLen > 0
+}
+
+func classifyDiagJSONKey(key string) overlongKeyMatchKind {
+	if !isValidDiagJSONKeyShape(key) {
+		return overlongKeyMatchNone
+	}
+	base := stripHTTPHeaderLeafIndexSuffix(key)
+	if hdrLeaf, ok := stripHTTPHeaderKeyPrefix(strings.ToLower(base)); ok {
+		hdrBase := stripHTTPHeaderLeafIndexSuffix(hdrLeaf)
+		if hdrBase == "auth" {
+			return overlongKeyMatchSecret
+		}
+	}
+	leaf := base
+	if dot := strings.LastIndexByte(base, '.'); dot >= 0 && dot+1 < len(base) {
+		leaf = base[dot+1:]
+	}
+	return classifyNormalizedDiagKeyLeaf(leaf, true)
+}
+
+func classifyDiagJSONKeyBytes(key []byte) overlongKeyMatchKind {
+	if len(key) == 0 {
+		return overlongKeyMatchNone
+	}
+	return classifyDiagJSONKey(string(key))
+}
+
 type overlongSecretKeyTracker struct {
 	active       bool
 	invalid      bool
@@ -1047,7 +1358,7 @@ type overlongSecretKeyTracker struct {
 	afterBracket bool
 	dotDigits    bool
 	segBufLen    uint8
-	segBuf       [48]byte
+	segBuf       [64]byte
 }
 
 func (k *overlongSecretKeyTracker) reset() {
@@ -1066,14 +1377,7 @@ func (k *overlongSecretKeyTracker) currentSegMatches() overlongKeyMatchKind {
 	if !k.hasSeg || k.segBufLen == 0 {
 		return overlongKeyMatchNone
 	}
-	seg := k.segBuf[:k.segBufLen]
-	if reDiagJSONSecretKeyExact.Match(seg) {
-		return overlongKeyMatchSecret
-	}
-	if reDiagJSONAuthKeyExact.Match(seg) {
-		return overlongKeyMatchAuth
-	}
-	return overlongKeyMatchNone
+	return classifyDiagJSONKeyBytes(k.segBuf[:k.segBufLen])
 }
 
 func (k *overlongSecretKeyTracker) stepByte(b byte) {
@@ -1610,24 +1914,36 @@ func bytesHasSuffixEqualFoldASCII(buf []byte, suffix string) bool {
 	return true
 }
 
-func isTrailingPlainRollColonAuthHeader(roll []byte) bool {
+func isTrailingPlainRollColonAuthHeader(roll []byte) (matched, directToken bool) {
 	var keyLen int
 	switch {
+	case bytesHasSuffixEqualFoldASCII(roll, "x-goog-iap-jwt-assertion"):
+		keyLen = len("x-goog-iap-jwt-assertion")
+		directToken = true
+	case bytesHasSuffixEqualFoldASCII(roll, "x_goog_iap_jwt_assertion"):
+		keyLen = len("x_goog_iap_jwt_assertion")
+		directToken = true
+	case bytesHasSuffixEqualFoldASCII(roll, "iap-jwt-assertion"):
+		keyLen = len("iap-jwt-assertion")
+		directToken = true
+	case bytesHasSuffixEqualFoldASCII(roll, "iap_jwt_assertion"):
+		keyLen = len("iap_jwt_assertion")
+		directToken = true
 	case bytesHasSuffixEqualFoldASCII(roll, "proxy-authorization"):
 		keyLen = len("proxy-authorization")
 	case bytesHasSuffixEqualFoldASCII(roll, "authorization"):
 		keyLen = len("authorization")
 	default:
-		return false
+		return false, false
 	}
 	keyStart := len(roll) - keyLen
 	if keyStart > 0 {
 		prev := roll[keyStart-1]
 		if isASCIIWordByte(prev) || prev == '-' || prev == '_' {
-			return false
+			return false, false
 		}
 	}
-	return true
+	return true, directToken
 }
 
 func (t *overlongQuotedSecretTracker) stepHTTPAuthByte(b byte) {
@@ -1641,9 +1957,16 @@ func (t *overlongQuotedSecretTracker) stepHTTPAuthByte(b byte) {
 	}
 	switch t.httpAuthPhase {
 	case overlongHTTPAuthNone:
-		if b == ':' && isTrailingPlainRollColonAuthHeader(t.plainRoll[:t.plainRollLen]) {
-			t.httpAuthPhase = overlongHTTPAuthColonExpectScheme
-			t.httpAuthSchemeLen = 0
+		if b == ':' {
+			if ok, directToken := isTrailingPlainRollColonAuthHeader(t.plainRoll[:t.plainRollLen]); ok {
+				if directToken {
+					t.httpAuthPhase = overlongHTTPAuthActive
+					t.httpAuthSchemeLen = 0
+				} else {
+					t.httpAuthPhase = overlongHTTPAuthColonExpectScheme
+					t.httpAuthSchemeLen = 0
+				}
+			}
 		}
 	case overlongHTTPAuthColonExpectScheme, overlongHTTPAuthEqExpectScheme:
 		if t.httpAuthSchemeLen == 0 {
@@ -1661,7 +1984,11 @@ func (t *overlongQuotedSecretTracker) stepHTTPAuthByte(b byte) {
 		if b == ' ' || b == '\t' || b == ',' || b == '"' || b == '\'' || b == '\\' || b == ';' || b == '\r' {
 			scheme := string(t.httpAuthSchemeBuf[:t.httpAuthSchemeLen])
 			t.httpAuthSchemeLen = 0
-			if (b == ' ' || b == '\t' || b == ',') && !strings.EqualFold(scheme, "bearer") && isHTTPAuthSchemeToken(scheme) {
+			allowScheme := !strings.EqualFold(scheme, "bearer") &&
+				(isHTTPAuthSchemeToken(scheme) ||
+					(looksLikeHTTPAuthSchemeWord(scheme) &&
+						(t.httpAuthPhase == overlongHTTPAuthEqExpectScheme || !isNonAuthSchemeProseWord(strings.ToLower(scheme)))))
+			if (b == ' ' || b == '\t' || b == ',') && allowScheme {
 				t.httpAuthPhase = overlongHTTPAuthActive
 			} else {
 				t.httpAuthPhase = overlongHTTPAuthNone
@@ -1879,9 +2206,11 @@ func (t *overlongQuotedSecretTracker) stepLogfmtByte(b byte) {
 				key, isExplicitCred, isCredBearing, isHTTPAuth := t.currentLogfmtKeyFlags()
 				isCredKey := key != "" && (isExplicitCred || (t.logfmtSawCred && isCredBearing))
 				isAuthArr := b == '[' && isHTTPAuth
-				inActiveQuotedOrArray := t.plainOpen ||
+				inSecretObjCredStr := t.secretArr.active() && !t.secretArr.isEscaped() &&
+					t.secretArr.topFrame() == diagJSONFrameSecretObj &&
+					t.nonCredJSON.active && t.nonCredJSON.topEffCred() && t.nonCredJSON.inString
+				inActiveQuotedOrArray := (!inSecretObjCredStr && (t.plainOpen || t.secretArr.active())) ||
 					(t.escapedOpen && !t.escapedLogfmt) ||
-					t.secretArr.active() ||
 					t.authOpenQuote.active()
 				if isCredKey && !isAuthArr && !t.credContainer.active && !inActiveQuotedOrArray {
 					t.credContainer = diagCredContainerState{active: true, depth: 1}
@@ -2117,6 +2446,14 @@ func (t *overlongQuotedSecretTracker) resetLogfmtForNewLine() {
 		t.logfmtPhase = logfmtOuterExpectSpaceOrKey
 	case diagOpenQuoteEscapedLogfmt:
 		t.logfmtPhase = logfmtOuterPendingCloseQuote
+	case diagOpenQuotePlain:
+		if t.secretArr.active() && !t.secretArr.isEscaped() && t.secretArr.topFrame() == diagJSONFrameSecretObj &&
+			t.nonCredJSON.active && t.nonCredJSON.topEffCred() && t.nonCredJSON.inString {
+			t.logfmtQuoteInvalid = true
+			t.logfmtPhase = logfmtOuterExpectSpaceOrKey
+		} else {
+			t.logfmtPhase = logfmtOuterInvalid
+		}
 	default:
 		t.logfmtPhase = logfmtOuterInvalid
 	}
@@ -2455,7 +2792,7 @@ func isOverlongSecretKeyLastByte(b byte) bool {
 		return true
 	}
 	switch b {
-	case 'y', 'd', 't', 'l', 'n', 'e', 'r', ']':
+	case 'y', 'd', 't', 'l', 'n', 'e', 'r', 's', ']':
 		return true
 	default:
 		return false
@@ -2721,6 +3058,91 @@ func (t *overlongQuotedSecretTracker) stepTopEscKeyByte(b byte) {
 	}
 }
 
+func matchTrailingJSONKeyKindInRoll(roll []byte, openStart int, escaped bool, allowVerticalWS bool) overlongKeyMatchKind {
+	afterColon := openStart
+	for afterColon > 0 {
+		b := roll[afterColon-1]
+		if b == ' ' || b == '\t' {
+			afterColon--
+			continue
+		}
+		if allowVerticalWS && (b == '\r' || b == '\n' || b == '\f') {
+			afterColon--
+			continue
+		}
+		if escaped && afterColon >= 2 && roll[afterColon-2] == '\\' && (b == 'n' || b == 'r' || b == 't') {
+			bs := 1
+			for afterColon-2-bs >= 0 && roll[afterColon-2-bs] == '\\' {
+				bs++
+			}
+			if bs%2 == 1 {
+				afterColon -= 2
+				continue
+			}
+		}
+		break
+	}
+	if afterColon <= 1 || roll[afterColon-1] != ':' {
+		return overlongKeyMatchNone
+	}
+	beforeColon := afterColon - 1
+	for beforeColon > 0 {
+		b := roll[beforeColon-1]
+		if b == ' ' || b == '\t' {
+			beforeColon--
+			continue
+		}
+		if allowVerticalWS && (b == '\r' || b == '\n' || b == '\f') {
+			beforeColon--
+			continue
+		}
+		if escaped && beforeColon >= 2 && roll[beforeColon-2] == '\\' && (b == 'n' || b == 'r' || b == 't') {
+			bs := 1
+			for beforeColon-2-bs >= 0 && roll[beforeColon-2-bs] == '\\' {
+				bs++
+			}
+			if bs%2 == 1 {
+				beforeColon -= 2
+				continue
+			}
+		}
+		break
+	}
+	var keyEnd int
+	if escaped {
+		if beforeColon < 3 || roll[beforeColon-1] != '"' || roll[beforeColon-2] != '\\' {
+			return overlongKeyMatchNone
+		}
+		keyEnd = beforeColon - 2
+	} else {
+		if beforeColon < 2 || roll[beforeColon-1] != '"' {
+			return overlongKeyMatchNone
+		}
+		keyEnd = beforeColon - 1
+	}
+	keyStart := keyEnd
+	for keyStart > 0 && isDiagJSONKeyScanByte(roll[keyStart-1]) {
+		keyStart--
+	}
+	if keyStart == keyEnd {
+		return overlongKeyMatchNone
+	}
+	if escaped {
+		if keyStart < 2 || roll[keyStart-1] != '"' || roll[keyStart-2] != '\\' {
+			return overlongKeyMatchNone
+		}
+	} else {
+		if keyStart < 1 || roll[keyStart-1] != '"' {
+			return overlongKeyMatchNone
+		}
+	}
+	return classifyDiagJSONKeyBytes(roll[keyStart:keyEnd])
+}
+
+func isDiagJSONKeyScanByte(b byte) bool {
+	return isDiagSecretKeySegByte(b) || b == '.' || b == '[' || b == ']'
+}
+
 func (t *overlongQuotedSecretTracker) matchOpenPlain() (matched, isAuthHeader bool) {
 	if t.topPlainKeyPhase == 3 && t.topPlainKeyKind != overlongKeyMatchNone {
 		return true, t.topPlainKeyKind == overlongKeyMatchAuth
@@ -2729,11 +3151,14 @@ func (t *overlongQuotedSecretTracker) matchOpenPlain() (matched, isAuthHeader bo
 	if !canMatchOverlongOpenAtRollEnd(roll, false) {
 		return false, false
 	}
-	if reDiagOverlongOpenPlain.Match(roll) {
+	if kind := matchTrailingJSONKeyKindInRoll(roll, len(roll)-1, false, true); kind == overlongKeyMatchSecret {
 		return true, false
 	}
-	if reDiagOverlongAuthOpenPlain.Match(roll) {
+	if kind := matchTrailingJSONKeyKindInRoll(roll, len(roll)-1, false, false); kind == overlongKeyMatchAuth {
 		return true, true
+	}
+	if reDiagOverlongOpenPlain.Match(roll) {
+		return true, false
 	}
 	return false, false
 }
@@ -2746,11 +3171,14 @@ func (t *overlongQuotedSecretTracker) matchOpenEscaped() (matched, isAuthHeader 
 	if len(roll) < 3 || roll[len(roll)-2] != '\\' || !canMatchOverlongOpenAtRollEnd(roll, true) {
 		return false, false
 	}
-	if reDiagOverlongOpenEscaped.Match(roll) {
+	if kind := matchTrailingJSONKeyKindInRoll(roll, len(roll)-2, true, true); kind == overlongKeyMatchSecret {
 		return true, false
 	}
-	if reDiagOverlongAuthOpenEscaped.Match(roll) {
+	if kind := matchTrailingJSONKeyKindInRoll(roll, len(roll)-2, true, false); kind == overlongKeyMatchAuth {
 		return true, true
+	}
+	if reDiagOverlongOpenEscaped.Match(roll) {
+		return true, false
 	}
 	return false, false
 }
@@ -2760,7 +3188,10 @@ func (t *overlongQuotedSecretTracker) matchArrayOpenPlain() bool {
 		return true
 	}
 	roll := t.plainRoll[:t.plainRollLen]
-	return canMatchOverlongArrayOpenAtRollEnd(roll, false) && reDiagOverlongArrayOpenPlain.Match(roll)
+	if !canMatchOverlongArrayOpenAtRollEnd(roll, false) {
+		return false
+	}
+	return matchTrailingJSONKeyKindInRoll(roll, len(roll)-1, false, true) == overlongKeyMatchSecret
 }
 
 func (t *overlongQuotedSecretTracker) matchArrayOpenEscaped() bool {
@@ -2768,7 +3199,10 @@ func (t *overlongQuotedSecretTracker) matchArrayOpenEscaped() bool {
 		return true
 	}
 	roll := t.escapedRoll[:t.escapedRollLen]
-	return canMatchOverlongArrayOpenAtRollEnd(roll, true) && reDiagOverlongArrayOpenEscaped.Match(roll)
+	if !canMatchOverlongArrayOpenAtRollEnd(roll, true) {
+		return false
+	}
+	return matchTrailingJSONKeyKindInRoll(roll, len(roll)-1, true, true) == overlongKeyMatchSecret
 }
 
 func foldASCIILowerByte(b byte) byte {
@@ -2934,7 +3368,7 @@ func hasTrailingSecretKeyInRoll(roll []byte, escapedJSON bool) bool {
 				}
 				if bs%4 == 1 {
 					key := roll[i+1 : len(roll)-2]
-					return len(key) > 0 && reDiagJSONSecretKeyExact.Match(key)
+					return len(key) > 0 && classifyDiagJSONKeyBytes(key) == overlongKeyMatchSecret
 				}
 			}
 		}
@@ -2951,7 +3385,7 @@ func hasTrailingSecretKeyInRoll(roll []byte, escapedJSON bool) bool {
 			}
 			if bs%2 == 0 {
 				key := roll[i+1 : len(roll)-1]
-				return len(key) > 0 && reDiagJSONSecretKeyExact.Match(key)
+				return len(key) > 0 && classifyDiagJSONKeyBytes(key) == overlongKeyMatchSecret
 			}
 		}
 	}
@@ -2986,10 +3420,14 @@ func (t *overlongQuotedSecretTracker) stepSecretArrayByte(b byte, wasPlainOpen, 
 				t.secretArrayKey.invalidate()
 			case '"':
 				t.secretArrayElemQuote = false
-				if t.secretArr.topFrame() == diagJSONFrameObj &&
-					(t.secretArrayKey.matches() || hasTrailingSecretKeyInRoll(t.plainRoll[:t.plainRollLen], false)) {
+				top := t.secretArr.topFrame()
+				switch {
+				case top == diagJSONFrameSecretObj && !wasPlainOpen:
 					t.secretArr.pendingKeyState = diagSecretArrPendingKey
-				} else {
+				case top == diagJSONFrameObj && !wasPlainOpen &&
+					(t.secretArrayKey.matches() || hasTrailingSecretKeyInRoll(t.plainRoll[:t.plainRollLen], false)):
+					t.secretArr.pendingKeyState = diagSecretArrPendingKey
+				default:
 					t.secretArr.pendingKeyState = diagSecretArrPendingNone
 				}
 				t.secretArrayKey.reset()
@@ -3018,10 +3456,14 @@ func (t *overlongQuotedSecretTracker) stepSecretArrayByte(b byte, wasPlainOpen, 
 			case 1:
 				if t.secretArrayBareCloseCheck == 0 {
 					t.secretArrayElemQuote = false
-					if t.secretArr.topFrame() == diagJSONFrameObj &&
-						((bsRun == 1 && t.secretArrayKey.matches()) || hasTrailingSecretKeyInRoll(t.escapedRoll[:t.escapedRollLen], true)) {
+					top := t.secretArr.topFrame()
+					switch {
+					case top == diagJSONFrameSecretObj && !wasEscapedOpen:
 						t.secretArr.pendingKeyState = diagSecretArrPendingKey
-					} else {
+					case top == diagJSONFrameObj && !wasEscapedOpen &&
+						((bsRun == 1 && t.secretArrayKey.matches()) || hasTrailingSecretKeyInRoll(t.escapedRoll[:t.escapedRollLen], true)):
+						t.secretArr.pendingKeyState = diagSecretArrPendingKey
+					default:
 						t.secretArr.pendingKeyState = diagSecretArrPendingNone
 					}
 					t.secretArrayKey.reset()
@@ -3051,7 +3493,8 @@ func (t *overlongQuotedSecretTracker) stepSecretArrayByte(b byte, wasPlainOpen, 
 			bs := t.secretArrayElemBSMod4
 			t.secretArrayElemBSMod4 = 0
 			if bs == 1 {
-				openNestedSecret := t.secretArr.topFrame() == diagJSONFrameObj && t.secretArr.pendingKeyState == diagSecretArrPendingColon
+				top := t.secretArr.topFrame()
+				openNestedSecret := (top == diagJSONFrameObj || top == diagJSONFrameSecretObj) && t.secretArr.pendingKeyState == diagSecretArrPendingColon
 				t.secretArrayElemQuote = true
 				t.secretArrayElemEsc = false
 				t.secretArrayKeyBSRun = 0
@@ -3087,7 +3530,8 @@ func (t *overlongQuotedSecretTracker) stepSecretArrayByte(b byte, wasPlainOpen, 
 			}
 		}
 	} else if b == '"' {
-		openNestedSecret := t.secretArr.topFrame() == diagJSONFrameObj && t.secretArr.pendingKeyState == diagSecretArrPendingColon
+		top := t.secretArr.topFrame()
+		openNestedSecret := (top == diagJSONFrameObj || top == diagJSONFrameSecretObj) && t.secretArr.pendingKeyState == diagSecretArrPendingColon
 		t.secretArrayElemQuote = true
 		t.secretArrayElemEsc = false
 		t.secretArrayKey.start()
@@ -3104,18 +3548,33 @@ func (t *overlongQuotedSecretTracker) stepSecretArrayByte(b byte, wasPlainOpen, 
 	switch b {
 	case ' ', '\t', '\r':
 	case ':':
-		if t.secretArr.topFrame() == diagJSONFrameObj && t.secretArr.pendingKeyState == diagSecretArrPendingKey {
+		top := t.secretArr.topFrame()
+		if (top == diagJSONFrameObj || top == diagJSONFrameSecretObj) && t.secretArr.pendingKeyState == diagSecretArrPendingKey {
 			t.secretArr.pendingKeyState = diagSecretArrPendingColon
 		} else {
 			t.secretArr.pendingKeyState = diagSecretArrPendingNone
 		}
 	case '{':
+		top := t.secretArr.topFrame()
+		isSecretObj := top == diagJSONFrameSecretObj ||
+			(top == diagJSONFrameObj &&
+				(t.secretArr.pendingKeyState == diagSecretArrPendingColon ||
+					(!escMode && !wasPlainOpen && t.matchArrayOpenPlain()) ||
+					(escMode && !wasEscapedOpen && t.matchArrayOpenEscaped())))
 		t.secretArr.pendingKeyState = diagSecretArrPendingNone
-		t.secretArr.pushFrame(diagJSONFrameObj)
+		if isSecretObj {
+			t.secretArr.pushFrame(diagJSONFrameSecretObj)
+		} else {
+			t.secretArr.pushFrame(diagJSONFrameObj)
+		}
 	case '}':
 		t.secretArr.pendingKeyState = diagSecretArrPendingNone
-		if t.secretArr.topFrame() == diagJSONFrameObj {
+		top := t.secretArr.topFrame()
+		if top == diagJSONFrameObj || top == diagJSONFrameSecretObj {
 			t.secretArr.popFrame()
+			if !t.secretArr.active() {
+				t.clearSecretArray()
+			}
 		}
 	case '[':
 		top := t.secretArr.topFrame()
@@ -3124,7 +3583,7 @@ func (t *overlongQuotedSecretTracker) stepSecretArrayByte(b byte, wasPlainOpen, 
 			t.secretArr.pushFrame(diagJSONFrameSecretArr)
 			return
 		}
-		isNestedSecret := top == diagJSONFrameObj &&
+		isNestedSecret := (top == diagJSONFrameObj || top == diagJSONFrameSecretObj) &&
 			(t.secretArr.pendingKeyState == diagSecretArrPendingColon ||
 				(!escMode && !wasPlainOpen && t.matchArrayOpenPlain()) ||
 				(escMode && !wasEscapedOpen && t.matchArrayOpenEscaped()))
@@ -3137,7 +3596,7 @@ func (t *overlongQuotedSecretTracker) stepSecretArrayByte(b byte, wasPlainOpen, 
 	case ']':
 		t.secretArr.pendingKeyState = diagSecretArrPendingNone
 		top := t.secretArr.topFrame()
-		if top == diagJSONFrameObj {
+		if top == diagJSONFrameObj || top == diagJSONFrameSecretObj {
 			return
 		}
 		t.secretArr.popFrame()
@@ -3424,7 +3883,7 @@ func (t *overlongQuotedSecretTracker) feed(data []byte) {
 				}
 			case t.credContainer.active:
 				t.stepLogfmtByte(b)
-			case !wasInNonLogfmt:
+			case !wasInNonLogfmt || (t.secretArr.active() && !t.secretArr.isEscaped() && t.secretArr.topFrame() == diagJSONFrameSecretObj && (t.plainOpen || t.secretArrayElemQuote)):
 				if t.nonCredJSON.topEffCred() && t.nonCredJSON.inString {
 					if !wasInStr {
 						if t.logfmtPhase != logfmtOuterInvalid && t.logfmtPhase != logfmtOuterPendingCloseQuote {
@@ -3488,9 +3947,14 @@ func (t *overlongQuotedSecretTracker) feed(data []byte) {
 				t.bareCloseTailHasKV = false
 				t.bareCloseTailHasEmptyVal = false
 			}
-		} else if b == '[' && !t.credContainer.active {
+		} else if (b == '[' || b == '{') && !t.credContainer.active {
+			frame := diagJSONFrameSecretArr
+			if b == '{' {
+				frame = diagJSONFrameSecretObj
+			}
 			if !wasPlainOpen && t.matchArrayOpenPlain() {
-				t.secretArr = diagSecretArrayState{kind: diagOpenQuotePlain, depth: 1}
+				t.secretArr = diagSecretArrayState{kind: diagOpenQuotePlain}
+				t.secretArr.pushFrame(frame)
 				t.secretArrayElemQuote = false
 				t.secretArrayElemEsc = false
 				t.secretArrayElemBSMod4 = 0
@@ -3500,7 +3964,8 @@ func (t *overlongQuotedSecretTracker) feed(data []byte) {
 				if t.inTrustedLogfmtQuote() {
 					initKind = diagOpenQuoteEscapedLogfmt
 				}
-				t.secretArr = diagSecretArrayState{kind: initKind, depth: 1}
+				t.secretArr = diagSecretArrayState{kind: initKind}
+				t.secretArr.pushFrame(frame)
 				t.secretArrayElemQuote = false
 				t.secretArrayElemEsc = false
 				t.secretArrayElemBSMod4 = 0
@@ -6101,6 +6566,12 @@ func (b *boundedDiagBuffer) initOverlongQuoteTrackerLocked(pendingBytes, chunk [
 			b.overlongQuoteTracker.nonCredJSON.phase == diagNonCredPhaseExpectKey {
 			b.overlongQuoteTracker.nonCredKeySawEsc = true
 		}
+		if startQuote == diagOpenQuotePlain && !startCredContainer.active &&
+			startSecretArray.active() && !startSecretArray.isEscaped() && startSecretArray.topFrame() == diagJSONFrameSecretObj &&
+			b.overlongQuoteTracker.nonCredJSON.topEffCred() && b.overlongQuoteTracker.logfmtPhase == logfmtOuterInvalid {
+			b.overlongQuoteTracker.logfmtQuoteInvalid = true
+			b.overlongQuoteTracker.logfmtPhase = logfmtOuterExpectSpaceOrKey
+		}
 	}
 }
 
@@ -6615,7 +7086,11 @@ func (b *boundedDiagBuffer) finishOverlongLineLocked(omitLineStartedInBlock, non
 		b.pendingExplicitBearer = foldExplicit
 		b.pendingExplicitAuthHeaderOnly = false
 		b.pendingExplicitAuthArray = pendingAuthArrayState{}
-		b.pendingSecretArray = survivingSecretArray
+		if survivingCredContainer.active {
+			b.pendingSecretArray = diagSecretArrayState{}
+		} else {
+			b.pendingSecretArray = survivingSecretArray
+		}
 		b.pendingCredContainer = survivingCredContainer
 		nextQuote := diagOpenQuoteNone
 		nextAuthQuote := diagOpenQuoteNone
@@ -6711,7 +7186,11 @@ func (b *boundedDiagBuffer) finishOverlongLineLocked(omitLineStartedInBlock, non
 		b.pendingExplicitBearer = (nextPending && (explicitPendingOK || isPendingExplicitBearerHeaderLine(nonPEMTail, nonPEMTail))) ||
 			(nextFold && ((activeStartFold && survivingQuote == diagOpenQuoteNone && entryExplicitBearer) ||
 				(survivingQuote == diagOpenQuoteNone && ((trailingShortBearer && trailingShortExplicit) || tailFoldExplicit))))
-		b.pendingSecretArray = survivingSecretArray
+		if survivingCredContainer.active {
+			b.pendingSecretArray = diagSecretArrayState{}
+		} else {
+			b.pendingSecretArray = survivingSecretArray
+		}
 		b.pendingCredContainer = survivingCredContainer
 		if pemExitedOnLine && survivingQuote == diagOpenQuoteNone && !survivingSecretArray.active() && !survivingCredContainer.active && !closedByLogfmtTail {
 			if nextSecretArray.active() || nextSecretArray.hasTopPendingColon() {
@@ -14221,9 +14700,220 @@ func canMatchFoldedBearerElementZero(
 	return false
 }
 
+func isHTTPAuthArrayNonBearerElemContent(inner string) bool {
+	i := 0
+	for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t') {
+		i++
+	}
+	if i >= len(inner) {
+		return false
+	}
+	schemeStart := i
+	for i < len(inner) {
+		b := inner[i]
+		if b == ' ' || b == '\t' || b == ',' || b == '\r' || b == '\n' {
+			break
+		}
+		i++
+	}
+	if i <= schemeStart || i >= len(inner) {
+		return false
+	}
+	scheme := inner[schemeStart:i]
+	if strings.EqualFold(scheme, "bearer") {
+		return false
+	}
+	isKnown := isHTTPAuthSchemeToken(scheme)
+	if !isKnown && (!looksLikeHTTPAuthSchemeWord(scheme) || isNonAuthSchemeProseWord(strings.ToLower(scheme))) {
+		return false
+	}
+	sep := inner[i]
+	if sep != ' ' && sep != '\t' && (sep != ',' || !isKnown) {
+		return false
+	}
+	j := i + 1
+	for j < len(inner) && (inner[j] == ' ' || inner[j] == '\t') {
+		j++
+	}
+	if j >= len(inner) || inner[j] == '\r' || inner[j] == '\n' {
+		return false
+	}
+	return true
+}
+
+func scanAuthArrayNonBearerSpansInSlice(s string, baseOff, startPos, expectedQuoteBS int, stopAtCloseBracket bool) ([]diagSpan, int) {
+	if startPos >= len(s) {
+		return nil, startPos
+	}
+	allowEscWS := expectedQuoteBS == -2 || expectedQuoteBS > 0 || expectedQuoteBS == -1
+	var out []diagSpan
+	pos := startPos
+	for pos < len(s) {
+		for pos < len(s) {
+			b := s[pos]
+			if b == ' ' || b == '\t' || b == '\r' || b == ',' {
+				pos++
+				continue
+			}
+			if b == '\n' {
+				if pos+1 < len(s) {
+					nextNL := strings.IndexByte(s[pos+1:], '\n')
+					nextLine := s[pos+1:]
+					if nextNL >= 0 {
+						nextLine = s[pos+1 : pos+1+nextNL]
+					}
+					if isFreshDiagStructuredRecordLine(nextLine) {
+						return out, pos + 1
+					}
+				}
+				pos++
+				continue
+			}
+			if allowEscWS && b == '\\' && pos+1 < len(s) && (s[pos+1] == 'n' || s[pos+1] == 'r' || s[pos+1] == 't') {
+				pos += 2
+				continue
+			}
+			break
+		}
+		if pos >= len(s) {
+			break
+		}
+		if s[pos] == ']' {
+			if stopAtCloseBracket {
+				return out, pos + 1
+			}
+			break
+		}
+		bs := 0
+		for pos+bs < len(s) && s[pos+bs] == '\\' {
+			bs++
+		}
+		if pos+bs >= len(s) || s[pos+bs] != '"' {
+			break
+		}
+		if bs > 0 && !isJSONEscapedQuoteBS(bs) {
+			break
+		}
+		if !authArrayQuoteMatches(expectedQuoteBS, bs) {
+			break
+		}
+		if expectedQuoteBS == -1 {
+			expectedQuoteBS = bs
+			allowEscWS = bs > 0
+		}
+		valStart := pos + bs + 1
+		lineEnd := len(s)
+		if nl := strings.IndexByte(s[valStart:], '\n'); nl >= 0 {
+			lineEnd = valStart + nl
+		}
+		lineEndNoCR := lineEnd
+		if lineEndNoCR > valStart && s[lineEndNoCR-1] == '\r' {
+			lineEndNoCR--
+		}
+		valEnd := -1
+		nextPos := lineEnd
+		if bs == 0 {
+			if closeRel := findClosingDoubleQuoteOnLine(s[valStart:lineEndNoCR]); closeRel >= 0 {
+				valEnd = valStart + closeRel
+				nextPos = valEnd + 1
+			}
+		} else {
+			if closeRel := findClosingJSONEscapedQuoteWithBS(s[valStart:lineEndNoCR], bs); closeRel >= 0 {
+				valEnd = valStart + closeRel
+				nextPos = valEnd + bs + 1
+			} else if closeRel := findClosingJSONEscapedQuote(s[valStart:lineEndNoCR]); bs == 1 && closeRel >= 0 {
+				valEnd = valStart + closeRel
+				nextPos = valEnd + 2
+			}
+		}
+		if valEnd < 0 {
+			if isHTTPAuthArrayNonBearerElemContent(s[valStart:lineEndNoCR]) && lineEndNoCR > valStart {
+				out = append(out, diagSpan{
+					start: baseOff + valStart,
+					end:   baseOff + lineEndNoCR,
+					kind:  diagSpanCred,
+					repl:  "[REDACTED]",
+				})
+			}
+			return out, lineEnd
+		}
+		if valEnd > valStart && isHTTPAuthArrayNonBearerElemContent(s[valStart:valEnd]) {
+			out = append(out, diagSpan{
+				start: baseOff + valStart,
+				end:   baseOff + valEnd,
+				kind:  diagSpanCred,
+				repl:  "[REDACTED]",
+			})
+		}
+		pos = nextPos
+	}
+	return out, pos
+}
+
+func findClosingJSONEscapedQuoteWithBS(s string, quoteBS int) int {
+	if quoteBS <= 1 {
+		return findClosingJSONEscapedQuote(s)
+	}
+	for i := 0; i < len(s); {
+		if s[i] == '\\' {
+			j := i
+			for j < len(s) && s[j] == '\\' {
+				j++
+			}
+			if j < len(s) && s[j] == '"' {
+				bs := j - i
+				if bs == quoteBS || classifyJSONEscapedQuoteBS(bs, quoteBS) == jsonEscapedQuoteClose {
+					return i
+				}
+				i = j + 1
+				continue
+			}
+			i = j
+			continue
+		}
+		i++
+	}
+	return -1
+}
+
+func collectDirectAuthArrayNonBearerSpans(raw string) []diagSpan {
+	if raw == "" || strings.IndexByte(raw, '[') < 0 || strings.IndexByte(raw, '"') < 0 {
+		return nil
+	}
+	var out []diagSpan
+	for pos := 0; pos < len(raw); {
+		rel := strings.IndexByte(raw[pos:], '[')
+		if rel < 0 {
+			break
+		}
+		bIdx := pos + rel
+		pos = bIdx + 1
+		lookStart := max(0, bIdx-128)
+		beforeRaw := strings.TrimRight(raw[lookStart:bIdx], " \t\v\f\r")
+		qBS, ok := classifyAuthArrayOpenBracketPrefix(beforeRaw, false)
+		if !ok {
+			beforeEscEnd := trimRightJSONWhitespaceEndFrom(raw, bIdx, lookStart, true)
+			if beforeEscEnd < lookStart+len(beforeRaw) {
+				qBS, ok = classifyAuthArrayOpenBracketPrefix(raw[lookStart:beforeEscEnd], true)
+			}
+		}
+		if !ok {
+			continue
+		}
+		spans, nextPos := scanAuthArrayNonBearerSpansInSlice(raw, 0, bIdx+1, qBS, true)
+		if len(spans) > 0 {
+			out = append(out, spans...)
+		}
+		if nextPos > pos {
+			pos = nextPos
+		}
+	}
+	return out
+}
+
 func collectFoldedAuthHeaderBearerSpansWithMode(line string, baseOff int, allowPlainHeaderOnly bool, authArray pendingAuthArrayState) []diagSpan {
 	hasPendingHeader := allowPlainHeaderOnly || authArray.headerMode != pendingAuthHeaderNone
-	if (!hasPendingHeader && !authArray.active) || line == "" || (strings.IndexByte(line, 'b') < 0 && strings.IndexByte(line, 'B') < 0) {
+	if (!hasPendingHeader && !authArray.active) || line == "" {
 		return nil
 	}
 	leadWS := skipJSONArrayWhitespaceForward(line, 0, false)
@@ -14231,30 +14921,33 @@ func collectFoldedAuthHeaderBearerSpansWithMode(line string, baseOff int, allowP
 		return nil
 	}
 	var out []diagSpan
+	hasB := strings.IndexByte(line, 'b') >= 0 || strings.IndexByte(line, 'B') >= 0
 	scanFrom := 0
-	tokStart, leadQuoteBS, quotedStart, ok := matchFoldedAuthHeaderBearerIntroAt(line, leadWS)
-	usedEscapedLeadWS := false
-	if !ok {
-		if leadEsc := skipJSONArrayWhitespaceForward(line, leadWS, true); leadEsc > leadWS {
-			if tStart, lBS, qStart, escOK := matchFoldedAuthHeaderBearerIntroAt(line, leadEsc); escOK && qStart && isJSONEscapedQuoteBS(lBS) {
-				tokStart, leadQuoteBS, quotedStart, ok = tStart, lBS, qStart, true
-				usedEscapedLeadWS = true
+	if hasB {
+		tokStart, leadQuoteBS, quotedStart, ok := matchFoldedAuthHeaderBearerIntroAt(line, leadWS)
+		usedEscapedLeadWS := false
+		if !ok {
+			if leadEsc := skipJSONArrayWhitespaceForward(line, leadWS, true); leadEsc > leadWS {
+				if tStart, lBS, qStart, escOK := matchFoldedAuthHeaderBearerIntroAt(line, leadEsc); escOK && qStart && isJSONEscapedQuoteBS(lBS) {
+					tokStart, leadQuoteBS, quotedStart, ok = tStart, lBS, qStart, true
+					usedEscapedLeadWS = true
+				}
 			}
 		}
-	}
-	if ok && tokStart < len(line) {
-		if canMatchFoldedBearerElementZero(allowPlainHeaderOnly, authArray, quotedStart, usedEscapedLeadWS, leadQuoteBS) {
-			if tokEnd := scanSingleBearerTokenEnd(line, tokStart); tokEnd > tokStart && isShortExplicitBearerEndTrailer(line, tokEnd) {
-				out = append(out, diagSpan{
-					start: baseOff + tokStart,
-					end:   baseOff + tokEnd,
-					kind:  diagSpanCred,
-					repl:  "[REDACTED]",
-				})
-				if !authArray.active {
-					return out
+		if ok && tokStart < len(line) {
+			if canMatchFoldedBearerElementZero(allowPlainHeaderOnly, authArray, quotedStart, usedEscapedLeadWS, leadQuoteBS) {
+				if tokEnd := scanSingleBearerTokenEnd(line, tokStart); tokEnd > tokStart && isShortExplicitBearerEndTrailer(line, tokEnd) {
+					out = append(out, diagSpan{
+						start: baseOff + tokStart,
+						end:   baseOff + tokEnd,
+						kind:  diagSpanCred,
+						repl:  "[REDACTED]",
+					})
+					if !authArray.active {
+						return out
+					}
+					scanFrom = tokEnd
 				}
-				scanFrom = tokEnd
 			}
 		}
 	}
@@ -14263,22 +14956,53 @@ func collectFoldedAuthHeaderBearerSpansWithMode(line string, baseOff int, allowP
 			sub := line[bPos+1:]
 			subBase := baseOff + bPos + 1
 			subState := pendingAuthArrayState{active: true, quoteBS: int32(openQuoteBS)}
-			for sc := newBearerIntroScanner(sub); ; {
-				bStart, tokStart, ok := sc.next()
-				if !ok {
-					break
+			if hasB {
+				for sc := newBearerIntroScanner(sub); ; {
+					bStart, tokStart, ok := sc.next()
+					if !ok {
+						break
+					}
+					if tokStart >= len(sub) || !isJSONArrayElementsOnlyPrefixWithAuthState(sub, 0, bStart, subState) {
+						continue
+					}
+					if tokEnd := scanSingleBearerTokenEnd(sub, tokStart); tokEnd > tokStart && isShortExplicitBearerEndTrailer(sub, tokEnd) {
+						out = append(out, diagSpan{
+							start: subBase + tokStart,
+							end:   subBase + tokEnd,
+							kind:  diagSpanCred,
+							repl:  "[REDACTED]",
+						})
+						sc.pos = tokEnd
+					}
 				}
-				if tokStart >= len(sub) || !isJSONArrayElementsOnlyPrefixWithAuthState(sub, 0, bStart, subState) {
-					continue
+			}
+			elemSpans, _ := scanAuthArrayNonBearerSpansInSlice(sub, subBase, 0, openQuoteBS, true)
+			out = append(out, elemSpans...)
+		} else if allowPlainHeaderOnly {
+			// Single-line folded value after `Authorization:\n  Basic dTpwdw==`.
+			eol := stripSingleTrailingCR(line, len(line))
+			if eol > leadWS && isHTTPAuthArrayNonBearerElemContent(line[leadWS:eol]) {
+				schemeEnd := leadWS
+				for schemeEnd < eol && line[schemeEnd] != ' ' && line[schemeEnd] != '\t' && line[schemeEnd] != ',' {
+					schemeEnd++
 				}
-				if tokEnd := scanSingleBearerTokenEnd(sub, tokStart); tokEnd > tokStart && isShortExplicitBearerEndTrailer(sub, tokEnd) {
-					out = append(out, diagSpan{
-						start: subBase + tokStart,
-						end:   subBase + tokEnd,
-						kind:  diagSpanCred,
-						repl:  "[REDACTED]",
-					})
-					sc.pos = tokEnd
+				scheme := line[leadWS:schemeEnd]
+				afterScheme := strings.TrimSpace(line[schemeEnd:eol])
+				hasUnclosedQuote := strings.HasPrefix(afterScheme, `"`) && findClosingDoubleQuoteOnLine(afterScheme[1:]) < 0
+				if isHTTPAuthSchemeToken(scheme) || !hasUnclosedQuote {
+					firstTokEnd := schemeEnd
+					if firstTokEnd < eol && line[firstTokEnd] == ',' {
+						firstTokEnd++
+					}
+					vEnd, _, _, sawAuthParam, tokenCount := scanHTTPAuthSchemePayloadEndWithMeta(line[:eol], leadWS, firstTokEnd)
+					if vEnd > schemeEnd && (sawAuthParam || (tokenCount == 1 && looksLikeColonHTTPAuthSingleTokenPayload(line[:eol], schemeEnd, vEnd))) {
+						out = append(out, diagSpan{
+							start: baseOff + leadWS,
+							end:   baseOff + vEnd,
+							kind:  diagSpanCred,
+							repl:  "[REDACTED]",
+						})
+					}
 				}
 			}
 		}
@@ -14286,29 +15010,33 @@ func collectFoldedAuthHeaderBearerSpansWithMode(line string, baseOff int, allowP
 	if !authArray.active {
 		return out
 	}
-	sc := newBearerIntroScanner(line)
-	sc.pos = scanFrom
-	for {
-		bStart, tokStart, ok := sc.next()
-		if !ok {
-			break
-		}
-		if bStart <= leadWS || tokStart >= len(line) {
-			continue
-		}
-		if !isJSONArrayElementsOnlyPrefixWithAuthState(line, leadWS, bStart, authArray) {
-			continue
-		}
-		if tokEnd := scanSingleBearerTokenEnd(line, tokStart); tokEnd > tokStart && isShortExplicitBearerEndTrailer(line, tokEnd) {
-			out = append(out, diagSpan{
-				start: baseOff + tokStart,
-				end:   baseOff + tokEnd,
-				kind:  diagSpanCred,
-				repl:  "[REDACTED]",
-			})
-			sc.pos = tokEnd
+	if hasB {
+		sc := newBearerIntroScanner(line)
+		sc.pos = scanFrom
+		for {
+			bStart, tokStart, ok := sc.next()
+			if !ok {
+				break
+			}
+			if bStart <= leadWS || tokStart >= len(line) {
+				continue
+			}
+			if !isJSONArrayElementsOnlyPrefixWithAuthState(line, leadWS, bStart, authArray) {
+				continue
+			}
+			if tokEnd := scanSingleBearerTokenEnd(line, tokStart); tokEnd > tokStart && isShortExplicitBearerEndTrailer(line, tokEnd) {
+				out = append(out, diagSpan{
+					start: baseOff + tokStart,
+					end:   baseOff + tokEnd,
+					kind:  diagSpanCred,
+					repl:  "[REDACTED]",
+				})
+				sc.pos = tokEnd
+			}
 		}
 	}
+	elemSpans, _ := scanAuthArrayNonBearerSpansInSlice(line, baseOff, leadWS, int(authArray.quoteBS), true)
+	out = append(out, elemSpans...)
 	return out
 }
 
@@ -15398,13 +16126,12 @@ func detectTrailingJSONAuthBearerFoldQuote(tail string, entryLogfmt bool) diagOp
 	if tailNoCR == "" {
 		return diagOpenQuoteNone
 	}
-	scan := func(re *regexp.Regexp, escaped bool) diagOpenQuoteKind {
+	scan := func(escaped bool) diagOpenQuoteKind {
 		for cursor := 0; cursor < len(tailNoCR); {
-			m := re.FindStringSubmatchIndex(tailNoCR[cursor:])
-			if m == nil {
+			valStart, ok := findNextJSONQuotedKeyValStart(tailNoCR, cursor, escaped, overlongKeyMatchAuth)
+			if !ok {
 				break
 			}
-			valStart := cursor + m[1]
 			if escaped {
 				if endRel := findClosingJSONEscapedQuote(tailNoCR[valStart:]); endRel >= 0 {
 					cursor = valStart + endRel + 2
@@ -15433,10 +16160,10 @@ func detectTrailingJSONAuthBearerFoldQuote(tail string, entryLogfmt bool) diagOp
 		}
 		return diagOpenQuoteNone
 	}
-	if q := scan(reDiagJSONAuthPlainPrefix, false); q != diagOpenQuoteNone {
+	if q := scan(false); q != diagOpenQuoteNone {
 		return q
 	}
-	return scan(reDiagJSONAuthEscapedPrefix, true)
+	return scan(true)
 }
 
 func appendRedactedAuthPrefixGapsAroundPEM(spans []diagSpan, line string, closeEnd int) []diagSpan {
@@ -15721,6 +16448,9 @@ func sanitizePEMLineDetailedWithContainerArrayAuthAndNonCredOpts(
 			var extraTailCredSpans []diagSpan
 			if pendingQuotedSecret.isEscaped() {
 				escRel := findClosingJSONEscapedQuote(line)
+				if escRel >= 0 && entrySecretArray.active() && entrySecretArray.topFrame() == diagJSONFrameSecretObj {
+					escRel = findClosingJSONEscapedQuoteForSecretObjContinuation(line)
+				}
 				bareRel := findEscapedQuoteOuterCloseFallback(line, pendingQuotedSecret == diagOpenQuoteEscapedLogfmt)
 				if escRel >= 0 && (bareRel < 0 || escRel <= bareRel) {
 					contEnd = escRel
@@ -15743,9 +16473,14 @@ func sanitizePEMLineDetailedWithContainerArrayAuthAndNonCredOpts(
 					}
 				}
 			} else if endRel := findClosingDoubleQuoteOnLine(line); endRel >= 0 {
-				contEnd = endRel
-				tailStart = endRel + 1
-				nextContQuote = diagOpenQuoteNone
+				if entrySecretArray.active() && entrySecretArray.topFrame() == diagJSONFrameSecretObj {
+					endRel = findClosingDoubleQuoteForSecretObjContinuation(line)
+				}
+				if endRel >= 0 {
+					contEnd = endRel
+					tailStart = endRel + 1
+					nextContQuote = diagOpenQuoteNone
+				}
 			}
 			pemSpans, pemNextIn := collectPEMLineSpans(line[:contEnd])
 			if pemNextIn {
@@ -16163,17 +16898,12 @@ var (
 	reDiagJSONSecretArrayEscapedPrefix = regexp.MustCompile(`(\\"` + diagJSONSecretKeyPattern + `\\"` + diagJSONEscapedWSPattern + `:` + diagJSONEscapedWSPattern + `\[)`)
 	reDiagJSONSecretArrayPlainPrefix   = regexp.MustCompile(`("` + diagJSONSecretKeyPattern + `"\s*:\s*\[)`)
 	reDiagJSONSecretKeyExact           = regexp.MustCompile(`^` + diagJSONSecretKeyPattern + `$`)
-	reDiagJSONAuthKeyExact             = regexp.MustCompile(`^` + diagJSONAuthKeyPattern + `$`)
 	reDiagUnsupportedTypeEscapedPrefix = regexp.MustCompile(`((?:unsupported(?:\s+credentials)?\s+type|unknown\s+credentials\s+type|has\s+unsupported\s+type)\s+)\\"`)
 	reDiagUnsupportedTypePlainPrefix   = regexp.MustCompile(`((?:unsupported(?:\s+credentials)?\s+type|unknown\s+credentials\s+type|has\s+unsupported\s+type)\s+)"`)
 	reDiagCredFileQuotedEscapedPrefix  = regexp.MustCompile(`((?:(?:reading|parsing|loading)\s+)?credentials(?:\s+file|\.file):?\s+)\\"`)
 	reDiagCredFileQuotedPlainPrefix    = regexp.MustCompile(`((?:(?:reading|parsing|loading)\s+)?credentials(?:\s+file|\.file):?\s+)"`)
 	reDiagOverlongOpenEscaped          = regexp.MustCompile(`(?:\\"` + diagJSONSecretKeyPattern + `\\"` + diagJSONEscapedWSPattern + `:` + diagJSONEscapedWSPattern + `|(?:unsupported(?:\s+credentials)?\s+type|unknown\s+credentials\s+type|has\s+unsupported\s+type|(?:(?:reading|parsing|loading)\s+)?credentials(?:\s+file|\.file):?)\s+)\\"$`)
 	reDiagOverlongOpenPlain            = regexp.MustCompile(`(?:"` + diagJSONSecretKeyPattern + `"\s*:\s*|(?:unsupported(?:\s+credentials)?\s+type|unknown\s+credentials\s+type|has\s+unsupported\s+type|(?:(?:reading|parsing|loading)\s+)?credentials(?:\s+file|\.file):?)\s+)"$`)
-	reDiagOverlongAuthOpenEscaped      = regexp.MustCompile(`\\"` + diagJSONAuthKeyPattern + `\\"` + diagJSONAuthEscapedWSPattern + `:` + diagJSONAuthEscapedWSPattern + `\\"$`)
-	reDiagOverlongAuthOpenPlain        = regexp.MustCompile(`"` + diagJSONAuthKeyPattern + `"[ \t]*:[ \t]*"$`)
-	reDiagOverlongArrayOpenEscaped     = regexp.MustCompile(`\\"` + diagJSONSecretKeyPattern + `\\"` + diagJSONEscapedWSPattern + `:` + diagJSONEscapedWSPattern + `\[$`)
-	reDiagOverlongArrayOpenPlain       = regexp.MustCompile(`"` + diagJSONSecretKeyPattern + `"\s*:\s*\[$`)
 	reDiagPathOpPrefix                 = regexp.MustCompile(`(?:open|lstat|stat|CreateFile|(?:(?:reading|parsing|loading)\s+)?credentials(?:\s+file|\.file):?)\s+`)
 	reDiagPendingBearerLine            = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.~+/-]|\\+[nrtfv]|\\+u000[9a-dA-D])(Bearer)(?:[ \t\v\f\r]|\\+[nrtfv]|\\+u000[9a-dA-D])*(?:\\+\r?)?$`)
 )
@@ -16182,7 +16912,7 @@ func isDiagJSONCredentialKey(rawKey string) bool {
 	if strings.IndexByte(rawKey, '\\') >= 0 {
 		return true
 	}
-	if reDiagJSONSecretKeyExact.MatchString(rawKey) || reDiagJSONAuthKeyExact.MatchString(rawKey) {
+	if classifyDiagJSONKey(rawKey) != overlongKeyMatchNone {
 		return true
 	}
 	low := strings.ToLower(rawKey)
@@ -16781,6 +17511,21 @@ func isRecognizedOSSyscallErrno(low string) bool {
 		"the system cannot find the path specified",
 		"the system cannot find the drive specified",
 		"the filename, directory name, or volume label syntax is incorrect",
+		"cannot create a file when that file already exists",
+		"the file exists",
+		"the directory name is invalid",
+		"the process cannot access the file because it is being used by another process",
+		"the network path was not found",
+		"the device is not ready",
+		"the handle is invalid",
+		"the parameter is incorrect",
+		"the data is invalid",
+		"a required privilege is not held by the client",
+		"the path is too long",
+		"the system cannot open the file",
+		"the system cannot open the device or file specified",
+		"sharing violation",
+		"lock violation",
 		"is a directory",
 		"not a directory",
 		"not found",
@@ -16838,17 +17583,91 @@ func containsWordBoundaryDataURI(s string) bool {
 	return false
 }
 
+func isSafeWrappedOperationalWord(low string) bool {
+	switch low {
+	case "exhausted", "done", "data", "none", "ok", "retry", "retrying", "retries",
+		"aborted", "skipped", "ignored", "fallback", "stopped", "closed", "offline",
+		"unhealthy", "degraded", "unavailable", "failed", "failure", "timeout",
+		"canceled", "cancelled", "empty", "missing", "invalid", "error", "warning",
+		"status", "reason", "disabled", "enabled", "unknown", "unsupported",
+		"not", "no", "found", "available", "readable", "configured", "provided",
+		"set", "present", "absent", "nil", "null", "false", "true":
+		return true
+	default:
+		return false
+	}
+}
+
 func isSafeWrappedAfterOSSyscallErrno(afterErrno string) bool {
 	if afterErrno == "" {
 		return true
 	}
-	return !hasDisallowedCredentialFileExt(afterErrno) &&
-		!strings.ContainsAny(afterErrno, `/\"{}'`) &&
-		!hasWindowsDrivePrefixAnywhere(afterErrno) &&
-		!containsWordBoundaryDataURI(afterErrno)
+	if hasDisallowedCredentialFileExt(afterErrno) ||
+		strings.ContainsAny(afterErrno, "\"{}'=@;<>?#$()|`") ||
+		hasWindowsDrivePrefixAnywhere(afterErrno) ||
+		containsWordBoundaryDataURI(afterErrno) {
+		return false
+	}
+	trimmed := strings.TrimSpace(afterErrno)
+	if startsWithInnerPathOp(trimmed) && !strings.ContainsAny(trimmed, `/\`) {
+		if !strings.ContainsAny(trimmed, "[]") || strings.HasSuffix(trimmed, "[REDACTED]") || strings.HasSuffix(trimmed, "[REDACTED_PRIVATE_KEY]") {
+			return true
+		}
+		return false
+	}
+	if strings.ContainsAny(afterErrno, "[]") {
+		return false
+	}
+	if isRecognizedErrnoSuffix(afterErrno) {
+		return true
+	}
+	if strings.ContainsAny(afterErrno, `/\`) {
+		return false
+	}
+	if isSafePrimaryCredentialsStatusProse(afterErrno) {
+		return true
+	}
+	// Fail closed unless every token in the wrapped tail is a known benign operational status word
+	// (no credential/auth words, no arbitrary bare operands like "X", no digits/underscores).
+	trimmed = strings.TrimRight(trimmed, ".;!")
+	if trimmed == "" || strings.ContainsAny(trimmed, ":_0123456789") {
+		return false
+	}
+	words := strings.Fields(trimmed)
+	if len(words) == 0 || len(words) > 4 {
+		return false
+	}
+	for _, w := range words {
+		w = strings.TrimRight(w, ",")
+		if w == "" || len(w) > 32 {
+			return false
+		}
+		allUpper := len(w) > 0
+		var buf [32]byte
+		for i := 0; i < len(w); i++ {
+			b := w[i]
+			switch {
+			case b >= 'A' && b <= 'Z':
+				buf[i] = b + ('a' - 'A')
+			case (b >= 'a' && b <= 'z') || b == '-':
+				allUpper = false
+				buf[i] = b
+			default:
+				return false
+			}
+		}
+		if allUpper && len(w) == 1 {
+			return false
+		}
+		if !isSafeWrappedOperationalWord(string(buf[:len(w)])) {
+			return false
+		}
+	}
+	return true
 }
 
 func isRecognizedErrnoSuffix(errnoSuffix string) bool {
+	errnoSuffix = strings.TrimSpace(errnoSuffix)
 	if errnoSuffix == "" || strings.IndexByte(errnoSuffix, ':') >= 0 {
 		return false
 	}
@@ -17373,6 +18192,9 @@ func scanLogfmtKeyEnd(s string, pos, limit int) (kEnd int, incomplete bool) {
 }
 
 func isSafeLogfmtKeyName(key string) bool {
+	if isSafeNonSecretTelemetryKey(key) {
+		return true
+	}
 	low := strings.ToLower(key)
 	return !strings.Contains(low, "cred") &&
 		!strings.Contains(low, "secret") &&
@@ -17447,7 +18269,7 @@ func isUnsafeLoggerSegmentName(seg string) bool {
 		return true
 	}
 	low := strings.ToLower(seg)
-	for _, needle := range []string{"pass", "auth", "oauth", "cert", "priv", "bearer", "cookie", "jwt"} {
+	for _, needle := range []string{"pass", "cert", "priv", "bearer", "cookie", "jwt"} {
 		if strings.Contains(low, needle) {
 			return true
 		}
@@ -17505,11 +18327,11 @@ func isLoggerFileOrLogExtSegment(seg string) bool {
 }
 
 func hasSafeLoggerIdentifierShape(val string) ([]string, bool) {
-	if val == "" || !strings.ContainsRune(val, '.') {
+	if val == "" || len(val) > 512 || !strings.ContainsRune(val, '.') {
 		return nil, false
 	}
 	segs := strings.Split(val, ".")
-	if len(segs) < 2 || len(segs) > 12 {
+	if len(segs) < 2 || len(segs) > 32 {
 		return nil, false
 	}
 	for _, seg := range segs {
@@ -17518,9 +18340,14 @@ func hasSafeLoggerIdentifierShape(val string) ([]string, bool) {
 		}
 		for j := 0; j < len(seg); j++ {
 			b := seg[j]
-			if !isASCIIWordByte(b) && b != '-' {
-				return nil, false
+			if isASCIIWordByte(b) || b == '-' {
+				continue
 			}
+			// Allow Java inner-class separator '$' only strictly inside a segment (never leading, trailing, or doubled).
+			if b == '$' && j > 0 && j+1 < len(seg) && seg[j-1] != '$' && seg[j+1] != '$' {
+				continue
+			}
+			return nil, false
 		}
 	}
 	return segs, true
@@ -17616,6 +18443,24 @@ func isSafeLogfmtCallerSourceLocation(key, val string) bool {
 		}
 	}
 	return true
+}
+
+func hasWindowsDrivePrefixAt(s string, idx int) bool {
+	if idx < 0 || idx+2 >= len(s) {
+		return false
+	}
+	b := s[idx]
+	return ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) &&
+		s[idx+1] == ':' &&
+		!isHorizontalOrVerticalSpace(s[idx+2]) && s[idx+2] != '\r' && s[idx+2] != '\n'
+}
+
+func hasAnchoredLogfmtPathPrefixOrDrive(val string) bool {
+	return strings.HasPrefix(val, "/") || strings.HasPrefix(val, `\`) ||
+		strings.HasPrefix(val, "~/") || strings.HasPrefix(val, `~\`) ||
+		strings.HasPrefix(val, "./") || strings.HasPrefix(val, `.\`) ||
+		strings.HasPrefix(val, "../") || strings.HasPrefix(val, `..\`) ||
+		hasWindowsDrivePrefixAt(val, 0)
 }
 
 func hasExplicitLogfmtPathPrefixOrDrive(val string) bool {
@@ -17782,6 +18627,8 @@ func isRecognizedCollectorComponentType(lowType string) bool {
 		"batch", "memory_limiter", "attributes", "resource", "resourcedetection",
 		"transform", "filter", "debug", "logging", "nop",
 		"health_check", "zpages", "pprof", "prometheus", "prometheusexec",
+		"prometheusremotewrite", "filelog", "syslog", "tail_sampling",
+		"elasticsearch", "docker_stats",
 		"jaeger", "zipkin", "kafka", "hostmetrics", "kubeletstats", "k8sattributes",
 		"routing", "count", "spanmetrics", "servicegraph", "loadbalancing",
 		"groupbytrace", "groupbyattrs",
@@ -17970,7 +18817,20 @@ func hasOnlyBearerSepToEOL(line string, idx int) bool {
 }
 
 func isTrailingHTTPAuthBearerKey(key string, credContext bool) bool {
-	return isHTTPAuthSchemeLogfmtKey(key, credContext)
+	low := stripHTTPHeaderLeafIndexSuffix(strings.ToLower(key))
+	if hdrLeaf, ok := stripHTTPHeaderKeyPrefix(low); ok {
+		low = stripHTTPHeaderLeafIndexSuffix(hdrLeaf)
+	} else if dot := strings.LastIndexByte(low, '.'); dot >= 0 && dot+1 < len(low) {
+		low = low[dot+1:]
+	}
+	switch low {
+	case "authorization", "proxy-authorization", "proxy_authorization":
+		return true
+	case "auth":
+		return credContext
+	}
+	return strings.HasSuffix(low, "_authorization") || strings.HasSuffix(low, "-authorization") ||
+		classifyNormalizedDiagKeyLeaf(key, false) == overlongKeyMatchAuth
 }
 
 func isTrailingBearerKeywordToEOL(line string, valStart, valEnd int) bool {
@@ -18008,8 +18868,10 @@ func isStructuredCommaUnquotedLogfmtKey(key string) bool {
 
 func isHTTPAuthSchemeLogfmtKey(key string, credContext bool) bool {
 	low := stripHTTPHeaderLeafIndexSuffix(strings.ToLower(key))
+	hasHeaderPrefix := false
 	if hdrLeaf, ok := stripHTTPHeaderKeyPrefix(low); ok {
 		low = stripHTTPHeaderLeafIndexSuffix(hdrLeaf)
+		hasHeaderPrefix = true
 	} else if dot := strings.LastIndexByte(low, '.'); dot >= 0 && dot+1 < len(low) {
 		low = low[dot+1:]
 	}
@@ -18017,14 +18879,16 @@ func isHTTPAuthSchemeLogfmtKey(key string, credContext bool) bool {
 	case "authorization", "proxy-authorization", "proxy_authorization":
 		return true
 	case "auth":
-		return credContext
+		return credContext || hasHeaderPrefix
 	}
-	return strings.HasSuffix(low, "_authorization") || strings.HasSuffix(low, "-authorization")
+	return strings.HasSuffix(low, "_authorization") || strings.HasSuffix(low, "-authorization") ||
+		classifyNormalizedDiagKeyLeaf(key, false) == overlongKeyMatchAuth
 }
 
 func isHTTPAuthSchemeToken(tok string) bool {
 	switch strings.ToLower(tok) {
 	case "basic", "bearer", "digest", "hoba", "mutual", "negotiate", "oauth",
+		"ntlm", "kerberos", "dpop", "hawk", "vapid", "gnap", "privatetoken",
 		"scram-sha-1", "scram-sha-1-plus", "scram-sha-256", "scram-sha-256-plus",
 		"aws4-hmac-sha256", "aws4-ecdsa-p256-sha256",
 		"token", "apikey", "api-key", "hmac", "signature":
@@ -18032,6 +18896,124 @@ func isHTTPAuthSchemeToken(tok string) bool {
 	default:
 		return false
 	}
+}
+
+func looksLikeHTTPAuthSchemeWord(tok string) bool {
+	if len(tok) == 0 || len(tok) > 32 {
+		return false
+	}
+	first := tok[0]
+	if (first < 'a' || first > 'z') && (first < 'A' || first > 'Z') {
+		return false
+	}
+	for i := 1; i < len(tok); i++ {
+		b := tok[i]
+		if !isASCIIAlnum(b) && b != '-' && b != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func isNonAuthSchemeProseWord(low string) bool {
+	if isSafeHTTPAuthSingleTokenProseWord(low) {
+		return true
+	}
+	switch low {
+	case "is", "was", "are", "were", "has", "had", "have", "not", "no",
+		"the", "a", "an", "for", "from", "with", "without", "cannot", "could",
+		"must", "should", "unable", "please", "check", "see", "use", "try",
+		"get", "set", "bad", "wrong", "too", "in", "on", "at", "by", "to",
+		"of", "or", "and", "will", "would", "may", "can", "do", "does", "did":
+		return true
+	default:
+		return false
+	}
+}
+
+func isHTTPAuthParamListScheme(schemeLow string) bool {
+	switch schemeLow {
+	case "digest", "oauth", "hoba", "mutual", "hmac", "signature",
+		"scram-sha-1", "scram-sha-1-plus", "scram-sha-256", "scram-sha-256-plus",
+		"aws4-hmac-sha256", "aws4-ecdsa-p256-sha256", "hawk", "vapid":
+		return true
+	default:
+		return strings.HasPrefix(schemeLow, "hmac-") || strings.HasPrefix(schemeLow, "aws4-")
+	}
+}
+
+func isLogfmtFramingOrSafeKey(schemeLow, paramLow string) bool {
+	if isSafeNonSecretTelemetryKey(paramLow) {
+		return true
+	}
+	switch paramLow {
+	case "level", "lvl", "severity", "ts", "time", "timestamp",
+		"msg", "message", "error", "err", "caller", "logger",
+		"component", "exporter", "receiver", "processor", "extension", "connector", "pipeline",
+		"status", "code", "http_status", "status_code", "method", "path", "url",
+		"host", "service", "env", "region", "project", "dataset", "table",
+		"trace_id", "span_id", "request_id", "correlation_id",
+		"ok", "tail", "after", "visible", "note", "info":
+		return true
+	case "data":
+		return !strings.HasPrefix(schemeLow, "scram-")
+	default:
+		return false
+	}
+}
+
+func isValidOffListHTTPAuthParamKey(schemeLow, paramLow string) bool {
+	if len(paramLow) == 0 || len(paramLow) > 48 {
+		return false
+	}
+	if paramLow[0] < 'a' || paramLow[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(paramLow); i++ {
+		b := paramLow[i]
+		if (b < 'a' || b > 'z') && (b < '0' || b > '9') && b != '_' && b != '-' {
+			return false
+		}
+	}
+	return !isLogfmtFramingOrSafeKey(schemeLow, paramLow)
+}
+
+func isAcceptedHTTPAuthParamForContext(schemeLow, paramLow string, sawAuthParam, afterComma bool, tokenCount int, followedByComma bool) bool {
+	if isHTTPAuthParamNameForScheme(schemeLow, paramLow) {
+		return true
+	}
+	if schemeLow == "basic" || schemeLow == "bearer" {
+		return false
+	}
+	if !isValidOffListHTTPAuthParamKey(schemeLow, paramLow) {
+		return false
+	}
+	if sawAuthParam && afterComma {
+		return true
+	}
+	if tokenCount == 0 && (isHTTPAuthParamListScheme(schemeLow) || followedByComma) {
+		return true
+	}
+	return false
+}
+
+func canOpenHTTPAuthParamQuote(schemeLow, paramRaw string, sawAuthParam, afterComma bool, tokenCount int) bool {
+	if schemeLow == "basic" || schemeLow == "bearer" || paramRaw == "" {
+		return false
+	}
+	paramLow := strings.ToLower(paramRaw)
+	if isHTTPAuthParamNameForScheme(schemeLow, paramLow) {
+		return true
+	}
+	if !isValidOffListHTTPAuthParamKey(schemeLow, paramLow) {
+		return false
+	}
+	return (sawAuthParam && afterComma) || (tokenCount == 0 && isHTTPAuthParamListScheme(schemeLow))
+}
+
+func hasNonPaddingEqInCand(s string) bool {
+	eq := strings.IndexByte(s, '=')
+	return eq > 0 && eq+1 < len(s) && s[eq+1] != '='
 }
 
 func isHTTPAuthParamNameForScheme(schemeLow, paramLow string) bool {
@@ -18078,7 +19060,7 @@ func unwrapHTTPAuthQuoteToken(tok string) (inner string, quoted bool) {
 	return tok, false
 }
 
-func looksLikeBase64AuthPayloadTokenForScheme(schemeLow, cand string) bool {
+func looksLikeBase64AuthPayloadTokenForContext(schemeLow, cand string, sawAuthParam, afterComma bool, tokenCount int, followedByComma bool) bool {
 	cand, _ = unwrapHTTPAuthQuoteToken(cand)
 	eq := strings.IndexByte(cand, '=')
 	if eq < 0 {
@@ -18103,7 +19085,7 @@ func looksLikeBase64AuthPayloadTokenForScheme(schemeLow, cand string) bool {
 		}
 		return true
 	}
-	return isHTTPAuthParamNameForScheme(schemeLow, strings.ToLower(cand[:eq]))
+	return isAcceptedHTTPAuthParamForContext(schemeLow, strings.ToLower(cand[:eq]), sawAuthParam, afterComma, tokenCount, followedByComma)
 }
 
 func isDataURIMetaByte(b byte) bool {
@@ -18200,6 +19182,7 @@ func scanHTTPAuthSchemePayloadEndWithMeta(line string, tokStart, firstTokEnd int
 		}
 		var quoteChar byte
 		quoteBS := 0
+		abortedNextLogfmtKeyQuote := false
 		j := candStart
 		for j < len(line) {
 			b := line[j]
@@ -18248,10 +19231,32 @@ func scanHTTPAuthSchemePayloadEndWithMeta(line string, tokStart, firstTokEnd int
 				j++
 				continue
 			}
-			if (b == '"' || b == '\'') && (j == candStart || line[j-1] == '=') {
-				quoteChar = b
-				j++
-				continue
+			if b == '"' || b == '\'' {
+				if j == candStart {
+					quoteChar = b
+					j++
+					continue
+				}
+				if j-1 > candStart && line[j-1] == '=' && line[j-2] != '=' {
+					if canOpenHTTPAuthParamQuote(schemeLow, line[candStart:j-1], sawAuthParam, afterComma, tokenCount) {
+						quoteChar = b
+						j++
+						continue
+					}
+					// Distinguish a closing outer quote after single-`=` Base64 padding
+					// (e.g. `msg="Authorization: Basic Zm9vYg="`) from an opening quote of a
+					// subsequent logfmt field (e.g. `proxy_authorization=pauth cookie="sid=abc"`).
+					if j+1 < len(line) {
+						nextB := line[j+1]
+						isOuterCloseDelim := nextB == ' ' || nextB == '\t' || nextB == ',' || nextB == ';' ||
+							nextB == '}' || nextB == ']' || nextB == ')' || nextB == ':' || nextB == '.' ||
+							isTrailingLineCR(line, j+1)
+						if !isOuterCloseDelim {
+							abortedNextLogfmtKeyQuote = true
+						}
+					}
+				}
+				break
 			}
 			if b == '\\' {
 				k := j
@@ -18259,20 +19264,65 @@ func scanHTTPAuthSchemePayloadEndWithMeta(line string, tokStart, firstTokEnd int
 					k++
 				}
 				bsCount := k - j
-				if bsCount%2 == 1 && k < len(line) && line[k] == '"' && (j == candStart || line[j-1] == '=') {
-					quoteBS = bsCount
-					j = k + 1
-					continue
+				if bsCount%2 == 1 && k < len(line) && line[k] == '"' {
+					if j == candStart {
+						quoteBS = bsCount
+						j = k + 1
+						continue
+					}
+					if j-1 > candStart && line[j-1] == '=' && line[j-2] != '=' {
+						if canOpenHTTPAuthParamQuote(schemeLow, line[candStart:j-1], sawAuthParam, afterComma, tokenCount) {
+							quoteBS = bsCount
+							j = k + 1
+							continue
+						}
+						if k+1 < len(line) {
+							nextB := line[k+1]
+							isOuterCloseDelim := nextB == ' ' || nextB == '\t' || nextB == ',' || nextB == ';' ||
+								nextB == '}' || nextB == ']' || nextB == ')' || nextB == ':' || nextB == '.' ||
+								nextB == '\\' || nextB == '"' || isTrailingLineCR(line, k+1)
+							if !isOuterCloseDelim {
+								abortedNextLogfmtKeyQuote = true
+							}
+						}
+					}
 				}
 				break
 			}
-			if b == '"' {
+			if b == ']' && j+1 < len(line) && line[j+1] == '=' {
+				abortedNextLogfmtKeyQuote = true
 				break
 			}
-			if b == ' ' || b == '\t' || b == ',' || isTrailingLineCR(line, j) {
+			if b == ' ' || b == '\t' || b == ',' || b == ')' || b == '}' || b == ']' || isTrailingLineCR(line, j) {
+				break
+			}
+			if b == ';' {
+				// Preserve interior semicolons inside unquoted k=v params (e.g. SignedHeaders=host;x-amz-date),
+				// while breaking after Base64 padding `=` or at trailing/non-param semicolons.
+				if (j > candStart && line[j-1] == '=') || !hasNonPaddingEqInCand(line[candStart:j]) {
+					break
+				}
+				if j+1 >= len(line) || line[j+1] == ' ' || line[j+1] == '\t' || line[j+1] == ',' ||
+					line[j+1] == '"' || line[j+1] == '\'' || line[j+1] == ')' || line[j+1] == '}' || line[j+1] == ']' ||
+					isTrailingLineCR(line, j+1) {
+					break
+				}
+			}
+			if (b == ':' || b == '.') && j > candStart && line[j-1] == '=' {
 				break
 			}
 			j++
+		}
+		if abortedNextLogfmtKeyQuote {
+			if afterComma && hasValidLogfmtKeyAfterComma(line, commaPos) {
+				return payloadEnd, commaPos + 1, true, sawAuthParam, tokenCount
+			}
+			break
+		}
+		if j > candStart && line[candStart] != '"' && line[candStart] != '\'' && line[candStart] != '\\' && !hasNonPaddingEqInCand(line[candStart:j]) {
+			for j > candStart && (line[j-1] == '.' || line[j-1] == ':' || line[j-1] == ';') {
+				j--
+			}
 		}
 		if j == candStart {
 			if afterComma {
@@ -18281,7 +19331,8 @@ func scanHTTPAuthSchemePayloadEndWithMeta(line string, tokStart, firstTokEnd int
 			break
 		}
 		cand := line[candStart:j]
-		if !looksLikeBase64AuthPayloadTokenForScheme(schemeLow, cand) {
+		followedByComma := j < len(line) && line[j] == ','
+		if !looksLikeBase64AuthPayloadTokenForContext(schemeLow, cand, sawAuthParam, afterComma, tokenCount, followedByComma) {
 			if afterComma && hasValidLogfmtKeyAfterComma(line, commaPos) {
 				return payloadEnd, commaPos + 1, true, sawAuthParam, tokenCount
 			}
@@ -18290,7 +19341,7 @@ func scanHTTPAuthSchemePayloadEndWithMeta(line string, tokStart, firstTokEnd int
 		candUnwrapped, _ := unwrapHTTPAuthQuoteToken(cand)
 		eq := strings.IndexByte(candUnwrapped, '=')
 		candIsParam := eq > 0 && eq+1 < len(candUnwrapped) && candUnwrapped[eq+1] != '=' &&
-			isHTTPAuthParamNameForScheme(schemeLow, strings.ToLower(candUnwrapped[:eq]))
+			isAcceptedHTTPAuthParamForContext(schemeLow, strings.ToLower(candUnwrapped[:eq]), sawAuthParam, afterComma, tokenCount, followedByComma)
 		if tokenCount > 0 && (!candIsParam || !sawAuthParam) {
 			if afterComma && hasValidLogfmtKeyAfterComma(line, commaPos) {
 				return payloadEnd, commaPos + 1, true, sawAuthParam, tokenCount
@@ -18392,6 +19443,133 @@ func looksLikeColonHTTPAuthSingleTokenPayload(line string, schemeEnd, vEnd int) 
 	return false
 }
 
+func scanDirectColonAuthHeaderTokenEnd(line string, valStart int) int {
+	if valStart >= len(line) || isTrailingLineCR(line, valStart) {
+		return valStart
+	}
+	if line[valStart] == '"' || line[valStart] == '\'' {
+		q := line[valStart]
+		j := valStart + 1
+		for j < len(line) && !isTrailingLineCR(line, j) {
+			if q == '"' && line[j] == '\\' && j+1 < len(line) {
+				j += 2
+				continue
+			}
+			if line[j] == q {
+				return j + 1
+			}
+			j++
+		}
+		return j
+	}
+	if line[valStart] == '\\' {
+		k := valStart
+		for k < len(line) && line[k] == '\\' {
+			k++
+		}
+		bsCount := k - valStart
+		if bsCount%2 == 1 && k < len(line) && line[k] == '"' {
+			j := k + 1
+			for j < len(line) && !isTrailingLineCR(line, j) {
+				if line[j] == '\\' {
+					m := j
+					for m < len(line) && line[m] == '\\' {
+						m++
+					}
+					if m < len(line) && line[m] == '"' {
+						if m-j == bsCount {
+							return m + 1
+						}
+						j = m + 1
+						continue
+					}
+					j = m
+					if j < len(line) {
+						j++
+					}
+					continue
+				}
+				if line[j] == '"' {
+					return j
+				}
+				j++
+			}
+			return j
+		}
+		return valStart
+	}
+	j := valStart
+	for j < len(line) {
+		b := line[j]
+		if b == ' ' || b == '\t' || b == ',' || b == '"' || b == '\'' || b == '\\' ||
+			b == ')' || b == '}' || b == ']' || b == ';' || isTrailingLineCR(line, j) {
+			break
+		}
+		j++
+	}
+	for j > valStart && (line[j-1] == '.' || line[j-1] == ':') {
+		j--
+	}
+	return j
+}
+
+func collectStandaloneDataURISpansInLine(line string, lineOffset int, enclosingMasks []diagSpan) []diagSpan {
+	if strings.IndexByte(line, ':') < 0 || (strings.IndexByte(line, 'd') < 0 && strings.IndexByte(line, 'D') < 0) {
+		return nil
+	}
+	var spans []diagSpan
+	for i := 0; i+5 < len(line); {
+		if (line[i] != 'd' && line[i] != 'D') ||
+			(line[i+1] != 'a' && line[i+1] != 'A') ||
+			(line[i+2] != 't' && line[i+2] != 'T') ||
+			(line[i+3] != 'a' && line[i+3] != 'A') ||
+			line[i+4] != ':' {
+			i++
+			continue
+		}
+		if i > 0 && isASCIIWordByte(line[i-1]) {
+			i++
+			continue
+		}
+		commaIdx, ok := scanDataURIHeaderComma(line, i)
+		if !ok {
+			i += 5
+			continue
+		}
+		if isPosCoveredBySortedMasks(lineOffset+i, enclosingMasks) {
+			i = commaIdx + 1
+			continue
+		}
+		j := commaIdx + 1
+		for j < len(line) {
+			b := line[j]
+			if b == ' ' || b == '\t' || b == '"' || b == '\'' || b == '\\' ||
+				b == ')' || b == '}' || b == ']' || b == ';' || b == '>' || isTrailingLineCR(line, j) {
+				break
+			}
+			if b == ',' && hasValidLogfmtKeyAfterComma(line, j) {
+				break
+			}
+			j++
+		}
+		if j > commaIdx+1 && line[j-1] == ',' {
+			j--
+		}
+		if j > commaIdx+1 {
+			spans = append(spans, diagSpan{
+				start: lineOffset + i,
+				end:   lineOffset + j,
+				kind:  diagSpanCred,
+				repl:  "[REDACTED]",
+			})
+			i = j
+			continue
+		}
+		i = commaIdx + 1
+	}
+	return spans
+}
+
 func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosingMasks []diagSpan) []diagSpan {
 	if strings.IndexByte(line, ':') < 0 {
 		return nil
@@ -18406,7 +19584,20 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 		colonIdx := pos + rel
 		pos = colonIdx + 1
 		var keyLen int
+		directToken := false
 		switch {
+		case hasSuffixEqualFoldASCII(line, colonIdx, "x-goog-iap-jwt-assertion"):
+			keyLen = len("x-goog-iap-jwt-assertion")
+			directToken = true
+		case hasSuffixEqualFoldASCII(line, colonIdx, "x_goog_iap_jwt_assertion"):
+			keyLen = len("x_goog_iap_jwt_assertion")
+			directToken = true
+		case hasSuffixEqualFoldASCII(line, colonIdx, "iap-jwt-assertion"):
+			keyLen = len("iap-jwt-assertion")
+			directToken = true
+		case hasSuffixEqualFoldASCII(line, colonIdx, "iap_jwt_assertion"):
+			keyLen = len("iap_jwt_assertion")
+			directToken = true
 		case hasSuffixEqualFoldASCII(line, colonIdx, "proxy-authorization"):
 			keyLen = len("proxy-authorization")
 		case hasSuffixEqualFoldASCII(line, colonIdx, "authorization"):
@@ -18425,6 +19616,31 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 		for schemeStart < len(line) && (line[schemeStart] == ' ' || line[schemeStart] == '\t') {
 			schemeStart++
 		}
+		if directToken {
+			if isPosCoveredBySortedMasks(lineOffset+schemeStart, enclosingMasks) {
+				continue
+			}
+			vEnd := scanDirectColonAuthHeaderTokenEnd(line, schemeStart)
+			if vEnd <= schemeStart {
+				continue
+			}
+			tok := line[schemeStart:vEnd]
+			inner, quoted := unwrapHTTPAuthQuoteToken(tok)
+			if !quoted && isSafeHTTPAuthSingleTokenProseWord(strings.ToLower(inner)) {
+				continue
+			}
+			if inner == "" {
+				continue
+			}
+			spans = append(spans, diagSpan{
+				start: lineOffset + schemeStart,
+				end:   lineOffset + vEnd,
+				kind:  diagSpanCred,
+				repl:  "[REDACTED]",
+			})
+			pos = max(pos, vEnd)
+			continue
+		}
 		schemeEnd := schemeStart
 		for schemeEnd < len(line) {
 			b := line[schemeEnd]
@@ -18437,7 +19653,11 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 			continue
 		}
 		scheme := line[schemeStart:schemeEnd]
-		if strings.EqualFold(scheme, "bearer") || !isHTTPAuthSchemeToken(scheme) {
+		if strings.EqualFold(scheme, "bearer") {
+			continue
+		}
+		isKnownScheme := isHTTPAuthSchemeToken(scheme)
+		if !isKnownScheme && (!looksLikeHTTPAuthSchemeWord(scheme) || isNonAuthSchemeProseWord(strings.ToLower(scheme))) {
 			continue
 		}
 		if isPosCoveredBySortedMasks(lineOffset+schemeStart, enclosingMasks) {
@@ -18451,8 +19671,16 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 		if vEnd <= schemeEnd {
 			continue
 		}
-		if !sawAuthParam && (tokenCount != 1 || !looksLikeColonHTTPAuthSingleTokenPayload(line, schemeEnd, vEnd)) {
-			continue
+		if !sawAuthParam {
+			if tokenCount != 1 || !looksLikeColonHTTPAuthSingleTokenPayload(line, schemeEnd, vEnd) {
+				continue
+			}
+			if !isKnownScheme {
+				tokOnly := strings.TrimSpace(line[schemeEnd:vEnd])
+				if len(tokOnly) == 3 && isAllASCIIDigits(tokOnly) {
+					continue
+				}
+			}
 		}
 		spans = append(spans, diagSpan{
 			start: lineOffset + schemeStart,
@@ -18493,7 +19721,7 @@ func scanLogfmtUnquotedFieldEnd(line, key string, valStart int, credContext bool
 	if j > valStart && lastComma == j-1 {
 		return j - 1, j, true
 	}
-	if lastComma < 0 && j > valStart && isHTTPAuthSchemeLogfmtKey(key, credContext) && isHTTPAuthSchemeToken(line[valStart:j]) {
+	if lastComma < 0 && j > valStart && isHTTPAuthSchemeLogfmtKey(key, credContext) && looksLikeHTTPAuthSchemeWord(line[valStart:j]) {
 		return scanHTTPAuthSchemePayloadEnd(line, valStart, j)
 	}
 	return j, j, false
@@ -18911,14 +20139,14 @@ func (s *logfmtCredEvalState) evalHardUnsafeSlice(key string, start, end int) {
 	}
 	safeCaller := strings.EqualFold(key, "caller") && isSafeLogfmtCallerSourceLocation(key, val)
 	unsafeCaller := strings.EqualFold(key, "caller") && !safeCaller
-	hasRawPathPrefix := hasExplicitLogfmtPathPrefixOrDrive(val) && !strings.HasPrefix(val, `\"`)
+	hasRawPathPrefix := hasAnchoredLogfmtPathPrefixOrDrive(val) && !strings.HasPrefix(val, `\"`)
 	if unsafeCaller || hasRawPathPrefix || isCredentialBearingLogfmtKey(key) {
 		s.appendHardUnsafe(start, end)
 		return
 	}
 	if opLoc := reDiagPathOpPrefix.FindStringIndex(val); opLoc != nil {
 		prefix := strings.ReplaceAll(val[:opLoc[0]], `\"`, "")
-		prefixUnsafe := strings.ContainsAny(prefix, `/\`) || hasDisallowedCredentialFileExt(strings.TrimRight(prefix, ": \t"))
+		prefixUnsafe := strings.ContainsAny(prefix, `/\`) || hasWindowsDrivePrefixAnywhere(prefix) || hasDisallowedCredentialFileExt(strings.TrimRight(prefix, ": \t"))
 		if !prefixUnsafe {
 			return
 		}
@@ -18939,7 +20167,7 @@ func (s *logfmtCredEvalState) evalQuotedField(key string, valStart, closeQ int) 
 	safeCaller := strings.EqualFold(key, "caller") && isSafeLogfmtCallerSourceLocation(key, val)
 	unsafeCaller := strings.EqualFold(key, "caller") && !safeCaller
 	failClosed := isFailClosedUnsafeLogfmtSibling(key, val) && !safeCaller
-	if unsafeCaller || hasExplicitLogfmtPathPrefixOrDrive(val) || isCredentialBearingLogfmtKey(key) {
+	if unsafeCaller || hasAnchoredLogfmtPathPrefixOrDrive(val) || isCredentialBearingLogfmtKey(key) {
 		s.appendHardUnsafe(valStart+1, closeQ)
 		return
 	}
@@ -18948,7 +20176,7 @@ func (s *logfmtCredEvalState) evalQuotedField(key string, valStart, closeQ int) 
 	switch {
 	case len(opLocs) > 0:
 		prefix := val[:opLocs[0][0]]
-		prefixUnsafe := strings.ContainsAny(prefix, `/\`) || hasDisallowedCredentialFileExt(strings.TrimRight(prefix, ": \t"))
+		prefixUnsafe := strings.ContainsAny(prefix, `/\`) || hasWindowsDrivePrefixAnywhere(prefix) || hasDisallowedCredentialFileExt(strings.TrimRight(prefix, ": \t"))
 		isTarget, safeCredProse := isRealLogfmtPathErrorTarget(key, val, opLocs)
 		switch {
 		case failClosed:
@@ -20230,20 +21458,67 @@ func isFreshOverlongDiagRecordPrefix(prefix string) bool {
 		hasZapLogLevelPrefix(trimmed)
 }
 
+func startsWithNormalizedJSONQuotedSecretPrefix(s string, escapedJSON bool) bool {
+	var keyStart int
+	if escapedJSON {
+		if len(s) < 6 || s[0] != '\\' || s[1] != '"' {
+			return false
+		}
+		keyStart = 2
+	} else {
+		if len(s) < 4 || s[0] != '"' {
+			return false
+		}
+		keyStart = 1
+	}
+	keyEnd := keyStart
+	for keyEnd < len(s) && isDiagJSONKeyScanByte(s[keyEnd]) {
+		keyEnd++
+	}
+	if keyEnd == keyStart {
+		return false
+	}
+	pos := keyEnd
+	if escapedJSON {
+		if pos+2 > len(s) || s[pos] != '\\' || s[pos+1] != '"' {
+			return false
+		}
+		pos += 2
+	} else {
+		if pos >= len(s) || s[pos] != '"' {
+			return false
+		}
+		pos++
+	}
+	if classifyDiagJSONKey(s[keyStart:keyEnd]) != overlongKeyMatchSecret {
+		return false
+	}
+	pos = skipDiagJSONPrefixWSForward(s, pos, escapedJSON, true)
+	if pos >= len(s) || s[pos] != ':' {
+		return false
+	}
+	pos = skipDiagJSONPrefixWSForward(s, pos+1, escapedJSON, true)
+	if escapedJSON {
+		return pos+2 <= len(s) && s[pos] == '\\' && s[pos+1] == '"'
+	}
+	return pos < len(s) && s[pos] == '"'
+}
+
 func startsWithQuotedDiagSecretPrefix(s string, escapedJSON bool) bool {
 	if s == "" {
 		return false
 	}
+	if startsWithNormalizedJSONQuotedSecretPrefix(s, escapedJSON) {
+		return true
+	}
 	var prefixes []*regexp.Regexp
 	if escapedJSON {
 		prefixes = []*regexp.Regexp{
-			reDiagJSONSecretEscapedPrefix,
 			reDiagUnsupportedTypeEscapedPrefix,
 			reDiagCredFileQuotedEscapedPrefix,
 		}
 	} else {
 		prefixes = []*regexp.Regexp{
-			reDiagJSONSecretPlainPrefix,
 			reDiagUnsupportedTypePlainPrefix,
 			reDiagCredFileQuotedPlainPrefix,
 		}
@@ -20281,24 +21556,27 @@ func isValidStructuredLogTimestampValue(val any) bool {
 	}
 }
 
-func hasStructuredLogJSONEnvelope(obj map[string]any) bool {
+func hasStructuredLogJSONEnvelopeRaw(obj map[string]json.RawMessage) bool {
 	if len(obj) == 0 {
 		return false
 	}
 	hasAnchor := false
 	envelopeCount := 0
-	for k, v := range obj {
+	for k, rawVal := range obj {
 		switch strings.ToLower(k) {
 		case "level", "severity":
-			if isValidStructuredLogLevelValue(v) {
+			var v any
+			if json.Unmarshal(rawVal, &v) == nil && isValidStructuredLogLevelValue(v) {
 				return true
 			}
 		case "ts", "timestamp", "time":
-			if isValidStructuredLogTimestampValue(v) {
+			var v any
+			if json.Unmarshal(rawVal, &v) == nil && isValidStructuredLogTimestampValue(v) {
 				return true
 			}
 		case "logger", "caller":
-			if s, ok := v.(string); ok && s != "" && !strings.ContainsAny(s, "\"\r\n") {
+			var s string
+			if json.Unmarshal(rawVal, &s) == nil && s != "" && !strings.ContainsAny(s, "\"\r\n") {
 				hasAnchor = true
 				envelopeCount++
 			}
@@ -20319,11 +21597,11 @@ func isFreshDiagStructuredRecordLine(line string) bool {
 		if len(trimmed) < 2 || trimmed[len(trimmed)-1] != '}' {
 			return false
 		}
-		var obj map[string]any
+		var obj map[string]json.RawMessage
 		if json.Unmarshal([]byte(trimmed), &obj) != nil {
 			return false
 		}
-		return hasStructuredLogJSONEnvelope(obj)
+		return hasStructuredLogJSONEnvelopeRaw(obj)
 	case '[':
 		return isValidBracketTimestampPrefix(trimmed)
 	}
@@ -20416,75 +21694,60 @@ func stripHTTPHeaderKeyPrefix(low string) (leaf string, ok bool) {
 
 func isHTTPHeaderCredentialLeaf(leaf string) bool {
 	leaf = stripHTTPHeaderLeafIndexSuffix(leaf)
-	switch leaf {
-	case "authorization", "proxy-authorization", "proxy_authorization",
-		"cookie", "cookie2", "set-cookie", "set_cookie", "set-cookie2", "set_cookie2",
-		"x-api-key", "x_api_key", "api-key", "api_key",
-		"x-goog-api-key", "x_goog_api_key",
-		"x-goog-iap-jwt-assertion", "x_goog_iap_jwt_assertion",
-		"iap-jwt-assertion", "iap_jwt_assertion", "jwt-assertion", "jwt_assertion",
-		"x-auth-token", "x_auth_token", "x-api-token", "x_api_token",
-		"x-csrf-token", "x_csrf_token", "x-xsrf-token", "x_xsrf_token",
-		"x-amz-security-token", "x_amz_security_token",
-		"secret", "client_secret", "client-secret",
-		"password", "passwd", "passphrase", "auth", "bearer", "jwt":
+	if leaf == "auth" {
+		return true
+	}
+	if classifyNormalizedDiagKeyLeaf(leaf, false) != overlongKeyMatchNone {
 		return true
 	}
 	return hasCredentialLeafSuffix(leaf)
 }
 
 func isExplicitStandaloneCredentialLeaf(leaf string) bool {
-	switch leaf {
-	case "password", "passwd", "passphrase", "secret", "secret_key", "secret-key", "client_secret", "client-secret",
-		"signing_secret", "hmac_secret", "webhook_secret", "jwt_secret",
-		"session_secret", "shared_secret", "api_secret",
-		"signing-secret", "hmac-secret", "webhook-secret", "jwt-secret",
-		"session-secret", "shared-secret", "api-secret",
-		"authorization", "proxy-authorization", "proxy_authorization",
-		"bearer", "jwt",
-		"x-goog-iap-jwt-assertion", "x_goog_iap_jwt_assertion",
-		"iap-jwt-assertion", "iap_jwt_assertion", "jwt-assertion", "jwt_assertion",
-		"x-api-key", "x_api_key", "api-key", "api_key",
-		"x-goog-api-key", "x_goog_api_key",
-		"x-auth-token", "x_auth_token", "x-api-token", "x_api_token",
-		"x-csrf-token", "x_csrf_token", "x-xsrf-token", "x_xsrf_token",
-		"x-amz-security-token", "x_amz_security_token",
-		"access_token", "access-token", "refresh_token", "refresh-token",
-		"id_token", "id-token", "subject_token", "subject-token",
-		"actor_token", "actor-token", "session_token", "session-token",
-		"auth_token", "auth-token", "bearer_token", "bearer-token",
-		"api_token", "api-token", "oauth_token", "oauth-token",
-		"token_json", "token-json",
-		"private_key", "private-key", "private_key_id", "private-key-id",
-		"credentials_json", "credentials-json", "credentials_file", "credentials-file", "credential_file", "credential-file",
-		"cookie", "cookie2", "set-cookie", "set_cookie", "set-cookie2", "set_cookie2",
-		"client_email", "client-email", "impersonate", "impersonate_service_account", "impersonate-service-account":
+	if classifyNormalizedDiagKeyLeaf(leaf, false) != overlongKeyMatchNone {
 		return true
 	}
 	return hasCredentialLeafSuffix(leaf)
 }
 
 func isExplicitStandaloneCredentialLogfmtKey(key string) bool {
+	if isSafeNonSecretTelemetryKey(key) {
+		return false
+	}
 	low := strings.ToLower(key)
-	if hdrLeaf, ok := stripHTTPHeaderKeyPrefix(low); ok && isHTTPHeaderCredentialLeaf(hdrLeaf) {
+	if hdrLeaf, ok := stripHTTPHeaderKeyPrefix(low); ok {
+		origLeaf := key[len(key)-len(hdrLeaf):]
+		if isHTTPHeaderCredentialLeaf(origLeaf) {
+			return true
+		}
+	}
+	baseOrig := stripHTTPHeaderLeafIndexSuffix(key)
+	if isExplicitStandaloneCredentialLeaf(baseOrig) {
 		return true
 	}
-	baseLow := stripHTTPHeaderLeafIndexSuffix(low)
-	if isExplicitStandaloneCredentialLeaf(baseLow) {
-		return true
-	}
-	if dot := strings.LastIndexByte(baseLow, '.'); dot >= 0 && dot+1 < len(baseLow) {
-		return isExplicitStandaloneCredentialLeaf(baseLow[dot+1:])
+	if dot := strings.LastIndexByte(baseOrig, '.'); dot >= 0 && dot+1 < len(baseOrig) {
+		return isExplicitStandaloneCredentialLeaf(baseOrig[dot+1:])
 	}
 	return false
 }
 
 func isCredentialBearingLogfmtKey(key string) bool {
+	if isSafeNonSecretTelemetryKey(key) {
+		return false
+	}
 	if !isSafeLogfmtKeyName(key) || isExplicitStandaloneCredentialLogfmtKey(key) {
 		return true
 	}
-	low := strings.ToLower(key)
-	baseLow := stripHTTPHeaderLeafIndexSuffix(low)
+	baseOrig := stripHTTPHeaderLeafIndexSuffix(key)
+	if classifyNormalizedDiagKeyLeaf(baseOrig, true) != overlongKeyMatchNone {
+		return true
+	}
+	if dot := strings.LastIndexByte(baseOrig, '.'); dot >= 0 && dot+1 < len(baseOrig) {
+		if classifyNormalizedDiagKeyLeaf(baseOrig[dot+1:], true) != overlongKeyMatchNone {
+			return true
+		}
+	}
+	baseLow := strings.ToLower(baseOrig)
 	switch baseLow {
 	case "auth", "client_id", "audience", "private":
 		return true
@@ -21092,6 +22355,136 @@ func collectQuotedDiagSpansWithEntryKnownStateWithCacheAndAuth(raw string, prefi
 	return spans, openStart
 }
 
+func skipDiagJSONPrefixWSForward(s string, pos int, escapedJSON, allowVerticalWS bool) int {
+	for pos < len(s) {
+		b := s[pos]
+		if b == ' ' || b == '\t' {
+			pos++
+			continue
+		}
+		if allowVerticalWS && (b == '\r' || b == '\n' || b == '\f') {
+			pos++
+			continue
+		}
+		if escapedJSON && b == '\\' && pos+1 < len(s) && (s[pos+1] == 'n' || s[pos+1] == 'r' || s[pos+1] == 't') {
+			pos += 2
+			continue
+		}
+		break
+	}
+	return pos
+}
+
+func skipDiagJSONPrefixWSBackward(s string, end, limit int, escapedJSON, allowVerticalWS bool) int {
+	pos := end
+	for pos > limit {
+		b := s[pos-1]
+		if b == ' ' || b == '\t' {
+			pos--
+			continue
+		}
+		if allowVerticalWS && (b == '\r' || b == '\n' || b == '\f') {
+			pos--
+			continue
+		}
+		if escapedJSON && pos-2 >= limit && s[pos-2] == '\\' && (b == 'n' || b == 'r' || b == 't') {
+			bs := 1
+			for pos-2-bs >= limit && s[pos-2-bs] == '\\' {
+				bs++
+			}
+			if bs%2 == 1 {
+				pos -= 2
+				continue
+			}
+		}
+		break
+	}
+	return pos
+}
+
+func matchJSONKeyBeforeColon(raw string, colonIdx, minStart int, escapedJSON, allowVerticalWS bool) overlongKeyMatchKind {
+	beforeColon := skipDiagJSONPrefixWSBackward(raw, colonIdx, minStart, escapedJSON, allowVerticalWS)
+	var keyEnd int
+	if escapedJSON {
+		if beforeColon-2 < minStart || raw[beforeColon-1] != '"' || raw[beforeColon-2] != '\\' {
+			return overlongKeyMatchNone
+		}
+		keyEnd = beforeColon - 2
+	} else {
+		if beforeColon-1 < minStart || raw[beforeColon-1] != '"' {
+			return overlongKeyMatchNone
+		}
+		keyEnd = beforeColon - 1
+	}
+	keyStart := keyEnd
+	for keyStart > minStart && isDiagJSONKeyScanByte(raw[keyStart-1]) {
+		keyStart--
+	}
+	if keyStart == keyEnd {
+		return overlongKeyMatchNone
+	}
+	if escapedJSON {
+		if keyStart-2 < minStart || raw[keyStart-1] != '"' || raw[keyStart-2] != '\\' {
+			return overlongKeyMatchNone
+		}
+	} else {
+		if keyStart-1 < minStart || raw[keyStart-1] != '"' {
+			return overlongKeyMatchNone
+		}
+	}
+	return classifyDiagJSONKey(raw[keyStart:keyEnd])
+}
+
+func findNextJSONQuotedKeyValStart(raw string, cursor int, escapedJSON bool, wantKind overlongKeyMatchKind) (int, bool) {
+	allowVerticalWS := wantKind == overlongKeyMatchSecret
+	for pos := cursor; pos < len(raw); {
+		rel := strings.IndexByte(raw[pos:], ':')
+		if rel < 0 {
+			return 0, false
+		}
+		colonIdx := pos + rel
+		pos = colonIdx + 1
+		afterColon := skipDiagJSONPrefixWSForward(raw, colonIdx+1, escapedJSON, allowVerticalWS)
+		if escapedJSON {
+			if afterColon+2 > len(raw) || raw[afterColon] != '\\' || raw[afterColon+1] != '"' {
+				continue
+			}
+		} else {
+			if afterColon >= len(raw) || raw[afterColon] != '"' {
+				continue
+			}
+		}
+		if matchJSONKeyBeforeColon(raw, colonIdx, cursor, escapedJSON, allowVerticalWS) != wantKind {
+			continue
+		}
+		if escapedJSON {
+			return afterColon + 2, true
+		}
+		return afterColon + 1, true
+	}
+	return 0, false
+}
+
+func findNextJSONContainerSecretPrefix(raw string, cursor int, escapedJSON bool) (prefixEnd int, openByte byte, ok bool) {
+	for pos := cursor; pos < len(raw); {
+		rel := strings.IndexByte(raw[pos:], ':')
+		if rel < 0 {
+			return 0, 0, false
+		}
+		colonIdx := pos + rel
+		pos = colonIdx + 1
+		afterColon := skipDiagJSONPrefixWSForward(raw, colonIdx+1, escapedJSON, true)
+		if afterColon >= len(raw) || (raw[afterColon] != '[' && raw[afterColon] != '{') {
+			continue
+		}
+		if matchJSONKeyBeforeColon(raw, colonIdx, cursor, escapedJSON, true) != overlongKeyMatchSecret {
+			continue
+		}
+		return afterColon + 1, raw[afterColon], true
+	}
+	return 0, 0, false
+}
+
 func collectQuotedDiagSpansWithEntryKnownStateWithCacheAuthAndEnvelopes(raw string, prefixRe *regexp.Regexp, escapedJSON, unclosedFallback, entryInLogfmtQuoted, entryInLogfmtKnown, atLineStart bool, tailCache *logfmtTailLineCache, authHeader bool) ([]diagSpan, int, []diagSpan) {
 	if atLineStart && nextLineStartsStructuredRecord(raw, 0) {
 		entryInLogfmtQuoted = false
@@ -21163,12 +22556,29 @@ func collectQuotedDiagSpansWithEntryKnownStateWithCacheAuthAndEnvelopes(raw stri
 		}
 		return logfmtSc.advanceTo(raw, valStart)
 	}
+	useFastKeyScanner := prefixRe == reDiagJSONSecretPlainPrefix ||
+		prefixRe == reDiagJSONSecretEscapedPrefix ||
+		prefixRe == reDiagJSONAuthPlainPrefix ||
+		prefixRe == reDiagJSONAuthEscapedPrefix
+	wantKeyKind := overlongKeyMatchSecret
+	if authHeader {
+		wantKeyKind = overlongKeyMatchAuth
+	}
 	for cursor := 0; cursor < len(raw); {
-		m := prefixRe.FindStringSubmatchIndex(raw[cursor:])
-		if m == nil {
-			break
+		var valStart int
+		if useFastKeyScanner {
+			var ok bool
+			valStart, ok = findNextJSONQuotedKeyValStart(raw, cursor, escapedJSON, wantKeyKind)
+			if !ok {
+				break
+			}
+		} else {
+			m := prefixRe.FindStringSubmatchIndex(raw[cursor:])
+			if m == nil {
+				break
+			}
+			valStart = cursor + m[1]
 		}
-		valStart := cursor + m[1]
 		if cachedNL == -2 {
 			if nl := strings.LastIndexByte(raw[:valStart], '\n'); nl >= 0 {
 				lineStart = nl + 1
@@ -21279,7 +22689,7 @@ func collectQuotedDiagSpansWithEntryKnownStateWithCacheAuthAndEnvelopes(raw stri
 			continue
 		}
 		if authIsBearer && !hasTokBeforeNL {
-			nextCursorDefault := max(cursor+m[1]+1, valStart+len("bearer"))
+			nextCursorDefault := max(valStart+1, valStart+len("bearer"))
 			if line1NL < 0 {
 				cursor = nextCursorDefault
 				continue
@@ -21625,6 +23035,7 @@ func appendNonQuotedStructuralSpansCore(
 	}
 	if includeBearer {
 		spans = append(spans, collectBearerTokenSpans(raw)...)
+		spans = append(spans, collectDirectAuthArrayNonBearerSpans(raw)...)
 	}
 	hasNonCredPotential := trackNonCredState && (entryNonCredJSON.active || strings.IndexByte(raw, '{') >= 0 || strings.IndexByte(raw, '[') >= 0)
 	if !entryContainer.active && !hasNonCredPotential &&
@@ -21681,6 +23092,9 @@ func appendNonQuotedStructuralSpansCore(
 			allowFreshHere = false
 		}
 		colonSpans := collectColonHTTPAuthSchemeSpansInLine(line, offset, enclosingMasks)
+		if dataURISpans := collectStandaloneDataURISpansInLine(line, offset, enclosingMasks); len(dataURISpans) > 0 {
+			colonSpans = append(colonSpans, dataURISpans...)
+		}
 		spans = append(spans, colonSpans...)
 		lineBaseLogfmtMasks := enclosingMasks
 		if len(extraNonCredBlocked) > 0 {
@@ -21874,7 +23288,7 @@ func isJSONSecretArrayKeyRange(raw string, start, end int, escapedJSON bool) boo
 	if start < 0 || end-start <= 2*qLen || end > len(raw) {
 		return false
 	}
-	return reDiagJSONSecretKeyExact.MatchString(raw[start+qLen : end-qLen])
+	return classifyDiagJSONKey(raw[start+qLen:end-qLen]) == overlongKeyMatchSecret
 }
 
 func stepJSONSecretArrayNonElem(
@@ -21919,9 +23333,13 @@ func stepJSONSecretArrayNonElem(
 					plainEsc = true
 				case b == '"':
 					inStr = false
-					if state.topFrame() == diagJSONFrameObj && lastStrStart >= 0 && isJSONSecretArrayKeyRange(raw, lastStrStart, j+1, false) {
+					top := state.topFrame()
+					switch {
+					case top == diagJSONFrameSecretObj:
 						state.pendingKeyState = diagSecretArrPendingKey
-					} else {
+					case top == diagJSONFrameObj && lastStrStart >= 0 && isJSONSecretArrayKeyRange(raw, lastStrStart, j+1, false):
+						state.pendingKeyState = diagSecretArrPendingKey
+					default:
 						state.pendingKeyState = diagSecretArrPendingNone
 					}
 					lastStrStart = -1
@@ -21939,9 +23357,13 @@ func stepJSONSecretArrayNonElem(
 				escBS = 0
 				if bs == 1 {
 					inStr = false
-					if state.topFrame() == diagJSONFrameObj && lastStrStart >= 0 && isJSONSecretArrayKeyRange(raw, lastStrStart, j+1, true) {
+					top := state.topFrame()
+					switch {
+					case top == diagJSONFrameSecretObj:
 						state.pendingKeyState = diagSecretArrPendingKey
-					} else {
+					case top == diagJSONFrameObj && lastStrStart >= 0 && isJSONSecretArrayKeyRange(raw, lastStrStart, j+1, true):
+						state.pendingKeyState = diagSecretArrPendingKey
+					default:
 						state.pendingKeyState = diagSecretArrPendingNone
 					}
 					lastStrStart = -1
@@ -21970,15 +23392,17 @@ func stepJSONSecretArrayNonElem(
 		switch b {
 		case ' ', '\t', '\r':
 		case ':':
-			if state.topFrame() == diagJSONFrameObj && state.pendingKeyState == diagSecretArrPendingKey {
+			top := state.topFrame()
+			if (top == diagJSONFrameObj || top == diagJSONFrameSecretObj) && state.pendingKeyState == diagSecretArrPendingKey {
 				state.pendingKeyState = diagSecretArrPendingColon
 			} else {
 				state.pendingKeyState = diagSecretArrPendingNone
 			}
 		case '"':
+			top := state.topFrame()
 			switch {
 			case !escapedJSON:
-				if state.topFrame() == diagJSONFrameObj && state.pendingKeyState == diagSecretArrPendingColon {
+				if (top == diagJSONFrameObj || top == diagJSONFrameSecretObj) && state.pendingKeyState == diagSecretArrPendingColon {
 					state.pendingKeyState = diagSecretArrPendingNone
 					return state, j, false, false, false
 				}
@@ -21987,7 +23411,7 @@ func stepJSONSecretArrayNonElem(
 				lastStrStart = j
 				state.pendingKeyState = diagSecretArrPendingNone
 			case bs == 1:
-				if state.topFrame() == diagJSONFrameObj && state.pendingKeyState == diagSecretArrPendingColon {
+				if (top == diagJSONFrameObj || top == diagJSONFrameSecretObj) && state.pendingKeyState == diagSecretArrPendingColon {
 					state.pendingKeyState = diagSecretArrPendingNone
 					return state, j - 1, false, false, false
 				}
@@ -21998,20 +23422,31 @@ func stepJSONSecretArrayNonElem(
 				return state, j, false, true, false
 			}
 		case '{':
-			state.pushFrame(diagJSONFrameObj)
+			top := state.topFrame()
+			isSecretObj := top == diagJSONFrameSecretObj || (top == diagJSONFrameObj && state.pendingKeyState == diagSecretArrPendingColon)
+			if isSecretObj {
+				state.pushFrame(diagJSONFrameSecretObj)
+			} else {
+				state.pushFrame(diagJSONFrameObj)
+			}
 			lastStrStart = -1
 			state.pendingKeyState = diagSecretArrPendingNone
+			if state.topFrame() == diagJSONFrameSecretArr {
+				return state, j + 1, false, false, false
+			}
 		case '}':
 			lastStrStart = -1
 			state.pendingKeyState = diagSecretArrPendingNone
-			if state.topFrame() == diagJSONFrameObj {
+			top := state.topFrame()
+			if top == diagJSONFrameObj || top == diagJSONFrameSecretObj {
 				state.popFrame()
 			}
 			if !state.active() || state.topFrame() == diagJSONFrameSecretArr {
 				return state, j + 1, false, false, false
 			}
 		case '[':
-			isSecretArr := state.topFrame() == diagJSONFrameObj && state.pendingKeyState == diagSecretArrPendingColon
+			top := state.topFrame()
+			isSecretArr := (top == diagJSONFrameObj || top == diagJSONFrameSecretObj) && state.pendingKeyState == diagSecretArrPendingColon
 			lastStrStart = -1
 			state.pendingKeyState = diagSecretArrPendingNone
 			if isSecretArr {
@@ -22019,6 +23454,9 @@ func stepJSONSecretArrayNonElem(
 				return state, j + 1, false, false, false
 			}
 			state.pushFrame(diagJSONFrameBenignArr)
+			if state.topFrame() == diagJSONFrameSecretArr {
+				return state, j + 1, false, false, false
+			}
 		case ']':
 			lastStrStart = -1
 			state.pendingKeyState = diagSecretArrPendingNone
@@ -22197,6 +23635,12 @@ elemLoop:
 			state.pendingKeyState = diagSecretArrPendingNone
 			j++
 			continue
+		case '}', ':':
+			if state.depthPinned {
+				j++
+				continue
+			}
+			break elemLoop
 		case 'n', 't', 'f', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
 			if end, ok := scanJSONArrayNonStringScalarEnd(raw, j, escapedJSON); ok {
 				j = end
@@ -22275,7 +23719,11 @@ elemLoop:
 					}
 					return spans, max(valStart+1, pos), diagSecretArrayState{}, -1, diagOpenQuoteNone, false
 				}
-				if nextEndRel := findClosingJSONEscapedQuote(nextLine); nextEndRel >= 0 {
+				nextEndRel := findClosingJSONEscapedQuote(nextLine)
+				if nextEndRel >= 0 && state.topFrame() == diagJSONFrameSecretObj {
+					nextEndRel = findClosingJSONEscapedQuoteForSecretObjContinuation(nextLine)
+				}
+				if nextEndRel >= 0 {
 					if pos+nextEndRel > valStart {
 						spans = append(spans, diagSpan{start: valStart, end: pos + nextEndRel, kind: diagSpanCred, repl: "[REDACTED]"})
 					}
@@ -22340,7 +23788,11 @@ elemLoop:
 				}
 				return spans, max(valStart+1, pos), diagSecretArrayState{}, -1, diagOpenQuoteNone, false
 			}
-			if nextEndRel := findClosingDoubleQuoteOnLine(nextLine); nextEndRel >= 0 {
+			nextEndRel := findClosingDoubleQuoteOnLine(nextLine)
+			if nextEndRel >= 0 && state.topFrame() == diagJSONFrameSecretObj {
+				nextEndRel = findClosingDoubleQuoteForSecretObjContinuation(nextLine)
+			}
+			if nextEndRel >= 0 {
 				if pos+nextEndRel > valStart {
 					spans = append(spans, diagSpan{start: valStart, end: pos + nextEndRel, kind: diagSpanCred, repl: "[REDACTED]"})
 				}
@@ -22366,16 +23818,54 @@ elemLoop:
 	return spans, max(startPos, j), diagSecretArrayState{}, -1, diagOpenQuoteNone, false
 }
 
+func findClosingDoubleQuoteForSecretObjContinuation(line string) int {
+	for i := 0; i < len(line); {
+		rel := findClosingDoubleQuoteOnLine(line[i:])
+		if rel < 0 {
+			return -1
+		}
+		q := i + rel
+		next := q + 1
+		for next < len(line) && (line[next] == ' ' || line[next] == '\t') {
+			next++
+		}
+		if next >= len(line) || line[next] == ',' || line[next] == '}' {
+			return q
+		}
+		i = q + 1
+	}
+	return -1
+}
+
+func findClosingJSONEscapedQuoteForSecretObjContinuation(line string) int {
+	for i := 0; i < len(line); {
+		rel := findClosingJSONEscapedQuote(line[i:])
+		if rel < 0 {
+			return -1
+		}
+		q := i + rel
+		next := q + 2
+		for next < len(line) && (line[next] == ' ' || line[next] == '\t') {
+			next++
+		}
+		if next >= len(line) || line[next] == ',' || line[next] == '}' || line[next] == '"' {
+			return q
+		}
+		i = q + 2
+	}
+	return -1
+}
+
 func collectJSONSecretArraySpansWithStateAndEnvelopes(
 	raw string,
-	arrayPrefixRe *regexp.Regexp,
+	_ *regexp.Regexp,
 	escapedJSON bool,
 	entryInLogfmtQuoted bool,
 	entryInLogfmtKnown bool,
 	atLineStart bool,
 	tailCache *logfmtTailLineCache,
 ) (spans []diagSpan, trailingPrefixEnd int, exitState diagSecretArrayState, trailingOpenStart int, trailingOpenQuote diagOpenQuoteKind, envelopes []diagSpan) {
-	if strings.IndexByte(raw, '[') < 0 || strings.IndexByte(raw, ':') < 0 {
+	if (strings.IndexByte(raw, '[') < 0 && strings.IndexByte(raw, '{') < 0) || strings.IndexByte(raw, ':') < 0 {
 		return nil, -1, diagSecretArrayState{}, -1, diagOpenQuoteNone, nil
 	}
 	trailingPrefixEnd = -1
@@ -22389,17 +23879,33 @@ func collectJSONSecretArraySpansWithStateAndEnvelopes(
 		}
 	}
 	for cursor := 0; cursor < len(raw); {
-		m := arrayPrefixRe.FindStringSubmatchIndex(raw[cursor:])
-		if m == nil {
+		prefixEnd, openByte, ok := findNextJSONContainerSecretPrefix(raw, cursor, escapedJSON)
+		if !ok {
 			break
 		}
-		prefixEnd := cursor + m[1]
+		initSt := diagSecretArrayState{kind: initKind}
+		if openByte == '{' {
+			initSt.pushFrame(diagJSONFrameSecretObj)
+		} else {
+			initSt.pushFrame(diagJSONFrameSecretArr)
+		}
 		subSpans, nextPos, st, openStart, openQuote, _ := scanJSONSecretArrayFrom(
-			raw, prefixEnd, diagSecretArrayState{kind: initKind, depth: 1},
+			raw, prefixEnd, initSt,
 			tailCache, entryInLogfmtQuoted, entryInLogfmtKnown, atLineStart,
 		)
 		spans = append(spans, subSpans...)
-		envelopes = append(envelopes, subSpans...)
+		if openByte == '{' {
+			// Omit malformed crossed-newline secret-object value spans from enclosing masks
+			// so embedded unclosed logfmt containers (e.g. token_json={) still arm continuation masking.
+			for _, sp := range subSpans {
+				if sp.start >= 0 && sp.end <= len(raw) && strings.IndexByte(raw[sp.start:sp.end], '\n') >= 0 {
+					continue
+				}
+				envelopes = append(envelopes, sp)
+			}
+		} else {
+			envelopes = append(envelopes, subSpans...)
+		}
 		if st.active() {
 			trailingPrefixEnd = prefixEnd
 			exitState = st
@@ -22508,7 +24014,7 @@ func scanQuotedAndArrayWithEnvelopes(
 	hasEscaped := strings.Contains(raw, `\"`)
 	tailCache := logfmtTailLineCache{lineStart: -1, invalidAtAbs: -1}
 	var allEnvelopes []diagSpan
-	if hasColon && strings.IndexByte(raw, '[') >= 0 {
+	if hasColon && (strings.IndexByte(raw, '[') >= 0 || strings.IndexByte(raw, '{') >= 0) {
 		runArr := func(arrayPrefixRe *regexp.Regexp, escapedJSON bool) {
 			arrSpans, prefEnd, st, arrOpenStart, arrOpenQuote, arrEnvs := collectJSONSecretArraySpansWithStateAndEnvelopes(
 				raw, arrayPrefixRe, escapedJSON, entryInLogfmtQuoted, entryInLogfmtKnown, atLineStart, &tailCache,
@@ -22797,6 +24303,10 @@ func collectStructuralCredentialSpansCoreWithCarry(
 		case raw[j] == '[':
 			entrySecretArray = diagSecretArrayState{kind: pendKind}
 			entrySecretArray.pushFrame(diagJSONFrameSecretArr)
+			arrStartPos = j + 1
+		case raw[j] == '{':
+			entrySecretArray = diagSecretArrayState{kind: pendKind}
+			entrySecretArray.pushFrame(diagJSONFrameSecretObj)
 			arrStartPos = j + 1
 		case !pendKind.isEscaped() && raw[j] == '"':
 			valStart := j + 1
@@ -23222,7 +24732,7 @@ func detectTrailingJSONSecretPendingColon(
 				break
 			}
 		}
-		if openQ < lineStart || !reDiagJSONSecretKeyExact.MatchString(raw[openQ+1:qEnd-1]) {
+		if openQ < lineStart || classifyDiagJSONKey(raw[openQ+1:qEnd-1]) != overlongKeyMatchSecret {
 			return diagSecretArrayState{}
 		}
 		if hasBlockedOverlap(openQ, colonPos+1) {
@@ -23248,7 +24758,7 @@ func detectTrailingJSONSecretPendingColon(
 				break
 			}
 		}
-		if openQ < lineStart || !reDiagJSONSecretKeyExact.MatchString(raw[openQ+2:qEnd-2]) {
+		if openQ < lineStart || classifyDiagJSONKey(raw[openQ+2:qEnd-2]) != overlongKeyMatchSecret {
 			return diagSecretArrayState{}
 		}
 		if hasBlockedOverlap(openQ, colonPos+1) {
