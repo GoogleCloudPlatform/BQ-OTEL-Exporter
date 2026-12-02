@@ -31089,10 +31089,10 @@ service:
 					medLarge := sLarge[len(sLarge)/2]
 					cpuRatio := minLarge / max(1.0, minSmall)
 					allocRatio := bLarge / max(1.0, bSmall)
-					t.Logf("%s scaling (1k -> 8k): B/op=(%.0f -> %.0f, %.2fx), allocs/op=(%.1f -> %.1f), min ns/op=(%.0f -> %.0f, ratio=%.2fx), med ns/op=(%.0f -> %.0f), rounds=%.2f",
-						probe.name, bSmall, bLarge, allocRatio, allocsSmall, allocsLarge, minSmall, minLarge, cpuRatio, medSmall, medLarge, ratios)
+					t.Logf("%s scaling (1k -> 8k, best-of-%d min samples): B/op=(%.0f -> %.0f, %.2fx), allocs/op=(%.1f -> %.1f), min ns/op=(%.0f -> %.0f, ratio=%.2fx), med ns/op=(%.0f -> %.0f), ratios=%.2f",
+						probe.name, rounds, bSmall, bLarge, allocRatio, allocsSmall, allocsLarge, minSmall, minLarge, cpuRatio, medSmall, medLarge, ratios)
 					// 8x larger input scales ~8x for O(N) vs ~64x for O(N^2); 32x over
-					// best-of-4 min samples tolerates shared-CI cache-cliff jitter while catching O(N^2),
+					// best-of-N min samples tolerates shared-CI cache-cliff jitter while catching O(N^2),
 					// and deterministic byte/alloc ratios catch quadratic growth at 16x.
 					if cpuRatio > 32.0 {
 						t.Fatalf("non-linear CPU scaling in %s: min_ratio=%.2fx > 32.0x (minSmall=%.0f, minLarge=%.0f, medSmall=%.0f, medLarge=%.0f, rounds=%.2f)",
@@ -71528,6 +71528,99 @@ func TestCollectorIssue204FollowUps(t *testing.T) {
 			} {
 				assertParity(t, tc.name, tc.input, tc.forbidden, tc.required)
 			}
+		})
+
+		t.Run("final_review_followups", func(t *testing.T) {
+			t.Run("p1_1_standalone_client_id_preserved_and_prefixed_json_redacted", func(t *testing.T) {
+				assertParity(
+					t,
+					"standalone_client_id_variants_preserved",
+					"level=info client_id=otel-collector-01 clientId=otel-collector-02 client-id=otel-collector-03 component=bq\n",
+					nil,
+					[]string{"client_id=otel-collector-01", "clientId=otel-collector-02", "client-id=otel-collector-03", "component=bq"},
+				)
+				assertParity(
+					t,
+					"prefixed_and_json_client_id_still_redacted",
+					"level=info oauth_client_id=SECRET_CID_1 oauthClientId=SECRET_CID_2 component=bq\n"+`{"client_id":"SECRET_JSON_CID","clientId":"SECRET_JSON_CAMEL_CID","component":"bq"}`+"\n",
+					[]string{"SECRET_CID_1", "SECRET_CID_2", "SECRET_JSON_CID", "SECRET_JSON_CAMEL_CID"},
+					[]string{"oauth_client_id=[REDACTED]", "oauthClientId=[REDACTED]", `"client_id":"[REDACTED]"`, `"clientId":"[REDACTED]"`, "component=bq", `"component":"bq"`},
+				)
+			})
+
+			t.Run("p1_2_iap_redacted_prefix_spoof_and_idempotency", func(t *testing.T) {
+				for _, tc := range []struct {
+					name string
+					in   string
+					want string
+				}{
+					{
+						name: "spoof_dot_suffix",
+						in:   "X-Goog-Iap-Jwt-Assertion: [REDACTED].MY_REAL_IAP_TOKEN_999\n",
+						want: "X-Goog-Iap-Jwt-Assertion: [REDACTED]",
+					},
+					{
+						name: "spoof_backslash_suffix",
+						in:   `X-Goog-Iap-Jwt-Assertion: [REDACTED]\MY_REAL_IAP_TOKEN_999` + "\n",
+						want: "X-Goog-Iap-Jwt-Assertion: [REDACTED]",
+					},
+					{
+						name: "spoof_underscore_suffix",
+						in:   "X-Goog-Iap-Jwt-Assertion: [REDACTED]_MY_REAL_IAP_TOKEN_999\n",
+						want: "X-Goog-Iap-Jwt-Assertion: [REDACTED]",
+					},
+					{
+						name: "spoof_escaped_json_dot_suffix",
+						in:   `level=info msg="{\"hdr\":\"X-Goog-Iap-Jwt-Assertion: [REDACTED].MY_REAL_IAP_TOKEN_999\"}" component=bq` + "\n",
+						want: `level=info msg="{\"hdr\":\"X-Goog-Iap-Jwt-Assertion: [REDACTED]\"}" component=bq`,
+					},
+					{
+						name: "idemp_plain",
+						in:   "X-Goog-Iap-Jwt-Assertion: [REDACTED]\n",
+						want: "X-Goog-Iap-Jwt-Assertion: [REDACTED]",
+					},
+					{
+						name: "idemp_comma_tail",
+						in:   "X-Goog-Iap-Jwt-Assertion: [REDACTED], ok\n",
+						want: "X-Goog-Iap-Jwt-Assertion: [REDACTED], ok",
+					},
+					{
+						name: "idemp_trailing_period",
+						in:   "X-Goog-Iap-Jwt-Assertion: [REDACTED].\n",
+						want: "X-Goog-Iap-Jwt-Assertion: [REDACTED].",
+					},
+					{
+						name: "idemp_escaped_json",
+						in:   `level=info msg="{\"hdr\":\"X-Goog-Iap-Jwt-Assertion: [REDACTED]\"}" component=bq` + "\n",
+						want: `level=info msg="{\"hdr\":\"X-Goog-Iap-Jwt-Assertion: [REDACTED]\"}" component=bq`,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						direct := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(tc.in, nil, nil))
+						if direct != tc.want {
+							t.Fatalf("direct = %q, want %q", direct, tc.want)
+						}
+						for _, step := range []int{0, 1, 7, 64, 4096} {
+							var buf boundedDiagBuffer
+							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+							writeDiagBoundaryChunks(t, &buf, tc.in, step)
+							if got := buf.String(); got != tc.want {
+								t.Fatalf("stream(step=%d) = %q, want %q", step, got, tc.want)
+							}
+						}
+					})
+				}
+			})
+
+			t.Run("p2_1_hawk_trailing_space_logfmt_ts_preserved", func(t *testing.T) {
+				assertParity(
+					t,
+					"hawk_comma_ts_redacted_and_space_logfmt_ts_preserved",
+					`level=info authorization=Hawk id="dh37fgj492je", nonce="j4h3g2", mac="aB3dE5fG7h==" ts=2026-12-02T00:00:00Z component=bq`+"\n"+`level=info authorization=Hawk id="dh37fgj492je", ts="1353832234", nonce="j4h3g2", mac="aB3dE5fG7h==" ts=2026-12-02T00:00:01Z component=bq`+"\n",
+					[]string{"dh37fgj492je", "j4h3g2", "aB3dE5fG7h==", "1353832234"},
+					[]string{"authorization=[REDACTED] ts=2026-12-02T00:00:00Z component=bq", "authorization=[REDACTED] ts=2026-12-02T00:00:01Z component=bq"},
+				)
+			})
 		})
 	})
 }

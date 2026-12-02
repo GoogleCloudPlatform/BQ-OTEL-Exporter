@@ -1360,7 +1360,7 @@ func classifyNormalizedDiagKeyLeaf(leaf string, allowJSONOnly bool) overlongKeyM
 			n := copy(joinBuf[:], prev)
 			n += copy(joinBuf[n:], last)
 			joined := singularizeDiagKeyToken(string(joinBuf[:n]))
-			if kind := classifySingleSecretToken(joined, allowJSONOnly, tCamel.totalToks); kind != overlongKeyMatchNone {
+			if kind := classifySingleSecretToken(joined, allowJSONOnly, tCamel.totalToks-1); kind != overlongKeyMatchNone {
 				return kind
 			}
 		}
@@ -19201,6 +19201,9 @@ func isValidOffListHTTPAuthParamKey(schemeLow, paramLow string) bool {
 }
 
 func isAcceptedHTTPAuthParamForContext(schemeLow, paramLow string, sawAuthParam, afterComma bool, tokenCount int, followedByComma bool) bool {
+	if paramLow == "ts" && (schemeLow == "hawk" || schemeLow == "mac") && (afterComma || tokenCount == 0) {
+		return true
+	}
 	if isHTTPAuthParamNameForScheme(schemeLow, paramLow) {
 		return true
 	}
@@ -19224,6 +19227,9 @@ func canOpenHTTPAuthParamQuote(schemeLow, paramRaw string, sawAuthParam, afterCo
 		return false
 	}
 	paramLow := strings.ToLower(paramRaw)
+	if paramLow == "ts" && (schemeLow == "hawk" || schemeLow == "mac") && (afterComma || tokenCount == 0) {
+		return true
+	}
 	if isHTTPAuthParamNameForScheme(schemeLow, paramLow) {
 		return true
 	}
@@ -19257,7 +19263,7 @@ func isHTTPAuthParamNameForScheme(schemeLow, paramLow string) bool {
 			schemeLow == "scram-sha-256" || schemeLow == "scram-sha-256-plus"
 	case "result":
 		return schemeLow == "hoba"
-	case "id", "ts", "mac", "ext", "hash", "dlg", "app", "alg", "bodyhash":
+	case "id", "mac", "ext", "hash", "dlg", "app", "alg", "bodyhash":
 		return schemeLow == "hawk" || schemeLow == "mac"
 	case "auth":
 		return schemeLow == "googlelogin"
@@ -19809,6 +19815,15 @@ func collectStandaloneDataURISpansInLine(line string, lineOffset int, enclosingM
 	return spans
 }
 
+func isHardIAPTokenDelim(b byte) bool {
+	return b == ' ' || b == '\t' || b == ',' || b == ';' || b == ')' || b == '}' || b == ']' || b == '"' || b == '\''
+}
+
+func isEscapedJSONIAPDelim(line string, idx int) bool {
+	return idx+1 < len(line) && line[idx] == '\\' &&
+		(line[idx+1] == '"' || line[idx+1] == 'n' || line[idx+1] == 'r' || line[idx+1] == 't')
+}
+
 func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosingMasks []diagSpan) []diagSpan {
 	if strings.IndexByte(line, ':') < 0 {
 		return nil
@@ -19860,20 +19875,45 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 				continue
 			}
 			alreadyRedacted := false
+			spoofMarkerEnd := -1
 			for _, marker := range []string{"[REDACTED_PRIVATE_KEY]", "[REDACTED]"} {
 				if strings.HasPrefix(line[schemeStart:], marker) {
 					end := schemeStart + len(marker)
-					if end >= len(line) || line[end] == '\\' || isLogfmtContainerTrailingDelim(line[end]) {
+					isValidEnd := end >= len(line) ||
+						isTrailingLineCR(line, end) ||
+						isHardIAPTokenDelim(line[end]) ||
+						isEscapedJSONIAPDelim(line, end) ||
+						((line[end] == '.' || line[end] == ':') &&
+							(end+1 >= len(line) || isTrailingLineCR(line, end+1) || isHardIAPTokenDelim(line[end+1]) || isEscapedJSONIAPDelim(line, end+1)))
+					if isValidEnd {
 						pos = max(pos, end)
 						alreadyRedacted = true
-						break
+					} else {
+						spoofMarkerEnd = end
 					}
+					break
 				}
 			}
 			if alreadyRedacted {
 				continue
 			}
-			vEnd := scanDirectColonAuthHeaderTokenEnd(line, schemeStart)
+			var vEnd int
+			if spoofMarkerEnd > schemeStart {
+				j := spoofMarkerEnd
+				for j < len(line) {
+					b := line[j]
+					if isHardIAPTokenDelim(b) || isTrailingLineCR(line, j) || isEscapedJSONIAPDelim(line, j) {
+						break
+					}
+					j++
+				}
+				for j > spoofMarkerEnd && (line[j-1] == '.' || line[j-1] == ':') {
+					j--
+				}
+				vEnd = j
+			} else {
+				vEnd = scanDirectColonAuthHeaderTokenEnd(line, schemeStart)
+			}
 			if vEnd <= schemeStart {
 				continue
 			}
