@@ -20,8 +20,10 @@ jobs:
     # Runs two sequential `go test -race ... -timeout=25m ./...` passes (plain
     # with -cover, then with a client certificate advertised) plus setup,
     # mdatagen, build, vet, and Helm validation. Large contract packages exceed
-    # Go's default 10m per-package limit under -race, so allow 65 minutes
-    # overall (both 25m per-package allowances plus setup and Helm headroom).
+    # Go's default 10m per-package limit under -race (on a v0.2.0-era Linux
+    # runner, internal/cli/testbench took ~964s and ~545s across the two passes
+    # and the full job took ~29m), so allow 65 minutes overall (both 25m
+    # per-package caps plus setup and Helm headroom).
     timeout-minutes: 65
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
