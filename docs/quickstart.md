@@ -3,7 +3,7 @@
 Exports OTLP **traces, logs, and metrics** directly to BigQuery over the **Storage Write API default stream** using the frozen **`v1.0.0` table contract** (`otel_spans`, `otel_logs`, `otel_metrics`, optional `otel_quarantine`).
 
 > [!NOTE]
-> Stock `otelcol-contrib` does **not** include this exporter yet. Run the custom image `ghcr.io/googlecloudplatform/bq-otel-collector:0.2.0` or build `otelcol-bq` from source via [`example/otelcol-builder.yaml`](../example/otelcol-builder.yaml) (`make collector-check`). This is an open-source project (`github.com/GoogleCloudPlatform/BQ-OTEL-Exporter`), not an officially supported Google Cloud product.
+> Stock `otelcol-contrib` does **not** include this exporter yet. Run the published `v0.2.0` release image `ghcr.io/googlecloudplatform/bq-otel-collector:0.2.0` or build `otelcol-bq` from source via [`example/otelcol-builder.yaml`](../example/otelcol-builder.yaml) (`make collector-check`). This is an open-source project (`github.com/GoogleCloudPlatform/BQ-OTEL-Exporter`), not an officially supported Google Cloud product.
 
 ---
 
@@ -16,17 +16,16 @@ export BQ_PROJECT="my-project"
 export BQ_DATASET="otel"
 export BQ_LOCATION="US"
 
-cd deploy/terraform
-terraform init
-terraform apply \
+terraform -chdir=deploy/terraform init
+terraform -chdir=deploy/terraform apply \
   -var="project_id=$BQ_PROJECT" \
   -var="dataset_id=$BQ_DATASET" \
   -var="location=$BQ_LOCATION"
 ```
 
 - **High-volume log deployments (10–20+ TB/day):** add `-var="logs_partition_type=HOUR"` and `-var='logs_clustering=["service_name","log_name","severity_number"]'` (all `*_clustering` columns must come from each signal's `_dedup` `PARTITION BY` window). Add `-var="enable_search_indexes=true"` (and `-var="enable_background_reservation=true"` above the free 20 TB regional / 100 TB US-EU org cap) for `(trace_id, span_id)` point lookups.
-- **Dev / Sandbox shortcut (`auto_create`):** omit Terraform by setting `location`, `auto_create.dataset: true`, and `auto_create.tables: true` in the Collector YAML (requires project-level `bigquery.datasets.create`, dataset-level `bigquery.tables.create` and `bigquery.tables.update`, plus dataset-level `bigquery.tables.createIndex` and project-level `bigquery.jobs.create` if `auto_create.search_indexes: true`).
-- **Optional GCS payload offload (`offload.enabled: true`):** set `-var="offload_bucket=my-offload-bucket"` (grants `roles/storage.objectCreator` + `roles/storage.objectViewer`; stores BigQuery `ObjectRef` entries in `object_refs`).
+- **Dev / Sandbox shortcut (`auto_create`):** omit Terraform by setting `location`, `auto_create.dataset: true`, and `auto_create.tables: true` in the Collector YAML (requires project-level `bigquery.datasets.create`, dataset-level `bigquery.tables.create` and `bigquery.tables.update`, plus dataset-level `bigquery.tables.createIndex` and project-level `bigquery.jobs.create` if `auto_create.search_indexes: true`, **in addition to** the steady-state IAM permissions `bigquery.datasets.get`, `bigquery.tables.get`, and `bigquery.tables.updateData`). Because `auto_create.companion_views` stays `false` by default, either also set `auto_create.companion_views: true` or pass `-checks=schema,iam,storage-write` to `bq-otel-validate` in Section 3.
+- **Optional GCS payload offload (`offload.enabled: true`):** create the GCS bucket first (it must already exist before running Terraform), pass `-var="offload_bucket=my-offload-bucket"` (grants `roles/storage.objectCreator` + `roles/storage.objectViewer`), and set `offload.bucket` to that bucket name in the Collector YAML (stores BigQuery `ObjectRef` entries in `object_refs`).
 
 ---
 
@@ -40,8 +39,10 @@ Keep **both** OTLP receivers enabled (**gRPC `:4317`** and **HTTP `:4318`**): Go
   ```bash
   helm install otel-collector deploy/helm/bigquery-otel-collector \
     --set bigquery.project="$BQ_PROJECT" \
-    --set bigquery.dataset="$BQ_DATASET"
+    --set bigquery.dataset="$BQ_DATASET" \
+    --set bigquery.location="$BQ_LOCATION"
   ```
+  Wire the Terraform-created service account via Workload Identity Federation (`serviceAccount.annotations` in `values.yaml`) as described in [`deploy/README.md#authentication`](../deploy/README.md#authentication).
 - **Cloud Run ([`deploy/cloudrun/service.yaml`](../deploy/cloudrun/service.yaml)):** copy `ghcr.io/googlecloudplatform/bq-otel-collector:0.2.0` to Artifact Registry with `gcrane cp`, update `image`, `serviceAccountName`, and `BQ_*` env vars in `deploy/cloudrun/service.yaml`, and deploy via `gcloud run services replace deploy/cloudrun/service.yaml` (listens on HTTP `:4318` by default).
 - **Single host (Docker Compose, [`example/docker-compose.yml`](../example/docker-compose.yml)):**
   ```bash
@@ -52,7 +53,7 @@ Keep **both** OTLP receivers enabled (**gRPC `:4317`** and **HTTP `:4318`**): Go
 
 ### Track B — High-Volume Platform / Training Logs ([`example/otel-collector-high-volume-logs.yaml`](../example/otel-collector-high-volume-logs.yaml))
 
-Start from [`example/otel-collector-high-volume-logs.yaml`](../example/otel-collector-high-volume-logs.yaml) (attaches `resource`, `attributes`, and `transform` trimming processors while preserving `_AllLogs` and `log_name` identity keys such as `service.name`, `log.iostream`, `log.file.name`) and apply these `v0.2.0` settings:
+Start from [`example/otel-collector-high-volume-logs.yaml`](../example/otel-collector-high-volume-logs.yaml) (attaches `resource`, `attributes`, and `transform` trimming processors while preserving `_AllLogs` and `log_name` identity keys such as `service.name`, `log.iostream`, `log.file.name`) and apply these `v0.2.0` settings. Note that `example/otel-collector-high-volume-logs.yaml` enables `auto_create.dataset` and `auto_create.tables`; turn both off as shown below when Terraform owns the tables under the least-privilege service account (otherwise startup fails with `403` attempting to create the `_dedup` view):
 
 ```yaml
 processors:
@@ -65,6 +66,9 @@ exporters:
     project: ${env:BQ_PROJECT}
     dataset: ${env:BQ_DATASET}
     location: ${env:BQ_LOCATION}
+    auto_create:
+      dataset: false                # Disable auto_create when Terraform owns tables/views
+      tables: false
     logs:
       table: otel_logs
       partition_granularity: HOUR   # Used on collector-created tables; use Terraform var in prod
@@ -92,25 +96,35 @@ exporters:
 ```bash
 go run ./cmd/bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"
 # Pass -quarantine=false if otel_quarantine was not provisioned.
+# Pass -checks=schema,iam,storage-write if using auto_create without auto_create.companion_views: true.
 ```
 
 **Send a test span + log (`:4318`) and check `_dedup` views:**
+For Helm/GKE, forward the service first (`kubectl port-forward svc/otel-collector 4318:4318`); for Cloud Run, set `OTLP_HTTP_URL` to your deployed service HTTPS URL instead of `http://localhost:4318`. Track B is logs-only — skip `/v1/traces` and the `otel_spans_dedup` query on Track B.
 ```bash
+OTLP_HTTP_URL="${OTLP_HTTP_URL:-http://localhost:4318}"
 TRACE_ID=$(openssl rand -hex 16); SPAN_ID=$(openssl rand -hex 8); NOW="$(date +%s)000000000"
-curl -fsS -H 'Content-Type: application/json' --data-binary @- http://localhost:4318/v1/traces <<EOF
+# Track A only (skip on Track B, which is logs-only):
+curl -fsS -H 'Content-Type: application/json' --data-binary @- "$OTLP_HTTP_URL/v1/traces" <<EOF
 {"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"smoke"}}]},
   "scopeSpans":[{"spans":[{"traceId":"$TRACE_ID","spanId":"$SPAN_ID","name":"smoke","kind":1,
   "startTimeUnixNano":"$NOW","endTimeUnixNano":"$NOW"}]}]}]}
 EOF
-curl -fsS -H 'Content-Type: application/json' --data-binary @- http://localhost:4318/v1/logs <<EOF
+# Track A & Track B:
+curl -fsS -H 'Content-Type: application/json' --data-binary @- "$OTLP_HTTP_URL/v1/logs" <<EOF
 {"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"smoke"}}]},
   "scopeLogs":[{"logRecords":[{"timeUnixNano":"$NOW","traceId":"$TRACE_ID","spanId":"$SPAN_ID",
   "severityText":"INFO","body":{"stringValue":"smoke"}}]}]}]}
 EOF
 sleep 10
+# Track A only (skip on Track B):
 bq query --project_id="$BQ_PROJECT" --nouse_legacy_sql \
   --parameter="trace_id::$TRACE_ID" --parameter="span_id::$SPAN_ID" \
   "SELECT COUNT(*) AS spans FROM \`$BQ_PROJECT.$BQ_DATASET.otel_spans_dedup\` WHERE trace_id=@trace_id AND span_id=@span_id"
+# Track A & Track B:
+bq query --project_id="$BQ_PROJECT" --nouse_legacy_sql \
+  --parameter="trace_id::$TRACE_ID" --parameter="span_id::$SPAN_ID" \
+  "SELECT COUNT(*) AS logs FROM \`$BQ_PROJECT.$BQ_DATASET.otel_logs_dedup\` WHERE trace_id=@trace_id AND span_id=@span_id"
 ```
 
 **Pre-rollout sizing & dead-letter recovery:**
