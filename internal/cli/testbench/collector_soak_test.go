@@ -72103,9 +72103,21 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			)
 			assertExactParity(
 				t,
-				"unknown_scheme_plain_alpha_prose_still_preserved",
-				"Authorization: CustomScheme eFoo rejected by policy\n",
-				"Authorization: CustomScheme eFoo rejected by policy",
+				"unknown_scheme_explicit_status_allowlist_preserved_and_alpha_tokens_redacted",
+				"Authorization: CustomScheme PermissionDenied\n"+
+					"Authorization: CustomScheme Disabled\n"+
+					"Authorization: CustomScheme InvalidArgument\n"+
+					"Authorization: CustomScheme CorrectHorse rejected by policy\n"+
+					"Authorization: CustomScheme eFoo rejected by policy\n"+
+					"Authorization: CustomScheme MYSECRETTOKEN\n"+
+					"Authorization: CustomScheme AlphaBeta\n",
+				"Authorization: CustomScheme PermissionDenied\n"+
+					"Authorization: CustomScheme Disabled\n"+
+					"Authorization: CustomScheme InvalidArgument\n"+
+					"Authorization: [REDACTED] rejected by policy\n"+
+					"Authorization: [REDACTED] rejected by policy\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]",
 			)
 		})
 
@@ -72269,43 +72281,55 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("unclosed_authorization_str_linear_scaling", func(t *testing.T) {
-			smallLine := strings.Repeat("authorization: Str(foo ", 500) + "\n"
-			largeLine := strings.Repeat("authorization: Str(foo ", 4000) + "\n"
-			_ = collectColonHTTPAuthSchemeSpansInLine(smallLine, 0, nil)
-			_ = collectColonHTTPAuthSchemeSpansInLine(largeLine, 0, nil)
-			trials := 5
-			if raceDetectorEnabled {
-				trials = 2
+			var totalScanBytes atomic.Int64
+			prevHook := testColonHTTPAuthCloseParenScanBytesHook
+			testColonHTTPAuthCloseParenScanBytesHook = func(n int) {
+				totalScanBytes.Add(int64(n))
 			}
-			bestSmall := time.Duration(1<<62 - 1)
-			bestLarge := time.Duration(1<<62 - 1)
-			for range trials {
-				t0 := time.Now()
-				if sp := collectColonHTTPAuthSchemeSpansInLine(smallLine, 0, nil); len(sp) != 0 {
-					t.Fatalf("unexpected spans on benign unclosed Str(: %d", len(sp))
-				}
-				if d := time.Since(t0); d < bestSmall {
-					bestSmall = d
-				}
-				t1 := time.Now()
-				if sp := collectColonHTTPAuthSchemeSpansInLine(largeLine, 0, nil); len(sp) != 0 {
-					t.Fatalf("unexpected spans on large benign unclosed Str(: %d", len(sp))
-				}
-				if d := time.Since(t1); d < bestLarge {
-					bestLarge = d
-				}
+			t.Cleanup(func() {
+				testColonHTTPAuthCloseParenScanBytesHook = prevHook
+			})
+
+			for _, tc := range []struct {
+				name string
+				line string
+			}{
+				{
+					name: "4000_unclosed_str_openers_no_close_paren",
+					line: strings.Repeat("authorization: Str(foo ", 4000) + "\n",
+				},
+				{
+					name: "4000_str_openers_sharing_one_final_close_paren",
+					line: strings.Repeat("authorization: Str(foo ", 4000) + ")\n",
+				},
+				{
+					name: "4000_direct_token_str_openers_sharing_one_final_close_paren",
+					line: strings.Repeat("x-api-key: Str(ok ", 4000) + ")\n",
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					totalScanBytes.Store(0)
+					_ = collectColonHTTPAuthSchemeSpansInLine(tc.line, 0, nil)
+					gotBytes := totalScanBytes.Load()
+					maxAllowed := int64(2 * len(tc.line))
+					t.Logf("%s: line_len=%d close_paren_scan_bytes=%d (limit=%d)", tc.name, len(tc.line), gotBytes, maxAllowed)
+					if gotBytes <= 0 {
+						t.Fatalf("%s: expected close-paren scan hook to observe > 0 bytes, got %d", tc.name, gotBytes)
+					}
+					if gotBytes > maxAllowed {
+						t.Fatalf("%s: super-linear close-paren scan: scanned %d bytes for line_len=%d (limit=%d)", tc.name, gotBytes, len(tc.line), maxAllowed)
+					}
+				})
 			}
-			ratio := (float64(bestLarge.Nanoseconds()) / 4000.0) / max(1.0, float64(bestSmall.Nanoseconds())/500.0)
-			t.Logf("unclosed authorization: Str( scaling: 500=%v 4000=%v (per-occ ratio=%.2fx)", bestSmall, bestLarge, ratio)
-			if bestLarge > 15*time.Millisecond && ratio > 3.5 {
-				t.Fatalf("unclosed authorization: Str( super-linear: 500=%v 4000=%v (ratio=%.2fx > 3.50x)", bestSmall, bestLarge, ratio)
-			}
-			// Also verify repeated unclosed Str(Basic ...) redacts every occurrence.
+
+			// Verify repeated unclosed and shared-close Str(Basic ...) redacts every occurrence.
 			assertExactParity(
 				t,
-				"repeated_unclosed_str_basic_redacts_all",
-				"authorization: Str(Basic dTpwdw== authorization: Str(Basic Zjpi\n",
-				"authorization: Str([REDACTED] authorization: Str([REDACTED]",
+				"repeated_unclosed_and_shared_close_str_basic_redacts_all",
+				"authorization: Str(Basic dTpwdw== authorization: Str(Basic Zjpi\n"+
+					"authorization: Str(Basic dTpwdw== authorization: Str(Basic Zjpi)\n",
+				"authorization: Str([REDACTED] authorization: Str([REDACTED]\n"+
+					"authorization: Str([REDACTED] authorization: Str([REDACTED])",
 			)
 		})
 
@@ -72342,6 +72366,100 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`level=info msg="X-Goog-Iap-Jwt-Assertion: " component="bq"`+"\n"+
 					`level=info msg="X-Goog-Iap-Jwt-Assertion: " component=bq`+"\n"+
 					`{"msg":"X-Goog-Iap-Jwt-Assertion: ","component":"bq"}`,
+			)
+		})
+	})
+
+	t.Run("issue_225_regressions", func(t *testing.T) {
+		t.Run("auth_array_unrecognized_first_param_fails_closed", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"digest_username_star_and_privatetoken_in_array_and_headers",
+				`{"headers":{"Authorization":["Digest username*=UTF-8''alice, realm=\"api\", nonce=\"n1\", response=\"deadbeef\""]}}`+"\n"+
+					`{"headers":{"Authorization":["PrivateToken token=demo-secret-225"]}}`+"\n"+
+					`{"headers":{"Proxy-Authorization":["CustomScheme param=demo-secret-225","Basic [REDACTED]"]}}`+"\n"+
+					`Authorization: Digest username*=UTF-8''alice, realm="api", nonce="n1", response="deadbeef"`+"\n"+
+					"Authorization: PrivateToken token=demo-secret-225\n"+
+					"Authorization:\n  PrivateToken token=demo-folded-225\n",
+				`{"headers":{"Authorization":["[REDACTED]"]}}`+"\n"+
+					`{"headers":{"Authorization":["[REDACTED]"]}}`+"\n"+
+					`{"headers":{"Proxy-Authorization":["[REDACTED]","Basic [REDACTED]"]}}`+"\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization:\n  [REDACTED]",
+			)
+		})
+
+		t.Run("saml_auth_header_redacted_and_prose_preserved", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"saml_oidc_iam_auth_redacted_vs_benign_prose",
+				"Authorization: SAML ZGVtby1hc3NlcnRpb24=\n"+
+					"Authorization: OIDC eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig225\n"+
+					"Authorization: IAM tok_iam_225\n"+
+					"Authorization: SAML assertion expired\n",
+				"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: SAML assertion expired",
+			)
+		})
+
+		t.Run("indexed_and_secret_namespaced_tokens_not_exempt", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"recovery_and_indexed_tokens_redacted_while_scalar_counters_preserved",
+				"level=info recovery.tokens[0]=31415926 tokens[0]=31415926 tokens.0=31415926 recovery.tokens=31415926 backup.tokens=31415926 auth.tokens=31415926 recovery.usage.tokens=31415926 component=bq\n"+
+					"level=info tokens=1500 usage.tokens=42 gen_ai.usage.tokens=99 component=bq\n"+
+					`{"msg":"recovery.tokens[0]=31415926 usage.tokens=42"}`+"\n",
+				"level=info recovery.tokens[0]=[REDACTED] tokens[0]=[REDACTED] tokens.0=[REDACTED] recovery.tokens=[REDACTED] backup.tokens=[REDACTED] auth.tokens=[REDACTED] recovery.usage.tokens=[REDACTED] component=bq\n"+
+					"level=info tokens=1500 usage.tokens=42 gen_ai.usage.tokens=99 component=bq\n"+
+					`{"msg":"recovery.tokens[0]=[REDACTED] usage.tokens=42"}`,
+			)
+		})
+
+		t.Run("untrusted_prefix_before_credentials_path_fails_closed", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"api_key_prefix_before_reading_credentials_file_redacts_whole_msg",
+				`level=error msg="invalid API key demo-key-213: reading credentials file: open /etc/creds.json: permission denied: detail" component=bq`+"\n"+
+					`level=error msg="invalid API key demo-key-213: reading credentials file: open /etc/creds.json: permission denied: password=MY_DB_SECRET" component=bq`+"\n"+
+					`level=error msg="reading credentials file: open /etc/creds.json: permission denied: password=MY_DB_SECRET" component=bq`+"\n",
+				`level=error msg="[REDACTED]" component=bq`+"\n"+
+					`level=error msg="[REDACTED]" component=bq`+"\n"+
+					`level=error msg="reading credentials file: open [REDACTED]: permission denied: [REDACTED]" component=bq`,
+			)
+		})
+
+		t.Run("empty_key_header_inside_quoted_msg_with_multiple_following_fields", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"empty_direct_colon_header_preserves_multiple_following_logfmt_fields",
+				`level=info msg="X-Api-Key: " status=401 component=""`+"\n"+
+					`level=info msg="X-Api-Key: " status=401 component=" bq"`+"\n"+
+					`level=info msg="Authorization: ok X-Api-Key: " status=401 component="exporter"`+"\n"+
+					`level=info msg="X-Goog-Iap-Jwt-Assertion: " status=401 component=""`+"\n"+
+					"level=info msg='X-Api-Key: ' status=401 component=''\n"+
+					`level=info msg="X-Api-Key: " X-Api-Key: " sk_secret"`+"\n",
+				`level=info msg="X-Api-Key: " status=401 component=""`+"\n"+
+					`level=info msg="X-Api-Key: " status=401 component=" bq"`+"\n"+
+					`level=info msg="Authorization: ok X-Api-Key: " status=401 component="exporter"`+"\n"+
+					`level=info msg="X-Goog-Iap-Jwt-Assertion: " status=401 component=""`+"\n"+
+					"level=info msg='X-Api-Key: ' status=401 component=''\n"+
+					`level=info msg="X-Api-Key: " X-Api-Key: [REDACTED]`,
+			)
+		})
+
+		t.Run("nested_open_operand_before_unsafe_tail_direct_and_stream_parity", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"nested_open_operand_before_retrying_tail",
+				`level=error msg="reading credentials file: open /sec/a.json: permission denied: open fallback: no such file or directory: retrying in 5s" component=bq`+"\n"+
+					`level=error msg="reading credentials file: open /sec/a.json: permission denied: open fallback: retrying in 5s" component=bq`+"\n"+
+					`{"level":"error","msg":"reading credentials file: open /sec/a.json: permission denied: open fallback: no such file or directory: retrying in 5s","component":"bq"}`+"\n",
+				`level=error msg="reading credentials file: open [REDACTED]: permission denied: open [REDACTED]: no such file or directory: [REDACTED]" component=bq`+"\n"+
+					`level=error msg="reading credentials file: open [REDACTED]: permission denied: open [REDACTED]" component=bq`+"\n"+
+					`{"level":"error","msg":"reading credentials file: open [REDACTED]: permission denied: open [REDACTED]: no such file or directory: [REDACTED]","component":"bq"}`,
 			)
 		})
 	})
