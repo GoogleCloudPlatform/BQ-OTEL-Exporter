@@ -20150,10 +20150,10 @@ func scanDirectColonAuthHeaderTokenEndWithOuterQuote(line string, valStart int, 
 	}
 	if line[valStart] == '"' || line[valStart] == '\'' {
 		q := line[valStart]
-		if q == '"' && inOuterDoubleQuote {
-			return valStart
-		}
 		if isDirectColonClosingOuterQuoteDelim(line, valStart+1, q, false) {
+			if q == '"' && inOuterDoubleQuote {
+				return valStart
+			}
 			if valStart+1 < len(line) && (line[valStart+1] == ' ' || line[valStart+1] == '\t' || line[valStart+1] == ':') {
 				if endIdx, ok := matchDirectColonQuotedValueEnd(line, valStart+1, q, 0); ok {
 					return endIdx

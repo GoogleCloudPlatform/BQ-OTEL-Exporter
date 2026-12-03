@@ -72291,27 +72291,39 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			})
 
 			for _, tc := range []struct {
-				name string
-				line string
+				name      string
+				line      string
+				wantSpans int
 			}{
 				{
-					name: "4000_unclosed_str_openers_no_close_paren",
-					line: strings.Repeat("authorization: Str(foo ", 4000) + "\n",
+					name:      "4000_unclosed_str_openers_no_close_paren",
+					line:      strings.Repeat("authorization: Str(foo ", 4000) + "\n",
+					wantSpans: 0,
 				},
 				{
-					name: "4000_str_openers_sharing_one_final_close_paren",
-					line: strings.Repeat("authorization: Str(foo ", 4000) + ")\n",
+					name:      "4000_str_openers_sharing_one_final_close_paren",
+					line:      strings.Repeat("authorization: Str(foo ", 4000) + ")\n",
+					wantSpans: 0,
 				},
 				{
-					name: "4000_direct_token_str_openers_sharing_one_final_close_paren",
-					line: strings.Repeat("x-api-key: Str(ok ", 4000) + ")\n",
+					name:      "mixed_auth_and_direct_token_str_openers_share_close_paren_cache",
+					line:      strings.Repeat("authorization: Str(foo ", 2000) + "denied x-api-key: Str(secret " + strings.Repeat("pad ", 10000) + ")\n",
+					wantSpans: 1,
+				},
+				{
+					name:      "4000_closed_direct_token_str_openers_all_iterations",
+					line:      strings.Repeat("x-api-key: Str(ok) ", 4000) + "\n",
+					wantSpans: 0,
 				},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					totalScanBytes.Store(0)
-					_ = collectColonHTTPAuthSchemeSpansInLine(tc.line, 0, nil)
+					spans := collectColonHTTPAuthSchemeSpansInLine(tc.line, 0, nil)
+					if len(spans) != tc.wantSpans {
+						t.Fatalf("%s: got %d spans, want %d", tc.name, len(spans), tc.wantSpans)
+					}
 					gotBytes := totalScanBytes.Load()
-					maxAllowed := int64(2 * len(tc.line))
+					maxAllowed := int64(len(tc.line))
 					t.Logf("%s: line_len=%d close_paren_scan_bytes=%d (limit=%d)", tc.name, len(tc.line), gotBytes, maxAllowed)
 					if gotBytes <= 0 {
 						t.Fatalf("%s: expected close-paren scan hook to observe > 0 bytes, got %d", tc.name, gotBytes)
@@ -72447,6 +72459,18 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`level=info msg="X-Goog-Iap-Jwt-Assertion: " status=401 component=""`+"\n"+
 					"level=info msg='X-Api-Key: ' status=401 component=''\n"+
 					`level=info msg="X-Api-Key: " X-Api-Key: [REDACTED]`,
+			)
+			assertExactParity(
+				t,
+				"quoted_direct_colon_secret_after_prior_unmatched_double_quote",
+				`level=info note='missing "' X-Api-Key: "demo-api-key-225"`+"\n"+
+					`2026-12-03 WARN unmatched " in header; X-Goog-Api-Key: "demo-api-key-225"`+"\n"+
+					`level=info raw=foo\"bar X-Api-Key: "demo-api-key-225"`+"\n"+
+					`level=info msg="bad header X-Api-Key: "demo-api-key-225"" component=bq`+"\n",
+				`level=info note='missing "' X-Api-Key: [REDACTED]`+"\n"+
+					`2026-12-03 WARN unmatched " in header; X-Goog-Api-Key: [REDACTED]`+"\n"+
+					`level=info raw=foo\"bar X-Api-Key: [REDACTED]`+"\n"+
+					`level=info msg="bad header X-Api-Key: [REDACTED]" component=bq`,
 			)
 		})
 
