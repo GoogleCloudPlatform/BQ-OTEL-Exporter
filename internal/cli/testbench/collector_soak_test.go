@@ -72487,6 +72487,320 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			)
 		})
 	})
+
+	t.Run("issue_225_round2_regressions", func(t *testing.T) {
+		t.Run("custom_scheme_words_with_jwt_and_base64_redacted_while_benign_phrases_preserved", func(t *testing.T) {
+			const (
+				jwtTok = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig"
+				b64Tok = "ZGVtby1zZWNyZXQtdG9rZW4tMjI1"
+			)
+			// Every operational word previously allowlisted in isNonAuthSchemeProseWord plus representative prose words.
+			words := []string{
+				"Other", "Mode", "Type", "Kind", "Level", "Layer", "Stage", "Phase", "Step",
+				"State", "Result", "Decision", "Action", "Event", "Rule", "Rules",
+				"Checks", "Hook", "Webhook", "Envoy", "Istio", "Nginx", "HAProxy",
+				"Apache", "Caddy", "Traefik", "gRPC", "HTTP", "HTTPS", "HTTP2",
+				"TLS", "mTLS", "SSL", "TCP", "UDP", "RPC", "REST", "GraphQL",
+				"RBAC", "ABAC", "ACL", "OPA",
+				"ext_authz", "Authz", "Authn", "Middleware", "Handler", "Filter",
+				"Interceptor", "Plugin", "Module", "Driver", "Engine", "Manager",
+				"Controller", "Validator", "Verifier", "Enforcer", "Evaluator",
+				"Cache", "Store", "Frontend", "Worker",
+				"Proxy", "Failed", "Client", "Server", "Request", "Denied",
+			}
+			for _, word := range words {
+				t.Run("word_"+word, func(t *testing.T) {
+					assertExactParity(
+						t,
+						"header_jwt",
+						"Authorization: "+word+" "+jwtTok+"\n",
+						"Authorization: [REDACTED]",
+					)
+					assertExactParity(
+						t,
+						"header_b64",
+						"Authorization: "+word+" "+b64Tok+"\n",
+						"Authorization: [REDACTED]",
+					)
+					assertExactParity(
+						t,
+						"json_array_jwt",
+						`{"headers":{"Authorization":["`+word+" "+jwtTok+`"]}}`+"\n",
+						`{"headers":{"Authorization":["[REDACTED]"]}}`,
+					)
+					assertExactParity(
+						t,
+						"json_array_b64",
+						`{"headers":{"Authorization":["`+word+" "+b64Tok+`"]}}`+"\n",
+						`{"headers":{"Authorization":["[REDACTED]"]}}`,
+					)
+				})
+			}
+			assertExactParity(
+				t,
+				"folded_webhook_and_envoy_credentials_redacted",
+				"Authorization:\n  Webhook "+jwtTok+"\n"+
+					"Authorization:\n  Envoy "+b64Tok+"\n",
+				"Authorization:\n  [REDACTED]\n"+
+					"Authorization:\n  [REDACTED]",
+			)
+			for _, tc := range []struct {
+				name string
+				line string
+			}{
+				{name: "array_webhook_url", line: `{"headers":{"Authorization":["Webhook https://auth.example.com/verify"]}}` + "\n"},
+				{name: "array_envoy_ext_authz", line: `{"headers":{"Authorization":["Envoy ext_authz denied the request"]}}` + "\n"},
+				{name: "array_mode_rbac", line: `{"headers":{"Authorization":["Mode RBAC"]}}` + "\n"},
+				{name: "array_grpc_permission_denied", line: `{"headers":{"Authorization":["gRPC PermissionDenied"]}}` + "\n"},
+				{name: "array_http_basic_auth_required", line: `{"headers":{"Authorization":["HTTP Basic authentication required"]}}` + "\n"},
+				{name: "array_proxy_misconfigured", line: `{"headers":{"Authorization":["Proxy misconfigured"]}}` + "\n"},
+			} {
+				assertExactParity(t, tc.name, tc.line, strings.TrimRight(tc.line, "\n"))
+			}
+		})
+
+		t.Run("named_credentials_on_apikey_unknown_schemes_and_logfmt", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"apikey_and_unknown_scheme_single_param_eol",
+				"Authorization: ApiKey credential=fixture-key-42\n"+
+					`Authorization: ApiKey credential="fixture-key-42"`+"\n"+
+					"Authorization: CustomScheme credential=fixture-key-42\n"+
+					"Authorization: CustomScheme token=fixture-tok-42\n"+
+					"Authorization: CustomScheme key=fixture-key-42\n"+
+					"Authorization: CustomScheme apikey=fixture-ak-42\n"+
+					"Authorization: CustomScheme secret=fixture-sec-42\n"+
+					"Authorization: CustomScheme password=fixture-pw-42\n"+
+					"Authorization: CustomScheme sig=deadbeef1234\n"+
+					"Authorization: CustomScheme signature=deadbeef1234\n",
+				"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]",
+			)
+			assertExactParity(
+				t,
+				"logfmt_decision_response_status_with_credential_and_safe_controls",
+				"authorization=denied response=403 credential=fixture-key-42\n"+
+					"level=info authorization=denied response=403 credential=fixture-key-42 component=bq\n"+
+					`{"msg":"authorization=denied response=403 credential=fixture-key-42"}`+"\n"+
+					"level=info credential_source=adc credential_type=service_account component=bq\n",
+				"authorization=[REDACTED] response=403 credential=[REDACTED]\n"+
+					"level=info authorization=[REDACTED] response=403 credential=[REDACTED] component=bq\n"+
+					`{"msg":"authorization=[REDACTED] response=403 credential=[REDACTED]"}`+"\n"+
+					"level=info credential_source=adc credential_type=service_account component=bq",
+			)
+		})
+
+		t.Run("response_after_decision_word_limited_to_http_status_code", func(t *testing.T) {
+			const jwtTok = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig"
+			assertExactParity(
+				t,
+				"response_status_preserved_vs_jwt_redacted",
+				"level=info authorization=denied response=403 component=bq\n"+
+					"level=info authorization=denied response=401 component=bq\n"+
+					"level=info authorization=denied response=200 component=bq\n"+
+					"level=info authorization=denied response="+jwtTok+" component=bq\n"+
+					`level=info authorization=denied response="`+jwtTok+`" component=bq`+"\n"+
+					"level=info authorization=CustomToken response="+jwtTok+" component=bq\n"+
+					`{"msg":"authorization=denied response=`+jwtTok+` component=bq"}`+"\n"+
+					"Authorization: CustomToken response="+jwtTok+"\n",
+				"level=info authorization=[REDACTED] response=403 component=bq\n"+
+					"level=info authorization=[REDACTED] response=401 component=bq\n"+
+					"level=info authorization=[REDACTED] response=200 component=bq\n"+
+					"level=info authorization=[REDACTED] component=bq\n"+
+					"level=info authorization=[REDACTED] component=bq\n"+
+					"level=info authorization=[REDACTED] component=bq\n"+
+					`{"msg":"authorization=[REDACTED] component=bq"}`+"\n"+
+					"Authorization: [REDACTED]",
+			)
+		})
+
+		t.Run("json_escaped_tab_inside_quoted_iap_assertion", func(t *testing.T) {
+			const jwtTok = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig"
+			assertExactParity(
+				t,
+				"json_escaped_tab_newline_and_double_escaped_iap_assertion",
+				`{"msg":"X-Goog-Iap-Jwt-Assertion: \"\t`+jwtTok+`\""}`+"\n"+
+					`{"msg":"X-Goog-Iap-Jwt-Assertion: \"\t`+jwtTok+`\"","component":"bq"}`+"\n"+
+					`{"msg":"X-Goog-Iap-Jwt-Assertion: \"\n`+jwtTok+`\"","component":"bq"}`+"\n"+
+					`level=info msg="{\"hdr\":\"X-Goog-Iap-Jwt-Assertion: \\\"\\t`+jwtTok+`\\\"\"}" component=bq`+"\n"+
+					`{"msg":"X-Goog-Iap-Jwt-Assertion: \""}`+"\n",
+				`{"msg":"X-Goog-Iap-Jwt-Assertion: [REDACTED]"}`+"\n"+
+					`{"msg":"X-Goog-Iap-Jwt-Assertion: [REDACTED]","component":"bq"}`+"\n"+
+					`{"msg":"X-Goog-Iap-Jwt-Assertion: [REDACTED]","component":"bq"}`+"\n"+
+					`level=info msg="{\"hdr\":\"X-Goog-Iap-Jwt-Assertion: [REDACTED]\"}" component=bq`+"\n"+
+					`{"msg":"X-Goog-Iap-Jwt-Assertion: \""}`,
+			)
+		})
+
+		t.Run("apostrophe_before_closing_json_quote_does_not_swallow_record", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"lone_apostrophe_and_unclosed_single_quote_in_json",
+				`{"msg":"X-Api-Key: '","component":"bq"}`+"\n"+
+					`{"msg":"X-Goog-Iap-Jwt-Assertion: '","component":"bq"}`+"\n"+
+					`{"msg":"X-Api-Key: 'sk_secret","component":"bq"}`+"\n"+
+					`{"msg":"X-Api-Key: '\"","note":"it's ok"}`+"\n"+
+					`level=info msg="{\"hdr\":\"X-Api-Key: '\"}" component=bq`+"\n"+
+					`{"msg":"X-Api-Key: '\"sk_secret\"'","component":"bq"}`+"\n"+
+					`X-Api-Key: '"sk_secret"'`+"\n",
+				`{"msg":"X-Api-Key: '","component":"bq"}`+"\n"+
+					`{"msg":"X-Goog-Iap-Jwt-Assertion: '","component":"bq"}`+"\n"+
+					`{"msg":"X-Api-Key: [REDACTED]","component":"bq"}`+"\n"+
+					`{"msg":"X-Api-Key: '\"","note":"it's ok"}`+"\n"+
+					`level=info msg="{\"hdr\":\"X-Api-Key: '\"}" component=bq`+"\n"+
+					`{"msg":"X-Api-Key: [REDACTED]","component":"bq"}`+"\n"+
+					`X-Api-Key: [REDACTED]`,
+			)
+		})
+
+		t.Run("empty_direct_header_followed_by_non_allowlisted_logfmt_key", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"empty_direct_header_preserves_following_non_secret_logfmt_keys",
+				"X-Api-Key:  duration_ms=18\n"+
+					"X-Api-Key:  latency_ms=12\n"+
+					"X-Api-Key:  attempts=3\n"+
+					`X-Api-Key:  duration_ms="18"`+"\n"+
+					"X-Goog-Iap-Jwt-Assertion:  duration_ms=18\n"+
+					"X-Api-Key:  sk_live_secret_123\n"+
+					"X-Api-Key:  token=sk_secret_123\n"+
+					"X-Api-Key: v1=secret123\n",
+				"X-Api-Key:  duration_ms=18\n"+
+					"X-Api-Key:  latency_ms=12\n"+
+					"X-Api-Key:  attempts=3\n"+
+					`X-Api-Key:  duration_ms="18"`+"\n"+
+					"X-Goog-Iap-Jwt-Assertion:  duration_ms=18\n"+
+					"X-Api-Key:  [REDACTED]\n"+
+					"X-Api-Key:  [REDACTED]\n"+
+					"X-Api-Key: [REDACTED]",
+			)
+		})
+
+		t.Run("bare_numeric_tokens_redacted_in_recovery_and_mfa_records", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"recovery_mfa_otp_backup_passcode_tokens_redacted_vs_telemetry_preserved",
+				`level=info msg="generated MFA recovery codes" tokens=31415926 component=bq`+"\n"+
+					"level=info component=mfa tokens=123456\n"+
+					"level=info event=recovery_codes tokens=847291\n"+
+					`level=info msg="totp verification" tokens=654321`+"\n"+
+					`level=info msg="otp sent" tokens=987654`+"\n"+
+					`level=info msg="2fa backup code" tokens=11223344`+"\n"+
+					`level=info msg="one-time passcode issued" tokens=445566`+"\n"+
+					`{"component":"mfa","msg":"issued tokens=123456"}`+"\n"+
+					`{"msg":"generated MFA recovery codes tokens=31415926"}`+"\n"+
+					`level=info msg="footprint check" tokens=1500 usage.tokens=42 component=bq`+"\n",
+				`level=info msg="generated MFA recovery codes" tokens=[REDACTED] component=bq`+"\n"+
+					"level=info component=mfa tokens=[REDACTED]\n"+
+					"level=info event=recovery_codes tokens=[REDACTED]\n"+
+					`level=info msg="totp verification" tokens=[REDACTED]`+"\n"+
+					`level=info msg="otp sent" tokens=[REDACTED]`+"\n"+
+					`level=info msg="2fa backup code" tokens=[REDACTED]`+"\n"+
+					`level=info msg="one-time passcode issued" tokens=[REDACTED]`+"\n"+
+					`{"component":"mfa","msg":"issued tokens=[REDACTED]"}`+"\n"+
+					`{"msg":"generated MFA recovery codes tokens=[REDACTED]"}`+"\n"+
+					`level=info msg="footprint check" tokens=1500 usage.tokens=42 component=bq`,
+			)
+		})
+
+		t.Run("spoofed_marker_backslash_run_linear_scaling", func(t *testing.T) {
+			var totalBSBytes atomic.Int64
+			prevHook := testSpoofedBackslashScanBytesHook
+			testSpoofedBackslashScanBytesHook = func(n int) {
+				totalBSBytes.Add(int64(n))
+			}
+			t.Cleanup(func() {
+				testSpoofedBackslashScanBytesHook = prevHook
+			})
+
+			bs8k := strings.Repeat(`\`, 8000)
+			for _, tc := range []struct {
+				name string
+				line string
+				want string
+			}{
+				{
+					name: "direct_colon_8k_backslashes",
+					line: "X-Api-Key: [REDACTED]" + bs8k + "SECRET_TAIL\n",
+					want: "X-Api-Key: [REDACTED]",
+				},
+				{
+					name: "http_auth_scheme_8k_backslashes",
+					line: "Authorization: Basic [REDACTED]" + bs8k + "SECRET_TAIL\n",
+					want: "Authorization: [REDACTED]",
+				},
+				{
+					name: "json_msg_spoof_8k_backslashes",
+					line: `{"msg":"password=[REDACTED]` + bs8k + `SECRET_TAIL"}` + "\n",
+					want: `{"msg":"password=[REDACTED]"}`,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					totalBSBytes.Store(0)
+					got := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(tc.line, nil, nil), "\r\n")
+					if got != tc.want {
+						t.Fatalf("got %q, want %q", got, tc.want)
+					}
+					scanned := totalBSBytes.Load()
+					if scanned != 8000 {
+						t.Fatalf("scanned %d backslash bytes, want exactly 8000 (linear O(N))", scanned)
+					}
+				})
+			}
+			// Even backslash pair before closing JSON quote preserves valid JSON.
+			assertExactParity(
+				t,
+				"even_backslashes_before_closing_json_quote",
+				`{"msg":"X-Api-Key: [REDACTED]\\"}`+"\n",
+				`{"msg":"X-Api-Key: [REDACTED]"}`,
+			)
+		})
+
+		t.Run("preexisting_dsn_semicolon_comma_json_backslash_and_str_digest_paren", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"dsn_userinfo_with_semicolon_and_comma",
+				"dial tcp: postgres://alice:p;a,ss@db.internal:5432/prod?sslmode=require\n"+
+					"postgres://alice:p;a,ss@db.internal:5432,component=bq\n"+
+					"postgres://u;1:p,2@db.internal:5432/prod\n"+
+					"postgres://example.com:5432,email=a:b@c.com\n",
+				"dial tcp: postgres://alice:[REDACTED]@db.internal:5432/prod?sslmode=require\n"+
+					"postgres://alice:[REDACTED]@db.internal:5432,component=bq\n"+
+					"postgres://u;1:[REDACTED]@db.internal:5432/prod\n"+
+					"postgres://example.com:5432,email=a:b@c.com",
+			)
+			assertExactParity(
+				t,
+				"json_msg_unquoted_password_with_encoded_backslashes",
+				`{"msg":"connect failed: password=abc\\def host=db","component":"bq"}`+"\n"+
+					`{"msg":"password=\\leading\\mid\\\\tail host=db","component":"bq"}`+"\n"+
+					`level=error msg="{\"msg\":\"connect failed: password=abc\\\\def host=db\"}" component=bq`+"\n"+
+					`{"msg":"password=abc\nhost=db"}`+"\n",
+				`{"msg":"connect failed: password=[REDACTED] host=db","component":"bq"}`+"\n"+
+					`{"msg":"password=[REDACTED] host=db","component":"bq"}`+"\n"+
+					`level=error msg="{\"msg\":\"connect failed: password=[REDACTED] host=db\"}" component=bq`+"\n"+
+					`{"msg":"password=[REDACTED]\nhost=db"}`,
+			)
+			assertExactParity(
+				t,
+				"debug_exporter_str_digest_uri_with_close_paren",
+				`-> http.request.header.authorization: Str(Digest username="alice", uri="/api/v1/items(1)", nonce="n1", response="deadbeef1234")`+"\n"+
+					`{"msg":"-> http.request.header.authorization: Str(Digest username=\"alice\", uri=\"/api/v1/items(1)\", nonce=\"n1\", response=\"deadbeef1234\")"}`+"\n"+
+					`-> http.request.header.x-api-key: Str("sk_(1)_secret")`+"\n",
+				"-> http.request.header.authorization: Str([REDACTED])\n"+
+					`{"msg":"-> http.request.header.authorization: Str([REDACTED])"}`+"\n"+
+					"-> http.request.header.x-api-key: Str([REDACTED])",
+			)
+		})
+	})
 }
 
 var raceDetectorEnabled = func() bool {
