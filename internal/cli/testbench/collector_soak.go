@@ -19578,8 +19578,17 @@ func isDataURIMIMEToken(s string) bool {
 	return true
 }
 
+func isBareDataURICharsetToken(seg string) bool {
+	switch strings.ToLower(seg) {
+	case "utf8", "utf-8", "us-ascii", "ascii", "iso-8859-1":
+		return true
+	default:
+		return false
+	}
+}
+
 func isValidDataURIParams(params string) (valid, hasBase64 bool) {
-	// params starts with ';' (e.g. ";charset=UTF-8", ";base64", ";charset=UTF-8;base64").
+	// params starts with ';' (e.g. ";charset=UTF-8", ";utf8", ";base64", ";charset=UTF-8;base64").
 	if len(params) < 2 || params[0] != ';' {
 		return false, false
 	}
@@ -19601,6 +19610,9 @@ func isValidDataURIParams(params string) (valid, hasBase64 bool) {
 		}
 		if strings.EqualFold(seg, "base64") {
 			hasBase64 = true
+			continue
+		}
+		if isBareDataURICharsetToken(seg) {
 			continue
 		}
 		eq := strings.IndexByte(seg, '=')
@@ -19732,18 +19744,24 @@ func scanHTTPAuthSchemePayloadEndWithMeta(line string, tokStart, firstTokEnd int
 		} else if candStart >= len(line) || isTrailingLineCR(line, candStart) {
 			return payloadEnd, commaPos + 1, true, sawAuthParam, tokenCount
 		}
+		spoofedRedactedPrefix := false
+		var quoteChar byte
+		quoteBS := 0
+		abortedNextLogfmtKeyQuote := false
+		j := candStart
 		if line[candStart] == '[' {
-			if _, mOK := matchRedactedTokenLenWithDelimAt(line, candStart, true); mOK {
+			mLen, genuine, spoofed := classifyRedactedPrefixAt(line, candStart)
+			if genuine {
 				if afterComma {
 					return payloadEnd, commaPos + 1, true, sawAuthParam, tokenCount
 				}
 				break
 			}
+			if spoofed {
+				spoofedRedactedPrefix = true
+				j = candStart + mLen
+			}
 		}
-		var quoteChar byte
-		quoteBS := 0
-		abortedNextLogfmtKeyQuote := false
-		j := candStart
 		for j < len(line) {
 			b := line[j]
 			if quoteChar != 0 {
@@ -19819,6 +19837,10 @@ func scanHTTPAuthSchemePayloadEndWithMeta(line string, tokStart, firstTokEnd int
 				break
 			}
 			if b == '\\' {
+				if spoofedRedactedPrefix && !isEscapedJSONIAPDelim(line, j) {
+					j++
+					continue
+				}
 				k := j
 				for k < len(line) && line[k] == '\\' {
 					k++
@@ -19892,7 +19914,7 @@ func scanHTTPAuthSchemePayloadEndWithMeta(line string, tokStart, firstTokEnd int
 		}
 		cand := line[candStart:j]
 		followedByComma := j < len(line) && line[j] == ','
-		if !looksLikeBase64AuthPayloadTokenForContext(schemeLow, cand, sawAuthParam, afterComma, tokenCount, followedByComma) {
+		if !spoofedRedactedPrefix && !looksLikeBase64AuthPayloadTokenForContext(schemeLow, cand, sawAuthParam, afterComma, tokenCount, followedByComma) {
 			if afterComma && hasValidLogfmtKeyAfterComma(line, commaPos) {
 				return payloadEnd, commaPos + 1, true, sawAuthParam, tokenCount
 			}
@@ -19900,7 +19922,7 @@ func scanHTTPAuthSchemePayloadEndWithMeta(line string, tokStart, firstTokEnd int
 		}
 		candUnwrapped, _ := unwrapHTTPAuthQuoteToken(cand)
 		eq := strings.IndexByte(candUnwrapped, '=')
-		candIsParam := eq > 0 && eq+1 < len(candUnwrapped) && candUnwrapped[eq+1] != '=' &&
+		candIsParam := !spoofedRedactedPrefix && eq > 0 && eq+1 < len(candUnwrapped) && candUnwrapped[eq+1] != '=' &&
 			isAcceptedHTTPAuthParamForContext(schemeLow, strings.ToLower(candUnwrapped[:eq]), sawAuthParam, afterComma, tokenCount, followedByComma)
 		if tokenCount > 0 && (!candIsParam || !sawAuthParam) {
 			if afterComma && hasValidLogfmtKeyAfterComma(line, commaPos) {
@@ -20001,7 +20023,32 @@ func looksLikeFollowingLogfmtKV(line string, start int) bool {
 		return false
 	}
 	kEnd, incomplete := scanLogfmtKeyEnd(line, start, len(line))
-	return !incomplete && kEnd > start && kEnd < len(line) && line[kEnd] == '='
+	if incomplete || kEnd <= start || kEnd >= len(line) || line[kEnd] != '=' {
+		return false
+	}
+	if kEnd+1 >= len(line) || line[kEnd+1] == ' ' || line[kEnd+1] == '\t' || line[kEnd+1] == ',' || isTrailingLineCR(line, kEnd+1) {
+		return false
+	}
+	return !isTrailingBase64PaddingEqAt(line, kEnd)
+}
+
+func isPlainAlphaNonCredToken(tok string) bool {
+	if _, quoted := unwrapHTTPAuthQuoteToken(tok); quoted {
+		return false
+	}
+	trimmed := strings.TrimRight(tok, ".,;!?")
+	if trimmed == "" || len(trimmed) >= 20 {
+		return false
+	}
+	for k := 0; k < len(trimmed); k++ {
+		c := trimmed[k]
+		if (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '/' || c == '+' || c == '=' || c == ':' ||
+			(c == '.' && k > 0 && k+1 < len(trimmed)) {
+			return false
+		}
+	}
+	return true
 }
 
 func shouldRedactColonHTTPAuthPayload(line string, schemeEnd, vEnd int, isKnownScheme, sawAuthParam bool, tokenCount int) bool {
@@ -20012,7 +20059,7 @@ func shouldRedactColonHTTPAuthPayload(line string, schemeEnd, vEnd int, isKnownS
 		return false
 	}
 	if !isKnownScheme {
-		tokOnly := strings.TrimSpace(line[schemeEnd:vEnd])
+		tokOnly := strings.TrimSpace(strings.TrimLeft(line[schemeEnd:vEnd], " \t,"))
 		if len(tokOnly) == 3 && isAllASCIIDigits(tokOnly) {
 			return false
 		}
@@ -20020,16 +20067,18 @@ func shouldRedactColonHTTPAuthPayload(line string, schemeEnd, vEnd int, isKnownS
 		if strings.HasPrefix(lowTok, "http://") || strings.HasPrefix(lowTok, "https://") {
 			return false
 		}
-		afterWS := vEnd
-		for afterWS < len(line) && (line[afterWS] == ' ' || line[afterWS] == '\t') {
-			afterWS++
-		}
-		if afterWS < len(line) && !isTrailingLineCR(line, afterWS) {
-			b := line[afterWS]
-			isDelim := b == '"' || b == '\'' || b == '\\' || b == ')' || b == '}' || b == ']' ||
-				b == ',' || b == ';' || b == '.' || b == ':'
-			if !isDelim && !looksLikeFollowingLogfmtKV(line, afterWS) {
-				return false
+		if isPlainAlphaNonCredToken(tokOnly) {
+			afterWS := vEnd
+			for afterWS < len(line) && (line[afterWS] == ' ' || line[afterWS] == '\t') {
+				afterWS++
+			}
+			if afterWS < len(line) && !isTrailingLineCR(line, afterWS) {
+				b := line[afterWS]
+				isDelim := b == '"' || b == '\'' || b == '\\' || b == ')' || b == '}' || b == ']' ||
+					b == ',' || b == ';' || b == '.' || b == ':'
+				if !isDelim && !looksLikeFollowingLogfmtKV(line, afterWS) {
+					return false
+				}
 			}
 		}
 	}
@@ -20105,6 +20154,47 @@ func isDirectColonClosingOuterQuoteDelim(line string, afterIdx int, quoteByte by
 	return b == quoteByte
 }
 
+func matchDirectColonQuotedValueEnd(line string, afterIdx int, quoteByte byte, escBS int) (int, bool) {
+	eol := stripSingleTrailingCR(line, len(line))
+	if afterIdx >= eol {
+		return 0, false
+	}
+	var rel int
+	var closeLen int
+	switch {
+	case escBS > 0:
+		rel = findClosingJSONEscapedQuoteWithBS(line[afterIdx:eol], escBS)
+		closeLen = escBS + 1
+	case quoteByte == '"':
+		rel = findClosingDoubleQuoteOnLine(line[afterIdx:eol])
+		closeLen = 1
+	default:
+		rel = strings.IndexByte(line[afterIdx:eol], quoteByte)
+		closeLen = 1
+	}
+	if rel < 0 {
+		return 0, false
+	}
+	innerTrim := strings.TrimSpace(line[afterIdx : afterIdx+rel])
+	if innerTrim == "" {
+		return 0, false
+	}
+	endIdx := afterIdx + rel + closeLen
+	validClose := endIdx >= eol ||
+		isHardIAPTokenDelim(line[endIdx]) ||
+		isEscapedJSONIAPDelim(line, endIdx) ||
+		line[endIdx] == '.' || line[endIdx] == ':'
+	if !validClose {
+		return 0, false
+	}
+	if len(innerTrim) > 1 && innerTrim[len(innerTrim)-1] == '=' {
+		if kEnd, inc := scanLogfmtKeyEnd(innerTrim, 0, len(innerTrim)); !inc && kEnd == len(innerTrim)-1 {
+			return 0, false
+		}
+	}
+	return endIdx, true
+}
+
 func scanDirectColonAuthHeaderTokenEnd(line string, valStart int) int {
 	if valStart >= len(line) || isTrailingLineCR(line, valStart) {
 		return valStart
@@ -20112,6 +20202,11 @@ func scanDirectColonAuthHeaderTokenEnd(line string, valStart int) int {
 	if line[valStart] == '"' || line[valStart] == '\'' {
 		q := line[valStart]
 		if isDirectColonClosingOuterQuoteDelim(line, valStart+1, q, false) {
+			if valStart+1 < len(line) && (line[valStart+1] == ' ' || line[valStart+1] == '\t' || line[valStart+1] == ':') {
+				if endIdx, ok := matchDirectColonQuotedValueEnd(line, valStart+1, q, 0); ok {
+					return endIdx
+				}
+			}
 			return valStart
 		}
 		j := valStart + 1
@@ -20135,6 +20230,11 @@ func scanDirectColonAuthHeaderTokenEnd(line string, valStart int) int {
 		bsCount := k - valStart
 		if bsCount%2 == 1 && k < len(line) && line[k] == '"' {
 			if isDirectColonClosingOuterQuoteDelim(line, k+1, '"', true) {
+				if k+1 < len(line) && (line[k+1] == ' ' || line[k+1] == '\t' || line[k+1] == ':') {
+					if endIdx, ok := matchDirectColonQuotedValueEnd(line, k+1, '"', bsCount); ok {
+						return endIdx
+					}
+				}
 				return valStart
 			}
 			j := k + 1
@@ -20243,8 +20343,43 @@ func isHardIAPTokenDelim(b byte) bool {
 }
 
 func isEscapedJSONIAPDelim(line string, idx int) bool {
-	return idx+1 < len(line) && line[idx] == '\\' &&
-		(line[idx+1] == '"' || line[idx+1] == 'n' || line[idx+1] == 'r' || line[idx+1] == 't')
+	if idx+1 >= len(line) || line[idx] != '\\' {
+		return false
+	}
+	if line[idx+1] == '"' || line[idx+1] == 'n' || line[idx+1] == 'r' || line[idx+1] == 't' {
+		return true
+	}
+	if line[idx+1] == '\\' {
+		k := idx
+		for k < len(line) && line[k] == '\\' {
+			k++
+		}
+		bs := k - idx
+		return k < len(line) && line[k] == '"' && bs%2 == 1
+	}
+	return false
+}
+
+func classifyRedactedPrefixAt(line string, start int) (markerLen int, genuine, spoofed bool) {
+	if start >= len(line) || line[start] != '[' {
+		return 0, false, false
+	}
+	for _, marker := range []string{"[REDACTED_PRIVATE_KEY]", "[REDACTED]"} {
+		if strings.HasPrefix(line[start:], marker) {
+			end := start + len(marker)
+			isValidEnd := end >= len(line) ||
+				isTrailingLineCR(line, end) ||
+				isHardIAPTokenDelim(line[end]) ||
+				isEscapedJSONIAPDelim(line, end) ||
+				((line[end] == '.' || line[end] == ':') &&
+					(end+1 >= len(line) || isTrailingLineCR(line, end+1) || isHardIAPTokenDelim(line[end+1]) || isEscapedJSONIAPDelim(line, end+1)))
+			if isValidEnd {
+				return len(marker), true, false
+			}
+			return len(marker), false, true
+		}
+	}
+	return 0, false, false
 }
 
 func scanDirectColonBracketElems(line string, lineOffset, openBracketIdx int) ([]diagSpan, int) {
@@ -20324,13 +20459,20 @@ func scanDirectColonBracketElems(line string, lineOffset, openBracketIdx int) ([
 	}
 	// Unquoted Go slice elements (e.g. map[x-api-key:[sk_1 sk_2]]).
 	closeBracket := pos
-	switch {
-	case strings.HasPrefix(line[pos:], "[REDACTED_PRIVATE_KEY]"):
-		closeBracket = pos + len("[REDACTED_PRIVATE_KEY]")
-	case strings.HasPrefix(line[pos:], "[REDACTED]"):
-		closeBracket = pos + len("[REDACTED]")
-	}
-	for closeBracket < eol && line[closeBracket] != ']' {
+	for closeBracket < eol {
+		if line[closeBracket] == '[' {
+			if strings.HasPrefix(line[closeBracket:eol], "[REDACTED_PRIVATE_KEY]") {
+				closeBracket += len("[REDACTED_PRIVATE_KEY]")
+				continue
+			}
+			if strings.HasPrefix(line[closeBracket:eol], "[REDACTED]") {
+				closeBracket += len("[REDACTED]")
+				continue
+			}
+		}
+		if line[closeBracket] == ']' {
+			break
+		}
 		closeBracket++
 	}
 	inner := strings.TrimSpace(line[pos:closeBracket])
@@ -20381,27 +20523,11 @@ func collectDirectColonAuthTokenSpansAt(line string, lineOffset, schemeStart int
 		spans, _ := scanDirectColonBracketElems(line, lineOffset, schemeStart+len("Slice("))
 		return spans
 	}
-	alreadyRedacted := false
 	spoofMarkerEnd := -1
-	for _, marker := range []string{"[REDACTED_PRIVATE_KEY]", "[REDACTED]"} {
-		if strings.HasPrefix(line[schemeStart:], marker) {
-			end := schemeStart + len(marker)
-			isValidEnd := end >= len(line) ||
-				isTrailingLineCR(line, end) ||
-				isHardIAPTokenDelim(line[end]) ||
-				isEscapedJSONIAPDelim(line, end) ||
-				((line[end] == '.' || line[end] == ':') &&
-					(end+1 >= len(line) || isTrailingLineCR(line, end+1) || isHardIAPTokenDelim(line[end+1]) || isEscapedJSONIAPDelim(line, end+1)))
-			if isValidEnd {
-				alreadyRedacted = true
-			} else {
-				spoofMarkerEnd = end
-			}
-			break
-		}
-	}
-	if alreadyRedacted {
+	if mLen, genuine, spoofed := classifyRedactedPrefixAt(line, schemeStart); genuine {
 		return nil
+	} else if spoofed {
+		spoofMarkerEnd = schemeStart + mLen
 	}
 	if spoofMarkerEnd < 0 && line[schemeStart] == '[' {
 		spans, _ := scanDirectColonBracketElems(line, lineOffset, schemeStart)
@@ -20501,6 +20627,7 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 	}
 	eol := stripSingleTrailingCR(line, len(line))
 	var spans []diagSpan
+	noMoreCloseParen := false
 	pos := 0
 	for pos < len(line) {
 		rel := strings.IndexByte(line[pos:], ':')
@@ -20538,6 +20665,12 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 			directToken = true
 		case hasSuffixEqualFoldASCII(line, colonIdx, "proxy-authorization"):
 			keyLen = len("proxy-authorization")
+		case hasSuffixEqualFoldASCII(line, colonIdx, "proxy_authorization"):
+			keyLen = len("proxy_authorization")
+		case hasSuffixEqualFoldASCII(line, colonIdx, "x-authorization"):
+			keyLen = len("x-authorization")
+		case hasSuffixEqualFoldASCII(line, colonIdx, "x_authorization"):
+			keyLen = len("x_authorization")
 		case hasSuffixEqualFoldASCII(line, colonIdx, "authorization"):
 			keyLen = len("authorization")
 		default:
@@ -20571,14 +20704,20 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 		// Debug exporter Str(Basic ...) wrapper.
 		if strings.HasPrefix(line[schemeStart:], "Str(") {
 			innerStart := schemeStart + len("Str(")
-			closeParen := strings.IndexByte(line[innerStart:eol], ')')
 			innerEnd := eol
-			if closeParen >= 0 {
-				innerEnd = innerStart + closeParen
+			if !noMoreCloseParen {
+				if closeParen := strings.IndexByte(line[innerStart:eol], ')'); closeParen >= 0 {
+					innerEnd = innerStart + closeParen
+				} else {
+					noMoreCloseParen = true
+				}
 			}
 			if sp, ok := collectHTTPAuthSchemeSpanInSubSlice(line[innerStart:innerEnd], lineOffset+innerStart); ok {
 				spans = append(spans, sp)
-				pos = max(pos, innerEnd)
+				pos = max(pos, sp.end-lineOffset)
+				if innerEnd < eol {
+					pos = max(pos, innerEnd)
+				}
 			}
 			continue
 		}
@@ -20620,6 +20759,16 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 						inQ = b
 						closeBracket++
 						continue
+					}
+					if b == '[' {
+						if strings.HasPrefix(line[closeBracket:eol], "[REDACTED_PRIVATE_KEY]") {
+							closeBracket += len("[REDACTED_PRIVATE_KEY]")
+							continue
+						}
+						if strings.HasPrefix(line[closeBracket:eol], "[REDACTED]") {
+							closeBracket += len("[REDACTED]")
+							continue
+						}
 					}
 					if b == ']' {
 						break
@@ -20685,8 +20834,23 @@ func scanLogfmtUnquotedFieldEnd(line, key string, valStart int, credContext bool
 	}
 	if lastComma < 0 && j > valStart && isHTTPAuthSchemeLogfmtKey(key, credContext) {
 		firstWord := line[valStart:j]
-		if isHTTPAuthSchemeToken(firstWord) || (looksLikeHTTPAuthSchemeWord(firstWord) && !isNonAuthSchemeProseWord(strings.ToLower(firstWord))) {
+		if isHTTPAuthSchemeToken(firstWord) {
 			return scanHTTPAuthSchemePayloadEnd(line, valStart, j)
+		}
+		if looksLikeHTTPAuthSchemeWord(firstWord) {
+			if !isNonAuthSchemeProseWord(strings.ToLower(firstWord)) {
+				return scanHTTPAuthSchemePayloadEnd(line, valStart, j)
+			}
+			afterWS := j
+			for afterWS < len(line) && (line[afterWS] == ' ' || line[afterWS] == '\t') {
+				afterWS++
+			}
+			if afterWS < len(line) && !isTrailingLineCR(line, afterWS) && !looksLikeFollowingLogfmtKV(line, afterWS) {
+				if extEnd, extNext, extComma, sawAuthParam, tokenCount := scanHTTPAuthSchemePayloadEndWithMeta(line, valStart, j); extEnd > j &&
+					(sawAuthParam || (tokenCount == 1 && looksLikeColonHTTPAuthSingleTokenPayload(line, j, extEnd, false))) {
+					return extEnd, extNext, extComma
+				}
+			}
 		}
 	}
 	return j, j, false
@@ -24167,6 +24331,17 @@ func isHandledColonAuthHeaderKeyLow(low string) bool {
 	}
 }
 
+func isSafeYAMLPlaceholderScalar(s string) bool {
+	if !strings.HasPrefix(s, "${") || !strings.HasSuffix(s, "}") {
+		return false
+	}
+	if strings.IndexByte(s, '}') != len(s)-1 || strings.ContainsAny(s, " \t") {
+		return false
+	}
+	inner := s[2 : len(s)-1]
+	return inner != "" && !strings.Contains(inner, ":-") && !strings.Contains(inner, ":=")
+}
+
 func collectYAMLCredentialLineSpans(line string, lineOffset int, enclosingMasks []diagSpan) []diagSpan {
 	if strings.IndexByte(line, ':') < 0 {
 		return nil
@@ -24202,10 +24377,10 @@ func collectYAMLCredentialLineSpans(line string, lineOffset int, enclosingMasks 
 	}
 	key := line[keyStart:i]
 	lowKey := strings.ToLower(key)
+	isNegatedAuthKey := strings.HasPrefix(lowKey, "non_") || strings.HasPrefix(lowKey, "non-") ||
+		strings.Contains(lowKey, ".non_") || strings.Contains(lowKey, ".non-")
 	if isHandledColonAuthHeaderKeyLow(lowKey) ||
-		strings.HasSuffix(lowKey, "_authorization") ||
-		strings.HasSuffix(lowKey, "-authorization") ||
-		classifyNormalizedDiagKeyLeaf(key, false) == overlongKeyMatchAuth ||
+		(isNegatedAuthKey && classifyNormalizedDiagKeyLeaf(key, false) == overlongKeyMatchAuth) ||
 		!isExplicitStandaloneCredentialLogfmtKey(key) {
 		return nil
 	}
@@ -24221,14 +24396,22 @@ func collectYAMLCredentialLineSpans(line string, lineOffset int, enclosingMasks 
 	}
 	first := line[valStart]
 	switch first {
-	case '#', '|', '>', '{', '[', '&', '*':
+	case '#', '|', '>', '{', '&', '*':
 		return nil
+	case '[':
+		if _, _, spoofed := classifyRedactedPrefixAt(line, valStart); !spoofed {
+			return nil
+		}
 	case '"', '\'':
 		q := first
 		innerStart := valStart + 1
 		innerEnd := eol
 		for j := innerStart; j < eol; j++ {
 			if q == '"' && line[j] == '\\' && j+1 < eol {
+				j++
+				continue
+			}
+			if q == '\'' && line[j] == '\'' && j+1 < eol && line[j+1] == '\'' {
 				j++
 				continue
 			}
@@ -24241,8 +24424,7 @@ func collectYAMLCredentialLineSpans(line string, lineOffset int, enclosingMasks 
 			return nil
 		}
 		inner := line[innerStart:innerEnd]
-		if inner == "[REDACTED]" || inner == "[REDACTED_PRIVATE_KEY]" ||
-			(strings.HasPrefix(inner, "${") && strings.HasSuffix(inner, "}") && !strings.ContainsAny(inner, " \t")) {
+		if inner == "[REDACTED]" || inner == "[REDACTED_PRIVATE_KEY]" || isSafeYAMLPlaceholderScalar(inner) {
 			return nil
 		}
 		return []diagSpan{{
@@ -24266,8 +24448,7 @@ func collectYAMLCredentialLineSpans(line string, lineOffset int, enclosingMasks 
 		return nil
 	}
 	val := line[valStart:valEnd]
-	if val == "[REDACTED]" || val == "[REDACTED_PRIVATE_KEY]" ||
-		(strings.HasPrefix(val, "${") && strings.HasSuffix(val, "}") && !strings.ContainsAny(val, " \t")) {
+	if val == "[REDACTED]" || val == "[REDACTED_PRIVATE_KEY]" || isSafeYAMLPlaceholderScalar(val) {
 		return nil
 	}
 	if isBareTokensCounterLogfmtKey(key) && isPureNumericLogfmtCounter(val) {
@@ -24294,10 +24475,121 @@ func isJSONLogMessageKVScanKey(key string) bool {
 	}
 }
 
+func isJSONMsgEscapedWSBefore(s string, idx int, escapedJSON bool) bool {
+	if idx < 2 {
+		return false
+	}
+	prev := s[idx-1]
+	if prev != 'n' && prev != 'r' && prev != 't' {
+		return false
+	}
+	bs := countBackslashesBefore(s, idx-1)
+	if bs == 0 {
+		return false
+	}
+	if escapedJSON {
+		return bs == 1 || bs == 2 || bs%2 == 1
+	}
+	return bs%2 == 1
+}
+
+func isEscapedJSONMsgDelim(s string, idx int, escapedJSON bool) bool {
+	if isEscapedJSONIAPDelim(s, idx) {
+		return true
+	}
+	return escapedJSON && idx+2 < len(s) && s[idx] == '\\' && s[idx+1] == '\\' &&
+		(s[idx+2] == 'n' || s[idx+2] == 'r' || s[idx+2] == 't')
+}
+
+func isJSONMsgUnquotedSepBoundary(inner string, sepIdx int, escapedJSON bool) bool {
+	if sepIdx+1 >= len(inner) {
+		return true
+	}
+	next := inner[sepIdx+1]
+	if next == ' ' || next == '\t' || next == ')' || next == ']' || next == '}' || next == '"' || next == '\'' {
+		return true
+	}
+	if isEscapedJSONMsgDelim(inner, sepIdx+1, escapedJSON) {
+		return true
+	}
+	return hasValidLogfmtKeyAfterComma(inner, sepIdx)
+}
+
+func findBalancedJSONMsgContainerEnd(inner string, start int, escapedJSON bool, budget *int) (int, bool) {
+	if start >= len(inner) || (inner[start] != '[' && inner[start] != '{') {
+		return 0, false
+	}
+	if budget != nil && *budget <= 0 {
+		return 0, false
+	}
+	openB := inner[start]
+	closeB := byte(']')
+	if openB == '{' {
+		closeB = '}'
+	}
+	limit := min(len(inner), start+4096)
+	if budget != nil && start+*budget < limit {
+		limit = start + *budget
+	}
+	depth := 0
+	inEscQuote := false
+	escQuoteBS := 0
+	j := start
+	for j < limit {
+		b := inner[j]
+		if b == '\\' {
+			k := j
+			for k < limit && inner[k] == '\\' {
+				k++
+			}
+			bs := k - j
+			if k < limit && inner[k] == '"' {
+				if inEscQuote {
+					if bs == escQuoteBS || classifyJSONEscapedQuoteBS(bs, escQuoteBS) == jsonEscapedQuoteClose {
+						inEscQuote = false
+						escQuoteBS = 0
+					}
+					j = k + 1
+					continue
+				}
+				validOpen := (!escapedJSON && bs == 1) || (escapedJSON && bs > 1 && isJSONEscapedQuoteBS(bs))
+				if validOpen {
+					inEscQuote = true
+					escQuoteBS = bs
+					j = k + 1
+					continue
+				}
+			}
+			j = k
+			if j < limit {
+				j++
+			}
+			continue
+		}
+		if !inEscQuote {
+			switch b {
+			case openB:
+				depth++
+			case closeB:
+				depth--
+				if depth == 0 {
+					return j + 1, true
+				}
+			}
+		}
+		j++
+	}
+	if budget != nil {
+		*budget = max(0, *budget-(j-start))
+	}
+	return 0, false
+}
+
 func collectKVSecretSpansInJSONMsgSlice(inner string, baseOff int, escapedJSON bool, enclosingMasks []diagSpan) []diagSpan {
 	if strings.IndexByte(inner, '=') < 0 {
 		return nil
 	}
+	containerFailBudget := 4096
 	var spans []diagSpan
 	for i := 0; i < len(inner); {
 		b := inner[i]
@@ -24308,7 +24600,8 @@ func collectKVSecretSpansInJSONMsgSlice(inner string, baseOff int, escapedJSON b
 		if i > 0 {
 			prev := inner[i-1]
 			if prev != ' ' && prev != '\t' && prev != ',' && prev != ';' && prev != '&' &&
-				prev != '?' && prev != '(' && prev != '[' && prev != '{' && prev != ':' {
+				prev != '?' && prev != '(' && prev != '[' && prev != '{' && prev != ':' &&
+				!isJSONMsgEscapedWSBefore(inner, i, escapedJSON) {
 				i++
 				continue
 			}
@@ -24331,38 +24624,110 @@ func collectKVSecretSpansInJSONMsgSlice(inner string, baseOff int, escapedJSON b
 			i = valStart + 1
 			continue
 		}
-		// Skip container openers inside JSON messages (handled by structural scanners, never open multiline state here).
+		// Handle [REDACTED] markers, spoofed [REDACTED]... tokens, and single-line bracketed/braced values.
 		if inner[valStart] == '{' || inner[valStart] == '[' {
-			if mLen, mOK := matchRedactedTokenLenWithDelimAt(inner, valStart, true); mOK {
-				end := valStart + mLen
-				if end >= len(inner) || inner[end] == ' ' || inner[end] == '\t' || inner[end] == ',' ||
-					inner[end] == ';' || inner[end] == '&' || inner[end] == ')' || inner[end] == ']' || inner[end] == '}' || inner[end] == '\\' {
-					i = end
+			if inner[valStart] == '[' {
+				mLen, genuine, spoofed := classifyRedactedPrefixAt(inner, valStart)
+				if spoofed && isEscapedJSONMsgDelim(inner, valStart+mLen, escapedJSON) {
+					genuine = true
+					spoofed = false
+				}
+				if genuine {
+					i = valStart + mLen
 					continue
 				}
-			} else {
-				i = valStart + 1
+				if spoofed {
+					vEnd := valStart + mLen
+					for vEnd < len(inner) {
+						c := inner[vEnd]
+						if c == ' ' || c == '\t' || c == '&' || c == ')' || c == ']' || c == '}' || c == '"' || c == '\'' {
+							break
+						}
+						if (c == ',' || c == ';') && isJSONMsgUnquotedSepBoundary(inner, vEnd, escapedJSON) {
+							break
+						}
+						if c == '\\' && isEscapedJSONMsgDelim(inner, vEnd, escapedJSON) {
+							break
+						}
+						vEnd++
+					}
+					spans = append(spans, diagSpan{
+						start: baseOff + valStart,
+						end:   baseOff + vEnd,
+						kind:  diagSpanCred,
+						repl:  "[REDACTED]",
+					})
+					i = max(valStart+1, vEnd)
+					continue
+				}
+				// Leave JSON auth string arrays (e.g. authorization=["Basic ..."]) to the dedicated auth-array scanner.
+				if isHTTPAuthSchemeLogfmtKey(key, false) {
+					p := valStart + 1
+					for p < len(inner) && (inner[p] == ' ' || inner[p] == '\t') {
+						p++
+					}
+					if p < len(inner) && (inner[p] == '"' || inner[p] == '\\') {
+						i = valStart + 1
+						continue
+					}
+				}
+			}
+			if cEnd, ok := findBalancedJSONMsgContainerEnd(inner, valStart, escapedJSON, &containerFailBudget); ok {
+				if cEnd > valStart+2 {
+					spans = append(spans, diagSpan{
+						start: baseOff + valStart,
+						end:   baseOff + cEnd,
+						kind:  diagSpanCred,
+						repl:  "[REDACTED]",
+					})
+				}
+				i = cEnd
 				continue
 			}
+			// Unclosed opener: advance past opener so any immediate token secret still redacts.
+			valStart++
+			if valStart >= len(inner) {
+				break
+			}
 		}
-		// Escaped quoted value inside JSON string (e.g. password=\"MY_SECRET\").
-		if !escapedJSON && valStart+2 <= len(inner) && inner[valStart] == '\\' && inner[valStart+1] == '"' {
-			qStart := valStart + 2
-			if closeRel := findClosingJSONEscapedQuote(inner[qStart:]); closeRel >= 0 {
-				qEnd := qStart + closeRel
-				if qEnd > qStart {
-					val := inner[qStart:qEnd]
+		// Escaped quoted value inside JSON string (plain JSON: password=\"...\", escaped JSON: password=\\\"...\\\").
+		if inner[valStart] == '\\' {
+			bs := 0
+			for valStart+bs < len(inner) && inner[valStart+bs] == '\\' {
+				bs++
+			}
+			validBS := (!escapedJSON && bs == 1) || (escapedJSON && bs > 1 && isJSONEscapedQuoteBS(bs))
+			if validBS && valStart+bs < len(inner) && inner[valStart+bs] == '"' {
+				qStart := valStart + bs + 1
+				if closeRel := findClosingJSONEscapedQuoteWithBS(inner[qStart:], bs); closeRel >= 0 {
+					qEnd := qStart + closeRel
+					if qEnd > qStart {
+						val := inner[qStart:qEnd]
+						if val != "[REDACTED]" && val != "[REDACTED_PRIVATE_KEY]" {
+							spans = append(spans, diagSpan{
+								start: baseOff + qStart,
+								end:   baseOff + qEnd,
+								kind:  diagSpanCred,
+								repl:  "[REDACTED]",
+							})
+						}
+					}
+					i = qEnd + bs + 1
+					continue
+				}
+				// Unclosed escaped quote: fail closed across qStart..len(inner).
+				if len(inner) > qStart {
+					val := inner[qStart:]
 					if val != "[REDACTED]" && val != "[REDACTED_PRIVATE_KEY]" {
 						spans = append(spans, diagSpan{
 							start: baseOff + qStart,
-							end:   baseOff + qEnd,
+							end:   baseOff + len(inner),
 							kind:  diagSpanCred,
 							repl:  "[REDACTED]",
 						})
 					}
 				}
-				i = qEnd + 2
-				continue
+				break
 			}
 		}
 		// Single-quoted value inside JSON string (e.g. password='MY_SECRET').
@@ -24384,6 +24749,18 @@ func collectKVSecretSpansInJSONMsgSlice(inner string, baseOff int, escapedJSON b
 				i = qEnd + 1
 				continue
 			}
+			if len(inner) > qStart {
+				val := inner[qStart:]
+				if val != "[REDACTED]" && val != "[REDACTED_PRIVATE_KEY]" {
+					spans = append(spans, diagSpan{
+						start: baseOff + qStart,
+						end:   baseOff + len(inner),
+						kind:  diagSpanCred,
+						repl:  "[REDACTED]",
+					})
+				}
+			}
+			break
 		}
 		// Unquoted value inside JSON string.
 		vEnd := valStart
@@ -24394,15 +24771,37 @@ func collectKVSecretSpansInJSONMsgSlice(inner string, baseOff int, escapedJSON b
 				j++
 			}
 			firstWord := inner[valStart:j]
-			if j > valStart && (isHTTPAuthSchemeToken(firstWord) || (looksLikeHTTPAuthSchemeWord(firstWord) && !isNonAuthSchemeProseWord(strings.ToLower(firstWord)))) {
+			switch {
+			case j > valStart && isHTTPAuthSchemeToken(firstWord):
 				vEnd, _, _ = scanHTTPAuthSchemePayloadEnd(inner, valStart, j)
-			} else {
+			case j > valStart && looksLikeHTTPAuthSchemeWord(firstWord):
+				if !isNonAuthSchemeProseWord(strings.ToLower(firstWord)) {
+					vEnd, _, _ = scanHTTPAuthSchemePayloadEnd(inner, valStart, j)
+				} else {
+					vEnd = j
+					afterWS := j
+					for afterWS < len(inner) && (inner[afterWS] == ' ' || inner[afterWS] == '\t') {
+						afterWS++
+					}
+					if afterWS < len(inner) && !looksLikeFollowingLogfmtKV(inner, afterWS) {
+						if extEnd, _, _, sawAuthParam, tokenCount := scanHTTPAuthSchemePayloadEndWithMeta(inner, valStart, j); extEnd > j &&
+							(sawAuthParam || (tokenCount == 1 && looksLikeColonHTTPAuthSingleTokenPayload(inner, j, extEnd, false))) {
+							vEnd = extEnd
+						}
+					}
+				}
+			default:
 				vEnd = j
 			}
 		} else {
-			for vEnd < len(inner) && inner[vEnd] != ' ' && inner[vEnd] != '\t' && inner[vEnd] != '&' &&
-				inner[vEnd] != ';' && inner[vEnd] != ',' && inner[vEnd] != ')' && inner[vEnd] != ']' &&
-				inner[vEnd] != '}' && inner[vEnd] != '\\' && inner[vEnd] != '"' && inner[vEnd] != '\'' {
+			for vEnd < len(inner) {
+				c := inner[vEnd]
+				if c == ' ' || c == '\t' || c == '&' || c == ')' || c == ']' || c == '}' || c == '\\' || c == '"' || c == '\'' {
+					break
+				}
+				if (c == ',' || c == ';') && isJSONMsgUnquotedSepBoundary(inner, vEnd, escapedJSON) {
+					break
+				}
 				vEnd++
 			}
 		}
@@ -24474,6 +24873,10 @@ func collectJSONLogMessageKVSecretSpansInLine(line string, lineOffset int, enclo
 			valStart := valOpen + 2
 			closeRel := findClosingJSONEscapedQuote(line[valStart:eol])
 			if closeRel < 0 {
+				if kvSpans := collectKVSecretSpansInJSONMsgSlice(line[valStart:eol], lineOffset+valStart, true, enclosingMasks); len(kvSpans) > 0 {
+					spans = append(spans, kvSpans...)
+				}
+				pos = eol
 				continue
 			}
 			valEnd := valStart + closeRel
@@ -24489,6 +24892,10 @@ func collectJSONLogMessageKVSecretSpansInLine(line string, lineOffset int, enclo
 		valStart := valOpen + 1
 		closeRel := findClosingDoubleQuoteOnLine(line[valStart:eol])
 		if closeRel < 0 {
+			if kvSpans := collectKVSecretSpansInJSONMsgSlice(line[valStart:eol], lineOffset+valStart, false, enclosingMasks); len(kvSpans) > 0 {
+				spans = append(spans, kvSpans...)
+			}
+			pos = eol
 			continue
 		}
 		valEnd := valStart + closeRel

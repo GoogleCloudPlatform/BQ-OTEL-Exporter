@@ -71636,56 +71636,14 @@ func TestCollectorIssue204FollowUps(t *testing.T) {
 }
 
 func TestCollectorIssue213FollowUps(t *testing.T) {
-	assertParity := func(t *testing.T, name, input string, forbidden, required []string) {
-		t.Helper()
-		t.Run(name, func(t *testing.T) {
-			direct := sanitizeCollectorDiagnosticsWithExporterID(input, nil, nil)
-			for _, bad := range forbidden {
-				if strings.Contains(direct, bad) {
-					t.Fatalf("direct leaked %q:\n%s", bad, direct)
-				}
-			}
-			for _, want := range required {
-				if !strings.Contains(direct, want) {
-					t.Fatalf("direct missing %q:\n%s", want, direct)
-				}
-			}
-			// Idempotency check on direct output.
-			doubleDirect := sanitizeCollectorDiagnosticsWithExporterID(direct, nil, nil)
-			if doubleDirect != direct {
-				t.Fatalf("direct redaction not idempotent:\nfirst:  %q\nsecond: %q", direct, doubleDirect)
-			}
-			steps := []int{0, 1, 7, 64, 4096}
-			if len(input) > 64*1024 {
-				steps = []int{0, 64, 4096}
-			}
-			for _, step := range diagParityChunkSteps(len(input), steps) {
-				var buf boundedDiagBuffer
-				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
-				writeDiagBoundaryChunks(t, &buf, input, step)
-				got := buf.String()
-				for _, bad := range forbidden {
-					if strings.Contains(got, bad) {
-						t.Fatalf("stream(step=%d) leaked %q:\n%s", step, bad, got)
-					}
-				}
-				for _, want := range required {
-					if !strings.Contains(got, want) {
-						t.Fatalf("stream(step=%d) missing %q:\n%s", step, want, got)
-					}
-				}
-			}
-		})
-	}
-
 	assertExactParity := func(t *testing.T, name, input, want string) {
 		t.Helper()
 		t.Run(name, func(t *testing.T) {
-			direct := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(input, nil, nil), "\n")
+			direct := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(input, nil, nil), "\r\n")
 			if direct != want {
 				t.Fatalf("direct = %q, want %q", direct, want)
 			}
-			doubleDirect := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(direct+"\n", nil, nil), "\n")
+			doubleDirect := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(direct+"\n", nil, nil), "\r\n")
 			if doubleDirect != want {
 				t.Fatalf("double-sanitized direct = %q, want %q", doubleDirect, want)
 			}
@@ -71945,12 +71903,11 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 				"-> http.request.header.x-goog-iap-jwt-assertion: Str([REDACTED])\n"+
 				"-> http.request.header.x-goog-iap-jwt-assertion: Slice([])",
 		)
-		assertParity(
+		assertExactParity(
 			t,
 			"iap_debug_slice_inside_json_escaped",
 			`{"msg":"x-goog-iap-jwt-assertion: Slice([\"eyJhbGciOiJFUzI1NiJ9.payload.sig_esc_slice\"])","component":"bq"}`+"\n",
-			[]string{"eyJhbGciOiJFUzI1NiJ9", "sig_esc_slice"},
-			[]string{`Slice([\"[REDACTED]\"])`, `"component":"bq"`},
+			`{"msg":"x-goog-iap-jwt-assertion: Slice([\"[REDACTED]\"])","component":"bq"}`,
 		)
 	})
 
@@ -71971,14 +71928,15 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 				"authorization:[[REDACTED]]\n"+
 				"map[proxy-authorization:[[REDACTED]] host:[example.com]]",
 		)
-		assertParity(
+		assertExactParity(
 			t,
 			"json_array_under_http_request_header_authorization",
 			`{"http.request.header.authorization":["Basic dTpwdw==","other"],"component":"bq"}`+"\n"+
 				"{\"http.request.header.authorization\":[\n  \"other\",\n  \"Basic dTpwdw==\"\n],\"component\":\"bq\"}\n"+
 				`level=info msg="{\"http.request.header.authorization\":[\"Basic dTpwdw==\",\"other\"]}" component=bq`+"\n",
-			[]string{"dTpwdw=="},
-			[]string{`"[REDACTED]","other"`, `"component":"bq"`, `component=bq`},
+			`{"http.request.header.authorization":["[REDACTED]","other"],"component":"bq"}`+"\n"+
+				"{\"http.request.header.authorization\":[\n  \"other\",\n  \"[REDACTED]\"\n],\"component\":\"bq\"}\n"+
+				`level=info msg="{\"http.request.header.authorization\":[\"[REDACTED]\",\"other\"]}" component=bq`,
 		)
 		assertExactParity(
 			t,
@@ -71988,22 +71946,15 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			"payload=[REDACTED] component=bq\n"+
 				`{"msg":"loaded [REDACTED]","component":"bq"}`,
 		)
-		assertParity(
+		assertExactParity(
 			t,
 			"custom_http_request_header_token_case_insensitive",
 			"level=info http.request.header.token=TOK_LOW_1 http.request.header.Token=TOK_MIX_2 HTTP.REQUEST.HEADER.TOKEN=TOK_UP_3 component=bq\n"+
 				`{"http.request.header.token":"TOK_JSON_1","http.request.header.Token":["TOK_JSON_ARR"],"component":"bq"}`+"\n"+
 				"level=info token=standalone_tok_preserved component=bq\n",
-			[]string{"TOK_LOW_1", "TOK_MIX_2", "TOK_UP_3", "TOK_JSON_1", "TOK_JSON_ARR"},
-			[]string{
-				"http.request.header.token=[REDACTED]",
-				"http.request.header.Token=[REDACTED]",
-				"HTTP.REQUEST.HEADER.TOKEN=[REDACTED]",
-				`"http.request.header.token":"[REDACTED]"`,
-				`"http.request.header.Token":["[REDACTED]"]`,
-				"token=standalone_tok_preserved",
-				"component=bq",
-			},
+			"level=info http.request.header.token=[REDACTED] http.request.header.Token=[REDACTED] HTTP.REQUEST.HEADER.TOKEN=[REDACTED] component=bq\n"+
+				`{"http.request.header.token":"[REDACTED]","http.request.header.Token":["[REDACTED]"],"component":"bq"}`+"\n"+
+				"level=info token=standalone_tok_preserved component=bq",
 		)
 		assertExactParity(
 			t,
@@ -72090,13 +72041,26 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			"Authorization:\n  Basic dTpwdw==\n",
 			"Authorization:\n  [REDACTED]",
 		)
-		assertParity(
-			t,
-			"folded_authorization_basic_crlf",
-			"Authorization:\r\n  Basic dTpwdw==\r\n",
-			[]string{"dTpwdw=="},
-			[]string{"Authorization:", "  [REDACTED]"},
-		)
+		t.Run("folded_authorization_basic_crlf", func(t *testing.T) {
+			const input = "Authorization:\r\n  Basic dTpwdw==\r\n"
+			const wantDirect = "Authorization:\r\n  [REDACTED]\r\n"
+			const wantStream = "Authorization:\n  [REDACTED]"
+			direct := sanitizeCollectorDiagnosticsWithExporterID(input, nil, nil)
+			if direct != wantDirect {
+				t.Fatalf("direct = %q, want %q", direct, wantDirect)
+			}
+			if doubleDirect := sanitizeCollectorDiagnosticsWithExporterID(direct, nil, nil); doubleDirect != wantDirect {
+				t.Fatalf("double-sanitized direct = %q, want %q", doubleDirect, wantDirect)
+			}
+			for _, step := range []int{0, 1, 7, 64, 4096} {
+				var buf boundedDiagBuffer
+				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+				writeDiagBoundaryChunks(t, &buf, input, step)
+				if got := buf.String(); got != wantStream {
+					t.Fatalf("stream(step=%d) = %q, want %q", step, got, wantStream)
+				}
+			}
+		})
 		assertExactParity(
 			t,
 			"folded_proxy_authorization_digest",
@@ -72109,6 +72073,277 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			"Authorization:\n  Envoy ext_authz denied the request\n",
 			"Authorization:\n  Envoy ext_authz denied the request",
 		)
+	})
+
+	t.Run("review_round2_regressions", func(t *testing.T) {
+		t.Run("unknown_scheme_credential_with_trailing_text", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"splunk_uuid_followed_by_prose",
+				"Authorization: Splunk 7c2a8e4f-1b3d-4e5f-9a8b-0c1d2e3f4a5b rejected by HEC\n",
+				"Authorization: [REDACTED] rejected by HEC",
+			)
+			assertExactParity(
+				t,
+				"api_token_dotted_followed_by_parenthetical",
+				`msg="retry with Authorization: Api-Token dt0c01.ST2EY72KQINMH574WMNVI7YN.G3DFPBEJYMODIDAEX454M7 (from env)"`+"\n",
+				`msg="retry with Authorization: [REDACTED] (from env)"`,
+			)
+			assertExactParity(
+				t,
+				"splunk_uuid_followed_by_user_agent",
+				"Authorization: Splunk 7c2a8e4f-1b3d-4e5f-9a8b-0c1d2e3f4a5b User-Agent: otelcol\n",
+				"Authorization: [REDACTED] User-Agent: otelcol",
+			)
+			assertExactParity(
+				t,
+				"folded_splunk_uuid_followed_by_prose",
+				"Authorization:\n  Splunk 7c2a8e4f-1b3d-4e5f-9a8b-0c1d2e3f4a5b rejected\n",
+				"Authorization:\n  [REDACTED] rejected",
+			)
+			assertExactParity(
+				t,
+				"unknown_scheme_plain_alpha_prose_still_preserved",
+				"Authorization: CustomScheme eFoo rejected by policy\n",
+				"Authorization: CustomScheme eFoo rejected by policy",
+			)
+		})
+
+		t.Run("redacted_prefix_spoofing_in_http_auth_payload", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"colon_basic_redacted_spoof_dot_colon_underscore_backslash_and_b64",
+				"Authorization: Basic [REDACTED].MY_REAL_BASIC_SECRET_213\n"+
+					"Authorization: Basic [REDACTED]:MY_REAL_BASIC_SECRET_213\n"+
+					"Authorization: Basic [REDACTED]_MY_REAL_BASIC_SECRET_213\n"+
+					`Authorization: Basic [REDACTED]\MY_REAL_BASIC_SECRET_213`+"\n"+
+					"Authorization: Basic [REDACTED].dTpwdw==\n"+
+					"Authorization: Basic [REDACTED]\n"+
+					"Authorization: Basic [REDACTED].\n",
+				"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: Basic [REDACTED]\n"+
+					"Authorization: Basic [REDACTED].",
+			)
+			assertExactParity(
+				t,
+				"logfmt_authorization_basic_redacted_spoof",
+				"level=info authorization=Basic [REDACTED].MY_REAL_BASIC_SECRET_213 component=bq\n",
+				"level=info authorization=[REDACTED] component=bq",
+			)
+			assertExactParity(
+				t,
+				"debug_slice_basic_redacted_spoof",
+				"-> http.request.header.authorization: Slice([\"Basic [REDACTED].MY_REAL_BASIC_SECRET_213\"])\n",
+				"-> http.request.header.authorization: Slice([\"[REDACTED]\"])",
+			)
+		})
+
+		t.Run("json_msg_kv_escapes_unclosed_spoof_containers_and_commas", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"json_msg_escaped_newline_before_password",
+				`{"level":"error","msg":"connect failed\npassword=JSON_ESC_NL_PW_213\nhost=db","component":"bq"}`+"\n",
+				`{"level":"error","msg":"connect failed\npassword=[REDACTED]\nhost=db","component":"bq"}`,
+			)
+			assertExactParity(
+				t,
+				"escaped_json_msg_double_escaped_newline_before_password",
+				`level=error msg="{\"msg\":\"connect failed\\npassword=ESC_NL_PW_213\\nhost=db\"}" component=bq`+"\n",
+				`level=error msg="{\"msg\":\"connect failed\\npassword=[REDACTED]\\nhost=db\"}" component=bq`,
+			)
+			assertExactParity(
+				t,
+				"escaped_json_msg_quoted_password",
+				`level=error msg="{\"msg\":\"connect failed: password=\\\"ESCAPED_JSON_PW_213\\\" host=db\"}" component=bq`+"\n",
+				`level=error msg="{\"msg\":\"connect failed: password=\\\"[REDACTED]\\\" host=db\"}" component=bq`,
+			)
+			assertExactParity(
+				t,
+				"json_msg_unclosed_escaped_and_single_quoted_password",
+				`{"msg":"connect failed: password=\"UNCLOSED_PW_213"}`+"\n"+
+					`{"msg":"connect failed: password='UNCLOSED_SQ_213"}`+"\n",
+				`{"msg":"connect failed: password=\"[REDACTED]"}`+"\n"+
+					`{"msg":"connect failed: password='[REDACTED]"}`,
+			)
+			assertExactParity(
+				t,
+				"multiline_unclosed_json_msg_password",
+				"{\"level\":\"error\",\"msg\":\"connect failed: password=MULTILINE_JSON_PW_213\nretry later\",\"component\":\"bq\"}\n",
+				"{\"level\":\"error\",\"msg\":\"connect failed: password=[REDACTED]\nretry later\",\"component\":\"bq\"}",
+			)
+			assertExactParity(
+				t,
+				"json_msg_redacted_spoof_and_single_line_containers",
+				`{"msg":"password=[REDACTED].SPOOF_JSON_PW_213 host=db"}`+"\n"+
+					`{"msg":"password=[REDACTED]_SPOOF_JSON_PW_213 host=db"}`+"\n"+
+					`{"msg":"password=[REDACTED] host=db"}`+"\n"+
+					`{"msg":"password=[SECRET_IN_BRACKETS] host=db"}`+"\n"+
+					`{"msg":"password={SECRET_IN_BRACES} host=db"}`+"\n",
+				`{"msg":"password=[REDACTED] host=db"}`+"\n"+
+					`{"msg":"password=[REDACTED] host=db"}`+"\n"+
+					`{"msg":"password=[REDACTED] host=db"}`+"\n"+
+					`{"msg":"password=[REDACTED] host=db"}`+"\n"+
+					`{"msg":"password=[REDACTED] host=db"}`,
+			)
+			assertExactParity(
+				t,
+				"json_msg_unquoted_password_with_interior_comma_vs_kv_comma",
+				`{"msg":"connect failed: password=Sup3r,Secret host=db"}`+"\n"+
+					`{"msg":"connect failed: password=Sup3r,host=db"}`+"\n"+
+					`{"msg":"connect failed: password=Sup3r;host=db"}`+"\n",
+				`{"msg":"connect failed: password=[REDACTED] host=db"}`+"\n"+
+					`{"msg":"connect failed: password=[REDACTED],host=db"}`+"\n"+
+					`{"msg":"connect failed: password=[REDACTED];host=db"}`,
+			)
+		})
+
+		t.Run("go_map_authorization_with_embedded_redacted_bracket", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"go_map_authorization_embedded_redacted_before_basic",
+				"map[authorization:[[REDACTED] Basic dTpwdw==] host:[example.com]]\n"+
+					"map[authorization:[Bearer [REDACTED] Basic dTpwdw==] host:[example.com]]\n"+
+					"map[x-api-key:[[REDACTED] sk_second_213] host:[example.com]]\n",
+				"map[authorization:[[REDACTED] [REDACTED]] host:[example.com]]\n"+
+					"map[authorization:[Bearer [REDACTED] [REDACTED]] host:[example.com]]\n"+
+					"map[x-api-key:[[REDACTED]] host:[example.com]]",
+			)
+		})
+
+		t.Run("yaml_single_quote_placeholder_and_auth_key_variants", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"yaml_doubled_single_quote_escape",
+				"exporters:\n  postgres:\n    password: 'p''SECRET_AFTER_QUOTE_213'\n",
+				"exporters:\n  postgres:\n    password: '[REDACTED]'",
+			)
+			assertExactParity(
+				t,
+				"yaml_placeholder_bypass_and_default_values",
+				"exporters:\n  postgres:\n"+
+					"    password: ${PREFIX}LITERAL_SECRET_213${SUFFIX}\n"+
+					"    api_key: \"${PREFIX}QUOTED_SECRET_213${SUFFIX}\"\n"+
+					"    secret: ${env:X:-hunter2}\n"+
+					"    access_token: ${env:Y:=hunter3}\n"+
+					"    passphrase: ${env:SAFE_ENV_REF}\n",
+				"exporters:\n  postgres:\n"+
+					"    password: [REDACTED]\n"+
+					"    api_key: \"[REDACTED]\"\n"+
+					"    secret: [REDACTED]\n"+
+					"    access_token: [REDACTED]\n"+
+					"    passphrase: ${env:SAFE_ENV_REF}",
+			)
+			assertExactParity(
+				t,
+				"yaml_and_colon_proxy_underscore_and_x_authorization_vs_non_authorization",
+				"headers:\n"+
+					"  proxy_authorization: Basic dTpwdw==\n"+
+					"  x-authorization: raw_xauth_secret_213\n"+
+					`{"msg":"proxy_authorization: Basic dTpwdw== x-authorization: Basic Zjpi"}`+"\n"+
+					"non_authorization: keep_me\n",
+				"headers:\n"+
+					"  proxy_authorization: [REDACTED]\n"+
+					"  x-authorization: [REDACTED]\n"+
+					`{"msg":"proxy_authorization: [REDACTED] x-authorization: [REDACTED]"}`+"\n"+
+					"non_authorization: keep_me",
+			)
+		})
+
+		t.Run("data_uri_bare_utf8_charset_vs_volume_mount", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"data_uri_utf8_redacted_and_volume_mount_preserved",
+				"data:image/svg+xml;utf8,SECRET_SVG_213\n"+
+					"data:text/plain;utf8,SECRET_TXT_213\n"+
+					"data:text/plain;utf-8,SECRET_UTF8_213\n"+
+					"level=info msg=\"volume mounts: data:/var/lib/otelcol,ro\" component=bq\n",
+				"[REDACTED]\n"+
+					"[REDACTED]\n"+
+					"[REDACTED]\n"+
+					"level=info msg=\"volume mounts: data:/var/lib/otelcol,ro\" component=bq",
+			)
+		})
+
+		t.Run("unclosed_authorization_str_linear_scaling", func(t *testing.T) {
+			smallLine := strings.Repeat("authorization: Str(foo ", 500) + "\n"
+			largeLine := strings.Repeat("authorization: Str(foo ", 4000) + "\n"
+			_ = collectColonHTTPAuthSchemeSpansInLine(smallLine, 0, nil)
+			_ = collectColonHTTPAuthSchemeSpansInLine(largeLine, 0, nil)
+			trials := 5
+			if raceDetectorEnabled {
+				trials = 2
+			}
+			bestSmall := time.Duration(1<<62 - 1)
+			bestLarge := time.Duration(1<<62 - 1)
+			for range trials {
+				t0 := time.Now()
+				if sp := collectColonHTTPAuthSchemeSpansInLine(smallLine, 0, nil); len(sp) != 0 {
+					t.Fatalf("unexpected spans on benign unclosed Str(: %d", len(sp))
+				}
+				if d := time.Since(t0); d < bestSmall {
+					bestSmall = d
+				}
+				t1 := time.Now()
+				if sp := collectColonHTTPAuthSchemeSpansInLine(largeLine, 0, nil); len(sp) != 0 {
+					t.Fatalf("unexpected spans on large benign unclosed Str(: %d", len(sp))
+				}
+				if d := time.Since(t1); d < bestLarge {
+					bestLarge = d
+				}
+			}
+			ratio := (float64(bestLarge.Nanoseconds()) / 4000.0) / max(1.0, float64(bestSmall.Nanoseconds())/500.0)
+			t.Logf("unclosed authorization: Str( scaling: 500=%v 4000=%v (per-occ ratio=%.2fx)", bestSmall, bestLarge, ratio)
+			if bestLarge > 15*time.Millisecond && ratio > 3.5 {
+				t.Fatalf("unclosed authorization: Str( super-linear: 500=%v 4000=%v (ratio=%.2fx > 3.50x)", bestSmall, bestLarge, ratio)
+			}
+			// Also verify repeated unclosed Str(Basic ...) redacts every occurrence.
+			assertExactParity(
+				t,
+				"repeated_unclosed_str_basic_redacts_all",
+				"authorization: Str(Basic dTpwdw== authorization: Str(Basic Zjpi\n",
+				"authorization: Str([REDACTED] authorization: Str([REDACTED]",
+			)
+		})
+
+		t.Run("authorization_decision_word_followed_by_credential", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"authorization_none_with_b64_payload_vs_response_kv",
+				"level=info authorization=none dTpwdw== component=bq\n"+
+					"level=info authorization=none Zm9vYg= component=bq\n"+
+					"level=info authorization=none response=403 component=bq\n"+
+					`{"msg":"authorization=none dTpwdw== component=bq"}`+"\n",
+				"level=info authorization=[REDACTED] component=bq\n"+
+					"level=info authorization=[REDACTED] component=bq\n"+
+					"level=info authorization=[REDACTED] response=403 component=bq\n"+
+					`{"msg":"authorization=[REDACTED] component=bq"}`,
+			)
+		})
+
+		t.Run("direct_colon_quoted_value_leading_space_or_colon", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"x_api_key_quoted_leading_space_and_colon_vs_empty_framing",
+				`X-Api-Key: " sk_secret"`+"\n"+
+					`X-Api-Key: ":sk_secret"`+"\n"+
+					`{"msg":"X-Api-Key: \" sk_secret\"","component":"bq"}`+"\n"+
+					`{"msg":"X-Api-Key: \":sk_secret\"","component":"bq"}`+"\n"+
+					`level=info msg="X-Goog-Iap-Jwt-Assertion: " component="bq"`+"\n"+
+					`level=info msg="X-Goog-Iap-Jwt-Assertion: " component=bq`+"\n"+
+					`{"msg":"X-Goog-Iap-Jwt-Assertion: ","component":"bq"}`+"\n",
+				"X-Api-Key: [REDACTED]\n"+
+					"X-Api-Key: [REDACTED]\n"+
+					`{"msg":"X-Api-Key: [REDACTED]","component":"bq"}`+"\n"+
+					`{"msg":"X-Api-Key: [REDACTED]","component":"bq"}`+"\n"+
+					`level=info msg="X-Goog-Iap-Jwt-Assertion: " component="bq"`+"\n"+
+					`level=info msg="X-Goog-Iap-Jwt-Assertion: " component=bq`+"\n"+
+					`{"msg":"X-Goog-Iap-Jwt-Assertion: ","component":"bq"}`,
+			)
+		})
 	})
 }
 
