@@ -8289,6 +8289,288 @@ func stripLeadingShellCompoundIntroducers(words []string) []string {
 	return out
 }
 
+// stripLeadingShellFunctionHeader peels a single-line function declaration
+// header (e.g., `enter() {`, `enter () {`, `enter(){`, `function enter {`,
+// `function enter() {`) so commands on the same line as the function header
+// are still inspected by shellCommandHead and shellCommandSetsEnvVar.
+func stripLeadingShellFunctionHeader(words []string) []string {
+	out := stripLeadingShellCompoundIntroducers(words)
+	if len(out) == 0 || !isShellFunctionHeader(out) {
+		return out
+	}
+	if out[0] == "function" {
+		out = out[1:]
+		if len(out) == 0 {
+			return out
+		}
+	}
+	w0 := out[0]
+	switch {
+	case strings.Contains(w0, "(){"):
+		_, after, _ := strings.Cut(w0, "(){")
+		if after != "" {
+			out[0] = after
+		} else {
+			out = out[1:]
+		}
+	case strings.Contains(w0, "()("):
+		_, after, _ := strings.Cut(w0, "()(")
+		if after != "" {
+			out[0] = after
+		} else {
+			out = out[1:]
+		}
+	case strings.HasSuffix(w0, "()"):
+		out = out[1:]
+	default:
+		// `function name ...` or `name () ...`
+		out = out[1:]
+		if len(out) > 0 {
+			switch {
+			case out[0] == "()":
+				out = out[1:]
+			case strings.HasPrefix(out[0], "(){"):
+				if after := strings.TrimPrefix(out[0], "(){"); after != "" {
+					out[0] = after
+				} else {
+					out = out[1:]
+				}
+			case strings.HasPrefix(out[0], "()("):
+				if after := strings.TrimPrefix(out[0], "()("); after != "" {
+					out[0] = after
+				} else {
+					out = out[1:]
+				}
+			}
+		}
+	}
+	return stripLeadingShellCompoundIntroducers(out)
+}
+
+func stripShellCommandWrappers(words []string) []string {
+	idx := 0
+	for idx < len(words) {
+		switch words[idx] {
+		case "builtin":
+			idx++
+		case "command":
+			idx++
+			for idx < len(words) && strings.HasPrefix(words[idx], "-") && words[idx] != "--" {
+				idx++
+			}
+			if idx < len(words) && words[idx] == "--" {
+				idx++
+			}
+		default:
+			return words[idx:]
+		}
+	}
+	return nil
+}
+
+func isNegatedShellCommand(cmd string) bool {
+	words := shellWords(cmd)
+	for _, w := range words {
+		switch w {
+		case "!":
+			return true
+		case "then", "do", "else", "elif", "{", "(":
+			continue
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// stripShellCaseArmPrefix handles `case <word> in` headers (including single-
+// line `case "$E" in pull_request) exit 0`) and strips any leading unquoted
+// `<pattern>)` prefix when inside a `case` block so the arm body is visible to
+// control-flow, head, and env-var inspection.
+func stripShellCaseArmPrefix(cmd string, inCase bool) (body string, enteredCase bool) {
+	s := strings.TrimSpace(cmd)
+	if s == "" {
+		return "", false
+	}
+	words := stripLeadingShellCompoundIntroducers(shellWords(s))
+	if len(words) > 0 && words[0] == "case" {
+		enteredCase = true
+		// Locate unquoted `case <word> in` and inspect any remainder on the
+		// same simple command (single-line `case "$E" in pat) cmd`).
+		rest, ok := extractAfterCaseIn(s)
+		if !ok || rest == "" {
+			return "", true
+		}
+		s = rest
+		inCase = true
+	}
+	if !inCase {
+		return s, enteredCase
+	}
+	bodyWords := stripLeadingShellCompoundIntroducers(shellWords(s))
+	if len(bodyWords) > 0 {
+		switch bodyWords[0] {
+		case "esac", "if", "for", "while", "until", "select", "case", "then", "do", "else", "elif", "fi", "done":
+			return s, enteredCase
+		}
+		if shellControlKeyword(bodyWords[0]) != "" {
+			return s, enteredCase
+		}
+	}
+	// Strip leading unquoted `<pattern>)` (supporting optional leading `(` in
+	// `(pat) cmd` and ignoring `$(...)`, `<(...)`, `>(...)`, `=(...)`, and `()`).
+	inSingle := false
+	inDouble := false
+	escaped := false
+	substDepth := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case '\\':
+			escaped = true
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '$', '<', '>', '=':
+			if i+1 < len(s) && s[i+1] == '(' {
+				substDepth++
+				i++
+			}
+		case '(':
+			if substDepth > 0 {
+				substDepth++
+				continue
+			}
+			if i+1 < len(s) && s[i+1] == ')' {
+				i++
+				continue
+			}
+			// Optional leading `(` at start of case pattern does not enter
+			// substDepth so its matching `)` closes the pattern.
+			if i > 0 {
+				substDepth++
+			}
+		case ')':
+			if substDepth > 0 {
+				substDepth--
+				continue
+			}
+			return strings.TrimSpace(s[i+1:]), enteredCase
+		}
+	}
+	return s, enteredCase
+}
+
+// extractAfterCaseIn scans an unquoted `case <word> in <rest>` command and
+// returns the trimmed remainder after the `in` keyword.
+func extractAfterCaseIn(cmd string) (string, bool) {
+	inSingle := false
+	inDouble := false
+	escaped := false
+	wordCount := 0
+	wordStart := -1
+	inToken := false
+	seenCase := false
+
+	flushToken := func(end int) (string, bool) {
+		if !inToken {
+			return "", false
+		}
+		tok := cmd[wordStart:end]
+		inToken = false
+		if !seenCase {
+			switch tok {
+			case "then", "do", "else", "elif", "!", "{", "(":
+				return "", false
+			case "case":
+				seenCase = true
+				wordCount = 1
+				return "", false
+			default:
+				return "", false
+			}
+		}
+		wordCount++
+		if wordCount == 3 && tok == "in" {
+			return strings.TrimSpace(cmd[end:]), true
+		}
+		return "", false
+	}
+
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case ' ', '\t':
+			if rest, ok := flushToken(i); ok {
+				return rest, true
+			}
+		case '\\':
+			if !inToken {
+				wordStart = i
+				inToken = true
+			}
+			escaped = true
+		case '\'':
+			if !inToken {
+				wordStart = i
+				inToken = true
+			}
+			inSingle = true
+		case '"':
+			if !inToken {
+				wordStart = i
+				inToken = true
+			}
+			inDouble = true
+		default:
+			if !inToken {
+				wordStart = i
+				inToken = true
+			}
+		}
+	}
+	return flushToken(len(cmd))
+}
+
 func shellControlKeyword(word string) string {
 	switch {
 	case word == "if" || strings.HasPrefix(word, "if("):
@@ -8311,33 +8593,20 @@ func shellControlKeyword(word string) string {
 }
 
 func shellCommandHead(cmd string) string {
-	words := stripLeadingShellCompoundIntroducers(shellWords(cmd))
+	words := stripLeadingShellFunctionHeader(shellWords(cmd))
 	idx := 0
 	for idx < len(words) && isShellEnvAssignment(words[idx]) {
 		idx++
 	}
-	// Strip leading `builtin` or `command [-p|-v|-V]` wrappers.
-	for idx < len(words) {
-		switch words[idx] {
-		case "builtin":
-			idx++
-		case "command":
-			idx++
-			for idx < len(words) && strings.HasPrefix(words[idx], "-") && words[idx] != "--" {
-				idx++
-			}
-			if idx < len(words) && words[idx] == "--" {
-				idx++
-			}
-		default:
-			return words[idx]
-		}
+	words = stripShellCommandWrappers(words[idx:])
+	if len(words) == 0 {
+		return ""
 	}
-	return ""
+	return words[0]
 }
 
 func shellCommandSetsEnvVar(cmd, varName string) bool {
-	words := stripLeadingShellCompoundIntroducers(shellWords(cmd))
+	words := stripShellCommandWrappers(stripLeadingShellFunctionHeader(shellWords(cmd)))
 	if len(words) == 0 {
 		return false
 	}
@@ -8378,6 +8647,15 @@ type shellControlFlowState struct {
 
 func (s *shellControlFlowState) nested() bool {
 	return s.ifDepth > 0 || s.loopDepth > 0 || s.caseDepth > 0 || len(s.blockStack) > 0
+}
+
+func (s *shellControlFlowState) inSubshell() bool {
+	for _, k := range s.blockStack {
+		if k == '(' || k == 'P' {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *shellControlFlowState) inFuncOrSubshell() bool {
@@ -8421,10 +8699,11 @@ func isShellStandaloneClosingBrace(cmd string) bool {
 }
 
 // countUnquotedShellDelimiters counts unquoted subshell parentheses (excluding
-// `$(...)`, `$((...))`, and function declaration `name()`) and unquoted group
-// braces `{` (excluding `${...}` and brace expansion `{a,b}`) in cmd. Closing
-// `}` is recognized only in command position via isShellStandaloneClosingBrace
-// so arguments such as `echo }` never decrement brace depth.
+// `$(...)`, `$((...))`, `<(...)`, `>(...)`, `=(...)`, and function declaration
+// `name()`) and unquoted group braces `{` (excluding `${...}` and brace
+// expansion `{a,b}`) in cmd. Closing `}` is recognized only in command position
+// via isShellStandaloneClosingBrace so arguments such as `echo }` never
+// decrement brace depth.
 func countUnquotedShellDelimiters(cmd string, inCase bool) (openParen, closeParen, openBrace, closeBrace int) {
 	if isShellStandaloneClosingBrace(cmd) {
 		closeBrace = 1
@@ -8461,7 +8740,7 @@ func countUnquotedShellDelimiters(cmd string, inCase bool) (openParen, closePare
 			inSingle = true
 		case '"':
 			inDouble = true
-		case '$':
+		case '$', '<', '>', '=':
 			if i+1 < len(cmd) && cmd[i+1] == '(' {
 				substDepth++
 				i++
@@ -8518,8 +8797,10 @@ func (s *shellControlFlowState) popBlockKind(brace bool) {
 func (s *shellControlFlowState) enterCommand(cmd string) (closeParen, closeBrace int, closeKW string) {
 	rawWords := shellWords(cmd)
 	words := stripLeadingShellCompoundIntroducers(rawWords)
-	if len(words) > 0 {
-		switch shellControlKeyword(words[0]) {
+	isFunc := isShellFunctionHeader(words)
+	kwWords := stripLeadingShellFunctionHeader(rawWords)
+	if len(kwWords) > 0 {
+		switch shellControlKeyword(kwWords[0]) {
 		case "if":
 			s.ifDepth++
 		case "for", "select", "while", "until":
@@ -8527,10 +8808,9 @@ func (s *shellControlFlowState) enterCommand(cmd string) (closeParen, closeBrace
 		case "case":
 			s.caseDepth++
 		case "fi", "done", "esac":
-			closeKW = shellControlKeyword(words[0])
+			closeKW = shellControlKeyword(kwWords[0])
 		}
 	}
-	isFunc := isShellFunctionHeader(words)
 	openP, closeP, openB, closeB := countUnquotedShellDelimiters(cmd, s.caseDepth > 0)
 	for range openP {
 		if isFunc {
@@ -8757,32 +9037,54 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 	var cf shellControlFlowState
 	dirChanged := false
 	goflagsSet := false
+	carryOp := ""
+	carryShortCircuited := false
 	for _, activeLine := range activeLines {
 		cmds := splitShellSimpleCommands(activeLine, true)
+		if len(cmds) == 0 {
+			continue
+		}
 		shortCircuited := false
+		if carryOp != "" {
+			cmds[0].prevOp = carryOp
+			shortCircuited = carryShortCircuited
+			carryOp = ""
+			carryShortCircuited = false
+		}
 		for _, sc := range cmds {
-			closeP, closeB, closeKW := cf.enterCommand(sc.cmd)
-			head := shellCommandHead(sc.cmd)
-			if !cf.inFuncOrSubshell() {
+			body, enteredCase := stripShellCaseArmPrefix(sc.cmd, cf.caseDepth > 0)
+			if enteredCase {
+				cf.caseDepth++
+			}
+			if body == "" {
+				continue
+			}
+			closeP, closeB, closeKW := cf.enterCommand(body)
+			head := shellCommandHead(body)
+			if !cf.inSubshell() {
 				if head == "cd" || head == "pushd" {
 					dirChanged = true
 				}
-				if shellCommandSetsEnvVar(sc.cmd, "GOFLAGS") {
+				if shellCommandSetsEnvVar(body, "GOFLAGS") {
 					goflagsSet = true
 				}
-				// Fail closed on early exit/return at top level or inside
-				// if/case/loops/{...} (ignoring only helper functions and subshells).
-				if head == "exit" || head == "return" {
+				// Brace-bodied functions run in the current shell, so early
+				// exit terminates the step when called; only subshells isolate
+				// exit.
+				if head == "exit" {
 					return false, nil
 				}
+			}
+			if !cf.inFuncOrSubshell() && head == "return" {
+				return false, nil
 			}
 			if !cf.nested() {
 				if shortCircuited {
 					cf.leaveCommand(closeP, closeB, closeKW)
 					break
 				}
-				if head == "false" {
-					if sc.prevOp == "" && sc.nextOp == "" {
+				if head == "false" && !isNegatedShellCommand(body) {
+					if (sc.prevOp == "" || sc.prevOp == ";") && (sc.nextOp == "" || sc.nextOp == ";") {
 						return false, nil
 					}
 					shortCircuited = true
@@ -8793,12 +9095,16 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					sc.prevOp != "&&" && sc.prevOp != "||" &&
 					sc.nextOp != "&&" && sc.nextOp != "||" &&
 					sc.nextOp != "|" && sc.nextOp != "&" {
-					if inv, ok := parseGoTestInvocation(sc.cmd, false); ok && inv.disallowedFlag == "" && pred(inv) {
+					if inv, ok := parseGoTestInvocation(body, false); ok && inv.disallowedFlag == "" && pred(inv) {
 						return true, nil
 					}
 				}
 			}
 			cf.leaveCommand(closeP, closeB, closeKW)
+		}
+		if lastOp := cmds[len(cmds)-1].nextOp; lastOp == "&&" || lastOp == "||" || lastOp == "|" {
+			carryOp = lastOp
+			carryShortCircuited = shortCircuited
 		}
 	}
 	return false, nil
@@ -9510,6 +9816,159 @@ func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
 			wantErrSubstr: "build job missing plain race test step",
 		},
 		{
+			name: "build_plain_race_multiline_or_carry",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRun(t, step, "true ||\n  go test -race -cover -count=1 -timeout=25m ./...\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_multiline_and_carry",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRun(t, step, "[ \"${GITHUB_EVENT_NAME:-pull_request}\" = push ] &&\n  go test -race -cover -count=1 -timeout=25m ./...\necho done\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_multiline_case_early_exit",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRun(t, step, "case \"${GITHUB_EVENT_NAME:-pull_request}\" in\n  pull_request) exit 0 ;;\nesac\ngo test -race -cover -count=1 -timeout=25m ./...\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_single_line_case_early_exit",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRun(t, step, "case \"${GITHUB_EVENT_NAME:-pull_request}\" in pull_request) exit 0 ;; esac\ngo test -race -cover -count=1 -timeout=25m ./...\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_case_arm_cd",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRun(t, step, "case x in\n  a|x) cd tools/repocheck ;;\nesac\ngo test -race -cover -count=1 -timeout=25m ./...\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_case_arm_export_goflags",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRun(t, step, "case x in\n  (x) export GOFLAGS=-run=^$ ;;\nesac\ngo test -race -cover -count=1 -timeout=25m ./...\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_case_arm_nested_if_inside_if_false",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRun(t, step, "if false; then\n  case x in\n    x) if true; then echo hi; fi ;;\n  esac\n  go test -race -cover -count=1 -timeout=25m ./...\nfi\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_brace_func_exit",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRun(t, step, "skip() { echo \"::notice::$*\"; exit 0; }\n[ \"${GITHUB_EVENT_NAME:-pull_request}\" = push ] || skip \"push only\"\ngo test -race -cover -count=1 -timeout=25m ./...\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_brace_func_cd",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRun(t, step, "enter() { cd tools/repocheck; }; enter\ngo test -race -cover -count=1 -timeout=25m ./...\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_brace_func_export_goflags",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRun(t, step, "setup() { export GOFLAGS=-run=^$; }; setup\ngo test -race -cover -count=1 -timeout=25m ./...\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_proc_subst_exit",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRun(t, step, "exit 0 > >(cat)\ngo test -race -cover -count=1 -timeout=25m ./...\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_proc_subst_cd",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRun(t, step, "cd tools/repocheck > >(cat)\ngo test -race -cover -count=1 -timeout=25m ./...\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_proc_subst_export_goflags",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRun(t, step, "export GOFLAGS=-run=^$ > >(cat)\ngo test -race -cover -count=1 -timeout=25m ./...\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_declare_array_and_goflags",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRun(t, step, "declare X=(1) GOFLAGS=-run=^$\ngo test -race -cover -count=1 -timeout=25m ./...\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_semicolon_then_false",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRun(t, step, "echo hi; false\ngo test -race -cover -count=1 -timeout=25m ./...\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_false_then_semicolon",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRun(t, step, "false; echo skipped\ngo test -race -cover -count=1 -timeout=25m ./...\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_builtin_export_goflags",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRun(t, step, "builtin export GOFLAGS=-run=^$\ngo test -race -cover -count=1 -timeout=25m ./...\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
 			name: "build_plain_race_preceded_by_conditional_exit",
 			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
 				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
@@ -9834,6 +10293,15 @@ func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
 			wantErrSubstr: "build job missing client-certificate race test step",
 		},
 		{
+			name: "build_client_cert_race_multiline_or_carry",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildCertRaceStepNode)
+				yamlSetStepRun(t, step, "[ \"${GITHUB_EVENT_NAME:-pull_request}\" != push ] ||\n  go test -race -count=1 -timeout=25m ./...\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing client-certificate race test step",
+		},
+		{
 			name: "release_stamping_job_sets_if_condition",
 			ci: mutateCIJobYAML(t, ci, "release-stamping", func(t *testing.T, job *yaml.Node) {
 				yamlSetMapScalarChecked(t, job, "if", "!!str", "github.event_name == 'push'")
@@ -9880,6 +10348,15 @@ func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
 			ci: mutateCIJobYAML(t, ci, "release-stamping", func(t *testing.T, job *yaml.Node) {
 				_, step, _ := yamlFindJobStep(t, job, "release-stamping", isReleaseStampingCollectorRaceStepNode)
 				yamlSetStepRun(t, step, stampingPrefix+"[ \"${GITHUB_EVENT_NAME:-pull_request}\" = push ] && go test -race -count=1 -timeout=12m -v -run '^TestCollector.*$' ./internal/cli/testbench\necho done\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "release-stamping job missing active",
+		},
+		{
+			name: "release_stamping_multiline_and_carry",
+			ci: mutateCIJobYAML(t, ci, "release-stamping", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "release-stamping", isReleaseStampingCollectorRaceStepNode)
+				yamlSetStepRun(t, step, stampingPrefix+"[ \"${GITHUB_EVENT_NAME:-pull_request}\" = push ] &&\n  go test -race -count=1 -timeout=12m -v -run '^TestCollector.*$' ./internal/cli/testbench\necho done\n")
 			}),
 			makefile:      makefile,
 			wantErrSubstr: "release-stamping job missing active",
@@ -10199,7 +10676,7 @@ func buildCIBuildAndRaceTimeoutsValidVariants(t *testing.T, ci, makefile string)
 			name: "build_timeout_30m_and_space_flag_with_helper_func",
 			ci: mutateCIJobYAMLAllowSame(t, ci, "build", func(t *testing.T, job *yaml.Node) {
 				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
-				yamlSetStepRunAllowSame(t, step, "helper() {\n  if [ -z \"${1:-}\" ]; then return 1; fi\n}\nGOTOOLCHAIN=local go test -cover -timeout 30m -count 1 -race ./...\n")
+				yamlSetStepRunAllowSame(t, step, "helper() {\n  if [ -z \"${1:-}\" ]; then return 1; fi\n}\n! false\nGOTOOLCHAIN=local go test -cover -timeout 30m -count 1 -race ./...\n")
 			}),
 			makefile: makefile,
 		},
