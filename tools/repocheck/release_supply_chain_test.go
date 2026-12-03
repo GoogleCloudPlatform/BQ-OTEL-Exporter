@@ -13484,7 +13484,7 @@ func runWorkflowBashScript(t *testing.T, script string, opts exitGateReplayOpts,
 		gitEnv := append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
 		runGit := func(workDir string, args ...string) string {
 			t.Helper()
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, "git", args...)
 			cmd.Dir = workDir
@@ -13598,7 +13598,7 @@ func runWorkflowBashScript(t *testing.T, script string, opts exitGateReplayOpts,
 		extraEnv = append(extraEnv, k+"="+envMap[k])
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "bash", "--noprofile", "--norc", "-c", script)
 	cmd.Dir = dir
@@ -14912,6 +14912,12 @@ func TestReleaseExitGateSubmitRejectsBrokenInputs(t *testing.T) {
 	})
 }
 
+// TestReleasePreflightAndResubmitExitGate replays the release.yml preflight,
+// container-reconciliation, dedup-guard, and exit-gate submission bash scripts
+// against isolated per-subtest temp stores. Independent subtests run in
+// parallel so local `go test ./tools/repocheck/...` finishes well within Go's
+// default 10m timeout (full `-race` runs still use `-timeout=25m`, matching
+// Makefile and .github/workflows/ci.yml).
 func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 	b := readSupplyChainBundle(t)
 	if _, err := checkSupplyChainBundle(b); err != nil {
@@ -14926,6 +14932,7 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 	submitStep := findJobStep(t, "submit-exit-gate", wf.Jobs.SubmitExitGate.Steps, "exit_gate_submit")
 
 	t.Run("verify_ref_rejects_branch_or_mismatched_tag_before_publishing", func(t *testing.T) {
+		t.Parallel()
 		repoDir := t.TempDir()
 		runGit := func(args ...string) string {
 			t.Helper()
@@ -14957,7 +14964,7 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 		runGit("tag", "v01.0.0")
 
 		execVerify := func(tag, refFull, forceResubmit string) error {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, "bash", "--noprofile", "--norc", "-c", verifyRefStep.Run)
 			cmd.Dir = repoDir
@@ -15008,6 +15015,7 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 	})
 
 	t.Run("preflight_and_submit_exit_gate_prevent_latest_regression", func(t *testing.T) {
+		t.Parallel()
 		storeDir := t.TempDir()
 		commitSHA := "0123456789abcdef0123456789abcdef01234567"
 		wantVer := deterministicStagingVersion("v0.2.0", commitSHA)
@@ -15162,6 +15170,7 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 	})
 
 	t.Run("preflight_routes_retry_after_failed_manifest_write_to_submit_staged", func(t *testing.T) {
+		t.Parallel()
 		storeDir := t.TempDir()
 		commitSHA := "0123456789abcdef0123456789abcdef01234567"
 		wantVer := deterministicStagingVersion("v0.2.0", commitSHA)
@@ -15234,6 +15243,7 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 	})
 
 	t.Run("preflight_and_reconcile_container_partial_and_fail_closed_cases", func(t *testing.T) {
+		t.Parallel()
 		commitSHA := "0123456789abcdef0123456789abcdef01234567"
 		otherSHA := "fedcba9876543210fedcba9876543210fedcba98"
 		wantDigest := "sha256:" + strings.Repeat("c", 64)
@@ -15474,6 +15484,7 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 		}
 		for _, tc := range failCases {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				preFail := runWorkflowBashScript(t, checkSubmissionStep.Run, exitGateReplayOpts{
 					tag:           "v0.2.0",
 					commitSHA:     commitSHA,
@@ -15555,6 +15566,11 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 		// release rebuilds, signs, and freshly attests the new digest.
 		completeARStore := t.TempDir()
 		seedCompleteARVersion(t, completeARStore, "v0.2.0", wantVer, true)
+		for _, sub := range []string{"gcs", "gcs_noncurrent"} {
+			if err := os.MkdirAll(filepath.Join(completeARStore, sub), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
 		sbomPage1 := `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.artifact.manifest.v1+json","digest":"sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","size":512,"artifactType":"application/vnd.dev.sigstore.bundle.v0.3+json","annotations":{"dev.sigstore.bundle.predicateType":"https://spdx.dev/Document"}}]}`
 		sbomPage2 := `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.artifact.manifest.v1+json","digest":"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","size":256,"artifactType":"application/vnd.example.sbom+json"}]}`
 		slsaPage := `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.artifact.manifest.v1+json","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111","size":512,"artifactType":"application/vnd.dev.sigstore.bundle.v0.3+json","annotations":{"dev.sigstore.bundle.predicateType":"https://slsa.dev/provenance/v1"}}]}`
@@ -15783,6 +15799,7 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 			},
 		} {
 			t.Run("missing_provenance_recovery_"+refTC.name, func(t *testing.T) {
+				t.Parallel()
 				if refTC.wantRefURLs == nil {
 					t.Fatalf("missing_provenance_recovery (%s) must define wantRefURLs", refTC.name)
 				}
@@ -15827,6 +15844,7 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 		statusDigitsDigest := "sha256:403502" + strings.Repeat("c", 58)
 		statusDigitsRefURL := "https://ghcr.io/v2/googlecloudplatform/bq-otel-collector/referrers/" + statusDigitsDigest
 		t.Run("missing_provenance_recovery_digest_with_status_digits", func(t *testing.T) {
+			t.Parallel()
 			env := map[string]string{
 				"FAKE_OCI_DEFAULT_CODE":    "200",
 				"FAKE_OCI_DEFAULT_DIGEST":  statusDigitsDigest,
@@ -16945,6 +16963,7 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 			},
 		} {
 			t.Run("provenance_fail_closed_"+badRef.name, func(t *testing.T) {
+				t.Parallel()
 				if badRef.wantErrPattern == nil {
 					t.Fatalf("badRef case %s must define wantErrPattern", badRef.name)
 				}
@@ -16980,6 +16999,7 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 	})
 
 	t.Run("legacy_manifest_without_custom_metadata_handles_null_describe", func(t *testing.T) {
+		t.Parallel()
 		commitSHA := "0123456789abcdef0123456789abcdef01234567"
 		wantVer := deterministicStagingVersion("v0.2.0", commitSHA)
 		tagSum := sha256.Sum256([]byte("v0.2.0"))
@@ -17037,6 +17057,7 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 	})
 
 	t.Run("preflight_detects_existing_forced_manifest_when_primary_absent", func(t *testing.T) {
+		t.Parallel()
 		storeDir := t.TempDir()
 		commitSHA := "0123456789abcdef0123456789abcdef01234567"
 		wantVer := deterministicStagingVersion("v0.2.0", commitSHA)
@@ -17103,6 +17124,7 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 	})
 
 	t.Run("ignores_noncurrent_archived_manifests_on_versioned_bucket", func(t *testing.T) {
+		t.Parallel()
 		storeDir := t.TempDir()
 		commitSHA := "0123456789abcdef0123456789abcdef01234567"
 		wantVer := deterministicStagingVersion("v0.2.0", commitSHA)
@@ -17140,6 +17162,7 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 	})
 
 	t.Run("release_dedup_guard_blocks_rerun_failed_jobs_before_goreleaser", func(t *testing.T) {
+		t.Parallel()
 		storeDir := t.TempDir()
 		commitSHA := "0123456789abcdef0123456789abcdef01234567"
 
@@ -17207,6 +17230,7 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 	})
 
 	t.Run("gcs_listing_rejects_missing_or_invalid_entry_names", func(t *testing.T) {
+		t.Parallel()
 		commitSHA := "0123456789abcdef0123456789abcdef01234567"
 		wantVer := deterministicStagingVersion("v0.2.0", commitSHA)
 
@@ -17246,6 +17270,7 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 			{"archived_mixed_named_and_unnamed_entries", `[{"name":"manifest-ok.json","noncurrent_time":"2026-01-01T00:00:00Z"},{"noncurrent_time":"2026-01-02T00:00:00Z"}]`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				badStore := t.TempDir()
 				seedCompleteARVersion(t, badStore, "v0.2.0", wantVer, true)
 				env := map[string]string{"EXIT_GATE_LIST_JSON": tc.json}
