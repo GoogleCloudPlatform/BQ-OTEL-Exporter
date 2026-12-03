@@ -42,7 +42,12 @@ Keep **both** OTLP receivers enabled (**gRPC `:4317`** and **HTTP `:4318`**): Go
     --set bigquery.dataset="$BQ_DATASET" \
     --set bigquery.location="$BQ_LOCATION"
   ```
-  Wire the Terraform-created service account via Workload Identity Federation: annotate the Kubernetes ServiceAccount (`serviceAccount.annotations` in `values.yaml`) **and** grant the Kubernetes ServiceAccount `roles/iam.workloadIdentityUser` on the GCP service account (Terraform does not create this GKE binding; see [`docs/deployment-models.md#workload-identity-federation-gke`](deployment-models.md#workload-identity-federation-gke) and [`deploy/README.md#authentication`](../deploy/README.md#authentication)).
+  Wire the Terraform-created service account via Workload Identity Federation: annotate the Kubernetes ServiceAccount (`serviceAccount.annotations` in `values.yaml`) **and** grant the Kubernetes ServiceAccount `roles/iam.workloadIdentityUser` on the GCP service account (Terraform does not create this GKE binding; see [`docs/deployment-models.md#workload-identity-federation-gke`](deployment-models.md#workload-identity-federation-gke) and [`deploy/README.md#authentication`](../deploy/README.md#authentication)):
+  ```bash
+  gcloud iam service-accounts add-iam-policy-binding "otel-collector@$BQ_PROJECT.iam.gserviceaccount.com" \
+    --role=roles/iam.workloadIdentityUser \
+    --member="serviceAccount:$BQ_PROJECT.svc.id.goog[<namespace>/<release>-sa]"
+  ```
 - **Cloud Run ([`deploy/cloudrun/service.yaml`](../deploy/cloudrun/service.yaml)):** copy `ghcr.io/googlecloudplatform/bq-otel-collector:0.2.0` to Artifact Registry with `gcrane cp`, update `image`, `serviceAccountName`, and `BQ_*` env vars in `deploy/cloudrun/service.yaml`, and deploy via `gcloud run services replace deploy/cloudrun/service.yaml` (listens on HTTP `:4318` by default).
 - **Single host (Docker Compose, [`example/docker-compose.yml`](../example/docker-compose.yml)):**
   ```bash
@@ -54,7 +59,7 @@ Keep **both** OTLP receivers enabled (**gRPC `:4317`** and **HTTP `:4318`**): Go
 
 ### Track B — High-Volume Platform / Training Logs ([`example/otel-collector-high-volume-logs.yaml`](../example/otel-collector-high-volume-logs.yaml))
 
-Start from [`example/otel-collector-high-volume-logs.yaml`](../example/otel-collector-high-volume-logs.yaml) (attaches `resource`, `attributes`, and `transform` trimming processors while preserving `_AllLogs` and `log_name` identity keys such as `service.name`, `log.iostream`, `log.file.name`) and merge the `v0.2.0` settings below. Run the merged file with `otelcol-bq --config=<merged-file.yaml>` (or mount it at `/etc/otel/config.yml` in `example/docker-compose.yml`); for Kubernetes / GKE, pass `-f deploy/helm/bigquery-otel-collector/values-high-volume-logs.yaml` to `helm install` ([`values-high-volume-logs.yaml`](../deploy/helm/bigquery-otel-collector/values-high-volume-logs.yaml)). Note that `example/otel-collector-high-volume-logs.yaml` enables `auto_create.dataset` and `auto_create.tables`; turn both off as shown below when Terraform owns the tables under the least-privilege service account (otherwise startup fails with `403` attempting to create the `_dedup` view):
+Start from [`example/otel-collector-high-volume-logs.yaml`](../example/otel-collector-high-volume-logs.yaml) (attaches `resource`, `attributes`, and `transform` trimming processors while preserving `_AllLogs` and `log_name` identity keys such as `service.name`, `log.iostream`, `log.file.name`) and merge the `v0.2.0` settings below. Run the merged file with `otelcol-bq --config=<merged-file.yaml>` (or mount it at `/etc/otel/config.yml` in `example/docker-compose.yml`). For Kubernetes / GKE, pass `-f deploy/helm/bigquery-otel-collector/values-high-volume-logs.yaml` to `helm install` ([`values-high-volume-logs.yaml`](../deploy/helm/bigquery-otel-collector/values-high-volume-logs.yaml)), which tunes the Helm chart's built-in `[memory_limiter, batch]` pipeline (the extra `resource`/`attributes`/`transform` trimming processors in `example/otel-collector-high-volume-logs.yaml` apply to the standalone binary / Docker Compose merged config). Note that `example/otel-collector-high-volume-logs.yaml` enables `auto_create.dataset` and `auto_create.tables`; turn both off as shown below when Terraform owns the tables under the least-privilege service account (otherwise startup fails with `403` attempting to create the `_dedup` view):
 
 ```yaml
 processors:
@@ -94,7 +99,7 @@ exporters:
 ## 3. Verify Schema, Ingestion & Load Sizing
 
 **Validate live tables, views, IAM, and Storage Write API reachability:**
-Full view validation (and the `bq query` checks below) runs BigQuery query/dry-run jobs, so the caller needs `bigquery.jobs.create` and read access (for example `roles/bigquery.dataViewer`), which a writer-only sandbox service account may not have.
+Full view validation (and the `bq query` checks below) runs BigQuery query/dry-run jobs, so the caller needs `roles/bigquery.jobUser` (`bigquery.jobs.create`) and read access (for example `roles/bigquery.dataViewer`), which a writer-only sandbox service account may not have.
 ```bash
 go run ./cmd/bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"
 # Track B (logs-only) or a logs-only auto_create sandbox: add -signals=logs.
@@ -103,7 +108,7 @@ go run ./cmd/bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"
 ```
 
 **Send a test span + log (`:4318`) and check `_dedup` views:**
-For Helm/GKE, forward the service first (`kubectl port-forward svc/otel-collector 4318:4318`). For Cloud Run (which keeps Cloud Run's default invoker check), either run `gcloud run services proxy bq-otel-collector --region=us-central1 --port=4318` and use the `http://localhost:4318` default, or set `OTLP_HTTP_URL` to the deployed service HTTPS URL and send `-H "Authorization: Bearer $(gcloud auth print-identity-token)"` from a caller with `roles/run.invoker` (`run.routes.invoke`). Track B is logs-only — skip `/v1/traces` and the `otel_spans_dedup` query on Track B.
+For Helm/GKE, forward the service first (`kubectl port-forward svc/otel-collector 4318:4318`). For Cloud Run (which keeps Cloud Run's default invoker check and requires `roles/run.invoker` / `run.routes.invoke` for both proxy and direct calls), either run `gcloud run services proxy bq-otel-collector --region=us-central1 --port=4318` and use the `http://localhost:4318` default, or set `OTLP_HTTP_URL` to the deployed service HTTPS URL and send `-H "Authorization: Bearer $(gcloud auth print-identity-token)"` (service-account callers also pass `--audiences="$OTLP_HTTP_URL"` to `gcloud auth print-identity-token`). Both `kubectl port-forward` and `gcloud run services proxy` run in the foreground — run the smoke commands below in a second shell with `BQ_PROJECT` and `BQ_DATASET` exported. Track B is logs-only — skip `/v1/traces` and the `otel_spans_dedup` query on Track B.
 ```bash
 OTLP_HTTP_URL="${OTLP_HTTP_URL:-http://localhost:4318}"
 AUTH_ARGS=()

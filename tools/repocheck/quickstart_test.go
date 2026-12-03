@@ -4,6 +4,7 @@
 package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/tools/repocheck"
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -36,11 +37,23 @@ var (
 	validateChecksArg   = regexp.MustCompile(`-checks=([a-z,-]+)`)
 	fencedCodeHeaderRE  = regexp.MustCompile("^```([A-Za-z0-9_-]*)\\s*$")
 	collectorImageRefRE = regexp.MustCompile(`ghcr\.io/googlecloudplatform/bq-otel-collector(?::([^\s` + "`" + `"'(),;]+))?`)
-	heredocStartRE      = regexp.MustCompile(`<<-?\s*'?([A-Za-z_][A-Za-z0-9_]*)'?`)
+	heredocStartRE      = regexp.MustCompile(`<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)(['"]?)`)
 	jsonTraceIDVarRE    = regexp.MustCompile(`"traceId"\s*:\s*"(\$[A-Za-z_][A-Za-z0-9_]*)"`)
 	bqTraceIDParamRE    = regexp.MustCompile(`--parameter="trace_id::(\$[A-Za-z_][A-Za-z0-9_]*)"`)
-	bucketPreexistRE    = regexp.MustCompile(`(?i)(already\s+exist|pre-?exist|existing\s+[^.\n]*bucket|create\s+the\s+[^.\n]*bucket\s+first)`)
+	bucketPreexistRE    = regexp.MustCompile(`(?i)(must\s+(already\s+)?exist|already\s+exists?|pre-?exist(?:ing)?|existing\s+[^.\n]*bucket|create\s+(?:a|the)\s+[^.\n]*bucket\s+first)`)
 	trackBAutoCreateRE  = regexp.MustCompile(`(?m)^    auto_create:\n(?:      [^\n]*\n)+`)
+	otlpURLVarUsageRE   = regexp.MustCompile(`\$\{?OTLP_HTTP_URL\}?/`)
+	otlpURLDefaultRE    = regexp.MustCompile(`(?m)^OTLP_HTTP_URL="?\$\{OTLP_HTTP_URL:-http://localhost:4318\}"?\s*$`)
+	guardedAuthArgsRE   = regexp.MustCompile(`\$\{AUTH_ARGS\[@\]\+"?\$\{AUTH_ARGS\[@\]\}"?\}`)
+	unguardedAuthArgsRE = regexp.MustCompile(`(?:^|\s)"\$\{AUTH_ARGS\[@\]\}"(?:\s|$)`)
+	sqlStartTimeColRE   = regexp.MustCompile(`\bstart_time\b`)
+	sqlTimestampColRE   = regexp.MustCompile(`\btimestamp\b`)
+	sqlTraceIDPredRE    = regexp.MustCompile(`\btrace_id\s*=\s*@trace_id\b`)
+	sqlSpanIDPredRE     = regexp.MustCompile(`\bspan_id\s*=\s*@span_id\b`)
+	bareTFInitApplyRE   = regexp.MustCompile(`(?m)^\s*terraform\s+(init|apply)\b`)
+	shellVarAssignRE    = regexp.MustCompile(`([A-Z][A-Z0-9_]*)=([^;\n]+)`)
+	shellVarTokenRE     = regexp.MustCompile(`\$\{?[A-Z][A-Z0-9_]*\}?`)
+	gcloudRunProxyCmdRE = regexp.MustCompile("gcloud run services proxy [^`\\n]+--port=4318")
 )
 
 type quickstartInputs struct {
@@ -60,8 +73,9 @@ type fencedBlock struct {
 }
 
 type smokeCurlCmd struct {
-	command string
-	body    string
+	command       string
+	body          string
+	quotedHeredoc bool
 }
 
 func loadQuickstartInputs(t *testing.T) quickstartInputs {
@@ -311,8 +325,10 @@ func parseSmokeCommands(body string) (curls []smokeCurlCmd, bqQueries []string) 
 			i++
 		}
 		var heredoc strings.Builder
+		quotedHeredoc := false
 		if hm := heredocStartRE.FindStringSubmatch(cmd); hm != nil {
-			delim := hm[1]
+			quotedHeredoc = hm[1] != "" || hm[3] != ""
+			delim := hm[2]
 			for i+1 < len(lines) {
 				i++
 				if strings.TrimSpace(lines[i]) == delim {
@@ -324,7 +340,7 @@ func parseSmokeCommands(body string) (curls []smokeCurlCmd, bqQueries []string) 
 		}
 		switch {
 		case strings.HasPrefix(cmd, "curl "):
-			curls = append(curls, smokeCurlCmd{command: cmd, body: heredoc.String()})
+			curls = append(curls, smokeCurlCmd{command: cmd, body: heredoc.String(), quotedHeredoc: quotedHeredoc})
 		case strings.HasPrefix(cmd, "bq query "):
 			bqQueries = append(bqQueries, cmd)
 		}
@@ -334,16 +350,45 @@ func parseSmokeCommands(body string) (curls []smokeCurlCmd, bqQueries []string) 
 
 func validateSmokeSection(block fencedBlock) []string {
 	var problems []string
+	if !otlpURLDefaultRE.MatchString(block.body) {
+		problems = append(problems, `smoke block must define default OTLP_HTTP_URL="${OTLP_HTTP_URL:-http://localhost:4318}"`)
+	}
+
+	// Track top-level shell variable assignments so we can verify trace IDs are
+	// independently generated (not aliased to each other).
+	varAssigns := map[string]string{}
+	for _, line := range docsLines(block.body) {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		for _, m := range shellVarAssignRE.FindAllStringSubmatch(trimmed, -1) {
+			varAssigns[m[1]] = strings.TrimSpace(m[2])
+		}
+	}
+
 	curls, bqQueries := parseSmokeCommands(block.body)
 
 	var traceCurl, logCurl *smokeCurlCmd
 	for i := range curls {
 		c := &curls[i]
-		if !strings.Contains(c.command, "$OTLP_HTTP_URL/") {
+		if !otlpURLVarUsageRE.MatchString(c.command) {
 			problems = append(problems, fmt.Sprintf("smoke curl command %d must target $OTLP_HTTP_URL rather than a hardcoded endpoint: %s", i+1, c.command))
 		}
-		if !strings.Contains(c.command, "AUTH_ARGS") && !strings.Contains(c.command, "Authorization: Bearer") {
-			problems = append(problems, fmt.Sprintf("smoke curl command %d must pass Cloud Run auth args/header: %s", i+1, c.command))
+		if unguardedAuthArgsRE.MatchString(c.command) {
+			problems = append(problems, fmt.Sprintf("smoke curl command %d uses unguarded \"${AUTH_ARGS[@]}\" which fails under set -u on older Bash; use ${AUTH_ARGS[@]+\"${AUTH_ARGS[@]}\"}", i+1))
+		} else if !guardedAuthArgsRE.MatchString(c.command) && !strings.Contains(c.command, "Authorization: Bearer") {
+			problems = append(problems, fmt.Sprintf("smoke curl command %d must pass guarded Cloud Run auth args/header: %s", i+1, c.command))
+		}
+		if c.quotedHeredoc {
+			problems = append(problems, fmt.Sprintf("smoke curl command %d uses a quoted heredoc delimiter, which disables $SPAN_TRACE_ID/$LOG_TRACE_ID/$NOW expansion", i+1))
+		}
+		if strings.TrimSpace(c.body) != "" {
+			substituted := shellVarTokenRE.ReplaceAllString(c.body, "0123456789abcdef")
+			var js map[string]any
+			if err := json.Unmarshal([]byte(substituted), &js); err != nil {
+				problems = append(problems, fmt.Sprintf("smoke curl command %d heredoc body is not valid JSON: %v", i+1, err))
+			}
 		}
 		if strings.Contains(c.command, "/v1/traces") {
 			traceCurl = c
@@ -374,8 +419,19 @@ func validateSmokeSection(block fencedBlock) []string {
 			problems = append(problems, "smoke /v1/logs payload missing shell variable for traceId")
 		}
 	}
-	if tracePostVar != "" && logPostVar != "" && tracePostVar == logPostVar {
-		problems = append(problems, fmt.Sprintf("smoke /v1/traces and /v1/logs payloads reuse the same traceId variable %s; use distinct trace IDs so Track A cannot mask a broken log query", tracePostVar))
+	if tracePostVar != "" && logPostVar != "" {
+		if tracePostVar == logPostVar {
+			problems = append(problems, fmt.Sprintf("smoke /v1/traces and /v1/logs payloads reuse the same traceId variable %s; use distinct trace IDs so Track A cannot mask a broken log query", tracePostVar))
+		} else {
+			spanVarName := strings.TrimPrefix(tracePostVar, "$")
+			logVarName := strings.TrimPrefix(logPostVar, "$")
+			spanExpr := varAssigns[spanVarName]
+			logExpr := varAssigns[logVarName]
+			if !strings.Contains(spanExpr, "openssl rand") || !strings.Contains(logExpr, "openssl rand") ||
+				strings.Contains(spanExpr, logVarName) || strings.Contains(logExpr, spanVarName) {
+				problems = append(problems, fmt.Sprintf("smoke %s and %s must each be independently generated (got %s=%q, %s=%q)", spanVarName, logVarName, spanVarName, spanExpr, logVarName, logExpr))
+			}
+		}
 	}
 
 	var spanQueryCount, logQueryCount int
@@ -385,8 +441,11 @@ func validateSmokeSection(block fencedBlock) []string {
 		hasLogs := strings.Contains(q, "otel_logs_dedup")
 		if hasSpans {
 			spanQueryCount++
-			if !strings.Contains(q, "start_time") || !strings.Contains(q, "CURRENT_TIMESTAMP()") {
+			if !sqlStartTimeColRE.MatchString(q) || !strings.Contains(q, "CURRENT_TIMESTAMP()") {
 				problems = append(problems, "smoke otel_spans_dedup query must include a start_time partition filter window around CURRENT_TIMESTAMP()")
+			}
+			if !sqlTraceIDPredRE.MatchString(q) || !sqlSpanIDPredRE.MatchString(q) {
+				problems = append(problems, "smoke otel_spans_dedup SQL must filter on trace_id=@trace_id and span_id=@span_id")
 			}
 			if m := bqTraceIDParamRE.FindStringSubmatch(q); m != nil {
 				spanQueryTraceVar = m[1]
@@ -394,8 +453,11 @@ func validateSmokeSection(block fencedBlock) []string {
 		}
 		if hasLogs {
 			logQueryCount++
-			if !strings.Contains(q, "timestamp") || !strings.Contains(q, "CURRENT_TIMESTAMP()") {
+			if !sqlTimestampColRE.MatchString(q) || !strings.Contains(q, "CURRENT_TIMESTAMP()") {
 				problems = append(problems, "smoke otel_logs_dedup query must include a timestamp partition filter window around CURRENT_TIMESTAMP()")
+			}
+			if !sqlTraceIDPredRE.MatchString(q) || !sqlSpanIDPredRE.MatchString(q) {
+				problems = append(problems, "smoke otel_logs_dedup SQL must filter on trace_id=@trace_id and span_id=@span_id")
 			}
 			if m := bqTraceIDParamRE.FindStringSubmatch(q); m != nil {
 				logQueryTraceVar = m[1]
@@ -418,17 +480,16 @@ func validateSmokeSection(block fencedBlock) []string {
 		problems = append(problems, fmt.Sprintf("smoke /v1/logs uses %s but otel_logs_dedup queries %s", logPostVar, logQueryTraceVar))
 	}
 
-	smokeSection := block.precedingText + "\n" + block.body
-	if !strings.Contains(smokeSection, "kubectl port-forward") {
+	if !strings.Contains(block.precedingText, "kubectl port-forward") {
 		problems = append(problems, "smoke section missing kubectl port-forward guidance for Helm/GKE")
 	}
-	if !strings.Contains(smokeSection, "gcloud run services proxy") {
-		problems = append(problems, "smoke section missing gcloud run services proxy option for Cloud Run")
+	if !gcloudRunProxyCmdRE.MatchString(block.precedingText) {
+		problems = append(problems, "smoke section missing gcloud run services proxy --port=4318 command for Cloud Run")
 	}
-	if !strings.Contains(smokeSection, "gcloud auth print-identity-token") || (!strings.Contains(smokeSection, "roles/run.invoker") && !strings.Contains(smokeSection, "run.routes.invoke")) {
+	if !strings.Contains(block.precedingText, "gcloud auth print-identity-token") || (!strings.Contains(block.precedingText, "roles/run.invoker") && !strings.Contains(block.precedingText, "run.routes.invoke")) {
 		problems = append(problems, "smoke section missing Cloud Run caller ID token and invoker permission guidance")
 	}
-	if !strings.Contains(smokeSection, "Track B") || !strings.Contains(smokeSection, "logs-only") {
+	if !strings.Contains(block.precedingText, "Track B") || !strings.Contains(block.precedingText, "logs-only") {
 		problems = append(problems, "smoke section missing Track B logs-only skip guidance")
 	}
 
@@ -507,8 +568,9 @@ func quickstartProblems(doc string, in quickstartInputs) []string {
 			problems = append(problems, fmt.Sprintf("docs/quickstart.md references ghcr.io/googlecloudplatform/bq-otel-collector %d times, want >= 2", len(imageRefs)))
 		}
 		for i, m := range imageRefs {
-			if m[1] != wantTag {
-				problems = append(problems, fmt.Sprintf("container image reference #%d has tag %q, want %q (from Helm values.yaml/Chart.yaml)", i+1, m[1], wantTag))
+			gotTag := strings.TrimRight(m[1], ".,;:")
+			if gotTag != wantTag {
+				problems = append(problems, fmt.Sprintf("container image reference #%d has tag %q, want %q (from Helm values.yaml/Chart.yaml)", i+1, gotTag, wantTag))
 			}
 		}
 	}
@@ -793,6 +855,9 @@ func deployReadmeTerraformCDProblems(readme string) []string {
 		if cdDeployTerraform.MatchString(b.body) {
 			problems = append(problems, fmt.Sprintf("deploy/README.md bash block #%d uses `cd deploy/terraform`; use `terraform -chdir=deploy/terraform`", i+1))
 		}
+		if bareTFInitApplyRE.MatchString(b.body) {
+			problems = append(problems, fmt.Sprintf("deploy/README.md bash block #%d runs bare `terraform init`/`apply` without `-chdir=deploy/terraform`", i+1))
+		}
 	}
 	return problems
 }
@@ -827,16 +892,23 @@ func TestExpectedHelmImageTagFallback(t *testing.T) {
 }
 
 func TestDeployReadmeUsesTerraformChdir(t *testing.T) {
-	readme := testsupport.ReadRepoText(t, deployReadMeRelPath)
+	readme := docsNormalizeEOL(testsupport.ReadRepoText(t, deployReadMeRelPath))
 	for _, p := range deployReadmeTerraformCDProblems(readme) {
 		t.Error(p)
 	}
-	mutated := strings.Replace(docsNormalizeEOL(readme), "terraform -chdir=deploy/terraform init", "cd deploy/terraform\nterraform init", 1)
-	if mutated == docsNormalizeEOL(readme) {
-		t.Fatal("mutation did not change deploy/README.md")
+	mutatedCD := strings.Replace(readme, "terraform -chdir=deploy/terraform init", "cd deploy/terraform\nterraform init", 1)
+	if mutatedCD == readme {
+		t.Fatal("cd mutation did not change deploy/README.md")
 	}
-	if probs := deployReadmeTerraformCDProblems(mutated); len(probs) == 0 {
+	if probs := deployReadmeTerraformCDProblems(mutatedCD); len(probs) == 0 {
 		t.Fatal("expected deployReadmeTerraformCDProblems to reject cd deploy/terraform")
+	}
+	mutatedBare := strings.Replace(readme, "terraform -chdir=deploy/terraform apply \\\n  -var=\"project_id=my-project\" \\\n  -var=\"max_staleness=15m\"", "terraform apply \\\n  -var=\"project_id=my-project\" \\\n  -var=\"max_staleness=15m\"", 1)
+	if mutatedBare == readme {
+		t.Fatal("bare apply mutation did not change deploy/README.md")
+	}
+	if probs := deployReadmeTerraformCDProblems(mutatedBare); len(probs) == 0 {
+		t.Fatal("expected deployReadmeTerraformCDProblems to reject bare terraform apply")
 	}
 }
 
@@ -874,6 +946,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 			mutate: func(s string) string {
 				s = strings.Replace(s, "(it must already exist before running Terraform)", "(use a pre-existing GCS bucket before running Terraform)", 1)
 				s = strings.Replace(s, "dataset: false                # Disable auto_create when Terraform owns tables/views", "dataset: false", 1)
+				s = strings.Replace(s, `"$OTLP_HTTP_URL/v1/logs"`, `"${OTLP_HTTP_URL}/v1/logs"`, 1)
 				return s
 			},
 			wantSubs: "",
@@ -1061,9 +1134,58 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 		{
 			name: "smoke_missing_cloud_run_proxy",
 			mutate: func(s string) string {
-				return strings.ReplaceAll(s, "gcloud run services proxy", "gcloud run services describe")
+				return strings.Replace(s, "either run `gcloud run services proxy bq-otel-collector --region=us-central1 --port=4318` and use the `http://localhost:4318` default, or ", "", 1)
 			},
 			wantSubs: "smoke section missing gcloud run services proxy",
+		},
+		{
+			name: "smoke_quoted_heredoc_disables_expansion",
+			mutate: func(s string) string {
+				return strings.Replace(s, `"$OTLP_HTTP_URL/v1/logs" <<EOF`, `"$OTLP_HTTP_URL/v1/logs" <<'EOF'`, 1)
+			},
+			wantSubs: "uses a quoted heredoc delimiter",
+		},
+		{
+			name: "smoke_observed_timestamp_does_not_satisfy_partition_filter",
+			mutate: func(s string) string {
+				return strings.Replace(s, "WHERE timestamp BETWEEN", "WHERE observed_timestamp BETWEEN", 1)
+			},
+			wantSubs: "smoke otel_logs_dedup query must include a timestamp partition filter",
+		},
+		{
+			name: "smoke_sql_missing_trace_id_predicate",
+			mutate: func(s string) string {
+				return strings.Replace(s, "INTERVAL 1 HOUR) AND trace_id=@trace_id AND span_id=@span_id\"\n```", "INTERVAL 1 HOUR) AND span_id=@span_id\"\n```", 1)
+			},
+			wantSubs: "smoke otel_logs_dedup SQL must filter on trace_id=@trace_id and span_id=@span_id",
+		},
+		{
+			name: "smoke_log_trace_id_aliased_to_span_trace_id",
+			mutate: func(s string) string {
+				return strings.Replace(s, "LOG_TRACE_ID=$(openssl rand -hex 16)", "LOG_TRACE_ID=$SPAN_TRACE_ID", 1)
+			},
+			wantSubs: "must each be independently generated",
+		},
+		{
+			name: "smoke_invalid_json_heredoc",
+			mutate: func(s string) string {
+				return strings.Replace(s, `"severityText":"INFO","body":{"stringValue":"smoke"}}]}]}]}`, `"severityText":"INFO","body":{"stringValue":"smoke"}}]}]}`, 1)
+			},
+			wantSubs: "heredoc body is not valid JSON",
+		},
+		{
+			name: "smoke_missing_otlp_http_url_default",
+			mutate: func(s string) string {
+				return strings.Replace(s, "OTLP_HTTP_URL=\"${OTLP_HTTP_URL:-http://localhost:4318}\"\n", "", 1)
+			},
+			wantSubs: "smoke block must define default OTLP_HTTP_URL",
+		},
+		{
+			name: "smoke_unguarded_auth_args_expansion",
+			mutate: func(s string) string {
+				return strings.Replace(s, `${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"}`, `"${AUTH_ARGS[@]}"`, 1)
+			},
+			wantSubs: "uses unguarded",
 		},
 		{
 			name: "missing_gke_workload_identity_role",
@@ -1091,7 +1213,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			mutated := tc.mutate(base)
-			if tc.wantSubs != "" && mutated == base {
+			if tc.name != "clean_baseline" && mutated == base {
 				t.Fatal("mutation did not change quickstart.md")
 			}
 			curIn := in
