@@ -4,13 +4,17 @@
 package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/tools/repocheck"
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode"
@@ -26,34 +30,49 @@ import (
 const quickstartRelPath = "docs/quickstart.md"
 
 var (
-	markdownLinkRE      = regexp.MustCompile(`!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)`)
-	htmlAnchorIDRE      = regexp.MustCompile(`<a\s+(?:id|name)="([^"]+)"`)
-	tfVarDeclRE         = regexp.MustCompile(`(?m)^variable\s+"([A-Za-z0-9_]+)"\s*\{`)
-	tfVarUsageRE        = regexp.MustCompile(`(?:^|[\s(` + "`" + `])-var(?:=|\s+)(?:"|')?([A-Za-z0-9_]+)=`)
-	helmSetUsageRE      = regexp.MustCompile(`--set(?:\s+|=)([A-Za-z0-9_.-]+)=`)
-	cliGoRunCmdRE       = regexp.MustCompile(`go\s+run\s+\./(cmd/bq-[a-z-]+)\b(.*)$`)
-	cliFlagTokenRE      = regexp.MustCompile(`(?:^|[\s(` + "`" + `])--?([a-z][a-z0-9-]*)(?:=|\b)`)
-	cdDeployTerraform   = regexp.MustCompile(`(?m)^\s*cd\s+deploy/terraform\b`)
-	validateChecksArg   = regexp.MustCompile(`-checks=([a-z,-]+)`)
-	fencedCodeHeaderRE  = regexp.MustCompile("^```([A-Za-z0-9_-]*)\\s*$")
-	collectorImageRefRE = regexp.MustCompile(`ghcr\.io/googlecloudplatform/bq-otel-collector(?::([^\s` + "`" + `"'(),;]+))?`)
-	heredocStartRE      = regexp.MustCompile(`<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)(['"]?)`)
-	jsonTraceIDVarRE    = regexp.MustCompile(`"traceId"\s*:\s*"(\$[A-Za-z_][A-Za-z0-9_]*)"`)
-	bqTraceIDParamRE    = regexp.MustCompile(`--parameter="trace_id::(\$[A-Za-z_][A-Za-z0-9_]*)"`)
-	bucketPreexistRE    = regexp.MustCompile(`(?i)(must\s+(already\s+)?exist|already\s+exists?|pre-?exist(?:ing)?|existing\s+[^.\n]*bucket|create\s+(?:a|the)\s+[^.\n]*bucket\s+first)`)
-	trackBAutoCreateRE  = regexp.MustCompile(`(?m)^    auto_create:\n(?:      [^\n]*\n)+`)
-	otlpURLVarUsageRE   = regexp.MustCompile(`\$\{?OTLP_HTTP_URL\}?/`)
-	otlpURLDefaultRE    = regexp.MustCompile(`(?m)^OTLP_HTTP_URL="?\$\{OTLP_HTTP_URL:-http://localhost:4318\}"?\s*$`)
-	guardedAuthArgsRE   = regexp.MustCompile(`\$\{AUTH_ARGS\[@\]\+"?\$\{AUTH_ARGS\[@\]\}"?\}`)
-	unguardedAuthArgsRE = regexp.MustCompile(`(?:^|\s)"\$\{AUTH_ARGS\[@\]\}"(?:\s|$)`)
-	sqlStartTimeColRE   = regexp.MustCompile(`\bstart_time\b`)
-	sqlTimestampColRE   = regexp.MustCompile(`\btimestamp\b`)
-	sqlTraceIDPredRE    = regexp.MustCompile(`\btrace_id\s*=\s*@trace_id\b`)
-	sqlSpanIDPredRE     = regexp.MustCompile(`\bspan_id\s*=\s*@span_id\b`)
-	bareTFInitApplyRE   = regexp.MustCompile(`(?m)^\s*terraform\s+(init|apply)\b`)
-	shellVarAssignRE    = regexp.MustCompile(`([A-Z][A-Z0-9_]*)=([^;\n]+)`)
-	shellVarTokenRE     = regexp.MustCompile(`\$\{?[A-Z][A-Z0-9_]*\}?`)
-	gcloudRunProxyCmdRE = regexp.MustCompile("gcloud run services proxy [^`\\n]+--port=4318")
+	markdownLinkRE          = regexp.MustCompile(`!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)`)
+	htmlAnchorIDRE          = regexp.MustCompile(`<a\s+(?:id|name)="([^"]+)"`)
+	tfVarDeclRE             = regexp.MustCompile(`(?m)^variable\s+"([A-Za-z0-9_]+)"\s*\{`)
+	tfVarUsageRE            = regexp.MustCompile(`(?:^|[\s(` + "`" + `])-var(?:=|\s+)(?:"|')?([A-Za-z0-9_]+)=`)
+	helmSetUsageRE          = regexp.MustCompile(`--set(?:\s+|=)([A-Za-z0-9_.-]+)=`)
+	cliGoRunCmdRE           = regexp.MustCompile(`go\s+run\s+\./(cmd/bq-[a-z-]+)\b(.*)$`)
+	cliFlagTokenRE          = regexp.MustCompile(`(?:^|[\s(` + "`" + `])--?([a-z][a-z0-9-]*)(?:=|\b)`)
+	cdDeployTerraform       = regexp.MustCompile(`(?m)^\s*cd\s+deploy/terraform\b`)
+	validateChecksArg       = regexp.MustCompile(`-checks=([a-z,-]+)`)
+	fencedCodeHeaderRE      = regexp.MustCompile("^```([A-Za-z0-9_-]*)\\s*$")
+	collectorImageRefRE     = regexp.MustCompile(`ghcr\.io/googlecloudplatform/bq-otel-collector(?::([^\s` + "`" + `"'(),;]+))?`)
+	heredocStartRE          = regexp.MustCompile(`<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)(['"]?)`)
+	jsonTraceIDVarRE        = regexp.MustCompile(`"traceId"\s*:\s*"(\$[A-Za-z_][A-Za-z0-9_]*)"`)
+	jsonSpanIDVarRE         = regexp.MustCompile(`"spanId"\s*:\s*"(\$[A-Za-z_][A-Za-z0-9_]*)"`)
+	bqTraceIDParamRE        = regexp.MustCompile(`--parameter="trace_id:(?:STRING)?:(\$[A-Za-z_][A-Za-z0-9_]*)"`)
+	bqSpanIDParamRE         = regexp.MustCompile(`--parameter="span_id:(?:STRING)?:(\$[A-Za-z_][A-Za-z0-9_]*)"`)
+	bucketPreexistRE        = regexp.MustCompile(`(?i)(must\s+(already\s+)?exist|already\s+exists?|pre-?exist(?:ing)?|existing\s+[^.\n]*bucket|create\s+(?:a|the)\s+[^.\n]*bucket\s+first)`)
+	trackBAutoCreateRE      = regexp.MustCompile(`(?m)^    auto_create:\n(?:      [^\n]*\n)+`)
+	otlpURLVarUsageRE       = regexp.MustCompile(`\$\{?OTLP_HTTP_URL\}?/`)
+	otlpURLDefaultRE        = regexp.MustCompile(`(?m)^(?:export\s+)?OTLP_HTTP_URL="?\$\{OTLP_HTTP_URL:-http://localhost:4318\}"?\s*$`)
+	guardedAuthArgsRE       = regexp.MustCompile(`\$\{AUTH_ARGS\[@\]\+"\$\{AUTH_ARGS\[@\]\}"\}`)
+	unguardedAuthArgsRE     = regexp.MustCompile(`(?:^|\s)"\$\{AUTH_ARGS\[@\]\}"(?:\s|$)`)
+	curlDataBinaryRE        = regexp.MustCompile(`(?:^|\s)--data-binary(?:\s+|=)@-(?:\s|$)`)
+	sqlStartTimeColRE       = regexp.MustCompile(`\bstart_time\b`)
+	sqlTimestampColRE       = regexp.MustCompile(`\btimestamp\b`)
+	sqlTraceIDPredRE        = regexp.MustCompile(`\btrace_id\s*=\s*@trace_id\b`)
+	sqlSpanIDPredRE         = regexp.MustCompile(`\bspan_id\s*=\s*@span_id\b`)
+	bareTFCommandRE         = regexp.MustCompile(`(?m)^\s*terraform\s+(init|apply|state)\b`)
+	shellVarAssignRE        = regexp.MustCompile(`([A-Z][A-Z0-9_]*)=([^;\n]+)`)
+	shellVarTokenRE         = regexp.MustCompile(`\$\{?[A-Z][A-Z0-9_]*\}?`)
+	gcloudRunProxyCmdRE     = regexp.MustCompile("gcloud run services proxy [^`\\n]+--port=4318")
+	hexIDRE                 = regexp.MustCompile(`^[0-9a-f]+$`)
+	gkeProjectAssignRE      = regexp.MustCompile(`(?m)^\s*(?:export\s+)?GKE_PROJECT=`)
+	smokeLogURLRE           = regexp.MustCompile(`"\$\{?OTLP_HTTP_URL\}?/v1/logs"`)
+	smokeLogDataBinaryRE    = regexp.MustCompile(`--data-binary @- ("\$\{?OTLP_HTTP_URL\}?/v1/logs")`)
+	smokeLogHeredocRE       = regexp.MustCompile(`("\$\{?OTLP_HTTP_URL\}?/v1/logs")\s+<<EOF`)
+	smokeLogQueryBlockRE    = regexp.MustCompile(`(?m)^(?:#[^\n]*\n)?bq query[^\n]*\\\n[^\n]*\$LOG_TRACE_ID[^\n]*\\\n[^\n]*otel_logs_dedup[^\n]*\n`)
+	smokeOTLPDefaultLineRE  = regexp.MustCompile(`(?m)^(?:export\s+)?OTLP_HTTP_URL=[^\n]*\n`)
+	gkeRoleArgRE            = regexp.MustCompile(`--role(?:=|\s+)roles/iam\.workloadIdentityUser`)
+	gkeProjectPoolRE        = regexp.MustCompile(`\$\{?GKE_PROJECT\}?\.svc\.id\.goog`)
+	gkeProjectAssignLineRE  = regexp.MustCompile(`(?m)^[ \t]*(?:export\s+)?GKE_PROJECT=[^\n]*\n`)
+	bqLogSpanIDParamRE      = regexp.MustCompile(`--parameter="span_id:(?:STRING)?:\$\{?LOG_SPAN_ID\}?"`)
+	composeForegroundLineRE = regexp.MustCompile(`(?m)^  [^\n]*(?:foreground|second shell)[^\n]*\n`)
 )
 
 type quickstartInputs struct {
@@ -375,10 +394,13 @@ func validateSmokeSection(block fencedBlock) []string {
 		if !otlpURLVarUsageRE.MatchString(c.command) {
 			problems = append(problems, fmt.Sprintf("smoke curl command %d must target $OTLP_HTTP_URL rather than a hardcoded endpoint: %s", i+1, c.command))
 		}
+		if !curlDataBinaryRE.MatchString(c.command) {
+			problems = append(problems, fmt.Sprintf("smoke curl command %d must pass --data-binary @- so curl POSTs the heredoc payload: %s", i+1, c.command))
+		}
 		if unguardedAuthArgsRE.MatchString(c.command) {
 			problems = append(problems, fmt.Sprintf("smoke curl command %d uses unguarded \"${AUTH_ARGS[@]}\" which fails under set -u on older Bash; use ${AUTH_ARGS[@]+\"${AUTH_ARGS[@]}\"}", i+1))
 		} else if !guardedAuthArgsRE.MatchString(c.command) && !strings.Contains(c.command, "Authorization: Bearer") {
-			problems = append(problems, fmt.Sprintf("smoke curl command %d must pass guarded Cloud Run auth args/header: %s", i+1, c.command))
+			problems = append(problems, fmt.Sprintf("smoke curl command %d must pass double-quoted guarded ${AUTH_ARGS[@]+\"${AUTH_ARGS[@]}\"} or Authorization header: %s", i+1, c.command))
 		}
 		if c.quotedHeredoc {
 			problems = append(problems, fmt.Sprintf("smoke curl command %d uses a quoted heredoc delimiter, which disables $SPAN_TRACE_ID/$LOG_TRACE_ID/$NOW expansion", i+1))
@@ -405,11 +427,17 @@ func validateSmokeSection(block fencedBlock) []string {
 	}
 
 	var tracePostVar, logPostVar string
+	var spanPostSpanVar, logPostSpanVar string
 	if traceCurl != nil {
 		if m := jsonTraceIDVarRE.FindStringSubmatch(traceCurl.body); m != nil {
 			tracePostVar = m[1]
 		} else {
 			problems = append(problems, "smoke /v1/traces payload missing shell variable for traceId")
+		}
+		if m := jsonSpanIDVarRE.FindStringSubmatch(traceCurl.body); m != nil {
+			spanPostSpanVar = m[1]
+		} else {
+			problems = append(problems, "smoke /v1/traces payload missing shell variable for spanId")
 		}
 	}
 	if logCurl != nil {
@@ -418,24 +446,35 @@ func validateSmokeSection(block fencedBlock) []string {
 		} else {
 			problems = append(problems, "smoke /v1/logs payload missing shell variable for traceId")
 		}
-	}
-	if tracePostVar != "" && logPostVar != "" {
-		if tracePostVar == logPostVar {
-			problems = append(problems, fmt.Sprintf("smoke /v1/traces and /v1/logs payloads reuse the same traceId variable %s; use distinct trace IDs so Track A cannot mask a broken log query", tracePostVar))
+		if m := jsonSpanIDVarRE.FindStringSubmatch(logCurl.body); m != nil {
+			logPostSpanVar = m[1]
 		} else {
-			spanVarName := strings.TrimPrefix(tracePostVar, "$")
-			logVarName := strings.TrimPrefix(logPostVar, "$")
-			spanExpr := varAssigns[spanVarName]
-			logExpr := varAssigns[logVarName]
-			if !strings.Contains(spanExpr, "openssl rand") || !strings.Contains(logExpr, "openssl rand") ||
-				strings.Contains(spanExpr, logVarName) || strings.Contains(logExpr, spanVarName) {
-				problems = append(problems, fmt.Sprintf("smoke %s and %s must each be independently generated (got %s=%q, %s=%q)", spanVarName, logVarName, spanVarName, spanExpr, logVarName, logExpr))
-			}
+			problems = append(problems, "smoke /v1/logs payload missing shell variable for spanId")
 		}
 	}
+	checkDistinctGenerated := func(kind, spanVar, logVar string) {
+		if spanVar == "" || logVar == "" {
+			return
+		}
+		if spanVar == logVar {
+			problems = append(problems, fmt.Sprintf("smoke /v1/traces and /v1/logs payloads reuse the same %s variable %s; use distinct IDs so Track A cannot mask a broken log query", kind, spanVar))
+			return
+		}
+		spanVarName := strings.TrimPrefix(spanVar, "$")
+		logVarName := strings.TrimPrefix(logVar, "$")
+		spanExpr := varAssigns[spanVarName]
+		logExpr := varAssigns[logVarName]
+		if !strings.Contains(spanExpr, "openssl rand") || !strings.Contains(logExpr, "openssl rand") ||
+			strings.Contains(spanExpr, logVarName) || strings.Contains(logExpr, spanVarName) {
+			problems = append(problems, fmt.Sprintf("smoke %s and %s must each be independently generated (got %s=%q, %s=%q)", spanVarName, logVarName, spanVarName, spanExpr, logVarName, logExpr))
+		}
+	}
+	checkDistinctGenerated("traceId", tracePostVar, logPostVar)
+	checkDistinctGenerated("spanId", spanPostSpanVar, logPostSpanVar)
 
 	var spanQueryCount, logQueryCount int
 	var spanQueryTraceVar, logQueryTraceVar string
+	var spanQuerySpanVar, logQuerySpanVar string
 	for _, q := range bqQueries {
 		hasSpans := strings.Contains(q, "otel_spans_dedup")
 		hasLogs := strings.Contains(q, "otel_logs_dedup")
@@ -450,6 +489,9 @@ func validateSmokeSection(block fencedBlock) []string {
 			if m := bqTraceIDParamRE.FindStringSubmatch(q); m != nil {
 				spanQueryTraceVar = m[1]
 			}
+			if m := bqSpanIDParamRE.FindStringSubmatch(q); m != nil {
+				spanQuerySpanVar = m[1]
+			}
 		}
 		if hasLogs {
 			logQueryCount++
@@ -462,6 +504,9 @@ func validateSmokeSection(block fencedBlock) []string {
 			if m := bqTraceIDParamRE.FindStringSubmatch(q); m != nil {
 				logQueryTraceVar = m[1]
 			}
+			if m := bqSpanIDParamRE.FindStringSubmatch(q); m != nil {
+				logQuerySpanVar = m[1]
+			}
 		}
 	}
 	if spanQueryCount != 1 {
@@ -473,11 +518,20 @@ func validateSmokeSection(block fencedBlock) []string {
 	if spanQueryTraceVar != "" && logQueryTraceVar != "" && spanQueryTraceVar == logQueryTraceVar {
 		problems = append(problems, fmt.Sprintf("smoke span and log bq queries reuse the same trace_id parameter %s", spanQueryTraceVar))
 	}
+	if spanQuerySpanVar != "" && logQuerySpanVar != "" && spanQuerySpanVar == logQuerySpanVar {
+		problems = append(problems, fmt.Sprintf("smoke span and log bq queries reuse the same span_id parameter %s", spanQuerySpanVar))
+	}
 	if tracePostVar != "" && spanQueryTraceVar != "" && tracePostVar != spanQueryTraceVar {
 		problems = append(problems, fmt.Sprintf("smoke /v1/traces uses %s but otel_spans_dedup queries %s", tracePostVar, spanQueryTraceVar))
 	}
+	if spanPostSpanVar != "" && spanQuerySpanVar != "" && spanPostSpanVar != spanQuerySpanVar {
+		problems = append(problems, fmt.Sprintf("smoke /v1/traces uses %s but otel_spans_dedup queries span_id %s", spanPostSpanVar, spanQuerySpanVar))
+	}
 	if logPostVar != "" && logQueryTraceVar != "" && logPostVar != logQueryTraceVar {
 		problems = append(problems, fmt.Sprintf("smoke /v1/logs uses %s but otel_logs_dedup queries %s", logPostVar, logQueryTraceVar))
+	}
+	if logPostSpanVar != "" && logQuerySpanVar != "" && logPostSpanVar != logQuerySpanVar {
+		problems = append(problems, fmt.Sprintf("smoke /v1/logs uses %s but otel_logs_dedup queries span_id %s", logPostSpanVar, logQuerySpanVar))
 	}
 
 	if !strings.Contains(block.precedingText, "kubectl port-forward") {
@@ -485,6 +539,9 @@ func validateSmokeSection(block fencedBlock) []string {
 	}
 	if !gcloudRunProxyCmdRE.MatchString(block.precedingText) {
 		problems = append(problems, "smoke section missing gcloud run services proxy --port=4318 command for Cloud Run")
+	}
+	if !strings.Contains(block.precedingText, "run.services.get") && !strings.Contains(block.precedingText, "roles/run.viewer") {
+		problems = append(problems, "smoke section must note Cloud Run proxy requires run.services.get (e.g. roles/run.viewer)")
 	}
 	if !strings.Contains(block.precedingText, "gcloud auth print-identity-token") || (!strings.Contains(block.precedingText, "roles/run.invoker") && !strings.Contains(block.precedingText, "run.routes.invoke")) {
 		problems = append(problems, "smoke section missing Cloud Run caller ID token and invoker permission guidance")
@@ -496,14 +553,94 @@ func validateSmokeSection(block fencedBlock) []string {
 	return problems
 }
 
-func findBulletContaining(prose, needle string) string {
-	for _, line := range docsLines(prose) {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "- ") && strings.Contains(trimmed, needle) {
-			return trimmed
+// findBulletContaining finds a Markdown list item starting with "- " whose full
+// text (including indented continuation lines and nested blocks) contains needle.
+func findBulletContaining(doc, needle string) string {
+	lines := docsLines(doc)
+	for i := 0; i < len(lines); i++ {
+		if !strings.HasPrefix(lines[i], "- ") {
+			continue
+		}
+		var buf strings.Builder
+		buf.WriteString(lines[i])
+		inFence := false
+		for j := i + 1; j < len(lines); j++ {
+			line := lines[j]
+			trimmed := strings.TrimSpace(line)
+			if inFence {
+				buf.WriteByte('\n')
+				buf.WriteString(line)
+				if trimmed == "```" {
+					inFence = false
+				}
+				continue
+			}
+			if trimmed == "" {
+				// Keep blank line only if followed by indented continuation content.
+				if j+1 < len(lines) && (strings.HasPrefix(lines[j+1], "  ") || strings.HasPrefix(lines[j+1], "\t")) {
+					buf.WriteByte('\n')
+					continue
+				}
+				break
+			}
+			if !strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "\t") {
+				break
+			}
+			if fencedCodeHeaderRE.MatchString(trimmed) {
+				inFence = true
+			}
+			buf.WriteByte('\n')
+			buf.WriteString(line)
+		}
+		item := buf.String()
+		if strings.Contains(item, needle) {
+			return item
 		}
 	}
 	return ""
+}
+
+// isInsideCode reports whether byte offset pos in doc lies inside a Markdown
+// fenced code block or an inline-code backtick span on its line (e.g. both
+// `ghcr.io/...:0.2.0.` and `docker pull ghcr.io/...:0.2.0.`).
+func isInsideCode(doc string, pos int) bool {
+	// Check whether pos is inside a fenced code block.
+	inFence := false
+	lineStart := 0
+	for i := 0; i < pos; i++ {
+		if doc[i] == '\n' {
+			line := strings.TrimSpace(doc[lineStart:i])
+			if !inFence && fencedCodeHeaderRE.MatchString(line) {
+				inFence = true
+			} else if inFence && line == "```" {
+				inFence = false
+			}
+			lineStart = i + 1
+		}
+	}
+	if inFence {
+		return true
+	}
+	// Check inline-code backtick span parity on the current line.
+	openTicks := 0
+	for i := lineStart; i < pos; {
+		if doc[i] != '`' {
+			i++
+			continue
+		}
+		j := i
+		for j < pos && doc[j] == '`' {
+			j++
+		}
+		runLen := j - i
+		if openTicks == 0 {
+			openTicks = runLen
+		} else if runLen == openTicks {
+			openTicks = 0
+		}
+		i = j
+	}
+	return openTicks > 0
 }
 
 func quickstartProblems(doc string, in quickstartInputs) []string {
@@ -558,17 +695,24 @@ func quickstartProblems(doc string, in quickstartInputs) []string {
 
 	// 2. Every container image tag occurrence in docs/quickstart.md (including NOTE
 	//    callouts) must match Helm values.yaml image.tag (falling back to Chart.yaml
-	//    appVersion when image.tag is empty).
+	//    appVersion when image.tag is empty). Trailing sentence punctuation is stripped
+	//    only outside inline-code backticks so `:0.2.0.` inside backticks fails.
 	wantTag, err := expectedHelmImageTag(in.helmValues, in.helmChart)
 	if err != nil {
 		problems = append(problems, err.Error())
 	} else {
-		imageRefs := collectorImageRefRE.FindAllStringSubmatch(doc, -1)
-		if len(imageRefs) < 2 {
-			problems = append(problems, fmt.Sprintf("docs/quickstart.md references ghcr.io/googlecloudplatform/bq-otel-collector %d times, want >= 2", len(imageRefs)))
+		imageMatches := collectorImageRefRE.FindAllStringSubmatchIndex(doc, -1)
+		if len(imageMatches) < 2 {
+			problems = append(problems, fmt.Sprintf("docs/quickstart.md references ghcr.io/googlecloudplatform/bq-otel-collector %d times, want >= 2", len(imageMatches)))
 		}
-		for i, m := range imageRefs {
-			gotTag := strings.TrimRight(m[1], ".,;:")
+		for i, loc := range imageMatches {
+			gotTag := ""
+			if loc[2] >= 0 && loc[3] >= 0 {
+				gotTag = doc[loc[2]:loc[3]]
+			}
+			if !isInsideCode(doc, loc[0]) {
+				gotTag = strings.TrimRight(gotTag, ".,;:")
+			}
 			if gotTag != wantTag {
 				problems = append(problems, fmt.Sprintf("container image reference #%d has tag %q, want %q (from Helm values.yaml/Chart.yaml)", i+1, gotTag, wantTag))
 			}
@@ -836,11 +980,45 @@ func quickstartProblems(doc string, in quickstartInputs) []string {
 		}
 	}
 
-	if !strings.Contains(prose, "deployment-models.md#workload-identity-federation-gke") || !strings.Contains(prose, "roles/iam.workloadIdentityUser") {
-		problems = append(problems, "GKE Helm guidance must link to deployment-models.md#workload-identity-federation-gke and mention roles/iam.workloadIdentityUser")
+	gkeBullet := findBulletContaining(doc, "deploy/helm/bigquery-otel-collector")
+	if gkeBullet == "" {
+		problems = append(problems, "docs/quickstart.md missing Kubernetes / GKE Helm bullet")
+	} else if !strings.Contains(gkeBullet, "(deployment-models.md#workload-identity-federation-gke)") {
+		problems = append(problems, "GKE Helm bullet must link to deployment-models.md#workload-identity-federation-gke")
 	}
-	if !strings.Contains(prose, "foreground") && !strings.Contains(prose, "second shell") {
-		problems = append(problems, "Docker Compose guidance must note that compose up runs in the foreground (use a second shell or -d)")
+
+	gkeBindingCount := 0
+	for _, b := range blocks {
+		if b.lang != "bash" && b.lang != "sh" {
+			continue
+		}
+		if !strings.Contains(b.body, "gcloud iam service-accounts add-iam-policy-binding") {
+			continue
+		}
+		gkeBindingCount++
+		joined := strings.Join(strings.Fields(strings.ReplaceAll(b.body, "\\\n", " ")), " ")
+		if !strings.Contains(joined, "--role=roles/iam.workloadIdentityUser") && !strings.Contains(joined, "--role roles/iam.workloadIdentityUser") {
+			problems = append(problems, "GKE Workload Identity binding command must pass --role=roles/iam.workloadIdentityUser")
+		}
+		if !strings.Contains(joined, ".svc.id.goog[") {
+			problems = append(problems, "GKE Workload Identity binding command must target a .svc.id.goog[...] member")
+		}
+		if strings.Contains(joined, "$BQ_PROJECT.svc.id.goog") || strings.Contains(joined, "${BQ_PROJECT}.svc.id.goog") || !gkeProjectPoolRE.MatchString(joined) {
+			problems = append(problems, "GKE Workload Identity binding command must use a separate cluster-project variable (GKE_PROJECT) for .svc.id.goog rather than hardcoding BQ_PROJECT")
+		}
+		if !gkeProjectAssignRE.MatchString(b.body) {
+			problems = append(problems, "GKE Workload Identity binding block must define GKE_PROJECT (e.g. export GKE_PROJECT=\"${GKE_PROJECT:-$BQ_PROJECT}\")")
+		}
+	}
+	if gkeBindingCount != 1 {
+		problems = append(problems, fmt.Sprintf("docs/quickstart.md has %d GKE Workload Identity gcloud binding blocks, want 1", gkeBindingCount))
+	}
+
+	composeBullet := findBulletContaining(doc, "example/docker-compose.yml")
+	if composeBullet == "" {
+		problems = append(problems, "docs/quickstart.md missing Docker Compose bullet")
+	} else if !strings.Contains(composeBullet, "foreground") && !strings.Contains(composeBullet, "second shell") {
+		problems = append(problems, "Docker Compose bullet must note that compose up runs in the foreground (use a second shell or -d)")
 	}
 
 	return problems
@@ -855,8 +1033,8 @@ func deployReadmeTerraformCDProblems(readme string) []string {
 		if cdDeployTerraform.MatchString(b.body) {
 			problems = append(problems, fmt.Sprintf("deploy/README.md bash block #%d uses `cd deploy/terraform`; use `terraform -chdir=deploy/terraform`", i+1))
 		}
-		if bareTFInitApplyRE.MatchString(b.body) {
-			problems = append(problems, fmt.Sprintf("deploy/README.md bash block #%d runs bare `terraform init`/`apply` without `-chdir=deploy/terraform`", i+1))
+		if bareTFCommandRE.MatchString(b.body) {
+			problems = append(problems, fmt.Sprintf("deploy/README.md bash block #%d runs bare `terraform init`/`apply`/`state` without `-chdir=deploy/terraform`", i+1))
 		}
 	}
 	return problems
@@ -910,6 +1088,274 @@ func TestDeployReadmeUsesTerraformChdir(t *testing.T) {
 	if probs := deployReadmeTerraformCDProblems(mutatedBare); len(probs) == 0 {
 		t.Fatal("expected deployReadmeTerraformCDProblems to reject bare terraform apply")
 	}
+	mutatedStateRM := strings.Replace(readme, "terraform -chdir=deploy/terraform state rm 'google_kms_crypto_key_iam_member.bq_encryptor[0]'", "terraform state rm 'google_kms_crypto_key_iam_member.bq_encryptor[0]'", 1)
+	if mutatedStateRM == readme {
+		t.Fatal("bare state rm mutation did not change deploy/README.md")
+	}
+	if probs := deployReadmeTerraformCDProblems(mutatedStateRM); len(probs) == 0 {
+		t.Fatal("expected deployReadmeTerraformCDProblems to reject bare terraform state rm")
+	}
+}
+
+type recordedInvocation struct {
+	args []string
+	body string
+}
+
+func runQuickstartSmokeScript(t *testing.T, script string, extraEnv []string) (curls []recordedInvocation, bqs []recordedInvocation) {
+	t.Helper()
+	recDir := t.TempDir()
+	homeDir := t.TempDir()
+
+	// Define curl, bq, gcloud, and sleep as bash functions inside the script
+	// (no executables written under t.TempDir, so noexec-mounted temp dirs work)
+	// and run bash with --noprofile --norc plus a minimal hermetic environment.
+	wrappedScript := `
+set -euo pipefail
+curl() {
+  local n=1
+  while [ -e "$SMOKE_REC_DIR/curl_${n}.args" ]; do n=$((n + 1)); done
+  printf '%s\0' "$@" > "$SMOKE_REC_DIR/curl_${n}.args"
+  cat > "$SMOKE_REC_DIR/curl_${n}.body"
+}
+bq() {
+  local n=1
+  while [ -e "$SMOKE_REC_DIR/bq_${n}.args" ]; do n=$((n + 1)); done
+  printf '%s\0' "$@" > "$SMOKE_REC_DIR/bq_${n}.args"
+}
+gcloud() {
+  if [ "${1:-}" = "auth" ] && [ "${2:-}" = "print-identity-token" ]; then
+    printf '%s\n' "test-oidc-token"
+    return 0
+  fi
+  return 1
+}
+sleep() {
+  return 0
+}
+` + script
+
+	cmd := exec.Command("bash", "--noprofile", "--norc", "-c", wrappedScript)
+	env := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + homeDir,
+		"SMOKE_REC_DIR=" + recDir,
+		"BQ_PROJECT=my-project",
+		"BQ_DATASET=otel",
+	}
+	env = append(env, extraEnv...)
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("smoke script failed: %v\noutput:\n%s", err, string(out))
+	}
+
+	readRecords := func(prefix string) []recordedInvocation {
+		var out []recordedInvocation
+		for i := 1; ; i++ {
+			argsPath := filepath.Join(recDir, prefix+"_"+strconv.Itoa(i)+".args")
+			rawArgs, err := os.ReadFile(argsPath)
+			if errors.Is(err, os.ErrNotExist) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("reading %s: %v", argsPath, err)
+			}
+			rawArgs = bytes.TrimSuffix(rawArgs, []byte{0})
+			var args []string
+			if len(rawArgs) > 0 {
+				for part := range bytes.SplitSeq(rawArgs, []byte{0}) {
+					args = append(args, string(part))
+				}
+			}
+			body := ""
+			if rawBody, err := os.ReadFile(filepath.Join(recDir, prefix+"_"+strconv.Itoa(i)+".body")); err == nil {
+				body = string(rawBody)
+			}
+			out = append(out, recordedInvocation{args: args, body: body})
+		}
+		return out
+	}
+
+	return readRecords("curl"), readRecords("bq")
+}
+
+func assertValidAuthHeaderArgs(t *testing.T, args []string, wantHeader string) {
+	t.Helper()
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == "-H" && args[i+1] == wantHeader {
+			return
+		}
+	}
+	t.Errorf("curl args %q missing exact -H %q pair", args, wantHeader)
+}
+
+func TestQuickstartSmokeBlockExecutesInBothModes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash smoke execution test skipped on windows")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not found in PATH")
+	}
+	if _, err := exec.LookPath("openssl"); err != nil {
+		t.Skip("openssl not found in PATH")
+	}
+
+	doc := docsNormalizeEOL(testsupport.ReadRepoText(t, quickstartRelPath))
+	var smokeScript string
+	for _, b := range extractFencedBlocks(doc) {
+		if (b.lang == "bash" || b.lang == "sh") && strings.Contains(b.body, "curl ") && strings.Contains(b.body, "bq query ") {
+			smokeScript = b.body
+			break
+		}
+	}
+	if smokeScript == "" {
+		t.Fatal("smoke bash block not found in docs/quickstart.md")
+	}
+
+	extractSpanIDs := func(t *testing.T, body string) (traceID, spanID string) {
+		t.Helper()
+		var payload struct {
+			ResourceSpans []struct {
+				ScopeSpans []struct {
+					Spans []struct {
+						TraceID string `json:"traceId"`
+						SpanID  string `json:"spanId"`
+					} `json:"spans"`
+				} `json:"scopeSpans"`
+			} `json:"resourceSpans"`
+		}
+		if err := json.Unmarshal([]byte(body), &payload); err != nil {
+			t.Fatalf("invalid span JSON %q: %v", body, err)
+		}
+		if len(payload.ResourceSpans) == 0 || len(payload.ResourceSpans[0].ScopeSpans) == 0 || len(payload.ResourceSpans[0].ScopeSpans[0].Spans) == 0 {
+			t.Fatalf("span JSON %q missing resourceSpans[0].scopeSpans[0].spans[0]", body)
+		}
+		sp := payload.ResourceSpans[0].ScopeSpans[0].Spans[0]
+		if len(sp.TraceID) != 32 || !hexIDRE.MatchString(sp.TraceID) {
+			t.Fatalf("unexpected span traceId %q", sp.TraceID)
+		}
+		if len(sp.SpanID) != 16 || !hexIDRE.MatchString(sp.SpanID) {
+			t.Fatalf("unexpected span spanId %q", sp.SpanID)
+		}
+		return sp.TraceID, sp.SpanID
+	}
+
+	extractLogIDs := func(t *testing.T, body string) (traceID, spanID string) {
+		t.Helper()
+		var payload struct {
+			ResourceLogs []struct {
+				ScopeLogs []struct {
+					LogRecords []struct {
+						TraceID string `json:"traceId"`
+						SpanID  string `json:"spanId"`
+					} `json:"logRecords"`
+				} `json:"scopeLogs"`
+			} `json:"resourceLogs"`
+		}
+		if err := json.Unmarshal([]byte(body), &payload); err != nil {
+			t.Fatalf("invalid log JSON %q: %v", body, err)
+		}
+		if len(payload.ResourceLogs) == 0 || len(payload.ResourceLogs[0].ScopeLogs) == 0 || len(payload.ResourceLogs[0].ScopeLogs[0].LogRecords) == 0 {
+			t.Fatalf("log JSON %q missing resourceLogs[0].scopeLogs[0].logRecords[0]", body)
+		}
+		lr := payload.ResourceLogs[0].ScopeLogs[0].LogRecords[0]
+		if len(lr.TraceID) != 32 || !hexIDRE.MatchString(lr.TraceID) {
+			t.Fatalf("unexpected log traceId %q", lr.TraceID)
+		}
+		if len(lr.SpanID) != 16 || !hexIDRE.MatchString(lr.SpanID) {
+			t.Fatalf("unexpected log spanId %q", lr.SpanID)
+		}
+		return lr.TraceID, lr.SpanID
+	}
+
+	assertDataBinaryStdin := func(t *testing.T, args []string) {
+		t.Helper()
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "--data-binary" && args[i+1] == "@-" {
+				return
+			}
+		}
+		t.Errorf("curl args %q missing --data-binary @-", args)
+	}
+
+	t.Run("localhost_default_mode", func(t *testing.T) {
+		// Prove hermetic env isolation: even if parent has OTLP_HTTP_URL set,
+		// localhost mode ignores it and targets http://localhost:4318.
+		t.Setenv("OTLP_HTTP_URL", "https://poison.example")
+		curls, bqs := runQuickstartSmokeScript(t, smokeScript, nil)
+		if len(curls) != 2 {
+			t.Fatalf("got %d curl calls, want 2", len(curls))
+		}
+		if len(bqs) != 2 {
+			t.Fatalf("got %d bq calls, want 2", len(bqs))
+		}
+		for idx, c := range curls {
+			assertDataBinaryStdin(t, c.args)
+			for _, a := range c.args {
+				if a == "" {
+					t.Errorf("curl call #%d received unexpected empty argv element: %q", idx+1, c.args)
+				}
+				if strings.HasPrefix(a, "Authorization:") {
+					t.Errorf("localhost curl call #%d unexpectedly sent Authorization header: %q", idx+1, c.args)
+				}
+			}
+		}
+		if got := curls[0].args[len(curls[0].args)-1]; got != "http://localhost:4318/v1/traces" {
+			t.Errorf("curl #1 URL = %q, want http://localhost:4318/v1/traces", got)
+		}
+		if got := curls[1].args[len(curls[1].args)-1]; got != "http://localhost:4318/v1/logs" {
+			t.Errorf("curl #2 URL = %q, want http://localhost:4318/v1/logs", got)
+		}
+		spanTraceID, spanID := extractSpanIDs(t, curls[0].body)
+		logTraceID, logSpanID := extractLogIDs(t, curls[1].body)
+		if spanTraceID == logTraceID || spanID == logSpanID {
+			t.Fatalf("expected distinct span (%s/%s) and log (%s/%s) IDs", spanTraceID, spanID, logTraceID, logSpanID)
+		}
+		if !slices.Contains(bqs[0].args, "--parameter=trace_id::"+spanTraceID) || !slices.Contains(bqs[0].args, "--parameter=span_id::"+spanID) {
+			t.Errorf("bq #1 args %q missing span trace_id/span_id parameters", bqs[0].args)
+		}
+		if !slices.Contains(bqs[1].args, "--parameter=trace_id::"+logTraceID) || !slices.Contains(bqs[1].args, "--parameter=span_id::"+logSpanID) {
+			t.Errorf("bq #2 args %q missing log trace_id/span_id parameters", bqs[1].args)
+		}
+	})
+
+	t.Run("authenticated_cloud_run_mode", func(t *testing.T) {
+		authScript := strings.Replace(smokeScript,
+			`# AUTH_ARGS=(-H "Authorization: Bearer $(gcloud auth print-identity-token)")`,
+			`AUTH_ARGS=(-H "Authorization: Bearer $(gcloud auth print-identity-token)")`, 1)
+		if authScript == smokeScript {
+			t.Fatal("failed to uncomment Cloud Run AUTH_ARGS line in smoke script")
+		}
+		const runURL = "https://bq-otel-collector-example.a.run.app"
+		curls, bqs := runQuickstartSmokeScript(t, authScript, []string{"OTLP_HTTP_URL=" + runURL})
+		if len(curls) != 2 || len(bqs) != 2 {
+			t.Fatalf("got %d curls and %d bqs, want 2 each", len(curls), len(bqs))
+		}
+		if got := curls[0].args[len(curls[0].args)-1]; got != runURL+"/v1/traces" {
+			t.Errorf("curl #1 URL = %q, want %s/v1/traces", got, runURL)
+		}
+		if got := curls[1].args[len(curls[1].args)-1]; got != runURL+"/v1/logs" {
+			t.Errorf("curl #2 URL = %q, want %s/v1/logs", got, runURL)
+		}
+		for idx, c := range curls {
+			assertDataBinaryStdin(t, c.args)
+			assertValidAuthHeaderArgs(t, c.args, "Authorization: Bearer test-oidc-token")
+			if slices.Contains(c.args, "Bearer") {
+				t.Errorf("curl #%d split Bearer token across argv elements: %q", idx+1, c.args)
+			}
+		}
+
+		// Negative control: dropping inner quotes splits the Authorization header across argv.
+		brokenAuthScript := strings.ReplaceAll(authScript, `${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"}`, `${AUTH_ARGS[@]+${AUTH_ARGS[@]}}`)
+		if brokenAuthScript == authScript {
+			t.Fatal("negative control failed to mutate AUTH_ARGS expansion")
+		}
+		brokenCurls, _ := runQuickstartSmokeScript(t, brokenAuthScript, []string{"OTLP_HTTP_URL=" + runURL})
+		if len(brokenCurls) != 2 || !slices.Contains(brokenCurls[0].args, "Bearer") {
+			t.Fatalf("negative control expected unquoted AUTH_ARGS to split Bearer arg, got %q", brokenCurls)
+		}
+	})
 }
 
 func TestQuickstartMatchesRepoContract(t *testing.T) {
@@ -926,9 +1372,22 @@ func TestQuickstartMatchesRepoContract(t *testing.T) {
 	})
 }
 
-func TestQuickstartRejectsMutations(t *testing.T) {
-	in := loadQuickstartInputs(t)
-	base := docsNormalizeEOL(testsupport.ReadRepoText(t, quickstartRelPath))
+func verifyQuickstartMutations(t *testing.T, base string, in quickstartInputs) {
+	t.Helper()
+	wantTag, err := expectedHelmImageTag(in.helmValues, in.helmChart)
+	if err != nil {
+		t.Fatalf("expectedHelmImageTag: %v", err)
+	}
+	staleTag := "0.1.0"
+	if staleTag == wantTag {
+		staleTag = "0.0.9"
+	}
+	imgRef := "ghcr.io/googlecloudplatform/bq-otel-collector:" + wantTag
+
+	// Baseline itself must have zero problems.
+	for _, p := range quickstartProblems(base, in) {
+		t.Errorf("valid doc rejected: %s", p)
+	}
 
 	cases := []struct {
 		name     string
@@ -936,21 +1395,6 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 		inMod    func(quickstartInputs) quickstartInputs
 		wantSubs string
 	}{
-		{
-			name:     "clean_baseline",
-			mutate:   func(s string) string { return s },
-			wantSubs: "",
-		},
-		{
-			name: "equivalent_prose_and_comment_rewording_passes",
-			mutate: func(s string) string {
-				s = strings.Replace(s, "(it must already exist before running Terraform)", "(use a pre-existing GCS bucket before running Terraform)", 1)
-				s = strings.Replace(s, "dataset: false                # Disable auto_create when Terraform owns tables/views", "dataset: false", 1)
-				s = strings.Replace(s, `"$OTLP_HTTP_URL/v1/logs"`, `"${OTLP_HTTP_URL}/v1/logs"`, 1)
-				return s
-			},
-			wantSubs: "",
-		},
 		{
 			name: "broken_relative_link",
 			mutate: func(s string) string {
@@ -968,14 +1412,35 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 		{
 			name: "one_stale_image_tag_in_note",
 			mutate: func(s string) string {
-				return strings.Replace(s, "ghcr.io/googlecloudplatform/bq-otel-collector:0.2.0", "ghcr.io/googlecloudplatform/bq-otel-collector:0.1.0", 1)
+				return strings.Replace(s, imgRef, "ghcr.io/googlecloudplatform/bq-otel-collector:"+staleTag, 1)
 			},
-			wantSubs: `container image reference #1 has tag "0.1.0", want "0.2.0"`,
+			wantSubs: fmt.Sprintf(`has tag %q, want %q`, staleTag, wantTag),
+		},
+		{
+			name: "inline_code_image_tag_trailing_dot",
+			mutate: func(s string) string {
+				return strings.Replace(s, "`"+imgRef+"`", "`"+imgRef+".`", 1)
+			},
+			wantSubs: fmt.Sprintf(`has tag %q, want %q`, wantTag+".", wantTag),
+		},
+		{
+			name: "inline_code_command_image_tag_trailing_dot",
+			mutate: func(s string) string {
+				return strings.Replace(s, "`"+imgRef+"`", "`docker pull "+imgRef+".`", 1)
+			},
+			wantSubs: fmt.Sprintf(`has tag %q, want %q`, wantTag+".", wantTag),
+		},
+		{
+			name: "fenced_code_image_tag_trailing_dot",
+			mutate: func(s string) string {
+				return strings.Replace(s, "terraform -chdir=deploy/terraform init", "docker pull "+imgRef+".\nterraform -chdir=deploy/terraform init", 1)
+			},
+			wantSubs: fmt.Sprintf(`has tag %q, want %q`, wantTag+".", wantTag),
 		},
 		{
 			name: "empty_helm_image_tag_falls_back_to_app_version_and_rejects_mismatch",
 			mutate: func(s string) string {
-				return strings.Replace(s, "ghcr.io/googlecloudplatform/bq-otel-collector:0.2.0", "ghcr.io/googlecloudplatform/bq-otel-collector:0.1.0", 1)
+				return strings.Replace(s, imgRef, "ghcr.io/googlecloudplatform/bq-otel-collector:"+staleTag, 1)
 			},
 			inMod: func(orig quickstartInputs) quickstartInputs {
 				cp := orig
@@ -985,7 +1450,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				}
 				return cp
 			},
-			wantSubs: `container image reference #1 has tag "0.1.0", want "0.2.0"`,
+			wantSubs: fmt.Sprintf(`has tag %q, want %q`, staleTag, wantTag),
 		},
 		{
 			name: "stray_cd_deploy_terraform",
@@ -1088,9 +1553,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 		{
 			name: "missing_smoke_logs_query_only",
 			mutate: func(s string) string {
-				return strings.Replace(s,
-					"# Track A & Track B:\nbq query --project_id=\"$BQ_PROJECT\" --nouse_legacy_sql \\\n  --parameter=\"trace_id::$LOG_TRACE_ID\" --parameter=\"span_id::$LOG_SPAN_ID\" \\\n  \"SELECT COUNT(*) AS logs FROM \\`$BQ_PROJECT.$BQ_DATASET.otel_logs_dedup\\` WHERE timestamp BETWEEN TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 HOUR) AND TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL 1 HOUR) AND trace_id=@trace_id AND span_id=@span_id\"\n",
-					"", 1)
+				return smokeLogQueryBlockRE.ReplaceAllString(s, "")
 			},
 			wantSubs: "smoke block has 0 bq query commands targeting otel_logs_dedup, want 1",
 		},
@@ -1106,7 +1569,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 		{
 			name: "smoke_one_curl_hardcodes_localhost",
 			mutate: func(s string) string {
-				return strings.Replace(s, `"$OTLP_HTTP_URL/v1/logs"`, `http://localhost:4318/v1/logs`, 1)
+				return smokeLogURLRE.ReplaceAllString(s, "http://localhost:4318/v1/logs")
 			},
 			wantSubs: "smoke curl command 2 must target $OTLP_HTTP_URL",
 		},
@@ -1116,6 +1579,13 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				return strings.ReplaceAll(s, "$LOG_TRACE_ID", "$SPAN_TRACE_ID")
 			},
 			wantSubs: "reuse the same traceId variable",
+		},
+		{
+			name: "smoke_log_payload_missing_span_id",
+			mutate: func(s string) string {
+				return strings.Replace(s, `,"spanId":"$LOG_SPAN_ID"`, "", 1)
+			},
+			wantSubs: "smoke /v1/logs payload missing shell variable for spanId",
 		},
 		{
 			name: "smoke_missing_span_partition_filter",
@@ -1134,14 +1604,44 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 		{
 			name: "smoke_missing_cloud_run_proxy",
 			mutate: func(s string) string {
-				return strings.Replace(s, "either run `gcloud run services proxy bq-otel-collector --region=us-central1 --port=4318` and use the `http://localhost:4318` default, or ", "", 1)
+				return gcloudRunProxyCmdRE.ReplaceAllString(s, "gcloud run services describe bq-otel-collector")
 			},
-			wantSubs: "smoke section missing gcloud run services proxy",
+			wantSubs: "smoke section missing gcloud run services proxy --port=4318",
+		},
+		{
+			name: "smoke_missing_cloud_run_proxy_viewer_iam",
+			mutate: func(s string) string {
+				s = strings.ReplaceAll(s, "run.services.get", "run.routes.invoke")
+				s = strings.ReplaceAll(s, "roles/run.viewer", "roles/run.invoker")
+				return s
+			},
+			wantSubs: "run.services.get",
+		},
+		{
+			name: "smoke_log_curl_missing_data_binary",
+			mutate: func(s string) string {
+				return smokeLogDataBinaryRE.ReplaceAllString(s, "$1")
+			},
+			wantSubs: "smoke curl command 2 must pass --data-binary @-",
+		},
+		{
+			name: "smoke_unquoted_inner_auth_args",
+			mutate: func(s string) string {
+				return strings.Replace(s, `${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"}`, `${AUTH_ARGS[@]+${AUTH_ARGS[@]}}`, 1)
+			},
+			wantSubs: "must pass double-quoted guarded",
+		},
+		{
+			name: "smoke_log_query_mismatched_span_id",
+			mutate: func(s string) string {
+				return bqLogSpanIDParamRE.ReplaceAllLiteralString(s, `--parameter="span_id::$SPAN_ID"`)
+			},
+			wantSubs: "smoke /v1/logs uses $LOG_SPAN_ID but otel_logs_dedup queries span_id $SPAN_ID",
 		},
 		{
 			name: "smoke_quoted_heredoc_disables_expansion",
 			mutate: func(s string) string {
-				return strings.Replace(s, `"$OTLP_HTTP_URL/v1/logs" <<EOF`, `"$OTLP_HTTP_URL/v1/logs" <<'EOF'`, 1)
+				return smokeLogHeredocRE.ReplaceAllString(s, "$1 <<'EOF'")
 			},
 			wantSubs: "uses a quoted heredoc delimiter",
 		},
@@ -1176,7 +1676,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 		{
 			name: "smoke_missing_otlp_http_url_default",
 			mutate: func(s string) string {
-				return strings.Replace(s, "OTLP_HTTP_URL=\"${OTLP_HTTP_URL:-http://localhost:4318}\"\n", "", 1)
+				return smokeOTLPDefaultLineRE.ReplaceAllString(s, "")
 			},
 			wantSubs: "smoke block must define default OTLP_HTTP_URL",
 		},
@@ -1188,16 +1688,51 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 			wantSubs: "uses unguarded",
 		},
 		{
-			name: "missing_gke_workload_identity_role",
+			name: "missing_gke_workload_identity_role_in_command",
 			mutate: func(s string) string {
-				return strings.Replace(s, "roles/iam.workloadIdentityUser", "roles/viewer", 1)
+				return gkeRoleArgRE.ReplaceAllString(s, "--role=roles/viewer")
 			},
-			wantSubs: "roles/iam.workloadIdentityUser",
+			wantSubs: "GKE Workload Identity binding command must pass --role=roles/iam.workloadIdentityUser",
+		},
+		{
+			name: "gke_binding_hardcodes_bq_project_pool",
+			mutate: func(s string) string {
+				return gkeProjectPoolRE.ReplaceAllLiteralString(s, "$BQ_PROJECT.svc.id.goog")
+			},
+			wantSubs: "must use a separate cluster-project variable (GKE_PROJECT)",
+		},
+		{
+			name: "gke_binding_missing_gke_project_definition",
+			mutate: func(s string) string {
+				return gkeProjectAssignLineRE.ReplaceAllString(s, "")
+			},
+			wantSubs: "GKE Workload Identity binding block must define GKE_PROJECT",
+		},
+		{
+			name: "gke_bullet_missing_deployment_models_link",
+			mutate: func(s string) string {
+				return strings.Replace(s, "(deployment-models.md#workload-identity-federation-gke)", "(../deploy/README.md#authentication)", 1)
+			},
+			wantSubs: "GKE Helm bullet must link to deployment-models.md#workload-identity-federation-gke",
+		},
+		{
+			name: "gke_binding_missing_svc_id_goog_pool",
+			mutate: func(s string) string {
+				return strings.Replace(s, ".svc.id.goog[", ".iam.gserviceaccount.com[", 1)
+			},
+			wantSubs: "GKE Workload Identity binding command must target a .svc.id.goog[...] member",
+		},
+		{
+			name: "missing_compose_foreground_note",
+			mutate: func(s string) string {
+				return composeForegroundLineRE.ReplaceAllString(s, "")
+			},
+			wantSubs: "Docker Compose bullet must note that compose up runs in the foreground",
 		},
 		{
 			name: "missing_validate_signals_logs",
 			mutate: func(s string) string {
-				return strings.Replace(s, "# Track B (logs-only) or a logs-only auto_create sandbox: add -signals=logs.\n", "", 1)
+				return regexp.MustCompile(`(?m)^#[^\n]*-signals=logs[^\n]*\n`).ReplaceAllString(s, "")
 			},
 			wantSubs: "bq-otel-validate section must show -signals=logs",
 		},
@@ -1213,7 +1748,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			mutated := tc.mutate(base)
-			if tc.name != "clean_baseline" && mutated == base {
+			if mutated == base {
 				t.Fatal("mutation did not change quickstart.md")
 			}
 			curIn := in
@@ -1221,15 +1756,138 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				curIn = tc.inMod(in)
 			}
 			problems := quickstartProblems(mutated, curIn)
-			if tc.wantSubs == "" {
-				for _, p := range problems {
-					t.Errorf("valid doc rejected: %s", p)
-				}
-				return
-			}
 			if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, tc.wantSubs) }) {
 				t.Fatalf("expected problem containing %q, got %v", tc.wantSubs, problems)
 			}
 		})
 	}
+}
+
+// swapOnce toggles between two equivalent substrings (a -> b if a is present,
+// otherwise b -> a) so equivalence variants keep working regardless of which
+// form the checked-in document currently uses.
+func swapOnce(s, a, b string) string {
+	if strings.Contains(s, a) {
+		return strings.Replace(s, a, b, 1)
+	}
+	if strings.Contains(s, b) {
+		return strings.Replace(s, b, a, 1)
+	}
+	return s
+}
+
+func TestQuickstartRejectsMutations(t *testing.T) {
+	in := loadQuickstartInputs(t)
+	base := docsNormalizeEOL(testsupport.ReadRepoText(t, quickstartRelPath))
+	wantTag, err := expectedHelmImageTag(in.helmValues, in.helmChart)
+	if err != nil {
+		t.Fatalf("expectedHelmImageTag: %v", err)
+	}
+	bumpedTag := "0.3.0"
+	if bumpedTag == wantTag {
+		bumpedTag = "0.4.0"
+	}
+	imgRef := "ghcr.io/googlecloudplatform/bq-otel-collector:" + wantTag
+
+	t.Run("real_repo_doc", func(t *testing.T) {
+		verifyQuickstartMutations(t, base, in)
+	})
+
+	otlpPlainAssignRE := regexp.MustCompile(`(?m)^OTLP_HTTP_URL=`)
+	otlpExportAssignRE := regexp.MustCompile(`(?m)^export OTLP_HTTP_URL=`)
+
+	variants := []struct {
+		name      string
+		transform func(string) string
+		inMod     func(quickstartInputs) quickstartInputs
+	}{
+		{
+			name: "variant_prose_and_comment_rewording",
+			transform: func(s string) string {
+				s = swapOnce(s, "(it must already exist before running Terraform)", "(use a pre-existing GCS bucket before running Terraform)")
+				s = swapOnce(s, "dataset: false                # Disable auto_create when Terraform owns tables/views", "dataset: false")
+				s = swapOnce(s, "`"+imgRef+"`", imgRef+".")
+				return s
+			},
+		},
+		{
+			name: "variant_start_instead_of_either_run",
+			transform: func(s string) string {
+				return swapOnce(s, "either run `gcloud run services proxy", "start `gcloud run services proxy")
+			},
+		},
+		{
+			name: "variant_export_and_braced_otlp_http_url",
+			transform: func(s string) string {
+				if otlpPlainAssignRE.MatchString(s) {
+					s = otlpPlainAssignRE.ReplaceAllLiteralString(s, "export OTLP_HTTP_URL=")
+				} else if otlpExportAssignRE.MatchString(s) {
+					s = otlpExportAssignRE.ReplaceAllLiteralString(s, "OTLP_HTTP_URL=")
+				}
+				s = swapOnce(s, `"$OTLP_HTTP_URL/v1/logs"`, `"${OTLP_HTTP_URL}/v1/logs"`)
+				return s
+			},
+		},
+		{
+			name: "variant_wrapped_offload_bucket_bullet",
+			transform: func(s string) string {
+				return swapOnce(s, ", and set `offload.bucket`", ",\n  and set `offload.bucket`")
+			},
+		},
+		{
+			name: "variant_simultaneous_version_bump",
+			transform: func(s string) string {
+				return strings.ReplaceAll(s, imgRef, "ghcr.io/googlecloudplatform/bq-otel-collector:"+bumpedTag)
+			},
+			inMod: func(orig quickstartInputs) quickstartInputs {
+				cp := orig
+				cp.helmValues = map[string]any{
+					"image":    map[string]any{"tag": bumpedTag},
+					"bigquery": orig.helmValues["bigquery"],
+				}
+				cp.helmChart = map[string]any{
+					"appVersion": bumpedTag,
+				}
+				return cp
+			},
+		},
+	}
+
+	for _, v := range variants {
+		t.Run(v.name, func(t *testing.T) {
+			variantDoc := v.transform(base)
+			if variantDoc == base {
+				t.Fatalf("variant %s did not modify quickstart.md", v.name)
+			}
+			variantIn := in
+			if v.inMod != nil {
+				variantIn = v.inMod(in)
+			}
+			verifyQuickstartMutations(t, variantDoc, variantIn)
+		})
+	}
+
+	// Prove that adopting all equivalent doc edits at once in quickstart.md still
+	// keeps every bidirectional variant active (zero no-op guard failures) and green.
+	t.Run("all_equivalent_edits_adopted_bidirectional_variants_stay_green", func(t *testing.T) {
+		adopted := base
+		for _, v := range variants[:4] {
+			adopted = v.transform(adopted)
+		}
+		if adopted == base {
+			t.Fatal("combined equivalent edits did not change quickstart.md")
+		}
+		for _, p := range quickstartProblems(adopted, in) {
+			t.Errorf("combined equivalent doc rejected: %s", p)
+		}
+		for _, v := range variants[:4] {
+			toggled := v.transform(adopted)
+			if toggled == adopted {
+				t.Fatalf("bidirectional variant %s became a no-op after adopting equivalent edits", v.name)
+			}
+			for _, p := range quickstartProblems(toggled, in) {
+				t.Errorf("toggled bidirectional variant %s rejected: %s", v.name, p)
+			}
+		}
+	})
 }
