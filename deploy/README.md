@@ -377,7 +377,7 @@ any other error fails the job.
   reports the job done. `terraform apply` fails with BigQuery's reason and
   message when the job ends with an error (for example `accessDenied`, a
   quota, or a table that does not support search indexes), and fails when the
-  job is not done in time. After a timeout, run `terraform apply` again: it
+  job is not done in time. After a timeout, run `terraform -chdir=deploy/terraform apply` again: it
   waits for the same job and submits no new one.
 - **A failed job keeps failing Terraform.** Once a job has ended with an
   error, every later `terraform plan` and `terraform apply` fails with that
