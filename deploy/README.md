@@ -49,9 +49,8 @@ The chart defaults to `appVersion: "0.2.0"` / `image.tag: "0.2.0"` matching
 
 ```bash
 # Provision BigQuery tables first (v1.0.0)
-cd deploy/terraform
-terraform init
-terraform apply -var="project_id=my-project"
+terraform -chdir=deploy/terraform init
+terraform -chdir=deploy/terraform apply -var="project_id=my-project"
 
 # Install the collector using the release image (or override image.repository / image.tag)
 helm install otel-collector deploy/helm/bigquery-otel-collector \
@@ -75,8 +74,8 @@ command in `deploy/cloudrun/service.yaml`) or update
 
 ```bash
 # Provision BigQuery and IAM (v1.0.0)
-cd deploy/terraform
-terraform apply -var="project_id=my-project"
+terraform -chdir=deploy/terraform init
+terraform -chdir=deploy/terraform apply -var="project_id=my-project"
 
 # Deploy the collector (after copying or pushing the 0.2.0 image to Artifact Registry)
 gcloud run services replace deploy/cloudrun/service.yaml
@@ -255,7 +254,7 @@ creates the dataset in `US` unless you set `location`, so a regional key needs
 the matching `location`:
 
 ```bash
-terraform apply \
+terraform -chdir=deploy/terraform apply \
   -var="project_id=my-project" \
   -var="location=us-central1" \
   -var="kms_key_name=projects/my-project/locations/us-central1/keyRings/otel/cryptoKeys/bq"
@@ -274,7 +273,7 @@ capture upserts and deletes, at query time. The option bounds how stale results
 may be; it does not exclude recent partitions from queries.
 
 ```bash
-terraform apply \
+terraform -chdir=deploy/terraform apply \
   -var="project_id=my-project" \
   -var="max_staleness=15m"
 ```
@@ -309,7 +308,7 @@ require a partition filter on queries:
 | `enable_background_reservation` | `false` | Enterprise/Enterprise Plus `BACKGROUND` reservation (`background_reservation_slots`, default `50`) for search index maintenance |
 
 ```bash
-terraform apply \
+terraform -chdir=deploy/terraform apply \
   -var="project_id=my-project" \
   -var="spans_partition_expiration_days=365" \
   -var="logs_partition_expiration_days=90" \
@@ -383,7 +382,7 @@ any other error fails the job.
   error, every later `terraform plan` and `terraform apply` fails with that
   error until the job is retried.
 - **Retry with `-replace`.** After fixing the cause, run
-  `terraform apply -replace='google_bigquery_job.otel_logs_search_index[0]'`
+  `terraform -chdir=deploy/terraform apply -replace='google_bigquery_job.otel_logs_search_index[0]'`
   (or the spans or metrics job). Every job, including a retry, gets a fresh
   job ID, because BigQuery keeps job IDs in its job history; the
   `search_index_job_ids` output shows the current ones.
@@ -430,7 +429,7 @@ Set `labels` in the Terraform module to apply labels to the dataset, all
 tables, and all views for cost allocation and governance:
 
 ```bash
-terraform apply \
+terraform -chdir=deploy/terraform apply \
   -var="project_id=my-project" \
   -var='labels={environment="production",team="observability"}'
 ```
@@ -442,7 +441,7 @@ account `roles/storage.objectCreator` and `roles/storage.objectViewer` on the
 bucket so the collector can upload large payloads and verify them:
 
 ```bash
-terraform apply \
+terraform -chdir=deploy/terraform apply \
   -var="project_id=my-project" \
   -var="offload_bucket=my-otel-offload-bucket"
 ```
@@ -485,7 +484,7 @@ module to put them behind a policy tag and a data masking policy:
 | `masked_reader_members` | `[]` | Principals granted the Masked Reader role on the data masking policy |
 
 ```bash
-terraform apply \
+terraform -chdir=deploy/terraform apply \
   -var="project_id=my-project" \
   -var="enable_column_level_security=true" \
   -var='fine_grained_reader_members=["group:otel-admins@example.com"]' \
