@@ -49,9 +49,8 @@ The chart defaults to `appVersion: "0.2.0"` / `image.tag: "0.2.0"` matching
 
 ```bash
 # Provision BigQuery tables first (v1.0.0)
-cd deploy/terraform
-terraform init
-terraform apply -var="project_id=my-project"
+terraform -chdir=deploy/terraform init
+terraform -chdir=deploy/terraform apply -var="project_id=my-project"
 
 # Install the collector using the release image (or override image.repository / image.tag)
 helm install otel-collector deploy/helm/bigquery-otel-collector \
@@ -75,8 +74,8 @@ command in `deploy/cloudrun/service.yaml`) or update
 
 ```bash
 # Provision BigQuery and IAM (v1.0.0)
-cd deploy/terraform
-terraform apply -var="project_id=my-project"
+terraform -chdir=deploy/terraform init
+terraform -chdir=deploy/terraform apply -var="project_id=my-project"
 
 # Deploy the collector (after copying or pushing the 0.2.0 image to Artifact Registry)
 gcloud run services replace deploy/cloudrun/service.yaml
