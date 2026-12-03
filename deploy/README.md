@@ -262,7 +262,7 @@ terraform -chdir=deploy/terraform apply \
 ```
 
 Terraform also grants the BigQuery encryption service agent
-`roles/cloudkms.cryptoKeyEncrypterDecrypter` on the key automatically (`google_kms_crypto_key_iam_member.bq_encryptor[0]`). When running two workspaces side by side in the same project, either pass a distinct `kms_key_name` for the new workspace or hand off ownership cleanly (`terraform state rm 'google_kms_crypto_key_iam_member.bq_encryptor[0]'` on legacy state before `terraform destroy`; see [Side-by-Side Workspaces in One GCP Project](#side-by-side-workspaces-in-one-gcp-project)). When `kms_key_name` is empty (the default), the dataset uses Google-managed encryption.
+`roles/cloudkms.cryptoKeyEncrypterDecrypter` on the key automatically (`google_kms_crypto_key_iam_member.bq_encryptor[0]`). When running two workspaces side by side in the same project, either pass a distinct `kms_key_name` for the new workspace or hand off ownership cleanly (`terraform -chdir=deploy/terraform state rm 'google_kms_crypto_key_iam_member.bq_encryptor[0]'` on legacy state before `terraform destroy`; see [Side-by-Side Workspaces in One GCP Project](#side-by-side-workspaces-in-one-gcp-project)). When `kms_key_name` is empty (the default), the dataset uses Google-managed encryption.
 
 ### Max Staleness
 
