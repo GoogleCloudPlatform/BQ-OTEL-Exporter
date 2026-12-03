@@ -7674,8 +7674,17 @@ func endsWithUnescapedBackslash(s string) bool {
 	return n%2 == 1
 }
 
-func isMakefileConditionalLine(trimmed string) bool {
-	for _, kw := range []string{"ifdef", "ifndef", "ifeq", "ifneq", "else", "endif"} {
+type makefileCondKind int
+
+const (
+	makeCondNone makefileCondKind = iota
+	makeCondOpen
+	makeCondElse
+	makeCondClose
+)
+
+func classifyMakefileConditionalLine(trimmed string) makefileCondKind {
+	matchesKW := func(kw string) bool {
 		if trimmed == kw {
 			return true
 		}
@@ -7685,17 +7694,57 @@ func isMakefileConditionalLine(trimmed string) bool {
 				return true
 			}
 		}
+		return false
+	}
+	for _, kw := range []string{"ifdef", "ifndef", "ifeq", "ifneq"} {
+		if matchesKW(kw) {
+			return makeCondOpen
+		}
+	}
+	if matchesKW("else") {
+		return makeCondElse
+	}
+	if matchesKW("endif") {
+		return makeCondClose
+	}
+	return makeCondNone
+}
+
+func containsUnescapedCharOutsideMakeVars(s string, target byte) bool {
+	varDepth := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\\' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if c == '$' && i+1 < len(s) && (s[i+1] == '(' || s[i+1] == '{') {
+			varDepth++
+			i++
+			continue
+		}
+		if varDepth > 0 {
+			if c == ')' || c == '}' {
+				varDepth--
+			}
+			continue
+		}
+		if c == target {
+			return true
+		}
 	}
 	return false
 }
 
 // parseMakefileTargetHeader parses a non-indented GNU Make rule header line.
 // It returns the declared target names, whether the rule uses double-colon
-// (`::`) syntax, any inline recipe following `;`, and ok=true when the line is
-// a rule header rather than a variable assignment or target-specific variable.
-func parseMakefileTargetHeader(line string) ([]string, bool, string, bool) {
+// (`::`) syntax, any inline recipe following `;`, whether `;` introduced an
+// inline recipe (even an empty one like `test: ;`), and ok=true when the line
+// is a rule header rather than a variable assignment or target-specific
+// variable.
+func parseMakefileTargetHeader(line string) ([]string, bool, string, bool, bool) {
 	if line == "" || line[0] == ' ' || line[0] == '\t' || line[0] == '#' {
-		return nil, false, "", false
+		return nil, false, "", false, false
 	}
 	// Find the first ':' outside Make variable references $(...) / ${...} and
 	// before any unescaped '#' comment.
@@ -7727,51 +7776,80 @@ func parseMakefileTargetHeader(line string) ([]string, bool, string, bool) {
 		}
 	}
 	if colonIdx <= 0 {
-		return nil, false, "", false
+		return nil, false, "", false, false
 	}
 	lhs := line[:colonIdx]
-	if strings.Contains(lhs, "=") {
-		return nil, false, "", false
+	if containsUnescapedCharOutsideMakeVars(lhs, '=') {
+		return nil, false, "", false, false
 	}
 	rhs := line[colonIdx+1:]
 	if strings.HasPrefix(rhs, "=") || strings.HasPrefix(rhs, ":=") || strings.HasPrefix(rhs, "::=") {
-		return nil, false, "", false
+		return nil, false, "", false, false
 	}
 	doubleColon := false
 	if strings.HasPrefix(rhs, ":") {
 		doubleColon = true
 		rhs = rhs[1:]
 	}
+	// Scan rhs left-to-right outside $(...) / ${...} and escapes for the first
+	// '#' or ';': '#' ends prerequisites with no inline recipe, while ';' starts
+	// an inline recipe (even when empty, e.g. `test: ;`).
 	prereqs := rhs
 	inlineRecipe := ""
-	if semiIdx := strings.IndexByte(rhs, ';'); semiIdx >= 0 {
-		prereqs = rhs[:semiIdx]
-		inlineRecipe = strings.TrimSpace(rhs[semiIdx+1:])
+	hasInlineRecipe := false
+	varDepth = 0
+	for i := 0; i < len(rhs); i++ {
+		c := rhs[i]
+		if c == '\\' && i+1 < len(rhs) {
+			i++
+			continue
+		}
+		if c == '$' && i+1 < len(rhs) && (rhs[i+1] == '(' || rhs[i+1] == '{') {
+			varDepth++
+			i++
+			continue
+		}
+		if varDepth > 0 {
+			if c == ')' || c == '}' {
+				varDepth--
+			}
+			continue
+		}
+		if c == '#' {
+			prereqs = rhs[:i]
+			break
+		}
+		if c == ';' {
+			prereqs = rhs[:i]
+			inlineRecipe = strings.TrimSpace(rhs[i+1:])
+			hasInlineRecipe = true
+			break
+		}
 	}
-	if hashIdx := strings.IndexByte(prereqs, '#'); hashIdx >= 0 {
-		prereqs = prereqs[:hashIdx]
-	}
-	// Reject target-specific variable assignments (`target: VAR = val`) when
-	// there is no inline recipe.
-	if inlineRecipe == "" && strings.Contains(prereqs, "=") {
-		return nil, false, "", false
+	// Reject target-specific variable assignments (`target: VAR = val`) even
+	// when the assigned value contains `;` or `#`.
+	if containsUnescapedCharOutsideMakeVars(prereqs, '=') {
+		return nil, false, "", false, false
 	}
 	targets := strings.Fields(lhs)
 	if len(targets) == 0 {
-		return nil, false, "", false
+		return nil, false, "", false, false
 	}
-	return targets, doubleColon, inlineRecipe, true
+	return targets, doubleColon, inlineRecipe, hasInlineRecipe, true
 }
 
-// makefileTargetRecipeLines extracts the effective logical recipe commands
-// declared for target in makefileText. It joins GNU Make backslash-newline
-// continuations (`\` at EOL, stripping at most one leading tab from each
-// continuation line per GNU Make §5.1.1) into single logical commands, tolerates
+// makefileTargetRecipeLines extracts the effective unconditional logical recipe
+// commands declared for target in makefileText. It joins GNU Make
+// backslash-newline continuations (`\` at EOL, stripping at most one leading
+// tab from each continuation line per GNU Make §5.1.1) into single logical
+// commands, honors `# comment \` line continuations (§3.1.1), tolerates
 // optional spaces before `:` (`test :`), prerequisites immediately after `:`
 // (`test:fmt`), Make conditional directives (`ifdef`/`ifndef`/`ifeq`/`ifneq`/
-// `else`/`endif`) inside recipes, and duplicate target rules (preserving earlier
-// recipes across prerequisite-only rules, replacing on overriding single-colon
-// recipes, and appending on double-colon `::` rules).
+// `else`/`endif`) while refusing to credit commands defined only inside a
+// conditional branch (`condDepth > 0`), and handles duplicate target rules
+// (preserving earlier recipes across prerequisite-only rules, replacing on
+// overriding single-colon rules including empty overrides such as `test: ;`,
+// and appending on double-colon `::` rules).
 func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 	lines := strings.Split(docsNormalizeEOL(makefileText), "\n")
 	var recipes []string
@@ -7780,22 +7858,27 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 	found := false
 	inTarget := false
 	inDoubleColon := false
+	hasRecipe := false
 	continuingRecipe := false
 	continuingHeader := false
+	currentRecipeCondDepth := 0
+	condDepth := 0
 
 	flushCurrentRecipe := func() {
+		defer func() {
+			currentRecipe.Reset()
+			continuingRecipe = false
+		}()
 		if currentRecipe.Len() == 0 {
 			return
 		}
-		if cmd := strings.TrimSpace(currentRecipe.String()); cmd != "" {
+		if cmd := strings.TrimSpace(currentRecipe.String()); cmd != "" && currentRecipeCondDepth == 0 {
 			ruleRecipes = append(ruleRecipes, cmd)
 		}
-		currentRecipe.Reset()
-		continuingRecipe = false
 	}
 	commitRule := func() {
 		flushCurrentRecipe()
-		if len(ruleRecipes) == 0 {
+		if !hasRecipe {
 			return
 		}
 		if inDoubleColon {
@@ -7804,6 +7887,18 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 			recipes = slices.Clone(ruleRecipes)
 		}
 		ruleRecipes = nil
+		hasRecipe = false
+	}
+	applyCond := func(kind makefileCondKind) {
+		switch kind {
+		case makeCondOpen:
+			condDepth++
+		case makeCondClose:
+			if condDepth > 0 {
+				condDepth--
+			}
+		case makeCondNone, makeCondElse:
+		}
 	}
 
 	for _, line := range lines {
@@ -7823,25 +7918,46 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 		}
 		if inTarget {
 			if strings.HasPrefix(line, "\t") {
+				hasRecipe = true
 				part := line[1:]
 				if endsWithUnescapedBackslash(part) {
 					currentRecipe.WriteString(part[:len(part)-1])
+					currentRecipeCondDepth = condDepth
 					continuingRecipe = true
 					continue
 				}
-				if cmd := strings.TrimSpace(part); cmd != "" {
+				if cmd := strings.TrimSpace(part); cmd != "" && condDepth == 0 {
 					ruleRecipes = append(ruleRecipes, cmd)
 				}
 				continue
 			}
 			trimmed := strings.TrimSpace(line)
-			if trimmed == "" || strings.HasPrefix(trimmed, "#") || isMakefileConditionalLine(trimmed) {
+			if trimmed == "" {
+				continue
+			}
+			if strings.HasPrefix(trimmed, "#") {
+				continuingHeader = endsWithUnescapedBackslash(line)
+				continue
+			}
+			if cond := classifyMakefileConditionalLine(trimmed); cond != makeCondNone {
+				applyCond(cond)
+				continuingHeader = endsWithUnescapedBackslash(line)
 				continue
 			}
 			commitRule()
 			inTarget = false
 		}
-		targets, doubleColon, inlineRecipe, ok := parseMakefileTargetHeader(line)
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") {
+			continuingHeader = endsWithUnescapedBackslash(line)
+			continue
+		}
+		if cond := classifyMakefileConditionalLine(trimmed); cond != makeCondNone {
+			applyCond(cond)
+			continuingHeader = endsWithUnescapedBackslash(line)
+			continue
+		}
+		targets, doubleColon, inlineRecipe, hasInlineRecipe, ok := parseMakefileTargetHeader(line)
 		if !ok || !slices.Contains(targets, target) {
 			if endsWithUnescapedBackslash(line) {
 				continuingHeader = true
@@ -7852,11 +7968,13 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 		inTarget = true
 		inDoubleColon = doubleColon
 		ruleRecipes = nil
-		if inlineRecipe != "" {
+		hasRecipe = hasInlineRecipe
+		if hasInlineRecipe {
 			if endsWithUnescapedBackslash(inlineRecipe) {
 				currentRecipe.WriteString(inlineRecipe[:len(inlineRecipe)-1])
+				currentRecipeCondDepth = condDepth
 				continuingRecipe = true
-			} else {
+			} else if inlineRecipe != "" && condDepth == 0 {
 				ruleRecipes = append(ruleRecipes, inlineRecipe)
 			}
 		} else if endsWithUnescapedBackslash(line) {
@@ -7888,21 +8006,33 @@ func stripMakeRecipePrefixes(cmd string) (string, bool) {
 	return s, ignoresErrors
 }
 
+type shellSimpleCommand struct {
+	cmd    string
+	prevOp string
+	nextOp string
+}
+
 // splitShellSimpleCommands splits a single logical shell command line on
-// unquoted command separators (`&&`, `||`, `;`, `|`, `&`, ignoring `>&`/`<&`)
-// and truncates unquoted `#` comments.
-func splitShellSimpleCommands(line string) []string {
-	var cmds []string
+// unquoted command separators (`&&`, `||`, `;`, `|`, `&`, keeping `>&`, `<&`,
+// `&>`, and `&>>` attached as redirections) and truncates unquoted `#` comments.
+func splitShellSimpleCommands(line string) []shellSimpleCommand {
+	var cmds []shellSimpleCommand
 	var cur strings.Builder
 	inSingle := false
 	inDouble := false
 	escaped := false
+	prevOp := ""
 
-	flush := func() {
+	flushWithOp := func(nextOp string) {
 		if s := strings.TrimSpace(cur.String()); s != "" {
-			cmds = append(cmds, s)
+			cmds = append(cmds, shellSimpleCommand{
+				cmd:    s,
+				prevOp: prevOp,
+				nextOp: nextOp,
+			})
 		}
 		cur.Reset()
+		prevOp = nextOp
 	}
 
 	for i := 0; i < len(line); i++ {
@@ -7941,31 +8071,41 @@ func splitShellSimpleCommands(line string) []string {
 			cur.WriteByte(c)
 		case '#':
 			if cur.Len() == 0 || unicode.IsSpace(rune(line[i-1])) {
-				flush()
+				flushWithOp("")
 				return cmds
 			}
 			cur.WriteByte(c)
 		case ';':
-			flush()
+			flushWithOp(";")
 		case '|':
-			flush()
 			if i+1 < len(line) && line[i+1] == '|' {
+				flushWithOp("||")
 				i++
+			} else {
+				flushWithOp("|")
 			}
 		case '&':
 			if i > 0 && (line[i-1] == '>' || line[i-1] == '<') {
 				cur.WriteByte(c)
 				continue
 			}
-			flush()
-			if i+1 < len(line) && line[i+1] == '&' {
+			if i+1 < len(line) && line[i+1] == '>' {
+				cur.WriteByte(c)
+				cur.WriteByte('>')
 				i++
+				continue
+			}
+			if i+1 < len(line) && line[i+1] == '&' {
+				flushWithOp("&&")
+				i++
+			} else {
+				flushWithOp("&")
 			}
 		default:
 			cur.WriteByte(c)
 		}
 	}
-	flush()
+	flushWithOp("")
 	return cmds
 }
 
@@ -8053,26 +8193,43 @@ func isShellEnvAssignment(tok string) bool {
 	return true
 }
 
+func shellCommandHead(cmd string) string {
+	words := shellWords(cmd)
+	idx := 0
+	for idx < len(words) && isShellEnvAssignment(words[idx]) {
+		idx++
+	}
+	if idx >= len(words) {
+		return ""
+	}
+	return words[idx]
+}
+
 type goTestInvocation struct {
-	race       bool
-	cover      bool
-	count      string
-	hasTimeout bool
-	timeout    time.Duration
-	tags       []string
-	packages   []string
+	race           bool
+	cover          bool
+	count          string
+	hasTimeout     bool
+	timeout        time.Duration
+	hasRun         bool
+	hasSkip        bool
+	disallowedFlag string
+	tags           []string
+	packages       []string
 }
 
 var goTestValueFlags = map[string]bool{
-	"-asmflags": true, "-bench": true, "-benchtime": true, "-blockprofile": true,
-	"-blockprofilerate": true, "-buildvcs": true, "-compiler": true, "-count": true,
-	"-covermode": true, "-coverpkg": true, "-coverprofile": true, "-cpu": true,
-	"-cpuprofile": true, "-exec": true, "-fuzz": true, "-fuzzminimizetime": true,
-	"-fuzztime": true, "-gcflags": true, "-installsuffix": true, "-ldflags": true,
+	"-C": true, "-asmflags": true, "-bench": true, "-benchtime": true,
+	"-blockprofile": true, "-blockprofilerate": true, "-buildmode": true,
+	"-buildvcs": true, "-compiler": true, "-count": true, "-covermode": true,
+	"-coverpkg": true, "-coverprofile": true, "-cpu": true, "-cpuprofile": true,
+	"-exec": true, "-fuzz": true, "-fuzzminimizetime": true, "-fuzztime": true,
+	"-gccgoflags": true, "-gcflags": true, "-installsuffix": true, "-ldflags": true,
 	"-list": true, "-memprofile": true, "-memprofilerate": true, "-mod": true,
-	"-modfile": true, "-mutexprofile": true, "-mutexprofilefraction": true, "-o": true,
-	"-outputdir": true, "-overlay": true, "-p": true, "-pgo": true, "-pkgdir": true,
-	"-run": true, "-shuffle": true, "-skip": true, "-tags": true, "-timeout": true,
+	"-modfile": true, "-mutexprofile": true, "-mutexprofilefraction": true,
+	"-o": true, "-outputdir": true, "-overlay": true, "-p": true,
+	"-parallel": true, "-pgo": true, "-pkgdir": true, "-run": true,
+	"-shuffle": true, "-skip": true, "-tags": true, "-timeout": true,
 	"-toolexec": true, "-trace": true, "-vet": true,
 }
 
@@ -8101,6 +8258,7 @@ func parseGoTestInvocation(cmd string, allowMakeGoTest bool) (goTestInvocation, 
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
 		if tok == "-args" || tok == "--args" {
+			inv.disallowedFlag = tok
 			break
 		}
 		if tok == "--" {
@@ -8116,18 +8274,52 @@ func parseGoTestInvocation(cmd string, allowMakeGoTest bool) (goTestInvocation, 
 			norm = norm[1:]
 		}
 		name, val, hasEq := strings.Cut(norm, "=")
+		if strings.HasPrefix(name, "-test.") {
+			name = "-" + strings.TrimPrefix(name, "-test.")
+		}
 		switch name {
+		case "-n":
+			if !hasEq {
+				inv.disallowedFlag = name
+			} else if b, err := strconv.ParseBool(val); err != nil || b {
+				inv.disallowedFlag = name
+			}
+		case "-c":
+			if !hasEq {
+				inv.disallowedFlag = name
+			} else if b, err := strconv.ParseBool(val); err != nil || b {
+				inv.disallowedFlag = name
+			}
+		case "-list", "-exec", "-C":
+			inv.disallowedFlag = name
+			if !hasEq && i+1 < len(args) {
+				i++
+			}
+		case "-run":
+			inv.hasRun = true
+			if !hasEq && i+1 < len(args) {
+				i++
+			}
+		case "-skip":
+			inv.hasSkip = true
+			if !hasEq && i+1 < len(args) {
+				i++
+			}
 		case "-race":
 			if !hasEq {
 				inv.race = true
 			} else if b, err := strconv.ParseBool(val); err == nil {
 				inv.race = b
+			} else {
+				inv.race = false
 			}
 		case "-cover":
 			if !hasEq {
 				inv.cover = true
 			} else if b, err := strconv.ParseBool(val); err == nil {
 				inv.cover = b
+			} else {
+				inv.cover = false
 			}
 		case "-count":
 			if !hasEq {
@@ -8180,8 +8372,24 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 		return false, err
 	}
 	for _, activeLine := range activeLines {
-		for _, simpleCmd := range splitShellSimpleCommands(activeLine) {
-			if inv, ok := parseGoTestInvocation(simpleCmd, false); ok && pred(inv) {
+		cmds := splitShellSimpleCommands(activeLine)
+		shortCircuited := false
+		for _, sc := range cmds {
+			head := shellCommandHead(sc.cmd)
+			if shortCircuited {
+				break
+			}
+			if head == "exit" || head == "return" {
+				return false, nil
+			}
+			if head == "false" {
+				shortCircuited = true
+				continue
+			}
+			if sc.prevOp == "||" || sc.nextOp == "||" || sc.nextOp == "|" || sc.nextOp == "&" {
+				continue
+			}
+			if inv, ok := parseGoTestInvocation(sc.cmd, false); ok && inv.disallowedFlag == "" && pred(inv) {
 				return true, nil
 			}
 		}
@@ -8195,10 +8403,16 @@ func makefileRecipesHaveMatchingGoTest(recipes []string, pred func(goTestInvocat
 		if ignoresErrors {
 			continue
 		}
-		for _, simpleCmd := range splitShellSimpleCommands(stripped) {
-			if inv, ok := parseGoTestInvocation(simpleCmd, true); ok && pred(inv) {
-				return true
-			}
+		cmds := splitShellSimpleCommands(stripped)
+		if len(cmds) != 1 {
+			continue
+		}
+		sc := cmds[0]
+		if sc.prevOp != "" || sc.nextOp != "" {
+			continue
+		}
+		if inv, ok := parseGoTestInvocation(sc.cmd, true); ok && inv.disallowedFlag == "" && pred(inv) {
+			return true
 		}
 	}
 	return false
@@ -8207,13 +8421,17 @@ func makefileRecipesHaveMatchingGoTest(recipes []string, pred func(goTestInvocat
 func checkCIBuildAndRaceTimeouts(ciYAML, makefileText string) error {
 	var wf struct {
 		Jobs map[string]struct {
-			TimeoutMin int `yaml:"timeout-minutes"`
-			Steps      []struct {
-				Name            string            `yaml:"name"`
-				If              any               `yaml:"if"`
-				ContinueOnError any               `yaml:"continue-on-error"`
-				Env             map[string]string `yaml:"env"`
-				Run             string            `yaml:"run"`
+			If              any `yaml:"if"`
+			ContinueOnError any `yaml:"continue-on-error"`
+			TimeoutMin      int `yaml:"timeout-minutes"`
+			Steps           []struct {
+				Name             string            `yaml:"name"`
+				Uses             string            `yaml:"uses"`
+				If               any               `yaml:"if"`
+				ContinueOnError  any               `yaml:"continue-on-error"`
+				WorkingDirectory string            `yaml:"working-directory"`
+				Env              map[string]string `yaml:"env"`
+				Run              string            `yaml:"run"`
 			} `yaml:"steps"`
 		} `yaml:"jobs"`
 	}
@@ -8225,54 +8443,83 @@ func checkCIBuildAndRaceTimeouts(ciYAML, makefileText string) error {
 	if !ok {
 		return errors.New("ci.yml is missing the build job")
 	}
+	if !unconditionalReleaseStep(buildJob.If) {
+		return fmt.Errorf("ci.yml build job has conditional gate: %v", buildJob.If)
+	}
+	if continueOnErrorSet(buildJob.ContinueOnError) {
+		return fmt.Errorf("ci.yml build job sets continue-on-error: %v", buildJob.ContinueOnError)
+	}
 	if buildJob.TimeoutMin < 65 {
 		return fmt.Errorf("ci.yml build job timeout-minutes = %d, want >= 65 for two sequential -timeout=25m -race passes plus setup and Helm checks", buildJob.TimeoutMin)
 	}
 	var foundPlainRace, foundClientCertRace bool
+	var plainRaceGateErr, clientCertGateErr error
 	for _, step := range buildJob.Steps {
 		if step.Env["REPOCHECK_REQUIRE_GAWK"] == "1" {
-			if !unconditionalReleaseStep(step.If) {
-				return fmt.Errorf("ci.yml build step %q has conditional gate: %v", step.Name, step.If)
-			}
-			if continueOnErrorSet(step.ContinueOnError) {
-				return fmt.Errorf("ci.yml build step %q sets continue-on-error: %v", step.Name, step.ContinueOnError)
-			}
 			matched, err := activeShellHasMatchingGoTest(step.Run, func(inv goTestInvocation) bool {
 				return inv.race && inv.cover && inv.count == "1" &&
+					!inv.hasRun && !inv.hasSkip &&
 					inv.hasTimeout && inv.timeout >= 25*time.Minute &&
 					slices.Contains(inv.packages, "./...")
 			})
 			if err != nil {
-				return fmt.Errorf("parsing ci.yml build step %q shell script: %w", step.Name, err)
+				return fmt.Errorf("parsing ci.yml build plain race step %q shell script: %w", step.Name, err)
 			}
 			if matched {
-				foundPlainRace = true
+				switch {
+				case step.Uses != "":
+					plainRaceGateErr = fmt.Errorf("ci.yml build plain race step sets uses (%q: %q)", step.Name, step.Uses)
+				case step.WorkingDirectory != "":
+					plainRaceGateErr = fmt.Errorf("ci.yml build plain race step sets working-directory (%q: %q)", step.Name, step.WorkingDirectory)
+				case !unconditionalReleaseStep(step.If):
+					plainRaceGateErr = fmt.Errorf("ci.yml build plain race step has conditional gate (%q: %v)", step.Name, step.If)
+				case continueOnErrorSet(step.ContinueOnError):
+					plainRaceGateErr = fmt.Errorf("ci.yml build plain race step sets continue-on-error (%q: %v)", step.Name, step.ContinueOnError)
+				case stepDisablesErrexit(step.Run):
+					plainRaceGateErr = fmt.Errorf("ci.yml build plain race step disables errexit (%q)", step.Name)
+				default:
+					foundPlainRace = true
+				}
 			}
 		}
 		if step.Env["GOOGLE_API_USE_CLIENT_CERTIFICATE"] == "true" {
-			if !unconditionalReleaseStep(step.If) {
-				return fmt.Errorf("ci.yml build step %q has conditional gate: %v", step.Name, step.If)
-			}
-			if continueOnErrorSet(step.ContinueOnError) {
-				return fmt.Errorf("ci.yml build step %q sets continue-on-error: %v", step.Name, step.ContinueOnError)
-			}
 			matched, err := activeShellHasMatchingGoTest(step.Run, func(inv goTestInvocation) bool {
 				return inv.race && inv.count == "1" &&
+					!inv.hasRun && !inv.hasSkip &&
 					inv.hasTimeout && inv.timeout >= 25*time.Minute &&
 					slices.Contains(inv.packages, "./...")
 			})
 			if err != nil {
-				return fmt.Errorf("parsing ci.yml build step %q shell script: %w", step.Name, err)
+				return fmt.Errorf("parsing ci.yml build client-certificate race step %q shell script: %w", step.Name, err)
 			}
 			if matched {
-				foundClientCertRace = true
+				switch {
+				case step.Uses != "":
+					clientCertGateErr = fmt.Errorf("ci.yml build client-certificate race step sets uses (%q: %q)", step.Name, step.Uses)
+				case step.WorkingDirectory != "":
+					clientCertGateErr = fmt.Errorf("ci.yml build client-certificate race step sets working-directory (%q: %q)", step.Name, step.WorkingDirectory)
+				case !unconditionalReleaseStep(step.If):
+					clientCertGateErr = fmt.Errorf("ci.yml build client-certificate race step has conditional gate (%q: %v)", step.Name, step.If)
+				case continueOnErrorSet(step.ContinueOnError):
+					clientCertGateErr = fmt.Errorf("ci.yml build client-certificate race step sets continue-on-error (%q: %v)", step.Name, step.ContinueOnError)
+				case stepDisablesErrexit(step.Run):
+					clientCertGateErr = fmt.Errorf("ci.yml build client-certificate race step disables errexit (%q)", step.Name)
+				default:
+					foundClientCertRace = true
+				}
 			}
 		}
 	}
 	if !foundPlainRace {
+		if plainRaceGateErr != nil {
+			return plainRaceGateErr
+		}
 		return errors.New("ci.yml build job missing plain race test step running active go test -race -cover -count=1 -timeout>=25m ./... with REPOCHECK_REQUIRE_GAWK=1")
 	}
 	if !foundClientCertRace {
+		if clientCertGateErr != nil {
+			return clientCertGateErr
+		}
 		return errors.New("ci.yml build job missing client-certificate race test step running active go test -race -count=1 -timeout>=25m ./... with GOOGLE_API_USE_CLIENT_CERTIFICATE=true")
 	}
 
@@ -8280,48 +8527,68 @@ func checkCIBuildAndRaceTimeouts(ciYAML, makefileText string) error {
 	if !ok {
 		return errors.New("ci.yml is missing the release-stamping job")
 	}
+	if !unconditionalReleaseStep(stampingJob.If) {
+		return fmt.Errorf("ci.yml release-stamping job has conditional gate: %v", stampingJob.If)
+	}
+	if continueOnErrorSet(stampingJob.ContinueOnError) {
+		return fmt.Errorf("ci.yml release-stamping job sets continue-on-error: %v", stampingJob.ContinueOnError)
+	}
 	if stampingJob.TimeoutMin < 20 {
 		return fmt.Errorf("ci.yml release-stamping job timeout-minutes = %d, want >= 20 so the selective -race test (-timeout=12m) has build headroom", stampingJob.TimeoutMin)
 	}
 	var foundCollectorRace bool
+	var collectorRaceGateErr error
 	for _, step := range stampingJob.Steps {
 		if step.Env["BQ_TEST_COLLECTOR_INTEGRATION"] != "1" {
 			continue
 		}
-		if !unconditionalReleaseStep(step.If) {
-			return fmt.Errorf("ci.yml release-stamping step %q has conditional gate: %v", step.Name, step.If)
-		}
-		if continueOnErrorSet(step.ContinueOnError) {
-			return fmt.Errorf("ci.yml release-stamping step %q sets continue-on-error: %v", step.Name, step.ContinueOnError)
-		}
 		matched, err := activeShellHasMatchingGoTest(step.Run, func(inv goTestInvocation) bool {
 			return inv.race && inv.count == "1" &&
+				!inv.hasSkip &&
 				inv.hasTimeout && inv.timeout >= 12*time.Minute &&
 				(slices.Contains(inv.packages, "./internal/cli/testbench") ||
 					slices.Contains(inv.packages, "./internal/cli/testbench/..."))
 		})
 		if err != nil {
-			return fmt.Errorf("parsing ci.yml release-stamping step %q shell script: %w", step.Name, err)
+			return fmt.Errorf("parsing ci.yml release-stamping collector race step %q shell script: %w", step.Name, err)
 		}
 		if matched {
-			foundCollectorRace = true
+			switch {
+			case step.Uses != "":
+				collectorRaceGateErr = fmt.Errorf("ci.yml release-stamping collector race step sets uses (%q: %q)", step.Name, step.Uses)
+			case step.WorkingDirectory != "":
+				collectorRaceGateErr = fmt.Errorf("ci.yml release-stamping collector race step sets working-directory (%q: %q)", step.Name, step.WorkingDirectory)
+			case !unconditionalReleaseStep(step.If):
+				collectorRaceGateErr = fmt.Errorf("ci.yml release-stamping collector race step has conditional gate (%q: %v)", step.Name, step.If)
+			case continueOnErrorSet(step.ContinueOnError):
+				collectorRaceGateErr = fmt.Errorf("ci.yml release-stamping collector race step sets continue-on-error (%q: %v)", step.Name, step.ContinueOnError)
+			case stepDisablesErrexit(step.Run):
+				collectorRaceGateErr = fmt.Errorf("ci.yml release-stamping collector race step disables errexit (%q)", step.Name)
+			default:
+				foundCollectorRace = true
+			}
 		}
 	}
 	if !foundCollectorRace {
+		if collectorRaceGateErr != nil {
+			return collectorRaceGateErr
+		}
 		return errors.New("ci.yml release-stamping job missing active BQ_TEST_COLLECTOR_INTEGRATION=1 go test -race -count=1 -timeout>=12m command targeting ./internal/cli/testbench")
 	}
 
 	testRecipes, ok := makefileTargetRecipeLines(makefileText, "test")
 	if !ok || !makefileRecipesHaveMatchingGoTest(testRecipes, func(inv goTestInvocation) bool {
-		return inv.race && inv.cover &&
+		return inv.race && inv.cover && inv.count == "1" &&
+			!inv.hasRun && !inv.hasSkip &&
 			inv.hasTimeout && inv.timeout >= 25*time.Minute &&
 			slices.Contains(inv.packages, "./...")
 	}) {
-		return errors.New("makefile test target must invoke go test / $(GOTEST) for ./... with -race, -cover, and -timeout>=25m")
+		return errors.New("makefile test target must invoke go test / $(GOTEST) for ./... with -race, -cover, -count=1, and -timeout>=25m")
 	}
 	integrationRecipes, ok := makefileTargetRecipeLines(makefileText, "integration-test")
 	if !ok || !makefileRecipesHaveMatchingGoTest(integrationRecipes, func(inv goTestInvocation) bool {
 		return inv.race && slices.Contains(inv.tags, "integration") &&
+			!inv.hasRun && !inv.hasSkip &&
 			inv.hasTimeout && inv.timeout >= 20*time.Minute &&
 			slices.Contains(inv.packages, "./...")
 	}) {
@@ -8354,6 +8621,32 @@ func yamlStepHasEnvValue(step *yaml.Node, key, want string) bool {
 	return ok && valNode.Value == want
 }
 
+func yamlStepMatchesActiveGoTest(step *yaml.Node, pred func(goTestInvocation) bool) bool {
+	runNode, ok := yamlMapLookup(step, "run")
+	if !ok {
+		return false
+	}
+	matched, err := activeShellHasMatchingGoTest(runNode.Value, pred)
+	return err == nil && matched
+}
+
+func yamlSetStepRun(t *testing.T, step *yaml.Node, newRun string) {
+	t.Helper()
+	runNode := yamlMustMapValue(t, step, "run")
+	if runNode.Value == newRun {
+		t.Fatalf("yamlSetStepRun produced a no-op mutation (%q)", newRun)
+	}
+	runNode.Value = newRun
+}
+
+func yamlSetMapScalarChecked(t *testing.T, m *yaml.Node, key, tag, val string) {
+	t.Helper()
+	if existing, ok := yamlMapLookup(m, key); ok && existing.Tag == tag && existing.Value == val {
+		t.Fatalf("yamlSetMapScalarChecked(%q, %q) produced a no-op mutation", key, val)
+	}
+	yamlSetMapScalar(m, key, tag, val)
+}
+
 func mutateCIJobYAML(t *testing.T, ciYAML, jobName string, mutate func(t *testing.T, jobNode *yaml.Node)) string {
 	t.Helper()
 	doc := parseWorkflowYAMLNode(t, ciYAML)
@@ -8362,61 +8655,155 @@ func mutateCIJobYAML(t *testing.T, ciYAML, jobName string, mutate func(t *testin
 	}
 	jobs := yamlMustMapValue(t, doc.Content[0], "jobs")
 	job := yamlMustMapValue(t, jobs, jobName)
+	before, err := yaml.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshaling baseline ci.yml: %v", err)
+	}
 	mutate(t, job)
-	out, err := yaml.Marshal(doc)
+	after, err := yaml.Marshal(doc)
 	if err != nil {
 		t.Fatalf("marshaling mutated ci.yml: %v", err)
 	}
-	return string(out)
+	if string(after) == string(before) {
+		t.Fatalf("mutateCIJobYAML(%q) produced a no-op mutation", jobName)
+	}
+	return string(after)
 }
 
-func mutateMakefileTargetRecipeBlock(t *testing.T, makefileText, target string, transform func(recipeBlock string) string) string {
+type makefileRuleSpan struct {
+	headerIdx int
+	recipeEnd int
+	hasInline bool
+}
+
+func findLastActiveMakefileRuleSpan(t *testing.T, lines []string, target string) makefileRuleSpan {
 	t.Helper()
-	lines := strings.Split(docsNormalizeEOL(makefileText), "\n")
-	start := -1
-	end := -1
-	for i, line := range lines {
-		if start < 0 {
-			targets, _, _, ok := parseMakefileTargetHeader(line)
-			if !ok || !slices.Contains(targets, target) {
+	var lastActive makefileRuleSpan
+	foundActive := false
+	inTarget := false
+	headerIdx := -1
+	hasRecipe := false
+	hasInline := false
+	continuingRecipe := false
+	continuingHeader := false
+
+	finishRule := func(endIdx int) {
+		recipeEnd := endIdx
+		for recipeEnd > headerIdx+1 {
+			trimmed := strings.TrimSpace(lines[recipeEnd-1])
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				recipeEnd--
 				continue
 			}
-			start = i + 1
+			break
+		}
+		if hasRecipe {
+			lastActive = makefileRuleSpan{
+				headerIdx: headerIdx,
+				recipeEnd: recipeEnd,
+				hasInline: hasInline,
+			}
+			foundActive = true
+		}
+		inTarget = false
+		hasRecipe = false
+		hasInline = false
+	}
+
+	for i, line := range lines {
+		if continuingRecipe {
+			part := strings.TrimPrefix(line, "\t")
+			continuingRecipe = endsWithUnescapedBackslash(part)
 			continue
 		}
-		if strings.HasPrefix(line, "\t") {
+		if continuingHeader {
+			continuingHeader = endsWithUnescapedBackslash(line)
 			continue
+		}
+		if inTarget {
+			if strings.HasPrefix(line, "\t") {
+				hasRecipe = true
+				continuingRecipe = endsWithUnescapedBackslash(line[1:])
+				continue
+			}
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" {
+				continue
+			}
+			if strings.HasPrefix(trimmed, "#") || classifyMakefileConditionalLine(trimmed) != makeCondNone {
+				continuingHeader = endsWithUnescapedBackslash(line)
+				continue
+			}
+			finishRule(i)
 		}
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") || isMakefileConditionalLine(trimmed) {
+		if strings.HasPrefix(trimmed, "#") || classifyMakefileConditionalLine(trimmed) != makeCondNone {
+			continuingHeader = endsWithUnescapedBackslash(line)
 			continue
 		}
-		end = i
-		break
-	}
-	if start < 0 {
-		t.Fatalf("Makefile missing target %q", target)
-	}
-	if end < 0 {
-		end = len(lines)
-	}
-	// Preserve any trailing blank/comment lines that belong to the next target.
-	recipeEnd := end
-	for recipeEnd > start {
-		trimmed := strings.TrimSpace(lines[recipeEnd-1])
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			recipeEnd--
+		targets, _, inlineRecipe, inlineOK, ok := parseMakefileTargetHeader(line)
+		if !ok || !slices.Contains(targets, target) {
+			if endsWithUnescapedBackslash(line) {
+				continuingHeader = true
+			}
 			continue
 		}
-		break
+		inTarget = true
+		headerIdx = i
+		hasRecipe = inlineOK
+		hasInline = inlineOK
+		if inlineOK {
+			continuingRecipe = endsWithUnescapedBackslash(inlineRecipe)
+		} else if endsWithUnescapedBackslash(line) {
+			continuingHeader = true
+		}
 	}
-	oldBlock := strings.Join(lines[start:recipeEnd], "\n")
-	newBlock := transform(oldBlock)
+	if inTarget {
+		finishRule(len(lines))
+	}
+	if !foundActive {
+		t.Fatalf("Makefile missing active recipe rule for target %q", target)
+	}
+	return lastActive
+}
+
+func replaceMakefileTargetActiveRecipe(t *testing.T, makefileText, target, newRecipeBlock string) string {
+	t.Helper()
+	normalized := docsNormalizeEOL(makefileText)
+	lines := strings.Split(normalized, "\n")
+	span := findLastActiveMakefileRuleSpan(t, lines, target)
+	headerLine := lines[span.headerIdx]
+	if span.hasInline {
+		if semiIdx := strings.IndexByte(headerLine, ';'); semiIdx >= 0 {
+			headerLine = strings.TrimRight(headerLine[:semiIdx], " \t")
+		}
+	}
 	var rebuilt []string
-	rebuilt = append(rebuilt, lines[:start]...)
-	rebuilt = append(rebuilt, strings.Split(newBlock, "\n")...)
-	rebuilt = append(rebuilt, lines[recipeEnd:]...)
-	return strings.Join(rebuilt, "\n")
+	rebuilt = append(rebuilt, lines[:span.headerIdx]...)
+	rebuilt = append(rebuilt, headerLine)
+	rebuilt = append(rebuilt, strings.Split(newRecipeBlock, "\n")...)
+	rebuilt = append(rebuilt, lines[span.recipeEnd:]...)
+	out := strings.Join(rebuilt, "\n")
+	if out == normalized {
+		t.Fatalf("replaceMakefileTargetActiveRecipe(%q) produced a no-op mutation", target)
+	}
+	return out
+}
+
+func replaceMakefileTargetRule(t *testing.T, makefileText, target, newRuleBlock string) string {
+	t.Helper()
+	normalized := docsNormalizeEOL(makefileText)
+	lines := strings.Split(normalized, "\n")
+	span := findLastActiveMakefileRuleSpan(t, lines, target)
+	var rebuilt []string
+	rebuilt = append(rebuilt, lines[:span.headerIdx]...)
+	rebuilt = append(rebuilt, strings.Split(newRuleBlock, "\n")...)
+	rebuilt = append(rebuilt, lines[span.recipeEnd:]...)
+	out := strings.Join(rebuilt, "\n")
+	if out == normalized {
+		t.Fatalf("replaceMakefileTargetRule(%q) produced a no-op mutation", target)
+	}
+	return out
 }
 
 func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
@@ -8425,9 +8812,36 @@ func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
 		t.Fatal(err)
 	}
 
-	buildPlainStep := func(s *yaml.Node) bool { return yamlStepHasEnvValue(s, "REPOCHECK_REQUIRE_GAWK", "1") }
-	buildCertStep := func(s *yaml.Node) bool { return yamlStepHasEnvValue(s, "GOOGLE_API_USE_CLIENT_CERTIFICATE", "true") }
-	stampingStep := func(s *yaml.Node) bool { return yamlStepHasEnvValue(s, "BQ_TEST_COLLECTOR_INTEGRATION", "1") }
+	buildPlainStep := func(s *yaml.Node) bool {
+		return yamlStepHasEnvValue(s, "REPOCHECK_REQUIRE_GAWK", "1") &&
+			yamlStepMatchesActiveGoTest(s, func(inv goTestInvocation) bool {
+				return inv.race && inv.cover && inv.count == "1" &&
+					!inv.hasRun && !inv.hasSkip &&
+					inv.hasTimeout && inv.timeout >= 25*time.Minute &&
+					slices.Contains(inv.packages, "./...")
+			})
+	}
+	buildCertStep := func(s *yaml.Node) bool {
+		return yamlStepHasEnvValue(s, "GOOGLE_API_USE_CLIENT_CERTIFICATE", "true") &&
+			yamlStepMatchesActiveGoTest(s, func(inv goTestInvocation) bool {
+				return inv.race && inv.count == "1" &&
+					!inv.hasRun && !inv.hasSkip &&
+					inv.hasTimeout && inv.timeout >= 25*time.Minute &&
+					slices.Contains(inv.packages, "./...")
+			})
+	}
+	stampingStep := func(s *yaml.Node) bool {
+		return yamlStepHasEnvValue(s, "BQ_TEST_COLLECTOR_INTEGRATION", "1") &&
+			yamlStepMatchesActiveGoTest(s, func(inv goTestInvocation) bool {
+				return inv.race && inv.count == "1" &&
+					!inv.hasSkip &&
+					inv.hasTimeout && inv.timeout >= 12*time.Minute &&
+					(slices.Contains(inv.packages, "./internal/cli/testbench") ||
+						slices.Contains(inv.packages, "./internal/cli/testbench/..."))
+			})
+	}
+
+	const stampingPrefix = "rm -rf otelcol-bq-dist\nocb --config=example/otelcol-builder.yaml\n"
 
 	mutants := []struct {
 		name          string
@@ -8436,9 +8850,25 @@ func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
 		wantErrSubstr string
 	}{
 		{
+			name: "build_job_sets_if_condition",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				yamlSetMapScalarChecked(t, job, "if", "!!str", "github.event_name == 'push'")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job has conditional gate",
+		},
+		{
+			name: "build_job_sets_continue_on_error",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				yamlSetMapScalarChecked(t, job, "continue-on-error", "!!bool", "true")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job sets continue-on-error",
+		},
+		{
 			name: "build_timeout_below_65",
-			ci: mutateCIJobYAML(t, ci, "build", func(_ *testing.T, job *yaml.Node) {
-				yamlSetMapScalar(job, "timeout-minutes", "!!int", "60")
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				yamlSetMapScalarChecked(t, job, "timeout-minutes", "!!int", "60")
 			}),
 			makefile:      makefile,
 			wantErrSubstr: "build job timeout-minutes = 60, want >= 65",
@@ -8447,42 +8877,202 @@ func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
 			name: "build_plain_race_drops_timeout_25m",
 			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
 				_, step, _ := yamlFindJobStep(t, job, "build", buildPlainStep)
-				yamlMutateStepRun(t, step, "-timeout=25m", "-timeout=15m")
+				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=15m ./...")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "plain race test step",
+			wantErrSubstr: "build job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_sets_if_condition",
 			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
 				_, step, _ := yamlFindJobStep(t, job, "build", buildPlainStep)
-				yamlSetMapScalar(step, "if", "!!str", "github.event_name == 'push'")
+				yamlSetMapScalarChecked(t, step, "if", "!!str", "github.event_name == 'push'")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "conditional gate",
+			wantErrSubstr: "build plain race step has conditional gate",
 		},
 		{
 			name: "build_plain_race_sets_continue_on_error",
 			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
 				_, step, _ := yamlFindJobStep(t, job, "build", buildPlainStep)
-				yamlSetMapScalar(step, "continue-on-error", "!!bool", "true")
+				yamlSetMapScalarChecked(t, step, "continue-on-error", "!!bool", "true")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "continue-on-error",
+			wantErrSubstr: "build plain race step sets continue-on-error",
+		},
+		{
+			name: "build_plain_race_sets_working_directory",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", buildPlainStep)
+				yamlSetMapScalarChecked(t, step, "working-directory", "!!str", "tools/repocheck")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build plain race step sets working-directory",
+		},
+		{
+			name: "build_plain_race_sets_uses",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", buildPlainStep)
+				yamlSetMapScalarChecked(t, step, "uses", "!!str", "actions/checkout@v4")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build plain race step sets uses",
+		},
+		{
+			name: "build_plain_race_or_true",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", buildPlainStep)
+				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=25m ./... || true")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_true_or",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", buildPlainStep)
+				yamlSetStepRun(t, step, "true || go test -race -cover -count=1 -timeout=25m ./...")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_backgrounded",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", buildPlainStep)
+				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=25m ./... &")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_piped",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", buildPlainStep)
+				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=25m ./... | tee out.log")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_false_and",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", buildPlainStep)
+				yamlSetStepRun(t, step, "false && go test -race -cover -count=1 -timeout=25m ./...")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_dry_run_n",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", buildPlainStep)
+				yamlSetStepRun(t, step, "go test -n -race -cover -count=1 -timeout=25m ./...")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_compile_only_c",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", buildPlainStep)
+				yamlSetStepRun(t, step, "go test -c -race -cover -count=1 -timeout=25m ./...")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_run_empty",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", buildPlainStep)
+				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=25m -run '^$' ./...")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_skip_all",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", buildPlainStep)
+				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=25m -skip . ./...")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_list_only",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", buildPlainStep)
+				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=25m -list . ./...")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_exec_true",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", buildPlainStep)
+				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=25m -exec true ./...")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_chdir_C",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", buildPlainStep)
+				yamlSetStepRun(t, step, "go test -C tools/repocheck -race -cover -count=1 -timeout=25m ./...")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_args_test_run",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", buildPlainStep)
+				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=25m ./... -args -test.run=^$")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
+			name: "build_plain_race_test_timeout_override",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", buildPlainStep)
+				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=25m -test.timeout=1m ./...")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
 		},
 		{
 			name: "build_client_cert_race_drops_timeout_25m",
 			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
 				_, step, _ := yamlFindJobStep(t, job, "build", buildCertStep)
-				yamlMutateStepRun(t, step, " -timeout=25m", "")
+				yamlSetStepRun(t, step, "go test -race -count=1 ./...")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "client-certificate race test step",
+			wantErrSubstr: "build job missing client-certificate race test step",
+		},
+		{
+			name: "release_stamping_job_sets_if_condition",
+			ci: mutateCIJobYAML(t, ci, "release-stamping", func(t *testing.T, job *yaml.Node) {
+				yamlSetMapScalarChecked(t, job, "if", "!!str", "github.event_name == 'push'")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "release-stamping job has conditional gate",
+		},
+		{
+			name: "release_stamping_job_sets_continue_on_error",
+			ci: mutateCIJobYAML(t, ci, "release-stamping", func(t *testing.T, job *yaml.Node) {
+				yamlSetMapScalarChecked(t, job, "continue-on-error", "!!bool", "true")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "release-stamping job sets continue-on-error",
 		},
 		{
 			name: "release_stamping_timeout_below_20",
-			ci: mutateCIJobYAML(t, ci, "release-stamping", func(_ *testing.T, job *yaml.Node) {
-				yamlSetMapScalar(job, "timeout-minutes", "!!int", "15")
+			ci: mutateCIJobYAML(t, ci, "release-stamping", func(t *testing.T, job *yaml.Node) {
+				yamlSetMapScalarChecked(t, job, "timeout-minutes", "!!int", "15")
 			}),
 			makefile:      makefile,
 			wantErrSubstr: "release-stamping job timeout-minutes = 15, want >= 20",
@@ -8491,7 +9081,7 @@ func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
 			name: "release_stamping_drops_race_timeout",
 			ci: mutateCIJobYAML(t, ci, "release-stamping", func(t *testing.T, job *yaml.Node) {
 				_, step, _ := yamlFindJobStep(t, job, "release-stamping", stampingStep)
-				yamlMutateStepRun(t, step, " -timeout=12m", "")
+				yamlSetStepRun(t, step, stampingPrefix+"go test -race -count=1 -v -run '^TestCollector.*$' ./internal/cli/testbench\n")
 			}),
 			makefile:      makefile,
 			wantErrSubstr: "release-stamping job missing active",
@@ -8500,7 +9090,7 @@ func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
 			name: "release_stamping_timeout_below_12m",
 			ci: mutateCIJobYAML(t, ci, "release-stamping", func(t *testing.T, job *yaml.Node) {
 				_, step, _ := yamlFindJobStep(t, job, "release-stamping", stampingStep)
-				yamlMutateStepRun(t, step, "-timeout=12m", "-timeout=10m")
+				yamlSetStepRun(t, step, stampingPrefix+"go test -race -count=1 -timeout=10m -v -run '^TestCollector.*$' ./internal/cli/testbench\n")
 			}),
 			makefile:      makefile,
 			wantErrSubstr: "release-stamping job missing active",
@@ -8509,7 +9099,7 @@ func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
 			name: "release_stamping_commented_out_race_test",
 			ci: mutateCIJobYAML(t, ci, "release-stamping", func(t *testing.T, job *yaml.Node) {
 				_, step, _ := yamlFindJobStep(t, job, "release-stamping", stampingStep)
-				yamlMutateStepRun(t, step, "go test -race -count=1 -timeout=12m", "# go test -race -count=1 -timeout=12m")
+				yamlSetStepRun(t, step, stampingPrefix+"# go test -race -count=1 -timeout=12m -v -run '^TestCollector.*$' ./internal/cli/testbench\n")
 			}),
 			makefile:      makefile,
 			wantErrSubstr: "release-stamping job missing active",
@@ -8518,7 +9108,7 @@ func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
 			name: "release_stamping_inline_comment_pkg",
 			ci: mutateCIJobYAML(t, ci, "release-stamping", func(t *testing.T, job *yaml.Node) {
 				_, step, _ := yamlFindJobStep(t, job, "release-stamping", stampingStep)
-				yamlMutateStepRun(t, step, "./internal/cli/testbench", "./internal/schema # ./internal/cli/testbench")
+				yamlSetStepRun(t, step, stampingPrefix+"go test -race -count=1 -timeout=12m -v ./internal/schema # ./internal/cli/testbench\n")
 			}),
 			makefile:      makefile,
 			wantErrSubstr: "release-stamping job missing active",
@@ -8527,7 +9117,16 @@ func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
 			name: "release_stamping_and_split_flags_and_pkg",
 			ci: mutateCIJobYAML(t, ci, "release-stamping", func(t *testing.T, job *yaml.Node) {
 				_, step, _ := yamlFindJobStep(t, job, "release-stamping", stampingStep)
-				yamlMutateStepRun(t, step, "./internal/cli/testbench", "./internal/schema && echo ./internal/cli/testbench")
+				yamlSetStepRun(t, step, stampingPrefix+"go test -race -count=1 -timeout=12m -v ./internal/schema && echo ./internal/cli/testbench\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "release-stamping job missing active",
+		},
+		{
+			name: "release_stamping_or_true",
+			ci: mutateCIJobYAML(t, ci, "release-stamping", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "release-stamping", stampingStep)
+				yamlSetStepRun(t, step, stampingPrefix+"go test -race -count=1 -timeout=12m -v ./internal/cli/testbench || true\n")
 			}),
 			makefile:      makefile,
 			wantErrSubstr: "release-stamping job missing active",
@@ -8536,58 +9135,117 @@ func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
 			name: "release_stamping_sets_if_condition",
 			ci: mutateCIJobYAML(t, ci, "release-stamping", func(t *testing.T, job *yaml.Node) {
 				_, step, _ := yamlFindJobStep(t, job, "release-stamping", stampingStep)
-				yamlSetMapScalar(step, "if", "!!str", "github.event_name == 'push'")
+				yamlSetMapScalarChecked(t, step, "if", "!!str", "github.event_name == 'push'")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "conditional gate",
+			wantErrSubstr: "release-stamping collector race step has conditional gate",
 		},
 		{
 			name: "release_stamping_sets_continue_on_error",
 			ci: mutateCIJobYAML(t, ci, "release-stamping", func(t *testing.T, job *yaml.Node) {
 				_, step, _ := yamlFindJobStep(t, job, "release-stamping", stampingStep)
-				yamlSetMapScalar(step, "continue-on-error", "!!bool", "true")
+				yamlSetMapScalarChecked(t, step, "continue-on-error", "!!bool", "true")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "continue-on-error",
+			wantErrSubstr: "release-stamping collector race step sets continue-on-error",
 		},
 		{
-			name: "makefile_test_drops_timeout",
-			ci:   ci,
-			makefile: mutateMakefileTargetRecipeBlock(t, makefile, "test", func(block string) string {
-				return strings.Replace(block, " -timeout=25m", "", 1)
+			name: "release_stamping_sets_working_directory",
+			ci: mutateCIJobYAML(t, ci, "release-stamping", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "release-stamping", stampingStep)
+				yamlSetMapScalarChecked(t, step, "working-directory", "!!str", "internal/cli/testbench")
 			}),
+			makefile:      makefile,
+			wantErrSubstr: "release-stamping collector race step sets working-directory",
+		},
+		{
+			name:          "makefile_test_drops_timeout",
+			ci:            ci,
+			makefile:      replaceMakefileTargetActiveRecipe(t, makefile, "test", "\t$(GOTEST) -race -cover -count=1 ./..."),
 			wantErrSubstr: "makefile test target",
 		},
 		{
-			name: "makefile_test_timeout_below_25m",
-			ci:   ci,
-			makefile: mutateMakefileTargetRecipeBlock(t, makefile, "test", func(block string) string {
-				return strings.Replace(block, "-timeout=25m", "-timeout=20m", 1)
-			}),
+			name:          "makefile_test_timeout_below_25m",
+			ci:            ci,
+			makefile:      replaceMakefileTargetActiveRecipe(t, makefile, "test", "\t$(GOTEST) -race -cover -count=1 -timeout=20m ./..."),
 			wantErrSubstr: "makefile test target",
 		},
 		{
-			name: "makefile_test_drops_race",
-			ci:   ci,
-			makefile: mutateMakefileTargetRecipeBlock(t, makefile, "test", func(block string) string {
-				return strings.Replace(block, " -race", "", 1)
-			}),
+			name:          "makefile_test_drops_race",
+			ci:            ci,
+			makefile:      replaceMakefileTargetActiveRecipe(t, makefile, "test", "\t$(GOTEST) -cover -count=1 -timeout=25m ./..."),
 			wantErrSubstr: "makefile test target",
 		},
 		{
-			name: "makefile_test_race_false",
-			ci:   ci,
-			makefile: mutateMakefileTargetRecipeBlock(t, makefile, "test", func(block string) string {
-				return strings.Replace(block, "-race", "-race=false", 1)
-			}),
+			name:          "makefile_test_drops_count_1",
+			ci:            ci,
+			makefile:      replaceMakefileTargetActiveRecipe(t, makefile, "test", "\t$(GOTEST) -race -cover -timeout=25m ./..."),
 			wantErrSubstr: "makefile test target",
 		},
 		{
-			name: "makefile_test_ignores_errors_prefix",
-			ci:   ci,
-			makefile: mutateMakefileTargetRecipeBlock(t, makefile, "test", func(block string) string {
-				return strings.Replace(block, "\t$(GOTEST)", "\t-$(GOTEST)", 1)
-			}),
+			name:          "makefile_test_test_count_override",
+			ci:            ci,
+			makefile:      replaceMakefileTargetActiveRecipe(t, makefile, "test", "\t$(GOTEST) -race -cover -count=1 -test.count=2 -timeout=25m ./..."),
+			wantErrSubstr: "makefile test target",
+		},
+		{
+			name:          "makefile_test_race_false",
+			ci:            ci,
+			makefile:      replaceMakefileTargetActiveRecipe(t, makefile, "test", "\t$(GOTEST) -race=false -cover -count=1 -timeout=25m ./..."),
+			wantErrSubstr: "makefile test target",
+		},
+		{
+			name:          "makefile_test_race_invalid_bool",
+			ci:            ci,
+			makefile:      replaceMakefileTargetActiveRecipe(t, makefile, "test", "\t$(GOTEST) -race -race=bogus -cover -count=1 -timeout=25m ./..."),
+			wantErrSubstr: "makefile test target",
+		},
+		{
+			name:          "makefile_test_ignores_errors_prefix",
+			ci:            ci,
+			makefile:      replaceMakefileTargetActiveRecipe(t, makefile, "test", "\t-$(GOTEST) -race -cover -count=1 -timeout=25m ./..."),
+			wantErrSubstr: "makefile test target",
+		},
+		{
+			name:          "makefile_test_semicolon_true",
+			ci:            ci,
+			makefile:      replaceMakefileTargetActiveRecipe(t, makefile, "test", "\t$(GOTEST) -race -cover -count=1 -timeout=25m ./... ; true"),
+			wantErrSubstr: "makefile test target",
+		},
+		{
+			name:          "makefile_test_or_true",
+			ci:            ci,
+			makefile:      replaceMakefileTargetActiveRecipe(t, makefile, "test", "\t$(GOTEST) -race -cover -count=1 -timeout=25m ./... || true"),
+			wantErrSubstr: "makefile test target",
+		},
+		{
+			name:          "makefile_test_comment_backslash_swallows_recipe",
+			ci:            ci,
+			makefile:      replaceMakefileTargetActiveRecipe(t, makefile, "test", "# disabled \\\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./..."),
+			wantErrSubstr: "makefile test target",
+		},
+		{
+			name:          "makefile_test_ifdef_only_branch",
+			ci:            ci,
+			makefile:      replaceMakefileTargetActiveRecipe(t, makefile, "test", "ifdef NEVER_SET\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nendif"),
+			wantErrSubstr: "makefile test target",
+		},
+		{
+			name:          "makefile_test_comment_before_semicolon_inline_recipe",
+			ci:            ci,
+			makefile:      replaceMakefileTargetRule(t, makefile, "test", "test: fmt # disabled; $(GOTEST) -race -cover -count=1 -timeout=25m ./..."),
+			wantErrSubstr: "makefile test target",
+		},
+		{
+			name:          "makefile_test_target_specific_var_with_semicolon",
+			ci:            ci,
+			makefile:      replaceMakefileTargetRule(t, makefile, "test", `test: GOFLAGS = -ldflags="-X a=1;b=2" $(GOTEST) -race -cover -count=1 -timeout=25m ./...`),
+			wantErrSubstr: "makefile test target",
+		},
+		{
+			name:          "makefile_test_lone_backslash_does_not_swallow_next_target",
+			ci:            ci,
+			makefile:      replaceMakefileTargetActiveRecipe(t, makefile, "test", "\t\\\n\nsynthetic-other-target:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./..."),
 			wantErrSubstr: "makefile test target",
 		},
 		{
@@ -8598,51 +9256,53 @@ func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
 			wantErrSubstr: "makefile test target",
 		},
 		{
-			name: "makefile_test_moved_under_other_target",
-			ci:   ci,
-			makefile: mutateMakefileTargetRecipeBlock(t, makefile, "test", func(block string) string {
-				return strings.Replace(block, " -timeout=25m", "", 1)
-			}) + "\n.PHONY: synthetic-other-target\nsynthetic-other-target:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			name:          "makefile_test_overridden_by_empty_inline_recipe",
+			ci:            ci,
+			makefile:      docsNormalizeEOL(makefile) + "\ntest: ;\n",
 			wantErrSubstr: "makefile test target",
 		},
 		{
-			name: "makefile_integration_test_drops_timeout",
+			name:          "makefile_test_overridden_by_empty_tab_recipe",
+			ci:            ci,
+			makefile:      docsNormalizeEOL(makefile) + "\ntest:\n\t\n",
+			wantErrSubstr: "makefile test target",
+		},
+		{
+			name: "makefile_test_moved_under_other_target",
 			ci:   ci,
-			makefile: mutateMakefileTargetRecipeBlock(t, makefile, "integration-test", func(block string) string {
-				return strings.Replace(block, " -timeout=20m", "", 1)
-			}),
+			makefile: replaceMakefileTargetActiveRecipe(t, makefile, "test", "\t$(GOTEST) -race -cover -count=1 ./...") +
+				"\n.PHONY: synthetic-other-target\nsynthetic-other-target:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			wantErrSubstr: "makefile test target",
+		},
+		{
+			name:          "makefile_integration_test_drops_timeout",
+			ci:            ci,
+			makefile:      replaceMakefileTargetActiveRecipe(t, makefile, "integration-test", "\t$(GOTEST) -tags=integration -race ./..."),
 			wantErrSubstr: "makefile integration-test target",
 		},
 		{
-			name: "makefile_integration_test_timeout_below_20m",
-			ci:   ci,
-			makefile: mutateMakefileTargetRecipeBlock(t, makefile, "integration-test", func(block string) string {
-				return strings.Replace(block, "-timeout=20m", "-timeout=15m", 1)
-			}),
+			name:          "makefile_integration_test_timeout_below_20m",
+			ci:            ci,
+			makefile:      replaceMakefileTargetActiveRecipe(t, makefile, "integration-test", "\t$(GOTEST) -tags=integration -race -timeout=15m ./..."),
 			wantErrSubstr: "makefile integration-test target",
 		},
 		{
-			name: "makefile_integration_test_echo_single_line",
-			ci:   ci,
-			makefile: mutateMakefileTargetRecipeBlock(t, makefile, "integration-test", func(_ string) string {
-				return "\t@echo $(GOTEST) -tags=integration -race -timeout=20m ./..."
-			}),
+			name:          "makefile_integration_test_echo_single_line",
+			ci:            ci,
+			makefile:      replaceMakefileTargetActiveRecipe(t, makefile, "integration-test", "\t@echo $(GOTEST) -tags=integration -race -timeout=20m ./..."),
 			wantErrSubstr: "makefile integration-test target",
 		},
 		{
-			name: "makefile_integration_test_echo_backslash_continued",
-			ci:   ci,
-			makefile: mutateMakefileTargetRecipeBlock(t, makefile, "integration-test", func(_ string) string {
-				return "\t@echo Running integration tests \\\n\t\t$(GOTEST) -tags=integration -race -timeout=20m ./..."
-			}),
+			name:          "makefile_integration_test_echo_backslash_continued",
+			ci:            ci,
+			makefile:      replaceMakefileTargetActiveRecipe(t, makefile, "integration-test", "\t@echo Running integration tests \\\n\t\t$(GOTEST) -tags=integration -race -timeout=20m ./..."),
 			wantErrSubstr: "makefile integration-test target",
 		},
 		{
 			name: "makefile_integration_test_moved_under_other_target",
 			ci:   ci,
-			makefile: mutateMakefileTargetRecipeBlock(t, makefile, "integration-test", func(block string) string {
-				return strings.Replace(block, " -timeout=20m", "", 1)
-			}) + "\n.PHONY: synthetic-other-target\nsynthetic-other-target:\n\t$(GOTEST) -tags=integration -race -timeout=20m ./...\n",
+			makefile: replaceMakefileTargetActiveRecipe(t, makefile, "integration-test", "\t$(GOTEST) -tags=integration -race ./...") +
+				"\n.PHONY: synthetic-other-target\nsynthetic-other-target:\n\t$(GOTEST) -tags=integration -race -timeout=20m ./...\n",
 			wantErrSubstr: "makefile integration-test target",
 		},
 	}
@@ -8662,13 +9322,14 @@ func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
 // TestCIBuildAndRaceTimeouts mirrors TestPrepareReleaseWorkflow by pinning the
 // job-level and per-package -race timeouts across ci.yml (build and
 // release-stamping) and Makefile (test and integration-test) and proving
-// positive variants pass while negative mutations are rejected for the exact
-// invariant they violate.
+// positive variants pass both the checker and the full mutant suite while
+// negative mutations are rejected for the exact invariant they violate.
 func TestCIBuildAndRaceTimeouts(t *testing.T) {
 	ci := testsupport.ReadRepoText(t, ".github/workflows/ci.yml")
 	makefile := testsupport.ReadRepoText(t, "Makefile")
 	verifyCIBuildAndRaceTimeoutsMutants(t, ci, makefile)
 
+	buildPlainStep := func(s *yaml.Node) bool { return yamlStepHasEnvValue(s, "REPOCHECK_REQUIRE_GAWK", "1") }
 	stampingStep := func(s *yaml.Node) bool { return yamlStepHasEnvValue(s, "BQ_TEST_COLLECTOR_INTEGRATION", "1") }
 
 	validVariants := []struct {
@@ -8677,33 +9338,35 @@ func TestCIBuildAndRaceTimeouts(t *testing.T) {
 		makefile string
 	}{
 		{
-			name: "release_stamping_leading_env_assignment",
+			name: "release_stamping_leading_env_and_reordered_flags",
 			ci: mutateCIJobYAML(t, ci, "release-stamping", func(t *testing.T, job *yaml.Node) {
 				_, step, _ := yamlFindJobStep(t, job, "release-stamping", stampingStep)
-				yamlMutateStepRun(t, step, "go test -race", "GOTOOLCHAIN=local CGO_ENABLED=1 go test -race")
+				yamlSetStepRun(t, step, "rm -rf otelcol-bq-dist\nocb --config=example/otelcol-builder.yaml\nGOTOOLCHAIN=local CGO_ENABLED=1 go test -v -timeout 15m -count 1 -race -run '^TestCollector.*$' ./internal/cli/testbench &>test.log\n")
 			}),
 			makefile: makefile,
 		},
 		{
-			name: "makefile_test_reordered_flags_and_env",
-			ci:   ci,
-			makefile: mutateMakefileTargetRecipeBlock(t, makefile, "test", func(_ string) string {
-				return "\tGOTOOLCHAIN=local $(GOTEST) -cover -timeout=30m -race -count=1 ./..."
+			name: "build_timeout_30m_and_space_flag",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", buildPlainStep)
+				yamlSetStepRun(t, step, "GOTOOLCHAIN=local go test -cover -timeout 30m -count 1 -race ./...")
 			}),
+			makefile: makefile,
 		},
 		{
-			name: "makefile_test_backslash_wrapped",
-			ci:   ci,
-			makefile: mutateMakefileTargetRecipeBlock(t, makefile, "test", func(_ string) string {
-				return "\t$(GOTEST) -race -cover -count=1 \\\n\t\t-timeout=25m ./..."
-			}),
+			name:     "makefile_test_reordered_flags_and_env",
+			ci:       ci,
+			makefile: replaceMakefileTargetActiveRecipe(t, makefile, "test", "\t@GOTOOLCHAIN=local $(GOTEST) -cover -timeout 30m -count 1 -race ./..."),
 		},
 		{
-			name: "makefile_integration_test_backslash_wrapped",
-			ci:   ci,
-			makefile: mutateMakefileTargetRecipeBlock(t, makefile, "integration-test", func(_ string) string {
-				return "\t$(GOTEST) -tags=integration \\\n\t\t-race -timeout=20m ./..."
-			}),
+			name:     "makefile_test_backslash_wrapped",
+			ci:       ci,
+			makefile: replaceMakefileTargetActiveRecipe(t, makefile, "test", "\t$(GOTEST) -race -cover -count=1 \\\n\t\t-timeout=25m ./..."),
+		},
+		{
+			name:     "makefile_integration_test_backslash_wrapped",
+			ci:       ci,
+			makefile: replaceMakefileTargetActiveRecipe(t, makefile, "integration-test", "\t@$(GOTEST) -tags=integration \\\n\t\t-race -timeout 20m ./..."),
 		},
 		{
 			name:     "makefile_test_prereq_no_space",
@@ -8721,36 +9384,61 @@ func TestCIBuildAndRaceTimeouts(t *testing.T) {
 			makefile: strings.Replace(docsNormalizeEOL(makefile), "\ntest:\n", "\ntest: fmt\n\ntest:\n", 1) + "\ntest: vet\n",
 		},
 		{
-			name: "makefile_test_ifdef_inside_recipe",
-			ci:   ci,
-			makefile: mutateMakefileTargetRecipeBlock(t, makefile, "test", func(block string) string {
-				return "ifdef CI\n" + block + "\nelse\n" + block + "\nendif"
-			}),
+			name:     "makefile_test_ifdef_before_unconditional_recipe",
+			ci:       ci,
+			makefile: replaceMakefileTargetActiveRecipe(t, makefile, "test", "ifdef VERBOSE\n\t@echo verbose\nendif\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./..."),
+		},
+		{
+			name:     "makefile_test_lone_backslash_before_blank_then_recipe",
+			ci:       ci,
+			makefile: replaceMakefileTargetActiveRecipe(t, makefile, "test", "\t\\\n\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./..."),
+		},
+		{
+			name: "unrelated_ci_steps_and_makefile_vet_prereq",
+			ci: mutateCIJobYAML(t,
+				mutateCIJobYAML(t, ci, "release-stamping", func(t *testing.T, job *yaml.Node) {
+					steps := yamlMustMapValue(t, job, "steps")
+					extraStep := &yaml.Node{
+						Kind: yaml.MappingNode,
+						Content: []*yaml.Node{
+							{Kind: yaml.ScalarNode, Tag: "!!str", Value: "name"},
+							{Kind: yaml.ScalarNode, Tag: "!!str", Value: "Extra smoke test"},
+							{Kind: yaml.ScalarNode, Tag: "!!str", Value: "run"},
+							{Kind: yaml.ScalarNode, Tag: "!!str", Value: "go test -count=1 ./internal/cli/testbench"},
+						},
+					}
+					steps.Content = append(steps.Content, extraStep)
+				}),
+				"build", func(t *testing.T, job *yaml.Node) {
+					steps := yamlMustMapValue(t, job, "steps")
+					diagStep := &yaml.Node{
+						Kind: yaml.MappingNode,
+						Content: []*yaml.Node{
+							{Kind: yaml.ScalarNode, Tag: "!!str", Value: "name"},
+							{Kind: yaml.ScalarNode, Tag: "!!str", Value: "Optional gawk diagnostic"},
+							{Kind: yaml.ScalarNode, Tag: "!!str", Value: "if"},
+							{Kind: yaml.ScalarNode, Tag: "!!str", Value: "runner.debug == '1'"},
+							{Kind: yaml.ScalarNode, Tag: "!!str", Value: "env"},
+							{
+								Kind: yaml.MappingNode,
+								Content: []*yaml.Node{
+									{Kind: yaml.ScalarNode, Tag: "!!str", Value: "REPOCHECK_REQUIRE_GAWK"},
+									{Kind: yaml.ScalarNode, Tag: "!!str", Value: "1"},
+								},
+							},
+							{Kind: yaml.ScalarNode, Tag: "!!str", Value: "run"},
+							{Kind: yaml.ScalarNode, Tag: "!!str", Value: "gawk --version"},
+						},
+					}
+					steps.Content = append(steps.Content, diagStep)
+				},
+			),
+			makefile: strings.Replace(docsNormalizeEOL(makefile), "\nvet:\n", "\nvet: fmt\n", 1),
 		},
 	}
 	for _, tc := range validVariants {
-		t.Run("accepts_"+tc.name, func(t *testing.T) {
-			if err := checkCIBuildAndRaceTimeouts(tc.ci, tc.makefile); err != nil {
-				t.Fatalf("checkCIBuildAndRaceTimeouts unexpectedly rejected valid variant %q: %v", tc.name, err)
-			}
+		t.Run("accepts_and_mutates_"+tc.name, func(t *testing.T) {
+			verifyCIBuildAndRaceTimeoutsMutants(t, tc.ci, tc.makefile)
 		})
 	}
-
-	t.Run("unrelated_ci_step_and_makefile_vet_prereq_do_not_break_mutants", func(t *testing.T) {
-		ciWithExtraStep := mutateCIJobYAML(t, ci, "release-stamping", func(t *testing.T, job *yaml.Node) {
-			steps := yamlMustMapValue(t, job, "steps")
-			extraStep := &yaml.Node{
-				Kind: yaml.MappingNode,
-				Content: []*yaml.Node{
-					{Kind: yaml.ScalarNode, Tag: "!!str", Value: "name"},
-					{Kind: yaml.ScalarNode, Tag: "!!str", Value: "Extra smoke test"},
-					{Kind: yaml.ScalarNode, Tag: "!!str", Value: "run"},
-					{Kind: yaml.ScalarNode, Tag: "!!str", Value: "go test -count=1 ./internal/cli/testbench"},
-				},
-			}
-			steps.Content = append(steps.Content, extraStep)
-		})
-		makefileWithVetPrereq := strings.Replace(docsNormalizeEOL(makefile), "\nvet:\n", "\nvet: fmt\n", 1)
-		verifyCIBuildAndRaceTimeoutsMutants(t, ciWithExtraStep, makefileWithVetPrereq)
-	})
 }
