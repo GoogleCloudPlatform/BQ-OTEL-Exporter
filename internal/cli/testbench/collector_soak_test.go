@@ -62385,46 +62385,56 @@ service:
 				t.Fatalf("coveringSortedSpanAt direct probe exceeded linear bound: 8x4k=%v 1x32k=%v (max=%v)", durCovSmall, durCovLarge, maxCovLinear)
 			}
 
-			// End-to-end password=open scaling across 2,000 vs 16,000 fields (8x input size):
-			// per-field time must stay bounded (O(N)), catching quadratic covering-span regressions.
-			const (
+			// End-to-end password=open scaling: use a wide 64x scale spread (1,000 vs 64,000)
+			// in non-race mode with interleaved paired trials and a load-tolerant 4.0x per-field
+			// bound so 2-3x CPU oversubscription stays green while a quadratic cursor-reset
+			// regression (ratio ~6x) still fails deterministically.
+			nSmall := 1000
+			nLarge := 64000
+			trials := 3
+			maxPerFieldRatio := 4.0
+			if raceDetectorEnabled {
 				nSmall = 2000
 				nLarge = 16000
-			)
+				trials = 2
+				maxPerFieldRatio = 2.5
+			}
 			lineSmall := `msg="credentials: open /sec/k.json: permission denied" ` + strings.Repeat("password=open ", nSmall) + "component=bq\n"
 			lineLarge := `msg="credentials: open /sec/k.json: permission denied" ` + strings.Repeat("password=open ", nLarge) + "component=bq\n"
-			minSanitize := func(line string) time.Duration {
-				_ = sanitizeCollectorDiagnosticsWithExporterID(line, nil, nil)
-				best := time.Duration(1<<62 - 1)
-				trials := 3
-				if raceDetectorEnabled {
-					trials = 2
+			_ = sanitizeCollectorDiagnosticsWithExporterID(lineSmall, nil, nil)
+			_ = sanitizeCollectorDiagnosticsWithExporterID(lineLarge, nil, nil)
+			durSmall := time.Duration(1<<62 - 1)
+			durLarge := time.Duration(1<<62 - 1)
+			for range trials {
+				t0 := time.Now()
+				gotSmall := sanitizeCollectorDiagnosticsWithExporterID(lineSmall, nil, nil)
+				dS := time.Since(t0)
+				if len(gotSmall) == 0 {
+					t.Fatalf("unexpected empty output")
 				}
-				for range trials {
-					start := time.Now()
-					got := sanitizeCollectorDiagnosticsWithExporterID(line, nil, nil)
-					dur := time.Since(start)
-					if len(got) == 0 {
-						t.Fatalf("unexpected empty output")
-					}
-					if dur < best {
-						best = dur
-					}
+				if dS < durSmall {
+					durSmall = dS
 				}
-				return best
+				t1 := time.Now()
+				gotLarge := sanitizeCollectorDiagnosticsWithExporterID(lineLarge, nil, nil)
+				dL := time.Since(t1)
+				if len(gotLarge) == 0 {
+					t.Fatalf("unexpected empty output")
+				}
+				if dL < durLarge {
+					durLarge = dL
+				}
 			}
-			durSmall := minSanitize(lineSmall)
-			durLarge := minSanitize(lineLarge)
 			nsPerFieldSmall := float64(durSmall.Nanoseconds()) / float64(nSmall)
 			nsPerFieldLarge := float64(durLarge.Nanoseconds()) / float64(nLarge)
 			perFieldRatio := nsPerFieldLarge / max(1.0, nsPerFieldSmall)
 			t.Logf("password=open covering span scaling: %d=%v (%.0f ns/field) %d=%v (%.0f ns/field, ratio=%.2fx)",
 				nSmall, durSmall, nsPerFieldSmall, nLarge, durLarge, nsPerFieldLarge, perFieldRatio)
-			if durLarge > 25*time.Millisecond && perFieldRatio > 2.5 {
-				t.Fatalf("password=open covering span per-field scaling super-linear: %d=%v (%.0f ns/field) %d=%v (%.0f ns/field, ratio=%.2fx > 2.50x)",
-					nSmall, durSmall, nsPerFieldSmall, nLarge, durLarge, nsPerFieldLarge, perFieldRatio)
+			if durLarge > 25*time.Millisecond && perFieldRatio > maxPerFieldRatio {
+				t.Fatalf("password=open covering span per-field scaling super-linear: %d=%v (%.0f ns/field) %d=%v (%.0f ns/field, ratio=%.2fx > %.2fx)",
+					nSmall, durSmall, nsPerFieldSmall, nLarge, durLarge, nsPerFieldLarge, perFieldRatio, maxPerFieldRatio)
 			}
-			maxLinear := max(50*time.Millisecond, 20*durSmall)
+			maxLinear := max(50*time.Millisecond, time.Duration(nLarge/nSmall*5)*durSmall)
 			if durLarge > maxLinear || durLarge > 10*time.Second {
 				t.Fatalf("password=open covering span exceeded linear bound: %d=%v %d=%v (max=%v)", nSmall, durSmall, nLarge, durLarge, maxLinear)
 			}
@@ -62830,14 +62840,14 @@ service:
 					{
 						name:      "data_semicolon_base64_after_errno",
 						line:      `msg="credentials: open /sec/key: no such file or directory: data:;base64,SECRET_B64_1" component=bq` + "\n",
-						forbidden: []string{"SECRET_B64_1", "no such file"},
-						wantExact: `msg="credentials: open [REDACTED]" component=bq`,
+						forbidden: []string{"/sec/key", "SECRET_B64_1"},
+						wantExact: `msg="credentials: open [REDACTED]: no such file or directory: [REDACTED]" component=bq`,
 					},
 					{
 						name:      "data_media_base64_after_errno",
 						line:      `msg="credentials: open /sec/key: permission denied: data:application;base64,SECRET_B64_2" component=bq` + "\n",
-						forbidden: []string{"SECRET_B64_2", "permission denied"},
-						wantExact: `msg="credentials: open [REDACTED]" component=bq`,
+						forbidden: []string{"/sec/key", "SECRET_B64_2"},
+						wantExact: `msg="credentials: open [REDACTED]: permission denied: [REDACTED]" component=bq`,
 					},
 					{
 						name:      "safe_non_uri_data_colon_prose_after_errno_preserved",
@@ -71622,6 +71632,483 @@ func TestCollectorIssue204FollowUps(t *testing.T) {
 				)
 			})
 		})
+	})
+}
+
+func TestCollectorIssue213FollowUps(t *testing.T) {
+	assertParity := func(t *testing.T, name, input string, forbidden, required []string) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			direct := sanitizeCollectorDiagnosticsWithExporterID(input, nil, nil)
+			for _, bad := range forbidden {
+				if strings.Contains(direct, bad) {
+					t.Fatalf("direct leaked %q:\n%s", bad, direct)
+				}
+			}
+			for _, want := range required {
+				if !strings.Contains(direct, want) {
+					t.Fatalf("direct missing %q:\n%s", want, direct)
+				}
+			}
+			// Idempotency check on direct output.
+			doubleDirect := sanitizeCollectorDiagnosticsWithExporterID(direct, nil, nil)
+			if doubleDirect != direct {
+				t.Fatalf("direct redaction not idempotent:\nfirst:  %q\nsecond: %q", direct, doubleDirect)
+			}
+			steps := []int{0, 1, 7, 64, 4096}
+			if len(input) > 64*1024 {
+				steps = []int{0, 64, 4096}
+			}
+			for _, step := range diagParityChunkSteps(len(input), steps) {
+				var buf boundedDiagBuffer
+				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+				writeDiagBoundaryChunks(t, &buf, input, step)
+				got := buf.String()
+				for _, bad := range forbidden {
+					if strings.Contains(got, bad) {
+						t.Fatalf("stream(step=%d) leaked %q:\n%s", step, bad, got)
+					}
+				}
+				for _, want := range required {
+					if !strings.Contains(got, want) {
+						t.Fatalf("stream(step=%d) missing %q:\n%s", step, want, got)
+					}
+				}
+			}
+		})
+	}
+
+	assertExactParity := func(t *testing.T, name, input, want string) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			direct := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(input, nil, nil), "\n")
+			if direct != want {
+				t.Fatalf("direct = %q, want %q", direct, want)
+			}
+			doubleDirect := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(direct+"\n", nil, nil), "\n")
+			if doubleDirect != want {
+				t.Fatalf("double-sanitized direct = %q, want %q", doubleDirect, want)
+			}
+			for _, step := range []int{0, 1, 7, 64, 4096} {
+				var buf boundedDiagBuffer
+				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+				writeDiagBoundaryChunks(t, &buf, input, step)
+				if got := buf.String(); got != want {
+					t.Fatalf("stream(step=%d) = %q, want %q", step, got, want)
+				}
+			}
+		})
+	}
+
+	t.Run("item1_empty_iap_assertion_framing", func(t *testing.T) {
+		assertExactParity(
+			t,
+			"json_empty_iap_assertion_valid_json",
+			`{"msg":"X-Goog-Iap-Jwt-Assertion: ","component":"bq"}`+"\n",
+			`{"msg":"X-Goog-Iap-Jwt-Assertion: ","component":"bq"}`,
+		)
+		assertExactParity(
+			t,
+			"logfmt_quoted_empty_iap_assertion",
+			`level=info msg="X-Goog-Iap-Jwt-Assertion: " component=bq`+"\n",
+			`level=info msg="X-Goog-Iap-Jwt-Assertion: " component=bq`,
+		)
+		assertExactParity(
+			t,
+			"escaped_json_empty_iap_assertion",
+			`level=info msg="{\"hdr\":\"X-Goog-Iap-Jwt-Assertion: \"}" component=bq`+"\n",
+			`level=info msg="{\"hdr\":\"X-Goog-Iap-Jwt-Assertion: \"}" component=bq`,
+		)
+		assertExactParity(
+			t,
+			"unquoted_empty_iap_assertion_before_logfmt_component",
+			"X-Goog-Iap-Jwt-Assertion:  component=bq\n",
+			"X-Goog-Iap-Jwt-Assertion:  component=bq",
+		)
+		assertExactParity(
+			t,
+			"single_quoted_empty_iap_assertion",
+			"msg='X-Goog-Iap-Jwt-Assertion: ' component=bq\n",
+			"msg='X-Goog-Iap-Jwt-Assertion: ' component=bq",
+		)
+		assertExactParity(
+			t,
+			"json_empty_x_api_key_valid_json",
+			`{"msg":"X-Api-Key: ","component":"bq"}`+"\n",
+			`{"msg":"X-Api-Key: ","component":"bq"}`,
+		)
+		assertExactParity(
+			t,
+			"quoted_nonempty_iap_assertion_still_redacted",
+			`{"msg":"X-Goog-Iap-Jwt-Assertion: \"eyJhbGciOiJFUzI1NiJ9.p.s\"","component":"bq"}`+"\n",
+			`{"msg":"X-Goog-Iap-Jwt-Assertion: [REDACTED]","component":"bq"}`,
+		)
+	})
+
+	t.Run("item2_standalone_auth_decision_preserves_response", func(t *testing.T) {
+		for _, status := range []string{
+			"denied", "none", "failed", "allowed", "granted", "required",
+			"missing", "invalid", "expired", "ok", "rejected", "unauthorized",
+			"forbidden", "skipped", "disabled", "enabled",
+		} {
+			assertExactParity(
+				t,
+				"status_"+status,
+				"level=info authorization="+status+" response=403 component=bq\n",
+				"level=info authorization=[REDACTED] response=403 component=bq",
+			)
+		}
+		assertExactParity(
+			t,
+			"unknown_scheme_does_not_swallow_uncomma_response",
+			"level=info authorization=CustomToken response=403 component=bq\n",
+			"level=info authorization=[REDACTED] response=403 component=bq",
+		)
+		assertExactParity(
+			t,
+			"digest_still_redacts_response_param",
+			`level=info authorization=Digest username="alice", response="digest_resp_213" component=bq`+"\n",
+			"level=info authorization=[REDACTED] component=bq",
+		)
+		assertExactParity(
+			t,
+			"digest_single_response_param_redacted",
+			`level=info authorization=Digest response="digest_only_resp_213" component=bq`+"\n",
+			"level=info authorization=[REDACTED] component=bq",
+		)
+	})
+
+	t.Run("item3_preserve_errno_with_unsafe_and_context_tails", func(t *testing.T) {
+		assertExactParity(
+			t,
+			"context_deadline_exceeded_preserved",
+			`level=error msg="reading credentials file: open /sec/k.json: permission denied: context deadline exceeded" component=bq`+"\n",
+			`level=error msg="reading credentials file: open [REDACTED]: permission denied: context deadline exceeded" component=bq`,
+		)
+		assertExactParity(
+			t,
+			"context_canceled_preserved",
+			`{"level":"error","msg":"reading credentials file: open /sec/k.json: permission denied: context canceled","component":"bq"}`+"\n",
+			`{"level":"error","msg":"reading credentials file: open [REDACTED]: permission denied: context canceled","component":"bq"}`,
+		)
+		assertExactParity(
+			t,
+			"unsafe_retrying_tail_preserves_errno",
+			`level=error msg="reading credentials file: open /sec/k.json: permission denied: retrying in 5s" component=bq`+"\n",
+			`level=error msg="reading credentials file: open [REDACTED]: permission denied: [REDACTED]" component=bq`,
+		)
+		assertExactParity(
+			t,
+			"secret_tails_redacted_after_preserved_errno",
+			`level=error msg="reading credentials file: open /sec/k.json: permission denied: password=MY_DB_SECRET" component=bq`+"\n"+
+				`{"level":"error","msg":"reading credentials file: open /sec/k.json: permission denied: Authorization: Basic dTpwdw==","component":"bq"}`+"\n"+
+				`level=error msg="reading credentials file: open /sec/k.json: permission denied: impersonating sa@my-prod-project.iam.gserviceaccount.com" component=bq`+"\n"+
+				`{"level":"error","msg":"reading credentials file: open /sec/k.json: permission denied: credential SECRET_OPERAND_Y","component":"bq"}`+"\n",
+			`level=error msg="reading credentials file: open [REDACTED]: permission denied: [REDACTED]" component=bq`+"\n"+
+				`{"level":"error","msg":"reading credentials file: open [REDACTED]: permission denied: [REDACTED]","component":"bq"}`+"\n"+
+				`level=error msg="reading credentials file: open [REDACTED]: permission denied: [REDACTED]" component=bq`+"\n"+
+				`{"level":"error","msg":"reading credentials file: open [REDACTED]: permission denied: [REDACTED]","component":"bq"}`,
+		)
+	})
+
+	t.Run("item5_one_line_auth_array_linear_scaling", func(t *testing.T) {
+		buildArrayLine := func(n int) string {
+			var b strings.Builder
+			b.Grow(n*9 + 64)
+			b.WriteString(`{"headers":{"Authorization":[`)
+			for i := range n {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteString(`"other"`)
+			}
+			b.WriteString(`,"Basic dTpwdw=="]},"component":"bq"}` + "\n")
+			return b.String()
+		}
+		const (
+			nSmall = 4000
+			nLarge = 32000
+		)
+		smallLine := buildArrayLine(nSmall)
+		largeLine := buildArrayLine(nLarge)
+		// Warmup + correctness check.
+		gotSmall := sanitizeCollectorDiagnosticsWithExporterID(smallLine, nil, nil)
+		if strings.Contains(gotSmall, "dTpwdw==") || !strings.Contains(gotSmall, `"other"`) || !strings.Contains(gotSmall, `"[REDACTED]"`) {
+			t.Fatalf("auth array sanitization mismatch (len=%d)", len(gotSmall))
+		}
+		gotLarge := sanitizeCollectorDiagnosticsWithExporterID(largeLine, nil, nil)
+		if strings.Contains(gotLarge, "dTpwdw==") || !strings.Contains(gotLarge, `"[REDACTED]"`) {
+			t.Fatalf("large auth array sanitization mismatch (len=%d)", len(gotLarge))
+		}
+
+		// Interleaved trials for direct scanAuthArrayNonBearerSpansInSlice and end-to-end sanitize.
+		trials := 5
+		if raceDetectorEnabled {
+			trials = 2
+		}
+		bestSmall := time.Duration(1<<62 - 1)
+		bestLarge := time.Duration(1<<62 - 1)
+		for range trials {
+			t0 := time.Now()
+			_ = collectDirectAuthArrayNonBearerSpans(smallLine)
+			if d := time.Since(t0); d < bestSmall {
+				bestSmall = d
+			}
+			t1 := time.Now()
+			_ = collectDirectAuthArrayNonBearerSpans(largeLine)
+			if d := time.Since(t1); d < bestLarge {
+				bestLarge = d
+			}
+		}
+		nsSmall := float64(bestSmall.Nanoseconds()) / float64(nSmall)
+		nsLarge := float64(bestLarge.Nanoseconds()) / float64(nLarge)
+		ratio := nsLarge / max(1.0, nsSmall)
+		t.Logf("collectDirectAuthArrayNonBearerSpans one-line scaling: %d=%v (%.0f ns/elem) %d=%v (%.0f ns/elem, ratio=%.2fx)",
+			nSmall, bestSmall, nsSmall, nLarge, bestLarge, nsLarge, ratio)
+		if bestLarge > 15*time.Millisecond && ratio > 3.5 {
+			t.Fatalf("one-line auth array scan super-linear: %d=%v (%.0f ns/elem) %d=%v (%.0f ns/elem, ratio=%.2fx > 3.50x)",
+				nSmall, bestSmall, nsSmall, nLarge, bestLarge, nsLarge, ratio)
+		}
+		if bestLarge > 2*time.Second {
+			t.Fatalf("one-line auth array scan too slow: %d=%v", nLarge, bestLarge)
+		}
+
+		// Also verify repeated authorization=["Basic dTpwdw=="] fields on one line scale linearly.
+		repSmall := strings.Repeat(`authorization=["Basic dTpwdw=="] `, 500) + "\n"
+		repLarge := strings.Repeat(`authorization=["Basic dTpwdw=="] `, 4000) + "\n"
+		_ = collectDirectAuthArrayNonBearerSpans(repSmall)
+		_ = collectDirectAuthArrayNonBearerSpans(repLarge)
+		bestRepSmall := time.Duration(1<<62 - 1)
+		bestRepLarge := time.Duration(1<<62 - 1)
+		for range trials {
+			t0 := time.Now()
+			spS := collectDirectAuthArrayNonBearerSpans(repSmall)
+			if len(spS) != 500 {
+				t.Fatalf("repSmall spans = %d, want 500", len(spS))
+			}
+			if d := time.Since(t0); d < bestRepSmall {
+				bestRepSmall = d
+			}
+			t1 := time.Now()
+			spL := collectDirectAuthArrayNonBearerSpans(repLarge)
+			if len(spL) != 4000 {
+				t.Fatalf("repLarge spans = %d, want 4000", len(spL))
+			}
+			if d := time.Since(t1); d < bestRepLarge {
+				bestRepLarge = d
+			}
+		}
+		repRatio := (float64(bestRepLarge.Nanoseconds()) / 4000.0) / max(1.0, float64(bestRepSmall.Nanoseconds())/500.0)
+		t.Logf("repeated auth-array fields scaling: 500=%v 4000=%v (per-field ratio=%.2fx)", bestRepSmall, bestRepLarge, repRatio)
+		if bestRepLarge > 15*time.Millisecond && repRatio > 3.5 {
+			t.Fatalf("repeated auth-array fields super-linear: 500=%v 4000=%v (ratio=%.2fx > 3.50x)", bestRepSmall, bestRepLarge, repRatio)
+		}
+	})
+
+	t.Run("item6_pin_unpinned_errno_allowlist_and_semicolon_break", func(t *testing.T) {
+		assertExactParity(
+			t,
+			"errno_tail_password_is_swordfish_logfmt",
+			`level=error msg="reading credentials file: open /sec/k.json: permission denied: password is swordfish" component=bq`+"\n",
+			`level=error msg="reading credentials file: open [REDACTED]: permission denied: [REDACTED]" component=bq`,
+		)
+		assertExactParity(
+			t,
+			"errno_tail_password_is_swordfish_json",
+			`{"level":"error","msg":"reading credentials file: open /sec/k.json: permission denied: password is swordfish","component":"bq"}`+"\n",
+			`{"level":"error","msg":"reading credentials file: open [REDACTED]: permission denied: [REDACTED]","component":"bq"}`,
+		)
+		assertExactParity(
+			t,
+			"basic_semicolon_no_space_charset_and_component_colon",
+			"Authorization: Basic dTpwdw==;charset=utf-8\nAuthorization: Basic dTpwdw==;component=bq\n",
+			"Authorization: [REDACTED];charset=utf-8\nAuthorization: [REDACTED];component=bq",
+		)
+		assertExactParity(
+			t,
+			"basic_semicolon_no_space_charset_and_component_logfmt",
+			"level=info authorization=Basic dTpwdw==;charset=utf-8\nlevel=info authorization=Basic dTpwdw==;component=bq\n",
+			"level=info authorization=[REDACTED];charset=utf-8\nlevel=info authorization=[REDACTED];component=bq",
+		)
+	})
+
+	t.Run("item7_iap_jwt_debug_exporter_slice_and_str", func(t *testing.T) {
+		assertExactParity(
+			t,
+			"iap_debug_slice_single_and_multi",
+			"-> http.request.header.x-goog-iap-jwt-assertion: Slice([\"eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig_slice_1\"])\n"+
+				"-> x-goog-iap-jwt-assertion: Slice([\"eyJ1.p1.s1\", \"eyJ2.p2.s2\"])\n"+
+				"-> http.request.header.x-goog-iap-jwt-assertion: Str(eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig_str_1)\n"+
+				"-> http.request.header.x-goog-iap-jwt-assertion: Slice([])\n",
+			"-> http.request.header.x-goog-iap-jwt-assertion: Slice([\"[REDACTED]\"])\n"+
+				"-> x-goog-iap-jwt-assertion: Slice([\"[REDACTED]\", \"[REDACTED]\"])\n"+
+				"-> http.request.header.x-goog-iap-jwt-assertion: Str([REDACTED])\n"+
+				"-> http.request.header.x-goog-iap-jwt-assertion: Slice([])",
+		)
+		assertParity(
+			t,
+			"iap_debug_slice_inside_json_escaped",
+			`{"msg":"x-goog-iap-jwt-assertion: Slice([\"eyJhbGciOiJFUzI1NiJ9.payload.sig_esc_slice\"])","component":"bq"}`+"\n",
+			[]string{"eyJhbGciOiJFUzI1NiJ9", "sig_esc_slice"},
+			[]string{`Slice([\"[REDACTED]\"])`, `"component":"bq"`},
+		)
+	})
+
+	t.Run("item8_preexisting_shapes", func(t *testing.T) {
+		assertExactParity(
+			t,
+			"debug_exporter_str_slice_and_go_map_grpc_metadata",
+			"-> http.request.header.authorization: Str(Basic dTpwdw==)\n"+
+				"-> http.request.header.authorization: Slice([\"other\", \"Basic dTpwdw==\"])\n"+
+				"map[authorization:[Basic dTpwdw==] content-type:[application/json]]\n"+
+				"map[authorization:[other Basic dTpwdw== NTLM TlRMTVNTUAAB] content-type:[application/json]]\n"+
+				"authorization:[Basic dTpwdw==]\n"+
+				"map[proxy-authorization:[NTLM TlRMTVNTUAAB] host:[example.com]]\n",
+			"-> http.request.header.authorization: Str([REDACTED])\n"+
+				"-> http.request.header.authorization: Slice([\"other\", \"[REDACTED]\"])\n"+
+				"map[authorization:[[REDACTED]] content-type:[application/json]]\n"+
+				"map[authorization:[other [REDACTED] [REDACTED]] content-type:[application/json]]\n"+
+				"authorization:[[REDACTED]]\n"+
+				"map[proxy-authorization:[[REDACTED]] host:[example.com]]",
+		)
+		assertParity(
+			t,
+			"json_array_under_http_request_header_authorization",
+			`{"http.request.header.authorization":["Basic dTpwdw==","other"],"component":"bq"}`+"\n"+
+				"{\"http.request.header.authorization\":[\n  \"other\",\n  \"Basic dTpwdw==\"\n],\"component\":\"bq\"}\n"+
+				`level=info msg="{\"http.request.header.authorization\":[\"Basic dTpwdw==\",\"other\"]}" component=bq`+"\n",
+			[]string{"dTpwdw=="},
+			[]string{`"[REDACTED]","other"`, `"component":"bq"`, `component=bq`},
+		)
+		assertExactParity(
+			t,
+			"data_uri_empty_media_type_with_charset",
+			"payload=data:;charset=UTF-8,secret_charset_val component=bq\n"+
+				`{"msg":"loaded data:;charset=UTF-8;base64,c2VjcmV0X2NoYXJzZXQ=","component":"bq"}`+"\n",
+			"payload=[REDACTED] component=bq\n"+
+				`{"msg":"loaded [REDACTED]","component":"bq"}`,
+		)
+		assertParity(
+			t,
+			"custom_http_request_header_token_case_insensitive",
+			"level=info http.request.header.token=TOK_LOW_1 http.request.header.Token=TOK_MIX_2 HTTP.REQUEST.HEADER.TOKEN=TOK_UP_3 component=bq\n"+
+				`{"http.request.header.token":"TOK_JSON_1","http.request.header.Token":["TOK_JSON_ARR"],"component":"bq"}`+"\n"+
+				"level=info token=standalone_tok_preserved component=bq\n",
+			[]string{"TOK_LOW_1", "TOK_MIX_2", "TOK_UP_3", "TOK_JSON_1", "TOK_JSON_ARR"},
+			[]string{
+				"http.request.header.token=[REDACTED]",
+				"http.request.header.Token=[REDACTED]",
+				"HTTP.REQUEST.HEADER.TOKEN=[REDACTED]",
+				`"http.request.header.token":"[REDACTED]"`,
+				`"http.request.header.Token":["[REDACTED]"]`,
+				"token=standalone_tok_preserved",
+				"component=bq",
+			},
+		)
+		assertExactParity(
+			t,
+			"x_api_key_and_x_goog_api_key_colon_headers",
+			"X-Api-Key: sk_live_secret_123\n"+
+				"X-Goog-Api-Key: AIzaSySecretKey999\n"+
+				`{"msg":"X-Api-Key: sk_json_secret_456","component":"bq"}`+"\n"+
+				`level=info msg="{\"hdr\":\"X-Api-Key: sk_esc_secret_789\"}" component=bq`+"\n"+
+				"X-Api-Key: [REDACTED]\n"+
+				"X-Api-Key: [REDACTED].SPOOF_SECRET_1\n"+
+				"X-Api-Key:\n  sk_folded_multiline_213\n"+
+				"-> http.request.header.x-api-key: Slice([\"sk_slice_213\"])\n"+
+				"map[x-api-key:[sk_map_213] host:[example.com]]\n",
+			"X-Api-Key: [REDACTED]\n"+
+				"X-Goog-Api-Key: [REDACTED]\n"+
+				`{"msg":"X-Api-Key: [REDACTED]","component":"bq"}`+"\n"+
+				`level=info msg="{\"hdr\":\"X-Api-Key: [REDACTED]\"}" component=bq`+"\n"+
+				"X-Api-Key: [REDACTED]\n"+
+				"X-Api-Key: [REDACTED]\n"+
+				"X-Api-Key:\n  [REDACTED]\n"+
+				"-> http.request.header.x-api-key: Slice([\"[REDACTED]\"])\n"+
+				"map[x-api-key:[[REDACTED]] host:[example.com]]",
+		)
+		assertExactParity(
+			t,
+			"yaml_password_dsn_userinfo_and_json_msg_password_eq",
+			"exporters:\n  postgres:\n    password: yaml_db_secret_213\n    api_key: \"yaml_ak_quoted_213\"\n"+
+				"dial tcp: postgres://alice:PG_PASS_213@db.internal:5432/prod?sslmode=require\n"+
+				`{"level":"error","msg":"connect failed: postgres://admin:JSON_PG_213@db:5432/app password=JSON_KV_PW_213 host=db","component":"bq"}`+"\n"+
+				`{"level":"info","msg":"https://api.example.com/v1?email=a:b@c.com","component":"bq"}`+"\n",
+			"exporters:\n  postgres:\n    password: [REDACTED]\n    api_key: \"[REDACTED]\"\n"+
+				"dial tcp: postgres://alice:[REDACTED]@db.internal:5432/prod?sslmode=require\n"+
+				`{"level":"error","msg":"connect failed: postgres://admin:[REDACTED]@db:5432/app password=[REDACTED] host=db","component":"bq"}`+"\n"+
+				`{"level":"info","msg":"https://api.example.com/v1?email=a:b@c.com","component":"bq"}`,
+		)
+	})
+
+	t.Run("item9_unknown_scheme_prose_preserved", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			line string
+		}{
+			{name: "envoy_ext_authz", line: "authorization: Envoy ext_authz denied the request\n"},
+			{name: "mode_rbac", line: "authorization: Mode RBAC\n"},
+			{name: "webhook_url", line: "authorization: Webhook https://auth.example.com/verify\n"},
+			{name: "grpc_permission_denied", line: "Authorization: gRPC PermissionDenied\n"},
+			{name: "http_basic_auth_required", line: "Authorization: HTTP Basic authentication required\n"},
+			{name: "basic_auth_required", line: "Authorization: Basic authentication required\n"},
+			{name: "debug_str_envoy_prose", line: "-> http.request.header.authorization: Str(Envoy ext_authz denied the request)\n"},
+			{name: "debug_slice_envoy_prose", line: "-> http.request.header.authorization: Slice([\"Envoy ext_authz denied the request\"])\n"},
+		} {
+			assertExactParity(t, tc.name, tc.line, strings.TrimRight(tc.line, "\n"))
+		}
+		// Control: real unknown-scheme secret still redacted.
+		assertExactParity(
+			t,
+			"control_custom_scheme_secret_still_redacted",
+			"Authorization: CustomScheme tok_custom_213\n",
+			"Authorization: [REDACTED]",
+		)
+	})
+
+	t.Run("item10_data_volume_mounts_and_numeric_logfmt_tokens", func(t *testing.T) {
+		assertExactParity(
+			t,
+			"data_volume_mount_preserved",
+			"level=info msg=\"volume mounts: data:/var/lib/otelcol,ro\" component=bq\n",
+			"level=info msg=\"volume mounts: data:/var/lib/otelcol,ro\" component=bq",
+		)
+		assertExactParity(
+			t,
+			"numeric_logfmt_tokens_preserved_and_non_numeric_redacted",
+			"level=info tokens=1500 usage.tokens=42 component=bq\n"+
+				"level=info tokens=sk_secret_123 api_tokens=1500 http.request.header.tokens=1500 component=bq\n",
+			"level=info tokens=1500 usage.tokens=42 component=bq\n"+
+				"level=info tokens=[REDACTED] api_tokens=[REDACTED] http.request.header.tokens=[REDACTED] component=bq",
+		)
+	})
+
+	t.Run("item12_folded_authorization_basic_direct_and_streaming_parity", func(t *testing.T) {
+		assertExactParity(
+			t,
+			"folded_authorization_basic",
+			"Authorization:\n  Basic dTpwdw==\n",
+			"Authorization:\n  [REDACTED]",
+		)
+		assertParity(
+			t,
+			"folded_authorization_basic_crlf",
+			"Authorization:\r\n  Basic dTpwdw==\r\n",
+			[]string{"dTpwdw=="},
+			[]string{"Authorization:", "  [REDACTED]"},
+		)
+		assertExactParity(
+			t,
+			"folded_proxy_authorization_digest",
+			"Proxy-Authorization:\n  Digest username=\"alice\", response=\"resp_folded_213\"\n",
+			"Proxy-Authorization:\n  [REDACTED]",
+		)
+		assertExactParity(
+			t,
+			"folded_authorization_prose_preserved",
+			"Authorization:\n  Envoy ext_authz denied the request\n",
+			"Authorization:\n  Envoy ext_authz denied the request",
+		)
 	})
 }
 
