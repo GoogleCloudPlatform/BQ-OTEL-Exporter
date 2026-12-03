@@ -72800,6 +72800,96 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					"-> http.request.header.x-api-key: Str([REDACTED])",
 			)
 		})
+
+		t.Run("p1_1_url_query_fragment_userinfo_credentials_redacted", func(t *testing.T) {
+			const jwtTok = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig"
+			assertExactParity(
+				t,
+				"url_query_fragment_userinfo_redacted_vs_clean_url_preserved",
+				`{"headers":{"Authorization":["Webhook https://auth.example.com/verify?token=sk_live_secret_225"]}}`+"\n"+
+					`{"headers":{"Authorization":["Webhook https://auth.example.com/verify#access_token=`+jwtTok+`"]}}`+"\n"+
+					`{"headers":{"Authorization":["Webhook https://user:pw@auth.example.com/verify"]}}`+"\n"+
+					"Authorization: Webhook https://auth.example.com/verify?api_key=sk_live_secret_225\n"+
+					"Authorization: Webhook https://auth.example.com/verify#access_token="+jwtTok+"\n"+
+					"Authorization: Proxy https://auth.example.com/verify?token=sk_live_secret_225\n"+
+					"Authorization:\n  Webhook https://auth.example.com/verify?sig=deadbeef1234\n"+
+					"Authorization: Webhook https://auth.example.com/verify\n"+
+					`{"headers":{"Authorization":["Webhook https://auth.example.com/verify"]}}`+"\n"+
+					"Authorization:\n  Webhook https://auth.example.com/verify\n",
+				`{"headers":{"Authorization":["[REDACTED]"]}}`+"\n"+
+					`{"headers":{"Authorization":["[REDACTED]"]}}`+"\n"+
+					`{"headers":{"Authorization":["[REDACTED]"]}}`+"\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization:\n  [REDACTED]\n"+
+					"Authorization: Webhook https://auth.example.com/verify\n"+
+					`{"headers":{"Authorization":["Webhook https://auth.example.com/verify"]}}`+"\n"+
+					"Authorization:\n  Webhook https://auth.example.com/verify",
+			)
+		})
+
+		t.Run("p1_2_multi_word_safe_status_prefix_with_trailing_credential", func(t *testing.T) {
+			const jwtTok = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig"
+			assertExactParity(
+				t,
+				"safe_status_prefix_followed_by_jwt_redacted_across_modes",
+				"Authorization: Envoy ext_authz "+jwtTok+"\n"+
+					"Authorization: Mode RBAC "+jwtTok+"\n"+
+					"Authorization:\n  Envoy ext_authz "+jwtTok+"\n"+
+					"level=info authorization=Envoy ext_authz "+jwtTok+" component=bq\n"+
+					"level=info authorization=Mode RBAC "+jwtTok+" component=bq\n"+
+					`{"msg":"authorization=Envoy ext_authz `+jwtTok+` component=bq"}`+"\n"+
+					"-> http.request.header.authorization: Str(Envoy ext_authz "+jwtTok+")\n"+
+					"Authorization: Envoy ext_authz denied the request\n"+
+					"Authorization: Mode RBAC\n"+
+					"Authorization: gRPC PermissionDenied\n"+
+					"Authorization: HTTP Basic authentication required\n",
+				"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization:\n  [REDACTED]\n"+
+					"level=info authorization=[REDACTED] component=bq\n"+
+					"level=info authorization=[REDACTED] component=bq\n"+
+					`{"msg":"authorization=[REDACTED] component=bq"}`+"\n"+
+					"-> http.request.header.authorization: Str([REDACTED])\n"+
+					"Authorization: Envoy ext_authz denied the request\n"+
+					"Authorization: Mode RBAC\n"+
+					"Authorization: gRPC PermissionDenied\n"+
+					"Authorization: HTTP Basic authentication required",
+			)
+		})
+
+		t.Run("p1_3_short_hex_underscore_hyphen_tokens_after_prose_schemes", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"prose_scheme_short_hex_underscore_hyphen_redacted_vs_prose_preserved",
+				"Authorization: Proxy deadbeef1234\n"+
+					"Authorization: Proxy sk_live_abc\n"+
+					"Authorization: Client tok-1234abcd\n"+
+					"Authorization: Proxy sk-live-abc\n"+
+					"Authorization: Proxy misconfigured\n"+
+					"Authorization: Proxy rate-limited\n"+
+					"Authorization: Proxy read-only\n",
+				"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: Proxy misconfigured\n"+
+					"Authorization: Proxy rate-limited\n"+
+					"Authorization: Proxy read-only",
+			)
+		})
+
+		t.Run("p2_4_backup_tokens_plural_in_mfa_recovery_context", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"generated_backup_tokens_redacted",
+				`level=info msg="generated backup tokens" tokens=11223344 component=bq`+"\n"+
+					`{"msg":"generated backup tokens tokens=11223344"}`+"\n",
+				`level=info msg="generated backup tokens" tokens=[REDACTED] component=bq`+"\n"+
+					`{"msg":"generated backup tokens tokens=[REDACTED]"}`,
+			)
+		})
 	})
 }
 
