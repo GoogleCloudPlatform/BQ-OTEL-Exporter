@@ -2937,8 +2937,11 @@ func TestTerraformSideBySideCustomRoleIDVariablesAndDocs(t *testing.T) {
 		"ci_service_account_id",
 		"kms_key_name",
 		"google_kms_crypto_key_iam_member.bq_encryptor[0]",
-		"terraform state rm 'google_kms_crypto_key_iam_member.bq_encryptor[0]'",
 	}
+	const (
+		bareStateRM  = "terraform state rm 'google_kms_crypto_key_iam_member.bq_encryptor[0]'"
+		chdirStateRM = "terraform -chdir=deploy/terraform state rm 'google_kms_crypto_key_iam_member.bq_encryptor[0]'"
+	)
 	for _, docPath := range []string{
 		"docs/migration.md",
 		"deploy/README.md",
@@ -2949,6 +2952,13 @@ func TestTerraformSideBySideCustomRoleIDVariablesAndDocs(t *testing.T) {
 			if !strings.Contains(text, fragment) {
 				t.Errorf("%s must document side-by-side variable/CMEK handoff %q", docPath, fragment)
 			}
+		}
+		if docPath == "deploy/README.md" {
+			if !strings.Contains(text, chdirStateRM) {
+				t.Errorf("%s must document side-by-side CMEK handoff %q", docPath, chdirStateRM)
+			}
+		} else if !strings.Contains(text, chdirStateRM) && !strings.Contains(text, bareStateRM) {
+			t.Errorf("%s must document side-by-side CMEK handoff %q (or %q)", docPath, chdirStateRM, bareStateRM)
 		}
 	}
 }
