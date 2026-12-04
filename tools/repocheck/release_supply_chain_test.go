@@ -14915,9 +14915,10 @@ func TestReleaseExitGateSubmitRejectsBrokenInputs(t *testing.T) {
 // TestReleasePreflightAndResubmitExitGate replays the release.yml preflight,
 // container-reconciliation, dedup-guard, and exit-gate submission bash scripts
 // against isolated per-subtest temp stores. Independent subtests run in
-// parallel so local `go test ./tools/repocheck/...` finishes well within Go's
-// default 10m timeout (full `-race` runs still use `-timeout=25m`, matching
-// Makefile and .github/workflows/ci.yml).
+// parallel to cut wall time on multi-core hosts; low-core hosts (such as
+// GOMAXPROCS=2) or full `-race` runs over ./tools/repocheck/... should still
+// pass `-timeout=15m` or `-timeout=25m` (matching Makefile and
+// .github/workflows/ci.yml).
 func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 	b := readSupplyChainBundle(t)
 	if _, err := checkSupplyChainBundle(b); err != nil {
