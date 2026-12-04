@@ -73173,6 +73173,384 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			)
 		})
 	})
+
+	t.Run("round5_review_regressions", func(t *testing.T) {
+		t.Run("finding1_credential_lifecycle_and_strict_usage_counter_exemption", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"credential_lifecycle_words_win_and_generic_telemetry_or_remaining_rejected",
+				`level=info logger=telemetry msg="access token created" tokens=123456`+"\n"+
+					`msg="CSRF token generated" tokens=11223344`+"\n"+
+					`level=info logger=telemetry msg="CSRF token generated" tokens=11223344`+"\n"+
+					"event=sign_in_code_sent attempts_remaining=2 tokens=624831\n"+
+					"level=info event=SignInCodeSent tokens_remaining=2 tokens=624831\n"+
+					`level=info event=prompt_usage msg="refresh token created" tokens=998877`+"\n"+
+					`level=info event=RateLimitBudget msg="xsrf token generated" tokens=554433`+"\n"+
+					"level=info logger=telemetry tokens=123456\n"+
+					"level=info attempts_remaining=2 tokens=123456\n"+
+					`{"logger":"telemetry","msg":"access token created tokens=123456"}`+"\n"+
+					`{"event":"sign_in_code_sent","msg":"attempts_remaining=2 tokens=624831"}`+"\n"+
+					"event=prompt_usage tokens=1500\n"+
+					"event=RateLimitBudget tokens=500\n"+
+					"level=info logger=telemetry event=prompt_usage tokens=1500\n"+
+					"level=info tokens_remaining=50 tokens=10 component=bq\n"+
+					"level=info quota_remaining=100 tokens=25 component=bq\n",
+				`level=info logger=telemetry msg="access token created" tokens=[REDACTED]`+"\n"+
+					`msg="CSRF token generated" tokens=[REDACTED]`+"\n"+
+					`level=info logger=telemetry msg="CSRF token generated" tokens=[REDACTED]`+"\n"+
+					"event=sign_in_code_sent attempts_remaining=2 tokens=[REDACTED]\n"+
+					"level=info event=SignInCodeSent tokens_remaining=2 tokens=[REDACTED]\n"+
+					`level=info event=prompt_usage msg="refresh token created" tokens=[REDACTED]`+"\n"+
+					`level=info event=RateLimitBudget msg="xsrf token generated" tokens=[REDACTED]`+"\n"+
+					"level=info logger=telemetry tokens=[REDACTED]\n"+
+					"level=info attempts_remaining=2 tokens=[REDACTED]\n"+
+					`{"logger":"telemetry","msg":"access token created tokens=[REDACTED]"}`+"\n"+
+					`{"event":"sign_in_code_sent","msg":"attempts_remaining=2 tokens=[REDACTED]"}`+"\n"+
+					"event=prompt_usage tokens=1500\n"+
+					"event=RateLimitBudget tokens=500\n"+
+					"level=info logger=telemetry event=prompt_usage tokens=1500\n"+
+					"level=info tokens_remaining=50 tokens=10 component=bq\n"+
+					"level=info quota_remaining=100 tokens=25 component=bq",
+			)
+		})
+
+		t.Run("finding2_explicit_auth_header_space_comma_and_single_params", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"explicit_auth_header_params_consumed_while_logfmt_decision_response_preserved",
+				`Authorization: ApiKey realm="prod" key="secret"`+"\n"+
+					`Proxy-Authorization: ApiKey realm="prod" key="secret"`+"\n"+
+					`Authorization: ApiKey realm="prod" opaque="secret"`+"\n"+
+					"Authorization: ApiKey realm=prod key=secret\n"+
+					`Authorization: Token opaque="secret"`+"\n"+
+					`Proxy-Authorization: Token opaque="secret"`+"\n"+
+					"Authorization: Token opaque=secret\n"+
+					`Authorization: CustomScheme uri="https://example.com/verify?access_token=secret"`+"\n"+
+					`Proxy-Authorization: CustomScheme uri="https://example.com/verify?access_token=secret"`+"\n"+
+					`Authorization: Digest realm="prod" username="alice" uri="/v1" response="deadbeef"`+"\n"+
+					`Authorization: ApiKey realm="prod", key="secret"`+"\n"+
+					`level=info msg="Authorization: ApiKey realm=\"prod\" key=\"secret\"" component=bq`+"\n"+
+					`{"msg":"Authorization: Token opaque=\"secret\""}`+"\n"+
+					`{"msg":"Authorization: CustomScheme uri=\"https://example.com/verify?access_token=secret\""}`+"\n"+
+					"Authorization:\n  ApiKey realm=\"prod\" key=\"secret\"\n"+
+					`Authorization: ApiKey realm="prod" key="secret" component=bq`+"\n"+
+					"authorization=denied response=403\n"+
+					"level=info authorization=denied response=403 component=bq\n",
+				"Authorization: [REDACTED]\n"+
+					"Proxy-Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Proxy-Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Proxy-Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					`level=info msg="Authorization: [REDACTED]" component=bq`+"\n"+
+					`{"msg":"Authorization: [REDACTED]"}`+"\n"+
+					`{"msg":"Authorization: [REDACTED]"}`+"\n"+
+					"Authorization:\n  [REDACTED]\n"+
+					"Authorization: [REDACTED] component=bq\n"+
+					"authorization=[REDACTED] response=403\n"+
+					"level=info authorization=[REDACTED] response=403 component=bq",
+			)
+		})
+
+		t.Run("smaller1_empty_authorization_blank_line_preserves_next_request_line", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"empty_auth_header_blank_line_does_not_swallow_http_request_line",
+				"Authorization:\n\nGET /v1/traces HTTP/1.1\n"+
+					"Proxy-Authorization:\n\nPOST /v1/logs HTTP/1.1\n"+
+					"Authorization:\nGET /v1/traces HTTP/1.1\n"+
+					"Authorization:\n\n  GET /v1/traces HTTP/1.1\n"+
+					"Authorization:\n  Host: example.com\n"+
+					"Authorization:\n  Basic dTpwdw==\n"+
+					"Proxy-Authorization:\n   \n  Bearer x12\n",
+				"Authorization:\n\nGET /v1/traces HTTP/1.1\n"+
+					"Proxy-Authorization:\n\nPOST /v1/logs HTTP/1.1\n"+
+					"Authorization:\nGET /v1/traces HTTP/1.1\n"+
+					"Authorization:\n\n  GET /v1/traces HTTP/1.1\n"+
+					"Authorization:\n  Host: example.com\n"+
+					"Authorization:\n  [REDACTED]\n"+
+					"Proxy-Authorization:\n   \n  Bearer [REDACTED]",
+			)
+		})
+
+		t.Run("smaller2_proxy_connection_refused_ip_port_preserved", func(t *testing.T) {
+			const jwtTok = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig"
+			assertExactParity(
+				t,
+				"proxy_connection_refused_diagnostic_ip_port_preserved_while_trailing_secret_redacted",
+				"Authorization: Proxy connection refused by 10.0.0.5:4317\n"+
+					"Authorization: Proxy connection refused by 192.168.100.200:4317\n"+
+					"Authorization: Proxy connection refused by [2001:db8::1]:4317\n"+
+					"Authorization: Proxy connection refused by 10.0.0.5\n"+
+					"level=info authorization=Proxy 10.0.0.5:4317 component=bq\n"+
+					"Authorization: Proxy connection refused by 10.0.0.5:4317 "+jwtTok+"\n"+
+					"Authorization: Proxy deadbeefcafebabe\n",
+				"Authorization: Proxy connection refused by 10.0.0.5:4317\n"+
+					"Authorization: Proxy connection refused by 192.168.100.200:4317\n"+
+					"Authorization: Proxy connection refused by [2001:db8::1]:4317\n"+
+					"Authorization: Proxy connection refused by 10.0.0.5\n"+
+					"level=info authorization=[REDACTED] 10.0.0.5:4317 component=bq\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]",
+			)
+		})
+
+		t.Run("smaller3_data_uri_empty_charset_param_redacted", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"data_uri_empty_charset_param_redacted_while_volume_mount_preserved",
+				"data:application/json;charset=;base64,eyJzZWNyZXQiOiJ2YWwifQ==\n"+
+					"level=info payload=data:application/json;charset=;base64,eyJzZWNyZXQiOiJ2YWwifQ== component=bq\n"+
+					"data:text/plain;charset=,topsecretvalue\n"+
+					"data:;charset=;base64,c2VjcmV0\n"+
+					"level=info mount=data:/var/lib/otelcol,ro component=bq\n",
+				"[REDACTED]\n"+
+					"level=info payload=[REDACTED] component=bq\n"+
+					"[REDACTED]\n"+
+					"[REDACTED]\n"+
+					"level=info mount=data:/var/lib/otelcol,ro component=bq",
+			)
+		})
+
+		t.Run("smaller4_repeated_unclosed_x_authorization_str_linear_scaling", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"repeated_unclosed_x_authorization_str_preserves_trailing_redaction",
+				"x-authorization:Str(x-authorization:Str(Basic dTpwdw==\n",
+				"x-authorization:Str(x-authorization:Str([REDACTED]",
+			)
+			const reps = 4000
+			cases := []struct {
+				name        string
+				line        string
+				wantContain string
+				wantAbsent  string
+			}{
+				{
+					name:       "unclosed_str_only",
+					line:       strings.Repeat("x-authorization:Str(", reps) + "\n",
+					wantAbsent: "[REDACTED]",
+				},
+				{
+					name:        "unclosed_str_with_trailing_basic",
+					line:        strings.Repeat("x-authorization:Str(", reps) + "Basic dTpwdw==\n",
+					wantContain: "x-authorization:Str([REDACTED]",
+					wantAbsent:  "dTpwdw==",
+				},
+				{
+					name:       "repeated_bare_authorization_colon",
+					line:       strings.Repeat("authorization:", reps) + "\n",
+					wantAbsent: "[REDACTED]",
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					var closeParenBytes, schemeBytes atomic.Int64
+					prevCP := testColonHTTPAuthCloseParenScanBytesHook
+					prevSch := testColonHTTPAuthSchemeScanBytesHook
+					testColonHTTPAuthCloseParenScanBytesHook = func(n int) {
+						closeParenBytes.Add(int64(n))
+					}
+					testColonHTTPAuthSchemeScanBytesHook = func(n int) {
+						schemeBytes.Add(int64(n))
+					}
+					t.Cleanup(func() {
+						testColonHTTPAuthCloseParenScanBytesHook = prevCP
+						testColonHTTPAuthSchemeScanBytesHook = prevSch
+					})
+					got := sanitizeCollectorDiagnosticsWithExporterID(tc.line, nil, nil)
+					if tc.wantContain != "" && !strings.Contains(got, tc.wantContain) {
+						t.Fatalf("%s: expected output to contain %q", tc.name, tc.wantContain)
+					}
+					if tc.wantAbsent != "" && strings.Contains(got, tc.wantAbsent) {
+						t.Fatalf("%s: expected output not to contain %q", tc.name, tc.wantAbsent)
+					}
+					lineLen := int64(len(strings.TrimRight(tc.line, "\n")))
+					if cp := closeParenBytes.Load(); cp > lineLen {
+						t.Fatalf("%s: close-paren scan bytes = %d, want <= %d (O(n))", tc.name, cp, lineLen)
+					}
+					maxSchemeBytes := int64(reps) * 40
+					if sb := schemeBytes.Load(); sb <= 0 || sb > maxSchemeBytes {
+						t.Fatalf("%s: scheme scan bytes = %d, want in (0, %d] (O(n))", tc.name, sb, maxSchemeBytes)
+					}
+				})
+			}
+		})
+
+		t.Run("gate2_obs_fold_whitespace_vs_empty_blank_line", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"indented_obs_fold_whitespace_lines_preserve_pending_auth_while_empty_blank_clears",
+				"Proxy-Authorization:\n   \n  Basic dTpwdw==\n"+
+					"Authorization:\n\t\n  Basic dTpwdw==\n"+
+					"Authorization:\n   \n  ApiKey realm=\"prod\" key=\"secret\"\n"+
+					"X-Api-Key:\n   \n  my-short-secret\n"+
+					"Authorization:\n\nGET /v1/traces HTTP/1.1\n"+
+					"Authorization:\n\n  GET /v1/traces HTTP/1.1\n"+
+					"X-Api-Key:\n\n  not-a-header\n",
+				"Proxy-Authorization:\n   \n  [REDACTED]\n"+
+					"Authorization:\n\t\n  [REDACTED]\n"+
+					"Authorization:\n   \n  [REDACTED]\n"+
+					"X-Api-Key:\n   \n  [REDACTED]\n"+
+					"Authorization:\n\nGET /v1/traces HTTP/1.1\n"+
+					"Authorization:\n\n  GET /v1/traces HTTP/1.1\n"+
+					"X-Api-Key:\n\n  not-a-header",
+			)
+			// Overlong whitespace-only obs-fold line (>collectorMaxPendingDiagLineBytes) preserves pending plain Authorization in both direct & streaming.
+			spaces := strings.Repeat(" ", collectorMaxPendingDiagLineBytes+256)
+			overlongPayload := "Authorization:\n" + spaces + "\n  Basic dTpwdw==\n"
+			wantDirect := "Authorization:\n" + spaces + "\n  [REDACTED]\n"
+			if gotDirect := sanitizeCollectorDiagnosticsWithExporterID(overlongPayload, nil, nil); gotDirect != wantDirect {
+				t.Fatalf("overlong obs-fold direct leaked or mismatched (len=%d vs want len=%d, contains secret=%v)", len(gotDirect), len(wantDirect), strings.Contains(gotDirect, "dTpwdw=="))
+			}
+			wantStream := "Authorization:\n[overlong diagnostic line omitted]\n  [REDACTED]"
+			for _, step := range diagParityChunkSteps(len(overlongPayload), []int{0, 1, 7, 64, 4096}) {
+				var buf boundedDiagBuffer
+				writeDiagBoundaryChunks(t, &buf, overlongPayload, step)
+				if gotStream := buf.String(); gotStream != wantStream {
+					t.Fatalf("overlong obs-fold stream(step=%d) = %q, want %q", step, gotStream, wantStream)
+				}
+			}
+		})
+
+		t.Run("gate2_comma_multi_scheme_and_framing_named_auth_params", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"comma_separated_multi_scheme_and_comma_list_framing_params_redacted",
+				"Authorization: Basic dTpwdw==, Basic c2Vjb25kOnB3\n"+
+					`Authorization: Basic dTpwdw==, CustomScheme opaque="secret"`+"\n"+
+					`Authorization: ApiKey realm="prod", Basic dTpwdw==`+"\n"+
+					"Authorization: Basic dTpwdw==, Bearer secret_tok_2, Basic c2Vjb25kOnB3\n"+
+					"Authorization: Bearer secret_tok_1, Basic c2Vjb25kOnB3\n"+
+					"Authorization: Basic dTpwdw==, Bearer x34\n"+
+					"Authorization: Bearer x12, Bearer x34\n"+
+					"x-authorization:Str(Basic dTpwdw==, Basic c2Vjb25kOnB3)\n"+
+					"x-authorization:Str(Bearer secret_tok_1, Basic c2Vjb25kOnB3)\n"+
+					"x-authorization:Str(Bearer x12, Bearer x34)\n"+
+					"Authorization:\n  Basic dTpwdw==, Basic c2Vjb25kOnB3\n"+
+					"Authorization:\n  Bearer secret_tok_1, Basic c2Vjb25kOnB3\n"+
+					"Authorization:\n  Bearer x12, Bearer x34\n"+
+					"Authorization:\n  Bearer x12, component=bq\n"+
+					`Authorization: CustomAuth ts="1700000000", opaque="secret"`+"\n"+
+					`Authorization: CustomAuth opaque="s1", ts="1700000000", nextnonce="s2"`+"\n"+
+					`Authorization: CustomAuth ts="1700000000", service="bigquery", opaque="secret"`+"\n"+
+					`Authorization: CustomAuth opaque="s1", rspauth="deadbeef", cnonce="abc123"`+"\n"+
+					`Authorization: CustomAuth ts="1700000000" opaque="secret"`+"\n"+
+					"Authorization: CustomAuth ts=1700000000 opaque=secret\n"+
+					`Authorization: CustomAuth opaque="s1" ts="1700000000" nextnonce="s2"`+"\n"+
+					`Authorization: CustomAuth ts="1700000000" service="bigquery" opaque="secret"`+"\n"+
+					`{"msg":"Authorization: CustomAuth ts=\"1700000000\" opaque=\"secret\""}`+"\n"+
+					`Authorization: ApiKey realm="prod" key="secret" ts=1700000000 component=bq`+"\n"+
+					"Authorization: CustomAuth ts=1700000000 component=bq\n"+
+					"level=info Authorization: Bearer tok12345, component=bq\n"+
+					"Authorization: Basic dTpwdw==, component=bq\n"+
+					"level=info authorization=denied response=403 component=bq\n",
+				"Authorization: [REDACTED], [REDACTED]\n"+
+					"Authorization: [REDACTED], [REDACTED]\n"+
+					"Authorization: [REDACTED], [REDACTED]\n"+
+					"Authorization: [REDACTED], Bearer [REDACTED], [REDACTED]\n"+
+					"Authorization: Bearer [REDACTED], [REDACTED]\n"+
+					"Authorization: [REDACTED], Bearer [REDACTED]\n"+
+					"Authorization: Bearer [REDACTED], Bearer [REDACTED]\n"+
+					"x-authorization:Str([REDACTED], [REDACTED])\n"+
+					"x-authorization:Str(Bearer [REDACTED], [REDACTED])\n"+
+					"x-authorization:Str(Bearer [REDACTED], Bearer [REDACTED])\n"+
+					"Authorization:\n  [REDACTED], [REDACTED]\n"+
+					"Authorization:\n  Bearer [REDACTED], [REDACTED]\n"+
+					"Authorization:\n  Bearer [REDACTED], Bearer [REDACTED]\n"+
+					"Authorization:\n  Bearer [REDACTED], component=bq\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					`{"msg":"Authorization: [REDACTED]"}`+"\n"+
+					"Authorization: [REDACTED] ts=1700000000 component=bq\n"+
+					"Authorization: CustomAuth ts=1700000000 component=bq\n"+
+					"level=info Authorization: Bearer [REDACTED], component=bq\n"+
+					"Authorization: [REDACTED], component=bq\n"+
+					"level=info authorization=[REDACTED] response=403 component=bq",
+			)
+		})
+
+		t.Run("gate2_bracketed_ipv6_bare_and_zero_word_proxy_endpoints", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"bracketed_ipv6_bare_and_port_preserved_while_trailing_secrets_redacted",
+				"Authorization: Proxy connection refused by [::1]\n"+
+					"Authorization: Proxy connection refused by [2001:db8::1]\n"+
+					"Authorization: Proxy [2001:db8::1]:4317\n"+
+					"Authorization: Proxy [2001:db8::1]\n"+
+					"Authorization: Proxy connection refused by [::1] deadbeefcafebabe\n"+
+					"Authorization: Proxy [2001:db8::1]:4317 eyJhbGciOiJIUzI1NiJ9.e30.c2ln\n"+
+					"Authorization: Proxy [::1] deadbeefcafebabe\n",
+				"Authorization: Proxy connection refused by [::1]\n"+
+					"Authorization: Proxy connection refused by [2001:db8::1]\n"+
+					"Authorization: Proxy [2001:db8::1]:4317\n"+
+					"Authorization: Proxy [2001:db8::1]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]",
+			)
+		})
+
+		t.Run("gate2_oauth2_passkey_and_digit_to_upper_camelcase_tokens", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"oauth2_passkey_webauthn_and_digit_to_upper_splits_fail_closed",
+				"level=info event=prompt_usage provider=oauth2 tokens=123456\n"+
+					"level=info event=prompt_usage handler=v2AccessToken tokens=482910\n"+
+					"level=info event=prompt_usage flow=oauth2Refresh tokens=334455\n"+
+					"event=RateLimitBudget step=step2SignIn tokens=624831\n"+
+					"event=RateLimitBudget hash=sha256Secret tokens=778899\n"+
+					"event=prompt_usage method=passkey tokens=991122\n"+
+					"event=prompt_usage method=webauthn tokens=882211\n"+
+					"event=RateLimitBudget mode=2FA tokens=556677\n"+
+					"event=RateLimitBudget mode=2FACode tokens=556688\n"+
+					"level=info event=prompt_usage handler=1AccessToken tokens=123456\n"+
+					"event=RateLimitBudget step=0SignIn tokens=624831\n"+
+					"event=prompt_usage handler=2AccessToken tokens=445566\n"+
+					"event=prompt_usage tokens=1500\n"+
+					"event=RateLimitBudget tokens=500\n",
+				"level=info event=prompt_usage provider=oauth2 tokens=[REDACTED]\n"+
+					"level=info event=prompt_usage handler=v2AccessToken tokens=[REDACTED]\n"+
+					"level=info event=prompt_usage flow=oauth2Refresh tokens=[REDACTED]\n"+
+					"event=RateLimitBudget step=step2SignIn tokens=[REDACTED]\n"+
+					"event=RateLimitBudget hash=sha256Secret tokens=[REDACTED]\n"+
+					"event=prompt_usage method=passkey tokens=[REDACTED]\n"+
+					"event=prompt_usage method=webauthn tokens=[REDACTED]\n"+
+					"event=RateLimitBudget mode=2FA tokens=[REDACTED]\n"+
+					"event=RateLimitBudget mode=2FACode tokens=[REDACTED]\n"+
+					"level=info event=prompt_usage handler=1AccessToken tokens=[REDACTED]\n"+
+					"event=RateLimitBudget step=0SignIn tokens=[REDACTED]\n"+
+					"event=prompt_usage handler=2AccessToken tokens=[REDACTED]\n"+
+					"event=prompt_usage tokens=1500\n"+
+					"event=RateLimitBudget tokens=500",
+			)
+		})
+
+		t.Run("gate2_folded_header_overlong_scheme_not_sliced_mid_token", func(t *testing.T) {
+			longWord := strings.Repeat("a", 40)
+			assertExactParity(
+				t,
+				"folded_header_rejects_over_32_byte_scheme_without_mid_token_slicing",
+				"Authorization:\n  "+longWord+" normalword\n"+
+					"Authorization:\n  "+longWord+"Basic dTpwdw==\n"+
+					"Authorization:\n  Basic dTpwdw==\n",
+				"Authorization:\n  "+longWord+" normalword\n"+
+					"Authorization:\n  "+longWord+"Basic dTpwdw==\n"+
+					"Authorization:\n  [REDACTED]",
+			)
+		})
+	})
 }
 
 var raceDetectorEnabled = func() bool {

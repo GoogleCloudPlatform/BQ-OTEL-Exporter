@@ -15,6 +15,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -5874,6 +5875,7 @@ const (
 	pendingAuthHeaderQuotedOnly
 	pendingAuthHeaderPlainQuotedOnly
 	pendingAuthHeaderDirectToken
+	pendingAuthHeaderAfterBlank
 )
 
 type pendingAuthArrayState struct {
@@ -7284,6 +7286,7 @@ func (b *boundedDiagBuffer) finishOverlongLineLocked(omitLineStartedInBlock, non
 					}
 					b.pendingExplicitAuthArray.distToEOL = maxJSONAuthArrayLookbackBytes
 				case b.pendingExplicitAuthHeaderOnly ||
+					b.pendingExplicitAuthArray.headerMode == pendingAuthHeaderAfterBlank ||
 					b.pendingExplicitAuthArray.headerMode == pendingAuthHeaderQuotedOnly ||
 					b.pendingExplicitAuthArray.headerMode == pendingAuthHeaderEscapedOnly:
 					b.pendingExplicitAuthHeaderOnly = false
@@ -7615,10 +7618,15 @@ func (b *boundedDiagBuffer) Write(p []byte) (int, error) {
 					b.pendingExplicitAuthHeaderOnly = false
 					b.pendingExplicitAuthArray = pendingAuthArrayState{}
 				case trimRightJSONWhitespaceEndFrom(line, len(line), 0, false) == 0:
-					if b.pendingExplicitAuthArray.active {
+					isEmptyBlankLine := stripSingleTrailingCR(line, len(line)) == 0
+					switch {
+					case b.pendingExplicitAuthArray.active:
 						b.pendingExplicitAuthArray.distToEOL = uint16(min(int(b.pendingExplicitAuthArray.distToEOL)+len(rawPending)+1, maxJSONAuthArrayLookbackBytes))
-					} else if b.pendingExplicitAuthArray.headerMode == pendingAuthHeaderDirectToken {
+					case isEmptyBlankLine && b.pendingExplicitAuthArray.headerMode == pendingAuthHeaderDirectToken:
 						b.pendingExplicitAuthArray = pendingAuthArrayState{}
+					case isEmptyBlankLine && b.pendingExplicitAuthHeaderOnly:
+						b.pendingExplicitAuthHeaderOnly = false
+						b.pendingExplicitAuthArray = pendingAuthArrayState{headerMode: pendingAuthHeaderAfterBlank}
 					}
 				case trimRightJSONWhitespaceEndFrom(line, len(line), 0, true) == 0:
 					switch {
@@ -7628,6 +7636,7 @@ func (b *boundedDiagBuffer) Write(p []byte) (int, error) {
 						}
 						b.pendingExplicitAuthArray.distToEOL = uint16(min(int(b.pendingExplicitAuthArray.distToEOL)+len(rawPending)+1, maxJSONAuthArrayLookbackBytes))
 					case b.pendingExplicitAuthHeaderOnly ||
+						b.pendingExplicitAuthArray.headerMode == pendingAuthHeaderAfterBlank ||
 						b.pendingExplicitAuthArray.headerMode == pendingAuthHeaderQuotedOnly ||
 						b.pendingExplicitAuthArray.headerMode == pendingAuthHeaderEscapedOnly:
 						b.pendingExplicitAuthHeaderOnly = false
@@ -14949,7 +14958,7 @@ func canMatchFoldedBearerElementZero(
 	leadQuoteBS int,
 ) bool {
 	switch {
-	case allowPlainHeaderOnly:
+	case allowPlainHeaderOnly || authArray.headerMode == pendingAuthHeaderAfterBlank:
 		return !usedEscapedLeadWS || (quotedStart && leadQuoteBS > 0)
 	case authArray.headerMode == pendingAuthHeaderQuotedOnly:
 		return quotedStart && (!usedEscapedLeadWS || leadQuoteBS > 0)
@@ -15321,8 +15330,13 @@ func collectDirectFoldedAuthHeaderNonBearerSpans(raw string) []diagSpan {
 		line := raw[off:lineEnd]
 		if pendingHeaderOnly || pendingHeaderMode != pendingAuthHeaderNone {
 			if trimRightJSONWhitespaceEndFrom(line, len(line), 0, false) == 0 {
-				if pendingHeaderMode == pendingAuthHeaderDirectToken {
-					pendingHeaderMode = pendingAuthHeaderNone
+				if stripSingleTrailingCR(line, len(line)) == 0 {
+					if pendingHeaderMode == pendingAuthHeaderDirectToken {
+						pendingHeaderMode = pendingAuthHeaderNone
+					} else if pendingHeaderOnly {
+						pendingHeaderOnly = false
+						pendingHeaderMode = pendingAuthHeaderAfterBlank
+					}
 				}
 				off = nextOff
 				continue
@@ -15392,6 +15406,10 @@ func collectFoldedAuthHeaderBearerSpansWithMode(line string, baseOff int, allowP
 						repl:  "[REDACTED]",
 					})
 					if !authArray.active {
+						if allowPlainHeaderOnly {
+							eol := stripSingleTrailingCR(line, len(line))
+							out = append(out, collectTrailingCommaHTTPAuthSchemeSpans(line[:eol], baseOff, tokEnd)...)
+						}
 						return out
 					}
 					scanFrom = tokEnd
@@ -15429,36 +15447,46 @@ func collectFoldedAuthHeaderBearerSpansWithMode(line string, baseOff int, allowP
 		} else if allowPlainHeaderOnly {
 			// Single-line folded value after `Authorization:\n  Basic dTpwdw==`.
 			eol := stripSingleTrailingCR(line, len(line))
-			if eol > leadWS && isHTTPAuthArrayNonBearerElemContent(line[leadWS:eol]) {
+			if leadWS > 0 && eol > leadWS && !isFreshDiagStructuredRecordLine(line) &&
+				!looksLikeHTTPHeaderPrefixAfterNewline(line[leadWS:]) &&
+				isHTTPAuthArrayNonBearerElemContent(line[leadWS:eol]) {
 				schemeEnd := leadWS
 				for schemeEnd < eol && line[schemeEnd] != ' ' && line[schemeEnd] != '\t' && line[schemeEnd] != ',' {
 					schemeEnd++
+					if schemeEnd-leadWS > 32 {
+						break
+					}
 				}
-				scheme := line[leadWS:schemeEnd]
-				afterScheme := strings.TrimSpace(line[schemeEnd:eol])
-				hasUnclosedQuote := strings.HasPrefix(afterScheme, `"`) && findClosingDoubleQuoteOnLine(afterScheme[1:]) < 0
-				isKnown := isHTTPAuthSchemeToken(scheme)
-				if isKnown || !hasUnclosedQuote {
-					firstTokEnd := schemeEnd
-					if firstTokEnd < eol && line[firstTokEnd] == ',' {
-						firstTokEnd++
-					}
-					vEnd, _, _, sawAuthParam, tokenCount, _ := scanHTTPAuthSchemePayloadEndWithMeta(line[:eol], leadWS, firstTokEnd)
-					schemeLow := strings.ToLower(scheme)
-					shouldRedact := vEnd > schemeEnd && shouldRedactColonHTTPAuthPayloadForScheme(line[:eol], schemeLow, schemeEnd, vEnd, isKnown, sawAuthParam, tokenCount)
-					if !shouldRedact && !isKnown && !sawAuthParam && vEnd > schemeEnd {
-						if trailEnd, ok := scanTrailingCredentialAfterSafeAuthToken(line[:eol], vEnd); ok {
-							vEnd = trailEnd
-							shouldRedact = true
+				if schemeEnd-leadWS <= 32 {
+					scheme := line[leadWS:schemeEnd]
+					isKnown := isHTTPAuthSchemeToken(scheme)
+					if isKnown || looksLikeHTTPAuthSchemeWord(scheme) {
+						afterScheme := strings.TrimSpace(line[schemeEnd:eol])
+						hasUnclosedQuote := strings.HasPrefix(afterScheme, `"`) && findClosingDoubleQuoteOnLine(afterScheme[1:]) < 0
+						if isKnown || !hasUnclosedQuote {
+							firstTokEnd := schemeEnd
+							if firstTokEnd < eol && line[firstTokEnd] == ',' {
+								firstTokEnd++
+							}
+							vEnd, _, _, sawAuthParam, tokenCount, _ := scanHTTPAuthSchemePayloadEndWithMetaMode(line[:eol], leadWS, firstTokEnd, true)
+							schemeLow := strings.ToLower(scheme)
+							shouldRedact := vEnd > schemeEnd && shouldRedactColonHTTPAuthPayloadForScheme(line[:eol], schemeLow, schemeEnd, vEnd, isKnown, sawAuthParam, tokenCount)
+							if !shouldRedact && !isKnown && !sawAuthParam && vEnd > schemeEnd {
+								if trailEnd, ok := scanTrailingCredentialAfterSafeAuthToken(line[:eol], vEnd); ok {
+									vEnd = trailEnd
+									shouldRedact = true
+								}
+							}
+							if shouldRedact {
+								out = append(out, diagSpan{
+									start: baseOff + leadWS,
+									end:   baseOff + vEnd,
+									kind:  diagSpanCred,
+									repl:  "[REDACTED]",
+								})
+								out = append(out, collectTrailingCommaHTTPAuthSchemeSpans(line[:eol], baseOff, vEnd)...)
+							}
 						}
-					}
-					if shouldRedact {
-						out = append(out, diagSpan{
-							start: baseOff + leadWS,
-							end:   baseOff + vEnd,
-							kind:  diagSpanCred,
-							repl:  "[REDACTED]",
-						})
 					}
 				}
 			}
@@ -19536,7 +19564,122 @@ func isHTTPStatusCodeValue(val string) bool {
 		val[1] >= '0' && val[1] <= '9' && val[2] >= '0' && val[2] <= '9'
 }
 
-func isAcceptedHTTPAuthParamForContext(schemeLow, paramLow, paramVal string, sawAuthParam, afterComma bool, tokenCount int, followedByComma bool) bool {
+func isExplicitColonHeaderAuthParamName(schemeLow, paramLow string) bool {
+	if schemeLow == "basic" || schemeLow == "bearer" || isNonAuthSchemeProseWord(schemeLow) {
+		return false
+	}
+	switch paramLow {
+	case "uri", "opaque", "nextnonce", "rspauth", "cnonce", "nonce", "qop", "realm":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCommaListHTTPAuthParamKey(paramLow string) bool {
+	switch paramLow {
+	case "ts", "timestamp", "service", "region", "host", "method", "path", "url":
+		return true
+	default:
+		return false
+	}
+}
+
+func isGenuineNonFramingHTTPAuthParamKey(schemeLow, paramLow string) bool {
+	if schemeLow == "basic" || schemeLow == "bearer" || isNonAuthSchemeProseWord(schemeLow) {
+		return false
+	}
+	return isHTTPAuthParamNameForScheme(schemeLow, paramLow) ||
+		isExplicitColonHeaderAuthParamName(schemeLow, paramLow) ||
+		isValidOffListHTTPAuthParamKey(schemeLow, paramLow)
+}
+
+// isFramingAuthParamFollowedByRealAuthParam looks ahead at most 4 space- or
+// comma-separated k=v tokens after a framing-named candidate parameter
+// (ts/timestamp/service/region/host/method/path/url) inside an explicit colon
+// auth header and reports whether a genuine non-framing auth parameter follows
+// within that bounded chain.
+func isFramingAuthParamFollowedByRealAuthParam(line string, startAfterVal int, schemeLow string) bool {
+	if schemeLow == "basic" || schemeLow == "bearer" || isNonAuthSchemeProseWord(schemeLow) {
+		return false
+	}
+	eol := stripSingleTrailingCR(line, len(line))
+	pos := startAfterVal
+	const maxLookahead = 4
+	for range maxLookahead {
+		wsStart := pos
+		for pos < eol && (line[pos] == ' ' || line[pos] == '\t') {
+			pos++
+		}
+		if pos < eol && line[pos] == ',' {
+			pos++
+			for pos < eol && (line[pos] == ' ' || line[pos] == '\t') {
+				pos++
+			}
+		} else if pos == wsStart {
+			return false
+		}
+		if pos >= eol {
+			return false
+		}
+		kStart := pos
+		for pos < eol {
+			b := line[pos]
+			if !isASCIIAlnum(b) && b != '_' && b != '-' && b != '*' {
+				break
+			}
+			pos++
+		}
+		if pos <= kStart || pos >= eol || line[pos] != '=' || isTrailingBase64PaddingEqAt(line, pos) {
+			return false
+		}
+		kLow := strings.ToLower(line[kStart:pos])
+		if isGenuineNonFramingHTTPAuthParamKey(schemeLow, kLow) {
+			return true
+		}
+		if !isCommaListHTTPAuthParamKey(kLow) {
+			return false
+		}
+		valStart := pos + 1
+		if valStart >= eol {
+			return false
+		}
+		switch line[valStart] {
+		case '"', '\'':
+			nextAfter, ok := findQuotedHTTPAuthParamValueEnd(line, valStart, line[valStart], 0)
+			if !ok {
+				return false
+			}
+			pos = nextAfter
+		case '\\':
+			bs := 0
+			for valStart+bs < eol && line[valStart+bs] == '\\' {
+				bs++
+			}
+			if bs%2 != 1 || valStart+bs >= eol || line[valStart+bs] != '"' {
+				return false
+			}
+			nextAfter, ok := findQuotedHTTPAuthParamValueEnd(line, valStart, '"', bs)
+			if !ok {
+				return false
+			}
+			pos = nextAfter
+		default:
+			for pos = valStart; pos < eol; pos++ {
+				c := line[pos]
+				if c == ' ' || c == '\t' || c == ',' || c == ';' || c == '"' || c == '\'' || c == '\\' || c == ')' || c == '}' || c == ']' {
+					break
+				}
+			}
+			if pos == valStart {
+				return false
+			}
+		}
+	}
+	return false
+}
+
+func isAcceptedHTTPAuthParamForContext(schemeLow, paramLow, paramVal string, sawAuthParam, afterComma bool, tokenCount int, followedByComma, followedByAuthParam, explicitColonHeader bool) bool {
 	if schemeLow == "basic" || schemeLow == "bearer" {
 		return false
 	}
@@ -19552,84 +19695,126 @@ func isAcceptedHTTPAuthParamForContext(schemeLow, paramLow, paramVal string, saw
 	if isHTTPAuthParamNameForScheme(schemeLow, paramLow) {
 		return true
 	}
+	if explicitColonHeader && isExplicitColonHeaderAuthParamName(schemeLow, paramLow) {
+		return true
+	}
+	if explicitColonHeader && !isNonAuthSchemeProseWord(schemeLow) && isCommaListHTTPAuthParamKey(paramLow) {
+		if (sawAuthParam && afterComma) || ((tokenCount == 0 || sawAuthParam) && followedByAuthParam) {
+			return true
+		}
+	}
 	if !isValidOffListHTTPAuthParamKey(schemeLow, paramLow) {
 		return false
 	}
-	if sawAuthParam && afterComma {
+	if sawAuthParam && (afterComma || (explicitColonHeader && !isNonAuthSchemeProseWord(schemeLow))) {
 		return true
 	}
-	if tokenCount == 0 && (isHTTPAuthParamListScheme(schemeLow) || (followedByComma && !isNonAuthSchemeProseWord(schemeLow))) {
+	if tokenCount == 0 && (isHTTPAuthParamListScheme(schemeLow) || ((followedByComma || explicitColonHeader) && !isNonAuthSchemeProseWord(schemeLow))) {
 		return true
 	}
 	return false
 }
 
-// isQuotedHTTPAuthParamFollowedByComma reports whether a quoted parameter value
-// starting at openQuoteIdx (plain `"` / `'` when quoteBS == 0, or escaped `\"`
-// / `\\\"` with quoteBS backslashes) closes on the same line and is immediately
-// followed by `,` (after optional horizontal whitespace), indicating a
-// comma-separated HTTP auth parameter list such as
-// `CustomScheme username="alice", response="deadbeef"` or
-// `ApiKey realm="prod", key="secret_value"`.
-func isQuotedHTTPAuthParamFollowedByComma(line string, openQuoteIdx int, quoteByte byte, quoteBS int) bool {
+// findQuotedHTTPAuthParamValueEnd returns the byte offset immediately after the
+// closing quote of a quoted parameter value starting at openQuoteIdx (plain
+// `"` / `'` when quoteBS == 0, or escaped `\"` / `\\\"` with quoteBS backslashes).
+func findQuotedHTTPAuthParamValueEnd(line string, openQuoteIdx int, quoteByte byte, quoteBS int) (int, bool) {
 	eol := stripSingleTrailingCR(line, len(line))
-	var afterClose int
 	switch {
 	case quoteBS > 0:
 		valStart := openQuoteIdx + quoteBS + 1
 		if valStart >= eol {
-			return false
+			return -1, false
 		}
 		rel := findClosingJSONEscapedQuoteWithBS(line[valStart:eol], quoteBS)
 		if rel < 0 {
-			return false
+			return -1, false
 		}
-		afterClose = valStart + rel
+		afterClose := valStart + rel
 		for afterClose < eol && line[afterClose] == '\\' {
 			afterClose++
 		}
 		if afterClose >= eol || line[afterClose] != '"' {
-			return false
+			return -1, false
 		}
-		afterClose++
+		return afterClose + 1, true
 	case quoteByte == '"':
 		valStart := openQuoteIdx + 1
 		if valStart >= eol {
-			return false
+			return -1, false
 		}
 		rel := findClosingDoubleQuoteOnLine(line[valStart:eol])
 		if rel < 0 {
-			return false
+			return -1, false
 		}
-		afterClose = valStart + rel + 1
+		return valStart + rel + 1, true
 	default:
 		valStart := openQuoteIdx + 1
 		if valStart >= eol {
-			return false
+			return -1, false
 		}
 		rel := strings.IndexByte(line[valStart:eol], quoteByte)
 		if rel < 0 {
-			return false
+			return -1, false
 		}
-		afterClose = valStart + rel + 1
+		return valStart + rel + 1, true
+	}
+}
+
+// findQuotedHTTPAuthParamTrailingComma locates the `,` immediately following a
+// closed quoted parameter value starting at openQuoteIdx (plain `"` / `'` when
+// quoteBS == 0, or escaped `\"` / `\\\"` with quoteBS backslashes), indicating a
+// comma-separated HTTP auth parameter list such as
+// `CustomScheme username="alice", response="deadbeef"` or
+// `ApiKey realm="prod", key="secret_value"`.
+func findQuotedHTTPAuthParamTrailingComma(line string, openQuoteIdx int, quoteByte byte, quoteBS int) (int, bool) {
+	eol := stripSingleTrailingCR(line, len(line))
+	afterClose, ok := findQuotedHTTPAuthParamValueEnd(line, openQuoteIdx, quoteByte, quoteBS)
+	if !ok {
+		return -1, false
 	}
 	for afterClose < eol && (line[afterClose] == ' ' || line[afterClose] == '\t') {
 		afterClose++
 	}
-	return afterClose < eol && line[afterClose] == ','
+	if afterClose < eol && line[afterClose] == ',' {
+		return afterClose, true
+	}
+	return -1, false
 }
 
-func canOpenHTTPAuthParamQuoteAt(line string, openQuoteIdx int, quoteByte byte, quoteBS int, schemeLow, paramRaw string, sawAuthParam, afterComma bool, tokenCount int) bool {
+func canOpenHTTPAuthParamQuoteAt(line string, openQuoteIdx int, quoteByte byte, quoteBS int, schemeLow, paramRaw string, sawAuthParam, afterComma bool, tokenCount int, explicitColonHeader bool) bool {
 	if canOpenHTTPAuthParamQuote(schemeLow, paramRaw, sawAuthParam, afterComma, tokenCount) {
 		return true
 	}
-	if schemeLow == "basic" || schemeLow == "bearer" || paramRaw == "" || tokenCount != 0 || isNonAuthSchemeProseWord(schemeLow) {
+	if schemeLow == "basic" || schemeLow == "bearer" || paramRaw == "" || isNonAuthSchemeProseWord(schemeLow) {
 		return false
 	}
-	if !isValidOffListHTTPAuthParamKey(schemeLow, strings.ToLower(paramRaw)) {
+	paramLow := strings.ToLower(paramRaw)
+	if explicitColonHeader && isExplicitColonHeaderAuthParamName(schemeLow, paramLow) {
+		return true
+	}
+	if explicitColonHeader && isCommaListHTTPAuthParamKey(paramLow) {
+		if sawAuthParam && afterComma {
+			return true
+		}
+		if tokenCount == 0 || sawAuthParam {
+			if afterClose, ok := findQuotedHTTPAuthParamValueEnd(line, openQuoteIdx, quoteByte, quoteBS); ok {
+				return isFramingAuthParamFollowedByRealAuthParam(line, afterClose, schemeLow)
+			}
+		}
 		return false
 	}
-	return isQuotedHTTPAuthParamFollowedByComma(line, openQuoteIdx, quoteByte, quoteBS)
+	if !isValidOffListHTTPAuthParamKey(schemeLow, paramLow) {
+		return false
+	}
+	if explicitColonHeader && (tokenCount == 0 || sawAuthParam) {
+		return true
+	}
+	if tokenCount != 0 {
+		return false
+	}
+	_, ok := findQuotedHTTPAuthParamTrailingComma(line, openQuoteIdx, quoteByte, quoteBS)
+	return ok
 }
 
 func canOpenHTTPAuthParamQuote(schemeLow, paramRaw string, sawAuthParam, afterComma bool, tokenCount int) bool {
@@ -19714,7 +19899,7 @@ func unwrapHTTPAuthQuoteToken(tok string) (inner string, quoted bool) {
 	return tok, false
 }
 
-func looksLikeBase64AuthPayloadTokenForContext(schemeLow, cand string, sawAuthParam, afterComma bool, tokenCount int, followedByComma bool) bool {
+func looksLikeBase64AuthPayloadTokenForContext(schemeLow, cand string, sawAuthParam, afterComma bool, tokenCount int, followedByComma, followedByAuthParam, explicitColonHeader bool) bool {
 	cand, _ = unwrapHTTPAuthQuoteToken(cand)
 	eq := strings.IndexByte(cand, '=')
 	if eq < 0 {
@@ -19756,7 +19941,7 @@ func looksLikeBase64AuthPayloadTokenForContext(schemeLow, cand string, sawAuthPa
 		}
 		return true
 	}
-	return isAcceptedHTTPAuthParamForContext(schemeLow, strings.ToLower(cand[:eq]), afterEq, sawAuthParam, afterComma, tokenCount, followedByComma)
+	return isAcceptedHTTPAuthParamForContext(schemeLow, strings.ToLower(cand[:eq]), afterEq, sawAuthParam, afterComma, tokenCount, followedByComma, followedByAuthParam, explicitColonHeader)
 }
 
 func isDataURIMetaByte(b byte) bool {
@@ -19815,7 +20000,7 @@ func isValidDataURIParams(params string) (valid, hasBase64 bool) {
 			continue
 		}
 		eq := strings.IndexByte(seg, '=')
-		if eq <= 0 || eq+1 >= len(seg) {
+		if eq <= 0 {
 			return false, false
 		}
 		if !isDataURIMIMEToken(seg[:eq]) {
@@ -19915,6 +20100,10 @@ func scanDataURITokenEnd(line string, start int) (vEnd, nextIdx int, commaConsum
 }
 
 func scanHTTPAuthSchemePayloadEndWithMeta(line string, tokStart, firstTokEnd int) (vEnd, nextIdx int, commaConsumed, sawAuthParam bool, tokenCount int, endedInQuote bool) {
+	return scanHTTPAuthSchemePayloadEndWithMetaMode(line, tokStart, firstTokEnd, false)
+}
+
+func scanHTTPAuthSchemePayloadEndWithMetaMode(line string, tokStart, firstTokEnd int, explicitColonHeader bool) (vEnd, nextIdx int, commaConsumed, sawAuthParam bool, tokenCount int, endedInQuote bool) {
 	payloadEnd := firstTokEnd
 	afterComma := false
 	scanPos := firstTokEnd
@@ -20024,7 +20213,7 @@ func scanHTTPAuthSchemePayloadEndWithMeta(line string, tokStart, firstTokEnd int
 					}
 				}
 				if j-1 > candStart && line[j-1] == '=' && line[j-2] != '=' {
-					if canOpenHTTPAuthParamQuoteAt(line, j, b, 0, schemeLow, line[candStart:j-1], sawAuthParam, afterComma, tokenCount) {
+					if canOpenHTTPAuthParamQuoteAt(line, j, b, 0, schemeLow, line[candStart:j-1], sawAuthParam, afterComma, tokenCount, explicitColonHeader) {
 						quoteChar = b
 						j++
 						continue
@@ -20066,7 +20255,7 @@ func scanHTTPAuthSchemePayloadEndWithMeta(line string, tokStart, firstTokEnd int
 						continue
 					}
 					if j-1 > candStart && line[j-1] == '=' && line[j-2] != '=' {
-						if canOpenHTTPAuthParamQuoteAt(line, j, '"', bsCount, schemeLow, line[candStart:j-1], sawAuthParam, afterComma, tokenCount) {
+						if canOpenHTTPAuthParamQuoteAt(line, j, '"', bsCount, schemeLow, line[candStart:j-1], sawAuthParam, afterComma, tokenCount, explicitColonHeader) {
 							quoteBS = bsCount
 							j = k + 1
 							continue
@@ -20092,7 +20281,8 @@ func scanHTTPAuthSchemePayloadEndWithMeta(line string, tokStart, firstTokEnd int
 				candPrefix := line[candStart:j]
 				isHTTPPrefix := (len(candPrefix) >= 7 && strings.EqualFold(candPrefix[:7], "http://")) ||
 					(len(candPrefix) >= 8 && strings.EqualFold(candPrefix[:8], "https://"))
-				if isHTTPPrefix && strings.IndexByte(candPrefix, '[') >= 0 {
+				if (isHTTPPrefix && strings.IndexByte(candPrefix, '[') >= 0) ||
+					isBracketedIPv6PrefixAtCloseBracket(line, candStart, j) {
 					j++
 					continue
 				}
@@ -20144,7 +20334,8 @@ func scanHTTPAuthSchemePayloadEndWithMeta(line string, tokStart, firstTokEnd int
 			commaCheck++
 		}
 		followedByComma := commaCheck < len(line) && line[commaCheck] == ','
-		if !spoofedRedactedPrefix && !looksLikeBase64AuthPayloadTokenForContext(schemeLow, cand, sawAuthParam, afterComma, tokenCount, followedByComma) {
+		followedByAuthParam := explicitColonHeader && isFramingAuthParamFollowedByRealAuthParam(line, j, schemeLow)
+		if !spoofedRedactedPrefix && !looksLikeBase64AuthPayloadTokenForContext(schemeLow, cand, sawAuthParam, afterComma, tokenCount, followedByComma, followedByAuthParam, explicitColonHeader) {
 			if afterComma && hasValidLogfmtKeyAfterComma(line, commaPos) {
 				return payloadEnd, commaPos + 1, true, sawAuthParam, tokenCount, endedInQuote
 			}
@@ -20153,7 +20344,7 @@ func scanHTTPAuthSchemePayloadEndWithMeta(line string, tokStart, firstTokEnd int
 		candUnwrapped, _ := unwrapHTTPAuthQuoteToken(cand)
 		eq := strings.IndexByte(candUnwrapped, '=')
 		candIsParam := !spoofedRedactedPrefix && eq > 0 && eq+1 < len(candUnwrapped) && candUnwrapped[eq+1] != '=' &&
-			isAcceptedHTTPAuthParamForContext(schemeLow, strings.ToLower(candUnwrapped[:eq]), candUnwrapped[eq+1:], sawAuthParam, afterComma, tokenCount, followedByComma)
+			isAcceptedHTTPAuthParamForContext(schemeLow, strings.ToLower(candUnwrapped[:eq]), candUnwrapped[eq+1:], sawAuthParam, afterComma, tokenCount, followedByComma, followedByAuthParam, explicitColonHeader)
 		if tokenCount > 0 && (!candIsParam || !sawAuthParam) {
 			if afterComma && hasValidLogfmtKeyAfterComma(line, commaPos) {
 				return payloadEnd, commaPos + 1, true, sawAuthParam, tokenCount, endedInQuote
@@ -20293,6 +20484,36 @@ func isVersionedServiceIdentifier(tok string) bool {
 	return hasWord
 }
 
+// isBracketedIPv6PrefixAtCloseBracket reports whether s[tokStart:closeBracketIdx+1]
+// is a bracketed IPv6 literal (e.g. [::1] or [2001:db8::1]).
+func isBracketedIPv6PrefixAtCloseBracket(s string, tokStart, closeBracketIdx int) bool {
+	if tokStart < 0 || closeBracketIdx <= tokStart+2 || s[tokStart] != '[' || s[closeBracketIdx] != ']' {
+		return false
+	}
+	addr, err := netip.ParseAddr(s[tokStart+1 : closeBracketIdx])
+	return err == nil && addr.Is6()
+}
+
+// isDiagnosticIPOrAddrPort reports whether tok is a diagnostic IPv4/IPv6
+// address or host:port endpoint (e.g. 10.0.0.5:4317, 192.168.1.20, [::1],
+// [2001:db8::1]:4317) rather than an opaque credential token.
+func isDiagnosticIPOrAddrPort(tok string) bool {
+	if ap, err := netip.ParseAddrPort(tok); err == nil {
+		return ap.Addr().Is4() || strings.HasPrefix(tok, "[")
+	}
+	if len(tok) >= 4 && tok[0] == '[' && tok[len(tok)-1] == ']' {
+		inner := tok[1 : len(tok)-1]
+		if addr, err := netip.ParseAddr(inner); err == nil {
+			return addr.Is6() && strings.Contains(inner, "::")
+		}
+		return false
+	}
+	if addr, err := netip.ParseAddr(tok); err == nil {
+		return addr.Is4() || strings.Contains(tok, "::")
+	}
+	return false
+}
+
 // isLowerHexToken reports whether low is a pure lowercase hexadecimal token of
 // at least 8 characters (e.g. deadbeefcafebabe, deadbeef).
 func isLowerHexToken(low string) bool {
@@ -20319,7 +20540,7 @@ func looksLikeStrongProseSchemeCredentialToken(tok string) bool {
 	low := strings.ToLower(trimmed)
 	if isBenignSingleHTTPURLToken(trimmed) ||
 		isSafeUnknownSchemeStatusOrProseToken(low) || isNonAuthSchemeProseWord(low) ||
-		isVersionedServiceIdentifier(trimmed) {
+		isVersionedServiceIdentifier(trimmed) || isDiagnosticIPOrAddrPort(trimmed) {
 		return false
 	}
 	if hasSecretTokenPrefix(low) {
@@ -20442,6 +20663,10 @@ func scanTrailingCredentialAfterSafeAuthToken(s string, startPos int) (int, bool
 		j := tokStart
 		for j < len(s) {
 			c := s[j]
+			if c == ']' && isBracketedIPv6PrefixAtCloseBracket(s, tokStart, j) {
+				j++
+				continue
+			}
 			if c == ' ' || c == '\t' || c == ',' || c == ';' || c == '"' || c == '\'' || c == '\\' ||
 				c == ')' || c == '}' || c == ']' || isTrailingLineCR(s, j) {
 				break
@@ -20469,9 +20694,10 @@ func scanTrailingCredentialAfterSafeAuthToken(s string, startPos int) (int, bool
 		if j > prefixLimit {
 			break
 		}
-		tokLow := strings.ToLower(strings.TrimRight(tok, ".,;!?"))
+		tokTrimmed := strings.TrimRight(tok, ".,;!?")
+		tokLow := strings.ToLower(tokTrimmed)
 		isProse := isSafeUnknownSchemeStatusOrProseToken(tokLow) || isNonAuthSchemeProseWord(tokLow) ||
-			isVersionedServiceIdentifier(strings.TrimRight(tok, ".,;!?"))
+			isVersionedServiceIdentifier(tokTrimmed) || isDiagnosticIPOrAddrPort(tokTrimmed)
 		if !isProse && len(tokLow) > 0 && len(tokLow) <= 20 {
 			allLower := true
 			for k := 0; k < len(tokLow); k++ {
@@ -20544,7 +20770,7 @@ func looksLikeColonHTTPAuthSingleTokenPayload(line string, schemeEnd, vEnd int, 
 		return false
 	}
 	trimmedLow := strings.ToLower(trimmed)
-	if !isKnownScheme && isSafeUnknownSchemeStatusOrProseToken(trimmedLow) {
+	if !isKnownScheme && (isSafeUnknownSchemeStatusOrProseToken(trimmedLow) || isDiagnosticIPOrAddrPort(trimmed)) {
 		return false
 	}
 	if isLowerHexToken(trimmedLow) {
@@ -21200,6 +21426,11 @@ func collectHTTPAuthSchemeSpanInSubSlice(sub string, baseOff int) (diagSpan, boo
 	return sp, ok
 }
 
+// testColonHTTPAuthSchemeScanBytesHook is an optional test-only hook invoked
+// with the number of bytes scanned for a candidate scheme in
+// collectHTTPAuthSchemeSpanInSubSliceWithMeta. Nil in production.
+var testColonHTTPAuthSchemeScanBytesHook func(int)
+
 func collectHTTPAuthSchemeSpanInSubSliceWithMeta(sub string, baseOff int, stopAtKnownScheme bool) (diagSpan, bool, bool) {
 	schemeStart := 0
 	for schemeStart < len(sub) && (sub[schemeStart] == ' ' || sub[schemeStart] == '\t') {
@@ -21212,6 +21443,15 @@ func collectHTTPAuthSchemeSpanInSubSliceWithMeta(sub string, baseOff int, stopAt
 			break
 		}
 		schemeEnd++
+		if schemeEnd-schemeStart > 32 {
+			if testColonHTTPAuthSchemeScanBytesHook != nil {
+				testColonHTTPAuthSchemeScanBytesHook(schemeEnd)
+			}
+			return diagSpan{}, false, false
+		}
+	}
+	if testColonHTTPAuthSchemeScanBytesHook != nil {
+		testColonHTTPAuthSchemeScanBytesHook(schemeEnd)
 	}
 	if schemeEnd <= schemeStart {
 		return diagSpan{}, false, false
@@ -21228,7 +21468,7 @@ func collectHTTPAuthSchemeSpanInSubSliceWithMeta(sub string, baseOff int, stopAt
 	if firstTokEnd < len(sub) && sub[firstTokEnd] == ',' {
 		firstTokEnd++
 	}
-	vEnd, _, _, sawAuthParam, tokenCount, endedInQuote := scanHTTPAuthSchemePayloadEndWithMeta(sub, schemeStart, firstTokEnd)
+	vEnd, _, _, sawAuthParam, tokenCount, endedInQuote := scanHTTPAuthSchemePayloadEndWithMetaMode(sub, schemeStart, firstTokEnd, true)
 	shouldRedact := vEnd > schemeEnd && shouldRedactColonHTTPAuthPayloadForScheme(sub, strings.ToLower(scheme), schemeEnd, vEnd, isKnownScheme, sawAuthParam, tokenCount)
 	if !shouldRedact && !isKnownScheme && !sawAuthParam && vEnd > schemeEnd {
 		firstTok := strings.TrimSpace(strings.TrimLeft(sub[schemeEnd:vEnd], " \t,"))
@@ -21248,6 +21488,88 @@ func collectHTTPAuthSchemeSpanInSubSliceWithMeta(sub string, baseOff int, stopAt
 		kind:  diagSpanCred,
 		repl:  "[REDACTED]",
 	}, true, endedInQuote
+}
+
+// collectTrailingCommaHTTPAuthSchemeSpans scans additional comma-separated HTTP
+// authentication schemes following an already-matched scheme span inside an
+// explicit Authorization / Proxy-Authorization header (e.g.
+// `Authorization: Basic dTpwdw==, Basic c2Vjb25kOnB3` or
+// `Authorization: ApiKey realm="prod", Basic dTpwdw==`), stopping before
+// trailing logfmt key=value fields (e.g. `, component=bq`).
+func skipLeadingBearerSchemeForCommaContinuation(sub string) (tokStart, tokEnd int, ok bool) {
+	pos := 0
+	for pos < len(sub) && (sub[pos] == ' ' || sub[pos] == '\t') {
+		pos++
+	}
+	if len(sub)-pos < len("bearer")+1 || !strings.EqualFold(sub[pos:pos+len("bearer")], "bearer") {
+		return 0, 0, false
+	}
+	after := pos + len("bearer")
+	if sub[after] != ' ' && sub[after] != '\t' {
+		return 0, 0, false
+	}
+	for after < len(sub) && (sub[after] == ' ' || sub[after] == '\t') {
+		after++
+	}
+	end := scanSingleBearerTokenEnd(sub, after)
+	if end <= after {
+		return 0, 0, false
+	}
+	return after, end, true
+}
+
+func appendExplicitBearerSpanIfValid(out []diagSpan, sub string, baseOff, tokStart, tokEnd int) []diagSpan {
+	if tokEnd > tokStart && isShortExplicitBearerEndTrailer(sub, tokEnd) {
+		tok := sub[tokStart:tokEnd]
+		if tok != "[REDACTED]" && tok != "[REDACTED_PRIVATE_KEY]" {
+			out = append(out, diagSpan{
+				start: baseOff + tokStart,
+				end:   baseOff + tokEnd,
+				kind:  diagSpanCred,
+				repl:  "[REDACTED]",
+			})
+		}
+	}
+	return out
+}
+
+func collectTrailingCommaHTTPAuthSchemeSpans(sub string, baseOff, afterFirstEnd int) []diagSpan {
+	var out []diagSpan
+	cur := afterFirstEnd
+	for cur < len(sub) {
+		for cur < len(sub) && (sub[cur] == ' ' || sub[cur] == '\t') {
+			cur++
+		}
+		if cur >= len(sub) || sub[cur] != ',' {
+			break
+		}
+		if hasValidLogfmtKeyAfterComma(sub, cur) {
+			break
+		}
+		nextStart := cur + 1
+		for nextStart < len(sub) && (sub[nextStart] == ' ' || sub[nextStart] == '\t') {
+			nextStart++
+		}
+		if nextStart >= len(sub) {
+			break
+		}
+		if relTokStart, relTokEnd, isBearer := skipLeadingBearerSchemeForCommaContinuation(sub[nextStart:]); isBearer {
+			out = appendExplicitBearerSpanIfValid(out, sub[nextStart:], baseOff+nextStart, relTokStart, relTokEnd)
+			cur = nextStart + relTokEnd
+			continue
+		}
+		sp, ok, _ := collectHTTPAuthSchemeSpanInSubSliceWithMeta(sub[nextStart:], baseOff+nextStart, false)
+		if !ok {
+			break
+		}
+		out = append(out, sp)
+		nextCur := sp.end - baseOff
+		if nextCur <= cur {
+			break
+		}
+		cur = nextCur
+	}
+	return out
 }
 
 func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosingMasks []diagSpan) []diagSpan {
@@ -21341,13 +21663,29 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 			if closeParen := findNextCloseParenCached(line, innerStart, eol, &nextCloseParen); closeParen >= 0 {
 				innerEnd = closeParen
 			}
+			scanEnd := innerEnd
 			sp, ok, endedInQuote := collectHTTPAuthSchemeSpanInSubSliceWithMeta(line[innerStart:innerEnd], lineOffset+innerStart, false)
 			if innerEnd < eol && endedInQuote {
+				scanEnd = eol
 				sp, ok, _ = collectHTTPAuthSchemeSpanInSubSliceWithMeta(line[innerStart:eol], lineOffset+innerStart, false)
 			}
 			if ok {
 				spans = append(spans, sp)
-				pos = max(pos, sp.end-lineOffset)
+				extra := collectTrailingCommaHTTPAuthSchemeSpans(line[innerStart:scanEnd], lineOffset+innerStart, sp.end-(lineOffset+innerStart))
+				if len(extra) > 0 {
+					spans = append(spans, extra...)
+				}
+				pos = max(pos, spans[len(spans)-1].end-lineOffset)
+			} else if relTokStart, relTokEnd, isBearer := skipLeadingBearerSchemeForCommaContinuation(line[innerStart:scanEnd]); isBearer {
+				beforeCount := len(spans)
+				spans = appendExplicitBearerSpanIfValid(spans, line[innerStart:scanEnd], lineOffset+innerStart, relTokStart, relTokEnd)
+				extra := collectTrailingCommaHTTPAuthSchemeSpans(line[innerStart:scanEnd], lineOffset+innerStart, relTokEnd)
+				if len(extra) > 0 {
+					spans = append(spans, extra...)
+				}
+				if len(spans) > beforeCount {
+					pos = max(pos, spans[len(spans)-1].end-lineOffset)
+				}
 			}
 			continue
 		}
@@ -21428,7 +21766,21 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 		}
 		if sp, ok := collectHTTPAuthSchemeSpanInSubSlice(line[schemeStart:eol], lineOffset+schemeStart); ok {
 			spans = append(spans, sp)
-			pos = max(pos, sp.end-lineOffset)
+			extra := collectTrailingCommaHTTPAuthSchemeSpans(line[schemeStart:eol], lineOffset+schemeStart, sp.end-(lineOffset+schemeStart))
+			if len(extra) > 0 {
+				spans = append(spans, extra...)
+			}
+			pos = max(pos, spans[len(spans)-1].end-lineOffset)
+		} else if relTokStart, relTokEnd, isBearer := skipLeadingBearerSchemeForCommaContinuation(line[schemeStart:eol]); isBearer {
+			beforeCount := len(spans)
+			spans = appendExplicitBearerSpanIfValid(spans, line[schemeStart:eol], lineOffset+schemeStart, relTokStart, relTokEnd)
+			extra := collectTrailingCommaHTTPAuthSchemeSpans(line[schemeStart:eol], lineOffset+schemeStart, relTokEnd)
+			if len(extra) > 0 {
+				spans = append(spans, extra...)
+			}
+			if len(spans) > beforeCount {
+				pos = max(pos, spans[len(spans)-1].end-lineOffset)
+			}
 		}
 	}
 	return spans
@@ -21444,7 +21796,7 @@ func isBenignLogfmtProseSchemeOperand(line string, start, end int) bool {
 	}
 	low := strings.ToLower(tok)
 	return isSafeUnknownSchemeStatusOrProseToken(low) || isNonAuthSchemeProseWord(low) ||
-		isVersionedServiceIdentifier(tok) || isBenignSingleHTTPURLToken(tok)
+		isVersionedServiceIdentifier(tok) || isDiagnosticIPOrAddrPort(tok) || isBenignSingleHTTPURLToken(tok)
 }
 
 func scanLogfmtUnquotedFieldEnd(line, key string, valStart int, credContext bool) (vEnd, nextIdx int, commaConsumed bool) {
@@ -22171,9 +22523,13 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 			curCh := line[i]
 			prevLower := prevCh >= 'a' && prevCh <= 'z'
 			prevUpper := prevCh >= 'A' && prevCh <= 'Z'
+			prevDigit := prevCh >= '0' && prevCh <= '9'
 			curUpper := curCh >= 'A' && curCh <= 'Z'
-			// Split on lower->Upper (e.g. Auth|Token|Issued, 2fa|Code).
-			if prevLower && curUpper {
+			// Split on lower->Upper (e.g. Auth|Token|Issued, 2fa|Code) and on
+			// digit->Upper (e.g. v2|Access|Token, oauth2|Refresh, step2|Sign|In,
+			// 1|Access|Token, 0|Sign|In, sha256|Secret) while keeping leading 2FA intact.
+			isLeading2FA := i == start+1 && line[start] == '2' && curCh == 'F'
+			if (prevLower || (prevDigit && !isLeading2FA)) && curUpper {
 				break
 			}
 			// Split on ACRONYM->TitleCase (e.g. OTP|Issued, MFA|Challenge, 2FA|Code).
@@ -22196,13 +22552,20 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 			buf[k] = b
 		}
 		w := string(buf[:wLen])
-		// Sensitive auth/verification/reset/recovery/MFA/secret wording always fails closed.
+		// Sensitive auth/verification/reset/recovery/MFA/credential-lifecycle wording always fails closed.
 		switch w {
 		case "auth", "authn", "authz", "authentication", "authorization",
-			"login", "logout", "signin", "signup", "signout",
+			"authenticate", "authenticated", "unauthenticated",
+			"authorize", "authorized", "unauthorized", "reauth", "unauth",
+			"login", "logout", "logon", "logoff", "signin", "signup", "signout",
 			"session", "sessions",
 			"verify", "verified", "verification",
 			"reset", "issued", "issue", "issuance", "issuing",
+			"access", "refresh", "csrf", "xsrf", "nonce",
+			"created", "creation", "generated", "generate", "generating",
+			"mint", "minted", "minting", "rotate", "rotated", "rotation",
+			"revoke", "revoked", "revocation", "redeem", "redeemed", "redemption",
+			"exchange", "exchanged", "sent", "sms", "emailed",
 			"identity", "password", "passwd", "passphrase",
 			"secret", "secrets", "credential", "credentials",
 			"mfa", "2fa", "totp", "hotp", "otp", "passcode", "passcodes",
@@ -22210,11 +22573,31 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 			"recoverycode", "recoverycodes", "backupcode", "backupcodes",
 			"verificationcode", "verificationcodes", "securitycode", "securitycodes",
 			"onetime", "twofactor", "secondfactor", "mfacode", "mfacodes",
+			"accesstoken", "refreshtoken", "idtoken", "csrftoken", "xsrftoken",
+			"authtoken", "sessiontoken", "resettoken", "verifytoken",
+			"invitetoken", "recoverytoken", "magiclink",
 			"enroll", "enrollment", "challenge", "invite", "invitation",
-			"oauth", "oidc", "saml", "jwt", "bearer", "apikey", "cookie":
+			"oauth", "oauth2", "oidc", "saml", "jwt", "bearer", "apikey", "cookie",
+			"passkey", "passkeys", "webauthn":
 			return bareTokensCtxDisallow
 		}
 		switch prev {
+		case "sign":
+			if w == "in" || w == "up" || w == "out" {
+				return bareTokensCtxDisallow
+			}
+		case "log":
+			if w == "in" || w == "out" || w == "on" || w == "off" {
+				return bareTokensCtxDisallow
+			}
+		case "id":
+			if w == "token" || w == "tokens" {
+				return bareTokensCtxDisallow
+			}
+		case "magic":
+			if w == "link" || w == "code" || w == "token" {
+				return bareTokensCtxDisallow
+			}
 		case "backup":
 			if w == "code" || w == "codes" || w == "token" || w == "tokens" || w == "key" || w == "keys" {
 				return bareTokensCtxDisallow
@@ -22236,13 +22619,14 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 				return bareTokensCtxDisallow
 			}
 		}
-		// Positive telemetry / counter / usage / budget / rate-limit context.
+		// Positive usage / budget / rate-limit / LLM-token-accounting context only
+		// (never bare logger/component names like "telemetry" or generic "remaining").
 		if !hasPositive {
 			switch w {
 			case "usage", "budget", "ratelimit", "limiter", "bucket", "quota",
-				"prompt", "completion", "remaining", "consumed", "counted",
+				"prompt", "completion",
 				"throughput", "tps", "tpm", "rpm", "llm", "genai", "billing",
-				"cost", "metering", "telemetry", "metrics", "metric",
+				"cost", "metering",
 				"capacity", "refill", "burst", "tokencount":
 				hasPositive = true
 			}
@@ -22252,8 +22636,12 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 					if w == "limit" || w == "limiter" || w == "limited" {
 						hasPositive = true
 					}
-				case "token":
-					if w == "bucket" || w == "count" || w == "budget" || w == "usage" {
+				case "token", "tokens":
+					if w == "bucket" || w == "count" || w == "budget" || w == "usage" || w == "remaining" {
+						hasPositive = true
+					}
+				case "quota", "budget":
+					if w == "remaining" {
 						hasPositive = true
 					}
 				case "gen":
