@@ -5876,6 +5876,7 @@ const (
 	pendingAuthHeaderPlainQuotedOnly
 	pendingAuthHeaderDirectToken
 	pendingAuthHeaderAfterBlank
+	pendingAuthHeaderDirectTokenArray
 )
 
 type pendingAuthArrayState struct {
@@ -7622,7 +7623,7 @@ func (b *boundedDiagBuffer) Write(p []byte) (int, error) {
 					switch {
 					case b.pendingExplicitAuthArray.active:
 						b.pendingExplicitAuthArray.distToEOL = uint16(min(int(b.pendingExplicitAuthArray.distToEOL)+len(rawPending)+1, maxJSONAuthArrayLookbackBytes))
-					case isEmptyBlankLine && b.pendingExplicitAuthArray.headerMode == pendingAuthHeaderDirectToken:
+					case isEmptyBlankLine && (b.pendingExplicitAuthArray.headerMode == pendingAuthHeaderDirectToken || b.pendingExplicitAuthArray.headerMode == pendingAuthHeaderDirectTokenArray):
 						b.pendingExplicitAuthArray = pendingAuthArrayState{}
 					case isEmptyBlankLine && b.pendingExplicitAuthHeaderOnly:
 						b.pendingExplicitAuthHeaderOnly = false
@@ -7649,6 +7650,12 @@ func (b *boundedDiagBuffer) Write(p []byte) (int, error) {
 					headerOnly, nextArr := detectPendingExplicitAuthHeaderAndArrayState(rawTail, clean, eolBytes)
 					if !headerOnly && !nextArr.active && nextArr.headerMode == pendingAuthHeaderNone {
 						switch {
+						case entryExplicitAuthArray.headerMode == pendingAuthHeaderDirectToken && isStandaloneOpenBracketLine(line):
+							nextArr = pendingAuthArrayState{headerMode: pendingAuthHeaderDirectTokenArray}
+						case entryExplicitAuthArray.headerMode == pendingAuthHeaderDirectTokenArray:
+							if _, stayActive := collectDirectTokenJSONArrayElemSpans(line, 0); stayActive {
+								nextArr = pendingAuthArrayState{headerMode: pendingAuthHeaderDirectTokenArray}
+							}
 						case entryExplicitAuthHeaderOnly || entryExplicitAuthArray.headerMode != pendingAuthHeaderNone:
 							contTail := rawTail
 							if rawTail != line {
@@ -14447,7 +14454,7 @@ func detectPendingExplicitAuthHeaderAndArrayState(tail, clean string, eolBytes i
 }
 
 func findLeadingAuthArrayBracketFromPendingHeader(line string, leadWS int, allowPlainHeaderOnly bool, headerMode uint8) (bracketPos, openQuoteBS int, ok bool) {
-	if headerMode == pendingAuthHeaderDirectToken || (!allowPlainHeaderOnly && headerMode == pendingAuthHeaderNone) {
+	if headerMode == pendingAuthHeaderDirectToken || headerMode == pendingAuthHeaderDirectTokenArray || (!allowPlainHeaderOnly && headerMode == pendingAuthHeaderNone) {
 		return -1, -1, false
 	}
 	if leadWS >= len(line) {
@@ -14678,7 +14685,7 @@ func matchPendingExplicitAuthArrayElementLine(tail, clean string, expectedQuoteB
 }
 
 func hasFoldedAuthHeaderBearerIntroAt(s string, bStart int, allowPlainHeaderOnly bool, authArray pendingAuthArrayState) bool {
-	hasPendingHeader := allowPlainHeaderOnly || (authArray.headerMode != pendingAuthHeaderNone && authArray.headerMode != pendingAuthHeaderDirectToken)
+	hasPendingHeader := allowPlainHeaderOnly || (authArray.headerMode != pendingAuthHeaderNone && authArray.headerMode != pendingAuthHeaderDirectToken && authArray.headerMode != pendingAuthHeaderDirectTokenArray)
 	if !hasPendingHeader && !authArray.active {
 		return false
 	}
@@ -14712,7 +14719,7 @@ func hasFoldedAuthHeaderBearerIntroAt(s string, bStart int, allowPlainHeaderOnly
 }
 
 func isFoldedBearerContinuationIntroLine(line, tail, clean string, allowPlainHeaderOnly bool, authArray pendingAuthArrayState) bool {
-	if !allowPlainHeaderOnly && !authArray.active && (authArray.headerMode == pendingAuthHeaderNone || authArray.headerMode == pendingAuthHeaderDirectToken) {
+	if !allowPlainHeaderOnly && !authArray.active && (authArray.headerMode == pendingAuthHeaderNone || authArray.headerMode == pendingAuthHeaderDirectToken || authArray.headerMode == pendingAuthHeaderDirectTokenArray) {
 		return false
 	}
 	cand := tail
@@ -15331,7 +15338,7 @@ func collectDirectFoldedAuthHeaderNonBearerSpans(raw string) []diagSpan {
 		if pendingHeaderOnly || pendingHeaderMode != pendingAuthHeaderNone {
 			if trimRightJSONWhitespaceEndFrom(line, len(line), 0, false) == 0 {
 				if stripSingleTrailingCR(line, len(line)) == 0 {
-					if pendingHeaderMode == pendingAuthHeaderDirectToken {
+					if pendingHeaderMode == pendingAuthHeaderDirectToken || pendingHeaderMode == pendingAuthHeaderDirectTokenArray {
 						pendingHeaderMode = pendingAuthHeaderNone
 					} else if pendingHeaderOnly {
 						pendingHeaderOnly = false
@@ -15346,6 +15353,7 @@ func collectDirectFoldedAuthHeaderNonBearerSpans(raw string) []diagSpan {
 				out = append(out, folded...)
 			}
 		}
+		prevMode := pendingHeaderMode
 		isHdr, hMode, _, _, _, _ := classifyExplicitAuthHeaderOrArrayOpener(line)
 		switch {
 		case isHdr:
@@ -15354,6 +15362,16 @@ func collectDirectFoldedAuthHeaderNonBearerSpans(raw string) []diagSpan {
 		case hMode == pendingAuthHeaderDirectToken:
 			pendingHeaderOnly = false
 			pendingHeaderMode = pendingAuthHeaderDirectToken
+		case prevMode == pendingAuthHeaderDirectToken && isStandaloneOpenBracketLine(line):
+			pendingHeaderOnly = false
+			pendingHeaderMode = pendingAuthHeaderDirectTokenArray
+		case prevMode == pendingAuthHeaderDirectTokenArray:
+			pendingHeaderOnly = false
+			if _, stayActive := collectDirectTokenJSONArrayElemSpans(line, 0); stayActive {
+				pendingHeaderMode = pendingAuthHeaderDirectTokenArray
+			} else {
+				pendingHeaderMode = pendingAuthHeaderNone
+			}
 		default:
 			pendingHeaderOnly = false
 			pendingHeaderMode = pendingAuthHeaderNone
@@ -15391,31 +15409,191 @@ func looksLikeHTTPRequestOrStatusLine(s string) bool {
 	return strings.HasPrefix(ver, "HTTP/")
 }
 
-func looksLikeJSONObjectStart(s string) bool {
-	if len(s) == 0 || s[0] != '{' {
-		return false
-	}
-	p := 1
-	for p < len(s) && (s[p] == ' ' || s[p] == '\t') {
+func isStandaloneOpenBracketLine(line string) bool {
+	eol := stripSingleTrailingCR(line, len(line))
+	p := 0
+	for p < eol && (line[p] == ' ' || line[p] == '\t') {
 		p++
 	}
-	if p >= len(s) {
+	if p >= eol || line[p] != '[' {
+		return false
+	}
+	p++
+	for p < eol && (line[p] == ' ' || line[p] == '\t') {
+		p++
+	}
+	return p == eol
+}
+
+// collectDirectTokenJSONArrayElemSpans scans quoted string elements on a line
+// inside a multi-line JSON array following a direct-token header (e.g.
+// `X-Api-Key:\n[\n  "my-custom-api-key-1234"\n]`), redacting each string
+// element while leaving JSON objects (`{...}`) untouched and exiting cleanly
+// on `]`, blank lines, or non-string-array lines.
+func collectDirectTokenJSONArrayElemSpans(line string, baseOff int) ([]diagSpan, bool) {
+	eol := stripSingleTrailingCR(line, len(line))
+	p := 0
+	for p < eol && (line[p] == ' ' || line[p] == '\t') {
+		p++
+	}
+	if p >= eol || line[p] == ']' || line[p] == '{' || line[p] != '"' {
+		return nil, false
+	}
+	var out []diagSpan
+	for p < eol {
+		for p < eol && (line[p] == ' ' || line[p] == '\t' || line[p] == ',') {
+			p++
+		}
+		if p >= eol {
+			return out, true
+		}
+		if line[p] == ']' {
+			return out, false
+		}
+		if line[p] != '"' || looksLikeJSONObjectKeyAt(line[:eol], p) {
+			return out, false
+		}
+		valStart := p + 1
+		rel := findClosingDoubleQuoteOnLine(line[valStart:eol])
+		if rel < 0 {
+			if valStart < eol {
+				inner := line[valStart:eol]
+				if inner != "[REDACTED]" && inner != "[REDACTED_PRIVATE_KEY]" {
+					out = append(out, diagSpan{
+						start: baseOff + valStart,
+						end:   baseOff + eol,
+						kind:  diagSpanCred,
+						repl:  "[REDACTED]",
+					})
+				}
+			}
+			return out, false
+		}
+		valEnd := valStart + rel
+		if valEnd > valStart {
+			inner := line[valStart:valEnd]
+			if inner != "[REDACTED]" && inner != "[REDACTED_PRIVATE_KEY]" {
+				out = append(out, diagSpan{
+					start: baseOff + valStart,
+					end:   baseOff + valEnd,
+					kind:  diagSpanCred,
+					repl:  "[REDACTED]",
+				})
+			}
+		}
+		p = valEnd + 1
+	}
+	return out, true
+}
+
+func isJSONNumberToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	i := 0
+	if s[0] == '-' {
+		i++
+		if i >= len(s) {
+			return false
+		}
+	}
+	hasIntDigit := false
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		hasIntDigit = true
+		i++
+	}
+	if !hasIntDigit {
+		return false
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		hasFracDigit := false
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			hasFracDigit = true
+			i++
+		}
+		if !hasFracDigit {
+			return false
+		}
+	}
+	return i == len(s)
+}
+
+func isCompactJSONPrimitiveArray(s string) bool {
+	trimmed := strings.TrimRight(s, " \t")
+	if len(trimmed) < 3 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' {
+		return false
+	}
+	inner := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+	if inner == "" {
 		return true
 	}
-	if s[p] == '"' || s[p] == '}' {
-		return true
+	count := 0
+	allNums := true
+	for elem := range strings.SplitSeq(inner, ",") {
+		e := strings.TrimSpace(elem)
+		if e == "" {
+			return false
+		}
+		count++
+		switch e {
+		case "true", "false", "null":
+			allNums = false
+		default:
+			if !isJSONNumberToken(e) {
+				return false
+			}
+		}
 	}
-	return s[p] == '\\' && p+1 < len(s) && s[p+1] == '"'
+	// Preserve multi-element primitive arrays (`[1,2,3]`, `[true,false]`) and
+	// boolean/null arrays (`[null]`), while keeping single bracketed numeric
+	// tokens (`[624831]`) redacted.
+	return count > 0 && (count != 1 || !allNums)
+}
+
+func looksLikeJSONContainerStart(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	switch s[0] {
+	case '{':
+		p := 1
+		for p < len(s) && (s[p] == ' ' || s[p] == '\t') {
+			p++
+		}
+		if p >= len(s) || s[p] == '"' || s[p] == '}' {
+			return true
+		}
+		return s[p] == '\\' && p+1 < len(s) && s[p+1] == '"'
+	case '[':
+		p := 1
+		for p < len(s) && (s[p] == ' ' || s[p] == '\t') {
+			p++
+		}
+		if p >= len(s) || s[p] == ']' {
+			return true
+		}
+		if s[p] == '{' {
+			return looksLikeJSONContainerStart(s[p:])
+		}
+		return isCompactJSONPrimitiveArray(s)
+	default:
+		return false
+	}
 }
 
 func collectFoldedAuthHeaderBearerSpansWithMode(line string, baseOff int, allowPlainHeaderOnly bool, authArray pendingAuthArrayState) []diagSpan {
+	if authArray.headerMode == pendingAuthHeaderDirectTokenArray {
+		spans, _ := collectDirectTokenJSONArrayElemSpans(line, baseOff)
+		return spans
+	}
 	if authArray.headerMode == pendingAuthHeaderDirectToken {
 		if line == "" {
 			return nil
 		}
 		eol := stripSingleTrailingCR(line, len(line))
 		leadWS := skipJSONArrayWhitespaceForward(line, 0, false)
-		if leadWS >= eol || looksLikeJSONObjectStart(line[leadWS:eol]) || isFreshDiagStructuredRecordLine(line) ||
+		if leadWS >= eol || looksLikeJSONContainerStart(line[leadWS:eol]) || isFreshDiagStructuredRecordLine(line) ||
 			looksLikeHTTPHeaderPrefixAfterNewline(line[leadWS:eol]) ||
 			looksLikeHTTPRequestOrStatusLine(line[leadWS:eol]) {
 			return nil
@@ -15460,7 +15638,7 @@ func collectFoldedAuthHeaderBearerSpansWithMode(line string, baseOff int, allowP
 						repl:  "[REDACTED]",
 					})
 					if !authArray.active {
-						if allowPlainHeaderOnly {
+						if allowPlainHeaderOnly || authArray.headerMode == pendingAuthHeaderAfterBlank {
 							eol := stripSingleTrailingCR(line, len(line))
 							out = append(out, collectTrailingCommaHTTPAuthSchemeSpans(line[:eol], baseOff, tokEnd)...)
 						}
@@ -15498,8 +15676,10 @@ func collectFoldedAuthHeaderBearerSpansWithMode(line string, baseOff int, allowP
 			}
 			elemSpans, _ := scanAuthArrayNonBearerSpansInSlice(sub, subBase, 0, openQuoteBS, true)
 			out = append(out, elemSpans...)
-		} else if allowPlainHeaderOnly {
-			// Single-line folded or unindented value after `Authorization:\n  Basic dTpwdw==` or `Authorization:\nBasic dTpwdw==`.
+		} else if allowPlainHeaderOnly || authArray.headerMode == pendingAuthHeaderAfterBlank {
+			// Single-line folded or unindented value after `Authorization:\n  Basic dTpwdw==`,
+			// `Authorization:\nBasic dTpwdw==`, or (for known auth schemes) after an empty line
+			// `Authorization:\n\nBasic dTpwdw==` while still preserving HTTP request lines.
 			eol := stripSingleTrailingCR(line, len(line))
 			if eol > leadWS && !isFreshDiagStructuredRecordLine(line) &&
 				!looksLikeHTTPHeaderPrefixAfterNewline(line[leadWS:eol]) &&
@@ -15515,7 +15695,7 @@ func collectFoldedAuthHeaderBearerSpansWithMode(line string, baseOff int, allowP
 				if schemeEnd-leadWS <= 32 {
 					scheme := line[leadWS:schemeEnd]
 					isKnown := isHTTPAuthSchemeToken(scheme)
-					if isKnown || looksLikeHTTPAuthSchemeWord(scheme) {
+					if isKnown || (allowPlainHeaderOnly && looksLikeHTTPAuthSchemeWord(scheme)) {
 						afterScheme := strings.TrimSpace(line[schemeEnd:eol])
 						hasUnclosedQuote := strings.HasPrefix(afterScheme, `"`) && findClosingDoubleQuoteOnLine(afterScheme[1:]) < 0
 						if isKnown || !hasUnclosedQuote {
@@ -20618,7 +20798,8 @@ func isWellKnownDiagnosticServiceHost(host string) bool {
 
 func isStandardDiagnosticServicePort(port int) bool {
 	switch port {
-	case 80, 443, 3000, 4317, 4318, 8080, 8443, 9090:
+	case 80, 443, 2379, 3000, 3306, 4317, 4318, 5432, 5672, 6379, 6443,
+		8080, 8443, 9090, 9092, 9200, 11211, 27017:
 		return true
 	default:
 		return false
@@ -22971,6 +23152,13 @@ func isSensitiveURLQueryParamKey(k string) bool {
 		"invite_code", "invite-code", "device_code", "device-code",
 		"user_code", "user-code", "otp_code", "otp-code", "mfa_code", "mfa-code",
 		"passcode", "pin_code", "pin-code", "otp", "totp", "hotp", "pin",
+		"ticket", "sso_ticket", "sso-ticket", "service_ticket", "service-ticket",
+		"auth_ticket", "auth-ticket", "grant_ticket", "grant-ticket",
+		"session_ticket", "session-ticket",
+		"jsessionid", "jsession_id", "jsession-id",
+		"phpsessid", "phpsess_id", "phpsess-id",
+		"aspsessionid", "aspsession_id", "aspsession-id",
+		"sessionid", "connect.sid",
 		"token", "key", "sig", "signature", "auth",
 		"access_token", "refresh_token", "id_token",
 		"api_key", "apikey", "api-key",
@@ -22986,37 +23174,250 @@ func isSensitiveURLQueryParamKey(k string) bool {
 			strings.HasSuffix(low, "_sig") || strings.HasSuffix(low, "-sig") ||
 			strings.HasSuffix(low, "_signature") || strings.HasSuffix(low, "-signature") ||
 			strings.HasSuffix(low, "_passcode") || strings.HasSuffix(low, "-passcode") ||
-			strings.HasSuffix(low, "_otp") || strings.HasSuffix(low, "-otp")
+			strings.HasSuffix(low, "_otp") || strings.HasSuffix(low, "-otp") ||
+			strings.HasSuffix(low, "_ticket") || strings.HasSuffix(low, "-ticket") ||
+			strings.HasSuffix(low, "sessionid") ||
+			strings.HasSuffix(low, "_session_id") || strings.HasSuffix(low, "-session-id") ||
+			strings.HasSuffix(low, "_sid") || strings.HasSuffix(low, "-sid") ||
+			strings.HasSuffix(low, ".sid")
 	}
+}
+
+func decodeJSONUnicodeURLDelimAt(s string, uPos int) (byte, bool) {
+	if uPos+5 > len(s) || (s[uPos] != 'u' && s[uPos] != 'U') || s[uPos+1] != '0' || s[uPos+2] != '0' {
+		return 0, false
+	}
+	hi := hexNibble(s[uPos+3])
+	lo := hexNibble(s[uPos+4])
+	if hi < 0 || lo < 0 {
+		return 0, false
+	}
+	d := byte(hi<<4 | lo)
+	switch d {
+	case '&', '?', '#', ';', '=':
+		return d, true
+	default:
+		return 0, false
+	}
+}
+
+// matchJSONUnicodeURLSepWithBS evaluates a contiguous run of bs backslashes
+// immediately preceding uPos for an active JSON unicode URL separator
+// (\u0026 '&', \u003f '?', \u0023 '#', \u003b ';', or \u003d '=').
+// For 1-level strings (!allowDoubleEscaped), an escape is active iff bs%2 == 1
+// (consuming only the final 1 backslash + u00XX; preceding bs-1 even
+// backslashes remain part of the preceding value). Inside JSON-embedded strings
+// (allowDoubleEscaped), bs%2 == 1 consumes 1 backslash and bs%4 == 2 consumes
+// the final 2 backslashes (\\u00XX), while bs%4 == 0 is literal text.
+func matchJSONUnicodeURLSepWithBS(s string, uPos, bs int, allowDoubleEscaped bool) (delim byte, bsUsed int, ok bool) {
+	if bs <= 0 {
+		return 0, 0, false
+	}
+	switch {
+	case bs%2 == 1:
+		bsUsed = 1
+	case allowDoubleEscaped && bs%4 == 2:
+		bsUsed = 2
+	default:
+		return 0, 0, false
+	}
+	d, matched := decodeJSONUnicodeURLDelimAt(s, uPos)
+	if !matched {
+		return 0, 0, false
+	}
+	return d, bsUsed, true
+}
+
+// matchJSONUnicodeURLSepAt counts the full contiguous backslash run starting at
+// pos and checks whether it introduces an active JSON unicode URL separator.
+// prefixKeep is the number of leading literal backslashes before the separator.
+func matchJSONUnicodeURLSepAt(s string, pos int, allowDoubleEscaped bool) (delim byte, prefixKeep, totalLen int, ok bool) {
+	if pos >= len(s) || s[pos] != '\\' {
+		return 0, 0, 0, false
+	}
+	k := pos
+	for k < len(s) && s[k] == '\\' {
+		k++
+	}
+	bs := k - pos
+	d, bsUsed, matched := matchJSONUnicodeURLSepWithBS(s, k, bs, allowDoubleEscaped)
+	if !matched {
+		return 0, 0, 0, false
+	}
+	return d, bs - bsUsed, bs + 5, true
+}
+
+func hasSuffixJSONUnicodeURLSep(s string, end int, allowDoubleEscaped bool) (delim byte, ok bool) {
+	if end < 6 {
+		return 0, false
+	}
+	uPos := end - 5
+	d, matched := decodeJSONUnicodeURLDelimAt(s, uPos)
+	if !matched || d == '=' {
+		return 0, false
+	}
+	p := uPos
+	for p > 0 && s[p-1] == '\\' {
+		p--
+	}
+	bs := uPos - p
+	_, _, active := matchJSONUnicodeURLSepWithBS(s, uPos, bs, allowDoubleEscaped)
+	if !active {
+		return 0, false
+	}
+	return d, true
+}
+
+func findQueryParamEqInSeg(seg string, allowDoubleEscaped bool) (eqStart, eqEnd int, ok bool) {
+	if eq := strings.IndexByte(seg, '='); eq > 0 && eq+1 < len(seg) {
+		return eq, eq + 1, true
+	}
+	for i := 1; i+5 < len(seg); {
+		if seg[i] != '\\' {
+			i++
+			continue
+		}
+		k := i
+		for k < len(seg) && seg[k] == '\\' {
+			k++
+		}
+		if d, bsUsed, matched := matchJSONUnicodeURLSepWithBS(seg, k, k-i, allowDoubleEscaped); matched && d == '=' && k+5 < len(seg) {
+			eqStart := k - bsUsed
+			if eqStart > 0 {
+				return eqStart, k + 5, true
+			}
+		}
+		i = k
+	}
+	return 0, 0, false
 }
 
 // testURLQueryParamScanBytesHook is an optional test-only hook invoked with the
 // number of bytes inspected by appendSensitiveURLQueryParamSpans. Nil in production.
 var testURLQueryParamScanBytesHook func(int)
 
-// appendSensitiveURLQueryParamSpans scans URL query and fragment parameters
-// inside a retained field value (e.g. uri="/v1/traces?access_token=secret") and
-// emits redaction spans for credential-bearing parameter values only.
+const (
+	urlParamModeNone uint8 = iota
+	urlParamModeMatrix
+	urlParamModeQuery
+)
+
+// appendSensitiveURLQueryParamSpans scans URL query, fragment, and RFC 3986
+// path/matrix parameters (e.g. uri="/v1/traces?access_token=secret",
+// uri="/orders;jsessionid=ReviewSession42/items", or JSON-escaped "\u0026"
+// separators) inside a retained field value and emits redaction spans for
+// credential-bearing parameter values only. Whitespace terminates URL parameter
+// context so prose like `msg="Retry? code=503"` does not misclassify `code=503`
+// as a query param.
 func appendSensitiveURLQueryParamSpans(val string, baseOff int, appendSpan func(start, end int)) {
-	if strings.IndexByte(val, '=') < 0 {
+	if strings.IndexByte(val, '=') < 0 && !strings.Contains(val, "u003d") && !strings.Contains(val, "u003D") {
 		return
 	}
-	qStart := strings.IndexAny(val, "?#")
-	if qStart < 0 {
+	if !strings.ContainsAny(val, "?#;") && !strings.Contains(val, "u003") && !strings.Contains(val, "U003") &&
+		!strings.Contains(val, "u002") && !strings.Contains(val, "U002") {
 		return
 	}
 	scannedBytes := 0
-	for pos := qStart + 1; pos < len(val); {
-		for pos < len(val) && (val[pos] == '&' || val[pos] == ';' || val[pos] == '?' || val[pos] == '#') {
+	paramMode := urlParamModeNone
+	sawSlashInToken := false
+	outsideBS := 0
+	for pos := 0; pos < len(val); {
+		if paramMode == urlParamModeNone {
 			scannedBytes++
+			c := val[pos]
+			if c == '\\' {
+				outsideBS++
+				pos++
+				continue
+			}
+			if outsideBS > 0 {
+				bs := outsideBS
+				outsideBS = 0
+				if c == '"' || (bs%2 == 1 && (c == 'n' || c == 'r' || c == 't')) {
+					sawSlashInToken = false
+					pos++
+					continue
+				}
+				if c == 'u' || c == 'U' {
+					if d, _, ok := matchJSONUnicodeURLSepWithBS(val, pos, bs, false); ok && d != '=' {
+						switch d {
+						case '?', '#':
+							paramMode = urlParamModeQuery
+						case ';':
+							if sawSlashInToken {
+								paramMode = urlParamModeMatrix
+							}
+						}
+						scannedBytes += 4
+						pos += 5
+						continue
+					}
+				}
+			}
+			switch c {
+			case ' ', '\t', '"', '\'':
+				sawSlashInToken = false
+			case '/':
+				sawSlashInToken = true
+			case '?', '#':
+				paramMode = urlParamModeQuery
+			case ';':
+				if sawSlashInToken {
+					paramMode = urlParamModeMatrix
+				}
+			}
 			pos++
+			continue
+		}
+		for pos < len(val) {
+			c := val[pos]
+			switch c {
+			case '?', '#':
+				paramMode = urlParamModeQuery
+				scannedBytes++
+				pos++
+				continue
+			case '&', ';':
+				scannedBytes++
+				pos++
+				continue
+			case '\\':
+				if d, prefixKeep, n, ok := matchJSONUnicodeURLSepAt(val, pos, false); ok && d != '=' && prefixKeep == 0 {
+					if d == '?' || d == '#' {
+						paramMode = urlParamModeQuery
+					}
+					scannedBytes += n
+					pos += n
+					continue
+				}
+			}
+			break
 		}
 		if pos >= len(val) {
 			break
 		}
+		if val[pos] == ' ' || val[pos] == '\t' || val[pos] == '"' || val[pos] == '\'' {
+			scannedBytes++
+			paramMode = urlParamModeNone
+			sawSlashInToken = false
+			outsideBS = 0
+			pos++
+			continue
+		}
+		if paramMode == urlParamModeMatrix && val[pos] == '/' {
+			scannedBytes++
+			paramMode = urlParamModeNone
+			sawSlashInToken = true
+			outsideBS = 0
+			pos++
+			continue
+		}
 		segEnd := pos
 		bsRun := 0
 		nextPos := -1
+		exitQuery := false
+		resumePath := false
+		upgradeToQuery := false
 		for segEnd < len(val) {
 			scannedBytes++
 			c := val[segEnd]
@@ -23025,24 +23426,63 @@ func appendSensitiveURLQueryParamSpans(val string, baseOff int, appendSpan func(
 				segEnd++
 				continue
 			}
-			if bsRun > 0 && (c == '"' || (bsRun%2 == 1 && (c == 'n' || c == 'r' || c == 't'))) {
+			if bsRun > 0 {
+				if c == '"' || (bsRun%2 == 1 && (c == 'n' || c == 'r' || c == 't')) {
+					nextPos = segEnd + 1
+					segEnd -= bsRun
+					exitQuery = true
+					break
+				}
+				if c == 'u' || c == 'U' {
+					if d, bsUsed, ok := matchJSONUnicodeURLSepWithBS(val, segEnd, bsRun, false); ok && d != '=' {
+						if d == '?' || d == '#' {
+							upgradeToQuery = true
+						}
+						nextPos = segEnd + 5
+						segEnd -= bsUsed
+						scannedBytes += 4
+						break
+					}
+				}
+				bsRun = 0
+			}
+			if paramMode == urlParamModeMatrix && c == '/' {
+				resumePath = true
 				nextPos = segEnd + 1
-				segEnd -= bsRun
 				break
 			}
-			bsRun = 0
-			if c == '&' || c == ';' || c == '?' || c == '#' || c == ' ' || c == '\t' || c == '"' || c == '\'' {
+			if c == '?' || c == '#' {
+				upgradeToQuery = true
+				break
+			}
+			if c == '&' || c == ';' {
+				break
+			}
+			if c == ' ' || c == '\t' || c == '"' || c == '\'' {
+				exitQuery = true
 				break
 			}
 			segEnd++
 		}
 		seg := val[pos:segEnd]
-		if eq := strings.IndexByte(seg, '='); eq > 0 && eq+1 < len(seg) {
-			k := seg[:eq]
-			v := seg[eq+1:]
+		if eqStart, eqEnd, ok := findQueryParamEqInSeg(seg, false); ok {
+			k := seg[:eqStart]
+			v := seg[eqEnd:]
 			if isSensitiveURLQueryParamKey(k) && v != "[REDACTED]" && v != "[REDACTED_PRIVATE_KEY]" {
-				appendSpan(baseOff+pos+eq+1, baseOff+segEnd)
+				appendSpan(baseOff+pos+eqEnd, baseOff+segEnd)
 			}
+		}
+		switch {
+		case exitQuery:
+			paramMode = urlParamModeNone
+			sawSlashInToken = false
+			outsideBS = 0
+		case resumePath:
+			paramMode = urlParamModeNone
+			sawSlashInToken = true
+			outsideBS = 0
+		case upgradeToQuery:
+			paramMode = urlParamModeQuery
 		}
 		if nextPos > pos {
 			pos = nextPos
@@ -23279,6 +23719,10 @@ func isSensitiveBareTokensWord(w string) bool {
 		"checkpin", "enterpin", "resetpin", "rotatepin", "sendpin",
 		"issuepin", "generatepin", "createpin", "changepin", "updatepin",
 		"confirmpin", "unlockpin", "setpin",
+		"pinprompt", "pinaccepted", "pinrejected", "pindenied", "pinfailed",
+		"pinexpired", "pinlocked", "pinmismatch", "pinattempt", "pinentry",
+		"pinchallenge", "acceptpin", "rejectpin", "denypin", "promptpin",
+		"tokenvalidation", "validatetoken", "validatingtoken", "checktoken", "tokencheck",
 		"multifactor", "authenticator", "recovery",
 		"recoverycode", "recoverycodes", "backupcode", "backupcodes",
 		"verificationcode", "verificationcodes", "securitycode", "securitycodes",
@@ -23381,6 +23825,23 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 		if isSensitiveBareTokensWord(w) {
 			return bareTokensCtxDisallow
 		}
+		if w == "token" || w == "tokens" {
+			switch prev {
+			case "validate", "validated", "validating", "validation",
+				"verify", "verified", "verifying", "verification",
+				"exchange", "exchanged", "exchanging",
+				"issue", "issued", "issuing", "issuance",
+				"revoke", "revoked", "revoking", "revocation",
+				"rotate", "rotated", "rotating", "rotation",
+				"mint", "minted", "minting", "redeem", "redeemed", "redemption",
+				"invalid", "expired", "rejected", "denied", "failed":
+				return bareTokensCtxDisallow
+			case "check", "checked", "checking":
+				if w == "token" {
+					return bareTokensCtxDisallow
+				}
+			}
+		}
 		if w == "pin" || w == "pins" {
 			switch prev {
 			case "validate", "validated", "validating", "validation",
@@ -23394,6 +23855,8 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 				"generate", "generated", "generating", "create", "created", "creating",
 				"change", "changed", "changing", "update", "updated", "updating",
 				"set", "unlock", "unlocked", "unlocking", "lock", "locked",
+				"prompt", "prompted", "prompting", "accept", "accepted",
+				"reject", "rejected", "deny", "denied", "challenge", "challenged",
 				"invalid", "wrong", "incorrect", "bad", "failed", "expired",
 				"method", "amr", "factor", "factors", "type", "grant",
 				"kind", "mode", "mechanism", "scheme", "strategy", "flow",
@@ -23422,6 +23885,20 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 			if w == "code" || w == "codes" || w == "token" || w == "tokens" || w == "key" || w == "keys" {
 				return bareTokensCtxDisallow
 			}
+		case "token", "tokens":
+			switch w {
+			case "validate", "validated", "validating", "validation",
+				"verify", "verified", "verifying", "verification",
+				"check", "checked", "checking",
+				"exchange", "exchanged", "exchanging",
+				"issue", "issued", "issuing", "issuance",
+				"revoke", "revoked", "revoking", "revocation",
+				"rotate", "rotated", "rotating", "rotation",
+				"mint", "minted", "minting", "redeem", "redeemed", "redemption",
+				"invalid", "expired", "rejected", "denied", "failed",
+				"accepted", "granted", "mismatch", "challenge":
+				return bareTokensCtxDisallow
+			}
 		case "pin", "pins":
 			switch w {
 			case "code", "codes", "token", "tokens",
@@ -23433,7 +23910,9 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 				"send", "sent", "issue", "issued", "issuing",
 				"generate", "generated", "create", "created",
 				"change", "changed", "update", "updated", "unlock", "unlocked",
-				"lockout", "locked", "mismatch",
+				"prompt", "prompted", "prompting", "accept", "accepted",
+				"reject", "rejected", "deny", "denied", "granted", "challenge", "challenged",
+				"required", "missing", "lockout", "locked", "mismatch",
 				"failed", "failure", "invalid", "expired":
 				return bareTokensCtxDisallow
 			}
@@ -26759,28 +27238,52 @@ func scanURLQueryParamKeyEnd(s string, start int) int {
 }
 
 func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escapedJSON bool, enclosingMasks []diagSpan, bareTokensCtx *bareTokensLineContext) []diagSpan {
-	if strings.IndexByte(inner, '=') < 0 {
+	if strings.IndexByte(inner, '=') < 0 && !strings.Contains(inner, "u003d") && !strings.Contains(inner, "u003D") {
 		return nil
 	}
 	containerFailBudget := 4096
 	var spans []diagSpan
 	urlQueryPos := 0
-	inURLQuery := false
+	paramMode := urlParamModeNone
+	sawURLPathSlash := false
 	advanceURLQueryState := func(target int) {
 		for urlQueryPos < target && urlQueryPos < len(inner) {
 			c := inner[urlQueryPos]
 			switch c {
+			case '/':
+				if paramMode == urlParamModeMatrix {
+					paramMode = urlParamModeNone
+				}
+				sawURLPathSlash = true
 			case '?', '#':
-				inURLQuery = true
+				paramMode = urlParamModeQuery
+			case ';':
+				if paramMode == urlParamModeNone && sawURLPathSlash {
+					paramMode = urlParamModeMatrix
+				}
 			case ' ', '\t', '"', '\'', ')', ']', '}':
-				inURLQuery = false
+				paramMode = urlParamModeNone
+				sawURLPathSlash = false
 			case '\\':
+				if d, _, n, ok := matchJSONUnicodeURLSepAt(inner, urlQueryPos, true); ok && d != '=' {
+					switch d {
+					case '?', '#':
+						paramMode = urlParamModeQuery
+					case ';':
+						if paramMode == urlParamModeNone && sawURLPathSlash {
+							paramMode = urlParamModeMatrix
+						}
+					}
+					urlQueryPos += n
+					continue
+				}
 				k := urlQueryPos
 				for k < len(inner) && inner[k] == '\\' {
 					k++
 				}
 				if k < len(inner) && (inner[k] == '"' || ((k-urlQueryPos)%2 == 1 && (inner[k] == 'n' || inner[k] == 'r' || inner[k] == 't'))) {
-					inURLQuery = false
+					paramMode = urlParamModeNone
+					sawURLPathSlash = false
 					urlQueryPos = k + 1
 					continue
 				}
@@ -26793,12 +27296,20 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 	for i := 0; i < len(inner); {
 		advanceURLQueryState(i)
 		b := inner[i]
-		afterQueryDelim := i > 0 && (inner[i-1] == '?' || inner[i-1] == '&' || inner[i-1] == '#' || (inner[i-1] == ';' && inURLQuery))
+		inURLParam := paramMode != urlParamModeNone
+		afterQueryDelim := i > 0 && (inner[i-1] == '?' || inner[i-1] == '&' || inner[i-1] == '#' || (inner[i-1] == ';' && inURLParam))
+		if !afterQueryDelim {
+			if d, ok := hasSuffixJSONUnicodeURLSep(inner, i, true); ok {
+				if d == '?' || d == '#' || (d == '&' && inURLParam) || (d == ';' && inURLParam) {
+					afterQueryDelim = true
+				}
+			}
+		}
 		if !isASCIIAlnum(b) && b != '_' && (!afterQueryDelim || b != '%') {
 			i++
 			continue
 		}
-		if i > 0 {
+		if i > 0 && !afterQueryDelim {
 			prev := inner[i-1]
 			if prev != ' ' && prev != '\t' && prev != ',' && prev != ';' && prev != '&' &&
 				prev != '?' && prev != '#' && prev != '(' && prev != '[' && prev != '{' && prev != ':' &&
@@ -26814,13 +27325,24 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 		} else {
 			kEnd, incomplete = scanLogfmtKeyEnd(inner, i, len(inner))
 		}
-		if incomplete || kEnd <= i || kEnd >= len(inner) || inner[kEnd] != '=' {
+		eqLen := 0
+		if !incomplete && kEnd > i && kEnd < len(inner) {
+			if inner[kEnd] == '=' {
+				eqLen = 1
+			} else if afterQueryDelim && inner[kEnd] == '\\' {
+				if d, prefixKeep, n, ok := matchJSONUnicodeURLSepAt(inner, kEnd, true); ok && d == '=' && prefixKeep == 0 {
+					eqLen = n
+				}
+			}
+		}
+		if eqLen == 0 {
 			i++
 			continue
 		}
 		key := inner[i:kEnd]
-		valStart := kEnd + 1
+		valStart := kEnd + eqLen
 		isURLQueryCred := afterQueryDelim && isSensitiveURLQueryParamKey(key)
+		isMatrixCred := isURLQueryCred && paramMode == urlParamModeMatrix
 		if !isExplicitStandaloneCredentialLogfmtKey(key) && !isURLQueryCred {
 			i = valStart
 			continue
@@ -26837,7 +27359,12 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 			if inner[valStart] == '[' {
 				mLen, genuine, spoofed := classifyRedactedPrefixAt(inner, valStart)
 				if spoofed && (isEscapedJSONMsgDelim(inner, valStart+mLen, escapedJSON) ||
-					(isURLQueryCred && valStart+mLen < len(inner) && (inner[valStart+mLen] == '#' || inner[valStart+mLen] == '?' || inner[valStart+mLen] == ';'))) {
+					(isMatrixCred && valStart+mLen < len(inner) && inner[valStart+mLen] == '/') ||
+					(isURLQueryCred && valStart+mLen < len(inner) && (inner[valStart+mLen] == '#' || inner[valStart+mLen] == '?' || inner[valStart+mLen] == ';' ||
+						func() bool {
+							d, prefixKeep, _, ok := matchJSONUnicodeURLSepAt(inner, valStart+mLen, true)
+							return ok && d != '=' && prefixKeep == 0
+						}()))) {
 					genuine = true
 					spoofed = false
 				}
@@ -27024,10 +27551,17 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 			for vEnd < len(inner) {
 				c := inner[vEnd]
 				if c == ' ' || c == '\t' || c == '&' || c == ')' || c == ']' || c == '}' || c == '"' || c == '\'' ||
+					(isMatrixCred && c == '/') ||
 					(isURLQueryCred && (c == '#' || c == '?')) {
 					break
 				}
 				if c == '\\' {
+					if isURLQueryCred {
+						if d, prefixKeep, _, ok := matchJSONUnicodeURLSepAt(inner, vEnd, true); ok && d != '=' {
+							vEnd += prefixKeep
+							break
+						}
+					}
 					stopIdx, stop, nextIdx := scanBackslashRunInSpoofedSuffix(inner, vEnd, escapedJSON)
 					if stop {
 						vEnd = stopIdx
@@ -27095,7 +27629,8 @@ func appendJSONStringURLQuerySpans(spans []diagSpan, valSlice string, baseOff in
 }
 
 func collectJSONLogMessageKVSecretSpansInLine(line string, lineOffset int, enclosingMasks []diagSpan) []diagSpan {
-	if strings.IndexByte(line, '=') < 0 || strings.IndexByte(line, '"') < 0 || strings.IndexByte(line, ':') < 0 {
+	hasEq := strings.IndexByte(line, '=') >= 0 || strings.Contains(line, "u003d") || strings.Contains(line, "u003D")
+	if !hasEq || strings.IndexByte(line, '"') < 0 || strings.IndexByte(line, ':') < 0 {
 		return nil
 	}
 	eol := stripSingleTrailingCR(line, len(line))

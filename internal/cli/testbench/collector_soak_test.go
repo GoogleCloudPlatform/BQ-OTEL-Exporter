@@ -74058,7 +74058,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		t.Run("smaller4_linear_backslash_run_in_url_query_scan", func(t *testing.T) {
 			measure := func(n int) int64 {
 				t.Helper()
-				val := "/v1/traces?access_token=tok_val" + strings.Repeat(`\`, n) + `"&api_key=ak_tail`
+				val := "/v1/traces?access_token=tok_val" + strings.Repeat(`\`, n) + `" /v1/next?api_key=ak_tail`
 				var scanned atomic.Int64
 				prevHook := testURLQueryParamScanBytesHook
 				testURLQueryParamScanBytesHook = func(b int) {
@@ -74075,7 +74075,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 				if strings.Contains(got, "tok_val") || strings.Contains(got, "ak_tail") {
 					t.Fatalf("backslash run (n=%d) leaked token/api_key", n)
 				}
-				if !strings.Contains(got, "access_token=[REDACTED]"+strings.Repeat(`\`, n)+`"&api_key=[REDACTED]`) {
+				if !strings.Contains(got, "access_token=[REDACTED]"+strings.Repeat(`\`, n)+`" /v1/next?api_key=[REDACTED]`) {
 					t.Fatalf("backslash run (n=%d) corrupted backslash delimiter", n)
 				}
 				gotScanned := scanned.Load()
@@ -74089,6 +74089,193 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			if large > small*22 {
 				t.Fatalf("backslash run scaled super-linearly: small=%d large=%d (ratio=%.1fx)", small, large, float64(large)/float64(small))
 			}
+		})
+	})
+
+	t.Run("round9_review_regressions", func(t *testing.T) {
+		t.Run("finding1_token_validation_and_pin_lifecycle_veto_numeric_tokens", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"token_validation_and_pin_prompt_or_result_veto_numeric_tokens_while_prompt_usage_and_pin_count_preserved",
+				"level=warn event=token_validation rate_limit_remaining=4 tokens=624831\n"+
+					"event=pin_prompt tokens=348219\n"+
+					"event=pin_accepted rate_limit_remaining=4 tokens=348219\n"+
+					"event=pin_rejected rate_limit_remaining=4 tokens=348219\n"+
+					"event=pin_denied rate_limit_remaining=4 tokens=348219\n"+
+					"event=validate_token rate_limit_remaining=4 tokens=624831\n"+
+					"event=token_validation_failed rate_limit_remaining=4 tokens=624831\n"+
+					`level=warn msg="validating token" rate_limit_remaining=4 tokens=624831`+"\n"+
+					"event=check_token rate_limit_remaining=4 tokens=624831\n"+
+					`{"event":"token_validation","rate_limit_remaining":4,"msg":"tokens=624831"}`+"\n"+
+					`{"event":"pin_prompt","msg":"tokens=348219"}`+"\n"+
+					"event=prompt_usage rate_limit_remaining=4 tokens=1500\n"+
+					"level=info event=prompt_usage pin_count=4 tokens=1500\n",
+				"level=warn event=token_validation rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"event=pin_prompt tokens=[REDACTED]\n"+
+					"event=pin_accepted rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"event=pin_rejected rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"event=pin_denied rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"event=validate_token rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"event=token_validation_failed rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					`level=warn msg="validating token" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					"event=check_token rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					`{"event":"token_validation","rate_limit_remaining":4,"msg":"tokens=[REDACTED]"}`+"\n"+
+					`{"event":"pin_prompt","msg":"tokens=[REDACTED]"}`+"\n"+
+					"event=prompt_usage rate_limit_remaining=4 tokens=1500\n"+
+					"level=info event=prompt_usage pin_count=4 tokens=1500",
+			)
+		})
+
+		t.Run("finding2_path_matrix_session_and_sso_ticket_params_in_retained_uris", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"matrix_jsessionid_and_sso_ticket_masked_while_non_uri_semicolon_prose_preserved",
+				`level=warn authorization=denied response=403 uri="/orders;jsessionid=ReviewSession42" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/orders;jsessionid=ReviewSession42/items" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/app;jsession%5Fid=Sec7/profile" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/orders;a=1;jsessionid=ReviewSession42?ok=1" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/sso?ticket=ST-ReviewTicket42&state=ok" component=bq`+"\n"+
+					`level=warn uri="/callback?access_token=abc/def/ghi&ok=1" component=bq`+"\n"+
+					`{"authorization":"denied","response":403,"uri":"/orders;jsessionid=ReviewSession42"}`+"\n"+
+					`{"authorization":"denied","response":403,"uri":"/orders;jsessionid=ReviewSession42/items?ticket=ST-1"}`+"\n"+
+					`{"authorization":"denied","response":403,"uri":"/app;jsession%5Fid=Sec7"}`+"\n"+
+					`{"authorization":"denied","response":403,"uri":"/sso?ticket=ST-ReviewTicket42"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"/orders;jsessionid=ReviewSession42\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"/orders;jsessionid=ReviewSession42/items\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"/app;jsession%5Fid=Sec7/profile\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"/sso?ticket=ST-ReviewTicket42\" component=bq"}`+"\n"+
+					`level=info msg="foo;bar=1;code=503" component=bq`+"\n",
+				`level=warn authorization=[REDACTED] response=403 uri="/orders;jsessionid=[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/orders;jsessionid=[REDACTED]/items" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/app;jsession%5Fid=[REDACTED]/profile" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/orders;a=1;jsessionid=[REDACTED]?ok=1" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/sso?ticket=[REDACTED]&state=ok" component=bq`+"\n"+
+					`level=warn uri="/callback?access_token=[REDACTED]&ok=1" component=bq`+"\n"+
+					`{"authorization":"[REDACTED]","response":403,"uri":"/orders;jsessionid=[REDACTED]"}`+"\n"+
+					`{"authorization":"[REDACTED]","response":403,"uri":"/orders;jsessionid=[REDACTED]/items?ticket=[REDACTED]"}`+"\n"+
+					`{"authorization":"[REDACTED]","response":403,"uri":"/app;jsession%5Fid=[REDACTED]"}`+"\n"+
+					`{"authorization":"[REDACTED]","response":403,"uri":"/sso?ticket=[REDACTED]"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"/orders;jsessionid=[REDACTED]\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"/orders;jsessionid=[REDACTED]/items\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"/app;jsession%5Fid=[REDACTED]/profile\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"/sso?ticket=[REDACTED]\" component=bq"}`+"\n"+
+					`level=info msg="foo;bar=1;code=503" component=bq`,
+			)
+		})
+
+		t.Run("finding3_json_unicode_escaped_url_query_separators", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"unicode_escaped_ampersand_and_delimiters_handled_in_both_param_orders",
+				`{"uri":"/callback?state=ok\u0026access_token=secret_123"}`+"\n"+
+					`{"uri":"/callback?access_token=secret_123\u0026state=ok"}`+"\n"+
+					`{"uri":"/callback?access_token=sec_part1\\u0026sec_part2"}`+"\n"+
+					`{"uri":"/callback?state=ok\\\\\u0026access_token=secret_123"}`+"\n"+
+					`{"uri":"/callback?access_token=secret_123\\\\\u0026state=ok"}`+"\n"+
+					`{"uri":"/callback\u003faccess_token\u003dsecret_123\u0026state=ok"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"/callback?state=ok\\u0026access_token=secret_123\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"/callback?access_token=secret_123\\u0026state=ok\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"/callback?access_token=sec_part1\\\\u0026sec_part2\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"/callback?state=ok\\\\\\u0026access_token=secret_123\" component=bq"}`+"\n"+
+					`level=warn uri="/callback?state=ok\u0026access_token=secret_123" component=bq`+"\n"+
+					`level=warn uri="/callback?access_token=secret_123\u0026state=ok" component=bq`+"\n",
+				`{"uri":"/callback?state=ok\u0026access_token=[REDACTED]"}`+"\n"+
+					`{"uri":"/callback?access_token=[REDACTED]\u0026state=ok"}`+"\n"+
+					`{"uri":"/callback?access_token=[REDACTED]"}`+"\n"+
+					`{"uri":"/callback?state=ok\\\\\u0026access_token=[REDACTED]"}`+"\n"+
+					`{"uri":"/callback?access_token=[REDACTED]\u0026state=ok"}`+"\n"+
+					`{"uri":"/callback\u003faccess_token\u003d[REDACTED]\u0026state=ok"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"/callback?state=ok\\u0026access_token=[REDACTED]\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"/callback?access_token=[REDACTED]\\u0026state=ok\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"/callback?access_token=[REDACTED]\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"/callback?state=ok\\\\\\u0026access_token=[REDACTED]\" component=bq"}`+"\n"+
+					`level=warn uri="/callback?state=ok\u0026access_token=[REDACTED]" component=bq`+"\n"+
+					`level=warn uri="/callback?access_token=[REDACTED]\u0026state=ok" component=bq`,
+			)
+		})
+
+		t.Run("smaller4_compact_json_array_after_x_api_key_preserved", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"compact_json_array_and_empty_array_preserved_while_raw_or_string_array_secrets_redacted",
+				"X-Api-Key:\n[{\"healthy\":true}]\n"+
+					"X-Api-Key:\n[]\n"+
+					"X-Api-Key:\n[1,2,3]\n"+
+					"X-Api-Key:\n[true,false]\n"+
+					"X-Api-Key:\n[null]\n"+
+					"X-Api-Key:\n[\n  {\"healthy\":true}\n]\n"+
+					"X-Api-Key:\n[\n  \"my-custom-api-key-1234\"\n]\n"+
+					"X-Api-Key:\n[\n  \"key_one\",\n  \"key_two\"\n]\n"+
+					"X-Api-Key:\n[{\"client_secret\":\"s3cr3t\"}]\n"+
+					"X-Api-Key:\n[\"sk_arr_secret_1\"]\n"+
+					"X-Api-Key:\n[624831]\n"+
+					"X-Api-Key:\n[s3cr3t_raw_token]\n",
+				"X-Api-Key:\n[{\"healthy\":true}]\n"+
+					"X-Api-Key:\n[]\n"+
+					"X-Api-Key:\n[1,2,3]\n"+
+					"X-Api-Key:\n[true,false]\n"+
+					"X-Api-Key:\n[null]\n"+
+					"X-Api-Key:\n[\n  {\"healthy\":true}\n]\n"+
+					"X-Api-Key:\n[\n  \"[REDACTED]\"\n]\n"+
+					"X-Api-Key:\n[\n  \"[REDACTED]\",\n  \"[REDACTED]\"\n]\n"+
+					"X-Api-Key:\n[{\"client_secret\":\"[REDACTED]\"}]\n"+
+					"X-Api-Key:\n[\"[REDACTED]\"]\n"+
+					"X-Api-Key:\n[[REDACTED]]\n"+
+					"X-Api-Key:\n[[REDACTED]]",
+			)
+		})
+
+		t.Run("smaller5_postgres_5432_and_redis_6379_in_proxy_refusal_prose", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"standard_db_and_cache_service_ports_preserved_while_non_standard_or_unknown_hosts_redacted",
+				"Authorization: Proxy connection refused by postgres:5432\n"+
+					"Authorization: Proxy connection refused by redis:6379\n"+
+					"Authorization: Proxy connection refused by localhost:4317 alice:5432\n"+
+					"Authorization: Proxy connection refused by localhost:4317 postgres:12345\n"+
+					"Authorization: Proxy connection refused by localhost:4317 redis:12345\n"+
+					"Authorization: CustomAuth postgres:5432\n",
+				"Authorization: Proxy connection refused by postgres:5432\n"+
+					"Authorization: Proxy connection refused by redis:6379\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]",
+			)
+		})
+
+		t.Run("smaller6_whitespace_ends_url_query_context_in_prose", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"question_mark_followed_by_space_does_not_redact_subsequent_code_field",
+				`level=warn msg="Retry? code=503" component=bq`+"\n"+
+					`{"msg":"Retry? code=503"}`+"\n"+
+					`level=warn msg="Retry? uri=\"/oauth/callback?code=oauth_grant_123&state=xyz\"" component=bq`+"\n",
+				`level=warn msg="Retry? code=503" component=bq`+"\n"+
+					`{"msg":"Retry? code=503"}`+"\n"+
+					`level=warn msg="Retry? uri=\"/oauth/callback?code=[REDACTED]&state=xyz\"" component=bq`,
+			)
+		})
+
+		t.Run("smaller7_blank_line_after_authorization_redacts_known_scheme_and_preserves_http_request", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"authorization_blank_line_basic_redacted_in_direct_and_streaming_while_http_request_preserved",
+				"Authorization:\n\nBasic cmVhZGVyOnNhbXBsZQ==\n"+
+					"Authorization:\n\n  Basic cmVhZGVyOnNhbXBsZQ==\n"+
+					"Proxy-Authorization:\n\nDigest username=\"alice\", response=\"deadbeef\"\n"+
+					"Authorization:\n\nBearer secret_tok_1, Basic c2Vjb25kOnB3\n"+
+					"Authorization:\n\nGET /v1/traces HTTP/1.1\n"+
+					"Authorization:\n\n  GET /v1/traces HTTP/1.1\n"+
+					"Proxy-Authorization:\n\nPOST /v1/logs HTTP/1.1\n",
+				"Authorization:\n\n[REDACTED]\n"+
+					"Authorization:\n\n  [REDACTED]\n"+
+					"Proxy-Authorization:\n\n[REDACTED]\n"+
+					"Authorization:\n\nBearer [REDACTED], [REDACTED]\n"+
+					"Authorization:\n\nGET /v1/traces HTTP/1.1\n"+
+					"Authorization:\n\n  GET /v1/traces HTTP/1.1\n"+
+					"Proxy-Authorization:\n\nPOST /v1/logs HTTP/1.1",
+			)
 		})
 	})
 }
