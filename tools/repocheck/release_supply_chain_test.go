@@ -90,7 +90,7 @@ const (
 	dockerLoginV4           = "docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550"
 	attestBuildProvenanceV4 = "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8"
 	cosignInstallerV4       = "sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532"
-	downloadSyftV0          = "anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c"
+	downloadSyftV0          = "anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56"
 	gcpAuthV3               = "google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093"
 	gcpSetupGcloudV3        = "google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db"
 	exitGateWIFProvider     = "projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github"
@@ -14915,9 +14915,10 @@ func TestReleaseExitGateSubmitRejectsBrokenInputs(t *testing.T) {
 // TestReleasePreflightAndResubmitExitGate replays the release.yml preflight,
 // container-reconciliation, dedup-guard, and exit-gate submission bash scripts
 // against isolated per-subtest temp stores. Independent subtests run in
-// parallel so local `go test ./tools/repocheck/...` finishes well within Go's
-// default 10m timeout (full `-race` runs still use `-timeout=25m`, matching
-// Makefile and .github/workflows/ci.yml).
+// parallel to cut wall time on multi-core hosts; low-core hosts (such as
+// GOMAXPROCS=2) or full `-race` runs over ./tools/repocheck/... should still
+// pass `-timeout=15m` or `-timeout=25m` (matching Makefile and
+// .github/workflows/ci.yml).
 func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 	b := readSupplyChainBundle(t)
 	if _, err := checkSupplyChainBundle(b); err != nil {
