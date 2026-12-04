@@ -73551,6 +73551,198 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			)
 		})
 	})
+
+	t.Run("round6_review_regressions", func(t *testing.T) {
+		t.Run("finding1_logfmt_authorization_scheme_params_parity", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"logfmt_authorization_consumes_scheme_params_while_preserving_decision_response_and_telemetry",
+				`level=debug authorization=ApiKey realm="demo" key="demo_api_key_7531" component=bq`+"\n"+
+					"level=info authorization=CustomScheme opaque=fixture_secret_123 component=bq\n"+
+					"level=info authorization=CustomScheme username=alice nonce=n1 cnonce=c1 rspauth=r1 nextnonce=n2 component=bq\n"+
+					`level=info authorization=Token opaque="fixture_secret_456" component=bq`+"\n"+
+					`level=info authorization=CustomScheme uri="https://example.com/verify?access_token=secret" component=bq`+"\n"+
+					`level=info authorization=CustomScheme keyid="k1" opaque="secret_opaque" component=bq`+"\n"+
+					`level=info authorization=CustomScheme mac="secret_mac" bodyhash="bhash123" component=bq`+"\n"+
+					`{"msg":"level=debug authorization=ApiKey realm=\"demo\" key=\"demo_api_key_7531\" component=bq"}`+"\n"+
+					`{"msg":"level=info authorization=CustomScheme opaque=fixture_secret_123 component=bq"}`+"\n"+
+					"level=info authorization=denied response=403 component=bq\n"+
+					"level=info authorization=ApiKey realm=demo retry_count=3 component=bq\n",
+				"level=debug authorization=[REDACTED] component=bq\n"+
+					"level=info authorization=[REDACTED] component=bq\n"+
+					"level=info authorization=[REDACTED] component=bq\n"+
+					"level=info authorization=[REDACTED] component=bq\n"+
+					"level=info authorization=[REDACTED] component=bq\n"+
+					"level=info authorization=[REDACTED] component=bq\n"+
+					"level=info authorization=[REDACTED] component=bq\n"+
+					`{"msg":"level=debug authorization=[REDACTED] component=bq"}`+"\n"+
+					`{"msg":"level=info authorization=[REDACTED] component=bq"}`+"\n"+
+					"level=info authorization=[REDACTED] response=403 component=bq\n"+
+					"level=info authorization=[REDACTED] retry_count=3 component=bq",
+			)
+		})
+
+		t.Run("finding2_numeric_tokens_oauth2_pin_validation_and_device_code", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"oauth2_pin_validation_and_device_code_fail_closed_over_rate_limit_remaining",
+				"level=warn event=pin_validation rate_limit_remaining=4 tokens=624831\n"+
+					"provider=OAuth2 event=device_code_poll rate_limit_remaining=4 tokens=624831\n"+
+					`msg="device code" rate_limit_remaining=4 tokens=123456`+"\n"+
+					"provider=OAuth2Client rate_limit_remaining=4 tokens=998877\n"+
+					"event=user_code_poll rate_limit_remaining=4 tokens=624831\n"+
+					`msg="user code" rate_limit_remaining=4 tokens=123456`+"\n"+
+					`msg="pin validation" rate_limit_remaining=4 tokens=123456`+"\n"+
+					`{"provider":"OAuth2","msg":"event=device_code_poll rate_limit_remaining=4 tokens=624831"}`+"\n"+
+					"event=prompt_usage rate_limit_remaining=4 tokens=1500\n"+
+					"event=RateLimitBudget tokens=500\n",
+				"level=warn event=pin_validation rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"provider=OAuth2 event=device_code_poll rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					`msg="device code" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					"provider=OAuth2Client rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"event=user_code_poll rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					`msg="user code" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`msg="pin validation" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`{"provider":"OAuth2","msg":"event=device_code_poll rate_limit_remaining=4 tokens=[REDACTED]"}`+"\n"+
+					"event=prompt_usage rate_limit_remaining=4 tokens=1500\n"+
+					"event=RateLimitBudget tokens=500",
+			)
+		})
+
+		t.Run("finding3_unindented_folded_authorization_continuations", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"unindented_credential_continuations_redacted_while_http_request_and_headers_preserved",
+				"Authorization:\nBasic cmVhZGVyOnNhbXBsZQ==\n"+
+					"Proxy-Authorization:\nBasic cmVhZGVyOnNhbXBsZQ==\n"+
+					"Authorization:\nApiKey realm=\"prod\" key=\"secret\"\n"+
+					"Authorization:\nBasic dTpwdw==, Basic c2Vjb25kOnB3\n"+
+					"Authorization:\nBearer secret_tok_1\n"+
+					"Authorization:\nBearer secret_tok_1, Basic c2Vjb25kOnB3\n"+
+					"X-Api-Key:\nmy-short-secret\n"+
+					"Authorization:\nGET /v1/traces HTTP/1.1\n"+
+					"Authorization:\nHost: example.com\n"+
+					"Authorization:\n\nGET /v1/traces HTTP/1.1\n"+
+					"X-Api-Key:\nGET /v1/traces HTTP/1.1\n"+
+					"X-Api-Key:\nHost: example.com\n",
+				"Authorization:\n[REDACTED]\n"+
+					"Proxy-Authorization:\n[REDACTED]\n"+
+					"Authorization:\n[REDACTED]\n"+
+					"Authorization:\n[REDACTED], [REDACTED]\n"+
+					"Authorization:\nBearer [REDACTED]\n"+
+					"Authorization:\nBearer [REDACTED], [REDACTED]\n"+
+					"X-Api-Key:\n[REDACTED]\n"+
+					"Authorization:\nGET /v1/traces HTTP/1.1\n"+
+					"Authorization:\nHost: example.com\n"+
+					"Authorization:\n\nGET /v1/traces HTTP/1.1\n"+
+					"X-Api-Key:\nGET /v1/traces HTTP/1.1\n"+
+					"X-Api-Key:\nHost: example.com",
+			)
+		})
+
+		t.Run("smaller1_diagnostic_hostname_and_service_endpoints", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"diagnostic_hostname_port_preserved_in_proxy_refusal_while_secrets_and_known_schemes_redacted",
+				"Authorization: Proxy connection refused by localhost:4317\n"+
+					"Authorization: Proxy localhost:4317\n"+
+					"Authorization: Proxy connection refused by otel-collector:4317\n"+
+					"Authorization: Proxy connection refused by otel-collector-v2:4317\n"+
+					"Authorization: Proxy connection refused by collector.internal:4317\n"+
+					"Authorization: Proxy connection refused by localhost:4317 alice:12345\n"+
+					"Authorization: CustomAuth alice:12345\n"+
+					"Authorization: CustomAuth my-user:12345\n"+
+					"level=info authorization=CustomAuth alice:12345 component=bq\n"+
+					"Authorization: Proxy connection refused by otel-collector:4317 deadbeefcafebabe\n"+
+					"Authorization: Proxy connection refused by localhost:4317 eyJhbGciOiJIUzI1NiJ9.e30.c2ln\n"+
+					"Authorization: Proxy deadbeefcafebabe:4317\n"+
+					"Authorization: Basic localhost:4317\n"+
+					"Authorization: Bearer otel-collector.internal\n"+
+					"Authorization: Bearer localhost:4317\n",
+				"Authorization: Proxy connection refused by localhost:4317\n"+
+					"Authorization: Proxy localhost:4317\n"+
+					"Authorization: Proxy connection refused by otel-collector:4317\n"+
+					"Authorization: Proxy connection refused by otel-collector-v2:4317\n"+
+					"Authorization: Proxy connection refused by collector.internal:4317\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"level=info authorization=[REDACTED] component=bq\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: Bearer [REDACTED]\n"+
+					"Authorization: Bearer [REDACTED]:4317",
+			)
+		})
+
+		t.Run("smaller2_unrelated_retry_count_not_swallowed", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"unrelated_retry_count_preserved_after_auth_params",
+				"Authorization: ApiKey realm=demo retry_count=3\n"+
+					`Authorization: ApiKey realm="demo" key="demo_api_key_7531" retry_count=3`+"\n"+
+					"Authorization: CustomScheme retry_count=3\n"+
+					"Authorization: ApiKey realm=demo, retry_count=3\n",
+				"Authorization: [REDACTED] retry_count=3\n"+
+					"Authorization: [REDACTED] retry_count=3\n"+
+					"Authorization: CustomScheme retry_count=3\n"+
+					"Authorization: [REDACTED], retry_count=3",
+			)
+		})
+
+		t.Run("smaller3_quoted_list_empty_first_member_iap_assertion", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"quoted_and_unquoted_direct_colon_comma_lists_redacted_while_json_and_logfmt_preserved",
+				`X-Goog-Iap-Jwt-Assertion: ", eyJhbGciOiJFUzI1NiJ9.e30.sig"`+"\n"+
+					`X-Api-Key: ", secret_after_empty_first"`+"\n"+
+					"X-Api-Key: , secret_after_empty_first\n"+
+					"X-Goog-Iap-Jwt-Assertion: , opaque_iap_assertion_123\n"+
+					`X-Api-Key: "", secret_after_empty_first`+"\n"+
+					"X-Api-Key: first_key_123, second_key_456\n"+
+					`X-Api-Key: "first_key_123", "second_key_456"`+"\n"+
+					"X-Api-Key: first_key_123, component=bq\n"+
+					`{"x-api-key": "", "other": "keep_visible"}`+"\n"+
+					`{"msg":"{\"x-api-key\": \"\", \"other\": \"keep_visible\"}"}`+"\n"+
+					`{"msg":"X-Goog-Iap-Jwt-Assertion: \", eyJhbGciOiJFUzI1NiJ9.e30.sig\""}`+"\n"+
+					`{"msg":"X-Goog-Iap-Jwt-Assertion: ", "other":"keep_visible"}`+"\n",
+				"X-Goog-Iap-Jwt-Assertion: [REDACTED]\n"+
+					"X-Api-Key: [REDACTED]\n"+
+					"X-Api-Key: , [REDACTED]\n"+
+					"X-Goog-Iap-Jwt-Assertion: , [REDACTED]\n"+
+					`X-Api-Key: "", [REDACTED]`+"\n"+
+					"X-Api-Key: [REDACTED], [REDACTED]\n"+
+					"X-Api-Key: [REDACTED], [REDACTED]\n"+
+					"X-Api-Key: [REDACTED], component=bq\n"+
+					`{"x-api-key": "", "other": "keep_visible"}`+"\n"+
+					`{"msg":"{\"x-api-key\": \"\", \"other\": \"keep_visible\"}"}`+"\n"+
+					`{"msg":"X-Goog-Iap-Jwt-Assertion: [REDACTED]"}`+"\n"+
+					`{"msg":"X-Goog-Iap-Jwt-Assertion: ", "other":"keep_visible"}`,
+			)
+		})
+
+		t.Run("smaller4_linear_bracket_lookup_in_long_url", func(t *testing.T) {
+			const brackets = 40000
+			line := "Authorization: Webhook https://example.com/" + strings.Repeat("a", brackets) + "[" + strings.Repeat("]", brackets) + "\n"
+			var steps atomic.Int64
+			prevHook := testHTTPAuthCloseBracketScanStepsHook
+			testHTTPAuthCloseBracketScanStepsHook = func(n int) {
+				steps.Add(int64(n))
+			}
+			t.Cleanup(func() {
+				testHTTPAuthCloseBracketScanStepsHook = prevHook
+			})
+			got := sanitizeCollectorDiagnosticsWithExporterID(line, nil, nil)
+			if got != "Authorization: [REDACTED]\n" {
+				t.Fatalf("long bracketed URL redaction = %q (len=%d), want %q", got[:min(len(got), 80)], len(got), "Authorization: [REDACTED]\n")
+			}
+			if gotSteps := steps.Load(); gotSteps != brackets {
+				t.Fatalf("bracket check steps = %d, want exact %d (O(1) per ])", gotSteps, brackets)
+			}
+		})
+	})
 }
 
 var raceDetectorEnabled = func() bool {
