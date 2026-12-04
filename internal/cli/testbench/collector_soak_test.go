@@ -73028,6 +73028,151 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			)
 		})
 	})
+
+	t.Run("round4_review_regressions", func(t *testing.T) {
+		t.Run("finding1_logfmt_and_colon_prose_scheme_hex_operands_redacted", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"proxy_and_client_hex_and_opaque_operands_redacted_vs_status_prose_preserved",
+				"level=info authorization=Proxy deadbeefcafebabe component=bq\n"+
+					"level=info authorization=Client deadbeefcafebabe component=bq\n"+
+					"authorization=Proxy deadbeefcafebabe\n"+
+					"authorization=Client deadbeefcafebabe\n"+
+					"level=info authorization=Proxy mysecretpayload component=bq\n"+
+					`{"msg":"authorization=Proxy deadbeefcafebabe component=bq"}`+"\n"+
+					"Authorization: Proxy deadbeefcafebabe\n"+
+					"Authorization: Client deadbeefcafebabe\n"+
+					"Authorization: Proxy connection refused by otel-collector-v2\n"+
+					"Authorization: Envoy ext_authz rejected by auth-proxy-v1\n"+
+					"Authorization: gRPC PermissionDenied\n"+
+					"Authorization: HTTP Basic authentication required\n",
+				"level=info authorization=[REDACTED] component=bq\n"+
+					"level=info authorization=[REDACTED] component=bq\n"+
+					"authorization=[REDACTED]\n"+
+					"authorization=[REDACTED]\n"+
+					"level=info authorization=[REDACTED] component=bq\n"+
+					`{"msg":"authorization=[REDACTED] component=bq"}`+"\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: Proxy connection refused by otel-collector-v2\n"+
+					"Authorization: Envoy ext_authz rejected by auth-proxy-v1\n"+
+					"Authorization: gRPC PermissionDenied\n"+
+					"Authorization: HTTP Basic authentication required",
+			)
+		})
+
+		t.Run("finding2_quoted_params_on_non_digest_schemes", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"custom_and_apikey_quoted_param_lists_redacted_vs_decision_response_preserved",
+				`Authorization: CustomScheme username="alice", response="deadbeef"`+"\n"+
+					`Authorization: ApiKey realm="prod", key="secret_value"`+"\n"+
+					`level=info msg="Authorization: CustomScheme username=\"alice\", response=\"deadbeef\"" component=bq`+"\n"+
+					`level=info msg="Authorization: ApiKey realm=\"prod\", key=\"secret_value\"" component=bq`+"\n"+
+					`{"msg":"Authorization: CustomScheme username=\"alice\", response=\"deadbeef\""}`+"\n"+
+					`{"msg":"Authorization: ApiKey realm=\"prod\", key=\"secret_value\""}`+"\n"+
+					`level=info authorization=CustomScheme username="alice", response="deadbeef" component=bq`+"\n"+
+					`level=info authorization=ApiKey realm="prod", key="secret_value" component=bq`+"\n"+
+					`Authorization: CustomScheme username="alice" , response="deadbeef"`+"\n"+
+					`Authorization: ApiKey realm="prod" , key="secret_value"`+"\n"+
+					"Authorization: CustomScheme username=alice , response=deadbeef\n"+
+					`{"msg":"Authorization: CustomScheme username=\"alice\\\\\" , response=\"deadbeef\""}`+"\n"+
+					`level=info msg="{\"hdr\":\"Authorization: CustomScheme username=\\\"alice\\\\\\\\\\\" , response=\\\"deadbeef\\\"\"}" component=bq`+"\n"+
+					"level=info authorization=denied response=403 component=bq\n",
+				"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					`level=info msg="Authorization: [REDACTED]" component=bq`+"\n"+
+					`level=info msg="Authorization: [REDACTED]" component=bq`+"\n"+
+					`{"msg":"Authorization: [REDACTED]"}`+"\n"+
+					`{"msg":"Authorization: [REDACTED]"}`+"\n"+
+					"level=info authorization=[REDACTED] component=bq\n"+
+					"level=info authorization=[REDACTED] component=bq\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					`{"msg":"Authorization: [REDACTED]"}`+"\n"+
+					`level=info msg="{\"hdr\":\"Authorization: [REDACTED]\"}" component=bq`+"\n"+
+					"level=info authorization=[REDACTED] response=403 component=bq",
+			)
+		})
+
+		t.Run("finding3_compound_camelcase_identifiers_in_bare_tokens_context", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"camelcase_sensitive_events_override_telemetry_while_camelcase_telemetry_preserved",
+				"logger=telemetry event=OTPIssued tokens=123456\n"+
+					"logger=telemetry event=AuthTokenIssued tokens=654321\n"+
+					"logger=telemetry event=SessionReset tokens=000042\n"+
+					"logger=telemetry event=PasswordVerification tokens=998877\n"+
+					"logger=telemetry event=MFAChallenge tokens=445566\n"+
+					`{"logger":"telemetry","msg":"event=OTPIssued tokens=123456"}`+"\n"+
+					"event=RateLimitBudget tokens=500 component=bq\n",
+				"logger=telemetry event=OTPIssued tokens=[REDACTED]\n"+
+					"logger=telemetry event=AuthTokenIssued tokens=[REDACTED]\n"+
+					"logger=telemetry event=SessionReset tokens=[REDACTED]\n"+
+					"logger=telemetry event=PasswordVerification tokens=[REDACTED]\n"+
+					"logger=telemetry event=MFAChallenge tokens=[REDACTED]\n"+
+					`{"logger":"telemetry","msg":"event=OTPIssued tokens=[REDACTED]"}`+"\n"+
+					"event=RateLimitBudget tokens=500 component=bq",
+			)
+			// Verify CamelCase splitting remains strictly single-pass O(n).
+			var totalScanBytes atomic.Int64
+			prevHook := testBareTokensContextScanBytesHook
+			testBareTokensContextScanBytesHook = func(n int) {
+				totalScanBytes.Add(int64(n))
+			}
+			t.Cleanup(func() {
+				testBareTokensContextScanBytesHook = prevHook
+			})
+			line := strings.Repeat(`{"logger":"telemetry","msg":"event=OTPIssued tokens=123456"} `, 1024) + "\n"
+			got := sanitizeCollectorDiagnosticsWithExporterID(line, nil, nil)
+			if strings.Contains(got, "tokens=123456") || !strings.Contains(got, "tokens=[REDACTED]") {
+				t.Fatalf("expected all 1024 OTPIssued tokens to be redacted")
+			}
+			scanned := totalScanBytes.Load()
+			lineLen := int64(len(strings.TrimRight(line, "\n")))
+			if scanned <= 0 || scanned > lineLen {
+				t.Fatalf("CamelCase context scan bytes = %d, want in (0, %d] (single O(n) pass)", scanned, lineLen)
+			}
+		})
+
+		t.Run("finding4_hooks_host_empty_path_and_subdomain_always_redacted", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"hooks_subdomains_and_empty_paths_redacted_vs_public_verify_preserved",
+				"Authorization: Webhook https://secretkey.hooks.example.invalid\n"+
+					"Authorization: Webhook https://hooks.example.invalid/\n"+
+					"Authorization: Webhook https://hooks.example.invalid/verify\n"+
+					"Authorization: Webhook https://secretkey.hooks.example.invalid/verify\n"+
+					"Authorization: Webhook https://secretkey.example.invalid\n"+
+					`{"headers":{"Authorization":["Webhook https://hooks.example.invalid"]}}`+"\n"+
+					`{"headers":{"Authorization":["Webhook https://secretkey.hooks.example.invalid"]}}`+"\n"+
+					`{"headers":{"Authorization":["Webhook https://hooks.example.invalid/"]}}`+"\n"+
+					"Authorization:\n  Webhook https://secretkey.hooks.example.invalid\n"+
+					"Authorization: Webhook https://auth.example.com:secretkey/verify\n"+
+					"Authorization: Webhook https://[dead:beef::cafe]/verify\n"+
+					"Authorization: Webhook https://[dead:beef::1]:443/verify\n"+
+					"Authorization: Webhook https://auth.example.com:443/verify\n"+
+					"Authorization: Webhook https://auth.example.com/verify\n"+
+					`{"headers":{"Authorization":["Webhook https://auth.example.com/verify"]}}`+"\n",
+				"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					`{"headers":{"Authorization":["[REDACTED]"]}}`+"\n"+
+					`{"headers":{"Authorization":["[REDACTED]"]}}`+"\n"+
+					`{"headers":{"Authorization":["[REDACTED]"]}}`+"\n"+
+					"Authorization:\n  [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: Webhook https://auth.example.com:443/verify\n"+
+					"Authorization: Webhook https://auth.example.com/verify\n"+
+					`{"headers":{"Authorization":["Webhook https://auth.example.com/verify"]}}`,
+			)
+		})
+	})
 }
 
 var raceDetectorEnabled = func() bool {
