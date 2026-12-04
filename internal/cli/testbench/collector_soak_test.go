@@ -7389,7 +7389,7 @@ service:
       exporters: [bigquery]
 `,
 							env:     map[string]string{"SECRET_BATCH_MIN": "-5"},
-							wantSub: "`min_size` must be non-negative, found [REDACTED]",
+							wantSub: "min_size value must be greater than or equal to 0",
 							secrets: []string{"-5", "SECRET_BATCH_MIN"},
 							literalYML: `
 receivers:
@@ -7408,7 +7408,7 @@ service:
       receivers: [otlp]
       exporters: [bigquery]
 `,
-							wantLiteral: "`min_size` must be non-negative, found -5",
+							wantLiteral: "min_size value must be greater than or equal to 0",
 						},
 						{
 							name: "sending_queue_batch_max_size_found_integer_interpolated",
@@ -7431,7 +7431,7 @@ service:
       exporters: [bigquery]
 `,
 							env:     map[string]string{"SECRET_BATCH_MAX": "-9"},
-							wantSub: "`max_size` must be non-negative, found [REDACTED]",
+							wantSub: "max_size value must be greater than or equal to 0",
 							secrets: []string{"-9", "SECRET_BATCH_MAX"},
 						},
 						{
@@ -7825,7 +7825,7 @@ service:
       exporters: [bigquery]
 `,
 							env:     map[string]string{"SECRET_FT_NEG": "-10ms"},
-							wantSub: "`flush_timeout` must be positive, found [REDACTED]",
+							wantSub: "flush_timeout value must be greater than 0",
 							secrets: []string{"-10000000", "-10ms", "SECRET_FT_NEG"},
 							literalYML: `
 receivers:
@@ -7844,7 +7844,7 @@ service:
       receivers: [otlp]
       exporters: [bigquery]
 `,
-							wantLiteral: "`flush_timeout` must be positive, found -10000000",
+							wantLiteral: "flush_timeout value must be greater than 0",
 						},
 						{
 							name: "sending_queue_batch_flush_timeout_zero_s_ns",
@@ -7866,7 +7866,7 @@ service:
       exporters: [bigquery]
 `,
 							env:     map[string]string{"SECRET_FT_ZERO": "0s"},
-							wantSub: "`flush_timeout` must be positive, found [REDACTED]",
+							wantSub: "flush_timeout value must be greater than 0",
 							secrets: []string{"found 0", "0s", "SECRET_FT_ZERO"},
 						},
 						{
@@ -23146,7 +23146,7 @@ service:
 				},
 				wantSubs: []string{
 					"limits.max_attribute_count must be positive, got [REDACTED]",
-					"`min_size` must be non-negative, found [REDACTED]",
+					"min_size value must be greater than or equal to 0",
 					"labels key [REDACTED]",
 					"traces.clustering supports at most 4 columns, got 5 ([REDACTED])",
 					"logs.clustering supports at most 4 columns, got 5 ([timestamp [REDACTED] trace_id span_id severity_text])",
@@ -23237,7 +23237,7 @@ service:
 				},
 				wantSubs: []string{
 					"limits.max_attribute_count must be positive, got [REDACTED]",
-					"`flush_timeout` must be positive, found [REDACTED]",
+					"flush_timeout value must be greater than 0",
 				},
 				secrets: []string{
 					"-98", "-98.765", "-10000000", "-10ms",

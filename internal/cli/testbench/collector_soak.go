@@ -34603,19 +34603,21 @@ func rewriteCollectorLoopbackConfig(rawYAML []byte, cfg RunnerConfig, signal str
 			return nil, meta, fmt.Errorf("decoding collector exporter %q sending_queue config: %w", diagExporterID, scrubInterpolatedErrorWithScopeAndForceLookup([]string{"sending_queue"}, sqMap, resolvedSQNormalized, err, meta.activeExporterBodyEnvSourced, lookupEnv))
 		}
 		applyConfmapNullSizersToQueue(&sqExpCfg.QueueSettings, resolvedSQNormalized, meta.sqConfmapNullSizers)
-		if q := sqExpCfg.QueueSettings.Get(); q != nil && q.StorageID != nil {
-			stID := strings.TrimSpace(q.StorageID.String())
-			if !isFileStorageComponentID(stID) {
-				if hasInterpolatedStorage {
-					return nil, meta, fmt.Errorf("collector exporter %q sending_queue.storage is unsupported; only file_storage* extensions are supported", diagExporterID)
+		if q := sqExpCfg.QueueSettings.Get(); q != nil && q.StorageID.HasValue() {
+			if st := q.StorageID.Get(); st != nil {
+				stID := strings.TrimSpace(st.ComponentID().String())
+				if !isFileStorageComponentID(stID) {
+					if hasInterpolatedStorage {
+						return nil, meta, fmt.Errorf("collector exporter %q sending_queue.storage is unsupported; only file_storage* extensions are supported", diagExporterID)
+					}
+					return nil, meta, fmt.Errorf("collector exporter %q sending_queue.storage %q is unsupported; only file_storage* extensions are supported", diagExporterID, stID)
 				}
-				return nil, meta, fmt.Errorf("collector exporter %q sending_queue.storage %q is unsupported; only file_storage* extensions are supported", diagExporterID, stID)
-			}
-			if _, isActive := activeExtSet[stID]; !isActive {
-				if hasInterpolatedStorage {
-					return nil, meta, fmt.Errorf("collector exporter %q sending_queue.storage is not enabled in service.extensions", diagExporterID)
+				if _, isActive := activeExtSet[stID]; !isActive {
+					if hasInterpolatedStorage {
+						return nil, meta, fmt.Errorf("collector exporter %q sending_queue.storage is not enabled in service.extensions", diagExporterID)
+					}
+					return nil, meta, fmt.Errorf("collector exporter %q sending_queue.storage %q is not enabled in service.extensions", diagExporterID, stID)
 				}
-				return nil, meta, fmt.Errorf("collector exporter %q sending_queue.storage %q is not enabled in service.extensions", diagExporterID, stID)
 			}
 		}
 		if sqExpCfg.QueueSettings.HasValue() {
