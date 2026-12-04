@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"go.opentelemetry.io/collector/component/componenttest"
+	"go.opentelemetry.io/collector/config/configoptional"
+	"go.opentelemetry.io/collector/config/configstorage"
 	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/exporter/exportertest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -1986,7 +1988,7 @@ func exportIdenticalLogsAndCountDistinctInsertIDs(t *testing.T, cfg *bigqueryexp
 		q := *cfgCopy.QueueSettings.Get()
 		// Exercise exporterhelper's real QueueBatch + partitionBatcher without
 		// requiring an external file_storage host extension in-process.
-		q.StorageID = nil
+		q.StorageID = configoptional.None[configstorage.ID]()
 		cfgCopy.QueueSettings.GetOrInsertDefault()
 		*cfgCopy.QueueSettings.Get() = q
 	}
@@ -2125,7 +2127,7 @@ func TestHelmHighVolumeLogsOversizedBatchAndRetryBurstZeroDrops(t *testing.T) {
 		badCfg := decodeExporterConfig(t, "values-high-volume-logs.yaml", exporterBlock(t, confmap.NewFromStringMap(doc), "bigquery"))
 		configureFakeLogsEndpoint(badCfg, srv)
 		q := *badCfg.QueueSettings.Get()
-		q.StorageID = nil
+		q.StorageID = configoptional.None[configstorage.ID]()
 		if err := q.Sizer.UnmarshalText([]byte("items")); err != nil {
 			t.Fatalf("UnmarshalText(items): %v", err)
 		}
@@ -2179,7 +2181,7 @@ func TestHelmHighVolumeLogsOversizedBatchAndRetryBurstZeroDrops(t *testing.T) {
 		cfgCopy.BackOffConfig.InitialInterval = 150 * time.Millisecond
 		cfgCopy.BackOffConfig.RandomizationFactor = 0
 		q := *cfgCopy.QueueSettings.Get()
-		q.StorageID = nil
+		q.StorageID = configoptional.None[configstorage.ID]()
 		*cfgCopy.QueueSettings.Get() = q
 
 		ctx := context.Background()
@@ -2286,7 +2288,7 @@ func TestHelmHighVolumeLogsOversizedBatchAndRetryBurstZeroDrops(t *testing.T) {
 		configureFakeLogsEndpoint(badCfg, badSrv)
 		badCfg.BackOffConfig.InitialInterval = 2 * time.Second
 		badQ := *badCfg.QueueSettings.Get()
-		badQ.StorageID = nil
+		badQ.StorageID = configoptional.None[configstorage.ID]()
 		if err := badQ.Sizer.UnmarshalText([]byte("items")); err != nil {
 			t.Fatalf("UnmarshalText(items): %v", err)
 		}

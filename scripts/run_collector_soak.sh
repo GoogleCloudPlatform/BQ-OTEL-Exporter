@@ -12,13 +12,13 @@ DEFAULT_COLLECTOR_BIN="./otelcol-bq-dist/otelcol-bq"
 if [[ -z "${COLLECTOR_BIN:-}" || "${COLLECTOR_BIN}" == "${DEFAULT_COLLECTOR_BIN}" ]]; then
   REBUILD_VALUE="${REBUILD_COLLECTOR:-1}"
   if [[ "${REBUILD_VALUE}" == "1" || ! -x "${DEFAULT_COLLECTOR_BIN}" ]]; then
-    go run go.opentelemetry.io/collector/cmd/builder@v0.165.0 --config=example/otelcol-builder.yaml
+    go run go.opentelemetry.io/collector/cmd/builder@v0.166.0 --config=example/otelcol-builder.yaml
   else
     printf 'Reusing existing Collector binary: %s (set REBUILD_COLLECTOR=1 to rebuild from current sources)\n' "${DEFAULT_COLLECTOR_BIN}" >&2
   fi
 else
   if [[ "${REBUILD_COLLECTOR:-0}" == "1" ]]; then
-    go run go.opentelemetry.io/collector/cmd/builder@v0.165.0 --config=example/otelcol-builder.yaml
+    go run go.opentelemetry.io/collector/cmd/builder@v0.166.0 --config=example/otelcol-builder.yaml
   fi
   printf 'Using custom Collector binary: %s\n' "${COLLECTOR_BIN}" >&2
 fi
