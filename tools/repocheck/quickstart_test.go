@@ -1553,7 +1553,8 @@ func isQuotedTokenOnLine(doc string, start, end int) bool {
 // at loc, stripping trailing sentence punctuation only for unquoted prose, and
 // treating `;` as a shell command separator only when unquoted in a shell fence
 // (or followed by another command inside an inline code span) so malformed
-// quoted tags such as `"ghcr.io/...:0.2.0;"` and `` `ghcr.io/...:0.2.0;` `` fail.
+// quoted or inline-code tags such as "ghcr.io/...:0.2.0;" and backticked
+// `ghcr.io/...:0.2.0;` fail.
 func extractCollectorImageTag(doc string, loc []int) string {
 	if loc[2] < 0 || loc[3] < 0 {
 		return ""
