@@ -73908,6 +73908,189 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			)
 		})
 	})
+
+	t.Run("round8_review_regressions", func(t *testing.T) {
+		t.Run("finding1_oauth_code_query_and_fragment_in_retained_uris", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"oauth_code_masked_across_logfmt_json_msg_and_structured_json_while_non_secret_codes_preserved",
+				`level=warn authorization=denied response=403 uri="/oauth/callback?code=oauth_grant_123&state=xyz" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/oauth/callback#code=oauth_grant_123&state=xyz" component=bq`+"\n"+
+					"level=warn authorization=denied response=403 uri=/oauth/callback?auth_code=ac_123&authorization_code=az_456&status_code=403&error_code=E1&http_code=403&exit_code=1&state=xyz component=bq\n"+
+					`{"authorization":"denied","response":403,"uri":"/oauth/callback?code=oauth_grant_123&state=xyz"}`+"\n"+
+					`{"authorization":"denied","response":403,"uri":"/oauth/callback#code=oauth_grant_123&state=xyz"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"/oauth/callback?code=oauth_grant_123&state=xyz\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"/oauth/callback?state=xyz;code=oauth_grant_123\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"/oauth/callback?code=oauth_grant_123;state=xyz\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"/oauth/callback#code=oauth_grant_123\" component=bq"}`+"\n"+
+					`level=info authorization=denied response=403 uri="/v1/traces?status_code=403&error_code=denied&page_token=pg_ok&state=xyz" component=bq`+"\n",
+				`level=warn authorization=[REDACTED] response=403 uri="/oauth/callback?code=[REDACTED]&state=xyz" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/oauth/callback#code=[REDACTED]&state=xyz" component=bq`+"\n"+
+					"level=warn authorization=[REDACTED] response=403 uri=/oauth/callback?auth_code=[REDACTED]&authorization_code=[REDACTED]&status_code=403&error_code=E1&http_code=403&exit_code=1&state=xyz component=bq\n"+
+					`{"authorization":"[REDACTED]","response":403,"uri":"/oauth/callback?code=[REDACTED]&state=xyz"}`+"\n"+
+					`{"authorization":"[REDACTED]","response":403,"uri":"/oauth/callback#code=[REDACTED]&state=xyz"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"/oauth/callback?code=[REDACTED]&state=xyz\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"/oauth/callback?state=xyz;code=[REDACTED]\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"/oauth/callback?code=[REDACTED];state=xyz\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"/oauth/callback#code=[REDACTED]\" component=bq"}`+"\n"+
+					`level=info authorization=[REDACTED] response=403 uri="/v1/traces?status_code=403&error_code=denied&page_token=pg_ok&state=xyz" component=bq`,
+			)
+		})
+
+		t.Run("finding2_explicit_pin_method_and_factor_veto_numeric_tokens", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"explicit_pin_method_amr_and_factor_veto_rate_limit_numeric_tokens_while_benign_pin_count_preserved",
+				"level=warn method=pin result=rejected rate_limit_remaining=4 tokens=348219\n"+
+					"level=warn amr=pin result=rejected rate_limit_remaining=4 tokens=348219\n"+
+					"level=warn factor=pin result=rejected rate_limit_remaining=4 tokens=348219\n"+
+					"level=warn auth_method=pin rate_limit_remaining=4 tokens=348219\n"+
+					"level=warn mfa=pin rate_limit_remaining=4 tokens=348219\n"+
+					"level=warn mfa_method=pin rate_limit_remaining=4 tokens=348219\n"+
+					"level=warn challenge=pin rate_limit_remaining=4 tokens=348219\n"+
+					"level=warn type=pin rate_limit_remaining=4 tokens=348219\n"+
+					"level=warn grant_type=pin rate_limit_remaining=4 tokens=348219\n"+
+					`{"level":"warn","method":"pin","result":"rejected","rate_limit_remaining":4,"msg":"tokens=348219"}`+"\n"+
+					`{"level":"warn","amr":["pin"],"rate_limit_remaining":4,"msg":"tokens=348219"}`+"\n"+
+					`{"level":"warn","amr":["kba","pin"],"rate_limit_remaining":4,"msg":"tokens=348219"}`+"\n"+
+					"level=info event=prompt_usage pin_count=4 tokens=1500\n"+
+					"event=prompt_usage tokens=1500\n",
+				"level=warn method=pin result=rejected rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn amr=pin result=rejected rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn factor=pin result=rejected rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn auth_method=pin rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn mfa=pin rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn mfa_method=pin rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn challenge=pin rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn type=pin rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn grant_type=pin rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					`{"level":"warn","method":"pin","result":"rejected","rate_limit_remaining":4,"msg":"tokens=[REDACTED]"}`+"\n"+
+					`{"level":"warn","amr":["pin"],"rate_limit_remaining":4,"msg":"tokens=[REDACTED]"}`+"\n"+
+					`{"level":"warn","amr":["kba","pin"],"rate_limit_remaining":4,"msg":"tokens=[REDACTED]"}`+"\n"+
+					"level=info event=prompt_usage pin_count=4 tokens=1500\n"+
+					"event=prompt_usage tokens=1500",
+			)
+		})
+
+		t.Run("smaller1_standalone_open_brace_and_x_api_key_trailing_logfmt", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"pretty_printed_json_open_brace_and_safe_trailing_logfmt_preserved_while_secrets_redacted",
+				"X-Api-Key:\n{\n  \"healthy\": true\n}\n"+
+					"X-Api-Key:\n  {  \n  \"healthy\": true\n}\n"+
+					"X-Api-Key:\n  {s3cr3t_raw_token}\n"+
+					"X-Api-Key: custom_tag=foo component=bq\n"+
+					`X-Api-Key: custom_tag="foo bar" component=bq`+"\n"+
+					`X-Api-Key: v1="9f8e7d6c5b4a392817263544" component=bq`+"\n"+
+					`X-Api-Key: custom_tag="AbCdEfGhIjKlMnOp1234" component=bq`+"\n"+
+					`X-Api-Key: custom_tag="sk_live_12345" component=bq`+"\n"+
+					"X-Api-Key: v1=sec123 component=bq\n"+
+					"X-Api-Key: secret_key=foo component=bq\n"+
+					"X-Api-Key: api_key=foo component=bq\n"+
+					"X-Api-Key: token=foo component=bq\n"+
+					"X-Api-Key: key=abc123 component=bq\n"+
+					"X-Api-Key: custom_tag=sk_live_12345 component=bq\n"+
+					"X-Api-Key: dTpwdw== component=bq\n"+
+					"X-Api-Key: k=v\n",
+				"X-Api-Key:\n{\n  \"healthy\": true\n}\n"+
+					"X-Api-Key:\n  {  \n  \"healthy\": true\n}\n"+
+					"X-Api-Key:\n  [REDACTED]}\n"+
+					"X-Api-Key: custom_tag=foo component=bq\n"+
+					`X-Api-Key: custom_tag="foo bar" component=bq`+"\n"+
+					"X-Api-Key: [REDACTED] component=bq\n"+
+					"X-Api-Key: [REDACTED] component=bq\n"+
+					"X-Api-Key: [REDACTED] component=bq\n"+
+					"X-Api-Key: [REDACTED] component=bq\n"+
+					"X-Api-Key: [REDACTED] component=bq\n"+
+					"X-Api-Key: [REDACTED] component=bq\n"+
+					"X-Api-Key: [REDACTED] component=bq\n"+
+					"X-Api-Key: [REDACTED] component=bq\n"+
+					"X-Api-Key: [REDACTED] component=bq\n"+
+					"X-Api-Key: [REDACTED] component=bq\n"+
+					"X-Api-Key: [REDACTED]",
+			)
+		})
+
+		t.Run("smaller2_parenthesized_status_in_auth_refusal_prose", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"parenthesized_status_in_auth_prose_preserved_while_parenthesized_or_trailing_secrets_redacted",
+				"Authorization: Envoy ext_authz denied the request (status=403)\n"+
+					"Authorization: Envoy ext_authz denied the request (code=403)\n"+
+					"Authorization: Envoy ext_authz denied the request (status=403, reason=denied)\n"+
+					"Authorization: Envoy ext_authz denied the request (status=403) deadbeefcafebabe\n"+
+					"Authorization: Envoy ext_authz denied the request (status=403, token=xyz123)\n"+
+					"Authorization: Envoy ext_authz denied the request (code=oauth_grant_123)\n"+
+					"Authorization: Envoy ext_authz denied the request (access_token=secret_123)\n"+
+					"Authorization: Envoy ext_authz denied the request (secret=s3cr3t)\n",
+				"Authorization: Envoy ext_authz denied the request (status=403)\n"+
+					"Authorization: Envoy ext_authz denied the request (code=403)\n"+
+					"Authorization: Envoy ext_authz denied the request (status=403, reason=denied)\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]",
+			)
+		})
+
+		t.Run("smaller3_percent_encoded_query_and_fragment_param_names", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"percent_encoded_query_and_fragment_param_keys_masked_without_offset_drift",
+				`level=warn uri="/v1/traces?access%5Ftoken=secret_1&api%5Fkey=ak_2&id%5Ftoken=id_3&refresh%5Ftoken=rt_4&client%5Fsecret=cs_5&%63ode=oc_6&status%5Fcode=403&state=xyz" component=bq`+"\n"+
+					`level=warn uri="/v1/traces?access%255Ftoken=secret_1&%2563ode=oc_2&status%255Fcode=403" component=bq`+"\n"+
+					`{"uri":"/v1/traces?access%5Ftoken=secret_1&api%5Fkey=ak_2#refresh%5Ftoken=rt_4"}`+"\n"+
+					`{"uri":"/v1/traces?access%255Ftoken=secret_1&%2563ode=oc_2"}`+"\n"+
+					`{"uri":"/v1/traces?access_token=sec_part1\\nsec_part2"}`+"\n"+
+					`level=warn uri="/v1/traces?access_token=sec_part1\\rsec_part2&api_key=ak_1\\tak_2" component=bq`+"\n"+
+					`{"msg":"level=warn uri=\"/v1/traces?access%5Ftoken=secret_1&%63ode=oc_6&access%255Ftoken=secret_2#api%5Fkey=ak_2\" component=bq"}`+"\n",
+				`level=warn uri="/v1/traces?access%5Ftoken=[REDACTED]&api%5Fkey=[REDACTED]&id%5Ftoken=[REDACTED]&refresh%5Ftoken=[REDACTED]&client%5Fsecret=[REDACTED]&%63ode=[REDACTED]&status%5Fcode=403&state=xyz" component=bq`+"\n"+
+					`level=warn uri="/v1/traces?access%255Ftoken=[REDACTED]&%2563ode=[REDACTED]&status%255Fcode=403" component=bq`+"\n"+
+					`{"uri":"/v1/traces?access%5Ftoken=[REDACTED]&api%5Fkey=[REDACTED]#refresh%5Ftoken=[REDACTED]"}`+"\n"+
+					`{"uri":"/v1/traces?access%255Ftoken=[REDACTED]&%2563ode=[REDACTED]"}`+"\n"+
+					`{"uri":"/v1/traces?access_token=[REDACTED]"}`+"\n"+
+					`level=warn uri="/v1/traces?access_token=[REDACTED]&api_key=[REDACTED]" component=bq`+"\n"+
+					`{"msg":"level=warn uri=\"/v1/traces?access%5Ftoken=[REDACTED]&%63ode=[REDACTED]&access%255Ftoken=[REDACTED]#api%5Fkey=[REDACTED]\" component=bq"}`,
+			)
+		})
+
+		t.Run("smaller4_linear_backslash_run_in_url_query_scan", func(t *testing.T) {
+			measure := func(n int) int64 {
+				t.Helper()
+				val := "/v1/traces?access_token=tok_val" + strings.Repeat(`\`, n) + `"&api_key=ak_tail`
+				var scanned atomic.Int64
+				prevHook := testURLQueryParamScanBytesHook
+				testURLQueryParamScanBytesHook = func(b int) {
+					scanned.Add(int64(b))
+				}
+				defer func() {
+					testURLQueryParamScanBytesHook = prevHook
+				}()
+				var spans []diagSpan
+				appendSensitiveURLQueryParamSpans(val, 0, func(s, e int) {
+					spans = append(spans, diagSpan{start: s, end: e, kind: diagSpanCred, repl: "[REDACTED]"})
+				})
+				got := applyDiagRedactionSpans(val, spans)
+				if strings.Contains(got, "tok_val") || strings.Contains(got, "ak_tail") {
+					t.Fatalf("backslash run (n=%d) leaked token/api_key", n)
+				}
+				if !strings.Contains(got, "access_token=[REDACTED]"+strings.Repeat(`\`, n)+`"&api_key=[REDACTED]`) {
+					t.Fatalf("backslash run (n=%d) corrupted backslash delimiter", n)
+				}
+				gotScanned := scanned.Load()
+				if gotScanned <= 0 || gotScanned > int64(len(val)+16) {
+					t.Fatalf("backslash run (n=%d) scanned %d bytes, want in (0, %d] (strict O(n))", n, gotScanned, len(val)+16)
+				}
+				return gotScanned
+			}
+			small := measure(2000)
+			large := measure(40000)
+			if large > small*22 {
+				t.Fatalf("backslash run scaled super-linearly: small=%d large=%d (ratio=%.1fx)", small, large, float64(large)/float64(small))
+			}
+		})
+	})
 }
 
 var raceDetectorEnabled = func() bool {

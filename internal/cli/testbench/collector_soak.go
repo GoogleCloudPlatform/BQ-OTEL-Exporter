@@ -15400,7 +15400,7 @@ func looksLikeJSONObjectStart(s string) bool {
 		p++
 	}
 	if p >= len(s) {
-		return false
+		return true
 	}
 	if s[p] == '"' || s[p] == '}' {
 		return true
@@ -20820,6 +20820,112 @@ func looksLikeStrongProseSchemeCredentialToken(tok string) bool {
 	return len(trimmed) >= 20 && (hasUpper || hasDigit || hasBase64Sym || hasHyphen)
 }
 
+// matchBenignParenthesizedAuthProseKV matches short parenthesized diagnostic
+// status/telemetry annotations in authorization refusal prose (e.g.
+// "(status=403)", "(code=403, reason=denied)") while failing closed on
+// credential-bearing keys or secret-shaped values such as "(access_token=...)".
+func matchBenignParenthesizedAuthProseKV(s string, openParenIdx int) (int, bool) {
+	if openParenIdx >= len(s) || s[openParenIdx] != '(' {
+		return 0, false
+	}
+	const maxParenLen = 64
+	limit := min(len(s), openParenIdx+maxParenLen)
+	closeIdx := -1
+	for i := openParenIdx + 1; i < limit; i++ {
+		c := s[i]
+		if c == ')' {
+			closeIdx = i
+			break
+		}
+		if c == '(' || c == '"' || c == '\'' || c == '\\' || c == '\n' || c == '\r' {
+			return 0, false
+		}
+	}
+	if closeIdx <= openParenIdx+1 {
+		return 0, false
+	}
+	inner := strings.TrimSpace(s[openParenIdx+1 : closeIdx])
+	if inner == "" {
+		return 0, false
+	}
+	sawItem := false
+	for part := range strings.FieldsFuncSeq(inner, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == ',' || r == ';'
+	}) {
+		sawItem = true
+		if eq := strings.IndexByte(part, '='); eq > 0 && eq+1 < len(part) && part[eq+1] != '=' {
+			k := part[:eq]
+			v := part[eq+1:]
+			kLow := strings.ToLower(k)
+			safeStatusCode := kLow == "code" && (isHTTPStatusCodeValue(v) || isSafeUnknownSchemeStatusOrProseToken(strings.ToLower(v)))
+			if !isLogfmtFramingOrSafeKey("", kLow) || isCredentialBearingLogfmtKey(k) || (!safeStatusCode && isSensitiveURLQueryParamKey(k)) {
+				return 0, false
+			}
+			if looksLikeStrongProseSchemeCredentialToken(v) {
+				return 0, false
+			}
+			continue
+		}
+		pLow := strings.ToLower(strings.TrimRight(part, ".,;!?"))
+		if !isSafeUnknownSchemeStatusOrProseToken(pLow) && !isNonAuthSchemeProseWord(pLow) {
+			return 0, false
+		}
+	}
+	if !sawItem {
+		return 0, false
+	}
+	return closeIdx + 1, true
+}
+
+// matchCredentialParenthesizedAuthProse checks whether a parenthesized group
+// in authorization refusal prose encloses any credential key or secret-shaped
+// token (e.g. "(status=403, token=xyz123)" or "(access_token=secret_123)"),
+// returning the offset past the closing ')' so the entire group is redacted
+// rather than stopping at an interior comma and leaking later fields.
+func matchCredentialParenthesizedAuthProse(s string, openParenIdx int) (int, bool) {
+	if openParenIdx >= len(s) || s[openParenIdx] != '(' {
+		return 0, false
+	}
+	const maxParenBytes = 512
+	limit := min(len(s), openParenIdx+maxParenBytes)
+	closeIdx := -1
+	for i := openParenIdx + 1; i < limit; i++ {
+		c := s[i]
+		if c == ')' {
+			closeIdx = i
+			break
+		}
+		if c == '\n' || c == '\r' {
+			return 0, false
+		}
+	}
+	if closeIdx <= openParenIdx+1 {
+		return 0, false
+	}
+	inner := strings.TrimSpace(s[openParenIdx+1 : closeIdx])
+	if inner == "" {
+		return 0, false
+	}
+	for part := range strings.FieldsFuncSeq(inner, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == ',' || r == ';'
+	}) {
+		if eq := strings.IndexByte(part, '='); eq > 0 && eq+1 < len(part) && part[eq+1] != '=' {
+			k := part[:eq]
+			v := part[eq+1:]
+			kLow := strings.ToLower(k)
+			safeStatusCode := kLow == "code" && (isHTTPStatusCodeValue(v) || isSafeUnknownSchemeStatusOrProseToken(strings.ToLower(v)))
+			if isCredentialBearingLogfmtKey(k) || (!safeStatusCode && isSensitiveURLQueryParamKey(k)) || looksLikeStrongProseSchemeCredentialToken(v) {
+				return closeIdx + 1, true
+			}
+			continue
+		}
+		if looksLikeStrongProseSchemeCredentialToken(part) {
+			return closeIdx + 1, true
+		}
+	}
+	return 0, false
+}
+
 func scanTrailingCredentialAfterSafeAuthToken(s string, startPos int) (int, bool) {
 	const (
 		maxInterveningProseWords = 8
@@ -20838,6 +20944,19 @@ func scanTrailingCredentialAfterSafeAuthToken(s string, startPos int) (int, bool
 		b := s[pos]
 		if b == '"' || b == '\'' || b == '\\' || b == ')' || b == '}' || b == ']' || b == ';' || b == ',' {
 			break
+		}
+		if b == '(' {
+			if nextPos, ok := matchBenignParenthesizedAuthProseKV(s, pos); ok {
+				proseWords++
+				if proseWords >= maxInterveningProseWords {
+					break
+				}
+				pos = nextPos
+				continue
+			}
+			if credEnd, ok := matchCredentialParenthesizedAuthProse(s, pos); ok {
+				return credEnd, true
+			}
 		}
 		if looksLikeFollowingLogfmtKV(s, pos) {
 			break
@@ -21501,11 +21620,97 @@ func advanceOuterDoubleQuoteState(line string, scanPos, target int, inQuote bool
 	return scanPos, inQuote
 }
 
-func isDirectColonTrailingLogfmtKey(key string, multiSpaceAfterColon bool) bool {
+func hasFollowingKnownLogfmtFramingKV(line string, afterPos, eol int) bool {
+	p := afterPos
+	for p < eol && (line[p] == ' ' || line[p] == '\t') {
+		p++
+	}
+	if p == afterPos || p >= eol {
+		return false
+	}
+	kEnd, inc := scanLogfmtKeyEnd(line, p, eol)
+	if inc || kEnd <= p || kEnd >= eol || line[kEnd] != '=' || isTrailingBase64PaddingEqAt(line, kEnd) {
+		return false
+	}
+	return isLogfmtFramingOrSafeKey("", strings.ToLower(line[p:kEnd]))
+}
+
+// isBenignSingleSpaceDirectColonLogfmtKey reports whether key is a non-version,
+// non-credential lowercase logfmt tag key (e.g. "custom_tag") safe to leave
+// unredacted after a single space following an empty direct-colon header when
+// followed by a known logfmt framing field, rejecting short/digit-bearing keys
+// such as "v1" or "k1".
+func isBenignSingleSpaceDirectColonLogfmtKey(key string) bool {
+	if len(key) < 3 {
+		return false
+	}
+	if key[0] < 'a' || key[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(key); i++ {
+		b := key[i]
+		if (b < 'a' || b > 'z') && b != '_' && b != '-' && b != '.' {
+			return false
+		}
+	}
+	return !isCredentialBearingLogfmtKey(key) && !isSensitiveURLQueryParamKey(key)
+}
+
+// isBenignSingleSpaceDirectColonLogfmtValue reports whether val consists solely
+// of short benign tag words or short numbers (e.g. "foo", "foo bar", "prod",
+// "42") rather than credential-like hex, mixed alpha+digit, secret-prefixed, or
+// high-entropy strings (e.g. "sec123", "sk_live_12345", "AbCdEfGhIjKlMnOp1234",
+// "9f8e7d6c5b4a392817263544").
+func isBenignSingleSpaceDirectColonLogfmtValue(val string) bool {
+	if val == "" {
+		return true
+	}
+	for word := range strings.FieldsSeq(val) {
+		low := strings.ToLower(word)
+		if hasSecretTokenPrefix(low) || isLowerHexToken(low) || looksLikeStrongProseSchemeCredentialToken(word) {
+			return false
+		}
+		hasAlpha := false
+		hasDigit := false
+		hasUpper := false
+		hasLower := false
+		for i := 0; i < len(word); i++ {
+			c := word[i]
+			switch {
+			case c >= 'a' && c <= 'z':
+				hasAlpha = true
+				hasLower = true
+			case c >= 'A' && c <= 'Z':
+				hasAlpha = true
+				hasUpper = true
+			case c >= '0' && c <= '9':
+				hasDigit = true
+			case c == '-' || c == '_' || c == '.':
+			default:
+				return false
+			}
+		}
+		if hasAlpha && hasDigit {
+			return false
+		}
+		if hasDigit && len(word) >= 6 {
+			return false
+		}
+		if hasUpper && hasLower && len(word) >= 8 {
+			return false
+		}
+		if len(word) >= 20 {
+			return false
+		}
+	}
+	return true
+}
+
+func isDirectColonTrailingLogfmtKey(key string, allowNonFramingLogfmt bool) bool {
 	if isLogfmtFramingOrSafeKey("", strings.ToLower(key)) {
 		return true
 	}
-	if !multiSpaceAfterColon || len(key) < 2 {
+	if !allowNonFramingLogfmt || len(key) < 2 {
 		return false
 	}
 	first := key[0]
@@ -21518,7 +21723,7 @@ func isDirectColonTrailingLogfmtKey(key string, multiSpaceAfterColon bool) bool 
 			return false
 		}
 	}
-	return !isCredentialBearingLogfmtKey(key)
+	return !isCredentialBearingLogfmtKey(key) && !isSensitiveURLQueryParamKey(key)
 }
 
 func collectDirectColonAuthTokenSpansAt(line string, lineOffset, schemeStart int, enclosingMasks []diagSpan) []diagSpan {
@@ -21745,14 +21950,36 @@ func collectDirectColonAuthTokenSpansAtWithState(line string, lineOffset, scheme
 				break
 			}
 			// Do not swallow a subsequent logfmt framing/safe field after an empty header
-			// (e.g. "X-Goog-Iap-Jwt-Assertion:  component=bq" or "X-Api-Key:  duration_ms=18").
-			if vEnd < eol && (line[vEnd] == '"' || line[vEnd] == '\'') && len(tok) > 1 && tok[len(tok)-1] == '=' &&
-				isDirectColonTrailingLogfmtKey(tok[:len(tok)-1], multiSpaceAfterColon) {
-				break
+			// (e.g. "X-Goog-Iap-Jwt-Assertion:  component=bq", "X-Api-Key:  duration_ms=18",
+			// or "X-Api-Key: custom_tag=foo component=bq"), while failing closed on
+			// quoted or unquoted secrets like `X-Api-Key: v1="9f8e..." component=bq`.
+			if vEnd < eol && (line[vEnd] == '"' || line[vEnd] == '\'') && len(tok) > 1 && tok[len(tok)-1] == '=' {
+				qEnd := scanDirectColonAuthHeaderTokenEndWithOuterQuote(line[:eol], vEnd, inOuterDoubleQuote)
+				keyPart := tok[:len(tok)-1]
+				quotedInner := ""
+				if qEnd > vEnd+1 {
+					quotedInner, _ = unwrapHTTPAuthQuoteToken(line[vEnd:qEnd])
+				}
+				allowBySingleSpace := qEnd > vEnd &&
+					hasFollowingKnownLogfmtFramingKV(line, qEnd, eol) &&
+					isBenignSingleSpaceDirectColonLogfmtKey(keyPart) &&
+					isBenignSingleSpaceDirectColonLogfmtValue(quotedInner)
+				if isDirectColonTrailingLogfmtKey(keyPart, multiSpaceAfterColon) || allowBySingleSpace {
+					break
+				}
+				if qEnd > vEnd {
+					vEnd = qEnd
+				}
 			}
-			if eq := strings.IndexByte(tok, '='); eq > 0 && eq+1 < len(tok) && tok[eq+1] != '=' &&
-				isDirectColonTrailingLogfmtKey(tok[:eq], multiSpaceAfterColon) {
-				break
+			if eq := strings.IndexByte(tok, '='); eq > 0 && eq+1 < len(tok) && tok[eq+1] != '=' {
+				keyPart := tok[:eq]
+				valPart := tok[eq+1:]
+				allowBySingleSpace := hasFollowingKnownLogfmtFramingKV(line, vEnd, eol) &&
+					isBenignSingleSpaceDirectColonLogfmtKey(keyPart) &&
+					isBenignSingleSpaceDirectColonLogfmtValue(valPart)
+				if isDirectColonTrailingLogfmtKey(keyPart, multiSpaceAfterColon) || allowBySingleSpace {
+					break
+				}
 			}
 		}
 		out = append(out, diagSpan{
@@ -22654,7 +22881,61 @@ func isSafeLogfmtPathOpPrefix(prefix string) bool {
 	return true
 }
 
+func hexNibble(b byte) int {
+	switch {
+	case b >= '0' && b <= '9':
+		return int(b - '0')
+	case b >= 'a' && b <= 'f':
+		return int(b-'a') + 10
+	case b >= 'A' && b <= 'F':
+		return int(b-'A') + 10
+	default:
+		return -1
+	}
+}
+
+// decodePercentASCIIKey decodes valid printable ASCII %XX sequences in a URL
+// query or fragment parameter name (up to 3 passes to handle double-encoded
+// names such as "access%255Ftoken" -> "access_token" and "%2563ode" -> "code")
+// for key classification without mutating output offsets.
+func decodePercentASCIIKey(k string) string {
+	cur := k
+	for range 3 {
+		if strings.IndexByte(cur, '%') < 0 || len(cur) > 96 {
+			return cur
+		}
+		var buf [96]byte
+		n := 0
+		changed := false
+		for i := 0; i < len(cur); {
+			if cur[i] == '%' && i+2 < len(cur) {
+				hi := hexNibble(cur[i+1])
+				lo := hexNibble(cur[i+2])
+				if hi >= 0 && lo >= 0 {
+					b := byte(hi<<4 | lo)
+					if b >= 0x20 && b < 0x7f {
+						buf[n] = b
+						n++
+						i += 3
+						changed = true
+						continue
+					}
+				}
+			}
+			buf[n] = cur[i]
+			n++
+			i++
+		}
+		if !changed {
+			return cur
+		}
+		cur = string(buf[:n])
+	}
+	return cur
+}
+
 func isSensitiveURLQueryParamKey(k string) bool {
+	k = decodePercentASCIIKey(k)
 	if k == "" || isSafeNonSecretTelemetryKey(k) {
 		return false
 	}
@@ -22664,14 +22945,33 @@ func isSensitiveURLQueryParamKey(k string) bool {
 		"cursor_token", "cursor-token", "sync_token", "sync-token",
 		"idempotency_key", "idempotency-key", "cache_key", "cache-key",
 		"sort_key", "sort-key", "partition_key", "partition-key",
-		"primary_key", "primary-key", "foreign_key", "foreign-key":
+		"primary_key", "primary-key", "foreign_key", "foreign-key",
+		"status_code", "status-code", "error_code", "error-code",
+		"http_code", "http-code", "exit_code", "exit-code",
+		"response_code", "response-code", "result_code", "result-code",
+		"reason_code", "reason-code", "return_code", "return-code",
+		"country_code", "country-code", "region_code", "region-code",
+		"currency_code", "currency-code", "language_code", "language-code",
+		"lang_code", "lang-code", "locale_code", "locale-code",
+		"zip_code", "zip-code", "postal_code", "postal-code",
+		"area_code", "area-code", "promo_code", "promo-code",
+		"coupon_code", "coupon-code", "product_code", "product-code",
+		"item_code", "item-code", "sku_code", "sku-code",
+		"project_code", "project-code", "state":
 		return false
 	}
 	if isExplicitStandaloneCredentialLogfmtKey(k) {
 		return true
 	}
 	switch low {
-	case "token", "key", "sig", "signature", "auth",
+	case "code", "auth_code", "auth-code", "authorization_code", "authorization-code",
+		"oauth_code", "oauth-code", "verification_code", "verification-code",
+		"verify_code", "verify-code", "reset_code", "reset-code",
+		"recovery_code", "recovery-code", "backup_code", "backup-code",
+		"invite_code", "invite-code", "device_code", "device-code",
+		"user_code", "user-code", "otp_code", "otp-code", "mfa_code", "mfa-code",
+		"passcode", "pin_code", "pin-code", "otp", "totp", "hotp", "pin",
+		"token", "key", "sig", "signature", "auth",
 		"access_token", "refresh_token", "id_token",
 		"api_key", "apikey", "api-key",
 		"secret", "password", "passwd", "pwd", "client_secret",
@@ -22684,9 +22984,15 @@ func isSensitiveURLQueryParamKey(k string) bool {
 			strings.HasSuffix(low, "_key") || strings.HasSuffix(low, "-key") ||
 			strings.HasSuffix(low, "_secret") || strings.HasSuffix(low, "-secret") ||
 			strings.HasSuffix(low, "_sig") || strings.HasSuffix(low, "-sig") ||
-			strings.HasSuffix(low, "_signature") || strings.HasSuffix(low, "-signature")
+			strings.HasSuffix(low, "_signature") || strings.HasSuffix(low, "-signature") ||
+			strings.HasSuffix(low, "_passcode") || strings.HasSuffix(low, "-passcode") ||
+			strings.HasSuffix(low, "_otp") || strings.HasSuffix(low, "-otp")
 	}
 }
+
+// testURLQueryParamScanBytesHook is an optional test-only hook invoked with the
+// number of bytes inspected by appendSensitiveURLQueryParamSpans. Nil in production.
+var testURLQueryParamScanBytesHook func(int)
 
 // appendSensitiveURLQueryParamSpans scans URL query and fragment parameters
 // inside a retained field value (e.g. uri="/v1/traces?access_token=secret") and
@@ -22699,29 +23005,34 @@ func appendSensitiveURLQueryParamSpans(val string, baseOff int, appendSpan func(
 	if qStart < 0 {
 		return
 	}
+	scannedBytes := 0
 	for pos := qStart + 1; pos < len(val); {
 		for pos < len(val) && (val[pos] == '&' || val[pos] == ';' || val[pos] == '?' || val[pos] == '#') {
+			scannedBytes++
 			pos++
 		}
 		if pos >= len(val) {
 			break
 		}
 		segEnd := pos
+		bsRun := 0
+		nextPos := -1
 		for segEnd < len(val) {
+			scannedBytes++
 			c := val[segEnd]
-			if c == '&' || c == ';' || c == '?' || c == '#' || c == ' ' || c == '\t' || c == '"' || c == '\'' {
+			if c == '\\' {
+				bsRun++
+				segEnd++
+				continue
+			}
+			if bsRun > 0 && (c == '"' || (bsRun%2 == 1 && (c == 'n' || c == 'r' || c == 't'))) {
+				nextPos = segEnd + 1
+				segEnd -= bsRun
 				break
 			}
-			if c == '\\' {
-				k := segEnd
-				for k < len(val) && val[k] == '\\' {
-					k++
-				}
-				if k < len(val) && (val[k] == '"' || val[k] == 'n' || val[k] == 'r' || val[k] == 't') {
-					break
-				}
-				segEnd = k
-				continue
+			bsRun = 0
+			if c == '&' || c == ';' || c == '?' || c == '#' || c == ' ' || c == '\t' || c == '"' || c == '\'' {
+				break
 			}
 			segEnd++
 		}
@@ -22733,11 +23044,18 @@ func appendSensitiveURLQueryParamSpans(val string, baseOff int, appendSpan func(
 				appendSpan(baseOff+pos+eq+1, baseOff+segEnd)
 			}
 		}
+		if nextPos > pos {
+			pos = nextPos
+			continue
+		}
 		if segEnd == pos {
 			pos++
 			continue
 		}
 		pos = segEnd
+	}
+	if testURLQueryParamScanBytesHook != nil {
+		testURLQueryParamScanBytesHook(scannedBytes)
 	}
 }
 
@@ -22954,7 +23272,7 @@ func isSensitiveBareTokensWord(w string) bool {
 		"mint", "minted", "minting", "rotate", "rotated", "rotation",
 		"revoke", "revoked", "revocation", "redeem", "redeemed", "redemption",
 		"exchange", "exchanged", "sent", "sms", "emailed",
-		"identity", "password", "passwd", "passphrase",
+		"identity", "password", "passwd", "passphrase", "pwd", "amr",
 		"secret", "secrets", "credential", "credentials",
 		"mfa", "2fa", "totp", "hotp", "otp", "passcode", "passcodes",
 		"pincode", "pincodes", "pinvalidation", "validatepin", "verifypin",
@@ -23077,6 +23395,8 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 				"change", "changed", "changing", "update", "updated", "updating",
 				"set", "unlock", "unlocked", "unlocking", "lock", "locked",
 				"invalid", "wrong", "incorrect", "bad", "failed", "expired",
+				"method", "amr", "factor", "factors", "type", "grant",
+				"kind", "mode", "mechanism", "scheme", "strategy", "flow",
 				"user", "account", "card", "device", "security", "auth", "login", "mfa", "2fa":
 				return bareTokensCtxDisallow
 			}
@@ -26426,15 +26746,55 @@ func findBalancedJSONMsgContainerEnd(inner string, start int, escapedJSON bool, 
 	return 0, false
 }
 
+func scanURLQueryParamKeyEnd(s string, start int) int {
+	j := start
+	for j < len(s) {
+		c := s[j]
+		if !isASCIIAlnum(c) && c != '_' && c != '-' && c != '.' && c != '%' {
+			break
+		}
+		j++
+	}
+	return j
+}
+
 func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escapedJSON bool, enclosingMasks []diagSpan, bareTokensCtx *bareTokensLineContext) []diagSpan {
 	if strings.IndexByte(inner, '=') < 0 {
 		return nil
 	}
 	containerFailBudget := 4096
 	var spans []diagSpan
+	urlQueryPos := 0
+	inURLQuery := false
+	advanceURLQueryState := func(target int) {
+		for urlQueryPos < target && urlQueryPos < len(inner) {
+			c := inner[urlQueryPos]
+			switch c {
+			case '?', '#':
+				inURLQuery = true
+			case ' ', '\t', '"', '\'', ')', ']', '}':
+				inURLQuery = false
+			case '\\':
+				k := urlQueryPos
+				for k < len(inner) && inner[k] == '\\' {
+					k++
+				}
+				if k < len(inner) && (inner[k] == '"' || ((k-urlQueryPos)%2 == 1 && (inner[k] == 'n' || inner[k] == 'r' || inner[k] == 't'))) {
+					inURLQuery = false
+					urlQueryPos = k + 1
+					continue
+				}
+				urlQueryPos = k
+				continue
+			}
+			urlQueryPos++
+		}
+	}
 	for i := 0; i < len(inner); {
+		advanceURLQueryState(i)
 		b := inner[i]
-		if !isASCIIAlnum(b) && b != '_' {
+		afterQueryDelim := i > 0 && (inner[i-1] == '?' || inner[i-1] == '&' || inner[i-1] == '#' || (inner[i-1] == ';' && inURLQuery))
+		if !isASCIIAlnum(b) && b != '_' && (!afterQueryDelim || b != '%') {
 			i++
 			continue
 		}
@@ -26447,14 +26807,20 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 				continue
 			}
 		}
-		kEnd, incomplete := scanLogfmtKeyEnd(inner, i, len(inner))
+		var kEnd int
+		var incomplete bool
+		if afterQueryDelim {
+			kEnd = scanURLQueryParamKeyEnd(inner, i)
+		} else {
+			kEnd, incomplete = scanLogfmtKeyEnd(inner, i, len(inner))
+		}
 		if incomplete || kEnd <= i || kEnd >= len(inner) || inner[kEnd] != '=' {
 			i++
 			continue
 		}
 		key := inner[i:kEnd]
 		valStart := kEnd + 1
-		isURLQueryCred := i > 0 && (inner[i-1] == '?' || inner[i-1] == '&' || inner[i-1] == '#') && isSensitiveURLQueryParamKey(key)
+		isURLQueryCred := afterQueryDelim && isSensitiveURLQueryParamKey(key)
 		if !isExplicitStandaloneCredentialLogfmtKey(key) && !isURLQueryCred {
 			i = valStart
 			continue
@@ -26471,7 +26837,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 			if inner[valStart] == '[' {
 				mLen, genuine, spoofed := classifyRedactedPrefixAt(inner, valStart)
 				if spoofed && (isEscapedJSONMsgDelim(inner, valStart+mLen, escapedJSON) ||
-					(isURLQueryCred && valStart+mLen < len(inner) && (inner[valStart+mLen] == '#' || inner[valStart+mLen] == '?'))) {
+					(isURLQueryCred && valStart+mLen < len(inner) && (inner[valStart+mLen] == '#' || inner[valStart+mLen] == '?' || inner[valStart+mLen] == ';'))) {
 					genuine = true
 					spoofed = false
 				}
