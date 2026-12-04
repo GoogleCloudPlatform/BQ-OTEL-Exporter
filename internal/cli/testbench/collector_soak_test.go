@@ -72891,6 +72891,143 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			)
 		})
 	})
+
+	t.Run("round3_review_regressions", func(t *testing.T) {
+		t.Run("blocking1_numeric_tokens_fail_closed_on_auth_verification_reset_and_ambiguous", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"auth_verification_reset_leading_zero_and_ambiguous_tokens_redacted",
+				"level=info component=auth tokens=123456\n"+
+					"level=info component=auth tokens=012345\n"+
+					`level=info msg="verification token issued" tokens=654321 component=bq`+"\n"+
+					`level=info msg="verification token issued" tokens=006543 component=bq`+"\n"+
+					`level=info msg="issued password reset token" tokens=000042 component=identity`+"\n"+
+					`level=info msg="issued password reset token" tokens=42 component=identity`+"\n"+
+					"level=info tokens=123456 component=bq\n"+
+					`level=info msg="usage verification" tokens=123456 component=bq`+"\n"+
+					`level=info msg="usage" tokens=000042 component=bq`+"\n"+
+					`level=info msg="rate limit budget" tokens=500 component=bq`+"\n"+
+					"level=info usage.tokens=42 tokens=1500 component=bq\n",
+				"level=info component=auth tokens=[REDACTED]\n"+
+					"level=info component=auth tokens=[REDACTED]\n"+
+					`level=info msg="verification token issued" tokens=[REDACTED] component=bq`+"\n"+
+					`level=info msg="verification token issued" tokens=[REDACTED] component=bq`+"\n"+
+					`level=info msg="issued password reset token" tokens=[REDACTED] component=identity`+"\n"+
+					`level=info msg="issued password reset token" tokens=[REDACTED] component=identity`+"\n"+
+					"level=info tokens=[REDACTED] component=bq\n"+
+					`level=info msg="usage verification" tokens=[REDACTED] component=bq`+"\n"+
+					`level=info msg="usage" tokens=[REDACTED] component=bq`+"\n"+
+					`level=info msg="rate limit budget" tokens=500 component=bq`+"\n"+
+					"level=info usage.tokens=42 tokens=1500 component=bq",
+			)
+		})
+
+		t.Run("blocking2_webhook_capability_url_path_secrets_redacted", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"webhook_capability_urls_redacted_vs_public_verify_and_healthz_preserved",
+				"Authorization: Webhook https://hooks.example.invalid/services/team/channel/EXAMPLE_ONLY\n"+
+					`{"headers":{"Authorization":["Webhook https://hooks.example.invalid/services/team/channel/EXAMPLE_ONLY"]}}`+"\n"+
+					"Authorization:\n  Webhook https://hooks.example.invalid/services/team/channel/EXAMPLE_ONLY\n"+
+					"Authorization: Webhook https://example.com/api/webhooks/123456/AbCdEfGhIjKl\n"+
+					`{"headers":{"Authorization":["Webhook https://example.com/api/webhooks/123456/AbCdEfGhIjKl"]}}`+"\n"+
+					"Authorization: Webhook https://auth.example.com/verify/secret_tok_99\n"+
+					"Authorization: Proxy https://hooks.example.invalid/services/team/channel/EXAMPLE_ONLY\n"+
+					"Authorization: Webhook https://auth.example.com/verify\n"+
+					`{"headers":{"Authorization":["Webhook https://auth.example.com/verify"]}}`+"\n"+
+					"Authorization: Webhook https://auth.example.com/healthz\n",
+				"Authorization: [REDACTED]\n"+
+					`{"headers":{"Authorization":["[REDACTED]"]}}`+"\n"+
+					"Authorization:\n  [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					`{"headers":{"Authorization":["[REDACTED]"]}}`+"\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: Webhook https://auth.example.com/verify\n"+
+					`{"headers":{"Authorization":["Webhook https://auth.example.com/verify"]}}`+"\n"+
+					"Authorization: Webhook https://auth.example.com/healthz",
+			)
+		})
+
+		t.Run("note_a_bare_tokens_context_scan_linear_1024_records", func(t *testing.T) {
+			var totalScanBytes atomic.Int64
+			prevHook := testBareTokensContextScanBytesHook
+			testBareTokensContextScanBytesHook = func(n int) {
+				totalScanBytes.Add(int64(n))
+			}
+			t.Cleanup(func() {
+				testBareTokensContextScanBytesHook = prevHook
+			})
+
+			for _, tc := range []struct {
+				name        string
+				line        string
+				wantContain string
+				wantAbsent  string
+			}{
+				{
+					name:        "1024_json_ambiguous_tokens_redacted_in_single_line_scan",
+					line:        strings.Repeat(`{"msg":"tokens=42"} `, 1024) + "\n",
+					wantContain: `{"msg":"tokens=[REDACTED]"}`,
+					wantAbsent:  `tokens=42`,
+				},
+				{
+					name:        "1024_json_usage_tokens_preserved_in_single_line_scan",
+					line:        strings.Repeat(`{"msg":"usage tokens=42"} `, 1024) + "\n",
+					wantContain: `{"msg":"usage tokens=42"}`,
+					wantAbsent:  `[REDACTED]`,
+				},
+				{
+					name:        "1024_logfmt_ambiguous_tokens_redacted_in_single_line_scan",
+					line:        "level=info " + strings.Repeat("tokens=42 ", 1024) + "\n",
+					wantContain: "tokens=[REDACTED]",
+					wantAbsent:  "tokens=42",
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					totalScanBytes.Store(0)
+					got := sanitizeCollectorDiagnosticsWithExporterID(tc.line, nil, nil)
+					if !strings.Contains(got, tc.wantContain) || strings.Contains(got, tc.wantAbsent) {
+						t.Fatalf("%s: unexpected sanitization result (len=%d)", tc.name, len(got))
+					}
+					scanned := totalScanBytes.Load()
+					lineLen := int64(len(strings.TrimRight(tc.line, "\n")))
+					if scanned <= 0 || scanned > lineLen {
+						t.Fatalf("%s: context scan bytes = %d, want in (0, %d] (single O(N) pass)", tc.name, scanned, lineLen)
+					}
+				})
+			}
+		})
+
+		t.Run("note_b_versioned_service_name_after_status_prose_preserved", func(t *testing.T) {
+			const jwtTok = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig"
+			assertExactParity(
+				t,
+				"versioned_service_identifier_preserved_while_trailing_jwt_redacted",
+				"Authorization: Proxy connection refused by otel-collector-v2\n"+
+					"Authorization: Envoy ext_authz rejected by auth-proxy-v1\n"+
+					"Authorization: Proxy connection refused by otel-collector-v2 "+jwtTok+"\n"+
+					"Authorization: Client tok-1234abcd\n",
+				"Authorization: Proxy connection refused by otel-collector-v2\n"+
+					"Authorization: Envoy ext_authz rejected by auth-proxy-v1\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]",
+			)
+		})
+
+		t.Run("note_c_errno_suffix_precedence_preserves_earliest_os_errno", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"permission_denied_before_retry_and_context_canceled_preserves_original_errno",
+				`level=error msg="reading credentials file: open /sec/k.json: permission denied: retry in 5s: context canceled" component=bq`+"\n"+
+					`{"level":"error","msg":"reading credentials file: open /sec/k.json: permission denied: retry in 5s: context canceled","component":"bq"}`+"\n"+
+					`level=error msg="reading credentials file: open /sec/k.json: permission denied: context deadline exceeded" component=bq`+"\n",
+				`level=error msg="reading credentials file: open [REDACTED]: permission denied: [REDACTED]" component=bq`+"\n"+
+					`{"level":"error","msg":"reading credentials file: open [REDACTED]: permission denied: [REDACTED]","component":"bq"}`+"\n"+
+					`level=error msg="reading credentials file: open [REDACTED]: permission denied: context deadline exceeded" component=bq`,
+			)
+		})
+	})
 }
 
 var raceDetectorEnabled = func() bool {

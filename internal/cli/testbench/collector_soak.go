@@ -14965,11 +14965,51 @@ func canMatchFoldedBearerElementZero(
 }
 
 func isBenignSingleHTTPURLToken(s string) bool {
-	if strings.ContainsAny(s, " \t\r\n?#@") {
+	if strings.ContainsAny(s, " \t\r\n?#@%=") {
 		return false
 	}
 	low := strings.ToLower(s)
-	return strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://")
+	var rest string
+	switch {
+	case strings.HasPrefix(low, "https://"):
+		rest = s[len("https://"):]
+	case strings.HasPrefix(low, "http://"):
+		rest = s[len("http://"):]
+	default:
+		return false
+	}
+	if rest == "" {
+		return false
+	}
+	host := rest
+	path := ""
+	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+		host = rest[:slash]
+		path = rest[slash:]
+	}
+	if host == "" {
+		return false
+	}
+	hostLow := strings.ToLower(host)
+	// Never exempt webhook capability-URL hosts (e.g. hooks.slack.com, hooks.example.invalid).
+	if strings.HasPrefix(hostLow, "hooks.") || strings.Contains(hostLow, ".hooks.") {
+		return false
+	}
+	// Trim at most one trailing slash before matching against explicit public/health
+	// or static verification routes so capability paths (e.g. /services/team/channel/TOKEN)
+	// always fail closed.
+	normPath := strings.ToLower(strings.TrimSuffix(path, "/"))
+	switch normPath {
+	case "", "/verify", "/validate", "/check", "/auth", "/authz", "/authorize",
+		"/health", "/healthz", "/ready", "/readyz", "/live", "/livez",
+		"/status", "/ping", "/metrics", "/jwks", "/jwks.json",
+		"/.well-known/openid-configuration", "/.well-known/jwks.json",
+		"/oauth/token", "/oauth2/token",
+		"/v1/verify", "/v2/verify", "/api/verify", "/api/v1/verify":
+		return true
+	default:
+		return false
+	}
 }
 
 func isBenignNonAuthSchemePhraseInArray(schemeLow, payload string) bool {
@@ -19256,6 +19296,14 @@ func isRealLogfmtPathErrorTarget(key, val string, locs [][]int) (isTarget, safeC
 	return false, false
 }
 
+type bareTokensLineContext uint8
+
+const (
+	bareTokensCtxUncomputed bareTokensLineContext = iota
+	bareTokensCtxDisallow
+	bareTokensCtxAllow
+)
+
 type logfmtCredEvalState struct {
 	line                   string
 	credContext            bool
@@ -19265,6 +19313,7 @@ type logfmtCredEvalState struct {
 	hardUnsafeSpans        []diagSpan
 	framingOnlyUnsafeSpans []diagSpan
 	failClosedCtx          bool
+	bareTokensCtx          bareTokensLineContext
 }
 
 func hasOnlyBearerSepToEOL(line string, idx int) bool {
@@ -19583,12 +19632,12 @@ func looksLikeBase64AuthPayloadTokenForContext(schemeLow, cand string, sawAuthPa
 	if eq == 0 {
 		return false
 	}
-	// Preserve credential-bearing HTTP(S) URLs (e.g. "Webhook https://auth.example.com/verify?api_key=...")
-	// as a single token so they fail closed instead of breaking at the query '='.
+	// Preserve non-benign HTTP(S) URLs (e.g. webhook capability URLs or query/fragment/userinfo
+	// credentials) as a single token so they fail closed instead of breaking at '='.
 	if tokenCount == 0 && !sawAuthParam {
 		lowCand := strings.ToLower(cand)
 		if (strings.HasPrefix(lowCand, "http://") || strings.HasPrefix(lowCand, "https://")) &&
-			strings.ContainsAny(cand, "?#@") {
+			!isBenignSingleHTTPURLToken(cand) {
 			return true
 		}
 	}
@@ -20100,6 +20149,45 @@ func hasSecretTokenPrefix(low string) bool {
 	return false
 }
 
+// isVersionedServiceIdentifier reports whether tok is a lowercase hyphenated
+// service/component name ending in a short version tag (e.g. otel-collector-v2,
+// auth-proxy-v1) without uppercase letters, underscores, secret prefixes, or
+// digits outside the final `-v<1-2 digits>` suffix.
+func isVersionedServiceIdentifier(tok string) bool {
+	if len(tok) < 5 || len(tok) > 64 || strings.IndexByte(tok, '-') < 0 ||
+		strings.ContainsAny(tok, "_.=+/\\:?#@") || hasSecretTokenPrefix(tok) {
+		return false
+	}
+	parts := strings.Split(tok, "-")
+	if len(parts) < 2 {
+		return false
+	}
+	last := parts[len(parts)-1]
+	if len(last) < 2 || len(last) > 3 || last[0] != 'v' {
+		return false
+	}
+	for i := 1; i < len(last); i++ {
+		if last[i] < '0' || last[i] > '9' {
+			return false
+		}
+	}
+	hasWord := false
+	for _, seg := range parts[:len(parts)-1] {
+		if len(seg) < 2 {
+			return false
+		}
+		for i := 0; i < len(seg); i++ {
+			if seg[i] < 'a' || seg[i] > 'z' {
+				return false
+			}
+		}
+		if len(seg) >= 3 {
+			hasWord = true
+		}
+	}
+	return hasWord
+}
+
 func looksLikeStrongProseSchemeCredentialToken(tok string) bool {
 	if inner, quoted := unwrapHTTPAuthQuoteToken(tok); quoted {
 		tok = inner
@@ -20110,7 +20198,8 @@ func looksLikeStrongProseSchemeCredentialToken(tok string) bool {
 	}
 	low := strings.ToLower(trimmed)
 	if isBenignSingleHTTPURLToken(trimmed) ||
-		isSafeUnknownSchemeStatusOrProseToken(low) || isNonAuthSchemeProseWord(low) {
+		isSafeUnknownSchemeStatusOrProseToken(low) || isNonAuthSchemeProseWord(low) ||
+		isVersionedServiceIdentifier(trimmed) {
 		return false
 	}
 	if hasSecretTokenPrefix(low) {
@@ -20119,9 +20208,9 @@ func looksLikeStrongProseSchemeCredentialToken(tok string) bool {
 	if len(trimmed) < 8 {
 		return false
 	}
-	// HTTP(S) URL carrying query, fragment, or userinfo credentials.
+	// Non-benign HTTP(S) URL (capability path, query, fragment, or userinfo credentials).
 	if (strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://")) &&
-		strings.ContainsAny(trimmed, "?#@") {
+		!isBenignSingleHTTPURLToken(trimmed) {
 		return true
 	}
 	// JWT (three dot-separated base64url segments starting with eyJ).
@@ -20258,7 +20347,8 @@ func scanTrailingCredentialAfterSafeAuthToken(s string, startPos int) (int, bool
 			break
 		}
 		tokLow := strings.ToLower(strings.TrimRight(tok, ".,;!?"))
-		isProse := isSafeUnknownSchemeStatusOrProseToken(tokLow) || isNonAuthSchemeProseWord(tokLow)
+		isProse := isSafeUnknownSchemeStatusOrProseToken(tokLow) || isNonAuthSchemeProseWord(tokLow) ||
+			isVersionedServiceIdentifier(strings.TrimRight(tok, ".,;!?"))
 		if !isProse && len(tokLow) > 0 && len(tokLow) <= 20 {
 			allLower := true
 			for k := 0; k < len(tokLow); k++ {
@@ -21888,6 +21978,11 @@ func isPureNumericLogfmtCounter(val string) bool {
 	if len(val) == 0 || len(val) > 15 {
 		return false
 	}
+	// Leading-zero multi-digit integers (e.g. "000042", "012345") are numeric
+	// codes/OTPs rather than telemetry counters.
+	if len(val) > 1 && val[0] == '0' && val[1] != '.' {
+		return false
+	}
 	hasDigit := false
 	hasDot := false
 	for i := 0; i < len(val); i++ {
@@ -21904,7 +21999,20 @@ func isPureNumericLogfmtCounter(val string) bool {
 	return hasDigit
 }
 
-func hasLineRecoveryOrMFATokenContext(line string) bool {
+// testBareTokensContextScanBytesHook is an optional test-only hook invoked with
+// len(line) each time classifyBareTokensLineContext scans a line. Nil in production.
+var testBareTokensContextScanBytesHook func(int)
+
+// classifyBareTokensLineContext fails closed for bare numeric `tokens=<num>`
+// fields: it returns bareTokensCtxAllow ONLY when the line carries positive
+// telemetry/usage/budget/rate-limit/LLM-counter context AND contains no
+// sensitive auth, login, session, verification, reset, issuance, recovery,
+// MFA, OTP, identity, password, credential, or secret wording.
+func classifyBareTokensLineContext(line string) bareTokensLineContext {
+	if testBareTokensContextScanBytesHook != nil {
+		testBareTokensContextScanBytesHook(len(line))
+	}
+	hasPositive := false
 	var prev string
 	for i := 0; i < len(line); {
 		for i < len(line) && !isASCIIAlnum(line[i]) {
@@ -21931,52 +22039,102 @@ func hasLineRecoveryOrMFATokenContext(line string) bool {
 			buf[k] = b
 		}
 		w := string(buf[:wLen])
+		// Sensitive auth/verification/reset/recovery/MFA/secret wording always fails closed.
 		switch w {
-		case "mfa", "2fa", "totp", "hotp", "otp", "passcode", "passcodes",
+		case "auth", "authn", "authz", "authentication", "authorization",
+			"login", "logout", "signin", "signup", "signout",
+			"session", "sessions",
+			"verify", "verified", "verification",
+			"reset", "issued", "issue", "issuance", "issuing",
+			"identity", "password", "passwd", "passphrase",
+			"secret", "secrets", "credential", "credentials",
+			"mfa", "2fa", "totp", "hotp", "otp", "passcode", "passcodes",
 			"pincode", "pincodes", "multifactor", "authenticator", "recovery",
 			"recoverycode", "recoverycodes", "backupcode", "backupcodes",
 			"verificationcode", "verificationcodes", "securitycode", "securitycodes",
-			"onetime", "twofactor", "secondfactor", "mfacode", "mfacodes":
-			return true
+			"onetime", "twofactor", "secondfactor", "mfacode", "mfacodes",
+			"enroll", "enrollment", "challenge", "invite", "invitation",
+			"oauth", "oidc", "saml", "jwt", "bearer", "apikey", "cookie":
+			return bareTokensCtxDisallow
 		}
 		switch prev {
 		case "backup":
 			if w == "code" || w == "codes" || w == "token" || w == "tokens" || w == "key" || w == "keys" {
-				return true
+				return bareTokensCtxDisallow
 			}
-		case "verification", "security", "scratch", "confirmation", "reset", "auth", "login", "signin", "pin":
-			if w == "code" || w == "codes" {
-				return true
+		case "security", "scratch", "confirmation", "pin":
+			if w == "code" || w == "codes" || w == "token" || w == "tokens" {
+				return bareTokensCtxDisallow
+			}
+		case "api":
+			if w == "key" || w == "keys" || w == "token" || w == "tokens" {
+				return bareTokensCtxDisallow
 			}
 		case "one":
 			if w == "time" {
-				return true
+				return bareTokensCtxDisallow
 			}
 		case "two", "multi", "second":
 			if w == "factor" {
-				return true
+				return bareTokensCtxDisallow
+			}
+		}
+		// Positive telemetry / counter / usage / budget / rate-limit context.
+		if !hasPositive {
+			switch w {
+			case "usage", "budget", "ratelimit", "limiter", "bucket", "quota",
+				"prompt", "completion", "remaining", "consumed", "counted",
+				"throughput", "tps", "tpm", "rpm", "llm", "genai", "billing",
+				"cost", "metering", "telemetry", "metrics", "metric",
+				"capacity", "refill", "burst", "tokencount":
+				hasPositive = true
+			}
+			if !hasPositive {
+				switch prev {
+				case "rate":
+					if w == "limit" || w == "limiter" || w == "limited" {
+						hasPositive = true
+					}
+				case "token":
+					if w == "bucket" || w == "count" || w == "budget" || w == "usage" {
+						hasPositive = true
+					}
+				case "gen":
+					if w == "ai" {
+						hasPositive = true
+					}
+				}
 			}
 		}
 		prev = w
 	}
-	return false
+	if hasPositive {
+		return bareTokensCtxAllow
+	}
+	return bareTokensCtxDisallow
 }
 
-func isExemptNumericTokensCounter(line, key, val string) bool {
+func isExemptNumericTokensCounterCached(line string, cache *bareTokensLineContext, key, val string) bool {
 	if !isBareTokensCounterLogfmtKey(key) || !isPureNumericLogfmtCounter(val) {
 		return false
 	}
-	if strings.EqualFold(key, "tokens") && hasLineRecoveryOrMFATokenContext(line) {
-		return false
+	if !strings.EqualFold(key, "tokens") {
+		return true
 	}
-	return true
+	if cache != nil {
+		if *cache == bareTokensCtxUncomputed {
+			*cache = classifyBareTokensLineContext(line)
+		}
+		return *cache == bareTokensCtxAllow
+	}
+	return classifyBareTokensLineContext(line) == bareTokensCtxAllow
 }
 
 func (s *logfmtCredEvalState) evalUnquotedField(key string, valStart, vEnd int) {
 	val := s.line[valStart:vEnd]
 	trailingBearer := isTrailingHTTPAuthBearerKey(key, s.credContext) && isTrailingBearerKeywordToEOL(s.line, valStart, vEnd)
 	if !s.credContext {
-		if isExemptNumericTokensCounter(s.line, key, val) {
+		if isExemptNumericTokensCounterCached(s.line, &s.bareTokensCtx, key, val) {
 			return
 		}
 		if (isExplicitStandaloneCredentialLogfmtKey(key) && !trailingBearer) ||
@@ -22334,15 +22492,16 @@ type pathErrorPartialErrno struct {
 }
 
 type pathErrorErrnoSegCache struct {
-	colons         []int
-	recColons      []int
-	osErrnoPartial []pathErrorPartialErrno
+	colons              []int
+	recColons           []int
+	osErrnoPartial      []pathErrorPartialErrno
+	tailNonOSErrnoColon int
 }
 
 func buildPathErrorErrnoSegCache(line string, scanBase, segEnd int) *pathErrorErrnoSegCache {
 	scanBase = max(0, min(scanBase, segEnd))
 	if segEnd-scanBase < 2 || !strings.Contains(line[scanBase:segEnd], ": ") {
-		return &pathErrorErrnoSegCache{}
+		return &pathErrorErrnoSegCache{tailNonOSErrnoColon: -1}
 	}
 	var colons []int
 	for off := scanBase; off < segEnd; {
@@ -22355,14 +22514,19 @@ func buildPathErrorErrnoSegCache(line string, scanBase, segEnd int) *pathErrorEr
 		off = abs + 2
 	}
 	if len(colons) == 0 {
-		return &pathErrorErrnoSegCache{}
+		return &pathErrorErrnoSegCache{tailNonOSErrnoColon: -1}
 	}
 	var recDesc []int
 	var partialDesc []pathErrorPartialErrno
+	tailNonOSErrnoColon := -1
 	m := len(colons)
 	tail := line[colons[m-1]+2 : segEnd]
 	if tail != "" && isRecognizedErrnoSuffix(tail) {
 		recDesc = append(recDesc, colons[m-1])
+		tailLow := strings.ToLower(strings.Join(strings.Fields(strings.TrimRight(tail, ".;!")), " "))
+		if !isRecognizedOSSyscallErrno(tailLow) {
+			tailNonOSErrnoColon = colons[m-1]
+		}
 	}
 	nextUnsafeColon := -1
 	if !isSafeWrappedAfterOSSyscallErrno(tail) {
@@ -22392,9 +22556,10 @@ func buildPathErrorErrnoSegCache(line string, scanBase, segEnd int) *pathErrorEr
 	slices.Reverse(recDesc)
 	slices.Reverse(partialDesc)
 	return &pathErrorErrnoSegCache{
-		colons:         colons,
-		recColons:      recDesc,
-		osErrnoPartial: partialDesc,
+		colons:              colons,
+		recColons:           recDesc,
+		osErrnoPartial:      partialDesc,
+		tailNonOSErrnoColon: tailNonOSErrnoColon,
 	}
 }
 
@@ -22412,15 +22577,17 @@ func (c *pathErrorErrnoSegCache) queryWithPartialTail(line string, pathStart int
 		return -1, -1, false
 	}
 	rIdx, _ := slices.BinarySearch(c.recColons, firstAbs)
-	if rIdx < len(c.recColons) {
-		return c.recColons[rIdx] - pathStart, -1, true
-	}
 	pIdx, _ := slices.BinarySearchFunc(c.osErrnoPartial, firstAbs, func(e pathErrorPartialErrno, target int) int {
 		return cmp.Compare(e.colonAbs, target)
 	})
-	if pIdx < len(c.osErrnoPartial) {
+	hasRec := rIdx < len(c.recColons)
+	hasPartial := pIdx < len(c.osErrnoPartial)
+	if hasPartial && (!hasRec || (c.osErrnoPartial[pIdx].colonAbs < c.recColons[rIdx] && c.recColons[rIdx] == c.tailNonOSErrnoColon)) {
 		ent := c.osErrnoPartial[pIdx]
 		return ent.colonAbs - pathStart, ent.unsafeTailStartAbs - pathStart, true
+	}
+	if hasRec {
+		return c.recColons[rIdx] - pathStart, -1, true
 	}
 	return -1, -1, false
 }
@@ -25063,7 +25230,7 @@ func collectYAMLCredentialLineSpans(line string, lineOffset int, enclosingMasks 
 	if val == "[REDACTED]" || val == "[REDACTED_PRIVATE_KEY]" || isSafeYAMLPlaceholderScalar(val) {
 		return nil
 	}
-	if isExemptNumericTokensCounter(line, key, val) {
+	if isExemptNumericTokensCounterCached(line, nil, key, val) {
 		return nil
 	}
 	switch strings.ToLower(val) {
@@ -25197,7 +25364,7 @@ func findBalancedJSONMsgContainerEnd(inner string, start int, escapedJSON bool, 
 	return 0, false
 }
 
-func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escapedJSON bool, enclosingMasks []diagSpan) []diagSpan {
+func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escapedJSON bool, enclosingMasks []diagSpan, bareTokensCtx *bareTokensLineContext) []diagSpan {
 	if strings.IndexByte(inner, '=') < 0 {
 		return nil
 	}
@@ -25447,7 +25614,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 		if vEnd > valStart {
 			val := inner[valStart:vEnd]
 			if val != "[REDACTED]" && val != "[REDACTED_PRIVATE_KEY]" &&
-				!isExemptNumericTokensCounter(line, key, val) {
+				!isExemptNumericTokensCounterCached(line, bareTokensCtx, key, val) {
 				spans = append(spans, diagSpan{
 					start: baseOff + valStart,
 					end:   baseOff + vEnd,
@@ -25466,6 +25633,7 @@ func collectJSONLogMessageKVSecretSpansInLine(line string, lineOffset int, enclo
 		return nil
 	}
 	eol := stripSingleTrailingCR(line, len(line))
+	bareTokensCtx := bareTokensCtxUncomputed
 	var spans []diagSpan
 	for pos := 0; pos < eol; {
 		rel := strings.IndexByte(line[pos:eol], ':')
@@ -25512,14 +25680,14 @@ func collectJSONLogMessageKVSecretSpansInLine(line string, lineOffset int, enclo
 			valStart := valOpen + 2
 			closeRel := findClosingJSONEscapedQuote(line[valStart:eol])
 			if closeRel < 0 {
-				if kvSpans := collectKVSecretSpansInJSONMsgSlice(line, line[valStart:eol], lineOffset+valStart, true, enclosingMasks); len(kvSpans) > 0 {
+				if kvSpans := collectKVSecretSpansInJSONMsgSlice(line, line[valStart:eol], lineOffset+valStart, true, enclosingMasks, &bareTokensCtx); len(kvSpans) > 0 {
 					spans = append(spans, kvSpans...)
 				}
 				pos = eol
 				continue
 			}
 			valEnd := valStart + closeRel
-			if kvSpans := collectKVSecretSpansInJSONMsgSlice(line, line[valStart:valEnd], lineOffset+valStart, true, enclosingMasks); len(kvSpans) > 0 {
+			if kvSpans := collectKVSecretSpansInJSONMsgSlice(line, line[valStart:valEnd], lineOffset+valStart, true, enclosingMasks, &bareTokensCtx); len(kvSpans) > 0 {
 				spans = append(spans, kvSpans...)
 			}
 			pos = max(pos, valEnd+2)
@@ -25531,14 +25699,14 @@ func collectJSONLogMessageKVSecretSpansInLine(line string, lineOffset int, enclo
 		valStart := valOpen + 1
 		closeRel := findClosingDoubleQuoteOnLine(line[valStart:eol])
 		if closeRel < 0 {
-			if kvSpans := collectKVSecretSpansInJSONMsgSlice(line, line[valStart:eol], lineOffset+valStart, false, enclosingMasks); len(kvSpans) > 0 {
+			if kvSpans := collectKVSecretSpansInJSONMsgSlice(line, line[valStart:eol], lineOffset+valStart, false, enclosingMasks, &bareTokensCtx); len(kvSpans) > 0 {
 				spans = append(spans, kvSpans...)
 			}
 			pos = eol
 			continue
 		}
 		valEnd := valStart + closeRel
-		if kvSpans := collectKVSecretSpansInJSONMsgSlice(line, line[valStart:valEnd], lineOffset+valStart, false, enclosingMasks); len(kvSpans) > 0 {
+		if kvSpans := collectKVSecretSpansInJSONMsgSlice(line, line[valStart:valEnd], lineOffset+valStart, false, enclosingMasks, &bareTokensCtx); len(kvSpans) > 0 {
 			spans = append(spans, kvSpans...)
 		}
 		pos = max(pos, valEnd+1)
