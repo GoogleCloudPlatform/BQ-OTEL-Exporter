@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking Go API change (`Config.QueueSettings.StorageID`)**: Updating OpenTelemetry Collector dependencies to `v0.166.0` / `v1.72.0` changes `exporterhelper.QueueBatchConfig.StorageID` (exposed via `Config.QueueSettings`, `config.go`) from `*component.ID` to `configoptional.Optional[configstorage.ID]` (`go.opentelemetry.io/collector/config/configoptional`, `go.opentelemetry.io/collector/config/configstorage`). YAML configurations (`sending_queue.storage`) are unchanged; Go callers must migrate programmatic assignments from `q.StorageID = &id` / `q.StorageID = nil` to `q.StorageID = configoptional.Some(configstorage.ID(id))` / `q.StorageID = configoptional.None[configstorage.ID]()`, and read values via `q.StorageID.HasValue()` / `q.StorageID.Get().ComponentID()` (#220, #235).
+
 ## [0.2.0] - 2026-12-01
 
 - Pre-1.0 library release (`v0.2.0`) shipping the frozen `v1.0.0` BigQuery table contract, table layout and search-index options, Helm autoscaling and persistence templates, streaming protowire encoders and trimming Collector manifests, and updated `open-telemetry/opentelemetry-collector-contrib` alignment (`metadata.yaml` component stability remains `development`).
