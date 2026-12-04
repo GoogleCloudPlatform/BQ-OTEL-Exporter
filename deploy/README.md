@@ -160,7 +160,8 @@ the legacy workspace after the soak window never deletes them:
 2. **Shared `kms_key_name` (single-owner handoff)**: If both workspaces intentionally share one `kms_key_name`, treat `google_kms_crypto_key_iam_member.bq_encryptor[0]` as single-owner: before running `terraform destroy` on the legacy workspace, detach the grant from legacy state and confirm (or import) ownership in the `v1` workspace (or manage the KMS IAM binding outside both workspaces):
 
 ```bash
-terraform state rm 'google_kms_crypto_key_iam_member.bq_encryptor[0]'
+# After selecting the legacy workspace (for example: terraform -chdir=deploy/terraform workspace select <legacy-workspace>):
+terraform -chdir=deploy/terraform state rm 'google_kms_crypto_key_iam_member.bq_encryptor[0]'
 ```
 
 ## Persistent Queue
@@ -261,7 +262,7 @@ terraform -chdir=deploy/terraform apply \
 ```
 
 Terraform also grants the BigQuery encryption service agent
-`roles/cloudkms.cryptoKeyEncrypterDecrypter` on the key automatically (`google_kms_crypto_key_iam_member.bq_encryptor[0]`). When running two workspaces side by side in the same project, either pass a distinct `kms_key_name` for the new workspace or hand off ownership cleanly (`terraform state rm 'google_kms_crypto_key_iam_member.bq_encryptor[0]'` on legacy state before `terraform destroy`; see [Side-by-Side Workspaces in One GCP Project](#side-by-side-workspaces-in-one-gcp-project)). When `kms_key_name` is empty (the default), the dataset uses Google-managed encryption.
+`roles/cloudkms.cryptoKeyEncrypterDecrypter` on the key automatically (`google_kms_crypto_key_iam_member.bq_encryptor[0]`). When running two workspaces side by side in the same project, either pass a distinct `kms_key_name` for the new workspace or hand off ownership cleanly (`terraform -chdir=deploy/terraform state rm 'google_kms_crypto_key_iam_member.bq_encryptor[0]'` on legacy state before `terraform destroy`; see [Side-by-Side Workspaces in One GCP Project](#side-by-side-workspaces-in-one-gcp-project)). When `kms_key_name` is empty (the default), the dataset uses Google-managed encryption.
 
 ### Max Staleness
 
