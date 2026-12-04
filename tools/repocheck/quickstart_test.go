@@ -30,75 +30,91 @@ import (
 const quickstartRelPath = "docs/quickstart.md"
 
 var (
-	markdownLinkRE            = regexp.MustCompile(`!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)`)
-	htmlAnchorIDRE            = regexp.MustCompile(`<a\s+(?:id|name)="([^"]+)"`)
-	tfVarDeclRE               = regexp.MustCompile(`(?m)^variable\s+"([A-Za-z0-9_]+)"\s*\{`)
-	tfVarUsageRE              = regexp.MustCompile(`(?:^|[\s(` + "`" + `])-var(?:=|\s+)(?:"|')?([A-Za-z0-9_]+)=`)
-	helmSetUsageRE            = regexp.MustCompile(`--set(?:\s+|=)([A-Za-z0-9_.-]+)=`)
-	cliGoRunCmdRE             = regexp.MustCompile(`go\s+run\s+\./(cmd/bq-[a-z-]+)\b(.*)$`)
-	cliFlagTokenRE            = regexp.MustCompile(`(?:^|[\s(` + "`" + `])--?([a-z][a-z0-9-]*)(?:=|\b)`)
-	cdDeployTerraform         = regexp.MustCompile(`(?m)^\s*cd\s+deploy/terraform\b`)
-	validateChecksArg         = regexp.MustCompile(`-checks=([a-z,-]+)`)
-	fencedCodeHeaderRE        = regexp.MustCompile("^```([A-Za-z0-9_-]*)\\s*$")
-	collectorImageRefRE       = regexp.MustCompile(`ghcr\.io/googlecloudplatform/bq-otel-collector(?::([^\s` + "`" + `"'();]+))?`)
-	heredocStartRE            = regexp.MustCompile(`<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)(['"]?)`)
-	jsonTraceIDVarRE          = regexp.MustCompile(`"traceId"\s*:\s*"(\$[A-Za-z_][A-Za-z0-9_]*)"`)
-	jsonSpanIDVarRE           = regexp.MustCompile(`"spanId"\s*:\s*"(\$[A-Za-z_][A-Za-z0-9_]*)"`)
-	bqTraceIDParamRE          = regexp.MustCompile(`--parameter(?:=|\s+)"?trace_id:(?:(?i:STRING))?:(\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)"?`)
-	bqSpanIDParamRE           = regexp.MustCompile(`--parameter(?:=|\s+)"?span_id:(?:(?i:STRING))?:(\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)"?`)
-	bqParamToggleRE           = regexp.MustCompile(`(--parameter(?:=|\s+)"?(?:trace_id|span_id):)(?:(?i:STRING))?(:(\$\{?(?:SPAN_TRACE_ID|SPAN_ID|LOG_TRACE_ID|LOG_SPAN_ID)\}?)"?)`)
-	bqParamSepToggleRE        = regexp.MustCompile(`--parameter(=| )"`)
-	bucketPreexistRE          = regexp.MustCompile(`(?i)(must\s+(already\s+)?exist|already\s+exists?|pre-?exist(?:ing)?|existing\s+[^.\n]*bucket|create\s+(?:a|the)\s+[^.\n]*bucket\s+first)`)
-	trackBAutoCreateRE        = regexp.MustCompile(`(?m)^    auto_create:\n(?:      [^\n]*\n)+`)
-	otlpURLVarUsageRE         = regexp.MustCompile(`\$\{?OTLP_HTTP_URL\}?/`)
-	otlpURLDefaultRE          = regexp.MustCompile(`(?m)^(?:export\s+)?OTLP_HTTP_URL="?\$\{OTLP_HTTP_URL:-http://localhost:4318\}"?\s*$`)
-	guardedAuthArgsRE         = regexp.MustCompile(`\$\{AUTH_ARGS\[@\]\+"\$\{AUTH_ARGS\[@\]\}"\}`)
-	unguardedAuthArgsRE       = regexp.MustCompile(`(?:^|\s)"\$\{AUTH_ARGS\[@\]\}"(?:\s|$)`)
-	curlDataBinaryRE          = regexp.MustCompile(`(?:^|\s)--data-binary(?:\s+|=)@-(?:\s|$)`)
-	sqlStartTimeColRE         = regexp.MustCompile(`\bstart_time\b`)
-	sqlTimestampColRE         = regexp.MustCompile(`\btimestamp\b`)
-	sqlTraceIDPredRE          = regexp.MustCompile(`\btrace_id\s*=\s*@trace_id\b`)
-	sqlSpanIDPredRE           = regexp.MustCompile(`\bspan_id\s*=\s*@span_id\b`)
-	bareTFCommandRE           = regexp.MustCompile(`(?m)^\s*terraform\s+(init|apply|state)\b`)
-	inlineCodeSpanRE          = regexp.MustCompile("`([^`\\n]+)`")
-	bareInlineTFCommandRE     = regexp.MustCompile(`(?:^|[\s;&|])terraform\s+(?:init\b|state\s+[a-z]+\b|apply\s+\S)`)
-	imperativeBareInlineTFRE  = regexp.MustCompile("(?i)\\brun\\s+`terraform\\s+(?:apply|plan|destroy|validate|output)\\b[^`\\n]*`")
-	shellVarAssignRE          = regexp.MustCompile(`([A-Z][A-Z0-9_]*)=([^;\n]+)`)
-	shellVarTokenRE           = regexp.MustCompile(`\$\{?[A-Z][A-Z0-9_]*\}?`)
-	gcloudRunProxyCmdRE       = regexp.MustCompile("gcloud run services proxy [^`\\n]+--port=4318")
-	hexIDRE                   = regexp.MustCompile(`^[0-9a-f]+$`)
-	gkeProjectAssignRE        = regexp.MustCompile(`(?m)^\s*(?:export\s+)?GKE_PROJECT=`)
-	gkeProjectUnconditionalBQ = regexp.MustCompile(`(?m)^\s*(?:export\s+)?GKE_PROJECT=["']?\$\{?BQ_PROJECT\}?["']?(?:\s*#.*)?\s*$`)
-	smokeLogURLRE             = regexp.MustCompile(`"\$\{?OTLP_HTTP_URL\}?/v1/logs"`)
-	smokeLogDataBinaryRE      = regexp.MustCompile(`--data-binary @- ("\$\{?OTLP_HTTP_URL\}?/v1/logs")`)
-	smokeLogHeredocRE         = regexp.MustCompile(`("\$\{?OTLP_HTTP_URL\}?/v1/logs")\s+<<EOF`)
-	smokeLogQueryBlockRE      = regexp.MustCompile(`(?m)^(?:#[^\n]*\n)?bq query[^\n]*\\\n[^\n]*\$LOG_TRACE_ID[^\n]*\\\n[^\n]*otel_logs_dedup[^\n]*\n`)
-	smokeOTLPDefaultLineRE    = regexp.MustCompile(`(?m)^(?:export\s+)?OTLP_HTTP_URL=[^\n]*\n`)
-	gkeRoleArgRE              = regexp.MustCompile(`--role(?:=|\s+)roles/iam\.workloadIdentityUser`)
-	gkeProjectPoolRE          = regexp.MustCompile(`\$\{?GKE_PROJECT\}?\.svc\.id\.goog`)
-	gkeProjectAssignLineRE    = regexp.MustCompile(`(?m)^[ \t]*(?:export\s+)?GKE_PROJECT=[^\n]*\n`)
-	bqLogSpanIDParamRE        = regexp.MustCompile(`--parameter(?:=|\s+)"?span_id:(?:(?i:STRING))?:\$\{?LOG_SPAN_ID\}?"?`)
-	composeForegroundLineRE   = regexp.MustCompile(`(?m)^  [^\n]*(?:foreground|second shell)[^\n]*\n`)
-	bashOnlySyntaxRE          = regexp.MustCompile(`(?:\b[A-Za-z_][A-Za-z0-9_]*=\(|\$\{[A-Za-z_][A-Za-z0-9_]*\[@\]|\[\[\s|\bset\b[^\n]*pipefail)`)
-	standaloneLogsOnlyScopeRE = regexp.MustCompile(`(?i)(?:(?:standalone|docker\s+compose|compose)(?:[^.\n]|\.\S)*logs-only|logs-only(?:[^.\n]|\.\S)*(?:standalone|docker\s+compose|compose))`)
-	dockerComposeUpCmdRE      = regexp.MustCompile(`(?i)\bdocker(?:\s+compose|-compose)\b[^\n]*\bup\b`)
-	composeUpDetachFlagRE     = regexp.MustCompile(`(\bdocker(?:\s+compose|-compose)[^\n]*\bup\b)(?:\s+(?:-d|--detach(?:=true)?))?`)
-	wordTracesRE              = regexp.MustCompile(`(?i)\btraces\b`)
-	wordLogsRE                = regexp.MustCompile(`(?i)\blogs\b`)
-	wordMetricsRE             = regexp.MustCompile(`(?i)\bmetrics\b`)
-	allThreeSignalsRE         = regexp.MustCompile(`(?i)\ball\s+three\s+(?:signal\s+)?(?:pipelines?|tables?)`)
-	helmWordRE                = regexp.MustCompile(`(?i)\bhelm\b`)
-	signalsLogsFlagRE         = regexp.MustCompile(`(?i)--?signals(?:=|\s+)(?:["']?)logs(?:["']?)(?:,(?:\s|$)|[^,\w]|$)`)
-	signalsConjSplitRE        = regexp.MustCompile(`(?i),\s*(?:but|however|whereas|while|and)\b|\b(?:but|however|whereas)\b`)
-	skipVerbRE                = regexp.MustCompile(`(?i)\b(?:skip|omit)\b`)
-	negationBeforeVerbRE      = regexp.MustCompile(`(?i)\b(?:never|do\s+not|don't|must\s+not|mustn't|should\s+not|shouldn't|cannot|can't|not(?:\s+to)?)\s+$`)
-	negatedSignalsLogsRE      = regexp.MustCompile(`(?i)(?:\b(?:never|do\s+not|don't|must\s+not|mustn't|should\s+not|shouldn't|avoid|not\s+to)\s+(?:(?:use|add|pass|run|set|include|specify)\s+)?[^.\n;]*--?signals(?:=|\s+)(?:["']?)logs(?:["']?)(?:,(?:\s|$)|[^,\w]|$)|--?signals(?:=|\s+)(?:["']?)logs(?:["']?)(?:,(?:\s|$)|[^,\w]|$)[^.\n;]*\b(?:does\s+not|doesn't|do\s+not|don't)\s+apply\s+to\s+helm\b)`)
-	notForHelmRE              = regexp.MustCompile(`(?i)\bnot\s+(?:for|on|with)\s+helm\b`)
-	negatedTargetRE           = regexp.MustCompile(`(?i)\b(?:never|do\s+not|don't|must\s+not|should\s+not|except)\b`)
-	nonHelmSkipTargetRE       = regexp.MustCompile(`(?i)\b(?:standalone|compose|docker\s+compose|auto_create\s+sandbox|logs-only\s+sandbox)\b`)
-	negativeThreeSignalsRE    = regexp.MustCompile(`(?i)(?:\bonly\s+logs\b|\blogs[\s-]+only\b|\b(?:not|no|without|never|drops?|skips?|omits?|disables?|excludes?)\b[^.\n;]*(?:\btraces\b|\bmetrics\b))`)
-	helmInstallLineRE         = regexp.MustCompile(`helm\s+(?:upgrade\s+--install|install)[^\n]*deploy/helm/bigquery-otel-collector`)
-	parentheticalRE           = regexp.MustCompile(`\([^()\n]*\)`)
+	markdownLinkRE             = regexp.MustCompile(`!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)`)
+	htmlAnchorIDRE             = regexp.MustCompile(`<a\s+(?:id|name)="([^"]+)"`)
+	tfVarDeclRE                = regexp.MustCompile(`(?m)^variable\s+"([A-Za-z0-9_]+)"\s*\{`)
+	tfVarUsageRE               = regexp.MustCompile(`(?:^|[\s(` + "`" + `])-var(?:=|\s+)(?:"|')?([A-Za-z0-9_]+)=`)
+	helmSetUsageRE             = regexp.MustCompile(`--set(?:\s+|=)([A-Za-z0-9_.-]+)=`)
+	cliGoRunCmdRE              = regexp.MustCompile(`go\s+run\s+\./(cmd/bq-[a-z-]+)\b(.*)$`)
+	cliFlagTokenRE             = regexp.MustCompile(`(?:^|[\s(` + "`" + `])--?([a-z][a-z0-9-]*)(?:=|\b)`)
+	cdDeployTerraform          = regexp.MustCompile(`(?m)^\s*cd\s+deploy/terraform\b`)
+	validateChecksArg          = regexp.MustCompile(`-checks=([a-z,-]+)`)
+	fencedCodeHeaderRE         = regexp.MustCompile("^```([A-Za-z0-9_-]*)\\s*$")
+	collectorImageRefRE        = regexp.MustCompile(`ghcr\.io/googlecloudplatform/bq-otel-collector(?::([^\s` + "`" + `"'();]+))?`)
+	heredocStartRE             = regexp.MustCompile(`<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)(['"]?)`)
+	jsonTraceIDVarRE           = regexp.MustCompile(`"traceId"\s*:\s*"(\$[A-Za-z_][A-Za-z0-9_]*)"`)
+	jsonSpanIDVarRE            = regexp.MustCompile(`"spanId"\s*:\s*"(\$[A-Za-z_][A-Za-z0-9_]*)"`)
+	bqTraceIDParamRE           = regexp.MustCompile(`--parameter(?:=|\s+)"?trace_id:(?:(?i:STRING))?:(\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)"?`)
+	bqSpanIDParamRE            = regexp.MustCompile(`--parameter(?:=|\s+)"?span_id:(?:(?i:STRING))?:(\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)"?`)
+	bqParamToggleRE            = regexp.MustCompile(`(--parameter(?:=|\s+)"?(?:trace_id|span_id):)(?:(?i:STRING))?(:(\$\{?(?:SPAN_TRACE_ID|SPAN_ID|LOG_TRACE_ID|LOG_SPAN_ID)\}?)"?)`)
+	bqParamSepToggleRE         = regexp.MustCompile(`--parameter(=| )"`)
+	bucketPreexistRE           = regexp.MustCompile(`(?i)(must\s+(already\s+)?exist|already\s+exists?|pre-?exist(?:ing)?|existing\s+[^.\n]*bucket|create\s+(?:a|the)\s+[^.\n]*bucket\s+first)`)
+	trackBAutoCreateRE         = regexp.MustCompile(`(?m)^    auto_create:\n(?:      [^\n]*\n)+`)
+	otlpURLVarUsageRE          = regexp.MustCompile(`\$\{?OTLP_HTTP_URL\}?/`)
+	otlpURLDefaultRE           = regexp.MustCompile(`(?m)^(?:export\s+)?OTLP_HTTP_URL="?\$\{OTLP_HTTP_URL:-http://localhost:4318\}"?\s*$`)
+	guardedAuthArgsRE          = regexp.MustCompile(`\$\{AUTH_ARGS\[@\]\+"\$\{AUTH_ARGS\[@\]\}"\}`)
+	unguardedAuthArgsRE        = regexp.MustCompile(`(?:^|\s)"\$\{AUTH_ARGS\[@\]\}"(?:\s|$)`)
+	curlDataBinaryRE           = regexp.MustCompile(`(?:^|\s)--data-binary(?:\s+|=)@-(?:\s|$)`)
+	sqlStartTimeColRE          = regexp.MustCompile(`\bstart_time\b`)
+	sqlTimestampColRE          = regexp.MustCompile(`\btimestamp\b`)
+	sqlTraceIDPredRE           = regexp.MustCompile(`\btrace_id\s*=\s*@trace_id\b`)
+	sqlSpanIDPredRE            = regexp.MustCompile(`\bspan_id\s*=\s*@span_id\b`)
+	bareTFCommandRE            = regexp.MustCompile(`(?m)^\s*terraform\s+(init|apply|state)\b`)
+	inlineCodeSpanRE           = regexp.MustCompile("`([^`\\n]+)`")
+	bareInlineTFCommandRE      = regexp.MustCompile(`(?:^|[\s;&|])terraform\s+(?:init\b|state\s+[a-z]+\b|apply\s+\S)`)
+	imperativeBareInlineTFRE   = regexp.MustCompile("(?i)\\brun\\s+`terraform\\s+(?:apply|plan|destroy|validate|output)\\b[^`\\n]*`")
+	shellVarAssignRE           = regexp.MustCompile(`([A-Z][A-Z0-9_]*)=([^;\n]+)`)
+	shellVarTokenRE            = regexp.MustCompile(`\$\{?[A-Z][A-Z0-9_]*\}?`)
+	gcloudRunProxyCmdRE        = regexp.MustCompile("gcloud run services proxy [^`\\n]+--port=4318")
+	hexIDRE                    = regexp.MustCompile(`^[0-9a-f]+$`)
+	gkeProjectAssignRE         = regexp.MustCompile(`(?m)^\s*(?:export\s+)?GKE_PROJECT=`)
+	gkeProjectUnconditionalBQ  = regexp.MustCompile(`(?m)^\s*(?:export\s+)?GKE_PROJECT=["']?\$\{?BQ_PROJECT\}?["']?(?:\s*#.*)?\s*$`)
+	smokeLogURLRE              = regexp.MustCompile(`"\$\{?OTLP_HTTP_URL\}?/v1/logs"`)
+	smokeLogDataBinaryRE       = regexp.MustCompile(`--data-binary @- ("\$\{?OTLP_HTTP_URL\}?/v1/logs")`)
+	smokeLogHeredocRE          = regexp.MustCompile(`("\$\{?OTLP_HTTP_URL\}?/v1/logs")\s+<<EOF`)
+	smokeLogQueryBlockRE       = regexp.MustCompile(`(?m)^(?:#[^\n]*\n)?bq query[^\n]*\\\n[^\n]*\$LOG_TRACE_ID[^\n]*\\\n[^\n]*otel_logs_dedup[^\n]*\n`)
+	smokeOTLPDefaultLineRE     = regexp.MustCompile(`(?m)^(?:export\s+)?OTLP_HTTP_URL=[^\n]*\n`)
+	gkeRoleArgRE               = regexp.MustCompile(`--role(?:=|\s+)roles/iam\.workloadIdentityUser`)
+	gkeProjectPoolRE           = regexp.MustCompile(`\$\{?GKE_PROJECT\}?\.svc\.id\.goog`)
+	gkeProjectAssignLineRE     = regexp.MustCompile(`(?m)^[ \t]*(?:export\s+)?GKE_PROJECT=[^\n]*\n`)
+	bqLogSpanIDParamRE         = regexp.MustCompile(`--parameter(?:=|\s+)"?span_id:(?:(?i:STRING))?:\$\{?LOG_SPAN_ID\}?"?`)
+	composeForegroundLineRE    = regexp.MustCompile(`(?m)^  [^\n]*(?:foreground|second shell)[^\n]*\n`)
+	bashOnlySyntaxRE           = regexp.MustCompile(`(?:\b[A-Za-z_][A-Za-z0-9_]*=\(|\$\{[A-Za-z_][A-Za-z0-9_]*\[@\]|\[\[\s|\bset\b[^\n]*pipefail)`)
+	standaloneLogsOnlyScopeRE  = regexp.MustCompile(`(?i)(?:(?:standalone|docker\s+compose|compose)(?:[^.\n]|\.\S)*logs-only|logs-only(?:[^.\n]|\.\S)*(?:standalone|docker\s+compose|compose))`)
+	dockerComposeUpCmdRE       = regexp.MustCompile(`(?i)\bdocker(?:\s+compose|-compose)\b[^\n]*\bup\b`)
+	composeUpSubcmdRE          = regexp.MustCompile(`^([ \t]*docker(?:\s+compose|-compose)\b[^\n]*?\bup\b)([^\n]*)$`)
+	wordTracesRE               = regexp.MustCompile(`(?i)\btraces\b`)
+	wordLogsRE                 = regexp.MustCompile(`(?i)\blogs\b`)
+	wordMetricsRE              = regexp.MustCompile(`(?i)\bmetrics\b`)
+	allThreeSignalsRE          = regexp.MustCompile(`(?i)\ball\s+three\s+(?:signal\s+)?(?:pipelines?|tables?)`)
+	helmThreeSignalsListRE     = regexp.MustCompile("(?i)(always\\s+(?:renders|wires)\\s+)(`?)(traces|logs|metrics)(`?),\\s*(`?)(traces|logs|metrics)(`?)(,?\\s+and\\s+)(`?)(traces|logs|metrics)(`?)")
+	helmWordRE                 = regexp.MustCompile(`(?i)\bhelm\b`)
+	signalsLogsFlagRE          = regexp.MustCompile(`(?i)--?signals(?:=|\s+)(?:["']?)logs(?:["']?)(?:,(?:\s|$)|[^,\w]|$)`)
+	signalsConjSplitRE         = regexp.MustCompile(`(?i),\s*(?:but|however|whereas|while|and)\b|\b(?:but|however|whereas)\b`)
+	signalsOtherFlagRE         = regexp.MustCompile(`(?:^|[\s(` + "`" + `])--?[a-z][a-z0-9-]*(?:=|\b)`)
+	signalsDoesNotApplyHelmRE  = regexp.MustCompile(`(?i)\b(?:does\s+not|doesn't|do\s+not|don't)\s+apply\s+to\s+helm\b`)
+	signalsNegatedUseItRE      = regexp.MustCompile(`(?i)\b(?:(?:never|do\s+not|don't|must\s+not|mustn't|should\s+not|shouldn't|not\s+to)\s+(?:use|add|pass|run|set|include|specify)|avoid\s+(?:(?:using|adding|passing|running|setting|including|specifying)\b|(?:it|this|that)\b))`)
+	skipVerbRE                 = regexp.MustCompile(`(?i)\b(?:skips?|skipping|omits?|omitting)\b`)
+	skipIntransitiveAfterRE    = regexp.MustCompile(`(?i)^\s*(?:$|[.,:;!)]|—|(?:only\s+)?(?:on|for|with|in)\b)`)
+	skipObjectStopRE           = regexp.MustCompile(`(?i)(?:[,;.]|—|\b(?:if|when|unless|because|since|before|after|while|where)\b)`)
+	skipTraceTargetRE          = regexp.MustCompile(`(?i)(?:/v1/(?:traces|logs|metrics)\b|\b(?:traces?|spans?|otel_spans(?:_dedup)?|otel_logs(?:_dedup)?|otel_metrics(?:_dedup)?|logs?|metrics?|smoke|posts?|validat(?:e|ion|ing)|checks?|quer(?:y|ies)|it|this|these|those|both|curls?|bq|steps?|commands?|requests?)\b)`)
+	skipSetupOnlyTargetRE      = regexp.MustCompile(`(?i)\b(?:port-?forward(?:ing)?|proxy)\b`)
+	skipExplicitSignalTargetRE = regexp.MustCompile(`(?i)(?:/v1/(?:traces|logs|metrics)\b|\b(?:traces?|spans?|otel_spans(?:_dedup)?|otel_logs(?:_dedup)?|otel_metrics(?:_dedup)?|logs?|metrics?|smoke|posts?|validat(?:e|ion|ing)|checks?|quer(?:y|ies)|curls?|bq)\b)`)
+	negationBeforeVerbRE       = regexp.MustCompile(`(?i)\b(?:never|do\s+not|don't|does\s+not|doesn't|must\s+not|mustn't|should\s+not|shouldn't|cannot|can't|without|not(?:\s+to)?)\s+$`)
+	negatedSignalsLogsRE       = regexp.MustCompile("(?i)(?:\\b(?:(?:never|do\\s+not|don't|must\\s+not|mustn't|should\\s+not|shouldn't|not\\s+to)\\s+(?:use|add|pass|run|set|include|specify)|avoid(?:\\s+(?:using|adding|passing|running|setting|including|specifying))?)\\s+(?:(?:the\\s+)?(?:(?:flag|option)\\s+)?)`?--?signals(?:=|\\s+)(?:[\"']?)logs(?:[\"']?)(?:,(?:\\s|$)|[^,\\w]|$)|--?signals(?:=|\\s+)(?:[\"']?)logs(?:[\"']?)(?:,(?:\\s|$)|[^,\\w]|$)[^.\\n;,—(]*\\b(?:does\\s+not|doesn't|do\\s+not|don't)\\s+apply\\s+to\\s+helm\\b)")
+	validateSignalsArgRE       = regexp.MustCompile(`(?:^|[\s(` + "`" + `])--?signals=(?:"([^"\n]*)"|'([^'\n]*)'|([^\s"'` + "`" + `);]*))`)
+	notForHelmRE               = regexp.MustCompile(`(?i)\bnot\s+(?:for|on|with)\s+helm\b`)
+	negatedTargetRE            = regexp.MustCompile(`(?i)\b(?:never|do\s+not|don't|must\s+not|should\s+not|except)\b`)
+	nonHelmSkipTargetRE        = regexp.MustCompile(`(?i)\b(?:standalone|compose|docker\s+compose|auto_create\s+sandbox|logs-only\s+sandbox)\b`)
+	negatedExclusionVerbRE     = regexp.MustCompile(`(?i)\b(?:never|do\s+not|don't|does\s+not|doesn't|must\s+not|mustn't|should\s+not|shouldn't|cannot|can't|not\s+to)\s+(?:skip|omit|drop|disable|exclude)\b`)
+	negativeThreeSignalsRE     = regexp.MustCompile(`(?i)(?:\bonly\s+logs\b|\blogs[\s-]+only\b|\b(?:not|no|without|never|doesn't|don't|cannot|can't|won't|mustn't|shouldn't|drops?|skips?|omits?|disables?|excludes?)\b[^.\n;]*(?:\btraces\b|\bmetrics\b|\ball\s+three\s+(?:signal\s+)?(?:pipelines?|tables?)\b))`)
+	helmInstallLineRE          = regexp.MustCompile(`helm\s+(?:upgrade\s+--install|install)[^\n]*deploy/helm/bigquery-otel-collector`)
+	tfHCLServiceAccountIDRE    = regexp.MustCompile(`(?m)^\s*service_account_id\s*=\s*"([^"\n]+)"`)
+	parentheticalRE            = regexp.MustCompile(`\([^()\n]*\)`)
+	bqProjectVarRE             = regexp.MustCompile(`(?:\$\{BQ_PROJECT\}|\$BQ_PROJECT\b)`)
+	gkeProjectPlainOrBracedRE  = regexp.MustCompile(`(?:\$\{GKE_PROJECT\}|\$GKE_PROJECT\b)`)
+	deployRetrySentenceRE      = regexp.MustCompile("After\\s+a\\s+timeout,\\s+run\\s+`terraform\\s+-chdir=deploy/terraform\\s+apply`\\s+again")
+	deployCMEKStateRmRE        = regexp.MustCompile("\\(\\s*(?:run\\s+)?`terraform\\s+-chdir=deploy/terraform\\s+state\\s+rm\\s+'google_kms_crypto_key_iam_member\\.bq_encryptor\\[0\\]'`")
 )
 
 type quickstartInputs struct {
@@ -749,13 +765,23 @@ func joinWrappedTextParagraphs(text string) []string {
 	return paragraphs
 }
 
+// hasNegativeThreeSignals reports whether cl negates or narrows Helm's
+// three-signal coverage (e.g. "renders logs only, not traces and metrics" or
+// "Helm does not wire all three pipelines"), while ignoring negated-exclusion
+// cautions such as "do not skip traces on Helm" or "does not drop metrics".
+func hasNegativeThreeSignals(cl string) bool {
+	cleaned := negatedExclusionVerbRE.ReplaceAllString(cl, " ")
+	return negativeThreeSignalsRE.MatchString(cleaned)
+}
+
 // textMentionsHelmThreeSignals reports whether any sentence/clause in text
 // affirmatively explains that Helm wires all three signals (`traces`, `logs`,
 // `metrics` in any order, or "all three ... pipelines/tables"), rejecting
-// negative/exclusion phrasing such as "renders logs only, not traces and metrics".
+// negative/exclusion phrasing such as "renders logs only, not traces and metrics"
+// or "Helm does not wire all three pipelines".
 func textMentionsHelmThreeSignals(text string) bool {
 	matchesAffirmative := func(cl string) bool {
-		if !helmWordRE.MatchString(cl) || negativeThreeSignalsRE.MatchString(cl) {
+		if !helmWordRE.MatchString(cl) || hasNegativeThreeSignals(cl) {
 			return false
 		}
 		if allThreeSignalsRE.MatchString(cl) {
@@ -795,15 +821,30 @@ func textMentionsHelmThreeSignals(text string) bool {
 }
 
 // hasAffirmativeSkip reports whether clause contains an affirmative (non-negated)
-// `skip` or `omit` directive, ignoring cautions such as `never skip`,
-// `do not skip`, or `don't skip`.
+// `skip` or `omit` directive targeting trace/validation/smoke/POST/signal checks
+// (or an intransitive `skip on ...` header comment with no explicit non-trace
+// object), ignoring cautions such as `never skip` / `do not skip` and unrelated
+// setup objects such as `skip the port-forward if the endpoint is already reachable`.
 func hasAffirmativeSkip(clause string) bool {
 	for _, loc := range skipVerbRE.FindAllStringIndex(clause, -1) {
 		prefix := clause[:loc[0]]
 		if negationBeforeVerbRE.MatchString(prefix) {
 			continue
 		}
-		return true
+		after := clause[loc[1]:]
+		if skipIntransitiveAfterRE.MatchString(after) {
+			return true
+		}
+		obj := after
+		if stop := skipObjectStopRE.FindStringIndex(after); stop != nil {
+			obj = after[:stop[0]]
+		}
+		if skipSetupOnlyTargetRE.MatchString(obj) && !skipExplicitSignalTargetRE.MatchString(obj) {
+			continue
+		}
+		if skipTraceTargetRE.MatchString(obj) {
+			return true
+		}
 	}
 	return false
 }
@@ -878,9 +919,18 @@ func textTellsHelmToSkipTraces(text string) bool {
 // splitSignalsLogsSubclauses splits a sentence into independent `-signals=logs`
 // / `-signals logs` subclauses on `;`, `—` (when left is a Helm three-signal
 // caveat or both sides mention `-signals logs`), and coordinating conjunctions
-// (`, but`, `, and`, `but`, etc.) when BOTH sides contain a `-signals` logs
-// flag, so an earlier negated clause (`Do not use -signals=logs for Track A,
-// but do use -signals=logs for Helm Track B`) never masks a later affirmative one.
+// (`, but`, `, and`, `but`, `however`, `whereas`, `while`):
+//   - when BOTH sides contain a `-signals` logs flag, both are queued independently
+//     so an earlier negation (`Do not use -signals=logs for Track A, but do use
+//     -signals=logs for Helm Track B`) never masks a later affirmative one;
+//   - when left has `-signals=logs` and right mentions `Helm`, left is evaluated
+//     standalone and right is also queued if it affirmatively continues
+//     `-signals=logs` onto Helm (e.g. `but use it on Helm Track B`);
+//   - when left mentions `Helm` and right has `-signals=logs`, left is dropped
+//     only if left is a Helm three-signal caveat, mentions Helm only under
+//     negation (`not for Helm`), or contrasts Helm (`but`/`however`/`whereas`/
+//     `while`) with a non-Helm-scoped `-signals=logs` clause — never across
+//     `, and` with an unscoped directive (`Use Helm Track B, and pass -signals=logs`).
 func splitSignalsLogsSubclauses(sent string) []string {
 	var out []string
 	for _, semi := range strings.Split(sent, ";") {
@@ -905,10 +955,31 @@ func splitSignalsLogsSubclauses(sent string) []string {
 			splitOnConj := false
 			for _, loc := range signalsConjSplitRE.FindAllStringIndex(cl, -1) {
 				l := strings.TrimSpace(cl[:loc[0]])
+				conj := strings.ToLower(cl[loc[0]:loc[1]])
 				r := strings.TrimSpace(cl[loc[1]:])
-				if signalsLogsFlagRE.MatchString(l) && signalsLogsFlagRE.MatchString(r) {
+				isContrastive := !strings.Contains(conj, "and")
+				switch {
+				case signalsLogsFlagRE.MatchString(l) && signalsLogsFlagRE.MatchString(r):
 					queue = append(queue, l, r)
 					splitOnConj = true
+				case signalsLogsFlagRE.MatchString(l) && helmWordRE.MatchString(r):
+					queue = append(queue, l)
+					// Carry r forward when it affirmatively continues `-signals=logs`
+					// onto Helm (e.g. "but use it on Helm Track B") rather than
+					// stating a three-signal caveat, a negation, or an unrelated flag.
+					if !textMentionsHelmThreeSignals(r) && !signalsDoesNotApplyHelmRE.MatchString(r) && !signalsOtherFlagRE.MatchString(r) && !signalsNegatedUseItRE.MatchString(r) {
+						queue = append(queue, r)
+					}
+					splitOnConj = true
+				case helmWordRE.MatchString(l) && signalsLogsFlagRE.MatchString(r):
+					helmOnlyNegatedInL := !helmWordRE.MatchString(notForHelmRE.ReplaceAllString(l, ""))
+					rScopedNonHelm := nonHelmSkipTargetRE.MatchString(r) || standaloneLogsOnlyScopeRE.MatchString(r)
+					if textMentionsHelmThreeSignals(l) || helmOnlyNegatedInL || (isContrastive && rScopedNonHelm) {
+						queue = append(queue, r)
+						splitOnConj = true
+					}
+				}
+				if splitOnConj {
 					break
 				}
 			}
@@ -1014,11 +1085,16 @@ func validateSharedValidateCommands(b fencedBlock) []string {
 				default:
 					continue
 				}
-				seen := map[string]bool{}
-				for part := range strings.SplitSeq(sigVal, ",") {
-					seen[strings.ToLower(strings.TrimSpace(part))] = true
+				sigs, err := validate.ParseSignals(sigVal)
+				if err != nil {
+					problems = append(problems, fmt.Sprintf("shared bq-otel-validate command has invalid %s=%q: %v", flagName, sigVal, err))
+					continue
 				}
-				if !seen["traces"] || !seen["logs"] || !seen["metrics"] {
+				seen := map[validate.Signal]bool{}
+				for _, sig := range sigs {
+					seen[sig] = true
+				}
+				if !seen[validate.SignalTraces] || !seen[validate.SignalLogs] || !seen[validate.SignalMetrics] {
 					problems = append(problems, fmt.Sprintf("shared bq-otel-validate command must validate all three signals (traces, logs, metrics) rather than narrowing with %s=%q", flagName, sigVal))
 				}
 			}
@@ -1027,10 +1103,187 @@ func validateSharedValidateCommands(b fencedBlock) []string {
 	return problems
 }
 
-// smokeCommentTellsHelmToSkipTraces checks comment blocks inside the smoke
-// fence (joining wrapped contiguous `#` lines) and rejects comments that tell
-// Helm users to skip traces/spans regardless of word order, while allowing
-// negated cautions such as `never skip on Helm`.
+// extractShellInlineComment splits a non-heredoc-body shell line into its
+// executable prefix and any unquoted `# ...` inline comment (honoring single
+// quotes, double quotes, backslash escapes, and POSIX word-start `#` rules).
+func extractShellInlineComment(line string) (code, comment string) {
+	code, rawComment := splitShellLineComment(line)
+	if rawComment == "" {
+		return line, ""
+	}
+	return code, strings.TrimSpace(strings.TrimPrefix(strings.TrimLeft(rawComment, " \t"), "#"))
+}
+
+// splitShellLineComment splits a shell line into its executable prefix (without
+// trailing whitespace before `#`) and raw trailing comment suffix (preserving
+// the leading whitespace and `#` so callers can reattach comments verbatim).
+func splitShellLineComment(line string) (code, rawComment string) {
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case '\\':
+			escaped = true
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '#':
+			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' || line[i-1] == ';' || line[i-1] == '&' || line[i-1] == '|' || line[i-1] == '(' || line[i-1] == ')' {
+				start := i
+				for start > 0 && (line[start-1] == ' ' || line[start-1] == '\t') {
+					start--
+				}
+				return line[:start], line[start:]
+			}
+		}
+	}
+	return line, ""
+}
+
+// extractUnquotedHeredoc scans a non-comment shell command prefix outside
+// single/double quotes and backslash escapes for a heredoc redirection (`<<` or
+// `<<-`), rejecting Bash here-strings (`<<<`) and decoding quoted or
+// backslash-escaped delimiters such as `<<'EOF'`, `<<"EOF"`, and `<<\EOF`.
+func extractUnquotedHeredoc(code string) (delim string, stripTabs bool, ok bool) {
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(code); i++ {
+		c := code[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case '\\':
+			escaped = true
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '<':
+			if i+1 >= len(code) || code[i+1] != '<' {
+				continue
+			}
+			// Reject Bash here-strings (`<<<`) and longer runs of `<`.
+			if (i > 0 && code[i-1] == '<') || (i+2 < len(code) && code[i+2] == '<') {
+				for i+1 < len(code) && code[i+1] == '<' {
+					i++
+				}
+				continue
+			}
+			j := i + 2
+			st := false
+			if j < len(code) && code[j] == '-' {
+				st = true
+				j++
+			}
+			for j < len(code) && (code[j] == ' ' || code[j] == '\t') {
+				j++
+			}
+			var d strings.Builder
+			dSingle, dDouble, dEsc := false, false, false
+			for j < len(code) {
+				ch := code[j]
+				if dEsc {
+					d.WriteByte(ch)
+					dEsc = false
+					j++
+					continue
+				}
+				if dSingle {
+					if ch == '\'' {
+						dSingle = false
+					} else {
+						d.WriteByte(ch)
+					}
+					j++
+					continue
+				}
+				if dDouble {
+					switch ch {
+					case '\\':
+						if j+1 < len(code) && (code[j+1] == '"' || code[j+1] == '\\' || code[j+1] == '$' || code[j+1] == '`') {
+							dEsc = true
+						} else {
+							d.WriteByte(ch)
+						}
+					case '"':
+						dDouble = false
+					default:
+						d.WriteByte(ch)
+					}
+					j++
+					continue
+				}
+				switch ch {
+				case ' ', '\t', '\r', '\n', ';', '&', '|', '<', '>', '(', ')':
+					j = len(code)
+				case '\\':
+					dEsc = true
+					j++
+				case '\'':
+					dSingle = true
+					j++
+				case '"':
+					dDouble = true
+					j++
+				default:
+					d.WriteByte(ch)
+					j++
+				}
+			}
+			if !dSingle && !dDouble && !dEsc && d.Len() > 0 {
+				return d.String(), st, true
+			}
+		}
+	}
+	return "", false, false
+}
+
+// smokeCommentTellsHelmToSkipTraces checks both full-line `#` comment blocks
+// (joining wrapped contiguous `#` lines) and inline `# ...` comments on
+// command/heredoc lines inside the smoke fence (skipping heredoc bodies and
+// quoted `#` characters), rejecting comments that tell Helm users to skip
+// traces/spans/validation regardless of word order while allowing negated
+// cautions and unrelated skips such as `skip the port-forward`.
 func smokeCommentTellsHelmToSkipTraces(body string) bool {
 	var cur []string
 	checkBuf := func() bool {
@@ -1046,7 +1299,20 @@ func smokeCommentTellsHelmToSkipTraces(body string) bool {
 		}
 		return false
 	}
+	heredocDelim := ""
+	heredocStripTabs := false
 	for _, line := range docsLines(body) {
+		if heredocDelim != "" {
+			candidate := line
+			if heredocStripTabs {
+				candidate = strings.TrimLeft(line, "\t")
+			}
+			if candidate == heredocDelim {
+				heredocDelim = ""
+				heredocStripTabs = false
+			}
+			continue
+		}
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "#") {
 			content := strings.TrimSpace(strings.TrimPrefix(trimmed, "#"))
@@ -1061,6 +1327,18 @@ func smokeCommentTellsHelmToSkipTraces(body string) bool {
 		}
 		if checkBuf() {
 			return true
+		}
+		code, inlineComment := extractShellInlineComment(line)
+		if inlineComment != "" {
+			for _, sent := range splitProseSentences(inlineComment) {
+				if clauseTellsHelmToSkipTraces(sent) {
+					return true
+				}
+			}
+		}
+		if delim, st, ok := extractUnquotedHeredoc(code); ok {
+			heredocDelim = delim
+			heredocStripTabs = st
 		}
 	}
 	return checkBuf()
@@ -1377,6 +1655,20 @@ func quickstartProblems(doc string, in quickstartInputs) []string {
 				problems = append(problems, "bq-otel-validate section must note bigquery.jobs.create requirement for view validation")
 			}
 			problems = append(problems, validateSharedValidateCommands(b)...)
+			for _, sm := range validateSignalsArgRE.FindAllStringSubmatch(validateSection, -1) {
+				var raw string
+				switch {
+				case strings.Contains(sm[0], `="`):
+					raw = sm[1]
+				case strings.Contains(sm[0], `='`):
+					raw = sm[2]
+				default:
+					raw = strings.TrimRight(sm[3], ".,;:")
+				}
+				if _, err := validate.ParseSignals(raw); err != nil {
+					problems = append(problems, fmt.Sprintf("invalid bq-otel-validate -signals=%q: %v", raw, err))
+				}
+			}
 			switch {
 			case !signalsLogsFlagRE.MatchString(validateSection):
 				problems = append(problems, "bq-otel-validate section must show -signals=logs for Track B / logs-only sandboxes")
@@ -1527,6 +1819,7 @@ func quickstartProblems(doc string, in quickstartInputs) []string {
 		problems = append(problems, "GKE Helm bullet must link to deployment-models.md#workload-identity-federation-gke")
 	}
 
+	wantSAID := extractTerraformServiceAccountID(doc, in.tfDefaultServiceAccountID)
 	helmReleaseName, helmNamespace, helmServiceAccountName := extractHelmInstallTarget(doc, in.tfDefaultServiceAccountID)
 	gkeBindingCount := 0
 	for _, b := range blocks {
@@ -1537,7 +1830,7 @@ func quickstartProblems(doc string, in quickstartInputs) []string {
 			continue
 		}
 		gkeBindingCount++
-		problems = append(problems, validateGKEBindingFence(b, in.tfDefaultServiceAccountID, helmReleaseName, helmNamespace, helmServiceAccountName, in.helmKSASuffix)...)
+		problems = append(problems, validateGKEBindingFence(b, wantSAID, helmReleaseName, helmNamespace, helmServiceAccountName, in.helmKSASuffix)...)
 	}
 	if gkeBindingCount != 1 {
 		problems = append(problems, fmt.Sprintf("docs/quickstart.md has %d GKE Workload Identity gcloud binding blocks, want 1", gkeBindingCount))
@@ -1665,6 +1958,225 @@ func splitSimpleShellStatements(cmd string) []string {
 	}
 	flush()
 	return out
+}
+
+// setComposeUpDetachFlag rewrites the `docker compose ... up` command in doc
+// to either foreground (`flag == ""`) or detached (`flag == "-d"` / `"--detach"`),
+// stripping any existing `-d` / `--detach` / `--detach=true` token on the `up`
+// command regardless of whether it appeared before or after `--build`. Inline
+// `# ...` comments are split off before matching `up` so words like `# bring
+// services up` never hijack the rewrite.
+func setComposeUpDetachFlag(doc, flag string) string {
+	lines := strings.Split(doc, "\n")
+	for idx, line := range lines {
+		code, rawComment := splitShellLineComment(line)
+		m := composeUpSubcmdRE.FindStringSubmatch(code)
+		if m == nil {
+			continue
+		}
+		prefix, rest := m[1], m[2]
+		cmdTail := rest
+		afterCmd := ""
+		inSingle, inDouble, escaped := false, false, false
+		for i := 0; i < len(rest); i++ {
+			c := rest[i]
+			if escaped {
+				escaped = false
+				continue
+			}
+			if inSingle {
+				if c == '\'' {
+					inSingle = false
+				}
+				continue
+			}
+			if inDouble {
+				switch c {
+				case '\\':
+					escaped = true
+				case '"':
+					inDouble = false
+				}
+				continue
+			}
+			switch c {
+			case '\\':
+				escaped = true
+			case '\'':
+				inSingle = true
+			case '"':
+				inDouble = true
+			case ';', '|':
+				cmdTail = rest[:i]
+				afterCmd = rest[i:]
+				i = len(rest)
+			case '&':
+				if i+1 < len(rest) && rest[i+1] == '&' {
+					cmdTail = rest[:i]
+					afterCmd = rest[i:]
+					i = len(rest)
+				}
+			}
+		}
+		var kept []string
+		for _, tok := range strings.Fields(cmdTail) {
+			if tok == "-d" || tok == "--detach" || tok == "--detach=true" {
+				continue
+			}
+			kept = append(kept, tok)
+		}
+		var out strings.Builder
+		out.WriteString(prefix)
+		if flag != "" {
+			out.WriteByte(' ')
+			out.WriteString(flag)
+		}
+		for _, tok := range kept {
+			out.WriteByte(' ')
+			out.WriteString(tok)
+		}
+		out.WriteString(afterCmd)
+		out.WriteString(rawComment)
+		lines[idx] = out.String()
+	}
+	return strings.Join(lines, "\n")
+}
+
+// appendSuffixToComposeUpLine appends a shell suffix (such as `; echo -d`) to
+// the `docker compose ... up` command's code portion before any trailing `#`
+// comment.
+func appendSuffixToComposeUpLine(doc, suffix string) string {
+	lines := strings.Split(doc, "\n")
+	for idx, line := range lines {
+		code, rawComment := splitShellLineComment(line)
+		if composeUpSubcmdRE.MatchString(code) {
+			lines[idx] = code + suffix + rawComment
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// extractTerraformServiceAccountID derives the GCP service account ID configured
+// in the guide's primary Section 1 Terraform apply command (`-var="service_account_id=..."` /
+// `-var service_account_id=...`) or Terraform/tfvars fenced block, resolving
+// `BQ_SA=...` if assigned in that same primary Terraform block and falling back
+// to defaultSAID (from deploy/terraform/variables.tf) when unset. CLI `-var`
+// overrides in the primary apply block take precedence over tfvars blocks, and
+// secondary `terraform apply` blocks later in the guide do not override Section 1.
+func extractTerraformServiceAccountID(doc, defaultSAID string) string {
+	hclSAID := ""
+	cliSAID := ""
+	foundPrimaryApply := false
+	for _, b := range extractFencedBlocks(doc) {
+		switch b.lang {
+		case "hcl", "terraform", "tfvars":
+			for _, m := range tfHCLServiceAccountIDRE.FindAllStringSubmatch(b.body, -1) {
+				if v := strings.TrimSpace(m[1]); v != "" {
+					hclSAID = v
+				}
+			}
+		case "bash", "sh":
+			if foundPrimaryApply {
+				continue
+			}
+			blockVars := map[string]string{}
+			for _, cmd := range logicalShellCommands(b.body) {
+				for _, stmt := range splitSimpleShellStatements(cmd) {
+					words := splitQuickstartShellWords(stmt)
+					if len(words) == 0 {
+						continue
+					}
+					if words[0] == "export" {
+						for _, arg := range words[1:] {
+							if k, v, ok := strings.Cut(arg, "="); ok && k != "" {
+								blockVars[k] = v
+							}
+						}
+						continue
+					}
+					idx := 0
+					for idx < len(words) && strings.Contains(words[idx], "=") && !strings.HasPrefix(words[idx], "-") {
+						if k, v, ok := strings.Cut(words[idx], "="); ok && k != "" {
+							blockVars[k] = v
+						}
+						idx++
+					}
+					if idx >= len(words) || words[idx] != "terraform" {
+						continue
+					}
+					isApply := false
+					var varAssignments []string
+					for i := idx + 1; i < len(words); i++ {
+						tok := words[i]
+						if tok == "--" {
+							break
+						}
+						switch {
+						case tok == "apply":
+							isApply = true
+						case strings.HasPrefix(tok, "-var="):
+							varAssignments = append(varAssignments, strings.TrimPrefix(tok, "-var="))
+						case strings.HasPrefix(tok, "--var="):
+							varAssignments = append(varAssignments, strings.TrimPrefix(tok, "--var="))
+						case (tok == "-var" || tok == "--var") && i+1 < len(words):
+							varAssignments = append(varAssignments, words[i+1])
+							i++
+						}
+					}
+					if !isApply {
+						continue
+					}
+					foundPrimaryApply = true
+					for _, assign := range varAssignments {
+						k, v, ok := strings.Cut(assign, "=")
+						if !ok || strings.TrimSpace(k) != "service_account_id" {
+							continue
+						}
+						v = strings.TrimSpace(v)
+						if (v == "$BQ_SA" || v == "${BQ_SA}") && blockVars["BQ_SA"] != "" {
+							v = blockVars["BQ_SA"]
+						}
+						if v != "" {
+							cliSAID = v
+						}
+					}
+				}
+			}
+		}
+	}
+	if cliSAID != "" {
+		return cliSAID
+	}
+	if hclSAID != "" {
+		return hclSAID
+	}
+	return defaultSAID
+}
+
+// reverseHelmThreeSignalsOrder reverses the order of any 3-signal Helm list
+// (`always renders/wires <x>, <y>, and <z>` -> `<z>, <y>, and <x>`). Because
+// x != z for every permutation of {traces, logs, metrics}, this transform is
+// fixed-point-free and strictly self-inverse across all 6 signal permutations.
+func reverseHelmThreeSignalsOrder(s string) string {
+	return helmThreeSignalsListRE.ReplaceAllStringFunc(s, func(match string) string {
+		m := helmThreeSignalsListRE.FindStringSubmatch(match)
+		if m == nil {
+			return match
+		}
+		return m[1] + m[2] + m[10] + m[4] + ", " + m[5] + m[6] + m[7] + m[8] + m[9] + m[3] + m[11]
+	})
+}
+
+// rewriteHelmThreeSignalsOrder rewrites every 3-signal Helm list in s to the
+// exact permutation (s1, s2, s3) while preserving surrounding phrasing and backticks.
+func rewriteHelmThreeSignalsOrder(s, s1, s2, s3 string) string {
+	return helmThreeSignalsListRE.ReplaceAllStringFunc(s, func(match string) string {
+		m := helmThreeSignalsListRE.FindStringSubmatch(match)
+		if m == nil {
+			return match
+		}
+		return m[1] + m[2] + s1 + m[4] + ", " + m[5] + s2 + m[7] + m[8] + m[9] + s3 + m[11]
+	})
 }
 
 func composeUpRunsDetached(composeBullet string) (hasUp bool, detached bool) {
@@ -2118,7 +2630,11 @@ func validateSingleGKEBindingInvocation(calls []recordedInvocation, wantSAID, wa
 		return []string{fmt.Sprintf("GKE Workload Identity binding fence recorded %d gcloud iam service-accounts add-iam-policy-binding calls, want 1", len(bindingCalls))}
 	}
 	args := bindingCalls[0].args
-	wantSAEmail := wantSAID + "@" + wantBQProject + ".iam.gserviceaccount.com"
+	expandedSAID := wantSAID
+	if expandedSAID == "$BQ_SA" || expandedSAID == "${BQ_SA}" {
+		expandedSAID = "bq-otel-sa"
+	}
+	wantSAEmail := expandedSAID + "@" + wantBQProject + ".iam.gserviceaccount.com"
 	positionals := extractPositionalArgs(args[3:], gcloudBindingValueFlags...)
 	if len(positionals) != 1 || positionals[0] != wantSAEmail {
 		problems = append(problems, fmt.Sprintf("GKE Workload Identity binding command must target exact GCP service account %q, got positionals %q (args %q)", wantSAEmail, positionals, args))
@@ -2162,11 +2678,20 @@ func validateGKEBindingStaticCmd(bindingCmd, wantSAID, wantReleaseName, wantName
 		return []string{fmt.Sprintf("GKE Workload Identity binding command must invoke gcloud iam service-accounts add-iam-policy-binding, got %q", bindingCmd)}
 	}
 	args := tokens[4:]
-	wantSAPlain := wantSAID + "@$BQ_PROJECT.iam.gserviceaccount.com"
-	wantSABraced := wantSAID + "@${BQ_PROJECT}.iam.gserviceaccount.com"
+	saCandidates := []string{wantSAID}
+	if wantSAID == "$BQ_SA" || wantSAID == "${BQ_SA}" {
+		saCandidates = []string{"$BQ_SA", "${BQ_SA}"}
+	}
+	var allowedSAs []string
+	for _, sa := range saCandidates {
+		allowedSAs = append(allowedSAs,
+			sa+"@$BQ_PROJECT.iam.gserviceaccount.com",
+			sa+"@${BQ_PROJECT}.iam.gserviceaccount.com",
+		)
+	}
 	positionals := extractPositionalArgs(args, gcloudBindingValueFlags...)
-	if len(positionals) != 1 || (positionals[0] != wantSAPlain && positionals[0] != wantSABraced) {
-		problems = append(problems, fmt.Sprintf("GKE Workload Identity binding command must target exact GCP service account %q (or %q), got positionals %q", wantSAPlain, wantSABraced, positionals))
+	if len(positionals) != 1 || !slices.Contains(allowedSAs, positionals[0]) {
+		problems = append(problems, fmt.Sprintf("GKE Workload Identity binding command must target exact GCP service account %q (allowed %q), got positionals %q", allowedSAs[0], allowedSAs, positionals))
 	}
 	role, hasRole := extractCLIFlagValue(args, "--role")
 	if !hasRole || role != "roles/iam.workloadIdentityUser" {
@@ -2405,29 +2930,46 @@ func TestDeployReadmeUsesTerraformChdir(t *testing.T) {
 	t.Run("real_readme", func(t *testing.T) {
 		checkMutations(t, readme)
 	})
-	t.Run("with_run_word_before_inline_cmek_state_rm", func(t *testing.T) {
-		withRun := strings.Replace(
+	if !deployCMEKStateRmRE.MatchString(readme) {
+		t.Fatal("deploy/README.md missing inline CMEK state rm command")
+	}
+	if !deployRetrySentenceRE.MatchString(readme) {
+		t.Fatal("deploy/README.md missing Terraform retry sentence after timeout")
+	}
+	t.Run("without_run_word_before_inline_cmek_state_rm", func(t *testing.T) {
+		withoutRun := deployCMEKStateRmRE.ReplaceAllLiteralString(
 			readme,
 			"(`terraform -chdir=deploy/terraform state rm 'google_kms_crypto_key_iam_member.bq_encryptor[0]'`",
-			"(run `terraform -chdir=deploy/terraform state rm 'google_kms_crypto_key_iam_member.bq_encryptor[0]'`",
-			1,
 		)
-		if withRun == readme {
-			t.Fatal("failed to insert 'run ' before inline CMEK state rm")
-		}
+		checkMutations(t, withoutRun)
+	})
+	t.Run("with_run_word_before_inline_cmek_state_rm", func(t *testing.T) {
+		withRun := deployCMEKStateRmRE.ReplaceAllLiteralString(
+			readme,
+			"(run `terraform -chdir=deploy/terraform state rm 'google_kms_crypto_key_iam_member.bq_encryptor[0]'`",
+		)
 		checkMutations(t, withRun)
 	})
-	t.Run("with_line_wrap_after_run_in_retry_sentence", func(t *testing.T) {
-		wrapped := strings.Replace(
+	t.Run("with_unwrapped_retry_sentence", func(t *testing.T) {
+		unwrapped := deployRetrySentenceRE.ReplaceAllLiteralString(
 			readme,
 			"After a timeout, run `terraform -chdir=deploy/terraform apply` again",
-			"After a timeout, run\n  `terraform -chdir=deploy/terraform apply` again",
-			1,
 		)
-		if wrapped == readme {
-			t.Fatal("failed to rewrap retry sentence after 'run'")
-		}
+		checkMutations(t, unwrapped)
+	})
+	t.Run("with_line_wrap_after_run_in_retry_sentence", func(t *testing.T) {
+		wrapped := deployRetrySentenceRE.ReplaceAllLiteralString(
+			readme,
+			"After a timeout, run\n  `terraform -chdir=deploy/terraform apply` again",
+		)
 		checkMutations(t, wrapped)
+	})
+	t.Run("with_line_wrap_before_run_and_before_again_in_retry_sentence", func(t *testing.T) {
+		rewrapped := deployRetrySentenceRE.ReplaceAllLiteralString(
+			readme,
+			"After a timeout,\n  run `terraform -chdir=deploy/terraform apply`\n  again",
+		)
+		checkMutations(t, rewrapped)
 	})
 }
 
@@ -2649,6 +3191,14 @@ func TestQuickstartHelmSkipAndSignalsLogsGuidance(t *testing.T) {
 			"# Track A & Helm Track B (skip /v1/traces):\n",
 			"# Skip the trace POST (Helm Track B only).\n",
 			"# Helm Track B — omit /v1/traces.\n",
+			"# Helm Track B: skip.\n",
+			"# Skip — Helm Track B only.\n",
+			"# Helm Track B: skip this.\n",
+			"# For Helm Track B, skip the first curl.\n",
+			"curl -fsS -H 'Content-Type: application/json' --data-binary @- \"$OTLP_HTTP_URL/v1/traces\" <<EOF  # Skip the trace POST on Helm Track B.\n{\"resourceSpans\":[]}\nEOF\n",
+			"bq query --project_id=\"$BQ_PROJECT\" \"SELECT 1\" # Helm Track B: skip the span query.\n",
+			"echo \"see <<EOF\"\n# Skip the trace POST on Helm Track B.\n",
+			"cat <<< word\n# Skip the trace POST on Helm Track B.\n",
 		}
 		for _, c := range rejectComments {
 			if !smokeCommentTellsHelmToSkipTraces(c) {
@@ -2662,23 +3212,46 @@ func TestQuickstartHelmSkipAndSignalsLogsGuidance(t *testing.T) {
 			"# Skip the trace POST (not for Helm; standalone only).\n",
 			"# For Helm Track B, do not skip /v1/traces.\n",
 			"# Don't omit /v1/traces on Helm.\n",
+			"# For Helm/GKE, skip the port-forward if the endpoint is already reachable.\n",
+			"# For Helm/GKE, skip the port-forward step if the endpoint is already reachable.\n",
+			"curl -fsS -H 'Content-Type: application/json' --data-binary @- \"$OTLP_HTTP_URL/v1/traces\" <<EOF  # Skip the port-forward on Helm if reachable.\n{\"note\":\"# Skip the trace POST on Helm Track B.\"}\nEOF\n",
+			"cat <<\\EOF\n# Skip the trace POST on Helm Track B.\nEOF\n",
+			"echo \"# Skip the trace POST on Helm Track B.\"\n",
 		}
 		for _, c := range acceptComments {
 			if smokeCommentTellsHelmToSkipTraces(c) {
 				t.Errorf("smokeCommentTellsHelmToSkipTraces(%q) = true, want false", c)
 			}
 		}
-		if !textTellsHelmToSkipTraces("For Helm Track B, skip /v1/traces and the otel_spans_dedup query.") {
-			t.Error("textTellsHelmToSkipTraces failed to reject Helm-first prose skip")
+		for _, badProse := range []string{
+			"For Helm Track B, skip /v1/traces and the otel_spans_dedup query.",
+			"Helm Track B skips /v1/traces and the otel_spans_dedup query.",
+			"Skip the trace POST (Helm Track B only).",
+			"For Helm Track B, skip validation.",
+			"For Helm Track B, skip the smoke check.",
+			"For Helm Track B, omit spans.",
+			"For Helm Track B, skip metrics.",
+			"For Helm Track B, skip this.",
+			"For Helm Track B, skip the first curl.",
+			"For Helm Track B, skip `curl`.",
+		} {
+			if !textTellsHelmToSkipTraces(badProse) {
+				t.Errorf("textTellsHelmToSkipTraces(%q) = false, want true", badProse)
+			}
 		}
-		if !textTellsHelmToSkipTraces("Skip the trace POST (Helm Track B only).") {
-			t.Error("textTellsHelmToSkipTraces failed to reject target-only parenthetical Helm skip")
-		}
-		if textTellsHelmToSkipTraces("Never skip /v1/traces on Helm Track B.") {
-			t.Error("textTellsHelmToSkipTraces falsely rejected 'Never skip /v1/traces on Helm Track B.'")
-		}
-		if textTellsHelmToSkipTraces("Do not skip /v1/traces on Helm; skip only on standalone Compose.") {
-			t.Error("textTellsHelmToSkipTraces falsely rejected 'Do not skip' caution")
+		for _, goodProse := range []string{
+			"Never skip /v1/traces on Helm Track B.",
+			"Do not skip /v1/traces on Helm; skip only on standalone Compose.",
+			"Helm doesn't skip /v1/traces.",
+			"For Helm/GKE, skip the port-forward if the endpoint is already reachable.",
+			"For Helm/GKE, skip the port-forward step if the endpoint is already reachable.",
+			"For Helm/GKE, skip the port-forward if the endpoint is already reachable before sending the trace POST.",
+			"On Helm/GKE, skip kubectl port-forward when an Ingress exposes :4318.",
+			"Skip the port-forward (Helm/GKE only if already reachable).",
+		} {
+			if textTellsHelmToSkipTraces(goodProse) {
+				t.Errorf("textTellsHelmToSkipTraces(%q) = true, want false", goodProse)
+			}
 		}
 	})
 
@@ -2693,6 +3266,18 @@ func TestQuickstartHelmSkipAndSignalsLogsGuidance(t *testing.T) {
 			"Do not use -signals logs for Track A, but do use -signals logs for Helm Track B.\n",
 			"Never add -signals=logs for Track A — for Helm Track B add -signals=logs.\n",
 			"Track A is not for Helm; add -signals=logs for Helm Track B.\n",
+			"Do not forget to add -signals=logs for Helm.\n",
+			"Do not forget to add -signals logs for Helm.\n",
+			"Don't fail to pass -signals=logs on Helm Track B.\n",
+			"Never neglect to include -signals=logs for Helm.\n",
+			"Do not omit -signals=logs for Helm.\n",
+			"Do not skip -signals=logs on Helm.\n",
+			"Do not use -signals=logs on Track A, but use it on Helm Track B.\n",
+			"Pass -signals=logs for Helm Track B, whereas -quarantine=false does not apply to Helm.\n",
+			"Pass -signals=logs for Helm Track B (note -quarantine=false does not apply to Helm).\n",
+			"For Helm Track B, set -quarantine=false, and add -signals=logs.\n",
+			"Use Helm Track B, and pass -signals=logs.\n",
+			"On Helm Track B, wait 30s, and run bq-otel-validate -signals=logs.\n",
 		}
 		for _, txt := range rejectTexts {
 			if !sectionRecommendsSignalsLogsForHelm(txt) {
@@ -2701,11 +3286,21 @@ func TestQuickstartHelmSkipAndSignalsLogsGuidance(t *testing.T) {
 		}
 		acceptTexts := []string{
 			"# Standalone / Docker Compose Track B (logs-only) or a logs-only auto_create sandbox: add -signals=logs (Helm always wires traces, logs, and metrics).\n",
+			"# Do not add -signals=logs.\n",
+			"# Do not add -signals=logs for Helm.\n",
+			"# Do not add -signals logs for Helm.\n",
+			"# Do not pass the -signals=logs flag for Helm.\n",
 			"# Do not use -signals=logs for Helm (Helm always wires traces, logs, and metrics).\n",
 			"# Do not use -signals logs for Helm Track B.\n",
+			"# Avoid -signals=logs for Helm.\n",
+			"# Avoid using -signals=logs on Helm Track B.\n",
 			"# For Helm Track B, pass -signals=logs,traces,metrics.\n",
 			"# Never pass -signals=logs on Helm Track B.\n",
 			"# Pass -signals=logs for standalone Compose, not for Helm.\n",
+			"# Pass -signals=logs for standalone Compose, whereas Helm always wires traces, logs, and metrics.\n",
+			"# Helm always wires traces, logs, and metrics, whereas standalone Compose uses -signals=logs.\n",
+			"# Do not use -signals=logs on Track A, and do not use it on Helm Track B.\n",
+			"# Do not use -signals=logs on Track A, and avoid it on Helm Track B.\n",
 			"Note that the Helm chart always renders `logs`, `metrics`, and `traces` pipelines — with `bigquery.autoCreateTables: false`, Helm with `values-high-volume-logs.yaml` still expects all three signal tables provisioned, so logs-only validation (`-signals=logs`) applies to the standalone / Docker Compose merged config.\n",
 		}
 		for _, txt := range acceptTexts {
@@ -2720,6 +3315,11 @@ func TestQuickstartHelmSkipAndSignalsLogsGuidance(t *testing.T) {
 			"The Helm chart renders logs only, not traces and metrics.",
 			"Helm wires only logs, without traces or metrics.",
 			"Helm drops traces and skips metrics, sending logs.",
+			"Helm does not wire all three pipelines.",
+			"Helm doesn't render all three tables.",
+			"Helm never enables all three signal pipelines.",
+			"Helm cannot wire all three pipelines.",
+			"Do not skip traces on Helm.",
 		} {
 			if textMentionsHelmThreeSignals(neg) {
 				t.Errorf("textMentionsHelmThreeSignals(%q) = true, want false", neg)
@@ -2728,10 +3328,72 @@ func TestQuickstartHelmSkipAndSignalsLogsGuidance(t *testing.T) {
 		for _, pos := range []string{
 			"The Helm chart always renders `logs`, `metrics`, and `traces` pipelines.",
 			"Helm always wires traces, logs, and metrics.",
+			"Helm always wires traces, logs, and metrics. Do not skip traces on Helm.",
+			"Helm always wires traces, logs, and metrics, so do not skip traces on Helm.",
+			"Helm always wires all three pipelines and does not skip traces.",
 		} {
 			if !textMentionsHelmThreeSignals(pos) {
 				t.Errorf("textMentionsHelmThreeSignals(%q) = false, want true", pos)
 			}
+		}
+	})
+
+	t.Run("terraform_service_account_id_extraction_precedence", func(t *testing.T) {
+		proseOnly := "Optional: pass `-var=\"service_account_id=ignored-prose\"` to rename.\n```bash\nterraform -chdir=deploy/terraform apply -var=\"project_id=$BQ_PROJECT\"\n```\n"
+		if got := extractTerraformServiceAccountID(proseOnly, "otel-collector"); got != "otel-collector" {
+			t.Errorf("prose-only -var unexpectedly overrode default GSA: got %q, want otel-collector", got)
+		}
+		tfvarsOnly := "```hcl\nservice_account_id = \"from-tfvars\"\n```\n"
+		if got := extractTerraformServiceAccountID(tfvarsOnly, "otel-collector"); got != "from-tfvars" {
+			t.Errorf("tfvars service_account_id = %q, want from-tfvars", got)
+		}
+		cliWins := tfvarsOnly + "```bash\nterraform -chdir=deploy/terraform apply -var=\"service_account_id=from-cli\"\n```\n"
+		if got := extractTerraformServiceAccountID(cliWins, "otel-collector"); got != "from-cli" {
+			t.Errorf("CLI -var precedence over tfvars = %q, want from-cli", got)
+		}
+		secondaryIgnored := "```bash\nterraform -chdir=deploy/terraform apply -var=\"service_account_id=primary-sa\"\n```\n```bash\nterraform -chdir=deploy/terraform apply -var=\"service_account_id=secondary-sa\"\n```\n"
+		if got := extractTerraformServiceAccountID(secondaryIgnored, "otel-collector"); got != "primary-sa" {
+			t.Errorf("secondary terraform apply overrode primary SA: got %q, want primary-sa", got)
+		}
+		bqSAAssigned := "```bash\nexport BQ_SA=\"otel-collector-v1\"\nterraform -chdir=deploy/terraform apply -var=\"service_account_id=$BQ_SA\"\n```\n"
+		if got := extractTerraformServiceAccountID(bqSAAssigned, "otel-collector"); got != "otel-collector-v1" {
+			t.Errorf("assigned BQ_SA in primary terraform block = %q, want otel-collector-v1", got)
+		}
+		bqSAUnassigned := "```bash\nterraform -chdir=deploy/terraform apply -var=\"service_account_id=$BQ_SA\"\n```\n"
+		if got := extractTerraformServiceAccountID(bqSAUnassigned, "otel-collector"); got != "$BQ_SA" {
+			t.Errorf("unassigned BQ_SA in primary terraform block = %q, want $BQ_SA", got)
+		}
+	})
+
+	t.Run("compose_detach_helper_preserves_trailing_up_comment", func(t *testing.T) {
+		line := "  docker compose -f example/docker-compose.yml up -d --build # bring services up"
+		if got, want := setComposeUpDetachFlag(line, ""), "  docker compose -f example/docker-compose.yml up --build # bring services up"; got != want {
+			t.Errorf("setComposeUpDetachFlag(strip) =\n  %q\nwant:\n  %q", got, want)
+		}
+		if got, want := setComposeUpDetachFlag(line, "--detach"), "  docker compose -f example/docker-compose.yml up --detach --build # bring services up"; got != want {
+			t.Errorf("setComposeUpDetachFlag(--detach) =\n  %q\nwant:\n  %q", got, want)
+		}
+		fgLine := "  docker compose -f example/docker-compose.yml up --build # bring services up"
+		if got, want := setComposeUpDetachFlag(fgLine, "-d"), "  docker compose -f example/docker-compose.yml up -d --build # bring services up"; got != want {
+			t.Errorf("setComposeUpDetachFlag(-d) =\n  %q\nwant:\n  %q", got, want)
+		}
+	})
+
+	t.Run("shared_validate_command_signal_name_validation", func(t *testing.T) {
+		for _, badCmd := range []string{
+			"go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\" -signals=Traces,Logs,Metrics",
+			"go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\" -signals=TRACES,LOGS,METRICS",
+			"go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\" -signals=traces,logs,metrics,profiles",
+			"go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\" -signals=",
+		} {
+			probs := validateSharedValidateCommands(fencedBlock{lang: "bash", body: badCmd})
+			if len(probs) == 0 {
+				t.Errorf("validateSharedValidateCommands(%q) = nil, want error", badCmd)
+			}
+		}
+		goodCmd := "go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\" -signals=logs,metrics,traces"
+		if probs := validateSharedValidateCommands(fencedBlock{lang: "bash", body: goodCmd}); len(probs) != 0 {
+			t.Errorf("validateSharedValidateCommands(%q) = %v, want nil", goodCmd, probs)
 		}
 	})
 }
@@ -2835,6 +3497,7 @@ func TestQuickstartGKEBindingExecutes(t *testing.T) {
 	}
 	in := loadQuickstartInputs(t)
 	doc := docsNormalizeEOL(testsupport.ReadRepoText(t, quickstartRelPath))
+	wantSAID := extractTerraformServiceAccountID(doc, in.tfDefaultServiceAccountID)
 	helmReleaseName, helmNamespace, helmSAName := extractHelmInstallTarget(doc, in.tfDefaultServiceAccountID)
 	var gkeBlock *fencedBlock
 	for _, b := range extractFencedBlocks(doc) {
@@ -2847,28 +3510,37 @@ func TestQuickstartGKEBindingExecutes(t *testing.T) {
 	if gkeBlock == nil {
 		t.Fatal("GKE Workload Identity binding block not found in docs/quickstart.md")
 	}
-	if probs := validateGKEBindingFence(*gkeBlock, in.tfDefaultServiceAccountID, helmReleaseName, helmNamespace, helmSAName, in.helmKSASuffix); len(probs) != 0 {
+	if probs := validateGKEBindingFence(*gkeBlock, wantSAID, helmReleaseName, helmNamespace, helmSAName, in.helmKSASuffix); len(probs) != 0 {
 		t.Fatalf("validateGKEBindingFence rejected checked-in block: %v", probs)
 	}
 	t.Run("account_flag_decoy_fails_live_execution", func(t *testing.T) {
+		unbracedBody := gkeProjectPlainOrBracedRE.ReplaceAllLiteralString(
+			bqProjectVarRE.ReplaceAllLiteralString(gkeBlock.body, "$BQ_PROJECT"),
+			"$GKE_PROJECT",
+		)
+		bracedBody := gkeProjectPlainOrBracedRE.ReplaceAllLiteralString(
+			bqProjectVarRE.ReplaceAllLiteralString(gkeBlock.body, "${BQ_PROJECT}"),
+			"${GKE_PROJECT}",
+		)
+		if unbracedBody == bracedBody {
+			t.Fatal("failed to construct distinct unbraced and braced GKE binding starting variants")
+		}
 		for _, tc := range []struct {
 			name         string
 			body         string
 			wantProjExpr string
 		}{
-			{name: "checked_in_vars", body: gkeBlock.body, wantProjExpr: "$BQ_PROJECT"},
-			{
-				name: "braced_vars",
-				body: strings.ReplaceAll(
-					strings.ReplaceAll(gkeBlock.body, "$BQ_PROJECT", "${BQ_PROJECT}"),
-					"$GKE_PROJECT", "${GKE_PROJECT}",
-				),
-				wantProjExpr: "${BQ_PROJECT}",
-			},
+			{name: "unbraced_vars", body: unbracedBody, wantProjExpr: "$BQ_PROJECT"},
+			{name: "braced_vars", body: bracedBody, wantProjExpr: "${BQ_PROJECT}"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				startBlock := *gkeBlock
+				startBlock.body = tc.body
+				if probs := validateGKEBindingFence(startBlock, wantSAID, helmReleaseName, helmNamespace, helmSAName, in.helmKSASuffix); len(probs) != 0 {
+					t.Fatalf("validateGKEBindingFence rejected valid starting form (%s): %v", tc.name, probs)
+				}
 				decoy := *gkeBlock
-				decoy.body = injectGKEAccountDecoy(tc.body, in.tfDefaultServiceAccountID)
+				decoy.body = injectGKEAccountDecoy(tc.body, wantSAID)
 				if decoy.body == tc.body {
 					t.Fatalf("decoy mutation did not change GKE block (%s)", tc.name)
 				}
@@ -2884,7 +3556,7 @@ func TestQuickstartGKEBindingExecutes(t *testing.T) {
 						break
 					}
 				}
-				staticProbs := validateGKEBindingStaticCmd(bindingCmd, in.tfDefaultServiceAccountID, helmReleaseName, helmNamespace, helmSAName, in.helmKSASuffix)
+				staticProbs := validateGKEBindingStaticCmd(bindingCmd, wantSAID, helmReleaseName, helmNamespace, helmSAName, in.helmKSASuffix)
 				if !slices.ContainsFunc(staticProbs, func(p string) bool { return strings.Contains(p, "must target exact GCP service account") }) {
 					t.Fatalf("static check did not reject --account decoy (%s): %v", tc.name, staticProbs)
 				}
@@ -2896,7 +3568,7 @@ func TestQuickstartGKEBindingExecutes(t *testing.T) {
 				if err != nil {
 					t.Fatalf("runGKEBindingFence unexpectedly failed on decoy (%s): %v", tc.name, err)
 				}
-				liveProbs := validateSingleGKEBindingInvocation(calls, in.tfDefaultServiceAccountID, "bq-dataset-proj-228", "gke-cluster-proj-228", helmReleaseName, helmNamespace, helmSAName, in.helmKSASuffix)
+				liveProbs := validateSingleGKEBindingInvocation(calls, wantSAID, "bq-dataset-proj-228", "gke-cluster-proj-228", helmReleaseName, helmNamespace, helmSAName, in.helmKSASuffix)
 				if !slices.ContainsFunc(liveProbs, func(p string) bool { return strings.Contains(p, "must target exact GCP service account") }) {
 					t.Fatalf("live execution check did not reject --account decoy (%s): %v", tc.name, liveProbs)
 				}
@@ -3164,6 +3836,7 @@ func verifyQuickstartMutations(t *testing.T, base string, in quickstartInputs) {
 		staleTag = "0.0.9"
 	}
 	imgRef := "ghcr.io/googlecloudplatform/bq-otel-collector:" + wantTag
+	wantSAID := extractTerraformServiceAccountID(base, in.tfDefaultServiceAccountID)
 
 	// Baseline itself must have zero problems.
 	for _, p := range quickstartProblems(base, in) {
@@ -3534,7 +4207,7 @@ func verifyQuickstartMutations(t *testing.T, base string, in quickstartInputs) {
 		{
 			name: "gke_binding_broken_line_wrap_detaches_role",
 			mutate: func(s string) string {
-				re := regexp.MustCompile(`(gcloud\s+iam\s+service-accounts\s+add-iam-policy-binding\s+"?` + regexp.QuoteMeta(in.tfDefaultServiceAccountID) + `@\$\{?BQ_PROJECT\}?\.iam\.gserviceaccount\.com"?)[ \t]*\\`)
+				re := regexp.MustCompile(`(gcloud\s+iam\s+service-accounts\s+add-iam-policy-binding\s+"?` + regexp.QuoteMeta(wantSAID) + `@\$\{?BQ_PROJECT\}?\.iam\.gserviceaccount\.com"?)[ \t]*\\`)
 				return re.ReplaceAllString(s, "$1")
 			},
 			wantSubs: "GKE Workload Identity binding command must pass --role=roles/iam.workloadIdentityUser",
@@ -3542,7 +4215,7 @@ func verifyQuickstartMutations(t *testing.T, base string, in quickstartInputs) {
 		{
 			name: "gke_binding_trailing_space_after_backslash",
 			mutate: func(s string) string {
-				re := regexp.MustCompile(`(gcloud\s+iam\s+service-accounts\s+add-iam-policy-binding\s+"?` + regexp.QuoteMeta(in.tfDefaultServiceAccountID) + `@\$\{?BQ_PROJECT\}?\.iam\.gserviceaccount\.com"?[ \t]*\\)\n`)
+				re := regexp.MustCompile(`(gcloud\s+iam\s+service-accounts\s+add-iam-policy-binding\s+"?` + regexp.QuoteMeta(wantSAID) + `@\$\{?BQ_PROJECT\}?\.iam\.gserviceaccount\.com"?[ \t]*\\)\n`)
 				return re.ReplaceAllString(s, "${1} \n")
 			},
 			wantSubs: "GKE Workload Identity binding command must pass --role=roles/iam.workloadIdentityUser",
@@ -3557,21 +4230,21 @@ func verifyQuickstartMutations(t *testing.T, base string, in quickstartInputs) {
 		{
 			name: "gke_binding_wrong_gsa_name",
 			mutate: func(s string) string {
-				return strings.Replace(s, `"`+in.tfDefaultServiceAccountID+`@`, `"`+in.tfDefaultServiceAccountID+`-v1@`, 1)
+				return strings.Replace(s, `"`+wantSAID+`@`, `"`+wantSAID+`-v1@`, 1)
 			},
 			wantSubs: "GKE Workload Identity binding command must target exact GCP service account",
 		},
 		{
 			name: "gke_binding_prefixed_gsa_name",
 			mutate: func(s string) string {
-				return strings.Replace(s, `"`+in.tfDefaultServiceAccountID+`@`, `"not-`+in.tfDefaultServiceAccountID+`@`, 1)
+				return strings.Replace(s, `"`+wantSAID+`@`, `"not-`+wantSAID+`@`, 1)
 			},
 			wantSubs: "GKE Workload Identity binding command must target exact GCP service account",
 		},
 		{
 			name: "gke_binding_account_flag_decoy_wrong_sa",
 			mutate: func(s string) string {
-				return injectGKEAccountDecoy(s, in.tfDefaultServiceAccountID)
+				return injectGKEAccountDecoy(s, wantSAID)
 			},
 			wantSubs: "GKE Workload Identity binding command must target exact GCP service account",
 		},
@@ -3585,7 +4258,8 @@ func verifyQuickstartMutations(t *testing.T, base string, in quickstartInputs) {
 		{
 			name: "gke_binding_forces_gke_project_to_bq_project",
 			mutate: func(s string) string {
-				return strings.Replace(s, `export GKE_PROJECT="${GKE_PROJECT:-$BQ_PROJECT}"`, `export GKE_PROJECT="$BQ_PROJECT"`, 1)
+				re := regexp.MustCompile(`export GKE_PROJECT="\$\{GKE_PROJECT:-\$\{?BQ_PROJECT\}?\}"`)
+				return re.ReplaceAllLiteralString(s, `export GKE_PROJECT="$BQ_PROJECT"`)
 			},
 			wantSubs: "GKE_PROJECT",
 		},
@@ -3625,6 +4299,13 @@ func verifyQuickstartMutations(t *testing.T, base string, in quickstartInputs) {
 			wantSubs: "smoke block comments must not tell Helm users to skip /v1/traces or otel_spans_dedup",
 		},
 		{
+			name: "smoke_inline_heredoc_comment_tells_helm_to_skip_traces",
+			mutate: func(s string) string {
+				return strings.Replace(s, `"$OTLP_HTTP_URL/v1/traces" <<EOF`, `"$OTLP_HTTP_URL/v1/traces" <<EOF  # Skip the trace POST on Helm Track B.`, 1)
+			},
+			wantSubs: "smoke block comments must not tell Helm users to skip /v1/traces or otel_spans_dedup",
+		},
+		{
 			name: "smoke_prose_helm_first_skip_traces",
 			mutate: func(s string) string {
 				return strings.Replace(s, "Standalone / Docker Compose Track B is logs-only — skip `/v1/traces` and the `otel_spans_dedup` query on that logs-only config.", "Standalone / Docker Compose Track B is logs-only — skip `/v1/traces` on that logs-only config. For Helm Track B, skip the trace POST.", 1)
@@ -3635,6 +4316,13 @@ func verifyQuickstartMutations(t *testing.T, base string, in quickstartInputs) {
 			name: "track_b_drops_helm_three_pipelines_caveat",
 			mutate: func(s string) string {
 				return regexp.MustCompile(`Note that the Helm chart always renders [^\n]+?merged config\. `).ReplaceAllString(s, "")
+			},
+			wantSubs: "Track B prose must distinguish Helm",
+		},
+		{
+			name: "track_b_helm_does_not_wire_all_three_pipelines",
+			mutate: func(s string) string {
+				return regexp.MustCompile(`Note that the Helm chart always renders [^\n]+?merged config\. `).ReplaceAllString(s, "Note that Helm does not wire all three pipelines — standalone / Docker Compose is logs-only. ")
 			},
 			wantSubs: "Track B prose must distinguish Helm",
 		},
@@ -3656,6 +4344,13 @@ func verifyQuickstartMutations(t *testing.T, base string, in quickstartInputs) {
 			name: "validate_recommends_signals_logs_for_helm",
 			mutate: func(s string) string {
 				return regexp.MustCompile(`(?m)^# Standalone / Docker Compose Track B[^\n]*\n`).ReplaceAllString(s, "# Helm Track B or Standalone / Docker Compose Track B (logs-only): add -signals=logs (Helm always wires traces, logs, and metrics).\n")
+			},
+			wantSubs: "bq-otel-validate section must not recommend -signals=logs for Helm",
+		},
+		{
+			name: "validate_double_negative_forget_signals_logs_for_helm",
+			mutate: func(s string) string {
+				return regexp.MustCompile(`(?m)^# Standalone / Docker Compose Track B[^\n]*\n`).ReplaceAllString(s, "# Standalone / Docker Compose Track B (logs-only): add -signals=logs. Do not forget to add -signals=logs for Helm (Helm always wires traces, logs, and metrics).\n")
 			},
 			wantSubs: "bq-otel-validate section must not recommend -signals=logs for Helm",
 		},
@@ -3695,6 +4390,13 @@ func verifyQuickstartMutations(t *testing.T, base string, in quickstartInputs) {
 			wantSubs: "shared bq-otel-validate command must validate all three signals",
 		},
 		{
+			name: "validate_shared_cmd_rejects_mixed_case_signals",
+			mutate: func(s string) string {
+				return strings.Replace(s, "go run ./cmd/bq-otel-validate ", "go run ./cmd/bq-otel-validate -signals=Traces,Logs,Metrics ", 1)
+			},
+			wantSubs: "shared bq-otel-validate command has invalid -signals=",
+		},
+		{
 			name: "smoke_drops_standalone_logs_only_scope",
 			mutate: func(s string) string {
 				return strings.Replace(s, "Standalone / Docker Compose Track B is logs-only", "Track B is logs-only", 1)
@@ -3706,7 +4408,7 @@ func verifyQuickstartMutations(t *testing.T, base string, in quickstartInputs) {
 			mutate: func(s string) string {
 				// Ensure the Compose command runs in the foreground even if the
 				// baseline adopted `up -d`, then remove any foreground note line.
-				s = composeUpDetachFlagRE.ReplaceAllString(s, "$1")
+				s = setComposeUpDetachFlag(s, "")
 				return composeForegroundLineRE.ReplaceAllString(s, "")
 			},
 			wantSubs: "Docker Compose bullet must note that compose up runs in the foreground",
@@ -3837,12 +4539,8 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 			},
 		},
 		{
-			name: "variant_reordered_helm_three_signals",
-			transform: func(s string) string {
-				s = swapOnce(s, "always renders `traces`, `logs`, and `metrics`", "always renders `logs`, `metrics`, and `traces`")
-				s = swapOnce(s, "always wires traces, logs, and metrics", "always wires logs, metrics, and traces")
-				return s
-			},
+			name:      "variant_reordered_helm_three_signals",
+			transform: reverseHelmThreeSignalsOrder,
 		},
 		{
 			name: "variant_simultaneous_version_bump",
@@ -3959,6 +4657,152 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 		}
 	})
 
+	t.Run("variant_all_six_helm_three_signal_permutations", func(t *testing.T) {
+		perms := [][3]string{
+			{"traces", "logs", "metrics"},
+			{"traces", "metrics", "logs"},
+			{"logs", "traces", "metrics"},
+			{"logs", "metrics", "traces"},
+			{"metrics", "traces", "logs"},
+			{"metrics", "logs", "traces"},
+		}
+		for _, p := range perms {
+			name := p[0] + "_" + p[1] + "_" + p[2]
+			t.Run(name, func(t *testing.T) {
+				permDoc := rewriteHelmThreeSignalsOrder(base, p[0], p[1], p[2])
+				if probs := quickstartProblems(permDoc, in); len(probs) != 0 {
+					t.Fatalf("permutation %s rejected: %v", name, probs)
+				}
+				rev := reverseHelmThreeSignalsOrder(permDoc)
+				if rev == permDoc {
+					t.Fatalf("reverseHelmThreeSignalsOrder was a no-op on permutation %s", name)
+				}
+				if roundTrip := reverseHelmThreeSignalsOrder(rev); roundTrip != permDoc {
+					t.Fatalf("reverseHelmThreeSignalsOrder was not self-inverse on permutation %s", name)
+				}
+				if probs := quickstartProblems(rev, in); len(probs) != 0 {
+					t.Fatalf("reversed permutation %s rejected: %v", name, probs)
+				}
+				// Verify negative controls still mutate and fire from this permutation.
+				noCaveat := regexp.MustCompile(`Note that the Helm chart always renders [^\n]+?merged config\. `).ReplaceAllString(permDoc, "")
+				if noCaveat == permDoc {
+					t.Fatalf("failed to drop Track B caveat on permutation %s", name)
+				}
+				if probs := quickstartProblems(noCaveat, in); !slices.ContainsFunc(probs, func(s string) bool {
+					return strings.Contains(s, "Track B prose must distinguish Helm")
+				}) {
+					t.Fatalf("dropping Track B caveat not rejected on permutation %s: %v", name, probs)
+				}
+				if name == "metrics_traces_logs" {
+					verifyQuickstartMutations(t, permDoc, in)
+				}
+			})
+		}
+	})
+
+	t.Run("variant_terraform_service_account_id_override", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			varFlag string
+			saID    string
+		}{
+			{
+				name:    "equals_quoted_var_flag",
+				varFlag: `-var="service_account_id=otel-collector-v1"`,
+				saID:    "otel-collector-v1",
+			},
+			{
+				name:    "space_separated_var_flag",
+				varFlag: `-var service_account_id=otel-collector-v1`,
+				saID:    "otel-collector-v1",
+			},
+			{
+				name:    "bq_sa_env_var_override",
+				varFlag: `-var="service_account_id=$BQ_SA"`,
+				saID:    "$BQ_SA",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				withTFVar := strings.Replace(
+					base,
+					`-var="location=$BQ_LOCATION"`,
+					"-var=\"location=$BQ_LOCATION\" \\\n  "+tc.varFlag,
+					1,
+				)
+				if withTFVar == base {
+					t.Fatalf("failed to inject %s into terraform apply", tc.varFlag)
+				}
+				// Keeping the module default GSA when service_account_id is overridden must fail.
+				if probs := quickstartProblems(withTFVar, in); !slices.ContainsFunc(probs, func(p string) bool {
+					return strings.Contains(p, "must target exact GCP service account")
+				}) {
+					t.Fatalf("stale default GSA not rejected when %s is set: %v", tc.varFlag, probs)
+				}
+				// Updating the GKE binding GSA to match the overridden service_account_id must pass.
+				matched := strings.Replace(
+					withTFVar,
+					`"`+in.tfDefaultServiceAccountID+`@`,
+					`"`+tc.saID+`@`,
+					1,
+				)
+				if probs := quickstartProblems(matched, in); len(probs) != 0 {
+					t.Fatalf("matching overridden service_account_id GSA rejected: %v", probs)
+				}
+				if tc.name == "equals_quoted_var_flag" {
+					verifyQuickstartMutations(t, matched, in)
+				}
+			})
+		}
+	})
+
+	t.Run("variant_validate_signals_prose_and_bad_assignments", func(t *testing.T) {
+		// Prose and comments mentioning `-signals` without `=` must pass.
+		withComment := strings.Replace(
+			base,
+			"# Pass -quarantine=false if otel_quarantine was not provisioned.",
+			"# Pass -quarantine=false if otel_quarantine was not provisioned.\n# Leave -signals unset on Helm (all three signals run by default).",
+			1,
+		)
+		if withComment == base {
+			t.Fatal("failed to insert -signals comment note")
+		}
+		if probs := quickstartProblems(withComment, in); len(probs) != 0 {
+			t.Errorf("valid -signals comment note unexpectedly rejected: %v", probs)
+		}
+		withProse := strings.Replace(
+			base,
+			"Full view validation (and the `bq query` checks below)",
+			"When -signals is omitted, all three signals are checked. Full view validation (and the `bq query` checks below)",
+			1,
+		)
+		if withProse == base {
+			t.Fatal("failed to insert -signals prose note")
+		}
+		if probs := quickstartProblems(withProse, in); len(probs) != 0 {
+			t.Errorf("valid -signals prose note unexpectedly rejected: %v", probs)
+		}
+		// Malformed explicit `-signals=` assignments in validate section must fail.
+		for _, badFlag := range []string{
+			"-signals=logs/traces",
+			"-signals=logs:metrics",
+			`-signals="traces, bad"`,
+			"-signals=",
+			"-signals=Traces,Logs,Metrics",
+		} {
+			badDoc := strings.Replace(
+				base,
+				"# Pass -quarantine=false if otel_quarantine was not provisioned.",
+				"# Pass -quarantine=false if otel_quarantine was not provisioned.\n# Example: "+badFlag+" for testing.",
+				1,
+			)
+			if probs := quickstartProblems(badDoc, in); !slices.ContainsFunc(probs, func(p string) bool {
+				return strings.Contains(p, "invalid bq-otel-validate -signals=")
+			}) {
+				t.Errorf("malformed %s in validate section was not rejected: %v", badFlag, probs)
+			}
+		}
+	})
+
 	t.Run("variant_negated_helm_skip_and_signals_logs_cautions", func(t *testing.T) {
 		cautioned := strings.Replace(
 			base,
@@ -3969,7 +4813,13 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 		cautioned = strings.Replace(
 			cautioned,
 			"# Standalone / Docker Compose Track B (logs-only) or a logs-only auto_create sandbox: add -signals=logs (Helm always wires traces, logs, and metrics).",
-			"# Standalone / Docker Compose Track B (logs-only): add -signals=logs. Do not use -signals=logs for Helm (Helm always wires traces, logs, and metrics).",
+			"# Standalone / Docker Compose Track B (logs-only): add -signals=logs. Do not add -signals=logs for Helm (Helm always wires traces, logs, and metrics).",
+			1,
+		)
+		cautioned = strings.Replace(
+			cautioned,
+			"For Helm/GKE, forward the service first (`kubectl port-forward svc/otel-collector 4318:4318`).",
+			"For Helm/GKE, forward the service first (`kubectl port-forward svc/otel-collector 4318:4318`; skip the port-forward if the endpoint is already reachable).",
 			1,
 		)
 		if cautioned == base {
@@ -3981,38 +4831,66 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 	})
 
 	t.Run("variant_compose_detached_without_foreground_note", func(t *testing.T) {
-		for _, flag := range []string{"-d", "--detach"} {
-			detached := composeUpDetachFlagRE.ReplaceAllString(base, "$1 "+flag)
-			detached = composeForegroundLineRE.ReplaceAllString(detached, "")
-			if detached == base {
-				t.Fatalf("detached variant (%s) did not change quickstart.md", flag)
-			}
-			if probs := quickstartProblems(detached, in); len(probs) != 0 {
-				t.Errorf("detached compose up (%s) without foreground note unexpectedly rejected: %v", flag, probs)
-			}
-			if flag == "-d" {
-				// Prove verifyQuickstartMutations (including missing_compose_foreground_note)
-				// stays green even if quickstart.md adopts `up -d` without a foreground note.
-				verifyQuickstartMutations(t, detached, in)
-			}
-			// Dropping -d/--detach while still omitting the foreground note must fail.
-			foreground := composeUpDetachFlagRE.ReplaceAllString(detached, "$1")
-			if probs := quickstartProblems(foreground, in); !slices.ContainsFunc(probs, func(p string) bool {
-				return strings.Contains(p, "Docker Compose bullet must note that compose up runs in the foreground")
-			}) {
-				t.Errorf("foreground compose up without foreground note not rejected after dropping %s: %v", flag, probs)
-			}
+		foregroundStart := setComposeUpDetachFlag(base, "")
+		if !composeForegroundLineRE.MatchString(foregroundStart) {
+			foregroundStart = strings.Replace(
+				foregroundStart,
+				"docker compose -f example/docker-compose.yml up --build\n  ```",
+				"docker compose -f example/docker-compose.yml up --build\n  ```\n  `docker compose up --build` runs in the foreground; run Section 3's smoke commands in a second shell (or add `-d` to run detached).",
+				1,
+			)
 		}
-		// Later commands' -d flags after `;`, `||`, or `&&` (even attached with no
-		// leading whitespace) must not count as detached compose up.
-		for _, suffix := range []string{"; echo -d", "|| ls -d .", "&& echo -d"} {
-			trick := strings.Replace(base, "docker compose -f example/docker-compose.yml up --build", "docker compose -f example/docker-compose.yml up --build"+suffix, 1)
-			trick = composeForegroundLineRE.ReplaceAllString(trick, "")
-			if probs := quickstartProblems(trick, in); !slices.ContainsFunc(probs, func(p string) bool {
-				return strings.Contains(p, "Docker Compose bullet must note that compose up runs in the foreground")
-			}) {
-				t.Errorf("foreground compose up followed by %q unexpectedly treated as detached: %v", suffix, probs)
-			}
+		detachedStart := composeForegroundLineRE.ReplaceAllString(setComposeUpDetachFlag(base, "-d"), "")
+		detachedWithComment := appendSuffixToComposeUpLine(detachedStart, " # bring services up")
+		if foregroundStart == detachedStart {
+			t.Fatal("failed to construct distinct foreground and detached Docker Compose starting docs")
+		}
+		for _, start := range []struct {
+			name string
+			doc  string
+		}{
+			{name: "from_foreground_up", doc: foregroundStart},
+			{name: "from_detached_up_d", doc: detachedStart},
+			{name: "from_detached_up_d_with_up_comment", doc: detachedWithComment},
+		} {
+			t.Run(start.name, func(t *testing.T) {
+				if probs := quickstartProblems(start.doc, in); len(probs) != 0 {
+					t.Fatalf("starting form %s rejected: %v", start.name, probs)
+				}
+				for _, flag := range []string{"-d", "--detach"} {
+					detached := setComposeUpDetachFlag(start.doc, flag)
+					detached = composeForegroundLineRE.ReplaceAllString(detached, "")
+					if probs := quickstartProblems(detached, in); len(probs) != 0 {
+						t.Errorf("detached compose up (%s) without foreground note unexpectedly rejected: %v", flag, probs)
+					}
+					if flag == "-d" {
+						// Prove verifyQuickstartMutations (including missing_compose_foreground_note)
+						// stays green from both foreground `up` and detached `up -d` starting forms.
+						verifyQuickstartMutations(t, detached, in)
+					}
+					// Dropping -d/--detach while still omitting the foreground note must fail.
+					foregroundNoNote := setComposeUpDetachFlag(detached, "")
+					if probs := quickstartProblems(foregroundNoNote, in); !slices.ContainsFunc(probs, func(p string) bool {
+						return strings.Contains(p, "Docker Compose bullet must note that compose up runs in the foreground")
+					}) {
+						t.Errorf("foreground compose up without foreground note not rejected after dropping %s: %v", flag, probs)
+					}
+				}
+				// Later commands' -d flags after `;`, `||`, or `&&` (even attached with no
+				// leading whitespace) must not count as detached compose up.
+				fgNoNote := composeForegroundLineRE.ReplaceAllString(setComposeUpDetachFlag(start.doc, ""), "")
+				for _, suffix := range []string{"; echo -d", "|| ls -d .", "&& echo -d"} {
+					trick := appendSuffixToComposeUpLine(fgNoNote, suffix)
+					if trick == fgNoNote {
+						t.Fatalf("failed to append %q to docker compose up line (%s)", suffix, start.name)
+					}
+					if probs := quickstartProblems(trick, in); !slices.ContainsFunc(probs, func(p string) bool {
+						return strings.Contains(p, "Docker Compose bullet must note that compose up runs in the foreground")
+					}) {
+						t.Errorf("foreground compose up followed by %q unexpectedly treated as detached (%s): %v", suffix, start.name, probs)
+					}
+				}
+			})
 		}
 	})
 
