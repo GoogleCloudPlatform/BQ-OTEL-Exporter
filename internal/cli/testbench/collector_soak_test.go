@@ -23146,7 +23146,7 @@ service:
 				},
 				wantSubs: []string{
 					"limits.max_attribute_count must be positive, got [REDACTED]",
-					"`min_size` must be non-negative, found [REDACTED]",
+					"min_size value must be greater than or equal to 0",
 					"labels key [REDACTED]",
 					"traces.clustering supports at most 4 columns, got 5 ([REDACTED])",
 					"logs.clustering supports at most 4 columns, got 5 ([timestamp [REDACTED] trace_id span_id severity_text])",
@@ -23237,7 +23237,7 @@ service:
 				},
 				wantSubs: []string{
 					"limits.max_attribute_count must be positive, got [REDACTED]",
-					"`flush_timeout` must be positive, found [REDACTED]",
+					"flush_timeout value must be greater than 0",
 				},
 				secrets: []string{
 					"-98", "-98.765", "-10000000", "-10ms",
