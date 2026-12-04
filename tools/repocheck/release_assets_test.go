@@ -7886,6 +7886,7 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 	headerContInComment := false
 	currentRecipeCondDepth := 0
 	condDepth := 0
+	ruleStartCondDepth := 0
 
 	flushCurrentRecipe := func() {
 		defer func() {
@@ -7989,6 +7990,10 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 				continue
 			}
 			if cond := classifyMakefileConditionalLine(trimmed); cond != makeCondNone {
+				if (cond == makeCondElse || cond == makeCondClose) && condDepth == ruleStartCondDepth {
+					commitRule()
+					inTarget = false
+				}
 				applyCond(cond)
 				continuingHeader = endsWithUnescapedBackslash(line)
 				continue
@@ -8015,6 +8020,7 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 		}
 		found = true
 		inTarget = true
+		ruleStartCondDepth = condDepth
 		inDoubleColon = doubleColon
 		ruleRecipes = nil
 		hasRecipe = hasInlineRecipe
@@ -8396,10 +8402,55 @@ func parseMakeGlobalVarAssign(line string) (name, op, val string, isOverride, ok
 }
 
 type makeVarState struct {
-	val        string
-	simple     bool
-	unresolved bool
-	override   bool
+	val           string
+	simple        bool
+	unresolved    bool
+	override      bool
+	maybeOverride bool
+	possibleVals  []string
+}
+
+func appendUniqueMakeVal(vals []string, v string) []string {
+	v = strings.TrimSpace(v)
+	if v == "" || slices.Contains(vals, v) {
+		return vals
+	}
+	return append(vals, v)
+}
+
+func expandMakeTargetCandidates(rawTgt string, vars map[string]makeVarState) []string {
+	expTgt, unresolvedTgt := expandMakeVars(rawTgt, vars, 0)
+	if !unresolvedTgt {
+		return strings.Fields(expTgt)
+	}
+	out := []string{rawTgt}
+	// If rawTgt is a direct variable reference like `$(JOB)` or `${JOB}` whose
+	// state recorded concrete conditional/maybeOverride candidate values,
+	// expand each candidate so ancestor edges include every reachable target name.
+	var key string
+	switch {
+	case strings.HasPrefix(rawTgt, "$(") && strings.HasSuffix(rawTgt, ")") && !strings.ContainsAny(rawTgt[2:len(rawTgt)-1], " \t,:$()"):
+		key = rawTgt[2 : len(rawTgt)-1]
+	case strings.HasPrefix(rawTgt, "${") && strings.HasSuffix(rawTgt, "}") && !strings.ContainsAny(rawTgt[2:len(rawTgt)-1], " \t,:${}"):
+		key = rawTgt[2 : len(rawTgt)-1]
+	case len(rawTgt) == 2 && rawTgt[0] == '$' && rawTgt[1] != '$' && rawTgt[1] != ' ' && rawTgt[1] != '\t':
+		key = rawTgt[1:]
+	}
+	if key != "" {
+		if st, ok := vars[key]; ok {
+			for _, cand := range st.possibleVals {
+				expCand, uCand := expandMakeVars(cand, vars, 0)
+				if !uCand {
+					for _, f := range strings.Fields(expCand) {
+						if !slices.Contains(out, f) {
+							out = append(out, f)
+						}
+					}
+				}
+			}
+		}
+	}
+	return out
 }
 
 func joinMakeSpace(a, b string) string {
@@ -8650,7 +8701,14 @@ func makefileSetsGOFLAGSForTarget(makefileText, target string) bool {
 			if resolvedName != "" {
 				prev := vars[resolvedName]
 				if !prev.override || isOverride {
-					vars[resolvedName] = makeVarState{unresolved: true, override: isOverride || prev.override}
+					nextOverride := prev.override || (isOverride && condDepth == 0)
+					nextMaybeOverride := prev.maybeOverride || (isOverride && condDepth > 0)
+					vars[resolvedName] = makeVarState{
+						unresolved:    true,
+						override:      nextOverride,
+						maybeOverride: nextMaybeOverride,
+						possibleVals:  prev.possibleVals,
+					}
 				}
 			}
 			defineDepth = 1
@@ -8672,7 +8730,18 @@ func makefileSetsGOFLAGSForTarget(makefileText, target string) bool {
 				// `override` variable, while `override undefine` clears it.
 				if !exists || !prev.override || isOverride {
 					if condDepth > 0 {
-						vars[resolvedName] = makeVarState{unresolved: true, override: isOverride || prev.override}
+						nextOverride := prev.override && !isOverride
+						nextMaybeOverride := prev.maybeOverride || prev.override || isOverride
+						cands := prev.possibleVals
+						if exists && !prev.unresolved {
+							cands = appendUniqueMakeVal(cands, prev.val)
+						}
+						vars[resolvedName] = makeVarState{
+							unresolved:    true,
+							override:      nextOverride,
+							maybeOverride: nextMaybeOverride,
+							possibleVals:  cands,
+						}
 					} else {
 						delete(vars, resolvedName)
 					}
@@ -8683,21 +8752,40 @@ func makefileSetsGOFLAGSForTarget(makefileText, target string) bool {
 		if name, op, val, isOverride, ok := parseMakeGlobalVarAssign(line); ok {
 			prev, exists := vars[name]
 			// Per GNU Make §6.7, non-override assignments cannot modify a
-			// variable previously set with `override`.
+			// variable previously set with an unconditional `override`.
 			if exists && prev.override && !isOverride {
 				continue
 			}
-			effectiveOverride := isOverride || prev.override
-			if condDepth > 0 || op == "!=" {
-				vars[name] = makeVarState{unresolved: true, override: effectiveOverride}
+			definiteOverride := prev.override || (isOverride && condDepth == 0)
+			maybeOverride := prev.maybeOverride || (isOverride && condDepth > 0)
+			if condDepth > 0 || op == "!=" || (maybeOverride && !isOverride) {
+				cands := slices.Clone(prev.possibleVals)
+				if exists && !prev.unresolved {
+					cands = appendUniqueMakeVal(cands, prev.val)
+				}
+				if op != "!=" {
+					candVal := val
+					if op == ":=" || op == "::=" || op == ":::=" {
+						if exp, u := expandMakeVars(val, vars, 0); !u {
+							candVal = exp
+						}
+					}
+					cands = appendUniqueMakeVal(cands, candVal)
+				}
+				vars[name] = makeVarState{
+					unresolved:    true,
+					override:      definiteOverride,
+					maybeOverride: maybeOverride,
+					possibleVals:  cands,
+				}
 				continue
 			}
 			switch op {
 			case ":=", "::=", ":::=":
 				exp, u := expandMakeVars(val, vars, 0)
-				vars[name] = makeVarState{val: exp, simple: true, unresolved: u, override: effectiveOverride}
+				vars[name] = makeVarState{val: exp, simple: true, unresolved: u, override: definiteOverride}
 			case "=":
-				vars[name] = makeVarState{val: val, simple: false, unresolved: false, override: effectiveOverride}
+				vars[name] = makeVarState{val: val, simple: false, unresolved: false, override: definiteOverride}
 			case "?=":
 				if !exists {
 					vars[name] = makeVarState{val: val, simple: false, unresolved: false, override: isOverride}
@@ -8707,16 +8795,16 @@ func makefileSetsGOFLAGSForTarget(makefileText, target string) bool {
 				case !exists:
 					vars[name] = makeVarState{val: val, simple: false, unresolved: false, override: isOverride}
 				case prev.unresolved:
-					vars[name] = makeVarState{unresolved: true, override: effectiveOverride}
+					vars[name] = makeVarState{unresolved: true, override: definiteOverride, maybeOverride: maybeOverride, possibleVals: prev.possibleVals}
 				case prev.simple:
 					exp, u := expandMakeVars(val, vars, 0)
-					vars[name] = makeVarState{val: joinMakeSpace(prev.val, exp), simple: true, unresolved: u, override: effectiveOverride}
+					vars[name] = makeVarState{val: joinMakeSpace(prev.val, exp), simple: true, unresolved: u, override: definiteOverride}
 				default:
-					vars[name] = makeVarState{val: joinMakeSpace(prev.val, val), simple: false, unresolved: false, override: effectiveOverride}
+					vars[name] = makeVarState{val: joinMakeSpace(prev.val, val), simple: false, unresolved: false, override: definiteOverride}
 				}
 			default:
 				exp, u := expandMakeVars(val, vars, 0)
-				vars[name] = makeVarState{val: exp, simple: true, unresolved: u, override: effectiveOverride}
+				vars[name] = makeVarState{val: exp, simple: true, unresolved: u, override: definiteOverride}
 			}
 			continue
 		}
@@ -8726,12 +8814,7 @@ func makefileSetsGOFLAGSForTarget(makefileText, target string) bool {
 		}
 		var expandedTargets []string
 		for _, rawTgt := range rawTargets {
-			expTgt, unresolvedTgt := expandMakeVars(rawTgt, vars, 0)
-			if unresolvedTgt {
-				expandedTargets = append(expandedTargets, rawTgt)
-				continue
-			}
-			expandedTargets = append(expandedTargets, strings.Fields(expTgt)...)
+			expandedTargets = append(expandedTargets, expandMakeTargetCandidates(rawTgt, vars)...)
 		}
 		if slices.Contains(rawTargets, ".SECONDEXPANSION") || slices.Contains(expandedTargets, ".SECONDEXPANSION") {
 			secondExpansionSeen = true
@@ -9978,6 +10061,38 @@ func parseGoTestInvocation(cmd string, allowMakeGoTest bool) (goTestInvocation, 
 	return inv, true
 }
 
+// isShellExecCommandReplace reports whether an `exec` command replaces the
+// current shell process (i.e. specifies a command argument rather than only
+// redirections such as `exec 3>&1`).
+func isShellExecCommandReplace(cmd string) bool {
+	words := shellCommandWords(cmd)
+	if len(words) == 0 || words[0] != "exec" {
+		return false
+	}
+	args, ok := stripShellRedirectionArgs(words[1:])
+	if !ok {
+		return true
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			return i+1 < len(args)
+		}
+		if arg == "-c" || arg == "-l" {
+			continue
+		}
+		if arg == "-a" {
+			if i+1 >= len(args) {
+				return true
+			}
+			i++
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) bool) (bool, error) {
 	activeLines, err := activeBashCodeLinesChecked(runScript)
 	if err != nil {
@@ -10057,6 +10172,13 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				// brace group, or inside a helper function) are allowed.
 				guardedExit := cf.inConditionalOrFunc() || sc.prevOp == "||" || sc.prevOp == "&&"
 				if head == "exit" && (!guardedExit || !isExplicitNonZeroExit(body)) {
+					return false, nil
+				}
+				// `exec <cmd>` replaces the current shell process and never
+				// returns to subsequent commands (such as `popd` or `go test`);
+				// fail closed whenever an exec command replacement appears
+				// outside a subshell (redirection-only `exec 3>&1` is allowed).
+				if head == "exec" && isShellExecCommandReplace(body) {
 					return false, nil
 				}
 			}
@@ -10497,12 +10619,34 @@ type makefileRuleSpan struct {
 	recipeEnd   int
 	hasInline   bool
 	doubleColon bool
+	condKey     string
+}
+
+type makeCondFrame struct {
+	blockID int
+	branch  int
+}
+
+func formatMakeCondKey(stack []makeCondFrame) string {
+	if len(stack) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, f := range stack {
+		if i > 0 {
+			b.WriteByte('/')
+		}
+		fmt.Fprintf(&b, "%d:%d", f.blockID, f.branch)
+	}
+	return b.String()
 }
 
 // findActiveMakefileRuleSpansOK returns all active recipe-bearing rule spans
-// for target (empty if target has no recipe-bearing rules). For single-colon
-// rules, a later recipe-bearing rule overrides earlier ones; for double-colon
-// (`::`) rules, all recipe-bearing rules execute in order and are all returned.
+// for target (empty if target has no recipe-bearing rules). For unconditional
+// single-colon rules, a later recipe-bearing rule overrides earlier ones; for
+// mutually exclusive conditional (`ifeq`/`else`) branches, each branch's active
+// span is preserved separately; for double-colon (`::`) rules, all
+// recipe-bearing rules execute in order and are all returned.
 func findActiveMakefileRuleSpansOK(lines []string, target string) []makefileRuleSpan {
 	var active []makefileRuleSpan
 	inTarget := false
@@ -10516,6 +10660,27 @@ func findActiveMakefileRuleSpansOK(lines []string, target string) []makefileRule
 	hasInline := false
 	continuingRecipe := false
 	continuingHeader := false
+	var condStack []makeCondFrame
+	nextCondBlockID := 0
+	ruleStartCondDepth := 0
+	ruleCondKey := ""
+
+	applyCond := func(cond makefileCondKind) {
+		switch cond {
+		case makeCondOpen:
+			nextCondBlockID++
+			condStack = append(condStack, makeCondFrame{blockID: nextCondBlockID, branch: 0})
+		case makeCondElse:
+			if len(condStack) > 0 {
+				condStack[len(condStack)-1].branch++
+			}
+		case makeCondClose:
+			if len(condStack) > 0 {
+				condStack = condStack[:len(condStack)-1]
+			}
+		case makeCondNone:
+		}
+	}
 
 	finishRule := func(endIdx int) {
 		recipeEnd := endIdx
@@ -10534,11 +10699,22 @@ func findActiveMakefileRuleSpansOK(lines []string, target string) []makefileRule
 				recipeEnd:   recipeEnd,
 				hasInline:   hasInline,
 				doubleColon: inDoubleColon,
+				condKey:     ruleCondKey,
 			}
-			if inDoubleColon {
+			switch {
+			case inDoubleColon:
 				active = append(active, span)
-			} else {
+			case ruleCondKey == "":
 				active = []makefileRuleSpan{span}
+			default:
+				filtered := active[:0]
+				for _, prev := range active {
+					if prev.condKey != ruleCondKey {
+						filtered = append(filtered, prev)
+					}
+				}
+				filtered = append(filtered, span)
+				active = filtered
 			}
 		}
 		inTarget = false
@@ -10548,6 +10724,8 @@ func findActiveMakefileRuleSpansOK(lines []string, target string) []makefileRule
 		headerContInComment = false
 		hasRecipe = false
 		hasInline = false
+		ruleStartCondDepth = 0
+		ruleCondKey = ""
 	}
 
 	for i, line := range lines {
@@ -10592,14 +10770,27 @@ func findActiveMakefileRuleSpansOK(lines []string, target string) []makefileRule
 			if trimmed == "" {
 				continue
 			}
-			if strings.HasPrefix(trimmed, "#") || classifyMakefileConditionalLine(trimmed) != makeCondNone {
+			if strings.HasPrefix(trimmed, "#") {
+				continuingHeader = endsWithUnescapedBackslash(line)
+				continue
+			}
+			if cond := classifyMakefileConditionalLine(trimmed); cond != makeCondNone {
+				if (cond == makeCondElse || cond == makeCondClose) && len(condStack) == ruleStartCondDepth {
+					finishRule(i)
+				}
+				applyCond(cond)
 				continuingHeader = endsWithUnescapedBackslash(line)
 				continue
 			}
 			finishRule(i)
 		}
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "#") || classifyMakefileConditionalLine(trimmed) != makeCondNone {
+		if strings.HasPrefix(trimmed, "#") {
+			continuingHeader = endsWithUnescapedBackslash(line)
+			continue
+		}
+		if cond := classifyMakefileConditionalLine(trimmed); cond != makeCondNone {
+			applyCond(cond)
 			continuingHeader = endsWithUnescapedBackslash(line)
 			continue
 		}
@@ -10614,6 +10805,8 @@ func findActiveMakefileRuleSpansOK(lines []string, target string) []makefileRule
 		inDoubleColon = doubleColon
 		headerIdx = i
 		recipeStart = i + 1
+		ruleStartCondDepth = len(condStack)
+		ruleCondKey = formatMakeCondKey(condStack)
 		inRuleHeaderContinuation = false
 		headerContVarDepth = 0
 		headerContInComment = false
@@ -10960,6 +11153,7 @@ func convertMakefileTargetRulesToDoubleColon(t *testing.T, makefileText, target,
 				}
 			}
 		}
+		blockCondDepth := 0
 		for blockEnd < len(lines) {
 			nextLine := lines[blockEnd]
 			if blockInRecipeCont {
@@ -10973,6 +11167,88 @@ func convertMakefileTargetRulesToDoubleColon(t *testing.T, makefileText, target,
 				continue
 			}
 			nextTrimmed := strings.TrimSpace(nextLine)
+			if blockCondDepth > 0 {
+				switch classifyMakefileConditionalLine(nextTrimmed) {
+				case makeCondOpen:
+					blockCondDepth++
+				case makeCondClose:
+					blockCondDepth--
+				case makeCondElse, makeCondNone:
+				}
+				blockEnd++
+				continue
+			}
+			if classifyMakefileConditionalLine(nextTrimmed) == makeCondOpen {
+				// Peek across the conditional block to confirm it belongs to
+				// this recipe (contains recipe lines without unindented rules/
+				// assignments, or is followed by another recipe line).
+				peek := blockEnd + 1
+				peekCondDepth := 1
+				peekInCommentCont := false
+				sawRecipeInCond := false
+				sawNonRecipeInCond := false
+				for peek < len(lines) && peekCondDepth > 0 {
+					pl := lines[peek]
+					if peekInCommentCont {
+						peekInCommentCont = endsWithUnescapedBackslash(pl)
+						peek++
+						continue
+					}
+					if strings.HasPrefix(pl, "\t") {
+						sawRecipeInCond = true
+						peek++
+						continue
+					}
+					pt := strings.TrimSpace(pl)
+					if pt == "" {
+						peek++
+						continue
+					}
+					if strings.HasPrefix(pt, "#") {
+						peekInCommentCont = endsWithUnescapedBackslash(pl)
+						peek++
+						continue
+					}
+					switch classifyMakefileConditionalLine(pt) {
+					case makeCondOpen:
+						peekCondDepth++
+					case makeCondClose:
+						peekCondDepth--
+					case makeCondElse:
+					case makeCondNone:
+						sawNonRecipeInCond = true
+					}
+					peek++
+				}
+				if peekCondDepth == 0 && !sawNonRecipeInCond {
+					after := peek
+					afterCommentCont := false
+					for after < len(lines) {
+						al := lines[after]
+						if afterCommentCont {
+							afterCommentCont = endsWithUnescapedBackslash(al)
+							after++
+							continue
+						}
+						at := strings.TrimSpace(al)
+						if at == "" {
+							after++
+							continue
+						}
+						if strings.HasPrefix(at, "#") {
+							afterCommentCont = endsWithUnescapedBackslash(al)
+							after++
+							continue
+						}
+						break
+					}
+					if sawRecipeInCond || (after < len(lines) && strings.HasPrefix(lines[after], "\t")) {
+						blockCondDepth = 1
+						blockEnd++
+						continue
+					}
+				}
+			}
 			if nextTrimmed == "" || strings.HasPrefix(nextTrimmed, "#") {
 				// Include intervening blank and unindented `#` comment lines
 				// (including backslash-continued comments) when another
@@ -10998,7 +11274,7 @@ func convertMakefileTargetRulesToDoubleColon(t *testing.T, makefileText, target,
 					}
 					break
 				}
-				if peek < len(lines) && strings.HasPrefix(lines[peek], "\t") {
+				if peek < len(lines) && (strings.HasPrefix(lines[peek], "\t") || classifyMakefileConditionalLine(strings.TrimSpace(lines[peek])) == makeCondOpen) {
 					blockEnd = peek
 					continue
 				}
@@ -11070,13 +11346,18 @@ func makePrereqOnlyVetMakefile(t *testing.T, makefileText string) string {
 			if len(recipeLines) == 0 {
 				recipeLines = []string{"\t$(GOCMD) vet ./..."}
 			}
-			// Preserve existing prerequisites on this vet rule header (joining any
-			// backslash-wrapped header lines before parsing prerequisites).
+			// Move vet's existing prerequisites (including any order-only `|`
+			// prerequisites) onto the helper target so automatic variables like
+			// `$<` still resolve and parallel `make -j vet` orders
+			// `existingPrereqs -> helperTarget -> vet`.
 			logicalHeaders := makefileLogicalNonRecipeLines(headerOnly)
-			var existingPrereqs []string
+			rawPrereqsRHS := ""
 			if len(logicalHeaders) > 0 {
-				if _, prereqs, ok := parseMakefileRulePrereqs(logicalHeaders[0]); ok {
-					existingPrereqs = prereqs
+				lh := logicalHeaders[0]
+				if colonIdx := findUnescapedMakeColon(lh); colonIdx > 0 {
+					rhs := strings.TrimPrefix(lh[colonIdx+1:], ":")
+					prereqPart, _, _, _, _ := scanMakefileRuleHeaderChunk(rhs, 0, false)
+					rawPrereqsRHS = strings.TrimSpace(prereqPart)
 				}
 			}
 			helperTarget := pickHelper()
@@ -11084,14 +11365,17 @@ func makePrereqOnlyVetMakefile(t *testing.T, makefileText string) string {
 			if span.doubleColon {
 				colon = "::"
 			}
-			newPrereqs := append(slices.Clone(existingPrereqs), helperTarget)
-			vetHeader := "vet" + colon + " " + strings.Join(newPrereqs, " ")
+			vetHeader := "vet" + colon + " " + helperTarget
+			helperHeader := helperTarget + ":"
+			if rawPrereqsRHS != "" {
+				helperHeader = helperTarget + ": " + rawPrereqsRHS
+			}
 			var replacement []string
 			replacement = append(replacement,
 				vetHeader,
 				"",
 				".PHONY: "+helperTarget,
-				helperTarget+":",
+				helperHeader,
 			)
 			replacement = append(replacement, recipeLines...)
 			var next []string
@@ -11861,6 +12145,15 @@ func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
 			wantErrSubstr: "build job missing plain race test step",
 		},
 		{
+			name: "build_plain_race_pushd_and_exec_before_popd",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRun(t, step, "pushd tools >/dev/null && exec true\npopd >/dev/null\ngo test -race -cover -count=1 -timeout=25m ./...\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "build job missing plain race test step",
+		},
+		{
 			name: "build_plain_race_unguarded_brace_group_exit_1",
 			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
 				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
@@ -12443,6 +12736,12 @@ func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
 			name:          "makefile_computed_nested_define_then_ci_goflags",
 			ci:            ci,
 			makefile:      docsNormalizeEOL(makefile) + "\ndefine REPOCHECK_OUTER_COMP\ndefine $$(1)_COMMAND\n\t@echo cmd\nendef # inner\nendef # outer\nrepocheck-comp-ci: test\nrepocheck-comp-ci: GOFLAGS = -run=^$$\n",
+			wantErrSubstr: "makefile must not set or export GOFLAGS",
+		},
+		{
+			name:          "makefile_conditional_override_var_target_goflags",
+			ci:            ci,
+			makefile:      docsNormalizeEOL(makefile) + "\nifeq ($(REPOCHECK_COND),1)\noverride REPOCHECK_COND_JOB = other\nendif\nREPOCHECK_COND_JOB = repocheck-cond-job\n$(REPOCHECK_COND_JOB): test\nrepocheck-cond-job: GOFLAGS = -run=^$$\n",
 			wantErrSubstr: "makefile must not set or export GOFLAGS",
 		},
 		{
@@ -13191,16 +13490,26 @@ func TestIssue234MakeParsingFixtureAndShellGaps(t *testing.T) {
 		if !makefileSetsGOFLAGSForTarget(mfOverrideUndefineThenRestore, "test") {
 			t.Fatal("`override SUITES = test` after `override undefine SUITES` was not restored")
 		}
+		// Conditional `override` inside `ifeq` must record uncertainty (not a
+		// definite override that hides a subsequent plain assignment to JOB).
+		mfCondOverrideJob := "ifeq ($(CI),1)\noverride JOB = other\nendif\nJOB = ci-job\n$(JOB): test\nci-job: GOFLAGS = -run=^$$\n"
+		if !makefileSetsGOFLAGSForTarget(mfCondOverrideJob, "test") {
+			t.Fatal("conditional `override JOB = other` inside ifeq hid later `JOB = ci-job` and missed `ci-job: GOFLAGS`")
+		}
+		mfCondOverrideJobUnrelated := "ifeq ($(CI),1)\noverride JOB = other1\nendif\nJOB = other2\n$(JOB): test\nunrelated: export GOFLAGS := -mod=readonly\n"
+		if makefileSetsGOFLAGSForTarget(mfCondOverrideJobUnrelated, "test") {
+			t.Fatal("conditional `override JOB` with unrelated candidates falsely flagged unrelated target GOFLAGS")
+		}
 	})
 
 	t.Run("fixture_generators_valid_syntax_and_non_noop", func(t *testing.T) {
 		ci := testsupport.ReadRepoText(t, ".github/workflows/ci.yml")
 		baseMF := testsupport.ReadRepoText(t, "Makefile")
 
-		// 1a. makePrereqOnlyVetMakefile preserves existing prerequisites (e.g.
-		// `generate`) and moves vet's recipe onto a defined helper target without
-		// hardcoding a single helper name.
-		vetWithGenerate := "fmt:\n\t$(GOCMD) fmt ./...\n\ngenerate:\n\t@echo gen\n\nvet: generate\n\t$(GOCMD) vet ./...\n"
+		// 1a. makePrereqOnlyVetMakefile moves vet's prerequisites (e.g.
+		// `generate`) ONTO the helper target (`vet: vet-go` + `vet-go: generate`)
+		// so `$<` resolves and parallel `make -j vet` orders `generate -> vet-go -> vet`.
+		vetWithGenerate := "fmt:\n\t$(GOCMD) fmt ./...\n\ngenerate:\n\t@echo gen\n\nvet: generate\n\t$(GOCMD) vet -vettool=./$< ./...\n"
 		prereqOnly := makePrereqOnlyVetMakefile(t, vetWithGenerate)
 		if spans := findActiveMakefileRuleSpansOK(strings.Split(prereqOnly, "\n"), "vet"); len(spans) != 0 {
 			t.Fatalf("makePrereqOnlyVetMakefile left an active recipe on vet: %+v", spans)
@@ -13212,21 +13521,22 @@ func TestIssue234MakeParsingFixtureAndShellGaps(t *testing.T) {
 				vetPrereqs = append(vetPrereqs, prs...)
 			}
 		}
-		if !slices.Contains(vetPrereqs, "generate") {
-			t.Fatalf("makePrereqOnlyVetMakefile dropped existing vet prerequisite `generate`: prereqs=%v\n%s", vetPrereqs, prereqOnly)
+		if len(vetPrereqs) != 1 || vetPrereqs[0] == "generate" {
+			t.Fatalf("expected vet to depend solely on its helper target (not directly on `generate`), got vetPrereqs=%v\n%s", vetPrereqs, prereqOnly)
 		}
-		hasRecipeHelper := false
-		for _, pr := range vetPrereqs {
-			if pr == "generate" || pr == "fmt" {
-				continue
-			}
-			if spans := findActiveMakefileRuleSpansOK(strings.Split(prereqOnly, "\n"), pr); len(spans) == 1 {
-				hasRecipeHelper = true
-				break
+		helperName := vetPrereqs[0]
+		if spans := findActiveMakefileRuleSpansOK(strings.Split(prereqOnly, "\n"), helperName); len(spans) != 1 {
+			t.Fatalf("helper target %q missing active recipe: %+v\n%s", helperName, spans, prereqOnly)
+		}
+		var helperPrereqs []string
+		for _, line := range makefileLogicalNonRecipeLines(prereqOnly) {
+			tgts, prs, ok := parseMakefileRulePrereqs(line)
+			if ok && slices.Contains(tgts, helperName) {
+				helperPrereqs = append(helperPrereqs, prs...)
 			}
 		}
-		if !hasRecipeHelper {
-			t.Fatalf("makePrereqOnlyVetMakefile did not delegate vet recipe to a defined helper target: prereqs=%v\n%s", vetPrereqs, prereqOnly)
+		if !slices.Contains(helperPrereqs, "generate") {
+			t.Fatalf("helper target %q must own `generate` prerequisite for `$<` and `make -j`, got %v\n%s", helperName, helperPrereqs, prereqOnly)
 		}
 
 		// 1b. Already prerequisite-only `vet: generate go-vet` (arbitrary helper
@@ -13251,14 +13561,14 @@ func TestIssue234MakeParsingFixtureAndShellGaps(t *testing.T) {
 		}
 
 		// 1c. Multi-`::` `vet::` rules stay double-colon everywhere (never mixing
-		// `:` and `::`), preserve prerequisites, and move all recipes onto helpers.
+		// `:` and `::`), move prerequisites onto each helper, and leave 0 recipes on vet.
 		doubleColonVetMF := "fmt:\n\t$(GOCMD) fmt ./...\n\ngenerate:\n\t@echo gen\n\nvet:: generate\n\t@echo pre\n\nvet::\n\t$(GOCMD) vet ./...\n"
 		dcPrereqOnly := makePrereqOnlyVetMakefile(t, doubleColonVetMF)
 		if spans := findActiveMakefileRuleSpansOK(strings.Split(dcPrereqOnly, "\n"), "vet"); len(spans) != 0 {
 			t.Fatalf("makePrereqOnlyVetMakefile left active recipe on double-colon vet: %+v\n%s", spans, dcPrereqOnly)
 		}
 		dcVetHeaders := 0
-		var dcVetPrereqs []string
+		var dcVetHelpers []string
 		for _, line := range strings.Split(dcPrereqOnly, "\n") {
 			tgts, dc, _, _, ok := parseMakefileTargetHeader(line)
 			if ok && slices.Contains(tgts, "vet") {
@@ -13267,12 +13577,39 @@ func TestIssue234MakeParsingFixtureAndShellGaps(t *testing.T) {
 				}
 				dcVetHeaders++
 				if _, prs, okPr := parseMakefileRulePrereqs(line); okPr {
-					dcVetPrereqs = append(dcVetPrereqs, prs...)
+					dcVetHelpers = append(dcVetHelpers, prs...)
 				}
 			}
 		}
-		if dcVetHeaders != 2 || !slices.Contains(dcVetPrereqs, "generate") {
-			t.Fatalf("unexpected double-colon vet rewrite: headers=%d prereqs=%v\n%s", dcVetHeaders, dcVetPrereqs, dcPrereqOnly)
+		if dcVetHeaders != 2 || len(dcVetHelpers) != 2 || slices.Contains(dcVetHelpers, "generate") {
+			t.Fatalf("unexpected double-colon vet rewrite: headers=%d helpers=%v\n%s", dcVetHeaders, dcVetHelpers, dcPrereqOnly)
+		}
+		dcHelperOwnsGenerate := false
+		for _, h := range dcVetHelpers {
+			for _, line := range makefileLogicalNonRecipeLines(dcPrereqOnly) {
+				tgts, prs, ok := parseMakefileRulePrereqs(line)
+				if ok && slices.Contains(tgts, h) && slices.Contains(prs, "generate") {
+					dcHelperOwnsGenerate = true
+				}
+			}
+		}
+		if !dcHelperOwnsGenerate {
+			t.Fatalf("double-colon vet helper did not receive `generate` prerequisite:\n%s", dcPrereqOnly)
+		}
+
+		// 1d. Mutually exclusive `ifeq`/`else` branches defining two `vet:` (or
+		// `vet::`) rules are tracked as distinct active spans and both rewritten
+		// cleanly into valid Make syntax with 0 recipes left on `vet`.
+		condVetMF := "fmt:\n\t$(GOCMD) fmt ./...\n\ngenerate:\n\t@echo gen\n\nifeq ($(CI),1)\nvet: generate\n\t$(GOCMD) vet -shadow ./...\nelse\nvet:\n\t$(GOCMD) vet ./...\nendif\n"
+		if spans := findActiveMakefileRuleSpansOK(strings.Split(condVetMF, "\n"), "vet"); len(spans) != 2 {
+			t.Fatalf("expected 2 distinct active vet spans across ifeq/else branches, got %d: %+v", len(spans), spans)
+		}
+		condVetPrereqOnly := makePrereqOnlyVetMakefile(t, condVetMF)
+		if spans := findActiveMakefileRuleSpansOK(strings.Split(condVetPrereqOnly, "\n"), "vet"); len(spans) != 0 {
+			t.Fatalf("makePrereqOnlyVetMakefile left active recipe on conditional vet: %+v\n%s", spans, condVetPrereqOnly)
+		}
+		if !strings.Contains(condVetPrereqOnly, "\nelse\n") || !strings.Contains(condVetPrereqOnly, "\nendif") {
+			t.Fatalf("makePrereqOnlyVetMakefile corrupted ifeq/else/endif framing:\n%s", condVetPrereqOnly)
 		}
 		// Re-running on repo Makefile (regardless of vet's checked-in shape) also works cleanly.
 		repoVetPrereqOnly := makePrereqOnlyVetMakefile(t, baseMF)
@@ -13280,7 +13617,7 @@ func TestIssue234MakeParsingFixtureAndShellGaps(t *testing.T) {
 			t.Fatalf("makePrereqOnlyVetMakefile on repo Makefile left active recipe on vet: %+v", spans)
 		}
 
-		// 2. convertMakefileTargetRulesToDoubleColon splits shared multi-target
+		// 2a. convertMakefileTargetRulesToDoubleColon splits shared multi-target
 		// headers (`lint test: fmt`) even when unindented `#` comments (including
 		// backslash-continued comments) appear inside the recipe, preserving the
 		// full recipe body for BOTH targets while keeping `lint` single-colon.
@@ -13317,6 +13654,21 @@ func TestIssue234MakeParsingFixtureAndShellGaps(t *testing.T) {
 		}
 		if gotTest, ok := makefileTargetRecipeLines(converted, "test"); !ok || !slices.Equal(gotTest, wantRecipes) {
 			t.Fatalf("target `test` recipe truncated across `#` comment: ok=%v got=%v want=%v\n%s", ok, gotTest, wantRecipes, converted)
+		}
+
+		// 2b. Shared multi-target rule containing an unindented `ifeq`/`endif`
+		// conditional inside the recipe keeps both the conditional block and
+		// post-`endif` recipe lines on BOTH `check` and `test`.
+		sharedCondMF := "check test: fmt\n\t@echo step1\nifeq ($(VERBOSE),1)\n\t@echo verbose\nendif\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		convertedCond := convertMakefileTargetRulesToDoubleColon(t, sharedCondMF, "test", "fmt")
+		if gotCheck, ok := makefileTargetRecipeLines(convertedCond, "check"); !ok || !slices.Equal(gotCheck, wantRecipes) {
+			t.Fatalf("sibling target `check` lost post-endif recipe lines: ok=%v got=%v want=%v\n%s", ok, gotCheck, wantRecipes, convertedCond)
+		}
+		if gotTest, ok := makefileTargetRecipeLines(convertedCond, "test"); !ok || !slices.Equal(gotTest, wantRecipes) {
+			t.Fatalf("target `test` lost post-endif recipe lines: ok=%v got=%v want=%v\n%s", ok, gotTest, wantRecipes, convertedCond)
+		}
+		if strings.Count(convertedCond, "ifeq ($(VERBOSE),1)") != 2 || strings.Count(convertedCond, "\t@echo verbose") != 2 {
+			t.Fatalf("expected conditional recipe block duplicated onto both check and test:\n%s", convertedCond)
 		}
 
 		// 3. replaceMakefileTargetRuleToggle and the full valid-variants suite
@@ -13416,6 +13768,26 @@ func TestIssue234MakeParsingFixtureAndShellGaps(t *testing.T) {
 				name:   "plain_brace_after_unrelated_line_still_rejected",
 				script: "helper()\necho not_a_brace\n{\n  exit 1\n}\ngo test -race -cover -count=1 -timeout=25m ./...\n",
 				want:   false,
+			},
+			{
+				name:   "pushd_and_exec_replaces_shell_rejected",
+				script: "pushd tools && exec true\npopd\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "top_level_exec_command_rejected",
+				script: "exec true\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "redirection_only_exec_accepted",
+				script: "exec 3>&1\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
+			},
+			{
+				name:   "subshell_exec_accepted",
+				script: "( exec true )\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
