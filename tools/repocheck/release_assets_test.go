@@ -7858,6 +7858,37 @@ func parseMakefileTargetHeader(line string) ([]string, bool, string, bool, bool)
 	return targets, doubleColon, inlineRecipe, hasInlineRecipe, ok
 }
 
+type makeRuleActiveMode uint8
+
+const (
+	makeRuleInactive makeRuleActiveMode = iota
+	makeRuleCondActive
+	makeRuleUncondActive
+)
+
+func isPlainMakeElse(trimmed string) bool {
+	return stripUnescapedMakeComment(trimmed) == "else"
+}
+
+type makeRuleCondFrame struct {
+	entryMode           makeRuleActiveMode
+	entryDoubleColon    bool
+	entryOverridesPrior bool
+	entryHasRecipe      bool
+	entryRuleRecipes    []string
+	entryCommitted      bool
+	sawPlainElse        bool
+	curBranchChanged    bool
+	anyBranchChanged    bool
+	anyBranchRecipe     bool
+	anyBranchActive     bool
+	allBranchesActive   bool
+	anyBranchOverrides  bool
+	allBranchesDC       bool
+	anyBranchDC         bool
+	anyBranchSingle     bool
+}
+
 // makefileTargetRecipeLines extracts the effective unconditional logical recipe
 // commands declared for target in makefileText. It joins GNU Make
 // backslash-newline continuations (`\` at EOL, stripping at most one leading
@@ -7865,10 +7896,12 @@ func parseMakefileTargetHeader(line string) ([]string, bool, string, bool, bool)
 // commands, honors `# comment \` line continuations (§3.1.1), tolerates
 // optional spaces before `:` (`test :`), prerequisites immediately after `:`
 // (`test:fmt`), Make conditional directives (`ifdef`/`ifndef`/`ifeq`/`ifneq`/
-// `else`/`endif`) while refusing to credit commands defined only inside a
-// conditional branch (`condDepth > 0`), and handles duplicate target rules
-// (preserving earlier recipes across prerequisite-only rules, replacing on
-// overriding single-colon rules including empty overrides such as `test: ;`,
+// `else`/`endif`) — including shared tabbed recipes attached after an
+// exhaustive conditional target header (`ifeq ... / test: vet / else / test:
+// fmt / endif`) while failing closed when a conditional branch omits the target
+// or overrides an earlier single-colon recipe — and handles duplicate target
+// rules (preserving earlier recipes across prerequisite-only rules, replacing
+// on overriding single-colon rules including empty overrides such as `test: ;`,
 // and appending on double-colon `::` rules).
 func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 	lines := strings.Split(docsNormalizeEOL(makefileText), "\n")
@@ -7876,27 +7909,28 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 	var ruleRecipes []string
 	var currentRecipe strings.Builder
 	found := false
-	inTarget := false
+	activeMode := makeRuleInactive
 	inDoubleColon := false
+	overridesPrior := false
 	hasRecipe := false
 	continuingRecipe := false
 	continuingHeader := false
 	inTargetHeaderCont := false
 	headerContVarDepth := 0
 	headerContInComment := false
-	currentRecipeCondDepth := 0
-	condDepth := 0
-	ruleStartCondDepth := 0
+	currentRecipeUncond := false
+	var condStack []makeRuleCondFrame
 
 	flushCurrentRecipe := func() {
 		defer func() {
 			currentRecipe.Reset()
 			continuingRecipe = false
+			currentRecipeUncond = false
 		}()
 		if currentRecipe.Len() == 0 {
 			return
 		}
-		if cmd := strings.TrimSpace(currentRecipe.String()); cmd != "" && currentRecipeCondDepth == 0 {
+		if cmd := strings.TrimSpace(currentRecipe.String()); cmd != "" && currentRecipeUncond {
 			ruleRecipes = append(ruleRecipes, cmd)
 		}
 	}
@@ -7905,23 +7939,148 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 		if !hasRecipe {
 			return
 		}
-		if inDoubleColon {
+		if inDoubleColon || !overridesPrior {
 			recipes = append(recipes, ruleRecipes...)
 		} else {
 			recipes = slices.Clone(ruleRecipes)
 		}
 		ruleRecipes = nil
 		hasRecipe = false
+		overridesPrior = false
 	}
-	applyCond := func(kind makefileCondKind) {
-		switch kind {
-		case makeCondOpen:
-			condDepth++
-		case makeCondClose:
-			if condDepth > 0 {
-				condDepth--
+	noteCondBranchRuleChange := func() {
+		if len(condStack) == 0 {
+			return
+		}
+		committedNow := false
+		for idx := range condStack {
+			f := &condStack[idx]
+			if !f.anyBranchChanged && !f.entryCommitted && f.entryMode != makeRuleInactive && f.entryHasRecipe {
+				if !committedNow {
+					if f.entryDoubleColon || !f.entryOverridesPrior {
+						recipes = append(recipes, f.entryRuleRecipes...)
+					} else {
+						recipes = slices.Clone(f.entryRuleRecipes)
+					}
+					committedNow = true
+				}
+				f.entryCommitted = true
 			}
-		case makeCondNone, makeCondElse:
+			f.curBranchChanged = true
+			f.anyBranchChanged = true
+		}
+		if committedNow {
+			// Current branch still held the pre-conditional rule; drop it so
+			// the branch's new rule/end does not re-commit entryRuleRecipes.
+			ruleRecipes = nil
+			hasRecipe = false
+			overridesPrior = false
+		}
+	}
+	foldCondBranch := func(frame *makeRuleCondFrame, mode makeRuleActiveMode, dc, ov bool) {
+		if mode != makeRuleInactive {
+			frame.anyBranchActive = true
+			if mode != makeRuleUncondActive {
+				frame.allBranchesActive = false
+			}
+			if ov {
+				frame.anyBranchOverrides = true
+			}
+			if dc {
+				frame.anyBranchDC = true
+			} else {
+				frame.anyBranchSingle = true
+				frame.allBranchesDC = false
+			}
+		} else {
+			frame.allBranchesActive = false
+			frame.allBranchesDC = false
+		}
+	}
+	finishCondBranch := func(frame *makeRuleCondFrame) {
+		flushCurrentRecipe()
+		if frame.curBranchChanged && activeMode != makeRuleInactive && hasRecipe {
+			commitRule()
+		}
+		if hasRecipe {
+			frame.anyBranchRecipe = true
+		}
+		foldCondBranch(frame, activeMode, inDoubleColon, overridesPrior)
+	}
+	handleCondLine := func(cond makefileCondKind, trimmed string) {
+		switch cond {
+		case makeCondOpen:
+			condStack = append(condStack, makeRuleCondFrame{
+				entryMode:           activeMode,
+				entryDoubleColon:    inDoubleColon,
+				entryOverridesPrior: overridesPrior,
+				entryHasRecipe:      hasRecipe,
+				entryRuleRecipes:    slices.Clone(ruleRecipes),
+				allBranchesActive:   true,
+				allBranchesDC:       true,
+			})
+		case makeCondElse:
+			if len(condStack) == 0 {
+				return
+			}
+			frame := &condStack[len(condStack)-1]
+			finishCondBranch(frame)
+			if isPlainMakeElse(trimmed) {
+				frame.sawPlainElse = true
+			}
+			activeMode = frame.entryMode
+			inDoubleColon = frame.entryDoubleColon
+			frame.curBranchChanged = false
+			if frame.entryCommitted {
+				overridesPrior = false
+				hasRecipe = false
+				ruleRecipes = nil
+			} else {
+				overridesPrior = frame.entryOverridesPrior
+				hasRecipe = frame.entryHasRecipe
+				ruleRecipes = slices.Clone(frame.entryRuleRecipes)
+			}
+		case makeCondClose:
+			if len(condStack) == 0 {
+				return
+			}
+			frame := condStack[len(condStack)-1]
+			finishCondBranch(&frame)
+			condStack = condStack[:len(condStack)-1]
+			if !frame.anyBranchChanged {
+				activeMode = frame.entryMode
+				inDoubleColon = frame.entryDoubleColon
+				overridesPrior = frame.entryOverridesPrior
+				hasRecipe = frame.entryHasRecipe || frame.anyBranchRecipe
+				ruleRecipes = frame.entryRuleRecipes
+				return
+			}
+			if !frame.sawPlainElse {
+				entryOv := frame.entryOverridesPrior && !frame.entryCommitted
+				foldCondBranch(&frame, frame.entryMode, frame.entryDoubleColon, entryOv)
+			}
+			mixedColons := frame.anyBranchDC && frame.anyBranchSingle
+			switch {
+			case !frame.anyBranchActive:
+				activeMode = makeRuleInactive
+				inDoubleColon = false
+				overridesPrior = false
+			case frame.allBranchesActive && !mixedColons:
+				activeMode = makeRuleUncondActive
+				inDoubleColon = frame.allBranchesDC
+				overridesPrior = frame.anyBranchOverrides
+			default:
+				activeMode = makeRuleCondActive
+				inDoubleColon = frame.allBranchesDC && !frame.anyBranchSingle
+				overridesPrior = frame.anyBranchOverrides || frame.anyBranchSingle
+			}
+			hasRecipe = false
+			ruleRecipes = nil
+			if len(condStack) > 0 {
+				condStack[len(condStack)-1].curBranchChanged = true
+				condStack[len(condStack)-1].anyBranchChanged = true
+			}
+		case makeCondNone:
 		}
 	}
 
@@ -7948,11 +8107,12 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 					inTargetHeaderCont = false
 					headerContVarDepth = 0
 					headerContInComment = false
+					isUncond := len(condStack) == 0 && activeMode == makeRuleUncondActive
 					if endsWithUnescapedBackslash(inlineCmd) {
 						currentRecipe.WriteString(inlineCmd[:len(inlineCmd)-1])
-						currentRecipeCondDepth = condDepth
+						currentRecipeUncond = isUncond
 						continuingRecipe = true
-					} else if inlineCmd != "" && condDepth == 0 {
+					} else if inlineCmd != "" && isUncond {
 						ruleRecipes = append(ruleRecipes, inlineCmd)
 					}
 					continue
@@ -7966,17 +8126,18 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 			}
 			continue
 		}
-		if inTarget {
+		if activeMode != makeRuleInactive {
 			if strings.HasPrefix(line, "\t") {
 				hasRecipe = true
 				part := line[1:]
+				isUncond := len(condStack) == 0 && activeMode == makeRuleUncondActive
 				if endsWithUnescapedBackslash(part) {
 					currentRecipe.WriteString(part[:len(part)-1])
-					currentRecipeCondDepth = condDepth
+					currentRecipeUncond = isUncond
 					continuingRecipe = true
 					continue
 				}
-				if cmd := strings.TrimSpace(part); cmd != "" && condDepth == 0 {
+				if cmd := strings.TrimSpace(part); cmd != "" && isUncond {
 					ruleRecipes = append(ruleRecipes, cmd)
 				}
 				continue
@@ -7990,16 +8151,15 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 				continue
 			}
 			if cond := classifyMakefileConditionalLine(trimmed); cond != makeCondNone {
-				if (cond == makeCondElse || cond == makeCondClose) && condDepth == ruleStartCondDepth {
-					commitRule()
-					inTarget = false
-				}
-				applyCond(cond)
+				handleCondLine(cond, trimmed)
 				continuingHeader = endsWithUnescapedBackslash(line)
 				continue
 			}
+			noteCondBranchRuleChange()
 			commitRule()
-			inTarget = false
+			activeMode = makeRuleInactive
+			inDoubleColon = false
+			overridesPrior = false
 		}
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "#") {
@@ -8007,7 +8167,7 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 			continue
 		}
 		if cond := classifyMakefileConditionalLine(trimmed); cond != makeCondNone {
-			applyCond(cond)
+			handleCondLine(cond, trimmed)
 			continuingHeader = endsWithUnescapedBackslash(line)
 			continue
 		}
@@ -8018,18 +8178,20 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 			}
 			continue
 		}
+		noteCondBranchRuleChange()
 		found = true
-		inTarget = true
-		ruleStartCondDepth = condDepth
+		activeMode = makeRuleUncondActive
 		inDoubleColon = doubleColon
+		overridesPrior = !doubleColon
 		ruleRecipes = nil
 		hasRecipe = hasInlineRecipe
 		if hasInlineRecipe {
+			isUncond := len(condStack) == 0 && activeMode == makeRuleUncondActive
 			if endsWithUnescapedBackslash(inlineRecipe) {
 				currentRecipe.WriteString(inlineRecipe[:len(inlineRecipe)-1])
-				currentRecipeCondDepth = condDepth
+				currentRecipeUncond = isUncond
 				continuingRecipe = true
-			} else if inlineRecipe != "" && condDepth == 0 {
+			} else if inlineRecipe != "" && isUncond {
 				ruleRecipes = append(ruleRecipes, inlineRecipe)
 			}
 		} else if endsWithUnescapedBackslash(line) {
@@ -8039,7 +8201,7 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 			headerContInComment = rhsInComment
 		}
 	}
-	if inTarget {
+	if activeMode != makeRuleInactive {
 		commitRule()
 	}
 	return recipes, found
@@ -8418,35 +8580,150 @@ func appendUniqueMakeVal(vals []string, v string) []string {
 	return append(vals, v)
 }
 
+const (
+	maxMakeCandidateDepth = 8
+	maxMakeCandidates     = 64
+)
+
+func expandMakeStringCandidates(s string, vars map[string]makeVarState, depth int, active map[string]bool) []string {
+	if depth > maxMakeCandidateDepth {
+		return []string{s}
+	}
+	partials := []string{""}
+	appendSuffixes := func(suffixes []string) {
+		if len(suffixes) == 0 {
+			return
+		}
+		next := make([]string, 0, min(len(partials)*len(suffixes), maxMakeCandidates))
+		for _, p := range partials {
+			for _, suf := range suffixes {
+				cand := p + suf
+				if !slices.Contains(next, cand) {
+					next = append(next, cand)
+					if len(next) >= maxMakeCandidates {
+						partials = next
+						return
+					}
+				}
+			}
+		}
+		partials = next
+	}
+	expandKey := func(key, raw string) []string {
+		st, ok := vars[key]
+		if !ok || active[key] {
+			return []string{raw}
+		}
+		if !st.unresolved {
+			if st.simple {
+				return []string{st.val}
+			}
+			active[key] = true
+			res := expandMakeStringCandidates(st.val, vars, depth+1, active)
+			delete(active, key)
+			return res
+		}
+		if len(st.possibleVals) == 0 {
+			return []string{raw}
+		}
+		active[key] = true
+		defer delete(active, key)
+		var out []string
+		for _, cand := range st.possibleVals {
+			for _, sub := range expandMakeStringCandidates(cand, vars, depth+1, active) {
+				if !slices.Contains(out, sub) {
+					out = append(out, sub)
+					if len(out) >= maxMakeCandidates {
+						return out
+					}
+				}
+			}
+		}
+		if len(out) == 0 {
+			return []string{raw}
+		}
+		return out
+	}
+
+	for i := 0; i < len(s); i++ {
+		if s[i] != '$' {
+			for j := range partials {
+				partials[j] += s[i : i+1]
+			}
+			continue
+		}
+		if i+1 >= len(s) {
+			for j := range partials {
+				partials[j] += "$"
+			}
+			continue
+		}
+		next := s[i+1]
+		if next == '$' {
+			for j := range partials {
+				partials[j] += "$"
+			}
+			i++
+			continue
+		}
+		if next == '(' || next == '{' {
+			closeCh := byte(')')
+			if next == '{' {
+				closeCh = '}'
+			}
+			nest := 1
+			j := i + 2
+			for j < len(s) && nest > 0 {
+				if s[j] == next {
+					nest++
+				} else if s[j] == closeCh {
+					nest--
+					if nest == 0 {
+						break
+					}
+				}
+				j++
+			}
+			if nest != 0 {
+				appendSuffixes([]string{s[i:]})
+				break
+			}
+			expr := s[i+2 : j]
+			raw := s[i : j+1]
+			if expr == "" || strings.ContainsAny(expr, " \t,:$") {
+				appendSuffixes([]string{raw})
+			} else {
+				appendSuffixes(expandKey(expr, raw))
+			}
+			i = j
+			continue
+		}
+		if next == ' ' || next == '\t' {
+			for j := range partials {
+				partials[j] += "$"
+			}
+			continue
+		}
+		appendSuffixes(expandKey(string(next), s[i:i+2]))
+		i++
+	}
+	return partials
+}
+
 func expandMakeTargetCandidates(rawTgt string, vars map[string]makeVarState) []string {
 	expTgt, unresolvedTgt := expandMakeVars(rawTgt, vars, 0)
 	if !unresolvedTgt {
 		return strings.Fields(expTgt)
 	}
 	out := []string{rawTgt}
-	// If rawTgt is a direct variable reference like `$(JOB)` or `${JOB}` whose
-	// state recorded concrete conditional/maybeOverride candidate values,
-	// expand each candidate so ancestor edges include every reachable target name.
-	var key string
-	switch {
-	case strings.HasPrefix(rawTgt, "$(") && strings.HasSuffix(rawTgt, ")") && !strings.ContainsAny(rawTgt[2:len(rawTgt)-1], " \t,:$()"):
-		key = rawTgt[2 : len(rawTgt)-1]
-	case strings.HasPrefix(rawTgt, "${") && strings.HasSuffix(rawTgt, "}") && !strings.ContainsAny(rawTgt[2:len(rawTgt)-1], " \t,:${}"):
-		key = rawTgt[2 : len(rawTgt)-1]
-	case len(rawTgt) == 2 && rawTgt[0] == '$' && rawTgt[1] != '$' && rawTgt[1] != ' ' && rawTgt[1] != '\t':
-		key = rawTgt[1:]
-	}
-	if key != "" {
-		if st, ok := vars[key]; ok {
-			for _, cand := range st.possibleVals {
-				expCand, uCand := expandMakeVars(cand, vars, 0)
-				if !uCand {
-					for _, f := range strings.Fields(expCand) {
-						if !slices.Contains(out, f) {
-							out = append(out, f)
-						}
-					}
-				}
+	// Expand both whole-token (`$(JOB)`) and embedded (`ci-$(SUITE)`,
+	// `$(PREFIX)-${SUITE}`) variable references using any concrete
+	// conditional/maybeOverride candidate values recorded in vars, bounded by
+	// depth/cardinality and cycle detection so recursive variables cannot loop.
+	for _, cand := range expandMakeStringCandidates(rawTgt, vars, 0, map[string]bool{}) {
+		for _, f := range strings.Fields(cand) {
+			if !slices.Contains(out, f) {
+				out = append(out, f)
 			}
 		}
 	}
@@ -8783,7 +9060,11 @@ func makefileSetsGOFLAGSForTarget(makefileText, target string) bool {
 			switch op {
 			case ":=", "::=", ":::=":
 				exp, u := expandMakeVars(val, vars, 0)
-				vars[name] = makeVarState{val: exp, simple: true, unresolved: u, override: definiteOverride}
+				var cands []string
+				if u {
+					cands = expandMakeStringCandidates(val, vars, 0, map[string]bool{})
+				}
+				vars[name] = makeVarState{val: exp, simple: true, unresolved: u, override: definiteOverride, possibleVals: cands}
 			case "=":
 				vars[name] = makeVarState{val: val, simple: false, unresolved: false, override: definiteOverride}
 			case "?=":
@@ -8877,55 +9158,268 @@ func makefileSetsGOFLAGSForTarget(makefileText, target string) bool {
 	}
 	targetsReachingUnresolved := collectAncestors(unresolvedSeeds)
 
-	for _, line := range logicalLines {
-		trimmed := stripUnescapedMakeComment(line)
-		if trimmed == "" {
-			continue
-		}
+	lineSetsGOFLAGSForTarget := func(trimmed string) bool {
 		if isMakeGOFLAGSAssignment(trimmed) {
 			return true
 		}
 		// Target-specific or pattern-specific variable assignment
 		// (e.g. `test: override export GOFLAGS = -run=^$`, `%: GOFLAGS = ...`,
-		// `all: GOFLAGS += ...`).
+		// `all: GOFLAGS += ...`, `ci-$(SUITE): GOFLAGS = ...`).
 		colonIdx := findUnescapedMakeColon(trimmed)
 		if colonIdx > 0 && !containsUnescapedCharOutsideMakeVars(trimmed[:colonIdx], '=') {
 			rhs := strings.TrimLeft(trimmed[colonIdx+1:], ": \t")
 			if isMakeGOFLAGSAssignment(rhs) {
 				isPrivate := makeVarHasPrivateModifier(rhs)
-				for _, pat := range strings.Fields(trimmed[:colonIdx]) {
-					if makeTargetOrPatternMatches(pat, target) {
-						return true
-					}
-					if !isPrivate {
-						for anc := range ancestors {
-							if makeTargetOrPatternMatches(pat, anc) {
-								return true
-							}
+				for _, rawPat := range strings.Fields(trimmed[:colonIdx]) {
+					for _, pat := range expandMakeTargetCandidates(rawPat, vars) {
+						if makeTargetOrPatternMatches(pat, target) {
+							return true
 						}
-						for uTgt := range targetsReachingUnresolved {
-							if makeTargetOrPatternMatches(pat, uTgt) {
-								return true
+						if !isPrivate {
+							for anc := range ancestors {
+								if makeTargetOrPatternMatches(pat, anc) {
+									return true
+								}
+							}
+							for uTgt := range targetsReachingUnresolved {
+								if makeTargetOrPatternMatches(pat, uTgt) {
+									return true
+								}
 							}
 						}
 					}
 				}
 			}
 		}
+		return false
+	}
+
+	defineHasGOFLAGS := map[string]bool{}
+	defineDynamicInvoke := map[string]bool{}
+	defineCalls := map[string][]string{}
+	var topLevelInvoked []string
+	topLevelDynamicInvoke := false
+	pass2DefineDepth := 0
+	var currentDefineNames []string
+	currentDefineUnresolved := false
+
+	for _, line := range logicalLines {
+		trimmed := stripUnescapedMakeComment(line)
+		if pass2DefineDepth > 0 {
+			if _, _, ok := parseMakeDefineHeader(line); ok {
+				pass2DefineDepth++
+				continue
+			}
+			if isMakeEndefLine(line) {
+				pass2DefineDepth--
+				if pass2DefineDepth == 0 {
+					currentDefineNames = nil
+					currentDefineUnresolved = false
+				}
+				continue
+			}
+			if trimmed == "" {
+				continue
+			}
+			if lineSetsGOFLAGSForTarget(trimmed) {
+				if currentDefineUnresolved {
+					return true
+				}
+				for _, name := range currentDefineNames {
+					defineHasGOFLAGS[name] = true
+				}
+			}
+			called, dyn := scanMakeTemplateInvocations(trimmed, true)
+			for _, name := range currentDefineNames {
+				if dyn {
+					defineDynamicInvoke[name] = true
+				}
+				for _, c := range called {
+					if !slices.Contains(defineCalls[name], c) {
+						defineCalls[name] = append(defineCalls[name], c)
+					}
+				}
+			}
+			continue
+		}
+		if trimmed == "" {
+			continue
+		}
+		if defName, _, ok := parseMakeDefineHeader(line); ok {
+			if isMakeGOFLAGSAssignment(trimmed) {
+				return true
+			}
+			cands := expandMakeTargetCandidates(defName, vars)
+			var concreteNames []string
+			for _, cand := range cands {
+				if cand == "GOFLAGS" {
+					return true
+				}
+				if !strings.Contains(cand, "$") && !slices.Contains(concreteNames, cand) {
+					concreteNames = append(concreteNames, cand)
+				}
+			}
+			pass2DefineDepth = 1
+			currentDefineNames = concreteNames
+			currentDefineUnresolved = len(concreteNames) == 0
+			continue
+		}
+		if lineSetsGOFLAGSForTarget(trimmed) {
+			return true
+		}
+		called, dyn := scanMakeTemplateInvocations(trimmed, false)
+		if dyn {
+			topLevelDynamicInvoke = true
+		}
+		for _, c := range called {
+			if !slices.Contains(topLevelInvoked, c) {
+				topLevelInvoked = append(topLevelInvoked, c)
+			}
+		}
+	}
+	if len(defineHasGOFLAGS) > 0 {
+		if topLevelDynamicInvoke {
+			return true
+		}
+		visited := map[string]bool{}
+		queue := slices.Clone(topLevelInvoked)
+		for len(queue) > 0 {
+			name := queue[0]
+			queue = queue[1:]
+			if visited[name] {
+				continue
+			}
+			visited[name] = true
+			if defineHasGOFLAGS[name] || defineDynamicInvoke[name] {
+				return true
+			}
+			queue = append(queue, defineCalls[name]...)
+		}
 	}
 	return false
 }
 
+// scanMakeTemplateInvocations scans s for unescaped GNU Make `$(call NAME,...)`,
+// `${call NAME,...}`, and `$(eval ...)` / `${eval ...}` template invocations.
+// When allowDoubleDollar is true (inside a `define` template body that may be
+// passed to `$(eval $(call ...))`), `$$(...)` / `$${...}` forms are also
+// inspected. It returns referenced template names and reports dynamic=true when
+// a call target is itself computed via a Make variable expansion.
+func scanMakeTemplateInvocations(s string, allowDoubleDollar bool) (called []string, dynamic bool) {
+	addCalled := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return
+		}
+		if strings.Contains(name, "$") {
+			dynamic = true
+			return
+		}
+		if !slices.Contains(called, name) {
+			called = append(called, name)
+		}
+	}
+	var scan func(expr string, insideEval bool)
+	scan = func(expr string, insideEval bool) {
+		for i := 0; i < len(expr); i++ {
+			if expr[i] != '$' || i+1 >= len(expr) {
+				continue
+			}
+			next := expr[i+1]
+			if next == '$' {
+				if allowDoubleDollar && i+2 < len(expr) && (expr[i+2] == '(' || expr[i+2] == '{') {
+					// Step onto the second `$` so `$$(...)` is scanned as `$(...)`.
+					continue
+				}
+				i++
+				continue
+			}
+			if next != '(' && next != '{' {
+				if insideEval && next != ' ' && next != '\t' {
+					addCalled(string(next))
+				}
+				i++
+				continue
+			}
+			closeCh := byte(')')
+			if next == '{' {
+				closeCh = '}'
+			}
+			nest := 1
+			j := i + 2
+			for j < len(expr) && nest > 0 {
+				if expr[j] == next {
+					nest++
+				} else if expr[j] == closeCh {
+					nest--
+					if nest == 0 {
+						break
+					}
+				}
+				j++
+			}
+			if nest != 0 {
+				break
+			}
+			inner := strings.TrimSpace(expr[i+2 : j])
+			switch {
+			case (strings.HasPrefix(inner, "call ") || strings.HasPrefix(inner, "call\t")):
+				argRest := strings.TrimLeft(inner[len("call"):], " \t")
+				commaIdx := -1
+				varDepth := 0
+				for k := 0; k < len(argRest); k++ {
+					if argRest[k] == '$' && k+1 < len(argRest) && (argRest[k+1] == '(' || argRest[k+1] == '{') {
+						varDepth++
+						k++
+						continue
+					}
+					if varDepth > 0 {
+						if argRest[k] == ')' || argRest[k] == '}' {
+							varDepth--
+						}
+						continue
+					}
+					if argRest[k] == ',' {
+						commaIdx = k
+						break
+					}
+				}
+				callee := argRest
+				if commaIdx >= 0 {
+					callee = argRest[:commaIdx]
+				}
+				addCalled(callee)
+				scan(argRest, insideEval)
+			case (strings.HasPrefix(inner, "eval ") || strings.HasPrefix(inner, "eval\t")):
+				evalBody := strings.TrimLeft(inner[len("eval"):], " \t")
+				scan(evalBody, true)
+			case insideEval && (strings.HasPrefix(inner, "value ") || strings.HasPrefix(inner, "value\t")):
+				addCalled(strings.TrimSpace(inner[len("value"):]))
+			default:
+				if insideEval && inner != "" && !strings.ContainsAny(inner, " \t,:$") {
+					addCalled(inner)
+				}
+				scan(inner, insideEval)
+			}
+			i = j
+		}
+	}
+	scan(s, false)
+	return called, dynamic
+}
+
 // splitShellSimpleCommands splits a single logical shell command line on
 // unquoted command separators (`&&`, `||`, `;`, `|`, `&`, keeping `>&` and `<&`
-// attached, and keeping `&>` / `&>>` attached only when
-// allowBashAmpersandRedirect is true) and truncates unquoted `#` comments.
+// attached, keeping `&>` / `&>>` and Bash process substitutions `>(...)` /
+// `<(...)` attached only when allowBashAmpersandRedirect is true) and truncates
+// unquoted `#` comments.
 func splitShellSimpleCommands(line string, allowBashAmpersandRedirect bool) []shellSimpleCommand {
 	var cmds []shellSimpleCommand
 	var cur strings.Builder
 	inSingle := false
 	inDouble := false
 	escaped := false
+	procSubstDepth := 0
 	prevOp := ""
 
 	flushWithOp := func(nextOp string) {
@@ -8964,6 +9458,22 @@ func splitShellSimpleCommands(line string, allowBashAmpersandRedirect bool) []sh
 			}
 			continue
 		}
+		if procSubstDepth > 0 {
+			cur.WriteByte(c)
+			switch c {
+			case '\\':
+				escaped = true
+			case '\'':
+				inSingle = true
+			case '"':
+				inDouble = true
+			case '(':
+				procSubstDepth++
+			case ')':
+				procSubstDepth--
+			}
+			continue
+		}
 		switch c {
 		case '\\':
 			cur.WriteByte(c)
@@ -8973,6 +9483,15 @@ func splitShellSimpleCommands(line string, allowBashAmpersandRedirect bool) []sh
 			cur.WriteByte(c)
 		case '"':
 			inDouble = true
+			cur.WriteByte(c)
+		case '>', '<':
+			if allowBashAmpersandRedirect && i+1 < len(line) && line[i+1] == '(' {
+				cur.WriteByte(c)
+				cur.WriteByte('(')
+				procSubstDepth = 1
+				i++
+				continue
+			}
 			cur.WriteByte(c)
 		case '#':
 			if cur.Len() == 0 || unicode.IsSpace(rune(line[i-1])) {
@@ -9014,7 +9533,10 @@ func splitShellSimpleCommands(line string, allowBashAmpersandRedirect bool) []sh
 	return cmds
 }
 
-// shellWords splits a single simple shell command into unquoted word tokens.
+// shellWords splits a single simple shell command into unquoted word tokens,
+// keeping Bash process substitutions (`>(...)` and `<(...)`) intact as single
+// word tokens so redirections such as `exec > >(tee ci.log) 2>&1` do not split
+// process-substitution arguments into bogus positional commands.
 func shellWords(cmd string) []string {
 	var words []string
 	var cur strings.Builder
@@ -9022,6 +9544,7 @@ func shellWords(cmd string) []string {
 	inDouble := false
 	escaped := false
 	inWord := false
+	procSubstDepth := 0
 
 	flush := func() {
 		if inWord {
@@ -9042,6 +9565,9 @@ func shellWords(cmd string) []string {
 		if inSingle {
 			if c == '\'' {
 				inSingle = false
+				if procSubstDepth > 0 {
+					cur.WriteByte(c)
+				}
 			} else {
 				cur.WriteByte(c)
 			}
@@ -9051,10 +9577,33 @@ func shellWords(cmd string) []string {
 			switch {
 			case c == '"':
 				inDouble = false
+				if procSubstDepth > 0 {
+					cur.WriteByte(c)
+				}
 			case c == '\\' && i+1 < len(cmd) && strings.ContainsRune(`"$\`+"`", rune(cmd[i+1])):
+				if procSubstDepth > 0 {
+					cur.WriteByte(c)
+				}
 				escaped = true
 			default:
 				cur.WriteByte(c)
+			}
+			continue
+		}
+		if procSubstDepth > 0 {
+			cur.WriteByte(c)
+			inWord = true
+			switch c {
+			case '\\':
+				escaped = true
+			case '\'':
+				inSingle = true
+			case '"':
+				inDouble = true
+			case '(':
+				procSubstDepth++
+			case ')':
+				procSubstDepth--
 			}
 			continue
 		}
@@ -9069,6 +9618,17 @@ func shellWords(cmd string) []string {
 			inWord = true
 		case '"':
 			inDouble = true
+			inWord = true
+		case '>', '<':
+			if i+1 < len(cmd) && cmd[i+1] == '(' {
+				cur.WriteByte(c)
+				cur.WriteByte('(')
+				procSubstDepth = 1
+				inWord = true
+				i++
+				continue
+			}
+			cur.WriteByte(c)
 			inWord = true
 		default:
 			cur.WriteByte(c)
@@ -9488,8 +10048,9 @@ func shellCommandHead(cmd string) string {
 }
 
 // stripShellRedirectionArgs drops simple redirection tokens (e.g. `>/dev/null`,
-// `> /dev/null`, `2>&1`, `&>/dev/null`) from a command's argument list so
-// fail-fast `exit` and `pushd`/`popd` inspections see only positional args.
+// `> /dev/null`, `> >(tee ci.log)`, `2>&1`, `&>/dev/null`) from a command's
+// argument list so fail-fast `exit`, `exec`, and `pushd`/`popd` inspections see
+// only positional args.
 func stripShellRedirectionArgs(args []string) ([]string, bool) {
 	out := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
@@ -9497,6 +10058,10 @@ func stripShellRedirectionArgs(args []string) ([]string, bool) {
 		if opLen, isRedir := matchShellRedirectionPrefix(tok); isRedir {
 			if opLen == len(tok) {
 				if i+1 >= len(args) {
+					return nil, false
+				}
+				target := args[i+1]
+				if (strings.HasPrefix(target, ">(") || strings.HasPrefix(target, "<(")) && !strings.HasSuffix(target, ")") {
 					return nil, false
 				}
 				i++
@@ -9510,6 +10075,12 @@ func stripShellRedirectionArgs(args []string) ([]string, bool) {
 
 func matchShellRedirectionPrefix(tok string) (int, bool) {
 	if tok == "" {
+		return 0, false
+	}
+	// Bare Bash process substitutions `>(cmd)` / `<(cmd)` expand to filenames
+	// rather than redirection operators (e.g. `exec >(tee ci.log)` tries to
+	// exec the FIFO path, whereas `exec > >(tee ci.log)` redirects stdout).
+	if strings.HasPrefix(tok, ">(") || strings.HasPrefix(tok, "<(") {
 		return 0, false
 	}
 	if strings.HasPrefix(tok, "&>>") {
@@ -9640,7 +10211,9 @@ type shellControlFlowState struct {
 	loopDepth       int
 	caseDepth       int
 	pendingFuncBody bool
-	blockStack      []byte // '{' brace group, 'G' guarded brace group, 'F' function brace body, '(' subshell, 'P' function subshell body
+	pendingFuncName string
+	blockStack      []byte   // '{' brace group, 'G' guarded brace group, 'F' function brace body, '(' subshell, 'P' function subshell body
+	funcStack       []string // active enclosing function names corresponding to 'F'/'P' entries on blockStack
 }
 
 func (s *shellControlFlowState) nested() bool {
@@ -9654,6 +10227,22 @@ func (s *shellControlFlowState) inSubshell() bool {
 		}
 	}
 	return false
+}
+
+func (s *shellControlFlowState) inFunc() bool {
+	for _, k := range s.blockStack {
+		if k == 'F' || k == 'P' {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *shellControlFlowState) currentFuncName() string {
+	if len(s.funcStack) == 0 {
+		return ""
+	}
+	return s.funcStack[len(s.funcStack)-1]
 }
 
 func (s *shellControlFlowState) inFuncOrSubshell() bool {
@@ -9693,6 +10282,26 @@ func isShellFunctionHeader(words []string) bool {
 		return true
 	}
 	return len(words) >= 2 && (words[1] == "()" || strings.HasPrefix(words[1], "(){") || strings.HasPrefix(words[1], "()("))
+}
+
+func shellFunctionHeaderName(words []string) string {
+	if !isShellFunctionHeader(words) {
+		return ""
+	}
+	out := words
+	if out[0] == "function" {
+		if len(out) < 2 {
+			return ""
+		}
+		out = out[1:]
+	}
+	w0 := out[0]
+	for _, sep := range []string{"(){", "()(", "()"} {
+		if name, _, found := strings.Cut(w0, sep); found {
+			return name
+		}
+	}
+	return w0
 }
 
 func isShellStandaloneClosingBrace(cmd string) bool {
@@ -9800,10 +10409,16 @@ func (s *shellControlFlowState) popBlockKind(brace bool) {
 		k := s.blockStack[i]
 		if brace && (k == '{' || k == 'F' || k == 'G') {
 			s.blockStack = append(s.blockStack[:i], s.blockStack[i+1:]...)
+			if k == 'F' && len(s.funcStack) > 0 {
+				s.funcStack = s.funcStack[:len(s.funcStack)-1]
+			}
 			return
 		}
 		if !brace && (k == '(' || k == 'P') {
 			s.blockStack = append(s.blockStack[:i], s.blockStack[i+1:]...)
+			if k == 'P' && len(s.funcStack) > 0 {
+				s.funcStack = s.funcStack[:len(s.funcStack)-1]
+			}
 			return
 		}
 	}
@@ -9813,6 +10428,7 @@ func (s *shellControlFlowState) enterCommand(cmd, prevOp string) (closeParen, cl
 	rawWords := shellWords(cmd)
 	words := stripLeadingShellCompoundIntroducers(rawWords)
 	isFuncHeader := isShellFunctionHeader(words)
+	funcName := shellFunctionHeaderName(words)
 	kwWords := stripLeadingShellFunctionHeader(rawWords)
 	if len(kwWords) > 0 {
 		switch shellControlKeyword(kwWords[0]) {
@@ -9829,26 +10445,34 @@ func (s *shellControlFlowState) enterCommand(cmd, prevOp string) (closeParen, cl
 	openP, closeP, openB, closeB := countUnquotedShellDelimiters(cmd, s.caseDepth > 0)
 	isFuncBody := isFuncHeader
 	if s.pendingFuncBody {
+		pendingName := s.pendingFuncName
 		s.pendingFuncBody = false
+		s.pendingFuncName = ""
 		trimmed := strings.TrimLeft(cmd, " \t")
 		if (openB > 0 && strings.HasPrefix(trimmed, "{")) || (openP > 0 && strings.HasPrefix(trimmed, "(")) {
 			isFuncBody = true
+			if funcName == "" {
+				funcName = pendingName
+			}
 		}
 	}
 	if isFuncHeader && openB == 0 && openP == 0 {
 		s.pendingFuncBody = true
+		s.pendingFuncName = funcName
 	}
-	for range openP {
-		if isFuncBody {
+	for idx := range openP {
+		if isFuncBody && idx == 0 {
 			s.blockStack = append(s.blockStack, 'P')
+			s.funcStack = append(s.funcStack, funcName)
 		} else {
 			s.blockStack = append(s.blockStack, '(')
 		}
 	}
-	for range openB {
+	for idx := range openB {
 		switch {
-		case isFuncBody:
+		case isFuncBody && idx == 0:
 			s.blockStack = append(s.blockStack, 'F')
+			s.funcStack = append(s.funcStack, funcName)
 		case prevOp == "||" || prevOp == "&&":
 			s.blockStack = append(s.blockStack, 'G')
 		default:
@@ -10104,6 +10728,29 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 	goflagsSet := false
 	carryOp := ""
 	carryShortCircuited := false
+	inPushdAndChain := false
+	execFuncs := map[string]bool{}
+	funcCalls := map[string][]string{}
+	funcReachesExec := func(fn string) bool {
+		if fn == "" || len(execFuncs) == 0 {
+			return false
+		}
+		visited := map[string]bool{}
+		queue := []string{fn}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if visited[cur] {
+				continue
+			}
+			visited[cur] = true
+			if execFuncs[cur] {
+				return true
+			}
+			queue = append(queue, funcCalls[cur]...)
+		}
+		return false
+	}
 	for _, activeLine := range activeLines {
 		cmds := splitShellSimpleCommands(activeLine, true)
 		if len(cmds) == 0 {
@@ -10117,6 +10764,9 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 			carryShortCircuited = false
 		}
 		for _, sc := range cmds {
+			if !cf.nested() && (sc.prevOp == "" || sc.prevOp == ";") {
+				inPushdAndChain = false
+			}
 			body, enteredCase := stripShellCaseArmPrefix(sc.cmd, cf.caseDepth > 0)
 			if enteredCase {
 				cf.caseDepth++
@@ -10146,6 +10796,9 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 						isSafeSimplePushd(body)
 					if canTrack {
 						pushdDepth++
+						if sc.nextOp == "&&" {
+							inPushdAndChain = true
+						}
 					} else {
 						dirChanged = true
 					}
@@ -10164,22 +10817,44 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				}
 				// Brace-bodied functions and plain `{ ...; }` groups run in
 				// the current shell, so an exit that can succeed (exit 0, bare
-				// exit, exit "$rc", exit 256) or an unconditional exit 1 at
-				// top level (including inside a plain unguarded `{ ...; }`
-				// brace group) before go test must fail closed; guarded
-				// non-zero constant fail-fast exits (1..255 after ||/&&,
+				// exit, exit "$rc", exit 256), an unconditional exit 1 at top
+				// level (including inside a plain unguarded `{ ...; }` brace
+				// group), or an exit chained after a tracked `pushd ... &&`
+				// (where pushd succeeds and `&& exit 1` terminates before
+				// `popd`/`go test`) must fail closed; guarded non-zero constant
+				// fail-fast exits (1..255 after ||/&& outside a pushd chain,
 				// inside if/loop/case or a guarded `|| { ... }`/`&& { ... }`
 				// brace group, or inside a helper function) are allowed.
-				guardedExit := cf.inConditionalOrFunc() || sc.prevOp == "||" || sc.prevOp == "&&"
+				guardedExit := !inPushdAndChain && (cf.inConditionalOrFunc() || sc.prevOp == "||" || sc.prevOp == "&&")
 				if head == "exit" && (!guardedExit || !isExplicitNonZeroExit(body)) {
 					return false, nil
 				}
 				// `exec <cmd>` replaces the current shell process and never
-				// returns to subsequent commands (such as `popd` or `go test`);
-				// fail closed whenever an exec command replacement appears
-				// outside a subshell (redirection-only `exec 3>&1` is allowed).
+				// returns to subsequent commands (such as `popd` or `go test`).
+				// Inside a function definition, record the function name so an
+				// uncalled helper like `helper() { exec true; }` does not abort
+				// top-level execution, while calling that helper (directly or
+				// transitively) outside a subshell still fails closed.
+				// Redirection-only `exec` (e.g. `exec 3>&1`, `exec > >(tee ci.log) 2>&1`)
+				// does not replace the shell and is allowed.
 				if head == "exec" && isShellExecCommandReplace(body) {
-					return false, nil
+					if cf.inFunc() {
+						fn := cf.currentFuncName()
+						if fn == "" {
+							return false, nil
+						}
+						execFuncs[fn] = true
+					} else {
+						return false, nil
+					}
+				} else if head != "" {
+					if cf.inFunc() {
+						if caller := cf.currentFuncName(); caller != "" && !slices.Contains(funcCalls[caller], head) {
+							funcCalls[caller] = append(funcCalls[caller], head)
+						}
+					} else if funcReachesExec(head) {
+						return false, nil
+					}
 				}
 			}
 			if !cf.inFuncOrSubshell() && head == "return" {
@@ -10623,8 +11298,24 @@ type makefileRuleSpan struct {
 }
 
 type makeCondFrame struct {
-	blockID int
-	branch  int
+	blockID           int
+	branch            int
+	openIdx           int
+	entryInTarget     bool
+	entryHeaderIdx    int
+	entryRecipeStart  int
+	entryHasRecipe    bool
+	entryHasInline    bool
+	entryDoubleColon  bool
+	entryStartDepth   int
+	entryCondKey      string
+	sawPlainElse      bool
+	curBranchChanged  bool
+	anyBranchChanged  bool
+	anyBranchActive   bool
+	allBranchesActive bool
+	anyBranchDC       bool
+	anyBranchSingle   bool
 }
 
 func formatMakeCondKey(stack []makeCondFrame) string {
@@ -10645,8 +11336,11 @@ func formatMakeCondKey(stack []makeCondFrame) string {
 // for target (empty if target has no recipe-bearing rules). For unconditional
 // single-colon rules, a later recipe-bearing rule overrides earlier ones; for
 // mutually exclusive conditional (`ifeq`/`else`) branches, each branch's active
-// span is preserved separately; for double-colon (`::`) rules, all
-// recipe-bearing rules execute in order and are all returned.
+// span is preserved separately; for a shared tabbed recipe attached after a
+// conditional target header (`ifeq ... / target: a / else / target: b / endif`),
+// the span covers the conditional header block through the trailing recipe; for
+// double-colon (`::`) rules, all recipe-bearing rules execute in order and are
+// all returned.
 func findActiveMakefileRuleSpansOK(lines []string, target string) []makefileRuleSpan {
 	var active []makefileRuleSpan
 	inTarget := false
@@ -10664,23 +11358,6 @@ func findActiveMakefileRuleSpansOK(lines []string, target string) []makefileRule
 	nextCondBlockID := 0
 	ruleStartCondDepth := 0
 	ruleCondKey := ""
-
-	applyCond := func(cond makefileCondKind) {
-		switch cond {
-		case makeCondOpen:
-			nextCondBlockID++
-			condStack = append(condStack, makeCondFrame{blockID: nextCondBlockID, branch: 0})
-		case makeCondElse:
-			if len(condStack) > 0 {
-				condStack[len(condStack)-1].branch++
-			}
-		case makeCondClose:
-			if len(condStack) > 0 {
-				condStack = condStack[:len(condStack)-1]
-			}
-		case makeCondNone:
-		}
-	}
 
 	finishRule := func(endIdx int) {
 		recipeEnd := endIdx
@@ -10726,6 +11403,124 @@ func findActiveMakefileRuleSpansOK(lines []string, target string) []makefileRule
 		hasInline = false
 		ruleStartCondDepth = 0
 		ruleCondKey = ""
+	}
+
+	markCondBranchChanged := func() {
+		if len(condStack) > 0 {
+			condStack[len(condStack)-1].curBranchChanged = true
+			condStack[len(condStack)-1].anyBranchChanged = true
+		}
+	}
+
+	recordBranchState := func(frame *makeCondFrame, anyActive, uncondActive, dcHere bool) {
+		if anyActive {
+			frame.anyBranchActive = true
+			if !uncondActive {
+				frame.allBranchesActive = false
+			}
+			if dcHere {
+				frame.anyBranchDC = true
+			} else {
+				frame.anyBranchSingle = true
+			}
+		} else {
+			frame.allBranchesActive = false
+		}
+	}
+
+	handleCond := func(cond makefileCondKind, trimmed string, lineIdx int) {
+		switch cond {
+		case makeCondOpen:
+			nextCondBlockID++
+			condStack = append(condStack, makeCondFrame{
+				blockID:           nextCondBlockID,
+				branch:            0,
+				openIdx:           lineIdx,
+				entryInTarget:     inTarget,
+				entryHeaderIdx:    headerIdx,
+				entryRecipeStart:  recipeStart,
+				entryHasRecipe:    hasRecipe,
+				entryHasInline:    hasInline,
+				entryDoubleColon:  inDoubleColon,
+				entryStartDepth:   ruleStartCondDepth,
+				entryCondKey:      ruleCondKey,
+				allBranchesActive: true,
+			})
+		case makeCondElse:
+			if len(condStack) == 0 {
+				return
+			}
+			frame := &condStack[len(condStack)-1]
+			branchAnyActive := inTarget
+			branchUncondActive := inTarget && !strings.Contains(ruleCondKey, "?")
+			branchDC := inDoubleColon
+			if inTarget && len(condStack) == ruleStartCondDepth {
+				finishRule(lineIdx)
+			}
+			recordBranchState(frame, branchAnyActive, branchUncondActive, branchDC)
+			if isPlainMakeElse(trimmed) {
+				frame.sawPlainElse = true
+			}
+			frame.branch++
+			frame.curBranchChanged = false
+			if frame.anyBranchChanged {
+				inTarget = frame.entryInTarget
+				headerIdx = frame.entryHeaderIdx
+				recipeStart = frame.entryRecipeStart
+				hasRecipe = false
+				hasInline = false
+				inDoubleColon = frame.entryDoubleColon
+				ruleStartCondDepth = frame.entryStartDepth
+				ruleCondKey = frame.entryCondKey
+			}
+		case makeCondClose:
+			if len(condStack) == 0 {
+				return
+			}
+			frame := condStack[len(condStack)-1]
+			branchAnyActive := inTarget
+			branchUncondActive := inTarget && !strings.Contains(ruleCondKey, "?")
+			branchDC := inDoubleColon
+			if inTarget && len(condStack) == ruleStartCondDepth {
+				finishRule(lineIdx)
+			}
+			recordBranchState(&frame, branchAnyActive, branchUncondActive, branchDC)
+			condStack = condStack[:len(condStack)-1]
+			if !frame.anyBranchChanged {
+				return
+			}
+			if !frame.sawPlainElse {
+				entryUncond := frame.entryInTarget && !strings.Contains(frame.entryCondKey, "?")
+				recordBranchState(&frame, frame.entryInTarget, entryUncond, frame.entryDoubleColon)
+			}
+			if !frame.anyBranchActive {
+				inTarget = false
+				return
+			}
+			inTarget = true
+			headerIdx = frame.openIdx
+			recipeStart = lineIdx + 1
+			hasRecipe = false
+			hasInline = false
+			inDoubleColon = frame.anyBranchDC && !frame.anyBranchSingle
+			ruleStartCondDepth = len(condStack)
+			mixedColons := frame.anyBranchDC && frame.anyBranchSingle
+			if frame.allBranchesActive && frame.sawPlainElse && !mixedColons {
+				ruleCondKey = formatMakeCondKey(condStack)
+			} else {
+				base := formatMakeCondKey(condStack)
+				if base == "" {
+					ruleCondKey = fmt.Sprintf("?%d", frame.blockID)
+				} else {
+					ruleCondKey = fmt.Sprintf("%s/?%d", base, frame.blockID)
+				}
+			}
+			if len(condStack) > 0 {
+				condStack[len(condStack)-1].curBranchChanged = true
+				condStack[len(condStack)-1].anyBranchChanged = true
+			}
+		case makeCondNone:
+		}
 	}
 
 	for i, line := range lines {
@@ -10775,14 +11570,21 @@ func findActiveMakefileRuleSpansOK(lines []string, target string) []makefileRule
 				continue
 			}
 			if cond := classifyMakefileConditionalLine(trimmed); cond != makeCondNone {
-				if (cond == makeCondElse || cond == makeCondClose) && len(condStack) == ruleStartCondDepth {
-					finishRule(i)
-				}
-				applyCond(cond)
+				handleCond(cond, trimmed, i)
 				continuingHeader = endsWithUnescapedBackslash(line)
 				continue
 			}
-			finishRule(i)
+			endIdx := i
+			if len(condStack) > 0 && condStack[len(condStack)-1].entryInTarget && !condStack[len(condStack)-1].anyBranchChanged {
+				for idx := range condStack {
+					if condStack[idx].entryInTarget && !condStack[idx].anyBranchChanged {
+						endIdx = condStack[idx].openIdx
+						break
+					}
+				}
+			}
+			markCondBranchChanged()
+			finishRule(endIdx)
 		}
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "#") {
@@ -10790,7 +11592,7 @@ func findActiveMakefileRuleSpansOK(lines []string, target string) []makefileRule
 			continue
 		}
 		if cond := classifyMakefileConditionalLine(trimmed); cond != makeCondNone {
-			applyCond(cond)
+			handleCond(cond, trimmed, i)
 			continuingHeader = endsWithUnescapedBackslash(line)
 			continue
 		}
@@ -10801,6 +11603,7 @@ func findActiveMakefileRuleSpansOK(lines []string, target string) []makefileRule
 			}
 			continue
 		}
+		markCondBranchChanged()
 		inTarget = true
 		inDoubleColon = doubleColon
 		headerIdx = i
@@ -11302,6 +12105,71 @@ func convertMakefileTargetRulesToDoubleColon(t *testing.T, makefileText, target,
 // (`:` vs `::`), existing prerequisites, and recipes (moved onto unique helper
 // targets), or toggles an extra prerequisite safely when vet is already
 // prerequisite-only while preserving all existing prerequisites and delegates.
+// rewriteMakeTargetAutoVar substitutes unescaped GNU Make target automatic
+// variables (`$@`, `$(@)`, `${@}`, `$(@F)`, `${@F}`, `$(@D)`, `${@D}`) with
+// literal target (or `.` for `@D` on a bare target name), leaving shell `$$@`
+// escapes untouched, so moving a recipe onto a helper target preserves commands
+// such as `$(GOCMD) $@ ./...`.
+func rewriteMakeTargetAutoVar(line, target string) string {
+	if !strings.Contains(line, "$") {
+		return line
+	}
+	dirPart := "."
+	filePart := target
+	if slash := strings.LastIndexByte(target, '/'); slash >= 0 {
+		dirPart = target[:slash]
+		if dirPart == "" {
+			dirPart = "/"
+		}
+		filePart = target[slash+1:]
+	}
+	var b strings.Builder
+	b.Grow(len(line))
+	for i := 0; i < len(line); i++ {
+		if line[i] != '$' || i+1 >= len(line) {
+			b.WriteByte(line[i])
+			continue
+		}
+		if line[i+1] == '$' {
+			b.WriteString("$$")
+			i++
+			continue
+		}
+		if line[i+1] == '@' {
+			b.WriteString(target)
+			i++
+			continue
+		}
+		rest := line[i:]
+		switch {
+		case strings.HasPrefix(rest, "$(@)") || strings.HasPrefix(rest, "${@}"):
+			b.WriteString(target)
+			i += 3
+			continue
+		case strings.HasPrefix(rest, "$(@F)") || strings.HasPrefix(rest, "${@F}"):
+			b.WriteString(filePart)
+			i += 4
+			continue
+		case strings.HasPrefix(rest, "$(@D)") || strings.HasPrefix(rest, "${@D}"):
+			b.WriteString(dirPart)
+			i += 4
+			continue
+		}
+		b.WriteByte(line[i])
+	}
+	return b.String()
+}
+
+func extractMakefileHeaderRawPrereqsRHS(logicalHeader string) string {
+	colonIdx := findUnescapedMakeColon(logicalHeader)
+	if colonIdx <= 0 {
+		return ""
+	}
+	rhs := strings.TrimPrefix(logicalHeader[colonIdx+1:], ":")
+	prereqPart, _, _, _, _ := scanMakefileRuleHeaderChunk(rhs, 0, false)
+	return strings.TrimSpace(prereqPart)
+}
+
 func makePrereqOnlyVetMakefile(t *testing.T, makefileText string) string {
 	t.Helper()
 	norm := docsNormalizeEOL(makefileText)
@@ -11346,38 +12214,103 @@ func makePrereqOnlyVetMakefile(t *testing.T, makefileText string) string {
 			if len(recipeLines) == 0 {
 				recipeLines = []string{"\t$(GOCMD) vet ./..."}
 			}
-			// Move vet's existing prerequisites (including any order-only `|`
-			// prerequisites) onto the helper target so automatic variables like
-			// `$<` still resolve and parallel `make -j vet` orders
-			// `existingPrereqs -> helperTarget -> vet`.
-			logicalHeaders := makefileLogicalNonRecipeLines(headerOnly)
-			rawPrereqsRHS := ""
-			if len(logicalHeaders) > 0 {
-				lh := logicalHeaders[0]
-				if colonIdx := findUnescapedMakeColon(lh); colonIdx > 0 {
-					rhs := strings.TrimPrefix(lh[colonIdx+1:], ":")
-					prereqPart, _, _, _, _ := scanMakefileRuleHeaderChunk(rhs, 0, false)
-					rawPrereqsRHS = strings.TrimSpace(prereqPart)
-				}
+			rewrittenRecipeLines := make([]string, len(recipeLines))
+			for i, rl := range recipeLines {
+				rewrittenRecipeLines[i] = rewriteMakeTargetAutoVar(rl, "vet")
 			}
 			helperTarget := pickHelper()
 			colon := ":"
 			if span.doubleColon {
 				colon = "::"
 			}
-			vetHeader := "vet" + colon + " " + helperTarget
-			helperHeader := helperTarget + ":"
-			if rawPrereqsRHS != "" {
-				helperHeader = helperTarget + ": " + rawPrereqsRHS
-			}
 			var replacement []string
-			replacement = append(replacement,
-				vetHeader,
-				"",
-				".PHONY: "+helperTarget,
-				helperHeader,
-			)
-			replacement = append(replacement, recipeLines...)
+			// If the active span begins with a conditional header block
+			// (`ifeq ... / vet: a / else / vet: b / endif` followed by a shared
+			// tabbed recipe), delegate `vet` to helperTarget and rewrite each
+			// conditional branch header to bind per-branch prerequisites onto
+			// helperTarget (preserving sibling targets if present).
+			if classifyMakefileConditionalLine(strings.TrimSpace(rebuilt[span.headerIdx])) != makeCondNone {
+				replacement = append(replacement,
+					"vet"+colon+" "+helperTarget,
+					"",
+					".PHONY: "+helperTarget,
+				)
+				for _, hLine := range rebuilt[span.headerIdx:span.recipeStart] {
+					tgts, dc, _, _, ok := parseMakefileTargetHeader(hLine)
+					if !ok || !slices.Contains(tgts, "vet") {
+						replacement = append(replacement, hLine)
+						continue
+					}
+					branchColon := ":"
+					if dc {
+						branchColon = "::"
+					}
+					rawPrereqs := extractMakefileHeaderRawPrereqsRHS(hLine)
+					var siblings []string
+					for _, tgt := range tgts {
+						if tgt != "vet" {
+							siblings = append(siblings, tgt)
+						}
+					}
+					if len(siblings) > 0 {
+						sibHeader := strings.Join(siblings, " ") + branchColon
+						if rawPrereqs != "" {
+							sibHeader += " " + rawPrereqs
+						}
+						replacement = append(replacement, sibHeader)
+						replacement = append(replacement, recipeLines...)
+					}
+					helperBranch := helperTarget + ":"
+					if rawPrereqs != "" {
+						helperBranch += " " + rawPrereqs
+					}
+					replacement = append(replacement, helperBranch)
+				}
+				replacement = append(replacement, rewrittenRecipeLines...)
+			} else {
+				// Move vet's existing prerequisites (including any order-only `|`
+				// prerequisites) onto the helper target so automatic variables
+				// like `$<` still resolve and parallel `make -j vet` orders
+				// `existingPrereqs -> helperTarget -> vet`. If the original
+				// header named sibling targets (e.g. `vet lint: generate`), keep
+				// an intact rule with original prerequisites and unmodified `$@`
+				// recipe for those siblings.
+				logicalHeaders := makefileLogicalNonRecipeLines(headerOnly)
+				rawPrereqsRHS := ""
+				var siblingTargets []string
+				if len(logicalHeaders) > 0 {
+					lh := logicalHeaders[0]
+					rawPrereqsRHS = extractMakefileHeaderRawPrereqsRHS(lh)
+					if tgts, _, _, _, ok := parseMakefileTargetHeader(lh); ok {
+						for _, tgt := range tgts {
+							if tgt != "vet" {
+								siblingTargets = append(siblingTargets, tgt)
+							}
+						}
+					}
+				}
+				if len(siblingTargets) > 0 {
+					sibHeader := strings.Join(siblingTargets, " ") + colon
+					if rawPrereqsRHS != "" {
+						sibHeader += " " + rawPrereqsRHS
+					}
+					replacement = append(replacement, sibHeader)
+					replacement = append(replacement, recipeLines...)
+					replacement = append(replacement, "")
+				}
+				vetHeader := "vet" + colon + " " + helperTarget
+				helperHeader := helperTarget + ":"
+				if rawPrereqsRHS != "" {
+					helperHeader = helperTarget + ": " + rawPrereqsRHS
+				}
+				replacement = append(replacement,
+					vetHeader,
+					"",
+					".PHONY: "+helperTarget,
+					helperHeader,
+				)
+				replacement = append(replacement, rewrittenRecipeLines...)
+			}
 			var next []string
 			next = append(next, rebuilt[:span.headerIdx]...)
 			next = append(next, replacement...)
@@ -11396,28 +12329,54 @@ func makePrereqOnlyVetMakefile(t *testing.T, makefileText string) string {
 	}
 	existingHeader := strings.Join(lines[firstSpan.headerIdx:firstSpan.recipeStart], "\n")
 	logicalHeaders := makefileLogicalNonRecipeLines(existingHeader)
-	var existingPrereqs []string
+	targetPrefix := "vet"
+	rawPrereqsRHS := ""
+	var normalPrereqs, orderOnlyPrereqs []string
+	hasOrderOnly := false
 	if len(logicalHeaders) > 0 {
-		if _, prereqs, ok := parseMakefileRulePrereqs(logicalHeaders[0]); ok {
-			existingPrereqs = prereqs
+		lh := logicalHeaders[0]
+		if tgts, _, _, _, ok := parseMakefileTargetHeader(lh); ok && len(tgts) > 0 {
+			targetPrefix = strings.Join(tgts, " ")
 		}
+		rawPrereqsRHS = extractMakefileHeaderRawPrereqsRHS(lh)
+		for _, tok := range strings.Fields(rawPrereqsRHS) {
+			if tok == "|" {
+				hasOrderOnly = true
+				continue
+			}
+			if hasOrderOnly {
+				orderOnlyPrereqs = append(orderOnlyPrereqs, tok)
+			} else {
+				normalPrereqs = append(normalPrereqs, tok)
+			}
+		}
+	}
+	formatPrereqs := func(normList []string) string {
+		if !hasOrderOnly || len(orderOnlyPrereqs) == 0 {
+			return strings.Join(normList, " ")
+		}
+		if len(normList) == 0 {
+			return "| " + strings.Join(orderOnlyPrereqs, " ")
+		}
+		return strings.Join(normList, " ") + " | " + strings.Join(orderOnlyPrereqs, " ")
 	}
 	colon := ":"
 	if firstSpan.doubleColon {
 		colon = "::"
 	}
-	prereqStr := strings.Join(existingPrereqs, " ")
 	var primary, fallback string
 	switch {
-	case len(existingPrereqs) == 0:
-		primary = "vet" + colon + " fmt"
-		fallback = "vet " + colon + " fmt"
-	case slices.Contains(existingPrereqs, "fmt"):
-		primary = "vet" + colon + " " + prereqStr
-		fallback = "vet " + colon + " " + prereqStr
+	case len(normalPrereqs) == 0 && !hasOrderOnly:
+		primary = targetPrefix + colon + " fmt"
+		fallback = targetPrefix + " " + colon + " fmt"
+	case slices.Contains(normalPrereqs, "fmt"):
+		prereqStr := formatPrereqs(normalPrereqs)
+		primary = targetPrefix + colon + " " + prereqStr
+		fallback = targetPrefix + " " + colon + " " + prereqStr
 	default:
-		primary = "vet" + colon + " fmt " + prereqStr
-		fallback = "vet" + colon + " " + prereqStr
+		withFmt := append([]string{"fmt"}, normalPrereqs...)
+		primary = targetPrefix + colon + " " + formatPrereqs(withFmt)
+		fallback = targetPrefix + " " + colon + " " + formatPrereqs(normalPrereqs)
 	}
 	return replaceMakefileTargetHeaderToggle(t, norm, "vet", primary, fallback)
 }
@@ -12872,6 +13831,48 @@ func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
 			wantErrSubstr: "makefile test target",
 		},
 		{
+			name:          "makefile_test_overridden_by_conditional_header_short_recipe",
+			ci:            ci,
+			makefile:      docsNormalizeEOL(makefile) + "\nifeq ($(REPOCHECK_FAST),1)\ntest: vet\nelse\ntest: fmt\nendif\n\t$(GOTEST) -short ./...\n",
+			wantErrSubstr: "makefile test target",
+		},
+		{
+			name:          "makefile_test_overridden_by_partial_conditional_header_short_recipe",
+			ci:            ci,
+			makefile:      docsNormalizeEOL(makefile) + "\nifeq ($(REPOCHECK_FAST),1)\ntest: vet\nendif\n\t$(GOTEST) -short ./...\n",
+			wantErrSubstr: "makefile test target",
+		},
+		{
+			name:          "makefile_embedded_suite_var_ancestor_goflags",
+			ci:            ci,
+			makefile:      docsNormalizeEOL(makefile) + "\nifeq ($(REPOCHECK_FAST),1)\nREPOCHECK_SUITE = quick\nelse\nREPOCHECK_SUITE = full\nendif\nci-$(REPOCHECK_SUITE): test\nci-quick: GOFLAGS = -run=^$$\n",
+			wantErrSubstr: "must not set or export GOFLAGS",
+		},
+		{
+			name:          "makefile_invoked_define_template_sets_goflags",
+			ci:            ci,
+			makefile:      docsNormalizeEOL(makefile) + "\ndefine REPOCHECK_SET_GOFLAGS\nexport GOFLAGS := -run=^$$\nendef\n$(eval $(call REPOCHECK_SET_GOFLAGS))\n",
+			wantErrSubstr: "must not set or export GOFLAGS",
+		},
+		{
+			name: "build_plain_race_pushd_and_exit_1",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRun(t, step, "pushd tools >/dev/null && exit 1\npopd >/dev/null\ngo test -race -cover -count=1 -timeout=25m ./...\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "plain race",
+		},
+		{
+			name: "build_plain_race_called_exec_helper",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRun(t, step, "helper() { exec true; }\nhelper\ngo test -race -cover -count=1 -timeout=25m ./...\n")
+			}),
+			makefile:      makefile,
+			wantErrSubstr: "plain race",
+		},
+		{
 			name: "makefile_test_moved_under_other_target",
 			ci:   ci,
 			makefile: replaceMakefileTargetActiveRecipe(t, makefile, "test", "\t$(GOTEST) -race -cover -count=1 ./...") +
@@ -13232,6 +14233,25 @@ func buildCIBuildAndRaceTimeoutsValidVariants(t *testing.T, ci, makefile string)
 				"test",
 				"ifdef VERBOSE\n\t@echo verbose\nendif\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...",
 				"ifdef VERBOSE\n\t@echo verbose-alt\nendif\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...",
+			),
+		},
+		{
+			name: "makefile_test_conditional_header_before_shared_recipe_and_unused_define",
+			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				yamlSetStepRunToggle(
+					t,
+					step,
+					"exec > >(tee ci.log) 2>&1\nhelper() { exec true; }\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+					"exec > >(tee ci-alt.log) 2>&1\nfunction helper { exec true; }\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				)
+			}),
+			makefile: replaceMakefileTargetRuleToggle(
+				t,
+				docsNormalizeEOL(makefile)+"\ndefine REPOCHECK_UNUSED_TEMPLATE\nexport GOFLAGS := -run=^$$\nendef\n",
+				"test",
+				"ifeq ($(REPOCHECK_ALT),1)\ntest: vet\nelse\ntest: fmt\nendif\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...",
+				"ifeq ($(REPOCHECK_ALT),1)\ntest: fmt\nelse\ntest: vet\nendif\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...",
 			),
 		},
 		{
@@ -13799,6 +14819,516 @@ func TestIssue234MakeParsingFixtureAndShellGaps(t *testing.T) {
 					t.Fatalf("activeShellHasMatchingGoTest(%s) = %v, want %v", tc.name, got, tc.want)
 				}
 			})
+		}
+	})
+}
+
+func TestIssue240MakeAndShellEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	t.Run("recipe_after_conditional_header", func(t *testing.T) {
+		wantRace := []string{"$(GOTEST) -race -cover -count=1 -timeout=25m ./..."}
+
+		// 1. Exhaustive ifeq/else header before shared tabbed recipe attaches.
+		mfExhaustive := "ifeq ($(FOO),1)\ntest: vet\nelse\ntest: fmt\nendif\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if got, ok := makefileTargetRecipeLines(mfExhaustive, "test"); !ok || !slices.Equal(got, wantRace) {
+			t.Fatalf("exhaustive conditional header dropped shared recipe: ok=%v got=%v want=%v", ok, got, wantRace)
+		}
+		spans := findActiveMakefileRuleSpansOK(strings.Split(mfExhaustive, "\n"), "test")
+		if len(spans) != 1 || spans[0].headerIdx != 0 || spans[0].recipeStart != 5 || spans[0].recipeEnd != 6 {
+			t.Fatalf("findActiveMakefileRuleSpansOK unexpected span for exhaustive conditional header: %+v", spans)
+		}
+		// Replacing the active recipe preserves the conditional header block intact.
+		mutated := replaceMakefileTargetActiveRecipe(t, mfExhaustive, "test", "\t$(GOTEST) -race -cover -count=1 -timeout=30m ./...")
+		if !strings.Contains(mutated, "ifeq ($(FOO),1)\ntest: vet\nelse\ntest: fmt\nendif\n\t$(GOTEST) -race -cover -count=1 -timeout=30m ./...") {
+			t.Fatalf("replaceMakefileTargetActiveRecipe corrupted conditional header:\n%s", mutated)
+		}
+
+		// 2. Multi-branch ifeq / else ifeq / else header before shared recipe attaches.
+		mfElseIf := "ifeq ($(FOO),1)\ntest: vet\nelse ifeq ($(FOO),2)\ntest: lint\nelse\ntest: fmt\nendif\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if got, ok := makefileTargetRecipeLines(mfElseIf, "test"); !ok || !slices.Equal(got, wantRace) {
+			t.Fatalf("else-ifeq exhaustive conditional header dropped shared recipe: ok=%v got=%v want=%v", ok, got, wantRace)
+		}
+
+		// 3. Exhaustive double-colon conditional header before shared recipe attaches.
+		mfDoubleColon := "ifeq ($(FOO),1)\ntest:: vet\nelse\ntest:: fmt\nendif\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if got, ok := makefileTargetRecipeLines(mfDoubleColon, "test"); !ok || !slices.Equal(got, wantRace) {
+			t.Fatalf("double-colon conditional header dropped shared recipe: ok=%v got=%v want=%v", ok, got, wantRace)
+		}
+
+		// 4. Non-exhaustive conditional header (missing else, or else defines
+		// another target) must NOT credit the shared race recipe unconditionally.
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "missing_else",
+				mf:   "ifeq ($(FOO),1)\ntest: vet\nendif\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "else_ifeq_without_plain_else",
+				mf:   "ifeq ($(FOO),1)\ntest: vet\nelse ifeq ($(FOO),2)\ntest: fmt\nendif\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "else_declares_other_target",
+				mf:   "ifeq ($(FOO),1)\ntest: vet\nelse\nother: fmt\nendif\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "mixed_single_and_double_colon",
+				mf:   "ifeq ($(FOO),1)\ntest: vet\nelse\ntest:: fmt\nendif\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+		} {
+			got, _ := makefileTargetRecipeLines(tc.mf, "test")
+			if makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+				t.Fatalf("non-exhaustive conditional header %s falsely credited race recipe: got=%v", tc.name, got)
+			}
+		}
+
+		// 5. Conversely, a later conditional header + `-short` recipe (whether
+		// exhaustive or partial) or nested conditional override MUST override
+		// an earlier valid race recipe (fail closed).
+		baseRace := "test: fmt\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "exhaustive_cond_header_short_override",
+				mf:   baseRace + "\nifeq ($(FAST),1)\ntest: vet\nelse\ntest: lint\nendif\n\t$(GOTEST) -short ./...\n",
+			},
+			{
+				name: "partial_cond_header_short_override_no_else",
+				mf:   baseRace + "\nifeq ($(FAST),1)\ntest: vet\nendif\n\t$(GOTEST) -short ./...\n",
+			},
+			{
+				name: "partial_cond_header_short_override_other_else",
+				mf:   baseRace + "\nifeq ($(FAST),1)\ntest: vet\nelse\nother: fmt\nendif\n\t$(GOTEST) -short ./...\n",
+			},
+			{
+				name: "nested_cond_branch_short_override_with_outer_else",
+				mf:   baseRace + "\nifeq ($(A),1)\nifeq ($(B),1)\ntest: vet\n\t$(GOTEST) -short ./...\nendif\nelse\nother:\nendif\n",
+			},
+		} {
+			got, _ := makefileTargetRecipeLines(tc.mf, "test")
+			if makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+				t.Fatalf("conditional override %s left earlier race recipe intact: got=%v", tc.name, got)
+			}
+		}
+
+		// 6. Prerequisite-only conditional header with NO recipe after endif
+		// preserves an earlier race recipe (GNU Make does not clear recipes
+		// on prerequisite-only additions).
+		mfPrereqOnlyCond := baseRace + "\nifdef EXTRA\ntest: vet\nendif\n"
+		if got, ok := makefileTargetRecipeLines(mfPrereqOnlyCond, "test"); !ok || !slices.Equal(got, wantRace) {
+			t.Fatalf("prereq-only conditional header wrongly cleared earlier race recipe: ok=%v got=%v", ok, got)
+		}
+
+		// 7. Pre-conditional race span does not swallow trailing `ifeq` line.
+		mfPreCondSplit := baseRace + "ifeq ($(FAST),1)\ntest: vet\n\t$(GOTEST) -short ./...\nendif\n"
+		splitSpans := findActiveMakefileRuleSpansOK(strings.Split(mfPreCondSplit, "\n"), "test")
+		if len(splitSpans) != 2 || splitSpans[0].recipeEnd != 2 {
+			t.Fatalf("pre-conditional span swallowed ifeq line or missed conditional span: %+v", splitSpans)
+		}
+
+		// 8. Inner partial `ifeq` (without `else`) inside an outer `ifeq`/`else`
+		// must remain marked partial (`?` in condKey) and MUST NOT overwrite an
+		// earlier unconditional span or be credited as unconditional.
+		mfNestedPartial := baseRace + "\nifeq ($(A),1)\nifeq ($(B),1)\ntest: vet\nendif\nelse\ntest: fmt\nendif\n\t$(GOTEST) -short ./...\n"
+		nestedSpans := findActiveMakefileRuleSpansOK(strings.Split(mfNestedPartial, "\n"), "test")
+		if len(nestedSpans) != 2 || nestedSpans[0].condKey != "" || !strings.Contains(nestedSpans[1].condKey, "?") {
+			t.Fatalf("nested partial ifeq inside outer ifeq/else wrongly treated as unconditional: %+v", nestedSpans)
+		}
+		if got, _ := makefileTargetRecipeLines(mfNestedPartial, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+			t.Fatalf("nested partial ifeq override left earlier race recipe intact: got=%v", got)
+		}
+		mfNestedPartialOnly := "ifeq ($(A),1)\nifeq ($(B),1)\ntest: vet\nendif\nelse\ntest: fmt\nendif\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if got, _ := makefileTargetRecipeLines(mfNestedPartialOnly, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+			t.Fatalf("nested partial ifeq without earlier rule falsely credited race recipe: got=%v", got)
+		}
+		nestedOnlySpans := findActiveMakefileRuleSpansOK(strings.Split(mfNestedPartialOnly, "\n"), "test")
+		if len(nestedOnlySpans) != 1 || !strings.Contains(nestedOnlySpans[0].condKey, "?") {
+			t.Fatalf("expected single partial span with '?' condKey for nested partial ifeq, got %+v", nestedOnlySpans)
+		}
+	})
+
+	t.Run("embedded_variable_target_candidates", func(t *testing.T) {
+		// Embedded `$(SUITE)` in ancestor target attributes `ci-quick: GOFLAGS` to `test`.
+		mfParen := "ifeq ($(FAST),1)\nSUITE = quick\nelse\nSUITE = full\nendif\nci-$(SUITE): test\nci-quick: GOFLAGS = -run=^$$\n"
+		if !makefileSetsGOFLAGSForTarget(mfParen, "test") {
+			t.Fatal("missed GOFLAGS on ci-quick when ancestor is ci-$(SUITE): test")
+		}
+		// Brace syntax `${SUITE}` and multi-var `$(PREFIX)-$(SUITE)`.
+		mfBrace := "ifeq ($(FAST),1)\nSUITE = quick\nelse\nSUITE = full\nendif\nPREFIX = ci\n$(PREFIX)-${SUITE}: test\nci-full: GOFLAGS = -run=^$$\n"
+		if !makefileSetsGOFLAGSForTarget(mfBrace, "test") {
+			t.Fatal("missed GOFLAGS on ci-full when ancestor is $(PREFIX)-${SUITE}: test")
+		}
+		// Simple `:=` variable built from an embedded conditional variable.
+		mfSimple := "ifeq ($(FAST),1)\nSUITE = quick\nelse\nSUITE = full\nendif\nJOB := ci-$(SUITE)\n$(JOB): test\nci-quick: GOFLAGS = -run=^$$\n"
+		if !makefileSetsGOFLAGSForTarget(mfSimple, "test") {
+			t.Fatal("missed GOFLAGS on ci-quick when JOB := ci-$(SUITE)")
+		}
+		// Symmetric case: target-specific GOFLAGS itself uses embedded variable.
+		mfSym := "ifeq ($(FAST),1)\nSUITE = quick\nelse\nSUITE = full\nendif\nci-quick: test\nci-$(SUITE): GOFLAGS = -run=^$$\n"
+		if !makefileSetsGOFLAGSForTarget(mfSym, "test") {
+			t.Fatal("missed GOFLAGS when target-specific assignment is ci-$(SUITE): GOFLAGS = ...")
+		}
+		// Unrelated sibling target `ci-lint` must NOT trigger a false positive.
+		mfUnrelated := "ifeq ($(FAST),1)\nSUITE = quick\nelse\nSUITE = full\nendif\nci-$(SUITE): test\nci-lint: export GOFLAGS := -mod=readonly\n"
+		if makefileSetsGOFLAGSForTarget(mfUnrelated, "test") {
+			t.Fatal("falsely flagged unrelated ci-lint GOFLAGS on ci-$(SUITE): test")
+		}
+		// Cyclic variables must terminate cleanly without looping.
+		mfCycle := "A = $(B)\nB = $(A)\nci-$(A): test\nunrelated: GOFLAGS = -mod=readonly\n"
+		if makefileSetsGOFLAGSForTarget(mfCycle, "test") {
+			t.Fatal("cyclic embedded variable falsely matched unrelated target")
+		}
+	})
+
+	t.Run("shell_exec_process_substitution_pushd_exit_and_uncalled_func_exec", func(t *testing.T) {
+		pred := isBuildPlainRaceGoTest
+		for _, tc := range []struct {
+			name   string
+			script string
+			want   bool
+		}{
+			// Item 3: Process substitution redirections on `exec` (positive + negative).
+			{
+				name:   "exec_tee_process_substitution_accepted",
+				script: "exec > >(tee ci.log) 2>&1\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
+			},
+			{
+				name:   "exec_append_tee_process_substitution_accepted",
+				script: "exec >> >(tee -a ci.log) 2>&1\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
+			},
+			{
+				name:   "exec_stderr_tee_process_substitution_accepted",
+				script: "exec 2> >(tee err.log >&2)\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
+			},
+			{
+				name:   "exec_tee_pipeline_inside_process_substitution_accepted",
+				script: "exec > >(tee ci.log | grep -v debug) 2>&1\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
+			},
+			{
+				name:   "exec_tee_quoted_path_inside_process_substitution_accepted",
+				script: "exec > >(tee \"my ci.log\") 2>&1\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
+			},
+			{
+				name:   "exec_input_process_substitution_accepted",
+				script: "exec < <(printf 'ok\\n')\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
+			},
+			{
+				name:   "exec_tee_process_substitution_with_command_rejected",
+				script: "exec > >(tee ci.log) true\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "exec_command_before_tee_process_substitution_rejected",
+				script: "exec true > >(tee ci.log)\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "exec_bare_process_substitution_without_redirect_op_rejected",
+				script: "exec >(tee ci.log)\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "exec_unclosed_process_substitution_rejected",
+				script: "exec > >(tee ci.log\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			// Item 4: `pushd ... && exit 1` chains (negative + positive).
+			{
+				name:   "pushd_and_exit_1_rejected",
+				script: "pushd tools && exit 1\npopd\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "pushd_and_pwd_and_exit_1_rejected",
+				script: "pushd tools && pwd && exit 1\npopd\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "pushd_and_brace_group_exit_1_rejected",
+				script: "pushd tools && { echo err; exit 1; }\npopd\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "pushd_multiline_and_exit_1_rejected",
+				script: "pushd tools &&\n  exit 1\npopd\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "pushd_or_exit_1_rejected",
+				script: "pushd tools || exit 1\npopd\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "pushd_and_return_1_rejected",
+				script: "pushd tools && return 1\npopd\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "pushd_and_inline_if_then_exit_1_rejected",
+				script: "pushd tools && if true; then exit 1; fi\npopd\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "pushd_and_multiline_if_then_exit_1_rejected",
+				script: "pushd tools && if true; then\n  exit 1\nfi\npopd\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "pushd_and_multiline_brace_group_exit_1_rejected",
+				script: "pushd tools && {\n  echo err\n  exit 1\n}\npopd\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "pushd_and_inline_if_then_pwd_then_popd_accepted",
+				script: "pushd tools && if true; then pwd; fi\npopd\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
+			},
+			// Item 5: `exec` inside uncalled vs called functions.
+			{
+				name:   "uncalled_posix_func_exec_accepted",
+				script: "helper() { exec true; }\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
+			},
+			{
+				name:   "uncalled_multiline_posix_func_exec_accepted",
+				script: "helper()\n{\n  exec true\n}\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
+			},
+			{
+				name:   "uncalled_bash_function_keyword_exec_accepted",
+				script: "function helper { exec true; }\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
+			},
+			{
+				name:   "uncalled_bash_function_multiline_exec_accepted",
+				script: "function helper()\n{\n  exec true\n}\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
+			},
+			{
+				name:   "called_func_with_redirection_only_exec_accepted",
+				script: "setup_log() { exec > >(tee ci.log) 2>&1; }\nsetup_log\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
+			},
+			{
+				name:   "called_func_with_exec_command_rejected",
+				script: "helper() { exec true; }\nhelper\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "conditionally_called_func_with_exec_command_rejected",
+				script: "helper() { exec true; }\n[ \"${CI:-0}\" = 1 ] || helper\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "transitively_called_func_with_exec_command_rejected",
+				script: "wrapper() { helper; }\nhelper() { exec true; }\nwrapper\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "plain_brace_group_exec_still_rejected",
+				script: "{ exec true; }\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "if_branch_exec_still_rejected",
+				script: "if [ \"${CI:-0}\" = 1 ]; then exec true; fi\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "non_func_brace_after_unrelated_cmd_exec_still_rejected",
+				script: "helper()\necho not_a_brace\n{\n  exec true\n}\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := activeShellHasMatchingGoTest(tc.script, pred)
+				if err != nil {
+					t.Fatalf("activeShellHasMatchingGoTest(%s): %v", tc.name, err)
+				}
+				if got != tc.want {
+					t.Fatalf("activeShellHasMatchingGoTest(%s) = %v, want %v", tc.name, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("vet_fixture_generator_siblings_autovar_and_order_only", func(t *testing.T) {
+		// 6a + 6b: Multi-target header `vet lint: generate` with `$@`, `$(@)`,
+		// `${@}`, and shell `$$@` preserves sibling `lint` (with unmodified `$@`)
+		// and rewrites Make `$@`/`$(@)`/`${@}` -> `vet` on the helper while
+		// preserving shell `$$@`.
+		multiMF := "fmt:\n\t$(GOCMD) fmt ./...\n\ngenerate:\n\t@echo gen\n\nvet lint: generate\n\t$(GOCMD) $@ ./...\n\t@echo $(@) ${@} $$@\n"
+		out := makePrereqOnlyVetMakefile(t, multiMF)
+		if spans := findActiveMakefileRuleSpansOK(strings.Split(out, "\n"), "vet"); len(spans) != 0 {
+			t.Fatalf("vet still has active recipe after makePrereqOnlyVetMakefile: %+v\n%s", spans, out)
+		}
+		lintRecipes, lintOK := makefileTargetRecipeLines(out, "lint")
+		if !lintOK || !slices.Equal(lintRecipes, []string{"$(GOCMD) $@ ./...", "@echo $(@) ${@} $$@"}) {
+			t.Fatalf("sibling target `lint` lost or mutated: ok=%v recipes=%v\n%s", lintOK, lintRecipes, out)
+		}
+		helperRecipes, helperOK := makefileTargetRecipeLines(out, "vet-go")
+		if !helperOK || !slices.Equal(helperRecipes, []string{"$(GOCMD) vet ./...", "@echo vet vet $$@"}) {
+			t.Fatalf("helper target `vet-go` did not rewrite $@ cleanly: ok=%v recipes=%v\n%s", helperOK, helperRecipes, out)
+		}
+		if strings.Contains(out, "vet-go ./...") {
+			t.Fatalf("helper recipe leaked helper target name into command:\n%s", out)
+		}
+
+		// 6c: Prerequisite-only path preserves order-only `|` and sibling targets.
+		for _, tc := range []struct {
+			name     string
+			mf       string
+			wantSub  string
+			wantPipe bool
+		}{
+			{
+				name:     "prereq_only_order_only_with_normal_prereq",
+				mf:       "fmt:\n\t@echo fmt\n\nvet: generate | dirs\n",
+				wantSub:  "vet: fmt generate | dirs",
+				wantPipe: true,
+			},
+			{
+				name:     "prereq_only_order_only_without_normal_prereq",
+				mf:       "fmt:\n\t@echo fmt\n\nvet: | dirs\n",
+				wantSub:  "vet: fmt | dirs",
+				wantPipe: true,
+			},
+			{
+				name:     "prereq_only_already_has_fmt_and_order_only",
+				mf:       "fmt:\n\t@echo fmt\n\nvet: fmt | dirs\n",
+				wantSub:  "vet : fmt | dirs",
+				wantPipe: true,
+			},
+			{
+				name:     "prereq_only_multi_target_and_order_only",
+				mf:       "fmt:\n\t@echo fmt\n\nvet lint: generate | dirs\n",
+				wantSub:  "vet lint: fmt generate | dirs",
+				wantPipe: true,
+			},
+		} {
+			got := makePrereqOnlyVetMakefile(t, tc.mf)
+			if got == tc.mf {
+				t.Fatalf("%s produced a no-op", tc.name)
+			}
+			if !strings.Contains(got, tc.wantSub) {
+				t.Fatalf("%s expected %q in output:\n%s", tc.name, tc.wantSub, got)
+			}
+			if tc.wantPipe && !strings.Contains(got, "| dirs") {
+				t.Fatalf("%s dropped order-only `| dirs`:\n%s", tc.name, got)
+			}
+		}
+
+		// 6d: Conditional header on `vet` followed by shared recipe using `$@`.
+		condVetHeader := "fmt:\n\t@echo fmt\n\ngenerate:\n\t@echo gen\n\nifeq ($(CI),1)\nvet: generate\nelse\nvet: fmt\nendif\n\t$(GOCMD) $@ ./...\n"
+		condOut := makePrereqOnlyVetMakefile(t, condVetHeader)
+		if spans := findActiveMakefileRuleSpansOK(strings.Split(condOut, "\n"), "vet"); len(spans) != 0 {
+			t.Fatalf("conditional-header vet still has active recipe: %+v\n%s", spans, condOut)
+		}
+		if got, ok := makefileTargetRecipeLines(condOut, "vet-go"); !ok || !slices.Equal(got, []string{"$(GOCMD) vet ./..."}) {
+			t.Fatalf("conditional-header vet helper recipe mismatch: ok=%v got=%v\n%s", ok, got, condOut)
+		}
+	})
+
+	t.Run("unused_vs_invoked_define_bodies_in_goflags_scan", func(t *testing.T) {
+		// Unused templates containing GOFLAGS assignments must NOT be flagged.
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "unused_global_export_goflags",
+				mf:   "define UNUSED_TEMPLATE\nexport GOFLAGS := -run=^$$\nendef\ntest:\n\tgo test ./...\n",
+			},
+			{
+				name: "unused_target_specific_goflags",
+				mf:   "define UNUSED_TEMPLATE\ntest: GOFLAGS = -run=^$$\nendef\ntest:\n\tgo test ./...\n",
+			},
+			{
+				name: "unused_nested_define_goflags",
+				mf:   "define OUTER\ndefine INNER\nexport GOFLAGS := -run=^$$\nendef # inner\ntest: GOFLAGS = -run=^$$\nendef # outer\ntest:\n\tgo test ./...\n",
+			},
+			{
+				name: "commented_out_eval_call",
+				mf:   "define UNUSED_TEMPLATE\nexport GOFLAGS := -run=^$$\nendef\n# $(eval $(call UNUSED_TEMPLATE))\ntest:\n\tgo test ./...\n",
+			},
+			{
+				name: "invoked_template_sets_unrelated_target_goflags",
+				mf:   "define SET_LINT\nlint: GOFLAGS = -mod=readonly\nendef\n$(eval $(call SET_LINT))\ntest:\n\tgo test ./...\n",
+			},
+			{
+				name: "invoked_dynamic_call_helper_with_zero_goflags_defines",
+				mf:   "define RUN_HELPER\n$(call $(1),arg)\nendef\n$(eval $(call RUN_HELPER,echo))\ntest:\n\tgo test ./...\n",
+			},
+			{
+				name: "unused_conditional_define_macro_name",
+				mf:   "ifeq ($(CI),1)\nMACRO = UNUSED_A\nelse\nMACRO = UNUSED_B\nendif\ndefine $(MACRO)\nexport GOFLAGS := -run=^$$\nendef\ntest:\n\tgo test ./...\n",
+			},
+		} {
+			if makefileSetsGOFLAGSForTarget(tc.mf, "test") {
+				t.Fatalf("%s falsely reported GOFLAGS for test", tc.name)
+			}
+		}
+
+		// Invoked templates and `define GOFLAGS` itself MUST still fail closed.
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "define_goflags_itself",
+				mf:   "define GOFLAGS\n-run=^$$\nendef\ntest:\n\tgo test ./...\n",
+			},
+			{
+				name: "conditional_define_name_resolves_to_goflags",
+				mf:   "ifeq ($(CI),1)\nMACRO = GOFLAGS\nelse\nMACRO = OTHER\nendif\ndefine $(MACRO)\n-run=^$$\nendef\ntest:\n\tgo test ./...\n",
+			},
+			{
+				name: "conditional_define_macro_name_invoked_via_call",
+				mf:   "ifeq ($(CI),1)\nMACRO = APPLY_FLAGS\nelse\nMACRO = OTHER\nendif\ndefine $(MACRO)\nexport GOFLAGS := -run=^$$\nendef\n$(eval $(call APPLY_FLAGS))\ntest:\n\tgo test ./...\n",
+			},
+			{
+				name: "unresolved_define_macro_name_setting_goflags",
+				mf:   "define $(UNKNOWN_MACRO)\nexport GOFLAGS := -run=^$$\nendef\ntest:\n\tgo test ./...\n",
+			},
+			{
+				name: "eval_call_global_goflags",
+				mf:   "define APPLY_FLAGS\nexport GOFLAGS := -run=^$$\nendef\n$(eval $(call APPLY_FLAGS))\ntest:\n\tgo test ./...\n",
+			},
+			{
+				name: "eval_call_parameterized_target_goflags",
+				mf:   "define SET_FLAGS\n$(1): GOFLAGS = -run=^$$\nendef\n$(eval $(call SET_FLAGS,test))\ntest:\n\tgo test ./...\n",
+			},
+			{
+				name: "eval_direct_template_ref",
+				mf:   "define APPLY_FLAGS\nexport GOFLAGS := -run=^$$\nendef\n$(eval $(APPLY_FLAGS))\ntest:\n\tgo test ./...\n",
+			},
+			{
+				name: "transitive_double_dollar_eval_call",
+				mf:   "define INNER\nexport GOFLAGS := -run=^$$\nendef\ndefine OUTER\n$$(eval $$(call INNER))\nendef\n$(eval $(call OUTER))\ntest:\n\tgo test ./...\n",
+			},
+			{
+				name: "dynamic_call_with_goflags_define_present",
+				mf:   "define APPLY_FLAGS\nexport GOFLAGS := -run=^$$\nendef\n$(eval $(call $(WHICH_MACRO)))\ntest:\n\tgo test ./...\n",
+			},
+			{
+				name: "invoked_dynamic_call_helper_when_goflags_define_exists",
+				mf:   "define APPLY_FLAGS\nexport GOFLAGS := -run=^$$\nendef\ndefine RUN_HELPER\n$(call $(1),arg)\nendef\n$(eval $(call RUN_HELPER,APPLY_FLAGS))\ntest:\n\tgo test ./...\n",
+			},
+		} {
+			if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
+				t.Fatalf("%s missed active GOFLAGS from define template", tc.name)
+			}
 		}
 	})
 }
