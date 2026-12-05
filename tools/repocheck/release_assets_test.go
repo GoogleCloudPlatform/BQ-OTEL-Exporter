@@ -10694,13 +10694,19 @@ func makeSubst(from, to, text string) string {
 // through `$(call func,arg1,arg2,...)` (e.g. `$(call addprefix,te,st)` -> `test`,
 // `$(call filter,test%,test lint)` -> `test`, `$(call subst,foo,test,foo)` -> `test`).
 // Per GNU Make's function table, `call` has `expand_args=1` (it expands all
-// arguments first) before dispatching to the built-in (`if`/`and`/`or` then
-// strip leading/trailing whitespace on the post-`call` condition before
-// re-expanding it: `$(call if,$(SPACE),T,F)` trims post-`call` `" "` to empty
-// -> F, while `$(call if,$$(SPACE),T,F)` passes `"$(SPACE)"` -> expands to `" "`
-// -> T). When checkCLI is true, any evaluated argument whose re-expansion
-// references a command-line-overridable variable fails closed (`"", false`) so
-// callers emit `$(__FROZEN_CLI__)`.
+// arguments once before dispatching to the built-in):
+//   - For `expand_args=1` built-ins (`subst`, `strip`, `addprefix`, `addsuffix`,
+//     `filter`, `filter-out`, `patsubst`), GNU Make passes the already-expanded
+//     arguments directly with NO second expansion pass and NO comma re-splitting
+//     (so `$$(LATE)` stays `$(LATE)` for later eval, and an expanded comma in
+//     `a$(COMMA)b` stays part of the single argument).
+//   - For `expand_args=0` built-ins (`if`, `and`, `or`), GNU Make strips
+//     leading/trailing whitespace on the post-`call` condition and performs a
+//     second expansion pass (`$(call if,$(SPACE),T,F)` trims post-`call` `" "`
+//     to empty -> F, while `$(call if,$$(SPACE),T,F)` passes `"$(SPACE)"` ->
+//     expands to `" "` -> T). When checkCLI is true, any re-expanded argument
+//     referencing a command-line-overridable variable fails closed (`"", false`)
+//     so callers emit `$(__FROZEN_CLI__)`.
 func evalMakeBuiltinCall(callee string, rawArgs []string, env makeVarEnv, checkCLI bool, depth int) (string, bool) {
 	if depth > 12 {
 		return "", false
@@ -10718,25 +10724,61 @@ func evalMakeBuiltinCall(callee string, rawArgs []string, env makeVarEnv, checkC
 		return v, true
 	}
 	switch callee {
-	case "addprefix", "addsuffix", "filter", "filter-out", "patsubst", "strip":
-		joined := strings.Join(rawArgs, ",")
-		if checkCLI && strings.Contains(joined, "$") {
-			if env == nil || hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(joined, env)) {
-				return "", false
+	case "strip":
+		if len(rawArgs) < 1 {
+			return "", false
+		}
+		return strings.Join(strings.Fields(rawArgs[0]), " "), true
+	case "addprefix", "addsuffix":
+		if len(rawArgs) != 2 {
+			return "", false
+		}
+		affix := rawArgs[0]
+		words := strings.Fields(rawArgs[1])
+		out := make([]string, len(words))
+		for idx, w := range words {
+			if callee == "addprefix" {
+				out[idx] = affix + w
+			} else {
+				out[idx] = w + affix
 			}
 		}
-		return evalPureMakeWordFunc(callee+" "+joined, env, depth+1, false)
+		return strings.Join(out, " "), true
+	case "filter", "filter-out":
+		if len(rawArgs) != 2 {
+			return "", false
+		}
+		pats := strings.Fields(rawArgs[0])
+		var out []string
+		for _, w := range strings.Fields(rawArgs[1]) {
+			matched := false
+			for _, p := range pats {
+				if makeWordPatternMatches(p, w) {
+					matched = true
+					break
+				}
+			}
+			if (callee == "filter" && matched) || (callee == "filter-out" && !matched) {
+				out = append(out, w)
+			}
+		}
+		return strings.Join(out, " "), true
+	case "patsubst":
+		if len(rawArgs) != 3 {
+			return "", false
+		}
+		pat, repl := rawArgs[0], rawArgs[1]
+		words := strings.Fields(rawArgs[2])
+		out := make([]string, len(words))
+		for idx, w := range words {
+			out[idx], _ = makeWordPatternReplace(pat, repl, w)
+		}
+		return strings.Join(out, " "), true
 	case "subst":
 		if len(rawArgs) != 3 {
 			return "", false
 		}
-		a0, ok0 := expandBuiltinArg(rawArgs[0])
-		a1, ok1 := expandBuiltinArg(rawArgs[1])
-		a2, ok2 := expandBuiltinArg(rawArgs[2])
-		if !ok0 || !ok1 || !ok2 {
-			return "", false
-		}
-		return makeSubst(a0, a1, a2), true
+		return makeSubst(rawArgs[0], rawArgs[1], rawArgs[2]), true
 	case "if":
 		if len(rawArgs) < 2 {
 			return "", false
@@ -15414,10 +15456,14 @@ func splitShellSimpleCommands(line string, allowBashAmpersandRedirect bool) []sh
 					continue
 				}
 			}
-			if i+1 < len(line) && line[i+1] == '|' {
+			switch {
+			case i+1 < len(line) && line[i+1] == '|':
 				flushWithOp("||")
 				i++
-			} else {
+			case allowBashAmpersandRedirect && i+1 < len(line) && line[i+1] == '&':
+				flushWithOp("|&")
+				i++
+			default:
 				flushWithOp("|")
 			}
 		case '&':
@@ -20050,10 +20096,11 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 						}
 					}
 				}
+				inTrapPipeline := sub.prevOp == "|" || sub.nextOp == "|" || sub.prevOp == "|&" || sub.nextOp == "|&"
 				subToks := shellCommandTokens(subBody)
 				if len(subToks) == 0 {
 					if ifsState, assignedIFS := extractStandaloneShellIFSAssign(subBody); assignedIFS {
-						if caseDepth > 0 || sub.prevOp == "&&" || sub.prevOp == "||" {
+						if caseDepth > 0 || inTrapPipeline || sub.prevOp == "&&" || sub.prevOp == "||" {
 							trapIFS = shellIFSState{known: false}
 						} else {
 							trapIFS = ifsState
@@ -20081,13 +20128,13 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				}
 				mutVars, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgs(subHead, subArgs, subBody)
 				if ifsState, assignedIFS := extractStandaloneShellIFSAssign(subBody); assignedIFS {
-					if caseDepth > 0 || sub.prevOp == "&&" || sub.prevOp == "||" {
+					if caseDepth > 0 || inTrapPipeline || sub.prevOp == "&&" || sub.prevOp == "||" {
 						trapIFS = shellIFSState{known: false}
 					} else {
 						trapIFS = ifsState
 					}
 				} else if subHead == "unset" && slices.Contains(mutVars, "IFS") {
-					if caseDepth == 0 && sub.prevOp != "&&" && sub.prevOp != "||" {
+					if caseDepth == 0 && !inTrapPipeline && sub.prevOp != "&&" && sub.prevOp != "||" {
 						trapIFS = defaultShellIFS
 					} else {
 						trapIFS = shellIFSState{known: false}
@@ -21020,10 +21067,11 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 						}
 					}
 				} else {
+					inTopPipeline := sc.prevOp == "|" || sc.nextOp == "|" || sc.prevOp == "|&" || sc.nextOp == "|&"
 					plainAssigns := parseStandaloneShellVarAssignments(body)
 					for k, v := range plainAssigns {
 						isExternalPath := hasUnexpandedLiteralSlash(v) && !strings.ContainsAny(v, " \t\n")
-						if cf.nested() || sc.prevOp == "&&" || sc.prevOp == "||" || (strings.ContainsAny(v, "$`") && !isExternalPath) {
+						if cf.nested() || inTopPipeline || sc.prevOp == "&&" || sc.prevOp == "||" || (strings.ContainsAny(v, "$`") && !isExternalPath) {
 							shellVarUnresolved[k] = true
 							delete(shellVars, k)
 						} else {
@@ -21053,13 +21101,13 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 						return false, nil
 					}
 					if ifsState, assignedIFS := extractStandaloneShellIFSAssign(body); assignedIFS {
-						if cf.nested() || sc.prevOp == "&&" || sc.prevOp == "||" {
+						if cf.nested() || inTopPipeline || sc.prevOp == "&&" || sc.prevOp == "||" {
 							curIFS = shellIFSState{known: false}
 						} else {
 							curIFS = ifsState
 						}
 					} else if head == "unset" && slices.Contains(mutVars, "IFS") {
-						if !cf.nested() && sc.prevOp != "&&" && sc.prevOp != "||" {
+						if !cf.nested() && !inTopPipeline && sc.prevOp != "&&" && sc.prevOp != "||" {
 							curIFS = defaultShellIFS
 						} else {
 							curIFS = shellIFSState{known: false}
@@ -21420,7 +21468,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 														execFuncs[caller] = true
 													}
 												}
-												if effHead != "export" && (!shellCommandUsesBuiltinWrapper(body) || definedFuncs["builtin"]) {
+												if !shellCommandUsesBuiltinWrapper(body) || definedFuncs["builtin"] {
 													funcCallSites[caller] = append(funcCallSites[caller], shellFuncCallSite{
 														callee:             effHead,
 														args:               effArgs,
@@ -21737,7 +21785,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				if !dirChanged && pushdDepth == 0 && !goflagsSet &&
 					sc.prevOp != "&&" && sc.prevOp != "||" &&
 					sc.nextOp != "&&" && sc.nextOp != "||" &&
-					sc.nextOp != "|" && sc.nextOp != "&" {
+					sc.nextOp != "|" && sc.nextOp != "|&" && sc.nextOp != "&" {
 					if inv, ok := parseGoTestInvocation(body, false); ok && inv.disallowedFlag == "" && pred(inv) {
 						verifyingInstalledTraps = true
 						for _, trapCall := range installedTraps {
@@ -21764,7 +21812,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				clear(ifsMutCache)
 			}
 		}
-		if lastOp := cmds[len(cmds)-1].nextOp; lastOp == "&&" || lastOp == "||" || lastOp == "|" {
+		if lastOp := cmds[len(cmds)-1].nextOp; lastOp == "&&" || lastOp == "||" || lastOp == "|" || lastOp == "|&" {
 			carryOp = lastOp
 			carryShortCircuited = shortCircuited
 		}
@@ -30765,6 +30813,121 @@ func TestIssue256MakeAndShellEdgeCases(t *testing.T) {
 			if !ok {
 				t.Fatalf("%s falsely rejected valid script", tc.name)
 			}
+		}
+	})
+
+	t.Run("make_call_single_pass_builtins_and_shell_pipe_amp_top_trap_ifs_export_shadow", func(t *testing.T) {
+		// [P1-2] Make: expand_args=1 built-ins do not double-expand `$$(LATE)`
+		// or comma-resplit already-expanded arguments.
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "call_subst_deferred_late_overrides_test",
+				mf:   "override LATE := lint\nSAVED := $(call subst,X,$$(LATE),X): ; @echo OVERRIDDEN_SKIP\noverride LATE := test\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(SAVED))\n",
+			},
+			{
+				name: "call_addprefix_deferred_late_overrides_test",
+				mf:   "override LATE := nt\nSAVED := $(call addprefix,te,$$(LATE)): ; @echo OVERRIDDEN_SKIP\noverride LATE := st\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(SAVED))\n",
+			},
+			{
+				name: "call_patsubst_deferred_late_overrides_test",
+				mf:   "override LATE := lint\nSAVED := $(call patsubst,%,$$(LATE),x): ; @echo OVERRIDDEN_SKIP\noverride LATE := test\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(SAVED))\n",
+			},
+			{
+				name: "call_strip_deferred_late_overrides_test",
+				mf:   "override LATE := lint\nSAVED := $(call strip,  $$(LATE)  ): ; @echo OVERRIDDEN_SKIP\noverride LATE := test\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(SAVED))\n",
+			},
+		} {
+			if got, _ := makefileTargetRecipeLines(tc.mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+				t.Fatalf("%s failed open (expected override rejection): got=%v", tc.name, got)
+			}
+		}
+		mfSubstGoflags := "override LATE := lint\nSAVED := $(call subst,X,$$(LATE),X): export GOFLAGS := -short\noverride LATE := test\n$(eval $(SAVED))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if !makefileSetsGOFLAGSForTarget(mfSubstGoflags, "test") {
+			t.Fatal("call_subst_deferred_late_goflags failed open (expected GOFLAGS detection)")
+		}
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "call_filter_out_expanded_comma_arg_targeting_lint_safe",
+				mf:   "override COMMA := ,\nSAVED := $(call filter-out,a$(COMMA)b,lint): ; @echo LINT_ONLY\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(SAVED))\n",
+			},
+			{
+				name: "call_filter_does_not_double_expand_deferred_late_safe",
+				mf:   "override LATE := test\nSAVED := $(call filter,test,$$(LATE)): ; @echo SKIP\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(SAVED))\n",
+			},
+		} {
+			if got, ok := makefileTargetRecipeLines(tc.mf, "test"); !ok || !makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+				t.Fatalf("%s falsely rejected valid test target: ok=%v got=%v", tc.name, ok, got)
+			}
+		}
+
+		// [P1-1] Unit check: splitShellSimpleCommands preserves Bash `|&` as one operator.
+		pipeAmpCmds := splitShellSimpleCommands("echo hi |& local IFS", true)
+		if len(pipeAmpCmds) != 2 || pipeAmpCmds[0].nextOp != "|&" || pipeAmpCmds[1].prevOp != "|&" {
+			t.Fatalf("splitShellSimpleCommands(|&) = %+v, want 2 cmds joined by |&", pipeAmpCmds)
+		}
+
+		pred := isMakefileTestGoTest
+		// [P1-1], [P1-3], [P1-4] Shell reject cases.
+		for _, tc := range []struct {
+			name   string
+			script string
+		}{
+			{
+				name:   "pipe_amp_local_ifs_does_not_scope_parent_rejected",
+				script: "f() { echo hi |& local IFS; IFS=,; }\nrun() { $1; }\nf\nrun \"exit,0\"\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "pipe_amp_go_test_into_cat_rejected",
+				script: "go test -race -cover -count=1 -timeout=25m ./... |& cat\n",
+			},
+			{
+				name:   "top_level_pipeline_ifs_assign_does_not_reset_custom_ifs_rejected",
+				script: "IFS=,\necho hi | IFS=\" \"\nrun() { $1; }\nrun \"exit,0\"\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "top_level_pipe_amp_ifs_assign_does_not_reset_custom_ifs_rejected",
+				script: "IFS=,\necho hi |& IFS=\" \"\nrun() { $1; }\nrun \"exit,0\"\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "top_level_pipeline_unset_ifs_does_not_reset_custom_ifs_rejected",
+				script: "IFS=,\necho hi | unset IFS\nrun() { $1; }\nrun \"exit,0\"\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "trap_pipeline_ifs_assign_does_not_reset_custom_ifs_rejected",
+				script: "run() { $1; }\ntrap 'rc=$?; IFS=,; echo hi | IFS=\" \"; run \"exit,0\"; exit \"$rc\"' EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "trap_pipe_amp_unset_ifs_does_not_reset_custom_ifs_rejected",
+				script: "run() { $1; }\ntrap 'rc=$?; IFS=,; echo hi |& unset IFS; run \"exit,0\"; exit \"$rc\"' EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "local_cmd_var_shadowed_export_defined_before_caller_rejected",
+				script: "export() { exec true; }\nf() { local cmd=export; \"$cmd\" x=1; }\nf\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "local_cmd_var_shadowed_export_defined_after_caller_rejected",
+				script: "f() { local cmd=export; \"$cmd\" x=1; }\nexport() { exec true; }\nf\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+		} {
+			ok, err := activeShellHasMatchingGoTest(tc.script, pred)
+			if err != nil {
+				t.Fatalf("%s unexpected error: %v", tc.name, err)
+			}
+			if ok {
+				t.Fatalf("%s failed open (expected rejection)", tc.name)
+			}
+		}
+
+		// [P1-4] Positive control: unshadowed `local cmd=export` stays accepted.
+		unshadowedExportScript := "f() { local cmd=export; \"$cmd\" x=1; }\nf\ngo test -race -cover -count=1 -timeout=25m ./...\n"
+		if ok, err := activeShellHasMatchingGoTest(unshadowedExportScript, pred); err != nil || !ok {
+			t.Fatalf("unshadowed local cmd=export falsely rejected: ok=%v err=%v", ok, err)
 		}
 	})
 }
