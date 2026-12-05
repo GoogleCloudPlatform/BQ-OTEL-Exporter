@@ -1189,8 +1189,13 @@ func tokenizeNormalizedDiagKeyLeaf(leaf string, splitCamel bool) diagKeyTokenSli
 }
 
 func isSafeNonSecretTelemetryTokens(t diagKeyTokenSlice) bool {
-	if t.count < 2 {
+	if t.count < 2 || t.toks[0] == "x" {
 		return false
+	}
+	for i := 0; i < t.count-2; i++ {
+		if t.toks[i] == "header" || t.toks[i] == "headers" {
+			return false
+		}
 	}
 	last := t.toks[t.count-1]
 	prev := t.toks[t.count-2]
@@ -1227,6 +1232,13 @@ func isSafeNonSecretTelemetryTokens(t diagKeyTokenSlice) bool {
 }
 
 func isSafeNonSecretTelemetryKey(key string) bool {
+	low := strings.ToLower(key)
+	if strings.HasPrefix(low, "x-") || strings.HasPrefix(low, "x_") {
+		return false
+	}
+	if _, isHdr := stripHTTPHeaderKeyPrefix(low); isHdr {
+		return false
+	}
 	base := stripHTTPHeaderLeafIndexSuffix(key)
 	if dot := strings.LastIndexByte(base, '.'); dot >= 0 && dot+1 < len(base) {
 		base = base[dot+1:]
@@ -15351,6 +15363,46 @@ func isTokenLikeDottedStemPart(p string) bool {
 	return dLen >= 12 && hasUpper && hasLower
 }
 
+func normalizeSignedCapabilityTokenSeps(core string) (string, bool) {
+	if strings.IndexByte(core, '%') < 0 {
+		return core, false
+	}
+	var b strings.Builder
+	changed := false
+	for i := 0; i < len(core); {
+		if core[i] == '%' && i+3 <= len(core) {
+			switch {
+			case strings.EqualFold(core[i:i+3], "%3a"):
+				if !changed {
+					b.Grow(len(core))
+					b.WriteString(core[:i])
+					changed = true
+				}
+				b.WriteByte(':')
+				i += 3
+				continue
+			case strings.EqualFold(core[i:i+3], "%2e"):
+				if !changed {
+					b.Grow(len(core))
+					b.WriteString(core[:i])
+					changed = true
+				}
+				b.WriteByte('.')
+				i += 3
+				continue
+			}
+		}
+		if changed {
+			b.WriteByte(core[i])
+		}
+		i++
+	}
+	if !changed {
+		return core, false
+	}
+	return b.String(), true
+}
+
 func isSignedDottedCapabilityToken(core string) bool {
 	if len(core) < 8 || strings.HasSuffix(core, ".") || strings.HasSuffix(core, ":") ||
 		strings.Contains(core, "..") || strings.Contains(core, "::") ||
@@ -15366,7 +15418,8 @@ func isSignedDottedCapabilityToken(core string) bool {
 		}
 	}
 	hasColon := strings.IndexByte(core, ':') >= 0
-	if hasColon && !leadingDot {
+	hasDot := strings.IndexByte(core, '.') >= 0
+	if hasColon && hasDot && !leadingDot {
 		return false
 	}
 	parts := strings.FieldsFunc(core, func(r rune) bool {
@@ -15443,6 +15496,10 @@ func isSignedDottedCapabilityToken(core string) bool {
 	if leadingDot && !hasTokenPart {
 		return false
 	}
+	if hasColon && !leadingDot {
+		lastPart := parts[len(parts)-1]
+		return len(lastPart) >= 16 && isTokenLikeDottedStemPart(lastPart)
+	}
 	if len(parts) >= 3 {
 		return true
 	}
@@ -15463,6 +15520,11 @@ func isOpaquePathCapabilitySegmentOnRoute(seg string, allowAmbiguousOpaque, onSe
 	if len(core) < 8 || strings.ContainsAny(core, "@;=\\[]") {
 		return false
 	}
+	if onSensitiveRoute {
+		if normSigned, changed := normalizeSignedCapabilityTokenSeps(core); changed {
+			return isSignedDottedCapabilityToken(normSigned)
+		}
+	}
 	decodedLen, hasUpper, hasLower, hasDigit, hasBase64Sym, hasNonB64Percent, allB64Chars := scanBase64PercentCore(core)
 	if hasNonB64Percent {
 		return false
@@ -15477,7 +15539,7 @@ func isOpaquePathCapabilitySegmentOnRoute(seg string, allowAmbiguousOpaque, onSe
 	if isStandardUUIDLower(low) || (len(core) >= 16 && isLowerHexToken(low)) {
 		return true
 	}
-	if strings.IndexByte(core, '.') >= 0 {
+	if strings.IndexByte(core, '.') >= 0 || (onSensitiveRoute && strings.IndexByte(core, ':') >= 0) {
 		if onSensitiveRoute {
 			return isSignedDottedCapabilityToken(core)
 		}
@@ -24129,6 +24191,10 @@ func scanLogfmtUnquotedFieldEnd(line, key string, valStart int, credContext bool
 	j := valStart
 	for j < len(line) && line[j] != ' ' && line[j] != '\t' && !isTrailingLineCR(line, j) {
 		switch line[j] {
+		case ':':
+			if isJDBCColonPrefixAt(line, j) {
+				seenSchemeSep = true
+			}
 		case '/':
 			if j >= valStart+2 && line[j-2] == ':' && line[j-1] == '/' {
 				seenSchemeSep = true
@@ -26043,7 +26109,7 @@ func appendSensitiveURLQueryParamSpansFull(val string, baseOff int, enclosingQuo
 					}
 				}
 				if c == ';' && paramMode == urlParamModeJDBCMatrix && !inJDBCBraces && sawSegEq &&
-					isBackslashEscapedJDBCSemi(bsRun, jsonEncodedBS, false) {
+					isBackslashEscapedJDBCSemi(bsRun, jsonEncodedBS || enclosingQuote == '"', false) {
 					bsRun = 0
 					atJDBCValStart = false
 					segEnd++
@@ -26944,6 +27010,12 @@ func isStructuredAccountingEventKeyLow(kLow string) bool {
 }
 
 func isExplicitTokenAccountingEventValue(val string) bool {
+	hasTokenWord := false
+	hasLLMOrPromptWord := false
+	hasAccountingWord := false
+	hasRateWord := false
+	hasLimitWord := false
+	hasBudgetOrBucketWord := false
 	n := len(val)
 	for i := 0; i < n; {
 		for i < n && !isASCIIAlnum(val[i]) {
@@ -26971,7 +27043,7 @@ func isExplicitTokenAccountingEventValue(val string) bool {
 				i++
 			}
 			wLen := i - start
-			if wLen < 4 || wLen > 24 {
+			if wLen < 3 || wLen > 24 {
 				continue
 			}
 			var buf [24]byte
@@ -26983,12 +27055,27 @@ func isExplicitTokenAccountingEventValue(val string) bool {
 				buf[k] = b
 			}
 			switch string(buf[:wLen]) {
-			case "usage", "budget", "bucket", "billing", "metering", "tokencount", "throughput":
+			case "tokencount":
 				return true
+			case "token", "tokens":
+				hasTokenWord = true
+			case "prompt", "completion", "llm", "genai", "model", "inference":
+				hasLLMOrPromptWord = true
+			case "usage", "metering", "billing", "count", "used", "quota", "throughput":
+				hasAccountingWord = true
+			case "budget", "bucket":
+				hasAccountingWord = true
+				hasBudgetOrBucketWord = true
+			case "rate":
+				hasRateWord = true
+			case "limit":
+				hasLimitWord = true
 			}
 		}
 	}
-	return false
+	return (hasTokenWord && hasAccountingWord) ||
+		(hasLLMOrPromptWord && (hasAccountingWord || hasTokenWord)) ||
+		(hasRateWord && hasLimitWord && hasBudgetOrBucketWord)
 }
 
 // hasStructuredTokenAccountingField reports whether line contains an explicit
@@ -27780,6 +27867,71 @@ func hasLineAuthHTTPStatus401Or403(line string) bool {
 	return false
 }
 
+func isBenignNonAuthMetadataFieldKeyLow(low string) bool {
+	switch low {
+	case "user_agent", "user-agent", "ua",
+		"http.user_agent", "http_user_agent",
+		"http.request.header.user_agent", "http.request.header.user-agent",
+		"client_name", "client-name", "logger", "component", "service",
+		"app", "agent", "proxy", "upstream", "workload", "job",
+		"pod", "container", "deployment", "hostname", "host":
+		return true
+	default:
+		return strings.HasSuffix(low, ".user_agent") || strings.HasSuffix(low, ".user-agent")
+	}
+}
+
+func isMatchInsideBenignMetadataFieldValue(line string, matchIdx int) bool {
+	minScan := max(0, matchIdx-128)
+	p := matchIdx
+	for p > minScan {
+		b := line[p-1]
+		if b == '=' || b == ':' {
+			key := extractFieldKeyBeforeAssign(line, p-1)
+			if key != "" && isBenignNonAuthMetadataFieldKeyLow(strings.ToLower(key)) {
+				return true
+			}
+			return false
+		}
+		if b == '"' || b == '\'' {
+			q := p - 1
+			for q > minScan && line[q-1] == '\\' {
+				q--
+			}
+			for q > minScan && (line[q-1] == ' ' || line[q-1] == '\t') {
+				q--
+			}
+			if q > minScan && (line[q-1] == '=' || line[q-1] == ':') {
+				key := extractFieldKeyBeforeAssign(line, q-1)
+				if key != "" && isBenignNonAuthMetadataFieldKeyLow(strings.ToLower(key)) {
+					return true
+				}
+			}
+			return false
+		}
+		if b == ',' || b == ';' || b == '{' || b == '}' || b == '[' || b == ']' {
+			return false
+		}
+		p--
+	}
+	return false
+}
+
+func containsAuthProtocolOutsideBenignMetadata(line, lowerNeedle string) bool {
+	for pos := 0; pos+len(lowerNeedle) <= len(line); {
+		rel := indexASCIIFold(line[pos:], lowerNeedle)
+		if rel < 0 {
+			return false
+		}
+		idx := pos + rel
+		if !isMatchInsideBenignMetadataFieldValue(line, idx) {
+			return true
+		}
+		pos = idx + len(lowerNeedle)
+	}
+	return false
+}
+
 func hasLineAuthOrCapabilityContext(line string) bool {
 	if hasLineCollectorCredContext(line) {
 		return true
@@ -27799,9 +27951,9 @@ func hasLineAuthOrCapabilityContext(line string) bool {
 		containsASCIIFold(line, "access_denied") ||
 		containsASCIIFold(line, "x-api-key") ||
 		containsASCIIFold(line, "x-goog-api-key") ||
-		containsASCIIFold(line, "oauth") ||
-		containsASCIIFold(line, "oidc") ||
-		containsASCIIFold(line, "saml")
+		containsAuthProtocolOutsideBenignMetadata(line, "oauth") ||
+		containsAuthProtocolOutsideBenignMetadata(line, "oidc") ||
+		containsAuthProtocolOutsideBenignMetadata(line, "saml")
 }
 
 func hasLineCollectorCredContext(line string) bool {
@@ -30448,7 +30600,12 @@ func matchOraclePrivilegeClauseBeforeSlash(s string, pos int) (endPos int, ok bo
 	return 0, false
 }
 
+// testOracleJDBCScanBytesHook is an optional test-only hook invoked with the
+// number of bytes scanned by collectOracleJDBCCredSpansInNorm. Nil in production.
+var testOracleJDBCScanBytesHook func(int)
+
 func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEnd int)) {
+	scannedBytes := 0
 	for pos := 0; pos+len("jdbc:oracle:") < len(norm); {
 		rel := indexASCIIFold(norm[pos:], "jdbc:oracle:")
 		if rel < 0 {
@@ -30533,6 +30690,7 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 					}
 					scan++
 				}
+				scannedBytes += scan - userQBodyStart
 				if closedAt > userQBodyStart {
 					p = closedAt
 					if d, dLen, ok := matchOracleDelimAt(norm, p); ok && d == '/' {
@@ -30543,7 +30701,12 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 			}
 		}
 		if slashIdx < 0 {
+			pStart := p
 			for p < len(norm) {
+				if p > credStart && (norm[p] == 'j' || norm[p] == 'J') &&
+					p+len("jdbc:oracle:") <= len(norm) && strings.EqualFold(norm[p:p+len("jdbc:oracle:")], "jdbc:oracle:") {
+					break
+				}
 				if d, dLen, ok := matchOracleDelimAt(norm, p); ok {
 					if d == '/' {
 						slashIdx = p
@@ -30577,8 +30740,10 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 				}
 				p++
 			}
+			scannedBytes += p - pStart
 		}
 		if slashIdx <= credStart || slashLen == 0 {
+			pos = max(pos, p)
 			continue
 		}
 		// Scan from slashIdx+slashLen for the last '@' (or \u0040) before URI/host termination.
@@ -30588,6 +30753,10 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 		sawOpenParenAfterAt := false
 		q := passStart
 		for q < len(norm) {
+			if (norm[q] == 'j' || norm[q] == 'J') &&
+				q+len("jdbc:oracle:") <= len(norm) && strings.EqualFold(norm[q:q+len("jdbc:oracle:")], "jdbc:oracle:") {
+				break
+			}
 			if d, dLen, ok := matchOracleDelimAt(norm, q); ok {
 				if d == '@' {
 					lastAt = q
@@ -30628,9 +30797,18 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 				q = k
 				continue
 			}
-			if b == ' ' || b == '\t' || b == ';' || b == ',' || b == '?' || (b == '#' && lastAt >= 0) ||
-				b == '}' || b == ']' || b == '<' || b == '>' ||
+			if b == ' ' || b == '\t' ||
 				(b == '"' && enclosingQuote != '\'') || (b == '\'' && enclosingQuote == '\'') {
+				break
+			}
+			if (b == ',' || b == ';') && lastAt >= 0 &&
+				(q+1 >= len(norm) || norm[q+1] == ' ' || norm[q+1] == '\t' || hasValidLogfmtKeyAfterComma(norm, q)) {
+				break
+			}
+			if (b == '?' || b == '#' || b == '<' || b == '>') && lastAt >= 0 {
+				break
+			}
+			if (b == '}' || b == ']') && (lastAt >= 0 || enclosingQuote == 0) {
 				break
 			}
 			if b == '(' && lastAt >= 0 {
@@ -30641,7 +30819,9 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 			}
 			q++
 		}
+		scannedBytes += q - passStart
 		if lastAt <= passStart || lastAt+lastAtLen >= len(norm) {
+			pos = max(pos, q)
 			continue
 		}
 		afterAtIdx := lastAt + lastAtLen
@@ -30653,6 +30833,7 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 			}
 		}
 		if !validAfterAt {
+			pos = max(pos, q)
 			continue
 		}
 		passEnd := lastAt
@@ -30661,6 +30842,9 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 			appendMapped(passStart, passEnd)
 		}
 		pos = max(pos, q)
+	}
+	if testOracleJDBCScanBytesHook != nil {
+		testOracleJDBCScanBytesHook(scannedBytes)
 	}
 }
 
@@ -31326,7 +31510,7 @@ func scanJSONMsgJDBCPropValEnd(inner string, valStart int, escapedJSON, inSingle
 			for k < len(inner) && inner[k] == '\\' {
 				k++
 			}
-			if k < len(inner) && inner[k] == ';' && isBackslashEscapedJDBCSemi(k-p, true, escapedJSON) {
+			if k < len(inner) && inner[k] == ';' && isBackslashEscapedJDBCSemi(k-p, true, escapedJSON || urlOpenQuoteBS > 0) {
 				p = k + 1
 				continue
 			}
@@ -31670,7 +31854,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 					for k < len(inner) && inner[k] == '\\' {
 						k++
 					}
-					if k < len(inner) && inner[k] == ';' && isBackslashEscapedJDBCSemi(k-urlQueryPos, true, escapedJSON) {
+					if k < len(inner) && inner[k] == ';' && isBackslashEscapedJDBCSemi(k-urlQueryPos, true, escapedJSON || urlOpenQuoteBS > 0) {
 						urlQueryPos = k + 1
 						continue
 					}
