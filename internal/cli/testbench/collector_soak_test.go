@@ -75123,21 +75123,27 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 				if hasLineAuthHTTPStatus401Or403(small) || hasLineAuthHTTPStatus401Or403(large) {
 					t.Fatalf("unexpected auth status match for %q", tok)
 				}
-				const iters = 200
-				startSmall := time.Now()
-				for range iters {
-					if hasLineAuthHTTPStatus401Or403(small) {
-						t.Fatalf("unexpected auth status match for %q", tok)
+				const (
+					iters  = 200
+					trials = 3
+				)
+				measureMin := func(s string) time.Duration {
+					best := time.Duration(1<<63 - 1)
+					for range trials {
+						start := time.Now()
+						for range iters {
+							if hasLineAuthHTTPStatus401Or403(s) {
+								t.Fatalf("unexpected auth status match for %q", tok)
+							}
+						}
+						if d := time.Since(start); d < best {
+							best = d
+						}
 					}
+					return best
 				}
-				dSmall := time.Since(startSmall)
-				startLarge := time.Now()
-				for range iters {
-					if hasLineAuthHTTPStatus401Or403(large) {
-						t.Fatalf("unexpected auth status match for %q", tok)
-					}
-				}
-				dLarge := time.Since(startLarge)
+				dSmall := measureMin(small)
+				dLarge := measureMin(large)
 				t.Logf("hasLineAuthHTTPStatus401Or403(%q): n=500=%v n=2000=%v (ratio=%.2fx)", tok, dSmall/iters, dLarge/iters, float64(dLarge)/float64(max(dSmall, time.Nanosecond)))
 				// 4x input must remain well below quadratic (16x) even under -race.
 				if dLarge > max(dSmall*10, 50*time.Millisecond) {
@@ -75906,6 +75912,30 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					in:   `{"msg":"uri=\"jdbc:sqlserver://db.example.invalid:1433;password=\\u007balpha\\u003btail\\u007d\\u003bencrypt=true\""}`,
 					want: `{"msg":"uri=\"jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED]\\u003bencrypt=true\""}`,
 				},
+				{
+					in:   `{"uri":"jdbc:sqlserver://db.example.invalid:1433;password={a\"b;c};encrypt=true","component":"bq"}`,
+					want: `{"uri":"jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED];encrypt=true","component":"bq"}`,
+				},
+				{
+					in:   `{"uri":"jdbc:sqlserver://db.example.invalid:1433;password={a\"b","component":"bq"}`,
+					want: `{"uri":"jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED]","component":"bq"}`,
+				},
+				{
+					in:   `{"msg":"authorization=denied uri=\"jdbc:sqlserver://db.example.invalid:1433;password={a\\\"b;c};encrypt=true\""}`,
+					want: `{"msg":"authorization=[REDACTED] uri=\"jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED];encrypt=true\""}`,
+				},
+				{
+					in:   `{"msg":"authorization=denied uri=\"jdbc:sqlserver://db.example.invalid:1433;password={a\\\"b\" component=bq"}`,
+					want: `{"msg":"authorization=[REDACTED] uri=\"jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED]\" component=bq"}`,
+				},
+				{
+					in:   `{"msg":"uri=\"jdbc:sqlserver://db.example.invalid:1433;user={a\\\"b;c};password={x\\\"y;z};encrypt=true\""}`,
+					want: `{"msg":"uri=\"jdbc:sqlserver://db.example.invalid:1433;user={a\\\"b;c};password=[REDACTED];encrypt=true\""}`,
+				},
+				{
+					in:   `{"msg":"jdbc:sqlserver://db.example.invalid:1433;password={a\"b;c};encrypt=true"}`,
+					want: `{"msg":"jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED];encrypt=true"}`,
+				},
 			}
 			var jsonIn, jsonWant strings.Builder
 			for i, tc := range jsonCases {
@@ -75969,6 +75999,14 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`level=warn authorization=denied response=403 uri="/password-reset/AbCdEfGhIjKlMnOp" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="/password-reset/AbCdEfGh-IjKlMnOpQrStU" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="/password-reset/AbCdEfGh_IjKlMnOpQrStU" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/accounts/password-reset/QRSTUVWXYZ-ABCDEFGHIJKL" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/accounts/password-reset/QRSTUVWXYZ_ABCDEFGHIJKL" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/accounts/password-reset/qrstuvwxyz_abcdefghijkl" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/accounts/activation/qrstuvwxyzabcdefghijkl" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/users/unlock/qrstuvwxyzabcdefghijkl" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/accounts/set-password/qrstuvwxyzabcdefghijkl" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/password-reset/abcdefghijklmno" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/password-reset/Abcdefghijkl" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="/verify/AbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="/verify-email/AbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="/accounts/reset/MQ/AbCdEfGhIjKlMnOpQrStUv/" component=bq`+"\n"+
@@ -75981,11 +76019,22 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`level=info status=200 uri="/password-reset/resend-verification" component=bq`+"\n"+
 					`level=info status=200 uri="/password-reset/callbackUrl=" component=bq`+"\n"+
 					`level=info status=200 uri="/password-reset/step=1" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/accounts/password-reset/confirmation" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/accounts/reset/MQ/set-password/" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/var/log/application/password-reset/status" component=bq`+"\n"+
 					`level=info status=200 uri="/api/v1/organizations/abcdefghijklmnopqr/datasets" component=bq`+"\n",
 				`level=warn authorization=[REDACTED] response=403 uri="/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/accounts/activation/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/users/unlock/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/accounts/set-password/[REDACTED]" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="/password-reset/[REDACTED]" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="/password-reset/[REDACTED]" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="/verify/[REDACTED]" component=bq`+"\n"+
@@ -76000,6 +76049,9 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`level=info status=200 uri="/password-reset/resend-verification" component=bq`+"\n"+
 					`level=info status=200 uri="/password-reset/callbackUrl=" component=bq`+"\n"+
 					`level=info status=200 uri="/password-reset/step=1" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/accounts/password-reset/confirmation" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/accounts/reset/MQ/set-password/" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/var/log/application/password-reset/status" component=bq`+"\n"+
 					`level=info status=200 uri="/api/v1/organizations/abcdefghijklmnopqr/datasets" component=bq`,
 			)
 		})

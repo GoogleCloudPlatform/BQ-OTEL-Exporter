@@ -15213,13 +15213,33 @@ func isSensitiveCapabilityActionPathSeg(low string) bool {
 	switch low {
 	case "reset", "password-reset", "password_reset", "reset-password", "reset_password",
 		"forgot-password", "forgot_password",
+		"set-password", "set_password",
 		"magic-link", "magic_link", "magic", "verify", "verification", "verify-email", "verify_email",
 		"email-verification", "email_verification", "passwordless",
 		"confirm", "confirmation", "confirmations", "confirm-email", "confirm_email",
 		"invite", "invitations", "accept-invite", "accept_invite",
-		"activate", "unsubscribe", "recover", "recovery", "redeem", "claim",
+		"activate", "activation", "activations", "account-activation", "account_activation",
+		"unlock", "unlock-account", "unlock_account",
+		"unsubscribe", "recover", "recovery", "redeem", "claim",
 		"reset-token", "reset_token", "verify-token", "verify_token",
 		"auth-callback", "auth_callback", "oauth-callback", "oauth_callback":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBenignSensitiveSubRouteWord(low string) bool {
+	switch low {
+	case "complete", "completed", "confirm", "confirmed", "confirmation", "confirmations",
+		"request", "requested", "requests", "resend", "status", "success", "succeeded",
+		"expired", "invalid", "cancel", "canceled", "cancelled", "callback", "callbacks",
+		"verify", "verified", "verification", "instructions", "password", "passwords",
+		"recovery", "activate", "activated", "activation", "activations",
+		"continue", "redirect", "challenge", "exchange", "authorize", "authorized",
+		"authorization", "authenticate", "authenticated", "authentication",
+		"unsubscribe", "unsubscribed", "application", "notification", "notifications",
+		"callbackurl", "returnurl", "redirecturl", "redirecturi":
 		return true
 	default:
 		return false
@@ -15316,7 +15336,7 @@ func isOpaquePathCapabilitySegmentOnRoute(seg string, allowAmbiguousOpaque, onSe
 	if hasSecretTokenPrefix(low) || (strings.Count(core, ".") == 2 && strings.HasPrefix(core, "eyJ")) || isDelimitedCryptoPathToken(low) {
 		return true
 	}
-	if !allowAmbiguousOpaque {
+	if !allowAmbiguousOpaque && !onSensitiveRoute {
 		return false
 	}
 	if isStandardUUIDLower(low) || (len(core) >= 16 && isLowerHexToken(low)) {
@@ -15326,7 +15346,9 @@ func isOpaquePathCapabilitySegmentOnRoute(seg string, allowAmbiguousOpaque, onSe
 		return false
 	}
 	if isHumanDelimitedServiceLabel(low, '-') || isHumanDelimitedServiceLabel(low, '_') {
-		if !onSensitiveRoute || !allB64Chars || decodedLen < 16 || !hasUpper || !hasLower {
+		allowDelimitedToken := onSensitiveRoute && allB64Chars &&
+			((decodedLen >= 16 && hasUpper) || (decodedLen >= 20 && strings.IndexByte(core, '_') >= 0))
+		if !allowDelimitedToken {
 			return false
 		}
 	}
@@ -15357,6 +15379,9 @@ func isOpaquePathCapabilitySegmentOnRoute(seg string, allowAmbiguousOpaque, onSe
 			if upperCount >= 2 && lowerCount >= 2 {
 				return true
 			}
+		}
+		if allowAmbiguousOpaque && decodedLen >= 11 && strings.IndexByte(core, '-') < 0 && strings.IndexByte(core, '_') < 0 && !isBenignSensitiveSubRouteWord(low) {
+			return true
 		}
 	}
 	if decodedLen < 16 {
@@ -15523,7 +15548,6 @@ func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque bool, 
 		if j > i {
 			seg := path[i:j]
 			onSensitiveRoute := sensitiveActionDepth > 0
-			allowOpaque := allowAmbiguousOpaque || onSensitiveRoute
 			if sensitiveActionDepth > 0 {
 				sensitiveActionDepth--
 			}
@@ -15531,7 +15555,7 @@ func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque bool, 
 				emit(i+tStart, i+tEnd)
 			} else if isSensitiveCapabilityActionPathSeg(strings.ToLower(seg)) {
 				sensitiveActionDepth = 3
-			} else if isOpaquePathCapabilitySegmentOnRoute(seg, allowOpaque, onSensitiveRoute) {
+			} else if isOpaquePathCapabilitySegmentOnRoute(seg, allowAmbiguousOpaque, onSensitiveRoute) {
 				emit(i, j)
 			}
 		}
@@ -25354,6 +25378,7 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 	inAuthColonPort := false
 	inAuthIPv6 := false
 	tokenOpenQuote := enclosingQuote
+	tokenOpenQuoteBS := 0
 	tokenOpenParen := false
 	outsideBS := 0
 	resetTokenState := func(q byte) {
@@ -25365,6 +25390,7 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 		inAuthColonPort = false
 		inAuthIPv6 = false
 		tokenOpenQuote = q
+		tokenOpenQuoteBS = 0
 		tokenOpenParen = false
 	}
 	for pos := 0; pos < len(val); {
@@ -25380,7 +25406,12 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 				bs := outsideBS
 				outsideBS = 0
 				if c == '"' || (bs%2 == 1 && (c == 'n' || c == 'r' || c == 't')) {
+					prevQuoteBS := tokenOpenQuoteBS
 					resetTokenState(enclosingQuote)
+					if c == '"' && bs%2 == 1 && prevQuoteBS == 0 {
+						tokenOpenQuote = '"'
+						tokenOpenQuoteBS = bs
+					}
 					pos++
 					continue
 				}
@@ -25554,6 +25585,11 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 			}
 			if bsRun > 0 {
 				if c == '"' || (bsRun%2 == 1 && (c == 'n' || c == 'r' || c == 't')) {
+					if c == '"' && inJDBCBraces && tokenOpenQuote == '"' && bsRun%2 == 1 && bsRun > tokenOpenQuoteBS {
+						bsRun = 0
+						segEnd++
+						continue
+					}
 					nextPos = segEnd + 1
 					segEnd -= bsRun
 					exitQuery = true
@@ -30236,7 +30272,7 @@ func scanURLQueryParamKeyEnd(s string, start int) int {
 	return j
 }
 
-func scanJSONMsgJDBCPropValEnd(inner string, valStart int, escapedJSON, inSingleQuotedURL, urlOpenParen, isDirectCredKey bool) int {
+func scanJSONMsgJDBCPropValEnd(inner string, valStart int, escapedJSON, inSingleQuotedURL, urlOpenParen bool, urlOpenQuoteBS int, isDirectCredKey bool) int {
 	p := valStart
 	inBraces := false
 	if b, bLen, ok := matchJDBCBraceAt(inner, p, true); ok && b == '{' {
@@ -30257,6 +30293,15 @@ func scanJSONMsgJDBCPropValEnd(inner string, valStart int, escapedJSON, inSingle
 						continue
 					}
 					inBraces = false
+					continue
+				}
+				k := p
+				for k < len(inner) && inner[k] == '\\' {
+					k++
+				}
+				bs := k - p
+				if k < len(inner) && inner[k] == '"' && bs%2 == 1 && bs > urlOpenQuoteBS {
+					p = k + 1
 					continue
 				}
 				stopIdx, stop, nextIdx := scanBackslashRunInSpoofedSuffix(inner, p, escapedJSON)
@@ -30356,6 +30401,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 	inURLAuthColonPort := false
 	inURLAuthIPv6 := false
 	inSingleQuotedURL := false
+	urlOpenQuoteBS := 0
 	urlOpenParen := false
 	urlBracketDepth := 0
 	inURLParamVal := false
@@ -30370,6 +30416,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 		inURLAuthColonPort = false
 		inURLAuthIPv6 = false
 		inSingleQuotedURL = false
+		urlOpenQuoteBS = 0
 		urlOpenParen = false
 		urlBracketDepth = 0
 		inURLParamVal = false
@@ -30413,7 +30460,12 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 					for k < len(inner) && inner[k] == '\\' {
 						k++
 					}
-					if k < len(inner) && (inner[k] == '"' || ((k-urlQueryPos)%2 == 1 && (inner[k] == 'n' || inner[k] == 'r' || inner[k] == 't'))) {
+					bs := k - urlQueryPos
+					if k < len(inner) && inner[k] == '"' && bs%2 == 1 && bs > urlOpenQuoteBS {
+						urlQueryPos = k + 1
+						continue
+					}
+					if k < len(inner) && (inner[k] == '"' || (bs%2 == 1 && (inner[k] == 'n' || inner[k] == 'r' || inner[k] == 't'))) {
 						resetURLQueryState()
 						urlQueryPos = k + 1
 						continue
@@ -30587,8 +30639,14 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 				for k < len(inner) && inner[k] == '\\' {
 					k++
 				}
-				if k < len(inner) && (inner[k] == '"' || ((k-urlQueryPos)%2 == 1 && (inner[k] == 'n' || inner[k] == 'r' || inner[k] == 't'))) {
+				bs := k - urlQueryPos
+				if k < len(inner) && (inner[k] == '"' || (bs%2 == 1 && (inner[k] == 'n' || inner[k] == 'r' || inner[k] == 't'))) {
+					prevQuoteBS := urlOpenQuoteBS
+					prevMode := paramMode
 					resetURLQueryState()
+					if inner[k] == '"' && bs%2 == 1 && prevMode == urlParamModeNone && prevQuoteBS == 0 {
+						urlOpenQuoteBS = bs
+					}
 					urlQueryPos = k + 1
 					continue
 				}
@@ -30845,7 +30903,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 			}
 		}
 		if afterQueryDelim && paramMode == urlParamModeJDBCMatrix {
-			vEnd := scanJSONMsgJDBCPropValEnd(inner, valStart, escapedJSON, inSingleQuotedURL, urlOpenParen, isDirectCredKey)
+			vEnd := scanJSONMsgJDBCPropValEnd(inner, valStart, escapedJSON, inSingleQuotedURL, urlOpenParen, urlOpenQuoteBS, isDirectCredKey)
 			if vEnd > valStart {
 				v := inner[valStart:vEnd]
 				if isInfluxUserOrPass && !isInfluxPass {
