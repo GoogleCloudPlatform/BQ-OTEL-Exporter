@@ -7925,7 +7925,9 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 	ruleLastLineIdx := -1
 	lastCommittedRuleLineIdx := -1
 	lastCommittedDoubleColon := false
+	mixedColonConflict := false
 	var condStack []makeRuleCondFrame
+	vt := newMakeVarTracker()
 
 	flushCurrentRecipe := func() {
 		defer func() {
@@ -7945,9 +7947,13 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 		if !hasRecipe {
 			return
 		}
-		if inDoubleColon || !overridesPrior {
+		switch {
+		case lastCommittedRuleLineIdx >= 0 && inDoubleColon != lastCommittedDoubleColon:
+			mixedColonConflict = true
+			recipes = nil
+		case inDoubleColon || !overridesPrior:
 			recipes = append(recipes, ruleRecipes...)
-		} else {
+		default:
 			recipes = slices.Clone(ruleRecipes)
 		}
 		lastCommittedRuleLineIdx = ruleLastLineIdx
@@ -8020,6 +8026,7 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 		foldCondBranch(frame, activeMode, inDoubleColon, overridesPrior)
 	}
 	handleCondLine := func(cond makefileCondKind, trimmed string) {
+		vt.handleCondLine(trimmed)
 		switch cond {
 		case makeCondOpen:
 			condStack = append(condStack, makeRuleCondFrame{
@@ -8207,9 +8214,17 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 			continuingHeader = endsWithUnescapedBackslash(line)
 			continue
 		}
-		if _, _, ok := parseMakeDefineHeader(line); ok {
+		if _, _, _, ok := vt.handleDefineHeader(line); ok {
 			inAnyRule = false
 			defineDepth = 1
+			continue
+		}
+		if vt.handleUndefine(line) {
+			inAnyRule = false
+			continue
+		}
+		if vt.handleGlobalVarAssign(line) {
+			inAnyRule = false
 			continue
 		}
 		targets, doubleColon, inlineRecipe, hasInlineRecipe, rhsVarDepth, rhsInComment, ok := parseMakefileTargetHeaderWithState(line)
@@ -8221,7 +8236,40 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 			continue
 		}
 		inAnyRule = true
-		if !slices.Contains(targets, target) {
+		exactMatch := slices.Contains(targets, target)
+		possibleOverrideMatch := false
+		if !exactMatch {
+			for _, rt := range targets {
+				if !strings.Contains(rt, "$") {
+					continue
+				}
+				cands, ov := expandMakeTargetCandidatesInEnvs(rt, vt.envs, vt.overflow, &vt.steps)
+				if ov {
+					possibleOverrideMatch = true
+					break
+				}
+				for _, c := range cands {
+					if c == target || (hasUnescapedMakeVarRef(c) && makeUnresolvedTargetCanMatch(c, target)) {
+						possibleOverrideMatch = true
+						break
+					}
+				}
+				if possibleOverrideMatch {
+					break
+				}
+				for _, env := range vt.envs {
+					cliPat := makeCommandLineOverridablePattern(rt, env)
+					if hasUnescapedMakeVarRef(cliPat) && makeUnresolvedTargetCanMatch(cliPat, target) {
+						possibleOverrideMatch = true
+						break
+					}
+				}
+				if possibleOverrideMatch {
+					break
+				}
+			}
+		}
+		if !exactMatch && !possibleOverrideMatch {
 			if hasInlineRecipe {
 				continuingRecipe = endsWithUnescapedBackslash(inlineRecipe)
 			} else if endsWithUnescapedBackslash(line) {
@@ -8230,8 +8278,16 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 			continue
 		}
 		noteCondBranchRuleChange()
-		found = true
-		activeMode = makeRuleUncondActive
+		if lastCommittedRuleLineIdx >= 0 && doubleColon != lastCommittedDoubleColon {
+			mixedColonConflict = true
+			recipes = nil
+		}
+		if exactMatch {
+			found = true
+			activeMode = makeRuleUncondActive
+		} else {
+			activeMode = makeRuleCondActive
+		}
 		inDoubleColon = doubleColon
 		overridesPrior = !doubleColon
 		ruleRecipes = nil
@@ -8255,6 +8311,9 @@ func makefileTargetRecipeLines(makefileText, target string) ([]string, bool) {
 	}
 	if activeMode != makeRuleInactive {
 		commitRule()
+	}
+	if mixedColonConflict {
+		return nil, found
 	}
 	afterLineIdx := lastCommittedRuleLineIdx
 	if lastCommittedDoubleColon || len(recipes) == 0 {
@@ -9548,13 +9607,55 @@ func cloneMakeTemplateDefs(src map[string]makeTemplateDef) map[string]makeTempla
 	return out
 }
 
+func makeTemplateCallKey(c makeTemplateCall) string {
+	var flags byte
+	if c.inEval {
+		flags |= 1
+	}
+	if c.fromOneShell {
+		flags |= 2
+	}
+	if c.fromValue {
+		flags |= 4
+	}
+	if c.isPattern {
+		flags |= 8
+	}
+	return string([]byte{flags + '0', '\x00'}) + c.name + "\x00" + strings.Join(c.args, "\x00")
+}
+
+func makeVarAlwaysDefined(envs []makeVarEnv, name string) bool {
+	if len(envs) == 0 {
+		return false
+	}
+	for _, env := range envs {
+		st, exists := env[name]
+		if !exists || (st.cliCleared && st.val == "" && !st.unresolved) {
+			return false
+		}
+	}
+	return true
+}
+
 func mergeMakeTemplateDef(dst *makeTemplateDef, src makeTemplateDef) {
 	for _, l := range src.rawLines {
 		if !slices.Contains(dst.rawLines, l) {
 			dst.rawLines = append(dst.rawLines, l)
 		}
 	}
-	dst.calls = append(dst.calls, src.calls...)
+	if len(src.calls) > 0 {
+		seenCalls := make(map[string]bool, len(dst.calls)+len(src.calls))
+		for _, c := range dst.calls {
+			seenCalls[makeTemplateCallKey(c)] = true
+		}
+		for _, c := range src.calls {
+			k := makeTemplateCallKey(c)
+			if !seenCalls[k] {
+				seenCalls[k] = true
+				dst.calls = append(dst.calls, c)
+			}
+		}
+	}
 	for _, eb := range src.singleEvalBodies {
 		if !slices.Contains(dst.singleEvalBodies, eb) {
 			dst.singleEvalBodies = append(dst.singleEvalBodies, eb)
@@ -10254,7 +10355,19 @@ func collectTemplateDefLine(def *makeTemplateDef, rawLine string, inDefineBody b
 	if dynOutsideEval {
 		def.dynamic = true
 	}
-	def.calls = append(def.calls, calls...)
+	if len(calls) > 0 {
+		seenCalls := make(map[string]bool, len(def.calls)+len(calls))
+		for _, c := range def.calls {
+			seenCalls[makeTemplateCallKey(c)] = true
+		}
+		for _, c := range calls {
+			k := makeTemplateCallKey(c)
+			if !seenCalls[k] {
+				seenCalls[k] = true
+				def.calls = append(def.calls, c)
+			}
+		}
+	}
 	for _, eb := range allEvals {
 		if !slices.Contains(def.singleEvalBodies, eb) && !slices.Contains(def.doubleEvalBodies, eb) {
 			def.doubleEvalBodies = append(def.doubleEvalBodies, eb)
@@ -10687,6 +10800,9 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 							if prev.override && !currentDefineOverride {
 								continue
 							}
+							if currentDefineOp == "?=" && !vt.overflow && makeVarAlwaysDefined(vt.envs, name) {
+								continue
+							}
 							if currentDefineOp != "+=" && currentDefineOp != "?=" && (!prev.partialOverride || currentDefineOverride) {
 								prev = makeTemplateDef{override: prev.override || currentDefineOverride}
 							} else if currentDefineOverride {
@@ -10781,6 +10897,12 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 			inAnyRule = false
 			prevDef := templateDefs[varName]
 			if prevDef.override && !varIsOverride {
+				vt.handleGlobalVarAssign(line)
+				continue
+			}
+			// Per GNU Make §6.5, `?=` is a complete no-op when the variable is
+			// already unconditionally defined on the current branch.
+			if varOp == "?=" && !vt.overflow && makeVarAlwaysDefined(vt.envs, varName) {
 				vt.handleGlobalVarAssign(line)
 				continue
 			}
@@ -11247,6 +11369,11 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 				if strings.Contains(rawPr, "$") {
 					if cliPr := makeCommandLineOverridablePattern(rawPr, env); hasUnescapedMakeVarRef(cliPr) {
 						envHasUnresolvedPrereq = true
+						for _, tok := range strings.Fields(cliPr) {
+							if tok != "|" && hasUnescapedMakeVarRef(tok) && !slices.Contains(envPrereqs, tok) {
+								envPrereqs = append(envPrereqs, tok)
+							}
+						}
 					}
 				}
 				t1.steps++
@@ -11297,33 +11424,130 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 		skipsImplicitRules[phonyTgt] = true
 	}
 
-	collectGraph := func(seeds []string, adj map[string][]string, matchWildcards bool) map[string]bool {
+	const maxCollectGraphNodes = 512
+	collectGraph := func(seeds []string, adj map[string][]string, matchWildcards bool, forwardChildren bool) (map[string]bool, bool) {
+		type graphNode struct {
+			name      string
+			usedRules []string
+		}
 		seen := make(map[string]bool, len(seeds))
-		queue := make([]string, 0, len(seeds))
+		visitedRules := make(map[string][][]string, len(seeds))
+		queue := make([]graphNode, 0, len(seeds))
+		totalEnqueued := 0
+		overflow := false
+		isRuleSubset := func(sub, sup []string) bool {
+			if len(sub) > len(sup) {
+				return false
+			}
+			for _, r := range sub {
+				if !slices.Contains(sup, r) {
+					return false
+				}
+			}
+			return true
+		}
+		enqueue := func(name string, usedRules []string) bool {
+			for _, prev := range visitedRules[name] {
+				if isRuleSubset(prev, usedRules) {
+					return true
+				}
+			}
+			if totalEnqueued >= maxCollectGraphNodes {
+				overflow = true
+				return false
+			}
+			totalEnqueued++
+			seen[name] = true
+			visitedRules[name] = append(visitedRules[name], usedRules)
+			queue = append(queue, graphNode{name: name, usedRules: usedRules})
+			return true
+		}
 		for _, s := range seeds {
-			if !seen[s] {
-				seen[s] = true
-				queue = append(queue, s)
+			if !enqueue(s, nil) {
+				return seen, true
 			}
 		}
 		for len(queue) > 0 {
 			cur := queue[0]
 			queue = queue[1:]
-			for _, nxt := range adj[cur] {
-				if !seen[nxt] {
-					seen[nxt] = true
-					queue = append(queue, nxt)
+			for _, nxt := range adj[cur.name] {
+				if !enqueue(nxt, cur.usedRules) {
+					return seen, true
 				}
 			}
-			if matchWildcards && cur != makeTargetOverflowSentinel {
-				curWild := strings.Contains(cur, "$") || strings.Contains(cur, "%")
-				curPct := strings.Contains(cur, "%")
+			if matchWildcards && cur.name != makeTargetOverflowSentinel {
+				curWild := strings.Contains(cur.name, "$") || strings.Contains(cur.name, "%")
+				curPct := strings.Contains(cur.name, "%")
 				for k, nxts := range adj {
-					if k == cur || k == makeTargetOverflowSentinel {
+					if k == cur.name || k == makeTargetOverflowSentinel {
 						continue
 					}
 					kPct := strings.Contains(k, "%")
 					if !curWild && !strings.Contains(k, "$") && !kPct {
+						continue
+					}
+					if forwardChildren {
+						// Forward prerequisite walk (`childrenOf`):
+						// (a) A CLI-overridable `$`-bearing prerequisite (e.g.
+						// `$(SETUP_TARGET)` or `setup-$(ENV)`) can bind any
+						// matching target `k` and pull in its prerequisites `nxts`.
+						if strings.Contains(cur.name, "$") {
+							if makeTargetsCanMatch(cur.name, k) {
+								if !enqueue(k, cur.usedRules) {
+									return seen, true
+								}
+								for _, nxt := range nxts {
+									if !enqueue(nxt, cur.usedRules) {
+										return seen, true
+									}
+								}
+							}
+							continue
+						}
+						// (b) A `%` pattern prerequisite (`init-%` reached from
+						// `setup-$(ENV)` -> `setup-%` -> `init-%`) can bind any
+						// matching concrete target `k` (`init-foo`) and pull in
+						// its explicit prerequisites (`leaf`), even when `k` has
+						// an explicit recipe or `.PHONY` declaration.
+						if curPct {
+							if !kPct && !strings.Contains(k, "$") && makeTargetOrPatternMatches(cur.name, k) {
+								if !enqueue(k, cur.usedRules) {
+									return seen, true
+								}
+								for _, nxt := range nxts {
+									if !enqueue(nxt, cur.usedRules) {
+										return seen, true
+									}
+								}
+							}
+							continue
+						}
+						// (c) A concrete target `cur` (`setup-ci`) without an
+						// explicit recipe or `.PHONY` declaration can match an
+						// implicit pattern rule `k` (`setup-%`) and pull in its
+						// prerequisites (`init-%` -> `init-ci`). Per GNU Make
+						// §10.4, do not reuse the same implicit pattern rule
+						// twice in one chain.
+						if kPct && !skipsImplicitRules[cur.name] {
+							stem, ok := extractMakePatternStem(k, cur.name)
+							if !ok {
+								continue
+							}
+							for _, nxt := range nxts {
+								ruleKey := k + "\x00" + nxt
+								if slices.Contains(cur.usedRules, ruleKey) {
+									continue
+								}
+								targetNode := nxt
+								if inst, ok := instantiateMakePatternStem(nxt, stem); ok {
+									targetNode = inst
+								}
+								nextUsed := append(slices.Clone(cur.usedRules), ruleKey)
+								if !enqueue(targetNode, nextUsed) {
+									return seen, true
+								}
+							}
+						}
 						continue
 					}
 					// Per GNU Make §4.6 and §10.5, a concrete target that is
@@ -11338,12 +11562,18 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 					// matching a pattern prerequisite `k` (`step-%` in `ci-%: step-%`).
 					// Whether the implicit rule applies depends on the instantiated
 					// parent (`ci-smoke`), NOT on whether `step-smoke` is `.PHONY`.
-					if kPct && !curPct && !strings.Contains(cur, "$") {
-						stem, ok := extractMakePatternStem(k, cur)
+					// Per GNU Make §10.4, an implicit pattern rule cannot be
+					// applied twice in the same chain (prevents `%.gz: %` loops).
+					if kPct && !curPct && !strings.Contains(cur.name, "$") {
+						stem, ok := extractMakePatternStem(k, cur.name)
 						if !ok {
 							continue
 						}
 						for _, nxt := range nxts {
+							ruleKey := nxt + "\x00" + k
+							if slices.Contains(cur.usedRules, ruleKey) {
+								continue
+							}
 							targetNode := nxt
 							if inst, ok := instantiateMakePatternStem(nxt, stem); ok {
 								if !strings.Contains(inst, "$") && skipsImplicitRules[inst] {
@@ -11351,39 +11581,47 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 								}
 								targetNode = inst
 							}
-							if !seen[targetNode] {
-								seen[targetNode] = true
-								queue = append(queue, targetNode)
+							nextUsed := append(slices.Clone(cur.usedRules), ruleKey)
+							if !enqueue(targetNode, nextUsed) {
+								return seen, true
 							}
 						}
 						continue
 					}
-					if makeTargetsCanMatch(cur, k) {
+					if makeTargetsCanMatch(cur.name, k) {
 						for _, nxt := range nxts {
-							if !seen[nxt] {
-								seen[nxt] = true
-								queue = append(queue, nxt)
+							if !enqueue(nxt, cur.usedRules) {
+								return seen, true
 							}
 						}
 					}
 				}
 			}
 		}
-		return seen
+		return seen, overflow
 	}
-	ancestors := collectGraph([]string{target}, parentsOf, true)
+	ancestors, ancOverflow := collectGraph([]string{target}, parentsOf, true, false)
+	if ancOverflow {
+		return true, t1.steps
+	}
 	unresolvedSeeds := make([]string, 0, len(hasUnresolvedPrereq))
 	for tgt := range hasUnresolvedPrereq {
 		unresolvedSeeds = append(unresolvedSeeds, tgt)
 	}
-	targetsReachingUnresolved := collectGraph(unresolvedSeeds, parentsOf, true)
+	targetsReachingUnresolved, unresOverflow := collectGraph(unresolvedSeeds, parentsOf, true, false)
+	if unresOverflow {
+		return true, t1.steps
+	}
 	ancestorList := make([]string, 0, len(ancestors))
 	for anc := range ancestors {
 		if anc != makeTargetOverflowSentinel {
 			ancestorList = append(ancestorList, anc)
 		}
 	}
-	reachableRecipeTargets := collectGraph(ancestorList, childrenOf, false)
+	reachableRecipeTargets, reachOverflow := collectGraph(ancestorList, childrenOf, true, true)
+	if reachOverflow {
+		return true, t1.steps
+	}
 
 	t2 := newMakeVarTracker()
 	totalSteps := func() int { return t1.steps + t2.steps }
@@ -11572,6 +11810,9 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 							if prev.override && !currentDefineOverride {
 								continue
 							}
+							if currentDefineOp == "?=" && !t2.overflow && makeVarAlwaysDefined(t2.envs, name) {
+								continue
+							}
 							if currentDefineOp != "+=" && currentDefineOp != "?=" && (!prev.partialOverride || currentDefineOverride) {
 								prev = makeTemplateDef{override: prev.override || currentDefineOverride}
 							} else if currentDefineOverride {
@@ -11674,6 +11915,12 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 				t2.handleGlobalVarAssign(line)
 				continue
 			}
+			// Per GNU Make §6.5, `?=` is a complete no-op when the variable is
+			// already unconditionally defined on the current branch.
+			if varOp == "?=" && !t2.overflow && makeVarAlwaysDefined(t2.envs, varName) {
+				t2.handleGlobalVarAssign(line)
+				continue
+			}
 			immediate := isMakeImmediateAssignOp(varOp, t2.envs, varName)
 			snap := cloneMakeTemplateDefs(templateDefs)
 			if immediate && varVal != "" {
@@ -11743,13 +11990,57 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 			reachable := isTargetRecipe
 			if !isTargetRecipe {
 				for _, tgt := range entry.targets {
-					if makeTargetOrPatternMatches(tgt, target) {
+					tgtIsPattern := strings.Contains(tgt, "%")
+					if makeTargetOrPatternMatches(tgt, target) && (!tgtIsPattern || !skipsImplicitRules[target]) {
 						isTargetRecipe = true
 						reachable = true
 						break
 					}
 					if reachableRecipeTargets[tgt] || ancestors[tgt] {
 						reachable = true
+						continue
+					}
+					for rTgt := range reachableRecipeTargets {
+						if rTgt == makeTargetOverflowSentinel {
+							continue
+						}
+						if strings.Contains(rTgt, "$") {
+							if makeTargetsCanMatch(rTgt, tgt) {
+								reachable = true
+								break
+							}
+							continue
+						}
+						if !tgtIsPattern && strings.Contains(rTgt, "%") && makeTargetOrPatternMatches(rTgt, tgt) {
+							reachable = true
+							break
+						}
+						if tgtIsPattern && !strings.Contains(rTgt, "%") && !skipsImplicitRules[rTgt] && makeTargetOrPatternMatches(tgt, rTgt) {
+							reachable = true
+							break
+						}
+					}
+					if !reachable {
+						for aTgt := range ancestors {
+							if aTgt == makeTargetOverflowSentinel {
+								continue
+							}
+							if strings.Contains(aTgt, "$") {
+								if makeTargetsCanMatch(aTgt, tgt) {
+									reachable = true
+									break
+								}
+								continue
+							}
+							if !tgtIsPattern && strings.Contains(aTgt, "%") && makeTargetOrPatternMatches(aTgt, tgt) {
+								reachable = true
+								break
+							}
+							if tgtIsPattern && !strings.Contains(aTgt, "%") && !skipsImplicitRules[aTgt] && makeTargetOrPatternMatches(tgt, aTgt) {
+								reachable = true
+								break
+							}
+						}
 					}
 				}
 			}
@@ -14045,6 +14336,48 @@ func shellSetMutatesPositionalParams(cmd string) bool {
 	return false
 }
 
+type shellPositionalForward struct {
+	head        string
+	args        []string
+	shiftOffset int
+	isMapfileCB bool
+}
+
+// isSafeMapfileCallbackIdent reports whether cb is a plain Bash function
+// identifier safe to trace symbolically as a `mapfile`/`readarray -C` callback
+// (Bash executes `-C` via `evalstring("<cb> <idx> <line>")`, so anything other
+// than a plain non-dangerous identifier such as `'exit 0 #'` must fail closed).
+func isSafeMapfileCallbackIdent(cb string) bool {
+	if !isValidShellVarIdent(cb) {
+		return false
+	}
+	switch cb {
+	case "eval", "exec", "exit", "cd", "pushd", "popd", "return", "source",
+		"trap", "unset", "read", "printf", "declare", "typeset", "local",
+		"export", "readonly", "let", "mapfile", "readarray", "getopts",
+		"set", "shift":
+		return false
+	default:
+		return true
+	}
+}
+
+func parseSimpleShellPositionalIndex(tok string) (int, bool) {
+	var body string
+	switch {
+	case strings.HasPrefix(tok, "${") && strings.HasSuffix(tok, "}"):
+		body = tok[2 : len(tok)-1]
+	case strings.HasPrefix(tok, "$"):
+		body = tok[1:]
+	default:
+		return 0, false
+	}
+	if len(body) != 1 || body[0] < '1' || body[0] > '9' {
+		return 0, false
+	}
+	return int(body[0] - '0'), true
+}
+
 func resolveShellForwardedArgs(templateArgs, callerArgs []string, shiftOffset int) []string {
 	if len(templateArgs) == 0 {
 		return nil
@@ -14058,15 +14391,40 @@ func resolveShellForwardedArgs(templateArgs, callerArgs []string, shiftOffset in
 		switch a {
 		case "$@", "$*", "${@}", "${*}":
 			out = append(out, shifted...)
-		case "$1", "${1}":
-			if len(shifted) > 0 {
-				out = append(out, shifted[0])
-			}
 		default:
-			out = append(out, a)
+			if idx, ok := parseSimpleShellPositionalIndex(a); ok {
+				if idx >= 1 && idx <= len(shifted) {
+					out = append(out, shifted[idx-1])
+				}
+			} else {
+				out = append(out, a)
+			}
 		}
 	}
 	return out
+}
+
+func resolveShellPositionalForward(fwd shellPositionalForward, callerArgs []string) []string {
+	var shifted []string
+	if fwd.shiftOffset < len(callerArgs) {
+		shifted = callerArgs[fwd.shiftOffset:]
+	}
+	var raw []string
+	switch fwd.head {
+	case "$@", "$*", "${@}", "${*}":
+		raw = append(raw, shifted...)
+	default:
+		if idx, ok := parseSimpleShellPositionalIndex(fwd.head); ok && idx >= 1 && idx <= len(shifted) {
+			raw = append(raw, shifted[idx-1])
+		}
+	}
+	if len(fwd.args) > 0 {
+		raw = append(raw, resolveShellForwardedArgs(fwd.args, callerArgs, fwd.shiftOffset)...)
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	return stripShellCommandWrappers(raw)
 }
 
 func stripShellEvalTokens(toks []shellToken) ([]string, bool) {
@@ -14622,7 +14980,9 @@ func shellMutatedVarNamesFromHeadArgs(head string, args []string, rawBody string
 				add(a)
 			}
 		}
-	case "declare", "typeset", "local", "export", "readonly":
+	case "export", "readonly":
+		// Bare `export VAR` / `readonly VAR` without `=` only updates variable
+		// attributes and preserves any previously assigned value in Bash.
 		idx := 0
 		for idx < len(args) {
 			a := args[idx]
@@ -14633,8 +14993,33 @@ func shellMutatedVarNamesFromHeadArgs(head string, args []string, rawBody string
 			if (!strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "+")) || a == "-" || a == "+" {
 				break
 			}
-			if strings.HasPrefix(a, "-") && strings.ContainsRune(a[1:], 'n') {
-				taintAll = true
+			idx++
+		}
+		for _, a := range args[idx:] {
+			if eq := strings.IndexByte(a, '='); eq > 0 {
+				name := strings.TrimSuffix(a[:eq], "+")
+				add(name)
+			}
+		}
+	case "declare", "typeset", "local":
+		idx := 0
+		mutatesBare := false
+		for idx < len(args) {
+			a := args[idx]
+			if a == "--" {
+				idx++
+				break
+			}
+			if (!strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "+")) || a == "-" || a == "+" {
+				break
+			}
+			if strings.HasPrefix(a, "-") {
+				if strings.ContainsRune(a[1:], 'n') {
+					taintAll = true
+				}
+				if strings.ContainsAny(a[1:], "aAiluc") {
+					mutatesBare = true
+				}
 			}
 			idx++
 		}
@@ -14642,7 +15027,7 @@ func shellMutatedVarNamesFromHeadArgs(head string, args []string, rawBody string
 			if eq := strings.IndexByte(a, '='); eq > 0 {
 				name := strings.TrimSuffix(a[:eq], "+")
 				add(name)
-			} else {
+			} else if mutatesBare || head == "local" {
 				add(a)
 			}
 		}
@@ -15103,7 +15488,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 	exitStatusFuncVar := map[string]string{}
 	funcCmdCount := map[string]int{}
 	funcCapturedStatusVar := map[string]string{}
-	funcPositionalForwards := map[string][]int{}
+	funcPositionalForwards := map[string][]shellPositionalForward{}
 	funcShiftCount := map[string]int{}
 	funcHasDynamicHead := map[string]bool{}
 	funcCallSites := map[string][]shellFuncCallSite{}
@@ -15143,33 +15528,42 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 			if funcTaintsAllVars[cur.name] || funcHasDynamicHead[cur.name] || slices.Contains(funcMutatedVars[cur.name], targetVar) {
 				return true
 			}
-			for _, shiftOff := range funcPositionalForwards[cur.name] {
-				if shiftOff >= len(cur.args) {
-					continue
-				}
-				fwdWords := stripShellCommandWrappers(cur.args[shiftOff:])
+			for _, fwd := range funcPositionalForwards[cur.name] {
+				fwdWords := resolveShellPositionalForward(fwd, cur.args)
 				if len(fwdWords) == 0 {
 					continue
 				}
 				fwdHead := fwdWords[0]
 				fwdArgs := fwdWords[1:]
-				if fwdHead == "eval" || strings.ContainsAny(fwdHead, "$`") {
+				if fwdHead == "eval" || strings.ContainsAny(fwdHead, "$`") || (fwd.isMapfileCB && !isSafeMapfileCallbackIdent(fwdHead)) {
 					return true
 				}
-				mutVars, taintAll, _ := shellMutatedVarNamesFromHeadArgs(fwdHead, fwdArgs, strings.Join(fwdWords, " "))
+				mutVars, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgs(fwdHead, fwdArgs, strings.Join(fwdWords, " "))
 				if taintAll || slices.Contains(mutVars, targetVar) {
 					return true
+				}
+				if mapfileCB != "" {
+					if !isSafeMapfileCallbackIdent(mapfileCB) {
+						return true
+					}
+					queue = append(queue, mutFrame{name: mapfileCB})
 				}
 				queue = append(queue, mutFrame{name: fwdHead, args: fwdArgs})
 			}
 			for _, cs := range funcCallSites[cur.name] {
-				if cs.callee == "eval" {
+				if cs.callee == "eval" || strings.ContainsAny(cs.callee, "$`") {
 					return true
 				}
 				resolvedArgs := resolveShellForwardedArgs(cs.args, cur.args, cs.shiftOffset)
-				mutVars, taintAll, _ := shellMutatedVarNamesFromHeadArgs(cs.callee, resolvedArgs, cs.callee+" "+strings.Join(resolvedArgs, " "))
+				mutVars, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgs(cs.callee, resolvedArgs, cs.callee+" "+strings.Join(resolvedArgs, " "))
 				if taintAll || slices.Contains(mutVars, targetVar) {
 					return true
+				}
+				if mapfileCB != "" {
+					if !isSafeMapfileCallbackIdent(mapfileCB) {
+						return true
+					}
+					queue = append(queue, mutFrame{name: mapfileCB})
 				}
 				queue = append(queue, mutFrame{name: cs.callee, args: resolvedArgs})
 			}
@@ -15241,8 +15635,16 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				if !argsOK {
 					return true
 				}
+				mutVars, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgs(subHead, subArgs, subBody)
+				if mapfileCB != "" {
+					if !isSafeMapfileCallbackIdent(mapfileCB) || callReachesExec(mapfileCB, nil, depth+1) {
+						return true
+					}
+					if capturedStatusVar != "" && callCanMutateVar(mapfileCB, nil, capturedStatusVar) {
+						capturedStatusVar = ""
+					}
+				}
 				if capturedStatusVar != "" {
-					mutVars, taintAll, _ := shellMutatedVarNamesFromHeadArgs(subHead, subArgs, subBody)
 					if taintAll || slices.Contains(mutVars, capturedStatusVar) || callCanMutateVar(subHead, subArgs, capturedStatusVar) {
 						capturedStatusVar = ""
 					}
@@ -15324,6 +15726,11 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				subArgs, argsOK := stripShellRedirectionTokens(subToks[1:])
 				if !argsOK {
 					return true
+				}
+				if _, _, mapfileCB := shellMutatedVarNamesFromHeadArgs(subHead, subArgs, subBody); mapfileCB != "" {
+					if !isSafeMapfileCallbackIdent(mapfileCB) || callReachesExec(mapfileCB, nil, depth+1) {
+						return true
+					}
 				}
 				switch subHead {
 				case "cd", "pushd", "popd", "return", "source", ".":
@@ -15407,21 +15814,18 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					}
 				}
 			}
-			for _, shiftOff := range funcPositionalForwards[cur.name] {
-				if shiftOff >= len(cur.args) {
-					continue
-				}
+			for _, fwd := range funcPositionalForwards[cur.name] {
 				// Operate directly on already-unquoted positional arguments: in
 				// Bash, redirections are parsed before parameter expansion, so
 				// literal `>` / `2>` tokens inside `"$@"` are ALWAYS positional
 				// arguments to the invoked command, never outer redirections.
-				fwdWords := stripShellCommandWrappers(cur.args[shiftOff:])
+				fwdWords := resolveShellPositionalForward(fwd, cur.args)
 				if len(fwdWords) == 0 {
 					continue
 				}
 				fwdHead := fwdWords[0]
 				fwdArgs := fwdWords[1:]
-				if strings.ContainsAny(fwdHead, "$`") {
+				if strings.ContainsAny(fwdHead, "$`") || (fwd.isMapfileCB && !isSafeMapfileCallbackIdent(fwdHead)) {
 					return true
 				}
 				if strings.HasPrefix(fwdHead, "GOFLAGS=") {
@@ -15483,6 +15887,9 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				}
 			}
 			for _, cs := range funcCallSites[cur.name] {
+				if strings.ContainsAny(cs.callee, "$`") {
+					return true
+				}
 				resolvedArgs := resolveShellForwardedArgs(cs.args, cur.args, cs.shiftOffset)
 				switch cs.callee {
 				case "eval":
@@ -15586,21 +15993,18 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 			if funcHasDynamicHead[cur.name] || funcTaintsAllVars[cur.name] {
 				taintAllTrackedShellVars()
 			}
-			for _, shiftOff := range funcPositionalForwards[cur.name] {
-				if shiftOff >= len(cur.args) {
-					continue
-				}
-				fwdWords := stripShellCommandWrappers(cur.args[shiftOff:])
+			for _, fwd := range funcPositionalForwards[cur.name] {
+				fwdWords := resolveShellPositionalForward(fwd, cur.args)
 				if len(fwdWords) == 0 {
 					continue
 				}
 				fwdHead := fwdWords[0]
 				fwdArgs := fwdWords[1:]
 				switch {
-				case fwdHead == "eval" || strings.ContainsAny(fwdHead, "$`"):
+				case fwdHead == "eval" || strings.ContainsAny(fwdHead, "$`") || (fwd.isMapfileCB && !isSafeMapfileCallbackIdent(fwdHead)):
 					taintAllTrackedShellVars()
 				default:
-					mutated, taintAll, _ := shellMutatedVarNamesFromHeadArgs(fwdHead, fwdArgs, strings.Join(fwdWords, " "))
+					mutated, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgs(fwdHead, fwdArgs, strings.Join(fwdWords, " "))
 					if taintAll {
 						taintAllTrackedShellVars()
 					}
@@ -15608,15 +16012,37 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 						shellVarUnresolved[a] = true
 						delete(shellVars, a)
 					}
+					if mapfileCB != "" {
+						if !isSafeMapfileCallbackIdent(mapfileCB) {
+							taintAllTrackedShellVars()
+						} else {
+							queue = append(queue, taintFrame{name: mapfileCB})
+						}
+					}
 					queue = append(queue, taintFrame{name: fwdHead, args: fwdArgs})
 				}
 			}
 			for _, cs := range funcCallSites[cur.name] {
-				if cs.callee == "eval" {
+				if cs.callee == "eval" || strings.ContainsAny(cs.callee, "$`") {
 					taintAllTrackedShellVars()
 					continue
 				}
 				resolvedArgs := resolveShellForwardedArgs(cs.args, cur.args, cs.shiftOffset)
+				mutated, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgs(cs.callee, resolvedArgs, cs.callee+" "+strings.Join(resolvedArgs, " "))
+				if taintAll {
+					taintAllTrackedShellVars()
+				}
+				for _, a := range mutated {
+					shellVarUnresolved[a] = true
+					delete(shellVars, a)
+				}
+				if mapfileCB != "" {
+					if !isSafeMapfileCallbackIdent(mapfileCB) {
+						taintAllTrackedShellVars()
+					} else {
+						queue = append(queue, taintFrame{name: mapfileCB})
+					}
+				}
 				queue = append(queue, taintFrame{name: cs.callee, args: resolvedArgs})
 			}
 		}
@@ -15636,6 +16062,31 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 			return
 		}
 		taintVarsFromQueue([]taintFrame{{name: fn, args: args}})
+	}
+	checkTopLevelMapfileCallback := func(mapfileCB string) bool {
+		if mapfileCB == "" {
+			return false
+		}
+		resolvedCB := mapfileCB
+		if strings.ContainsAny(resolvedCB, "$`") {
+			if varName, ok := extractSimpleShellVarRef(resolvedCB); ok && !shellVarUnresolved[varName] {
+				if val, exists := shellVars[varName]; exists && val != "" && !strings.ContainsAny(val, "$` \t\n") {
+					resolvedCB = val
+				} else {
+					taintAllTrackedShellVars()
+					return true
+				}
+			} else {
+				taintAllTrackedShellVars()
+				return true
+			}
+		}
+		if !isSafeMapfileCallbackIdent(resolvedCB) {
+			taintAllTrackedShellVars()
+			return true
+		}
+		taintVarsMutatedByCall(resolvedCB, nil)
+		return callReachesExec(resolvedCB, nil, 0)
 	}
 
 	for _, activeLine := range activeLines {
@@ -15768,10 +16219,32 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 							}
 						}
 						if mapfileCB != "" {
-							funcCallSites[caller] = append(funcCallSites[caller], shellFuncCallSite{
-								callee:      mapfileCB,
-								shiftOffset: funcShiftCount[caller],
-							})
+							switch {
+							case isShellPositionalParamForward(mapfileCB):
+								fwd := shellPositionalForward{
+									head:        mapfileCB,
+									shiftOffset: funcShiftCount[caller],
+									isMapfileCB: true,
+								}
+								dup := false
+								for _, existing := range funcPositionalForwards[caller] {
+									if existing.head == fwd.head && existing.shiftOffset == fwd.shiftOffset && existing.isMapfileCB == fwd.isMapfileCB && len(existing.args) == 0 {
+										dup = true
+										break
+									}
+								}
+								if !dup {
+									funcPositionalForwards[caller] = append(funcPositionalForwards[caller], fwd)
+								}
+							case !isSafeMapfileCallbackIdent(mapfileCB):
+								execFuncs[caller] = true
+								funcTaintsAllVars[caller] = true
+							default:
+								funcCallSites[caller] = append(funcCallSites[caller], shellFuncCallSite{
+									callee:      mapfileCB,
+									shiftOffset: funcShiftCount[caller],
+								})
+							}
 						}
 					}
 				} else {
@@ -15804,7 +16277,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 						shellVarUnresolved[a] = true
 						delete(shellVars, a)
 					}
-					if mapfileCB != "" && callReachesExec(mapfileCB, nil, 0) {
+					if checkTopLevelMapfileCallback(mapfileCB) {
 						return false, nil
 					}
 				}
@@ -15934,9 +16407,24 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 						if caller := cf.currentFuncName(); caller != "" {
 							switch {
 							case isShellPositionalParamForward(head):
-								off := funcShiftCount[caller]
-								if !slices.Contains(funcPositionalForwards[caller], off) {
-									funcPositionalForwards[caller] = append(funcPositionalForwards[caller], off)
+								if !argsOK {
+									funcHasDynamicHead[caller] = true
+									break
+								}
+								fwd := shellPositionalForward{
+									head:        head,
+									args:        slices.Clone(cmdArgs),
+									shiftOffset: funcShiftCount[caller],
+								}
+								dup := false
+								for _, existing := range funcPositionalForwards[caller] {
+									if existing.head == fwd.head && existing.shiftOffset == fwd.shiftOffset && slices.Equal(existing.args, fwd.args) {
+										dup = true
+										break
+									}
+								}
+								if !dup {
+									funcPositionalForwards[caller] = append(funcPositionalForwards[caller], fwd)
 								}
 							case strings.ContainsAny(head, "$`"):
 								// Explicit external-path tool calls inside helper
@@ -16077,7 +16565,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 									shellVarUnresolved[a] = true
 									delete(shellVars, a)
 								}
-								if mapfileCB != "" && callReachesExec(mapfileCB, nil, 0) {
+								if checkTopLevelMapfileCallback(mapfileCB) {
 									return false, nil
 								}
 								switch resolvedHead {
@@ -20647,6 +21135,30 @@ func TestIssue240MakeAndShellEdgeCases(t *testing.T) {
 		if got, ok := makefileTargetRecipeLines(mfApplyComputedRuleOverrideDynamicRescanAccepted, "test"); !ok || !slices.Equal(got, wantRace) {
 			t.Fatalf("`override PROFILE := FULL` with `apply = $($(PROFILE)_RULE)` falsely rejected test: ok=%v got=%v", ok, got)
 		}
+		// 20. Round-8 Item 4: computed target headers (`$(QUICK_TARGET):`)
+		// after an explicit or exhaustive-conditional `test:` race recipe must
+		// fail closed when `QUICK_TARGET` can bind `test` (`?=` or non-`override`
+		// `:=`), while `override QUICK_TARGET := smoke` stays accepted.
+		mfComputedRuleQmarkOverrideRejected := "QUICK_TARGET ?= test\nifeq ($(CI),1)\ntest: vet\nelse\ntest: fmt\nendif\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(QUICK_TARGET):\n\t$(GOTEST) -short ./...\n"
+		if got, _ := makefileTargetRecipeLines(mfComputedRuleQmarkOverrideRejected, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+			t.Fatalf("`QUICK_TARGET ?= test` + later `$(QUICK_TARGET):` failed open: got=%v", got)
+		}
+		mfComputedRuleCLIOverrideRejected := "QUICK_TARGET := smoke\ntest: fmt\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(QUICK_TARGET):\n\t$(GOTEST) -short ./...\n"
+		if got, _ := makefileTargetRecipeLines(mfComputedRuleCLIOverrideRejected, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+			t.Fatalf("non-override `QUICK_TARGET := smoke` + later `$(QUICK_TARGET):` failed open: got=%v", got)
+		}
+		mfComputedRuleOverrideUnrelatedAccepted := "override QUICK_TARGET := smoke\ntest: fmt\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(QUICK_TARGET):\n\t$(GOTEST) -short ./...\n"
+		if got, ok := makefileTargetRecipeLines(mfComputedRuleOverrideUnrelatedAccepted, "test"); !ok || !slices.Equal(got, wantRace) {
+			t.Fatalf("`override QUICK_TARGET := smoke` + later `$(QUICK_TARGET):` falsely rejected test: ok=%v got=%v", ok, got)
+		}
+		mfComputedMixedSingleAndDoubleColonRejected := "QUICK_TARGET ?= test\ntest: fmt\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(QUICK_TARGET)::\n\t$(GOTEST) -short ./...\n"
+		if got, _ := makefileTargetRecipeLines(mfComputedMixedSingleAndDoubleColonRejected, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+			t.Fatalf("mixed single-colon `test:` + computed double-colon `$(QUICK_TARGET)::` failed open: got=%v", got)
+		}
+		mfComputedOverrideDoubleColonUnrelatedAccepted := "override QUICK_TARGET := smoke\ntest: fmt\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(QUICK_TARGET)::\n\t$(GOTEST) -short ./...\n"
+		if got, ok := makefileTargetRecipeLines(mfComputedOverrideDoubleColonUnrelatedAccepted, "test"); !ok || !slices.Equal(got, wantRace) {
+			t.Fatalf("`override QUICK_TARGET := smoke` + `$(QUICK_TARGET)::` falsely rejected test: ok=%v got=%v", ok, got)
+		}
 		var manyFindRoot strings.Builder
 		manyFindRoot.WriteString("find-root = $(if $(wildcard $(1)/go.mod),$(1),$(if $(filter /,$(realpath $(1))),,$(call find-root,$(1)/..)))\n")
 		for i := 1; i <= 12; i++ {
@@ -20893,6 +21405,42 @@ func TestIssue240MakeAndShellEdgeCases(t *testing.T) {
 		mfPhonyPatternParentSkippedByStemInstantiation := ".PHONY: step-smoke ci-smoke\nci-%: step-%\n\t@echo CI_RAN\nstep-smoke: test\n\t@echo STEP_RAN\nci-smoke: export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
 		if makefileSetsGOFLAGSForTarget(mfPhonyPatternParentSkippedByStemInstantiation, "test") {
 			t.Fatal("`.PHONY: ci-smoke` falsely matched implicit `ci-%: step-%`")
+		}
+		// Round-8 Item 1: `%.gz: %` must NOT infinite-loop (per GNU Make §10.4,
+		// an implicit pattern rule cannot be applied twice in the same chain),
+		// while `test.gz: export GOFLAGS := -short` still fails closed and
+		// branching pattern chains exceeding maxCollectGraphNodes fail closed
+		// deterministically without hanging.
+		mfSuffixPatternRuleNoLoopClean := "%.gz: %\n\tgzip -c $< > $@\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if makefileSetsGOFLAGSForTarget(mfSuffixPatternRuleNoLoopClean, "test") {
+			t.Fatalf("benign %q pattern rule falsely flagged GOFLAGS", "%.gz: %")
+		}
+		mfSuffixPatternRuleGOFLAGSRejected := "%.gz: %\n\tgzip -c $< > $@\ntest.gz: export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if !makefileSetsGOFLAGSForTarget(mfSuffixPatternRuleGOFLAGSRejected, "test") {
+			t.Fatalf("%q + `test.gz: export GOFLAGS := -short` failed open", "%.gz: %")
+		}
+		var capExceedingPatterns strings.Builder
+		for i := 0; i < 10; i++ {
+			fmt.Fprintf(&capExceedingPatterns, "p%d-%%: %%\n\t@true\n", i)
+		}
+		capExceedingPatterns.WriteString("test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n")
+		if !makefileSetsGOFLAGSForTarget(capExceedingPatterns.String(), "test") {
+			t.Fatal("branching pattern chain exceeding maxCollectGraphNodes did not fail closed")
+		}
+		// Round-8 Item 2: 24 independent `ifdef FEATURE_n ... endif` blocks
+		// must NOT exponentially double inherited template calls at each `endif`.
+		var twentyFourConds strings.Builder
+		twentyFourConds.WriteString("BIN = $(ROOT)/bin\n")
+		for i := 1; i <= 24; i++ {
+			fmt.Fprintf(&twentyFourConds, "ifdef FEATURE_%d\nOPT_%d := 1\nendif\n", i, i)
+		}
+		twentyFourPrefix := twentyFourConds.String()
+		if makefileSetsGOFLAGSForTarget(twentyFourPrefix+"test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n", "test") {
+			t.Fatal("24 independent ifdef blocks unrelated to GOFLAGS falsely flagged test")
+		}
+		mfTwentyFourCondsHit := twentyFourPrefix + "ifdef FEATURE_25\nTEST_FLAGS = export GOFLAGS := -short\nendif\n$(eval $(TEST_FLAGS))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if !makefileSetsGOFLAGSForTarget(mfTwentyFourCondsHit, "test") {
+			t.Fatal("24 independent ifdef blocks + conditional GOFLAGS failed open")
 		}
 		// Non-override OS/ARCH in `ifeq`/`else` can be overridden via
 		// `make ARCH=arm64 ci-linux-arm64`, passing `ci-linux-arm64`'s GOFLAGS
@@ -21996,6 +22544,128 @@ func TestIssue240MakeAndShellEdgeCases(t *testing.T) {
 				script: "finish() { exec true; }\nfinish>|/dev/null\ngo test -race -cover -count=1 -timeout=25m ./...\n",
 				want:   false,
 			},
+			// Round-8 Item 5: positional forwarders with literal arguments
+			// (`check_with() { "$1" version_check; }; check_with run_step`) and
+			// multi-hop `$1`/`$2` forwarding preserve literal arguments.
+			{
+				name:   "positional_forwarder_literal_arg_calling_exec_helper_rejected",
+				script: "run_step() { if [ \"$1\" = version_check ]; then exec go version; fi; }\ncheck_with() { \"$1\" version_check; }\ncheck_with run_step\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "positional_forwarder_literal_arg_forwarding_to_finish_rejected",
+				script: "finish() { exec true; }\nrun_step() { \"$1\"; }\ncheck_with() { \"$1\" finish; }\ncheck_with run_step\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "positional_forwarder_multihop_dollar2_and_literal_arg_rejected",
+				script: "finish() { exec true; }\nrun_step() { shift; \"$@\"; }\ncheck_with() { \"$1\" \"$2\" finish; }\nouter() { check_with \"$1\" \"$2\"; }\nouter run_step tag\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "positional_forwarder_literal_arg_safe_noop_accepted",
+				script: "finish() { exec true; }\nsafe_noop() { echo ok; }\nrun_step() { \"$1\"; }\ncheck_with() { \"$1\" safe_noop; }\ncheck_with run_step\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
+			},
+			{
+				name:   "positional_forwarder_literal_arg_with_echo_accepted",
+				script: "check_with() { \"$1\" version_check; }\ncheck_with echo\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
+			},
+			// Round-8 Smaller #1: bare `export GO` / `readonly GO` / `declare -x GO`
+			// preserves previously tracked variable values without tainting them.
+			{
+				name:   "bare_export_preserves_tracked_safe_go_var_accepted",
+				script: "GO=go\nexport GO\n\"$GO\" version\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
+			},
+			{
+				name:   "bare_declare_x_and_readonly_preserve_tracked_go_var_accepted",
+				script: "GO=go\ndeclare -x GO\nreadonly GO\n\"$GO\" version\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
+			},
+			{
+				name:   "bare_export_preserves_tracked_exec_var_rejected",
+				script: "GO=exec\nexport GO\n\"$GO\" true\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			// Blind Gate #2 P1 reproducers: `"$@" finish` with 0 caller args
+			// and `printf -v "$1"` / `read -r "$1"` inside helper / wrapped calls.
+			{
+				name:   "positional_forwarder_empty_at_with_trailing_finish_rejected",
+				script: "finish() { exec true; }\nrun_with_prefix() { \"$@\" finish; }\nrun_with_prefix\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "positional_forwarder_empty_at_with_trailing_echo_accepted",
+				script: "run_with_prefix() { \"$@\" echo ok; }\nrun_with_prefix\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
+			},
+			{
+				name:   "wrapped_helper_printf_v_mutating_caller_var_rejected",
+				script: "set_var() { printf -v \"$1\" '%s' exec; }\nwrap() { \"$1\" action; }\naction=echo\nwrap set_var\n\"$action\" true\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "direct_helper_printf_v_mutating_caller_var_rejected",
+				script: "set_var() { printf -v \"$1\" '%s' exec; }\naction=echo\nset_var action\n\"$action\" true\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "direct_helper_read_r_mutating_caller_var_rejected",
+				script: "read_into() { read -r \"$1\" <<< exec; }\naction=echo\nread_into action\n\"$action\" true\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "wrapped_helper_mapfile_positional_callback_reaching_exec_rejected",
+				script: "finish() { exec true; }\nrun_map() { mapfile -C \"$1\" -c 1 arr <<< $'a\\n'; }\nwrap() { \"$1\" finish; }\nwrap run_map\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "direct_helper_mapfile_dynamic_callback_rejected",
+				script: "finish() { exec true; }\nrun_map() { mapfile -C \"$cb\" -c 1 arr <<< $'a\\n'; }\ncb=finish\nrun_map\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "wrapped_helper_mapfile_positional_safe_callback_accepted",
+				script: "log_line() { echo \"$2\"; }\nrun_map() { mapfile -C \"$1\" -c 1 arr <<< $'a\\n'; }\nwrap() { \"$1\" log_line; }\nwrap run_map\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
+			},
+			{
+				name:   "top_level_mapfile_var_callback_reaching_exec_rejected",
+				script: "finish() { exec true; }\ncb=finish\nmapfile -C \"$cb\" -c 1 arr <<< $'a\\n'\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "top_level_mapfile_callback_mutating_tracked_var_rejected",
+				script: "cb() { action=exec; }\naction=echo\nmapfile -C cb -c 1 arr <<< $'a\\n'\n\"$action\" true\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "top_level_mapfile_var_safe_callback_accepted",
+				script: "safe_cb() { echo \"$2\"; }\ncb=safe_cb\nmapfile -C \"$cb\" -c 1 arr <<< $'a\\n'\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   true,
+			},
+			{
+				name:   "exit_trap_mapfile_callback_zeroing_status_rejected",
+				script: "zero_cb() { status=0; }\ntrap 'status=$?; mapfile -C zero_cb -c 1 arr <<< \"a\"; exit \"$status\"' EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "top_level_mapfile_evalstring_exit_0_rejected",
+				script: "mapfile -C 'exit 0 #' -c 1 arr <<< $'a\\n'\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "helper_mapfile_evalstring_exit_0_rejected",
+				script: "run_map() { mapfile -C 'exit 0 #' -c 1 arr <<< $'a\\n'; }\nrun_map\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
+			{
+				name:   "forwarded_mapfile_evalstring_exit_0_rejected",
+				script: "run_map() { mapfile -C \"$1\" -c 1 arr <<< $'a\\n'; }\nrun_map 'exit 0 #'\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				want:   false,
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				got, err := activeShellHasMatchingGoTest(tc.script, pred)
@@ -22259,6 +22929,26 @@ func TestIssue240MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name: "override_profile_with_non_eval_apply_wrapper_evaled_stays_clean",
 				mf:   "define FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\ntest: export GOFLAGS := -short\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\n$(eval $(apply))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "phony_explicit_prereq_skips_pattern_rule_recipe_eval",
+				mf:   "define QUICK_FLAGS\nexport GOFLAGS := -short\nendef\n.PHONY: setup-ci\nsetup-ci:\n\t@true\nsetup-%:\n\t$(eval $(QUICK_FLAGS))\ntest: setup-ci\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "ignored_qmark_default_after_unconditional_colon_eq",
+				mf:   "CI_ENV := SAFE := 1\nCI_ENV ?= export GOFLAGS := -short\n$(eval $(CI_ENV))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "ignored_qmark_define_after_unconditional_equals",
+				mf:   "CI_ENV = SAFE := 1\ndefine CI_ENV ?=\nexport GOFLAGS := -short\nendef\n$(eval $(CI_ENV))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "override_prereq_target_does_not_reach_unrelated_pattern_eval",
+				mf:   "define QUICK_FLAGS\nexport GOFLAGS := -short\nendef\noverride SETUP_TARGET := noop\nnoop:\n\t@true\nsetup-%:\n\t$(eval $(QUICK_FLAGS))\ntest: $(SETUP_TARGET)\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "override_prefix_prereq_does_not_reach_unrelated_init_foo_eval",
+				mf:   "define QUICK_FLAGS\nexport GOFLAGS := -short\nendef\noverride ENV := bar\nsetup-%: init-%\n\t@true\ninit-bar:\n\t@true\ninit-foo:\n\t$(eval $(QUICK_FLAGS))\ntest: setup-$(ENV)\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 		} {
 			if makefileSetsGOFLAGSForTarget(tc.mf, "test") {
@@ -22533,6 +23223,46 @@ func TestIssue240MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name: "non_override_profile_with_non_eval_apply_wrapper_evaled_fails_closed",
 				mf:   "define FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\ntest: export GOFLAGS := -short\nendef\nPROFILE := FULL\napply = $($(PROFILE)_FLAGS)\n$(eval $(apply))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "pattern_rule_prereq_recipe_eval_exports_goflags",
+				mf:   "define QUICK_FLAGS\nexport GOFLAGS := -short\nendef\nsetup-%:\n\t$(eval $(QUICK_FLAGS))\ntest: setup-ci\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "transitive_pattern_rule_prereq_recipe_eval_exports_goflags",
+				mf:   "define QUICK_FLAGS\nexport GOFLAGS := -short\nendef\nsetup-%:\n\t$(eval $(QUICK_FLAGS))\nmid: setup-ci\ntest: mid\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "chained_pattern_rule_prereqs_recipe_eval_exports_goflags",
+				mf:   "define QUICK_FLAGS\nexport GOFLAGS := -short\nendef\nsetup-%: init-%\ninit-%:\n\t$(eval $(QUICK_FLAGS))\ntest: setup-ci\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "partial_branch_assign_does_not_suppress_later_qmark_goflags",
+				mf:   "ifeq ($(X),1)\nCI_ENV := SAFE := 1\nendif\nCI_ENV ?= export GOFLAGS := -short\n$(eval $(CI_ENV))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "undefined_qmark_default_exports_goflags_on_eval",
+				mf:   "CI_ENV ?= export GOFLAGS := -short\n$(eval $(CI_ENV))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "unconstrained_path_reaches_pattern_prereq_after_shorter_constrained_path",
+				mf:   "define QUICK_FLAGS\nexport GOFLAGS := -short\nendef\nx%: %\n\t@true\nfoo:\n\t$(eval $(QUICK_FLAGS))\nhop1: hop2\nhop2: xfoo\ntest: xxfoo hop1\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "cli_overridable_prereq_reaches_pattern_rule_recipe_eval",
+				mf:   "define QUICK_FLAGS\nexport GOFLAGS := -short\nendef\nSETUP_TARGET := noop\nnoop:\n\t@true\nsetup-%:\n\t$(eval $(QUICK_FLAGS))\ntest: $(SETUP_TARGET)\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "cli_overridable_prereq_reaches_transitive_recipe_eval",
+				mf:   "define QUICK_FLAGS\nexport GOFLAGS := -short\nendef\nSETUP_TARGET := noop\nnoop:\n\t@true\nsetup-ci: inner-setup\ninner-setup:\n\t$(eval $(QUICK_FLAGS))\ntest: $(SETUP_TARGET)\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "cli_overridable_prefix_prereq_reaches_pattern_then_concrete_init_eval",
+				mf:   "define QUICK_FLAGS\nexport GOFLAGS := -short\nendef\nENV := bar\nsetup-%: init-%\n\t@true\ninit-foo:\n\t$(eval $(QUICK_FLAGS))\ntest: setup-$(ENV)\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "cli_overridable_prefix_prereq_reaches_pattern_then_concrete_leaf_eval",
+				mf:   "define QUICK_FLAGS\nexport GOFLAGS := -short\nendef\nENV := bar\nsetup-%: init-%\n\t@true\ninit-foo: leaf\nleaf:\n\t$(eval $(QUICK_FLAGS))\ntest: setup-$(ENV)\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 		} {
 			if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
