@@ -75306,9 +75306,9 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`{"level":"warn","event":"pin_error","rate_limit_remaining":4,"msg":"tokens=726381"}`+"\n"+
 					"level=info event=prompt_usage rate_limit_remaining=4 tokens=1500\n"+
 					"level=error event=prompt_usage rate_limit_remaining=4 tokens=1500\n"+
-					"level=info event=spin_error rate_limit_remaining=4 tokens=1500\n"+
-					"level=info event=pinning_stats rate_limit_remaining=4 tokens=1500\n"+
-					"level=info event=alpine_error rate_limit_remaining=4 tokens=1500\n"+
+					"level=info event=spin_error usage.tokens=10 rate_limit_remaining=4 tokens=1500\n"+
+					"level=info event=pinning_stats usage.tokens=10 rate_limit_remaining=4 tokens=1500\n"+
+					"level=info event=alpine_error usage.tokens=10 rate_limit_remaining=4 tokens=1500\n"+
 					"level=error pin_count=4 event=prompt_usage tokens=1500\n",
 				"level=warn event=pin_error rate_limit_remaining=4 tokens=[REDACTED]\n"+
 					"level=warn event=pin-error rate_limit_remaining=4 tokens=[REDACTED]\n"+
@@ -75330,9 +75330,9 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`{"level":"warn","event":"pin_error","rate_limit_remaining":4,"msg":"tokens=[REDACTED]"}`+"\n"+
 					"level=info event=prompt_usage rate_limit_remaining=4 tokens=1500\n"+
 					"level=error event=prompt_usage rate_limit_remaining=4 tokens=1500\n"+
-					"level=info event=spin_error rate_limit_remaining=4 tokens=1500\n"+
-					"level=info event=pinning_stats rate_limit_remaining=4 tokens=1500\n"+
-					"level=info event=alpine_error rate_limit_remaining=4 tokens=1500\n"+
+					"level=info event=spin_error usage.tokens=10 rate_limit_remaining=4 tokens=1500\n"+
+					"level=info event=pinning_stats usage.tokens=10 rate_limit_remaining=4 tokens=1500\n"+
+					"level=info event=alpine_error usage.tokens=10 rate_limit_remaining=4 tokens=1500\n"+
 					"level=error pin_count=4 event=prompt_usage tokens=1500",
 			)
 		})
@@ -75401,11 +75401,11 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`level=info msg="PIN verification succeeded" rate_limit_remaining=4 tokens=648251`+"\n"+
 					`level=info msg="PIN validation passed" rate_limit_remaining=4 tokens=648251`+"\n"+
 					`{"level":"info","event":"pin_success","rate_limit_remaining":4,"msg":"tokens=648251"}`+"\n"+
-					"level=info pin_count=4 rate_limit_remaining=4 tokens=42\n"+
-					"level=info status=ok pin_count=4 rate_limit_remaining=4 tokens=42\n"+
-					"level=info cpu_pin=1 rate_limit_remaining=4 tokens=42\n"+
+					"level=info pin_count=4 usage.tokens=10 rate_limit_remaining=4 tokens=42\n"+
+					"level=info status=ok pin_count=4 usage.tokens=10 rate_limit_remaining=4 tokens=42\n"+
+					"level=info cpu_pin=1 usage.tokens=10 rate_limit_remaining=4 tokens=42\n"+
 					`level=info msg="content hash mismatch" event=prompt_usage rate_limit_remaining=4 tokens=1500`+"\n"+
-					"level=info event=rate_limit rate_limit_remaining=4 tokens=42\n"+
+					"level=info event=rate_limit token_bucket=10 rate_limit_remaining=4 tokens=42\n"+
 					"level=info event=prompt_usage pin_count=4 tokens=1500\n",
 				"level=info event=pin_success rate_limit_remaining=4 tokens=[REDACTED]\n"+
 					"level=info event=pin_ok rate_limit_remaining=4 tokens=[REDACTED]\n"+
@@ -75423,11 +75423,11 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`level=info msg="PIN verification succeeded" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
 					`level=info msg="PIN validation passed" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
 					`{"level":"info","event":"pin_success","rate_limit_remaining":4,"msg":"tokens=[REDACTED]"}`+"\n"+
-					"level=info pin_count=4 rate_limit_remaining=4 tokens=42\n"+
-					"level=info status=ok pin_count=4 rate_limit_remaining=4 tokens=42\n"+
-					"level=info cpu_pin=1 rate_limit_remaining=4 tokens=42\n"+
+					"level=info pin_count=4 usage.tokens=10 rate_limit_remaining=4 tokens=42\n"+
+					"level=info status=ok pin_count=4 usage.tokens=10 rate_limit_remaining=4 tokens=42\n"+
+					"level=info cpu_pin=1 usage.tokens=10 rate_limit_remaining=4 tokens=42\n"+
 					`level=info msg="content hash mismatch" event=prompt_usage rate_limit_remaining=4 tokens=1500`+"\n"+
-					"level=info event=rate_limit rate_limit_remaining=4 tokens=42\n"+
+					"level=info event=rate_limit token_bucket=10 rate_limit_remaining=4 tokens=42\n"+
 					"level=info event=prompt_usage pin_count=4 tokens=1500",
 			)
 		})
@@ -75628,11 +75628,11 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					"level=info event=step_up rate_limit_remaining=4 tokens=482731\n"+
 					"level=info event=email_code rate_limit_remaining=4 tokens=482731\n"+
 					`{"event":"passwordless","msg":"email code delivered tokens=482731","rate_limit_remaining":4}`+"\n"+
-					"level=info event=rate_limit rate_limit_remaining=4 tokens=42\n"+
-					"level=info pin_count=4 rate_limit_remaining=4 tokens=42\n"+
-					`level=info msg="http status code 200" rate_limit_remaining=4 tokens=42`+"\n"+
-					`level=info msg="exit code 0" rate_limit_remaining=4 tokens=42`+"\n"+
-					`level=info msg="error code 429" rate_limit_remaining=4 tokens=42`+"\n",
+					"level=info event=rate_limit token_bucket=10 rate_limit_remaining=4 tokens=42\n"+
+					"level=info pin_count=4 usage.tokens=10 rate_limit_remaining=4 tokens=42\n"+
+					`level=info msg="http status code 200" usage.tokens=10 rate_limit_remaining=4 tokens=42`+"\n"+
+					`level=info msg="exit code 0" usage.tokens=10 rate_limit_remaining=4 tokens=42`+"\n"+
+					`level=info msg="error code 429" usage.tokens=10 rate_limit_remaining=4 tokens=42`+"\n",
 				`event=passwordless msg="email code delivered" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
 					`level=info msg="email code delivered" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
 					`level=info msg="sms code sent" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
@@ -75649,11 +75649,11 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					"level=info event=step_up rate_limit_remaining=4 tokens=[REDACTED]\n"+
 					"level=info event=email_code rate_limit_remaining=4 tokens=[REDACTED]\n"+
 					`{"event":"passwordless","msg":"email code delivered tokens=[REDACTED]","rate_limit_remaining":4}`+"\n"+
-					"level=info event=rate_limit rate_limit_remaining=4 tokens=42\n"+
-					"level=info pin_count=4 rate_limit_remaining=4 tokens=42\n"+
-					`level=info msg="http status code 200" rate_limit_remaining=4 tokens=42`+"\n"+
-					`level=info msg="exit code 0" rate_limit_remaining=4 tokens=42`+"\n"+
-					`level=info msg="error code 429" rate_limit_remaining=4 tokens=42`,
+					"level=info event=rate_limit token_bucket=10 rate_limit_remaining=4 tokens=42\n"+
+					"level=info pin_count=4 usage.tokens=10 rate_limit_remaining=4 tokens=42\n"+
+					`level=info msg="http status code 200" usage.tokens=10 rate_limit_remaining=4 tokens=42`+"\n"+
+					`level=info msg="exit code 0" usage.tokens=10 rate_limit_remaining=4 tokens=42`+"\n"+
+					`level=info msg="error code 429" usage.tokens=10 rate_limit_remaining=4 tokens=42`,
 			)
 		})
 
@@ -75860,6 +75860,184 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					"X-Api-Key: [REDACTED]\n"+
 					"X-Api-Key: [REDACTED]\n"+
 					"X-Api-Key: [REDACTED]",
+			)
+		})
+	})
+
+	t.Run("round16_review_regressions", func(t *testing.T) {
+		t.Run("blocking1_jdbc_braced_and_slash_passwords", func(t *testing.T) {
+			jsonCases := []struct {
+				in   string
+				want string
+			}{
+				{
+					in:   `{"uri":"jdbc:sqlserver://db.example.invalid:1433;password={alpha;tail};encrypt=true","component":"bq"}`,
+					want: `{"uri":"jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED];encrypt=true","component":"bq"}`,
+				},
+				{
+					in:   `{"uri":"jdbc:sqlserver://db.example.invalid:1433;password={a}}b;tail};encrypt=true","component":"bq"}`,
+					want: `{"uri":"jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED];encrypt=true","component":"bq"}`,
+				},
+				{
+					in:   `{"uri":"jdbc:sqlserver://db.example.invalid:1433;password=/secret;encrypt=true","component":"bq"}`,
+					want: `{"uri":"jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED];encrypt=true","component":"bq"}`,
+				},
+				{
+					in:   `{"uri":"jdbc:sqlserver://db.example.invalid:1433;password={unclosed","component":"bq"}`,
+					want: `{"uri":"jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED]","component":"bq"}`,
+				},
+				{
+					in:   `{"msg":"uri=\"jdbc:sqlserver://db.example.invalid:1433;password={alpha;tail};encrypt=true\""}`,
+					want: `{"msg":"uri=\"jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED];encrypt=true\""}`,
+				},
+				{
+					in:   `{"msg":"uri=\"jdbc:sqlserver://db.example.invalid:1433;user={alice;admin};password={a}}b;tail};encrypt=true\""}`,
+					want: `{"msg":"uri=\"jdbc:sqlserver://db.example.invalid:1433;user={alice;admin};password=[REDACTED];encrypt=true\""}`,
+				},
+				{
+					in:   `{"msg":"uri=\"jdbc:sqlserver://db.example.invalid:1433;password=/secret;encrypt=true\""}`,
+					want: `{"msg":"uri=\"jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED];encrypt=true\""}`,
+				},
+				{
+					in:   `{"msg":"uri=\"jdbc:sqlserver://db.example.invalid:1433;password={unclosed\" component=bq"}`,
+					want: `{"msg":"uri=\"jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED]\" component=bq"}`,
+				},
+				{
+					in:   `{"msg":"uri=\"jdbc:sqlserver://db.example.invalid:1433;password=\\u007balpha\\u003btail\\u007d\\u003bencrypt=true\""}`,
+					want: `{"msg":"uri=\"jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED]\\u003bencrypt=true\""}`,
+				},
+			}
+			var jsonIn, jsonWant strings.Builder
+			for i, tc := range jsonCases {
+				got := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(tc.in+"\n", nil, nil), "\r\n")
+				if !json.Valid([]byte(got)) {
+					t.Fatalf("json case %d produced invalid JSON: %s", i, got)
+				}
+				if got != tc.want {
+					t.Fatalf("json case %d: got %q, want %q", i, got, tc.want)
+				}
+				jsonIn.WriteString(tc.in)
+				jsonIn.WriteByte('\n')
+				jsonWant.WriteString(tc.want)
+				jsonWant.WriteByte('\n')
+			}
+			assertExactParity(
+				t,
+				"jdbc_braced_double_brace_and_slash_passwords_masked_while_http_matrix_path_preserved",
+				`authorization=denied response=403 uri="jdbc:sqlserver://db.example.invalid:1433;password={alpha;tail};encrypt=true"`+"\n"+
+					`authorization=denied response=403 uri="jdbc:sqlserver://db.example.invalid:1433;password={a}}b;tail};encrypt=true"`+"\n"+
+					`authorization=denied response=403 uri="jdbc:sqlserver://db.example.invalid:1433;password={a}}}}b;c;d};user=reader"`+"\n"+
+					`authorization=denied response=403 uri="jdbc:sqlserver://db.example.invalid:1433;password={/alpha;beta};encrypt=true"`+"\n"+
+					`authorization=denied response=403 uri="jdbc:sqlserver://db.example.invalid:1433;password={alpha; tail};encrypt=true"`+"\n"+
+					`authorization=denied response=403 uri="jdbc:sqlserver://db.example.invalid:1433;user={alice;admin};password={a}}b;tail};encrypt=true"`+"\n"+
+					`authorization=denied response=403 uri="jdbc:sqlserver://db.example.invalid:1433;password=/secret;encrypt=true"`+"\n"+
+					`authorization=denied response=403 uri="jdbc:sqlserver://db.example.invalid:1433;password=foo/bar;encrypt=true"`+"\n"+
+					`authorization=denied response=403 uri="jdbc:sqlserver://db.example.invalid:1433;user=reader;password=/secret;encrypt=true"`+"\n"+
+					`authorization=denied response=403 uri="jdbc:sqlserver://db.example.invalid:1433;trustStore=/etc/ca.jks;trustStorePassword=/secret;encrypt=true"`+"\n"+
+					`authorization=denied response=403 uri="jdbc:sqlserver://db.example.invalid:1433;password=p@ss&w0rd#1?2;encrypt=true"`+"\n"+
+					`uri="jdbc:sqlserver://db.example.invalid:1433;password={unclosed" component=bq`+"\n"+
+					"Server=db.example.invalid,1433;User Id=reader;Password={a}}b;tail};Encrypt=true\n"+
+					`level=warn uri="jdbc:db2://host:50000/db:user=u;password=/db2/secret;" component=bq`+"\n"+
+					jsonIn.String()+
+					`level=info uri="http://example.com/api;token=secret123/next" component=bq`+"\n",
+				`authorization=[REDACTED] response=403 uri="jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED];encrypt=true"`+"\n"+
+					`authorization=[REDACTED] response=403 uri="jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED];encrypt=true"`+"\n"+
+					`authorization=[REDACTED] response=403 uri="jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED];user=reader"`+"\n"+
+					`authorization=[REDACTED] response=403 uri="jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED];encrypt=true"`+"\n"+
+					`authorization=[REDACTED] response=403 uri="jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED];encrypt=true"`+"\n"+
+					`authorization=[REDACTED] response=403 uri="jdbc:sqlserver://db.example.invalid:1433;user={alice;admin};password=[REDACTED];encrypt=true"`+"\n"+
+					`authorization=[REDACTED] response=403 uri="jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED];encrypt=true"`+"\n"+
+					`authorization=[REDACTED] response=403 uri="jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED];encrypt=true"`+"\n"+
+					`authorization=[REDACTED] response=403 uri="jdbc:sqlserver://db.example.invalid:1433;user=reader;password=[REDACTED];encrypt=true"`+"\n"+
+					`authorization=[REDACTED] response=403 uri="jdbc:sqlserver://db.example.invalid:1433;trustStore=/etc/ca.jks;trustStorePassword=[REDACTED];encrypt=true"`+"\n"+
+					`authorization=[REDACTED] response=403 uri="jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED];encrypt=true"`+"\n"+
+					`uri="jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED]" component=bq`+"\n"+
+					"Server=db.example.invalid,1433;User Id=reader;Password=[REDACTED];Encrypt=true\n"+
+					`level=warn uri="jdbc:db2://host:50000/db:user=u;password=[REDACTED];" component=bq`+"\n"+
+					jsonWant.String()+
+					`level=info uri="http://example.com/api;token=[REDACTED]/next" component=bq`,
+			)
+		})
+
+		t.Run("blocking2_letters_only_base64url_reset_and_verify_tokens", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"letters_only_base64url_tokens_on_reset_and_verify_routes_masked_while_static_routes_preserved",
+				`level=warn authorization=denied response=403 uri="/accounts/password-reset/AbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/accounts/password-reset/qrstuvwxyzabcdefghijkl" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/accounts/password-reset/ABCDEFGHIJKLMNOPQRSTUV" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/password-reset/AbCdEfGhIjKlMnOp" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/password-reset/AbCdEfGh-IjKlMnOpQrStU" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/password-reset/AbCdEfGh_IjKlMnOpQrStU" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/verify/AbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/verify-email/AbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/accounts/reset/MQ/AbCdEfGhIjKlMnOpQrStUv/" component=bq`+"\n"+
+					`level=info status=200 uri="/password-reset/AbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
+					"GET /password-reset/AbCdEfGhIjKlMnOpQrStUv HTTP/1.1\n"+
+					`{"msg":"authorization=denied response=403 uri=\"/accounts/password-reset/AbCdEfGhIjKlMnOpQrStUv\""}`+"\n"+
+					`level=info status=200 uri="/password-reset/complete" component=bq`+"\n"+
+					`level=info status=200 uri="/password-reset/confirm" component=bq`+"\n"+
+					`level=info status=200 uri="/password-reset/request" component=bq`+"\n"+
+					`level=info status=200 uri="/password-reset/resend-verification" component=bq`+"\n"+
+					`level=info status=200 uri="/password-reset/callbackUrl=" component=bq`+"\n"+
+					`level=info status=200 uri="/password-reset/step=1" component=bq`+"\n"+
+					`level=info status=200 uri="/api/v1/organizations/abcdefghijklmnopqr/datasets" component=bq`+"\n",
+				`level=warn authorization=[REDACTED] response=403 uri="/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/verify/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/verify-email/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/accounts/reset/MQ/[REDACTED]/" component=bq`+"\n"+
+					`level=info status=200 uri="/password-reset/[REDACTED]" component=bq`+"\n"+
+					"GET /password-reset/[REDACTED] HTTP/1.1\n"+
+					`{"msg":"authorization=[REDACTED] response=403 uri=\"/accounts/password-reset/[REDACTED]\""}`+"\n"+
+					`level=info status=200 uri="/password-reset/complete" component=bq`+"\n"+
+					`level=info status=200 uri="/password-reset/confirm" component=bq`+"\n"+
+					`level=info status=200 uri="/password-reset/request" component=bq`+"\n"+
+					`level=info status=200 uri="/password-reset/resend-verification" component=bq`+"\n"+
+					`level=info status=200 uri="/password-reset/callbackUrl=" component=bq`+"\n"+
+					`level=info status=200 uri="/password-reset/step=1" component=bq`+"\n"+
+					`level=info status=200 uri="/api/v1/organizations/abcdefghijklmnopqr/datasets" component=bq`,
+			)
+		})
+
+		t.Run("smaller1_require_explicit_usage_field_for_bare_tokens", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"localized_code_sent_and_bare_rate_limit_remaining_mask_tokens_unless_explicit_usage_present",
+				`level=info msg="código enviado" rate_limit_remaining=4 tokens=482731`+"\n"+
+					`level=info msg="認証コードを送信しました" rate_limit_remaining=4 tokens=482731`+"\n"+
+					`level=info msg="Code gesendet" rate_limit_remaining=4 tokens=482731`+"\n"+
+					`level=info msg="已发送验证码" rate_limit_remaining=4 tokens=482731`+"\n"+
+					`{"msg":"código enviado tokens=482731","rate_limit_remaining":4}`+"\n"+
+					"level=info rate_limit_remaining=4 tokens=482731\n"+
+					"level=info event=rate_limit rate_limit_remaining=4 tokens=482731\n"+
+					"level=info event=rate_limit_exceeded tokens=482731\n"+
+					"level=info event=prompt_usage rate_limit_remaining=4 tokens=1500\n"+
+					"level=info usage.tokens=42 rate_limit_remaining=4 tokens=1500\n"+
+					"level=info event=RateLimitBudget rate_limit_remaining=4 tokens=500\n"+
+					"level=info token_bucket=10 rate_limit_remaining=4 tokens=42\n"+
+					"level=info quota_remaining=100 rate_limit_remaining=4 tokens=25\n"+
+					"level=info tokens_remaining=50 rate_limit_remaining=4 tokens=10\n"+
+					"level=info prompt_tokens=120 completion_tokens=80 rate_limit_remaining=4 tokens=200\n",
+				`level=info msg="código enviado" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg="認証コードを送信しました" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg="Code gesendet" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg="已发送验证码" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`{"msg":"código enviado tokens=[REDACTED]","rate_limit_remaining":4}`+"\n"+
+					"level=info rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=info event=rate_limit rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=info event=rate_limit_exceeded tokens=[REDACTED]\n"+
+					"level=info event=prompt_usage rate_limit_remaining=4 tokens=1500\n"+
+					"level=info usage.tokens=42 rate_limit_remaining=4 tokens=1500\n"+
+					"level=info event=RateLimitBudget rate_limit_remaining=4 tokens=500\n"+
+					"level=info token_bucket=10 rate_limit_remaining=4 tokens=42\n"+
+					"level=info quota_remaining=100 rate_limit_remaining=4 tokens=25\n"+
+					"level=info tokens_remaining=50 rate_limit_remaining=4 tokens=10\n"+
+					"level=info prompt_tokens=120 completion_tokens=80 rate_limit_remaining=4 tokens=200",
 			)
 		})
 	})
