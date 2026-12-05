@@ -15366,6 +15366,9 @@ func isSignedDottedCapabilityToken(core string) bool {
 		}
 	}
 	hasColon := strings.IndexByte(core, ':') >= 0
+	if hasColon && !leadingDot {
+		return false
+	}
 	parts := strings.FieldsFunc(core, func(r rune) bool {
 		return r == '.' || r == ':'
 	})
@@ -27297,14 +27300,13 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 		if valStart < len(line) && line[valStart] == '\'' &&
 			((valStart+6 <= len(line) && strings.EqualFold(line[valStart+1:valStart+6], "jdbc:")) ||
 				(valStart+13 <= len(line) && strings.EqualFold(line[valStart+1:valStart+13], "sqlserver://"))) {
-			closeQ := eol
 			if rel := strings.IndexByte(line[valStart+1:eol], '\''); rel >= 0 {
-				closeQ = valStart + 1 + rel
+				closeQ := valStart + 1 + rel
+				st.evalQuotedField(key, valStart, closeQ)
+				i = min(eol, closeQ+1)
+				afterField = true
+				continue
 			}
-			st.evalQuotedField(key, valStart, closeQ)
-			i = min(eol, closeQ+1)
-			afterField = true
-			continue
 		}
 		if mLen, ok := matchRedactedTokenLenWithDelimAt(line, valStart, true); ok {
 			endPos := valStart + mLen
