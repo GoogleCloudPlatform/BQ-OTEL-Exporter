@@ -20936,7 +20936,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 									continue
 								}
 								isExternalPath := hasUnexpandedLiteralSlash(v) && !strings.ContainsAny(v, " \t\n")
-								if !funcBodyTop || sc.prevOp == "&&" || sc.prevOp == "||" || strings.ContainsAny(v, " \t\n") || (strings.ContainsAny(v, "$`") && !isExternalPath) {
+								if !funcBodyTop || inPipeline || sc.prevOp == "&&" || sc.prevOp == "||" || strings.ContainsAny(v, " \t\n") || (strings.ContainsAny(v, "$`") && !isExternalPath) {
 									funcLocalVarUnresolved[caller][k] = true
 									delete(funcLocalVars[caller], k)
 								} else {
@@ -30914,6 +30914,18 @@ func TestIssue256MakeAndShellEdgeCases(t *testing.T) {
 				name:   "local_cmd_var_shadowed_export_defined_after_caller_rejected",
 				script: "f() { local cmd=export; \"$cmd\" x=1; }\nexport() { exec true; }\nf\ngo test -race -cover -count=1 -timeout=25m ./...\n",
 			},
+			{
+				name:   "local_cmd_var_pipeline_reassignment_does_not_overwrite_exec_rejected",
+				script: "run_go() { local cmd=exec; echo hi | cmd=go; \"$cmd\" true; }\nrun_go\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "local_cmd_var_pipe_amp_reassignment_does_not_overwrite_exec_rejected",
+				script: "run_go() { local cmd=exec; echo hi |& cmd=go; \"$cmd\" true; }\nrun_go\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "local_cmd_var_first_stage_pipeline_reassignment_does_not_overwrite_exec_rejected",
+				script: "run_go() { local cmd=exec; cmd=go | cat; \"$cmd\" true; }\nrun_go\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
 		} {
 			ok, err := activeShellHasMatchingGoTest(tc.script, pred)
 			if err != nil {
@@ -30924,10 +30936,24 @@ func TestIssue256MakeAndShellEdgeCases(t *testing.T) {
 			}
 		}
 
-		// [P1-4] Positive control: unshadowed `local cmd=export` stays accepted.
-		unshadowedExportScript := "f() { local cmd=export; \"$cmd\" x=1; }\nf\ngo test -race -cover -count=1 -timeout=25m ./...\n"
-		if ok, err := activeShellHasMatchingGoTest(unshadowedExportScript, pred); err != nil || !ok {
-			t.Fatalf("unshadowed local cmd=export falsely rejected: ok=%v err=%v", ok, err)
+		// Positive controls: unshadowed `local cmd=export` and local command
+		// var across an unrelated pipeline stay accepted.
+		for _, tc := range []struct {
+			name   string
+			script string
+		}{
+			{
+				name:   "unshadowed_local_cmd_export_accepted",
+				script: "f() { local cmd=export; \"$cmd\" x=1; }\nf\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "local_cmd_var_across_unrelated_pipeline_accepted",
+				script: "run_go() { local cmd=echo; echo hi | cat; \"$cmd\" ok; }\nrun_go\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+		} {
+			if ok, err := activeShellHasMatchingGoTest(tc.script, pred); err != nil || !ok {
+				t.Fatalf("%s falsely rejected valid script: ok=%v err=%v", tc.name, ok, err)
+			}
 		}
 	})
 }
