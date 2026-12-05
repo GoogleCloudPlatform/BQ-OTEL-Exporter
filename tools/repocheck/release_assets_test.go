@@ -15327,6 +15327,18 @@ func stripShellCaseArmPrefix(cmd string, inCase bool) (body string, enteredCase 
 			inDouble = true
 		case '$', '<', '>', '=':
 			if i+1 < len(s) && s[i+1] == '(' {
+				if c != '=' {
+					if c == '$' && i+2 < len(s) && s[i+2] == '(' {
+						if endIdx, ok := matchBalancedShellArithEnd(s, i+1); ok {
+							i = endIdx
+							continue
+						}
+					}
+					if endIdx, ok := findBalancedShellSubshellEnd(s, i+1); ok {
+						i = endIdx
+						continue
+					}
+				}
 				substDepth++
 				i++
 			}
@@ -15435,6 +15447,55 @@ func extractAfterCaseIn(cmd string) (string, bool) {
 				inToken = true
 			}
 			inDouble = true
+		case '`':
+			if !inToken {
+				wordStart = i
+				inToken = true
+			}
+			btEsc := false
+			j := i + 1
+			for j < len(cmd) {
+				if btEsc {
+					btEsc = false
+					j++
+					continue
+				}
+				if cmd[j] == '\\' {
+					btEsc = true
+					j++
+					continue
+				}
+				if cmd[j] == '`' {
+					break
+				}
+				j++
+			}
+			if j < len(cmd) {
+				i = j
+			}
+		case '$':
+			if !inToken {
+				wordStart = i
+				inToken = true
+			}
+			if i+1 < len(cmd) && cmd[i+1] == '[' {
+				if endIdx, ok := matchBalancedShellBracketArithEnd(cmd, i+1); ok {
+					i = endIdx
+					continue
+				}
+			}
+			if i+1 < len(cmd) && cmd[i+1] == '(' {
+				if i+2 < len(cmd) && cmd[i+2] == '(' {
+					if endIdx, ok := matchBalancedShellArithEnd(cmd, i+1); ok {
+						i = endIdx
+						continue
+					}
+				}
+				if endIdx, ok := findBalancedShellSubshellEnd(cmd, i+1); ok {
+					i = endIdx
+					continue
+				}
+			}
 		default:
 			if !inToken {
 				wordStart = i
@@ -17497,41 +17558,92 @@ func extractShellArithMutatedVars(expr string) []string {
 
 // findBalancedShellSubshellEnd scans from openParenIdx (pointing at `(` of
 // `$(...)`, `<(...)`, or `>(...)`) to its matching closing `)`, tracking
-// single/double quotes, backslash escapes, nested parentheses, and Bash
-// `case ... in pat) ... ;; esac` pattern-arm `)` delimiters so `a)` inside
-// `$(case x in a) echo $((rc++));; esac)` does not close the outer `$(...)`.
+// single/double quotes, backslash escapes, nested parentheses, command-position
+// keywords, and Bash `case <word> in pat) ... ;; esac` pattern-arm `)`
+// delimiters so `a)` inside `$(case x in a) echo $((rc++));; esac)` does not
+// close the outer `$(...)`, while non-command arguments such as
+// `$(echo case x in)` never push a spurious `case` frame.
 func findBalancedShellSubshellEnd(s string, openParenIdx int) (int, bool) {
 	if openParenIdx >= len(s) || s[openParenIdx] != '(' {
 		return 0, false
 	}
 	type caseFrame struct {
-		state byte // 'W' waiting for `in`, 'P' in pattern arm before `)`, 'B' in body after `)`
-		depth int
+		state          byte // 'W' waiting for subject + `in`, 'P' in pattern arm before `)`, 'B' in body after `)`
+		depth          int
+		wordsAfterCase int
+		atPatternStart bool
 	}
 	depth := 1
 	subSingle := false
 	subDouble := false
 	subEsc := false
+	expectingCmd := true
 	var caseStack []caseFrame
 	wordStart := -1
+	hadWordToken := false
 	flushWord := func(end int) {
-		if wordStart < 0 || wordStart >= end {
-			wordStart = -1
+		var w string
+		if wordStart >= 0 && wordStart < end {
+			w = s[wordStart:end]
+		}
+		wordStart = -1
+		if w == "" && !hadWordToken {
 			return
 		}
-		w := s[wordStart:end]
-		wordStart = -1
-		switch w {
-		case "case":
+		hadWordToken = false
+		if len(caseStack) > 0 {
+			top := &caseStack[len(caseStack)-1]
+			if top.depth == depth {
+				switch top.state {
+				case 'W':
+					switch {
+					case top.wordsAfterCase == 0:
+						top.wordsAfterCase = 1
+						expectingCmd = false
+						return
+					case top.wordsAfterCase == 1 && w == "in":
+						top.state = 'P'
+						top.atPatternStart = true
+						expectingCmd = false
+						return
+					default:
+						caseStack = caseStack[:len(caseStack)-1]
+					}
+				case 'P':
+					if w == "esac" && top.atPatternStart {
+						caseStack = caseStack[:len(caseStack)-1]
+						expectingCmd = false
+						return
+					}
+					top.atPatternStart = false
+					expectingCmd = false
+					return
+				case 'B':
+					if w == "esac" && expectingCmd {
+						caseStack = caseStack[:len(caseStack)-1]
+						expectingCmd = false
+						return
+					}
+				}
+			}
+		}
+		if w == "case" && expectingCmd {
 			caseStack = append(caseStack, caseFrame{state: 'W', depth: depth})
-		case "in":
-			if len(caseStack) > 0 && caseStack[len(caseStack)-1].state == 'W' && caseStack[len(caseStack)-1].depth == depth {
-				caseStack[len(caseStack)-1].state = 'P'
+			expectingCmd = false
+			return
+		}
+		if expectingCmd {
+			switch w {
+			case "then", "do", "else", "elif", "!", "time", "coproc", "{":
+				// Command-prefix keyword: next word is still in command position.
+			default:
+				expectingCmd = false
 			}
-		case "esac":
-			if len(caseStack) > 0 && caseStack[len(caseStack)-1].depth == depth {
-				caseStack = caseStack[:len(caseStack)-1]
-			}
+		}
+	}
+	popIncompleteCaseAtDepth := func() {
+		if len(caseStack) > 0 && caseStack[len(caseStack)-1].depth == depth && caseStack[len(caseStack)-1].state == 'W' {
+			caseStack = caseStack[:len(caseStack)-1]
 		}
 	}
 	for j := openParenIdx + 1; j < len(s); j++ {
@@ -17557,46 +17669,64 @@ func findBalancedShellSubshellEnd(s string, openParenIdx int) (int, bool) {
 		}
 		switch ch {
 		case '\\':
-			flushWord(j)
+			hadWordToken = true
 			subEsc = true
 		case '\'':
-			flushWord(j)
+			hadWordToken = true
 			subSingle = true
 		case '"':
-			flushWord(j)
+			hadWordToken = true
 			subDouble = true
-		case ' ', '\t', '\r', '\n', '|', '&':
+		case ' ', '\t', '\r':
 			flushWord(j)
+		case '\n', '|', '&':
+			flushWord(j)
+			popIncompleteCaseAtDepth()
+			if len(caseStack) == 0 || caseStack[len(caseStack)-1].depth != depth || caseStack[len(caseStack)-1].state != 'P' {
+				expectingCmd = true
+			}
 		case ';':
 			flushWord(j)
+			popIncompleteCaseAtDepth()
 			if len(caseStack) > 0 && caseStack[len(caseStack)-1].state == 'B' && caseStack[len(caseStack)-1].depth == depth {
 				if j+1 < len(s) && (s[j+1] == ';' || s[j+1] == '&') {
 					caseStack[len(caseStack)-1].state = 'P'
+					caseStack[len(caseStack)-1].atPatternStart = true
+					expectingCmd = false
 					j++
 					if j+1 < len(s) && s[j] == ';' && s[j+1] == '&' {
 						j++
 					}
+					continue
 				}
 			}
+			expectingCmd = true
 		case '(':
 			flushWord(j)
 			if len(caseStack) > 0 && caseStack[len(caseStack)-1].state == 'P' && caseStack[len(caseStack)-1].depth == depth &&
 				(j == 0 || s[j-1] != '$') {
 				// Optional leading `(` in POSIX/Bash case pattern `(a|b))`.
+				caseStack[len(caseStack)-1].atPatternStart = false
 				continue
 			}
 			depth++
+			expectingCmd = true
 		case ')':
 			flushWord(j)
+			popIncompleteCaseAtDepth()
 			if len(caseStack) > 0 && caseStack[len(caseStack)-1].state == 'P' && caseStack[len(caseStack)-1].depth == depth {
 				caseStack[len(caseStack)-1].state = 'B'
+				caseStack[len(caseStack)-1].atPatternStart = false
+				expectingCmd = true
 				continue
 			}
 			depth--
 			if depth == 0 {
 				return j, true
 			}
+			expectingCmd = false
 		default:
+			hadWordToken = true
 			if wordStart < 0 {
 				wordStart = j
 			}
@@ -18556,6 +18686,62 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 	}
 
 	var callCanMutateVarIFS func(fn string, args []string, targetVar string, callerIFS shellIFSState) bool
+	// staticCanReachIFSMutator performs an O(|funcs|) argument-free reachability
+	// check so recursive argument-growing helpers that never reach any global
+	// IFS mutation, eval, dynamic head, or positional forwarder skip nested
+	// per-frame IFS BFS probes completely.
+	staticCanReachIFSMutator := func(startFn string) bool {
+		if startFn == "" {
+			return false
+		}
+		if startFn == "eval" || funcMutatesGlobalIFS[startFn] || funcTaintsAllVars[startFn] ||
+			funcHasDynamicHead[startFn] || len(funcPositionalForwards[startFn]) > 0 {
+			return true
+		}
+		if len(funcCallSites[startFn]) == 0 {
+			return false
+		}
+		seen := map[string]bool{startFn: true}
+		q := []string{startFn}
+		for len(q) > 0 {
+			f := q[0]
+			q = q[1:]
+			for _, cs := range funcCallSites[f] {
+				c := cs.callee
+				if c == "eval" || strings.ContainsAny(c, "$`") || funcMutatesGlobalIFS[c] ||
+					funcTaintsAllVars[c] || funcHasDynamicHead[c] || len(funcPositionalForwards[c]) > 0 {
+					return true
+				}
+				if !seen[c] && len(funcCallSites[c]) > 0 {
+					seen[c] = true
+					q = append(q, c)
+				}
+			}
+		}
+		return false
+	}
+	ifsMutCache := map[string]bool{}
+	calleeMutatesGlobalIFS := func(fn string, args []string, callerIFS shellIFSState) bool {
+		if funcMutatesGlobalIFS[fn] || funcTaintsAllVars[fn] || funcHasDynamicHead[fn] {
+			return true
+		}
+		if !staticCanReachIFSMutator(fn) {
+			return false
+		}
+		ifsKey := "?"
+		if callerIFS.known {
+			ifsKey = "K:" + callerIFS.val
+		}
+		cacheKey := fn + "\x00" + strings.Join(args, "\x00") + "\x02" + ifsKey
+		if cached, ok := ifsMutCache[cacheKey]; ok {
+			return cached
+		}
+		res := callCanMutateVarIFS(fn, args, "IFS", callerIFS)
+		if len(ifsMutCache) < 1024 {
+			ifsMutCache[cacheKey] = res
+		}
+		return res
+	}
 	callCanMutateVarIFS = func(fn string, args []string, targetVar string, callerIFS shellIFSState) bool {
 		if fn == "" || targetVar == "" {
 			return false
@@ -18603,7 +18789,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 			}
 			frameIFS := cur.ifs
 			for _, cs := range funcCallSites[cur.name] {
-				if funcMutatesGlobalIFS[cs.callee] || (targetVar != "IFS" && callCanMutateVarIFS(cs.callee, resolveShellForwardedArgs(cs.args, cur.args, cs.shiftOffset), "IFS", cur.ifs)) {
+				if funcMutatesGlobalIFS[cs.callee] || (targetVar != "IFS" && calleeMutatesGlobalIFS(cs.callee, resolveShellForwardedArgs(cs.args, cur.args, cs.shiftOffset), cur.ifs)) {
 					frameIFS = shellIFSState{known: false}
 					break
 				}
@@ -18711,6 +18897,16 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 		caseDepth := 0
 		for _, rawLine := range strings.Split(handler, "\n") {
 			for _, sub := range splitShellSimpleCommands(rawLine, true) {
+				// Scan pre-strip command text (including `case $((rc = 0)) in *)`
+				// subjects/patterns) before stripShellCaseArmPrefix removes them.
+				for _, mv := range extractShellExpansionMutatedVars(sub.cmd) {
+					if mv == capturedStatusVar {
+						capturedStatusVar = ""
+					}
+					if mv == "IFS" {
+						trapIFS = shellIFSState{known: false}
+					}
+				}
 				subBody, enteredCase := stripShellCaseArmPrefix(sub.cmd, caseDepth > 0)
 				if enteredCase {
 					caseDepth++
@@ -18839,7 +19035,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					if callReachesExecModeIFS(subHead, subArgs, subRawArgs, depth+1, exitOnly && curIdx == 0, exitOnly, callIFS) {
 						return true
 					}
-					if funcMutatesGlobalIFS[subHead] || callCanMutateVarIFS(subHead, subArgs, "IFS", callIFS) {
+					if calleeMutatesGlobalIFS(subHead, subArgs, callIFS) {
 						trapIFS = shellIFSState{known: false}
 					}
 				}
@@ -18997,7 +19193,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 			}
 			frameIFS := cur.ifs
 			for _, cs := range funcCallSites[cur.name] {
-				if funcMutatesGlobalIFS[cs.callee] || callCanMutateVarIFS(cs.callee, resolveShellForwardedArgs(cs.args, cur.args, cs.shiftOffset), "IFS", cur.ifs) {
+				if calleeMutatesGlobalIFS(cs.callee, resolveShellForwardedArgs(cs.args, cur.args, cs.shiftOffset), cur.ifs) {
 					frameIFS = shellIFSState{known: false}
 					break
 				}
@@ -19225,7 +19421,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 			}
 			frameIFS := curIFS
 			for _, cs := range funcCallSites[cur.name] {
-				if funcMutatesGlobalIFS[cs.callee] || callCanMutateVarIFS(cs.callee, resolveShellForwardedArgs(cs.args, cur.args, cs.shiftOffset), "IFS", curIFS) {
+				if calleeMutatesGlobalIFS(cs.callee, resolveShellForwardedArgs(cs.args, cur.args, cs.shiftOffset), curIFS) {
 					frameIFS = shellIFSState{known: false}
 					break
 				}
@@ -19353,6 +19549,38 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 		for _, sc := range cmds {
 			if !cf.nested() && (sc.prevOp == "" || sc.prevOp == ";") {
 				inPushdAndChain = false
+			}
+			// Scan pre-strip command text (including `case $((rc = 0)) in *)`
+			// and `case "${cmd:=exec}" in *)` subjects/patterns) before
+			// stripShellCaseArmPrefix removes them.
+			if !cf.inSubshell() {
+				for _, mv := range extractShellExpansionMutatedVars(sc.cmd) {
+					if cf.inFunc() {
+						if caller := cf.currentFuncName(); caller != "" {
+							if !slices.Contains(funcMutatedVars[caller], mv) {
+								funcMutatedVars[caller] = append(funcMutatedVars[caller], mv)
+							}
+							if funcCapturedStatusVar[caller] == mv {
+								delete(funcCapturedStatusVar, caller)
+							}
+							if funcLocalDeclared[caller] != nil && funcLocalDeclared[caller][mv] {
+								funcLocalVarUnresolved[caller][mv] = true
+								delete(funcLocalVars[caller], mv)
+							}
+							if mv == "IFS" {
+								funcCurIFS[caller] = shellIFSState{known: false}
+								funcHasIFS[caller] = true
+								funcMutatesGlobalIFS[caller] = true
+							}
+						}
+					} else {
+						shellVarUnresolved[mv] = true
+						delete(shellVars, mv)
+						if mv == "IFS" {
+							curIFS = shellIFSState{known: false}
+						}
+					}
+				}
 			}
 			body, enteredCase := stripShellCaseArmPrefix(sc.cmd, cf.caseDepth > 0)
 			if enteredCase {
@@ -20211,7 +20439,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 										return false, nil
 									}
 								}
-								if funcMutatesGlobalIFS[effHead] || callCanMutateVar(effHead, effArgs, "IFS") {
+								if calleeMutatesGlobalIFS(effHead, effArgs, callIFS) {
 									curIFS = shellIFSState{known: false}
 								}
 							}
@@ -20272,6 +20500,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				delete(funcLocalVarUnresolved, enclosingFuncBeforeLeave)
 				delete(funcCurIFS, enclosingFuncBeforeLeave)
 				delete(funcHasIFS, enclosingFuncBeforeLeave)
+				clear(ifsMutCache)
 			}
 		}
 		if lastOp := cmds[len(cmds)-1].nextOp; lastOp == "&&" || lastOp == "||" || lastOp == "|" {
@@ -28372,6 +28601,22 @@ func TestIssue252MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name:   "parent_arith_after_case_in_cmd_subst_still_rejected",
 				script: "cleanup() { rc=$?; msg=$(case x in a) echo hi;; esac); : $((rc = 0)); exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "echo_case_in_args_inside_cmd_subst_does_not_swallow_outer_case_exec_rejected",
+				script: "case $(echo case x in) in *) exec true ;; esac\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "echo_case_in_args_before_case_subject_arith_mutation_rejected",
+				script: "cleanup() { rc=$?; case $(echo case in)$((rc = 0)) in *) ;; esac; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "case_subject_arith_mutation_inside_cleanup_rejected",
+				script: "cleanup() { rc=$?; case $((rc = 0)) in *) ;; esac; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "case_subject_param_default_assign_at_top_level_rejected",
+				script: "case \"${cmd:=exec}\" in *) ;; esac\n\"$cmd\" true\ngo test -race -cover -count=1 -timeout=25m ./...\n",
 			},
 		} {
 			ok, err := activeShellHasMatchingGoTest(tc.script, pred)
