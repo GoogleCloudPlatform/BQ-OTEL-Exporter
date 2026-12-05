@@ -7857,13 +7857,21 @@ func splitMakeWords(s string) []string {
 	return words
 }
 
-// normalizeMakeTargetName strips repeated leading `./` path prefixes from a
-// concrete GNU Make target or prerequisite name (matching GNU Make's target
-// canonicalization where `./test` and `././test` refer to the same target as
-// `test`, while preserving `.`, `./`, and special dot-targets like `.PHONY`).
+// normalizeMakeTargetName strips repeated leading `./` and `.//+` path prefixes
+// from a concrete GNU Make target or prerequisite name (matching GNU Make's
+// `file.c:lookup_file` canonicalization where `./test`, `././test`, `.//test`,
+// and `.///./test` all refer to `test`, while preserving `.`, `./`, `.//`, and
+// special dot-targets like `.PHONY`).
 func normalizeMakeTargetName(tok string) string {
-	for strings.HasPrefix(tok, "./") && len(tok) > 2 {
-		tok = tok[2:]
+	for strings.HasPrefix(tok, "./") {
+		i := 2
+		for i < len(tok) && tok[i] == '/' {
+			i++
+		}
+		if i >= len(tok) {
+			break
+		}
+		tok = tok[i:]
 	}
 	return tok
 }
@@ -10571,8 +10579,25 @@ func substituteFrozenSingleDollarVars(line string, callArgs []string, env makeVa
 				if !bareSimpleRef && trimmedWhole != line[i:j+1] && prevDefs != nil {
 					argRest := strings.TrimLeft(trimmedInner[len("call"):], " \t")
 					parts := splitMakeTopLevelCommas(argRest)
-					callee := strings.TrimSpace(substituteSingleDollarMakeCallArgs(parts[0], callArgs))
-					if callee != "" && !strings.ContainsAny(callee, " \t,$") {
+					rawCallee := strings.TrimSpace(substituteSingleDollarMakeCallArgs(parts[0], callArgs))
+					callee := rawCallee
+					calleeOverridable := false
+					if strings.Contains(callee, "$") && env != nil {
+						if hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(callee, env)) {
+							calleeOverridable = true
+						}
+						if expC, uC, ovC := expandMakeVarsChecked(callee, env, depth+1, false); !uC && !ovC {
+							callee = strings.TrimSpace(expC)
+						} else if defC, defU, defOv := expandMakeVarsChecked(callee, env, depth+1, true); !defU && !defOv {
+							callee = strings.TrimSpace(defC)
+							calleeOverridable = true
+						} else {
+							calleeOverridable = true
+						}
+					}
+					if useCLIPlaceholder && (calleeOverridable || strings.Contains(callee, "$")) {
+						b.WriteString(frozenCLIPlaceholder)
+					} else if callee != "" && !strings.ContainsAny(callee, " \t,$") {
 						var cArgs []string
 						if len(parts) > 1 {
 							cArgs = make([]string, len(parts)-1)
@@ -10596,10 +10621,27 @@ func substituteFrozenSingleDollarVars(line string, callArgs []string, env makeVa
 				}
 			case hasArgs && head == "value":
 				if !bareSimpleRef && trimmedWhole != line[i:j+1] {
-					vName := strings.TrimSpace(substituteSingleDollarMakeCallArgs(strings.TrimLeft(trimmedInner[len("value"):], " \t"), callArgs))
-					if vName != "" && !strings.ContainsAny(vName, " \t,$") {
+					rawVName := strings.TrimSpace(substituteSingleDollarMakeCallArgs(strings.TrimLeft(trimmedInner[len("value"):], " \t"), callArgs))
+					vName := rawVName
+					vNameOverridable := false
+					if strings.Contains(vName, "$") && env != nil {
+						if hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(vName, env)) {
+							vNameOverridable = true
+						}
+						if expV, uV, ovV := expandMakeVarsChecked(vName, env, depth+1, false); !uV && !ovV {
+							vName = strings.TrimSpace(expV)
+						} else if defV, defU, defOv := expandMakeVarsChecked(vName, env, depth+1, true); !defU && !defOv {
+							vName = strings.TrimSpace(defV)
+							vNameOverridable = true
+						} else {
+							vNameOverridable = true
+						}
+					}
+					if useCLIPlaceholder && (vNameOverridable || strings.Contains(vName, "$")) {
+						b.WriteString(frozenCLIPlaceholder)
+					} else if vName != "" && !strings.ContainsAny(vName, " \t,$") {
 						if useCLIPlaceholder && env != nil {
-							if _, ex := env[vName]; ex && !env[vName].override {
+							if _, ex := env[vName]; !ex || !env[vName].override {
 								b.WriteString(frozenCLIPlaceholder)
 								i = j
 								continue
@@ -10638,15 +10680,23 @@ func substituteFrozenSingleDollarVars(line string, callArgs []string, env makeVa
 				b.WriteByte(closeCh)
 			default:
 				// Substitution reference `$(VAR:a=b)` / `$(VAR:%a=%b)`: splice
-				// freeze-time evaluation back into the surrounding line.
+				// freeze-time evaluation back into the surrounding line,
+				// honoring CLI-overridability across both base VAR (including
+				// undefined CLI-supplied VAR) and any `$` vars in `:PAT=REPL`.
 				substExpr := substituteSingleDollarMakeCallArgs(trimmedInner, callArgs)
 				colonIdx := findUnescapedMakeColon(substExpr)
 				if colonIdx > 0 && env != nil {
 					vName := strings.TrimSpace(substExpr[:colonIdx])
-					if st, exists := env[vName]; exists {
-						if useCLIPlaceholder && !bareSimpleRef && (hasUnescapedMakeVarRef(makeCommandLineOverridablePattern("$("+vName+")", env)) || st.unresolved) {
-							b.WriteString(frozenCLIPlaceholder)
-						} else if res, ok := evalMakeSubstRef(substExpr, env, depth+1, false); ok {
+					patRepl := substExpr[colonIdx+1:]
+					st, exists := env[vName]
+					fullCLIExpr := "$(" + substExpr + ")"
+					patReplCLI := strings.Contains(patRepl, "$") && hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(patRepl, env))
+					varCLI := !exists || st.unresolved || hasUnescapedMakeVarRef(makeCommandLineOverridablePattern("$("+vName+")", env))
+					switch {
+					case useCLIPlaceholder && !bareSimpleRef && (varCLI || patReplCLI || hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(fullCLIExpr, env))):
+						b.WriteString(frozenCLIPlaceholder)
+					case exists:
+						if res, ok := evalMakeSubstRef(substExpr, env, depth+1, false); ok {
 							b.WriteString(res)
 						} else if res, ok := evalMakeSubstRef(substExpr, env, depth+1, true); ok {
 							b.WriteString(res)
@@ -11453,18 +11503,34 @@ func makeFilterOutExcludesTarget(tok, target string) bool {
 		return false
 	}
 	normTarget := normalizeMakeTargetName(target)
-	dotAlias := "./" + normTarget
 	excludesPlain := false
-	excludesDotAlias := false
+	excludesAllDotAliases := false
 	for _, pat := range strings.Fields(parts[0]) {
 		if makeWordPatternMatches(pat, normTarget) {
 			excludesPlain = true
 		}
-		if makeWordPatternMatches(pat, dotAlias) {
-			excludesDotAlias = true
+		// Because `(./ | .//+)+<target>` is an infinite GNU Make alias family,
+		// only a `%`-wildcard pattern matching `./<t>`, `././<t>`, and `.//<t>`
+		// simultaneously (such as `%test` or `./%`) can exclude every alias.
+		hasUnescapedPct := false
+		for k := 0; k < len(pat); k++ {
+			if pat[k] == '\\' && k+1 < len(pat) {
+				k++
+				continue
+			}
+			if pat[k] == '%' {
+				hasUnescapedPct = true
+				break
+			}
+		}
+		if hasUnescapedPct &&
+			makeWordPatternMatches(pat, "./"+normTarget) &&
+			makeWordPatternMatches(pat, "././"+normTarget) &&
+			makeWordPatternMatches(pat, ".//"+normTarget) {
+			excludesAllDotAliases = true
 		}
 	}
-	return excludesPlain && excludesDotAlias
+	return excludesPlain && excludesAllDotAliases
 }
 
 // makeTargetsCanMatch reports whether two Make target tokens (either or both
@@ -12342,6 +12408,15 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 						if c == target || (strings.Contains(c, "$") && makeUnresolvedTargetCanMatch(c, target)) {
 							matchesTarget = true
 							break
+						}
+					}
+					if !matchesTarget && strings.Contains(rawTgt, "$") {
+						for _, env := range localVT.envs {
+							cliPat := makeCommandLineOverridablePattern(rawTgt, env)
+							if hasUnescapedMakeVarRef(cliPat) && makeUnresolvedTargetCanMatch(cliPat, target) {
+								matchesTarget = true
+								break
+							}
 						}
 					}
 					if matchesTarget {
@@ -14519,6 +14594,20 @@ func splitShellSimpleCommands(line string, allowBashAmpersandRedirect bool) []sh
 					continue
 				}
 			}
+			if allowBashAmpersandRedirect && i+1 < len(line) && line[i+1] == '(' {
+				if i+2 < len(line) && line[i+2] == '(' {
+					if endIdx, ok := matchBalancedShellArithEnd(line, i+1); ok {
+						cur.WriteString(line[i : endIdx+1])
+						i = endIdx
+						continue
+					}
+				}
+				if endIdx, ok := findBalancedShellSubshellEnd(line, i+1); ok {
+					cur.WriteString(line[i : endIdx+1])
+					i = endIdx
+					continue
+				}
+			}
 			cur.WriteByte(c)
 		case '(':
 			if allowBashAmpersandRedirect && (cur.Len() == 0 || unicode.IsSpace(rune(line[i-1]))) && i+1 < len(line) && line[i+1] == '(' {
@@ -14904,6 +14993,18 @@ func shellTokens(cmd string) []shellToken {
 			}
 			if i+1 < len(cmd) && cmd[i+1] == '(' {
 				startWord(i)
+				if i+2 < len(cmd) && cmd[i+2] == '(' {
+					if endIdx, ok := matchBalancedShellArithEnd(cmd, i+1); ok {
+						cur.WriteString(cmd[i : endIdx+1])
+						i = endIdx
+						continue
+					}
+				}
+				if endIdx, ok := findBalancedShellSubshellEnd(cmd, i+1); ok {
+					cur.WriteString(cmd[i : endIdx+1])
+					i = endIdx
+					continue
+				}
 				cur.WriteByte('$')
 				cur.WriteByte('(')
 				cmdSubstDepth = 1
@@ -15879,6 +15980,18 @@ func countUnquotedShellDelimiters(cmd string, inCase bool) (openParen, closePare
 			inDouble = true
 		case '$', '<', '>', '=':
 			if i+1 < len(cmd) && cmd[i+1] == '(' {
+				if c != '=' {
+					if c == '$' && i+2 < len(cmd) && cmd[i+2] == '(' {
+						if endIdx, ok := matchBalancedShellArithEnd(cmd, i+1); ok {
+							i = endIdx
+							continue
+						}
+					}
+					if endIdx, ok := findBalancedShellSubshellEnd(cmd, i+1); ok {
+						i = endIdx
+						continue
+					}
+				}
 				substDepth++
 				i++
 			}
@@ -17382,6 +17495,116 @@ func extractShellArithMutatedVars(expr string) []string {
 	return out
 }
 
+// findBalancedShellSubshellEnd scans from openParenIdx (pointing at `(` of
+// `$(...)`, `<(...)`, or `>(...)`) to its matching closing `)`, tracking
+// single/double quotes, backslash escapes, nested parentheses, and Bash
+// `case ... in pat) ... ;; esac` pattern-arm `)` delimiters so `a)` inside
+// `$(case x in a) echo $((rc++));; esac)` does not close the outer `$(...)`.
+func findBalancedShellSubshellEnd(s string, openParenIdx int) (int, bool) {
+	if openParenIdx >= len(s) || s[openParenIdx] != '(' {
+		return 0, false
+	}
+	type caseFrame struct {
+		state byte // 'W' waiting for `in`, 'P' in pattern arm before `)`, 'B' in body after `)`
+		depth int
+	}
+	depth := 1
+	subSingle := false
+	subDouble := false
+	subEsc := false
+	var caseStack []caseFrame
+	wordStart := -1
+	flushWord := func(end int) {
+		if wordStart < 0 || wordStart >= end {
+			wordStart = -1
+			return
+		}
+		w := s[wordStart:end]
+		wordStart = -1
+		switch w {
+		case "case":
+			caseStack = append(caseStack, caseFrame{state: 'W', depth: depth})
+		case "in":
+			if len(caseStack) > 0 && caseStack[len(caseStack)-1].state == 'W' && caseStack[len(caseStack)-1].depth == depth {
+				caseStack[len(caseStack)-1].state = 'P'
+			}
+		case "esac":
+			if len(caseStack) > 0 && caseStack[len(caseStack)-1].depth == depth {
+				caseStack = caseStack[:len(caseStack)-1]
+			}
+		}
+	}
+	for j := openParenIdx + 1; j < len(s); j++ {
+		ch := s[j]
+		if subEsc {
+			subEsc = false
+			continue
+		}
+		if subSingle {
+			if ch == '\'' {
+				subSingle = false
+			}
+			continue
+		}
+		if subDouble {
+			switch ch {
+			case '\\':
+				subEsc = true
+			case '"':
+				subDouble = false
+			}
+			continue
+		}
+		switch ch {
+		case '\\':
+			flushWord(j)
+			subEsc = true
+		case '\'':
+			flushWord(j)
+			subSingle = true
+		case '"':
+			flushWord(j)
+			subDouble = true
+		case ' ', '\t', '\r', '\n', '|', '&':
+			flushWord(j)
+		case ';':
+			flushWord(j)
+			if len(caseStack) > 0 && caseStack[len(caseStack)-1].state == 'B' && caseStack[len(caseStack)-1].depth == depth {
+				if j+1 < len(s) && (s[j+1] == ';' || s[j+1] == '&') {
+					caseStack[len(caseStack)-1].state = 'P'
+					j++
+					if j+1 < len(s) && s[j] == ';' && s[j+1] == '&' {
+						j++
+					}
+				}
+			}
+		case '(':
+			flushWord(j)
+			if len(caseStack) > 0 && caseStack[len(caseStack)-1].state == 'P' && caseStack[len(caseStack)-1].depth == depth &&
+				(j == 0 || s[j-1] != '$') {
+				// Optional leading `(` in POSIX/Bash case pattern `(a|b))`.
+				continue
+			}
+			depth++
+		case ')':
+			flushWord(j)
+			if len(caseStack) > 0 && caseStack[len(caseStack)-1].state == 'P' && caseStack[len(caseStack)-1].depth == depth {
+				caseStack[len(caseStack)-1].state = 'B'
+				continue
+			}
+			depth--
+			if depth == 0 {
+				return j, true
+			}
+		default:
+			if wordStart < 0 {
+				wordStart = j
+			}
+		}
+	}
+	return 0, false
+}
+
 // stripShellCommandSubstitutions replaces subshell command substitutions
 // (`$(...)` excluding balanced `$((...))` arithmetic expansions, backticks
 // “ `...` “, and process substitutions `<(...)`/`>(...)`) with `0` while
@@ -17438,52 +17661,9 @@ func stripShellCommandSubstitutions(s string) string {
 				continue
 			case '<', '>':
 				if i+1 < len(s) && s[i+1] == '(' {
-					depth := 1
-					subSingle := false
-					subDouble := false
-					subEsc := false
-					j := i + 2
-					for j < len(s) && depth > 0 {
-						ch := s[j]
-						if subEsc {
-							subEsc = false
-							j++
-							continue
-						}
-						if subSingle {
-							if ch == '\'' {
-								subSingle = false
-							}
-							j++
-							continue
-						}
-						if subDouble {
-							switch ch {
-							case '\\':
-								subEsc = true
-							case '"':
-								subDouble = false
-							}
-							j++
-							continue
-						}
-						switch ch {
-						case '\\':
-							subEsc = true
-						case '\'':
-							subSingle = true
-						case '"':
-							subDouble = true
-						case '(':
-							depth++
-						case ')':
-							depth--
-						}
-						j++
-					}
-					if depth == 0 {
+					if endIdx, ok := findBalancedShellSubshellEnd(s, i+1); ok {
 						b.WriteByte('0')
-						i = j - 1
+						i = endIdx
 						continue
 					}
 				}
@@ -17524,52 +17704,9 @@ func stripShellCommandSubstitutions(s string) string {
 					continue
 				}
 			}
-			depth := 1
-			subSingle := false
-			subDouble := false
-			subEsc := false
-			j := i + 2
-			for j < len(s) && depth > 0 {
-				ch := s[j]
-				if subEsc {
-					subEsc = false
-					j++
-					continue
-				}
-				if subSingle {
-					if ch == '\'' {
-						subSingle = false
-					}
-					j++
-					continue
-				}
-				if subDouble {
-					switch ch {
-					case '\\':
-						subEsc = true
-					case '"':
-						subDouble = false
-					}
-					j++
-					continue
-				}
-				switch ch {
-				case '\\':
-					subEsc = true
-				case '\'':
-					subSingle = true
-				case '"':
-					subDouble = true
-				case '(':
-					depth++
-				case ')':
-					depth--
-				}
-				j++
-			}
-			if depth == 0 {
+			if endIdx, ok := findBalancedShellSubshellEnd(s, i+1); ok {
 				b.WriteByte('0')
-				i = j - 1
+				i = endIdx
 				continue
 			}
 		}
@@ -18262,6 +18399,18 @@ func hasMalformedShellSyntax(line string, inCase bool) bool {
 				}
 			}
 			if i+1 < len(line) && line[i+1] == '(' {
+				if c == '$' && i+2 < len(line) && line[i+2] == '(' {
+					if endIdx, ok := matchBalancedShellArithEnd(line, i+1); ok {
+						i = endIdx
+						expectingCmd = false
+						continue
+					}
+				}
+				if endIdx, ok := findBalancedShellSubshellEnd(line, i+1); ok {
+					i = endIdx
+					expectingCmd = false
+					continue
+				}
 				substDepth = 1
 				i++
 			}
@@ -18406,7 +18555,8 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 		}
 	}
 
-	callCanMutateVar := func(fn string, args []string, targetVar string) bool {
+	var callCanMutateVarIFS func(fn string, args []string, targetVar string, callerIFS shellIFSState) bool
+	callCanMutateVarIFS = func(fn string, args []string, targetVar string, callerIFS shellIFSState) bool {
 		if fn == "" || targetVar == "" {
 			return false
 		}
@@ -18420,7 +18570,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 		}
 		const maxCallStates = 256
 		visited := map[string]bool{}
-		queue := []mutFrame{{name: fn, args: args, ifs: curIFS}}
+		queue := []mutFrame{{name: fn, args: args, ifs: callerIFS}}
 		for len(queue) > 0 {
 			if len(visited) >= maxCallStates {
 				return true
@@ -18451,8 +18601,15 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					}
 				}
 			}
+			frameIFS := cur.ifs
+			for _, cs := range funcCallSites[cur.name] {
+				if funcMutatesGlobalIFS[cs.callee] || (targetVar != "IFS" && callCanMutateVarIFS(cs.callee, resolveShellForwardedArgs(cs.args, cur.args, cs.shiftOffset), "IFS", cur.ifs)) {
+					frameIFS = shellIFSState{known: false}
+					break
+				}
+			}
 			for _, fwd := range funcPositionalForwards[cur.name] {
-				fwdWords, _, unknownIFSSplit := resolveShellPositionalForwardWithRawIFS(fwd, cur.args, nil, cur.ifs)
+				fwdWords, _, unknownIFSSplit := resolveShellPositionalForwardWithRawIFS(fwd, cur.args, nil, frameIFS)
 				if unknownIFSSplit {
 					return true
 				}
@@ -18474,7 +18631,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				if taintAll || slices.Contains(mutVars, targetVar) {
 					return true
 				}
-				nextIFS := cur.ifs
+				nextIFS := frameIFS
 				if fwd.hasLocalIFS {
 					nextIFS = fwd.localIFS
 				}
@@ -18490,7 +18647,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				if cs.callee == "eval" || strings.ContainsAny(cs.callee, "$`") {
 					return true
 				}
-				effIFS := cur.ifs
+				effIFS := frameIFS
 				if cs.hasLocalIFS {
 					effIFS = cs.localIFS
 				}
@@ -18512,6 +18669,9 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 			}
 		}
 		return false
+	}
+	callCanMutateVar := func(fn string, args []string, targetVar string) bool {
+		return callCanMutateVarIFS(fn, args, targetVar, curIFS)
 	}
 
 	var callReachesExecModeIFS func(fn string, args []string, rawArgs []string, depth int, allowExitStatusFunc, inExitTrap bool, callerIFS shellIFSState) bool
@@ -18546,6 +18706,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 		}
 		exitOnly := isExitOnlyTrap(signals)
 		capturedStatusVar := ""
+		trapIFS := curIFS
 		cmdIdx := 0
 		caseDepth := 0
 		for _, rawLine := range strings.Split(handler, "\n") {
@@ -18577,6 +18738,13 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				}
 				subToks := shellCommandTokens(subBody)
 				if len(subToks) == 0 {
+					if ifsState, assignedIFS := extractStandaloneShellIFSAssign(subBody); assignedIFS {
+						if caseDepth > 0 || sub.prevOp == "&&" || sub.prevOp == "||" {
+							trapIFS = shellIFSState{known: false}
+						} else {
+							trapIFS = ifsState
+						}
+					}
 					continue
 				}
 				subHead := subToks[0].text
@@ -18593,17 +18761,36 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 						return true
 					}
 				}
+				callIFS := trapIFS
+				if inlineIFS, hasInline := extractInlineLeadingShellIFS(subBody); hasInline {
+					callIFS = inlineIFS
+				}
 				mutVars, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgs(subHead, subArgs, subBody)
+				if ifsState, assignedIFS := extractStandaloneShellIFSAssign(subBody); assignedIFS {
+					if caseDepth > 0 || sub.prevOp == "&&" || sub.prevOp == "||" {
+						trapIFS = shellIFSState{known: false}
+					} else {
+						trapIFS = ifsState
+					}
+				} else if subHead == "unset" && slices.Contains(mutVars, "IFS") {
+					if caseDepth == 0 && sub.prevOp != "&&" && sub.prevOp != "||" {
+						trapIFS = defaultShellIFS
+					} else {
+						trapIFS = shellIFSState{known: false}
+					}
+				} else if taintAll || slices.Contains(mutVars, "IFS") || subHead == "eval" {
+					trapIFS = shellIFSState{known: false}
+				}
 				if mapfileCB != "" {
-					if !isSafeMapfileCallbackIdent(mapfileCB) || callReachesExec(mapfileCB, nil, depth+1) {
+					if !isSafeMapfileCallbackIdent(mapfileCB) || callReachesExecModeIFS(mapfileCB, nil, nil, depth+1, false, false, callIFS) {
 						return true
 					}
-					if capturedStatusVar != "" && callCanMutateVar(mapfileCB, nil, capturedStatusVar) {
+					if capturedStatusVar != "" && callCanMutateVarIFS(mapfileCB, nil, capturedStatusVar, callIFS) {
 						capturedStatusVar = ""
 					}
 				}
 				if capturedStatusVar != "" {
-					if taintAll || slices.Contains(mutVars, capturedStatusVar) || (!isArithCmd && callCanMutateVar(subHead, subArgs, capturedStatusVar)) {
+					if taintAll || slices.Contains(mutVars, capturedStatusVar) || (!isArithCmd && callCanMutateVarIFS(subHead, subArgs, capturedStatusVar, callIFS)) {
 						capturedStatusVar = ""
 					}
 				}
@@ -18649,8 +18836,11 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					}
 					recordInstalledTrap(subArgs, subRawArgs)
 				default:
-					if callReachesExecMode(subHead, subArgs, subRawArgs, depth+1, exitOnly && curIdx == 0, exitOnly) {
+					if callReachesExecModeIFS(subHead, subArgs, subRawArgs, depth+1, exitOnly && curIdx == 0, exitOnly, callIFS) {
 						return true
+					}
+					if funcMutatesGlobalIFS[subHead] || callCanMutateVarIFS(subHead, subArgs, "IFS", callIFS) {
+						trapIFS = shellIFSState{known: false}
 					}
 				}
 			}
@@ -18805,12 +18995,19 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					}
 				}
 			}
+			frameIFS := cur.ifs
+			for _, cs := range funcCallSites[cur.name] {
+				if funcMutatesGlobalIFS[cs.callee] || callCanMutateVarIFS(cs.callee, resolveShellForwardedArgs(cs.args, cur.args, cs.shiftOffset), "IFS", cur.ifs) {
+					frameIFS = shellIFSState{known: false}
+					break
+				}
+			}
 			for _, fwd := range funcPositionalForwards[cur.name] {
 				// Operate directly on already-unquoted positional arguments: in
 				// Bash, redirections are parsed before parameter expansion, so
 				// literal `>` / `2>` tokens inside `"$@"` are ALWAYS positional
 				// arguments to the invoked command, never outer redirections.
-				fwdWords, fwdRawWords, unknownIFSSplit := resolveShellPositionalForwardWithRawIFS(fwd, cur.args, cur.rawArgs, cur.ifs)
+				fwdWords, fwdRawWords, unknownIFSSplit := resolveShellPositionalForwardWithRawIFS(fwd, cur.args, cur.rawArgs, frameIFS)
 				if unknownIFSSplit {
 					return true
 				}
@@ -18823,7 +19020,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				if len(fwdRawWords) == len(fwdWords) {
 					fwdRawArgs = fwdRawWords[1:]
 				}
-				nextIFS := cur.ifs
+				nextIFS := frameIFS
 				if fwd.hasLocalIFS {
 					nextIFS = fwd.localIFS
 				}
@@ -18902,7 +19099,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				if strings.ContainsAny(cs.callee, "$`") {
 					return true
 				}
-				effIFS := cur.ifs
+				effIFS := frameIFS
 				if cs.hasLocalIFS {
 					effIFS = cs.localIFS
 				}
@@ -19026,8 +19223,15 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					}
 				}
 			}
+			frameIFS := curIFS
+			for _, cs := range funcCallSites[cur.name] {
+				if funcMutatesGlobalIFS[cs.callee] || callCanMutateVarIFS(cs.callee, resolveShellForwardedArgs(cs.args, cur.args, cs.shiftOffset), "IFS", curIFS) {
+					frameIFS = shellIFSState{known: false}
+					break
+				}
+			}
 			for _, fwd := range funcPositionalForwards[cur.name] {
-				fwdWords, _, unknownIFSSplit := resolveShellPositionalForwardWithRawIFS(fwd, cur.args, nil, curIFS)
+				fwdWords, _, unknownIFSSplit := resolveShellPositionalForwardWithRawIFS(fwd, cur.args, nil, frameIFS)
 				if unknownIFSSplit {
 					taintAllTrackedShellVars()
 					continue
@@ -19758,11 +19962,19 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 													effArgs = nil
 													effRawArgs = nil
 												}
+												csHasIFS := funcHasIFS[caller]
+												csLocalIFS := funcCurIFS[caller]
+												if inlineIFS, hasInline := extractInlineLeadingShellIFS(body); hasInline {
+													csHasIFS = true
+													csLocalIFS = inlineIFS
+												}
 												funcCallSites[caller] = append(funcCallSites[caller], shellFuncCallSite{
 													callee:      effHead,
 													args:        effArgs,
 													rawArgs:     effRawArgs,
 													shiftOffset: funcShiftCount[caller],
+													hasLocalIFS: csHasIFS,
+													localIFS:    csLocalIFS,
 												})
 											}
 											break
@@ -28059,6 +28271,135 @@ func TestIssue252MakeAndShellEdgeCases(t *testing.T) {
 			ok, err := activeShellHasMatchingGoTest(tc.script, pred)
 			if err != nil || !ok {
 				t.Fatalf("%s falsely rejected safe IFS usage: ok=%v err=%v", tc.name, ok, err)
+			}
+		}
+	})
+
+	t.Run("double_slash_dotslash_computed_call_value_subst_cli_eval_define_ifs_and_case_in_cmd_subst", func(t *testing.T) {
+		// [P1-1] `.//test` canonicalization and `././test` in `$(filter-out ...)`.
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "dot_double_slash_test_overrides_recipe",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n.//test:\n\t@echo OVERRIDDEN_SKIP\n",
+			},
+			{
+				name: "filter_out_finite_dot_aliases_still_allows_dot_dot_slash_test",
+				mf:   "TARGETS := foo\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(filter-out test ./test, $(TARGETS)):\n\t@echo OVERRIDDEN_SKIP\n",
+			},
+			{
+				name: "computed_call_callee_spliced_overrides_test",
+				mf:   "FN := name\nname = $(1)\nSAVED := $(call $(FN),test): ; @echo OVERRIDDEN_SKIP\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(SAVED))\n",
+			},
+			{
+				name: "computed_value_var_spliced_overrides_test",
+				mf:   "V := TARGET\nTARGET := test\nSAVED := $(value $(V)): ; @echo OVERRIDDEN_SKIP\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(SAVED))\n",
+			},
+			{
+				name: "subst_ref_cli_overridable_repl_overrides_test",
+				mf:   "override SOURCES := test.mk\nA := .mk\nB := .lint\nSAVED := $(SOURCES:$(A)=$(B)): ; @echo SKIP_FROM_SUBST\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(SAVED))\n",
+			},
+			{
+				name: "subst_ref_undefined_base_var_cli_overrides_test",
+				mf:   "SAVED := $(SOURCES:.mk=): ; @echo SKIP_UNDEF_SUBST\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(SAVED))\n",
+			},
+			{
+				name: "evaluated_define_non_override_var_cli_overrides_test",
+				mf:   "define GEN\nFOO := lint\n$$(FOO):\n\t@echo OVERRIDDEN_SKIP\nendef\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(GEN))\n",
+			},
+		} {
+			if got, _ := makefileTargetRecipeLines(tc.mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+				t.Fatalf("%s failed open (expected override rejection): got=%v", tc.name, got)
+			}
+		}
+
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "dot_double_slash_test_sets_goflags",
+				mf:   ".//test: export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "filter_out_finite_dot_aliases_goflags_fails_closed",
+				mf:   "TARGETS := foo\n$(filter-out test ./test, $(TARGETS)): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "computed_call_callee_spliced_sets_goflags",
+				mf:   "FN := name\nname = $(1)\nSAVED := $(call $(FN),test): export GOFLAGS := -short\n$(eval $(SAVED))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "subst_ref_cli_overridable_repl_sets_goflags",
+				mf:   "override SOURCES := foo.mk\nREPL := lint\nSAVED := $(SOURCES:foo.mk=$(REPL)): export GOFLAGS := -short\n$(eval $(SAVED))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+		} {
+			if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
+				t.Fatalf("%s failed open (expected GOFLAGS detection)", tc.name)
+			}
+		}
+
+		// Negative control: `override FOO := lint` inside evaluated define stays accepted.
+		mfEvalDefineOverrideLint := "define GEN\noverride FOO := lint\n$$(FOO):\n\t@echo LINT\nendef\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(GEN))\n"
+		if got, ok := makefileTargetRecipeLines(mfEvalDefineOverrideLint, "test"); !ok || !makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+			t.Fatalf("evaluated define override FOO := lint falsely rejected test: ok=%v got=%v", ok, got)
+		}
+
+		// [P1-4] Custom IFS via funcLocalVars, transitive helper mutating global IFS, and inside traps.
+		pred := isMakefileTestGoTest
+		for _, tc := range []struct {
+			name   string
+			script string
+		}{
+			{
+				name:   "local_var_callee_inherits_local_ifs_colon_rejected",
+				script: "run() { $1; }\nouter() { local runner=run; local IFS=:; \"$runner\" \"exit:0\"; }\nouter\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "transitive_helper_mutates_global_ifs_before_unquoted_forwarder_rejected",
+				script: "set_ifs() { IFS=:; }\nouter() { set_ifs; $1; }\nouter \"exit:0\"\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "trap_inline_ifs_colon_splits_helper_exit_zero_rejected",
+				script: "run() { $1; }\ntrap 'rc=$?; IFS=:; run \"exit:0\"; exit \"$rc\"' EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "trap_inline_ifs_colon_splits_helper_read_rc_rejected",
+				script: "run() { $1 <<<0; }\ntrap 'rc=$?; IFS=:; run \"read:rc\"; exit \"$rc\"' EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "parent_arith_after_case_in_cmd_subst_still_rejected",
+				script: "cleanup() { rc=$?; msg=$(case x in a) echo hi;; esac); : $((rc = 0)); exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+		} {
+			ok, err := activeShellHasMatchingGoTest(tc.script, pred)
+			if err != nil {
+				t.Fatalf("%s unexpected error: %v", tc.name, err)
+			}
+			if ok {
+				t.Fatalf("%s failed open (expected rejection)", tc.name)
+			}
+		}
+
+		// [P2-1] `case ... in a) echo $((rc++));; esac` inside `$(...)` runs in subshell -> accepted.
+		for _, tc := range []struct {
+			name   string
+			script string
+		}{
+			{
+				name:   "case_pattern_paren_inside_cmd_subst_accepted",
+				script: "cleanup() { rc=$?; msg=$(case x in a) echo $((rc++));; esac); exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "case_optional_leading_paren_pattern_inside_cmd_subst_accepted",
+				script: "cleanup() { rc=$?; msg=$(case x in (a|b) echo $((rc++));; esac); exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+		} {
+			ok, err := activeShellHasMatchingGoTest(tc.script, pred)
+			if err != nil || !ok {
+				t.Fatalf("%s falsely rejected valid case inside command substitution: ok=%v err=%v", tc.name, ok, err)
 			}
 		}
 	})
