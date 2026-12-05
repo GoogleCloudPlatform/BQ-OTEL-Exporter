@@ -74278,6 +74278,237 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			)
 		})
 	})
+
+	t.Run("round10_review_regressions", func(t *testing.T) {
+		slackHost := strings.Join([]string{"hooks", "slack", "com"}, ".")
+		slackSecretPath := strings.Join([]string{"", "services", "T00000000", "B00000000", strings.Repeat("X", 24)}, "/")
+		slackURL := "https://" + slackHost + slackSecretPath
+		slackURLEsc := strings.ReplaceAll(slackURL, "/", `\/`)
+		slackPathEsc := strings.ReplaceAll(slackSecretPath, "/", `\/`)
+		slackRedactedURL := "https://" + slackHost + "/services/[REDACTED]"
+		slackRedactedURLEsc := strings.ReplaceAll(slackRedactedURL, "/", `\/`)
+
+		discordHost := strings.Join([]string{"discord", "com"}, ".")
+		discordLegacyHost := strings.Join([]string{"discordapp", "com"}, ".")
+		discordPath := strings.Join([]string{"", "api", "webhooks", "123456789012345678", "AbCdEfGhIjKlMnOpQrStUvWxYz"}, "/")
+		discordV10Path := strings.Join([]string{"", "api", "v10", "webhooks", "123456789012345678", "AbCdEfGhIjKlMnOpQrStUvWxYz"}, "/")
+		discordV9Path := strings.Join([]string{"", "api", "v9", "webhooks", "123456789012345678", "AbCdEfGhIjKlMnOpQrStUvWxYz"}, "/")
+		discordURL := "https://" + discordHost + discordPath
+		discordV10URL := "https://" + discordHost + discordV10Path
+		discordV10URLEsc := strings.ReplaceAll(discordV10URL, "/", `\/`)
+		discordV9URL := "https://" + discordLegacyHost + discordV9Path
+
+		teamsHost := strings.Join([]string{"contoso", "webhook", "office", "com"}, ".")
+		teamsPath := strings.Join([]string{"", "webhookb2", "a1b2c3d4", "IncomingWebhook", "secret999"}, "/")
+		teamsURL := "https://" + teamsHost + teamsPath
+		teamsURLEsc := strings.ReplaceAll(teamsURL, "/", `\/`)
+
+		pdHost := strings.Join([]string{"events", "pagerduty", "com"}, ".")
+		pdPath := strings.Join([]string{"", "integration", "0123456789abcdef0123456789abcdef", "enqueue"}, "/")
+		pdURL := "https://" + pdHost + pdPath
+		pdURLEsc := strings.ReplaceAll(pdURL, "/", `\/`)
+		pdURLDoubleEsc := strings.ReplaceAll(pdURL, "/", `\\/`)
+
+		zapierHost := strings.Join([]string{"hooks", "zapier", "com"}, ".")
+		zapierPath := strings.Join([]string{"", "hooks", "catch", "12345", "abcdef98765"}, "/")
+		zapierURLEsc := strings.ReplaceAll("https://"+zapierHost+zapierPath, "/", `\/`)
+
+		t.Run("finding1_webhook_urls_in_retained_uris_without_equals", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"slack_discord_teams_webhook_paths_masked_in_retained_uris_while_benign_urls_preserved",
+				`level=warn authorization=denied response=403 uri="`+slackURL+`" component=bq`+"\n"+
+					"level=warn authorization=denied response=403 uri="+slackURL+" component=bq\n"+
+					`level=warn authorization=denied response=403 uri="`+discordURL+`" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="`+discordV10URL+`" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="`+discordV9URL+`" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="`+teamsURL+`" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="`+pdURL+`" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="`+slackSecretPath+`" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="`+discordPath+`" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="`+discordV10Path+`" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="`+teamsPath+`" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="`+zapierPath+`" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="`+pdPath+`" component=bq`+"\n"+
+					`level=info authorization=denied response=403 uri="/services/health" component=bq`+"\n"+
+					`{"level":"warn","authorization":"denied","response":403,"uri":"`+slackURL+`","component":"bq"}`+"\n"+
+					`{"level":"warn","uri":"`+discordURL+`","component":"bq"}`+"\n"+
+					`{"level":"warn","uri":"`+slackURLEsc+`","component":"bq"}`+"\n"+
+					`{"level":"warn","uri":"`+discordV10URLEsc+`","component":"bq"}`+"\n"+
+					`{"level":"warn","uri":"`+pdURLEsc+`","component":"bq"}`+"\n"+
+					`{"level":"warn","uri":"`+teamsURLEsc+`","component":"bq"}`+"\n"+
+					`{"level":"warn","uri":"`+zapierURLEsc+`","component":"bq"}`+"\n"+
+					`{"level":"warn","uri":"`+slackPathEsc+`","component":"bq"}`+"\n"+
+					`{"level":"info","uri":"\/services\/health","component":"bq"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"`+slackURL+`\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"`+slackURLEsc+`\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"`+pdURLDoubleEsc+`\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"`+slackSecretPath+`\" component=bq"}`+"\n"+
+					`level=info authorization=denied response=403 uri="https://auth.example.com/verify" component=bq`+"\n",
+				`level=warn authorization=[REDACTED] response=403 uri="`+slackRedactedURL+`" component=bq`+"\n"+
+					"level=warn authorization=[REDACTED] response=403 uri="+slackRedactedURL+" component=bq\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://`+discordHost+`/api/webhooks/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://`+discordHost+`/api/v10/webhooks/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://`+discordLegacyHost+`/api/v9/webhooks/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://`+teamsHost+`/webhookb2/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://`+pdHost+`/integration/[REDACTED]/enqueue" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/services/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/api/webhooks/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/api/v10/webhooks/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/webhookb2/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/hooks/catch/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/integration/[REDACTED]/enqueue" component=bq`+"\n"+
+					`level=info authorization=[REDACTED] response=403 uri="/services/health" component=bq`+"\n"+
+					`{"level":"warn","authorization":"[REDACTED]","response":403,"uri":"`+slackRedactedURL+`","component":"bq"}`+"\n"+
+					`{"level":"warn","uri":"https://`+discordHost+`/api/webhooks/[REDACTED]","component":"bq"}`+"\n"+
+					`{"level":"warn","uri":"`+slackRedactedURLEsc+`","component":"bq"}`+"\n"+
+					`{"level":"warn","uri":"https:\/\/`+discordHost+`\/api\/v10\/webhooks\/[REDACTED]","component":"bq"}`+"\n"+
+					`{"level":"warn","uri":"https:\/\/`+pdHost+`\/integration\/[REDACTED]\/enqueue","component":"bq"}`+"\n"+
+					`{"level":"warn","uri":"https:\/\/`+teamsHost+`\/webhookb2\/[REDACTED]","component":"bq"}`+"\n"+
+					`{"level":"warn","uri":"https:\/\/`+zapierHost+`\/hooks\/catch\/[REDACTED]","component":"bq"}`+"\n"+
+					`{"level":"warn","uri":"\/services\/[REDACTED]","component":"bq"}`+"\n"+
+					`{"level":"info","uri":"\/services\/health","component":"bq"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"`+slackRedactedURL+`\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"`+slackRedactedURLEsc+`\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"https:\\/\\/`+pdHost+`\\/integration\\/[REDACTED]\\/enqueue\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"/services/[REDACTED]\" component=bq"}`+"\n"+
+					`level=info authorization=[REDACTED] response=403 uri="https://auth.example.com/verify" component=bq`,
+			)
+		})
+
+		t.Run("finding2_samlart_influxdb_up_pair_and_credential_shaped_query_values", func(t *testing.T) {
+			jwtTok := strings.Join([]string{"eyJhbGciOiJFUzI1NiJ9", "eyJzdWIiOiJ1c2VyIn0", "sig"}, ".")
+			liveKey := strings.Join([]string{"sk", "live", "9988776655"}, "_")
+			assertExactParity(
+				t,
+				"samlart_influxdb_up_pair_and_secret_shaped_unlisted_params_masked_while_pagination_p_preserved",
+				`level=warn authorization=denied response=403 uri="/sso/acs?SAMLart=AAQAAMFbLinlXaCM%2BFIxiGnWDmtNRWjj333&state=ok" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/query?db=metrics&u=admin&p=InfluxPass99&q=SELECT" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/query?p=InfluxPass99&u=admin&db=metrics" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/query?u=admin;p=InfluxPass99" component=bq`+"\n"+
+					`{"uri":"/query?u=admin\u0026p=InfluxPass99"}`+"\n"+
+					`{"uri":"/sso/acs?SAMLart=AAQAAMFbLinlXaCM"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"/query?u=admin&p=InfluxPass99\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"/sso/acs?SAMLart=AAQAAMFbLinlXaCM\" component=bq"}`+"\n"+
+					`level=warn uri="/cb?custom=`+jwtTok+`&x=`+liveKey+`&grant=a1b2c3d4e5f60718293a4b5c&state=ok&status_code=403&p=2" component=bq`+"\n"+
+					`{"msg":"level=warn uri=\"/cb?custom=`+jwtTok+`&x=`+liveKey+`&p=2\" component=bq"}`+"\n"+
+					`level=info uri="/search?q=otel&p=2&page=2&retry_count=3" component=bq`+"\n",
+				`level=warn authorization=[REDACTED] response=403 uri="/sso/acs?SAMLart=[REDACTED]&state=ok" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/query?db=metrics&u=admin&p=[REDACTED]&q=SELECT" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/query?p=[REDACTED]&u=admin&db=metrics" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/query?u=admin;p=[REDACTED]" component=bq`+"\n"+
+					`{"uri":"/query?u=admin\u0026p=[REDACTED]"}`+"\n"+
+					`{"uri":"/sso/acs?SAMLart=[REDACTED]"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"/query?u=admin&p=[REDACTED]\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"/sso/acs?SAMLart=[REDACTED]\" component=bq"}`+"\n"+
+					`level=warn uri="/cb?custom=[REDACTED]&x=[REDACTED]&grant=[REDACTED]&state=ok&status_code=403&p=2" component=bq`+"\n"+
+					`{"msg":"level=warn uri=\"/cb?custom=[REDACTED]&x=[REDACTED]&p=2\" component=bq"}`+"\n"+
+					`level=info uri="/search?q=otel&p=2&page=2&retry_count=3" component=bq`,
+			)
+		})
+
+		t.Run("finding3_multi_word_pin_failure_phrases_veto_numeric_tokens", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"multi_word_pin_failure_phrases_override_rate_limit_while_prompt_usage_and_pin_count_behave_consistently",
+				`level=warn msg="PIN is incorrect" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn msg="PIN was invalid" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn msg="PIN has expired" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn msg="PIN does not match" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn msg="PIN check failed" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn msg="PIN could not be verified" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn msg="the PIN you entered is incorrect" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn msg="PIN provided is invalid" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn msg="the PIN that you supplied is incorrect" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn msg="did not match PIN" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn msg="does not match the PIN" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn msg="invalid user PIN" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn msg="wrong 6-digit PIN" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`{"level":"warn","msg":"PIN is incorrect","rate_limit_remaining":4,"tokens_note":"tokens=624831"}`+"\n"+
+					"level=info pin_count=4 tokens=1500\n"+
+					"level=info event=prompt_usage pin_count=4 tokens=1500\n"+
+					"event=prompt_usage rate_limit_remaining=4 tokens=1500\n",
+				`level=warn msg="PIN is incorrect" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="PIN was invalid" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="PIN has expired" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="PIN does not match" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="PIN check failed" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="PIN could not be verified" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="the PIN you entered is incorrect" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="PIN provided is invalid" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="the PIN that you supplied is incorrect" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="did not match PIN" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="does not match the PIN" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="invalid user PIN" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="wrong 6-digit PIN" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`{"level":"warn","msg":"PIN is incorrect","rate_limit_remaining":4,"tokens_note":"tokens=624831"}`+"\n"+
+					"level=info pin_count=4 tokens=[REDACTED]\n"+
+					"level=info event=prompt_usage pin_count=4 tokens=1500\n"+
+					"event=prompt_usage rate_limit_remaining=4 tokens=1500",
+			)
+		})
+
+		t.Run("finding4_rfc3986_uri_punctuation_userinfo_paren_and_quoted_apostrophe", func(t *testing.T) {
+			slackQuoteURL := "https://" + slackHost + strings.Join([]string{"", "services", "T00000000", "B00000000", `sec"Only42`}, "/")
+			assertExactParity(
+				t,
+				"rfc3986_subdelims_paren_and_apostrophe_masked_without_leaking_tails_or_swallowing_outer_delims",
+				"level=warn url=https://user:p)ss@host/path component=bq\n"+
+					"level=warn msg=\"see (https://user:pass@host/path) and (https://user:p)ss@host)\" component=bq\n"+
+					`level=warn uri="https://user:p'ss@host/path" component=bq`+"\n"+
+					`level=warn uri="https://host/?password=sec'Only42" component=bq`+"\n"+
+					`level=warn uri='https://host/?password=sec"Only42' component=bq`+"\n"+
+					`level=warn uri='`+slackQuoteURL+`' component=bq`+"\n"+
+					`{"uri":"https://host/?password=sec'Only42"}`+"\n"+
+					`{"msg":"level=warn uri=\"https://host/?password=sec'Only42\" component=bq"}`+"\n"+
+					`level=warn msg="failed on 'https://host/?password=sec' next=1" component=bq`+"\n",
+				"level=warn url=https://user:[REDACTED]@host/path component=bq\n"+
+					"level=warn msg=\"see (https://user:[REDACTED]@host/path) and (https://user:[REDACTED]@host)\" component=bq\n"+
+					`level=warn uri="https://user:[REDACTED]@host/path" component=bq`+"\n"+
+					`level=warn uri="https://host/?password=[REDACTED]" component=bq`+"\n"+
+					`level=warn uri='https://host/?password=[REDACTED]' component=bq`+"\n"+
+					`level=warn uri='`+slackRedactedURL+`' component=bq`+"\n"+
+					`{"uri":"https://host/?password=[REDACTED]"}`+"\n"+
+					`{"msg":"level=warn uri=\"https://host/?password=[REDACTED]\" component=bq"}`+"\n"+
+					`level=warn msg="failed on 'https://host/?password=[REDACTED]' next=1" component=bq`,
+			)
+		})
+
+		t.Run("smaller_a_direct_colon_trailing_logfmt_screens_jwt_and_secret_values", func(t *testing.T) {
+			jwtTok := strings.Join([]string{"eyJhbGciOiJFUzI1NiJ9", "eyJzdWIiOiJ1c2VyIn0", "sig"}, ".")
+			liveSecret := strings.Join([]string{"sk", "live", "secret", "12345"}, "_")
+			assertExactParity(
+				t,
+				"direct_colon_trailing_logfmt_redacts_jwt_and_secret_values_while_preserving_benign_tags",
+				"X-Api-Key: note="+jwtTok+"\n"+
+					"X-Goog-Iap-Jwt-Assertion: note="+jwtTok+"\n"+
+					`X-Api-Key: note="`+jwtTok+`"`+"\n"+
+					"X-Api-Key: note="+liveSecret+"\n"+
+					"X-Api-Key: note=sec123\n"+
+					"X-Api-Key: custom_tag=foo note="+jwtTok+" component=bq\n"+
+					"X-Api-Key: custom_tag=foo note=9f8e7d6c5b4a392817263544 component=bq\n"+
+					`X-Api-Key: custom_tag="foo" note=`+jwtTok+" component=bq\n"+
+					`X-Api-Key: custom_tag="foo bar" note="`+jwtTok+`" component=bq`+"\n"+
+					"X-Goog-Iap-Jwt-Assertion:  component=bq\n"+
+					"X-Api-Key:  duration_ms=18\n"+
+					"X-Api-Key: custom_tag=foo component=bq\n"+
+					`X-Api-Key: custom_tag="foo bar" component=bq`+"\n",
+				"X-Api-Key: [REDACTED]\n"+
+					"X-Goog-Iap-Jwt-Assertion: [REDACTED]\n"+
+					"X-Api-Key: [REDACTED]\n"+
+					"X-Api-Key: [REDACTED]\n"+
+					"X-Api-Key: [REDACTED]\n"+
+					"X-Api-Key: custom_tag=foo note=[REDACTED] component=bq\n"+
+					"X-Api-Key: custom_tag=foo note=[REDACTED] component=bq\n"+
+					`X-Api-Key: custom_tag="foo" note=[REDACTED] component=bq`+"\n"+
+					`X-Api-Key: custom_tag="foo bar" note="[REDACTED]" component=bq`+"\n"+
+					"X-Goog-Iap-Jwt-Assertion:  component=bq\n"+
+					"X-Api-Key:  duration_ms=18\n"+
+					"X-Api-Key: custom_tag=foo component=bq\n"+
+					`X-Api-Key: custom_tag="foo bar" component=bq`,
+			)
+		})
+	})
 }
 
 var raceDetectorEnabled = func() bool {
