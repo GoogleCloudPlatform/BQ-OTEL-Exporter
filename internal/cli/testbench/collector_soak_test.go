@@ -75551,6 +75551,252 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			)
 		})
 	})
+
+	t.Run("round15_review_regressions", func(t *testing.T) {
+		t.Run("blocking1_jdbc_semicolon_properties_after_host_port", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"jdbc_sqlserver_db2_and_bare_semicolon_uri_passwords_redacted_while_non_uri_semicolon_preserved",
+				`authorization=denied uri="jdbc:sqlserver://db.example.invalid:1433;user=reader;password=sample-only"`+"\n"+
+					`level=warn authorization=denied response=403 uri="jdbc:sqlserver://db.example.invalid;databaseName=app;password=secret99;trustStorePassword=tspw1;keyStorePassword=kspw2;accessToken=at1234" component=bq`+"\n"+
+					`level=warn uri="jdbc:jtds:sqlserver://db.example.invalid:1433;user=reader;password=jtdsPass99" component=bq`+"\n"+
+					`level=warn uri="jdbc:db2://host:50000/db:user=u;password=db2Pass99;" component=bq`+"\n"+
+					`level=warn uri="jdbc:db2://host:50000/db:password=db2PassFirst;user=u;" component=bq`+"\n"+
+					`level=warn uri="jdbc:informix-sqli://host:1526/db:informixserver=s;user=u;password=ifxPass99" component=bq`+"\n"+
+					`level=warn uri=sqlserver://db.example.invalid:1433;user=reader;password=bareSqlPass component=bq`+"\n"+
+					`{"uri":"jdbc:sqlserver://db.example.invalid:1433;user=reader;password=jsonJdbcPass"}`+"\n"+
+					`{"msg":"authorization=denied uri=\"jdbc:sqlserver://db.example.invalid:1433;user=reader;password=msgJdbcPass\""}`+"\n"+
+					`{"msg":"level=warn uri=\"jdbc:db2://host:50000/db:password=msgDb2Pass;user=u;\" component=bq"}`+"\n"+
+					`level=info msg="https://example.com:443; status=200" component=bq`+"\n",
+				`authorization=[REDACTED] uri="jdbc:sqlserver://db.example.invalid:1433;user=reader;password=[REDACTED]"`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="jdbc:sqlserver://db.example.invalid;databaseName=app;password=[REDACTED];trustStorePassword=[REDACTED];keyStorePassword=[REDACTED];accessToken=[REDACTED]" component=bq`+"\n"+
+					`level=warn uri="jdbc:jtds:sqlserver://db.example.invalid:1433;user=reader;password=[REDACTED]" component=bq`+"\n"+
+					`level=warn uri="jdbc:db2://host:50000/db:user=u;password=[REDACTED];" component=bq`+"\n"+
+					`level=warn uri="jdbc:db2://host:50000/db:password=[REDACTED];user=u;" component=bq`+"\n"+
+					`level=warn uri="jdbc:informix-sqli://host:1526/db:informixserver=s;user=u;password=[REDACTED]" component=bq`+"\n"+
+					`level=warn uri=sqlserver://db.example.invalid:1433;user=reader;password=[REDACTED] component=bq`+"\n"+
+					`{"uri":"jdbc:sqlserver://db.example.invalid:1433;user=reader;password=[REDACTED]"}`+"\n"+
+					`{"msg":"authorization=[REDACTED] uri=\"jdbc:sqlserver://db.example.invalid:1433;user=reader;password=[REDACTED]\""}`+"\n"+
+					`{"msg":"level=warn uri=\"jdbc:db2://host:50000/db:password=[REDACTED];user=u;\" component=bq"}`+"\n"+
+					`level=info msg="https://example.com:443; status=200" component=bq`,
+			)
+		})
+
+		t.Run("blocking2_passwordless_and_email_code_veto_rate_limit", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"passwordless_email_code_and_auth_codes_override_rate_limit_while_status_exit_error_codes_preserved",
+				`event=passwordless msg="email code delivered" rate_limit_remaining=4 tokens=482731`+"\n"+
+					`level=info msg="email code delivered" rate_limit_remaining=4 tokens=482731`+"\n"+
+					`level=info msg="sms code sent" rate_limit_remaining=4 tokens=482731`+"\n"+
+					`level=info msg="voice code delivered" rate_limit_remaining=4 tokens=482731`+"\n"+
+					`level=info msg="phone code verified" rate_limit_remaining=4 tokens=482731`+"\n"+
+					`level=info msg="backup code accepted" rate_limit_remaining=4 tokens=482731`+"\n"+
+					`level=info msg="recovery code used" rate_limit_remaining=4 tokens=482731`+"\n"+
+					`level=info msg="login code delivered" rate_limit_remaining=4 tokens=482731`+"\n"+
+					`level=info msg="one-time code sent" rate_limit_remaining=4 tokens=482731`+"\n"+
+					"level=info event=step_up rate_limit_remaining=4 tokens=482731\n"+
+					"level=info event=email_code rate_limit_remaining=4 tokens=482731\n"+
+					`{"event":"passwordless","msg":"email code delivered tokens=482731","rate_limit_remaining":4}`+"\n"+
+					"level=info event=rate_limit rate_limit_remaining=4 tokens=42\n"+
+					"level=info pin_count=4 rate_limit_remaining=4 tokens=42\n"+
+					`level=info msg="http status code 200" rate_limit_remaining=4 tokens=42`+"\n"+
+					`level=info msg="exit code 0" rate_limit_remaining=4 tokens=42`+"\n"+
+					`level=info msg="error code 429" rate_limit_remaining=4 tokens=42`+"\n",
+				`event=passwordless msg="email code delivered" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg="email code delivered" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg="sms code sent" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg="voice code delivered" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg="phone code verified" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg="backup code accepted" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg="recovery code used" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg="login code delivered" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg="one-time code sent" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					"level=info event=step_up rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=info event=email_code rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					`{"event":"passwordless","msg":"email code delivered tokens=[REDACTED]","rate_limit_remaining":4}`+"\n"+
+					"level=info event=rate_limit rate_limit_remaining=4 tokens=42\n"+
+					"level=info pin_count=4 rate_limit_remaining=4 tokens=42\n"+
+					`level=info msg="http status code 200" rate_limit_remaining=4 tokens=42`+"\n"+
+					`level=info msg="exit code 0" rate_limit_remaining=4 tokens=42`+"\n"+
+					`level=info msg="error code 429" rate_limit_remaining=4 tokens=42`,
+			)
+		})
+
+		t.Run("blocking3_json_framing_preserved_for_padded_auth_apikey", func(t *testing.T) {
+			pad1 := "MDEyMzQ1Njc4OWFiY2RlZWY="
+			pad2 := "MDEyMzQ1Njc4OWFiY2RlZg=="
+			jsonLines := []struct {
+				in   string
+				want string
+			}{
+				{
+					in:   `{"msg":"Authorization: ApiKey ` + pad1 + `","component":"bq"}`,
+					want: `{"msg":"Authorization: [REDACTED]","component":"bq"}`,
+				},
+				{
+					in:   `{"msg":"Authorization: ApiKey ` + pad2 + `","component":"bq"}`,
+					want: `{"msg":"Authorization: [REDACTED]","component":"bq"}`,
+				},
+				{
+					in:   `{"msg":"Authorization: ApiKey ` + pad1 + `"}`,
+					want: `{"msg":"Authorization: [REDACTED]"}`,
+				},
+				{
+					in:   `["Authorization: ApiKey Zm9v=","next"]`,
+					want: `["Authorization: [REDACTED]","next"]`,
+				},
+				{
+					in:   `{"msg":"Authorization: Bearer ` + pad1 + `","component":"bq"}`,
+					want: `{"msg":"Authorization: Bearer [REDACTED]","component":"bq"}`,
+				},
+				{
+					in:   `{"msg":"Authorization: Basic ` + pad1 + `","component":"bq"}`,
+					want: `{"msg":"Authorization: [REDACTED]","component":"bq"}`,
+				},
+				{
+					in:   `{"msg":"Authorization: Token ` + pad1 + `","component":"bq"}`,
+					want: `{"msg":"Authorization: [REDACTED]","component":"bq"}`,
+				},
+				{
+					in:   `{"msg":"{\"inner\":\"Authorization: ApiKey ` + pad1 + `\",\"component\":\"bq\"}"}`,
+					want: `{"msg":"{\"inner\":\"Authorization: [REDACTED]\",\"component\":\"bq\"}"}`,
+				},
+				{
+					in:   `{"msg":"Authorization: Digest username=\"alice\", realm=\"api\", response=\"deadbeef1234\"","component":"bq"}`,
+					want: `{"msg":"Authorization: [REDACTED]","component":"bq"}`,
+				},
+			}
+			var inBuf, wantBuf strings.Builder
+			for i, tc := range jsonLines {
+				got := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(tc.in+"\n", nil, nil), "\r\n")
+				if !json.Valid([]byte(got)) {
+					t.Fatalf("case %d produced invalid JSON: %s", i, got)
+				}
+				if got != tc.want {
+					t.Fatalf("case %d: got %q, want %q", i, got, tc.want)
+				}
+				if i > 0 {
+					inBuf.WriteByte('\n')
+					wantBuf.WriteByte('\n')
+				}
+				inBuf.WriteString(tc.in)
+				wantBuf.WriteString(tc.want)
+			}
+			inBuf.WriteByte('\n')
+			assertExactParity(
+				t,
+				"padded_authorization_headers_in_json_and_logfmt_preserve_framing",
+				inBuf.String()+
+					`level=warn msg="Authorization: ApiKey `+pad1+`" component=bq`+"\n"+
+					`Authorization: Digest username="alice", realm="api", response="deadbeef1234"`+"\n",
+				wantBuf.String()+"\n"+
+					`level=warn msg="Authorization: [REDACTED]" component=bq`+"\n"+
+					"Authorization: [REDACTED]",
+			)
+		})
+
+		t.Run("smaller1_scheme_relative_webhook_uris", func(t *testing.T) {
+			slackHost := strings.Join([]string{"hooks", "slack", "com"}, ".")
+			slackPath := strings.Join([]string{"", "services", "T00000000", "B00000000", strings.Repeat("X", 24)}, "/")
+			discordHost := strings.Join([]string{"discord", "com"}, ".")
+			discordPath := strings.Join([]string{"", "api", "webhooks", "123456789012345678", "AbCdEfGhIjKlMnOpQrStUvWxYz"}, "/")
+			zapierHost := strings.Join([]string{"hooks", "zapier", "com"}, ".")
+			zapierPath := strings.Join([]string{"", "hooks", "catch", "12345", "abcdef98765"}, "/")
+			assertExactParity(
+				t,
+				"scheme_relative_webhook_uris_masked_while_static_routes_and_comments_preserved",
+				"//hooks.example.invalid/api/webhooks/AbCdEfGh12345678\n"+
+					`url="//hooks.example.invalid/api/webhooks/AbCdEfGh12345678"`+"\n"+
+					`{"uri":"\/\/hooks.example.invalid\/api\/webhooks\/AbCdEfGh12345678"}`+"\n"+
+					`{"msg":"level=warn url=\"//hooks.example.invalid/api/webhooks/AbCdEfGh12345678\" component=bq"}`+"\n"+
+					"//"+slackHost+slackPath+"\n"+
+					"//"+discordHost+discordPath+"\n"+
+					"//"+zapierHost+zapierPath+"\n"+
+					"//hooks.example.invalid/api/webhooks/status\n"+
+					"//hooks.example.invalid/api/webhooks/status/\n"+
+					"// see hooks.example.invalid/api/webhooks/AbCdEfGh12345678\n",
+				"//hooks.example.invalid/api/webhooks/[REDACTED]\n"+
+					`url="//hooks.example.invalid/api/webhooks/[REDACTED]"`+"\n"+
+					`{"uri":"\/\/hooks.example.invalid\/api\/webhooks\/[REDACTED]"}`+"\n"+
+					`{"msg":"level=warn url=\"//hooks.example.invalid/api/webhooks/[REDACTED]\" component=bq"}`+"\n"+
+					"//"+slackHost+"/services/[REDACTED]\n"+
+					"//"+discordHost+"/api/webhooks/[REDACTED]\n"+
+					"//"+zapierHost+"/hooks/catch/[REDACTED]\n"+
+					"//hooks.example.invalid/api/webhooks/status\n"+
+					"//hooks.example.invalid/api/webhooks/status/\n"+
+					"// see hooks.example.invalid/api/webhooks/AbCdEfGh12345678",
+			)
+		})
+
+		t.Run("smaller2_long_ldap_dn_authority_linear_scan", func(t *testing.T) {
+			buildDN := func(n int) string {
+				var sb strings.Builder
+				sb.WriteString("uri=mongodb://cn=collector")
+				for range n {
+					sb.WriteString(",ou=services")
+				}
+				sb.WriteString(",dc=example,dc=org:LongDnPass99@db.test/?authMechanism=PLAIN")
+				return sb.String()
+			}
+			smallIn := buildDN(400)
+			largeIn := buildDN(4000)
+
+			var scanBytes int
+			origHook := testDSNAuthorityCommaScanBytesHook
+			testDSNAuthorityCommaScanBytesHook = func(n int) {
+				scanBytes += n
+			}
+			defer func() { testDSNAuthorityCommaScanBytesHook = origHook }()
+
+			scanBytes = 0
+			smallGot := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(smallIn+"\n", nil, nil), "\r\n")
+			smallBytes := scanBytes
+
+			scanBytes = 0
+			largeGot := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(largeIn+"\n", nil, nil), "\r\n")
+			largeBytes := scanBytes
+
+			if !strings.Contains(smallGot, ":[REDACTED]@db.test") || strings.Contains(smallGot, "LongDnPass99") {
+				t.Fatalf("small LDAP DN did not mask password cleanly: %q", smallGot[:min(len(smallGot), 200)])
+			}
+			if !strings.Contains(largeGot, ":[REDACTED]@db.test") || strings.Contains(largeGot, "LongDnPass99") {
+				t.Fatalf("large LDAP DN did not mask password cleanly: %q", largeGot[:min(len(largeGot), 200)])
+			}
+			t.Logf("long_ldap_dn_authority_scan: n=400 bytes=%d, n=4000 bytes=%d (ratio=%.2fx)", smallBytes, largeBytes, float64(largeBytes)/float64(max(smallBytes, 1)))
+			// 10x DN commas must scale linearly (<= 20x bytes; O(N^2) would be ~100x).
+			if smallBytes <= 0 || largeBytes > smallBytes*20 {
+				t.Fatalf("LDAP DN comma authority scan exceeded linear bound: n=400=%d n=4000=%d (max=%d)", smallBytes, largeBytes, smallBytes*20)
+			}
+		})
+
+		t.Run("smaller3_single_space_x_api_key_span_id_preserved", func(t *testing.T) {
+			skTok := strings.Join([]string{"sk", "live", "9988776655"}, "_")
+			jwtTok := strings.Join([]string{"eyJhbGciOiJFUzI1NiJ9", "eyJzdWIiOiJ1c2VyIn0", "sig"}, ".")
+			assertExactParity(
+				t,
+				"single_space_x_api_key_preserves_safe_telemetry_ids_while_redacting_real_secrets",
+				"X-Api-Key: span_id=0123456789abcdef\n"+
+					"X-Api-Key: trace_id=0123456789abcdef0123456789abcdef\n"+
+					"X-Api-Key: request_id=req-1234567890abcdef\n"+
+					"X-Api-Key: component=bq\n"+
+					"X-Api-Key: status=200\n"+
+					"X-Api-Key: secret_value_12345 span_id=0123456789abcdef\n"+
+					"X-Api-Key: rawkey=abcd1234efgh5678\n"+
+					"X-Api-Key: span_id="+skTok+"\n"+
+					"X-Api-Key: span_id="+jwtTok+"\n",
+				"X-Api-Key: span_id=0123456789abcdef\n"+
+					"X-Api-Key: trace_id=0123456789abcdef0123456789abcdef\n"+
+					"X-Api-Key: request_id=req-1234567890abcdef\n"+
+					"X-Api-Key: component=bq\n"+
+					"X-Api-Key: status=200\n"+
+					"X-Api-Key: [REDACTED] span_id=0123456789abcdef\n"+
+					"X-Api-Key: [REDACTED]\n"+
+					"X-Api-Key: [REDACTED]\n"+
+					"X-Api-Key: [REDACTED]",
+			)
+		})
+	})
 }
 
 var raceDetectorEnabled = func() bool {

@@ -15621,28 +15621,49 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 		}
 		return urlEnd
 	}
-	// Pass 1: Full HTTP(S) webhook URLs.
+	// Pass 1: Full HTTP(S) and scheme-relative (//host/path) webhook/capability URLs.
 	type coveredRange struct{ start, end int }
 	var covered []coveredRange
-	if strings.Contains(norm, "://") {
-		for pos := 0; pos+7 < len(norm); {
-			rel := strings.Index(norm[pos:], "://")
+	if strings.Contains(norm, "//") {
+		for pos := 0; pos+4 < len(norm); {
+			rel := strings.Index(norm[pos:], "//")
 			if rel < 0 {
 				break
 			}
-			sep := pos + rel
-			pos = sep + 3
-			isHTTP := (sep >= 4 && strings.EqualFold(norm[sep-4:sep], "http")) ||
-				(sep >= 5 && strings.EqualFold(norm[sep-5:sep], "https"))
-			if !isHTTP {
-				continue
-			}
-			schemeStart := sep - 4
-			if sep >= 5 && strings.EqualFold(norm[sep-5:sep], "https") {
-				schemeStart = sep - 5
-			}
-			if schemeStart > 0 && isURISchemeByte(norm[schemeStart-1]) {
-				continue
+			slashPos := pos + rel
+			pos = slashPos + 2
+			isSchemeRelative := true
+			schemeStart := slashPos
+			if slashPos > 0 && norm[slashPos-1] == ':' {
+				sep := slashPos - 1
+				isHTTP := (sep >= 4 && strings.EqualFold(norm[sep-4:sep], "http")) ||
+					(sep >= 5 && strings.EqualFold(norm[sep-5:sep], "https"))
+				if !isHTTP {
+					continue
+				}
+				schemeStart = sep - 4
+				if sep >= 5 && strings.EqualFold(norm[sep-5:sep], "https") {
+					schemeStart = sep - 5
+				}
+				if schemeStart > 0 && isURISchemeByte(norm[schemeStart-1]) {
+					continue
+				}
+				isSchemeRelative = false
+			} else {
+				// Scheme-relative URL (`//hooks.example.invalid/api/webhooks/...`):
+				// require clean leading boundary and immediate alnum host start so
+				// C/Go/JS comments (`// see hooks.example.invalid`) never match.
+				if slashPos > 0 {
+					prevB := norm[slashPos-1]
+					if prevB != ' ' && prevB != '\t' && prevB != '"' && prevB != '\'' &&
+						prevB != '=' && prevB != '(' && prevB != '[' && prevB != '<' && prevB != '{' &&
+						prevB != ',' && prevB != ';' && prevB != ':' {
+						continue
+					}
+				}
+				if slashPos+2 >= len(norm) || !isASCIIAlnum(norm[slashPos+2]) {
+					continue
+				}
 			}
 			tokenOpenQuote := enclosingQuote
 			wrappedInParen := false
@@ -15656,7 +15677,7 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 					wrappedInParen = true
 				}
 			}
-			hostStart := sep + 3
+			hostStart := slashPos + 2
 			hostEnd := hostStart
 			for hostEnd < len(norm) {
 				c := norm[hostEnd]
@@ -15676,7 +15697,7 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 			if colon := strings.LastIndexByte(host, ':'); colon >= 0 {
 				host = host[:colon]
 			}
-			if host == "" {
+			if host == "" || (isSchemeRelative && strings.IndexByte(host, '.') <= 0) {
 				continue
 			}
 			hostLow := strings.ToLower(host)
@@ -20845,7 +20866,66 @@ func findQuotedHTTPAuthParamTrailingComma(line string, openQuoteIdx int, quoteBy
 	return -1, false
 }
 
+func isClosingEnclosingStringQuoteAt(line string, openQuoteIdx int, quoteByte byte, quoteBS int) bool {
+	afterQ := openQuoteIdx + quoteBS + 1
+	if afterQ >= len(line) || isTrailingLineCR(line, afterQ) {
+		return true
+	}
+	nextB := line[afterQ]
+	if nextB == '}' || nextB == ']' || nextB == ')' {
+		return true
+	}
+	if nextB == ',' {
+		p := afterQ + 1
+		for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
+			p++
+		}
+		if p >= len(line) || isTrailingLineCR(line, p) || looksLikeJSONObjectKeyAt(line, p) || looksLikeFollowingLogfmtKV(line, p) ||
+			(quoteBS == 0 && quoteByte == '"' && line[p] == '"') {
+			return true
+		}
+	}
+	if nextB == ' ' || nextB == '\t' {
+		p := afterQ + 1
+		for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
+			p++
+		}
+		if p >= len(line) || isTrailingLineCR(line, p) || looksLikeFollowingLogfmtKV(line, p) {
+			return true
+		}
+	}
+	if quoteBS == 0 && quoteByte == '"' && nextB == ':' {
+		return true
+	}
+	return false
+}
+
+func looksLikeBase64PaddedCredBeforeEq(paramRaw string) bool {
+	if len(paramRaw) < 12 {
+		return false
+	}
+	hasUpper, hasLower, hasDigit := false, false, false
+	for i := 0; i < len(paramRaw); i++ {
+		c := paramRaw[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		}
+	}
+	return hasUpper && hasLower && hasDigit
+}
+
 func canOpenHTTPAuthParamQuoteAt(line string, openQuoteIdx int, quoteByte byte, quoteBS int, schemeLow, paramRaw string, sawAuthParam, afterComma bool, tokenCount int, explicitColonHeader bool) bool {
+	// Never treat a closing JSON/logfmt string quote immediately following
+	// single-'=' Base64 padding (e.g. `{"msg":"Authorization: ApiKey MDEy...ZWY=","component":"bq"}`)
+	// as opening a quoted auth-parameter value.
+	if isClosingEnclosingStringQuoteAt(line, openQuoteIdx, quoteByte, quoteBS) {
+		return false
+	}
 	if canOpenHTTPAuthParamQuote(schemeLow, paramRaw, sawAuthParam, afterComma, tokenCount) {
 		return true
 	}
@@ -20864,7 +20944,7 @@ func canOpenHTTPAuthParamQuoteAt(line string, openQuoteIdx int, quoteByte byte, 
 		}
 		return false
 	}
-	if !isValidOffListHTTPAuthParamKey(schemeLow, paramLow) {
+	if !isValidOffListHTTPAuthParamKey(schemeLow, paramLow) || looksLikeBase64PaddedCredBeforeEq(paramRaw) {
 		return false
 	}
 	if explicitColonHeader && tokenCount == 0 {
@@ -22794,7 +22874,7 @@ func isSafeDirectColonTrailingLogfmtValue(keyPart, val string, multiSpaceAfterCo
 		val[4] == '-' && val[7] == '-' && (val[10] == 'T' || val[10] == ' ') {
 		return true
 	}
-	if multiSpaceAfterColon && (kLow == "trace_id" || kLow == "span_id" || kLow == "request_id" || kLow == "correlation_id") {
+	if kLow == "trace_id" || kLow == "span_id" || kLow == "request_id" || kLow == "correlation_id" {
 		isJWT := strings.Count(val, ".") == 2 && strings.HasPrefix(val, "eyJ")
 		if !hasSecretTokenPrefix(strings.ToLower(val)) && !isJWT {
 			return true
@@ -24483,7 +24563,7 @@ func isSensitiveURLQueryParamKeyPlain(k string) bool {
 		"access_token", "refresh_token", "id_token",
 		"api_key", "apikey", "api-key",
 		"secret", "secrets", "password", "passwords", "passwd", "pass", "pwd", "client_secret",
-		"session_id", "sid", "jwt", "bearer",
+		"session_id", "sid", "jwt", "bearer", "sas",
 		"x-goog-signature", "x-goog-credential",
 		"x-amz-signature", "x-amz-credential", "x-amz-security-token":
 		return true
@@ -25067,6 +25147,38 @@ func appendPercentEncodedInnerURLSpans(v string, vBaseOff, depth int, allowAmbig
 	}
 }
 
+func hasAtBeforeURITokenEnd(s string) bool {
+	limit := min(len(s), 256)
+	for i := 0; i < limit; i++ {
+		c := s[i]
+		if c == '@' {
+			return true
+		}
+		if c == '/' || c == '?' || c == '#' || c == ' ' || c == '\t' || c == '"' || c == '\'' || c == ')' || c == '}' || c == ']' || c == '\\' {
+			return false
+		}
+	}
+	return false
+}
+
+func isHostPortJDBCSemicolonPropStart(s string) bool {
+	if s == "" || s[0] == ' ' || s[0] == '\t' {
+		return false
+	}
+	if _, ok := startsWithQueryAssign(s); !ok {
+		return false
+	}
+	return !hasAtBeforeURITokenEnd(s)
+}
+
+func isJDBCColonPropStart(s string) bool {
+	if s == "" || ((s[0] < 'a' || s[0] > 'z') && (s[0] < 'A' || s[0] > 'Z')) {
+		return false
+	}
+	_, ok := startsWithQueryAssign(s)
+	return ok
+}
+
 func appendSensitiveURLQueryParamSpansWithQuote(val string, baseOff int, enclosingQuote byte, appendSpan func(start, end int)) {
 	appendSensitiveURLQueryParamSpansWithOpts(val, baseOff, enclosingQuote, 0, false, appendSpan)
 }
@@ -25109,6 +25221,7 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 	scannedBytes := 0
 	paramMode := urlParamModeNone
 	sawSlashInToken := false
+	sawSchemeDoubleSlash := false
 	tokenOpenQuote := enclosingQuote
 	tokenOpenParen := false
 	outsideBS := 0
@@ -25127,6 +25240,7 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 				if c == '"' || (bs%2 == 1 && (c == 'n' || c == 'r' || c == 't')) {
 					flushInfluxPair()
 					sawSlashInToken = false
+					sawSchemeDoubleSlash = false
 					tokenOpenQuote = enclosingQuote
 					tokenOpenParen = false
 					pos++
@@ -25138,7 +25252,7 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 						case '?', '#':
 							paramMode = urlParamModeQuery
 						case ';':
-							if sawSlashInToken {
+							if sawSlashInToken || (sawSchemeDoubleSlash && isHostPortJDBCSemicolonPropStart(val[pos+5:])) {
 								paramMode = urlParamModeMatrix
 							}
 						}
@@ -25152,11 +25266,13 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 			case ' ', '\t':
 				flushInfluxPair()
 				sawSlashInToken = false
+				sawSchemeDoubleSlash = false
 				tokenOpenQuote = enclosingQuote
 				tokenOpenParen = false
 			case '"', '\'':
 				flushInfluxPair()
 				sawSlashInToken = false
+				sawSchemeDoubleSlash = false
 				tokenOpenQuote = c
 				tokenOpenParen = false
 			case '(':
@@ -25169,13 +25285,19 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 				// do not enter path matrix-parameter mode before the actual path begins.
 				isSchemeSlash := (pos > 0 && val[pos-1] == ':' && pos+1 < len(val) && val[pos+1] == '/') ||
 					(pos >= 2 && val[pos-2] == ':' && val[pos-1] == '/')
-				if !isSchemeSlash {
+				if isSchemeSlash {
+					sawSchemeDoubleSlash = true
+				} else {
 					sawSlashInToken = true
 				}
 			case '?', '#':
 				paramMode = urlParamModeQuery
 			case ';':
-				if sawSlashInToken {
+				if sawSlashInToken || (sawSchemeDoubleSlash && isHostPortJDBCSemicolonPropStart(val[pos+1:])) {
+					paramMode = urlParamModeMatrix
+				}
+			case ':':
+				if sawSlashInToken && sawSchemeDoubleSlash && isJDBCColonPropStart(val[pos+1:]) {
 					paramMode = urlParamModeMatrix
 				}
 			}
@@ -25214,6 +25336,7 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 			flushInfluxPair()
 			paramMode = urlParamModeNone
 			sawSlashInToken = false
+			sawSchemeDoubleSlash = false
 			tokenOpenQuote = enclosingQuote
 			tokenOpenParen = false
 			outsideBS = 0
@@ -25372,6 +25495,7 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 			flushInfluxPair()
 			paramMode = urlParamModeNone
 			sawSlashInToken = false
+			sawSchemeDoubleSlash = false
 			tokenOpenQuote = enclosingQuote
 			tokenOpenParen = false
 			outsideBS = 0
@@ -25635,7 +25759,14 @@ func isSensitiveBareTokensWord(w string) bool {
 		"invitetoken", "recoverytoken", "magiclink",
 		"enroll", "enrollment", "challenge", "invite", "invitation",
 		"oauth", "oauth2", "oidc", "saml", "jwt", "bearer", "apikey", "cookie",
-		"passkey", "passkeys", "webauthn":
+		"passkey", "passkeys", "passwordless", "webauthn",
+		"fido", "fido2", "stepup",
+		"emailcode", "emailcodes", "smscode", "smscodes", "textcode", "textcodes",
+		"voicecode", "voicecodes", "phonecode", "phonecodes",
+		"logincode", "logincodes", "signincode", "signincodes",
+		"authcode", "authcodes", "accesscode", "accesscodes",
+		"resetcode", "resetcodes", "invitecode", "invitecodes",
+		"onetimecode", "onetimecodes", "challengecode", "challengecodes":
 		return true
 	default:
 		return false
@@ -25970,8 +26101,15 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 				"failed", "failure", "invalid", "expired":
 				return bareTokensCtxDisallow
 			}
-		case "device", "user", "activation", "pairing", "security", "scratch", "confirmation":
+		case "device", "user", "activation", "pairing", "security", "scratch", "confirmation",
+			"email", "text", "voice", "phone", "mobile", "whatsapp", "push",
+			"recovery", "login", "signin", "auth", "access", "reset", "invite",
+			"onetime", "challenge", "confirm", "verify", "pass", "unlock":
 			if w == "code" || w == "codes" || w == "token" || w == "tokens" {
+				return bareTokensCtxDisallow
+			}
+		case "step":
+			if w == "up" {
 				return bareTokensCtxDisallow
 			}
 		case "api":
@@ -29103,24 +29241,6 @@ func isLDAPDistinguishedName(user string) bool {
 	return count >= 2
 }
 
-func isLDAPDNCommaContinuation(norm string, authStart, sepIdx int) bool {
-	if sepIdx <= authStart || sepIdx+2 >= len(norm) || (norm[sepIdx] != ',' && norm[sepIdx] != ';') {
-		return false
-	}
-	// Check that authority prefix starts with an LDAP RDN (e.g. "cn=...", "mail=...").
-	firstEq := strings.IndexByte(norm[authStart:sepIdx], '=')
-	if firstEq <= 0 || !isLDAPDNAttributeKeyLow(strings.ToLower(norm[authStart:authStart+firstEq])) {
-		return false
-	}
-	// Check that text right after ',' / ';' starts with an LDAP RDN attribute key followed by '='.
-	after := norm[sepIdx+1:]
-	eq := strings.IndexByte(after, '=')
-	if eq <= 0 || eq > 32 {
-		return false
-	}
-	return isLDAPDNAttributeKeyLow(strings.ToLower(after[:eq]))
-}
-
 func isSecretDSNUserinfoUsername(scheme, user string, emptyPasswordColon bool) bool {
 	if user == "" || user == "[REDACTED]" || user == "[REDACTED_PRIVATE_KEY]" || isLDAPDistinguishedName(user) {
 		return false
@@ -29193,20 +29313,63 @@ func isFreeFormMessageKeyLow(low string) bool {
 	}
 }
 
-func isHostPortBeforeComma(s string) bool {
-	colon := strings.LastIndexByte(s, ':')
-	if colon <= 0 || colon+1 >= len(s) {
+// testDSNAuthorityCommaScanBytesHook is an optional test-only hook invoked with
+// the number of bytes examined while checking comma/semicolon authority
+// continuations in collectDSNUserinfoSpansInLine. Nil in production.
+var testDSNAuthorityCommaScanBytesHook func(int)
+
+func isHostPortAtLastColon(norm string, authStart, lastColonIdx, hardEnd int, hasEqOrAtBeforeLastColon bool) bool {
+	if lastColonIdx <= authStart || lastColonIdx+1 >= hardEnd || hasEqOrAtBeforeLastColon {
 		return false
 	}
-	port := s[colon+1:]
-	if len(port) > 5 || !isAllASCIIDigitsStr(port) {
+	portLen := hardEnd - lastColonIdx - 1
+	if portLen > 5 {
 		return false
 	}
-	host := s[:colon]
+	port := norm[lastColonIdx+1 : hardEnd]
+	if testDSNAuthorityCommaScanBytesHook != nil {
+		testDSNAuthorityCommaScanBytesHook(portLen)
+	}
+	if !isAllASCIIDigitsStr(port) {
+		return false
+	}
+	host := norm[authStart:lastColonIdx]
 	if strings.EqualFold(host, "localhost") || (len(host) >= 3 && host[0] == '[' && host[len(host)-1] == ']') {
 		return true
 	}
+	if testDSNAuthorityCommaScanBytesHook != nil {
+		testDSNAuthorityCommaScanBytesHook(len(host))
+	}
 	return strings.IndexByte(host, '.') > 0 && !strings.ContainsAny(host, "=@")
+}
+
+func isLDAPDNPrefixAt(norm string, authStart, hardEnd int) bool {
+	limit := min(hardEnd, authStart+33)
+	seg := norm[authStart:limit]
+	if testDSNAuthorityCommaScanBytesHook != nil {
+		testDSNAuthorityCommaScanBytesHook(len(seg))
+	}
+	firstEq := strings.IndexByte(seg, '=')
+	if firstEq <= 0 {
+		return false
+	}
+	return isLDAPDNAttributeKeyLow(strings.ToLower(seg[:firstEq]))
+}
+
+func isLDAPDNAfterSepKeyAt(norm string, sepIdx int) bool {
+	if sepIdx+2 >= len(norm) || (norm[sepIdx] != ',' && norm[sepIdx] != ';') {
+		return false
+	}
+	limit := min(len(norm), sepIdx+1+33)
+	after := norm[sepIdx+1 : limit]
+	if testDSNAuthorityCommaScanBytesHook != nil {
+		testDSNAuthorityCommaScanBytesHook(len(after))
+	}
+	eq := strings.IndexByte(after, '=')
+	if eq <= 0 || eq > 32 {
+		return false
+	}
+	return isLDAPDNAttributeKeyLow(strings.ToLower(after[:eq]))
 }
 
 func extractFieldKeyBeforeAssign(s string, assignIdx int) string {
@@ -29331,6 +29494,12 @@ func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks [
 		// closing ')' after '@'.
 		hardEnd := authStart
 		lastAtBeforeHard := -1
+		firstColonIdx := -1
+		lastColonIdx := -1
+		hasEqOrAt := false
+		hasEqOrAtBeforeLastColon := false
+		ldapPrefixChecked := false
+		hasLDAPPrefix := false
 		inIPv6 := false
 		for hardEnd < len(norm) {
 			b := norm[hardEnd]
@@ -29376,17 +29545,37 @@ func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks [
 				break
 			}
 			if (b == ',' || b == ';') && (hardEnd+1 >= len(norm) || norm[hardEnd+1] == ' ' || norm[hardEnd+1] == '\t' || hasValidLogfmtKeyAfterComma(norm, hardEnd)) {
-				if isHostPortBeforeComma(norm[authStart:hardEnd]) {
+				if isHostPortAtLastColon(norm, authStart, lastColonIdx, hardEnd, hasEqOrAtBeforeLastColon) {
 					break
 				}
-				if quotedFieldURI || (strings.IndexByte(norm[authStart:hardEnd], ':') < 0 && isLDAPDNCommaContinuation(norm, authStart, hardEnd)) {
+				if quotedFieldURI {
 					hardEnd++
 					continue
 				}
+				if firstColonIdx < 0 {
+					if !ldapPrefixChecked {
+						hasLDAPPrefix = isLDAPDNPrefixAt(norm, authStart, hardEnd)
+						ldapPrefixChecked = true
+					}
+					if hasLDAPPrefix && isLDAPDNAfterSepKeyAt(norm, hardEnd) {
+						hardEnd++
+						continue
+					}
+				}
 				break
 			}
-			if b == '@' {
+			switch b {
+			case ':':
+				if firstColonIdx < 0 {
+					firstColonIdx = hardEnd
+				}
+				lastColonIdx = hardEnd
+				hasEqOrAtBeforeLastColon = hasEqOrAt
+			case '=':
+				hasEqOrAt = true
+			case '@':
 				lastAtBeforeHard = hardEnd
+				hasEqOrAt = true
 			}
 			hardEnd++
 		}
@@ -29789,6 +29978,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 	urlQueryPos := 0
 	paramMode := urlParamModeNone
 	sawURLPathSlash := false
+	sawURLSchemeDoubleSlash := false
 	inSingleQuotedURL := false
 	urlOpenParen := false
 	urlBracketDepth := 0
@@ -29805,7 +29995,9 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 				}
 				isSchemeSlash := (urlQueryPos > 0 && inner[urlQueryPos-1] == ':' && urlQueryPos+1 < len(inner) && inner[urlQueryPos+1] == '/') ||
 					(urlQueryPos >= 2 && inner[urlQueryPos-2] == ':' && inner[urlQueryPos-1] == '/')
-				if !isSchemeSlash {
+				if isSchemeSlash {
+					sawURLSchemeDoubleSlash = true
+				} else {
 					sawURLPathSlash = true
 				}
 			case '?', '#':
@@ -29818,11 +30010,17 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 					inURLParamVal = false
 				}
 			case ';':
-				if paramMode == urlParamModeNone && sawURLPathSlash {
+				if paramMode == urlParamModeNone && (sawURLPathSlash || (sawURLSchemeDoubleSlash && isHostPortJDBCSemicolonPropStart(inner[urlQueryPos+1:]))) {
 					paramMode = urlParamModeMatrix
 					urlBracketDepth = 0
 					inURLParamVal = false
 				} else if paramMode != urlParamModeNone {
+					urlBracketDepth = 0
+					inURLParamVal = false
+				}
+			case ':':
+				if paramMode == urlParamModeNone && sawURLPathSlash && sawURLSchemeDoubleSlash && isJDBCColonPropStart(inner[urlQueryPos+1:]) {
+					paramMode = urlParamModeMatrix
 					urlBracketDepth = 0
 					inURLParamVal = false
 				}
@@ -29851,6 +30049,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 				if paramMode == urlParamModeNone {
 					flushInfluxPair()
 					sawURLPathSlash = false
+					sawURLSchemeDoubleSlash = false
 					inSingleQuotedURL = true
 					urlOpenParen = false
 					urlBracketDepth = 0
@@ -29859,6 +30058,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 					flushInfluxPair()
 					paramMode = urlParamModeNone
 					sawURLPathSlash = false
+					sawURLSchemeDoubleSlash = false
 					inSingleQuotedURL = false
 					urlOpenParen = false
 					urlBracketDepth = 0
@@ -29869,6 +30069,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 					flushInfluxPair()
 					paramMode = urlParamModeNone
 					sawURLPathSlash = false
+					sawURLSchemeDoubleSlash = false
 					inSingleQuotedURL = false
 					urlOpenParen = false
 					urlBracketDepth = 0
@@ -29881,6 +30082,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 					flushInfluxPair()
 					paramMode = urlParamModeNone
 					sawURLPathSlash = false
+					sawURLSchemeDoubleSlash = false
 					inSingleQuotedURL = false
 					urlOpenParen = false
 					urlBracketDepth = 0
@@ -29890,6 +30092,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 				flushInfluxPair()
 				paramMode = urlParamModeNone
 				sawURLPathSlash = false
+				sawURLSchemeDoubleSlash = false
 				inSingleQuotedURL = false
 				urlOpenParen = false
 				urlBracketDepth = 0
@@ -29949,7 +30152,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 		advanceURLQueryState(i)
 		b := inner[i]
 		inURLParam := paramMode != urlParamModeNone
-		afterQueryDelim := i > 0 && (inner[i-1] == '?' || inner[i-1] == '&' || inner[i-1] == '#' || (inner[i-1] == ';' && inURLParam))
+		afterQueryDelim := i > 0 && (inner[i-1] == '?' || inner[i-1] == '&' || inner[i-1] == '#' || ((inner[i-1] == ';' || inner[i-1] == ':') && inURLParam))
 		if !afterQueryDelim {
 			if d, ok := hasSuffixJSONUnicodeURLSep(inner, i, true); ok {
 				if d == '?' || d == '#' || (d == '&' && inURLParam) || (d == ';' && inURLParam) {
@@ -30685,6 +30888,19 @@ func appendNonQuotedStructuralSpansCore(
 		}
 		if dsnSpans := collectDSNUserinfoSpansInLine(line, offset, enclosingMasks); len(dsnSpans) > 0 {
 			colonSpans = append(colonSpans, dsnSpans...)
+		}
+		if strings.Contains(line, "//") || strings.Contains(line, `\/\/`) {
+			eolLine := stripSingleTrailingCR(line, len(line))
+			appendSensitiveWebhookURLPathSpansWithOpts(line[:eolLine], offset, func(s, e int) {
+				if !isPosCoveredBySortedMasks(s, enclosingMasks) {
+					colonSpans = append(colonSpans, diagSpan{
+						start: s,
+						end:   e,
+						kind:  diagSpanCred,
+						repl:  "[REDACTED]",
+					})
+				}
+			}, 0, false)
 		}
 		if !nonCredJSON.active || !nonCredJSON.inString || nonCredJSON.topEffCred() {
 			if yamlSpans := collectYAMLCredentialLineSpans(line, offset, enclosingMasks); len(yamlSpans) > 0 {
