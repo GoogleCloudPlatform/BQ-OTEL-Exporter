@@ -15224,41 +15224,84 @@ func isSensitiveCapabilityActionPathSeg(low string) bool {
 
 // stripTerminalBase64Padding strips up to 2 trailing base64/base64url padding
 // units ('=', '%3D'/'%3d', or '%253D'/'%253d') from the end of seg and returns
-// the core segment and whether terminal padding was present. Non-terminal '='
-// (e.g. path k=v pairs like "step=1") is left intact.
-func stripTerminalBase64Padding(seg string) (core string, hadPadding bool) {
+// the core segment and the count of stripped padding units (0..2). Non-terminal
+// '=' (e.g. path k=v pairs like "step=1") is left intact.
+func stripTerminalBase64Padding(seg string) (core string, padUnits int) {
 	cur := seg
 	for range 2 {
 		switch {
 		case strings.HasSuffix(cur, "="):
 			cur = cur[:len(cur)-1]
-			hadPadding = true
+			padUnits++
 		case len(cur) >= 3 && strings.EqualFold(cur[len(cur)-3:], "%3d"):
 			cur = cur[:len(cur)-3]
-			hadPadding = true
+			padUnits++
 		case len(cur) >= 5 && strings.EqualFold(cur[len(cur)-5:], "%253d"):
 			cur = cur[:len(cur)-5]
-			hadPadding = true
+			padUnits++
 		default:
-			return cur, hadPadding
+			return cur, padUnits
 		}
 	}
-	return cur, hadPadding
+	return cur, padUnits
+}
+
+// scanBase64PercentCore inspects a path-segment core (after stripping terminal
+// padding) allowing standard Base64/Base64URL characters plus percent-encoded
+// Base64 symbols (%2F, %2B, %252F, %252B) while rejecting non-Base64 percent
+// markers (such as %3F, %26, %3D, %3B, %40, %23).
+func scanBase64PercentCore(core string) (decodedLen int, hasUpper, hasLower, hasDigit, hasBase64Sym, hasNonB64Percent, allB64Chars bool) {
+	allB64Chars = true
+	for i := 0; i < len(core); {
+		c := core[i]
+		if c == '%' {
+			switch {
+			case i+3 <= len(core) && (strings.EqualFold(core[i:i+3], "%2f") || strings.EqualFold(core[i:i+3], "%2b")):
+				hasBase64Sym = true
+				decodedLen++
+				i += 3
+				continue
+			case i+5 <= len(core) && (strings.EqualFold(core[i:i+5], "%252f") || strings.EqualFold(core[i:i+5], "%252b")):
+				hasBase64Sym = true
+				decodedLen++
+				i += 5
+				continue
+			default:
+				hasNonB64Percent = true
+				allB64Chars = false
+				i++
+				continue
+			}
+		}
+		switch {
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c == '+' || c == '~' || c == '_':
+			hasBase64Sym = true
+		case c == '-':
+		default:
+			allB64Chars = false
+		}
+		decodedLen++
+		i++
+	}
+	return decodedLen, hasUpper, hasLower, hasDigit, hasBase64Sym, hasNonB64Percent, allB64Chars
 }
 
 func isOpaquePathCapabilitySegment(seg string, allowAmbiguousOpaque bool) bool {
 	if len(seg) < 8 || seg == "[REDACTED]" || seg == "[REDACTED_PRIVATE_KEY]" {
 		return false
 	}
-	core := seg
-	hadB64Pad := false
-	if allowAmbiguousOpaque {
-		core, hadB64Pad = stripTerminalBase64Padding(seg)
-		if len(core) < 8 {
-			return false
-		}
+	core, padUnits := stripTerminalBase64Padding(seg)
+	if len(core) < 8 || strings.ContainsAny(core, "@;=\\[]") {
+		return false
 	}
-	if strings.ContainsAny(core, "@;=\\[]") || containsPercentEncodedURLMarker(core) {
+	decodedLen, hasUpper, hasLower, hasDigit, hasBase64Sym, hasNonB64Percent, allB64Chars := scanBase64PercentCore(core)
+	if hasNonB64Percent {
 		return false
 	}
 	low := strings.ToLower(core)
@@ -15271,23 +15314,21 @@ func isOpaquePathCapabilitySegment(seg string, allowAmbiguousOpaque bool) bool {
 	if isStandardUUIDLower(low) || (len(core) >= 16 && isLowerHexToken(low)) {
 		return true
 	}
-	if (!hadB64Pad && len(core) < 16) || strings.IndexByte(core, '.') >= 0 || isVersionedServiceIdentifier(low) ||
+	if strings.IndexByte(core, '.') >= 0 || isVersionedServiceIdentifier(low) ||
 		isHumanDelimitedServiceLabel(low, '-') || isHumanDelimitedServiceLabel(low, '_') {
 		return false
 	}
-	hasUpper, hasLower, hasDigit, hasBase64Sym := false, false, false, hadB64Pad
-	for i := 0; i < len(core); i++ {
-		c := core[i]
-		switch {
-		case c >= 'A' && c <= 'Z':
-			hasUpper = true
-		case c >= 'a' && c <= 'z':
-			hasLower = true
-		case c >= '0' && c <= '9':
-			hasDigit = true
-		case c == '=' || c == '+' || c == '~' || c == '_':
-			hasBase64Sym = true
+	if padUnits > 0 {
+		if !allB64Chars {
+			return false
 		}
+		if (padUnits == 2 && decodedLen >= 12) || decodedLen >= 16 || (decodedLen >= 12 && hasDigit) || (hasBase64Sym && decodedLen >= 10) {
+			return true
+		}
+		return false
+	}
+	if decodedLen < 16 {
+		return false
 	}
 	if hasUpper && hasLower && hasDigit {
 		return true
@@ -15305,13 +15346,10 @@ func isOpaquePathCapabilitySegment(seg string, allowAmbiguousOpaque bool) bool {
 	if hasBase64Sym {
 		classes++
 	}
-	if hadB64Pad && classes >= 2 && (hasUpper || hasDigit) {
-		return true
-	}
 	if classes >= 2 && hasDigit {
 		return true
 	}
-	return len(core) >= 24 && hasBase64Sym && classes >= 2 && strings.IndexByte(core, '-') < 0
+	return decodedLen >= 24 && hasBase64Sym && classes >= 2 && strings.IndexByte(core, '-') < 0
 }
 
 // secretWebhookPathRedactSpan returns the [start, end) byte range inside path
@@ -15363,11 +15401,14 @@ func secretWebhookPathRedactSpan(hostLow, path string) (int, int, bool) {
 	}
 	// Discord versioned webhooks: /api/v<digits>/webhooks/<id>/<token>.
 	if pLen := matchDiscordVersionedWebhooksPrefixLen(pathLow); pLen > 0 && len(path) > pLen {
-		rest := path[pLen:]
-		if slash := strings.IndexByte(rest, '/'); slash > 0 && slash+1 < len(rest) {
+		restTrim := strings.TrimRight(path[pLen:], "/")
+		if restTrim == "" || isAllBenignWebhookStaticPath("/"+strings.ToLower(restTrim)) {
+			return 0, 0, false
+		}
+		if slash := strings.IndexByte(restTrim, '/'); slash > 0 && slash+1 < len(restTrim) {
 			return pLen, len(path), true
 		}
-		if strings.Contains(hostLow, "discord") && !isBenignWebhookStaticLeaf(strings.ToLower(rest)) {
+		if strings.Contains(hostLow, "discord") {
 			return pLen, len(path), true
 		}
 	}
@@ -15384,34 +15425,32 @@ func secretWebhookPathRedactSpan(hostLow, path string) (int, int, bool) {
 			continue
 		}
 		rest := path[len(prefix):]
+		restTrim := strings.TrimRight(rest, "/")
 		switch prefix {
 		case "/services/":
 			if isWebhookURLHost(hostLow) || isSlackWebhookPathAfterServices(rest) {
 				return len(prefix), len(path), true
 			}
 		case "/api/webhooks/", "/hooks/catch/":
-			if slash := strings.IndexByte(rest, '/'); slash > 0 && slash+1 < len(rest) {
-				seg2 := rest[slash+1:]
-				if !isBenignWebhookStaticLeaf(strings.ToLower(seg2)) {
-					return len(prefix), len(path), true
-				}
+			if restTrim == "" || isAllBenignWebhookStaticPath("/"+strings.ToLower(restTrim)) {
 				return 0, 0, false
 			}
-			if isBenignWebhookStaticLeaf(strings.ToLower(rest)) {
-				return 0, 0, false
+			if slash := strings.IndexByte(restTrim, '/'); slash > 0 && slash+1 < len(restTrim) {
+				return len(prefix), len(path), true
 			}
 			if isWebhookURLHost(hostLow) || strings.Contains(hostLow, "discord") || strings.Contains(hostLow, "zapier") {
 				return len(prefix), len(path), true
 			}
 		case "/webhooks/":
-			if slash := strings.IndexByte(rest, '/'); slash > 0 && slash+1 < len(rest) {
-				seg2 := rest[slash+1:]
-				if !isBenignWebhookStaticLeaf(strings.ToLower(seg2)) && (isWebhookURLHost(hostLow) || isOpaquePathCapabilitySegment(seg2, true) || isAllASCIIDigitsStr(rest[:slash])) {
-					return len(prefix), len(path), true
-				}
+			if restTrim == "" || isAllBenignWebhookStaticPath("/"+strings.ToLower(restTrim)) {
 				return 0, 0, false
 			}
-			if isBenignWebhookStaticLeaf(strings.ToLower(rest)) {
+			if slash := strings.IndexByte(restTrim, '/'); slash > 0 && slash+1 < len(restTrim) {
+				seg1 := restTrim[:slash]
+				seg2 := restTrim[slash+1:]
+				if isWebhookURLHost(hostLow) || isOpaquePathCapabilitySegment(seg1, true) || isOpaquePathCapabilitySegment(seg2, true) || isAllASCIIDigitsStr(seg1) {
+					return len(prefix), len(path), true
+				}
 				return 0, 0, false
 			}
 			if isWebhookURLHost(hostLow) {
@@ -24700,8 +24739,6 @@ func isSafeNonCredentialQueryParamKeyPlain(k string) bool {
 		"project_code", "project-code", "state",
 		"trace_id", "span_id", "request_id", "correlation_id",
 		"page", "limit", "offset", "cursor", "sort", "filter", "q", "query",
-		"start", "end", "from", "to", "since", "until", "step", "time", "timestamp",
-		"start_time", "end_time", "start-time", "end-time", "interval", "window", "range", "timeout",
 		"component", "service", "app", "workload", "role", "job", "env", "tier",
 		"retry_count", "status", "ok", "v", "version", "format", "lang", "locale":
 		return true
@@ -25656,6 +25693,25 @@ func isPINPhraseBridgeWord(w string) bool {
 	}
 }
 
+func isBenignPINCompoundSuffix(w string) bool {
+	switch w {
+	case "count", "counts", "total", "totals", "usage", "limit", "limits",
+		"max", "items", "board", "boards", "icon", "icons":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBenignPINCompoundPrefix(w string) bool {
+	switch w {
+	case "cpu", "mem", "memory", "page", "thread", "numa", "core", "gpio":
+		return true
+	default:
+		return false
+	}
+}
+
 func classifyBareTokensLineContext(line string) bareTokensLineContext {
 	if testBareTokensContextScanBytesHook != nil {
 		testBareTokensContextScanBytesHook(len(line))
@@ -25663,6 +25719,7 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 	hasPositive := false
 	var prev string
 	prevWasLogLevelError := false
+	pendingPin := false
 	pinPostSteps := 0
 	pinPreSteps := 0
 	runEnd := 0
@@ -25674,7 +25731,12 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 		if i >= len(line) {
 			break
 		}
-		if strings.ContainsAny(line[gapStart:i], `=",;{}`) {
+		gap := line[gapStart:i]
+		inSameIdent := gap == "" || gap == "_" || gap == "-"
+		if strings.ContainsAny(gap, `=",;{}`) {
+			if pendingPin {
+				return bareTokensCtxDisallow
+			}
 			if pinPostSteps > 0 && prev != "pin" && prev != "pins" {
 				pinPostSteps = 0
 			}
@@ -25734,6 +25796,9 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 		}
 		wLen := i - start
 		if wLen < 2 || wLen > 48 {
+			if pendingPin {
+				return bareTokensCtxDisallow
+			}
 			prev = ""
 			prevWasLogLevelError = false
 			if wLen == 1 {
@@ -25760,6 +25825,13 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 		if isSensitiveBareTokensWord(w) {
 			return bareTokensCtxDisallow
 		}
+		if pendingPin {
+			if inSameIdent && isBenignPINCompoundSuffix(w) {
+				pendingPin = false
+			} else {
+				return bareTokensCtxDisallow
+			}
+		}
 		if pinPostSteps > 0 {
 			if isPINFailureOrLifecycleWord(w) || (prev == "rate" && w == "limit") {
 				return bareTokensCtxDisallow
@@ -25781,7 +25853,10 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 			if pinPreSteps > 0 {
 				return bareTokensCtxDisallow
 			}
-			pinPostSteps = 5
+			if !inSameIdent || !isBenignPINCompoundPrefix(prev) {
+				pendingPin = true
+				pinPostSteps = 5
+			}
 		case (w == "match" || w == "matched" || w == "matching") && (prev == "not" || prev == "no" || prev == "never"):
 			pinPreSteps = 3
 		case w == "many" && prev == "too":
@@ -25946,6 +26021,9 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 		}
 		prev = w
 		prevWasLogLevelError = isLogLevelErrorWord
+	}
+	if pendingPin {
+		return bareTokensCtxDisallow
 	}
 	if hasPositive {
 		return bareTokensCtxAllow
@@ -29215,7 +29293,8 @@ func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks [
 			if slashPos > 0 {
 				prevB := norm[slashPos-1]
 				if prevB != ' ' && prevB != '\t' && prevB != '"' && prevB != '\'' &&
-					prevB != '=' && prevB != '(' && prevB != '[' && prevB != ',' && prevB != ';' && prevB != ':' {
+					prevB != '=' && prevB != '(' && prevB != '[' && prevB != '<' && prevB != '{' &&
+					prevB != ',' && prevB != ';' && prevB != ':' {
 					continue
 				}
 			}
@@ -29335,7 +29414,7 @@ func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks [
 				hasHost := isASCIIAlnum(hostFirst) || hostFirst == '['
 				hasURITail := (hardEnd < len(norm) && (norm[hardEnd] == '/' || norm[hardEnd] == '?' || norm[hardEnd] == '#')) ||
 					strings.IndexByte(norm[atIdx+1:authEnd], ':') > 0
-				hasFieldPrefix := slashPos > 0 && (norm[slashPos-1] == '=' || norm[slashPos-1] == '"' || norm[slashPos-1] == '\'')
+				hasFieldPrefix := quotedFieldURI || (slashPos > 0 && norm[slashPos-1] == '=')
 				validAfterAt = hasHost && (hasURITail || hasFieldPrefix)
 			}
 		} else {

@@ -75346,6 +75346,12 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 				"sensitive_route_tokens_with_terminal_base64_and_percent_encoded_padding_masked_while_path_kv_preserved",
 				`level=warn authorization=denied response=403 uri="/accounts/password-reset/`+b64Core+`==" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="/accounts/password-reset/`+b64Core+`%3D%3D" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/accounts/password-reset/c2FtcGxl%2Fc2VjcmV0%2Ba2V5%3D%3D" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/accounts/password-reset/c2FtcGxl%2Fc2VjcmV0%2Ba2V5==" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/accounts/password-reset/qrstuvwxyzabcdefghijkl==" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/accounts/password-reset/qrstuvwxyzabcdef==" component=bq`+"\n"+
+					`level=info status=200 uri="/v1/cb/d0rz23-657af33d83ec47ac25d1c3a2bcc5e968=" component=bq`+"\n"+
+					`level=info status=200 uri="/accounts/password-reset/callbackUrl=" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="/accounts/password-reset/`+b64Core+`%3d%3d?next=/login" component=bq`+"\n"+
 					`level=warn uri="/accounts/reset/MQ/`+b64Core+`==/" component=bq`+"\n"+
 					`level=warn uri="https://app.example.com/verify/`+b64Core+`==#done" component=bq`+"\n"+
@@ -75357,6 +75363,12 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`level=info uri="/users/id=123" component=bq`+"\n",
 				`level=warn authorization=[REDACTED] response=403 uri="/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=info status=200 uri="/v1/cb/[REDACTED]" component=bq`+"\n"+
+					`level=info status=200 uri="/accounts/password-reset/callbackUrl=" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="/accounts/password-reset/[REDACTED]?next=/login" component=bq`+"\n"+
 					`level=warn uri="/accounts/reset/MQ/[REDACTED]/" component=bq`+"\n"+
 					`level=warn uri="https://app.example.com/verify/[REDACTED]#done" component=bq`+"\n"+
@@ -75382,12 +75394,17 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					"level=info event=pin_matched rate_limit_remaining=4 tokens=648251\n"+
 					"level=info event=pin_hash_mismatch rate_limit_remaining=4 tokens=648251\n"+
 					"level=info event=pin_revoked rate_limit_remaining=4 tokens=648251\n"+
+					"level=info event=pin_step_up rate_limit_remaining=4 tokens=648251\n"+
+					"level=info event=pin_used rate_limit_remaining=4 tokens=648251\n"+
 					`level=warn msg="PIN hash mismatch" rate_limit_remaining=4 tokens=648251`+"\n"+
 					`level=warn msg="PIN digest mismatch" rate_limit_remaining=4 tokens=648251`+"\n"+
 					`level=info msg="PIN verification succeeded" rate_limit_remaining=4 tokens=648251`+"\n"+
 					`level=info msg="PIN validation passed" rate_limit_remaining=4 tokens=648251`+"\n"+
 					`{"level":"info","event":"pin_success","rate_limit_remaining":4,"msg":"tokens=648251"}`+"\n"+
 					"level=info pin_count=4 rate_limit_remaining=4 tokens=42\n"+
+					"level=info status=ok pin_count=4 rate_limit_remaining=4 tokens=42\n"+
+					"level=info cpu_pin=1 rate_limit_remaining=4 tokens=42\n"+
+					`level=info msg="content hash mismatch" event=prompt_usage rate_limit_remaining=4 tokens=1500`+"\n"+
 					"level=info event=rate_limit rate_limit_remaining=4 tokens=42\n"+
 					"level=info event=prompt_usage pin_count=4 tokens=1500\n",
 				"level=info event=pin_success rate_limit_remaining=4 tokens=[REDACTED]\n"+
@@ -75399,12 +75416,17 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					"level=info event=pin_matched rate_limit_remaining=4 tokens=[REDACTED]\n"+
 					"level=info event=pin_hash_mismatch rate_limit_remaining=4 tokens=[REDACTED]\n"+
 					"level=info event=pin_revoked rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=info event=pin_step_up rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=info event=pin_used rate_limit_remaining=4 tokens=[REDACTED]\n"+
 					`level=warn msg="PIN hash mismatch" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
 					`level=warn msg="PIN digest mismatch" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
 					`level=info msg="PIN verification succeeded" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
 					`level=info msg="PIN validation passed" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
 					`{"level":"info","event":"pin_success","rate_limit_remaining":4,"msg":"tokens=[REDACTED]"}`+"\n"+
 					"level=info pin_count=4 rate_limit_remaining=4 tokens=42\n"+
+					"level=info status=ok pin_count=4 rate_limit_remaining=4 tokens=42\n"+
+					"level=info cpu_pin=1 rate_limit_remaining=4 tokens=42\n"+
+					`level=info msg="content hash mismatch" event=prompt_usage rate_limit_remaining=4 tokens=1500`+"\n"+
 					"level=info event=rate_limit rate_limit_remaining=4 tokens=42\n"+
 					"level=info event=prompt_usage pin_count=4 tokens=1500",
 			)
@@ -75441,13 +75463,19 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`level=info uri="/api/v1/query_range?query=up&start=1700000000.123&end=1700003600.456&step=60" component=bq`+"\n"+
 					`level=info uri="/api/v1/query_range?query=up&start=2026-12-05T12:00:00.000Z&end=2026-12-05T13:00:00.000Z&step=60" component=bq`+"\n"+
 					`level=info uri="/api/v1/query_range?query=up&from=2026-12-05T12%3A00%3A00%2B00%3A00&to=2026-12-05T13%3A00%3A00Z" component=bq`+"\n"+
-					`level=warn uri="/api/v1/query_range?start=`+skTok+`&end=`+jwtTok+`&token=SecretTok99" component=bq`+"\n",
+					`level=warn uri="/api/v1/query_range?start=`+skTok+`&end=`+jwtTok+`&token=SecretTok99" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/api/v1/sync?since=AbCdEfGhIjKlMnOpQrStUvWx123456" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/api/v1/events?from=657af33d83ec47ac25d1c3a2bcc5e968" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/api/v1/transfer?to=AbCdEfGhIjKlMnOpQrStUvWx123456" component=bq`+"\n",
 				`level=info uri="/api/v1/query_range?query=up&start=1700000000&end=1700003600&step=60" component=bq`+"\n"+
 					`level=info uri="/api/v1/query_range?query=up&start=1700000000000000&end=1700003600000000&step=60" component=bq`+"\n"+
 					`level=info uri="/api/v1/query_range?query=up&start=1700000000.123&end=1700003600.456&step=60" component=bq`+"\n"+
 					`level=info uri="/api/v1/query_range?query=up&start=2026-12-05T12:00:00.000Z&end=2026-12-05T13:00:00.000Z&step=60" component=bq`+"\n"+
 					`level=info uri="/api/v1/query_range?query=up&from=2026-12-05T12%3A00%3A00%2B00%3A00&to=2026-12-05T13%3A00%3A00Z" component=bq`+"\n"+
-					`level=warn uri="/api/v1/query_range?start=[REDACTED]&end=[REDACTED]&token=[REDACTED]" component=bq`,
+					`level=warn uri="/api/v1/query_range?start=[REDACTED]&end=[REDACTED]&token=[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/api/v1/sync?since=[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/api/v1/events?from=[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/api/v1/transfer?to=[REDACTED]" component=bq`,
 			)
 		})
 
@@ -75460,19 +75488,27 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 				t,
 				"hooks_host_static_webhook_routes_preserved_while_real_webhook_tokens_masked",
 				`level=info uri="https://hooks.example.invalid/api/webhooks/status" component=bq`+"\n"+
+					`level=info uri="https://hooks.example.invalid/api/webhooks/status/" component=bq`+"\n"+
 					`level=info uri="https://hooks.example.invalid/api/webhooks/health" component=bq`+"\n"+
 					`level=info uri="https://hooks.example.invalid/webhooks/metrics" component=bq`+"\n"+
 					`level=warn uri="https://hooks.example.invalid/api/webhooks/AbCdEfGh12345678" component=bq`+"\n"+
 					`level=warn uri="https://hooks.example.invalid/api/webhooks/1234567890/AbCdEfGh12345678" component=bq`+"\n"+
 					`level=warn uri="https://hooks.example.invalid/api/webhooks/status/AbCdEfGh12345678" component=bq`+"\n"+
+					`level=info uri="https://hooks.example.invalid/api/webhooks/AbCdEfGhIjKlMnOpQrStUvWx1234/status" component=bq`+"\n"+
+					`level=info uri="https://hooks.example.invalid/api/webhooks/AbCdEfGhIjKlMnOpQrStUvWx1234/test" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://`+strings.Join([]string{"hooks", "zapier", "com"}, ".")+`/hooks/catch/1234567/test" component=bq`+"\n"+
 					`level=warn uri="https://`+slackHost+slackPath+`" component=bq`+"\n"+
 					`level=warn uri="https://`+discordHost+discordPath+`" component=bq`+"\n",
 				`level=info uri="https://hooks.example.invalid/api/webhooks/status" component=bq`+"\n"+
+					`level=info uri="https://hooks.example.invalid/api/webhooks/status/" component=bq`+"\n"+
 					`level=info uri="https://hooks.example.invalid/api/webhooks/health" component=bq`+"\n"+
 					`level=info uri="https://hooks.example.invalid/webhooks/metrics" component=bq`+"\n"+
 					`level=warn uri="https://hooks.example.invalid/api/webhooks/[REDACTED]" component=bq`+"\n"+
 					`level=warn uri="https://hooks.example.invalid/api/webhooks/[REDACTED]" component=bq`+"\n"+
 					`level=warn uri="https://hooks.example.invalid/api/webhooks/[REDACTED]" component=bq`+"\n"+
+					`level=info uri="https://hooks.example.invalid/api/webhooks/[REDACTED]" component=bq`+"\n"+
+					`level=info uri="https://hooks.example.invalid/api/webhooks/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://`+strings.Join([]string{"hooks", "zapier", "com"}, ".")+`/hooks/catch/[REDACTED]" component=bq`+"\n"+
 					`level=warn uri="https://`+slackHost+`/services/[REDACTED]" component=bq`+"\n"+
 					`level=warn uri="https://`+discordHost+`/api/webhooks/[REDACTED]" component=bq`,
 			)
@@ -75487,24 +75523,30 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`url="//user:pass@host/path"`+"\n"+
 					"target=//user:pass@host/?a=1\n"+
 					"//alice:p%40ss@example.com/v1\n"+
+					"<//user:pass@host/>\n"+
 					`{"uri":"\/\/user:pass@host\/path"}`+"\n"+
 					`{"msg":"level=warn url=\"//user:pass@host/path\" component=bq"}`+"\n"+
 					"// contact: alice@example.com\n"+
 					"// author: bob@corp.com\n"+
 					"// http: see foo@bar.com\n"+
 					"//author:bob@corp.com\n"+
+					`level=info msg="//author:bob@corp.com" component=bq`+"\n"+
+					`{"msg":"//author:bob@corp.com"}`+"\n"+
 					"//alice@example.com/v1\n",
 				"//user:[REDACTED]@host/\n"+
 					"//user:[REDACTED]@host:5432/db\n"+
 					`url="//user:[REDACTED]@host/path"`+"\n"+
 					"target=//user:[REDACTED]@host/?a=1\n"+
 					"//alice:[REDACTED]@example.com/v1\n"+
+					"<//user:[REDACTED]@host/>\n"+
 					`{"uri":"\/\/user:[REDACTED]@host\/path"}`+"\n"+
 					`{"msg":"level=warn url=\"//user:[REDACTED]@host/path\" component=bq"}`+"\n"+
 					"// contact: alice@example.com\n"+
 					"// author: bob@corp.com\n"+
 					"// http: see foo@bar.com\n"+
 					"//author:bob@corp.com\n"+
+					`level=info msg="//author:bob@corp.com" component=bq`+"\n"+
+					`{"msg":"//author:bob@corp.com"}`+"\n"+
 					"//alice@example.com/v1",
 			)
 		})
