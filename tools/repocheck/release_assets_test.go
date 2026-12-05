@@ -32302,6 +32302,14 @@ func TestIssue258MakeAndShellEdgeCases(t *testing.T) {
 				name:   "passthrough_command_wrapper_with_dash_p_flag_finish_rejected",
 				script: "finish() { exec true; }\ncommand() { shift; \"$@\"; }\ncommand -p finish\ngo test -race -cover -count=1 -timeout=25m ./...\n",
 			},
+			{
+				name:   "passthrough_command_wrapper_via_positional_forwarder_rejected",
+				script: "finish() { exec true; }\ncommand() { \"$@\"; }\nrun() { \"$@\"; }\nrun command finish\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "passthrough_command_wrapper_via_positional_forwarder_with_flag_rejected",
+				script: "finish() { exec true; }\ncommand() { shift; \"$@\"; }\nrun() { \"$@\"; }\nrun command -p finish\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
 		} {
 			ok, err := activeShellHasMatchingGoTest(tc.script, pred)
 			if err != nil {
