@@ -75337,6 +75337,178 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			)
 		})
 	})
+
+	t.Run("round14_review_regressions", func(t *testing.T) {
+		t.Run("blocking1_sensitive_route_base64_padded_tokens", func(t *testing.T) {
+			b64Core := "c2FtcGxlLXJlc2V0LWtleQ"
+			assertExactParity(
+				t,
+				"sensitive_route_tokens_with_terminal_base64_and_percent_encoded_padding_masked_while_path_kv_preserved",
+				`level=warn authorization=denied response=403 uri="/accounts/password-reset/`+b64Core+`==" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/accounts/password-reset/`+b64Core+`%3D%3D" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/accounts/password-reset/`+b64Core+`%3d%3d?next=/login" component=bq`+"\n"+
+					`level=warn uri="/accounts/reset/MQ/`+b64Core+`==/" component=bq`+"\n"+
+					`level=warn uri="https://app.example.com/verify/`+b64Core+`==#done" component=bq`+"\n"+
+					`{"uri":"/accounts/password-reset/`+b64Core+`=="}`+"\n"+
+					`{"uri":"/accounts/password-reset/`+b64Core+`%3D%3D"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"/accounts/password-reset/`+b64Core+`==\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"/accounts/password-reset/`+b64Core+`%3D%3D\" component=bq"}`+"\n"+
+					`level=info uri="/accounts/password-reset/step=1" component=bq`+"\n"+
+					`level=info uri="/users/id=123" component=bq`+"\n",
+				`level=warn authorization=[REDACTED] response=403 uri="/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/accounts/password-reset/[REDACTED]?next=/login" component=bq`+"\n"+
+					`level=warn uri="/accounts/reset/MQ/[REDACTED]/" component=bq`+"\n"+
+					`level=warn uri="https://app.example.com/verify/[REDACTED]#done" component=bq`+"\n"+
+					`{"uri":"/accounts/password-reset/[REDACTED]"}`+"\n"+
+					`{"uri":"/accounts/password-reset/[REDACTED]"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"/accounts/password-reset/[REDACTED]\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"/accounts/password-reset/[REDACTED]\" component=bq"}`+"\n"+
+					`level=info uri="/accounts/password-reset/step=1" component=bq`+"\n"+
+					`level=info uri="/users/id=123" component=bq`,
+			)
+		})
+
+		t.Run("blocking2_pin_success_and_pin_hash_mismatch_veto_numeric_tokens", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"explicit_pin_success_and_hash_mismatch_override_rate_limit_while_pin_count_and_rate_limit_preserved",
+				"level=info event=pin_success rate_limit_remaining=4 tokens=648251\n"+
+					"level=info event=pin_ok rate_limit_remaining=4 tokens=648251\n"+
+					"level=info event=pin_valid rate_limit_remaining=4 tokens=648251\n"+
+					"level=info event=pin_verified rate_limit_remaining=4 tokens=648251\n"+
+					"level=info event=pin_accepted rate_limit_remaining=4 tokens=648251\n"+
+					"level=info event=pin_passed rate_limit_remaining=4 tokens=648251\n"+
+					"level=info event=pin_matched rate_limit_remaining=4 tokens=648251\n"+
+					"level=info event=pin_hash_mismatch rate_limit_remaining=4 tokens=648251\n"+
+					"level=info event=pin_revoked rate_limit_remaining=4 tokens=648251\n"+
+					`level=warn msg="PIN hash mismatch" rate_limit_remaining=4 tokens=648251`+"\n"+
+					`level=warn msg="PIN digest mismatch" rate_limit_remaining=4 tokens=648251`+"\n"+
+					`level=info msg="PIN verification succeeded" rate_limit_remaining=4 tokens=648251`+"\n"+
+					`level=info msg="PIN validation passed" rate_limit_remaining=4 tokens=648251`+"\n"+
+					`{"level":"info","event":"pin_success","rate_limit_remaining":4,"msg":"tokens=648251"}`+"\n"+
+					"level=info pin_count=4 rate_limit_remaining=4 tokens=42\n"+
+					"level=info event=rate_limit rate_limit_remaining=4 tokens=42\n"+
+					"level=info event=prompt_usage pin_count=4 tokens=1500\n",
+				"level=info event=pin_success rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=info event=pin_ok rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=info event=pin_valid rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=info event=pin_verified rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=info event=pin_accepted rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=info event=pin_passed rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=info event=pin_matched rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=info event=pin_hash_mismatch rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=info event=pin_revoked rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					`level=warn msg="PIN hash mismatch" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="PIN digest mismatch" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg="PIN verification succeeded" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg="PIN validation passed" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`{"level":"info","event":"pin_success","rate_limit_remaining":4,"msg":"tokens=[REDACTED]"}`+"\n"+
+					"level=info pin_count=4 rate_limit_remaining=4 tokens=42\n"+
+					"level=info event=rate_limit rate_limit_remaining=4 tokens=42\n"+
+					"level=info event=prompt_usage pin_count=4 tokens=1500",
+			)
+		})
+
+		t.Run("smaller1_authorization_denied_for_post_path_preserved", func(t *testing.T) {
+			skTrailing := strings.Join([]string{"sk", "live", "secret123456"}, "_")
+			assertExactParity(
+				t,
+				"authorization_diagnostic_prose_with_rest_path_preserved_while_real_credentials_redacted",
+				"Authorization: denied for POST /v1/traces\n"+
+					"Authorization: refused for GET /api/v1/logs\n"+
+					"Authorization: failed for POST /v1/metrics\n"+
+					"Authorization: Bearer denied\n"+
+					"Authorization: denied-token-abc123456789\n"+
+					"Authorization: denied for POST /v1/traces "+skTrailing+"\n",
+				"Authorization: denied for POST /v1/traces\n"+
+					"Authorization: refused for GET /api/v1/logs\n"+
+					"Authorization: failed for POST /v1/metrics\n"+
+					"Authorization: Bearer [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]",
+			)
+		})
+
+		t.Run("smaller2_query_range_start_end_timestamps_preserved", func(t *testing.T) {
+			skTok := strings.Join([]string{"sk", "live", "9988776655"}, "_")
+			jwtTok := strings.Join([]string{"eyJhbGciOiJFUzI1NiJ9", "eyJzdWIiOiJ1c2VyIn0", "sig"}, ".")
+			assertExactParity(
+				t,
+				"query_range_epoch_fractional_and_rfc3339_timestamps_preserved_while_secret_params_and_tokens_masked",
+				`level=info uri="/api/v1/query_range?query=up&start=1700000000&end=1700003600&step=60" component=bq`+"\n"+
+					`level=info uri="/api/v1/query_range?query=up&start=1700000000000000&end=1700003600000000&step=60" component=bq`+"\n"+
+					`level=info uri="/api/v1/query_range?query=up&start=1700000000.123&end=1700003600.456&step=60" component=bq`+"\n"+
+					`level=info uri="/api/v1/query_range?query=up&start=2026-12-05T12:00:00.000Z&end=2026-12-05T13:00:00.000Z&step=60" component=bq`+"\n"+
+					`level=info uri="/api/v1/query_range?query=up&from=2026-12-05T12%3A00%3A00%2B00%3A00&to=2026-12-05T13%3A00%3A00Z" component=bq`+"\n"+
+					`level=warn uri="/api/v1/query_range?start=`+skTok+`&end=`+jwtTok+`&token=SecretTok99" component=bq`+"\n",
+				`level=info uri="/api/v1/query_range?query=up&start=1700000000&end=1700003600&step=60" component=bq`+"\n"+
+					`level=info uri="/api/v1/query_range?query=up&start=1700000000000000&end=1700003600000000&step=60" component=bq`+"\n"+
+					`level=info uri="/api/v1/query_range?query=up&start=1700000000.123&end=1700003600.456&step=60" component=bq`+"\n"+
+					`level=info uri="/api/v1/query_range?query=up&start=2026-12-05T12:00:00.000Z&end=2026-12-05T13:00:00.000Z&step=60" component=bq`+"\n"+
+					`level=info uri="/api/v1/query_range?query=up&from=2026-12-05T12%3A00%3A00%2B00%3A00&to=2026-12-05T13%3A00%3A00Z" component=bq`+"\n"+
+					`level=warn uri="/api/v1/query_range?start=[REDACTED]&end=[REDACTED]&token=[REDACTED]" component=bq`,
+			)
+		})
+
+		t.Run("smaller3_hooks_host_static_webhook_status_route_preserved", func(t *testing.T) {
+			slackHost := strings.Join([]string{"hooks", "slack", "com"}, ".")
+			slackPath := strings.Join([]string{"", "services", "T00000000", "B00000000", strings.Repeat("X", 24)}, "/")
+			discordHost := strings.Join([]string{"discord", "com"}, ".")
+			discordPath := strings.Join([]string{"", "api", "webhooks", "123456789012345678", "AbCdEfGhIjKlMnOpQrStUvWxYz"}, "/")
+			assertExactParity(
+				t,
+				"hooks_host_static_webhook_routes_preserved_while_real_webhook_tokens_masked",
+				`level=info uri="https://hooks.example.invalid/api/webhooks/status" component=bq`+"\n"+
+					`level=info uri="https://hooks.example.invalid/api/webhooks/health" component=bq`+"\n"+
+					`level=info uri="https://hooks.example.invalid/webhooks/metrics" component=bq`+"\n"+
+					`level=warn uri="https://hooks.example.invalid/api/webhooks/AbCdEfGh12345678" component=bq`+"\n"+
+					`level=warn uri="https://hooks.example.invalid/api/webhooks/1234567890/AbCdEfGh12345678" component=bq`+"\n"+
+					`level=warn uri="https://hooks.example.invalid/api/webhooks/status/AbCdEfGh12345678" component=bq`+"\n"+
+					`level=warn uri="https://`+slackHost+slackPath+`" component=bq`+"\n"+
+					`level=warn uri="https://`+discordHost+discordPath+`" component=bq`+"\n",
+				`level=info uri="https://hooks.example.invalid/api/webhooks/status" component=bq`+"\n"+
+					`level=info uri="https://hooks.example.invalid/api/webhooks/health" component=bq`+"\n"+
+					`level=info uri="https://hooks.example.invalid/webhooks/metrics" component=bq`+"\n"+
+					`level=warn uri="https://hooks.example.invalid/api/webhooks/[REDACTED]" component=bq`+"\n"+
+					`level=warn uri="https://hooks.example.invalid/api/webhooks/[REDACTED]" component=bq`+"\n"+
+					`level=warn uri="https://hooks.example.invalid/api/webhooks/[REDACTED]" component=bq`+"\n"+
+					`level=warn uri="https://`+slackHost+`/services/[REDACTED]" component=bq`+"\n"+
+					`level=warn uri="https://`+discordHost+`/api/webhooks/[REDACTED]" component=bq`,
+			)
+		})
+
+		t.Run("smaller4_scheme_relative_uri_password_redacted_while_comments_preserved", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"scheme_relative_uri_passwords_masked_while_slash_comments_preserved",
+				"//user:pass@host/\n"+
+					"//user:pass@host:5432/db\n"+
+					`url="//user:pass@host/path"`+"\n"+
+					"target=//user:pass@host/?a=1\n"+
+					"//alice:p%40ss@example.com/v1\n"+
+					`{"uri":"\/\/user:pass@host\/path"}`+"\n"+
+					`{"msg":"level=warn url=\"//user:pass@host/path\" component=bq"}`+"\n"+
+					"// contact: alice@example.com\n"+
+					"// author: bob@corp.com\n"+
+					"// http: see foo@bar.com\n"+
+					"//author:bob@corp.com\n"+
+					"//alice@example.com/v1\n",
+				"//user:[REDACTED]@host/\n"+
+					"//user:[REDACTED]@host:5432/db\n"+
+					`url="//user:[REDACTED]@host/path"`+"\n"+
+					"target=//user:[REDACTED]@host/?a=1\n"+
+					"//alice:[REDACTED]@example.com/v1\n"+
+					`{"uri":"\/\/user:[REDACTED]@host\/path"}`+"\n"+
+					`{"msg":"level=warn url=\"//user:[REDACTED]@host/path\" component=bq"}`+"\n"+
+					"// contact: alice@example.com\n"+
+					"// author: bob@corp.com\n"+
+					"// http: see foo@bar.com\n"+
+					"//author:bob@corp.com\n"+
+					"//alice@example.com/v1",
+			)
+		})
+	})
 }
 
 var raceDetectorEnabled = func() bool {

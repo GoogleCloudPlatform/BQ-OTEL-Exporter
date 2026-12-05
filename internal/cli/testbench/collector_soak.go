@@ -15049,11 +15049,35 @@ func isHeartbeatCapabilityHost(hostLow string) bool {
 func isBenignWebhookStaticLeaf(low string) bool {
 	switch low {
 	case "status", "health", "healthz", "ready", "readyz", "live", "livez",
-		"ping", "metrics", "info", "version", "list", "docs", "help", "schema":
+		"ping", "metrics", "info", "version", "list", "docs", "help", "schema",
+		"config", "events", "types", "subscriptions", "endpoints", "deliveries",
+		"test", "verify", "v1", "v2":
 		return true
 	default:
 		return false
 	}
+}
+
+func isAllBenignWebhookStaticPath(pathLow string) bool {
+	if len(pathLow) <= 1 || pathLow[0] != '/' {
+		return false
+	}
+	count := 0
+	for i := 1; i < len(pathLow); {
+		j := i
+		for j < len(pathLow) && pathLow[j] != '/' {
+			j++
+		}
+		if j > i {
+			seg := pathLow[i:j]
+			if seg != "api" && seg != "webhooks" && seg != "webhook" && seg != "hooks" && seg != "services" && !isBenignWebhookStaticLeaf(seg) {
+				return false
+			}
+			count++
+		}
+		i = j + 1
+	}
+	return count > 0
 }
 
 func matchTelegramBotTokenSegment(seg string) (tokStartRel, tokEndRel int, ok bool) {
@@ -15198,30 +15222,62 @@ func isSensitiveCapabilityActionPathSeg(low string) bool {
 	}
 }
 
+// stripTerminalBase64Padding strips up to 2 trailing base64/base64url padding
+// units ('=', '%3D'/'%3d', or '%253D'/'%253d') from the end of seg and returns
+// the core segment and whether terminal padding was present. Non-terminal '='
+// (e.g. path k=v pairs like "step=1") is left intact.
+func stripTerminalBase64Padding(seg string) (core string, hadPadding bool) {
+	cur := seg
+	for range 2 {
+		switch {
+		case strings.HasSuffix(cur, "="):
+			cur = cur[:len(cur)-1]
+			hadPadding = true
+		case len(cur) >= 3 && strings.EqualFold(cur[len(cur)-3:], "%3d"):
+			cur = cur[:len(cur)-3]
+			hadPadding = true
+		case len(cur) >= 5 && strings.EqualFold(cur[len(cur)-5:], "%253d"):
+			cur = cur[:len(cur)-5]
+			hadPadding = true
+		default:
+			return cur, hadPadding
+		}
+	}
+	return cur, hadPadding
+}
+
 func isOpaquePathCapabilitySegment(seg string, allowAmbiguousOpaque bool) bool {
 	if len(seg) < 8 || seg == "[REDACTED]" || seg == "[REDACTED_PRIVATE_KEY]" {
 		return false
 	}
-	if strings.ContainsAny(seg, "@;=\\[]") || containsPercentEncodedURLMarker(seg) {
+	core := seg
+	hadB64Pad := false
+	if allowAmbiguousOpaque {
+		core, hadB64Pad = stripTerminalBase64Padding(seg)
+		if len(core) < 8 {
+			return false
+		}
+	}
+	if strings.ContainsAny(core, "@;=\\[]") || containsPercentEncodedURLMarker(core) {
 		return false
 	}
-	low := strings.ToLower(seg)
-	if hasSecretTokenPrefix(low) || (strings.Count(seg, ".") == 2 && strings.HasPrefix(seg, "eyJ")) || isDelimitedCryptoPathToken(low) {
+	low := strings.ToLower(core)
+	if hasSecretTokenPrefix(low) || (strings.Count(core, ".") == 2 && strings.HasPrefix(core, "eyJ")) || isDelimitedCryptoPathToken(low) {
 		return true
 	}
 	if !allowAmbiguousOpaque {
 		return false
 	}
-	if isStandardUUIDLower(low) || (len(seg) >= 16 && isLowerHexToken(low)) {
+	if isStandardUUIDLower(low) || (len(core) >= 16 && isLowerHexToken(low)) {
 		return true
 	}
-	if len(seg) < 16 || strings.IndexByte(seg, '.') >= 0 || isVersionedServiceIdentifier(low) ||
+	if (!hadB64Pad && len(core) < 16) || strings.IndexByte(core, '.') >= 0 || isVersionedServiceIdentifier(low) ||
 		isHumanDelimitedServiceLabel(low, '-') || isHumanDelimitedServiceLabel(low, '_') {
 		return false
 	}
-	hasUpper, hasLower, hasDigit, hasBase64Sym := false, false, false, false
-	for i := 0; i < len(seg); i++ {
-		c := seg[i]
+	hasUpper, hasLower, hasDigit, hasBase64Sym := false, false, false, hadB64Pad
+	for i := 0; i < len(core); i++ {
+		c := core[i]
 		switch {
 		case c >= 'A' && c <= 'Z':
 			hasUpper = true
@@ -15249,10 +15305,13 @@ func isOpaquePathCapabilitySegment(seg string, allowAmbiguousOpaque bool) bool {
 	if hasBase64Sym {
 		classes++
 	}
+	if hadB64Pad && classes >= 2 && (hasUpper || hasDigit) {
+		return true
+	}
 	if classes >= 2 && hasDigit {
 		return true
 	}
-	return len(seg) >= 24 && hasBase64Sym && classes >= 2 && strings.IndexByte(seg, '-') < 0
+	return len(core) >= 24 && hasBase64Sym && classes >= 2 && strings.IndexByte(core, '-') < 0
 }
 
 // secretWebhookPathRedactSpan returns the [start, end) byte range inside path
@@ -15336,19 +15395,27 @@ func secretWebhookPathRedactSpan(hostLow, path string) (int, int, bool) {
 				if !isBenignWebhookStaticLeaf(strings.ToLower(seg2)) {
 					return len(prefix), len(path), true
 				}
-			} else if (isWebhookURLHost(hostLow) || strings.Contains(hostLow, "discord") || strings.Contains(hostLow, "zapier")) &&
-				!isBenignWebhookStaticLeaf(strings.ToLower(rest)) {
+				return 0, 0, false
+			}
+			if isBenignWebhookStaticLeaf(strings.ToLower(rest)) {
+				return 0, 0, false
+			}
+			if isWebhookURLHost(hostLow) || strings.Contains(hostLow, "discord") || strings.Contains(hostLow, "zapier") {
 				return len(prefix), len(path), true
 			}
 		case "/webhooks/":
-			if isWebhookURLHost(hostLow) && !isBenignWebhookStaticLeaf(strings.ToLower(rest)) {
-				return len(prefix), len(path), true
-			}
 			if slash := strings.IndexByte(rest, '/'); slash > 0 && slash+1 < len(rest) {
 				seg2 := rest[slash+1:]
-				if !isBenignWebhookStaticLeaf(strings.ToLower(seg2)) && (isOpaquePathCapabilitySegment(seg2, true) || isAllASCIIDigitsStr(rest[:slash])) {
+				if !isBenignWebhookStaticLeaf(strings.ToLower(seg2)) && (isWebhookURLHost(hostLow) || isOpaquePathCapabilitySegment(seg2, true) || isAllASCIIDigitsStr(rest[:slash])) {
 					return len(prefix), len(path), true
 				}
+				return 0, 0, false
+			}
+			if isBenignWebhookStaticLeaf(strings.ToLower(rest)) {
+				return 0, 0, false
+			}
+			if isWebhookURLHost(hostLow) {
+				return len(prefix), len(path), true
 			}
 		case "/webhookb2/", "/incomingwebhooks/":
 			if hostLow != "" || strings.Contains(strings.ToLower(rest), "/incomingwebhook") || strings.IndexByte(rest, '/') > 0 {
@@ -15356,7 +15423,7 @@ func secretWebhookPathRedactSpan(hostLow, path string) (int, int, bool) {
 			}
 		}
 	}
-	if isWebhookURLHost(hostLow) && !isBenignWebhookStaticLeaf(strings.ToLower(path[1:])) {
+	if isWebhookURLHost(hostLow) && !isAllBenignWebhookStaticPath(pathLow) {
 		return 1, len(path), true
 	}
 	return 0, 0, false
@@ -21331,7 +21398,7 @@ func scanHTTPAuthSchemePayloadEnd(line string, tokStart, firstTokEnd int) (vEnd,
 
 func isSafeHTTPAuthSingleTokenProseWord(low string) bool {
 	switch low {
-	case "unauthorized", "mismatch", "rejected", "expired", "failed", "failure", "invalid", "missing",
+	case "unauthorized", "mismatch", "rejected", "refused", "expired", "failed", "failure", "invalid", "missing",
 		"denied", "forbidden", "required", "unknown", "unsupported", "accepted", "verified", "disabled",
 		"enabled", "expected", "unexpected", "configured", "unconfigured", "misconfigured",
 		"unrecognized", "unspecified", "unimplemented", "disconnected", "terminated", "interrupted",
@@ -21665,6 +21732,51 @@ func isLowerHexToken(low string) bool {
 	return true
 }
 
+func isBenignDiagnosticURLPathToken(tok string) bool {
+	if len(tok) < 2 || tok[0] != '/' || strings.ContainsAny(tok, "?#=@%;\\[]\"' \t") {
+		return false
+	}
+	if _, _, isWebhook := secretWebhookPathRedactSpan("", tok); isWebhook {
+		return false
+	}
+	segCount := 0
+	for i := 1; i < len(tok); {
+		j := i
+		for j < len(tok) && tok[j] != '/' {
+			j++
+		}
+		if j > i {
+			seg := tok[i:j]
+			if _, _, isTG := matchTelegramBotTokenSegment(seg); isTG || isOpaquePathCapabilitySegment(seg, true) {
+				return false
+			}
+			low := strings.ToLower(seg)
+			allLowerAlpha := true
+			for k := 0; k < len(seg); k++ {
+				if seg[k] < 'a' || seg[k] > 'z' {
+					allLowerAlpha = false
+					break
+				}
+			}
+			isShortVer := len(seg) >= 2 && len(seg) <= 10 && seg[0] == 'v' && seg[1] >= '0' && seg[1] <= '9' && func() bool {
+				for k := 1; k < len(seg); k++ {
+					if (seg[k] < '0' || seg[k] > '9') && (seg[k] < 'a' || seg[k] > 'z') {
+						return false
+					}
+				}
+				return true
+			}()
+			isShortNum := len(seg) <= 6 && isAllASCIIDigitsStr(seg)
+			if !allLowerAlpha && !isShortVer && !isShortNum && !isHumanDelimitedServiceLabel(low, '-') && !isHumanDelimitedServiceLabel(low, '_') {
+				return false
+			}
+			segCount++
+		}
+		i = j + 1
+	}
+	return segCount > 0
+}
+
 func looksLikeStrongProseSchemeCredentialToken(tok string) bool {
 	if inner, quoted := unwrapHTTPAuthQuoteToken(tok); quoted {
 		tok = inner
@@ -21674,7 +21786,7 @@ func looksLikeStrongProseSchemeCredentialToken(tok string) bool {
 		return false
 	}
 	low := strings.ToLower(trimmed)
-	if isBenignSingleHTTPURLToken(trimmed) ||
+	if isBenignSingleHTTPURLToken(trimmed) || isBenignDiagnosticURLPathToken(trimmed) ||
 		isSafeUnknownSchemeStatusOrProseToken(low) || isNonAuthSchemeProseWord(low) ||
 		isVersionedServiceIdentifier(trimmed) || isDiagnosticEndpointOrAddrPort(trimmed) {
 		return false
@@ -21952,7 +22064,8 @@ func scanTrailingCredentialAfterSafeAuthToken(s string, startPos int) (int, bool
 		tokTrimmed := strings.TrimRight(tok, ".,;!?")
 		tokLow := strings.ToLower(tokTrimmed)
 		isProse := isSafeUnknownSchemeStatusOrProseToken(tokLow) || isNonAuthSchemeProseWord(tokLow) ||
-			isVersionedServiceIdentifier(tokTrimmed) || isDiagnosticEndpointOrAddrPort(tokTrimmed)
+			isVersionedServiceIdentifier(tokTrimmed) || isDiagnosticEndpointOrAddrPort(tokTrimmed) ||
+			isBenignDiagnosticURLPathToken(tokTrimmed)
 		if !isProse && len(tokLow) > 0 && len(tokLow) <= 20 {
 			allLower := true
 			for k := 0; k < len(tokLow); k++ {
@@ -23348,6 +23461,11 @@ func collectHTTPAuthSchemeSpanInSubSliceWithMeta(sub string, baseOff int, stopAt
 	}
 	vEnd, _, _, sawAuthParam, tokenCount, endedInQuote := scanHTTPAuthSchemePayloadEndWithMetaMode(sub, schemeStart, firstTokEnd, true)
 	shouldRedact := vEnd > schemeEnd && shouldRedactColonHTTPAuthPayloadForScheme(sub, strings.ToLower(scheme), schemeEnd, vEnd, isKnownScheme, sawAuthParam, tokenCount)
+	if !shouldRedact && !isKnownScheme && vEnd == schemeEnd &&
+		(strings.ContainsAny(scheme, "0123456789_=+/.") || hasSecretTokenPrefix(strings.ToLower(scheme))) &&
+		looksLikeStrongProseSchemeCredentialToken(scheme) {
+		shouldRedact = true
+	}
 	if !shouldRedact && !isKnownScheme && !sawAuthParam && vEnd > schemeEnd {
 		firstTok := strings.TrimSpace(strings.TrimLeft(sub[schemeEnd:vEnd], " \t,"))
 		if !stopAtKnownScheme || !isHTTPAuthSchemeToken(firstTok) {
@@ -24582,6 +24700,8 @@ func isSafeNonCredentialQueryParamKeyPlain(k string) bool {
 		"project_code", "project-code", "state",
 		"trace_id", "span_id", "request_id", "correlation_id",
 		"page", "limit", "offset", "cursor", "sort", "filter", "q", "query",
+		"start", "end", "from", "to", "since", "until", "step", "time", "timestamp",
+		"start_time", "end_time", "start-time", "end-time", "interval", "window", "range", "timeout",
 		"component", "service", "app", "workload", "role", "job", "env", "tier",
 		"retry_count", "status", "ok", "v", "version", "format", "lang", "locale":
 		return true
@@ -24601,6 +24721,48 @@ func isSafeNonCredentialQueryParamKey(k string) bool {
 	return isSafeNonCredentialQueryParamKeyPlain(k)
 }
 
+func isTimestampLikeURLQueryValue(v string) bool {
+	// Pure numeric Unix epoch (seconds/millis/micros/nanos) or fractional epoch (e.g. 1700000000.123).
+	allNumOrDot := true
+	dots := 0
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c == '.' {
+			dots++
+			if dots > 1 || i == 0 || i == len(v)-1 {
+				allNumOrDot = false
+				break
+			}
+			continue
+		}
+		if c < '0' || c > '9' {
+			allNumOrDot = false
+			break
+		}
+	}
+	if allNumOrDot && len(v) <= 24 {
+		return true
+	}
+	// RFC 3339 / ISO-8601 timestamp (plain or with percent-encoded ':' / '+').
+	if len(v) >= 19 && len(v) <= 40 &&
+		v[4] == '-' && v[7] == '-' && (v[10] == 'T' || v[10] == 't' || v[10] == ' ') &&
+		isAllASCIIDigitsStr(v[0:4]) && isAllASCIIDigitsStr(v[5:7]) && isAllASCIIDigitsStr(v[8:10]) {
+		for i := 11; i < len(v); i++ {
+			c := v[i]
+			if (c >= '0' && c <= '9') || c == ':' || c == '.' || c == '+' || c == '-' || c == 'Z' || c == 'z' {
+				continue
+			}
+			if c == '%' && i+2 < len(v) && (strings.EqualFold(v[i:i+3], "%3a") || strings.EqualFold(v[i:i+3], "%2b")) {
+				i += 2
+				continue
+			}
+			return false
+		}
+		return true
+	}
+	return false
+}
+
 // isCredentialShapedURLQueryValue fails closed on high-signal credential-shaped
 // values (JWTs, secret prefixes, >=16-char hex tokens, or >=24-char opaque
 // high-entropy/base64 tokens) in unlisted URL query/fragment parameters while
@@ -24613,7 +24775,7 @@ func isCredentialShapedURLQueryValue(k, v string) bool {
 	if hasSecretTokenPrefix(vLow) || (strings.Count(v, ".") == 2 && strings.HasPrefix(v, "eyJ")) {
 		return true
 	}
-	if isSafeNonCredentialQueryParamKey(k) {
+	if isSafeNonCredentialQueryParamKey(k) || isTimestampLikeURLQueryValue(v) {
 		return false
 	}
 	if len(v) >= 16 && isLowerHexToken(vLow) {
@@ -25455,12 +25617,18 @@ func isPINFailureOrLifecycleWord(w string) bool {
 		"send", "sent", "issue", "issued", "issuing",
 		"generate", "generated", "create", "created",
 		"change", "changed", "update", "updated", "unlock", "unlocked",
-		"prompt", "prompted", "prompting", "accept", "accepted",
-		"reject", "rejected", "deny", "denied", "granted", "challenge", "challenged",
+		"prompt", "prompted", "prompting", "accept", "accepted", "approve", "approved",
+		"reject", "rejected", "deny", "denied", "granted", "allow", "allowed", "challenge", "challenged",
+		"success", "succeeded", "succeed", "ok", "valid", "pass", "passed", "passing",
+		"complete", "completed", "auth", "authenticated", "authorized",
+		"revoke", "revoked", "revoking", "revocation",
+		"hash", "hashed", "hashing", "digest", "checksum",
+		"compare", "compared", "comparing", "comparison",
+		"stored", "saved", "cleared", "deleted", "removed", "setup", "enrolled", "enrollment",
 		"required", "missing", "lockout", "locked", "blocked", "block", "blocking",
 		"throttle", "throttled", "throttling", "limited", "cooldown", "suspended", "disabled",
 		"exceeded", "exceeds", "exceed", "exhausted", "reached",
-		"mismatch", "match", "unmatched",
+		"mismatch", "match", "matched", "matching", "unmatched",
 		"found", "set", "configured", "registered", "recognized", "known", "unknown",
 		"unverified", "malformed", "corrupted", "canceled", "cancelled", "aborted",
 		"error", "errors", "err", "fail", "fails", "failing", "fault", "exception", "timeout",
@@ -25478,7 +25646,7 @@ func isPINPhraseBridgeWord(w string) bool {
 		"can", "cannot", "could", "must", "should", "will", "would",
 		"to", "for", "of", "the", "a", "an", "still", "now",
 		"you", "that", "which", "provided", "supplied", "given",
-		"comparison", "compare", "comparing", "lookup",
+		"comparison", "compare", "comparing", "lookup", "hash", "digest", "checksum", "salt",
 		"limit", "limits", "count", "many", "max", "maximum", "rate", "threshold",
 		"your", "user", "account", "card", "device", "security",
 		"value", "input", "number", "digit", "digits":
@@ -25603,6 +25771,11 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 			}
 		}
 		isLogLevelErrorWord := (w == "error" || w == "errors" || w == "err") && (prev == "level" || prev == "lvl" || prev == "severity")
+		isGenericNonPrePINWord := w == "code" || w == "codes" || w == "token" || w == "tokens" ||
+			w == "prompt" || w == "match" || w == "ok" || w == "allow" || w == "allowed" ||
+			w == "complete" || w == "completed" || w == "pass" || w == "passed" || w == "passing" ||
+			w == "success" || w == "succeeded" || w == "succeed" || w == "valid" || w == "set" ||
+			w == "found" || w == "known" || w == "configured" || w == "stored" || w == "saved"
 		switch {
 		case w == "pin" || w == "pins":
 			if pinPreSteps > 0 {
@@ -25613,7 +25786,7 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 			pinPreSteps = 3
 		case w == "many" && prev == "too":
 			pinPreSteps = 3
-		case isPINFailureOrLifecycleWord(w) && w != "code" && w != "codes" && w != "token" && w != "tokens" && w != "prompt" && w != "match" && !isLogLevelErrorWord:
+		case isPINFailureOrLifecycleWord(w) && !isGenericNonPrePINWord && !isLogLevelErrorWord:
 			pinPreSteps = 3
 		case pinPreSteps > 0:
 			if isPINPhraseBridgeWord(w) {
@@ -28983,12 +29156,12 @@ func extractFieldKeyBeforeAssign(s string, assignIdx int) string {
 }
 
 func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks []diagSpan) []diagSpan {
-	if strings.IndexByte(line, '@') < 0 || (!strings.Contains(line, "://") && !strings.Contains(line, `:\/\/`) && !strings.Contains(line, `:\\/\\/`)) {
+	if strings.IndexByte(line, '@') < 0 || (!strings.Contains(line, "//") && !strings.Contains(line, `\/\/`) && !strings.Contains(line, `\\/\\/`)) {
 		return nil
 	}
 	eol := stripSingleTrailingCR(line, len(line))
 	norm, idxMap := normalizeJSONEscapedSlashesWithMap(line[:eol])
-	if !strings.Contains(norm, "://") {
+	if !strings.Contains(norm, "//") {
 		return nil
 	}
 	var spans []diagSpan
@@ -29011,23 +29184,44 @@ func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks [
 			repl:  "[REDACTED]",
 		})
 	}
-	for pos := 0; pos+3 < len(norm); {
-		rel := strings.Index(norm[pos:], "://")
+	for pos := 0; pos+2 < len(norm); {
+		rel := strings.Index(norm[pos:], "//")
 		if rel < 0 {
 			break
 		}
-		sep := pos + rel
-		pos = sep + 3
-		schemeStart := sep
-		for schemeStart > 0 && sep-schemeStart < 24 && isURISchemeByte(norm[schemeStart-1]) {
-			schemeStart--
-		}
-		schemeLen := sep - schemeStart
-		if schemeLen < 2 || ((norm[schemeStart] < 'a' || norm[schemeStart] > 'z') && (norm[schemeStart] < 'A' || norm[schemeStart] > 'Z')) {
-			continue
-		}
-		if schemeStart > 0 && isURISchemeByte(norm[schemeStart-1]) {
-			continue
+		slashPos := pos + rel
+		pos = slashPos + 2
+		isSchemeRelative := true
+		schemeStart := slashPos
+		scheme := ""
+		if slashPos > 0 && norm[slashPos-1] == ':' {
+			sep := slashPos - 1
+			schemeStart = sep
+			for schemeStart > 0 && sep-schemeStart < 24 && isURISchemeByte(norm[schemeStart-1]) {
+				schemeStart--
+			}
+			schemeLen := sep - schemeStart
+			if schemeLen >= 2 && ((norm[schemeStart] >= 'a' && norm[schemeStart] <= 'z') || (norm[schemeStart] >= 'A' && norm[schemeStart] <= 'Z')) &&
+				(schemeStart == 0 || !isURISchemeByte(norm[schemeStart-1])) {
+				isSchemeRelative = false
+				scheme = norm[schemeStart:sep]
+			} else {
+				continue
+			}
+		} else {
+			// Scheme-relative URI (`//user:pass@host/`): require a clean leading
+			// boundary and immediate non-whitespace, non-slash userinfo start so
+			// C/Go/JS line comments (`// contact: alice@example.com`) never match.
+			if slashPos > 0 {
+				prevB := norm[slashPos-1]
+				if prevB != ' ' && prevB != '\t' && prevB != '"' && prevB != '\'' &&
+					prevB != '=' && prevB != '(' && prevB != '[' && prevB != ',' && prevB != ';' && prevB != ':' {
+					continue
+				}
+			}
+			if slashPos+2 >= len(norm) || norm[slashPos+2] == ' ' || norm[slashPos+2] == '\t' || norm[slashPos+2] == '/' {
+				continue
+			}
 		}
 		var enclosingQuote byte
 		quotedFieldURI := false
@@ -29050,7 +29244,7 @@ func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks [
 				}
 			}
 		}
-		authStart := sep + 3
+		authStart := slashPos + 2
 		// Scan up to the first hard URI authority delimiter to find the last '@' in the
 		// candidate authority span, allowing RFC 3986 sub-delims (';', ',', ')', '\'')
 		// and RFC 4514 DN escapes ('\,', '\;', '\+') inside userinfo before '@' while
@@ -29130,23 +29324,38 @@ func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks [
 		}
 		colonRel := strings.IndexByte(norm[authStart:atIdx], ':')
 		hasExplicitPass := colonRel >= 0 && authStart+colonRel+1 < atIdx
-		validAfterAt := hasExplicitPass
-		if !validAfterAt {
-			switch {
-			case atIdx+1 < authEnd:
+		validAfterAt := false
+		if isSchemeRelative {
+			// For scheme-relative URIs (`//user:pass@host/`), require a real host
+			// and either a URI path/query/fragment/port continuation or a field/quote
+			// delimiter before `//` so spaceless comments (`//author:bob@corp.com`)
+			// at line start stay untouched.
+			if atIdx+1 < authEnd {
 				hostFirst := norm[atIdx+1]
-				validAfterAt = isASCIIAlnum(hostFirst) || hostFirst == '[' ||
-					(hostFirst == '%' && atIdx+3 < authEnd && hexNibble(norm[atIdx+2]) >= 0 && hexNibble(norm[atIdx+3]) >= 0) ||
-					(hostFirst == ':' && atIdx+2 < authEnd && isAllASCIIDigitsStr(norm[atIdx+2:authEnd]))
-			case hardEnd < len(norm):
-				nextC := norm[hardEnd]
-				validAfterAt = nextC == '/' || nextC == '?' || nextC == '#'
+				hasHost := isASCIIAlnum(hostFirst) || hostFirst == '['
+				hasURITail := (hardEnd < len(norm) && (norm[hardEnd] == '/' || norm[hardEnd] == '?' || norm[hardEnd] == '#')) ||
+					strings.IndexByte(norm[atIdx+1:authEnd], ':') > 0
+				hasFieldPrefix := slashPos > 0 && (norm[slashPos-1] == '=' || norm[slashPos-1] == '"' || norm[slashPos-1] == '\'')
+				validAfterAt = hasHost && (hasURITail || hasFieldPrefix)
+			}
+		} else {
+			validAfterAt = hasExplicitPass
+			if !validAfterAt {
+				switch {
+				case atIdx+1 < authEnd:
+					hostFirst := norm[atIdx+1]
+					validAfterAt = isASCIIAlnum(hostFirst) || hostFirst == '[' ||
+						(hostFirst == '%' && atIdx+3 < authEnd && hexNibble(norm[atIdx+2]) >= 0 && hexNibble(norm[atIdx+3]) >= 0) ||
+						(hostFirst == ':' && atIdx+2 < authEnd && isAllASCIIDigitsStr(norm[atIdx+2:authEnd]))
+				case hardEnd < len(norm):
+					nextC := norm[hardEnd]
+					validAfterAt = nextC == '/' || nextC == '?' || nextC == '#'
+				}
 			}
 		}
 		if !validAfterAt {
 			continue
 		}
-		scheme := norm[schemeStart:sep]
 		if colonRel < 0 {
 			user := norm[authStart:atIdx]
 			if isSecretDSNUserinfoUsername(scheme, user, false) {
