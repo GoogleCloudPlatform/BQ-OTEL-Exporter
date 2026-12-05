@@ -10134,6 +10134,227 @@ func substituteSingleDollarMakeCallArgs(s string, callArgs []string) string {
 	return b.String()
 }
 
+// substituteSingleDollarNamedMakeVar replaces single-dollar references to
+// varName (`$(varName)`, `${varName}`, or `$x` when len(varName)==1) in s with
+// val while leaving `$$` sequences untouched.
+func substituteSingleDollarNamedMakeVar(s, varName, val string) string {
+	if varName == "" || !strings.Contains(s, "$") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '$' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		next := s[i+1]
+		if next == '$' {
+			b.WriteString("$$")
+			i++
+			continue
+		}
+		if next == '(' || next == '{' {
+			closeCh := byte(')')
+			if next == '{' {
+				closeCh = '}'
+			}
+			end := strings.IndexByte(s[i+2:], closeCh)
+			if end > 0 && strings.TrimSpace(s[i+2:i+2+end]) == varName {
+				b.WriteString(val)
+				i += 2 + end
+				continue
+			}
+		} else if len(varName) == 1 && next == varName[0] {
+			b.WriteString(val)
+			i++
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// substituteFrozenSingleDollarVars models one immediate GNU Make expansion pass
+// (`:=`/`::=`/`:::=`) against a single freeze-time variable environment:
+//   - `$$` unescapes once to `$` (preserving deferred `$$(LATE)` / `$$(eval ...)`).
+//   - Single-dollar positional `$(1)`..`$(9)` substitute callArgs with one
+//     immediate `$$` unescape pass.
+//   - Single-dollar simple variable refs `$(VAR)` expand to their freeze-time
+//     value in env (or `""` if undefined/empty, dropping stale late-bound refs;
+//     or `$(__FROZEN_CLI__)` when useCLIPlaceholder is true and VAR is
+//     CLI-overridable in env).
+//   - `$(call ...)`, `$(value ...)`, and `$(eval ...)` are omitted because they
+//     are resolved by freezeImmediateTemplateDef's queue/recordEvalSite.
+//   - Other Make built-in functions preserve their arguments with callArgs
+//     substituted and `$$` unescaped.
+func substituteFrozenSingleDollarVars(line string, callArgs []string, env makeVarEnv, useCLIPlaceholder bool, depth int) string {
+	if depth > 8 {
+		return strings.ReplaceAll(line, "$$", "$")
+	}
+	const frozenCLIPlaceholder = "$(__FROZEN_CLI__)"
+	trimmedWhole := strings.TrimSpace(line)
+	bareSimpleRef := false
+	if innerWhole, ok := unwrapSingleMakeVarExpr(trimmedWhole); ok {
+		tiWhole := strings.TrimSpace(innerWhole)
+		if tiWhole != "" && !strings.ContainsAny(tiWhole, " \t,:$") {
+			bareSimpleRef = true
+		}
+	}
+	expandVarInFreezeEnv := func(name, rawTok string) string {
+		if env == nil {
+			return ""
+		}
+		st, exists := env[name]
+		if !exists {
+			return ""
+		}
+		if useCLIPlaceholder {
+			if !bareSimpleRef {
+				if cliPat := makeCommandLineOverridablePattern(rawTok, env); hasUnescapedMakeVarRef(cliPat) {
+					return frozenCLIPlaceholder
+				}
+			}
+			exp, u, ov := expandMakeVarsChecked(rawTok, env, 0, false)
+			if !u && !ov {
+				return exp
+			}
+			if !bareSimpleRef && st.unresolved {
+				return frozenCLIPlaceholder
+			}
+			return ""
+		}
+		exp, u, ov := expandMakeVarsChecked(rawTok, env, 0, false)
+		if !u && !ov {
+			return exp
+		}
+		if defExp, defU, defOv := expandMakeVarsChecked(rawTok, env, 0, true); !defU && !defOv {
+			return defExp
+		}
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(line))
+	for i := 0; i < len(line); i++ {
+		if line[i] != '$' || i+1 >= len(line) {
+			b.WriteByte(line[i])
+			continue
+		}
+		next := line[i+1]
+		if next == '$' {
+			b.WriteByte('$')
+			i++
+			continue
+		}
+		if next == '(' || next == '{' {
+			closeCh := byte(')')
+			if next == '{' {
+				closeCh = '}'
+			}
+			nest := 1
+			j := i + 2
+			for j < len(line) && nest > 0 {
+				if line[j] == next {
+					nest++
+				} else if line[j] == closeCh {
+					nest--
+					if nest == 0 {
+						break
+					}
+				}
+				j++
+			}
+			if nest != 0 {
+				b.WriteString(line[i:])
+				break
+			}
+			inner := line[i+2 : j]
+			trimmedInner := strings.TrimSpace(inner)
+			if len(callArgs) > 0 {
+				if idx, err := strconv.Atoi(trimmedInner); err == nil && idx >= 1 && idx <= len(callArgs) {
+					b.WriteString(stripExpandedMakeCallsAndUnescapeDouble(strings.TrimSpace(callArgs[idx-1]), nil, depth+1))
+					i = j
+					continue
+				}
+			}
+			head := makeExprHeadToken(trimmedInner)
+			hasArgs := len(head) < len(trimmedInner) && (trimmedInner[len(head)] == ' ' || trimmedInner[len(head)] == '\t')
+			switch {
+			case !hasArgs && !strings.ContainsAny(trimmedInner, " \t,:$"):
+				b.WriteString(expandVarInFreezeEnv(trimmedInner, line[i:j+1]))
+			case !hasArgs && !strings.ContainsAny(trimmedInner, " \t,:"):
+				// Computed `$($(X))`: handled by freezeImmediateTemplateDef queue/dynamic scan.
+			case hasArgs && (head == "call" || head == "value" || head == "eval"):
+				// Already expanded/evaluated at freeze time.
+			case hasArgs:
+				substArgs := strings.ReplaceAll(substituteSingleDollarMakeCallArgs(strings.TrimLeft(trimmedInner[len(head):], " \t"), callArgs), "$$", "$")
+				b.WriteByte('$')
+				b.WriteByte(next)
+				b.WriteString(head)
+				b.WriteByte(' ')
+				b.WriteString(substArgs)
+				b.WriteByte(closeCh)
+			default:
+				// Substitution reference `$(VAR:a=b)` or similar: already expanded at freeze time.
+			}
+			i = j
+			continue
+		}
+		if next >= '1' && next <= '9' && len(callArgs) >= int(next-'0') {
+			b.WriteString(stripExpandedMakeCallsAndUnescapeDouble(strings.TrimSpace(callArgs[int(next-'0')-1]), nil, depth+1))
+			i++
+			continue
+		}
+		if next == ' ' || next == '\t' {
+			b.WriteByte('$')
+			continue
+		}
+		b.WriteString(expandVarInFreezeEnv(string(next), line[i:i+2]))
+		i++
+	}
+	return b.String()
+}
+
+// mergeFrozenRuleHeaderCandidates collapses multiple candidate recipe-less
+// target-header expansions of the same source line that share an identical RHS
+// (e.g. `foo:` and `test:` from conditional branches or CLI-override
+// placeholders) into a single multi-target Make header (`foo test:`) so a
+// following tabbed recipe line attaches to every candidate target.
+func mergeFrozenRuleHeaderCandidates(cands []string) []string {
+	if len(cands) <= 1 {
+		return cands
+	}
+	var mergedLHS []string
+	commonRHS := ""
+	commonDC := false
+	for idx, c := range cands {
+		targets, dc, _, hasInline, _, _, ok := parseMakefileTargetHeaderWithState(c)
+		if !ok || hasInline {
+			return cands
+		}
+		colonIdx := findUnescapedMakeColon(c)
+		if colonIdx <= 0 {
+			return cands
+		}
+		rhs := c[colonIdx:]
+		if idx == 0 {
+			commonRHS = rhs
+			commonDC = dc
+		} else if rhs != commonRHS || dc != commonDC {
+			return cands
+		}
+		for _, t := range targets {
+			if !slices.Contains(mergedLHS, t) {
+				mergedLHS = append(mergedLHS, t)
+			}
+		}
+	}
+	if len(mergedLHS) == 0 {
+		return cands
+	}
+	return []string{strings.Join(mergedLHS, " ") + commonRHS}
+}
+
 // stripExpandedMakeCallsAndUnescapeDouble models one immediate GNU Make
 // expansion pass (`:=`/`::=`/`:::=`) over line while single-dollar variable,
 // `$(call ...)`, `$(value ...)`, and `$(eval ...)` expansions are resolved
@@ -10320,10 +10541,68 @@ func expandMakeFreezeLines(line string, callArgs []string, envs []makeVarEnv, gl
 			case "foreach":
 				parts := splitMakeTopLevelCommas(rest)
 				if len(parts) == 3 {
-					return expandMakeFreezeLines(parts[2], callArgs, envs, globalOverflow, depth+1)
+					varName := strings.TrimSpace(substituteSingleDollarMakeCallArgs(parts[0], callArgs))
+					rawList := substituteSingleDollarMakeCallArgs(parts[1], callArgs)
+					body := parts[2]
+					var loopVals []string
+					addVal := func(v string) {
+						if v != "" && !slices.Contains(loopVals, v) && len(loopVals) < maxMakeCandidates {
+							loopVals = append(loopVals, v)
+						}
+					}
+					needCLIPlaceholder := globalOverflow || len(envs) == 0
+					if !strings.Contains(rawList, "$") {
+						needCLIPlaceholder = false
+						for _, w := range strings.Fields(rawList) {
+							addVal(w)
+						}
+					} else if !needCLIPlaceholder {
+						cands, ov := expandMakeTargetCandidatesInEnvs(rawList, envs, globalOverflow, nil)
+						if ov {
+							needCLIPlaceholder = true
+						}
+						for _, c := range cands {
+							if strings.Contains(c, "$") {
+								needCLIPlaceholder = true
+							} else {
+								addVal(c)
+							}
+						}
+						for _, env := range envs {
+							if hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(rawList, env)) {
+								needCLIPlaceholder = true
+								break
+							}
+						}
+					}
+					if needCLIPlaceholder {
+						addVal("$(__FROZEN_CLI__)")
+					}
+					var out []string
+					for _, lv := range loopVals {
+						instBody := substituteSingleDollarNamedMakeVar(body, varName, lv)
+						for _, res := range expandMakeFreezeLines(instBody, callArgs, envs, globalOverflow, depth+1) {
+							if !slices.Contains(out, res) {
+								out = append(out, res)
+							}
+						}
+					}
+					return mergeFrozenRuleHeaderCandidates(out)
 				}
 			}
 		}
+	}
+	if len(envs) > 0 && strings.Contains(line, "$") {
+		var out []string
+		for _, env := range envs {
+			if res := substituteFrozenSingleDollarVars(line, callArgs, env, false, depth); strings.TrimSpace(res) != "" && !slices.Contains(out, res) {
+				out = append(out, res)
+			}
+			if res := substituteFrozenSingleDollarVars(line, callArgs, env, true, depth); strings.TrimSpace(res) != "" && !slices.Contains(out, res) {
+				out = append(out, res)
+			}
+		}
+		return mergeFrozenRuleHeaderCandidates(out)
 	}
 	if res := stripExpandedMakeCallsAndUnescapeDouble(line, callArgs, depth); strings.TrimSpace(res) != "" {
 		return []string{res}
@@ -13596,6 +13875,57 @@ func matchBalancedShellArithEnd(s string, start int) (int, bool) {
 	return 0, false
 }
 
+// matchBalancedShellBracketArithEnd checks whether s[start:] begins a balanced
+// legacy Bash `$[ ... ]` arithmetic expansion (where start points at `[` after
+// `$`) and returns the index of the matching closing `]`.
+func matchBalancedShellBracketArithEnd(s string, start int) (int, bool) {
+	if start >= len(s) || s[start] != '[' {
+		return 0, false
+	}
+	depth := 1
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := start + 1; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case '\\':
+			escaped = true
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth == 0 {
+				return i, true
+			}
+		}
+	}
+	return 0, false
+}
+
 // splitShellSimpleCommands splits a single logical shell command line on
 // unquoted command separators (`&&`, `||`, `;`, `|`, `&`, keeping `>&` and `<&`
 // attached, keeping `&>` / `&>>` and Bash process substitutions `>(...)` /
@@ -13671,6 +14001,15 @@ func splitShellSimpleCommands(line string, allowBashAmpersandRedirect bool) []sh
 			cur.WriteByte(c)
 		case '"':
 			inDouble = true
+			cur.WriteByte(c)
+		case '$':
+			if allowBashAmpersandRedirect && i+1 < len(line) && line[i+1] == '[' {
+				if endIdx, ok := matchBalancedShellBracketArithEnd(line, i+1); ok {
+					cur.WriteString(line[i : endIdx+1])
+					i = endIdx
+					continue
+				}
+			}
 			cur.WriteByte(c)
 		case '(':
 			if allowBashAmpersandRedirect && (cur.Len() == 0 || unicode.IsSpace(rune(line[i-1]))) && i+1 < len(line) && line[i+1] == '(' {
@@ -13766,6 +14105,7 @@ func shellTokens(cmd string) []shellToken {
 	unquotedPrefixLen := 0
 	procSubstDepth := 0
 	cmdSubstDepth := 0
+	arithBracketDepth := 0
 	inBacktick := false
 	paramDepth := 0
 	paramSingle := false
@@ -13981,6 +14321,23 @@ func shellTokens(cmd string) []shellToken {
 			}
 			continue
 		}
+		if arithBracketDepth > 0 {
+			cur.WriteByte(c)
+			startWord(i)
+			switch c {
+			case '\\':
+				escaped = true
+			case '\'':
+				inSingle = true
+			case '"':
+				inDouble = true
+			case '[':
+				arithBracketDepth++
+			case ']':
+				arithBracketDepth--
+			}
+			continue
+		}
 		switch c {
 		case ' ', '\t', '\r', '\n':
 			flush(i)
@@ -14041,6 +14398,14 @@ func shellTokens(cmd string) []shellToken {
 				cur.WriteByte('$')
 				cur.WriteByte('(')
 				cmdSubstDepth = 1
+				i++
+				continue
+			}
+			if i+1 < len(cmd) && cmd[i+1] == '[' {
+				startWord(i)
+				cur.WriteByte('$')
+				cur.WriteByte('[')
+				arithBracketDepth = 1
 				i++
 				continue
 			}
@@ -15812,6 +16177,7 @@ func hasUnexpandedLiteralSlash(s string) bool {
 	}
 	braceDepth := 0
 	cmdSubstDepth := 0
+	arithBracketDepth := 0
 	inBacktick := false
 	inSingle := false
 	inDouble := false
@@ -15822,7 +16188,7 @@ func hasUnexpandedLiteralSlash(s string) bool {
 			escaped = false
 			continue
 		}
-		if braceDepth > 0 || cmdSubstDepth > 0 || inBacktick {
+		if braceDepth > 0 || cmdSubstDepth > 0 || arithBracketDepth > 0 || inBacktick {
 			if inSingle {
 				if c == '\'' {
 					inSingle = false
@@ -15856,11 +16222,18 @@ func hasUnexpandedLiteralSlash(s string) bool {
 					case '(':
 						cmdSubstDepth++
 						i++
+					case '[':
+						arithBracketDepth++
+						i++
 					}
 				}
 			case '(':
 				if cmdSubstDepth > 0 {
 					cmdSubstDepth++
+				}
+			case '[':
+				if arithBracketDepth > 0 {
+					arithBracketDepth++
 				}
 			case '}':
 				if braceDepth > 0 {
@@ -15869,6 +16242,10 @@ func hasUnexpandedLiteralSlash(s string) bool {
 			case ')':
 				if cmdSubstDepth > 0 {
 					cmdSubstDepth--
+				}
+			case ']':
+				if arithBracketDepth > 0 {
+					arithBracketDepth--
 				}
 			}
 			continue
@@ -15889,6 +16266,9 @@ func hasUnexpandedLiteralSlash(s string) bool {
 					i++
 				case '(':
 					cmdSubstDepth++
+					i++
+				case '[':
+					arithBracketDepth++
 					i++
 				}
 			}
@@ -16295,6 +16675,14 @@ func extractShellExpansionMutatedVars(rawBody string) []string {
 					}
 					i += 2
 				}
+			}
+		case '[':
+			if endIdx, ok := matchBalancedShellBracketArithEnd(rawBody, i+1); ok {
+				inner := rawBody[i+2 : endIdx]
+				for _, v := range extractShellArithMutatedVars(inner) {
+					add(v)
+				}
+				i++
 			}
 		case '{':
 			j := i + 2
@@ -16887,6 +17275,13 @@ func hasMalformedShellSyntax(line string, inCase bool) bool {
 			expectingCmd = false
 			prevOp = ""
 		case '$', '>', '<':
+			if c == '$' && i+1 < len(line) && line[i+1] == '[' {
+				if endIdx, ok := matchBalancedShellBracketArithEnd(line, i+1); ok {
+					i = endIdx
+					expectingCmd = false
+					continue
+				}
+			}
 			if i+1 < len(line) && line[i+1] == '(' {
 				substDepth = 1
 				i++
@@ -26093,6 +26488,113 @@ func TestIssue247MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name:   "explicit_path_without_param_assign_still_accepted",
 				script: "\"$GOROOT/bin/go\" version\n\"${RUNNER_TEMP}/helm\" version\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+		} {
+			ok, err := activeShellHasMatchingGoTest(tc.script, pred)
+			if err != nil || !ok {
+				t.Fatalf("%s falsely rejected valid shell pattern: ok=%v err=%v", tc.name, ok, err)
+			}
+		}
+	})
+
+	t.Run("freeze_inline_vars_foreach_and_bash_bracket_arith", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "frozen_inline_target_var_sets_goflags",
+				mf:   "TARGET := test\nCURRENT = $(TARGET): export GOFLAGS := -short\nSAVED := $(CURRENT)\n$(eval $(SAVED))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "frozen_inline_goflags_var_name",
+				mf:   "VAR := GOFLAGS\nCURRENT = export $(VAR) := -short\nSAVED := $(CURRENT)\n$(eval $(SAVED))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "frozen_foreach_loop_var_sets_goflags",
+				mf:   "CURRENT = $(foreach x,test,$(x): export GOFLAGS := -short)\nSAVED := $(CURRENT)\n$(eval $(SAVED))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "frozen_cli_overridable_inline_target_var_sets_goflags",
+				mf:   "TARGET := other\nCURRENT = $(TARGET): export GOFLAGS := -short\nSAVED := $(CURRENT)\n$(eval $(SAVED))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+		} {
+			if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
+				t.Fatalf("%s failed open (expected GOFLAGS detection)", tc.name)
+			}
+		}
+
+		mfInlineTargetOverride := "TARGET := test\ndefine CURRENT\n$(TARGET):\n\t@echo SKIP_RACE\nendef\nSAVED := $(CURRENT)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(SAVED))\n"
+		if got, _ := makefileTargetRecipeLines(mfInlineTargetOverride, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+			t.Fatalf("frozen inline $(TARGET): override failed open: got=%v", got)
+		}
+
+		// Override-protected unrelated TARGET and unrelated foreach list stay accepted.
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "override_other_target_frozen_then_reassigned_accepted",
+				mf:   "override TARGET := other\nCURRENT = $(TARGET): export GOFLAGS := -short\nSAVED := $(CURRENT)\nTARGET := test\n$(eval $(SAVED))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "frozen_foreach_unrelated_targets_accepted",
+				mf:   "CURRENT = $(foreach x,lint vet,$(x): export GOFLAGS := -short)\nSAVED := $(CURRENT)\n$(eval $(SAVED))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+		} {
+			if makefileSetsGOFLAGSForTarget(tc.mf, "test") {
+				t.Fatalf("%s falsely reported GOFLAGS", tc.name)
+			}
+		}
+
+		pred := isMakefileTestGoTest
+		for _, tc := range []struct {
+			name   string
+			script string
+		}{
+			{
+				name:   "trap_bracket_arith_clears_status_rejected",
+				script: "trap 'status=$?; : $[status = 0]; exit \"$status\"' EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "cleanup_func_bracket_arith_clears_status_rejected",
+				script: "cleanup() { status=$?; echo $[status = 0] >/dev/null; exit \"$status\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "top_level_bracket_arith_slash_dispatches_exec_func_rejected",
+				script: "finish0() { exec true; }\n\"finish$[0/1]\"\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "helper_bracket_arith_slash_dispatches_exec_func_rejected",
+				script: "finish0() { exec true; }\nrun() { \"finish$[0/1]\"; }\nrun\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "forwarded_bracket_arith_slash_dispatches_exec_func_rejected",
+				script: "finish0() { exec true; }\nrun() { \"$@\"; }\nrun \"finish$[0/1]\"\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+		} {
+			ok, err := activeShellHasMatchingGoTest(tc.script, pred)
+			if err != nil {
+				t.Fatalf("%s unexpected error: %v", tc.name, err)
+			}
+			if ok {
+				t.Fatalf("%s failed open (expected rejection)", tc.name)
+			}
+		}
+
+		// Clean external paths (including with harmless `$[...]` outside `/` or plain `$GOROOT/bin/go`) stay accepted.
+		for _, tc := range []struct {
+			name   string
+			script string
+		}{
+			{
+				name:   "plain_external_tool_paths_still_accepted",
+				script: "\"$GOROOT/bin/go\" version\n\"${RUNNER_TEMP}/helm\" version\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "unquoted_bracket_arith_comparison_in_echo_accepted",
+				script: "echo $[1 > 0] >/dev/null\ngo test -race -cover -count=1 -timeout=25m ./...\n",
 			},
 		} {
 			ok, err := activeShellHasMatchingGoTest(tc.script, pred)
