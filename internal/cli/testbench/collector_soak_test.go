@@ -75567,6 +75567,19 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`{"uri":"jdbc:sqlserver://db.example.invalid:1433;user=reader;password=jsonJdbcPass"}`+"\n"+
 					`{"msg":"authorization=denied uri=\"jdbc:sqlserver://db.example.invalid:1433;user=reader;password=msgJdbcPass\""}`+"\n"+
 					`{"msg":"level=warn uri=\"jdbc:db2://host:50000/db:password=msgDb2Pass;user=u;\" component=bq"}`+"\n"+
+					`uri="jdbc:sqlserver://db.example.invalid;encrypt=true;password=abc@def"`+"\n"+
+					`uri="jdbc:sqlserver://db.example.invalid:1433;password=abc@def;user=reader"`+"\n"+
+					`uri="jdbc:sqlserver://dbhost:1433;password=abc@def;user=reader"`+"\n"+
+					`uri="sqlserver://dbhost:1433;password=abc@def;user=reader"`+"\n"+
+					`{"uri":"sqlserver://dbhost:1433;password=abc@def;user=reader"}`+"\n"+
+					`uri="jdbc:sqlserver://[::1]:1433;password=abc@def;user=reader"`+"\n"+
+					"postgres://alice:foo;password=bar@db.example.invalid/app\n"+
+					`authorization=denied uri="jdbc:sqlserver://db.example.invalid:1433;user=reader;password=s@mple-only"`+"\n"+
+					`authorization=denied uri="jdbc:sqlserver://myserver.database.windows.net:1433;user=alice@contoso.com;password=p@ssw0rd123;encrypt=true"`+"\n"+
+					`{"msg":"uri=\"jdbc:sqlserver://db.example.invalid;encrypt=true;password=abc@def\""}`+"\n"+
+					`{"msg":"uri=\"jdbc:sqlserver://db.example.invalid:1433\\u003bpassword=abc@def\\u003buser=reader\""}`+"\n"+
+					"ldap://cn=collector;ou=services:LdapPass10@ldap.test/dc=example\n"+
+					`uri="ldap://cn=collector;ou=services;dc=example:LdapPass10@ldap.test/dc=example"`+"\n"+
 					`level=info msg="https://example.com:443; status=200" component=bq`+"\n",
 				`authorization=[REDACTED] uri="jdbc:sqlserver://db.example.invalid:1433;user=reader;password=[REDACTED]"`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="jdbc:sqlserver://db.example.invalid;databaseName=app;password=[REDACTED];trustStorePassword=[REDACTED];keyStorePassword=[REDACTED];accessToken=[REDACTED]" component=bq`+"\n"+
@@ -75578,6 +75591,19 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`{"uri":"jdbc:sqlserver://db.example.invalid:1433;user=reader;password=[REDACTED]"}`+"\n"+
 					`{"msg":"authorization=[REDACTED] uri=\"jdbc:sqlserver://db.example.invalid:1433;user=reader;password=[REDACTED]\""}`+"\n"+
 					`{"msg":"level=warn uri=\"jdbc:db2://host:50000/db:password=[REDACTED];user=u;\" component=bq"}`+"\n"+
+					`uri="jdbc:sqlserver://db.example.invalid;encrypt=true;password=[REDACTED]"`+"\n"+
+					`uri="jdbc:sqlserver://db.example.invalid:1433;password=[REDACTED];user=reader"`+"\n"+
+					`uri="jdbc:sqlserver://dbhost:1433;password=[REDACTED];user=reader"`+"\n"+
+					`uri="sqlserver://dbhost:1433;password=[REDACTED];user=reader"`+"\n"+
+					`{"uri":"sqlserver://dbhost:1433;password=[REDACTED];user=reader"}`+"\n"+
+					`uri="jdbc:sqlserver://[::1]:1433;password=[REDACTED];user=reader"`+"\n"+
+					"postgres://alice:[REDACTED]@db.example.invalid/app\n"+
+					`authorization=[REDACTED] uri="jdbc:sqlserver://db.example.invalid:1433;user=reader;password=[REDACTED]"`+"\n"+
+					`authorization=[REDACTED] uri="jdbc:sqlserver://myserver.database.windows.net:1433;user=alice@contoso.com;password=[REDACTED];encrypt=true"`+"\n"+
+					`{"msg":"uri=\"jdbc:sqlserver://db.example.invalid;encrypt=true;password=[REDACTED]\""}`+"\n"+
+					`{"msg":"uri=\"jdbc:sqlserver://db.example.invalid:1433\\u003bpassword=[REDACTED]\\u003buser=reader\""}`+"\n"+
+					"ldap://cn=collector;ou=services:[REDACTED]@ldap.test/dc=example\n"+
+					`uri="ldap://cn=collector;ou=services;dc=example:[REDACTED]@ldap.test/dc=example"`+"\n"+
 					`level=info msg="https://example.com:443; status=200" component=bq`,
 			)
 		})
@@ -75595,6 +75621,10 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`level=info msg="recovery code used" rate_limit_remaining=4 tokens=482731`+"\n"+
 					`level=info msg="login code delivered" rate_limit_remaining=4 tokens=482731`+"\n"+
 					`level=info msg="one-time code sent" rate_limit_remaining=4 tokens=482731`+"\n"+
+					`level=info msg="6-digit code delivered" rate_limit_remaining=4 tokens=482731`+"\n"+
+					`level=info msg="temporary code delivered" rate_limit_remaining=4 tokens=482731`+"\n"+
+					`level=info msg="short code delivered" rate_limit_remaining=4 tokens=482731`+"\n"+
+					`level=info msg="code delivered to user" rate_limit_remaining=4 tokens=482731`+"\n"+
 					"level=info event=step_up rate_limit_remaining=4 tokens=482731\n"+
 					"level=info event=email_code rate_limit_remaining=4 tokens=482731\n"+
 					`{"event":"passwordless","msg":"email code delivered tokens=482731","rate_limit_remaining":4}`+"\n"+
@@ -75612,6 +75642,10 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`level=info msg="recovery code used" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
 					`level=info msg="login code delivered" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
 					`level=info msg="one-time code sent" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg="6-digit code delivered" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg="temporary code delivered" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg="short code delivered" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg="code delivered to user" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
 					"level=info event=step_up rate_limit_remaining=4 tokens=[REDACTED]\n"+
 					"level=info event=email_code rate_limit_remaining=4 tokens=[REDACTED]\n"+
 					`{"event":"passwordless","msg":"email code delivered tokens=[REDACTED]","rate_limit_remaining":4}`+"\n"+
@@ -75666,6 +75700,30 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					in:   `{"msg":"Authorization: Digest username=\"alice\", realm=\"api\", response=\"deadbeef1234\"","component":"bq"}`,
 					want: `{"msg":"Authorization: [REDACTED]","component":"bq"}`,
 				},
+				{
+					in:   `{"msg" : "Authorization: ApiKey MDEyZWY=" , "component" : "bq"}`,
+					want: `{"msg" : "Authorization: [REDACTED]" , "component" : "bq"}`,
+				},
+				{
+					in:   `{"msg": "Authorization: ApiKey Zm9v=" , "component": "bq"}`,
+					want: `{"msg": "Authorization: [REDACTED]" , "component": "bq"}`,
+				},
+				{
+					in:   `{"msg": "Authorization: ApiKey Zm9v=" }`,
+					want: `{"msg": "Authorization: [REDACTED]" }`,
+				},
+				{
+					in:   `["Authorization: ApiKey Zm9v=" ]`,
+					want: `["Authorization: [REDACTED]" ]`,
+				},
+				{
+					in:   `{"msg":"Authorization: ApiKey YWJjZGVm=" }`,
+					want: `{"msg":"Authorization: [REDACTED]" }`,
+				},
+				{
+					in:   `{"msg":"Authorization: ApiKey YWJjZGVmZ2hpamts=" , "component":"bq"}`,
+					want: `{"msg":"Authorization: [REDACTED]" , "component":"bq"}`,
+				},
 			}
 			var inBuf, wantBuf strings.Builder
 			for i, tc := range jsonLines {
@@ -75689,7 +75747,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 				"padded_authorization_headers_in_json_and_logfmt_preserve_framing",
 				inBuf.String()+
 					`level=warn msg="Authorization: ApiKey `+pad1+`" component=bq`+"\n"+
-					`Authorization: Digest username="alice", realm="api", response="deadbeef1234"`+"\n",
+					`Authorization: Digest username="alice", response="deadbeef12345678", realm="api"`+"\n",
 				wantBuf.String()+"\n"+
 					`level=warn msg="Authorization: [REDACTED]" component=bq`+"\n"+
 					"Authorization: [REDACTED]",
@@ -75779,18 +75837,26 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 				"X-Api-Key: span_id=0123456789abcdef\n"+
 					"X-Api-Key: trace_id=0123456789abcdef0123456789abcdef\n"+
 					"X-Api-Key: request_id=req-1234567890abcdef\n"+
+					"X-Api-Key: correlation_id=550e8400-e29b-41d4-a716-446655440000\n"+
 					"X-Api-Key: component=bq\n"+
 					"X-Api-Key: status=200\n"+
 					"X-Api-Key: secret_value_12345 span_id=0123456789abcdef\n"+
 					"X-Api-Key: rawkey=abcd1234efgh5678\n"+
 					"X-Api-Key: span_id="+skTok+"\n"+
-					"X-Api-Key: span_id="+jwtTok+"\n",
+					"X-Api-Key: span_id="+jwtTok+"\n"+
+					"X-Api-Key: span_id=AbCdEfGhIjKlMnOpQrStUvWx123456==\n"+
+					"X-Api-Key: trace_id=abc/def+ghi=123\n"+
+					"X-Api-Key: request_id=alice@example.invalid\n",
 				"X-Api-Key: span_id=0123456789abcdef\n"+
 					"X-Api-Key: trace_id=0123456789abcdef0123456789abcdef\n"+
 					"X-Api-Key: request_id=req-1234567890abcdef\n"+
+					"X-Api-Key: correlation_id=550e8400-e29b-41d4-a716-446655440000\n"+
 					"X-Api-Key: component=bq\n"+
 					"X-Api-Key: status=200\n"+
 					"X-Api-Key: [REDACTED] span_id=0123456789abcdef\n"+
+					"X-Api-Key: [REDACTED]\n"+
+					"X-Api-Key: [REDACTED]\n"+
+					"X-Api-Key: [REDACTED]\n"+
 					"X-Api-Key: [REDACTED]\n"+
 					"X-Api-Key: [REDACTED]\n"+
 					"X-Api-Key: [REDACTED]",

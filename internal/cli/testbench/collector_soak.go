@@ -20868,31 +20868,31 @@ func findQuotedHTTPAuthParamTrailingComma(line string, openQuoteIdx int, quoteBy
 
 func isClosingEnclosingStringQuoteAt(line string, openQuoteIdx int, quoteByte byte, quoteBS int) bool {
 	afterQ := openQuoteIdx + quoteBS + 1
-	if afterQ >= len(line) || isTrailingLineCR(line, afterQ) {
+	p := afterQ
+	for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
+		p++
+	}
+	if p >= len(line) || isTrailingLineCR(line, p) {
 		return true
 	}
-	nextB := line[afterQ]
+	nextB := line[p]
 	if nextB == '}' || nextB == ']' || nextB == ')' {
-		return true
+		if p == afterQ || p+1 >= len(line) || line[p+1] != quoteByte {
+			return true
+		}
 	}
 	if nextB == ',' {
-		p := afterQ + 1
-		for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
-			p++
+		q := p + 1
+		for q < len(line) && (line[q] == ' ' || line[q] == '\t') {
+			q++
 		}
-		if p >= len(line) || isTrailingLineCR(line, p) || looksLikeJSONObjectKeyAt(line, p) || looksLikeFollowingLogfmtKV(line, p) ||
-			(quoteBS == 0 && quoteByte == '"' && line[p] == '"') {
+		if q >= len(line) || isTrailingLineCR(line, q) || looksLikeJSONObjectKeyAt(line, q) || looksLikeFollowingLogfmtKV(line, q) ||
+			(quoteBS == 0 && quoteByte == '"' && line[q] == '"') {
 			return true
 		}
 	}
-	if nextB == ' ' || nextB == '\t' {
-		p := afterQ + 1
-		for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
-			p++
-		}
-		if p >= len(line) || isTrailingLineCR(line, p) || looksLikeFollowingLogfmtKV(line, p) {
-			return true
-		}
+	if p > afterQ && looksLikeFollowingLogfmtKV(line, p) {
+		return true
 	}
 	if quoteBS == 0 && quoteByte == '"' && nextB == ':' {
 		return true
@@ -20904,7 +20904,7 @@ func looksLikeBase64PaddedCredBeforeEq(paramRaw string) bool {
 	if len(paramRaw) < 12 {
 		return false
 	}
-	hasUpper, hasLower, hasDigit := false, false, false
+	hasUpper, hasLower := false, false
 	for i := 0; i < len(paramRaw); i++ {
 		c := paramRaw[i]
 		switch {
@@ -20912,11 +20912,9 @@ func looksLikeBase64PaddedCredBeforeEq(paramRaw string) bool {
 			hasUpper = true
 		case c >= 'a' && c <= 'z':
 			hasLower = true
-		case c >= '0' && c <= '9':
-			hasDigit = true
 		}
 	}
-	return hasUpper && hasLower && hasDigit
+	return hasUpper && hasLower
 }
 
 func canOpenHTTPAuthParamQuoteAt(line string, openQuoteIdx int, quoteByte byte, quoteBS int, schemeLow, paramRaw string, sawAuthParam, afterComma bool, tokenCount int, explicitColonHeader bool) bool {
@@ -22876,7 +22874,7 @@ func isSafeDirectColonTrailingLogfmtValue(keyPart, val string, multiSpaceAfterCo
 	}
 	if kLow == "trace_id" || kLow == "span_id" || kLow == "request_id" || kLow == "correlation_id" {
 		isJWT := strings.Count(val, ".") == 2 && strings.HasPrefix(val, "eyJ")
-		if !hasSecretTokenPrefix(strings.ToLower(val)) && !isJWT {
+		if !hasSecretTokenPrefix(strings.ToLower(val)) && !isJWT && !strings.ContainsAny(val, "=+/@") {
 			return true
 		}
 	}
@@ -25161,14 +25159,17 @@ func hasAtBeforeURITokenEnd(s string) bool {
 	return false
 }
 
-func isHostPortJDBCSemicolonPropStart(s string) bool {
+func isHostPortJDBCSemicolonPropStart(s string, sawAuthUserinfoSyntax bool) bool {
 	if s == "" || s[0] == ' ' || s[0] == '\t' {
 		return false
 	}
 	if _, ok := startsWithQueryAssign(s); !ok {
 		return false
 	}
-	return !hasAtBeforeURITokenEnd(s)
+	if sawAuthUserinfoSyntax {
+		return !hasAtBeforeURITokenEnd(s)
+	}
+	return true
 }
 
 func isJDBCColonPropStart(s string) bool {
@@ -25222,9 +25223,23 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 	paramMode := urlParamModeNone
 	sawSlashInToken := false
 	sawSchemeDoubleSlash := false
+	sawAuthEqOrNonPortColon := false
+	inAuthColonPort := false
+	inAuthIPv6 := false
 	tokenOpenQuote := enclosingQuote
 	tokenOpenParen := false
 	outsideBS := 0
+	resetTokenState := func(q byte) {
+		flushInfluxPair()
+		paramMode = urlParamModeNone
+		sawSlashInToken = false
+		sawSchemeDoubleSlash = false
+		sawAuthEqOrNonPortColon = false
+		inAuthColonPort = false
+		inAuthIPv6 = false
+		tokenOpenQuote = q
+		tokenOpenParen = false
+	}
 	for pos := 0; pos < len(val); {
 		if paramMode == urlParamModeNone {
 			scannedBytes++
@@ -25238,22 +25253,22 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 				bs := outsideBS
 				outsideBS = 0
 				if c == '"' || (bs%2 == 1 && (c == 'n' || c == 'r' || c == 't')) {
-					flushInfluxPair()
-					sawSlashInToken = false
-					sawSchemeDoubleSlash = false
-					tokenOpenQuote = enclosingQuote
-					tokenOpenParen = false
+					resetTokenState(enclosingQuote)
 					pos++
 					continue
 				}
 				if c == 'u' || c == 'U' {
-					if d, _, ok := matchJSONUnicodeURLSepWithBS(val, pos, bs, false); ok && d != '=' {
+					if d, _, ok := matchJSONUnicodeURLSepWithBS(val, pos, bs, false); ok {
 						switch d {
 						case '?', '#':
 							paramMode = urlParamModeQuery
 						case ';':
-							if sawSlashInToken || (sawSchemeDoubleSlash && isHostPortJDBCSemicolonPropStart(val[pos+5:])) {
+							if sawSlashInToken || (sawSchemeDoubleSlash && isHostPortJDBCSemicolonPropStart(val[pos+5:], sawAuthEqOrNonPortColon)) {
 								paramMode = urlParamModeMatrix
+							}
+						case '=':
+							if sawSchemeDoubleSlash && !sawSlashInToken {
+								sawAuthEqOrNonPortColon = true
 							}
 						}
 						scannedBytes += 4
@@ -25261,23 +25276,26 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 						continue
 					}
 				}
+				if inAuthColonPort {
+					sawAuthEqOrNonPortColon = true
+				}
 			}
 			switch c {
 			case ' ', '\t':
-				flushInfluxPair()
-				sawSlashInToken = false
-				sawSchemeDoubleSlash = false
-				tokenOpenQuote = enclosingQuote
-				tokenOpenParen = false
+				resetTokenState(enclosingQuote)
 			case '"', '\'':
-				flushInfluxPair()
-				sawSlashInToken = false
-				sawSchemeDoubleSlash = false
-				tokenOpenQuote = c
-				tokenOpenParen = false
+				resetTokenState(c)
 			case '(':
 				if !sawSlashInToken {
 					tokenOpenParen = true
+				}
+			case '[':
+				if sawSchemeDoubleSlash && !sawSlashInToken {
+					inAuthIPv6 = true
+				}
+			case ']':
+				if inAuthIPv6 {
+					inAuthIPv6 = false
 				}
 			case '/':
 				// Do not treat the "://" scheme authority separator as a URI path slash,
@@ -25287,18 +25305,37 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 					(pos >= 2 && val[pos-2] == ':' && val[pos-1] == '/')
 				if isSchemeSlash {
 					sawSchemeDoubleSlash = true
+					sawAuthEqOrNonPortColon = false
+					inAuthColonPort = false
+					inAuthIPv6 = false
 				} else {
 					sawSlashInToken = true
+					inAuthColonPort = false
+					inAuthIPv6 = false
 				}
 			case '?', '#':
 				paramMode = urlParamModeQuery
 			case ';':
-				if sawSlashInToken || (sawSchemeDoubleSlash && isHostPortJDBCSemicolonPropStart(val[pos+1:])) {
+				if sawSlashInToken || (sawSchemeDoubleSlash && isHostPortJDBCSemicolonPropStart(val[pos+1:], sawAuthEqOrNonPortColon)) {
 					paramMode = urlParamModeMatrix
 				}
 			case ':':
 				if sawSlashInToken && sawSchemeDoubleSlash && isJDBCColonPropStart(val[pos+1:]) {
 					paramMode = urlParamModeMatrix
+				} else if sawSchemeDoubleSlash && !sawSlashInToken && !inAuthIPv6 {
+					if inAuthColonPort {
+						sawAuthEqOrNonPortColon = true
+					} else {
+						inAuthColonPort = true
+					}
+				}
+			case '=':
+				if sawSchemeDoubleSlash && !sawSlashInToken {
+					sawAuthEqOrNonPortColon = true
+				}
+			default:
+				if inAuthColonPort && (c < '0' || c > '9') {
+					sawAuthEqOrNonPortColon = true
 				}
 			}
 			pos++
@@ -25333,12 +25370,7 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 		}
 		if val[pos] == ' ' || val[pos] == '\t' || (val[pos] == '"' && tokenOpenQuote != '\'') || (val[pos] == '\'' && tokenOpenQuote == '\'') || (val[pos] == ')' && tokenOpenParen) {
 			scannedBytes++
-			flushInfluxPair()
-			paramMode = urlParamModeNone
-			sawSlashInToken = false
-			sawSchemeDoubleSlash = false
-			tokenOpenQuote = enclosingQuote
-			tokenOpenParen = false
+			resetTokenState(enclosingQuote)
 			outsideBS = 0
 			pos++
 			continue
@@ -25492,12 +25524,7 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 		}
 		switch {
 		case exitQuery:
-			flushInfluxPair()
-			paramMode = urlParamModeNone
-			sawSlashInToken = false
-			sawSchemeDoubleSlash = false
-			tokenOpenQuote = enclosingQuote
-			tokenOpenParen = false
+			resetTokenState(enclosingQuote)
 			outsideBS = 0
 		case resumePath:
 			paramMode = urlParamModeNone
@@ -26075,6 +26102,8 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 				"check", "checked", "checking",
 				"exchange", "exchanged", "exchanging",
 				"issue", "issued", "issuing", "issuance",
+				"deliver", "delivered", "delivering", "delivery",
+				"dispatch", "dispatched", "resend", "resent",
 				"revoke", "revoked", "revoking", "revocation",
 				"rotate", "rotated", "rotating", "rotation",
 				"mint", "minted", "minting", "redeem", "redeemed", "redemption",
@@ -26082,6 +26111,21 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 				"fail", "fails", "failing", "failed", "failure", "fault", "exception", "timeout",
 				"error", "errors", "err", "malformed", "unknown", "unverified",
 				"accepted", "granted", "mismatch", "challenge":
+				return bareTokensCtxDisallow
+			}
+		case "code", "codes":
+			switch w {
+			case "deliver", "delivered", "delivering", "delivery",
+				"dispatch", "dispatched",
+				"send", "sent", "sending",
+				"resend", "resent",
+				"issue", "issued", "issuing",
+				"generate", "generated",
+				"verify", "verified", "verification",
+				"validate", "validated", "validation",
+				"accept", "accepted",
+				"reject", "rejected",
+				"expired", "mismatch":
 				return bareTokensCtxDisallow
 			}
 		case "pin", "pins":
@@ -26104,7 +26148,8 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 		case "device", "user", "activation", "pairing", "security", "scratch", "confirmation",
 			"email", "text", "voice", "phone", "mobile", "whatsapp", "push",
 			"recovery", "login", "signin", "auth", "access", "reset", "invite",
-			"onetime", "challenge", "confirm", "verify", "pass", "unlock":
+			"onetime", "challenge", "confirm", "verify", "pass", "unlock",
+			"digit", "digits", "temporary", "temp", "short", "numeric", "account":
 			if w == "code" || w == "codes" || w == "token" || w == "tokens" {
 				return bareTokensCtxDisallow
 			}
@@ -29318,6 +29363,22 @@ func isFreeFormMessageKeyLow(low string) bool {
 // continuations in collectDSNUserinfoSpansInLine. Nil in production.
 var testDSNAuthorityCommaScanBytesHook func(int)
 
+func isSingleLabelHostOrInstance(host string) bool {
+	if host == "" || len(host) > 128 {
+		return false
+	}
+	if !isASCIIAlnum(host[0]) || !isASCIIAlnum(host[len(host)-1]) {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if !isASCIIAlnum(c) && c != '-' && c != '_' && c != '\\' {
+			return false
+		}
+	}
+	return true
+}
+
 func isHostPortAtLastColon(norm string, authStart, lastColonIdx, hardEnd int, hasEqOrAtBeforeLastColon bool) bool {
 	if lastColonIdx <= authStart || lastColonIdx+1 >= hardEnd || hasEqOrAtBeforeLastColon {
 		return false
@@ -29548,7 +29609,16 @@ func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks [
 				if isHostPortAtLastColon(norm, authStart, lastColonIdx, hardEnd, hasEqOrAtBeforeLastColon) {
 					break
 				}
+				if b == ';' && firstColonIdx == lastColonIdx && lastColonIdx > authStart && lastColonIdx+1 < hardEnd && !hasEqOrAtBeforeLastColon &&
+					hardEnd-lastColonIdx-1 <= 5 && isAllASCIIDigitsStr(norm[lastColonIdx+1:hardEnd]) &&
+					hasValidLogfmtKeyAfterComma(norm, hardEnd) && isSingleLabelHostOrInstance(norm[authStart:lastColonIdx]) {
+					break
+				}
 				if quotedFieldURI {
+					hardEnd++
+					continue
+				}
+				if b == ';' && firstColonIdx >= 0 && lastAtBeforeHard < 0 && hardEnd+1 < len(norm) && norm[hardEnd+1] != ' ' && norm[hardEnd+1] != '\t' {
 					hardEnd++
 					continue
 				}
@@ -29979,10 +30049,26 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 	paramMode := urlParamModeNone
 	sawURLPathSlash := false
 	sawURLSchemeDoubleSlash := false
+	sawURLAuthEqOrNonPortColon := false
+	inURLAuthColonPort := false
+	inURLAuthIPv6 := false
 	inSingleQuotedURL := false
 	urlOpenParen := false
 	urlBracketDepth := 0
 	inURLParamVal := false
+	resetURLQueryState := func() {
+		flushInfluxPair()
+		paramMode = urlParamModeNone
+		sawURLPathSlash = false
+		sawURLSchemeDoubleSlash = false
+		sawURLAuthEqOrNonPortColon = false
+		inURLAuthColonPort = false
+		inURLAuthIPv6 = false
+		inSingleQuotedURL = false
+		urlOpenParen = false
+		urlBracketDepth = 0
+		inURLParamVal = false
+	}
 	advanceURLQueryState := func(target int) {
 		for urlQueryPos < target && urlQueryPos < len(inner) {
 			c := inner[urlQueryPos]
@@ -29997,8 +30083,13 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 					(urlQueryPos >= 2 && inner[urlQueryPos-2] == ':' && inner[urlQueryPos-1] == '/')
 				if isSchemeSlash {
 					sawURLSchemeDoubleSlash = true
+					sawURLAuthEqOrNonPortColon = false
+					inURLAuthColonPort = false
+					inURLAuthIPv6 = false
 				} else {
 					sawURLPathSlash = true
+					inURLAuthColonPort = false
+					inURLAuthIPv6 = false
 				}
 			case '?', '#':
 				paramMode = urlParamModeQuery
@@ -30010,7 +30101,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 					inURLParamVal = false
 				}
 			case ';':
-				if paramMode == urlParamModeNone && (sawURLPathSlash || (sawURLSchemeDoubleSlash && isHostPortJDBCSemicolonPropStart(inner[urlQueryPos+1:]))) {
+				if paramMode == urlParamModeNone && (sawURLPathSlash || (sawURLSchemeDoubleSlash && isHostPortJDBCSemicolonPropStart(inner[urlQueryPos+1:], sawURLAuthEqOrNonPortColon))) {
 					paramMode = urlParamModeMatrix
 					urlBracketDepth = 0
 					inURLParamVal = false
@@ -30023,11 +30114,19 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 					paramMode = urlParamModeMatrix
 					urlBracketDepth = 0
 					inURLParamVal = false
+				} else if paramMode == urlParamModeNone && sawURLSchemeDoubleSlash && !sawURLPathSlash && !inURLAuthIPv6 {
+					if inURLAuthColonPort {
+						sawURLAuthEqOrNonPortColon = true
+					} else {
+						inURLAuthColonPort = true
+					}
 				}
 			case '=':
 				if paramMode != urlParamModeNone {
 					inURLParamVal = true
 					urlBracketDepth = 0
+				} else if sawURLSchemeDoubleSlash && !sawURLPathSlash {
+					sawURLAuthEqOrNonPortColon = true
 				}
 			case '(':
 				if paramMode == urlParamModeNone && !sawURLPathSlash {
@@ -30042,61 +30141,33 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 					urlQueryPos += len("[REDACTED]")
 					continue
 				}
-				if paramMode != urlParamModeNone && !inURLParamVal {
+				if paramMode == urlParamModeNone && sawURLSchemeDoubleSlash && !sawURLPathSlash {
+					inURLAuthIPv6 = true
+				} else if paramMode != urlParamModeNone && !inURLParamVal {
 					urlBracketDepth++
 				}
 			case '\'':
 				if paramMode == urlParamModeNone {
-					flushInfluxPair()
-					sawURLPathSlash = false
-					sawURLSchemeDoubleSlash = false
+					resetURLQueryState()
 					inSingleQuotedURL = true
-					urlOpenParen = false
-					urlBracketDepth = 0
-					inURLParamVal = false
 				} else if inSingleQuotedURL {
-					flushInfluxPair()
-					paramMode = urlParamModeNone
-					sawURLPathSlash = false
-					sawURLSchemeDoubleSlash = false
-					inSingleQuotedURL = false
-					urlOpenParen = false
-					urlBracketDepth = 0
-					inURLParamVal = false
+					resetURLQueryState()
 				}
 			case ')':
 				if paramMode == urlParamModeNone || urlOpenParen {
-					flushInfluxPair()
-					paramMode = urlParamModeNone
-					sawURLPathSlash = false
-					sawURLSchemeDoubleSlash = false
-					inSingleQuotedURL = false
-					urlOpenParen = false
-					urlBracketDepth = 0
-					inURLParamVal = false
+					resetURLQueryState()
 				}
 			case ']':
-				if !inURLParamVal && urlBracketDepth > 0 {
+				switch {
+				case paramMode == urlParamModeNone && inURLAuthIPv6:
+					inURLAuthIPv6 = false
+				case !inURLParamVal && urlBracketDepth > 0:
 					urlBracketDepth--
-				} else {
-					flushInfluxPair()
-					paramMode = urlParamModeNone
-					sawURLPathSlash = false
-					sawURLSchemeDoubleSlash = false
-					inSingleQuotedURL = false
-					urlOpenParen = false
-					urlBracketDepth = 0
-					inURLParamVal = false
+				default:
+					resetURLQueryState()
 				}
 			case ' ', '\t', '"', '}':
-				flushInfluxPair()
-				paramMode = urlParamModeNone
-				sawURLPathSlash = false
-				sawURLSchemeDoubleSlash = false
-				inSingleQuotedURL = false
-				urlOpenParen = false
-				urlBracketDepth = 0
-				inURLParamVal = false
+				resetURLQueryState()
 			case '\\':
 				if d, _, n, ok := matchJSONUnicodeURLSepAt(inner, urlQueryPos, true); ok {
 					switch d {
@@ -30110,7 +30181,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 							inURLParamVal = false
 						}
 					case ';':
-						if paramMode == urlParamModeNone && sawURLPathSlash {
+						if paramMode == urlParamModeNone && (sawURLPathSlash || (sawURLSchemeDoubleSlash && isHostPortJDBCSemicolonPropStart(inner[urlQueryPos+n:], sawURLAuthEqOrNonPortColon))) {
 							paramMode = urlParamModeMatrix
 							urlBracketDepth = 0
 							inURLParamVal = false
@@ -30122,6 +30193,8 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 						if paramMode != urlParamModeNone {
 							inURLParamVal = true
 							urlBracketDepth = 0
+						} else if sawURLSchemeDoubleSlash && !sawURLPathSlash {
+							sawURLAuthEqOrNonPortColon = true
 						}
 					}
 					urlQueryPos += n
@@ -30132,18 +30205,19 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 					k++
 				}
 				if k < len(inner) && (inner[k] == '"' || ((k-urlQueryPos)%2 == 1 && (inner[k] == 'n' || inner[k] == 'r' || inner[k] == 't'))) {
-					flushInfluxPair()
-					paramMode = urlParamModeNone
-					sawURLPathSlash = false
-					inSingleQuotedURL = false
-					urlOpenParen = false
-					urlBracketDepth = 0
-					inURLParamVal = false
+					resetURLQueryState()
 					urlQueryPos = k + 1
 					continue
 				}
+				if paramMode == urlParamModeNone && inURLAuthColonPort {
+					sawURLAuthEqOrNonPortColon = true
+				}
 				urlQueryPos = k
 				continue
+			default:
+				if paramMode == urlParamModeNone && inURLAuthColonPort && (c < '0' || c > '9') {
+					sawURLAuthEqOrNonPortColon = true
+				}
 			}
 			urlQueryPos++
 		}
