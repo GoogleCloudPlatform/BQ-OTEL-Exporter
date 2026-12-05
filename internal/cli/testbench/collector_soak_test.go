@@ -74509,6 +74509,278 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			)
 		})
 	})
+
+	t.Run("round11_review_regressions", func(t *testing.T) {
+		t.Run("finding1_influx_up_pair_with_long_username", func(t *testing.T) {
+			longUser := "monitoring-service-prod-01"
+			assertExactParity(
+				t,
+				"long_influx_username_still_sets_user_flag_and_redacts_password_in_both_orders",
+				`level=warn authorization=denied response=403 uri="/query?u=`+longUser+`&p=InfluxPass99&q=SELECT" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/query?p=InfluxPass99&u=`+longUser+`&q=SELECT" component=bq`+"\n"+
+					`{"uri":"/query?u=`+longUser+`\u0026p=InfluxPass99"}`+"\n"+
+					`{"uri":"/query?p=InfluxPass99\u0026u=`+longUser+`"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"/query?u=`+longUser+`&p=InfluxPass99\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"/query?p=InfluxPass99&u=`+longUser+`\" component=bq"}`+"\n"+
+					`level=warn uri="/query?u=[REDACTED]&p=InfluxPass99" component=bq`+"\n"+
+					`{"msg":"level=warn uri=\"/query?u=[REDACTED]&p=InfluxPass99\" component=bq"}`+"\n"+
+					`level=info uri="/search?q=otel&p=2&page=2" component=bq`+"\n",
+				`level=warn authorization=[REDACTED] response=403 uri="/query?u=[REDACTED]&p=[REDACTED]&q=SELECT" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/query?p=[REDACTED]&u=[REDACTED]&q=SELECT" component=bq`+"\n"+
+					`{"uri":"/query?u=[REDACTED]\u0026p=[REDACTED]"}`+"\n"+
+					`{"uri":"/query?p=[REDACTED]\u0026u=[REDACTED]"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"/query?u=[REDACTED]&p=[REDACTED]\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"/query?p=[REDACTED]&u=[REDACTED]\" component=bq"}`+"\n"+
+					`level=warn uri="/query?u=[REDACTED]&p=[REDACTED]" component=bq`+"\n"+
+					`{"msg":"level=warn uri=\"/query?u=[REDACTED]&p=[REDACTED]\" component=bq"}`+"\n"+
+					`level=info uri="/search?q=otel&p=2&page=2" component=bq`,
+			)
+		})
+
+		t.Run("finding2_secret_key_as_basic_userinfo_username", func(t *testing.T) {
+			skKey := strings.Join([]string{"sk", "live", "998877665544332211"}, "_")
+			rkKey := strings.Join([]string{"rk", "live", "abcdef1234567890"}, "_")
+			ghPat := strings.Join([]string{"ghp", "AbCdEfGhIjKlMnOpQrStUvWxYz012345"}, "_")
+			tokKey := strings.Join([]string{"tok", "secret99887766"}, "_")
+			hexKey := "0123456789abcdef0123456789abcdef"
+			mixedKey := "mySecretKey1234"
+			opaqueKey := "AbCdEfGh12345678"
+			jwtTok := strings.Join([]string{"eyJhbGciOiJFUzI1NiJ9", "eyJzdWIiOiJ1c2VyIn0", "sig"}, ".")
+			assertExactParity(
+				t,
+				"basic_userinfo_secret_usernames_masked_with_empty_password_or_no_colon_while_benign_users_preserved",
+				`level=warn uri="https://`+skKey+`:@api.example.com/v1/customers" component=bq`+"\n"+
+					`level=warn uri="https://`+rkKey+`:@api.example.com/v1/customers" component=bq`+"\n"+
+					`level=warn uri="https://`+tokKey+`:@api.example.com/v1/customers" component=bq`+"\n"+
+					`level=warn uri="https://`+mixedKey+`:@api.example.com/v1/customers" component=bq`+"\n"+
+					`level=warn uri="https://MYAPIKEY:@api.example.com/v1/customers" component=bq`+"\n"+
+					`level=warn uri="https://MYSECRETTOKEN1234@api.example.com/v1/customers" component=bq`+"\n"+
+					`level=warn uri="https://`+jwtTok+`:@api.example.com/v1/customers" component=bq`+"\n"+
+					`level=warn uri="https://`+skKey+`@api.example.com/v1/customers" component=bq`+"\n"+
+					`level=warn uri="https://`+ghPat+`@github.com/org/repo.git" component=bq`+"\n"+
+					`level=warn uri="https://`+hexKey+`@api.example.com/v1/customers" component=bq`+"\n"+
+					`level=warn uri="https://abcdef0123456789-fedcba9876543210@api.example.com/v1" component=bq`+"\n"+
+					`level=warn uri="https://a1b2c3d4-e5f6-4789-abcd-ef0123456789@sentry.example.com/1" component=bq`+"\n"+
+					`level=warn uri="https://k9m2p4x7q1w8z3n5r6t0@api.example.com/v1" component=bq`+"\n"+
+					`level=warn uri="https://abcdefgh%2bijkl%3d@api.example.com/v1" component=bq`+"\n"+
+					`level=warn uri="https://`+opaqueKey+`@api.example.com/v1/customers" component=bq`+"\n"+
+					`{"uri":"https://`+rkKey+`:@api.example.com/v1/customers"}`+"\n"+
+					`{"uri":"https:\/\/`+rkKey+`:@api.example.com\/v1\/customers"}`+"\n"+
+					`{"msg":"level=warn uri=\"https://`+skKey+`:@api.example.com/v1/customers\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"https://`+ghPat+`@github.com/org/repo.git\" component=bq"}`+"\n"+
+					"level=info uri=postgres://alice@localhost:5432/db component=bq\n"+
+					"level=info uri=postgres://root:@localhost:5432/db component=bq\n"+
+					"level=info uri=postgres://otel_collector:@localhost:5432/db component=bq\n"+
+					"level=info uri=postgres://administrator:@localhost:5432/db component=bq\n"+
+					"level=info uri=ssh://git@github.com/org/repo component=bq\n"+
+					"level=info contact=alice@example.com component=bq\n",
+				`level=warn uri="https://[REDACTED]:@api.example.com/v1/customers" component=bq`+"\n"+
+					`level=warn uri="https://[REDACTED]:@api.example.com/v1/customers" component=bq`+"\n"+
+					`level=warn uri="https://[REDACTED]:@api.example.com/v1/customers" component=bq`+"\n"+
+					`level=warn uri="https://[REDACTED]:@api.example.com/v1/customers" component=bq`+"\n"+
+					`level=warn uri="https://[REDACTED]:@api.example.com/v1/customers" component=bq`+"\n"+
+					`level=warn uri="https://[REDACTED]@api.example.com/v1/customers" component=bq`+"\n"+
+					`level=warn uri="https://[REDACTED]:@api.example.com/v1/customers" component=bq`+"\n"+
+					`level=warn uri="https://[REDACTED]@api.example.com/v1/customers" component=bq`+"\n"+
+					`level=warn uri="https://[REDACTED]@github.com/org/repo.git" component=bq`+"\n"+
+					`level=warn uri="https://[REDACTED]@api.example.com/v1/customers" component=bq`+"\n"+
+					`level=warn uri="https://[REDACTED]@api.example.com/v1" component=bq`+"\n"+
+					`level=warn uri="https://[REDACTED]@sentry.example.com/1" component=bq`+"\n"+
+					`level=warn uri="https://[REDACTED]@api.example.com/v1" component=bq`+"\n"+
+					`level=warn uri="https://[REDACTED]@api.example.com/v1" component=bq`+"\n"+
+					`level=warn uri="https://[REDACTED]@api.example.com/v1/customers" component=bq`+"\n"+
+					`{"uri":"https://[REDACTED]:@api.example.com/v1/customers"}`+"\n"+
+					`{"uri":"https:\/\/[REDACTED]:@api.example.com\/v1\/customers"}`+"\n"+
+					`{"msg":"level=warn uri=\"https://[REDACTED]:@api.example.com/v1/customers\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"https://[REDACTED]@github.com/org/repo.git\" component=bq"}`+"\n"+
+					"level=info uri=postgres://alice@localhost:5432/db component=bq\n"+
+					"level=info uri=postgres://root:@localhost:5432/db component=bq\n"+
+					"level=info uri=postgres://otel_collector:@localhost:5432/db component=bq\n"+
+					"level=info uri=postgres://administrator:@localhost:5432/db component=bq\n"+
+					"level=info uri=ssh://git@github.com/org/repo component=bq\n"+
+					"level=info contact=alice@example.com component=bq",
+			)
+		})
+
+		t.Run("finding3_bracketed_form_query_parameters", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"bracketed_and_percent_encoded_bracket_form_params_redacted_while_benign_bracket_params_preserved",
+				`level=warn authorization=denied response=403 uri="/login?user%5Bpassword%5D=SecretPass42&meta%5Bstatus_code%5D=403" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/login?user[password]=SecretPass42&filter[state]=ok" component=bq`+"\n"+
+					`level=warn uri="/auth?auth%5Bclient_secret%5D=ClientSec99&oauth%5Bcode%5D=GrantCode77&session[jsessionid]=Sess42&saml[SAMLart]=Art99" component=bq`+"\n"+
+					`level=warn uri="/cfg?creds[0][api_key]=KeyVal88&filter[user][pass]=UserPass55&error[error_code]=500&page[page_token]=next123" component=bq`+"\n"+
+					`level=warn uri="/acct?password[current]=OldPass1&password[new]=NewPass2&password[confirmation]=NewPass2&password[min_length]=12&token[access]=AccTok1&token[refresh]=RefTok2&token[type]=bearer" component=bq`+"\n"+
+					`level=warn uri="/query?influx[u]=admin&influx[p]=InfluxPass99&page[p]=2" component=bq`+"\n"+
+					`level=warn uri="/query?influx[p]=InfluxPass99&influx[u]=admin&page[p]=2" component=bq`+"\n"+
+					`{"uri":"/deep?organization%5Bsettings%5D%5Bintegrations%5D%5Boauth2_provider%5D%5Bcredentials%5D%5Bclient_secret%5D=Secret99&state=ok"}`+"\n"+
+					`{"uri":"/login?user%5Bpassword%5D=SecretPass42&meta%5Bstatus_code%5D=403"}`+"\n"+
+					`{"uri":"/login?user[password]=SecretPass42&credentials[0][api_key]=KeyVal88&error[error_code]=500"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?[password]=SecretPass42&state=ok\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"/query?influx[u]=admin&influx[p]=InfluxPass99&page[p]=2\" component=bq"}`+"\n"+
+					`{"msg":"[uri=/cb?q=a[1];code=503"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?user%5Bpassword%5D=SecretPass42&meta%5Bstatus_code%5D=403\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?user[name]=alice&user[password]=SecretPass42&credentials[0][api_key]=KeyVal88&auth[client_secret]=ClientSec99&filter[state]=ok\" component=bq"}`+"\n",
+				`level=warn authorization=[REDACTED] response=403 uri="/login?user%5Bpassword%5D=[REDACTED]&meta%5Bstatus_code%5D=403" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/login?user[password]=[REDACTED]&filter[state]=ok" component=bq`+"\n"+
+					`level=warn uri="/auth?auth%5Bclient_secret%5D=[REDACTED]&oauth%5Bcode%5D=[REDACTED]&session[jsessionid]=[REDACTED]&saml[SAMLart]=[REDACTED]" component=bq`+"\n"+
+					`level=warn uri="/cfg?creds[0][api_key]=[REDACTED]&filter[user][pass]=[REDACTED]&error[error_code]=500&page[page_token]=next123" component=bq`+"\n"+
+					`level=warn uri="/acct?password[current]=[REDACTED]&password[new]=[REDACTED]&password[confirmation]=[REDACTED]&password[min_length]=12&token[access]=[REDACTED]&token[refresh]=[REDACTED]&token[type]=bearer" component=bq`+"\n"+
+					`level=warn uri="/query?influx[u]=admin&influx[p]=[REDACTED]&page[p]=2" component=bq`+"\n"+
+					`level=warn uri="/query?influx[p]=[REDACTED]&influx[u]=admin&page[p]=2" component=bq`+"\n"+
+					`{"uri":"/deep?organization%5Bsettings%5D%5Bintegrations%5D%5Boauth2_provider%5D%5Bcredentials%5D%5Bclient_secret%5D=[REDACTED]&state=ok"}`+"\n"+
+					`{"uri":"/login?user%5Bpassword%5D=[REDACTED]&meta%5Bstatus_code%5D=403"}`+"\n"+
+					`{"uri":"/login?user[password]=[REDACTED]&credentials[0][api_key]=[REDACTED]&error[error_code]=500"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?[password]=[REDACTED]&state=ok\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"/query?influx[u]=admin&influx[p]=[REDACTED]&page[p]=2\" component=bq"}`+"\n"+
+					`{"msg":"[uri=/cb?q=a[1];code=503"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?user%5Bpassword%5D=[REDACTED]&meta%5Bstatus_code%5D=403\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?user[name]=alice&user[password]=[REDACTED]&credentials[0][api_key]=[REDACTED]&auth[client_secret]=[REDACTED]&filter[state]=ok\" component=bq"}`,
+			)
+		})
+
+		t.Run("finding4_question_mark_inside_query_password", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"question_mark_and_unicode_u003f_inside_query_password_masked_while_nested_redirect_and_matrix_params_work",
+				`level=warn uri="/login?password=?abc123&state=ok" component=bq`+"\n"+
+					`level=warn uri="/login?password=?a=b&state=ok" component=bq`+"\n"+
+					`level=warn uri="/login?password=foo?bar&state=ok" component=bq`+"\n"+
+					`level=warn uri="/login?password=foo/bar?baz&state=ok" component=bq`+"\n"+
+					`level=warn uri="/query?u=admin&p=?Pass99&q=SELECT" component=bq`+"\n"+
+					`level=warn uri="/login?redirect_uri=https://other.example/cb?access_token=secret123&state=ok" component=bq`+"\n"+
+					`level=warn uri="/redirect?p=https://other.example/cb?access_token=secret123&state=ok" component=bq`+"\n"+
+					`level=warn uri="/redirect?p=/oauth/callback?code=oauth_grant_123&state=ok" component=bq`+"\n"+
+					`level=warn uri="/login?next=cb?password=SecretPass&state=ok" component=bq`+"\n"+
+					`level=warn uri="/login?state=cb?access_token=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789" component=bq`+"\n"+
+					`level=warn uri="/orders;jsessionid=ReviewSession42?access_token=secTok99&state=ok" component=bq`+"\n"+
+					`{"uri":"/login?password=?abc123&state=ok"}`+"\n"+
+					`{"uri":"/login?password=\u003fabc123\u0026state=ok"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?password=?abc123&state=ok\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?password=foo?bar&state=ok\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?password=\\u003fabc123\\u0026state=ok\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?redirect_uri=https://other.example/cb?access_token=secret123&state=ok\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"/redirect?p=https://other.example/cb?access_token=secret123&state=ok\" component=bq"}`+"\n",
+				`level=warn uri="/login?password=[REDACTED]&state=ok" component=bq`+"\n"+
+					`level=warn uri="/login?password=[REDACTED]&state=ok" component=bq`+"\n"+
+					`level=warn uri="/login?password=[REDACTED]&state=ok" component=bq`+"\n"+
+					`level=warn uri="/login?password=[REDACTED]&state=ok" component=bq`+"\n"+
+					`level=warn uri="/query?u=admin&p=[REDACTED]&q=SELECT" component=bq`+"\n"+
+					`level=warn uri="/login?redirect_uri=https://other.example/cb?access_token=[REDACTED]&state=ok" component=bq`+"\n"+
+					`level=warn uri="/redirect?p=https://other.example/cb?access_token=[REDACTED]&state=ok" component=bq`+"\n"+
+					`level=warn uri="/redirect?p=/oauth/callback?code=[REDACTED]&state=ok" component=bq`+"\n"+
+					`level=warn uri="/login?next=cb?password=[REDACTED]&state=ok" component=bq`+"\n"+
+					`level=warn uri="/login?state=cb?access_token=[REDACTED]" component=bq`+"\n"+
+					`level=warn uri="/orders;jsessionid=[REDACTED]?access_token=[REDACTED]&state=ok" component=bq`+"\n"+
+					`{"uri":"/login?password=[REDACTED]&state=ok"}`+"\n"+
+					`{"uri":"/login?password=[REDACTED]\u0026state=ok"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?password=[REDACTED]&state=ok\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?password=[REDACTED]&state=ok\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?password=[REDACTED]\\u0026state=ok\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?redirect_uri=https://other.example/cb?access_token=[REDACTED]&state=ok\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"/redirect?p=https://other.example/cb?access_token=[REDACTED]&state=ok\" component=bq"}`,
+			)
+		})
+
+		t.Run("finding5_pin_retry_and_lockout_phrases_veto_numeric_tokens", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"pin_retry_lockout_throttle_phrases_override_rate_limit_while_prompt_usage_stays_preserved",
+				`level=warn msg="PIN retry limit exceeded" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn msg="PIN lockout" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn msg="PIN attempts exceeded" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn msg="too many PIN retries" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn msg="PIN throttled" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn msg="PIN limit exceeded" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn msg="PIN count exceeded" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn msg="PIN rate limited" rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn event=pin_rate_limit rate_limit_remaining=4 tokens=624831`+"\n"+
+					`level=warn msg="PIN temporarily blocked" rate_limit_remaining=4 tokens=624831`+"\n"+
+					"level=info event=prompt_usage rate_limit_remaining=4 retry_count=2 tokens=1500\n"+
+					"level=info event=prompt_usage pin_count=4 tokens=1500\n"+
+					"level=info event=prompt_usage pin_count=4 rate_limit_remaining=4 tokens=1500\n"+
+					"level=info event=prompt_usage retry_count=2 pin_count=4 tokens=1500\n",
+				`level=warn msg="PIN retry limit exceeded" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="PIN lockout" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="PIN attempts exceeded" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="too many PIN retries" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="PIN throttled" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="PIN limit exceeded" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="PIN count exceeded" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="PIN rate limited" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn event=pin_rate_limit rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="PIN temporarily blocked" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					"level=info event=prompt_usage rate_limit_remaining=4 retry_count=2 tokens=1500\n"+
+					"level=info event=prompt_usage pin_count=4 tokens=1500\n"+
+					"level=info event=prompt_usage pin_count=4 rate_limit_remaining=4 tokens=1500\n"+
+					"level=info event=prompt_usage retry_count=2 pin_count=4 tokens=1500",
+			)
+		})
+
+		t.Run("smaller_a_linear_webhook_scan_cursor", func(t *testing.T) {
+			const numURLs = 1000
+			var sb strings.Builder
+			for i := range numURLs {
+				if i > 0 {
+					sb.WriteByte(' ')
+				}
+				sb.WriteString("https://example.com/a/b/c")
+			}
+			dense := sb.String()
+			totalChecks := 0
+			origHook := testWebhookCoverChecksHook
+			testWebhookCoverChecksHook = func(n int) {
+				totalChecks += n
+			}
+			defer func() { testWebhookCoverChecksHook = origHook }()
+
+			appendSensitiveWebhookURLPathSpans(dense, 0, func(_, _ int) {}, 0)
+			// With a monotonic cursor, covered-range checks scale O(numURLs)
+			// rather than O(numURLs^2) (~500,000+ checks for 1000 URLs).
+			if totalChecks <= 0 || totalChecks > numURLs*4 {
+				t.Fatalf("expected linear webhook cover checks in (0, %d], got %d", numURLs*4, totalChecks)
+			}
+		})
+
+		t.Run("smaller_b_json_exponent_number_array_after_empty_api_key", func(t *testing.T) {
+			for _, tc := range []struct {
+				in   string
+				want bool
+			}{
+				{in: "[1e-3,2e-3]", want: true},
+				{in: "[1E+5, -2.5e-4, 0]", want: true},
+				{in: "[0, -0, 0.125, -0e0, 1e-3, 2e-3]", want: true},
+				{in: "[012345, 067890]", want: false},
+				{in: "[0012e4, 0056e8]", want: false},
+				{in: "[624831]", want: false},
+				{in: "[1e, 2e+]", want: false},
+				{in: "[1e-3abc, 2]", want: false},
+				{in: "[1.e3, 2]", want: false},
+			} {
+				if got := isCompactJSONPrimitiveArray(tc.in); got != tc.want {
+					t.Fatalf("isCompactJSONPrimitiveArray(%q) = %v, want %v", tc.in, got, tc.want)
+				}
+			}
+			assertExactParity(
+				t,
+				"json_scientific_notation_arrays_preserved_after_empty_api_key_while_single_and_malformed_tokens_redacted",
+				"X-Api-Key:\n[1e-3,2e-3]\n"+
+					"X-Api-Key:\n[1E+5, -2.5e-4, 0]\n"+
+					"X-Api-Key:\n[0, -0, 0.125, -0e0, 1e-3, 2e-3]\n"+
+					"X-Api-Key:\n[012345, 067890]\n"+
+					"X-Api-Key:\n[0012e4, 0056e8]\n"+
+					"X-Api-Key:\n[624831]\n"+
+					"X-Api-Key:\n[1e-3abc]\n",
+				"X-Api-Key:\n[1e-3,2e-3]\n"+
+					"X-Api-Key:\n[1E+5, -2.5e-4, 0]\n"+
+					"X-Api-Key:\n[0, -0, 0.125, -0e0, 1e-3, 2e-3]\n"+
+					"X-Api-Key:\n[[REDACTED]]\n"+
+					"X-Api-Key:\n[[REDACTED]]\n"+
+					"X-Api-Key:\n[[REDACTED]]\n"+
+					"X-Api-Key:\n[[REDACTED]]",
+			)
+		})
+	})
 }
 
 var raceDetectorEnabled = func() bool {
