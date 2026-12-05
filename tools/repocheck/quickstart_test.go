@@ -71,8 +71,6 @@ var (
 	balancedShellVarTokenRE       = regexp.MustCompile(`(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*)`)
 	gcloudRunProxyCmdRE           = regexp.MustCompile("gcloud run services proxy [^`\\n]+--port=4318")
 	hexIDRE                       = regexp.MustCompile(`^[0-9a-f]+$`)
-	gkeProjectAssignRE            = regexp.MustCompile(`(?m)^\s*(?:export\s+)?GKE_PROJECT=`)
-	gkeProjectUnconditionalBQ     = regexp.MustCompile(`(?m)^\s*(?:export\s+)?GKE_PROJECT=["']?\$\{?BQ_PROJECT\}?["']?(?:\s*#.*)?\s*$`)
 	smokeLogURLRE                 = regexp.MustCompile(`"\$\{?OTLP_HTTP_URL\}?/v1/logs"`)
 	smokeLogDataBinaryRE          = regexp.MustCompile(`--data-binary @- ("\$\{?OTLP_HTTP_URL\}?/v1/logs")`)
 	smokeLogHeredocRE             = regexp.MustCompile(`("\$\{?OTLP_HTTP_URL\}?/v1/logs")\s+<<EOF`)
@@ -106,7 +104,7 @@ var (
 	negatedSendPassiveRE          = regexp.MustCompile(`(?i)\b(?:(?:should|must|can|will)\s+(?:not|never)\s+be|(?:shouldn't|mustn't|cannot|can't|won't|never|not)\s+be|(?:isn't|aren't|is\s+not|are\s+not))\s+(?:sent|posted|emitted|run|executed|queried)\b`)
 	negatedSubjectPassiveRE       = regexp.MustCompile("(?i)\\b(?:no|zero)\\s+(?:(?:http|otlp(?:/http)?|test|smoke)\\s+)*(?:`?(?:/v1/)?traces?`?(?:\\s+(?:post|posts|payloads?|requests?|queries?|checks?|steps?))?|`?spans?`?(?:\\s+(?:post|posts|payloads?|requests?|queries?|checks?))?|`?otel_spans(?:_dedup)?`?(?:\\s+quer(?:y|ies))?)\\s+(?:(?:should|must|can|will|need(?:s)?\\s+to|have\\s+to|has\\s+to)\\s+be|are|is)\\s+(?:sent|posted|emitted|run|executed|queried)\\b")
 	negatedSendWrongDestRE        = regexp.MustCompile(`(?i)(?:\b(?:to|on|at|over|via|using)\s+(?:(?:the|a|an)\s+)?(?:(?:wrong|incorrect|mismatched|external|unauthenticated|public|grpc)\s+(?:port|endpoint|url|address|service|host|listener|receiver|protocol)|grpc(?:\s+port)?|port\s+4317\b|:4317\b|http(?:/1\.1)?\s+port\s+4317\b)|\bto\s+` + "`?" + `(?::4317\b|4317\b|localhost:4317\b))`)
-	negatedSendValidDestRE        = regexp.MustCompile(`(?i)(?:\b(?:port\s+)?4318\b|:4318\b|\b(?:or|and|nor)\s+(?:(?:over|via|using|to|on)\s+)?(?:(?:the|an?)\s+)?(?:otlp/)?http(?:/1\.1)?\b|\b(?:to|or|and|nor)\s+` + "`?" + `/v1/traces\b|\b(?:bigquery|collector)\b)`)
+	negatedSendValidDestRE        = regexp.MustCompile(`(?i)(?:\b(?:port\s+)?4318\b|:4318\b|\b(?:over|via|using)\s+(?:(?:the|an?)\s+)?(?:otlp/)?http(?:/1\.1)?\b|\b(?:to|on|at)\s+(?:(?:the|an?)\s+)?(?:otlp/)?http(?:/1\.1)?(?:\s+(?:endpoint|url|address|service|host|listener|receiver|protocol|port\s+4318)|\s+(?:or|and|nor))\b|\b(?:or|and|nor)\s+(?:(?:over|via|using|to|on|at)\s+)?(?:(?:the|an?)\s+)?(?:otlp/)?http(?:/1\.1)?\b|\b(?:to|or|and|nor)\s+` + "`?" + `/v1/traces\b|\b(?:(?:or|and|nor)\s+(?:(?:to|on|at)\s+)?(?:(?:the|an?)\s+)?|to\s+(?:(?:the|an?)\s+)?)(?:bigquery|collector)\b)`)
 	skipPassiveVerbRE             = regexp.MustCompile(`(?i)^(?:skipped|omitted)$`)
 	skipIntransitiveAfterRE       = regexp.MustCompile(`(?i)^\s*(?:$|[.,:;!)]|—|(?:only\s+)?(?:on|for|with|in)\b)`)
 	skipObjectStopRE              = regexp.MustCompile(`(?i)(?:[,;.]|—|\b(?:if|when|unless|because|since|before|after|while|where)\b)`)
@@ -126,6 +124,8 @@ var (
 	standaloneOmitSignalsLogsRE   = regexp.MustCompile("(?i)\\b(?:skip|skipping|omit|omitting|drop|dropping|leave\\s+out|remove|removing|without)\\s+(?:(?:the\\s+)?(?:(?:flag|option)\\s+)?)`?--?signals(?:=|\\s+)(?:[\"']?)logs(?:[\"']?)(?:,(?:\\s|$)|[^,\\w]|$)")
 	cloudRunTargetRE              = regexp.MustCompile(`(?i)\bcloud\s+run\b`)
 	standaloneShellGuardRE        = regexp.MustCompile(`(?i)\b(?:standalone|compose|docker[-_ ]?compose|logs[-_ ]?only)\b`)
+	deploymentSelectorVarRE       = regexp.MustCompile(`(?i)(?:^|_)(?:collector|deploy(?:ment)?|runtime|track|target|platform|install(?:ation)?|mode)(?:$|_)`)
+	nonDeploymentSelectorVarRE    = regexp.MustCompile(`(?i)(?:^|_)(?:validat(?:e|ion|or)|profile|filter|signals?|checks?|preset|suite|scope)(?:$|_)`)
 	helmShellGuardRE              = regexp.MustCompile(`(?i)\b(?:helm|gke|k8s|kubernetes)\b`)
 	negatedExclusionVerbRE        = regexp.MustCompile(`(?i)\b(?:(?:never|do\s+not|don't|does\s+not|doesn't|must\s+not|mustn't|should\s+not|shouldn't|cannot|can't|not\s+to)\s+(?:skip|omit|drop|disable|exclude)|avoid\s+(?:skipping|omitting|dropping|disabling|excluding))\b`)
 	negativeThreeSignalsRE        = regexp.MustCompile(`(?i)(?:\bonly\s+logs\b|\blogs[\s-]+only\b|\b(?:not|no|without|never|doesn't|don't|cannot|can't|won't|mustn't|shouldn't|drops?|skips?|omits?|disables?|excludes?|excluding|instead\s+of|rather\s+than|as\s+opposed\s+to|in\s+place\s+of|except(?:\s+for)?)\b[^.\n;]*(?:\btraces\b|\blogs\b|\bmetrics\b|\ball\s+three\s+(?:signal\s+)?(?:pipelines?|tables?)\b))`)
@@ -1559,16 +1559,38 @@ func stripShellParamExpansionDefaults(cond string) string {
 	return b.String()
 }
 
-func shellEqualityLiteralTarget(lhs, rhs string) (string, bool) {
-	lhsIsVar := strings.HasPrefix(lhs, "$")
-	rhsIsVar := strings.HasPrefix(rhs, "$")
+func extractShellVarNameFromWord(w string) (string, bool) {
+	if !strings.HasPrefix(w, "$") {
+		return "", false
+	}
+	if strings.HasPrefix(w, "${") && strings.HasSuffix(w, "}") && len(w) > 3 {
+		name := w[2 : len(w)-1]
+		if name != "" && !strings.ContainsAny(name, "{}$/ \t:-+=?#%") {
+			return name, true
+		}
+		return "", false
+	}
+	name := w[1:]
+	if name == "" || strings.ContainsAny(name, "{}$/ \t") {
+		return "", false
+	}
+	return name, true
+}
+
+func isDeploymentSelectorVar(varName string) bool {
+	return varName != "" && deploymentSelectorVarRE.MatchString(varName) && !nonDeploymentSelectorVarRE.MatchString(varName)
+}
+
+func shellEqualityVarAndLiteral(lhs, rhs string) (varName, lit string, ok bool) {
+	lhsName, lhsIsVar := extractShellVarNameFromWord(lhs)
+	rhsName, rhsIsVar := extractShellVarNameFromWord(rhs)
 	switch {
 	case lhsIsVar && !rhsIsVar:
-		return rhs, true
+		return lhsName, rhs, true
 	case rhsIsVar && !lhsIsVar:
-		return lhs, true
+		return rhsName, lhs, true
 	default:
-		return "", false
+		return "", "", false
 	}
 }
 
@@ -1712,8 +1734,8 @@ func tokenizeDoubleBracketWords(inner string) []string {
 
 // evalShellCondBool evaluates a single `[ ... ]`, `[[ ... ]]`, or `test ...`
 // boolean expression (including compound `-a`/`-o`, `&&`/`||`, `!`, and `( ... )`)
-// under three-valued logic using evalLit to score `$VAR = <lit>` atoms.
-func evalShellCondBool(cond string, evalLit func(lit string) shellCondTrit) shellCondTrit {
+// under three-valued logic using evalAtom to score `$VAR = <lit>` atoms.
+func evalShellCondBool(cond string, evalAtom func(varName, lit string) shellCondTrit) shellCondTrit {
 	cleaned := stripShellParamExpansionDefaults(strings.TrimSpace(cond))
 	if cleaned == "" {
 		return tritUnknown
@@ -1800,11 +1822,11 @@ func evalShellCondBool(cond string, evalLit func(lit string) shellCondTrit) shel
 		if pos+2 < len(words) && (words[pos+1] == "=" || words[pos+1] == "==" || words[pos+1] == "!=") {
 			lhs, op, rhs := words[pos], words[pos+1], words[pos+2]
 			pos += 3
-			lit, hasLit := shellEqualityLiteralTarget(lhs, rhs)
-			if !hasLit {
+			varName, lit, hasAtom := shellEqualityVarAndLiteral(lhs, rhs)
+			if !hasAtom {
 				return tritUnknown
 			}
-			val := evalLit(lit)
+			val := evalAtom(varName, lit)
 			if op == "!=" {
 				val = tritNot(val)
 			}
@@ -1830,7 +1852,10 @@ func evalShellCondBool(cond string, evalLit func(lit string) shellCondTrit) shel
 //   - tritTrue: every non-standalone deployment enters the `then` branch (so `else` is standalone-only)
 //   - tritUnknown: both branches may be reached by non-standalone deployments.
 func evalShellCondForNonStandalone(cond string) shellCondTrit {
-	return evalShellCondBool(cond, func(lit string) shellCondTrit {
+	return evalShellCondBool(cond, func(varName, lit string) shellCondTrit {
+		if !isDeploymentSelectorVar(varName) {
+			return tritUnknown
+		}
 		if strings.ContainsAny(lit, "*?[") || helmShellGuardRE.MatchString(lit) {
 			return tritUnknown
 		}
@@ -1850,7 +1875,7 @@ func isNegatedStandaloneShellCondition(cond string) bool {
 }
 
 func conditionExcludesHelm(cond string) bool {
-	return evalShellCondBool(cond, func(lit string) shellCondTrit {
+	return evalShellCondBool(cond, func(_, lit string) shellCondTrit {
 		switch {
 		case helmShellGuardRE.MatchString(lit) && !standaloneShellGuardRE.MatchString(lit):
 			return tritTrue
@@ -2192,24 +2217,200 @@ func parseCLIGoRunPackage(pkg, chdir string) (tool string, isGoFile bool, ok boo
 	return m[1], isGoFile, true
 }
 
-// findCLIInvocation reports whether words executes one of the repository's
-// `cmd/bq-*` CLIs (either via `go [-C dir] run [-C dir] [build-flags] <pkg> [args...]`
-// or a direct `bq-otel-validate` / `bq-otel-testbench` / `bq-quarantine-replay`
-// binary invocation, including `env -S` split strings) and returns the canonical
-// `cmd/bq-...` tool name plus the tool's own argument slice. Non-executing
-// wrappers/commands such as `command -v`, `command -V`, `go run -n`,
-// `go build`, `go test -c`, `go vet`, or `go list` return ("", nil, false).
-func findCLIInvocation(words []string) (string, []string, bool) {
-	return findCLIInvocationDepth(words, 0)
+// tokenizeGNUEnvSplitString tokenizes a GNU `env -S` / `--split-string`
+// argument honoring GNU `env -S` escape and expansion rules:
+//   - outside quotes, `\_` acts as a whitespace word separator and `\c`
+//     stops processing the remainder of the string;
+//   - when checkDollars is true (a `$` reached `env -S` literally via single
+//     quotes or `\$`), any unescaped `$` outside `'...'` MUST be strictly
+//     `${[A-Za-z_][A-Za-z0-9_]*}` (rejecting `$VAR`, `$1`, `${VAR:-...}`, and
+//     trailing `$`, all of which cause GNU `env -S` to exit 125), and `${...}`
+//     wrapped inside inner single quotes `'...'` is rejected because `env -S`
+//     suppresses expansion inside single quotes.
+func tokenizeGNUEnvSplitString(s string, checkDollars bool) ([]quickstartShellWord, bool) {
+	var words []quickstartShellWord
+	var cur strings.Builder
+	inToken := false
+	inSingle := false
+	inDouble := false
+	flush := func() {
+		if inToken {
+			words = append(words, quickstartShellWord{text: cur.String()})
+			cur.Reset()
+			inToken = false
+		}
+	}
+	parseBracedIdent := func(pos int) (end int, ok bool) {
+		if pos+1 >= len(s) || s[pos+1] != '{' {
+			return 0, false
+		}
+		j := pos + 2
+		for j < len(s) {
+			ch := s[j]
+			if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9' && j > pos+2) || ch == '_' {
+				j++
+			} else {
+				break
+			}
+		}
+		if j == pos+2 || j >= len(s) || s[j] != '}' {
+			return 0, false
+		}
+		return j, true
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+				continue
+			}
+			if c == '\\' && i+1 < len(s) && (s[i+1] == '\'' || s[i+1] == '\\') {
+				i++
+				cur.WriteByte(s[i])
+				continue
+			}
+			if checkDollars && c == '$' && i+1 < len(s) && s[i+1] == '{' {
+				// Inside inner single quotes `'...'`, GNU `env -S` suppresses `${VAR}` expansion.
+				return nil, false
+			}
+			cur.WriteByte(c)
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '"':
+				inDouble = false
+			case '\\':
+				if i+1 < len(s) {
+					i++
+					switch s[i] {
+					case '_':
+						cur.WriteByte(' ')
+					case 't':
+						cur.WriteByte('\t')
+					case 'n':
+						cur.WriteByte('\n')
+					case 'r':
+						cur.WriteByte('\r')
+					default:
+						cur.WriteByte(s[i])
+					}
+				} else {
+					cur.WriteByte(c)
+				}
+			case '$':
+				if checkDollars {
+					end, ok := parseBracedIdent(i)
+					if !ok {
+						return nil, false
+					}
+					cur.WriteString(s[i : end+1])
+					i = end
+					continue
+				}
+				cur.WriteByte(c)
+			default:
+				cur.WriteByte(c)
+			}
+			continue
+		}
+		switch c {
+		case ' ', '\t', '\r', '\n':
+			flush()
+		case '#':
+			if !inToken {
+				return words, true
+			}
+			cur.WriteByte(c)
+		case '\'':
+			inSingle = true
+			inToken = true
+		case '"':
+			inDouble = true
+			inToken = true
+		case '\\':
+			if i+1 < len(s) {
+				i++
+				switch s[i] {
+				case '_':
+					flush()
+				case 'c':
+					flush()
+					return words, true
+				case 't':
+					cur.WriteByte('\t')
+					inToken = true
+				case 'n':
+					cur.WriteByte('\n')
+					inToken = true
+				case 'r':
+					cur.WriteByte('\r')
+					inToken = true
+				default:
+					cur.WriteByte(s[i])
+					inToken = true
+				}
+			} else {
+				cur.WriteByte(c)
+				inToken = true
+			}
+		case '$':
+			if checkDollars {
+				end, ok := parseBracedIdent(i)
+				if !ok {
+					return nil, false
+				}
+				cur.WriteString(s[i : end+1])
+				inToken = true
+				i = end
+				continue
+			}
+			cur.WriteByte(c)
+			inToken = true
+		default:
+			cur.WriteByte(c)
+			inToken = true
+		}
+	}
+	if inSingle || inDouble {
+		return nil, false
+	}
+	flush()
+	return words, true
 }
 
-func findCLIInvocationDepth(words []string, depth int) (string, []string, bool) {
+// findCLIInvocationWithMeta reports whether metaWords executes one of the
+// repository's `cmd/bq-*` CLIs (via `go [-C dir] run [-C dir] [build-flags] <pkg> [args...]`,
+// direct `bq-otel-validate` / `bq-otel-testbench` / `bq-quarantine-replay`
+// binaries, or `env -S` split strings validated against GNU `env -S` rules)
+// and returns the canonical `cmd/bq-...` tool name plus the tool's argument slice.
+// Non-executing wrappers/commands such as `command -v`, `command -V`,
+// `go run -n`, `go run -exec <prog>`, misplaced `-C` flags, `go build`,
+// `go test -c`, `go vet`, `go list`, or invalid `env -S` `$VAR` strings return
+// ("", nil, false).
+func findCLIInvocationWithMeta(metaWords []quickstartShellWord) (string, []string, bool) {
+	return findCLIInvocationDepth(metaWords, 0)
+}
+
+func findCLIInvocationDepth(metaWords []quickstartShellWord, depth int) (string, []string, bool) {
 	if depth > 4 {
 		return "", nil, false
 	}
+	spliceEnvS := func(splitStr string, checkDollars bool, tail []quickstartShellWord) (string, []string, bool) {
+		expanded, ok := tokenizeGNUEnvSplitString(splitStr, checkDollars)
+		if !ok {
+			return "", nil, false
+		}
+		spliced := make([]quickstartShellWord, 0, 1+len(expanded)+len(tail))
+		spliced = append(spliced, quickstartShellWord{text: "env"})
+		spliced = append(spliced, expanded...)
+		spliced = append(spliced, tail...)
+		return findCLIInvocationDepth(spliced, depth+1)
+	}
 	idx := 0
-	for idx < len(words) {
-		w := words[idx]
+	for idx < len(metaWords) {
+		w := metaWords[idx].text
 		if strings.Contains(w, "=") && !strings.HasPrefix(w, "-") {
 			idx++
 			continue
@@ -2217,8 +2418,8 @@ func findCLIInvocationDepth(words []string, depth int) (string, []string, bool) 
 		switch w {
 		case "command":
 			idx++
-			for idx < len(words) {
-				tok := words[idx]
+			for idx < len(metaWords) {
+				tok := metaWords[idx].text
 				if tok == "--" {
 					idx++
 					break
@@ -2235,8 +2436,9 @@ func findCLIInvocationDepth(words []string, depth int) (string, []string, bool) 
 			continue
 		case "env":
 			idx++
-			for idx < len(words) {
-				tok := words[idx]
+			for idx < len(metaWords) {
+				mt := metaWords[idx]
+				tok := mt.text
 				if tok == "--" {
 					idx++
 					break
@@ -2246,27 +2448,17 @@ func findCLIInvocationDepth(words []string, depth int) (string, []string, bool) 
 					continue
 				}
 				if strings.HasPrefix(tok, "-") {
-					// Handle GNU `env -S <str>` / `--split-string=<str>` by splitting
-					// the string argument into shell words and splicing them before
-					// any trailing arguments.
+					// Handle GNU `env -S <str>` / `--split-string=<str>` by validating
+					// and splitting the string argument before splicing trailing args.
 					if tok == "-S" || tok == "--split-string" {
-						if idx+1 < len(words) {
-							expanded := splitQuickstartShellWords(words[idx+1])
-							spliced := make([]string, 0, 1+len(expanded)+len(words)-(idx+2))
-							spliced = append(spliced, "env")
-							spliced = append(spliced, expanded...)
-							spliced = append(spliced, words[idx+2:]...)
-							return findCLIInvocationDepth(spliced, depth+1)
+						if idx+1 < len(metaWords) {
+							nextMT := metaWords[idx+1]
+							return spliceEnvS(nextMT.text, nextMT.hadLiteralDollar || nextMT.singleQuotedVar, metaWords[idx+2:])
 						}
 						return "", nil, false
 					}
 					if val, ok := strings.CutPrefix(tok, "--split-string="); ok {
-						expanded := splitQuickstartShellWords(val)
-						spliced := make([]string, 0, 1+len(expanded)+len(words)-(idx+1))
-						spliced = append(spliced, "env")
-						spliced = append(spliced, expanded...)
-						spliced = append(spliced, words[idx+1:]...)
-						return findCLIInvocationDepth(spliced, depth+1)
+						return spliceEnvS(val, mt.hadLiteralDollar || mt.singleQuotedVar, metaWords[idx+1:])
 					}
 					switch tok {
 					case "-u", "--unset", "-C", "--chdir", "-P", "-a", "--argv0":
@@ -2285,20 +2477,11 @@ func findCLIInvocationDepth(words []string, depth int) (string, []string, bool) 
 							rest := tok[k+1:]
 							if opt == 'S' {
 								if rest != "" {
-									expanded := splitQuickstartShellWords(rest)
-									spliced := make([]string, 0, 1+len(expanded)+len(words)-(idx+1))
-									spliced = append(spliced, "env")
-									spliced = append(spliced, expanded...)
-									spliced = append(spliced, words[idx+1:]...)
-									return findCLIInvocationDepth(spliced, depth+1)
+									return spliceEnvS(rest, mt.hadLiteralDollar || mt.singleQuotedVar, metaWords[idx+1:])
 								}
-								if idx+1 < len(words) {
-									expanded := splitQuickstartShellWords(words[idx+1])
-									spliced := make([]string, 0, 1+len(expanded)+len(words)-(idx+2))
-									spliced = append(spliced, "env")
-									spliced = append(spliced, expanded...)
-									spliced = append(spliced, words[idx+2:]...)
-									return findCLIInvocationDepth(spliced, depth+1)
+								if idx+1 < len(metaWords) {
+									nextMT := metaWords[idx+1]
+									return spliceEnvS(nextMT.text, nextMT.hadLiteralDollar || nextMT.singleQuotedVar, metaWords[idx+2:])
 								}
 								return "", nil, false
 							}
@@ -2320,13 +2503,13 @@ func findCLIInvocationDepth(words []string, depth int) (string, []string, bool) 
 			continue
 		case "exec":
 			idx++
-			for idx < len(words) {
-				tok := words[idx]
+			for idx < len(metaWords) {
+				tok := metaWords[idx].text
 				if tok == "--" {
 					idx++
 					break
 				}
-				if tok == "-a" && idx+1 < len(words) {
+				if tok == "-a" && idx+1 < len(metaWords) {
 					idx += 2
 					continue
 				}
@@ -2339,13 +2522,13 @@ func findCLIInvocationDepth(words []string, depth int) (string, []string, bool) 
 			continue
 		case "time":
 			idx++
-			for idx < len(words) {
-				tok := words[idx]
+			for idx < len(metaWords) {
+				tok := metaWords[idx].text
 				if tok == "--" {
 					idx++
 					break
 				}
-				if (tok == "-f" || tok == "-o") && idx+1 < len(words) {
+				if (tok == "-f" || tok == "-o") && idx+1 < len(metaWords) {
 					idx += 2
 					continue
 				}
@@ -2359,8 +2542,12 @@ func findCLIInvocationDepth(words []string, depth int) (string, []string, bool) 
 		}
 		break
 	}
-	if idx >= len(words) {
+	if idx >= len(metaWords) {
 		return "", nil, false
+	}
+	words := make([]string, len(metaWords))
+	for i, mw := range metaWords {
+		words[i] = mw.text
 	}
 	cmd := words[idx]
 	// Direct binary execution: `bq-otel-validate`, `./bq-otel-validate`, or
@@ -2373,27 +2560,28 @@ func findCLIInvocationDepth(words []string, depth int) (string, []string, bool) 
 		return tool, words[idx+1:], true
 	}
 	// `go [-C dir] run [-C dir] [build-flags] <pkg> [args...]`
+	// Per `go` CLI rules, `-C` / `--C` may appear at most once and ONLY as the
+	// first flag (either right after `go`, or as the first flag right after `run`).
 	if cmd == "go" {
 		chdir := ""
+		hasChdir := false
 		subIdx := idx + 1
-		for subIdx < len(words) {
+		if subIdx < len(words) {
 			tok := words[subIdx]
-			if (tok == "-C" || tok == "--C") && subIdx+1 < len(words) {
+			switch {
+			case (tok == "-C" || tok == "--C") && subIdx+1 < len(words):
 				chdir = words[subIdx+1]
+				hasChdir = true
 				subIdx += 2
-				continue
-			}
-			if val, ok := strings.CutPrefix(tok, "-C="); ok {
-				chdir = val
+			case strings.HasPrefix(tok, "-C="):
+				chdir = strings.TrimPrefix(tok, "-C=")
+				hasChdir = true
 				subIdx++
-				continue
-			}
-			if val, ok := strings.CutPrefix(tok, "--C="); ok {
-				chdir = val
+			case strings.HasPrefix(tok, "--C="):
+				chdir = strings.TrimPrefix(tok, "--C=")
+				hasChdir = true
 				subIdx++
-				continue
 			}
-			break
 		}
 		if subIdx < len(words) && words[subIdx] == "run" {
 			for i := subIdx + 1; i < len(words); i++ {
@@ -2442,13 +2630,23 @@ func findCLIInvocationDepth(words []string, depth int) (string, []string, bool) 
 						}
 						continue
 					}
-					if flagKey == "-C" && i+1 < len(words) {
+					// `-C` / `--C` after `run` is valid ONLY when it is the very first
+					// flag after `run` and no `-C` was already passed before `run`.
+					if flagKey == "-C" {
+						if i != subIdx+1 || hasChdir || i+1 >= len(words) {
+							return "", nil, false
+						}
 						chdir = words[i+1]
+						hasChdir = true
 						i++
 						continue
 					}
 					if val, ok := strings.CutPrefix(flagKey, "-C="); ok {
+						if i != subIdx+1 || hasChdir {
+							return "", nil, false
+						}
 						chdir = val
+						hasChdir = true
 						continue
 					}
 					if !strings.Contains(flagKey, "=") && goRunValueFlags[flagKey] && i+1 < len(words) {
@@ -2472,13 +2670,10 @@ func findCLIInvocationDepth(words []string, depth int) (string, []string, bool) 
 	return "", nil, false
 }
 
-// findValidateInvocationArgs reports whether words actually executes
-// bq-otel-validate (via `go [-C dir] run [flags] <pkg> ...`, `env -S ...`, or
-// a direct `bq-otel-validate` binary invocation) and returns the validator's
-// arguments. Non-executing commands such as `command -v`, `go run -n`,
-// `go build`, `go test -c`, `go vet`, or `go list` return (nil, false).
-func findValidateInvocationArgs(words []string) ([]string, bool) {
-	tool, args, ok := findCLIInvocation(words)
+// findValidateInvocationArgsWithMeta reports whether metaWords actually
+// executes bq-otel-validate and returns the validator's arguments.
+func findValidateInvocationArgsWithMeta(metaWords []quickstartShellWord) ([]string, bool) {
+	tool, args, ok := findCLIInvocationWithMeta(metaWords)
 	if !ok || tool != "cmd/bq-otel-validate" {
 		return nil, false
 	}
@@ -2528,7 +2723,7 @@ func blockHasValidateInvocation(body string) bool {
 			if stmt == "" {
 				continue
 			}
-			if _, ok := findValidateInvocationArgs(splitQuickstartShellWords(stmt)); ok {
+			if _, ok := findValidateInvocationArgsWithMeta(splitQuickstartShellWordsWithMeta(stmt)); ok {
 				return true
 			}
 		}
@@ -2562,6 +2757,7 @@ func validateSharedValidateCommands(b fencedBlock) []string {
 	}
 	type caseFrame struct {
 		kind                  validateBranchKind
+		isDeployVar           bool
 		nonStandaloneFallthru bool
 	}
 	classifyIfCond := func(cond string) ifFrame {
@@ -2611,7 +2807,9 @@ func validateSharedValidateCommands(b fencedBlock) []string {
 			// Track if/elif/else/fi and case/...)/;;/;&/;;&/esac branch scopes.
 			if stmt == ";;" || stmt == ";;&" {
 				if len(caseStack) > 0 {
-					caseStack[len(caseStack)-1] = caseFrame{}
+					top := &caseStack[len(caseStack)-1]
+					top.kind = validateBranchShared
+					top.nonStandaloneFallthru = false
 				}
 				prevStmtKind = validateBranchShared
 				continue
@@ -2694,12 +2892,14 @@ func validateSharedValidateCommands(b fencedBlock) []string {
 				prevStmtKind = validateBranchShared
 				continue
 			case "case":
-				caseStack = append(caseStack, caseFrame{})
+				subjectWord, afterSubject, hasSubj := consumeFirstShellWord(rest)
+				subjectClean := stripShellParamExpansionDefaults(strings.Trim(subjectWord, `"'`))
+				subjVar, hasSubjVar := extractShellVarNameFromWord(subjectClean)
+				caseStack = append(caseStack, caseFrame{isDeployVar: hasSubjVar && isDeploymentSelectorVar(subjVar)})
 				prevStmtKind = validateBranchShared
 				// Handle single-line `case "$MODE" in arm) cmd ;; esac` (including quoted
 				// subjects containing whitespace such as `case "${COLLECTOR_MODE:-docker compose}" in ...`)
 				// by consuming the first shell word quote-aware before matching `in`.
-				_, afterSubject, hasSubj := consumeFirstShellWord(rest)
 				if !hasSubj {
 					continue
 				}
@@ -2729,7 +2929,7 @@ func validateSharedValidateCommands(b fencedBlock) []string {
 				if closeIdx := strings.IndexByte(stmt, ')'); closeIdx > 0 && !strings.Contains(stmt[1:closeIdx], "(") && !strings.Contains(stmt[:closeIdx], "bq-otel-validate") {
 					top := &caseStack[len(caseStack)-1]
 					armKind := validateBranchShared
-					if isStandaloneCaseArmPattern(stmt[:closeIdx+1]) {
+					if top.isDeployVar && isStandaloneCaseArmPattern(stmt[:closeIdx+1]) {
 						armKind = validateBranchStandaloneOnly
 					}
 					if top.nonStandaloneFallthru {
@@ -2771,8 +2971,7 @@ func validateSharedValidateCommands(b fencedBlock) []string {
 				}
 				continue
 			}
-			words := splitQuickstartShellWords(stmt)
-			args, isValidateRun := findValidateInvocationArgs(words)
+			args, isValidateRun := findValidateInvocationArgsWithMeta(splitQuickstartShellWordsWithMeta(stmt))
 			if !isValidateRun {
 				prevStmtKind = validateBranchShared
 				continue
@@ -3531,8 +3730,7 @@ func quickstartProblems(doc string, in quickstartInputs) []string {
 				if stmt == "" {
 					continue
 				}
-				words := splitQuickstartShellWords(stmt)
-				tool, args, ok := findCLIInvocation(words)
+				tool, args, ok := findCLIInvocationWithMeta(splitQuickstartShellWordsWithMeta(stmt))
 				if !ok {
 					continue
 				}
@@ -3761,11 +3959,98 @@ func hasTrailingUnescapedBackslash(rawLine string) bool {
 	return bs%2 == 1
 }
 
-// logicalShellCommands joins only explicit trailing-backslash line
-// continuations inside a shell fence (skipping heredoc bodies so payload lines
-// inside `<<EOF` / `<<'EOF'` / `<<"EOF"` are never misparsed as shell commands)
-// so an accidentally broken line wrap (or trailing space after `\`) is never
-// silently stitched onto the preceding command.
+// needsShellGuardContinuation reports whether cmd is an incomplete shell
+// conditional guard that continues onto the next line (either an unclosed
+// `[[ ...` expression or a conditional line ending in unquoted `&&` / `||`).
+func needsShellGuardContinuation(cmd string) bool {
+	code, _ := extractShellInlineComment(cmd)
+	trimmed := strings.TrimSpace(code)
+	if trimmed == "" {
+		return false
+	}
+	inSingle := false
+	inDouble := false
+	escaped := false
+	doubleBracketDepth := 0
+	isWordBoundaryBefore := func(idx int) bool {
+		if idx == 0 {
+			return true
+		}
+		p := trimmed[idx-1]
+		return p == ' ' || p == '\t' || p == ';' || p == '&' || p == '|' || p == '(' || p == '!'
+	}
+	isWordBoundaryAfter := func(idx int) bool {
+		if idx >= len(trimmed) {
+			return true
+		}
+		n := trimmed[idx]
+		return n == ' ' || n == '\t' || n == ';' || n == '&' || n == '|' || n == '#' || n == ')'
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case '\\':
+			escaped = true
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '[':
+			if i+1 < len(trimmed) && trimmed[i+1] == '[' && isWordBoundaryBefore(i) && isWordBoundaryAfter(i+2) {
+				doubleBracketDepth++
+				i++
+			}
+		case ']':
+			if doubleBracketDepth > 0 && i+1 < len(trimmed) && trimmed[i+1] == ']' && isWordBoundaryAfter(i+2) && (i == 0 || trimmed[i-1] == ' ' || trimmed[i-1] == '\t' || trimmed[i-1] == ')') {
+				doubleBracketDepth--
+				i++
+			}
+		}
+	}
+	if inSingle || inDouble {
+		return false
+	}
+	endsLogicalOp := strings.HasSuffix(trimmed, "&&") || strings.HasSuffix(trimmed, "||")
+	if doubleBracketDepth > 0 && endsLogicalOp {
+		return true
+	}
+	if endsLogicalOp {
+		check := trimmed
+		for strings.HasPrefix(check, "!") && len(check) > 1 && (check[1] == ' ' || check[1] == '\t') {
+			check = strings.TrimLeft(check[1:], " \t")
+		}
+		if strings.HasPrefix(check, "if ") || strings.HasPrefix(check, "elif ") ||
+			strings.HasPrefix(check, "[[ ") || strings.HasPrefix(check, "[ ") || strings.HasPrefix(check, "test ") {
+			return true
+		}
+	}
+	return false
+}
+
+// logicalShellCommands joins explicit trailing-backslash line continuations and
+// multi-line shell conditional guards ending in `&&` / `||` inside a shell
+// fence (skipping heredoc bodies so payload lines inside `<<EOF` / `<<'EOF'` /
+// `<<"EOF"` are never misparsed as shell commands), while never stitching an
+// accidentally broken command line wrap (or trailing space after `\`).
 func logicalShellCommands(body string) []string {
 	lines := docsLines(body)
 	var out []string
@@ -3788,9 +4073,29 @@ func logicalShellCommands(body string) []string {
 			continue
 		}
 		cmd := strings.TrimLeft(lines[i], " \t")
-		for hasTrailingUnescapedBackslash(cmd) && i+1 < len(lines) {
-			cmd = strings.TrimRight(cmd[:len(cmd)-1], " \t") + " " + strings.TrimLeft(lines[i+1], " \t")
-			i++
+		for i+1 < len(lines) {
+			if hasTrailingUnescapedBackslash(cmd) {
+				cmd = strings.TrimRight(cmd[:len(cmd)-1], " \t") + " " + strings.TrimLeft(lines[i+1], " \t")
+				i++
+				continue
+			}
+			if needsShellGuardContinuation(cmd) {
+				next := i + 1
+				for next < len(lines) {
+					nt := strings.TrimSpace(lines[next])
+					if nt == "" || strings.HasPrefix(nt, "#") {
+						next++
+						continue
+					}
+					break
+				}
+				if next < len(lines) {
+					cmd = strings.TrimSpace(cmd) + " " + strings.TrimLeft(lines[next], " \t")
+					i = next
+					continue
+				}
+			}
+			break
 		}
 		cmd = strings.TrimSpace(cmd)
 		out = append(out, cmd)
@@ -5414,36 +5719,48 @@ func allowedGKEMembers(poolPrefixes []string, wantReleaseName, wantNamespace, wa
 }
 
 type quickstartShellWord struct {
-	text            string
-	singleQuotedVar bool
+	text             string
+	singleQuotedVar  bool
+	hadLiteralDollar bool
 }
 
 // splitQuickstartShellWordsWithMeta splits a single logical shell command into
 // argv tokens while recording whether any `$VAR` / `${VAR}` reference occurred
-// inside single quotes (`'...'`), where POSIX shells do not expand variables.
+// inside single quotes (`'...'`), where POSIX shells do not expand variables,
+// and whether any literal `$` (including `$1` or trailing `$`) arrived via
+// single quotes or `\$`.
 func splitQuickstartShellWordsWithMeta(cmd string) []quickstartShellWord {
 	var words []quickstartShellWord
 	var cur strings.Builder
 	inToken := false
 	singleQuotedVar := false
+	hadLiteralDollar := false
 	inSingle := false
 	inDouble := false
 	escaped := false
 	flush := func() {
 		if inToken {
-			words = append(words, quickstartShellWord{text: cur.String(), singleQuotedVar: singleQuotedVar})
+			words = append(words, quickstartShellWord{
+				text:             cur.String(),
+				singleQuotedVar:  singleQuotedVar,
+				hadLiteralDollar: hadLiteralDollar,
+			})
 			cur.Reset()
 			inToken = false
 			singleQuotedVar = false
+			hadLiteralDollar = false
 		}
 	}
 	for i := 0; i < len(cmd); i++ {
 		c := cmd[i]
 		if escaped {
-			if c == '$' && i+1 < len(cmd) {
-				next := cmd[i+1]
-				if next == '{' || next == '_' || (next >= 'A' && next <= 'Z') || (next >= 'a' && next <= 'z') {
-					singleQuotedVar = true
+			if c == '$' {
+				hadLiteralDollar = true
+				if i+1 < len(cmd) {
+					next := cmd[i+1]
+					if next == '{' || next == '_' || (next >= 'A' && next <= 'Z') || (next >= 'a' && next <= 'z') {
+						singleQuotedVar = true
+					}
 				}
 			}
 			cur.WriteByte(c)
@@ -5455,10 +5772,13 @@ func splitQuickstartShellWordsWithMeta(cmd string) []quickstartShellWord {
 			if c == '\'' {
 				inSingle = false
 			} else {
-				if c == '$' && i+1 < len(cmd) {
-					next := cmd[i+1]
-					if next == '{' || next == '_' || (next >= 'A' && next <= 'Z') || (next >= 'a' && next <= 'z') {
-						singleQuotedVar = true
+				if c == '$' {
+					hadLiteralDollar = true
+					if i+1 < len(cmd) {
+						next := cmd[i+1]
+						if next == '{' || next == '_' || (next >= 'A' && next <= 'Z') || (next >= 'a' && next <= 'z') {
+							singleQuotedVar = true
+						}
 					}
 				}
 				cur.WriteByte(c)
@@ -5579,30 +5899,46 @@ func validateSingleGKEBindingInvocation(calls []recordedInvocation, wantSAID, wa
 	return problems
 }
 
+type guideEnvAssign struct {
+	name            string
+	rawValue        string
+	singleQuotedVar bool
+	onlyIfEmpty     bool
+}
+
 type guideEnvOp struct {
 	unset           bool
 	name            string
 	rawValue        string
 	singleQuotedVar bool
+	onlyIfEmpty     bool
+	// batch holds simultaneous assignments from a single `export A=... B=...`
+	// statement, where POSIX/Bash expands all argument values against the
+	// pre-`export` environment before applying any of the assignments.
+	batch []guideEnvAssign
 }
 
 type guideShellEnv struct {
-	vars              map[string]string
-	unexpanded        map[string]bool
-	exported          map[string]bool
-	gkeProjectDefined bool
-	prematureGKEProj  map[string]bool
-	ops               []guideEnvOp
+	vars                   map[string]string
+	unexpanded             map[string]bool
+	exported               map[string]bool
+	gkeProjectDefined      bool
+	unconditionalGKEProjBQ bool
+	singleQuotedGKEProj    string
+	prematureGKEProj       map[string]bool
+	ops                    []guideEnvOp
 }
 
 func (e guideShellEnv) clone() guideShellEnv {
 	out := guideShellEnv{
-		vars:              make(map[string]string, len(e.vars)),
-		unexpanded:        make(map[string]bool, len(e.unexpanded)),
-		exported:          make(map[string]bool, len(e.exported)),
-		gkeProjectDefined: e.gkeProjectDefined,
-		prematureGKEProj:  make(map[string]bool, len(e.prematureGKEProj)),
-		ops:               slices.Clone(e.ops),
+		vars:                   make(map[string]string, len(e.vars)),
+		unexpanded:             make(map[string]bool, len(e.unexpanded)),
+		exported:               make(map[string]bool, len(e.exported)),
+		gkeProjectDefined:      e.gkeProjectDefined,
+		unconditionalGKEProjBQ: e.unconditionalGKEProjBQ,
+		singleQuotedGKEProj:    e.singleQuotedGKEProj,
+		prematureGKEProj:       make(map[string]bool, len(e.prematureGKEProj)),
+		ops:                    slices.Clone(e.ops),
 	}
 	for k, v := range e.vars {
 		out.vars[k] = v
@@ -5647,6 +5983,120 @@ func rhsCapturesPrematureGKEProject(rawRHS string, env guideShellEnv) bool {
 	return referencesPrematureGKEProject(rawRHS, env) != ""
 }
 
+// gkeProjectRawProvidesNonEmptyDefault reports whether rawV assigns a non-empty
+// fallback or concrete value to GKE_PROJECT (returning false for empty `""`,
+// bare self-reference `$GKE_PROJECT`, or empty-default `${GKE_PROJECT:-}` /
+// `${GKE_PROJECT-}` / `${GKE_PROJECT:=}` / `${GKE_PROJECT=}`).
+func gkeProjectRawProvidesNonEmptyDefault(rawV string) bool {
+	v := strings.TrimSpace(rawV)
+	if v == "" || v == "$GKE_PROJECT" || v == "${GKE_PROJECT}" {
+		return false
+	}
+	if strings.HasPrefix(v, "${GKE_PROJECT") && strings.HasSuffix(v, "}") {
+		rest := v[len("${GKE_PROJECT") : len(v)-1]
+		for _, op := range []string{":-", "-", ":=", "="} {
+			if def, ok := strings.CutPrefix(rest, op); ok {
+				return strings.TrimSpace(def) != ""
+			}
+		}
+	}
+	return true
+}
+
+func isRawBQProjectRef(rawV string) bool {
+	v := strings.TrimSpace(rawV)
+	return v == "$BQ_PROJECT" || v == "${BQ_PROJECT}"
+}
+
+// extractColonDefaultAssigns parses POSIX no-op `: "${VAR:=default}"` /
+// `: "${VAR=default}"` parameter-default assignments from s.
+func extractColonDefaultAssigns(s string) []guideEnvAssign {
+	var out []guideEnvAssign
+	for i := 0; i < len(s); i++ {
+		if s[i] != '$' || i+1 >= len(s) || s[i+1] != '{' {
+			continue
+		}
+		depth := 1
+		j := i + 2
+		for j < len(s) && depth > 0 {
+			switch s[j] {
+			case '{':
+				depth++
+			case '}':
+				depth--
+			}
+			j++
+		}
+		if depth != 0 {
+			continue
+		}
+		inner := s[i+2 : j-1]
+		nameEnd := 0
+		for nameEnd < len(inner) {
+			ch := inner[nameEnd]
+			if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9' && nameEnd > 0) || ch == '_' {
+				nameEnd++
+			} else {
+				break
+			}
+		}
+		if nameEnd > 0 {
+			name := inner[:nameEnd]
+			rest := inner[nameEnd:]
+			if strings.HasPrefix(rest, ":=") || strings.HasPrefix(rest, "=") {
+				out = append(out, guideEnvAssign{
+					name:     name,
+					rawValue: s[i:j],
+				})
+			}
+		}
+		i = j - 1
+	}
+	return out
+}
+
+// extractEmptyGuardVar recognizes POSIX/Bash empty-variable guards such as
+// `[ -z "${GKE_PROJECT:-}" ]`, `[[ -z "$GKE_PROJECT" ]]`, `test -z "$GKE_PROJECT"`,
+// or `[ "${GKE_PROJECT:-}" = "" ]` and returns the guarded variable name.
+func extractEmptyGuardVar(cond string) (string, bool) {
+	cleaned := stripShellParamExpansionDefaults(strings.TrimSpace(cond))
+	if cleaned == "" {
+		return "", false
+	}
+	words := splitQuickstartShellWords(cleaned)
+	if len(words) == 0 {
+		return "", false
+	}
+	switch words[0] {
+	case "[":
+		if words[len(words)-1] != "]" {
+			return "", false
+		}
+		words = words[1 : len(words)-1]
+	case "[[":
+		if words[len(words)-1] != "]]" {
+			return "", false
+		}
+		words = words[1 : len(words)-1]
+	case "test":
+		words = words[1:]
+	default:
+		return "", false
+	}
+	if len(words) == 2 && words[0] == "-z" {
+		return extractShellVarNameFromWord(words[1])
+	}
+	if len(words) == 3 && (words[1] == "=" || words[1] == "==") {
+		if words[2] == "" {
+			return extractShellVarNameFromWord(words[0])
+		}
+		if words[0] == "" {
+			return extractShellVarNameFromWord(words[2])
+		}
+	}
+	return "", false
+}
+
 func applyShellEnvStatements(body string, env *guideShellEnv, stopAtGCloud bool) {
 	if env.vars == nil {
 		env.vars = map[string]string{}
@@ -5660,38 +6110,211 @@ func applyShellEnvStatements(body string, env *guideShellEnv, stopAtGCloud bool)
 	if env.prematureGKEProj == nil {
 		env.prematureGKEProj = map[string]bool{}
 	}
-	recordAssign := func(k, rawV, val string, unexp bool) {
-		env.vars[k] = val
-		env.unexpanded[k] = unexp
+	updateStaticAssign := func(k, rawV, val string, unexp, onlyIfEmpty, inUnknownCond bool, evalEnv guideShellEnv) {
+		if !inUnknownCond {
+			env.vars[k] = val
+			env.unexpanded[k] = unexp
+		}
 		switch {
 		case k == "GKE_PROJECT":
-			if !unexp {
-				env.gkeProjectDefined = true
+			if unexp {
+				if env.singleQuotedGKEProj == "" {
+					env.singleQuotedGKEProj = k + "=" + rawV
+				}
+			} else {
+				if !inUnknownCond && gkeProjectRawProvidesNonEmptyDefault(rawV) {
+					env.gkeProjectDefined = true
+				}
+				if !onlyIfEmpty && isRawBQProjectRef(rawV) {
+					env.unconditionalGKEProjBQ = true
+				}
 			}
-			delete(env.prematureGKEProj, k)
-		case !unexp && rhsCapturesPrematureGKEProject(rawV, *env):
+			if !inUnknownCond {
+				delete(env.prematureGKEProj, k)
+			}
+		case !inUnknownCond && !unexp && rhsCapturesPrematureGKEProject(rawV, evalEnv):
 			env.prematureGKEProj[k] = true
-		default:
+		case !inUnknownCond:
 			delete(env.prematureGKEProj, k)
 		}
-		env.ops = append(env.ops, guideEnvOp{
-			name:            k,
-			rawValue:        rawV,
-			singleQuotedVar: unexp,
-		})
+	}
+	type envIfFrame struct {
+		emptyGuardVar string
+		guaranteed    bool
+	}
+	var ifStack []envIfFrame
+	inIfCond := false
+	currentCondState := func(shortCircuitGuard string, shortCircuitUnknown bool) (emptyGuard string, inUnknownCond bool) {
+		inUnknownCond = shortCircuitUnknown
+		emptyGuard = shortCircuitGuard
+		for i := len(ifStack) - 1; i >= 0; i-- {
+			if !ifStack[i].guaranteed {
+				inUnknownCond = true
+			}
+			if emptyGuard == "" && ifStack[i].emptyGuardVar != "" {
+				emptyGuard = ifStack[i].emptyGuardVar
+			}
+		}
+		return emptyGuard, inUnknownCond
 	}
 	for _, cmd := range logicalShellCommands(body) {
 		if stopAtGCloud && strings.HasPrefix(cmd, "gcloud iam service-accounts add-iam-policy-binding ") {
 			return
 		}
-		for _, stmt := range splitSimpleShellStatements(cmd) {
+		shortCircuitGuard := ""
+		shortCircuitUnknown := false
+		for _, item := range splitSimpleShellStatementsWithOps(cmd) {
+			stmt := strings.TrimSpace(item.stmt)
+			if stmt == "" {
+				continue
+			}
+			if item.prevOp != "&&" {
+				shortCircuitGuard = ""
+				if item.prevOp == "||" {
+					shortCircuitUnknown = true
+				} else {
+					shortCircuitUnknown = false
+				}
+			}
+			firstWord, _, hasWord := consumeFirstShellWord(stmt)
+			if inIfCond && hasWord && firstWord != "then" && firstWord != "else" && firstWord != "fi" {
+				if len(ifStack) > 0 {
+					top := &ifStack[len(ifStack)-1]
+					switch item.prevOp {
+					case "||":
+						// Disjunctive condition (`if [ -z "${GKE_PROJECT:-}" ] || [ -n "$BQ_PROJECT" ]`)
+						// can run even when GKE_PROJECT is already set, so it is neither
+						// empty-only nor guaranteed.
+						top.emptyGuardVar = ""
+						top.guaranteed = false
+					case "&&":
+						if g, ok := extractEmptyGuardVar(stmt); ok {
+							if top.emptyGuardVar == "" {
+								top.emptyGuardVar = g
+								top.guaranteed = false
+							} else if top.emptyGuardVar != g {
+								top.guaranteed = false
+							}
+						} else {
+							top.guaranteed = false
+						}
+					}
+				}
+				continue
+			}
+			for {
+				var rest string
+				firstWord, rest, hasWord = consumeFirstShellWord(stmt)
+				if !hasWord {
+					stmt = ""
+					break
+				}
+				switch firstWord {
+				case "if":
+					guardVar, ok := extractEmptyGuardVar(rest)
+					ifStack = append(ifStack, envIfFrame{emptyGuardVar: guardVar, guaranteed: ok})
+					inIfCond = true
+					stmt = ""
+				case "elif":
+					guardVar, ok := extractEmptyGuardVar(rest)
+					if len(ifStack) > 0 {
+						ifStack[len(ifStack)-1] = envIfFrame{emptyGuardVar: guardVar, guaranteed: ok}
+					}
+					inIfCond = true
+					stmt = ""
+				case "else":
+					inIfCond = false
+					if len(ifStack) > 0 {
+						ifStack[len(ifStack)-1] = envIfFrame{}
+					}
+					stmt = strings.TrimSpace(rest)
+					continue
+				case "fi":
+					inIfCond = false
+					if len(ifStack) > 0 {
+						ifStack = ifStack[:len(ifStack)-1]
+					}
+					stmt = ""
+				case "then":
+					inIfCond = false
+					stmt = strings.TrimSpace(rest)
+					continue
+				}
+				break
+			}
+			if stmt == "" {
+				continue
+			}
+			if guardVar, ok := extractEmptyGuardVar(stmt); ok {
+				switch {
+				case item.prevOp == "||":
+					shortCircuitGuard = ""
+					shortCircuitUnknown = true
+				case item.prevOp == "&&" && shortCircuitUnknown:
+					shortCircuitGuard = guardVar
+				default:
+					shortCircuitGuard = guardVar
+					shortCircuitUnknown = false
+				}
+				continue
+			}
+			trimmedCond := stmt
+			for strings.HasPrefix(trimmedCond, "!") && len(trimmedCond) > 1 && (trimmedCond[1] == ' ' || trimmedCond[1] == '\t') {
+				trimmedCond = strings.TrimLeft(trimmedCond[1:], " \t")
+			}
+			if strings.HasPrefix(trimmedCond, "[") || strings.HasPrefix(trimmedCond, "test ") {
+				shortCircuitGuard = ""
+				shortCircuitUnknown = true
+				continue
+			}
 			metaWords := splitQuickstartShellWordsWithMeta(stmt)
 			if len(metaWords) == 0 {
 				continue
 			}
+			activeGuard, inUnknownCond := currentCondState(shortCircuitGuard, shortCircuitUnknown)
+			shortCircuitGuard = ""
+			shortCircuitUnknown = false
 			switch metaWords[0].text {
+			case ":":
+				// POSIX no-op parameter default expansion, e.g. `: "${GKE_PROJECT:=$BQ_PROJECT}"`.
+				for _, arg := range metaWords[1:] {
+					if arg.singleQuotedVar {
+						if strings.Contains(arg.text, "${GKE_PROJECT") && env.singleQuotedGKEProj == "" {
+							env.singleQuotedGKEProj = arg.text
+						}
+						continue
+					}
+					for _, a := range extractColonDefaultAssigns(arg.text) {
+						val, unexpRef := expandStaticGKEVars(a.rawValue, *env)
+						unexp := unexpRef != ""
+						updateStaticAssign(a.name, a.rawValue, val, unexp, true, inUnknownCond, *env)
+						if !inUnknownCond {
+							env.ops = append(env.ops, guideEnvOp{
+								name:            a.name,
+								rawValue:        a.rawValue,
+								singleQuotedVar: unexp,
+							})
+						}
+					}
+				}
 			case "export":
+				// In POSIX/Bash, a single `export A=... B="$A..."` evaluates ALL argument
+				// expansions against the pre-`export` environment before `export` runs.
+				preEnv := env.clone()
 				unexport := false
+				type pendingExport struct {
+					name        string
+					rawValue    string
+					val         string
+					unexp       bool
+					onlyIfEmpty bool
+					unexport    bool
+				}
+				var pending []pendingExport
+				var bareExportNames []struct {
+					name     string
+					unexport bool
+				}
 				for _, arg := range metaWords[1:] {
 					if strings.HasPrefix(arg.text, "-") {
 						if strings.Contains(arg.text[1:], "n") {
@@ -5704,22 +6327,61 @@ func applyShellEnvStatements(body string, env *guideShellEnv, stopAtGCloud bool)
 						unexp := arg.singleQuotedVar
 						if !unexp {
 							var unexpRef string
-							val, unexpRef = expandStaticGKEVars(v, *env)
+							val, unexpRef = expandStaticGKEVars(v, preEnv)
 							if unexpRef != "" {
 								unexp = true
 							}
 						}
-						recordAssign(k, v, val, unexp)
-						if unexport {
-							delete(env.exported, k)
-						} else {
-							env.exported[k] = true
-						}
+						pending = append(pending, pendingExport{
+							name:        k,
+							rawValue:    v,
+							val:         val,
+							unexp:       unexp,
+							onlyIfEmpty: activeGuard != "" && activeGuard == k,
+							unexport:    unexport,
+						})
 					} else if arg.text != "" {
-						if unexport {
-							delete(env.exported, arg.text)
+						bareExportNames = append(bareExportNames, struct {
+							name     string
+							unexport bool
+						}{name: arg.text, unexport: unexport})
+					}
+				}
+				if len(pending) > 0 {
+					batch := make([]guideEnvAssign, 0, len(pending))
+					for _, p := range pending {
+						updateStaticAssign(p.name, p.rawValue, p.val, p.unexp, p.onlyIfEmpty, inUnknownCond, preEnv)
+						if !inUnknownCond {
+							if p.unexport {
+								delete(env.exported, p.name)
+							} else {
+								env.exported[p.name] = true
+							}
+							batch = append(batch, guideEnvAssign{
+								name:            p.name,
+								rawValue:        p.rawValue,
+								singleQuotedVar: p.unexp,
+								onlyIfEmpty:     p.onlyIfEmpty,
+							})
+						}
+					}
+					if len(batch) == 1 {
+						env.ops = append(env.ops, guideEnvOp{
+							name:            batch[0].name,
+							rawValue:        batch[0].rawValue,
+							singleQuotedVar: batch[0].singleQuotedVar,
+							onlyIfEmpty:     batch[0].onlyIfEmpty,
+						})
+					} else if len(batch) > 1 {
+						env.ops = append(env.ops, guideEnvOp{batch: batch})
+					}
+				}
+				if !inUnknownCond {
+					for _, b := range bareExportNames {
+						if b.unexport {
+							delete(env.exported, b.name)
 						} else {
-							env.exported[arg.text] = true
+							env.exported[b.name] = true
 						}
 					}
 				}
@@ -5728,47 +6390,50 @@ func applyShellEnvStatements(body string, env *guideShellEnv, stopAtGCloud bool)
 					if strings.HasPrefix(arg.text, "-") || arg.text == "" {
 						continue
 					}
-					delete(env.vars, arg.text)
-					delete(env.unexpanded, arg.text)
-					delete(env.exported, arg.text)
-					delete(env.prematureGKEProj, arg.text)
 					if arg.text == "GKE_PROJECT" {
 						env.gkeProjectDefined = false
 					}
-					env.ops = append(env.ops, guideEnvOp{unset: true, name: arg.text})
+					if !inUnknownCond {
+						delete(env.vars, arg.text)
+						delete(env.unexpanded, arg.text)
+						delete(env.exported, arg.text)
+						delete(env.prematureGKEProj, arg.text)
+						env.ops = append(env.ops, guideEnvOp{unset: true, name: arg.text})
+					}
 				}
 			default:
-				idx := 0
-				type inlineAssign struct {
-					name            string
-					val             string
-					rawValue        string
-					singleQuotedVar bool
+				// Bare shell assignment list (`A=... B="$A..."` with no command)
+				// evaluates strictly left-to-right in both POSIX `sh` and `bash`.
+				allAssigns := true
+				for _, mw := range metaWords {
+					if !strings.Contains(mw.text, "=") || strings.HasPrefix(mw.text, "-") {
+						allAssigns = false
+						break
+					}
 				}
-				var inline []inlineAssign
-				for idx < len(metaWords) && strings.Contains(metaWords[idx].text, "=") && !strings.HasPrefix(metaWords[idx].text, "-") {
-					if k, v, ok := strings.Cut(metaWords[idx].text, "="); ok && k != "" {
-						val := v
-						unexp := metaWords[idx].singleQuotedVar
-						if !unexp {
-							var unexpRef string
-							val, unexpRef = expandStaticGKEVars(v, *env)
-							if unexpRef != "" {
-								unexp = true
+				if allAssigns {
+					for _, mw := range metaWords {
+						if k, v, ok := strings.Cut(mw.text, "="); ok && k != "" {
+							val := v
+							unexp := mw.singleQuotedVar
+							if !unexp {
+								var unexpRef string
+								val, unexpRef = expandStaticGKEVars(v, *env)
+								if unexpRef != "" {
+									unexp = true
+								}
+							}
+							onlyIfEmpty := activeGuard != "" && activeGuard == k
+							updateStaticAssign(k, v, val, unexp, onlyIfEmpty, inUnknownCond, *env)
+							if !inUnknownCond {
+								env.ops = append(env.ops, guideEnvOp{
+									name:            k,
+									rawValue:        v,
+									singleQuotedVar: unexp,
+									onlyIfEmpty:     onlyIfEmpty,
+								})
 							}
 						}
-						inline = append(inline, inlineAssign{
-							name:            k,
-							val:             val,
-							rawValue:        v,
-							singleQuotedVar: unexp,
-						})
-					}
-					idx++
-				}
-				if idx >= len(metaWords) {
-					for _, a := range inline {
-						recordAssign(a.name, a.rawValue, a.val, a.singleQuotedVar)
 					}
 				}
 			}
@@ -6063,22 +6728,44 @@ func isReservedRunnerEnvKey(k string) bool {
 
 func validateGKEBindingFenceWithEnv(b fencedBlock, wantSAID, wantReleaseName, wantNamespace, wantServiceAccountName, wantKSASuffix string, guideEnv guideShellEnv) []string {
 	var problems []string
-	if !gkeProjectAssignRE.MatchString(b.body) {
+	fenceEnv := guideShellEnv{}
+	applyShellEnvStatements(b.body, &fenceEnv, true)
+	if !fenceEnv.gkeProjectDefined {
 		problems = append(problems, `GKE Workload Identity binding block must define GKE_PROJECT (e.g. export GKE_PROJECT="${GKE_PROJECT:-$BQ_PROJECT}")`)
 	}
-	if gkeProjectUnconditionalBQ.MatchString(b.body) {
+	if fenceEnv.unconditionalGKEProjBQ {
 		problems = append(problems, `GKE Workload Identity binding block must not force GKE_PROJECT="$BQ_PROJECT"; default it with "${GKE_PROJECT:-$BQ_PROJECT}" so cross-project clusters work`)
 	}
-	for _, cmd := range logicalShellCommands(b.body) {
-		for _, stmt := range splitSimpleShellStatements(cmd) {
-			for _, mt := range splitQuickstartShellWordsWithMeta(stmt) {
-				if strings.HasPrefix(mt.text, "GKE_PROJECT=") && mt.singleQuotedVar {
-					problems = append(problems, fmt.Sprintf("GKE Workload Identity binding block wraps GKE_PROJECT variable expansion in single quotes (variables do not expand inside '...'): %q", mt.text))
+	if fenceEnv.singleQuotedGKEProj != "" {
+		problems = append(problems, fmt.Sprintf("GKE Workload Identity binding block wraps GKE_PROJECT variable expansion in single quotes (variables do not expand inside '...'): %q", fenceEnv.singleQuotedGKEProj))
+	}
+	blockEnv := guideEnv.clone()
+	if len(blockEnv.ops) == 0 && len(blockEnv.vars) > 1 {
+		// Deterministically resolve chained non-project vars in map-only test envs.
+		keys := make([]string, 0, len(blockEnv.vars))
+		for k := range blockEnv.vars {
+			if !blockEnv.unexpanded[k] {
+				keys = append(keys, k)
+			}
+		}
+		slices.Sort(keys)
+		for pass := 0; pass < len(keys); pass++ {
+			changed := false
+			for _, k := range keys {
+				next, unexpRef := expandStaticGKEVars(blockEnv.vars[k], blockEnv)
+				if unexpRef != "" {
+					blockEnv.unexpanded[k] = true
 				}
+				if next != blockEnv.vars[k] {
+					blockEnv.vars[k] = next
+					changed = true
+				}
+			}
+			if !changed {
+				break
 			}
 		}
 	}
-	blockEnv := guideEnv.clone()
 	applyShellEnvStatements(b.body, &blockEnv, true)
 	// Static line-aware check (runs on all OSes including Windows): each
 	// logical command joins only explicit trailing-backslash continuations.
@@ -6115,14 +6802,31 @@ func validateGKEBindingFenceWithEnv(b fencedBlock, wantSAID, wantReleaseName, wa
 					"BQ_PROJECT":    sentinelBQProj,
 				}
 				if includeGKEProj {
+					// Distinct-project mode simulates a user who pre-exported GKE_PROJECT
+					// before running the guide; fallback mode leaves GKE_PROJECT unset so
+					// premature `$GKE_PROJECT` captures before the default expand to "".
 					merged["GKE_PROJECT"] = sentinelGKEProj
+				}
+				applyLiveAssign := func(a guideEnvAssign, readEnv, writeEnv map[string]string) {
+					if a.singleQuotedVar {
+						if a.name == "GKE_PROJECT" || !isReservedRunnerEnvKey(a.name) {
+							delete(writeEnv, a.name)
+						}
+						return
+					}
+					if a.name != "GKE_PROJECT" && isReservedRunnerEnvKey(a.name) {
+						return
+					}
+					if a.onlyIfEmpty && readEnv[a.name] != "" {
+						return
+					}
+					writeEnv[a.name] = expandLiveShellVars(a.rawValue, readEnv)
 				}
 				// Replay guide shell assignments from earlier blocks in exact
 				// source order using only the variable state available at each
-				// assignment's point (so referencing `$GKE_PROJECT` before
-				// `GKE_PROJECT` is defaulted expands to "" in fallback mode,
-				// matching a fresh shell), while reserving runner-owned keys
-				// (`PATH`, `HOME`, `GKE_REC_DIR`, `BQ_PROJECT`, etc.).
+				// assignment's point, honoring simultaneous `export A=... B=...`
+				// argument expansion and conditional `-z` defaults while reserving
+				// runner-owned keys (`PATH`, `HOME`, `GKE_REC_DIR`, `BQ_PROJECT`, etc.).
 				if len(guideEnv.ops) > 0 {
 					for _, op := range guideEnv.ops {
 						if op.unset {
@@ -6131,23 +6835,46 @@ func validateGKEBindingFenceWithEnv(b fencedBlock, wantSAID, wantReleaseName, wa
 							}
 							continue
 						}
-						if op.singleQuotedVar {
-							if op.name == "GKE_PROJECT" || !isReservedRunnerEnvKey(op.name) {
-								delete(merged, op.name)
+						if len(op.batch) > 0 {
+							preMerged := make(map[string]string, len(merged))
+							for k, v := range merged {
+								preMerged[k] = v
+							}
+							for _, a := range op.batch {
+								applyLiveAssign(a, preMerged, merged)
 							}
 							continue
 						}
-						if op.name != "GKE_PROJECT" && isReservedRunnerEnvKey(op.name) {
-							continue
-						}
-						merged[op.name] = expandLiveShellVars(op.rawValue, merged)
+						applyLiveAssign(guideEnvAssign{
+							name:            op.name,
+							rawValue:        op.rawValue,
+							singleQuotedVar: op.singleQuotedVar,
+							onlyIfEmpty:     op.onlyIfEmpty,
+						}, merged, merged)
 					}
-				} else {
-					for k, v := range guideEnv.vars {
+				} else if len(guideEnv.vars) > 0 {
+					// Deterministic sorted-key bounded fixpoint replay for unit tests
+					// constructing map-only guideShellEnv{vars: ...} without ops.
+					keys := make([]string, 0, len(guideEnv.vars))
+					for k := range guideEnv.vars {
 						if isReservedRunnerEnvKey(k) || guideEnv.unexpanded[k] {
 							continue
 						}
-						merged[k] = expandLiveShellVars(v, merged)
+						keys = append(keys, k)
+					}
+					slices.Sort(keys)
+					for pass := 0; pass < len(keys); pass++ {
+						changed := false
+						for _, k := range keys {
+							next := expandLiveShellVars(guideEnv.vars[k], merged)
+							if prev, existed := merged[k]; !existed || prev != next {
+								merged[k] = next
+								changed = true
+							}
+						}
+						if !changed {
+							break
+						}
 					}
 				}
 				merged["BQ_PROJECT"] = sentinelBQProj
@@ -6699,7 +7426,13 @@ func TestQuickstartHelmSkipAndSignalsLogsGuidance(t *testing.T) {
 			"On GKE, do not send the trace POST to /v1/traces.",
 			"On GKE, do not send traces to port 4318.",
 			"On GKE, do not send traces to port 4317 or port 4318.",
+			"On GKE, do not send traces to port 4318 or port 4317.",
 			"On GKE, do not send traces over gRPC or HTTP.",
+			"On GKE, do not send traces over HTTP or over gRPC.",
+			"On GKE, do not send traces to port 4317 or to the collector.",
+			"On GKE, do not send traces to the gRPC port or BigQuery.",
+			"On GKE, do not send traces to the OTLP/HTTP endpoint or to the gRPC port.",
+			"On GKE, do not send traces to the HTTP endpoint or to port 4317.",
 			"On GKE, no traces should be sent.",
 			"On Helm, no trace POST should be sent.",
 			"On Helm, no `/v1/traces` POST should be sent.",
@@ -6718,7 +7451,10 @@ func TestQuickstartHelmSkipAndSignalsLogsGuidance(t *testing.T) {
 			"On GKE, send the trace POST.",
 			"On GKE, traces should be sent.",
 			"On GKE, do not send the HTTP trace POST to the gRPC port.",
+			"On GKE, do not send collector traces to the gRPC port.",
 			"On GKE, do not send OTLP/HTTP traces to port 4317.",
+			"On GKE, do not send HTTP traces to port 4317.",
+			"On GKE, do not send OTLP/HTTP traces to port 4317 on the collector.",
 			"On GKE, do not send HTTP traces to :4317.",
 			"On GKE, do not send HTTP trace payloads over gRPC.",
 			"On GKE, do not post /v1/traces to the wrong endpoint.",
@@ -7406,14 +8142,18 @@ func TestQuickstartHelmSkipAndSignalsLogsGuidance(t *testing.T) {
 			`go -C ./cmd/bq-otel-validate run main.go -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
 			`go -C ./cmd run ./bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
 			`go run -C ./cmd/bq-otel-validate . -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
+			`go run -C ./cmd/bq-otel-validate -tags=local . -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
 			`go run ./cmd/bq-otel-validate/main.go -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
 			`go run github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/cmd/bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
 			`go run github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/cmd/bq-otel-validate@v0.2.0 -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
 			`env -u FOO -C /tmp ./bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
 			`env --unset=FOO --chdir=. ./bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
-			`env -S 'go run ./cmd/bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"'`,
-			`env -iS'go run ./cmd/bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"'`,
-			`env --split-string='FOO=1 ./bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"'`,
+			`env -S 'go run ./cmd/bq-otel-validate' -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
+			`env -S 'go run ./cmd/bq-otel-validate -project="${BQ_PROJECT}" -dataset="${BQ_DATASET}"'`,
+			`env -S 'go\_run\_./cmd/bq-otel-validate\_-project=${BQ_PROJECT}\_-dataset=${BQ_DATASET}'`,
+			`env -S 'go run ./cmd/bq-otel-validate -project=${BQ_PROJECT} -dataset=${BQ_DATASET} \c -signals=logs'`,
+			`env -iS'go run ./cmd/bq-otel-validate' -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
+			`env --split-string='FOO=1 ./bq-otel-validate' -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
 			`command -p ./bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
 			`./bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
 			`bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
@@ -7426,6 +8166,8 @@ func TestQuickstartHelmSkipAndSignalsLogsGuidance(t *testing.T) {
 		for _, validDoubleBracket := range []string{
 			"if [[ \"$COLLECTOR_MODE\" = standalone && \"$ENV\" = local ]]; then\n  go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\" -signals=logs\nelse\n  go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\"\nfi\n",
 			"if [[ (\"$COLLECTOR_MODE\" = standalone && \"$ENV\" = local) ]]; then\n  go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\" -signals=logs\nelse\n  go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\"\nfi\n",
+			"if [[ \"$COLLECTOR_MODE\" == logs-only && -n \"$BQ_DATASET\" ]]; then\n  go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\" -signals=logs\nelse\n  go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\"\nfi\n",
+			"if [[ \"$COLLECTOR_MODE\" = standalone &&\n  \"$ENV\" = local ]]; then\n  go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\" -signals=logs\nelse\n  go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\"\nfi\n",
 			"if [[ \"$COLLECTOR_MODE\" = standalone || \"$COLLECTOR_MODE\" = compose ]]; then\n  go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\" -signals=logs\nelse\n  go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\"\nfi\n",
 			"if [[ \"$COLLECTOR_MODE\" = gke || \"$ENV\" != prod ]]; then\n  go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\"\nfi\n",
 		} {
@@ -7674,15 +8416,71 @@ func TestQuickstartHelmSkipAndSignalsLogsGuidance(t *testing.T) {
 			},
 			{
 				name: "env_dash_S_with_signals_logs_rejected",
-				body: `env -S 'go run ./cmd/bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET" -signals=logs'`,
+				body: `env -S 'go run ./cmd/bq-otel-validate -project="${BQ_PROJECT}" -dataset="${BQ_DATASET}" -signals=logs'`,
+			},
+			{
+				name: "env_dash_S_unbraced_var_exits_125_rejected",
+				body: `env -S 'go run ./cmd/bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"'`,
+			},
+			{
+				name: "env_dash_S_default_modifier_exits_125_rejected",
+				body: `env -S 'go run ./cmd/bq-otel-validate -project="${BQ_PROJECT:-fallback}" -dataset="${BQ_DATASET}"'`,
+			},
+			{
+				name: "env_dash_S_backslash_underscore_signals_logs_rejected",
+				body: `env -S 'go\_run\_./cmd/bq-otel-validate\_-project=${BQ_PROJECT}\_-dataset=${BQ_DATASET}\_-signals=logs'`,
+			},
+			{
+				name: "env_dash_S_positional_dollar1_exits_125_rejected",
+				body: `env -S 'go run ./cmd/bq-otel-validate -project=$1 -dataset=otel'`,
+			},
+			{
+				name: "env_dash_S_trailing_dollar_exits_125_rejected",
+				body: `env -S 'go run ./cmd/bq-otel-validate -project=$ -dataset=otel'`,
+			},
+			{
+				name: "env_dash_S_inner_single_quoted_braced_var_rejected",
+				body: `env -S "go run ./cmd/bq-otel-validate -project='\${BQ_PROJECT}' -dataset='\${BQ_DATASET}'"`,
 			},
 			{
 				name: "env_split_string_equals_with_signals_logs_rejected",
-				body: `env --split-string='FOO=1 ./bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET" -signals=logs'`,
+				body: `env --split-string='FOO=1 ./bq-otel-validate -project="${BQ_PROJECT}" -dataset="${BQ_DATASET}" -signals=logs'`,
 			},
 			{
 				name: "env_attached_iS_with_signals_logs_rejected",
-				body: `env -iS'go run ./cmd/bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET" -signals=logs'`,
+				body: `env -iS'go run ./cmd/bq-otel-validate -project="${BQ_PROJECT}" -dataset="${BQ_DATASET}" -signals=logs'`,
+			},
+			{
+				name: "env_attached_iS_unbraced_var_rejected",
+				body: `env -iS'go run ./cmd/bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"'`,
+			},
+			{
+				name: "go_run_tags_before_dash_C_rejected",
+				body: `go run -tags=local -C ./cmd/bq-otel-validate . -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
+			},
+			{
+				name: "go_double_dash_C_before_and_after_run_rejected",
+				body: `go -C . run -C ./cmd/bq-otel-validate . -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
+			},
+			{
+				name: "go_double_dash_C_before_run_rejected",
+				body: `go -C . -C ./cmd/bq-otel-validate run . -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
+			},
+			{
+				name: "non_deployment_var_validation_profile_logs_only_rejected",
+				body: "if [[ \"$VALIDATION_PROFILE\" == logs-only && -n \"$BQ_DATASET\" ]]; then\n  go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\" -signals=logs\nelse\n  go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\"\nfi\n",
+			},
+			{
+				name: "case_non_deployment_var_validation_profile_logs_only_rejected",
+				body: "case \"$VALIDATION_PROFILE\" in\n  logs-only)\n    go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\" -signals=logs\n    ;;\n  *)\n    go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\"\n    ;;\nesac\n",
+			},
+			{
+				name: "multiline_double_bracket_and_not_gke_not_helm_earns_no_credit",
+				body: "if [[ \"$COLLECTOR_MODE\" != gke &&\n  \"$COLLECTOR_MODE\" != helm ]]; then\n  go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\"\nfi\n",
+			},
+			{
+				name: "multiline_double_bracket_or_standalone_or_gke_rejected",
+				body: "if [[ \"$COLLECTOR_MODE\" = standalone ]] ||\n  [[ \"$COLLECTOR_MODE\" = gke ]]; then\n  go run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\" -signals=logs\nfi\ngo run ./cmd/bq-otel-validate -project=\"$BQ_PROJECT\" -dataset=\"$BQ_DATASET\"\n",
 			},
 			{
 				name: "go_run_exec_wrapper_does_not_count_as_running_validator",
@@ -7899,6 +8697,46 @@ func TestQuickstartGKEStaticValidation(t *testing.T) {
 	applyShellEnvStatements("export GKE_PROJECT=\"${GKE_PROJECT:=$BQ_PROJECT}\"\nexport MEMBER=\"serviceAccount:$GKE_PROJECT.svc.id.goog[<namespace>/<release>-sa]\"\n", &afterDefaultEnv, false)
 	if probs := validateGKEBindingStaticCmdWithEnv(memberCmd, "otel-collector", "otel-collector", "", "", "-sa", afterDefaultEnv); len(probs) != 0 {
 		t.Fatalf("static check falsely rejected MEMBER assigned after GKE_PROJECT:=$BQ_PROJECT: %v", probs)
+	}
+	// Empty fallback `GKE_PROJECT="${GKE_PROJECT:-}"` must NOT mark GKE_PROJECT defined.
+	emptyFallbackEnv := guideShellEnv{}
+	applyShellEnvStatements("export GKE_PROJECT=\"${GKE_PROJECT:-}\"\nexport MEMBER=\"serviceAccount:$GKE_PROJECT.svc.id.goog[<namespace>/<release>-sa]\"\n", &emptyFallbackEnv, false)
+	if probs := validateGKEBindingStaticCmdWithEnv(memberCmd, "otel-collector", "otel-collector", "", "", "-sa", emptyFallbackEnv); !slices.ContainsFunc(probs, func(p string) bool {
+		return strings.Contains(p, "captured $GKE_PROJECT before GKE_PROJECT was defaulted")
+	}) {
+		t.Fatalf("static check did not reject empty fallback GKE_PROJECT=${GKE_PROJECT:-} before MEMBER: %v", probs)
+	}
+	// Single `export A=... B="$A..."` expands all args against the pre-export env
+	// (matching live bash/sh), so GKE_PROJECT is still unset when MEMBER expands.
+	singleExportEnv := guideShellEnv{}
+	applyShellEnvStatements("export GKE_PROJECT=\"${GKE_PROJECT:-$BQ_PROJECT}\" MEMBER=\"serviceAccount:$GKE_PROJECT.svc.id.goog[<namespace>/<release>-sa]\"\n", &singleExportEnv, false)
+	if probs := validateGKEBindingStaticCmdWithEnv(memberCmd, "otel-collector", "otel-collector", "", "", "-sa", singleExportEnv); !slices.ContainsFunc(probs, func(p string) bool {
+		return strings.Contains(p, "captured $GKE_PROJECT before GKE_PROJECT was defaulted")
+	}) {
+		t.Fatalf("static check did not reject single-export GKE_PROJECT + MEMBER simultaneous expansion: %v", probs)
+	}
+	// Bare assignment list `GKE_PROJECT=... MEMBER="$GKE_PROJECT..."` (no `export`)
+	// assigns left-to-right in both live bash and sh.
+	bareMultiEnv := guideShellEnv{}
+	applyShellEnvStatements("GKE_PROJECT=\"${GKE_PROJECT:-$BQ_PROJECT}\" MEMBER=\"serviceAccount:$GKE_PROJECT.svc.id.goog[<namespace>/<release>-sa]\"\n", &bareMultiEnv, false)
+	if probs := validateGKEBindingStaticCmdWithEnv(memberCmd, "otel-collector", "otel-collector", "", "", "-sa", bareMultiEnv); len(probs) != 0 {
+		t.Fatalf("static check falsely rejected bare left-to-right GKE_PROJECT + MEMBER assignment: %v", probs)
+	}
+	// Unreachable/unknown conditional `if [ "${NEVER_SET:-}" = 1 ]` must NOT count as
+	// defining GKE_PROJECT before MEMBER.
+	unreachableCondEnv := guideShellEnv{}
+	applyShellEnvStatements("if [ \"${NEVER_SET:-}\" = 1 ]; then export GKE_PROJECT=\"${GKE_PROJECT:-$BQ_PROJECT}\"; fi\nexport MEMBER=\"serviceAccount:$GKE_PROJECT.svc.id.goog[<namespace>/<release>-sa]\"\n", &unreachableCondEnv, false)
+	if probs := validateGKEBindingStaticCmdWithEnv(memberCmd, "otel-collector", "otel-collector", "", "", "-sa", unreachableCondEnv); !slices.ContainsFunc(probs, func(p string) bool {
+		return strings.Contains(p, "captured $GKE_PROJECT before GKE_PROJECT was defaulted")
+	}) {
+		t.Fatalf("static check did not reject MEMBER after unreachable conditional GKE_PROJECT default: %v", probs)
+	}
+	// Disjunctive `if [ -z "${GKE_PROJECT:-}" ] || [ -n "$BQ_PROJECT" ]` overwrites a
+	// set GKE_PROJECT and must flag unconditionalGKEProjBQ.
+	disjCondEnv := guideShellEnv{}
+	applyShellEnvStatements("if [ -z \"${GKE_PROJECT:-}\" ] || [ -n \"$BQ_PROJECT\" ]; then export GKE_PROJECT=\"$BQ_PROJECT\"; fi\n", &disjCondEnv, false)
+	if !disjCondEnv.unconditionalGKEProjBQ || disjCondEnv.gkeProjectDefined {
+		t.Fatalf("disjunctive if [ -z GKE_PROJECT ] || [ -n BQ_PROJECT ] misclassified: unconditional=%v defined=%v", disjCondEnv.unconditionalGKEProjBQ, disjCondEnv.gkeProjectDefined)
 	}
 	liveMap := map[string]string{"BQ_PROJECT": "bq-proj"}
 	if got := expandLiveShellVars("${GKE_PROJECT:=$BQ_PROJECT}", liveMap); got != "bq-proj" || liveMap["GKE_PROJECT"] != "bq-proj" {
@@ -8266,6 +9104,26 @@ func TestQuickstartGKEBindingExecutes(t *testing.T) {
 		}
 		if probs := validateGKEBindingFenceWithEnv(*gkeBlock, wantSAID, helmReleaseName, helmNamespace, helmSAName, in.helmKSASuffix, guideWithPATH); len(probs) != 0 {
 			t.Fatalf("validateGKEBindingFenceWithEnv failed when guide set PATH/HOME/GKE_REC_DIR: %v", probs)
+		}
+		// Map-only guideShellEnv{vars: ...} (without ops) with dependent variables
+		// must expand deterministically across repeated runs regardless of map iteration order.
+		gsaFromMapBlock := *gkeBlock
+		gsaFromMapBlock.body = strings.Replace(
+			gsaFromMapBlock.body,
+			`"`+wantSAID+`@$BQ_PROJECT.iam.gserviceaccount.com"`,
+			`"$GSA_EMAIL"`,
+			1,
+		)
+		depMapEnv := guideShellEnv{
+			vars: map[string]string{
+				"GSA_EMAIL": "$SA_ID@$BQ_PROJECT.iam.gserviceaccount.com",
+				"SA_ID":     wantSAID,
+			},
+		}
+		for iter := 0; iter < 5; iter++ {
+			if probs := validateGKEBindingFenceWithEnv(gsaFromMapBlock, wantSAID, helmReleaseName, helmNamespace, helmSAName, in.helmKSASuffix, depMapEnv); len(probs) != 0 {
+				t.Fatalf("deterministic map-only dependent env replay failed on iter %d: %v", iter, probs)
+			}
 		}
 		// Inline `export PATH="/usr/bin:/bin"` or `GKE_REC_DIR=...` inside the GKE
 		// binding fence itself must fail closed under `readonly PATH HOME GKE_REC_DIR`
@@ -9807,10 +10665,35 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 			if !strings.Contains(memberBeforeGKEProj, `--member="$MEMBER"`) {
 				t.Fatal("failed to construct MEMBER-before-GKE_PROJECT variant")
 			}
-			if probs := quickstartProblems(memberBeforeGKEProj, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
-				return strings.Contains(p, "must use a separate cluster-project variable")
+			probs := quickstartProblems(memberBeforeGKEProj, tmpIn)
+			if !slices.ContainsFunc(probs, func(p string) bool {
+				return strings.Contains(p, "captured $GKE_PROJECT before GKE_PROJECT was defaulted")
 			}) {
-				t.Errorf("cross-fence MEMBER using unset $GKE_PROJECT before default was not rejected: %v", probs)
+				t.Errorf("static check did not reject cross-fence MEMBER using unset $GKE_PROJECT before default: %v", probs)
+			}
+			if runtime.GOOS != "windows" {
+				// Assert the live-fallback runtime error independently so rolling back
+				// ONLY the live replay cannot be masked by the static error above.
+				if !slices.ContainsFunc(probs, func(p string) bool {
+					return strings.Contains(p, `got --member="serviceAccount:.svc.id.goog[`)
+				}) {
+					t.Errorf("live fallback execution did not record empty $GKE_PROJECT in --member: %v", probs)
+				}
+			}
+			// Single `export GKE_PROJECT=... MEMBER="$GKE_PROJECT..."` fails in live bash/sh too.
+			singleExportMember := strings.Replace(
+				base,
+				"export BQ_LOCATION=\"US\"",
+				"export BQ_LOCATION=\"US\"\nexport GKE_PROJECT=\"${GKE_PROJECT:-$BQ_PROJECT}\" MEMBER=\"serviceAccount:$GKE_PROJECT.svc.id.goog[<namespace>/<release>-sa]\"",
+				1,
+			)
+			singleExportMember = strings.Replace(singleExportMember, origMemberArg, `--member="$MEMBER"`, 1)
+			if seProbs := quickstartProblems(singleExportMember, tmpIn); !slices.ContainsFunc(seProbs, func(p string) bool {
+				return strings.Contains(p, "captured $GKE_PROJECT before GKE_PROJECT was defaulted")
+			}) || (runtime.GOOS != "windows" && !slices.ContainsFunc(seProbs, func(p string) bool {
+				return strings.Contains(p, `got --member="serviceAccount:.svc.id.goog[`)
+			})) {
+				t.Errorf("single-export GKE_PROJECT + MEMBER simultaneous expansion was not rejected statically and live: %v", seProbs)
 			}
 			memberAfterEarlyDefault := strings.Replace(
 				base,
@@ -9831,6 +10714,108 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 			memberAfterColonEqDefault = strings.Replace(memberAfterColonEqDefault, origMemberArg, `--member="$MEMBER"`, 1)
 			if probs := quickstartProblems(memberAfterColonEqDefault, tmpIn); len(probs) != 0 {
 				t.Errorf("cross-fence MEMBER assigned after GKE_PROJECT:=$BQ_PROJECT rejected: %v", probs)
+			}
+			// Valid `: "${GKE_PROJECT:=$BQ_PROJECT}"` and `if [ -z "${GKE_PROJECT:-}" ]`
+			// conditional defaults must pass both in-fence and in earlier fences.
+			for _, tc := range []struct {
+				name        string
+				replacement string
+			}{
+				{
+					name:        "colon_noop_in_fence",
+					replacement: `: "${GKE_PROJECT:=$BQ_PROJECT}"`,
+				},
+				{
+					name:        "single_line_if_z_in_fence",
+					replacement: `if [ -z "${GKE_PROJECT:-}" ]; then export GKE_PROJECT="$BQ_PROJECT"; fi`,
+				},
+				{
+					name:        "multiline_double_bracket_if_z_in_fence",
+					replacement: "if [[ -z \"${GKE_PROJECT:-}\" ]]; then\n    export GKE_PROJECT=\"$BQ_PROJECT\"\n  fi",
+				},
+				{
+					name:        "short_circuit_z_in_fence",
+					replacement: `[ -z "${GKE_PROJECT:-}" ] && export GKE_PROJECT="$BQ_PROJECT" || true`,
+				},
+			} {
+				docVar := strings.Replace(base, `export GKE_PROJECT="${GKE_PROJECT:-$BQ_PROJECT}"`, tc.replacement, 1)
+				if docVar == base {
+					t.Fatalf("failed to build %s variant", tc.name)
+				}
+				if probs := quickstartProblems(docVar, tmpIn); len(probs) != 0 {
+					t.Errorf("valid GKE_PROJECT default (%s) rejected end-to-end: %v", tc.name, probs)
+				}
+			}
+			for _, tc := range []struct {
+				name         string
+				earlyDefault string
+			}{
+				{
+					name:         "early_colon_noop_before_member",
+					earlyDefault: `: "${GKE_PROJECT:=$BQ_PROJECT}"`,
+				},
+				{
+					name:         "early_if_z_before_member",
+					earlyDefault: `if [ -z "${GKE_PROJECT:-}" ]; then export GKE_PROJECT="$BQ_PROJECT"; fi`,
+				},
+			} {
+				docVar := strings.Replace(
+					base,
+					"export BQ_LOCATION=\"US\"",
+					"export BQ_LOCATION=\"US\"\n"+tc.earlyDefault+"\nexport MEMBER=\"serviceAccount:$GKE_PROJECT.svc.id.goog[<namespace>/<release>-sa]\"",
+					1,
+				)
+				docVar = strings.Replace(docVar, origMemberArg, `--member="$MEMBER"`, 1)
+				if probs := quickstartProblems(docVar, tmpIn); len(probs) != 0 {
+					t.Errorf("valid %s rejected end-to-end: %v", tc.name, probs)
+				}
+			}
+			// Empty default `export GKE_PROJECT="${GKE_PROJECT:-}"` and inverted `-n` guard must fail.
+			emptyGKEProjDoc := strings.Replace(base, `export GKE_PROJECT="${GKE_PROJECT:-$BQ_PROJECT}"`, `export GKE_PROJECT="${GKE_PROJECT:-}"`, 1)
+			if probs := quickstartProblems(emptyGKEProjDoc, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+				return strings.Contains(p, "must define GKE_PROJECT")
+			}) {
+				t.Errorf("empty GKE_PROJECT=${GKE_PROJECT:-} was not rejected: %v", probs)
+			}
+			wrongGuardDoc := strings.Replace(base, `export GKE_PROJECT="${GKE_PROJECT:-$BQ_PROJECT}"`, "if [ -n \"${GKE_PROJECT:-}\" ]; then\n    export GKE_PROJECT=\"$BQ_PROJECT\"\n  fi", 1)
+			if probs := quickstartProblems(wrongGuardDoc, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+				return strings.Contains(p, `must not force GKE_PROJECT="$BQ_PROJECT"`)
+			}) {
+				t.Errorf("inverted if [ -n ... ] forcing GKE_PROJECT=$BQ_PROJECT was not rejected: %v", probs)
+			}
+			singleQuotedColonNoopDoc := strings.Replace(base, `export GKE_PROJECT="${GKE_PROJECT:-$BQ_PROJECT}"`, `: '${GKE_PROJECT:=$BQ_PROJECT}'`, 1)
+			if probs := quickstartProblems(singleQuotedColonNoopDoc, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+				return strings.Contains(p, "wraps GKE_PROJECT variable expansion in single quotes")
+			}) {
+				t.Errorf("single-quoted : '${GKE_PROJECT:=$BQ_PROJECT}' was not rejected: %v", probs)
+			}
+			// Disjunctive `if [ -z "${GKE_PROJECT:-}" ] || [ -n "$BQ_PROJECT" ]` overwrites set GKE_PROJECT.
+			disjOrGuardDoc := strings.Replace(base, `export GKE_PROJECT="${GKE_PROJECT:-$BQ_PROJECT}"`, `if [ -z "${GKE_PROJECT:-}" ] || [ -n "$BQ_PROJECT" ]; then export GKE_PROJECT="$BQ_PROJECT"; fi`, 1)
+			if probs := quickstartProblems(disjOrGuardDoc, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+				return strings.Contains(p, `must not force GKE_PROJECT="$BQ_PROJECT"`)
+			}) {
+				t.Errorf("disjunctive if [ -z GKE_PROJECT ] || [ -n BQ_PROJECT ] was not rejected: %v", probs)
+			}
+			// Unreachable conditional `if [ "${NEVER_SET:-}" = 1 ]` before MEMBER must fail both statically and live.
+			unreachableBeforeMember := strings.Replace(
+				base,
+				"export BQ_LOCATION=\"US\"",
+				"export BQ_LOCATION=\"US\"\nif [ \"${NEVER_SET:-}\" = 1 ]; then export GKE_PROJECT=\"${GKE_PROJECT:-$BQ_PROJECT}\"; fi\nexport MEMBER=\"serviceAccount:$GKE_PROJECT.svc.id.goog[<namespace>/<release>-sa]\"",
+				1,
+			)
+			unreachableBeforeMember = strings.Replace(unreachableBeforeMember, origMemberArg, `--member="$MEMBER"`, 1)
+			if uProbs := quickstartProblems(unreachableBeforeMember, tmpIn); !slices.ContainsFunc(uProbs, func(p string) bool {
+				return strings.Contains(p, "captured $GKE_PROJECT before GKE_PROJECT was defaulted")
+			}) || (runtime.GOOS != "windows" && !slices.ContainsFunc(uProbs, func(p string) bool {
+				return strings.Contains(p, `got --member="serviceAccount:.svc.id.goog[`)
+			})) {
+				t.Errorf("unreachable conditional GKE_PROJECT default before MEMBER was not rejected statically and live: %v", uProbs)
+			}
+			unreachableInFence := strings.Replace(base, `export GKE_PROJECT="${GKE_PROJECT:-$BQ_PROJECT}"`, `if [ "${NEVER_SET:-}" = 1 ]; then export GKE_PROJECT="${GKE_PROJECT:-$BQ_PROJECT}"; fi`, 1)
+			if probs := quickstartProblems(unreachableInFence, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+				return strings.Contains(p, "must define GKE_PROJECT")
+			}) {
+				t.Errorf("unreachable conditional GKE_PROJECT default in fence was not rejected: %v", probs)
 			}
 			memberAfterInFenceDefault := strings.Replace(
 				base,
@@ -9917,8 +10902,12 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 					cmd:  `go -C ./cmd run ./bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
 				},
 				{
-					name: "env_dash_S_go_run",
-					cmd:  `env -S 'go run ./cmd/bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"'`,
+					name: "env_dash_S_outer_args",
+					cmd:  `env -S 'go run ./cmd/bq-otel-validate' -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
+				},
+				{
+					name: "env_dash_S_braced_vars",
+					cmd:  `env -S 'go run ./cmd/bq-otel-validate -project="${BQ_PROJECT}" -dataset="${BQ_DATASET}"'`,
 				},
 			} {
 				validDoc := strings.Replace(base, origValidate, tc.cmd, 1)
@@ -9927,9 +10916,9 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				}
 				narrowedCmd := tc.cmd + " -signals=logs"
 				bogusCmd := tc.cmd + " -bogus-flag=true"
-				if tc.name == "env_dash_S_go_run" {
-					narrowedCmd = `env -S 'go run ./cmd/bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET" -signals=logs'`
-					bogusCmd = `env -S 'go run ./cmd/bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET" -bogus-flag=true'`
+				if tc.name == "env_dash_S_braced_vars" {
+					narrowedCmd = `env -S 'go run ./cmd/bq-otel-validate -project="${BQ_PROJECT}" -dataset="${BQ_DATASET}" -signals=logs'`
+					bogusCmd = `env -S 'go run ./cmd/bq-otel-validate -project="${BQ_PROJECT}" -dataset="${BQ_DATASET}" -bogus-flag=true'`
 				}
 				narrowedDoc := strings.Replace(base, origValidate, narrowedCmd, 1)
 				if probs := quickstartProblems(narrowedDoc, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
@@ -9949,6 +10938,10 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				`go run cmd/bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
 				`go run -n ./cmd/bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
 				`go run -exec true ./cmd/bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
+				`go run -tags=local -C ./cmd/bq-otel-validate . -project="$BQ_PROJECT" -dataset="$BQ_DATASET"`,
+				`env -S 'go run ./cmd/bq-otel-validate -project="$BQ_PROJECT" -dataset="$BQ_DATASET"'`,
+				`env -S 'go run ./cmd/bq-otel-validate -project=$1 -dataset=otel'`,
+				`env -S "go run ./cmd/bq-otel-validate -project='\${BQ_PROJECT}' -dataset='\${BQ_DATASET}'"`,
 			} {
 				nonExecDoc := strings.Replace(base, origValidate, nonExecCmd, 1)
 				if probs := quickstartProblems(nonExecDoc, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
