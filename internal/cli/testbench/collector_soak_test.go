@@ -76412,6 +76412,8 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`level=warn authorization=denied response=403 uri="jdbc:oracle:thin:reader/pw#123@db.example:1521/reports" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="jdbc:oracle:thin:C##OTEL/pw#123@db.example:1521/reports" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="jdbc:oracle:thin:C##OTEL as sysdba/pw#123@db.example:1521/ORCL" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="jdbc:oracle:thin:C##OTEL/pw#1#2@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db.example)(PORT=1521)))" component=bq`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"jdbc:oracle:thin:C##OTEL/pw#1#2@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db.example)(PORT=1521)))\" component=bq"}`+"\n"+
 					`level=warn uri="jdbc:oracle:oci:C##OTEL/FixtureOnly42@db.example:1521/reports" component=bq`+"\n"+
 					`{"uri":"jdbc:oracle:thin:C##OTEL/pw#123@db.example:1521/reports"}`+"\n"+
 					`{"msg":"level=warn authorization=denied response=403 uri=\"jdbc:oracle:thin:C##OTEL/pw#123@db.example:1521/reports\" component=bq"}`+"\n"+
@@ -76422,6 +76424,8 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`level=warn authorization=[REDACTED] response=403 uri="jdbc:oracle:thin:reader/[REDACTED]@db.example:1521/reports" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="jdbc:oracle:thin:C##OTEL/[REDACTED]@db.example:1521/reports" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="jdbc:oracle:thin:C##OTEL as sysdba/[REDACTED]@db.example:1521/ORCL" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="jdbc:oracle:thin:C##OTEL/[REDACTED]@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db.example)(PORT=1521)))" component=bq`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"jdbc:oracle:thin:C##OTEL/[REDACTED]@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db.example)(PORT=1521)))\" component=bq"}`+"\n"+
 					`level=warn uri="jdbc:oracle:oci:C##OTEL/[REDACTED]@db.example:1521/reports" component=bq`+"\n"+
 					`{"uri":"jdbc:oracle:thin:C##OTEL/[REDACTED]@db.example:1521/reports"}`+"\n"+
 					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"jdbc:oracle:thin:C##OTEL/[REDACTED]@db.example:1521/reports\" component=bq"}`+"\n"+
@@ -76468,6 +76472,18 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					in:   `{"msg":"level=warn uri=\"jdbc:h2:file:/var/lib/db;USER=sa;PASSWORD=first\\\\;AUTO_SERVER=TRUE\" component=bq"}`,
 					want: `{"msg":"level=warn uri=\"jdbc:h2:file:/var/lib/db;USER=sa;PASSWORD=[REDACTED];AUTO_SERVER=TRUE\" component=bq"}`,
 				},
+				{
+					in:   `{"level":"warn","authorization":"denied","response":403,"uri":"jdbc:sqlserver://db.example:1433;applicationName=Telemetry env=prod;password=sample-secret;encrypt=true"}`,
+					want: `{"level":"warn","authorization":"[REDACTED]","response":403,"uri":"jdbc:sqlserver://db.example:1433;applicationName=Telemetry env=prod;password=[REDACTED];encrypt=true"}`,
+				},
+				{
+					in:   `{"msg":"level=warn authorization=denied response=403 uri=\"jdbc:sqlserver://db.example:1433;applicationName=Telemetry env=prod;password=sample-secret;encrypt=true\" component=bq"}`,
+					want: `{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"jdbc:sqlserver://db.example:1433;applicationName=Telemetry env=prod;password=[REDACTED];encrypt=true\" component=bq"}`,
+				},
+				{
+					in:   `{"msg":"level=warn authorization=denied response=403 uri=\"jdbc:h2:file:/var/lib/db;CIPHER=AES;USER=sa;PASSWORD=filePwd MDEyMzQ1Njc4OWFiY2RlZWY=;AUTO_SERVER=TRUE\" component=bq"}`,
+					want: `{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"jdbc:h2:file:/var/lib/db;CIPHER=AES;USER=sa;PASSWORD=[REDACTED];AUTO_SERVER=TRUE\" component=bq"}`,
+				},
 			}
 			var jsonIn, jsonWant strings.Builder
 			for i, tc := range jsonCases {
@@ -76489,6 +76505,10 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 				`level=warn authorization=denied response=403 uri="jdbc:sqlserver://db.example:1433;applicationName=Telemetry Collector;password=sample-secret;encrypt=true" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="jdbc:h2:file:/var/lib/db;CIPHER=AES;USER=sa;PASSWORD=filePwd userPwd;AUTO_SERVER=TRUE" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="jdbc:h2:file:/var/lib/db;CIPHER=AES;USER=sa;PASSWORD=filePwd userPwd" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="jdbc:h2:file:/var/lib/db;CIPHER=AES;USER=sa;PASSWORD=filePwd MDEyMzQ1Njc4OWFiY2RlZWY=;AUTO_SERVER=TRUE" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="jdbc:h2:file:/var/lib/db;CIPHER=AES;USER=sa;PASSWORD=filePwd user=Pwd99;AUTO_SERVER=TRUE" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="jdbc:sqlserver://db.example:1433;applicationName=Telemetry env=prod;password=sample-secret;encrypt=true" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri='jdbc:h2:file:/var/lib/db;CIPHER=AES;USER=sa;PASSWORD=filePwd userPwd;AUTO_SERVER=TRUE' component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="jdbc:h2:file:/var/lib/db;USER=sa;PASSWORD=first\;second;AUTO_SERVER=TRUE" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="jdbc:h2:file:/var/lib/db;USER=sa;PASSWORD=first\\;AUTO_SERVER=TRUE" component=bq`+"\n"+
 					jsonIn.String()+
@@ -76497,6 +76517,10 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 				`level=warn authorization=[REDACTED] response=403 uri="jdbc:sqlserver://db.example:1433;applicationName=Telemetry Collector;password=[REDACTED];encrypt=true" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="jdbc:h2:file:/var/lib/db;CIPHER=AES;USER=sa;PASSWORD=[REDACTED];AUTO_SERVER=TRUE" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="jdbc:h2:file:/var/lib/db;CIPHER=AES;USER=sa;PASSWORD=[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="jdbc:h2:file:/var/lib/db;CIPHER=AES;USER=sa;PASSWORD=[REDACTED];AUTO_SERVER=TRUE" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="jdbc:h2:file:/var/lib/db;CIPHER=AES;USER=sa;PASSWORD=[REDACTED];AUTO_SERVER=TRUE" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="jdbc:sqlserver://db.example:1433;applicationName=Telemetry env=prod;password=[REDACTED];encrypt=true" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri='jdbc:h2:file:/var/lib/db;CIPHER=AES;USER=sa;PASSWORD=[REDACTED];AUTO_SERVER=TRUE' component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="jdbc:h2:file:/var/lib/db;USER=sa;PASSWORD=[REDACTED];AUTO_SERVER=TRUE" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="jdbc:h2:file:/var/lib/db;USER=sa;PASSWORD=[REDACTED];AUTO_SERVER=TRUE" component=bq`+"\n"+
 					jsonWant.String()+
@@ -76513,11 +76537,15 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`level=warn authorization=denied response=403 uri="https://app.example/accounts/password-reset/.eJy1234567890abcdef.Zabc12.Sig_1234567890" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="https://app.example/accounts/confirm-email/.eJyrVkrLz1eyUsoqTVWyUgIAIqQETg.Sig_abcdef123456" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="https://app.example/reset/.eJyrVkrLz1eyUsoqTVWyUgIAIqQETg" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://app.example/accounts/password-reset/.eJyrVkrLz1eyUsoqTVWyUgIAIqQETg:1tXyZ2:AbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/accounts/verify/.eJyrVkrLz1eyUsoqTVWyUgIAIqQETg:AbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
 					`{"msg":"level=warn authorization=denied response=403 uri=\"https://app.example/reset/.eJyrVkrLz1eyUsoqTVWyUgIAIqQETg.Z9x2yQ.AbCdEfGhIjKlMnOpQrStUv\" component=bq"}`+"\n"+
 					`level=info status=200 uri="/verify/.htaccess" component=bq`+"\n"+
 					`level=info status=200 uri="/verify/.gitignore" component=bq`+"\n"+
 					`level=info status=200 uri="/verify/.eslintrc.json" component=bq`+"\n"+
 					`level=info status=200 uri="/verify/.prettierrc.yaml" component=bq`+"\n"+
+					`level=info status=200 uri="/verify/.env.example" component=bq`+"\n"+
+					`level=info status=200 uri="/verify/.app.min.js" component=bq`+"\n"+
 					`level=info status=200 uri="/verify/.well-known" component=bq`+"\n"+
 					`level=info status=200 uri="/verify/.." component=bq`+"\n"+
 					`level=info status=200 uri="/verify/." component=bq`+"\n"+
@@ -76526,11 +76554,15 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`level=warn authorization=[REDACTED] response=403 uri="https://app.example/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="https://app.example/accounts/confirm-email/[REDACTED]" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="https://app.example/reset/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://app.example/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/accounts/verify/[REDACTED]" component=bq`+"\n"+
 					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"https://app.example/reset/[REDACTED]\" component=bq"}`+"\n"+
 					`level=info status=200 uri="/verify/.htaccess" component=bq`+"\n"+
 					`level=info status=200 uri="/verify/.gitignore" component=bq`+"\n"+
 					`level=info status=200 uri="/verify/.eslintrc.json" component=bq`+"\n"+
 					`level=info status=200 uri="/verify/.prettierrc.yaml" component=bq`+"\n"+
+					`level=info status=200 uri="/verify/.env.example" component=bq`+"\n"+
+					`level=info status=200 uri="/verify/.app.min.js" component=bq`+"\n"+
 					`level=info status=200 uri="/verify/.well-known" component=bq`+"\n"+
 					`level=info status=200 uri="/verify/.." component=bq`+"\n"+
 					`level=info status=200 uri="/verify/." component=bq`+"\n"+
@@ -76545,18 +76577,24 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 				`level=info msg="código de verificación enviado" quota_remaining=4 tokens=482731`+"\n"+
 					`level=info msg="認証コードを送信しました" quota_remaining=4 tokens=482731`+"\n"+
 					`level=info msg="código de verificación enviado" budget_remaining=4 tokens=482731`+"\n"+
+					`level=info msg="código enviado" rate_limit.budget=4 tokens=482731`+"\n"+
 					`level=info event=quota_exceeded tokens=482731`+"\n"+
 					`{"level":"info","msg":"código de verificación enviado","quota_remaining":4,"tokens":"482731"}`+"\n"+
 					`{"level":"info","quota_remaining":4,"msg":"código de verificación enviado tokens=482731"}`+"\n"+
+					`{"msg":"código enviado tokens=482731","usage":{"requests":1}}`+"\n"+
+					`{"msg":"tokens=200","usage":{"total_tokens":200}}`+"\n"+
 					"level=info quota_tokens=100 tokens=25 component=bq\n"+
 					"level=info tokens_remaining=50 tokens=10 component=bq\n"+
 					"level=info prompt_tokens=120 completion_tokens=80 tokens=200 component=bq\n",
 				`level=info msg="código de verificación enviado" quota_remaining=4 tokens=[REDACTED]`+"\n"+
 					`level=info msg="認証コードを送信しました" quota_remaining=4 tokens=[REDACTED]`+"\n"+
 					`level=info msg="código de verificación enviado" budget_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg="código enviado" rate_limit.budget=4 tokens=[REDACTED]`+"\n"+
 					`level=info event=quota_exceeded tokens=[REDACTED]`+"\n"+
 					`{"level":"info","msg":"código de verificación enviado","quota_remaining":4,"tokens":"[REDACTED]"}`+"\n"+
 					`{"level":"info","quota_remaining":4,"msg":"código de verificación enviado tokens=[REDACTED]"}`+"\n"+
+					`{"msg":"código enviado tokens=[REDACTED]","usage":{"requests":1}}`+"\n"+
+					`{"msg":"tokens=200","usage":{"total_tokens":200}}`+"\n"+
 					"level=info quota_tokens=100 tokens=25 component=bq\n"+
 					"level=info tokens_remaining=50 tokens=10 component=bq\n"+
 					"level=info prompt_tokens=120 completion_tokens=80 tokens=200 component=bq",
@@ -76565,6 +76603,45 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 
 		t.Run("smaller1_boolean_password_metadata_keys_preserved_while_real_secrets_masked", func(t *testing.T) {
 			skTok := strings.Join([]string{"sk", "live", "9988776655"}, "_")
+			jsonCases := []struct {
+				in   string
+				want string
+			}{
+				{
+					in:   `{"has_password":"true","use_password":"false","require_password":"1"}`,
+					want: `{"has_password":"true","use_password":"false","require_password":"1"}`,
+				},
+				{
+					in:   `{"msg":"{\"has_password\":\"true\"}"}`,
+					want: `{"msg":"{\"has_password\":\"true\"}"}`,
+				},
+				{
+					in:   `{"msg":"level=info has_password=\"true\" use_password='false' component=bq"}`,
+					want: `{"msg":"level=info has_password=\"true\" use_password='false' component=bq"}`,
+				},
+				{
+					in:   `{"has_password":"superSecretPass123","use_password":"` + skTok + `"}`,
+					want: `{"has_password":"[REDACTED]","use_password":"[REDACTED]"}`,
+				},
+				{
+					in:   `{"reset_password":"true","password":"true","db_password":"1","bootPassword":"1"}`,
+					want: `{"reset_password":"[REDACTED]","password":"[REDACTED]","db_password":"[REDACTED]","bootPassword":"[REDACTED]"}`,
+				},
+			}
+			var jsonIn, jsonWant strings.Builder
+			for i, tc := range jsonCases {
+				got := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(tc.in+"\n", nil, nil), "\r\n")
+				if !json.Valid([]byte(got)) {
+					t.Fatalf("json case %d produced invalid JSON: %s", i, got)
+				}
+				if got != tc.want {
+					t.Fatalf("json case %d: got %q, want %q", i, got, tc.want)
+				}
+				jsonIn.WriteString(tc.in)
+				jsonIn.WriteByte('\n')
+				jsonWant.WriteString(tc.want)
+				jsonWant.WriteByte('\n')
+			}
 			assertExactParity(
 				t,
 				"has_use_require_password_flags_preserved_while_secret_values_and_password_keys_masked",
@@ -76575,7 +76652,8 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					"level=info has_password=superSecretPass123 component=bq\n"+
 					`level=info uri="https://app.example/login?has_password=superSecretPass123" component=bq`+"\n"+
 					`level=info uri="https://app.example/login?db_password=sample-secret&keyStorePassword=sample-secret" component=bq`+"\n"+
-					"level=info db_password=sample-secret reset_password=newPass123 component=bq\n",
+					"level=info db_password=sample-secret reset_password=newPass123 component=bq\n"+
+					jsonIn.String(),
 				`level=info uri="https://app.example/login?has_password=true&use_password=false&require_password=1" component=bq`+"\n"+
 					"level=info has_password=true use_password=false require_password=1 component=bq\n"+
 					`level=info uri="https://app.example/login?has_password=[REDACTED]" component=bq`+"\n"+
@@ -76583,7 +76661,8 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					"level=info has_password=[REDACTED] component=bq\n"+
 					`level=info uri="https://app.example/login?has_password=[REDACTED]" component=bq`+"\n"+
 					`level=info uri="https://app.example/login?db_password=[REDACTED]&keyStorePassword=[REDACTED]" component=bq`+"\n"+
-					"level=info db_password=[REDACTED] reset_password=[REDACTED] component=bq",
+					"level=info db_password=[REDACTED] reset_password=[REDACTED] component=bq\n"+
+					strings.TrimRight(jsonWant.String(), "\n"),
 			)
 		})
 	})

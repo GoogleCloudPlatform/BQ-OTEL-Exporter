@@ -15352,7 +15352,9 @@ func isTokenLikeDottedStemPart(p string) bool {
 }
 
 func isSignedDottedCapabilityToken(core string) bool {
-	if len(core) < 8 || strings.HasSuffix(core, ".") || strings.Contains(core, "..") {
+	if len(core) < 8 || strings.HasSuffix(core, ".") || strings.HasSuffix(core, ":") ||
+		strings.Contains(core, "..") || strings.Contains(core, "::") ||
+		strings.Contains(core, ".:") || strings.Contains(core, ":.") {
 		return false
 	}
 	leadingDot := false
@@ -15363,7 +15365,10 @@ func isSignedDottedCapabilityToken(core string) bool {
 			return false
 		}
 	}
-	parts := strings.Split(core, ".")
+	hasColon := strings.IndexByte(core, ':') >= 0
+	parts := strings.FieldsFunc(core, func(r rune) bool {
+		return r == '.' || r == ':'
+	})
 	if leadingDot && len(parts) == 1 {
 		dLen, hasUpper, hasLower, _, _, hasNonB64Percent, allB64 := scanBase64PercentCore(core)
 		if hasNonB64Percent || !allB64 {
@@ -15378,7 +15383,7 @@ func isSignedDottedCapabilityToken(core string) bool {
 		return false
 	}
 	// Reject version-like dotted segments such as v1.0 or v2.1.3.
-	if !leadingDot && (parts[0][0] == 'v' || parts[0][0] == 'V') && len(parts[0]) >= 2 && isAllASCIIDigitsStr(parts[0][1:]) {
+	if !leadingDot && !hasColon && (parts[0][0] == 'v' || parts[0][0] == 'V') && len(parts[0]) >= 2 && isAllASCIIDigitsStr(parts[0][1:]) {
 		allVerDigits := true
 		for _, p := range parts[1:] {
 			if p == "" || !isAllASCIIDigitsStr(p) {
@@ -15391,7 +15396,7 @@ func isSignedDottedCapabilityToken(core string) bool {
 		}
 	}
 	// Reject 3-part calendar dates such as 2026.01.15.
-	if !leadingDot && len(parts) == 3 && len(parts[0]) == 4 && len(parts[1]) == 2 && len(parts[2]) == 2 &&
+	if !leadingDot && !hasColon && len(parts) == 3 && len(parts[0]) == 4 && len(parts[1]) == 2 && len(parts[2]) == 2 &&
 		isAllASCIIDigitsStr(parts[0]) && isAllASCIIDigitsStr(parts[1]) && isAllASCIIDigitsStr(parts[2]) {
 		yr := int(parts[0][0]-'0')*1000 + int(parts[0][1]-'0')*100 + int(parts[0][2]-'0')*10 + int(parts[0][3]-'0')
 		mo := int(parts[1][0]-'0')*10 + int(parts[1][1]-'0')
@@ -15403,7 +15408,7 @@ func isSignedDottedCapabilityToken(core string) bool {
 	// Reject static web/config/archive filenames (including multi-dot names such as
 	// app.min.js, styles.min.css, otel.v1.yaml, backup.tar.gz, .eslintrc.json, .prettierrc.yaml)
 	// when no stem part looks like a token.
-	if isBenignStaticFileExtensionLow(strings.ToLower(parts[len(parts)-1])) {
+	if !hasColon && isBenignStaticFileExtensionLow(strings.ToLower(parts[len(parts)-1])) {
 		hasTokenStem := false
 		for _, p := range parts[:len(parts)-1] {
 			if isTokenLikeDottedStemPart(p) {
@@ -21754,7 +21759,7 @@ func looksLikeFollowingLogfmtKV(line string, start int) bool {
 	if incomplete || kEnd <= start || kEnd >= len(line) || line[kEnd] != '=' {
 		return false
 	}
-	if kEnd+1 >= len(line) || line[kEnd+1] == ' ' || line[kEnd+1] == '\t' || line[kEnd+1] == ',' || isTrailingLineCR(line, kEnd+1) {
+	if kEnd+1 >= len(line) || line[kEnd+1] == ' ' || line[kEnd+1] == '\t' || line[kEnd+1] == ',' || line[kEnd+1] == ';' || isTrailingLineCR(line, kEnd+1) {
 		return false
 	}
 	return !isTrailingBase64PaddingEqAt(line, kEnd)
@@ -24510,6 +24515,7 @@ func isTrailingBase64PaddingEqAt(line string, kEnd int) bool {
 		line[after] == ' ' ||
 		line[after] == '\t' ||
 		line[after] == ',' ||
+		line[after] == ';' ||
 		isTrailingLineCR(line, after)
 }
 
@@ -25684,6 +25690,8 @@ func appendSensitiveURLQueryParamSpansFull(val string, baseOff int, enclosingQuo
 	sawSlashInToken := false
 	sawSchemeDoubleSlash := false
 	inJDBCScheme := false
+	inOracleJDBCScheme := false
+	sawAtInOracleJDBC := false
 	sawAuthEqOrNonPortColon := false
 	inAuthColonPort := false
 	inAuthIPv6 := false
@@ -25697,6 +25705,8 @@ func appendSensitiveURLQueryParamSpansFull(val string, baseOff int, enclosingQuo
 		sawSlashInToken = false
 		sawSchemeDoubleSlash = false
 		inJDBCScheme = false
+		inOracleJDBCScheme = false
+		sawAtInOracleJDBC = false
 		sawAuthEqOrNonPortColon = false
 		inAuthColonPort = false
 		inAuthIPv6 = false
@@ -25730,7 +25740,9 @@ func appendSensitiveURLQueryParamSpansFull(val string, baseOff int, enclosingQuo
 					if d, _, ok := matchJSONUnicodeURLSepWithBS(val, pos, bs, false); ok {
 						switch d {
 						case '?', '#':
-							paramMode = urlParamModeQuery
+							if d != '#' || !inOracleJDBCScheme || sawAtInOracleJDBC {
+								paramMode = urlParamModeQuery
+							}
 						case ';':
 							switch {
 							case inJDBCScheme && isHostPortJDBCSemicolonPropStart(val[pos+5:], sawAuthEqOrNonPortColon, true):
@@ -25790,8 +25802,14 @@ func appendSensitiveURLQueryParamSpansFull(val string, baseOff int, enclosingQuo
 					inAuthColonPort = false
 					inAuthIPv6 = false
 				}
+			case '@':
+				if inOracleJDBCScheme {
+					sawAtInOracleJDBC = true
+				}
 			case '?', '#':
-				paramMode = urlParamModeQuery
+				if c != '#' || !inOracleJDBCScheme || sawAtInOracleJDBC {
+					paramMode = urlParamModeQuery
+				}
 			case ';':
 				switch {
 				case inJDBCScheme && isHostPortJDBCSemicolonPropStart(val[pos+1:], sawAuthEqOrNonPortColon, true):
@@ -25805,6 +25823,10 @@ func appendSensitiveURLQueryParamSpansFull(val string, baseOff int, enclosingQuo
 				switch {
 				case !inJDBCScheme && isJDBCColonPrefixAt(val, pos):
 					inJDBCScheme = true
+					if pos+8 <= len(val) && strings.EqualFold(val[pos+1:pos+8], "oracle:") {
+						inOracleJDBCScheme = true
+						sawAtInOracleJDBC = false
+					}
 				case sawSlashInToken && sawSchemeDoubleSlash && isJDBCColonPropStart(val[pos+1:]):
 					paramMode = urlParamModeJDBCMatrix
 				case sawSchemeDoubleSlash && !sawSlashInToken && !inAuthIPv6:
@@ -26115,7 +26137,7 @@ func appendSensitiveURLQueryParamSpansFull(val string, baseOff int, enclosingQuo
 								break
 							}
 						}
-						if !looksLikeFollowingLogfmtKV(val, p) {
+						if enclosingQuote != 0 || !looksLikeFollowingLogfmtKV(val, p) {
 							scannedBytes += p - segEnd - 1
 							segEnd = p
 							continue
@@ -26892,7 +26914,7 @@ func isExplicitTokenAccountingKeyLow(kLow string) bool {
 		"token_count", "tokencount", "billing_tokens", "llm_tokens", "model_tokens",
 		"prompt_usage", "token_quota", "tokens_budget", "tokens_quota",
 		"usage.tokens", "gen_ai.usage.tokens", "llm.usage.tokens",
-		"token.bucket", "token.budget", "token.usage", "rate_limit.budget":
+		"token.bucket", "token.budget", "token.usage":
 		return true
 	}
 	if dot := strings.LastIndexByte(kLow, '.'); dot >= 0 && dot+1 < len(kLow) {
@@ -26968,10 +26990,9 @@ func isExplicitTokenAccountingEventValue(val string) bool {
 
 // hasStructuredTokenAccountingField reports whether line contains an explicit
 // parsed accounting key (e.g. prompt_tokens=, usage.tokens=, token_bucket=,
-// quota_remaining=, tokens_remaining=, JSON "usage":{...}) or an explicit
-// accounting event/metric value on a structured event key (e.g. event=prompt_usage,
-// event=RateLimitBudget, {"event":"prompt_usage"}), ignoring logger names and
-// free-text message bodies.
+// quota_tokens=, tokens_remaining=) or an explicit accounting event/metric
+// value on a structured event key (e.g. event=prompt_usage, event=RateLimitBudget,
+// {"event":"prompt_usage"}), ignoring logger names and free-text message bodies.
 func hasStructuredTokenAccountingField(line string) bool {
 	eol := stripSingleTrailingCR(line, len(line))
 	for i := 0; i < eol; {
@@ -27001,7 +27022,7 @@ func hasStructuredTokenAccountingField(line string) bool {
 			if p >= eol {
 				break
 			}
-			if isExplicitTokenAccountingKeyLow(kLow) || (kLow == "usage" && line[p] == '{') {
+			if isExplicitTokenAccountingKeyLow(kLow) {
 				return true
 			}
 			if line[p] == '"' {
@@ -27270,6 +27291,18 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 			}
 			st.evalQuotedField(key, valStart, closeQ)
 			i = closeQ + 1
+			afterField = true
+			continue
+		}
+		if valStart < len(line) && line[valStart] == '\'' &&
+			((valStart+6 <= len(line) && strings.EqualFold(line[valStart+1:valStart+6], "jdbc:")) ||
+				(valStart+13 <= len(line) && strings.EqualFold(line[valStart+1:valStart+13], "sqlserver://"))) {
+			closeQ := eol
+			if rel := strings.IndexByte(line[valStart+1:eol], '\''); rel >= 0 {
+				closeQ = valStart + 1 + rel
+			}
+			st.evalQuotedField(key, valStart, closeQ)
+			i = min(eol, closeQ+1)
 			afterField = true
 			continue
 		}
@@ -29432,17 +29465,17 @@ func skipDiagJSONPrefixWSBackward(s string, end, limit int, escapedJSON, allowVe
 	return pos
 }
 
-func matchJSONKeyBeforeColon(raw string, colonIdx, minStart int, escapedJSON, allowVerticalWS bool) overlongKeyMatchKind {
+func matchJSONKeyAndNameBeforeColon(raw string, colonIdx, minStart int, escapedJSON, allowVerticalWS bool) (overlongKeyMatchKind, string, int) {
 	beforeColon := skipDiagJSONPrefixWSBackward(raw, colonIdx, minStart, escapedJSON, allowVerticalWS)
 	var keyEnd int
 	if escapedJSON {
 		if beforeColon-2 < minStart || raw[beforeColon-1] != '"' || raw[beforeColon-2] != '\\' {
-			return overlongKeyMatchNone
+			return overlongKeyMatchNone, "", 0
 		}
 		keyEnd = beforeColon - 2
 	} else {
 		if beforeColon-1 < minStart || raw[beforeColon-1] != '"' {
-			return overlongKeyMatchNone
+			return overlongKeyMatchNone, "", 0
 		}
 		keyEnd = beforeColon - 1
 	}
@@ -29451,26 +29484,36 @@ func matchJSONKeyBeforeColon(raw string, colonIdx, minStart int, escapedJSON, al
 		keyStart--
 	}
 	if keyStart == keyEnd {
-		return overlongKeyMatchNone
+		return overlongKeyMatchNone, "", 0
 	}
 	if escapedJSON {
 		if keyStart-2 < minStart || raw[keyStart-1] != '"' || raw[keyStart-2] != '\\' {
-			return overlongKeyMatchNone
+			return overlongKeyMatchNone, "", 0
 		}
 	} else {
 		if keyStart-1 < minStart || raw[keyStart-1] != '"' {
-			return overlongKeyMatchNone
+			return overlongKeyMatchNone, "", 0
 		}
 	}
-	return classifyDiagJSONKey(raw[keyStart:keyEnd])
+	return classifyDiagJSONKey(raw[keyStart:keyEnd]), raw[keyStart:keyEnd], keyStart
+}
+
+func matchJSONKeyBeforeColon(raw string, colonIdx, minStart int, escapedJSON, allowVerticalWS bool) overlongKeyMatchKind {
+	kind, _, _ := matchJSONKeyAndNameBeforeColon(raw, colonIdx, minStart, escapedJSON, allowVerticalWS)
+	return kind
 }
 
 func findNextJSONQuotedKeyValStart(raw string, cursor int, escapedJSON bool, wantKind overlongKeyMatchKind) (int, bool) {
+	valStart, _, _, ok := findNextJSONQuotedKeyValStartWithKey(raw, cursor, escapedJSON, wantKind)
+	return valStart, ok
+}
+
+func findNextJSONQuotedKeyValStartWithKey(raw string, cursor int, escapedJSON bool, wantKind overlongKeyMatchKind) (valStart int, keyName string, keyStart int, ok bool) {
 	allowVerticalWS := wantKind == overlongKeyMatchSecret
 	for pos := cursor; pos < len(raw); {
 		rel := strings.IndexByte(raw[pos:], ':')
 		if rel < 0 {
-			return 0, false
+			return 0, "", 0, false
 		}
 		colonIdx := pos + rel
 		pos = colonIdx + 1
@@ -29484,15 +29527,16 @@ func findNextJSONQuotedKeyValStart(raw string, cursor int, escapedJSON bool, wan
 				continue
 			}
 		}
-		if matchJSONKeyBeforeColon(raw, colonIdx, cursor, escapedJSON, allowVerticalWS) != wantKind {
+		kind, kName, kStart := matchJSONKeyAndNameBeforeColon(raw, colonIdx, cursor, escapedJSON, allowVerticalWS)
+		if kind != wantKind {
 			continue
 		}
 		if escapedJSON {
-			return afterColon + 2, true
+			return afterColon + 2, kName, kStart, true
 		}
-		return afterColon + 1, true
+		return afterColon + 1, kName, kStart, true
 	}
-	return 0, false
+	return 0, "", 0, false
 }
 
 func findNextJSONContainerSecretPrefix(raw string, cursor int, escapedJSON bool) (prefixEnd int, openByte byte, ok bool) {
@@ -29597,9 +29641,11 @@ func collectQuotedDiagSpansWithEntryKnownStateWithCacheAuthAndEnvelopes(raw stri
 	}
 	for cursor := 0; cursor < len(raw); {
 		var valStart int
+		var matchedKey string
+		matchedKeyStart := -1
 		if useFastKeyScanner {
 			var ok bool
-			valStart, ok = findNextJSONQuotedKeyValStart(raw, cursor, escapedJSON, wantKeyKind)
+			valStart, matchedKey, matchedKeyStart, ok = findNextJSONQuotedKeyValStartWithKey(raw, cursor, escapedJSON, wantKeyKind)
 			if !ok {
 				break
 			}
@@ -29661,6 +29707,10 @@ func collectQuotedDiagSpansWithEntryKnownStateWithCacheAuthAndEnvelopes(raw stri
 			if endRel := findClosingJSONEscapedQuote(seg1); endRel >= 0 {
 				if endRel > 0 {
 					closeEnd := valStart + endRel
+					if !authHeader && matchedKey != "" && matchedKeyStart >= lineStart && isSafeBooleanPasswordMetadataKV(matchedKey, raw[valStart:closeEnd]) {
+						cursor = valStart + endRel + 2
+						continue
+					}
 					envelopes = append(envelopes, diagSpan{start: valStart, end: closeEnd, kind: diagSpanCred, repl: "[REDACTED]"})
 					if !authIsBearer {
 						spans = append(spans, diagSpan{start: valStart, end: closeEnd, kind: diagSpanCred, repl: "[REDACTED]"})
@@ -29705,6 +29755,10 @@ func collectQuotedDiagSpansWithEntryKnownStateWithCacheAuthAndEnvelopes(raw stri
 			if endRel := findClosingDoubleQuoteOnLine(seg1); endRel >= 0 {
 				if endRel > 0 {
 					closeEnd := valStart + endRel
+					if !authHeader && matchedKey != "" && matchedKeyStart >= lineStart && isSafeBooleanPasswordMetadataKV(matchedKey, raw[valStart:closeEnd]) {
+						cursor = valStart + endRel + 1
+						continue
+					}
 					envelopes = append(envelopes, diagSpan{start: valStart, end: closeEnd, kind: diagSpanCred, repl: "[REDACTED]"})
 					if !authIsBearer {
 						spans = append(spans, diagSpan{start: valStart, end: closeEnd, kind: diagSpanCred, repl: "[REDACTED]"})
@@ -31252,7 +31306,7 @@ func scanJSONMsgJDBCPropValEnd(inner string, valStart int, escapedJSON, inSingle
 				vTrimEnd = p
 				return vTrimStart, vTrimEnd, q
 			}
-			if !looksLikeFollowingLogfmtKV(inner, q) {
+			if urlOpenQuoteBS > 0 || inSingleQuotedURL || !looksLikeFollowingLogfmtKV(inner, q) {
 				p = q
 				continue
 			}
@@ -31353,6 +31407,8 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 	sawURLPathSlash := false
 	sawURLSchemeDoubleSlash := false
 	inURLJDBCScheme := false
+	inURLOracleJDBCScheme := false
+	sawAtInURLOracleJDBC := false
 	sawURLAuthEqOrNonPortColon := false
 	inURLAuthColonPort := false
 	inURLAuthIPv6 := false
@@ -31369,6 +31425,8 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 		sawURLPathSlash = false
 		sawURLSchemeDoubleSlash = false
 		inURLJDBCScheme = false
+		inURLOracleJDBCScheme = false
+		sawAtInURLOracleJDBC = false
 		sawURLAuthEqOrNonPortColon = false
 		inURLAuthColonPort = false
 		inURLAuthIPv6 = false
@@ -31470,8 +31528,12 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 						inURLAuthIPv6 = false
 					}
 				}
+			case '@':
+				if inURLOracleJDBCScheme {
+					sawAtInURLOracleJDBC = true
+				}
 			case '?', '#':
-				if paramMode != urlParamModeJDBCMatrix {
+				if paramMode != urlParamModeJDBCMatrix && (c != '#' || !inURLOracleJDBCScheme || sawAtInURLOracleJDBC) {
 					paramMode = urlParamModeQuery
 					urlBracketDepth = 0
 					inURLParamVal = false
@@ -31503,6 +31565,10 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 				switch {
 				case paramMode == urlParamModeNone && !inURLJDBCScheme && isJDBCColonPrefixAt(inner, urlQueryPos):
 					inURLJDBCScheme = true
+					if urlQueryPos+8 <= len(inner) && strings.EqualFold(inner[urlQueryPos+1:urlQueryPos+8], "oracle:") {
+						inURLOracleJDBCScheme = true
+						sawAtInURLOracleJDBC = false
+					}
 				case paramMode == urlParamModeNone && sawURLPathSlash && sawURLSchemeDoubleSlash && isJDBCColonPropStart(inner[urlQueryPos+1:]):
 					paramMode = urlParamModeJDBCMatrix
 					urlBracketDepth = 0
@@ -31586,7 +31652,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 							(inner[p] == '\'' && inSingleQuotedURL) || (inner[p] == ')' && urlOpenParen) {
 							return false
 						}
-						return !looksLikeFollowingLogfmtKV(inner, p)
+						return urlOpenQuoteBS > 0 || inSingleQuotedURL || !looksLikeFollowingLogfmtKV(inner, p)
 					}())
 					if keepJDBC {
 						urlQueryPos = p
@@ -31610,7 +31676,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 				if d, _, n, ok := matchJSONUnicodeURLSepAt(inner, urlQueryPos, true); ok {
 					switch d {
 					case '?', '#':
-						if paramMode != urlParamModeJDBCMatrix {
+						if paramMode != urlParamModeJDBCMatrix && (d != '#' || !inURLOracleJDBCScheme || sawAtInURLOracleJDBC) {
 							paramMode = urlParamModeQuery
 							urlBracketDepth = 0
 							inURLParamVal = false
@@ -32044,7 +32110,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 					qEnd := qStart + closeRel
 					if qEnd > qStart {
 						val := inner[qStart:qEnd]
-						if val != "[REDACTED]" && val != "[REDACTED_PRIVATE_KEY]" {
+						if val != "[REDACTED]" && val != "[REDACTED_PRIVATE_KEY]" && !isSafeBooleanPasswordMetadataKV(key, val) {
 							spans = append(spans, diagSpan{
 								start: baseOff + qStart,
 								end:   baseOff + qEnd,
@@ -32078,7 +32144,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 				qEnd := qStart + closeRel
 				if qEnd > qStart {
 					val := inner[qStart:qEnd]
-					if val != "[REDACTED]" && val != "[REDACTED_PRIVATE_KEY]" {
+					if val != "[REDACTED]" && val != "[REDACTED_PRIVATE_KEY]" && !isSafeBooleanPasswordMetadataKV(key, val) {
 						spans = append(spans, diagSpan{
 							start: baseOff + qStart,
 							end:   baseOff + qEnd,
