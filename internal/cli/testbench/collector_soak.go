@@ -15325,11 +15325,30 @@ func isBenignStaticFileExtensionLow(ext string) bool {
 	switch ext {
 	case "yaml", "yml", "json", "html", "htm", "js", "mjs", "cjs", "css", "txt", "md", "xml",
 		"php", "jsp", "asp", "aspx", "png", "jpg", "jpeg", "gif", "svg", "ico", "webp", "pdf",
-		"toml", "conf", "ini", "cfg", "map", "woff", "woff2", "ttf", "eot", "log":
+		"toml", "conf", "ini", "cfg", "map", "woff", "woff2", "ttf", "eot", "log",
+		"gz", "tgz", "zip", "bz2", "xz", "zst", "tar":
 		return true
 	default:
 		return false
 	}
+}
+
+func isTokenLikeDottedStemPart(p string) bool {
+	if len(p) >= 16 || strings.HasPrefix(p, "eyJ") {
+		return true
+	}
+	if len(p) >= 9 && isAllASCIIDigitsStr(p) {
+		return true
+	}
+	low := strings.ToLower(p)
+	if len(p) >= 8 && isLowerHexToken(low) {
+		return true
+	}
+	dLen, hasUpper, hasLower, hasDigit, _, _, _ := scanBase64PercentCore(p)
+	if dLen >= 8 && hasUpper && hasLower && hasDigit {
+		return true
+	}
+	return dLen >= 12 && hasUpper && hasLower
 }
 
 func isSignedDottedCapabilityToken(core string) bool {
@@ -15353,10 +15372,29 @@ func isSignedDottedCapabilityToken(core string) bool {
 			return false
 		}
 	}
-	// Reject 2-part static web/config filenames such as config.yaml or index.html.
-	if len(parts) == 2 && isBenignStaticFileExtensionLow(strings.ToLower(parts[1])) &&
-		len(parts[0]) < 16 && !isLowerHexToken(strings.ToLower(parts[0])) {
-		return false
+	// Reject 3-part calendar dates such as 2026.01.15.
+	if len(parts) == 3 && len(parts[0]) == 4 && len(parts[1]) == 2 && len(parts[2]) == 2 &&
+		isAllASCIIDigitsStr(parts[0]) && isAllASCIIDigitsStr(parts[1]) && isAllASCIIDigitsStr(parts[2]) {
+		yr := int(parts[0][0]-'0')*1000 + int(parts[0][1]-'0')*100 + int(parts[0][2]-'0')*10 + int(parts[0][3]-'0')
+		mo := int(parts[1][0]-'0')*10 + int(parts[1][1]-'0')
+		dy := int(parts[2][0]-'0')*10 + int(parts[2][1]-'0')
+		if yr >= 1900 && yr <= 2199 && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 {
+			return false
+		}
+	}
+	// Reject static web/config/archive filenames (including multi-dot names such as
+	// app.min.js, styles.min.css, otel.v1.yaml, backup.tar.gz) when no stem part looks like a token.
+	if isBenignStaticFileExtensionLow(strings.ToLower(parts[len(parts)-1])) {
+		hasTokenStem := false
+		for _, p := range parts[:len(parts)-1] {
+			if isTokenLikeDottedStemPart(p) {
+				hasTokenStem = true
+				break
+			}
+		}
+		if !hasTokenStem {
+			return false
+		}
 	}
 	maxPartLen := 0
 	for _, p := range parts {
@@ -24726,8 +24764,27 @@ func isSensitiveURLQueryParamKeyPlain(k string) bool {
 			strings.HasSuffix(low, "sessionid") ||
 			strings.HasSuffix(low, "_session_id") || strings.HasSuffix(low, "-session-id") ||
 			strings.HasSuffix(low, "_sid") || strings.HasSuffix(low, "-sid") ||
-			strings.HasSuffix(low, ".sid")
+			strings.HasSuffix(low, ".sid") ||
+			((strings.HasSuffix(low, "password") || strings.HasSuffix(low, "passwords") || strings.HasSuffix(low, "passwd")) &&
+				!isSafePasswordSuffixMetadataKeyLow(low))
 	}
+}
+
+func isSafePasswordSuffixMetadataKeyLow(low string) bool {
+	for _, pref := range []string{
+		"has_", "has-", "is_", "is-", "use_", "use-", "enable_", "enable-",
+		"require_", "require-", "allow_", "allow-", "show_", "show-",
+		"forgot_", "forgot-", "reset_", "reset-", "change_", "change-",
+		"has", "use", "require", "allow", "enable", "show", "forgot", "reset", "change",
+	} {
+		if strings.HasPrefix(low, pref) && len(low) > len(pref) {
+			rem := low[len(pref):]
+			if rem == "password" || rem == "passwords" || rem == "passwd" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isBenignBracketMetadataLeaf(low string) bool {
@@ -25477,6 +25534,11 @@ func startsWithJDBCPropAssign(s string, allowLeadingWS bool) (key string, ok boo
 	return bound[start:kEnd], true
 }
 
+func isJDBCColonPrefixAt(s string, colonPos int) bool {
+	return colonPos >= 4 && strings.EqualFold(s[colonPos-4:colonPos+1], "jdbc:") &&
+		(colonPos == 4 || !isURISchemeByte(s[colonPos-5]))
+}
+
 func isJDBCSchemePrefixAt(s string, slashPos int) bool {
 	if slashPos <= 0 || s[slashPos-1] != ':' {
 		return false
@@ -25634,7 +25696,7 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 			case '"', '\'':
 				resetTokenState(c)
 			case '(':
-				if !sawSlashInToken {
+				if !sawSlashInToken && !inJDBCScheme {
 					tokenOpenParen = true
 				}
 			case '[':
@@ -25676,9 +25738,12 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 					paramMode = urlParamModeJDBCMatrix
 				}
 			case ':':
-				if sawSlashInToken && sawSchemeDoubleSlash && isJDBCColonPropStart(val[pos+1:]) {
+				switch {
+				case !inJDBCScheme && isJDBCColonPrefixAt(val, pos):
+					inJDBCScheme = true
+				case sawSlashInToken && sawSchemeDoubleSlash && isJDBCColonPropStart(val[pos+1:]):
 					paramMode = urlParamModeJDBCMatrix
-				} else if sawSchemeDoubleSlash && !sawSlashInToken && !inAuthIPv6 {
+				case sawSchemeDoubleSlash && !sawSlashInToken && !inAuthIPv6:
 					if inAuthColonPort {
 						sawAuthEqOrNonPortColon = true
 					} else {
@@ -26865,11 +26930,23 @@ func hasStructuredTokenAccountingField(line string) bool {
 				if isExplicitTokenAccountingKeyLow(kLow) {
 					return true
 				}
-				if valStart < eol && line[valStart] == '"' {
-					rel := scanUnescapedQuoteOrEOL(line[valStart+1 : eol])
-					vEnd := valStart + 1 + rel
-					if vEnd > eol {
-						vEnd = eol
+				if valStart < eol && (line[valStart] == '"' || line[valStart] == '\'') {
+					var vEnd int
+					if line[valStart] == '"' {
+						rel := scanUnescapedQuoteOrEOL(line[valStart+1 : eol])
+						vEnd = min(eol, valStart+1+rel)
+					} else {
+						vEnd = valStart + 1
+						for vEnd < eol {
+							if line[vEnd] == '\\' && vEnd+1 < eol {
+								vEnd += 2
+								continue
+							}
+							if line[vEnd] == '\'' {
+								break
+							}
+							vEnd++
+						}
 					}
 					if isStructuredAccountingEventKeyLow(kLow) && isExplicitTokenAccountingEventValue(line[valStart+1:vEnd]) {
 						return true
@@ -30154,6 +30231,67 @@ func matchOracleJDBCPrefixLenAt(s string, pos int) int {
 	return 0
 }
 
+func matchOracleDelimAt(s string, pos int) (delim byte, n int, ok bool) {
+	if pos >= len(s) {
+		return 0, 0, false
+	}
+	if s[pos] == '/' || s[pos] == '@' {
+		return s[pos], 1, true
+	}
+	if s[pos] != '\\' {
+		return 0, 0, false
+	}
+	bs := 0
+	for pos+bs < len(s) && s[pos+bs] == '\\' {
+		bs++
+	}
+	if bs != 1 && bs != 2 {
+		return 0, 0, false
+	}
+	uPos := pos + bs
+	if uPos+5 > len(s) || (s[uPos] != 'u' && s[uPos] != 'U') || s[uPos+1] != '0' || s[uPos+2] != '0' {
+		return 0, 0, false
+	}
+	switch {
+	case s[uPos+3] == '2' && (s[uPos+4] == 'f' || s[uPos+4] == 'F'):
+		return '/', bs + 5, true
+	case s[uPos+3] == '4' && s[uPos+4] == '0':
+		return '@', bs + 5, true
+	default:
+		return 0, 0, false
+	}
+}
+
+func matchOraclePrivilegeClauseBeforeSlash(s string, pos int) (endPos int, ok bool) {
+	p := pos
+	for p < len(s) && (s[p] == ' ' || s[p] == '\t') {
+		p++
+	}
+	if p == pos || p+2 >= len(s) || !strings.EqualFold(s[p:p+2], "as") {
+		return 0, false
+	}
+	p += 2
+	wsStart := p
+	for p < len(s) && (s[p] == ' ' || s[p] == '\t') {
+		p++
+	}
+	if p == wsStart {
+		return 0, false
+	}
+	for _, priv := range []string{"sysbackup", "sysdba", "sysoper", "sysasm", "sysdg", "syskm"} {
+		if p+len(priv) <= len(s) && strings.EqualFold(s[p:p+len(priv)], priv) {
+			after := p + len(priv)
+			for after < len(s) && (s[after] == ' ' || s[after] == '\t') {
+				after++
+			}
+			if d, _, matched := matchOracleDelimAt(s, after); matched && d == '/' {
+				return after, true
+			}
+		}
+	}
+	return 0, false
+}
+
 func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEnd int)) {
 	for pos := 0; pos+len("jdbc:oracle:") < len(norm); {
 		rel := indexASCIIFold(norm[pos:], "jdbc:oracle:")
@@ -30168,55 +30306,167 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 		}
 		credStart := start + prefLen
 		pos = credStart
-		if credStart >= len(norm) || norm[credStart] == '@' {
+		if credStart >= len(norm) {
+			continue
+		}
+		if d, _, ok := matchOracleDelimAt(norm, credStart); ok && d == '@' {
 			continue
 		}
 		var enclosingQuote byte
+		enclosingQuoteBS := 0
 		if start > 0 && (norm[start-1] == '"' || norm[start-1] == '\'') {
 			enclosingQuote = norm[start-1]
+			if enclosingQuote == '"' {
+				k := start - 1
+				for k > 0 && norm[k-1] == '\\' {
+					k--
+				}
+				enclosingQuoteBS = (start - 1) - k
+			}
 		}
-		// Find first '/' (user/password separator) before '@' or hard URI delimiter.
+		// Find first '/' (or \u002f) user/password separator before '@' or hard URI delimiter.
 		slashIdx := -1
+		slashLen := 0
 		p := credStart
-		for p < len(norm) {
-			b := norm[p]
-			if b == '/' {
-				slashIdx = p
-				break
-			}
-			if b == '@' || b == ' ' || b == '\t' || b == ';' || b == ',' || b == '?' || b == '#' ||
-				b == '}' || b == ']' || b == '<' || b == '>' || b == ')' ||
-				(b == '"' && enclosingQuote != '\'') || (b == '\'' && enclosingQuote == '\'') {
-				break
-			}
-			if b == '\\' {
+		// Support quoted Oracle usernames such as `"sys as sysdba"/pw@...` or `\"sys as sysdba\"/pw@...`.
+		if p < len(norm) {
+			openUserQBS := -1
+			userQBodyStart := -1
+			switch {
+			case norm[p] == '"' && enclosingQuote == '\'':
+				openUserQBS = 0
+				userQBodyStart = p + 1
+			case norm[p] == '\\':
 				k := p
 				for k < len(norm) && norm[k] == '\\' {
 					k++
 				}
-				if k >= len(norm) || norm[k] == '"' || ((k-p)%2 == 1 && (norm[k] == 'n' || norm[k] == 'r' || norm[k] == 't')) {
+				bs := k - p
+				if k < len(norm) && norm[k] == '"' && bs%2 == 1 && bs > enclosingQuoteBS {
+					openUserQBS = bs
+					userQBodyStart = k + 1
+				}
+			}
+			if openUserQBS >= 0 {
+				limit := min(len(norm), userQBodyStart+128)
+				scan := userQBodyStart
+				closedAt := -1
+				for scan < limit {
+					if norm[scan] == '\\' {
+						k := scan
+						for k < limit && norm[k] == '\\' {
+							k++
+						}
+						bs := k - scan
+						if k < limit && norm[k] == '"' && openUserQBS > 0 && bs == openUserQBS {
+							closedAt = k + 1
+							break
+						}
+						if k < limit && bs%2 == 1 && (norm[k] == 'n' || norm[k] == 'r' || norm[k] == 't') {
+							break
+						}
+						scan = k
+						if scan < limit && norm[scan] == '"' {
+							scan++
+						}
+						continue
+					}
+					if norm[scan] == '"' && openUserQBS == 0 {
+						closedAt = scan + 1
+						break
+					}
+					scan++
+				}
+				if closedAt > userQBodyStart {
+					p = closedAt
+					if d, dLen, ok := matchOracleDelimAt(norm, p); ok && d == '/' {
+						slashIdx = p
+						slashLen = dLen
+					}
+				}
+			}
+		}
+		if slashIdx < 0 {
+			for p < len(norm) {
+				if d, dLen, ok := matchOracleDelimAt(norm, p); ok {
+					if d == '/' {
+						slashIdx = p
+						slashLen = dLen
+					}
 					break
 				}
-				p = k
-				continue
+				b := norm[p]
+				if b == ' ' || b == '\t' {
+					if nextP, ok := matchOraclePrivilegeClauseBeforeSlash(norm, p); ok {
+						p = nextP
+						continue
+					}
+					break
+				}
+				if b == ';' || b == ',' || b == '?' || b == '#' ||
+					b == '}' || b == ']' || b == '<' || b == '>' || b == ')' ||
+					(b == '"' && enclosingQuote != '\'') || (b == '\'' && enclosingQuote == '\'') {
+					break
+				}
+				if b == '\\' {
+					k := p
+					for k < len(norm) && norm[k] == '\\' {
+						k++
+					}
+					if k >= len(norm) || norm[k] == '"' || ((k-p)%2 == 1 && (norm[k] == 'n' || norm[k] == 'r' || norm[k] == 't')) {
+						break
+					}
+					p = k
+					continue
+				}
+				p++
 			}
-			p++
 		}
-		if slashIdx <= credStart {
+		if slashIdx <= credStart || slashLen == 0 {
 			continue
 		}
-		// Scan from slashIdx+1 for the last '@' before URI/host termination.
+		// Scan from slashIdx+slashLen for the last '@' (or \u0040) before URI/host termination.
+		passStart := slashIdx + slashLen
 		lastAt := -1
+		lastAtLen := 0
 		sawOpenParenAfterAt := false
-		q := slashIdx + 1
+		q := passStart
 		for q < len(norm) {
+			if d, dLen, ok := matchOracleDelimAt(norm, q); ok {
+				if d == '@' {
+					lastAt = q
+					lastAtLen = dLen
+					sawOpenParenAfterAt = false
+					q += dLen
+					continue
+				}
+				// d == '/'
+				if lastAt >= 0 {
+					afterAt := lastAt + lastAtLen
+					isFirstAfterAt := q == afterAt
+					isSecondAfterAt := false
+					if d1, d1Len, ok1 := matchOracleDelimAt(norm, afterAt); ok1 && d1 == '/' && q == afterAt+d1Len {
+						isSecondAfterAt = true
+					}
+					if !isFirstAfterAt && !isSecondAfterAt {
+						break
+					}
+				}
+				q += dLen
+				continue
+			}
 			b := norm[q]
 			if b == '\\' {
 				k := q
 				for k < len(norm) && norm[k] == '\\' {
 					k++
 				}
-				if k >= len(norm) || norm[k] == '"' || ((k-q)%2 == 1 && (norm[k] == 'n' || norm[k] == 'r' || norm[k] == 't')) {
+				bs := k - q
+				if k < len(norm) && norm[k] == '"' && bs%2 == 1 && bs > enclosingQuoteBS && lastAt < 0 {
+					q = k + 1
+					continue
+				}
+				if k >= len(norm) || norm[k] == '"' || (bs%2 == 1 && (norm[k] == 'n' || norm[k] == 'r' || norm[k] == 't')) {
 					break
 				}
 				q = k
@@ -30227,29 +30477,28 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 				(b == '"' && enclosingQuote != '\'') || (b == '\'' && enclosingQuote == '\'') {
 				break
 			}
-			if b == '/' && lastAt >= 0 && q != lastAt+1 && (q != lastAt+2 || norm[lastAt+1] != '/') {
-				break
-			}
 			if b == '(' && lastAt >= 0 {
 				sawOpenParenAfterAt = true
 			}
 			if b == ')' && lastAt >= 0 && !sawOpenParenAfterAt {
 				break
 			}
-			if b == '@' {
-				lastAt = q
-				sawOpenParenAfterAt = false
-			}
 			q++
 		}
-		if lastAt <= slashIdx+1 || lastAt+1 >= len(norm) {
+		if lastAt <= passStart || lastAt+lastAtLen >= len(norm) {
 			continue
 		}
-		nextB := norm[lastAt+1]
-		if !isASCIIAlnum(nextB) && nextB != '/' && nextB != '(' && nextB != '[' {
+		afterAtIdx := lastAt + lastAtLen
+		nextB := norm[afterAtIdx]
+		validAfterAt := isASCIIAlnum(nextB) || nextB == '/' || nextB == '(' || nextB == '['
+		if !validAfterAt {
+			if d, _, ok := matchOracleDelimAt(norm, afterAtIdx); ok && d == '/' {
+				validAfterAt = true
+			}
+		}
+		if !validAfterAt {
 			continue
 		}
-		passStart := slashIdx + 1
 		passEnd := lastAt
 		pass := norm[passStart:passEnd]
 		if pass != "[REDACTED]" && pass != "[REDACTED_PRIVATE_KEY]" {
@@ -30261,7 +30510,8 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 
 func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks []diagSpan) []diagSpan {
 	hasOracleJDBC := containsASCIIFold(line, "jdbc:oracle:")
-	if strings.IndexByte(line, '@') < 0 || (!hasOracleJDBC && !strings.Contains(line, "//") && !strings.Contains(line, `\/\/`) && !strings.Contains(line, `\\/\\/`)) {
+	hasAt := strings.IndexByte(line, '@') >= 0 || (hasOracleJDBC && containsASCIIFold(line, `\u0040`))
+	if !hasAt || (!hasOracleJDBC && !strings.Contains(line, "//") && !strings.Contains(line, `\/\/`) && !strings.Contains(line, `\\/\\/`)) {
 		return nil
 	}
 	eol := stripSingleTrailingCR(line, len(line))
@@ -31135,11 +31385,14 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 					inURLParamVal = false
 				}
 			case ':':
-				if paramMode == urlParamModeNone && sawURLPathSlash && sawURLSchemeDoubleSlash && isJDBCColonPropStart(inner[urlQueryPos+1:]) {
+				switch {
+				case paramMode == urlParamModeNone && !inURLJDBCScheme && isJDBCColonPrefixAt(inner, urlQueryPos):
+					inURLJDBCScheme = true
+				case paramMode == urlParamModeNone && sawURLPathSlash && sawURLSchemeDoubleSlash && isJDBCColonPropStart(inner[urlQueryPos+1:]):
 					paramMode = urlParamModeJDBCMatrix
 					urlBracketDepth = 0
 					inURLParamVal = false
-				} else if paramMode == urlParamModeNone && sawURLSchemeDoubleSlash && !sawURLPathSlash && !inURLAuthIPv6 {
+				case paramMode == urlParamModeNone && sawURLSchemeDoubleSlash && !sawURLPathSlash && !inURLAuthIPv6:
 					if inURLAuthColonPort {
 						sawURLAuthEqOrNonPortColon = true
 					} else {
@@ -31157,7 +31410,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 					sawURLAuthEqOrNonPortColon = true
 				}
 			case '(':
-				if paramMode == urlParamModeNone && !sawURLPathSlash {
+				if paramMode == urlParamModeNone && !sawURLPathSlash && !inURLJDBCScheme {
 					urlOpenParen = true
 				}
 			case '[':
@@ -31182,7 +31435,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 					resetURLQueryState()
 				}
 			case ')':
-				if paramMode == urlParamModeNone || urlOpenParen {
+				if urlOpenParen || (!inURLJDBCScheme && paramMode == urlParamModeNone) {
 					resetURLQueryState()
 				}
 			case ']':
@@ -31431,13 +31684,15 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 					}
 				default:
 					if valStart >= lastUnquotedURLScanEnd {
+						isJDBCVal := len(inner)-valStart >= 5 && strings.EqualFold(inner[valStart:valStart+5], "jdbc:")
+						scanLimit := min(len(inner), valStart+8192)
 						valEnd := valStart
-						for valEnd < len(inner) {
+						for valEnd < scanLimit {
 							c := inner[valEnd]
 							if c == ' ' || c == '\t' || c == '"' || c == '\'' || c == '}' || c == ']' {
 								break
 							}
-							if c == ',' && isJSONMsgUnquotedSepBoundary(inner, valEnd, escapedJSON) {
+							if (c == ',' || (c == ';' && !isJDBCVal)) && isJSONMsgUnquotedSepBoundary(inner, valEnd, escapedJSON) {
 								break
 							}
 							if c == '\\' && isEscapedJSONMsgDelim(inner, valEnd, escapedJSON) {
@@ -31448,7 +31703,11 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 						if testJSONMsgURLLookaheadScanBytesHook != nil {
 							testJSONMsgURLLookaheadScanBytesHook(valEnd - valStart)
 						}
-						lastUnquotedURLScanEnd = valEnd
+						if valEnd == scanLimit && scanLimit < len(inner) {
+							lastUnquotedURLScanEnd = valStart + 4096
+						} else {
+							lastUnquotedURLScanEnd = valEnd
+						}
 						if valEnd > valStart && strings.IndexByte(inner[valStart:valEnd], '%') >= 0 {
 							appendPercentEncodedInnerURLSpans(inner[valStart:valEnd], baseOff+valStart, 0, allowAmbiguousOpaque, func(s, e int) {
 								if !isPosCoveredBySortedMasks(s, enclosingMasks) {

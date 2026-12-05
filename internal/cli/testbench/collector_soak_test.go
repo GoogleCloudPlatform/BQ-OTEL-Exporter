@@ -76166,21 +76166,33 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`level=warn authorization=denied response=403 uri="jdbc:oracle:thin:reader/p@ss@db.example:1521/metrics" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="jdbc:oracle:thin:reader/sample-only@db.example:1521:ORCL" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="jdbc:oracle:thin:reader/sample-only@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db.example)(PORT=1521)))" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="jdbc:oracle:thin:sys as sysdba/sample-only@db.example:1521/ORCL" component=bq`+"\n"+
 					`level=warn uri="jdbc:oracle:oci:reader/sample-only@ORCL" component=bq`+"\n"+
 					`{"uri":"jdbc:oracle:thin:reader\/sample-only@db.example:1521\/metrics"}`+"\n"+
+					`{"uri":"jdbc:oracle:thin:\"sys as sysdba\"/sample-only@db.example:1521/ORCL"}`+"\n"+
+					`{"uri":"jdbc:oracle:thin:reader\u002fsample-only@db.example:1521/metrics"}`+"\n"+
+					`{"uri":"jdbc:oracle:thin:reader/sample-only\u0040db.example:1521/metrics"}`+"\n"+
 					`{"msg":"level=warn authorization=denied response=403 uri=\"jdbc:oracle:thin:reader/sample-only@db.example:1521/metrics\" component=bq"}`+"\n"+
-					`level=info uri="jdbc:oracle:thin:@db.example:1521/metrics" component=bq`+"\n"+
-					`level=info uri="jdbc:oracle:thin:reader@db.example:1521/metrics" component=bq`+"\n",
+					`{"msg":"uri=\"jdbc:oracle:thin:\\\"sys as sysdba\\\"/sample-only@db.example:1521/ORCL\""}`+"\n"+
+					`{"msg":"uri=\"jdbc:oracle:thin:reader\\u002fsample-only\\u0040db.example:1521/metrics\""}`+"\n"+
+					`level=info uri="jdbc:oracle:thin:@db.example:1521/metrics" user=alice@example.com component=bq`+"\n"+
+					`level=info uri="jdbc:oracle:thin:reader@db.example:1521/metrics" user=alice@example.com component=bq`+"\n",
 				`level=warn authorization=[REDACTED] response=403 uri="jdbc:oracle:thin:reader/[REDACTED]@db.example:1521/metrics" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="jdbc:oracle:thin:reader/[REDACTED]@//db.example:1521/metrics" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="jdbc:oracle:thin:reader/[REDACTED]@db.example:1521/metrics" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="jdbc:oracle:thin:reader/[REDACTED]@db.example:1521:ORCL" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="jdbc:oracle:thin:reader/[REDACTED]@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db.example)(PORT=1521)))" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="jdbc:oracle:thin:sys as sysdba/[REDACTED]@db.example:1521/ORCL" component=bq`+"\n"+
 					`level=warn uri="jdbc:oracle:oci:reader/[REDACTED]@ORCL" component=bq`+"\n"+
 					`{"uri":"jdbc:oracle:thin:reader\/[REDACTED]@db.example:1521\/metrics"}`+"\n"+
+					`{"uri":"jdbc:oracle:thin:\"sys as sysdba\"/[REDACTED]@db.example:1521/ORCL"}`+"\n"+
+					`{"uri":"jdbc:oracle:thin:reader\u002f[REDACTED]@db.example:1521/metrics"}`+"\n"+
+					`{"uri":"jdbc:oracle:thin:reader/[REDACTED]\u0040db.example:1521/metrics"}`+"\n"+
 					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"jdbc:oracle:thin:reader/[REDACTED]@db.example:1521/metrics\" component=bq"}`+"\n"+
-					`level=info uri="jdbc:oracle:thin:@db.example:1521/metrics" component=bq`+"\n"+
-					`level=info uri="jdbc:oracle:thin:reader@db.example:1521/metrics" component=bq`,
+					`{"msg":"uri=\"jdbc:oracle:thin:\\\"sys as sysdba\\\"/[REDACTED]@db.example:1521/ORCL\""}`+"\n"+
+					`{"msg":"uri=\"jdbc:oracle:thin:reader\\u002f[REDACTED]\\u0040db.example:1521/metrics\""}`+"\n"+
+					`level=info uri="jdbc:oracle:thin:@db.example:1521/metrics" user=alice@example.com component=bq`+"\n"+
+					`level=info uri="jdbc:oracle:thin:reader@db.example:1521/metrics" user=alice@example.com component=bq`,
 			)
 		})
 
@@ -76200,10 +76212,15 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`{"msg":"level=warn authorization=denied response=403 uri=\"/accounts/password-reset/1700000000.AbCdEfGhIjKlMnOpQrStUv\" component=bq"}`+"\n"+
 					`level=info status=200 uri="/accounts/password-reset/complete" component=bq`+"\n"+
 					`level=info status=200 uri="/accounts/password-reset/index.html" component=bq`+"\n"+
+					`level=info status=200 uri="/accounts/password-reset/app.min.js" component=bq`+"\n"+
+					`level=info status=200 uri="/verify/styles.min.css" component=bq`+"\n"+
+					`level=info status=200 uri="/accounts/recovery/backup.tar.gz" component=bq`+"\n"+
+					`level=info status=200 uri="/verify/2026.01.15" component=bq`+"\n"+
 					`level=info status=200 uri="/accounts/password-reset/v1.2" component=bq`+"\n"+
 					`level=info status=200 uri="/accounts/reset/1/complete" component=bq`+"\n"+
 					`level=info status=200 uri="/api/v1/users/482731" component=bq`+"\n"+
-					`level=warn msg="open /etc/otelcol/verify/config.yaml: permission denied" component=bq`+"\n",
+					`level=warn msg="open /etc/otelcol/verify/config.yaml: permission denied" component=bq`+"\n"+
+					`level=warn msg="open /etc/otelcol/verify/otel.v1.yaml: permission denied" component=bq`+"\n",
 				`level=warn authorization=[REDACTED] response=403 uri="/accounts/confirm-email/[REDACTED]" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="/password-reset/[REDACTED]" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="/verify/[REDACTED]" component=bq`+"\n"+
@@ -76216,10 +76233,15 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"/accounts/password-reset/[REDACTED]\" component=bq"}`+"\n"+
 					`level=info status=200 uri="/accounts/password-reset/complete" component=bq`+"\n"+
 					`level=info status=200 uri="/accounts/password-reset/index.html" component=bq`+"\n"+
+					`level=info status=200 uri="/accounts/password-reset/app.min.js" component=bq`+"\n"+
+					`level=info status=200 uri="/verify/styles.min.css" component=bq`+"\n"+
+					`level=info status=200 uri="/accounts/recovery/backup.tar.gz" component=bq`+"\n"+
+					`level=info status=200 uri="/verify/2026.01.15" component=bq`+"\n"+
 					`level=info status=200 uri="/accounts/password-reset/v1.2" component=bq`+"\n"+
 					`level=info status=200 uri="/accounts/reset/1/complete" component=bq`+"\n"+
 					`level=info status=200 uri="/api/v1/users/482731" component=bq`+"\n"+
-					`level=warn msg="open /etc/otelcol/verify/config.yaml: permission denied" component=bq`,
+					`level=warn msg="open /etc/otelcol/verify/config.yaml: permission denied" component=bq`+"\n"+
+					`level=warn msg="open /etc/otelcol/verify/otel.v1.yaml: permission denied" component=bq`,
 			)
 		})
 
@@ -76233,9 +76255,13 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`caller=usage.go:42 msg="código enviado" rate_limit_remaining=4 tokens=482731`+"\n"+
 					`level=info msg="prompt user for verification" rate_limit_remaining=4 tokens=482731`+"\n"+
 					`level=info msg="usage.tokens=42" rate_limit_remaining=4 tokens=482731`+"\n"+
+					`level=info msg='código enviado usage.tokens=42' rate_limit_remaining=4 tokens=482731`+"\n"+
+					`level=info msg='código enviado usage.tokens=42 ok' rate_limit_remaining=4 tokens=482731`+"\n"+
+					`level=info msg='código enviado event=prompt_usage' rate_limit_remaining=4 tokens=482731`+"\n"+
 					`{"logger":"app.prompt","msg":"código enviado tokens=482731","rate_limit_remaining":4}`+"\n"+
 					"event=passwordless usage.tokens=10 tokens=482731\n"+
 					"event=prompt_usage pin_count=4 tokens=1500\n"+
+					"event='prompt_usage' rate_limit_remaining=4 tokens=1500\n"+
 					"prompt_tokens=120 completion_tokens=80 tokens=200\n"+
 					"usage.tokens=10 pin_count=4 rate_limit_remaining=4 tokens=42\n"+
 					`{"event":"prompt_usage","msg":"tokens=1500"}`+"\n"+
@@ -76246,9 +76272,13 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`caller=usage.go:42 msg="código enviado" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
 					`level=info msg="prompt user for verification" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
 					`level=info msg="usage.tokens=42" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg='código enviado usage.tokens=[REDACTED] rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg='código enviado usage.tokens=42 ok' rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=info msg='código enviado event=prompt_usage' rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
 					`{"logger":"app.prompt","msg":"código enviado tokens=[REDACTED]","rate_limit_remaining":4}`+"\n"+
 					"event=passwordless usage.tokens=10 tokens=[REDACTED]\n"+
 					"event=prompt_usage pin_count=4 tokens=1500\n"+
+					"event='prompt_usage' rate_limit_remaining=4 tokens=1500\n"+
 					"prompt_tokens=120 completion_tokens=80 tokens=200\n"+
 					"usage.tokens=10 pin_count=4 rate_limit_remaining=4 tokens=42\n"+
 					`{"event":"prompt_usage","msg":"tokens=1500"}`+"\n"+
@@ -76257,43 +76287,53 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller1_json_msg_comma_endpoint_url_lookahead_linear", func(t *testing.T) {
-			buildMsg := func(n int) string {
-				var sb strings.Builder
-				sb.WriteString(`{"msg":"`)
-				for range n {
-					sb.WriteString("endpoint=https://example.invalid/v1,")
-				}
-				sb.WriteString(`endpoint=https%3A%2F%2Fexample.invalid%2Fv1%3Faccess_token%3Dsecret_tail_99"}`)
-				return sb.String()
-			}
-			smallIn := buildMsg(400)
-			largeIn := buildMsg(4000)
+			for _, tc := range []struct {
+				name string
+				elem string
+			}{
+				{name: "comma_separated", elem: "endpoint=https://example.invalid/v1,"},
+				{name: "semicolon_separated", elem: "endpoint=localhost:8080;"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					buildMsg := func(n int) string {
+						var sb strings.Builder
+						sb.WriteString(`{"msg":"`)
+						for range n {
+							sb.WriteString(tc.elem)
+						}
+						sb.WriteString(`endpoint=https%3A%2F%2Fexample.invalid%2Fv1%3Faccess_token%3Dsecret_tail_99"}`)
+						return sb.String()
+					}
+					smallIn := buildMsg(400)
+					largeIn := buildMsg(4000)
 
-			var scanBytes int
-			origHook := testJSONMsgURLLookaheadScanBytesHook
-			testJSONMsgURLLookaheadScanBytesHook = func(n int) {
-				scanBytes += n
-			}
-			defer func() { testJSONMsgURLLookaheadScanBytesHook = origHook }()
+					var scanBytes int
+					origHook := testJSONMsgURLLookaheadScanBytesHook
+					testJSONMsgURLLookaheadScanBytesHook = func(n int) {
+						scanBytes += n
+					}
+					defer func() { testJSONMsgURLLookaheadScanBytesHook = origHook }()
 
-			scanBytes = 0
-			smallGot := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(smallIn+"\n", nil, nil), "\r\n")
-			smallBytes := scanBytes
+					scanBytes = 0
+					smallGot := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(smallIn+"\n", nil, nil), "\r\n")
+					smallBytes := scanBytes
 
-			scanBytes = 0
-			largeGot := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(largeIn+"\n", nil, nil), "\r\n")
-			largeBytes := scanBytes
+					scanBytes = 0
+					largeGot := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(largeIn+"\n", nil, nil), "\r\n")
+					largeBytes := scanBytes
 
-			if strings.Contains(smallGot, "secret_tail_99") || !strings.Contains(smallGot, "[REDACTED]") {
-				t.Fatalf("small comma-endpoint JSON msg did not redact trailing percent-encoded secret")
-			}
-			if strings.Contains(largeGot, "secret_tail_99") || !strings.Contains(largeGot, "[REDACTED]") {
-				t.Fatalf("large comma-endpoint JSON msg did not redact trailing percent-encoded secret")
-			}
-			t.Logf("json_msg_url_lookahead_scan: n=400 bytes=%d, n=4000 bytes=%d (ratio=%.2fx)", smallBytes, largeBytes, float64(largeBytes)/float64(max(smallBytes, 1)))
-			// 10x comma-separated endpoint= fields must scale linearly (<= 20x bytes; O(N^2) would be ~100x).
-			if smallBytes <= 0 || largeBytes > smallBytes*20 {
-				t.Fatalf("JSON msg unquoted URL lookahead exceeded linear bound: n=400=%d n=4000=%d (max=%d)", smallBytes, largeBytes, smallBytes*20)
+					if !json.Valid([]byte(smallGot)) || strings.Contains(smallGot, "secret_tail_99") || !strings.Contains(smallGot, "[REDACTED]") {
+						t.Fatalf("small %s JSON msg did not cleanly redact trailing percent-encoded secret", tc.name)
+					}
+					if !json.Valid([]byte(largeGot)) || strings.Contains(largeGot, "secret_tail_99") || !strings.Contains(largeGot, "[REDACTED]") {
+						t.Fatalf("large %s JSON msg did not cleanly redact trailing percent-encoded secret", tc.name)
+					}
+					t.Logf("json_msg_url_lookahead_scan(%s): n=400 bytes=%d, n=4000 bytes=%d (ratio=%.2fx)", tc.name, smallBytes, largeBytes, float64(largeBytes)/float64(max(smallBytes, 1)))
+					// 10x repeated endpoint= fields must scale linearly (<= 20x bytes; O(N^2) would be ~100x).
+					if smallBytes <= 0 || largeBytes > smallBytes*20 {
+						t.Fatalf("JSON msg unquoted URL lookahead (%s) exceeded linear bound: n=400=%d n=4000=%d (max=%d)", tc.name, smallBytes, largeBytes, smallBytes*20)
+					}
+				})
 			}
 		})
 
@@ -76336,12 +76376,28 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`level=warn authorization=denied response=403 uri="jdbc:postgresql://host/db;password={alpha;tail};ssl=true" component=bq`+"\n"+
 					`{"uri":"jdbc:postgresql://host/db;password=/s3cret/path;ssl=true"}`+"\n"+
 					`{"msg":"level=warn uri=\"jdbc:postgresql://host/db;password=/s3cret/path;ssl=true\" component=bq"}`+"\n"+
+					`level=warn authorization=denied response=403 uri="jdbc:h2:file:/var/lib/db;USER=sa;PASSWORD=/s3cret/path;AUTO_SERVER=TRUE" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="jdbc:h2:mem:testdb;USER=sa;PASSWORD=sample-secret;DB_CLOSE_DELAY=-1" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="jdbc:sqlite:/var/data/app.db; password = /s3cret/path ; journal_mode=WAL" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="jdbc:derby:/data/mydb;create=true;bootPassword=/s3cret/key" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db.example)(PORT=1521)));user=reader;password=sample-secret" component=bq`+"\n"+
+					`{"uri":"jdbc:h2:file:/var/lib/db;USER=sa;PASSWORD=/s3cret/path;AUTO_SERVER=TRUE"}`+"\n"+
+					`{"msg":"level=warn uri=\"jdbc:derby:/data/mydb;create=true;bootPassword=/s3cret/key\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db.example)(PORT=1521)));user=reader;password=sample-secret\" component=bq"}`+"\n"+
 					`level=info uri="http://example.com/api;token=secret123/next" component=bq`+"\n",
 				`level=warn authorization=[REDACTED] response=403 uri="jdbc:postgresql://host/db;password=[REDACTED]" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="jdbc:mysql://host:3306/app;password=[REDACTED];ssl=true" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="jdbc:postgresql://host/db;password=[REDACTED];ssl=true" component=bq`+"\n"+
 					`{"uri":"jdbc:postgresql://host/db;password=[REDACTED];ssl=true"}`+"\n"+
 					`{"msg":"level=warn uri=\"jdbc:postgresql://host/db;password=[REDACTED];ssl=true\" component=bq"}`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="jdbc:h2:file:/var/lib/db;USER=sa;PASSWORD=[REDACTED];AUTO_SERVER=TRUE" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="jdbc:h2:mem:testdb;USER=sa;PASSWORD=[REDACTED];DB_CLOSE_DELAY=-1" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="jdbc:sqlite:/var/data/app.db; password = [REDACTED] ; journal_mode=WAL" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="jdbc:derby:/data/mydb;create=true;bootPassword=[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db.example)(PORT=1521)));user=reader;password=[REDACTED]" component=bq`+"\n"+
+					`{"uri":"jdbc:h2:file:/var/lib/db;USER=sa;PASSWORD=[REDACTED];AUTO_SERVER=TRUE"}`+"\n"+
+					`{"msg":"level=warn uri=\"jdbc:derby:/data/mydb;create=true;bootPassword=[REDACTED]\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db.example)(PORT=1521)));user=reader;password=[REDACTED]\" component=bq"}`+"\n"+
 					`level=info uri="http://example.com/api;token=[REDACTED]/next" component=bq`,
 			)
 		})
