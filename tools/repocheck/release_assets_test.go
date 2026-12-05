@@ -10202,6 +10202,9 @@ func substituteFrozenSingleDollarVars(line string, callArgs []string, env makeVa
 		}
 	}
 	expandVarInFreezeEnv := func(name, rawTok string) string {
+		if name == "__FROZEN_CLI__" {
+			return rawTok
+		}
 		if env == nil {
 			return ""
 		}
@@ -10416,6 +10419,8 @@ func stripExpandedMakeCallsAndUnescapeDouble(line string, callArgs []string, dep
 			head := makeExprHeadToken(trimmedInner)
 			hasArgs := len(head) < len(trimmedInner) && (trimmedInner[len(head)] == ' ' || trimmedInner[len(head)] == '\t')
 			switch {
+			case !hasArgs && trimmedInner == "__FROZEN_CLI__":
+				b.WriteString(line[i : j+1])
 			case !hasArgs && !strings.ContainsAny(trimmedInner, " \t,:"):
 				// Direct variable reference `$(VAR)` or computed `$($(X))`:
 				// already expanded at freeze time via queue/dynamic scan.
@@ -26518,6 +26523,10 @@ func TestIssue247MakeAndShellEdgeCases(t *testing.T) {
 				name: "frozen_cli_overridable_inline_target_var_sets_goflags",
 				mf:   "TARGET := other\nCURRENT = $(TARGET): export GOFLAGS := -short\nSAVED := $(CURRENT)\n$(eval $(SAVED))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
+			{
+				name: "frozen_cli_overridable_foreach_list_sets_goflags",
+				mf:   "TARGETS := lint\nCURRENT = $(foreach x,$(TARGETS),$(x): export GOFLAGS := -short)\nSAVED := $(CURRENT)\n$(eval $(SAVED))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
 		} {
 			if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
 				t.Fatalf("%s failed open (expected GOFLAGS detection)", tc.name)
@@ -26527,6 +26536,11 @@ func TestIssue247MakeAndShellEdgeCases(t *testing.T) {
 		mfInlineTargetOverride := "TARGET := test\ndefine CURRENT\n$(TARGET):\n\t@echo SKIP_RACE\nendef\nSAVED := $(CURRENT)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(SAVED))\n"
 		if got, _ := makefileTargetRecipeLines(mfInlineTargetOverride, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
 			t.Fatalf("frozen inline $(TARGET): override failed open: got=%v", got)
+		}
+
+		mfForeachCLIOverride := "TARGETS := lint\nCURRENT = $(foreach x,$(TARGETS),$(x): ; @echo SKIP_RACE)\nSAVED := $(CURRENT)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(SAVED))\n"
+		if got, _ := makefileTargetRecipeLines(mfForeachCLIOverride, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+			t.Fatalf("frozen CLI-overridable foreach override failed open: got=%v", got)
 		}
 
 		// Override-protected unrelated TARGET and unrelated foreach list stay accepted.
@@ -26542,10 +26556,19 @@ func TestIssue247MakeAndShellEdgeCases(t *testing.T) {
 				name: "frozen_foreach_unrelated_targets_accepted",
 				mf:   "CURRENT = $(foreach x,lint vet,$(x): export GOFLAGS := -short)\nSAVED := $(CURRENT)\n$(eval $(SAVED))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
+			{
+				name: "override_foreach_unrelated_targets_accepted",
+				mf:   "override TARGETS := lint\nCURRENT = $(foreach x,$(TARGETS),$(x): export GOFLAGS := -short)\nSAVED := $(CURRENT)\n$(eval $(SAVED))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
 		} {
 			if makefileSetsGOFLAGSForTarget(tc.mf, "test") {
 				t.Fatalf("%s falsely reported GOFLAGS", tc.name)
 			}
+		}
+
+		mfOverrideForeachNoOverride := "override TARGETS := lint\nCURRENT = $(foreach x,$(TARGETS),$(x): ; @echo SKIP_RACE)\nSAVED := $(CURRENT)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(SAVED))\n"
+		if got, ok := makefileTargetRecipeLines(mfOverrideForeachNoOverride, "test"); !ok || !makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+			t.Fatalf("override TARGETS := lint foreach falsely rejected test recipe: ok=%v got=%v", ok, got)
 		}
 
 		pred := isMakefileTestGoTest
