@@ -74781,6 +74781,342 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			)
 		})
 	})
+
+	t.Run("round12_review_regressions", func(t *testing.T) {
+		t.Run("finding1_tokens_in_request_path_and_benign_webhook_status", func(t *testing.T) {
+			tgHost := strings.Join([]string{"api", "telegram", "org"}, ".")
+			tgBotSeg := "bot" + strings.Join([]string{"123456789", "AAH" + "SyntheticTokenValue1234567890abc"}, ":")
+			tgURL := "https://" + tgHost + "/" + tgBotSeg + "/getMe"
+			tgOriginless := "/" + tgBotSeg + "/getMe"
+			hcHost := strings.Join([]string{"hc-ping", "com"}, ".")
+			hcUUID := strings.Join([]string{"a1b2c3d4", "e5f6", "4789", "abcd", "ef0123456789"}, "-")
+			snitchHost := strings.Join([]string{"nosnch", "in"}, ".")
+			cronHost := strings.Join([]string{"cronitor", "link"}, ".")
+			buHost := strings.Join([]string{"betteruptime", "com"}, ".")
+			jwtSeg := strings.Join([]string{"eyJhbGciOiJFUzI1NiJ9", "eyJzdWIiOiJ1c2VyIn0", "sig"}, ".")
+			skSeg := strings.Join([]string{"sk", "live", "998877665544"}, "_")
+			hexSeg := "0123456789abcdef0123456789abcdef"
+			opaqueSeg := "AbCdEfGhIjKlMnOpQrStUvWx12"
+			assertExactParity(
+				t,
+				"telegram_heartbeat_and_opaque_path_tokens_masked_while_rest_and_webhook_status_preserved",
+				`level=warn authorization=denied response=403 uri="`+tgURL+`" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="`+tgOriginless+`" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://`+hcHost+`/`+hcUUID+`" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://`+hcHost+`/`+hcUUID+`/start" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://`+snitchHost+`/a1b2c3d4e5" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://`+cronHost+`/p/tok998877/mon1" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://`+buHost+`/api/v1/heartbeat/hbTok998877" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://app.example.com/verify/`+jwtSeg+`" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://app.example.com/magic/`+opaqueSeg+`/accept" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://app.example.com/invite/AbCdEfGh12345678/accept" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://app.example.com/invite/k9m2p4x7q1w8z3n5r6t0/accept" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://app.example.com/magic/a1b2c3d4_e5f6g7h8_i9j0k1l2m3n4/accept" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://app.example.com/projects/my-analytics-prod-01/status" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/api/v1/callback/`+hexSeg+`" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/api/v1/keys/`+skSeg+`" component=bq`+"\n"+
+					`{"uri":"`+tgURL+`"}`+"\n"+
+					`{"msg":"level=warn uri=\"`+tgURL+`\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"https://app.example.com/invite/AbCdEfGh12345678/accept\" component=bq"}`+"\n"+
+					`{"level":"warn","status": 403,"uri":"https://app.example.com/invite/AbCdEfGh12345678/accept"}`+"\n"+
+					`{"level":"warn","status_code":403,"uri":"https://app.example.com/invite/AbCdEfGh12345678/accept"}`+"\n"+
+					`level=warn err="permission denied" uri="https://app.example.com/invite/AbCdEfGh12345678/accept" component=bq`+"\n"+
+					`level=info status=200 uri="/v1/traces/`+hexSeg+`" component=bq`+"\n"+
+					`level=info status=200 uri="/api/v1/users/`+hcUUID+`/profile" component=bq`+"\n"+
+					`{"level":"info","status":200,"uri":"/v1/traces/`+hexSeg+`"}`+"\n"+
+					`{"level":"info","status": 200,"uri":"/v1/traces/`+hexSeg+`"}`+"\n"+
+					`level=info uri="https://example.com/api/webhooks/status" component=bq`+"\n"+
+					`level=info uri="https://example.com/api/webhooks/health" component=bq`+"\n"+
+					`level=info uri="/api/webhooks/status" component=bq`+"\n"+
+					`level=info uri="/v1/traces" component=bq`+"\n"+
+					`level=info uri="/api/v1/customers" component=bq`+"\n"+
+					`level=info uri="/orders/12345/items" component=bq`+"\n"+
+					`level=info uri="/services/health" component=bq`+"\n",
+				`level=warn authorization=[REDACTED] response=403 uri="https://`+tgHost+`/bot[REDACTED]/getMe" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/bot[REDACTED]/getMe" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://`+hcHost+`/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://`+hcHost+`/[REDACTED]/start" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://`+snitchHost+`/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://`+cronHost+`/p/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://`+buHost+`/api/v1/heartbeat/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://app.example.com/verify/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://app.example.com/magic/[REDACTED]/accept" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://app.example.com/invite/[REDACTED]/accept" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://app.example.com/invite/[REDACTED]/accept" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://app.example.com/magic/[REDACTED]/accept" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://app.example.com/projects/my-analytics-prod-01/status" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/api/v1/callback/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/api/v1/keys/[REDACTED]" component=bq`+"\n"+
+					`{"uri":"https://`+tgHost+`/bot[REDACTED]/getMe"}`+"\n"+
+					`{"msg":"level=warn uri=\"https://`+tgHost+`/bot[REDACTED]/getMe\" component=bq"}`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"https://app.example.com/invite/[REDACTED]/accept\" component=bq"}`+"\n"+
+					`{"level":"warn","status": 403,"uri":"https://app.example.com/invite/[REDACTED]/accept"}`+"\n"+
+					`{"level":"warn","status_code":403,"uri":"https://app.example.com/invite/[REDACTED]/accept"}`+"\n"+
+					`level=warn err="permission denied" uri="https://app.example.com/invite/[REDACTED]/accept" component=bq`+"\n"+
+					`level=info status=200 uri="/v1/traces/`+hexSeg+`" component=bq`+"\n"+
+					`level=info status=200 uri="/api/v1/users/`+hcUUID+`/profile" component=bq`+"\n"+
+					`{"level":"info","status":200,"uri":"/v1/traces/`+hexSeg+`"}`+"\n"+
+					`{"level":"info","status": 200,"uri":"/v1/traces/`+hexSeg+`"}`+"\n"+
+					`level=info uri="https://example.com/api/webhooks/status" component=bq`+"\n"+
+					`level=info uri="https://example.com/api/webhooks/health" component=bq`+"\n"+
+					`level=info uri="/api/webhooks/status" component=bq`+"\n"+
+					`level=info uri="/v1/traces" component=bq`+"\n"+
+					`level=info uri="/api/v1/customers" component=bq`+"\n"+
+					`level=info uri="/orders/12345/items" component=bq`+"\n"+
+					`level=info uri="/services/health" component=bq`,
+			)
+		})
+
+		t.Run("finding2_postgresql_unix_socket_uris", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"postgresql_unix_socket_empty_host_and_percent_encoded_socket_passwords_masked",
+				"level=warn uri=postgresql://reader:PgSocketPass1@/metrics?host=/var/run/postgresql component=bq\n"+
+					"level=warn uri=postgresql://reader:PgSocketPass2@%2Fvar%2Frun%2Fpostgresql/metrics component=bq\n"+
+					`{"uri":"postgresql://reader:PgSocketPass3@/metrics?host=/var/run/postgresql"}`+"\n"+
+					`{"uri":"postgresql:\/\/reader:PgSocketPass4@\/metrics?host=\/var\/run\/postgresql"}`+"\n"+
+					`{"uri":"postgresql://reader:PgSocketPass5@%2Fvar%2Frun%2Fpostgresql/metrics"}`+"\n"+
+					`{"msg":"level=warn uri=\"postgresql://reader:PgSocketPass6@/metrics?host=/var/run/postgresql\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"postgresql://reader:PgSocketPass7@%2Fvar%2Frun%2Fpostgresql/metrics\" component=bq"}`+"\n"+
+					`level=warn uri="postgresql://reader:PgSocketPass8@:5432/metrics?host=/var/run/postgresql" component=bq`+"\n"+
+					`level=warn uri="postgresql://reader:PgSocketPass9@" component=bq`+"\n"+
+					"level=warn uri=postgresql://reader:PgSocketPass10@ component=bq\n"+
+					`level=warn uri="postgresql://reader:PgSocketPass11@$DB_HOST/metrics" component=bq`+"\n"+
+					`level=warn uri="postgresql://reader:PgSocketPass12@${DB_HOST}:5432/metrics" component=bq`+"\n"+
+					`level=warn uri="postgresql://reader:PgSocketPass13@_pg._tcp.local/metrics" component=bq`+"\n"+
+					"level=info uri=postgresql://reader:@/metrics?host=/var/run/postgresql component=bq\n"+
+					"level=info uri=postgresql://reader:@:5432/metrics?host=/var/run/postgresql component=bq\n"+
+					`level=info uri="postgresql://reader:@$DB_HOST/metrics" component=bq`+"\n"+
+					"level=info uri=postgresql://reader:@ component=bq\n",
+				"level=warn uri=postgresql://reader:[REDACTED]@/metrics?host=/var/run/postgresql component=bq\n"+
+					"level=warn uri=postgresql://reader:[REDACTED]@%2Fvar%2Frun%2Fpostgresql/metrics component=bq\n"+
+					`{"uri":"postgresql://reader:[REDACTED]@/metrics?host=/var/run/postgresql"}`+"\n"+
+					`{"uri":"postgresql:\/\/reader:[REDACTED]@\/metrics?host=\/var\/run\/postgresql"}`+"\n"+
+					`{"uri":"postgresql://reader:[REDACTED]@%2Fvar%2Frun%2Fpostgresql/metrics"}`+"\n"+
+					`{"msg":"level=warn uri=\"postgresql://reader:[REDACTED]@/metrics?host=/var/run/postgresql\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"postgresql://reader:[REDACTED]@%2Fvar%2Frun%2Fpostgresql/metrics\" component=bq"}`+"\n"+
+					`level=warn uri="postgresql://reader:[REDACTED]@:5432/metrics?host=/var/run/postgresql" component=bq`+"\n"+
+					`level=warn uri="postgresql://reader:[REDACTED]@"`+" component=bq\n"+
+					"level=warn uri=postgresql://reader:[REDACTED]@ component=bq\n"+
+					`level=warn uri="postgresql://reader:[REDACTED]@$DB_HOST/metrics" component=bq`+"\n"+
+					`level=warn uri="postgresql://reader:[REDACTED]@${DB_HOST}:5432/metrics" component=bq`+"\n"+
+					`level=warn uri="postgresql://reader:[REDACTED]@_pg._tcp.local/metrics" component=bq`+"\n"+
+					"level=info uri=postgresql://reader:@/metrics?host=/var/run/postgresql component=bq\n"+
+					"level=info uri=postgresql://reader:@:5432/metrics?host=/var/run/postgresql component=bq\n"+
+					`level=info uri="postgresql://reader:@$DB_HOST/metrics" component=bq`+"\n"+
+					"level=info uri=postgresql://reader:@ component=bq",
+			)
+		})
+
+		t.Run("finding3_percent_encoded_login_redirect_tokens", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"percent_encoded_and_double_encoded_redirect_tokens_masked_while_benign_redirects_preserved",
+				`level=warn uri="/accounts/login/?next=/cb%3Faccess_token%3DsecretTok99" component=bq`+"\n"+
+					`level=warn uri="/accounts/login/?next=/cb%3Faccess_token%3DsecretTok99%26state%3Dok" component=bq`+"\n"+
+					`level=warn uri="/accounts/login/?next=https%3A%2F%2Fapp.example.com%2Fcb%3Fcode%3Doauth_grant_123%26state%3Dok" component=bq`+"\n"+
+					`level=warn uri="/accounts/login/?next=/cb%253Faccess_token%253DdoubleEncTok99%2526state%253Dok" component=bq`+"\n"+
+					`level=warn uri="/accounts/login/?next=/cb%253Faccess_token%253DeyJhbGciOiJub25lIn0=%2526state%253Dok" component=bq`+"\n"+
+					`level=warn redirect_uri="https%3A%2F%2Fapp.example.com%2Fcb%3Faccess_token%3DsecretTok99%26state%3Dok" component=bq`+"\n"+
+					`level=warn redirect_uri="https://app.example.com/cb%23access_token=secretTok99" component=bq`+"\n"+
+					`level=warn uri="/accounts/login/?next=/cb%23access_token=secretTok99" component=bq`+"\n"+
+					`level=warn uri="%2Fcb%3Faccess_token%3DsecretTok99%26state%3Dok" component=bq`+"\n"+
+					`{"redirect_uri":"https%3A%2F%2Fapp.example.com%2Fcb%3Faccess_token%3DsecretTok99"}`+"\n"+
+					`{"msg":"level=warn redirect_uri=\"https%3A%2F%2Fapp.example.com%2Fcb%3Faccess_token%3DsecretTok99\" component=bq"}`+"\n"+
+					`{"uri":"/accounts/login/?next=/cb%3Faccess_token%3DsecretTok99%26state%3Dok"}`+"\n"+
+					`{"msg":"level=warn uri=\"/accounts/login/?next=/cb%3Faccess_token%3DsecretTok99%26state%3Dok\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"/accounts/login/?state=/cb%3Fcode%3Doauth_grant_123%26page%3D2\" component=bq"}`+"\n"+
+					`level=info uri="/accounts/login/?next=/dashboard" component=bq`+"\n"+
+					`level=info uri="/accounts/login/?next=/cb%3Fpage%3D2%26sort%3Dasc" component=bq`+"\n"+
+					`{"msg":"level=info uri=\"/accounts/login/?next=/cb%3Fpage%3D2\" component=bq"}`+"\n",
+				`level=warn uri="/accounts/login/?next=/cb%3Faccess_token%3D[REDACTED]" component=bq`+"\n"+
+					`level=warn uri="/accounts/login/?next=/cb%3Faccess_token%3D[REDACTED]%26state%3Dok" component=bq`+"\n"+
+					`level=warn uri="/accounts/login/?next=https%3A%2F%2Fapp.example.com%2Fcb%3Fcode%3D[REDACTED]%26state%3Dok" component=bq`+"\n"+
+					`level=warn uri="/accounts/login/?next=/cb%253Faccess_token%253D[REDACTED]%2526state%253Dok" component=bq`+"\n"+
+					`level=warn uri="/accounts/login/?next=/cb%253Faccess_token%253D[REDACTED]%2526state%253Dok" component=bq`+"\n"+
+					`level=warn redirect_uri="https%3A%2F%2Fapp.example.com%2Fcb%3Faccess_token%3D[REDACTED]%26state%3Dok" component=bq`+"\n"+
+					`level=warn redirect_uri="https://app.example.com/cb%23access_token=[REDACTED]" component=bq`+"\n"+
+					`level=warn uri="/accounts/login/?next=/cb%23access_token=[REDACTED]" component=bq`+"\n"+
+					`level=warn uri="%2Fcb%3Faccess_token%3D[REDACTED]%26state%3Dok" component=bq`+"\n"+
+					`{"redirect_uri":"https%3A%2F%2Fapp.example.com%2Fcb%3Faccess_token%3D[REDACTED]"}`+"\n"+
+					`{"msg":"level=warn redirect_uri=\"https%3A%2F%2Fapp.example.com%2Fcb%3Faccess_token%3D[REDACTED]\" component=bq"}`+"\n"+
+					`{"uri":"/accounts/login/?next=/cb%3Faccess_token%3D[REDACTED]%26state%3Dok"}`+"\n"+
+					`{"msg":"level=warn uri=\"/accounts/login/?next=/cb%3Faccess_token%3D[REDACTED]%26state%3Dok\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"/accounts/login/?state=/cb%3Fcode%3D[REDACTED]%26page%3D2\" component=bq"}`+"\n"+
+					`level=info uri="/accounts/login/?next=/dashboard" component=bq`+"\n"+
+					`level=info uri="/accounts/login/?next=/cb%3Fpage%3D2%26sort%3Dasc" component=bq`+"\n"+
+					`{"msg":"level=info uri=\"/accounts/login/?next=/cb%3Fpage%3D2\" component=bq"}`,
+			)
+		})
+
+		t.Run("smaller1_pin_comparison_failed_veto", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"pin_comparison_and_lookup_failed_veto_numeric_tokens_while_prompt_usage_preserved",
+				`level=warn msg="PIN comparison failed" rate_limit_remaining=4 tokens=581203`+"\n"+
+					`level=warn msg="PIN lookup failed" rate_limit_remaining=4 tokens=581203`+"\n"+
+					"level=info event=prompt_usage rate_limit_remaining=4 tokens=1500\n",
+				`level=warn msg="PIN comparison failed" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					`level=warn msg="PIN lookup failed" rate_limit_remaining=4 tokens=[REDACTED]`+"\n"+
+					"level=info event=prompt_usage rate_limit_remaining=4 tokens=1500",
+			)
+		})
+
+		t.Run("smaller2_repeated_question_marks_linear_scan", func(t *testing.T) {
+			in := `level=warn uri="/login?password=` + strings.Repeat("?", 2000) + `abc&state=ok" component=bq`
+			want := `level=warn uri="/login?password=[REDACTED]&state=ok" component=bq`
+			scanned := 0
+			origHook := testURLQueryParamScanBytesHook
+			testURLQueryParamScanBytesHook = func(n int) {
+				scanned += n
+			}
+			defer func() { testURLQueryParamScanBytesHook = origHook }()
+
+			got := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(in+"\n", nil, nil), "\r\n")
+			if got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+			if scanned <= 0 || scanned > len(in)*4 {
+				t.Fatalf("expected linear scan bytes in (0, %d], got %d", len(in)*4, scanned)
+			}
+		})
+
+		t.Run("smaller3_component_api_server_preserved_while_real_api_key_redacted", func(t *testing.T) {
+			realAPIKey := strings.Join([]string{"api", "9f8e7d6c5b4a"}, "-")
+			assertExactParity(
+				t,
+				"component_api_server_and_service_labels_preserved_while_opaque_api_tokens_redacted",
+				`level=info uri="/metrics?component=api-server&service=api-gateway&app=api-proxy" component=bq`+"\n"+
+					`level=info uri="/metrics?component=api-server-01&service=api-gateway-2" component=bq`+"\n"+
+					`{"uri":"/metrics?component=api-server&service=api-gateway"}`+"\n"+
+					`{"msg":"level=info uri=\"/metrics?component=api-server\" component=bq"}`+"\n"+
+					`level=warn uri="/metrics?x=`+realAPIKey+`&component=api-server" component=bq`+"\n",
+				`level=info uri="/metrics?component=api-server&service=api-gateway&app=api-proxy" component=bq`+"\n"+
+					`level=info uri="/metrics?component=api-server-01&service=api-gateway-2" component=bq`+"\n"+
+					`{"uri":"/metrics?component=api-server&service=api-gateway"}`+"\n"+
+					`{"msg":"level=info uri=\"/metrics?component=api-server\" component=bq"}`+"\n"+
+					`level=warn uri="/metrics?x=[REDACTED]&component=api-server" component=bq`,
+			)
+		})
+
+		t.Run("smaller4_semicolon_in_password_and_slash_influx_p_parity", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"semicolon_inside_password_and_slash_prefixed_influx_p_have_exact_direct_and_streaming_parity",
+				`level=warn uri="/login?password=blue;secret&lang=en" component=bq`+"\n"+
+					`level=warn uri="/login?password=blue;secret;more&lang=en" component=bq`+"\n"+
+					`level=warn uri="/login?password=abc;state=ok" component=bq`+"\n"+
+					`{"uri":"/login?password=blue\u003bsecret\u0026lang=en"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?password=blue;secret&lang=en\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?password=abc;state=ok\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?password=[REDACTED];secret&lang=en\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?password=[REDACTED]?secret&lang=en\" component=bq"}`+"\n"+
+					`level=warn uri="/login?password=[REDACTED];secret&lang=en" component=bq`+"\n"+
+					`level=warn uri="/login?password=[REDACTED]?secret&lang=en" component=bq`+"\n"+
+					`level=warn uri="/query?u=admin&p=/foo?bar&q=SELECT" component=bq`+"\n"+
+					`level=warn uri="/query?p=/foo?bar&u=admin&q=SELECT" component=bq`+"\n"+
+					`level=warn uri="/query?u=admin&p=/foo?bar=1&q=SELECT" component=bq`+"\n"+
+					`{"msg":"level=warn uri=\"/query?u=admin&p=/foo?bar&q=SELECT\" component=bq"}`+"\n"+
+					`level=warn uri="/redirect?p=/oauth/callback?code=oauth_grant_123&state=ok" component=bq`+"\n",
+				`level=warn uri="/login?password=[REDACTED]&lang=en" component=bq`+"\n"+
+					`level=warn uri="/login?password=[REDACTED]&lang=en" component=bq`+"\n"+
+					`level=warn uri="/login?password=[REDACTED];state=ok" component=bq`+"\n"+
+					`{"uri":"/login?password=[REDACTED]\u0026lang=en"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?password=[REDACTED]&lang=en\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?password=[REDACTED];state=ok\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?password=[REDACTED]&lang=en\" component=bq"}`+"\n"+
+					`{"msg":"level=warn uri=\"/login?password=[REDACTED]&lang=en\" component=bq"}`+"\n"+
+					`level=warn uri="/login?password=[REDACTED]&lang=en" component=bq`+"\n"+
+					`level=warn uri="/login?password=[REDACTED]&lang=en" component=bq`+"\n"+
+					`level=warn uri="/query?u=admin&p=[REDACTED]&q=SELECT" component=bq`+"\n"+
+					`level=warn uri="/query?p=[REDACTED]&u=admin&q=SELECT" component=bq`+"\n"+
+					`level=warn uri="/query?u=admin&p=[REDACTED]?bar=1&q=SELECT" component=bq`+"\n"+
+					`{"msg":"level=warn uri=\"/query?u=admin&p=[REDACTED]&q=SELECT\" component=bq"}`+"\n"+
+					`level=warn uri="/redirect?p=/oauth/callback?code=[REDACTED]&state=ok" component=bq`,
+			)
+		})
+
+		t.Run("smaller5_same_line_x_api_key_json_container", func(t *testing.T) {
+			trailingKey := strings.Join([]string{"sk", "live", "trailing998877"}, "_")
+			assertExactParity(
+				t,
+				"same_line_x_api_key_json_containers_preserved_while_nested_and_non_json_braced_secrets_redacted",
+				`X-Api-Key: {"healthy":true}`+"\n"+
+					`X-Api-Key: {"healthy":true} component=bq`+"\n"+
+					`X-Api-Key: {"healthy":true} `+trailingKey+"\n"+
+					`X-Api-Key: [{"healthy":true}]`+"\n"+
+					`X-Api-Key: [{"healthy":true}, "my_second_elem_api_key_12345"]`+"\n"+
+					`X-Api-Key: [["my_nested_elem_api_key_12345"]]`+"\n"+
+					`X-Api-Key: {"value":"my_wrapped_api_key_12345"}`+"\n"+
+					`{"msg":"X-Api-Key: {\"value\":\"my_wrapped_api_key_12345\"}","component":"bq"}`+"\n"+
+					`{"msg":"X-Api-Key: [{\"healthy\":true}, \"my_second_elem_api_key_12345\"]","component":"bq"}`+"\n"+
+					`{"msg":"X-Api-Key: [\"my_single_elem_api_key_12345\"]","component":"bq"}`+"\n"+
+					"X-Api-Key: []\n"+
+					"X-Api-Key: [1e-3,2e-3]\n"+
+					`X-Api-Key: {"api_key":"secret_val_99"}`+"\n"+
+					`X-Api-Key: [{"api_key":"secret_val_99"}]`+"\n"+
+					`X-Api-Key: {"a":my_unquoted_secret_123`+"\n"+
+					"X-Api-Key: {not_json_secret}\n"+
+					`X-Api-Key: {"not_a_kv_secret"}`+"\n"+
+					`{"msg":"X-Api-Key: {unclosed_secret","component":"bq"}`+"\n"+
+					`{"msg":"X-Api-Key: {\"healthy\":true}","component":"bq"}`+"\n",
+				`X-Api-Key: {"healthy":true}`+"\n"+
+					`X-Api-Key: {"healthy":true} component=bq`+"\n"+
+					`X-Api-Key: {"healthy":true} [REDACTED]`+"\n"+
+					`X-Api-Key: [{"healthy":true}]`+"\n"+
+					`X-Api-Key: [{"healthy":true}, "[REDACTED]"]`+"\n"+
+					`X-Api-Key: [["[REDACTED]"]]`+"\n"+
+					`X-Api-Key: {"value":"[REDACTED]"}`+"\n"+
+					`{"msg":"X-Api-Key: {\"value\":\"[REDACTED]\"}","component":"bq"}`+"\n"+
+					`{"msg":"X-Api-Key: [{\"healthy\":true}, \"[REDACTED]\"]","component":"bq"}`+"\n"+
+					`{"msg":"X-Api-Key: [\"[REDACTED]\"]","component":"bq"}`+"\n"+
+					"X-Api-Key: []\n"+
+					"X-Api-Key: [1e-3,2e-3]\n"+
+					`X-Api-Key: {"api_key":"[REDACTED]"}`+"\n"+
+					`X-Api-Key: [{"api_key":"[REDACTED]"}]`+"\n"+
+					"X-Api-Key: [REDACTED]\n"+
+					"X-Api-Key: [REDACTED]}\n"+
+					"X-Api-Key: [REDACTED]}\n"+
+					`{"msg":"X-Api-Key: [REDACTED]","component":"bq"}`+"\n"+
+					`{"msg":"X-Api-Key: {\"healthy\":true}","component":"bq"}`,
+			)
+		})
+
+		t.Run("smaller6_auth_status_401_403_scan_linear_time", func(t *testing.T) {
+			for _, tok := range []string{"port:401 ", "port:403 "} {
+				small := strings.Repeat(tok, 500) + `uri="/v1/traces/0123456789abcdef0123456789abcdef"`
+				large := strings.Repeat(tok, 2000) + `uri="/v1/traces/0123456789abcdef0123456789abcdef"`
+				if hasLineAuthHTTPStatus401Or403(small) || hasLineAuthHTTPStatus401Or403(large) {
+					t.Fatalf("unexpected auth status match for %q", tok)
+				}
+				const iters = 200
+				startSmall := time.Now()
+				for range iters {
+					if hasLineAuthHTTPStatus401Or403(small) {
+						t.Fatalf("unexpected auth status match for %q", tok)
+					}
+				}
+				dSmall := time.Since(startSmall)
+				startLarge := time.Now()
+				for range iters {
+					if hasLineAuthHTTPStatus401Or403(large) {
+						t.Fatalf("unexpected auth status match for %q", tok)
+					}
+				}
+				dLarge := time.Since(startLarge)
+				t.Logf("hasLineAuthHTTPStatus401Or403(%q): n=500=%v n=2000=%v (ratio=%.2fx)", tok, dSmall/iters, dLarge/iters, float64(dLarge)/float64(max(dSmall, time.Nanosecond)))
+				// 4x input must remain well below quadratic (16x) even under -race.
+				if dLarge > max(dSmall*10, 50*time.Millisecond) {
+					t.Fatalf("hasLineAuthHTTPStatus401Or403(%q) exceeded linear bound: n=500=%v n=2000=%v", tok, dSmall, dLarge)
+				}
+				sanSmall := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(small+"\n", nil, nil), "\r\n")
+				sanLarge := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(large+"\n", nil, nil), "\r\n")
+				if sanSmall != small || sanLarge != large {
+					t.Fatalf("expected benign %q line to remain preserved", tok)
+				}
+			}
+		})
+	})
 }
 
 var raceDetectorEnabled = func() bool {
