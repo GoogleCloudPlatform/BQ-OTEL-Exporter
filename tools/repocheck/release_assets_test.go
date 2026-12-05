@@ -10868,7 +10868,38 @@ func substituteFrozenSingleDollarVars(line string, callArgs []string, env makeVa
 			case !hasArgs && !strings.ContainsAny(trimmedInner, " \t,:$"):
 				b.WriteString(expandVarInFreezeEnv(trimmedInner, line[i:j+1]))
 			case !hasArgs && !strings.ContainsAny(trimmedInner, " \t,:"):
-				// Computed `$($(X))`: handled by freezeImmediateTemplateDef queue/dynamic scan.
+				// Computed `$($(V))` inline inside a rule/assignment line (or
+				// nested at depth > 0): resolve the inner var name against env
+				// while leaving top-level standalone `$($(PROFILE)_FLAGS)` to
+				// freezeImmediateTemplateDef's queue/dynamic scan.
+				if !bareSimpleRef && (depth > 0 || trimmedWhole != line[i:j+1]) {
+					rawName := strings.TrimSpace(substituteSingleDollarMakeCallArgs(trimmedInner, callArgs))
+					switch {
+					case env == nil:
+						if useCLIPlaceholder {
+							b.WriteString(frozenCLIPlaceholder)
+						}
+					case useCLIPlaceholder && hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(rawName, env)):
+						b.WriteString(frozenCLIPlaceholder)
+					default:
+						expName, uN, ovN := expandMakeVarsChecked(rawName, env, depth+1, false)
+						if uN || ovN {
+							if useCLIPlaceholder {
+								b.WriteString(frozenCLIPlaceholder)
+							} else if defN, defU, defOv := expandMakeVarsChecked(rawName, env, depth+1, true); !defU && !defOv {
+								expName = strings.TrimSpace(defN)
+								if expName != "" && !strings.ContainsAny(expName, " \t,:$") {
+									b.WriteString(expandVarInFreezeEnv(expName, "$("+expName+")"))
+								}
+							}
+						} else {
+							expName = strings.TrimSpace(expName)
+							if expName != "" && !strings.ContainsAny(expName, " \t,:$") {
+								b.WriteString(expandVarInFreezeEnv(expName, "$("+expName+")"))
+							}
+						}
+					}
+				}
 			case hasArgs && head == "eval":
 				// Already evaluated at freeze time.
 			case hasArgs && head == "call":
@@ -29740,6 +29771,10 @@ func TestIssue254MakeAndShellEdgeCases(t *testing.T) {
 				name: "eval_prepass_multi_candidate_assignment_updates_local_vt_goflags",
 				mf:   "override TARGET := lint\nNEW_VAL := test\ndefine TPL\noverride TARGET := $(NEW_VAL)\n$$(TARGET): export GOFLAGS := -short\nendef\n$(eval $(TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
+			{
+				name: "eval_prepass_inline_computed_var_ref_goflags_before_local_override",
+				mf:   "override V := TARGET\nTARGET := test\ndefine TPL\noverride TARGET := lint\n$($(V)): export GOFLAGS := -short\nendef\n$(eval $(TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
 		} {
 			if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
 				t.Fatalf("%s failed open (expected GOFLAGS detection)", tc.name)
@@ -29766,6 +29801,14 @@ func TestIssue254MakeAndShellEdgeCases(t *testing.T) {
 				name: "builtin_call_addprefix_precedence_over_override_user_var",
 				mf:   "override addprefix = lint\nSAVED := $(call addprefix,te,st): ; @echo OVERRIDDEN\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(SAVED))\n",
 			},
+			{
+				name: "eval_prepass_inline_computed_var_ref_overrides_test_before_local_override",
+				mf:   "override V := TARGET\nTARGET := test\ndefine TPL\noverride TARGET := lint\n$($(V)):\n\t@echo OVERRIDDEN_SKIP\nendef\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(TPL))\n",
+			},
+			{
+				name: "frozen_inline_computed_var_ref_overrides_test",
+				mf:   "override V := TARGET\nTARGET := test\nSAVED := $($(V)): ; @echo OVERRIDDEN_SKIP\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(SAVED))\n",
+			},
 		} {
 			if got, _ := makefileTargetRecipeLines(tc.mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
 				t.Fatalf("%s failed open (expected override rejection): got=%v", tc.name, got)
@@ -29776,6 +29819,12 @@ func TestIssue254MakeAndShellEdgeCases(t *testing.T) {
 		mfUnanimousOverrideDead := "override MODE := prod\ndefine TPL\nifeq ($(MODE),debug)\nexport GOFLAGS := -short\nendif\nendef\n$(eval $(TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
 		if makefileSetsGOFLAGSForTarget(mfUnanimousOverrideDead, "test") {
 			t.Fatal("unanimous override MODE := prod single-dollar ifeq ($(MODE),debug) falsely reported GOFLAGS")
+		}
+
+		// Positive control: override-protected inline computed `$($(V))` targeting `lint` stays accepted.
+		mfOverrideComputedSafe := "override V := TARGET\noverride TARGET := lint\nSAVED := $($(V)): ; @echo LINT_ONLY\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(SAVED))\n"
+		if got, ok := makefileTargetRecipeLines(mfOverrideComputedSafe, "test"); !ok || !makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+			t.Fatalf("override-protected inline $($(V)) targeting lint falsely rejected test: ok=%v got=%v", ok, got)
 		}
 
 		// [P1-4] & [P1-5] Shell counterexamples.
