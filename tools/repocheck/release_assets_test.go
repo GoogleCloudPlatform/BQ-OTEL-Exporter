@@ -18149,51 +18149,114 @@ func shellDeclaredVarNames(args []string) []string {
 	return out
 }
 
-// shellWordsFunctionBypassWrapper inspects a raw shell command word slice
-// (before wrapper stripping) and returns the first function-bypassing Bash
-// wrapper (`"builtin"` or `"command"`, skipping leading condition keywords,
-// redirections, env assignments, and `time` prefixes), or `""` if the command
-// dispatches normally through shell functions.
-func shellWordsFunctionBypassWrapper(words []string) string {
-	for len(words) > 0 {
-		prevLen := len(words)
-		prevFirst := words[0]
-		words = stripLeadingShellConditionKeywords(words)
-		words = stripLeadingShellRedirections(words)
-		if len(words) > 0 && isShellEnvAssignment(words[0]) {
-			words = words[1:]
+// shellWordsBypassWrapperCall inspects a raw shell command word slice (with
+// optional parallel rawWords, before wrapper stripping) and returns the first
+// function-bypassing Bash wrapper (`"builtin"` or `"command"`, skipping leading
+// condition keywords, redirections, env assignments, and `time` prefixes) along
+// with ALL remaining words immediately following that wrapper (preserving flags
+// such as `-p` and the wrapped command head word for passthrough shadowing
+// functions like `command() { "$@"; }`).
+func shellWordsBypassWrapperCall(words, rawWords []string) (wrapper string, wrapArgs, wrapRawArgs []string) {
+	hasRaw := len(rawWords) == len(words)
+	idx := 0
+	for idx < len(words) {
+		rem := words[idx:]
+		prevLen := len(rem)
+		prevFirst := rem[0]
+		if stripped := stripLeadingShellConditionKeywords(rem); len(stripped) < len(rem) {
+			idx += len(rem) - len(stripped)
 			continue
 		}
-		if len(words) == 0 {
-			return ""
+		if stripped := stripLeadingShellRedirections(rem); len(stripped) < len(rem) {
+			idx += len(rem) - len(stripped)
+			continue
 		}
-		switch words[0] {
-		case "builtin":
-			return "builtin"
-		case "command":
-			return "command"
+		if isShellEnvAssignment(rem[0]) {
+			idx++
+			continue
+		}
+		switch rem[0] {
+		case "builtin", "command":
+			var rArgs []string
+			if hasRaw {
+				rArgs = rawWords[idx+1:]
+			}
+			return rem[0], words[idx+1:], rArgs
 		case "time":
-			words = words[1:]
-			for len(words) > 0 && strings.HasPrefix(words[0], "-") {
-				if words[0] == "--" {
-					words = words[1:]
+			idx++
+			for idx < len(words) && strings.HasPrefix(words[idx], "-") {
+				if words[idx] == "--" {
+					idx++
 					break
 				}
-				words = words[1:]
+				idx++
 			}
 			continue
 		}
-		if len(words) == prevLen && words[0] == prevFirst {
+		if len(rem) == prevLen && rem[0] == prevFirst {
 			break
 		}
 	}
-	return ""
+	return "", nil, nil
+}
+
+// shellCommandBypassWrapperCall inspects cmd (before wrapper stripping) and
+// returns the leading function-bypassing wrapper (`"builtin"` or `"command"`)
+// together with all non-redirection tokens immediately following that wrapper
+// (preserving wrapper flags and the target head word).
+func shellCommandBypassWrapperCall(cmd string) (wrapper string, wrapArgs, wrapRawArgs []string, ok bool) {
+	toks := shellTokens(cmd)
+	if len(toks) == 0 {
+		return "", nil, nil, true
+	}
+	words := make([]string, len(toks))
+	for i, t := range toks {
+		words[i] = t.text
+	}
+	idx := 0
+	for idx < len(words) {
+		rem := words[idx:]
+		prevLen := len(rem)
+		prevFirst := rem[0]
+		if stripped := stripLeadingShellConditionKeywords(rem); len(stripped) < len(rem) {
+			idx += len(rem) - len(stripped)
+			continue
+		}
+		if stripped := stripLeadingShellRedirections(rem); len(stripped) < len(rem) {
+			idx += len(rem) - len(stripped)
+			continue
+		}
+		if isShellEnvAssignment(rem[0]) {
+			idx++
+			continue
+		}
+		switch rem[0] {
+		case "builtin", "command":
+			args, rawArgs, argsOK := stripShellRedirectionTokensWithRaw(toks[idx+1:])
+			return rem[0], args, rawArgs, argsOK
+		case "time":
+			idx++
+			for idx < len(words) && strings.HasPrefix(words[idx], "-") {
+				if words[idx] == "--" {
+					idx++
+					break
+				}
+				idx++
+			}
+			continue
+		}
+		if len(rem) == prevLen && rem[0] == prevFirst {
+			break
+		}
+	}
+	return "", nil, nil, true
 }
 
 // shellCommandFunctionBypassWrapper reports the leading function-bypassing
 // wrapper (`"builtin"` or `"command"`) on cmd, or `""` if none is present.
 func shellCommandFunctionBypassWrapper(cmd string) string {
-	return shellWordsFunctionBypassWrapper(shellWords(cmd))
+	w, _, _, _ := shellCommandBypassWrapperCall(cmd)
+	return w
 }
 
 // printfVarWriteArgIndices parses a Bash `printf` format string and returns
@@ -18577,7 +18640,7 @@ func resolveShellForwardedArgs(templateArgs, callerArgs []string, shiftOffset in
 	return out
 }
 
-func resolveShellPositionalForwardWithRawIFS(fwd shellPositionalForward, callerArgs, callerRawArgs []string, callerIFS shellIFSState) ([]string, []string, string, bool) {
+func resolveShellPositionalForwardWithRawIFS(fwd shellPositionalForward, callerArgs, callerRawArgs []string, callerIFS shellIFSState) ([]string, []string, string, []string, []string, bool) {
 	effIFS := callerIFS
 	if fwd.hasLocalIFS {
 		effIFS = fwd.localIFS
@@ -18675,18 +18738,22 @@ func resolveShellPositionalForwardWithRawIFS(fwd shellPositionalForward, callerA
 		rawWords = append(rawWords, argRawWords...)
 	}
 	if len(words) == 0 {
-		return nil, nil, fwd.bypassWrapper, unknownIFSSplit
+		return nil, nil, fwd.bypassWrapper, nil, nil, unknownIFSSplit
 	}
 	bypassWrapper := fwd.bypassWrapper
-	if bypassWrapper == "" {
-		bypassWrapper = shellWordsFunctionBypassWrapper(words)
+	var bypassArgs, bypassRawArgs []string
+	if bypassWrapper != "" {
+		bypassArgs = words
+		bypassRawArgs = rawWords
+	} else {
+		bypassWrapper, bypassArgs, bypassRawArgs = shellWordsBypassWrapperCall(words, rawWords)
 	}
 	unwrapped := stripShellCommandWrappers(words)
 	drop := len(words) - len(unwrapped)
 	if drop < 0 || drop > len(rawWords) {
-		return unwrapped, nil, bypassWrapper, unknownIFSSplit
+		return unwrapped, nil, bypassWrapper, bypassArgs, bypassRawArgs, unknownIFSSplit
 	}
-	return unwrapped, rawWords[drop:], bypassWrapper, unknownIFSSplit
+	return unwrapped, rawWords[drop:], bypassWrapper, bypassArgs, bypassRawArgs, unknownIFSSplit
 }
 
 func stripShellEvalTokens(toks []shellToken) ([]string, bool) {
@@ -20518,7 +20585,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 			}
 			otherFwdNoLocal := otherFwd
 			otherFwdNoLocal.hasLocalIFS = false
-			fwdWords, _, bypassWrapper, unknownSplit := resolveShellPositionalForwardWithRawIFS(otherFwdNoLocal, curArgs, nil, effIFS)
+			fwdWords, _, bypassWrapper, bypassArgs, _, unknownSplit := resolveShellPositionalForwardWithRawIFS(otherFwdNoLocal, curArgs, nil, effIFS)
 			if unknownSplit {
 				return shellIFSState{known: false}
 			}
@@ -20526,7 +20593,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				continue
 			}
 			if bypassWrapper != "" && definedFuncs[bypassWrapper] {
-				if funcMutatesGlobalIFS[bypassWrapper] || (allowProbe && calleeMutatesGlobalIFS(bypassWrapper, fwdWords, effIFS)) {
+				if funcMutatesGlobalIFS[bypassWrapper] || (allowProbe && calleeMutatesGlobalIFS(bypassWrapper, bypassArgs, effIFS)) {
 					return shellIFSState{known: false}
 				}
 				continue
@@ -20601,7 +20668,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				effIFS := resolveEffectiveIFSForSite(cur.name, cur.args, cur.ifs, fwd.hasLocalIFS, fwd.localIFS, fwd.stmtIdx, fwd.localIFSStmtIdx, fwd.loopIDs, targetVar != "IFS")
 				fwdNoLocal := fwd
 				fwdNoLocal.hasLocalIFS = false
-				fwdWords, _, bypassWrapper, unknownIFSSplit := resolveShellPositionalForwardWithRawIFS(fwdNoLocal, cur.args, nil, effIFS)
+				fwdWords, _, bypassWrapper, bypassArgs, _, unknownIFSSplit := resolveShellPositionalForwardWithRawIFS(fwdNoLocal, cur.args, nil, effIFS)
 				if unknownIFSSplit {
 					return true
 				}
@@ -20609,7 +20676,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					continue
 				}
 				if bypassWrapper != "" && definedFuncs[bypassWrapper] {
-					queue = append(queue, mutFrame{name: bypassWrapper, args: fwdWords, ifs: effIFS})
+					queue = append(queue, mutFrame{name: bypassWrapper, args: bypassArgs, ifs: effIFS})
 					continue
 				}
 				fwdHead := fwdWords[0]
@@ -20803,15 +20870,18 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 						capturedStatusVar = ""
 					}
 				}
-				subBypass := shellCommandFunctionBypassWrapper(subBody)
+				subBypass, subBypassArgs, subBypassRawArgs, subBypassOK := shellCommandBypassWrapperCall(subBody)
 				if subBypass != "" && definedFuncs[subBypass] {
-					if callReachesExecModeIFS(subBypass, subArgs, subRawArgs, depth+1, exitOnly && curIdx == 0, exitOnly, callIFS) {
+					if !subBypassOK {
 						return true
 					}
-					if capturedStatusVar != "" && callCanMutateVarIFS(subBypass, subArgs, capturedStatusVar, callIFS) {
+					if callReachesExecModeIFS(subBypass, subBypassArgs, subBypassRawArgs, depth+1, exitOnly && curIdx == 0, exitOnly, callIFS) {
+						return true
+					}
+					if capturedStatusVar != "" && callCanMutateVarIFS(subBypass, subBypassArgs, capturedStatusVar, callIFS) {
 						capturedStatusVar = ""
 					}
-					if calleeMutatesGlobalIFS(subBypass, subArgs, callIFS) {
+					if calleeMutatesGlobalIFS(subBypass, subBypassArgs, callIFS) {
 						trapIFS = shellIFSState{known: false}
 					}
 					continue
@@ -20921,9 +20991,9 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 						return true
 					}
 				}
-				subBypass := shellCommandFunctionBypassWrapper(subBody)
+				subBypass, subBypassArgs, subBypassRawArgs, subBypassOK := shellCommandBypassWrapperCall(subBody)
 				if subBypass != "" && definedFuncs[subBypass] {
-					if callReachesExecMode(subBypass, subArgs, subRawArgs, depth+1, false, false) {
+					if !subBypassOK || callReachesExecMode(subBypass, subBypassArgs, subBypassRawArgs, depth+1, false, false) {
 						return true
 					}
 					continue
@@ -21045,7 +21115,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				nextIFS := resolveEffectiveIFSForSite(cur.name, cur.args, cur.ifs, fwd.hasLocalIFS, fwd.localIFS, fwd.stmtIdx, fwd.localIFSStmtIdx, fwd.loopIDs, true)
 				fwdNoLocal := fwd
 				fwdNoLocal.hasLocalIFS = false
-				fwdWords, fwdRawWords, bypassWrapper, unknownIFSSplit := resolveShellPositionalForwardWithRawIFS(fwdNoLocal, cur.args, cur.rawArgs, nextIFS)
+				fwdWords, fwdRawWords, bypassWrapper, bypassArgs, bypassRawArgs, unknownIFSSplit := resolveShellPositionalForwardWithRawIFS(fwdNoLocal, cur.args, cur.rawArgs, nextIFS)
 				if unknownIFSSplit {
 					return true
 				}
@@ -21053,7 +21123,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					continue
 				}
 				if bypassWrapper != "" && definedFuncs[bypassWrapper] {
-					queue = append(queue, callFrame{name: bypassWrapper, args: fwdWords, rawArgs: fwdRawWords, ifs: nextIFS})
+					queue = append(queue, callFrame{name: bypassWrapper, args: bypassArgs, rawArgs: bypassRawArgs, ifs: nextIFS})
 					continue
 				}
 				fwdHead := fwdWords[0]
@@ -21273,7 +21343,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				effIFS := resolveEffectiveIFSForSite(cur.name, cur.args, curIFS, fwd.hasLocalIFS, fwd.localIFS, fwd.stmtIdx, fwd.localIFSStmtIdx, fwd.loopIDs, true)
 				fwdNoLocal := fwd
 				fwdNoLocal.hasLocalIFS = false
-				fwdWords, _, bypassWrapper, unknownIFSSplit := resolveShellPositionalForwardWithRawIFS(fwdNoLocal, cur.args, nil, effIFS)
+				fwdWords, _, bypassWrapper, bypassArgs, _, unknownIFSSplit := resolveShellPositionalForwardWithRawIFS(fwdNoLocal, cur.args, nil, effIFS)
 				if unknownIFSSplit {
 					taintAllTrackedShellVars()
 					continue
@@ -21282,7 +21352,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					continue
 				}
 				if bypassWrapper != "" && definedFuncs[bypassWrapper] {
-					queue = append(queue, taintFrame{name: bypassWrapper, args: fwdWords})
+					queue = append(queue, taintFrame{name: bypassWrapper, args: bypassArgs})
 					continue
 				}
 				fwdHead := fwdWords[0]
@@ -21977,13 +22047,22 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 									csLocalIFSStmtIdx = funcCmdCount[caller]
 								}
 								calleeName := head
-								if bw := shellCommandFunctionBypassWrapper(body); bw != "" {
+								csArgs := cmdArgs
+								csRawArgs := cmdRawArgs
+								if bw, bwArgs, bwRawArgs, bwOK := shellCommandBypassWrapperCall(body); bw != "" {
 									calleeName = bw
+									if bwOK {
+										csArgs = bwArgs
+										csRawArgs = bwRawArgs
+									} else {
+										csArgs = nil
+										csRawArgs = nil
+									}
 								}
 								funcCallSites[caller] = append(funcCallSites[caller], shellFuncCallSite{
 									callee:             calleeName,
-									args:               cmdArgs,
-									rawArgs:            cmdRawArgs,
+									args:               csArgs,
+									rawArgs:            csRawArgs,
 									shiftOffset:        funcShiftCount[caller],
 									hasLocalIFS:        csHasIFS,
 									localIFS:           csLocalIFS,
@@ -22177,15 +22256,29 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 													}
 												}
 												calleeName := effHead
-												if bw := shellCommandFunctionBypassWrapper(body); bw != "" {
+												csArgs := effArgs
+												csRawArgs := effRawArgs
+												if bw, bwArgs, bwRawArgs, bwOK := shellCommandBypassWrapperCall(body); bw != "" {
 													calleeName = bw
-												} else if bw := shellWordsFunctionBypassWrapper(allEff); bw != "" {
-													calleeName = bw
+													if bwOK {
+														csArgs = bwArgs
+														csRawArgs = bwRawArgs
+													} else {
+														csArgs = nil
+														csRawArgs = nil
+													}
+												} else {
+													allEffRaw := append([]string{""}, cmdRawArgs...)
+													if bw, bwArgs, bwRawArgs := shellWordsBypassWrapperCall(allEff, allEffRaw); bw != "" {
+														calleeName = bw
+														csArgs = bwArgs
+														csRawArgs = bwRawArgs
+													}
 												}
 												funcCallSites[caller] = append(funcCallSites[caller], shellFuncCallSite{
 													callee:             calleeName,
-													args:               effArgs,
-													rawArgs:            effRawArgs,
+													args:               csArgs,
+													rawArgs:            csRawArgs,
 													shiftOffset:        funcShiftCount[caller],
 													hasLocalIFS:        funcHasIFS[caller],
 													localIFS:           funcCurIFS[caller],
@@ -22208,18 +22301,32 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 													csLocalIFSStmtIdx = funcCmdCount[caller]
 												}
 												calleeName := effHead
+												csArgs := effArgs
+												csRawArgs := effRawArgs
 												isBypassed := false
-												if bw := shellCommandFunctionBypassWrapper(body); bw != "" {
+												if bw, bwArgs, bwRawArgs, bwOK := shellCommandBypassWrapperCall(body); bw != "" {
 													calleeName = bw
 													isBypassed = true
-												} else if bw := shellWordsFunctionBypassWrapper(allEff); bw != "" {
-													calleeName = bw
-													isBypassed = true
+													if bwOK {
+														csArgs = bwArgs
+														csRawArgs = bwRawArgs
+													} else {
+														csArgs = nil
+														csRawArgs = nil
+													}
+												} else {
+													allEffRaw := append([]string{""}, cmdRawArgs...)
+													if bw, bwArgs, bwRawArgs := shellWordsBypassWrapperCall(allEff, allEffRaw); bw != "" {
+														calleeName = bw
+														isBypassed = true
+														csArgs = bwArgs
+														csRawArgs = bwRawArgs
+													}
 												}
 												funcCallSites[caller] = append(funcCallSites[caller], shellFuncCallSite{
 													callee:             calleeName,
-													args:               effArgs,
-													rawArgs:            effRawArgs,
+													args:               csArgs,
+													rawArgs:            csRawArgs,
 													shiftOffset:        funcShiftCount[caller],
 													hasLocalIFS:        csHasIFS,
 													localIFS:           csLocalIFS,
@@ -22248,15 +22355,24 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 									csLocalIFSStmtIdx = funcCmdCount[caller]
 								}
 								calleeName := head
+								csArgs := cmdArgs
+								csRawArgs := cmdRawArgs
 								isBypassed := false
-								if bw := shellCommandFunctionBypassWrapper(body); bw != "" {
+								if bw, bwArgs, bwRawArgs, bwOK := shellCommandBypassWrapperCall(body); bw != "" {
 									calleeName = bw
 									isBypassed = true
+									if bwOK {
+										csArgs = bwArgs
+										csRawArgs = bwRawArgs
+									} else {
+										csArgs = nil
+										csRawArgs = nil
+									}
 								}
 								funcCallSites[caller] = append(funcCallSites[caller], shellFuncCallSite{
 									callee:             calleeName,
-									args:               cmdArgs,
-									rawArgs:            cmdRawArgs,
+									args:               csArgs,
+									rawArgs:            csRawArgs,
 									shiftOffset:        funcShiftCount[caller],
 									hasLocalIFS:        csHasIFS,
 									localIFS:           csLocalIFS,
@@ -22386,11 +22502,13 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 							effHead := resolvedHead
 							effArgs := cmdArgs
 							effRawArgs := cmdRawArgs
-							effBypass := shellCommandFunctionBypassWrapper(body)
+							effBypass, effBypassArgs, effBypassRawArgs, effBypassOK := shellCommandBypassWrapperCall(body)
 							if resolvedHead != head {
 								allEff := append([]string{resolvedHead}, cmdArgs...)
 								if effBypass == "" {
-									effBypass = shellWordsFunctionBypassWrapper(allEff)
+									allEffRaw := append([]string{""}, cmdRawArgs...)
+									effBypass, effBypassArgs, effBypassRawArgs = shellWordsBypassWrapperCall(allEff, allEffRaw)
+									effBypassOK = argsOK
 								}
 								unwrappedEff := stripShellCommandWrappers(allEff)
 								if len(unwrappedEff) == 0 {
@@ -22467,9 +22585,15 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 							}
 							if effHead != "" {
 								dispatchHead := effHead
+								dispatchArgs := effArgs
+								dispatchRawArgs := effRawArgs
+								dispatchArgsOK := argsOK
 								if effBypass != "" {
 									if definedFuncs[effBypass] {
 										dispatchHead = effBypass
+										dispatchArgs = effBypassArgs
+										dispatchRawArgs = effBypassRawArgs
+										dispatchArgsOK = effBypassOK
 									} else {
 										dispatchHead = ""
 									}
@@ -22479,16 +22603,16 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 									if inlineIFS, hasInline := extractInlineLeadingShellIFS(body); hasInline {
 										callIFS = inlineIFS
 									}
-									taintVarsMutatedByCall(dispatchHead, effArgs)
-									if !argsOK || callReachesExecModeIFS(dispatchHead, effArgs, effRawArgs, 0, false, false, callIFS) {
-										if !argsOK && (execFuncs[dispatchHead] || dirChangeFuncs[dispatchHead] || len(funcPositionalForwards[dispatchHead]) > 0 || funcHasDynamicHead[dispatchHead] || len(funcCallSites[dispatchHead]) > 0) {
+									taintVarsMutatedByCall(dispatchHead, dispatchArgs)
+									if !dispatchArgsOK || callReachesExecModeIFS(dispatchHead, dispatchArgs, dispatchRawArgs, 0, false, false, callIFS) {
+										if !dispatchArgsOK && (execFuncs[dispatchHead] || dirChangeFuncs[dispatchHead] || len(funcPositionalForwards[dispatchHead]) > 0 || funcHasDynamicHead[dispatchHead] || len(funcCallSites[dispatchHead]) > 0) {
 											return false, nil
 										}
-										if argsOK {
+										if dispatchArgsOK {
 											return false, nil
 										}
 									}
-									if calleeMutatesGlobalIFS(dispatchHead, effArgs, callIFS) {
+									if calleeMutatesGlobalIFS(dispatchHead, dispatchArgs, callIFS) {
 										curIFS = shellIFSState{known: false}
 									}
 								}
@@ -32154,6 +32278,30 @@ func TestIssue258MakeAndShellEdgeCases(t *testing.T) {
 				name:   "dynamic_printf_format_in_helper_mutates_ifs_rejected",
 				script: "h() { local f='hello%n'; printf \"$f\" IFS >/dev/null; }\nrun() { local IFS=,; h; $1; }\nrun \"exit50\"\ngo test -race -cover -count=1 -timeout=25m ./...\n",
 			},
+			{
+				name:   "passthrough_command_wrapper_top_level_finish_rejected",
+				script: "finish() { exec true; }\ncommand() { \"$@\"; }\ncommand finish\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "passthrough_command_wrapper_inside_helper_finish_rejected",
+				script: "finish() { exec true; }\ncommand() { \"$@\"; }\nf() { command finish; }\nf\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "passthrough_command_wrapper_inside_eval_finish_rejected",
+				script: "finish() { exec true; }\ncommand() { \"$@\"; }\neval 'command finish'\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "passthrough_command_wrapper_inside_exit_trap_clobbers_rc_rejected",
+				script: "zero_rc() { rc=0; }\ncommand() { \"$@\"; }\ntrap 'rc=$?; command zero_rc; exit \"$rc\"' EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "passthrough_builtin_wrapper_top_level_finish_rejected",
+				script: "finish() { exec true; }\nbuiltin() { \"$@\"; }\nbuiltin finish\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "passthrough_command_wrapper_with_dash_p_flag_finish_rejected",
+				script: "finish() { exec true; }\ncommand() { shift; \"$@\"; }\ncommand -p finish\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
 		} {
 			ok, err := activeShellHasMatchingGoTest(tc.script, pred)
 			if err != nil {
@@ -32164,7 +32312,8 @@ func TestIssue258MakeAndShellEdgeCases(t *testing.T) {
 			}
 		}
 
-		// [P1-4] Positive controls: unshadowed `command` / `builtin` bypasses shadowed target in `"$@"`, `eval`, and `trap`.
+		// [P1-4] Positive controls: unshadowed `command` / `builtin` bypasses shadowed target in `"$@"`, `eval`, and `trap`,
+		// and passthrough `command() { "$@"; }` calling safe `echo` stays accepted.
 		for _, tc := range []struct {
 			name   string
 			script string
@@ -32180,6 +32329,10 @@ func TestIssue258MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name:   "unshadowed_command_bypasses_shadowed_echo_in_exit_trap_accepted",
 				script: "echo() { exec true; }\ntrap 'rc=$?; command echo hi; exit \"$rc\"' EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "passthrough_command_wrapper_safe_echo_accepted",
+				script: "command() { \"$@\"; }\ncommand echo hi\ngo test -race -cover -count=1 -timeout=25m ./...\n",
 			},
 		} {
 			ok, err := activeShellHasMatchingGoTest(tc.script, pred)
