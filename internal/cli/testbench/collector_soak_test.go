@@ -74963,21 +74963,55 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller2_repeated_question_marks_linear_scan", func(t *testing.T) {
-			in := `level=warn uri="/login?password=` + strings.Repeat("?", 2000) + `abc&state=ok" component=bq`
-			want := `level=warn uri="/login?password=[REDACTED]&state=ok" component=bq`
-			scanned := 0
-			origHook := testURLQueryParamScanBytesHook
-			testURLQueryParamScanBytesHook = func(n int) {
-				scanned += n
-			}
-			defer func() { testURLQueryParamScanBytesHook = origHook }()
+			// Check both an uppercase prefix ("A", catching strings.ToLower O(n^2)
+			// allocations) and a lowercase prefix ("a", catching O(n^2) byte scans via
+			// testURLQueryParamScanBytesHook inside hasHTTPURLPrefixFold).
+			for _, lead := range []string{"A", "a"} {
+				rawVal := "/login?password=" + lead + strings.Repeat("?", 4000) + "abc&state=ok"
+				in := `level=warn uri="` + rawVal + `" component=bq`
+				want := `level=warn uri="/login?password=[REDACTED]&state=ok" component=bq`
+				scanned := 0
+				origHook := testURLQueryParamScanBytesHook
+				testURLQueryParamScanBytesHook = func(n int) {
+					scanned += n
+				}
+				got := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(in+"\n", nil, nil), "\r\n")
+				testURLQueryParamScanBytesHook = origHook
+				if got != want {
+					t.Fatalf("lead=%q: got %q, want %q", lead, got, want)
+				}
+				// Each '?' examines at most 12 prefix bytes + 1 loop byte = ~13n, well
+				// below quadratic (~8,000,000 bytes for 4000 '?').
+				if scanned <= 0 || scanned > len(in)*20 {
+					t.Fatalf("lead=%q: expected linear scan bytes in (0, %d], got %d", lead, len(in)*20, scanned)
+				}
 
-			got := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(in+"\n", nil, nil), "\r\n")
-			if got != want {
-				t.Fatalf("got %q, want %q", got, want)
-			}
-			if scanned <= 0 || scanned > len(in)*4 {
-				t.Fatalf("expected linear scan bytes in (0, %d], got %d", len(in)*4, scanned)
+				var minAllocBytes uint64 = math.MaxUint64
+				var minMallocs uint64 = math.MaxUint64
+				for range 3 {
+					var mBefore, mAfter runtime.MemStats
+					runtime.ReadMemStats(&mBefore)
+					emitted := 0
+					appendSensitiveURLQueryParamSpans(rawVal, 0, func(_, _ int) {
+						emitted++
+					})
+					runtime.ReadMemStats(&mAfter)
+					if emitted != 1 {
+						t.Fatalf("lead=%q: expected 1 redacted span, got %d", lead, emitted)
+					}
+					allocBytes := mAfter.TotalAlloc - mBefore.TotalAlloc
+					mallocs := mAfter.Mallocs - mBefore.Mallocs
+					if allocBytes < minAllocBytes {
+						minAllocBytes = allocBytes
+					}
+					if mallocs < minMallocs {
+						minMallocs = mallocs
+					}
+				}
+				t.Logf("repeated_question_marks(lead=%q, 4000): scanned=%d minAllocBytes=%d minMallocs=%d", lead, scanned, minAllocBytes, minMallocs)
+				if minAllocBytes > 64*1024 || minMallocs > 100 {
+					t.Fatalf("lead=%q: repeated '?' prefix check allocated quadratically: minAllocBytes=%d minMallocs=%d (limits: 65536 bytes, 100 mallocs)", lead, minAllocBytes, minMallocs)
+				}
 			}
 		})
 
@@ -75115,6 +75149,192 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					t.Fatalf("expected benign %q line to remain preserved", tok)
 				}
 			}
+		})
+	})
+
+	t.Run("round13_review_regressions", func(t *testing.T) {
+		t.Run("finding1_mongodb_and_ldap_dn_userinfo_commas", func(t *testing.T) {
+			dn := "cn=collector,ou=services,dc=example,dc=org"
+			assertExactParity(
+				t,
+				"mongodb_and_ldap_dn_commas_in_username_redact_password_while_preserving_passwordless_and_comma_logfmt",
+				`level=warn uri="mongodb://`+dn+`:MongoPass1@db.test/?authMechanism=PLAIN" component=bq`+"\n"+
+					`level=warn uri="mongodb+srv://`+dn+`:MongoPass2@db.test/?authMechanism=PLAIN" component=bq`+"\n"+
+					`level=warn uri="ldap://`+dn+`:LdapPass3@ldap.test/dc=example" component=bq`+"\n"+
+					`level=warn uri="ldaps://`+dn+`:LdapPass4@ldap.test:636/dc=example" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="mongodb://mail=svc@example.org,ou=services,dc=example,dc=org:MongoPass2@db.test/?authMechanism=PLAIN" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="ldap://userPrincipalName=svc@example.org,ou=services,dc=example,dc=org:LdapPass3@ldap.test/dc=example" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="mongodb://emailAddress=svc@example.org,cn=collector,dc=example,dc=org:MongoPass4@db.test/?authMechanism=PLAIN" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="postgresql://reader:MyPass,role=admin@db.test/metrics" component=bq`+"\n"+
+					`{"uri":"postgresql://reader:MyPass,role=admin@db.test/metrics"}`+"\n"+
+					`level=warn uri="mongodb://serialNumber=998877,cn=collector,dc=example:MongoPass5@db.test" component=bq`+"\n"+
+					`level=warn uri="mongodb://commonName=collector,organizationalUnitName=services,organizationName=acme,countryName=US:MongoPass7@db.test" component=bq`+"\n"+
+					`level=warn uri="mongodb://userid=collector,domainComponent=example:MongoPass8@db.test" component=bq`+"\n"+
+					`level=warn uri="ldap://2.5.4.3=collector,2.5.4.11=services:LdapPass9@ldap.test" component=bq`+"\n"+
+					`level=warn uri="ldap://cn=collector;ou=services;dc=example;dc=org:LdapPass10@ldap.test/dc=example" component=bq`+"\n"+
+					`level=warn uri="ldap://cn=Collector\,Svc,ou=services,dc=example:LdapPass12@ldap.test/dc=example" component=bq`+"\n"+
+					`{"uri":"ldap://cn=Collector\\,Svc,ou=services,dc=example,dc=org:LdapPass12b@ldap.test/dc=example"}`+"\n"+
+					`{"msg":"level=warn uri=\"ldap://cn=Collector\\\\,Svc,ou=services,dc=example,dc=org:LdapPass12c@ldap.test/dc=example\" component=bq"}`+"\n"+
+					"level=warn uri=mongodb://mail=svc@example.org,ou=services,dc=example:MongoPass13@db.test,next_field=ok component=bq\n"+
+					"level=warn uri=mongodb://"+dn+":MongoPass5@db.test,next_field=ok component=bq\n"+
+					`{"uri":"mongodb://`+dn+`:MongoPass6@db.test/?authMechanism=PLAIN"}`+"\n"+
+					`{"msg":"level=warn uri=\"mongodb://`+dn+`:MongoPass7@db.test/?authMechanism=PLAIN\" component=bq"}`+"\n"+
+					`level=info uri="mongodb://`+dn+`:@db.test/?authMechanism=PLAIN" component=bq`+"\n"+
+					`level=info uri="mongodb://mail=svc@example.org,ou=services:@db.test/?authMechanism=PLAIN" component=bq`+"\n"+
+					"level=warn uri=mongodb://user:PlainPass8@db.test,next_field=ok component=bq\n"+
+					"postgres://example.com:5432,email=a:b@c.com\n"+
+					`"postgres://example.com:5432,email=a:b@c.com"`+"\n"+
+					`level=info msg="postgres://example.com:5432,email=a:b@c.com" component=bq`+"\n"+
+					`{"level":"info","msg":"postgres://example.com:5432,email=a:b@c.com","component":"bq"}`+"\n",
+				`level=warn uri="mongodb://`+dn+`:[REDACTED]@db.test/?authMechanism=PLAIN" component=bq`+"\n"+
+					`level=warn uri="mongodb+srv://`+dn+`:[REDACTED]@db.test/?authMechanism=PLAIN" component=bq`+"\n"+
+					`level=warn uri="ldap://`+dn+`:[REDACTED]@ldap.test/dc=example" component=bq`+"\n"+
+					`level=warn uri="ldaps://`+dn+`:[REDACTED]@ldap.test:636/dc=example" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="mongodb://mail=svc@example.org,ou=services,dc=example,dc=org:[REDACTED]@db.test/?authMechanism=PLAIN" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="ldap://userPrincipalName=svc@example.org,ou=services,dc=example,dc=org:[REDACTED]@ldap.test/dc=example" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="mongodb://emailAddress=svc@example.org,cn=collector,dc=example,dc=org:[REDACTED]@db.test/?authMechanism=PLAIN" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="postgresql://reader:[REDACTED]@db.test/metrics" component=bq`+"\n"+
+					`{"uri":"postgresql://reader:[REDACTED]@db.test/metrics"}`+"\n"+
+					`level=warn uri="mongodb://serialNumber=998877,cn=collector,dc=example:[REDACTED]@db.test" component=bq`+"\n"+
+					`level=warn uri="mongodb://commonName=collector,organizationalUnitName=services,organizationName=acme,countryName=US:[REDACTED]@db.test" component=bq`+"\n"+
+					`level=warn uri="mongodb://userid=collector,domainComponent=example:[REDACTED]@db.test" component=bq`+"\n"+
+					`level=warn uri="ldap://2.5.4.3=collector,2.5.4.11=services:[REDACTED]@ldap.test" component=bq`+"\n"+
+					`level=warn uri="ldap://cn=collector;ou=services;dc=example;dc=org:[REDACTED]@ldap.test/dc=example" component=bq`+"\n"+
+					`level=warn uri="ldap://cn=Collector\,Svc,ou=services,dc=example:[REDACTED]@ldap.test/dc=example" component=bq`+"\n"+
+					`{"uri":"ldap://cn=Collector\\,Svc,ou=services,dc=example,dc=org:[REDACTED]@ldap.test/dc=example"}`+"\n"+
+					`{"msg":"level=warn uri=\"ldap://cn=Collector\\\\,Svc,ou=services,dc=example,dc=org:[REDACTED]@ldap.test/dc=example\" component=bq"}`+"\n"+
+					"level=warn uri=mongodb://mail=svc@example.org,ou=services,dc=example:[REDACTED]@db.test,next_field=ok component=bq\n"+
+					"level=warn uri=mongodb://"+dn+":[REDACTED]@db.test,next_field=ok component=bq\n"+
+					`{"uri":"mongodb://`+dn+`:[REDACTED]@db.test/?authMechanism=PLAIN"}`+"\n"+
+					`{"msg":"level=warn uri=\"mongodb://`+dn+`:[REDACTED]@db.test/?authMechanism=PLAIN\" component=bq"}`+"\n"+
+					`level=info uri="mongodb://`+dn+`:@db.test/?authMechanism=PLAIN" component=bq`+"\n"+
+					`level=info uri="mongodb://mail=svc@example.org,ou=services:@db.test/?authMechanism=PLAIN" component=bq`+"\n"+
+					"level=warn uri=mongodb://user:[REDACTED]@db.test,next_field=ok component=bq\n"+
+					"postgres://example.com:5432,email=a:b@c.com\n"+
+					`"postgres://example.com:5432,email=a:b@c.com"`+"\n"+
+					`level=info msg="postgres://example.com:5432,email=a:b@c.com" component=bq`+"\n"+
+					`{"level":"info","msg":"postgres://example.com:5432,email=a:b@c.com","component":"bq"}`,
+			)
+		})
+
+		t.Run("finding2_password_reset_timestamp_plus_hex_path_tokens", func(t *testing.T) {
+			resetTok := strings.Join([]string{"d0rz23", "657af33d83ec47ac25d1c3a2bcc5e968"}, "-")
+			traceHex := "0123456789abcdef0123456789abcdef"
+			userUUID := strings.Join([]string{"a1b2c3d4", "e5f6", "4789", "abcd", "ef0123456789"}, "-")
+			assertExactParity(
+				t,
+				"django_reset_and_delimited_crypto_path_tokens_masked_while_200_traces_uuids_and_human_slugs_preserved",
+				`level=info uri="/accounts/reset/MQ/`+resetTok+`/" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="/accounts/reset/MQ/`+resetTok+`/" component=bq`+"\n"+
+					`level=info uri="https://app.example.com/accounts/reset/MQ/`+resetTok+`/" component=bq`+"\n"+
+					`level=info uri="https://app.example.com/password-reset/AbCdEfGh12345678" component=bq`+"\n"+
+					`level=info uri="/accounts/password-reset/confirm/MQ/k9m2p4x7q1w8z3n5r6t0ab/" component=bq`+"\n"+
+					`level=info uri="/accounts/reset/MQ/set-password/" component=bq`+"\n"+
+					`level=info uri="/accounts/reset/done/" component=bq`+"\n"+
+					`level=info uri="/p/`+resetTok+`" component=bq`+"\n"+
+					`{"uri":"/accounts/reset/MQ/`+resetTok+`/"}`+"\n"+
+					`{"msg":"level=info uri=\"/accounts/reset/MQ/`+resetTok+`/\" component=bq"}`+"\n"+
+					`level=info status=200 uri="/v1/traces/`+traceHex+`" component=bq`+"\n"+
+					`level=info status=200 uri="/api/v1/users/`+userUUID+`/profile" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://app.example.com/projects/my-analytics-prod-01/us-central1-prod/status" component=bq`+"\n",
+				`level=info uri="/accounts/reset/MQ/[REDACTED]/" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="/accounts/reset/MQ/[REDACTED]/" component=bq`+"\n"+
+					`level=info uri="https://app.example.com/accounts/reset/MQ/[REDACTED]/" component=bq`+"\n"+
+					`level=info uri="https://app.example.com/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=info uri="/accounts/password-reset/confirm/MQ/[REDACTED]/" component=bq`+"\n"+
+					`level=info uri="/accounts/reset/MQ/set-password/" component=bq`+"\n"+
+					`level=info uri="/accounts/reset/done/" component=bq`+"\n"+
+					`level=info uri="/p/[REDACTED]" component=bq`+"\n"+
+					`{"uri":"/accounts/reset/MQ/[REDACTED]/"}`+"\n"+
+					`{"msg":"level=info uri=\"/accounts/reset/MQ/[REDACTED]/\" component=bq"}`+"\n"+
+					`level=info status=200 uri="/v1/traces/`+traceHex+`" component=bq`+"\n"+
+					`level=info status=200 uri="/api/v1/users/`+userUUID+`/profile" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://app.example.com/projects/my-analytics-prod-01/us-central1-prod/status" component=bq`,
+			)
+		})
+
+		t.Run("finding3_percent_encoded_saml_response_and_assertion", func(t *testing.T) {
+			samlVal := strings.Join([]string{"PHNhbWxwOlJlc3BvbnNl", "YWJjZGVm%2F123456%3D"}, "")
+			samlNestedVal := strings.Join([]string{"PHNhbWxwOlJlc3BvbnNl", "YWJjZGVm%252F123456%253D"}, "")
+			assertExactParity(
+				t,
+				"direct_and_percent_encoded_nested_saml_response_and_assertion_redacted_while_relay_state_preserved",
+				`level=warn uri="/sso/acs?SAMLResponse=`+samlVal+`&RelayState=home" component=bq`+"\n"+
+					`level=warn uri="/sso/acs?saml_assertion=`+samlVal+`&RelayState=home" component=bq`+"\n"+
+					`level=warn uri="/accounts/login/?next=/sso%3FSAMLResponse%3D`+samlNestedVal+`%26RelayState%3Dhome" component=bq`+"\n"+
+					`{"uri":"/sso/acs?SAMLResponse=`+samlVal+`&RelayState=home"}`+"\n"+
+					`{"uri":"/accounts/login/?next=/sso%3FSAMLResponse%3D`+samlNestedVal+`%26RelayState%3Dhome"}`+"\n"+
+					`{"msg":"level=warn uri=\"/accounts/login/?next=/sso%3FSAMLResponse%3D`+samlNestedVal+`%26RelayState%3Dhome\" component=bq"}`+"\n"+
+					`{"SAMLResponse":"PHNhbWxwOlJlc3BvbnNlYWJj","RelayState":"home"}`+"\n"+
+					`level=warn SAMLResponse=PHNhbWxwOlJlc3BvbnNlYWJj RelayState=home component=bq`+"\n"+
+					`level=warn uri="/sso/wsfed?wa=wsignin1.0&wresult=%3Ct%3ARequestSecurityTokenResponse%3Esecret%3C%2Ft%3ARequestSecurityTokenResponse%3E&wctx=home" component=bq`+"\n"+
+					`{"wa":"wsignin1.0","wresult":"<t:RequestSecurityTokenResponse>secret</t:RequestSecurityTokenResponse>","wctx":"home"}`+"\n",
+				`level=warn uri="/sso/acs?SAMLResponse=[REDACTED]&RelayState=home" component=bq`+"\n"+
+					`level=warn uri="/sso/acs?saml_assertion=[REDACTED]&RelayState=home" component=bq`+"\n"+
+					`level=warn uri="/accounts/login/?next=/sso%3FSAMLResponse%3D[REDACTED]%26RelayState%3Dhome" component=bq`+"\n"+
+					`{"uri":"/sso/acs?SAMLResponse=[REDACTED]&RelayState=home"}`+"\n"+
+					`{"uri":"/accounts/login/?next=/sso%3FSAMLResponse%3D[REDACTED]%26RelayState%3Dhome"}`+"\n"+
+					`{"msg":"level=warn uri=\"/accounts/login/?next=/sso%3FSAMLResponse%3D[REDACTED]%26RelayState%3Dhome\" component=bq"}`+"\n"+
+					`{"SAMLResponse":"[REDACTED]","RelayState":"home"}`+"\n"+
+					`level=warn SAMLResponse=[REDACTED] RelayState=home component=bq`+"\n"+
+					`level=warn uri="/sso/wsfed?wa=wsignin1.0&wresult=[REDACTED]&wctx=home" component=bq`+"\n"+
+					`{"wa":"wsignin1.0","wresult":"[REDACTED]","wctx":"home"}`,
+			)
+		})
+
+		t.Run("finding4_pin_error_compound_identifiers_veto_numeric_tokens", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"pin_error_and_compound_pin_failure_events_veto_rate_limit_while_spin_pinning_alpine_and_level_error_pin_count_preserved",
+				"level=warn event=pin_error rate_limit_remaining=4 tokens=726381\n"+
+					"level=warn event=pin-error rate_limit_remaining=4 tokens=726381\n"+
+					"level=warn event=pin_failed rate_limit_remaining=4 tokens=726381\n"+
+					"level=warn event=pin_invalid rate_limit_remaining=4 tokens=726381\n"+
+					"level=warn event=pin_mismatch rate_limit_remaining=4 tokens=726381\n"+
+					"level=warn event=pin_check_failed rate_limit_remaining=4 tokens=726381\n"+
+					"level=warn event=invalid_pin rate_limit_remaining=4 tokens=726381\n"+
+					"level=warn event=wrong_pin rate_limit_remaining=4 tokens=726381\n"+
+					"level=warn event=bad_pin rate_limit_remaining=4 tokens=726381\n"+
+					"level=warn event=token_error rate_limit_remaining=4 tokens=726381\n"+
+					"level=warn event=token_failure rate_limit_remaining=4 tokens=726381\n"+
+					"level=warn event=token_timeout rate_limit_remaining=4 tokens=726381\n"+
+					"level=warn event=token_fault rate_limit_remaining=4 tokens=726381\n"+
+					"level=warn event=pin_not_found rate_limit_remaining=4 tokens=726381\n"+
+					"level=warn event=pin_unverified rate_limit_remaining=4 tokens=726381\n"+
+					"level=warn event=pin_malformed rate_limit_remaining=4 tokens=726381\n"+
+					"level=warn event=pin_unknown rate_limit_remaining=4 tokens=726381\n"+
+					`{"level":"warn","event":"pin_error","rate_limit_remaining":4,"msg":"tokens=726381"}`+"\n"+
+					"level=info event=prompt_usage rate_limit_remaining=4 tokens=1500\n"+
+					"level=error event=prompt_usage rate_limit_remaining=4 tokens=1500\n"+
+					"level=info event=spin_error rate_limit_remaining=4 tokens=1500\n"+
+					"level=info event=pinning_stats rate_limit_remaining=4 tokens=1500\n"+
+					"level=info event=alpine_error rate_limit_remaining=4 tokens=1500\n"+
+					"level=error pin_count=4 event=prompt_usage tokens=1500\n",
+				"level=warn event=pin_error rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn event=pin-error rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn event=pin_failed rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn event=pin_invalid rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn event=pin_mismatch rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn event=pin_check_failed rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn event=invalid_pin rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn event=wrong_pin rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn event=bad_pin rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn event=token_error rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn event=token_failure rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn event=token_timeout rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn event=token_fault rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn event=pin_not_found rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn event=pin_unverified rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn event=pin_malformed rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					"level=warn event=pin_unknown rate_limit_remaining=4 tokens=[REDACTED]\n"+
+					`{"level":"warn","event":"pin_error","rate_limit_remaining":4,"msg":"tokens=[REDACTED]"}`+"\n"+
+					"level=info event=prompt_usage rate_limit_remaining=4 tokens=1500\n"+
+					"level=error event=prompt_usage rate_limit_remaining=4 tokens=1500\n"+
+					"level=info event=spin_error rate_limit_remaining=4 tokens=1500\n"+
+					"level=info event=pinning_stats rate_limit_remaining=4 tokens=1500\n"+
+					"level=info event=alpine_error rate_limit_remaining=4 tokens=1500\n"+
+					"level=error pin_count=4 event=prompt_usage tokens=1500",
+			)
 		})
 	})
 }
