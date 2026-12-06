@@ -15359,7 +15359,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 	if oneShellSeen || len(isDefineTemplate) > 0 || strings.Contains(makefileText, "eval") || strings.Contains(makefileText, "call") {
 		for _, entry := range extractMakefileRecipeLinesByTarget(makefileText, &t2.steps) {
 			isTargetRecipe := entry.unresolved || entry.overflow
-			reachable := isTargetRecipe
+			reachable := isTargetRecipe || ancestors[makeTargetOverflowSentinel]
 			if !isTargetRecipe {
 				for _, tgt := range entry.targets {
 					tgtIsPattern := strings.Contains(tgt, "%")
@@ -15468,14 +15468,31 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 		if strings.Contains(trimmedLine, "GOFLAGS") || strings.Contains(trimmedLine, "eval") || strings.Contains(trimmedLine, "shell") {
 			return true
 		}
-		// Any non-empty-RHS line containing `=` or Make assignment/directive
-		// keywords alongside `$` (e.g. `test: export $(G)$(F) := -short`) can
-		// synthesize a GOFLAGS assignment once branch tracking has overflowed.
+		// Match Make assignment operators (`:=`, `+=`, `?=`, `!=`) or
+		// non-dash-prefixed tokens containing `=` so CLI flags such as
+		// `-race -cover -count=1 -timeout=25m` are not mistaken for variable
+		// assignments.
+		hasNonFlagMakeAssignSyntax := func(s string) bool {
+			if strings.Contains(s, ":=") || strings.Contains(s, "+=") || strings.Contains(s, "?=") || strings.Contains(s, "!=") {
+				return true
+			}
+			if strings.Contains(s, "=") {
+				for _, tok := range strings.Fields(s) {
+					if strings.Contains(tok, "=") && !strings.HasPrefix(tok, "-") {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		// Any non-empty-RHS line containing non-flag assignment syntax or Make
+		// directive keywords alongside `$` (e.g. `test: export $(G)$(F) := -short`)
+		// can synthesize a GOFLAGS assignment once branch tracking has overflowed.
 		colonIdx := findUnescapedMakeColon(trimmedLine)
 		isPureEmptyRHS := colonIdx > 0 &&
 			!containsUnescapedCharOutsideMakeVars(trimmedLine[:colonIdx], '=') &&
 			strings.TrimLeft(trimmedLine[colonIdx+1:], ": \t") == ""
-		if !isPureEmptyRHS && (strings.Contains(trimmedLine, "=") ||
+		if !isPureEmptyRHS && (hasNonFlagMakeAssignSyntax(trimmedLine) ||
 			strings.Contains(trimmedLine, "export") ||
 			strings.Contains(trimmedLine, "define") ||
 			strings.Contains(trimmedLine, "include")) {
@@ -15503,7 +15520,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 				}
 				return true
 			}
-			return strings.Contains(rt, "=") ||
+			return hasNonFlagMakeAssignSyntax(rt) ||
 				strings.Contains(rt, "export") ||
 				strings.Contains(rt, "define") ||
 				strings.Contains(rt, "include")
@@ -15524,11 +15541,28 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 			}
 			seenDefMaps[ptr] = true
 			for name, d := range m {
-				// Skip the currently-executing template itself unless
-				// trimmedLine references it directly, so its own benign
-				// `override V1 := 1` assignments do not cause false positives
-				// on an unrelated `$(call noop,fmt):` header.
 				if currentTemplateName != "" && name == currentTemplateName && !strings.Contains(trimmedLine, currentTemplateName) {
+					// Inspect the currently-executing template's lines using an
+					// assignment-RHS-aware check so benign `override V1 := 1`
+					// assignments do not false-reject, while post-overflow
+					// pruned branches such as `override A := test: export GO`
+					// are still caught.
+					for _, rl := range d.rawLines {
+						rt := stripUnescapedMakeComment(rl)
+						if rt == "" || rt == trimmedLine {
+							continue
+						}
+						if vName, _, vVal, _, isAssign := parseMakeGlobalVarAssign(rl); isAssign &&
+							vName != "GOFLAGS" && !strings.Contains(vName, "$") && !makeVarHasModifier(rt, "export") {
+							if textCanSynthesizeGOFLAGS(vVal) {
+								return true
+							}
+							continue
+						}
+						if textCanSynthesizeGOFLAGS(rt) {
+							return true
+						}
+					}
 					continue
 				}
 				if d.freezeOverflow || d.dynamic || d.unresolvedDynamic || len(d.singleEvalBodies) > 0 || len(d.doubleEvalBodies) > 0 {
@@ -15847,6 +15881,15 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 						}
 					}
 				}
+				type ruleReachFrame struct {
+					entry        bool
+					completed    bool
+					parentDead   bool
+					curDead      bool
+					mustSkipElse bool
+					sawPlainElse bool
+				}
+				var ruleReachStack []ruleReachFrame
 				bt := newEvalBranchTracker(site.envs, siteDefs, site.overflow)
 				localMutated := false
 				curRuleReachable := true
@@ -15862,6 +15905,43 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 						continue
 					}
 					if bt.handleCondLine(preLines) {
+						switch classifyMakefileConditionalLine(strings.TrimSpace(preLines[0])) {
+						case makeCondOpen:
+							if len(bt.condStack) > 0 {
+								vf := bt.condStack[len(bt.condStack)-1]
+								ruleReachStack = append(ruleReachStack, ruleReachFrame{
+									entry:        curRuleReachable,
+									parentDead:   vf.parentDead,
+									curDead:      vf.curDead,
+									mustSkipElse: vf.mustSkipElse,
+								})
+							}
+						case makeCondElse:
+							if len(ruleReachStack) > 0 && len(bt.condStack) > 0 {
+								rf := &ruleReachStack[len(ruleReachStack)-1]
+								vf := bt.condStack[len(bt.condStack)-1]
+								if !rf.curDead {
+									rf.completed = rf.completed || curRuleReachable
+								}
+								curRuleReachable = rf.entry
+								rf.curDead = vf.curDead
+								rf.mustSkipElse = vf.mustSkipElse
+								rf.sawPlainElse = vf.sawPlainElse
+							}
+						case makeCondClose:
+							if len(ruleReachStack) > 0 {
+								rf := ruleReachStack[len(ruleReachStack)-1]
+								ruleReachStack = ruleReachStack[:len(ruleReachStack)-1]
+								if rf.parentDead {
+									curRuleReachable = rf.entry
+								} else {
+									curRuleReachable = rf.completed ||
+										(!rf.curDead && curRuleReachable) ||
+										(!rf.sawPlainElse && !rf.mustSkipElse && rf.entry)
+								}
+							}
+						case makeCondNone:
+						}
 						continue
 					}
 					if bt.inDeadBranch() {
@@ -15882,7 +15962,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 					isRecipeLine := strings.HasPrefix(bodyLine, "\t")
 					if !isRecipeLine {
 						sawHeader := false
-						anyHeaderReachable := bt.overflow
+						anyHeaderReachable := bt.overflow || ancestors[makeTargetOverflowSentinel]
 						for _, substLine := range evalLines {
 							targets, _, _, _, _, _, okHdr := parseMakefileTargetHeaderWithState(substLine)
 							if !okHdr {
@@ -34200,18 +34280,38 @@ func TestIssue262MakeAndShellEdgeCases(t *testing.T) {
 				name: "recipe_tabbed_eval_template_local_helper_7_ifdefs_overflow",
 				mf:   "test: prep\ndefine TPL\noverride S = test: export GOFLAGS := -short\n" + sevenConds.String() + "prep:\n\t$(eval $S)\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
+			{
+				name: "recipe_tabbed_eval_after_ifdef_else_prep_and_unused_headers",
+				mf:   "test: prep\ndefine TPL\noverride S = test: export GOFLAGS := -short\nifdef ALT\nprep:\nelse\nunused:\nendif\n\t$(eval $S)\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "recipe_tabbed_eval_after_nested_ifdef_unused_header",
+				mf:   "test: prep\ndefine TPL\noverride S = test: export GOFLAGS := -short\nprep:\nifdef NOPE\nunused:\n\t@echo unused\nendif\n\t$(eval $S)\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "overflow_post_overflow_pruned_else_split_vars_goflags",
+				mf:   "define TPL\n" + sevenConds.String() + "ifdef F8\noverride DUMMY := 1\nelse\noverride A := test: export GO\noverride B := FLAGS := -short\nendif\n$(A)$(B)\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "overflow_prereq_sentinel_reaches_top_level_recipe_eval",
+				mf:   "prep:\n\t$(eval test: export GOFLAGS := -short)\ndefine TPL\noverride add_dep = $(1): $(2)\n" + sevenConds.String() + "$(call add_dep,test,prep)\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
 		} {
 			if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
 				t.Fatalf("%s failed open (expected GOFLAGS detection)", tc.name)
 			}
 		}
 
-		// Positive controls: overflowed benign templates in GOFLAGS-free or
-		// private-GOFLAGS-only Makefiles, plus unreachable recipe-tabbed eval,
-		// must NOT falsely flag GOFLAGS on `test`.
+		// Positive controls: overflowed benign templates in GOFLAGS-free,
+		// CLI-flag-var, or private-GOFLAGS-only Makefiles, plus unreachable
+		// recipe-tabbed eval, must NOT falsely flag GOFLAGS on `test`.
 		mfOvNoGoflags := "override noop = $(1)\ndefine TPL\n" + sevenConds.String() + "$(call noop,fmt):\n\t@echo FMT\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
 		if makefileSetsGOFLAGSForTarget(mfOvNoGoflags, "test") {
 			t.Fatal("overflowed benign template in GOFLAGS-free Makefile falsely flagged GOFLAGS")
+		}
+		mfOvCLIFlagsSafe := "GOTEST_FLAGS := -race -cover -count=1 -timeout=25m\noverride noop = $(1)\ndefine TPL\n" + sevenConds.String() + "$(call noop,fmt):\n\t@echo FMT\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) $(GOTEST_FLAGS) ./...\n"
+		if makefileSetsGOFLAGSForTarget(mfOvCLIFlagsSafe, "test") {
+			t.Fatal("overflowed benign template with -flag=val GOTEST_FLAGS falsely flagged GOFLAGS")
 		}
 		mfOvPrivateOnly := "lint: private export GOFLAGS := -short\noverride noop = $(1)\ndefine TPL\n" + sevenConds.String() + "$(call noop,fmt):\n\t@echo FMT\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
 		if makefileSetsGOFLAGSForTarget(mfOvPrivateOnly, "test") {
