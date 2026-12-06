@@ -11044,11 +11044,18 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 		}
 		return ""
 	}
-	cands := []string{""}
+	cands := [][]byte{nil}
 	overflowed := false
+	candsStrings := func() []string {
+		out := make([]string, len(cands))
+		for idx := range cands {
+			out[idx] = string(cands[idx])
+		}
+		return out
+	}
 	stickyOverflowResult := func(remIdx int) []string {
 		if !useCLIPlaceholder {
-			return cands
+			return candsStrings()
 		}
 		if depth > 0 {
 			return []string{frozenCLIPlaceholder}
@@ -11060,8 +11067,13 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 			}
 		}
 		if len(cands) > 0 {
-			if colonIdx := findUnescapedMakeColon(cands[0]); colonIdx >= 0 {
-				return []string{cands[0][:colonIdx+1] + " " + frozenCLIPlaceholder}
+			first := string(cands[0])
+			if colonIdx := findUnescapedMakeColon(first); colonIdx >= 0 {
+				end := colonIdx + 1
+				for end < len(first) && (first[end] == ':' || first[end] == '=') {
+					end++
+				}
+				return []string{first[:end] + " " + frozenCLIPlaceholder}
 			}
 		}
 		return []string{frozenCLIPlaceholder}
@@ -11071,11 +11083,8 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 			return
 		}
 		for idx := range cands {
-			cands[idx] += s
+			cands[idx] = append(cands[idx], s...)
 		}
-	}
-	appendByte := func(ch byte) {
-		appendStr(string(ch))
 	}
 	appendChoices := func(choices []string) {
 		if len(choices) == 0 || overflowed {
@@ -11085,16 +11094,21 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 			appendStr(choices[0])
 			return
 		}
-		var next []string
+		var next [][]byte
+		seen := make(map[string]bool, min(len(cands)*len(choices), maxMakeCandidates))
 		for _, base := range cands {
 			for _, ch := range choices {
-				combined := base + ch
-				if !slices.Contains(next, combined) {
+				buf := make([]byte, 0, len(base)+len(ch))
+				buf = append(buf, base...)
+				buf = append(buf, ch...)
+				combined := string(buf)
+				if !seen[combined] {
 					if len(next) >= maxMakeCandidates {
 						overflowed = true
 						return
 					}
-					next = append(next, combined)
+					seen[combined] = true
+					next = append(next, buf)
 				}
 			}
 		}
@@ -11108,13 +11122,22 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 		if overflowed {
 			return stickyOverflowResult(i)
 		}
-		if line[i] != '$' || i+1 >= len(line) {
-			appendByte(line[i])
+		if line[i] != '$' {
+			litStart := i
+			for i < len(line) && line[i] != '$' {
+				i++
+			}
+			appendStr(line[litStart:i])
+			i--
+			continue
+		}
+		if i+1 >= len(line) {
+			appendStr("$")
 			continue
 		}
 		next := line[i+1]
 		if next == '$' {
-			appendByte('$')
+			appendStr("$")
 			i++
 			continue
 		}
@@ -11378,6 +11401,9 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 							}
 						}
 						appendChoices(branchChoices)
+						if overflowed {
+							return stickyOverflowResult(j + 1)
+						}
 					}
 				case "and":
 					if len(parts) == 0 {
@@ -11409,6 +11435,9 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 								}
 							}
 							appendChoices(branchChoices)
+							if overflowed {
+								return stickyOverflowResult(j + 1)
+							}
 						}
 					}
 				case "or":
@@ -11431,6 +11460,9 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 						branchChoices = []string{""}
 					}
 					appendChoices(branchChoices)
+					if overflowed {
+						return stickyOverflowResult(j + 1)
+					}
 				}
 			case hasArgs && head == "value":
 				if !bareSimpleRef && trimmedWhole != line[i:j+1] {
@@ -11537,13 +11569,16 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 			continue
 		}
 		if next == ' ' || next == '\t' {
-			appendByte('$')
+			appendStr("$")
 			continue
 		}
 		appendStr(expandVarInFreezeEnv(string(next), line[i:i+2]))
 		i++
 	}
-	return cands
+	if overflowed {
+		return stickyOverflowResult(len(line))
+	}
+	return candsStrings()
 }
 
 // expandEvalTemplatePrePassLine models GNU Make's first expansion pass over a
@@ -11558,11 +11593,18 @@ func expandEvalTemplatePrePassLine(rawLine string, callArgs []string, preEnvs []
 	}
 	const frozenCLIPlaceholder = "$(__FROZEN_CLI__)"
 	expandOnce := func(env makeVarEnv, useCLI bool) []string {
-		cands := []string{""}
+		cands := [][]byte{nil}
 		overflowed := false
+		candsStrings := func() []string {
+			out := make([]string, len(cands))
+			for idx := range cands {
+				out[idx] = string(cands[idx])
+			}
+			return out
+		}
 		stickyOverflow := func(remIdx int) []string {
 			if !useCLI {
-				return cands
+				return candsStrings()
 			}
 			if remIdx < len(rawLine) {
 				rest := rawLine[remIdx:]
@@ -11571,8 +11613,13 @@ func expandEvalTemplatePrePassLine(rawLine string, callArgs []string, preEnvs []
 				}
 			}
 			if len(cands) > 0 {
-				if colonIdx := findUnescapedMakeColon(cands[0]); colonIdx >= 0 {
-					return []string{cands[0][:colonIdx+1] + " " + frozenCLIPlaceholder}
+				first := string(cands[0])
+				if colonIdx := findUnescapedMakeColon(first); colonIdx >= 0 {
+					end := colonIdx + 1
+					for end < len(first) && (first[end] == ':' || first[end] == '=') {
+						end++
+					}
+					return []string{first[:end] + " " + frozenCLIPlaceholder}
 				}
 			}
 			return []string{frozenCLIPlaceholder}
@@ -11582,11 +11629,8 @@ func expandEvalTemplatePrePassLine(rawLine string, callArgs []string, preEnvs []
 				return
 			}
 			for idx := range cands {
-				cands[idx] += s
+				cands[idx] = append(cands[idx], s...)
 			}
-		}
-		appendByte := func(ch byte) {
-			appendStr(string(ch))
 		}
 		appendChoices := func(choices []string) {
 			if len(choices) == 0 || overflowed {
@@ -11596,16 +11640,21 @@ func expandEvalTemplatePrePassLine(rawLine string, callArgs []string, preEnvs []
 				appendStr(choices[0])
 				return
 			}
-			var next []string
+			var next [][]byte
+			seen := make(map[string]bool, min(len(cands)*len(choices), maxMakeCandidates))
 			for _, base := range cands {
 				for _, ch := range choices {
-					comb := base + ch
-					if !slices.Contains(next, comb) {
+					buf := make([]byte, 0, len(base)+len(ch))
+					buf = append(buf, base...)
+					buf = append(buf, ch...)
+					comb := string(buf)
+					if !seen[comb] {
 						if len(next) >= maxMakeCandidates {
 							overflowed = true
 							return
 						}
-						next = append(next, comb)
+						seen[comb] = true
+						next = append(next, buf)
 					}
 				}
 			}
@@ -11615,13 +11664,22 @@ func expandEvalTemplatePrePassLine(rawLine string, callArgs []string, preEnvs []
 			if overflowed {
 				return stickyOverflow(i)
 			}
-			if rawLine[i] != '$' || i+1 >= len(rawLine) {
-				appendByte(rawLine[i])
+			if rawLine[i] != '$' {
+				litStart := i
+				for i < len(rawLine) && rawLine[i] != '$' {
+					i++
+				}
+				appendStr(rawLine[litStart:i])
+				i--
+				continue
+			}
+			if i+1 >= len(rawLine) {
+				appendStr("$")
 				continue
 			}
 			next := rawLine[i+1]
 			if next == '$' {
-				appendByte('$')
+				appendStr("$")
 				i++
 				continue
 			}
@@ -11694,7 +11752,7 @@ func expandEvalTemplatePrePassLine(rawLine string, callArgs []string, preEnvs []
 				continue
 			}
 			if next == ' ' || next == '\t' {
-				appendByte('$')
+				appendStr("$")
 				continue
 			}
 			rawTok := rawLine[i : i+2]
@@ -11723,7 +11781,7 @@ func expandEvalTemplatePrePassLine(rawLine string, callArgs []string, preEnvs []
 		if overflowed {
 			return stickyOverflow(len(rawLine))
 		}
-		return cands
+		return candsStrings()
 	}
 	if len(preEnvs) == 0 || preOv {
 		return []string{strings.ReplaceAll(substituteSingleDollarMakeCallArgs(rawLine, callArgs), "$$", "$")}
@@ -11747,59 +11805,198 @@ func expandEvalTemplatePrePassLine(rawLine string, callArgs []string, preEnvs []
 	return mergeFrozenRuleHeaderCandidates(out)
 }
 
-// applyEvalLocalDefsMutation mirrors an evaluated template's local variable
-// assignment or undefine into a lazily-cloned localDefs snapshot so subsequent
-// `$(call helper,...)` rule headers in the same template see updated helper
-// definitions rather than stale pre-eval siteDefs.
-func applyEvalLocalDefsMutation(preLines []string, localDefs *map[string]makeTemplateDef, localDefsCloned *bool, siteDefs map[string]makeTemplateDef, localVT *makeVarTracker, steps *int) {
-	if len(preLines) != 1 {
+type evalLocalDefsCondFrame struct {
+	entryDefs     []map[string]makeTemplateDef
+	completedDefs []map[string]makeTemplateDef
+	parentDead    bool
+	curDead       bool
+	mustSkipElse  bool
+	sawPlainElse  bool
+}
+
+// evalLocalDefsTracker maintains bounded per-branch local helper definition
+// snapshots inside an evaluated template (in lockstep with localVT's
+// conditional stack) so conditional helper redefinitions (`ifdef MODE; override
+// name = fmt-$(1); endif`) and multi-candidate pre-pass assignments (`override
+// name = $(if $(MODE),fmt,test)`) preserve every reachable helper body without
+// letting one arm's definition mask another arm or leaving a stale pre-eval
+// definition behind.
+type evalLocalDefsTracker struct {
+	defsList  []map[string]makeTemplateDef
+	shared    bool
+	overflow  bool
+	condStack []evalLocalDefsCondFrame
+}
+
+func newEvalLocalDefsTracker(siteDefs map[string]makeTemplateDef) evalLocalDefsTracker {
+	return evalLocalDefsTracker{
+		defsList: []map[string]makeTemplateDef{siteDefs},
+		shared:   true,
+	}
+}
+
+func cloneEvalLocalDefsList(src []map[string]makeTemplateDef) []map[string]makeTemplateDef {
+	out := make([]map[string]makeTemplateDef, len(src))
+	for i, m := range src {
+		out[i] = cloneMakeTemplateDefs(m)
+	}
+	return out
+}
+
+func (dt *evalLocalDefsTracker) ensureOwned() {
+	if dt.shared {
+		dt.defsList = cloneEvalLocalDefsList(dt.defsList)
+		dt.shared = false
+	}
+}
+
+func (dt *evalLocalDefsTracker) mergeDefsBounded(all []map[string]makeTemplateDef) []map[string]makeTemplateDef {
+	if len(all) == 0 {
+		return []map[string]makeTemplateDef{{}}
+	}
+	if len(all) <= maxMakeCandidates {
+		return all
+	}
+	dt.overflow = true
+	return all[:maxMakeCandidates]
+}
+
+// handleEvalPrePassCondLineWithDefs applies a conditional directive to localVT
+// and synchronizes dt's per-branch helper definition snapshots with localVT's
+// branch reachability.
+func handleEvalPrePassCondLineWithDefs(vt *makeVarTracker, dt *evalLocalDefsTracker, preLines []string) bool {
+	if len(preLines) == 0 {
+		return false
+	}
+	cond := classifyMakefileConditionalLine(strings.TrimSpace(preLines[0]))
+	if !handleEvalPrePassCondLine(vt, preLines) {
+		return false
+	}
+	switch cond {
+	case makeCondOpen:
+		if len(vt.condStack) == 0 {
+			return true
+		}
+		vf := vt.condStack[len(vt.condStack)-1]
+		dt.condStack = append(dt.condStack, evalLocalDefsCondFrame{
+			entryDefs:    cloneEvalLocalDefsList(dt.defsList),
+			parentDead:   vf.parentDead,
+			curDead:      vf.curDead,
+			mustSkipElse: vf.mustSkipElse,
+		})
+	case makeCondElse:
+		if len(dt.condStack) == 0 || len(vt.condStack) == 0 {
+			return true
+		}
+		df := &dt.condStack[len(dt.condStack)-1]
+		vf := vt.condStack[len(vt.condStack)-1]
+		if !df.curDead {
+			df.completedDefs = append(df.completedDefs, cloneEvalLocalDefsList(dt.defsList)...)
+		}
+		dt.defsList = cloneEvalLocalDefsList(df.entryDefs)
+		dt.shared = false
+		df.curDead = vf.curDead
+		df.mustSkipElse = vf.mustSkipElse
+		df.sawPlainElse = vf.sawPlainElse
+	case makeCondClose:
+		if len(dt.condStack) == 0 {
+			return true
+		}
+		df := dt.condStack[len(dt.condStack)-1]
+		dt.condStack = dt.condStack[:len(dt.condStack)-1]
+		if df.parentDead {
+			dt.defsList = df.entryDefs
+			dt.shared = false
+			return true
+		}
+		all := make([]map[string]makeTemplateDef, 0, len(df.completedDefs)+len(dt.defsList)+len(df.entryDefs))
+		all = append(all, df.completedDefs...)
+		if !df.curDead {
+			all = append(all, dt.defsList...)
+		}
+		if !df.sawPlainElse && !df.mustSkipElse {
+			all = append(all, df.entryDefs...)
+		}
+		dt.defsList = dt.mergeDefsBounded(all)
+		dt.shared = false
+	case makeCondNone:
+	}
+	return true
+}
+
+func applySingleEvalLocalDefMutation(defs map[string]makeTemplateDef, pl string, localVT *makeVarTracker, steps *int) {
+	if uName, uOv, isUndef := parseMakeUndefine(pl); isUndef {
+		if prev, ok := defs[uName]; ok && (uOv || !prev.override) {
+			delete(defs, uName)
+		}
 		return
 	}
-	ensure := func() {
-		if !*localDefsCloned {
-			*localDefs = cloneMakeTemplateDefs(siteDefs)
-			*localDefsCloned = true
-		}
-	}
-	if uName, uOv, isUndef := parseMakeUndefine(preLines[0]); isUndef {
-		ensure()
-		if prev, ok := (*localDefs)[uName]; ok && (uOv || !prev.override) {
-			delete(*localDefs, uName)
-		}
-		return
-	}
-	if vName, vOp, vVal, vOv, isAssign := parseMakeGlobalVarAssign(preLines[0]); isAssign {
-		ensure()
-		prev := (*localDefs)[vName]
+	if vName, vOp, vVal, vOv, isAssign := parseMakeGlobalVarAssign(pl); isAssign {
+		prev := defs[vName]
 		if !prev.override || vOv {
 			switch vOp {
 			case "=":
-				(*localDefs)[vName] = makeTemplateDef{rawLines: []string{vVal}, override: prev.override || vOv}
+				defs[vName] = makeTemplateDef{rawLines: []string{vVal}, override: prev.override || vOv}
 			case ":=", "::=", ":::=":
-				d := freezeImmediateTemplateDef([]string{vVal}, *localDefs, localVT.envs, localVT.overflow, steps)
+				d := freezeImmediateTemplateDef([]string{vVal}, defs, localVT.envs, localVT.overflow, steps)
 				d.override = prev.override || vOv
-				(*localDefs)[vName] = d
+				defs[vName] = d
 			default:
-				delete(*localDefs, vName)
+				delete(defs, vName)
 			}
 		}
 	}
 }
 
+func (dt *evalLocalDefsTracker) applyMutation(preLines []string, localVT *makeVarTracker, steps *int) {
+	if len(preLines) == 0 || dt.overflow {
+		return
+	}
+	if len(preLines) == 1 {
+		dt.ensureOwned()
+		for _, defs := range dt.defsList {
+			applySingleEvalLocalDefMutation(defs, preLines[0], localVT, steps)
+		}
+		return
+	}
+	var merged []map[string]makeTemplateDef
+	for _, pl := range preLines {
+		cloned := cloneEvalLocalDefsList(dt.defsList)
+		for _, defs := range cloned {
+			applySingleEvalLocalDefMutation(defs, pl, localVT, steps)
+		}
+		merged = append(merged, cloned...)
+		if len(merged) > maxMakeCandidates {
+			dt.overflow = true
+			dt.defsList = merged[:maxMakeCandidates]
+			dt.shared = false
+			return
+		}
+	}
+	if len(merged) > 0 {
+		dt.defsList = merged
+		dt.shared = false
+	}
+}
+
 // expandEvalTemplatePostPassLines expands non-recipe lines containing `$`
-// against localVT and localDefs (with CLI placeholders enabled) so helper calls
-// such as `$(call check_target,fmt):` resolve before wildcard fallback.
-func expandEvalTemplatePostPassLines(preLines []string, localVT *makeVarTracker, localDefs map[string]makeTemplateDef) []string {
+// against localVT and every active branch snapshot in dt (with CLI placeholders
+// enabled) so helper calls such as `$(call check_target,fmt):` resolve before
+// wildcard fallback while preserving every reachable conditional/multi-candidate
+// helper definition.
+func expandEvalTemplatePostPassLines(preLines []string, localVT *makeVarTracker, dt *evalLocalDefsTracker) []string {
 	var out []string
 	for _, pl := range preLines {
-		if strings.Contains(pl, "$") && !strings.HasPrefix(pl, "\t") && !localVT.overflow && len(localVT.envs) > 0 {
+		if strings.Contains(pl, "$") && !strings.HasPrefix(pl, "\t") && !localVT.overflow && !dt.overflow && len(localVT.envs) > 0 && len(dt.defsList) > 0 {
 			expandedAny := false
 			for _, env := range localVT.envs {
-				for _, expLine := range substituteFrozenSingleDollarVarsMulti(pl, nil, env, localDefs, true, 0) {
-					if strings.TrimSpace(expLine) != "" {
-						expandedAny = true
-						if !slices.Contains(out, expLine) {
-							out = append(out, expLine)
+				for _, defs := range dt.defsList {
+					for _, expLine := range substituteFrozenSingleDollarVarsMulti(pl, nil, env, defs, true, 0) {
+						if strings.TrimSpace(expLine) != "" {
+							expandedAny = true
+							if !slices.Contains(out, expLine) {
+								out = append(out, expLine)
+							}
 						}
 					}
 				}
@@ -13548,8 +13745,7 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 			overflow: siteOv,
 		}
 		defer func() { vt.steps += localVT.steps }()
-		localDefs := siteDefs
-		localDefsCloned := false
+		localDefs := newEvalLocalDefsTracker(siteDefs)
 		joinedLines := makefileJoinNonRecipeContinuations(strings.Join(bodyLines, "\n"))
 		inMatchingSingleColon := false
 		for _, rawLine := range joinedLines {
@@ -13574,18 +13770,18 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 			} else {
 				preLines = expandEvalTemplatePrePassLine(rawLine, callArgs, siteEnvs, siteDefs, siteOv)
 			}
-			if handleEvalPrePassCondLine(&localVT, preLines) {
+			if handleEvalPrePassCondLineWithDefs(&localVT, &localDefs, preLines) {
 				continue
 			}
 			if localVT.inDeadBranch() {
 				continue
 			}
 			if applyEvalPrePassVarMutation(&localVT, preLines) {
-				applyEvalLocalDefsMutation(preLines, &localDefs, &localDefsCloned, siteDefs, &localVT, &vt.steps)
+				localDefs.applyMutation(preLines, &localVT, &vt.steps)
 				inMatchingSingleColon = false
 				continue
 			}
-			candLines := expandEvalTemplatePostPassLines(preLines, &localVT, localDefs)
+			candLines := expandEvalTemplatePostPassLines(preLines, &localVT, &localDefs)
 			lineMatchedSingle := false
 			for _, candLine := range candLines {
 				targets, doubleColon, _, hasInlineRecipe, _, _, ok := parseMakefileTargetHeaderWithState(candLine)
@@ -14682,8 +14878,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 				envs:     cloneMakeVarEnvs(siteEnvs),
 				overflow: siteOv,
 			}
-			localDefs := siteDefs
-			localDefsCloned := false
+			localDefs := newEvalLocalDefsTracker(siteDefs)
 			for _, jl := range makefileLogicalNonRecipeLines(strings.Join(lines, "\n")) {
 				var preLines []string
 				if doPrePass {
@@ -14691,17 +14886,17 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 				} else {
 					preLines = []string{jl}
 				}
-				if handleEvalPrePassCondLine(&localVT, preLines) {
+				if handleEvalPrePassCondLineWithDefs(&localVT, &localDefs, preLines) {
 					continue
 				}
 				if localVT.inDeadBranch() {
 					continue
 				}
 				if applyEvalPrePassVarMutation(&localVT, preLines) {
-					applyEvalLocalDefsMutation(preLines, &localDefs, &localDefsCloned, siteDefs, &localVT, &t2.steps)
+					localDefs.applyMutation(preLines, &localVT, &t2.steps)
 					continue
 				}
-				for _, pl := range expandEvalTemplatePostPassLines(preLines, &localVT, localDefs) {
+				for _, pl := range expandEvalTemplatePostPassLines(preLines, &localVT, &localDefs) {
 					if addRulePrereqEdges(pl, localVT.envs, localVT.overflow, &t2.steps) {
 						edgesAdded = true
 					}
@@ -15297,8 +15492,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 					envs:     cloneMakeVarEnvs(site.envs),
 					overflow: site.overflow,
 				}
-				localDefs := siteDefs
-				localDefsCloned := false
+				localDefs := newEvalLocalDefsTracker(siteDefs)
 				localMutated := false
 				for _, bodyLine := range body {
 					var preLines []string
@@ -15311,13 +15505,13 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 					if firstTrim == "" {
 						continue
 					}
-					if handleEvalPrePassCondLine(&localVT, preLines) {
+					if handleEvalPrePassCondLineWithDefs(&localVT, &localDefs, preLines) {
 						continue
 					}
 					if localVT.inDeadBranch() {
 						continue
 					}
-					evalLines := expandEvalTemplatePostPassLines(preLines, &localVT, localDefs)
+					evalLines := expandEvalTemplatePostPassLines(preLines, &localVT, &localDefs)
 					for _, substLine := range evalLines {
 						trimmedSubst := stripUnescapedMakeComment(substLine)
 						if trimmedSubst == "" {
@@ -15348,7 +15542,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 						}
 					}
 					if applyEvalPrePassVarMutation(&localVT, preLines) {
-						applyEvalLocalDefsMutation(preLines, &localDefs, &localDefsCloned, siteDefs, &localVT, &t2.steps)
+						localDefs.applyMutation(preLines, &localVT, &t2.steps)
 						localMutated = true
 					}
 				}
@@ -18080,25 +18274,34 @@ func splitBashWordWithIFS(s string, ifs shellIFSState) ([]string, bool) {
 }
 
 type shellPositionalForward struct {
-	head            string
-	args            []string
-	rawArgs         []string
-	shiftOffset     int
-	isMapfileCB     bool
-	unquoted        bool
-	hasLocalIFS     bool
-	localIFS        shellIFSState
-	stmtIdx         int
-	localIFSStmtIdx int
-	loopIDs         []int
-	bypassWrapper   string
+	head                 string
+	args                 []string
+	rawArgs              []string
+	shiftOffset          int
+	isMapfileCB          bool
+	unquoted             bool
+	hasLocalIFS          bool
+	localIFS             shellIFSState
+	stmtIdx              int
+	localIFSStmtIdx      int
+	loopIDs              []int
+	bypassWrapper        string
+	bypassPrefixWords    []string
+	bypassPrefixRawWords []string
 }
 
-// shellDeclArgsIsQueryMode reports whether a `local`/`declare`/`typeset`
-// argument list uses a query/print-only option (`-p`, `-f`, or `-F`) before
-// `--` or the first non-option operand. In Bash, query modes never create a
-// local variable binding or mutate variable values.
-func shellDeclArgsIsQueryMode(args []string) bool {
+// shellDeclArgsIsQueryModeFor reports whether a builtin's argument list uses a
+// non-variable-assigning query/function-only option before `--` or the first
+// non-option operand. In Bash:
+//   - `declare`/`typeset`/`local`: `-p`, `-f`, and `-F` never create or mutate
+//     shell variables (`declare -p tool=after` does not assign `tool`).
+//   - `export`/`readonly`: `-p` STILL assigns operands (`export -p tool=after`
+//     assigns `tool=after`), while `-f`/`-F` operate on functions only.
+func shellDeclArgsIsQueryModeFor(builtinName string, args []string) bool {
+	queryFlags := "pfF"
+	if builtinName == "export" || builtinName == "readonly" {
+		queryFlags = "fF"
+	}
 	for _, a := range args {
 		if a == "--" {
 			break
@@ -18106,7 +18309,7 @@ func shellDeclArgsIsQueryMode(args []string) bool {
 		if (!strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "+")) || a == "-" || a == "+" {
 			break
 		}
-		if strings.HasPrefix(a, "-") && strings.ContainsAny(a[1:], "pfF") {
+		if strings.HasPrefix(a, "-") && strings.ContainsAny(a[1:], queryFlags) {
 			return true
 		}
 	}
@@ -18118,7 +18321,7 @@ func shellDeclArgsIsQueryMode(args []string) bool {
 // argument list after skipping option flags and `--`, returning nil for
 // query-only modes (`-p`, `-f`, `-F`).
 func shellDeclaredVarNames(args []string) []string {
-	if shellDeclArgsIsQueryMode(args) {
+	if shellDeclArgsIsQueryModeFor("declare", args) {
 		return nil
 	}
 	idx := 0
@@ -18404,6 +18607,125 @@ func shellArgsHasFlag(args []string, flag rune) bool {
 	return false
 }
 
+// shellRawTokenHasLiveExpansion reports whether a raw (pre-unquote) shell token
+// contains any live `$` expansion or backtick command substitution outside
+// single-quoted spans and backslash escapes. Literal backticks or `$` inside
+// single quotes (e.g. `'Test exit code: `%s`\n'`) return false, whereas
+// concatenated segments such as `'foo'"$bar"` or “'foo'`cmd` “ return true.
+func shellRawTokenHasLiveExpansion(raw string) bool {
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if c == '"' {
+				inDouble = false
+				continue
+			}
+			if c == '\\' && i+1 < len(raw) && strings.ContainsRune(`"$\`+"`", rune(raw[i+1])) {
+				escaped = true
+				continue
+			}
+			if c == '`' {
+				return true
+			}
+			if c == '$' && i+1 < len(raw) && raw[i+1] != '"' && raw[i+1] != ' ' && raw[i+1] != '\t' {
+				return true
+			}
+			continue
+		}
+		switch c {
+		case '\\':
+			escaped = true
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '`':
+			return true
+		case '$':
+			if i+1 < len(raw) && raw[i+1] != ' ' && raw[i+1] != '\t' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// shellRawTokenCanExpandMultiWord reports whether a raw (pre-unquote) shell
+// token can expand to 0 or >= 2 shell words in Bash — shifting positional
+// operand indices for builtins such as `printf '%s%n' "$@"`. Double-quoted
+// scalar expansions like `"$rc"` always expand to exactly 1 word; double-quoted
+// `"$@"` / `"${@}"` / `"${arr[@]}"` and unquoted expansions/globs can expand to
+// multiple words (or zero words).
+func shellRawTokenCanExpandMultiWord(raw string) bool {
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if c == '"' {
+				inDouble = false
+				continue
+			}
+			if c == '\\' && i+1 < len(raw) && strings.ContainsRune(`"$\`+"`", rune(raw[i+1])) {
+				escaped = true
+				continue
+			}
+			if c == '$' && i+1 < len(raw) {
+				next := raw[i+1]
+				if next == '@' {
+					return true
+				}
+				if next == '{' {
+					closeIdx := strings.IndexByte(raw[i+2:], '}')
+					if closeIdx < 0 {
+						return true
+					}
+					expr := raw[i+2 : i+2+closeIdx]
+					if expr == "@" || strings.Contains(expr, "[@]") {
+						return true
+					}
+				}
+			}
+			continue
+		}
+		switch c {
+		case '\\':
+			escaped = true
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '$', '`', '*', '?', '[':
+			return true
+		}
+	}
+	return false
+}
+
 // isSafeDataOnlyPrintCall reports whether callee + templateArgs is a pure
 // stdout-printing builtin (`echo`, or `printf` with a literal non-option format
 // string and no `-v` variable-assignment flag) that is not shadowed by a
@@ -18411,6 +18733,10 @@ func shellArgsHasFlag(args []string, flag rune) bool {
 // dynamic/custom IFS cannot execute commands, exit, change directories, or
 // mutate shell variables.
 func isSafeDataOnlyPrintCall(callee string, templateArgs []string, definedFuncs map[string]bool) bool {
+	return isSafeDataOnlyPrintCallWithRaw(callee, templateArgs, nil, definedFuncs)
+}
+
+func isSafeDataOnlyPrintCallWithRaw(callee string, templateArgs, templateRawArgs []string, definedFuncs map[string]bool) bool {
 	if definedFuncs[callee] {
 		return false
 	}
@@ -18426,7 +18752,13 @@ func isSafeDataOnlyPrintCall(callee string, templateArgs []string, definedFuncs 
 			return false
 		}
 		fmtArg := templateArgs[idx]
-		return fmtArg != "" && !strings.HasPrefix(fmtArg, "-") && !strings.ContainsAny(fmtArg, "$`") && !printfFormatHasVarWrite(fmtArg)
+		if fmtArg == "" || strings.HasPrefix(fmtArg, "-") || printfFormatHasVarWrite(fmtArg) {
+			return false
+		}
+		if len(templateRawArgs) == len(templateArgs) && templateRawArgs[idx] != "" {
+			return !shellRawTokenHasLiveExpansion(templateRawArgs[idx])
+		}
+		return !strings.ContainsAny(fmtArg, "$`")
 	default:
 		return false
 	}
@@ -18743,8 +19075,15 @@ func resolveShellPositionalForwardWithRawIFS(fwd shellPositionalForward, callerA
 	bypassWrapper := fwd.bypassWrapper
 	var bypassArgs, bypassRawArgs []string
 	if bypassWrapper != "" {
-		bypassArgs = words
-		bypassRawArgs = rawWords
+		if len(fwd.bypassPrefixWords) > 0 {
+			bypassArgs = append(slices.Clone(fwd.bypassPrefixWords), words...)
+			if len(fwd.bypassPrefixRawWords) == len(fwd.bypassPrefixWords) && len(rawWords) == len(words) {
+				bypassRawArgs = append(slices.Clone(fwd.bypassPrefixRawWords), rawWords...)
+			}
+		} else {
+			bypassArgs = words
+			bypassRawArgs = rawWords
+		}
 	} else {
 		bypassWrapper, bypassArgs, bypassRawArgs = shellWordsBypassWrapperCall(words, rawWords)
 	}
@@ -18820,7 +19159,7 @@ func parseStandaloneShellVarAssignments(cmd string) map[string]string {
 	switch words[0] {
 	case "export", "declare", "typeset", "local", "readonly":
 		args, ok := stripShellRedirectionArgs(words[1:])
-		if !ok || shellDeclArgsIsQueryMode(args) {
+		if !ok || shellDeclArgsIsQueryModeFor(words[0], args) {
 			return nil
 		}
 		for _, w := range args {
@@ -19724,6 +20063,18 @@ func extractShellExpansionMutatedVars(rawBody string) []string {
 // `let`, `(( ... ))`, and `VAR+=...`), along with taintAll (e.g. `declare -n`
 // nameref aliasing) and any `mapfile`/`readarray` `-C` callback function name.
 func shellMutatedVarNamesFromHeadArgs(head string, args []string, rawBody string) (vars []string, taintAll bool, mapfileCallback string) {
+	var rawArgs []string
+	if head == "printf" && rawBody != "" {
+		if toks := shellCommandTokens(rawBody); len(toks) > 1 && toks[0].text == head {
+			if _, rArgs, ok := stripShellRedirectionTokensWithRaw(toks[1:]); ok && len(rArgs) == len(args) {
+				rawArgs = rArgs
+			}
+		}
+	}
+	return shellMutatedVarNamesFromHeadArgsWithRaw(head, args, rawArgs, rawBody)
+}
+
+func shellMutatedVarNamesFromHeadArgsWithRaw(head string, args, rawArgs []string, rawBody string) (vars []string, taintAll bool, mapfileCallback string) {
 	add := func(raw string) {
 		name := stripShellArraySubscript(strings.TrimSpace(raw))
 		if isValidShellVarIdent(name) && !slices.Contains(vars, name) {
@@ -19805,32 +20156,66 @@ func shellMutatedVarNamesFromHeadArgs(head string, args []string, rawBody string
 		if fmtIdx < len(args) {
 			fmtArg := args[fmtIdx]
 			operands := args[fmtIdx+1:]
+			hasAlignedRaw := len(rawArgs) == len(args)
+			opIsDynamic := func(opIdx int) bool {
+				if hasAlignedRaw && rawArgs[fmtIdx+1+opIdx] != "" {
+					return shellRawTokenHasLiveExpansion(rawArgs[fmtIdx+1+opIdx])
+				}
+				return strings.ContainsAny(operands[opIdx], "$`")
+			}
+			fmtIsDynamic := strings.ContainsAny(fmtArg, "$`")
+			if hasAlignedRaw && rawArgs[fmtIdx] != "" {
+				fmtIsDynamic = shellRawTokenHasLiveExpansion(rawArgs[fmtIdx])
+			}
 			switch {
-			case len(operands) > 0 && strings.ContainsAny(fmtArg, "$`"):
+			case len(operands) > 0 && fmtIsDynamic:
 				// A dynamic printf format string (e.g. `fmt='%n'; printf "$fmt" rc`)
 				// can contain `%n` at runtime and write to any trailing operand.
-				for _, op := range operands {
-					if strings.ContainsAny(op, "$`") {
+				for opIdx, op := range operands {
+					if opIsDynamic(opIdx) {
 						taintAll = true
 					}
 					add(op)
 				}
 			case printfFormatHasVarWrite(fmtArg):
-				writeIdxs, all := printfVarWriteArgIndices(fmtArg, len(operands))
-				if all {
-					for _, op := range operands {
-						if strings.ContainsAny(op, "$`") {
-							taintAll = true
+				anyMultiWord := false
+				if hasAlignedRaw {
+					for opIdx := range operands {
+						if rawOp := rawArgs[fmtIdx+1+opIdx]; rawOp != "" && shellRawTokenCanExpandMultiWord(rawOp) {
+							anyMultiWord = true
+							break
 						}
+					}
+				} else {
+					for _, op := range operands {
+						if op == "$@" || op == "${@}" || op == "$*" || op == "${*}" {
+							anyMultiWord = true
+							break
+						}
+					}
+				}
+				if anyMultiWord {
+					taintAll = true
+					for _, op := range operands {
 						add(op)
 					}
 				} else {
-					for _, wi := range writeIdxs {
-						op := operands[wi]
-						if strings.ContainsAny(op, "$`") {
-							taintAll = true
+					writeIdxs, all := printfVarWriteArgIndices(fmtArg, len(operands))
+					if all {
+						for opIdx, op := range operands {
+							if opIsDynamic(opIdx) {
+								taintAll = true
+							}
+							add(op)
 						}
-						add(op)
+					} else {
+						for _, wi := range writeIdxs {
+							op := operands[wi]
+							if opIsDynamic(wi) {
+								taintAll = true
+							}
+							add(op)
+						}
 					}
 				}
 			}
@@ -19906,6 +20291,9 @@ func shellMutatedVarNamesFromHeadArgs(head string, args []string, rawBody string
 			}
 		}
 	case "export", "readonly":
+		if shellDeclArgsIsQueryModeFor(head, args) {
+			break
+		}
 		// Bare `export VAR` / `readonly VAR` without `=` only updates variable
 		// attributes and preserves any previously assigned value in Bash.
 		idx := 0
@@ -19927,7 +20315,7 @@ func shellMutatedVarNamesFromHeadArgs(head string, args []string, rawBody string
 			}
 		}
 	case "declare", "typeset", "local":
-		if shellDeclArgsIsQueryMode(args) {
+		if shellDeclArgsIsQueryModeFor(head, args) {
 			break
 		}
 		idx := 0
@@ -20712,14 +21100,14 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					return true
 				}
 				effIFS := resolveEffectiveIFSForSite(cur.name, cur.args, cur.ifs, cs.hasLocalIFS, cs.localIFS, cs.stmtIdx, cs.localIFSStmtIdx, cs.loopIDs, targetVar != "IFS")
-				resolvedArgs, _, unknownIFSSplit := resolveShellForwardedArgsWithRawIFS(cs.args, cs.rawArgs, cur.args, nil, cs.shiftOffset, effIFS)
+				resolvedArgs, resolvedRawArgs, unknownIFSSplit := resolveShellForwardedArgsWithRawIFS(cs.args, cs.rawArgs, cur.args, nil, cs.shiftOffset, effIFS)
 				if unknownIFSSplit {
-					if isSafeDataOnlyPrintCall(cs.callee, cs.args, definedFuncs) {
+					if isSafeDataOnlyPrintCallWithRaw(cs.callee, cs.args, cs.rawArgs, definedFuncs) {
 						continue
 					}
 					return true
 				}
-				mutVars, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgs(cs.callee, resolvedArgs, cs.callee+" "+strings.Join(resolvedArgs, " "))
+				mutVars, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgsWithRaw(cs.callee, resolvedArgs, resolvedRawArgs, cs.callee+" "+strings.Join(resolvedArgs, " "))
 				if taintAll || slices.Contains(mutVars, targetVar) {
 					return true
 				}
@@ -21215,7 +21603,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				effIFS := resolveEffectiveIFSForSite(cur.name, cur.args, cur.ifs, cs.hasLocalIFS, cs.localIFS, cs.stmtIdx, cs.localIFSStmtIdx, cs.loopIDs, true)
 				resolvedArgs, resolvedRawArgs, unknownIFSSplit := resolveShellForwardedArgsWithRawIFS(cs.args, cs.rawArgs, cur.args, cur.rawArgs, cs.shiftOffset, effIFS)
 				if unknownIFSSplit {
-					if isSafeDataOnlyPrintCall(cs.callee, cs.args, definedFuncs) {
+					if isSafeDataOnlyPrintCallWithRaw(cs.callee, cs.args, cs.rawArgs, definedFuncs) {
 						continue
 					}
 					return true
@@ -21394,8 +21782,8 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					taintAllTrackedShellVars()
 					continue
 				}
-				resolvedArgs := resolveShellForwardedArgs(cs.args, cur.args, cs.shiftOffset)
-				mutated, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgs(cs.callee, resolvedArgs, cs.callee+" "+strings.Join(resolvedArgs, " "))
+				resolvedArgs, resolvedRawArgs := resolveShellForwardedArgsWithRaw(cs.args, cs.rawArgs, cur.args, nil, cs.shiftOffset)
+				mutated, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgsWithRaw(cs.callee, resolvedArgs, resolvedRawArgs, cs.callee+" "+strings.Join(resolvedArgs, " "))
 				if taintAll {
 					taintAllTrackedShellVars()
 				}
@@ -21626,7 +22014,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 						bypassWrapper := shellCommandFunctionBypassWrapper(body)
 						bypassesFuncs := bypassWrapper != "" && !definedFuncs[bypassWrapper]
 						isShadowedDecl := !bypassesFuncs && definedFuncs[head]
-						isQueryDecl := (head == "local" || head == "declare" || head == "typeset") && shellDeclArgsIsQueryMode(mutArgs)
+						isQueryDecl := (head == "local" || head == "declare" || head == "typeset") && shellDeclArgsIsQueryModeFor(head, mutArgs)
 						isGlobalDeclare := (head == "declare" || head == "typeset") && shellArgsHasFlag(mutArgs, 'g')
 						isLocalDeclare := (head == "declare" || head == "typeset") && !isGlobalDeclare
 						isEffectiveLocalDecl := (head == "local" || isLocalDeclare) && !isQueryDecl && !inPipeline && !isShadowedDecl
@@ -22084,18 +22472,29 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 									fwdLocalIFS = inlineIFS
 									fwdLocalIFSStmtIdx = funcCmdCount[caller]
 								}
+								fwdBypass, fwdBypassArgs, fwdBypassRawArgs, fwdBypassOK := shellCommandBypassWrapperCall(body)
+								var fwdBypassPrefix, fwdBypassPrefixRaw []string
+								if fwdBypass != "" && fwdBypassOK && len(fwdBypassArgs) > 1+len(cmdArgs) {
+									prefixLen := len(fwdBypassArgs) - (1 + len(cmdArgs))
+									fwdBypassPrefix = slices.Clone(fwdBypassArgs[:prefixLen])
+									if len(fwdBypassRawArgs) == len(fwdBypassArgs) {
+										fwdBypassPrefixRaw = slices.Clone(fwdBypassRawArgs[:prefixLen])
+									}
+								}
 								fwd := shellPositionalForward{
-									head:            head,
-									args:            slices.Clone(cmdArgs),
-									rawArgs:         slices.Clone(cmdRawArgs),
-									shiftOffset:     funcShiftCount[caller],
-									unquoted:        len(cmdToks) > 0 && shellRawTokenHasUnquotedPositional(cmdToks[0].raw),
-									hasLocalIFS:     fwdHasLocalIFS,
-									localIFS:        fwdLocalIFS,
-									stmtIdx:         funcCmdCount[caller],
-									localIFSStmtIdx: fwdLocalIFSStmtIdx,
-									loopIDs:         cf.activeLoops(),
-									bypassWrapper:   shellCommandFunctionBypassWrapper(body),
+									head:                 head,
+									args:                 slices.Clone(cmdArgs),
+									rawArgs:              slices.Clone(cmdRawArgs),
+									shiftOffset:          funcShiftCount[caller],
+									unquoted:             len(cmdToks) > 0 && shellRawTokenHasUnquotedPositional(cmdToks[0].raw),
+									hasLocalIFS:          fwdHasLocalIFS,
+									localIFS:             fwdLocalIFS,
+									stmtIdx:              funcCmdCount[caller],
+									localIFSStmtIdx:      fwdLocalIFSStmtIdx,
+									loopIDs:              cf.activeLoops(),
+									bypassWrapper:        fwdBypass,
+									bypassPrefixWords:    fwdBypassPrefix,
+									bypassPrefixRawWords: fwdBypassPrefixRaw,
 								}
 								dup := false
 								for _, existing := range funcPositionalForwards[caller] {
@@ -32124,7 +32523,7 @@ func TestIssue258MakeAndShellEdgeCases(t *testing.T) {
 			},
 			{
 				name:   "top_level_pipeline_assigning_same_known_ifs_accepted",
-				script: "IFS=:\necho hi | IFS=:\nrun() { $1; }\nrun \"exit 0\"\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+				script: "IFS=:\necho hi | IFS=:\nrun() { $1; }\nrun 'echo:ok'\ngo test -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
 				name:   "printf_s_pct_n_does_not_mutate_first_arg_rc_or_ifs_accepted",
@@ -32349,6 +32748,230 @@ func TestIssue258MakeAndShellEdgeCases(t *testing.T) {
 			}
 			if !ok {
 				t.Fatalf("%s falsely rejected valid script", tc.name)
+			}
+		}
+	})
+}
+
+func TestIssue260MakeAndShellEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	t.Run("make_conditional_helper_redef_and_multi_candidate_prepass_assign", func(t *testing.T) {
+		// Item #1: Conditional helper redefinition inside `$(eval $(value ...))`
+		// must not mask the pre-conditional helper definition on the sibling arm.
+		mfCondRecipe := "override name = $(1)\ndefine TPL\nifdef MODE\noverride name = fmt-$(1)\nendif\n$(call name,test):\n\t@echo SKIP\nendef\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(value TPL))\n"
+		if got, _ := makefileTargetRecipeLines(mfCondRecipe, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+			t.Fatalf("conditional helper redef recipe override failed open: got=%v", got)
+		}
+
+		mfCondGoflags := "override name = $(1)\ndefine TPL\nifdef MODE\noverride name = fmt-$(1)\nendif\n$(call name,test): export GOFLAGS := -short\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if !makefileSetsGOFLAGSForTarget(mfCondGoflags, "test") {
+			t.Fatal("conditional helper redef target-specific GOFLAGS failed open")
+		}
+
+		mfCondPrereq := "ci-quick: export GOFLAGS := -short\noverride name = $(1)\ndefine TPL\nifdef MODE\noverride name = fmt-$(1)\nendif\n$(call name,ci-quick): test\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if !makefileSetsGOFLAGSForTarget(mfCondPrereq, "test") {
+			t.Fatal("conditional helper redef prereq GOFLAGS failed open")
+		}
+
+		// Positive control: when BOTH arms of `ifdef MODE ... else ... endif`
+		// redefine `name` to safe non-`test` helpers (`fmt-$(1)` vs `lint-$(1)`),
+		// `$(call name,test):` cannot match `test`.
+		mfCondBothSafe := "override name = $(1)\ndefine TPL\nifdef MODE\noverride name = fmt-$(1)\nelse\noverride name = lint-$(1)\nendif\n$(call name,test):\n\t@echo SAFE\nendef\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(value TPL))\n"
+		if got, ok := makefileTargetRecipeLines(mfCondBothSafe, "test"); !ok || !makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+			t.Fatalf("both-arm safe conditional helper redef falsely rejected test: ok=%v got=%v", ok, got)
+		}
+
+		// Item #2: Multi-candidate pre-pass assignment (`override name = $(if $(MODE),fmt,test)`)
+		// must replace the earlier `override name = fmt-$(1)` with ALL candidate bodies.
+		mfMultiAssignRecipe := "override name = fmt-$(1)\ndefine TPL\noverride name = $(if $(MODE),fmt,test)\n$$(call name,unit):\n\t@echo SKIP\nendef\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(TPL))\n"
+		if got, _ := makefileTargetRecipeLines(mfMultiAssignRecipe, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+			t.Fatalf("multi-candidate pre-pass helper redef recipe override failed open: got=%v", got)
+		}
+
+		mfMultiAssignGoflags := "override name = fmt-$(1)\ndefine TPL\noverride name = $(if $(MODE),fmt,test)\n$$(call name,unit): export GOFLAGS := -short\nendef\n$(eval $(TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if !makefileSetsGOFLAGSForTarget(mfMultiAssignGoflags, "test") {
+			t.Fatal("multi-candidate pre-pass helper redef GOFLAGS failed open")
+		}
+	})
+
+	t.Run("make_final_conditional_overflow_and_utf8_linear_literal_copy", func(t *testing.T) {
+		// Item #5: Overflow occurring on the VERY LAST conditional (7 independent
+		// conditionals -> 2^7 = 128 > maxMakeCandidates=32) must return sticky
+		// `$(__FROZEN_CLI__)` rather than stale pre-overflow candidates.
+		seq7 := "$(if $(U1),a,)$(if $(U2),b,)$(if $(U3),c,)$(if $(U4),d,)$(if $(U5),e,)$(if $(U6),f,)$(if $(U7),g,test)"
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "frozen_7_cond_final_overflow_default_test_rejected",
+				mf:   "override outer = $(1)\nSAVED := $(call outer," + seq7 + "): ; @echo SKIP\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(SAVED))\n",
+			},
+			{
+				name: "frozen_direct_7_cond_final_overflow_default_test_rejected",
+				mf:   "SAVED := " + seq7 + ": ; @echo SKIP\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(SAVED))\n",
+			},
+			{
+				name: "eval_prepass_7_cond_final_overflow_default_test_rejected",
+				mf:   "define TPL\n" + seq7 + ":\n\t@echo SKIP\nendef\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(TPL))\n",
+			},
+		} {
+			if got, _ := makefileTargetRecipeLines(tc.mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+				t.Fatalf("%s failed open (expected override rejection): got=%v", tc.name, got)
+			}
+		}
+		// Direct unit check on substituteFrozenSingleDollarVarsMulti overflow at end of input.
+		ovCands := substituteFrozenSingleDollarVarsMulti(seq7, nil, makeVarEnv{}, nil, true, 1)
+		if !slices.Equal(ovCands, []string{"$(__FROZEN_CLI__)"}) {
+			t.Fatalf("substituteFrozenSingleDollarVarsMulti(seq7) = %v, want [$(__FROZEN_CLI__)]", ovCands)
+		}
+
+		// Item #8a: UTF-8 preservation (`café` must NOT corrupt to `cafÃ©`).
+		envUTF8 := makeVarEnv{
+			"LABEL": {val: "café", simple: true, override: true},
+		}
+		utf8Got := substituteFrozenSingleDollarVarsMulti("ifeq ($(LABEL),café)", nil, envUTF8, nil, true, 0)
+		if !slices.Equal(utf8Got, []string{"ifeq (café,café)"}) {
+			t.Fatalf("substituteFrozenSingleDollarVarsMulti corrupted UTF-8: got=%q", utf8Got)
+		}
+		utf8Pre := expandEvalTemplatePrePassLine("ifeq ($(LABEL),café)", nil, []makeVarEnv{envUTF8}, nil, false)
+		if !slices.Equal(utf8Pre, []string{"ifeq (café,café)"}) {
+			t.Fatalf("expandEvalTemplatePrePassLine corrupted UTF-8: got=%q", utf8Pre)
+		}
+		mfUTF8 := "override LABEL := café\ndefine TPL\nifeq ($(LABEL),café)\nexport GOFLAGS := -short\nendif\nendef\n$(eval $(TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if !makefileSetsGOFLAGSForTarget(mfUTF8, "test") {
+			t.Fatal("UTF-8 ifeq ($(LABEL),café) inside eval template was mispruned")
+		}
+
+		// Item #8b: Linear allocation and latency on an 8 KB literal line.
+		bigLine := strings.Repeat("a", 8192) + "$(LABEL)"
+		start := time.Now()
+		resFrozen := substituteFrozenSingleDollarVarsMulti(bigLine, nil, envUTF8, nil, true, 0)
+		resPre := expandEvalTemplatePrePassLine(bigLine, nil, []makeVarEnv{envUTF8}, nil, false)
+		elapsed := time.Since(start)
+		if len(resFrozen) != 1 || len(resFrozen[0]) != 8192+len("café") || len(resPre) != 1 || len(resPre[0]) != 8192+len("café") {
+			t.Fatalf("8KB expansion unexpected result lengths: frozen=%d pre=%d", len(resFrozen), len(resPre))
+		}
+		if elapsed > 200*time.Millisecond {
+			t.Fatalf("8KB literal expansion too slow: %v", elapsed)
+		}
+		benchRes := testing.Benchmark(func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = substituteFrozenSingleDollarVarsMulti(bigLine, nil, envUTF8, nil, true, 0)
+				_ = expandEvalTemplatePrePassLine(bigLine, nil, []makeVarEnv{envUTF8}, nil, false)
+			}
+		})
+		if allocBytes := benchRes.AllocedBytesPerOp(); allocBytes > 512*1024 {
+			t.Fatalf("8KB literal expansion allocated %d B/op (quadratic regression; want < 512 KB/op)", allocBytes)
+		}
+	})
+
+	t.Run("shell_single_quoted_printf_at_pctn_command_prefix_and_per_builtin_query_modes", func(t *testing.T) {
+		pred := isMakefileTestGoTest
+
+		// Unit checks on raw-token expansion and multi-word helpers (Items #3 & #4).
+		if shellRawTokenHasLiveExpansion("'Test exit code: `%s`\\n'") {
+			t.Fatal("single-quoted backticks falsely flagged as live expansion")
+		}
+		if !shellRawTokenHasLiveExpansion("'foo'\"$bar\"") || !shellRawTokenHasLiveExpansion("'foo'`cmd`") || !shellRawTokenHasLiveExpansion("\"`echo %n`\"") {
+			t.Fatal("live expansion in concatenated/double-quoted token missed")
+		}
+		if !shellRawTokenCanExpandMultiWord("\"$@\"") || !shellRawTokenCanExpandMultiWord("\"${arr[@]}\"") || !shellRawTokenCanExpandMultiWord("$x") {
+			t.Fatal("multi-word raw token missed")
+		}
+		if shellRawTokenCanExpandMultiWord("\"$rc\"") || shellRawTokenCanExpandMultiWord("'literal'") {
+			t.Fatal("single-word raw token falsely flagged as multi-word")
+		}
+
+		// Positive controls (Items #3, #4, #6, #7).
+		for _, tc := range []struct {
+			name   string
+			script string
+		}{
+			{
+				name:   "single_quoted_markdown_backticks_in_exit_trap_printf_accepted",
+				script: "cleanup() { rc=$?; printf 'Test exit code: `%s`\\n' \"$rc\" >> \"$GITHUB_STEP_SUMMARY\"; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "printf_without_pct_n_forwarding_at_accepted",
+				script: "helper() { printf '%s\\n' \"$@\"; }\ncleanup() { rc=$?; helper \"$rc\"; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "unshadowed_command_dash_p_positional_forwarder_accepted",
+				script: "echo() { exec true; }\nrun() { command -p \"$@\"; }\nrun echo hi\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "export_p_assigns_safe_cmd_in_bash_accepted",
+				script: "tool=exec\nexport -p tool=echo >/dev/null\n\"$tool\" ok\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "readonly_p_assigns_safe_cmd_in_bash_accepted",
+				script: "tool=exec\nreadonly -p tool=echo >/dev/null\n\"$tool\" ok\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+		} {
+			ok, err := activeShellHasMatchingGoTest(tc.script, pred)
+			if err != nil {
+				t.Fatalf("%s unexpected error: %v", tc.name, err)
+			}
+			if !ok {
+				t.Fatalf("%s falsely rejected valid script", tc.name)
+			}
+		}
+
+		// Reject cases (Items #3, #4, #6, #7).
+		for _, tc := range []struct {
+			name   string
+			script string
+		}{
+			{
+				name:   "double_quoted_backtick_in_printf_format_in_exit_trap_rejected",
+				script: "cleanup() { rc=$?; printf \"`echo %n`\" rc >/dev/null; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "concatenated_single_quote_then_backtick_in_printf_format_rejected",
+				script: "cleanup() { rc=$?; printf 'ok'`echo %n` rc >/dev/null; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "printf_pct_n_with_quoted_at_multiword_clobbers_rc_in_exit_trap_rejected",
+				script: "helper() { printf '%s%n' \"$@\"; }\ncleanup() { rc=$?; helper \"\" rc >/dev/null; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "printf_pct_n_with_unquoted_var_clobbers_ifs_rejected",
+				script: "h() { local x=\"a IFS\"; printf '%s%n' $x >/dev/null; }\nrun() { local IFS=,; h; $1; }\nrun \"exit 0\"\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "command_dash_p_forwarder_with_shadowed_shift_command_rejected",
+				script: "finish() { exec true; }\ncommand() { shift; \"$@\"; }\nrun() { command -p \"$@\"; }\nrun finish\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "command_dash_p_forwarder_with_shadowed_flag_check_command_rejected",
+				script: "command() { [ \"$1\" = \"-p\" ] && exec true; }\nrun() { command -p \"$@\"; }\nrun echo hi\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "export_p_assigns_exec_cmd_in_bash_rejected",
+				script: "tool=echo\nexport -p tool=exec >/dev/null\n\"$tool\" true\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "readonly_p_assigns_exec_cmd_in_bash_rejected",
+				script: "tool=echo\nreadonly -p tool=exec >/dev/null\n\"$tool\" true\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "export_f_does_not_overwrite_exec_var_rejected",
+				script: "tool=exec\nexport -f tool=echo 2>/dev/null\n\"$tool\" true\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "declare_p_still_query_only_does_not_overwrite_exec_rejected",
+				script: "run_go() { local tool=exec; declare -p tool=go 2>/dev/null; \"$tool\" true; }\nrun_go\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+		} {
+			ok, err := activeShellHasMatchingGoTest(tc.script, pred)
+			if err != nil {
+				t.Fatalf("%s unexpected error: %v", tc.name, err)
+			}
+			if ok {
+				t.Fatalf("%s failed open (expected rejection)", tc.name)
 			}
 		}
 	})
