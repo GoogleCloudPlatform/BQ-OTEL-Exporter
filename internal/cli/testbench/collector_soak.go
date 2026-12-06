@@ -1331,6 +1331,20 @@ func classifyDiagKeyTokenSlice(t diagKeyTokenSlice, allowJSONOnly bool) overlong
 			if prev == "oauth" || prev == "oauth1" || prev == "oauth2" {
 				return overlongKeyMatchSecret
 			}
+		case "code":
+			switch prev {
+			case "confirmation", "confirm", "verification", "verify",
+				"recovery", "reset", "backup", "security",
+				"auth", "authorization", "oauth", "oauth2",
+				"activation", "challenge", "otp", "totp", "hotp",
+				"mfa", "2fa", "pin", "invite", "device", "user",
+				"login", "signin", "signup", "onetime", "email", "sms":
+				return overlongKeyMatchSecret
+			case "time":
+				if t.count >= 3 && t.toks[t.count-3] == "one" {
+					return overlongKeyMatchSecret
+				}
+			}
 		case "response":
 			if prev == "saml" {
 				return overlongKeyMatchSecret
@@ -16046,6 +16060,11 @@ func normalizeJSONEscapedSlashesWithMap(s string) (string, []int) {
 // appendSensitiveWebhookURLPathSpans. Nil in production.
 var testWebhookCoverChecksHook func(int)
 
+// testWebhookFragProbeBytesHook is an optional test-only hook invoked with the
+// number of query bytes inspected by the SPA hash-route lookahead in Pass 1 of
+// appendSensitiveWebhookURLPathSpansWithOpts. Nil in production.
+var testWebhookFragProbeBytesHook func(int)
+
 func matchHashFragmentDelimAt(s string, pos int) int {
 	if pos >= len(s) {
 		return 0
@@ -16199,6 +16218,10 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 		return urlEnd
 	}
 	// Pass 1: Full HTTP(S) and scheme-relative (//host/path) webhook/capability URLs.
+	hasHashFrag := strings.IndexByte(norm, '#') >= 0 ||
+		containsASCIIFold(norm, "%23") ||
+		containsASCIIFold(norm, `\u0023`)
+	fragProbeBytes := 0
 	type coveredRange struct{ start, end int }
 	var covered []coveredRange
 	if strings.Contains(norm, "//") {
@@ -16323,49 +16346,57 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 			// Scan SPA hash-route fragments (`#/reset-password/<token>`,
 			// `#!/verify/<code>`, `\u0023/reset-password/<token>`) while leaving
 			// plain non-route anchors (`#section-2`, `#top`) untouched.
-			fragProbe := urlEnd
-			if fragProbe < len(norm) && norm[fragProbe] == '?' {
-				for fragProbe < len(norm) {
-					c := norm[fragProbe]
-					if c == '#' || c == ' ' || c == '\t' || c == '<' || c == '>' || c == '}' || c == ']' ||
-						(c == '"' && tokenOpenQuote != '\'') || (c == '\'' && tokenOpenQuote == '\'') ||
-						(c == ')' && wrappedInParen) {
-						break
-					}
-					if c == '%' && matchHashFragmentDelimAt(norm, fragProbe) > 0 {
-						break
-					}
-					if c == '\\' {
-						if matchHashFragmentDelimAt(norm, fragProbe) > 0 {
+			// Bound fragProbe on list/URL delimiters (including `,` and nested
+			// `http(s)://`) and skip completely when the line has no hash marker
+			// so comma-separated URL lists stay strictly O(N).
+			if hasHashFrag {
+				fragProbe := urlEnd
+				if fragProbe < len(norm) && norm[fragProbe] == '?' {
+					probeStart := fragProbe
+					for fragProbe < len(norm) {
+						c := norm[fragProbe]
+						if c == '#' || c == ',' || c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+							c == '<' || c == '>' || c == '}' || c == ']' ||
+							(c == '"' && tokenOpenQuote != '\'') || (c == '\'' && tokenOpenQuote == '\'') ||
+							(c == ')' && wrappedInParen) {
 							break
 						}
-						if fragProbe+1 < len(norm) && (norm[fragProbe+1] == '"' || norm[fragProbe+1] == 'n' || norm[fragProbe+1] == 'r' || norm[fragProbe+1] == 't') {
+						if c == '%' && matchHashFragmentDelimAt(norm, fragProbe) > 0 {
 							break
 						}
-					}
-					fragProbe++
-				}
-			}
-			if hashLen := matchHashFragmentDelimAt(norm, fragProbe); hashLen > 0 {
-				fragStart := fragProbe + hashLen
-				bangLen := matchHashBangMarkAt(norm, fragStart)
-				fragRouteStart := fragStart + bangLen
-				if fragRouteStart < len(norm) && norm[fragRouteStart] == '/' {
-					fragRouteEnd := scanPathEnd(norm, fragRouteStart, tokenOpenQuote, wrappedInParen)
-					emitSensitiveURLPathSpans(hostLow, norm[fragRouteStart:fragRouteEnd], allowAmbiguousOpaque, func(rStart, rEnd int) {
-						emitMapped(fragRouteStart+rStart, fragRouteStart+rEnd)
-					})
-					urlEnd = fragRouteEnd
-				} else if bangLen > 0 && fragRouteStart < len(norm) && isASCIIAlnum(norm[fragRouteStart]) {
-					fragRouteEnd := scanPathEnd(norm, fragRouteStart, tokenOpenQuote, wrappedInParen)
-					rawRoute := norm[fragRouteStart:fragRouteEnd]
-					if strings.IndexByte(rawRoute, '/') > 0 {
-						emitSensitiveURLPathSpans(hostLow, "/"+rawRoute, allowAmbiguousOpaque, func(rStart, rEnd int) {
-							if rStart >= 1 && rEnd > rStart {
-								emitMapped(fragRouteStart+rStart-1, fragRouteStart+rEnd-1)
+						if c == '\\' {
+							if matchHashFragmentDelimAt(norm, fragProbe) > 0 {
+								break
 							}
+							if fragProbe+1 < len(norm) && (norm[fragProbe+1] == '"' || norm[fragProbe+1] == 'n' || norm[fragProbe+1] == 'r' || norm[fragProbe+1] == 't') {
+								break
+							}
+						}
+						fragProbe++
+					}
+					fragProbeBytes += fragProbe - probeStart
+				}
+				if hashLen := matchHashFragmentDelimAt(norm, fragProbe); hashLen > 0 {
+					fragStart := fragProbe + hashLen
+					bangLen := matchHashBangMarkAt(norm, fragStart)
+					fragRouteStart := fragStart + bangLen
+					if fragRouteStart < len(norm) && norm[fragRouteStart] == '/' {
+						fragRouteEnd := scanPathEnd(norm, fragRouteStart, tokenOpenQuote, wrappedInParen)
+						emitSensitiveURLPathSpans(hostLow, norm[fragRouteStart:fragRouteEnd], allowAmbiguousOpaque, func(rStart, rEnd int) {
+							emitMapped(fragRouteStart+rStart, fragRouteStart+rEnd)
 						})
 						urlEnd = fragRouteEnd
+					} else if bangLen > 0 && fragRouteStart < len(norm) && isASCIIAlnum(norm[fragRouteStart]) {
+						fragRouteEnd := scanPathEnd(norm, fragRouteStart, tokenOpenQuote, wrappedInParen)
+						rawRoute := norm[fragRouteStart:fragRouteEnd]
+						if strings.IndexByte(rawRoute, '/') > 0 {
+							emitSensitiveURLPathSpans(hostLow, "/"+rawRoute, allowAmbiguousOpaque, func(rStart, rEnd int) {
+								if rStart >= 1 && rEnd > rStart {
+									emitMapped(fragRouteStart+rStart-1, fragRouteStart+rEnd-1)
+								}
+							})
+							urlEnd = fragRouteEnd
+						}
 					}
 				}
 			}
@@ -16374,6 +16405,9 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 			}
 			pos = max(pos, urlEnd)
 		}
+	}
+	if testWebhookFragProbeBytesHook != nil {
+		testWebhookFragProbeBytesHook(fragProbeBytes)
 	}
 	// Pass 2: Origin-less path-only webhook URIs (e.g. uri="/services/T.../B.../...",
 	// uri="/api/v10/webhooks/<id>/<tok>", uri="/integration/<key>/enqueue") and
@@ -19170,6 +19204,7 @@ const diagJSONSecretKeyPattern = `(?i:(?:[a-z0-9_-]+\.)*(?:` +
 	`private_key|private-key|private_key_id|private-key-id|client_secret|client-secret|client_email|client-email|client_id|client-id|` +
 	`refresh_token|access_token|id_token|subject_token|actor_token|session_token|auth_token|bearer_token|api_token|oauth_token|oauth_verifier|code_verifier|pkce_verifier|oauth_signature|` +
 	`refresh-token|access-token|id-token|subject-token|actor-token|session-token|auth-token|bearer-token|api-token|oauth-token|oauth-verifier|code-verifier|pkce-verifier|oauth-signature|` +
+	`confirmation_code|confirmation-code|confirm_code|confirm-code|verification_code|verification-code|verify_code|verify-code|recovery_code|recovery-code|reset_code|reset-code|backup_code|backup-code|security_code|security-code|activation_code|activation-code|challenge_code|challenge-code|one_time_code|one-time-code|onetime_code|onetime-code|otp_code|otp-code|mfa_code|mfa-code|totp_code|totp-code|hotp_code|hotp-code|pin_code|pin-code|passcode|auth_code|auth-code|authorization_code|authorization-code|oauth_code|oauth-code|login_code|login-code|signin_code|signin-code|signup_code|signup-code|invite_code|invite-code|` +
 	`token_json|token-json|credentials_json|credentials-json|credentials_file|credentials-file|credential_file|credential-file|` +
 	`impersonate|impersonate_service_account|impersonate-service-account|audience|` +
 	`password|passwd|passphrase|secret|secret_key|secret-key|signing_secret|hmac_secret|webhook_secret|jwt_secret|session_secret|shared_secret|api_secret|` +
@@ -19178,7 +19213,7 @@ const diagJSONSecretKeyPattern = `(?i:(?:[a-z0-9_-]+\.)*(?:` +
 	`x-goog-iap-jwt-assertion|x_goog_iap_jwt_assertion|iap-jwt-assertion|iap_jwt_assertion|jwt-assertion|jwt_assertion|` +
 	`x-auth-token|x_auth_token|x-api-token|x_api_token|x-csrf-token|x_csrf_token|x-xsrf-token|x_xsrf_token|x-amz-security-token|x_amz_security_token|` +
 	`cookie|cookie2|set-cookie|set_cookie|set-cookie2|set_cookie2|bearer|jwt|` +
-	`[a-z0-9_-]+(?:_|-)(?:password|passwd|passphrase|secret|secret_key|secret-key|api_key|api-key|auth_token|auth-token|access_token|access-token|refresh_token|refresh-token|id_token|id-token|subject_token|subject-token|actor_token|actor-token|session_token|session-token|bearer_token|bearer-token|api_token|api-token|oauth_token|oauth-token|oauth_verifier|oauth-verifier|code_verifier|code-verifier|pkce_verifier|pkce-verifier|oauth_signature|oauth-signature|jwt_assertion|jwt-assertion|cookie|cookie2|bearer|jwt|private_key|private-key|private_key_id|private-key-id|client_secret|client-secret|client_email|client-email|client_id|client-id|credentials_json|credentials-json|credentials_file|credentials-file|credential_file|credential-file|token_json|token-json)` +
+	`[a-z0-9_-]+(?:_|-)(?:password|passwd|passphrase|secret|secret_key|secret-key|api_key|api-key|auth_token|auth-token|access_token|access-token|refresh_token|refresh-token|id_token|id-token|subject_token|subject-token|actor_token|actor-token|session_token|session-token|bearer_token|bearer-token|api_token|api-token|oauth_token|oauth-token|oauth_verifier|oauth-verifier|code_verifier|code-verifier|pkce_verifier|pkce-verifier|oauth_signature|oauth-signature|confirmation_code|confirmation-code|confirm_code|confirm-code|verification_code|verification-code|verify_code|verify-code|recovery_code|recovery-code|reset_code|reset-code|backup_code|backup-code|security_code|security-code|activation_code|activation-code|challenge_code|challenge-code|one_time_code|one-time-code|otp_code|otp-code|mfa_code|mfa-code|totp_code|totp-code|hotp_code|hotp-code|pin_code|pin-code|passcode|auth_code|auth-code|authorization_code|authorization-code|oauth_code|oauth-code|login_code|login-code|signup_code|signup-code|invite_code|invite-code|jwt_assertion|jwt-assertion|cookie|cookie2|bearer|jwt|private_key|private-key|private_key_id|private-key-id|client_secret|client-secret|client_email|client-email|client_id|client-id|credentials_json|credentials-json|credentials_file|credentials-file|credential_file|credential-file|token_json|token-json)` +
 	`)(?:\[\d+\]|\.\d+)?)`
 
 const diagJSONAuthKeyPattern = `(?i:(?:[a-z0-9_-]+\.)*(?:authorization|proxy-authorization|proxy_authorization|[a-z0-9_-]+(?:_|-)authorization)(?:\[\d+\]|\.\d+)?)`
@@ -25267,9 +25302,16 @@ func isSensitiveURLQueryParamKeyPlain(k string) bool {
 	case "code", "auth_code", "auth-code", "authorization_code", "authorization-code",
 		"oauth_code", "oauth-code", "oauth_verifier", "oauth-verifier",
 		"code_verifier", "code-verifier", "pkce_verifier", "pkce-verifier",
+		"confirmation_code", "confirmation-code", "confirm_code", "confirm-code",
 		"verification_code", "verification-code",
 		"verify_code", "verify-code", "reset_code", "reset-code",
 		"recovery_code", "recovery-code", "backup_code", "backup-code",
+		"security_code", "security-code", "activation_code", "activation-code",
+		"challenge_code", "challenge-code", "one_time_code", "one-time-code",
+		"onetime_code", "onetime-code", "totp_code", "totp-code", "hotp_code", "hotp-code",
+		"login_code", "login-code", "signin_code", "signin-code",
+		"signup_code", "signup-code", "email_code", "email-code",
+		"sms_code", "sms-code", "2fa_code", "2fa-code",
 		"invite_code", "invite-code", "device_code", "device-code",
 		"user_code", "user-code", "otp_code", "otp-code", "mfa_code", "mfa-code",
 		"passcode", "pin_code", "pin-code", "otp", "totp", "hotp", "pin",
@@ -25640,7 +25682,10 @@ func isSafeNonCredentialQueryParamKeyPlain(k string) bool {
 		"project_code", "project-code", "state",
 		"trace_id", "span_id", "request_id", "correlation_id",
 		"page", "limit", "offset", "cursor", "sort", "filter", "q", "query",
-		"component", "service", "app", "workload", "role", "job", "env", "tier",
+		"component", "service", "service.name", "service_name", "service-name",
+		"service.namespace", "service.version", "deployment.environment",
+		"host.name", "cloud.region", "cloud.provider",
+		"app", "workload", "role", "job", "env", "tier",
 		"retry_count", "status", "ok", "v", "version", "format", "lang", "locale":
 		return true
 	default:
@@ -25774,6 +25819,10 @@ func isCredentialShapedURLQueryValue(k, v string) bool {
 	if len(v) < 24 || strings.HasPrefix(vLow, "http://") || strings.HasPrefix(vLow, "https://") || strings.HasPrefix(v, "/") ||
 		strings.HasPrefix(vLow, "http%3a%2f%2f") || strings.HasPrefix(vLow, "https%3a%2f%2f") || strings.HasPrefix(vLow, "%2f") ||
 		containsPercentEncodedURLMarker(v) {
+		return false
+	}
+	if _, _, isInflux := classifyInfluxUserOrPassKey(k); !isInflux &&
+		(isHumanDelimitedServiceLabel(v, '-') || isHumanDelimitedServiceLabel(v, '_')) {
 		return false
 	}
 	hasUpper, hasLower, hasDigit, hasBase64Sym := false, false, false, false
@@ -26264,6 +26313,8 @@ func appendStandaloneFormEncodedSecretSpans(val string, baseOff int, appendSpan 
 							nextP = q + totalLen
 							break
 						}
+						q += totalLen - 1
+					} else if totalLen > 1 {
 						q += totalLen - 1
 					}
 				}
@@ -27280,6 +27331,34 @@ func hasLocalizedVerificationOrOTPCue(line string) bool {
 	return false
 }
 
+func isCodePromptVerbWord(w string) bool {
+	switch w {
+	case "enter", "input", "type", "submit", "provide", "insert", "paste",
+		"confirm", "verify", "prompt", "prompted", "prompting",
+		"ask", "asked", "request", "requested":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCodePromptBridgeWord(w string) bool {
+	switch w {
+	case "your", "the", "an", "this", "that", "for", "of", "to", "my", "our",
+		"new", "next", "latest", "sent", "received", "emailed", "texted",
+		"sms", "email", "phone", "mobile", "app", "authenticator",
+		"six", "four", "eight", "digit", "digits", "numeric", "short",
+		"temp", "temporary", "one", "time", "single", "use", "unique",
+		"secret", "security", "login", "signin", "signup", "auth",
+		"verification", "verify", "confirmation", "confirm",
+		"recovery", "backup", "reset", "access", "activation",
+		"invite", "challenge", "mfa", "otp", "2fa", "totp", "pass":
+		return true
+	default:
+		return false
+	}
+}
+
 func classifyBareTokensLineContext(line string) bareTokensLineContext {
 	if testBareTokensContextScanBytesHook != nil {
 		testBareTokensContextScanBytesHook(len(line))
@@ -27290,6 +27369,7 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 	var prevPrev, prev string
 	prevWasLogLevelError := false
 	sawCodeInClause := false
+	codePromptSteps := 0
 	pendingPin := false
 	pinPostSteps := 0
 	pinPreSteps := 0
@@ -27313,6 +27393,7 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 			}
 			pinPreSteps = 0
 			sawCodeInClause = false
+			codePromptSteps = 0
 		}
 		// At the start of each alphanumeric run, check the whole normalized
 		// identifier before CamelCase splitting so mixed-case identifiers such
@@ -27381,6 +27462,9 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 				}
 				if pinPreSteps > 0 {
 					pinPreSteps--
+				}
+				if codePromptSteps > 0 {
+					codePromptSteps--
 				}
 			}
 			continue
@@ -27598,6 +27682,19 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 				(i >= len(line) || (line[i] != '_' && line[i] != '-' && line[i] != '=' && line[i] != ':')) {
 				return bareTokensCtxDisallow
 			}
+		}
+		if codePromptSteps > 0 {
+			if w == "code" || w == "codes" || w == "token" {
+				return bareTokensCtxDisallow
+			}
+			if isCodePromptBridgeWord(w) {
+				codePromptSteps--
+			} else if !isCodePromptVerbWord(w) {
+				codePromptSteps = 0
+			}
+		}
+		if isCodePromptVerbWord(w) {
+			codePromptSteps = 4
 		}
 		if w == "code" || w == "codes" {
 			sawCodeInClause = true
@@ -29738,6 +29835,28 @@ func hasCredentialLeafSuffix(leaf string) bool {
 		"_code_verifier", "-code-verifier",
 		"_pkce_verifier", "-pkce-verifier",
 		"_oauth_signature", "-oauth-signature",
+		"_confirmation_code", "-confirmation-code",
+		"_confirm_code", "-confirm-code",
+		"_verification_code", "-verification-code",
+		"_verify_code", "-verify-code",
+		"_recovery_code", "-recovery-code",
+		"_reset_code", "-reset-code",
+		"_backup_code", "-backup-code",
+		"_security_code", "-security-code",
+		"_activation_code", "-activation-code",
+		"_challenge_code", "-challenge-code",
+		"_one_time_code", "-one-time-code",
+		"_otp_code", "-otp-code",
+		"_mfa_code", "-mfa-code",
+		"_totp_code", "-totp-code",
+		"_hotp_code", "-hotp-code",
+		"_pin_code", "-pin-code",
+		"_auth_code", "-auth-code",
+		"_authorization_code", "-authorization-code",
+		"_oauth_code", "-oauth-code",
+		"_login_code", "-login-code",
+		"_signup_code", "-signup-code",
+		"_invite_code", "-invite-code",
 		"_private_key", "-private-key",
 		"_private_key_id", "-private-key-id",
 		"_client_secret", "-client-secret",
@@ -31956,11 +32075,16 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 	}
 }
 
+// testJSONUnicodeBackslashStepsHook is an optional test-only hook invoked with
+// the number of backslashes traversed by matchJSONUnicodeEscapeAt. Nil in prod.
+var testJSONUnicodeBackslashStepsHook func(int)
+
 // matchJSONUnicodeEscapeAt evaluates a contiguous backslash run at s[pos:] for
 // an active JSON \uXXXX (bs%2 == 1, consuming 1 backslash) or double-escaped
 // \\uXXXX (bs%4 == 2, consuming 2 backslashes) escape. prefixKeep is the count
 // of leading literal backslashes preceding the active escape, and totalLen is
-// bs + 5 (the full backslash run plus uXXXX).
+// bs + 5 when ok is true, or bs (the full contiguous backslash run length) when
+// ok is false so callers advance past long backslash runs in O(1).
 func matchJSONUnicodeEscapeAt(s string, pos int) (cp int, prefixKeep, totalLen int, ok bool) {
 	if pos >= len(s) || s[pos] != '\\' {
 		return 0, 0, 0, false
@@ -31969,6 +32093,9 @@ func matchJSONUnicodeEscapeAt(s string, pos int) (cp int, prefixKeep, totalLen i
 	for pos+bs < len(s) && s[pos+bs] == '\\' {
 		bs++
 	}
+	if testJSONUnicodeBackslashStepsHook != nil {
+		testJSONUnicodeBackslashStepsHook(bs)
+	}
 	var bsUsed int
 	switch {
 	case bs%2 == 1:
@@ -31976,18 +32103,18 @@ func matchJSONUnicodeEscapeAt(s string, pos int) (cp int, prefixKeep, totalLen i
 	case bs%4 == 2:
 		bsUsed = 2
 	default:
-		return 0, 0, 0, false
+		return 0, 0, bs, false
 	}
 	uPos := pos + bs
 	if uPos+5 > len(s) || (s[uPos] != 'u' && s[uPos] != 'U') {
-		return 0, 0, 0, false
+		return 0, 0, bs, false
 	}
 	h0 := hexNibble(s[uPos+1])
 	h1 := hexNibble(s[uPos+2])
 	h2 := hexNibble(s[uPos+3])
 	h3 := hexNibble(s[uPos+4])
 	if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 {
-		return 0, 0, 0, false
+		return 0, 0, bs, false
 	}
 	return (h0 << 12) | (h1 << 8) | (h2 << 4) | h3, bs - bsUsed, bs + 5, true
 }
@@ -32105,11 +32232,26 @@ func findMySQLQuotedFieldOpen(norm string, minScan, atIdx, targetEnd int) (bodyS
 	return 0, 0, 0, false
 }
 
+func isMySQLEmptyDBBoundaryAt(norm string, pos int) bool {
+	if pos >= len(norm) {
+		return true
+	}
+	switch norm[pos] {
+	case ' ', '\t', '\r', '\n', '"', '\'', ',', ';', ')', ']', '}', '>':
+		return true
+	case '\\':
+		return pos+1 >= len(norm) || norm[pos+1] == '"' || norm[pos+1] == '\'' ||
+			norm[pos+1] == 'n' || norm[pos+1] == 'r' || norm[pos+1] == 't'
+	default:
+		return false
+	}
+}
+
 // collectMySQLNativeDSNSpansInNorm masks passwords (and secret API-key usernames)
 // in Go go-sql-driver/mysql native DSNs without a `scheme://` prefix (e.g.
 // `user:pass@tcp(host:3306)/db`, `user:pass@unix(/path)/db`,
 // `user:pass@cloudsql(proj:region:inst)/db`, `user:pass@(host:3306)/db`,
-// `user:pass@/db`, `user:pass@tcp/db`).
+// `user:pass@/db`, `user:pass@/`, `user:pass@tcp/db`).
 func collectMySQLNativeDSNSpansInNorm(norm string, appendMapped func(nStart, nEnd int)) {
 	lastConsumedEnd := 0
 	for pos := 0; pos < len(norm); {
@@ -32129,6 +32271,8 @@ func collectMySQLNativeDSNSpansInNorm(norm string, appendMapped func(nStart, nEn
 						break
 					}
 					i += totalLen - 1
+				} else if totalLen > 1 {
+					i += totalLen - 1
 				}
 			}
 		}
@@ -32138,12 +32282,16 @@ func collectMySQLNativeDSNSpansInNorm(norm string, appendMapped func(nStart, nEn
 		afterAt := atIdx + atLen
 		pos = afterAt
 		targetEnd := -1
-		// Shape B: parenthesis-free default transport (`user:pass@/mydb`, not `@//`).
+		// Shape B: parenthesis-free default transport (`user:pass@/mydb` or
+		// empty-db `user:pass@/` at quote/field/EOL boundary, never `@//`).
 		if sLen := matchMySQLSlashAt(norm, afterAt); sLen > 0 {
 			afterSlash := afterAt + sLen
-			if afterSlash < len(norm) && matchMySQLSlashAt(norm, afterSlash) == 0 {
+			if afterSlash >= len(norm) {
+				targetEnd = afterSlash
+			} else if matchMySQLSlashAt(norm, afterSlash) == 0 {
 				nextB := norm[afterSlash]
-				if isASCIIAlnum(nextB) || nextB == '_' || nextB == '-' || nextB == '?' || nextB == '.' {
+				if isASCIIAlnum(nextB) || nextB == '_' || nextB == '-' || nextB == '?' || nextB == '.' ||
+					isMySQLEmptyDBBoundaryAt(norm, afterSlash) {
 					targetEnd = afterSlash
 				}
 			}
@@ -32272,6 +32420,8 @@ func collectMySQLNativeDSNSpansInNorm(norm string, appendMapped func(nStart, nEn
 						firstColonLen = totalLen - prefixKeep
 						break
 					}
+					k += totalLen - 1
+				} else if totalLen > 1 {
 					k += totalLen - 1
 				}
 			}
@@ -34119,6 +34269,146 @@ func appendJSONStringURLQuerySpans(spans []diagSpan, valSlice string, baseOff in
 	return spans
 }
 
+func isNumericJSONSecretKeyLow(keyLow string) bool {
+	if dot := strings.LastIndexByte(keyLow, '.'); dot >= 0 && dot+1 < len(keyLow) {
+		keyLow = keyLow[dot+1:]
+	}
+	switch keyLow {
+	case "oauth_verifier", "oauth-verifier",
+		"code_verifier", "code-verifier",
+		"pkce_verifier", "pkce-verifier",
+		"confirmation_code", "confirmation-code",
+		"confirm_code", "confirm-code",
+		"verification_code", "verification-code",
+		"verify_code", "verify-code",
+		"recovery_code", "recovery-code",
+		"reset_code", "reset-code",
+		"backup_code", "backup-code",
+		"security_code", "security-code",
+		"activation_code", "activation-code",
+		"challenge_code", "challenge-code",
+		"one_time_code", "one-time-code",
+		"onetime_code", "onetime-code",
+		"otp_code", "otp-code",
+		"mfa_code", "mfa-code",
+		"totp_code", "totp-code",
+		"hotp_code", "hotp-code",
+		"pin_code", "pin-code",
+		"passcode",
+		"auth_code", "auth-code",
+		"authorization_code", "authorization-code",
+		"oauth_code", "oauth-code",
+		"login_code", "login-code",
+		"signin_code", "signin-code",
+		"signup_code", "signup-code",
+		"invite_code", "invite-code",
+		"otp", "totp", "hotp":
+		return true
+	default:
+		return false
+	}
+}
+
+// collectJSONNumericSecretSpansInLine masks numeric JSON values for
+// verification/confirmation/OTP/OAuth-verifier keys (e.g.
+// `{"oauth_verifier":123456}` -> `{"oauth_verifier":"[REDACTED]"}` and escaped
+// `\"confirmation_code\":483726` -> `\"confirmation_code\":\"[REDACTED]\"`)
+// while keeping output valid JSON.
+func collectJSONNumericSecretSpansInLine(line string, lineOffset int, enclosingMasks []diagSpan) []diagSpan {
+	if strings.IndexByte(line, '"') < 0 || strings.IndexByte(line, ':') < 0 {
+		return nil
+	}
+	eol := stripSingleTrailingCR(line, len(line))
+	var spans []diagSpan
+	for pos := 0; pos < eol; {
+		rel := strings.IndexByte(line[pos:eol], ':')
+		if rel < 0 {
+			break
+		}
+		colonIdx := pos + rel
+		pos = colonIdx + 1
+		keyEndQ := colonIdx
+		for keyEndQ > 0 && (line[keyEndQ-1] == ' ' || line[keyEndQ-1] == '\t') {
+			keyEndQ--
+		}
+		if keyEndQ < 2 || line[keyEndQ-1] != '"' {
+			continue
+		}
+		escapedKey := keyEndQ >= 3 && line[keyEndQ-2] == '\\' && countBackslashesBefore(line, keyEndQ-1)%2 == 1
+		keyInnerEnd := keyEndQ - 1
+		if escapedKey {
+			keyInnerEnd--
+		}
+		kStart := keyInnerEnd
+		minK := max(0, keyInnerEnd-48)
+		for kStart > minK {
+			b := line[kStart-1]
+			if !isASCIIAlnum(b) && b != '_' && b != '-' && b != '.' {
+				break
+			}
+			kStart--
+		}
+		if kStart == keyInnerEnd || kStart == 0 || line[kStart-1] != '"' {
+			continue
+		}
+		if escapedKey && (kStart < 2 || line[kStart-2] != '\\') {
+			continue
+		}
+		if !isNumericJSONSecretKeyLow(strings.ToLower(line[kStart:keyInnerEnd])) {
+			continue
+		}
+		vStart := colonIdx + 1
+		for vStart < eol && (line[vStart] == ' ' || line[vStart] == '\t') {
+			vStart++
+		}
+		if vStart >= eol {
+			break
+		}
+		vEnd := vStart
+		if line[vEnd] == '-' {
+			vEnd++
+		}
+		digStart := vEnd
+		for vEnd < eol && line[vEnd] >= '0' && line[vEnd] <= '9' {
+			vEnd++
+		}
+		if vEnd == digStart {
+			continue
+		}
+		if vEnd < eol && line[vEnd] == '.' {
+			fracStart := vEnd + 1
+			for fracStart < eol && line[fracStart] >= '0' && line[fracStart] <= '9' {
+				fracStart++
+			}
+			if fracStart == vEnd+1 {
+				continue
+			}
+			vEnd = fracStart
+		}
+		if vEnd < eol {
+			nextB := line[vEnd]
+			if nextB != ',' && nextB != '}' && nextB != ']' && nextB != ' ' && nextB != '\t' && nextB != '\\' {
+				continue
+			}
+		}
+		if isPosCoveredBySortedMasks(lineOffset+vStart, enclosingMasks) {
+			continue
+		}
+		repl := `"[REDACTED]"`
+		if escapedKey {
+			repl = `\"[REDACTED]\"`
+		}
+		spans = append(spans, diagSpan{
+			start: lineOffset + vStart,
+			end:   lineOffset + vEnd,
+			kind:  diagSpanCred,
+			repl:  repl,
+		})
+		pos = vEnd
+	}
+	return spans
+}
+
 func collectJSONLogMessageKVSecretSpansInLine(line string, lineOffset int, enclosingMasks []diagSpan) []diagSpan {
 	hasEqOrURL := strings.IndexByte(line, '=') >= 0 || strings.IndexByte(line, '/') >= 0 ||
 		strings.IndexByte(line, '%') >= 0 ||
@@ -34340,6 +34630,9 @@ func appendNonQuotedStructuralSpansCore(
 		}
 		if jsonKVSpans := collectJSONLogMessageKVSecretSpansInLine(line, offset, enclosingMasks); len(jsonKVSpans) > 0 {
 			colonSpans = append(colonSpans, jsonKVSpans...)
+		}
+		if jsonNumSpans := collectJSONNumericSecretSpansInLine(line, offset, enclosingMasks); len(jsonNumSpans) > 0 {
+			colonSpans = append(colonSpans, jsonNumSpans...)
 		}
 		spans = append(spans, colonSpans...)
 		lineBaseLogfmtMasks := enclosingMasks

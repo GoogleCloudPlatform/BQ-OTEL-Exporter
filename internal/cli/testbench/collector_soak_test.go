@@ -77971,6 +77971,176 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("round23_review_regressions", func(t *testing.T) {
+		type parityCase struct {
+			name      string
+			in        string
+			want      string
+			checkJSON bool
+		}
+		groups := []struct {
+			name  string
+			cases []parityCase
+		}{
+			{
+				name: "confirmation_code_cognito_and_sibling_code_keys",
+				cases: []parityCase{
+					{
+						name: "cognito_confirmation_link_and_non_secret_codes",
+						in: `level=warn authorization=denied response=403 uri=/confirmUser/?client_id=example&user_name=demo&confirmation_code=483726 component=bq` + "\n" +
+							`level=info uri="https://app.example/confirmUser/?confirmation_code=483726&status_code=200&country_code=US&postal_code=94105&promo_code=SAVE10" component=bq` + "\n" +
+							`level=info uri="https://app.example/confirm;confirmation_code=483726" component=bq` + "\n" +
+							`level=info body="user_name=demo&confirmation_code=483726&security_code=991122&currency_code=USD" component=bq` + "\n" +
+							`level=info confirmation_code=483726 error_code=E42 http_code=403 exit_code=1 component=bq`,
+						want: `level=warn authorization=[REDACTED] response=403 uri=/confirmUser/?client_id=example&user_name=demo&confirmation_code=[REDACTED] component=bq` + "\n" +
+							`level=info uri="https://app.example/confirmUser/?confirmation_code=[REDACTED]&status_code=200&country_code=US&postal_code=94105&promo_code=SAVE10" component=bq` + "\n" +
+							`level=info uri="https://app.example/confirm;confirmation_code=[REDACTED]" component=bq` + "\n" +
+							`level=info body="user_name=demo&confirmation_code=[REDACTED]&security_code=[REDACTED]&currency_code=USD" component=bq` + "\n" +
+							`level=info confirmation_code=[REDACTED] error_code=E42 http_code=403 exit_code=1 component=bq`,
+					},
+					{
+						name:      "json_string_and_numeric_confirmation_code_and_oauth_verifier",
+						in:        `{"confirmation_code":483726,"oauth_verifier":123456,"status_code":200,"msg":"{\"confirmation_code\":483726,\"oauth_verifier\":789012}"}`,
+						want:      `{"confirmation_code":"[REDACTED]","oauth_verifier":"[REDACTED]","status_code":200,"msg":"{\"confirmation_code\":\"[REDACTED]\",\"oauth_verifier\":\"[REDACTED]\"}"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_string_confirmation_code_preserved_benign_codes",
+						in:        `{"confirmation_code":"483726","security_code":"112233","country_code":"US","exit_code":0}`,
+						want:      `{"confirmation_code":"[REDACTED]","security_code":"[REDACTED]","country_code":"US","exit_code":0}`,
+						checkJSON: true,
+					},
+				},
+			},
+			{
+				name: "mysql_native_dsn_empty_database_boundaries",
+				cases: []parityCase{
+					{
+						name: "mysql_empty_db_quoted_unquoted_and_benign_controls",
+						in: `level=warn authorization=denied response=403 uri="reader:SampleOnly@/" component=bq` + "\n" +
+							`level=warn uri='reader:SampleOnly@/' component=bq` + "\n" +
+							`level=warn uri=reader:SampleOnly@/ component=bq` + "\n" +
+							`level=warn uri=reader:SampleOnly@/` + "\n" +
+							`level=warn uri="reader:SampleOnly@tcp/" component=bq` + "\n" +
+							`level=warn uri="reader:SampleOnly@tcp(db.example:3306)/" component=bq` + "\n" +
+							`level=info contact=alice@example.com/ note=user@/ tag=foo:bar@example.com/ component=bq`,
+						want: `level=warn authorization=[REDACTED] response=403 uri="reader:[REDACTED]@/" component=bq` + "\n" +
+							`level=warn uri='reader:[REDACTED]@/' component=bq` + "\n" +
+							`level=warn uri=reader:[REDACTED]@/ component=bq` + "\n" +
+							`level=warn uri=reader:[REDACTED]@/` + "\n" +
+							`level=warn uri="reader:[REDACTED]@tcp/" component=bq` + "\n" +
+							`level=warn uri="reader:[REDACTED]@tcp(db.example:3306)/" component=bq` + "\n" +
+							`level=info contact=alice@example.com/ note=user@/ tag=foo:bar@example.com/ component=bq`,
+					},
+					{
+						name:      "json_uri_and_msg_mysql_empty_db",
+						in:        `{"uri":"reader:SampleOnly@/","msg":"uri=\"reader:SampleOnly@/\""}`,
+						want:      `{"uri":"reader:[REDACTED]@/","msg":"uri=\"reader:[REDACTED]@/\""}`,
+						checkJSON: true,
+					},
+				},
+			},
+			{
+				name: "explicit_code_prompts_veto_sibling_accounting_fields",
+				cases: []parityCase{
+					{
+						name: "code_prompts_with_determiners_veto_token_bucket_while_benign_telemetry_preserved",
+						in: `level=info msg="Enter your code" token_bucket=10 tokens=483726` + "\n" +
+							`level=info msg="Please enter the 6-digit code" token_bucket=10 tokens=483726` + "\n" +
+							`level=info msg="Input your security code" prompt_tokens=10 tokens=483726` + "\n" +
+							`level=info msg="Type your login code" token_bucket=10 tokens=483726` + "\n" +
+							`level=info msg="Submit the code" token_bucket=10 tokens=483726` + "\n" +
+							`level=info msg="Enter your token" token_bucket=10 tokens=483726` + "\n" +
+							`level=info msg="Provide your confirmation code" prompt_tokens=10 tokens=483726` + "\n" +
+							`level=info msg="code generation completed" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info status_code=200 token_bucket=10 tokens=30` + "\n" +
+							`level=info msg="enter review mode" prompt_tokens=10 tokens=30`,
+						want: `level=info msg="Enter your code" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="Please enter the 6-digit code" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="Input your security code" prompt_tokens=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="Type your login code" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="Submit the code" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="Enter your token" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="Provide your confirmation code" prompt_tokens=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="code generation completed" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info status_code=200 token_bucket=10 tokens=30` + "\n" +
+							`level=info msg="enter review mode" prompt_tokens=10 tokens=30`,
+					},
+				},
+			},
+			{
+				name: "service_name_query_param_preserved_while_random_tokens_redacted",
+				cases: []parityCase{
+					{
+						name: "hyphenated_service_name_preserved_and_mixed_case_token_masked",
+						in:   `level=info uri="https://app.example/trace?service.name=checkout-prod-shared-service-01&target=checkout-prod-shared-service-01&x=AbCdEfGh-IjKlMnOpQrStUv-01" component=bq`,
+						want: `level=info uri="https://app.example/trace?service.name=checkout-prod-shared-service-01&target=checkout-prod-shared-service-01&x=[REDACTED]" component=bq`,
+					},
+				},
+			},
+		}
+		for _, g := range groups {
+			t.Run(g.name, func(t *testing.T) {
+				for _, tc := range g.cases {
+					if tc.checkJSON {
+						got := sanitizeCollectorDiagnosticsWithExporterID(tc.in, nil, nil)
+						if got != tc.want {
+							t.Fatalf("%s:\ngot:  %q\nwant: %q", tc.name, got, tc.want)
+						}
+						if !json.Valid([]byte(got)) {
+							t.Fatalf("%s: sanitized JSON invalid: %s", tc.name, got)
+						}
+					}
+					assertExactParity(t, tc.name, tc.in+"\n", tc.want)
+				}
+			})
+		}
+
+		t.Run("backslash_run_unicode_escape_linear_scaling", func(t *testing.T) {
+			measure := func(n int) int {
+				steps := 0
+				prev := testJSONUnicodeBackslashStepsHook
+				testJSONUnicodeBackslashStepsHook = func(s int) { steps += s }
+				defer func() { testJSONUnicodeBackslashStepsHook = prev }()
+				line := `level=warn note="` + strings.Repeat(`\`, n) + `" dsn="reader:SecretPass47@tcp(db.example:3306)/app"` + "\n"
+				got := sanitizeCollectorDiagnosticsWithExporterID(line, nil, nil)
+				if strings.Contains(got, "SecretPass47") {
+					t.Fatalf("n=%d leaked SecretPass47: %q", n, got)
+				}
+				return steps
+			}
+			s400 := measure(400)
+			s4000 := measure(4000)
+			ratio := float64(s4000) / float64(max(1, s400))
+			t.Logf("backslash_run_unicode_escape: n=400 steps=%d, n=4000 steps=%d (ratio=%.2fx)", s400, s4000, ratio)
+			if s400 == 0 || ratio > 20.0 {
+				t.Fatalf("expected O(N) backslash scan (ratio <= 20x), got s400=%d s4000=%d ratio=%.2fx", s400, s4000, ratio)
+			}
+		})
+
+		t.Run("comma_separated_url_list_frag_probe_linear_scaling", func(t *testing.T) {
+			measure := func(n int) int {
+				probed := 0
+				prev := testWebhookFragProbeBytesHook
+				testWebhookFragProbeBytesHook = func(b int) { probed += b }
+				defer func() { testWebhookFragProbeBytesHook = prev }()
+				line := "level=info urls=" + strings.Repeat("https://a.example/x?k=1,", n) + "https://app.example/#/reset-password/AbCdEfGhIjKlMnOpQrStUv\n"
+				got := sanitizeCollectorDiagnosticsWithExporterID(line, nil, nil)
+				if strings.Contains(got, "AbCdEfGhIjKlMnOpQrStUv") {
+					t.Fatalf("n=%d leaked reset token", n)
+				}
+				return probed
+			}
+			p400 := measure(400)
+			p4000 := measure(4000)
+			ratio := float64(p4000) / float64(max(1, p400))
+			t.Logf("comma_separated_url_list_frag_probe: n=400 bytes=%d, n=4000 bytes=%d (ratio=%.2fx)", p400, p4000, ratio)
+			if p400 == 0 || ratio > 20.0 {
+				t.Fatalf("expected O(N) fragProbe scan (ratio <= 20x), got p400=%d p4000=%d ratio=%.2fx", p400, p4000, ratio)
+			}
+		})
+	})
 }
 
 var raceDetectorEnabled = func() bool {
