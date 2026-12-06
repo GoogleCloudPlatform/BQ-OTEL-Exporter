@@ -15654,7 +15654,8 @@ func isSignedDottedCapabilityToken(core string) bool {
 
 func isBenignShortTechTokenLow(low string) bool {
 	switch low {
-	case "oauth2", "base64", "base32", "sha256", "sha384", "sha512", "crc32",
+	case "oauth2", "base64", "base64url", "base32", "sha256", "sha384", "sha512", "crc32",
+		"hmacsha1", "hmacsha256", "hmacsha512",
 		"v1beta1", "v1alpha1", "v1alpha", "v2beta1", "v2alpha1", "v2alpha",
 		"tls12", "tls13", "utf16", "utf32", "http2", "http3", "ipv4", "ipv6",
 		"x509", "pkcs12", "ed25519":
@@ -15662,6 +15663,39 @@ func isBenignShortTechTokenLow(low string) bool {
 	default:
 		return false
 	}
+}
+
+func isAPIVersionPathSegmentLow(low string) bool {
+	if len(low) < 4 || len(low) > 12 || low[0] != 'v' {
+		return false
+	}
+	i := 1
+	for i < len(low) && low[i] >= '0' && low[i] <= '9' {
+		i++
+	}
+	if i == 1 || i-1 > 2 || i >= len(low) {
+		return false
+	}
+	rest := low[i:]
+	switch {
+	case strings.HasPrefix(rest, "alpha"):
+		rest = rest[len("alpha"):]
+	case strings.HasPrefix(rest, "beta"):
+		rest = rest[len("beta"):]
+	case strings.HasPrefix(rest, "rc"):
+		rest = rest[len("rc"):]
+	default:
+		return false
+	}
+	if len(rest) > 2 {
+		return false
+	}
+	for j := 0; j < len(rest); j++ {
+		if rest[j] < '0' || rest[j] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func isOpaquePathCapabilitySegmentOnRoute(seg string, allowAmbiguousOpaque, onSensitiveRoute bool) bool {
@@ -15686,8 +15720,11 @@ func isOpaquePathCapabilitySegmentOnRoute(seg string, allowAmbiguousOpaque, onSe
 				allAlnum = false
 			}
 		}
-		if allAlnum && hasAlpha && hasDigit && !isBenignShortTechTokenLow(strings.ToLower(seg)) {
-			return true
+		if allAlnum && hasAlpha && hasDigit {
+			segLow := strings.ToLower(seg)
+			if !isBenignShortTechTokenLow(segLow) && !isAPIVersionPathSegmentLow(segLow) && !isVersionedServiceIdentifier(segLow) {
+				return true
+			}
 		}
 	}
 	if len(seg) < 8 {
@@ -21251,15 +21288,21 @@ func hasLineDigestAuthContext(line string) bool {
 			}
 			if p > 0 && (line[p-1] == '=' || line[p-1] == ':') {
 				k := strings.ToLower(extractFieldKeyBeforeAssign(line, p-1))
+				if hdrLeaf, ok := stripHTTPHeaderKeyPrefix(k); ok {
+					k = hdrLeaf
+				}
 				if dot := strings.LastIndexByte(k, '.'); dot >= 0 && dot+1 < len(k) {
 					k = k[dot+1:]
 				}
+				k = stripHTTPHeaderLeafIndexSuffix(k)
 				switch k {
 				case "auth_scheme", "auth-scheme", "authscheme", "scheme",
+					"http_auth_scheme", "http-auth-scheme", "httpauthscheme",
 					"auth_type", "auth-type", "authtype",
 					"auth", "authorization", "authorization_scheme", "authorization-scheme", "authorizationscheme",
-					"proxy-authorization", "proxy_authorization",
-					"www-authenticate", "www_authenticate", "proxy-authenticate", "proxy_authenticate",
+					"proxy-authorization", "proxy_authorization", "proxyauthorization",
+					"www-authenticate", "www_authenticate", "wwwauthenticate",
+					"proxy-authenticate", "proxy_authenticate", "proxyauthenticate",
 					"mechanism", "auth_mechanism", "auth-mechanism", "authmechanism",
 					"auth_method", "auth-method", "authmethod":
 					return true
@@ -26646,6 +26689,7 @@ func isConnStringSecretKey(key string) bool {
 	switch low {
 	case "pwd", "pass", "password", "passwd", "sslpassword", "ssl_password", "ssl-password", "ssl password",
 		"sharedaccesskey", "shared_access_key", "shared-access-key", "shared access key",
+		"sharedaccesssignature", "shared_access_signature", "shared-access-signature", "shared access signature",
 		"accountkey", "account_key", "account-key", "account key",
 		"accesskey", "access_key", "access-key", "access key",
 		"clientsecret", "client_secret", "client-secret", "client secret",
@@ -26766,6 +26810,41 @@ func startsWithLibpqKeyEq(s string, pos int) bool {
 	return matchConnStringEqAt(s, eqPos) > 0
 }
 
+func hasLibpqAnchorHint(s string) bool {
+	if strings.IndexByte(s, ' ') < 0 && strings.IndexByte(s, '\t') < 0 {
+		return false
+	}
+	return containsASCIIFold(s, "host") ||
+		containsASCIIFold(s, "dbname") ||
+		containsASCIIFold(s, "sslmode") ||
+		containsASCIIFold(s, "pgservice") ||
+		containsASCIIFold(s, "connect_timeout")
+}
+
+func findClosingConnStringSingleQuote(s string) int {
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '\\':
+			if i+1 < len(s) && (s[i+1] == '\'' || s[i+1] == '\\') {
+				i += 2
+				continue
+			}
+			i++
+		case '\'':
+			if i+1 < len(s) && s[i+1] == '\'' {
+				i += 2
+				continue
+			}
+			return i
+		case '\r', '\n':
+			return -1
+		default:
+			i++
+		}
+	}
+	return -1
+}
+
 // appendConnectionStringKVSecretSpansInLine scans connection-string credentials
 // on a single log line without allowing Pass A/B to cross JSON string literal
 // boundaries (for example, an empty `Password=` immediately before a JSON
@@ -26793,7 +26872,7 @@ func appendConnectionStringKVSecretSpansInLine(line string, lineOffset int, appe
 				nextI = strEnd + 1
 			}
 			inner := seg[strStart:strEnd]
-			if (strings.IndexByte(inner, ';') >= 0 || containsASCIIFold(inner, `\u003b`)) &&
+			if (strings.IndexByte(inner, ';') >= 0 || containsASCIIFold(inner, `\u003b`) || hasLibpqAnchorHint(inner)) &&
 				(strings.IndexByte(inner, '=') >= 0 || containsASCIIFold(inner, `\u003d`)) {
 				appendConnectionStringKVSecretSpans(inner, segOff+strStart, appendSpan)
 			}
@@ -26829,7 +26908,7 @@ func appendConnectionStringKVSecretSpansInLine(line string, lineOffset int, appe
 		if afterKey < len(line) && line[afterKey] == ':' {
 			if jIdx > 0 {
 				prefix := line[:jIdx]
-				if (strings.IndexByte(prefix, ';') >= 0 || containsASCIIFold(prefix, `\u003b`)) &&
+				if (strings.IndexByte(prefix, ';') >= 0 || containsASCIIFold(prefix, `\u003b`) || hasLibpqAnchorHint(prefix)) &&
 					(strings.IndexByte(prefix, '=') >= 0 || containsASCIIFold(prefix, `\u003d`)) {
 					appendConnectionStringKVSecretSpans(prefix, lineOffset, appendSpan)
 				}
@@ -26979,7 +27058,7 @@ func appendConnectionStringKVSecretSpans(val string, baseOff int, appendSpan fun
 					vStart, vEnd, nextI = vPos, vPos, vPos+1
 					outerQuote = 0
 					closingOuterEmpty = true
-				case val[vPos] == '\'' && outerQuote == '\'':
+				case val[vPos] == '\'' && outerQuote == '\'' && (vPos+1 >= len(val) || val[vPos+1] != '\''):
 					vStart, vEnd, nextI = vPos, vPos, vPos+1
 					outerQuote = 0
 					closingOuterEmpty = true
@@ -27021,23 +27100,46 @@ func appendConnectionStringKVSecretSpans(val string, baseOff int, appendSpan fun
 					nextI++
 				}
 			case vPos < len(val) && val[vPos] == '\'':
-				vStart = vPos + 1
-				p := vStart
-				for p < len(val) {
-					if val[p] == '\'' {
-						if p+1 < len(val) && val[p+1] == '\'' {
-							p += 2
-							continue
+				if vPos+1 < len(val) && val[vPos+1] == '\'' &&
+					vPos+2 < len(val) && matchConnStringSemiAt(val, vPos+2) == 0 &&
+					val[vPos+2] != '\r' && val[vPos+2] != '\n' {
+					// Escaped single-quoted value inside a single-quoted outer wrapper (`Password=''mysecret'';`).
+					vStart = vPos + 2
+					p := vStart
+					for p < len(val) {
+						if val[p] == '\'' && p+1 < len(val) && val[p+1] == '\'' {
+							if p+3 < len(val) && val[p+2] == '\'' && val[p+3] == '\'' {
+								p += 4
+								continue
+							}
+							break
 						}
-						break
+						if val[p] == '\r' || val[p] == '\n' {
+							break
+						}
+						p++
 					}
-					if val[p] == '\r' || val[p] == '\n' {
-						break
+					vEnd = p
+					nextI = min(len(val), p+2)
+				} else {
+					vStart = vPos + 1
+					p := vStart
+					for p < len(val) {
+						if val[p] == '\'' {
+							if p+1 < len(val) && val[p+1] == '\'' {
+								p += 2
+								continue
+							}
+							break
+						}
+						if val[p] == '\r' || val[p] == '\n' {
+							break
+						}
+						p++
 					}
-					p++
+					vEnd = p
+					nextI = min(len(val), p+1)
 				}
-				vEnd = p
-				nextI = min(len(val), p+1)
 			case vPos < len(val) && val[vPos] == '"':
 				vStart = vPos + 1
 				p := vStart
@@ -29495,14 +29597,14 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 			continue
 		}
 		if valStart < len(line) && line[valStart] == '\'' {
-			if rel := strings.IndexByte(line[valStart+1:eol], '\''); rel >= 0 {
+			if rel := findClosingConnStringSingleQuote(line[valStart+1 : eol]); rel >= 0 {
 				closeQ := valStart + 1 + rel
 				innerSQ := line[valStart+1 : closeQ]
 				isJDBCOrSQLServer := (valStart+6 <= len(line) && strings.EqualFold(line[valStart+1:valStart+6], "jdbc:")) ||
 					(valStart+13 <= len(line) && strings.EqualFold(line[valStart+1:valStart+13], "sqlserver://"))
 				isSingleQuotedConnStr := keyFlags&(logfmtKeyExplicitCred|logfmtKeyCredBearing) == 0 &&
 					(closeQ+1 >= eol || line[closeQ+1] == ' ' || line[closeQ+1] == '\t' || line[closeQ+1] == ',') &&
-					strings.IndexByte(innerSQ, ';') >= 0 && strings.IndexByte(innerSQ, '=') >= 0
+					(strings.IndexByte(innerSQ, ';') >= 0 || hasLibpqAnchorHint(innerSQ)) && strings.IndexByte(innerSQ, '=') >= 0
 				if isJDBCOrSQLServer || isSingleQuotedConnStr {
 					st.evalQuotedField(key, valStart, closeQ)
 					i = min(eol, closeQ+1)
@@ -32721,7 +32823,7 @@ func extractFieldKeyBeforeAssign(s string, assignIdx int) string {
 	}
 	kEnd := p
 	kStart := kEnd
-	minK := max(0, kEnd-32)
+	minK := max(0, kEnd-64)
 	for kStart > minK {
 		b := s[kStart-1]
 		if !isASCIIAlnum(b) && b != '_' && b != '-' && b != '.' {
@@ -36382,7 +36484,7 @@ func appendNonQuotedStructuralSpansCore(
 				}
 			})
 		}
-		if (strings.IndexByte(line, ';') >= 0 || containsASCIIFold(line, `\u003b`)) &&
+		if (strings.IndexByte(line, ';') >= 0 || containsASCIIFold(line, `\u003b`) || hasLibpqAnchorHint(line)) &&
 			(strings.IndexByte(line, '=') >= 0 || containsASCIIFold(line, `\u003d`)) {
 			eolLine := stripSingleTrailingCR(line, len(line))
 			appendConnectionStringKVSecretSpansInLine(line[:eolLine], offset, func(s, e int) {

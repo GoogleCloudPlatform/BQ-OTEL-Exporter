@@ -78710,6 +78710,12 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 						checkJSON: true,
 					},
 					{
+						name:      "json_otherfield_unclosed_braced_password_preserves_json_boundary",
+						in:        `{"otherField":"Server=db;Uid=u;Password={unclosed","component":"bq"}`,
+						want:      `{"otherField":"Server=db;Uid=u;Password={[REDACTED]","component":"bq"}`,
+						checkJSON: true,
+					},
+					{
 						name: "logfmt_quoted_empty_password_variants",
 						in: `level=info uri="Server=db;Database=metrics;Password=" component=bq` + "\n" +
 							`level=info uri="Server=db;Database=metrics;Password=;Encrypt=yes" component=bq` + "\n" +
@@ -78750,6 +78756,21 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 						want:      `{"connectionString":"host = db.example port = 5432 user = reader password = '[REDACTED]' sslmode = require"}`,
 						checkJSON: true,
 					},
+					{
+						name: "libpq_standalone_and_single_quoted_without_semicolon",
+						in: `host = db.example port = 5432 user = reader password = SecretSpacePass` + "\n" +
+							`level=warn uri='host = db.example port = 5432 user = reader password = SecretSpacePass' component=bq` + "\n" +
+							`level=warn uri='host=db.example user=reader password=SecretLibpqPass' component=bq`,
+						want: `host = db.example port = 5432 user = reader password = [REDACTED]` + "\n" +
+							`level=warn uri='host = db.example port = 5432 user = reader password = [REDACTED]' component=bq` + "\n" +
+							`level=warn uri='host=db.example user=reader password=[REDACTED]' component=bq`,
+					},
+					{
+						name:      "json_otherfield_libpq_spaced_eq",
+						in:        `{"otherField":"host = db.example port = 5432 user = reader password = SecretSpacePass"}`,
+						want:      `{"otherField":"host = db.example port = 5432 user = reader password = [REDACTED]"}`,
+						checkJSON: true,
+					},
 				},
 			},
 			{
@@ -78760,11 +78781,13 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 						in: `level=warn uri="Server=db.example;Uid=sa;Password=abc'def;Encrypt=yes" component=bq` + "\n" +
 							`level=warn uri='Server=db.example;Uid=sa;Password=abc"def;Encrypt=yes' component=bq` + "\n" +
 							`level=warn dsn="Server=db.example;Uid=sa;Password='my''secret';Encrypt=yes" component=bq` + "\n" +
-							`level=warn dsn='Server=db.example;Uid=sa;Password="my""secret";Encrypt=yes' component=bq`,
+							`level=warn dsn='Server=db.example;Uid=sa;Password="my""secret";Encrypt=yes' component=bq` + "\n" +
+							`level=warn dsn='Server=db.example;Uid=sa;Password=''mysecret'';Encrypt=yes' component=bq`,
 						want: `level=warn uri="Server=db.example;Uid=sa;Password=[REDACTED];Encrypt=yes" component=bq` + "\n" +
 							`level=warn uri='Server=db.example;Uid=sa;Password=[REDACTED];Encrypt=yes' component=bq` + "\n" +
 							`level=warn dsn="Server=db.example;Uid=sa;Password='[REDACTED]';Encrypt=yes" component=bq` + "\n" +
-							`level=warn dsn='Server=db.example;Uid=sa;Password="[REDACTED]";Encrypt=yes' component=bq`,
+							`level=warn dsn='Server=db.example;Uid=sa;Password="[REDACTED]";Encrypt=yes' component=bq` + "\n" +
+							`level=warn dsn='Server=db.example;Uid=sa;Password=''[REDACTED]'';Encrypt=yes' component=bq`,
 					},
 					{
 						name:      "json_connectionstring_adonet_doubled_escaped_quotes",
@@ -78828,6 +78851,19 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 						want:      `{"msg":"authScheme=Digest response=401 component=bq"}`,
 						checkJSON: true,
 					},
+					{
+						name:      "json_wwwauthenticate_camel_case_digest_response",
+						in:        `{"wwwAuthenticate":"Digest realm=api","response":"6629fae49393a05397450978507c4ef1"}`,
+						want:      `{"wwwAuthenticate":"Digest realm=api","response":"[REDACTED]"}`,
+						checkJSON: true,
+					},
+					{
+						name: "logfmt_http_response_header_www_authenticate_digest_response",
+						in: `level=warn http_response_header_www_authenticate="Digest" response=6629fae49393a05397450978507c4ef1 component=bq` + "\n" +
+							`level=warn http_response_header_www_authenticate="Digest" response=401 component=bq`,
+						want: `level=warn http_response_header_www_authenticate="Digest" response=[REDACTED] component=bq` + "\n" +
+							`level=warn http_response_header_www_authenticate="Digest" response=401 component=bq`,
+					},
 				},
 			},
 			{
@@ -78868,6 +78904,12 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 						want:      `{"otherField":"AccountKey=[REDACTED];AccountEndpoint=https://acct.documents.azure.com:443/;"}`,
 						checkJSON: true,
 					},
+					{
+						name:      "json_otherfield_blob_endpoint_shared_access_signature",
+						in:        `{"otherField":"BlobEndpoint=https://acct.blob.core.windows.net/;SharedAccessSignature=sv=2022-11-02&sig=` + strings.Join([]string{"AbCdEfGh", "1234567890=="}, "") + `;"}`,
+						want:      `{"otherField":"BlobEndpoint=https://acct.blob.core.windows.net/;SharedAccessSignature=[REDACTED];"}`,
+						checkJSON: true,
+					},
 				},
 			},
 			{
@@ -78884,7 +78926,11 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 							`level=info uri=/auth/otp/oauth2 component=bq` + "\n" +
 							`level=info uri=/auth/otp/sha256 component=bq` + "\n" +
 							`level=info uri=/auth/otp/base32 component=bq` + "\n" +
-							`level=info uri=/auth/otp/ed25519 component=bq`,
+							`level=info uri=/auth/otp/ed25519 component=bq` + "\n" +
+							`level=info uri=/auth/otp/v1alpha2 component=bq` + "\n" +
+							`level=info uri=/auth/otp/v2beta3 component=bq` + "\n" +
+							`level=info uri=/auth/otp/base64url component=bq` + "\n" +
+							`level=info uri=/auth/otp/hmacsha256 component=bq`,
 						want: `level=info uri=/auth/otp/[REDACTED] component=bq` + "\n" +
 							`level=info uri=/auth/totp/[REDACTED] component=bq` + "\n" +
 							`level=info uri=/auth/otp/[REDACTED] component=bq` + "\n" +
@@ -78894,7 +78940,11 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 							`level=info uri=/auth/otp/oauth2 component=bq` + "\n" +
 							`level=info uri=/auth/otp/sha256 component=bq` + "\n" +
 							`level=info uri=/auth/otp/base32 component=bq` + "\n" +
-							`level=info uri=/auth/otp/ed25519 component=bq`,
+							`level=info uri=/auth/otp/ed25519 component=bq` + "\n" +
+							`level=info uri=/auth/otp/v1alpha2 component=bq` + "\n" +
+							`level=info uri=/auth/otp/v2beta3 component=bq` + "\n" +
+							`level=info uri=/auth/otp/base64url component=bq` + "\n" +
+							`level=info uri=/auth/otp/hmacsha256 component=bq`,
 					},
 				},
 			},
