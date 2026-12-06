@@ -78437,6 +78437,176 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("round25_review_regressions", func(t *testing.T) {
+		type parityCase struct {
+			name      string
+			in        string
+			want      string
+			checkJSON bool
+		}
+		groups := []struct {
+			name  string
+			cases []parityCase
+		}{
+			{
+				name: "libpq_and_odbc_connection_string_passwords",
+				cases: []parityCase{
+					{
+						name: "libpq_and_odbc_inside_quoted_uri_dsn_and_standalone",
+						in: `level=warn authorization=denied response=403 uri="host=db.example port=5432 dbname=metrics user=reader password=SecretLibpqPass sslmode=require" component=bq` + "\n" +
+							`level=warn uri="host=db.example user=reader password='p a s s' sslpassword=KeyPass99 sslmode=verify-full" component=bq` + "\n" +
+							`level=warn uri="host=db.example user=reader password='p\'a\\ss' sslmode=require" component=bq` + "\n" +
+							`level=warn authorization=denied response=403 uri="Driver={ODBC Driver 18};Server=db.example,1433;Database=metrics;Uid=reader;PWD=SecretOdbcPass;Encrypt=yes;" component=bq` + "\n" +
+							`level=warn dsn="Driver={ODBC Driver 18};Server=db.example,1433;Uid=reader;PWD={my;sec}}ret};Encrypt=yes;" component=bq` + "\n" +
+							`level=warn conn="Endpoint=sb://bus.example/;SharedAccessKeyName=RootManage;SharedAccessKey=AbCdEfGh1234567890" component=bq` + "\n" +
+							`level=warn Driver={ODBC Driver 18};Server=db.example,1433;Uid=reader;PWD=StandaloneOdbcPass;Encrypt=yes;` + "\n" +
+							`level=info msg="host=db.example has_password=true use_password=false password_set=true" component=bq`,
+						want: `level=warn authorization=[REDACTED] response=403 uri="host=db.example port=5432 dbname=metrics user=reader password=[REDACTED] sslmode=require" component=bq` + "\n" +
+							`level=warn uri="host=db.example user=reader password='[REDACTED]' sslpassword=[REDACTED] sslmode=verify-full" component=bq` + "\n" +
+							`level=warn uri="host=db.example user=reader password='[REDACTED]' sslmode=require" component=bq` + "\n" +
+							`level=warn authorization=[REDACTED] response=403 uri="Driver={ODBC Driver 18};Server=db.example,1433;Database=metrics;Uid=reader;PWD=[REDACTED];Encrypt=yes;" component=bq` + "\n" +
+							`level=warn dsn="Driver={ODBC Driver 18};Server=db.example,1433;Uid=reader;PWD={[REDACTED]};Encrypt=yes;" component=bq` + "\n" +
+							`level=warn conn="Endpoint=sb://bus.example/;SharedAccessKeyName=RootManage;SharedAccessKey=[REDACTED]" component=bq` + "\n" +
+							`level=warn Driver={ODBC Driver 18};Server=db.example,1433;Uid=reader;PWD=[REDACTED];Encrypt=yes;` + "\n" +
+							`level=info msg="host=db.example has_password=true use_password=false password_set=true" component=bq`,
+					},
+					{
+						name:      "json_uri_dsn_and_msg_libpq_and_odbc_valid_json",
+						in:        `{"uri":"host=db.example port=5432 user=reader password=SecretLibpqPass sslmode=require","dsn":"Driver={ODBC Driver 18};Server=db.example,1433;Uid=reader;PWD=SecretOdbcPass;Encrypt=yes;","msg":"uri=\"host=db.example user=reader password=NestedPass47\""}`,
+						want:      `{"uri":"host=db.example port=5432 user=reader password=[REDACTED] sslmode=require","dsn":"Driver={ODBC Driver 18};Server=db.example,1433;Uid=reader;PWD=[REDACTED];Encrypt=yes;","msg":"uri=\"host=db.example user=reader password=[REDACTED]\""}`,
+						checkJSON: true,
+					},
+				},
+			},
+			{
+				name: "digest_auth_response_hash_redaction",
+				cases: []parityCase{
+					{
+						name: "digest_response_hex_masked_in_both_orders_while_status_codes_preserved",
+						in: `level=warn authorization=denied auth_scheme=Digest response=6629fae49393a05397450978507c4ef1 uri=/api/data component=bq` + "\n" +
+							`level=warn authorization=denied auth_scheme=Digest response="6629fae49393a05397450978507c4ef1" uri=/api/data component=bq` + "\n" +
+							`level=warn response=6629fae49393a05397450978507c4ef1 auth_scheme=Digest authorization=denied component=bq` + "\n" +
+							`level=warn auth_scheme=Digest response=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 component=bq` + "\n" +
+							`level=warn realm=api nonce=dcd98b7102dd2f0e8b11d0f600bfb0c093 response=6629fae49393a05397450978507c4ef1 component=bq` + "\n" +
+							`level=warn nc=00000001 cnonce=0a4f113b response=6629fae49393a05397450978507c4ef1 component=bq` + "\n" +
+							`level=warn authorization=denied auth_scheme=Digest response=401 component=bq` + "\n" +
+							`level=warn authorization=denied auth_scheme=Digest response=denied component=bq` + "\n" +
+							`level=warn authorization=denied response=403 component=bq`,
+						want: `level=warn authorization=[REDACTED] auth_scheme=Digest response=[REDACTED] uri=/api/data component=bq` + "\n" +
+							`level=warn authorization=[REDACTED] auth_scheme=Digest response="[REDACTED]" uri=/api/data component=bq` + "\n" +
+							`level=warn response=[REDACTED] auth_scheme=Digest authorization=[REDACTED] component=bq` + "\n" +
+							`level=warn auth_scheme=Digest response=[REDACTED] component=bq` + "\n" +
+							`level=warn realm=api nonce=dcd98b7102dd2f0e8b11d0f600bfb0c093 response=[REDACTED] component=bq` + "\n" +
+							`level=warn nc=00000001 cnonce=0a4f113b response=[REDACTED] component=bq` + "\n" +
+							`level=warn authorization=[REDACTED] auth_scheme=Digest response=401 component=bq` + "\n" +
+							`level=warn authorization=[REDACTED] auth_scheme=Digest response=denied component=bq` + "\n" +
+							`level=warn authorization=[REDACTED] response=403 component=bq`,
+					},
+					{
+						name:      "json_digest_response_hex_masked_while_status_preserved",
+						in:        `{"authorization":"denied","auth_scheme":"Digest","response":"6629fae49393a05397450978507c4ef1"}`,
+						want:      `{"authorization":"[REDACTED]","auth_scheme":"Digest","response":"[REDACTED]"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_digest_status_401_preserved",
+						in:        `{"authorization":"denied","auth_scheme":"Digest","response":"401"}`,
+						want:      `{"authorization":"[REDACTED]","auth_scheme":"Digest","response":"401"}`,
+						checkJSON: true,
+					},
+				},
+			},
+			{
+				name: "email_and_expiring_code_prompts_veto_sibling_counters",
+				cases: []parityCase{
+					{
+						name: "email_and_expiring_code_prompts_masked_while_benign_code_phrases_preserved",
+						in: `level=info msg="Use the code from your email" token_bucket=10 tokens=483726` + "\n" +
+							`level=info msg="Your code expires in five minutes" token_bucket=10 tokens=483726` + "\n" +
+							`level=info msg="Copy the code from your inbox" token_bucket=10 tokens=483726` + "\n" +
+							`level=info msg="Your code is valid for 10 minutes" token_bucket=10 tokens=483726` + "\n" +
+							`level=info msg="The code was sent to your phone" token_bucket=10 tokens=483726` + "\n" +
+							`level=info msg="Code expiring soon" token_bucket=10 tokens=483726` + "\n" +
+							`level=info msg="Redeem the code" token_bucket=10 tokens=483726` + "\n" +
+							`level=info msg="submit code diff" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="enter code review" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="provide error code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="use error code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="your error code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="your source code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="your code review" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="use the code block" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="copy the code snippet" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="check the status code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="check exit code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info role="user" tokens=30 prompt_tokens=10 completion_tokens=20`,
+						want: `level=info msg="Use the code from your email" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="Your code expires in five minutes" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="Copy the code from your inbox" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="Your code is valid for 10 minutes" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="The code was sent to your phone" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="Code expiring soon" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="Redeem the code" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="submit code diff" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="enter code review" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="provide error code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="use error code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="your error code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="your source code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="your code review" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="use the code block" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="copy the code snippet" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="check the status code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="check exit code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info role="user" tokens=30 prompt_tokens=10 completion_tokens=20`,
+					},
+				},
+			},
+			{
+				name: "otp_and_totp_route_path_redaction",
+				cases: []parityCase{
+					{
+						name: "otp_totp_codes_and_hex_tokens_masked_while_static_subroutes_preserved",
+						in: `level=warn authorization=denied response=403 uri=/auth/otp/483726 component=bq` + "\n" +
+							`level=warn authorization=denied response=403 uri=/auth/totp/483726 component=bq` + "\n" +
+							`level=info uri=https://auth.example.com/api/v1/auth/otp/829104 component=bq` + "\n" +
+							`level=info uri=/auth/otp/7be083ca9f12 component=bq` + "\n" +
+							`level=info uri=https://app.example/#/auth/otp/483726 component=bq` + "\n" +
+							`level=info uri=/auth/otp/status component=bq` + "\n" +
+							`level=info uri=/auth/otp/setup component=bq` + "\n" +
+							`level=info uri=/auth/otp/enroll component=bq` + "\n" +
+							`level=info uri=/docs/otp/overview component=bq`,
+						want: `level=warn authorization=[REDACTED] response=403 uri=/auth/otp/[REDACTED] component=bq` + "\n" +
+							`level=warn authorization=[REDACTED] response=403 uri=/auth/totp/[REDACTED] component=bq` + "\n" +
+							`level=info uri=https://auth.example.com/api/v1/auth/otp/[REDACTED] component=bq` + "\n" +
+							`level=info uri=/auth/otp/[REDACTED] component=bq` + "\n" +
+							`level=info uri=https://app.example/#/auth/otp/[REDACTED] component=bq` + "\n" +
+							`level=info uri=/auth/otp/status component=bq` + "\n" +
+							`level=info uri=/auth/otp/setup component=bq` + "\n" +
+							`level=info uri=/auth/otp/enroll component=bq` + "\n" +
+							`level=info uri=/docs/otp/overview component=bq`,
+					},
+				},
+			},
+		}
+		for _, g := range groups {
+			t.Run(g.name, func(t *testing.T) {
+				for _, tc := range g.cases {
+					if tc.checkJSON {
+						got := sanitizeCollectorDiagnosticsWithExporterID(tc.in, nil, nil)
+						if got != tc.want {
+							t.Fatalf("%s:\ngot:  %q\nwant: %q", tc.name, got, tc.want)
+						}
+						if !json.Valid([]byte(got)) {
+							t.Fatalf("%s: sanitized JSON invalid: %s", tc.name, got)
+						}
+					}
+					assertExactParity(t, tc.name, tc.in+"\n", tc.want)
+				}
+			})
+		}
+	})
 }
 
 var raceDetectorEnabled = func() bool {

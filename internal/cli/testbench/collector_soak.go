@@ -15283,7 +15283,8 @@ func isSensitiveCapabilityActionPathSeg(low string) bool {
 		"unlock", "unlock-account", "unlock_account",
 		"unsubscribe", "recover", "recovery", "redeem", "claim",
 		"reset-token", "reset_token", "verify-token", "verify_token",
-		"auth-callback", "auth_callback", "oauth-callback", "oauth_callback":
+		"auth-callback", "auth_callback", "oauth-callback", "oauth_callback",
+		"otp", "totp", "hotp", "passcode", "2fa", "mfa":
 		return true
 	default:
 		return false
@@ -15300,7 +15301,9 @@ func isBenignSensitiveSubRouteWord(low string) bool {
 		"continue", "redirect", "challenge", "exchange", "authorize", "authorized",
 		"authorization", "authenticate", "authenticated", "authentication",
 		"unsubscribe", "unsubscribed", "application", "notification", "notifications",
-		"callbackurl", "returnurl", "redirecturl", "redirecturi":
+		"callbackurl", "returnurl", "redirecturl", "redirecturi",
+		"setup", "enroll", "enrollment", "guide", "overview", "docs",
+		"settings", "config", "disable", "enable", "backup", "devices", "methods", "factors":
 		return true
 	default:
 		return false
@@ -15698,7 +15701,8 @@ func isOpaquePathCapabilitySegmentOnRoute(seg string, allowAmbiguousOpaque, onSe
 	if !allowAmbiguousOpaque && !onSensitiveRoute {
 		return false
 	}
-	if isStandardUUIDLower(low) || (len(core) >= 16 && isLowerHexToken(low)) {
+	if isStandardUUIDLower(low) || (len(core) >= 16 && isLowerHexToken(low)) ||
+		(onSensitiveRoute && len(core) >= 8 && hasDigit && (hasLower || hasUpper) && isLowerHexToken(low)) {
 		return true
 	}
 	if strings.IndexByte(core, '.') >= 0 || (onSensitiveRoute && strings.IndexByte(core, ':') >= 0) {
@@ -21143,7 +21147,7 @@ const (
 	bareTokensCtxAllow
 )
 
-type logfmtKeyClassFlags uint8
+type logfmtKeyClassFlags uint16
 
 const (
 	logfmtKeyExplicitCred logfmtKeyClassFlags = 1 << iota
@@ -21154,6 +21158,7 @@ const (
 	logfmtKeyStructuredComma
 	logfmtKeyHTTPAuthScheme
 	logfmtKeyLogger
+	logfmtKeyResponse
 )
 
 const maxLogfmtKeyClassCacheEntries = 256
@@ -21169,10 +21174,101 @@ type logfmtCredEvalState struct {
 	failClosedCtx          bool
 	bareTokensCtx          bareTokensLineContext
 	authCapCtx             int8 // 0=uncomputed, 1=false, 2=true
+	digestAuthCtx          int8 // 0=uncomputed, 1=false, 2=true
 	lastKeyValid           bool
 	lastKey                string
 	lastKeyClass           logfmtKeyClassFlags
 	keyClassCache          map[string]logfmtKeyClassFlags
+}
+
+func (s *logfmtCredEvalState) hasDigestAuthContext() bool {
+	if s.digestAuthCtx == 0 {
+		if hasLineDigestAuthContext(s.line) {
+			s.digestAuthCtx = 2
+		} else {
+			s.digestAuthCtx = 1
+		}
+	}
+	return s.digestAuthCtx == 2
+}
+
+func hasLineDigestAuthContext(line string) bool {
+	hasDigest := containsASCIIFold(line, "digest")
+	hasNonce := containsASCIIFold(line, "nonce")
+	if !hasDigest && !hasNonce {
+		return false
+	}
+	if hasDigest {
+		// Look for Digest auth scheme cues (e.g. auth_scheme=Digest, scheme=Digest,
+		// auth_type=Digest, auth=Digest, WWW-Authenticate: Digest, JSON equivalents).
+		for pos := 0; pos < len(line); {
+			rel := indexASCIIFold(line[pos:], "digest")
+			if rel < 0 {
+				break
+			}
+			idx := pos + rel
+			pos = idx + len("digest")
+			if idx > 0 && isASCIIAlnum(line[idx-1]) {
+				continue
+			}
+			if idx+len("digest") < len(line) && isASCIIAlnum(line[idx+len("digest")]) {
+				continue
+			}
+			p := idx
+			for p > 0 && (line[p-1] == ' ' || line[p-1] == '\t' || line[p-1] == '"' || line[p-1] == '\'' || line[p-1] == '\\') {
+				p--
+			}
+			if p > 0 && (line[p-1] == '=' || line[p-1] == ':') {
+				k := strings.ToLower(extractFieldKeyBeforeAssign(line, p-1))
+				if dot := strings.LastIndexByte(k, '.'); dot >= 0 && dot+1 < len(k) {
+					k = k[dot+1:]
+				}
+				switch k {
+				case "auth_scheme", "auth-scheme", "scheme", "auth_type", "auth-type",
+					"auth", "authorization", "proxy-authorization", "proxy_authorization",
+					"www-authenticate", "www_authenticate", "proxy-authenticate", "proxy_authenticate",
+					"mechanism", "auth_method", "auth-method":
+					return true
+				}
+			}
+		}
+	}
+	if hasNonce {
+		if containsASCIIFold(line, "realm") || containsASCIIFold(line, "cnonce") || containsASCIIFold(line, "qop") {
+			return true
+		}
+	}
+	return false
+}
+
+func isDigestResponseHashValue(val string) bool {
+	if len(val) < 16 || val == "[REDACTED]" || val == "[REDACTED_PRIVATE_KEY]" {
+		return false
+	}
+	low := strings.ToLower(val)
+	if isLowerHexToken(low) {
+		return true
+	}
+	if len(val) < 24 || strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") || strings.HasPrefix(val, "/") ||
+		isHumanDelimitedServiceLabel(val, '-') || isHumanDelimitedServiceLabel(val, '_') || isTimestampLikeURLQueryValue(val) {
+		return false
+	}
+	hasUpper, hasLower, hasDigit := false, false, false
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c == '-' || c == '_' || c == '+' || c == '/' || c == '=':
+		default:
+			return false
+		}
+	}
+	return (hasUpper && hasLower) || (hasDigit && (hasUpper || hasLower))
 }
 
 func (s *logfmtCredEvalState) classifyKey(key string) logfmtKeyClassFlags {
@@ -21211,6 +21307,9 @@ func (s *logfmtCredEvalState) classifyKey(key string) logfmtKeyClassFlags {
 	}
 	if strings.EqualFold(key, "logger") {
 		flags |= logfmtKeyLogger
+	}
+	if strings.EqualFold(key, "response") {
+		flags |= logfmtKeyResponse
 	}
 	if s.keyClassCache == nil {
 		s.keyClassCache = make(map[string]logfmtKeyClassFlags, 16)
@@ -26476,9 +26575,447 @@ func appendStandaloneFormEncodedSecretSpans(val string, baseOff int, appendSpan 
 	}
 }
 
+func isConnStringAnchorKeyLow(kLow string) bool {
+	switch kLow {
+	case "driver", "server", "data source", "datasource", "database", "initial catalog",
+		"uid", "user id", "userid", "host", "hostaddr", "hostname", "endpoint",
+		"accountname", "sharedaccesskeyname", "dsn", "provider", "network library",
+		"port", "dbname", "user", "sslmode", "sslrootcert", "sslcert", "sslkey",
+		"trusted_connection", "encrypt", "trustservercertificate", "connect_timeout",
+		"application_name", "pgservice":
+		return true
+	default:
+		return false
+	}
+}
+
+func isLibpqAnchorKeyLow(kLow string) bool {
+	switch kLow {
+	case "host", "hostaddr", "port", "dbname", "user", "sslmode",
+		"sslrootcert", "sslcert", "sslkey", "connect_timeout",
+		"application_name", "pgservice":
+		return true
+	default:
+		return false
+	}
+}
+
+func isConnStringSecretKey(key string) bool {
+	low := strings.ToLower(strings.TrimSpace(key))
+	if low == "" || isSafePasswordSuffixMetadataKeyLow(low) {
+		return false
+	}
+	switch low {
+	case "pwd", "pass", "password", "passwd", "sslpassword", "ssl_password", "ssl-password",
+		"sharedaccesskey", "shared_access_key", "shared-access-key",
+		"accountkey", "account_key", "account-key",
+		"accesskey", "access_key", "access-key",
+		"clientsecret", "client_secret", "client-secret",
+		"keystorepassword", "truststorepassword",
+		"apikey", "api_key", "api-key",
+		"token", "authtoken", "auth_token", "auth-token",
+		"accesstoken", "access_token", "access-token",
+		"secret", "secretkey", "secret_key", "secret-key",
+		"privatekey", "private_key", "private-key":
+		return true
+	default:
+		return strings.HasSuffix(low, "_password") || strings.HasSuffix(low, "-password") ||
+			strings.HasSuffix(low, "_secret") || strings.HasSuffix(low, "-secret") ||
+			strings.HasSuffix(low, "_token") || strings.HasSuffix(low, "-token") ||
+			strings.HasSuffix(low, "_api_key") || strings.HasSuffix(low, "-api-key")
+	}
+}
+
+func matchConnStringSemiAt(s string, pos int) int {
+	if pos >= len(s) {
+		return 0
+	}
+	if s[pos] == ';' {
+		return 1
+	}
+	if s[pos] == '\\' {
+		if cp, prefixKeep, totalLen, ok := matchJSONUnicodeEscapeAt(s, pos); ok && cp == ';' && prefixKeep == 0 {
+			return totalLen
+		}
+	}
+	return 0
+}
+
+func matchConnStringEqAt(s string, pos int) int {
+	if pos >= len(s) {
+		return 0
+	}
+	if s[pos] == '=' {
+		return 1
+	}
+	if s[pos] == '\\' {
+		if cp, prefixKeep, totalLen, ok := matchJSONUnicodeEscapeAt(s, pos); ok && cp == '=' && prefixKeep == 0 {
+			return totalLen
+		}
+	}
+	return 0
+}
+
+// appendConnectionStringKVSecretSpans masks passwords and secret keys inside
+// semicolon-delimited ODBC/ADO.NET/Azure connection strings (e.g.
+// `Driver={ODBC Driver 18};Server=db.example,1433;Uid=reader;PWD=Secret;`) and
+// space-separated libpq keyword/value connection strings (e.g.
+// `host=db.example port=5432 user=reader password=Secret sslmode=require` or
+// `password='p a s s'`) when an explicit connection-string anchor key is present.
+func appendConnectionStringKVSecretSpans(val string, baseOff int, appendSpan func(start, end int)) {
+	if strings.IndexByte(val, '=') < 0 && !containsASCIIFold(val, `\u003d`) {
+		return
+	}
+	type secretSpan struct {
+		start int
+		end   int
+	}
+	// Pass A: Semicolon-delimited ODBC / ADO.NET / Azure connection strings.
+	if strings.IndexByte(val, ';') >= 0 || containsASCIIFold(val, `\u003b`) {
+		hasAnchor := false
+		var pending []secretSpan
+		for i := 0; i < len(val); {
+			for i < len(val) {
+				if val[i] == ' ' || val[i] == '\t' || val[i] == '\r' || val[i] == '\n' {
+					i++
+					continue
+				}
+				if sLen := matchConnStringSemiAt(val, i); sLen > 0 {
+					i += sLen
+					continue
+				}
+				break
+			}
+			if i >= len(val) {
+				break
+			}
+			// Scan key name (ODBC/ADO.NET allows spaces like `Data Source` or `User ID`).
+			kStart := i
+			eqPos := -1
+			eqLen := 0
+			for p := i; p < len(val); p++ {
+				if eLen := matchConnStringEqAt(val, p); eLen > 0 {
+					eqPos = p
+					eqLen = eLen
+					break
+				}
+				if matchConnStringSemiAt(val, p) > 0 || val[p] == '\r' || val[p] == '\n' {
+					break
+				}
+				if val[p] == '{' || val[p] == '}' {
+					break
+				}
+			}
+			if eqPos <= kStart {
+				// Advance to next semicolon.
+				for i < len(val) && matchConnStringSemiAt(val, i) == 0 {
+					i++
+				}
+				continue
+			}
+			rawKey := strings.TrimSpace(val[kStart:eqPos])
+			// Strip outer quote or `uri=\"` prefix attached to first key inside JSON msg.
+			if qRel := strings.LastIndexAny(rawKey, `"'`); qRel >= 0 && qRel+1 < len(rawKey) {
+				rawKey = strings.TrimSpace(rawKey[qRel+1:])
+			}
+			kLow := strings.ToLower(rawKey)
+			if isConnStringAnchorKeyLow(kLow) {
+				hasAnchor = true
+			}
+			vPos := eqPos + eqLen
+			for vPos < len(val) && (val[vPos] == ' ' || val[vPos] == '\t') {
+				vPos++
+			}
+			var vStart, vEnd, nextI int
+			switch {
+			case vPos < len(val) && val[vPos] == '{':
+				// ODBC braced value `{...}` with `}}` escaping a literal `}`.
+				vStart = vPos + 1
+				p := vStart
+				for p < len(val) {
+					if val[p] == '}' {
+						if p+1 < len(val) && val[p+1] == '}' {
+							p += 2
+							continue
+						}
+						break
+					}
+					if val[p] == '\r' || val[p] == '\n' {
+						break
+					}
+					p++
+				}
+				vEnd = p
+				nextI = min(len(val), p+1)
+				for nextI < len(val) && matchConnStringSemiAt(val, nextI) == 0 && val[nextI] != '\r' && val[nextI] != '\n' {
+					nextI++
+				}
+			case vPos < len(val) && val[vPos] == '\'':
+				vStart = vPos + 1
+				p := vStart
+				for p < len(val) {
+					if val[p] == '\'' {
+						if p+1 < len(val) && val[p+1] == '\'' {
+							p += 2
+							continue
+						}
+						break
+					}
+					if val[p] == '\r' || val[p] == '\n' {
+						break
+					}
+					p++
+				}
+				vEnd = p
+				nextI = min(len(val), p+1)
+			case vPos < len(val) && val[vPos] == '"':
+				vStart = vPos + 1
+				p := vStart
+				for p < len(val) && val[p] != '"' && val[p] != '\r' && val[p] != '\n' {
+					if val[p] == '\\' && p+1 < len(val) {
+						p += 2
+						continue
+					}
+					p++
+				}
+				vEnd = p
+				nextI = min(len(val), p+1)
+			case vPos < len(val) && val[vPos] == '\\':
+				bs := 0
+				for vPos+bs < len(val) && val[vPos+bs] == '\\' {
+					bs++
+				}
+				if bs%2 == 1 && vPos+bs < len(val) && val[vPos+bs] == '"' {
+					vStart = vPos + bs + 1
+					if closeRel := findClosingJSONEscapedQuoteWithBS(val[vStart:], bs); closeRel >= 0 {
+						vEnd = vStart + closeRel
+						nextI = vEnd + bs + 1
+					} else {
+						vEnd = len(val)
+						nextI = len(val)
+					}
+				} else {
+					vStart = vPos
+					vEnd = vPos
+					nextI = vPos + bs
+				}
+			default:
+				vStart = vPos
+				p := vStart
+				for p < len(val) {
+					if matchConnStringSemiAt(val, p) > 0 || val[p] == '\r' || val[p] == '\n' || val[p] == '"' {
+						break
+					}
+					if val[p] == '\'' {
+						break
+					}
+					if val[p] == ' ' || val[p] == '\t' {
+						q := p + 1
+						for q < len(val) && (val[q] == ' ' || val[q] == '\t') {
+							q++
+						}
+						if q < len(val) && looksLikeFollowingLogfmtKV(val, q) {
+							break
+						}
+					}
+					if val[p] == '\\' {
+						cp, prefixKeep, totalLen, ok := matchJSONUnicodeEscapeAt(val, p)
+						if ok {
+							if cp == ';' || cp == '"' || cp == '\'' || cp <= 0x1f {
+								p += prefixKeep
+								break
+							}
+							p += totalLen
+							continue
+						}
+						k := p + totalLen
+						if k >= len(val) || val[k] == '"' || val[k] == '\'' {
+							p = k - (totalLen % 2)
+							break
+						}
+						if totalLen%2 == 1 && (val[k] == 'n' || val[k] == 'r' || val[k] == 't') {
+							p = k - 1
+							break
+						}
+						p = k
+						continue
+					}
+					p++
+				}
+				vEnd = p
+				for vEnd > vStart && (val[vEnd-1] == ' ' || val[vEnd-1] == '\t') {
+					vEnd--
+				}
+				nextI = p
+			}
+			if vEnd > vStart && isConnStringSecretKey(rawKey) {
+				v := val[vStart:vEnd]
+				if v != "[REDACTED]" && v != "[REDACTED_PRIVATE_KEY]" && !isSafeBooleanPasswordMetadataKV(rawKey, v) {
+					pending = append(pending, secretSpan{start: vStart, end: vEnd})
+				}
+			}
+			if nextI <= i {
+				i++
+			} else {
+				i = nextI
+			}
+		}
+		if hasAnchor {
+			for _, sp := range pending {
+				appendSpan(baseOff+sp.start, baseOff+sp.end)
+			}
+		}
+	}
+	// Pass B: Space-separated libpq keyword=value connection strings.
+	hasLibpqAnchor := false
+	var libpqPending []secretSpan
+	for i := 0; i < len(val); {
+		for i < len(val) && (val[i] == ' ' || val[i] == '\t' || val[i] == '\r' || val[i] == '\n' || val[i] == '"' || val[i] == '\'') {
+			i++
+		}
+		if i >= len(val) {
+			break
+		}
+		if val[i] == '\\' {
+			if i+1 < len(val) && (val[i+1] == '"' || val[i+1] == 'n' || val[i+1] == 'r' || val[i+1] == 't') {
+				i += 2
+				continue
+			}
+		}
+		kStart := i
+		kEnd := kStart
+		for kEnd < len(val) && (isASCIIAlnum(val[kEnd]) || val[kEnd] == '_' || val[kEnd] == '-') {
+			kEnd++
+		}
+		eqLen := matchConnStringEqAt(val, kEnd)
+		if kEnd <= kStart || eqLen == 0 {
+			for i < len(val) && val[i] != ' ' && val[i] != '\t' && val[i] != '\r' && val[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		key := val[kStart:kEnd]
+		kLow := strings.ToLower(key)
+		vPos := kEnd + eqLen
+		// Handle outer wrapper `uri=\"host=db.example ...\"` where key is `uri` and value starts with `\"`.
+		if vPos+1 < len(val) && val[vPos] == '\\' && val[vPos+1] == '"' && !isConnStringSecretKey(key) {
+			i = vPos + 2
+			continue
+		}
+		if vPos < len(val) && val[vPos] == '"' && !isConnStringSecretKey(key) {
+			i = vPos + 1
+			continue
+		}
+		if isLibpqAnchorKeyLow(kLow) {
+			hasLibpqAnchor = true
+		}
+		var vStart, vEnd, nextI int
+		switch {
+		case vPos < len(val) && val[vPos] == '\'':
+			// libpq single-quoted value supporting \' and \\ escapes.
+			vStart = vPos + 1
+			p := vStart
+			for p < len(val) {
+				if val[p] == '\\' && p+1 < len(val) && (val[p+1] == '\'' || val[p+1] == '\\') {
+					p += 2
+					continue
+				}
+				if val[p] == '\'' || val[p] == '\r' || val[p] == '\n' {
+					break
+				}
+				p++
+			}
+			vEnd = p
+			nextI = min(len(val), p+1)
+		case vPos < len(val) && val[vPos] == '"':
+			vStart = vPos + 1
+			p := vStart
+			for p < len(val) && val[p] != '"' && val[p] != '\r' && val[p] != '\n' {
+				if val[p] == '\\' && p+1 < len(val) {
+					p += 2
+					continue
+				}
+				p++
+			}
+			vEnd = p
+			nextI = min(len(val), p+1)
+		case vPos < len(val) && val[vPos] == '\\':
+			bs := 0
+			for vPos+bs < len(val) && val[vPos+bs] == '\\' {
+				bs++
+			}
+			if bs%2 == 1 && vPos+bs < len(val) && val[vPos+bs] == '"' {
+				vStart = vPos + bs + 1
+				if closeRel := findClosingJSONEscapedQuoteWithBS(val[vStart:], bs); closeRel >= 0 {
+					vEnd = vStart + closeRel
+					nextI = vEnd + bs + 1
+				} else {
+					vEnd = len(val)
+					nextI = len(val)
+				}
+			} else {
+				vStart = vPos
+				vEnd = vPos
+				nextI = vPos + bs
+			}
+		default:
+			vStart = vPos
+			p := vStart
+			for p < len(val) {
+				c := val[p]
+				if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '"' || c == '\'' || c == ',' || c == ';' {
+					break
+				}
+				if c == '\\' {
+					cp, prefixKeep, totalLen, ok := matchJSONUnicodeEscapeAt(val, p)
+					if ok {
+						if cp <= 0x20 || cp == '"' || cp == '\'' {
+							p += prefixKeep
+							break
+						}
+						p += totalLen
+						continue
+					}
+					k := p + totalLen
+					if k >= len(val) || val[k] == '"' || val[k] == '\'' {
+						p = k - (totalLen % 2)
+						break
+					}
+					if totalLen%2 == 1 && (val[k] == 'n' || val[k] == 'r' || val[k] == 't') {
+						p = k - 1
+						break
+					}
+					p = k
+					continue
+				}
+				p++
+			}
+			vEnd = p
+			nextI = p
+		}
+		if vEnd > vStart && isConnStringSecretKey(key) {
+			v := val[vStart:vEnd]
+			if v != "[REDACTED]" && v != "[REDACTED_PRIVATE_KEY]" && !isSafeBooleanPasswordMetadataKV(key, v) {
+				libpqPending = append(libpqPending, secretSpan{start: vStart, end: vEnd})
+			}
+		}
+		if nextI <= i {
+			i++
+		} else {
+			i = nextI
+		}
+	}
+	if hasLibpqAnchor {
+		for _, sp := range libpqPending {
+			appendSpan(baseOff+sp.start, baseOff+sp.end)
+		}
+	}
+}
+
 func appendSensitiveURLQueryParamSpansFull(val string, baseOff int, enclosingQuote byte, depth int, allowAmbiguousOpaque, jsonEncodedBS bool, appendSpan func(start, end int)) {
 	appendSensitiveWebhookURLPathSpansWithOpts(val, baseOff, appendSpan, enclosingQuote, allowAmbiguousOpaque)
 	appendStandaloneFormEncodedSecretSpans(val, baseOff, appendSpan)
+	appendConnectionStringKVSecretSpans(val, baseOff, appendSpan)
 	hasLiteralEq := strings.IndexByte(val, '=') >= 0 || strings.Contains(val, "u003d") || strings.Contains(val, "u003D")
 	hasLiteralSep := strings.ContainsAny(val, "?#;") || strings.Contains(val, "u003") || strings.Contains(val, "U003") ||
 		strings.Contains(val, "u002") || strings.Contains(val, "U002")
@@ -27138,7 +27675,8 @@ func (s *logfmtCredEvalState) evalQuotedField(key string, valStart, closeQ int) 
 		if isSafeBooleanPasswordMetadataKV(key, val) {
 			return
 		}
-		if isExplicitStandaloneCredentialLogfmtKey(key) || isUnsafeStandaloneLoggerValue(key, val) {
+		if isExplicitStandaloneCredentialLogfmtKey(key) || isUnsafeStandaloneLoggerValue(key, val) ||
+			(strings.EqualFold(key, "response") && isDigestResponseHashValue(val) && s.hasDigestAuthContext()) {
 			s.appendHardUnsafe(valStart+1, closeQ)
 		} else if strings.IndexByte(val, '/') >= 0 || strings.IndexByte(val, '%') >= 0 || strings.IndexByte(val, '=') >= 0 ||
 			strings.Contains(val, "u003") || strings.Contains(val, "U003") || strings.Contains(val, "u002") || strings.Contains(val, "U002") {
@@ -27459,7 +27997,9 @@ func isCodePromptVerbWord(w string) bool {
 	switch w {
 	case "enter", "input", "type", "submit", "provide", "insert", "paste",
 		"confirm", "verify", "prompt", "prompted", "prompting",
-		"ask", "asked", "request", "requested":
+		"ask", "asked", "request", "requested",
+		"use", "copy", "apply", "redeem", "check", "find", "retrieve",
+		"resend", "resent", "sent", "emailed", "texted":
 		return true
 	default:
 		return false
@@ -27502,6 +28042,27 @@ func isBenignCodeNounSuffix(w string) bool {
 	}
 }
 
+func isBenignCodeQualifierPrefix(prev string) bool {
+	switch prev {
+	case "error", "status", "exit", "http", "response", "return", "result", "reason",
+		"source", "country", "currency", "postal", "zip", "area", "promo", "coupon",
+		"product", "item", "sku", "lang", "language", "locale", "project", "region":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCodeLifecycleBridgeWord(w string) bool {
+	switch w {
+	case "is", "was", "will", "be", "been", "has", "from", "to", "in", "for",
+		"your", "the", "my", "our", "valid", "only", "still", "already":
+		return true
+	default:
+		return false
+	}
+}
+
 func classifyBareTokensLineContext(line string) bareTokensLineContext {
 	if testBareTokensContextScanBytesHook != nil {
 		testBareTokensContextScanBytesHook(len(line))
@@ -27513,8 +28074,8 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 	prevWasLogLevelError := false
 	sawCodeInClause := false
 	codePromptSteps := 0
-	sawCodePromptBridge := false
 	pendingDirectCodePrompt := false
+	codeLifecycleSteps := 0
 	pendingPin := false
 	pinPostSteps := 0
 	pinPreSteps := 0
@@ -27541,7 +28102,7 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 			pinPreSteps = 0
 			sawCodeInClause = false
 			codePromptSteps = 0
-			sawCodePromptBridge = false
+			codeLifecycleSteps = 0
 			prevPrev = ""
 			prev = ""
 		}
@@ -27615,10 +28176,6 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 				}
 				if codePromptSteps > 0 {
 					codePromptSteps--
-					ch := line[start]
-					if ch == 'a' || ch == 'A' || (ch >= '0' && ch <= '9') {
-						sawCodePromptBridge = true
-					}
 				}
 			}
 			continue
@@ -27848,26 +28405,48 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 				return bareTokensCtxDisallow
 			}
 		}
+		if codeLifecycleSteps > 0 {
+			switch w {
+			case "expires", "expiring", "expire", "expired",
+				"inbox", "email", "emailed", "sms", "text", "texted",
+				"phone", "mobile", "authenticator", "sent", "resent",
+				"delivered", "dispatched":
+				return bareTokensCtxDisallow
+			case "for":
+				if prev == "valid" {
+					return bareTokensCtxDisallow
+				}
+				codeLifecycleSteps--
+			default:
+				if isCodeLifecycleBridgeWord(w) {
+					codeLifecycleSteps--
+				} else {
+					codeLifecycleSteps = 0
+				}
+			}
+		}
 		if codePromptSteps > 0 {
 			switch {
 			case (w == "code" || w == "codes" || w == "token") && !inSameIdent:
-				if sawCodePromptBridge || w == "token" {
+				if w == "token" {
 					return bareTokensCtxDisallow
 				}
 				pendingDirectCodePrompt = true
 				codePromptSteps = 0
-				sawCodePromptBridge = false
 			case isCodePromptBridgeWord(w):
 				codePromptSteps--
-				sawCodePromptBridge = true
 			case !isCodePromptVerbWord(w):
 				codePromptSteps = 0
-				sawCodePromptBridge = false
 			}
+		}
+		if !inSameIdent && !crossedFieldSep && prev == "your" && (w == "code" || w == "codes") {
+			pendingDirectCodePrompt = true
+		}
+		if !inSameIdent && (w == "code" || w == "codes") && !isBenignCodeQualifierPrefix(prev) {
+			codeLifecycleSteps = 4
 		}
 		if !inSameIdent && isCodePromptVerbWord(w) {
 			codePromptSteps = 4
-			sawCodePromptBridge = false
 		}
 		if w == "code" || w == "codes" {
 			sawCodeInClause = true
@@ -28295,7 +28874,8 @@ func (s *logfmtCredEvalState) evalUnquotedField(key string, valStart, vEnd int, 
 			return
 		}
 		if (keyFlags&logfmtKeyExplicitCred != 0 && !trailingBearer) ||
-			(keyFlags&logfmtKeyLogger != 0 && isUnsafeStandaloneLoggerValue(key, val)) {
+			(keyFlags&logfmtKeyLogger != 0 && isUnsafeStandaloneLoggerValue(key, val)) ||
+			(keyFlags&logfmtKeyResponse != 0 && isDigestResponseHashValue(val) && s.hasDigestAuthContext()) {
 			s.appendHardUnsafe(valStart, vEnd)
 		} else if strings.IndexByte(val, '/') >= 0 || strings.IndexByte(val, '%') >= 0 || strings.IndexByte(val, '=') >= 0 ||
 			(len(val) >= 4 && (strings.Contains(val, "u003") || strings.Contains(val, "U003") || strings.Contains(val, "u002") || strings.Contains(val, "U002"))) {
@@ -33672,6 +34252,16 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 			})
 		}
 	})
+	appendConnectionStringKVSecretSpans(inner, baseOff, func(s, e int) {
+		if !isPosCoveredBySortedMasks(s, enclosingMasks) {
+			spans = append(spans, diagSpan{
+				start: s,
+				end:   e,
+				kind:  diagSpanCred,
+				repl:  "[REDACTED]",
+			})
+		}
+	})
 	if strings.IndexByte(inner, '=') < 0 && !strings.Contains(inner, "u003d") && !strings.Contains(inner, "u003D") {
 		return spans
 	}
@@ -34653,6 +35243,9 @@ func isJSONURLQueryScanKey(key string) bool {
 	case "uri", "url", "request_uri", "request-uri", "path", "target",
 		"endpoint", "location", "href", "redirect_uri", "redirect-uri",
 		"callback_url", "callback-url",
+		"dsn", "conn", "connection", "connection_string", "connection-string",
+		"conn_str", "conn-str", "connstr", "database_url", "database-url",
+		"db_url", "db-url", "db_dsn", "db-dsn", "odbc", "libpq",
 		"http.target", "http.url", "http.uri", "http.request.uri",
 		"url.full", "url.original", "url.query", "url.path", "request.uri":
 		return true
@@ -34661,7 +35254,9 @@ func isJSONURLQueryScanKey(key string) bool {
 		switch low[dot+1:] {
 		case "uri", "url", "request_uri", "request-uri", "path", "target",
 			"endpoint", "location", "href", "redirect_uri", "redirect-uri",
-			"callback_url", "callback-url":
+			"callback_url", "callback-url",
+			"dsn", "conn", "connection", "connection_string", "connection-string",
+			"conn_str", "conn-str", "database_url", "database-url", "db_url", "db_dsn":
 			return true
 		}
 	}
@@ -34824,6 +35419,95 @@ func isNumericJSONSecretKeyLow(keyLow string) bool {
 // `{"oauth_verifier":123456}` -> `{"oauth_verifier":"[REDACTED]"}` and escaped
 // `\"confirmation_code\":483726` -> `\"confirmation_code\":\"[REDACTED]\"`)
 // while keeping output valid JSON.
+// collectJSONDigestResponseSpansInLine masks Digest auth `response` hash string
+// values in JSON (e.g. `{"authorization":"denied","auth_scheme":"Digest","response":"6629fae4..."}`
+// or escaped `\"response\":\"6629fae4...\"`) while preserving HTTP status codes
+// (`"response":401`, `"response":"401"`, `"response":"denied"`).
+func collectJSONDigestResponseSpansInLine(line string, lineOffset int, enclosingMasks []diagSpan) []diagSpan {
+	if strings.IndexByte(line, '"') < 0 || strings.IndexByte(line, ':') < 0 ||
+		!containsASCIIFold(line, "response") || !hasLineDigestAuthContext(line) {
+		return nil
+	}
+	eol := stripSingleTrailingCR(line, len(line))
+	var spans []diagSpan
+	for pos := 0; pos < eol; {
+		rel := strings.IndexByte(line[pos:eol], ':')
+		if rel < 0 {
+			break
+		}
+		colonIdx := pos + rel
+		pos = colonIdx + 1
+		keyEndQ := colonIdx
+		for keyEndQ > 0 && (line[keyEndQ-1] == ' ' || line[keyEndQ-1] == '\t') {
+			keyEndQ--
+		}
+		if keyEndQ < 2 || line[keyEndQ-1] != '"' {
+			continue
+		}
+		escapedKey := keyEndQ >= 3 && line[keyEndQ-2] == '\\' && countBackslashesBefore(line, keyEndQ-1)%2 == 1
+		keyInnerEnd := keyEndQ - 1
+		if escapedKey {
+			keyInnerEnd--
+		}
+		kStart := keyInnerEnd
+		minK := max(0, keyInnerEnd-16)
+		for kStart > minK {
+			b := line[kStart-1]
+			if !isASCIIAlnum(b) && b != '_' && b != '-' {
+				break
+			}
+			kStart--
+		}
+		if kStart == keyInnerEnd || kStart == 0 || line[kStart-1] != '"' {
+			continue
+		}
+		if escapedKey && (kStart < 2 || line[kStart-2] != '\\') {
+			continue
+		}
+		if !strings.EqualFold(line[kStart:keyInnerEnd], "response") {
+			continue
+		}
+		vPos := colonIdx + 1
+		for vPos < eol && (line[vPos] == ' ' || line[vPos] == '\t') {
+			vPos++
+		}
+		if vPos >= eol {
+			break
+		}
+		var vStart, vEnd int
+		switch {
+		case escapedKey && vPos+1 < eol && line[vPos] == '\\' && line[vPos+1] == '"':
+			vStart = vPos + 2
+			closeRel := findClosingJSONEscapedQuote(line[vStart:eol])
+			if closeRel < 0 {
+				continue
+			}
+			vEnd = vStart + closeRel
+			pos = vEnd + 2
+		case !escapedKey && line[vPos] == '"':
+			vStart = vPos + 1
+			closeRel := findClosingDoubleQuoteOnLine(line[vStart:eol])
+			if closeRel < 0 {
+				continue
+			}
+			vEnd = vStart + closeRel
+			pos = vEnd + 1
+		default:
+			continue
+		}
+		if vEnd <= vStart || !isDigestResponseHashValue(line[vStart:vEnd]) || isPosCoveredBySortedMasks(lineOffset+vStart, enclosingMasks) {
+			continue
+		}
+		spans = append(spans, diagSpan{
+			start: lineOffset + vStart,
+			end:   lineOffset + vEnd,
+			kind:  diagSpanCred,
+			repl:  "[REDACTED]",
+		})
+	}
+	return spans
+}
+
 func collectJSONNumericSecretSpansInLine(line string, lineOffset int, enclosingMasks []diagSpan) []diagSpan {
 	if strings.IndexByte(line, '"') < 0 || strings.IndexByte(line, ':') < 0 {
 		return nil
@@ -35155,6 +35839,20 @@ func appendNonQuotedStructuralSpansCore(
 				}
 			})
 		}
+		if (strings.IndexByte(line, ';') >= 0 || containsASCIIFold(line, `\u003b`)) &&
+			(strings.IndexByte(line, '=') >= 0 || containsASCIIFold(line, `\u003d`)) {
+			eolLine := stripSingleTrailingCR(line, len(line))
+			appendConnectionStringKVSecretSpans(line[:eolLine], offset, func(s, e int) {
+				if !isPosCoveredBySortedMasks(s, enclosingMasks) {
+					colonSpans = append(colonSpans, diagSpan{
+						start: s,
+						end:   e,
+						kind:  diagSpanCred,
+						repl:  "[REDACTED]",
+					})
+				}
+			})
+		}
 		if !nonCredJSON.active || !nonCredJSON.inString || nonCredJSON.topEffCred() {
 			if yamlSpans := collectYAMLCredentialLineSpans(line, offset, enclosingMasks); len(yamlSpans) > 0 {
 				colonSpans = append(colonSpans, yamlSpans...)
@@ -35165,6 +35863,9 @@ func appendNonQuotedStructuralSpansCore(
 		}
 		if jsonNumSpans := collectJSONNumericSecretSpansInLine(line, offset, enclosingMasks); len(jsonNumSpans) > 0 {
 			colonSpans = append(colonSpans, jsonNumSpans...)
+		}
+		if jsonDigestSpans := collectJSONDigestResponseSpansInLine(line, offset, enclosingMasks); len(jsonDigestSpans) > 0 {
+			colonSpans = append(colonSpans, jsonDigestSpans...)
 		}
 		spans = append(spans, colonSpans...)
 		lineBaseLogfmtMasks := enclosingMasks
