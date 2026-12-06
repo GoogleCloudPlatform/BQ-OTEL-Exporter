@@ -15458,7 +15458,79 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 		}
 	}
 
-	evalBodySetsGOFLAGSWithBT := func(eb string, baseBT *evalBranchTracker, allowFallback bool) bool {
+	overflowLineCanReachGOFLAGS := func(trimmedLine string, bt *evalBranchTracker, siteDefs map[string]makeTemplateDef) bool {
+		if strings.Contains(trimmedLine, "GOFLAGS") || strings.Contains(trimmedLine, "eval") || strings.Contains(trimmedLine, "shell") {
+			return true
+		}
+		lineMentionsRelevantGOFLAGS := func(raw string) bool {
+			rt := stripUnescapedMakeComment(raw)
+			if rt == "" {
+				return false
+			}
+			if strings.Contains(rt, "eval") || strings.Contains(rt, "shell") {
+				return true
+			}
+			if !strings.Contains(rt, "GOFLAGS") {
+				return false
+			}
+			if colonIdx := findUnescapedMakeColon(rt); colonIdx > 0 && !containsUnescapedCharOutsideMakeVars(rt[:colonIdx], '=') {
+				rhs := strings.TrimLeft(rt[colonIdx+1:], ": \t")
+				if isMakeGOFLAGSAssignment(rhs) && makeVarHasPrivateModifier(rhs) {
+					for _, rawPat := range splitMakeWords(rt[:colonIdx]) {
+						if strings.Contains(rawPat, "$") || makeTargetOrPatternMatches(rawPat, target) {
+							return true
+						}
+					}
+					return false
+				}
+			}
+			return true
+		}
+		for _, ul := range unresolvedDefineLines {
+			if lineMentionsRelevantGOFLAGS(ul) {
+				return true
+			}
+		}
+		seenDefMaps := map[uintptr]bool{}
+		checkDefsMap := func(m map[string]makeTemplateDef) bool {
+			if len(m) == 0 {
+				return false
+			}
+			ptr := reflect.ValueOf(m).Pointer()
+			if seenDefMaps[ptr] {
+				return false
+			}
+			seenDefMaps[ptr] = true
+			for _, d := range m {
+				if d.freezeOverflow || d.dynamic || d.unresolvedDynamic || len(d.singleEvalBodies) > 0 || len(d.doubleEvalBodies) > 0 {
+					return true
+				}
+				for _, rl := range d.rawLines {
+					if lineMentionsRelevantGOFLAGS(rl) {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		if checkDefsMap(siteDefs) {
+			return true
+		}
+		for _, br := range bt.branches {
+			if checkDefsMap(br.defs) {
+				return true
+			}
+			for _, st := range br.env {
+				if strings.Contains(st.val, "GOFLAGS") || strings.Contains(st.val, "eval") || strings.Contains(st.val, "shell") ||
+					strings.Contains(st.cliPattern, "GOFLAGS") || strings.Contains(st.cliPattern, "eval") || strings.Contains(st.cliPattern, "shell") {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	evalBodySetsGOFLAGSWithBT := func(eb string, baseBT *evalBranchTracker, siteDefs map[string]makeTemplateDef, allowFallback bool) bool {
 		if isSingleLineNonGOFLAGSAssign(eb) {
 			return false
 		}
@@ -15480,7 +15552,8 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 				if localBT.inDeadBranch() {
 					continue
 				}
-				if localBT.overflow && !strings.HasPrefix(ebLine, "\t") && strings.Contains(ebTrim, "$") {
+				if localBT.overflow && !strings.HasPrefix(ebLine, "\t") && strings.Contains(ebTrim, "$") &&
+					overflowLineCanReachGOFLAGS(ebTrim, &localBT, siteDefs) {
 					t2.steps += localBT.steps
 					return true
 				}
@@ -15520,7 +15593,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 
 	evalBodySetsGOFLAGS := func(eb string, siteEnvs []makeVarEnv, siteDefs map[string]makeTemplateDef, siteOv bool, allowFallback bool) bool {
 		bt := newEvalBranchTracker(siteEnvs, siteDefs, siteOv)
-		res := evalBodySetsGOFLAGSWithBT(eb, &bt, allowFallback)
+		res := evalBodySetsGOFLAGSWithBT(eb, &bt, siteDefs, allowFallback)
 		t2.steps += bt.steps
 		return res
 	}
@@ -15748,7 +15821,9 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 					}
 					if bt.overflow {
 						for _, pl := range preLines {
-							if !strings.HasPrefix(pl, "\t") && strings.Contains(stripUnescapedMakeComment(pl), "$") {
+							plTrim := stripUnescapedMakeComment(pl)
+							if !strings.HasPrefix(pl, "\t") && strings.Contains(plTrim, "$") &&
+								overflowLineCanReachGOFLAGS(plTrim, &bt, siteDefs) {
 								t2.steps += bt.steps
 								return true, totalSteps()
 							}
@@ -15767,7 +15842,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 								return true, totalSteps()
 							}
 							if (strings.Contains(trimmedSubst, "$(") || strings.Contains(trimmedSubst, "${")) &&
-								evalBodySetsGOFLAGSWithBT(trimmedSubst, &bt, false) {
+								evalBodySetsGOFLAGSWithBT(trimmedSubst, &bt, siteDefs, false) {
 								t2.steps += bt.steps
 								return true, totalSteps()
 							}
@@ -19034,21 +19109,16 @@ func shellDoubleQuotedParamCanExpandMultiWordDepth(expr string, depth int) bool 
 		return true
 	}
 	// Recursively inspect any nested `${...}` or `$@` inside modifiers (e.g.
-	// `${unset_v:-"${!r@}"}`, `${unset_v:-${!r@}}`, `${#:+"$@"}`), while keeping
-	// nested pure lengths like `${unset_v:-"${#items[@]}"}` single-word.
-	inSingle := false
+	// `${unset_v:-"${!r@}"}`, `${unset_v:-${!r@}}`, `${#:+"$@"}`, `${v:-'$@'}`),
+	// while keeping nested pure lengths like `${unset_v:-"${#items[@]}"}`
+	// single-word. Inside double quotes in Bash, single quotes are literal
+	// characters and do NOT suppress `$@` / `${...}` expansion.
 	inDouble := false
 	escaped := false
 	for i := 0; i < len(expr); i++ {
 		c := expr[i]
 		if escaped {
 			escaped = false
-			continue
-		}
-		if inSingle {
-			if c == '\'' {
-				inSingle = false
-			}
 			continue
 		}
 		if inDouble {
@@ -19064,9 +19134,6 @@ func shellDoubleQuotedParamCanExpandMultiWordDepth(expr string, depth int) bool 
 			switch c {
 			case '\\':
 				escaped = true
-				continue
-			case '\'':
-				inSingle = true
 				continue
 			case '"':
 				inDouble = true
@@ -33986,26 +34053,47 @@ func TestIssue262MakeAndShellEdgeCases(t *testing.T) {
 		// Overflow fail-closed across recipe override, target-specific GOFLAGS,
 		// and evaluated prerequisite edges when a template overflows 64 states
 		// (7 independent conditionals = 128 states) before an unexpanded `$` line.
+		// Define all helpers strictly inside `define TPL` (absent from outer
+		// siteDefs) so disabling any overflow guard causes these tests to fail.
 		var sevenConds strings.Builder
 		for idx := 1; idx <= 7; idx++ {
 			fmt.Fprintf(&sevenConds, "ifdef F%d\noverride V%d := 1\nendif\n", idx, idx)
 		}
-		mfOvRecipe := "override emit = $(1): ; @echo HIJACKED\ndefine TPL\n" + sevenConds.String() + "$(eval $(call emit,test))\nendef\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(value TPL))\n"
+		mfOvRecipe := "define TPL\noverride emit = $(1): ; @echo HIJACKED\n" + sevenConds.String() + "$(call emit,test)\nendef\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(value TPL))\n"
 		if got, _ := makefileTargetRecipeLines(mfOvRecipe, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
-			t.Fatalf("overflowed template unexpanded $(eval $(call emit,test)) failed open: got=%v", got)
+			t.Fatalf("overflowed template unexpanded $(call emit,test) failed open: got=%v", got)
 		}
 
-		mfOvGoflagsDirect := "override set_gf = $(1): export GOFLAGS := -short\ndefine TPL\n" + sevenConds.String() + "$(call set_gf,test)\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		mfOvGoflagsShortRef := "define TPL\noverride S = test: export GOFLAGS := -short\n" + sevenConds.String() + "$S\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if !makefileSetsGOFLAGSForTarget(mfOvGoflagsShortRef, "test") {
+			t.Fatal("overflowed template unexpanded $S GOFLAGS failed open")
+		}
+		mfOvGoflagsDirect := "define TPL\noverride set_gf = $(1): export GOFLAGS := -short\n" + sevenConds.String() + "$(call set_gf,test)\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
 		if !makefileSetsGOFLAGSForTarget(mfOvGoflagsDirect, "test") {
 			t.Fatal("overflowed template unexpanded $(call set_gf,test) GOFLAGS failed open")
 		}
-		mfOvGoflagsEval := "override set_gf = $(1): export GOFLAGS := -short\ndefine TPL\n" + sevenConds.String() + "$(eval $(call set_gf,test))\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		mfOvGoflagsEval := "define TPL\noverride set_gf = $(1): export GOFLAGS := -short\n" + sevenConds.String() + "$(eval $(call set_gf,test))\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
 		if !makefileSetsGOFLAGSForTarget(mfOvGoflagsEval, "test") {
 			t.Fatal("overflowed template unexpanded $(eval $(call set_gf,test)) GOFLAGS failed open")
 		}
-		mfOvPrereq := "ci: export GOFLAGS := -short\noverride add_dep = $(1): $(2)\ndefine TPL\n" + sevenConds.String() + "$(call add_dep,ci,test)\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		mfOvPrereq := "ci: export GOFLAGS := -short\ndefine TPL\noverride add_dep = $(1): $(2)\n" + sevenConds.String() + "$(call add_dep,ci,test)\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
 		if !makefileSetsGOFLAGSForTarget(mfOvPrereq, "test") {
 			t.Fatal("overflowed template unexpanded $(call add_dep,ci,test) prereq GOFLAGS failed open")
+		}
+		mfOvEvalBody := "override S = test: export GOFLAGS := -short\n" + sevenConds.String() + "$(eval $S)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if !makefileSetsGOFLAGSForTarget(mfOvEvalBody, "test") {
+			t.Fatal("overflowed direct $(eval $S) GOFLAGS failed open")
+		}
+
+		// Positive controls: overflowed benign templates in GOFLAGS-free or
+		// private-GOFLAGS-only Makefiles must NOT falsely flag GOFLAGS on `test`.
+		mfOvNoGoflags := "override noop = $(1)\ndefine TPL\n" + sevenConds.String() + "$(call noop,fmt):\n\t@echo FMT\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if makefileSetsGOFLAGSForTarget(mfOvNoGoflags, "test") {
+			t.Fatal("overflowed benign template in GOFLAGS-free Makefile falsely flagged GOFLAGS")
+		}
+		mfOvPrivateOnly := "lint: private export GOFLAGS := -short\noverride noop = $(1)\ndefine TPL\n" + sevenConds.String() + "$(call noop,fmt):\n\t@echo FMT\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if makefileSetsGOFLAGSForTarget(mfOvPrivateOnly, "test") {
+			t.Fatal("overflowed benign template in private-only GOFLAGS Makefile falsely flagged GOFLAGS")
 		}
 
 		// evalBodySetsGOFLAGS uses evalBranchTracker + siteDefs so both direct
@@ -34038,6 +34126,9 @@ func TestIssue262MakeAndShellEdgeCases(t *testing.T) {
 			`"${!1}"`,
 			`"${#:+"$@"}"`,
 			`"${#+"$@"}"`,
+			`"${v:-'$@'}"`,
+			`"${v:-'${@}'}"`,
+			`"${v:-'${arr[@]}'}"`,
 		} {
 			if !shellRawTokenCanExpandMultiWord(multiTok) {
 				t.Fatalf("multi-word token %s missed", multiTok)
@@ -34116,6 +34207,18 @@ func TestIssue262MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name:   "hash_alt_modifier_with_at_clobbers_rc_rejected",
 				script: "helper() { printf '%.0s%n' \"${#:+\"$@\"}\" >/dev/null; }\ncleanup() { rc=$?; helper a rc; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "single_quoted_at_inside_double_quoted_param_clobbers_rc_rejected",
+				script: "helper() { printf '%.0s%n' \"${v:-'$@'}\" >/dev/null; }\ncleanup() { rc=$?; helper a rc; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "single_quoted_brace_at_inside_double_quoted_param_clobbers_rc_rejected",
+				script: "helper() { printf '%.0s%n' \"${v:-'${@}'}\" >/dev/null; }\ncleanup() { rc=$?; helper a rc; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "single_quoted_arr_at_inside_double_quoted_param_clobbers_rc_rejected",
+				script: "arr=(a rc)\ncleanup() { rc=$?; printf '%.0s%n' \"${v:-'${arr[@]}'}\" >/dev/null; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
 				name:   "zero_arg_command_dash_p_forwarder_invokes_dash_p_func_via_dollar1_rejected",
