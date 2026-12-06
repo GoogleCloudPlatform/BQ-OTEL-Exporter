@@ -77510,6 +77510,114 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					strings.TrimRight(jsonWant.String(), "\n"),
 			)
 		})
+
+		t.Run("round21b_p1_and_p2_edge_cases", func(t *testing.T) {
+			jsonCases := []struct {
+				name string
+				in   string
+				want string
+			}{
+				{
+					name: "p1_1_json_msg_event_token_used_vetoes_tokens_remaining",
+					in:   `{"tokens_remaining":2,"msg":"event=token_used tokens=482731"}`,
+					want: `{"tokens_remaining":2,"msg":"event=token_used tokens=[REDACTED]"}`,
+				},
+				{
+					name: "p1_1_json_msg_event_request_token_vetoes_tokens_remaining",
+					in:   `{"tokens_remaining":2,"msg":"event=request_token tokens=482731"}`,
+					want: `{"tokens_remaining":2,"msg":"event=request_token tokens=[REDACTED]"}`,
+				},
+				{
+					name: "p1_1_json_msg_event_enter_token_vetoes_tokens_remaining",
+					in:   `{"tokens_remaining":2,"msg":"event=enter_token tokens=482731"}`,
+					want: `{"tokens_remaining":2,"msg":"event=enter_token tokens=[REDACTED]"}`,
+				},
+				{
+					name: "p1_1_json_multilingual_llm_preserved",
+					in:   `{"msg":"resumen completado tokens=30","prompt_tokens":10,"completion_tokens":20}`,
+					want: `{"msg":"resumen completado tokens=30","prompt_tokens":10,"completion_tokens":20}`,
+				},
+				{
+					name: "p1_2_json_uri_percent_encoded_matrix_equals",
+					in:   `{"uri":"https://app.example/verify/762015%3Bjsessionid%3DReviewSession42?next=/home"}`,
+					want: `{"uri":"https://app.example/verify/[REDACTED]%3Bjsessionid%3D[REDACTED]?next=/home"}`,
+				},
+				{
+					name: "p1_2_json_uri_unicode_matrix_equals",
+					in:   `{"uri":"https://app.example/verify/762015\u003bjsessionid\u003dReviewSession42"}`,
+					want: `{"uri":"https://app.example/verify/[REDACTED]\u003bjsessionid\u003d[REDACTED]"}`,
+				},
+				{
+					name: "p1_2_json_msg_percent_encoded_matrix_equals",
+					in:   `{"msg":"uri=\"https://app.example/verify/762015%3Bjsessionid%3DReviewSession42?next=/home\""}`,
+					want: `{"msg":"uri=\"https://app.example/verify/[REDACTED]%3Bjsessionid%3D[REDACTED]?next=/home\""}`,
+				},
+				{
+					name: "p1_3_json_uri_oracle_post_password_as_sysdba_oci_and_thin",
+					in:   `{"a":"jdbc:oracle:oci:sys/SecretPass47 as sysdba/@","b":"jdbc:oracle:thin:sys/SecretPass47 as sysdba@db.example:1521/ORCL"}`,
+					want: `{"a":"jdbc:oracle:oci:sys/[REDACTED] as sysdba/@","b":"jdbc:oracle:thin:sys/[REDACTED] as sysdba@db.example:1521/ORCL"}`,
+				},
+				{
+					name: "p2_1_json_uri_webhook_subdomain_verify_jsessionid",
+					in:   `{"uri":"https://secretkey.hooks.example.invalid/verify;jsessionid=ReviewSession42"}`,
+					want: `{"uri":"https://[REDACTED].hooks.example.invalid/verify;jsessionid=[REDACTED]"}`,
+				},
+			}
+			var jsonIn, jsonWant strings.Builder
+			for _, tc := range jsonCases {
+				got := sanitizeCollectorDiagnosticsWithExporterID(tc.in, nil, nil)
+				if got != tc.want {
+					t.Fatalf("%s:\ngot:  %q\nwant: %q", tc.name, got, tc.want)
+				}
+				if !json.Valid([]byte(got)) {
+					t.Fatalf("%s: sanitized JSON invalid: %s", tc.name, got)
+				}
+				jsonIn.WriteString(tc.in)
+				jsonIn.WriteByte('\n')
+				jsonWant.WriteString(tc.want)
+				jsonWant.WriteByte('\n')
+			}
+			assertExactParity(
+				t,
+				"embedded_msg_events_localized_otp_percent_matrix_oracle_post_pw_sysdba_upper_hmac_and_webhook_matrix",
+				`level=info tokens_remaining=2 msg="event=token_used" tokens=482731`+"\n"+
+					`level=info msg="código de verificación enviado" tokens_remaining=2 tokens=482731`+"\n"+
+					`level=info msg="認証コードを送信しました" tokens_remaining=2 tokens=482731`+"\n"+
+					`level=info msg="已发送验证码" tokens_remaining=2 tokens=482731`+"\n"+
+					`level=info msg="resumen completado" prompt_tokens=10 completion_tokens=20 tokens=30`+"\n"+
+					`level=info input_tokens=10 tokens_used=20 tokens=30`+"\n"+
+					`level=info uri="https://app.example/verify/762015%3Bjsessionid%3DReviewSession42?next=/home" component=bq`+"\n"+
+					`level=info redirect https://app.example/verify/762015%3Bjsessionid%3DReviewSession42 component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="jdbc:oracle:oci:sys/SecretPass47 as sysdba/@" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="jdbc:oracle:thin:sys/SecretPass47 as sysdba@db.example:1521/ORCL" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri='jdbc:oracle:oci:sys/"Fixture Pass47" as sysdba/@' component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri='jdbc:oracle:thin:sys/"Fixture Pass47" as sysoper@db.example:1521/ORCL' component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://app.example/verify/reader@example.invalid:1tXyZ2:ABCDEFGH-IJKLMNOPQRSTUVWX" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/reader@example.invalid:1tXyZ2:ABCDEFGH-IJKLMNOPQRSTUVWX" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/reader@example.invalid.1tXyZ2.ABCDEFGH_IJKLMNOPQRSTUVWX" component=bq`+"\n"+
+					`level=info uri="https://secretkey.hooks.example.invalid/verify;jsessionid=ReviewSession42" component=bq`+"\n"+
+					`level=info uri="https://hooks.example.invalid/verify;jsessionid=ReviewSession42" component=bq`+"\n"+
+					jsonIn.String(),
+				`level=info tokens_remaining=2 msg="event=token_used" tokens=[REDACTED]`+"\n"+
+					`level=info msg="código de verificación enviado" tokens_remaining=2 tokens=[REDACTED]`+"\n"+
+					`level=info msg="認証コードを送信しました" tokens_remaining=2 tokens=[REDACTED]`+"\n"+
+					`level=info msg="已发送验证码" tokens_remaining=2 tokens=[REDACTED]`+"\n"+
+					`level=info msg="resumen completado" prompt_tokens=10 completion_tokens=20 tokens=30`+"\n"+
+					`level=info input_tokens=10 tokens_used=20 tokens=30`+"\n"+
+					`level=info uri="https://app.example/verify/[REDACTED]%3Bjsessionid%3D[REDACTED]?next=/home" component=bq`+"\n"+
+					`level=info redirect https://app.example/verify/[REDACTED]%3Bjsessionid%3D[REDACTED] component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="jdbc:oracle:oci:sys/[REDACTED] as sysdba/@" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="jdbc:oracle:thin:sys/[REDACTED] as sysdba@db.example:1521/ORCL" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri='jdbc:oracle:oci:sys/"[REDACTED]" as sysdba/@' component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri='jdbc:oracle:thin:sys/"[REDACTED]" as sysoper@db.example:1521/ORCL' component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
+					`level=info uri="https://[REDACTED].hooks.example.invalid/verify;jsessionid=[REDACTED]" component=bq`+"\n"+
+					`level=info uri="https://hooks.example.invalid/verify;jsessionid=[REDACTED]" component=bq`+"\n"+
+					strings.TrimRight(jsonWant.String(), "\n"),
+			)
+		})
 	})
 }
 

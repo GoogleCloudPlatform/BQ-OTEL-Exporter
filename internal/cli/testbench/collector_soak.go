@@ -15103,10 +15103,15 @@ func isAllBenignWebhookStaticPath(pathLow string) bool {
 		}
 		if j > i {
 			seg := pathLow[i:j]
-			if seg != "api" && seg != "webhooks" && seg != "webhook" && seg != "hooks" && seg != "services" && !isBenignWebhookStaticLeaf(seg) {
-				return false
+			if semi := findMatrixParamStart(seg); semi >= 0 {
+				seg = seg[:semi]
 			}
-			count++
+			if seg != "" {
+				if seg != "api" && seg != "webhooks" && seg != "webhook" && seg != "hooks" && seg != "services" && !isBenignWebhookStaticLeaf(seg) {
+					return false
+				}
+				count++
+			}
 		}
 		i = j + 1
 	}
@@ -15472,7 +15477,7 @@ func isTrailingSignedTokenSig(sig, firstPart string) bool {
 	if isBenignStaticFileExtensionLow(sigLow) {
 		return false
 	}
-	return (hasUpper && hasLower) || (hasDigit && (hasUpper || hasLower)) ||
+	return hasUpper || (hasDigit && hasLower) ||
 		(dLen >= 24 && isLowerHexToken(sigLow)) || strings.HasPrefix(firstPart, "eyJ")
 }
 
@@ -15908,6 +15913,14 @@ func findMatrixParamStart(seg string) int {
 	return -1
 }
 
+func findMatrixParamEqInSeg(seg string) (eqStart, eqEnd int, ok bool) {
+	eqStart, eqEnd, ok = findQueryParamEqInSegWithOpts(seg, true, true)
+	if pct := indexASCIIFold(seg, "%3d"); pct > 0 && (!ok || pct < eqStart) {
+		eqStart, eqEnd, ok = pct, pct+3, true
+	}
+	return eqStart, eqEnd, ok
+}
+
 // emitSensitiveMatrixParamSpans emits value spans (relative to tail) for
 // sensitive RFC 3986 matrix parameters (e.g. ;jsessionid=<val>) so plain URLs
 // outside key=value fields redact both the base segment and matrix session IDs.
@@ -15923,9 +15936,10 @@ func emitSensitiveMatrixParamSpans(tail string, emit func(relStart, relEnd int))
 		for pEnd < len(tail) && matchMatrixParamDelimAt(tail, pEnd) == 0 {
 			pEnd++
 		}
-		if eqRel := strings.IndexByte(tail[pStart:pEnd], '='); eqRel > 0 {
-			key := tail[pStart : pStart+eqRel]
-			valStart := pStart + eqRel + 1
+		seg := tail[pStart:pEnd]
+		if eqStart, eqEnd, ok := findMatrixParamEqInSeg(seg); ok && eqStart > 0 {
+			key := decodePercentASCIIKey(seg[:eqStart])
+			valStart := pStart + eqEnd
 			if valStart < pEnd && isSensitiveURLQueryParamKey(key) {
 				emit(valStart, pEnd)
 			}
@@ -26905,9 +26919,37 @@ func isBenignPINCompoundPrefix(w string) bool {
 	}
 }
 
+func hasLocalizedVerificationOrOTPCue(line string) bool {
+	hasNonASCII := false
+	for i := 0; i < len(line); i++ {
+		if line[i] >= 0x80 {
+			hasNonASCII = true
+			break
+		}
+	}
+	if !hasNonASCII {
+		return false
+	}
+	low := strings.ToLower(line)
+	for _, cue := range []string{
+		"código", "vérification", "verificación", "verificação",
+		"bestätigungscode", "認証コード", "確認コード", "ワンタイム",
+		"验证码", "驗證碼", "인증번호", "인증코드",
+		"код подтверждения", "одноразовый",
+	} {
+		if strings.Contains(low, cue) {
+			return true
+		}
+	}
+	return false
+}
+
 func classifyBareTokensLineContext(line string) bareTokensLineContext {
 	if testBareTokensContextScanBytesHook != nil {
 		testBareTokensContextScanBytesHook(len(line))
+	}
+	if hasLocalizedVerificationOrOTPCue(line) {
+		return bareTokensCtxDisallow
 	}
 	var prevPrev, prev string
 	prevWasLogLevelError := false
@@ -27015,7 +27057,8 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 		}
 		w := string(buf[:wLen])
 		// Sensitive auth/verification/reset/recovery/MFA/credential-lifecycle wording always fails closed.
-		if isSensitiveBareTokensWord(w) {
+		if isSensitiveBareTokensWord(w) || strings.HasPrefix(w, "verific") ||
+			w == "enviado" || w == "enviada" || w == "gesendet" || w == "inviato" {
 			return bareTokensCtxDisallow
 		}
 		if pendingPin {
@@ -27080,7 +27123,12 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 				if !prevWasLogLevelError {
 					return bareTokensCtxDisallow
 				}
-			case "check", "checked", "checking":
+			case "check", "checked", "checking",
+				"request", "requested", "requesting",
+				"enter", "entered", "entering",
+				"input",
+				"submit", "submitted", "submitting",
+				"ask", "asked":
 				if w == "token" {
 					return bareTokensCtxDisallow
 				}
@@ -27147,6 +27195,10 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 				"error", "errors", "err", "malformed", "unknown", "unverified",
 				"accepted", "granted", "mismatch", "challenge":
 				return bareTokensCtxDisallow
+			case "used", "entered", "submitted", "requested", "required":
+				if prev == "token" {
+					return bareTokensCtxDisallow
+				}
 			}
 		case "code", "codes":
 			switch w {
@@ -27412,6 +27464,69 @@ func isDisallowedBareTokensEventValue(val string) bool {
 	return hasPromptWord && hasPromptTargetWord
 }
 
+// hasDisallowedEmbeddedEventInMessage scans an embedded message string (from
+// JSON "msg"/"message" or logfmt msg="..."/'...') for structured event/action/
+// type/kind/op logfmt assignments whose value is a disallowed credential/prompt
+// or non-accounting token event.
+func hasDisallowedEmbeddedEventInMessage(inner string) bool {
+	eol := len(inner)
+	for i := 0; i < eol; {
+		c := inner[i]
+		if (i == 0 || inner[i-1] == ' ' || inner[i-1] == '\t' || inner[i-1] == ',' || inner[i-1] == ';') && (isASCIIAlnum(c) || c == '_') {
+			kEnd, _ := scanLogfmtKeyEnd(inner, i, eol)
+			if kEnd > i && kEnd < eol && inner[kEnd] == '=' && !isTrailingBase64PaddingEqAt(inner, kEnd) {
+				kLow := strings.ToLower(inner[i:kEnd])
+				valStart := kEnd + 1
+				var val string
+				var nextI int
+				switch {
+				case valStart < eol && inner[valStart] == '\\' && valStart+1 < eol && inner[valStart+1] == '"':
+					vStart := valStart + 2
+					vEnd := vStart
+					for vEnd < eol {
+						if inner[vEnd] == '\\' && vEnd+1 < eol && inner[vEnd+1] == '"' {
+							break
+						}
+						vEnd++
+					}
+					val = inner[vStart:vEnd]
+					nextI = min(eol, vEnd+2)
+				case valStart < eol && (inner[valStart] == '"' || inner[valStart] == '\''):
+					q := inner[valStart]
+					vStart := valStart + 1
+					vEnd := vStart
+					for vEnd < eol {
+						if inner[vEnd] == '\\' && vEnd+1 < eol {
+							vEnd += 2
+							continue
+						}
+						if inner[vEnd] == q {
+							break
+						}
+						vEnd++
+					}
+					val = inner[vStart:vEnd]
+					nextI = min(eol, vEnd+1)
+				default:
+					vEnd := valStart
+					for vEnd < eol && inner[vEnd] != ' ' && inner[vEnd] != '\t' && inner[vEnd] != ',' && inner[vEnd] != ';' {
+						vEnd++
+					}
+					val = inner[valStart:vEnd]
+					nextI = vEnd
+				}
+				if isStructuredAccountingEventKeyLow(kLow) && isDisallowedBareTokensEventValue(val) {
+					return true
+				}
+				i = nextI
+				continue
+			}
+		}
+		i++
+	}
+	return false
+}
+
 // hasStructuredTokenAccountingField reports whether line contains an explicit
 // parsed accounting key (e.g. prompt_tokens=, usage.tokens=, token_bucket=,
 // quota_tokens=, tokens_remaining=) or an explicit accounting event/metric
@@ -27467,6 +27582,8 @@ func hasStructuredTokenAccountingField(line string) bool {
 					if isExplicitTokenAccountingEventValue(val) {
 						foundAccounting = true
 					}
+				} else if (kLow == "msg" || kLow == "message") && hasDisallowedEmbeddedEventInMessage(line[vStart:vEnd]) {
+					return false
 				}
 				i = vEnd + 1
 				continue
@@ -27510,6 +27627,8 @@ func hasStructuredTokenAccountingField(line string) bool {
 						if isExplicitTokenAccountingEventValue(val) {
 							foundAccounting = true
 						}
+					} else if (kLow == "msg" || kLow == "message") && hasDisallowedEmbeddedEventInMessage(line[valStart+1:vEnd]) {
+						return false
 					}
 					i = min(eol, vEnd+1)
 					continue
@@ -31009,6 +31128,42 @@ func matchOraclePrivilegeClauseBeforeSlash(s string, pos int) (endPos int, ok bo
 // number of bytes scanned by collectOracleJDBCCredSpansInNorm. Nil in production.
 var testOracleJDBCScanBytesHook func(int)
 
+func matchOraclePrivilegeClauseBeforeAt(s string, pos int, isOCI bool) (endPos int, ok bool) {
+	p := pos
+	for p < len(s) && (s[p] == ' ' || s[p] == '\t') {
+		p++
+	}
+	if p == pos || p+2 >= len(s) || !strings.EqualFold(s[p:p+2], "as") {
+		return 0, false
+	}
+	p += 2
+	wsStart := p
+	for p < len(s) && (s[p] == ' ' || s[p] == '\t') {
+		p++
+	}
+	if p == wsStart {
+		return 0, false
+	}
+	for _, priv := range []string{"sysbackup", "sysdba", "sysoper", "sysasm", "sysdg", "syskm"} {
+		if p+len(priv) <= len(s) && strings.EqualFold(s[p:p+len(priv)], priv) {
+			after := p + len(priv)
+			for after < len(s) && (s[after] == ' ' || s[after] == '\t') {
+				after++
+			}
+			check := after
+			if isOCI {
+				if dSlash, dSlashLen, okSlash := matchOracleDelimAt(s, check); okSlash && dSlash == '/' {
+					check += dSlashLen
+				}
+			}
+			if d, _, matched := matchOracleDelimAt(s, check); matched && d == '@' {
+				return after, true
+			}
+		}
+	}
+	return 0, false
+}
+
 func isOCIEndOfTarget(norm string, afterAtIdx int, enclosingQuote byte) bool {
 	if afterAtIdx >= len(norm) {
 		return true
@@ -31276,6 +31431,9 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 				scannedBytes += scan - passBodyStart
 				if afterCloseQ > passBodyStart && bodyEnd > passBodyStart {
 					atPos := afterCloseQ
+					if nextPos, okPriv := matchOraclePrivilegeClauseBeforeAt(norm, atPos, isOCI); okPriv {
+						atPos = nextPos
+					}
 					if isOCI {
 						if dSlash, dSlashLen, okSlash := matchOracleDelimAt(norm, atPos); okSlash && dSlash == '/' {
 							atPos += dSlashLen
@@ -31314,6 +31472,8 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 		lastAtLen := 0
 		lastSlashBeforeAtStart := -1
 		lastSlashBeforeAtEnd := -1
+		privClauseBeforeAtStart := -1
+		privClauseBeforeAtEnd := -1
 		sawOpenParenAfterAt := false
 		q := passStart
 		for q < len(norm) {
@@ -31372,8 +31532,16 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 				q = k
 				continue
 			}
-			if b == ' ' || b == '\t' ||
-				(b == '"' && enclosingQuote != '\'') || (b == '\'' && enclosingQuote == '\'') {
+			if b == ' ' || b == '\t' {
+				if nextQ, okPriv := matchOraclePrivilegeClauseBeforeAt(norm, q, isOCI); okPriv {
+					privClauseBeforeAtStart = q
+					privClauseBeforeAtEnd = nextQ
+					q = nextQ
+					continue
+				}
+				break
+			}
+			if (b == '"' && enclosingQuote != '\'') || (b == '\'' && enclosingQuote == '\'') {
 				break
 			}
 			if (b == ',' || b == ';') && (lastAt >= 0 || enclosingQuote == 0) &&
@@ -31422,6 +31590,9 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 		passEnd := lastAt
 		if isOCIBequeathEnd && lastSlashBeforeAtEnd == lastAt {
 			passEnd = lastSlashBeforeAtStart
+		}
+		if privClauseBeforeAtStart >= passStart && privClauseBeforeAtEnd == passEnd {
+			passEnd = privClauseBeforeAtStart
 		}
 		if passEnd > passStart {
 			pass := norm[passStart:passEnd]
