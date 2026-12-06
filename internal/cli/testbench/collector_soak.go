@@ -1334,7 +1334,7 @@ func classifyDiagKeyTokenSlice(t diagKeyTokenSlice, allowJSONOnly bool) overlong
 		case "code":
 			switch prev {
 			case "confirmation", "confirm", "verification", "verify",
-				"recovery", "reset", "backup", "security",
+				"recovery", "reset", "backup", "security", "pass",
 				"auth", "authorization", "oauth", "oauth2",
 				"activation", "challenge", "otp", "totp", "hotp",
 				"mfa", "2fa", "pin", "invite", "device", "user",
@@ -16065,29 +16065,29 @@ var testWebhookCoverChecksHook func(int)
 // appendSensitiveWebhookURLPathSpansWithOpts. Nil in production.
 var testWebhookFragProbeBytesHook func(int)
 
-func matchHashFragmentDelimAt(s string, pos int) int {
+func matchHashFragmentDelimWithRunAt(s string, pos int) (hashLen, runLen int) {
 	if pos >= len(s) {
-		return 0
+		return 0, 0
 	}
 	if s[pos] == '#' {
-		return 1
+		return 1, 1
 	}
 	if s[pos] == '%' && pos+3 <= len(s) && strings.EqualFold(s[pos:pos+3], "%23") {
-		return 3
+		return 3, 3
 	}
 	if s[pos] == '\\' {
-		k := pos
-		for k < len(s) && s[k] == '\\' {
-			k++
+		cp, _, totalLen, ok := matchJSONUnicodeEscapeAt(s, pos)
+		if ok && cp == '#' {
+			return totalLen, totalLen
 		}
-		bs := k - pos
-		if (bs == 1 || bs == 2) && k+5 <= len(s) &&
-			(s[k] == 'u' || s[k] == 'U') &&
-			s[k+1] == '0' && s[k+2] == '0' && s[k+3] == '2' && s[k+4] == '3' {
-			return (k - pos) + 5
-		}
+		return 0, totalLen
 	}
-	return 0
+	return 0, 0
+}
+
+func matchHashFragmentDelimAt(s string, pos int) int {
+	hashLen, _ := matchHashFragmentDelimWithRunAt(s, pos)
+	return hashLen
 }
 
 func matchHashBangMarkAt(s string, pos int) int {
@@ -16116,7 +16116,8 @@ func isPrecededByHashOnlyDelim(s string, pos int) bool {
 	if pos >= 6 && (s[pos-5] == 'u' || s[pos-5] == 'U') &&
 		s[pos-4] == '0' && s[pos-3] == '0' && s[pos-2] == '2' && s[pos-1] == '3' &&
 		s[pos-6] == '\\' {
-		return true
+		bs := countBackslashesBefore(s, pos-5)
+		return bs%2 == 1 || bs%4 == 2
 	}
 	return false
 }
@@ -16368,12 +16369,16 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 							break
 						}
 						if c == '\\' {
-							if matchHashFragmentDelimAt(norm, fragProbe) > 0 {
+							hashLen, runLen := matchHashFragmentDelimWithRunAt(norm, fragProbe)
+							if hashLen > 0 {
 								break
 							}
-							if fragProbe+1 < len(norm) && (norm[fragProbe+1] == '"' || norm[fragProbe+1] == 'n' || norm[fragProbe+1] == 'r' || norm[fragProbe+1] == 't') {
+							k := fragProbe + runLen
+							if k >= len(norm) || norm[k] == '"' || (runLen%2 == 1 && (norm[k] == 'n' || norm[k] == 'r' || norm[k] == 't')) {
 								break
 							}
+							fragProbe = k
+							continue
 						}
 						fragProbe++
 					}
@@ -21393,7 +21398,12 @@ func isLogfmtFramingOrSafeKey(schemeLow, paramLow string) bool {
 		"component", "exporter", "receiver", "processor", "extension", "connector", "pipeline",
 		"status", "code", "http_status", "status_code", "method", "path", "url",
 		"host", "service", "env", "region", "project", "dataset", "table",
-		"trace_id", "span_id", "request_id", "correlation_id",
+		"trace_id", "trace-id", "traceid", "traceparent",
+		"span_id", "span-id", "spanid",
+		"parent_id", "parent-id", "parentid",
+		"parent_span_id", "parent-span-id", "parentspanid",
+		"request_id", "request-id", "requestid",
+		"correlation_id", "correlation-id", "correlationid",
 		"retry", "retries", "retry_count", "attempt", "attempts", "count",
 		"duration", "latency", "elapsed", "timeout", "backoff",
 		"bytes", "size", "limit", "offset", "port", "pid",
@@ -21460,7 +21470,12 @@ func isBridgeableTelemetryAuthParamKey(schemeLow, paramLow string) bool {
 	case "level", "lvl", "severity",
 		"msg", "message", "error", "err", "caller", "logger",
 		"component", "exporter", "receiver", "processor", "extension", "connector", "pipeline",
-		"trace_id", "span_id", "request_id", "correlation_id",
+		"trace_id", "trace-id", "traceid", "traceparent",
+		"span_id", "span-id", "spanid",
+		"parent_id", "parent-id", "parentid",
+		"parent_span_id", "parent-span-id", "parentspanid",
+		"request_id", "request-id", "requestid",
+		"correlation_id", "correlation-id", "correlationid",
 		"ok", "tail", "after", "visible", "note", "info":
 		return false
 	default:
@@ -25771,7 +25786,12 @@ func isSafeNonCredentialQueryParamKeyPlain(k string) bool {
 		"coupon_code", "coupon-code", "product_code", "product-code",
 		"item_code", "item-code", "sku_code", "sku-code",
 		"project_code", "project-code", "state",
-		"trace_id", "span_id", "request_id", "correlation_id",
+		"trace_id", "trace-id", "traceid", "traceparent",
+		"span_id", "span-id", "spanid",
+		"parent_id", "parent-id", "parentid",
+		"parent_span_id", "parent-span-id", "parentspanid",
+		"request_id", "request-id", "requestid",
+		"correlation_id", "correlation-id", "correlationid",
 		"page", "limit", "offset", "cursor", "sort", "filter", "q", "query",
 		"component", "service",
 		"app", "workload", "role", "job", "env", "tier",
@@ -27452,6 +27472,25 @@ func isCodePromptBridgeWord(w string) bool {
 	}
 }
 
+func isBenignCodeNounSuffix(w string) bool {
+	switch w {
+	case "diff", "diffs", "review", "reviews", "reviewer",
+		"completion", "completions", "block", "blocks",
+		"snippet", "snippets", "change", "changes",
+		"fix", "fixes", "path", "paths", "base", "bases",
+		"coverage", "style", "format", "formatter", "formatting",
+		"lint", "linter", "linting", "quality", "analysis", "analyzer",
+		"gen", "generation", "generator", "sample", "samples",
+		"example", "examples", "editor", "highlighting", "search",
+		"navigation", "folding", "comment", "comments",
+		"owner", "owners", "freeze", "churn", "smell",
+		"metric", "metrics", "point", "points":
+		return true
+	default:
+		return false
+	}
+}
+
 func classifyBareTokensLineContext(line string) bareTokensLineContext {
 	if testBareTokensContextScanBytesHook != nil {
 		testBareTokensContextScanBytesHook(len(line))
@@ -27464,6 +27503,7 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 	sawCodeInClause := false
 	codePromptSteps := 0
 	sawCodePromptBridge := false
+	pendingDirectCodePrompt := false
 	pendingPin := false
 	pinPostSteps := 0
 	pinPreSteps := 0
@@ -27481,7 +27521,7 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 		crossedFieldSep := strings.ContainsAny(gap, `=",;{}`)
 		prevBeforeSep := prev
 		if crossedFieldSep {
-			if pendingPin {
+			if pendingPin || pendingDirectCodePrompt {
 				return bareTokensCtxDisallow
 			}
 			if pinPostSteps > 0 && prev != "pin" && prev != "pins" {
@@ -27548,7 +27588,7 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 		}
 		wLen := i - start
 		if wLen < 2 || wLen > 48 {
-			if pendingPin {
+			if pendingPin || pendingDirectCodePrompt {
 				return bareTokensCtxDisallow
 			}
 			prevPrev = ""
@@ -27790,14 +27830,26 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 				return bareTokensCtxDisallow
 			}
 		}
-		if codePromptSteps > 0 {
-			if (w == "code" || w == "codes" || w == "token") && sawCodePromptBridge && !inSameIdent {
+		if pendingDirectCodePrompt {
+			if isBenignCodeNounSuffix(w) {
+				pendingDirectCodePrompt = false
+			} else {
 				return bareTokensCtxDisallow
 			}
-			if isCodePromptBridgeWord(w) {
+		}
+		if codePromptSteps > 0 {
+			switch {
+			case (w == "code" || w == "codes" || w == "token") && !inSameIdent:
+				if sawCodePromptBridge || w == "token" {
+					return bareTokensCtxDisallow
+				}
+				pendingDirectCodePrompt = true
+				codePromptSteps = 0
+				sawCodePromptBridge = false
+			case isCodePromptBridgeWord(w):
 				codePromptSteps--
 				sawCodePromptBridge = true
-			} else if !isCodePromptVerbWord(w) {
+			case !isCodePromptVerbWord(w):
 				codePromptSteps = 0
 				sawCodePromptBridge = false
 			}
@@ -27820,7 +27872,7 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 		prev = w
 		prevWasLogLevelError = isLogLevelErrorWord
 	}
-	if pendingPin {
+	if pendingPin || pendingDirectCodePrompt {
 		return bareTokensCtxDisallow
 	}
 	if hasStructuredTokenAccountingField(line) {
@@ -32374,6 +32426,36 @@ func isMySQLEmptyDBBoundaryAt(norm string, pos int) bool {
 	}
 }
 
+// hasURISchemeDoubleSlashPrefix reports whether s begins with a scheme-relative
+// `//` or a valid `<scheme>://` (or `jdbc:<subproto>://`) prefix so MySQL native
+// DSN passwords containing `//` (such as base64 `reader:ZGVt//9Pbmx5@tcp(...)`)
+// are not mistaken for scheme-prefixed URIs.
+func hasURISchemeDoubleSlashPrefix(s string) bool {
+	if strings.HasPrefix(s, "//") {
+		return true
+	}
+	rest := s
+	if len(rest) >= 5 && strings.EqualFold(rest[:5], "jdbc:") {
+		rest = rest[5:]
+	}
+	if len(rest) < 5 {
+		return false
+	}
+	isFirstLetter := (rest[0] >= 'a' && rest[0] <= 'z') || (rest[0] >= 'A' && rest[0] <= 'Z')
+	if !isFirstLetter {
+		return false
+	}
+	for i := 1; i < len(rest) && i < 24; i++ {
+		if rest[i] == ':' {
+			return i >= 2 && i+2 < len(rest) && rest[i+1] == '/' && rest[i+2] == '/'
+		}
+		if !isURISchemeByte(rest[i]) {
+			return false
+		}
+	}
+	return false
+}
+
 // collectMySQLNativeDSNSpansInNorm masks passwords (and secret API-key usernames)
 // in Go go-sql-driver/mysql native DSNs without a `scheme://` prefix (e.g.
 // `user:pass@tcp(host:3306)/db`, `user:pass@unix(/path)/db`,
@@ -32480,8 +32562,9 @@ func collectMySQLNativeDSNSpansInNorm(norm string, appendMapped func(nStart, nEn
 		tokStart := atIdx
 		quotedField := false
 		if qStart, _, _, qOK := findMySQLQuotedFieldOpen(norm, minScan, atIdx, targetEnd); qOK {
-			// Verify no `//` (scheme-prefixed URI) sits between qStart and atIdx.
-			if strings.Contains(norm[qStart:atIdx], "//") {
+			// Skip only actual scheme-prefixed URIs (`mysql://...`, `//...`);
+			// base64 MySQL passwords legitimately contain `/` and `//`.
+			if hasURISchemeDoubleSlashPrefix(norm[qStart:atIdx]) {
 				pos = targetEnd
 				lastConsumedEnd = targetEnd
 				continue
@@ -32511,7 +32594,15 @@ func collectMySQLNativeDSNSpansInNorm(norm string, appendMapped func(nStart, nEn
 					continue
 				}
 				if prev == '/' && tokStart-2 >= minScan && norm[tokStart-2] == '/' {
-					break
+					// Stop at `//` only when it introduces a URI authority (`scheme://` or leading `//`),
+					// not when `//` appears inside an unquoted MySQL password (`reader:ZGVt//9Pbmx5@...`).
+					if tokStart-2 == minScan {
+						break
+					}
+					bBefore := norm[tokStart-3]
+					if bBefore == ':' || bBefore == ' ' || bBefore == '\t' || bBefore == '=' || bBefore == '"' || bBefore == '\'' || bBefore == '(' || bBefore == ',' {
+						break
+					}
 				}
 				if (prev == 'n' || prev == 'r' || prev == 't') && tokStart-2 >= minScan && norm[tokStart-2] == '\\' {
 					bs := 0
@@ -33393,6 +33484,9 @@ func appendColonKVSecretSpansInJSONMsg(inner string, baseOff int, appendSpan fun
 			if !isASCIIAlnum(b) && b != '_' && b != '-' && b != '.' {
 				break
 			}
+			if (b == 'n' || b == 'r' || b == 't') && kStart-2 >= 0 && inner[kStart-2] == '\\' && countBackslashesBefore(inner, kStart-1)%2 == 1 {
+				break
+			}
 			kStart--
 		}
 		if kStart == kEnd {
@@ -33401,8 +33495,8 @@ func appendColonKVSecretSpansInJSONMsg(inner string, baseOff int, appendSpan fun
 		if kStart > 0 {
 			prev := inner[kStart-1]
 			if prev != ' ' && prev != '\t' && prev != ',' && prev != ';' && prev != '(' && prev != '[' && prev != '{' && prev != '\'' {
-				isEscapedWS := (prev == 'n' || prev == 'r' || prev == 't') && kStart >= 2 && inner[kStart-2] == '\\'
-				isEscapedQuote := prev == '"' && kStart >= 2 && inner[kStart-2] == '\\'
+				isEscapedWS := (prev == 'n' || prev == 'r' || prev == 't') && kStart >= 2 && inner[kStart-2] == '\\' && countBackslashesBefore(inner, kStart-1)%2 == 1
+				isEscapedQuote := prev == '"' && kStart >= 2 && inner[kStart-2] == '\\' && countBackslashesBefore(inner, kStart-1)%2 == 1
 				if !isEscapedWS && !isEscapedQuote {
 					continue
 				}
@@ -34551,6 +34645,52 @@ func appendJSONStringURLQuerySpans(spans []diagSpan, valSlice string, baseOff in
 	return spans
 }
 
+func isNumericJSONSecretKey(rawKey string) bool {
+	if dot := strings.LastIndexByte(rawKey, '.'); dot >= 0 && dot+1 < len(rawKey) {
+		rawKey = rawKey[dot+1:]
+	}
+	if len(rawKey) == 0 {
+		return false
+	}
+	if isNumericJSONSecretKeyLow(strings.ToLower(rawKey)) {
+		return true
+	}
+	// Normalize camelCase / PascalCase / ACRONYMCase (e.g. verificationCode ->
+	// verification_code, MFACode -> mfa_code, oauthVerifier -> oauth_verifier,
+	// userConfirmationCode -> user_confirmation_code) without heap allocations.
+	if len(rawKey) <= 48 {
+		var buf [96]byte
+		n := 0
+		hasBoundary := false
+		for i := 0; i < len(rawKey); i++ {
+			c := rawKey[i]
+			if i > 0 && c >= 'A' && c <= 'Z' {
+				prev := rawKey[i-1]
+				prevLower := prev >= 'a' && prev <= 'z'
+				prevDigit := prev >= '0' && prev <= '9'
+				prevUpper := prev >= 'A' && prev <= 'Z'
+				nextLower := i+1 < len(rawKey) && rawKey[i+1] >= 'a' && rawKey[i+1] <= 'z'
+				isOAuthA := i == 1 && (rawKey[0] == 'O' || rawKey[0] == 'o') && c == 'A' &&
+					len(rawKey) >= 5 && strings.EqualFold(rawKey[:5], "oauth")
+				if !isOAuthA && (prevLower || prevDigit || (prevUpper && nextLower)) {
+					buf[n] = '_'
+					n++
+					hasBoundary = true
+				}
+			}
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[n] = c
+			n++
+		}
+		if hasBoundary {
+			return isNumericJSONSecretKeyLow(string(buf[:n]))
+		}
+	}
+	return false
+}
+
 func isNumericJSONSecretKeyLow(keyLow string) bool {
 	if dot := strings.LastIndexByte(keyLow, '.'); dot >= 0 && dot+1 < len(keyLow) {
 		keyLow = keyLow[dot+1:]
@@ -34576,7 +34716,7 @@ func isNumericJSONSecretKeyLow(keyLow string) bool {
 		"totp_code", "totp-code",
 		"hotp_code", "hotp-code",
 		"pin_code", "pin-code",
-		"passcode",
+		"passcode", "pass_code", "pass-code",
 		"auth_code", "auth-code",
 		"authorization_code", "authorization-code",
 		"oauth_code", "oauth-code",
@@ -34686,7 +34826,7 @@ func collectJSONNumericSecretSpansInLine(line string, lineOffset int, enclosingM
 		if escapedKey && (kStart < 2 || line[kStart-2] != '\\') {
 			continue
 		}
-		if !isNumericJSONSecretKeyLow(strings.ToLower(line[kStart:keyInnerEnd])) {
+		if !isNumericJSONSecretKey(line[kStart:keyInnerEnd]) {
 			continue
 		}
 		vStart := colonIdx + 1

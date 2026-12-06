@@ -78259,6 +78259,154 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("round24_review_regressions", func(t *testing.T) {
+		type parityCase struct {
+			name      string
+			in        string
+			want      string
+			checkJSON bool
+		}
+		groups := []struct {
+			name  string
+			cases []parityCase
+		}{
+			{
+				name: "mysql_native_dsn_password_containing_double_slash",
+				cases: []parityCase{
+					{
+						name: "quoted_and_unquoted_base64_double_slash_passwords_and_scheme_uris",
+						in: `level=warn authorization=denied response=403 uri="reader:ZGVt//9Pbmx5@tcp(db.example:3306)/metrics" component=bq` + "\n" +
+							`level=warn uri=reader:ZGVt//9Pbmx5@unix(/var/run/mysqld.sock)/metrics component=bq` + "\n" +
+							`level=warn uri="reader:ZGVt//9Pbmx5@/" component=bq` + "\n" +
+							`level=warn uri=reader:ZGVt//9Pbmx5@tcp(db.example:3306)/metrics component=bq` + "\n" +
+							`level=warn uri="mysql://reader:SecretPass47@db.example:3306/metrics" component=bq` + "\n" +
+							`level=warn uri="https://user:PassWord47@example.com/path" component=bq`,
+						want: `level=warn authorization=[REDACTED] response=403 uri="reader:[REDACTED]@tcp(db.example:3306)/metrics" component=bq` + "\n" +
+							`level=warn uri=reader:[REDACTED]@unix(/var/run/mysqld.sock)/metrics component=bq` + "\n" +
+							`level=warn uri="reader:[REDACTED]@/" component=bq` + "\n" +
+							`level=warn uri=reader:[REDACTED]@tcp(db.example:3306)/metrics component=bq` + "\n" +
+							`level=warn uri="mysql://reader:[REDACTED]@db.example:3306/metrics" component=bq` + "\n" +
+							`level=warn uri="https://user:[REDACTED]@example.com/path" component=bq`,
+					},
+					{
+						name:      "json_uri_and_msg_mysql_double_slash_password",
+						in:        `{"uri":"reader:ZGVt//9Pbmx5@tcp(db.example:3306)/metrics","msg":"uri=\"reader:ZGVt//9Pbmx5@tcp(db.example:3306)/metrics\""}`,
+						want:      `{"uri":"reader:[REDACTED]@tcp(db.example:3306)/metrics","msg":"uri=\"reader:[REDACTED]@tcp(db.example:3306)/metrics\""}`,
+						checkJSON: true,
+					},
+				},
+			},
+			{
+				name: "adjacent_code_prompt_phrasing_vs_benign_engineering_nouns",
+				cases: []parityCase{
+					{
+						name: "direct_verb_code_prompts_veto_token_bucket_while_code_nouns_preserved",
+						in: `level=info msg="Enter code to continue" token_bucket=10 tokens=483726` + "\n" +
+							`level=info msg="Enter code" token_bucket=10 tokens=483726` + "\n" +
+							`level=info msg="Type code below" token_bucket=10 tokens=483726` + "\n" +
+							`level=info msg="Submit code now" prompt_tokens=10 tokens=483726` + "\n" +
+							`level=info msg="Provide code from email" token_bucket=10 tokens=483726` + "\n" +
+							`level=info msg="submit code diff" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="enter code review" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="provide error code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="input code block" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="paste code snippet" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info role="user" tokens=30 prompt_tokens=10 completion_tokens=20`,
+						want: `level=info msg="Enter code to continue" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="Enter code" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="Type code below" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="Submit code now" prompt_tokens=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="Provide code from email" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="submit code diff" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="enter code review" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="provide error code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="input code block" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="paste code snippet" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info role="user" tokens=30 prompt_tokens=10 completion_tokens=20`,
+					},
+				},
+			},
+			{
+				name: "camel_case_trace_and_correlation_id_query_params",
+				cases: []parityCase{
+					{
+						name: "traceid_spanid_correlationid_requestid_preserved_while_secret_ids_redacted",
+						in: `level=info uri="https://app.example/lookup?traceId=4bf92f3577b34da6a3ce929d0e0e4736&spanId=00f067aa0ba902b7&parentSpanId=b7ad6b7169203331&correlationId=0123456789abcdef0123456789abcdef&requestId=fedcba9876543210fedcba9876543210" component=bq` + "\n" +
+							`level=info uri="https://app.example/lookup?tokenId=0123456789abcdef0123456789abcdef&sessionId=fedcba9876543210fedcba9876543210&apiKey=AbCdEfGhIjKlMnOpQrStUvWx" component=bq`,
+						want: `level=info uri="https://app.example/lookup?traceId=4bf92f3577b34da6a3ce929d0e0e4736&spanId=00f067aa0ba902b7&parentSpanId=b7ad6b7169203331&correlationId=0123456789abcdef0123456789abcdef&requestId=fedcba9876543210fedcba9876543210" component=bq` + "\n" +
+							`level=info uri="https://app.example/lookup?tokenId=[REDACTED]&sessionId=[REDACTED]&apiKey=[REDACTED]" component=bq`,
+					},
+				},
+			},
+			{
+				name: "hash_fragment_unicode_odd_backslash_runs",
+				cases: []parityCase{
+					{
+						name:      "odd_backslash_unicode_hash_redacts_while_quad_backslash_stays_literal",
+						in:        `{"a":"https://app.example/app?lang=en\u0023/reset-password/AbCdEfGhIjKlMnOpQrStUv","b":"https://app.example/app?lang=en\\\u0023/reset-password/AbCdEfGhIjKlMnOpQrStUv","c":"https://app.example/app?lang=en\\\\\u0023/reset-password/AbCdEfGhIjKlMnOpQrStUv"}`,
+						want:      `{"a":"https://app.example/app?lang=en\u0023/reset-password/[REDACTED]","b":"https://app.example/app?lang=en\\\u0023/reset-password/[REDACTED]","c":"https://app.example/app?lang=en\\\\\u0023/reset-password/[REDACTED]"}`,
+						checkJSON: true,
+					},
+				},
+			},
+			{
+				name: "camel_case_numeric_json_codes_and_json_newline_before_colon_kv",
+				cases: []parityCase{
+					{
+						name:      "camel_case_numeric_verification_codes_masked_while_status_codes_preserved",
+						in:        `{"verificationCode":483726,"confirmationCode":483726,"mfaCode":483726,"otpCode":483726,"oauthVerifier":483726,"recoveryCode":483726,"resetCode":483726,"authCode":483726,"securityCode":483726,"passCode":483726,"backupCode":483726,"statusCode":200,"errorCode":404,"httpCode":200,"exitCode":0,"responseCode":403}`,
+						want:      `{"verificationCode":"[REDACTED]","confirmationCode":"[REDACTED]","mfaCode":"[REDACTED]","otpCode":"[REDACTED]","oauthVerifier":"[REDACTED]","recoveryCode":"[REDACTED]","resetCode":"[REDACTED]","authCode":"[REDACTED]","securityCode":"[REDACTED]","passCode":"[REDACTED]","backupCode":"[REDACTED]","statusCode":200,"errorCode":404,"httpCode":200,"exitCode":0,"responseCode":403}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_newline_tab_escapes_immediately_before_colon_kv_secrets",
+						in:        `{"msg":"hello\npassword: SecretValue123","message":"hello\r\nconfirmation_code: 483726","detail":"hello\toauth_verifier: 7be083ca","description":"hello\\npassword: LiteralNotKey"}`,
+						want:      `{"msg":"hello\npassword: [REDACTED]","message":"hello\r\nconfirmation_code: [REDACTED]","detail":"hello\toauth_verifier: [REDACTED]","description":"hello\\npassword: LiteralNotKey"}`,
+						checkJSON: true,
+					},
+				},
+			},
+		}
+		for _, g := range groups {
+			t.Run(g.name, func(t *testing.T) {
+				for _, tc := range g.cases {
+					if tc.checkJSON {
+						got := sanitizeCollectorDiagnosticsWithExporterID(tc.in, nil, nil)
+						if got != tc.want {
+							t.Fatalf("%s:\ngot:  %q\nwant: %q", tc.name, got, tc.want)
+						}
+						if !json.Valid([]byte(got)) {
+							t.Fatalf("%s: sanitized JSON invalid: %s", tc.name, got)
+						}
+					}
+					assertExactParity(t, tc.name, tc.in+"\n", tc.want)
+				}
+			})
+		}
+
+		t.Run("hash_fragment_probe_backslash_run_linear_scaling", func(t *testing.T) {
+			measure := func(n int) int {
+				steps := 0
+				prev := testJSONUnicodeBackslashStepsHook
+				testJSONUnicodeBackslashStepsHook = func(s int) { steps += s }
+				defer func() { testJSONUnicodeBackslashStepsHook = prev }()
+				line := `level=info uri="https://a.example/x?k=` + strings.Repeat(`\`, n) + `#top"` + "\n"
+				got := sanitizeCollectorDiagnosticsWithExporterID(line, nil, nil)
+				if !strings.HasSuffix(strings.TrimRight(got, "\n"), `#top"`) {
+					t.Fatalf("n=%d unexpectedly altered trailing #top anchor", n)
+				}
+				return steps
+			}
+			s4k := measure(4000)
+			s40k := measure(40000)
+			ratio := float64(s40k) / float64(max(1, s4k))
+			t.Logf("hash_fragment_probe_backslash_run: n=4000 steps=%d, n=40000 steps=%d (ratio=%.2fx)", s4k, s40k, ratio)
+			if s4k == 0 || ratio > 20.0 {
+				t.Fatalf("expected O(N) fragProbe backslash scan (ratio <= 20x), got s4k=%d s40k=%d ratio=%.2fx", s4k, s40k, ratio)
+			}
+		})
+	})
 }
 
 var raceDetectorEnabled = func() bool {
