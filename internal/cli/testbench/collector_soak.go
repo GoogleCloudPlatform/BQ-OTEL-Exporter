@@ -1205,7 +1205,7 @@ func isSafeNonSecretTelemetryTokens(t diagKeyTokenSlice) bool {
 			"audio", "image", "video", "text", "tool", "system",
 			"candidate", "candidates", "thought", "thoughts", "thinking", "reasoning",
 			"prediction", "predictions",
-			"billable", "billed", "quota", "max", "min", "avg", "context", "window",
+			"billable", "billed", "max", "min", "avg", "context", "window",
 			"used", "remaining", "consumed", "generated", "processed", "num", "n",
 			"chunk", "word", "subword", "char", "byte":
 			return true
@@ -1222,7 +1222,7 @@ func isSafeNonSecretTelemetryTokens(t diagKeyTokenSlice) bool {
 	}
 	if prev == "token" || prev == "tokens" {
 		switch last {
-		case "count", "counts", "usage", "limit", "limits", "budget", "quota", "rate",
+		case "count", "counts", "usage", "limit", "limits", "budget", "rate",
 			"size", "len", "length", "num", "total", "metric", "metrics",
 			"stats", "latency", "ms", "sec", "seconds":
 			return true
@@ -1425,6 +1425,12 @@ func classifyDiagJSONKey(key string) overlongKeyMatchKind {
 	if hdrLeaf, ok := stripHTTPHeaderKeyPrefix(strings.ToLower(base)); ok {
 		hdrBase := stripHTTPHeaderLeafIndexSuffix(hdrLeaf)
 		if hdrBase == "auth" || hdrBase == "token" {
+			return overlongKeyMatchSecret
+		}
+		if kind := classifyNormalizedDiagKeyLeaf(hdrBase, true); kind != overlongKeyMatchNone {
+			return kind
+		}
+		if hasCredentialLeafSuffix(hdrBase) {
 			return overlongKeyMatchSecret
 		}
 	}
@@ -15497,8 +15503,19 @@ func isSignedDottedCapabilityToken(core string) bool {
 		return false
 	}
 	if hasColon && !leadingDot {
+		if strings.EqualFold(parts[0], "urn") {
+			return false
+		}
 		lastPart := parts[len(parts)-1]
-		return len(lastPart) >= 16 && isTokenLikeDottedStemPart(lastPart)
+		lastLow := strings.ToLower(lastPart)
+		if len(lastPart) < 16 || isHumanDelimitedServiceLabel(lastLow, '-') || isHumanDelimitedServiceLabel(lastLow, '_') {
+			return false
+		}
+		dLen, hasUpper, hasLower, hasDigit, _, hasNonB64, allB64 := scanBase64PercentCore(lastPart)
+		if hasNonB64 || !allB64 || dLen < 16 {
+			return false
+		}
+		return (hasUpper && hasLower) || (hasDigit && (hasUpper || hasLower)) || strings.HasPrefix(parts[0], "eyJ")
 	}
 	if len(parts) >= 3 {
 		return true
@@ -15522,7 +15539,21 @@ func isOpaquePathCapabilitySegmentOnRoute(seg string, allowAmbiguousOpaque, onSe
 	}
 	if onSensitiveRoute {
 		if normSigned, changed := normalizeSignedCapabilityTokenSeps(core); changed {
-			return isSignedDottedCapabilityToken(normSigned)
+			if isSignedDottedCapabilityToken(normSigned) {
+				return true
+			}
+			firstPart := normSigned
+			if colon := strings.IndexByte(normSigned, ':'); colon > 0 {
+				firstPart = normSigned[:colon]
+			}
+			firstLow := strings.ToLower(firstPart)
+			if hasSecretTokenPrefix(firstLow) ||
+				(strings.Count(firstPart, ".") == 2 && strings.HasPrefix(firstPart, "eyJ")) ||
+				isStandardUUIDLower(firstLow) ||
+				isDelimitedCryptoPathToken(strings.ToLower(normSigned)) {
+				return true
+			}
+			return false
 		}
 	}
 	decodedLen, hasUpper, hasLower, hasDigit, hasBase64Sym, hasNonB64Percent, allB64Chars := scanBase64PercentCore(core)
@@ -15541,6 +15572,9 @@ func isOpaquePathCapabilitySegmentOnRoute(seg string, allowAmbiguousOpaque, onSe
 	}
 	if strings.IndexByte(core, '.') >= 0 || (onSensitiveRoute && strings.IndexByte(core, ':') >= 0) {
 		if onSensitiveRoute {
+			if colon := strings.IndexByte(core, ':'); colon > 0 && isStandardUUIDLower(strings.ToLower(core[:colon])) {
+				return true
+			}
 			return isSignedDottedCapabilityToken(core)
 		}
 		return false
@@ -26471,7 +26505,8 @@ func isBareTokensCounterLogfmtKey(key string) bool {
 		return false
 	}
 	low := strings.ToLower(key)
-	if low == "tokens" {
+	switch low {
+	case "tokens", "quota_tokens", "token_quota", "tokens_quota":
 		return true
 	}
 	if !strings.HasSuffix(low, ".tokens") {
@@ -26971,6 +27006,12 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 }
 
 func isExplicitTokenAccountingKeyLow(kLow string) bool {
+	if strings.HasPrefix(kLow, "x-") || strings.HasPrefix(kLow, "x_") {
+		return false
+	}
+	if _, isHdr := stripHTTPHeaderKeyPrefix(kLow); isHdr {
+		return false
+	}
 	switch kLow {
 	case "prompt_tokens", "completion_tokens", "input_tokens", "output_tokens",
 		"total_tokens", "cached_tokens", "cache_read_tokens", "cache_creation_tokens",
@@ -27881,38 +27922,88 @@ func isBenignNonAuthMetadataFieldKeyLow(low string) bool {
 	}
 }
 
-func isMatchInsideBenignMetadataFieldValue(line string, matchIdx int) bool {
-	minScan := max(0, matchIdx-128)
-	p := matchIdx
-	for p > minScan {
+func isMatchInsideBenignMetadataFieldValue(line string, matchIdx, matchLen int) bool {
+	matchEnd := matchIdx + matchLen
+	// Check 1: Unquoted logfmt `key=val` with zero intervening whitespace or delimiters.
+	minUnquoted := max(0, matchIdx-128)
+	for p := matchIdx; p > minUnquoted; p-- {
 		b := line[p-1]
-		if b == '=' || b == ':' {
+		if b == '=' {
 			key := extractFieldKeyBeforeAssign(line, p-1)
 			if key != "" && isBenignNonAuthMetadataFieldKeyLow(strings.ToLower(key)) {
 				return true
 			}
+			break
+		}
+		if b == ' ' || b == '\t' || b == '"' || b == '\'' || b == ',' || b == ';' ||
+			b == '{' || b == '}' || b == '[' || b == ']' {
+			break
+		}
+	}
+	// Check 2: Quoted logfmt (`key="..."` / `key='...'`) or JSON (`"key":"..."` / `\"key\":\"...\"`).
+	minQuoted := max(0, matchIdx-256)
+	for p := matchIdx; p > minQuoted; p-- {
+		b := line[p-1]
+		if b != '"' && b != '\'' {
+			continue
+		}
+		qIdx := p - 1
+		bs := 0
+		if b == '"' {
+			k := qIdx
+			for k > minQuoted && line[k-1] == '\\' {
+				k--
+			}
+			bs = qIdx - k
+		}
+		assignScan := qIdx - bs
+		for assignScan > minQuoted && (line[assignScan-1] == ' ' || line[assignScan-1] == '\t') {
+			assignScan--
+		}
+		if assignScan <= minQuoted || (line[assignScan-1] != '=' && line[assignScan-1] != ':') {
+			if b == '"' && bs%2 == 1 {
+				// Escaped inner quote inside an outer quoted string (e.g. `\"quoted\"` in JSON UA); keep scanning.
+				p = qIdx - bs + 1
+				continue
+			}
 			return false
 		}
-		if b == '"' || b == '\'' {
-			q := p - 1
-			for q > minScan && line[q-1] == '\\' {
-				q--
-			}
-			for q > minScan && (line[q-1] == ' ' || line[q-1] == '\t') {
-				q--
-			}
-			if q > minScan && (line[q-1] == '=' || line[q-1] == ':') {
-				key := extractFieldKeyBeforeAssign(line, q-1)
-				if key != "" && isBenignNonAuthMetadataFieldKeyLow(strings.ToLower(key)) {
-					return true
+		key := extractFieldKeyBeforeAssign(line, assignScan-1)
+		if key == "" || !isBenignNonAuthMetadataFieldKeyLow(strings.ToLower(key)) {
+			return false
+		}
+		// Verify no matching closing quote occurs before matchEnd.
+		for f := qIdx + 1; f < matchEnd && f < len(line); f++ {
+			if b == '\'' {
+				if line[f] == '\'' {
+					return false
 				}
+				continue
 			}
-			return false
+			if line[f] == '\\' {
+				k := f
+				for k < len(line) && line[k] == '\\' {
+					k++
+				}
+				fBS := k - f
+				if k < len(line) && line[k] == '"' {
+					if bs > 0 && fBS == bs {
+						return false
+					}
+					if bs == 0 && fBS%2 == 0 {
+						return false
+					}
+					f = k
+					continue
+				}
+				f = k - 1
+				continue
+			}
+			if line[f] == '"' && bs == 0 {
+				return false
+			}
 		}
-		if b == ',' || b == ';' || b == '{' || b == '}' || b == '[' || b == ']' {
-			return false
-		}
-		p--
+		return true
 	}
 	return false
 }
@@ -27924,7 +28015,7 @@ func containsAuthProtocolOutsideBenignMetadata(line, lowerNeedle string) bool {
 			return false
 		}
 		idx := pos + rel
-		if !isMatchInsideBenignMetadataFieldValue(line, idx) {
+		if !isMatchInsideBenignMetadataFieldValue(line, idx, len(lowerNeedle)) {
 			return true
 		}
 		pos = idx + len(lowerNeedle)
@@ -30801,7 +30892,7 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 				(b == '"' && enclosingQuote != '\'') || (b == '\'' && enclosingQuote == '\'') {
 				break
 			}
-			if (b == ',' || b == ';') && lastAt >= 0 &&
+			if (b == ',' || b == ';') && (lastAt >= 0 || enclosingQuote == 0) &&
 				(q+1 >= len(norm) || norm[q+1] == ' ' || norm[q+1] == '\t' || hasValidLogfmtKeyAfterComma(norm, q)) {
 				break
 			}

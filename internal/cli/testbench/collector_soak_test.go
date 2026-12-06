@@ -76693,7 +76693,10 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`{"msg":"level=warn authorization=denied response=403 uri=\"jdbc:oracle:thin:reader/Sample,Only47@//db.example:1521/reports\" component=bq"}`+"\n"+
 					"jdbc:oracle:thin:reader/pw@db.example:1521/ORCL,user=alice@example.com\n"+
 					"jdbc:oracle:thin:reader/pw@ORCL,user=alice@example.com\n"+
-					"level=info uri=jdbc:oracle:thin:reader@db.example:1521/reports,contact=alice@example.com component=bq\n",
+					"level=info uri=jdbc:oracle:thin:reader@db.example:1521/reports,contact=alice@example.com component=bq\n"+
+					"level=warn uri=jdbc:oracle:thin:wallet/prod,contact=alice@example.com component=bq\n"+
+					"level=warn uri=jdbc:oracle:thin:wallet/prod;contact=alice@example.com component=bq\n"+
+					`level=warn uri="jdbc:oracle:thin:reader/p,k=v@db.example:1521/reports" component=bq`+"\n",
 				`level=warn authorization=[REDACTED] response=403 uri="jdbc:oracle:thin:reader/[REDACTED]@//db.example:1521/reports" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="jdbc:oracle:thin:reader/[REDACTED]@db.example:1521/reports" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="jdbc:oracle:thin:reader/[REDACTED]@db.example:1521/reports" component=bq`+"\n"+
@@ -76703,11 +76706,16 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"jdbc:oracle:thin:reader/[REDACTED]@//db.example:1521/reports\" component=bq"}`+"\n"+
 					"jdbc:oracle:thin:reader/[REDACTED]@db.example:1521/ORCL,user=alice@example.com\n"+
 					"jdbc:oracle:thin:reader/[REDACTED]@ORCL,user=alice@example.com\n"+
-					"level=info uri=jdbc:oracle:thin:reader@db.example:1521/reports,contact=alice@example.com component=bq",
+					"level=info uri=jdbc:oracle:thin:reader@db.example:1521/reports,contact=alice@example.com component=bq\n"+
+					"level=warn uri=jdbc:oracle:thin:wallet/prod,contact=alice@example.com component=bq\n"+
+					"level=warn uri=jdbc:oracle:thin:wallet/prod;contact=alice@example.com component=bq\n"+
+					`level=warn uri="jdbc:oracle:thin:reader/[REDACTED]@db.example:1521/reports" component=bq`,
 			)
 		})
 
 		t.Run("blocking2_percent_encoded_colons_and_dots_in_signed_reset_links", func(t *testing.T) {
+			jwtTok := strings.Join([]string{"eyJhbGciOiJFUzI1NiJ9", "eyJzdWIiOiJ1c2VyIn0", "sig123456"}, ".")
+			skTok := strings.Join([]string{"sk", "live", "9988776655443322"}, "_")
 			assertExactParity(
 				t,
 				"percent_encoded_django_and_dotted_signed_tokens_masked_while_timestamps_urns_and_non_sensitive_preserved",
@@ -76717,9 +76725,17 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`level=warn authorization=denied response=403 uri="https://app.example/accounts/confirm-email/user42%3A1tXyZ2%3AAbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="https://app.example/accounts/password-reset/1700000000%2EAbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="https://app.example/accounts/password-reset/%2EeJyrVkrLz1eyUsoqTVWyUgIAIqQETg%3A1tXyZ2%3AAbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/reset/`+jwtTok+`%3A1" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/reset/`+skTok+`%3A1" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/550e8400-e29b-41d4-a716-446655440000%3A1" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/550e8400-e29b-41d4-a716-446655440000:1" component=bq`+"\n"+
 					`{"msg":"level=warn authorization=denied response=403 uri=\"https://app.example/accounts/password-reset/.eJyrVkrLz1eyUsoqTVWyUgIAIqQETg%3A1tXyZ2%3AAbCdEfGhIjKlMnOpQrStUv\" component=bq"}`+"\n"+
 					`level=info status=200 uri="https://app.example/verify/2026-01-01T12%3A00%3A00.000Z" component=bq`+"\n"+
 					`level=info status=200 uri="https://app.example/verify/urn%3Aoid%3A1.2.3.4" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/urn%3Auuid%3A550e8400-e29b-41d4-a716-446655440000" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/urn:uuid:550e8400-e29b-41d4-a716-446655440000" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/user%3Aaccount-management" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/step:email-verification" component=bq`+"\n"+
 					`level=info status=200 uri="https://app.example/verify/v1%3A2" component=bq`+"\n"+
 					`level=info status=200 uri="https://app.example/verify/.eslintrc.json" component=bq`+"\n"+
 					`level=info status=200 uri="https://app.example/api/v1/assets/.eJyrVkrLz1eyUsoqTVWyUgIAIqQETg%3A1tXyZ2%3AAbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n",
@@ -76729,9 +76745,17 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`level=warn authorization=[REDACTED] response=403 uri="https://app.example/accounts/confirm-email/[REDACTED]" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="https://app.example/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="https://app.example/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/reset/[REDACTED]" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/reset/[REDACTED]" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
 					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"https://app.example/accounts/password-reset/[REDACTED]\" component=bq"}`+"\n"+
 					`level=info status=200 uri="https://app.example/verify/2026-01-01T12%3A00%3A00.000Z" component=bq`+"\n"+
 					`level=info status=200 uri="https://app.example/verify/urn%3Aoid%3A1.2.3.4" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/urn%3Auuid%3A550e8400-e29b-41d4-a716-446655440000" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/urn:uuid:550e8400-e29b-41d4-a716-446655440000" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/user%3Aaccount-management" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/step:email-verification" component=bq`+"\n"+
 					`level=info status=200 uri="https://app.example/verify/v1%3A2" component=bq`+"\n"+
 					`level=info status=200 uri="https://app.example/verify/.eslintrc.json" component=bq`+"\n"+
 					`level=info status=200 uri="https://app.example/api/v1/assets/.eJyrVkrLz1eyUsoqTVWyUgIAIqQETg%3A1tXyZ2%3AAbCdEfGhIjKlMnOpQrStUv" component=bq`,
@@ -76811,17 +76835,29 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 				t,
 				"benign_oauth2_proxy_metadata_preserves_trace_ids_while_real_oauth_endpoints_still_redact",
 				"level=info user_agent=oauth2-proxy trace_id="+traceHex+" path=/api/v1/traces/"+traceHex+"\n"+
+					`level=info user_agent="Mozilla/5.0 (compatible; oauth2-proxy/7.6)" path=/api/v1/traces/`+traceHex+"\n"+
 					`{"level":"info","http.user_agent":"oauth2-proxy/7.6","path":"/api/v1/traces/`+traceHex+`"}`+"\n"+
+					`{"level":"info","http.user_agent":"Mozilla/5.0 (X11; Linux x86_64) oauth2-proxy/7.6","path":"/api/v1/traces/`+traceHex+`"}`+"\n"+
+					`{"level":"info","http.user_agent":"Mozilla/5.0 (+https://example.com/bot) oauth2-proxy/7.6","path":"/api/v1/traces/`+traceHex+`"}`+"\n"+
 					"level=info component=oauth2-proxy path=/api/v1/traces/"+traceHex+"\n"+
 					`level=warn path=/oauth/token uri="/v1/custom/`+traceHex+`"`+"\n"+
 					`level=warn provider=oauth uri="/v1/custom/`+traceHex+`"`+"\n"+
-					`level=warn msg="oauth token exchange failed" uri="/v1/custom/`+traceHex+`"`+"\n",
+					`level=warn msg="oauth token exchange failed" uri="/v1/custom/`+traceHex+`"`+"\n"+
+					`level=warn component=gateway POST /oauth/token uri="/v1/custom/`+traceHex+`"`+"\n"+
+					`level=warn user_agent=curl/8.4 oidc callback failed uri="/v1/custom/`+traceHex+`"`+"\n"+
+					`level=warn component="gateway" POST /oauth/token uri="/v1/custom/`+traceHex+`"`+"\n",
 				"level=info user_agent=oauth2-proxy trace_id="+traceHex+" path=/api/v1/traces/"+traceHex+"\n"+
+					`level=info user_agent="Mozilla/5.0 (compatible; oauth2-proxy/7.6)" path=/api/v1/traces/`+traceHex+"\n"+
 					`{"level":"info","http.user_agent":"oauth2-proxy/7.6","path":"/api/v1/traces/`+traceHex+`"}`+"\n"+
+					`{"level":"info","http.user_agent":"Mozilla/5.0 (X11; Linux x86_64) oauth2-proxy/7.6","path":"/api/v1/traces/`+traceHex+`"}`+"\n"+
+					`{"level":"info","http.user_agent":"Mozilla/5.0 (+https://example.com/bot) oauth2-proxy/7.6","path":"/api/v1/traces/`+traceHex+`"}`+"\n"+
 					"level=info component=oauth2-proxy path=/api/v1/traces/"+traceHex+"\n"+
 					`level=warn path=/oauth/token uri="/v1/custom/[REDACTED]"`+"\n"+
 					`level=warn provider=oauth uri="/v1/custom/[REDACTED]"`+"\n"+
-					`level=warn msg="oauth token exchange failed" uri="/v1/custom/[REDACTED]"`,
+					`level=warn msg="oauth token exchange failed" uri="/v1/custom/[REDACTED]"`+"\n"+
+					`level=warn component=gateway POST /oauth/token uri="/v1/custom/[REDACTED]"`+"\n"+
+					`level=warn user_agent=curl/8.4 oidc callback failed uri="/v1/custom/[REDACTED]"`+"\n"+
+					`level=warn component="gateway" POST /oauth/token uri="/v1/custom/[REDACTED]"`,
 			)
 		})
 
@@ -76831,13 +76867,27 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 				"header_prefixed_quota_tokens_masked_while_metric_quota_tokens_preserved",
 				"level=info x-quota-tokens=sample-secret component=bq\n"+
 					`{"x-quota-tokens":"sample-secret","component":"bq"}`+"\n"+
+					`{"headers":{"quota_tokens":"sample-secret"}}`+"\n"+
+					`{"http.request.header.quota-tokens":"sample-secret"}`+"\n"+
+					`{"headers.quota_tokens":"sample-secret"}`+"\n"+
+					`{"msg":"{\"http.request.header.quota-tokens\":\"sample-secret\"}"}`+"\n"+
+					`level=info msg="código de verificación enviado" http.request.header.prompt_tokens=100 tokens=462715`+"\n"+
 					"level=info http.request.header.x-quota-tokens=sample-secret component=bq\n"+
 					"level=info http.request.header.quota-tokens=sample-secret component=bq\n"+
+					"level=info quota_tokens=sample-secret component=bq\n"+
+					`{"quota_tokens":100}`+"\n"+
 					"level=info quota_tokens=100 tokens=25 component=bq\n",
 				"level=info x-quota-tokens=[REDACTED] component=bq\n"+
 					`{"x-quota-tokens":"[REDACTED]","component":"bq"}`+"\n"+
+					`{"headers":{"quota_tokens":"[REDACTED]"}}`+"\n"+
+					`{"http.request.header.quota-tokens":"[REDACTED]"}`+"\n"+
+					`{"headers.quota_tokens":"[REDACTED]"}`+"\n"+
+					`{"msg":"{\"http.request.header.quota-tokens\":\"[REDACTED]\"}"}`+"\n"+
+					`level=info msg="código de verificación enviado" http.request.header.prompt_tokens=[REDACTED] tokens=[REDACTED]`+"\n"+
 					"level=info http.request.header.x-quota-tokens=[REDACTED] component=bq\n"+
 					"level=info http.request.header.quota-tokens=[REDACTED] component=bq\n"+
+					"level=info quota_tokens=[REDACTED] component=bq\n"+
+					`{"quota_tokens":100}`+"\n"+
 					"level=info quota_tokens=100 tokens=25 component=bq",
 			)
 		})
