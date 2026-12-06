@@ -15003,12 +15003,21 @@ func canMatchFoldedBearerElementZero(
 	return false
 }
 
+func isWebhookSubdomainCapabilityHost(hostLow string) bool {
+	return strings.Contains(hostLow, ".hooks.") ||
+		strings.Contains(hostLow, ".hook.") ||
+		strings.Contains(hostLow, ".webhook.") ||
+		strings.Contains(hostLow, ".webhooks.") ||
+		strings.Contains(hostLow, ".callback.")
+}
+
 func isWebhookURLHost(hostLow string) bool {
-	return strings.HasPrefix(hostLow, "hooks.") || strings.Contains(hostLow, ".hooks.") ||
-		strings.HasPrefix(hostLow, "hook.") || strings.Contains(hostLow, ".hook.") ||
-		strings.HasPrefix(hostLow, "webhook.") || strings.Contains(hostLow, ".webhook.") ||
-		strings.HasPrefix(hostLow, "webhooks.") || strings.Contains(hostLow, ".webhooks.") ||
-		strings.HasPrefix(hostLow, "callback.") || strings.Contains(hostLow, ".callback.")
+	return strings.HasPrefix(hostLow, "hooks.") ||
+		strings.HasPrefix(hostLow, "hook.") ||
+		strings.HasPrefix(hostLow, "webhook.") ||
+		strings.HasPrefix(hostLow, "webhooks.") ||
+		strings.HasPrefix(hostLow, "callback.") ||
+		isWebhookSubdomainCapabilityHost(hostLow)
 }
 
 func isSlackWebhookPathAfterServices(rest string) bool {
@@ -15409,6 +15418,27 @@ func normalizeSignedCapabilityTokenSeps(core string) (string, bool) {
 	return b.String(), true
 }
 
+func isValidSignedTokenPayloadPart(p string) bool {
+	if p == "" {
+		return false
+	}
+	for i := 0; i < len(p); {
+		c := p[i]
+		if c == '%' {
+			if i+3 <= len(p) && hexNibble(p[i+1]) >= 0 && hexNibble(p[i+2]) >= 0 {
+				i += 3
+				continue
+			}
+			return false
+		}
+		if !isASCIIAlnum(c) && c != '.' && c != '@' && c != '-' && c != '_' && c != '+' && c != '~' {
+			return false
+		}
+		i++
+	}
+	return true
+}
+
 func isSignedDottedCapabilityToken(core string) bool {
 	if len(core) < 8 || strings.HasSuffix(core, ".") || strings.HasSuffix(core, ":") ||
 		strings.Contains(core, "..") || strings.Contains(core, "::") ||
@@ -15424,13 +15454,57 @@ func isSignedDottedCapabilityToken(core string) bool {
 		}
 	}
 	hasColon := strings.IndexByte(core, ':') >= 0
-	hasDot := strings.IndexByte(core, '.') >= 0
-	if hasColon && hasDot && !leadingDot {
-		return false
+	if hasColon {
+		colonParts := strings.Split(core, ":")
+		if len(colonParts) < 2 || strings.EqualFold(colonParts[0], "urn") {
+			return false
+		}
+		if leadingDot {
+			hasTokenPart := strings.HasPrefix(colonParts[0], "eJ")
+			for _, p := range colonParts {
+				if p == "" {
+					return false
+				}
+				_, _, _, _, _, hasNonB64, allB64 := scanBase64PercentCore(p)
+				if hasNonB64 || !allB64 {
+					return false
+				}
+				if !hasTokenPart && isTokenLikeDottedStemPart(p) {
+					hasTokenPart = true
+				}
+			}
+			return hasTokenPart && len(colonParts[len(colonParts)-1]) >= 8
+		}
+		// Uncompressed colon-signed token (e.g. `reader@example.invalid:1tXyZ2:<sig>`,
+		// `eyJ...:1tXyZ2:<sig>`, `user42:1tXyZ2:<sig>`): pick the signature from the right
+		// so dotted payloads such as emails are masked while timestamps, dates, and
+		// static filenames (`2026-01-01T12:00:00.000Z`, `user:2026.01.15`, `v1.0:app.min.js`)
+		// and lowercase hyphenated slugs (`user:account-management`) remain preserved.
+		sig := colonParts[len(colonParts)-1]
+		if len(sig) < 16 || strings.IndexByte(sig, '.') >= 0 {
+			return false
+		}
+		sigLow := strings.ToLower(sig)
+		if isHumanDelimitedServiceLabel(sigLow, '-') || isHumanDelimitedServiceLabel(sigLow, '_') {
+			return false
+		}
+		dLen, hasUpper, hasLower, hasDigit, _, hasNonB64, allB64 := scanBase64PercentCore(sig)
+		if hasNonB64 || !allB64 || dLen < 16 {
+			return false
+		}
+		hasSigEntropy := (hasUpper && hasLower) || (hasDigit && (hasUpper || hasLower)) ||
+			(dLen >= 24 && isLowerHexToken(sigLow)) || strings.HasPrefix(colonParts[0], "eyJ")
+		if !hasSigEntropy {
+			return false
+		}
+		for _, p := range colonParts[:len(colonParts)-1] {
+			if !isValidSignedTokenPayloadPart(p) {
+				return false
+			}
+		}
+		return true
 	}
-	parts := strings.FieldsFunc(core, func(r rune) bool {
-		return r == '.' || r == ':'
-	})
+	parts := strings.Split(core, ".")
 	if leadingDot && len(parts) == 1 {
 		dLen, hasUpper, hasLower, _, _, hasNonB64Percent, allB64 := scanBase64PercentCore(core)
 		if hasNonB64Percent || !allB64 {
@@ -15445,7 +15519,7 @@ func isSignedDottedCapabilityToken(core string) bool {
 		return false
 	}
 	// Reject version-like dotted segments such as v1.0 or v2.1.3.
-	if !leadingDot && !hasColon && (parts[0][0] == 'v' || parts[0][0] == 'V') && len(parts[0]) >= 2 && isAllASCIIDigitsStr(parts[0][1:]) {
+	if !leadingDot && (parts[0][0] == 'v' || parts[0][0] == 'V') && len(parts[0]) >= 2 && isAllASCIIDigitsStr(parts[0][1:]) {
 		allVerDigits := true
 		for _, p := range parts[1:] {
 			if p == "" || !isAllASCIIDigitsStr(p) {
@@ -15458,7 +15532,7 @@ func isSignedDottedCapabilityToken(core string) bool {
 		}
 	}
 	// Reject 3-part calendar dates such as 2026.01.15.
-	if !leadingDot && !hasColon && len(parts) == 3 && len(parts[0]) == 4 && len(parts[1]) == 2 && len(parts[2]) == 2 &&
+	if !leadingDot && len(parts) == 3 && len(parts[0]) == 4 && len(parts[1]) == 2 && len(parts[2]) == 2 &&
 		isAllASCIIDigitsStr(parts[0]) && isAllASCIIDigitsStr(parts[1]) && isAllASCIIDigitsStr(parts[2]) {
 		yr := int(parts[0][0]-'0')*1000 + int(parts[0][1]-'0')*100 + int(parts[0][2]-'0')*10 + int(parts[0][3]-'0')
 		mo := int(parts[1][0]-'0')*10 + int(parts[1][1]-'0')
@@ -15470,7 +15544,7 @@ func isSignedDottedCapabilityToken(core string) bool {
 	// Reject static web/config/archive filenames (including multi-dot names such as
 	// app.min.js, styles.min.css, otel.v1.yaml, backup.tar.gz, .eslintrc.json, .prettierrc.yaml)
 	// when no stem part looks like a token.
-	if !hasColon && isBenignStaticFileExtensionLow(strings.ToLower(parts[len(parts)-1])) {
+	if isBenignStaticFileExtensionLow(strings.ToLower(parts[len(parts)-1])) {
 		hasTokenStem := false
 		for _, p := range parts[:len(parts)-1] {
 			if isTokenLikeDottedStemPart(p) {
@@ -15502,21 +15576,6 @@ func isSignedDottedCapabilityToken(core string) bool {
 	if leadingDot && !hasTokenPart {
 		return false
 	}
-	if hasColon && !leadingDot {
-		if strings.EqualFold(parts[0], "urn") {
-			return false
-		}
-		lastPart := parts[len(parts)-1]
-		lastLow := strings.ToLower(lastPart)
-		if len(lastPart) < 16 || isHumanDelimitedServiceLabel(lastLow, '-') || isHumanDelimitedServiceLabel(lastLow, '_') {
-			return false
-		}
-		dLen, hasUpper, hasLower, hasDigit, _, hasNonB64, allB64 := scanBase64PercentCore(lastPart)
-		if hasNonB64 || !allB64 || dLen < 16 {
-			return false
-		}
-		return (hasUpper && hasLower) || (hasDigit && (hasUpper || hasLower)) || strings.HasPrefix(parts[0], "eyJ")
-	}
 	if len(parts) >= 3 {
 		return true
 	}
@@ -15534,7 +15593,10 @@ func isOpaquePathCapabilitySegmentOnRoute(seg string, allowAmbiguousOpaque, onSe
 		return false
 	}
 	core, padUnits := stripTerminalBase64Padding(seg)
-	if len(core) < 8 || strings.ContainsAny(core, "@;=\\[]") {
+	if len(core) < 8 || strings.ContainsAny(core, ";=\\[]") {
+		return false
+	}
+	if strings.IndexByte(core, '@') >= 0 && (!onSensitiveRoute || (strings.IndexByte(core, ':') < 0 && !containsASCIIFold(core, "%3a"))) {
 		return false
 	}
 	if onSensitiveRoute {
@@ -16105,9 +16167,10 @@ func isBenignSingleHTTPURLToken(s string) bool {
 		return false
 	}
 	hostLow := strings.ToLower(hostName)
-	// Always block webhook/capability-URL hosts (including subdomains like
-	// secretkey.hooks.example.invalid or hooks.example.invalid) BEFORE path checks.
-	if isWebhookURLHost(hostLow) {
+	// Always block webhook subdomain capability hosts (e.g. secretkey.hooks.example.invalid)
+	// before path checks, while allowing root webhook hosts on explicit static public/verify
+	// routes (e.g. https://hooks.example.invalid/verify).
+	if isWebhookSubdomainCapabilityHost(hostLow) {
 		return false
 	}
 	// Reject host labels that look like opaque credentials (digits/underscores or long labels).
@@ -26500,6 +26563,12 @@ func isUnsafeTokensCounterAncestorSegment(seg string) bool {
 	}
 }
 
+// isBareTokensCounterLogfmtKey identifies pure-numeric token-counter logfmt keys
+// (bare `tokens`, `quota_tokens`/`token_quota`, and safe namespaced `*.tokens`
+// counters). Bare `tokens=<digits>` is only exempted when classifyBareTokensLineContext
+// finds an explicit structured token-accounting field or token-measurement event
+// on the line and no auth/OTP/verification/PIN veto words; non-numeric values
+// and localized verification-code lines always fail closed.
 func isBareTokensCounterLogfmtKey(key string) bool {
 	if key == "" || strings.ContainsAny(key, "[]") {
 		return false
@@ -27102,7 +27171,8 @@ func isExplicitTokenAccountingEventValue(val string) bool {
 				hasTokenWord = true
 			case "prompt", "completion", "llm", "genai", "model", "inference":
 				hasLLMOrPromptWord = true
-			case "usage", "metering", "billing", "count", "used", "quota", "throughput":
+			case "usage", "meter", "metering", "billing", "count", "counts", "quota",
+				"throughput", "metrics", "stats", "accounting", "consumption":
 				hasAccountingWord = true
 			case "budget", "bucket":
 				hasAccountingWord = true
@@ -27115,7 +27185,7 @@ func isExplicitTokenAccountingEventValue(val string) bool {
 		}
 	}
 	return (hasTokenWord && hasAccountingWord) ||
-		(hasLLMOrPromptWord && (hasAccountingWord || hasTokenWord)) ||
+		(hasLLMOrPromptWord && hasAccountingWord) ||
 		(hasRateWord && hasLimitWord && hasBudgetOrBucketWord)
 }
 
@@ -30737,7 +30807,7 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 			openUserQBS := -1
 			userQBodyStart := -1
 			switch {
-			case norm[p] == '"' && enclosingQuote == '\'':
+			case norm[p] == '"' && (enclosingQuote == '\'' || enclosingQuote == 0):
 				openUserQBS = 0
 				userQBodyStart = p + 1
 			case norm[p] == '\\':
@@ -30839,6 +30909,99 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 		}
 		// Scan from slashIdx+slashLen for the last '@' (or \u0040) before URI/host termination.
 		passStart := slashIdx + slashLen
+		// Support quoted Oracle passwords containing spaces or punctuation (e.g.
+		// `reader/"Fixture Pass47"@//host`, `reader/\"Fixture Pass47\"@//host`,
+		// `reader/\\\"Fixture Pass47\\\"@//host`), masking strictly inside the quotes
+		// so enclosing JSON/logfmt quoting stays valid.
+		if passStart < len(norm) {
+			openPassQBS := -1
+			passBodyStart := -1
+			switch {
+			case norm[passStart] == '"' && (enclosingQuote == '\'' || enclosingQuote == 0):
+				openPassQBS = 0
+				passBodyStart = passStart + 1
+			case norm[passStart] == '\\':
+				k := passStart
+				for k < len(norm) && norm[k] == '\\' {
+					k++
+				}
+				bs := k - passStart
+				if k < len(norm) && norm[k] == '"' && bs%2 == 1 && bs > enclosingQuoteBS {
+					openPassQBS = bs
+					passBodyStart = k + 1
+				}
+			}
+			if openPassQBS >= 0 {
+				limit := min(len(norm), passBodyStart+256)
+				scan := passBodyStart
+				bodyEnd := -1
+				afterCloseQ := -1
+				for scan < limit {
+					if (norm[scan] == 'j' || norm[scan] == 'J') &&
+						scan+len("jdbc:oracle:") <= limit && strings.EqualFold(norm[scan:scan+len("jdbc:oracle:")], "jdbc:oracle:") {
+						break
+					}
+					if norm[scan] == '\\' {
+						k := scan
+						for k < limit && norm[k] == '\\' {
+							k++
+						}
+						bs := k - scan
+						if k < limit && norm[k] == '"' && openPassQBS > 0 && bs == openPassQBS {
+							bodyEnd = scan
+							afterCloseQ = k + 1
+							break
+						}
+						if k < limit && bs%2 == 1 && (norm[k] == 'n' || norm[k] == 'r' || norm[k] == 't') {
+							break
+						}
+						scan = k
+						if scan < limit && norm[scan] == '"' {
+							scan++
+						}
+						continue
+					}
+					if norm[scan] == '\'' && enclosingQuote == '\'' {
+						break
+					}
+					if norm[scan] == '"' && openPassQBS == 0 {
+						if scan+1 < limit && norm[scan+1] == '"' {
+							scan += 2
+							continue
+						}
+						bodyEnd = scan
+						afterCloseQ = scan + 1
+						break
+					}
+					scan++
+				}
+				scannedBytes += scan - passBodyStart
+				if afterCloseQ > passBodyStart && bodyEnd > passBodyStart {
+					if d, dLen, ok := matchOracleDelimAt(norm, afterCloseQ); ok && d == '@' {
+						afterAtIdx := afterCloseQ + dLen
+						if afterAtIdx < len(norm) {
+							nextB := norm[afterAtIdx]
+							validAfterAt := isASCIIAlnum(nextB) || nextB == '/' || nextB == '(' || nextB == '['
+							if !validAfterAt {
+								if d2, _, ok2 := matchOracleDelimAt(norm, afterAtIdx); ok2 && d2 == '/' {
+									validAfterAt = true
+								}
+							}
+							if validAfterAt {
+								pass := norm[passBodyStart:bodyEnd]
+								if pass != "[REDACTED]" && pass != "[REDACTED_PRIVATE_KEY]" {
+									appendMapped(passBodyStart, bodyEnd)
+								}
+								pos = max(pos, afterAtIdx)
+								continue
+							}
+						}
+					}
+				}
+				pos = max(pos, scan)
+				continue
+			}
+		}
 		lastAt := -1
 		lastAtLen := 0
 		sawOpenParenAfterAt := false

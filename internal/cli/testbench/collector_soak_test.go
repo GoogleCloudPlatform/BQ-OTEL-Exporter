@@ -73159,7 +73159,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`{"headers":{"Authorization":["Webhook https://auth.example.com/verify"]}}`+"\n",
 				"Authorization: [REDACTED]\n"+
 					"Authorization: [REDACTED]\n"+
-					"Authorization: [REDACTED]\n"+
+					"Authorization: Webhook https://hooks.example.invalid/verify\n"+
 					"Authorization: [REDACTED]\n"+
 					"Authorization: [REDACTED]\n"+
 					`{"headers":{"Authorization":["[REDACTED]"]}}`+"\n"+
@@ -76898,11 +76898,14 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 				prefix string
 			}{
 				{name: "repeated_thin_prefixes", prefix: "jdbc:oracle:thin:"},
+				{name: "repeated_thin_user_no_slash", prefix: "jdbc:oracle:thin:reader"},
 				{name: "repeated_thin_user_slash", prefix: "jdbc:oracle:thin:u/"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					smallIn := strings.Repeat(tc.prefix, 400) + "reader/TailSecret47@db.example:1521/reports"
-					largeIn := strings.Repeat(tc.prefix, 4000) + "reader/TailSecret47@db.example:1521/reports"
+					// Space-separate the repeated failed-candidate prefixes from the valid trailing
+					// Oracle URL so every prefix must fail without hitting the valid credential.
+					smallIn := strings.Repeat(tc.prefix, 400) + " jdbc:oracle:thin:reader/TailSecret47@db.example:1521/reports"
+					largeIn := strings.Repeat(tc.prefix, 4000) + " jdbc:oracle:thin:reader/TailSecret47@db.example:1521/reports"
 
 					var scanBytes int
 					origHook := testOracleJDBCScanBytesHook
@@ -76931,6 +76934,162 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					}
 				})
 			}
+		})
+	})
+
+	t.Run("round20_review_regressions", func(t *testing.T) {
+		t.Run("blocking1_prompt_for_token_events_never_exempt_bare_tokens", func(t *testing.T) {
+			assertExactParity(
+				t,
+				"prompt_for_token_and_action_token_events_mask_bare_tokens_while_accounting_events_preserve",
+				`event=prompt_for_token msg="verification code sent" tokens=482731`+"\n"+
+					`event=prompt_for_token msg="código de verificación enviado" tokens=482731`+"\n"+
+					`event=prompt_token msg="código enviado" tokens=482731`+"\n"+
+					`event=prompt_for_tokens msg="código enviado" tokens=482731`+"\n"+
+					`event=request_token msg="código enviado" tokens=482731`+"\n"+
+					`event=send_token msg="código enviado" tokens=482731`+"\n"+
+					`event=enter_token msg="código enviado" tokens=482731`+"\n"+
+					`event=token_used msg="código enviado" tokens=482731`+"\n"+
+					`{"event":"prompt_for_token","msg":"código de verificación enviado tokens=482731"}`+"\n"+
+					"level=info event=prompt_usage tokens=1500\n"+
+					"level=info event=token_usage tokens=1500\n"+
+					"level=info event=llm_usage tokens=1500\n"+
+					"level=info event=token_count tokens=1500\n"+
+					"level=info event=rate_limit_budget tokens=500\n",
+				`event=prompt_for_token msg="verification code sent" tokens=[REDACTED]`+"\n"+
+					`event=prompt_for_token msg="código de verificación enviado" tokens=[REDACTED]`+"\n"+
+					`event=prompt_token msg="código enviado" tokens=[REDACTED]`+"\n"+
+					`event=prompt_for_tokens msg="código enviado" tokens=[REDACTED]`+"\n"+
+					`event=request_token msg="código enviado" tokens=[REDACTED]`+"\n"+
+					`event=send_token msg="código enviado" tokens=[REDACTED]`+"\n"+
+					`event=enter_token msg="código enviado" tokens=[REDACTED]`+"\n"+
+					`event=token_used msg="código enviado" tokens=[REDACTED]`+"\n"+
+					`{"event":"prompt_for_token","msg":"código de verificación enviado tokens=[REDACTED]"}`+"\n"+
+					"level=info event=prompt_usage tokens=1500\n"+
+					"level=info event=token_usage tokens=1500\n"+
+					"level=info event=llm_usage tokens=1500\n"+
+					"level=info event=token_count tokens=1500\n"+
+					"level=info event=rate_limit_budget tokens=500",
+			)
+		})
+
+		t.Run("blocking2_oracle_quoted_passwords_with_spaces", func(t *testing.T) {
+			jsonCases := []struct {
+				in   string
+				want string
+			}{
+				{
+					in:   `{"level":"warn","authorization":"denied","response":403,"uri":"jdbc:oracle:thin:reader/\"Fixture Pass47\"@//db.example:1521/reports"}`,
+					want: `{"level":"warn","authorization":"[REDACTED]","response":403,"uri":"jdbc:oracle:thin:reader/\"[REDACTED]\"@//db.example:1521/reports"}`,
+				},
+				{
+					in:   `{"level":"warn","uri":"jdbc:oracle:thin:\"sys as sysdba\"/\"Fixture @ Pass47\"@//db.example:1521/ORCL"}`,
+					want: `{"level":"warn","uri":"jdbc:oracle:thin:\"sys as sysdba\"/\"[REDACTED]\"@//db.example:1521/ORCL"}`,
+				},
+				{
+					in:   `{"msg":"level=warn authorization=denied response=403 uri=\"jdbc:oracle:thin:reader/\\\"Fixture Pass47\\\"@//db.example:1521/reports\" component=bq"}`,
+					want: `{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"jdbc:oracle:thin:reader/\\\"[REDACTED]\\\"@//db.example:1521/reports\" component=bq"}`,
+				},
+				{
+					in:   `{"msg":"level=warn uri='jdbc:oracle:thin:reader/\"Fixture Pass47\"@//db.example:1521/reports' component=bq"}`,
+					want: `{"msg":"level=warn uri='jdbc:oracle:thin:reader/\"[REDACTED]\"@//db.example:1521/reports' component=bq"}`,
+				},
+				{
+					in:   `{"uri":"jdbc:oracle:thin:reader/\"unclosed pass","component":"bq"}`,
+					want: `{"uri":"jdbc:oracle:thin:reader/\"unclosed pass","component":"bq"}`,
+				},
+			}
+			var jsonIn, jsonWant strings.Builder
+			for i, tc := range jsonCases {
+				got := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(tc.in+"\n", nil, nil), "\r\n")
+				if !json.Valid([]byte(got)) {
+					t.Fatalf("json case %d produced invalid JSON: %s", i, got)
+				}
+				if got != tc.want {
+					t.Fatalf("json case %d: got %q, want %q", i, got, tc.want)
+				}
+				jsonIn.WriteString(tc.in)
+				jsonIn.WriteByte('\n')
+				jsonWant.WriteString(tc.want)
+				jsonWant.WriteByte('\n')
+			}
+			assertExactParity(
+				t,
+				"oracle_quoted_passwords_with_spaces_and_at_signs_masked_across_all_quoting_forms",
+				`level=warn authorization=denied response=403 uri='jdbc:oracle:thin:reader/"Fixture Pass47"@//db.example:1521/reports' component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri='jdbc:oracle:thin:reader/"Fixture @ Pass47"@//db.example:1521/reports' component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri='jdbc:oracle:thin:"sys as sysdba"/"Fixture Pass47"@//db.example:1521/ORCL' component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="jdbc:oracle:thin:reader/\"Fixture Pass47\"@//db.example:1521/reports" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri=jdbc:oracle:thin:reader/"Fixture Pass47"@//db.example:1521/reports component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri=jdbc:oracle:thin:"C##OTEL"/"Fixture Pass47"@//db.example:1521/reports component=bq`+"\n"+
+					jsonIn.String(),
+				`level=warn authorization=[REDACTED] response=403 uri='jdbc:oracle:thin:reader/"[REDACTED]"@//db.example:1521/reports' component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri='jdbc:oracle:thin:reader/"[REDACTED]"@//db.example:1521/reports' component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri='jdbc:oracle:thin:"sys as sysdba"/"[REDACTED]"@//db.example:1521/ORCL' component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="jdbc:oracle:thin:reader/\"[REDACTED]\"@//db.example:1521/reports" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri=jdbc:oracle:thin:reader/"[REDACTED]"@//db.example:1521/reports component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri=jdbc:oracle:thin:"C##OTEL"/"[REDACTED]"@//db.example:1521/reports component=bq`+"\n"+
+					strings.TrimRight(jsonWant.String(), "\n"),
+			)
+		})
+
+		t.Run("blocking3_email_signed_verification_links_with_colon_and_dot", func(t *testing.T) {
+			hexSig := "0123456789abcdef0123456789abcdef"
+			assertExactParity(
+				t,
+				"email_signed_links_with_colon_and_dot_masked_while_bare_emails_timestamps_urns_and_slugs_preserved",
+				`level=warn authorization=denied response=403 uri="https://app.example/verify/reader%40example.invalid%3A1tXyZ2%3AAbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://app.example/verify/reader@example.invalid:1tXyZ2:AbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://app.example/accounts/password-reset/alice.smith%40corp.example%3A1tXyZ2%3AAbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://app.example/verify/reader@example.invalid:1700000000:`+hexSig+`" component=bq`+"\n"+
+					`{"msg":"level=warn authorization=denied response=403 uri=\"https://app.example/verify/reader%40example.invalid%3A1tXyZ2%3AAbCdEfGhIjKlMnOpQrStUv\" component=bq"}`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/reader@example.invalid" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/reader%40example.invalid" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/2026-01-01T12:00:00.000Z" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/2026-01-01T12%3A00%3A00.000Z" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/user:2026.01.15" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/v1.0:app.min.js" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/urn:oid:1.2.3.4" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/urn%3Auuid%3A550e8400-e29b-41d4-a716-446655440000" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/user%3Aaccount-management" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/step:email-verification" component=bq`+"\n",
+				`level=warn authorization=[REDACTED] response=403 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://app.example/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
+					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"https://app.example/verify/[REDACTED]\" component=bq"}`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/reader@example.invalid" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/reader%40example.invalid" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/2026-01-01T12:00:00.000Z" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/2026-01-01T12%3A00%3A00.000Z" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/user:2026.01.15" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/v1.0:app.min.js" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/urn:oid:1.2.3.4" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/urn%3Auuid%3A550e8400-e29b-41d4-a716-446655440000" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/user%3Aaccount-management" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/step:email-verification" component=bq`,
+			)
+		})
+
+		t.Run("smaller1_webhook_static_verify_preserved_while_capability_tokens_masked", func(t *testing.T) {
+			slackHost := strings.Join([]string{"hooks", "slack", "com"}, ".")
+			slackPath := strings.Join([]string{"", "services", "T00000000", "B00000000", strings.Repeat("X", 24)}, "/")
+			assertExactParity(
+				t,
+				"benign_webhook_verify_url_preserved_while_subdomain_and_capability_webhook_urls_masked",
+				"Authorization: Webhook https://hooks.example.invalid/verify\n"+
+					"Authorization: Webhook https://hooks.example.invalid/status\n"+
+					"Authorization: Webhook https://hooks.example.invalid/v1/AbCdEfGh12345678\n"+
+					"Authorization: Webhook https://secretkey.hooks.example.invalid/verify\n"+
+					"Authorization: Webhook https://"+slackHost+slackPath+"\n"+
+					"Authorization: Bearer sample_bearer_token_99\n",
+				"Authorization: Webhook https://hooks.example.invalid/verify\n"+
+					"Authorization: Webhook https://hooks.example.invalid/status\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: [REDACTED]\n"+
+					"Authorization: Bearer [REDACTED]",
+			)
 		})
 	})
 }
