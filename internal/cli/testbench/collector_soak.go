@@ -1323,6 +1323,14 @@ func classifyDiagKeyTokenSlice(t diagKeyTokenSlice, allowJSONOnly bool) overlong
 			if prev == "jwt" || prev == "saml" {
 				return overlongKeyMatchSecret
 			}
+		case "verifier":
+			if prev == "oauth" || prev == "oauth1" || prev == "oauth2" || prev == "code" || prev == "pkce" {
+				return overlongKeyMatchSecret
+			}
+		case "signature":
+			if prev == "oauth" || prev == "oauth1" || prev == "oauth2" {
+				return overlongKeyMatchSecret
+			}
 		case "response":
 			if prev == "saml" {
 				return overlongKeyMatchSecret
@@ -16038,6 +16046,46 @@ func normalizeJSONEscapedSlashesWithMap(s string) (string, []int) {
 // appendSensitiveWebhookURLPathSpans. Nil in production.
 var testWebhookCoverChecksHook func(int)
 
+func matchHashFragmentDelimAt(s string, pos int) int {
+	if pos >= len(s) {
+		return 0
+	}
+	if s[pos] == '#' {
+		return 1
+	}
+	if s[pos] == '\\' {
+		k := pos
+		for k < len(s) && s[k] == '\\' {
+			k++
+		}
+		bs := k - pos
+		if (bs == 1 || bs == 2) && k+5 <= len(s) &&
+			(s[k] == 'u' || s[k] == 'U') &&
+			s[k+1] == '0' && s[k+2] == '0' && s[k+3] == '2' && s[k+4] == '3' {
+			return (k - pos) + 5
+		}
+	}
+	return 0
+}
+
+func isPrecededByHashFragmentDelim(s string, pos int) bool {
+	if pos <= 0 {
+		return false
+	}
+	if s[pos-1] == '#' {
+		return true
+	}
+	if s[pos-1] == '!' && pos >= 2 {
+		return isPrecededByHashFragmentDelim(s, pos-1)
+	}
+	if pos >= 6 && (s[pos-5] == 'u' || s[pos-5] == 'U') &&
+		s[pos-4] == '0' && s[pos-3] == '0' && s[pos-2] == '2' && s[pos-1] == '3' &&
+		s[pos-6] == '\\' {
+		return true
+	}
+	return false
+}
+
 // appendSensitiveWebhookURLPathSpans scans HTTP(S) and origin-less path-only
 // webhook/capability URLs (including JSON-escaped `\/` slashes) inside a retained
 // field value (Slack, Discord, versioned Discord `/api/v10/webhooks/...`, Teams,
@@ -16154,7 +16202,7 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 						continue
 					}
 				}
-				if slashPos+2 >= len(norm) || !isASCIIAlnum(norm[slashPos+2]) {
+				if slashPos+2 >= len(norm) || (!isASCIIAlnum(norm[slashPos+2]) && norm[slashPos+2] != '[') {
 					continue
 				}
 			}
@@ -16172,6 +16220,7 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 			}
 			hostStart := slashPos + 2
 			hostEnd := hostStart
+			inIPv6 := false
 			for hostEnd < len(norm) {
 				c := norm[hostEnd]
 				if c == '[' {
@@ -16183,6 +16232,16 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 						hostEnd += len("[REDACTED]")
 						continue
 					}
+					if !inIPv6 && (hostEnd == hostStart || norm[hostEnd-1] == '@') {
+						inIPv6 = true
+						hostEnd++
+						continue
+					}
+				}
+				if c == ']' && inIPv6 {
+					inIPv6 = false
+					hostEnd++
+					continue
 				}
 				if c == '/' || c == '?' || c == '#' || c == ' ' || c == '\t' || c == '"' || c == '\'' ||
 					c == '\\' || c == '<' || c == '>' || c == ')' || c == '}' || c == ']' || c == ',' || c == ';' {
@@ -16195,11 +16254,16 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 				hostNameStart = hostStart + at + 1
 			}
 			hostNameEnd := hostEnd
-			if colon := strings.LastIndexByte(norm[hostNameStart:hostEnd], ':'); colon >= 0 {
+			if hostNameStart < hostEnd && norm[hostNameStart] == '[' {
+				if closeBr := strings.IndexByte(norm[hostNameStart:hostEnd], ']'); closeBr > 0 {
+					hostNameEnd = hostNameStart + closeBr + 1
+				}
+			} else if colon := strings.LastIndexByte(norm[hostNameStart:hostEnd], ':'); colon >= 0 {
 				hostNameEnd = hostNameStart + colon
 			}
 			host := norm[hostNameStart:hostNameEnd]
-			if host == "" || (isSchemeRelative && strings.IndexByte(host, '.') <= 0) {
+			isIPv6Host := len(host) >= 4 && host[0] == '[' && host[len(host)-1] == ']'
+			if host == "" || (isSchemeRelative && !isIPv6Host && strings.IndexByte(host, '.') <= 0) {
 				continue
 			}
 			hostLow := strings.ToLower(host)
@@ -16212,16 +16276,53 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 					emitMapped(hostNameStart, hostNameStart+subEnd)
 				}
 			}
-			if hostEnd >= len(norm) || norm[hostEnd] != '/' {
-				pos = max(pos, hostEnd)
-				continue
+			urlEnd := hostEnd
+			if hostEnd < len(norm) && norm[hostEnd] == '/' {
+				pathStart := hostEnd
+				urlEnd = scanPathEnd(norm, pathStart, tokenOpenQuote, wrappedInParen)
+				emitSensitiveURLPathSpans(hostLow, norm[pathStart:urlEnd], allowAmbiguousOpaque, func(rStart, rEnd int) {
+					emitMapped(pathStart+rStart, pathStart+rEnd)
+				})
 			}
-			pathStart := hostEnd
-			urlEnd := scanPathEnd(norm, pathStart, tokenOpenQuote, wrappedInParen)
-			covered = append(covered, coveredRange{start: schemeStart, end: urlEnd})
-			emitSensitiveURLPathSpans(hostLow, norm[pathStart:urlEnd], allowAmbiguousOpaque, func(rStart, rEnd int) {
-				emitMapped(pathStart+rStart, pathStart+rEnd)
-			})
+			// Scan SPA hash-route fragments (`#/reset-password/<token>`,
+			// `#!/verify/<code>`, `\u0023/reset-password/<token>`) while leaving
+			// plain non-route anchors (`#section-2`, `#top`) untouched.
+			fragProbe := urlEnd
+			if fragProbe < len(norm) && norm[fragProbe] == '?' {
+				for fragProbe < len(norm) {
+					c := norm[fragProbe]
+					if c == '#' || c == ' ' || c == '\t' || c == '<' || c == '>' || c == '}' || c == ']' ||
+						(c == '"' && tokenOpenQuote != '\'') || (c == '\'' && tokenOpenQuote == '\'') ||
+						(c == ')' && wrappedInParen) {
+						break
+					}
+					if c == '\\' {
+						if matchHashFragmentDelimAt(norm, fragProbe) > 0 {
+							break
+						}
+						if fragProbe+1 < len(norm) && (norm[fragProbe+1] == '"' || norm[fragProbe+1] == 'n' || norm[fragProbe+1] == 'r' || norm[fragProbe+1] == 't') {
+							break
+						}
+					}
+					fragProbe++
+				}
+			}
+			if hashLen := matchHashFragmentDelimAt(norm, fragProbe); hashLen > 0 {
+				fragRouteStart := fragProbe + hashLen
+				if fragRouteStart < len(norm) && norm[fragRouteStart] == '!' {
+					fragRouteStart++
+				}
+				if fragRouteStart < len(norm) && norm[fragRouteStart] == '/' {
+					fragRouteEnd := scanPathEnd(norm, fragRouteStart, tokenOpenQuote, wrappedInParen)
+					emitSensitiveURLPathSpans(hostLow, norm[fragRouteStart:fragRouteEnd], allowAmbiguousOpaque, func(rStart, rEnd int) {
+						emitMapped(fragRouteStart+rStart, fragRouteStart+rEnd)
+					})
+					urlEnd = fragRouteEnd
+				}
+			}
+			if urlEnd > hostEnd {
+				covered = append(covered, coveredRange{start: schemeStart, end: urlEnd})
+			}
 			pos = max(pos, urlEnd)
 		}
 	}
@@ -16240,7 +16341,8 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 		pos = pathStart + 1
 		if pathStart > 0 {
 			prev := norm[pathStart-1]
-			if prev != ' ' && prev != '\t' && prev != '"' && prev != '\'' && prev != '=' && prev != '(' && prev != ':' {
+			if prev != ' ' && prev != '\t' && prev != '"' && prev != '\'' && prev != '=' && prev != '(' && prev != ':' &&
+				!isPrecededByHashFragmentDelim(norm, pathStart) {
 				continue
 			}
 		}
@@ -18984,8 +19086,8 @@ func sanitizePEMLineDetailedWithContainerArrayAuthAndNonCredOpts(
 
 const diagJSONSecretKeyPattern = `(?i:(?:[a-z0-9_-]+\.)*(?:` +
 	`private_key|private-key|private_key_id|private-key-id|client_secret|client-secret|client_email|client-email|client_id|client-id|` +
-	`refresh_token|access_token|id_token|subject_token|actor_token|session_token|auth_token|bearer_token|api_token|oauth_token|` +
-	`refresh-token|access-token|id-token|subject-token|actor-token|session-token|auth-token|bearer-token|api-token|oauth-token|` +
+	`refresh_token|access_token|id_token|subject_token|actor_token|session_token|auth_token|bearer_token|api_token|oauth_token|oauth_verifier|code_verifier|pkce_verifier|oauth_signature|` +
+	`refresh-token|access-token|id-token|subject-token|actor-token|session-token|auth-token|bearer-token|api-token|oauth-token|oauth-verifier|code-verifier|pkce-verifier|oauth-signature|` +
 	`token_json|token-json|credentials_json|credentials-json|credentials_file|credentials-file|credential_file|credential-file|` +
 	`impersonate|impersonate_service_account|impersonate-service-account|audience|` +
 	`password|passwd|passphrase|secret|secret_key|secret-key|signing_secret|hmac_secret|webhook_secret|jwt_secret|session_secret|shared_secret|api_secret|` +
@@ -18994,7 +19096,7 @@ const diagJSONSecretKeyPattern = `(?i:(?:[a-z0-9_-]+\.)*(?:` +
 	`x-goog-iap-jwt-assertion|x_goog_iap_jwt_assertion|iap-jwt-assertion|iap_jwt_assertion|jwt-assertion|jwt_assertion|` +
 	`x-auth-token|x_auth_token|x-api-token|x_api_token|x-csrf-token|x_csrf_token|x-xsrf-token|x_xsrf_token|x-amz-security-token|x_amz_security_token|` +
 	`cookie|cookie2|set-cookie|set_cookie|set-cookie2|set_cookie2|bearer|jwt|` +
-	`[a-z0-9_-]+(?:_|-)(?:password|passwd|passphrase|secret|secret_key|secret-key|api_key|api-key|auth_token|auth-token|access_token|access-token|refresh_token|refresh-token|id_token|id-token|subject_token|subject-token|actor_token|actor-token|session_token|session-token|bearer_token|bearer-token|api_token|api-token|oauth_token|oauth-token|jwt_assertion|jwt-assertion|cookie|cookie2|bearer|jwt|private_key|private-key|private_key_id|private-key-id|client_secret|client-secret|client_email|client-email|client_id|client-id|credentials_json|credentials-json|credentials_file|credentials-file|credential_file|credential-file|token_json|token-json)` +
+	`[a-z0-9_-]+(?:_|-)(?:password|passwd|passphrase|secret|secret_key|secret-key|api_key|api-key|auth_token|auth-token|access_token|access-token|refresh_token|refresh-token|id_token|id-token|subject_token|subject-token|actor_token|actor-token|session_token|session-token|bearer_token|bearer-token|api_token|api-token|oauth_token|oauth-token|oauth_verifier|oauth-verifier|code_verifier|code-verifier|pkce_verifier|pkce-verifier|oauth_signature|oauth-signature|jwt_assertion|jwt-assertion|cookie|cookie2|bearer|jwt|private_key|private-key|private_key_id|private-key-id|client_secret|client-secret|client_email|client-email|client_id|client-id|credentials_json|credentials-json|credentials_file|credentials-file|credential_file|credential-file|token_json|token-json)` +
 	`)(?:\[\d+\]|\.\d+)?)`
 
 const diagJSONAuthKeyPattern = `(?i:(?:[a-z0-9_-]+\.)*(?:authorization|proxy-authorization|proxy_authorization|[a-z0-9_-]+(?:_|-)authorization)(?:\[\d+\]|\.\d+)?)`
@@ -25081,7 +25183,9 @@ func isSensitiveURLQueryParamKeyPlain(k string) bool {
 	}
 	switch low {
 	case "code", "auth_code", "auth-code", "authorization_code", "authorization-code",
-		"oauth_code", "oauth-code", "verification_code", "verification-code",
+		"oauth_code", "oauth-code", "oauth_verifier", "oauth-verifier",
+		"code_verifier", "code-verifier", "pkce_verifier", "pkce-verifier",
+		"verification_code", "verification-code",
 		"verify_code", "verify-code", "reset_code", "reset-code",
 		"recovery_code", "recovery-code", "backup_code", "backup-code",
 		"invite_code", "invite-code", "device_code", "device-code",
@@ -27057,8 +27161,7 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 		}
 		w := string(buf[:wLen])
 		// Sensitive auth/verification/reset/recovery/MFA/credential-lifecycle wording always fails closed.
-		if isSensitiveBareTokensWord(w) || strings.HasPrefix(w, "verific") ||
-			w == "enviado" || w == "enviada" || w == "gesendet" || w == "inviato" {
+		if isSensitiveBareTokensWord(w) || strings.HasPrefix(w, "verific") {
 			return bareTokensCtxDisallow
 		}
 		if pendingPin {
@@ -27291,7 +27394,7 @@ func isExplicitTokenAccountingKeyLow(kLow string) bool {
 		"audio_tokens", "image_tokens", "prediction_tokens",
 		"accepted_prediction_tokens", "rejected_prediction_tokens",
 		"usage_tokens", "tokens_used", "token_usage", "token_budget", "token_bucket",
-		"bucket_tokens", "tokens_remaining", "token_remaining",
+		"bucket_tokens", "tokens_per_second", "bucket_capacity", "refill_rate",
 		"quota_tokens",
 		"token_count", "tokencount", "billing_tokens", "llm_tokens", "model_tokens",
 		"prompt_usage", "token_quota", "tokens_budget", "tokens_quota",
@@ -29389,6 +29492,10 @@ func hasCredentialLeafSuffix(leaf string) bool {
 		"_bearer_token", "-bearer-token",
 		"_api_token", "-api-token",
 		"_oauth_token", "-oauth-token",
+		"_oauth_verifier", "-oauth-verifier",
+		"_code_verifier", "-code-verifier",
+		"_pkce_verifier", "-pkce-verifier",
+		"_oauth_signature", "-oauth-signature",
 		"_private_key", "-private-key",
 		"_private_key_id", "-private-key-id",
 		"_client_secret", "-client-secret",
@@ -31607,16 +31714,209 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 	}
 }
 
+// matchJSONUnicodeEscapeAt matches a JSON \uXXXX or double-escaped \\uXXXX
+// escape at s[pos:] and returns its decoded BMP code point and byte length.
+func matchJSONUnicodeEscapeAt(s string, pos int) (cp int, n int, ok bool) {
+	if pos >= len(s) || s[pos] != '\\' {
+		return 0, 0, false
+	}
+	bs := 0
+	for pos+bs < len(s) && s[pos+bs] == '\\' {
+		bs++
+	}
+	if bs != 1 && bs != 2 {
+		return 0, 0, false
+	}
+	uPos := pos + bs
+	if uPos+5 > len(s) || (s[uPos] != 'u' && s[uPos] != 'U') {
+		return 0, 0, false
+	}
+	h0 := hexNibble(s[uPos+1])
+	h1 := hexNibble(s[uPos+2])
+	h2 := hexNibble(s[uPos+3])
+	h3 := hexNibble(s[uPos+4])
+	if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 {
+		return 0, 0, false
+	}
+	return (h0 << 12) | (h1 << 8) | (h2 << 4) | h3, bs + 5, true
+}
+
+func isMySQLNativeProtoChar(b byte) bool {
+	return isASCIIAlnum(b) || b == '_' || b == '-'
+}
+
+// collectMySQLNativeDSNSpansInNorm masks passwords in Go go-sql-driver/mysql
+// native DSNs without a `scheme://` prefix (e.g. `user:pass@tcp(host:3306)/db`,
+// `user:pass@unix(/var/run/mysqld/mysqld.sock)/db`,
+// `user:pass@cloudsql(proj:region:inst)/db`, `user:pass@(host:3306)/db`).
+func collectMySQLNativeDSNSpansInNorm(norm string, appendMapped func(nStart, nEnd int)) {
+	lastConsumedEnd := 0
+	for pos := 0; pos < len(norm); {
+		atIdx := -1
+		atLen := 0
+		for i := pos; i < len(norm); i++ {
+			if norm[i] == '@' {
+				atIdx = i
+				atLen = 1
+				break
+			}
+			if norm[i] == '\\' {
+				if cp, n, ok := matchJSONUnicodeEscapeAt(norm, i); ok && cp == '@' {
+					atIdx = i
+					atLen = n
+					break
+				}
+			}
+		}
+		if atIdx < 0 {
+			break
+		}
+		afterAt := atIdx + atLen
+		pos = afterAt
+		// Match optional protocol name `[a-zA-Z][a-zA-Z0-9_-]{0,31}` followed by `(<addr>)/`.
+		p := afterAt
+		if p < len(norm) && ((norm[p] >= 'a' && norm[p] <= 'z') || (norm[p] >= 'A' && norm[p] <= 'Z')) {
+			protoEnd := p + 1
+			for protoEnd < len(norm) && protoEnd-p < 32 && isMySQLNativeProtoChar(norm[protoEnd]) {
+				protoEnd++
+			}
+			p = protoEnd
+		}
+		if p >= len(norm) || norm[p] != '(' {
+			continue
+		}
+		openParen := p
+		addrLimit := min(len(norm), openParen+1+256)
+		closeParen := -1
+		for k := openParen + 1; k < addrLimit; k++ {
+			b := norm[k]
+			if b == ')' {
+				closeParen = k
+				break
+			}
+			if b == '(' || b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '"' || b == '\'' || b == '<' || b == '>' || b == '{' || b == '}' {
+				break
+			}
+			if b == '\\' {
+				if cp, n, ok := matchJSONUnicodeEscapeAt(norm, k); ok {
+					if cp <= 0x20 || cp == '"' || cp == '\'' || cp == '(' || cp == ')' {
+						break
+					}
+					k += n - 1
+					continue
+				}
+				break
+			}
+		}
+		if closeParen < 0 {
+			continue
+		}
+		afterClose := closeParen + 1
+		hasSlashAfter := afterClose < len(norm) && norm[afterClose] == '/'
+		if !hasSlashAfter && afterClose < len(norm) && norm[afterClose] == '\\' {
+			if cp, _, ok := matchJSONUnicodeEscapeAt(norm, afterClose); ok && cp == '/' {
+				hasSlashAfter = true
+			}
+		}
+		if !hasSlashAfter {
+			continue
+		}
+		// Scan backward from atIdx to locate the enclosing credential token start.
+		minScan := max(lastConsumedEnd, atIdx-512)
+		tokStart := atIdx
+		for tokStart > minScan {
+			prev := norm[tokStart-1]
+			if prev == ' ' || prev == '\t' || prev == '\r' || prev == '\n' ||
+				prev == '"' || prev == '\'' || prev == '{' || prev == '<' {
+				break
+			}
+			if prev == '/' && tokStart-2 >= minScan && norm[tokStart-2] == '/' {
+				break
+			}
+			if (prev == 'n' || prev == 'r' || prev == 't') && tokStart-2 >= minScan && norm[tokStart-2] == '\\' {
+				bs := 0
+				for tokStart-2-bs >= minScan && norm[tokStart-2-bs] == '\\' {
+					bs++
+				}
+				if bs%2 == 1 {
+					break
+				}
+			}
+			tokStart--
+		}
+		// Scheme-prefixed URIs (`mysql://...`) are handled by the `//` scanner.
+		if tokStart >= 2 && norm[tokStart-2:tokStart] == "//" {
+			pos = afterClose
+			lastConsumedEnd = afterClose
+			continue
+		}
+		// Find first ':' (or \u003a) separating username and password, then strip
+		// outer delimiters (e.g. `a=1,dsn=user:...` or `connect(user:...)`) and
+		// unquoted logfmt key prefixes (`dsn=user:pass@tcp(...)`) before firstColon.
+		firstColon := -1
+		firstColonLen := 0
+		for k := tokStart; k < atIdx; k++ {
+			if norm[k] == ':' {
+				firstColon = k
+				firstColonLen = 1
+				break
+			}
+			if norm[k] == '\\' {
+				if cp, n, ok := matchJSONUnicodeEscapeAt(norm, k); ok {
+					if cp == ':' {
+						firstColon = k
+						firstColonLen = n
+						break
+					}
+					k += n - 1
+				}
+			}
+		}
+		if firstColon > tokStart {
+			if delimRel := strings.LastIndexAny(norm[tokStart:firstColon], ",;(["); delimRel >= 0 {
+				tokStart += delimRel + 1
+			}
+		}
+		if eqRel := strings.IndexByte(norm[tokStart:atIdx], '='); eqRel > 0 && (firstColon < 0 || tokStart+eqRel < firstColon) {
+			keyCand := norm[tokStart : tokStart+eqRel]
+			if isSafeLogfmtKeyName(keyCand) {
+				tokStart += eqRel + 1
+			}
+		}
+		if firstColon <= tokStart {
+			continue
+		}
+		user := norm[tokStart:firstColon]
+		if user == "" || strings.ContainsAny(user, "/?#()[]{} \t") {
+			continue
+		}
+		passStart := firstColon + firstColonLen
+		if passStart >= atIdx {
+			continue
+		}
+		pass := norm[passStart:atIdx]
+		if pass != "[REDACTED]" && pass != "[REDACTED_PRIVATE_KEY]" {
+			appendMapped(passStart, atIdx)
+		}
+		pos = afterClose
+		lastConsumedEnd = afterClose
+	}
+}
+
 func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks []diagSpan) []diagSpan {
 	hasOracleJDBC := containsASCIIFold(line, "jdbc:oracle:")
-	hasAt := strings.IndexByte(line, '@') >= 0 || (hasOracleJDBC && containsASCIIFold(line, `\u0040`))
-	if !hasAt || (!hasOracleJDBC && !strings.Contains(line, "//") && !strings.Contains(line, `\/\/`) && !strings.Contains(line, `\\/\\/`)) {
+	hasMySQLNative := strings.IndexByte(line, '(') >= 0 && strings.IndexByte(line, ')') >= 0 &&
+		(strings.IndexByte(line, ':') >= 0 || containsASCIIFold(line, `\u003a`)) &&
+		(strings.IndexByte(line, '/') >= 0 || containsASCIIFold(line, `\u002f`))
+	hasDoubleSlashRaw := strings.Contains(line, "//") || strings.Contains(line, `\/\/`) || strings.Contains(line, `\\/\\/`)
+	hasAt := strings.IndexByte(line, '@') >= 0 || containsASCIIFold(line, `\u0040`)
+	if !hasAt || (!hasOracleJDBC && !hasMySQLNative && !hasDoubleSlashRaw) {
 		return nil
 	}
 	eol := stripSingleTrailingCR(line, len(line))
 	norm, idxMap := normalizeJSONEscapedSlashesWithMap(line[:eol])
 	hasDoubleSlash := strings.Contains(norm, "//")
-	if !hasOracleJDBC && !hasDoubleSlash {
+	if !hasOracleJDBC && !hasMySQLNative && !hasDoubleSlash {
 		return nil
 	}
 	var spans []diagSpan
@@ -31641,6 +31941,9 @@ func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks [
 	}
 	if hasOracleJDBC {
 		collectOracleJDBCCredSpansInNorm(norm, appendMapped)
+	}
+	if hasMySQLNative {
+		collectMySQLNativeDSNSpansInNorm(norm, appendMapped)
 	}
 	if !hasDoubleSlash {
 		return spans
@@ -31714,7 +32017,9 @@ func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks [
 		// closing ')' after '@'.
 		hardEnd := authStart
 		lastAtBeforeHard := -1
+		lastAtLen := 1
 		firstColonIdx := -1
+		firstColonLen := 1
 		lastColonIdx := -1
 		hasEqOrAt := false
 		hasEqOrAtBeforeLastColon := false
@@ -31734,6 +32039,44 @@ func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks [
 				continue
 			}
 			if b == '\\' {
+				if cp, escLen, ok := matchJSONUnicodeEscapeAt(norm, hardEnd); ok {
+					switch {
+					case cp == '@':
+						lastAtBeforeHard = hardEnd
+						lastAtLen = escLen
+						hasEqOrAt = true
+						hardEnd += escLen
+						continue
+					case cp == ':':
+						if firstColonIdx < 0 {
+							firstColonIdx = hardEnd
+							firstColonLen = escLen
+						}
+						lastColonIdx = hardEnd
+						hasEqOrAtBeforeLastColon = hasEqOrAt
+						hardEnd += escLen
+						continue
+					case cp == '=':
+						hasEqOrAt = true
+						hardEnd += escLen
+						continue
+					case cp == ';' || cp == ',':
+						if isHostPortAtLastColon(norm, authStart, lastColonIdx, hardEnd, hasEqOrAtBeforeLastColon) {
+							break
+						}
+						hardEnd += escLen
+						continue
+					case cp <= 0x20 || cp == '"' || cp == '/' || cp == '?' || cp == '#' ||
+						((cp == '<' || cp == '>') && lastAtBeforeHard >= 0) ||
+						cp == '}' || (cp == ']' && !inIPv6) ||
+						(cp == '\'' && enclosingQuote == '\''):
+						break
+					default:
+						hardEnd += escLen
+						continue
+					}
+					break
+				}
 				bs := 0
 				for hardEnd+bs < len(norm) && norm[hardEnd+bs] == '\\' {
 					bs++
@@ -31744,6 +32087,10 @@ func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks [
 				next := norm[hardEnd+bs]
 				if next == '"' || (bs%2 == 1 && (next == 'n' || next == 'r' || next == 't')) {
 					break
+				}
+				if bs%2 == 0 {
+					hardEnd += bs
+					continue
 				}
 				if bs >= 1 && (next == ',' || next == ';' || next == '+' || next == '<' || next == '>' || next == '#' || next == '=' || next == ' ') {
 					hardEnd += bs + 1
@@ -31797,6 +32144,7 @@ func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks [
 			case ':':
 				if firstColonIdx < 0 {
 					firstColonIdx = hardEnd
+					firstColonLen = 1
 				}
 				lastColonIdx = hardEnd
 				hasEqOrAtBeforeLastColon = hasEqOrAt
@@ -31804,6 +32152,7 @@ func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks [
 				hasEqOrAt = true
 			case '@':
 				lastAtBeforeHard = hardEnd
+				lastAtLen = 1
 				hasEqOrAt = true
 			}
 			hardEnd++
@@ -31812,26 +32161,42 @@ func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks [
 			continue
 		}
 		atIdx := lastAtBeforeHard
+		afterAtIdx := atIdx + lastAtLen
 		authEnd := hardEnd
-		for k := atIdx + 1; k < authEnd; k++ {
+		for k := afterAtIdx; k < authEnd; k++ {
 			if norm[k] == ',' || norm[k] == ';' {
 				authEnd = k
 				break
 			}
 		}
-		colonRel := strings.IndexByte(norm[authStart:atIdx], ':')
-		hasExplicitPass := colonRel >= 0 && authStart+colonRel+1 < atIdx
+		colonIdx := -1
+		colonLen := 0
+		if firstColonIdx >= authStart && firstColonIdx < atIdx {
+			colonIdx = firstColonIdx
+			colonLen = firstColonLen
+		}
+		hasExplicitPass := colonIdx >= 0 && colonIdx+colonLen < atIdx
 		validAfterAt := false
+		hasURITailAtHardEnd := false
+		if hardEnd < len(norm) {
+			switch norm[hardEnd] {
+			case '/', '?', '#':
+				hasURITailAtHardEnd = true
+			case '\\':
+				if cp, _, ok := matchJSONUnicodeEscapeAt(norm, hardEnd); ok && (cp == '/' || cp == '?' || cp == '#') {
+					hasURITailAtHardEnd = true
+				}
+			}
+		}
 		if isSchemeRelative {
 			// For scheme-relative URIs (`//user:pass@host/`), require a real host
 			// and either a URI path/query/fragment/port continuation or a field/quote
 			// delimiter before `//` so spaceless comments (`//author:bob@corp.com`)
 			// at line start stay untouched.
-			if atIdx+1 < authEnd {
-				hostFirst := norm[atIdx+1]
+			if afterAtIdx < authEnd {
+				hostFirst := norm[afterAtIdx]
 				hasHost := isASCIIAlnum(hostFirst) || hostFirst == '['
-				hasURITail := (hardEnd < len(norm) && (norm[hardEnd] == '/' || norm[hardEnd] == '?' || norm[hardEnd] == '#')) ||
-					strings.IndexByte(norm[atIdx+1:authEnd], ':') > 0
+				hasURITail := hasURITailAtHardEnd || strings.IndexByte(norm[afterAtIdx:authEnd], ':') > 0
 				hasFieldPrefix := quotedFieldURI || (slashPos > 0 && norm[slashPos-1] == '=')
 				validAfterAt = hasHost && (hasURITail || hasFieldPrefix)
 			}
@@ -31839,21 +32204,20 @@ func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks [
 			validAfterAt = hasExplicitPass
 			if !validAfterAt {
 				switch {
-				case atIdx+1 < authEnd:
-					hostFirst := norm[atIdx+1]
+				case afterAtIdx < authEnd:
+					hostFirst := norm[afterAtIdx]
 					validAfterAt = isASCIIAlnum(hostFirst) || hostFirst == '[' ||
-						(hostFirst == '%' && atIdx+3 < authEnd && hexNibble(norm[atIdx+2]) >= 0 && hexNibble(norm[atIdx+3]) >= 0) ||
-						(hostFirst == ':' && atIdx+2 < authEnd && isAllASCIIDigitsStr(norm[atIdx+2:authEnd]))
-				case hardEnd < len(norm):
-					nextC := norm[hardEnd]
-					validAfterAt = nextC == '/' || nextC == '?' || nextC == '#'
+						(hostFirst == '%' && afterAtIdx+2 < authEnd && hexNibble(norm[afterAtIdx+1]) >= 0 && hexNibble(norm[afterAtIdx+2]) >= 0) ||
+						(hostFirst == ':' && afterAtIdx+1 < authEnd && isAllASCIIDigitsStr(norm[afterAtIdx+1:authEnd]))
+				case hasURITailAtHardEnd:
+					validAfterAt = true
 				}
 			}
 		}
 		if !validAfterAt {
 			continue
 		}
-		if colonRel < 0 {
+		if colonIdx < 0 {
 			user := norm[authStart:atIdx]
 			if isSecretDSNUserinfoUsername(scheme, user, false) {
 				appendMapped(authStart, atIdx)
@@ -31861,8 +32225,8 @@ func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks [
 			pos = max(pos, authEnd)
 			continue
 		}
-		userEnd := authStart + colonRel
-		passStart := userEnd + 1
+		userEnd := colonIdx
+		passStart := userEnd + colonLen
 		emptyPass := passStart >= atIdx
 		user := norm[authStart:userEnd]
 		if isSecretDSNUserinfoUsername(scheme, user, emptyPass) {

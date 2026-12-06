@@ -73211,7 +73211,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					"event=prompt_usage tokens=1500\n"+
 					"event=RateLimitBudget tokens=500\n"+
 					"level=info logger=telemetry event=prompt_usage tokens=1500\n"+
-					"level=info tokens_remaining=50 tokens=10 component=bq\n"+
+					"level=info tokens_remaining=50 tokens=[REDACTED] component=bq\n"+
 					"level=info quota_tokens=100 tokens=25 component=bq",
 			)
 		})
@@ -76090,7 +76090,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					"level=info event=RateLimitBudget rate_limit_remaining=4 tokens=500\n"+
 					"level=info token_bucket=10 rate_limit_remaining=4 tokens=42\n"+
 					"level=info quota_tokens=100 rate_limit_remaining=4 tokens=25\n"+
-					"level=info tokens_remaining=50 rate_limit_remaining=4 tokens=10\n"+
+					"level=info tokens_remaining=50 rate_limit_remaining=4 tokens=[REDACTED]\n"+
 					"level=info prompt_tokens=120 completion_tokens=80 rate_limit_remaining=4 tokens=200",
 			)
 		})
@@ -76608,7 +76608,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`{"msg":"código enviado tokens=[REDACTED]","usage":{"requests":1}}`+"\n"+
 					`{"msg":"tokens=200","usage":{"total_tokens":200}}`+"\n"+
 					"level=info quota_tokens=100 tokens=25 component=bq\n"+
-					"level=info tokens_remaining=50 tokens=10 component=bq\n"+
+					"level=info tokens_remaining=50 tokens=[REDACTED] component=bq\n"+
 					"level=info prompt_tokens=120 completion_tokens=80 tokens=200 component=bq",
 			)
 		})
@@ -77618,6 +77618,220 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					strings.TrimRight(jsonWant.String(), "\n"),
 			)
 		})
+	})
+
+	t.Run("round22_review_regressions", func(t *testing.T) {
+		type parityCase struct {
+			name      string
+			in        string
+			want      string
+			checkJSON bool
+		}
+		groups := []struct {
+			name  string
+			cases []parityCase
+		}{
+			{
+				name: "blocking1_mysql_native_dsn_and_json_unicode_uri_passwords",
+				cases: []parityCase{
+					{
+						name: "mysql_native_tcp_unquoted_and_quoted",
+						in: `level=warn dsn=reader:SecretPass47@tcp(db.example:3306)/app?tls=true component=bq` + "\n" +
+							`level=warn uri="reader:SecretPass47@tcp(db.example)/app" component=bq` + "\n" +
+							`level=warn target='reader:p@ss:47@tcp([::1]:3306)/app' component=bq` + "\n" +
+							`level=warn dsn="reader:SecretPass47@unix(/var/run/mysqld/mysqld.sock)/app" component=bq` + "\n" +
+							`level=warn dsn="reader:SecretPass47@cloudsql(proj:us-central1:inst)/app" component=bq` + "\n" +
+							`level=warn dsn="reader:SecretPass47@(db.example:3306)/app" component=bq` + "\n" +
+							`level=warn dsn="reader:SecretPass47@tcp()/app" component=bq` + "\n" +
+							`level=warn connecting to reader:SecretPass47@tcp(db.example:3306)/app failed` + "\n" +
+							`level=warn connect(reader:p(1)@tcp(db.example:3306)/app) failed`,
+						want: `level=warn dsn=reader:[REDACTED]@tcp(db.example:3306)/app?tls=true component=bq` + "\n" +
+							`level=warn uri="reader:[REDACTED]@tcp(db.example)/app" component=bq` + "\n" +
+							`level=warn target='reader:[REDACTED]@tcp([::1]:3306)/app' component=bq` + "\n" +
+							`level=warn dsn="reader:[REDACTED]@unix(/var/run/mysqld/mysqld.sock)/app" component=bq` + "\n" +
+							`level=warn dsn="reader:[REDACTED]@cloudsql(proj:us-central1:inst)/app" component=bq` + "\n" +
+							`level=warn dsn="reader:[REDACTED]@(db.example:3306)/app" component=bq` + "\n" +
+							`level=warn dsn="reader:[REDACTED]@tcp()/app" component=bq` + "\n" +
+							`level=warn connecting to reader:[REDACTED]@tcp(db.example:3306)/app failed` + "\n" +
+							`level=warn connect(reader:[REDACTED]@tcp(db.example:3306)/app) failed`,
+					},
+					{
+						name:      "json_mysql_native_dsn_with_unicode_escape",
+						in:        `{"level":"warn","dsn":"reader:Pass\u0026Word@tcp(db.example:3306)/app"}`,
+						want:      `{"level":"warn","dsn":"reader:[REDACTED]@tcp(db.example:3306)/app"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_postgres_uri_password_with_unicode_ampersand",
+						in:        `{"level":"warn","target":"postgres://reader:Pass\u0026Word@db.example:5432/app?sslmode=require"}`,
+						want:      `{"level":"warn","target":"postgres://reader:[REDACTED]@db.example:5432/app?sslmode=require"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_postgres_uri_password_with_unicode_angle_brackets",
+						in:        `{"level":"warn","target":"postgres://reader:Pass\u003cWord\u003e@db.example:5432/app"}`,
+						want:      `{"level":"warn","target":"postgres://reader:[REDACTED]@db.example:5432/app"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_msg_postgres_uri_password_with_double_escaped_unicode_ampersand",
+						in:        `{"level":"warn","msg":"target=\"postgres://reader:Pass\\u0026Word@db.example:5432/app\""}`,
+						want:      `{"level":"warn","msg":"target=\"postgres://reader:[REDACTED]@db.example:5432/app\""}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_redis_and_mysql_uri_unicode_escapes_and_ipv6",
+						in:        `{"a":"redis://default:Pass\u003dWord@[::1]:6379/0","b":"mysql://reader:Pass\u0026Word@db.example:3306/app"}`,
+						want:      `{"a":"redis://default:[REDACTED]@[::1]:6379/0","b":"mysql://reader:[REDACTED]@db.example:3306/app"}`,
+						checkJSON: true,
+					},
+					{
+						name: "benign_non_dsn_strings_preserved",
+						in:   `level=info contact=alice@example.com repo=git@github.com:org/repo uri=https://db.example:443/healthz tag=foo:bar note=user@tcp component=bq`,
+						want: `level=info contact=alice@example.com repo=git@github.com:org/repo uri=https://db.example:443/healthz tag=foo:bar note=user@tcp component=bq`,
+					},
+				},
+			},
+			{
+				name: "blocking2_oauth1_verifier_redacted_regardless_of_length",
+				cases: []parityCase{
+					{
+						name: "oauth1_callback_query_and_logfmt_short_verifiers",
+						in: `level=info uri="https://app.example/oauth/callback?oauth_token=reqtok99&oauth_verifier=7be083ca&oauth_callback_confirmed=true" component=bq` + "\n" +
+							`level=info uri="https://app.example/oauth/callback?oauth_verifier=1234" component=bq` + "\n" +
+							`level=info uri="https://app.example/oauth/callback;oauth_verifier=7be083ca" component=bq` + "\n" +
+							`level=info oauth_verifier=7be083ca oauth_callback_confirmed=true component=bq`,
+						want: `level=info uri="https://app.example/oauth/callback?oauth_token=[REDACTED]&oauth_verifier=[REDACTED]&oauth_callback_confirmed=true" component=bq` + "\n" +
+							`level=info uri="https://app.example/oauth/callback?oauth_verifier=[REDACTED]" component=bq` + "\n" +
+							`level=info uri="https://app.example/oauth/callback;oauth_verifier=[REDACTED]" component=bq` + "\n" +
+							`level=info oauth_verifier=[REDACTED] oauth_callback_confirmed=true component=bq`,
+					},
+					{
+						name:      "json_oauth_verifier_short_value",
+						in:        `{"oauth_token":"reqtok99","oauth_verifier":"7be083ca","oauth_callback_confirmed":true}`,
+						want:      `{"oauth_token":"[REDACTED]","oauth_verifier":"[REDACTED]","oauth_callback_confirmed":true}`,
+						checkJSON: true,
+					},
+				},
+			},
+			{
+				name: "blocking3_unambiguous_token_metering_required_for_bare_tokens",
+				cases: []parityCase{
+					{
+						name: "localized_otp_and_ambiguous_tokens_remaining_always_masked",
+						in: `level=info msg="inserisci il codice monouso" tokens_remaining=2 tokens=482736` + "\n" +
+							`level=info msg="saisissez le code à usage unique" tokens_remaining=2 tokens=482736` + "\n" +
+							`level=info msg="wprowadź kod jednorazowy" tokens_remaining=2 tokens=482736` + "\n" +
+							`level=info tokens_remaining=2 tokens=482736 component=bq`,
+						want: `level=info msg="inserisci il codice monouso" tokens_remaining=2 tokens=[REDACTED]` + "\n" +
+							`level=info msg="saisissez le code à usage unique" tokens_remaining=2 tokens=[REDACTED]` + "\n" +
+							`level=info msg="wprowadź kod jednorazowy" tokens_remaining=2 tokens=[REDACTED]` + "\n" +
+							`level=info tokens_remaining=2 tokens=[REDACTED] component=bq`,
+					},
+					{
+						name: "unambiguous_token_metering_signals_preserved",
+						in: `level=info event=rate_limit_budget tokens_remaining=2 tokens=100` + "\n" +
+							`level=info event=llm_usage tokens_remaining=2 tokens=482731` + "\n" +
+							`level=info tokens_used=100 tokens_remaining=2 tokens=30` + "\n" +
+							`level=info msg="informe enviado" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info token_bucket=10 tokens_remaining=2 tokens=42`,
+						want: `level=info event=rate_limit_budget tokens_remaining=2 tokens=100` + "\n" +
+							`level=info event=llm_usage tokens_remaining=2 tokens=482731` + "\n" +
+							`level=info tokens_used=100 tokens_remaining=2 tokens=30` + "\n" +
+							`level=info msg="informe enviado" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info token_bucket=10 tokens_remaining=2 tokens=42`,
+					},
+				},
+			},
+			{
+				name: "blocking4_ipv6_hosts_in_url_path_and_credential_scanners",
+				cases: []parityCase{
+					{
+						name: "ipv6_verify_code_signed_link_matrix_and_benign_controls",
+						in: `level=info uri="https://[::1]:8443/verify/634275" component=bq` + "\n" +
+							`level=info uri="https://[2001:db8::1]/verify/634275" component=bq` + "\n" +
+							`level=info uri="https://[fe80::1%25eth0]:8443/verify/reader@example.invalid:1tXyZ2:AbCdEfGhIjKlMnOpQrStUv" component=bq` + "\n" +
+							`level=info uri="https://[::1]:8443/verify/634275;jsessionid=ReviewSession42" component=bq` + "\n" +
+							`level=info uri="//[::1]:8443/verify/634275" component=bq` + "\n" +
+							`level=info uri="https://[::1]:8443/healthz" component=bq` + "\n" +
+							`level=info uri="https://[2001:db8::1]/docs/overview" component=bq`,
+						want: `level=info uri="https://[::1]:8443/verify/[REDACTED]" component=bq` + "\n" +
+							`level=info uri="https://[2001:db8::1]/verify/[REDACTED]" component=bq` + "\n" +
+							`level=info uri="https://[fe80::1%25eth0]:8443/verify/[REDACTED]" component=bq` + "\n" +
+							`level=info uri="https://[::1]:8443/verify/[REDACTED];jsessionid=[REDACTED]" component=bq` + "\n" +
+							`level=info uri="//[::1]:8443/verify/[REDACTED]" component=bq` + "\n" +
+							`level=info uri="https://[::1]:8443/healthz" component=bq` + "\n" +
+							`level=info uri="https://[2001:db8::1]/docs/overview" component=bq`,
+					},
+					{
+						name:      "json_uri_and_msg_ipv6_verify",
+						in:        `{"uri":"https://[::1]:8443/verify/634275","msg":"goto https://[::1]:8443/verify/634275"}`,
+						want:      `{"uri":"https://[::1]:8443/verify/[REDACTED]","msg":"goto https://[::1]:8443/verify/[REDACTED]"}`,
+						checkJSON: true,
+					},
+				},
+			},
+			{
+				name: "blocking5_hash_route_spa_reset_and_verify_links",
+				cases: []parityCase{
+					{
+						name: "hash_route_reset_verify_hashbang_ipv6_and_plain_anchor_controls",
+						in: `level=info uri="https://app.example/#/reset-password/AbCdEfGhIjKlMnOpQrStUv" component=bq` + "\n" +
+							`level=info uri="https://app.example#/reset-password/AbCdEfGhIjKlMnOpQrStUv" component=bq` + "\n" +
+							`level=info uri="https://app.example/auth#/verify/634275" component=bq` + "\n" +
+							`level=info uri="https://app.example/#!/reset-password/AbCdEfGhIjKlMnOpQrStUv" component=bq` + "\n" +
+							`level=info uri="https://app.example/app?lang=en#/reset-password/AbCdEfGhIjKlMnOpQrStUv" component=bq` + "\n" +
+							`level=info uri="https://app.example/#/reset-password/AbCdEfGhIjKlMnOpQrStUv?next=/login&oauth_verifier=7be083ca" component=bq` + "\n" +
+							`level=info uri="https://app.example/#/verify/762015;jsessionid=ReviewSession42" component=bq` + "\n" +
+							`level=info uri="https://[::1]:8443/#/reset-password/AbCdEfGhIjKlMnOpQrStUv" component=bq` + "\n" +
+							`level=info uri="/#/reset-password/AbCdEfGhIjKlMnOpQrStUv" component=bq` + "\n" +
+							`level=info uri="#/reset-password/AbCdEfGhIjKlMnOpQrStUv" component=bq` + "\n" +
+							`level=info reset link https://app.example/#/reset-password/AbCdEfGhIjKlMnOpQrStUv sent` + "\n" +
+							`level=info uri="https://app.example/docs#section-2" component=bq` + "\n" +
+							`level=info uri="https://app.example/guide#reset-password" component=bq` + "\n" +
+							`level=info uri="https://app.example/page#top" component=bq` + "\n" +
+							`level=info uri="https://app.example/#/docs/overview" component=bq`,
+						want: `level=info uri="https://app.example/#/reset-password/[REDACTED]" component=bq` + "\n" +
+							`level=info uri="https://app.example#/reset-password/[REDACTED]" component=bq` + "\n" +
+							`level=info uri="https://app.example/auth#/verify/[REDACTED]" component=bq` + "\n" +
+							`level=info uri="https://app.example/#!/reset-password/[REDACTED]" component=bq` + "\n" +
+							`level=info uri="https://app.example/app?lang=en#/reset-password/[REDACTED]" component=bq` + "\n" +
+							`level=info uri="https://app.example/#/reset-password/[REDACTED]?next=/login&oauth_verifier=[REDACTED]" component=bq` + "\n" +
+							`level=info uri="https://app.example/#/verify/[REDACTED];jsessionid=[REDACTED]" component=bq` + "\n" +
+							`level=info uri="https://[::1]:8443/#/reset-password/[REDACTED]" component=bq` + "\n" +
+							`level=info uri="/#/reset-password/[REDACTED]" component=bq` + "\n" +
+							`level=info uri="#/reset-password/[REDACTED]" component=bq` + "\n" +
+							`level=info reset link https://app.example/#/reset-password/[REDACTED] sent` + "\n" +
+							`level=info uri="https://app.example/docs#section-2" component=bq` + "\n" +
+							`level=info uri="https://app.example/guide#reset-password" component=bq` + "\n" +
+							`level=info uri="https://app.example/page#top" component=bq` + "\n" +
+							`level=info uri="https://app.example/#/docs/overview" component=bq`,
+					},
+					{
+						name:      "json_hash_route_escaped_slashes_and_unicode_hash",
+						in:        `{"a":"https:\/\/app.example\/#\/reset-password\/AbCdEfGhIjKlMnOpQrStUv","b":"https://app.example/\u0023/reset-password/AbCdEfGhIjKlMnOpQrStUv"}`,
+						want:      `{"a":"https:\/\/app.example\/#\/reset-password\/[REDACTED]","b":"https://app.example/\u0023/reset-password/[REDACTED]"}`,
+						checkJSON: true,
+					},
+				},
+			},
+		}
+		for _, g := range groups {
+			t.Run(g.name, func(t *testing.T) {
+				for _, tc := range g.cases {
+					if tc.checkJSON {
+						got := sanitizeCollectorDiagnosticsWithExporterID(tc.in, nil, nil)
+						if got != tc.want {
+							t.Fatalf("%s:\ngot:  %q\nwant: %q", tc.name, got, tc.want)
+						}
+						if !json.Valid([]byte(got)) {
+							t.Fatalf("%s: sanitized JSON invalid: %s", tc.name, got)
+						}
+					}
+					assertExactParity(t, tc.name, tc.in+"\n", tc.want)
+				}
+			})
+		}
 	})
 }
 
