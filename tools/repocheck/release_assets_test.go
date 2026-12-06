@@ -13315,6 +13315,158 @@ func (bt *evalBranchTracker) handleIncludeOrEvalSideEffects(line string) bool {
 	return strings.HasPrefix(trimmed, "$(eval") || strings.HasPrefix(trimmed, "${eval")
 }
 
+// applyPass1EvalSideEffects propagates variable mutations (or conservative
+// invalidation) from Pass-1 eager `evalBodies`, `calls`, `directRefs`, and
+// `dyn` discovered by `extractEagerPass1MakeInvocations` onto a single branch
+// snapshot's Pass-2 `env` (and invalidates affected entries in `preEnv` when
+// non-nil so Pass-1-expanded guards after a mutating call stay fail-closed).
+// Returns true if any mutation or invalidation occurred.
+func (br *evalBranchSnapshot) applyPass1EvalSideEffects(
+	evalBodies []string,
+	calls []makeTemplateCall,
+	directRefs []string,
+	dyn bool,
+	overflow bool,
+	steps *int,
+) bool {
+	if !dyn && len(evalBodies) == 0 && len(calls) == 0 && len(directRefs) == 0 {
+		return false
+	}
+	mutated := false
+	preEnvCloned := false
+	invalidatePreVar := func(name string) {
+		if br.preEnv == nil || name == "" {
+			return
+		}
+		st, ok := br.preEnv[name]
+		if !ok {
+			return
+		}
+		if !preEnvCloned {
+			br.preEnv = maps.Clone(br.preEnv)
+			preEnvCloned = true
+		}
+		st.unresolved = true
+		br.preEnv[name] = st
+	}
+	invalidateBranch := func() {
+		mutated = true
+		for k, st := range br.env {
+			st.unresolved = true
+			br.env[k] = st
+		}
+		if br.preEnv != nil {
+			if !preEnvCloned {
+				br.preEnv = maps.Clone(br.preEnv)
+				preEnvCloned = true
+			}
+			for k, st := range br.preEnv {
+				st.unresolved = true
+				br.preEnv[k] = st
+			}
+		}
+	}
+	var applyEvalBody func(eb string, depth int)
+	applyEvalBody = func(eb string, depth int) {
+		if depth > 6 {
+			invalidateBranch()
+			return
+		}
+		ebTrim := strings.TrimSpace(eb)
+		if ebTrim == "" {
+			return
+		}
+		if !strings.Contains(ebTrim, "\n") && !strings.Contains(ebTrim, "$") {
+			if uName, _, isUndef := parseMakeUndefine(ebTrim); isUndef {
+				applySingleBranchMutation(br, ebTrim, overflow, steps)
+				invalidatePreVar(uName)
+				mutated = true
+				return
+			}
+			if aName, _, _, _, isAssign := parseMakeGlobalVarAssign(ebTrim); isAssign {
+				applySingleBranchMutation(br, ebTrim, overflow, steps)
+				invalidatePreVar(aName)
+				mutated = true
+				return
+			}
+			if _, _, _, _, _, _, okHdr := parseMakefileTargetHeaderWithState(ebTrim); okHdr {
+				return
+			}
+		}
+		// If ebTrim is a concrete single variable/template expansion (such as
+		// `$($(PROFILE)_FLAGS)` with `override PROFILE := FULL`), resolve it
+		// against br.env and br.defs before falling back to full invalidation.
+		if !overflow && br.env != nil && !strings.Contains(ebTrim, "\n") {
+			if inner, ok := unwrapSingleMakeVarExpr(ebTrim); ok {
+				refName := strings.TrimSpace(inner)
+				if strings.Contains(refName, "$") {
+					if !hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(refName, br.env)) {
+						if expName, u, ov := expandMakeVarsChecked(refName, br.env, 0, false); !u && !ov {
+							refName = strings.TrimSpace(expName)
+						}
+					}
+				}
+				if refName != "" && !strings.ContainsAny(refName, " \t,:$") {
+					if def, okDef := br.defs[refName]; okDef && !def.dynamic && !def.unresolvedDynamic && !def.freezeOverflow && len(def.rawLines) > 0 {
+						for _, rl := range def.rawLines {
+							applyEvalBody(rl, depth+1)
+						}
+						return
+					}
+				}
+			}
+		}
+		invalidateBranch()
+	}
+	if dyn {
+		invalidateBranch()
+		return true
+	}
+	for _, eb := range evalBodies {
+		applyEvalBody(eb, 0)
+	}
+	if len(br.defs) > 0 && (len(calls) > 0 || len(directRefs) > 0) {
+		visited := map[string]bool{}
+		queue := make([]makeTemplateCall, 0, len(calls)+len(directRefs))
+		queue = append(queue, calls...)
+		for _, ref := range directRefs {
+			queue = append(queue, makeTemplateCall{name: ref})
+		}
+		for len(queue) > 0 {
+			c := queue[0]
+			queue = queue[1:]
+			if c.fromValue {
+				continue
+			}
+			if c.isPattern {
+				invalidateBranch()
+				break
+			}
+			if visited[c.name] {
+				continue
+			}
+			visited[c.name] = true
+			def, ok := br.defs[c.name]
+			if !ok {
+				continue
+			}
+			if def.dynamic || def.unresolvedDynamic || def.freezeOverflow {
+				invalidateBranch()
+				break
+			}
+			for _, eb := range def.singleEvalBodies {
+				applyEvalBody(eb, 0)
+			}
+			for _, sub := range def.calls {
+				if !sub.fromValue {
+					queue = append(queue, sub)
+				}
+			}
+		}
+	}
+	return mutated
+}
+
 // joinMakeDefineBackslashContinuations joins backslash-newline continuations
 // across raw `define` body lines per GNU Make §3.1.1 so multiline wrapped
 // eager calls such as `$(call \\\nsmoke_mode)` are seen as one expression
@@ -16307,9 +16459,9 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 		// and literal `$(value ...)`. Escaped `$$(...)` stay deferred to Pass 2.
 		if !fromValue {
 			eagerLines := joinMakeDefineBackslashContinuations(bodyLines)
-			for _, br := range bt.branches {
+			for brIdx := range bt.branches {
 				singleBT := evalBranchTracker{
-					branches: []evalBranchSnapshot{cloneEvalBranchSnapshot(br)},
+					branches: []evalBranchSnapshot{cloneEvalBranchSnapshot(bt.branches[brIdx])},
 					overflow: bt.overflow,
 				}
 				singleEnvs := singleBT.envs()
@@ -16318,7 +16470,7 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 						continue
 					}
 					eagerIsNonTab := !strings.HasPrefix(rawBodyLine, "\t")
-					eCalls, eEvals, eDyn, eRefs := extractEagerPass1MakeInvocations(rawBodyLine, callArgs, br.env, bt.overflow, &vt.steps)
+					eCalls, eEvals, eDyn, eRefs := extractEagerPass1MakeInvocations(rawBodyLine, callArgs, bt.branches[brIdx].env, bt.overflow, &vt.steps)
 					for _, neb := range eEvals {
 						if evalBodyOverridesWithBTDepth(neb, &singleBT, singleBT.branches, singleEnvs, siteDefs, singleBT.overflow, checkRecipeOverride, depth+1) {
 							vt.steps += singleBT.steps
@@ -16344,6 +16496,9 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 							vt.steps += singleBT.steps
 							return true
 						}
+					}
+					if len(eagerLines) > 1 {
+						bt.branches[brIdx].applyPass1EvalSideEffects(eEvals, eCalls, eRefs, eDyn, bt.overflow, &vt.steps)
 					}
 				}
 				vt.steps += singleBT.steps
@@ -17930,6 +18085,18 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 			bt := newEvalBranchTrackerFromBranches(siteBranches, siteEnvs, siteDefs, siteOv)
 			if doPrePass {
 				bt.bindEntryPreState()
+				eagerLines := joinMakeDefineBackslashContinuations(lines)
+				if len(eagerLines) > 1 {
+					for brIdx := range bt.branches {
+						for _, rawBodyLine := range eagerLines {
+							if !strings.Contains(rawBodyLine, "$") {
+								continue
+							}
+							eCalls, eEvals, eDyn, eRefs := extractEagerPass1MakeInvocations(rawBodyLine, callArgs, bt.branches[brIdx].env, bt.overflow, &t2.steps)
+							bt.branches[brIdx].applyPass1EvalSideEffects(eEvals, eCalls, eRefs, eDyn, bt.overflow, &t2.steps)
+						}
+					}
+				}
 			}
 			for _, jl := range makefileLogicalNonRecipeLines(strings.Join(lines, "\n")) {
 				if _, okCond, mixedNonCond := bt.handleCondLineForRawLine(jl, callArgs, !doPrePass, siteOv); okCond {
@@ -19387,7 +19554,8 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 				// `$$(...)` and `$(eval $(value TPL))` remain deferred to Pass 2.
 				if !cur.fromValue && !cur.fromOneShell {
 					eagerLines := joinMakeDefineBackslashContinuations(body)
-					for _, br := range bt.branches {
+					for brIdx := range bt.branches {
+						br := cloneEvalBranchSnapshot(bt.branches[brIdx])
 						singleBT := evalBranchTracker{
 							branches: []evalBranchSnapshot{cloneEvalBranchSnapshot(br)},
 							overflow: bt.overflow,
@@ -19397,7 +19565,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 							if !strings.Contains(rawBodyLine, "$") {
 								continue
 							}
-							eCalls, eEvals, eDyn, eRefs := extractEagerPass1MakeInvocations(rawBodyLine, cur.args, br.env, bt.overflow, &t2.steps)
+							eCalls, eEvals, eDyn, eRefs := extractEagerPass1MakeInvocations(rawBodyLine, cur.args, bt.branches[brIdx].env, bt.overflow, &t2.steps)
 							for _, neb := range eEvals {
 								if evalBodySetsGOFLAGSWithBTDepth(neb, &singleBT, siteDefs, cur.name, true, 0) {
 									t2.steps += singleBT.steps
@@ -19459,6 +19627,9 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 									t2.steps += singleBT.steps
 									return true, totalSteps()
 								}
+							}
+							if len(eagerLines) > 1 && bt.branches[brIdx].applyPass1EvalSideEffects(eEvals, eCalls, eRefs, eDyn, bt.overflow, &t2.steps) {
+								localMutated = true
 							}
 						}
 						t2.steps += singleBT.steps
@@ -39881,6 +40052,22 @@ func TestIssue268MakeAndShellEdgeCases(t *testing.T) {
 				mf:   "define TPL\noverride ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(call clear_guard)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				name: "nonvalue_body_dummy_call_clear_guard_goflags",
+				mf:   "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\ndefine BODY\nDUMMY := $(call clear_guard)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "nonvalue_body_comment_call_clear_guard_goflags",
+				mf:   "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\ndefine BODY\n# $(call clear_guard)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "nonvalue_body_after_ifdef_call_clear_guard_goflags",
+				mf:   "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\ndefine BODY\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\nDUMMY := $(call clear_guard)\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "nonvalue_body_prereq_edge_after_clear_guard_goflags",
+				mf:   "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\ndefine BODY\n$(call clear_guard)\nifndef ENABLE_QUICK\ntest: prep\nendif\nendef\n$(eval $(BODY))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
 				name: "subst_ref_clear_guard_before_bs_continued_target_assign",
 				mf:   "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(clear_guard:nonexistent=x)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
@@ -39940,6 +40127,14 @@ func TestIssue268MakeAndShellEdgeCases(t *testing.T) {
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ndefine TPL\noverride ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(call clear_guard)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\tX := $(eval test: ; @echo HIJACKED)\nendef\n$(eval $(value TPL))\n",
 			},
 			{
+				name: "nonvalue_body_dummy_call_clear_guard_recipe_override",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\ndefine BODY\nDUMMY := $(call clear_guard)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\tX := $$(eval test: ; @echo HIJACKED)\nendef\n$(eval $(BODY))\n",
+			},
+			{
+				name: "nonvalue_body_ifndef_after_clear_guard_recipe_override",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\ndefine BODY\nDUMMY := $(call clear_guard)\nifndef ENABLE_QUICK\ntest: ; @echo HIJACKED\nendif\nendef\n$(eval $(BODY))\n",
+			},
+			{
 				name: "subst_ref_clear_guard_recipe_override",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(clear_guard:nonexistent=x)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): ; @echo HIJACKED\n",
 			},
@@ -39970,6 +40165,10 @@ func TestIssue268MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name: "known_true_guard_with_pure_non_eval_subst_ref_safe",
 				mf:   "override ENABLE_QUICK := yes\nprefix = foo\nDUMMY := $(prefix:foo=bar)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "nonvalue_call_if_empty_arg2_clear_guard_safe",
+				mf:   "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\ndefine BODY\n$(if $(2),$(clear_guard))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\nendef\n$(eval $(call BODY,smoke-check,))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 		} {
 			if makefileSetsGOFLAGSForTarget(tc.mf, "test") {
@@ -40359,6 +40558,16 @@ func TestIssue268MakeAndShellEdgeCases(t *testing.T) {
 				name:    "repo_plus_subst_ref_clear_guard_rejected",
 				prepend: "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(clear_guard:nonexistent=x)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\n",
 				wantErr: true,
+			},
+			{
+				name:    "repo_plus_nonvalue_body_dummy_call_clear_guard_rejected",
+				prepend: "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\ndefine BODY_CLEAR\nDUMMY := $(call clear_guard)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\nendef\n$(eval $(BODY_CLEAR))\n",
+				wantErr: true,
+			},
+			{
+				name:    "repo_plus_nonvalue_if_empty_clear_guard_safe",
+				prepend: "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\ndefine BODY_SAFE\n$(if $(2),$(clear_guard))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\nendef\n$(eval $(call BODY_SAFE,smoke-check,))\n",
+				wantErr: false,
 			},
 		} {
 			err := checkCIBuildAndRaceTimeouts(repoCI, tc.prepend+repoMF+tc.append)
