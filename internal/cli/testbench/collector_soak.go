@@ -15652,12 +15652,41 @@ func isSignedDottedCapabilityToken(core string) bool {
 	return len(core) >= 12 && maxPartLen >= 8
 }
 
+func isBenignShortTechTokenLow(low string) bool {
+	switch low {
+	case "oauth2", "base64", "sha256", "sha384", "sha512", "crc32",
+		"v1beta1", "v1alpha", "tls12", "tls13", "utf16", "utf32":
+		return true
+	default:
+		return false
+	}
+}
+
 func isOpaquePathCapabilitySegmentOnRoute(seg string, allowAmbiguousOpaque, onSensitiveRoute bool) bool {
 	if seg == "" || seg == "[REDACTED]" || seg == "[REDACTED_PRIVATE_KEY]" {
 		return false
 	}
 	if onSensitiveRoute && len(seg) >= 4 && isAllASCIIDigitsStr(seg) {
 		return true
+	}
+	if onSensitiveRoute && len(seg) >= 6 && len(seg) < 8 {
+		allAlnum := true
+		hasAlpha := false
+		hasDigit := false
+		for i := 0; i < len(seg); i++ {
+			c := seg[i]
+			switch {
+			case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+				hasAlpha = true
+			case c >= '0' && c <= '9':
+				hasDigit = true
+			default:
+				allAlnum = false
+			}
+		}
+		if allAlnum && hasAlpha && hasDigit && !isBenignShortTechTokenLow(strings.ToLower(seg)) {
+			return true
+		}
 	}
 	if len(seg) < 8 {
 		return false
@@ -26606,23 +26635,23 @@ func isConnStringSecretKey(key string) bool {
 		return false
 	}
 	switch low {
-	case "pwd", "pass", "password", "passwd", "sslpassword", "ssl_password", "ssl-password",
-		"sharedaccesskey", "shared_access_key", "shared-access-key",
-		"accountkey", "account_key", "account-key",
-		"accesskey", "access_key", "access-key",
-		"clientsecret", "client_secret", "client-secret",
-		"keystorepassword", "truststorepassword",
-		"apikey", "api_key", "api-key",
-		"token", "authtoken", "auth_token", "auth-token",
-		"accesstoken", "access_token", "access-token",
-		"secret", "secretkey", "secret_key", "secret-key",
-		"privatekey", "private_key", "private-key":
+	case "pwd", "pass", "password", "passwd", "sslpassword", "ssl_password", "ssl-password", "ssl password",
+		"sharedaccesskey", "shared_access_key", "shared-access-key", "shared access key",
+		"accountkey", "account_key", "account-key", "account key",
+		"accesskey", "access_key", "access-key", "access key",
+		"clientsecret", "client_secret", "client-secret", "client secret",
+		"keystorepassword", "keystore password", "truststorepassword", "truststore password",
+		"apikey", "api_key", "api-key", "api key",
+		"token", "authtoken", "auth_token", "auth-token", "auth token",
+		"accesstoken", "access_token", "access-token", "access token",
+		"secret", "secretkey", "secret_key", "secret-key", "secret key",
+		"privatekey", "private_key", "private-key", "private key":
 		return true
 	default:
-		return strings.HasSuffix(low, "_password") || strings.HasSuffix(low, "-password") ||
-			strings.HasSuffix(low, "_secret") || strings.HasSuffix(low, "-secret") ||
-			strings.HasSuffix(low, "_token") || strings.HasSuffix(low, "-token") ||
-			strings.HasSuffix(low, "_api_key") || strings.HasSuffix(low, "-api-key")
+		return strings.HasSuffix(low, "_password") || strings.HasSuffix(low, "-password") || strings.HasSuffix(low, " password") ||
+			strings.HasSuffix(low, "_secret") || strings.HasSuffix(low, "-secret") || strings.HasSuffix(low, " secret") ||
+			strings.HasSuffix(low, "_token") || strings.HasSuffix(low, "-token") || strings.HasSuffix(low, " token") ||
+			strings.HasSuffix(low, "_api_key") || strings.HasSuffix(low, "-api-key") || strings.HasSuffix(low, " api key")
 	}
 }
 
@@ -26726,6 +26755,39 @@ func appendConnectionStringKVSecretSpans(val string, baseOff int, appendSpan fun
 			for vPos < len(val) && (val[vPos] == ' ' || val[vPos] == '\t') {
 				vPos++
 			}
+			// Unwrap non-secret outer field wrappers (`uri=\"Driver=...\"`, `dsn=\"Driver=...\"`,
+			// `uri="Driver=..."`) when the wrapped value itself starts a connection-string KV pair.
+			if !isConnStringSecretKey(rawKey) && vPos < len(val) {
+				unwrapStart := -1
+				switch val[vPos] {
+				case '\\':
+					bs := 0
+					for vPos+bs < len(val) && val[vPos+bs] == '\\' {
+						bs++
+					}
+					if bs%2 == 1 && vPos+bs < len(val) && val[vPos+bs] == '"' {
+						unwrapStart = vPos + bs + 1
+					}
+				case '"', '\'':
+					unwrapStart = vPos + 1
+				}
+				if unwrapStart >= 0 && unwrapStart < len(val) {
+					hasInnerEq := false
+					for p := unwrapStart; p < len(val) && p-unwrapStart < 64; p++ {
+						if matchConnStringEqAt(val, p) > 0 {
+							hasInnerEq = true
+							break
+						}
+						if matchConnStringSemiAt(val, p) > 0 || val[p] == '"' || val[p] == '\'' || val[p] == '\r' || val[p] == '\n' {
+							break
+						}
+					}
+					if hasInnerEq {
+						i = unwrapStart
+						continue
+					}
+				}
+			}
 			var vStart, vEnd, nextI int
 			switch {
 			case vPos < len(val) && val[vPos] == '{':
@@ -26771,7 +26833,14 @@ func appendConnectionStringKVSecretSpans(val string, baseOff int, appendSpan fun
 			case vPos < len(val) && val[vPos] == '"':
 				vStart = vPos + 1
 				p := vStart
-				for p < len(val) && val[p] != '"' && val[p] != '\r' && val[p] != '\n' {
+				for p < len(val) && val[p] != '\r' && val[p] != '\n' {
+					if val[p] == '"' {
+						if p+1 < len(val) && val[p+1] == '"' {
+							p += 2
+							continue
+						}
+						break
+					}
 					if val[p] == '\\' && p+1 < len(val) {
 						p += 2
 						continue
@@ -26817,6 +26886,7 @@ func appendConnectionStringKVSecretSpans(val string, baseOff int, appendSpan fun
 						if q < len(val) && looksLikeFollowingLogfmtKV(val, q) {
 							break
 						}
+						p = q - 1
 					}
 					if val[p] == '\\' {
 						cp, prefixKeep, totalLen, ok := matchJSONUnicodeEscapeAt(val, p)
@@ -28408,10 +28478,15 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 		if codeLifecycleSteps > 0 {
 			switch w {
 			case "expires", "expiring", "expire", "expired",
-				"inbox", "email", "emailed", "sms", "text", "texted",
+				"inbox", "email", "emailed", "sms", "texted",
 				"phone", "mobile", "authenticator", "sent", "resent",
 				"delivered", "dispatched":
 				return bareTokensCtxDisallow
+			case "text":
+				if prev == "via" || prev == "by" {
+					return bareTokensCtxDisallow
+				}
+				codeLifecycleSteps = 0
 			case "for":
 				if prev == "valid" {
 					return bareTokensCtxDisallow
@@ -28439,7 +28514,7 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 				codePromptSteps = 0
 			}
 		}
-		if !inSameIdent && !crossedFieldSep && prev == "your" && (w == "code" || w == "codes") {
+		if !inSameIdent && !crossedFieldSep && prevPrev == "" && prev == "your" && (w == "code" || w == "codes") {
 			pendingDirectCodePrompt = true
 		}
 		if !inSameIdent && (w == "code" || w == "codes") && !isBenignCodeQualifierPrefix(prev) {
@@ -34640,6 +34715,17 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 		}
 	}
 	hasPercentInInner := strings.IndexByte(inner, '%') >= 0
+	digestAuthCtx := int8(0)
+	hasDigestCtx := func() bool {
+		if digestAuthCtx == 0 {
+			if hasLineDigestAuthContext(inner) || hasLineDigestAuthContext(line) {
+				digestAuthCtx = 2
+			} else {
+				digestAuthCtx = 1
+			}
+		}
+		return digestAuthCtx == 2
+	}
 	lastUnquotedURLScanEnd := 0
 	unclosedEscQuoteScanAt := len(inner) + 1
 	unclosedSingleQuoteScanAt := len(inner) + 1
@@ -34719,7 +34805,8 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 		isURLQueryCandidate := afterQueryDelim && !isURLQueryCred && !isInfluxUserOrPass
 		isMatrixCred := (isURLQueryCred || isInfluxUserOrPass || isURLQueryCandidate) && paramMode == urlParamModeMatrix
 		isDirectCredKey := isExplicitStandaloneCredentialLogfmtKey(key) || isURLQueryCred
-		if !isDirectCredKey && !isInfluxUserOrPass && !isURLQueryCandidate {
+		isDigestResponseKey := !afterQueryDelim && strings.EqualFold(key, "response") && hasDigestCtx()
+		if !isDirectCredKey && !isDigestResponseKey && !isInfluxUserOrPass && !isURLQueryCandidate {
 			if hasPercentInInner && isJSONURLQueryScanKey(key) && valStart < len(inner) {
 				// Scan standalone percent-encoded URL fields inside JSON "msg"
 				// (e.g. `redirect_uri=\"https%3A%2F%2F...%3Faccess_token%3D...\"`).
@@ -34958,6 +35045,39 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 			i = max(valStart+1, nextPos)
 			continue
 		}
+		// Braced ODBC/JDBC semicolon property value inside JSON string (e.g. `;PWD={my;sec}}ret};`).
+		if isDirectCredKey && inner[valStart] == '{' && i > 0 && inner[i-1] == ';' {
+			bStart := valStart + 1
+			p := bStart
+			foundClose := false
+			for p < len(inner) {
+				if inner[p] == '}' {
+					if p+1 < len(inner) && inner[p+1] == '}' {
+						p += 2
+						continue
+					}
+					foundClose = true
+					break
+				}
+				if inner[p] == '"' || inner[p] == '\'' || inner[p] == '\r' || inner[p] == '\n' {
+					break
+				}
+				p++
+			}
+			if foundClose && p > bStart {
+				val := inner[bStart:p]
+				if val != "[REDACTED]" && val != "[REDACTED_PRIVATE_KEY]" {
+					spans = append(spans, diagSpan{
+						start: baseOff + bStart,
+						end:   baseOff + p,
+						kind:  diagSpanCred,
+						repl:  "[REDACTED]",
+					})
+				}
+				i = p + 1
+				continue
+			}
+		}
 		if isDirectCredKey && (inner[valStart] == '{' || inner[valStart] == '[') {
 			if inner[valStart] == '[' {
 				// Leave JSON auth string arrays (e.g. authorization=["Basic ..."]) to the dedicated auth-array scanner.
@@ -34991,7 +35111,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 			}
 		}
 		// Escaped quoted value inside JSON string (plain JSON: password=\"...\", escaped JSON: password=\\\"...\\\").
-		if isDirectCredKey && inner[valStart] == '\\' {
+		if (isDirectCredKey || isDigestResponseKey) && inner[valStart] == '\\' {
 			bs := 0
 			for valStart+bs < len(inner) && inner[valStart+bs] == '\\' {
 				bs++
@@ -35003,7 +35123,8 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 					qEnd := qStart + closeRel
 					if qEnd > qStart {
 						val := inner[qStart:qEnd]
-						if val != "[REDACTED]" && val != "[REDACTED_PRIVATE_KEY]" && !isSafeBooleanPasswordMetadataKV(key, val) {
+						if val != "[REDACTED]" && val != "[REDACTED_PRIVATE_KEY]" && !isSafeBooleanPasswordMetadataKV(key, val) &&
+							(!isDigestResponseKey || isDigestResponseHashValue(val)) {
 							spans = append(spans, diagSpan{
 								start: baseOff + qStart,
 								end:   baseOff + qEnd,
@@ -35018,7 +35139,8 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 				// Unclosed escaped quote: fail closed across qStart..len(inner).
 				if len(inner) > qStart {
 					val := inner[qStart:]
-					if val != "[REDACTED]" && val != "[REDACTED_PRIVATE_KEY]" {
+					if val != "[REDACTED]" && val != "[REDACTED_PRIVATE_KEY]" &&
+						(!isDigestResponseKey || isDigestResponseHashValue(val)) {
 						spans = append(spans, diagSpan{
 							start: baseOff + qStart,
 							end:   baseOff + len(inner),
@@ -35031,13 +35153,14 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 			}
 		}
 		// Single-quoted value inside JSON string (e.g. password='MY_SECRET').
-		if isDirectCredKey && inner[valStart] == '\'' {
+		if (isDirectCredKey || isDigestResponseKey) && inner[valStart] == '\'' {
 			qStart := valStart + 1
 			if closeRel := strings.IndexByte(inner[qStart:], '\''); closeRel >= 0 {
 				qEnd := qStart + closeRel
 				if qEnd > qStart {
 					val := inner[qStart:qEnd]
-					if val != "[REDACTED]" && val != "[REDACTED_PRIVATE_KEY]" && !isSafeBooleanPasswordMetadataKV(key, val) {
+					if val != "[REDACTED]" && val != "[REDACTED_PRIVATE_KEY]" && !isSafeBooleanPasswordMetadataKV(key, val) &&
+						(!isDigestResponseKey || isDigestResponseHashValue(val)) {
 						spans = append(spans, diagSpan{
 							start: baseOff + qStart,
 							end:   baseOff + qEnd,
@@ -35051,7 +35174,8 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 			}
 			if len(inner) > qStart {
 				val := inner[qStart:]
-				if val != "[REDACTED]" && val != "[REDACTED_PRIVATE_KEY]" {
+				if val != "[REDACTED]" && val != "[REDACTED_PRIVATE_KEY]" &&
+					(!isDigestResponseKey || isDigestResponseHashValue(val)) {
 					spans = append(spans, diagSpan{
 						start: baseOff + qStart,
 						end:   baseOff + len(inner),
@@ -35221,6 +35345,15 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 							}
 						})
 					}
+				case isDigestResponseKey:
+					if isDigestResponseHashValue(val) {
+						spans = append(spans, diagSpan{
+							start: baseOff + valStart,
+							end:   baseOff + vEnd,
+							kind:  diagSpanCred,
+							repl:  "[REDACTED]",
+						})
+					}
 				case !isExemptNumericTokensCounterCached(line, bareTokensCtx, key, val) && !isSafeBooleanPasswordMetadataKV(key, val):
 					spans = append(spans, diagSpan{
 						start: baseOff + valStart,
@@ -35243,9 +35376,9 @@ func isJSONURLQueryScanKey(key string) bool {
 	case "uri", "url", "request_uri", "request-uri", "path", "target",
 		"endpoint", "location", "href", "redirect_uri", "redirect-uri",
 		"callback_url", "callback-url",
-		"dsn", "conn", "connection", "connection_string", "connection-string",
-		"conn_str", "conn-str", "connstr", "database_url", "database-url",
-		"db_url", "db-url", "db_dsn", "db-dsn", "odbc", "libpq",
+		"dsn", "conn", "connection", "connection_string", "connection-string", "connectionstring", "connectionstrings",
+		"conn_str", "conn-str", "connstr", "database_url", "database-url", "databaseurl",
+		"db_url", "db-url", "dburl", "db_dsn", "db-dsn", "dbdsn", "odbc", "libpq",
 		"http.target", "http.url", "http.uri", "http.request.uri",
 		"url.full", "url.original", "url.query", "url.path", "request.uri":
 		return true
@@ -35255,8 +35388,9 @@ func isJSONURLQueryScanKey(key string) bool {
 		case "uri", "url", "request_uri", "request-uri", "path", "target",
 			"endpoint", "location", "href", "redirect_uri", "redirect-uri",
 			"callback_url", "callback-url",
-			"dsn", "conn", "connection", "connection_string", "connection-string",
-			"conn_str", "conn-str", "database_url", "database-url", "db_url", "db_dsn":
+			"dsn", "conn", "connection", "connection_string", "connection-string", "connectionstring", "connectionstrings",
+			"conn_str", "conn-str", "connstr", "database_url", "database-url", "databaseurl",
+			"db_url", "db-url", "dburl", "db_dsn", "db-dsn", "dbdsn":
 			return true
 		}
 	}

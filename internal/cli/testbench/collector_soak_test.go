@@ -78477,6 +78477,21 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 						want:      `{"uri":"host=db.example port=5432 user=reader password=[REDACTED] sslmode=require","dsn":"Driver={ODBC Driver 18};Server=db.example,1433;Uid=reader;PWD=[REDACTED];Encrypt=yes;","msg":"uri=\"host=db.example user=reader password=[REDACTED]\""}`,
 						checkJSON: true,
 					},
+					{
+						name: "odbc_wrapped_in_msg_space_keys_and_adonet_doubled_quotes",
+						in: `level=warn msg="uri=\"Driver={ODBC Driver 18};Server=db.example,1433;Uid=reader;PWD=SecretOdbcPass;Encrypt=yes;\""` + "\n" +
+							`level=warn conn="Endpoint=sb://bus.example/;Shared Access Key=SecKey1;Account Key=AccKey2;Database Password=DbPass3"` + "\n" +
+							`level=warn dsn='Server=db.example;User ID=sa;Password="my""secret";' component=bq`,
+						want: `level=warn msg="uri=\"Driver={ODBC Driver 18};Server=db.example,1433;Uid=reader;PWD=[REDACTED];Encrypt=yes;\""` + "\n" +
+							`level=warn conn="Endpoint=sb://bus.example/;Shared Access Key=[REDACTED];Account Key=[REDACTED];Database Password=[REDACTED]"` + "\n" +
+							`level=warn dsn='Server=db.example;User ID=sa;Password="[REDACTED]";' component=bq`,
+					},
+					{
+						name:      "json_connectionstring_camel_case_and_msg_wrapped_braced_odbc",
+						in:        `{"connectionString":"host=db.example port=5432 user=reader password=SecretLibpqPass sslmode=require","msg":"uri=\"Driver={ODBC Driver 18};Server=db.example,1433;Uid=reader;PWD={my;sec}}ret};Encrypt=yes;\""}`,
+						want:      `{"connectionString":"host=db.example port=5432 user=reader password=[REDACTED] sslmode=require","msg":"uri=\"Driver={ODBC Driver 18};Server=db.example,1433;Uid=reader;PWD={[REDACTED]};Encrypt=yes;\""}`,
+						checkJSON: true,
+					},
 				},
 			},
 			{
@@ -78515,6 +78530,12 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 						want:      `{"authorization":"[REDACTED]","auth_scheme":"Digest","response":"401"}`,
 						checkJSON: true,
 					},
+					{
+						name:      "json_msg_embedded_digest_response_hex_masked_while_401_preserved",
+						in:        `{"msg":"authorization=denied auth_scheme=Digest response=6629fae49393a05397450978507c4ef1 uri=/api","detail":"authorization=denied auth_scheme=Digest response=401"}`,
+						want:      `{"msg":"authorization=[REDACTED] auth_scheme=Digest response=[REDACTED] uri=/api","detail":"authorization=[REDACTED] auth_scheme=Digest response=401"}`,
+						checkJSON: true,
+					},
 				},
 			},
 			{
@@ -78540,6 +78561,14 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 							`level=info msg="copy the code snippet" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
 							`level=info msg="check the status code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
 							`level=info msg="check exit code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="extracted code from text" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="convert code to text" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="refactoring your code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="compiling your code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="debugging your code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="Your code: 483726" token_bucket=10 tokens=483726` + "\n" +
+							`level=info msg="Your code is 483726" token_bucket=10 tokens=483726` + "\n" +
+							`level=info msg="code sent via text" token_bucket=10 tokens=483726` + "\n" +
 							`level=info role="user" tokens=30 prompt_tokens=10 completion_tokens=20`,
 						want: `level=info msg="Use the code from your email" token_bucket=10 tokens=[REDACTED]` + "\n" +
 							`level=info msg="Your code expires in five minutes" token_bucket=10 tokens=[REDACTED]` + "\n" +
@@ -78559,6 +78588,14 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 							`level=info msg="copy the code snippet" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
 							`level=info msg="check the status code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
 							`level=info msg="check exit code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="extracted code from text" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="convert code to text" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="refactoring your code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="compiling your code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="debugging your code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="Your code: 483726" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="Your code is 483726" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="code sent via text" token_bucket=10 tokens=[REDACTED]` + "\n" +
 							`level=info role="user" tokens=30 prompt_tokens=10 completion_tokens=20`,
 					},
 				},
@@ -78586,6 +78623,21 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 							`level=info uri=/auth/otp/setup component=bq` + "\n" +
 							`level=info uri=/auth/otp/enroll component=bq` + "\n" +
 							`level=info uri=/docs/otp/overview component=bq`,
+					},
+					{
+						name: "short_alphanumeric_otp_codes_masked_while_tech_tokens_preserved",
+						in: `level=info uri=/auth/otp/ABC123 component=bq` + "\n" +
+							`level=info uri=/auth/otp/A7B9K2 component=bq` + "\n" +
+							`level=info uri=/auth/totp/7b83ca component=bq` + "\n" +
+							`level=info uri=/auth/otp/oauth2 component=bq` + "\n" +
+							`level=info uri=/auth/otp/resend component=bq` + "\n" +
+							`level=info uri=/auth/otp/qrcode component=bq`,
+						want: `level=info uri=/auth/otp/[REDACTED] component=bq` + "\n" +
+							`level=info uri=/auth/otp/[REDACTED] component=bq` + "\n" +
+							`level=info uri=/auth/totp/[REDACTED] component=bq` + "\n" +
+							`level=info uri=/auth/otp/oauth2 component=bq` + "\n" +
+							`level=info uri=/auth/otp/resend component=bq` + "\n" +
+							`level=info uri=/auth/otp/qrcode component=bq`,
 					},
 				},
 			},
