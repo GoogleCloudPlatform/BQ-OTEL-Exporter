@@ -77033,18 +77033,79 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			)
 		})
 
+		t.Run("blocking2_unclosed_quoted_oracle_username_breaks_at_next_prefix", func(t *testing.T) {
+			jsonCases := []struct {
+				name string
+				in   string
+				want string
+			}{
+				{
+					name: "json_msg_unclosed_quoted_username_then_valid_quoted_oracle",
+					in:   `{"level":"warn","authorization":"denied","response":403,"msg":"first=jdbc:oracle:thin:\"u1 second=jdbc:oracle:thin:\"u2\"/RealSecret47@db.example:1521/ORCL"}`,
+					want: `{"level":"warn","authorization":"[REDACTED]","response":403,"msg":"first=jdbc:oracle:thin:\"u1 second=jdbc:oracle:thin:\"u2\"/[REDACTED]@db.example:1521/ORCL"}`,
+				},
+				{
+					name: "json_adjacent_fields_unclosed_quoted_username_then_valid_quoted_oracle",
+					in:   `{"a":"jdbc:oracle:thin:\"u1","b":"jdbc:oracle:thin:\"u2\"/RealSecret47@db.example:1521/ORCL"}`,
+					want: `{"a":"jdbc:oracle:thin:\"u1","b":"jdbc:oracle:thin:\"u2\"/[REDACTED]@db.example:1521/ORCL"}`,
+				},
+			}
+			var jsonIn, jsonWant strings.Builder
+			for _, tc := range jsonCases {
+				got := sanitizeCollectorDiagnosticsWithExporterID(tc.in, nil, nil)
+				if got != tc.want {
+					t.Fatalf("%s:\ngot:  %q\nwant: %q", tc.name, got, tc.want)
+				}
+				if !json.Valid([]byte(got)) {
+					t.Fatalf("%s: sanitized JSON invalid: %s", tc.name, got)
+				}
+				jsonIn.WriteString(tc.in)
+				jsonIn.WriteByte('\n')
+				jsonWant.WriteString(tc.want)
+				jsonWant.WriteByte('\n')
+			}
+			assertExactParity(
+				t,
+				"unclosed_quoted_oracle_username_does_not_skip_next_oracle_prefix",
+				`level=warn authorization=denied response=403 msg='first=jdbc:oracle:thin:"u1 second=jdbc:oracle:thin:"u2"/RealSecret47@db.example:1521/ORCL' component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri='jdbc:oracle:thin:"u""2"/RealSecret47@db.example:1521/ORCL' component=bq`+"\n"+
+					jsonIn.String(),
+				`level=warn authorization=[REDACTED] response=403 msg='first=jdbc:oracle:thin:"u1 second=jdbc:oracle:thin:"u2"/[REDACTED]@db.example:1521/ORCL' component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri='jdbc:oracle:thin:"u""2"/[REDACTED]@db.example:1521/ORCL' component=bq`+"\n"+
+					strings.TrimRight(jsonWant.String(), "\n"),
+			)
+		})
+
 		t.Run("blocking3_email_signed_verification_links_with_colon_and_dot", func(t *testing.T) {
 			hexSig := "0123456789abcdef0123456789abcdef"
+			jsonDotIn := `{"uri":"https://app.example/verify/reader%40example.invalid.1tXyZ2.AbCdEfGhIjKlMnOpQrStUv","msg":"uri=\"https://app.example/verify/reader@example.invalid.1tXyZ2.AbCdEfGhIjKlMnOpQrStUv\""}`
+			jsonDotWant := `{"uri":"https://app.example/verify/[REDACTED]","msg":"uri=\"https://app.example/verify/[REDACTED]\""}`
+			if got := sanitizeCollectorDiagnosticsWithExporterID(jsonDotIn, nil, nil); got != jsonDotWant {
+				t.Fatalf("json dot-separated email-signed link:\ngot:  %q\nwant: %q", got, jsonDotWant)
+			} else if !json.Valid([]byte(got)) {
+				t.Fatalf("json dot-separated email-signed link produced invalid JSON: %s", got)
+			}
 			assertExactParity(
 				t,
 				"email_signed_links_with_colon_and_dot_masked_while_bare_emails_timestamps_urns_and_slugs_preserved",
 				`level=warn authorization=denied response=403 uri="https://app.example/verify/reader%40example.invalid%3A1tXyZ2%3AAbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="https://app.example/verify/reader@example.invalid:1tXyZ2:AbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://app.example/verify/reader%40example.invalid.1tXyZ2.AbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/reader%40example.invalid.1tXyZ2.AbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://app.example/verify/reader@example.invalid.1tXyZ2.AbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/reader@example.invalid.1tXyZ2.AbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://app.example/verify/reader%40example.invalid%2E1tXyZ2%2EAbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/reader%40example.invalid%2E1tXyZ2%2EAbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="https://app.example/accounts/password-reset/alice.smith%40corp.example%3A1tXyZ2%3AAbCdEfGhIjKlMnOpQrStUv" component=bq`+"\n"+
 					`level=warn authorization=denied response=403 uri="https://app.example/verify/reader@example.invalid:1700000000:`+hexSig+`" component=bq`+"\n"+
 					`{"msg":"level=warn authorization=denied response=403 uri=\"https://app.example/verify/reader%40example.invalid%3A1tXyZ2%3AAbCdEfGhIjKlMnOpQrStUv\" component=bq"}`+"\n"+
+					jsonDotIn+"\n"+
 					`level=info status=200 uri="https://app.example/verify/reader@example.invalid" component=bq`+"\n"+
 					`level=info status=200 uri="https://app.example/verify/reader%40example.invalid" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/alice.smith@sub.corp.example.invalid" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/alice.smith%40sub.corp.example.invalid" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/alice.smith@example.very-long-domain-name.invalid" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/alice.smith@sub.very-long-domain-name" component=bq`+"\n"+
 					`level=info status=200 uri="https://app.example/verify/2026-01-01T12:00:00.000Z" component=bq`+"\n"+
 					`level=info status=200 uri="https://app.example/verify/2026-01-01T12%3A00%3A00.000Z" component=bq`+"\n"+
 					`level=info status=200 uri="https://app.example/verify/user:2026.01.15" component=bq`+"\n"+
@@ -77055,11 +77116,22 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 					`level=info status=200 uri="https://app.example/verify/step:email-verification" component=bq`+"\n",
 				`level=warn authorization=[REDACTED] response=403 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="https://app.example/accounts/password-reset/[REDACTED]" component=bq`+"\n"+
 					`level=warn authorization=[REDACTED] response=403 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
 					`{"msg":"level=warn authorization=[REDACTED] response=403 uri=\"https://app.example/verify/[REDACTED]\" component=bq"}`+"\n"+
+					jsonDotWant+"\n"+
 					`level=info status=200 uri="https://app.example/verify/reader@example.invalid" component=bq`+"\n"+
 					`level=info status=200 uri="https://app.example/verify/reader%40example.invalid" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/alice.smith@sub.corp.example.invalid" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/alice.smith%40sub.corp.example.invalid" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/alice.smith@example.very-long-domain-name.invalid" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/alice.smith@sub.very-long-domain-name" component=bq`+"\n"+
 					`level=info status=200 uri="https://app.example/verify/2026-01-01T12:00:00.000Z" component=bq`+"\n"+
 					`level=info status=200 uri="https://app.example/verify/2026-01-01T12%3A00%3A00.000Z" component=bq`+"\n"+
 					`level=info status=200 uri="https://app.example/verify/user:2026.01.15" component=bq`+"\n"+

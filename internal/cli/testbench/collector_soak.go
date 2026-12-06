@@ -15405,6 +15405,15 @@ func normalizeSignedCapabilityTokenSeps(core string) (string, bool) {
 				b.WriteByte('.')
 				i += 3
 				continue
+			case strings.EqualFold(core[i:i+3], "%40"):
+				if !changed {
+					b.Grow(len(core))
+					b.WriteString(core[:i])
+					changed = true
+				}
+				b.WriteByte('@')
+				i += 3
+				continue
 			}
 		}
 		if changed {
@@ -15437,6 +15446,23 @@ func isValidSignedTokenPayloadPart(p string) bool {
 		i++
 	}
 	return true
+}
+
+func isTrailingSignedTokenSig(sig, firstPart string) bool {
+	if len(sig) < 16 || strings.IndexByte(sig, '.') >= 0 {
+		return false
+	}
+	sigLow := strings.ToLower(sig)
+	if isHumanDelimitedServiceLabel(sigLow, '-') || isHumanDelimitedServiceLabel(sigLow, '_') ||
+		isBenignStaticFileExtensionLow(sigLow) {
+		return false
+	}
+	dLen, hasUpper, hasLower, hasDigit, _, hasNonB64, allB64 := scanBase64PercentCore(sig)
+	if hasNonB64 || !allB64 || dLen < 16 {
+		return false
+	}
+	return (hasUpper && hasLower) || (hasDigit && (hasUpper || hasLower)) ||
+		(dLen >= 24 && isLowerHexToken(sigLow)) || strings.HasPrefix(firstPart, "eyJ")
 }
 
 func isSignedDottedCapabilityToken(core string) bool {
@@ -15481,20 +15507,7 @@ func isSignedDottedCapabilityToken(core string) bool {
 		// static filenames (`2026-01-01T12:00:00.000Z`, `user:2026.01.15`, `v1.0:app.min.js`)
 		// and lowercase hyphenated slugs (`user:account-management`) remain preserved.
 		sig := colonParts[len(colonParts)-1]
-		if len(sig) < 16 || strings.IndexByte(sig, '.') >= 0 {
-			return false
-		}
-		sigLow := strings.ToLower(sig)
-		if isHumanDelimitedServiceLabel(sigLow, '-') || isHumanDelimitedServiceLabel(sigLow, '_') {
-			return false
-		}
-		dLen, hasUpper, hasLower, hasDigit, _, hasNonB64, allB64 := scanBase64PercentCore(sig)
-		if hasNonB64 || !allB64 || dLen < 16 {
-			return false
-		}
-		hasSigEntropy := (hasUpper && hasLower) || (hasDigit && (hasUpper || hasLower)) ||
-			(dLen >= 24 && isLowerHexToken(sigLow)) || strings.HasPrefix(colonParts[0], "eyJ")
-		if !hasSigEntropy {
+		if !isTrailingSignedTokenSig(sig, colonParts[0]) {
 			return false
 		}
 		for _, p := range colonParts[:len(colonParts)-1] {
@@ -15517,6 +15530,22 @@ func isSignedDottedCapabilityToken(core string) bool {
 	}
 	if len(parts) < 2 {
 		return false
+	}
+	// Dot-separated email-signed tokens (e.g. itsdangerous
+	// `reader@example.invalid.1tXyZ2.<sig>`): inspect the trailing signature from the
+	// right so bare email addresses (`alice.smith@sub.corp.example.invalid`) stay intact
+	// while signed email capability links are redacted.
+	if strings.IndexByte(core, '@') >= 0 {
+		sig := parts[len(parts)-1]
+		if !isTrailingSignedTokenSig(sig, parts[0]) {
+			return false
+		}
+		for _, p := range parts[:len(parts)-1] {
+			if !isValidSignedTokenPayloadPart(p) {
+				return false
+			}
+		}
+		return true
 	}
 	// Reject version-like dotted segments such as v1.0 or v2.1.3.
 	if !leadingDot && (parts[0][0] == 'v' || parts[0][0] == 'V') && len(parts[0]) >= 2 && isAllASCIIDigitsStr(parts[0][1:]) {
@@ -15596,7 +15625,9 @@ func isOpaquePathCapabilitySegmentOnRoute(seg string, allowAmbiguousOpaque, onSe
 	if len(core) < 8 || strings.ContainsAny(core, ";=\\[]") {
 		return false
 	}
-	if strings.IndexByte(core, '@') >= 0 && (!onSensitiveRoute || (strings.IndexByte(core, ':') < 0 && !containsASCIIFold(core, "%3a"))) {
+	if strings.IndexByte(core, '@') >= 0 &&
+		(!onSensitiveRoute || (strings.IndexByte(core, ':') < 0 && strings.IndexByte(core, '.') < 0 &&
+			!containsASCIIFold(core, "%3a") && !containsASCIIFold(core, "%2e"))) {
 		return false
 	}
 	if onSensitiveRoute {
@@ -30825,16 +30856,27 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 				limit := min(len(norm), userQBodyStart+128)
 				scan := userQBodyStart
 				closedAt := -1
+				hitNextPrefix := -1
 				for scan < limit {
+					if (norm[scan] == 'j' || norm[scan] == 'J') &&
+						scan+len("jdbc:oracle:") <= len(norm) && strings.EqualFold(norm[scan:scan+len("jdbc:oracle:")], "jdbc:oracle:") {
+						hitNextPrefix = scan
+						break
+					}
 					if norm[scan] == '\\' {
 						k := scan
 						for k < limit && norm[k] == '\\' {
 							k++
 						}
 						bs := k - scan
-						if k < limit && norm[k] == '"' && openUserQBS > 0 && bs == openUserQBS {
-							closedAt = k + 1
-							break
+						if k < limit && norm[k] == '"' && openUserQBS > 0 {
+							if bs == openUserQBS {
+								closedAt = k + 1
+								break
+							}
+							if enclosingQuote == '"' && bs == enclosingQuoteBS {
+								break
+							}
 						}
 						if k < limit && bs%2 == 1 && (norm[k] == 'n' || norm[k] == 'r' || norm[k] == 't') {
 							break
@@ -30845,13 +30887,29 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 						}
 						continue
 					}
-					if norm[scan] == '"' && openUserQBS == 0 {
-						closedAt = scan + 1
+					if norm[scan] == '\'' && enclosingQuote == '\'' {
 						break
+					}
+					if norm[scan] == '"' {
+						if openUserQBS == 0 {
+							if scan+1 < limit && norm[scan+1] == '"' {
+								scan += 2
+								continue
+							}
+							closedAt = scan + 1
+							break
+						}
+						if enclosingQuote == '"' && enclosingQuoteBS == 0 {
+							break
+						}
 					}
 					scan++
 				}
 				scannedBytes += scan - userQBodyStart
+				if hitNextPrefix >= 0 {
+					pos = max(pos, hitNextPrefix)
+					continue
+				}
 				if closedAt > userQBodyStart {
 					p = closedAt
 					if d, dLen, ok := matchOracleDelimAt(norm, p); ok && d == '/' {
@@ -30938,7 +30996,7 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 				afterCloseQ := -1
 				for scan < limit {
 					if (norm[scan] == 'j' || norm[scan] == 'J') &&
-						scan+len("jdbc:oracle:") <= limit && strings.EqualFold(norm[scan:scan+len("jdbc:oracle:")], "jdbc:oracle:") {
+						scan+len("jdbc:oracle:") <= len(norm) && strings.EqualFold(norm[scan:scan+len("jdbc:oracle:")], "jdbc:oracle:") {
 						break
 					}
 					if norm[scan] == '\\' {
