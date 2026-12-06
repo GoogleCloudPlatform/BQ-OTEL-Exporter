@@ -12604,35 +12604,53 @@ func (bt *evalBranchTracker) handleCondLineForRawLine(rawLine string, callArgs [
 	allPlainElse := isPlainMakeElse(trimmedRaw)
 	if cond == makeCondNone && !fromValue && strings.Contains(rawLine, "$") {
 		var samples []evalBranchSnapshot
-		switch {
-		case len(bt.branches) > 0:
-			samples = bt.branches
-		case len(bt.condStack) > 0 && len(bt.condStack[len(bt.condStack)-1].remaining) > 0:
-			samples = bt.condStack[len(bt.condStack)-1].remaining
-		case len(bt.condStack) > 0 && len(bt.condStack[len(bt.condStack)-1].entry) > 0:
-			samples = bt.condStack[len(bt.condStack)-1].entry
-		}
-		allPlainElse = len(samples) > 0
-		for i := range samples {
-			pEnv := samples[i].preEnv
-			pDefs := samples[i].preDefs
-			if pEnv == nil && pDefs == nil {
-				pEnv = samples[i].env
-				pDefs = samples[i].defs
+		samples = append(samples, bt.branches...)
+		if len(bt.condStack) > 0 {
+			top := bt.condStack[len(bt.condStack)-1]
+			samples = append(samples, top.remaining...)
+			if len(samples) == 0 {
+				samples = append(samples, top.entry...)
 			}
-			for _, exp := range expandEvalTemplatePrePassForBranch(rawLine, callArgs, pEnv, pDefs, siteOv) {
-				expTrim := strings.TrimSpace(exp)
-				if !isPlainMakeElse(expTrim) {
-					allPlainElse = false
+		}
+		scanCondSamples := func(src []evalBranchSnapshot) (makefileCondKind, string, bool) {
+			foundCond := makeCondNone
+			foundHeader := ""
+			allPlain := len(src) > 0
+			for i := range src {
+				pEnv := src[i].preEnv
+				pDefs := src[i].preDefs
+				if pEnv == nil && pDefs == nil {
+					pEnv = src[i].env
+					pDefs = src[i].defs
 				}
-				if c := classifyMakefileConditionalLine(expTrim); c != makeCondNone {
-					if cond == makeCondNone {
-						cond = c
-						condHeader = expTrim
-					} else if cond == makeCondElse && c == makeCondElse && isPlainMakeElse(condHeader) && !isPlainMakeElse(expTrim) {
-						condHeader = expTrim
+				for _, exp := range expandEvalTemplatePrePassForBranch(rawLine, callArgs, pEnv, pDefs, siteOv) {
+					expTrim := strings.TrimSpace(exp)
+					if !isPlainMakeElse(expTrim) {
+						allPlain = false
+					}
+					if c := classifyMakefileConditionalLine(expTrim); c != makeCondNone {
+						if foundCond == makeCondNone {
+							foundCond = c
+							foundHeader = expTrim
+						} else if foundCond == makeCondElse && c == makeCondElse && isPlainMakeElse(foundHeader) && !isPlainMakeElse(expTrim) {
+							foundHeader = expTrim
+						}
 					}
 				}
+			}
+			return foundCond, foundHeader, allPlain
+		}
+		cond, condHeader, allPlainElse = scanCondSamples(samples)
+		// For `else` / `else if...` directives, determine `allPlainElse` and any
+		// guarded `else if...` header strictly over `top.remaining` (the snapshots
+		// actually entering this `else` arm), rather than arm 1's `bt.branches`.
+		if cond == makeCondElse && len(bt.condStack) > 0 && len(bt.condStack[len(bt.condStack)-1].remaining) > 0 {
+			remCond, remHeader, remAllPlain := scanCondSamples(bt.condStack[len(bt.condStack)-1].remaining)
+			if remCond == makeCondElse {
+				condHeader = remHeader
+				allPlainElse = remAllPlain
+			} else {
+				allPlainElse = false
 			}
 		}
 	}
@@ -38214,6 +38232,22 @@ func TestIssue266MakeAndShellEdgeCases(t *testing.T) {
 		mfMixedCondElseBenign := "ifdef A\noverride COND_ELSE = else\nelse\noverride COND_ELSE = else ifeq (1,0)\nendif\ndefine TPL\nifeq (1,0)\nunused1:\n$(COND_ELSE)\nunused2:\nelse\nunused3:\nendif\nendef\n$(eval $(TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
 		if makefileSetsGOFLAGSForTarget(mfMixedCondElseBenign, "test") {
 			t.Fatalf("benign mixed $(COND_ELSE) touching only unused targets false-rejected test")
+		}
+
+		// Mixed `$(COND_ELSE)` when arm 1 IS live on one branch (`MODE=fast`) while
+		// arm 2 (`MODE=slow`) sits in `top.remaining` with `else ifeq (1,0)`: must
+		// inspect `top.remaining` (not only `bt.branches`) and catch the final `else`.
+		mfLiveArm1MixedCondElseGOFLAGS := "ifdef A\noverride MODE := fast\noverride COND_ELSE = else\nelse\noverride MODE := slow\noverride COND_ELSE = else ifeq (1,0)\nendif\ndefine TPL\nifeq ($(MODE),fast)\nunused1:\n$(COND_ELSE)\nunused2:\nelse\nexport GOFLAGS := -short\nendif\nendef\n$(eval $(TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if !makefileSetsGOFLAGSForTarget(mfLiveArm1MixedCondElseGOFLAGS, "test") {
+			t.Fatalf("live-arm1 mixed $(COND_ELSE) (`MODE=fast`/`else` vs `MODE=slow`/`else ifeq (1,0)`) failed open for GOFLAGS")
+		}
+		mfLiveArm1MixedCondElseOverride := "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nifdef A\noverride MODE := fast\noverride COND_ELSE = else\nelse\noverride MODE := slow\noverride COND_ELSE = else ifeq (1,0)\nendif\ndefine TPL\nifeq ($(MODE),fast)\nunused1:\n$(COND_ELSE)\nunused2:\nelse\ntest: ; @echo HIJACKED\nendif\nendef\n$(eval $(TPL))\n"
+		if got, _ := makefileTargetRecipeLines(mfLiveArm1MixedCondElseOverride, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+			t.Fatalf("live-arm1 mixed $(COND_ELSE) failed open for recipe override: got=%v", got)
+		}
+		mfLiveArm1MixedCondElseBenign := "ifdef A\noverride MODE := fast\noverride COND_ELSE = else\nelse\noverride MODE := slow\noverride COND_ELSE = else ifeq (1,0)\nendif\ndefine TPL\nifeq ($(MODE),fast)\nunused1:\n$(COND_ELSE)\nunused2:\nelse\nunused3:\nendif\nendef\n$(eval $(TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if makefileSetsGOFLAGSForTarget(mfLiveArm1MixedCondElseBenign, "test") {
+			t.Fatalf("benign live-arm1 mixed $(COND_ELSE) touching only unused targets false-rejected test")
 		}
 
 		// Item 5: mutually exclusive paired (mode, suite) snapshots partitioned per snapshot.
