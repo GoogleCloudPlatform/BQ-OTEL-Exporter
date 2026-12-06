@@ -15469,18 +15469,50 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 			return true
 		}
 		// Match Make assignment operators (`:=`, `+=`, `?=`, `!=`) or
-		// non-dash-prefixed tokens containing `=` so CLI flags such as
+		// non-CLI-flag tokens containing `=` so CLI flags such as
 		// `-race -cover -count=1 -timeout=25m` are not mistaken for variable
-		// assignments.
+		// assignments, while colon-glued targets (`-d:$(G)$(F)=-short`),
+		// `$`-bearing tokens, and `-xFLAGS=-short` paired with `subst`/
+		// `patsubst`/`findstring` still fail closed.
+		sawDashFlagEq := false
+		sawSubstringFunc := false
+		noteSubstringFunc := func(s string) {
+			if strings.Contains(s, "subst") || strings.Contains(s, "findstring") {
+				sawSubstringFunc = true
+			}
+		}
+		isPureDashCLIFlagEqToken := func(tok string) bool {
+			if strings.Contains(tok, "$") {
+				return false
+			}
+			eqIdx := strings.IndexByte(tok, '=')
+			if eqIdx < 2 || tok[0] != '-' {
+				return false
+			}
+			for idx := 1; idx < eqIdx; idx++ {
+				c := tok[idx]
+				isOK := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+				if !isOK {
+					return false
+				}
+			}
+			return true
+		}
 		hasNonFlagMakeAssignSyntax := func(s string) bool {
+			noteSubstringFunc(s)
 			if strings.Contains(s, ":=") || strings.Contains(s, "+=") || strings.Contains(s, "?=") || strings.Contains(s, "!=") {
 				return true
 			}
 			if strings.Contains(s, "=") {
 				for _, tok := range strings.Fields(s) {
-					if strings.Contains(tok, "=") && !strings.HasPrefix(tok, "-") {
-						return true
+					if !strings.Contains(tok, "=") {
+						continue
 					}
+					if isPureDashCLIFlagEqToken(tok) {
+						sawDashFlagEq = true
+						continue
+					}
+					return true
 				}
 			}
 			return false
@@ -15488,6 +15520,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 		// Any non-empty-RHS line containing non-flag assignment syntax or Make
 		// directive keywords alongside `$` (e.g. `test: export $(G)$(F) := -short`)
 		// can synthesize a GOFLAGS assignment once branch tracking has overflowed.
+		noteSubstringFunc(trimmedLine)
 		colonIdx := findUnescapedMakeColon(trimmedLine)
 		isPureEmptyRHS := colonIdx > 0 &&
 			!containsUnescapedCharOutsideMakeVars(trimmedLine[:colonIdx], '=') &&
@@ -15589,7 +15622,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 				}
 			}
 		}
-		return false
+		return sawDashFlagEq && sawSubstringFunc
 	}
 
 	var evalBodySetsGOFLAGSWithBTDepth func(eb string, baseBT *evalBranchTracker, siteDefs map[string]makeTemplateDef, currentTemplateName string, allowFallback bool, depth int) bool
@@ -34295,6 +34328,14 @@ func TestIssue262MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name: "overflow_prereq_sentinel_reaches_top_level_recipe_eval",
 				mf:   "prep:\n\t$(eval test: export GOFLAGS := -short)\ndefine TPL\noverride add_dep = $(1): $(2)\n" + sevenConds.String() + "$(call add_dep,test,prep)\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "overflow_colon_glued_dash_target_var_concat_goflags",
+				mf:   "export\noverride G := GO\noverride F := FLAGS\ndefine TPL\n" + sevenConds.String() + "test -d:$(G)$(F)=-short\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "overflow_subst_strips_dash_prefix_into_goflags_assign",
+				mf:   "override A := test: exp\noverride C := ort GO\noverride B := -xFLAGS=-short\ndefine TPL\n" + sevenConds.String() + "$(A)$(C)$(subst -x,,$(B))\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 		} {
 			if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
