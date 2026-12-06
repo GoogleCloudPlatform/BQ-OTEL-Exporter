@@ -13986,6 +13986,13 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 				inMatchingSingleColon = false
 				continue
 			}
+			if bt.overflow {
+				for _, pl := range preLines {
+					if !strings.HasPrefix(pl, "\t") && strings.Contains(stripUnescapedMakeComment(pl), "$") {
+						return true
+					}
+				}
+			}
 			candLines := expandEvalTemplatePostPassLines(preLines, &bt)
 			curEnvs := bt.envs()
 			lineMatchedSingle := false
@@ -15097,6 +15104,17 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 				if bt.applyVarMutation(preLines) {
 					continue
 				}
+				if bt.overflow {
+					for _, pl := range preLines {
+						if !strings.HasPrefix(pl, "\t") && strings.Contains(stripUnescapedMakeComment(pl), "$") {
+							if !slices.Contains(parentsOf[target], makeTargetOverflowSentinel) {
+								parentsOf[target] = append(parentsOf[target], makeTargetOverflowSentinel)
+								edgesAdded = true
+							}
+							break
+						}
+					}
+				}
 				curEnvs := bt.envs()
 				for _, pl := range expandEvalTemplatePostPassLines(preLines, &bt) {
 					if addRulePrereqEdges(pl, curEnvs, bt.overflow, &t2.steps) {
@@ -15440,15 +15458,15 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 		}
 	}
 
-	evalBodySetsGOFLAGS := func(eb string, siteEnvs []makeVarEnv, siteOv bool, allowFallback bool) bool {
+	evalBodySetsGOFLAGSWithBT := func(eb string, baseBT *evalBranchTracker, allowFallback bool) bool {
 		if isSingleLineNonGOFLAGSAssign(eb) {
 			return false
 		}
 		candTexts, genExprs := extractMakeEvalCandidateTexts(eb)
 		for _, candText := range candTexts {
-			localVT := makeVarTracker{
-				envs:     cloneMakeVarEnvs(siteEnvs),
-				overflow: siteOv,
+			localBT := evalBranchTracker{
+				branches: cloneEvalBranchSnapshots(baseBT.branches),
+				overflow: baseBT.overflow,
 			}
 			localMutated := !allowFallback
 			for _, ebLine := range strings.Split(candText, "\n") {
@@ -15456,11 +15474,15 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 				if ebTrim == "" {
 					continue
 				}
-				if localVT.handleCondLine(ebTrim) {
+				if localBT.handleCondLine([]string{ebTrim}) {
 					continue
 				}
-				if localVT.inDeadBranch() {
+				if localBT.inDeadBranch() {
 					continue
+				}
+				if localBT.overflow && !strings.HasPrefix(ebLine, "\t") && strings.Contains(ebTrim, "$") {
+					t2.steps += localBT.steps
+					return true
 				}
 				var fbEnvs []makeVarEnv
 				fbOv := false
@@ -15468,15 +15490,23 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 					fbEnvs = t1.envs
 					fbOv = t1.overflow
 				}
-				if lineSetsGOFLAGSForTarget(ebTrim, localVT.envs, localVT.overflow, fbEnvs, fbOv) {
-					t2.steps += localVT.steps
-					return true
+				evalLines := expandEvalTemplatePostPassLines([]string{ebLine}, &localBT)
+				curEnvs := localBT.envs()
+				for _, el := range evalLines {
+					elTrim := stripUnescapedMakeComment(el)
+					if elTrim == "" {
+						continue
+					}
+					if lineSetsGOFLAGSForTarget(elTrim, curEnvs, localBT.overflow, fbEnvs, fbOv) {
+						t2.steps += localBT.steps
+						return true
+					}
 				}
-				if localVT.handleUndefine(ebLine) || localVT.handleGlobalVarAssign(ebLine) {
+				if localBT.applyVarMutation([]string{ebLine}) {
 					localMutated = true
 				}
 			}
-			t2.steps += localVT.steps
+			t2.steps += localBT.steps
 		}
 		for _, gen := range genExprs {
 			if strings.HasPrefix(gen, "shell ") || strings.HasPrefix(gen, "shell\t") ||
@@ -15488,12 +15518,19 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 		return false
 	}
 
-	bodyLineSetsGOFLAGS := func(bodyLine string, siteEnvs []makeVarEnv, siteOv bool, checkShellExport bool) bool {
+	evalBodySetsGOFLAGS := func(eb string, siteEnvs []makeVarEnv, siteDefs map[string]makeTemplateDef, siteOv bool, allowFallback bool) bool {
+		bt := newEvalBranchTracker(siteEnvs, siteDefs, siteOv)
+		res := evalBodySetsGOFLAGSWithBT(eb, &bt, allowFallback)
+		t2.steps += bt.steps
+		return res
+	}
+
+	bodyLineSetsGOFLAGS := func(bodyLine string, siteEnvs []makeVarEnv, siteDefs map[string]makeTemplateDef, siteOv bool, checkShellExport bool) bool {
 		if lineSetsGOFLAGSForTarget(bodyLine, siteEnvs, siteOv, t1.envs, t1.overflow) {
 			return true
 		}
 		if (strings.Contains(bodyLine, "$(") || strings.Contains(bodyLine, "${")) &&
-			evalBodySetsGOFLAGS(bodyLine, siteEnvs, siteOv, true) {
+			evalBodySetsGOFLAGS(bodyLine, siteEnvs, siteDefs, siteOv, true) {
 			return true
 		}
 		if !checkShellExport {
@@ -15513,7 +15550,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 
 	anyDefineCanSetGOFLAGSAt := func(defs map[string]makeTemplateDef, siteEnvs []makeVarEnv, siteOv bool, checkShellExport bool, onlyEvalCapable bool) bool {
 		for _, bodyLine := range unresolvedDefineLines {
-			if bodyLineSetsGOFLAGS(bodyLine, siteEnvs, siteOv, checkShellExport) {
+			if bodyLineSetsGOFLAGS(bodyLine, siteEnvs, defs, siteOv, checkShellExport) {
 				return true
 			}
 		}
@@ -15523,14 +15560,14 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 			}
 			if onlyEvalCapable {
 				for _, eb := range def.singleEvalBodies {
-					if evalBodySetsGOFLAGS(eb, siteEnvs, siteOv, true) {
+					if evalBodySetsGOFLAGS(eb, siteEnvs, defs, siteOv, true) {
 						return true
 					}
 				}
 				continue
 			}
 			for _, bodyLine := range def.rawLines {
-				if bodyLineSetsGOFLAGS(bodyLine, siteEnvs, siteOv, checkShellExport) {
+				if bodyLineSetsGOFLAGS(bodyLine, siteEnvs, defs, siteOv, checkShellExport) {
 					return true
 				}
 			}
@@ -15561,7 +15598,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 			siteCanReachEval = computeTemplatesReachingEval(siteDefs)
 		}
 		for _, eb := range site.evalBodies {
-			if evalBodySetsGOFLAGS(eb, site.envs, site.overflow, true) {
+			if evalBodySetsGOFLAGS(eb, site.envs, siteDefs, site.overflow, true) {
 				return true, totalSteps()
 			}
 		}
@@ -15580,7 +15617,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 			queue = queue[1:]
 			if cur.isPattern {
 				for _, bodyLine := range unresolvedDefineLines {
-					if bodyLineSetsGOFLAGS(bodyLine, site.envs, site.overflow, site.checkShellExport) {
+					if bodyLineSetsGOFLAGS(bodyLine, site.envs, siteDefs, site.overflow, site.checkShellExport) {
 						return true, totalSteps()
 					}
 				}
@@ -15639,12 +15676,12 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 			perTemplateCount[cur.name]++
 			for _, eb := range def.singleEvalBodies {
 				substEB := substituteMakeCallArgs(eb, cur.args)
-				if evalBodySetsGOFLAGS(substEB, site.envs, site.overflow, true) {
+				if evalBodySetsGOFLAGS(substEB, site.envs, siteDefs, site.overflow, true) {
 					return true, totalSteps()
 				}
 				ebCalls, ebNested, ebDyn := scanMakeTemplateInvocationsEx(substEB, false, true, true, site.envs, site.overflow, &t2.steps)
 				for _, neb := range ebNested {
-					if evalBodySetsGOFLAGS(neb, site.envs, site.overflow, true) {
+					if evalBodySetsGOFLAGS(neb, site.envs, siteDefs, site.overflow, true) {
 						return true, totalSteps()
 					}
 				}
@@ -15666,12 +15703,12 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 				if !cur.fromValue {
 					for _, eb := range def.doubleEvalBodies {
 						substEB := substituteMakeCallArgs(strings.ReplaceAll(eb, "$$", "$"), cur.args)
-						if evalBodySetsGOFLAGS(substEB, site.envs, site.overflow, true) {
+						if evalBodySetsGOFLAGS(substEB, site.envs, siteDefs, site.overflow, true) {
 							return true, totalSteps()
 						}
 						ebCalls, ebNested, ebDyn := scanMakeTemplateInvocationsEx(substEB, false, true, true, site.envs, site.overflow, &t2.steps)
 						for _, neb := range ebNested {
-							if evalBodySetsGOFLAGS(neb, site.envs, site.overflow, true) {
+							if evalBodySetsGOFLAGS(neb, site.envs, siteDefs, site.overflow, true) {
 								return true, totalSteps()
 							}
 						}
@@ -15709,6 +15746,14 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 					if bt.inDeadBranch() {
 						continue
 					}
+					if bt.overflow {
+						for _, pl := range preLines {
+							if !strings.HasPrefix(pl, "\t") && strings.Contains(stripUnescapedMakeComment(pl), "$") {
+								t2.steps += bt.steps
+								return true, totalSteps()
+							}
+						}
+					}
 					evalLines := expandEvalTemplatePostPassLines(preLines, &bt)
 					curEnvs := bt.envs()
 					for _, substLine := range evalLines {
@@ -15722,7 +15767,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 								return true, totalSteps()
 							}
 							if (strings.Contains(trimmedSubst, "$(") || strings.Contains(trimmedSubst, "${")) &&
-								evalBodySetsGOFLAGS(trimmedSubst, curEnvs, bt.overflow, false) {
+								evalBodySetsGOFLAGSWithBT(trimmedSubst, &bt, false) {
 								t2.steps += bt.steps
 								return true, totalSteps()
 							}
@@ -15735,7 +15780,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 									}
 								}
 							}
-						} else if bodyLineSetsGOFLAGS(substLine, curEnvs, bt.overflow, site.checkShellExport) {
+						} else if bodyLineSetsGOFLAGS(substLine, curEnvs, siteDefs, bt.overflow, site.checkShellExport) {
 							t2.steps += bt.steps
 							return true, totalSteps()
 						}
@@ -15752,7 +15797,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 					substLine := substituteMakeCallArgs(strings.ReplaceAll(bodyLine, "$$", "$"), cur.args)
 					subCalls, subEvalBodies, subDyn := scanMakeTemplateInvocationsEx(substLine, cur.inEval, true, cur.inEval, site.envs, site.overflow, &t2.steps)
 					for _, eb := range subEvalBodies {
-						if evalBodySetsGOFLAGS(eb, site.envs, site.overflow, true) {
+						if evalBodySetsGOFLAGS(eb, site.envs, siteDefs, site.overflow, true) {
 							return true, totalSteps()
 						}
 					}
@@ -15786,7 +15831,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 					substLine := substituteMakeCallArgs(strings.ReplaceAll(bodyLine, "$$", "$"), cur.args)
 					subCalls, subEvalBodies, subDyn := scanMakeTemplateInvocationsEx(substLine, cur.inEval, true, cur.inEval, site.envs, site.overflow, &t2.steps)
 					for _, eb := range subEvalBodies {
-						if evalBodySetsGOFLAGS(eb, site.envs, site.overflow, true) {
+						if evalBodySetsGOFLAGS(eb, site.envs, siteDefs, site.overflow, true) {
 							return true, totalSteps()
 						}
 					}
@@ -18861,20 +18906,112 @@ func shellRawTokenHasLiveExpansion(raw string) bool {
 	return false
 }
 
+func isBashPureLengthParamExpr(expr string) bool {
+	if expr == "" || expr[0] != '#' {
+		return false
+	}
+	rest := expr[1:]
+	if rest == "" || rest == "@" || rest == "*" {
+		return true
+	}
+	// Positional digit (`${#1}`) or scalar variable (`${#var}`) or array
+	// element/length (`${#items[@]}`, `${#items[*]}`, `${#items[0]}`).
+	if rest[0] >= '0' && rest[0] <= '9' {
+		for i := 1; i < len(rest); i++ {
+			if rest[i] < '0' || rest[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	nameEnd := 0
+	for nameEnd < len(rest) {
+		c := rest[nameEnd]
+		isLetter := c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		isDigit := c >= '0' && c <= '9'
+		if (nameEnd == 0 && !isLetter) || (!isLetter && !isDigit) {
+			break
+		}
+		nameEnd++
+	}
+	if nameEnd == 0 {
+		return false
+	}
+	if nameEnd == len(rest) {
+		return true
+	}
+	if rest[nameEnd] == '[' && rest[len(rest)-1] == ']' {
+		depth := 0
+		for i := nameEnd; i < len(rest); i++ {
+			switch rest[i] {
+			case '[':
+				depth++
+			case ']':
+				depth--
+				if depth == 0 && i != len(rest)-1 {
+					return false
+				}
+			}
+		}
+		return depth == 0
+	}
+	return false
+}
+
+func isBashSingleWordBangParamExpr(expr string) bool {
+	if expr == "" || expr[0] != '!' {
+		return false
+	}
+	rest := expr[1:]
+	// Verified in GNU Bash: `${!#}` expands to the literal last positional
+	// parameter (always 1 word, even if its value is `arr[@]`).
+	if rest == "#" {
+		return true
+	}
+	// `${!items[*]}` and `${!prefix_*}` join matching keys/names with IFS[0]
+	// into a single word when double-quoted.
+	if name, ok := strings.CutSuffix(rest, "[*]"); ok && isValidShellVarIdent(name) {
+		return true
+	}
+	if prefix, ok := strings.CutSuffix(rest, "*"); ok && isValidShellVarIdent(prefix) {
+		return true
+	}
+	return false
+}
+
 // shellDoubleQuotedParamCanExpandMultiWord reports whether the interior `expr`
 // of a double-quoted Bash parameter expansion `"${expr}"` can expand to 0 or
-// >= 2 words. Length operators (`${#items[@]}`, `${#@}`, `${#*}`) and `*`-joined
-// forms (`${items[*]}`, `${!items[*]}`, `${!prefix_*}`, `${*}`) always yield a
-// single word; positional `@` forms (`${@}`, `${@:2}`, `${@@Q}`, `${@:-x}`),
-// array `[@]` forms (`${arr[@]}`, `${arr[@]:1}`, `${!arr[@]}`, `${arr[@]/a/b}`),
-// and prefix-name `@` forms (`${!prefix_@}`) can expand to 0 or >= 2 words.
+// >= 2 words, recursively inspecting nested `${...}` and `$@` expansions inside
+// modifiers (e.g. `"${unset_v:-"${!r@}"}"`, `"${#:+"$@"}"`). Pure length forms
+// (`${#items[@]}`, `${#@}`, `${#*}`), `*`-joined forms (`${items[*]}`,
+// `${!items[*]}`, `${!prefix_*}`, `${*}`), and `${!#}` always yield 1 word;
+// positional `@` forms, array `[@]` targets, indirect `${!ref}` / `${!1}`,
+// prefix-name `${!prefix_@}`, and nested multi-word expressions return true.
 func shellDoubleQuotedParamCanExpandMultiWord(expr string) bool {
+	return shellDoubleQuotedParamCanExpandMultiWordDepth(expr, 0)
+}
+
+func shellDoubleQuotedParamCanExpandMultiWordDepth(expr string, depth int) bool {
 	if expr == "" {
 		return false
 	}
+	if depth > 16 {
+		return true
+	}
 	if expr[0] == '#' {
-		// `${#...}` is always a decimal character/element length (exactly 1 word).
-		return false
+		if isBashPureLengthParamExpr(expr) {
+			return false
+		}
+		// Operator-modified `$#` (e.g. `${#:+"$@"}`, `${#+"$@"}`): scan the
+		// operator tail recursively below.
+	}
+	if expr[0] == '!' {
+		if isBashSingleWordBangParamExpr(expr) {
+			return false
+		}
+		// Indirect (`${!ref}`, `${!1}`), array keys (`${!arr[@]}`), prefix names
+		// (`${!prefix_@}`), or operator-modified `!` forms can expand to multiple words.
+		return true
 	}
 	if expr == "@" {
 		return true
@@ -18882,14 +19019,122 @@ func shellDoubleQuotedParamCanExpandMultiWord(expr string) bool {
 	if len(expr) > 1 && expr[0] == '@' && strings.ContainsRune(":/#%^,@-+?=", rune(expr[1])) {
 		return true
 	}
-	if expr[0] == '!' && strings.HasSuffix(expr, "@") {
+	// Check whether the outer parameter target itself is an array `name[@]`.
+	nameEnd := 0
+	for nameEnd < len(expr) {
+		c := expr[nameEnd]
+		isLetter := c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		isDigit := c >= '0' && c <= '9'
+		if (nameEnd == 0 && !isLetter) || (!isLetter && !isDigit) {
+			break
+		}
+		nameEnd++
+	}
+	if nameEnd > 0 && strings.HasPrefix(expr[nameEnd:], "[@]") {
 		return true
 	}
-	if strings.Contains(expr, "[@]") {
-		return true
-	}
-	if strings.Contains(expr, "$@") || strings.Contains(expr, "${@") {
-		return true
+	// Recursively inspect any nested `${...}` or `$@` inside modifiers (e.g.
+	// `${unset_v:-"${!r@}"}`, `${unset_v:-${!r@}}`, `${#:+"$@"}`), while keeping
+	// nested pure lengths like `${unset_v:-"${#items[@]}"}` single-word.
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(expr); i++ {
+		c := expr[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if c == '"' {
+				inDouble = false
+				continue
+			}
+			if c == '\\' && i+1 < len(expr) && strings.ContainsRune(`"$\`+"`", rune(expr[i+1])) {
+				escaped = true
+				continue
+			}
+		} else {
+			switch c {
+			case '\\':
+				escaped = true
+				continue
+			case '\'':
+				inSingle = true
+				continue
+			case '"':
+				inDouble = true
+				continue
+			}
+		}
+		if c == '$' && i+1 < len(expr) {
+			next := expr[i+1]
+			if next == '@' {
+				return true
+			}
+			if next == '{' {
+				subDepth := 1
+				j := i + 2
+				pSingle, pDouble, pEsc := false, false, false
+				closeIdx := -1
+				for j < len(expr) {
+					ch := expr[j]
+					if pEsc {
+						pEsc = false
+						j++
+						continue
+					}
+					if pSingle {
+						if ch == '\'' {
+							pSingle = false
+						}
+						j++
+						continue
+					}
+					if pDouble {
+						if ch == '"' {
+							pDouble = false
+						} else if ch == '\\' && j+1 < len(expr) && strings.ContainsRune(`"$\`+"`", rune(expr[j+1])) {
+							pEsc = true
+						}
+						j++
+						continue
+					}
+					switch ch {
+					case '\\':
+						pEsc = true
+					case '\'':
+						pSingle = true
+					case '"':
+						pDouble = true
+					case '{':
+						subDepth++
+					case '}':
+						subDepth--
+						if subDepth == 0 {
+							closeIdx = j
+						}
+					}
+					if closeIdx >= 0 {
+						break
+					}
+					j++
+				}
+				if closeIdx < 0 {
+					return true
+				}
+				if shellDoubleQuotedParamCanExpandMultiWordDepth(expr[i+2:closeIdx], depth+1) {
+					return true
+				}
+				i = closeIdx
+			}
+		}
 	}
 	return false
 }
@@ -33725,6 +33970,156 @@ func TestIssue262MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name:   "top_level_pipeline_assigning_same_known_ifs_exit_colon_rejected",
 				script: "IFS=:\necho hi | IFS=:\nrun() { $1; }\nrun 'exit:0'\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+		} {
+			ok, err := activeShellHasMatchingGoTest(tc.script, pred)
+			if err != nil {
+				t.Fatalf("%s unexpected error: %v", tc.name, err)
+			}
+			if ok {
+				t.Fatalf("%s failed open (expected rejection)", tc.name)
+			}
+		}
+	})
+
+	t.Run("make_overflow_fail_closed_eval_body_tracker_and_shell_nested_indirect_params_zero_arg_prefix", func(t *testing.T) {
+		// Overflow fail-closed across recipe override, target-specific GOFLAGS,
+		// and evaluated prerequisite edges when a template overflows 64 states
+		// (7 independent conditionals = 128 states) before an unexpanded `$` line.
+		var sevenConds strings.Builder
+		for idx := 1; idx <= 7; idx++ {
+			fmt.Fprintf(&sevenConds, "ifdef F%d\noverride V%d := 1\nendif\n", idx, idx)
+		}
+		mfOvRecipe := "override emit = $(1): ; @echo HIJACKED\ndefine TPL\n" + sevenConds.String() + "$(eval $(call emit,test))\nendef\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(value TPL))\n"
+		if got, _ := makefileTargetRecipeLines(mfOvRecipe, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+			t.Fatalf("overflowed template unexpanded $(eval $(call emit,test)) failed open: got=%v", got)
+		}
+
+		mfOvGoflagsDirect := "override set_gf = $(1): export GOFLAGS := -short\ndefine TPL\n" + sevenConds.String() + "$(call set_gf,test)\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if !makefileSetsGOFLAGSForTarget(mfOvGoflagsDirect, "test") {
+			t.Fatal("overflowed template unexpanded $(call set_gf,test) GOFLAGS failed open")
+		}
+		mfOvGoflagsEval := "override set_gf = $(1): export GOFLAGS := -short\ndefine TPL\n" + sevenConds.String() + "$(eval $(call set_gf,test))\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if !makefileSetsGOFLAGSForTarget(mfOvGoflagsEval, "test") {
+			t.Fatal("overflowed template unexpanded $(eval $(call set_gf,test)) GOFLAGS failed open")
+		}
+		mfOvPrereq := "ci: export GOFLAGS := -short\noverride add_dep = $(1): $(2)\ndefine TPL\n" + sevenConds.String() + "$(call add_dep,ci,test)\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if !makefileSetsGOFLAGSForTarget(mfOvPrereq, "test") {
+			t.Fatal("overflowed template unexpanded $(call add_dep,ci,test) prereq GOFLAGS failed open")
+		}
+
+		// evalBodySetsGOFLAGS uses evalBranchTracker + siteDefs so both direct
+		// `$(eval $(call check_target,fmt): export GOFLAGS := -short)` and
+		// deferred `$$(eval $$(call check_target,fmt): export GOFLAGS := -short)`
+		// resolve to `fmt-check` instead of falsely flagging `test`.
+		mfEvalBodyDirectSafe := "override check_target = $(1)-check\n$(eval $(call check_target,fmt): export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if makefileSetsGOFLAGSForTarget(mfEvalBodyDirectSafe, "test") {
+			t.Fatal("direct $(eval $(call check_target,fmt): export GOFLAGS := -short) falsely flagged test")
+		}
+		mfEvalBodyDeferredSafe := "override check_target = $(1)-check\ndefine WRAP\n$$(eval $$(call check_target,fmt): export GOFLAGS := -short)\nendef\n$(eval $(WRAP))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if makefileSetsGOFLAGSForTarget(mfEvalBodyDeferredSafe, "test") {
+			t.Fatal("deferred $$(eval $$(call check_target,fmt): export GOFLAGS := -short) falsely flagged test")
+		}
+		// Negative controls for evalBodySetsGOFLAGS.
+		mfEvalBodyDirectReject := "override check_target = $(1)\n$(eval $(call check_target,test): export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if !makefileSetsGOFLAGSForTarget(mfEvalBodyDirectReject, "test") {
+			t.Fatal("direct $(eval $(call check_target,test): export GOFLAGS := -short) failed open")
+		}
+		mfEvalBodyDeferredReject := "override check_target = $(1)\ndefine WRAP\n$$(eval $$(call check_target,test): export GOFLAGS := -short)\nendef\n$(eval $(WRAP))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if !makefileSetsGOFLAGSForTarget(mfEvalBodyDeferredReject, "test") {
+			t.Fatal("deferred $$(eval $$(call check_target,test): export GOFLAGS := -short) failed open")
+		}
+
+		// Recursive nested & indirect double-quoted `${...}` unit assertions.
+		for _, multiTok := range []string{
+			`"${unset_v:-"${!r@}"}"`,
+			`"${unset_v:-${!r@}}"`,
+			`"${!ref}"`,
+			`"${!1}"`,
+			`"${#:+"$@"}"`,
+			`"${#+"$@"}"`,
+		} {
+			if !shellRawTokenCanExpandMultiWord(multiTok) {
+				t.Fatalf("multi-word token %s missed", multiTok)
+			}
+		}
+		for _, singleTok := range []string{
+			`"${unset_v:-"${#items[@]}"}"`,
+			`"${unset_v:-${#items[@]}}"`,
+			`"${!#}"`,
+			`"${#:+ok}"`,
+		} {
+			if shellRawTokenCanExpandMultiWord(singleTok) {
+				t.Fatalf("single-word token %s falsely flagged as multi-word", singleTok)
+			}
+		}
+
+		// Direct unit assertion pinning 0-arg wrapper prefix preservation.
+		fwd0 := shellPositionalForward{
+			head:                 "$@",
+			bypassWrapper:        "command",
+			bypassPrefixWords:    []string{"-p"},
+			bypassPrefixRawWords: []string{"-p"},
+		}
+		fwdWords, _, bw, bwArgs, bwRawArgs, unknownSplit := resolveShellPositionalForwardWithRawIFS(fwd0, nil, nil, defaultShellIFS)
+		if unknownSplit || len(fwdWords) != 0 || bw != "command" || !slices.Equal(bwArgs, []string{"-p"}) || !slices.Equal(bwRawArgs, []string{"-p"}) {
+			t.Fatalf("0-arg bypass prefix mismatch: words=%v bw=%q bwArgs=%v bwRawArgs=%v unknown=%v", fwdWords, bw, bwArgs, bwRawArgs, unknownSplit)
+		}
+
+		pred := isMakefileTestGoTest
+		// Positive controls: nested length `"${unset_v:-"${#items[@]}"}"` and `"${!#}"`
+		// are single-word in Bash and keep `rc` intact.
+		for _, tc := range []struct {
+			name   string
+			script string
+		}{
+			{
+				name:   "nested_hash_items_at_in_default_modifier_single_word_accepted",
+				script: "items=(one two)\ncleanup() { rc=$?; printf '%s%n' \"${unset_v:-\"${#items[@]}\"}\" size >/dev/null; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "bang_hash_last_positional_single_word_accepted",
+				script: "cleanup() { rc=$?; printf '%s%n' \"${!#}\" size >/dev/null; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+		} {
+			ok, err := activeShellHasMatchingGoTest(tc.script, pred)
+			if err != nil {
+				t.Fatalf("%s unexpected error: %v", tc.name, err)
+			}
+			if !ok {
+				t.Fatalf("%s falsely rejected valid script", tc.name)
+			}
+		}
+
+		// Reject cases: nested `${!r@}`, indirect `${!ref}` / `${!1}`, operator-modified
+		// `${#:+"$@"}`, and 0-arg `command -p "$@"` dispatching `-p` via `command() { "$1"; }`.
+		for _, tc := range []struct {
+			name   string
+			script string
+		}{
+			{
+				name:   "nested_quoted_bang_prefix_at_clobbers_rc_rejected",
+				script: "r0=1\ncleanup() { rc=$?; printf '%.0s%n' \"${unset_v:-\"${!r@}\"}\" >/dev/null; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "nested_unquoted_bang_prefix_at_clobbers_rc_rejected",
+				script: "r0=1\ncleanup() { rc=$?; printf '%.0s%n' \"${unset_v:-${!r@}}\" >/dev/null; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "indirect_bang_ref_array_at_clobbers_rc_rejected",
+				script: "arr=(a b)\nref='arr[@]'\ncleanup() { rc=$?; printf '%.0s%.0s%n' \"${!ref}\" rc >/dev/null; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "indirect_bang_positional_1_array_at_clobbers_rc_rejected",
+				script: "arr=(a b)\nhelper() { printf '%.0s%.0s%n' \"${!1}\" rc >/dev/null; }\ncleanup() { rc=$?; helper 'arr[@]'; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "hash_alt_modifier_with_at_clobbers_rc_rejected",
+				script: "helper() { printf '%.0s%n' \"${#:+\"$@\"}\" >/dev/null; }\ncleanup() { rc=$?; helper a rc; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "zero_arg_command_dash_p_forwarder_invokes_dash_p_func_via_dollar1_rejected",
+				script: "-p() { exec true; }\ncommand() { \"$1\"; }\nrun() { command -p \"$@\"; }\nrun\ngo test -race -cover -count=1 -timeout=25m ./...\n",
 			},
 		} {
 			ok, err := activeShellHasMatchingGoTest(tc.script, pred)
