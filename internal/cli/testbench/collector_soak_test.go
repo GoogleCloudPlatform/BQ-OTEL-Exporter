@@ -77164,6 +77164,353 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			)
 		})
 	})
+
+	t.Run("round21_review_regressions", func(t *testing.T) {
+		t.Run("blocking1_oracle_oci_local_bequeath_passwords", func(t *testing.T) {
+			jsonCases := []struct {
+				name string
+				in   string
+				want string
+			}{
+				{
+					name: "json_uri_oci_bequeath_unquoted_slash_at",
+					in:   `{"level":"warn","uri":"jdbc:oracle:oci:reader/SecretPass47/@"}`,
+					want: `{"level":"warn","uri":"jdbc:oracle:oci:reader/[REDACTED]/@"}`,
+				},
+				{
+					name: "json_uri_oci8_bequeath_unquoted_at",
+					in:   `{"level":"warn","uri":"jdbc:oracle:oci8:reader/SecretPass47@"}`,
+					want: `{"level":"warn","uri":"jdbc:oracle:oci8:reader/[REDACTED]@"}`,
+				},
+				{
+					name: "json_uri_oci_bequeath_quoted_password_slash_at",
+					in:   `{"level":"warn","uri":"jdbc:oracle:oci:reader/\"Fixture Pass47\"/@"}`,
+					want: `{"level":"warn","uri":"jdbc:oracle:oci:reader/\"[REDACTED]\"/@"}`,
+				},
+				{
+					name: "json_msg_oci_bequeath_nested_quoted_password_slash_at",
+					in:   `{"level":"warn","msg":"uri=\"jdbc:oracle:oci:reader/\\\"Fixture Pass47\\\"/@\" component=bq"}`,
+					want: `{"level":"warn","msg":"uri=\"jdbc:oracle:oci:reader/\\\"[REDACTED]\\\"/@\" component=bq"}`,
+				},
+				{
+					name: "json_msg_oci_bequeath_unquoted_slash_at",
+					in:   `{"level":"warn","msg":"uri=\"jdbc:oracle:oci:reader/SecretPass47/@\" component=bq"}`,
+					want: `{"level":"warn","msg":"uri=\"jdbc:oracle:oci:reader/[REDACTED]/@\" component=bq"}`,
+				},
+			}
+			var jsonIn, jsonWant strings.Builder
+			for _, tc := range jsonCases {
+				got := sanitizeCollectorDiagnosticsWithExporterID(tc.in, nil, nil)
+				if got != tc.want {
+					t.Fatalf("%s:\ngot:  %q\nwant: %q", tc.name, got, tc.want)
+				}
+				if !json.Valid([]byte(got)) {
+					t.Fatalf("%s: sanitized JSON invalid: %s", tc.name, got)
+				}
+				jsonIn.WriteString(tc.in)
+				jsonIn.WriteByte('\n')
+				jsonWant.WriteString(tc.want)
+				jsonWant.WriteByte('\n')
+			}
+			assertExactParity(
+				t,
+				"oracle_oci_bequeath_unquoted_and_quoted_passwords_masked_while_external_auth_preserved",
+				`level=warn uri="jdbc:oracle:oci:reader/SecretPass47/@" component=bq`+"\n"+
+					`level=warn uri='jdbc:oracle:oci:reader/SecretPass47/@' component=bq`+"\n"+
+					`level=warn uri=jdbc:oracle:oci:reader/SecretPass47/@ component=bq`+"\n"+
+					`level=warn uri=jdbc:oracle:oci:reader/SecretPass47/@`+"\n"+
+					`level=warn uri="jdbc:oracle:oci8:reader/SecretPass47/@" component=bq`+"\n"+
+					`level=warn uri="jdbc:oracle:oci:reader/SecretPass47@" component=bq`+"\n"+
+					`level=warn uri="jdbc:oracle:oci:reader/Sec@ret47/@" component=bq`+"\n"+
+					`level=warn uri='jdbc:oracle:oci:reader/"Fixture Pass47"/@' component=bq`+"\n"+
+					`level=warn uri='jdbc:oracle:oci:reader/"Fixture Pass47"@' component=bq`+"\n"+
+					`level=warn uri="jdbc:oracle:oci:reader/\"Fixture Pass47\"/@" component=bq`+"\n"+
+					`level=warn uri='jdbc:oracle:oci:"sys as sysdba"/"Fixture Pass47"/@' component=bq`+"\n"+
+					`level=warn uri="jdbc:oracle:oci:sys as sysdba/SecretPass47/@" component=bq`+"\n"+
+					`level=warn msg='uri=jdbc:oracle:oci:reader/SecretPass47/@' component=bq`+"\n"+
+					`level=info uri="jdbc:oracle:oci:/@" component=bq`+"\n"+
+					`level=info uri="jdbc:oracle:oci:reader//@" component=bq`+"\n"+
+					jsonIn.String(),
+				`level=warn uri="jdbc:oracle:oci:reader/[REDACTED]/@" component=bq`+"\n"+
+					`level=warn uri='jdbc:oracle:oci:reader/[REDACTED]/@' component=bq`+"\n"+
+					`level=warn uri=jdbc:oracle:oci:reader/[REDACTED]/@ component=bq`+"\n"+
+					`level=warn uri=jdbc:oracle:oci:reader/[REDACTED]/@`+"\n"+
+					`level=warn uri="jdbc:oracle:oci8:reader/[REDACTED]/@" component=bq`+"\n"+
+					`level=warn uri="jdbc:oracle:oci:reader/[REDACTED]@" component=bq`+"\n"+
+					`level=warn uri="jdbc:oracle:oci:reader/[REDACTED]/@" component=bq`+"\n"+
+					`level=warn uri='jdbc:oracle:oci:reader/"[REDACTED]"/@' component=bq`+"\n"+
+					`level=warn uri='jdbc:oracle:oci:reader/"[REDACTED]"@' component=bq`+"\n"+
+					`level=warn uri="jdbc:oracle:oci:reader/\"[REDACTED]\"/@" component=bq`+"\n"+
+					`level=warn uri='jdbc:oracle:oci:"sys as sysdba"/"[REDACTED]"/@' component=bq`+"\n"+
+					`level=warn uri="jdbc:oracle:oci:sys as sysdba/[REDACTED]/@" component=bq`+"\n"+
+					`level=warn msg='uri=jdbc:oracle:oci:reader/[REDACTED]/@' component=bq`+"\n"+
+					`level=info uri="jdbc:oracle:oci:/@" component=bq`+"\n"+
+					`level=info uri="jdbc:oracle:oci:reader//@" component=bq`+"\n"+
+					strings.TrimRight(jsonWant.String(), "\n"),
+			)
+		})
+
+		t.Run("blocking2_credential_prompt_events_veto_sibling_counters", func(t *testing.T) {
+			jsonCases := []struct {
+				name string
+				in   string
+				want string
+			}{
+				{
+					name: "json_prompt_for_token_vetoes_tokens_remaining_in_msg",
+					in:   `{"event":"prompt_for_token","tokens_remaining":2,"msg":"código de verificación enviado tokens=482731"}`,
+					want: `{"event":"prompt_for_token","tokens_remaining":2,"msg":"código de verificación enviado tokens=[REDACTED]"}`,
+				},
+				{
+					name: "json_tokens_remaining_before_prompt_for_token_vetoed_in_msg",
+					in:   `{"tokens_remaining":2,"event":"prompt_for_token","msg":"tokens=482731"}`,
+					want: `{"tokens_remaining":2,"event":"prompt_for_token","msg":"tokens=[REDACTED]"}`,
+				},
+				{
+					name: "json_prompt_for_token_string_tokens_redacted",
+					in:   `{"event":"prompt_for_token","tokens_remaining":2,"msg":"código de verificación enviado","tokens":"482731"}`,
+					want: `{"event":"prompt_for_token","tokens_remaining":2,"msg":"código de verificación enviado","tokens":"[REDACTED]"}`,
+				},
+				{
+					name: "json_embedded_prompt_for_token_in_msg_vetoes_tokens_remaining",
+					in:   `{"tokens_remaining":2,"msg":"event=prompt_for_token tokens=482731"}`,
+					want: `{"tokens_remaining":2,"msg":"event=prompt_for_token tokens=[REDACTED]"}`,
+				},
+				{
+					name: "json_llm_usage_with_tokens_remaining_preserved",
+					in:   `{"event":"llm_usage","tokens_remaining":2,"msg":"tokens=482731"}`,
+					want: `{"event":"llm_usage","tokens_remaining":2,"msg":"tokens=482731"}`,
+				},
+			}
+			var jsonIn, jsonWant strings.Builder
+			for _, tc := range jsonCases {
+				got := sanitizeCollectorDiagnosticsWithExporterID(tc.in, nil, nil)
+				if got != tc.want {
+					t.Fatalf("%s:\ngot:  %q\nwant: %q", tc.name, got, tc.want)
+				}
+				if !json.Valid([]byte(got)) {
+					t.Fatalf("%s: sanitized JSON invalid: %s", tc.name, got)
+				}
+				jsonIn.WriteString(tc.in)
+				jsonIn.WriteByte('\n')
+				jsonWant.WriteString(tc.want)
+				jsonWant.WriteByte('\n')
+			}
+			assertExactParity(
+				t,
+				"credential_prompt_and_verification_events_veto_sibling_accounting_counters_while_llm_accounting_preserved",
+				`event=prompt_for_token tokens_remaining=2 msg="código de verificación enviado" tokens=482731`+"\n"+
+					`tokens_remaining=2 event=prompt_for_token tokens=482731`+"\n"+
+					`event=token_used tokens_remaining=2 tokens=482731`+"\n"+
+					`event=request_token prompt_tokens=10 tokens=482731`+"\n"+
+					`event=verify_user tokens_remaining=2 tokens=482731`+"\n"+
+					`action=confirm_email total_tokens=5 tokens=482731`+"\n"+
+					`event=prompt_user_factor tokens_remaining=2 tokens=482731`+"\n"+
+					`event=llm_usage tokens_remaining=2 tokens=482731`+"\n"+
+					`event=prompt_tokens_counted tokens_remaining=2 tokens=482731`+"\n"+
+					`event=rate_limit_budget tokens_remaining=2 tokens=100`+"\n"+
+					`event=request_completed prompt_tokens=10 completion_tokens=20 tokens=30`+"\n"+
+					`event=prompt_completed prompt_tokens=10 completion_tokens=20 tokens=30`+"\n"+
+					jsonIn.String(),
+				`event=prompt_for_token tokens_remaining=2 msg="código de verificación enviado" tokens=[REDACTED]`+"\n"+
+					`tokens_remaining=2 event=prompt_for_token tokens=[REDACTED]`+"\n"+
+					`event=token_used tokens_remaining=2 tokens=[REDACTED]`+"\n"+
+					`event=request_token prompt_tokens=10 tokens=[REDACTED]`+"\n"+
+					`event=verify_user tokens_remaining=2 tokens=[REDACTED]`+"\n"+
+					`action=confirm_email total_tokens=5 tokens=[REDACTED]`+"\n"+
+					`event=prompt_user_factor tokens_remaining=2 tokens=[REDACTED]`+"\n"+
+					`event=llm_usage tokens_remaining=2 tokens=482731`+"\n"+
+					`event=prompt_tokens_counted tokens_remaining=2 tokens=482731`+"\n"+
+					`event=rate_limit_budget tokens_remaining=2 tokens=100`+"\n"+
+					`event=request_completed prompt_tokens=10 completion_tokens=20 tokens=30`+"\n"+
+					`event=prompt_completed prompt_tokens=10 completion_tokens=20 tokens=30`+"\n"+
+					strings.TrimRight(jsonWant.String(), "\n"),
+			)
+		})
+
+		t.Run("blocking3_servlet_matrix_params_on_verification_paths", func(t *testing.T) {
+			jsonCases := []struct {
+				name string
+				in   string
+				want string
+			}{
+				{
+					name: "json_uri_verify_code_with_jsessionid",
+					in:   `{"uri":"https://app.example/verify/762015;jsessionid=ReviewSession42"}`,
+					want: `{"uri":"https://app.example/verify/[REDACTED];jsessionid=[REDACTED]"}`,
+				},
+				{
+					name: "json_uri_verify_code_with_unicode_semicolon_jsessionid",
+					in:   `{"uri":"https://app.example/verify/762015\u003bjsessionid=ReviewSession42"}`,
+					want: `{"uri":"https://app.example/verify/[REDACTED]\u003bjsessionid=[REDACTED]"}`,
+				},
+				{
+					name: "json_msg_verify_code_with_jsessionid",
+					in:   `{"msg":"redirect uri=\"https://app.example/verify/762015;jsessionid=ReviewSession42\" status=302"}`,
+					want: `{"msg":"redirect uri=\"https://app.example/verify/[REDACTED];jsessionid=[REDACTED]\" status=302"}`,
+				},
+			}
+			var jsonIn, jsonWant strings.Builder
+			for _, tc := range jsonCases {
+				got := sanitizeCollectorDiagnosticsWithExporterID(tc.in, nil, nil)
+				if got != tc.want {
+					t.Fatalf("%s:\ngot:  %q\nwant: %q", tc.name, got, tc.want)
+				}
+				if !json.Valid([]byte(got)) {
+					t.Fatalf("%s: sanitized JSON invalid: %s", tc.name, got)
+				}
+				jsonIn.WriteString(tc.in)
+				jsonIn.WriteByte('\n')
+				jsonWant.WriteString(tc.want)
+				jsonWant.WriteByte('\n')
+			}
+			assertExactParity(
+				t,
+				"servlet_jsessionid_matrix_params_on_verify_segments_mask_both_code_and_session_while_benign_matrix_preserved",
+				`level=info uri=https://app.example/verify/762015;jsessionid=ReviewSession42 component=bq`+"\n"+
+					`level=info uri="https://app.example/verify/762015;jsessionid=ReviewSession42" component=bq`+"\n"+
+					`level=info uri="https://app.example/verify;jsessionid=ReviewSession42/762015" component=bq`+"\n"+
+					`level=info uri="https://app.example/verify/762015;foo=bar;jsessionid=ReviewSession42" component=bq`+"\n"+
+					`level=info uri="https://app.example/verify/762015;foo=bar" component=bq`+"\n"+
+					`level=info uri="https://app.example/verify/reader@example.invalid:1tXyZ2:AbCdEfGhIjKlMnOpQrStUv;jsessionid=ReviewSession42" component=bq`+"\n"+
+					`level=info redirect https://app.example/verify/762015;jsessionid=ReviewSession42 component=bq`+"\n"+
+					`level=info uri="https://app.example/verify/762015%3Bjsessionid=ReviewSession42" component=bq`+"\n"+
+					`level=info uri="https://app.example/docs/overview;v=2" component=bq`+"\n"+
+					`level=info uri="https://app.example/api/v1/items;sort=asc" component=bq`+"\n"+
+					`level=info uri="/orders;jsessionid=ReviewSession42/items" component=bq`+"\n"+
+					jsonIn.String(),
+				`level=info uri=https://app.example/verify/[REDACTED];jsessionid=[REDACTED] component=bq`+"\n"+
+					`level=info uri="https://app.example/verify/[REDACTED];jsessionid=[REDACTED]" component=bq`+"\n"+
+					`level=info uri="https://app.example/verify;jsessionid=[REDACTED]/[REDACTED]" component=bq`+"\n"+
+					`level=info uri="https://app.example/verify/[REDACTED];foo=bar;jsessionid=[REDACTED]" component=bq`+"\n"+
+					`level=info uri="https://app.example/verify/[REDACTED];foo=bar" component=bq`+"\n"+
+					`level=info uri="https://app.example/verify/[REDACTED];jsessionid=[REDACTED]" component=bq`+"\n"+
+					`level=info redirect https://app.example/verify/[REDACTED];jsessionid=[REDACTED] component=bq`+"\n"+
+					`level=info uri="https://app.example/verify/[REDACTED]%3Bjsessionid=[REDACTED]" component=bq`+"\n"+
+					`level=info uri="https://app.example/docs/overview;v=2" component=bq`+"\n"+
+					`level=info uri="https://app.example/api/v1/items;sort=asc" component=bq`+"\n"+
+					`level=info uri="/orders;jsessionid=[REDACTED]/items" component=bq`+"\n"+
+					strings.TrimRight(jsonWant.String(), "\n"),
+			)
+		})
+
+		t.Run("blocking4_mixed_case_urlsafe_hmac_signatures_on_signed_links", func(t *testing.T) {
+			jsonIn := `{"uri":"https://app.example/verify/reader@example.invalid:1tXyZ2:AbCd-EfGhIjKl-MnOpQrStUvWx","msg":"uri=\"https://app.example/verify/reader%40example.invalid.1tXyZ2.AbCdEfGh_IjKlMnOpQrStUvWxYz\""}`
+			jsonWant := `{"uri":"https://app.example/verify/[REDACTED]","msg":"uri=\"https://app.example/verify/[REDACTED]\""}`
+			if got := sanitizeCollectorDiagnosticsWithExporterID(jsonIn, nil, nil); got != jsonWant {
+				t.Fatalf("json mixed-case HMAC signed links:\ngot:  %q\nwant: %q", got, jsonWant)
+			} else if !json.Valid([]byte(got)) {
+				t.Fatalf("json mixed-case HMAC signed links invalid JSON: %s", got)
+			}
+			assertExactParity(
+				t,
+				"mixed_case_urlsafe_hmac_with_hyphen_or_underscore_masked_in_both_signed_link_forms_while_lowercase_slugs_preserved",
+				`level=warn authorization=denied response=403 uri="https://app.example/verify/reader@example.invalid:1tXyZ2:AbCd-EfGhIjKl-MnOpQrStUvWx" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/reader%40example.invalid%3A1tXyZ2%3AAbCdEfGh_IjKlMnOpQrStUvWxYz" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://app.example/verify/reader@example.invalid.1tXyZ2.AbCd-EfGhIjKl-MnOpQrStUvWx" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/reader%40example.invalid.1tXyZ2.AbCdEfGh_IjKlMnOpQrStUvWxYz" component=bq`+"\n"+
+					`level=warn authorization=denied response=403 uri="https://app.example/verify/reader%40example.invalid%2E1tXyZ2%2EAbCd-EfGhIjKl_MnOpQrStUvWx" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/user42:1tXyZ2:aBcDeFgH-iJkLmNoPqRsTuVwXyZ" component=bq`+"\n"+
+					jsonIn+"\n"+
+					`level=info status=200 uri="https://app.example/verify/user:account-management" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/step:email-verification" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/alice.smith@sub.corp.example.invalid" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/alice.smith@sub.very-long-domain-name" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/2026-01-01T12:00:00.000Z" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/v1.0:app.min.js" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/urn:oid:1.2.3.4" component=bq`+"\n",
+				`level=warn authorization=[REDACTED] response=403 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
+					`level=warn authorization=[REDACTED] response=403 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/[REDACTED]" component=bq`+"\n"+
+					jsonWant+"\n"+
+					`level=info status=200 uri="https://app.example/verify/user:account-management" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/step:email-verification" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/alice.smith@sub.corp.example.invalid" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/alice.smith@sub.very-long-domain-name" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/2026-01-01T12:00:00.000Z" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/v1.0:app.min.js" component=bq`+"\n"+
+					`level=info status=200 uri="https://app.example/verify/urn:oid:1.2.3.4" component=bq`,
+			)
+		})
+
+		t.Run("blocking5_webhook_subdomain_capability_host_in_structured_uri", func(t *testing.T) {
+			jsonCases := []struct {
+				name string
+				in   string
+				want string
+			}{
+				{
+					name: "json_uri_webhook_subdomain_verify",
+					in:   `{"uri":"https://secretkey.hooks.example.invalid/verify"}`,
+					want: `{"uri":"https://[REDACTED].hooks.example.invalid/verify"}`,
+				},
+				{
+					name: "json_uri_escaped_slashes_webhook_subdomain_verify",
+					in:   `{"uri":"https:\/\/secretkey.hooks.example.invalid\/verify"}`,
+					want: `{"uri":"https:\/\/[REDACTED].hooks.example.invalid\/verify"}`,
+				},
+				{
+					name: "json_msg_webhook_subdomain_verify",
+					in:   `{"msg":"callback uri=\"https://secretkey.hooks.example.invalid/verify\""}`,
+					want: `{"msg":"callback uri=\"https://[REDACTED].hooks.example.invalid/verify\""}`,
+				},
+				{
+					name: "json_uri_root_hooks_verify_preserved",
+					in:   `{"uri":"https://hooks.example.invalid/verify"}`,
+					want: `{"uri":"https://hooks.example.invalid/verify"}`,
+				},
+			}
+			var jsonIn, jsonWant strings.Builder
+			for _, tc := range jsonCases {
+				got := sanitizeCollectorDiagnosticsWithExporterID(tc.in, nil, nil)
+				if got != tc.want {
+					t.Fatalf("%s:\ngot:  %q\nwant: %q", tc.name, got, tc.want)
+				}
+				if !json.Valid([]byte(got)) {
+					t.Fatalf("%s: sanitized JSON invalid: %s", tc.name, got)
+				}
+				jsonIn.WriteString(tc.in)
+				jsonIn.WriteByte('\n')
+				jsonWant.WriteString(tc.want)
+				jsonWant.WriteByte('\n')
+			}
+			assertExactParity(
+				t,
+				"webhook_subdomain_capability_hosts_redacted_in_structured_uris_and_plain_urls_while_root_static_hooks_preserved",
+				`level=info uri=https://secretkey.hooks.example.invalid/verify component=bq`+"\n"+
+					`level=info uri="https://secretkey.hooks.example.invalid/verify" component=bq`+"\n"+
+					`level=info uri="https://secretkey.hooks.example.invalid" component=bq`+"\n"+
+					`level=info uri="https://secretkey.hooks.example.invalid:8443/verify" component=bq`+"\n"+
+					`level=info uri="https://team.secretkey.callback.example.invalid/status" component=bq`+"\n"+
+					`level=info uri="https://secretkey.hooks.example.invalid/v1/AbCdEfGh12345678" component=bq`+"\n"+
+					`level=info uri="https://secretkey.hooks.example.invalid/verify?token=abc12345" component=bq`+"\n"+
+					`level=info callback https://secretkey.hooks.example.invalid/verify ok`+"\n"+
+					`level=info uri="https://hooks.example.invalid/verify" component=bq`+"\n"+
+					`level=info uri=https://hooks.example.invalid/status component=bq`+"\n"+
+					`level=info uri="https://api.example.invalid/verify" component=bq`+"\n"+
+					`Authorization: Webhook https://hooks.example.invalid/verify`+"\n"+
+					`Authorization: Webhook https://secretkey.hooks.example.invalid/verify`+"\n"+
+					jsonIn.String(),
+				`level=info uri=https://[REDACTED].hooks.example.invalid/verify component=bq`+"\n"+
+					`level=info uri="https://[REDACTED].hooks.example.invalid/verify" component=bq`+"\n"+
+					`level=info uri="https://[REDACTED].hooks.example.invalid" component=bq`+"\n"+
+					`level=info uri="https://[REDACTED].hooks.example.invalid:8443/verify" component=bq`+"\n"+
+					`level=info uri="https://[REDACTED].callback.example.invalid/status" component=bq`+"\n"+
+					`level=info uri="https://[REDACTED].hooks.example.invalid/[REDACTED]" component=bq`+"\n"+
+					`level=info uri="https://[REDACTED].hooks.example.invalid/verify?token=[REDACTED]" component=bq`+"\n"+
+					`level=info callback https://[REDACTED].hooks.example.invalid/verify ok`+"\n"+
+					`level=info uri="https://hooks.example.invalid/verify" component=bq`+"\n"+
+					`level=info uri=https://hooks.example.invalid/status component=bq`+"\n"+
+					`level=info uri="https://api.example.invalid/verify" component=bq`+"\n"+
+					`Authorization: Webhook https://hooks.example.invalid/verify`+"\n"+
+					`Authorization: [REDACTED]`+"\n"+
+					strings.TrimRight(jsonWant.String(), "\n"),
+			)
+		})
+	})
 }
 
 var raceDetectorEnabled = func() bool {
