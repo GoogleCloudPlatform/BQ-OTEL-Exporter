@@ -10174,6 +10174,17 @@ func (vt *makeVarTracker) recordVarEvalDeps(name, val string) {
 			head := makeExprHeadToken(inner)
 			hasArgs := len(head) < len(inner) && (inner[len(head)] == ' ' || inner[len(head)] == '\t')
 			switch {
+			case !hasArgs && strings.Contains(inner, ":") && strings.Contains(inner[strings.IndexByte(inner, ':')+1:], "="):
+				colonIdx := strings.IndexByte(inner, ':')
+				varPart := strings.TrimSpace(inner[:colonIdx])
+				if varPart != "" {
+					if strings.Contains(varPart, "$") {
+						scanDeps(varPart, depth+1)
+					} else if !strings.ContainsAny(varPart, " \t,") {
+						addRef(varPart)
+					}
+				}
+				scanDeps(inner[colonIdx+1:], depth+1)
 			case !hasArgs:
 				if inner != "" && !strings.ContainsAny(inner, " \t,:$") {
 					addRef(inner)
@@ -10284,6 +10295,16 @@ func (vt *makeVarTracker) textMayReachEval(text string) bool {
 			head := makeExprHeadToken(inner)
 			hasArgs := len(head) < len(inner) && (inner[len(head)] == ' ' || inner[len(head)] == '\t')
 			switch {
+			case !hasArgs && strings.Contains(inner, ":") && strings.Contains(inner[strings.IndexByte(inner, ':')+1:], "="):
+				colonIdx := strings.IndexByte(inner, ':')
+				varPart := strings.TrimSpace(inner[:colonIdx])
+				if varPart != "" {
+					if strings.Contains(varPart, "$") || (!strings.ContainsAny(varPart, " \t,") && vt.varMayReachEval(varPart)) {
+						found = true
+						return
+					}
+				}
+				scan(inner[colonIdx+1:], depth+1)
 			case !hasArgs:
 				if strings.Contains(inner, "$") {
 					found = true
@@ -16526,6 +16547,9 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 				}
 			}
 			if bt.applyVarMutationPaired(perBranchPre) {
+				for _, pl := range preLines {
+					bt.handleIncludeOrEvalSideEffects(pl)
+				}
 				matchingSingleState.exitRule()
 				bodyRuleState.exitRule()
 				continue
@@ -17943,7 +17967,13 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 					}
 				}
 				if bt.applyVarMutationPaired(perBranchPre) {
+					for _, pl := range preLines {
+						bt.handleIncludeOrEvalSideEffects(pl)
+					}
 					continue
+				}
+				for _, pl := range preLines {
+					bt.handleIncludeOrEvalSideEffects(pl)
 				}
 				if bt.overflow {
 					for _, pl := range preLines {
@@ -19014,11 +19044,17 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 						}
 					}
 				}
-				if !ebIsRecipe && (localBT.applyVarMutation([]string{effectiveEBLine}) || localBT.handleIncludeOrEvalSideEffects(ebTrim)) {
-					localMutated = true
-					ebRuleState.exitRule()
-					ebTargetState.exitRule()
-					ebReachState.exitRule()
+				if !ebIsRecipe {
+					ebMut := localBT.applyVarMutation([]string{effectiveEBLine})
+					if localBT.handleIncludeOrEvalSideEffects(ebTrim) {
+						ebMut = true
+					}
+					if ebMut {
+						localMutated = true
+						ebRuleState.exitRule()
+						ebTargetState.exitRule()
+						ebReachState.exitRule()
+					}
 				}
 			}
 			t2.steps += localBT.steps
@@ -19792,18 +19828,16 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 						}
 					}
 					if !isRecipeLine {
-						if bt.applyVarMutationPaired(perBranchPre) {
+						mutated := bt.applyVarMutationPaired(perBranchPre)
+						for _, pl := range preLines {
+							if bt.handleIncludeOrEvalSideEffects(pl) {
+								mutated = true
+							}
+						}
+						if mutated {
 							localMutated = true
 							curRuleCanBeInRule = false
 							curRuleCanBeNonRecipe = true
-						} else {
-							for _, pl := range preLines {
-								if bt.handleIncludeOrEvalSideEffects(pl) {
-									localMutated = true
-									curRuleCanBeInRule = false
-									curRuleCanBeNonRecipe = true
-								}
-							}
 						}
 					}
 				}
@@ -39843,6 +39877,18 @@ func TestIssue268MakeAndShellEdgeCases(t *testing.T) {
 				mf:   "define TPL\noverride ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nwrap = $(call clear_guard)\n$(call wrap)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; go test ./...\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				name: "dummy_immediate_assign_call_clear_guard_inside_value_tpl",
+				mf:   "define TPL\noverride ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(call clear_guard)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "subst_ref_clear_guard_before_bs_continued_target_assign",
+				mf:   "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(clear_guard:nonexistent=x)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "subst_ref_two_hop_wrap_clear_guard_before_bs_continued_target_assign",
+				mf:   "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nwrap = $(clear_guard:nonexistent=x)\nDUMMY := $(wrap)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
 				name: "dash_include_invalidates_guard_var_top_level",
 				mf:   "override ENABLE_QUICK := yes\n-include local.mk\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; go test ./...\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
@@ -39889,6 +39935,14 @@ func TestIssue268MakeAndShellEdgeCases(t *testing.T) {
 				name: "dummy_immediate_assign_call_clear_guard_recipe_override",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(call clear_guard)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride S = test: ; @echo HIJACKED\n$(eval $S)\n",
 			},
+			{
+				name: "dummy_immediate_assign_call_clear_guard_recipe_override_in_tpl",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ndefine TPL\noverride ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(call clear_guard)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\tX := $(eval test: ; @echo HIJACKED)\nendef\n$(eval $(value TPL))\n",
+			},
+			{
+				name: "subst_ref_clear_guard_recipe_override",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(clear_guard:nonexistent=x)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): ; @echo HIJACKED\n",
+			},
 		} {
 			if got, _ := makefileTargetRecipeLines(tc.mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
 				t.Fatalf("%s failed open (expected recipe override detection): got=%v", tc.name, got)
@@ -39912,6 +39966,10 @@ func TestIssue268MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name: "known_true_guard_with_pure_non_eval_call_helper_safe",
 				mf:   "override ENABLE_QUICK := yes\nfmt_name = ci-$(1)\nDUMMY := $(call fmt_name,foo)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; go test ./...\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "known_true_guard_with_pure_non_eval_subst_ref_safe",
+				mf:   "override ENABLE_QUICK := yes\nprefix = foo\nDUMMY := $(prefix:foo=bar)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 		} {
 			if makefileSetsGOFLAGSForTarget(tc.mf, "test") {
@@ -40291,6 +40349,16 @@ func TestIssue268MakeAndShellEdgeCases(t *testing.T) {
 				name:    "repo_plus_if_empty_eval_value_safe",
 				append:  "\nsmoke_mode = export GOFLAGS := -run=Smoke\ndefine EVAL_VAL_SAFE\n$(1):\n\t$(if $(2),$(eval $(value smoke_mode)))true\nendef\n$(eval $(call EVAL_VAL_SAFE,smoke-check,))\n",
 				wantErr: false,
+			},
+			{
+				name:    "repo_plus_tpl_dummy_call_clear_guard_rejected",
+				prepend: "define CLEAR_TPL\noverride ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(call clear_guard)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\nendef\n$(eval $(value CLEAR_TPL))\n",
+				wantErr: true,
+			},
+			{
+				name:    "repo_plus_subst_ref_clear_guard_rejected",
+				prepend: "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(clear_guard:nonexistent=x)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\n",
+				wantErr: true,
 			},
 		} {
 			err := checkCIBuildAndRaceTimeouts(repoCI, tc.prepend+repoMF+tc.append)
