@@ -18719,7 +18719,7 @@ func shellRawTokenCanExpandMultiWord(raw string) bool {
 			inSingle = true
 		case '"':
 			inDouble = true
-		case '$', '`', '*', '?', '[':
+		case '$', '`', '*', '?', '[', '{':
 			return true
 		}
 	}
@@ -20063,15 +20063,7 @@ func extractShellExpansionMutatedVars(rawBody string) []string {
 // `let`, `(( ... ))`, and `VAR+=...`), along with taintAll (e.g. `declare -n`
 // nameref aliasing) and any `mapfile`/`readarray` `-C` callback function name.
 func shellMutatedVarNamesFromHeadArgs(head string, args []string, rawBody string) (vars []string, taintAll bool, mapfileCallback string) {
-	var rawArgs []string
-	if head == "printf" && rawBody != "" {
-		if toks := shellCommandTokens(rawBody); len(toks) > 1 && toks[0].text == head {
-			if _, rArgs, ok := stripShellRedirectionTokensWithRaw(toks[1:]); ok && len(rArgs) == len(args) {
-				rawArgs = rArgs
-			}
-		}
-	}
-	return shellMutatedVarNamesFromHeadArgsWithRaw(head, args, rawArgs, rawBody)
+	return shellMutatedVarNamesFromHeadArgsWithRaw(head, args, nil, rawBody)
 }
 
 func shellMutatedVarNamesFromHeadArgsWithRaw(head string, args, rawArgs []string, rawBody string) (vars []string, taintAll bool, mapfileCallback string) {
@@ -20875,7 +20867,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 		}
 	}
 
-	var callCanMutateVarIFS func(fn string, args []string, targetVar string, callerIFS shellIFSState) bool
+	var callCanMutateVarIFS func(fn string, args, rawArgs []string, targetVar string, callerIFS shellIFSState) bool
 	// staticCanReachIFSMutator performs an O(|funcs|) argument-free reachability
 	// check so recursive argument-growing helpers that never reach any global
 	// IFS mutation, eval, dynamic head, or positional forwarder skip nested
@@ -20914,7 +20906,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 		return false
 	}
 	ifsMutCache := map[string]bool{}
-	calleeMutatesGlobalIFS := func(fn string, args []string, callerIFS shellIFSState) bool {
+	calleeMutatesGlobalIFS := func(fn string, args, rawArgs []string, callerIFS shellIFSState) bool {
 		if funcMutatesGlobalIFS[fn] || funcTaintsAllVars[fn] || funcHasDynamicHead[fn] {
 			return true
 		}
@@ -20925,17 +20917,17 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 		if callerIFS.known {
 			ifsKey = "K:" + callerIFS.val
 		}
-		cacheKey := fn + "\x00" + strings.Join(args, "\x00") + "\x02" + ifsKey
+		cacheKey := fn + "\x00" + strings.Join(args, "\x00") + "\x01" + strings.Join(rawArgs, "\x00") + "\x02" + ifsKey
 		if cached, ok := ifsMutCache[cacheKey]; ok {
 			return cached
 		}
-		res := callCanMutateVarIFS(fn, args, "IFS", callerIFS)
+		res := callCanMutateVarIFS(fn, args, rawArgs, "IFS", callerIFS)
 		if len(ifsMutCache) < 1024 {
 			ifsMutCache[cacheKey] = res
 		}
 		return res
 	}
-	resolveEffectiveIFSForSite := func(funcName string, curArgs []string, baseIFS shellIFSState, hasLocal bool, localIFS shellIFSState, siteStmtIdx, localIFSStmtIdx int, siteLoopIDs []int, allowProbe bool) shellIFSState {
+	resolveEffectiveIFSForSite := func(funcName string, curArgs, curRawArgs []string, baseIFS shellIFSState, hasLocal bool, localIFS shellIFSState, siteStmtIdx, localIFSStmtIdx int, siteLoopIDs []int, allowProbe bool) shellIFSState {
 		effIFS := baseIFS
 		minStmt := -1
 		if hasLocal {
@@ -20956,7 +20948,8 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 			}
 			mutates := funcMutatesGlobalIFS[otherCS.callee]
 			if !mutates && allowProbe {
-				mutates = calleeMutatesGlobalIFS(otherCS.callee, resolveShellForwardedArgs(otherCS.args, curArgs, otherCS.shiftOffset), effIFS)
+				fArgs, fRawArgs := resolveShellForwardedArgsWithRaw(otherCS.args, otherCS.rawArgs, curArgs, curRawArgs, otherCS.shiftOffset)
+				mutates = calleeMutatesGlobalIFS(otherCS.callee, fArgs, fRawArgs, effIFS)
 			}
 			if mutates {
 				return shellIFSState{known: false}
@@ -20973,7 +20966,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 			}
 			otherFwdNoLocal := otherFwd
 			otherFwdNoLocal.hasLocalIFS = false
-			fwdWords, _, bypassWrapper, bypassArgs, _, unknownSplit := resolveShellPositionalForwardWithRawIFS(otherFwdNoLocal, curArgs, nil, effIFS)
+			fwdWords, fwdRawWords, bypassWrapper, bypassArgs, bypassRawArgs, unknownSplit := resolveShellPositionalForwardWithRawIFS(otherFwdNoLocal, curArgs, curRawArgs, effIFS)
 			if unknownSplit {
 				return shellIFSState{known: false}
 			}
@@ -20981,30 +20974,34 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				continue
 			}
 			if bypassWrapper != "" && definedFuncs[bypassWrapper] {
-				if funcMutatesGlobalIFS[bypassWrapper] || (allowProbe && calleeMutatesGlobalIFS(bypassWrapper, bypassArgs, effIFS)) {
+				if funcMutatesGlobalIFS[bypassWrapper] || (allowProbe && calleeMutatesGlobalIFS(bypassWrapper, bypassArgs, bypassRawArgs, effIFS)) {
 					return shellIFSState{known: false}
 				}
 				continue
 			}
 			fwdHead := fwdWords[0]
 			fwdArgs := fwdWords[1:]
+			var fwdRawArgs []string
+			if len(fwdRawWords) == len(fwdWords) {
+				fwdRawArgs = fwdRawWords[1:]
+			}
 			if fwdHead == "eval" || strings.ContainsAny(fwdHead, "$`") || (otherFwd.isMapfileCB && !isSafeMapfileCallbackIdent(fwdHead)) {
 				return shellIFSState{known: false}
 			}
-			mutVars, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgs(fwdHead, fwdArgs, strings.Join(fwdWords, " "))
+			mutVars, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgsWithRaw(fwdHead, fwdArgs, fwdRawArgs, strings.Join(fwdWords, " "))
 			if taintAll || slices.Contains(mutVars, "IFS") || (bypassWrapper == "" && funcMutatesGlobalIFS[fwdHead]) {
 				return shellIFSState{known: false}
 			}
-			if mapfileCB != "" && (!isSafeMapfileCallbackIdent(mapfileCB) || funcMutatesGlobalIFS[mapfileCB] || (allowProbe && calleeMutatesGlobalIFS(mapfileCB, nil, effIFS))) {
+			if mapfileCB != "" && (!isSafeMapfileCallbackIdent(mapfileCB) || funcMutatesGlobalIFS[mapfileCB] || (allowProbe && calleeMutatesGlobalIFS(mapfileCB, nil, nil, effIFS))) {
 				return shellIFSState{known: false}
 			}
-			if bypassWrapper == "" && allowProbe && calleeMutatesGlobalIFS(fwdHead, fwdArgs, effIFS) {
+			if bypassWrapper == "" && allowProbe && calleeMutatesGlobalIFS(fwdHead, fwdArgs, fwdRawArgs, effIFS) {
 				return shellIFSState{known: false}
 			}
 		}
 		return effIFS
 	}
-	callCanMutateVarIFS = func(fn string, args []string, targetVar string, callerIFS shellIFSState) bool {
+	callCanMutateVarIFS = func(fn string, args, rawArgs []string, targetVar string, callerIFS shellIFSState) bool {
 		if fn == "" || targetVar == "" {
 			return false
 		}
@@ -21012,13 +21009,14 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 			return true
 		}
 		type mutFrame struct {
-			name string
-			args []string
-			ifs  shellIFSState
+			name    string
+			args    []string
+			rawArgs []string
+			ifs     shellIFSState
 		}
 		const maxCallStates = 256
 		visited := map[string]bool{}
-		queue := []mutFrame{{name: fn, args: args, ifs: callerIFS}}
+		queue := []mutFrame{{name: fn, args: args, rawArgs: rawArgs, ifs: callerIFS}}
 		for len(queue) > 0 {
 			if len(visited) >= maxCallStates {
 				return true
@@ -21029,7 +21027,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 			if cur.ifs.known {
 				ifsKey = "K:" + cur.ifs.val
 			}
-			visitKey := cur.name + "\x00" + strings.Join(cur.args, "\x00") + "\x02" + ifsKey
+			visitKey := cur.name + "\x00" + strings.Join(cur.args, "\x00") + "\x01" + strings.Join(cur.rawArgs, "\x00") + "\x02" + ifsKey
 			if visited[visitKey] {
 				continue
 			}
@@ -21053,10 +21051,10 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				}
 			}
 			for _, fwd := range funcPositionalForwards[cur.name] {
-				effIFS := resolveEffectiveIFSForSite(cur.name, cur.args, cur.ifs, fwd.hasLocalIFS, fwd.localIFS, fwd.stmtIdx, fwd.localIFSStmtIdx, fwd.loopIDs, targetVar != "IFS")
+				effIFS := resolveEffectiveIFSForSite(cur.name, cur.args, cur.rawArgs, cur.ifs, fwd.hasLocalIFS, fwd.localIFS, fwd.stmtIdx, fwd.localIFSStmtIdx, fwd.loopIDs, targetVar != "IFS")
 				fwdNoLocal := fwd
 				fwdNoLocal.hasLocalIFS = false
-				fwdWords, _, bypassWrapper, bypassArgs, _, unknownIFSSplit := resolveShellPositionalForwardWithRawIFS(fwdNoLocal, cur.args, nil, effIFS)
+				fwdWords, fwdRawWords, bypassWrapper, bypassArgs, bypassRawArgs, unknownIFSSplit := resolveShellPositionalForwardWithRawIFS(fwdNoLocal, cur.args, cur.rawArgs, effIFS)
 				if unknownIFSSplit {
 					return true
 				}
@@ -21064,11 +21062,15 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					continue
 				}
 				if bypassWrapper != "" && definedFuncs[bypassWrapper] {
-					queue = append(queue, mutFrame{name: bypassWrapper, args: bypassArgs, ifs: effIFS})
+					queue = append(queue, mutFrame{name: bypassWrapper, args: bypassArgs, rawArgs: bypassRawArgs, ifs: effIFS})
 					continue
 				}
 				fwdHead := fwdWords[0]
 				fwdArgs := fwdWords[1:]
+				var fwdRawArgs []string
+				if len(fwdRawWords) == len(fwdWords) {
+					fwdRawArgs = fwdRawWords[1:]
+				}
 				if fwdHead == "eval" || (fwd.isMapfileCB && !isSafeMapfileCallbackIdent(fwdHead)) {
 					return true
 				}
@@ -21078,7 +21080,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					}
 					return true
 				}
-				mutVars, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgs(fwdHead, fwdArgs, strings.Join(fwdWords, " "))
+				mutVars, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgsWithRaw(fwdHead, fwdArgs, fwdRawArgs, strings.Join(fwdWords, " "))
 				if taintAll || slices.Contains(mutVars, targetVar) {
 					return true
 				}
@@ -21089,7 +21091,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					queue = append(queue, mutFrame{name: mapfileCB, ifs: effIFS})
 				}
 				if bypassWrapper == "" {
-					queue = append(queue, mutFrame{name: fwdHead, args: fwdArgs, ifs: effIFS})
+					queue = append(queue, mutFrame{name: fwdHead, args: fwdArgs, rawArgs: fwdRawArgs, ifs: effIFS})
 				}
 			}
 			for _, cs := range funcCallSites[cur.name] {
@@ -21099,8 +21101,8 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				if cs.callee == "eval" || strings.ContainsAny(cs.callee, "$`") {
 					return true
 				}
-				effIFS := resolveEffectiveIFSForSite(cur.name, cur.args, cur.ifs, cs.hasLocalIFS, cs.localIFS, cs.stmtIdx, cs.localIFSStmtIdx, cs.loopIDs, targetVar != "IFS")
-				resolvedArgs, resolvedRawArgs, unknownIFSSplit := resolveShellForwardedArgsWithRawIFS(cs.args, cs.rawArgs, cur.args, nil, cs.shiftOffset, effIFS)
+				effIFS := resolveEffectiveIFSForSite(cur.name, cur.args, cur.rawArgs, cur.ifs, cs.hasLocalIFS, cs.localIFS, cs.stmtIdx, cs.localIFSStmtIdx, cs.loopIDs, targetVar != "IFS")
+				resolvedArgs, resolvedRawArgs, unknownIFSSplit := resolveShellForwardedArgsWithRawIFS(cs.args, cs.rawArgs, cur.args, cur.rawArgs, cs.shiftOffset, effIFS)
 				if unknownIFSSplit {
 					if isSafeDataOnlyPrintCallWithRaw(cs.callee, cs.args, cs.rawArgs, definedFuncs) {
 						continue
@@ -21117,13 +21119,13 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					}
 					queue = append(queue, mutFrame{name: mapfileCB, ifs: effIFS})
 				}
-				queue = append(queue, mutFrame{name: cs.callee, args: resolvedArgs, ifs: effIFS})
+				queue = append(queue, mutFrame{name: cs.callee, args: resolvedArgs, rawArgs: resolvedRawArgs, ifs: effIFS})
 			}
 		}
 		return false
 	}
-	callCanMutateVar := func(fn string, args []string, targetVar string) bool {
-		return callCanMutateVarIFS(fn, args, targetVar, curIFS)
+	callCanMutateVar := func(fn string, args, rawArgs []string, targetVar string) bool {
+		return callCanMutateVarIFS(fn, args, rawArgs, targetVar, curIFS)
 	}
 
 	var callReachesExecModeIFS func(fn string, args []string, rawArgs []string, depth int, allowExitStatusFunc, inExitTrap bool, callerIFS shellIFSState) bool
@@ -21230,7 +21232,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				if inlineIFS, hasInline := extractInlineLeadingShellIFS(subBody); hasInline {
 					callIFS = inlineIFS
 				}
-				mutVars, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgs(subHead, subArgs, subBody)
+				mutVars, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgsWithRaw(subHead, subArgs, subRawArgs, subBody)
 				if ifsState, assignedIFS := extractStandaloneShellIFSAssign(subBody); assignedIFS {
 					switch {
 					case inTrapPipeline && caseDepth == 0 && trapIFS.known && ifsState.known && trapIFS.val == ifsState.val:
@@ -21254,7 +21256,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					if !isSafeMapfileCallbackIdent(mapfileCB) || callReachesExecModeIFS(mapfileCB, nil, nil, depth+1, false, false, callIFS) {
 						return true
 					}
-					if capturedStatusVar != "" && callCanMutateVarIFS(mapfileCB, nil, capturedStatusVar, callIFS) {
+					if capturedStatusVar != "" && callCanMutateVarIFS(mapfileCB, nil, nil, capturedStatusVar, callIFS) {
 						capturedStatusVar = ""
 					}
 				}
@@ -21266,16 +21268,16 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					if callReachesExecModeIFS(subBypass, subBypassArgs, subBypassRawArgs, depth+1, exitOnly && curIdx == 0, exitOnly, callIFS) {
 						return true
 					}
-					if capturedStatusVar != "" && callCanMutateVarIFS(subBypass, subBypassArgs, capturedStatusVar, callIFS) {
+					if capturedStatusVar != "" && callCanMutateVarIFS(subBypass, subBypassArgs, subBypassRawArgs, capturedStatusVar, callIFS) {
 						capturedStatusVar = ""
 					}
-					if calleeMutatesGlobalIFS(subBypass, subBypassArgs, callIFS) {
+					if calleeMutatesGlobalIFS(subBypass, subBypassArgs, subBypassRawArgs, callIFS) {
 						trapIFS = shellIFSState{known: false}
 					}
 					continue
 				}
 				if capturedStatusVar != "" {
-					if taintAll || slices.Contains(mutVars, capturedStatusVar) || (!isArithCmd && subBypass == "" && callCanMutateVarIFS(subHead, subArgs, capturedStatusVar, callIFS)) {
+					if taintAll || slices.Contains(mutVars, capturedStatusVar) || (!isArithCmd && subBypass == "" && callCanMutateVarIFS(subHead, subArgs, subRawArgs, capturedStatusVar, callIFS)) {
 						capturedStatusVar = ""
 					}
 				}
@@ -21325,7 +21327,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 						if callReachesExecModeIFS(subHead, subArgs, subRawArgs, depth+1, exitOnly && curIdx == 0, exitOnly, callIFS) {
 							return true
 						}
-						if calleeMutatesGlobalIFS(subHead, subArgs, callIFS) {
+						if calleeMutatesGlobalIFS(subHead, subArgs, subRawArgs, callIFS) {
 							trapIFS = shellIFSState{known: false}
 						}
 					}
@@ -21374,7 +21376,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				if !argsOK {
 					return true
 				}
-				if _, _, mapfileCB := shellMutatedVarNamesFromHeadArgs(subHead, subArgs, subBody); mapfileCB != "" {
+				if _, _, mapfileCB := shellMutatedVarNamesFromHeadArgsWithRaw(subHead, subArgs, subRawArgs, subBody); mapfileCB != "" {
 					if !isSafeMapfileCallbackIdent(mapfileCB) || callReachesExec(mapfileCB, nil, depth+1) {
 						return true
 					}
@@ -21471,7 +21473,8 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 						if cs.isLocalDeclBuiltin && !definedFuncs[cs.callee] {
 							continue
 						}
-						if cs.callee == "eval" || callCanMutateVar(cs.callee, resolveShellForwardedArgs(cs.args, cur.args, cs.shiftOffset), lv) {
+						fArgs, fRawArgs := resolveShellForwardedArgsWithRaw(cs.args, cs.rawArgs, cur.args, cur.rawArgs, cs.shiftOffset)
+						if cs.callee == "eval" || callCanMutateVar(cs.callee, fArgs, fRawArgs, lv) {
 							return true
 						}
 					}
@@ -21489,7 +21492,8 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 						if cs.isLocalDeclBuiltin && !definedFuncs[cs.callee] {
 							continue
 						}
-						if cs.callee == "eval" || callCanMutateVar(cs.callee, resolveShellForwardedArgs(cs.args, cur.args, cs.shiftOffset), statusVar) {
+						fArgs, fRawArgs := resolveShellForwardedArgsWithRaw(cs.args, cs.rawArgs, cur.args, cur.rawArgs, cs.shiftOffset)
+						if cs.callee == "eval" || callCanMutateVar(cs.callee, fArgs, fRawArgs, statusVar) {
 							return true
 						}
 					}
@@ -21500,7 +21504,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				// Bash, redirections are parsed before parameter expansion, so
 				// literal `>` / `2>` tokens inside `"$@"` are ALWAYS positional
 				// arguments to the invoked command, never outer redirections.
-				nextIFS := resolveEffectiveIFSForSite(cur.name, cur.args, cur.ifs, fwd.hasLocalIFS, fwd.localIFS, fwd.stmtIdx, fwd.localIFSStmtIdx, fwd.loopIDs, true)
+				nextIFS := resolveEffectiveIFSForSite(cur.name, cur.args, cur.rawArgs, cur.ifs, fwd.hasLocalIFS, fwd.localIFS, fwd.stmtIdx, fwd.localIFSStmtIdx, fwd.loopIDs, true)
 				fwdNoLocal := fwd
 				fwdNoLocal.hasLocalIFS = false
 				fwdWords, fwdRawWords, bypassWrapper, bypassArgs, bypassRawArgs, unknownIFSSplit := resolveShellPositionalForwardWithRawIFS(fwdNoLocal, cur.args, cur.rawArgs, nextIFS)
@@ -21600,7 +21604,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				if strings.ContainsAny(cs.callee, "$`") {
 					return true
 				}
-				effIFS := resolveEffectiveIFSForSite(cur.name, cur.args, cur.ifs, cs.hasLocalIFS, cs.localIFS, cs.stmtIdx, cs.localIFSStmtIdx, cs.loopIDs, true)
+				effIFS := resolveEffectiveIFSForSite(cur.name, cur.args, cur.rawArgs, cur.ifs, cs.hasLocalIFS, cs.localIFS, cs.stmtIdx, cs.localIFSStmtIdx, cs.loopIDs, true)
 				resolvedArgs, resolvedRawArgs, unknownIFSSplit := resolveShellForwardedArgsWithRawIFS(cs.args, cs.rawArgs, cur.args, cur.rawArgs, cs.shiftOffset, effIFS)
 				if unknownIFSSplit {
 					if isSafeDataOnlyPrintCallWithRaw(cs.callee, cs.args, cs.rawArgs, definedFuncs) {
@@ -21633,8 +21637,9 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 		clear(shellVars)
 	}
 	type taintFrame struct {
-		name string
-		args []string
+		name    string
+		args    []string
+		rawArgs []string
 	}
 	collectTrapTaint := func(trapArgs []string) (taintAll bool, directVars []string, callees []taintFrame) {
 		handler, active := parseShellTrapHandler(trapArgs)
@@ -21655,7 +21660,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					continue
 				}
 				subHead := subToks[0].text
-				subArgs, argsOK := stripShellRedirectionTokens(subToks[1:])
+				subArgs, subRawArgs, argsOK := stripShellRedirectionTokensWithRaw(subToks[1:])
 				switch {
 				case !argsOK || subHead == "eval" || (strings.ContainsAny(subHead, "$`") && !hasUnexpandedLiteralSlash(subHead)):
 					taintAll = true
@@ -21666,7 +21671,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 						}
 					}
 				case subHead != "":
-					callees = append(callees, taintFrame{name: subHead, args: subArgs})
+					callees = append(callees, taintFrame{name: subHead, args: subArgs, rawArgs: subRawArgs})
 				}
 			}
 		}
@@ -21686,7 +21691,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 			}
 			cur := queue[0]
 			queue = queue[1:]
-			visitKey := cur.name + "\x00" + strings.Join(cur.args, "\x00")
+			visitKey := cur.name + "\x00" + strings.Join(cur.args, "\x00") + "\x01" + strings.Join(cur.rawArgs, "\x00")
 			if visited[visitKey] {
 				continue
 			}
@@ -21719,7 +21724,8 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 							if cs.isLocalDeclBuiltin && !definedFuncs[cs.callee] {
 								continue
 							}
-							if cs.callee == "eval" || callCanMutateVar(cs.callee, resolveShellForwardedArgs(cs.args, cur.args, cs.shiftOffset), lv) {
+							fArgs, fRawArgs := resolveShellForwardedArgsWithRaw(cs.args, cs.rawArgs, cur.args, cur.rawArgs, cs.shiftOffset)
+							if cs.callee == "eval" || callCanMutateVar(cs.callee, fArgs, fRawArgs, lv) {
 								taintAllTrackedShellVars()
 								break
 							}
@@ -21728,10 +21734,10 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 				}
 			}
 			for _, fwd := range funcPositionalForwards[cur.name] {
-				effIFS := resolveEffectiveIFSForSite(cur.name, cur.args, curIFS, fwd.hasLocalIFS, fwd.localIFS, fwd.stmtIdx, fwd.localIFSStmtIdx, fwd.loopIDs, true)
+				effIFS := resolveEffectiveIFSForSite(cur.name, cur.args, cur.rawArgs, curIFS, fwd.hasLocalIFS, fwd.localIFS, fwd.stmtIdx, fwd.localIFSStmtIdx, fwd.loopIDs, true)
 				fwdNoLocal := fwd
 				fwdNoLocal.hasLocalIFS = false
-				fwdWords, _, bypassWrapper, bypassArgs, _, unknownIFSSplit := resolveShellPositionalForwardWithRawIFS(fwdNoLocal, cur.args, nil, effIFS)
+				fwdWords, fwdRawWords, bypassWrapper, bypassArgs, bypassRawArgs, unknownIFSSplit := resolveShellPositionalForwardWithRawIFS(fwdNoLocal, cur.args, cur.rawArgs, effIFS)
 				if unknownIFSSplit {
 					taintAllTrackedShellVars()
 					continue
@@ -21740,11 +21746,15 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					continue
 				}
 				if bypassWrapper != "" && definedFuncs[bypassWrapper] {
-					queue = append(queue, taintFrame{name: bypassWrapper, args: bypassArgs})
+					queue = append(queue, taintFrame{name: bypassWrapper, args: bypassArgs, rawArgs: bypassRawArgs})
 					continue
 				}
 				fwdHead := fwdWords[0]
 				fwdArgs := fwdWords[1:]
+				var fwdRawArgs []string
+				if len(fwdRawWords) == len(fwdWords) {
+					fwdRawArgs = fwdRawWords[1:]
+				}
 				switch {
 				case fwdHead == "eval" || (fwd.isMapfileCB && !isSafeMapfileCallbackIdent(fwdHead)):
 					taintAllTrackedShellVars()
@@ -21754,7 +21764,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					}
 					taintAllTrackedShellVars()
 				default:
-					mutated, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgs(fwdHead, fwdArgs, strings.Join(fwdWords, " "))
+					mutated, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgsWithRaw(fwdHead, fwdArgs, fwdRawArgs, strings.Join(fwdWords, " "))
 					if taintAll {
 						taintAllTrackedShellVars()
 					}
@@ -21770,7 +21780,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 						}
 					}
 					if bypassWrapper == "" {
-						queue = append(queue, taintFrame{name: fwdHead, args: fwdArgs})
+						queue = append(queue, taintFrame{name: fwdHead, args: fwdArgs, rawArgs: fwdRawArgs})
 					}
 				}
 			}
@@ -21782,7 +21792,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 					taintAllTrackedShellVars()
 					continue
 				}
-				resolvedArgs, resolvedRawArgs := resolveShellForwardedArgsWithRaw(cs.args, cs.rawArgs, cur.args, nil, cs.shiftOffset)
+				resolvedArgs, resolvedRawArgs := resolveShellForwardedArgsWithRaw(cs.args, cs.rawArgs, cur.args, cur.rawArgs, cs.shiftOffset)
 				mutated, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgsWithRaw(cs.callee, resolvedArgs, resolvedRawArgs, cs.callee+" "+strings.Join(resolvedArgs, " "))
 				if taintAll {
 					taintAllTrackedShellVars()
@@ -21798,14 +21808,14 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 						queue = append(queue, taintFrame{name: mapfileCB})
 					}
 				}
-				queue = append(queue, taintFrame{name: cs.callee, args: resolvedArgs})
+				queue = append(queue, taintFrame{name: cs.callee, args: resolvedArgs, rawArgs: resolvedRawArgs})
 			}
 		}
 	}
 	taintVarsFromTrapArgs := func(trapArgs []string) {
 		taintVarsFromQueue([]taintFrame{{name: "trap", args: trapArgs}})
 	}
-	taintVarsMutatedByCall := func(fn string, args []string) {
+	taintVarsMutatedByCall := func(fn string, args, rawArgs []string) {
 		if fn == "" {
 			return
 		}
@@ -21816,7 +21826,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 		if len(funcMutatedVars) == 0 && len(funcTaintsAllVars) == 0 && len(funcPositionalForwards) == 0 && len(funcHasDynamicHead) == 0 && len(funcCallSites) == 0 {
 			return
 		}
-		taintVarsFromQueue([]taintFrame{{name: fn, args: args}})
+		taintVarsFromQueue([]taintFrame{{name: fn, args: args, rawArgs: rawArgs}})
 	}
 	checkTopLevelMapfileCallback := func(mapfileCB string) bool {
 		if mapfileCB == "" {
@@ -21840,7 +21850,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 			taintAllTrackedShellVars()
 			return true
 		}
-		taintVarsMutatedByCall(resolvedCB, nil)
+		taintVarsMutatedByCall(resolvedCB, nil, nil)
 		return callReachesExec(resolvedCB, nil, 0)
 	}
 
@@ -22003,13 +22013,14 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 						}
 						plainFuncAssigns := parseStandaloneShellVarAssignments(body)
 						mutToks := shellCommandTokens(body)
-						var mutArgs []string
+						var mutArgs, mutRawArgs []string
 						if len(mutToks) > 1 {
-							if stripped, ok := stripShellRedirectionTokens(mutToks[1:]); ok {
+							if stripped, strippedRaw, ok := stripShellRedirectionTokensWithRaw(mutToks[1:]); ok {
 								mutArgs = stripped
+								mutRawArgs = strippedRaw
 							}
 						}
-						mutVars, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgs(head, mutArgs, body)
+						mutVars, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgsWithRaw(head, mutArgs, mutRawArgs, body)
 						inPipeline := sc.prevOp == "|" || sc.nextOp == "|" || sc.prevOp == "|&" || sc.nextOp == "|&"
 						bypassWrapper := shellCommandFunctionBypassWrapper(body)
 						bypassesFuncs := bypassWrapper != "" && !definedFuncs[bypassWrapper]
@@ -22237,13 +22248,14 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 						}
 					}
 					mutToks := shellCommandTokens(body)
-					var mutArgs []string
+					var mutArgs, mutRawArgs []string
 					if len(mutToks) > 1 {
-						if stripped, ok := stripShellRedirectionTokens(mutToks[1:]); ok {
+						if stripped, strippedRaw, ok := stripShellRedirectionTokensWithRaw(mutToks[1:]); ok {
 							mutArgs = stripped
+							mutRawArgs = strippedRaw
 						}
 					}
-					mutVars, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgs(head, mutArgs, body)
+					mutVars, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgsWithRaw(head, mutArgs, mutRawArgs, body)
 					if taintAll {
 						taintAllTrackedShellVars()
 					}
@@ -22561,7 +22573,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 												execFuncs[caller] = true
 												break
 											}
-											resMutVars, resTaintAll, resMapfileCB := shellMutatedVarNamesFromHeadArgs(effHead, effArgs, body)
+											resMutVars, resTaintAll, resMapfileCB := shellMutatedVarNamesFromHeadArgsWithRaw(effHead, effArgs, effRawArgs, body)
 											if resTaintAll {
 												funcTaintsAllVars[caller] = true
 											}
@@ -22936,7 +22948,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 									if strings.HasPrefix(effHead, "GOFLAGS=") {
 										goflagsSet = true
 									}
-									mutVars, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgs(effHead, effArgs, body)
+									mutVars, taintAll, mapfileCB := shellMutatedVarNamesFromHeadArgsWithRaw(effHead, effArgs, effRawArgs, body)
 									if taintAll {
 										taintAllTrackedShellVars()
 									}
@@ -23002,7 +23014,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 									if inlineIFS, hasInline := extractInlineLeadingShellIFS(body); hasInline {
 										callIFS = inlineIFS
 									}
-									taintVarsMutatedByCall(dispatchHead, dispatchArgs)
+									taintVarsMutatedByCall(dispatchHead, dispatchArgs, dispatchRawArgs)
 									if !dispatchArgsOK || callReachesExecModeIFS(dispatchHead, dispatchArgs, dispatchRawArgs, 0, false, false, callIFS) {
 										if !dispatchArgsOK && (execFuncs[dispatchHead] || dirChangeFuncs[dispatchHead] || len(funcPositionalForwards[dispatchHead]) > 0 || funcHasDynamicHead[dispatchHead] || len(funcCallSites[dispatchHead]) > 0) {
 											return false, nil
@@ -23011,7 +23023,7 @@ func activeShellHasMatchingGoTest(runScript string, pred func(goTestInvocation) 
 											return false, nil
 										}
 									}
-									if calleeMutatesGlobalIFS(dispatchHead, dispatchArgs, callIFS) {
+									if calleeMutatesGlobalIFS(dispatchHead, dispatchArgs, dispatchRawArgs, callIFS) {
 										curIFS = shellIFSState{known: false}
 									}
 								}
@@ -32910,6 +32922,14 @@ func TestIssue260MakeAndShellEdgeCases(t *testing.T) {
 				name:   "readonly_p_assigns_safe_cmd_in_bash_accepted",
 				script: "tool=exec\nreadonly -p tool=echo >/dev/null\n\"$tool\" ok\ngo test -race -cover -count=1 -timeout=25m ./...\n",
 			},
+			{
+				name:   "quoted_brace_in_printf_pct_n_stays_single_word_accepted",
+				script: "cleanup() { rc=$?; printf '%s%n' '{a,b}' size >/dev/null; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "forwarded_single_quoted_markdown_backticks_in_exit_trap_printf_accepted",
+				script: "wrap() { \"$@\"; }\ncleanup() { rc=$?; wrap printf 'Test `%s`\\n' \"$rc\" >/dev/null; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
 		} {
 			ok, err := activeShellHasMatchingGoTest(tc.script, pred)
 			if err != nil {
@@ -32920,7 +32940,7 @@ func TestIssue260MakeAndShellEdgeCases(t *testing.T) {
 			}
 		}
 
-		// Reject cases (Items #3, #4, #6, #7).
+		// Reject cases (Items #3, #4, #6, #7, plus brace expansion and forwarded rawArgs checks).
 		for _, tc := range []struct {
 			name   string
 			script string
@@ -32940,6 +32960,22 @@ func TestIssue260MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name:   "printf_pct_n_with_unquoted_var_clobbers_ifs_rejected",
 				script: "h() { local x=\"a IFS\"; printf '%s%n' $x >/dev/null; }\nrun() { local IFS=,; h; $1; }\nrun \"exit 0\"\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "printf_pct_n_brace_expansion_clobbers_rc_in_exit_trap_rejected",
+				script: "cleanup() { rc=$?; printf '%.0s%n' {a,rc} >/dev/null; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "printf_pct_n_brace_expansion_shifts_trailing_rc_in_exit_trap_rejected",
+				script: "cleanup() { rc=$?; printf '%.0s%.0s%n' {a,b} rc >/dev/null; exit \"$rc\"; }\ntrap cleanup EXIT\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "printf_pct_n_brace_expansion_clobbers_ifs_in_helper_rejected",
+				script: "h() { printf '%s%n' {hello,IFS} >/dev/null; }\nrun() { local IFS=,; h; $1; }\nrun \"exit50\"\ngo test -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name:   "forwarded_printf_format_wrapped_in_literal_single_quotes_with_live_var_rejected",
+				script: "h() { \"$@\"; }\nm() { local n='     %n'; h printf \"'\"\"$n\"\"'\" IFS >/dev/null; }\nrun() { local IFS=,; m; $1; }\nrun \"exit60\"\ngo test -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
 				name:   "command_dash_p_forwarder_with_shadowed_shift_command_rejected",
