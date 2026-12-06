@@ -14403,6 +14403,7 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 			return false
 		}
 		joinedLines := makefileJoinNonRecipeContinuations(strings.Join(bodyLines, "\n"))
+		localMutated := false
 		inMatchingSingleColon := false
 		inBodyRecipeCont := false
 		for _, rawLine := range joinedLines {
@@ -14467,13 +14468,14 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 						return true
 					}
 					for _, rc := range rCalls {
-						if checkBranchCallOverrides(rc, &bt, siteDefs, checkRecipeOverride, currentTemplateName, depth+1, true, nil) {
+						if checkBranchCallOverrides(rc, &bt, siteDefs, checkRecipeOverride, currentTemplateName, depth+1, !localMutated && baseBT == nil, nil) {
 							return true
 						}
 					}
 				}
 			}
 			if bt.applyVarMutation(preLines) {
+				localMutated = true
 				inMatchingSingleColon = false
 				continue
 			}
@@ -16506,7 +16508,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 						}
 					}
 					for _, rc := range rawCalls {
-						if checkBranchCallSetsGOFLAGS(rc, &localBT, siteDefs, currentTemplateName, allowFallback, depth+1, true, nil) {
+						if checkBranchCallSetsGOFLAGS(rc, &localBT, siteDefs, currentTemplateName, allowFallback, depth+1, !localMutated && depth == 0, nil) {
 							t2.steps += localBT.steps
 							return true
 						}
@@ -16806,7 +16808,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 						return true
 					}
 					for _, rc := range rCalls {
-						if checkBranchCallSetsGOFLAGS(rc, &bt, siteDefs, cur.name, !localMutated, 0, true, nil) {
+						if checkBranchCallSetsGOFLAGS(rc, &bt, siteDefs, cur.name, !localMutated, 0, !localMutated, nil) {
 							return true
 						}
 						queue = append(queue, makeTemplateCall{
@@ -16819,7 +16821,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 						})
 					}
 					for _, ref := range makeRecipeDirectVarRefs(recipeText) {
-						if checkBranchCallSetsGOFLAGS(makeTemplateCall{name: ref, inEval: oneShellSeen && ruleIsTarget}, &bt, siteDefs, cur.name, !localMutated, 0, true, nil) {
+						if checkBranchCallSetsGOFLAGS(makeTemplateCall{name: ref, inEval: oneShellSeen && ruleIsTarget}, &bt, siteDefs, cur.name, !localMutated, 0, !localMutated, nil) {
 							return true
 						}
 					}
@@ -16995,7 +16997,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 								return true, totalSteps()
 							}
 							for _, rc := range rCalls {
-								if checkBranchCallSetsGOFLAGS(rc, &bt, siteDefs, cur.name, !localMutated, 0, true, nil) {
+								if checkBranchCallSetsGOFLAGS(rc, &bt, siteDefs, cur.name, !localMutated, 0, !localMutated, nil) {
 									t2.steps += bt.steps
 									return true, totalSteps()
 								}
@@ -17646,12 +17648,12 @@ func splitShellSimpleCommands(line string, allowBashAmpersandRedirect bool) []sh
 			cur.WriteByte(c)
 		case '@', '+', '?', '*', '!':
 			if allowBashAmpersandRedirect && i+1 < len(line) && line[i+1] == '(' &&
-				(c != '!' || strings.TrimSpace(cur.String()) != "") {
-				cur.WriteByte(c)
-				cur.WriteByte('(')
-				procSubstDepth = 1
-				i++
-				continue
+				shellPrefixHasNonKeywordCommandWord(cur.String()) {
+				if endIdx, ok := findBalancedShellSubshellEnd(line, i+1); ok && endIdx > i+2 {
+					cur.WriteString(line[i : endIdx+1])
+					i = endIdx
+					continue
+				}
 			}
 			cur.WriteByte(c)
 		case '#':
@@ -19082,6 +19084,23 @@ func isShellStandaloneClosingBrace(cmd string) bool {
 // expansion `{a,b}`) in cmd. Closing `}` is recognized only in command position
 // via isShellStandaloneClosingBrace so arguments such as `echo }` never
 // decrement brace depth.
+// shellPrefixHasNonKeywordCommandWord reports whether prefix contains at least
+// one shell word that is not a compound introducer, pipeline/negation prefix,
+// or grouping opener (`if`, `elif`, `then`, `else`, `while`, `until`, `do`,
+// `time`, `!`, `{`, `(`), so argument-position Bash extglobs (`printf "$fmt"
+// !(*.log)`) are distinguished from negated subshells (`if !(`, `{ !(`).
+func shellPrefixHasNonKeywordCommandWord(prefix string) bool {
+	for _, w := range shellWords(prefix) {
+		switch w {
+		case "", "if", "elif", "then", "else", "while", "until", "do", "time", "!", "{", "(":
+			continue
+		default:
+			return true
+		}
+	}
+	return false
+}
+
 func countUnquotedShellDelimiters(cmd string, inCase bool) (openParen, closeParen, openBrace, closeBrace int) {
 	if isShellStandaloneClosingBrace(cmd) {
 		closeBrace = 1
@@ -19164,9 +19183,11 @@ func countUnquotedShellDelimiters(cmd string, inCase bool) (openParen, closePare
 			}
 		case '@', '+', '?', '*', '!':
 			if i+1 < len(cmd) && cmd[i+1] == '(' &&
-				(c != '!' || strings.TrimSpace(cmd[:i]) != "") {
-				substDepth++
-				i++
+				shellPrefixHasNonKeywordCommandWord(cmd[:i]) {
+				if endIdx, ok := findBalancedShellSubshellEnd(cmd, i+1); ok && endIdx > i+2 {
+					i = endIdx
+					continue
+				}
 			}
 		case '(':
 			if substDepth > 0 {
@@ -36075,6 +36096,71 @@ func TestIssue262MakeAndShellEdgeCases(t *testing.T) {
 		mfUnusedLazySafe := "define TPL\noverride lazy = $(eval export GOFLAGS := -short)\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
 		if makefileSetsGOFLAGSForTarget(mfUnusedLazySafe, "test") {
 			t.Fatalf("unreferenced template-local lazy = $(eval ...) false-rejected")
+		}
+
+		// Multi-line negated subshells (`if !(`, `while !(`, `{ !(`) inside `( ... ) || true`
+		// must NOT be mistaken for extglobs or pop the enclosing subshell delimiter.
+		for _, tc := range []struct {
+			name   string
+			script string
+		}{
+			{
+				name:   "multiline_if_bang_subshell_in_or_true_rejected",
+				script: "(\n  if !(\n    true\n  ); then :; fi\n  go test -race -cover -count=1 -timeout=25m ./...\n) || true\n",
+			},
+			{
+				name:   "multiline_while_bang_subshell_in_or_true_rejected",
+				script: "(\n  while !(\n    false\n  ); do break; done\n  go test -race -cover -count=1 -timeout=25m ./...\n) || true\n",
+			},
+			{
+				name:   "multiline_brace_bang_subshell_in_or_true_rejected",
+				script: "(\n  { !(\n    true\n  ); }\n  go test -race -cover -count=1 -timeout=25m ./...\n) || true\n",
+			},
+		} {
+			ok, err := activeShellHasMatchingGoTest(tc.script, pred)
+			if err != nil {
+				t.Fatalf("%s unexpected error: %v", tc.name, err)
+			}
+			if ok {
+				t.Fatalf("%s failed open (expected rejection)", tc.name)
+			}
+		}
+
+		// Unchanged outer helpers invoked after template-local state mutations must
+		// evaluate against live bt (both reading mutated vars and calling local helpers).
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "unchanged_outer_helper_reads_template_mutated_var_goflags",
+				mf:   "override TARGET_VAR := lint\noverride outer_set = $(eval $(TARGET_VAR): export GOFLAGS := -short)\ndefine TPL\noverride TARGET_VAR := test\nready := $(call outer_set)\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "unchanged_outer_wrapper_calls_template_local_helper_goflags",
+				mf:   "override outer_wrap = $(call inner_hook,$(1))\ndefine TPL\noverride inner_hook = $(eval $(1): export GOFLAGS := -short)\nready := $(call outer_wrap,test)\nendef\n$(eval $(value TPL))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+		} {
+			if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
+				t.Fatalf("%s failed open (expected GOFLAGS detection)", tc.name)
+			}
+		}
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "unchanged_outer_helper_reads_template_mutated_var_override",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TARGET_VAR := lint\noverride outer_emit = $(eval $(TARGET_VAR): ; @echo HIJACKED)\ndefine TPL\noverride TARGET_VAR := test\nready := $(call outer_emit)\nendef\n$(eval $(value TPL))\n",
+			},
+			{
+				name: "unchanged_outer_wrapper_calls_template_local_helper_override",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride outer_wrap = $(call inner_hook,$(1))\ndefine TPL\noverride inner_hook = $(eval $(1): ; @echo HIJACKED)\nready := $(call outer_wrap,test)\nendef\n$(eval $(value TPL))\n",
+			},
+		} {
+			if got, _ := makefileTargetRecipeLines(tc.mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+				t.Fatalf("%s failed open (expected recipe override detection): got=%v", tc.name, got)
+			}
 		}
 	})
 }
