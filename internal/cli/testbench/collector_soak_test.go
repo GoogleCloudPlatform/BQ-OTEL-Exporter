@@ -78487,9 +78487,15 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 							`level=warn dsn='Server=db.example;User ID=sa;Password="[REDACTED]";' component=bq`,
 					},
 					{
-						name:      "json_connectionstring_camel_case_and_msg_wrapped_braced_odbc",
-						in:        `{"connectionString":"host=db.example port=5432 user=reader password=SecretLibpqPass sslmode=require","msg":"uri=\"Driver={ODBC Driver 18};Server=db.example,1433;Uid=reader;PWD={my;sec}}ret};Encrypt=yes;\""}`,
-						want:      `{"connectionString":"host=db.example port=5432 user=reader password=[REDACTED] sslmode=require","msg":"uri=\"Driver={ODBC Driver 18};Server=db.example,1433;Uid=reader;PWD={[REDACTED]};Encrypt=yes;\""}`,
+						name:      "json_connectionstring_camel_case_standalone_libpq",
+						in:        `{"connectionString":"host=db.example port=5432 user=reader password=SecretLibpqPass sslmode=require"}`,
+						want:      `{"connectionString":"host=db.example port=5432 user=reader password=[REDACTED] sslmode=require"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_msg_wrapped_braced_odbc",
+						in:        `{"msg":"uri=\"Driver={ODBC Driver 18};Server=db.example,1433;Uid=reader;PWD={my;sec}}ret};Encrypt=yes;\""}`,
+						want:      `{"msg":"uri=\"Driver={ODBC Driver 18};Server=db.example,1433;Uid=reader;PWD={[REDACTED]};Encrypt=yes;\""}`,
 						checkJSON: true,
 					},
 				},
