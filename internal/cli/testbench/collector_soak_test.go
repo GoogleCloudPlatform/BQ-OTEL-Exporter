@@ -78119,6 +78119,52 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 						want:      `{"uri":"reader:[REDACTED]@/\u003ftls=true"}`,
 						checkJSON: true,
 					},
+					{
+						name:      "json_msg_colon_kv_trailing_escaped_backslashes_and_newlines_valid_json",
+						in:        `{"msg":"confirmation_code: 483726\\"}`,
+						want:      `{"msg":"confirmation_code: [REDACTED]"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_msg_colon_kv_oauth_verifier_trailing_backslash_valid_json",
+						in:        `{"msg":"oauth_verifier: abc\\"}`,
+						want:      `{"msg":"oauth_verifier: [REDACTED]"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_msg_colon_kv_literal_backslash_n_stays_valid_json",
+						in:        `{"msg":"confirmation_code: 483726\\nnext"}`,
+						want:      `{"msg":"confirmation_code: [REDACTED]"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_msg_colon_kv_embedded_escaped_quotes_and_quoted_values",
+						in:        `{"msg":"x=\"oauth_verifier: 123456\" y=\"confirmation_code: 483726\ndone\""}`,
+						want:      `{"msg":"x=\"oauth_verifier: [REDACTED]\" y=\"confirmation_code: [REDACTED]\ndone\""}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_msg_colon_kv_double_and_single_quoted_values",
+						in:        `{"msg":"oauth_verifier: \"7be083ca\", confirmation_code: '483726'"}`,
+						want:      `{"msg":"oauth_verifier: \"[REDACTED]\", confirmation_code: '[REDACTED]'"}`,
+						checkJSON: true,
+					},
+					{
+						name: "cross_field_prev_cleared_preserving_role_user_text_and_api_logs",
+						in: `level=info role="user" tokens=30 prompt_tokens=10 completion_tokens=20` + "\n" +
+							`level=info msg="summarized input text" token_bucket=10 tokens=30` + "\n" +
+							`level=info msg="called backend api" token_bucket=10 tokens=30` + "\n" +
+							`level=info method=pin token_bucket=10 tokens=123456`,
+						want: `level=info role="user" tokens=30 prompt_tokens=10 completion_tokens=20` + "\n" +
+							`level=info msg="summarized input text" token_bucket=10 tokens=30` + "\n" +
+							`level=info msg="called backend api" token_bucket=10 tokens=30` + "\n" +
+							`level=info method=pin token_bucket=10 tokens=[REDACTED]`,
+					},
+					{
+						name: "comma_separated_urls_query_values_bounded_before_next_url",
+						in:   `level=info urls=https://a.example/trace?service.name=checkout-prod-shared-service-01,https://b.example/trace?service.name=AbCdEfGh-IjKlMnOpQrStUv-01`,
+						want: `level=info urls=https://a.example/trace?service.name=checkout-prod-shared-service-01,https://b.example/trace?service.name=[REDACTED]`,
+					},
 				},
 			},
 		}
@@ -78158,6 +78204,29 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			t.Logf("backslash_run_unicode_escape: n=400 steps=%d, n=4000 steps=%d (ratio=%.2fx)", s400, s4000, ratio)
 			if s400 == 0 || ratio > 20.0 {
 				t.Fatalf("expected O(N) backslash scan (ratio <= 20x), got s400=%d s4000=%d ratio=%.2fx", s400, s4000, ratio)
+			}
+			// Also verify colon-KV scanning inside JSON msg scales linearly over long backslash runs.
+			measureMsg := func(n int) int {
+				steps := 0
+				prev := testJSONUnicodeBackslashStepsHook
+				testJSONUnicodeBackslashStepsHook = func(s int) { steps += s }
+				defer func() { testJSONUnicodeBackslashStepsHook = prev }()
+				line := `{"msg":"confirmation_code: 483726` + strings.Repeat(`\\`, n/2) + `"}` + "\n"
+				got := sanitizeCollectorDiagnosticsWithExporterID(line, nil, nil)
+				if strings.Contains(got, "483726") {
+					t.Fatalf("n=%d leaked confirmation_code", n)
+				}
+				if !json.Valid([]byte(strings.TrimSpace(got))) {
+					t.Fatalf("n=%d produced invalid JSON: %q", n, got)
+				}
+				return steps
+			}
+			m400 := measureMsg(400)
+			m4000 := measureMsg(4000)
+			mRatio := float64(m4000) / float64(max(1, m400))
+			t.Logf("json_msg_colon_kv_backslash_run: n=400 steps=%d, n=4000 steps=%d (ratio=%.2fx)", m400, m4000, mRatio)
+			if m400 == 0 || mRatio > 20.0 {
+				t.Fatalf("expected O(N) json msg colon-KV backslash scan (ratio <= 20x), got m400=%d m4000=%d ratio=%.2fx", m400, m4000, mRatio)
 			}
 		})
 

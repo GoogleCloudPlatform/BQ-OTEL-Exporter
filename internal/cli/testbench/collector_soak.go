@@ -26903,6 +26903,10 @@ func appendSensitiveURLQueryParamSpansFull(val string, baseOff int, enclosingQuo
 					break
 				}
 			}
+			if c == ',' && segEnd+1 < len(val) && (hasHTTPURLPrefixFold(val[segEnd+1:]) || strings.HasPrefix(val[segEnd+1:], "//")) {
+				exitQuery = true
+				break
+			}
 			if c == ' ' || c == '\t' || (c == '"' && tokenOpenQuote != '\'') || (c == '\'' && tokenOpenQuote == '\'') || (c == ')' && tokenOpenParen) {
 				exitQuery = true
 				break
@@ -27387,6 +27391,7 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 		gap := line[gapStart:i]
 		inSameIdent := gap == "" || gap == "_" || gap == "-"
 		crossedFieldSep := strings.ContainsAny(gap, `=",;{}`)
+		prevBeforeSep := prev
 		if crossedFieldSep {
 			if pendingPin {
 				return bareTokensCtxDisallow
@@ -27399,6 +27404,7 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 			codePromptSteps = 0
 			sawCodePromptBridge = false
 			prevPrev = ""
+			prev = ""
 		}
 		// At the start of each alphanumeric run, check the whole normalized
 		// identifier before CamelCase splitting so mixed-case identifiers such
@@ -27508,7 +27514,11 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 				pinPostSteps = 0
 			}
 		}
-		isLogLevelErrorWord := (w == "error" || w == "errors" || w == "err") && (prev == "level" || prev == "lvl" || prev == "severity")
+		kvAssignPrev := prev
+		if crossedFieldSep && !strings.ContainsAny(gap, " \t,;{}") {
+			kvAssignPrev = prevBeforeSep
+		}
+		isLogLevelErrorWord := (w == "error" || w == "errors" || w == "err") && (kvAssignPrev == "level" || kvAssignPrev == "lvl" || kvAssignPrev == "severity")
 		isGenericNonPrePINWord := w == "code" || w == "codes" || w == "token" || w == "tokens" ||
 			w == "prompt" || w == "match" || w == "ok" || w == "allow" || w == "allowed" ||
 			w == "complete" || w == "completed" || w == "pass" || w == "passed" || w == "passing" ||
@@ -27565,7 +27575,7 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 			}
 		}
 		if w == "pin" || w == "pins" {
-			switch prev {
+			switch kvAssignPrev {
 			case "validate", "validated", "validating", "validation",
 				"verify", "verified", "verifying", "verification",
 				"check", "checked", "checking",
@@ -33294,9 +33304,10 @@ func appendColonKVSecretSpansInJSONMsg(inner string, baseOff int, appendSpan fun
 		}
 		if kStart > 0 {
 			prev := inner[kStart-1]
-			if prev != ' ' && prev != '\t' && prev != ',' && prev != ';' && prev != '(' && prev != '[' && prev != '{' {
+			if prev != ' ' && prev != '\t' && prev != ',' && prev != ';' && prev != '(' && prev != '[' && prev != '{' && prev != '\'' {
 				isEscapedWS := (prev == 'n' || prev == 'r' || prev == 't') && kStart >= 2 && inner[kStart-2] == '\\'
-				if !isEscapedWS {
+				isEscapedQuote := prev == '"' && kStart >= 2 && inner[kStart-2] == '\\'
+				if !isEscapedWS && !isEscapedQuote {
 					continue
 				}
 			}
@@ -33319,7 +33330,41 @@ func appendColonKVSecretSpansInJSONMsg(inner string, baseOff int, appendSpan fun
 			break
 		}
 		firstV := inner[vStart]
-		if firstV == '"' || firstV == '\'' || firstV == '{' || firstV == '[' || firstV == '\\' {
+		if firstV == '\'' {
+			qStart := vStart + 1
+			if closeRel := strings.IndexByte(inner[qStart:], '\''); closeRel >= 0 {
+				qEnd := qStart + closeRel
+				if qEnd > qStart {
+					v := inner[qStart:qEnd]
+					if v != "[REDACTED]" && v != "[REDACTED_PRIVATE_KEY]" && !isSafeBooleanPasswordMetadataKV(key, v) {
+						appendSpan(baseOff+qStart, baseOff+qEnd)
+					}
+				}
+				pos = qEnd + 1
+			}
+			continue
+		}
+		if firstV == '\\' {
+			bs := 0
+			for vStart+bs < len(inner) && inner[vStart+bs] == '\\' {
+				bs++
+			}
+			if bs == 1 && vStart+1 < len(inner) && inner[vStart+1] == '"' {
+				qStart := vStart + 2
+				if closeRel := findClosingJSONEscapedQuote(inner[qStart:]); closeRel >= 0 {
+					qEnd := qStart + closeRel
+					if qEnd > qStart {
+						v := inner[qStart:qEnd]
+						if v != "[REDACTED]" && v != "[REDACTED_PRIVATE_KEY]" && !isSafeBooleanPasswordMetadataKV(key, v) {
+							appendSpan(baseOff+qStart, baseOff+qEnd)
+						}
+					}
+					pos = qEnd + 2
+				}
+			}
+			continue
+		}
+		if firstV == '"' || firstV == '{' || firstV == '[' {
 			continue
 		}
 		if strings.HasPrefix(inner[vStart:], "Str(") || strings.HasPrefix(inner[vStart:], "Slice(") || strings.HasPrefix(inner[vStart:], "Map(") {
@@ -33332,14 +33377,27 @@ func appendColonKVSecretSpansInJSONMsg(inner string, baseOff int, appendSpan fun
 				break
 			}
 			if c == '\\' {
-				if cp, prefixKeep, _, ok := matchJSONUnicodeEscapeAt(inner, vEnd); ok {
+				cp, prefixKeep, totalLen, ok := matchJSONUnicodeEscapeAt(inner, vEnd)
+				if ok {
 					if cp <= 0x20 || cp == '"' || cp == '\'' || cp == ',' || cp == ';' || cp == ')' || cp == ']' || cp == '}' {
 						vEnd += prefixKeep
 						break
 					}
-				} else if vEnd+1 >= len(inner) || inner[vEnd+1] == '"' || inner[vEnd+1] == '\'' || inner[vEnd+1] == 'n' || inner[vEnd+1] == 'r' || inner[vEnd+1] == 't' {
+					vEnd += totalLen
+					continue
+				}
+				k := vEnd + totalLen
+				bs := totalLen
+				if k >= len(inner) || inner[k] == '"' || inner[k] == '\'' {
+					vEnd = k - (bs % 2)
 					break
 				}
+				if bs%2 == 1 && (inner[k] == 'n' || inner[k] == 'r' || inner[k] == 't') {
+					vEnd = k - 1
+					break
+				}
+				vEnd = k
+				continue
 			}
 			vEnd++
 		}
