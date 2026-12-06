@@ -10207,21 +10207,46 @@ func extractMakefileRecipeLinesByTarget(makefileText string, steps *int) []makef
 	var out []makefileTargetRecipeEntry
 	vt := newMakeVarTracker()
 	defineDepth := 0
-	condDepth := 0
 	ruleState := newMakeRuleStateTracker()
-	sawRecipeSinceHeader := false
 	continuingRecipe := false
 	var curRecipe strings.Builder
 	var curTargets []string
 	curUnresolved := false
 	curOverflow := false
+	type recipeTargetCondFrame struct {
+		entryTargets        []string
+		entryUnresolved     bool
+		entryOverflow       bool
+		completedTargets    []string
+		completedUnresolved bool
+		completedOverflow   bool
+		sawPlainElse        bool
+	}
+	var targetCondStack []recipeTargetCondFrame
+	mergeTargetSet := func(dst *[]string, dstU, dstOv *bool, src []string, srcU, srcOv bool) {
+		for _, t := range src {
+			if !slices.Contains(*dst, t) {
+				*dst = append(*dst, t)
+			}
+		}
+		if srcU {
+			*dstU = true
+		}
+		if srcOv {
+			*dstOv = true
+		}
+	}
+	clearCurTargets := func() {
+		curTargets = nil
+		curUnresolved = false
+		curOverflow = false
+	}
 
 	emitRecipe := func(cmd string) {
 		cmd = strings.TrimSpace(cmd)
 		if cmd == "" {
 			return
 		}
-		sawRecipeSinceHeader = true
 		out = append(out, makefileTargetRecipeEntry{
 			targets:    slices.Clone(curTargets),
 			unresolved: curUnresolved,
@@ -10278,64 +10303,65 @@ func extractMakefileRecipeLinesByTarget(makefileText string, steps *int) []makef
 			ruleState.handleCondLine(trimmed)
 			switch cond {
 			case makeCondOpen:
-				condDepth++
-			case makeCondClose:
-				if condDepth > 0 {
-					condDepth--
+				targetCondStack = append(targetCondStack, recipeTargetCondFrame{
+					entryTargets:    slices.Clone(curTargets),
+					entryUnresolved: curUnresolved,
+					entryOverflow:   curOverflow,
+				})
+			case makeCondElse:
+				if len(targetCondStack) > 0 {
+					f := &targetCondStack[len(targetCondStack)-1]
+					mergeTargetSet(&f.completedTargets, &f.completedUnresolved, &f.completedOverflow, curTargets, curUnresolved, curOverflow)
+					if isPlainMakeElse(trimmed) {
+						f.sawPlainElse = true
+					}
+					curTargets = slices.Clone(f.entryTargets)
+					curUnresolved = f.entryUnresolved
+					curOverflow = f.entryOverflow
 				}
-			case makeCondElse, makeCondNone:
+			case makeCondClose:
+				if len(targetCondStack) > 0 {
+					f := targetCondStack[len(targetCondStack)-1]
+					targetCondStack = targetCondStack[:len(targetCondStack)-1]
+					mergedTargets := slices.Clone(f.completedTargets)
+					mergedU := f.completedUnresolved
+					mergedOv := f.completedOverflow
+					mergeTargetSet(&mergedTargets, &mergedU, &mergedOv, curTargets, curUnresolved, curOverflow)
+					if !f.sawPlainElse {
+						mergeTargetSet(&mergedTargets, &mergedU, &mergedOv, f.entryTargets, f.entryUnresolved, f.entryOverflow)
+					}
+					curTargets = mergedTargets
+					curUnresolved = mergedU
+					curOverflow = mergedOv
+				}
+			case makeCondNone:
 			}
 			continue
 		}
 		if _, _, _, ok := vt.handleDefineHeader(line); ok {
 			ruleState.exitRule()
-			if condDepth == 0 {
-				curTargets = nil
-				curUnresolved = false
-				curOverflow = false
-				sawRecipeSinceHeader = false
-			}
+			clearCurTargets()
 			defineDepth = 1
 			continue
 		}
 		if vt.handleUndefine(line) {
 			ruleState.exitRule()
-			if condDepth == 0 {
-				curTargets = nil
-				curUnresolved = false
-				curOverflow = false
-				sawRecipeSinceHeader = false
-			}
+			clearCurTargets()
 			continue
 		}
 		if vt.handleGlobalVarAssign(line) {
 			ruleState.exitRule()
-			if condDepth == 0 {
-				curTargets = nil
-				curUnresolved = false
-				curOverflow = false
-				sawRecipeSinceHeader = false
-			}
+			clearCurTargets()
 			continue
 		}
 		rawTargets, _, inlineRecipe, hasInlineRecipe, _, _, ok := parseMakefileTargetHeaderWithState(line)
 		if !ok {
 			ruleState.exitRule()
-			if condDepth == 0 {
-				curTargets = nil
-				curUnresolved = false
-				curOverflow = false
-				sawRecipeSinceHeader = false
-			}
+			clearCurTargets()
 			continue
 		}
 		ruleState.enterRule()
-		if condDepth == 0 || sawRecipeSinceHeader {
-			curTargets = nil
-			curUnresolved = false
-			curOverflow = false
-			sawRecipeSinceHeader = false
-		}
+		clearCurTargets()
 		for _, rt := range rawTargets {
 			cands, ov := expandMakeTargetCandidatesInEnvs(rt, vt.envs, vt.overflow, &vt.steps)
 			if ov {
@@ -37245,10 +37271,22 @@ func TestIssue264MakeAndShellEdgeCases(t *testing.T) {
 				name: "oneshell_ifndef_test_else_unused_quoted_export_in_tpl",
 				mf:   ".ONESHELL:\ndefine TPL\nifndef UNSET_FLAG\ntest:\nelse\nunused:\nendif\n\texport \"GOFLAGS=-short\"\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nendef\n$(eval $(value TPL))\n",
 			},
+			{
+				name: "oneshell_top_level_inner_recipe_before_else_trailing_export",
+				mf:   ".ONESHELL:\nifndef UNSET_FLAG\ntest:\n\t@echo preparing\nelse\nunused:\n\t@echo unused_prep\nendif\n\texport \"GOFLAGS=-short\"\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "prereq_eval_top_level_inner_recipe_before_else_trailing_eval",
+				mf:   "ifndef UNSET_FLAG\nprep:\n\t@echo preparing\nelse\nunused:\n\t@echo unused_prep\nendif\n\t$(eval test: export GOFLAGS := -short)\ntest: prep\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
 		} {
 			if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
 				t.Fatalf("%s failed open (tab-indented export before active rule must be caught)", tc.name)
 			}
+		}
+		mfOneshellUnusedBranchesSafe := ".ONESHELL:\nifdef A\nunused1:\n\t@echo u1\nelse\nunused2:\n\t@echo u2\nendif\n\texport \"GOFLAGS=-short\"\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if makefileSetsGOFLAGSForTarget(mfOneshellUnusedBranchesSafe, "test") {
+			t.Fatalf("unrelated conditional unused1/unused2 .ONESHELL export false-rejected test")
 		}
 		for _, tc := range []struct {
 			name string
@@ -37277,6 +37315,10 @@ func TestIssue264MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name: "ifndef_test_else_unused_trailing_tab_recipe_hijack_top_level",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nifndef UNSET_FLAG\ntest:\nelse\nunused:\nendif\n\t@echo HIJACKED\n",
+			},
+			{
+				name: "ifndef_test_inner_recipe_else_unused_trailing_tab_recipe_hijack_top_level",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nifndef UNSET_FLAG\ntest:\n\t@echo preparing\nelse\nunused:\n\t@echo unused_prep\nendif\n\t@echo HIJACKED\n",
 			},
 		} {
 			if got, _ := makefileTargetRecipeLines(tc.mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
