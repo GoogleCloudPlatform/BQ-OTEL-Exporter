@@ -78665,6 +78665,257 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("round26_review_regressions", func(t *testing.T) {
+		type parityCase struct {
+			name      string
+			in        string
+			want      string
+			checkJSON bool
+		}
+		cosmosKey := strings.Join([]string{
+			"AbCdEf0123456789+/",
+			"GhIjKlMnOpQrStUvWxYz0123456789+/",
+			"AbCdEf0123456789==",
+		}, "")
+		groups := []struct {
+			name  string
+			cases []parityCase
+		}{
+			{
+				name: "empty_password_preserves_json_and_quoted_fields",
+				cases: []parityCase{
+					{
+						name:      "json_connectionstring_empty_password",
+						in:        `{"connectionString":"Server=db;Database=metrics;Password=","component":"bq"}`,
+						want:      `{"connectionString":"Server=db;Database=metrics;Password=","component":"bq"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_otherfield_empty_password",
+						in:        `{"otherField":"Server=db;Database=metrics;Password=","component":"bq"}`,
+						want:      `{"otherField":"Server=db;Database=metrics;Password=","component":"bq"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_uri_libpq_empty_password",
+						in:        `{"uri":"host=db user=reader password=","component":"bq"}`,
+						want:      `{"uri":"host=db user=reader password=","component":"bq"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_msg_nested_json_empty_password",
+						in:        `{"msg":"{\"otherField\":\"Server=db;Database=metrics;Password=\",\"component\":\"bq\"}"}`,
+						want:      `{"msg":"{\"otherField\":\"Server=db;Database=metrics;Password=\",\"component\":\"bq\"}"}`,
+						checkJSON: true,
+					},
+					{
+						name: "logfmt_quoted_empty_password_variants",
+						in: `level=info uri="Server=db;Database=metrics;Password=" component=bq` + "\n" +
+							`level=info uri="Server=db;Database=metrics;Password=;Encrypt=yes" component=bq` + "\n" +
+							`level=info uri='Server=db;Database=metrics;Password=' component=bq` + "\n" +
+							`level=info uri="host=db user=reader password=" component=bq`,
+						want: `level=info uri="Server=db;Database=metrics;Password=" component=bq` + "\n" +
+							`level=info uri="Server=db;Database=metrics;Password=;Encrypt=yes" component=bq` + "\n" +
+							`level=info uri='Server=db;Database=metrics;Password=' component=bq` + "\n" +
+							`level=info uri="host=db user=reader password=" component=bq`,
+					},
+				},
+			},
+			{
+				name: "libpq_spaces_around_equals_and_comma_semicolon_passwords",
+				cases: []parityCase{
+					{
+						name: "libpq_spaced_eq_and_comma_semicolon_unquoted_values",
+						in: `level=warn uri="host = db.example port = 5432 user = reader password = SecretSpacePass" component=bq` + "\n" +
+							`level=warn uri="host = db.example port = 5432 user = reader password = 'sec ret'" component=bq` + "\n" +
+							`level=warn uri="host=db.example user=reader password=first,Tail42 sslmode=require" component=bq` + "\n" +
+							`level=warn uri="host=db.example user=reader password=first;Tail42 sslmode=require" component=bq` + "\n" +
+							`level=warn uri="host=db.example user=reader password= sslmode=require" component=bq`,
+						want: `level=warn uri="host = db.example port = 5432 user = reader password = [REDACTED]" component=bq` + "\n" +
+							`level=warn uri="host = db.example port = 5432 user = reader password = '[REDACTED]'" component=bq` + "\n" +
+							`level=warn uri="host=db.example user=reader password=[REDACTED] sslmode=require" component=bq` + "\n" +
+							`level=warn uri="host=db.example user=reader password=[REDACTED] sslmode=require" component=bq` + "\n" +
+							`level=warn uri="host=db.example user=reader password= sslmode=require" component=bq`,
+					},
+					{
+						name:      "json_connectionstring_libpq_spaced_eq_with_comma",
+						in:        `{"connectionString":"host = db.example user = reader password = first,Tail42"}`,
+						want:      `{"connectionString":"host = db.example user = reader password = [REDACTED]"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_connectionstring_libpq_spaced_eq_single_quoted",
+						in:        `{"connectionString":"host = db.example port = 5432 user = reader password = 'sec ret' sslmode = require"}`,
+						want:      `{"connectionString":"host = db.example port = 5432 user = reader password = '[REDACTED]' sslmode = require"}`,
+						checkJSON: true,
+					},
+				},
+			},
+			{
+				name: "adonet_quotes_inside_unquoted_and_doubled_quoted_passwords",
+				cases: []parityCase{
+					{
+						name: "adonet_unquoted_quotes_and_doubled_quotes_logfmt",
+						in: `level=warn uri="Server=db.example;Uid=sa;Password=abc'def;Encrypt=yes" component=bq` + "\n" +
+							`level=warn uri='Server=db.example;Uid=sa;Password=abc"def;Encrypt=yes' component=bq` + "\n" +
+							`level=warn dsn="Server=db.example;Uid=sa;Password='my''secret';Encrypt=yes" component=bq` + "\n" +
+							`level=warn dsn='Server=db.example;Uid=sa;Password="my""secret";Encrypt=yes' component=bq`,
+						want: `level=warn uri="Server=db.example;Uid=sa;Password=[REDACTED];Encrypt=yes" component=bq` + "\n" +
+							`level=warn uri='Server=db.example;Uid=sa;Password=[REDACTED];Encrypt=yes' component=bq` + "\n" +
+							`level=warn dsn="Server=db.example;Uid=sa;Password='[REDACTED]';Encrypt=yes" component=bq` + "\n" +
+							`level=warn dsn='Server=db.example;Uid=sa;Password="[REDACTED]";Encrypt=yes' component=bq`,
+					},
+					{
+						name:      "json_connectionstring_adonet_doubled_escaped_quotes",
+						in:        `{"connectionString":"Server=db.example;Uid=sa;Password=\"my\"\"secret\";Encrypt=yes"}`,
+						want:      `{"connectionString":"Server=db.example;Uid=sa;Password=\"[REDACTED]\";Encrypt=yes"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_connectionstring_adonet_unquoted_apostrophe",
+						in:        `{"connectionString":"Server=db.example;Uid=sa;Password=abc'def;Encrypt=yes"}`,
+						want:      `{"connectionString":"Server=db.example;Uid=sa;Password=[REDACTED];Encrypt=yes"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_msg_wrapped_adonet_doubled_escaped_quotes",
+						in:        `{"msg":"uri=\"Server=db.example;Uid=sa;Password=\\\"my\\\"\\\"secret\\\";Encrypt=yes\""}`,
+						want:      `{"msg":"uri=\"Server=db.example;Uid=sa;Password=\\\"[REDACTED]\\\";Encrypt=yes\""}`,
+						checkJSON: true,
+					},
+				},
+			},
+			{
+				name: "auth_scheme_camel_case_and_siblings_digest_response",
+				cases: []parityCase{
+					{
+						name: "logfmt_camel_case_auth_scheme_digest_response",
+						in: `level=warn authScheme=Digest response=6629fae49393a05397450978507c4ef1 component=bq` + "\n" +
+							`level=warn authType=Digest response=6629fae49393a05397450978507c4ef1 component=bq` + "\n" +
+							`level=warn authMethod=Digest response=6629fae49393a05397450978507c4ef1 component=bq` + "\n" +
+							`level=warn authorizationScheme=Digest response=6629fae49393a05397450978507c4ef1 component=bq` + "\n" +
+							`level=warn authScheme=Digest response=401 component=bq` + "\n" +
+							`level=warn authScheme=Digest response=403 component=bq`,
+						want: `level=warn authScheme=Digest response=[REDACTED] component=bq` + "\n" +
+							`level=warn authType=Digest response=[REDACTED] component=bq` + "\n" +
+							`level=warn authMethod=Digest response=[REDACTED] component=bq` + "\n" +
+							`level=warn authorizationScheme=Digest response=[REDACTED] component=bq` + "\n" +
+							`level=warn authScheme=Digest response=401 component=bq` + "\n" +
+							`level=warn authScheme=Digest response=403 component=bq`,
+					},
+					{
+						name:      "json_authscheme_digest_response_hex",
+						in:        `{"authScheme":"Digest","response":"6629fae49393a05397450978507c4ef1"}`,
+						want:      `{"authScheme":"Digest","response":"[REDACTED]"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_authscheme_digest_response_401_preserved",
+						in:        `{"authScheme":"Digest","response":"401"}`,
+						want:      `{"authScheme":"Digest","response":"401"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_msg_authscheme_digest_response_hex",
+						in:        `{"msg":"authScheme=Digest response=6629fae49393a05397450978507c4ef1 status=401"}`,
+						want:      `{"msg":"authScheme=Digest response=[REDACTED] status=401"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_msg_authscheme_digest_response_401_preserved",
+						in:        `{"msg":"authScheme=Digest response=401 component=bq"}`,
+						want:      `{"msg":"authScheme=Digest response=401 component=bq"}`,
+						checkJSON: true,
+					},
+				},
+			},
+			{
+				name: "cosmos_db_account_endpoint_and_key_both_orders",
+				cases: []parityCase{
+					{
+						name: "logfmt_and_standalone_cosmos_both_orders",
+						in: `level=warn uri="AccountEndpoint=https://acct.documents.azure.com:443/;AccountKey=` + cosmosKey + `;" component=bq` + "\n" +
+							`level=warn uri="AccountKey=` + cosmosKey + `;AccountEndpoint=https://acct.documents.azure.com:443/;" component=bq` + "\n" +
+							`AccountEndpoint=https://acct.documents.azure.com:443/;AccountKey=` + cosmosKey + `;` + "\n" +
+							`AccountKey=` + cosmosKey + `;AccountEndpoint=https://acct.documents.azure.com:443/;`,
+						want: `level=warn uri="AccountEndpoint=https://acct.documents.azure.com:443/;AccountKey=[REDACTED];" component=bq` + "\n" +
+							`level=warn uri="AccountKey=[REDACTED];AccountEndpoint=https://acct.documents.azure.com:443/;" component=bq` + "\n" +
+							`AccountEndpoint=https://acct.documents.azure.com:443/;AccountKey=[REDACTED];` + "\n" +
+							`AccountKey=[REDACTED];AccountEndpoint=https://acct.documents.azure.com:443/;`,
+					},
+					{
+						name:      "json_connectionstring_cosmos_endpoint_first",
+						in:        `{"connectionString":"AccountEndpoint=https://acct.documents.azure.com:443/;AccountKey=` + cosmosKey + `;"}`,
+						want:      `{"connectionString":"AccountEndpoint=https://acct.documents.azure.com:443/;AccountKey=[REDACTED];"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_connectionstring_cosmos_key_first",
+						in:        `{"connectionString":"AccountKey=` + cosmosKey + `;AccountEndpoint=https://acct.documents.azure.com:443/;"}`,
+						want:      `{"connectionString":"AccountKey=[REDACTED];AccountEndpoint=https://acct.documents.azure.com:443/;"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_uri_cosmos_key_first",
+						in:        `{"uri":"AccountKey=` + cosmosKey + `;AccountEndpoint=https://acct.documents.azure.com:443/;"}`,
+						want:      `{"uri":"AccountKey=[REDACTED];AccountEndpoint=https://acct.documents.azure.com:443/;"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_otherfield_cosmos_key_first",
+						in:        `{"otherField":"AccountKey=` + cosmosKey + `;AccountEndpoint=https://acct.documents.azure.com:443/;"}`,
+						want:      `{"otherField":"AccountKey=[REDACTED];AccountEndpoint=https://acct.documents.azure.com:443/;"}`,
+						checkJSON: true,
+					},
+				},
+			},
+			{
+				name: "long_alphanumeric_otp_totp_route_segments",
+				cases: []parityCase{
+					{
+						name: "eight_plus_char_alphanumeric_otp_masked_while_benign_preserved",
+						in: `level=info uri=/auth/otp/3G8X5Q2Z component=bq` + "\n" +
+							`level=info uri=/auth/totp/3G8X5Q2Z component=bq` + "\n" +
+							`level=info uri=/auth/otp/a7b9k2m4 component=bq` + "\n" +
+							`level=info uri=https://app.example/#/auth/otp/3G8X5Q2Z component=bq` + "\n" +
+							`level=info uri=/auth/otp/v1alpha1 component=bq` + "\n" +
+							`level=info uri=/auth/otp/status component=bq` + "\n" +
+							`level=info uri=/auth/otp/oauth2 component=bq` + "\n" +
+							`level=info uri=/auth/otp/sha256 component=bq` + "\n" +
+							`level=info uri=/auth/otp/base32 component=bq` + "\n" +
+							`level=info uri=/auth/otp/ed25519 component=bq`,
+						want: `level=info uri=/auth/otp/[REDACTED] component=bq` + "\n" +
+							`level=info uri=/auth/totp/[REDACTED] component=bq` + "\n" +
+							`level=info uri=/auth/otp/[REDACTED] component=bq` + "\n" +
+							`level=info uri=https://app.example/#/auth/otp/[REDACTED] component=bq` + "\n" +
+							`level=info uri=/auth/otp/v1alpha1 component=bq` + "\n" +
+							`level=info uri=/auth/otp/status component=bq` + "\n" +
+							`level=info uri=/auth/otp/oauth2 component=bq` + "\n" +
+							`level=info uri=/auth/otp/sha256 component=bq` + "\n" +
+							`level=info uri=/auth/otp/base32 component=bq` + "\n" +
+							`level=info uri=/auth/otp/ed25519 component=bq`,
+					},
+				},
+			},
+		}
+		for _, g := range groups {
+			t.Run(g.name, func(t *testing.T) {
+				for _, tc := range g.cases {
+					if tc.checkJSON {
+						got := sanitizeCollectorDiagnosticsWithExporterID(tc.in, nil, nil)
+						if got != tc.want {
+							t.Fatalf("%s:\ngot:  %q\nwant: %q", tc.name, got, tc.want)
+						}
+						if !json.Valid([]byte(got)) {
+							t.Fatalf("%s: sanitized JSON invalid: %s", tc.name, got)
+						}
+					}
+					assertExactParity(t, tc.name, tc.in+"\n", tc.want)
+				}
+			})
+		}
+	})
 }
 
 var raceDetectorEnabled = func() bool {
