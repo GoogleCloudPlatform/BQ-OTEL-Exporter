@@ -77890,6 +77890,67 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 						in:   `level=info body="oauth_token=req1&oauth_verifier=7be083ca" component=bq`,
 						want: `level=info body="oauth_token=[REDACTED]&oauth_verifier=[REDACTED]" component=bq`,
 					},
+					{
+						name: "mysql_closed_quote_siblings_do_not_bleed_into_following_dsn",
+						in: `level=warn tag='alpha' dsn=reader:SecretPass47@tcp(db.example:3306)/app` + "\n" +
+							`level=warn caller='db.go:42' dsn=reader:SecretPass47@tcp(db.example:3306)/app`,
+						want: `level=warn tag='alpha' dsn=reader:[REDACTED]@tcp(db.example:3306)/app` + "\n" +
+							`level=warn caller='db.go:42' dsn=reader:[REDACTED]@tcp(db.example:3306)/app`,
+					},
+					{
+						name:      "json_msg_closed_escaped_quote_and_nested_json_mysql_dsn",
+						in:        `{"level":"warn","msg":"dsn=\"foo\" other=reader:SecretPass47@tcp(db.example:3306)/app"}`,
+						want:      `{"level":"warn","msg":"dsn=\"foo\" other=reader:[REDACTED]@tcp(db.example:3306)/app"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_msg_closed_escaped_colon_quote_does_not_corrupt_following_dsn",
+						in:        `{"level":"warn","msg":"dsn=\"a:b\" other=reader:SecretPass47@tcp(db.example:3306)/app"}`,
+						want:      `{"level":"warn","msg":"dsn=\"a:b\" other=reader:[REDACTED]@tcp(db.example:3306)/app"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_msg_nested_json_mysql_dsn_with_and_without_spaces",
+						in:        `{"msg":"{\"dsn\":\"reader:Secret Pass47@tcp(db.example:3306)/app\"}"}`,
+						want:      `{"msg":"{\"dsn\":\"reader:[REDACTED]@tcp(db.example:3306)/app\"}"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_msg_nested_json_mysql_dsn_no_spaces_valid_json",
+						in:        `{"msg":"{\"dsn\":\"reader:SecretPass47@tcp(db.example:3306)/app\"}"}`,
+						want:      `{"msg":"{\"dsn\":\"reader:[REDACTED]@tcp(db.example:3306)/app\"}"}`,
+						checkJSON: true,
+					},
+					{
+						name: "standalone_form_encoded_delimiters_escapes_and_boolean_metadata",
+						in: `level=warn msg="payload (oauth_token=req1&oauth_verifier=7be083ca) failed"` + "\n" +
+							`level=info msg="body=\"oauth_token=req1&oauth_verifier=7be083ca\""` + "\n" +
+							`level=info msg="body=oauth_token=req1&oauth_verifier=7be083ca,status=200"` + "\n" +
+							`level=info body="has_password=true&use_password=false"`,
+						want: `level=warn msg="payload (oauth_token=[REDACTED]&oauth_verifier=[REDACTED]) failed"` + "\n" +
+							`level=info msg="body=\"oauth_token=[REDACTED]&oauth_verifier=[REDACTED]\""` + "\n" +
+							`level=info msg="body=oauth_token=[REDACTED]&oauth_verifier=[REDACTED],status=200"` + "\n" +
+							`level=info body="has_password=true&use_password=false"`,
+					},
+					{
+						name:      "json_uri_and_msg_embedded_form_encoded_valid_json",
+						in:        `{"uri":"x=\"oauth_token=req1&oauth_verifier=7be083ca\"","msg":"body=\"oauth_token=req1&oauth_verifier=7be083ca\""}`,
+						want:      `{"uri":"x=\"oauth_token=[REDACTED]&oauth_verifier=[REDACTED]\"","msg":"body=\"oauth_token=[REDACTED]&oauth_verifier=[REDACTED]\""}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_unicode_ampersand_form_encoded_body",
+						in:        `{"body":"oauth_token=req1\u0026oauth_verifier=7be083ca","msg":"body=\"oauth_token=req1\\u0026oauth_verifier=7be083ca\""}`,
+						want:      `{"body":"oauth_token=[REDACTED]\u0026oauth_verifier=[REDACTED]","msg":"body=\"oauth_token=[REDACTED]\\u0026oauth_verifier=[REDACTED]\""}`,
+						checkJSON: true,
+					},
+					{
+						name: "usage_unique_requires_code_in_clause_preserving_llm_usage_unique_id",
+						in: `level=info event=llm_usage unique_id=req1 prompt_tokens=100 completion_tokens=50 tokens=150` + "\n" +
+							`level=info msg="saisissez le code a usage unique" token_bucket=10 tokens=482736`,
+						want: `level=info event=llm_usage unique_id=req1 prompt_tokens=100 completion_tokens=50 tokens=150` + "\n" +
+							`level=info msg="saisissez le code a usage unique" token_bucket=10 tokens=[REDACTED]`,
+					},
 				},
 			},
 		}

@@ -26158,46 +26158,149 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 	appendSensitiveURLQueryParamSpansFull(val, baseOff, enclosingQuote, depth, allowAmbiguousOpaque, false, appendSpan)
 }
 
-// appendStandaloneFormEncodedSecretSpans scans whitespace-free
-// application/x-www-form-urlencoded `k1=v1&k2=v2` tokens (without a leading
-// `?`, `#`, or `;`) and redacts values whose keys are explicit standalone
-// credential keys (e.g. oauth_token, oauth_verifier, code_verifier,
-// client_secret, access_token) while leaving non-secret params untouched.
+func isStandaloneFormBoundaryByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n' ||
+		b == '"' || b == '\'' || b == '(' || b == ')' ||
+		b == '{' || b == '}' || b == '[' || b == ']' ||
+		b == '<' || b == '>' || b == ','
+}
+
+// appendStandaloneFormEncodedSecretSpans scans whitespace- and delimiter-free
+// application/x-www-form-urlencoded `k1=v1&k2=v2` (including JSON `\u0026` /
+// `\\u0026` separators) tokens without a leading `?`, `#`, or `;` and redacts
+// values whose keys are explicit standalone credential keys (e.g. oauth_token,
+// oauth_verifier, code_verifier, client_secret, access_token) while preserving
+// JSON escapes, outer punctuation, and safe boolean metadata flags.
 func appendStandaloneFormEncodedSecretSpans(val string, baseOff int, appendSpan func(start, end int)) {
-	if strings.IndexByte(val, '&') < 0 || strings.IndexByte(val, '=') < 0 {
+	hasAmp := strings.IndexByte(val, '&') >= 0 || containsASCIIFold(val, `\u0026`)
+	hasEq := strings.IndexByte(val, '=') >= 0 || containsASCIIFold(val, `\u003d`)
+	if !hasAmp || !hasEq {
 		return
 	}
 	for i := 0; i < len(val); {
-		for i < len(val) && (val[i] == ' ' || val[i] == '\t' || val[i] == '"' || val[i] == '\'' || val[i] == '\r' || val[i] == '\n') {
+		if isStandaloneFormBoundaryByte(val[i]) {
 			i++
+			continue
 		}
-		if i >= len(val) {
-			break
+		if val[i] == '\\' {
+			if cp, _, totalLen, ok := matchJSONUnicodeEscapeAt(val, i); ok {
+				if cp <= 0x20 || (cp < 0x80 && isStandaloneFormBoundaryByte(byte(cp))) {
+					i += totalLen
+					continue
+				}
+			} else {
+				k := i
+				for k < len(val) && val[k] == '\\' {
+					k++
+				}
+				bs := k - i
+				if k < len(val) && (val[k] == '"' || val[k] == '\'' || (bs%2 == 1 && (val[k] == 'n' || val[k] == 'r' || val[k] == 't'))) {
+					i = k + 1
+					continue
+				}
+			}
 		}
 		tokStart := i
-		for i < len(val) && val[i] != ' ' && val[i] != '\t' && val[i] != '"' && val[i] != '\'' && val[i] != '\r' && val[i] != '\n' {
+		tokEnd := i
+		for i < len(val) {
+			c := val[i]
+			if isStandaloneFormBoundaryByte(c) {
+				tokEnd = i
+				break
+			}
+			if c == '\\' {
+				if cp, prefixKeep, totalLen, ok := matchJSONUnicodeEscapeAt(val, i); ok {
+					if cp <= 0x20 || (cp < 0x80 && isStandaloneFormBoundaryByte(byte(cp))) {
+						tokEnd = i + prefixKeep
+						i += totalLen
+						break
+					}
+					i += totalLen
+					tokEnd = i
+					continue
+				}
+				k := i
+				for k < len(val) && val[k] == '\\' {
+					k++
+				}
+				bs := k - i
+				if k >= len(val) || val[k] == '"' || val[k] == '\'' || (bs%2 == 1 && (val[k] == 'n' || val[k] == 'r' || val[k] == 't')) {
+					tokEnd = i
+					if k < len(val) {
+						i = k + 1
+					} else {
+						i = k
+					}
+					break
+				}
+				i = k
+				tokEnd = i
+				continue
+			}
 			i++
+			tokEnd = i
 		}
-		tok := val[tokStart:i]
-		if strings.IndexByte(tok, '&') < 0 || strings.IndexByte(tok, '=') < 0 || strings.ContainsAny(tok, "?#;") {
+		tok := val[tokStart:tokEnd]
+		if len(tok) < 5 || strings.ContainsAny(tok, "?#;") {
+			continue
+		}
+		if (strings.IndexByte(tok, '&') < 0 && !containsASCIIFold(tok, `\u0026`)) ||
+			(strings.IndexByte(tok, '=') < 0 && !containsASCIIFold(tok, `\u003d`)) {
 			continue
 		}
 		for p := 0; p < len(tok); {
 			segEnd := len(tok)
-			if amp := strings.IndexByte(tok[p:], '&'); amp >= 0 {
-				segEnd = p + amp
-			}
-			seg := tok[p:segEnd]
-			if eq := strings.IndexByte(seg, '='); eq > 0 && eq+1 < len(seg) {
-				key := decodePercentASCIIKey(seg[:eq])
-				if isExplicitStandaloneCredentialLogfmtKey(key) {
-					v := seg[eq+1:]
-					if v != "[REDACTED]" && v != "[REDACTED_PRIVATE_KEY]" {
-						appendSpan(baseOff+tokStart+p+eq+1, baseOff+tokStart+segEnd)
+			nextP := len(tok)
+			for q := p; q < len(tok); q++ {
+				if tok[q] == '&' {
+					segEnd = q
+					nextP = q + 1
+					break
+				}
+				if tok[q] == '\\' {
+					if cp, prefixKeep, totalLen, ok := matchJSONUnicodeEscapeAt(tok, q); ok {
+						if cp == '&' {
+							segEnd = q + prefixKeep
+							nextP = q + totalLen
+							break
+						}
+						q += totalLen - 1
 					}
 				}
 			}
-			p = segEnd + 1
+			segStart := p
+			seg := tok[segStart:segEnd]
+			if eqStart, eqEnd, ok := findQueryParamEqInSegWithOpts(seg, true, false); ok && eqStart > 0 && eqEnd < len(seg) {
+				key := decodePercentASCIIKey(seg[:eqStart])
+				if segStart == 0 && !isExplicitStandaloneCredentialLogfmtKey(key) && isSafeLogfmtKeyName(key) {
+					rest := seg[eqEnd:]
+					if eq2Start, eq2End, ok2 := findQueryParamEqInSegWithOpts(rest, true, false); ok2 && eq2Start > 0 && eq2End < len(rest) {
+						segStart += eqEnd
+						seg = rest
+						eqStart = eq2Start
+						eqEnd = eq2End
+						key = decodePercentASCIIKey(seg[:eqStart])
+					}
+				}
+				if isExplicitStandaloneCredentialLogfmtKey(key) {
+					vEndRel := len(seg)
+					// Never absorb a trailing odd backslash before an escaped delimiter.
+					bsTrail := 0
+					for vEndRel-1-bsTrail >= eqEnd && seg[vEndRel-1-bsTrail] == '\\' {
+						bsTrail++
+					}
+					if bsTrail%2 == 1 {
+						vEndRel--
+					}
+					if vEndRel > eqEnd {
+						v := seg[eqEnd:vEndRel]
+						if v != "[REDACTED]" && v != "[REDACTED_PRIVATE_KEY]" && !isSafeBooleanPasswordMetadataKV(key, v) {
+							appendSpan(baseOff+tokStart+segStart+eqEnd, baseOff+tokStart+segStart+vEndRel)
+						}
+					}
+				}
+			}
+			p = nextP
 		}
 	}
 }
@@ -27186,6 +27289,7 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 	}
 	var prevPrev, prev string
 	prevWasLogLevelError := false
+	sawCodeInClause := false
 	pendingPin := false
 	pinPostSteps := 0
 	pinPreSteps := 0
@@ -27208,6 +27312,7 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 				pinPostSteps = 0
 			}
 			pinPreSteps = 0
+			sawCodeInClause = false
 		}
 		// At the start of each alphanumeric run, check the whole normalized
 		// identifier before CamelCase splitting so mixed-case identifiers such
@@ -27489,9 +27594,13 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 				return bareTokensCtxDisallow
 			}
 		case "usage":
-			if w == "unique" {
+			if w == "unique" && sawCodeInClause && !inSameIdent &&
+				(i >= len(line) || (line[i] != '_' && line[i] != '-' && line[i] != '=' && line[i] != ':')) {
 				return bareTokensCtxDisallow
 			}
+		}
+		if w == "code" || w == "codes" {
+			sawCodeInClause = true
 		}
 		if prevPrev == "prompt" && prev == "for" && (w == "token" || w == "tokens" || w == "code" || w == "codes") {
 			return bareTokensCtxDisallow
@@ -31911,40 +32020,87 @@ func matchMySQLSlashAt(s string, pos int) int {
 	return 0
 }
 
+func hasClosingMySQLQuoteAfter(norm string, targetEnd int, quote byte, quoteBS int) bool {
+	limit := min(len(norm), targetEnd+256)
+	for j := targetEnd; j < limit; j++ {
+		c := norm[j]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			return false
+		}
+		if c == '\\' {
+			k := j
+			for k < limit && norm[k] == '\\' {
+				k++
+			}
+			bs := k - j
+			if k < limit && norm[k] == quote && bs == quoteBS {
+				return true
+			}
+			if quoteBS == 0 && k < limit && bs%2 == 1 && (norm[k] == 'n' || norm[k] == 'r' || norm[k] == 't') {
+				return false
+			}
+			j = k - 1
+			continue
+		}
+		if c == quote {
+			return quoteBS == 0
+		}
+	}
+	return false
+}
+
 // findMySQLQuotedFieldOpen scans backward from atIdx within [minScan, atIdx)
 // to detect if atIdx sits inside a non-message quoted field (e.g.
 // `uri="reader:Secret Pass47@tcp(...)/db"`, `"dsn":"reader:pa\"ss@tcp(...)/db"`,
-// `msg="dsn=\"reader:Secret Pass47@tcp(...)/db\""`), returning the opening body
-// start index and enclosing quote metadata.
-func findMySQLQuotedFieldOpen(norm string, minScan, atIdx int) (bodyStart int, quote byte, quoteBS int, ok bool) {
+// `msg="dsn=\"reader:Secret Pass47@tcp(...)/db\""`,
+// `{"msg":"{\"dsn\":\"reader:Secret Pass47@tcp(...)/db\"}"}`), returning the
+// opening body start index and enclosing quote metadata.
+func findMySQLQuotedFieldOpen(norm string, minScan, atIdx, targetEnd int) (bodyStart int, quote byte, quoteBS int, ok bool) {
+	closedSingle := false
+	closedEscDouble := false
 	for i := atIdx - 1; i >= minScan; i-- {
 		c := norm[i]
 		if c == '\r' || c == '\n' {
 			break
 		}
-		if c == '"' || c == '\'' {
-			bs := 0
-			for i-1-bs >= minScan && norm[i-1-bs] == '\\' {
-				bs++
-			}
-			// Odd backslash count before quote inside a JSON string is an escaped
-			// inner quote unless directly preceded by `key=` (e.g. `dsn=\"...`).
-			p := i - bs
-			for p > 0 && (norm[p-1] == ' ' || norm[p-1] == '\t') {
-				p--
-			}
-			if p > 0 && (norm[p-1] == '=' || (c == '"' && bs == 0 && norm[p-1] == ':')) {
+		if c != '"' && c != '\'' {
+			continue
+		}
+		bs := 0
+		for i-1-bs >= minScan && norm[i-1-bs] == '\\' {
+			bs++
+		}
+		p := i - bs
+		for p > 0 && (norm[p-1] == ' ' || norm[p-1] == '\t') {
+			p--
+		}
+		switch {
+		case c == '"' && bs == 0:
+			if p > 0 && (norm[p-1] == '=' || norm[p-1] == ':') {
 				key := extractFieldKeyBeforeAssign(norm, p-1)
-				if key != "" && !isFreeFormMessageKeyLow(strings.ToLower(key)) {
-					return i + 1, c, bs, true
+				if key != "" && !isFreeFormMessageKeyLow(strings.ToLower(key)) && hasClosingMySQLQuoteAfter(norm, targetEnd, '"', 0) {
+					return i + 1, '"', 0, true
 				}
 			}
-			// A bare unescaped closing/opening quote with no key assignment means
-			// we are not inside a single-value quoted field for that quote kind.
-			if bs == 0 && c == '"' {
-				return 0, 0, 0, false
+			return 0, 0, 0, false
+		case c == '\'' && bs == 0:
+			if !closedSingle && p > 0 && norm[p-1] == '=' {
+				key := extractFieldKeyBeforeAssign(norm, p-1)
+				if key != "" && !isFreeFormMessageKeyLow(strings.ToLower(key)) && hasClosingMySQLQuoteAfter(norm, targetEnd, '\'', 0) {
+					return i + 1, '\'', 0, true
+				}
 			}
+			closedSingle = true
+		case c == '"' && bs == 1:
+			if !closedEscDouble && p > 0 && (norm[p-1] == '=' || norm[p-1] == ':') {
+				key := extractFieldKeyBeforeAssign(norm, p-1)
+				if key != "" && !isFreeFormMessageKeyLow(strings.ToLower(key)) && hasClosingMySQLQuoteAfter(norm, targetEnd, '"', 1) {
+					return i + 1, '"', 1, true
+				}
+			}
+			closedEscDouble = true
 		}
+		i -= bs
 	}
 	return 0, 0, 0, false
 }
@@ -32048,7 +32204,7 @@ func collectMySQLNativeDSNSpansInNorm(norm string, appendMapped func(nStart, nEn
 		minScan := max(lastConsumedEnd, atIdx-512)
 		tokStart := atIdx
 		quotedField := false
-		if qStart, _, _, qOK := findMySQLQuotedFieldOpen(norm, minScan, atIdx); qOK {
+		if qStart, _, _, qOK := findMySQLQuotedFieldOpen(norm, minScan, atIdx, targetEnd); qOK {
 			// Verify no `//` (scheme-prefixed URI) sits between qStart and atIdx.
 			if strings.Contains(norm[qStart:atIdx], "//") {
 				pos = targetEnd
@@ -32072,8 +32228,8 @@ func collectMySQLNativeDSNSpansInNorm(norm string, appendMapped func(nStart, nEn
 					if bs%2 == 0 {
 						break
 					}
-					// Escaped quote `\"` preceded by `=` opens an embedded quoted value (`dsn=\"...`).
-					if tokStart-1-bs > 0 && norm[tokStart-2-bs] == '=' {
+					// Escaped quote `\"` preceded by `=` or `:` opens an embedded quoted value (`dsn=\"...` or `\"dsn\":\"...`).
+					if tokStart-1-bs > 0 && (norm[tokStart-2-bs] == '=' || norm[tokStart-2-bs] == ':') {
 						break
 					}
 					tokStart -= bs + 1
@@ -32943,6 +33099,16 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 			})
 		}
 	}, 0, allowAmbiguousOpaque)
+	appendStandaloneFormEncodedSecretSpans(inner, baseOff, func(s, e int) {
+		if !isPosCoveredBySortedMasks(s, enclosingMasks) {
+			spans = append(spans, diagSpan{
+				start: s,
+				end:   e,
+				kind:  diagSpanCred,
+				repl:  "[REDACTED]",
+			})
+		}
+	})
 	if strings.IndexByte(inner, '=') < 0 && !strings.Contains(inner, "u003d") && !strings.Contains(inner, "u003D") {
 		return spans
 	}
@@ -34153,6 +34319,19 @@ func appendNonQuotedStructuralSpansCore(
 					})
 				}
 			}, 0, false)
+		}
+		if strings.IndexByte(line, '&') >= 0 || containsASCIIFold(line, `\u0026`) {
+			eolLine := stripSingleTrailingCR(line, len(line))
+			appendStandaloneFormEncodedSecretSpans(line[:eolLine], offset, func(s, e int) {
+				if !isPosCoveredBySortedMasks(s, enclosingMasks) {
+					colonSpans = append(colonSpans, diagSpan{
+						start: s,
+						end:   e,
+						kind:  diagSpanCred,
+						repl:  "[REDACTED]",
+					})
+				}
+			})
 		}
 		if !nonCredJSON.active || !nonCredJSON.inString || nonCredJSON.topEffCred() {
 			if yamlSpans := collectYAMLCredentialLineSpans(line, offset, enclosingMasks); len(yamlSpans) > 0 {
