@@ -16195,6 +16195,9 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 			if c == '?' || c == '#' || c == ' ' || c == '\t' || c == '<' || c == '>' || c == '}' || c == ']' {
 				break
 			}
+			if c == ',' && urlEnd+1 < len(s) && (hasHTTPURLPrefixFold(s[urlEnd+1:]) || strings.HasPrefix(s[urlEnd+1:], "//")) {
+				break
+			}
 			if c == '%' && urlEnd+3 < len(s) && strings.EqualFold(s[urlEnd:urlEnd+3], "%23") {
 				afterHash := urlEnd + 3
 				if s[afterHash] == '/' || matchHashBangMarkAt(s, afterHash) > 0 {
@@ -19204,7 +19207,7 @@ const diagJSONSecretKeyPattern = `(?i:(?:[a-z0-9_-]+\.)*(?:` +
 	`private_key|private-key|private_key_id|private-key-id|client_secret|client-secret|client_email|client-email|client_id|client-id|` +
 	`refresh_token|access_token|id_token|subject_token|actor_token|session_token|auth_token|bearer_token|api_token|oauth_token|oauth_verifier|code_verifier|pkce_verifier|oauth_signature|` +
 	`refresh-token|access-token|id-token|subject-token|actor-token|session-token|auth-token|bearer-token|api-token|oauth-token|oauth-verifier|code-verifier|pkce-verifier|oauth-signature|` +
-	`confirmation_code|confirmation-code|confirm_code|confirm-code|verification_code|verification-code|verify_code|verify-code|recovery_code|recovery-code|reset_code|reset-code|backup_code|backup-code|security_code|security-code|activation_code|activation-code|challenge_code|challenge-code|one_time_code|one-time-code|onetime_code|onetime-code|otp_code|otp-code|mfa_code|mfa-code|totp_code|totp-code|hotp_code|hotp-code|pin_code|pin-code|passcode|auth_code|auth-code|authorization_code|authorization-code|oauth_code|oauth-code|login_code|login-code|signin_code|signin-code|signup_code|signup-code|invite_code|invite-code|` +
+	`confirmation_code|confirmation-code|confirm_code|confirm-code|verification_code|verification-code|verify_code|verify-code|recovery_code|recovery-code|reset_code|reset-code|backup_code|backup-code|security_code|security-code|activation_code|activation-code|challenge_code|challenge-code|one_time_code|one-time-code|onetime_code|onetime-code|otp_code|otp-code|mfa_code|mfa-code|totp_code|totp-code|hotp_code|hotp-code|pin_code|pin-code|passcode|auth_code|auth-code|authorization_code|authorization-code|oauth_code|oauth-code|login_code|login-code|signin_code|signin-code|signup_code|signup-code|invite_code|invite-code|sms_code|sms-code|email_code|email-code|2fa_code|2fa-code|device_code|device-code|user_code|user-code|` +
 	`token_json|token-json|credentials_json|credentials-json|credentials_file|credentials-file|credential_file|credential-file|` +
 	`impersonate|impersonate_service_account|impersonate-service-account|audience|` +
 	`password|passwd|passphrase|secret|secret_key|secret-key|signing_secret|hmac_secret|webhook_secret|jwt_secret|session_secret|shared_secret|api_secret|` +
@@ -19213,7 +19216,7 @@ const diagJSONSecretKeyPattern = `(?i:(?:[a-z0-9_-]+\.)*(?:` +
 	`x-goog-iap-jwt-assertion|x_goog_iap_jwt_assertion|iap-jwt-assertion|iap_jwt_assertion|jwt-assertion|jwt_assertion|` +
 	`x-auth-token|x_auth_token|x-api-token|x_api_token|x-csrf-token|x_csrf_token|x-xsrf-token|x_xsrf_token|x-amz-security-token|x_amz_security_token|` +
 	`cookie|cookie2|set-cookie|set_cookie|set-cookie2|set_cookie2|bearer|jwt|` +
-	`[a-z0-9_-]+(?:_|-)(?:password|passwd|passphrase|secret|secret_key|secret-key|api_key|api-key|auth_token|auth-token|access_token|access-token|refresh_token|refresh-token|id_token|id-token|subject_token|subject-token|actor_token|actor-token|session_token|session-token|bearer_token|bearer-token|api_token|api-token|oauth_token|oauth-token|oauth_verifier|oauth-verifier|code_verifier|code-verifier|pkce_verifier|pkce-verifier|oauth_signature|oauth-signature|confirmation_code|confirmation-code|confirm_code|confirm-code|verification_code|verification-code|verify_code|verify-code|recovery_code|recovery-code|reset_code|reset-code|backup_code|backup-code|security_code|security-code|activation_code|activation-code|challenge_code|challenge-code|one_time_code|one-time-code|otp_code|otp-code|mfa_code|mfa-code|totp_code|totp-code|hotp_code|hotp-code|pin_code|pin-code|passcode|auth_code|auth-code|authorization_code|authorization-code|oauth_code|oauth-code|login_code|login-code|signup_code|signup-code|invite_code|invite-code|jwt_assertion|jwt-assertion|cookie|cookie2|bearer|jwt|private_key|private-key|private_key_id|private-key-id|client_secret|client-secret|client_email|client-email|client_id|client-id|credentials_json|credentials-json|credentials_file|credentials-file|credential_file|credential-file|token_json|token-json)` +
+	`[a-z0-9_-]+(?:_|-)(?:password|passwd|passphrase|secret|secret_key|secret-key|api_key|api-key|auth_token|auth-token|access_token|access-token|refresh_token|refresh-token|id_token|id-token|subject_token|subject-token|actor_token|actor-token|session_token|session-token|bearer_token|bearer-token|api_token|api-token|oauth_token|oauth-token|oauth_verifier|oauth-verifier|code_verifier|code-verifier|pkce_verifier|pkce-verifier|oauth_signature|oauth-signature|confirmation_code|confirmation-code|confirm_code|confirm-code|verification_code|verification-code|verify_code|verify-code|recovery_code|recovery-code|reset_code|reset-code|backup_code|backup-code|security_code|security-code|activation_code|activation-code|challenge_code|challenge-code|one_time_code|one-time-code|otp_code|otp-code|mfa_code|mfa-code|totp_code|totp-code|hotp_code|hotp-code|pin_code|pin-code|passcode|auth_code|auth-code|authorization_code|authorization-code|oauth_code|oauth-code|login_code|login-code|signup_code|signup-code|invite_code|invite-code|sms_code|sms-code|email_code|email-code|2fa_code|2fa-code|device_code|device-code|user_code|user-code|jwt_assertion|jwt-assertion|cookie|cookie2|bearer|jwt|private_key|private-key|private_key_id|private-key-id|client_secret|client-secret|client_email|client-email|client_id|client-id|credentials_json|credentials-json|credentials_file|credentials-file|credential_file|credential-file|token_json|token-json)` +
 	`)(?:\[\d+\]|\.\d+)?)`
 
 const diagJSONAuthKeyPattern = `(?i:(?:[a-z0-9_-]+\.)*(?:authorization|proxy-authorization|proxy_authorization|[a-z0-9_-]+(?:_|-)authorization)(?:\[\d+\]|\.\d+)?)`
@@ -25682,9 +25685,7 @@ func isSafeNonCredentialQueryParamKeyPlain(k string) bool {
 		"project_code", "project-code", "state",
 		"trace_id", "span_id", "request_id", "correlation_id",
 		"page", "limit", "offset", "cursor", "sort", "filter", "q", "query",
-		"component", "service", "service.name", "service_name", "service-name",
-		"service.namespace", "service.version", "deployment.environment",
-		"host.name", "cloud.region", "cloud.provider",
+		"component", "service",
 		"app", "workload", "role", "job", "env", "tier",
 		"retry_count", "status", "ok", "v", "version", "format", "lang", "locale":
 		return true
@@ -27370,6 +27371,7 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 	prevWasLogLevelError := false
 	sawCodeInClause := false
 	codePromptSteps := 0
+	sawCodePromptBridge := false
 	pendingPin := false
 	pinPostSteps := 0
 	pinPreSteps := 0
@@ -27384,7 +27386,8 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 		}
 		gap := line[gapStart:i]
 		inSameIdent := gap == "" || gap == "_" || gap == "-"
-		if strings.ContainsAny(gap, `=",;{}`) {
+		crossedFieldSep := strings.ContainsAny(gap, `=",;{}`)
+		if crossedFieldSep {
 			if pendingPin {
 				return bareTokensCtxDisallow
 			}
@@ -27394,6 +27397,8 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 			pinPreSteps = 0
 			sawCodeInClause = false
 			codePromptSteps = 0
+			sawCodePromptBridge = false
+			prevPrev = ""
 		}
 		// At the start of each alphanumeric run, check the whole normalized
 		// identifier before CamelCase splitting so mixed-case identifiers such
@@ -27465,6 +27470,10 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 				}
 				if codePromptSteps > 0 {
 					codePromptSteps--
+					ch := line[start]
+					if ch == 'a' || ch == 'A' || (ch >= '0' && ch <= '9') {
+						sawCodePromptBridge = true
+					}
 				}
 			}
 			continue
@@ -27684,25 +27693,28 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 			}
 		}
 		if codePromptSteps > 0 {
-			if w == "code" || w == "codes" || w == "token" {
+			if (w == "code" || w == "codes" || w == "token") && sawCodePromptBridge && !inSameIdent {
 				return bareTokensCtxDisallow
 			}
 			if isCodePromptBridgeWord(w) {
 				codePromptSteps--
+				sawCodePromptBridge = true
 			} else if !isCodePromptVerbWord(w) {
 				codePromptSteps = 0
+				sawCodePromptBridge = false
 			}
 		}
-		if isCodePromptVerbWord(w) {
+		if !inSameIdent && isCodePromptVerbWord(w) {
 			codePromptSteps = 4
+			sawCodePromptBridge = false
 		}
 		if w == "code" || w == "codes" {
 			sawCodeInClause = true
 		}
-		if prevPrev == "prompt" && prev == "for" && (w == "token" || w == "tokens" || w == "code" || w == "codes") {
+		if !crossedFieldSep && prevPrev == "prompt" && prev == "for" && (w == "token" || w == "tokens" || w == "code" || w == "codes") {
 			return bareTokensCtxDisallow
 		}
-		if (prev == "token" || prev == "tokens" || prev == "code" || prev == "codes") &&
+		if !crossedFieldSep && (prev == "token" || prev == "tokens" || prev == "code" || prev == "codes") &&
 			(w == "prompt" || w == "prompted" || w == "prompting") {
 			return bareTokensCtxDisallow
 		}
@@ -29857,6 +29869,11 @@ func hasCredentialLeafSuffix(leaf string) bool {
 		"_login_code", "-login-code",
 		"_signup_code", "-signup-code",
 		"_invite_code", "-invite-code",
+		"_sms_code", "-sms-code",
+		"_email_code", "-email-code",
+		"_2fa_code", "-2fa-code",
+		"_device_code", "-device-code",
+		"_user_code", "-user-code",
 		"_private_key", "-private-key",
 		"_private_key_id", "-private-key-id",
 		"_client_secret", "-client-secret",
@@ -32240,6 +32257,10 @@ func isMySQLEmptyDBBoundaryAt(norm string, pos int) bool {
 	case ' ', '\t', '\r', '\n', '"', '\'', ',', ';', ')', ']', '}', '>':
 		return true
 	case '\\':
+		if cp, prefixKeep, _, ok := matchJSONUnicodeEscapeAt(norm, pos); ok && prefixKeep == 0 {
+			return cp == '?' || cp <= 0x20 || cp == '"' || cp == '\'' ||
+				cp == ',' || cp == ';' || cp == ')' || cp == ']' || cp == '}' || cp == '>'
+		}
 		return pos+1 >= len(norm) || norm[pos+1] == '"' || norm[pos+1] == '\'' ||
 			norm[pos+1] == 'n' || norm[pos+1] == 'r' || norm[pos+1] == 't'
 	default:
@@ -33237,6 +33258,103 @@ func scanJSONMsgJDBCPropValEnd(inner string, valStart int, escapedJSON, inSingle
 	return vTrimStart, vTrimEnd, p
 }
 
+// appendColonKVSecretSpansInJSONMsg scans unquoted `key: value` pairs inside a
+// JSON message string (e.g. `"oauth_verifier: 123456, confirmation_code: 483726"`)
+// where key is an explicit standalone credential key, excluding URL schemes
+// (`://`), JSON quoted keys (`\"key\":`), and safe boolean password metadata.
+func appendColonKVSecretSpansInJSONMsg(inner string, baseOff int, appendSpan func(s, e int)) {
+	if strings.IndexByte(inner, ':') < 0 {
+		return
+	}
+	for pos := 0; pos < len(inner); {
+		rel := strings.IndexByte(inner[pos:], ':')
+		if rel < 0 {
+			break
+		}
+		colonIdx := pos + rel
+		pos = colonIdx + 1
+		if colonIdx+2 < len(inner) && inner[colonIdx+1] == '/' && inner[colonIdx+2] == '/' {
+			continue
+		}
+		if colonIdx == 0 || inner[colonIdx-1] == '"' || inner[colonIdx-1] == '\\' {
+			continue
+		}
+		kEnd := colonIdx
+		kStart := kEnd
+		minK := max(0, kEnd-48)
+		for kStart > minK {
+			b := inner[kStart-1]
+			if !isASCIIAlnum(b) && b != '_' && b != '-' && b != '.' {
+				break
+			}
+			kStart--
+		}
+		if kStart == kEnd {
+			continue
+		}
+		if kStart > 0 {
+			prev := inner[kStart-1]
+			if prev != ' ' && prev != '\t' && prev != ',' && prev != ';' && prev != '(' && prev != '[' && prev != '{' {
+				isEscapedWS := (prev == 'n' || prev == 'r' || prev == 't') && kStart >= 2 && inner[kStart-2] == '\\'
+				if !isEscapedWS {
+					continue
+				}
+			}
+		}
+		key := inner[kStart:kEnd]
+		keyLow := strings.ToLower(key)
+		if keyLow == "credentials" || keyLow == "credential" ||
+			!isExplicitStandaloneCredentialLogfmtKey(key) || isHTTPAuthSchemeLogfmtKey(key, false) ||
+			strings.HasPrefix(keyLow, "x-") || strings.HasPrefix(keyLow, "x_") {
+			continue
+		}
+		if _, isHdr := stripHTTPHeaderKeyPrefix(keyLow); isHdr {
+			continue
+		}
+		vStart := colonIdx + 1
+		for vStart < len(inner) && (inner[vStart] == ' ' || inner[vStart] == '\t') {
+			vStart++
+		}
+		if vStart >= len(inner) {
+			break
+		}
+		firstV := inner[vStart]
+		if firstV == '"' || firstV == '\'' || firstV == '{' || firstV == '[' || firstV == '\\' {
+			continue
+		}
+		if strings.HasPrefix(inner[vStart:], "Str(") || strings.HasPrefix(inner[vStart:], "Slice(") || strings.HasPrefix(inner[vStart:], "Map(") {
+			continue
+		}
+		vEnd := vStart
+		for vEnd < len(inner) {
+			c := inner[vEnd]
+			if c == ' ' || c == '\t' || c == ',' || c == ';' || c == ')' || c == ']' || c == '}' || c == '"' || c == '\'' || c == '\r' || c == '\n' {
+				break
+			}
+			if c == '\\' {
+				if cp, prefixKeep, _, ok := matchJSONUnicodeEscapeAt(inner, vEnd); ok {
+					if cp <= 0x20 || cp == '"' || cp == '\'' || cp == ',' || cp == ';' || cp == ')' || cp == ']' || cp == '}' {
+						vEnd += prefixKeep
+						break
+					}
+				} else if vEnd+1 >= len(inner) || inner[vEnd+1] == '"' || inner[vEnd+1] == '\'' || inner[vEnd+1] == 'n' || inner[vEnd+1] == 'r' || inner[vEnd+1] == 't' {
+					break
+				}
+			}
+			vEnd++
+		}
+		if vEnd <= vStart {
+			continue
+		}
+		v := inner[vStart:vEnd]
+		if v == "[REDACTED]" || v == "[REDACTED_PRIVATE_KEY]" || isSafeBooleanPasswordMetadataKV(key, v) {
+			continue
+		}
+		appendSpan(baseOff+vStart, baseOff+vEnd)
+		pos = vEnd
+	}
+}
+
 func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escapedJSON, allowAmbiguousOpaque bool, enclosingMasks []diagSpan, bareTokensCtx *bareTokensLineContext) []diagSpan {
 	var spans []diagSpan
 	appendSensitiveWebhookURLPathSpansWithOpts(inner, baseOff, func(s, e int) {
@@ -33250,6 +33368,16 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 		}
 	}, 0, allowAmbiguousOpaque)
 	appendStandaloneFormEncodedSecretSpans(inner, baseOff, func(s, e int) {
+		if !isPosCoveredBySortedMasks(s, enclosingMasks) {
+			spans = append(spans, diagSpan{
+				start: s,
+				end:   e,
+				kind:  diagSpanCred,
+				repl:  "[REDACTED]",
+			})
+		}
+	})
+	appendColonKVSecretSpansInJSONMsg(inner, baseOff, func(s, e int) {
 		if !isPosCoveredBySortedMasks(s, enclosingMasks) {
 			spans = append(spans, diagSpan{
 				start: s,
@@ -34302,11 +34430,61 @@ func isNumericJSONSecretKeyLow(keyLow string) bool {
 		"signin_code", "signin-code",
 		"signup_code", "signup-code",
 		"invite_code", "invite-code",
-		"otp", "totp", "hotp":
+		"sms_code", "sms-code",
+		"email_code", "email-code",
+		"2fa_code", "2fa-code",
+		"device_code", "device-code",
+		"user_code", "user-code",
+		"otp", "totp", "hotp", "pin":
 		return true
-	default:
-		return false
 	}
+	for _, suf := range []string{
+		"_oauth_verifier", "-oauth-verifier",
+		"_code_verifier", "-code-verifier",
+		"_pkce_verifier", "-pkce-verifier",
+		"_confirmation_code", "-confirmation-code",
+		"_confirm_code", "-confirm-code",
+		"_verification_code", "-verification-code",
+		"_verify_code", "-verify-code",
+		"_recovery_code", "-recovery-code",
+		"_reset_code", "-reset-code",
+		"_backup_code", "-backup-code",
+		"_security_code", "-security-code",
+		"_activation_code", "-activation-code",
+		"_challenge_code", "-challenge-code",
+		"_one_time_code", "-one-time-code",
+		"_otp_code", "-otp-code",
+		"_mfa_code", "-mfa-code",
+		"_totp_code", "-totp-code",
+		"_hotp_code", "-hotp-code",
+		"_pin_code", "-pin-code",
+		"_passcode", "-passcode",
+		"_auth_code", "-auth-code",
+		"_authorization_code", "-authorization-code",
+		"_oauth_code", "-oauth-code",
+		"_login_code", "-login-code",
+		"_signin_code", "-signin-code",
+		"_signup_code", "-signup-code",
+		"_invite_code", "-invite-code",
+		"_sms_code", "-sms-code",
+		"_email_code", "-email-code",
+		"_2fa_code", "-2fa-code",
+		"_device_code", "-device-code",
+		"_user_code", "-user-code",
+		"_otp", "-otp",
+	} {
+		if strings.HasSuffix(keyLow, suf) {
+			return true
+		}
+	}
+	if strings.HasSuffix(keyLow, "_pin") || strings.HasSuffix(keyLow, "-pin") {
+		pref := keyLow[:len(keyLow)-4]
+		if sep := strings.LastIndexAny(pref, "_-"); sep >= 0 {
+			pref = pref[sep+1:]
+		}
+		return !isBenignPINCompoundPrefix(pref)
+	}
+	return false
 }
 
 // collectJSONNumericSecretSpansInLine masks numeric JSON values for
@@ -34385,6 +34563,20 @@ func collectJSONNumericSecretSpansInLine(line string, lineOffset int, enclosingM
 			}
 			vEnd = fracStart
 		}
+		if vEnd < eol && (line[vEnd] == 'e' || line[vEnd] == 'E') {
+			expPos := vEnd + 1
+			if expPos < eol && (line[expPos] == '+' || line[expPos] == '-') {
+				expPos++
+			}
+			expDigStart := expPos
+			for expPos < eol && line[expPos] >= '0' && line[expPos] <= '9' {
+				expPos++
+			}
+			if expPos == expDigStart {
+				continue
+			}
+			vEnd = expPos
+		}
 		if vEnd < eol {
 			nextB := line[vEnd]
 			if nextB != ',' && nextB != '}' && nextB != ']' && nextB != ' ' && nextB != '\t' && nextB != '\\' {
@@ -34410,10 +34602,18 @@ func collectJSONNumericSecretSpansInLine(line string, lineOffset int, enclosingM
 }
 
 func collectJSONLogMessageKVSecretSpansInLine(line string, lineOffset int, enclosingMasks []diagSpan) []diagSpan {
+	if strings.IndexByte(line, '"') < 0 {
+		return nil
+	}
+	firstColon := strings.IndexByte(line, ':')
+	if firstColon < 0 {
+		return nil
+	}
+	hasSecondColon := strings.IndexByte(line[firstColon+1:], ':') >= 0
 	hasEqOrURL := strings.IndexByte(line, '=') >= 0 || strings.IndexByte(line, '/') >= 0 ||
 		strings.IndexByte(line, '%') >= 0 ||
 		strings.Contains(line, "u003d") || strings.Contains(line, "u003D")
-	if !hasEqOrURL || strings.IndexByte(line, '"') < 0 || strings.IndexByte(line, ':') < 0 {
+	if !hasEqOrURL && !hasSecondColon {
 		return nil
 	}
 	eol := stripSingleTrailingCR(line, len(line))

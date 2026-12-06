@@ -78074,8 +78074,50 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 				cases: []parityCase{
 					{
 						name: "hyphenated_service_name_preserved_and_mixed_case_token_masked",
-						in:   `level=info uri="https://app.example/trace?service.name=checkout-prod-shared-service-01&target=checkout-prod-shared-service-01&x=AbCdEfGh-IjKlMnOpQrStUv-01" component=bq`,
-						want: `level=info uri="https://app.example/trace?service.name=checkout-prod-shared-service-01&target=checkout-prod-shared-service-01&x=[REDACTED]" component=bq`,
+						in: `level=info uri="https://app.example/trace?service.name=checkout-prod-shared-service-01&target=checkout-prod-shared-service-01&x=AbCdEfGh-IjKlMnOpQrStUv-01" component=bq` + "\n" +
+							`level=info uri="https://app.example/trace?service.name=AbCdEfGh-IjKlMnOpQrStUv-01&other=AbCdEfGh-IjKlMnOpQrStUv-01" component=bq`,
+						want: `level=info uri="https://app.example/trace?service.name=checkout-prod-shared-service-01&target=checkout-prod-shared-service-01&x=[REDACTED]" component=bq` + "\n" +
+							`level=info uri="https://app.example/trace?service.name=[REDACTED]&other=[REDACTED]" component=bq`,
+					},
+				},
+			},
+			{
+				name: "code_prompt_boundaries_numeric_json_codes_and_mysql_unicode_query",
+				cases: []parityCase{
+					{
+						name: "benign_code_phrases_and_keys_preserved_while_bridged_code_prompts_masked",
+						in: `level=info msg="submit code diff" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="provide error code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="enter code review" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="request code completion" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info request_code=200 prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info input_code=python prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="Enter a code" token_bucket=10 tokens=483726`,
+						want: `level=info msg="submit code diff" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="provide error code" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="enter code review" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="request code completion" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info request_code=200 prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info input_code=python prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info msg="Enter a code" token_bucket=10 tokens=[REDACTED]`,
+					},
+					{
+						name:      "json_numeric_sms_email_2fa_prefixed_confirmation_pin_and_scientific_notation",
+						in:        `{"sms_code":483726,"email_code":483726,"2fa_code":483726,"user_confirmation_code":483726,"pin":1234,"pin_code":1e5,"gpio_pin":12,"code":200}`,
+						want:      `{"sms_code":"[REDACTED]","email_code":"[REDACTED]","2fa_code":"[REDACTED]","user_confirmation_code":"[REDACTED]","pin":"[REDACTED]","pin_code":"[REDACTED]","gpio_pin":12,"code":200}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_msg_colon_separated_oauth_verifier_and_confirmation_code",
+						in:        `{"msg":"oauth_verifier: 123456, confirmation_code: 483726, status_code: 200, has_password: true, url: https://app.example/docs"}`,
+						want:      `{"msg":"oauth_verifier: [REDACTED], confirmation_code: [REDACTED], status_code: 200, has_password: true, url: https://app.example/docs"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_mysql_empty_db_unicode_question_mark_boundary",
+						in:        `{"uri":"reader:SampleOnly@/\u003ftls=true"}`,
+						want:      `{"uri":"reader:[REDACTED]@/\u003ftls=true"}`,
+						checkJSON: true,
 					},
 				},
 			},
@@ -78120,15 +78162,22 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("comma_separated_url_list_frag_probe_linear_scaling", func(t *testing.T) {
+			// Verify mid-list and trailing secrets inside a comma-separated URL list both redact.
+			mixed := "level=info urls=https://a.example/x?page=1,https://app.example/verify/634275,https://app.example/#/reset-password/AbCdEfGhIjKlMnOpQrStUv\n"
+			mixedWant := "level=info urls=https://a.example/x?page=1,https://app.example/verify/[REDACTED],https://app.example/#/reset-password/[REDACTED]"
+			assertExactParity(t, "comma_separated_url_list_mid_and_trailing_secrets", mixed, mixedWant)
+
+			// End with a plain #top anchor so removing ',' from fragProbe cannot skip
+			// URLs 2..n via a single hash-route jump and reliably blows up ~100x.
 			measure := func(n int) int {
 				probed := 0
 				prev := testWebhookFragProbeBytesHook
 				testWebhookFragProbeBytesHook = func(b int) { probed += b }
 				defer func() { testWebhookFragProbeBytesHook = prev }()
-				line := "level=info urls=" + strings.Repeat("https://a.example/x?k=1,", n) + "https://app.example/#/reset-password/AbCdEfGhIjKlMnOpQrStUv\n"
+				line := "level=info urls=" + strings.Repeat("https://a.example/x?page=1,", n) + "https://app.example/docs#top\n"
 				got := sanitizeCollectorDiagnosticsWithExporterID(line, nil, nil)
-				if strings.Contains(got, "AbCdEfGhIjKlMnOpQrStUv") {
-					t.Fatalf("n=%d leaked reset token", n)
+				if !strings.HasSuffix(strings.TrimRight(got, "\n"), "https://app.example/docs#top") {
+					t.Fatalf("n=%d unexpectedly altered trailing plain anchor: %q", n, got[max(0, len(got)-60):])
 				}
 				return probed
 			}
