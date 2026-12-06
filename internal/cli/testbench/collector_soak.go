@@ -16053,6 +16053,9 @@ func matchHashFragmentDelimAt(s string, pos int) int {
 	if s[pos] == '#' {
 		return 1
 	}
+	if s[pos] == '%' && pos+3 <= len(s) && strings.EqualFold(s[pos:pos+3], "%23") {
+		return 3
+	}
 	if s[pos] == '\\' {
 		k := pos
 		for k < len(s) && s[k] == '\\' {
@@ -16068,15 +16071,28 @@ func matchHashFragmentDelimAt(s string, pos int) int {
 	return 0
 }
 
-func isPrecededByHashFragmentDelim(s string, pos int) bool {
+func matchHashBangMarkAt(s string, pos int) int {
+	if pos >= len(s) {
+		return 0
+	}
+	if s[pos] == '!' {
+		return 1
+	}
+	if s[pos] == '%' && pos+3 <= len(s) && strings.EqualFold(s[pos:pos+3], "%21") {
+		return 3
+	}
+	return 0
+}
+
+func isPrecededByHashOnlyDelim(s string, pos int) bool {
 	if pos <= 0 {
 		return false
 	}
 	if s[pos-1] == '#' {
 		return true
 	}
-	if s[pos-1] == '!' && pos >= 2 {
-		return isPrecededByHashFragmentDelim(s, pos-1)
+	if pos >= 3 && s[pos-3] == '%' && strings.EqualFold(s[pos-3:pos], "%23") {
+		return true
 	}
 	if pos >= 6 && (s[pos-5] == 'u' || s[pos-5] == 'U') &&
 		s[pos-4] == '0' && s[pos-3] == '0' && s[pos-2] == '2' && s[pos-1] == '3' &&
@@ -16084,6 +16100,20 @@ func isPrecededByHashFragmentDelim(s string, pos int) bool {
 		return true
 	}
 	return false
+}
+
+func isPrecededByHashBangDelim(s string, pos int) bool {
+	if pos >= 2 && s[pos-1] == '!' && isPrecededByHashOnlyDelim(s, pos-1) {
+		return true
+	}
+	if pos >= 4 && s[pos-3] == '%' && strings.EqualFold(s[pos-3:pos], "%21") && isPrecededByHashOnlyDelim(s, pos-3) {
+		return true
+	}
+	return false
+}
+
+func isPrecededByHashFragmentDelim(s string, pos int) bool {
+	return isPrecededByHashOnlyDelim(s, pos) || isPrecededByHashBangDelim(s, pos)
 }
 
 // appendSensitiveWebhookURLPathSpans scans HTTP(S) and origin-less path-only
@@ -16145,6 +16175,12 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 			}
 			if c == '?' || c == '#' || c == ' ' || c == '\t' || c == '<' || c == '>' || c == '}' || c == ']' {
 				break
+			}
+			if c == '%' && urlEnd+3 < len(s) && strings.EqualFold(s[urlEnd:urlEnd+3], "%23") {
+				afterHash := urlEnd + 3
+				if s[afterHash] == '/' || matchHashBangMarkAt(s, afterHash) > 0 {
+					break
+				}
 			}
 			if c == '"' && tokenOpenQuote != '\'' {
 				break
@@ -16296,6 +16332,9 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 						(c == ')' && wrappedInParen) {
 						break
 					}
+					if c == '%' && matchHashFragmentDelimAt(norm, fragProbe) > 0 {
+						break
+					}
 					if c == '\\' {
 						if matchHashFragmentDelimAt(norm, fragProbe) > 0 {
 							break
@@ -16308,16 +16347,26 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 				}
 			}
 			if hashLen := matchHashFragmentDelimAt(norm, fragProbe); hashLen > 0 {
-				fragRouteStart := fragProbe + hashLen
-				if fragRouteStart < len(norm) && norm[fragRouteStart] == '!' {
-					fragRouteStart++
-				}
+				fragStart := fragProbe + hashLen
+				bangLen := matchHashBangMarkAt(norm, fragStart)
+				fragRouteStart := fragStart + bangLen
 				if fragRouteStart < len(norm) && norm[fragRouteStart] == '/' {
 					fragRouteEnd := scanPathEnd(norm, fragRouteStart, tokenOpenQuote, wrappedInParen)
 					emitSensitiveURLPathSpans(hostLow, norm[fragRouteStart:fragRouteEnd], allowAmbiguousOpaque, func(rStart, rEnd int) {
 						emitMapped(fragRouteStart+rStart, fragRouteStart+rEnd)
 					})
 					urlEnd = fragRouteEnd
+				} else if bangLen > 0 && fragRouteStart < len(norm) && isASCIIAlnum(norm[fragRouteStart]) {
+					fragRouteEnd := scanPathEnd(norm, fragRouteStart, tokenOpenQuote, wrappedInParen)
+					rawRoute := norm[fragRouteStart:fragRouteEnd]
+					if strings.IndexByte(rawRoute, '/') > 0 {
+						emitSensitiveURLPathSpans(hostLow, "/"+rawRoute, allowAmbiguousOpaque, func(rStart, rEnd int) {
+							if rStart >= 1 && rEnd > rStart {
+								emitMapped(fragRouteStart+rStart-1, fragRouteStart+rEnd-1)
+							}
+						})
+						urlEnd = fragRouteEnd
+					}
 				}
 			}
 			if urlEnd > hostEnd {
@@ -16327,7 +16376,9 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 		}
 	}
 	// Pass 2: Origin-less path-only webhook URIs (e.g. uri="/services/T.../B.../...",
-	// uri="/api/v10/webhooks/<id>/<tok>", uri="/integration/<key>/enqueue").
+	// uri="/api/v10/webhooks/<id>/<tok>", uri="/integration/<key>/enqueue") and
+	// origin-less hash-route fragments (`#/reset-password/...`, `#!reset-password/...`,
+	// `%23/reset-password/...`).
 	// covered spans from Pass 1 are strictly ordered by start/end, so a
 	// monotonic coverIdx keeps Pass 2 O(len(norm) + len(covered)).
 	coverIdx := 0
@@ -16339,23 +16390,54 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 		}
 		pathStart := pos + rel
 		pos = pathStart + 1
+		hashBangRouteStart := -1
 		if pathStart > 0 {
 			prev := norm[pathStart-1]
 			if prev != ' ' && prev != '\t' && prev != '"' && prev != '\'' && prev != '=' && prev != '(' && prev != ':' &&
 				!isPrecededByHashFragmentDelim(norm, pathStart) {
-				continue
+				// Also detect origin-less hashbang routes without a leading slash
+				// (`#!reset-password/<tok>`, `%23!reset-password/<tok>`).
+				if isASCIIAlnum(prev) || prev == '-' || prev == '_' {
+					segStart := pathStart - 1
+					minSeg := max(0, pathStart-48)
+					for segStart > minSeg && (isASCIIAlnum(norm[segStart-1]) || norm[segStart-1] == '-' || norm[segStart-1] == '_') {
+						segStart--
+					}
+					if isPrecededByHashBangDelim(norm, segStart) {
+						hashBangRouteStart = segStart
+					}
+				}
+				if hashBangRouteStart < 0 {
+					continue
+				}
 			}
 		}
-		for coverIdx < len(covered) && covered[coverIdx].end <= pathStart {
+		checkPos := pathStart
+		if hashBangRouteStart >= 0 {
+			checkPos = hashBangRouteStart
+		}
+		for coverIdx < len(covered) && covered[coverIdx].end <= checkPos {
 			coverChecks++
 			coverIdx++
 		}
 		if coverIdx < len(covered) {
 			coverChecks++
-			if pathStart >= covered[coverIdx].start {
+			if checkPos >= covered[coverIdx].start {
 				pos = max(pos, covered[coverIdx].end)
 				continue
 			}
+		}
+		if hashBangRouteStart >= 0 {
+			tokenOpenQuote := enclosingQuote
+			wrappedInParen := false
+			urlEnd := scanPathEnd(norm, hashBangRouteStart, tokenOpenQuote, wrappedInParen)
+			emitSensitiveURLPathSpans("", "/"+norm[hashBangRouteStart:urlEnd], allowAmbiguousOpaque, func(rStart, rEnd int) {
+				if rStart >= 1 && rEnd > rStart {
+					emitMapped(hashBangRouteStart+rStart-1, hashBangRouteStart+rEnd-1)
+				}
+			})
+			pos = max(pos, urlEnd)
+			continue
 		}
 		if pathStart+1 < len(norm) && norm[pathStart+1] == '/' {
 			// Skip authority introducer "//" of non-HTTP URI schemes (e.g. postgresql://, redis://).
@@ -26076,8 +26158,53 @@ func appendSensitiveURLQueryParamSpansWithOpts(val string, baseOff int, enclosin
 	appendSensitiveURLQueryParamSpansFull(val, baseOff, enclosingQuote, depth, allowAmbiguousOpaque, false, appendSpan)
 }
 
+// appendStandaloneFormEncodedSecretSpans scans whitespace-free
+// application/x-www-form-urlencoded `k1=v1&k2=v2` tokens (without a leading
+// `?`, `#`, or `;`) and redacts values whose keys are explicit standalone
+// credential keys (e.g. oauth_token, oauth_verifier, code_verifier,
+// client_secret, access_token) while leaving non-secret params untouched.
+func appendStandaloneFormEncodedSecretSpans(val string, baseOff int, appendSpan func(start, end int)) {
+	if strings.IndexByte(val, '&') < 0 || strings.IndexByte(val, '=') < 0 {
+		return
+	}
+	for i := 0; i < len(val); {
+		for i < len(val) && (val[i] == ' ' || val[i] == '\t' || val[i] == '"' || val[i] == '\'' || val[i] == '\r' || val[i] == '\n') {
+			i++
+		}
+		if i >= len(val) {
+			break
+		}
+		tokStart := i
+		for i < len(val) && val[i] != ' ' && val[i] != '\t' && val[i] != '"' && val[i] != '\'' && val[i] != '\r' && val[i] != '\n' {
+			i++
+		}
+		tok := val[tokStart:i]
+		if strings.IndexByte(tok, '&') < 0 || strings.IndexByte(tok, '=') < 0 || strings.ContainsAny(tok, "?#;") {
+			continue
+		}
+		for p := 0; p < len(tok); {
+			segEnd := len(tok)
+			if amp := strings.IndexByte(tok[p:], '&'); amp >= 0 {
+				segEnd = p + amp
+			}
+			seg := tok[p:segEnd]
+			if eq := strings.IndexByte(seg, '='); eq > 0 && eq+1 < len(seg) {
+				key := decodePercentASCIIKey(seg[:eq])
+				if isExplicitStandaloneCredentialLogfmtKey(key) {
+					v := seg[eq+1:]
+					if v != "[REDACTED]" && v != "[REDACTED_PRIVATE_KEY]" {
+						appendSpan(baseOff+tokStart+p+eq+1, baseOff+tokStart+segEnd)
+					}
+				}
+			}
+			p = segEnd + 1
+		}
+	}
+}
+
 func appendSensitiveURLQueryParamSpansFull(val string, baseOff int, enclosingQuote byte, depth int, allowAmbiguousOpaque, jsonEncodedBS bool, appendSpan func(start, end int)) {
 	appendSensitiveWebhookURLPathSpansWithOpts(val, baseOff, appendSpan, enclosingQuote, allowAmbiguousOpaque)
+	appendStandaloneFormEncodedSecretSpans(val, baseOff, appendSpan)
 	hasLiteralEq := strings.IndexByte(val, '=') >= 0 || strings.Contains(val, "u003d") || strings.Contains(val, "u003D")
 	hasLiteralSep := strings.ContainsAny(val, "?#;") || strings.Contains(val, "u003") || strings.Contains(val, "U003") ||
 		strings.Contains(val, "u002") || strings.Contains(val, "U002")
@@ -26946,7 +27073,8 @@ func isSensitiveBareTokensWord(w string) bool {
 		"logincode", "logincodes", "signincode", "signincodes",
 		"authcode", "authcodes", "accesscode", "accesscodes",
 		"resetcode", "resetcodes", "invitecode", "invitecodes",
-		"onetimecode", "onetimecodes", "challengecode", "challengecodes":
+		"onetimecode", "onetimecodes", "challengecode", "challengecodes",
+		"monouso", "jednorazowy", "jednorazowego", "einmalcode", "einmalpasswort":
 		return true
 	default:
 		return false
@@ -27037,7 +27165,8 @@ func hasLocalizedVerificationOrOTPCue(line string) bool {
 	low := strings.ToLower(line)
 	for _, cue := range []string{
 		"código", "vérification", "verificación", "verificação",
-		"bestätigungscode", "認証コード", "確認コード", "ワンタイム",
+		"bestätigungscode", "à usage unique", "engångskod",
+		"認証コード", "確認コード", "ワンタイム",
 		"验证码", "驗證碼", "인증번호", "인증코드",
 		"код подтверждения", "одноразовый",
 	} {
@@ -27359,6 +27488,10 @@ func classifyBareTokensLineContext(line string) bareTokensLineContext {
 			if w == "factor" {
 				return bareTokensCtxDisallow
 			}
+		case "usage":
+			if w == "unique" {
+				return bareTokensCtxDisallow
+			}
 		}
 		if prevPrev == "prompt" && prev == "for" && (w == "token" || w == "tokens" || w == "code" || w == "codes") {
 			return bareTokensCtxDisallow
@@ -27394,7 +27527,7 @@ func isExplicitTokenAccountingKeyLow(kLow string) bool {
 		"audio_tokens", "image_tokens", "prediction_tokens",
 		"accepted_prediction_tokens", "rejected_prediction_tokens",
 		"usage_tokens", "tokens_used", "token_usage", "token_budget", "token_bucket",
-		"bucket_tokens", "tokens_per_second", "bucket_capacity", "refill_rate",
+		"bucket_tokens", "tokens_per_second", "token_bucket_capacity", "token_refill_rate",
 		"quota_tokens",
 		"token_count", "tokencount", "billing_tokens", "llm_tokens", "model_tokens",
 		"prompt_usage", "token_quota", "tokens_budget", "tokens_quota",
@@ -31714,41 +31847,113 @@ func collectOracleJDBCCredSpansInNorm(norm string, appendMapped func(nStart, nEn
 	}
 }
 
-// matchJSONUnicodeEscapeAt matches a JSON \uXXXX or double-escaped \\uXXXX
-// escape at s[pos:] and returns its decoded BMP code point and byte length.
-func matchJSONUnicodeEscapeAt(s string, pos int) (cp int, n int, ok bool) {
+// matchJSONUnicodeEscapeAt evaluates a contiguous backslash run at s[pos:] for
+// an active JSON \uXXXX (bs%2 == 1, consuming 1 backslash) or double-escaped
+// \\uXXXX (bs%4 == 2, consuming 2 backslashes) escape. prefixKeep is the count
+// of leading literal backslashes preceding the active escape, and totalLen is
+// bs + 5 (the full backslash run plus uXXXX).
+func matchJSONUnicodeEscapeAt(s string, pos int) (cp int, prefixKeep, totalLen int, ok bool) {
 	if pos >= len(s) || s[pos] != '\\' {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	bs := 0
 	for pos+bs < len(s) && s[pos+bs] == '\\' {
 		bs++
 	}
-	if bs != 1 && bs != 2 {
-		return 0, 0, false
+	var bsUsed int
+	switch {
+	case bs%2 == 1:
+		bsUsed = 1
+	case bs%4 == 2:
+		bsUsed = 2
+	default:
+		return 0, 0, 0, false
 	}
 	uPos := pos + bs
 	if uPos+5 > len(s) || (s[uPos] != 'u' && s[uPos] != 'U') {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	h0 := hexNibble(s[uPos+1])
 	h1 := hexNibble(s[uPos+2])
 	h2 := hexNibble(s[uPos+3])
 	h3 := hexNibble(s[uPos+4])
 	if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
-	return (h0 << 12) | (h1 << 8) | (h2 << 4) | h3, bs + 5, true
+	return (h0 << 12) | (h1 << 8) | (h2 << 4) | h3, bs - bsUsed, bs + 5, true
 }
 
 func isMySQLNativeProtoChar(b byte) bool {
 	return isASCIIAlnum(b) || b == '_' || b == '-'
 }
 
-// collectMySQLNativeDSNSpansInNorm masks passwords in Go go-sql-driver/mysql
-// native DSNs without a `scheme://` prefix (e.g. `user:pass@tcp(host:3306)/db`,
-// `user:pass@unix(/var/run/mysqld/mysqld.sock)/db`,
-// `user:pass@cloudsql(proj:region:inst)/db`, `user:pass@(host:3306)/db`).
+func isMySQLNativeBareTransportLow(protoLow string) bool {
+	switch protoLow {
+	case "tcp", "tcp4", "tcp6", "unix", "unixgram", "unixpacket", "pipe":
+		return true
+	default:
+		return false
+	}
+}
+
+func matchMySQLSlashAt(s string, pos int) int {
+	if pos >= len(s) {
+		return 0
+	}
+	if s[pos] == '/' {
+		return 1
+	}
+	if s[pos] == '\\' {
+		if cp, prefixKeep, totalLen, ok := matchJSONUnicodeEscapeAt(s, pos); ok && cp == '/' && prefixKeep == 0 {
+			return totalLen
+		}
+	}
+	return 0
+}
+
+// findMySQLQuotedFieldOpen scans backward from atIdx within [minScan, atIdx)
+// to detect if atIdx sits inside a non-message quoted field (e.g.
+// `uri="reader:Secret Pass47@tcp(...)/db"`, `"dsn":"reader:pa\"ss@tcp(...)/db"`,
+// `msg="dsn=\"reader:Secret Pass47@tcp(...)/db\""`), returning the opening body
+// start index and enclosing quote metadata.
+func findMySQLQuotedFieldOpen(norm string, minScan, atIdx int) (bodyStart int, quote byte, quoteBS int, ok bool) {
+	for i := atIdx - 1; i >= minScan; i-- {
+		c := norm[i]
+		if c == '\r' || c == '\n' {
+			break
+		}
+		if c == '"' || c == '\'' {
+			bs := 0
+			for i-1-bs >= minScan && norm[i-1-bs] == '\\' {
+				bs++
+			}
+			// Odd backslash count before quote inside a JSON string is an escaped
+			// inner quote unless directly preceded by `key=` (e.g. `dsn=\"...`).
+			p := i - bs
+			for p > 0 && (norm[p-1] == ' ' || norm[p-1] == '\t') {
+				p--
+			}
+			if p > 0 && (norm[p-1] == '=' || (c == '"' && bs == 0 && norm[p-1] == ':')) {
+				key := extractFieldKeyBeforeAssign(norm, p-1)
+				if key != "" && !isFreeFormMessageKeyLow(strings.ToLower(key)) {
+					return i + 1, c, bs, true
+				}
+			}
+			// A bare unescaped closing/opening quote with no key assignment means
+			// we are not inside a single-value quoted field for that quote kind.
+			if bs == 0 && c == '"' {
+				return 0, 0, 0, false
+			}
+		}
+	}
+	return 0, 0, 0, false
+}
+
+// collectMySQLNativeDSNSpansInNorm masks passwords (and secret API-key usernames)
+// in Go go-sql-driver/mysql native DSNs without a `scheme://` prefix (e.g.
+// `user:pass@tcp(host:3306)/db`, `user:pass@unix(/path)/db`,
+// `user:pass@cloudsql(proj:region:inst)/db`, `user:pass@(host:3306)/db`,
+// `user:pass@/db`, `user:pass@tcp/db`).
 func collectMySQLNativeDSNSpansInNorm(norm string, appendMapped func(nStart, nEnd int)) {
 	lastConsumedEnd := 0
 	for pos := 0; pos < len(norm); {
@@ -31761,10 +31966,13 @@ func collectMySQLNativeDSNSpansInNorm(norm string, appendMapped func(nStart, nEn
 				break
 			}
 			if norm[i] == '\\' {
-				if cp, n, ok := matchJSONUnicodeEscapeAt(norm, i); ok && cp == '@' {
-					atIdx = i
-					atLen = n
-					break
+				if cp, prefixKeep, totalLen, ok := matchJSONUnicodeEscapeAt(norm, i); ok {
+					if cp == '@' {
+						atIdx = i + prefixKeep
+						atLen = totalLen - prefixKeep
+						break
+					}
+					i += totalLen - 1
 				}
 			}
 		}
@@ -31773,86 +31981,126 @@ func collectMySQLNativeDSNSpansInNorm(norm string, appendMapped func(nStart, nEn
 		}
 		afterAt := atIdx + atLen
 		pos = afterAt
-		// Match optional protocol name `[a-zA-Z][a-zA-Z0-9_-]{0,31}` followed by `(<addr>)/`.
-		p := afterAt
-		if p < len(norm) && ((norm[p] >= 'a' && norm[p] <= 'z') || (norm[p] >= 'A' && norm[p] <= 'Z')) {
-			protoEnd := p + 1
-			for protoEnd < len(norm) && protoEnd-p < 32 && isMySQLNativeProtoChar(norm[protoEnd]) {
-				protoEnd++
+		targetEnd := -1
+		// Shape B: parenthesis-free default transport (`user:pass@/mydb`, not `@//`).
+		if sLen := matchMySQLSlashAt(norm, afterAt); sLen > 0 {
+			afterSlash := afterAt + sLen
+			if afterSlash < len(norm) && matchMySQLSlashAt(norm, afterSlash) == 0 {
+				nextB := norm[afterSlash]
+				if isASCIIAlnum(nextB) || nextB == '_' || nextB == '-' || nextB == '?' || nextB == '.' {
+					targetEnd = afterSlash
+				}
 			}
-			p = protoEnd
 		}
-		if p >= len(norm) || norm[p] != '(' {
-			continue
-		}
-		openParen := p
-		addrLimit := min(len(norm), openParen+1+256)
-		closeParen := -1
-		for k := openParen + 1; k < addrLimit; k++ {
-			b := norm[k]
-			if b == ')' {
-				closeParen = k
-				break
+		if targetEnd < 0 {
+			// Match optional protocol name `[a-zA-Z][a-zA-Z0-9_-]{0,31}` followed by
+			// either `(<addr>)/` (Shape A) or `/<db>` for known MySQL transports (Shape C).
+			p := afterAt
+			if p < len(norm) && ((norm[p] >= 'a' && norm[p] <= 'z') || (norm[p] >= 'A' && norm[p] <= 'Z')) {
+				protoEnd := p + 1
+				for protoEnd < len(norm) && protoEnd-p < 32 && isMySQLNativeProtoChar(norm[protoEnd]) {
+					protoEnd++
+				}
+				p = protoEnd
 			}
-			if b == '(' || b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '"' || b == '\'' || b == '<' || b == '>' || b == '{' || b == '}' {
-				break
-			}
-			if b == '\\' {
-				if cp, n, ok := matchJSONUnicodeEscapeAt(norm, k); ok {
-					if cp <= 0x20 || cp == '"' || cp == '\'' || cp == '(' || cp == ')' {
+			if p < len(norm) && norm[p] == '(' {
+				openParen := p
+				addrLimit := min(len(norm), openParen+1+256)
+				closeParen := -1
+				for k := openParen + 1; k < addrLimit; k++ {
+					b := norm[k]
+					if b == ')' {
+						closeParen = k
 						break
 					}
-					k += n - 1
-					continue
+					if b == '(' || b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '"' || b == '\'' || b == '<' || b == '>' || b == '{' || b == '}' {
+						break
+					}
+					if b == '\\' {
+						if cp, _, totalLen, ok := matchJSONUnicodeEscapeAt(norm, k); ok {
+							if cp <= 0x20 || cp == '"' || cp == '\'' || cp == '(' || cp == ')' {
+								break
+							}
+							k += totalLen - 1
+							continue
+						}
+						break
+					}
 				}
-				break
+				if closeParen >= 0 {
+					afterClose := closeParen + 1
+					if sLen := matchMySQLSlashAt(norm, afterClose); sLen > 0 {
+						targetEnd = afterClose + sLen
+					}
+				}
+			} else if p > afterAt && isMySQLNativeBareTransportLow(strings.ToLower(norm[afterAt:p])) {
+				if sLen := matchMySQLSlashAt(norm, p); sLen > 0 && matchMySQLSlashAt(norm, p+sLen) == 0 {
+					targetEnd = p + sLen
+				}
 			}
 		}
-		if closeParen < 0 {
+		if targetEnd < 0 {
 			continue
 		}
-		afterClose := closeParen + 1
-		hasSlashAfter := afterClose < len(norm) && norm[afterClose] == '/'
-		if !hasSlashAfter && afterClose < len(norm) && norm[afterClose] == '\\' {
-			if cp, _, ok := matchJSONUnicodeEscapeAt(norm, afterClose); ok && cp == '/' {
-				hasSlashAfter = true
-			}
-		}
-		if !hasSlashAfter {
-			continue
-		}
-		// Scan backward from atIdx to locate the enclosing credential token start.
+		// Locate credential token start: prefer enclosing non-message quoted field
+		// (allowing spaces, `{`, `<`, opposite quotes, and `\"` inside passwords),
+		// falling back to strict unquoted token boundaries.
 		minScan := max(lastConsumedEnd, atIdx-512)
 		tokStart := atIdx
-		for tokStart > minScan {
-			prev := norm[tokStart-1]
-			if prev == ' ' || prev == '\t' || prev == '\r' || prev == '\n' ||
-				prev == '"' || prev == '\'' || prev == '{' || prev == '<' {
-				break
+		quotedField := false
+		if qStart, _, _, qOK := findMySQLQuotedFieldOpen(norm, minScan, atIdx); qOK {
+			// Verify no `//` (scheme-prefixed URI) sits between qStart and atIdx.
+			if strings.Contains(norm[qStart:atIdx], "//") {
+				pos = targetEnd
+				lastConsumedEnd = targetEnd
+				continue
 			}
-			if prev == '/' && tokStart-2 >= minScan && norm[tokStart-2] == '/' {
-				break
-			}
-			if (prev == 'n' || prev == 'r' || prev == 't') && tokStart-2 >= minScan && norm[tokStart-2] == '\\' {
-				bs := 0
-				for tokStart-2-bs >= minScan && norm[tokStart-2-bs] == '\\' {
-					bs++
-				}
-				if bs%2 == 1 {
+			tokStart = qStart
+			quotedField = true
+		} else {
+			for tokStart > minScan {
+				prev := norm[tokStart-1]
+				if prev == ' ' || prev == '\t' || prev == '\r' || prev == '\n' ||
+					prev == '\'' || prev == '{' || prev == '<' {
 					break
 				}
+				if prev == '"' {
+					bs := 0
+					for tokStart-2-bs >= minScan && norm[tokStart-2-bs] == '\\' {
+						bs++
+					}
+					if bs%2 == 0 {
+						break
+					}
+					// Escaped quote `\"` preceded by `=` opens an embedded quoted value (`dsn=\"...`).
+					if tokStart-1-bs > 0 && norm[tokStart-2-bs] == '=' {
+						break
+					}
+					tokStart -= bs + 1
+					continue
+				}
+				if prev == '/' && tokStart-2 >= minScan && norm[tokStart-2] == '/' {
+					break
+				}
+				if (prev == 'n' || prev == 'r' || prev == 't') && tokStart-2 >= minScan && norm[tokStart-2] == '\\' {
+					bs := 0
+					for tokStart-2-bs >= minScan && norm[tokStart-2-bs] == '\\' {
+						bs++
+					}
+					if bs%2 == 1 {
+						break
+					}
+				}
+				tokStart--
 			}
-			tokStart--
 		}
 		// Scheme-prefixed URIs (`mysql://...`) are handled by the `//` scanner.
 		if tokStart >= 2 && norm[tokStart-2:tokStart] == "//" {
-			pos = afterClose
-			lastConsumedEnd = afterClose
+			pos = targetEnd
+			lastConsumedEnd = targetEnd
 			continue
 		}
-		// Find first ':' (or \u003a) separating username and password, then strip
-		// outer delimiters (e.g. `a=1,dsn=user:...` or `connect(user:...)`) and
-		// unquoted logfmt key prefixes (`dsn=user:pass@tcp(...)`) before firstColon.
+		// Find first ':' (or \u003a) separating username and password.
 		firstColon := -1
 		firstColonLen := 0
 		for k := tokStart; k < atIdx; k++ {
@@ -31862,28 +32110,38 @@ func collectMySQLNativeDSNSpansInNorm(norm string, appendMapped func(nStart, nEn
 				break
 			}
 			if norm[k] == '\\' {
-				if cp, n, ok := matchJSONUnicodeEscapeAt(norm, k); ok {
+				if cp, prefixKeep, totalLen, ok := matchJSONUnicodeEscapeAt(norm, k); ok {
 					if cp == ':' {
-						firstColon = k
-						firstColonLen = n
+						firstColon = k + prefixKeep
+						firstColonLen = totalLen - prefixKeep
 						break
 					}
-					k += n - 1
+					k += totalLen - 1
 				}
 			}
 		}
-		if firstColon > tokStart {
-			if delimRel := strings.LastIndexAny(norm[tokStart:firstColon], ",;(["); delimRel >= 0 {
+		if !quotedField {
+			bound := atIdx
+			if firstColon > tokStart {
+				bound = firstColon
+			}
+			if delimRel := strings.LastIndexAny(norm[tokStart:bound], ",;(["); delimRel >= 0 {
 				tokStart += delimRel + 1
 			}
-		}
-		if eqRel := strings.IndexByte(norm[tokStart:atIdx], '='); eqRel > 0 && (firstColon < 0 || tokStart+eqRel < firstColon) {
-			keyCand := norm[tokStart : tokStart+eqRel]
-			if isSafeLogfmtKeyName(keyCand) {
-				tokStart += eqRel + 1
+			if eqRel := strings.IndexByte(norm[tokStart:bound], '='); eqRel > 0 {
+				keyCand := norm[tokStart : tokStart+eqRel]
+				if isSafeLogfmtKeyName(keyCand) {
+					tokStart += eqRel + 1
+				}
 			}
 		}
-		if firstColon <= tokStart {
+		if firstColon < tokStart {
+			user := norm[tokStart:atIdx]
+			if user != "" && !strings.ContainsAny(user, "/?#()[]{} \t") && isSecretDSNUserinfoUsername("mysql", user, false) {
+				appendMapped(tokStart, atIdx)
+				pos = targetEnd
+				lastConsumedEnd = targetEnd
+			}
 			continue
 		}
 		user := norm[tokStart:firstColon]
@@ -31891,23 +32149,29 @@ func collectMySQLNativeDSNSpansInNorm(norm string, appendMapped func(nStart, nEn
 			continue
 		}
 		passStart := firstColon + firstColonLen
-		if passStart >= atIdx {
-			continue
+		emptyPass := passStart >= atIdx
+		redacted := false
+		if isSecretDSNUserinfoUsername("mysql", user, emptyPass) {
+			appendMapped(tokStart, firstColon)
+			redacted = true
 		}
-		pass := norm[passStart:atIdx]
-		if pass != "[REDACTED]" && pass != "[REDACTED_PRIVATE_KEY]" {
-			appendMapped(passStart, atIdx)
+		if !emptyPass {
+			pass := norm[passStart:atIdx]
+			if pass != "[REDACTED]" && pass != "[REDACTED_PRIVATE_KEY]" {
+				appendMapped(passStart, atIdx)
+			}
+			redacted = true
 		}
-		pos = afterClose
-		lastConsumedEnd = afterClose
+		if redacted {
+			pos = targetEnd
+			lastConsumedEnd = targetEnd
+		}
 	}
 }
 
 func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks []diagSpan) []diagSpan {
 	hasOracleJDBC := containsASCIIFold(line, "jdbc:oracle:")
-	hasMySQLNative := strings.IndexByte(line, '(') >= 0 && strings.IndexByte(line, ')') >= 0 &&
-		(strings.IndexByte(line, ':') >= 0 || containsASCIIFold(line, `\u003a`)) &&
-		(strings.IndexByte(line, '/') >= 0 || containsASCIIFold(line, `\u002f`))
+	hasMySQLNative := strings.IndexByte(line, '/') >= 0 || containsASCIIFold(line, `\u002f`)
 	hasDoubleSlashRaw := strings.Contains(line, "//") || strings.Contains(line, `\/\/`) || strings.Contains(line, `\\/\\/`)
 	hasAt := strings.IndexByte(line, '@') >= 0 || containsASCIIFold(line, `\u0040`)
 	if !hasAt || (!hasOracleJDBC && !hasMySQLNative && !hasDoubleSlashRaw) {
@@ -32039,40 +32303,41 @@ func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks [
 				continue
 			}
 			if b == '\\' {
-				if cp, escLen, ok := matchJSONUnicodeEscapeAt(norm, hardEnd); ok {
+				if cp, prefixKeep, totalLen, ok := matchJSONUnicodeEscapeAt(norm, hardEnd); ok {
 					switch {
 					case cp == '@':
-						lastAtBeforeHard = hardEnd
-						lastAtLen = escLen
+						lastAtBeforeHard = hardEnd + prefixKeep
+						lastAtLen = totalLen - prefixKeep
 						hasEqOrAt = true
-						hardEnd += escLen
+						hardEnd += totalLen
 						continue
 					case cp == ':':
 						if firstColonIdx < 0 {
-							firstColonIdx = hardEnd
-							firstColonLen = escLen
+							firstColonIdx = hardEnd + prefixKeep
+							firstColonLen = totalLen - prefixKeep
 						}
-						lastColonIdx = hardEnd
+						lastColonIdx = hardEnd + prefixKeep
 						hasEqOrAtBeforeLastColon = hasEqOrAt
-						hardEnd += escLen
+						hardEnd += totalLen
 						continue
 					case cp == '=':
 						hasEqOrAt = true
-						hardEnd += escLen
+						hardEnd += totalLen
 						continue
 					case cp == ';' || cp == ',':
-						if isHostPortAtLastColon(norm, authStart, lastColonIdx, hardEnd, hasEqOrAtBeforeLastColon) {
+						if isHostPortAtLastColon(norm, authStart, lastColonIdx, hardEnd+prefixKeep, hasEqOrAtBeforeLastColon) {
+							hardEnd += prefixKeep
 							break
 						}
-						hardEnd += escLen
+						hardEnd += totalLen
 						continue
 					case cp <= 0x20 || cp == '"' || cp == '/' || cp == '?' || cp == '#' ||
 						((cp == '<' || cp == '>') && lastAtBeforeHard >= 0) ||
 						cp == '}' || (cp == ']' && !inIPv6) ||
 						(cp == '\'' && enclosingQuote == '\''):
-						break
+						hardEnd += prefixKeep
 					default:
-						hardEnd += escLen
+						hardEnd += totalLen
 						continue
 					}
 					break
@@ -32183,7 +32448,7 @@ func collectDSNUserinfoSpansInLine(line string, lineOffset int, enclosingMasks [
 			case '/', '?', '#':
 				hasURITailAtHardEnd = true
 			case '\\':
-				if cp, _, ok := matchJSONUnicodeEscapeAt(norm, hardEnd); ok && (cp == '/' || cp == '?' || cp == '#') {
+				if cp, _, _, ok := matchJSONUnicodeEscapeAt(norm, hardEnd); ok && (cp == '/' || cp == '?' || cp == '#') {
 					hasURITailAtHardEnd = true
 				}
 			}

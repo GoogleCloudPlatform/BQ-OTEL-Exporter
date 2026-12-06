@@ -77813,6 +77813,83 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 						want:      `{"a":"https:\/\/app.example\/#\/reset-password\/[REDACTED]","b":"https://app.example/\u0023/reset-password/[REDACTED]"}`,
 						checkJSON: true,
 					},
+					{
+						name: "hashbang_without_leading_slash_and_percent_encoded_hash_routes",
+						in: `level=info uri="https://app.example/#!reset-password/AbCdEfGhIjKlMnOpQrStUv" component=bq` + "\n" +
+							`level=info uri="https://app.example#!reset-password/AbCdEfGhIjKlMnOpQrStUv" component=bq` + "\n" +
+							`level=info uri="#!reset-password/AbCdEfGhIjKlMnOpQrStUv" component=bq` + "\n" +
+							`level=info uri="%23/reset-password/AbCdEfGhIjKlMnOpQrStUv?next=/login" component=bq` + "\n" +
+							`level=info uri="https://app.example/%23/reset-password/AbCdEfGhIjKlMnOpQrStUv" component=bq` + "\n" +
+							`level=info uri="https://app.example/%23%21reset-password/AbCdEfGhIjKlMnOpQrStUv" component=bq` + "\n" +
+							`level=info uri="https://app.example/#!top" component=bq` + "\n" +
+							`level=info uri="https://app.example/#!reset-password" component=bq` + "\n" +
+							`level=info uri="https://app.example/#!docs/overview" component=bq`,
+						want: `level=info uri="https://app.example/#!reset-password/[REDACTED]" component=bq` + "\n" +
+							`level=info uri="https://app.example#!reset-password/[REDACTED]" component=bq` + "\n" +
+							`level=info uri="#!reset-password/[REDACTED]" component=bq` + "\n" +
+							`level=info uri="%23/reset-password/[REDACTED]?next=/login" component=bq` + "\n" +
+							`level=info uri="https://app.example/%23/reset-password/[REDACTED]" component=bq` + "\n" +
+							`level=info uri="https://app.example/%23%21reset-password/[REDACTED]" component=bq` + "\n" +
+							`level=info uri="https://app.example/#!top" component=bq` + "\n" +
+							`level=info uri="https://app.example/#!reset-password" component=bq` + "\n" +
+							`level=info uri="https://app.example/#!docs/overview" component=bq`,
+					},
+				},
+			},
+			{
+				name: "mysql_native_edge_forms_unicode_marshal_and_localized_otp_controls",
+				cases: []parityCase{
+					{
+						name: "mysql_parenthesis_free_secret_user_and_quoted_passwords",
+						in: `level=warn uri="reader:SecretPass47@/mydb?charset=utf8mb4" component=bq` + "\n" +
+							`level=warn uri="reader:SecretPass47@tcp/mydb" component=bq` + "\n" +
+							`level=warn uri="` + strings.Join([]string{"sk", "live", "synthetic1234567890"}, "_") + `:@tcp(db.example:3306)/app" component=bq` + "\n" +
+							`level=warn uri="` + strings.Join([]string{"sk", "live", "synthetic1234567890"}, "_") + `@tcp(db.example:3306)/app" component=bq` + "\n" +
+							`level=warn uri="reader:Secret Pass47@tcp(db.example:3306)/app" component=bq` + "\n" +
+							`level=warn uri="reader:pa's:s@tcp(db.example:3306)/app" component=bq` + "\n" +
+							`level=info ts=12:00:00 contact=alice@example.com/team component=bq`,
+						want: `level=warn uri="reader:[REDACTED]@/mydb?charset=utf8mb4" component=bq` + "\n" +
+							`level=warn uri="reader:[REDACTED]@tcp/mydb" component=bq` + "\n" +
+							`level=warn uri="[REDACTED]:@tcp(db.example:3306)/app" component=bq` + "\n" +
+							`level=warn uri="[REDACTED]@tcp(db.example:3306)/app" component=bq` + "\n" +
+							`level=warn uri="reader:[REDACTED]@tcp(db.example:3306)/app" component=bq` + "\n" +
+							`level=warn uri="reader:[REDACTED]@tcp(db.example:3306)/app" component=bq` + "\n" +
+							`level=info ts=12:00:00 contact=alice@example.com/team component=bq`,
+					},
+					{
+						name:      "json_mysql_escaped_quote_in_password",
+						in:        `{"level":"warn","dsn":"reader:pa\"ss@tcp(db.example:3306)/app"}`,
+						want:      `{"level":"warn","dsn":"reader:[REDACTED]@tcp(db.example:3306)/app"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_marshal_three_backslash_unicode_escape_in_postgres_uri",
+						in:        `{"target":"postgres://reader:Pass\\\u0026Word@db.example:5432/app","at":"postgres://reader:Pass\\\u0040db.example:5432/app"}`,
+						want:      `{"target":"postgres://reader:[REDACTED]@db.example:5432/app","at":"postgres://reader:[REDACTED]\u0040db.example:5432/app"}`,
+						checkJSON: true,
+					},
+					{
+						name: "non_token_bucket_keys_and_localized_otp_phrases_veto_bare_tokens",
+						in: `level=info msg="inserisci il codice monouso" bucket_capacity=5 refill_rate=1 tokens=482736` + "\n" +
+							`level=info msg="wprowadź kod jednorazowy" refill_rate=1 tokens=482736` + "\n" +
+							`level=info msg="inserisci il codice monouso" token_bucket=10 tokens=482736` + "\n" +
+							`level=info msg="saisissez le code à usage unique" token_bucket=10 tokens=482736` + "\n" +
+							`level=info msg="wprowadź kod jednorazowy" token_bucket=10 tokens=482736` + "\n" +
+							`level=info msg="résumé terminé" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info token_bucket_capacity=50 token_refill_rate=5 tokens=30`,
+						want: `level=info msg="inserisci il codice monouso" bucket_capacity=5 refill_rate=1 tokens=[REDACTED]` + "\n" +
+							`level=info msg="wprowadź kod jednorazowy" refill_rate=1 tokens=[REDACTED]` + "\n" +
+							`level=info msg="inserisci il codice monouso" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="saisissez le code à usage unique" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="wprowadź kod jednorazowy" token_bucket=10 tokens=[REDACTED]` + "\n" +
+							`level=info msg="résumé terminé" prompt_tokens=10 completion_tokens=20 tokens=30` + "\n" +
+							`level=info token_bucket_capacity=50 token_refill_rate=5 tokens=30`,
+					},
+					{
+						name: "oauth_verifier_in_form_body",
+						in:   `level=info body="oauth_token=req1&oauth_verifier=7be083ca" component=bq`,
+						want: `level=info body="oauth_token=[REDACTED]&oauth_verifier=[REDACTED]" component=bq`,
+					},
 				},
 			},
 		}
