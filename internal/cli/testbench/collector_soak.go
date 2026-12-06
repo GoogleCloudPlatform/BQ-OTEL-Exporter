@@ -23685,6 +23685,20 @@ func isBenignSingleSpaceDirectColonLogfmtValue(val string) bool {
 	return true
 }
 
+func isSafeTraceCorrelationIDKeyLow(kLow string) bool {
+	switch kLow {
+	case "trace_id", "trace-id", "traceid", "traceparent",
+		"span_id", "span-id", "spanid",
+		"parent_id", "parent-id", "parentid",
+		"parent_span_id", "parent-span-id", "parentspanid",
+		"request_id", "request-id", "requestid",
+		"correlation_id", "correlation-id", "correlationid":
+		return true
+	default:
+		return false
+	}
+}
+
 func isSafeDirectColonTrailingLogfmtValue(keyPart, val string, multiSpaceAfterColon bool) bool {
 	if val == "" || val == "[REDACTED]" || val == "[REDACTED_PRIVATE_KEY]" {
 		return true
@@ -23697,7 +23711,7 @@ func isSafeDirectColonTrailingLogfmtValue(keyPart, val string, multiSpaceAfterCo
 		val[4] == '-' && val[7] == '-' && (val[10] == 'T' || val[10] == ' ') {
 		return true
 	}
-	if kLow == "trace_id" || kLow == "span_id" || kLow == "request_id" || kLow == "correlation_id" {
+	if isSafeTraceCorrelationIDKeyLow(kLow) {
 		isJWT := strings.Count(val, ".") == 2 && strings.HasPrefix(val, "eyJ")
 		if !hasSecretTokenPrefix(strings.ToLower(val)) && !isJWT && !strings.ContainsAny(val, "=+/@") {
 			return true
@@ -25768,6 +25782,9 @@ func isSafeNonCredentialQueryParamKeyPlain(k string) bool {
 		return true
 	}
 	low := strings.ToLower(k)
+	if isSafeTraceCorrelationIDKeyLow(low) {
+		return true
+	}
 	switch low {
 	case "page_token", "page-token", "next_page_token", "next-page-token",
 		"cursor_token", "cursor-token", "sync_token", "sync-token",
@@ -25786,12 +25803,6 @@ func isSafeNonCredentialQueryParamKeyPlain(k string) bool {
 		"coupon_code", "coupon-code", "product_code", "product-code",
 		"item_code", "item-code", "sku_code", "sku-code",
 		"project_code", "project-code", "state",
-		"trace_id", "trace-id", "traceid", "traceparent",
-		"span_id", "span-id", "spanid",
-		"parent_id", "parent-id", "parentid",
-		"parent_span_id", "parent-span-id", "parentspanid",
-		"request_id", "request-id", "requestid",
-		"correlation_id", "correlation-id", "correlationid",
 		"page", "limit", "offset", "cursor", "sort", "filter", "q", "query",
 		"component", "service",
 		"app", "workload", "role", "job", "env", "tier",
@@ -32426,17 +32437,31 @@ func isMySQLEmptyDBBoundaryAt(norm string, pos int) bool {
 	}
 }
 
+func isKnownURISchemeBeforeDoubleSlash(schemeLow string) bool {
+	switch schemeLow {
+	case "http", "https", "mysql", "mariadb", "postgres", "postgresql",
+		"mongodb", "redis", "rediss", "amqp", "amqps",
+		"ftp", "sftp", "ssh", "ws", "wss", "ldap", "ldaps", "file", "grpc":
+		return true
+	default:
+		return false
+	}
+}
+
 // hasURISchemeDoubleSlashPrefix reports whether s begins with a scheme-relative
-// `//` or a valid `<scheme>://` (or `jdbc:<subproto>://`) prefix so MySQL native
-// DSN passwords containing `//` (such as base64 `reader:ZGVt//9Pbmx5@tcp(...)`)
-// are not mistaken for scheme-prefixed URIs.
-func hasURISchemeDoubleSlashPrefix(s string) bool {
+// `//` or a valid `<scheme>://` (or `jdbc:<subproto>://`) prefix that should be
+// delegated to the `//` URI scanner, rather than a MySQL native DSN whose
+// base64 password contains `//` or `://` (e.g. `reader:ZGVt//9Pbmx5@tcp(...)`,
+// `reader:a://b@tcp(...)`, `reader://9Pbmx5@tcp(...)`).
+func hasURISchemeDoubleSlashPrefix(s string, isParenTarget bool) bool {
 	if strings.HasPrefix(s, "//") {
 		return true
 	}
 	rest := s
+	hadJDBC := false
 	if len(rest) >= 5 && strings.EqualFold(rest[:5], "jdbc:") {
 		rest = rest[5:]
+		hadJDBC = true
 	}
 	if len(rest) < 5 {
 		return false
@@ -32447,7 +32472,17 @@ func hasURISchemeDoubleSlashPrefix(s string) bool {
 	}
 	for i := 1; i < len(rest) && i < 24; i++ {
 		if rest[i] == ':' {
-			return i >= 2 && i+2 < len(rest) && rest[i+1] == '/' && rest[i+2] == '/'
+			if i < 2 || i+2 >= len(rest) || rest[i+1] != '/' || rest[i+2] != '/' {
+				return false
+			}
+			if hadJDBC {
+				return true
+			}
+			afterDS := rest[i+3:]
+			if strings.IndexByte(afterDS, ':') >= 0 || containsASCIIFold(afterDS, `\u003a`) {
+				return true
+			}
+			return !isParenTarget && isKnownURISchemeBeforeDoubleSlash(strings.ToLower(rest[:i]))
 		}
 		if !isURISchemeByte(rest[i]) {
 			return false
@@ -32491,6 +32526,7 @@ func collectMySQLNativeDSNSpansInNorm(norm string, appendMapped func(nStart, nEn
 		afterAt := atIdx + atLen
 		pos = afterAt
 		targetEnd := -1
+		isParenTarget := false
 		// Shape B: parenthesis-free default transport (`user:pass@/mydb` or
 		// empty-db `user:pass@/` at quote/field/EOL boundary, never `@//`).
 		if sLen := matchMySQLSlashAt(norm, afterAt); sLen > 0 {
@@ -32544,6 +32580,7 @@ func collectMySQLNativeDSNSpansInNorm(norm string, appendMapped func(nStart, nEn
 					afterClose := closeParen + 1
 					if sLen := matchMySQLSlashAt(norm, afterClose); sLen > 0 {
 						targetEnd = afterClose + sLen
+						isParenTarget = true
 					}
 				}
 			} else if p > afterAt && isMySQLNativeBareTransportLow(strings.ToLower(norm[afterAt:p])) {
@@ -32562,13 +32599,6 @@ func collectMySQLNativeDSNSpansInNorm(norm string, appendMapped func(nStart, nEn
 		tokStart := atIdx
 		quotedField := false
 		if qStart, _, _, qOK := findMySQLQuotedFieldOpen(norm, minScan, atIdx, targetEnd); qOK {
-			// Skip only actual scheme-prefixed URIs (`mysql://...`, `//...`);
-			// base64 MySQL passwords legitimately contain `/` and `//`.
-			if hasURISchemeDoubleSlashPrefix(norm[qStart:atIdx]) {
-				pos = targetEnd
-				lastConsumedEnd = targetEnd
-				continue
-			}
 			tokStart = qStart
 			quotedField = true
 		} else {
@@ -32594,13 +32624,13 @@ func collectMySQLNativeDSNSpansInNorm(norm string, appendMapped func(nStart, nEn
 					continue
 				}
 				if prev == '/' && tokStart-2 >= minScan && norm[tokStart-2] == '/' {
-					// Stop at `//` only when it introduces a URI authority (`scheme://` or leading `//`),
-					// not when `//` appears inside an unquoted MySQL password (`reader:ZGVt//9Pbmx5@...`).
+					// Stop at `//` only when it introduces a leading scheme-relative URI (`//...`),
+					// not when `//` or `://` appears inside an unquoted MySQL password.
 					if tokStart-2 == minScan {
 						break
 					}
 					bBefore := norm[tokStart-3]
-					if bBefore == ':' || bBefore == ' ' || bBefore == '\t' || bBefore == '=' || bBefore == '"' || bBefore == '\'' || bBefore == '(' || bBefore == ',' {
+					if bBefore == ' ' || bBefore == '\t' || bBefore == '=' || bBefore == '"' || bBefore == '\'' || bBefore == '(' || bBefore == ',' || bBefore == ';' || bBefore == '[' {
 						break
 					}
 				}
@@ -32616,7 +32646,7 @@ func collectMySQLNativeDSNSpansInNorm(norm string, appendMapped func(nStart, nEn
 				tokStart--
 			}
 		}
-		// Scheme-prefixed URIs (`mysql://...`) are handled by the `//` scanner.
+		// Scheme-relative URIs (`//user:pass@host`) are handled by the `//` scanner.
 		if tokStart >= 2 && norm[tokStart-2:tokStart] == "//" {
 			pos = targetEnd
 			lastConsumedEnd = targetEnd
@@ -32658,6 +32688,13 @@ func collectMySQLNativeDSNSpansInNorm(norm string, appendMapped func(nStart, nEn
 					tokStart += eqRel + 1
 				}
 			}
+		}
+		// Skip actual scheme-prefixed URIs (`mysql://user:pass@...`, `https://alice@/...`);
+		// MySQL native DSN passwords containing `//` or `://` are masked here.
+		if hasURISchemeDoubleSlashPrefix(norm[tokStart:atIdx], isParenTarget) {
+			pos = targetEnd
+			lastConsumedEnd = targetEnd
+			continue
 		}
 		if firstColon < tokStart {
 			user := norm[tokStart:atIdx]
@@ -34658,8 +34695,8 @@ func isNumericJSONSecretKey(rawKey string) bool {
 	// Normalize camelCase / PascalCase / ACRONYMCase (e.g. verificationCode ->
 	// verification_code, MFACode -> mfa_code, oauthVerifier -> oauth_verifier,
 	// userConfirmationCode -> user_confirmation_code) without heap allocations.
-	if len(rawKey) <= 48 {
-		var buf [96]byte
+	if len(rawKey) <= 64 {
+		var buf [128]byte
 		n := 0
 		hasBoundary := false
 		for i := 0; i < len(rawKey); i++ {
@@ -34670,8 +34707,9 @@ func isNumericJSONSecretKey(rawKey string) bool {
 				prevDigit := prev >= '0' && prev <= '9'
 				prevUpper := prev >= 'A' && prev <= 'Z'
 				nextLower := i+1 < len(rawKey) && rawKey[i+1] >= 'a' && rawKey[i+1] <= 'z'
-				isOAuthA := i == 1 && (rawKey[0] == 'O' || rawKey[0] == 'o') && c == 'A' &&
-					len(rawKey) >= 5 && strings.EqualFold(rawKey[:5], "oauth")
+				isOAuthA := (rawKey[i-1] == 'O' || rawKey[i-1] == 'o') && c == 'A' &&
+					(i == 1 || rawKey[i-2] < 'A' || rawKey[i-2] > 'Z') &&
+					i-1+5 <= len(rawKey) && strings.EqualFold(rawKey[i-1:i+4], "oauth")
 				if !isOAuthA && (prevLower || prevDigit || (prevUpper && nextLower)) {
 					buf[n] = '_'
 					n++
@@ -34812,7 +34850,7 @@ func collectJSONNumericSecretSpansInLine(line string, lineOffset int, enclosingM
 			keyInnerEnd--
 		}
 		kStart := keyInnerEnd
-		minK := max(0, keyInnerEnd-48)
+		minK := max(0, keyInnerEnd-64)
 		for kStart > minK {
 			b := line[kStart-1]
 			if !isASCIIAlnum(b) && b != '_' && b != '-' && b != '.' {
@@ -34935,7 +34973,7 @@ func collectJSONLogMessageKVSecretSpansInLine(line string, lineOffset int, enclo
 			keyInnerEnd--
 		}
 		kStart := keyInnerEnd
-		minK := max(0, keyInnerEnd-48)
+		minK := max(0, keyInnerEnd-64)
 		for kStart > minK {
 			b := line[kStart-1]
 			if !isASCIIAlnum(b) && b != '_' && b != '-' && b != '.' {

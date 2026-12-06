@@ -78295,6 +78295,25 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 						want:      `{"uri":"reader:[REDACTED]@tcp(db.example:3306)/metrics","msg":"uri=\"reader:[REDACTED]@tcp(db.example:3306)/metrics\""}`,
 						checkJSON: true,
 					},
+					{
+						name: "mysql_passwords_with_colon_double_slash_or_leading_double_slash",
+						in: `level=warn uri=reader:a://b@tcp(db.example:3306)/metrics component=bq` + "\n" +
+							`level=warn uri=reader:ab://cd@tcp(db.example:3306)/metrics component=bq` + "\n" +
+							`level=warn uri="reader://9Pbmx5@tcp(db.example:3306)/metrics" component=bq` + "\n" +
+							`level=warn uri=reader://9Pbmx5@tcp(db.example:3306)/metrics component=bq` + "\n" +
+							`level=warn uri="reader://9Pbmx5@/" component=bq` + "\n" +
+							`level=warn uri="https://alice@example.com/" component=bq` + "\n" +
+							`level=warn uri="https://alice@/" component=bq` + "\n" +
+							`level=warn uri="mysql://reader:SecretPass47@tcp(db.example:3306)/metrics" component=bq`,
+						want: `level=warn uri=reader:[REDACTED]@tcp(db.example:3306)/metrics component=bq` + "\n" +
+							`level=warn uri=reader:[REDACTED]@tcp(db.example:3306)/metrics component=bq` + "\n" +
+							`level=warn uri="reader:[REDACTED]@tcp(db.example:3306)/metrics" component=bq` + "\n" +
+							`level=warn uri=reader:[REDACTED]@tcp(db.example:3306)/metrics component=bq` + "\n" +
+							`level=warn uri="reader:[REDACTED]@/" component=bq` + "\n" +
+							`level=warn uri="https://alice@example.com/" component=bq` + "\n" +
+							`level=warn uri="https://alice@/" component=bq` + "\n" +
+							`level=warn uri="mysql://reader:[REDACTED]@tcp(db.example:3306)/metrics" component=bq`,
+					},
 				},
 			},
 			{
@@ -78337,6 +78356,11 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 						want: `level=info uri="https://app.example/lookup?traceId=4bf92f3577b34da6a3ce929d0e0e4736&spanId=00f067aa0ba902b7&parentSpanId=b7ad6b7169203331&correlationId=0123456789abcdef0123456789abcdef&requestId=fedcba9876543210fedcba9876543210" component=bq` + "\n" +
 							`level=info uri="https://app.example/lookup?tokenId=[REDACTED]&sessionId=[REDACTED]&apiKey=[REDACTED]" component=bq`,
 					},
+					{
+						name: "direct_colon_empty_api_key_preserves_camel_case_traceid",
+						in:   strings.Join([]string{"X-Api-Key:", "traceId=" + "4bf92f3577b34da6a3ce929d0e0e4736", "component=bq"}, " "),
+						want: strings.Join([]string{"X-Api-Key:", "traceId=" + "4bf92f3577b34da6a3ce929d0e0e4736", "component=bq"}, " "),
+					},
 				},
 			},
 			{
@@ -78363,6 +78387,12 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 						name:      "json_newline_tab_escapes_immediately_before_colon_kv_secrets",
 						in:        `{"msg":"hello\npassword: SecretValue123","message":"hello\r\nconfirmation_code: 483726","detail":"hello\toauth_verifier: 7be083ca","description":"hello\\npassword: LiteralNotKey"}`,
 						want:      `{"msg":"hello\npassword: [REDACTED]","message":"hello\r\nconfirmation_code: [REDACTED]","detail":"hello\toauth_verifier: [REDACTED]","description":"hello\\npassword: LiteralNotKey"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "prefixed_oauth_and_long_camel_case_numeric_json_keys",
+						in:        `{"userOAuthVerifier":483726,"veryLongApplicationNamespacePrefixUserConfirmationCode":483726,"statusCode":200}`,
+						want:      `{"userOAuthVerifier":"[REDACTED]","veryLongApplicationNamespacePrefixUserConfirmationCode":"[REDACTED]","statusCode":200}`,
 						checkJSON: true,
 					},
 				},
