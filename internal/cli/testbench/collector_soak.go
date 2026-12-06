@@ -21138,6 +21138,21 @@ const (
 	bareTokensCtxAllow
 )
 
+type logfmtKeyClassFlags uint8
+
+const (
+	logfmtKeyExplicitCred logfmtKeyClassFlags = 1 << iota
+	logfmtKeyCredBearing
+	logfmtKeyTrailingHTTPAuthBearer
+	logfmtKeyBareTokensCounter
+	logfmtKeySafePassMetaKey
+	logfmtKeyStructuredComma
+	logfmtKeyHTTPAuthScheme
+	logfmtKeyLogger
+)
+
+const maxLogfmtKeyClassCacheEntries = 256
+
 type logfmtCredEvalState struct {
 	line                   string
 	credContext            bool
@@ -21149,6 +21164,59 @@ type logfmtCredEvalState struct {
 	failClosedCtx          bool
 	bareTokensCtx          bareTokensLineContext
 	authCapCtx             int8 // 0=uncomputed, 1=false, 2=true
+	lastKeyValid           bool
+	lastKey                string
+	lastKeyClass           logfmtKeyClassFlags
+	keyClassCache          map[string]logfmtKeyClassFlags
+}
+
+func (s *logfmtCredEvalState) classifyKey(key string) logfmtKeyClassFlags {
+	if s.lastKeyValid && s.lastKey == key {
+		return s.lastKeyClass
+	}
+	if s.keyClassCache != nil {
+		if flags, ok := s.keyClassCache[key]; ok {
+			s.lastKey = key
+			s.lastKeyClass = flags
+			s.lastKeyValid = true
+			return flags
+		}
+	}
+	var flags logfmtKeyClassFlags
+	if isExplicitStandaloneCredentialLogfmtKey(key) {
+		flags |= logfmtKeyExplicitCred
+	}
+	if s.credContext && isCredentialBearingLogfmtKey(key) {
+		flags |= logfmtKeyCredBearing
+	}
+	if isTrailingHTTPAuthBearerKey(key, s.credContext) {
+		flags |= logfmtKeyTrailingHTTPAuthBearer
+	}
+	if isBareTokensCounterLogfmtKey(key) {
+		flags |= logfmtKeyBareTokensCounter
+	}
+	if isSafePasswordSuffixMetadataKeyLow(strings.ToLower(key)) {
+		flags |= logfmtKeySafePassMetaKey
+	}
+	if isStructuredCommaUnquotedLogfmtKey(key) {
+		flags |= logfmtKeyStructuredComma
+	}
+	if isHTTPAuthSchemeLogfmtKey(key, s.credContext) {
+		flags |= logfmtKeyHTTPAuthScheme
+	}
+	if strings.EqualFold(key, "logger") {
+		flags |= logfmtKeyLogger
+	}
+	if s.keyClassCache == nil {
+		s.keyClassCache = make(map[string]logfmtKeyClassFlags, 16)
+	}
+	if len(s.keyClassCache) < maxLogfmtKeyClassCacheEntries {
+		s.keyClassCache[key] = flags
+	}
+	s.lastKey = key
+	s.lastKeyClass = flags
+	s.lastKeyValid = true
+	return flags
 }
 
 func (s *logfmtCredEvalState) hasAuthOrCapabilityContext() bool {
@@ -24655,11 +24723,28 @@ func isBenignLogfmtProseSchemeOperand(line string, start, end int) bool {
 }
 
 func scanLogfmtUnquotedFieldEnd(line, key string, valStart int, credContext bool) (vEnd, nextIdx int, commaConsumed bool) {
+	var flags logfmtKeyClassFlags
+	if isExplicitStandaloneCredentialLogfmtKey(key) {
+		flags |= logfmtKeyExplicitCred
+	}
+	if credContext && isCredentialBearingLogfmtKey(key) {
+		flags |= logfmtKeyCredBearing
+	}
+	if isStructuredCommaUnquotedLogfmtKey(key) {
+		flags |= logfmtKeyStructuredComma
+	}
+	if isHTTPAuthSchemeLogfmtKey(key, credContext) {
+		flags |= logfmtKeyHTTPAuthScheme
+	}
+	return scanLogfmtUnquotedFieldEndWithFlags(line, valStart, flags)
+}
+
+func scanLogfmtUnquotedFieldEndWithFlags(line string, valStart int, keyFlags logfmtKeyClassFlags) (vEnd, nextIdx int, commaConsumed bool) {
 	if isDataURIPrefix(line[valStart:]) {
 		return scanDataURITokenEnd(line, valStart)
 	}
-	credKey := isExplicitStandaloneCredentialLogfmtKey(key) || (credContext && isCredentialBearingLogfmtKey(key))
-	suppressInternalSplit := isStructuredCommaUnquotedLogfmtKey(key)
+	credKey := keyFlags&(logfmtKeyExplicitCred|logfmtKeyCredBearing) != 0
+	suppressInternalSplit := keyFlags&logfmtKeyStructuredComma != 0
 	seenEq := false
 	seenSchemeSep := false
 	lastComma := -1
@@ -24702,7 +24787,7 @@ func scanLogfmtUnquotedFieldEnd(line, key string, valStart int, credContext bool
 	if j > valStart && lastComma == j-1 {
 		return j - 1, j, true
 	}
-	if lastComma < 0 && j > valStart && isHTTPAuthSchemeLogfmtKey(key, credContext) {
+	if lastComma < 0 && j > valStart && keyFlags&logfmtKeyHTTPAuthScheme != 0 {
 		firstWord := line[valStart:j]
 		if isHTTPAuthSchemeToken(firstWord) {
 			return scanHTTPAuthSchemePayloadEnd(line, valStart, j)
@@ -25368,6 +25453,9 @@ func isSafeBooleanPasswordMetadataKV(k, v string) bool {
 }
 
 func isSafePasswordSuffixMetadataKeyLow(low string) bool {
+	if len(low) < 8 || !strings.Contains(low, "pass") {
+		return false
+	}
 	for _, pref := range []string{
 		"has_", "has-", "is_", "is-", "use_", "use-", "enable_", "enable-",
 		"require_", "require-", "allow_", "allow-", "show_", "show-",
@@ -28135,18 +28223,19 @@ func isExemptNumericTokensCounterCached(line string, cache *bareTokensLineContex
 	return classifyBareTokensLineContext(line) == bareTokensCtxAllow
 }
 
-func (s *logfmtCredEvalState) evalUnquotedField(key string, valStart, vEnd int) {
+func (s *logfmtCredEvalState) evalUnquotedField(key string, valStart, vEnd int, keyFlags logfmtKeyClassFlags) {
 	val := s.line[valStart:vEnd]
-	trailingBearer := isTrailingHTTPAuthBearerKey(key, s.credContext) && isTrailingBearerKeywordToEOL(s.line, valStart, vEnd)
+	trailingBearer := keyFlags&logfmtKeyTrailingHTTPAuthBearer != 0 && isTrailingBearerKeywordToEOL(s.line, valStart, vEnd)
 	if !s.credContext {
-		if isExemptNumericTokensCounterCached(s.line, &s.bareTokensCtx, key, val) || isSafeBooleanPasswordMetadataKV(key, val) {
+		if (keyFlags&logfmtKeyBareTokensCounter != 0 && isExemptNumericTokensCounterCached(s.line, &s.bareTokensCtx, key, val)) ||
+			(keyFlags&logfmtKeySafePassMetaKey != 0 && isSafeBooleanPasswordMetadataKV(key, val)) {
 			return
 		}
-		if (isExplicitStandaloneCredentialLogfmtKey(key) && !trailingBearer) ||
-			isUnsafeStandaloneLoggerValue(key, val) {
+		if (keyFlags&logfmtKeyExplicitCred != 0 && !trailingBearer) ||
+			(keyFlags&logfmtKeyLogger != 0 && isUnsafeStandaloneLoggerValue(key, val)) {
 			s.appendHardUnsafe(valStart, vEnd)
 		} else if strings.IndexByte(val, '/') >= 0 || strings.IndexByte(val, '%') >= 0 || strings.IndexByte(val, '=') >= 0 ||
-			strings.Contains(val, "u003") || strings.Contains(val, "U003") || strings.Contains(val, "u002") || strings.Contains(val, "U002") {
+			(len(val) >= 4 && (strings.Contains(val, "u003") || strings.Contains(val, "U003") || strings.Contains(val, "u002") || strings.Contains(val, "U002"))) {
 			appendSensitiveURLQueryParamSpansWithOpts(val, valStart, 0, 0, s.hasAuthOrCapabilityContext(), s.appendHardUnsafe)
 		}
 		return
@@ -28154,7 +28243,7 @@ func (s *logfmtCredEvalState) evalUnquotedField(key string, valStart, vEnd int) 
 	safeCaller := strings.EqualFold(key, "caller") && isSafeLogfmtCallerSourceLocation(key, val)
 	unsafeCaller := strings.EqualFold(key, "caller") && !safeCaller
 	failClosed := isFailClosedUnsafeLogfmtSibling(key, val) && !safeCaller
-	if unsafeCaller || isCredentialBearingLogfmtKey(key) || isUnsafeLogfmtSiblingValue(key, val) {
+	if unsafeCaller || keyFlags&logfmtKeyCredBearing != 0 || isUnsafeLogfmtSiblingValue(key, val) {
 		if !trailingBearer {
 			s.appendHardUnsafe(valStart, vEnd)
 		}
@@ -28277,7 +28366,8 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 		}
 		key := line[i:kEnd]
 		valStart := kEnd + 1
-		if valStart < len(line) && !isExplicitStandaloneCredentialLogfmtKey(key) && (!credContext || !isCredentialBearingLogfmtKey(key)) {
+		keyFlags := st.classifyKey(key)
+		if valStart < len(line) && keyFlags&(logfmtKeyExplicitCred|logfmtKeyCredBearing) == 0 {
 			if cov, covered := coveringSortedSpanBinary(enclosingMasks, lineOffset+valStart); covered {
 				nextI := min(len(line), cov.end-lineOffset)
 				if nextI <= valStart {
@@ -28342,11 +28432,11 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 			}
 		}
 		if valStart < len(line) && (line[valStart] == '{' || line[valStart] == '[') {
-			isCredKey := isExplicitStandaloneCredentialLogfmtKey(key) || (credContext && isCredentialBearingLogfmtKey(key))
+			isCredKey := keyFlags&(logfmtKeyExplicitCred|logfmtKeyCredBearing) != 0
 			if isCredKey && !isPosCoveredBySortedMasks(lineOffset+valStart, enclosingMasks) {
 				if line[valStart] == '{' && i > 0 && line[i-1] == ';' {
 					if end, ok := scanBracedJDBCPropEndInLine(line, valStart, eol); ok {
-						st.evalUnquotedField(key, valStart, end)
+						st.evalUnquotedField(key, valStart, end, keyFlags)
 						i = end
 						afterField = true
 						continue
@@ -28355,7 +28445,7 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 				tryBalancedContainer := func(end int) bool {
 					if (line[valStart] == '{' || end >= eol || isLogfmtContainerTrailingDelim(line[end])) &&
 						strings.ContainsAny(line[valStart:end], " \t,\"{}\\\r\n") {
-						st.evalUnquotedField(key, valStart, end)
+						st.evalUnquotedField(key, valStart, end, keyFlags)
 						i = end
 						afterField = true
 						return true
@@ -28381,7 +28471,7 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 						}
 					}
 				} else if savedFailBudget > 0 {
-					isAuthArrayIntro := line[valStart] == '[' && isHTTPAuthSchemeLogfmtKey(key, credContext)
+					isAuthArrayIntro := line[valStart] == '[' && keyFlags&logfmtKeyHTTPAuthScheme != 0
 					if !isAuthArrayIntro && (reachedEOL || (valStart+1 < eol && strings.TrimSpace(line[valStart+1:eol]) != "")) {
 						if !reachedEOL && valStart+1 < eol {
 							maskEnd, stepExit := stepDiagCredContainerLineWithMasks(line[valStart+1:eol], valStart+1, diagCredContainerState{active: true, depth: 1}, linePEMMasks)
@@ -28414,7 +28504,7 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 						break
 					}
 				}
-			} else if (!isExplicitStandaloneCredentialLogfmtKey(key) && (!credContext || !isCredentialBearingLogfmtKey(key))) &&
+			} else if !isCredKey &&
 				isLikelyJSONContainerPrefix(line[valStart:]) {
 				invalidLogfmt = true
 				i = advancePastMalformedLogfmtTokenWithBudgetAndQuoteHint(line, valStart, lineOffset, enclosingMasks, &noMoreClosingQuote, &jsonScanFailBudget, allowZeroObjStart)
@@ -28422,9 +28512,9 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 				continue
 			}
 		}
-		vEnd, nextIdx, commaConsumed := scanLogfmtUnquotedFieldEnd(line, key, valStart, credContext)
+		vEnd, nextIdx, commaConsumed := scanLogfmtUnquotedFieldEndWithFlags(line, valStart, keyFlags)
 		val := line[valStart:vEnd]
-		st.evalUnquotedField(key, valStart, vEnd)
+		st.evalUnquotedField(key, valStart, vEnd, keyFlags)
 		if strings.ContainsAny(val, `"{}\`) {
 			invalidLogfmt = true
 		}
@@ -29831,6 +29921,9 @@ func stripHTTPHeaderLeafIndexSuffix(leaf string) string {
 }
 
 func hasCredentialLeafSuffix(leaf string) bool {
+	if strings.IndexByte(leaf, '_') < 0 && strings.IndexByte(leaf, '-') < 0 {
+		return false
+	}
 	for _, suf := range []string{
 		"_authorization", "-authorization",
 		"_password", "-password",
@@ -29902,6 +29995,9 @@ func hasCredentialLeafSuffix(leaf string) bool {
 }
 
 func stripHTTPHeaderKeyPrefix(low string) (leaf string, ok bool) {
+	if len(low) < 7 || (low[0] != 'h' && low[0] != 'r') {
+		return "", false
+	}
 	for _, hdrPrefix := range []string{
 		"http.request.header.", "http.request.headers.",
 		"http.response.header.", "http.response.headers.",
