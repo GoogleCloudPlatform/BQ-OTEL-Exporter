@@ -27075,6 +27075,16 @@ func appendConnectionStringKVSecretSpans(val string, baseOff int, appendSpan fun
 					}
 				}
 			}
+			escQuoteBS := 0
+			if !closingOuterEmpty && vPos < len(val) && val[vPos] == '\\' {
+				bs := 0
+				for vPos+bs < len(val) && val[vPos+bs] == '\\' {
+					bs++
+				}
+				if bs%2 == 1 && vPos+bs < len(val) && val[vPos+bs] == '"' {
+					escQuoteBS = bs
+				}
+			}
 			switch {
 			case closingOuterEmpty:
 			case vPos < len(val) && val[vPos] == '{':
@@ -27159,24 +27169,14 @@ func appendConnectionStringKVSecretSpans(val string, baseOff int, appendSpan fun
 				}
 				vEnd = p
 				nextI = min(len(val), p+1)
-			case vPos < len(val) && val[vPos] == '\\':
-				bs := 0
-				for vPos+bs < len(val) && val[vPos+bs] == '\\' {
-					bs++
-				}
-				if bs%2 == 1 && vPos+bs < len(val) && val[vPos+bs] == '"' {
-					vStart = vPos + bs + 1
-					if closeRel := findClosingConnStringEscapedQuoteWithBS(val[vStart:], bs); closeRel >= 0 {
-						vEnd = vStart + closeRel
-						nextI = vEnd + bs + 1
-					} else {
-						vEnd = len(val)
-						nextI = len(val)
-					}
+			case escQuoteBS > 0:
+				vStart = vPos + escQuoteBS + 1
+				if closeRel := findClosingConnStringEscapedQuoteWithBS(val[vStart:], escQuoteBS); closeRel >= 0 {
+					vEnd = vStart + closeRel
+					nextI = vEnd + escQuoteBS + 1
 				} else {
-					vStart = vPos
-					vEnd = vPos
-					nextI = vPos + bs
+					vEnd = len(val)
+					nextI = len(val)
 				}
 			default:
 				vStart = vPos
@@ -27412,6 +27412,24 @@ func appendConnectionStringKVSecretSpans(val string, baseOff int, appendSpan fun
 			}
 		}
 		var vStart, vEnd, nextI int
+		escQuoteBS := 0
+		escSingleQuote := false
+		if vPos < len(val) && val[vPos] == '\\' {
+			bs := 0
+			for vPos+bs < len(val) && val[vPos+bs] == '\\' {
+				bs++
+			}
+			if bs%2 == 1 && vPos+bs < len(val) {
+				switch val[vPos+bs] {
+				case '"':
+					escQuoteBS = bs
+				case '\'':
+					if bs == 1 {
+						escSingleQuote = true
+					}
+				}
+			}
+		}
 		switch {
 		case vPos < len(val) && val[vPos] == '\'':
 			// libpq single-quoted value supporting \' and \\ escapes.
@@ -27441,24 +27459,48 @@ func appendConnectionStringKVSecretSpans(val string, baseOff int, appendSpan fun
 			}
 			vEnd = p
 			nextI = min(len(val), p+1)
-		case vPos < len(val) && val[vPos] == '\\':
-			bs := 0
-			for vPos+bs < len(val) && val[vPos+bs] == '\\' {
-				bs++
-			}
-			if bs%2 == 1 && vPos+bs < len(val) && val[vPos+bs] == '"' {
-				vStart = vPos + bs + 1
-				if closeRel := findClosingJSONEscapedQuoteWithBS(val[vStart:], bs); closeRel >= 0 {
-					vEnd = vStart + closeRel
-					nextI = vEnd + bs + 1
-				} else {
-					vEnd = len(val)
-					nextI = len(val)
-				}
+		case escQuoteBS > 0:
+			vStart = vPos + escQuoteBS + 1
+			if closeRel := findClosingJSONEscapedQuoteWithBS(val[vStart:], escQuoteBS); closeRel >= 0 {
+				vEnd = vStart + closeRel
+				nextI = vEnd + escQuoteBS + 1
 			} else {
-				vStart = vPos
-				vEnd = vPos
-				nextI = vPos + bs
+				vEnd = len(val)
+				nextI = len(val)
+			}
+		case escSingleQuote:
+			vStart = vPos + 2
+			p := vStart
+			for p < len(val) {
+				if val[p] == '\r' || val[p] == '\n' {
+					break
+				}
+				if val[p] == '\\' && p+1 < len(val) {
+					if val[p+1] == '\'' {
+						after := p + 2
+						if after >= len(val) || val[after] == ' ' || val[after] == '\t' ||
+							val[after] == '\r' || val[after] == '\n' ||
+							((libpqOuterQuote == '\'' || libpqOuterQuote == 0) && val[after] == '\'') {
+							break
+						}
+						p += 2
+						continue
+					}
+					if val[p+1] == '\\' {
+						p += 2
+						continue
+					}
+				}
+				if val[p] == '\'' && (libpqOuterQuote == '\'' || libpqOuterQuote == 0) {
+					break
+				}
+				p++
+			}
+			vEnd = p
+			if p+1 < len(val) && val[p] == '\\' && val[p+1] == '\'' {
+				nextI = p + 2
+			} else {
+				nextI = p
 			}
 		default:
 			vStart = vPos
@@ -32822,6 +32864,16 @@ func extractFieldKeyBeforeAssign(s string, assignIdx int) string {
 		}
 	}
 	kEnd := p
+	if kEnd > 2 && s[kEnd-1] == ']' {
+		dEnd := kEnd - 1
+		dStart := dEnd
+		for dStart > 0 && s[dStart-1] >= '0' && s[dStart-1] <= '9' {
+			dStart--
+		}
+		if dStart < dEnd && dStart > 0 && s[dStart-1] == '[' {
+			kEnd = dStart - 1
+		}
+	}
 	kStart := kEnd
 	minK := max(0, kEnd-64)
 	for kStart > minK {

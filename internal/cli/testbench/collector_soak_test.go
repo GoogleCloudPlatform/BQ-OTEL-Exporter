@@ -78771,6 +78771,25 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 						want:      `{"otherField":"host = db.example port = 5432 user = reader password = [REDACTED]"}`,
 						checkJSON: true,
 					},
+					{
+						name:      "json_connectionstring_libpq_backslash_prefixed_passwords",
+						in:        `{"connectionString":"host=db.example user=reader password=\u0026SecretPass47 sslmode=require"}`,
+						want:      `{"connectionString":"host=db.example user=reader password=[REDACTED] sslmode=require"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_connectionstring_libpq_double_backslash_password",
+						in:        `{"connectionString":"host=db.example user=reader password=\\SecretPass47 sslmode=require"}`,
+						want:      `{"connectionString":"host=db.example user=reader password=[REDACTED] sslmode=require"}`,
+						checkJSON: true,
+					},
+					{
+						name: "logfmt_single_quoted_libpq_escaped_single_quote_password",
+						in: `level=warn uri='host=db.example user=reader password=\'sec\'ret\'' component=bq` + "\n" +
+							`level=warn uri='host=db.example user=reader password=\'sec ret\' sslmode=require' component=bq`,
+						want: `level=warn uri='host=db.example user=reader password=\'[REDACTED]\'' component=bq` + "\n" +
+							`level=warn uri='host=db.example user=reader password=\'[REDACTED]\' sslmode=require' component=bq`,
+					},
 				},
 			},
 			{
@@ -78805,6 +78824,18 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 						name:      "json_msg_wrapped_adonet_doubled_escaped_quotes",
 						in:        `{"msg":"uri=\"Server=db.example;Uid=sa;Password=\\\"my\\\"\\\"secret\\\";Encrypt=yes\""}`,
 						want:      `{"msg":"uri=\"Server=db.example;Uid=sa;Password=\\\"[REDACTED]\\\";Encrypt=yes\""}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_connectionstring_adonet_unicode_escaped_prefix_password",
+						in:        `{"connectionString":"Server=db;Uid=sa;Password=\u0026SecretPass47;Encrypt=yes"}`,
+						want:      `{"connectionString":"Server=db;Uid=sa;Password=[REDACTED];Encrypt=yes"}`,
+						checkJSON: true,
+					},
+					{
+						name:      "json_connectionstring_adonet_double_backslash_prefix_password",
+						in:        `{"connectionString":"Server=db;Uid=sa;Password=\\SecretPass47;Encrypt=yes"}`,
+						want:      `{"connectionString":"Server=db;Uid=sa;Password=[REDACTED];Encrypt=yes"}`,
 						checkJSON: true,
 					},
 				},
@@ -78863,6 +78894,19 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 							`level=warn http_response_header_www_authenticate="Digest" response=401 component=bq`,
 						want: `level=warn http_response_header_www_authenticate="Digest" response=[REDACTED] component=bq` + "\n" +
 							`level=warn http_response_header_www_authenticate="Digest" response=401 component=bq`,
+					},
+					{
+						name: "logfmt_indexed_http_response_header_www_authenticate_digest_response",
+						in: `level=warn http.response.header.www-authenticate[0]="Digest" response=6629fae49393a05397450978507c4ef1 component=bq` + "\n" +
+							`level=warn http.response.header.www-authenticate[0]="Digest" response=401 component=bq`,
+						want: `level=warn http.response.header.www-authenticate[0]="Digest" response=[REDACTED] component=bq` + "\n" +
+							`level=warn http.response.header.www-authenticate[0]="Digest" response=401 component=bq`,
+					},
+					{
+						name:      "json_indexed_http_response_header_www_authenticate_digest_response",
+						in:        `{"http.response.header.www-authenticate[0]":"Digest","response":"6629fae49393a05397450978507c4ef1"}`,
+						want:      `{"http.response.header.www-authenticate[0]":"Digest","response":"[REDACTED]"}`,
+						checkJSON: true,
 					},
 				},
 			},
