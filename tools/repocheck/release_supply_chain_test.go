@@ -21664,7 +21664,7 @@ func isLocalReusableWorkflowRef(ref string) bool {
 	}
 	rel := strings.TrimPrefix(ref, "./")
 	clean := path.Clean(rel)
-	if clean != rel || !strings.HasPrefix(clean, ".github/workflows/") {
+	if clean != rel || path.Dir(clean) != ".github/workflows" {
 		return false
 	}
 	base := path.Base(clean)
@@ -21855,6 +21855,10 @@ func TestTestbenchParityWorkflowSupplyChainContract(t *testing.T) {
 		{
 			name: "local_reusable_with_ref_rejected",
 			wf:   raw + "\n  reusable:\n    uses: ./.github/workflows/helper.yml@main\n",
+		},
+		{
+			name: "nested_local_reusable_workflow_rejected",
+			wf:   raw + "\n  reusable:\n    uses: ./.github/workflows/sub/helper.yml\n",
 		},
 		{
 			name: "pull_request_target_rejected",

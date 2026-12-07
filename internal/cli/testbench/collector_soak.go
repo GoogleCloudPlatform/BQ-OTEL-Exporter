@@ -25001,6 +25001,76 @@ func hasFollowingPlainLowercaseProseWord(line string, after int) bool {
 	return isPlainLowercaseProseWord(strings.TrimRight(line[p:end], ".,;!?"))
 }
 
+func allRemainingNonKVTokensPlainProse(s string, start int) bool {
+	pos := start
+	for pos < len(s) {
+		for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
+			pos++
+		}
+		if pos >= len(s) || isTrailingLineCR(s, pos) {
+			return true
+		}
+		b := s[pos]
+		if b == '"' || b == '\'' || b == '\\' || b == ')' || b == '}' || b == ']' {
+			return true
+		}
+		if b == '(' {
+			if nextPos, ok := matchBenignParenthesizedAuthProseKV(s, pos); ok {
+				pos = nextPos
+				continue
+			}
+			return false
+		}
+		if looksLikeFollowingLogfmtKV(s, pos) || startsWithBareHTTPMethodPath(s, pos) {
+			return true
+		}
+		tokEnd := pos
+		for tokEnd < len(s) {
+			c := s[tokEnd]
+			if c == ' ' || c == '\t' || c == '"' || c == '\'' || c == '\\' ||
+				c == ')' || c == '}' || c == ']' || isTrailingLineCR(s, tokEnd) {
+				break
+			}
+			if c == ',' || c == ';' {
+				after := tokEnd + 1
+				for after < len(s) && (s[after] == ' ' || s[after] == '\t') {
+					after++
+				}
+				if after >= len(s) || isTrailingLineCR(s, after) ||
+					looksLikeFollowingLogfmtKV(s, after) || startsWithBareHTTPMethodPath(s, after) {
+					break
+				}
+				// Comma/semicolon before another bare word: evaluate the token before
+				// the separator and keep scanning the token after it.
+				if tokEnd == pos {
+					return false
+				}
+				tokEnd++
+				break
+			}
+			tokEnd++
+		}
+		if tokEnd <= pos {
+			return false
+		}
+		if s[tokEnd-1] == ':' {
+			return true
+		}
+		tok := strings.TrimRight(s[pos:tokEnd], ".,;!?")
+		if tok == "" {
+			return false
+		}
+		if !isPlainLowercaseProseWord(tok) &&
+			!isVersionedServiceIdentifier(tok) &&
+			!isDiagnosticEndpointOrAddrPort(tok) &&
+			!isBenignSingleHTTPURLToken(tok) {
+			return false
+		}
+		pos = tokEnd
+	}
+	return true
+}
+
 func isBenignLogfmtProseSchemeOperand(line string, start, end int) bool {
 	tok := strings.TrimRight(strings.TrimSpace(strings.TrimLeft(line[start:end], " \t,")), ".,;!?")
 	if tok == "" {
@@ -25010,11 +25080,13 @@ func isBenignLogfmtProseSchemeOperand(line string, start, end int) bool {
 		return false
 	}
 	if isPlainLowercaseProseWord(tok) && hasFollowingPlainLowercaseProseWord(line, end) {
-		return true
+		return allRemainingNonKVTokensPlainProse(line, end)
 	}
 	low := strings.ToLower(tok)
-	return isSafeUnknownSchemeStatusOrProseToken(low) || isNonAuthSchemeProseWord(low) ||
-		isVersionedServiceIdentifier(tok) || isDiagnosticEndpointOrAddrPort(tok) || isBenignSingleHTTPURLToken(tok)
+	if isSafeUnknownSchemeStatusOrProseToken(low) || isNonAuthSchemeProseWord(low) {
+		return allRemainingNonKVTokensPlainProse(line, end)
+	}
+	return isVersionedServiceIdentifier(tok) || isDiagnosticEndpointOrAddrPort(tok) || isBenignSingleHTTPURLToken(tok)
 }
 
 func scanLogfmtUnquotedFieldEnd(line, key string, valStart int, credContext bool) (vEnd, nextIdx int, commaConsumed bool) {
@@ -25493,6 +25565,7 @@ func collectBareDebugAuthWrapperSpansInLine(line string, lineOffset int, enclosi
 func extendNonKVTokensToNextLogfmtKV(s string, start int) int {
 	end := start
 	pos := start
+	sawNonProseAhead := false
 	for pos < len(s) {
 		wsStart := pos
 		for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
@@ -25537,13 +25610,11 @@ func extendNonKVTokensToNextLogfmtKV(s string, start int) int {
 			break
 		}
 		tok := s[pos:tokEnd]
-		if isPlainLowercaseProseWord(strings.TrimRight(tok, ".,;!?")) {
-			if trailEnd, ok := scanTrailingCredentialAfterSafeAuthToken(s, pos); ok && trailEnd > end {
-				end = trailEnd
-				pos = trailEnd
-				continue
+		if !sawNonProseAhead && isPlainLowercaseProseWord(strings.TrimRight(tok, ".,;!?")) {
+			if allRemainingNonKVTokensPlainProse(s, pos) {
+				break
 			}
-			break
+			sawNonProseAhead = true
 		}
 		end = tokEnd
 		pos = tokEnd

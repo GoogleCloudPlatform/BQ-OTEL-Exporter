@@ -79516,6 +79516,13 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"level=warn authorization=denied GET for SecretTok273Actual component=bq\n"+
 				"level=warn authorization=denied SecretTok1 via SecretTok2 component=bq\n"+
 				"level=warn authorization=denied GET user not permitted component=bq\n"+
+				"level=warn authorization=denied GET for mypassphrase component=bq\n"+
+				"level=warn authorization=denied GET mypassphrase component=bq\n"+
+				"level=warn authorization=denied tok_a for mypassphrase component=bq\n"+
+				"level=warn authorization=denied user not permitted mypassphrase component=bq\n"+
+				"level=warn authorization=denied missing scope mypassphrase component=bq\n"+
+				"level=warn authorization=denied GET user is not permitted to access resource at endpoint SecretTok273Actual component=bq\n"+
+				"level=warn authorization=denied user not permitted, SecretTok273Actual component=bq\n"+
 				"authorization=denied GET /verify?token=SecretTok273 403\n",
 			"level=warn authorization=[REDACTED] user not permitted component=bq\n"+
 				"level=warn authorization=[REDACTED] missing scope component=bq\n"+
@@ -79530,6 +79537,13 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] user not permitted component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
 				"authorization=[REDACTED] GET /verify?token=[REDACTED] 403",
 			false,
 		)
@@ -79545,8 +79559,10 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 			t,
 			"json_msg_authorization_denied_mypassphrase_and_get_for_secret_masked",
 			`{"msg":"authorization=denied mypassphrase here component=bq"}`+"\n"+
-				`{"msg":"authorization=denied GET for SecretTok273Actual component=bq"}`+"\n",
+				`{"msg":"authorization=denied GET for SecretTok273Actual component=bq"}`+"\n"+
+				`{"msg":"authorization=denied GET for mypassphrase component=bq"}`+"\n",
 			`{"msg":"authorization=[REDACTED] component=bq"}`+"\n"+
+				`{"msg":"authorization=[REDACTED] component=bq"}`+"\n"+
 				`{"msg":"authorization=[REDACTED] component=bq"}`,
 			false,
 		)
