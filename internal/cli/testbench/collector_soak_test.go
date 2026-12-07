@@ -79493,8 +79493,18 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"authorization=ok GET /webhook-callback/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=ok GET /file_download/v2/550e8400-e29b-41d4-a716-446655440000 404\n"+
 				"authorization=ok GET /go/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /go/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /v1/s/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api/s/0123456789abcdef01234567 200\n"+
+				"authorization=ok GET /tenant/r/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api/go/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api/go/0123456789abcdef01234567 200\n"+
+				"authorization=ok GET /api/go//550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api/go/550e8400-e29b-41d4-a716-446655440000/meta 200\n"+
 				"authorization=ok GET /profile/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=ok GET /filetype/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /user-s/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /r-service/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=ok GET /api/go/items/550e8400-e29b-41d4-a716-446655440000 200\n",
 			"auth=ok GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"oauth_client=ready GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1 200\n"+
@@ -79526,8 +79536,18 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"authorization=[REDACTED] GET /webhook-callback/[REDACTED] 200\n"+
 				"authorization=[REDACTED] GET /file_download/v2/[REDACTED] 404\n"+
 				"authorization=[REDACTED] GET /go/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /go/v1/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /v1/s/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /api/s/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /tenant/r/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /api/go/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /api/go/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /api/go//[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /api/go/[REDACTED]/meta 200\n"+
 				"authorization=[REDACTED] GET /profile/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=[REDACTED] GET /filetype/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /user-s/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /r-service/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=[REDACTED] GET /api/go/items/550e8400-e29b-41d4-a716-446655440000 200",
 			false,
 		)

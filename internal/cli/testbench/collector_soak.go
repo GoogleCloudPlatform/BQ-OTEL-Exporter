@@ -16069,9 +16069,41 @@ func isCapabilityRouteWord(wordLow string) bool {
 	}
 }
 
-func isSensitiveOrCapabilityRouteSegmentAt(segLow string, segIdx int) bool {
-	if segIdx == 0 && (segLow == "s" || segLow == "r" || segLow == "go") {
+func nextNonEmptyPathBaseSeg(path string, from int) string {
+	for i := from; i < len(path); {
+		for i < len(path) && path[i] == '/' {
+			i++
+		}
+		if i >= len(path) {
+			return ""
+		}
+		j := i
+		for j < len(path) && path[j] != '/' {
+			j++
+		}
+		seg := path[i:j]
+		if semi := findMatrixParamStart(seg); semi >= 0 {
+			seg = seg[:semi]
+		}
+		if seg != "" {
+			return seg
+		}
+		i = j + 1
+	}
+	return ""
+}
+
+func isSensitiveOrCapabilityRouteSegmentAt(segLow string, segIdx int, nextSeg string) bool {
+	if segLow == "s" || segLow == "r" {
 		return true
+	}
+	if segLow == "go" {
+		if segIdx == 0 || nextSeg == "" || nextSeg == "[REDACTED]" || nextSeg == "[REDACTED_PRIVATE_KEY]" {
+			return true
+		}
+		return isOpaquePathCapabilitySegmentOnRoute(nextSeg, true, false) ||
+			isStandardUUIDLower(strings.ToLower(nextSeg)) ||
+			isStrictLowerHexID(nextSeg)
 	}
 	if isCapabilityRouteWord(segLow) {
 		return true
@@ -16144,8 +16176,14 @@ func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque, exemp
 						emit(i, i+baseEnd)
 					}
 				}
-				if isSensitiveOrCapabilityRouteSegmentAt(baseLow, segIdx) {
-					seenCapabilityOrAuthPrefix = true
+				if !seenCapabilityOrAuthPrefix {
+					nextSeg := ""
+					if baseLow == "go" && segIdx > 0 {
+						nextSeg = nextNonEmptyPathBaseSeg(path, j+1)
+					}
+					if isSensitiveOrCapabilityRouteSegmentAt(baseLow, segIdx, nextSeg) {
+						seenCapabilityOrAuthPrefix = true
+					}
 				}
 				segIdx++
 			}
