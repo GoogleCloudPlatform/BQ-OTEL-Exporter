@@ -21244,7 +21244,7 @@ type logfmtCredEvalState struct {
 	authCapCtx             int8 // 0=uncomputed, 1=false, 2=true
 	digestAuthCtx          int8 // 0=uncomputed, 1=false, 2=true
 	semiConnRunsComputed   bool
-	semiConnRuns           [][2]int
+	semiConnRuns           []anchoredSemiConnRun
 	lastKeyValid           bool
 	lastKey                string
 	lastKeyClass           logfmtKeyClassFlags
@@ -21270,16 +21270,23 @@ func (s *logfmtCredEvalState) inSemicolonConnStringRun(pos int) bool {
 	if len(s.semiConnRuns) == 0 {
 		return false
 	}
-	_, found := slices.BinarySearchFunc(s.semiConnRuns, pos, func(r [2]int, target int) int {
-		if r[1] <= target {
+	idx, found := slices.BinarySearchFunc(s.semiConnRuns, pos, func(r anchoredSemiConnRun, target int) int {
+		if r.end <= target {
 			return -1
 		}
-		if r[0] > target {
+		if r.start > target {
 			return 1
 		}
 		return 0
 	})
-	return found
+	if !found {
+		return false
+	}
+	r := s.semiConnRuns[idx]
+	// Anchor evidence before pos in the same ';'-run always confirms a connection string.
+	// When the only anchor appears after pos (in the disputed tail), allow it only on
+	// standalone connection-string lines without surrounding space-separated logfmt fields.
+	return r.firstAnchorStart < pos || r.standalone
 }
 
 func hasLineDigestAuthContext(line string) bool {
@@ -24936,6 +24943,47 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 	return spans
 }
 
+func isPlainLowercaseProseWord(tok string) bool {
+	if len(tok) == 0 || len(tok) > 12 {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		if tok[i] < 'a' || tok[i] > 'z' {
+			return false
+		}
+	}
+	if len(tok) >= 8 && isLowerHexToken(tok) {
+		return false
+	}
+	if hasSecretTokenPrefix(tok) || strings.Contains(tok, "secret") || strings.Contains(tok, "passwd") ||
+		strings.Contains(tok, "password") || strings.Contains(tok, "apikey") || strings.Contains(tok, "token") {
+		return false
+	}
+	return true
+}
+
+func hasFollowingPlainLowercaseProseWord(line string, after int) bool {
+	p := after
+	for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
+		p++
+	}
+	if p == after || p >= len(line) || isTrailingLineCR(line, p) {
+		return false
+	}
+	if looksLikeFollowingLogfmtKV(line, p) || startsWithBareHTTPMethodPath(line, p) {
+		return false
+	}
+	end := p
+	for end < len(line) && line[end] != ' ' && line[end] != '\t' && line[end] != '"' && line[end] != '\'' &&
+		line[end] != '\\' && line[end] != ')' && line[end] != '}' && line[end] != ']' && !isTrailingLineCR(line, end) {
+		end++
+	}
+	if end <= p || line[end-1] == ':' {
+		return false
+	}
+	return isPlainLowercaseProseWord(strings.TrimRight(line[p:end], ".,;!?"))
+}
+
 func isBenignLogfmtProseSchemeOperand(line string, start, end int) bool {
 	tok := strings.TrimRight(strings.TrimSpace(strings.TrimLeft(line[start:end], " \t,")), ".,;!?")
 	if tok == "" {
@@ -24943,6 +24991,9 @@ func isBenignLogfmtProseSchemeOperand(line string, start, end int) bool {
 	}
 	if _, quoted := unwrapHTTPAuthQuoteToken(tok); quoted {
 		return false
+	}
+	if isPlainLowercaseProseWord(tok) && hasFollowingPlainLowercaseProseWord(line, end) {
+		return true
 	}
 	low := strings.ToLower(tok)
 	return isSafeUnknownSchemeStatusOrProseToken(low) || isNonAuthSchemeProseWord(low) ||
@@ -24994,13 +25045,13 @@ func startsWithBareHTTPMethodPath(s string, pos int) bool {
 	return ws > end && ws < len(s) && (s[ws] == '/' || hasHTTPURLPrefixFold(s[ws:]))
 }
 
-func isBareHTTPAuthStatusAfterTarget(line string, targetEnd int) bool {
+func classifyBareHTTPStatusAfterTarget(line string, targetEnd int) (isAuthStatus, isExplicitNonAuthStatus bool) {
 	p := targetEnd
 	for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
 		p++
 	}
 	if p == targetEnd || p >= len(line) {
-		return false
+		return false, false
 	}
 	// Skip optional HTTP version token (e.g. "HTTP/1.1", "HTTP/2").
 	if p+5 <= len(line) && strings.EqualFold(line[p:p+5], "HTTP/") {
@@ -25013,18 +25064,24 @@ func isBareHTTPAuthStatusAfterTarget(line string, targetEnd int) bool {
 			vEnd++
 		}
 		if vEnd == wsStart || vEnd >= len(line) {
-			return false
+			return false, false
 		}
 		p = vEnd
 	}
 	if p+3 > len(line) {
-		return false
+		return false, false
 	}
-	code := line[p : p+3]
-	if code != "401" && code != "403" {
-		return false
+	if p+3 < len(line) && isASCIIAlnum(line[p+3]) {
+		return false, false
 	}
-	return p+3 == len(line) || !isASCIIAlnum(line[p+3])
+	switch line[p : p+3] {
+	case "401", "403":
+		return true, false
+	case "200", "201", "202", "204", "304", "404":
+		return false, true
+	default:
+		return false, false
+	}
 }
 
 func appendBareHTTPRequestTargetSpans(line string, lineOffset int, appendSpan func(start, end int)) {
@@ -25144,11 +25201,24 @@ func appendBareHTTPRequestTargetSpans(line string, lineOffset int, appendSpan fu
 			targetEnd++
 		}
 		if targetEnd > targetStart {
-			allowAmbiguousOpaque := isBareHTTPAuthStatusAfterTarget(line, targetEnd) || hasLineAuthCtx()
+			isAuthStatus, isExplicitNonAuthStatus := classifyBareHTTPStatusAfterTarget(line, targetEnd)
+			allowAmbiguousOpaque := isAuthStatus || (!isExplicitNonAuthStatus && hasLineAuthCtx())
 			appendSensitiveURLQueryParamSpansWithOpts(line[targetStart:targetEnd], lineOffset+targetStart, 0, 0, allowAmbiguousOpaque, appendSpan)
 			pos = targetEnd
 		}
 	}
+}
+
+func isPureTitlecaseASCIIWord(s string) bool {
+	if len(s) < 2 || s[0] < 'A' || s[0] > 'Z' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < 'a' || s[i] > 'z' {
+			return false
+		}
+	}
+	return true
 }
 
 func isBareDebugAuthSchemeCredentialToken(schemeLow, tok string) bool {
@@ -25159,16 +25229,23 @@ func isBareDebugAuthSchemeCredentialToken(schemeLow, tok string) bool {
 	if isSafeHTTPAuthSingleTokenProseWord(tokLow) || isNonAuthSchemeProseWord(tokLow) {
 		return false
 	}
+	if isPureTitlecaseASCIIWord(tok) {
+		return false
+	}
 	if looksLikeStrongProseSchemeCredentialToken(tok) {
 		return true
 	}
 	if schemeLow == "basic" && len(tok) >= 8 {
 		hasUpper, hasLower, hasDigit, hasSym := false, false, false, false
+		hasInternalUpper := false
 		for i := 0; i < len(tok); i++ {
 			c := tok[i]
 			switch {
 			case c >= 'A' && c <= 'Z':
 				hasUpper = true
+				if i > 0 {
+					hasInternalUpper = true
+				}
 			case c >= 'a' && c <= 'z':
 				hasLower = true
 			case c >= '0' && c <= '9':
@@ -25179,7 +25256,7 @@ func isBareDebugAuthSchemeCredentialToken(schemeLow, tok string) bool {
 				return false
 			}
 		}
-		return (hasUpper && hasLower) || (hasDigit && (hasUpper || hasLower)) || hasSym
+		return (hasInternalUpper && hasLower) || (hasDigit && (hasUpper || hasLower)) || hasSym || (hasUpper && !hasLower && len(tok) >= 12)
 	}
 	return false
 }
@@ -25442,6 +25519,10 @@ func extendNonKVTokensToNextLogfmtKV(s string, start int) int {
 		if s[tokEnd-1] == ':' {
 			break
 		}
+		tok := s[pos:tokEnd]
+		if isPlainLowercaseProseWord(strings.TrimRight(tok, ".,;!?")) {
+			break
+		}
 		end = tokEnd
 		pos = tokEnd
 		if stoppedAtDelim {
@@ -25458,6 +25539,10 @@ func scanLogfmtUnquotedFieldEndWithFlags(line string, valStart int, keyFlags log
 func scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line string, keyStart, valStart int, keyFlags logfmtKeyClassFlags, st *logfmtCredEvalState) (vEnd, nextIdx int, commaConsumed bool) {
 	if isDataURIPrefix(line[valStart:]) {
 		return scanDataURITokenEnd(line, valStart)
+	}
+	if st == nil {
+		localState := logfmtCredEvalState{line: line}
+		st = &localState
 	}
 	credKey := keyFlags&(logfmtKeyExplicitCred|logfmtKeyCredBearing) != 0
 	suppressInternalSplit := keyFlags&logfmtKeyStructuredComma != 0
@@ -25497,7 +25582,7 @@ func scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line string, keyStart, valStar
 						!isTrailingBase64PaddingEqAt(line, k2) && isExplicitStandaloneCredentialLogfmtKey(line[restStart:k2]) {
 						return j, j + 1, true
 					}
-				} else if (st != nil && st.inSemicolonConnStringRun(keyStart) || (st == nil && posInAnchoredSemicolonConnStringRun(line, keyStart))) &&
+				} else if st.inSemicolonConnStringRun(keyStart) &&
 					(restStart >= len(line) || isTrailingLineCR(line, restStart) || hasConnStringKVAfterSemicolon(line, restStart)) {
 					return j, j + 1, true
 				}
@@ -27191,34 +27276,43 @@ func isConnStringAnchorKeyLow(kLow string) bool {
 	}
 }
 
-func posInAnchoredSemicolonConnStringRun(line string, pos int) bool {
-	for _, r := range collectAnchoredSemicolonConnStringRuns(line) {
-		if pos >= r[0] && pos < r[1] {
-			return true
-		}
-	}
-	return false
+type anchoredSemiConnRun struct {
+	start            int
+	end              int
+	firstAnchorStart int
+	standalone       bool
 }
 
 // collectAnchoredSemicolonConnStringRuns partitions line in a single O(N) pass
-// into contiguous ';'-joined KV runs and returns only the [start, end) spans
-// that contain at least one genuine ';'-delimited connection-string anchor key.
-func collectAnchoredSemicolonConnStringRuns(line string) [][2]int {
+// into contiguous ';'-joined KV runs and returns only the runs that contain at
+// least one genuine ';'-delimited connection-string anchor key, recording each
+// run's first anchor offset and whether the line contains no other KV runs.
+func collectAnchoredSemicolonConnStringRuns(line string) []anchoredSemiConnRun {
 	if strings.IndexByte(line, ';') < 0 || strings.IndexByte(line, '=') < 0 {
 		return nil
 	}
-	var runs [][2]int
+	var runs []anchoredSemiConnRun
+	totalKVRuns := 0
 	runStart := -1
-	runHasAnchor := false
+	runFirstAnchor := -1
 	runHasSemi := false
+	runHasEq := false
 	precededBySemi := false
 	flushRun := func(end int) {
-		if runStart >= 0 && runHasAnchor && runHasSemi && end > runStart {
-			runs = append(runs, [2]int{runStart, end})
+		if runStart >= 0 && runHasEq && end > runStart {
+			totalKVRuns++
+			if runFirstAnchor >= 0 && runHasSemi {
+				runs = append(runs, anchoredSemiConnRun{
+					start:            runStart,
+					end:              end,
+					firstAnchorStart: runFirstAnchor,
+				})
+			}
 		}
 		runStart = -1
-		runHasAnchor = false
+		runFirstAnchor = -1
 		runHasSemi = false
+		runHasEq = false
 		precededBySemi = false
 	}
 	for i := 0; i < len(line); {
@@ -27275,6 +27369,7 @@ func collectAnchoredSemicolonConnStringRuns(line string) [][2]int {
 			}
 			continue
 		}
+		runHasEq = true
 		rawKey := strings.TrimSpace(line[kStart:eqPos])
 		if qRel := strings.LastIndexAny(rawKey, `"'`); qRel >= 0 && qRel+1 < len(rawKey) {
 			rawKey = strings.TrimSpace(rawKey[qRel+1:])
@@ -27356,8 +27451,8 @@ func collectAnchoredSemicolonConnStringRuns(line string) [][2]int {
 		if terminatedBySemi {
 			runHasSemi = true
 		}
-		if isAnchor && (precededBySemi || terminatedBySemi) {
-			runHasAnchor = true
+		if isAnchor && (precededBySemi || terminatedBySemi) && runFirstAnchor < 0 {
+			runFirstAnchor = kStart
 		}
 		switch {
 		case nextKVStart >= 0:
@@ -27372,11 +27467,17 @@ func collectAnchoredSemicolonConnStringRuns(line string) [][2]int {
 			if p < len(line) {
 				i = p + 1
 			} else {
+				for idx := range runs {
+					runs[idx].standalone = totalKVRuns == 1
+				}
 				return runs
 			}
 		}
 	}
 	flushRun(len(line))
+	for idx := range runs {
+		runs[idx].standalone = totalKVRuns == 1
+	}
 	return runs
 }
 
@@ -30641,6 +30742,51 @@ func stripSingleTrailingCR(line string, end int) int {
 	return end
 }
 
+func trimPathErrorUnsafeTailBeforeSafeLogfmtKV(line string, opStart, tailStart, segEnd int, jsonCtx *lineJSONObjectContext, logfmtCtx *lineLogfmtContext) int {
+	if tailStart >= segEnd {
+		return segEnd
+	}
+	if _, inJSON := jsonCtx.containingString(opStart, tailStart); inJSON {
+		return segEnd
+	}
+	if _, inLogfmt := logfmtCtx.containingString(opStart, tailStart); inLogfmt {
+		return segEnd
+	}
+	for p := tailStart; p < segEnd; p++ {
+		if line[p] != ' ' && line[p] != '\t' {
+			continue
+		}
+		q := p + 1
+		for q < segEnd && (line[q] == ' ' || line[q] == '\t') {
+			q++
+		}
+		if q >= segEnd || !looksLikeFollowingLogfmtKV(line[:segEnd], q) {
+			p = q - 1
+			continue
+		}
+		kEnd, incomplete := scanLogfmtKeyEnd(line, q, segEnd)
+		if incomplete || kEnd <= q || kEnd >= segEnd || line[kEnd] != '=' {
+			p = q - 1
+			continue
+		}
+		k := line[q:kEnd]
+		if !isSafeLogfmtKeyName(k) || isExplicitStandaloneCredentialLogfmtKey(k) || isCredentialBearingLogfmtKey(k) {
+			p = q - 1
+			continue
+		}
+		vStart := kEnd + 1
+		vEnd := vStart
+		for vEnd < segEnd && line[vEnd] != ' ' && line[vEnd] != '\t' && !isTrailingLineCR(line, vEnd) {
+			vEnd++
+		}
+		if vEnd > vStart && !isUnsafeLogfmtSiblingValue(k, line[vStart:vEnd]) && !isFailClosedUnsafeLogfmtSibling(k, line[vStart:vEnd]) {
+			return p
+		}
+		p = q - 1
+	}
+	return segEnd
+}
+
 func scanCredentialPathSegEndWithBase(line string, opStart, pathStart int, jsonCtx *lineJSONObjectContext, logfmtCtx *lineLogfmtContext) (int, int) {
 	if sp, ok := jsonCtx.containingString(opStart, pathStart); ok {
 		return max(0, sp.start), max(pathStart, sp.end)
@@ -31206,17 +31352,18 @@ func collectCollectorPathErrorSpansInLineWithContainerStateAndEnclosingMasks(lin
 			}
 			if _, tailRel, ok := cache.queryWithPartialTail(line, closePos); ok && tailRel >= 0 && closePos+tailRel < segEnd {
 				unsafeTailStart := closePos + tailRel
-				if coveredTailStart < 0 || unsafeTailStart < coveredTailStart || segEnd > coveredTailEnd {
+				tailEnd := trimPathErrorUnsafeTailBeforeSafeLogfmtKV(line, opStart, unsafeTailStart, segEnd, jsonCtx, logfmtCtx)
+				if tailEnd > unsafeTailStart && (coveredTailStart < 0 || unsafeTailStart < coveredTailStart || tailEnd > coveredTailEnd) {
 					spans = append(spans, diagSpan{
 						start: lineOffset + unsafeTailStart,
-						end:   lineOffset + segEnd,
+						end:   lineOffset + tailEnd,
 						kind:  diagSpanCred,
 						repl:  "[REDACTED]",
 					})
 					coveredTailStart = unsafeTailStart
-					coveredTailEnd = segEnd
+					coveredTailEnd = tailEnd
 				}
-				return segEnd
+				return tailEnd
 			}
 			return closePos
 		}
@@ -31330,15 +31477,16 @@ func collectCollectorPathErrorSpansInLineWithContainerStateAndEnclosingMasks(lin
 			})
 		}
 		if unsafeTailStart >= 0 && segEnd > unsafeTailStart {
-			if coveredTailStart < 0 || unsafeTailStart < coveredTailStart || segEnd > coveredTailEnd {
+			tailEnd := trimPathErrorUnsafeTailBeforeSafeLogfmtKV(line, opStart, unsafeTailStart, segEnd, jsonCtx, logfmtCtx)
+			if tailEnd > unsafeTailStart && (coveredTailStart < 0 || unsafeTailStart < coveredTailStart || tailEnd > coveredTailEnd) {
 				spans = append(spans, diagSpan{
 					start: lineOffset + unsafeTailStart,
-					end:   lineOffset + segEnd,
+					end:   lineOffset + tailEnd,
 					kind:  diagSpanCred,
 					repl:  "[REDACTED]",
 				})
 				coveredTailStart = unsafeTailStart
-				coveredTailEnd = segEnd
+				coveredTailEnd = tailEnd
 			}
 		}
 		if pathEnd <= pathStart {

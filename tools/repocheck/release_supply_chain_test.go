@@ -21670,8 +21670,13 @@ func checkTestbenchParityWorkflowContract(raw string) error {
 	if workflowOnHasPullRequestTarget(wf.On) {
 		return fmt.Errorf("workflow must not trigger on pull_request_target")
 	}
-	if len(wf.Permissions) != 1 || wf.Permissions["contents"] != "read" {
-		return fmt.Errorf("top-level permissions = %v, want strictly {contents: read}", wf.Permissions)
+	if len(wf.Permissions) == 0 || wf.Permissions["contents"] != "read" {
+		return fmt.Errorf("top-level permissions = %v, want explicit read-only permissions including contents: read", wf.Permissions)
+	}
+	for scope, level := range wf.Permissions {
+		if level != "read" && level != "none" {
+			return fmt.Errorf("top-level permissions grants non-read permission %s: %s", scope, level)
+		}
 	}
 	if len(wf.Jobs) == 0 {
 		return fmt.Errorf("workflow defines no jobs")
@@ -21687,7 +21692,7 @@ func checkTestbenchParityWorkflowContract(raw string) error {
 		}
 		if jobUses := strings.TrimSpace(job.Uses); jobUses != "" {
 			usesCount++
-			if !fullSHARef.MatchString(jobUses) {
+			if !strings.HasPrefix(jobUses, "./") && !fullSHARef.MatchString(jobUses) {
 				return fmt.Errorf("job %s reusable workflow uses %q which is not pinned to a full 40-char commit SHA", jobName, jobUses)
 			}
 		}
@@ -21709,7 +21714,16 @@ func checkTestbenchParityWorkflowContract(raw string) error {
 				if !ok {
 					return fmt.Errorf("job %s step %d actions/checkout must set persist-credentials: false", jobName, i)
 				}
-				if b, ok := pc.(bool); !ok || b {
+				switch v := pc.(type) {
+				case bool:
+					if v {
+						return fmt.Errorf("job %s step %d actions/checkout persist-credentials = %v, want false", jobName, i, pc)
+					}
+				case string:
+					if !strings.EqualFold(strings.TrimSpace(v), "false") {
+						return fmt.Errorf("job %s step %d actions/checkout persist-credentials = %q, want false", jobName, i, v)
+					}
+				default:
 					return fmt.Errorf("job %s step %d actions/checkout persist-credentials = %v, want false", jobName, i, pc)
 				}
 			}
@@ -21738,6 +21752,29 @@ func TestTestbenchParityWorkflowSupplyChainContract(t *testing.T) {
 		wf   string
 	}{
 		{
+			name: "local_reusable_workflow_allowed",
+			wf:   raw + "\n  reusable:\n    uses: ./.github/workflows/helper.yml\n",
+		},
+		{
+			name: "quoted_persist_credentials_false_allowed",
+			wf:   strings.Replace(raw, "persist-credentials: false", `persist-credentials: "false"`, 1),
+		},
+		{
+			name: "extra_read_only_permission_allowed",
+			wf:   strings.Replace(raw, "contents: read", "contents: read\n  checks: read", 1),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := checkTestbenchParityWorkflowContract(tc.wf); err != nil {
+				t.Fatalf("checkTestbenchParityWorkflowContract unexpectedly rejected %s: %v", tc.name, err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		wf   string
+	}{
+		{
 			name: "floating_tag_rejected",
 			wf:   strings.Replace(raw, "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "actions/checkout@v7", 1),
 		},
@@ -21746,12 +21783,20 @@ func TestTestbenchParityWorkflowSupplyChainContract(t *testing.T) {
 			wf:   strings.Replace(raw, "contents: read", "contents: write", 1),
 		},
 		{
+			name: "extra_write_permission_rejected",
+			wf:   strings.Replace(raw, "contents: read", "contents: read\n  checks: write", 1),
+		},
+		{
 			name: "job_write_permission_rejected",
 			wf:   strings.Replace(raw, "runs-on: ubuntu-latest", "permissions:\n      issues: write\n    runs-on: ubuntu-latest", 1),
 		},
 		{
 			name: "persist_credentials_true_rejected",
 			wf:   strings.Replace(raw, "persist-credentials: false", "persist-credentials: true", 1),
+		},
+		{
+			name: "quoted_persist_credentials_true_rejected",
+			wf:   strings.Replace(raw, "persist-credentials: false", `persist-credentials: "true"`, 1),
 		},
 		{
 			name: "uppercase_checkout_persist_credentials_true_rejected",

@@ -79234,7 +79234,7 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				},
 				{
 					name: "bare_str_bearer",
-					in:   "Str(Bearer tok_9988776655443322)\n",
+					in:   "Str(Bearer tok_9a8)\n",
 					want: "Str(Bearer [REDACTED])",
 				},
 				{
@@ -79378,6 +79378,166 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 			`{"error":"credentials: open \"[REDACTED]\": permission denied: [REDACTED]"}`,
 			true,
 		)
+	})
+}
+
+func TestCollectorIssue273FollowUps(t *testing.T) {
+	assertExactParity := func(t *testing.T, name, input, want string, checkJSON bool) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			direct := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(input, nil, nil), "\r\n")
+			if direct != want {
+				t.Fatalf("direct = %q, want %q", direct, want)
+			}
+			if checkJSON && !json.Valid([]byte(direct)) {
+				t.Fatalf("direct JSON invalid: %s", direct)
+			}
+			doubleDirect := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(direct+"\n", nil, nil), "\r\n")
+			if doubleDirect != want {
+				t.Fatalf("double-sanitized direct = %q, want %q", doubleDirect, want)
+			}
+			for _, step := range []int{0, 1, 7, 64, 4096} {
+				var buf boundedDiagBuffer
+				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+				writeDiagBoundaryChunks(t, &buf, input, step)
+				if got := buf.String(); got != want {
+					t.Fatalf("stream(step=%d) = %q, want %q", step, got, want)
+				}
+			}
+		})
+	}
+
+	t.Run("logfmt_password_with_anchor_key_tail_masked_in_full", func(t *testing.T) {
+		assertExactParity(
+			t,
+			"space_separated_logfmt_vs_standalone_and_quoted_conn_strings",
+			"level=warn password=sec;host=db.example component=bq\n"+
+				"level=warn password=sec;server=db component=bq\n"+
+				"password=sec;host=db.example component=bq\n"+
+				"Password=SecretPass273;Server=db\n"+
+				"Server=db;Uid=sa;Password=SecretPass273;Encrypt=yes\n"+
+				`msg="Password=SecretPass273;Server=db"`+"\n",
+			"level=warn password=[REDACTED] component=bq\n"+
+				"level=warn password=[REDACTED] component=bq\n"+
+				"password=[REDACTED] component=bq\n"+
+				"Password=[REDACTED];Server=db\n"+
+				"Server=db;Uid=sa;Password=[REDACTED];Encrypt=yes\n"+
+				`msg="Password=[REDACTED];Server=db"`,
+			false,
+		)
+		assertExactParity(
+			t,
+			"json_connectionstring_post_password_server_anchor",
+			`{"connectionString":"Password=SecretPass273;Server=db"}`+"\n",
+			`{"connectionString":"Password=[REDACTED];Server=db"}`,
+			true,
+		)
+	})
+
+	t.Run("benign_200_uuid_titlecase_basic_prose_and_unquoted_open_tail", func(t *testing.T) {
+		assertExactParity(
+			t,
+			"plain_200_uuid_preserved_while_401_403_otp_and_query_masked",
+			"auth=ok GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"oauth_client=ready GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1 200\n"+
+				"authorization=ok GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"GET /webhooks/550e8400-e29b-41d4-a716-446655440000 401\n"+
+				"GET /webhooks/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1 403\n"+
+				"GET /auth/otp/3G8X5Q2Z HTTP/1.1 200\n"+
+				"GET /cb?password=SecretPass273 200\n",
+			"auth=ok GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"oauth_client=ready GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1 200\n"+
+				"authorization=[REDACTED] GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"GET /webhooks/[REDACTED] 401\n"+
+				"GET /webhooks/[REDACTED] HTTP/1.1 403\n"+
+				"GET /auth/otp/[REDACTED] HTTP/1.1 200\n"+
+				"GET /cb?password=[REDACTED] 200",
+			false,
+		)
+		assertExactParity(
+			t,
+			"titlecase_basic_words_preserved_while_base64_basic_masked",
+			"Str(Basic Authentication)\n"+
+				"Str(Basic Overview)\n"+
+				`Slice(["Basic Settings"])`+"\n"+
+				"Str(Basic Configuration)\n"+
+				"Str(Basic Documentation)\n"+
+				"Str(Basic dXNlcjpwYXNz)\n"+
+				`Slice(["Basic dXNlcjpwYXNz"])`+"\n"+
+				"Str(Basic YWRtaW46c2VjcmV0)\n",
+			"Str(Basic Authentication)\n"+
+				"Str(Basic Overview)\n"+
+				`Slice(["Basic Settings"])`+"\n"+
+				"Str(Basic Configuration)\n"+
+				"Str(Basic Documentation)\n"+
+				"Str([REDACTED])\n"+
+				`Slice(["[REDACTED]"])`+"\n"+
+				"Str([REDACTED])",
+			false,
+		)
+		assertExactParity(
+			t,
+			"authorization_denied_preserves_benign_prose_while_masking_secrets",
+			"level=warn authorization=denied user not permitted component=bq\n"+
+				"level=warn authorization=denied missing scope component=bq\n"+
+				"level=warn authorization=denied request rejected by policy component=bq\n"+
+				"level=warn authorization=denied actor not allowed component=bq\n"+
+				"level=warn authorization=denied GET SecretTok273Actual component=bq\n"+
+				"level=warn authorization=denied GET tok_a,tok_b component=bq\n"+
+				"level=warn authorization=denied GET sec;ret component=bq\n"+
+				"level=warn authorization=denied user not permitted SecretTok273Actual component=bq\n"+
+				"authorization=denied GET /verify?token=SecretTok273 403\n",
+			"level=warn authorization=[REDACTED] user not permitted component=bq\n"+
+				"level=warn authorization=[REDACTED] missing scope component=bq\n"+
+				"level=warn authorization=[REDACTED] request rejected by policy component=bq\n"+
+				"level=warn authorization=[REDACTED] actor not allowed component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"authorization=[REDACTED] GET /verify?token=[REDACTED] 403",
+			false,
+		)
+		assertExactParity(
+			t,
+			"json_msg_authorization_denied_preserves_benign_prose",
+			`{"msg":"authorization=denied user not permitted component=bq"}`+"\n",
+			`{"msg":"authorization=[REDACTED] user not permitted component=bq"}`,
+			true,
+		)
+		assertExactParity(
+			t,
+			"unquoted_and_quoted_credentials_open_preserves_trailing_safe_logfmt_kv",
+			"credentials: open /tmp/secret.json: permission denied: secret_tail_273 component=bq\n"+
+				`credentials: open "/tmp/secret.json": permission denied: secret_tail_273 component=bq`+"\n"+
+				"credentials: open /tmp/secret.json: permission denied: secret_tail_273 extra leak\n"+
+				"credentials: open /tmp/secret.json: permission denied: secret_tail_273 password=MY_DB_SECRET component=bq\n",
+			"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq\n"+
+				`credentials: open "[REDACTED]": permission denied: [REDACTED] component=bq`+"\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq",
+			false,
+		)
+	})
+
+	t.Run("nil_state_scan_logfmt_unquoted_linear_scaling", func(t *testing.T) {
+		smallIn := "password=" + strings.Repeat("a;", 500)
+		largeIn := "password=" + strings.Repeat("a;", 4000)
+		_, _, _ = scanLogfmtUnquotedFieldEndWithFlags(smallIn, len("password="), logfmtKeyExplicitCred)
+		s0 := time.Now()
+		_, _, _ = scanLogfmtUnquotedFieldEndWithFlags(smallIn, len("password="), logfmtKeyExplicitCred)
+		durSmall := time.Since(s0)
+		l0 := time.Now()
+		vEnd, _, _ := scanLogfmtUnquotedFieldEndWithFlags(largeIn, len("password="), logfmtKeyExplicitCred)
+		durLarge := time.Since(l0)
+		if vEnd != len(largeIn) {
+			t.Fatalf("vEnd = %d, want %d", vEnd, len(largeIn))
+		}
+		t.Logf("nil_state_scan_logfmt_unquoted scaling: 500=%v 4000=%v", durSmall, durLarge)
+		maxLinear := max(50*time.Millisecond, 24*durSmall)
+		if durLarge > maxLinear || durLarge > time.Second {
+			t.Fatalf("nil-state scan exceeded linear bound: small=%v large=%v (max=%v)", durSmall, durLarge, maxLinear)
+		}
 	})
 }
 
