@@ -79469,14 +79469,30 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"GET /webhooks/550e8400-e29b-41d4-a716-446655440000 401\n"+
 				"GET /webhooks/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1 403\n"+
 				"GET /auth/otp/3G8X5Q2Z HTTP/1.1 200\n"+
-				"GET /cb?password=SecretPass273 200\n",
+				"GET /cb?password=SecretPass273 200\n"+
+				"authorization=ok GET /api/v1/items/0123456789abcdef01234567 200\n"+
+				"authorization=Bearer tok_abc123456789 GET /download/ZZSECRETOPAQUE273TOKENXX 200\n"+
+				"authorization=Bearer tok_abc123456789 GET /share/ZZSECRETOPAQUE273TOKENXX 200\n"+
+				"authorization=Bearer tok_abc123456789 GET /files/ZZSECRETOPAQUE273TOKENXX 200\n"+
+				"authorization=Bearer tok_abc123456789 GET /webhooks/ZZSECRETOPAQUE273TOKENXX 200\n"+
+				"authorization=Bearer tok_abc123456789 GET /s/ZZSECRETOPAQUE273TOKENXX 200\n"+
+				"auth=ok GET /auth/otp/123e4567-e89b-12d3-a456-426614174000 200\n"+
+				"authorization=ok GET /download/123e4567-e89b-12d3-a456-426614174000 200\n",
 			"auth=ok GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"oauth_client=ready GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1 200\n"+
 				"authorization=[REDACTED] GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"GET /webhooks/[REDACTED] 401\n"+
 				"GET /webhooks/[REDACTED] HTTP/1.1 403\n"+
 				"GET /auth/otp/[REDACTED] HTTP/1.1 200\n"+
-				"GET /cb?password=[REDACTED] 200",
+				"GET /cb?password=[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /api/v1/items/0123456789abcdef01234567 200\n"+
+				"authorization=[REDACTED] GET /download/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /share/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /files/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /webhooks/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /s/[REDACTED] 200\n"+
+				"auth=ok GET /auth/otp/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /download/[REDACTED] 200",
 			false,
 		)
 		assertExactParity(
@@ -79487,6 +79503,8 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				`Slice(["Basic Settings"])`+"\n"+
 				"Str(Basic Configuration)\n"+
 				"Str(Basic Documentation)\n"+
+				"Str(Basic Password)\n"+
+				"Str(Basic Secret)\n"+
 				"Str(Basic dXNlcjpwYXNz)\n"+
 				`Slice(["Basic dXNlcjpwYXNz"])`+"\n"+
 				"Str(Basic YWRtaW46c2VjcmV0)\n",
@@ -79495,6 +79513,8 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				`Slice(["Basic Settings"])`+"\n"+
 				"Str(Basic Configuration)\n"+
 				"Str(Basic Documentation)\n"+
+				"Str([REDACTED])\n"+
+				"Str([REDACTED])\n"+
 				"Str([REDACTED])\n"+
 				`Slice(["[REDACTED]"])`+"\n"+
 				"Str([REDACTED])",
@@ -79507,6 +79527,9 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"level=warn authorization=denied missing scope component=bq\n"+
 				"level=warn authorization=denied request rejected by policy component=bq\n"+
 				"level=warn authorization=denied actor not allowed component=bq\n"+
+				"level=warn authorization=denied user not permitted to access bigquery dataset component=bq\n"+
+				"level=warn authorization=denied failed because IAM service returned 403 component=bq\n"+
+				"level=warn authorization=denied user not permitted 634275 component=bq\n"+
 				"level=warn authorization=denied GET SecretTok273Actual component=bq\n"+
 				"level=warn authorization=denied GET tok_a,tok_b component=bq\n"+
 				"level=warn authorization=denied GET sec;ret component=bq\n"+
@@ -79528,6 +79551,9 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"level=warn authorization=[REDACTED] missing scope component=bq\n"+
 				"level=warn authorization=[REDACTED] request rejected by policy component=bq\n"+
 				"level=warn authorization=[REDACTED] actor not allowed component=bq\n"+
+				"level=warn authorization=[REDACTED] user not permitted to access bigquery dataset component=bq\n"+
+				"level=warn authorization=[REDACTED] failed because IAM service returned 403 component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] component=bq\n"+
@@ -79578,7 +79604,14 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"credentials: open /tmp/secret.json: permission denied: raw_tail foo=bar /etc/other/key.json\n"+
 				"credentials: open /tmp/secret.json: permission denied: detail hint=MySecretPassPhrase component=bq\n"+
 				`credentials: open "/tmp/secret.json": permission denied: detail hint=MySecretPassPhrase component=bq`+"\n"+
-				`credentials: open /tmp/secret.json: permission denied: raw_tail component="MY_ACTUAL_SECRET"`+"\n",
+				`credentials: open /tmp/secret.json: permission denied: raw_tail component="MY_ACTUAL_SECRET"`+"\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail error=ZZSECRET273 component=bq\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail error=ZZSECRET273\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail msg=ZZSECRET273\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail reason=ZZSECRET273\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail status=ZZSECRET273\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail host=ZZSECRET273\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail component=ZZSECRET273\n",
 			"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq\n"+
 				`credentials: open "[REDACTED]": permission denied: [REDACTED] component=bq`+"\n"+
 				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
@@ -79588,6 +79621,13 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
 				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq\n"+
 				`credentials: open "[REDACTED]": permission denied: [REDACTED] component=bq`+"\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
 				"credentials: open [REDACTED]: permission denied: [REDACTED]",
 			false,
 		)
@@ -79595,7 +79635,7 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 
 	t.Run("nil_state_scan_logfmt_unquoted_linear_scaling", func(t *testing.T) {
 		smallIn := "password=" + strings.Repeat("a;", 500)
-		largeIn := "password=" + strings.Repeat("a;", 4000)
+		largeIn := "password=" + strings.Repeat("a;", 12000)
 		_, _, _ = scanLogfmtUnquotedFieldEndWithFlags(smallIn, len("password="), logfmtKeyExplicitCred)
 		s0 := time.Now()
 		_, _, _ = scanLogfmtUnquotedFieldEndWithFlags(smallIn, len("password="), logfmtKeyExplicitCred)
@@ -79606,8 +79646,8 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 		if vEnd != len(largeIn) {
 			t.Fatalf("vEnd = %d, want %d", vEnd, len(largeIn))
 		}
-		t.Logf("nil_state_scan_logfmt_unquoted scaling: 500=%v 4000=%v", durSmall, durLarge)
-		maxLinear := max(50*time.Millisecond, 24*durSmall)
+		t.Logf("nil_state_scan_logfmt_unquoted scaling: 500=%v 12000=%v", durSmall, durLarge)
+		maxLinear := max(50*time.Millisecond, 48*durSmall)
 		if durLarge > maxLinear || durLarge > time.Second {
 			t.Fatalf("nil-state scan exceeded linear bound: small=%v large=%v (max=%v)", durSmall, durLarge, maxLinear)
 		}

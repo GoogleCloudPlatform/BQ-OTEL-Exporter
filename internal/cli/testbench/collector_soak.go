@@ -16042,13 +16042,39 @@ func emitSensitiveMatrixParamSpans(tail string, emit func(relStart, relEnd int))
 	}
 }
 
+func isStrictLowerHexID(s string) bool {
+	if len(s) < 16 || len(s) > 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func isBenignNonAuthPathResourceID(seg, prevSegLow string) bool {
+	switch prevSegLow {
+	case "auth", "otp", "totp", "hotp", "token", "tokens", "secret", "secrets",
+		"key", "keys", "session", "sessions", "login", "oauth", "oauth2",
+		"reset", "verify", "invite", "invitations", "magic",
+		"download", "downloads", "share", "shares", "shared", "file", "files",
+		"hook", "hooks", "webhook", "webhooks", "callback", "callbacks",
+		"short", "s", "r", "go":
+		return false
+	}
+	return isStandardUUIDLower(strings.ToLower(seg)) || isStrictLowerHexID(seg)
+}
+
 // emitSensitiveURLPathSpans emits redaction spans (relative to path) for
 // provider-scoped webhook/heartbeat URLs, Telegram /bot<digits>:<token> paths,
 // explicit secret-prefixed/JWT segments, and—when allowAmbiguousOpaque is true
 // (e.g. authorization/401/403/credential-diagnostic context)—ambiguous opaque
 // capability segments (UUIDs, >=16-char hex, >=16-char mixed/Base64URL tokens)
 // while keeping ordinary 200 OK REST/OTel trace/UUID routes intact.
-func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque bool, emit func(relStart, relEnd int)) {
+func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque, exemptNonAuthBenignID bool, emit func(relStart, relEnd int)) {
 	if rStart, rEnd, ok := secretWebhookPathRedactSpan(hostLow, path); ok {
 		emit(rStart, rEnd)
 		return
@@ -16057,6 +16083,7 @@ func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque bool, 
 		return
 	}
 	sensitiveActionDepth := 0
+	prevSegLow := ""
 	for i := 1; i < len(path); {
 		j := i
 		for j < len(path) && path[j] != '/' {
@@ -16077,13 +16104,17 @@ func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque bool, 
 				if sensitiveActionDepth > 0 {
 					sensitiveActionDepth--
 				}
+				baseLow := strings.ToLower(baseSeg)
 				if tStart, tEnd, ok := matchTelegramBotTokenSegment(baseSeg); ok {
 					emit(i+tStart, i+tEnd)
-				} else if isSensitiveCapabilityActionPathSeg(strings.ToLower(baseSeg)) {
+				} else if isSensitiveCapabilityActionPathSeg(baseLow) {
 					sensitiveActionDepth = 3
 				} else if isOpaquePathCapabilitySegmentOnRoute(baseSeg, allowAmbiguousOpaque, onSensitiveRoute) {
-					emit(i, i+baseEnd)
+					if !exemptNonAuthBenignID || onSensitiveRoute || !isBenignNonAuthPathResourceID(baseSeg, prevSegLow) {
+						emit(i, i+baseEnd)
+					}
 				}
+				prevSegLow = baseLow
 			}
 		}
 		i = j + 1
@@ -16219,6 +16250,10 @@ func appendSensitiveWebhookURLPathSpans(val string, baseOff int, appendSpan func
 }
 
 func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendSpan func(start, end int), enclosingQuote byte, allowAmbiguousOpaque bool) {
+	appendSensitiveWebhookURLPathSpansWithExempt(val, baseOff, appendSpan, enclosingQuote, allowAmbiguousOpaque, false)
+}
+
+func appendSensitiveWebhookURLPathSpansWithExempt(val string, baseOff int, appendSpan func(start, end int), enclosingQuote byte, allowAmbiguousOpaque, exemptNonAuthBenignID bool) {
 	if strings.IndexByte(val, '/') < 0 {
 		return
 	}
@@ -16415,7 +16450,7 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 			if hostEnd < len(norm) && norm[hostEnd] == '/' {
 				pathStart := hostEnd
 				urlEnd = scanPathEnd(norm, pathStart, tokenOpenQuote, wrappedInParen)
-				emitSensitiveURLPathSpans(hostLow, norm[pathStart:urlEnd], allowAmbiguousOpaque, func(rStart, rEnd int) {
+				emitSensitiveURLPathSpans(hostLow, norm[pathStart:urlEnd], allowAmbiguousOpaque, exemptNonAuthBenignID, func(rStart, rEnd int) {
 					emitMapped(pathStart+rStart, pathStart+rEnd)
 				})
 			}
@@ -16462,7 +16497,7 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 					fragRouteStart := fragStart + bangLen
 					if fragRouteStart < len(norm) && norm[fragRouteStart] == '/' {
 						fragRouteEnd := scanPathEnd(norm, fragRouteStart, tokenOpenQuote, wrappedInParen)
-						emitSensitiveURLPathSpans(hostLow, norm[fragRouteStart:fragRouteEnd], allowAmbiguousOpaque, func(rStart, rEnd int) {
+						emitSensitiveURLPathSpans(hostLow, norm[fragRouteStart:fragRouteEnd], allowAmbiguousOpaque, exemptNonAuthBenignID, func(rStart, rEnd int) {
 							emitMapped(fragRouteStart+rStart, fragRouteStart+rEnd)
 						})
 						urlEnd = fragRouteEnd
@@ -16470,7 +16505,7 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 						fragRouteEnd := scanPathEnd(norm, fragRouteStart, tokenOpenQuote, wrappedInParen)
 						rawRoute := norm[fragRouteStart:fragRouteEnd]
 						if strings.IndexByte(rawRoute, '/') > 0 {
-							emitSensitiveURLPathSpans(hostLow, "/"+rawRoute, allowAmbiguousOpaque, func(rStart, rEnd int) {
+							emitSensitiveURLPathSpans(hostLow, "/"+rawRoute, allowAmbiguousOpaque, exemptNonAuthBenignID, func(rStart, rEnd int) {
 								if rStart >= 1 && rEnd > rStart {
 									emitMapped(fragRouteStart+rStart-1, fragRouteStart+rEnd-1)
 								}
@@ -16545,7 +16580,7 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 			tokenOpenQuote := enclosingQuote
 			wrappedInParen := false
 			urlEnd := scanPathEnd(norm, hashBangRouteStart, tokenOpenQuote, wrappedInParen)
-			emitSensitiveURLPathSpans("", "/"+norm[hashBangRouteStart:urlEnd], allowAmbiguousOpaque, func(rStart, rEnd int) {
+			emitSensitiveURLPathSpans("", "/"+norm[hashBangRouteStart:urlEnd], allowAmbiguousOpaque, exemptNonAuthBenignID, func(rStart, rEnd int) {
 				if rStart >= 1 && rEnd > rStart {
 					emitMapped(hashBangRouteStart+rStart-1, hashBangRouteStart+rEnd-1)
 				}
@@ -16571,7 +16606,7 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 			}
 		}
 		urlEnd := scanPathEnd(norm, pathStart, tokenOpenQuote, wrappedInParen)
-		emitSensitiveURLPathSpans("", norm[pathStart:urlEnd], allowAmbiguousOpaque, func(rStart, rEnd int) {
+		emitSensitiveURLPathSpans("", norm[pathStart:urlEnd], allowAmbiguousOpaque, exemptNonAuthBenignID, func(rStart, rEnd int) {
 			emitMapped(pathStart+rStart, pathStart+rEnd)
 		})
 		pos = max(pos, urlEnd)
@@ -24963,20 +24998,42 @@ func isPlainLowercaseProseWord(tok string) bool {
 	switch tok {
 	case "user", "actor", "caller", "client", "subject", "principal", "account",
 		"request", "action", "access", "permission", "permissions",
-		"scope", "scopes", "role", "roles", "policy", "policies",
+		"scope", "scopes", "role", "roles", "policy", "policies", "binding", "bindings",
 		"not", "no", "is", "was", "are", "be", "to", "for", "by", "from",
 		"on", "in", "of", "with", "without", "via", "as", "at", "or", "and", "the", "a", "an",
+		"because", "due", "that", "this", "when", "while", "after", "before", "during",
+		"under", "over", "into", "onto", "out", "off", "up", "down",
 		"missing", "required", "insufficient", "invalid", "expired", "revoked",
 		"disabled", "blocked", "denied", "rejected", "refused", "forbidden",
 		"unauthorized", "unauthenticated", "permitted", "allowed", "granted",
 		"matched", "found", "present", "provided", "given", "verified", "valid",
-		"failed", "failure", "error", "reason", "status", "check", "rule",
+		"failed", "failure", "error", "reason", "status", "code", "check", "checks", "rule",
 		"resource", "endpoint", "method", "operation", "project", "dataset", "table",
-		"lacks", "has", "have", "does", "did", "cannot", "unable":
+		"bigquery", "service", "services", "iam", "gcp", "api", "rpc", "grpc", "http",
+		"server", "backend", "collector", "exporter", "pipeline", "context", "identity",
+		"member", "group", "org", "organization", "folder", "bucket", "object",
+		"topic", "subscription", "location", "region", "zone", "quota", "limit", "rate",
+		"timeout", "unavailable", "internal", "unknown", "already", "exists", "empty",
+		"malformed", "mismatch", "unsupported", "deprecated",
+		"job", "query", "read", "write", "create", "update", "delete", "list", "get",
+		"run", "call", "invoke", "connect", "stream", "export", "ingest", "storage",
+		"returned", "return", "returns", "received", "exceeded",
+		"lacks", "has", "have", "does", "did", "cannot", "can", "must", "should", "may", "unable":
 		return true
 	default:
 		return false
 	}
+}
+
+func isSafeAuthDenialProseToken(tok string) bool {
+	if isPlainLowercaseProseWord(tok) {
+		return true
+	}
+	switch tok {
+	case "IAM", "GCP", "API", "RPC", "GRPC", "HTTP", "HTTPS", "SQL", "RBAC", "ACL", "BQ":
+		return true
+	}
+	return len(tok) >= 1 && len(tok) <= 4 && isAllASCIIDigitsStr(tok)
 }
 
 func hasFollowingPlainLowercaseProseWord(line string, after int) bool {
@@ -24998,7 +25055,7 @@ func hasFollowingPlainLowercaseProseWord(line string, after int) bool {
 	if end <= p || line[end-1] == ':' {
 		return false
 	}
-	return isPlainLowercaseProseWord(strings.TrimRight(line[p:end], ".,;!?"))
+	return isSafeAuthDenialProseToken(strings.TrimRight(line[p:end], ".,;!?"))
 }
 
 func allRemainingNonKVTokensPlainProse(s string, start int) bool {
@@ -25060,7 +25117,7 @@ func allRemainingNonKVTokensPlainProse(s string, start int) bool {
 		if tok == "" {
 			return false
 		}
-		if !isPlainLowercaseProseWord(tok) &&
+		if !isSafeAuthDenialProseToken(tok) &&
 			!isVersionedServiceIdentifier(tok) &&
 			!isDiagnosticEndpointOrAddrPort(tok) &&
 			!isBenignSingleHTTPURLToken(tok) {
@@ -25079,7 +25136,7 @@ func isBenignLogfmtProseSchemeOperand(line string, start, end int) bool {
 	if _, quoted := unwrapHTTPAuthQuoteToken(tok); quoted {
 		return false
 	}
-	if isPlainLowercaseProseWord(tok) && hasFollowingPlainLowercaseProseWord(line, end) {
+	if isSafeAuthDenialProseToken(tok) && hasFollowingPlainLowercaseProseWord(line, end) {
 		return allRemainingNonKVTokensPlainProse(line, end)
 	}
 	low := strings.ToLower(tok)
@@ -25291,8 +25348,9 @@ func appendBareHTTPRequestTargetSpans(line string, lineOffset int, appendSpan fu
 		}
 		if targetEnd > targetStart {
 			isAuthStatus, isExplicitNonAuthStatus := classifyBareHTTPStatusAfterTarget(line, targetEnd)
-			allowAmbiguousOpaque := isAuthStatus || (!isExplicitNonAuthStatus && hasLineAuthCtx())
-			appendSensitiveURLQueryParamSpansWithOpts(line[targetStart:targetEnd], lineOffset+targetStart, 0, 0, allowAmbiguousOpaque, appendSpan)
+			allowAmbiguousOpaque := isAuthStatus || hasLineAuthCtx()
+			exemptNonAuthBenignID := isExplicitNonAuthStatus && !isAuthStatus
+			appendSensitiveURLQueryParamSpansWithExempt(line[targetStart:targetEnd], lineOffset+targetStart, 0, 0, allowAmbiguousOpaque, false, exemptNonAuthBenignID, appendSpan)
 			pos = targetEnd
 		}
 	}
@@ -25310,15 +25368,28 @@ func isPureTitlecaseASCIIWord(s string) bool {
 	return true
 }
 
+func isTitlecaseCredentialNounLow(low string) bool {
+	switch low {
+	case "password", "passwd", "passphrase", "secret", "secrets",
+		"credential", "credentials", "token", "tokens", "apikey",
+		"privatekey", "bearertoken", "authcode", "clientsecret",
+		"accesskey", "secretkey", "masterkey", "signingkey",
+		"sessionkey", "sessionid", "refreshkey":
+		return true
+	default:
+		return false
+	}
+}
+
 func isBareDebugAuthSchemeCredentialToken(schemeLow, tok string) bool {
 	if tok == "" || tok == "[REDACTED]" || tok == "[REDACTED_PRIVATE_KEY]" {
 		return false
 	}
 	tokLow := strings.ToLower(tok)
-	if isSafeHTTPAuthSingleTokenProseWord(tokLow) || isNonAuthSchemeProseWord(tokLow) {
-		return false
-	}
 	if isPureTitlecaseASCIIWord(tok) {
+		return isTitlecaseCredentialNounLow(tokLow)
+	}
+	if isSafeHTTPAuthSingleTokenProseWord(tokLow) || isNonAuthSchemeProseWord(tokLow) {
 		return false
 	}
 	if looksLikeStrongProseSchemeCredentialToken(tok) {
@@ -25610,7 +25681,7 @@ func extendNonKVTokensToNextLogfmtKV(s string, start int) int {
 			break
 		}
 		tok := s[pos:tokEnd]
-		if !sawNonProseAhead && isPlainLowercaseProseWord(strings.TrimRight(tok, ".,;!?")) {
+		if !sawNonProseAhead && isSafeAuthDenialProseToken(strings.TrimRight(tok, ".,;!?")) {
 			if allRemainingNonKVTokensPlainProse(s, pos) {
 				break
 			}
@@ -28600,7 +28671,11 @@ func appendConnectionStringKVSecretSpans(val string, baseOff int, appendSpan fun
 }
 
 func appendSensitiveURLQueryParamSpansFull(val string, baseOff int, enclosingQuote byte, depth int, allowAmbiguousOpaque, jsonEncodedBS bool, appendSpan func(start, end int)) {
-	appendSensitiveWebhookURLPathSpansWithOpts(val, baseOff, appendSpan, enclosingQuote, allowAmbiguousOpaque)
+	appendSensitiveURLQueryParamSpansWithExempt(val, baseOff, enclosingQuote, depth, allowAmbiguousOpaque, jsonEncodedBS, false, appendSpan)
+}
+
+func appendSensitiveURLQueryParamSpansWithExempt(val string, baseOff int, enclosingQuote byte, depth int, allowAmbiguousOpaque, jsonEncodedBS, exemptNonAuthBenignID bool, appendSpan func(start, end int)) {
+	appendSensitiveWebhookURLPathSpansWithExempt(val, baseOff, appendSpan, enclosingQuote, allowAmbiguousOpaque, exemptNonAuthBenignID)
 	appendStandaloneFormEncodedSecretSpans(val, baseOff, appendSpan)
 	appendConnectionStringKVSecretSpans(val, baseOff, appendSpan)
 	hasLiteralEq := strings.IndexByte(val, '=') >= 0 || strings.Contains(val, "u003d") || strings.Contains(val, "u003D")
@@ -30852,6 +30927,65 @@ func stripSingleTrailingCR(line string, end int) int {
 	return end
 }
 
+func isSafeShortLowercaseIdentifier(v string) bool {
+	if len(v) == 0 || len(v) > 48 || v[0] < 'a' || v[0] > 'z' {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' && c != '.' {
+			return false
+		}
+	}
+	if strings.Contains(v, "..") || hasDisallowedCredentialFileExt(v) || hasSecretTokenPrefix(v) {
+		return false
+	}
+	return len(v) < 8 || !isLowerHexToken(v)
+}
+
+func isSafePathErrorTrailingLogfmtKV(k, v string) bool {
+	if v == "" || v[0] == '"' || v[0] == '\'' {
+		return false
+	}
+	if isExplicitStandaloneCredentialLogfmtKey(k) || isCredentialBearingLogfmtKey(k) ||
+		isUnsafeLogfmtSiblingValue(k, v) || isFailClosedUnsafeLogfmtSibling(k, v) {
+		return false
+	}
+	kLow := strings.ToLower(k)
+	switch kLow {
+	case "component", "exporter", "receiver", "processor", "extension", "connector", "pipeline",
+		"otelcol.component.id", "otelcol.pipeline.id":
+		return isSafeLogfmtComponentIdentifier(k, v) || isSafeShortLowercaseIdentifier(v)
+	case "service", "subsystem", "module", "logger", "stage", "env", "kind",
+		"source", "target", "sink", "namespace", "region", "zone", "project", "dataset", "table":
+		return isSafeShortLowercaseIdentifier(v)
+	case "level", "lvl", "severity":
+		switch strings.ToLower(v) {
+		case "trace", "debug", "info", "warn", "warning", "error", "fatal", "panic":
+			return true
+		default:
+			return false
+		}
+	case "status", "code", "http_status", "status_code", "grpc_code",
+		"retry", "retries", "retry_count", "attempt", "attempts":
+		if len(v) >= 1 && len(v) <= 4 && isAllASCIIDigitsStr(v) {
+			return true
+		}
+		switch strings.ToLower(v) {
+		case "ok", "denied", "failed", "timeout", "canceled", "cancelled",
+			"unavailable", "permission_denied", "unauthenticated",
+			"invalid_argument", "not_found", "internal", "retryable":
+			return true
+		default:
+			return false
+		}
+	case "caller":
+		return isSafeLogfmtCallerSourceLocation(k, v)
+	default:
+		return false
+	}
+}
+
 func trimPathErrorUnsafeTailBeforeSafeLogfmtKV(line string, opStart, tailStart, segEnd int, jsonCtx *lineJSONObjectContext, logfmtCtx *lineLogfmtContext) int {
 	if tailStart >= segEnd {
 		return segEnd
@@ -30891,25 +31025,12 @@ func trimPathErrorUnsafeTailBeforeSafeLogfmtKV(line string, opStart, tailStart, 
 		}
 		k := line[q:kEnd]
 		v := line[kEnd+1 : tokEnd]
-		if v == "" || v[0] == '"' || v[0] == '\'' {
-			firstValidSuffixCut = -1
-			p = tokEnd
-			continue
-		}
-		kLow := strings.ToLower(k)
-		isSafeCaller := kLow != "caller" || isSafeLogfmtCallerSourceLocation(k, v)
-		isSafeFramingKV := isSafeCaller &&
-			isLogfmtFramingOrSafeKey("", kLow) &&
-			!isExplicitStandaloneCredentialLogfmtKey(k) &&
-			!isCredentialBearingLogfmtKey(k) &&
-			!isUnsafeLogfmtSiblingValue(k, v) &&
-			!isFailClosedUnsafeLogfmtSibling(k, v)
 		switch {
-		case isSafeFramingKV:
+		case isSafePathErrorTrailingLogfmtKV(k, v):
 			if firstValidSuffixCut < 0 {
 				firstValidSuffixCut = p
 			}
-		case firstValidSuffixCut >= 0 && isExplicitStandaloneCredentialLogfmtKey(k):
+		case firstValidSuffixCut >= 0 && v != "" && v[0] != '"' && v[0] != '\'' && isExplicitStandaloneCredentialLogfmtKey(k):
 			// Explicit unquoted credential KV after a safe framing KV will be masked by
 			// the logfmt hard-unsafe pass, so keep the cut before the framing KV.
 		default:
