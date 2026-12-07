@@ -79731,6 +79731,46 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 		)
 	})
 
+	t.Run("non_root_go_configured_secret_idempotency_and_stream_parity", func(t *testing.T) {
+		secrets := []string{"SuperSecretPass", "ZZSECRETOPAQUE273TOKENXX"}
+		cases := []struct {
+			name  string
+			input string
+			want  string
+		}{
+			{
+				name:  "non_opaque_configured_secret_preserves_trailing_uuid",
+				input: "authorization=ok GET /api/go/SuperSecretPass/550e8400-e29b-41d4-a716-446655440000 200\n",
+				want:  "authorization=[REDACTED] GET /api/go/[REDACTED]/550e8400-e29b-41d4-a716-446655440000 200",
+			},
+			{
+				name:  "opaque_configured_secret_masks_trailing_uuid",
+				input: "authorization=ok GET /api/go/ZZSECRETOPAQUE273TOKENXX/550e8400-e29b-41d4-a716-446655440000 200\n",
+				want:  "authorization=[REDACTED] GET /api/go/[REDACTED]/[REDACTED] 200",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				direct := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(tc.input, secrets, nil), "\r\n")
+				if direct != tc.want {
+					t.Fatalf("direct = %q, want %q", direct, tc.want)
+				}
+				doubleDirect := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(direct+"\n", secrets, nil), "\r\n")
+				if doubleDirect != tc.want {
+					t.Fatalf("double-sanitized direct = %q, want %q", doubleDirect, tc.want)
+				}
+				for _, step := range []int{0, 1, 7, 64, 4096} {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+					writeDiagBoundaryChunks(t, &buf, tc.input, step)
+					if got := buf.String(); got != tc.want {
+						t.Fatalf("stream(step=%d) = %q, want %q", step, got, tc.want)
+					}
+				}
+			})
+		}
+	})
+
 	t.Run("scan_logfmt_unquoted_direct_key_start_resolution", func(t *testing.T) {
 		logfmtLine := "level=warn password=sec;host=db.example component=bq"
 		valStart := strings.Index(logfmtLine, "password=") + len("password=")

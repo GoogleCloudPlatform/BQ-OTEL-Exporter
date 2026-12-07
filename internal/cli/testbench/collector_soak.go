@@ -16098,7 +16098,7 @@ func isSensitiveOrCapabilityRouteSegmentAt(segLow string, segIdx int, nextSeg st
 		return true
 	}
 	if segLow == "go" {
-		if segIdx == 0 || nextSeg == "" || nextSeg == "[REDACTED]" || nextSeg == "[REDACTED_PRIVATE_KEY]" {
+		if segIdx == 0 || nextSeg == "" {
 			return true
 		}
 		return isOpaquePathCapabilitySegmentOnRoute(nextSeg, true, false) ||
