@@ -9962,14 +9962,15 @@ func (vt *makeVarTracker) inDeadBranch() bool {
 // combinations, while capping state at maxMakeCandidates (64) and marking
 // overflowing variables fail-closed.
 type makeVarTracker struct {
-	envs           []makeVarEnv
-	condStack      []makeVarCondFrame
-	overflow       bool
-	steps          int
-	hasDirectEval  map[string]bool
-	evalRefGraph   map[string][]string
-	activeDefines  []string
-	activeDefineOp string
+	envs            []makeVarEnv
+	condStack       []makeVarCondFrame
+	overflow        bool
+	steps           int
+	hasDirectEval   map[string]bool
+	evalRefGraph    map[string][]string
+	dynamicVarExprs map[string][]string
+	activeDefines   []string
+	activeDefineOp  string
 }
 
 func newMakeVarTracker() *makeVarTracker {
@@ -10215,6 +10216,9 @@ func (vt *makeVarTracker) handleDefineHeaderWithOp(line string) (defName, op str
 				cliCleared: prev.cliCleared,
 			}
 			vt.markModifiedVar(resolved)
+			if len(vt.condStack) == 0 && op != "+=" && op != "?=" {
+				delete(vt.dynamicVarExprs, resolved)
+			}
 		}
 	}
 	if !vt.inDeadBranch() {
@@ -10293,6 +10297,18 @@ func (vt *makeVarTracker) recordVarEvalDeps(name, val string) {
 			vt.evalRefGraph[name] = append(vt.evalRefGraph[name], ref)
 		}
 	}
+	addDynExpr := func(dynExpr string) {
+		dynExpr = strings.TrimSpace(dynExpr)
+		if dynExpr == "" {
+			return
+		}
+		if vt.dynamicVarExprs == nil {
+			vt.dynamicVarExprs = map[string][]string{}
+		}
+		if !slices.Contains(vt.dynamicVarExprs[name], dynExpr) {
+			vt.dynamicVarExprs[name] = append(vt.dynamicVarExprs[name], dynExpr)
+		}
+	}
 	scanDeps = func(expr string, depth int) {
 		if depth > 8 {
 			return
@@ -10342,6 +10358,7 @@ func (vt *makeVarTracker) recordVarEvalDeps(name, val string) {
 				varPart := strings.TrimSpace(inner[:colonIdx])
 				if varPart != "" {
 					if strings.Contains(varPart, "$") {
+						addDynExpr(varPart)
 						scanDeps(varPart, depth+1)
 					} else if !strings.ContainsAny(varPart, " \t,") {
 						addRef(varPart)
@@ -10352,6 +10369,7 @@ func (vt *makeVarTracker) recordVarEvalDeps(name, val string) {
 				if inner != "" && !strings.ContainsAny(inner, " \t,:$") {
 					addRef(inner)
 				} else if strings.Contains(inner, "$") {
+					addDynExpr(inner)
 					scanDeps(inner, depth+1)
 				}
 			case head == "value":
@@ -10369,6 +10387,7 @@ func (vt *makeVarTracker) recordVarEvalDeps(name, val string) {
 					if callee != "" && !strings.ContainsAny(callee, " \t,$") && !isKnownMakeBuiltinCallName(callee) {
 						addRef(callee)
 					} else if strings.Contains(callee, "$") {
+						addDynExpr(callee)
 						scanDeps(callee, depth+1)
 					}
 					for _, p := range parts[1:] {
@@ -10382,6 +10401,26 @@ func (vt *makeVarTracker) recordVarEvalDeps(name, val string) {
 		}
 	}
 	scanDeps(val, 0)
+}
+
+func (vt *makeVarTracker) resolveDynamicVarExprTargets(dynExpr string) (targets []string, conservativeTrue bool) {
+	if vt.overflow || len(vt.envs) == 0 {
+		return nil, true
+	}
+	for _, env := range vt.envs {
+		if hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(dynExpr, env)) {
+			return nil, true
+		}
+		expName, u, ov := expandMakeVarsChecked(dynExpr, env, 0, false)
+		if u || ov || hasUnescapedMakeVarRef(expName) {
+			return nil, true
+		}
+		tgt := strings.TrimSpace(expName)
+		if tgt != "" && !slices.Contains(targets, tgt) {
+			targets = append(targets, tgt)
+		}
+	}
+	return targets, false
 }
 
 func (vt *makeVarTracker) varMayReachEval(name string) bool {
@@ -10400,12 +10439,27 @@ func (vt *makeVarTracker) varMayReachEval(name string) bool {
 		cur := queue[0]
 		queue = queue[1:]
 		for _, nxt := range vt.evalRefGraph[cur] {
-			if vt.hasDirectEval[nxt] {
+			if vt.hasDirectEval[nxt] || (vt.hasDirectEval["*"] && !makeVarAlwaysResolved(vt.envs, nxt)) {
 				return true
 			}
 			if !visited[nxt] {
 				visited[nxt] = true
 				queue = append(queue, nxt)
+			}
+		}
+		for _, dynExpr := range vt.dynamicVarExprs[cur] {
+			targets, conservative := vt.resolveDynamicVarExprTargets(dynExpr)
+			if conservative {
+				return true
+			}
+			for _, tgt := range targets {
+				if vt.hasDirectEval[tgt] || (vt.hasDirectEval["*"] && !makeVarAlwaysResolved(vt.envs, tgt)) {
+					return true
+				}
+				if !visited[tgt] {
+					visited[tgt] = true
+					queue = append(queue, tgt)
+				}
 			}
 		}
 	}
@@ -10491,7 +10545,20 @@ func (vt *makeVarTracker) textMayReachEval(text string) bool {
 				colonIdx := strings.IndexByte(inner, ':')
 				varPart := strings.TrimSpace(inner[:colonIdx])
 				if varPart != "" {
-					if strings.Contains(varPart, "$") || (!strings.ContainsAny(varPart, " \t,") && vt.varMayReachEval(varPart)) {
+					if strings.Contains(varPart, "$") {
+						targets, conservative := vt.resolveDynamicVarExprTargets(varPart)
+						if conservative {
+							found = true
+							return
+						}
+						for _, tgt := range targets {
+							if vt.varMayReachEval(tgt) {
+								found = true
+								return
+							}
+						}
+						scan(varPart, depth+1)
+					} else if !strings.ContainsAny(varPart, " \t,") && vt.varMayReachEval(varPart) {
 						found = true
 						return
 					}
@@ -10499,8 +10566,19 @@ func (vt *makeVarTracker) textMayReachEval(text string) bool {
 				scan(inner[colonIdx+1:], depth+1)
 			case !hasArgs:
 				if strings.Contains(inner, "$") {
-					found = true
-					return
+					targets, conservative := vt.resolveDynamicVarExprTargets(inner)
+					if conservative {
+						found = true
+						return
+					}
+					for _, tgt := range targets {
+						if vt.varMayReachEval(tgt) {
+							found = true
+							return
+						}
+					}
+					scan(inner, depth+1)
+					break
 				}
 				if inner != "" && !strings.ContainsAny(inner, " \t,:") && vt.varMayReachEval(inner) {
 					found = true
@@ -10558,7 +10636,20 @@ func (vt *makeVarTracker) textMayReachEval(text string) bool {
 				parts := splitMakeTopLevelCommas(rest)
 				if len(parts) > 0 {
 					callee := strings.TrimSpace(parts[0])
-					if strings.Contains(callee, "$") || vt.varMayReachEval(callee) {
+					if strings.Contains(callee, "$") {
+						targets, conservative := vt.resolveDynamicVarExprTargets(callee)
+						if conservative {
+							found = true
+							return
+						}
+						for _, tgt := range targets {
+							if tgt == "eval" || (!isKnownMakeBuiltinCallName(tgt) && vt.varMayReachEval(tgt)) {
+								found = true
+								return
+							}
+						}
+						scan(callee, depth+1)
+					} else if vt.varMayReachEval(callee) {
 						found = true
 						return
 					}
@@ -10611,6 +10702,9 @@ func (vt *makeVarTracker) handleUndefine(line string) bool {
 				delete(env, resolvedName)
 			}
 			vt.markModifiedVar(resolvedName)
+			if len(vt.condStack) == 0 {
+				delete(vt.dynamicVarExprs, resolvedName)
+			}
 		}
 	}
 	return true
@@ -10625,12 +10719,14 @@ func (vt *makeVarTracker) handleGlobalVarAssign(line string) bool {
 		return true
 	}
 	vt.markModifiedVar(name)
+	allCanOverwrite := true
 	for _, env := range vt.envs {
 		vt.steps++
 		prev, exists := env[name]
 		// Per GNU Make §6.7, non-override assignments cannot modify a
 		// variable previously set with an unconditional `override`.
 		if exists && prev.override && !isOverride {
+			allCanOverwrite = false
 			continue
 		}
 		definiteOverride := prev.override || isOverride
@@ -10694,6 +10790,9 @@ func (vt *makeVarTracker) handleGlobalVarAssign(line string) bool {
 			vt.hasDirectEval = map[string]bool{}
 		}
 		vt.hasDirectEval[name] = true
+	}
+	if len(vt.condStack) == 0 && allCanOverwrite && op != "+=" && op != "?=" {
+		delete(vt.dynamicVarExprs, name)
 	}
 	vt.recordVarEvalDeps(name, val)
 	if val != "" && (op == ":=" || op == "::=" || op == ":::=" || op == "!=" || (op == "+=" && makeVarCanBeSimple(vt.envs, name))) {
@@ -43401,6 +43500,30 @@ func TestIssue270MakeAndShellEdgeCases(t *testing.T) {
 			t.Fatalf("top_level_dynamic_wrapper_override_full_safe false-rejected recipe: ok=%v got=%v", ok, got)
 		}
 
+		// Direct makefileJoinNonRecipeContinuations pins for standalone makeVarTracker dynamicVarExprs & textMayReachEval.
+		mfDynBackslashQuick := "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := QUICK\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if joined := makefileJoinNonRecipeContinuations(mfDynBackslashQuick); !slices.Contains(joined, "\toverride TARGET := test") {
+			t.Fatalf("makefileJoinNonRecipeContinuations failed to join tab-prefixed assignment after QUICK dynamic wrapper: joined=%q", joined)
+		}
+		mfDynBackslashFull := "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if joined := makefileJoinNonRecipeContinuations(mfDynBackslashFull); slices.Contains(joined, "\toverride TARGET := test") {
+			t.Fatalf("makefileJoinNonRecipeContinuations falsely joined recipe continuation under benign FULL dynamic wrapper: joined=%q", joined)
+		}
+		if makefileSetsGOFLAGSForTarget(mfDynBackslashFull, "test") {
+			t.Fatalf("top_level_dynamic_wrapper_override_full_backslash_safe false-rejected GOFLAGS")
+		}
+		mfDirectDynBackslashQuick := "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := QUICK\nDUMMY := $($(PROFILE)_FLAGS)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if joined := makefileJoinNonRecipeContinuations(mfDirectDynBackslashQuick); !slices.Contains(joined, "\toverride TARGET := test") {
+			t.Fatalf("makefileJoinNonRecipeContinuations failed to join tab-prefixed assignment after direct QUICK dynamic ref: joined=%q", joined)
+		}
+		mfDirectDynBackslashFull := "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := FULL\nDUMMY := $($(PROFILE)_FLAGS)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if joined := makefileJoinNonRecipeContinuations(mfDirectDynBackslashFull); slices.Contains(joined, "\toverride TARGET := test") {
+			t.Fatalf("makefileJoinNonRecipeContinuations falsely joined recipe continuation under benign direct FULL dynamic ref: joined=%q", joined)
+		}
+		if makefileSetsGOFLAGSForTarget(mfDirectDynBackslashFull, "test") {
+			t.Fatalf("top_level_direct_dynamic_override_full_backslash_safe false-rejected GOFLAGS")
+		}
+
 		// Fail-closed controls: non-override CLI-overridable PROFILE, `override PROFILE := QUICK`,
 		// unresolved conditional PROFILE, and dynamic wrapper invoking an eval-capable target must reject.
 		for _, tc := range []struct {
@@ -43475,6 +43598,26 @@ func TestIssue270MakeAndShellEdgeCases(t *testing.T) {
 				name: "top_level_dynamic_wrapper_override_full_evals_guard_reject",
 				mf:   "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
+			{
+				name: "top_level_dynamic_wrapper_override_quick_backslash_goflags",
+				mf:   mfDynBackslashQuick,
+			},
+			{
+				name: "top_level_dynamic_call_wrapper_override_quick_backslash_goflags",
+				mf:   "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := QUICK\napply = $(call $(PROFILE)_FLAGS)\nDUMMY := $(apply)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "top_level_direct_dynamic_override_quick_backslash_goflags",
+				mf:   mfDirectDynBackslashQuick,
+			},
+			{
+				name: "top_level_direct_dynamic_call_override_quick_backslash_goflags",
+				mf:   "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := QUICK\nDUMMY := $(call $(PROFILE)_FLAGS)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "top_level_dynamic_wrapper_cli_overridable_backslash_goflags",
+				mf:   "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\nPROFILE := FULL\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
 		} {
 			if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
 				t.Fatalf("%s failed open (expected GOFLAGS detection)", tc.name)
@@ -43508,6 +43651,10 @@ func TestIssue270MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name: "apply_overflow_64_candidates_mutates_tgt_override",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TGT := unused\ndefine FULL_FLAGS\nV0 := $(if $(X0),a0,b0)\nV1 := $(if $(X1),a1,b1)\nV2 := $(if $(X2),a2,b2)\nV3 := $(if $(X3),a3,b3)\nV4 := $(if $(X4),a4,b4)\nV5 := $(if $(X5),a5,b5)\nV6 := $(if $(X6),a6,b6)\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\n$$(TGT): ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
+			},
+			{
+				name: "top_level_dynamic_wrapper_override_quick_backslash_override",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := QUICK\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): ; @echo HIJACKED\n",
 			},
 		} {
 			if got, _ := makefileTargetRecipeLines(tc.mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
@@ -43786,6 +43933,26 @@ func TestIssue270MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name:    "repo_plus_top_level_dynamic_wrapper_override_quick_rejected",
 				prepend: "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := QUICK\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\n",
+				wantErr: true,
+			},
+			{
+				name:    "repo_plus_dynamic_wrapper_override_full_backslash_safe",
+				prepend: "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\n",
+				wantErr: false,
+			},
+			{
+				name:    "repo_plus_direct_dynamic_override_full_backslash_safe",
+				prepend: "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := FULL\nDUMMY := $($(PROFILE)_FLAGS)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\n",
+				wantErr: false,
+			},
+			{
+				name:    "repo_plus_dynamic_wrapper_override_quick_backslash_rejected",
+				prepend: "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := QUICK\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\n",
+				wantErr: true,
+			},
+			{
+				name:    "repo_plus_dynamic_call_wrapper_override_quick_backslash_rejected",
+				prepend: "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := QUICK\napply = $(call $(PROFILE)_FLAGS)\nDUMMY := $(apply)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\n",
 				wantErr: true,
 			},
 		} {
