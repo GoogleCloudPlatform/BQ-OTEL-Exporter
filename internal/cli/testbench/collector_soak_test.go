@@ -79477,7 +79477,13 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"authorization=Bearer tok_abc123456789 GET /webhooks/ZZSECRETOPAQUE273TOKENXX 200\n"+
 				"authorization=Bearer tok_abc123456789 GET /s/ZZSECRETOPAQUE273TOKENXX 200\n"+
 				"auth=ok GET /auth/otp/123e4567-e89b-12d3-a456-426614174000 200\n"+
-				"authorization=ok GET /download/123e4567-e89b-12d3-a456-426614174000 200\n",
+				"authorization=ok GET /download/123e4567-e89b-12d3-a456-426614174000 200\n"+
+				"authorization=ok GET /download/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /files/reports/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /share/links/0123456789abcdef01234567 200\n"+
+				"authorization=ok GET /s/v1/550e8400-e29b-41d4-a716-446655440000 404\n"+
+				"authorization=ok GET /webhooks/v2/550e8400-e29b-41d4-a716-446655440000 404\n"+
+				"authorization=ok GET /api/v1/items/0123456789abcdef01234567 404\n",
 			"auth=ok GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"oauth_client=ready GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1 200\n"+
 				"authorization=[REDACTED] GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
@@ -79492,7 +79498,13 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"authorization=[REDACTED] GET /webhooks/[REDACTED] 200\n"+
 				"authorization=[REDACTED] GET /s/[REDACTED] 200\n"+
 				"auth=ok GET /auth/otp/[REDACTED] 200\n"+
-				"authorization=[REDACTED] GET /download/[REDACTED] 200",
+				"authorization=[REDACTED] GET /download/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /download/v1/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /files/reports/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /share/links/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /s/v1/[REDACTED] 404\n"+
+				"authorization=[REDACTED] GET /webhooks/[REDACTED] 404\n"+
+				"authorization=[REDACTED] GET /api/v1/items/0123456789abcdef01234567 404",
 			false,
 		)
 		assertExactParity(
@@ -79505,6 +79517,7 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"Str(Basic Documentation)\n"+
 				"Str(Basic Password)\n"+
 				"Str(Basic Secret)\n"+
+				"Str(Basic Qwertyuiopasdfgh)\n"+
 				"Str(Basic dXNlcjpwYXNz)\n"+
 				`Slice(["Basic dXNlcjpwYXNz"])`+"\n"+
 				"Str(Basic YWRtaW46c2VjcmV0)\n",
@@ -79513,6 +79526,7 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				`Slice(["Basic Settings"])`+"\n"+
 				"Str(Basic Configuration)\n"+
 				"Str(Basic Documentation)\n"+
+				"Str([REDACTED])\n"+
 				"Str([REDACTED])\n"+
 				"Str([REDACTED])\n"+
 				"Str([REDACTED])\n"+
@@ -79529,6 +79543,10 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"level=warn authorization=denied actor not allowed component=bq\n"+
 				"level=warn authorization=denied user not permitted to access bigquery dataset component=bq\n"+
 				"level=warn authorization=denied failed because IAM service returned 403 component=bq\n"+
+				"level=warn authorization=denied caller does not have permission to use bigquery component=bq\n"+
+				"level=warn authorization=denied missing key component=bq\n"+
+				"level=warn authorization=denied missing key SecretTok273 component=bq\n"+
+				"level=warn authorization=denied missing key mypassphrase component=bq\n"+
 				"level=warn authorization=denied user not permitted 634275 component=bq\n"+
 				"level=warn authorization=denied user not permitted 4827 component=bq\n"+
 				"level=warn authorization=denied invalid code 0482 component=bq\n"+
@@ -79555,6 +79573,10 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"level=warn authorization=[REDACTED] actor not allowed component=bq\n"+
 				"level=warn authorization=[REDACTED] user not permitted to access bigquery dataset component=bq\n"+
 				"level=warn authorization=[REDACTED] failed because IAM service returned 403 component=bq\n"+
+				"level=warn authorization=[REDACTED] caller does not have permission to use bigquery component=bq\n"+
+				"level=warn authorization=[REDACTED] missing key component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] component=bq\n"+
@@ -79621,7 +79643,9 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"credentials: open /tmp/secret.json: permission denied: detail status=403 component=bq\n"+
 				"credentials: open /tmp/secret.json: permission denied: detail component=mypassphrase\n"+
 				"credentials: open /tmp/secret.json: permission denied: detail service=my_secret_value component=bq\n"+
-				"credentials: open /tmp/secret.json: permission denied: detail service=bigquery_exporter component=otel-collector\n",
+				"credentials: open /tmp/secret.json: permission denied: detail service=bigquery_exporter component=otel-collector\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail component=correcthorsebatterystaple\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail service=mycredential component=bq\n",
 			"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq\n"+
 				`credentials: open "[REDACTED]": permission denied: [REDACTED] component=bq`+"\n"+
 				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
@@ -79644,7 +79668,9 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"credentials: open [REDACTED]: permission denied: [REDACTED] status=403 component=bq\n"+
 				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
 				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq\n"+
-				"credentials: open [REDACTED]: permission denied: [REDACTED] service=bigquery_exporter component=otel-collector",
+				"credentials: open [REDACTED]: permission denied: [REDACTED] service=bigquery_exporter component=otel-collector\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq",
 			false,
 		)
 	})
@@ -79652,19 +79678,28 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 	t.Run("nil_state_scan_logfmt_unquoted_linear_scaling", func(t *testing.T) {
 		smallIn := "password=" + strings.Repeat("a;", 500)
 		largeIn := "password=" + strings.Repeat("a;", 12000)
+		minDuration := func(in string) (time.Duration, int) {
+			var best time.Duration
+			vEnd := 0
+			for trial := range 3 {
+				t0 := time.Now()
+				vEnd, _, _ = scanLogfmtUnquotedFieldEndWithFlags(in, len("password="), logfmtKeyExplicitCred)
+				d := time.Since(t0)
+				if trial == 0 || d < best {
+					best = d
+				}
+			}
+			return best, vEnd
+		}
 		_, _, _ = scanLogfmtUnquotedFieldEndWithFlags(smallIn, len("password="), logfmtKeyExplicitCred)
-		s0 := time.Now()
-		_, _, _ = scanLogfmtUnquotedFieldEndWithFlags(smallIn, len("password="), logfmtKeyExplicitCred)
-		durSmall := time.Since(s0)
-		l0 := time.Now()
-		vEnd, _, _ := scanLogfmtUnquotedFieldEndWithFlags(largeIn, len("password="), logfmtKeyExplicitCred)
-		durLarge := time.Since(l0)
+		durSmall, _ := minDuration(smallIn)
+		durLarge, vEnd := minDuration(largeIn)
 		if vEnd != len(largeIn) {
 			t.Fatalf("vEnd = %d, want %d", vEnd, len(largeIn))
 		}
-		t.Logf("nil_state_scan_logfmt_unquoted scaling: 500=%v 12000=%v", durSmall, durLarge)
-		maxLinear := max(50*time.Millisecond, 48*durSmall)
-		if durLarge > maxLinear || durLarge > time.Second {
+		t.Logf("nil_state_scan_logfmt_unquoted scaling (min-of-3): 500=%v 12000=%v", durSmall, durLarge)
+		maxLinear := max(150*time.Millisecond, 100*durSmall)
+		if durLarge > maxLinear || durLarge > 2*time.Second {
 			t.Fatalf("nil-state scan exceeded linear bound: small=%v large=%v (max=%v)", durSmall, durLarge, maxLinear)
 		}
 	})

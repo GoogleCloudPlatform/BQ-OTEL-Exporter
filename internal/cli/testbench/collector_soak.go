@@ -16055,14 +16055,22 @@ func isStrictLowerHexID(s string) bool {
 	return true
 }
 
-func isBenignNonAuthPathResourceID(seg, prevSegLow string) bool {
-	switch prevSegLow {
+func isSensitiveOrCapabilityRouteSegment(segLow string) bool {
+	switch segLow {
 	case "auth", "otp", "totp", "hotp", "token", "tokens", "secret", "secrets",
 		"key", "keys", "session", "sessions", "login", "oauth", "oauth2",
 		"reset", "verify", "invite", "invitations", "magic",
 		"download", "downloads", "share", "shares", "shared", "file", "files",
 		"hook", "hooks", "webhook", "webhooks", "callback", "callbacks",
 		"short", "s", "r", "go":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBenignNonAuthPathResourceID(seg, prevSegLow string, seenCapabilityOrAuthPrefix bool) bool {
+	if seenCapabilityOrAuthPrefix || isSensitiveOrCapabilityRouteSegment(prevSegLow) {
 		return false
 	}
 	return isStandardUUIDLower(strings.ToLower(seg)) || isStrictLowerHexID(seg)
@@ -16083,6 +16091,7 @@ func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque, exemp
 		return
 	}
 	sensitiveActionDepth := 0
+	seenCapabilityOrAuthPrefix := false
 	prevSegLow := ""
 	for i := 1; i < len(path); {
 		j := i
@@ -16109,10 +16118,14 @@ func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque, exemp
 					emit(i+tStart, i+tEnd)
 				} else if isSensitiveCapabilityActionPathSeg(baseLow) {
 					sensitiveActionDepth = 3
+					seenCapabilityOrAuthPrefix = true
 				} else if isOpaquePathCapabilitySegmentOnRoute(baseSeg, allowAmbiguousOpaque, onSensitiveRoute) {
-					if !exemptNonAuthBenignID || onSensitiveRoute || !isBenignNonAuthPathResourceID(baseSeg, prevSegLow) {
+					if !exemptNonAuthBenignID || onSensitiveRoute || !isBenignNonAuthPathResourceID(baseSeg, prevSegLow, seenCapabilityOrAuthPrefix) {
 						emit(i, i+baseEnd)
 					}
+				}
+				if isSensitiveOrCapabilityRouteSegment(baseLow) {
+					seenCapabilityOrAuthPrefix = true
 				}
 				prevSegLow = baseLow
 			}
@@ -25016,6 +25029,7 @@ func isPlainLowercaseProseWord(tok string) bool {
 		"timeout", "unavailable", "internal", "unknown", "already", "exists", "empty",
 		"malformed", "mismatch", "unsupported", "deprecated",
 		"job", "query", "read", "write", "create", "update", "delete", "list", "get",
+		"use", "using", "accessing", "key", "keys",
 		"run", "call", "invoke", "connect", "stream", "export", "ingest", "storage",
 		"returned", "return", "returns", "received", "exceeded",
 		"lacks", "has", "have", "does", "did", "cannot", "can", "must", "should", "may", "unable":
@@ -25391,13 +25405,33 @@ func isTitlecaseCredentialNounLow(low string) bool {
 	}
 }
 
+func hasLongASCIIConsonantCluster(low string, minRun int) bool {
+	run := 0
+	for i := 0; i < len(low); i++ {
+		switch low[i] {
+		case 'a', 'e', 'i', 'o', 'u', 'y':
+			run = 0
+		default:
+			if low[i] >= 'a' && low[i] <= 'z' {
+				run++
+				if run >= minRun {
+					return true
+				}
+			} else {
+				run = 0
+			}
+		}
+	}
+	return false
+}
+
 func isBareDebugAuthSchemeCredentialToken(schemeLow, tok string) bool {
 	if tok == "" || tok == "[REDACTED]" || tok == "[REDACTED_PRIVATE_KEY]" {
 		return false
 	}
 	tokLow := strings.ToLower(tok)
 	if isPureTitlecaseASCIIWord(tok) {
-		return isTitlecaseCredentialNounLow(tokLow)
+		return isTitlecaseCredentialNounLow(tokLow) || len(tok) > 15 || hasLongASCIIConsonantCluster(tokLow, 5)
 	}
 	if isSafeHTTPAuthSingleTokenProseWord(tokLow) || isNonAuthSchemeProseWord(tokLow) {
 		return false
@@ -30938,19 +30972,29 @@ func stripSingleTrailingCR(line string, end int) int {
 }
 
 func isSafeShortLowercaseIdentifier(v string) bool {
-	if len(v) == 0 || len(v) > 48 || v[0] < 'a' || v[0] > 'z' {
+	if len(v) == 0 || len(v) > 32 || v[0] < 'a' || v[0] > 'z' {
 		return false
 	}
+	hasSep := false
 	for i := 0; i < len(v); i++ {
 		c := v[i]
-		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' && c != '.' {
+		if c == '-' || c == '_' || c == '.' {
+			hasSep = true
+			continue
+		}
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
 			return false
 		}
+	}
+	if !hasSep && len(v) > 16 {
+		return false
 	}
 	if strings.Contains(v, "..") || hasDisallowedCredentialFileExt(v) || hasSecretTokenPrefix(v) ||
 		strings.Contains(v, "secret") || strings.Contains(v, "passwd") || strings.Contains(v, "password") ||
 		strings.Contains(v, "passphrase") || strings.Contains(v, "token") || strings.Contains(v, "apikey") ||
-		strings.Contains(v, "privatekey") {
+		strings.Contains(v, "privatekey") || strings.Contains(v, "credential") || strings.Contains(v, "cred") ||
+		strings.Contains(v, "pwd") || strings.Contains(v, "auth") || strings.Contains(v, "cookie") ||
+		strings.Contains(v, "bearer") {
 		return false
 	}
 	return len(v) < 8 || !isLowerHexToken(v)
