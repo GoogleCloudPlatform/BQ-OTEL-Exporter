@@ -10060,15 +10060,16 @@ func (vt *makeVarTracker) inDeadBranch() bool {
 // combinations, while capping state at maxMakeCandidates (64) and marking
 // overflowing variables fail-closed.
 type makeVarTracker struct {
-	envs            []makeVarEnv
-	condStack       []makeVarCondFrame
-	overflow        bool
-	steps           int
-	hasDirectEval   map[string]bool
-	evalRefGraph    map[string][]string
-	dynamicVarExprs map[string][]string
-	activeDefines   []string
-	activeDefineOp  string
+	envs                    []makeVarEnv
+	condStack               []makeVarCondFrame
+	overflow                bool
+	steps                   int
+	hasDirectEval           map[string]bool
+	evalRefGraph            map[string][]string
+	dynamicVarExprs         map[string][]string
+	dynamicCallMutatingBody map[string]bool
+	activeDefines           []string
+	activeDefineOp          string
 }
 
 func newMakeVarTracker() *makeVarTracker {
@@ -10316,6 +10317,7 @@ func (vt *makeVarTracker) handleDefineHeaderWithOp(line string) (defName, op str
 			vt.markModifiedVar(resolved)
 			if len(vt.condStack) == 0 && op != "+=" && op != "?=" {
 				delete(vt.dynamicVarExprs, resolved)
+				delete(vt.dynamicCallMutatingBody, resolved)
 			}
 		}
 	}
@@ -10496,6 +10498,15 @@ func (vt *makeVarTracker) recordVarEvalDeps(name, val string) {
 						addRef(callee)
 					case strings.Contains(callee, "$"):
 						addDynExpr(callee)
+						if len(parts) > 1 {
+							bodyArg := strings.Join(parts[1:], ",")
+							if strings.ContainsAny(bodyArg, "=:$") || strings.Contains(bodyArg, "undefine") || strings.Contains(bodyArg, "include") {
+								if vt.dynamicCallMutatingBody == nil {
+									vt.dynamicCallMutatingBody = map[string]bool{}
+								}
+								vt.dynamicCallMutatingBody[name] = true
+							}
+						}
 						scanDeps(callee, depth+1)
 					}
 					for _, p := range parts[1:] {
@@ -10532,7 +10543,7 @@ func (vt *makeVarTracker) resolveDynamicVarExprTargets(dynExpr string) (targets 
 }
 
 func (vt *makeVarTracker) varMayReachEval(name string) bool {
-	if len(vt.hasDirectEval) == 0 || name == "" {
+	if (len(vt.hasDirectEval) == 0 && len(vt.dynamicVarExprs) == 0) || name == "" {
 		return false
 	}
 	if vt.hasDirectEval[name] {
@@ -10558,10 +10569,13 @@ func (vt *makeVarTracker) varMayReachEval(name string) bool {
 		for _, dynExpr := range vt.dynamicVarExprs[cur] {
 			targets, conservative := vt.resolveDynamicVarExprTargets(dynExpr)
 			if conservative {
-				return true
+				if len(vt.hasDirectEval) > 0 || vt.dynamicCallMutatingBody[cur] {
+					return true
+				}
+				continue
 			}
 			for _, tgt := range targets {
-				if vt.hasDirectEval[tgt] || (vt.hasDirectEval["*"] && !makeVarAlwaysResolved(vt.envs, tgt)) {
+				if tgt == "eval" || vt.hasDirectEval[tgt] || (vt.hasDirectEval["*"] && !makeVarAlwaysResolved(vt.envs, tgt)) {
 					return true
 				}
 				if !visited[tgt] {
@@ -10599,7 +10613,7 @@ func (vt *makeVarTracker) textMayReachEval(text string) bool {
 	if strings.Contains(text, "$(eval") || strings.Contains(text, "${eval") {
 		return true
 	}
-	if len(vt.hasDirectEval) == 0 && !strings.Contains(text, "eval") && !strings.Contains(text, "$(call") && !strings.Contains(text, "${call") {
+	if len(vt.hasDirectEval) == 0 && len(vt.dynamicVarExprs) == 0 && !strings.Contains(text, "eval") && !strings.Contains(text, "$(call") && !strings.Contains(text, "${call") {
 		return false
 	}
 	if !strings.Contains(text, "$") {
@@ -10662,7 +10676,7 @@ func (vt *makeVarTracker) textMayReachEval(text string) bool {
 				if varPart != "" {
 					if strings.Contains(varPart, "$") {
 						targets, conservative := vt.resolveDynamicVarExprTargets(varPart)
-						if conservative {
+						if conservative && (len(vt.hasDirectEval) > 0 || len(vt.dynamicCallMutatingBody) > 0) {
 							found = true
 							return
 						}
@@ -10682,7 +10696,7 @@ func (vt *makeVarTracker) textMayReachEval(text string) bool {
 			case !hasArgs:
 				if strings.Contains(inner, "$") {
 					targets, conservative := vt.resolveDynamicVarExprTargets(inner)
-					if conservative {
+					if conservative && (len(vt.hasDirectEval) > 0 || len(vt.dynamicCallMutatingBody) > 0) {
 						found = true
 						return
 					}
@@ -10832,6 +10846,7 @@ func (vt *makeVarTracker) handleUndefine(line string) bool {
 			vt.markModifiedVar(resolvedName)
 			if len(vt.condStack) == 0 {
 				delete(vt.dynamicVarExprs, resolvedName)
+				delete(vt.dynamicCallMutatingBody, resolvedName)
 			}
 		}
 	}
@@ -10921,6 +10936,7 @@ func (vt *makeVarTracker) handleGlobalVarAssign(line string) bool {
 	}
 	if len(vt.condStack) == 0 && allCanOverwrite && op != "+=" && op != "?=" {
 		delete(vt.dynamicVarExprs, name)
+		delete(vt.dynamicCallMutatingBody, name)
 	}
 	vt.recordVarEvalDeps(name, val)
 	if val != "" && (op == ":=" || op == "::=" || op == ":::=" || op == "!=" || (op == "+=" && makeVarCanBeSimple(vt.envs, name))) {
@@ -45824,6 +45840,14 @@ func TestIssue277MakeAndShellEdgeCases(t *testing.T) {
 				name: "standalone_call_dyn_qmark_fn_goflags_reject",
 				mf:   "FN ?= safe\nsafe =\nDUMMY := $(call $(FN),test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
+			{
+				name: "wrapped_dyn_call_override_eval_backslash_goflags_reject",
+				mf:   "override ENABLE_QUICK := yes\noverride FN := eval\nwrap = $(call $(FN),override ENABLE_QUICK :=)\nDUMMY := $(wrap)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "wrapped_dyn_call_qmark_fn_backslash_goflags_reject",
+				mf:   "override ENABLE_QUICK := yes\nFN ?= safe\nsafe =\nwrap = $(call $(FN),override ENABLE_QUICK :=)\nDUMMY := $(wrap)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
@@ -45886,6 +45910,11 @@ func TestIssue277MakeAndShellEdgeCases(t *testing.T) {
 				// Control (already accepted on 7487a7d0a68d): benign dynamic call under override selector does not invalidate guard.
 				name: "benign_dyn_call_plain_arg_preserves_guard_safe",
 				mf:   "override ENABLE_QUICK := yes\noverride HANDLER := fn\nfn = $(1)\nDUMMY := $(call $(HANDLER),foo)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Control (already accepted on 7487a7d0a68d): benign 2-hop wrapped dynamic call under override selector preserves guard and backslash continuation.
+				name: "benign_wrapped_dyn_call_override_handler_safe",
+				mf:   "override ENABLE_QUICK := yes\noverride HANDLER := fn\nfn = $(1)\nwrap = $(call $(HANDLER),foo)\nDUMMY := $(wrap)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -45984,6 +46013,12 @@ func TestIssue277MakeAndShellEdgeCases(t *testing.T) {
 				// Regression (failed open on 7487a7d0a68d).
 				name:    "repo_plus_standalone_call_dyn_nonoverride_fn_override_recipe_rejected",
 				append:  "\nFN := noop\nnoop = ok\nDUMMY := $(call $(FN),test: ; @echo HIJACKED)\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 7487a7d0a68d).
+				name:    "repo_plus_wrapped_dyn_call_override_eval_backslash_rejected",
+				append:  "\noverride ENABLE_QUICK := yes\noverride FN := eval\nwrap = $(call $(FN),override ENABLE_QUICK :=)\nDUMMY := $(wrap)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\n",
 				wantErr: true,
 			},
 		} {
