@@ -79012,6 +79012,375 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 }
 
+func TestCollectorIssue225FollowUps(t *testing.T) {
+	assertExactParity := func(t *testing.T, name, input, want string, checkJSON bool) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			direct := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(input, nil, nil), "\r\n")
+			if direct != want {
+				t.Fatalf("direct = %q, want %q", direct, want)
+			}
+			if checkJSON && !json.Valid([]byte(direct)) {
+				t.Fatalf("direct JSON invalid: %s", direct)
+			}
+			doubleDirect := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(direct+"\n", nil, nil), "\r\n")
+			if doubleDirect != want {
+				t.Fatalf("double-sanitized direct = %q, want %q", doubleDirect, want)
+			}
+			for _, step := range []int{0, 1, 7, 64, 4096} {
+				var buf boundedDiagBuffer
+				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+				writeDiagBoundaryChunks(t, &buf, input, step)
+				if got := buf.String(); got != want {
+					t.Fatalf("stream(step=%d) = %q, want %q", step, got, want)
+				}
+			}
+		})
+	}
+
+	t.Run("standalone_semicolon_odbc_preserves_trailing_params", func(t *testing.T) {
+		assertExactParity(
+			t,
+			"standalone_odbc_unquoted_and_quoted_passwords",
+			"Server=db;Uid=sa;Password=SecretPass225;Encrypt=yes\n"+
+				"Server=db;Uid=sa;Password=abc'def;Encrypt=yes\n"+
+				`Server=db;Uid=sa;Password="a;b";Encrypt=yes`+"\n"+
+				`Server=db;Uid=sa;Password="my""secret";Encrypt=yes`+"\n"+
+				"Server=db;Uid=sa;Password='my''secret';Encrypt=yes\n"+
+				"Server=db;Uid=sa;Password={a;b};Encrypt=yes\n"+
+				"Driver={ODBC Driver 18};Server=db;Uid=sa;PWD=SecretPass225;Encrypt=yes\n",
+			"Server=db;Uid=sa;Password=[REDACTED];Encrypt=yes\n"+
+				"Server=db;Uid=sa;Password=[REDACTED];Encrypt=yes\n"+
+				`Server=db;Uid=sa;Password="[REDACTED]";Encrypt=yes`+"\n"+
+				`Server=db;Uid=sa;Password="[REDACTED]";Encrypt=yes`+"\n"+
+				"Server=db;Uid=sa;Password='[REDACTED]';Encrypt=yes\n"+
+				"Server=db;Uid=sa;Password=[REDACTED];Encrypt=yes\n"+
+				"Driver={ODBC Driver 18};Server=db;Uid=sa;PWD=[REDACTED];Encrypt=yes",
+			false,
+		)
+		assertExactParity(
+			t,
+			"non_odbc_semicolon_passwords_still_masked_in_full",
+			"host=db.example user=reader password=first;Tail42 sslmode=require\n"+
+				"level=warn password=abc;def component=bq\n"+
+				"level=warn password=a;b=c component=bq\n"+
+				"user=alice password=sec;ret=123 component=bq\n"+
+				"host=web01 user=alice password=sec;ret=123 component=bq\n"+
+				"Password=SecretPass225;Server=db\n"+
+				"Server=db;Uid=sa password=sec;ret component=bq\n"+
+				"Forwarded: for=192.0.2.1;host=api.example;proto=https password=MyPass;word9 component=bq\n"+
+				"Server=db;Uid=sa password=sec;ret=123 component=bq\n"+
+				"Server=db;Uid=sa;Password=sec;ret component=bq\n"+
+				"Server = db ; Uid = sa ; Password = SecretPass225 ; Encrypt = yes\n"+
+				"Server=db;Uid=sa;Password=SecretPass225;User ID=sa\n"+
+				"Server=db;Uid=sa;Password=hello;not a conn key=123 component=bq\n",
+			"host=db.example user=reader password=[REDACTED] sslmode=require\n"+
+				"level=warn password=[REDACTED] component=bq\n"+
+				"level=warn password=[REDACTED] component=bq\n"+
+				"user=alice password=[REDACTED] component=bq\n"+
+				"host=web01 user=alice password=[REDACTED] component=bq\n"+
+				"Password=[REDACTED];Server=db\n"+
+				"Server=db;Uid=sa password=[REDACTED] component=bq\n"+
+				"Forwarded: for=192.0.2.1;host=api.example;proto=https password=[REDACTED] component=bq\n"+
+				"Server=db;Uid=sa password=[REDACTED] component=bq\n"+
+				"Server=db;Uid=sa;Password=[REDACTED] component=bq\n"+
+				"Server = db ; Uid = sa ; Password = [REDACTED] ; Encrypt = yes\n"+
+				"Server=db;Uid=sa;Password=[REDACTED];User ID=sa\n"+
+				"Server=db;Uid=sa;Password=[REDACTED] key=123 component=bq",
+			false,
+		)
+		assertExactParity(
+			t,
+			"json_connectionstring_trailing_semicolon_preserved",
+			`{"connectionString":"Server=db;Uid=sa;Password=SecretPass225;"}`+"\n",
+			`{"connectionString":"Server=db;Uid=sa;Password=[REDACTED];"}`,
+			true,
+		)
+		t.Run("semicolon_anchor_check_linear_scaling", func(t *testing.T) {
+			for _, pat := range []struct {
+				name   string
+				prefix string
+				unit   string
+				small  int
+				large  int
+			}{
+				{name: "password_many_semicolons", prefix: "password=", unit: "a;", small: 500, large: 4000},
+				{name: "repeated_password_semicolon_tokens", prefix: "", unit: "password=a;b ", small: 500, large: 4000},
+				{name: "repeated_quoted_semicolon_pairs", prefix: "", unit: `a="x";`, small: 500, large: 4000},
+				{name: "repeated_anchored_semicolon_runs", prefix: "", unit: "Server=db;Uid=sa ", small: 500, large: 4000},
+			} {
+				t.Run(pat.name, func(t *testing.T) {
+					smallIn := pat.prefix + strings.Repeat(pat.unit, pat.small) + "\n"
+					largeIn := pat.prefix + strings.Repeat(pat.unit, pat.large) + "\n"
+					_ = sanitizeCollectorDiagnosticsWithExporterID(smallIn, nil, nil)
+					s0 := time.Now()
+					_ = sanitizeCollectorDiagnosticsWithExporterID(smallIn, nil, nil)
+					durSmall := time.Since(s0)
+					l0 := time.Now()
+					_ = sanitizeCollectorDiagnosticsWithExporterID(largeIn, nil, nil)
+					durLarge := time.Since(l0)
+					t.Logf("%s scaling: %d=%v %d=%v", pat.name, pat.small, durSmall, pat.large, durLarge)
+					maxLinear := max(150*time.Millisecond, 24*durSmall)
+					if durLarge > maxLinear || durLarge > 3*time.Second {
+						t.Fatalf("%s 8x linear bound exceeded: small=%v large=%v (max=%v)", pat.name, durSmall, durLarge, maxLinear)
+					}
+				})
+			}
+		})
+	})
+
+	t.Run("single_quoted_libpq_password_with_spaces_no_stray_quote", func(t *testing.T) {
+		assertExactParity(
+			t,
+			"logfmt_and_standalone_single_quoted_libpq_spaces",
+			"password='several words here' sslmode=require\n"+
+				"host=db.example user=reader password='several words here' sslmode=require\n"+
+				`host=db.example user=reader password='a\'b c' sslmode=require`+"\n"+
+				"host = db.example user = reader password = 'several words' sslmode = require\n",
+			"password='[REDACTED]' sslmode=require\n"+
+				"host=db.example user=reader password='[REDACTED]' sslmode=require\n"+
+				"host=db.example user=reader password='[REDACTED]' sslmode=require\n"+
+				"host = db.example user = reader password = '[REDACTED]' sslmode = require",
+			false,
+		)
+		assertExactParity(
+			t,
+			"json_msg_single_quoted_libpq_spaces",
+			`{"msg":"password='several words here' sslmode=require"}`+"\n",
+			`{"msg":"password='[REDACTED]' sslmode=require"}`,
+			true,
+		)
+		assertExactParity(
+			t,
+			"json_msg_single_quoted_libpq_escaped_quote",
+			`{"msg":"host=db.example user=reader password='a\'b c' sslmode=require"}`+"\n",
+			`{"msg":"host=db.example user=reader password='[REDACTED]' sslmode=require"}`,
+			true,
+		)
+	})
+
+	t.Run("bare_http_request_lines_and_debug_wrappers", func(t *testing.T) {
+		bearerTok := strings.Join([]string{"eyJhbGciOiJFUzI1NiJ9", "eyJzdWIiOiJ1c2VyIn0", "sig_bare_225"}, ".")
+		apiKeyTok := strings.Join([]string{"ak", "test", "225", "abc123456789"}, "_")
+		assertExactParity(
+			t,
+			"bare_http_request_lines_secrets_and_benign_controls",
+			"GET /cb?password=SecretPass225 401\n"+
+				"POST /auth/otp/3G8X5Q2Z HTTP/1.1 200\n"+
+				"GET /verify?token=SecretTok225&code=123456 HTTP/1.1 403\n"+
+				"PUT /oauth/callback?access_token=SecretAcc225&state=ok HTTP/1.1 302\n"+
+				"GET /healthz?format=json 200\n"+
+				"POST /api/v1/metrics?limit=50 HTTP/1.1 200\n"+
+				"GET /auth/otp/status HTTP/1.1 200\n"+
+				"GET https://api.example/cb?password=SecretPass225 401\n"+
+				"GET http://alice:SecretPass225@api.example/path 401\n"+
+				"GET /webhooks/550e8400-e29b-41d4-a716-446655440000 401\n"+
+				"GET /webhooks/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1 403\n"+
+				"GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"GET http://[::1]:8080/cb?password=SecretPass225 401\n"+
+				"[GET http://[::1]:8080/cb?password=SecretPass225]\n"+
+				"GET http://[::1]:8080/healthz?format=json 200\n"+
+				"GET /cb?user[password]=SecretPass225&ok=1 401\n"+
+				"[GET /cb?user[password]=SecretPass225]\n"+
+				"[GET http://[::1/cb?password=SecretPass225]\n",
+			"GET /cb?password=[REDACTED] 401\n"+
+				"POST /auth/otp/[REDACTED] HTTP/1.1 200\n"+
+				"GET /verify?token=[REDACTED]&code=[REDACTED] HTTP/1.1 403\n"+
+				"PUT /oauth/callback?access_token=[REDACTED]&state=ok HTTP/1.1 302\n"+
+				"GET /healthz?format=json 200\n"+
+				"POST /api/v1/metrics?limit=50 HTTP/1.1 200\n"+
+				"GET /auth/otp/status HTTP/1.1 200\n"+
+				"GET https://api.example/cb?password=[REDACTED] 401\n"+
+				"GET http://alice:[REDACTED]@api.example/path 401\n"+
+				"GET /webhooks/[REDACTED] 401\n"+
+				"GET /webhooks/[REDACTED] HTTP/1.1 403\n"+
+				"GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"GET http://[::1]:8080/cb?password=[REDACTED] 401\n"+
+				"[GET http://[::1]:8080/cb?password=[REDACTED]]\n"+
+				"GET http://[::1]:8080/healthz?format=json 200\n"+
+				"GET /cb?user[password]=[REDACTED]&ok=1 401\n"+
+				"[GET /cb?user[password]=[REDACTED]]\n"+
+				"[GET http://[::1/cb?password=[REDACTED]]",
+			false,
+		)
+		assertExactParity(
+			t,
+			"json_msg_bare_http_request_line",
+			`{"msg":"GET /cb?password=SecretPass225 401"}`+"\n",
+			`{"msg":"GET /cb?password=[REDACTED] 401"}`,
+			true,
+		)
+		t.Run("standalone_single_line_without_colon_eq_or_c", func(t *testing.T) {
+			synthSK := strings.Join([]string{"sk", "live", "9988776655443322"}, "_")
+			for _, tc := range []struct {
+				name string
+				in   string
+				want string
+			}{
+				{
+					name: "post_otp_route",
+					in:   "POST /auth/otp/3G8X5Q2Z HTTP/1.1 200\n",
+					want: "POST /auth/otp/[REDACTED] HTTP/1.1 200",
+				},
+				{
+					name: "get_verify_numeric_code",
+					in:   "GET /verify/634275 200\n",
+					want: "GET /verify/[REDACTED] 200",
+				},
+				{
+					name: "bare_str_apikey",
+					in:   "Str(ApiKey " + synthSK + ")\n",
+					want: "Str([REDACTED])",
+				},
+				{
+					name: "bare_str_bearer",
+					in:   "Str(Bearer tok_9988776655443322)\n",
+					want: "Str(Bearer [REDACTED])",
+				},
+				{
+					name: "get_webhooks_uuid_401",
+					in:   "GET /webhooks/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1 401\n",
+					want: "GET /webhooks/[REDACTED] HTTP/1.1 401",
+				},
+			} {
+				assertExactParity(t, tc.name, tc.in, tc.want, false)
+			}
+		})
+		assertExactParity(
+			t,
+			"bare_debug_str_and_slice_auth_schemes_and_benign_controls",
+			"Str(Basic dXNlcjpwYXNz)\n"+
+				"Str(Bearer "+bearerTok+")\n"+
+				`Str(Digest username="alice", realm="api", nonce="abc", response="6629fae49393a05397450978507c4ef1")`+"\n"+
+				"Str(ApiKey "+apiKeyTok+")\n"+
+				"Str(AWS4-HMAC-SHA256 Credential="+strings.Join([]string{"AKIA", "TESTFIXTURE225EX"}, "")+"/20260101/us-east-1/s3/aws4_request, Signature=abcdef0123456789)\n"+
+				`Slice(["Basic dXNlcjpwYXNz"])`+"\n"+
+				`Slice(["Bearer `+bearerTok+`"])`+"\n"+
+				`Slice(["Basic dXNlcjpwYXNz", "ok"])`+"\n"+
+				"Str(hello world)\n"+
+				"Str(Basic info)\n"+
+				"Str(Basic authentication enabled)\n"+
+				`Slice(["ok", "ready"])`+"\n"+
+				`Slice(["Basic usage"])`+"\n"+
+				`Str(Digest realm="api", username="unclosed) benign="1"`+"\n",
+			"Str([REDACTED])\n"+
+				"Str(Bearer [REDACTED])\n"+
+				"Str([REDACTED])\n"+
+				"Str([REDACTED])\n"+
+				"Str([REDACTED])\n"+
+				`Slice(["[REDACTED]"])`+"\n"+
+				`Slice(["Bearer [REDACTED]"])`+"\n"+
+				`Slice(["[REDACTED]", "ok"])`+"\n"+
+				"Str(hello world)\n"+
+				"Str(Basic info)\n"+
+				"Str(Basic authentication enabled)\n"+
+				`Slice(["ok", "ready"])`+"\n"+
+				`Slice(["Basic usage"])`+"\n"+
+				`Str([REDACTED]) benign="1"`,
+			false,
+		)
+		t.Run("bare_debug_wrapper_linear_scaling", func(t *testing.T) {
+			for _, pat := range []struct {
+				name string
+				unit string
+			}{
+				{name: "unclosed_str_openers", unit: "Str(Basic "},
+				{name: "unclosed_slice_openers", unit: "Slice(["},
+			} {
+				t.Run(pat.name, func(t *testing.T) {
+					smallIn := strings.Repeat(pat.unit, 500) + "\n"
+					largeIn := strings.Repeat(pat.unit, 4000) + "\n"
+					_ = sanitizeCollectorDiagnosticsWithExporterID(smallIn, nil, nil)
+					s0 := time.Now()
+					_ = sanitizeCollectorDiagnosticsWithExporterID(smallIn, nil, nil)
+					durSmall := time.Since(s0)
+					l0 := time.Now()
+					_ = sanitizeCollectorDiagnosticsWithExporterID(largeIn, nil, nil)
+					durLarge := time.Since(l0)
+					maxLinear := max(150*time.Millisecond, 24*durSmall)
+					if durLarge > maxLinear || durLarge > 3*time.Second {
+						t.Fatalf("%s 8x linear bound exceeded: small=%v large=%v (max=%v)", pat.name, durSmall, durLarge, maxLinear)
+					}
+				})
+			}
+		})
+	})
+
+	t.Run("authorization_denied_preserves_following_http_method", func(t *testing.T) {
+		assertExactParity(
+			t,
+			"logfmt_authorization_denied_before_http_request_and_secret_controls",
+			"authorization=denied GET /verify?token=SecretTok225 403\n"+
+				"level=warn authorization=denied POST /cb?password=SecretPass225 401 component=bq\n"+
+				"level=warn authorization=denied PUT /auth/otp/3G8X5Q2Z 403 component=bq\n"+
+				"authorization=denied GET https://api.example/verify?token=SecretTok225 403\n"+
+				"authorization=denied GET http://[2001:db8::1]:8443/verify?token=SecretTok225 403\n"+
+				"level=warn authorization=denied SecretTok225Actual component=bq\n"+
+				"level=warn authorization=denied GET SecretTok225Actual component=bq\n"+
+				"level=warn authorization=denied GET tok_a,tok_b component=bq\n"+
+				"level=warn authorization=denied GET sec;ret component=bq\n"+
+				"level=warn authorization=denied GET tok_a,component=bq\n",
+			"authorization=[REDACTED] GET /verify?token=[REDACTED] 403\n"+
+				"level=warn authorization=[REDACTED] POST /cb?password=[REDACTED] 401 component=bq\n"+
+				"level=warn authorization=[REDACTED] PUT /auth/otp/[REDACTED] 403 component=bq\n"+
+				"authorization=[REDACTED] GET https://api.example/verify?token=[REDACTED] 403\n"+
+				"authorization=[REDACTED] GET http://[2001:db8::1]:8443/verify?token=[REDACTED] 403\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED],component=bq",
+			false,
+		)
+		assertExactParity(
+			t,
+			"json_msg_authorization_denied_before_http_request",
+			`{"msg":"authorization=denied GET /verify?token=SecretTok225 403"}`+"\n",
+			`{"msg":"authorization=[REDACTED] GET /verify?token=[REDACTED] 403"}`,
+			true,
+		)
+		assertExactParity(
+			t,
+			"json_msg_authorization_denied_non_request_get_secret_fail_closed",
+			`{"msg":"authorization=denied GET SecretTok225Actual component=bq"}`+"\n",
+			`{"msg":"authorization=[REDACTED] component=bq"}`,
+			true,
+		)
+		assertExactParity(
+			t,
+			"json_msg_authorization_denied_comma_token_fail_closed",
+			`{"msg":"authorization=denied GET tok_a,tok_b component=bq"}`+"\n",
+			`{"msg":"authorization=[REDACTED] component=bq"}`,
+			true,
+		)
+	})
+
+	t.Run("credentials_open_quoted_path_masks_untrusted_tail", func(t *testing.T) {
+		assertExactParity(
+			t,
+			"quoted_and_unquoted_credentials_open_with_tails_and_benign_controls",
+			`credentials: open "/tmp/secret.json": permission denied: secret_tail_225`+"\n"+
+				"credentials: open /tmp/secret.json: permission denied: secret_tail_225\n"+
+				`credentials: open "/tmp/secret.json": no such file or directory: /etc/other/key.json`+"\n"+
+				`credentials: open "/tmp/secret.json": no such file or directory`+"\n"+
+				`open "/tmp/benign.txt": permission denied: detail`+"\n",
+			`credentials: open "[REDACTED]": permission denied: [REDACTED]`+"\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				`credentials: open "[REDACTED]": no such file or directory: [REDACTED]`+"\n"+
+				`credentials: open "[REDACTED]": no such file or directory`+"\n"+
+				`open "/tmp/benign.txt": permission denied: detail`,
+			false,
+		)
+		assertExactParity(
+			t,
+			"json_credentials_open_quoted_path_masks_tail",
+			`{"error":"credentials: open \"/tmp/secret.json\": permission denied: secret_tail_225"}`+"\n",
+			`{"error":"credentials: open \"[REDACTED]\": permission denied: [REDACTED]"}`,
+			true,
+		)
+	})
+}
+
 var raceDetectorEnabled = func() bool {
 	bi, ok := debug.ReadBuildInfo()
 	if !ok {
