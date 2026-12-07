@@ -9500,6 +9500,19 @@ func evalPureMakeWordFunc(expr string, vars makeVarEnv, depth int, useUnresolved
 			}
 		}
 		return strings.Join(out, " "), true
+	case "firstword", "lastword":
+		val, ok := expandArg(rest)
+		if !ok {
+			return "", false
+		}
+		words := strings.Fields(val)
+		if len(words) == 0 {
+			return "", true
+		}
+		if head == "firstword" {
+			return words[0], true
+		}
+		return words[len(words)-1], true
 	case "filter", "filter-out":
 		parts := splitMakeTopLevelCommas(rest)
 		if len(parts) != 2 {
@@ -13210,7 +13223,20 @@ func substituteFrozenSingleDollarVarsMultiWithOverflow(line string, callArgs []s
 				if env != nil {
 					if evalRes, evalOK := evalPureMakeWordFunc(substExpr, env, depth+1, false); evalOK {
 						if useCLIPlaceholder && hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(line[i:j+1], env)) {
-							appendStr(frozenCLIPlaceholder)
+							placeholder := frozenCLIPlaceholder
+							if head == "addprefix" || head == "addsuffix" {
+								parts := splitMakeTopLevelCommas(strings.TrimLeft(substExpr[len(head):], " \t"))
+								if len(parts) == 2 && !hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(parts[0], env)) {
+									if affix, uA, ovA := expandMakeVarsChecked(parts[0], env, depth+1, false); !uA && !ovA && affix != "" && !strings.ContainsAny(affix, ":= \t") {
+										if head == "addprefix" {
+											placeholder = affix + frozenCLIPlaceholder
+										} else {
+											placeholder = frozenCLIPlaceholder + affix
+										}
+									}
+								}
+							}
+							appendStr(placeholder)
 						} else {
 							appendStr(evalRes)
 						}
@@ -16982,6 +17008,67 @@ func extractMakeEvalCandidateTexts(evalBody string) (candidates, generativeExprs
 	return candidates, generativeExprs
 }
 
+// makeGenExprMayEmitRuleSyntax reports whether a generative Make expression
+// from `extractMakeEvalCandidateTexts` (e.g. `shell ...`, `join ...`, `subst ...`)
+// may synthesize rule syntax (`:`) or, when `checkGOFLAGS` is true, GOFLAGS /
+// assignment syntax after expanding Make variables against active branch
+// environments and template definitions.
+func makeGenExprMayEmitRuleSyntax(gen string, branches []evalBranchSnapshot, envs []makeVarEnv, defs map[string]makeTemplateDef, overflow bool, checkGOFLAGS bool) bool {
+	if strings.HasPrefix(gen, "shell ") || strings.HasPrefix(gen, "shell\t") {
+		return true
+	}
+	matchesText := func(s string, hadDollar bool) bool {
+		if checkGOFLAGS {
+			return strings.Contains(s, "GOFLAGS") ||
+				((strings.Contains(s, "=") || strings.Contains(s, ":")) && hadDollar)
+		}
+		return strings.Contains(s, ":")
+	}
+	hasDollar := strings.Contains(gen, "$")
+	if matchesText(gen, hasDollar) {
+		return true
+	}
+	if !hasDollar {
+		return false
+	}
+	if overflow {
+		return true
+	}
+	checkInEnv := func(env makeVarEnv, brDefs map[string]makeTemplateDef) bool {
+		cands, ov := substituteFrozenSingleDollarVarsMultiWithOverflow(gen, nil, env, brDefs, false, 0)
+		if ov {
+			return true
+		}
+		for _, cand := range cands {
+			if matchesText(cand, true) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(branches) > 0 {
+		for _, br := range branches {
+			brDefs := br.defs
+			if len(brDefs) == 0 {
+				brDefs = defs
+			}
+			if checkInEnv(br.env, brDefs) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(envs) == 0 {
+		return true
+	}
+	for _, env := range envs {
+		if checkInEnv(env, defs) {
+			return true
+		}
+	}
+	return false
+}
+
 // substituteMakeCallArgs substitutes positional `$(1)`/`${1}`/`$1`..`$(9)`
 // parameters (after `$$` -> `$` normalization inside a `define` body) with the
 // corresponding arguments from a `$(call NAME,arg1,...)` invocation.
@@ -18489,9 +18576,16 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 				return true
 			}
 		}
+		genBranches := siteBranches
+		genEnvs := siteEnvs
+		genOv := siteOv
+		if baseBT != nil {
+			genBranches = baseBT.branches
+			genEnvs = baseBT.envs()
+			genOv = baseBT.overflow
+		}
 		for _, gen := range genExprs {
-			if strings.HasPrefix(gen, "shell ") || strings.HasPrefix(gen, "shell\t") ||
-				strings.Contains(gen, ":") {
+			if makeGenExprMayEmitRuleSyntax(gen, genBranches, genEnvs, siteDefs, genOv, false) {
 				return true
 			}
 		}
@@ -20264,8 +20358,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 				addLinesWithDepth(strings.Split(candText, "\n"), nil, false, siteBranches, siteEnvs, siteDefs, siteOv, depth+1)
 			}
 			for _, gen := range genExprs {
-				if strings.HasPrefix(gen, "shell ") || strings.HasPrefix(gen, "shell\t") ||
-					strings.Contains(gen, ":") {
+				if makeGenExprMayEmitRuleSyntax(gen, siteBranches, siteEnvs, siteDefs, siteOv, false) {
 					markDepthOverflow()
 					break
 				}
@@ -21536,9 +21629,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 			t2.steps += localBT.steps
 		}
 		for _, gen := range genExprs {
-			if strings.HasPrefix(gen, "shell ") || strings.HasPrefix(gen, "shell\t") ||
-				strings.Contains(gen, "GOFLAGS") ||
-				((strings.Contains(gen, "=") || strings.Contains(gen, ":")) && strings.Contains(gen, "$")) {
+			if makeGenExprMayEmitRuleSyntax(gen, baseBT.branches, baseBT.envs(), siteDefs, baseBT.overflow, true) {
 				return true
 			}
 		}
@@ -44771,6 +44862,67 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 				t.Errorf("depth-9 prereq edge in eval failed open in makefileSetsGOFLAGSForTarget")
 			}
 		})
+
+		// Regressions (failed open on 97faaae93be1): variable-supplied `:` / `=` / `GOFLAGS` inside genExprs.
+		t.Run("gen_join_colon_var_prereq_reject", func(t *testing.T) {
+			mf := "COLON := :\n$(eval $(join test,$(COLON) prep))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if !makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("gen_join_colon_var_prereq failed open in makefileSetsGOFLAGSForTarget")
+			}
+		})
+		t.Run("gen_join_colon_qmark_var_prereq_reject", func(t *testing.T) {
+			mf := "COLON ?= :\n$(eval $(join test,$(COLON) prep))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if !makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("gen_join_colon_qmark_var_prereq failed open in makefileSetsGOFLAGSForTarget")
+			}
+		})
+		t.Run("gen_join_colon_var_override_recipe_reject", func(t *testing.T) {
+			mf := "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nCOLON := :\nREC := ; @echo HIJACKED\n$(eval $(join test,$(COLON) $(REC)))\n"
+			if got, _ := makefileTargetRecipeLines(mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+				t.Errorf("gen_join_colon_var_override_recipe failed open: got=%v", got)
+			}
+		})
+		// Lock: variable-supplied `:` + GOFLAGS inside genExprs (also expands in makeGenExprMayEmitRuleSyntax).
+		t.Run("gen_join_colon_var_goflags_reject", func(t *testing.T) {
+			mf := "COLON := :\nFLAG := export GOFLAGS := -short\n$(eval $(join test,$(COLON) $(FLAG)))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if !makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("gen_join_colon_var_goflags failed open in makefileSetsGOFLAGSForTarget")
+			}
+		})
+
+		// Benign positive controls for generative Make expressions with variables (must stay accepted).
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "benign_addprefix_targets_nonoverride_safe",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nTARGETS := a b\n$(eval $(addprefix build/,$(TARGETS)): ; @true)\n",
+			},
+			{
+				name: "benign_addprefix_targets_override_safe",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TARGETS := a b\n$(eval $(addprefix build/,$(TARGETS)): ; @true)\n",
+			},
+			{
+				name: "benign_firstword_override_target_name_safe",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TARGET_NAME := lint\n$(eval $(firstword $(TARGET_NAME)): ; @true)\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if makefileSetsGOFLAGSForTarget(tc.mf, "test") {
+					t.Errorf("%s false-rejected GOFLAGS", tc.name)
+				}
+				if got, ok := makefileTargetRecipeLines(tc.mf, "test"); !ok || !makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+					t.Errorf("%s false-rejected recipe: ok=%v got=%v", tc.name, ok, got)
+				}
+			})
+		}
+		t.Run("benign_firstword_nonoverride_target_name_goflags_safe", func(t *testing.T) {
+			mf := "TARGET_NAME := lint\n$(eval $(firstword $(TARGET_NAME)): ; @true)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("benign_firstword_nonoverride_target_name_goflags_safe false-rejected GOFLAGS")
+			}
+		})
 	})
 
 	t.Run("real_repo_checks", func(t *testing.T) {
@@ -44814,10 +44966,22 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 				wantErr: true,
 			},
 			{
-				// Regression (failed open on 6475f4c53017).
+				// Lock (already failed closed via recipe-override check on 6475f4c53017; direct GOFLAGS regression is add_eval_body_gen_expr_prereq_edge_fails_closed_reject).
 				name:    "repo_plus_add_eval_body_gen_expr_prereq_edge_rejected",
 				append:  "\n$(eval $(join ci-quick,: )test)\nci-quick: export GOFLAGS := -short\n",
 				wantErr: true,
+			},
+			{
+				// Regression (failed open on 97faaae93be1).
+				name:    "repo_plus_gen_join_colon_var_override_recipe_rejected",
+				append:  "\nCOLON := :\nREC := ; @echo HIJACKED\n$(eval $(join test,$(COLON) $(REC)))\n",
+				wantErr: true,
+			},
+			{
+				// Regression (false-rejected on 97faaae93be1): benign $(eval $(addprefix build/,$(TARGETS)): ; @true) stays accepted on real repo Makefile.
+				name:    "repo_plus_benign_addprefix_targets_safe",
+				append:  "\nTARGETS := a b\n$(eval $(addprefix build/,$(TARGETS)): ; @true)\n",
+				wantErr: false,
 			},
 			{
 				// Lock: non-concrete foreach subst ref with benign `_check` suffix stays accepted on real repo Makefile.
