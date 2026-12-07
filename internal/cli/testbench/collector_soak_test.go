@@ -79063,12 +79063,48 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 			"non_odbc_semicolon_passwords_still_masked_in_full",
 			"host=db.example user=reader password=first;Tail42 sslmode=require\n"+
 				"level=warn password=abc;def component=bq\n"+
-				"level=warn password=a;b=c component=bq\n",
+				"level=warn password=a;b=c component=bq\n"+
+				"user=alice password=sec;ret=123 component=bq\n"+
+				"host=web01 user=alice password=sec;ret=123 component=bq\n"+
+				"Password=SecretPass225;Server=db\n",
 			"host=db.example user=reader password=[REDACTED] sslmode=require\n"+
 				"level=warn password=[REDACTED] component=bq\n"+
-				"level=warn password=[REDACTED] component=bq",
+				"level=warn password=[REDACTED] component=bq\n"+
+				"user=alice password=[REDACTED] component=bq\n"+
+				"host=web01 user=alice password=[REDACTED] component=bq\n"+
+				"Password=[REDACTED];Server=db",
 			false,
 		)
+		t.Run("semicolon_anchor_check_linear_scaling", func(t *testing.T) {
+			for _, pat := range []struct {
+				name   string
+				prefix string
+				unit   string
+				small  int
+				large  int
+			}{
+				{name: "password_many_semicolons", prefix: "password=", unit: "a;", small: 500, large: 4000},
+				{name: "repeated_password_semicolon_tokens", prefix: "", unit: "password=a;b ", small: 500, large: 4000},
+				{name: "repeated_quoted_semicolon_pairs", prefix: "", unit: `a="x";`, small: 500, large: 4000},
+			} {
+				t.Run(pat.name, func(t *testing.T) {
+					smallIn := pat.prefix + strings.Repeat(pat.unit, pat.small) + "\n"
+					largeIn := pat.prefix + strings.Repeat(pat.unit, pat.large) + "\n"
+					_ = sanitizeCollectorDiagnosticsWithExporterID(smallIn, nil, nil)
+					s0 := time.Now()
+					_ = sanitizeCollectorDiagnosticsWithExporterID(smallIn, nil, nil)
+					durSmall := time.Since(s0)
+					l0 := time.Now()
+					_ = sanitizeCollectorDiagnosticsWithExporterID(largeIn, nil, nil)
+					durLarge := time.Since(l0)
+					t.Logf("%s scaling: %d=%v %d=%v", pat.name, pat.small, durSmall, pat.large, durLarge)
+					maxLinear := max(150*time.Millisecond, 24*durSmall)
+					if durLarge > maxLinear || durLarge > 3*time.Second {
+						t.Fatalf("%s 8x linear bound exceeded: small=%v large=%v (max=%v)", pat.name, durSmall, durLarge, maxLinear)
+					}
+				})
+			}
+		})
 	})
 
 	t.Run("single_quoted_libpq_password_with_spaces_no_stray_quote", func(t *testing.T) {
@@ -79113,14 +79149,24 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				"PUT /oauth/callback?access_token=SecretAcc225&state=ok HTTP/1.1 302\n"+
 				"GET /healthz?format=json 200\n"+
 				"POST /api/v1/metrics?limit=50 HTTP/1.1 200\n"+
-				"GET /auth/otp/status HTTP/1.1 200\n",
+				"GET /auth/otp/status HTTP/1.1 200\n"+
+				"GET https://api.example/cb?password=SecretPass225 401\n"+
+				"GET http://alice:SecretPass225@api.example/path 401\n"+
+				"GET /webhooks/550e8400-e29b-41d4-a716-446655440000 401\n"+
+				"GET /webhooks/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1 403\n"+
+				"GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n",
 			"GET /cb?password=[REDACTED] 401\n"+
 				"POST /auth/otp/[REDACTED] HTTP/1.1 200\n"+
 				"GET /verify?token=[REDACTED]&code=[REDACTED] HTTP/1.1 403\n"+
 				"PUT /oauth/callback?access_token=[REDACTED]&state=ok HTTP/1.1 302\n"+
 				"GET /healthz?format=json 200\n"+
 				"POST /api/v1/metrics?limit=50 HTTP/1.1 200\n"+
-				"GET /auth/otp/status HTTP/1.1 200",
+				"GET /auth/otp/status HTTP/1.1 200\n"+
+				"GET https://api.example/cb?password=[REDACTED] 401\n"+
+				"GET http://alice:[REDACTED]@api.example/path 401\n"+
+				"GET /webhooks/[REDACTED] 401\n"+
+				"GET /webhooks/[REDACTED] HTTP/1.1 403\n"+
+				"GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200",
 			false,
 		)
 		assertExactParity(
@@ -79145,7 +79191,8 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				"Str(Basic info)\n"+
 				"Str(Basic authentication enabled)\n"+
 				`Slice(["ok", "ready"])`+"\n"+
-				`Slice(["Basic usage"])`+"\n",
+				`Slice(["Basic usage"])`+"\n"+
+				`Str(Digest realm="api", username="unclosed) benign="1"`+"\n",
 			"Str([REDACTED])\n"+
 				"Str(Bearer [REDACTED])\n"+
 				"Str([REDACTED])\n"+
@@ -79158,7 +79205,8 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				"Str(Basic info)\n"+
 				"Str(Basic authentication enabled)\n"+
 				`Slice(["ok", "ready"])`+"\n"+
-				`Slice(["Basic usage"])`,
+				`Slice(["Basic usage"])`+"\n"+
+				`Str([REDACTED]) benign="1"`,
 			false,
 		)
 		t.Run("bare_debug_wrapper_linear_scaling", func(t *testing.T) {
@@ -79195,10 +79243,14 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 			"authorization=denied GET /verify?token=SecretTok225 403\n"+
 				"level=warn authorization=denied POST /cb?password=SecretPass225 401 component=bq\n"+
 				"level=warn authorization=denied PUT /auth/otp/3G8X5Q2Z 403 component=bq\n"+
-				"level=warn authorization=denied SecretTok225Actual component=bq\n",
+				"authorization=denied GET https://api.example/verify?token=SecretTok225 403\n"+
+				"level=warn authorization=denied SecretTok225Actual component=bq\n"+
+				"level=warn authorization=denied GET SecretTok225Actual component=bq\n",
 			"authorization=[REDACTED] GET /verify?token=[REDACTED] 403\n"+
 				"level=warn authorization=[REDACTED] POST /cb?password=[REDACTED] 401 component=bq\n"+
 				"level=warn authorization=[REDACTED] PUT /auth/otp/[REDACTED] 403 component=bq\n"+
+				"authorization=[REDACTED] GET https://api.example/verify?token=[REDACTED] 403\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] component=bq",
 			false,
 		)
@@ -79207,6 +79259,13 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 			"json_msg_authorization_denied_before_http_request",
 			`{"msg":"authorization=denied GET /verify?token=SecretTok225 403"}`+"\n",
 			`{"msg":"authorization=[REDACTED] GET /verify?token=[REDACTED] 403"}`,
+			true,
+		)
+		assertExactParity(
+			t,
+			"json_msg_authorization_denied_non_request_get_secret_fail_closed",
+			`{"msg":"authorization=denied GET SecretTok225Actual component=bq"}`+"\n",
+			`{"msg":"authorization=[REDACTED] component=bq"}`,
 			true,
 		)
 	})

@@ -21243,6 +21243,7 @@ type logfmtCredEvalState struct {
 	bareTokensCtx          bareTokensLineContext
 	authCapCtx             int8 // 0=uncomputed, 1=false, 2=true
 	digestAuthCtx          int8 // 0=uncomputed, 1=false, 2=true
+	semiConnAnchorCtx      int8 // 0=uncomputed, 1=false, 2=true
 	lastKeyValid           bool
 	lastKey                string
 	lastKeyClass           logfmtKeyClassFlags
@@ -21258,6 +21259,17 @@ func (s *logfmtCredEvalState) hasDigestAuthContext() bool {
 		}
 	}
 	return s.digestAuthCtx == 2
+}
+
+func (s *logfmtCredEvalState) hasSemicolonConnStringAnchor() bool {
+	if s.semiConnAnchorCtx == 0 {
+		if hasSemicolonConnStringAnchorInLine(s.line) {
+			s.semiConnAnchorCtx = 2
+		} else {
+			s.semiConnAnchorCtx = 1
+		}
+	}
+	return s.semiConnAnchorCtx == 2
 }
 
 func hasLineDigestAuthContext(line string) bool {
@@ -24969,12 +24981,56 @@ func startsWithBareHTTPMethodPath(s string, pos int) bool {
 	for ws < len(s) && (s[ws] == ' ' || s[ws] == '\t') {
 		ws++
 	}
-	return ws > end && ws < len(s) && s[ws] == '/'
+	return ws > end && ws < len(s) && (s[ws] == '/' || hasHTTPURLPrefixFold(s[ws:]))
+}
+
+func isBareHTTPAuthStatusAfterTarget(line string, targetEnd int) bool {
+	p := targetEnd
+	for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
+		p++
+	}
+	if p == targetEnd || p >= len(line) {
+		return false
+	}
+	// Skip optional HTTP version token (e.g. "HTTP/1.1", "HTTP/2").
+	if p+5 <= len(line) && strings.EqualFold(line[p:p+5], "HTTP/") {
+		vEnd := p + 5
+		for vEnd < len(line) && line[vEnd] != ' ' && line[vEnd] != '\t' && line[vEnd] != '\r' && line[vEnd] != '\n' {
+			vEnd++
+		}
+		wsStart := vEnd
+		for vEnd < len(line) && (line[vEnd] == ' ' || line[vEnd] == '\t') {
+			vEnd++
+		}
+		if vEnd == wsStart || vEnd >= len(line) {
+			return false
+		}
+		p = vEnd
+	}
+	if p+3 > len(line) {
+		return false
+	}
+	code := line[p : p+3]
+	if code != "401" && code != "403" {
+		return false
+	}
+	return p+3 == len(line) || !isASCIIAlnum(line[p+3])
 }
 
 func appendBareHTTPRequestTargetSpans(line string, lineOffset int, appendSpan func(start, end int)) {
 	if strings.IndexByte(line, '/') < 0 {
 		return
+	}
+	lineAuthCtx := int8(0)
+	hasLineAuthCtx := func() bool {
+		if lineAuthCtx == 0 {
+			if hasLineAuthOrCapabilityContext(line) {
+				lineAuthCtx = 2
+			} else {
+				lineAuthCtx = 1
+			}
+		}
+		return lineAuthCtx == 2
 	}
 	for pos := 0; pos < len(line); {
 		rel := strings.IndexByte(line[pos:], '/')
@@ -24983,10 +25039,25 @@ func appendBareHTTPRequestTargetSpans(line string, lineOffset int, appendSpan fu
 		}
 		slashIdx := pos + rel
 		pos = slashIdx + 1
-		if slashIdx == 0 || (line[slashIdx-1] != ' ' && line[slashIdx-1] != '\t') {
+		targetStart := -1
+		switch {
+		case slashIdx > 0 && (line[slashIdx-1] == ' ' || line[slashIdx-1] == '\t'):
+			targetStart = slashIdx
+		case slashIdx >= 5 && line[slashIdx-1] == ':' && slashIdx+1 < len(line) && line[slashIdx+1] == '/':
+			schemeStart := -1
+			if slashIdx >= 6 && strings.EqualFold(line[slashIdx-6:slashIdx+2], "https://") {
+				schemeStart = slashIdx - 6
+			} else if strings.EqualFold(line[slashIdx-5:slashIdx+2], "http://") {
+				schemeStart = slashIdx - 5
+			}
+			if schemeStart > 0 && (line[schemeStart-1] == ' ' || line[schemeStart-1] == '\t') {
+				targetStart = schemeStart
+			}
+		}
+		if targetStart < 0 {
 			continue
 		}
-		mEnd := slashIdx - 1
+		mEnd := targetStart - 1
 		for mEnd > 0 && (line[mEnd-1] == ' ' || line[mEnd-1] == '\t') {
 			mEnd--
 		}
@@ -25005,7 +25076,7 @@ func appendBareHTTPRequestTargetSpans(line string, lineOffset int, appendSpan fu
 				continue
 			}
 		}
-		targetEnd := slashIdx
+		targetEnd := targetStart
 		for targetEnd < len(line) {
 			c := line[targetEnd]
 			if c == '[' {
@@ -25042,8 +25113,9 @@ func appendBareHTTPRequestTargetSpans(line string, lineOffset int, appendSpan fu
 			}
 			targetEnd++
 		}
-		if targetEnd > slashIdx {
-			appendSensitiveURLQueryParamSpansWithOpts(line[slashIdx:targetEnd], lineOffset+slashIdx, 0, 0, false, appendSpan)
+		if targetEnd > targetStart {
+			allowAmbiguousOpaque := isBareHTTPAuthStatusAfterTarget(line, targetEnd) || hasLineAuthCtx()
+			appendSensitiveURLQueryParamSpansWithOpts(line[targetStart:targetEnd], lineOffset+targetStart, 0, 0, allowAmbiguousOpaque, appendSpan)
 			pos = targetEnd
 		}
 	}
@@ -25160,7 +25232,7 @@ func collectBareDebugAuthWrapperSpansInLine(line string, lineOffset int, enclosi
 	}
 	eol := stripSingleTrailingCR(line, len(line))
 	var spans []diagSpan
-	nextCloseParen := -1
+	nextCloseParen := -2
 	nextStrIdx := -1
 	nextSliceIdx := -1
 	for pos := 0; pos < eol; {
@@ -25202,8 +25274,15 @@ func collectBareDebugAuthWrapperSpansInLine(line string, lineOffset int, enclosi
 		if !isSlice {
 			innerStart := idx + len("Str(")
 			innerEnd := eol
-			if closeParen := findNextCloseParenCached(line, innerStart, eol, &nextCloseParen); closeParen >= 0 {
-				innerEnd = closeParen
+			if nextCloseParen == -2 || (nextCloseParen >= 0 && nextCloseParen < innerStart) {
+				if rel := strings.IndexByte(line[innerStart:eol], ')'); rel >= 0 {
+					nextCloseParen = innerStart + rel
+				} else {
+					nextCloseParen = -1
+				}
+			}
+			if nextCloseParen >= innerStart {
+				innerEnd = nextCloseParen
 			}
 			// Advance nextStrIdx monotonically past innerStart so repeated unclosed
 			// Str( openers stay strictly O(N) without rescanning for absent Slice([.
@@ -25287,7 +25366,53 @@ func collectBareDebugAuthWrapperSpansInLine(line string, lineOffset int, enclosi
 	return spans
 }
 
+func extendNonKVTokensToNextLogfmtKV(s string, start int) int {
+	end := start
+	pos := start
+	for pos < len(s) {
+		wsStart := pos
+		for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
+			pos++
+		}
+		if pos == wsStart || pos >= len(s) || isTrailingLineCR(s, pos) {
+			break
+		}
+		b := s[pos]
+		if b == '"' || b == '\'' || b == '\\' || b == ')' || b == '}' || b == ']' || b == ';' || b == ',' {
+			break
+		}
+		if looksLikeFollowingLogfmtKV(s, pos) || startsWithBareHTTPMethodPath(s, pos) {
+			break
+		}
+		tokEnd := pos
+		for tokEnd < len(s) {
+			c := s[tokEnd]
+			if c == ' ' || c == '\t' || c == '"' || c == '\'' || c == '\\' ||
+				c == ')' || c == '}' || c == ']' || c == ';' || c == ',' || isTrailingLineCR(s, tokEnd) {
+				break
+			}
+			tokEnd++
+		}
+		if tokEnd <= pos {
+			break
+		}
+		// Stop before a subsequent HTTP header label (e.g. "User-Agent: otelcol").
+		if s[tokEnd-1] == ':' {
+			break
+		}
+		end = tokEnd
+		pos = tokEnd
+	}
+	return end
+}
+
 func scanLogfmtUnquotedFieldEndWithFlags(line string, valStart int, keyFlags logfmtKeyClassFlags) (vEnd, nextIdx int, commaConsumed bool) {
+	return scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line, valStart, keyFlags, func() bool {
+		return hasSemicolonConnStringAnchorInLine(line)
+	})
+}
+
+func scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line string, valStart int, keyFlags logfmtKeyClassFlags, hasSemiAnchor func() bool) (vEnd, nextIdx int, commaConsumed bool) {
 	if isDataURIPrefix(line[valStart:]) {
 		return scanDataURITokenEnd(line, valStart)
 	}
@@ -25329,7 +25454,7 @@ func scanLogfmtUnquotedFieldEndWithFlags(line string, valStart int, keyFlags log
 						!isTrailingBase64PaddingEqAt(line, k2) && isExplicitStandaloneCredentialLogfmtKey(line[restStart:k2]) {
 						return j, j + 1, true
 					}
-				} else if hasSemicolonConnStringAnchorInLine(line) &&
+				} else if hasSemiAnchor != nil && hasSemiAnchor() &&
 					(restStart >= len(line) || isTrailingLineCR(line, restStart) || hasConnStringKVAfterSemicolon(line, restStart)) {
 					return j, j + 1, true
 				}
@@ -25363,6 +25488,11 @@ func scanLogfmtUnquotedFieldEndWithFlags(line string, valStart int, keyFlags log
 			if afterWS < len(line) && !isTrailingLineCR(line, afterWS) && !startsWithBareHTTPMethodPath(line, afterWS) {
 				if extEnd, extNext, extComma, sawAuthParam, tokenCount, _ := scanHTTPAuthSchemePayloadEndWithMeta(line, valStart, j); extEnd > j {
 					if sawAuthParam || (tokenCount == 1 && (looksLikeColonHTTPAuthSingleTokenPayload(line, j, extEnd, false) || !isBenignLogfmtProseSchemeOperand(line, j, extEnd))) {
+						if !sawAuthParam && !extComma {
+							if fullEnd := extendNonKVTokensToNextLogfmtKV(line, extEnd); fullEnd > extEnd {
+								return fullEnd, fullEnd, false
+							}
+						}
 						return extEnd, extNext, extComma
 					}
 					if !sawAuthParam && !extComma && tokenCount == 1 {
@@ -27019,15 +27149,25 @@ func isConnStringAnchorKeyLow(kLow string) bool {
 }
 
 func hasSemicolonConnStringAnchorInLine(line string) bool {
-	if strings.IndexByte(line, ';') < 0 && !containsASCIIFold(line, `\u003b`) {
+	if strings.IndexByte(line, ';') < 0 {
 		return false
 	}
-	if strings.IndexByte(line, '=') < 0 && !containsASCIIFold(line, `\u003d`) {
+	if strings.IndexByte(line, '=') < 0 {
 		return false
 	}
+	precededBySemi := false
 	for i := 0; i < len(line); {
-		for i < len(line) && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\n' || line[i] == ';') {
-			i++
+		for i < len(line) {
+			switch line[i] {
+			case ' ', '\t', '\r', '\n':
+				i++
+				continue
+			case ';':
+				precededBySemi = true
+				i++
+				continue
+			}
+			break
 		}
 		if i >= len(line) {
 			break
@@ -27045,25 +27185,108 @@ func hasSemicolonConnStringAnchorInLine(line string) bool {
 				break
 			}
 		}
-		if eqPos > kStart {
-			rawKey := strings.TrimSpace(line[kStart:eqPos])
-			if qRel := strings.LastIndexAny(rawKey, `"'`); qRel >= 0 && qRel+1 < len(rawKey) {
-				rawKey = strings.TrimSpace(rawKey[qRel+1:])
-			}
-			if isConnStringAnchorKeyLow(strings.ToLower(rawKey)) {
-				return true
-			}
-			// Advance past this segment to the next semicolon.
-			i = eqPos + 1
-			for i < len(line) && line[i] != ';' {
-				i++
+		if eqPos <= kStart {
+			if semiPos < len(line) {
+				precededBySemi = line[semiPos] == ';'
+				i = semiPos + 1
+			} else {
+				break
 			}
 			continue
 		}
-		if semiPos < len(line) {
-			i = semiPos + 1
-		} else {
-			break
+		rawKey := strings.TrimSpace(line[kStart:eqPos])
+		if qRel := strings.LastIndexAny(rawKey, `"'`); qRel >= 0 && qRel+1 < len(rawKey) {
+			rawKey = strings.TrimSpace(rawKey[qRel+1:])
+		}
+		isAnchor := isConnStringAnchorKeyLow(strings.ToLower(rawKey))
+		// Scan the value to determine whether this pair is genuinely semicolon-delimited
+		// (immediately preceded by ';' or directly terminated by ';' without an intervening
+		// space-separated logfmt k=v pair).
+		vPos := eqPos + 1
+		for vPos < len(line) && (line[vPos] == ' ' || line[vPos] == '\t') {
+			vPos++
+		}
+		p := vPos
+		nextKVStart := -1
+		if p < len(line) {
+			switch line[p] {
+			case '{':
+				p++
+				for p < len(line) && line[p] != '\r' && line[p] != '\n' {
+					if line[p] == '}' {
+						if p+1 < len(line) && line[p+1] == '}' {
+							p += 2
+							continue
+						}
+						p++
+						break
+					}
+					p++
+				}
+			case '"':
+				p++
+				for p < len(line) && line[p] != '\r' && line[p] != '\n' {
+					if line[p] == '"' {
+						if p+1 < len(line) && line[p+1] == '"' {
+							p += 2
+							continue
+						}
+						p++
+						break
+					}
+					if line[p] == '\\' && p+1 < len(line) {
+						p += 2
+						continue
+					}
+					p++
+				}
+			case '\'':
+				p++
+				for p < len(line) && line[p] != '\r' && line[p] != '\n' {
+					if line[p] == '\'' {
+						if p+1 < len(line) && line[p+1] == '\'' {
+							p += 2
+							continue
+						}
+						p++
+						break
+					}
+					if line[p] == '\\' && p+1 < len(line) {
+						p += 2
+						continue
+					}
+					p++
+				}
+			}
+		}
+		for p < len(line) && line[p] != ';' && line[p] != '\r' && line[p] != '\n' {
+			if line[p] == ' ' || line[p] == '\t' {
+				q := p + 1
+				for q < len(line) && (line[q] == ' ' || line[q] == '\t') {
+					q++
+				}
+				if q < len(line) && looksLikeFollowingLogfmtKV(line, q) {
+					nextKVStart = q
+					break
+				}
+				p = q
+				continue
+			}
+			p++
+		}
+		terminatedBySemi := nextKVStart < 0 && p < len(line) && line[p] == ';'
+		if isAnchor && (precededBySemi || terminatedBySemi) {
+			return true
+		}
+		switch {
+		case nextKVStart >= 0:
+			precededBySemi = false
+			i = nextKVStart
+		case p < len(line) && line[p] == ';':
+			precededBySemi = true
+			i = p + 1
+		default:
+			return false
 		}
 	}
 	return false
@@ -30030,7 +30253,7 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 		if valStart < len(line) && line[valStart] == '"' {
 			rel := scanUnescapedQuoteOrEOL(line[valStart+1:])
 			closeQ := valStart + 1 + rel
-			if closeQ < len(line) && closeQ+1 < len(line) && (line[closeQ+1] == '"' || line[closeQ+1] == ';') && hasSemicolonConnStringAnchorInLine(line) {
+			if closeQ < len(line) && closeQ+1 < len(line) && (line[closeQ+1] == '"' || line[closeQ+1] == ';') && st.hasSemicolonConnStringAnchor() {
 				// Support ADO.NET doubled quotes (`Password="my""secret";Encrypt=yes`) in standalone semicolon connection strings.
 				for closeQ < len(line) && closeQ+1 < len(line) && line[closeQ+1] == '"' {
 					nextRel := scanUnescapedQuoteOrEOL(line[closeQ+2:])
@@ -30091,7 +30314,7 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 					(closeQ+1 >= eol || line[closeQ+1] == ' ' || line[closeQ+1] == '\t' || line[closeQ+1] == ',' || line[closeQ+1] == ';')
 				if isJDBCOrSQLServer || isSingleQuotedConnStr || isSingleQuotedCredVal {
 					st.evalQuotedField(key, valStart, closeQ)
-					if isSingleQuotedCredVal && closeQ+1 < eol && line[closeQ+1] == ';' && hasSemicolonConnStringAnchorInLine(line) {
+					if isSingleQuotedCredVal && closeQ+1 < eol && line[closeQ+1] == ';' && st.hasSemicolonConnStringAnchor() {
 						i = min(eol, closeQ+2)
 					} else {
 						i = min(eol, closeQ+1)
@@ -30190,7 +30413,7 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 				continue
 			}
 		}
-		vEnd, nextIdx, commaConsumed := scanLogfmtUnquotedFieldEndWithFlags(line, valStart, keyFlags)
+		vEnd, nextIdx, commaConsumed := scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line, valStart, keyFlags, st.hasSemicolonConnStringAnchor)
 		val := line[valStart:vEnd]
 		st.evalUnquotedField(key, valStart, vEnd, keyFlags)
 		if strings.ContainsAny(val, `"{}\`) {
@@ -36301,6 +36524,11 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 						if extEnd, _, extComma, sawAuthParam, tokenCount, _ := scanHTTPAuthSchemePayloadEndWithMeta(inner, valStart, j); extEnd > j {
 							if sawAuthParam || (tokenCount == 1 && (looksLikeColonHTTPAuthSingleTokenPayload(inner, j, extEnd, false) || !isBenignLogfmtProseSchemeOperand(inner, j, extEnd))) {
 								vEnd = extEnd
+								if !sawAuthParam && !extComma {
+									if fullEnd := extendNonKVTokensToNextLogfmtKV(inner, extEnd); fullEnd > extEnd {
+										vEnd = fullEnd
+									}
+								}
 							} else if !sawAuthParam && !extComma && tokenCount == 1 {
 								if trailEnd, ok := scanTrailingCredentialAfterSafeAuthToken(inner, extEnd); ok {
 									vEnd = trailEnd

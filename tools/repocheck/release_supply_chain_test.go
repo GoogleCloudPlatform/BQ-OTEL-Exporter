@@ -21623,10 +21623,38 @@ func TestReleaseWorkflowsUseFullSHAPins(t *testing.T) {
 	}
 }
 
+func workflowOnHasPullRequestTarget(on any) bool {
+	switch v := on.(type) {
+	case string:
+		return strings.EqualFold(strings.TrimSpace(v), "pull_request_target")
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok && strings.EqualFold(strings.TrimSpace(s), "pull_request_target") {
+				return true
+			}
+		}
+	case map[string]any:
+		for k := range v {
+			if strings.EqualFold(strings.TrimSpace(k), "pull_request_target") {
+				return true
+			}
+		}
+	case map[any]any:
+		for k := range v {
+			if s, ok := k.(string); ok && strings.EqualFold(strings.TrimSpace(s), "pull_request_target") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func checkTestbenchParityWorkflowContract(raw string) error {
 	var wf struct {
+		On          any               `yaml:"on"`
 		Permissions map[string]string `yaml:"permissions"`
 		Jobs        map[string]struct {
+			Uses        string            `yaml:"uses"`
 			Permissions map[string]string `yaml:"permissions"`
 			Steps       []struct {
 				Name string         `yaml:"name"`
@@ -21638,6 +21666,9 @@ func checkTestbenchParityWorkflowContract(raw string) error {
 	}
 	if err := yaml.Unmarshal([]byte(raw), &wf); err != nil {
 		return fmt.Errorf("unmarshaling workflow: %w", err)
+	}
+	if workflowOnHasPullRequestTarget(wf.On) {
+		return fmt.Errorf("workflow must not trigger on pull_request_target")
 	}
 	if len(wf.Permissions) != 1 || wf.Permissions["contents"] != "read" {
 		return fmt.Errorf("top-level permissions = %v, want strictly {contents: read}", wf.Permissions)
@@ -21654,18 +21685,25 @@ func checkTestbenchParityWorkflowContract(raw string) error {
 				return fmt.Errorf("job %s grants non-read permission %s: %s", jobName, scope, level)
 			}
 		}
+		if jobUses := strings.TrimSpace(job.Uses); jobUses != "" {
+			usesCount++
+			if !fullSHARef.MatchString(jobUses) {
+				return fmt.Errorf("job %s reusable workflow uses %q which is not pinned to a full 40-char commit SHA", jobName, jobUses)
+			}
+		}
 		for i, step := range job.Steps {
 			if strings.Contains(step.Run, "${{") {
 				return fmt.Errorf("job %s step %d interpolates ${{ into a run block", jobName, i)
 			}
-			if step.Uses == "" {
+			stepUses := strings.TrimSpace(step.Uses)
+			if stepUses == "" {
 				continue
 			}
 			usesCount++
-			if !fullSHARef.MatchString(step.Uses) {
-				return fmt.Errorf("job %s step %d uses %q which is not pinned to a full 40-char commit SHA", jobName, i, step.Uses)
+			if !fullSHARef.MatchString(stepUses) {
+				return fmt.Errorf("job %s step %d uses %q which is not pinned to a full 40-char commit SHA", jobName, i, stepUses)
 			}
-			if strings.HasPrefix(step.Uses, "actions/checkout@") {
+			if strings.HasPrefix(strings.ToLower(stepUses), "actions/checkout@") {
 				sawCheckout = true
 				pc, ok := step.With["persist-credentials"]
 				if !ok {
@@ -21688,8 +21726,8 @@ func checkTestbenchParityWorkflowContract(raw string) error {
 
 // TestTestbenchParityWorkflowSupplyChainContract enforces full 40-char commit
 // SHA action pins, read-only least-privilege permissions, persist-credentials:
-// false on checkout, and zero ${{ interpolation in run: blocks for
-// .github/workflows/testbench-parity.yml.
+// false on checkout, no pull_request_target triggers, and zero ${{
+// interpolation in run: blocks for .github/workflows/testbench-parity.yml.
 func TestTestbenchParityWorkflowSupplyChainContract(t *testing.T) {
 	raw := testsupport.ReadRepoText(t, ".github/workflows/testbench-parity.yml")
 	if err := checkTestbenchParityWorkflowContract(raw); err != nil {
@@ -21714,6 +21752,23 @@ func TestTestbenchParityWorkflowSupplyChainContract(t *testing.T) {
 		{
 			name: "persist_credentials_true_rejected",
 			wf:   strings.Replace(raw, "persist-credentials: false", "persist-credentials: true", 1),
+		},
+		{
+			name: "uppercase_checkout_persist_credentials_true_rejected",
+			wf: strings.Replace(
+				strings.Replace(raw, "actions/checkout@", "Actions/Checkout@", 1),
+				"persist-credentials: false",
+				"persist-credentials: true",
+				1,
+			),
+		},
+		{
+			name: "reusable_workflow_floating_ref_rejected",
+			wf:   raw + "\n  reusable:\n    uses: org/repo/.github/workflows/helper.yml@main\n",
+		},
+		{
+			name: "pull_request_target_rejected",
+			wf:   strings.Replace(raw, "pull_request:", "pull_request_target:", 1),
 		},
 		{
 			name: "run_template_interpolation_rejected",
