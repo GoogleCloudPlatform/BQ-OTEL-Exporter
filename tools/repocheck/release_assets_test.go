@@ -17031,12 +17031,44 @@ func extractMakeEvalCandidateTexts(evalBody string) (candidates, generativeExprs
 	return candidates, generativeExprs
 }
 
+// makeEvalTextAllGenSublinesHaveOuterRuleColon reports whether eb contains at
+// least one non-recipe, non-assignment subline with a Make variable/function
+// reference AND every such subline has a genuine outer rule-header colon
+// (outside `#` comments, `;` inline recipes, and `:=`/`::=`/`=` assignments).
+func makeEvalTextAllGenSublinesHaveOuterRuleColon(eb string) bool {
+	sawGenSubline := false
+	for _, rawSub := range strings.Split(eb, "\n") {
+		if strings.HasPrefix(rawSub, "\t") {
+			continue
+		}
+		sub := stripUnescapedMakeComment(rawSub)
+		if sub == "" || (!strings.Contains(sub, "$(") && !strings.Contains(sub, "${")) {
+			continue
+		}
+		if aName, _, _, _, isAssign := parseMakeGlobalVarAssign(sub); isAssign && aName != "GOFLAGS" && !strings.Contains(aName, "$") {
+			sawGenSubline = true
+			continue
+		}
+		sawGenSubline = true
+		cIdx := findUnescapedMakeColon(sub)
+		hasRuleColon := cIdx > 0 &&
+			!containsUnescapedCharOutsideMakeVars(sub[:cIdx], '=') &&
+			!containsUnescapedCharOutsideMakeVars(sub[:cIdx], ';') &&
+			!strings.HasPrefix(sub[cIdx+1:], "=") &&
+			!strings.HasPrefix(sub[cIdx+1:], ":=")
+		if !hasRuleColon {
+			return false
+		}
+	}
+	return sawGenSubline
+}
+
 // makeGenExprMayEmitRuleSyntax reports whether a generative Make expression
 // from `extractMakeEvalCandidateTexts` (e.g. `shell ...`, `join ...`, `subst ...`)
 // may synthesize rule syntax (`:`) or, when `checkGOFLAGS` is true, GOFLAGS /
 // assignment syntax after expanding Make variables against active branch
 // environments and template definitions.
-func makeGenExprMayEmitRuleSyntax(gen string, branches []evalBranchSnapshot, envs []makeVarEnv, defs map[string]makeTemplateDef, overflow bool, checkGOFLAGS bool, outerHasColon bool) bool {
+func makeGenExprMayEmitRuleSyntax(gen string, branches []evalBranchSnapshot, envs []makeVarEnv, defs map[string]makeTemplateDef, overflow bool, checkGOFLAGS bool, outerHasRuleColon bool) bool {
 	if strings.HasPrefix(gen, "shell ") || strings.HasPrefix(gen, "shell\t") {
 		return true
 	}
@@ -17062,7 +17094,8 @@ func makeGenExprMayEmitRuleSyntax(gen string, branches []evalBranchSnapshot, env
 		fnName == "wordlist" || fnName == "firstword" || fnName == "lastword" ||
 		fnName == "sort" || fnName == "strip"
 	checkCLIPlaceholder := fnName == "join" || fnName == "subst" || fnName == "patsubst" ||
-		(isWordSelector && (!outerHasColon || (checkGOFLAGS && (fnName == "filter" || fnName == "filter-out" || fnName == "wordlist" || fnName == "sort" || fnName == "strip"))))
+		((isWordSelector || fnName == "addprefix" || fnName == "addsuffix") && !outerHasRuleColon) ||
+		(isWordSelector && checkGOFLAGS && (fnName == "filter" || fnName == "filter-out" || fnName == "wordlist" || fnName == "sort" || fnName == "strip"))
 	checkInEnv := func(env makeVarEnv, brDefs map[string]makeTemplateDef) bool {
 		cands, ov := substituteFrozenSingleDollarVarsMultiWithOverflow(gen, nil, env, brDefs, false, 0)
 		if ov {
@@ -18539,6 +18572,19 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 					}
 					targets, doubleColon, inlineRecipe, hasInlineRecipe, _, _, ok := parseMakefileTargetHeaderWithState(candLine)
 					if !ok {
+						trimmedCand := stripUnescapedMakeComment(candLine)
+						if trimmedCand != "" && (strings.Contains(trimmedCand, "$(") || strings.Contains(trimmedCand, "${")) {
+							if _, _, _, _, isA := parseMakeGlobalVarAssign(trimmedCand); !isA {
+								if _, lineGenExprs := extractMakeEvalCandidateTexts(trimmedCand); len(lineGenExprs) > 0 {
+									lineOuterColon := makeEvalTextAllGenSublinesHaveOuterRuleColon(trimmedCand)
+									for _, gen := range lineGenExprs {
+										if makeGenExprMayEmitRuleSyntax(gen, bt.branches, curEnvs, siteDefs, bt.overflow, false, lineOuterColon) {
+											return true
+										}
+									}
+								}
+							}
+						}
 						continue
 					}
 					sawAnyRuleHeader = true
@@ -18624,9 +18670,9 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 			genEnvs = baseBT.envs()
 			genOv = baseBT.overflow
 		}
-		outerHasColon := strings.Contains(eb, ":")
+		outerHasRuleColon := makeEvalTextAllGenSublinesHaveOuterRuleColon(eb)
 		for _, gen := range genExprs {
-			if makeGenExprMayEmitRuleSyntax(gen, genBranches, genEnvs, siteDefs, genOv, false, outerHasColon) {
+			if makeGenExprMayEmitRuleSyntax(gen, genBranches, genEnvs, siteDefs, genOv, false, outerHasRuleColon) {
 				return true
 			}
 		}
@@ -20398,9 +20444,9 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 			for _, candText := range candTexts {
 				addLinesWithDepth(strings.Split(candText, "\n"), nil, false, siteBranches, siteEnvs, siteDefs, siteOv, depth+1)
 			}
-			outerHasColon := strings.Contains(eb, ":")
+			outerHasRuleColon := makeEvalTextAllGenSublinesHaveOuterRuleColon(eb)
 			for _, gen := range genExprs {
-				if makeGenExprMayEmitRuleSyntax(gen, siteBranches, siteEnvs, siteDefs, siteOv, false, outerHasColon) {
+				if makeGenExprMayEmitRuleSyntax(gen, siteBranches, siteEnvs, siteDefs, siteOv, false, outerHasRuleColon) {
 					markDepthOverflow()
 					break
 				}
@@ -21670,9 +21716,9 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 			}
 			t2.steps += localBT.steps
 		}
-		outerHasColon := strings.Contains(eb, ":")
+		outerHasRuleColon := makeEvalTextAllGenSublinesHaveOuterRuleColon(eb)
 		for _, gen := range genExprs {
-			if makeGenExprMayEmitRuleSyntax(gen, baseBT.branches, baseBT.envs(), siteDefs, baseBT.overflow, true, outerHasColon) {
+			if makeGenExprMayEmitRuleSyntax(gen, baseBT.branches, baseBT.envs(), siteDefs, baseBT.overflow, true, outerHasRuleColon) {
 				return true
 			}
 		}
@@ -44955,6 +45001,11 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 				name: "gen_filter_undef_var_prereq_reject",
 				mf:   "$(eval $(filter %,$(UNDEF)) prep)\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
+			{
+				// Regression (failed open on 220443fedbe6): `:=` decoy must not mask missing outer rule colon on firstword.
+				name: "gen_firstword_undef_goflags_colon_eq_decoy_reject",
+				mf:   "$(eval $(firstword $(UNDEF)) export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
@@ -44999,6 +45050,26 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 				name: "patsubst_trailing_comma_in_body_override_recipe_reject",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ndefine BODY\n$$(patsubst te%,te%,test: ; @printf '%s,%s\\n' HI JACKED)\nendef\n$(eval $(BODY))\n",
 			},
+			{
+				// Regression (failed open on 220443fedbe6): `#` comment colon decoy must not suppress CLI check.
+				name: "gen_firstword_undef_comment_colon_decoy_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(firstword $(UNDEF)) ; @echo HIJACKED # note: x)\n",
+			},
+			{
+				// Regression (failed open on 220443fedbe6): `;` recipe colon-eq decoy must not suppress CLI check.
+				name: "gen_firstword_undef_recipe_colon_eq_decoy_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(firstword $(UNDEF)) ; @x:=1; echo HIJACKED)\n",
+			},
+			{
+				// Regression (failed open on 220443fedbe6): addprefix without outer rule colon must check CLI placeholders.
+				name: "gen_addprefix_undef_colon_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(addprefix test,$(UNDEF)) ; @echo HIJACKED)\n",
+			},
+			{
+				// Regression (failed open on 220443fedbe6): multi-line BODY with line-1 rule decoy and line-2 firstword undef.
+				name: "gen_multiline_decoy_body_firstword_undef_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ndefine BODY\nfoo: ; @true\n$$(firstword $$(UNDEF)) ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if got, _ := makefileTargetRecipeLines(tc.mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
@@ -45006,6 +45077,24 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 				}
 			})
 		}
+
+		// Direct unit pin on makeEvalTextAllGenSublinesHaveOuterRuleColon across single-line decoys and multi-line bodies.
+		t.Run("make_eval_text_outer_rule_colon_unit_checks", func(t *testing.T) {
+			if !makeEvalTextAllGenSublinesHaveOuterRuleColon("$(addprefix build/,$(TARGETS)): ; @true") {
+				t.Errorf("expected true for genuine outer rule colon")
+			}
+			for _, decoy := range []string{
+				"$(firstword $(UNDEF)) ; @echo HIJACKED # note: x",
+				"$(firstword $(UNDEF)) ; @x:=1; echo HIJACKED",
+				"$(addprefix test,$(UNDEF)) ; @echo HIJACKED",
+				"$(firstword $(UNDEF)) export GOFLAGS := -short",
+				"foo: ; @true\n$(firstword $(UNDEF)) ; @echo HIJACKED",
+			} {
+				if makeEvalTextAllGenSublinesHaveOuterRuleColon(decoy) {
+					t.Errorf("makeEvalTextAllGenSublinesHaveOuterRuleColon(%q) = true, want false", decoy)
+				}
+			}
+		})
 
 		// Benign positive controls for generative Make expressions with variables (must stay accepted).
 		for _, tc := range []struct {
@@ -45126,6 +45215,24 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 				// Regression (failed open on 8dcb05632072).
 				name:    "repo_plus_subst_trailing_comma_in_body_override_recipe_rejected",
 				append:  "\ndefine BODY\n$$(subst X,st,teX: ; @printf '%s,%s\\n' HI JACKED)\nendef\n$(eval $(BODY))\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 220443fedbe6).
+				name:    "repo_plus_gen_firstword_comment_colon_decoy_rejected",
+				append:  "\n$(eval $(firstword $(UNDEF)) ; @echo HIJACKED # note: x)\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 220443fedbe6).
+				name:    "repo_plus_gen_addprefix_undef_colon_rejected",
+				append:  "\n$(eval $(addprefix test,$(UNDEF)) ; @echo HIJACKED)\n",
+				wantErr: true,
+			},
+			{
+				// Lock (already rejected on real repo Makefile on 220443fedbe6; direct recipe-override regression is gen_multiline_decoy_body_firstword_undef_override_recipe_reject).
+				name:    "repo_plus_gen_multiline_decoy_body_rejected",
+				append:  "\ndefine BODY\nfoo: ; @true\n$$(firstword $$(UNDEF)) ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
 				wantErr: true,
 			},
 			{
