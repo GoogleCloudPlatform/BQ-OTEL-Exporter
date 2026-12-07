@@ -25089,7 +25089,7 @@ func appendBareHTTPRequestTargetSpans(line string, lineOffset int, appendSpan fu
 		isAbsURL := targetStart < slashIdx
 		authStart := slashIdx + 2
 		inAuthority := isAbsURL
-		inIPv6Bracket := false
+		bracketDepth := 0
 		targetEnd := targetStart
 		for targetEnd < len(line) {
 			c := line[targetEnd]
@@ -25101,22 +25101,26 @@ func appendBareHTTPRequestTargetSpans(line string, lineOffset int, appendSpan fu
 				case strings.HasPrefix(line[targetEnd:], "[REDACTED]"):
 					targetEnd += len("[REDACTED]")
 					continue
-				case inAuthority && targetEnd >= authStart && !inIPv6Bracket:
-					inIPv6Bracket = true
+				default:
+					bracketDepth++
 					targetEnd++
 					continue
 				}
 			}
-			if c == ']' && inIPv6Bracket {
-				inIPv6Bracket = false
-				targetEnd++
-				continue
+			if c == ']' {
+				if bracketDepth > 0 {
+					bracketDepth--
+					targetEnd++
+					continue
+				}
+				break
 			}
-			if inAuthority && !inIPv6Bracket && targetEnd >= authStart && (c == '/' || c == '?' || c == '#') {
+			if inAuthority && targetEnd >= authStart && (c == '/' || c == '?' || c == '#') {
 				inAuthority = false
+				bracketDepth = 0
 			}
 			if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '"' || c == '\'' ||
-				c == ')' || c == ']' || c == '}' {
+				c == ')' || c == '}' {
 				break
 			}
 			if c == '\\' {
@@ -27948,8 +27952,37 @@ func appendConnectionStringKVSecretSpans(val string, baseOff int, appendSpan fun
 				p := vStart
 				nextOverride := -1
 				for p < len(val) {
-					if matchConnStringSemiAt(val, p) > 0 || val[p] == '\r' || val[p] == '\n' {
+					if val[p] == '\r' || val[p] == '\n' {
 						break
+					}
+					if sLen := matchConnStringSemiAt(val, p); sLen > 0 {
+						if !isConnStringSecretKey(rawKey) {
+							break
+						}
+						afterSemi := p + sLen
+						for afterSemi < len(val) && (val[afterSemi] == ' ' || val[afterSemi] == '\t') {
+							afterSemi++
+						}
+						shouldBreakSemi := afterSemi >= len(val) ||
+							val[afterSemi] == '\r' || val[afterSemi] == '\n' ||
+							val[afterSemi] == '"' || val[afterSemi] == '\'' ||
+							val[afterSemi] == '}' || val[afterSemi] == ']' ||
+							matchConnStringSemiAt(val, afterSemi) > 0 ||
+							hasConnStringKVAfterSemicolon(val, afterSemi)
+						if !shouldBreakSemi && val[afterSemi] == '\\' && outerQuote == '"' && outerQuoteBS > 0 {
+							bs := 0
+							for afterSemi+bs < len(val) && val[afterSemi+bs] == '\\' {
+								bs++
+							}
+							if afterSemi+bs < len(val) && val[afterSemi+bs] == '"' && isConnStringEscapedQuoteClose(bs, outerQuoteBS) {
+								shouldBreakSemi = true
+							}
+						}
+						if shouldBreakSemi {
+							break
+						}
+						p += sLen
+						continue
 					}
 					if val[p] == '"' {
 						if outerQuote == '"' && outerQuoteBS == 0 {

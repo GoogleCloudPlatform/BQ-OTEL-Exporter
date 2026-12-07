@@ -79072,7 +79072,8 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				"Server=db;Uid=sa password=sec;ret=123 component=bq\n"+
 				"Server=db;Uid=sa;Password=sec;ret component=bq\n"+
 				"Server = db ; Uid = sa ; Password = SecretPass225 ; Encrypt = yes\n"+
-				"Server=db;Uid=sa;Password=SecretPass225;User ID=sa\n",
+				"Server=db;Uid=sa;Password=SecretPass225;User ID=sa\n"+
+				"Server=db;Uid=sa;Password=hello;not a conn key=123 component=bq\n",
 			"host=db.example user=reader password=[REDACTED] sslmode=require\n"+
 				"level=warn password=[REDACTED] component=bq\n"+
 				"level=warn password=[REDACTED] component=bq\n"+
@@ -79084,8 +79085,16 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				"Server=db;Uid=sa password=[REDACTED] component=bq\n"+
 				"Server=db;Uid=sa;Password=[REDACTED] component=bq\n"+
 				"Server = db ; Uid = sa ; Password = [REDACTED] ; Encrypt = yes\n"+
-				"Server=db;Uid=sa;Password=[REDACTED];User ID=sa",
+				"Server=db;Uid=sa;Password=[REDACTED];User ID=sa\n"+
+				"Server=db;Uid=sa;Password=[REDACTED] key=123 component=bq",
 			false,
+		)
+		assertExactParity(
+			t,
+			"json_connectionstring_trailing_semicolon_preserved",
+			`{"connectionString":"Server=db;Uid=sa;Password=SecretPass225;"}`+"\n",
+			`{"connectionString":"Server=db;Uid=sa;Password=[REDACTED];"}`,
+			true,
 		)
 		t.Run("semicolon_anchor_check_linear_scaling", func(t *testing.T) {
 			for _, pat := range []struct {
@@ -79170,7 +79179,10 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				"GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"GET http://[::1]:8080/cb?password=SecretPass225 401\n"+
 				"[GET http://[::1]:8080/cb?password=SecretPass225]\n"+
-				"GET http://[::1]:8080/healthz?format=json 200\n",
+				"GET http://[::1]:8080/healthz?format=json 200\n"+
+				"GET /cb?user[password]=SecretPass225&ok=1 401\n"+
+				"[GET /cb?user[password]=SecretPass225]\n"+
+				"[GET http://[::1/cb?password=SecretPass225]\n",
 			"GET /cb?password=[REDACTED] 401\n"+
 				"POST /auth/otp/[REDACTED] HTTP/1.1 200\n"+
 				"GET /verify?token=[REDACTED]&code=[REDACTED] HTTP/1.1 403\n"+
@@ -79185,7 +79197,10 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				"GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"GET http://[::1]:8080/cb?password=[REDACTED] 401\n"+
 				"[GET http://[::1]:8080/cb?password=[REDACTED]]\n"+
-				"GET http://[::1]:8080/healthz?format=json 200",
+				"GET http://[::1]:8080/healthz?format=json 200\n"+
+				"GET /cb?user[password]=[REDACTED]&ok=1 401\n"+
+				"[GET /cb?user[password]=[REDACTED]]\n"+
+				"[GET http://[::1/cb?password=[REDACTED]]",
 			false,
 		)
 		assertExactParity(
