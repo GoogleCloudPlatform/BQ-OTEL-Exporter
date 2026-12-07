@@ -25025,6 +25025,16 @@ func isPlainLowercaseProseWord(tok string) bool {
 	}
 }
 
+func isSafeStatusOrRetryDigits(s string) bool {
+	if len(s) == 0 || !isAllASCIIDigitsStr(s) {
+		return false
+	}
+	if len(s) > 1 && s[0] == '0' {
+		return false
+	}
+	return len(s) <= 2 || (len(s) == 3 && s[0] >= '1' && s[0] <= '5')
+}
+
 func isSafeAuthDenialProseToken(tok string) bool {
 	if isPlainLowercaseProseWord(tok) {
 		return true
@@ -25033,7 +25043,7 @@ func isSafeAuthDenialProseToken(tok string) bool {
 	case "IAM", "GCP", "API", "RPC", "GRPC", "HTTP", "HTTPS", "SQL", "RBAC", "ACL", "BQ":
 		return true
 	}
-	return len(tok) >= 1 && len(tok) <= 4 && isAllASCIIDigitsStr(tok)
+	return isSafeStatusOrRetryDigits(tok)
 }
 
 func hasFollowingPlainLowercaseProseWord(line string, after int) bool {
@@ -30937,7 +30947,10 @@ func isSafeShortLowercaseIdentifier(v string) bool {
 			return false
 		}
 	}
-	if strings.Contains(v, "..") || hasDisallowedCredentialFileExt(v) || hasSecretTokenPrefix(v) {
+	if strings.Contains(v, "..") || hasDisallowedCredentialFileExt(v) || hasSecretTokenPrefix(v) ||
+		strings.Contains(v, "secret") || strings.Contains(v, "passwd") || strings.Contains(v, "password") ||
+		strings.Contains(v, "passphrase") || strings.Contains(v, "token") || strings.Contains(v, "apikey") ||
+		strings.Contains(v, "privatekey") {
 		return false
 	}
 	return len(v) < 8 || !isLowerHexToken(v)
@@ -30968,7 +30981,7 @@ func isSafePathErrorTrailingLogfmtKV(k, v string) bool {
 		}
 	case "status", "code", "http_status", "status_code", "grpc_code",
 		"retry", "retries", "retry_count", "attempt", "attempts":
-		if len(v) >= 1 && len(v) <= 4 && isAllASCIIDigitsStr(v) {
+		if isSafeStatusOrRetryDigits(v) {
 			return true
 		}
 		switch strings.ToLower(v) {

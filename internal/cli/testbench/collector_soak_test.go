@@ -79530,6 +79530,8 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"level=warn authorization=denied user not permitted to access bigquery dataset component=bq\n"+
 				"level=warn authorization=denied failed because IAM service returned 403 component=bq\n"+
 				"level=warn authorization=denied user not permitted 634275 component=bq\n"+
+				"level=warn authorization=denied user not permitted 4827 component=bq\n"+
+				"level=warn authorization=denied invalid code 0482 component=bq\n"+
 				"level=warn authorization=denied GET SecretTok273Actual component=bq\n"+
 				"level=warn authorization=denied GET tok_a,tok_b component=bq\n"+
 				"level=warn authorization=denied GET sec;ret component=bq\n"+
@@ -79553,6 +79555,8 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"level=warn authorization=[REDACTED] actor not allowed component=bq\n"+
 				"level=warn authorization=[REDACTED] user not permitted to access bigquery dataset component=bq\n"+
 				"level=warn authorization=[REDACTED] failed because IAM service returned 403 component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] component=bq\n"+
@@ -79611,7 +79615,13 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"credentials: open /tmp/secret.json: permission denied: detail reason=ZZSECRET273\n"+
 				"credentials: open /tmp/secret.json: permission denied: detail status=ZZSECRET273\n"+
 				"credentials: open /tmp/secret.json: permission denied: detail host=ZZSECRET273\n"+
-				"credentials: open /tmp/secret.json: permission denied: detail component=ZZSECRET273\n",
+				"credentials: open /tmp/secret.json: permission denied: detail component=ZZSECRET273\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail code=0482 component=bq\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail code=4827 component=bq\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail status=403 component=bq\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail component=mypassphrase\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail service=my_secret_value component=bq\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail service=bigquery_exporter component=otel-collector\n",
 			"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq\n"+
 				`credentials: open "[REDACTED]": permission denied: [REDACTED] component=bq`+"\n"+
 				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
@@ -79628,7 +79638,13 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
 				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
 				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
-				"credentials: open [REDACTED]: permission denied: [REDACTED]",
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED] status=403 component=bq\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED] service=bigquery_exporter component=otel-collector",
 			false,
 		)
 	})
