@@ -79483,7 +79483,19 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"authorization=ok GET /share/links/0123456789abcdef01234567 200\n"+
 				"authorization=ok GET /s/v1/550e8400-e29b-41d4-a716-446655440000 404\n"+
 				"authorization=ok GET /webhooks/v2/550e8400-e29b-41d4-a716-446655440000 404\n"+
-				"authorization=ok GET /api/v1/items/0123456789abcdef01234567 404\n",
+				"authorization=ok GET /api/v1/items/0123456789abcdef01234567 404\n"+
+				"authorization=ok GET /download-file/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /file-download/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /signed-download/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /share-link/0123456789abcdef01234567 200\n"+
+				"authorization=ok GET /public-share/550e8400-e29b-41d4-a716-446655440000 404\n"+
+				"authorization=ok GET /shared-file/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /webhook-callback/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /file_download/v2/550e8400-e29b-41d4-a716-446655440000 404\n"+
+				"authorization=ok GET /go/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /profile/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /filetype/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api/go/items/550e8400-e29b-41d4-a716-446655440000 200\n",
 			"auth=ok GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"oauth_client=ready GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1 200\n"+
 				"authorization=[REDACTED] GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
@@ -79504,7 +79516,19 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"authorization=[REDACTED] GET /share/links/[REDACTED] 200\n"+
 				"authorization=[REDACTED] GET /s/v1/[REDACTED] 404\n"+
 				"authorization=[REDACTED] GET /webhooks/[REDACTED] 404\n"+
-				"authorization=[REDACTED] GET /api/v1/items/0123456789abcdef01234567 404",
+				"authorization=[REDACTED] GET /api/v1/items/0123456789abcdef01234567 404\n"+
+				"authorization=[REDACTED] GET /download-file/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /file-download/v1/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /signed-download/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /share-link/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /public-share/[REDACTED] 404\n"+
+				"authorization=[REDACTED] GET /shared-file/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /webhook-callback/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /file_download/v2/[REDACTED] 404\n"+
+				"authorization=[REDACTED] GET /go/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /profile/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /filetype/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /api/go/items/550e8400-e29b-41d4-a716-446655440000 200",
 			false,
 		)
 		assertExactParity(
@@ -79518,6 +79542,8 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"Str(Basic Password)\n"+
 				"Str(Basic Secret)\n"+
 				"Str(Basic Qwertyuiopasdfgh)\n"+
+				"Str(Basic Sunshine)\n"+
+				"Str(Basic Qwertyuiop)\n"+
 				"Str(Basic dXNlcjpwYXNz)\n"+
 				`Slice(["Basic dXNlcjpwYXNz"])`+"\n"+
 				"Str(Basic YWRtaW46c2VjcmV0)\n",
@@ -79526,6 +79552,8 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				`Slice(["Basic Settings"])`+"\n"+
 				"Str(Basic Configuration)\n"+
 				"Str(Basic Documentation)\n"+
+				"Str([REDACTED])\n"+
+				"Str([REDACTED])\n"+
 				"Str([REDACTED])\n"+
 				"Str([REDACTED])\n"+
 				"Str([REDACTED])\n"+
@@ -79547,6 +79575,10 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"level=warn authorization=denied missing key component=bq\n"+
 				"level=warn authorization=denied missing key SecretTok273 component=bq\n"+
 				"level=warn authorization=denied missing key mypassphrase component=bq\n"+
+				"level=warn authorization=denied user not permitted on project my-prod-project component=bq\n"+
+				"level=warn authorization=denied user not permitted on project my-secret-token component=bq\n"+
+				"level=warn authorization=denied user not permitted on project mypassphrase component=bq\n"+
+				"level=warn authorization=denied user not permitted my-prod-project component=bq\n"+
 				"level=warn authorization=denied user not permitted 634275 component=bq\n"+
 				"level=warn authorization=denied user not permitted 4827 component=bq\n"+
 				"level=warn authorization=denied invalid code 0482 component=bq\n"+
@@ -79575,6 +79607,10 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"level=warn authorization=[REDACTED] failed because IAM service returned 403 component=bq\n"+
 				"level=warn authorization=[REDACTED] caller does not have permission to use bigquery component=bq\n"+
 				"level=warn authorization=[REDACTED] missing key component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] user not permitted on project my-prod-project component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] component=bq\n"+
@@ -79673,6 +79709,23 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq",
 			false,
 		)
+	})
+
+	t.Run("scan_logfmt_unquoted_direct_key_start_resolution", func(t *testing.T) {
+		logfmtLine := "level=warn password=sec;host=db.example component=bq"
+		valStart := strings.Index(logfmtLine, "password=") + len("password=")
+		vEnd, _, _ := scanLogfmtUnquotedFieldEndWithFlags(logfmtLine, valStart, logfmtKeyExplicitCred)
+		wantEnd := strings.Index(logfmtLine, " component=bq")
+		if vEnd != wantEnd {
+			t.Fatalf("logfmt direct scan vEnd = %d (%q), want %d (%q)", vEnd, logfmtLine[valStart:vEnd], wantEnd, logfmtLine[valStart:wantEnd])
+		}
+		odbcLine := "Server=db;Uid=sa;Password=SecretPass273;Encrypt=yes"
+		odbcValStart := strings.Index(odbcLine, "Password=") + len("Password=")
+		odbcEnd, _, _ := scanLogfmtUnquotedFieldEndWithFlags(odbcLine, odbcValStart, logfmtKeyExplicitCred)
+		wantODBCEnd := strings.Index(odbcLine, ";Encrypt=yes")
+		if odbcEnd != wantODBCEnd {
+			t.Fatalf("odbc direct scan vEnd = %d (%q), want %d (%q)", odbcEnd, odbcLine[odbcValStart:odbcEnd], wantODBCEnd, odbcLine[odbcValStart:wantODBCEnd])
+		}
 	})
 
 	t.Run("nil_state_scan_logfmt_unquoted_linear_scaling", func(t *testing.T) {

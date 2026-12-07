@@ -16055,22 +16055,42 @@ func isStrictLowerHexID(s string) bool {
 	return true
 }
 
-func isSensitiveOrCapabilityRouteSegment(segLow string) bool {
-	switch segLow {
+func isCapabilityRouteWord(wordLow string) bool {
+	switch wordLow {
 	case "auth", "otp", "totp", "hotp", "token", "tokens", "secret", "secrets",
 		"key", "keys", "session", "sessions", "login", "oauth", "oauth2",
 		"reset", "verify", "invite", "invitations", "magic",
 		"download", "downloads", "share", "shares", "shared", "file", "files",
 		"hook", "hooks", "webhook", "webhooks", "callback", "callbacks",
-		"short", "s", "r", "go":
+		"short":
 		return true
 	default:
 		return false
 	}
 }
 
-func isBenignNonAuthPathResourceID(seg, prevSegLow string, seenCapabilityOrAuthPrefix bool) bool {
-	if seenCapabilityOrAuthPrefix || isSensitiveOrCapabilityRouteSegment(prevSegLow) {
+func isSensitiveOrCapabilityRouteSegmentAt(segLow string, segIdx int) bool {
+	if segIdx == 0 && (segLow == "s" || segLow == "r" || segLow == "go") {
+		return true
+	}
+	if isCapabilityRouteWord(segLow) {
+		return true
+	}
+	if !strings.ContainsAny(segLow, "-_") {
+		return false
+	}
+	for _, part := range strings.FieldsFunc(segLow, func(r rune) bool {
+		return r == '-' || r == '_'
+	}) {
+		if isCapabilityRouteWord(part) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBenignNonAuthPathResourceID(seg string, seenCapabilityOrAuthPrefix bool) bool {
+	if seenCapabilityOrAuthPrefix {
 		return false
 	}
 	return isStandardUUIDLower(strings.ToLower(seg)) || isStrictLowerHexID(seg)
@@ -16092,7 +16112,7 @@ func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque, exemp
 	}
 	sensitiveActionDepth := 0
 	seenCapabilityOrAuthPrefix := false
-	prevSegLow := ""
+	segIdx := 0
 	for i := 1; i < len(path); {
 		j := i
 		for j < len(path) && path[j] != '/' {
@@ -16120,14 +16140,14 @@ func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque, exemp
 					sensitiveActionDepth = 3
 					seenCapabilityOrAuthPrefix = true
 				} else if isOpaquePathCapabilitySegmentOnRoute(baseSeg, allowAmbiguousOpaque, onSensitiveRoute) {
-					if !exemptNonAuthBenignID || onSensitiveRoute || !isBenignNonAuthPathResourceID(baseSeg, prevSegLow, seenCapabilityOrAuthPrefix) {
+					if !exemptNonAuthBenignID || onSensitiveRoute || !isBenignNonAuthPathResourceID(baseSeg, seenCapabilityOrAuthPrefix) {
 						emit(i, i+baseEnd)
 					}
 				}
-				if isSensitiveOrCapabilityRouteSegment(baseLow) {
+				if isSensitiveOrCapabilityRouteSegmentAt(baseLow, segIdx) {
 					seenCapabilityOrAuthPrefix = true
 				}
-				prevSegLow = baseLow
+				segIdx++
 			}
 		}
 		i = j + 1
@@ -25082,7 +25102,23 @@ func hasFollowingPlainLowercaseProseWord(line string, after int) bool {
 	return isSafeAuthDenialProseToken(strings.TrimRight(line[p:end], ".,;!?"))
 }
 
+func isAuthDenialResourceNounLow(low string) bool {
+	switch low {
+	case "project", "dataset", "table", "bucket", "topic", "subscription",
+		"service", "cluster", "instance", "region", "zone", "folder",
+		"org", "organization", "pipeline", "collector", "exporter",
+		"role", "policy":
+		return true
+	default:
+		return false
+	}
+}
+
 func allRemainingNonKVTokensPlainProse(s string, start int) bool {
+	return allRemainingNonKVTokensPlainProseWithPrev(s, start, "")
+}
+
+func allRemainingNonKVTokensPlainProseWithPrev(s string, start int, prevWordLow string) bool {
 	pos := start
 	for pos < len(s) {
 		for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
@@ -25098,6 +25134,7 @@ func allRemainingNonKVTokensPlainProse(s string, start int) bool {
 		if b == '(' {
 			if nextPos, ok := matchBenignParenthesizedAuthProseKV(s, pos); ok {
 				pos = nextPos
+				prevWordLow = ""
 				continue
 			}
 			return false
@@ -25141,12 +25178,17 @@ func allRemainingNonKVTokensPlainProse(s string, start int) bool {
 		if tok == "" {
 			return false
 		}
+		isSafeResourceID := isAuthDenialResourceNounLow(prevWordLow) &&
+			strings.ContainsAny(tok, "-_") &&
+			isSafeShortLowercaseIdentifier(tok)
 		if !isSafeAuthDenialProseToken(tok) &&
+			!isSafeResourceID &&
 			!isVersionedServiceIdentifier(tok) &&
 			!isDiagnosticEndpointOrAddrPort(tok) &&
 			!isBenignSingleHTTPURLToken(tok) {
 			return false
 		}
+		prevWordLow = strings.ToLower(tok)
 		pos = tokEnd
 	}
 	return true
@@ -25160,12 +25202,12 @@ func isBenignLogfmtProseSchemeOperand(line string, start, end int) bool {
 	if _, quoted := unwrapHTTPAuthQuoteToken(tok); quoted {
 		return false
 	}
-	if isSafeAuthDenialProseToken(tok) && hasFollowingPlainLowercaseProseWord(line, end) {
-		return allRemainingNonKVTokensPlainProse(line, end)
-	}
 	low := strings.ToLower(tok)
+	if isSafeAuthDenialProseToken(tok) && hasFollowingPlainLowercaseProseWord(line, end) {
+		return allRemainingNonKVTokensPlainProseWithPrev(line, end, low)
+	}
 	if isSafeUnknownSchemeStatusOrProseToken(low) || isNonAuthSchemeProseWord(low) {
-		return allRemainingNonKVTokensPlainProse(line, end)
+		return allRemainingNonKVTokensPlainProseWithPrev(line, end, low)
 	}
 	return isVersionedServiceIdentifier(tok) || isDiagnosticEndpointOrAddrPort(tok) || isBenignSingleHTTPURLToken(tok)
 }
@@ -25392,37 +25434,27 @@ func isPureTitlecaseASCIIWord(s string) bool {
 	return true
 }
 
-func isTitlecaseCredentialNounLow(low string) bool {
+func isBenignTitlecaseBasicWordLow(low string) bool {
 	switch low {
-	case "password", "passwd", "passphrase", "secret", "secrets",
-		"credential", "credentials", "token", "tokens", "apikey",
-		"privatekey", "bearertoken", "authcode", "clientsecret",
-		"accesskey", "secretkey", "masterkey", "signingkey",
-		"sessionkey", "sessionid", "refreshkey":
+	case "authentication", "authorization", "overview", "settings", "configuration",
+		"documentation", "example", "examples", "usage", "guide", "setup", "mode",
+		"profile", "details", "info", "information", "summary", "status", "schema",
+		"format", "header", "headers", "scheme", "options", "parameters", "properties",
+		"fields", "metrics", "logging", "tracing", "monitoring", "diagnostics",
+		"troubleshooting", "reference", "concepts", "introduction", "quickstart",
+		"tutorial", "architecture", "components", "features", "security", "permissions",
+		"defaults", "support", "validation", "testing", "benchmark", "checks", "rules",
+		"policy", "policies", "workflow", "pipeline", "collector", "exporter",
+		"client", "server", "service", "endpoint", "access", "control", "controls",
+		"handling", "parsing", "filtering", "routing", "redaction", "masking",
+		"sanitization", "telemetry", "analytics", "dashboard", "dashboards",
+		"report", "reports", "audit", "auditing", "compliance", "governance",
+		"operations", "maintenance", "deployment", "installation", "upgrade",
+		"migration", "release", "releases", "version", "versions":
 		return true
 	default:
 		return false
 	}
-}
-
-func hasLongASCIIConsonantCluster(low string, minRun int) bool {
-	run := 0
-	for i := 0; i < len(low); i++ {
-		switch low[i] {
-		case 'a', 'e', 'i', 'o', 'u', 'y':
-			run = 0
-		default:
-			if low[i] >= 'a' && low[i] <= 'z' {
-				run++
-				if run >= minRun {
-					return true
-				}
-			} else {
-				run = 0
-			}
-		}
-	}
-	return false
 }
 
 func isBareDebugAuthSchemeCredentialToken(schemeLow, tok string) bool {
@@ -25431,7 +25463,7 @@ func isBareDebugAuthSchemeCredentialToken(schemeLow, tok string) bool {
 	}
 	tokLow := strings.ToLower(tok)
 	if isPureTitlecaseASCIIWord(tok) {
-		return isTitlecaseCredentialNounLow(tokLow) || len(tok) > 15 || hasLongASCIIConsonantCluster(tokLow, 5)
+		return !isBenignTitlecaseBasicWordLow(tokLow)
 	}
 	if isSafeHTTPAuthSingleTokenProseWord(tokLow) || isNonAuthSchemeProseWord(tokLow) {
 		return false
@@ -25741,7 +25773,21 @@ func extendNonKVTokensToNextLogfmtKV(s string, start int) int {
 }
 
 func scanLogfmtUnquotedFieldEndWithFlags(line string, valStart int, keyFlags logfmtKeyClassFlags) (vEnd, nextIdx int, commaConsumed bool) {
-	return scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line, valStart, valStart, keyFlags, nil)
+	keyStart := valStart
+	if valStart > 0 && line[valStart-1] == '=' {
+		k := valStart - 1
+		for k > 0 {
+			b := line[k-1]
+			if !isASCIIAlnum(b) && b != '_' && b != '-' && b != '.' {
+				break
+			}
+			k--
+		}
+		if k < valStart-1 {
+			keyStart = k
+		}
+	}
+	return scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line, keyStart, valStart, keyFlags, nil)
 }
 
 func scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line string, keyStart, valStart int, keyFlags logfmtKeyClassFlags, st *logfmtCredEvalState) (vEnd, nextIdx int, commaConsumed bool) {

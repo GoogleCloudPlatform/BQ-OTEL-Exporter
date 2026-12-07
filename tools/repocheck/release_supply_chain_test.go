@@ -21698,6 +21698,7 @@ func checkTestbenchParityWorkflowContractRecursive(raw []byte, loadLocal func(re
 		Permissions map[string]string `yaml:"permissions"`
 		Jobs        map[string]struct {
 			Uses        string            `yaml:"uses"`
+			Secrets     any               `yaml:"secrets"`
 			Permissions map[string]string `yaml:"permissions"`
 			Steps       []struct {
 				Name string         `yaml:"name"`
@@ -21737,6 +21738,9 @@ func checkTestbenchParityWorkflowContractRecursive(raw []byte, loadLocal func(re
 			}
 		}
 		if jobUses := strings.TrimSpace(job.Uses); jobUses != "" {
+			if s, ok := job.Secrets.(string); ok && strings.EqualFold(strings.TrimSpace(s), "inherit") {
+				return fmt.Errorf("job %s reusable workflow %q must not use secrets: inherit", jobName, jobUses)
+			}
 			usesCount++
 			if isLocalReusableWorkflowRef(jobUses) {
 				relPath := strings.TrimPrefix(jobUses, "./")
@@ -21916,6 +21920,17 @@ jobs:
 				return nil, fmt.Errorf("file not found: %s", relPath)
 			}); err == nil {
 				t.Fatal("expected missing local reusable workflow file to be rejected")
+			}
+		})
+		t.Run("local_reusable_workflow_secrets_inherit_rejected", func(t *testing.T) {
+			inheritWF := raw + "\n  reusable:\n    uses: ./.github/workflows/helper.yml\n    secrets: inherit\n"
+			if err := checkTestbenchParityWorkflowContractWithLocalLoader([]byte(inheritWF), func(relPath string) ([]byte, error) {
+				if relPath == ".github/workflows/helper.yml" {
+					return []byte(validHelper), nil
+				}
+				return nil, fmt.Errorf("unexpected local workflow %q", relPath)
+			}); err == nil {
+				t.Fatal("expected local reusable workflow with secrets: inherit to be rejected")
 			}
 		})
 	})
