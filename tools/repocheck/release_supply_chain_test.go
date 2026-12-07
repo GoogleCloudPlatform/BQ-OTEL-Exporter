@@ -13,6 +13,7 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -21649,6 +21650,34 @@ func workflowOnHasPullRequestTarget(on any) bool {
 	return false
 }
 
+func isLocalReusableWorkflowRef(ref string) bool {
+	if !strings.HasPrefix(ref, "./.github/workflows/") {
+		return false
+	}
+	if strings.ContainsAny(ref, "@\\ \t\r\n") || strings.Contains(ref, "..") {
+		return false
+	}
+	for i := 0; i < len(ref); i++ {
+		if ref[i] < 0x20 || ref[i] == 0x7f {
+			return false
+		}
+	}
+	rel := strings.TrimPrefix(ref, "./")
+	clean := path.Clean(rel)
+	if clean != rel || !strings.HasPrefix(clean, ".github/workflows/") {
+		return false
+	}
+	base := path.Base(clean)
+	switch {
+	case strings.HasSuffix(base, ".yml"):
+		return len(base) > len(".yml")
+	case strings.HasSuffix(base, ".yaml"):
+		return len(base) > len(".yaml")
+	default:
+		return false
+	}
+}
+
 func checkTestbenchParityWorkflowContract(raw string) error {
 	var wf struct {
 		On          any               `yaml:"on"`
@@ -21692,8 +21721,8 @@ func checkTestbenchParityWorkflowContract(raw string) error {
 		}
 		if jobUses := strings.TrimSpace(job.Uses); jobUses != "" {
 			usesCount++
-			if !strings.HasPrefix(jobUses, "./") && !fullSHARef.MatchString(jobUses) {
-				return fmt.Errorf("job %s reusable workflow uses %q which is not pinned to a full 40-char commit SHA", jobName, jobUses)
+			if !isLocalReusableWorkflowRef(jobUses) && !fullSHARef.MatchString(jobUses) {
+				return fmt.Errorf("job %s reusable workflow uses %q which is neither a local ./.github/workflows/*.yml(yaml) workflow nor pinned to a full 40-char commit SHA", jobName, jobUses)
 			}
 		}
 		for i, step := range job.Steps {
@@ -21810,6 +21839,22 @@ func TestTestbenchParityWorkflowSupplyChainContract(t *testing.T) {
 		{
 			name: "reusable_workflow_floating_ref_rejected",
 			wf:   raw + "\n  reusable:\n    uses: org/repo/.github/workflows/helper.yml@main\n",
+		},
+		{
+			name: "bare_dot_slash_reusable_rejected",
+			wf:   raw + "\n  reusable:\n    uses: ./\n",
+		},
+		{
+			name: "parent_traversal_reusable_rejected",
+			wf:   raw + "\n  reusable:\n    uses: ./../outside.yml\n",
+		},
+		{
+			name: "workflows_traversal_reusable_rejected",
+			wf:   raw + "\n  reusable:\n    uses: ./.github/workflows/../../outside.yml\n",
+		},
+		{
+			name: "local_reusable_with_ref_rejected",
+			wf:   raw + "\n  reusable:\n    uses: ./.github/workflows/helper.yml@main\n",
 		},
 		{
 			name: "pull_request_target_rejected",

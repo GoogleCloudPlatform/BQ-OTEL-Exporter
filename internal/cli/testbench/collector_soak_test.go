@@ -79143,6 +79143,7 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				"host = db.example user = reader password = '[REDACTED]' sslmode = require",
 			false,
 		)
+		// Parity guard: confirms JSON msg single-quoted libpq spacing matches standalone behavior.
 		assertExactParity(
 			t,
 			"json_msg_single_quoted_libpq_spaces",
@@ -79203,6 +79204,7 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				"[GET http://[::1/cb?password=[REDACTED]]",
 			false,
 		)
+		// Parity guard: confirms bare HTTP request targets inside JSON msg remain redacted and valid JSON.
 		assertExactParity(
 			t,
 			"json_msg_bare_http_request_line",
@@ -79233,6 +79235,8 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 					want: "Str([REDACTED])",
 				},
 				{
+					// Regression check: 7-char tok_9a8 is below collectBearerTokenSpans's 8-byte floor,
+					// guarding the appendNonQuotedStructuralSpansCore Str( fast path.
 					name: "bare_str_bearer",
 					in:   "Str(Bearer tok_9a8)\n",
 					want: "Str(Bearer [REDACTED])",
@@ -79332,6 +79336,7 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				"level=warn authorization=[REDACTED],component=bq",
 			false,
 		)
+		// Parity guard: confirms JSON msg authorization=denied before an HTTP request matches logfmt.
 		assertExactParity(
 			t,
 			"json_msg_authorization_denied_before_http_request",
@@ -79371,6 +79376,7 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				`open "/tmp/benign.txt": permission denied: detail`,
 			false,
 		)
+		// Parity guard: confirms JSON-escaped credentials: open quoted path redacts untrusted tails.
 		assertExactParity(
 			t,
 			"json_credentials_open_quoted_path_masks_tail",
@@ -79416,15 +79422,34 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"password=sec;host=db.example component=bq\n"+
 				"Password=SecretPass273;Server=db\n"+
 				"Server=db;Uid=sa;Password=SecretPass273;Encrypt=yes\n"+
-				`msg="Password=SecretPass273;Server=db"`+"\n",
+				`msg="Password=SecretPass273;Server=db"`+"\n"+
+				`level=warn msg="note=1 password=sec;host=db.example component=bq"`+"\n",
 			"level=warn password=[REDACTED] component=bq\n"+
 				"level=warn password=[REDACTED] component=bq\n"+
 				"password=[REDACTED] component=bq\n"+
 				"Password=[REDACTED];Server=db\n"+
 				"Server=db;Uid=sa;Password=[REDACTED];Encrypt=yes\n"+
-				`msg="Password=[REDACTED];Server=db"`,
+				`msg="Password=[REDACTED];Server=db"`+"\n"+
+				`level=warn msg="note=1 password=[REDACTED] component=bq"`,
 			false,
 		)
+		// Regression check: JSON msg space-separated logfmt password with anchor-key tail masks in full.
+		assertExactParity(
+			t,
+			"json_msg_logfmt_password_with_anchor_key_tail_masked_in_full",
+			`{"msg":"level=warn password=sec;host=db.example component=bq"}`+"\n",
+			`{"msg":"level=warn password=[REDACTED] component=bq"}`,
+			true,
+		)
+		// Parity guard: confirms standalone post-password anchor inside JSON msg/connectionString stays preserved.
+		assertExactParity(
+			t,
+			"json_msg_standalone_post_password_server_anchor",
+			`{"msg":"Password=SecretPass273;Server=db"}`+"\n",
+			`{"msg":"Password=[REDACTED];Server=db"}`,
+			true,
+		)
+		// Parity guard: confirms JSON connectionString post-password Server anchor preserves ;Server=db.
 		assertExactParity(
 			t,
 			"json_connectionstring_post_password_server_anchor",
@@ -79486,6 +79511,11 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"level=warn authorization=denied GET tok_a,tok_b component=bq\n"+
 				"level=warn authorization=denied GET sec;ret component=bq\n"+
 				"level=warn authorization=denied user not permitted SecretTok273Actual component=bq\n"+
+				"level=warn authorization=denied mypassphrase here component=bq\n"+
+				"level=warn authorization=denied tok_a for SecretTok273Actual component=bq\n"+
+				"level=warn authorization=denied GET for SecretTok273Actual component=bq\n"+
+				"level=warn authorization=denied SecretTok1 via SecretTok2 component=bq\n"+
+				"level=warn authorization=denied GET user not permitted component=bq\n"+
 				"authorization=denied GET /verify?token=SecretTok273 403\n",
 			"level=warn authorization=[REDACTED] user not permitted component=bq\n"+
 				"level=warn authorization=[REDACTED] missing scope component=bq\n"+
@@ -79495,9 +79525,15 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] user not permitted component=bq\n"+
 				"authorization=[REDACTED] GET /verify?token=[REDACTED] 403",
 			false,
 		)
+		// Parity guard: confirms JSON msg authorization=denied preserves closed-list benign prose.
 		assertExactParity(
 			t,
 			"json_msg_authorization_denied_preserves_benign_prose",
@@ -79507,15 +79543,36 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 		)
 		assertExactParity(
 			t,
+			"json_msg_authorization_denied_mypassphrase_and_get_for_secret_masked",
+			`{"msg":"authorization=denied mypassphrase here component=bq"}`+"\n"+
+				`{"msg":"authorization=denied GET for SecretTok273Actual component=bq"}`+"\n",
+			`{"msg":"authorization=[REDACTED] component=bq"}`+"\n"+
+				`{"msg":"authorization=[REDACTED] component=bq"}`,
+			false,
+		)
+		assertExactParity(
+			t,
 			"unquoted_and_quoted_credentials_open_preserves_trailing_safe_logfmt_kv",
 			"credentials: open /tmp/secret.json: permission denied: secret_tail_273 component=bq\n"+
 				`credentials: open "/tmp/secret.json": permission denied: secret_tail_273 component=bq`+"\n"+
 				"credentials: open /tmp/secret.json: permission denied: secret_tail_273 extra leak\n"+
-				"credentials: open /tmp/secret.json: permission denied: secret_tail_273 password=MY_DB_SECRET component=bq\n",
+				"credentials: open /tmp/secret.json: permission denied: secret_tail_273 password=MY_DB_SECRET component=bq\n"+
+				"credentials: open /tmp/secret.json: permission denied: secret_tail_273 component=bq password=MY_DB_SECRET\n"+
+				"credentials: open /tmp/secret.json: permission denied: raw_tail component=bq MY_ACTUAL_SECRET\n"+
+				"credentials: open /tmp/secret.json: permission denied: raw_tail foo=bar /etc/other/key.json\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail hint=MySecretPassPhrase component=bq\n"+
+				`credentials: open "/tmp/secret.json": permission denied: detail hint=MySecretPassPhrase component=bq`+"\n"+
+				`credentials: open /tmp/secret.json: permission denied: raw_tail component="MY_ACTUAL_SECRET"`+"\n",
 			"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq\n"+
 				`credentials: open "[REDACTED]": permission denied: [REDACTED] component=bq`+"\n"+
 				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
-				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq",
+				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq password=[REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq\n"+
+				`credentials: open "[REDACTED]": permission denied: [REDACTED] component=bq`+"\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]",
 			false,
 		)
 	})
