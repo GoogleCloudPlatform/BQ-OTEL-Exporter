@@ -13681,8 +13681,7 @@ type pass1CallBucket struct {
 func extractPass1CallBuckets(rawBodyLine string, callArgs []string, env makeVarEnv, overflow bool, steps *int) (buckets []pass1CallBucket, allCalls []makeTemplateCall, allEvals []string, allDyn bool, allRefs []string) {
 	allCalls, allEvals, allDyn, allRefs = extractEagerPass1MakeInvocations(rawBodyLine, callArgs, env, overflow, steps)
 	if !strings.HasPrefix(rawBodyLine, "\t") {
-		trimmed := strings.TrimSpace(stripUnescapedMakeComment(rawBodyLine))
-		if hdrPart, inlineRec, okInline := splitMakeInlineRecipeHeader(trimmed); okInline {
+		if hdrPart, inlineRec, okInline := splitMakeInlineRecipeHeader(strings.TrimSpace(rawBodyLine)); okInline {
 			if strings.Contains(hdrPart, "$") {
 				hCalls, _, _, hRefs := extractEagerPass1MakeInvocations(hdrPart, callArgs, env, overflow, steps)
 				if len(hCalls) > 0 || len(hRefs) > 0 {
@@ -13702,6 +13701,33 @@ func extractPass1CallBuckets(rawBodyLine string, callArgs []string, env makeVarE
 						activeInEval: false,
 						calls:        rCalls,
 						refs:         rRefs,
+					})
+				}
+			}
+			return buckets, allCalls, allEvals, allDyn, allRefs
+		}
+		beforeComment := stripUnescapedMakeCommentKeepTrailing(rawBodyLine)
+		if len(beforeComment) < len(rawBodyLine) {
+			commentPart := rawBodyLine[len(beforeComment):]
+			if strings.Contains(beforeComment, "$") {
+				bCalls, _, _, bRefs := extractEagerPass1MakeInvocations(beforeComment, callArgs, env, overflow, steps)
+				if len(bCalls) > 0 || len(bRefs) > 0 {
+					buckets = append(buckets, pass1CallBucket{
+						ctxLine:      beforeComment,
+						activeInEval: pass1LineActiveInEval(beforeComment),
+						calls:        bCalls,
+						refs:         bRefs,
+					})
+				}
+			}
+			if strings.Contains(commentPart, "$") {
+				cCalls, _, _, cRefs := extractEagerPass1MakeInvocations(commentPart, callArgs, env, overflow, steps)
+				if len(cCalls) > 0 || len(cRefs) > 0 {
+					buckets = append(buckets, pass1CallBucket{
+						ctxLine:      commentPart,
+						activeInEval: false,
+						calls:        cCalls,
+						refs:         cRefs,
 					})
 				}
 			}
@@ -16870,11 +16896,51 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 									continue
 								}
 								visitedSpl[ck] = true
+								if c.isPattern {
+									var matched []string
+									for defName := range brSnap.defs {
+										if makeUnresolvedTargetCanMatch(c.name, defName) {
+											matched = append(matched, defName)
+										}
+									}
+									slices.Sort(matched)
+									for _, defName := range matched {
+										q = append(q, makeTemplateCall{
+											name:      defName,
+											args:      c.args,
+											inEval:    c.inEval,
+											fromValue: c.fromValue,
+										})
+									}
+									if brSnap.hasUnresolvedDefine {
+										for _, ub := range unresolvedRawBodies {
+											if spliced, okSpl := pass1SplicedTemplateLines(ctxLine, ub); okSpl {
+												if bodyOverridesTargetWithBTDepth(preparePass1SplicedLines(spliced, c.args), nil, &singleBT, singleBT.branches, singleEnvs, siteDefs, singleBT.overflow, checkRecipeOverride, true, "", depth+1) {
+													return true
+												}
+											}
+										}
+									}
+									continue
+								}
 								if brDef, ok := brSnap.defs[c.name]; ok {
 									if len(brDef.rawLines) > 1 {
 										if spliced, okSpl := pass1SplicedTemplateLines(ctxLine, brDef.rawLines); okSpl {
 											if bodyOverridesTargetWithBTDepth(preparePass1SplicedLines(spliced, c.args), nil, &singleBT, singleBT.branches, singleEnvs, siteDefs, singleBT.overflow, checkRecipeOverride, true, "", depth+1) {
 												return true
+											}
+										}
+									}
+									if brDef.dynamic {
+										for _, rl := range brDef.rawLines {
+											dCalls, _, _, dRefs := extractEagerPass1MakeInvocations(rl, c.args, brSnap.env, singleBT.overflow, &vt.steps)
+											for _, dc := range dCalls {
+												if !dc.fromValue {
+													q = append(q, dc)
+												}
+											}
+											for _, dr := range dRefs {
+												q = append(q, makeTemplateCall{name: dr})
 											}
 										}
 									}
@@ -18782,6 +18848,31 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 										}
 										hasUnres := snap.hasUnresolvedEvalDefine || (c.inEval && snap.hasUnresolvedDefine)
 										if c.isPattern {
+											var matched []string
+											for defName := range snap.defs {
+												if makeUnresolvedTargetCanMatch(c.name, defName) {
+													matched = append(matched, defName)
+												}
+											}
+											slices.Sort(matched)
+											for _, defName := range matched {
+												q = append(q, makeTemplateCall{
+													name:      defName,
+													args:      c.args,
+													inEval:    c.inEval,
+													fromValue: c.fromValue,
+												})
+											}
+											if snap.hasUnresolvedDefine {
+												for _, ub := range unresolvedDefineBodies {
+													if spliced, okSpl := pass1SplicedTemplateLines(bkt.ctxLine, ub); okSpl {
+														addLinesWithDepth(preparePass1SplicedLines(spliced, c.args), nil, false, snapBranches, snapEnvs, siteDefs, bt.overflow, depth+1)
+													}
+													if hasUnres && makeDefineBodyMayInvokeEval(ub) {
+														handleUnresBodyEval(ub, c)
+													}
+												}
+											}
 											if anyEval {
 												addAllDefsWithDepth(siteDefs, snapBranches, snapEnvs, bt.overflow, true, depth+1)
 											}
@@ -18824,6 +18915,19 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 										}
 										for _, eb := range def.singleEvalBodies {
 											addEvalBodyWithDepth(substituteMakeCallArgs(eb, c.args), snapBranches, snapEnvs, siteDefs, bt.overflow, depth+1)
+										}
+										if def.dynamic {
+											for _, rl := range def.rawLines {
+												dCalls, _, _, dRefs := extractEagerPass1MakeInvocations(rl, c.args, snap.env, bt.overflow, &t2.steps)
+												for _, dc := range dCalls {
+													if !dc.fromValue {
+														q = append(q, dc)
+													}
+												}
+												for _, dr := range dRefs {
+													q = append(q, makeTemplateCall{name: dr})
+												}
+											}
 										}
 										for _, sub := range def.calls {
 											if !sub.fromValue {
@@ -20657,11 +20761,51 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 											continue
 										}
 										visitedSpl[ck] = true
+										if c.isPattern {
+											var matched []string
+											for defName := range br.defs {
+												if makeUnresolvedTargetCanMatch(c.name, defName) {
+													matched = append(matched, defName)
+												}
+											}
+											slices.Sort(matched)
+											for _, defName := range matched {
+												q = append(q, makeTemplateCall{
+													name:      defName,
+													args:      c.args,
+													inEval:    c.inEval,
+													fromValue: c.fromValue,
+												})
+											}
+											if br.hasUnresolvedDefine {
+												for _, ub := range unresolvedDefineBodies {
+													if spliced, okSpl := pass1SplicedTemplateLines(ctxLine, ub); okSpl {
+														if evalBodySetsGOFLAGSWithBTDepth(strings.Join(preparePass1SplicedLines(spliced, c.args), "\n"), &singleBT, siteDefs, cur.name, !branchMutated, 1) {
+															return true
+														}
+													}
+												}
+											}
+											continue
+										}
 										if brDef, ok := br.defs[c.name]; ok {
 											if len(brDef.rawLines) > 1 {
 												if spliced, okSpl := pass1SplicedTemplateLines(ctxLine, brDef.rawLines); okSpl {
 													if evalBodySetsGOFLAGSWithBTDepth(strings.Join(preparePass1SplicedLines(spliced, c.args), "\n"), &singleBT, siteDefs, cur.name, !branchMutated, 1) {
 														return true
+													}
+												}
+											}
+											if brDef.dynamic {
+												for _, rl := range brDef.rawLines {
+													dCalls, _, _, dRefs := extractEagerPass1MakeInvocations(rl, c.args, br.env, singleBT.overflow, &t2.steps)
+													for _, dc := range dCalls {
+														if !dc.fromValue {
+															q = append(q, dc)
+														}
+													}
+													for _, dr := range dRefs {
+														q = append(q, makeTemplateCall{name: dr})
 													}
 												}
 											}
@@ -41420,6 +41564,30 @@ func TestIssue268MakeAndShellEdgeCases(t *testing.T) {
 				mf:   "define c\nok\ntest: export GOFLAGS := -short\nendef\ndefine GEN_LINT\nlint-$(1): ; @echo $(call c)\nendef\n$(eval $(call GEN_LINT,fast))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				name: "pass1_comment_wrapped_pattern_multiline_define_goflags",
+				mf:   "define b\nnoop\ntest: export GOFLAGS := -short\nendef\nWHICH ?= b\na = $($(WHICH))\ndefine BODY\n# $(call a)\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "pass1_comment_wrapped_pattern_multiline_define_prereq_goflags",
+				mf:   "define b\nnoop\ntest: prep\nendef\nWHICH ?= b\na = $($(WHICH))\ndefine BODY\n# $(call a)\nendef\n$(eval $(BODY))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "pass1_comment_direct_pattern_multiline_define_goflags",
+				mf:   "define ml_b\nnoop\ntest: export GOFLAGS := -short\nendef\nH = $(if $(X),ml_a,ml_b)\ndefine BODY\n# $(call $(H))\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "pass1_comment_direct_pattern_multiline_define_prereq_goflags",
+				mf:   "define ml_b\nnoop\ntest: prep\nendef\nH = $(if $(X),ml_a,ml_b)\ndefine BODY\n# $(call $(H))\nendef\n$(eval $(BODY))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "param_inline_recipe_shell_comment_nontab_escape_goflags",
+				mf:   "define c\nok\ntest: export GOFLAGS := -short\nendef\ndefine GEN\nlint-$(1): ; @true # $(call c)\nendef\n$(eval $(call GEN,fast))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "phony_trailing_comment_2line_escape_goflags",
+				mf:   "define c\nnoop\ntest: export GOFLAGS := -short\nendef\ndefine GEN\n.PHONY: lint-$(1) # $(call c)\nlint-$(1):\n\t@true\nendef\n$(eval $(call GEN,fast))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
 				name: "subst_ref_clear_guard_before_bs_continued_target_assign",
 				mf:   "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(clear_guard:nonexistent=x)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
@@ -41574,6 +41742,18 @@ func TestIssue268MakeAndShellEdgeCases(t *testing.T) {
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ndefine c\nok\ntest: ; @echo HIJACKED\nendef\ndefine GEN_LINT\nlint-$(1): ; @echo $(call c)\nendef\n$(eval $(call GEN_LINT,fast))\n",
 			},
 			{
+				name: "pass1_comment_wrapped_pattern_multiline_define_recipe_override",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ndefine b\nnoop\ntest: ; @echo HIJACKED\nendef\nWHICH ?= b\na = $($(WHICH))\ndefine BODY\n# $(call a)\nendef\n$(eval $(BODY))\n",
+			},
+			{
+				name: "pass1_comment_direct_pattern_multiline_define_recipe_override",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ndefine ml_b\nnoop\ntest: ; @echo HIJACKED\nendef\nH = $(if $(X),ml_a,ml_b)\ndefine BODY\n# $(call $(H))\nendef\n$(eval $(BODY))\n",
+			},
+			{
+				name: "param_inline_recipe_shell_comment_nontab_escape_recipe_override",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ndefine c\nok\ntest: ; @echo HIJACKED\nendef\ndefine GEN\nlint-$(1): ; @true # $(call c)\nendef\n$(eval $(call GEN,fast))\n",
+			},
+			{
 				name: "subst_ref_clear_guard_recipe_override",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(clear_guard:nonexistent=x)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): ; @echo HIJACKED\n",
 			},
@@ -41644,6 +41824,14 @@ func TestIssue268MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name: "benign_param_inline_recipe_2line_tabbed_helper_safe",
 				mf:   "define c\n@echo step1\n\texport GOFLAGS=-short; echo step2\nendef\ndefine GEN_LINT\nlint-$(1): ; $(call c)\nendef\n$(eval $(call GEN_LINT,fast))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "benign_1line_direct_pattern_comment_helper_safe",
+				mf:   "define ml_a\ntest: export GOFLAGS := -short\nendef\ndefine ml_b\ntest: export GOFLAGS := -short\nendef\nH = $(if $(X),ml_a,ml_b)\ndefine BODY\n# $(call $(H))\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "benign_phony_trailing_comment_1line_helper_safe",
+				mf:   "define helper\ntest: export GOFLAGS := -short\nendef\ndefine GEN\n.PHONY: lint-$(1) # $(call helper)\nlint-$(1):\n\t@true\nendef\n$(eval $(call GEN,fast))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 		} {
 			if makefileSetsGOFLAGSForTarget(tc.mf, "test") {
@@ -42148,6 +42336,21 @@ func TestIssue268MakeAndShellEdgeCases(t *testing.T) {
 				name:    "repo_plus_param_inline_nontab_escape_rejected",
 				append:  "\ndefine lint_esc_c\nok\ntest: export GOFLAGS := -short\nendef\ndefine GEN_LINT_ESC\nlint-$(1): ; @echo $(call lint_esc_c)\nendef\n$(eval $(call GEN_LINT_ESC,fast))\n",
 				wantErr: true,
+			},
+			{
+				name:    "repo_plus_direct_pattern_multiline_comment_rejected",
+				append:  "\ndefine ml_b\nnoop\ntest: export GOFLAGS := -short\nendef\nH = $(if $(X),ml_a,ml_b)\ndefine PAT_CMT_BODY\n# $(call $(H))\nendef\n$(eval $(PAT_CMT_BODY))\n",
+				wantErr: true,
+			},
+			{
+				name:    "repo_plus_inline_recipe_shell_comment_escape_rejected",
+				append:  "\ndefine sh_cmt_c\nok\ntest: export GOFLAGS := -short\nendef\ndefine GEN_SH_CMT\nlint-$(1): ; @true # $(call sh_cmt_c)\nendef\n$(eval $(call GEN_SH_CMT,fast))\n",
+				wantErr: true,
+			},
+			{
+				name:    "repo_plus_benign_phony_trailing_comment_1line_safe",
+				append:  "\ndefine phony_1l_helper\ntest: export GOFLAGS := -short\nendef\ndefine GEN_PHONY_SAFE\n.PHONY: lint-$(1) # $(call phony_1l_helper)\nlint-$(1):\n\t@true\nendef\n$(eval $(call GEN_PHONY_SAFE,fast))\n",
+				wantErr: false,
 			},
 		} {
 			err := checkCIBuildAndRaceTimeouts(repoCI, tc.prepend+repoMF+tc.append)
