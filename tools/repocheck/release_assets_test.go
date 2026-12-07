@@ -9482,11 +9482,11 @@ func evalPureMakeWordFunc(expr string, vars makeVarEnv, depth int, useUnresolved
 		return strings.Join(strings.Fields(val), " "), true
 	case "addprefix", "addsuffix":
 		parts := splitMakeTopLevelCommas(rest)
-		if len(parts) != 2 {
+		if len(parts) < 2 {
 			return "", false
 		}
 		affix, ok1 := expandArg(parts[0])
-		list, ok2 := expandArg(parts[1])
+		list, ok2 := expandArg(strings.Join(parts[1:], ","))
 		if !ok1 || !ok2 {
 			return "", false
 		}
@@ -9515,11 +9515,11 @@ func evalPureMakeWordFunc(expr string, vars makeVarEnv, depth int, useUnresolved
 		return words[len(words)-1], true
 	case "filter", "filter-out":
 		parts := splitMakeTopLevelCommas(rest)
-		if len(parts) != 2 {
+		if len(parts) < 2 {
 			return "", false
 		}
 		patsStr, ok1 := expandArg(parts[0])
-		listStr, ok2 := expandArg(parts[1])
+		listStr, ok2 := expandArg(strings.Join(parts[1:], ","))
 		if !ok1 || !ok2 {
 			return "", false
 		}
@@ -9540,24 +9540,24 @@ func evalPureMakeWordFunc(expr string, vars makeVarEnv, depth int, useUnresolved
 		return strings.Join(out, " "), true
 	case "subst":
 		parts := splitMakeTopLevelCommas(rest)
-		if len(parts) != 3 {
+		if len(parts) < 3 {
 			return "", false
 		}
 		from, ok1 := expandArg(parts[0])
 		to, ok2 := expandArg(parts[1])
-		text, ok3 := expandArg(parts[2])
+		text, ok3 := expandArg(strings.Join(parts[2:], ","))
 		if !ok1 || !ok2 || !ok3 {
 			return "", false
 		}
 		return makeSubst(from, to, text), true
 	case "patsubst":
 		parts := splitMakeTopLevelCommas(rest)
-		if len(parts) != 3 {
+		if len(parts) < 3 {
 			return "", false
 		}
 		pat, ok1 := expandArg(parts[0])
 		repl, ok2 := expandArg(parts[1])
-		text, ok3 := expandArg(parts[2])
+		text, ok3 := expandArg(strings.Join(parts[2:], ","))
 		if !ok1 || !ok2 || !ok3 {
 			return "", false
 		}
@@ -13238,7 +13238,7 @@ func substituteFrozenSingleDollarVarsMultiWithOverflow(line string, callArgs []s
 							placeholder := frozenCLIPlaceholder
 							if head == "addprefix" || head == "addsuffix" {
 								parts := splitMakeTopLevelCommas(strings.TrimLeft(substExpr[len(head):], " \t"))
-								if len(parts) == 2 && !hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(parts[0], env)) {
+								if len(parts) >= 2 && !hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(parts[0], env)) {
 									if affix, uA, ovA := expandMakeVarsChecked(parts[0], env, depth+1, false); !uA && !ovA && affix != "" && !strings.ContainsAny(affix, ":= \t\n\r") {
 										if head == "addprefix" {
 											placeholder = affix + frozenCLIPlaceholder
@@ -17012,8 +17012,8 @@ func extractMakeEvalCandidateTexts(evalBody string) (candidates, generativeExprs
 				collect(rest, depth+1)
 			case head == "subst" && rest != "":
 				args := splitMakeTopLevelCommas(rest)
-				if len(args) == 3 {
-					replaced := makeSubst(args[0], args[1], args[2])
+				if len(args) >= 3 {
+					replaced := makeSubst(args[0], args[1], strings.Join(args[2:], ","))
 					collect(replaced, depth+1)
 					if strings.Contains(args[0], "$") || strings.Contains(args[1], "$") {
 						generativeExprs = append(generativeExprs, inner)
@@ -17036,7 +17036,7 @@ func extractMakeEvalCandidateTexts(evalBody string) (candidates, generativeExprs
 // may synthesize rule syntax (`:`) or, when `checkGOFLAGS` is true, GOFLAGS /
 // assignment syntax after expanding Make variables against active branch
 // environments and template definitions.
-func makeGenExprMayEmitRuleSyntax(gen string, branches []evalBranchSnapshot, envs []makeVarEnv, defs map[string]makeTemplateDef, overflow bool, checkGOFLAGS bool) bool {
+func makeGenExprMayEmitRuleSyntax(gen string, branches []evalBranchSnapshot, envs []makeVarEnv, defs map[string]makeTemplateDef, overflow bool, checkGOFLAGS bool, outerHasColon bool) bool {
 	if strings.HasPrefix(gen, "shell ") || strings.HasPrefix(gen, "shell\t") {
 		return true
 	}
@@ -17058,7 +17058,11 @@ func makeGenExprMayEmitRuleSyntax(gen string, branches []evalBranchSnapshot, env
 		return true
 	}
 	fnName := makeExprHeadToken(strings.TrimSpace(gen))
-	canSynthesizePunct := fnName == "join" || fnName == "subst" || fnName == "patsubst"
+	isWordSelector := fnName == "filter" || fnName == "filter-out" || fnName == "word" ||
+		fnName == "wordlist" || fnName == "firstword" || fnName == "lastword" ||
+		fnName == "sort" || fnName == "strip"
+	checkCLIPlaceholder := fnName == "join" || fnName == "subst" || fnName == "patsubst" ||
+		(isWordSelector && (!outerHasColon || (checkGOFLAGS && (fnName == "filter" || fnName == "filter-out" || fnName == "wordlist" || fnName == "sort" || fnName == "strip"))))
 	checkInEnv := func(env makeVarEnv, brDefs map[string]makeTemplateDef) bool {
 		cands, ov := substituteFrozenSingleDollarVarsMultiWithOverflow(gen, nil, env, brDefs, false, 0)
 		if ov {
@@ -17069,7 +17073,7 @@ func makeGenExprMayEmitRuleSyntax(gen string, branches []evalBranchSnapshot, env
 				return true
 			}
 		}
-		if canSynthesizePunct {
+		if checkCLIPlaceholder {
 			cliCands, cliOv := substituteFrozenSingleDollarVarsMultiWithOverflow(gen, nil, env, brDefs, true, 0)
 			if cliOv {
 				return true
@@ -18620,8 +18624,9 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 			genEnvs = baseBT.envs()
 			genOv = baseBT.overflow
 		}
+		outerHasColon := strings.Contains(eb, ":")
 		for _, gen := range genExprs {
-			if makeGenExprMayEmitRuleSyntax(gen, genBranches, genEnvs, siteDefs, genOv, false) {
+			if makeGenExprMayEmitRuleSyntax(gen, genBranches, genEnvs, siteDefs, genOv, false, outerHasColon) {
 				return true
 			}
 		}
@@ -20393,8 +20398,9 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 			for _, candText := range candTexts {
 				addLinesWithDepth(strings.Split(candText, "\n"), nil, false, siteBranches, siteEnvs, siteDefs, siteOv, depth+1)
 			}
+			outerHasColon := strings.Contains(eb, ":")
 			for _, gen := range genExprs {
-				if makeGenExprMayEmitRuleSyntax(gen, siteBranches, siteEnvs, siteDefs, siteOv, false) {
+				if makeGenExprMayEmitRuleSyntax(gen, siteBranches, siteEnvs, siteDefs, siteOv, false, outerHasColon) {
 					markDepthOverflow()
 					break
 				}
@@ -21664,8 +21670,9 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 			}
 			t2.steps += localBT.steps
 		}
+		outerHasColon := strings.Contains(eb, ":")
 		for _, gen := range genExprs {
-			if makeGenExprMayEmitRuleSyntax(gen, baseBT.branches, baseBT.envs(), siteDefs, baseBT.overflow, true) {
+			if makeGenExprMayEmitRuleSyntax(gen, baseBT.branches, baseBT.envs(), siteDefs, baseBT.overflow, true, outerHasColon) {
 				return true
 			}
 		}
@@ -44943,6 +44950,11 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 				name: "gen_subst_undef_var_prereq_reject",
 				mf:   "$(eval $(subst X,$(UNDEF),testXprep))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
+			{
+				// Regression (failed open on 8dcb05632072): CLI-supplied `:` via word-selecting filter over undefined var.
+				name: "gen_filter_undef_var_prereq_reject",
+				mf:   "$(eval $(filter %,$(UNDEF)) prep)\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
@@ -44971,6 +44983,21 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name: "addsuffix_empty_names_override_recipe_reject",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nNAMES :=\ndefine BODY\ntest$$(addsuffix .out,$$(NAMES)): ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
+			},
+			{
+				// Regression (failed open on 8dcb05632072): CLI-supplied `:` via firstword over undefined var.
+				name: "gen_firstword_undef_var_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(firstword $(UNDEF)) ; @echo HIJACKED)\n",
+			},
+			{
+				// Regression (failed open on 8dcb05632072): GNU Make max_args trailing comma in subst 3rd arg inside BODY.
+				name: "subst_trailing_comma_in_body_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ndefine BODY\n$$(subst X,st,teX: ; @printf '%s,%s\\n' HI JACKED)\nendef\n$(eval $(BODY))\n",
+			},
+			{
+				// Regression (failed open on 8dcb05632072): GNU Make max_args trailing comma in patsubst 3rd arg inside BODY.
+				name: "patsubst_trailing_comma_in_body_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ndefine BODY\n$$(patsubst te%,te%,test: ; @printf '%s,%s\\n' HI JACKED)\nendef\n$(eval $(BODY))\n",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -45087,6 +45114,18 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 				// Regression (failed open on 54a7a603dea6).
 				name:    "repo_plus_addprefix_empty_names_override_recipe_rejected",
 				append:  "\nNAMES :=\ndefine BODY\n$$(addprefix build/,$$(NAMES))test: ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 8dcb05632072).
+				name:    "repo_plus_gen_firstword_undef_var_override_recipe_rejected",
+				append:  "\n$(eval $(firstword $(UNDEF)) ; @echo HIJACKED)\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 8dcb05632072).
+				name:    "repo_plus_subst_trailing_comma_in_body_override_recipe_rejected",
+				append:  "\ndefine BODY\n$$(subst X,st,teX: ; @printf '%s,%s\\n' HI JACKED)\nendef\n$(eval $(BODY))\n",
 				wantErr: true,
 			},
 			{
