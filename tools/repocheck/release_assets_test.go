@@ -11031,6 +11031,19 @@ func splitMakeSubstRefParts(inner string) (varName, pat, repl string, ok bool) {
 	return inner[:colonIdx], rest[:eqIdx], rest[eqIdx+1:], true
 }
 
+func firstUnescapedMakePercent(s string) int {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if s[i] == '%' {
+			return i
+		}
+	}
+	return -1
+}
+
 // applyMakeSubstRefToWord applies GNU Make `$(VAR:pat=repl)` semantics to a
 // single loop word: `%` patterns use `makeWordPatternReplace` (`patsubst`),
 // while patterns without `%` replace a matching suffix.
@@ -11038,18 +11051,7 @@ func applyMakeSubstRefToWord(word, pat, repl string) string {
 	if word == "" {
 		return ""
 	}
-	hasPct := false
-	for i := 0; i < len(pat); i++ {
-		if pat[i] == '\\' && i+1 < len(pat) {
-			i++
-			continue
-		}
-		if pat[i] == '%' {
-			hasPct = true
-			break
-		}
-	}
-	if hasPct {
+	if firstUnescapedMakePercent(pat) >= 0 {
 		out, _ := makeWordPatternReplace(pat, repl, word)
 		return out
 	}
@@ -13248,9 +13250,70 @@ func substituteFrozenSingleDollarVarsMultiWithOverflow(line string, callArgs []s
 					resolvedSubstExpr := vName + ":" + patRepl
 					patReplCLI := strings.Contains(patRepl, "$") && hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(patRepl, env))
 					varCLI := vNameCLI || !exists || st.unresolved || hasUnescapedMakeVarRef(makeCommandLineOverridablePattern("$("+vName+")", env))
+					isMaskedForeachVar := vName == "__FOREACH_VAR__"
+					needCLIOrMaskedSubst := !bareSimpleRef && (isMaskedForeachVar ||
+						(useCLIPlaceholder && (varCLI || patReplCLI || hasUnescapedMakeVarRef(makeCommandLineOverridablePattern("$("+resolvedSubstExpr+")", env)))))
 					switch {
-					case useCLIPlaceholder && !bareSimpleRef && (varCLI || patReplCLI || hasUnescapedMakeVarRef(makeCommandLineOverridablePattern("$("+resolvedSubstExpr+")", env))):
-						appendStr(frozenCLIPlaceholder)
+					case needCLIOrMaskedSubst:
+						var choices []string
+						addSubstChoice := func(v string) {
+							if !slices.Contains(choices, v) {
+								choices = append(choices, v)
+							}
+						}
+						if useCLIPlaceholder || isMaskedForeachVar {
+							addSubstChoice(frozenCLIPlaceholder)
+						}
+						if _, pat, repl, okSubst := splitMakeSubstRefParts(resolvedSubstExpr); okSubst {
+							var replCands []string
+							addReplCand := func(rc string) {
+								if !slices.Contains(replCands, rc) {
+									replCands = append(replCands, rc)
+								}
+							}
+							rc0, ov0 := substituteFrozenSingleDollarVarsMultiWithOverflow(repl, callArgs, env, prevDefs, false, depth+1)
+							if ov0 {
+								overflowed = true
+								return stickyOverflowResult(j + 1), true
+							}
+							for _, rc := range rc0 {
+								addReplCand(rc)
+							}
+							if useCLIPlaceholder {
+								rc1, ov1 := substituteFrozenSingleDollarVarsMultiWithOverflow(repl, callArgs, env, prevDefs, true, depth+1)
+								if ov1 {
+									overflowed = true
+									return stickyOverflowResult(j + 1), true
+								}
+								for _, rc := range rc1 {
+									addReplCand(rc)
+								}
+							}
+							patHasPct := firstUnescapedMakePercent(pat) >= 0
+							for _, rc := range replCands {
+								if patHasPct {
+									if pctIdx := firstUnescapedMakePercent(rc); pctIdx >= 0 {
+										pre := unescapeMakePercent(rc[:pctIdx])
+										suf := unescapeMakePercent(rc[pctIdx+1:])
+										addSubstChoice(pre + suf)
+										if useCLIPlaceholder || isMaskedForeachVar {
+											addSubstChoice(pre + frozenCLIPlaceholder + suf)
+										}
+									} else {
+										addSubstChoice(unescapeMakePercent(rc))
+									}
+								} else {
+									addSubstChoice(rc)
+									if (useCLIPlaceholder || isMaskedForeachVar) && rc != "" {
+										addSubstChoice(frozenCLIPlaceholder + rc)
+									}
+								}
+							}
+						}
+						appendChoices(choices)
+						if overflowed {
+							return stickyOverflowResult(j + 1), true
+						}
 					case exists:
 						if res, ok := evalMakeSubstRef(resolvedSubstExpr, env, depth+1, false); ok {
 							appendStr(res)
@@ -20196,9 +20259,16 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 				markDepthOverflow()
 				return
 			}
-			candTexts, _ := extractMakeEvalCandidateTexts(eb)
+			candTexts, genExprs := extractMakeEvalCandidateTexts(eb)
 			for _, candText := range candTexts {
 				addLinesWithDepth(strings.Split(candText, "\n"), nil, false, siteBranches, siteEnvs, siteDefs, siteOv, depth+1)
+			}
+			for _, gen := range genExprs {
+				if strings.HasPrefix(gen, "shell ") || strings.HasPrefix(gen, "shell\t") ||
+					strings.Contains(gen, ":") {
+					markDepthOverflow()
+					break
+				}
 			}
 		}
 		addEvalBody := func(eb string, siteBranches []evalBranchSnapshot, siteEnvs []makeVarEnv, siteDefs map[string]makeTemplateDef, siteOv bool) {
@@ -44460,6 +44530,31 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 				name: "foreach_subst_ref_inner_shadow_goflags",
 				mf:   "override t := foo\n$(foreach t,outer,$(foreach t,lint,$(eval $(t:lint=test): export GOFLAGS := -short)))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
+			{
+				// Regression (failed open on 6475f4c53017): non-concrete foreach subst ref whose repl contains full target: GOFLAGS rule.
+				name: "foreach_nonconcrete_subst_ref_repl_full_goflags_rule",
+				mf:   "override t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:lint=test: export GOFLAGS := -short)))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Regression (failed open on 6475f4c53017): non-concrete foreach subst ref whose repl emits a prereq edge to a GOFLAGS-setting helper.
+				name: "foreach_nonconcrete_subst_ref_repl_prereq_edge",
+				mf:   "override t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:lint=test: prep)))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Regression (failed open on 6475f4c53017): direct CLI-overridable var subst ref (without foreach) whose repl sets GOFLAGS.
+				name: "cli_overridable_var_subst_ref_repl_full_goflags_rule",
+				mf:   "X ?= lint\n$(eval $(X:lint=test: export GOFLAGS := -short))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Lock: non-concrete foreach subst ref whose repl references a non-override variable.
+				name: "foreach_nonconcrete_subst_ref_var_repl_goflags_rule",
+				mf:   "override t := foo\nTARGETS ?= lint\nR := test: export GOFLAGS := -short\n$(foreach t,$(TARGETS),$(eval $(t:lint=$(R))))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Regression (failed open on 6475f4c53017): non-concrete foreach % pattern subst ref whose repl sets GOFLAGS.
+				name: "foreach_nonconcrete_subst_ref_pct_repl_goflags_rule",
+				mf:   "override t := foo\nTARGETS ?= li_st\n$(foreach t,$(TARGETS),$(eval $(t:li_%st=te%st: export GOFLAGS := -short)))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
@@ -44468,13 +44563,28 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 			})
 		}
 
-		// Fail-closed recipe-override regression (failed open on pre-#274 merge base).
-		t.Run("foreach_subst_ref_suffix_overrides_outer_var_recipe", func(t *testing.T) {
-			mf := "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride t := foo\n$(foreach t,lint,$(eval $(t:lint=test): ; @echo HIJACKED))\n"
-			if got, _ := makefileTargetRecipeLines(mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
-				t.Errorf("foreach_subst_ref_suffix_overrides_outer_var_recipe failed open: got=%v", got)
-			}
-		})
+		// Fail-closed recipe-override regressions.
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				// Regression (failed open on pre-#274 merge base).
+				name: "foreach_subst_ref_suffix_overrides_outer_var_recipe",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride t := foo\n$(foreach t,lint,$(eval $(t:lint=test): ; @echo HIJACKED))\n",
+			},
+			{
+				// Regression (failed open on 6475f4c53017): non-concrete foreach subst ref whose repl overrides recipe.
+				name: "foreach_nonconcrete_subst_ref_repl_recipe_override",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:lint=test: ; @echo HIJACKED)))\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got, _ := makefileTargetRecipeLines(tc.mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+					t.Errorf("%s failed open: got=%v", tc.name, got)
+				}
+			})
+		}
 
 		// Benign positive controls.
 		for _, tc := range []struct {
@@ -44491,6 +44601,16 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 				name: "foreach_subst_ref_nonmatching_stays_lint_safe",
 				mf:   "override t := test\n$(foreach t,lint,$(eval $(t:other=test): export GOFLAGS := -short))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
+			{
+				// Lock: non-concrete foreach subst ref with `_check` target suffix must stay accepted.
+				name: "foreach_nonconcrete_subst_ref_benign_suffix_check_safe",
+				mf:   "override t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:a=fmt)_check: ; @true))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Lock: non-concrete foreach subst ref with benign `@true` recipe must not false-reject GOFLAGS.
+				name: "foreach_nonconcrete_subst_ref_benign_fmt_goflags_safe",
+				mf:   "override t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:lint=fmt): ; @true))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if makefileSetsGOFLAGSForTarget(tc.mf, "test") {
@@ -44498,6 +44618,12 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 				}
 			})
 		}
+		t.Run("foreach_nonconcrete_subst_ref_benign_suffix_check_recipe_safe", func(t *testing.T) {
+			mf := "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:a=fmt)_check: ; @true))\n"
+			if got, ok := makefileTargetRecipeLines(mf, "test"); !ok || !makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+				t.Errorf("foreach_nonconcrete_subst_ref_benign_suffix_check_recipe_safe false-rejected recipe: ok=%v got=%v", ok, got)
+			}
+		})
 	})
 
 	t.Run("shell_bang_eq_metadata_allowlist_width", func(t *testing.T) {
@@ -44629,6 +44755,22 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 				t.Errorf("depth-9 nested eval candidate failed open in makefileSetsGOFLAGSForTarget")
 			}
 		})
+
+		// Regression (failed open on 6475f4c53017: addEvalBodyWithDepth discarded genExprs from extractMakeEvalCandidateTexts).
+		t.Run("add_eval_body_gen_expr_prereq_edge_fails_closed_reject", func(t *testing.T) {
+			mf := "$(eval $(join ci-quick,: )test)\nci-quick: export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if !makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("generative join prereq edge in eval failed open in makefileSetsGOFLAGSForTarget")
+			}
+		})
+
+		// Lock: depth-9 nested prereq edge inside evaluated body fails closed.
+		t.Run("add_eval_body_depth9_prereq_edge_fails_closed_reject", func(t *testing.T) {
+			mf := "$(eval $(strip $(strip $(strip $(strip $(strip $(strip $(strip $(strip $(strip test: prep))))))))))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if !makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("depth-9 prereq edge in eval failed open in makefileSetsGOFLAGSForTarget")
+			}
+		})
 	})
 
 	t.Run("real_repo_checks", func(t *testing.T) {
@@ -44664,6 +44806,24 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 				name:    "repo_plus_depth9_nested_strip_clear_guard_rejected",
 				prepend: "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\ndeep_wrap = $(strip $(strip $(strip $(strip $(strip $(strip $(strip $(strip $(strip $(call clear_guard))))))))))\nDUMMY := $(deep_wrap)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\n",
 				wantErr: true,
+			},
+			{
+				// Regression (failed open on 6475f4c53017).
+				name:    "repo_plus_foreach_nonconcrete_subst_ref_repl_goflags_rejected",
+				append:  "\noverride t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:lint=test: export GOFLAGS := -short)))\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 6475f4c53017).
+				name:    "repo_plus_add_eval_body_gen_expr_prereq_edge_rejected",
+				append:  "\n$(eval $(join ci-quick,: )test)\nci-quick: export GOFLAGS := -short\n",
+				wantErr: true,
+			},
+			{
+				// Lock: non-concrete foreach subst ref with benign `_check` suffix stays accepted on real repo Makefile.
+				name:    "repo_plus_foreach_nonconcrete_subst_ref_benign_suffix_check_safe",
+				append:  "\noverride t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:a=fmt)_check: ; @true))\n",
+				wantErr: false,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
