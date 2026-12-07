@@ -79748,6 +79748,22 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 		)
 		assertExactParity(
 			t,
+			"custom_auth_scheme_with_resource_noun_masks_token",
+			"Authorization: CustomAuth service xy_live_99\n"+
+				"level=warn authorization=CustomAuth service xy_live_99 component=bq\n",
+			"Authorization: [REDACTED]\n"+
+				"level=warn authorization=[REDACTED] component=bq",
+			false,
+		)
+		assertExactParity(
+			t,
+			"json_msg_custom_auth_scheme_with_resource_noun_masks_token",
+			`{"msg":"authorization=CustomAuth service xy_live_99 component=bq"}`+"\n",
+			`{"msg":"authorization=[REDACTED] component=bq"}`,
+			true,
+		)
+		assertExactParity(
+			t,
 			"json_msg_authorization_denied_mypassphrase_and_get_for_secret_masked",
 			`{"msg":"authorization=denied mypassphrase here component=bq"}`+"\n"+
 				`{"msg":"authorization=denied GET for SecretTok273Actual component=bq"}`+"\n"+
