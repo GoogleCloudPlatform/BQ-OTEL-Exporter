@@ -79012,6 +79012,231 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 }
 
+func TestCollectorIssue225FollowUps(t *testing.T) {
+	assertExactParity := func(t *testing.T, name, input, want string, checkJSON bool) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			direct := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(input, nil, nil), "\r\n")
+			if direct != want {
+				t.Fatalf("direct = %q, want %q", direct, want)
+			}
+			if checkJSON && !json.Valid([]byte(direct)) {
+				t.Fatalf("direct JSON invalid: %s", direct)
+			}
+			doubleDirect := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(direct+"\n", nil, nil), "\r\n")
+			if doubleDirect != want {
+				t.Fatalf("double-sanitized direct = %q, want %q", doubleDirect, want)
+			}
+			for _, step := range []int{0, 1, 7, 64, 4096} {
+				var buf boundedDiagBuffer
+				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+				writeDiagBoundaryChunks(t, &buf, input, step)
+				if got := buf.String(); got != want {
+					t.Fatalf("stream(step=%d) = %q, want %q", step, got, want)
+				}
+			}
+		})
+	}
+
+	t.Run("standalone_semicolon_odbc_preserves_trailing_params", func(t *testing.T) {
+		assertExactParity(
+			t,
+			"standalone_odbc_unquoted_and_quoted_passwords",
+			"Server=db;Uid=sa;Password=SecretPass225;Encrypt=yes\n"+
+				"Server=db;Uid=sa;Password=abc'def;Encrypt=yes\n"+
+				`Server=db;Uid=sa;Password="a;b";Encrypt=yes`+"\n"+
+				`Server=db;Uid=sa;Password="my""secret";Encrypt=yes`+"\n"+
+				"Server=db;Uid=sa;Password='my''secret';Encrypt=yes\n"+
+				"Server=db;Uid=sa;Password={a;b};Encrypt=yes\n"+
+				"Driver={ODBC Driver 18};Server=db;Uid=sa;PWD=SecretPass225;Encrypt=yes\n",
+			"Server=db;Uid=sa;Password=[REDACTED];Encrypt=yes\n"+
+				"Server=db;Uid=sa;Password=[REDACTED];Encrypt=yes\n"+
+				`Server=db;Uid=sa;Password="[REDACTED]";Encrypt=yes`+"\n"+
+				`Server=db;Uid=sa;Password="[REDACTED]";Encrypt=yes`+"\n"+
+				"Server=db;Uid=sa;Password='[REDACTED]';Encrypt=yes\n"+
+				"Server=db;Uid=sa;Password=[REDACTED];Encrypt=yes\n"+
+				"Driver={ODBC Driver 18};Server=db;Uid=sa;PWD=[REDACTED];Encrypt=yes",
+			false,
+		)
+		assertExactParity(
+			t,
+			"non_odbc_semicolon_passwords_still_masked_in_full",
+			"host=db.example user=reader password=first;Tail42 sslmode=require\n"+
+				"level=warn password=abc;def component=bq\n"+
+				"level=warn password=a;b=c component=bq\n",
+			"host=db.example user=reader password=[REDACTED] sslmode=require\n"+
+				"level=warn password=[REDACTED] component=bq\n"+
+				"level=warn password=[REDACTED] component=bq",
+			false,
+		)
+	})
+
+	t.Run("single_quoted_libpq_password_with_spaces_no_stray_quote", func(t *testing.T) {
+		assertExactParity(
+			t,
+			"logfmt_and_standalone_single_quoted_libpq_spaces",
+			"password='several words here' sslmode=require\n"+
+				"host=db.example user=reader password='several words here' sslmode=require\n"+
+				`host=db.example user=reader password='a\'b c' sslmode=require`+"\n"+
+				"host = db.example user = reader password = 'several words' sslmode = require\n",
+			"password='[REDACTED]' sslmode=require\n"+
+				"host=db.example user=reader password='[REDACTED]' sslmode=require\n"+
+				"host=db.example user=reader password='[REDACTED]' sslmode=require\n"+
+				"host = db.example user = reader password = '[REDACTED]' sslmode = require",
+			false,
+		)
+		assertExactParity(
+			t,
+			"json_msg_single_quoted_libpq_spaces",
+			`{"msg":"password='several words here' sslmode=require"}`+"\n",
+			`{"msg":"password='[REDACTED]' sslmode=require"}`,
+			true,
+		)
+		assertExactParity(
+			t,
+			"json_msg_single_quoted_libpq_escaped_quote",
+			`{"msg":"host=db.example user=reader password='a\'b c' sslmode=require"}`+"\n",
+			`{"msg":"host=db.example user=reader password='[REDACTED]' sslmode=require"}`,
+			true,
+		)
+	})
+
+	t.Run("bare_http_request_lines_and_debug_wrappers", func(t *testing.T) {
+		bearerTok := strings.Join([]string{"eyJhbGciOiJFUzI1NiJ9", "eyJzdWIiOiJ1c2VyIn0", "sig_bare_225"}, ".")
+		apiKeyTok := strings.Join([]string{"ak", "test", "225", "abc123456789"}, "_")
+		assertExactParity(
+			t,
+			"bare_http_request_lines_secrets_and_benign_controls",
+			"GET /cb?password=SecretPass225 401\n"+
+				"POST /auth/otp/3G8X5Q2Z HTTP/1.1 200\n"+
+				"GET /verify?token=SecretTok225&code=123456 HTTP/1.1 403\n"+
+				"PUT /oauth/callback?access_token=SecretAcc225&state=ok HTTP/1.1 302\n"+
+				"GET /healthz?format=json 200\n"+
+				"POST /api/v1/metrics?limit=50 HTTP/1.1 200\n"+
+				"GET /auth/otp/status HTTP/1.1 200\n",
+			"GET /cb?password=[REDACTED] 401\n"+
+				"POST /auth/otp/[REDACTED] HTTP/1.1 200\n"+
+				"GET /verify?token=[REDACTED]&code=[REDACTED] HTTP/1.1 403\n"+
+				"PUT /oauth/callback?access_token=[REDACTED]&state=ok HTTP/1.1 302\n"+
+				"GET /healthz?format=json 200\n"+
+				"POST /api/v1/metrics?limit=50 HTTP/1.1 200\n"+
+				"GET /auth/otp/status HTTP/1.1 200",
+			false,
+		)
+		assertExactParity(
+			t,
+			"json_msg_bare_http_request_line",
+			`{"msg":"GET /cb?password=SecretPass225 401"}`+"\n",
+			`{"msg":"GET /cb?password=[REDACTED] 401"}`,
+			true,
+		)
+		assertExactParity(
+			t,
+			"bare_debug_str_and_slice_auth_schemes_and_benign_controls",
+			"Str(Basic dXNlcjpwYXNz)\n"+
+				"Str(Bearer "+bearerTok+")\n"+
+				`Str(Digest username="alice", realm="api", nonce="abc", response="6629fae49393a05397450978507c4ef1")`+"\n"+
+				"Str(ApiKey "+apiKeyTok+")\n"+
+				"Str(AWS4-HMAC-SHA256 Credential="+strings.Join([]string{"AKIA", "TESTFIXTURE225EX"}, "")+"/20260101/us-east-1/s3/aws4_request, Signature=abcdef0123456789)\n"+
+				`Slice(["Basic dXNlcjpwYXNz"])`+"\n"+
+				`Slice(["Bearer `+bearerTok+`"])`+"\n"+
+				`Slice(["Basic dXNlcjpwYXNz", "ok"])`+"\n"+
+				"Str(hello world)\n"+
+				"Str(Basic info)\n"+
+				"Str(Basic authentication enabled)\n"+
+				`Slice(["ok", "ready"])`+"\n"+
+				`Slice(["Basic usage"])`+"\n",
+			"Str([REDACTED])\n"+
+				"Str(Bearer [REDACTED])\n"+
+				"Str([REDACTED])\n"+
+				"Str([REDACTED])\n"+
+				"Str([REDACTED])\n"+
+				`Slice(["[REDACTED]"])`+"\n"+
+				`Slice(["Bearer [REDACTED]"])`+"\n"+
+				`Slice(["[REDACTED]", "ok"])`+"\n"+
+				"Str(hello world)\n"+
+				"Str(Basic info)\n"+
+				"Str(Basic authentication enabled)\n"+
+				`Slice(["ok", "ready"])`+"\n"+
+				`Slice(["Basic usage"])`,
+			false,
+		)
+		t.Run("bare_debug_wrapper_linear_scaling", func(t *testing.T) {
+			for _, pat := range []struct {
+				name string
+				unit string
+			}{
+				{name: "unclosed_str_openers", unit: "Str(Basic "},
+				{name: "unclosed_slice_openers", unit: "Slice(["},
+			} {
+				t.Run(pat.name, func(t *testing.T) {
+					smallIn := strings.Repeat(pat.unit, 500) + "\n"
+					largeIn := strings.Repeat(pat.unit, 4000) + "\n"
+					_ = sanitizeCollectorDiagnosticsWithExporterID(smallIn, nil, nil)
+					s0 := time.Now()
+					_ = sanitizeCollectorDiagnosticsWithExporterID(smallIn, nil, nil)
+					durSmall := time.Since(s0)
+					l0 := time.Now()
+					_ = sanitizeCollectorDiagnosticsWithExporterID(largeIn, nil, nil)
+					durLarge := time.Since(l0)
+					maxLinear := max(150*time.Millisecond, 24*durSmall)
+					if durLarge > maxLinear || durLarge > 3*time.Second {
+						t.Fatalf("%s 8x linear bound exceeded: small=%v large=%v (max=%v)", pat.name, durSmall, durLarge, maxLinear)
+					}
+				})
+			}
+		})
+	})
+
+	t.Run("authorization_denied_preserves_following_http_method", func(t *testing.T) {
+		assertExactParity(
+			t,
+			"logfmt_authorization_denied_before_http_request_and_secret_controls",
+			"authorization=denied GET /verify?token=SecretTok225 403\n"+
+				"level=warn authorization=denied POST /cb?password=SecretPass225 401 component=bq\n"+
+				"level=warn authorization=denied PUT /auth/otp/3G8X5Q2Z 403 component=bq\n"+
+				"level=warn authorization=denied SecretTok225Actual component=bq\n",
+			"authorization=[REDACTED] GET /verify?token=[REDACTED] 403\n"+
+				"level=warn authorization=[REDACTED] POST /cb?password=[REDACTED] 401 component=bq\n"+
+				"level=warn authorization=[REDACTED] PUT /auth/otp/[REDACTED] 403 component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq",
+			false,
+		)
+		assertExactParity(
+			t,
+			"json_msg_authorization_denied_before_http_request",
+			`{"msg":"authorization=denied GET /verify?token=SecretTok225 403"}`+"\n",
+			`{"msg":"authorization=[REDACTED] GET /verify?token=[REDACTED] 403"}`,
+			true,
+		)
+	})
+
+	t.Run("credentials_open_quoted_path_masks_untrusted_tail", func(t *testing.T) {
+		assertExactParity(
+			t,
+			"quoted_and_unquoted_credentials_open_with_tails_and_benign_controls",
+			`credentials: open "/tmp/secret.json": permission denied: secret_tail_225`+"\n"+
+				"credentials: open /tmp/secret.json: permission denied: secret_tail_225\n"+
+				`credentials: open "/tmp/secret.json": no such file or directory: /etc/other/key.json`+"\n"+
+				`credentials: open "/tmp/secret.json": no such file or directory`+"\n"+
+				`open "/tmp/benign.txt": permission denied: detail`+"\n",
+			`credentials: open "[REDACTED]": permission denied: [REDACTED]`+"\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				`credentials: open "[REDACTED]": no such file or directory: [REDACTED]`+"\n"+
+				`credentials: open "[REDACTED]": no such file or directory`+"\n"+
+				`open "/tmp/benign.txt": permission denied: detail`,
+			false,
+		)
+		assertExactParity(
+			t,
+			"json_credentials_open_quoted_path_masks_tail",
+			`{"error":"credentials: open \"/tmp/secret.json\": permission denied: secret_tail_225"}`+"\n",
+			`{"error":"credentials: open \"[REDACTED]\": permission denied: [REDACTED]"}`,
+			true,
+		)
+	})
+}
+
 var raceDetectorEnabled = func() bool {
 	bi, ok := debug.ReadBuildInfo()
 	if !ok {

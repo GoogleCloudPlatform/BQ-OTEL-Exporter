@@ -24944,6 +24944,349 @@ func scanLogfmtUnquotedFieldEnd(line, key string, valStart int, credContext bool
 	return scanLogfmtUnquotedFieldEndWithFlags(line, valStart, flags)
 }
 
+func isBareHTTPMethodToken(tok string) bool {
+	switch tok {
+	case "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS":
+		return true
+	default:
+		return false
+	}
+}
+
+func startsWithBareHTTPMethodPath(s string, pos int) bool {
+	if pos >= len(s) {
+		return false
+	}
+	end := pos
+	limit := min(len(s), pos+8)
+	for end < limit && s[end] >= 'A' && s[end] <= 'Z' {
+		end++
+	}
+	if end <= pos || !isBareHTTPMethodToken(s[pos:end]) {
+		return false
+	}
+	ws := end
+	for ws < len(s) && (s[ws] == ' ' || s[ws] == '\t') {
+		ws++
+	}
+	return ws > end && ws < len(s) && s[ws] == '/'
+}
+
+func appendBareHTTPRequestTargetSpans(line string, lineOffset int, appendSpan func(start, end int)) {
+	if strings.IndexByte(line, '/') < 0 {
+		return
+	}
+	for pos := 0; pos < len(line); {
+		rel := strings.IndexByte(line[pos:], '/')
+		if rel < 0 {
+			break
+		}
+		slashIdx := pos + rel
+		pos = slashIdx + 1
+		if slashIdx == 0 || (line[slashIdx-1] != ' ' && line[slashIdx-1] != '\t') {
+			continue
+		}
+		mEnd := slashIdx - 1
+		for mEnd > 0 && (line[mEnd-1] == ' ' || line[mEnd-1] == '\t') {
+			mEnd--
+		}
+		mStart := mEnd
+		minStart := max(0, mEnd-8)
+		for mStart > minStart && line[mStart-1] >= 'A' && line[mStart-1] <= 'Z' {
+			mStart--
+		}
+		if mEnd <= mStart || !isBareHTTPMethodToken(line[mStart:mEnd]) {
+			continue
+		}
+		if mStart > 0 {
+			prev := line[mStart-1]
+			if prev != ' ' && prev != '\t' && prev != '"' && prev != '\'' &&
+				prev != '(' && prev != '[' && prev != ':' && prev != ',' && prev != ';' && prev != '\\' {
+				continue
+			}
+		}
+		targetEnd := slashIdx
+		for targetEnd < len(line) {
+			c := line[targetEnd]
+			if c == '[' {
+				switch {
+				case strings.HasPrefix(line[targetEnd:], "[REDACTED_PRIVATE_KEY]"):
+					targetEnd += len("[REDACTED_PRIVATE_KEY]")
+					continue
+				case strings.HasPrefix(line[targetEnd:], "[REDACTED]"):
+					targetEnd += len("[REDACTED]")
+					continue
+				}
+			}
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '"' || c == '\'' ||
+				c == ')' || c == ']' || c == '}' {
+				break
+			}
+			if c == '\\' {
+				bs := 0
+				for targetEnd+bs < len(line) && line[targetEnd+bs] == '\\' {
+					bs++
+				}
+				if targetEnd+bs < len(line) {
+					next := line[targetEnd+bs]
+					if next == '"' || (bs%2 == 1 && (next == 'n' || next == 'r' || next == 't')) {
+						break
+					}
+					if bs%2 == 1 && (next == 'u' || next == 'U') {
+						targetEnd += bs + 1
+						continue
+					}
+				}
+				targetEnd += bs
+				continue
+			}
+			targetEnd++
+		}
+		if targetEnd > slashIdx {
+			appendSensitiveURLQueryParamSpansWithOpts(line[slashIdx:targetEnd], lineOffset+slashIdx, 0, 0, false, appendSpan)
+			pos = targetEnd
+		}
+	}
+}
+
+func isBareDebugAuthSchemeCredentialToken(schemeLow, tok string) bool {
+	if tok == "" || tok == "[REDACTED]" || tok == "[REDACTED_PRIVATE_KEY]" {
+		return false
+	}
+	tokLow := strings.ToLower(tok)
+	if isSafeHTTPAuthSingleTokenProseWord(tokLow) || isNonAuthSchemeProseWord(tokLow) {
+		return false
+	}
+	if looksLikeStrongProseSchemeCredentialToken(tok) {
+		return true
+	}
+	if schemeLow == "basic" && len(tok) >= 8 {
+		hasUpper, hasLower, hasDigit, hasSym := false, false, false, false
+		for i := 0; i < len(tok); i++ {
+			c := tok[i]
+			switch {
+			case c >= 'A' && c <= 'Z':
+				hasUpper = true
+			case c >= 'a' && c <= 'z':
+				hasLower = true
+			case c >= '0' && c <= '9':
+				hasDigit = true
+			case c == '=' || c == '+' || c == '/' || c == '-' || c == '_' || c == ':':
+				hasSym = true
+			default:
+				return false
+			}
+		}
+		return (hasUpper && hasLower) || (hasDigit && (hasUpper || hasLower)) || hasSym
+	}
+	return false
+}
+
+func matchBareDebugAuthSchemeSpans(inner string, baseOff int) []diagSpan {
+	schemeStart := 0
+	for schemeStart < len(inner) && (inner[schemeStart] == ' ' || inner[schemeStart] == '\t') {
+		schemeStart++
+	}
+	schemeEnd := schemeStart
+	for schemeEnd < len(inner) {
+		b := inner[schemeEnd]
+		if b == ' ' || b == '\t' || b == ',' || b == '"' || b == '\'' || b == '\\' || b == ';' || isTrailingLineCR(inner, schemeEnd) {
+			break
+		}
+		schemeEnd++
+		if schemeEnd-schemeStart > 32 {
+			return nil
+		}
+	}
+	if schemeEnd <= schemeStart {
+		return nil
+	}
+	scheme := inner[schemeStart:schemeEnd]
+	if !isHTTPAuthSchemeToken(scheme) {
+		return nil
+	}
+	schemeLow := strings.ToLower(scheme)
+	if schemeLow == "bearer" {
+		relTokStart, relTokEnd, isBearer := skipLeadingBearerSchemeForCommaContinuation(inner[schemeStart:])
+		if !isBearer || relTokEnd <= relTokStart {
+			return nil
+		}
+		tok := inner[schemeStart+relTokStart : schemeStart+relTokEnd]
+		if !isBareDebugAuthSchemeCredentialToken(schemeLow, tok) {
+			return nil
+		}
+		var out []diagSpan
+		out = appendExplicitBearerSpanIfValid(out, inner[schemeStart:], baseOff+schemeStart, relTokStart, relTokEnd)
+		if len(out) > 0 {
+			extra := collectTrailingCommaHTTPAuthSchemeSpans(inner[schemeStart:], baseOff+schemeStart, relTokEnd)
+			if len(extra) > 0 {
+				out = append(out, extra...)
+			}
+		}
+		return out
+	}
+	firstTokEnd := schemeEnd
+	if firstTokEnd < len(inner) && inner[firstTokEnd] == ',' {
+		firstTokEnd++
+	}
+	vEnd, _, _, sawAuthParam, tokenCount, _ := scanHTTPAuthSchemePayloadEndWithMetaMode(inner, schemeStart, firstTokEnd, true)
+	if vEnd <= schemeEnd {
+		return nil
+	}
+	shouldRedact := sawAuthParam
+	if !shouldRedact && tokenCount == 1 {
+		tok := strings.TrimSpace(strings.TrimLeft(inner[schemeEnd:vEnd], " \t,"))
+		shouldRedact = isBareDebugAuthSchemeCredentialToken(schemeLow, tok)
+	}
+	if !shouldRedact {
+		return nil
+	}
+	out := []diagSpan{{
+		start: baseOff + schemeStart,
+		end:   baseOff + vEnd,
+		kind:  diagSpanCred,
+		repl:  "[REDACTED]",
+	}}
+	extra := collectTrailingCommaHTTPAuthSchemeSpans(inner, baseOff, vEnd)
+	if len(extra) > 0 {
+		out = append(out, extra...)
+	}
+	return out
+}
+
+func collectBareDebugAuthWrapperSpansInLine(line string, lineOffset int, enclosingMasks []diagSpan) []diagSpan {
+	if !strings.Contains(line, "Str(") && !strings.Contains(line, "Slice([") {
+		return nil
+	}
+	eol := stripSingleTrailingCR(line, len(line))
+	var spans []diagSpan
+	nextCloseParen := -1
+	nextStrIdx := -1
+	nextSliceIdx := -1
+	for pos := 0; pos < eol; {
+		if nextStrIdx < pos {
+			if rel := strings.Index(line[pos:eol], "Str("); rel >= 0 {
+				nextStrIdx = pos + rel
+			} else {
+				nextStrIdx = eol
+			}
+		}
+		if nextSliceIdx < pos {
+			if rel := strings.Index(line[pos:eol], "Slice(["); rel >= 0 {
+				nextSliceIdx = pos + rel
+			} else {
+				nextSliceIdx = eol
+			}
+		}
+		if nextStrIdx >= eol && nextSliceIdx >= eol {
+			break
+		}
+		isSlice := false
+		idx := nextStrIdx
+		if nextSliceIdx < nextStrIdx {
+			idx = nextSliceIdx
+			isSlice = true
+		}
+		if idx > 0 && (isASCIIAlnum(line[idx-1]) || line[idx-1] == '_') {
+			pos = idx + 1
+			continue
+		}
+		if isPosCoveredBySortedMasks(lineOffset+idx, enclosingMasks) {
+			if isSlice {
+				pos = idx + len("Slice([")
+			} else {
+				pos = idx + len("Str(")
+			}
+			continue
+		}
+		if !isSlice {
+			innerStart := idx + len("Str(")
+			innerEnd := eol
+			if closeParen := findNextCloseParenCached(line, innerStart, eol, &nextCloseParen); closeParen >= 0 {
+				innerEnd = closeParen
+			}
+			// Advance nextStrIdx monotonically past innerStart so repeated unclosed
+			// Str( openers stay strictly O(N) without rescanning for absent Slice([.
+			if rel := strings.Index(line[innerStart:eol], "Str("); rel >= 0 {
+				nextStrIdx = innerStart + rel
+			} else {
+				nextStrIdx = eol
+			}
+			if nextStrIdx < innerEnd {
+				innerEnd = nextStrIdx
+			}
+			if nextSliceIdx < innerEnd {
+				innerEnd = nextSliceIdx
+			}
+			if sp := matchBareDebugAuthSchemeSpans(line[innerStart:innerEnd], lineOffset+innerStart); len(sp) > 0 {
+				for _, s := range sp {
+					if !isPosCoveredBySortedMasks(s.start, enclosingMasks) {
+						spans = append(spans, s)
+					}
+				}
+				pos = max(innerStart, sp[len(sp)-1].end-lineOffset)
+			} else {
+				pos = innerStart
+			}
+			continue
+		}
+		// Scan quoted elements inside bare Slice([...]) in strictly O(N).
+		cur := idx + len("Slice([")
+		expectedQuoteBS := -1
+		for cur < eol {
+			for cur < eol && (line[cur] == ' ' || line[cur] == '\t' || line[cur] == ',') {
+				cur++
+			}
+			if cur >= eol {
+				break
+			}
+			if line[cur] == ']' {
+				cur++
+				break
+			}
+			bs := 0
+			for cur+bs < eol && line[cur+bs] == '\\' {
+				bs++
+			}
+			if cur+bs >= eol || line[cur+bs] != '"' {
+				break
+			}
+			if bs > 0 && !isJSONEscapedQuoteBS(bs) {
+				break
+			}
+			if expectedQuoteBS == -1 {
+				expectedQuoteBS = bs
+			} else if !authArrayQuoteMatches(expectedQuoteBS, bs) {
+				break
+			}
+			valStart := cur + bs + 1
+			valEnd := eol
+			nextCur := eol
+			if bs == 0 {
+				if closeRel := findClosingDoubleQuoteOnLine(line[valStart:eol]); closeRel >= 0 {
+					valEnd = valStart + closeRel
+					nextCur = valEnd + 1
+				}
+			} else if closeRel := findClosingJSONEscapedQuoteWithBS(line[valStart:eol], bs); closeRel >= 0 {
+				valEnd = valStart + closeRel
+				nextCur = valEnd + bs + 1
+			}
+			if valEnd > valStart {
+				if sp := matchBareDebugAuthSchemeSpans(line[valStart:valEnd], lineOffset+valStart); len(sp) > 0 {
+					for _, s := range sp {
+						if !isPosCoveredBySortedMasks(s.start, enclosingMasks) {
+							spans = append(spans, s)
+						}
+					}
+				}
+			}
+			cur = nextCur
+		}
+		pos = max(idx+len("Slice(["), cur)
+	}
+	return spans
+}
+
 func scanLogfmtUnquotedFieldEndWithFlags(line string, valStart int, keyFlags logfmtKeyClassFlags) (vEnd, nextIdx int, commaConsumed bool) {
 	if isDataURIPrefix(line[valStart:]) {
 		return scanDataURITokenEnd(line, valStart)
@@ -24976,13 +25319,18 @@ func scanLogfmtUnquotedFieldEndWithFlags(line string, valStart int, keyFlags log
 				}
 			}
 		case ';':
-			if !credKey && !suppressInternalSplit && !seenSchemeSep {
+			if !suppressInternalSplit && !seenSchemeSep {
 				restStart := j + 1
 				for restStart < len(line) && (line[restStart] == ' ' || line[restStart] == '\t') {
 					restStart++
 				}
-				if k2, _ := scanLogfmtKeyEnd(line, restStart, len(line)); k2 > restStart && k2 < len(line) && line[k2] == '=' &&
-					!isTrailingBase64PaddingEqAt(line, k2) && isExplicitStandaloneCredentialLogfmtKey(line[restStart:k2]) {
+				if !credKey {
+					if k2, _ := scanLogfmtKeyEnd(line, restStart, len(line)); k2 > restStart && k2 < len(line) && line[k2] == '=' &&
+						!isTrailingBase64PaddingEqAt(line, k2) && isExplicitStandaloneCredentialLogfmtKey(line[restStart:k2]) {
+						return j, j + 1, true
+					}
+				} else if hasSemicolonConnStringAnchorInLine(line) &&
+					(restStart >= len(line) || isTrailingLineCR(line, restStart) || hasConnStringKVAfterSemicolon(line, restStart)) {
 					return j, j + 1, true
 				}
 			}
@@ -25012,7 +25360,7 @@ func scanLogfmtUnquotedFieldEndWithFlags(line string, valStart int, keyFlags log
 			for afterWS < len(line) && (line[afterWS] == ' ' || line[afterWS] == '\t') {
 				afterWS++
 			}
-			if afterWS < len(line) && !isTrailingLineCR(line, afterWS) {
+			if afterWS < len(line) && !isTrailingLineCR(line, afterWS) && !startsWithBareHTTPMethodPath(line, afterWS) {
 				if extEnd, extNext, extComma, sawAuthParam, tokenCount, _ := scanHTTPAuthSchemePayloadEndWithMeta(line, valStart, j); extEnd > j {
 					if sawAuthParam || (tokenCount == 1 && (looksLikeColonHTTPAuthSingleTokenPayload(line, j, extEnd, false) || !isBenignLogfmtProseSchemeOperand(line, j, extEnd))) {
 						return extEnd, extNext, extComma
@@ -26668,6 +27016,81 @@ func isConnStringAnchorKeyLow(kLow string) bool {
 	default:
 		return false
 	}
+}
+
+func hasSemicolonConnStringAnchorInLine(line string) bool {
+	if strings.IndexByte(line, ';') < 0 && !containsASCIIFold(line, `\u003b`) {
+		return false
+	}
+	if strings.IndexByte(line, '=') < 0 && !containsASCIIFold(line, `\u003d`) {
+		return false
+	}
+	for i := 0; i < len(line); {
+		for i < len(line) && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\n' || line[i] == ';') {
+			i++
+		}
+		if i >= len(line) {
+			break
+		}
+		kStart := i
+		eqPos := -1
+		semiPos := len(line)
+		for p := i; p < len(line); p++ {
+			if line[p] == '=' {
+				eqPos = p
+				break
+			}
+			if line[p] == ';' || line[p] == '\r' || line[p] == '\n' {
+				semiPos = p
+				break
+			}
+		}
+		if eqPos > kStart {
+			rawKey := strings.TrimSpace(line[kStart:eqPos])
+			if qRel := strings.LastIndexAny(rawKey, `"'`); qRel >= 0 && qRel+1 < len(rawKey) {
+				rawKey = strings.TrimSpace(rawKey[qRel+1:])
+			}
+			if isConnStringAnchorKeyLow(strings.ToLower(rawKey)) {
+				return true
+			}
+			// Advance past this segment to the next semicolon.
+			i = eqPos + 1
+			for i < len(line) && line[i] != ';' {
+				i++
+			}
+			continue
+		}
+		if semiPos < len(line) {
+			i = semiPos + 1
+		} else {
+			break
+		}
+	}
+	return false
+}
+
+func hasConnStringKVAfterSemicolon(line string, start int) bool {
+	if start >= len(line) || isTrailingLineCR(line, start) {
+		return false
+	}
+	first := line[start]
+	if (first < 'a' || first > 'z') && (first < 'A' || first > 'Z') && first != '_' {
+		return false
+	}
+	limit := min(len(line), start+48)
+	for p := start; p < limit; p++ {
+		c := line[p]
+		if c == '=' {
+			return p > start && !isTrailingBase64PaddingEqAt(line, p)
+		}
+		if c == ';' || c == '"' || c == '\'' || c == '\r' || c == '\n' || c == '{' || c == '}' {
+			return false
+		}
+		if !isASCIIAlnum(c) && c != '_' && c != '-' && c != '.' && c != ' ' && c != '\t' {
+			return false
+		}
+	}
+	return false
 }
 
 func isLibpqAnchorKeyLow(kLow string) bool {
@@ -29607,6 +30030,23 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 		if valStart < len(line) && line[valStart] == '"' {
 			rel := scanUnescapedQuoteOrEOL(line[valStart+1:])
 			closeQ := valStart + 1 + rel
+			if closeQ < len(line) && closeQ+1 < len(line) && (line[closeQ+1] == '"' || line[closeQ+1] == ';') && hasSemicolonConnStringAnchorInLine(line) {
+				// Support ADO.NET doubled quotes (`Password="my""secret";Encrypt=yes`) in standalone semicolon connection strings.
+				for closeQ < len(line) && closeQ+1 < len(line) && line[closeQ+1] == '"' {
+					nextRel := scanUnescapedQuoteOrEOL(line[closeQ+2:])
+					closeQ = closeQ + 2 + nextRel
+				}
+				if closeQ < len(line) && (closeQ+1 >= len(line) || line[closeQ+1] == ';' || line[closeQ+1] == ' ' || line[closeQ+1] == '\t' || isTrailingLineCR(line, closeQ+1)) {
+					st.evalQuotedField(key, valStart, closeQ)
+					if closeQ+1 < len(line) && line[closeQ+1] == ';' {
+						i = closeQ + 2
+					} else {
+						i = closeQ + 1
+					}
+					afterField = true
+					continue
+				}
+			}
 			if closeQ >= len(line) {
 				st.evalHardUnsafeSlice(key, valStart+1, stripSingleTrailingCR(line, len(line)))
 				invalidLogfmt = true
@@ -29647,9 +30087,15 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 				isSingleQuotedConnStr := keyFlags&(logfmtKeyExplicitCred|logfmtKeyCredBearing) == 0 &&
 					(closeQ+1 >= eol || line[closeQ+1] == ' ' || line[closeQ+1] == '\t' || line[closeQ+1] == ',') &&
 					(strings.IndexByte(innerSQ, ';') >= 0 || hasLibpqAnchorHint(innerSQ)) && strings.IndexByte(innerSQ, '=') >= 0
-				if isJDBCOrSQLServer || isSingleQuotedConnStr {
+				isSingleQuotedCredVal := keyFlags&(logfmtKeyExplicitCred|logfmtKeyCredBearing) != 0 &&
+					(closeQ+1 >= eol || line[closeQ+1] == ' ' || line[closeQ+1] == '\t' || line[closeQ+1] == ',' || line[closeQ+1] == ';')
+				if isJDBCOrSQLServer || isSingleQuotedConnStr || isSingleQuotedCredVal {
 					st.evalQuotedField(key, valStart, closeQ)
-					i = min(eol, closeQ+1)
+					if isSingleQuotedCredVal && closeQ+1 < eol && line[closeQ+1] == ';' && hasSemicolonConnStringAnchorInLine(line) {
+						i = min(eol, closeQ+2)
+					} else {
+						i = min(eol, closeQ+1)
+					}
 					afterField = true
 					continue
 				}
@@ -30353,6 +30799,52 @@ func collectCollectorPathErrorSpansInLineWithContainerStateAndEnclosingMasks(lin
 			cursor = pathStart
 			continue
 		}
+		isExplicitOp := !strings.Contains(strings.ToLower(op), "credentials")
+		appendExplicitQuotedTail := func(closePos int) int {
+			if !isExplicitOp || closePos >= len(line) {
+				return closePos
+			}
+			scanBase, segEnd := scanCredentialPathSegEndWithBase(line, opStart, closePos, jsonCtx, logfmtCtx)
+			if segEnd <= closePos {
+				return closePos
+			}
+			cacheKey := pathErrorErrnoCacheKey{scanBase: scanBase, segEnd: segEnd}
+			var cache *pathErrorErrnoSegCache
+			switch {
+			case lastErrnoCache != nil && lastErrnoKey == cacheKey:
+				cache = lastErrnoCache
+			case errnoCacheBySeg != nil && errnoCacheBySeg[cacheKey] != nil:
+				cache = errnoCacheBySeg[cacheKey]
+			default:
+				cache = buildPathErrorErrnoSegCache(line, scanBase, segEnd)
+				if lastErrnoCache == nil {
+					lastErrnoKey = cacheKey
+					lastErrnoCache = cache
+				} else {
+					if errnoCacheBySeg == nil {
+						errnoCacheBySeg = map[pathErrorErrnoCacheKey]*pathErrorErrnoSegCache{
+							lastErrnoKey: lastErrnoCache,
+						}
+					}
+					errnoCacheBySeg[cacheKey] = cache
+				}
+			}
+			if _, tailRel, ok := cache.queryWithPartialTail(line, closePos); ok && tailRel >= 0 && closePos+tailRel < segEnd {
+				unsafeTailStart := closePos + tailRel
+				if coveredTailStart < 0 || unsafeTailStart < coveredTailStart || segEnd > coveredTailEnd {
+					spans = append(spans, diagSpan{
+						start: lineOffset + unsafeTailStart,
+						end:   lineOffset + segEnd,
+						kind:  diagSpanCred,
+						repl:  "[REDACTED]",
+					})
+					coveredTailStart = unsafeTailStart
+					coveredTailEnd = segEnd
+				}
+				return segEnd
+			}
+			return closePos
+		}
 		if strings.HasPrefix(line[pathStart:], `\"`) {
 			qStart := pathStart + 2
 			endRel := findClosingJSONEscapedQuote(line[qStart:])
@@ -30365,7 +30857,7 @@ func collectCollectorPathErrorSpansInLineWithContainerStateAndEnclosingMasks(lin
 						repl:  "[REDACTED]",
 					})
 				}
-				cursor = qStart + endRel + 2
+				cursor = appendExplicitQuotedTail(qStart + endRel + 2)
 				continue
 			}
 			// Fallback: unclosed JSON-escaped path has no closing delimiter yet,
@@ -30393,7 +30885,7 @@ func collectCollectorPathErrorSpansInLineWithContainerStateAndEnclosingMasks(lin
 						repl:  "[REDACTED]",
 					})
 				}
-				cursor = qStart + endRel + 1
+				cursor = appendExplicitQuotedTail(qStart + endRel + 1)
 				continue
 			}
 			segEnd := qStart
@@ -30419,7 +30911,6 @@ func collectCollectorPathErrorSpansInLineWithContainerStateAndEnclosingMasks(lin
 			continue
 		}
 		// Strip trailing ": <os errno>" only when prefixed with ": " and non-path suffix.
-		isExplicitOp := !strings.Contains(strings.ToLower(op), "credentials")
 		pathEnd := segEnd
 		unsafeTailStart := -1
 		if isExplicitOp {
@@ -35715,10 +36206,39 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 				break
 			}
 		}
-		// Single-quoted value inside JSON string (e.g. password='MY_SECRET').
+		// Single-quoted value inside JSON string (e.g. password='MY_SECRET' or password='a\\'b c').
 		if (isDirectCredKey || isDigestResponseKey) && inner[valStart] == '\'' {
 			qStart := valStart + 1
-			if closeRel := strings.IndexByte(inner[qStart:], '\''); closeRel >= 0 {
+			closeRel := -1
+			for p := qStart; p < len(inner); {
+				if inner[p] == '\\' {
+					bs := 0
+					for p+bs < len(inner) && inner[p+bs] == '\\' {
+						bs++
+					}
+					if p+bs < len(inner) && inner[p+bs] == '\'' {
+						// In JSON strings, `\'` or `\\'` (JSON-encoded libpq `\'`) escapes a literal apostrophe
+						// unless `\\'` is followed by whitespace/delimiter closing the quoted value.
+						after := p + bs + 1
+						if bs%2 == 1 || (after < len(inner) && inner[after] != ' ' && inner[after] != '\t' && inner[after] != ';' && inner[after] != ',') {
+							p = after
+							continue
+						}
+					}
+					p += bs
+					continue
+				}
+				if inner[p] == '\'' {
+					if p+1 < len(inner) && inner[p+1] == '\'' {
+						p += 2
+						continue
+					}
+					closeRel = p - qStart
+					break
+				}
+				p++
+			}
+			if closeRel >= 0 {
 				qEnd := qStart + closeRel
 				if qEnd > qStart {
 					val := inner[qStart:qEnd]
@@ -35777,7 +36297,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 					for afterWS < len(inner) && (inner[afterWS] == ' ' || inner[afterWS] == '\t') {
 						afterWS++
 					}
-					if afterWS < len(inner) {
+					if afterWS < len(inner) && !startsWithBareHTTPMethodPath(inner, afterWS) {
 						if extEnd, _, extComma, sawAuthParam, tokenCount, _ := scanHTTPAuthSchemePayloadEndWithMeta(inner, valStart, j); extEnd > j {
 							if sawAuthParam || (tokenCount == 1 && (looksLikeColonHTTPAuthSingleTokenPayload(inner, j, extEnd, false) || !isBenignLogfmtProseSchemeOperand(inner, j, extEnd))) {
 								vEnd = extEnd
@@ -36504,6 +37024,9 @@ func appendNonQuotedStructuralSpansCore(
 			allowFreshHere = false
 		}
 		colonSpans := collectColonHTTPAuthSchemeSpansInLine(line, offset, enclosingMasks)
+		if bareDebugSpans := collectBareDebugAuthWrapperSpansInLine(line, offset, enclosingMasks); len(bareDebugSpans) > 0 {
+			colonSpans = append(colonSpans, bareDebugSpans...)
+		}
 		if dataURISpans := collectStandaloneDataURISpansInLine(line, offset, enclosingMasks); len(dataURISpans) > 0 {
 			colonSpans = append(colonSpans, dataURISpans...)
 		}
@@ -36522,6 +37045,16 @@ func appendNonQuotedStructuralSpansCore(
 					})
 				}
 			}, 0, false)
+			appendBareHTTPRequestTargetSpans(line[:eolLine], offset, func(s, e int) {
+				if !isPosCoveredBySortedMasks(s, enclosingMasks) {
+					colonSpans = append(colonSpans, diagSpan{
+						start: s,
+						end:   e,
+						kind:  diagSpanCred,
+						repl:  "[REDACTED]",
+					})
+				}
+			})
 		}
 		if strings.IndexByte(line, '&') >= 0 || containsASCIIFold(line, `\u0026`) {
 			eolLine := stripSingleTrailingCR(line, len(line))

@@ -21577,12 +21577,16 @@ func TestPrepareReleaseWorkflowRejectsBrokenVulncheckGate(t *testing.T) {
 	}
 }
 
-// TestReleaseWorkflowsUseFullSHAPins ensures every uses: action in release.yml
-// and prepare-release.yml is pinned to a full 40-character commit SHA, not a
-// floating tag like @v7.
+// TestReleaseWorkflowsUseFullSHAPins ensures every uses: action in release.yml,
+// prepare-release.yml, and testbench-parity.yml is pinned to a full 40-character
+// commit SHA, not a floating tag like @v7.
 func TestReleaseWorkflowsUseFullSHAPins(t *testing.T) {
 	shaPattern := regexp.MustCompile(`uses: (\S+)@([0-9a-f]{40})\s*#\s*v\d+`)
-	for _, path := range []string{".github/workflows/release.yml", ".github/workflows/prepare-release.yml"} {
+	for _, path := range []string{
+		".github/workflows/release.yml",
+		".github/workflows/prepare-release.yml",
+		".github/workflows/testbench-parity.yml",
+	} {
 		raw := testsupport.ReadRepoText(t, path)
 		// Find every uses: line and verify it has a 40-char SHA.
 		usesLines := regexp.MustCompile(`uses: \S+@\S+`).FindAllString(raw, -1)
@@ -21616,6 +21620,111 @@ func TestReleaseWorkflowsUseFullSHAPins(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func checkTestbenchParityWorkflowContract(raw string) error {
+	var wf struct {
+		Permissions map[string]string `yaml:"permissions"`
+		Jobs        map[string]struct {
+			Permissions map[string]string `yaml:"permissions"`
+			Steps       []struct {
+				Name string         `yaml:"name"`
+				Uses string         `yaml:"uses"`
+				With map[string]any `yaml:"with"`
+				Run  string         `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal([]byte(raw), &wf); err != nil {
+		return fmt.Errorf("unmarshaling workflow: %w", err)
+	}
+	if len(wf.Permissions) != 1 || wf.Permissions["contents"] != "read" {
+		return fmt.Errorf("top-level permissions = %v, want strictly {contents: read}", wf.Permissions)
+	}
+	if len(wf.Jobs) == 0 {
+		return fmt.Errorf("workflow defines no jobs")
+	}
+	fullSHARef := regexp.MustCompile(`^[^@\s]+@[0-9a-f]{40}$`)
+	usesCount := 0
+	sawCheckout := false
+	for jobName, job := range wf.Jobs {
+		for scope, level := range job.Permissions {
+			if level != "read" && level != "none" {
+				return fmt.Errorf("job %s grants non-read permission %s: %s", jobName, scope, level)
+			}
+		}
+		for i, step := range job.Steps {
+			if strings.Contains(step.Run, "${{") {
+				return fmt.Errorf("job %s step %d interpolates ${{ into a run block", jobName, i)
+			}
+			if step.Uses == "" {
+				continue
+			}
+			usesCount++
+			if !fullSHARef.MatchString(step.Uses) {
+				return fmt.Errorf("job %s step %d uses %q which is not pinned to a full 40-char commit SHA", jobName, i, step.Uses)
+			}
+			if strings.HasPrefix(step.Uses, "actions/checkout@") {
+				sawCheckout = true
+				pc, ok := step.With["persist-credentials"]
+				if !ok {
+					return fmt.Errorf("job %s step %d actions/checkout must set persist-credentials: false", jobName, i)
+				}
+				if b, ok := pc.(bool); !ok || b {
+					return fmt.Errorf("job %s step %d actions/checkout persist-credentials = %v, want false", jobName, i, pc)
+				}
+			}
+		}
+	}
+	if usesCount == 0 {
+		return fmt.Errorf("workflow has no uses: actions")
+	}
+	if !sawCheckout {
+		return fmt.Errorf("workflow has no actions/checkout step")
+	}
+	return nil
+}
+
+// TestTestbenchParityWorkflowSupplyChainContract enforces full 40-char commit
+// SHA action pins, read-only least-privilege permissions, persist-credentials:
+// false on checkout, and zero ${{ interpolation in run: blocks for
+// .github/workflows/testbench-parity.yml.
+func TestTestbenchParityWorkflowSupplyChainContract(t *testing.T) {
+	raw := testsupport.ReadRepoText(t, ".github/workflows/testbench-parity.yml")
+	if err := checkTestbenchParityWorkflowContract(raw); err != nil {
+		t.Fatalf(".github/workflows/testbench-parity.yml failed supply-chain contract: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		wf   string
+	}{
+		{
+			name: "floating_tag_rejected",
+			wf:   strings.Replace(raw, "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "actions/checkout@v7", 1),
+		},
+		{
+			name: "write_permission_rejected",
+			wf:   strings.Replace(raw, "contents: read", "contents: write", 1),
+		},
+		{
+			name: "job_write_permission_rejected",
+			wf:   strings.Replace(raw, "runs-on: ubuntu-latest", "permissions:\n      issues: write\n    runs-on: ubuntu-latest", 1),
+		},
+		{
+			name: "persist_credentials_true_rejected",
+			wf:   strings.Replace(raw, "persist-credentials: false", "persist-credentials: true", 1),
+		},
+		{
+			name: "run_template_interpolation_rejected",
+			wf:   strings.Replace(raw, "go test -count=1", "echo ${{ github.ref }} && go test -count=1", 1),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := checkTestbenchParityWorkflowContract(tc.wf); err == nil {
+				t.Fatalf("checkTestbenchParityWorkflowContract unexpectedly accepted %s", tc.name)
+			}
+		})
 	}
 }
 
