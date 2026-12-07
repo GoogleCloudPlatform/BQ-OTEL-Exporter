@@ -10599,7 +10599,7 @@ func (vt *makeVarTracker) textMayReachEval(text string) bool {
 	if strings.Contains(text, "$(eval") || strings.Contains(text, "${eval") {
 		return true
 	}
-	if len(vt.hasDirectEval) == 0 && !strings.Contains(text, "eval") {
+	if len(vt.hasDirectEval) == 0 && !strings.Contains(text, "eval") && !strings.Contains(text, "$(call") && !strings.Contains(text, "${call") {
 		return false
 	}
 	if !strings.Contains(text, "$") {
@@ -10758,8 +10758,17 @@ func (vt *makeVarTracker) textMayReachEval(text string) bool {
 					if strings.Contains(callee, "$") {
 						targets, conservative := vt.resolveDynamicVarExprTargets(callee)
 						if conservative {
-							found = true
-							return
+							if len(vt.hasDirectEval) > 0 {
+								found = true
+								return
+							}
+							if len(parts) > 1 {
+								bodyArg := strings.Join(parts[1:], ",")
+								if strings.ContainsAny(bodyArg, "=:$") || strings.Contains(bodyArg, "undefine") || strings.Contains(bodyArg, "include") {
+									found = true
+									return
+								}
+							}
 						}
 						for _, tgt := range targets {
 							if tgt == "eval" || (!isKnownMakeBuiltinCallName(tgt) && vt.varMayReachEval(tgt)) {
@@ -15157,10 +15166,12 @@ func extractEagerPass1MakeInvocations(rawText string, callArgs []string, env mak
 						scan(callee, depth+1)
 					}
 					calleeIsEval := callee == "eval"
-					if !calleeIsEval && strings.Contains(callee, "$") && env != nil {
-						if expC, uC, ovC := expandMakeVarsChecked(callee, env, 0, false); !uC && !ovC && strings.TrimSpace(expC) == "eval" {
+					if !calleeIsEval && strings.Contains(callee, "$") && len(parts) > 1 {
+						if env == nil || overflow || hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(callee, env)) {
 							calleeIsEval = true
-						} else if defC, uD, ovD := expandMakeVarsChecked(callee, env, 0, true); !uD && !ovD && strings.TrimSpace(defC) == "eval" {
+						} else if expC, uC, ovC := expandMakeVarsChecked(callee, env, 0, false); uC || ovC || strings.TrimSpace(expC) == "eval" {
+							calleeIsEval = true
+						} else if defC, uD, ovD := expandMakeVarsChecked(callee, env, 0, true); uD || ovD || strings.TrimSpace(defC) == "eval" {
 							calleeIsEval = true
 						}
 					}
@@ -15170,7 +15181,9 @@ func extractEagerPass1MakeInvocations(rawText string, callArgs []string, env mak
 						if strings.TrimSpace(eb) != "" && !slices.Contains(evalBodies, eb) {
 							evalBodies = append(evalBodies, eb)
 						}
-						break
+						if callee == "eval" {
+							break
+						}
 					}
 					cArgs := make([]string, len(parts)-1)
 					for idx, p := range parts[1:] {
@@ -17091,7 +17104,7 @@ func isMakeGenerativeFuncName(fn string) bool {
 func extractMakeEvalCandidateTexts(evalBody string) (candidates, generativeExprs []string) {
 	hasColonlessDynamicBranch := func(branches []string) bool {
 		for _, br := range branches {
-			if strings.Contains(br, "$") && !strings.Contains(br, ":") {
+			if strings.Contains(br, "$") && !makeEvalTextAllGenSublinesHaveOuterRuleColon(br) {
 				return true
 			}
 		}
@@ -23296,15 +23309,23 @@ func scanMakeTemplateInvocationsDetailed(s string, inDefineBody, trackDirectRefs
 				// Per GNU Make §8.6, `$(call eval,BODY)` invokes the built-in
 				// `eval` directly (joining trailing commas per `eval`'s max_args=1).
 				calleeCanBeEval := callee == "eval"
-				if !calleeCanBeEval && strings.Contains(callee, "$") && envs != nil {
-					for _, env := range envs {
-						if expC, uC, ovC := expandMakeVarsChecked(callee, env, 0, false); !uC && !ovC && strings.TrimSpace(expC) == "eval" {
-							calleeCanBeEval = true
-							break
-						}
-						if defC, uD, ovD := expandMakeVarsChecked(callee, env, 0, true); !uD && !ovD && strings.TrimSpace(defC) == "eval" {
-							calleeCanBeEval = true
-							break
+				if !calleeCanBeEval && !inDefineBody && strings.Contains(callee, "$") && len(callArgs) > 0 {
+					if envs == nil || globalOverflow {
+						calleeCanBeEval = true
+					} else {
+						for _, env := range envs {
+							if hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(callee, env)) {
+								calleeCanBeEval = true
+								break
+							}
+							if expC, uC, ovC := expandMakeVarsChecked(callee, env, 0, false); uC || ovC || strings.TrimSpace(expC) == "eval" {
+								calleeCanBeEval = true
+								break
+							}
+							if defC, uD, ovD := expandMakeVarsChecked(callee, env, 0, true); uD || ovD || strings.TrimSpace(defC) == "eval" {
+								calleeCanBeEval = true
+								break
+							}
 						}
 					}
 				}
@@ -23314,6 +23335,10 @@ func scanMakeTemplateInvocationsDetailed(s string, inDefineBody, trackDirectRefs
 						evalBodies = append(evalBodies, evalBody)
 					}
 					scan(evalBody, true)
+					if callee != "eval" {
+						addCall(callee, callArgs, insideEval, false)
+						scan(callee, insideEval)
+					}
 				} else {
 					addCall(callee, callArgs, insideEval, false)
 					scan(argRest, insideEval)
@@ -45725,6 +45750,22 @@ func TestIssue277MakeAndShellEdgeCases(t *testing.T) {
 				name: "standalone_call_eval_override_recipe_reject",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nDUMMY := $(call eval,test: ; @echo HIJACKED)\n",
 			},
+			{
+				name: "eval_if_recipe_colon_eq_decoy_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(if 1,$(UNDEF) ; @x:=1; echo HIJACKED))\n",
+			},
+			{
+				name: "eval_if_comment_colon_decoy_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(if 1,$(UNDEF) ; @echo HIJACKED # note: x))\n",
+			},
+			{
+				name: "eval_call_if_recipe_colon_eq_decoy_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(call if,1,$(UNDEF) ; @x:=1; echo HIJACKED))\n",
+			},
+			{
+				name: "standalone_call_dyn_nonoverride_fn_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nFN := noop\nnoop = ok\nDUMMY := $(call $(FN),test: ; @echo HIJACKED)\n",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if got, _ := makefileTargetRecipeLines(tc.mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
@@ -45770,6 +45811,18 @@ func TestIssue277MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name: "standalone_call_eval_clears_guard_reject",
 				mf:   "override ENABLE_QUICK := yes\nDUMMY := $(call eval,override ENABLE_QUICK :=)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "eval_if_goflags_colon_eq_decoy_reject",
+				mf:   "$(eval $(if 1,$(UNDEF) export GOFLAGS := -short))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "standalone_call_dyn_override_eval_backslash_goflags_reject",
+				mf:   "override ENABLE_QUICK := yes\noverride FN := eval\nDUMMY := $(call $(FN),override ENABLE_QUICK :=)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "standalone_call_dyn_qmark_fn_goflags_reject",
+				mf:   "FN ?= safe\nsafe =\nDUMMY := $(call $(FN),test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -45828,6 +45881,11 @@ func TestIssue277MakeAndShellEdgeCases(t *testing.T) {
 				// Regression (false-rejected on 7487a7d0a68d before firstword in evalMakeBuiltinCall).
 				name: "benign_call_override_fn_firstword_safe",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride FN := firstword\noverride TARGET_NAME := lint\n$(eval $(call $(FN),$(TARGET_NAME)): ; @true)\n",
+			},
+			{
+				// Control (already accepted on 7487a7d0a68d): benign dynamic call under override selector does not invalidate guard.
+				name: "benign_dyn_call_plain_arg_preserves_guard_safe",
+				mf:   "override ENABLE_QUICK := yes\noverride HANDLER := fn\nfn = $(1)\nDUMMY := $(call $(HANDLER),foo)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -45914,6 +45972,18 @@ func TestIssue277MakeAndShellEdgeCases(t *testing.T) {
 				// Regression (failed open on 7487a7d0a68d).
 				name:    "repo_plus_standalone_call_eval_override_recipe_rejected",
 				append:  "\nDUMMY := $(call eval,test: ; @echo HIJACKED)\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 7487a7d0a68d).
+				name:    "repo_plus_eval_if_recipe_colon_eq_decoy_rejected",
+				append:  "\n$(eval $(if 1,$(UNDEF) ; @x:=1; echo HIJACKED))\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 7487a7d0a68d).
+				name:    "repo_plus_standalone_call_dyn_nonoverride_fn_override_recipe_rejected",
+				append:  "\nFN := noop\nnoop = ok\nDUMMY := $(call $(FN),test: ; @echo HIJACKED)\n",
 				wantErr: true,
 			},
 		} {
