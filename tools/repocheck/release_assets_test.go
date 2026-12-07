@@ -9482,11 +9482,11 @@ func evalPureMakeWordFunc(expr string, vars makeVarEnv, depth int, useUnresolved
 		return strings.Join(strings.Fields(val), " "), true
 	case "addprefix", "addsuffix":
 		parts := splitMakeTopLevelCommas(rest)
-		if len(parts) != 2 {
+		if len(parts) < 2 {
 			return "", false
 		}
 		affix, ok1 := expandArg(parts[0])
-		list, ok2 := expandArg(parts[1])
+		list, ok2 := expandArg(strings.Join(parts[1:], ","))
 		if !ok1 || !ok2 {
 			return "", false
 		}
@@ -9500,13 +9500,26 @@ func evalPureMakeWordFunc(expr string, vars makeVarEnv, depth int, useUnresolved
 			}
 		}
 		return strings.Join(out, " "), true
+	case "firstword", "lastword":
+		val, ok := expandArg(rest)
+		if !ok {
+			return "", false
+		}
+		words := strings.Fields(val)
+		if len(words) == 0 {
+			return "", true
+		}
+		if head == "firstword" {
+			return words[0], true
+		}
+		return words[len(words)-1], true
 	case "filter", "filter-out":
 		parts := splitMakeTopLevelCommas(rest)
-		if len(parts) != 2 {
+		if len(parts) < 2 {
 			return "", false
 		}
 		patsStr, ok1 := expandArg(parts[0])
-		listStr, ok2 := expandArg(parts[1])
+		listStr, ok2 := expandArg(strings.Join(parts[1:], ","))
 		if !ok1 || !ok2 {
 			return "", false
 		}
@@ -9525,14 +9538,26 @@ func evalPureMakeWordFunc(expr string, vars makeVarEnv, depth int, useUnresolved
 			}
 		}
 		return strings.Join(out, " "), true
+	case "subst":
+		parts := splitMakeTopLevelCommas(rest)
+		if len(parts) < 3 {
+			return "", false
+		}
+		from, ok1 := expandArg(parts[0])
+		to, ok2 := expandArg(parts[1])
+		text, ok3 := expandArg(strings.Join(parts[2:], ","))
+		if !ok1 || !ok2 || !ok3 {
+			return "", false
+		}
+		return makeSubst(from, to, text), true
 	case "patsubst":
 		parts := splitMakeTopLevelCommas(rest)
-		if len(parts) != 3 {
+		if len(parts) < 3 {
 			return "", false
 		}
 		pat, ok1 := expandArg(parts[0])
 		repl, ok2 := expandArg(parts[1])
-		text, ok3 := expandArg(parts[2])
+		text, ok3 := expandArg(strings.Join(parts[2:], ","))
 		if !ok1 || !ok2 || !ok3 {
 			return "", false
 		}
@@ -10311,6 +10336,10 @@ func (vt *makeVarTracker) recordVarEvalDeps(name, val string) {
 	}
 	scanDeps = func(expr string, depth int) {
 		if depth > 8 {
+			if vt.hasDirectEval == nil {
+				vt.hasDirectEval = map[string]bool{}
+			}
+			vt.hasDirectEval[name] = true
 			return
 		}
 		for i := 0; i < len(expr); i++ {
@@ -10497,7 +10526,11 @@ func (vt *makeVarTracker) textMayReachEval(text string) bool {
 	found := false
 	var scan func(expr string, depth int)
 	scan = func(expr string, depth int) {
-		if found || depth > 8 {
+		if found {
+			return
+		}
+		if depth > 8 {
+			found = true
 			return
 		}
 		for i := 0; i < len(expr) && !found; i++ {
@@ -10841,28 +10874,57 @@ func isKnownHarmlessMakeShellBangRHS(rhs string) bool {
 		}
 		return true
 	}
-	switch fields[0] {
-	case "git":
-		if len(fields) < 2 {
+	isSafeGitPathToken := func(tok string) bool {
+		if tok == "" || tok[0] == '-' {
 			return false
 		}
-		switch fields[1] {
+		for i := 0; i < len(tok); i++ {
+			c := tok[i]
+			ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+				c == '.' || c == '_' || c == '/' || c == '-'
+			if !ok {
+				return false
+			}
+		}
+		return true
+	}
+	switch fields[0] {
+	case "git":
+		idx := 1
+		for idx < len(fields) {
+			switch fields[idx] {
+			case "-C":
+				if idx+1 >= len(fields) || !isSafeGitPathToken(fields[idx+1]) {
+					return false
+				}
+				idx += 2
+			case "--no-pager", "--literal-pathspecs", "--no-optional-locks":
+				idx++
+			default:
+				goto gitSubcmd
+			}
+		}
+	gitSubcmd:
+		if idx >= len(fields) {
+			return false
+		}
+		switch fields[idx] {
 		case "rev-parse":
-			for _, arg := range fields[2:] {
+			for _, arg := range fields[idx+1:] {
 				if !isSafeMetaToken(arg) {
 					return false
 				}
 			}
-			return len(fields) >= 3
+			return len(fields) >= idx+2
 		case "describe":
-			for _, arg := range fields[2:] {
+			for _, arg := range fields[idx+1:] {
 				if !isSafeMetaToken(arg) || strings.HasPrefix(arg, "--match") || strings.HasPrefix(arg, "--exclude") {
 					return false
 				}
 			}
 			return true
 		case "branch":
-			return len(fields) == 3 && fields[2] == "--show-current"
+			return len(fields) == idx+2 && fields[idx+1] == "--show-current"
 		default:
 			return false
 		}
@@ -10875,7 +10937,9 @@ func isKnownHarmlessMakeShellBangRHS(rhs string) bool {
 		return true
 	case "hostname":
 		return len(fields) == 1 || (len(fields) == 2 && (fields[1] == "-s" || fields[1] == "-f"))
-	case "pwd", "whoami", "nproc":
+	case "pwd":
+		return len(fields) == 1 || (len(fields) == 2 && (fields[1] == "-P" || fields[1] == "-L"))
+	case "whoami", "nproc":
 		return len(fields) == 1
 	case "id":
 		return len(fields) == 2 && (fields[1] == "-u" || fields[1] == "-g" || fields[1] == "-un" || fields[1] == "-gn")
@@ -10883,34 +10947,51 @@ func isKnownHarmlessMakeShellBangRHS(rhs string) bool {
 		if len(fields) == 2 && fields[1] == "version" {
 			return true
 		}
-		if len(fields) == 3 && fields[1] == "env" {
-			switch fields[2] {
-			case "GOOS", "GOARCH", "GOVERSION", "GOROOT", "GOPATH", "GOMOD", "CGO_ENABLED":
-				return true
-			}
-		}
-		return false
-	case "date":
-		idx := 1
-		if idx < len(fields) && fields[idx] == "-u" {
-			idx++
-		}
-		if idx == len(fields) {
-			return true
-		}
-		if idx == len(fields)-1 && strings.HasPrefix(fields[idx], "+") {
-			fmtArg := fields[idx]
-			for i := 1; i < len(fmtArg); i++ {
-				c := fmtArg[i]
-				ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-					c == '+' || c == '%' || c == '.' || c == '_' || c == ':' || c == '/' || c == '-'
-				if !ok {
+		if len(fields) >= 3 && fields[1] == "env" {
+			for _, arg := range fields[2:] {
+				switch arg {
+				case "GOOS", "GOARCH", "GOHOSTOS", "GOHOSTARCH", "GOVERSION", "GOROOT", "GOPATH", "GOMOD", "GOMODCACHE", "GOCACHE", "GOTOOLDIR", "CGO_ENABLED":
+				default:
 					return false
 				}
 			}
 			return true
 		}
 		return false
+	case "date":
+		sawUTC := false
+		sawFmt := false
+		for _, arg := range fields[1:] {
+			switch arg {
+			case "-u", "--utc", "--universal":
+				if sawUTC {
+					return false
+				}
+				sawUTC = true
+			case "-I", "-Idate", "-Ihours", "-Iminutes", "-Iseconds", "-Ins",
+				"--iso-8601", "--iso-8601=date", "--iso-8601=hours", "--iso-8601=minutes", "--iso-8601=seconds", "--iso-8601=ns",
+				"-R", "--rfc-email", "--rfc-2822",
+				"--rfc-3339=date", "--rfc-3339=seconds", "--rfc-3339=ns":
+				if sawFmt {
+					return false
+				}
+				sawFmt = true
+			default:
+				if sawFmt || !strings.HasPrefix(arg, "+") {
+					return false
+				}
+				for i := 1; i < len(arg); i++ {
+					c := arg[i]
+					ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+						c == '+' || c == '%' || c == '.' || c == '_' || c == ':' || c == '/' || c == '-'
+					if !ok {
+						return false
+					}
+				}
+				sawFmt = true
+			}
+		}
+		return true
 	default:
 		return false
 	}
@@ -10935,8 +11016,79 @@ func makeShellBangLinesMayEmitEval(rawLines []string) bool {
 	return makeShellBangRHSMayEmitEval(nonEmpty[0])
 }
 
+// splitMakeSubstRefParts splits a GNU Make substitution reference body
+// `VAR:pat=repl` into `(varName, pat, repl, true)` when `:` and `=` appear at
+// top-level variable nesting depth 0.
+func splitMakeSubstRefParts(inner string) (varName, pat, repl string, ok bool) {
+	colonIdx := findUnescapedMakeColon(inner)
+	if colonIdx <= 0 {
+		return "", "", "", false
+	}
+	rest := inner[colonIdx+1:]
+	eqIdx := -1
+	varDepth := 0
+	for i := 0; i < len(rest); i++ {
+		if rest[i] == '$' && i+1 < len(rest) {
+			if rest[i+1] == '$' {
+				i++
+				continue
+			}
+			if rest[i+1] == '(' || rest[i+1] == '{' {
+				varDepth++
+				i++
+				continue
+			}
+		}
+		if varDepth > 0 {
+			if rest[i] == ')' || rest[i] == '}' {
+				varDepth--
+			}
+			continue
+		}
+		if rest[i] == '=' {
+			eqIdx = i
+			break
+		}
+	}
+	if eqIdx < 0 {
+		return "", "", "", false
+	}
+	return inner[:colonIdx], rest[:eqIdx], rest[eqIdx+1:], true
+}
+
+func firstUnescapedMakePercent(s string) int {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if s[i] == '%' {
+			return i
+		}
+	}
+	return -1
+}
+
+// applyMakeSubstRefToWord applies GNU Make `$(VAR:pat=repl)` semantics to a
+// single loop word: `%` patterns use `makeWordPatternReplace` (`patsubst`),
+// while patterns without `%` replace a matching suffix.
+func applyMakeSubstRefToWord(word, pat, repl string) string {
+	if word == "" {
+		return ""
+	}
+	if firstUnescapedMakePercent(pat) >= 0 {
+		out, _ := makeWordPatternReplace(pat, repl, word)
+		return out
+	}
+	if strings.HasSuffix(word, pat) {
+		return word[:len(word)-len(pat)] + repl
+	}
+	return word
+}
+
 // substituteSingleMakeLoopVar substitutes unescaped `$(varName)` / `${varName}`
-// (and `$v` for 1-byte varName) with replacement while leaving `$$` untouched
+// (including substitution references `$(varName:pat=repl)` / `${varName:pat=repl}`
+// and `$v` for 1-byte varName) with replacement while leaving `$$` untouched
 // and respecting inner `$(foreach ...)` shadowing of `varName`.
 func substituteSingleMakeLoopVar(s, varName, replacement string) string {
 	if varName == "" || !strings.Contains(s, "$") {
@@ -10977,6 +11129,28 @@ func substituteSingleMakeLoopVar(s, varName, replacement string) string {
 				inner := s[i+2 : j]
 				if inner == varName {
 					b.WriteString(replacement)
+					i = j
+					continue
+				}
+				if refVar, refPat, refRepl, isSubst := splitMakeSubstRefParts(inner); isSubst && refVar == varName {
+					subPat := substituteSingleMakeLoopVar(refPat, varName, replacement)
+					subRepl := substituteSingleMakeLoopVar(refRepl, varName, replacement)
+					if !strings.Contains(replacement, "$") && !strings.Contains(subPat, "$") && !strings.Contains(subRepl, "$") {
+						b.WriteString(applyMakeSubstRefToWord(replacement, subPat, subRepl))
+					} else {
+						// Either masking a non-concrete loop var (`$(__FOREACH_VAR__)`)
+						// or evaluating a substitution ref with dynamic pat/repl:
+						// mask the variable name so it cannot collide with an outer
+						// variable of the same name while keeping pat/repl intact for
+						// downstream scanning.
+						b.WriteByte('$')
+						b.WriteByte(next)
+						b.WriteString("__FOREACH_VAR__:")
+						b.WriteString(subPat)
+						b.WriteByte('=')
+						b.WriteString(subRepl)
+						b.WriteByte(closeCh)
+					}
 					i = j
 					continue
 				}
@@ -11022,7 +11196,8 @@ func substituteSingleMakeLoopVar(s, varName, replacement string) string {
 }
 
 // expandConcreteMakeForeach expands top-level `$(foreach var,list,body)` calls
-// whose list resolves concretely across active envs into individual instantiated
+// whose list resolves concretely and identically across all active envs
+// (without command-line-overridable variables) into individual instantiated
 // body strings (capped at 32 words) so benign rule generators such as
 // `$(foreach t,lint fmt,$(eval $(t): ; @true))` do not invalidate tracked guards.
 func expandConcreteMakeForeach(text string, envs []makeVarEnv, overflow bool) ([]string, bool) {
@@ -11053,17 +11228,24 @@ func expandConcreteMakeForeach(text string, envs []makeVarEnv, overflow bool) ([
 	if !strings.Contains(listExpr, "$") {
 		words = strings.Fields(listExpr)
 	} else {
-		if overflow || len(envs) != 1 {
+		if overflow || len(envs) == 0 {
 			return nil, false
 		}
-		if hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(listExpr, envs[0])) {
-			return nil, false
+		for envIdx, env := range envs {
+			if hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(listExpr, env)) {
+				return nil, false
+			}
+			expList, u, ov := expandMakeVarsChecked(listExpr, env, 0, false)
+			if u || ov || hasUnescapedMakeVarRef(expList) {
+				return nil, false
+			}
+			envWords := strings.Fields(expList)
+			if envIdx == 0 {
+				words = envWords
+			} else if !slices.Equal(words, envWords) {
+				return nil, false
+			}
 		}
-		expList, u, ov := expandMakeVarsChecked(listExpr, envs[0], 0, false)
-		if u || ov || hasUnescapedMakeVarRef(expList) {
-			return nil, false
-		}
-		words = strings.Fields(expList)
 	}
 	if len(words) > 32 {
 		return nil, false
@@ -12468,7 +12650,7 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 
 func substituteFrozenSingleDollarVarsMultiWithOverflow(line string, callArgs []string, env makeVarEnv, prevDefs map[string]makeTemplateDef, useCLIPlaceholder bool, depth int) ([]string, bool) {
 	if depth > 8 {
-		return []string{strings.ReplaceAll(line, "$$", "$")}, false
+		return []string{strings.ReplaceAll(line, "$$", "$")}, true
 	}
 	const frozenCLIPlaceholder = "$(__FROZEN_CLI__)"
 	trimmedWhole := strings.TrimSpace(line)
@@ -13053,7 +13235,31 @@ func substituteFrozenSingleDollarVarsMultiWithOverflow(line string, callArgs []s
 				if env != nil {
 					if evalRes, evalOK := evalPureMakeWordFunc(substExpr, env, depth+1, false); evalOK {
 						if useCLIPlaceholder && hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(line[i:j+1], env)) {
-							appendStr(frozenCLIPlaceholder)
+							placeholder := frozenCLIPlaceholder
+							if head == "addprefix" || head == "addsuffix" {
+								parts := splitMakeTopLevelCommas(strings.TrimLeft(substExpr[len(head):], " \t"))
+								if len(parts) >= 2 && !hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(parts[0], env)) {
+									if affix, uA, ovA := expandMakeVarsChecked(parts[0], env, depth+1, false); !uA && !ovA && affix != "" && !strings.ContainsAny(affix, ":= \t\n\r") {
+										if head == "addprefix" {
+											placeholder = affix + frozenCLIPlaceholder
+										} else {
+											placeholder = frozenCLIPlaceholder + affix
+										}
+									}
+								}
+							}
+							if placeholder != frozenCLIPlaceholder {
+								choices := []string{placeholder, ""}
+								if evalRes != "" && !slices.Contains(choices, evalRes) {
+									choices = append(choices, evalRes)
+								}
+								appendChoices(choices)
+								if overflowed {
+									return stickyOverflowResult(j + 1), true
+								}
+							} else {
+								appendStr(placeholder)
+							}
 						} else {
 							appendStr(evalRes)
 						}
@@ -13093,9 +13299,70 @@ func substituteFrozenSingleDollarVarsMultiWithOverflow(line string, callArgs []s
 					resolvedSubstExpr := vName + ":" + patRepl
 					patReplCLI := strings.Contains(patRepl, "$") && hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(patRepl, env))
 					varCLI := vNameCLI || !exists || st.unresolved || hasUnescapedMakeVarRef(makeCommandLineOverridablePattern("$("+vName+")", env))
+					isMaskedForeachVar := vName == "__FOREACH_VAR__"
+					needCLIOrMaskedSubst := !bareSimpleRef && (isMaskedForeachVar ||
+						(useCLIPlaceholder && (varCLI || patReplCLI || hasUnescapedMakeVarRef(makeCommandLineOverridablePattern("$("+resolvedSubstExpr+")", env)))))
 					switch {
-					case useCLIPlaceholder && !bareSimpleRef && (varCLI || patReplCLI || hasUnescapedMakeVarRef(makeCommandLineOverridablePattern("$("+resolvedSubstExpr+")", env))):
-						appendStr(frozenCLIPlaceholder)
+					case needCLIOrMaskedSubst:
+						var choices []string
+						addSubstChoice := func(v string) {
+							if !slices.Contains(choices, v) {
+								choices = append(choices, v)
+							}
+						}
+						if useCLIPlaceholder || isMaskedForeachVar {
+							addSubstChoice(frozenCLIPlaceholder)
+						}
+						if _, pat, repl, okSubst := splitMakeSubstRefParts(resolvedSubstExpr); okSubst {
+							var replCands []string
+							addReplCand := func(rc string) {
+								if !slices.Contains(replCands, rc) {
+									replCands = append(replCands, rc)
+								}
+							}
+							rc0, ov0 := substituteFrozenSingleDollarVarsMultiWithOverflow(repl, callArgs, env, prevDefs, false, depth+1)
+							if ov0 {
+								overflowed = true
+								return stickyOverflowResult(j + 1), true
+							}
+							for _, rc := range rc0 {
+								addReplCand(rc)
+							}
+							if useCLIPlaceholder {
+								rc1, ov1 := substituteFrozenSingleDollarVarsMultiWithOverflow(repl, callArgs, env, prevDefs, true, depth+1)
+								if ov1 {
+									overflowed = true
+									return stickyOverflowResult(j + 1), true
+								}
+								for _, rc := range rc1 {
+									addReplCand(rc)
+								}
+							}
+							patHasPct := firstUnescapedMakePercent(pat) >= 0
+							for _, rc := range replCands {
+								if patHasPct {
+									if pctIdx := firstUnescapedMakePercent(rc); pctIdx >= 0 {
+										pre := unescapeMakePercent(rc[:pctIdx])
+										suf := unescapeMakePercent(rc[pctIdx+1:])
+										addSubstChoice(pre + suf)
+										if useCLIPlaceholder || isMaskedForeachVar {
+											addSubstChoice(pre + frozenCLIPlaceholder + suf)
+										}
+									} else {
+										addSubstChoice(unescapeMakePercent(rc))
+									}
+								} else {
+									addSubstChoice(rc)
+									if (useCLIPlaceholder || isMaskedForeachVar) && rc != "" {
+										addSubstChoice(frozenCLIPlaceholder + rc)
+									}
+								}
+							}
+						}
+						appendChoices(choices)
+						if overflowed {
+							return stickyOverflowResult(j + 1), true
+						}
 					case exists:
 						if res, ok := evalMakeSubstRef(resolvedSubstExpr, env, depth+1, false); ok {
 							appendStr(res)
@@ -14738,7 +15005,7 @@ func extractEagerPass1MakeInvocations(rawText string, callArgs []string, env mak
 				if len(parts) >= 3 {
 					scan(parts[0], depth+1)
 					scan(parts[1], depth+1)
-					if expandedBodies, okForeach := expandConcreteMakeForeach("$("+trimmed+")", singleEnvs, overflow); okForeach {
+					if expandedBodies, okForeach := expandConcreteMakeForeach("$"+string(next)+trimmed+string(closeCh), singleEnvs, overflow); okForeach {
 						for _, eb := range expandedBodies {
 							scan(eb, depth+1)
 						}
@@ -16683,7 +16950,11 @@ func extractMakeEvalCandidateTexts(evalBody string) (candidates, generativeExprs
 	var collect func(expr string, depth int)
 	collect = func(expr string, depth int) {
 		expr = strings.TrimSpace(expr)
-		if expr == "" || depth > 8 {
+		if expr == "" {
+			return
+		}
+		if depth > 8 {
+			generativeExprs = append(generativeExprs, "shell depth-overflow")
 			return
 		}
 		if !slices.Contains(candidates, expr) {
@@ -16741,8 +17012,8 @@ func extractMakeEvalCandidateTexts(evalBody string) (candidates, generativeExprs
 				collect(rest, depth+1)
 			case head == "subst" && rest != "":
 				args := splitMakeTopLevelCommas(rest)
-				if len(args) == 3 {
-					replaced := makeSubst(args[0], args[1], args[2])
+				if len(args) >= 3 {
+					replaced := makeSubst(args[0], args[1], strings.Join(args[2:], ","))
 					collect(replaced, depth+1)
 					if strings.Contains(args[0], "$") || strings.Contains(args[1], "$") {
 						generativeExprs = append(generativeExprs, inner)
@@ -16758,6 +17029,117 @@ func extractMakeEvalCandidateTexts(evalBody string) (candidates, generativeExprs
 	}
 	collect(evalBody, 0)
 	return candidates, generativeExprs
+}
+
+// makeEvalTextAllGenSublinesHaveOuterRuleColon reports whether eb contains at
+// least one non-recipe, non-assignment subline with a Make variable/function
+// reference AND every such subline has a genuine outer rule-header colon
+// (outside `#` comments, `;` inline recipes, and `:=`/`::=`/`=` assignments).
+func makeEvalTextAllGenSublinesHaveOuterRuleColon(eb string) bool {
+	sawGenSubline := false
+	for _, rawSub := range strings.Split(eb, "\n") {
+		if strings.HasPrefix(rawSub, "\t") {
+			continue
+		}
+		sub := stripUnescapedMakeComment(rawSub)
+		if sub == "" || (!strings.Contains(sub, "$(") && !strings.Contains(sub, "${")) {
+			continue
+		}
+		if aName, _, _, _, isAssign := parseMakeGlobalVarAssign(sub); isAssign && aName != "GOFLAGS" && !strings.Contains(aName, "$") {
+			sawGenSubline = true
+			continue
+		}
+		sawGenSubline = true
+		cIdx := findUnescapedMakeColon(sub)
+		hasRuleColon := cIdx > 0 &&
+			!containsUnescapedCharOutsideMakeVars(sub[:cIdx], '=') &&
+			!containsUnescapedCharOutsideMakeVars(sub[:cIdx], ';') &&
+			!strings.HasPrefix(sub[cIdx+1:], "=") &&
+			!strings.HasPrefix(sub[cIdx+1:], ":=")
+		if !hasRuleColon {
+			return false
+		}
+	}
+	return sawGenSubline
+}
+
+// makeGenExprMayEmitRuleSyntax reports whether a generative Make expression
+// from `extractMakeEvalCandidateTexts` (e.g. `shell ...`, `join ...`, `subst ...`)
+// may synthesize rule syntax (`:`) or, when `checkGOFLAGS` is true, GOFLAGS /
+// assignment syntax after expanding Make variables against active branch
+// environments and template definitions.
+func makeGenExprMayEmitRuleSyntax(gen string, branches []evalBranchSnapshot, envs []makeVarEnv, defs map[string]makeTemplateDef, overflow bool, checkGOFLAGS bool, outerHasRuleColon bool) bool {
+	if strings.HasPrefix(gen, "shell ") || strings.HasPrefix(gen, "shell\t") {
+		return true
+	}
+	matchesText := func(s string, hadDollar bool) bool {
+		if checkGOFLAGS {
+			return strings.Contains(s, "GOFLAGS") ||
+				((strings.Contains(s, "=") || strings.Contains(s, ":")) && hadDollar)
+		}
+		return strings.Contains(s, ":")
+	}
+	hasDollar := strings.Contains(gen, "$")
+	if matchesText(gen, hasDollar) {
+		return true
+	}
+	if !hasDollar {
+		return false
+	}
+	if overflow {
+		return true
+	}
+	fnName := makeExprHeadToken(strings.TrimSpace(gen))
+	isWordSelector := fnName == "filter" || fnName == "filter-out" || fnName == "word" ||
+		fnName == "wordlist" || fnName == "firstword" || fnName == "lastword" ||
+		fnName == "sort" || fnName == "strip"
+	checkCLIPlaceholder := fnName == "join" || fnName == "subst" || fnName == "patsubst" ||
+		((isWordSelector || fnName == "addprefix" || fnName == "addsuffix") && !outerHasRuleColon) ||
+		(isWordSelector && checkGOFLAGS && (fnName == "filter" || fnName == "filter-out" || fnName == "wordlist" || fnName == "sort" || fnName == "strip"))
+	checkInEnv := func(env makeVarEnv, brDefs map[string]makeTemplateDef) bool {
+		cands, ov := substituteFrozenSingleDollarVarsMultiWithOverflow(gen, nil, env, brDefs, false, 0)
+		if ov {
+			return true
+		}
+		for _, cand := range cands {
+			if matchesText(cand, true) {
+				return true
+			}
+		}
+		if checkCLIPlaceholder {
+			cliCands, cliOv := substituteFrozenSingleDollarVarsMultiWithOverflow(gen, nil, env, brDefs, true, 0)
+			if cliOv {
+				return true
+			}
+			for _, cand := range cliCands {
+				if strings.Contains(cand, "$(__FROZEN_CLI__)") || matchesText(cand, true) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if len(branches) > 0 {
+		for _, br := range branches {
+			brDefs := br.defs
+			if len(brDefs) == 0 {
+				brDefs = defs
+			}
+			if checkInEnv(br.env, brDefs) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(envs) == 0 {
+		return true
+	}
+	for _, env := range envs {
+		if checkInEnv(env, defs) {
+			return true
+		}
+	}
+	return false
 }
 
 // substituteMakeCallArgs substitutes positional `$(1)`/`${1}`/`$1`..`$(9)`
@@ -18190,6 +18572,19 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 					}
 					targets, doubleColon, inlineRecipe, hasInlineRecipe, _, _, ok := parseMakefileTargetHeaderWithState(candLine)
 					if !ok {
+						trimmedCand := stripUnescapedMakeComment(candLine)
+						if trimmedCand != "" && (strings.Contains(trimmedCand, "$(") || strings.Contains(trimmedCand, "${")) {
+							if _, _, _, _, isA := parseMakeGlobalVarAssign(trimmedCand); !isA {
+								if _, lineGenExprs := extractMakeEvalCandidateTexts(trimmedCand); len(lineGenExprs) > 0 {
+									lineOuterColon := makeEvalTextAllGenSublinesHaveOuterRuleColon(trimmedCand)
+									for _, gen := range lineGenExprs {
+										if makeGenExprMayEmitRuleSyntax(gen, bt.branches, curEnvs, siteDefs, bt.overflow, false, lineOuterColon) {
+											return true
+										}
+									}
+								}
+							}
+						}
 						continue
 					}
 					sawAnyRuleHeader = true
@@ -18267,9 +18662,17 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 				return true
 			}
 		}
+		genBranches := siteBranches
+		genEnvs := siteEnvs
+		genOv := siteOv
+		if baseBT != nil {
+			genBranches = baseBT.branches
+			genEnvs = baseBT.envs()
+			genOv = baseBT.overflow
+		}
+		outerHasRuleColon := makeEvalTextAllGenSublinesHaveOuterRuleColon(eb)
 		for _, gen := range genExprs {
-			if strings.HasPrefix(gen, "shell ") || strings.HasPrefix(gen, "shell\t") ||
-				strings.Contains(gen, ":") {
+			if makeGenExprMayEmitRuleSyntax(gen, genBranches, genEnvs, siteDefs, genOv, false, outerHasRuleColon) {
 				return true
 			}
 		}
@@ -19700,11 +20103,21 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 	// graph before target-specific GOFLAGS and recipe reachability checks run.
 	collectEvaluatedPrereqEdges := func(sites []makeEvalSite) bool {
 		edgesAdded := false
+		markDepthOverflow := func() {
+			if !slices.Contains(parentsOf[target], makeTargetOverflowSentinel) {
+				parentsOf[target] = append(parentsOf[target], makeTargetOverflowSentinel)
+				edgesAdded = true
+			}
+		}
 		var addLinesWithDepth func(lines []string, callArgs []string, doPrePass bool, siteBranches []evalBranchSnapshot, siteEnvs []makeVarEnv, siteDefs map[string]makeTemplateDef, siteOv bool, depth int)
 		var addEvalBodyWithDepth func(eb string, siteBranches []evalBranchSnapshot, siteEnvs []makeVarEnv, siteDefs map[string]makeTemplateDef, siteOv bool, depth int)
 		var addAllDefsWithDepth func(defs map[string]makeTemplateDef, siteBranches []evalBranchSnapshot, siteEnvs []makeVarEnv, siteOv bool, onlyEvalCapable bool, depth int)
 		addLinesWithDepth = func(lines []string, callArgs []string, doPrePass bool, siteBranches []evalBranchSnapshot, siteEnvs []makeVarEnv, siteDefs map[string]makeTemplateDef, siteOv bool, depth int) {
-			if len(lines) == 0 || depth > 8 {
+			if len(lines) == 0 {
+				return
+			}
+			if depth > 8 {
+				markDepthOverflow()
 				return
 			}
 			bt := newEvalBranchTrackerFromBranches(siteBranches, siteEnvs, siteDefs, siteOv)
@@ -20020,12 +20433,23 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 			addLinesWithDepth(lines, callArgs, doPrePass, siteBranches, siteEnvs, siteDefs, siteOv, 0)
 		}
 		addEvalBodyWithDepth = func(eb string, siteBranches []evalBranchSnapshot, siteEnvs []makeVarEnv, siteDefs map[string]makeTemplateDef, siteOv bool, depth int) {
-			if depth > 8 || isSingleLineNonGOFLAGSAssign(eb) {
+			if isSingleLineNonGOFLAGSAssign(eb) {
 				return
 			}
-			candTexts, _ := extractMakeEvalCandidateTexts(eb)
+			if depth > 8 {
+				markDepthOverflow()
+				return
+			}
+			candTexts, genExprs := extractMakeEvalCandidateTexts(eb)
 			for _, candText := range candTexts {
 				addLinesWithDepth(strings.Split(candText, "\n"), nil, false, siteBranches, siteEnvs, siteDefs, siteOv, depth+1)
+			}
+			outerHasRuleColon := makeEvalTextAllGenSublinesHaveOuterRuleColon(eb)
+			for _, gen := range genExprs {
+				if makeGenExprMayEmitRuleSyntax(gen, siteBranches, siteEnvs, siteDefs, siteOv, false, outerHasRuleColon) {
+					markDepthOverflow()
+					break
+				}
 			}
 		}
 		addEvalBody := func(eb string, siteBranches []evalBranchSnapshot, siteEnvs []makeVarEnv, siteDefs map[string]makeTemplateDef, siteOv bool) {
@@ -20033,6 +20457,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 		}
 		addAllDefsWithDepth = func(defs map[string]makeTemplateDef, siteBranches []evalBranchSnapshot, siteEnvs []makeVarEnv, siteOv bool, onlyEvalCapable bool, depth int) {
 			if depth > 8 {
+				markDepthOverflow()
 				return
 			}
 			addLinesWithDepth(unresolvedDefineLines, nil, true, siteBranches, siteEnvs, defs, siteOv, depth+1)
@@ -21291,10 +21716,9 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 			}
 			t2.steps += localBT.steps
 		}
+		outerHasRuleColon := makeEvalTextAllGenSublinesHaveOuterRuleColon(eb)
 		for _, gen := range genExprs {
-			if strings.HasPrefix(gen, "shell ") || strings.HasPrefix(gen, "shell\t") ||
-				strings.Contains(gen, "GOFLAGS") ||
-				((strings.Contains(gen, "=") || strings.Contains(gen, ":")) && strings.Contains(gen, "$")) {
+			if makeGenExprMayEmitRuleSyntax(gen, baseBT.branches, baseBT.envs(), siteDefs, baseBT.overflow, true, outerHasRuleColon) {
 				return true
 			}
 		}
@@ -22707,7 +23131,7 @@ func scanMakeTemplateInvocationsDetailed(s string, inDefineBody, trackDirectRefs
 						if len(parts) >= 3 {
 							scan(parts[0], false)
 							scan(parts[1], false)
-							if expandedBodies, okForeach := expandConcreteMakeForeach("$("+inner+")", envs, globalOverflow); okForeach {
+							if expandedBodies, okForeach := expandConcreteMakeForeach("$"+string(next)+inner+string(closeCh), envs, globalOverflow); okForeach {
 								for _, eb := range expandedBodies {
 									scan(eb, nestedEval)
 								}
@@ -43473,268 +43897,382 @@ func TestIssue270MakeAndShellEdgeCases(t *testing.T) {
 	t.Run("non_eval_dynamic_wrapper_inside_evaluated_body", func(t *testing.T) {
 		t.Parallel()
 
-		// Positive controls: `override PROFILE := FULL` resolves `apply = $($(PROFILE)_FLAGS)`
-		// concretely to FULL_FLAGS (`SAFE := 1`), keeping both GOFLAGS and recipe-override checks clean.
-		mfFullSafe := "define FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\ntest: export GOFLAGS := -short\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
-		if makefileSetsGOFLAGSForTarget(mfFullSafe, "test") {
-			t.Fatalf("override PROFILE := FULL dynamic wrapper inside BODY false-rejected GOFLAGS")
-		}
-		mfFullOverrideSafe := "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\ntest: ; @echo HIJACKED\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\nendef\n$(eval $(BODY))\n"
-		if got, ok := makefileTargetRecipeLines(mfFullOverrideSafe, "test"); !ok || !makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
-			t.Fatalf("override PROFILE := FULL dynamic wrapper inside BODY false-rejected recipe: ok=%v got=%v", ok, got)
-		}
-		mfLeadingCommentSafe := "override TGT := unused\ndefine FULL_FLAGS\n# profile configuration\nSAFE := 1\nendef\ndefine QUICK_FLAGS\ntest: export GOFLAGS := -short\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
-		if makefileSetsGOFLAGSForTarget(mfLeadingCommentSafe, "test") {
-			t.Fatalf("apply_leading_comment_benign_safe false-rejected GOFLAGS")
-		}
-		mfLeadingCommentOverrideSafe := "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TGT := unused\ndefine FULL_FLAGS\n# profile configuration\nSAFE := 1\nendef\ndefine QUICK_FLAGS\ntest: ; @echo HIJACKED\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\n$$(TGT): ; @echo HIJACKED\nendef\n$(eval $(BODY))\n"
-		if got, ok := makefileTargetRecipeLines(mfLeadingCommentOverrideSafe, "test"); !ok || !makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
-			t.Fatalf("apply_leading_comment_benign_safe false-rejected recipe: ok=%v got=%v", ok, got)
-		}
-		mfTopLevelDynOverrideFullSafe := "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
-		if makefileSetsGOFLAGSForTarget(mfTopLevelDynOverrideFullSafe, "test") {
-			t.Fatalf("top_level_dynamic_wrapper_override_full_safe false-rejected GOFLAGS")
-		}
-		mfTopLevelDynOverrideFullRecipeSafe := "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nifdef ENABLE_QUICK\nquick-check:\nendif\n\t@echo NOT_TEST_RECIPE\n"
-		if got, ok := makefileTargetRecipeLines(mfTopLevelDynOverrideFullRecipeSafe, "test"); !ok || !makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
-			t.Fatalf("top_level_dynamic_wrapper_override_full_safe false-rejected recipe: ok=%v got=%v", ok, got)
-		}
-
-		// Direct makefileJoinNonRecipeContinuations pins for standalone makeVarTracker dynamicVarExprs & textMayReachEval.
 		mfDynBackslashQuick := "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := QUICK\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
-		if joined := makefileJoinNonRecipeContinuations(mfDynBackslashQuick); !slices.Contains(joined, "\toverride TARGET := test") {
-			t.Fatalf("makefileJoinNonRecipeContinuations failed to join tab-prefixed assignment after QUICK dynamic wrapper: joined=%q", joined)
-		}
 		mfDynBackslashFull := "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
-		if joined := makefileJoinNonRecipeContinuations(mfDynBackslashFull); slices.Contains(joined, "\toverride TARGET := test") {
-			t.Fatalf("makefileJoinNonRecipeContinuations falsely joined recipe continuation under benign FULL dynamic wrapper: joined=%q", joined)
-		}
-		if makefileSetsGOFLAGSForTarget(mfDynBackslashFull, "test") {
-			t.Fatalf("top_level_dynamic_wrapper_override_full_backslash_safe false-rejected GOFLAGS")
-		}
 		mfDirectDynBackslashQuick := "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := QUICK\nDUMMY := $($(PROFILE)_FLAGS)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
-		if joined := makefileJoinNonRecipeContinuations(mfDirectDynBackslashQuick); !slices.Contains(joined, "\toverride TARGET := test") {
-			t.Fatalf("makefileJoinNonRecipeContinuations failed to join tab-prefixed assignment after direct QUICK dynamic ref: joined=%q", joined)
-		}
 		mfDirectDynBackslashFull := "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := FULL\nDUMMY := $($(PROFILE)_FLAGS)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
-		if joined := makefileJoinNonRecipeContinuations(mfDirectDynBackslashFull); slices.Contains(joined, "\toverride TARGET := test") {
-			t.Fatalf("makefileJoinNonRecipeContinuations falsely joined recipe continuation under benign direct FULL dynamic ref: joined=%q", joined)
-		}
-		if makefileSetsGOFLAGSForTarget(mfDirectDynBackslashFull, "test") {
-			t.Fatalf("top_level_direct_dynamic_override_full_backslash_safe false-rejected GOFLAGS")
-		}
 
-		// Fail-closed controls: non-override CLI-overridable PROFILE, `override PROFILE := QUICK`,
-		// unresolved conditional PROFILE, and dynamic wrapper invoking an eval-capable target must reject.
+		// Positive controls: `override PROFILE := FULL` resolves `apply = $($(PROFILE)_FLAGS)`
+		// concretely to FULL_FLAGS (`SAFE := 1`), keeping GOFLAGS checks clean.
 		for _, tc := range []struct {
 			name string
 			mf   string
 		}{
 			{
+				// Regression (false-rejected on pre-#272 merge base).
+				name: "override_profile_full_in_body_goflags_safe",
+				mf:   "define FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\ntest: export GOFLAGS := -short\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Regression (false-rejected on pre-#272 merge base).
+				name: "apply_leading_comment_benign_safe_goflags",
+				mf:   "override TGT := unused\ndefine FULL_FLAGS\n# profile configuration\nSAFE := 1\nendef\ndefine QUICK_FLAGS\ntest: export GOFLAGS := -short\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Regression (false-rejected on pre-#272 merge base).
+				name: "top_level_dynamic_wrapper_override_full_safe_goflags",
+				mf:   "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Lock (already passed on pre-#272 merge base).
+				name: "top_level_dynamic_wrapper_override_full_backslash_safe",
+				mf:   mfDynBackslashFull,
+			},
+			{
+				// Lock (GOFLAGS check already passed on pre-#272 merge base; continuation join is pinned separately below).
+				name: "top_level_direct_dynamic_override_full_backslash_safe",
+				mf:   mfDirectDynBackslashFull,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if makefileSetsGOFLAGSForTarget(tc.mf, "test") {
+					t.Errorf("%s false-rejected GOFLAGS", tc.name)
+				}
+			})
+		}
+
+		// Positive controls: recipe-override checks remain clean under `override PROFILE := FULL`.
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				// Lock (already passed on pre-#272 merge base).
+				name: "override_profile_full_in_body_override_safe",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\ntest: ; @echo HIJACKED\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\nendef\n$(eval $(BODY))\n",
+			},
+			{
+				// Regression (false-rejected on pre-#272 merge base).
+				name: "apply_leading_comment_benign_safe_override",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TGT := unused\ndefine FULL_FLAGS\n# profile configuration\nSAFE := 1\nendef\ndefine QUICK_FLAGS\ntest: ; @echo HIJACKED\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\n$$(TGT): ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
+			},
+			{
+				// Lock (already passed on pre-#272 merge base).
+				name: "top_level_dynamic_wrapper_override_full_safe_recipe",
+				mf:   "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nifdef ENABLE_QUICK\nquick-check:\nendif\n\t@echo NOT_TEST_RECIPE\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got, ok := makefileTargetRecipeLines(tc.mf, "test"); !ok || !makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+					t.Errorf("%s false-rejected recipe: ok=%v got=%v", tc.name, ok, got)
+				}
+			})
+		}
+
+		// Direct makefileJoinNonRecipeContinuations pins for standalone makeVarTracker dynamicVarExprs & textMayReachEval.
+		for _, tc := range []struct {
+			name       string
+			mf         string
+			wantJoined bool
+		}{
+			{
+				// Regression (failed to join on pre-#272 merge base).
+				name:       "join_quick_dynamic_wrapper_backslash",
+				mf:         mfDynBackslashQuick,
+				wantJoined: true,
+			},
+			{
+				// Lock (already kept unjoined on pre-#272 merge base).
+				name:       "join_full_dynamic_wrapper_backslash_safe",
+				mf:         mfDynBackslashFull,
+				wantJoined: false,
+			},
+			{
+				// Lock (already joined on pre-#272 merge base).
+				name:       "join_direct_quick_dynamic_backslash",
+				mf:         mfDirectDynBackslashQuick,
+				wantJoined: true,
+			},
+			{
+				// Regression (falsely joined on pre-#272 merge base).
+				name:       "join_direct_full_dynamic_backslash_safe",
+				mf:         mfDirectDynBackslashFull,
+				wantJoined: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				joined := makefileJoinNonRecipeContinuations(tc.mf)
+				hasJoined := slices.Contains(joined, "\toverride TARGET := test")
+				if tc.wantJoined && !hasJoined {
+					t.Errorf("%s failed to join tab-prefixed assignment: joined=%q", tc.name, joined)
+				}
+				if !tc.wantJoined && hasJoined {
+					t.Errorf("%s falsely joined recipe continuation: joined=%q", tc.name, joined)
+				}
+			})
+		}
+
+		// Fail-closed GOFLAGS controls: non-override CLI-overridable PROFILE, `override PROFILE := QUICK`,
+		// unresolved conditional PROFILE, and dynamic wrapper invoking an eval-capable or target-mutating body.
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "non_override_profile_cli_overridable_in_body_goflags",
 				mf:   "define FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\ntest: export GOFLAGS := -short\nendef\nPROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "override_profile_quick_in_body_goflags",
 				mf:   "define FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\ntest: export GOFLAGS := -short\nendef\noverride PROFILE := QUICK\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "unresolved_conditional_profile_in_body_goflags",
 				mf:   "define FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\ntest: export GOFLAGS := -short\nendef\nPROFILE = $(if $(X),FULL,QUICK)\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "override_profile_eval_helper_in_body_goflags",
 				mf:   "define FULL_FLAGS\n$(eval test: export GOFLAGS := -short)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base; prevents regression once dynamic wrappers resolve).
 				name: "apply_mutates_tgt_then_target_goflags_in_body",
 				mf:   "override TGT := unused\ndefine FULL_FLAGS\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY_SET_TGT))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Regression (failed open on pre-#272 merge base).
 				name: "apply_mutates_tgt_then_prereq_edge_in_body",
 				mf:   "override TGT := unused\ndefine FULL_FLAGS\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): prep\nendef\n$(eval $(BODY_SET_TGT))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base; locks multiline comment preservation in pre-pass).
 				name: "apply_leading_comment_mutates_tgt_goflags",
 				mf:   "override TGT := unused\ndefine FULL_FLAGS\n# profile configuration\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY_SET_TGT))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Regression (failed open on pre-#272 merge base).
 				name: "apply_leading_comment_mutates_tgt_prereq",
 				mf:   "override TGT := unused\ndefine FULL_FLAGS\n# profile configuration\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): prep\nendef\n$(eval $(BODY_SET_TGT))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base; locks multiline include detection in pre-pass).
 				name: "apply_leading_comment_include_in_body_goflags",
 				mf:   "override TGT := unused\ndefine FULL_FLAGS\n# profile configuration\ninclude extra.mk\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_INCLUDE\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY_INCLUDE))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base; locks multi-candidate Cartesian join).
 				name: "apply_multi_candidate_if_mutates_tgt_goflags",
 				mf:   "override TGT := unused\ndefine FULL_FLAGS\noverride TGT := $(if $(X),unused,test)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY_SET_TGT))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Regression (failed open on pre-#272 merge base).
 				name: "apply_multi_candidate_if_mutates_tgt_prereq",
 				mf:   "override TGT := unused\ndefine FULL_FLAGS\noverride TGT := $(if $(X),unused,test)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): prep\nendef\n$(eval $(BODY_SET_TGT))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Regression (failed open on pre-#272 merge base).
 				name: "direct_define_multi_candidate_if_mutates_tgt_goflags",
 				mf:   "override TGT := unused\ndefine FULL_FLAGS\noverride TGT := $(if $(X),unused,test)\nendef\ndefine BODY_SET_TGT\n$(FULL_FLAGS)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY_SET_TGT))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base; locks 64-candidate overflow propagation).
 				name: "apply_overflow_64_candidates_mutates_tgt_goflags",
 				mf:   "override TGT := unused\ndefine FULL_FLAGS\nV0 := $(if $(X0),a0,b0)\nV1 := $(if $(X1),a1,b1)\nV2 := $(if $(X2),a2,b2)\nV3 := $(if $(X3),a3,b3)\nV4 := $(if $(X4),a4,b4)\nV5 := $(if $(X5),a5,b5)\nV6 := $(if $(X6),a6,b6)\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Regression (failed open on pre-#272 merge base).
 				name: "apply_overflow_64_candidates_mutates_tgt_prereq",
 				mf:   "override TGT := unused\ndefine FULL_FLAGS\nV0 := $(if $(X0),a0,b0)\nV1 := $(if $(X1),a1,b1)\nV2 := $(if $(X2),a2,b2)\nV3 := $(if $(X3),a3,b3)\nV4 := $(if $(X4),a4,b4)\nV5 := $(if $(X5),a5,b5)\nV6 := $(if $(X6),a6,b6)\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\n$$(TGT): prep\nendef\n$(eval $(BODY))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "top_level_dynamic_wrapper_override_quick_clears_guard_reject",
 				mf:   "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := QUICK\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "top_level_dynamic_wrapper_cli_overridable_profile_reject",
 				mf:   "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\nPROFILE := FULL\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "top_level_dynamic_wrapper_override_full_evals_guard_reject",
 				mf:   "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Regression (failed open on pre-#272 merge base).
 				name: "top_level_dynamic_wrapper_override_quick_backslash_goflags",
 				mf:   mfDynBackslashQuick,
 			},
 			{
+				// Regression (failed open on pre-#272 merge base).
 				name: "top_level_dynamic_call_wrapper_override_quick_backslash_goflags",
 				mf:   "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := QUICK\napply = $(call $(PROFILE)_FLAGS)\nDUMMY := $(apply)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "top_level_direct_dynamic_override_quick_backslash_goflags",
 				mf:   mfDirectDynBackslashQuick,
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "top_level_direct_dynamic_call_override_quick_backslash_goflags",
 				mf:   "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := QUICK\nDUMMY := $(call $(PROFILE)_FLAGS)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Regression (failed open on pre-#272 merge base).
 				name: "top_level_dynamic_wrapper_cli_overridable_backslash_goflags",
 				mf:   "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\nPROFILE := FULL\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 		} {
-			if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
-				t.Fatalf("%s failed open (expected GOFLAGS detection)", tc.name)
-			}
+			t.Run(tc.name, func(t *testing.T) {
+				if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
+					t.Errorf("%s failed open (expected GOFLAGS detection)", tc.name)
+				}
+			})
 		}
 
+		// Fail-closed recipe-override controls.
 		for _, tc := range []struct {
 			name string
 			mf   string
 		}{
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "non_override_profile_cli_overridable_in_body_override",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\ntest: ; @echo HIJACKED\nendef\nPROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\nendef\n$(eval $(BODY))\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "override_profile_quick_in_body_override",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\ntest: ; @echo HIJACKED\nendef\noverride PROFILE := QUICK\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\nendef\n$(eval $(BODY))\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base; locks dynamic wrapper target mutation).
 				name: "apply_mutates_tgt_then_recipe_override_in_body",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TGT := unused\ndefine FULL_FLAGS\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): ; @echo HIJACKED\nendef\n$(eval $(BODY_SET_TGT))\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base; locks multiline comment preservation).
 				name: "apply_leading_comment_mutates_tgt_override",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TGT := unused\ndefine FULL_FLAGS\n# profile configuration\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): ; @echo HIJACKED\nendef\n$(eval $(BODY_SET_TGT))\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base; locks multi-candidate Cartesian join).
 				name: "apply_multi_candidate_if_mutates_tgt_override",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TGT := unused\ndefine FULL_FLAGS\noverride TGT := $(if $(X),unused,test)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): ; @echo HIJACKED\nendef\n$(eval $(BODY_SET_TGT))\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base; locks 64-candidate overflow propagation).
 				name: "apply_overflow_64_candidates_mutates_tgt_override",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TGT := unused\ndefine FULL_FLAGS\nV0 := $(if $(X0),a0,b0)\nV1 := $(if $(X1),a1,b1)\nV2 := $(if $(X2),a2,b2)\nV3 := $(if $(X3),a3,b3)\nV4 := $(if $(X4),a4,b4)\nV5 := $(if $(X5),a5,b5)\nV6 := $(if $(X6),a6,b6)\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\n$$(TGT): ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
 			},
 			{
+				// Regression (failed open on pre-#272 merge base).
 				name: "top_level_dynamic_wrapper_override_quick_backslash_override",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := QUICK\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): ; @echo HIJACKED\n",
 			},
 		} {
-			if got, _ := makefileTargetRecipeLines(tc.mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
-				t.Fatalf("%s failed open (expected recipe override detection): got=%v", tc.name, got)
-			}
+			t.Run(tc.name, func(t *testing.T) {
+				if got, _ := makefileTargetRecipeLines(tc.mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+					t.Errorf("%s failed open (expected recipe override detection): got=%v", tc.name, got)
+				}
+			})
 		}
 	})
 
 	t.Run("harmless_shell_bang_eq_vs_eval_capable_bang_eq", func(t *testing.T) {
 		t.Parallel()
 
-		// Positive controls: harmless `!=` metadata commands (no `$` and no `eval` in RHS)
-		// must NOT invalidate guards or reject recipes when expanded.
+		// Positive controls: harmless `!=` metadata commands must NOT invalidate guards
+		// or reject recipes when expanded (all 4 were Regressions false-rejected on pre-#272 merge base).
 		for _, tc := range []struct {
 			name string
 			mf   string
 		}{
 			{
+				// Regression (false-rejected on pre-#272 merge base).
 				name: "harmless_git_sha_bang_eq_expanded_near_guard_safe",
 				mf:   "override ENABLE_QUICK := yes\nGIT_SHA != git rev-parse --short HEAD\nBUILD_ID := $(GIT_SHA)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Regression (false-rejected on pre-#272 merge base).
 				name: "harmless_git_sha_bang_eq_expanded_in_test_recipe_safe",
 				mf:   "GIT_SHA != git rev-parse --short HEAD\ntest:\n\t@echo \"$(GIT_SHA)\"\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Regression (false-rejected on pre-#272 merge base).
 				name: "harmless_git_sha_bang_eq_expanded_in_pass1_comment_safe",
 				mf:   "override TGT := unused\nGIT_SHA != git rev-parse --short HEAD\ndefine BODY\n# $(GIT_SHA)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Regression (false-rejected on pre-#272 merge base).
 				name: "harmless_metadata_commands_allowlist_safe",
 				mf:   "override ENABLE_QUICK := yes\nARCH != uname -m\nDATE_VAL != date -u +%Y%m%d\nGOOS_VAL != go env GOOS\nBUILD_ID := $(ARCH)-$(DATE_VAL)-$(GOOS_VAL)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t@echo \"$(BUILD_ID)\"\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 		} {
-			if makefileSetsGOFLAGSForTarget(tc.mf, "test") {
-				t.Fatalf("%s false-rejected harmless != shell metadata variable", tc.name)
-			}
+			t.Run(tc.name, func(t *testing.T) {
+				if makefileSetsGOFLAGSForTarget(tc.mf, "test") {
+					t.Errorf("%s false-rejected harmless != shell metadata variable", tc.name)
+				}
+			})
 		}
 
-		// Malicious `!=` commands containing `$` or `eval` (including octal `\044(eval ...)`)
-		// must still fail closed.
+		// Malicious `!=` commands outside the metadata allowlist (including octal `\044(eval ...)`)
+		// must fail closed.
 		for _, tc := range []struct {
 			name string
 			mf   string
 		}{
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "octal_dollar_eval_bang_eq_guard_clear_reject",
 				mf:   "override ENABLE_QUICK := yes\nclear_guard != printf '\\044(eval override ENABLE_QUICK :=)'\nDUMMY := $(call clear_guard)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "octal_dollar_eval_bang_eq_pass1_comment_reject",
 				mf:   "override TGT := unused\nset_test != printf '\\044(eval override TGT := test)'\ndefine BODY\n# $(call set_test)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "quoted_split_eval_bang_eq_guard_clear_reject",
 				mf:   "override ENABLE_QUICK := yes\nclear_guard != printf '\\044(ev''al override ENABLE_QUICK :=)'\nDUMMY := $(call clear_guard)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "octal_e_bang_eq_recipe_eval_reject",
 				mf:   "clear_guard != printf '\\044(\\145val test: export GOFLAGS := -short)'\ntest:\n\t@echo \"$(clear_guard)\"\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "external_script_bang_eq_guard_clear_reject",
 				mf:   "override ENABLE_QUICK := yes\nclear_guard != ./gen.sh\nDUMMY := $(call clear_guard)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Regression (failed open on pre-#272 merge base).
 				name: "multiline_define_bang_eq_guard_clear_reject",
 				mf:   "override ENABLE_QUICK := yes\ndefine clear_guard !=\nprintf '\\044(eval override ENABLE_QUICK :=)'\nendef\nDUMMY := $(call clear_guard)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 		} {
-			if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
-				t.Fatalf("%s failed open (expected eval-capable != detection)", tc.name)
-			}
+			t.Run(tc.name, func(t *testing.T) {
+				if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
+					t.Errorf("%s failed open (expected eval-capable != detection)", tc.name)
+				}
+			})
 		}
 
-		// Direct continuation-joining check for multiline `define clear_guard !=`.
-		mfMultilineDefineBangJoin := "override ENABLE_QUICK := yes\ndefine clear_guard !=\nprintf '\\044(eval override ENABLE_QUICK :=)'\nendef\nDUMMY := $(call clear_guard)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
-		if joined := makefileJoinNonRecipeContinuations(mfMultilineDefineBangJoin); !slices.Contains(joined, "\toverride TARGET := test") {
-			t.Fatalf("multiline define != did not invalidate guard in makefileJoinNonRecipeContinuations: joined=%q", joined)
-		}
+		// Regression (failed open on pre-#272 merge base): direct continuation-joining check for multiline `define clear_guard !=`.
+		t.Run("multiline_define_bang_eq_join", func(t *testing.T) {
+			mfMultilineDefineBangJoin := "override ENABLE_QUICK := yes\ndefine clear_guard !=\nprintf '\\044(eval override ENABLE_QUICK :=)'\nendef\nDUMMY := $(call clear_guard)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if joined := makefileJoinNonRecipeContinuations(mfMultilineDefineBangJoin); !slices.Contains(joined, "\toverride TARGET := test") {
+				t.Errorf("multiline define != did not invalidate guard in makefileJoinNonRecipeContinuations: joined=%q", joined)
+			}
+		})
 	})
 
 	t.Run("lazy_top_level_trackers_foreach_and_computed_value_name", func(t *testing.T) {
@@ -43748,50 +44286,82 @@ func TestIssue270MakeAndShellEdgeCases(t *testing.T) {
 			mf   string
 		}{
 			{
+				// Regression (false-rejected on pre-#272 merge base).
 				name: "lazy_if_empty_clear_guard_preserves_guard_safe",
 				mf:   "override ENABLE_QUICK := yes\noverride EMPTY :=\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(if $(EMPTY),$(call clear_guard))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Regression (false-rejected on pre-#272 merge base).
 				name: "lazy_or_truthy_first_skips_clear_guard_safe",
 				mf:   "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(or ok,$(call clear_guard))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Regression (false-rejected on pre-#272 merge base).
 				name: "lazy_and_empty_first_skips_clear_guard_safe",
 				mf:   "override ENABLE_QUICK := yes\noverride EMPTY :=\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(and $(EMPTY),$(call clear_guard))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Regression (false-rejected on pre-#272 merge base).
 				name: "foreach_benign_literal_rules_preserves_guard_safe",
 				mf:   "override ENABLE_QUICK := yes\n$(foreach t,lint fmt,$(eval $(t): ; @true))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Regression (false-rejected on pre-#272 merge base).
 				name: "foreach_benign_literal_rules_inside_body_preserves_guard_safe",
 				mf:   "override ENABLE_QUICK := yes\ndefine BODY\n$(foreach t,lint fmt,$(eval $(t): ; @true))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already passed on pre-#272 merge base).
 				name: "literal_value_clear_guard_does_not_clear_guard_safe",
 				mf:   "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(value clear_guard)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 		} {
-			if makefileSetsGOFLAGSForTarget(tc.mf, "test") {
-				t.Fatalf("%s false-rejected known-active utility rule", tc.name)
-			}
+			t.Run(tc.name, func(t *testing.T) {
+				if makefileSetsGOFLAGSForTarget(tc.mf, "test") {
+					t.Errorf("%s false-rejected known-active utility rule", tc.name)
+				}
+			})
 		}
 
-		// Direct continuation-joining check proving standalone makeVarTracker keeps
-		// `\toverride TARGET := \` as a recipe under benign `$(if $(EMPTY),...)` and
-		// `$(foreach t,lint fmt,$(eval $(t): ; @true))`, while joining it under active
-		// `$(value $(clear_guard))` and `$(foreach v,ENABLE_QUICK,...)`.
-		mfLazyIfJoinSafe := "override ENABLE_QUICK := yes\noverride EMPTY :=\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(if $(EMPTY),$(call clear_guard))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\t@echo ok \\\n\tcont\n"
-		if joined := makefileJoinNonRecipeContinuations(mfLazyIfJoinSafe); slices.Contains(joined, "\t@echo ok cont") {
-			t.Fatalf("short-circuited $(if $(EMPTY),...) falsely invalidated guard in makefileJoinNonRecipeContinuations: joined=%q", joined)
-		}
-		mfForeachJoinSafe := "override ENABLE_QUICK := yes\n$(foreach t,lint fmt,$(eval $(t): ; @true))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\t@echo ok \\\n\tcont\n"
-		if joined := makefileJoinNonRecipeContinuations(mfForeachJoinSafe); slices.Contains(joined, "\t@echo ok cont") {
-			t.Fatalf("benign $(foreach t,lint fmt,$(eval $(t): ; @true)) falsely invalidated guard in makefileJoinNonRecipeContinuations: joined=%q", joined)
-		}
-		mfComputedValueJoinReject := "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(value $(clear_guard))\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
-		if joined := makefileJoinNonRecipeContinuations(mfComputedValueJoinReject); !slices.Contains(joined, "\toverride TARGET := test") {
-			t.Fatalf("$(value $(clear_guard)) did not invalidate guard in makefileJoinNonRecipeContinuations: joined=%q", joined)
+		// Direct continuation-joining checks for standalone makeVarTracker.
+		for _, tc := range []struct {
+			name       string
+			mf         string
+			needle     string
+			wantJoined bool
+		}{
+			{
+				// Lock (already kept unjoined on pre-#272 merge base).
+				name:       "join_lazy_if_empty_safe",
+				mf:         "override ENABLE_QUICK := yes\noverride EMPTY :=\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(if $(EMPTY),$(call clear_guard))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\t@echo ok \\\n\tcont\n",
+				needle:     "\t@echo ok cont",
+				wantJoined: false,
+			},
+			{
+				// Lock (already kept unjoined on pre-#272 merge base).
+				name:       "join_foreach_benign_safe",
+				mf:         "override ENABLE_QUICK := yes\n$(foreach t,lint fmt,$(eval $(t): ; @true))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\t@echo ok \\\n\tcont\n",
+				needle:     "\t@echo ok cont",
+				wantJoined: false,
+			},
+			{
+				// Regression (failed open on pre-#272 merge base).
+				name:       "join_computed_value_name_reject",
+				mf:         "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(value $(clear_guard))\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+				needle:     "\toverride TARGET := test",
+				wantJoined: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				joined := makefileJoinNonRecipeContinuations(tc.mf)
+				hasNeedle := slices.Contains(joined, tc.needle)
+				if tc.wantJoined && !hasNeedle {
+					t.Errorf("%s failed to join %q: joined=%q", tc.name, tc.needle, joined)
+				}
+				if !tc.wantJoined && hasNeedle {
+					t.Errorf("%s falsely joined %q: joined=%q", tc.name, tc.needle, joined)
+				}
+			})
 		}
 
 		// Fail-closed controls for active/unknown `$(if ...)`, mutating `$(foreach ...)`,
@@ -43801,55 +44371,70 @@ func TestIssue270MakeAndShellEdgeCases(t *testing.T) {
 			mf   string
 		}{
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "lazy_if_nonempty_clear_guard_reject",
 				mf:   "override ENABLE_QUICK := yes\noverride NONEMPTY := 1\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(if $(NONEMPTY),$(call clear_guard))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "lazy_if_unknown_clear_guard_reject",
 				mf:   "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(if $(UNKNOWN),$(call clear_guard))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "foreach_clears_guard_reject",
 				mf:   "override ENABLE_QUICK := yes\n$(foreach v,ENABLE_QUICK,$(eval override $(v) :=))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Regression (failed open on pre-#272 merge base).
 				name: "computed_value_name_clears_guard_reject",
 				mf:   "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(value $(clear_guard))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "computed_value_name_two_hop_wrap_clears_guard_reject",
 				mf:   "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nwrap = $(value $(clear_guard))\nDUMMY := $(wrap)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Regression (failed open on pre-#272 merge base).
 				name: "computed_value_name_direct_eval_goflags_reject",
 				mf:   "DUMMY := $(value $(eval export GOFLAGS := -short))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "nested_foreach_inner_shadowing_top_level_reject",
 				mf:   "override ENABLE_QUICK := yes\n$(foreach t,lint,$(foreach t,ENABLE_QUICK,$(eval override $(t) :=)))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name: "nested_foreach_inner_shadowing_in_body_reject",
 				mf:   "override ENABLE_QUICK := yes\ndefine BODY\n$$(foreach t,lint,$$(foreach t,ENABLE_QUICK,$$(eval override $$(t) :=)))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Regression (failed open on pre-#272 merge base).
 				name: "foreach_shadows_outer_override_var_goflags_reject",
 				mf:   "override t := lint\n$(foreach t,lint test,$(eval $(t): export GOFLAGS := -short))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				// Regression (failed open on pre-#272 merge base).
 				name: "foreach_nonconcrete_list_shadows_outer_override_goflags_reject",
 				mf:   "override t := lint\n$(foreach t,$(TARGETS),$(eval $(t): export GOFLAGS := -short))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 		} {
-			if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
-				t.Fatalf("%s failed open (expected GOFLAGS detection)", tc.name)
-			}
+			t.Run(tc.name, func(t *testing.T) {
+				if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
+					t.Errorf("%s failed open (expected GOFLAGS detection)", tc.name)
+				}
+			})
 		}
 
-		mfForeachShadowsOverrideRecipe := "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride t := lint\n$(foreach t,lint test,$(eval $(t): ; @echo HIJACKED))\n"
-		if got, _ := makefileTargetRecipeLines(mfForeachShadowsOverrideRecipe, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
-			t.Fatalf("foreach shadowing outer override t failed open for recipe override: got=%v", got)
-		}
+		// Regression (failed open on pre-#272 merge base).
+		t.Run("foreach_shadows_outer_override_var_recipe_reject", func(t *testing.T) {
+			mfForeachShadowsOverrideRecipe := "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride t := lint\n$(foreach t,lint test,$(eval $(t): ; @echo HIJACKED))\n"
+			if got, _ := makefileTargetRecipeLines(mfForeachShadowsOverrideRecipe, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+				t.Errorf("foreach shadowing outer override t failed open for recipe override: got=%v", got)
+			}
+		})
 
 		// Real-repository end-to-end checks via checkCIBuildAndRaceTimeouts.
 		repoCI := testsupport.ReadRepoText(t, ".github/workflows/ci.yml")
@@ -43861,108 +44446,811 @@ func TestIssue270MakeAndShellEdgeCases(t *testing.T) {
 			wantErr bool
 		}{
 			{
+				// Regression (false-rejected on pre-#272 merge base).
 				name:    "repo_plus_harmless_git_sha_bang_eq_near_guard_safe",
 				prepend: "override ENABLE_QUICK := yes\nGIT_SHA != git rev-parse --short HEAD\nBUILD_ID := $(GIT_SHA)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\n",
 				wantErr: false,
 			},
 			{
+				// Regression (false-rejected on pre-#272 merge base).
 				name:    "repo_plus_lazy_if_empty_clear_guard_safe",
 				prepend: "override ENABLE_QUICK := yes\noverride EMPTY :=\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(if $(EMPTY),$(call clear_guard))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\n",
 				wantErr: false,
 			},
 			{
+				// Regression (false-rejected on pre-#272 merge base).
 				name:    "repo_plus_foreach_benign_rules_safe",
 				prepend: "override ENABLE_QUICK := yes\n$(foreach t,lint fmt,$(eval $(t): ; @true))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\n",
 				wantErr: false,
 			},
 			{
+				// Regression (failed open on pre-#272 merge base).
 				name:    "repo_plus_computed_value_name_clears_guard_rejected",
 				prepend: "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(value $(clear_guard))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\n",
 				wantErr: true,
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name:    "repo_plus_foreach_clears_guard_rejected",
 				prepend: "override ENABLE_QUICK := yes\n$(foreach v,ENABLE_QUICK,$(eval override $(v) :=))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\n",
 				wantErr: true,
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name:    "repo_plus_quoted_split_bang_eq_rejected",
 				prepend: "override ENABLE_QUICK := yes\nclear_guard != printf '\\044(ev''al override ENABLE_QUICK :=)'\nDUMMY := $(call clear_guard)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\n",
 				wantErr: true,
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name:    "repo_plus_nested_foreach_shadowing_rejected",
 				prepend: "override ENABLE_QUICK := yes\n$(foreach t,lint,$(foreach t,ENABLE_QUICK,$(eval override $(t) :=)))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\n",
 				wantErr: true,
 			},
 			{
+				// Regression (failed open on pre-#272 merge base).
 				name:    "repo_plus_foreach_shadows_outer_override_rejected",
 				append:  "\noverride t := lint\n$(foreach t,lint test,$(eval $(t): export GOFLAGS := -short))\n",
 				wantErr: true,
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name:    "repo_plus_apply_mutates_tgt_in_body_rejected",
 				prepend: "override TGT := unused\ndefine FULL_FLAGS\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY_SET_TGT))\n",
 				wantErr: true,
 			},
 			{
+				// Regression (false-rejected on pre-#272 merge base).
 				name:    "repo_plus_apply_leading_comment_benign_safe",
 				prepend: "override TGT := unused\ndefine FULL_FLAGS\n# profile configuration\nSAFE := 1\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SAFE\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY_SAFE))\n",
 				wantErr: false,
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name:    "repo_plus_apply_leading_comment_mutates_tgt_rejected",
 				prepend: "override TGT := unused\ndefine FULL_FLAGS\n# profile configuration\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY_SET_TGT))\n",
 				wantErr: true,
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name:    "repo_plus_apply_multi_candidate_if_mutates_tgt_rejected",
 				prepend: "override TGT := unused\ndefine FULL_FLAGS\noverride TGT := $(if $(X),unused,test)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY_SET_TGT))\n",
 				wantErr: true,
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name:    "repo_plus_apply_overflow_64_candidates_mutates_tgt_rejected",
 				prepend: "override TGT := unused\ndefine FULL_FLAGS\nV0 := $(if $(X0),a0,b0)\nV1 := $(if $(X1),a1,b1)\nV2 := $(if $(X2),a2,b2)\nV3 := $(if $(X3),a3,b3)\nV4 := $(if $(X4),a4,b4)\nV5 := $(if $(X5),a5,b5)\nV6 := $(if $(X6),a6,b6)\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY))\n",
 				wantErr: true,
 			},
 			{
+				// Regression (false-rejected on pre-#272 merge base).
 				name:    "repo_plus_top_level_dynamic_wrapper_override_full_safe",
 				prepend: "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\n",
 				wantErr: false,
 			},
 			{
+				// Lock (already failed closed on pre-#272 merge base).
 				name:    "repo_plus_top_level_dynamic_wrapper_override_quick_rejected",
 				prepend: "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := QUICK\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\n",
 				wantErr: true,
 			},
 			{
+				// Lock (already passed on pre-#272 merge base).
 				name:    "repo_plus_dynamic_wrapper_override_full_backslash_safe",
 				prepend: "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\n",
 				wantErr: false,
 			},
 			{
+				// Lock (already passed on pre-#272 merge base).
 				name:    "repo_plus_direct_dynamic_override_full_backslash_safe",
 				prepend: "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := FULL\nDUMMY := $($(PROFILE)_FLAGS)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\n",
 				wantErr: false,
 			},
 			{
+				// Regression (failed open on pre-#272 merge base).
 				name:    "repo_plus_dynamic_wrapper_override_quick_backslash_rejected",
 				prepend: "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := QUICK\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\n",
 				wantErr: true,
 			},
 			{
+				// Regression (failed open on pre-#272 merge base).
 				name:    "repo_plus_dynamic_call_wrapper_override_quick_backslash_rejected",
 				prepend: "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := QUICK\napply = $(call $(PROFILE)_FLAGS)\nDUMMY := $(apply)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\n",
 				wantErr: true,
 			},
 		} {
-			err := checkCIBuildAndRaceTimeouts(repoCI, tc.prepend+repoMF+tc.append)
-			if tc.wantErr && err == nil {
-				t.Fatalf("%s: checkCIBuildAndRaceTimeouts unexpectedly succeeded (expected error)", tc.name)
+			t.Run(tc.name, func(t *testing.T) {
+				err := checkCIBuildAndRaceTimeouts(repoCI, tc.prepend+repoMF+tc.append)
+				if tc.wantErr && err == nil {
+					t.Errorf("%s: checkCIBuildAndRaceTimeouts unexpectedly succeeded (expected error)", tc.name)
+				}
+				if !tc.wantErr && err != nil {
+					t.Errorf("%s: checkCIBuildAndRaceTimeouts unexpectedly failed: %v", tc.name, err)
+				}
+			})
+		}
+	})
+}
+
+func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	t.Run("foreach_substitution_references", func(t *testing.T) {
+		t.Parallel()
+
+		// Direct unit checks on substituteSingleMakeLoopVar (all Regressions on pre-#274 merge base).
+		for _, tc := range []struct {
+			name string
+			in   string
+			v    string
+			repl string
+			want string
+		}{
+			{
+				// Regression: suffix substitution with $(...).
+				name: "suffix_paren",
+				in:   "$(eval $(t:lint=test): export GOFLAGS := -short)",
+				v:    "t",
+				repl: "lint",
+				want: "$(eval test: export GOFLAGS := -short)",
+			},
+			{
+				// Regression: suffix substitution with ${...}.
+				name: "suffix_brace",
+				in:   "$(eval ${t:lint=test}: export GOFLAGS := -short)",
+				v:    "t",
+				repl: "lint",
+				want: "$(eval test: export GOFLAGS := -short)",
+			},
+			{
+				// Regression: percent pattern replacement preserving stem.
+				name: "percent_pattern_stem",
+				in:   "$(t:li%t=te%t)",
+				v:    "t",
+				repl: "liXt",
+				want: "teXt",
+			},
+			{
+				// Regression: percent pattern replacement with empty stem.
+				name: "percent_pattern_empty_stem",
+				in:   "$(t:li_%st=te%st)",
+				v:    "t",
+				repl: "li_st",
+				want: "test",
+			},
+			{
+				// Regression: percent pattern replacement without % in replacement.
+				name: "percent_pattern_no_pct_in_repl",
+				in:   "$(t:li%t=test)",
+				v:    "t",
+				repl: "liXt",
+				want: "test",
+			},
+			{
+				// Regression: empty pattern appends suffix.
+				name: "empty_pat_append",
+				in:   "$(t:=st)",
+				v:    "t",
+				repl: "te",
+				want: "test",
+			},
+			{
+				// Regression: non-matching suffix leaves loop word unchanged.
+				name: "nonmatching_suffix_keeps_word",
+				in:   "$(t:other=test)",
+				v:    "t",
+				repl: "lint",
+				want: "lint",
+			},
+			{
+				// Regression: masking mode masks loop var inside substitution ref so outer var cannot collide.
+				name: "masking_mode_rewrites_var_name",
+				in:   "$(eval $(t:lint=test): export GOFLAGS := -short)",
+				v:    "t",
+				repl: "$(__FOREACH_VAR__)",
+				want: "$(eval $(__FOREACH_VAR__:lint=test): export GOFLAGS := -short)",
+			},
+			{
+				// Regression: dynamic pat/repl masks loop var while preserving pat/repl for downstream scanning.
+				name: "dynamic_pat_repl_masks_loop_var",
+				in:   "$(t:$(FROM)=$(TO))",
+				v:    "t",
+				repl: "lint",
+				want: "$(__FOREACH_VAR__:$(FROM)=$(TO))",
+			},
+			{
+				// Lock: inner foreach shadowing leaves inner $(t:lint=test) untouched by outer substitution.
+				name: "inner_foreach_shadowing_preserved",
+				in:   "$(foreach t,lint,$(eval $(t:lint=test): export GOFLAGS := -short))",
+				v:    "t",
+				repl: "outer",
+				want: "$(foreach t,lint,$(eval $(t:lint=test): export GOFLAGS := -short))",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := substituteSingleMakeLoopVar(tc.in, tc.v, tc.repl); got != tc.want {
+					t.Errorf("substituteSingleMakeLoopVar(%q, %q, %q) = %q, want %q", tc.in, tc.v, tc.repl, got, tc.want)
+				}
+			})
+		}
+
+		// Fail-closed GOFLAGS regressions (all failed open on pre-#274 merge base).
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				// Regression (failed open on pre-#274 merge base).
+				name: "foreach_subst_ref_suffix_overrides_outer_var_goflags",
+				mf:   "override t := foo\n$(foreach t,lint,$(eval $(t:lint=test): export GOFLAGS := -short))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Regression (failed open on pre-#274 merge base).
+				name: "foreach_subst_ref_brace_overrides_outer_var_goflags",
+				mf:   "override t := foo\n$(foreach t,lint,$(eval ${t:lint=test}: export GOFLAGS := -short))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Regression (failed open on pre-#274 merge base).
+				name: "foreach_subst_ref_pct_pattern_overrides_outer_var_goflags",
+				mf:   "override t := foo\n$(foreach t,li_st,$(eval $(t:li_%st=te%st): export GOFLAGS := -short))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Regression (failed open on pre-#274 merge base).
+				name: "foreach_subst_ref_empty_pat_append_goflags",
+				mf:   "override t := foo\n$(foreach t,te,$(eval $(t:=st): export GOFLAGS := -short))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Regression (failed open on pre-#274 merge base): non-concrete list masking path.
+				name: "foreach_subst_ref_nonconcrete_list_masks_outer_var_goflags",
+				mf:   "override t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:lint=test): export GOFLAGS := -short))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Regression (failed open on pre-#274 merge base): inner shadowing with substitution ref.
+				name: "foreach_subst_ref_inner_shadow_goflags",
+				mf:   "override t := foo\n$(foreach t,outer,$(foreach t,lint,$(eval $(t:lint=test): export GOFLAGS := -short)))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Regression (failed open on 6475f4c53017): non-concrete foreach subst ref whose repl contains full target: GOFLAGS rule.
+				name: "foreach_nonconcrete_subst_ref_repl_full_goflags_rule",
+				mf:   "override t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:lint=test: export GOFLAGS := -short)))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Regression (failed open on 6475f4c53017): non-concrete foreach subst ref whose repl emits a prereq edge to a GOFLAGS-setting helper.
+				name: "foreach_nonconcrete_subst_ref_repl_prereq_edge",
+				mf:   "override t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:lint=test: prep)))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Regression (failed open on 6475f4c53017): direct CLI-overridable var subst ref (without foreach) whose repl sets GOFLAGS.
+				name: "cli_overridable_var_subst_ref_repl_full_goflags_rule",
+				mf:   "X ?= lint\n$(eval $(X:lint=test: export GOFLAGS := -short))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Lock: non-concrete foreach subst ref whose repl references a non-override variable.
+				name: "foreach_nonconcrete_subst_ref_var_repl_goflags_rule",
+				mf:   "override t := foo\nTARGETS ?= lint\nR := test: export GOFLAGS := -short\n$(foreach t,$(TARGETS),$(eval $(t:lint=$(R))))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Regression (failed open on 6475f4c53017): non-concrete foreach % pattern subst ref whose repl sets GOFLAGS.
+				name: "foreach_nonconcrete_subst_ref_pct_repl_goflags_rule",
+				mf:   "override t := foo\nTARGETS ?= li_st\n$(foreach t,$(TARGETS),$(eval $(t:li_%st=te%st: export GOFLAGS := -short)))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
+					t.Errorf("%s failed open (expected GOFLAGS detection)", tc.name)
+				}
+			})
+		}
+
+		// Fail-closed recipe-override regressions.
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				// Regression (failed open on pre-#274 merge base).
+				name: "foreach_subst_ref_suffix_overrides_outer_var_recipe",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride t := foo\n$(foreach t,lint,$(eval $(t:lint=test): ; @echo HIJACKED))\n",
+			},
+			{
+				// Regression (failed open on 6475f4c53017): non-concrete foreach subst ref whose repl overrides recipe.
+				name: "foreach_nonconcrete_subst_ref_repl_recipe_override",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:lint=test: ; @echo HIJACKED)))\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got, _ := makefileTargetRecipeLines(tc.mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+					t.Errorf("%s failed open: got=%v", tc.name, got)
+				}
+			})
+		}
+
+		// Benign positive controls.
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				// Regression (failed on pre-#274 merge base): benign substitution ref targeting fmt must not false-reject.
+				name: "foreach_subst_ref_benign_fmt_safe",
+				mf:   "override ENABLE_QUICK := yes\noverride t := foo\n$(foreach t,lint,$(eval $(t:lint=fmt): ; @true))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Regression (previously resolved outer `override t := test` and false-rejected).
+				name: "foreach_subst_ref_nonmatching_stays_lint_safe",
+				mf:   "override t := test\n$(foreach t,lint,$(eval $(t:other=test): export GOFLAGS := -short))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Lock: non-concrete foreach subst ref with `_check` target suffix must stay accepted.
+				name: "foreach_nonconcrete_subst_ref_benign_suffix_check_safe",
+				mf:   "override t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:a=fmt)_check: ; @true))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Lock: non-concrete foreach subst ref with benign `@true` recipe must not false-reject GOFLAGS.
+				name: "foreach_nonconcrete_subst_ref_benign_fmt_goflags_safe",
+				mf:   "override t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:lint=fmt): ; @true))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if makefileSetsGOFLAGSForTarget(tc.mf, "test") {
+					t.Errorf("%s false-rejected benign foreach substitution ref", tc.name)
+				}
+			})
+		}
+		t.Run("foreach_nonconcrete_subst_ref_benign_suffix_check_recipe_safe", func(t *testing.T) {
+			mf := "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:a=fmt)_check: ; @true))\n"
+			if got, ok := makefileTargetRecipeLines(mf, "test"); !ok || !makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+				t.Errorf("foreach_nonconcrete_subst_ref_benign_suffix_check_recipe_safe false-rejected recipe: ok=%v got=%v", ok, got)
 			}
-			if !tc.wantErr && err != nil {
-				t.Fatalf("%s: checkCIBuildAndRaceTimeouts unexpectedly failed: %v", tc.name, err)
+		})
+	})
+
+	t.Run("shell_bang_eq_metadata_allowlist_width", func(t *testing.T) {
+		t.Parallel()
+
+		// Regressions (all rejected on pre-#274 merge base, now safely allowed).
+		for _, tc := range []struct {
+			name string
+			rhs  string
+		}{
+			{name: "git_dash_C_dot_rev_parse", rhs: "git -C . rev-parse --short HEAD"},
+			{name: "git_dash_C_subdir_describe", rhs: "git -C tools/repocheck describe --tags --always"},
+			{name: "git_no_pager_branch", rhs: "git --no-pager branch --show-current"},
+			{name: "git_no_optional_locks_rev_parse", rhs: "git --no-optional-locks -C . rev-parse HEAD"},
+			{name: "date_utc_iso_seconds", rhs: "date -u -Iseconds"},
+			{name: "date_iso_long_seconds", rhs: "date -u --iso-8601=seconds"},
+			{name: "date_rfc_3339_seconds", rhs: "date -u --rfc-3339=seconds"},
+			{name: "date_rfc_email", rhs: "date -R"},
+			{name: "go_env_multi_name", rhs: "go env GOOS GOARCH CGO_ENABLED"},
+			{name: "pwd_physical", rhs: "pwd -P"},
+			{name: "pwd_logical", rhs: "pwd -L"},
+		} {
+			t.Run("allow_"+tc.name, func(t *testing.T) {
+				if !isKnownHarmlessMakeShellBangRHS(tc.rhs) {
+					t.Errorf("isKnownHarmlessMakeShellBangRHS(%q) = false, want true", tc.rhs)
+				}
+			})
+		}
+
+		// Locks (unsafe/mutating/arbitrary-config commands must stay rejected).
+		for _, tc := range []struct {
+			name string
+			rhs  string
+		}{
+			{name: "git_dash_c_config_injection", rhs: "git -c core.fsmonitor=evil rev-parse HEAD"},
+			{name: "git_exec_path", rhs: "git --exec-path=/tmp rev-parse HEAD"},
+			{name: "git_git_dir", rhs: "git --git-dir=/tmp/.git rev-parse HEAD"},
+			{name: "git_dash_C_flag_arg", rhs: "git -C -c rev-parse HEAD"},
+			{name: "git_dash_C_no_subcmd", rhs: "git -C ."},
+			{name: "date_file_read", rhs: "date -u -f /etc/passwd"},
+			{name: "date_set_time", rhs: "date -u -s 2026-01-01"},
+			{name: "date_arbitrary_date_arg", rhs: "date -u -d @0 +%s"},
+			{name: "date_duplicate_format", rhs: "date -u -Iseconds +%s"},
+			{name: "go_env_write", rhs: "go env -w GOFLAGS=-short"},
+			{name: "go_env_goflags_disallowed", rhs: "go env GOOS GOFLAGS"},
+			{name: "go_env_mixed_flag", rhs: "go env GOOS -w"},
+			{name: "pwd_extra_arg", rhs: "pwd -P extra"},
+			{name: "pwd_unknown_flag", rhs: "pwd -X"},
+		} {
+			t.Run("reject_"+tc.name, func(t *testing.T) {
+				if isKnownHarmlessMakeShellBangRHS(tc.rhs) {
+					t.Errorf("isKnownHarmlessMakeShellBangRHS(%q) = true, want false", tc.rhs)
+				}
+			})
+		}
+
+		// End-to-end guard preservation regression (failed on pre-#274 merge base).
+		t.Run("expanded_broadened_metadata_vars_preserve_guard_safe", func(t *testing.T) {
+			mf := "override ENABLE_QUICK := yes\nGIT_SHA != git -C . rev-parse --short HEAD\nBUILD_TIME != date -u -Iseconds\nGO_PLAT != go env GOOS GOARCH\nROOT_DIR != pwd -P\nBUILD_ID := $(GIT_SHA)-$(BUILD_TIME)-$(GO_PLAT)-$(ROOT_DIR)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t@echo \"$(BUILD_ID)\"\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("broadened harmless != metadata variables false-rejected guard")
 			}
+		})
+	})
+
+	t.Run("foreach_computed_list_multi_env", func(t *testing.T) {
+		t.Parallel()
+
+		// Regression (false-rejected on pre-#274 merge base because len(envs) == 2).
+		t.Run("override_targets_agreeing_across_branches_preserves_guard_safe", func(t *testing.T) {
+			mf := "override ENABLE_QUICK := yes\nifdef UNKNOWN_FLAG\nOTHER := 1\nelse\nOTHER := 2\nendif\noverride TARGETS := lint fmt\n$(foreach t,$(TARGETS),$(eval $(t): ; @true))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("foreach over agreeing multi-env override TARGETS false-rejected guard")
+			}
+		})
+
+		// Lock: non-override TARGETS can be overridden on the command line (`make TARGETS=test`) and must fail closed.
+		t.Run("nonoverride_cli_targets_fails_closed_reject", func(t *testing.T) {
+			mf := "TARGETS := lint fmt\n$(foreach t,$(TARGETS),$(eval $(t): export GOFLAGS := -short))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if !makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("foreach over non-override CLI-overridable TARGETS failed open")
+			}
+		})
+
+		// Lock: disagreeing multi-env override TARGETS where one arm contains `test` must fail closed.
+		t.Run("disagreeing_multi_env_targets_fails_closed_reject", func(t *testing.T) {
+			mf := "ifdef UNKNOWN_FLAG\noverride TARGETS := lint\nelse\noverride TARGETS := test\nendif\n$(foreach t,$(TARGETS),$(eval $(t): export GOFLAGS := -short))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if !makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("foreach over disagreeing multi-env TARGETS failed open")
+			}
+		})
+	})
+
+	t.Run("consistent_fail_closed_depth_limits", func(t *testing.T) {
+		t.Parallel()
+
+		deepClearGuardExpr := "$(strip $(strip $(strip $(strip $(strip $(strip $(strip $(strip $(strip $(call clear_guard))))))))))"
+
+		// Regression (failed open on pre-#274 merge base: textMayReachEval stopped silently at depth > 8).
+		t.Run("text_may_reach_eval_depth9_fails_closed_reject", func(t *testing.T) {
+			mf := "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := " + deepClearGuardExpr + "\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if joined := makefileJoinNonRecipeContinuations(mf); !slices.Contains(joined, "\toverride TARGET := test") {
+				t.Errorf("depth-9 expression did not invalidate guard in makefileJoinNonRecipeContinuations: joined=%q", joined)
+			}
+			if !makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("depth-9 expression failed open in makefileSetsGOFLAGSForTarget")
+			}
+		})
+
+		// Regression (failed open on pre-#274 merge base: recordVarEvalDeps stopped silently at depth > 8).
+		t.Run("record_var_eval_deps_depth9_fails_closed_reject", func(t *testing.T) {
+			mf := "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\ndeep_wrap = " + deepClearGuardExpr + "\nDUMMY := $(deep_wrap)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if joined := makefileJoinNonRecipeContinuations(mf); !slices.Contains(joined, "\toverride TARGET := test") {
+				t.Errorf("depth-9 wrapped var did not invalidate guard in makefileJoinNonRecipeContinuations: joined=%q", joined)
+			}
+			if !makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("depth-9 wrapped var failed open in makefileSetsGOFLAGSForTarget")
+			}
+		})
+
+		// Regression (failed on pre-#274 merge base: extractMakeEvalCandidateTexts stopped silently at depth > 8).
+		t.Run("extract_eval_candidate_depth9_fails_closed_reject", func(t *testing.T) {
+			deepEvalBody := "$(strip $(strip $(strip $(strip $(strip $(strip $(strip $(strip $(strip test: export GOFLAGS := -short)))))))))"
+			if _, gens := extractMakeEvalCandidateTexts(deepEvalBody); len(gens) == 0 {
+				t.Errorf("extractMakeEvalCandidateTexts(%q) returned no generative overflow marker past depth 8", deepEvalBody)
+			}
+			mf := "$(eval " + deepEvalBody + ")\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if !makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("depth-9 nested eval candidate failed open in makefileSetsGOFLAGSForTarget")
+			}
+		})
+
+		// Regression (failed open on 6475f4c53017: addEvalBodyWithDepth discarded genExprs from extractMakeEvalCandidateTexts).
+		t.Run("add_eval_body_gen_expr_prereq_edge_fails_closed_reject", func(t *testing.T) {
+			mf := "$(eval $(join ci-quick,: )test)\nci-quick: export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if !makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("generative join prereq edge in eval failed open in makefileSetsGOFLAGSForTarget")
+			}
+		})
+
+		// Lock: depth-9 nested prereq edge inside evaluated body fails closed.
+		t.Run("add_eval_body_depth9_prereq_edge_fails_closed_reject", func(t *testing.T) {
+			mf := "$(eval $(strip $(strip $(strip $(strip $(strip $(strip $(strip $(strip $(strip test: prep))))))))))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if !makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("depth-9 prereq edge in eval failed open in makefileSetsGOFLAGSForTarget")
+			}
+		})
+
+		// Regressions (failed open on 97faaae93be1): variable-supplied `:` / `=` / `GOFLAGS` inside genExprs.
+		t.Run("gen_join_colon_var_prereq_reject", func(t *testing.T) {
+			mf := "COLON := :\n$(eval $(join test,$(COLON) prep))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if !makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("gen_join_colon_var_prereq failed open in makefileSetsGOFLAGSForTarget")
+			}
+		})
+		t.Run("gen_join_colon_qmark_var_prereq_reject", func(t *testing.T) {
+			mf := "COLON ?= :\n$(eval $(join test,$(COLON) prep))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if !makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("gen_join_colon_qmark_var_prereq failed open in makefileSetsGOFLAGSForTarget")
+			}
+		})
+		t.Run("gen_join_colon_var_override_recipe_reject", func(t *testing.T) {
+			mf := "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nCOLON := :\nREC := ; @echo HIJACKED\n$(eval $(join test,$(COLON) $(REC)))\n"
+			if got, _ := makefileTargetRecipeLines(mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+				t.Errorf("gen_join_colon_var_override_recipe failed open: got=%v", got)
+			}
+		})
+		// Lock: variable-supplied `:` + GOFLAGS inside genExprs (also expands in makeGenExprMayEmitRuleSyntax).
+		t.Run("gen_join_colon_var_goflags_reject", func(t *testing.T) {
+			mf := "COLON := :\nFLAG := export GOFLAGS := -short\n$(eval $(join test,$(COLON) $(FLAG)))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if !makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("gen_join_colon_var_goflags failed open in makefileSetsGOFLAGSForTarget")
+			}
+		})
+
+		// Regressions (failed open on 54a7a603dea6): CLI-supplied `:` via undefined or empty non-override vars in join/subst.
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "gen_join_undef_var_prereq_reject",
+				mf:   "$(eval $(join test,$(UNDEF) prep))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "gen_join_empty_nonoverride_colon_prereq_reject",
+				mf:   "COLON :=\n$(eval $(join test,$(COLON) prep))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "gen_subst_undef_var_prereq_reject",
+				mf:   "$(eval $(subst X,$(UNDEF),testXprep))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Regression (failed open on 8dcb05632072): CLI-supplied `:` via word-selecting filter over undefined var.
+				name: "gen_filter_undef_var_prereq_reject",
+				mf:   "$(eval $(filter %,$(UNDEF)) prep)\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Regression (failed open on 220443fedbe6): `:=` decoy must not mask missing outer rule colon on firstword.
+				name: "gen_firstword_undef_goflags_colon_eq_decoy_reject",
+				mf:   "$(eval $(firstword $(UNDEF)) export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
+					t.Errorf("%s failed open in makefileSetsGOFLAGSForTarget", tc.name)
+				}
+			})
+		}
+
+		// Regressions (failed open on 54a7a603dea6): CLI-supplied `:` in join and 0-word empty addprefix/addsuffix recipe overrides.
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "gen_join_undef_var_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(join test,$(UNDEF) ; @echo HIJACKED))\n",
+			},
+			{
+				name: "addprefix_empty_names_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nNAMES :=\ndefine BODY\n$$(addprefix build/,$$(NAMES))test: ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
+			},
+			{
+				name: "addprefix_cli_empty_names_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nNAMES := foo\ndefine BODY\n$$(addprefix build/,$$(NAMES))test: ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
+			},
+			{
+				name: "addsuffix_empty_names_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nNAMES :=\ndefine BODY\ntest$$(addsuffix .out,$$(NAMES)): ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
+			},
+			{
+				// Regression (failed open on 8dcb05632072): CLI-supplied `:` via firstword over undefined var.
+				name: "gen_firstword_undef_var_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(firstword $(UNDEF)) ; @echo HIJACKED)\n",
+			},
+			{
+				// Regression (failed open on 8dcb05632072): GNU Make max_args trailing comma in subst 3rd arg inside BODY.
+				name: "subst_trailing_comma_in_body_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ndefine BODY\n$$(subst X,st,teX: ; @printf '%s,%s\\n' HI JACKED)\nendef\n$(eval $(BODY))\n",
+			},
+			{
+				// Regression (failed open on 8dcb05632072): GNU Make max_args trailing comma in patsubst 3rd arg inside BODY.
+				name: "patsubst_trailing_comma_in_body_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ndefine BODY\n$$(patsubst te%,te%,test: ; @printf '%s,%s\\n' HI JACKED)\nendef\n$(eval $(BODY))\n",
+			},
+			{
+				// Regression (failed open on 220443fedbe6): `#` comment colon decoy must not suppress CLI check.
+				name: "gen_firstword_undef_comment_colon_decoy_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(firstword $(UNDEF)) ; @echo HIJACKED # note: x)\n",
+			},
+			{
+				// Regression (failed open on 220443fedbe6): `;` recipe colon-eq decoy must not suppress CLI check.
+				name: "gen_firstword_undef_recipe_colon_eq_decoy_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(firstword $(UNDEF)) ; @x:=1; echo HIJACKED)\n",
+			},
+			{
+				// Regression (failed open on 220443fedbe6): addprefix without outer rule colon must check CLI placeholders.
+				name: "gen_addprefix_undef_colon_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(addprefix test,$(UNDEF)) ; @echo HIJACKED)\n",
+			},
+			{
+				// Regression (failed open on 220443fedbe6): multi-line BODY with line-1 rule decoy and line-2 firstword undef.
+				name: "gen_multiline_decoy_body_firstword_undef_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ndefine BODY\nfoo: ; @true\n$$(firstword $$(UNDEF)) ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got, _ := makefileTargetRecipeLines(tc.mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+					t.Errorf("%s failed open: got=%v", tc.name, got)
+				}
+			})
+		}
+
+		// Direct unit pin on makeEvalTextAllGenSublinesHaveOuterRuleColon across single-line decoys and multi-line bodies.
+		t.Run("make_eval_text_outer_rule_colon_unit_checks", func(t *testing.T) {
+			if !makeEvalTextAllGenSublinesHaveOuterRuleColon("$(addprefix build/,$(TARGETS)): ; @true") {
+				t.Errorf("expected true for genuine outer rule colon")
+			}
+			for _, decoy := range []string{
+				"$(firstword $(UNDEF)) ; @echo HIJACKED # note: x",
+				"$(firstword $(UNDEF)) ; @x:=1; echo HIJACKED",
+				"$(addprefix test,$(UNDEF)) ; @echo HIJACKED",
+				"$(firstword $(UNDEF)) export GOFLAGS := -short",
+				"foo: ; @true\n$(firstword $(UNDEF)) ; @echo HIJACKED",
+			} {
+				if makeEvalTextAllGenSublinesHaveOuterRuleColon(decoy) {
+					t.Errorf("makeEvalTextAllGenSublinesHaveOuterRuleColon(%q) = true, want false", decoy)
+				}
+			}
+		})
+
+		// Benign positive controls for generative Make expressions with variables (must stay accepted).
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "benign_addprefix_targets_nonoverride_safe",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nTARGETS := a b\n$(eval $(addprefix build/,$(TARGETS)): ; @true)\n",
+			},
+			{
+				name: "benign_addprefix_targets_override_safe",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TARGETS := a b\n$(eval $(addprefix build/,$(TARGETS)): ; @true)\n",
+			},
+			{
+				name: "benign_firstword_override_target_name_safe",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TARGET_NAME := lint\n$(eval $(firstword $(TARGET_NAME)): ; @true)\n",
+			},
+			{
+				name: "benign_override_subst_safe",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride X := foo\n$(eval $(subst foo,bar,$(X)): ; @true)\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if makefileSetsGOFLAGSForTarget(tc.mf, "test") {
+					t.Errorf("%s false-rejected GOFLAGS", tc.name)
+				}
+				if got, ok := makefileTargetRecipeLines(tc.mf, "test"); !ok || !makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+					t.Errorf("%s false-rejected recipe: ok=%v got=%v", tc.name, ok, got)
+				}
+			})
+		}
+		t.Run("benign_firstword_nonoverride_target_name_goflags_safe", func(t *testing.T) {
+			mf := "TARGET_NAME := lint\n$(eval $(firstword $(TARGET_NAME)): ; @true)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("benign_firstword_nonoverride_target_name_goflags_safe false-rejected GOFLAGS")
+			}
+		})
+	})
+
+	t.Run("real_repo_checks", func(t *testing.T) {
+		t.Parallel()
+		repoCI := testsupport.ReadRepoText(t, ".github/workflows/ci.yml")
+		repoMF := testsupport.ReadRepoText(t, "Makefile")
+		for _, tc := range []struct {
+			name    string
+			prepend string
+			append  string
+			wantErr bool
+		}{
+			{
+				// Regression (failed open on pre-#274 merge base).
+				name:    "repo_plus_foreach_subst_ref_overrides_outer_var_rejected",
+				append:  "\noverride t := foo\n$(foreach t,lint,$(eval $(t:lint=test): export GOFLAGS := -short))\n",
+				wantErr: true,
+			},
+			{
+				// Regression (false-rejected on pre-#274 merge base).
+				name:    "repo_plus_broadened_bang_eq_metadata_safe",
+				prepend: "override ENABLE_QUICK := yes\nGIT_SHA != git -C . rev-parse --short HEAD\nBUILD_TIME != date -u -Iseconds\nGO_PLAT != go env GOOS GOARCH\nROOT_DIR != pwd -P\nBUILD_ID := $(GIT_SHA)-$(BUILD_TIME)-$(GO_PLAT)-$(ROOT_DIR)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\n",
+				wantErr: false,
+			},
+			{
+				// Regression (false-rejected on pre-#274 merge base).
+				name:    "repo_plus_foreach_override_targets_multi_env_safe",
+				prepend: "override ENABLE_QUICK := yes\nifdef UNKNOWN_FLAG\nOTHER := 1\nelse\nOTHER := 2\nendif\noverride TARGETS := lint fmt\n$(foreach t,$(TARGETS),$(eval $(t): ; @true))\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\n",
+				wantErr: false,
+			},
+			{
+				// Regression (failed open on pre-#274 merge base).
+				name:    "repo_plus_depth9_nested_strip_clear_guard_rejected",
+				prepend: "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\ndeep_wrap = $(strip $(strip $(strip $(strip $(strip $(strip $(strip $(strip $(strip $(call clear_guard))))))))))\nDUMMY := $(deep_wrap)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 6475f4c53017).
+				name:    "repo_plus_foreach_nonconcrete_subst_ref_repl_goflags_rejected",
+				append:  "\noverride t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:lint=test: export GOFLAGS := -short)))\n",
+				wantErr: true,
+			},
+			{
+				// Lock (already failed closed via recipe-override check on 6475f4c53017; direct GOFLAGS regression is add_eval_body_gen_expr_prereq_edge_fails_closed_reject).
+				name:    "repo_plus_add_eval_body_gen_expr_prereq_edge_rejected",
+				append:  "\n$(eval $(join ci-quick,: )test)\nci-quick: export GOFLAGS := -short\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 97faaae93be1).
+				name:    "repo_plus_gen_join_colon_var_override_recipe_rejected",
+				append:  "\nCOLON := :\nREC := ; @echo HIJACKED\n$(eval $(join test,$(COLON) $(REC)))\n",
+				wantErr: true,
+			},
+			{
+				// Regression (false-rejected on 97faaae93be1): benign $(eval $(addprefix build/,$(TARGETS)): ; @true) stays accepted on real repo Makefile.
+				name:    "repo_plus_benign_addprefix_targets_safe",
+				append:  "\nTARGETS := a b\n$(eval $(addprefix build/,$(TARGETS)): ; @true)\n",
+				wantErr: false,
+			},
+			{
+				// Regression (failed open on 54a7a603dea6).
+				name:    "repo_plus_gen_join_undef_var_override_recipe_rejected",
+				append:  "\n$(eval $(join test,$(UNDEF) ; @echo HIJACKED))\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 54a7a603dea6).
+				name:    "repo_plus_addprefix_empty_names_override_recipe_rejected",
+				append:  "\nNAMES :=\ndefine BODY\n$$(addprefix build/,$$(NAMES))test: ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 8dcb05632072).
+				name:    "repo_plus_gen_firstword_undef_var_override_recipe_rejected",
+				append:  "\n$(eval $(firstword $(UNDEF)) ; @echo HIJACKED)\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 8dcb05632072).
+				name:    "repo_plus_subst_trailing_comma_in_body_override_recipe_rejected",
+				append:  "\ndefine BODY\n$$(subst X,st,teX: ; @printf '%s,%s\\n' HI JACKED)\nendef\n$(eval $(BODY))\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 220443fedbe6).
+				name:    "repo_plus_gen_firstword_comment_colon_decoy_rejected",
+				append:  "\n$(eval $(firstword $(UNDEF)) ; @echo HIJACKED # note: x)\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 220443fedbe6).
+				name:    "repo_plus_gen_addprefix_undef_colon_rejected",
+				append:  "\n$(eval $(addprefix test,$(UNDEF)) ; @echo HIJACKED)\n",
+				wantErr: true,
+			},
+			{
+				// Lock (already rejected on real repo Makefile on 220443fedbe6; direct recipe-override regression is gen_multiline_decoy_body_firstword_undef_override_recipe_reject).
+				name:    "repo_plus_gen_multiline_decoy_body_rejected",
+				append:  "\ndefine BODY\nfoo: ; @true\n$$(firstword $$(UNDEF)) ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
+				wantErr: true,
+			},
+			{
+				// Lock: non-concrete foreach subst ref with benign `_check` suffix stays accepted on real repo Makefile.
+				name:    "repo_plus_foreach_nonconcrete_subst_ref_benign_suffix_check_safe",
+				append:  "\noverride t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:a=fmt)_check: ; @true))\n",
+				wantErr: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := checkCIBuildAndRaceTimeouts(repoCI, tc.prepend+repoMF+tc.append)
+				if tc.wantErr && err == nil {
+					t.Errorf("%s: checkCIBuildAndRaceTimeouts unexpectedly succeeded (expected error)", tc.name)
+				}
+				if !tc.wantErr && err != nil {
+					t.Errorf("%s: checkCIBuildAndRaceTimeouts unexpectedly failed: %v", tc.name, err)
+				}
+			})
 		}
 	})
 }
