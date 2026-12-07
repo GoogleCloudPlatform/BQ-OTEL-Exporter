@@ -8921,6 +8921,86 @@ func stripUnescapedMakeComment(line string) string {
 	return strings.TrimSpace(stripUnescapedMakeCommentKeepTrailing(line))
 }
 
+// stripMakeCommentsMultiline strips unescaped `#` comments from each newline-
+// delimited subline independently and returns the non-empty trimmed sublines
+// joined by `"\n"`. Unlike `stripUnescapedMakeComment`, a leading `#` comment
+// on an earlier line of a multi-line `define` expansion cannot erase following
+// lines.
+func stripMakeCommentsMultiline(s string) string {
+	if !strings.Contains(s, "\n") {
+		return stripUnescapedMakeComment(s)
+	}
+	var kept []string
+	for _, sub := range strings.Split(s, "\n") {
+		if trimmed := stripUnescapedMakeComment(sub); trimmed != "" {
+			kept = append(kept, trimmed)
+		}
+	}
+	return strings.Join(kept, "\n")
+}
+
+// anyMakeSublineIsInclude reports whether any newline-delimited subline of s
+// (after stripping unescaped `#` comments on that subline) is a Make `include`
+// directive.
+func anyMakeSublineIsInclude(s string) bool {
+	if !strings.Contains(s, "\n") {
+		return isMakeIncludeLine(stripUnescapedMakeComment(s))
+	}
+	for _, sub := range strings.Split(s, "\n") {
+		if isMakeIncludeLine(stripUnescapedMakeComment(sub)) {
+			return true
+		}
+	}
+	return false
+}
+
+// expandMakeDefRawLinesMulti expands each raw line of a `define` body against
+// `(env, defs)` and combines the per-line candidate sets via Cartesian newline
+// join, capped at `maxMakeCandidates`. Returns `(candidates, overflowed)`.
+func expandMakeDefRawLinesMulti(rawLines []string, env makeVarEnv, defs map[string]makeTemplateDef, depth int) ([]string, bool) {
+	if len(rawLines) == 0 {
+		return nil, false
+	}
+	joined := []string{""}
+	for idx, rl := range rawLines {
+		lineCands := substituteFrozenSingleDollarVarsMulti(rl, nil, env, defs, false, depth)
+		if len(lineCands) == 0 {
+			lineCands = []string{rl}
+		}
+		if len(lineCands) == 1 {
+			cand := lineCands[0]
+			for j := range joined {
+				if idx > 0 {
+					joined[j] += "\n" + cand
+				} else {
+					joined[j] = cand
+				}
+			}
+			continue
+		}
+		capHint := min(len(joined)*len(lineCands), maxMakeCandidates)
+		next := make([]string, 0, capHint)
+		seen := make(map[string]bool, capHint)
+		for _, prefix := range joined {
+			for _, cand := range lineCands {
+				combined := cand
+				if idx > 0 {
+					combined = prefix + "\n" + cand
+				}
+				if !seen[combined] {
+					if len(next) >= maxMakeCandidates {
+						return nil, true
+					}
+					seen[combined] = true
+					next = append(next, combined)
+				}
+			}
+		}
+		joined = next
+	}
+	return joined, false
+}
+
 func findUnescapedMakeColon(line string) int {
 	varDepth := 0
 	for i := 0; i < len(line); i++ {
@@ -12259,59 +12339,51 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 			}
 		}
 	}
-	expandVarInFreezeEnv := func(name, rawTok string) string {
+	expandVarInFreezeEnv := func(name, rawTok string) ([]string, bool) {
 		if name == "__FROZEN_CLI__" {
-			return rawTok
+			return []string{rawTok}, false
 		}
 		if env == nil {
 			if useCLIPlaceholder && !bareSimpleRef {
-				return frozenCLIPlaceholder
+				return []string{frozenCLIPlaceholder}, false
 			}
-			return ""
+			return nil, false
 		}
 		st, exists := env[name]
 		if !exists {
 			if useCLIPlaceholder && !bareSimpleRef {
-				return frozenCLIPlaceholder
+				return []string{frozenCLIPlaceholder}, false
 			}
-			return ""
+			return nil, false
 		}
 		if useCLIPlaceholder {
 			if !bareSimpleRef {
 				if cliPat := makeCommandLineOverridablePattern(rawTok, env); hasUnescapedMakeVarRef(cliPat) {
-					return frozenCLIPlaceholder
+					return []string{frozenCLIPlaceholder}, false
 				}
 			}
 			exp, u, ov := expandMakeVarsChecked(rawTok, env, 0, false)
 			if !u && !ov {
-				return exp
+				return []string{exp}, false
 			}
 			if !bareSimpleRef && st.unresolved {
-				return frozenCLIPlaceholder
+				return []string{frozenCLIPlaceholder}, false
 			}
-			return ""
+			return nil, false
 		}
 		exp, u, ov := expandMakeVarsChecked(rawTok, env, 0, false)
 		if !u && !ov {
-			return exp
+			return []string{exp}, false
 		}
 		if defExp, defU, defOv := expandMakeVarsChecked(rawTok, env, 0, true); !defU && !defOv {
-			return defExp
+			return []string{defExp}, false
 		}
 		if prevDefs != nil && depth < 6 {
 			if def, okDef := prevDefs[name]; okDef && !def.freezeOverflow && len(def.rawLines) > 0 {
-				var lines []string
-				for _, rl := range def.rawLines {
-					if cands := substituteFrozenSingleDollarVarsMulti(rl, nil, env, prevDefs, false, depth+1); len(cands) > 0 {
-						lines = append(lines, cands[0])
-					} else {
-						lines = append(lines, rl)
-					}
-				}
-				return strings.Join(lines, "\n")
+				return expandMakeDefRawLinesMulti(def.rawLines, env, prevDefs, depth+1)
 			}
 		}
-		return ""
+		return nil, false
 	}
 	cands := [][]byte{nil}
 	overflowed := false
@@ -12445,7 +12517,12 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 			hasArgs := len(head) < len(trimmedInner) && (trimmedInner[len(head)] == ' ' || trimmedInner[len(head)] == '\t')
 			switch {
 			case !hasArgs && !strings.ContainsAny(trimmedInner, " \t,:$"):
-				appendStr(expandVarInFreezeEnv(trimmedInner, line[i:j+1]))
+				choices, ovDef := expandVarInFreezeEnv(trimmedInner, line[i:j+1])
+				if ovDef {
+					overflowed = true
+					return stickyOverflowResult(j + 1)
+				}
+				appendChoices(choices)
 			case !hasArgs && !strings.ContainsAny(trimmedInner, " \t,:"):
 				// Computed `$($(V))` inline inside a rule/assignment line (or
 				// nested at depth > 0): resolve the inner var name against env
@@ -12468,13 +12545,23 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 							} else if defN, defU, defOv := expandMakeVarsChecked(rawName, env, depth+1, true); !defU && !defOv {
 								expName = strings.TrimSpace(defN)
 								if expName != "" && !strings.ContainsAny(expName, " \t,:$") {
-									appendStr(expandVarInFreezeEnv(expName, "$("+expName+")"))
+									choices, ovDef := expandVarInFreezeEnv(expName, "$("+expName+")")
+									if ovDef {
+										overflowed = true
+										return stickyOverflowResult(j + 1)
+									}
+									appendChoices(choices)
 								}
 							}
 						} else {
 							expName = strings.TrimSpace(expName)
 							if expName != "" && !strings.ContainsAny(expName, " \t,:$") {
-								appendStr(expandVarInFreezeEnv(expName, "$("+expName+")"))
+								choices, ovDef := expandVarInFreezeEnv(expName, "$("+expName+")")
+								if ovDef {
+									overflowed = true
+									return stickyOverflowResult(j + 1)
+								}
+								appendChoices(choices)
 							}
 						}
 					}
@@ -12855,7 +12942,12 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 			appendStr("$")
 			continue
 		}
-		appendStr(expandVarInFreezeEnv(string(next), line[i:i+2]))
+		choices, ovDef := expandVarInFreezeEnv(string(next), line[i:i+2])
+		if ovDef {
+			overflowed = true
+			return stickyOverflowResult(i + 2)
+		}
+		appendChoices(choices)
 		i++
 	}
 	if overflowed {
@@ -13014,15 +13106,15 @@ func expandEvalTemplatePrePassLineFromBranches(rawLine string, callArgs []string
 							appendStr(defExp)
 						} else if defs != nil && !useCLI {
 							if def, okDef := defs[trimmedInner]; okDef && !def.freezeOverflow && len(def.rawLines) > 0 {
-								var expLines []string
-								for _, rl := range def.rawLines {
-									if cands := substituteFrozenSingleDollarVarsMulti(rl, nil, env, defs, false, 1); len(cands) > 0 {
-										expLines = append(expLines, cands[0])
-									} else {
-										expLines = append(expLines, rl)
-									}
+								choices, ovDef := expandMakeDefRawLinesMulti(def.rawLines, env, defs, 1)
+								if ovDef {
+									overflowed = true
+									return stickyOverflow(j + 1)
 								}
-								appendStr(strings.Join(expLines, "\n"))
+								appendChoices(choices)
+								if overflowed {
+									return stickyOverflow(j + 1)
+								}
 							} else {
 								appendStr(frozenCLIPlaceholder)
 							}
@@ -13703,6 +13795,15 @@ func (bt *evalBranchTracker) handleIncludeOrEvalSideEffects(line string) bool {
 	if bt.inDeadBranch() {
 		return false
 	}
+	if strings.Contains(line, "\n") {
+		anySideEffect := false
+		for _, sub := range strings.Split(line, "\n") {
+			if bt.handleIncludeOrEvalSideEffects(sub) {
+				anySideEffect = true
+			}
+		}
+		return anySideEffect
+	}
 	trimmed := stripUnescapedMakeComment(line)
 	if trimmed == "" {
 		return false
@@ -13797,9 +13898,42 @@ func (bt *evalBranchTracker) handleIncludeOrEvalSideEffects(line string) bool {
 					}
 					continue
 				}
-				if def.dynamic || def.unresolvedDynamic || def.freezeOverflow || (def.maybeUnresolvedDefine && bt.branches[brIdx].hasUnresolvedEvalDefine) {
+				if def.unresolvedDynamic || def.freezeOverflow || (def.maybeUnresolvedDefine && bt.branches[brIdx].hasUnresolvedEvalDefine) {
 					bt.invalidateAllVars()
 					break
+				}
+				if def.dynamic {
+					if len(def.rawLines) == 0 {
+						bt.invalidateAllVars()
+						break
+					}
+					brEnv := []makeVarEnv{bt.branches[brIdx].env}
+					stillDyn := false
+					for _, rl := range def.rawLines {
+						rt := stripUnescapedMakeComment(rl)
+						if rt == "" {
+							continue
+						}
+						substRL := substituteMakeCallArgs(strings.ReplaceAll(rt, "$$", "$"), c.args)
+						subCalls, subEvals, subDyn := scanMakeTemplateInvocationsEx(substRL, false, true, false, brEnv, bt.overflow, &bt.steps)
+						if subDyn {
+							stillDyn = true
+							break
+						}
+						for _, eb := range subEvals {
+							applyEvalBody(eb)
+						}
+						for _, sub := range subCalls {
+							if !sub.fromValue {
+								queue = append(queue, sub)
+							}
+						}
+					}
+					if stillDyn {
+						bt.invalidateAllVars()
+						break
+					}
+					continue
 				}
 				for _, eb := range def.singleEvalBodies {
 					applyEvalBody(eb)
@@ -17754,13 +17888,22 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 					}
 				}
 			}
+			hasMultilinePre := false
+			for _, pl := range preLines {
+				if strings.Contains(pl, "\n") {
+					hasMultilinePre = true
+					break
+				}
+			}
 			if bt.applyVarMutationPaired(perBranchPre) {
 				for _, pl := range preLines {
 					bt.handleIncludeOrEvalSideEffects(pl)
 				}
 				matchingSingleState.exitRule()
 				bodyRuleState.exitRule()
-				continue
+				if !hasMultilinePre {
+					continue
+				}
 			}
 			for _, pl := range preLines {
 				if bt.handleIncludeOrEvalSideEffects(pl) {
@@ -17770,9 +17913,11 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 			}
 			if bt.overflow {
 				for _, pl := range preLines {
-					plTrim := stripUnescapedMakeComment(pl)
-					if !strings.HasPrefix(pl, "\t") && strings.Contains(plTrim, "$") && overflowLineCanConflictBeforeTarget(plTrim) {
-						return true
+					for _, sub := range strings.Split(pl, "\n") {
+						plTrim := stripUnescapedMakeComment(sub)
+						if !strings.HasPrefix(sub, "\t") && strings.Contains(plTrim, "$") && overflowLineCanConflictBeforeTarget(plTrim) {
+							return true
+						}
 					}
 				}
 			}
@@ -19522,8 +19667,12 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 				if bt.inDeadBranch() {
 					continue
 				}
+				hasMultilinePre := false
 				for _, pl := range preLines {
-					if isMakeIncludeLine(stripUnescapedMakeComment(pl)) {
+					if strings.Contains(pl, "\n") {
+						hasMultilinePre = true
+					}
+					if anyMakeSublineIsInclude(pl) {
 						includeSeen = true
 						edgesAdded = true
 						bt.invalidateAllVars()
@@ -19533,26 +19682,37 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 					for _, pl := range preLines {
 						bt.handleIncludeOrEvalSideEffects(pl)
 					}
-					continue
+					if !hasMultilinePre {
+						continue
+					}
 				}
 				for _, pl := range preLines {
 					bt.handleIncludeOrEvalSideEffects(pl)
 				}
 				if bt.overflow {
+					markedOverflow := false
 					for _, pl := range preLines {
-						if !strings.HasPrefix(pl, "\t") && strings.Contains(stripUnescapedMakeComment(pl), "$") {
-							if !slices.Contains(parentsOf[target], makeTargetOverflowSentinel) {
-								parentsOf[target] = append(parentsOf[target], makeTargetOverflowSentinel)
-								edgesAdded = true
+						for _, sub := range strings.Split(pl, "\n") {
+							if !strings.HasPrefix(sub, "\t") && strings.Contains(stripUnescapedMakeComment(sub), "$") {
+								if !slices.Contains(parentsOf[target], makeTargetOverflowSentinel) {
+									parentsOf[target] = append(parentsOf[target], makeTargetOverflowSentinel)
+									edgesAdded = true
+								}
+								markedOverflow = true
+								break
 							}
+						}
+						if markedOverflow {
 							break
 						}
 					}
 				}
 				curEnvs := bt.envs()
-				for _, pl := range expandEvalTemplatePostPassLinesPaired(perBranchPre, &bt) {
-					if addRulePrereqEdges(pl, curEnvs, bt.overflow, &t2.steps) {
-						edgesAdded = true
+				for _, rawPL := range expandEvalTemplatePostPassLinesPaired(perBranchPre, &bt) {
+					for _, pl := range strings.Split(rawPL, "\n") {
+						if addRulePrereqEdges(pl, curEnvs, bt.overflow, &t2.steps) {
+							edgesAdded = true
+						}
 					}
 				}
 			}
@@ -21683,8 +21843,14 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 					if len(preLines) == 0 {
 						continue
 					}
-					firstTrim := stripUnescapedMakeComment(preLines[0])
-					if firstTrim == "" {
+					hasNonEmptyPreLine := false
+					for _, pl := range preLines {
+						if stripMakeCommentsMultiline(pl) != "" {
+							hasNonEmptyPreLine = true
+							break
+						}
+					}
+					if !hasNonEmptyPreLine {
 						continue
 					}
 					if !isRecipeLine && bt.handleCondLinePaired(perBranchPre) {
@@ -21696,10 +21862,13 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 					}
 					if !isRecipeLine {
 						sawInclude := false
+						anyMultilinePre := false
 						for _, pl := range preLines {
-							if isMakeIncludeLine(stripUnescapedMakeComment(pl)) {
+							if strings.Contains(pl, "\n") {
+								anyMultilinePre = true
+							}
+							if anyMakeSublineIsInclude(pl) {
 								sawInclude = true
-								break
 							}
 						}
 						if sawInclude {
@@ -21708,16 +21877,20 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 							localMutated = true
 							curRuleCanBeInRule = false
 							curRuleCanBeNonRecipe = true
-							continue
+							if !anyMultilinePre {
+								continue
+							}
 						}
 					}
 					if bt.overflow && !isRecipeLine {
 						for _, pl := range preLines {
-							plTrim := stripUnescapedMakeComment(pl)
-							if !strings.HasPrefix(pl, "\t") && strings.Contains(plTrim, "$") &&
-								overflowLineCanReachGOFLAGS(plTrim, &bt, siteDefs, cur.name) {
-								t2.steps += bt.steps
-								return true, totalSteps()
+							for _, sub := range strings.Split(pl, "\n") {
+								plTrim := stripUnescapedMakeComment(sub)
+								if !strings.HasPrefix(sub, "\t") && strings.Contains(plTrim, "$") &&
+									overflowLineCanReachGOFLAGS(plTrim, &bt, siteDefs, cur.name) {
+									t2.steps += bt.steps
+									return true, totalSteps()
+								}
 							}
 						}
 					}
@@ -21729,36 +21902,41 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 						// files are not loaded and may attach `test: <target>`.
 						anyHeaderReachable := bt.overflow || ancestors[makeTargetOverflowSentinel] || includeSeen
 						anyHeaderIsTarget := bt.overflow
-						for _, substLine := range evalLines {
-							targets, _, inlineRec, hasInlineRec, _, _, okHdr := parseMakefileTargetHeaderWithState(substLine)
-							if !okHdr {
-								continue
-							}
-							sawHeader = true
-							if hasInlineRec && endsWithUnescapedBackslash(inlineRec) {
-								inBodyRecipeCont = true
-							}
-							for _, rawTgt := range targets {
-								cands, ov := expandMakeTargetCandidatesInEnvs(rawTgt, curEnvs, bt.overflow, &t2.steps)
-								if ov {
-									anyHeaderReachable = true
-									anyHeaderIsTarget = true
-									break
+						for _, rawSubst := range evalLines {
+							for _, substLine := range strings.Split(rawSubst, "\n") {
+								if strings.HasPrefix(substLine, "\t") {
+									continue
 								}
-								for _, c := range cands {
-									cIsTgt, cReach := makeTargetCandidateReachability(c)
-									if cIsTgt {
-										anyHeaderIsTarget = true
-									}
-									if cReach {
+								targets, _, inlineRec, hasInlineRec, _, _, okHdr := parseMakefileTargetHeaderWithState(substLine)
+								if !okHdr {
+									continue
+								}
+								sawHeader = true
+								if hasInlineRec && endsWithUnescapedBackslash(inlineRec) {
+									inBodyRecipeCont = true
+								}
+								for _, rawTgt := range targets {
+									cands, ov := expandMakeTargetCandidatesInEnvs(rawTgt, curEnvs, bt.overflow, &t2.steps)
+									if ov {
 										anyHeaderReachable = true
+										anyHeaderIsTarget = true
+										break
+									}
+									for _, c := range cands {
+										cIsTgt, cReach := makeTargetCandidateReachability(c)
+										if cIsTgt {
+											anyHeaderIsTarget = true
+										}
+										if cReach {
+											anyHeaderReachable = true
+										}
+										if anyHeaderReachable && anyHeaderIsTarget {
+											break
+										}
 									}
 									if anyHeaderReachable && anyHeaderIsTarget {
 										break
 									}
-								}
-								if anyHeaderReachable && anyHeaderIsTarget {
-									break
 								}
 							}
 						}
@@ -21787,100 +21965,127 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 						}
 					}
 					for _, pl := range scanPreCandidates {
-						plTrim := stripUnescapedMakeComment(pl)
-						if plTrim == "" {
-							continue
+						plSubLines := []string{pl}
+						if strings.Contains(pl, "\n") {
+							plSubLines = strings.Split(pl, "\n")
 						}
-						if isRecipeLine {
-							if curRuleReachable && scanRecipeTextForSideEffects(pl, curEnvs, curRuleIsTarget) {
-								t2.steps += bt.steps
-								return true, totalSteps()
-							}
-							continue
-						}
-						if dualBranchRecipe && curRuleReachable && scanRecipeTextForSideEffects(pl, curEnvs, curRuleIsTarget) {
-							t2.steps += bt.steps
-							return true, totalSteps()
-						}
-						if hdrPart, inlineRec, okInline := splitMakeInlineRecipeHeader(pl); okInline {
-							if scanParseTimeText(hdrPart, curEnvs, false) {
-								t2.steps += bt.steps
-								return true, totalSteps()
-							}
-							if curRuleReachable && scanRecipeTextForSideEffects(inlineRec, curEnvs, curRuleIsTarget) {
-								t2.steps += bt.steps
-								return true, totalSteps()
-							}
-							continue
-						}
-						aName, aOp, _, _, isA := parseMakeGlobalVarAssign(plTrim)
-						if isA && aName != "GOFLAGS" && !strings.Contains(aName, "$") &&
-							(aOp == "=" || aOp == "?=" || (aOp == "+=" && !makeVarCanBeSimple(curEnvs, aName))) {
-							continue
-						}
-						_, _, _, _, _, _, isRuleHdr := parseMakefileTargetHeaderWithState(plTrim)
-						isStandalone := !isA && !isRuleHdr && !isMakeTopLevelDirective(plTrim)
-						if scanParseTimeText(plTrim, curEnvs, isStandalone) {
-							t2.steps += bt.steps
-							return true, totalSteps()
-						}
-					}
-					for _, substLine := range evalLines {
-						trimmedSubst := stripUnescapedMakeComment(substLine)
-						if trimmedSubst == "" {
-							continue
-						}
-						if isRecipeLine {
-							if !curRuleReachable {
+						subInRule := false
+						for _, sub := range plSubLines {
+							if isRecipeLine || (subInRule && strings.HasPrefix(sub, "\t")) {
+								if curRuleReachable && scanRecipeTextForSideEffects(sub, curEnvs, curRuleIsTarget) {
+									t2.steps += bt.steps
+									return true, totalSteps()
+								}
 								continue
 							}
-							// Recipe lines execute in the command's shell, never as global
-							// Make assignments; scan only for Make expansion side effects
-							// (`$(eval ...)`, eval-capable template calls) and target-only
-							// `.ONESHELL:` shell GOFLAGS exports.
-							if scanRecipeTextForSideEffects(substLine, curEnvs, curRuleIsTarget) {
+							plTrim := stripUnescapedMakeComment(sub)
+							if plTrim == "" {
+								continue
+							}
+							if dualBranchRecipe && curRuleReachable && scanRecipeTextForSideEffects(sub, curEnvs, curRuleIsTarget) {
 								t2.steps += bt.steps
 								return true, totalSteps()
 							}
-							continue
-						}
-						if dualBranchRecipe && curRuleReachable && scanRecipeTextForSideEffects(substLine, curEnvs, curRuleIsTarget) {
-							t2.steps += bt.steps
-							return true, totalSteps()
-						}
-						if hdrPart, inlineRec, okInline := splitMakeInlineRecipeHeader(substLine); okInline {
-							if scanParseTimeText(hdrPart, curEnvs, false) {
-								t2.steps += bt.steps
-								return true, totalSteps()
+							if hdrPart, inlineRec, okInline := splitMakeInlineRecipeHeader(sub); okInline {
+								subInRule = true
+								if scanParseTimeText(hdrPart, curEnvs, false) {
+									t2.steps += bt.steps
+									return true, totalSteps()
+								}
+								if curRuleReachable && scanRecipeTextForSideEffects(inlineRec, curEnvs, curRuleIsTarget) {
+									t2.steps += bt.steps
+									return true, totalSteps()
+								}
+								continue
 							}
-							if curRuleReachable && scanRecipeTextForSideEffects(inlineRec, curEnvs, curRuleIsTarget) {
-								t2.steps += bt.steps
-								return true, totalSteps()
-							}
-							continue
-						}
-						if localMutated {
-							if lineSetsGOFLAGSForTarget(trimmedSubst, curEnvs, bt.overflow, nil, false) {
-								t2.steps += bt.steps
-								return true, totalSteps()
-							}
-							if (strings.Contains(trimmedSubst, "$(") || strings.Contains(trimmedSubst, "${")) &&
-								evalBodySetsGOFLAGSWithBTDepth(trimmedSubst, &bt, siteDefs, cur.name, false, 0) {
-								t2.steps += bt.steps
-								return true, totalSteps()
-							}
-							if site.checkShellExport {
-								stripped, _ := stripMakeRecipePrefixes(substLine)
-								for _, sub := range splitShellSimpleCommands(stripped, true) {
-									if shellCommandSetsEnvVar(sub.cmd, "GOFLAGS") {
-										t2.steps += bt.steps
-										return true, totalSteps()
-									}
+							aName, aOp, _, _, isA := parseMakeGlobalVarAssign(plTrim)
+							if isA {
+								subInRule = false
+								if aName != "GOFLAGS" && !strings.Contains(aName, "$") &&
+									(aOp == "=" || aOp == "?=" || (aOp == "+=" && !makeVarCanBeSimple(curEnvs, aName))) {
+									continue
 								}
 							}
-						} else if bodyLineSetsGOFLAGS(substLine, bt.branches, curEnvs, siteDefs, bt.overflow, site.checkShellExport) {
-							t2.steps += bt.steps
-							return true, totalSteps()
+							_, _, _, _, _, _, isRuleHdr := parseMakefileTargetHeaderWithState(plTrim)
+							if isRuleHdr {
+								subInRule = true
+							}
+							isStandalone := !isA && !isRuleHdr && !isMakeTopLevelDirective(plTrim)
+							if scanParseTimeText(plTrim, curEnvs, isStandalone) {
+								t2.steps += bt.steps
+								return true, totalSteps()
+							}
+						}
+					}
+					for _, rawSubst := range evalLines {
+						substLines := []string{rawSubst}
+						if strings.Contains(rawSubst, "\n") {
+							substLines = strings.Split(rawSubst, "\n")
+						}
+						subInRule := false
+						for _, substLine := range substLines {
+							if isRecipeLine || (subInRule && strings.HasPrefix(substLine, "\t")) {
+								if !curRuleReachable {
+									continue
+								}
+								// Recipe lines execute in the command's shell, never as global
+								// Make assignments; scan only for Make expansion side effects
+								// (`$(eval ...)`, eval-capable template calls) and target-only
+								// `.ONESHELL:` shell GOFLAGS exports.
+								if scanRecipeTextForSideEffects(substLine, curEnvs, curRuleIsTarget) {
+									t2.steps += bt.steps
+									return true, totalSteps()
+								}
+								continue
+							}
+							trimmedSubst := stripUnescapedMakeComment(substLine)
+							if trimmedSubst == "" {
+								continue
+							}
+							if dualBranchRecipe && curRuleReachable && scanRecipeTextForSideEffects(substLine, curEnvs, curRuleIsTarget) {
+								t2.steps += bt.steps
+								return true, totalSteps()
+							}
+							if hdrPart, inlineRec, okInline := splitMakeInlineRecipeHeader(substLine); okInline {
+								subInRule = true
+								if scanParseTimeText(hdrPart, curEnvs, false) {
+									t2.steps += bt.steps
+									return true, totalSteps()
+								}
+								if curRuleReachable && scanRecipeTextForSideEffects(inlineRec, curEnvs, curRuleIsTarget) {
+									t2.steps += bt.steps
+									return true, totalSteps()
+								}
+								continue
+							}
+							if _, _, _, _, _, _, isRuleHdr := parseMakefileTargetHeaderWithState(trimmedSubst); isRuleHdr {
+								subInRule = true
+							} else if _, _, _, _, isA := parseMakeGlobalVarAssign(trimmedSubst); isA {
+								subInRule = false
+							}
+							if localMutated {
+								if lineSetsGOFLAGSForTarget(trimmedSubst, curEnvs, bt.overflow, nil, false) {
+									t2.steps += bt.steps
+									return true, totalSteps()
+								}
+								if (strings.Contains(trimmedSubst, "$(") || strings.Contains(trimmedSubst, "${")) &&
+									evalBodySetsGOFLAGSWithBTDepth(trimmedSubst, &bt, siteDefs, cur.name, false, 0) {
+									t2.steps += bt.steps
+									return true, totalSteps()
+								}
+								if site.checkShellExport {
+									stripped, _ := stripMakeRecipePrefixes(substLine)
+									for _, sub := range splitShellSimpleCommands(stripped, true) {
+										if shellCommandSetsEnvVar(sub.cmd, "GOFLAGS") {
+											t2.steps += bt.steps
+											return true, totalSteps()
+										}
+									}
+								}
+							} else if bodyLineSetsGOFLAGS(substLine, bt.branches, curEnvs, siteDefs, bt.overflow, site.checkShellExport) {
+								t2.steps += bt.steps
+								return true, totalSteps()
+							}
 						}
 					}
 					if !isRecipeLine {
@@ -42975,6 +43180,14 @@ func TestIssue270MakeAndShellEdgeCases(t *testing.T) {
 		if got, ok := makefileTargetRecipeLines(mfFullOverrideSafe, "test"); !ok || !makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
 			t.Fatalf("override PROFILE := FULL dynamic wrapper inside BODY false-rejected recipe: ok=%v got=%v", ok, got)
 		}
+		mfLeadingCommentSafe := "override TGT := unused\ndefine FULL_FLAGS\n# profile configuration\nSAFE := 1\nendef\ndefine QUICK_FLAGS\ntest: export GOFLAGS := -short\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if makefileSetsGOFLAGSForTarget(mfLeadingCommentSafe, "test") {
+			t.Fatalf("apply_leading_comment_benign_safe false-rejected GOFLAGS")
+		}
+		mfLeadingCommentOverrideSafe := "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TGT := unused\ndefine FULL_FLAGS\n# profile configuration\nSAFE := 1\nendef\ndefine QUICK_FLAGS\ntest: ; @echo HIJACKED\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\n$$(TGT): ; @echo HIJACKED\nendef\n$(eval $(BODY))\n"
+		if got, ok := makefileTargetRecipeLines(mfLeadingCommentOverrideSafe, "test"); !ok || !makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+			t.Fatalf("apply_leading_comment_benign_safe false-rejected recipe: ok=%v got=%v", ok, got)
+		}
 
 		// Fail-closed controls: non-override CLI-overridable PROFILE, `override PROFILE := QUICK`,
 		// unresolved conditional PROFILE, and dynamic wrapper invoking an eval-capable target must reject.
@@ -43006,6 +43219,30 @@ func TestIssue270MakeAndShellEdgeCases(t *testing.T) {
 				name: "apply_mutates_tgt_then_prereq_edge_in_body",
 				mf:   "override TGT := unused\ndefine FULL_FLAGS\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): prep\nendef\n$(eval $(BODY_SET_TGT))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
+			{
+				name: "apply_leading_comment_mutates_tgt_goflags",
+				mf:   "override TGT := unused\ndefine FULL_FLAGS\n# profile configuration\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY_SET_TGT))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "apply_leading_comment_mutates_tgt_prereq",
+				mf:   "override TGT := unused\ndefine FULL_FLAGS\n# profile configuration\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): prep\nendef\n$(eval $(BODY_SET_TGT))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "apply_leading_comment_include_in_body_goflags",
+				mf:   "override TGT := unused\ndefine FULL_FLAGS\n# profile configuration\ninclude extra.mk\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_INCLUDE\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY_INCLUDE))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "apply_multi_candidate_if_mutates_tgt_goflags",
+				mf:   "override TGT := unused\ndefine FULL_FLAGS\noverride TGT := $(if $(X),unused,test)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY_SET_TGT))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "apply_multi_candidate_if_mutates_tgt_prereq",
+				mf:   "override TGT := unused\ndefine FULL_FLAGS\noverride TGT := $(if $(X),unused,test)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): prep\nendef\n$(eval $(BODY_SET_TGT))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "direct_define_multi_candidate_if_mutates_tgt_goflags",
+				mf:   "override TGT := unused\ndefine FULL_FLAGS\noverride TGT := $(if $(X),unused,test)\nendef\ndefine BODY_SET_TGT\n$(FULL_FLAGS)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY_SET_TGT))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
 		} {
 			if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
 				t.Fatalf("%s failed open (expected GOFLAGS detection)", tc.name)
@@ -43027,6 +43264,14 @@ func TestIssue270MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name: "apply_mutates_tgt_then_recipe_override_in_body",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TGT := unused\ndefine FULL_FLAGS\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): ; @echo HIJACKED\nendef\n$(eval $(BODY_SET_TGT))\n",
+			},
+			{
+				name: "apply_leading_comment_mutates_tgt_override",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TGT := unused\ndefine FULL_FLAGS\n# profile configuration\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): ; @echo HIJACKED\nendef\n$(eval $(BODY_SET_TGT))\n",
+			},
+			{
+				name: "apply_multi_candidate_if_mutates_tgt_override",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TGT := unused\ndefine FULL_FLAGS\noverride TGT := $(if $(X),unused,test)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): ; @echo HIJACKED\nendef\n$(eval $(BODY_SET_TGT))\n",
 			},
 		} {
 			if got, _ := makefileTargetRecipeLines(tc.mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
@@ -43275,6 +43520,21 @@ func TestIssue270MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name:    "repo_plus_apply_mutates_tgt_in_body_rejected",
 				prepend: "override TGT := unused\ndefine FULL_FLAGS\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY_SET_TGT))\n",
+				wantErr: true,
+			},
+			{
+				name:    "repo_plus_apply_leading_comment_benign_safe",
+				prepend: "override TGT := unused\ndefine FULL_FLAGS\n# profile configuration\nSAFE := 1\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SAFE\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY_SAFE))\n",
+				wantErr: false,
+			},
+			{
+				name:    "repo_plus_apply_leading_comment_mutates_tgt_rejected",
+				prepend: "override TGT := unused\ndefine FULL_FLAGS\n# profile configuration\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY_SET_TGT))\n",
+				wantErr: true,
+			},
+			{
+				name:    "repo_plus_apply_multi_candidate_if_mutates_tgt_rejected",
+				prepend: "override TGT := unused\ndefine FULL_FLAGS\noverride TGT := $(if $(X),unused,test)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY_SET_TGT))\n",
 				wantErr: true,
 			},
 		} {
