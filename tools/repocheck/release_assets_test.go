@@ -13666,6 +13666,59 @@ func preparePass1SplicedLines(lines, args []string) []string {
 	return out
 }
 
+type pass1CallBucket struct {
+	ctxLine      string
+	activeInEval bool
+	calls        []makeTemplateCall
+	refs         []string
+}
+
+// extractPass1CallBuckets extracts eager Pass-1 invocations from rawBodyLine
+// and, for non-tab inline-recipe rules (`hdr: ; rec`), splits header calls
+// (active Make syntax) from inline-recipe calls (recipe context) so
+// parameterized rules such as `lint-$(1): ; @$(call helper)` never mistake
+// inline-recipe helpers for top-level Make directives.
+func extractPass1CallBuckets(rawBodyLine string, callArgs []string, env makeVarEnv, overflow bool, steps *int) (buckets []pass1CallBucket, allCalls []makeTemplateCall, allEvals []string, allDyn bool, allRefs []string) {
+	allCalls, allEvals, allDyn, allRefs = extractEagerPass1MakeInvocations(rawBodyLine, callArgs, env, overflow, steps)
+	if !strings.HasPrefix(rawBodyLine, "\t") {
+		trimmed := strings.TrimSpace(stripUnescapedMakeComment(rawBodyLine))
+		if hdrPart, inlineRec, okInline := splitMakeInlineRecipeHeader(trimmed); okInline {
+			if strings.Contains(hdrPart, "$") {
+				hCalls, _, _, hRefs := extractEagerPass1MakeInvocations(hdrPart, callArgs, env, overflow, steps)
+				if len(hCalls) > 0 || len(hRefs) > 0 {
+					buckets = append(buckets, pass1CallBucket{
+						ctxLine:      hdrPart,
+						activeInEval: pass1LineActiveInEval(hdrPart),
+						calls:        hCalls,
+						refs:         hRefs,
+					})
+				}
+			}
+			if strings.Contains(inlineRec, "$") {
+				rCalls, _, _, rRefs := extractEagerPass1MakeInvocations(inlineRec, callArgs, env, overflow, steps)
+				if len(rCalls) > 0 || len(rRefs) > 0 {
+					buckets = append(buckets, pass1CallBucket{
+						ctxLine:      "\t" + inlineRec,
+						activeInEval: false,
+						calls:        rCalls,
+						refs:         rRefs,
+					})
+				}
+			}
+			return buckets, allCalls, allEvals, allDyn, allRefs
+		}
+	}
+	if len(allCalls) > 0 || len(allRefs) > 0 {
+		buckets = append(buckets, pass1CallBucket{
+			ctxLine:      rawBodyLine,
+			activeInEval: pass1LineActiveInEval(rawBodyLine),
+			calls:        allCalls,
+			refs:         allRefs,
+		})
+	}
+	return buckets, allCalls, allEvals, allDyn, allRefs
+}
+
 // evalMakeIfCondKnown evaluates a Make `$(if cond,...)` / `$(or ...)` /
 // `$(and ...)` condition expression against a single branch snapshot `env`.
 // Any CLI-overridable, unresolved, or non-pure function expression (such as
@@ -16571,9 +16624,52 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 				}
 				if !rc.fromValue && makeDefineBodyMayInvokeEval(body) {
 					ud := collectUnresolvedBodyEvalDef(body, &vt.steps)
+					brSlice := []evalBranchSnapshot{br}
+					envSlice := []makeVarEnv{br.env}
 					for _, eb := range ud.singleEvalBodies {
 						substEB := substituteMakeCallArgs(eb, rc.args)
-						if evalBodyOverridesWithBTDepth(substEB, bt, []evalBranchSnapshot{br}, []makeVarEnv{br.env}, siteDefs, bt.overflow, checkRecipeOverride, depth+1) {
+						if evalBodyOverridesWithBTDepth(substEB, bt, brSlice, envSlice, siteDefs, bt.overflow, checkRecipeOverride, depth+1) {
+							return true
+						}
+						ebCalls, ebNested, ebDyn := scanMakeTemplateInvocationsEx(substEB, false, true, true, envSlice, bt.overflow, &vt.steps)
+						for _, neb := range ebNested {
+							if evalBodyOverridesWithBTDepth(neb, bt, brSlice, envSlice, siteDefs, bt.overflow, checkRecipeOverride, depth+1) {
+								return true
+							}
+						}
+						if ebDyn && anyDefineOverridesAt(siteDefs, brSlice, envSlice, bt.overflow, false, checkRecipeOverride) {
+							return true
+						}
+						for _, ec := range ebCalls {
+							if checkBranchCallOverrides(makeTemplateCall{
+								name:      ec.name,
+								args:      ec.args,
+								inEval:    true,
+								fromValue: ec.fromValue,
+								isPattern: ec.isPattern,
+							}, bt, siteDefs, checkRecipeOverride, "__unresolved_define__", depth+1, false, visited) {
+								return true
+							}
+						}
+					}
+					if ud.dynamic && anyDefineOverridesAt(siteDefs, brSlice, envSlice, bt.overflow, true, checkRecipeOverride) {
+						return true
+					}
+					for _, sub := range ud.calls {
+						if sub.fromValue {
+							continue
+						}
+						resolvedArgs := make([]string, len(sub.args))
+						for i, a := range sub.args {
+							resolvedArgs[i] = substituteMakeCallArgs(strings.ReplaceAll(a, "$$", "$"), rc.args)
+						}
+						if checkBranchCallOverrides(makeTemplateCall{
+							name:      sub.name,
+							args:      resolvedArgs,
+							inEval:    sub.inEval,
+							fromValue: sub.fromValue,
+							isPattern: sub.isPattern,
+						}, bt, siteDefs, checkRecipeOverride, "__unresolved_define__", depth+1, false, visited) {
 							return true
 						}
 					}
@@ -16748,10 +16844,9 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 					if !strings.Contains(rawBodyLine, "$") {
 						continue
 					}
-					eagerActiveInEval := pass1LineActiveInEval(rawBodyLine)
 					const maxPass1LineFixpointIters = 8
 					converged := false
-					runEagerCheck := func(eCalls []makeTemplateCall, eEvals []string, eDyn bool, eRefs []string) bool {
+					runEagerCheck := func(buckets []pass1CallBucket, eEvals []string, eDyn bool) bool {
 						for _, neb := range eEvals {
 							if evalBodyOverridesWithBTDepth(neb, &singleBT, singleBT.branches, singleEnvs, siteDefs, singleBT.overflow, checkRecipeOverride, depth+1) {
 								return true
@@ -16760,62 +16855,91 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 						if eDyn && anyDefineOverridesAt(siteDefs, singleBT.branches, singleEnvs, singleBT.overflow, true, checkRecipeOverride) {
 							return true
 						}
-						checkSplicedForCall := func(callRC makeTemplateCall) bool {
-							if callRC.fromValue {
-								return false
-							}
+						checkSplicedForCall := func(ctxLine string, callRC makeTemplateCall) bool {
 							brSnap := singleBT.branches[0]
-							if brDef, ok := brSnap.defs[callRC.name]; ok {
-								if len(brDef.rawLines) > 1 {
-									if spliced, okSpl := pass1SplicedTemplateLines(rawBodyLine, brDef.rawLines); okSpl {
-										if bodyOverridesTargetWithBTDepth(preparePass1SplicedLines(spliced, callRC.args), nil, &singleBT, singleBT.branches, singleEnvs, siteDefs, singleBT.overflow, checkRecipeOverride, true, "", depth+1) {
-											return true
+							visitedSpl := map[string]bool{}
+							q := []makeTemplateCall{callRC}
+							for len(q) > 0 && len(visitedSpl) < 32 {
+								c := q[0]
+								q = q[1:]
+								if c.fromValue {
+									continue
+								}
+								ck := makeTemplateCallKey(c)
+								if visitedSpl[ck] {
+									continue
+								}
+								visitedSpl[ck] = true
+								if brDef, ok := brSnap.defs[c.name]; ok {
+									if len(brDef.rawLines) > 1 {
+										if spliced, okSpl := pass1SplicedTemplateLines(ctxLine, brDef.rawLines); okSpl {
+											if bodyOverridesTargetWithBTDepth(preparePass1SplicedLines(spliced, c.args), nil, &singleBT, singleBT.branches, singleEnvs, siteDefs, singleBT.overflow, checkRecipeOverride, true, "", depth+1) {
+												return true
+											}
 										}
 									}
+									for _, sub := range brDef.calls {
+										if sub.fromValue {
+											continue
+										}
+										resolvedArgs := make([]string, len(sub.args))
+										for idx, a := range sub.args {
+											resolvedArgs[idx] = substituteMakeCallArgs(strings.ReplaceAll(a, "$$", "$"), c.args)
+										}
+										q = append(q, makeTemplateCall{
+											name:      sub.name,
+											args:      resolvedArgs,
+											inEval:    sub.inEval,
+											fromValue: sub.fromValue,
+											isPattern: sub.isPattern,
+										})
+									}
+									if !brDef.maybeUnresolvedDefine {
+										continue
+									}
+								} else if st, inEnv := brSnap.env[c.name]; inEnv && !st.unresolved {
+									continue
 								}
-								if !brDef.maybeUnresolvedDefine {
-									return false
-								}
-							} else if st, inEnv := brSnap.env[callRC.name]; inEnv && !st.unresolved {
-								return false
-							}
-							if brSnap.hasUnresolvedDefine {
-								for _, ub := range unresolvedRawBodies {
-									if spliced, okSpl := pass1SplicedTemplateLines(rawBodyLine, ub); okSpl {
-										if bodyOverridesTargetWithBTDepth(preparePass1SplicedLines(spliced, callRC.args), nil, &singleBT, singleBT.branches, singleEnvs, siteDefs, singleBT.overflow, checkRecipeOverride, true, "", depth+1) {
-											return true
+								if brSnap.hasUnresolvedDefine {
+									for _, ub := range unresolvedRawBodies {
+										if spliced, okSpl := pass1SplicedTemplateLines(ctxLine, ub); okSpl {
+											if bodyOverridesTargetWithBTDepth(preparePass1SplicedLines(spliced, c.args), nil, &singleBT, singleBT.branches, singleEnvs, siteDefs, singleBT.overflow, checkRecipeOverride, true, "", depth+1) {
+												return true
+											}
 										}
 									}
 								}
 							}
 							return false
 						}
-						for _, rc := range eCalls {
-							callRC := rc
-							if eagerActiveInEval {
-								callRC.inEval = true
+						for _, bkt := range buckets {
+							for _, rc := range bkt.calls {
+								callRC := rc
+								if bkt.activeInEval {
+									callRC.inEval = true
+								}
+								if checkBranchCallOverrides(callRC, &singleBT, siteDefs, checkRecipeOverride, currentTemplateName, depth+1, false, nil) {
+									return true
+								}
+								if checkSplicedForCall(bkt.ctxLine, callRC) {
+									return true
+								}
 							}
-							if checkBranchCallOverrides(callRC, &singleBT, siteDefs, checkRecipeOverride, currentTemplateName, depth+1, false, nil) {
-								return true
-							}
-							if checkSplicedForCall(callRC) {
-								return true
-							}
-						}
-						for _, ref := range eRefs {
-							refRC := makeTemplateCall{name: ref, inEval: eagerActiveInEval}
-							if checkBranchCallOverrides(refRC, &singleBT, siteDefs, checkRecipeOverride, currentTemplateName, depth+1, false, nil) {
-								return true
-							}
-							if checkSplicedForCall(refRC) {
-								return true
+							for _, ref := range bkt.refs {
+								refRC := makeTemplateCall{name: ref, inEval: bkt.activeInEval}
+								if checkBranchCallOverrides(refRC, &singleBT, siteDefs, checkRecipeOverride, currentTemplateName, depth+1, false, nil) {
+									return true
+								}
+								if checkSplicedForCall(bkt.ctxLine, refRC) {
+									return true
+								}
 							}
 						}
 						return false
 					}
 					for passIter := 0; passIter < maxPass1LineFixpointIters; passIter++ {
-						eCalls, eEvals, eDyn, eRefs := extractEagerPass1MakeInvocations(rawBodyLine, callArgs, bt.branches[brIdx].env, bt.overflow, &vt.steps)
-						if runEagerCheck(eCalls, eEvals, eDyn, eRefs) {
+						buckets, eCalls, eEvals, eDyn, eRefs := extractPass1CallBuckets(rawBodyLine, callArgs, bt.branches[brIdx].env, bt.overflow, &vt.steps)
+						if runEagerCheck(buckets, eEvals, eDyn) {
 							vt.steps += singleBT.steps
 							return true
 						}
@@ -16827,7 +16951,7 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 						singleBT.branches = []evalBranchSnapshot{cloneEvalBranchSnapshot(bt.branches[brIdx])}
 						singleEnvs = singleBT.envs()
 						if evalBranchSnapshotEqual(prevSnap, bt.branches[brIdx]) {
-							if runEagerCheck(eCalls, eEvals, eDyn, eRefs) {
+							if runEagerCheck(buckets, eEvals, eDyn) {
 								vt.steps += singleBT.steps
 								return true
 							}
@@ -16836,8 +16960,8 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 						}
 					}
 					if !converged {
-						eCalls, eEvals, eDyn, eRefs := extractEagerPass1MakeInvocations(rawBodyLine, callArgs, bt.branches[brIdx].env, bt.overflow, &vt.steps)
-						if runEagerCheck(eCalls, eEvals, eDyn, eRefs) {
+						buckets, _, eEvals, eDyn, _ := extractPass1CallBuckets(rawBodyLine, callArgs, bt.branches[brIdx].env, bt.overflow, &vt.steps)
+						if runEagerCheck(buckets, eEvals, eDyn) {
 							vt.steps += singleBT.steps
 							return true
 						}
@@ -16854,8 +16978,8 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 						}
 						singleBT.branches = []evalBranchSnapshot{cloneEvalBranchSnapshot(bt.branches[brIdx])}
 						singleEnvs = singleBT.envs()
-						eCalls, eEvals, eDyn, eRefs = extractEagerPass1MakeInvocations(rawBodyLine, callArgs, bt.branches[brIdx].env, bt.overflow, &vt.steps)
-						if runEagerCheck(eCalls, eEvals, eDyn, eRefs) {
+						buckets, _, eEvals, eDyn, _ = extractPass1CallBuckets(rawBodyLine, callArgs, bt.branches[brIdx].env, bt.overflow, &vt.steps)
+						if runEagerCheck(buckets, eEvals, eDyn) {
 							vt.steps += singleBT.steps
 							return true
 						}
@@ -17331,6 +17455,43 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 							if evalBodyOverrides(substEB, site.branches, site.envs, siteDefs, siteOv, checkRecipeOverride) {
 								return true
 							}
+							ebCalls, ebNested, ebDyn := scanMakeTemplateInvocationsEx(substEB, false, true, true, site.envs, site.overflow, &vt.steps)
+							for _, neb := range ebNested {
+								if evalBodyOverrides(neb, site.branches, site.envs, siteDefs, siteOv, checkRecipeOverride) {
+									return true
+								}
+							}
+							if ebDyn && anyDefineOverridesAt(siteDefs, site.branches, site.envs, siteOv, false, checkRecipeOverride) {
+								return true
+							}
+							for _, ec := range ebCalls {
+								queue = append(queue, makeTemplateCall{
+									name:      ec.name,
+									args:      ec.args,
+									inEval:    true,
+									fromValue: ec.fromValue,
+									isPattern: ec.isPattern,
+								})
+							}
+						}
+						if ud.dynamic && anyDefineOverridesAt(siteDefs, site.branches, site.envs, siteOv, true, checkRecipeOverride) {
+							return true
+						}
+						for _, sub := range ud.calls {
+							if sub.fromValue {
+								continue
+							}
+							resolvedArgs := make([]string, len(sub.args))
+							for i, a := range sub.args {
+								resolvedArgs[i] = substituteMakeCallArgs(strings.ReplaceAll(a, "$$", "$"), cur.args)
+							}
+							queue = append(queue, makeTemplateCall{
+								name:      sub.name,
+								args:      resolvedArgs,
+								inEval:    sub.inEval,
+								fromValue: sub.fromValue,
+								isPattern: sub.isPattern,
+							})
 						}
 					}
 				}
@@ -18540,7 +18701,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 						}
 						const maxPass1LineFixpointIters = 8
 						converged := false
-						addPass1Edges := func(snap evalBranchSnapshot, eCalls []makeTemplateCall, eEvals []string, eDyn bool, eRefs []string) {
+						addPass1Edges := func(snap evalBranchSnapshot, buckets []pass1CallBucket, eEvals []string, eDyn bool) {
 							snapBranches := []evalBranchSnapshot{snap}
 							snapEnvs := []makeVarEnv{snap.env}
 							for _, neb := range eEvals {
@@ -18558,78 +18719,48 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 							if eDyn && anyEval {
 								addAllDefsWithDepth(siteDefs, snapBranches, snapEnvs, bt.overflow, true, depth+1)
 							}
-							if (len(snap.defs) > 0 || snap.hasUnresolvedEvalDefine || snap.hasUnresolvedDefine) && (len(eCalls) > 0 || len(eRefs) > 0) {
-								eagerActiveInEval := pass1LineActiveInEval(rawBodyLine)
-								visited := map[string]bool{}
-								q := make([]makeTemplateCall, 0, len(eCalls)+len(eRefs))
-								for _, ec := range eCalls {
-									if eagerActiveInEval {
-										ec.inEval = true
+							if (len(snap.defs) > 0 || snap.hasUnresolvedEvalDefine || snap.hasUnresolvedDefine) && len(buckets) > 0 {
+								for _, bkt := range buckets {
+									visited := map[string]bool{}
+									q := make([]makeTemplateCall, 0, len(bkt.calls)+len(bkt.refs))
+									for _, ec := range bkt.calls {
+										if bkt.activeInEval {
+											ec.inEval = true
+										}
+										q = append(q, ec)
 									}
-									q = append(q, ec)
-								}
-								for _, ref := range eRefs {
-									q = append(q, makeTemplateCall{name: ref, inEval: eagerActiveInEval})
-								}
-								for len(q) > 0 {
-									c := q[0]
-									q = q[1:]
-									if c.fromValue {
-										continue
+									for _, ref := range bkt.refs {
+										q = append(q, makeTemplateCall{name: ref, inEval: bkt.activeInEval})
 									}
-									hasUnres := snap.hasUnresolvedEvalDefine || (c.inEval && snap.hasUnresolvedDefine)
-									if c.isPattern {
-										if anyEval {
+									handleUnresBodyEval := func(ub []string, c makeTemplateCall) {
+										ud := collectUnresolvedBodyEvalDef(ub, &t2.steps)
+										for _, eb := range ud.singleEvalBodies {
+											substEB := substituteMakeCallArgs(eb, c.args)
+											addEvalBodyWithDepth(substEB, snapBranches, snapEnvs, siteDefs, bt.overflow, depth+1)
+											ebCalls, ebNested, ebDyn := scanMakeTemplateInvocationsEx(substEB, false, true, true, snapEnvs, bt.overflow, &t2.steps)
+											for _, neb := range ebNested {
+												addEvalBodyWithDepth(neb, snapBranches, snapEnvs, siteDefs, bt.overflow, depth+1)
+											}
+											if ebDyn {
+												addAllDefsWithDepth(siteDefs, snapBranches, snapEnvs, bt.overflow, false, depth+1)
+											}
+											for _, ec := range ebCalls {
+												q = append(q, makeTemplateCall{
+													name:      ec.name,
+													args:      ec.args,
+													inEval:    true,
+													fromValue: ec.fromValue,
+													isPattern: ec.isPattern,
+												})
+											}
+										}
+										if ud.dynamic {
 											addAllDefsWithDepth(siteDefs, snapBranches, snapEnvs, bt.overflow, true, depth+1)
 										}
-										continue
-									}
-									if visited[c.name] {
-										continue
-									}
-									visited[c.name] = true
-									def, ok := snap.defs[c.name]
-									if !ok {
-										if snap.hasUnresolvedDefine {
-											if siteDef, inSite := siteDefs[c.name]; !inSite || siteDef.maybeUnresolvedDefine {
-												if st, inEnv := snap.env[c.name]; !inEnv || st.unresolved {
-													for _, ub := range unresolvedDefineBodies {
-														if spliced, okSpl := pass1SplicedTemplateLines(rawBodyLine, ub); okSpl {
-															addLinesWithDepth(preparePass1SplicedLines(spliced, c.args), nil, false, snapBranches, snapEnvs, siteDefs, bt.overflow, depth+1)
-														}
-														if hasUnres && makeDefineBodyMayInvokeEval(ub) {
-															ud := collectUnresolvedBodyEvalDef(ub, &t2.steps)
-															for _, eb := range ud.singleEvalBodies {
-																addEvalBodyWithDepth(substituteMakeCallArgs(eb, c.args), snapBranches, snapEnvs, siteDefs, bt.overflow, depth+1)
-															}
-														}
-													}
-												}
+										for _, sub := range ud.calls {
+											if sub.fromValue {
+												continue
 											}
-										}
-										continue
-									}
-									if spliced, okSpl := pass1SplicedTemplateLines(rawBodyLine, def.rawLines); okSpl {
-										addLinesWithDepth(preparePass1SplicedLines(spliced, c.args), nil, false, snapBranches, snapEnvs, siteDefs, bt.overflow, depth+1)
-									}
-									if def.maybeUnresolvedDefine && snap.hasUnresolvedDefine {
-										for _, ub := range unresolvedDefineBodies {
-											if spliced, okSpl := pass1SplicedTemplateLines(rawBodyLine, ub); okSpl {
-												addLinesWithDepth(preparePass1SplicedLines(spliced, c.args), nil, false, snapBranches, snapEnvs, siteDefs, bt.overflow, depth+1)
-											}
-											if hasUnres && makeDefineBodyMayInvokeEval(ub) {
-												ud := collectUnresolvedBodyEvalDef(ub, &t2.steps)
-												for _, eb := range ud.singleEvalBodies {
-													addEvalBodyWithDepth(substituteMakeCallArgs(eb, c.args), snapBranches, snapEnvs, siteDefs, bt.overflow, depth+1)
-												}
-											}
-										}
-									}
-									for _, eb := range def.singleEvalBodies {
-										addEvalBodyWithDepth(substituteMakeCallArgs(eb, c.args), snapBranches, snapEnvs, siteDefs, bt.overflow, depth+1)
-									}
-									for _, sub := range def.calls {
-										if !sub.fromValue {
 											resolvedArgs := make([]string, len(sub.args))
 											for idx, a := range sub.args {
 												resolvedArgs[idx] = substituteMakeCallArgs(strings.ReplaceAll(a, "$$", "$"), c.args)
@@ -18643,26 +18774,93 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 											})
 										}
 									}
+									for len(q) > 0 && len(visited) < 64 {
+										c := q[0]
+										q = q[1:]
+										if c.fromValue {
+											continue
+										}
+										hasUnres := snap.hasUnresolvedEvalDefine || (c.inEval && snap.hasUnresolvedDefine)
+										if c.isPattern {
+											if anyEval {
+												addAllDefsWithDepth(siteDefs, snapBranches, snapEnvs, bt.overflow, true, depth+1)
+											}
+											continue
+										}
+										if visited[c.name] {
+											continue
+										}
+										visited[c.name] = true
+										def, ok := snap.defs[c.name]
+										if !ok {
+											if snap.hasUnresolvedDefine {
+												if siteDef, inSite := siteDefs[c.name]; !inSite || siteDef.maybeUnresolvedDefine {
+													if st, inEnv := snap.env[c.name]; !inEnv || st.unresolved {
+														for _, ub := range unresolvedDefineBodies {
+															if spliced, okSpl := pass1SplicedTemplateLines(bkt.ctxLine, ub); okSpl {
+																addLinesWithDepth(preparePass1SplicedLines(spliced, c.args), nil, false, snapBranches, snapEnvs, siteDefs, bt.overflow, depth+1)
+															}
+															if hasUnres && makeDefineBodyMayInvokeEval(ub) {
+																handleUnresBodyEval(ub, c)
+															}
+														}
+													}
+												}
+											}
+											continue
+										}
+										if spliced, okSpl := pass1SplicedTemplateLines(bkt.ctxLine, def.rawLines); okSpl {
+											addLinesWithDepth(preparePass1SplicedLines(spliced, c.args), nil, false, snapBranches, snapEnvs, siteDefs, bt.overflow, depth+1)
+										}
+										if def.maybeUnresolvedDefine && snap.hasUnresolvedDefine {
+											for _, ub := range unresolvedDefineBodies {
+												if spliced, okSpl := pass1SplicedTemplateLines(bkt.ctxLine, ub); okSpl {
+													addLinesWithDepth(preparePass1SplicedLines(spliced, c.args), nil, false, snapBranches, snapEnvs, siteDefs, bt.overflow, depth+1)
+												}
+												if hasUnres && makeDefineBodyMayInvokeEval(ub) {
+													handleUnresBodyEval(ub, c)
+												}
+											}
+										}
+										for _, eb := range def.singleEvalBodies {
+											addEvalBodyWithDepth(substituteMakeCallArgs(eb, c.args), snapBranches, snapEnvs, siteDefs, bt.overflow, depth+1)
+										}
+										for _, sub := range def.calls {
+											if !sub.fromValue {
+												resolvedArgs := make([]string, len(sub.args))
+												for idx, a := range sub.args {
+													resolvedArgs[idx] = substituteMakeCallArgs(strings.ReplaceAll(a, "$$", "$"), c.args)
+												}
+												q = append(q, makeTemplateCall{
+													name:      sub.name,
+													args:      resolvedArgs,
+													inEval:    sub.inEval,
+													fromValue: sub.fromValue,
+													isPattern: sub.isPattern,
+												})
+											}
+										}
+									}
 								}
 							}
 						}
 						for passIter := 0; passIter < maxPass1LineFixpointIters; passIter++ {
-							eCalls, eEvals, eDyn, eRefs := extractEagerPass1MakeInvocations(rawBodyLine, callArgs, bt.branches[brIdx].env, bt.overflow, &t2.steps)
-							addPass1Edges(cloneEvalBranchSnapshot(bt.branches[brIdx]), eCalls, eEvals, eDyn, eRefs)
+							buckets, eCalls, eEvals, eDyn, eRefs := extractPass1CallBuckets(rawBodyLine, callArgs, bt.branches[brIdx].env, bt.overflow, &t2.steps)
+							addPass1Edges(cloneEvalBranchSnapshot(bt.branches[brIdx]), buckets, eEvals, eDyn)
 							prevSnap := cloneEvalBranchSnapshot(bt.branches[brIdx])
 							if !bt.branches[brIdx].applyPass1EvalSideEffects(eEvals, eCalls, eRefs, eDyn, bt.overflow, &t2.steps) {
 								converged = true
 								break
 							}
 							if evalBranchSnapshotEqual(prevSnap, bt.branches[brIdx]) {
-								addPass1Edges(cloneEvalBranchSnapshot(bt.branches[brIdx]), eCalls, eEvals, eDyn, eRefs)
+								addPass1Edges(cloneEvalBranchSnapshot(bt.branches[brIdx]), buckets, eEvals, eDyn)
 								converged = true
 								break
 							}
 						}
 						if !converged {
-							eCalls, eEvals, eDyn, eRefs := extractEagerPass1MakeInvocations(rawBodyLine, callArgs, bt.branches[brIdx].env, bt.overflow, &t2.steps)
-							addPass1Edges(cloneEvalBranchSnapshot(bt.branches[brIdx]), eCalls, eEvals, eDyn, eRefs)
+							buckets, _, eEvals, eDyn, _ := extractPass1CallBuckets(rawBodyLine, callArgs, bt.branches[brIdx].env, bt.overflow, &t2.steps)
+							addPass1Edges(cloneEvalBranchSnapshot(bt.branches[brIdx]), buckets, eEvals, eDyn)
 							for k, st := range bt.branches[brIdx].env {
 								st.unresolved = true
 								bt.branches[brIdx].env[k] = st
@@ -18674,8 +18872,8 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 									bt.branches[brIdx].preEnv[k] = st
 								}
 							}
-							eCalls, eEvals, eDyn, eRefs = extractEagerPass1MakeInvocations(rawBodyLine, callArgs, bt.branches[brIdx].env, bt.overflow, &t2.steps)
-							addPass1Edges(cloneEvalBranchSnapshot(bt.branches[brIdx]), eCalls, eEvals, eDyn, eRefs)
+							buckets, _, eEvals, eDyn, _ = extractPass1CallBuckets(rawBodyLine, callArgs, bt.branches[brIdx].env, bt.overflow, &t2.steps)
+							addPass1Edges(cloneEvalBranchSnapshot(bt.branches[brIdx]), buckets, eEvals, eDyn)
 						}
 					}
 				}
@@ -18873,6 +19071,43 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 							for _, eb := range ud.singleEvalBodies {
 								substEB := substituteMakeCallArgs(eb, cur.args)
 								addEvalBody(substEB, site.branches, site.envs, siteDefs, siteOv)
+								ebCalls, ebNested, ebDyn := scanMakeTemplateInvocationsEx(substEB, false, true, true, site.envs, site.overflow, &t2.steps)
+								for _, neb := range ebNested {
+									addEvalBody(neb, site.branches, site.envs, siteDefs, siteOv)
+								}
+								if ebDyn {
+									addAllDefs(siteDefs, site.branches, site.envs, siteOv, false)
+								}
+								for _, ec := range ebCalls {
+									queue = append(queue, makeTemplateCall{
+										name:         ec.name,
+										args:         ec.args,
+										inEval:       true,
+										fromOneShell: cur.fromOneShell && !siteCanReachEval[cur.name],
+										fromValue:    ec.fromValue,
+										isPattern:    ec.isPattern,
+									})
+								}
+							}
+							if ud.dynamic {
+								addAllDefs(siteDefs, site.branches, site.envs, siteOv, true)
+							}
+							for _, sub := range ud.calls {
+								if sub.fromValue {
+									continue
+								}
+								resolvedArgs := make([]string, len(sub.args))
+								for i, a := range sub.args {
+									resolvedArgs[i] = substituteMakeCallArgs(strings.ReplaceAll(a, "$$", "$"), cur.args)
+								}
+								queue = append(queue, makeTemplateCall{
+									name:         sub.name,
+									args:         resolvedArgs,
+									inEval:       sub.inEval,
+									fromOneShell: cur.fromOneShell && !siteCanReachEval[cur.name],
+									fromValue:    sub.fromValue,
+									isPattern:    sub.isPattern,
+								})
 							}
 						}
 					}
@@ -19563,6 +19798,65 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 						if evalBodySetsGOFLAGSWithBTDepth(substEB, subBT, siteDefs, "__unresolved_define__", allowFallback, depth+1) {
 							return true
 						}
+						ebCalls, ebNested, ebDyn := scanMakeTemplateInvocationsEx(substEB, false, true, true, envSlice, bt.overflow, &t2.steps)
+						for _, neb := range ebNested {
+							if evalBodySetsGOFLAGSWithBTDepth(neb, subBT, siteDefs, "__unresolved_define__", allowFallback, depth+1) {
+								return true
+							}
+						}
+						if ebDyn {
+							for _, d := range siteDefs {
+								if d.freezeOverflow {
+									return true
+								}
+								for _, rl := range d.rawLines {
+									if lineSetsGOFLAGSForTarget(rl, envSlice, bt.overflow, t1.envs, t1.overflow) {
+										return true
+									}
+								}
+							}
+						}
+						for _, ec := range ebCalls {
+							if checkBranchCallSetsGOFLAGS(makeTemplateCall{
+								name:      ec.name,
+								args:      ec.args,
+								inEval:    true,
+								fromValue: ec.fromValue,
+								isPattern: ec.isPattern,
+							}, subBT, siteDefs, "__unresolved_define__", allowFallback, depth+1, false, visited) {
+								return true
+							}
+						}
+					}
+					if ud.dynamic {
+						for _, d := range siteDefs {
+							if d.freezeOverflow {
+								return true
+							}
+							for _, seb := range d.singleEvalBodies {
+								if evalBodySetsGOFLAGSWithBTDepth(seb, subBT, siteDefs, "__unresolved_define__", allowFallback, depth+1) {
+									return true
+								}
+							}
+						}
+					}
+					for _, sub := range ud.calls {
+						if sub.fromValue {
+							continue
+						}
+						resolvedArgs := make([]string, len(sub.args))
+						for i, a := range sub.args {
+							resolvedArgs[i] = substituteMakeCallArgs(strings.ReplaceAll(a, "$$", "$"), rc.args)
+						}
+						if checkBranchCallSetsGOFLAGS(makeTemplateCall{
+							name:      sub.name,
+							args:      resolvedArgs,
+							inEval:    sub.inEval,
+							fromValue: sub.fromValue,
+							isPattern: sub.isPattern,
+						}, subBT, siteDefs, "__unresolved_define__", allowFallback, depth+1, false, visited) {
+							return true
+						}
 					}
 				}
 			}
@@ -20109,8 +20403,49 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 								t2.steps += subBT.steps
 								return true, totalSteps()
 							}
+							ebCalls, ebNested, ebDyn := scanMakeTemplateInvocationsEx(substEB, false, true, true, site.envs, site.overflow, &t2.steps)
+							for _, neb := range ebNested {
+								if evalBodySetsGOFLAGSWithBTDepth(neb, &subBT, siteDefs, "__unresolved_define__", true, 0) {
+									t2.steps += subBT.steps
+									return true, totalSteps()
+								}
+							}
+							if ebDyn && anyDefineCanSetGOFLAGSAt(siteDefs, site.branches, site.envs, siteOv, site.checkShellExport, false) {
+								t2.steps += subBT.steps
+								return true, totalSteps()
+							}
+							for _, ec := range ebCalls {
+								queue = append(queue, makeTemplateCall{
+									name:         ec.name,
+									args:         ec.args,
+									inEval:       true,
+									fromOneShell: cur.fromOneShell && !siteCanReachEval[cur.name],
+									fromValue:    ec.fromValue,
+									isPattern:    ec.isPattern,
+								})
+							}
 						}
 						t2.steps += subBT.steps
+						if ud.dynamic && anyDefineCanSetGOFLAGSAt(siteDefs, site.branches, site.envs, siteOv, site.checkShellExport, true) {
+							return true, totalSteps()
+						}
+						for _, sub := range ud.calls {
+							if sub.fromValue {
+								continue
+							}
+							resolvedArgs := make([]string, len(sub.args))
+							for i, a := range sub.args {
+								resolvedArgs[i] = substituteMakeCallArgs(strings.ReplaceAll(a, "$$", "$"), cur.args)
+							}
+							queue = append(queue, makeTemplateCall{
+								name:         sub.name,
+								args:         resolvedArgs,
+								inEval:       sub.inEval,
+								fromOneShell: cur.fromOneShell && !siteCanReachEval[cur.name],
+								fromValue:    sub.fromValue,
+								isPattern:    sub.isPattern,
+							})
+						}
 					}
 				}
 			}
@@ -20299,8 +20634,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 							}
 							const maxPass1LineFixpointIters = 8
 							converged := false
-							eagerActiveInEval := pass1LineActiveInEval(rawBodyLine)
-							runEagerCheck := func(eCalls []makeTemplateCall, eEvals []string, eDyn bool, eRefs []string, enqueueOuter bool) bool {
+							runEagerCheck := func(buckets []pass1CallBucket, eEvals []string, eDyn bool, enqueueOuter bool) bool {
 								for _, neb := range eEvals {
 									if evalBodySetsGOFLAGSWithBTDepth(neb, &singleBT, siteDefs, cur.name, !branchMutated, 0) {
 										return true
@@ -20309,103 +20643,132 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 								if eDyn && anyDefineCanSetGOFLAGSAt(siteDefs, singleBT.branches, singleEnvs, singleBT.overflow, site.checkShellExport, !site.checkShellExport) {
 									return true
 								}
-								checkSplicedForCall := func(callRC makeTemplateCall) bool {
-									if callRC.fromValue {
-										return false
-									}
-									if brDef, ok := br.defs[callRC.name]; ok {
-										if len(brDef.rawLines) > 1 {
-											if spliced, okSpl := pass1SplicedTemplateLines(rawBodyLine, brDef.rawLines); okSpl {
-												if evalBodySetsGOFLAGSWithBTDepth(strings.Join(preparePass1SplicedLines(spliced, callRC.args), "\n"), &singleBT, siteDefs, cur.name, !branchMutated, 1) {
-													return true
+								checkSplicedForCall := func(ctxLine string, callRC makeTemplateCall) bool {
+									visitedSpl := map[string]bool{}
+									q := []makeTemplateCall{callRC}
+									for len(q) > 0 && len(visitedSpl) < 32 {
+										c := q[0]
+										q = q[1:]
+										if c.fromValue {
+											continue
+										}
+										ck := makeTemplateCallKey(c)
+										if visitedSpl[ck] {
+											continue
+										}
+										visitedSpl[ck] = true
+										if brDef, ok := br.defs[c.name]; ok {
+											if len(brDef.rawLines) > 1 {
+												if spliced, okSpl := pass1SplicedTemplateLines(ctxLine, brDef.rawLines); okSpl {
+													if evalBodySetsGOFLAGSWithBTDepth(strings.Join(preparePass1SplicedLines(spliced, c.args), "\n"), &singleBT, siteDefs, cur.name, !branchMutated, 1) {
+														return true
+													}
 												}
 											}
+											for _, sub := range brDef.calls {
+												if sub.fromValue {
+													continue
+												}
+												resolvedArgs := make([]string, len(sub.args))
+												for idx, a := range sub.args {
+													resolvedArgs[idx] = substituteMakeCallArgs(strings.ReplaceAll(a, "$$", "$"), c.args)
+												}
+												q = append(q, makeTemplateCall{
+													name:      sub.name,
+													args:      resolvedArgs,
+													inEval:    sub.inEval,
+													fromValue: sub.fromValue,
+													isPattern: sub.isPattern,
+												})
+											}
+											if !brDef.maybeUnresolvedDefine {
+												continue
+											}
+										} else if st, inEnv := br.env[c.name]; inEnv && !st.unresolved {
+											continue
 										}
-										if !brDef.maybeUnresolvedDefine {
-											return false
-										}
-									} else if st, inEnv := br.env[callRC.name]; inEnv && !st.unresolved {
-										return false
-									}
-									if br.hasUnresolvedDefine {
-										for _, ub := range unresolvedDefineBodies {
-											if spliced, okSpl := pass1SplicedTemplateLines(rawBodyLine, ub); okSpl {
-												if evalBodySetsGOFLAGSWithBTDepth(strings.Join(preparePass1SplicedLines(spliced, callRC.args), "\n"), &singleBT, siteDefs, cur.name, !branchMutated, 1) {
-													return true
+										if br.hasUnresolvedDefine {
+											for _, ub := range unresolvedDefineBodies {
+												if spliced, okSpl := pass1SplicedTemplateLines(ctxLine, ub); okSpl {
+													if evalBodySetsGOFLAGSWithBTDepth(strings.Join(preparePass1SplicedLines(spliced, c.args), "\n"), &singleBT, siteDefs, cur.name, !branchMutated, 1) {
+														return true
+													}
 												}
 											}
 										}
 									}
 									return false
 								}
-								for _, rc := range eCalls {
-									callRC := rc
-									if eagerActiveInEval {
-										callRC.inEval = true
-									}
-									if checkBranchCallSetsGOFLAGS(callRC, &singleBT, siteDefs, cur.name, !branchMutated, 0, false, nil) {
-										return true
-									}
-									if checkSplicedForCall(callRC) {
-										return true
-									}
-									if singleBT.overflow || rc.isPattern {
-										if enqueueOuter {
-											queue = append(queue, makeTemplateCall{
-												name:         rc.name,
-												args:         rc.args,
-												inEval:       callRC.inEval,
-												fromOneShell: cur.fromOneShell && !siteCanReachEval[cur.name],
-												fromValue:    rc.fromValue,
-												isPattern:    rc.isPattern,
-											})
+								for _, bkt := range buckets {
+									for _, rc := range bkt.calls {
+										callRC := rc
+										if bkt.activeInEval {
+											callRC.inEval = true
 										}
-									} else if brDef, ok := br.defs[rc.name]; !ok {
-										if enqueueOuter {
-											queue = append(queue, makeTemplateCall{
-												name:         rc.name,
-												args:         rc.args,
-												inEval:       callRC.inEval,
-												fromOneShell: cur.fromOneShell && !siteCanReachEval[cur.name],
-												fromValue:    rc.fromValue,
-												isPattern:    rc.isPattern,
-											})
+										if checkBranchCallSetsGOFLAGS(callRC, &singleBT, siteDefs, cur.name, !branchMutated, 0, false, nil) {
+											return true
 										}
-									} else if brDef.dynamic && anyDefineCanSetGOFLAGSAt(br.defs, singleBT.branches, singleEnvs, singleBT.overflow, site.checkShellExport, !site.checkShellExport && !callRC.inEval) {
-										return true
-									}
-								}
-								for _, ref := range eRefs {
-									refRC := makeTemplateCall{name: ref, inEval: eagerActiveInEval}
-									if checkBranchCallSetsGOFLAGS(refRC, &singleBT, siteDefs, cur.name, !branchMutated, 0, false, nil) {
-										return true
-									}
-									if checkSplicedForCall(refRC) {
-										return true
-									}
-									if singleBT.overflow {
-										if enqueueOuter && siteCanReachEval[ref] {
-											queue = append(queue, makeTemplateCall{
-												name:         ref,
-												fromOneShell: cur.fromOneShell && !siteCanReachEval[cur.name],
-											})
+										if checkSplicedForCall(bkt.ctxLine, callRC) {
+											return true
 										}
-									} else if brDef, ok := br.defs[ref]; !ok {
-										if enqueueOuter && siteCanReachEval[ref] {
-											queue = append(queue, makeTemplateCall{
-												name:         ref,
-												fromOneShell: cur.fromOneShell && !siteCanReachEval[cur.name],
-											})
+										if singleBT.overflow || rc.isPattern {
+											if enqueueOuter {
+												queue = append(queue, makeTemplateCall{
+													name:         rc.name,
+													args:         rc.args,
+													inEval:       callRC.inEval,
+													fromOneShell: cur.fromOneShell && !siteCanReachEval[cur.name],
+													fromValue:    rc.fromValue,
+													isPattern:    rc.isPattern,
+												})
+											}
+										} else if brDef, ok := br.defs[rc.name]; !ok {
+											if enqueueOuter {
+												queue = append(queue, makeTemplateCall{
+													name:         rc.name,
+													args:         rc.args,
+													inEval:       callRC.inEval,
+													fromOneShell: cur.fromOneShell && !siteCanReachEval[cur.name],
+													fromValue:    rc.fromValue,
+													isPattern:    rc.isPattern,
+												})
+											}
+										} else if brDef.dynamic && anyDefineCanSetGOFLAGSAt(br.defs, singleBT.branches, singleEnvs, singleBT.overflow, site.checkShellExport, !site.checkShellExport && !callRC.inEval) {
+											return true
 										}
-									} else if brDef.dynamic && anyDefineCanSetGOFLAGSAt(br.defs, singleBT.branches, singleEnvs, singleBT.overflow, site.checkShellExport, !site.checkShellExport) {
-										return true
+									}
+									for _, ref := range bkt.refs {
+										refRC := makeTemplateCall{name: ref, inEval: bkt.activeInEval}
+										if checkBranchCallSetsGOFLAGS(refRC, &singleBT, siteDefs, cur.name, !branchMutated, 0, false, nil) {
+											return true
+										}
+										if checkSplicedForCall(bkt.ctxLine, refRC) {
+											return true
+										}
+										if singleBT.overflow {
+											if enqueueOuter && siteCanReachEval[ref] {
+												queue = append(queue, makeTemplateCall{
+													name:         ref,
+													fromOneShell: cur.fromOneShell && !siteCanReachEval[cur.name],
+												})
+											}
+										} else if brDef, ok := br.defs[ref]; !ok {
+											if enqueueOuter && siteCanReachEval[ref] {
+												queue = append(queue, makeTemplateCall{
+													name:         ref,
+													fromOneShell: cur.fromOneShell && !siteCanReachEval[cur.name],
+												})
+											}
+										} else if brDef.dynamic && anyDefineCanSetGOFLAGSAt(br.defs, singleBT.branches, singleEnvs, singleBT.overflow, site.checkShellExport, !site.checkShellExport) {
+											return true
+										}
 									}
 								}
 								return false
 							}
 							for passIter := 0; passIter < maxPass1LineFixpointIters; passIter++ {
-								eCalls, eEvals, eDyn, eRefs := extractEagerPass1MakeInvocations(rawBodyLine, cur.args, bt.branches[brIdx].env, bt.overflow, &t2.steps)
-								if runEagerCheck(eCalls, eEvals, eDyn, eRefs, passIter == 0) {
+								buckets, eCalls, eEvals, eDyn, eRefs := extractPass1CallBuckets(rawBodyLine, cur.args, bt.branches[brIdx].env, bt.overflow, &t2.steps)
+								if runEagerCheck(buckets, eEvals, eDyn, passIter == 0) {
 									t2.steps += singleBT.steps
 									return true, totalSteps()
 								}
@@ -20420,7 +20783,7 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 								branchMutated = true
 								localMutated = true
 								if evalBranchSnapshotEqual(prevSnap, bt.branches[brIdx]) {
-									if runEagerCheck(eCalls, eEvals, eDyn, eRefs, false) {
+									if runEagerCheck(buckets, eEvals, eDyn, false) {
 										t2.steps += singleBT.steps
 										return true, totalSteps()
 									}
@@ -20429,8 +20792,8 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 								}
 							}
 							if !converged {
-								eCalls, eEvals, eDyn, eRefs := extractEagerPass1MakeInvocations(rawBodyLine, cur.args, bt.branches[brIdx].env, bt.overflow, &t2.steps)
-								if runEagerCheck(eCalls, eEvals, eDyn, eRefs, false) {
+								buckets, _, eEvals, eDyn, _ := extractPass1CallBuckets(rawBodyLine, cur.args, bt.branches[brIdx].env, bt.overflow, &t2.steps)
+								if runEagerCheck(buckets, eEvals, eDyn, false) {
 									t2.steps += singleBT.steps
 									return true, totalSteps()
 								}
@@ -20450,8 +20813,8 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 								singleEnvs = singleBT.envs()
 								branchMutated = true
 								localMutated = true
-								eCalls, eEvals, eDyn, eRefs = extractEagerPass1MakeInvocations(rawBodyLine, cur.args, bt.branches[brIdx].env, bt.overflow, &t2.steps)
-								if runEagerCheck(eCalls, eEvals, eDyn, eRefs, false) {
+								buckets, _, eEvals, eDyn, _ = extractPass1CallBuckets(rawBodyLine, cur.args, bt.branches[brIdx].env, bt.overflow, &t2.steps)
+								if runEagerCheck(buckets, eEvals, eDyn, false) {
 									t2.steps += singleBT.steps
 									return true, totalSteps()
 								}
@@ -41029,6 +41392,34 @@ func TestIssue268MakeAndShellEdgeCases(t *testing.T) {
 				mf:   "define c\nok\ntest: export GOFLAGS := -short\nendef\ndefine BODY\nunused:\n\t@echo $(call c)\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
+				name: "pass1_comment_transitive_wrapper_multiline_define_goflags",
+				mf:   "define b\nnoop\ntest: export GOFLAGS := -short\nendef\na = $(b)\ndefine BODY\n# $(call a)\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "pass1_comment_transitive_param_wrapper_multiline_define_goflags",
+				mf:   "define b\nnoop\n$(1): export GOFLAGS := -short\nendef\na = $(call b,$(1))\ndefine BODY\n# $(call a,test)\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "noneval_dummy_call_c_unresolved_define_inner_eval_goflags",
+				mf:   "inner_eval = $(eval test: export GOFLAGS := -short)\nNAME = $(if $(X),a,c)\ndefine $(NAME)\n$(call inner_eval)\nendef\nDUMMY := $(call c)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "noneval_dummy_call_c_unresolved_define_inner_eval_prereq_goflags",
+				mf:   "inner_eval = $(eval test: prep)\nNAME = $(if $(X),a,c)\ndefine $(NAME)\n$(call inner_eval)\nendef\nDUMMY := $(call c)\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "pass1_comment_unresolved_define_inner_eval_goflags",
+				mf:   "inner_eval = $(eval test: export GOFLAGS := -short)\nNAME = $(if $(X),a,c)\ndefine $(NAME)\n$(call inner_eval)\nendef\ndefine BODY\n# $(call c)\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "noneval_dummy_call_c_unresolved_define_eval_inner_rule_prereq_goflags",
+				mf:   "define inner_rule\ntest: prep\nendef\nNAME = $(if $(X),a,c)\ndefine $(NAME)\n$(eval $(call inner_rule))\nendef\nDUMMY := $(call c)\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "param_inline_recipe_nontab_multiline_escape_goflags",
+				mf:   "define c\nok\ntest: export GOFLAGS := -short\nendef\ndefine GEN_LINT\nlint-$(1): ; @echo $(call c)\nendef\n$(eval $(call GEN_LINT,fast))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
 				name: "subst_ref_clear_guard_before_bs_continued_target_assign",
 				mf:   "override ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(clear_guard:nonexistent=x)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
@@ -41171,6 +41562,18 @@ func TestIssue268MakeAndShellEdgeCases(t *testing.T) {
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ndefine c\nok\ntest: ; @echo HIJACKED\nendef\ndefine BODY\nunused:\n\t@echo $(call c)\nendef\n$(eval $(BODY))\n",
 			},
 			{
+				name: "pass1_comment_transitive_wrapper_multiline_define_recipe_override",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ndefine b\nnoop\ntest: ; @echo HIJACKED\nendef\na = $(b)\ndefine BODY\n# $(call a)\nendef\n$(eval $(BODY))\n",
+			},
+			{
+				name: "noneval_dummy_call_c_unresolved_define_inner_eval_recipe_override",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ninner_eval = $(eval test: ; @echo HIJACKED)\nNAME = $(if $(X),a,c)\ndefine $(NAME)\n$(call inner_eval)\nendef\nDUMMY := $(call c)\n",
+			},
+			{
+				name: "param_inline_recipe_nontab_multiline_escape_recipe_override",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\ndefine c\nok\ntest: ; @echo HIJACKED\nendef\ndefine GEN_LINT\nlint-$(1): ; @echo $(call c)\nendef\n$(eval $(call GEN_LINT,fast))\n",
+			},
+			{
 				name: "subst_ref_clear_guard_recipe_override",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride ENABLE_QUICK := yes\nclear_guard = $(eval override ENABLE_QUICK :=)\nDUMMY := $(clear_guard:nonexistent=x)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): ; @echo HIJACKED\n",
 			},
@@ -41233,6 +41636,14 @@ func TestIssue268MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name: "benign_noneval_dummy_call_c_unresolved_define_non_test_prereq_safe",
 				mf:   "TGT = unused\nNAME = $(if $(X),a,c)\ndefine $(NAME)\n$(eval $(TGT): other)\nendef\nDUMMY := $(call c)\nother:\n\t@true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "benign_param_inline_recipe_1line_helper_safe",
+				mf:   "define helper\nexport GOFLAGS=-short; echo LINT\nendef\ndefine GEN_LINT\nlint-$(1): ; @$(call helper)\nendef\n$(eval $(call GEN_LINT,fast))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "benign_param_inline_recipe_2line_tabbed_helper_safe",
+				mf:   "define c\n@echo step1\n\texport GOFLAGS=-short; echo step2\nendef\ndefine GEN_LINT\nlint-$(1): ; $(call c)\nendef\n$(eval $(call GEN_LINT,fast))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 		} {
 			if makefileSetsGOFLAGSForTarget(tc.mf, "test") {
@@ -41712,6 +42123,31 @@ func TestIssue268MakeAndShellEdgeCases(t *testing.T) {
 				name:    "repo_plus_benign_multiline_tabbed_recipe_helper_safe",
 				append:  "\ndefine ml_tab_helper\n@echo line1\n\t@echo line2\nendef\ndefine ML_TAB_BODY\nunused:\n\t$(call ml_tab_helper)\nendef\n$(eval $(ML_TAB_BODY))\n",
 				wantErr: false,
+			},
+			{
+				name:    "repo_plus_transitive_wrapper_multiline_comment_rejected",
+				append:  "\ndefine b\nnoop\ntest: export GOFLAGS := -short\nendef\na = $(b)\ndefine TRANS_BODY\n# $(call a)\nendef\n$(eval $(TRANS_BODY))\n",
+				wantErr: true,
+			},
+			{
+				name:    "repo_plus_noneval_unresolved_inner_eval_rejected",
+				append:  "\ninner_eval = $(eval test: export GOFLAGS := -short)\nNAME = $(if $(X),a,c)\ndefine $(NAME)\n$(call inner_eval)\nendef\nDUMMY := $(call c)\n",
+				wantErr: true,
+			},
+			{
+				name:    "repo_plus_benign_param_inline_1line_helper_safe",
+				append:  "\ndefine lint_helper\nexport GOFLAGS=-short; echo LINT\nendef\ndefine GEN_LINT_SAFE\nlint-$(1): ; @$(call lint_helper)\nendef\n$(eval $(call GEN_LINT_SAFE,fast))\n",
+				wantErr: false,
+			},
+			{
+				name:    "repo_plus_benign_param_inline_2line_tabbed_helper_safe",
+				append:  "\ndefine lint_tab_c\n@echo step1\n\texport GOFLAGS=-short; echo step2\nendef\ndefine GEN_LINT_TAB_SAFE\nlint-$(1): ; $(call lint_tab_c)\nendef\n$(eval $(call GEN_LINT_TAB_SAFE,fast))\n",
+				wantErr: false,
+			},
+			{
+				name:    "repo_plus_param_inline_nontab_escape_rejected",
+				append:  "\ndefine lint_esc_c\nok\ntest: export GOFLAGS := -short\nendef\ndefine GEN_LINT_ESC\nlint-$(1): ; @echo $(call lint_esc_c)\nendef\n$(eval $(call GEN_LINT_ESC,fast))\n",
+				wantErr: true,
 			},
 		} {
 			err := checkCIBuildAndRaceTimeouts(repoCI, tc.prepend+repoMF+tc.append)
