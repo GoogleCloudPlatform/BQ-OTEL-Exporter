@@ -21243,7 +21243,8 @@ type logfmtCredEvalState struct {
 	bareTokensCtx          bareTokensLineContext
 	authCapCtx             int8 // 0=uncomputed, 1=false, 2=true
 	digestAuthCtx          int8 // 0=uncomputed, 1=false, 2=true
-	semiConnAnchorCtx      int8 // 0=uncomputed, 1=false, 2=true
+	semiConnRunsComputed   bool
+	semiConnRuns           [][2]int
 	lastKeyValid           bool
 	lastKey                string
 	lastKeyClass           logfmtKeyClassFlags
@@ -21261,15 +21262,24 @@ func (s *logfmtCredEvalState) hasDigestAuthContext() bool {
 	return s.digestAuthCtx == 2
 }
 
-func (s *logfmtCredEvalState) hasSemicolonConnStringAnchor() bool {
-	if s.semiConnAnchorCtx == 0 {
-		if hasSemicolonConnStringAnchorInLine(s.line) {
-			s.semiConnAnchorCtx = 2
-		} else {
-			s.semiConnAnchorCtx = 1
-		}
+func (s *logfmtCredEvalState) inSemicolonConnStringRun(pos int) bool {
+	if !s.semiConnRunsComputed {
+		s.semiConnRuns = collectAnchoredSemicolonConnStringRuns(s.line)
+		s.semiConnRunsComputed = true
 	}
-	return s.semiConnAnchorCtx == 2
+	if len(s.semiConnRuns) == 0 {
+		return false
+	}
+	_, found := slices.BinarySearchFunc(s.semiConnRuns, pos, func(r [2]int, target int) int {
+		if r[1] <= target {
+			return -1
+		}
+		if r[0] > target {
+			return 1
+		}
+		return 0
+	})
+	return found
 }
 
 func hasLineDigestAuthContext(line string) bool {
@@ -25076,6 +25086,10 @@ func appendBareHTTPRequestTargetSpans(line string, lineOffset int, appendSpan fu
 				continue
 			}
 		}
+		isAbsURL := targetStart < slashIdx
+		authStart := slashIdx + 2
+		inAuthority := isAbsURL
+		inIPv6Bracket := false
 		targetEnd := targetStart
 		for targetEnd < len(line) {
 			c := line[targetEnd]
@@ -25087,7 +25101,19 @@ func appendBareHTTPRequestTargetSpans(line string, lineOffset int, appendSpan fu
 				case strings.HasPrefix(line[targetEnd:], "[REDACTED]"):
 					targetEnd += len("[REDACTED]")
 					continue
+				case inAuthority && targetEnd >= authStart && !inIPv6Bracket:
+					inIPv6Bracket = true
+					targetEnd++
+					continue
 				}
+			}
+			if c == ']' && inIPv6Bracket {
+				inIPv6Bracket = false
+				targetEnd++
+				continue
+			}
+			if inAuthority && !inIPv6Bracket && targetEnd >= authStart && (c == '/' || c == '?' || c == '#') {
+				inAuthority = false
 			}
 			if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '"' || c == '\'' ||
 				c == ')' || c == ']' || c == '}' {
@@ -25385,11 +25411,23 @@ func extendNonKVTokensToNextLogfmtKV(s string, start int) int {
 			break
 		}
 		tokEnd := pos
+		stoppedAtDelim := false
 		for tokEnd < len(s) {
 			c := s[tokEnd]
 			if c == ' ' || c == '\t' || c == '"' || c == '\'' || c == '\\' ||
-				c == ')' || c == '}' || c == ']' || c == ';' || c == ',' || isTrailingLineCR(s, tokEnd) {
+				c == ')' || c == '}' || c == ']' || isTrailingLineCR(s, tokEnd) {
 				break
+			}
+			if c == ',' || c == ';' {
+				after := tokEnd + 1
+				for after < len(s) && (s[after] == ' ' || s[after] == '\t') {
+					after++
+				}
+				if after >= len(s) || isTrailingLineCR(s, after) ||
+					looksLikeFollowingLogfmtKV(s, after) || startsWithBareHTTPMethodPath(s, after) {
+					stoppedAtDelim = true
+					break
+				}
 			}
 			tokEnd++
 		}
@@ -25402,17 +25440,18 @@ func extendNonKVTokensToNextLogfmtKV(s string, start int) int {
 		}
 		end = tokEnd
 		pos = tokEnd
+		if stoppedAtDelim {
+			break
+		}
 	}
 	return end
 }
 
 func scanLogfmtUnquotedFieldEndWithFlags(line string, valStart int, keyFlags logfmtKeyClassFlags) (vEnd, nextIdx int, commaConsumed bool) {
-	return scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line, valStart, keyFlags, func() bool {
-		return hasSemicolonConnStringAnchorInLine(line)
-	})
+	return scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line, valStart, valStart, keyFlags, nil)
 }
 
-func scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line string, valStart int, keyFlags logfmtKeyClassFlags, hasSemiAnchor func() bool) (vEnd, nextIdx int, commaConsumed bool) {
+func scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line string, keyStart, valStart int, keyFlags logfmtKeyClassFlags, st *logfmtCredEvalState) (vEnd, nextIdx int, commaConsumed bool) {
 	if isDataURIPrefix(line[valStart:]) {
 		return scanDataURITokenEnd(line, valStart)
 	}
@@ -25454,7 +25493,7 @@ func scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line string, valStart int, key
 						!isTrailingBase64PaddingEqAt(line, k2) && isExplicitStandaloneCredentialLogfmtKey(line[restStart:k2]) {
 						return j, j + 1, true
 					}
-				} else if hasSemiAnchor != nil && hasSemiAnchor() &&
+				} else if (st != nil && st.inSemicolonConnStringRun(keyStart) || (st == nil && posInAnchoredSemicolonConnStringRun(line, keyStart))) &&
 					(restStart >= len(line) || isTrailingLineCR(line, restStart) || hasConnStringKVAfterSemicolon(line, restStart)) {
 					return j, j + 1, true
 				}
@@ -27148,22 +27187,51 @@ func isConnStringAnchorKeyLow(kLow string) bool {
 	}
 }
 
-func hasSemicolonConnStringAnchorInLine(line string) bool {
-	if strings.IndexByte(line, ';') < 0 {
-		return false
+func posInAnchoredSemicolonConnStringRun(line string, pos int) bool {
+	for _, r := range collectAnchoredSemicolonConnStringRuns(line) {
+		if pos >= r[0] && pos < r[1] {
+			return true
+		}
 	}
-	if strings.IndexByte(line, '=') < 0 {
-		return false
+	return false
+}
+
+// collectAnchoredSemicolonConnStringRuns partitions line in a single O(N) pass
+// into contiguous ';'-joined KV runs and returns only the [start, end) spans
+// that contain at least one genuine ';'-delimited connection-string anchor key.
+func collectAnchoredSemicolonConnStringRuns(line string) [][2]int {
+	if strings.IndexByte(line, ';') < 0 || strings.IndexByte(line, '=') < 0 {
+		return nil
 	}
+	var runs [][2]int
+	runStart := -1
+	runHasAnchor := false
+	runHasSemi := false
 	precededBySemi := false
+	flushRun := func(end int) {
+		if runStart >= 0 && runHasAnchor && runHasSemi && end > runStart {
+			runs = append(runs, [2]int{runStart, end})
+		}
+		runStart = -1
+		runHasAnchor = false
+		runHasSemi = false
+		precededBySemi = false
+	}
 	for i := 0; i < len(line); {
 		for i < len(line) {
 			switch line[i] {
-			case ' ', '\t', '\r', '\n':
+			case ' ', '\t':
+				i++
+				continue
+			case '\r', '\n':
+				flushRun(i)
 				i++
 				continue
 			case ';':
 				precededBySemi = true
+				if runStart >= 0 {
+					runHasSemi = true
+				}
 				i++
 				continue
 			}
@@ -27173,6 +27241,9 @@ func hasSemicolonConnStringAnchorInLine(line string) bool {
 			break
 		}
 		kStart := i
+		if runStart < 0 {
+			runStart = kStart
+		}
 		eqPos := -1
 		semiPos := len(line)
 		for p := i; p < len(line); p++ {
@@ -27186,8 +27257,14 @@ func hasSemicolonConnStringAnchorInLine(line string) bool {
 			}
 		}
 		if eqPos <= kStart {
+			if semiPos < len(line) && line[semiPos] == ';' {
+				runHasSemi = true
+				precededBySemi = true
+				i = semiPos + 1
+				continue
+			}
+			flushRun(semiPos)
 			if semiPos < len(line) {
-				precededBySemi = line[semiPos] == ';'
 				i = semiPos + 1
 			} else {
 				break
@@ -27199,9 +27276,6 @@ func hasSemicolonConnStringAnchorInLine(line string) bool {
 			rawKey = strings.TrimSpace(rawKey[qRel+1:])
 		}
 		isAnchor := isConnStringAnchorKeyLow(strings.ToLower(rawKey))
-		// Scan the value to determine whether this pair is genuinely semicolon-delimited
-		// (immediately preceded by ';' or directly terminated by ';' without an intervening
-		// space-separated logfmt k=v pair).
 		vPos := eqPos + 1
 		for vPos < len(line) && (line[vPos] == ' ' || line[vPos] == '\t') {
 			vPos++
@@ -27275,21 +27349,48 @@ func hasSemicolonConnStringAnchorInLine(line string) bool {
 			p++
 		}
 		terminatedBySemi := nextKVStart < 0 && p < len(line) && line[p] == ';'
+		if terminatedBySemi {
+			runHasSemi = true
+		}
 		if isAnchor && (precededBySemi || terminatedBySemi) {
-			return true
+			runHasAnchor = true
 		}
 		switch {
 		case nextKVStart >= 0:
-			precededBySemi = false
+			// Unquoted whitespace boundary before the next space-separated logfmt pair ends the ';'-run.
+			flushRun(p)
 			i = nextKVStart
 		case p < len(line) && line[p] == ';':
 			precededBySemi = true
 			i = p + 1
 		default:
-			return false
+			flushRun(p)
+			if p < len(line) {
+				i = p + 1
+			} else {
+				return runs
+			}
 		}
 	}
-	return false
+	flushRun(len(line))
+	return runs
+}
+
+func isKnownMultiWordConnStringKeyLow(low string) bool {
+	if isConnStringAnchorKeyLow(low) || isConnStringSecretKey(low) {
+		return true
+	}
+	switch low {
+	case "trust server certificate", "application intent", "multi subnet failover",
+		"integrated security", "trusted connection", "connect timeout", "connection timeout",
+		"command timeout", "packet size", "workstation id", "application name",
+		"attach db filename", "multiple active result sets", "column encryption setting",
+		"default endpoints protocol", "shared access key name",
+		"min pool size", "max pool size", "connect retry count", "connect retry interval":
+		return true
+	default:
+		return false
+	}
 }
 
 func hasConnStringKVAfterSemicolon(line string, start int) bool {
@@ -27301,15 +27402,33 @@ func hasConnStringKVAfterSemicolon(line string, start int) bool {
 		return false
 	}
 	limit := min(len(line), start+48)
+	sawSpace := false
 	for p := start; p < limit; p++ {
 		c := line[p]
 		if c == '=' {
-			return p > start && !isTrailingBase64PaddingEqAt(line, p)
+			if p <= start || isTrailingBase64PaddingEqAt(line, p) {
+				return false
+			}
+			if !sawSpace {
+				return true
+			}
+			keyTrim := strings.TrimSpace(line[start:p])
+			if !strings.ContainsAny(keyTrim, " \t") {
+				// Single-word key with optional spaces directly before '=' (e.g. "Encrypt = yes").
+				return true
+			}
+			// Multi-word key is allowed only for known ODBC/ADO.NET/Azure multi-word keys.
+			norm := strings.ToLower(strings.Join(strings.Fields(keyTrim), " "))
+			return isKnownMultiWordConnStringKeyLow(norm)
+		}
+		if c == ' ' || c == '\t' {
+			sawSpace = true
+			continue
 		}
 		if c == ';' || c == '"' || c == '\'' || c == '\r' || c == '\n' || c == '{' || c == '}' {
 			return false
 		}
-		if !isASCIIAlnum(c) && c != '_' && c != '-' && c != '.' && c != ' ' && c != '\t' {
+		if !isASCIIAlnum(c) && c != '_' && c != '-' && c != '.' {
 			return false
 		}
 	}
@@ -30253,7 +30372,7 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 		if valStart < len(line) && line[valStart] == '"' {
 			rel := scanUnescapedQuoteOrEOL(line[valStart+1:])
 			closeQ := valStart + 1 + rel
-			if closeQ < len(line) && closeQ+1 < len(line) && (line[closeQ+1] == '"' || line[closeQ+1] == ';') && st.hasSemicolonConnStringAnchor() {
+			if closeQ < len(line) && closeQ+1 < len(line) && (line[closeQ+1] == '"' || line[closeQ+1] == ';') && st.inSemicolonConnStringRun(i) {
 				// Support ADO.NET doubled quotes (`Password="my""secret";Encrypt=yes`) in standalone semicolon connection strings.
 				for closeQ < len(line) && closeQ+1 < len(line) && line[closeQ+1] == '"' {
 					nextRel := scanUnescapedQuoteOrEOL(line[closeQ+2:])
@@ -30314,7 +30433,7 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 					(closeQ+1 >= eol || line[closeQ+1] == ' ' || line[closeQ+1] == '\t' || line[closeQ+1] == ',' || line[closeQ+1] == ';')
 				if isJDBCOrSQLServer || isSingleQuotedConnStr || isSingleQuotedCredVal {
 					st.evalQuotedField(key, valStart, closeQ)
-					if isSingleQuotedCredVal && closeQ+1 < eol && line[closeQ+1] == ';' && st.hasSemicolonConnStringAnchor() {
+					if isSingleQuotedCredVal && closeQ+1 < eol && line[closeQ+1] == ';' && st.inSemicolonConnStringRun(i) {
 						i = min(eol, closeQ+2)
 					} else {
 						i = min(eol, closeQ+1)
@@ -30413,7 +30532,7 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 				continue
 			}
 		}
-		vEnd, nextIdx, commaConsumed := scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line, valStart, keyFlags, st.hasSemicolonConnStringAnchor)
+		vEnd, nextIdx, commaConsumed := scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line, i, valStart, keyFlags, &st)
 		val := line[valStart:vEnd]
 		st.evalUnquotedField(key, valStart, vEnd, keyFlags)
 		if strings.ContainsAny(val, `"{}\`) {

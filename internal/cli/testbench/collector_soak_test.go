@@ -79066,13 +79066,25 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				"level=warn password=a;b=c component=bq\n"+
 				"user=alice password=sec;ret=123 component=bq\n"+
 				"host=web01 user=alice password=sec;ret=123 component=bq\n"+
-				"Password=SecretPass225;Server=db\n",
+				"Password=SecretPass225;Server=db\n"+
+				"Server=db;Uid=sa password=sec;ret component=bq\n"+
+				"Forwarded: for=192.0.2.1;host=api.example;proto=https password=MyPass;word9 component=bq\n"+
+				"Server=db;Uid=sa password=sec;ret=123 component=bq\n"+
+				"Server=db;Uid=sa;Password=sec;ret component=bq\n"+
+				"Server = db ; Uid = sa ; Password = SecretPass225 ; Encrypt = yes\n"+
+				"Server=db;Uid=sa;Password=SecretPass225;User ID=sa\n",
 			"host=db.example user=reader password=[REDACTED] sslmode=require\n"+
 				"level=warn password=[REDACTED] component=bq\n"+
 				"level=warn password=[REDACTED] component=bq\n"+
 				"user=alice password=[REDACTED] component=bq\n"+
 				"host=web01 user=alice password=[REDACTED] component=bq\n"+
-				"Password=[REDACTED];Server=db",
+				"Password=[REDACTED];Server=db\n"+
+				"Server=db;Uid=sa password=[REDACTED] component=bq\n"+
+				"Forwarded: for=192.0.2.1;host=api.example;proto=https password=[REDACTED] component=bq\n"+
+				"Server=db;Uid=sa password=[REDACTED] component=bq\n"+
+				"Server=db;Uid=sa;Password=[REDACTED] component=bq\n"+
+				"Server = db ; Uid = sa ; Password = [REDACTED] ; Encrypt = yes\n"+
+				"Server=db;Uid=sa;Password=[REDACTED];User ID=sa",
 			false,
 		)
 		t.Run("semicolon_anchor_check_linear_scaling", func(t *testing.T) {
@@ -79086,6 +79098,7 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				{name: "password_many_semicolons", prefix: "password=", unit: "a;", small: 500, large: 4000},
 				{name: "repeated_password_semicolon_tokens", prefix: "", unit: "password=a;b ", small: 500, large: 4000},
 				{name: "repeated_quoted_semicolon_pairs", prefix: "", unit: `a="x";`, small: 500, large: 4000},
+				{name: "repeated_anchored_semicolon_runs", prefix: "", unit: "Server=db;Uid=sa ", small: 500, large: 4000},
 			} {
 				t.Run(pat.name, func(t *testing.T) {
 					smallIn := pat.prefix + strings.Repeat(pat.unit, pat.small) + "\n"
@@ -79154,7 +79167,10 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				"GET http://alice:SecretPass225@api.example/path 401\n"+
 				"GET /webhooks/550e8400-e29b-41d4-a716-446655440000 401\n"+
 				"GET /webhooks/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1 403\n"+
-				"GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n",
+				"GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"GET http://[::1]:8080/cb?password=SecretPass225 401\n"+
+				"[GET http://[::1]:8080/cb?password=SecretPass225]\n"+
+				"GET http://[::1]:8080/healthz?format=json 200\n",
 			"GET /cb?password=[REDACTED] 401\n"+
 				"POST /auth/otp/[REDACTED] HTTP/1.1 200\n"+
 				"GET /verify?token=[REDACTED]&code=[REDACTED] HTTP/1.1 403\n"+
@@ -79166,7 +79182,10 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				"GET http://alice:[REDACTED]@api.example/path 401\n"+
 				"GET /webhooks/[REDACTED] 401\n"+
 				"GET /webhooks/[REDACTED] HTTP/1.1 403\n"+
-				"GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200",
+				"GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"GET http://[::1]:8080/cb?password=[REDACTED] 401\n"+
+				"[GET http://[::1]:8080/cb?password=[REDACTED]]\n"+
+				"GET http://[::1]:8080/healthz?format=json 200",
 			false,
 		)
 		assertExactParity(
@@ -79280,14 +79299,22 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				"level=warn authorization=denied POST /cb?password=SecretPass225 401 component=bq\n"+
 				"level=warn authorization=denied PUT /auth/otp/3G8X5Q2Z 403 component=bq\n"+
 				"authorization=denied GET https://api.example/verify?token=SecretTok225 403\n"+
+				"authorization=denied GET http://[2001:db8::1]:8443/verify?token=SecretTok225 403\n"+
 				"level=warn authorization=denied SecretTok225Actual component=bq\n"+
-				"level=warn authorization=denied GET SecretTok225Actual component=bq\n",
+				"level=warn authorization=denied GET SecretTok225Actual component=bq\n"+
+				"level=warn authorization=denied GET tok_a,tok_b component=bq\n"+
+				"level=warn authorization=denied GET sec;ret component=bq\n"+
+				"level=warn authorization=denied GET tok_a,component=bq\n",
 			"authorization=[REDACTED] GET /verify?token=[REDACTED] 403\n"+
 				"level=warn authorization=[REDACTED] POST /cb?password=[REDACTED] 401 component=bq\n"+
 				"level=warn authorization=[REDACTED] PUT /auth/otp/[REDACTED] 403 component=bq\n"+
 				"authorization=[REDACTED] GET https://api.example/verify?token=[REDACTED] 403\n"+
+				"authorization=[REDACTED] GET http://[2001:db8::1]:8443/verify?token=[REDACTED] 403\n"+
 				"level=warn authorization=[REDACTED] component=bq\n"+
-				"level=warn authorization=[REDACTED] component=bq",
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED],component=bq",
 			false,
 		)
 		assertExactParity(
@@ -79301,6 +79328,13 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 			t,
 			"json_msg_authorization_denied_non_request_get_secret_fail_closed",
 			`{"msg":"authorization=denied GET SecretTok225Actual component=bq"}`+"\n",
+			`{"msg":"authorization=[REDACTED] component=bq"}`,
+			true,
+		)
+		assertExactParity(
+			t,
+			"json_msg_authorization_denied_comma_token_fail_closed",
+			`{"msg":"authorization=denied GET tok_a,tok_b component=bq"}`+"\n",
 			`{"msg":"authorization=[REDACTED] component=bq"}`,
 			true,
 		)
