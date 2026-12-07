@@ -37201,6 +37201,8 @@ func appendNonQuotedStructuralSpansCore(
 	if !entryContainer.active && !hasNonCredPotential &&
 		strings.IndexByte(raw, 'c') < 0 && strings.IndexByte(raw, 'C') < 0 &&
 		strings.IndexByte(raw, '=') < 0 && strings.IndexByte(raw, ':') < 0 &&
+		strings.IndexByte(raw, '/') < 0 &&
+		!strings.Contains(raw, "Str(") && !strings.Contains(raw, "Slice([") &&
 		!strings.Contains(raw, "open {") {
 		return spans, nil, diagCredContainerState{}, diagNonCredJSONState{}
 	}

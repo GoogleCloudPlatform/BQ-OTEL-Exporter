@@ -79176,6 +79176,42 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 			`{"msg":"GET /cb?password=[REDACTED] 401"}`,
 			true,
 		)
+		t.Run("standalone_single_line_without_colon_eq_or_c", func(t *testing.T) {
+			synthSK := strings.Join([]string{"sk", "live", "9988776655443322"}, "_")
+			for _, tc := range []struct {
+				name string
+				in   string
+				want string
+			}{
+				{
+					name: "post_otp_route",
+					in:   "POST /auth/otp/3G8X5Q2Z HTTP/1.1 200\n",
+					want: "POST /auth/otp/[REDACTED] HTTP/1.1 200",
+				},
+				{
+					name: "get_verify_numeric_code",
+					in:   "GET /verify/634275 200\n",
+					want: "GET /verify/[REDACTED] 200",
+				},
+				{
+					name: "bare_str_apikey",
+					in:   "Str(ApiKey " + synthSK + ")\n",
+					want: "Str([REDACTED])",
+				},
+				{
+					name: "bare_str_bearer",
+					in:   "Str(Bearer tok_9988776655443322)\n",
+					want: "Str(Bearer [REDACTED])",
+				},
+				{
+					name: "get_webhooks_uuid_401",
+					in:   "GET /webhooks/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1 401\n",
+					want: "GET /webhooks/[REDACTED] HTTP/1.1 401",
+				},
+			} {
+				assertExactParity(t, tc.name, tc.in, tc.want, false)
+			}
+		})
 		assertExactParity(
 			t,
 			"bare_debug_str_and_slice_auth_schemes_and_benign_controls",
