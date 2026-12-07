@@ -21624,30 +21624,34 @@ func TestReleaseWorkflowsUseFullSHAPins(t *testing.T) {
 	}
 }
 
-func workflowOnHasPullRequestTarget(on any) bool {
+func workflowOnHasTrigger(on any, trigger string) bool {
 	switch v := on.(type) {
 	case string:
-		return strings.EqualFold(strings.TrimSpace(v), "pull_request_target")
+		return strings.EqualFold(strings.TrimSpace(v), trigger)
 	case []any:
 		for _, item := range v {
-			if s, ok := item.(string); ok && strings.EqualFold(strings.TrimSpace(s), "pull_request_target") {
+			if s, ok := item.(string); ok && strings.EqualFold(strings.TrimSpace(s), trigger) {
 				return true
 			}
 		}
 	case map[string]any:
 		for k := range v {
-			if strings.EqualFold(strings.TrimSpace(k), "pull_request_target") {
+			if strings.EqualFold(strings.TrimSpace(k), trigger) {
 				return true
 			}
 		}
 	case map[any]any:
 		for k := range v {
-			if s, ok := k.(string); ok && strings.EqualFold(strings.TrimSpace(s), "pull_request_target") {
+			if s, ok := k.(string); ok && strings.EqualFold(strings.TrimSpace(s), trigger) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func workflowOnHasPullRequestTarget(on any) bool {
+	return workflowOnHasTrigger(on, "pull_request_target")
 }
 
 func isLocalReusableWorkflowRef(ref string) bool {
@@ -21683,10 +21687,12 @@ func checkTestbenchParityWorkflowContract(raw string) error {
 }
 
 func checkTestbenchParityWorkflowContractWithLocalLoader(raw []byte, loadLocal func(relPath string) ([]byte, error)) error {
-	return checkTestbenchParityWorkflowContractRecursive(raw, loadLocal, false, map[string]bool{})
+	inStack := map[string]bool{".github/workflows/testbench-parity.yml": true}
+	validated := map[string]bool{}
+	return checkTestbenchParityWorkflowContractRecursive(raw, loadLocal, false, inStack, validated)
 }
 
-func checkTestbenchParityWorkflowContractRecursive(raw []byte, loadLocal func(relPath string) ([]byte, error), isCalledReusable bool, visited map[string]bool) error {
+func checkTestbenchParityWorkflowContractRecursive(raw []byte, loadLocal func(relPath string) ([]byte, error), isCalledReusable bool, inStack, validated map[string]bool) error {
 	var wf struct {
 		On          any               `yaml:"on"`
 		Permissions map[string]string `yaml:"permissions"`
@@ -21706,6 +21712,9 @@ func checkTestbenchParityWorkflowContractRecursive(raw []byte, loadLocal func(re
 	}
 	if workflowOnHasPullRequestTarget(wf.On) {
 		return fmt.Errorf("workflow must not trigger on pull_request_target")
+	}
+	if isCalledReusable && !workflowOnHasTrigger(wf.On, "workflow_call") {
+		return fmt.Errorf("called local reusable workflow must declare on: workflow_call")
 	}
 	if !isCalledReusable && (len(wf.Permissions) == 0 || wf.Permissions["contents"] != "read") {
 		return fmt.Errorf("top-level permissions = %v, want explicit read-only permissions including contents: read", wf.Permissions)
@@ -21730,18 +21739,23 @@ func checkTestbenchParityWorkflowContractRecursive(raw []byte, loadLocal func(re
 		if jobUses := strings.TrimSpace(job.Uses); jobUses != "" {
 			usesCount++
 			if isLocalReusableWorkflowRef(jobUses) {
-				if loadLocal != nil {
-					relPath := strings.TrimPrefix(jobUses, "./")
-					if !visited[relPath] {
-						visited[relPath] = true
-						childRaw, err := loadLocal(relPath)
-						if err != nil {
-							return fmt.Errorf("job %s loading local reusable workflow %q: %w", jobName, jobUses, err)
-						}
-						if err := checkTestbenchParityWorkflowContractRecursive(childRaw, loadLocal, true, visited); err != nil {
-							return fmt.Errorf("job %s local reusable workflow %q failed contract: %w", jobName, jobUses, err)
-						}
+				relPath := strings.TrimPrefix(jobUses, "./")
+				if inStack[relPath] {
+					return fmt.Errorf("job %s cyclic local reusable workflow reference %q", jobName, jobUses)
+				}
+				if loadLocal != nil && !validated[relPath] {
+					inStack[relPath] = true
+					childRaw, err := loadLocal(relPath)
+					if err != nil {
+						delete(inStack, relPath)
+						return fmt.Errorf("job %s loading local reusable workflow %q: %w", jobName, jobUses, err)
 					}
+					err = checkTestbenchParityWorkflowContractRecursive(childRaw, loadLocal, true, inStack, validated)
+					delete(inStack, relPath)
+					if err != nil {
+						return fmt.Errorf("job %s local reusable workflow %q failed contract: %w", jobName, jobUses, err)
+					}
+					validated[relPath] = true
 				}
 			} else if !fullSHARef.MatchString(jobUses) {
 				return fmt.Errorf("job %s reusable workflow uses %q which is neither a local ./.github/workflows/*.yml(yaml) workflow nor pinned to a full 40-char commit SHA", jobName, jobUses)
@@ -21839,6 +21853,10 @@ jobs:
 				name: "write_permission_in_local_reusable_rejected",
 				body: strings.Replace(validHelper, "contents: read", "contents: write", 1),
 			},
+			{
+				name: "missing_workflow_call_rejected",
+				body: strings.Replace(validHelper, "workflow_call:", "push:", 1),
+			},
 		} {
 			t.Run(bad.name, func(t *testing.T) {
 				if err := checkTestbenchParityWorkflowContractWithLocalLoader([]byte(callerWF), func(relPath string) ([]byte, error) {
@@ -21851,6 +21869,55 @@ jobs:
 				}
 			})
 		}
+		t.Run("cyclic_reusable_workflow_rejected", func(t *testing.T) {
+			rootWF := raw + "\n  reusable_a:\n    uses: ./.github/workflows/a.yml\n"
+			files := map[string]string{
+				".github/workflows/a.yml": "on:\n  workflow_call:\npermissions:\n  contents: read\njobs:\n  call_b:\n    uses: ./.github/workflows/b.yml\n",
+				".github/workflows/b.yml": "on:\n  workflow_call:\npermissions:\n  contents: read\njobs:\n  call_a:\n    uses: ./.github/workflows/a.yml\n",
+			}
+			if err := checkTestbenchParityWorkflowContractWithLocalLoader([]byte(rootWF), func(relPath string) ([]byte, error) {
+				if body, ok := files[relPath]; ok {
+					return []byte(body), nil
+				}
+				return nil, fmt.Errorf("unexpected local workflow %q", relPath)
+			}); err == nil {
+				t.Fatal("expected cyclic local reusable workflow (a.yml -> b.yml -> a.yml) to be rejected")
+			}
+		})
+		t.Run("self_cycle_reusable_workflow_rejected", func(t *testing.T) {
+			selfWF := raw + "\n  self_call:\n    uses: ./.github/workflows/testbench-parity.yml\n"
+			if err := checkTestbenchParityWorkflowContractWithLocalLoader([]byte(selfWF), func(relPath string) ([]byte, error) {
+				if relPath == ".github/workflows/testbench-parity.yml" {
+					return []byte(selfWF), nil
+				}
+				return nil, fmt.Errorf("unexpected local workflow %q", relPath)
+			}); err == nil {
+				t.Fatal("expected self-cyclic local reusable workflow to be rejected")
+			}
+		})
+		t.Run("diamond_local_reusable_workflow_allowed", func(t *testing.T) {
+			diamondWF := raw + "\n  job1:\n    uses: ./.github/workflows/b.yml\n  job2:\n    uses: ./.github/workflows/c.yml\n"
+			files := map[string]string{
+				".github/workflows/b.yml": "on:\n  workflow_call:\npermissions:\n  contents: read\njobs:\n  call_d:\n    uses: ./.github/workflows/d.yml\n",
+				".github/workflows/c.yml": "on:\n  workflow_call:\npermissions:\n  contents: read\njobs:\n  call_d:\n    uses: ./.github/workflows/d.yml\n",
+				".github/workflows/d.yml": validHelper,
+			}
+			if err := checkTestbenchParityWorkflowContractWithLocalLoader([]byte(diamondWF), func(relPath string) ([]byte, error) {
+				if body, ok := files[relPath]; ok {
+					return []byte(body), nil
+				}
+				return nil, fmt.Errorf("unexpected local workflow %q", relPath)
+			}); err != nil {
+				t.Fatalf("expected diamond local reusable workflow DAG to pass, got: %v", err)
+			}
+		})
+		t.Run("missing_local_file_rejected", func(t *testing.T) {
+			if err := checkTestbenchParityWorkflowContractWithLocalLoader([]byte(callerWF), func(relPath string) ([]byte, error) {
+				return nil, fmt.Errorf("file not found: %s", relPath)
+			}); err == nil {
+				t.Fatal("expected missing local reusable workflow file to be rejected")
+			}
+		})
 	})
 	for _, tc := range []struct {
 		name string
