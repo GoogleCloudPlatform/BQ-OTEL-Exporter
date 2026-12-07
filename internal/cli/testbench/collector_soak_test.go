@@ -79501,8 +79501,40 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"authorization=ok GET /api/go/0123456789abcdef01234567 200\n"+
 				"authorization=ok GET /api/go//550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=ok GET /api/go/550e8400-e29b-41d4-a716-446655440000/meta 200\n"+
+				"authorization=ok GET /downloadFile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /v1/downloadFile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /DownloadFile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /tenant-a/DownloadFile/0123456789abcdef01234567 404\n"+
+				"authorization=ok GET /shareLink/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /v1/shareLink/0123456789abcdef01234567 200\n"+
+				"authorization=ok GET /webhookCallback/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /tenant-a/webhookCallback/0123456789abcdef01234567 404\n"+
+				"authorization=ok GET /fileDownload/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /publicShare/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /oauth2Callback/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /OAuth2Callback/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /magicLink/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /passwordReset/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /APIKey/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /HTTPSDownload/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /download.file/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /download%2Dfile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /download%5Ffile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /file%2Edownload/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /upload/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /v1/export/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /signed-url/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /signedUrl/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=ok GET /profile/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=ok GET /filetype/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /userProfile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /v1/userProfile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /UserProfile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /itemList/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /ItemList/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /userS/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /rService/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /goItems/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=ok GET /user-s/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=ok GET /r-service/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=ok GET /api/go/items/550e8400-e29b-41d4-a716-446655440000 200\n",
@@ -79544,8 +79576,40 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"authorization=[REDACTED] GET /api/go/[REDACTED] 200\n"+
 				"authorization=[REDACTED] GET /api/go//[REDACTED] 200\n"+
 				"authorization=[REDACTED] GET /api/go/[REDACTED]/meta 200\n"+
+				"authorization=[REDACTED] GET /downloadFile/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /v1/downloadFile/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /DownloadFile/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /tenant-a/DownloadFile/[REDACTED] 404\n"+
+				"authorization=[REDACTED] GET /shareLink/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /v1/shareLink/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /webhookCallback/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /tenant-a/webhookCallback/[REDACTED] 404\n"+
+				"authorization=[REDACTED] GET /fileDownload/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /publicShare/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /oauth2Callback/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /OAuth2Callback/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /magicLink/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /passwordReset/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /APIKey/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /HTTPSDownload/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /download.file/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /download%2Dfile/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /download%5Ffile/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /file%2Edownload/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /upload/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /v1/export/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /signed-url/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /signedUrl/[REDACTED] 200\n"+
 				"authorization=[REDACTED] GET /profile/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=[REDACTED] GET /filetype/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /userProfile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /v1/userProfile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /UserProfile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /itemList/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /ItemList/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /userS/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /rService/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /goItems/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=[REDACTED] GET /user-s/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=[REDACTED] GET /r-service/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=[REDACTED] GET /api/go/items/550e8400-e29b-41d4-a716-446655440000 200",
@@ -79596,6 +79660,12 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"level=warn authorization=denied missing key SecretTok273 component=bq\n"+
 				"level=warn authorization=denied missing key mypassphrase component=bq\n"+
 				"level=warn authorization=denied user not permitted on project my-prod-project component=bq\n"+
+				"level=warn authorization=denied user not permitted on dataset my_dataset_1 component=bq\n"+
+				"level=warn authorization=denied user not permitted on project us-east1-prod component=bq\n"+
+				"level=warn authorization=denied user not permitted my_dataset_1 component=bq\n"+
+				"level=warn authorization=denied user not permitted on dataset my_dataset_a1b2c3d4 component=bq\n"+
+				"level=warn authorization=denied user not permitted on dataset my_dataset_634275 component=bq\n"+
+				"level=warn authorization=denied user not permitted on dataset my_dataset_1 SecretTok273Actual component=bq\n"+
 				"level=warn authorization=denied user not permitted on project my-secret-token component=bq\n"+
 				"level=warn authorization=denied user not permitted on project mypassphrase component=bq\n"+
 				"level=warn authorization=denied user not permitted my-prod-project component=bq\n"+
@@ -79630,6 +79700,12 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] user not permitted on project my-prod-project component=bq\n"+
+				"level=warn authorization=[REDACTED] user not permitted on dataset my_dataset_1 component=bq\n"+
+				"level=warn authorization=[REDACTED] user not permitted on project us-east1-prod component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] component=bq\n"+
 				"level=warn authorization=[REDACTED] component=bq\n"+
@@ -79661,6 +79737,13 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 			"json_msg_authorization_denied_preserves_benign_prose",
 			`{"msg":"authorization=denied user not permitted component=bq"}`+"\n",
 			`{"msg":"authorization=[REDACTED] user not permitted component=bq"}`,
+			true,
+		)
+		assertExactParity(
+			t,
+			"json_msg_authorization_denied_preserves_dataset_id",
+			`{"msg":"authorization=denied user not permitted on dataset my_dataset_1 component=bq"}`+"\n",
+			`{"msg":"authorization=[REDACTED] user not permitted on dataset my_dataset_1 component=bq"}`,
 			true,
 		)
 		assertExactParity(
@@ -79732,7 +79815,7 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 	})
 
 	t.Run("non_root_go_configured_secret_idempotency_and_stream_parity", func(t *testing.T) {
-		secrets := []string{"SuperSecretPass", "ZZSECRETOPAQUE273TOKENXX"}
+		secrets := []string{"MyCustomLiteral", "SuperSecretPass", "ZZSECRETOPAQUE273TOKENXX"}
 		cases := []struct {
 			name  string
 			input string
@@ -79740,8 +79823,13 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 		}{
 			{
 				name:  "non_opaque_configured_secret_preserves_trailing_uuid",
-				input: "authorization=ok GET /api/go/SuperSecretPass/550e8400-e29b-41d4-a716-446655440000 200\n",
+				input: "authorization=ok GET /api/go/MyCustomLiteral/550e8400-e29b-41d4-a716-446655440000 200\n",
 				want:  "authorization=[REDACTED] GET /api/go/[REDACTED]/550e8400-e29b-41d4-a716-446655440000 200",
+			},
+			{
+				name:  "camel_secret_word_configured_secret_masks_trailing_uuid",
+				input: "authorization=ok GET /api/go/SuperSecretPass/550e8400-e29b-41d4-a716-446655440000 200\n",
+				want:  "authorization=[REDACTED] GET /api/go/[REDACTED]/[REDACTED] 200",
 			},
 			{
 				name:  "opaque_configured_secret_masks_trailing_uuid",

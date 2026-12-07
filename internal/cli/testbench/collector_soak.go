@@ -16058,15 +16058,92 @@ func isStrictLowerHexID(s string) bool {
 func isCapabilityRouteWord(wordLow string) bool {
 	switch wordLow {
 	case "auth", "otp", "totp", "hotp", "token", "tokens", "secret", "secrets",
-		"key", "keys", "session", "sessions", "login", "oauth", "oauth2",
-		"reset", "verify", "invite", "invitations", "magic",
-		"download", "downloads", "share", "shares", "shared", "file", "files",
+		"password", "passwords", "key", "keys", "session", "sessions",
+		"login", "oauth", "oauth2", "reset", "verify", "invite", "invitations", "magic",
+		"download", "downloads", "upload", "uploads", "export", "exports",
+		"signed", "presigned", "share", "shares", "shared", "file", "files",
 		"hook", "hooks", "webhook", "webhooks", "callback", "callbacks",
 		"short":
 		return true
 	default:
 		return false
 	}
+}
+
+func matchRouteSegSeparatorAt(seg string, i int) int {
+	switch seg[i] {
+	case '-', '_', '.':
+		return 1
+	case '%':
+		if i+2 < len(seg) {
+			h1 := foldASCIILowerByte(seg[i+1])
+			h2 := foldASCIILowerByte(seg[i+2])
+			if (h1 == '2' && (h2 == 'd' || h2 == 'e' || h2 == '0')) || (h1 == '5' && h2 == 'f') {
+				return 3
+			}
+		}
+	}
+	return 0
+}
+
+func hasCapabilityRouteWordInSegment(seg string) bool {
+	var buf [16]byte
+	prevWasSingleO := false
+	checkTok := func(start, end int) bool {
+		n := end - start
+		if n <= 0 || n > len(buf) {
+			prevWasSingleO = false
+			return false
+		}
+		for k := 0; k < n; k++ {
+			buf[k] = foldASCIILowerByte(seg[start+k])
+		}
+		word := string(buf[:n])
+		if isCapabilityRouteWord(word) {
+			return true
+		}
+		if prevWasSingleO && (word == "auth" || word == "auth2") {
+			return true
+		}
+		prevWasSingleO = n == 1 && buf[0] == 'o'
+		return false
+	}
+	tokStart := -1
+	for i := 0; i < len(seg); {
+		if sepLen := matchRouteSegSeparatorAt(seg, i); sepLen > 0 {
+			if tokStart >= 0 {
+				if checkTok(tokStart, i) {
+					return true
+				}
+				tokStart = -1
+			}
+			prevWasSingleO = false
+			i += sepLen
+			continue
+		}
+		if tokStart < 0 {
+			tokStart = i
+			i++
+			continue
+		}
+		b := seg[i]
+		if b >= 'A' && b <= 'Z' {
+			prev := seg[i-1]
+			prevLowerOrDigit := (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')
+			nextLower := i+1 < len(seg) && seg[i+1] >= 'a' && seg[i+1] <= 'z'
+			if prevLowerOrDigit || nextLower {
+				if checkTok(tokStart, i) {
+					return true
+				}
+				tokStart = i
+			}
+		}
+		i++
+	}
+	if tokStart >= 0 && checkTok(tokStart, len(seg)) {
+		return true
+	}
+	return false
 }
 
 func nextNonEmptyPathBaseSeg(path string, from int) string {
@@ -16093,7 +16170,7 @@ func nextNonEmptyPathBaseSeg(path string, from int) string {
 	return ""
 }
 
-func isSensitiveOrCapabilityRouteSegmentAt(segLow string, segIdx int, nextSeg string) bool {
+func isSensitiveOrCapabilityRouteSegmentAt(seg, segLow string, segIdx int, nextSeg string) bool {
 	if segLow == "s" || segLow == "r" {
 		return true
 	}
@@ -16108,17 +16185,7 @@ func isSensitiveOrCapabilityRouteSegmentAt(segLow string, segIdx int, nextSeg st
 	if isCapabilityRouteWord(segLow) {
 		return true
 	}
-	if !strings.ContainsAny(segLow, "-_") {
-		return false
-	}
-	for _, part := range strings.FieldsFunc(segLow, func(r rune) bool {
-		return r == '-' || r == '_'
-	}) {
-		if isCapabilityRouteWord(part) {
-			return true
-		}
-	}
-	return false
+	return hasCapabilityRouteWordInSegment(seg)
 }
 
 func isBenignNonAuthPathResourceID(seg string, seenCapabilityOrAuthPrefix bool) bool {
@@ -16181,7 +16248,7 @@ func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque, exemp
 					if baseLow == "go" && segIdx > 0 {
 						nextSeg = nextNonEmptyPathBaseSeg(path, j+1)
 					}
-					if isSensitiveOrCapabilityRouteSegmentAt(baseLow, segIdx, nextSeg) {
+					if isSensitiveOrCapabilityRouteSegmentAt(baseSeg, baseLow, segIdx, nextSeg) {
 						seenCapabilityOrAuthPrefix = true
 					}
 				}
@@ -23231,6 +23298,27 @@ func matchCredentialParenthesizedAuthProse(s string, openParenIdx int) (int, boo
 	return 0, false
 }
 
+func prevWordLowBefore(s string, pos int) string {
+	end := min(pos, len(s))
+	for end > 0 && (s[end-1] == '.' || s[end-1] == ',' || s[end-1] == ';' || s[end-1] == '!' || s[end-1] == '?') {
+		end--
+	}
+	start := end
+	for start > 0 && ((s[start-1] >= 'a' && s[start-1] <= 'z') || (s[start-1] >= 'A' && s[start-1] <= 'Z')) {
+		start--
+	}
+	if start == end {
+		return ""
+	}
+	if start > 0 {
+		prev := s[start-1]
+		if prev != ' ' && prev != '\t' && prev != '=' && prev != ':' && prev != ',' && prev != '(' && prev != '"' && prev != '\'' {
+			return ""
+		}
+	}
+	return strings.ToLower(s[start:end])
+}
+
 func scanTrailingCredentialAfterSafeAuthToken(s string, startPos int) (int, bool) {
 	const (
 		maxInterveningProseWords = 8
@@ -23238,6 +23326,7 @@ func scanTrailingCredentialAfterSafeAuthToken(s string, startPos int) (int, bool
 	)
 	proseWords := 0
 	pos := startPos
+	prevWordLow := prevWordLowBefore(s, startPos)
 	prefixLimit := min(len(s), startPos+maxPrefixScanBytes)
 	for pos < len(s) {
 		for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
@@ -23256,6 +23345,7 @@ func scanTrailingCredentialAfterSafeAuthToken(s string, startPos int) (int, bool
 				if proseWords >= maxInterveningProseWords {
 					break
 				}
+				prevWordLow = ""
 				pos = nextPos
 				continue
 			}
@@ -23324,15 +23414,16 @@ func scanTrailingCredentialAfterSafeAuthToken(s string, startPos int) (int, bool
 			break
 		}
 		tok := s[tokStart:tokEnd]
-		if looksLikeStrongProseSchemeCredentialToken(tok) {
+		tokTrimmed := strings.TrimRight(tok, ".,;!?")
+		tokLow := strings.ToLower(tokTrimmed)
+		isSafeResourceID := isAuthDenialResourceNounLow(prevWordLow) && isSafeAuthDenialResourceID(tokTrimmed)
+		if !isSafeResourceID && looksLikeStrongProseSchemeCredentialToken(tok) {
 			return tokEnd, true
 		}
 		if j > prefixLimit {
 			break
 		}
-		tokTrimmed := strings.TrimRight(tok, ".,;!?")
-		tokLow := strings.ToLower(tokTrimmed)
-		isProse := isSafeUnknownSchemeStatusOrProseToken(tokLow) || isNonAuthSchemeProseWord(tokLow) ||
+		isProse := isSafeResourceID || isSafeUnknownSchemeStatusOrProseToken(tokLow) || isNonAuthSchemeProseWord(tokLow) ||
 			isVersionedServiceIdentifier(tokTrimmed) || isDiagnosticEndpointOrAddrPort(tokTrimmed) ||
 			isBenignDiagnosticURLPathToken(tokTrimmed)
 		if !isProse && len(tokLow) > 0 && len(tokLow) <= 20 {
@@ -23352,6 +23443,7 @@ func scanTrailingCredentialAfterSafeAuthToken(s string, startPos int) (int, bool
 		if proseWords >= maxInterveningProseWords {
 			break
 		}
+		prevWordLow = tokLow
 		pos = j
 	}
 	return 0, false
@@ -25152,6 +25244,46 @@ func isAuthDenialResourceNounLow(low string) bool {
 	}
 }
 
+func isSafeAuthDenialResourceID(tok string) bool {
+	if !strings.ContainsAny(tok, "-_") || !isSafeShortLowercaseIdentifier(tok) {
+		return false
+	}
+	for i := 0; i < len(tok); {
+		for i < len(tok) && (tok[i] == '-' || tok[i] == '_' || tok[i] == '.') {
+			i++
+		}
+		if i >= len(tok) {
+			break
+		}
+		j := i
+		digits := 0
+		letters := 0
+		for j < len(tok) && tok[j] != '-' && tok[j] != '_' && tok[j] != '.' {
+			if tok[j] >= '0' && tok[j] <= '9' {
+				digits++
+			} else if tok[j] >= 'a' && tok[j] <= 'z' {
+				letters++
+			}
+			j++
+		}
+		part := tok[i:j]
+		if len(part) >= 8 && isLowerHexToken(part) {
+			return false
+		}
+		if len(part) >= 6 && digits == len(part) {
+			return false
+		}
+		if len(part) >= 6 && digits >= 4 && letters > 0 {
+			return false
+		}
+		if part == "tok" || part == "key" || part == "otp" || part == "pin" || part == "jwt" || part == "pat" {
+			return false
+		}
+		i = j
+	}
+	return true
+}
+
 func allRemainingNonKVTokensPlainProse(s string, start int) bool {
 	return allRemainingNonKVTokensPlainProseWithPrev(s, start, "")
 }
@@ -25216,9 +25348,7 @@ func allRemainingNonKVTokensPlainProseWithPrev(s string, start int, prevWordLow 
 		if tok == "" {
 			return false
 		}
-		isSafeResourceID := isAuthDenialResourceNounLow(prevWordLow) &&
-			strings.ContainsAny(tok, "-_") &&
-			isSafeShortLowercaseIdentifier(tok)
+		isSafeResourceID := isAuthDenialResourceNounLow(prevWordLow) && isSafeAuthDenialResourceID(tok)
 		if !isSafeAuthDenialProseToken(tok) &&
 			!isSafeResourceID &&
 			!isVersionedServiceIdentifier(tok) &&
