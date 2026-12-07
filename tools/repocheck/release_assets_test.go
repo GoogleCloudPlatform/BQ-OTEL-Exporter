@@ -9538,6 +9538,18 @@ func evalPureMakeWordFunc(expr string, vars makeVarEnv, depth int, useUnresolved
 			}
 		}
 		return strings.Join(out, " "), true
+	case "subst":
+		parts := splitMakeTopLevelCommas(rest)
+		if len(parts) != 3 {
+			return "", false
+		}
+		from, ok1 := expandArg(parts[0])
+		to, ok2 := expandArg(parts[1])
+		text, ok3 := expandArg(parts[2])
+		if !ok1 || !ok2 || !ok3 {
+			return "", false
+		}
+		return makeSubst(from, to, text), true
 	case "patsubst":
 		parts := splitMakeTopLevelCommas(rest)
 		if len(parts) != 3 {
@@ -13227,7 +13239,7 @@ func substituteFrozenSingleDollarVarsMultiWithOverflow(line string, callArgs []s
 							if head == "addprefix" || head == "addsuffix" {
 								parts := splitMakeTopLevelCommas(strings.TrimLeft(substExpr[len(head):], " \t"))
 								if len(parts) == 2 && !hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(parts[0], env)) {
-									if affix, uA, ovA := expandMakeVarsChecked(parts[0], env, depth+1, false); !uA && !ovA && affix != "" && !strings.ContainsAny(affix, ":= \t") {
+									if affix, uA, ovA := expandMakeVarsChecked(parts[0], env, depth+1, false); !uA && !ovA && affix != "" && !strings.ContainsAny(affix, ":= \t\n\r") {
 										if head == "addprefix" {
 											placeholder = affix + frozenCLIPlaceholder
 										} else {
@@ -13236,7 +13248,18 @@ func substituteFrozenSingleDollarVarsMultiWithOverflow(line string, callArgs []s
 									}
 								}
 							}
-							appendStr(placeholder)
+							if placeholder != frozenCLIPlaceholder {
+								choices := []string{placeholder, ""}
+								if evalRes != "" && !slices.Contains(choices, evalRes) {
+									choices = append(choices, evalRes)
+								}
+								appendChoices(choices)
+								if overflowed {
+									return stickyOverflowResult(j + 1), true
+								}
+							} else {
+								appendStr(placeholder)
+							}
 						} else {
 							appendStr(evalRes)
 						}
@@ -17034,6 +17057,8 @@ func makeGenExprMayEmitRuleSyntax(gen string, branches []evalBranchSnapshot, env
 	if overflow {
 		return true
 	}
+	fnName := makeExprHeadToken(strings.TrimSpace(gen))
+	canSynthesizePunct := fnName == "join" || fnName == "subst" || fnName == "patsubst"
 	checkInEnv := func(env makeVarEnv, brDefs map[string]makeTemplateDef) bool {
 		cands, ov := substituteFrozenSingleDollarVarsMultiWithOverflow(gen, nil, env, brDefs, false, 0)
 		if ov {
@@ -17042,6 +17067,17 @@ func makeGenExprMayEmitRuleSyntax(gen string, branches []evalBranchSnapshot, env
 		for _, cand := range cands {
 			if matchesText(cand, true) {
 				return true
+			}
+		}
+		if canSynthesizePunct {
+			cliCands, cliOv := substituteFrozenSingleDollarVarsMultiWithOverflow(gen, nil, env, brDefs, true, 0)
+			if cliOv {
+				return true
+			}
+			for _, cand := range cliCands {
+				if strings.Contains(cand, "$(__FROZEN_CLI__)") || matchesText(cand, true) {
+					return true
+				}
 			}
 		}
 		return false
@@ -44890,6 +44926,60 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 			}
 		})
 
+		// Regressions (failed open on 54a7a603dea6): CLI-supplied `:` via undefined or empty non-override vars in join/subst.
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "gen_join_undef_var_prereq_reject",
+				mf:   "$(eval $(join test,$(UNDEF) prep))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "gen_join_empty_nonoverride_colon_prereq_reject",
+				mf:   "COLON :=\n$(eval $(join test,$(COLON) prep))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "gen_subst_undef_var_prereq_reject",
+				mf:   "$(eval $(subst X,$(UNDEF),testXprep))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
+					t.Errorf("%s failed open in makefileSetsGOFLAGSForTarget", tc.name)
+				}
+			})
+		}
+
+		// Regressions (failed open on 54a7a603dea6): CLI-supplied `:` in join and 0-word empty addprefix/addsuffix recipe overrides.
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "gen_join_undef_var_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(join test,$(UNDEF) ; @echo HIJACKED))\n",
+			},
+			{
+				name: "addprefix_empty_names_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nNAMES :=\ndefine BODY\n$$(addprefix build/,$$(NAMES))test: ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
+			},
+			{
+				name: "addprefix_cli_empty_names_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nNAMES := foo\ndefine BODY\n$$(addprefix build/,$$(NAMES))test: ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
+			},
+			{
+				name: "addsuffix_empty_names_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nNAMES :=\ndefine BODY\ntest$$(addsuffix .out,$$(NAMES)): ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got, _ := makefileTargetRecipeLines(tc.mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+					t.Errorf("%s failed open: got=%v", tc.name, got)
+				}
+			})
+		}
+
 		// Benign positive controls for generative Make expressions with variables (must stay accepted).
 		for _, tc := range []struct {
 			name string
@@ -44906,6 +44996,10 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name: "benign_firstword_override_target_name_safe",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TARGET_NAME := lint\n$(eval $(firstword $(TARGET_NAME)): ; @true)\n",
+			},
+			{
+				name: "benign_override_subst_safe",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride X := foo\n$(eval $(subst foo,bar,$(X)): ; @true)\n",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -44982,6 +45076,18 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 				name:    "repo_plus_benign_addprefix_targets_safe",
 				append:  "\nTARGETS := a b\n$(eval $(addprefix build/,$(TARGETS)): ; @true)\n",
 				wantErr: false,
+			},
+			{
+				// Regression (failed open on 54a7a603dea6).
+				name:    "repo_plus_gen_join_undef_var_override_recipe_rejected",
+				append:  "\n$(eval $(join test,$(UNDEF) ; @echo HIJACKED))\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 54a7a603dea6).
+				name:    "repo_plus_addprefix_empty_names_override_recipe_rejected",
+				append:  "\nNAMES :=\ndefine BODY\n$$(addprefix build/,$$(NAMES))test: ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
+				wantErr: true,
 			},
 			{
 				// Lock: non-concrete foreach subst ref with benign `_check` suffix stays accepted on real repo Makefile.
