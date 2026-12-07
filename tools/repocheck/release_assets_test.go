@@ -8963,7 +8963,10 @@ func expandMakeDefRawLinesMulti(rawLines []string, env makeVarEnv, defs map[stri
 	}
 	joined := []string{""}
 	for idx, rl := range rawLines {
-		lineCands := substituteFrozenSingleDollarVarsMulti(rl, nil, env, defs, false, depth)
+		lineCands, lineOv := substituteFrozenSingleDollarVarsMultiWithOverflow(rl, nil, env, defs, false, depth)
+		if lineOv {
+			return nil, true
+		}
 		if len(lineCands) == 0 {
 			lineCands = []string{rl}
 		}
@@ -8999,6 +9002,41 @@ func expandMakeDefRawLinesMulti(rawLines []string, env makeVarEnv, defs map[stri
 		joined = next
 	}
 	return joined, false
+}
+
+// resolveTopLevelDynamicTemplateDef resolves a `def.dynamic` template against
+// every active top-level environment in envs. It returns concrete downstream
+// calls and direct `$(eval ...)` bodies across envs, plus `stillDynamic=true`
+// if any environment leaves a dynamic call unresolved (e.g. CLI-overridable or
+// conditional selector, overflow, or empty `rawLines`).
+func resolveTopLevelDynamicTemplateDef(def makeTemplateDef, args []string, envs []makeVarEnv, overflow bool, steps *int) (subCalls []makeTemplateCall, subEvals []string, stillDynamic bool) {
+	if len(def.rawLines) == 0 || overflow || len(envs) == 0 {
+		return nil, nil, true
+	}
+	for _, rl := range def.rawLines {
+		rt := stripUnescapedMakeComment(rl)
+		if rt == "" {
+			continue
+		}
+		substRL := substituteMakeCallArgs(strings.ReplaceAll(rt, "$$", "$"), args)
+		for _, env := range envs {
+			calls, evals, dyn := scanMakeTemplateInvocationsEx(substRL, false, true, false, []makeVarEnv{env}, false, steps)
+			if dyn {
+				return nil, nil, true
+			}
+			for _, eb := range evals {
+				if !slices.Contains(subEvals, eb) {
+					subEvals = append(subEvals, eb)
+				}
+			}
+			for _, sc := range calls {
+				if !sc.fromValue {
+					subCalls = append(subCalls, sc)
+				}
+			}
+		}
+	}
+	return subCalls, subEvals, false
 }
 
 func findUnescapedMakeColon(line string) int {
@@ -12325,8 +12363,13 @@ func isKnownMakeBuiltinCallName(name string) bool {
 //   - Other Make built-in functions preserve their arguments with callArgs
 //     substituted and `$$` unescaped.
 func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env makeVarEnv, prevDefs map[string]makeTemplateDef, useCLIPlaceholder bool, depth int) []string {
+	cands, _ := substituteFrozenSingleDollarVarsMultiWithOverflow(line, callArgs, env, prevDefs, useCLIPlaceholder, depth)
+	return cands
+}
+
+func substituteFrozenSingleDollarVarsMultiWithOverflow(line string, callArgs []string, env makeVarEnv, prevDefs map[string]makeTemplateDef, useCLIPlaceholder bool, depth int) ([]string, bool) {
 	if depth > 8 {
-		return []string{strings.ReplaceAll(line, "$$", "$")}
+		return []string{strings.ReplaceAll(line, "$$", "$")}, false
 	}
 	const frozenCLIPlaceholder = "$(__FROZEN_CLI__)"
 	trimmedWhole := strings.TrimSpace(line)
@@ -12461,7 +12504,7 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 	}
 	for i := 0; i < len(line); i++ {
 		if overflowed {
-			return stickyOverflowResult(i)
+			return stickyOverflowResult(i), true
 		}
 		if line[i] != '$' {
 			litStart := i
@@ -12520,7 +12563,7 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 				choices, ovDef := expandVarInFreezeEnv(trimmedInner, line[i:j+1])
 				if ovDef {
 					overflowed = true
-					return stickyOverflowResult(j + 1)
+					return stickyOverflowResult(j + 1), true
 				}
 				appendChoices(choices)
 			case !hasArgs && !strings.ContainsAny(trimmedInner, " \t,:"):
@@ -12548,7 +12591,7 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 									choices, ovDef := expandVarInFreezeEnv(expName, "$("+expName+")")
 									if ovDef {
 										overflowed = true
-										return stickyOverflowResult(j + 1)
+										return stickyOverflowResult(j + 1), true
 									}
 									appendChoices(choices)
 								}
@@ -12559,7 +12602,7 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 								choices, ovDef := expandVarInFreezeEnv(expName, "$("+expName+")")
 								if ovDef {
 									overflowed = true
-									return stickyOverflowResult(j + 1)
+									return stickyOverflowResult(j + 1), true
 								}
 								appendChoices(choices)
 							}
@@ -12598,7 +12641,11 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 						argTuples := [][]string{{}}
 						argTupleOverflow := false
 						for _, p := range parts[1:] {
-							pCands := substituteFrozenSingleDollarVarsMulti(p, callArgs, env, prevDefs, useCLIPlaceholder, depth+1)
+							pCands, pOv := substituteFrozenSingleDollarVarsMultiWithOverflow(p, callArgs, env, prevDefs, useCLIPlaceholder, depth+1)
+							if pOv {
+								argTupleOverflow = true
+								break
+							}
 							if len(pCands) == 0 {
 								pCands = []string{""}
 							}
@@ -12625,7 +12672,7 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 						}
 						if argTupleOverflow {
 							overflowed = true
-							return stickyOverflowResult(j + 1)
+							return stickyOverflowResult(j + 1), true
 						}
 						def, exists := makeTemplateDef{}, false
 						if prevDefs != nil {
@@ -12665,13 +12712,22 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 							} else if len(def.rawLines) > 0 {
 								for _, cArgs := range argTuples {
 									if len(def.rawLines) == 1 {
-										for _, sc := range substituteFrozenSingleDollarVarsMulti(def.rawLines[0], cArgs, env, prevDefs, useCLIPlaceholder, depth+1) {
+										scCands, scOv := substituteFrozenSingleDollarVarsMultiWithOverflow(def.rawLines[0], cArgs, env, prevDefs, useCLIPlaceholder, depth+1)
+										if scOv {
+											callOverflow = true
+											break
+										}
+										for _, sc := range scCands {
 											addCallChoice(sc)
 										}
 									} else {
 										joined := []string{""}
 										for lineIdx, rl := range def.rawLines {
-											rlCands := substituteFrozenSingleDollarVarsMulti(rl, cArgs, env, prevDefs, useCLIPlaceholder, depth+1)
+											rlCands, rlOv := substituteFrozenSingleDollarVarsMultiWithOverflow(rl, cArgs, env, prevDefs, useCLIPlaceholder, depth+1)
+											if rlOv {
+												callOverflow = true
+												break
+											}
 											if len(rlCands) == 0 {
 												rlCands = []string{""}
 											}
@@ -12721,11 +12777,11 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 						}
 						if callOverflow {
 							overflowed = true
-							return stickyOverflowResult(j + 1)
+							return stickyOverflowResult(j + 1), true
 						}
 						appendChoices(callChoices)
 						if overflowed {
-							return stickyOverflowResult(j + 1)
+							return stickyOverflowResult(j + 1), true
 						}
 					}
 				}
@@ -12739,7 +12795,12 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 						canBeTruthy, canBeEmpty := evalMakeCondTruthiness(cond, envSlice, env == nil)
 						var branchChoices []string
 						if canBeTruthy {
-							for _, v := range substituteFrozenSingleDollarVarsMulti(parts[1], callArgs, env, prevDefs, useCLIPlaceholder, depth+1) {
+							bCands, bOv := substituteFrozenSingleDollarVarsMultiWithOverflow(parts[1], callArgs, env, prevDefs, useCLIPlaceholder, depth+1)
+							if bOv {
+								overflowed = true
+								return stickyOverflowResult(j + 1), true
+							}
+							for _, v := range bCands {
 								if !slices.Contains(branchChoices, v) {
 									branchChoices = append(branchChoices, v)
 								}
@@ -12747,7 +12808,12 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 						}
 						if canBeEmpty {
 							if len(parts) >= 3 {
-								for _, v := range substituteFrozenSingleDollarVarsMulti(parts[2], callArgs, env, prevDefs, useCLIPlaceholder, depth+1) {
+								bCands, bOv := substituteFrozenSingleDollarVarsMultiWithOverflow(parts[2], callArgs, env, prevDefs, useCLIPlaceholder, depth+1)
+								if bOv {
+									overflowed = true
+									return stickyOverflowResult(j + 1), true
+								}
+								for _, v := range bCands {
 									if !slices.Contains(branchChoices, v) {
 										branchChoices = append(branchChoices, v)
 									}
@@ -12758,7 +12824,7 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 						}
 						appendChoices(branchChoices)
 						if overflowed {
-							return stickyOverflowResult(j + 1)
+							return stickyOverflowResult(j + 1), true
 						}
 					}
 				case "and":
@@ -12785,14 +12851,19 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 							if canShortEmpty {
 								branchChoices = append(branchChoices, "")
 							}
-							for _, v := range substituteFrozenSingleDollarVarsMulti(parts[len(parts)-1], callArgs, env, prevDefs, useCLIPlaceholder, depth+1) {
+							bCands, bOv := substituteFrozenSingleDollarVarsMultiWithOverflow(parts[len(parts)-1], callArgs, env, prevDefs, useCLIPlaceholder, depth+1)
+							if bOv {
+								overflowed = true
+								return stickyOverflowResult(j + 1), true
+							}
+							for _, v := range bCands {
 								if !slices.Contains(branchChoices, v) {
 									branchChoices = append(branchChoices, v)
 								}
 							}
 							appendChoices(branchChoices)
 							if overflowed {
-								return stickyOverflowResult(j + 1)
+								return stickyOverflowResult(j + 1), true
 							}
 						}
 					}
@@ -12802,7 +12873,12 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 						cond := substituteSingleDollarMakeCallArgs(p, callArgs)
 						canBeTruthy, canBeEmpty := evalMakeCondTruthiness(cond, envSlice, env == nil)
 						if canBeTruthy {
-							for _, v := range substituteFrozenSingleDollarVarsMulti(p, callArgs, env, prevDefs, useCLIPlaceholder, depth+1) {
+							bCands, bOv := substituteFrozenSingleDollarVarsMultiWithOverflow(p, callArgs, env, prevDefs, useCLIPlaceholder, depth+1)
+							if bOv {
+								overflowed = true
+								return stickyOverflowResult(j + 1), true
+							}
+							for _, v := range bCands {
 								if !slices.Contains(branchChoices, v) {
 									branchChoices = append(branchChoices, v)
 								}
@@ -12817,7 +12893,7 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 					}
 					appendChoices(branchChoices)
 					if overflowed {
-						return stickyOverflowResult(j + 1)
+						return stickyOverflowResult(j + 1), true
 					}
 				}
 			case hasArgs && head == "value":
@@ -12859,7 +12935,7 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 								if hasLiteral && valLiteral != "" {
 									appendChoices([]string{valLiteral, frozenCLIPlaceholder})
 									if overflowed {
-										return stickyOverflowResult(j + 1)
+										return stickyOverflowResult(j + 1), true
 									}
 								} else {
 									appendStr(frozenCLIPlaceholder)
@@ -12945,15 +13021,15 @@ func substituteFrozenSingleDollarVarsMulti(line string, callArgs []string, env m
 		choices, ovDef := expandVarInFreezeEnv(string(next), line[i:i+2])
 		if ovDef {
 			overflowed = true
-			return stickyOverflowResult(i + 2)
+			return stickyOverflowResult(i + 2), true
 		}
 		appendChoices(choices)
 		i++
 	}
 	if overflowed {
-		return stickyOverflowResult(len(line))
+		return stickyOverflowResult(len(line)), true
 	}
-	return candsStrings()
+	return candsStrings(), false
 }
 
 // expandEvalTemplatePrePassLine models GNU Make's first expansion pass over a
@@ -12967,11 +13043,16 @@ func expandEvalTemplatePrePassLine(rawLine string, callArgs []string, preEnvs []
 }
 
 func expandEvalTemplatePrePassLineFromBranches(rawLine string, callArgs []string, siteBranches []evalBranchSnapshot, preEnvs []makeVarEnv, preDefs map[string]makeTemplateDef, preOv bool) []string {
+	lines, _ := expandEvalTemplatePrePassLineFromBranchesWithOverflow(rawLine, callArgs, siteBranches, preEnvs, preDefs, preOv)
+	return lines
+}
+
+func expandEvalTemplatePrePassLineFromBranchesWithOverflow(rawLine string, callArgs []string, siteBranches []evalBranchSnapshot, preEnvs []makeVarEnv, preDefs map[string]makeTemplateDef, preOv bool) ([]string, bool) {
 	if !hasUnescapedMakeVarRef(rawLine) {
-		return []string{strings.ReplaceAll(rawLine, "$$", "$")}
+		return []string{strings.ReplaceAll(rawLine, "$$", "$")}, false
 	}
 	const frozenCLIPlaceholder = "$(__FROZEN_CLI__)"
-	expandOnce := func(env makeVarEnv, defs map[string]makeTemplateDef, useCLI bool) []string {
+	expandOnce := func(env makeVarEnv, defs map[string]makeTemplateDef, useCLI bool) ([]string, bool) {
 		cands := [][]byte{nil}
 		overflowed := false
 		candsStrings := func() []string {
@@ -13041,7 +13122,7 @@ func expandEvalTemplatePrePassLineFromBranches(rawLine string, callArgs []string
 		}
 		for i := 0; i < len(rawLine); i++ {
 			if overflowed {
-				return stickyOverflow(i)
+				return stickyOverflow(i), true
 			}
 			if rawLine[i] != '$' {
 				litStart := i
@@ -13109,11 +13190,11 @@ func expandEvalTemplatePrePassLineFromBranches(rawLine string, callArgs []string
 								choices, ovDef := expandMakeDefRawLinesMulti(def.rawLines, env, defs, 1)
 								if ovDef {
 									overflowed = true
-									return stickyOverflow(j + 1)
+									return stickyOverflow(j + 1), true
 								}
 								appendChoices(choices)
 								if overflowed {
-									return stickyOverflow(j + 1)
+									return stickyOverflow(j + 1), true
 								}
 							} else {
 								appendStr(frozenCLIPlaceholder)
@@ -13129,9 +13210,14 @@ func expandEvalTemplatePrePassLineFromBranches(rawLine string, callArgs []string
 					// `$(strip $(TARGET))`, `$(call ...)`, `$(if ...)`, etc.)
 					// against pre-eval env before local template assignments execute,
 					// preserving all reachable multi-branch candidates.
-					appendChoices(substituteFrozenSingleDollarVarsMulti(rawTok, callArgs, env, defs, useCLI, 1))
+					subCands, subOv := substituteFrozenSingleDollarVarsMultiWithOverflow(rawTok, callArgs, env, defs, useCLI, 1)
+					if subOv {
+						overflowed = true
+						return stickyOverflow(j + 1), true
+					}
+					appendChoices(subCands)
 					if overflowed {
-						return stickyOverflow(j + 1)
+						return stickyOverflow(j + 1), true
 					}
 				default:
 					appendStr(strings.ReplaceAll(substituteSingleDollarMakeCallArgs(rawTok, callArgs), "$$", "$"))
@@ -13172,22 +13258,31 @@ func expandEvalTemplatePrePassLineFromBranches(rawLine string, callArgs []string
 			i++
 		}
 		if overflowed {
-			return stickyOverflow(len(rawLine))
+			return stickyOverflow(len(rawLine)), true
 		}
-		return candsStrings()
+		return candsStrings(), false
 	}
 	if (len(siteBranches) == 0 && len(preEnvs) == 0) || preOv {
-		return []string{strings.ReplaceAll(substituteSingleDollarMakeCallArgs(rawLine, callArgs), "$$", "$")}
+		return []string{strings.ReplaceAll(substituteSingleDollarMakeCallArgs(rawLine, callArgs), "$$", "$")}, preOv
 	}
 	var out []string
+	anyOverflow := false
 	if len(siteBranches) > 0 {
 		for _, br := range siteBranches {
-			for _, s := range expandOnce(br.env, br.defs, false) {
+			lines0, ov0 := expandOnce(br.env, br.defs, false)
+			if ov0 {
+				anyOverflow = true
+			}
+			for _, s := range lines0 {
 				if s != "" && !slices.Contains(out, s) {
 					out = append(out, s)
 				}
 			}
-			for _, s := range expandOnce(br.env, br.defs, true) {
+			lines1, ov1 := expandOnce(br.env, br.defs, true)
+			if ov1 {
+				anyOverflow = true
+			}
+			for _, s := range lines1 {
 				if s != "" && !slices.Contains(out, s) {
 					out = append(out, s)
 				}
@@ -13195,12 +13290,20 @@ func expandEvalTemplatePrePassLineFromBranches(rawLine string, callArgs []string
 		}
 	} else {
 		for _, env := range preEnvs {
-			for _, s := range expandOnce(env, preDefs, false) {
+			lines0, ov0 := expandOnce(env, preDefs, false)
+			if ov0 {
+				anyOverflow = true
+			}
+			for _, s := range lines0 {
 				if s != "" && !slices.Contains(out, s) {
 					out = append(out, s)
 				}
 			}
-			for _, s := range expandOnce(env, preDefs, true) {
+			lines1, ov1 := expandOnce(env, preDefs, true)
+			if ov1 {
+				anyOverflow = true
+			}
+			for _, s := range lines1 {
 				if s != "" && !slices.Contains(out, s) {
 					out = append(out, s)
 				}
@@ -13208,16 +13311,21 @@ func expandEvalTemplatePrePassLineFromBranches(rawLine string, callArgs []string
 		}
 	}
 	if len(out) == 0 {
-		return []string{strings.ReplaceAll(substituteSingleDollarMakeCallArgs(rawLine, callArgs), "$$", "$")}
+		return []string{strings.ReplaceAll(substituteSingleDollarMakeCallArgs(rawLine, callArgs), "$$", "$")}, anyOverflow
 	}
-	return mergeFrozenRuleHeaderCandidates(out)
+	return mergeFrozenRuleHeaderCandidates(out), anyOverflow
+}
+
+func expandEvalTemplatePrePassForBranchWithOverflow(rawLine string, callArgs []string, env makeVarEnv, defs map[string]makeTemplateDef, preOv bool) ([]string, bool) {
+	if preOv {
+		return []string{strings.ReplaceAll(substituteSingleDollarMakeCallArgs(rawLine, callArgs), "$$", "$")}, true
+	}
+	return expandEvalTemplatePrePassLineFromBranchesWithOverflow(rawLine, callArgs, []evalBranchSnapshot{{env: env, defs: defs}}, nil, nil, false)
 }
 
 func expandEvalTemplatePrePassForBranch(rawLine string, callArgs []string, env makeVarEnv, defs map[string]makeTemplateDef, preOv bool) []string {
-	if preOv {
-		return []string{strings.ReplaceAll(substituteSingleDollarMakeCallArgs(rawLine, callArgs), "$$", "$")}
-	}
-	return expandEvalTemplatePrePassLineFromBranches(rawLine, callArgs, []evalBranchSnapshot{{env: env, defs: defs}}, nil, nil, false)
+	lines, _ := expandEvalTemplatePrePassForBranchWithOverflow(rawLine, callArgs, env, defs, preOv)
+	return lines
 }
 
 // evalBranchSnapshot pairs one consistent branch variable environment with its
@@ -13366,11 +13474,12 @@ func (bt *evalBranchTracker) bindEntryPreState() {
 	}
 }
 
-func (bt *evalBranchTracker) prePassLinesPerBranch(rawLine string, callArgs []string, fromValue bool, siteOv bool) [][]string {
+func (bt *evalBranchTracker) prePassLinesPerBranch(rawLine string, callArgs []string, fromValue bool, siteOv bool) ([][]string, bool) {
 	if len(bt.branches) == 0 {
-		return [][]string{{rawLine}}
+		return [][]string{{rawLine}}, false
 	}
 	perBranch := make([][]string, len(bt.branches))
+	anyOverflow := false
 	for i, br := range bt.branches {
 		if fromValue {
 			perBranch[i] = []string{rawLine}
@@ -13382,9 +13491,13 @@ func (bt *evalBranchTracker) prePassLinesPerBranch(rawLine string, callArgs []st
 			pEnv = br.env
 			pDefs = br.defs
 		}
-		perBranch[i] = expandEvalTemplatePrePassForBranch(rawLine, callArgs, pEnv, pDefs, siteOv)
+		lines, ov := expandEvalTemplatePrePassForBranchWithOverflow(rawLine, callArgs, pEnv, pDefs, siteOv)
+		perBranch[i] = lines
+		if ov {
+			anyOverflow = true
+		}
 	}
-	return perBranch
+	return perBranch, anyOverflow
 }
 
 func flattenEvalBranchPreLines(perBranch [][]string) []string {
@@ -17086,12 +17199,30 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 							}
 							continue
 						}
-						if def.dynamic || def.unresolvedDynamic || def.freezeOverflow || (def.maybeUnresolvedDefine && vt.hasDirectEval["*"]) {
+						if def.unresolvedDynamic || def.freezeOverflow || (def.maybeUnresolvedDefine && vt.hasDirectEval["*"]) {
 							vt.invalidateAllVars()
 							if trackTopBT && !topBT.overflow && !topBT.inDeadBranch() {
 								topBT.invalidateAllVars()
 							}
 							break
+						}
+						if def.dynamic {
+							subCalls, subEvals, stillDyn := resolveTopLevelDynamicTemplateDef(def, c.args, vt.envs, vt.overflow, &vt.steps)
+							if stillDyn {
+								vt.invalidateAllVars()
+								if trackTopBT && !topBT.overflow && !topBT.inDeadBranch() {
+									topBT.invalidateAllVars()
+								}
+								break
+							}
+							for _, eb := range subEvals {
+								vt.applyEvalSideEffectsFromText("$(eval " + eb + ")")
+								if trackTopBT && !topBT.overflow && !topBT.inDeadBranch() {
+									topBT.handleIncludeOrEvalSideEffects("$(eval " + eb + ")")
+								}
+							}
+							q = append(q, subCalls...)
+							continue
 						}
 						for _, eb := range def.singleEvalBodies {
 							vt.applyEvalSideEffectsFromText("$(eval " + eb + ")")
@@ -17157,12 +17288,30 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 					}
 					continue
 				}
-				if def.dynamic || def.unresolvedDynamic || def.freezeOverflow || (def.maybeUnresolvedDefine && vt.hasDirectEval["*"]) {
+				if def.unresolvedDynamic || def.freezeOverflow || (def.maybeUnresolvedDefine && vt.hasDirectEval["*"]) {
 					vt.invalidateAllVars()
 					if trackTopBT && !topBT.overflow && !topBT.inDeadBranch() {
 						topBT.invalidateAllVars()
 					}
 					break
+				}
+				if def.dynamic {
+					subCalls, subEvals, stillDyn := resolveTopLevelDynamicTemplateDef(def, c.args, vt.envs, vt.overflow, &vt.steps)
+					if stillDyn {
+						vt.invalidateAllVars()
+						if trackTopBT && !topBT.overflow && !topBT.inDeadBranch() {
+							topBT.invalidateAllVars()
+						}
+						break
+					}
+					for _, eb := range subEvals {
+						vt.applyEvalSideEffectsFromText("$(eval " + eb + ")")
+						if trackTopBT && !topBT.overflow && !topBT.inDeadBranch() {
+							topBT.handleIncludeOrEvalSideEffects("$(eval " + eb + ")")
+						}
+					}
+					q = append(q, subCalls...)
+					continue
 				}
 				for _, eb := range def.singleEvalBodies {
 					vt.applyEvalSideEffectsFromText("$(eval " + eb + ")")
@@ -17205,7 +17354,10 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 	var bodyOverridesTargetWithBTDepth func(bodyLines []string, callArgs []string, baseBT *evalBranchTracker, siteBranches []evalBranchSnapshot, siteEnvs []makeVarEnv, siteDefs map[string]makeTemplateDef, siteOv bool, checkRecipeOverride, fromValue bool, currentTemplateName string, depth int) bool
 	var evalBodyOverridesWithBTDepth func(eb string, baseBT *evalBranchTracker, siteBranches []evalBranchSnapshot, siteEnvs []makeVarEnv, siteDefs map[string]makeTemplateDef, siteOv bool, checkRecipeOverride bool, depth int) bool
 	var checkBranchCallOverrides func(rc makeTemplateCall, bt *evalBranchTracker, siteDefs map[string]makeTemplateDef, checkRecipeOverride bool, currentTemplateName string, depth int, skipUnchangedOuter bool, visited map[string]bool) bool
-	var anyDefineOverridesAt func(defs map[string]makeTemplateDef, siteBranches []evalBranchSnapshot, siteEnvs []makeVarEnv, siteOv bool, onlyEvalCapable bool, checkRecipeOverride bool) bool
+	var anyDefineOverridesAtDepth func(defs map[string]makeTemplateDef, siteBranches []evalBranchSnapshot, siteEnvs []makeVarEnv, siteOv bool, onlyEvalCapable bool, checkRecipeOverride bool, depth int) bool
+	anyDefineOverridesAt := func(defs map[string]makeTemplateDef, siteBranches []evalBranchSnapshot, siteEnvs []makeVarEnv, siteOv bool, onlyEvalCapable bool, checkRecipeOverride bool) bool {
+		return anyDefineOverridesAtDepth(defs, siteBranches, siteEnvs, siteOv, onlyEvalCapable, checkRecipeOverride, 0)
+	}
 
 	checkBranchCallOverrides = func(rc makeTemplateCall, bt *evalBranchTracker, siteDefs map[string]makeTemplateDef, checkRecipeOverride bool, currentTemplateName string, depth int, skipUnchangedOuter bool, visited map[string]bool) bool {
 		if depth > 8 {
@@ -17300,7 +17452,7 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 								return true
 							}
 						}
-						if ebDyn && anyDefineOverridesAt(siteDefs, brSlice, envSlice, bt.overflow, false, checkRecipeOverride) {
+						if ebDyn && anyDefineOverridesAtDepth(siteDefs, brSlice, envSlice, bt.overflow, false, checkRecipeOverride, depth+1) {
 							return true
 						}
 						for _, ec := range ebCalls {
@@ -17315,7 +17467,7 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 							}
 						}
 					}
-					if ud.dynamic && anyDefineOverridesAt(siteDefs, brSlice, envSlice, bt.overflow, true, checkRecipeOverride) {
+					if ud.dynamic && anyDefineOverridesAtDepth(siteDefs, brSlice, envSlice, bt.overflow, true, checkRecipeOverride, depth+1) {
 						return true
 					}
 					for _, sub := range ud.calls {
@@ -17515,7 +17667,7 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 								return true
 							}
 						}
-						if eDyn && anyDefineOverridesAt(siteDefs, singleBT.branches, singleEnvs, singleBT.overflow, true, checkRecipeOverride) {
+						if eDyn && anyDefineOverridesAtDepth(siteDefs, singleBT.branches, singleEnvs, singleBT.overflow, true, checkRecipeOverride, depth+1) {
 							return true
 						}
 						checkSplicedForCall := func(ctxLine string, callRC makeTemplateCall) bool {
@@ -17744,7 +17896,7 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 									return true
 								}
 							}
-							if mDyn && anyDefineOverridesAt(siteDefs, bt.branches, mEnvs, bt.overflow, !isStandalone, checkRecipeOverride) {
+							if mDyn && anyDefineOverridesAtDepth(siteDefs, bt.branches, mEnvs, bt.overflow, !isStandalone, checkRecipeOverride, depth+1) {
 								return true
 							}
 							for _, rc := range mCalls {
@@ -17803,7 +17955,11 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 			// `$(eval $(TPL))` / `$(eval $(call TPL,...))`, expand single-dollar
 			// refs per paired branch snapshot `(br.preEnv, br.preDefs)` without
 			// cross-pairing sibling branches.
-			perBranchPre := bt.prePassLinesPerBranch(effectiveRawLine, callArgs, fromValue, siteOv)
+			perBranchPre, prePassOv := bt.prePassLinesPerBranch(effectiveRawLine, callArgs, fromValue, siteOv)
+			if prePassOv && !bt.inDeadBranch() {
+				bt.overflow = true
+				bt.invalidateAllVars()
+			}
 			preLines := flattenEvalBranchPreLines(perBranchPre)
 			if bt.handleCondLinePaired(perBranchPre) {
 				if len(preLines) > 0 {
@@ -17877,7 +18033,7 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 								return true
 							}
 						}
-						if rDyn && anyDefineOverridesAt(siteDefs, bt.branches, curEnvsPre, bt.overflow, !isStandalone, checkRecipeOverride) {
+						if rDyn && anyDefineOverridesAtDepth(siteDefs, bt.branches, curEnvsPre, bt.overflow, !isStandalone, checkRecipeOverride, depth+1) {
 							return true
 						}
 						for _, rc := range rCalls {
@@ -18025,9 +18181,12 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 		return evalBodyOverridesWithBTDepth(eb, nil, siteBranches, siteEnvs, siteDefs, siteOv, checkRecipeOverride, 0)
 	}
 
-	anyDefineOverridesAt = func(defs map[string]makeTemplateDef, siteBranches []evalBranchSnapshot, siteEnvs []makeVarEnv, siteOv bool, onlyEvalCapable bool, checkRecipeOverride bool) bool {
+	anyDefineOverridesAtDepth = func(defs map[string]makeTemplateDef, siteBranches []evalBranchSnapshot, siteEnvs []makeVarEnv, siteOv bool, onlyEvalCapable bool, checkRecipeOverride bool, depth int) bool {
+		if depth > 8 {
+			return true
+		}
 		for _, body := range unresolvedRawBodies {
-			if bodyOverridesTarget(body, nil, siteBranches, siteEnvs, defs, siteOv, checkRecipeOverride, false, "") {
+			if bodyOverridesTargetWithBTDepth(body, nil, nil, siteBranches, siteEnvs, defs, siteOv, checkRecipeOverride, false, "", depth+1) {
 				return true
 			}
 		}
@@ -18037,13 +18196,13 @@ func makefileEvaluatedDefineOverridesTargetAfter(makefileText, target string, af
 			}
 			if onlyEvalCapable {
 				for _, eb := range def.singleEvalBodies {
-					if evalBodyOverrides(eb, siteBranches, siteEnvs, defs, siteOv, checkRecipeOverride) {
+					if evalBodyOverridesWithBTDepth(eb, nil, siteBranches, siteEnvs, defs, siteOv, checkRecipeOverride, depth+1) {
 						return true
 					}
 				}
 				continue
 			}
-			if bodyOverridesTarget(def.rawLines, nil, siteBranches, siteEnvs, defs, siteOv, checkRecipeOverride, false, "") {
+			if bodyOverridesTargetWithBTDepth(def.rawLines, nil, nil, siteBranches, siteEnvs, defs, siteOv, checkRecipeOverride, false, "", depth+1) {
 				return true
 			}
 		}
@@ -19287,12 +19446,30 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 							}
 							continue
 						}
-						if def.dynamic || def.unresolvedDynamic || def.freezeOverflow || (def.maybeUnresolvedDefine && t2.hasDirectEval["*"]) {
+						if def.unresolvedDynamic || def.freezeOverflow || (def.maybeUnresolvedDefine && t2.hasDirectEval["*"]) {
 							t2.invalidateAllVars()
 							if trackTopBT && !topBT.overflow && !topBT.inDeadBranch() {
 								topBT.invalidateAllVars()
 							}
 							break
+						}
+						if def.dynamic {
+							subCalls, subEvals, stillDyn := resolveTopLevelDynamicTemplateDef(def, c.args, t2.envs, t2.overflow, &t2.steps)
+							if stillDyn {
+								t2.invalidateAllVars()
+								if trackTopBT && !topBT.overflow && !topBT.inDeadBranch() {
+									topBT.invalidateAllVars()
+								}
+								break
+							}
+							for _, eb := range subEvals {
+								t2.applyEvalSideEffectsFromText("$(eval " + eb + ")")
+								if trackTopBT && !topBT.overflow && !topBT.inDeadBranch() {
+									topBT.handleIncludeOrEvalSideEffects("$(eval " + eb + ")")
+								}
+							}
+							q = append(q, subCalls...)
+							continue
 						}
 						for _, eb := range def.singleEvalBodies {
 							t2.applyEvalSideEffectsFromText("$(eval " + eb + ")")
@@ -19365,12 +19542,30 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 					}
 					continue
 				}
-				if def.dynamic || def.unresolvedDynamic || def.freezeOverflow || (def.maybeUnresolvedDefine && t2.hasDirectEval["*"]) {
+				if def.unresolvedDynamic || def.freezeOverflow || (def.maybeUnresolvedDefine && t2.hasDirectEval["*"]) {
 					t2.invalidateAllVars()
 					if trackTopBT && !topBT.overflow && !topBT.inDeadBranch() {
 						topBT.invalidateAllVars()
 					}
 					break
+				}
+				if def.dynamic {
+					subCalls, subEvals, stillDyn := resolveTopLevelDynamicTemplateDef(def, c.args, t2.envs, t2.overflow, &t2.steps)
+					if stillDyn {
+						t2.invalidateAllVars()
+						if trackTopBT && !topBT.overflow && !topBT.inDeadBranch() {
+							topBT.invalidateAllVars()
+						}
+						break
+					}
+					for _, eb := range subEvals {
+						t2.applyEvalSideEffectsFromText("$(eval " + eb + ")")
+						if trackTopBT && !topBT.overflow && !topBT.inDeadBranch() {
+							topBT.handleIncludeOrEvalSideEffects("$(eval " + eb + ")")
+						}
+					}
+					q = append(q, subCalls...)
+					continue
 				}
 				for _, eb := range def.singleEvalBodies {
 					t2.applyEvalSideEffectsFromText("$(eval " + eb + ")")
@@ -19659,7 +19854,11 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 					}
 					continue
 				}
-				perBranchPre := bt.prePassLinesPerBranch(jl, callArgs, !doPrePass, siteOv)
+				perBranchPre, prePassOv := bt.prePassLinesPerBranch(jl, callArgs, !doPrePass, siteOv)
+				if prePassOv && !bt.inDeadBranch() {
+					bt.overflow = true
+					bt.invalidateAllVars()
+				}
 				preLines := flattenEvalBranchPreLines(perBranchPre)
 				if bt.handleCondLinePaired(perBranchPre) {
 					continue
@@ -21838,7 +22037,12 @@ func makefileSetsGOFLAGSForTargetWithStats(makefileText, target string) (bool, i
 							continue
 						}
 					}
-					perBranchPre := bt.prePassLinesPerBranch(effectiveBodyLine, cur.args, cur.fromValue, siteOv)
+					perBranchPre, prePassOv := bt.prePassLinesPerBranch(effectiveBodyLine, cur.args, cur.fromValue, siteOv)
+					if prePassOv && !bt.inDeadBranch() {
+						bt.overflow = true
+						bt.invalidateAllVars()
+						localMutated = true
+					}
 					preLines := flattenEvalBranchPreLines(perBranchPre)
 					if len(preLines) == 0 {
 						continue
@@ -43188,6 +43392,14 @@ func TestIssue270MakeAndShellEdgeCases(t *testing.T) {
 		if got, ok := makefileTargetRecipeLines(mfLeadingCommentOverrideSafe, "test"); !ok || !makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
 			t.Fatalf("apply_leading_comment_benign_safe false-rejected recipe: ok=%v got=%v", ok, got)
 		}
+		mfTopLevelDynOverrideFullSafe := "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+		if makefileSetsGOFLAGSForTarget(mfTopLevelDynOverrideFullSafe, "test") {
+			t.Fatalf("top_level_dynamic_wrapper_override_full_safe false-rejected GOFLAGS")
+		}
+		mfTopLevelDynOverrideFullRecipeSafe := "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nifdef ENABLE_QUICK\nquick-check:\nendif\n\t@echo NOT_TEST_RECIPE\n"
+		if got, ok := makefileTargetRecipeLines(mfTopLevelDynOverrideFullRecipeSafe, "test"); !ok || !makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+			t.Fatalf("top_level_dynamic_wrapper_override_full_safe false-rejected recipe: ok=%v got=%v", ok, got)
+		}
 
 		// Fail-closed controls: non-override CLI-overridable PROFILE, `override PROFILE := QUICK`,
 		// unresolved conditional PROFILE, and dynamic wrapper invoking an eval-capable target must reject.
@@ -43243,6 +43455,26 @@ func TestIssue270MakeAndShellEdgeCases(t *testing.T) {
 				name: "direct_define_multi_candidate_if_mutates_tgt_goflags",
 				mf:   "override TGT := unused\ndefine FULL_FLAGS\noverride TGT := $(if $(X),unused,test)\nendef\ndefine BODY_SET_TGT\n$(FULL_FLAGS)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY_SET_TGT))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
+			{
+				name: "apply_overflow_64_candidates_mutates_tgt_goflags",
+				mf:   "override TGT := unused\ndefine FULL_FLAGS\nV0 := $(if $(X0),a0,b0)\nV1 := $(if $(X1),a1,b1)\nV2 := $(if $(X2),a2,b2)\nV3 := $(if $(X3),a3,b3)\nV4 := $(if $(X4),a4,b4)\nV5 := $(if $(X5),a5,b5)\nV6 := $(if $(X6),a6,b6)\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "apply_overflow_64_candidates_mutates_tgt_prereq",
+				mf:   "override TGT := unused\ndefine FULL_FLAGS\nV0 := $(if $(X0),a0,b0)\nV1 := $(if $(X1),a1,b1)\nV2 := $(if $(X2),a2,b2)\nV3 := $(if $(X3),a3,b3)\nV4 := $(if $(X4),a4,b4)\nV5 := $(if $(X5),a5,b5)\nV6 := $(if $(X6),a6,b6)\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\n$$(TGT): prep\nendef\n$(eval $(BODY))\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "top_level_dynamic_wrapper_override_quick_clears_guard_reject",
+				mf:   "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := QUICK\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "top_level_dynamic_wrapper_cli_overridable_profile_reject",
+				mf:   "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\nPROFILE := FULL\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "top_level_dynamic_wrapper_override_full_evals_guard_reject",
+				mf:   "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
 		} {
 			if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
 				t.Fatalf("%s failed open (expected GOFLAGS detection)", tc.name)
@@ -43272,6 +43504,10 @@ func TestIssue270MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name: "apply_multi_candidate_if_mutates_tgt_override",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TGT := unused\ndefine FULL_FLAGS\noverride TGT := $(if $(X),unused,test)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): ; @echo HIJACKED\nendef\n$(eval $(BODY_SET_TGT))\n",
+			},
+			{
+				name: "apply_overflow_64_candidates_mutates_tgt_override",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TGT := unused\ndefine FULL_FLAGS\nV0 := $(if $(X0),a0,b0)\nV1 := $(if $(X1),a1,b1)\nV2 := $(if $(X2),a2,b2)\nV3 := $(if $(X3),a3,b3)\nV4 := $(if $(X4),a4,b4)\nV5 := $(if $(X5),a5,b5)\nV6 := $(if $(X6),a6,b6)\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\n$$(TGT): ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
 			},
 		} {
 			if got, _ := makefileTargetRecipeLines(tc.mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
@@ -43535,6 +43771,21 @@ func TestIssue270MakeAndShellEdgeCases(t *testing.T) {
 			{
 				name:    "repo_plus_apply_multi_candidate_if_mutates_tgt_rejected",
 				prepend: "override TGT := unused\ndefine FULL_FLAGS\noverride TGT := $(if $(X),unused,test)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY_SET_TGT\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY_SET_TGT))\n",
+				wantErr: true,
+			},
+			{
+				name:    "repo_plus_apply_overflow_64_candidates_mutates_tgt_rejected",
+				prepend: "override TGT := unused\ndefine FULL_FLAGS\nV0 := $(if $(X0),a0,b0)\nV1 := $(if $(X1),a1,b1)\nV2 := $(if $(X2),a2,b2)\nV3 := $(if $(X3),a3,b3)\nV4 := $(if $(X4),a4,b4)\nV5 := $(if $(X5),a5,b5)\nV6 := $(if $(X6),a6,b6)\noverride TGT := test\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\ndefine BODY\n$(apply)\n$$(TGT): export GOFLAGS := -short\nendef\n$(eval $(BODY))\n",
+				wantErr: true,
+			},
+			{
+				name:    "repo_plus_top_level_dynamic_wrapper_override_full_safe",
+				prepend: "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := FULL\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\n",
+				wantErr: false,
+			},
+			{
+				name:    "repo_plus_top_level_dynamic_wrapper_override_quick_rejected",
+				prepend: "override ENABLE_QUICK := yes\ndefine FULL_FLAGS\nSAFE := 1\nendef\ndefine QUICK_FLAGS\n$(eval override ENABLE_QUICK :=)\nendef\noverride PROFILE := QUICK\napply = $($(PROFILE)_FLAGS)\nDUMMY := $(apply)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\n",
 				wantErr: true,
 			},
 		} {
