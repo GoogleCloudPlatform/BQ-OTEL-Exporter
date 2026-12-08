@@ -19,6 +19,7 @@ import (
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/clientinfo"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 )
@@ -216,7 +217,11 @@ func ReplayBigQuery(ctx context.Context, src BigQuerySource, sink Sink, opts Opt
 	}
 	query, params := quarantineQuery(src.ID(), opts.Filter, cursor)
 
-	hc, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{bigqueryapi.BigqueryScope}, clientOpts...)
+	ua := clientinfo.Agent(clientinfo.ReplayToken, "")
+	httpOpts := make([]option.ClientOption, 0, len(clientOpts)+1)
+	httpOpts = append(httpOpts, option.WithUserAgent(ua))
+	httpOpts = append(httpOpts, clientOpts...)
+	hc, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{bigqueryapi.BigqueryScope}, httpOpts...)
 	if err != nil {
 		return Summary{}, fmt.Errorf("creating BigQuery HTTP client: %w", err)
 	}
@@ -255,6 +260,7 @@ func ReplayBigQuery(ctx context.Context, src BigQuerySource, sink Sink, opts Opt
 			UseLegacySql:    &useLegacySQL,
 			ParameterMode:   "NAMED",
 			QueryParameters: params,
+			Labels:          clientinfo.JobLabels(clientinfo.JobLabelReplay),
 			MaxResults:      pageSize,
 			TimeoutMs:       queryWaitMillis,
 		},

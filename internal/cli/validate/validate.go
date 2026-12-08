@@ -43,6 +43,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/clientinfo"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 )
@@ -304,7 +305,11 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	if err := cfg.normalize(); err != nil {
 		return nil, err
 	}
-	hc, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{bigqueryapi.BigqueryScope}, cfg.ClientOptions...)
+	ua := clientinfo.Agent(clientinfo.ValidateToken, "")
+	httpOpts := make([]option.ClientOption, 0, len(cfg.ClientOptions)+1)
+	httpOpts = append(httpOpts, option.WithUserAgent(ua))
+	httpOpts = append(httpOpts, cfg.ClientOptions...)
+	hc, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{bigqueryapi.BigqueryScope}, httpOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("creating BigQuery HTTP client: %w", err)
 	}
@@ -957,6 +962,7 @@ func (v *validator) checkTVF(ctx context.Context, tvf companionTVF, jobsOK bool)
 func (v *validator) dryRun(ctx context.Context, sql string) (int64, error) {
 	q := v.client.Query(sql)
 	q.DryRun = true
+	q.Labels = clientinfo.JobLabels(clientinfo.JobLabelValidate)
 	if v.location != "" {
 		q.Location = v.location
 	}
@@ -1054,11 +1060,14 @@ func (v *validator) checkStorageWrite(ctx context.Context) {
 		opts = []option.ClientOption{option.WithAuthCredentials(creds)}
 	}
 	// One connection is enough for one call; later options win.
-	opts = append(slices.Clone(opts), option.WithGRPCConnectionPool(1))
+	allOpts := make([]option.ClientOption, 0, len(opts)+2)
+	allOpts = append(allOpts, option.WithUserAgent(clientinfo.Agent(clientinfo.ValidateToken, "")))
+	allOpts = append(allOpts, opts...)
+	allOpts = append(allOpts, option.WithGRPCConnectionPool(1))
 
 	probeCtx, cancel := context.WithTimeout(ctx, v.cfg.ProbeTimeout)
 	defer cancel()
-	client, err := managedwriter.NewClient(probeCtx, v.cfg.Project, opts...)
+	client, err := managedwriter.NewClient(probeCtx, v.cfg.Project, allOpts...)
 	if err != nil {
 		add(StatusFail, "could not create the Storage Write API client: "+err.Error(), unreachableRemediation(v.cfg.Project))
 		return
