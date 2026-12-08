@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -152,8 +154,8 @@ func TestBackfillAttribution_GCSAndStorageWriteWireHeaders(t *testing.T) {
 
 	wantUA := backfillClientAgent()
 	mu.Lock()
-	if !strings.Contains(gotUA, wantUA) {
-		t.Errorf("GCS User-Agent = %q, want substring %q", gotUA, wantUA)
+	if !slices.Contains(strings.Fields(gotUA), wantUA) {
+		t.Errorf("GCS User-Agent = %q, want exact token %q", gotUA, wantUA)
 	}
 	mu.Unlock()
 	if !strings.HasPrefix(wantUA, clientinfo.BackfillToken) {
@@ -166,16 +168,39 @@ func TestBackfillAttribution_GCSAndStorageWriteWireHeaders(t *testing.T) {
 		t.Fatal("expected Storage Write API calls from backfill")
 	}
 	for i, ua := range capture.userAgents {
-		if !strings.Contains(ua, wantUA) {
-			t.Errorf("gRPC call[%d] user-agent = %q, want substring %q", i, ua, wantUA)
+		if !slices.Contains(strings.Fields(ua), wantUA) {
+			t.Errorf("gRPC call[%d] user-agent = %q, want exact token %q", i, ua, wantUA)
 		}
 	}
 	if len(capture.traceIDs) == 0 {
 		t.Fatal("expected non-empty AppendRowsRequest.trace_id from backfill")
 	}
-	wantSuffix := " " + wantUA
-	if !strings.HasPrefix(capture.traceIDs[0], "go-managedwriter:") || !strings.HasSuffix(capture.traceIDs[0], wantSuffix) {
-		t.Errorf("AppendRowsRequest.trace_id = %q, want prefix %q and suffix %q",
-			capture.traceIDs[0], "go-managedwriter:", wantSuffix)
+	wantTraceID := expectedBackfillManagedWriterTraceID(t, wantUA)
+	for i, got := range capture.traceIDs {
+		if got != wantTraceID {
+			t.Errorf("AppendRowsRequest[%d].trace_id = %q, want exact %q", i, got, wantTraceID)
+		}
 	}
+}
+
+func expectedBackfillManagedWriterTraceID(t *testing.T, agent string) string {
+	t.Helper()
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		t.Fatal("debug.ReadBuildInfo unavailable")
+	}
+	for _, dep := range info.Deps {
+		if dep == nil || dep.Path != "cloud.google.com/go/bigquery" {
+			continue
+		}
+		v := dep.Version
+		if dep.Replace != nil && dep.Replace.Version != "" {
+			v = dep.Replace.Version
+		}
+		if v = strings.TrimPrefix(v, "v"); v != "" {
+			return "go-managedwriter:" + v + " " + agent
+		}
+	}
+	t.Fatal("cloud.google.com/go/bigquery dependency not found in build info")
+	return ""
 }
