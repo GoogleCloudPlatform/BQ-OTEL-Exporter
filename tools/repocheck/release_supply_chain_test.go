@@ -21747,7 +21747,10 @@ func checkTestbenchParityWorkflowContractRecursive(raw []byte, loadLocal func(re
 				if inStack[relPath] {
 					return fmt.Errorf("job %s cyclic local reusable workflow reference %q", jobName, jobUses)
 				}
-				if loadLocal != nil && !validated[relPath] {
+				if loadLocal == nil {
+					return fmt.Errorf("job %s local reusable workflow %q requires a local workflow loader", jobName, jobUses)
+				}
+				if !validated[relPath] {
 					inStack[relPath] = true
 					childRaw, err := loadLocal(relPath)
 					if err != nil {
@@ -21941,15 +21944,16 @@ jobs:
 				t.Fatal("expected local reusable workflow with secrets: inherit to be rejected")
 			}
 		})
+		t.Run("nil_loader_local_reusable_workflow_rejected", func(t *testing.T) {
+			if err := checkTestbenchParityWorkflowContractWithLocalLoader([]byte(callerWF), nil); err == nil {
+				t.Fatal("expected local reusable workflow with nil loader to be rejected")
+			}
+		})
 	})
 	for _, tc := range []struct {
 		name string
 		wf   string
 	}{
-		{
-			name: "local_reusable_workflow_allowed",
-			wf:   raw + "\n  reusable:\n    uses: ./.github/workflows/helper.yml\n",
-		},
 		{
 			name: "quoted_persist_credentials_false_allowed",
 			wf:   strings.Replace(raw, "persist-credentials: false", `persist-credentials: "false"`, 1),
@@ -22001,6 +22005,10 @@ jobs:
 				"persist-credentials: true",
 				1,
 			),
+		},
+		{
+			name: "local_reusable_without_loader_rejected",
+			wf:   raw + "\n  reusable:\n    uses: ./.github/workflows/helper.yml\n",
 		},
 		{
 			name: "reusable_workflow_floating_ref_rejected",
