@@ -16173,6 +16173,10 @@ func isRouteVersionSegment(segLow string) bool {
 	return false
 }
 
+// isOrdinaryResourceRouteWord reports whether wordLow is in the closed
+// allowlist of ordinary REST resource nouns permitted to leave a following
+// UUID or hex ID unmasked on explicit 200/201/202/204/304/404 lines. Unknown
+// words fail closed by default; add new benign resource nouns here as needed.
 func isOrdinaryResourceRouteWord(wordLow string) bool {
 	switch wordLow {
 	case "item", "items", "user", "users", "order", "orders", "product", "products",
@@ -16202,6 +16206,9 @@ func isOrdinaryResourceRouteWord(wordLow string) bool {
 	}
 }
 
+// isBenignRouteModifierWord reports whether wordLow is in the closed allowlist
+// of non-secret modifiers permitted alongside an ordinary resource noun in a
+// compound path segment. Unknown words fail closed by default; extend as needed.
 func isBenignRouteModifierWord(wordLow string) bool {
 	switch wordLow {
 	case "s", "r", "go", "api", "public", "active", "default", "all", "by", "sub",
@@ -25340,6 +25347,9 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 	return spans
 }
 
+// isPlainLowercaseProseWord reports whether tok is in the closed allowlist of
+// plain lowercase diagnostic words permitted in unmasked authorization-denial
+// prose. Unknown words fail closed by default; add new benign words as needed.
 func isPlainLowercaseProseWord(tok string) bool {
 	switch tok {
 	case "user", "actor", "caller", "client", "subject", "principal", "account",
@@ -25785,6 +25795,10 @@ func isPureTitlecaseASCIIWord(s string) bool {
 	return true
 }
 
+// isBenignTitlecaseBasicWordLow reports whether low is in the closed allowlist
+// of benign prose nouns allowed after "Basic " in Titlecase diagnostic text
+// (for example, "Basic Authentication"). Unknown words fail closed by default;
+// add new benign nouns here as needed.
 func isBenignTitlecaseBasicWordLow(low string) bool {
 	switch low {
 	case "authentication", "authorization", "overview", "settings", "configuration",
@@ -31397,6 +31411,10 @@ func isSafeShortLowercaseIdentifier(v string) bool {
 	return len(v) < 8 || !isLowerHexToken(v)
 }
 
+// isSafePathErrorTrailingLogfmtKV reports whether a trailing logfmt key=value
+// pair after a credential path error matches the closed allowlist of benign
+// diagnostic fields and value shapes. Unknown keys and values fail closed by
+// default; add new benign metadata fields here as needed.
 func isSafePathErrorTrailingLogfmtKV(k, v string) bool {
 	if v == "" || v[0] == '"' || v[0] == '\'' {
 		return false
