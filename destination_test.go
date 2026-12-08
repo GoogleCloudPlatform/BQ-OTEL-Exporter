@@ -2282,11 +2282,11 @@ func TestClientOptionsSeparateMetadataFromStorageEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(metadataOpts) != 2 {
-		t.Fatalf("metadata options = %d, want configured credential and explicit scope", len(metadataOpts))
+	if len(metadataOpts) != 3 {
+		t.Fatalf("metadata options = %d, want configured credential, explicit scope, and user-agent", len(metadataOpts))
 	}
-	if len(writerOpts) != 8 {
-		t.Fatalf("writer options = %d, want credential, explicit scope, endpoint, transport, multiplexing, default inflight requests/bytes, and pool size", len(writerOpts))
+	if len(writerOpts) != 9 {
+		t.Fatalf("writer options = %d, want credential, explicit scope, endpoint, transport, multiplexing, default inflight requests/bytes, pool size, and user-agent", len(writerOpts))
 	}
 }
 
@@ -2302,8 +2302,8 @@ func TestAuthenticationOptionsApplyScopesToADC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(metadataOpts) != 1 || len(writerOpts) != 5 {
-		t.Fatalf("ADC options metadata=%d writer=%d, want 1 metadata scope and 5 writer options (scope, multiplexing, default inflight requests/bytes, pool)", len(metadataOpts), len(writerOpts))
+	if len(metadataOpts) != 2 || len(writerOpts) != 6 {
+		t.Fatalf("ADC options metadata=%d writer=%d, want 2 metadata options (scope, user-agent) and 6 writer options (scope, multiplexing, default inflight requests/bytes, pool, user-agent)", len(metadataOpts), len(writerOpts))
 	}
 }
 
@@ -2319,8 +2319,8 @@ func TestWriterClientOptionsWithoutAuthenticationSkipAuthOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(opts) != 7 {
-		t.Fatalf("no-auth writer options = %d, want endpoint, transport, WithoutAuthentication, multiplexing, default inflight requests/bytes, and pool size", len(opts))
+	if len(opts) != 8 {
+		t.Fatalf("no-auth writer options = %d, want endpoint, transport, WithoutAuthentication, multiplexing, default inflight requests/bytes, pool size, and user-agent", len(opts))
 	}
 }
 
@@ -2340,9 +2340,9 @@ func TestWriterClientOptionsMultiplexingKeepaliveAndCompression(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 1 ADC scope + 2 default inflight options + 1 keepalive dial option + 1 gzip compressor dial option = 5.
-	if len(opts) != 5 {
-		t.Fatalf("writer options = %d, want 5 (ADC scope, default inflight requests/bytes, keepalive, gzip)", len(opts))
+	// 1 ADC scope + 2 default inflight options + 1 keepalive dial option + 1 gzip compressor dial option + 1 user-agent = 6.
+	if len(opts) != 6 {
+		t.Fatalf("writer options = %d, want 6 (ADC scope, default inflight requests/bytes, keepalive, gzip, user-agent)", len(opts))
 	}
 }
 
@@ -2357,9 +2357,9 @@ func TestWriterClientOptionsStreamPoolUsesDedicatedConnections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 1 ADC scope + 2 default inflight options + 1 gRPC connection pool (max(4,8)=8) = 4 (no WithMultiplexing).
-	if len(opts) != 4 {
-		t.Fatalf("stream pool writer options = %d, want 4 (ADC scope, default inflight requests/bytes, connection pool without multiplexing)", len(opts))
+	// 1 ADC scope + 2 default inflight options + 1 gRPC connection pool (max(4,8)=8) + 1 user-agent = 5 (no WithMultiplexing).
+	if len(opts) != 5 {
+		t.Fatalf("stream pool writer options = %d, want 5 (ADC scope, default inflight requests/bytes, connection pool without multiplexing, user-agent)", len(opts))
 	}
 
 	clientUsesMultiplex := func(t *testing.T, poolSize int) bool {
@@ -3056,12 +3056,12 @@ func TestAuthenticationAndEndpointOptionsSupportEnterpriseCredentials(t *testing
 		if err != nil {
 			t.Fatalf("writerClientOptions failed: %v", err)
 		}
-		// auth: TokenSource + Scopes + QuotaProject + UniverseDomain = 4; metadata adds AdminURL = 5; writer adds URL + transport + multiplexing + inflight requests + inflight bytes + pool = 10.
-		if len(metaOpts) != 5 {
-			t.Errorf("len(metaOpts) = %d, want 5", len(metaOpts))
+		// auth: TokenSource + Scopes + QuotaProject + UniverseDomain = 4; metadata adds AdminURL + UserAgent = 6; writer adds URL + transport + multiplexing + inflight requests + inflight bytes + pool + UserAgent = 11.
+		if len(metaOpts) != 6 {
+			t.Errorf("len(metaOpts) = %d, want 6", len(metaOpts))
 		}
-		if len(writerOpts) != 10 {
-			t.Errorf("len(writerOpts) = %d, want 10", len(writerOpts))
+		if len(writerOpts) != 11 {
+			t.Errorf("len(writerOpts) = %d, want 11", len(writerOpts))
 		}
 	})
 
@@ -3077,8 +3077,8 @@ func TestAuthenticationAndEndpointOptionsSupportEnterpriseCredentials(t *testing
 			if err != nil {
 				t.Fatalf("writerClientOptions failed: %v", err)
 			}
-			if len(opts) != 6 {
-				t.Errorf("len(opts) = %d, want 6 (TokenSource + Scopes + multiplexing + inflight requests + inflight bytes + pool)", len(opts))
+			if len(opts) != 7 {
+				t.Errorf("len(opts) = %d, want 7 (TokenSource + Scopes + multiplexing + inflight requests + inflight bytes + pool + user-agent)", len(opts))
 			}
 		}
 	})

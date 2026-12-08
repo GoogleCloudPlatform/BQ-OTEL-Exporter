@@ -40,6 +40,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"google.golang.org/api/option"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/clientinfo"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 )
@@ -2682,7 +2683,10 @@ func (s *MemorySink) ExportMetrics(_ context.Context, md pmetric.Metrics) error 
 // NewGCSObjectFetcher returns an ObjectFetcher that downloads `gs://bucket/object`
 // URIs over the Google Cloud Storage JSON media API, plus a cleanup function.
 func NewGCSObjectFetcher(ctx context.Context, opts ...option.ClientOption) (ObjectFetcher, func(), error) {
-	client, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{gcsReadOnlyScope}, opts...)
+	allOpts := make([]option.ClientOption, 0, len(opts)+1)
+	allOpts = append(allOpts, option.WithUserAgent(clientinfo.Agent(clientinfo.ReplayToken, "")))
+	allOpts = append(allOpts, opts...)
+	client, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{gcsReadOnlyScope}, allOpts...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating GCS HTTP client: %w", err)
 	}

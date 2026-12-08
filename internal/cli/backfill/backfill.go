@@ -61,6 +61,7 @@ import (
 	"google.golang.org/api/option"
 
 	bqi "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/clientinfo"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/protoenc"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
@@ -99,7 +100,7 @@ const (
 	maxRequestBytes     = 8 << 20
 	maxInflightRequests = 8
 	maxInflightBytes    = 64 << 20
-	writeTraceID        = "otel-bigqueryexporter-backfill"
+	writeTraceID        = clientinfo.BackfillToken
 
 	gcsReadOnlyScope   = "https://www.googleapis.com/auth/devstorage.read_only"
 	defaultGCSEndpoint = "https://storage.googleapis.com"
@@ -623,19 +624,27 @@ type sink struct {
 // observe the client options openSinks passes.
 var newWriteClient = managedwriter.NewClient
 
+func backfillClientAgent() string {
+	return clientinfo.Agent(writeTraceID, "")
+}
+
 // writeClientOptions returns the Storage Write API client options for a
-// stream pool of poolSize. When poolSize is above 1 it puts
-// option.WithGRPCConnectionPool(poolSize) FIRST, ahead of opts, so the pool
-// applies whether opts are the detected default credentials or caller-supplied
-// WriteClientOptions (a custom endpoint, credentials or transport), while a
-// WithGRPCConnectionPool the caller passes explicitly still wins because the
-// later option overrides the earlier one. opts itself is never modified.
+// stream pool of poolSize. It puts option.WithUserAgent (and, when poolSize is
+// above 1, option.WithGRPCConnectionPool) FIRST, ahead of opts, so defaults
+// apply whether opts are the detected default credentials or caller-supplied
+// WriteClientOptions (a custom endpoint, credentials or transport), while an
+// explicit option the caller passes still wins because the later option
+// overrides the earlier one. opts itself is never modified.
 func writeClientOptions(poolSize int, opts []option.ClientOption) []option.ClientOption {
-	if poolSize <= 1 {
-		return opts
+	extra := 1
+	if poolSize > 1 {
+		extra++
 	}
-	out := make([]option.ClientOption, 0, len(opts)+1)
-	out = append(out, option.WithGRPCConnectionPool(poolSize))
+	out := make([]option.ClientOption, 0, len(opts)+extra)
+	out = append(out, option.WithUserAgent(backfillClientAgent()))
+	if poolSize > 1 {
+		out = append(out, option.WithGRPCConnectionPool(poolSize))
+	}
 	return append(out, opts...)
 }
 
@@ -695,7 +704,7 @@ func openSinks(cfg Config) (map[string]*sink, func(), error) {
 				MaxInflightRequests: maxInflightRequests,
 				MaxInflightBytes:    maxInflightBytes,
 				StreamPoolSize:      cfg.StreamPoolSize,
-				TraceID:             writeTraceID,
+				TraceID:             backfillClientAgent(),
 			}),
 		}
 	}
@@ -1284,7 +1293,10 @@ type gcsStore struct {
 }
 
 func newGCSStore(ctx context.Context, cfg Config, opts ...option.ClientOption) (*gcsStore, error) {
-	client, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{gcsReadOnlyScope}, opts...)
+	allOpts := make([]option.ClientOption, 0, len(opts)+1)
+	allOpts = append(allOpts, option.WithUserAgent(backfillClientAgent()))
+	allOpts = append(allOpts, opts...)
+	client, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{gcsReadOnlyScope}, allOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("creating the Cloud Storage client: %w", err)
 	}

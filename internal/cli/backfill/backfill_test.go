@@ -1949,11 +1949,12 @@ func TestBackfillStreamPoolSizeValidationAndRun(t *testing.T) {
 }
 
 // TestWriteClientOptionsAppliesStreamPoolToCallerOptions covers the client
-// options for every combination of pool size and caller options: the pool
-// option comes first, the caller's options follow unchanged and in order (so an
-// explicit caller WithGRPCConnectionPool still wins), and a pool of 1 adds
-// nothing.
+// options for every combination of pool size and caller options: the default
+// user-agent and (for poolSize > 1) pool option come first, the caller's
+// options follow unchanged and in order (so an explicit caller
+// WithGRPCConnectionPool or WithUserAgent still wins).
 func TestWriteClientOptionsAppliesStreamPoolToCallerOptions(t *testing.T) {
+	ua := option.WithUserAgent(backfillClientAgent())
 	endpoint := option.WithEndpoint("localhost:1")
 	noAuth := option.WithoutAuthentication()
 	callerPool := option.WithGRPCConnectionPool(2)
@@ -1963,11 +1964,11 @@ func TestWriteClientOptionsAppliesStreamPoolToCallerOptions(t *testing.T) {
 		opts     []option.ClientOption
 		want     []option.ClientOption
 	}{
-		{"nil options, pool of 1", 1, nil, nil},
-		{"caller options, pool of 1", 1, []option.ClientOption{endpoint, noAuth}, []option.ClientOption{endpoint, noAuth}},
-		{"nil options, pool of 4", 4, nil, []option.ClientOption{option.WithGRPCConnectionPool(4)}},
-		{"caller options, pool of 4", 4, []option.ClientOption{endpoint, noAuth}, []option.ClientOption{option.WithGRPCConnectionPool(4), endpoint, noAuth}},
-		{"explicit caller pool wins", 16, []option.ClientOption{endpoint, callerPool}, []option.ClientOption{option.WithGRPCConnectionPool(16), endpoint, callerPool}},
+		{"nil options, pool of 1", 1, nil, []option.ClientOption{ua}},
+		{"caller options, pool of 1", 1, []option.ClientOption{endpoint, noAuth}, []option.ClientOption{ua, endpoint, noAuth}},
+		{"nil options, pool of 4", 4, nil, []option.ClientOption{ua, option.WithGRPCConnectionPool(4)}},
+		{"caller options, pool of 4", 4, []option.ClientOption{endpoint, noAuth}, []option.ClientOption{ua, option.WithGRPCConnectionPool(4), endpoint, noAuth}},
+		{"explicit caller pool wins", 16, []option.ClientOption{endpoint, callerPool}, []option.ClientOption{ua, option.WithGRPCConnectionPool(16), endpoint, callerPool}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := slices.Clone(tc.opts)
@@ -2017,10 +2018,11 @@ func TestBackfillStreamPoolSizeWithCallerWriteClientOptions(t *testing.T) {
 			if appended != 1 {
 				t.Fatalf("Appended = %d, want 1", appended)
 			}
-			want := callerOpts
+			want := []option.ClientOption{option.WithUserAgent(backfillClientAgent())}
 			if poolSize > 1 {
-				want = append([]option.ClientOption{option.WithGRPCConnectionPool(poolSize)}, callerOpts...)
+				want = append(want, option.WithGRPCConnectionPool(poolSize))
 			}
+			want = append(want, callerOpts...)
 			if !reflect.DeepEqual(got, want) {
 				t.Errorf("Storage Write API client options = %#v, want %#v", got, want)
 			}
