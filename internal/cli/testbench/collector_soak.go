@@ -16065,9 +16065,13 @@ func isCapabilityRouteWord(wordLow string) bool {
 		"grant", "grants", "exchange", "introspect", "revoke", "revocation",
 		"signature", "signatures",
 		"otp", "totp", "hotp", "token", "tokens", "secret", "secrets",
-		"password", "passwords", "key", "keys", "session", "sessions",
+		"password", "passwords", "passwd", "passphrase", "passphrases",
+		"apikey", "apikeys", "privatekey", "privatekeys", "secretkey", "secretkeys",
+		"accesskey", "accesskeys", "clientsecret", "clientsecrets", "bearer",
+		"key", "keys", "session", "sessions",
 		"login", "oauth", "oauth2", "reset", "verify", "verification",
-		"invite", "invitations", "magic",
+		"invite", "invitations", "magic", "magiclink", "magiclinks",
+		"resetlink", "sharelink", "sharelinks", "signedurl", "presignedurl",
 		"download", "downloads", "upload", "uploads", "export", "exports",
 		"signed", "presigned", "share", "shares", "shared", "file", "files",
 		"hook", "hooks", "webhook", "webhooks", "callback", "callbacks",
@@ -16198,13 +16202,28 @@ func isOrdinaryResourceRouteWord(wordLow string) bool {
 	}
 }
 
+func isBenignRouteModifierWord(wordLow string) bool {
+	switch wordLow {
+	case "s", "r", "go", "api", "public", "active", "default", "all", "by", "sub",
+		"meta", "info", "detail", "details", "status", "summary", "history",
+		"settings", "config":
+		return true
+	default:
+		return false
+	}
+}
+
 func isBenignOrdinaryResourceRouteSegment(seg, segLow string) bool {
 	if seg == "" || len(seg) > 64 {
 		return false
 	}
+	if seg[0] == '-' || seg[0] == '_' || seg[len(seg)-1] == '-' || seg[len(seg)-1] == '_' {
+		return false
+	}
 	for i := 0; i < len(seg); i++ {
 		b := seg[i]
-		if !isASCIIAlnum(b) && b != '-' && b != '_' {
+		isLetter := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+		if !isLetter && b != '-' && b != '_' {
 			return false
 		}
 	}
@@ -16212,7 +16231,8 @@ func isBenignOrdinaryResourceRouteSegment(seg, segLow string) bool {
 		return true
 	}
 	var buf [20]byte
-	checkTok := func(start, end int) bool {
+	hasOrdinaryNoun := false
+	validateTok := func(start, end int) bool {
 		n := end - start
 		if n <= 0 || n > len(buf) {
 			return false
@@ -16220,15 +16240,20 @@ func isBenignOrdinaryResourceRouteSegment(seg, segLow string) bool {
 		for k := 0; k < n; k++ {
 			buf[k] = foldASCIILowerByte(seg[start+k])
 		}
-		return isOrdinaryResourceRouteWord(string(buf[:n]))
+		word := string(buf[:n])
+		if isOrdinaryResourceRouteWord(word) {
+			hasOrdinaryNoun = true
+			return true
+		}
+		return isBenignRouteModifierWord(word)
 	}
 	tokStart := -1
 	for i := 0; i < len(seg); i++ {
 		b := seg[i]
 		if b == '-' || b == '_' {
 			if tokStart >= 0 {
-				if checkTok(tokStart, i) {
-					return true
+				if !validateTok(tokStart, i) {
+					return false
 				}
 				tokStart = -1
 			}
@@ -16240,17 +16265,20 @@ func isBenignOrdinaryResourceRouteSegment(seg, segLow string) bool {
 		}
 		if b >= 'A' && b <= 'Z' {
 			prev := seg[i-1]
-			prevLowerOrDigit := (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')
+			prevLower := prev >= 'a' && prev <= 'z'
 			nextLower := i+1 < len(seg) && seg[i+1] >= 'a' && seg[i+1] <= 'z'
-			if prevLowerOrDigit || nextLower {
-				if checkTok(tokStart, i) {
-					return true
+			if prevLower || nextLower {
+				if !validateTok(tokStart, i) {
+					return false
 				}
 				tokStart = i
 			}
 		}
 	}
-	return tokStart >= 0 && checkTok(tokStart, len(seg))
+	if tokStart >= 0 && !validateTok(tokStart, len(seg)) {
+		return false
+	}
+	return hasOrdinaryNoun
 }
 
 func nextNonEmptyPathBaseSeg(path string, from int) string {
@@ -16347,14 +16375,17 @@ func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque, exemp
 					decodedLow = strings.ToLower(decodedSeg)
 				}
 				segBlocked := isSegBlocked != nil && isSegBlocked(i, i+baseEnd)
+				emittedSeg := false
 				if tStart, tEnd, ok := matchTelegramBotTokenSegment(baseSeg); ok {
 					emit(i+tStart, i+tEnd)
+					emittedSeg = true
 				} else if isSensitiveCapabilityActionPathSeg(decodedLow) {
 					sensitiveActionDepth = 3
 					seenCapabilityOrAuthPrefix = true
 				} else if isOpaquePathCapabilitySegmentOnRoute(baseSeg, allowAmbiguousOpaque, onSensitiveRoute) {
 					if !exemptNonAuthBenignID || onSensitiveRoute || !isBenignNonAuthPathResourceID(baseSeg, seenCapabilityOrAuthPrefix, prevResourceSegOK) {
 						emit(i, i+baseEnd)
+						emittedSeg = true
 					}
 				}
 				if !seenCapabilityOrAuthPrefix {
@@ -16367,7 +16398,7 @@ func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque, exemp
 					}
 				}
 				switch {
-				case seenCapabilityOrAuthPrefix || segBlocked || strings.IndexByte(baseSeg, '%') >= 0:
+				case seenCapabilityOrAuthPrefix || emittedSeg || segBlocked || strings.IndexByte(baseSeg, '%') >= 0:
 					prevResourceSegOK = false
 				case isRouteVersionSegment(baseLow):
 					// Preserve positive evidence across an intervening version segment (e.g. /profile/v1/<id>).
