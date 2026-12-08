@@ -9,6 +9,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"runtime/debug"
+	"strings"
 	"testing"
 	"time"
 
@@ -139,4 +141,45 @@ func NewLiveBigQueryAdmin(ctx context.Context, t testing.TB, project, dataset, l
 		t.Fatalf("create dataset %s.%s: %v", project, dataset, err)
 	}
 	return admin
+}
+
+// ExpectedManagedWriterTraceID returns the exact AppendRowsRequest.trace_id
+// string that cloud.google.com/go/bigquery/storage/managedwriter formats for
+// agent ("go-managedwriter:<bq_version> <agent>"), reading the linked
+// cloud.google.com/go/bigquery module version from Go build info so routine
+// dependency bumps do not require updating hardcoded versions. Keep this format
+// aligned with managedwriter's buildTraceID implementation.
+func ExpectedManagedWriterTraceID(t testing.TB, agent string) string {
+	t.Helper()
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		t.Fatal("debug.ReadBuildInfo unavailable")
+	}
+	traceID, err := managedWriterTraceIDFromBuildInfo(info, agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return traceID
+}
+
+func managedWriterTraceIDFromBuildInfo(info *debug.BuildInfo, agent string) (string, error) {
+	if strings.TrimSpace(agent) == "" {
+		return "", fmt.Errorf("managedwriter trace agent must be non-empty")
+	}
+	if info == nil {
+		return "", fmt.Errorf("build info unavailable")
+	}
+	for _, dep := range info.Deps {
+		if dep == nil || dep.Path != "cloud.google.com/go/bigquery" {
+			continue
+		}
+		v := dep.Version
+		if dep.Replace != nil && dep.Replace.Version != "" {
+			v = dep.Replace.Version
+		}
+		if v = strings.TrimPrefix(v, "v"); v != "" {
+			return "go-managedwriter:" + v + " " + agent, nil
+		}
+	}
+	return "", fmt.Errorf("cloud.google.com/go/bigquery dependency not found in build info")
 }

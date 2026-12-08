@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -23,6 +22,7 @@ import (
 	"google.golang.org/grpc/metadata"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/clientinfo"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 )
 
 type captureBackfillWriteServer struct {
@@ -152,15 +152,15 @@ func TestBackfillAttribution_GCSAndStorageWriteWireHeaders(t *testing.T) {
 		t.Fatalf("Append: %v", out.Err)
 	}
 
-	wantUA := backfillClientAgent()
+	wantUA := clientinfo.BackfillToken
+	if modVer := clientinfo.ModuleVersion(); modVer != "" {
+		wantUA = clientinfo.BackfillToken + "/" + modVer
+	}
 	mu.Lock()
 	if !slices.Contains(strings.Fields(gotUA), wantUA) {
 		t.Errorf("GCS User-Agent = %q, want exact token %q", gotUA, wantUA)
 	}
 	mu.Unlock()
-	if !strings.HasPrefix(wantUA, clientinfo.BackfillToken) {
-		t.Errorf("backfillClientAgent() = %q, want prefix %q", wantUA, clientinfo.BackfillToken)
-	}
 
 	capture.mu.Lock()
 	defer capture.mu.Unlock()
@@ -175,32 +175,10 @@ func TestBackfillAttribution_GCSAndStorageWriteWireHeaders(t *testing.T) {
 	if len(capture.traceIDs) == 0 {
 		t.Fatal("expected non-empty AppendRowsRequest.trace_id from backfill")
 	}
-	wantTraceID := expectedBackfillManagedWriterTraceID(t, wantUA)
+	wantTraceID := testsupport.ExpectedManagedWriterTraceID(t, wantUA)
 	for i, got := range capture.traceIDs {
 		if got != wantTraceID {
 			t.Errorf("AppendRowsRequest[%d].trace_id = %q, want exact %q", i, got, wantTraceID)
 		}
 	}
-}
-
-func expectedBackfillManagedWriterTraceID(t *testing.T, agent string) string {
-	t.Helper()
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		t.Fatal("debug.ReadBuildInfo unavailable")
-	}
-	for _, dep := range info.Deps {
-		if dep == nil || dep.Path != "cloud.google.com/go/bigquery" {
-			continue
-		}
-		v := dep.Version
-		if dep.Replace != nil && dep.Replace.Version != "" {
-			v = dep.Replace.Version
-		}
-		if v = strings.TrimPrefix(v, "v"); v != "" {
-			return "go-managedwriter:" + v + " " + agent
-		}
-	}
-	t.Fatal("cloud.google.com/go/bigquery dependency not found in build info")
-	return ""
 }

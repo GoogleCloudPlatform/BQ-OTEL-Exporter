@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -36,6 +35,7 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/clientinfo"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/offload"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 )
 
 type capturedAppend struct {
@@ -163,33 +163,6 @@ func makeMinimalMetricBatch() pmetric.Metrics {
 	return md
 }
 
-// expectedManagedWriterTraceID returns the exact AppendRowsRequest.trace_id
-// string that cloud.google.com/go/bigquery/storage/managedwriter formats for
-// agent ("go-managedwriter:<bq_version> <agent>"), reading the linked
-// cloud.google.com/go/bigquery module version from Go build info so routine
-// dependency bumps do not require updating hardcoded versions.
-func expectedManagedWriterTraceID(t *testing.T, agent string) string {
-	t.Helper()
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		t.Fatal("debug.ReadBuildInfo unavailable")
-	}
-	for _, dep := range info.Deps {
-		if dep == nil || dep.Path != "cloud.google.com/go/bigquery" {
-			continue
-		}
-		v := dep.Version
-		if dep.Replace != nil && dep.Replace.Version != "" {
-			v = dep.Replace.Version
-		}
-		if v = strings.TrimPrefix(v, "v"); v != "" {
-			return "go-managedwriter:" + v + " " + agent
-		}
-	}
-	t.Fatal("cloud.google.com/go/bigquery dependency not found in build info")
-	return ""
-}
-
 func assertWriteCaptureHasAttribution(t *testing.T, capture *captureWriteServer, wantStreamSubstr, wantAgent string) {
 	t.Helper()
 	capture.mu.Lock()
@@ -203,7 +176,7 @@ func assertWriteCaptureHasAttribution(t *testing.T, capture *captureWriteServer,
 	if len(capture.appends) == 0 {
 		t.Fatal("expected at least one AppendRows call")
 	}
-	wantTraceID := expectedManagedWriterTraceID(t, wantAgent)
+	wantTraceID := testsupport.ExpectedManagedWriterTraceID(t, wantAgent)
 	matchedStream := false
 	var gotTraceIDs []string
 	for _, a := range capture.appends {
