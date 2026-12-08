@@ -16042,13 +16042,301 @@ func emitSensitiveMatrixParamSpans(tail string, emit func(relStart, relEnd int))
 	}
 }
 
+func isStrictLowerHexID(s string) bool {
+	if len(s) < 16 || len(s) > 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func isCapabilityRouteWord(wordLow string) bool {
+	switch wordLow {
+	case "auth", "authentication", "authorization", "authorize", "authenticate",
+		"credential", "credentials", "cred", "creds",
+		"jwt", "jwts", "assertion", "assertions", "saml", "oidc", "sso",
+		"cert", "certs", "certificate", "certificates",
+		"consent", "impersonate", "impersonation", "delegation",
+		"grant", "grants", "exchange", "introspect", "revoke", "revocation",
+		"signature", "signatures",
+		"otp", "totp", "hotp", "token", "tokens", "secret", "secrets",
+		"password", "passwords", "passwd", "passphrase", "passphrases",
+		"apikey", "apikeys", "privatekey", "privatekeys", "secretkey", "secretkeys",
+		"accesskey", "accesskeys", "clientsecret", "clientsecrets", "bearer",
+		"key", "keys", "session", "sessions",
+		"login", "oauth", "oauth2", "reset", "verify", "verification",
+		"invite", "invitations", "magic", "magiclink", "magiclinks",
+		"resetlink", "sharelink", "sharelinks", "signedurl", "presignedurl",
+		"download", "downloads", "upload", "uploads", "export", "exports",
+		"signed", "presigned", "share", "shares", "shared", "file", "files",
+		"hook", "hooks", "webhook", "webhooks", "callback", "callbacks",
+		"short":
+		return true
+	default:
+		return false
+	}
+}
+
+func isRouteSegSeparatorByte(b byte) bool {
+	return b == '-' || b == '_' || b == '.' || b == ' ' || b == '/'
+}
+
+func hasCapabilityRouteWordInSegment(decodedSeg string) bool {
+	var buf [20]byte
+	prevWasSingleO := false
+	checkTok := func(start, end int) bool {
+		n := end - start
+		if n <= 0 || n > len(buf) {
+			prevWasSingleO = false
+			return false
+		}
+		for k := 0; k < n; k++ {
+			buf[k] = foldASCIILowerByte(decodedSeg[start+k])
+		}
+		word := string(buf[:n])
+		if isCapabilityRouteWord(word) {
+			return true
+		}
+		if prevWasSingleO && (word == "auth" || word == "auth2") {
+			return true
+		}
+		prevWasSingleO = n == 1 && buf[0] == 'o'
+		return false
+	}
+	tokStart := -1
+	for i := 0; i < len(decodedSeg); i++ {
+		b := decodedSeg[i]
+		if isRouteSegSeparatorByte(b) {
+			if tokStart >= 0 {
+				if checkTok(tokStart, i) {
+					return true
+				}
+				tokStart = -1
+			}
+			prevWasSingleO = false
+			continue
+		}
+		if tokStart < 0 {
+			tokStart = i
+			continue
+		}
+		if b >= 'A' && b <= 'Z' {
+			prev := decodedSeg[i-1]
+			prevLowerOrDigit := (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')
+			nextLower := i+1 < len(decodedSeg) && decodedSeg[i+1] >= 'a' && decodedSeg[i+1] <= 'z'
+			if prevLowerOrDigit || nextLower {
+				if checkTok(tokStart, i) {
+					return true
+				}
+				tokStart = i
+			}
+		}
+	}
+	if tokStart >= 0 && checkTok(tokStart, len(decodedSeg)) {
+		return true
+	}
+	return false
+}
+
+func isRouteVersionSegment(segLow string) bool {
+	if len(segLow) < 2 || len(segLow) > 12 || segLow[0] != 'v' {
+		return false
+	}
+	i := 1
+	digits := 0
+	for i < len(segLow) && segLow[i] >= '0' && segLow[i] <= '9' {
+		digits++
+		i++
+	}
+	if digits == 0 || digits > 2 {
+		return false
+	}
+	if i == len(segLow) {
+		return true
+	}
+	rest := segLow[i:]
+	if rest[0] == '.' {
+		minor := rest[1:]
+		return len(minor) >= 1 && len(minor) <= 2 && isAllASCIIDigitsStr(minor)
+	}
+	for _, stage := range []string{"alpha", "beta"} {
+		if strings.HasPrefix(rest, stage) {
+			tail := rest[len(stage):]
+			return tail == "" || (len(tail) <= 2 && isAllASCIIDigitsStr(tail))
+		}
+	}
+	return false
+}
+
+func isOrdinaryResourceRouteWord(wordLow string) bool {
+	switch wordLow {
+	case "item", "items", "user", "users", "order", "orders", "product", "products",
+		"record", "records", "event", "events", "job", "jobs", "task", "tasks",
+		"run", "runs", "build", "builds", "project", "projects",
+		"dataset", "datasets", "table", "tables", "row", "rows", "query", "queries",
+		"pipeline", "pipelines", "stream", "streams", "trace", "traces",
+		"span", "spans", "log", "logs", "metric", "metrics", "batch", "batches",
+		"deployment", "deployments", "release", "releases", "cluster", "clusters",
+		"node", "nodes", "pod", "pods", "service", "services", "instance", "instances",
+		"workspace", "workspaces", "org", "orgs", "organization", "organizations",
+		"tenant", "tenants", "team", "teams", "group", "groups", "member", "members",
+		"profile", "profiles", "list", "lists", "dashboard", "dashboards",
+		"alert", "alerts", "incident", "incidents", "ticket", "tickets",
+		"issue", "issues", "pull", "pulls", "commit", "commits",
+		"repo", "repos", "repository", "repositories", "package", "packages",
+		"object", "objects", "entity", "entities", "resource", "resources",
+		"collection", "collections", "entry", "entries", "page", "pages",
+		"post", "posts", "comment", "comments", "message", "messages",
+		"thread", "threads", "channel", "channels", "notification", "notifications",
+		"customer", "customers", "subscription", "subscriptions", "plan", "plans",
+		"catalog", "catalogs", "inventory", "widget", "widgets",
+		"book", "books", "article", "articles", "filetype", "filetypes":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBenignRouteModifierWord(wordLow string) bool {
+	switch wordLow {
+	case "s", "r", "go", "api", "public", "active", "default", "all", "by", "sub",
+		"meta", "info", "detail", "details", "status", "summary", "history",
+		"settings", "config":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBenignOrdinaryResourceRouteSegment(seg, segLow string) bool {
+	if seg == "" || len(seg) > 64 {
+		return false
+	}
+	if seg[0] == '-' || seg[0] == '_' || seg[len(seg)-1] == '-' || seg[len(seg)-1] == '_' {
+		return false
+	}
+	for i := 0; i < len(seg); i++ {
+		b := seg[i]
+		isLetter := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+		if !isLetter && b != '-' && b != '_' {
+			return false
+		}
+	}
+	if isOrdinaryResourceRouteWord(segLow) {
+		return true
+	}
+	var buf [20]byte
+	hasOrdinaryNoun := false
+	validateTok := func(start, end int) bool {
+		n := end - start
+		if n <= 0 || n > len(buf) {
+			return false
+		}
+		for k := 0; k < n; k++ {
+			buf[k] = foldASCIILowerByte(seg[start+k])
+		}
+		word := string(buf[:n])
+		if isOrdinaryResourceRouteWord(word) {
+			hasOrdinaryNoun = true
+			return true
+		}
+		return isBenignRouteModifierWord(word)
+	}
+	tokStart := -1
+	for i := 0; i < len(seg); i++ {
+		b := seg[i]
+		if b == '-' || b == '_' {
+			if tokStart >= 0 {
+				if !validateTok(tokStart, i) {
+					return false
+				}
+				tokStart = -1
+			}
+			continue
+		}
+		if tokStart < 0 {
+			tokStart = i
+			continue
+		}
+		if b >= 'A' && b <= 'Z' {
+			prev := seg[i-1]
+			prevLower := prev >= 'a' && prev <= 'z'
+			nextLower := i+1 < len(seg) && seg[i+1] >= 'a' && seg[i+1] <= 'z'
+			if prevLower || nextLower {
+				if !validateTok(tokStart, i) {
+					return false
+				}
+				tokStart = i
+			}
+		}
+	}
+	if tokStart >= 0 && !validateTok(tokStart, len(seg)) {
+		return false
+	}
+	return hasOrdinaryNoun
+}
+
+func nextNonEmptyPathBaseSeg(path string, from int) string {
+	for i := from; i < len(path); {
+		for i < len(path) && path[i] == '/' {
+			i++
+		}
+		if i >= len(path) {
+			return ""
+		}
+		j := i
+		for j < len(path) && path[j] != '/' {
+			j++
+		}
+		seg := path[i:j]
+		if semi := findMatrixParamStart(seg); semi >= 0 {
+			seg = seg[:semi]
+		}
+		if seg != "" {
+			return seg
+		}
+		i = j + 1
+	}
+	return ""
+}
+
+func isSensitiveOrCapabilityRouteSegmentAt(decodedSeg, decodedLow string, segIdx int, nextSeg string) bool {
+	if decodedLow == "s" || decodedLow == "r" {
+		return true
+	}
+	if decodedLow == "go" {
+		if segIdx == 0 || nextSeg == "" {
+			return true
+		}
+		return isOpaquePathCapabilitySegmentOnRoute(nextSeg, true, false) ||
+			isStandardUUIDLower(strings.ToLower(nextSeg)) ||
+			isStrictLowerHexID(nextSeg)
+	}
+	if isCapabilityRouteWord(decodedLow) {
+		return true
+	}
+	return hasCapabilityRouteWordInSegment(decodedSeg)
+}
+
+func isBenignNonAuthPathResourceID(seg string, seenCapabilityOrAuthPrefix, prevResourceSegOK bool) bool {
+	if seenCapabilityOrAuthPrefix || !prevResourceSegOK {
+		return false
+	}
+	return isStandardUUIDLower(strings.ToLower(seg)) || isStrictLowerHexID(seg)
+}
+
 // emitSensitiveURLPathSpans emits redaction spans (relative to path) for
 // provider-scoped webhook/heartbeat URLs, Telegram /bot<digits>:<token> paths,
 // explicit secret-prefixed/JWT segments, and—when allowAmbiguousOpaque is true
 // (e.g. authorization/401/403/credential-diagnostic context)—ambiguous opaque
 // capability segments (UUIDs, >=16-char hex, >=16-char mixed/Base64URL tokens)
 // while keeping ordinary 200 OK REST/OTel trace/UUID routes intact.
-func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque bool, emit func(relStart, relEnd int)) {
+func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque, exemptNonAuthBenignID bool, isSegBlocked func(relStart, relEnd int) bool, emit func(relStart, relEnd int)) {
 	if rStart, rEnd, ok := secretWebhookPathRedactSpan(hostLow, path); ok {
 		emit(rStart, rEnd)
 		return
@@ -16057,6 +16345,9 @@ func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque bool, 
 		return
 	}
 	sensitiveActionDepth := 0
+	seenCapabilityOrAuthPrefix := false
+	prevResourceSegOK := false
+	segIdx := 0
 	for i := 1; i < len(path); {
 		j := i
 		for j < len(path) && path[j] != '/' {
@@ -16077,13 +16368,44 @@ func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque bool, 
 				if sensitiveActionDepth > 0 {
 					sensitiveActionDepth--
 				}
+				baseLow := strings.ToLower(baseSeg)
+				decodedSeg := decodePercentASCIIKey(baseSeg)
+				decodedLow := baseLow
+				if decodedSeg != baseSeg {
+					decodedLow = strings.ToLower(decodedSeg)
+				}
+				segBlocked := isSegBlocked != nil && isSegBlocked(i, i+baseEnd)
+				emittedSeg := false
 				if tStart, tEnd, ok := matchTelegramBotTokenSegment(baseSeg); ok {
 					emit(i+tStart, i+tEnd)
-				} else if isSensitiveCapabilityActionPathSeg(strings.ToLower(baseSeg)) {
+					emittedSeg = true
+				} else if isSensitiveCapabilityActionPathSeg(decodedLow) {
 					sensitiveActionDepth = 3
+					seenCapabilityOrAuthPrefix = true
 				} else if isOpaquePathCapabilitySegmentOnRoute(baseSeg, allowAmbiguousOpaque, onSensitiveRoute) {
-					emit(i, i+baseEnd)
+					if !exemptNonAuthBenignID || onSensitiveRoute || !isBenignNonAuthPathResourceID(baseSeg, seenCapabilityOrAuthPrefix, prevResourceSegOK) {
+						emit(i, i+baseEnd)
+						emittedSeg = true
+					}
 				}
+				if !seenCapabilityOrAuthPrefix {
+					nextSeg := ""
+					if decodedLow == "go" && segIdx > 0 {
+						nextSeg = nextNonEmptyPathBaseSeg(path, j+1)
+					}
+					if isSensitiveOrCapabilityRouteSegmentAt(decodedSeg, decodedLow, segIdx, nextSeg) {
+						seenCapabilityOrAuthPrefix = true
+					}
+				}
+				switch {
+				case seenCapabilityOrAuthPrefix || emittedSeg || segBlocked || strings.IndexByte(baseSeg, '%') >= 0:
+					prevResourceSegOK = false
+				case isRouteVersionSegment(baseLow):
+					// Preserve positive evidence across an intervening version segment (e.g. /profile/v1/<id>).
+				default:
+					prevResourceSegOK = isBenignOrdinaryResourceRouteSegment(baseSeg, baseLow)
+				}
+				segIdx++
 			}
 		}
 		i = j + 1
@@ -16219,10 +16541,40 @@ func appendSensitiveWebhookURLPathSpans(val string, baseOff int, appendSpan func
 }
 
 func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendSpan func(start, end int), enclosingQuote byte, allowAmbiguousOpaque bool) {
+	appendSensitiveWebhookURLPathSpansWithExempt(val, baseOff, appendSpan, enclosingQuote, allowAmbiguousOpaque, false, nil)
+}
+
+func appendSensitiveWebhookURLPathSpansWithExempt(val string, baseOff int, appendSpan func(start, end int), enclosingQuote byte, allowAmbiguousOpaque, exemptNonAuthBenignID bool, blockedMasks []diagSpan) {
 	if strings.IndexByte(val, '/') < 0 {
 		return
 	}
 	norm, idxMap := normalizeJSONEscapedSlashesWithMap(val)
+	var isNormRangeBlocked func(nStart, nEnd int) bool
+	if len(blockedMasks) > 0 {
+		isNormRangeBlocked = func(nStart, nEnd int) bool {
+			if nEnd <= nStart {
+				return false
+			}
+			origStart := nStart
+			origEnd := nEnd
+			if idxMap != nil {
+				origStart = idxMap[nStart]
+				origEnd = idxMap[nEnd]
+			}
+			return isRangeOverlappedBySortedMasks(baseOff+origStart, baseOff+origEnd, blockedMasks)
+		}
+	}
+	makeSegBlocked := func(normBase, leadingSlash int) func(relStart, relEnd int) bool {
+		if isNormRangeBlocked == nil {
+			return nil
+		}
+		return func(relStart, relEnd int) bool {
+			if relStart < leadingSlash || relEnd <= relStart {
+				return false
+			}
+			return isNormRangeBlocked(normBase+relStart-leadingSlash, normBase+relEnd-leadingSlash)
+		}
+	}
 	emitMapped := func(nStart, nEnd int) {
 		if nEnd <= nStart {
 			return
@@ -16415,7 +16767,7 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 			if hostEnd < len(norm) && norm[hostEnd] == '/' {
 				pathStart := hostEnd
 				urlEnd = scanPathEnd(norm, pathStart, tokenOpenQuote, wrappedInParen)
-				emitSensitiveURLPathSpans(hostLow, norm[pathStart:urlEnd], allowAmbiguousOpaque, func(rStart, rEnd int) {
+				emitSensitiveURLPathSpans(hostLow, norm[pathStart:urlEnd], allowAmbiguousOpaque, exemptNonAuthBenignID, makeSegBlocked(pathStart, 0), func(rStart, rEnd int) {
 					emitMapped(pathStart+rStart, pathStart+rEnd)
 				})
 			}
@@ -16462,7 +16814,7 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 					fragRouteStart := fragStart + bangLen
 					if fragRouteStart < len(norm) && norm[fragRouteStart] == '/' {
 						fragRouteEnd := scanPathEnd(norm, fragRouteStart, tokenOpenQuote, wrappedInParen)
-						emitSensitiveURLPathSpans(hostLow, norm[fragRouteStart:fragRouteEnd], allowAmbiguousOpaque, func(rStart, rEnd int) {
+						emitSensitiveURLPathSpans(hostLow, norm[fragRouteStart:fragRouteEnd], allowAmbiguousOpaque, exemptNonAuthBenignID, makeSegBlocked(fragRouteStart, 0), func(rStart, rEnd int) {
 							emitMapped(fragRouteStart+rStart, fragRouteStart+rEnd)
 						})
 						urlEnd = fragRouteEnd
@@ -16470,7 +16822,7 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 						fragRouteEnd := scanPathEnd(norm, fragRouteStart, tokenOpenQuote, wrappedInParen)
 						rawRoute := norm[fragRouteStart:fragRouteEnd]
 						if strings.IndexByte(rawRoute, '/') > 0 {
-							emitSensitiveURLPathSpans(hostLow, "/"+rawRoute, allowAmbiguousOpaque, func(rStart, rEnd int) {
+							emitSensitiveURLPathSpans(hostLow, "/"+rawRoute, allowAmbiguousOpaque, exemptNonAuthBenignID, makeSegBlocked(fragRouteStart, 1), func(rStart, rEnd int) {
 								if rStart >= 1 && rEnd > rStart {
 									emitMapped(fragRouteStart+rStart-1, fragRouteStart+rEnd-1)
 								}
@@ -16545,7 +16897,7 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 			tokenOpenQuote := enclosingQuote
 			wrappedInParen := false
 			urlEnd := scanPathEnd(norm, hashBangRouteStart, tokenOpenQuote, wrappedInParen)
-			emitSensitiveURLPathSpans("", "/"+norm[hashBangRouteStart:urlEnd], allowAmbiguousOpaque, func(rStart, rEnd int) {
+			emitSensitiveURLPathSpans("", "/"+norm[hashBangRouteStart:urlEnd], allowAmbiguousOpaque, exemptNonAuthBenignID, makeSegBlocked(hashBangRouteStart, 1), func(rStart, rEnd int) {
 				if rStart >= 1 && rEnd > rStart {
 					emitMapped(hashBangRouteStart+rStart-1, hashBangRouteStart+rEnd-1)
 				}
@@ -16571,7 +16923,7 @@ func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendS
 			}
 		}
 		urlEnd := scanPathEnd(norm, pathStart, tokenOpenQuote, wrappedInParen)
-		emitSensitiveURLPathSpans("", norm[pathStart:urlEnd], allowAmbiguousOpaque, func(rStart, rEnd int) {
+		emitSensitiveURLPathSpans("", norm[pathStart:urlEnd], allowAmbiguousOpaque, exemptNonAuthBenignID, makeSegBlocked(pathStart, 0), func(rStart, rEnd int) {
 			emitMapped(pathStart+rStart, pathStart+rEnd)
 		})
 		pos = max(pos, urlEnd)
@@ -17327,7 +17679,7 @@ func collectFoldedAuthHeaderBearerSpansWithMode(line string, baseOff int, allowP
 							schemeLow := strings.ToLower(scheme)
 							shouldRedact := vEnd > schemeEnd && shouldRedactColonHTTPAuthPayloadForScheme(line[:eol], schemeLow, schemeEnd, vEnd, isKnown, sawAuthParam, tokenCount)
 							if !shouldRedact && !isKnown && !sawAuthParam && vEnd > schemeEnd {
-								if trailEnd, ok := scanTrailingCredentialAfterSafeAuthToken(line[:eol], vEnd); ok {
+								if trailEnd, ok := scanTrailingCredentialAfterSafeAuthToken(line[:eol], vEnd, isNonAuthSchemeProseWord(schemeLow)); ok {
 									vEnd = trailEnd
 									shouldRedact = true
 								}
@@ -21244,7 +21596,7 @@ type logfmtCredEvalState struct {
 	authCapCtx             int8 // 0=uncomputed, 1=false, 2=true
 	digestAuthCtx          int8 // 0=uncomputed, 1=false, 2=true
 	semiConnRunsComputed   bool
-	semiConnRuns           [][2]int
+	semiConnRuns           []anchoredSemiConnRun
 	lastKeyValid           bool
 	lastKey                string
 	lastKeyClass           logfmtKeyClassFlags
@@ -21262,24 +21614,47 @@ func (s *logfmtCredEvalState) hasDigestAuthContext() bool {
 	return s.digestAuthCtx == 2
 }
 
+type semiConnRunMatch uint8
+
+const (
+	semiConnRunNone semiConnRunMatch = iota
+	semiConnRunAnchored
+	semiConnRunDisputedPostAnchor
+)
+
+func classifyPosInAnchoredSemiConnRuns(runs []anchoredSemiConnRun, pos int) semiConnRunMatch {
+	if len(runs) == 0 {
+		return semiConnRunNone
+	}
+	idx, found := slices.BinarySearchFunc(runs, pos, func(r anchoredSemiConnRun, target int) int {
+		if r.end <= target {
+			return -1
+		}
+		if r.start > target {
+			return 1
+		}
+		return 0
+	})
+	if !found {
+		return semiConnRunNone
+	}
+	r := runs[idx]
+	// Anchor evidence or an earlier ';'-delimited segment before pos in the same
+	// ';'-run confirms a connection string. When pos starts the run and the only
+	// anchor appears after pos (in the disputed tail), allow it only on
+	// standalone connection-string lines without surrounding space-separated logfmt fields.
+	if r.firstAnchorStart < pos || pos > r.start || r.standalone {
+		return semiConnRunAnchored
+	}
+	return semiConnRunDisputedPostAnchor
+}
+
 func (s *logfmtCredEvalState) inSemicolonConnStringRun(pos int) bool {
 	if !s.semiConnRunsComputed {
 		s.semiConnRuns = collectAnchoredSemicolonConnStringRuns(s.line)
 		s.semiConnRunsComputed = true
 	}
-	if len(s.semiConnRuns) == 0 {
-		return false
-	}
-	_, found := slices.BinarySearchFunc(s.semiConnRuns, pos, func(r [2]int, target int) int {
-		if r[1] <= target {
-			return -1
-		}
-		if r[0] > target {
-			return 1
-		}
-		return 0
-	})
-	return found
+	return classifyPosInAnchoredSemiConnRuns(s.semiConnRuns, pos) == semiConnRunAnchored
 }
 
 func hasLineDigestAuthContext(line string) bool {
@@ -23102,13 +23477,38 @@ func matchCredentialParenthesizedAuthProse(s string, openParenIdx int) (int, boo
 	return 0, false
 }
 
-func scanTrailingCredentialAfterSafeAuthToken(s string, startPos int) (int, bool) {
+func prevWordLowBefore(s string, pos int) string {
+	end := min(pos, len(s))
+	for end > 0 && (s[end-1] == '.' || s[end-1] == ',' || s[end-1] == ';' || s[end-1] == '!' || s[end-1] == '?') {
+		end--
+	}
+	start := end
+	for start > 0 && ((s[start-1] >= 'a' && s[start-1] <= 'z') || (s[start-1] >= 'A' && s[start-1] <= 'Z')) {
+		start--
+	}
+	if start == end {
+		return ""
+	}
+	if start > 0 {
+		prev := s[start-1]
+		if prev != ' ' && prev != '\t' && prev != '=' && prev != ':' && prev != ',' && prev != '(' && prev != '"' && prev != '\'' {
+			return ""
+		}
+	}
+	return strings.ToLower(s[start:end])
+}
+
+func scanTrailingCredentialAfterSafeAuthToken(s string, startPos int, allowDenialResourceID bool) (int, bool) {
 	const (
 		maxInterveningProseWords = 8
 		maxPrefixScanBytes       = 512
 	)
 	proseWords := 0
 	pos := startPos
+	prevWordLow := ""
+	if allowDenialResourceID {
+		prevWordLow = prevWordLowBefore(s, startPos)
+	}
 	prefixLimit := min(len(s), startPos+maxPrefixScanBytes)
 	for pos < len(s) {
 		for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
@@ -23127,6 +23527,7 @@ func scanTrailingCredentialAfterSafeAuthToken(s string, startPos int) (int, bool
 				if proseWords >= maxInterveningProseWords {
 					break
 				}
+				prevWordLow = ""
 				pos = nextPos
 				continue
 			}
@@ -23195,15 +23596,16 @@ func scanTrailingCredentialAfterSafeAuthToken(s string, startPos int) (int, bool
 			break
 		}
 		tok := s[tokStart:tokEnd]
-		if looksLikeStrongProseSchemeCredentialToken(tok) {
+		tokTrimmed := strings.TrimRight(tok, ".,;!?")
+		tokLow := strings.ToLower(tokTrimmed)
+		isSafeResourceID := allowDenialResourceID && isAuthDenialResourceNounLow(prevWordLow) && isSafeAuthDenialResourceID(tokTrimmed)
+		if !isSafeResourceID && looksLikeStrongProseSchemeCredentialToken(tok) {
 			return tokEnd, true
 		}
 		if j > prefixLimit {
 			break
 		}
-		tokTrimmed := strings.TrimRight(tok, ".,;!?")
-		tokLow := strings.ToLower(tokTrimmed)
-		isProse := isSafeUnknownSchemeStatusOrProseToken(tokLow) || isNonAuthSchemeProseWord(tokLow) ||
+		isProse := isSafeResourceID || isSafeUnknownSchemeStatusOrProseToken(tokLow) || isNonAuthSchemeProseWord(tokLow) ||
 			isVersionedServiceIdentifier(tokTrimmed) || isDiagnosticEndpointOrAddrPort(tokTrimmed) ||
 			isBenignDiagnosticURLPathToken(tokTrimmed)
 		if !isProse && len(tokLow) > 0 && len(tokLow) <= 20 {
@@ -23223,6 +23625,7 @@ func scanTrailingCredentialAfterSafeAuthToken(s string, startPos int) (int, bool
 		if proseWords >= maxInterveningProseWords {
 			break
 		}
+		prevWordLow = tokLow
 		pos = j
 	}
 	return 0, false
@@ -24613,17 +25016,18 @@ func collectHTTPAuthSchemeSpanInSubSliceWithMeta(sub string, baseOff int, stopAt
 	if firstTokEnd < len(sub) && sub[firstTokEnd] == ',' {
 		firstTokEnd++
 	}
+	schemeLow := strings.ToLower(scheme)
 	vEnd, _, _, sawAuthParam, tokenCount, endedInQuote := scanHTTPAuthSchemePayloadEndWithMetaMode(sub, schemeStart, firstTokEnd, true)
-	shouldRedact := vEnd > schemeEnd && shouldRedactColonHTTPAuthPayloadForScheme(sub, strings.ToLower(scheme), schemeEnd, vEnd, isKnownScheme, sawAuthParam, tokenCount)
+	shouldRedact := vEnd > schemeEnd && shouldRedactColonHTTPAuthPayloadForScheme(sub, schemeLow, schemeEnd, vEnd, isKnownScheme, sawAuthParam, tokenCount)
 	if !shouldRedact && !isKnownScheme && vEnd == schemeEnd &&
-		(strings.ContainsAny(scheme, "0123456789_=+/.") || hasSecretTokenPrefix(strings.ToLower(scheme))) &&
+		(strings.ContainsAny(scheme, "0123456789_=+/.") || hasSecretTokenPrefix(schemeLow)) &&
 		looksLikeStrongProseSchemeCredentialToken(scheme) {
 		shouldRedact = true
 	}
 	if !shouldRedact && !isKnownScheme && !sawAuthParam && vEnd > schemeEnd {
 		firstTok := strings.TrimSpace(strings.TrimLeft(sub[schemeEnd:vEnd], " \t,"))
 		if !stopAtKnownScheme || !isHTTPAuthSchemeToken(firstTok) {
-			if trailEnd, ok := scanTrailingCredentialAfterSafeAuthToken(sub, vEnd); ok {
+			if trailEnd, ok := scanTrailingCredentialAfterSafeAuthToken(sub, vEnd, isNonAuthSchemeProseWord(schemeLow)); ok {
 				vEnd = trailEnd
 				shouldRedact = true
 			}
@@ -24936,6 +25340,211 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 	return spans
 }
 
+func isPlainLowercaseProseWord(tok string) bool {
+	switch tok {
+	case "user", "actor", "caller", "client", "subject", "principal", "account",
+		"request", "action", "access", "permission", "permissions",
+		"scope", "scopes", "role", "roles", "policy", "policies", "binding", "bindings",
+		"not", "no", "is", "was", "are", "be", "to", "for", "by", "from",
+		"on", "in", "of", "with", "without", "via", "as", "at", "or", "and", "the", "a", "an",
+		"because", "due", "that", "this", "when", "while", "after", "before", "during",
+		"under", "over", "into", "onto", "out", "off", "up", "down",
+		"missing", "required", "insufficient", "invalid", "expired", "revoked",
+		"disabled", "blocked", "denied", "rejected", "refused", "forbidden",
+		"unauthorized", "unauthenticated", "permitted", "allowed", "granted",
+		"matched", "found", "present", "provided", "given", "verified", "valid",
+		"failed", "failure", "error", "reason", "status", "code", "check", "checks", "rule",
+		"resource", "endpoint", "method", "operation", "project", "dataset", "table",
+		"bigquery", "service", "services", "iam", "gcp", "api", "rpc", "grpc", "http",
+		"server", "backend", "collector", "exporter", "pipeline", "context", "identity",
+		"member", "group", "org", "organization", "folder", "bucket", "object",
+		"topic", "subscription", "location", "region", "zone", "quota", "limit", "rate",
+		"timeout", "unavailable", "internal", "unknown", "already", "exists", "empty",
+		"malformed", "mismatch", "unsupported", "deprecated",
+		"job", "query", "read", "write", "create", "update", "delete", "list", "get",
+		"use", "using", "accessing", "key", "keys",
+		"run", "call", "invoke", "connect", "stream", "export", "ingest", "storage",
+		"returned", "return", "returns", "received", "exceeded",
+		"lacks", "has", "have", "does", "did", "cannot", "can", "must", "should", "may", "unable":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSafeStatusOrRetryDigits(s string) bool {
+	if len(s) == 0 || !isAllASCIIDigitsStr(s) {
+		return false
+	}
+	if len(s) > 1 && s[0] == '0' {
+		return false
+	}
+	return len(s) <= 2 || (len(s) == 3 && s[0] >= '1' && s[0] <= '5')
+}
+
+func isSafeAuthDenialProseToken(tok string) bool {
+	if isPlainLowercaseProseWord(tok) {
+		return true
+	}
+	switch tok {
+	case "IAM", "GCP", "API", "RPC", "GRPC", "HTTP", "HTTPS", "SQL", "RBAC", "ACL", "BQ":
+		return true
+	}
+	return isSafeStatusOrRetryDigits(tok)
+}
+
+func hasFollowingPlainLowercaseProseWord(line string, after int) bool {
+	p := after
+	for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
+		p++
+	}
+	if p == after || p >= len(line) || isTrailingLineCR(line, p) {
+		return false
+	}
+	if looksLikeFollowingLogfmtKV(line, p) || startsWithBareHTTPMethodPath(line, p) {
+		return false
+	}
+	end := p
+	for end < len(line) && line[end] != ' ' && line[end] != '\t' && line[end] != '"' && line[end] != '\'' &&
+		line[end] != '\\' && line[end] != ')' && line[end] != '}' && line[end] != ']' && !isTrailingLineCR(line, end) {
+		end++
+	}
+	if end <= p || line[end-1] == ':' {
+		return false
+	}
+	return isSafeAuthDenialProseToken(strings.TrimRight(line[p:end], ".,;!?"))
+}
+
+func isAuthDenialResourceNounLow(low string) bool {
+	switch low {
+	case "project", "dataset", "table", "bucket", "topic", "subscription",
+		"service", "cluster", "instance", "region", "zone", "folder",
+		"org", "organization", "pipeline", "collector", "exporter",
+		"role", "policy":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSafeAuthDenialResourceID(tok string) bool {
+	if !strings.ContainsAny(tok, "-_") || !isSafeShortLowercaseIdentifier(tok) {
+		return false
+	}
+	for i := 0; i < len(tok); {
+		for i < len(tok) && (tok[i] == '-' || tok[i] == '_' || tok[i] == '.') {
+			i++
+		}
+		if i >= len(tok) {
+			break
+		}
+		j := i
+		digits := 0
+		letters := 0
+		for j < len(tok) && tok[j] != '-' && tok[j] != '_' && tok[j] != '.' {
+			if tok[j] >= '0' && tok[j] <= '9' {
+				digits++
+			} else if tok[j] >= 'a' && tok[j] <= 'z' {
+				letters++
+			}
+			j++
+		}
+		part := tok[i:j]
+		if len(part) >= 8 && isLowerHexToken(part) {
+			return false
+		}
+		if len(part) >= 6 && digits == len(part) {
+			return false
+		}
+		if len(part) >= 6 && digits >= 4 && letters > 0 {
+			return false
+		}
+		if part == "tok" || part == "key" || part == "otp" || part == "pin" || part == "jwt" || part == "pat" {
+			return false
+		}
+		i = j
+	}
+	return true
+}
+
+func allRemainingNonKVTokensPlainProse(s string, start int) bool {
+	return allRemainingNonKVTokensPlainProseWithPrev(s, start, "")
+}
+
+func allRemainingNonKVTokensPlainProseWithPrev(s string, start int, prevWordLow string) bool {
+	pos := start
+	for pos < len(s) {
+		for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
+			pos++
+		}
+		if pos >= len(s) || isTrailingLineCR(s, pos) {
+			return true
+		}
+		b := s[pos]
+		if b == '"' || b == '\'' || b == '\\' || b == ')' || b == '}' || b == ']' {
+			return true
+		}
+		if b == '(' {
+			if nextPos, ok := matchBenignParenthesizedAuthProseKV(s, pos); ok {
+				pos = nextPos
+				prevWordLow = ""
+				continue
+			}
+			return false
+		}
+		if looksLikeFollowingLogfmtKV(s, pos) || startsWithBareHTTPMethodPath(s, pos) {
+			return true
+		}
+		tokEnd := pos
+		for tokEnd < len(s) {
+			c := s[tokEnd]
+			if c == ' ' || c == '\t' || c == '"' || c == '\'' || c == '\\' ||
+				c == ')' || c == '}' || c == ']' || isTrailingLineCR(s, tokEnd) {
+				break
+			}
+			if c == ',' || c == ';' {
+				after := tokEnd + 1
+				for after < len(s) && (s[after] == ' ' || s[after] == '\t') {
+					after++
+				}
+				if after >= len(s) || isTrailingLineCR(s, after) ||
+					looksLikeFollowingLogfmtKV(s, after) || startsWithBareHTTPMethodPath(s, after) {
+					break
+				}
+				// Comma/semicolon before another bare word: evaluate the token before
+				// the separator and keep scanning the token after it.
+				if tokEnd == pos {
+					return false
+				}
+				tokEnd++
+				break
+			}
+			tokEnd++
+		}
+		if tokEnd <= pos {
+			return false
+		}
+		if s[tokEnd-1] == ':' {
+			return true
+		}
+		tok := strings.TrimRight(s[pos:tokEnd], ".,;!?")
+		if tok == "" {
+			return false
+		}
+		isSafeResourceID := isAuthDenialResourceNounLow(prevWordLow) && isSafeAuthDenialResourceID(tok)
+		if !isSafeAuthDenialProseToken(tok) &&
+			!isSafeResourceID &&
+			!isVersionedServiceIdentifier(tok) &&
+			!isDiagnosticEndpointOrAddrPort(tok) &&
+			!isBenignSingleHTTPURLToken(tok) {
+			return false
+		}
+		prevWordLow = strings.ToLower(tok)
+		pos = tokEnd
+	}
+	return true
+}
+
 func isBenignLogfmtProseSchemeOperand(line string, start, end int) bool {
 	tok := strings.TrimRight(strings.TrimSpace(strings.TrimLeft(line[start:end], " \t,")), ".,;!?")
 	if tok == "" {
@@ -24945,8 +25554,13 @@ func isBenignLogfmtProseSchemeOperand(line string, start, end int) bool {
 		return false
 	}
 	low := strings.ToLower(tok)
-	return isSafeUnknownSchemeStatusOrProseToken(low) || isNonAuthSchemeProseWord(low) ||
-		isVersionedServiceIdentifier(tok) || isDiagnosticEndpointOrAddrPort(tok) || isBenignSingleHTTPURLToken(tok)
+	if isSafeAuthDenialProseToken(tok) && hasFollowingPlainLowercaseProseWord(line, end) {
+		return allRemainingNonKVTokensPlainProseWithPrev(line, end, low)
+	}
+	if isSafeUnknownSchemeStatusOrProseToken(low) || isNonAuthSchemeProseWord(low) {
+		return allRemainingNonKVTokensPlainProseWithPrev(line, end, low)
+	}
+	return isVersionedServiceIdentifier(tok) || isDiagnosticEndpointOrAddrPort(tok) || isBenignSingleHTTPURLToken(tok)
 }
 
 func scanLogfmtUnquotedFieldEnd(line, key string, valStart int, credContext bool) (vEnd, nextIdx int, commaConsumed bool) {
@@ -24994,13 +25608,13 @@ func startsWithBareHTTPMethodPath(s string, pos int) bool {
 	return ws > end && ws < len(s) && (s[ws] == '/' || hasHTTPURLPrefixFold(s[ws:]))
 }
 
-func isBareHTTPAuthStatusAfterTarget(line string, targetEnd int) bool {
+func classifyBareHTTPStatusAfterTarget(line string, targetEnd int) (isAuthStatus, isExplicitNonAuthStatus bool) {
 	p := targetEnd
 	for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
 		p++
 	}
 	if p == targetEnd || p >= len(line) {
-		return false
+		return false, false
 	}
 	// Skip optional HTTP version token (e.g. "HTTP/1.1", "HTTP/2").
 	if p+5 <= len(line) && strings.EqualFold(line[p:p+5], "HTTP/") {
@@ -25013,21 +25627,27 @@ func isBareHTTPAuthStatusAfterTarget(line string, targetEnd int) bool {
 			vEnd++
 		}
 		if vEnd == wsStart || vEnd >= len(line) {
-			return false
+			return false, false
 		}
 		p = vEnd
 	}
 	if p+3 > len(line) {
-		return false
+		return false, false
 	}
-	code := line[p : p+3]
-	if code != "401" && code != "403" {
-		return false
+	if p+3 < len(line) && isASCIIAlnum(line[p+3]) {
+		return false, false
 	}
-	return p+3 == len(line) || !isASCIIAlnum(line[p+3])
+	switch line[p : p+3] {
+	case "401", "403":
+		return true, false
+	case "200", "201", "202", "204", "304", "404":
+		return false, true
+	default:
+		return false, false
+	}
 }
 
-func appendBareHTTPRequestTargetSpans(line string, lineOffset int, appendSpan func(start, end int)) {
+func appendBareHTTPRequestTargetSpans(line string, lineOffset int, blockedMasks []diagSpan, appendSpan func(start, end int)) {
 	if strings.IndexByte(line, '/') < 0 {
 		return
 	}
@@ -25144,10 +25764,47 @@ func appendBareHTTPRequestTargetSpans(line string, lineOffset int, appendSpan fu
 			targetEnd++
 		}
 		if targetEnd > targetStart {
-			allowAmbiguousOpaque := isBareHTTPAuthStatusAfterTarget(line, targetEnd) || hasLineAuthCtx()
-			appendSensitiveURLQueryParamSpansWithOpts(line[targetStart:targetEnd], lineOffset+targetStart, 0, 0, allowAmbiguousOpaque, appendSpan)
+			isAuthStatus, isExplicitNonAuthStatus := classifyBareHTTPStatusAfterTarget(line, targetEnd)
+			allowAmbiguousOpaque := isAuthStatus || hasLineAuthCtx()
+			exemptNonAuthBenignID := isExplicitNonAuthStatus && !isAuthStatus
+			appendSensitiveURLQueryParamSpansWithExempt(line[targetStart:targetEnd], lineOffset+targetStart, 0, 0, allowAmbiguousOpaque, false, exemptNonAuthBenignID, blockedMasks, appendSpan)
 			pos = targetEnd
 		}
+	}
+}
+
+func isPureTitlecaseASCIIWord(s string) bool {
+	if len(s) < 2 || s[0] < 'A' || s[0] > 'Z' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < 'a' || s[i] > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
+func isBenignTitlecaseBasicWordLow(low string) bool {
+	switch low {
+	case "authentication", "authorization", "overview", "settings", "configuration",
+		"documentation", "example", "examples", "usage", "guide", "setup", "mode",
+		"profile", "details", "info", "information", "summary", "status", "schema",
+		"format", "header", "headers", "scheme", "options", "parameters", "properties",
+		"fields", "metrics", "logging", "tracing", "monitoring", "diagnostics",
+		"troubleshooting", "reference", "concepts", "introduction", "quickstart",
+		"tutorial", "architecture", "components", "features", "security", "permissions",
+		"defaults", "support", "validation", "testing", "benchmark", "checks", "rules",
+		"policy", "policies", "workflow", "pipeline", "collector", "exporter",
+		"client", "server", "service", "endpoint", "access", "control", "controls",
+		"handling", "parsing", "filtering", "routing", "redaction", "masking",
+		"sanitization", "telemetry", "analytics", "dashboard", "dashboards",
+		"report", "reports", "audit", "auditing", "compliance", "governance",
+		"operations", "maintenance", "deployment", "installation", "upgrade",
+		"migration", "release", "releases", "version", "versions":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -25156,6 +25813,9 @@ func isBareDebugAuthSchemeCredentialToken(schemeLow, tok string) bool {
 		return false
 	}
 	tokLow := strings.ToLower(tok)
+	if isPureTitlecaseASCIIWord(tok) {
+		return !isBenignTitlecaseBasicWordLow(tokLow)
+	}
 	if isSafeHTTPAuthSingleTokenProseWord(tokLow) || isNonAuthSchemeProseWord(tokLow) {
 		return false
 	}
@@ -25164,11 +25824,15 @@ func isBareDebugAuthSchemeCredentialToken(schemeLow, tok string) bool {
 	}
 	if schemeLow == "basic" && len(tok) >= 8 {
 		hasUpper, hasLower, hasDigit, hasSym := false, false, false, false
+		hasInternalUpper := false
 		for i := 0; i < len(tok); i++ {
 			c := tok[i]
 			switch {
 			case c >= 'A' && c <= 'Z':
 				hasUpper = true
+				if i > 0 {
+					hasInternalUpper = true
+				}
 			case c >= 'a' && c <= 'z':
 				hasLower = true
 			case c >= '0' && c <= '9':
@@ -25179,7 +25843,7 @@ func isBareDebugAuthSchemeCredentialToken(schemeLow, tok string) bool {
 				return false
 			}
 		}
-		return (hasUpper && hasLower) || (hasDigit && (hasUpper || hasLower)) || hasSym
+		return (hasInternalUpper && hasLower) || (hasDigit && (hasUpper || hasLower)) || hasSym || (hasUpper && !hasLower && len(tok) >= 12)
 	}
 	return false
 }
@@ -25399,6 +26063,7 @@ func collectBareDebugAuthWrapperSpansInLine(line string, lineOffset int, enclosi
 func extendNonKVTokensToNextLogfmtKV(s string, start int) int {
 	end := start
 	pos := start
+	sawNonProseAhead := false
 	for pos < len(s) {
 		wsStart := pos
 		for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
@@ -25442,6 +26107,13 @@ func extendNonKVTokensToNextLogfmtKV(s string, start int) int {
 		if s[tokEnd-1] == ':' {
 			break
 		}
+		tok := s[pos:tokEnd]
+		if !sawNonProseAhead && isSafeAuthDenialProseToken(strings.TrimRight(tok, ".,;!?")) {
+			if allRemainingNonKVTokensPlainProse(s, pos) {
+				break
+			}
+			sawNonProseAhead = true
+		}
 		end = tokEnd
 		pos = tokEnd
 		if stoppedAtDelim {
@@ -25452,12 +26124,30 @@ func extendNonKVTokensToNextLogfmtKV(s string, start int) int {
 }
 
 func scanLogfmtUnquotedFieldEndWithFlags(line string, valStart int, keyFlags logfmtKeyClassFlags) (vEnd, nextIdx int, commaConsumed bool) {
-	return scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line, valStart, valStart, keyFlags, nil)
+	keyStart := valStart
+	if valStart > 0 && line[valStart-1] == '=' {
+		k := valStart - 1
+		for k > 0 {
+			b := line[k-1]
+			if !isASCIIAlnum(b) && b != '_' && b != '-' && b != '.' {
+				break
+			}
+			k--
+		}
+		if k < valStart-1 {
+			keyStart = k
+		}
+	}
+	return scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line, keyStart, valStart, keyFlags, nil)
 }
 
 func scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line string, keyStart, valStart int, keyFlags logfmtKeyClassFlags, st *logfmtCredEvalState) (vEnd, nextIdx int, commaConsumed bool) {
 	if isDataURIPrefix(line[valStart:]) {
 		return scanDataURITokenEnd(line, valStart)
+	}
+	if st == nil {
+		localState := logfmtCredEvalState{line: line}
+		st = &localState
 	}
 	credKey := keyFlags&(logfmtKeyExplicitCred|logfmtKeyCredBearing) != 0
 	suppressInternalSplit := keyFlags&logfmtKeyStructuredComma != 0
@@ -25497,7 +26187,7 @@ func scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line string, keyStart, valStar
 						!isTrailingBase64PaddingEqAt(line, k2) && isExplicitStandaloneCredentialLogfmtKey(line[restStart:k2]) {
 						return j, j + 1, true
 					}
-				} else if (st != nil && st.inSemicolonConnStringRun(keyStart) || (st == nil && posInAnchoredSemicolonConnStringRun(line, keyStart))) &&
+				} else if st.inSemicolonConnStringRun(keyStart) &&
 					(restStart >= len(line) || isTrailingLineCR(line, restStart) || hasConnStringKVAfterSemicolon(line, restStart)) {
 					return j, j + 1, true
 				}
@@ -25518,7 +26208,7 @@ func scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line string, keyStart, valStar
 				vEnd, nextIdx, commaConsumed, sawAuthParam, tokenCount, _ := scanHTTPAuthSchemePayloadEndWithMeta(line, valStart, j)
 				if !sawAuthParam && !commaConsumed && vEnd > j && tokenCount == 1 &&
 					!looksLikeColonHTTPAuthSingleTokenPayload(line, j, vEnd, false) {
-					if trailEnd, ok := scanTrailingCredentialAfterSafeAuthToken(line, vEnd); ok {
+					if trailEnd, ok := scanTrailingCredentialAfterSafeAuthToken(line, vEnd, false); ok {
 						return trailEnd, trailEnd, false
 					}
 				}
@@ -25539,7 +26229,7 @@ func scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line string, keyStart, valStar
 						return extEnd, extNext, extComma
 					}
 					if !sawAuthParam && !extComma && tokenCount == 1 {
-						if trailEnd, ok := scanTrailingCredentialAfterSafeAuthToken(line, extEnd); ok {
+						if trailEnd, ok := scanTrailingCredentialAfterSafeAuthToken(line, extEnd, true); ok {
 							return trailEnd, trailEnd, false
 						}
 					}
@@ -27191,34 +27881,43 @@ func isConnStringAnchorKeyLow(kLow string) bool {
 	}
 }
 
-func posInAnchoredSemicolonConnStringRun(line string, pos int) bool {
-	for _, r := range collectAnchoredSemicolonConnStringRuns(line) {
-		if pos >= r[0] && pos < r[1] {
-			return true
-		}
-	}
-	return false
+type anchoredSemiConnRun struct {
+	start            int
+	end              int
+	firstAnchorStart int
+	standalone       bool
 }
 
 // collectAnchoredSemicolonConnStringRuns partitions line in a single O(N) pass
-// into contiguous ';'-joined KV runs and returns only the [start, end) spans
-// that contain at least one genuine ';'-delimited connection-string anchor key.
-func collectAnchoredSemicolonConnStringRuns(line string) [][2]int {
+// into contiguous ';'-joined KV runs and returns only the runs that contain at
+// least one genuine ';'-delimited connection-string anchor key, recording each
+// run's first anchor offset and whether the line contains no other KV runs.
+func collectAnchoredSemicolonConnStringRuns(line string) []anchoredSemiConnRun {
 	if strings.IndexByte(line, ';') < 0 || strings.IndexByte(line, '=') < 0 {
 		return nil
 	}
-	var runs [][2]int
+	var runs []anchoredSemiConnRun
+	totalKVRuns := 0
 	runStart := -1
-	runHasAnchor := false
+	runFirstAnchor := -1
 	runHasSemi := false
+	runHasEq := false
 	precededBySemi := false
 	flushRun := func(end int) {
-		if runStart >= 0 && runHasAnchor && runHasSemi && end > runStart {
-			runs = append(runs, [2]int{runStart, end})
+		if runStart >= 0 && runHasEq && end > runStart {
+			totalKVRuns++
+			if runFirstAnchor >= 0 && runHasSemi {
+				runs = append(runs, anchoredSemiConnRun{
+					start:            runStart,
+					end:              end,
+					firstAnchorStart: runFirstAnchor,
+				})
+			}
 		}
 		runStart = -1
-		runHasAnchor = false
+		runFirstAnchor = -1
 		runHasSemi = false
+		runHasEq = false
 		precededBySemi = false
 	}
 	for i := 0; i < len(line); {
@@ -27275,6 +27974,7 @@ func collectAnchoredSemicolonConnStringRuns(line string) [][2]int {
 			}
 			continue
 		}
+		runHasEq = true
 		rawKey := strings.TrimSpace(line[kStart:eqPos])
 		if qRel := strings.LastIndexAny(rawKey, `"'`); qRel >= 0 && qRel+1 < len(rawKey) {
 			rawKey = strings.TrimSpace(rawKey[qRel+1:])
@@ -27356,8 +28056,8 @@ func collectAnchoredSemicolonConnStringRuns(line string) [][2]int {
 		if terminatedBySemi {
 			runHasSemi = true
 		}
-		if isAnchor && (precededBySemi || terminatedBySemi) {
-			runHasAnchor = true
+		if isAnchor && (precededBySemi || terminatedBySemi) && runFirstAnchor < 0 {
+			runFirstAnchor = kStart
 		}
 		switch {
 		case nextKVStart >= 0:
@@ -27372,11 +28072,17 @@ func collectAnchoredSemicolonConnStringRuns(line string) [][2]int {
 			if p < len(line) {
 				i = p + 1
 			} else {
+				for idx := range runs {
+					runs[idx].standalone = totalKVRuns == 1
+				}
 				return runs
 			}
 		}
 	}
 	flushRun(len(line))
+	for idx := range runs {
+		runs[idx].standalone = totalKVRuns == 1
+	}
 	return runs
 }
 
@@ -27704,6 +28410,15 @@ func appendConnectionStringKVSecretSpans(val string, baseOff int, appendSpan fun
 		end   int
 	}
 	// Pass A: Semicolon-delimited ODBC / ADO.NET / Azure connection strings.
+	var semiRuns []anchoredSemiConnRun
+	semiRunsComputed := false
+	classifySemiRunAt := func(pos int) semiConnRunMatch {
+		if !semiRunsComputed {
+			semiRuns = collectAnchoredSemicolonConnStringRuns(val)
+			semiRunsComputed = true
+		}
+		return classifyPosInAnchoredSemiConnRuns(semiRuns, pos)
+	}
 	if strings.IndexByte(val, ';') >= 0 || containsASCIIFold(val, `\u003b`) {
 		hasAnchor := false
 		var pending []secretSpan
@@ -27979,6 +28694,13 @@ func appendConnectionStringKVSecretSpans(val string, baseOff int, appendSpan fun
 							}
 						}
 						if shouldBreakSemi {
+							if hasConnStringKVAfterSemicolon(val, afterSemi) && classifySemiRunAt(kStart) == semiConnRunDisputedPostAnchor {
+								// Space-separated logfmt line where the only anchor appears in the
+								// disputed tail after ';': mask across ';' rather than splitting.
+								hasAnchor = true
+								p += sLen
+								continue
+							}
 							break
 						}
 						p += sLen
@@ -28329,7 +29051,8 @@ func appendConnectionStringKVSecretSpans(val string, baseOff int, appendSpan fun
 				}
 				if c == ',' || c == ';' {
 					if p+1 >= len(val) || val[p+1] == ' ' || val[p+1] == '\t' || val[p+1] == '\r' || val[p+1] == '\n' ||
-						val[p+1] == '"' || val[p+1] == '\'' || looksLikeFollowingLogfmtKV(val, p+1) {
+						val[p+1] == '"' || val[p+1] == '\'' ||
+						(looksLikeFollowingLogfmtKV(val, p+1) && (c != ';' || !isConnStringSecretKey(key) || classifySemiRunAt(kStart) != semiConnRunDisputedPostAnchor)) {
 						break
 					}
 				}
@@ -28389,7 +29112,11 @@ func appendConnectionStringKVSecretSpans(val string, baseOff int, appendSpan fun
 }
 
 func appendSensitiveURLQueryParamSpansFull(val string, baseOff int, enclosingQuote byte, depth int, allowAmbiguousOpaque, jsonEncodedBS bool, appendSpan func(start, end int)) {
-	appendSensitiveWebhookURLPathSpansWithOpts(val, baseOff, appendSpan, enclosingQuote, allowAmbiguousOpaque)
+	appendSensitiveURLQueryParamSpansWithExempt(val, baseOff, enclosingQuote, depth, allowAmbiguousOpaque, jsonEncodedBS, false, nil, appendSpan)
+}
+
+func appendSensitiveURLQueryParamSpansWithExempt(val string, baseOff int, enclosingQuote byte, depth int, allowAmbiguousOpaque, jsonEncodedBS, exemptNonAuthBenignID bool, blockedMasks []diagSpan, appendSpan func(start, end int)) {
+	appendSensitiveWebhookURLPathSpansWithExempt(val, baseOff, appendSpan, enclosingQuote, allowAmbiguousOpaque, exemptNonAuthBenignID, blockedMasks)
 	appendStandaloneFormEncodedSecretSpans(val, baseOff, appendSpan)
 	appendConnectionStringKVSecretSpans(val, baseOff, appendSpan)
 	hasLiteralEq := strings.IndexByte(val, '=') >= 0 || strings.Contains(val, "u003d") || strings.Contains(val, "u003D")
@@ -30641,6 +31368,136 @@ func stripSingleTrailingCR(line string, end int) int {
 	return end
 }
 
+func isSafeShortLowercaseIdentifier(v string) bool {
+	if len(v) == 0 || len(v) > 32 || v[0] < 'a' || v[0] > 'z' {
+		return false
+	}
+	hasSep := false
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c == '-' || c == '_' || c == '.' {
+			hasSep = true
+			continue
+		}
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	if !hasSep && len(v) > 16 {
+		return false
+	}
+	if strings.Contains(v, "..") || hasDisallowedCredentialFileExt(v) || hasSecretTokenPrefix(v) ||
+		strings.Contains(v, "secret") || strings.Contains(v, "passwd") || strings.Contains(v, "password") ||
+		strings.Contains(v, "passphrase") || strings.Contains(v, "token") || strings.Contains(v, "apikey") ||
+		strings.Contains(v, "privatekey") || strings.Contains(v, "credential") || strings.Contains(v, "cred") ||
+		strings.Contains(v, "pwd") || strings.Contains(v, "auth") || strings.Contains(v, "cookie") ||
+		strings.Contains(v, "bearer") {
+		return false
+	}
+	return len(v) < 8 || !isLowerHexToken(v)
+}
+
+func isSafePathErrorTrailingLogfmtKV(k, v string) bool {
+	if v == "" || v[0] == '"' || v[0] == '\'' {
+		return false
+	}
+	if isExplicitStandaloneCredentialLogfmtKey(k) || isCredentialBearingLogfmtKey(k) ||
+		isUnsafeLogfmtSiblingValue(k, v) || isFailClosedUnsafeLogfmtSibling(k, v) {
+		return false
+	}
+	kLow := strings.ToLower(k)
+	switch kLow {
+	case "component", "exporter", "receiver", "processor", "extension", "connector", "pipeline",
+		"otelcol.component.id", "otelcol.pipeline.id":
+		return isSafeLogfmtComponentIdentifier(k, v) || isSafeShortLowercaseIdentifier(v)
+	case "service", "subsystem", "module", "logger", "stage", "env", "kind",
+		"source", "target", "sink", "namespace", "region", "zone", "project", "dataset", "table":
+		return isSafeShortLowercaseIdentifier(v)
+	case "level", "lvl", "severity":
+		switch strings.ToLower(v) {
+		case "trace", "debug", "info", "warn", "warning", "error", "fatal", "panic":
+			return true
+		default:
+			return false
+		}
+	case "status", "code", "http_status", "status_code", "grpc_code",
+		"retry", "retries", "retry_count", "attempt", "attempts":
+		if isSafeStatusOrRetryDigits(v) {
+			return true
+		}
+		switch strings.ToLower(v) {
+		case "ok", "denied", "failed", "timeout", "canceled", "cancelled",
+			"unavailable", "permission_denied", "unauthenticated",
+			"invalid_argument", "not_found", "internal", "retryable":
+			return true
+		default:
+			return false
+		}
+	case "caller":
+		return isSafeLogfmtCallerSourceLocation(k, v)
+	default:
+		return false
+	}
+}
+
+func trimPathErrorUnsafeTailBeforeSafeLogfmtKV(line string, opStart, tailStart, segEnd int, jsonCtx *lineJSONObjectContext, logfmtCtx *lineLogfmtContext) int {
+	if tailStart >= segEnd {
+		return segEnd
+	}
+	if _, inJSON := jsonCtx.containingString(opStart, tailStart); inJSON {
+		return segEnd
+	}
+	if _, inLogfmt := logfmtCtx.containingString(opStart, tailStart); inLogfmt {
+		return segEnd
+	}
+	firstValidSuffixCut := -1
+	for p := tailStart; p < segEnd; {
+		if line[p] != ' ' && line[p] != '\t' {
+			p++
+			continue
+		}
+		q := p + 1
+		for q < segEnd && (line[q] == ' ' || line[q] == '\t') {
+			q++
+		}
+		if q >= segEnd {
+			break
+		}
+		tokEnd := q
+		for tokEnd < segEnd && line[tokEnd] != ' ' && line[tokEnd] != '\t' && !isTrailingLineCR(line, tokEnd) {
+			tokEnd++
+		}
+		if tokEnd <= q {
+			p = q
+			continue
+		}
+		kEnd, incomplete := scanLogfmtKeyEnd(line, q, tokEnd)
+		if incomplete || kEnd <= q || kEnd >= tokEnd || line[kEnd] != '=' {
+			firstValidSuffixCut = -1
+			p = tokEnd
+			continue
+		}
+		k := line[q:kEnd]
+		v := line[kEnd+1 : tokEnd]
+		switch {
+		case isSafePathErrorTrailingLogfmtKV(k, v):
+			if firstValidSuffixCut < 0 {
+				firstValidSuffixCut = p
+			}
+		case firstValidSuffixCut >= 0 && v != "" && v[0] != '"' && v[0] != '\'' && isExplicitStandaloneCredentialLogfmtKey(k):
+			// Explicit unquoted credential KV after a safe framing KV will be masked by
+			// the logfmt hard-unsafe pass, so keep the cut before the framing KV.
+		default:
+			firstValidSuffixCut = -1
+		}
+		p = tokEnd
+	}
+	if firstValidSuffixCut >= 0 {
+		return firstValidSuffixCut
+	}
+	return segEnd
+}
+
 func scanCredentialPathSegEndWithBase(line string, opStart, pathStart int, jsonCtx *lineJSONObjectContext, logfmtCtx *lineLogfmtContext) (int, int) {
 	if sp, ok := jsonCtx.containingString(opStart, pathStart); ok {
 		return max(0, sp.start), max(pathStart, sp.end)
@@ -31206,17 +32063,18 @@ func collectCollectorPathErrorSpansInLineWithContainerStateAndEnclosingMasks(lin
 			}
 			if _, tailRel, ok := cache.queryWithPartialTail(line, closePos); ok && tailRel >= 0 && closePos+tailRel < segEnd {
 				unsafeTailStart := closePos + tailRel
-				if coveredTailStart < 0 || unsafeTailStart < coveredTailStart || segEnd > coveredTailEnd {
+				tailEnd := trimPathErrorUnsafeTailBeforeSafeLogfmtKV(line, opStart, unsafeTailStart, segEnd, jsonCtx, logfmtCtx)
+				if tailEnd > unsafeTailStart && (coveredTailStart < 0 || unsafeTailStart < coveredTailStart || tailEnd > coveredTailEnd) {
 					spans = append(spans, diagSpan{
 						start: lineOffset + unsafeTailStart,
-						end:   lineOffset + segEnd,
+						end:   lineOffset + tailEnd,
 						kind:  diagSpanCred,
 						repl:  "[REDACTED]",
 					})
 					coveredTailStart = unsafeTailStart
-					coveredTailEnd = segEnd
+					coveredTailEnd = tailEnd
 				}
-				return segEnd
+				return tailEnd
 			}
 			return closePos
 		}
@@ -31330,15 +32188,16 @@ func collectCollectorPathErrorSpansInLineWithContainerStateAndEnclosingMasks(lin
 			})
 		}
 		if unsafeTailStart >= 0 && segEnd > unsafeTailStart {
-			if coveredTailStart < 0 || unsafeTailStart < coveredTailStart || segEnd > coveredTailEnd {
+			tailEnd := trimPathErrorUnsafeTailBeforeSafeLogfmtKV(line, opStart, unsafeTailStart, segEnd, jsonCtx, logfmtCtx)
+			if tailEnd > unsafeTailStart && (coveredTailStart < 0 || unsafeTailStart < coveredTailStart || tailEnd > coveredTailEnd) {
 				spans = append(spans, diagSpan{
 					start: lineOffset + unsafeTailStart,
-					end:   lineOffset + segEnd,
+					end:   lineOffset + tailEnd,
 					kind:  diagSpanCred,
 					repl:  "[REDACTED]",
 				})
 				coveredTailStart = unsafeTailStart
-				coveredTailEnd = segEnd
+				coveredTailEnd = tailEnd
 			}
 		}
 		if pathEnd <= pathStart {
@@ -36105,6 +36964,15 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 		}
 	}
 	hasPercentInInner := strings.IndexByte(inner, '%') >= 0
+	var innerSemiRuns []anchoredSemiConnRun
+	innerSemiRunsComputed := false
+	classifyInnerSemiRunAt := func(pos int) semiConnRunMatch {
+		if !innerSemiRunsComputed {
+			innerSemiRuns = collectAnchoredSemicolonConnStringRuns(inner)
+			innerSemiRunsComputed = true
+		}
+		return classifyPosInAnchoredSemiConnRuns(innerSemiRuns, pos)
+	}
 	digestAuthCtx := int8(0)
 	hasDigestCtx := func() bool {
 		if digestAuthCtx == 0 {
@@ -36662,7 +37530,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 					vEnd = extEnd
 					if !sawAuthParam && !extComma && extEnd > j && tokenCount == 1 &&
 						!looksLikeColonHTTPAuthSingleTokenPayload(inner, j, extEnd, false) {
-						if trailEnd, ok := scanTrailingCredentialAfterSafeAuthToken(inner, extEnd); ok {
+						if trailEnd, ok := scanTrailingCredentialAfterSafeAuthToken(inner, extEnd, false); ok {
 							vEnd = trailEnd
 						}
 					}
@@ -36682,7 +37550,7 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 									}
 								}
 							} else if !sawAuthParam && !extComma && tokenCount == 1 {
-								if trailEnd, ok := scanTrailingCredentialAfterSafeAuthToken(inner, extEnd); ok {
+								if trailEnd, ok := scanTrailingCredentialAfterSafeAuthToken(inner, extEnd, true); ok {
 									vEnd = trailEnd
 								}
 							}
@@ -36747,7 +37615,8 @@ func collectKVSecretSpansInJSONMsgSlice(line, inner string, baseOff int, escaped
 						if !shouldKeepSemicolonInQueryValue(key, inner[vEnd+1:]) {
 							break
 						}
-					} else if isJSONMsgUnquotedSepBoundary(inner, vEnd, escapedJSON) {
+					} else if isJSONMsgUnquotedSepBoundary(inner, vEnd, escapedJSON) &&
+						(!isDirectCredKey || classifyInnerSemiRunAt(i) != semiConnRunDisputedPostAnchor) {
 						break
 					}
 				}
@@ -37427,7 +38296,7 @@ func appendNonQuotedStructuralSpansCore(
 					})
 				}
 			}, 0, false)
-			appendBareHTTPRequestTargetSpans(line[:eolLine], offset, func(s, e int) {
+			appendBareHTTPRequestTargetSpans(line[:eolLine], offset, extraNonCredBlocked, func(s, e int) {
 				if !isPosCoveredBySortedMasks(s, enclosingMasks) {
 					colonSpans = append(colonSpans, diagSpan{
 						start: s,
@@ -38342,6 +39211,25 @@ func isPosCoveredBySortedMasks(pos int, masks []diagSpan) bool {
 		return 0
 	})
 	return found && idx < len(masks)
+}
+
+func isRangeOverlappedBySortedMasks(start, end int, masks []diagSpan) bool {
+	if len(masks) == 0 || end <= start {
+		return false
+	}
+	idx, found := slices.BinarySearchFunc(masks, start, func(sp diagSpan, target int) int {
+		if sp.end <= target {
+			return -1
+		}
+		if sp.start > target {
+			return 1
+		}
+		return 0
+	})
+	if found {
+		return true
+	}
+	return idx < len(masks) && masks[idx].start < end
 }
 
 func appendQuotedCredentialPrefixSpansWithEntryKnownState(spans []diagSpan, raw string, baseOffset int, entryInLogfmtQuoted, entryInLogfmtKnown, atLineStart bool) ([]diagSpan, diagOpenQuoteKind) {
