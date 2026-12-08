@@ -8765,15 +8765,51 @@ func isMakeGOFLAGSAssignment(s string) bool {
 
 // unescapeMakePercent unescapes GNU Make `\%` and `\\` sequences in a target
 // or pattern-specific variable pattern.
+// unescapeMakePercent unescapes GNU Make `%` escapes (`\%` -> `%` and even
+// backslash runs immediately preceding `%` halved) matching GNU Make's
+// `find_percent` rules without altering backslashes not preceding `%`.
 func unescapeMakePercent(s string) string {
+	return unescapeMakePercentWithTrailing(s, false)
+}
+
+func unescapeMakePercentWithTrailing(s string, followedByPct bool) string {
 	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\\' && i+1 < len(s) && (s[i+1] == '%' || s[i+1] == '\\') {
-			b.WriteByte(s[i+1])
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] != '\\' {
+			b.WriteByte(s[i])
 			i++
 			continue
 		}
-		b.WriteByte(s[i])
+		j := i
+		for j < len(s) && s[j] == '\\' {
+			j++
+		}
+		bsCount := j - i
+		if j < len(s) && s[j] == '%' {
+			for k := 0; k < bsCount/2; k++ {
+				b.WriteByte('\\')
+			}
+			if bsCount%2 == 1 {
+				b.WriteByte('%')
+				i = j + 1
+				continue
+			}
+			i = j
+			continue
+		}
+		if j == len(s) && followedByPct {
+			for k := 0; k < bsCount/2; k++ {
+				b.WriteByte('\\')
+			}
+			if bsCount%2 == 1 {
+				b.WriteByte('\\')
+			}
+			i = j
+			continue
+		}
+		b.WriteString(s[i:j])
+		i = j
 	}
 	return b.String()
 }
@@ -8788,22 +8824,12 @@ func unescapeMakePercent(s string) string {
 // functions matches ZERO or more characters (so `test%` matches both `test`
 // and `test-unit`).
 func makeWordPatternMatches(pattern, word string) bool {
-	pctIdx := -1
-	for i := 0; i < len(pattern); i++ {
-		if pattern[i] == '\\' && i+1 < len(pattern) {
-			i++
-			continue
-		}
-		if pattern[i] == '%' {
-			pctIdx = i
-			break
-		}
-	}
+	pctIdx := firstUnescapedMakePercent(pattern)
 	if pctIdx < 0 {
 		return unescapeMakePercent(pattern) == word
 	}
-	prefix := unescapeMakePercent(pattern[:pctIdx])
-	suffix := unescapeMakePercent(pattern[pctIdx+1:])
+	prefix := unescapeMakePercentWithTrailing(pattern[:pctIdx], true)
+	suffix := pattern[pctIdx+1:]
 	return len(word) >= len(prefix)+len(suffix) &&
 		strings.HasPrefix(word, prefix) &&
 		strings.HasSuffix(word, suffix)
@@ -8812,44 +8838,24 @@ func makeWordPatternMatches(pattern, word string) bool {
 // makeWordPatternReplace applies GNU Make `$(patsubst pattern,repl,word)`
 // matching (empty `%` stem allowed) to a single word.
 func makeWordPatternReplace(pattern, repl, word string) (string, bool) {
-	pctIdx := -1
-	for i := 0; i < len(pattern); i++ {
-		if pattern[i] == '\\' && i+1 < len(pattern) {
-			i++
-			continue
-		}
-		if pattern[i] == '%' {
-			pctIdx = i
-			break
-		}
-	}
+	pctIdx := firstUnescapedMakePercent(pattern)
 	if pctIdx < 0 {
 		if unescapeMakePercent(pattern) == word {
 			return unescapeMakePercent(repl), true
 		}
 		return word, false
 	}
-	prefix := unescapeMakePercent(pattern[:pctIdx])
-	suffix := unescapeMakePercent(pattern[pctIdx+1:])
+	prefix := unescapeMakePercentWithTrailing(pattern[:pctIdx], true)
+	suffix := pattern[pctIdx+1:]
 	if len(word) < len(prefix)+len(suffix) || !strings.HasPrefix(word, prefix) || !strings.HasSuffix(word, suffix) {
 		return word, false
 	}
 	stem := word[len(prefix) : len(word)-len(suffix)]
-	replPct := -1
-	for i := 0; i < len(repl); i++ {
-		if repl[i] == '\\' && i+1 < len(repl) {
-			i++
-			continue
-		}
-		if repl[i] == '%' {
-			replPct = i
-			break
-		}
-	}
+	replPct := firstUnescapedMakePercent(repl)
 	if replPct < 0 {
 		return unescapeMakePercent(repl), true
 	}
-	return unescapeMakePercent(repl[:replPct]) + stem + unescapeMakePercent(repl[replPct+1:]), true
+	return unescapeMakePercentWithTrailing(repl[:replPct], true) + stem + repl[replPct+1:], true
 }
 
 func makeTargetOrPatternMatches(pattern, target string) bool {
@@ -8864,22 +8870,12 @@ func makeTargetOrPatternMatches(pattern, target string) bool {
 			return true
 		}
 	}
-	pctIdx := -1
-	for i := 0; i < len(pattern); i++ {
-		if pattern[i] == '\\' && i+1 < len(pattern) {
-			i++
-			continue
-		}
-		if pattern[i] == '%' {
-			pctIdx = i
-			break
-		}
-	}
+	pctIdx := firstUnescapedMakePercent(pattern)
 	if pctIdx < 0 {
 		return unescapeMakePercent(pattern) == target
 	}
-	prefix := unescapeMakePercent(pattern[:pctIdx])
-	suffix := unescapeMakePercent(pattern[pctIdx+1:])
+	prefix := unescapeMakePercentWithTrailing(pattern[:pctIdx], true)
+	suffix := pattern[pctIdx+1:]
 	return len(target) > len(prefix)+len(suffix) &&
 		strings.HasPrefix(target, prefix) &&
 		strings.HasSuffix(target, suffix)
@@ -9452,10 +9448,82 @@ func expandMakeVarsChecked(s string, vars makeVarEnv, depth int, useUnresolvedDe
 	return b.String(), hasUnresolved, hasOverflow
 }
 
+func evalMakeFirstOrLastWord(val string, first bool) string {
+	words := strings.Fields(val)
+	if len(words) == 0 {
+		return ""
+	}
+	if first {
+		return words[0]
+	}
+	return words[len(words)-1]
+}
+
+func evalMakeSortWords(val string) string {
+	words := strings.Fields(val)
+	slices.Sort(words)
+	words = slices.Compact(words)
+	return strings.Join(words, " ")
+}
+
+func evalMakeDirWords(val string) string {
+	words := strings.Fields(val)
+	out := make([]string, len(words))
+	for idx, w := range words {
+		if slash := strings.LastIndexByte(w, '/'); slash >= 0 {
+			out[idx] = w[:slash+1]
+		} else {
+			out[idx] = "./"
+		}
+	}
+	return strings.Join(out, " ")
+}
+
+func evalMakeNotdirWords(val string) string {
+	words := strings.Fields(val)
+	out := make([]string, len(words))
+	for idx, w := range words {
+		if slash := strings.LastIndexByte(w, '/'); slash >= 0 {
+			out[idx] = w[slash+1:]
+		} else {
+			out[idx] = w
+		}
+	}
+	return strings.Join(out, " ")
+}
+
+func evalMakeBasenameWords(val string) string {
+	words := strings.Fields(val)
+	out := make([]string, len(words))
+	for idx, w := range words {
+		slash := strings.LastIndexByte(w, '/')
+		dot := strings.LastIndexByte(w, '.')
+		if dot > slash {
+			out[idx] = w[:dot]
+		} else {
+			out[idx] = w
+		}
+	}
+	return strings.Join(out, " ")
+}
+
+func evalMakeSuffixWords(val string) string {
+	var out []string
+	for _, w := range strings.Fields(val) {
+		slash := strings.LastIndexByte(w, '/')
+		dot := strings.LastIndexByte(w, '.')
+		if dot > slash {
+			out = append(out, w[dot:])
+		}
+	}
+	return strings.Join(out, " ")
+}
+
 // evalPureMakeWordFunc evaluates pure, side-effect-free GNU Make word
-// functions (`addprefix`, `addsuffix`, `filter`, `filter-out`, `strip`) when
-// all arguments expand cleanly against vars without unresolved variables or
-// overflow.
+// functions (`strip`, `addprefix`, `addsuffix`, `firstword`, `lastword`,
+// `sort`, `dir`, `notdir`, `basename`, `suffix`, `filter`, `filter-out`,
+// `subst`, `patsubst`) when all arguments expand cleanly against vars without
+// unresolved variables or overflow.
 func evalPureMakeWordFunc(expr string, vars makeVarEnv, depth int, useUnresolvedDefaults bool) (string, bool) {
 	if depth > 12 {
 		return "", false
@@ -9505,14 +9573,37 @@ func evalPureMakeWordFunc(expr string, vars makeVarEnv, depth int, useUnresolved
 		if !ok {
 			return "", false
 		}
-		words := strings.Fields(val)
-		if len(words) == 0 {
-			return "", true
+		return evalMakeFirstOrLastWord(val, head == "firstword"), true
+	case "sort":
+		val, ok := expandArg(rest)
+		if !ok {
+			return "", false
 		}
-		if head == "firstword" {
-			return words[0], true
+		return evalMakeSortWords(val), true
+	case "dir":
+		val, ok := expandArg(rest)
+		if !ok {
+			return "", false
 		}
-		return words[len(words)-1], true
+		return evalMakeDirWords(val), true
+	case "notdir":
+		val, ok := expandArg(rest)
+		if !ok {
+			return "", false
+		}
+		return evalMakeNotdirWords(val), true
+	case "basename":
+		val, ok := expandArg(rest)
+		if !ok {
+			return "", false
+		}
+		return evalMakeBasenameWords(val), true
+	case "suffix":
+		val, ok := expandArg(rest)
+		if !ok {
+			return "", false
+		}
+		return evalMakeSuffixWords(val), true
 	case "filter", "filter-out":
 		parts := splitMakeTopLevelCommas(rest)
 		if len(parts) < 2 {
@@ -9638,27 +9729,9 @@ func evalMakeSubstRef(expr string, vars makeVarEnv, depth int, useUnresolvedDefa
 	if len(words) == 0 {
 		return "", true
 	}
-	hasPct := false
-	for i := 0; i < len(pat); i++ {
-		if pat[i] == '\\' && i+1 < len(pat) {
-			i++
-			continue
-		}
-		if pat[i] == '%' {
-			hasPct = true
-			break
-		}
-	}
 	out := make([]string, len(words))
 	for i, w := range words {
-		switch {
-		case hasPct:
-			out[i], _ = makeWordPatternReplace(pat, repl, w)
-		case strings.HasSuffix(w, pat):
-			out[i] = w[:len(w)-len(pat)] + repl
-		default:
-			out[i] = w
-		}
+		out[i] = applyMakeSubstRefToWord(w, pat, repl)
 	}
 	return strings.Join(out, " "), true
 }
@@ -9987,15 +10060,16 @@ func (vt *makeVarTracker) inDeadBranch() bool {
 // combinations, while capping state at maxMakeCandidates (64) and marking
 // overflowing variables fail-closed.
 type makeVarTracker struct {
-	envs            []makeVarEnv
-	condStack       []makeVarCondFrame
-	overflow        bool
-	steps           int
-	hasDirectEval   map[string]bool
-	evalRefGraph    map[string][]string
-	dynamicVarExprs map[string][]string
-	activeDefines   []string
-	activeDefineOp  string
+	envs                    []makeVarEnv
+	condStack               []makeVarCondFrame
+	overflow                bool
+	steps                   int
+	hasDirectEval           map[string]bool
+	evalRefGraph            map[string][]string
+	dynamicVarExprs         map[string][]string
+	dynamicCallMutatingBody map[string]bool
+	activeDefines           []string
+	activeDefineOp          string
 }
 
 func newMakeVarTracker() *makeVarTracker {
@@ -10243,6 +10317,7 @@ func (vt *makeVarTracker) handleDefineHeaderWithOp(line string) (defName, op str
 			vt.markModifiedVar(resolved)
 			if len(vt.condStack) == 0 && op != "+=" && op != "?=" {
 				delete(vt.dynamicVarExprs, resolved)
+				delete(vt.dynamicCallMutatingBody, resolved)
 			}
 		}
 	}
@@ -10413,10 +10488,25 @@ func (vt *makeVarTracker) recordVarEvalDeps(name, val string) {
 				parts := splitMakeTopLevelCommas(rest)
 				if len(parts) > 0 {
 					callee := strings.TrimSpace(parts[0])
-					if callee != "" && !strings.ContainsAny(callee, " \t,$") && !isKnownMakeBuiltinCallName(callee) {
+					switch {
+					case callee == "eval":
+						if vt.hasDirectEval == nil {
+							vt.hasDirectEval = map[string]bool{}
+						}
+						vt.hasDirectEval[name] = true
+					case callee != "" && !strings.ContainsAny(callee, " \t,$") && !isKnownMakeBuiltinCallName(callee):
 						addRef(callee)
-					} else if strings.Contains(callee, "$") {
+					case strings.Contains(callee, "$"):
 						addDynExpr(callee)
+						if len(parts) > 1 {
+							bodyArg := parts[1]
+							if strings.ContainsAny(bodyArg, "=:$") || strings.Contains(bodyArg, "undefine") || strings.Contains(bodyArg, "include") {
+								if vt.dynamicCallMutatingBody == nil {
+									vt.dynamicCallMutatingBody = map[string]bool{}
+								}
+								vt.dynamicCallMutatingBody[name] = true
+							}
+						}
 						scanDeps(callee, depth+1)
 					}
 					for _, p := range parts[1:] {
@@ -10453,7 +10543,7 @@ func (vt *makeVarTracker) resolveDynamicVarExprTargets(dynExpr string) (targets 
 }
 
 func (vt *makeVarTracker) varMayReachEval(name string) bool {
-	if len(vt.hasDirectEval) == 0 || name == "" {
+	if (len(vt.hasDirectEval) == 0 && len(vt.dynamicVarExprs) == 0) || name == "" {
 		return false
 	}
 	if vt.hasDirectEval[name] {
@@ -10479,10 +10569,13 @@ func (vt *makeVarTracker) varMayReachEval(name string) bool {
 		for _, dynExpr := range vt.dynamicVarExprs[cur] {
 			targets, conservative := vt.resolveDynamicVarExprTargets(dynExpr)
 			if conservative {
-				return true
+				if len(vt.hasDirectEval) > 0 || vt.dynamicCallMutatingBody[cur] {
+					return true
+				}
+				continue
 			}
 			for _, tgt := range targets {
-				if vt.hasDirectEval[tgt] || (vt.hasDirectEval["*"] && !makeVarAlwaysResolved(vt.envs, tgt)) {
+				if tgt == "eval" || vt.hasDirectEval[tgt] || (vt.hasDirectEval["*"] && !makeVarAlwaysResolved(vt.envs, tgt)) {
 					return true
 				}
 				if !visited[tgt] {
@@ -10520,7 +10613,10 @@ func (vt *makeVarTracker) textMayReachEval(text string) bool {
 	if strings.Contains(text, "$(eval") || strings.Contains(text, "${eval") {
 		return true
 	}
-	if len(vt.hasDirectEval) == 0 || !strings.Contains(text, "$") {
+	if len(vt.hasDirectEval) == 0 && len(vt.dynamicVarExprs) == 0 && !strings.Contains(text, "eval") && !strings.Contains(text, "$(call") && !strings.Contains(text, "${call") {
+		return false
+	}
+	if !strings.Contains(text, "$") {
 		return false
 	}
 	found := false
@@ -10580,7 +10676,7 @@ func (vt *makeVarTracker) textMayReachEval(text string) bool {
 				if varPart != "" {
 					if strings.Contains(varPart, "$") {
 						targets, conservative := vt.resolveDynamicVarExprTargets(varPart)
-						if conservative {
+						if conservative && (len(vt.hasDirectEval) > 0 || len(vt.dynamicCallMutatingBody) > 0) {
 							found = true
 							return
 						}
@@ -10600,7 +10696,7 @@ func (vt *makeVarTracker) textMayReachEval(text string) bool {
 			case !hasArgs:
 				if strings.Contains(inner, "$") {
 					targets, conservative := vt.resolveDynamicVarExprTargets(inner)
-					if conservative {
+					if conservative && (len(vt.hasDirectEval) > 0 || len(vt.dynamicCallMutatingBody) > 0) {
 						found = true
 						return
 					}
@@ -10669,11 +10765,24 @@ func (vt *makeVarTracker) textMayReachEval(text string) bool {
 				parts := splitMakeTopLevelCommas(rest)
 				if len(parts) > 0 {
 					callee := strings.TrimSpace(parts[0])
+					if callee == "eval" {
+						found = true
+						return
+					}
 					if strings.Contains(callee, "$") {
 						targets, conservative := vt.resolveDynamicVarExprTargets(callee)
 						if conservative {
-							found = true
-							return
+							if len(vt.hasDirectEval) > 0 {
+								found = true
+								return
+							}
+							if len(parts) > 1 {
+								bodyArg := parts[1]
+								if strings.ContainsAny(bodyArg, "=:$") || strings.Contains(bodyArg, "undefine") || strings.Contains(bodyArg, "include") {
+									found = true
+									return
+								}
+							}
 						}
 						for _, tgt := range targets {
 							if tgt == "eval" || (!isKnownMakeBuiltinCallName(tgt) && vt.varMayReachEval(tgt)) {
@@ -10737,6 +10846,7 @@ func (vt *makeVarTracker) handleUndefine(line string) bool {
 			vt.markModifiedVar(resolvedName)
 			if len(vt.condStack) == 0 {
 				delete(vt.dynamicVarExprs, resolvedName)
+				delete(vt.dynamicCallMutatingBody, resolvedName)
 			}
 		}
 	}
@@ -10826,6 +10936,7 @@ func (vt *makeVarTracker) handleGlobalVarAssign(line string) bool {
 	}
 	if len(vt.condStack) == 0 && allCanOverwrite && op != "+=" && op != "?=" {
 		delete(vt.dynamicVarExprs, name)
+		delete(vt.dynamicCallMutatingBody, name)
 	}
 	vt.recordVarEvalDeps(name, val)
 	if val != "" && (op == ":=" || op == "::=" || op == ":::=" || op == "!=" || (op == "+=" && makeVarCanBeSimple(vt.envs, name))) {
@@ -11070,8 +11181,10 @@ func firstUnescapedMakePercent(s string) int {
 }
 
 // applyMakeSubstRefToWord applies GNU Make `$(VAR:pat=repl)` semantics to a
-// single loop word: `%` patterns use `makeWordPatternReplace` (`patsubst`),
-// while patterns without `%` replace a matching suffix.
+// single word: when `pat` contains an unescaped `%`, delegates to
+// `makeWordPatternReplace` (`patsubst`, unescaping `\%` in both `pat` and
+// `repl`); otherwise unescapes `\%` in `pat` (per GNU Make `find_percent`) and
+// replaces a matching suffix with verbatim `repl`.
 func applyMakeSubstRefToWord(word, pat, repl string) string {
 	if word == "" {
 		return ""
@@ -11080,8 +11193,9 @@ func applyMakeSubstRefToWord(word, pat, repl string) string {
 		out, _ := makeWordPatternReplace(pat, repl, word)
 		return out
 	}
-	if strings.HasSuffix(word, pat) {
-		return word[:len(word)-len(pat)] + repl
+	suffix := unescapeMakePercent(pat)
+	if strings.HasSuffix(word, suffix) {
+		return word[:len(word)-len(suffix)] + repl
 	}
 	return word
 }
@@ -11294,42 +11408,45 @@ func (vt *makeVarTracker) applyEvalSideEffectsFromText(text string) {
 		}
 		return
 	}
-	if strings.Contains(text, "$(eval") || strings.Contains(text, "${eval") {
+	if strings.Contains(text, "$(eval") || strings.Contains(text, "${eval") ||
+		(strings.Contains(text, "eval") && (strings.Contains(text, "$(call") || strings.Contains(text, "${call"))) {
 		_, evalBodies, dyn := scanMakeTemplateInvocationsEx(text, false, false, false, vt.envs, vt.overflow, &vt.steps)
 		if dyn {
 			vt.invalidateAllVars()
 		}
-		for _, eb := range evalBodies {
-			ebTrim := strings.TrimSpace(eb)
-			if ebTrim == "" {
-				continue
-			}
-			if !strings.Contains(ebTrim, "$") {
-				allHandled := true
-				for _, line := range strings.Split(ebTrim, "\n") {
-					if strings.HasPrefix(line, "\t") {
-						continue
-					}
-					lt := stripUnescapedMakeComment(line)
-					if lt == "" {
-						continue
-					}
-					if vt.handleUndefine(lt) || vt.handleGlobalVarAssign(lt) {
-						continue
-					}
-					if _, _, _, _, _, _, okHdr := parseMakefileTargetHeaderWithState(lt); okHdr {
-						continue
-					}
-					allHandled = false
-					break
-				}
-				if allHandled {
+		if len(evalBodies) > 0 {
+			for _, eb := range evalBodies {
+				ebTrim := strings.TrimSpace(eb)
+				if ebTrim == "" {
 					continue
 				}
+				if !strings.Contains(ebTrim, "$") {
+					allHandled := true
+					for _, line := range strings.Split(ebTrim, "\n") {
+						if strings.HasPrefix(line, "\t") {
+							continue
+						}
+						lt := stripUnescapedMakeComment(line)
+						if lt == "" {
+							continue
+						}
+						if vt.handleUndefine(lt) || vt.handleGlobalVarAssign(lt) {
+							continue
+						}
+						if _, _, _, _, _, _, okHdr := parseMakefileTargetHeaderWithState(lt); okHdr {
+							continue
+						}
+						allHandled = false
+						break
+					}
+					if allHandled {
+						continue
+					}
+				}
+				vt.invalidateAllVars()
 			}
-			vt.invalidateAllVars()
+			return
 		}
-		return
 	}
 	if vt.textMayReachEval(text) {
 		vt.invalidateAllVars()
@@ -12385,7 +12502,7 @@ func evalMakeBuiltinCall(callee string, rawArgs []string, env makeVarEnv, checkC
 		}
 		return strings.Join(strings.Fields(rawArgs[0]), " "), true
 	case "addprefix", "addsuffix":
-		if len(rawArgs) != 2 {
+		if len(rawArgs) < 2 {
 			return "", false
 		}
 		affix := rawArgs[0]
@@ -12399,8 +12516,38 @@ func evalMakeBuiltinCall(callee string, rawArgs []string, env makeVarEnv, checkC
 			}
 		}
 		return strings.Join(out, " "), true
+	case "firstword", "lastword":
+		if len(rawArgs) < 1 {
+			return "", false
+		}
+		return evalMakeFirstOrLastWord(rawArgs[0], callee == "firstword"), true
+	case "sort":
+		if len(rawArgs) < 1 {
+			return "", false
+		}
+		return evalMakeSortWords(rawArgs[0]), true
+	case "dir":
+		if len(rawArgs) < 1 {
+			return "", false
+		}
+		return evalMakeDirWords(rawArgs[0]), true
+	case "notdir":
+		if len(rawArgs) < 1 {
+			return "", false
+		}
+		return evalMakeNotdirWords(rawArgs[0]), true
+	case "basename":
+		if len(rawArgs) < 1 {
+			return "", false
+		}
+		return evalMakeBasenameWords(rawArgs[0]), true
+	case "suffix":
+		if len(rawArgs) < 1 {
+			return "", false
+		}
+		return evalMakeSuffixWords(rawArgs[0]), true
 	case "filter", "filter-out":
-		if len(rawArgs) != 2 {
+		if len(rawArgs) < 2 {
 			return "", false
 		}
 		pats := strings.Fields(rawArgs[0])
@@ -12419,7 +12566,7 @@ func evalMakeBuiltinCall(callee string, rawArgs []string, env makeVarEnv, checkC
 		}
 		return strings.Join(out, " "), true
 	case "patsubst":
-		if len(rawArgs) != 3 {
+		if len(rawArgs) < 3 {
 			return "", false
 		}
 		pat, repl := rawArgs[0], rawArgs[1]
@@ -12430,7 +12577,7 @@ func evalMakeBuiltinCall(callee string, rawArgs []string, env makeVarEnv, checkC
 		}
 		return strings.Join(out, " "), true
 	case "subst":
-		if len(rawArgs) != 3 {
+		if len(rawArgs) < 3 {
 			return "", false
 		}
 		return makeSubst(rawArgs[0], rawArgs[1], rawArgs[2]), true
@@ -13342,8 +13489,8 @@ func substituteFrozenSingleDollarVarsMultiWithOverflow(line string, callArgs []s
 							for _, rc := range replCands {
 								if patHasPct {
 									if pctIdx := firstUnescapedMakePercent(rc); pctIdx >= 0 {
-										pre := unescapeMakePercent(rc[:pctIdx])
-										suf := unescapeMakePercent(rc[pctIdx+1:])
+										pre := unescapeMakePercentWithTrailing(rc[:pctIdx], true)
+										suf := rc[pctIdx+1:]
 										addSubstChoice(pre + suf)
 										if useCLIPlaceholder || isMaskedForeachVar {
 											addSubstChoice(pre + frozenCLIPlaceholder + suf)
@@ -15034,6 +15181,29 @@ func extractEagerPass1MakeInvocations(rawText string, callArgs []string, env mak
 					if strings.Contains(callee, "$") {
 						scan(callee, depth+1)
 					}
+					calleeIsEval := callee == "eval"
+					if !calleeIsEval && strings.Contains(callee, "$") && len(parts) > 1 {
+						if env == nil || overflow || hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(callee, env)) {
+							calleeIsEval = true
+						} else if expC, uC, ovC := expandMakeVarsChecked(callee, env, 0, false); uC || ovC || strings.TrimSpace(expC) == "eval" {
+							calleeIsEval = true
+						} else if defC, uD, ovD := expandMakeVarsChecked(callee, env, 0, true); uD || ovD || strings.TrimSpace(defC) == "eval" {
+							calleeIsEval = true
+						}
+					}
+					if calleeIsEval && len(parts) > 1 {
+						eb := parts[1]
+						scan(eb, depth+1)
+						if strings.TrimSpace(eb) != "" && !slices.Contains(evalBodies, eb) {
+							evalBodies = append(evalBodies, eb)
+						}
+						if callee == "eval" {
+							for _, extra := range parts[2:] {
+								scan(extra, depth+1)
+							}
+							break
+						}
+					}
 					cArgs := make([]string, len(parts)-1)
 					for idx, p := range parts[1:] {
 						scan(p, depth+1)
@@ -16632,22 +16802,12 @@ func extractMakePatternStem(pattern, concrete string) (string, bool) {
 	if strings.Contains(pattern, "$") || strings.Contains(concrete, "$") || strings.Contains(concrete, "%") {
 		return "", false
 	}
-	pctIdx := -1
-	for i := 0; i < len(pattern); i++ {
-		if pattern[i] == '\\' && i+1 < len(pattern) {
-			i++
-			continue
-		}
-		if pattern[i] == '%' {
-			pctIdx = i
-			break
-		}
-	}
+	pctIdx := firstUnescapedMakePercent(pattern)
 	if pctIdx < 0 {
 		return "", false
 	}
-	prefix := unescapeMakePercent(pattern[:pctIdx])
-	suffix := unescapeMakePercent(pattern[pctIdx+1:])
+	prefix := unescapeMakePercentWithTrailing(pattern[:pctIdx], true)
+	suffix := pattern[pctIdx+1:]
 	if len(concrete) <= len(prefix)+len(suffix) ||
 		!strings.HasPrefix(concrete, prefix) ||
 		!strings.HasSuffix(concrete, suffix) {
@@ -16659,21 +16819,11 @@ func extractMakePatternStem(pattern, concrete string) (string, bool) {
 // instantiateMakePatternStem replaces the first unescaped `%` in pattern with
 // stem (e.g. `ci-%` + `smoke` -> `ci-smoke`).
 func instantiateMakePatternStem(pattern, stem string) (string, bool) {
-	pctIdx := -1
-	for i := 0; i < len(pattern); i++ {
-		if pattern[i] == '\\' && i+1 < len(pattern) {
-			i++
-			continue
-		}
-		if pattern[i] == '%' {
-			pctIdx = i
-			break
-		}
-	}
+	pctIdx := firstUnescapedMakePercent(pattern)
 	if pctIdx < 0 {
 		return "", false
 	}
-	return unescapeMakePercent(pattern[:pctIdx]) + stem + unescapeMakePercent(pattern[pctIdx+1:]), true
+	return unescapeMakePercentWithTrailing(pattern[:pctIdx], true) + stem + pattern[pctIdx+1:], true
 }
 
 func makeTargetsCanMatch(a, b string) bool {
@@ -16935,17 +17085,54 @@ func splitMakeTopLevelCommas(s string) []string {
 // `$(and ...)`, `$(strip ...)`, and evaluating literal `$(subst from,to,text)`)
 // alongside any unresolved generative Make function expressions (`subst`,
 // `patsubst`, `shell`, `join`, `addprefix`, `addsuffix`, `filter`,
-// `filter-out`, `word`, `wordlist`, `firstword`, `lastword`) so callers can
-// fail closed when an `$(eval ...)` synthesizes a rule or GOFLAGS assignment.
+// `filter-out`, `word`, `wordlist`, `firstword`, `lastword`, `sort`, `strip`,
+// `dir`, `notdir`, `suffix`, `basename`, `realpath`, `abspath`, and
+// `$(call <builtin>,...)`) so callers can fail closed when an `$(eval ...)`
+// synthesizes a rule or GOFLAGS assignment.
+func isMakeGenerativeFuncName(fn string) bool {
+	switch fn {
+	case "subst", "patsubst", "shell", "join", "addprefix", "addsuffix",
+		"filter", "filter-out", "word", "wordlist", "firstword", "lastword",
+		"sort", "dir", "notdir", "suffix", "basename", "realpath", "abspath":
+		return true
+	default:
+		return false
+	}
+}
+
+// makeBuiltinCallMaxArgs returns the maximum number of parameters accepted by a
+// built-in Make function when invoked via `$(call <builtin>,arg1,arg2,...)`.
+// Per GNU Make's function table, extra trailing parameters passed through `call`
+// are ignored by fixed-arity built-ins. Returns 0 for variadic built-ins.
+func makeBuiltinCallMaxArgs(fn string) int {
+	switch fn {
+	case "eval", "strip", "firstword", "lastword", "sort", "dir", "notdir",
+		"basename", "suffix", "realpath", "abspath", "shell":
+		return 1
+	case "addprefix", "addsuffix", "filter", "filter-out", "join", "word", "findstring":
+		return 2
+	case "subst", "patsubst", "wordlist", "if":
+		return 3
+	default:
+		return 0
+	}
+}
+
+func makeBuiltinCallTruncatedArgs(fn string, callArgs []string) []string {
+	if maxArgs := makeBuiltinCallMaxArgs(fn); maxArgs > 0 && len(callArgs) > maxArgs {
+		return callArgs[:maxArgs]
+	}
+	return callArgs
+}
+
 func extractMakeEvalCandidateTexts(evalBody string) (candidates, generativeExprs []string) {
-	isGenerativeMakeFunc := func(fn string) bool {
-		switch fn {
-		case "subst", "patsubst", "shell", "join", "addprefix", "addsuffix",
-			"filter", "filter-out", "word", "wordlist", "firstword", "lastword":
-			return true
-		default:
-			return false
+	hasColonlessDynamicBranch := func(branches []string) bool {
+		for _, br := range branches {
+			if strings.Contains(br, "$") && !makeEvalTextAllGenSublinesHaveOuterRuleColon(br) {
+				return true
+			}
 		}
+		return false
 	}
 	var collect func(expr string, depth int)
 	collect = func(expr string, depth int) {
@@ -17004,12 +17191,55 @@ func extractMakeEvalCandidateTexts(evalBody string) (candidates, generativeExprs
 				for _, branch := range args[1:] {
 					collect(branch, depth+1)
 				}
+				if hasColonlessDynamicBranch(args[1:]) {
+					generativeExprs = append(generativeExprs, inner)
+				}
 			case (head == "or" || head == "and") && rest != "":
-				for _, arg := range splitMakeTopLevelCommas(rest) {
+				args := splitMakeTopLevelCommas(rest)
+				for _, arg := range args {
 					collect(arg, depth+1)
+				}
+				if hasColonlessDynamicBranch(args) {
+					generativeExprs = append(generativeExprs, inner)
 				}
 			case head == "strip" && rest != "":
 				collect(rest, depth+1)
+				if strings.Contains(rest, "$") {
+					generativeExprs = append(generativeExprs, inner)
+				}
+			case head == "call" && rest != "":
+				args := splitMakeTopLevelCommas(rest)
+				if len(args) >= 2 {
+					callee := strings.TrimSpace(args[0])
+					switch {
+					case callee == "eval":
+						evalArg := args[1]
+						collect(evalArg, depth+1)
+						if strings.Contains(evalArg, "$") {
+							generativeExprs = append(generativeExprs, "call eval,"+evalArg)
+						}
+					case callee == "if":
+						ifArgs := makeBuiltinCallTruncatedArgs("if", args[1:])
+						for _, branch := range ifArgs[1:] {
+							collect(branch, depth+1)
+						}
+						if hasColonlessDynamicBranch(ifArgs[1:]) {
+							generativeExprs = append(generativeExprs, callee+" "+strings.Join(ifArgs, ","))
+						}
+					case callee == "or" || callee == "and":
+						for _, arg := range args[1:] {
+							collect(arg, depth+1)
+						}
+						if hasColonlessDynamicBranch(args[1:]) {
+							generativeExprs = append(generativeExprs, callee+" "+strings.Join(args[1:], ","))
+						}
+					case callee == "strip" || isMakeGenerativeFuncName(callee):
+						truncArgs := makeBuiltinCallTruncatedArgs(callee, args[1:])
+						generativeExprs = append(generativeExprs, callee+" "+strings.Join(truncArgs, ","))
+					case strings.Contains(callee, "$"):
+						generativeExprs = append(generativeExprs, "call "+rest)
+					}
+				}
 			case head == "subst" && rest != "":
 				args := splitMakeTopLevelCommas(rest)
 				if len(args) >= 3 {
@@ -17021,7 +17251,7 @@ func extractMakeEvalCandidateTexts(evalBody string) (candidates, generativeExprs
 				} else {
 					generativeExprs = append(generativeExprs, inner)
 				}
-			case isGenerativeMakeFunc(head) && rest != "":
+			case isMakeGenerativeFuncName(head) && rest != "":
 				generativeExprs = append(generativeExprs, inner)
 			}
 			i = j
@@ -17069,6 +17299,13 @@ func makeEvalTextAllGenSublinesHaveOuterRuleColon(eb string) bool {
 // assignment syntax after expanding Make variables against active branch
 // environments and template definitions.
 func makeGenExprMayEmitRuleSyntax(gen string, branches []evalBranchSnapshot, envs []makeVarEnv, defs map[string]makeTemplateDef, overflow bool, checkGOFLAGS bool, outerHasRuleColon bool) bool {
+	return makeGenExprMayEmitRuleSyntaxDepth(gen, branches, envs, defs, overflow, checkGOFLAGS, outerHasRuleColon, 0)
+}
+
+func makeGenExprMayEmitRuleSyntaxDepth(gen string, branches []evalBranchSnapshot, envs []makeVarEnv, defs map[string]makeTemplateDef, overflow bool, checkGOFLAGS bool, outerHasRuleColon bool, depth int) bool {
+	if depth > 8 {
+		return true
+	}
 	if strings.HasPrefix(gen, "shell ") || strings.HasPrefix(gen, "shell\t") {
 		return true
 	}
@@ -17080,7 +17317,10 @@ func makeGenExprMayEmitRuleSyntax(gen string, branches []evalBranchSnapshot, env
 		return strings.Contains(s, ":")
 	}
 	hasDollar := strings.Contains(gen, "$")
-	if matchesText(gen, hasDollar) {
+	trimmedGen := strings.TrimSpace(gen)
+	fnName := makeExprHeadToken(trimmedGen)
+	isConditionalFunc := fnName == "if" || fnName == "or" || fnName == "and"
+	if !isConditionalFunc && fnName != "call" && matchesText(gen, hasDollar) {
 		return true
 	}
 	if !hasDollar {
@@ -17089,15 +17329,54 @@ func makeGenExprMayEmitRuleSyntax(gen string, branches []evalBranchSnapshot, env
 	if overflow {
 		return true
 	}
-	fnName := makeExprHeadToken(strings.TrimSpace(gen))
 	isWordSelector := fnName == "filter" || fnName == "filter-out" || fnName == "word" ||
 		fnName == "wordlist" || fnName == "firstword" || fnName == "lastword" ||
-		fnName == "sort" || fnName == "strip"
+		fnName == "sort" || fnName == "strip" || isConditionalFunc ||
+		fnName == "dir" || fnName == "notdir" || fnName == "suffix" ||
+		fnName == "basename" || fnName == "realpath" || fnName == "abspath"
 	checkCLIPlaceholder := fnName == "join" || fnName == "subst" || fnName == "patsubst" ||
 		((isWordSelector || fnName == "addprefix" || fnName == "addsuffix") && !outerHasRuleColon) ||
 		(isWordSelector && checkGOFLAGS && (fnName == "filter" || fnName == "filter-out" || fnName == "wordlist" || fnName == "sort" || fnName == "strip"))
 	checkInEnv := func(env makeVarEnv, brDefs map[string]makeTemplateDef) bool {
-		cands, ov := substituteFrozenSingleDollarVarsMultiWithOverflow(gen, nil, env, brDefs, false, 0)
+		if fnName == "call" {
+			rest := strings.TrimLeft(trimmedGen[len("call"):], " \t")
+			args := splitMakeTopLevelCommas(rest)
+			if len(args) < 2 {
+				return false
+			}
+			var calleeCands []string
+			for _, useCLI := range []bool{false, true} {
+				cands, ov := substituteFrozenSingleDollarVarsMultiWithOverflow(args[0], nil, env, brDefs, useCLI, 0)
+				if ov {
+					return true
+				}
+				for _, c := range cands {
+					rc := strings.TrimSpace(c)
+					if rc == "eval" || rc == "shell" || strings.Contains(rc, "$(__FROZEN_CLI__)") {
+						return true
+					}
+					if rc != "" && !slices.Contains(calleeCands, rc) {
+						calleeCands = append(calleeCands, rc)
+					}
+				}
+			}
+			singleBranch := []evalBranchSnapshot{{env: env, defs: brDefs}}
+			for _, rc := range calleeCands {
+				if rc == "strip" || rc == "if" || rc == "or" || rc == "and" || isMakeGenerativeFuncName(rc) {
+					truncArgs := makeBuiltinCallTruncatedArgs(rc, args[1:])
+					if makeGenExprMayEmitRuleSyntaxDepth(rc+" "+strings.Join(truncArgs, ","), singleBranch, nil, brDefs, false, checkGOFLAGS, outerHasRuleColon, depth+1) {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		exprToExpand := gen
+		if isConditionalFunc {
+			// Wrap `if`/`or`/`and` in `$(...)` so lazy short-circuiting skips dead branches.
+			exprToExpand = "$(" + trimmedGen + ")"
+		}
+		cands, ov := substituteFrozenSingleDollarVarsMultiWithOverflow(exprToExpand, nil, env, brDefs, false, 0)
 		if ov {
 			return true
 		}
@@ -17107,12 +17386,12 @@ func makeGenExprMayEmitRuleSyntax(gen string, branches []evalBranchSnapshot, env
 			}
 		}
 		if checkCLIPlaceholder {
-			cliCands, cliOv := substituteFrozenSingleDollarVarsMultiWithOverflow(gen, nil, env, brDefs, true, 0)
+			cliCands, cliOv := substituteFrozenSingleDollarVarsMultiWithOverflow(exprToExpand, nil, env, brDefs, true, 0)
 			if cliOv {
 				return true
 			}
 			for _, cand := range cliCands {
-				if strings.Contains(cand, "$(__FROZEN_CLI__)") || matchesText(cand, true) {
+				if strings.Contains(cand, "$(__FROZEN_CLI__)") || hasUnescapedMakeVarRef(cand) || matchesText(cand, true) {
 					return true
 				}
 			}
@@ -23049,13 +23328,51 @@ func scanMakeTemplateInvocationsDetailed(s string, inDefineBody, trackDirectRefs
 			case (strings.HasPrefix(inner, "call ") || strings.HasPrefix(inner, "call\t")):
 				argRest := strings.TrimLeft(inner[len("call"):], " \t")
 				parts := splitMakeTopLevelCommas(argRest)
-				callee := parts[0]
+				callee := strings.TrimSpace(parts[0])
 				var callArgs []string
 				if len(parts) > 1 {
 					callArgs = parts[1:]
 				}
-				addCall(callee, callArgs, insideEval, false)
-				scan(argRest, insideEval)
+				// Per GNU Make §8.6, `$(call eval,BODY,ignored...)` invokes the built-in
+				// `eval` on `callArgs[0]` only (while `call` still expands all arguments).
+				calleeCanBeEval := callee == "eval"
+				if !calleeCanBeEval && !inDefineBody && strings.Contains(callee, "$") && len(callArgs) > 0 {
+					if envs == nil || globalOverflow {
+						calleeCanBeEval = true
+					} else {
+						for _, env := range envs {
+							if hasUnescapedMakeVarRef(makeCommandLineOverridablePattern(callee, env)) {
+								calleeCanBeEval = true
+								break
+							}
+							if expC, uC, ovC := expandMakeVarsChecked(callee, env, 0, false); uC || ovC || strings.TrimSpace(expC) == "eval" {
+								calleeCanBeEval = true
+								break
+							}
+							if defC, uD, ovD := expandMakeVarsChecked(callee, env, 0, true); uD || ovD || strings.TrimSpace(defC) == "eval" {
+								calleeCanBeEval = true
+								break
+							}
+						}
+					}
+				}
+				if calleeCanBeEval && len(callArgs) > 0 {
+					evalBody := callArgs[0]
+					if strings.TrimSpace(evalBody) != "" {
+						evalBodies = append(evalBodies, evalBody)
+					}
+					scan(evalBody, true)
+					for _, extra := range callArgs[1:] {
+						scan(extra, false)
+					}
+					if callee != "eval" {
+						addCall(callee, callArgs, insideEval, false)
+						scan(callee, insideEval)
+					}
+				} else {
+					addCall(callee, callArgs, insideEval, false)
+					scan(argRest, insideEval)
+				}
 			case (strings.HasPrefix(inner, "eval ") || strings.HasPrefix(inner, "eval\t")):
 				evalBody := strings.TrimLeft(inner[len("eval"):], " \t")
 				if evalBody != "" {
@@ -44782,12 +45099,12 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 				mf:   "override t := test\n$(foreach t,lint,$(eval $(t:other=test): export GOFLAGS := -short))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
-				// Lock: non-concrete foreach subst ref with `_check` target suffix must stay accepted.
+				// Control (already accepted on d91a02f): non-concrete foreach subst ref with `_check` target suffix stays accepted.
 				name: "foreach_nonconcrete_subst_ref_benign_suffix_check_safe",
 				mf:   "override t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:a=fmt)_check: ; @true))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
 			{
-				// Lock: non-concrete foreach subst ref with benign `@true` recipe must not false-reject GOFLAGS.
+				// Control (already accepted on d91a02f): non-concrete foreach subst ref with benign `@true` recipe does not false-reject GOFLAGS.
 				name: "foreach_nonconcrete_subst_ref_benign_fmt_goflags_safe",
 				mf:   "override t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:lint=fmt): ; @true))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
 			},
@@ -44798,6 +45115,7 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 				}
 			})
 		}
+		// Control (already accepted on d91a02f): non-concrete foreach subst ref with `_check` suffix stays accepted for recipe check.
 		t.Run("foreach_nonconcrete_subst_ref_benign_suffix_check_recipe_safe", func(t *testing.T) {
 			mf := "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:a=fmt)_check: ; @true))\n"
 			if got, ok := makefileTargetRecipeLines(mf, "test"); !ok || !makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
@@ -45014,24 +45332,28 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 			})
 		}
 
-		// Regressions (failed open on 54a7a603dea6): CLI-supplied `:` in join and 0-word empty addprefix/addsuffix recipe overrides.
+		// Fail-closed recipe-override cases for generative Make expressions and concrete-affix empty-list handling.
 		for _, tc := range []struct {
 			name string
 			mf   string
 		}{
 			{
+				// Regression (failed open on d91a02f): CLI-supplied `:` in join.
 				name: "gen_join_undef_var_override_recipe_reject",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(join test,$(UNDEF) ; @echo HIJACKED))\n",
 			},
 			{
+				// Lock (already fails closed on d91a02f; locks concrete-affix 0-word empty candidate).
 				name: "addprefix_empty_names_override_recipe_reject",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nNAMES :=\ndefine BODY\n$$(addprefix build/,$$(NAMES))test: ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
 			},
 			{
+				// Lock (already fails closed on d91a02f; locks concrete-affix 0-word empty candidate on CLI override).
 				name: "addprefix_cli_empty_names_override_recipe_reject",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nNAMES := foo\ndefine BODY\n$$(addprefix build/,$$(NAMES))test: ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
 			},
 			{
+				// Lock (already fails closed on d91a02f; locks concrete-affix 0-word empty candidate for addsuffix).
 				name: "addsuffix_empty_names_override_recipe_reject",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nNAMES :=\ndefine BODY\ntest$$(addsuffix .out,$$(NAMES)): ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
 			},
@@ -45102,18 +45424,22 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 			mf   string
 		}{
 			{
+				// Regression (false-rejected on d91a02f).
 				name: "benign_addprefix_targets_nonoverride_safe",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nTARGETS := a b\n$(eval $(addprefix build/,$(TARGETS)): ; @true)\n",
 			},
 			{
+				// Control (already accepted on d91a02f).
 				name: "benign_addprefix_targets_override_safe",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TARGETS := a b\n$(eval $(addprefix build/,$(TARGETS)): ; @true)\n",
 			},
 			{
+				// Regression (false-rejected on d91a02f).
 				name: "benign_firstword_override_target_name_safe",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TARGET_NAME := lint\n$(eval $(firstword $(TARGET_NAME)): ; @true)\n",
 			},
 			{
+				// Regression (false-rejected on d91a02f).
 				name: "benign_override_subst_safe",
 				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride X := foo\n$(eval $(subst foo,bar,$(X)): ; @true)\n",
 			},
@@ -45127,6 +45453,7 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 				}
 			})
 		}
+		// Control (already accepted on d91a02f).
 		t.Run("benign_firstword_nonoverride_target_name_goflags_safe", func(t *testing.T) {
 			mf := "TARGET_NAME := lint\n$(eval $(firstword $(TARGET_NAME)): ; @true)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
 			if makefileSetsGOFLAGSForTarget(mf, "test") {
@@ -45200,43 +45527,43 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 				wantErr: true,
 			},
 			{
-				// Regression (failed open on 54a7a603dea6).
+				// Lock (already fails closed on d91a02f; locks concrete-affix 0-word empty candidate on real repo Makefile).
 				name:    "repo_plus_addprefix_empty_names_override_recipe_rejected",
 				append:  "\nNAMES :=\ndefine BODY\n$$(addprefix build/,$$(NAMES))test: ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
 				wantErr: true,
 			},
 			{
-				// Regression (failed open on 8dcb05632072).
+				// Regression (failed open on d91a02f).
 				name:    "repo_plus_gen_firstword_undef_var_override_recipe_rejected",
 				append:  "\n$(eval $(firstword $(UNDEF)) ; @echo HIJACKED)\n",
 				wantErr: true,
 			},
 			{
-				// Regression (failed open on 8dcb05632072).
+				// Regression (failed open on d91a02f).
 				name:    "repo_plus_subst_trailing_comma_in_body_override_recipe_rejected",
 				append:  "\ndefine BODY\n$$(subst X,st,teX: ; @printf '%s,%s\\n' HI JACKED)\nendef\n$(eval $(BODY))\n",
 				wantErr: true,
 			},
 			{
-				// Regression (failed open on 220443fedbe6).
+				// Regression (failed open on d91a02f).
 				name:    "repo_plus_gen_firstword_comment_colon_decoy_rejected",
 				append:  "\n$(eval $(firstword $(UNDEF)) ; @echo HIJACKED # note: x)\n",
 				wantErr: true,
 			},
 			{
-				// Regression (failed open on 220443fedbe6).
+				// Regression (failed open on d91a02f).
 				name:    "repo_plus_gen_addprefix_undef_colon_rejected",
 				append:  "\n$(eval $(addprefix test,$(UNDEF)) ; @echo HIJACKED)\n",
 				wantErr: true,
 			},
 			{
-				// Lock (already rejected on real repo Makefile on 220443fedbe6; direct recipe-override regression is gen_multiline_decoy_body_firstword_undef_override_recipe_reject).
+				// Regression (failed open on d91a02f).
 				name:    "repo_plus_gen_multiline_decoy_body_rejected",
 				append:  "\ndefine BODY\nfoo: ; @true\n$$(firstword $$(UNDEF)) ; @echo HIJACKED\nendef\n$(eval $(BODY))\n",
 				wantErr: true,
 			},
 			{
-				// Lock: non-concrete foreach subst ref with benign `_check` suffix stays accepted on real repo Makefile.
+				// Control (already accepted on d91a02f): non-concrete foreach subst ref with benign `_check` suffix stays accepted on real repo Makefile.
 				name:    "repo_plus_foreach_nonconcrete_subst_ref_benign_suffix_check_safe",
 				append:  "\noverride t := foo\nTARGETS ?= lint\n$(foreach t,$(TARGETS),$(eval $(t:a=fmt)_check: ; @true))\n",
 				wantErr: false,
@@ -45244,6 +45571,625 @@ func TestIssue274MakeAndShellEdgeCases(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				err := checkCIBuildAndRaceTimeouts(repoCI, tc.prepend+repoMF+tc.append)
+				if tc.wantErr && err == nil {
+					t.Errorf("%s: checkCIBuildAndRaceTimeouts unexpectedly succeeded (expected error)", tc.name)
+				}
+				if !tc.wantErr && err != nil {
+					t.Errorf("%s: checkCIBuildAndRaceTimeouts unexpectedly failed: %v", tc.name, err)
+				}
+			})
+		}
+	})
+}
+
+func TestIssue277MakeAndShellEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	t.Run("escaped_percent_in_substitution_references", func(t *testing.T) {
+		t.Parallel()
+
+		// Unit checks matching live GNU Make 4.4.1 escaped-% semantics across suffix and % patsubst modes.
+		for _, tc := range []struct {
+			name string
+			word string
+			pat  string
+			repl string
+			want string
+		}{
+			{
+				// Regression (failed on 7487a7d0a68d): suffix pat unescapes `\%` -> `%`.
+				name: "suffix_pat_escaped_percent",
+				word: "x%",
+				pat:  `x\%`,
+				repl: "test",
+				want: "test",
+			},
+			{
+				// Regression (failed on 7487a7d0a68d): partial suffix pat unescapes `\%` -> `%`.
+				name: "suffix_partial_pat_escaped_percent",
+				word: "foo%bar",
+				pat:  `\%bar`,
+				repl: "baz",
+				want: "foobaz",
+			},
+			{
+				// Regression (failed on 7487a7d0a68d): triple backslash before `%` unescapes to `\%`.
+				name: "suffix_pat_triple_backslash_percent",
+				word: `x\%`,
+				pat:  `x\\\%`,
+				repl: "test",
+				want: "test",
+			},
+			{
+				// Control: GNU Make keeps `repl` verbatim in suffix mode when `pat` has no unescaped `%`.
+				name: "suffix_repl_escaped_percent_stays_verbatim",
+				word: "x",
+				pat:  "x",
+				repl: `te\%st`,
+				want: `te\%st`,
+			},
+			{
+				// Control (already passed on 7487a7d0a68d; locks against collapsing `\\` not preceding `%`).
+				name: "suffix_pat_double_backslash_non_percent",
+				word: `a\\b`,
+				pat:  `a\\b`,
+				repl: "test",
+				want: "test",
+			},
+			{
+				// Control: when `pat` has an unescaped `%`, `repl` unescapes `\%` -> `%`.
+				name: "pattern_mode_repl_escaped_percent_unescaped",
+				word: "x",
+				pat:  "%x",
+				repl: `t\%st`,
+				want: "t%st",
+			},
+			{
+				// Control: even backslashes before `%` treat `%` as wildcard and halve `\\` -> `\`.
+				name: "pattern_mode_double_backslash_wildcard",
+				word: `a\Xb`,
+				pat:  `a\\%b`,
+				repl: "c%d",
+				want: "cXd",
+			},
+			{
+				// Control: even backslashes before `%` in `repl` halve `\\` -> `\` and splice stem.
+				name: "pattern_mode_repl_double_backslash_wildcard",
+				word: "aXb",
+				pat:  "a%b",
+				repl: `c\\%d`,
+				want: `c\Xd`,
+			},
+		} {
+			t.Run("word_"+tc.name, func(t *testing.T) {
+				if got := applyMakeSubstRefToWord(tc.word, tc.pat, tc.repl); got != tc.want {
+					t.Errorf("applyMakeSubstRefToWord(%q, %q, %q) = %q, want %q", tc.word, tc.pat, tc.repl, got, tc.want)
+				}
+				env := makeVarEnv{"V": {val: tc.word, simple: true, override: true}}
+				gotRef, ok := evalMakeSubstRef("V:"+tc.pat+"="+tc.repl, env, 0, false)
+				if !ok || gotRef != tc.want {
+					t.Errorf("evalMakeSubstRef(%q) = (%q, %v), want (%q, true)", "V:"+tc.pat+"="+tc.repl, gotRef, ok, tc.want)
+				}
+			})
+		}
+
+		// Control (already passed on 7487a7d0a68d; locks `unescapeMakePercentWithTrailing` for `\\` before `%` in `repl`).
+		t.Run("masked_subst_ref_repl_double_backslash_before_pct", func(t *testing.T) {
+			env := makeVarEnv{"V": {val: "aXb", simple: false, unresolved: true}}
+			cands, ov := substituteFrozenSingleDollarVarsMultiWithOverflow(`$(V:a%b=c\\%d)`, nil, env, nil, true, 0)
+			if ov {
+				t.Errorf("unexpected overflow")
+				return
+			}
+			if !slices.Contains(cands, `c\d`) {
+				t.Errorf("expected empty-stem candidate %q in %q", `c\d`, cands)
+			}
+		})
+
+		// Regression (failed on 7487a7d0a68d & b4a3b6de): text after the first wildcard `%` keeps `\%` literal per GNU Make `find_percent`.
+		t.Run("pattern_suffix_after_wildcard_keeps_escaped_percent_literal", func(t *testing.T) {
+			if got, ok := makeWordPatternReplace(`a%b\%c`, "X", `aZb\%c`); !ok || got != "X" {
+				t.Errorf("makeWordPatternReplace(a%%b\\%%c, X, aZb\\%%c) = (%q, %v), want (X, true)", got, ok)
+			}
+			if got, ok := makeWordPatternReplace(`a%b\%c`, "X", `aZb%c`); ok || got != `aZb%c` {
+				t.Errorf("makeWordPatternReplace(a%%b\\%%c, X, aZb%%c) = (%q, %v), want (aZb%%c, false)", got, ok)
+			}
+			if got, ok := makeWordPatternReplace(`a%b`, `c%d\%e`, "aZb"); !ok || got != `cZd\%e` {
+				t.Errorf("makeWordPatternReplace(a%%b, c%%d\\%%e, aZb) = (%q, %v), want (cZd\\%%e, true)", got, ok)
+			}
+			if !makeTargetOrPatternMatches(`a%b\%c`, `aZb\%c`) || makeTargetOrPatternMatches(`a%b\%c`, `aZb%c`) {
+				t.Errorf("makeTargetOrPatternMatches did not keep \\%% literal after wildcard %%")
+			}
+		})
+
+		// Lock (already passed on 7487a7d0a68d; regression lock against b4a3b6de): extractMakePatternStem & instantiateMakePatternStem halve `\\` right before `%`.
+		t.Run("pattern_stem_double_backslash_before_wildcard", func(t *testing.T) {
+			stem, ok := extractMakePatternStem(`a\\%b`, `a\Xb`)
+			if !ok || stem != "X" {
+				t.Errorf("extractMakePatternStem(a\\\\%%b, a\\Xb) = (%q, %v), want (X, true)", stem, ok)
+			}
+			inst, ok := instantiateMakePatternStem(`a\\%b.dep`, "X")
+			if !ok || inst != `a\Xb.dep` {
+				t.Errorf("instantiateMakePatternStem(a\\\\%%b.dep, X) = (%q, %v), want (a\\Xb.dep, true)", inst, ok)
+			}
+		})
+
+		// End-to-end GOFLAGS and recipe-override regressions for escaped `%` in `foreach` substitution refs.
+		t.Run("foreach_suffix_pat_escaped_percent_goflags_reject", func(t *testing.T) {
+			// Regression (failed open on 7487a7d0a68d).
+			mf := "override t := foo\n$(foreach t,x%,$(eval $(t:x\\%=test): export GOFLAGS := -short))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if !makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("foreach_suffix_pat_escaped_percent_goflags_reject failed open")
+			}
+		})
+		t.Run("foreach_suffix_pat_escaped_percent_recipe_reject", func(t *testing.T) {
+			// Regression (failed open on 7487a7d0a68d).
+			mf := "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride t := foo\n$(foreach t,x%,$(eval $(t:x\\%=test): ; @echo HIJACKED))\n"
+			if got, _ := makefileTargetRecipeLines(mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+				t.Errorf("foreach_suffix_pat_escaped_percent_recipe_reject failed open: got=%v", got)
+			}
+		})
+		t.Run("eval_make_subst_ref_escaped_percent_pat_goflags_reject", func(t *testing.T) {
+			// Regression (failed open on 7487a7d0a68d).
+			mf := "override V := x%\n$(eval $(V:x\\%=test): export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if !makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("eval_make_subst_ref_escaped_percent_pat_goflags_reject failed open")
+			}
+		})
+		t.Run("foreach_pattern_mode_repl_escaped_percent_becomes_pattern_rule_reject", func(t *testing.T) {
+			// Control (pattern mode unescapes `t\%st` -> `t%st`, matching `test`).
+			mf := "override t := foo\n$(foreach t,x,$(eval $(t:%x=t\\%st): export GOFLAGS := -short))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if !makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("foreach_pattern_mode_repl_escaped_percent_becomes_pattern_rule_reject failed open")
+			}
+		})
+		t.Run("foreach_suffix_mode_repl_escaped_percent_does_not_match_test_safe", func(t *testing.T) {
+			// Control (GNU Make keeps `t\%st` literal in suffix mode -> explicit target `t%st`, not pattern matching `test`).
+			mf := "override t := foo\n$(foreach t,x,$(eval $(t:x=t\\%st): export GOFLAGS := -short))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n"
+			if makefileSetsGOFLAGSForTarget(mf, "test") {
+				t.Errorf("foreach_suffix_mode_repl_escaped_percent_does_not_match_test_safe false-rejected test")
+			}
+		})
+	})
+
+	t.Run("generative_eval_coverage", func(t *testing.T) {
+		t.Parallel()
+
+		// Regressions (all failed open on 7487a7d0a68d): sort, strip, filename functions, and $(call <builtin>,...).
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "eval_sort_undef_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(sort $(UNDEF)) ; @echo HIJACKED)\n",
+			},
+			{
+				name: "eval_strip_undef_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(strip $(UNDEF)) ; @echo HIJACKED)\n",
+			},
+			{
+				name: "eval_notdir_undef_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(notdir $(UNDEF)) ; @echo HIJACKED)\n",
+			},
+			{
+				name: "eval_dir_undef_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(dir $(UNDEF)) ; @echo HIJACKED)\n",
+			},
+			{
+				name: "eval_basename_undef_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(basename $(UNDEF)) ; @echo HIJACKED)\n",
+			},
+			{
+				name: "eval_suffix_undef_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(suffix $(UNDEF)) ; @echo HIJACKED)\n",
+			},
+			{
+				name: "eval_call_firstword_undef_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(call firstword,$(UNDEF)) ; @echo HIJACKED)\n",
+			},
+			{
+				name: "eval_call_dyn_override_fn_undef_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride FN := firstword\n$(eval $(call $(FN),$(UNDEF)) ; @echo HIJACKED)\n",
+			},
+			{
+				name: "eval_call_if_undef_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(call if,1,$(UNDEF)) ; @echo HIJACKED)\n",
+			},
+			{
+				name: "eval_headerless_if_undef_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(if 1,$(UNDEF)) ; @echo HIJACKED)\n",
+			},
+			{
+				name: "eval_nested_call_eval_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(call eval,test: ; @echo HIJACKED))\n",
+			},
+			{
+				name: "standalone_call_eval_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nDUMMY := $(call eval,test: ; @echo HIJACKED)\n",
+			},
+			{
+				name: "eval_if_recipe_colon_eq_decoy_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(if 1,$(UNDEF) ; @x:=1; echo HIJACKED))\n",
+			},
+			{
+				name: "eval_if_comment_colon_decoy_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(if 1,$(UNDEF) ; @echo HIJACKED # note: x))\n",
+			},
+			{
+				name: "eval_call_if_recipe_colon_eq_decoy_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(call if,1,$(UNDEF) ; @x:=1; echo HIJACKED))\n",
+			},
+			{
+				name: "standalone_call_dyn_nonoverride_fn_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nFN := noop\nnoop = ok\nDUMMY := $(call $(FN),test: ; @echo HIJACKED)\n",
+			},
+			{
+				// Lock (already fails closed on 7487a7d0a68d; regression lock against b4a3b6de extra call parameter join).
+				name: "eval_call_firstword_extra_arg_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(call firstword,test,ignored): ; @echo HIJACKED)\n",
+			},
+			{
+				// Regression (failed open on 7487a7d0a68d & b4a3b6de): $(call eval,BODY,ignored) evaluates arg 1 only.
+				name: "standalone_call_eval_extra_arg_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\nDUMMY := $(call eval,test: ; @echo HIJACKED,ignored)\n",
+			},
+			{
+				// Regression (failed open on 7487a7d0a68d & b4a3b6de): nested pure function composition 2 levels deep.
+				name: "eval_nested_sort_sort_undef_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(sort $(sort $(UNDEF))) ; @echo HIJACKED)\n",
+			},
+			{
+				// Regression (failed open on 7487a7d0a68d & b4a3b6de): nested notdir(sort(UNDEF)) 2 levels deep.
+				name: "eval_nested_notdir_sort_undef_override_recipe_reject",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(notdir $(sort $(UNDEF))) ; @echo HIJACKED)\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got, _ := makefileTargetRecipeLines(tc.mf, "test"); makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+					t.Errorf("%s failed open: got=%v", tc.name, got)
+				}
+			})
+		}
+
+		// Regressions (all failed open on 7487a7d0a68d): GOFLAGS prereq edges via sort, strip, notdir, and $(call sort,...).
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				name: "eval_sort_undef_prereq_goflags_reject",
+				mf:   "$(eval $(sort $(UNDEF)) prep)\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "eval_strip_undef_prereq_goflags_reject",
+				mf:   "$(eval $(strip $(UNDEF)) prep)\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "eval_notdir_undef_prereq_goflags_reject",
+				mf:   "$(eval $(notdir $(UNDEF)) prep)\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "eval_call_sort_undef_prereq_goflags_reject",
+				mf:   "$(eval $(call sort,$(UNDEF)) prep)\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "eval_call_dyn_nonoverride_fn_undef_prereq_goflags_reject",
+				mf:   "FN := firstword\n$(eval $(call $(FN),$(UNDEF)) prep)\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Lock (already fails closed on 7487a7d0a68d; guards notdir empty-slot preservation).
+				name: "eval_notdir_empty_slot_goflags_reject",
+				mf:   "override PATHS := build/lint dir/\n$(eval $(notdir $(PATHS))test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "standalone_call_eval_goflags_reject",
+				mf:   "DUMMY := $(call eval,test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "standalone_call_eval_clears_guard_reject",
+				mf:   "override ENABLE_QUICK := yes\nDUMMY := $(call eval,override ENABLE_QUICK :=)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; echo HI\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "eval_if_goflags_colon_eq_decoy_reject",
+				mf:   "$(eval $(if 1,$(UNDEF) export GOFLAGS := -short))\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "standalone_call_dyn_override_eval_backslash_goflags_reject",
+				mf:   "override ENABLE_QUICK := yes\noverride FN := eval\nDUMMY := $(call $(FN),override ENABLE_QUICK :=)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "standalone_call_dyn_qmark_fn_goflags_reject",
+				mf:   "FN ?= safe\nsafe =\nDUMMY := $(call $(FN),test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "wrapped_dyn_call_override_eval_backslash_goflags_reject",
+				mf:   "override ENABLE_QUICK := yes\noverride FN := eval\nwrap = $(call $(FN),override ENABLE_QUICK :=)\nDUMMY := $(wrap)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				name: "wrapped_dyn_call_qmark_fn_backslash_goflags_reject",
+				mf:   "override ENABLE_QUICK := yes\nFN ?= safe\nsafe =\nwrap = $(call $(FN),override ENABLE_QUICK :=)\nDUMMY := $(wrap)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Lock (already fails closed on 7487a7d0a68d; regression lock against b4a3b6de extra call arg join).
+				name: "eval_call_firstword_extra_arg_goflags_reject",
+				mf:   "$(eval $(call firstword,test,ignored): export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Lock (already fails closed on 7487a7d0a68d; regression lock against b4a3b6de extra call arg join).
+				name: "eval_call_lastword_extra_arg_goflags_reject",
+				mf:   "$(eval $(call lastword,lint test,ignored): export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Lock (already fails closed on 7487a7d0a68d; regression lock against b4a3b6de extra call arg join).
+				name: "eval_call_sort_extra_arg_goflags_reject",
+				mf:   "$(eval $(call sort,test,ignored): export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Lock (already fails closed on 7487a7d0a68d; regression lock against b4a3b6de extra call arg join).
+				name: "eval_call_dir_extra_arg_goflags_reject",
+				mf:   "$(eval $(call dir,./test,ignored)test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Lock (already fails closed on 7487a7d0a68d; regression lock against b4a3b6de extra call arg join).
+				name: "eval_call_notdir_extra_arg_goflags_reject",
+				mf:   "$(eval $(call notdir,build/test,ignored): export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Lock (already fails closed on 7487a7d0a68d; regression lock against b4a3b6de extra call arg join).
+				name: "eval_call_basename_extra_arg_goflags_reject",
+				mf:   "$(eval $(call basename,test.o,ignored): export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Lock (already fails closed on 7487a7d0a68d; regression lock against b4a3b6de extra call arg join).
+				name: "eval_call_suffix_extra_arg_goflags_reject",
+				mf:   "$(eval foo$(call suffix,a.test,ignored): export GOFLAGS := -short)\nfoo.test: test\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Regression (failed open on 7487a7d0a68d & b4a3b6de): $(call eval,BODY,ignored) evaluates arg 1 only.
+				name: "standalone_call_eval_extra_arg_goflags_reject",
+				mf:   "DUMMY := $(call eval,test: export GOFLAGS := -short,ignored)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Regression (failed open on 7487a7d0a68d & b4a3b6de): nested sort(sort(UNDEF)) prereq edge.
+				name: "eval_nested_sort_sort_undef_prereq_goflags_reject",
+				mf:   "$(eval $(sort $(sort $(UNDEF))) prep)\nprep:\n\t$(eval test: export GOFLAGS := -short)\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if !makefileSetsGOFLAGSForTarget(tc.mf, "test") {
+					t.Errorf("%s failed open in makefileSetsGOFLAGSForTarget", tc.name)
+				}
+			})
+		}
+
+		// Direct unit pin: notdir preserves empty word slots per GNU Make §8.3.
+		t.Run("notdir_preserves_empty_word_slot_unit", func(t *testing.T) {
+			if got, ok := evalPureMakeWordFunc("notdir build/lint dir/", makeVarEnv{}, 0, false); !ok || got != "lint " {
+				t.Errorf("evalPureMakeWordFunc(notdir build/lint dir/) = (%q, %v), want (%q, true)", got, ok, "lint ")
+			}
+			if got, ok := evalPureMakeWordFunc("notdir dir/", makeVarEnv{}, 0, false); !ok || got != "" {
+				t.Errorf("evalPureMakeWordFunc(notdir dir/) = (%q, %v), want (%q, true)", got, ok, "")
+			}
+		})
+
+		// Regression (failed on 7487a7d0a68d & b4a3b6de): evalMakeBuiltinCall ignores extra trailing call parameters per GNU Make arity.
+		t.Run("eval_make_builtin_call_ignores_extra_args_unit", func(t *testing.T) {
+			for _, tc := range []struct {
+				fn   string
+				args []string
+				want string
+			}{
+				{fn: "firstword", args: []string{"test", "ignored"}, want: "test"},
+				{fn: "lastword", args: []string{"lint test", "ignored"}, want: "test"},
+				{fn: "sort", args: []string{"b a", "ignored"}, want: "a b"},
+				{fn: "dir", args: []string{"a/b", "ignored"}, want: "a/"},
+				{fn: "notdir", args: []string{"build/test", "ignored"}, want: "test"},
+				{fn: "basename", args: []string{"test.o", "ignored"}, want: "test"},
+				{fn: "suffix", args: []string{"foo.test", "ignored"}, want: ".test"},
+				{fn: "addprefix", args: []string{"te", "st", "ignored"}, want: "test"},
+				{fn: "subst", args: []string{"X", "st", "teX", "ignored"}, want: "test"},
+			} {
+				got, ok := evalMakeBuiltinCall(tc.fn, tc.args, makeVarEnv{}, false, 0)
+				if !ok || got != tc.want {
+					t.Errorf("evalMakeBuiltinCall(%q, %q) = (%q, %v), want (%q, true)", tc.fn, tc.args, got, ok, tc.want)
+				}
+			}
+		})
+
+		// Benign positive controls for sort, strip, notdir, basename, and $(call <builtin>,...) (must stay accepted).
+		for _, tc := range []struct {
+			name string
+			mf   string
+		}{
+			{
+				// Regression (false-rejected on 7487a7d0a68d before sort in evalPureMakeWordFunc).
+				name: "benign_override_sort_targets_safe",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TARGETS := lint fmt\n$(eval $(sort $(TARGETS)): ; @true)\n",
+			},
+			{
+				// Control (already accepted on 7487a7d0a68d).
+				name: "benign_override_strip_targets_safe",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TARGETS := lint fmt\n$(eval $(strip $(TARGETS)): ; @true)\n",
+			},
+			{
+				// Regression (false-rejected on 7487a7d0a68d before notdir in evalPureMakeWordFunc).
+				name: "benign_notdir_literal_target_safe",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(notdir build/lint): ; @true)\n",
+			},
+			{
+				// Regression (false-rejected on 7487a7d0a68d before basename in evalPureMakeWordFunc).
+				name: "benign_basename_literal_target_safe",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(basename build/lint.o): ; @true)\n",
+			},
+			{
+				// Regression (false-rejected on 7487a7d0a68d before sort in evalMakeBuiltinCall).
+				name: "benign_call_sort_override_targets_safe",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TARGETS := lint fmt\n$(eval $(call sort,$(TARGETS)): ; @true)\n",
+			},
+			{
+				// Regression (false-rejected on 7487a7d0a68d before notdir in evalMakeBuiltinCall).
+				name: "benign_call_notdir_literal_target_safe",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n$(eval $(call notdir,build/lint): ; @true)\n",
+			},
+			{
+				// Regression (false-rejected on 7487a7d0a68d before firstword in evalMakeBuiltinCall).
+				name: "benign_call_override_fn_firstword_safe",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride FN := firstword\noverride TARGET_NAME := lint\n$(eval $(call $(FN),$(TARGET_NAME)): ; @true)\n",
+			},
+			{
+				// Control (already accepted on 7487a7d0a68d): benign dynamic call under override selector does not invalidate guard.
+				name: "benign_dyn_call_plain_arg_preserves_guard_safe",
+				mf:   "override ENABLE_QUICK := yes\noverride HANDLER := fn\nfn = $(1)\nDUMMY := $(call $(HANDLER),foo)\nifdef ENABLE_QUICK\nquick-check:\nendif\n\texport GOFLAGS=-short; true\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Control (already accepted on 7487a7d0a68d): benign 2-hop wrapped dynamic call under override selector preserves guard and backslash continuation.
+				name: "benign_wrapped_dyn_call_override_handler_safe",
+				mf:   "override ENABLE_QUICK := yes\noverride HANDLER := fn\nfn = $(1)\nwrap = $(call $(HANDLER),foo)\nDUMMY := $(wrap)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\ntest:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\n",
+			},
+			{
+				// Regression (false-rejected on 7487a7d0a68d): benign 2-level nested sort over override TARGETS stays accepted.
+				name: "benign_nested_sort_override_targets_safe",
+				mf:   "test:\n\t$(GOTEST) -race -cover -count=1 -timeout=25m ./...\noverride TARGETS := lint fmt\n$(eval $(sort $(sort $(TARGETS))): ; @true)\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if makefileSetsGOFLAGSForTarget(tc.mf, "test") {
+					t.Errorf("%s false-rejected GOFLAGS", tc.name)
+				}
+				if got, ok := makefileTargetRecipeLines(tc.mf, "test"); !ok || !makefileRecipesHaveMatchingGoTest(got, isMakefileTestGoTest) {
+					t.Errorf("%s false-rejected recipe: ok=%v got=%v", tc.name, ok, got)
+				}
+			})
+		}
+	})
+
+	t.Run("real_repo_checks", func(t *testing.T) {
+		t.Parallel()
+		repoCI := testsupport.ReadRepoText(t, ".github/workflows/ci.yml")
+		repoMF := testsupport.ReadRepoText(t, "Makefile")
+		for _, tc := range []struct {
+			name    string
+			append  string
+			wantErr bool
+		}{
+			{
+				// Regression (failed open on 7487a7d0a68d).
+				name:    "repo_plus_foreach_escaped_percent_pat_goflags_rejected",
+				append:  "\noverride t := foo\n$(foreach t,x%,$(eval $(t:x\\%=test): export GOFLAGS := -short))\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 7487a7d0a68d).
+				name:    "repo_plus_eval_sort_undef_override_recipe_rejected",
+				append:  "\n$(eval $(sort $(UNDEF)) ; @echo HIJACKED)\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 7487a7d0a68d).
+				name:    "repo_plus_eval_notdir_undef_override_recipe_rejected",
+				append:  "\n$(eval $(notdir $(UNDEF)) ; @echo HIJACKED)\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 7487a7d0a68d).
+				name:    "repo_plus_eval_call_firstword_undef_override_recipe_rejected",
+				append:  "\n$(eval $(call firstword,$(UNDEF)) ; @echo HIJACKED)\n",
+				wantErr: true,
+			},
+			{
+				// Regression (false-rejected on 7487a7d0a68d).
+				name:    "repo_plus_benign_override_sort_targets_safe",
+				append:  "\noverride TARGETS := lint fmt\n$(eval $(sort $(TARGETS)): ; @true)\n",
+				wantErr: false,
+			},
+			{
+				// Regression (false-rejected on 7487a7d0a68d).
+				name:    "repo_plus_benign_call_sort_override_targets_safe",
+				append:  "\noverride TARGETS := lint fmt\n$(eval $(call sort,$(TARGETS)): ; @true)\n",
+				wantErr: false,
+			},
+			{
+				// Lock (already fails closed on 7487a7d0a68d; guards notdir empty-slot preservation on real repo Makefile).
+				name:    "repo_plus_eval_notdir_empty_slot_goflags_rejected",
+				append:  "\noverride PATHS := build/lint dir/\n$(eval $(notdir $(PATHS))test: export GOFLAGS := -short)\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 7487a7d0a68d).
+				name:    "repo_plus_eval_call_dyn_fn_undef_override_recipe_rejected",
+				append:  "\noverride FN := firstword\n$(eval $(call $(FN),$(UNDEF)) ; @echo HIJACKED)\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 7487a7d0a68d).
+				name:    "repo_plus_eval_call_if_undef_override_recipe_rejected",
+				append:  "\n$(eval $(call if,1,$(UNDEF)) ; @echo HIJACKED)\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 7487a7d0a68d).
+				name:    "repo_plus_standalone_call_eval_goflags_rejected",
+				append:  "\nDUMMY := $(call eval,test: export GOFLAGS := -short)\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 7487a7d0a68d).
+				name:    "repo_plus_standalone_call_eval_override_recipe_rejected",
+				append:  "\nDUMMY := $(call eval,test: ; @echo HIJACKED)\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 7487a7d0a68d).
+				name:    "repo_plus_eval_if_recipe_colon_eq_decoy_rejected",
+				append:  "\n$(eval $(if 1,$(UNDEF) ; @x:=1; echo HIJACKED))\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 7487a7d0a68d).
+				name:    "repo_plus_standalone_call_dyn_nonoverride_fn_override_recipe_rejected",
+				append:  "\nFN := noop\nnoop = ok\nDUMMY := $(call $(FN),test: ; @echo HIJACKED)\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 7487a7d0a68d).
+				name:    "repo_plus_wrapped_dyn_call_override_eval_backslash_rejected",
+				append:  "\noverride ENABLE_QUICK := yes\noverride FN := eval\nwrap = $(call $(FN),override ENABLE_QUICK :=)\nDUMMY := $(wrap)\noverride TARGET := unused\nifdef ENABLE_QUICK\nquick-check:\nendif\n\toverride TARGET := \\\ntest\n$(TARGET): export GOFLAGS := -short\n",
+				wantErr: true,
+			},
+			{
+				// Lock (already fails closed on 7487a7d0a68d; regression lock against b4a3b6de extra call parameter join).
+				name:    "repo_plus_eval_call_firstword_extra_arg_goflags_rejected",
+				append:  "\n$(eval $(call firstword,test,ignored): export GOFLAGS := -short)\n",
+				wantErr: true,
+			},
+			{
+				// Lock (already fails closed on 7487a7d0a68d; regression lock against b4a3b6de extra call parameter join).
+				name:    "repo_plus_eval_call_notdir_extra_arg_goflags_rejected",
+				append:  "\n$(eval $(call notdir,build/test,ignored): export GOFLAGS := -short)\n",
+				wantErr: true,
+			},
+			{
+				// Lock (already fails closed on 7487a7d0a68d; regression lock against b4a3b6de extra call parameter join).
+				name:    "repo_plus_eval_call_sort_extra_arg_goflags_rejected",
+				append:  "\n$(eval $(call sort,test,ignored): export GOFLAGS := -short)\n",
+				wantErr: true,
+			},
+			{
+				// Lock (already fails closed on 7487a7d0a68d; regression lock against b4a3b6de extra call parameter join).
+				name:    "repo_plus_eval_call_firstword_extra_arg_override_recipe_rejected",
+				append:  "\n$(eval $(call firstword,test,ignored): ; @echo HIJACKED)\n",
+				wantErr: true,
+			},
+			{
+				// Regression (failed open on 7487a7d0a68d & b4a3b6de).
+				name:    "repo_plus_eval_nested_sort_sort_undef_override_recipe_rejected",
+				append:  "\n$(eval $(sort $(sort $(UNDEF))) ; @echo HIJACKED)\n",
+				wantErr: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := checkCIBuildAndRaceTimeouts(repoCI, repoMF+tc.append)
 				if tc.wantErr && err == nil {
 					t.Errorf("%s: checkCIBuildAndRaceTimeouts unexpectedly succeeded (expected error)", tc.name)
 				}
