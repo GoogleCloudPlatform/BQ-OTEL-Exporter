@@ -79143,6 +79143,7 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				"host = db.example user = reader password = '[REDACTED]' sslmode = require",
 			false,
 		)
+		// Parity guard: confirms JSON msg single-quoted libpq spacing matches standalone behavior.
 		assertExactParity(
 			t,
 			"json_msg_single_quoted_libpq_spaces",
@@ -79203,6 +79204,7 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				"[GET http://[::1/cb?password=[REDACTED]]",
 			false,
 		)
+		// Parity guard: confirms bare HTTP request targets inside JSON msg remain redacted and valid JSON.
 		assertExactParity(
 			t,
 			"json_msg_bare_http_request_line",
@@ -79233,8 +79235,10 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 					want: "Str([REDACTED])",
 				},
 				{
+					// Regression check: 7-char tok_9a8 is below collectBearerTokenSpans's 8-byte floor,
+					// guarding the appendNonQuotedStructuralSpansCore Str( fast path.
 					name: "bare_str_bearer",
-					in:   "Str(Bearer tok_9988776655443322)\n",
+					in:   "Str(Bearer tok_9a8)\n",
 					want: "Str(Bearer [REDACTED])",
 				},
 				{
@@ -79332,6 +79336,7 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				"level=warn authorization=[REDACTED],component=bq",
 			false,
 		)
+		// Parity guard: confirms JSON msg authorization=denied before an HTTP request matches logfmt.
 		assertExactParity(
 			t,
 			"json_msg_authorization_denied_before_http_request",
@@ -79371,6 +79376,7 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 				`open "/tmp/benign.txt": permission denied: detail`,
 			false,
 		)
+		// Parity guard: confirms JSON-escaped credentials: open quoted path redacts untrusted tails.
 		assertExactParity(
 			t,
 			"json_credentials_open_quoted_path_masks_tail",
@@ -79378,6 +79384,662 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 			`{"error":"credentials: open \"[REDACTED]\": permission denied: [REDACTED]"}`,
 			true,
 		)
+	})
+}
+
+func TestCollectorIssue273FollowUps(t *testing.T) {
+	assertExactParity := func(t *testing.T, name, input, want string, checkJSON bool) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			direct := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(input, nil, nil), "\r\n")
+			if direct != want {
+				t.Fatalf("direct = %q, want %q", direct, want)
+			}
+			if checkJSON && !json.Valid([]byte(direct)) {
+				t.Fatalf("direct JSON invalid: %s", direct)
+			}
+			doubleDirect := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(direct+"\n", nil, nil), "\r\n")
+			if doubleDirect != want {
+				t.Fatalf("double-sanitized direct = %q, want %q", doubleDirect, want)
+			}
+			for _, step := range []int{0, 1, 7, 64, 4096} {
+				var buf boundedDiagBuffer
+				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+				writeDiagBoundaryChunks(t, &buf, input, step)
+				if got := buf.String(); got != want {
+					t.Fatalf("stream(step=%d) = %q, want %q", step, got, want)
+				}
+			}
+		})
+	}
+
+	t.Run("logfmt_password_with_anchor_key_tail_masked_in_full", func(t *testing.T) {
+		assertExactParity(
+			t,
+			"space_separated_logfmt_vs_standalone_and_quoted_conn_strings",
+			"level=warn password=sec;host=db.example component=bq\n"+
+				"level=warn password=sec;server=db component=bq\n"+
+				"password=sec;host=db.example component=bq\n"+
+				"Password=SecretPass273;Server=db\n"+
+				"Server=db;Uid=sa;Password=SecretPass273;Encrypt=yes\n"+
+				`msg="Password=SecretPass273;Server=db"`+"\n"+
+				`level=warn msg="note=1 password=sec;host=db.example component=bq"`+"\n",
+			"level=warn password=[REDACTED] component=bq\n"+
+				"level=warn password=[REDACTED] component=bq\n"+
+				"password=[REDACTED] component=bq\n"+
+				"Password=[REDACTED];Server=db\n"+
+				"Server=db;Uid=sa;Password=[REDACTED];Encrypt=yes\n"+
+				`msg="Password=[REDACTED];Server=db"`+"\n"+
+				`level=warn msg="note=1 password=[REDACTED] component=bq"`,
+			false,
+		)
+		// Regression check: JSON msg space-separated logfmt password with anchor-key tail masks in full.
+		assertExactParity(
+			t,
+			"json_msg_logfmt_password_with_anchor_key_tail_masked_in_full",
+			`{"msg":"level=warn password=sec;host=db.example component=bq"}`+"\n",
+			`{"msg":"level=warn password=[REDACTED] component=bq"}`,
+			true,
+		)
+		// Parity guard: confirms standalone post-password anchor inside JSON msg/connectionString stays preserved.
+		assertExactParity(
+			t,
+			"json_msg_standalone_post_password_server_anchor",
+			`{"msg":"Password=SecretPass273;Server=db"}`+"\n",
+			`{"msg":"Password=[REDACTED];Server=db"}`,
+			true,
+		)
+		// Parity guard: confirms JSON connectionString post-password Server anchor preserves ;Server=db.
+		assertExactParity(
+			t,
+			"json_connectionstring_post_password_server_anchor",
+			`{"connectionString":"Password=SecretPass273;Server=db"}`+"\n",
+			`{"connectionString":"Password=[REDACTED];Server=db"}`,
+			true,
+		)
+	})
+
+	t.Run("benign_200_uuid_titlecase_basic_prose_and_unquoted_open_tail", func(t *testing.T) {
+		assertExactParity(
+			t,
+			"plain_200_uuid_preserved_while_401_403_otp_and_query_masked",
+			"auth=ok GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"oauth_client=ready GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1 200\n"+
+				"authorization=ok GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"GET /webhooks/550e8400-e29b-41d4-a716-446655440000 401\n"+
+				"GET /webhooks/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1 403\n"+
+				"GET /auth/otp/3G8X5Q2Z HTTP/1.1 200\n"+
+				"GET /cb?password=SecretPass273 200\n"+
+				"authorization=ok GET /api/v1/items/0123456789abcdef01234567 200\n"+
+				"authorization=Bearer tok_abc123456789 GET /download/ZZSECRETOPAQUE273TOKENXX 200\n"+
+				"authorization=Bearer tok_abc123456789 GET /share/ZZSECRETOPAQUE273TOKENXX 200\n"+
+				"authorization=Bearer tok_abc123456789 GET /files/ZZSECRETOPAQUE273TOKENXX 200\n"+
+				"authorization=Bearer tok_abc123456789 GET /webhooks/ZZSECRETOPAQUE273TOKENXX 200\n"+
+				"authorization=Bearer tok_abc123456789 GET /s/ZZSECRETOPAQUE273TOKENXX 200\n"+
+				"auth=ok GET /auth/otp/123e4567-e89b-12d3-a456-426614174000 200\n"+
+				"authorization=ok GET /download/123e4567-e89b-12d3-a456-426614174000 200\n"+
+				"authorization=ok GET /download/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /files/reports/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /share/links/0123456789abcdef01234567 200\n"+
+				"authorization=ok GET /s/v1/550e8400-e29b-41d4-a716-446655440000 404\n"+
+				"authorization=ok GET /webhooks/v2/550e8400-e29b-41d4-a716-446655440000 404\n"+
+				"authorization=ok GET /api/v1/items/0123456789abcdef01234567 404\n"+
+				"authorization=ok GET /download-file/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /file-download/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /signed-download/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /share-link/0123456789abcdef01234567 200\n"+
+				"authorization=ok GET /public-share/550e8400-e29b-41d4-a716-446655440000 404\n"+
+				"authorization=ok GET /shared-file/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /webhook-callback/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /file_download/v2/550e8400-e29b-41d4-a716-446655440000 404\n"+
+				"authorization=ok GET /go/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /go/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /v1/s/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api/s/0123456789abcdef01234567 200\n"+
+				"authorization=ok GET /tenant/r/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api/go/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api/go/0123456789abcdef01234567 200\n"+
+				"authorization=ok GET /api/go//550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api/go/550e8400-e29b-41d4-a716-446655440000/meta 200\n"+
+				"authorization=ok GET /downloadFile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /v1/downloadFile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /DownloadFile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /tenant-a/DownloadFile/0123456789abcdef01234567 404\n"+
+				"authorization=ok GET /shareLink/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /v1/shareLink/0123456789abcdef01234567 200\n"+
+				"authorization=ok GET /webhookCallback/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /tenant-a/webhookCallback/0123456789abcdef01234567 404\n"+
+				"authorization=ok GET /fileDownload/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /publicShare/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /oauth2Callback/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /OAuth2Callback/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /magicLink/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /passwordReset/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /APIKey/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /HTTPSDownload/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /download.file/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /download%2Dfile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /download%5Ffile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /file%2Edownload/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /upload/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /v1/export/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /signed-url/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /signedUrl/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /credentials/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /v1/credentials/0123456789abcdef01234567 200\n"+
+				"authorization=ok GET /authentication/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /authorization/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /jwt/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /assertion/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /assertions/550e8400-e29b-41d4-a716-446655440000 404\n"+
+				"authorization=ok GET /foo/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /mystery-endpoint/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /profile/v1/foo/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api/v1/UserProfile123456/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /user-apikeys/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /project-passphrase/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /user-privatekey/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /user-sharelink/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /service-bearer/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /user-mystery/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /user-somethingverylongunknown/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /%64ownload/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /%77ebhooks/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /%64ownload/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /v1/%63redentials/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /%69tems/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api%2Fdownload/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api/v1/users/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api/v1/traces/0123456789abcdef01234567 200\n"+
+				"authorization=ok GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000/comments/660e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000/660e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /profile/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /filetype/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /userProfile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /v1/userProfile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /UserProfile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /itemList/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /ItemList/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /userS/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /rService/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /goItems/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /user-s/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /r-service/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api/go/items/550e8400-e29b-41d4-a716-446655440000 200\n",
+			"auth=ok GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"oauth_client=ready GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1 200\n"+
+				"authorization=[REDACTED] GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"GET /webhooks/[REDACTED] 401\n"+
+				"GET /webhooks/[REDACTED] HTTP/1.1 403\n"+
+				"GET /auth/otp/[REDACTED] HTTP/1.1 200\n"+
+				"GET /cb?password=[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /api/v1/items/0123456789abcdef01234567 200\n"+
+				"authorization=[REDACTED] GET /download/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /share/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /files/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /webhooks/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /s/[REDACTED] 200\n"+
+				"auth=ok GET /auth/otp/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /download/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /download/v1/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /files/reports/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /share/links/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /s/v1/[REDACTED] 404\n"+
+				"authorization=[REDACTED] GET /webhooks/[REDACTED] 404\n"+
+				"authorization=[REDACTED] GET /api/v1/items/0123456789abcdef01234567 404\n"+
+				"authorization=[REDACTED] GET /download-file/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /file-download/v1/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /signed-download/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /share-link/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /public-share/[REDACTED] 404\n"+
+				"authorization=[REDACTED] GET /shared-file/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /webhook-callback/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /file_download/v2/[REDACTED] 404\n"+
+				"authorization=[REDACTED] GET /go/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /go/v1/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /v1/s/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /api/s/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /tenant/r/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /api/go/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /api/go/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /api/go//[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /api/go/[REDACTED]/meta 200\n"+
+				"authorization=[REDACTED] GET /downloadFile/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /v1/downloadFile/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /DownloadFile/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /tenant-a/DownloadFile/[REDACTED] 404\n"+
+				"authorization=[REDACTED] GET /shareLink/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /v1/shareLink/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /webhookCallback/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /tenant-a/webhookCallback/[REDACTED] 404\n"+
+				"authorization=[REDACTED] GET /fileDownload/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /publicShare/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /oauth2Callback/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /OAuth2Callback/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /magicLink/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /passwordReset/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /APIKey/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /HTTPSDownload/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /download.file/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /download%2Dfile/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /download%5Ffile/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /file%2Edownload/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /upload/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /v1/export/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /signed-url/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /signedUrl/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /credentials/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /v1/credentials/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /authentication/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /authorization/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /jwt/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /assertion/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /assertions/[REDACTED] 404\n"+
+				"authorization=[REDACTED] GET /foo/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /mystery-endpoint/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /v1/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /api/v1/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /profile/v1/foo/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /api/v1/[REDACTED]/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /user-apikeys/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /project-passphrase/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /user-privatekey/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /user-sharelink/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /service-bearer/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /user-mystery/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /user-somethingverylongunknown/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /%64ownload/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /%77ebhooks/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /%64ownload/items/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /v1/%63redentials/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /%69tems/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /api%2Fdownload/items/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /api/v1/users/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /api/v1/traces/0123456789abcdef01234567 200\n"+
+				"authorization=[REDACTED] GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000/comments/660e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /profile/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /filetype/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /userProfile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /v1/userProfile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /UserProfile/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /itemList/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /ItemList/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /userS/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /rService/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /goItems/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /user-s/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /r-service/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /api/go/items/550e8400-e29b-41d4-a716-446655440000 200",
+			false,
+		)
+		for _, tc := range []struct {
+			name  string
+			input string
+			want  string
+		}{
+			{
+				name:  "json_msg_credentials_route_masked",
+				input: `{"msg":"authorization=ok GET /credentials/550e8400-e29b-41d4-a716-446655440000 200"}` + "\n",
+				want:  `{"msg":"authorization=[REDACTED] GET /credentials/[REDACTED] 200"}`,
+			},
+			{
+				name:  "json_msg_authentication_route_masked",
+				input: `{"msg":"authorization=ok GET /authentication/550e8400-e29b-41d4-a716-446655440000 200"}` + "\n",
+				want:  `{"msg":"authorization=[REDACTED] GET /authentication/[REDACTED] 200"}`,
+			},
+			{
+				name:  "json_msg_authorization_route_masked",
+				input: `{"msg":"authorization=ok GET /authorization/550e8400-e29b-41d4-a716-446655440000 200"}` + "\n",
+				want:  `{"msg":"authorization=[REDACTED] GET /authorization/[REDACTED] 200"}`,
+			},
+			{
+				name:  "json_msg_jwt_route_masked",
+				input: `{"msg":"authorization=ok GET /jwt/550e8400-e29b-41d4-a716-446655440000 200"}` + "\n",
+				want:  `{"msg":"authorization=[REDACTED] GET /jwt/[REDACTED] 200"}`,
+			},
+			{
+				name:  "json_msg_assertion_route_masked",
+				input: `{"msg":"authorization=ok GET /assertion/550e8400-e29b-41d4-a716-446655440000 200"}` + "\n",
+				want:  `{"msg":"authorization=[REDACTED] GET /assertion/[REDACTED] 200"}`,
+			},
+			{
+				name:  "json_msg_percent_encoded_download_route_masked",
+				input: `{"msg":"authorization=ok GET /%64ownload/550e8400-e29b-41d4-a716-446655440000 200"}` + "\n",
+				want:  `{"msg":"authorization=[REDACTED] GET /%64ownload/[REDACTED] 200"}`,
+			},
+		} {
+			assertExactParity(t, tc.name, tc.input, tc.want, true)
+		}
+		assertExactParity(
+			t,
+			"titlecase_basic_words_preserved_while_base64_basic_masked",
+			"Str(Basic Authentication)\n"+
+				"Str(Basic Overview)\n"+
+				`Slice(["Basic Settings"])`+"\n"+
+				"Str(Basic Configuration)\n"+
+				"Str(Basic Documentation)\n"+
+				"Str(Basic Password)\n"+
+				"Str(Basic Secret)\n"+
+				"Str(Basic Qwertyuiopasdfgh)\n"+
+				"Str(Basic Sunshine)\n"+
+				"Str(Basic Qwertyuiop)\n"+
+				"Str(Basic dXNlcjpwYXNz)\n"+
+				`Slice(["Basic dXNlcjpwYXNz"])`+"\n"+
+				"Str(Basic YWRtaW46c2VjcmV0)\n",
+			"Str(Basic Authentication)\n"+
+				"Str(Basic Overview)\n"+
+				`Slice(["Basic Settings"])`+"\n"+
+				"Str(Basic Configuration)\n"+
+				"Str(Basic Documentation)\n"+
+				"Str([REDACTED])\n"+
+				"Str([REDACTED])\n"+
+				"Str([REDACTED])\n"+
+				"Str([REDACTED])\n"+
+				"Str([REDACTED])\n"+
+				"Str([REDACTED])\n"+
+				`Slice(["[REDACTED]"])`+"\n"+
+				"Str([REDACTED])",
+			false,
+		)
+		assertExactParity(
+			t,
+			"authorization_denied_preserves_benign_prose_while_masking_secrets",
+			"level=warn authorization=denied user not permitted component=bq\n"+
+				"level=warn authorization=denied missing scope component=bq\n"+
+				"level=warn authorization=denied request rejected by policy component=bq\n"+
+				"level=warn authorization=denied actor not allowed component=bq\n"+
+				"level=warn authorization=denied user not permitted to access bigquery dataset component=bq\n"+
+				"level=warn authorization=denied failed because IAM service returned 403 component=bq\n"+
+				"level=warn authorization=denied caller does not have permission to use bigquery component=bq\n"+
+				"level=warn authorization=denied missing key component=bq\n"+
+				"level=warn authorization=denied missing key SecretTok273 component=bq\n"+
+				"level=warn authorization=denied missing key mypassphrase component=bq\n"+
+				"level=warn authorization=denied user not permitted on project my-prod-project component=bq\n"+
+				"level=warn authorization=denied user not permitted on dataset my_dataset_1 component=bq\n"+
+				"level=warn authorization=denied user not permitted on project us-east1-prod component=bq\n"+
+				"level=warn authorization=denied user not permitted my_dataset_1 component=bq\n"+
+				"level=warn authorization=denied user not permitted on dataset my_dataset_a1b2c3d4 component=bq\n"+
+				"level=warn authorization=denied user not permitted on dataset my_dataset_634275 component=bq\n"+
+				"level=warn authorization=denied user not permitted on dataset my_dataset_1 SecretTok273Actual component=bq\n"+
+				"level=warn authorization=denied user not permitted on project my-secret-token component=bq\n"+
+				"level=warn authorization=denied user not permitted on project mypassphrase component=bq\n"+
+				"level=warn authorization=denied user not permitted my-prod-project component=bq\n"+
+				"level=warn authorization=denied user not permitted 634275 component=bq\n"+
+				"level=warn authorization=denied user not permitted 4827 component=bq\n"+
+				"level=warn authorization=denied invalid code 0482 component=bq\n"+
+				"level=warn authorization=denied GET SecretTok273Actual component=bq\n"+
+				"level=warn authorization=denied GET tok_a,tok_b component=bq\n"+
+				"level=warn authorization=denied GET sec;ret component=bq\n"+
+				"level=warn authorization=denied user not permitted SecretTok273Actual component=bq\n"+
+				"level=warn authorization=denied mypassphrase here component=bq\n"+
+				"level=warn authorization=denied tok_a for SecretTok273Actual component=bq\n"+
+				"level=warn authorization=denied GET for SecretTok273Actual component=bq\n"+
+				"level=warn authorization=denied SecretTok1 via SecretTok2 component=bq\n"+
+				"level=warn authorization=denied GET user not permitted component=bq\n"+
+				"level=warn authorization=denied GET for mypassphrase component=bq\n"+
+				"level=warn authorization=denied GET mypassphrase component=bq\n"+
+				"level=warn authorization=denied tok_a for mypassphrase component=bq\n"+
+				"level=warn authorization=denied user not permitted mypassphrase component=bq\n"+
+				"level=warn authorization=denied missing scope mypassphrase component=bq\n"+
+				"level=warn authorization=denied GET user is not permitted to access resource at endpoint SecretTok273Actual component=bq\n"+
+				"level=warn authorization=denied user not permitted, SecretTok273Actual component=bq\n"+
+				"authorization=denied GET /verify?token=SecretTok273 403\n",
+			"level=warn authorization=[REDACTED] user not permitted component=bq\n"+
+				"level=warn authorization=[REDACTED] missing scope component=bq\n"+
+				"level=warn authorization=[REDACTED] request rejected by policy component=bq\n"+
+				"level=warn authorization=[REDACTED] actor not allowed component=bq\n"+
+				"level=warn authorization=[REDACTED] user not permitted to access bigquery dataset component=bq\n"+
+				"level=warn authorization=[REDACTED] failed because IAM service returned 403 component=bq\n"+
+				"level=warn authorization=[REDACTED] caller does not have permission to use bigquery component=bq\n"+
+				"level=warn authorization=[REDACTED] missing key component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] user not permitted on project my-prod-project component=bq\n"+
+				"level=warn authorization=[REDACTED] user not permitted on dataset my_dataset_1 component=bq\n"+
+				"level=warn authorization=[REDACTED] user not permitted on project us-east1-prod component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] user not permitted component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"level=warn authorization=[REDACTED] component=bq\n"+
+				"authorization=[REDACTED] GET /verify?token=[REDACTED] 403",
+			false,
+		)
+		// Parity guard: confirms JSON msg authorization=denied preserves closed-list benign prose.
+		assertExactParity(
+			t,
+			"json_msg_authorization_denied_preserves_benign_prose",
+			`{"msg":"authorization=denied user not permitted component=bq"}`+"\n",
+			`{"msg":"authorization=[REDACTED] user not permitted component=bq"}`,
+			true,
+		)
+		assertExactParity(
+			t,
+			"json_msg_authorization_denied_preserves_dataset_id",
+			`{"msg":"authorization=denied user not permitted on dataset my_dataset_1 component=bq"}`+"\n",
+			`{"msg":"authorization=[REDACTED] user not permitted on dataset my_dataset_1 component=bq"}`,
+			true,
+		)
+		assertExactParity(
+			t,
+			"custom_auth_scheme_with_resource_noun_masks_token",
+			"Authorization: CustomAuth service xy_live_99\n"+
+				"level=warn authorization=CustomAuth service xy_live_99 component=bq\n",
+			"Authorization: [REDACTED]\n"+
+				"level=warn authorization=[REDACTED] component=bq",
+			false,
+		)
+		assertExactParity(
+			t,
+			"json_msg_custom_auth_scheme_with_resource_noun_masks_token",
+			`{"msg":"authorization=CustomAuth service xy_live_99 component=bq"}`+"\n",
+			`{"msg":"authorization=[REDACTED] component=bq"}`,
+			true,
+		)
+		assertExactParity(
+			t,
+			"json_msg_authorization_denied_mypassphrase_and_get_for_secret_masked",
+			`{"msg":"authorization=denied mypassphrase here component=bq"}`+"\n"+
+				`{"msg":"authorization=denied GET for SecretTok273Actual component=bq"}`+"\n"+
+				`{"msg":"authorization=denied GET for mypassphrase component=bq"}`+"\n",
+			`{"msg":"authorization=[REDACTED] component=bq"}`+"\n"+
+				`{"msg":"authorization=[REDACTED] component=bq"}`+"\n"+
+				`{"msg":"authorization=[REDACTED] component=bq"}`,
+			false,
+		)
+		assertExactParity(
+			t,
+			"unquoted_and_quoted_credentials_open_preserves_trailing_safe_logfmt_kv",
+			"credentials: open /tmp/secret.json: permission denied: secret_tail_273 component=bq\n"+
+				`credentials: open "/tmp/secret.json": permission denied: secret_tail_273 component=bq`+"\n"+
+				"credentials: open /tmp/secret.json: permission denied: secret_tail_273 extra leak\n"+
+				"credentials: open /tmp/secret.json: permission denied: secret_tail_273 password=MY_DB_SECRET component=bq\n"+
+				"credentials: open /tmp/secret.json: permission denied: secret_tail_273 component=bq password=MY_DB_SECRET\n"+
+				"credentials: open /tmp/secret.json: permission denied: raw_tail component=bq MY_ACTUAL_SECRET\n"+
+				"credentials: open /tmp/secret.json: permission denied: raw_tail foo=bar /etc/other/key.json\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail hint=MySecretPassPhrase component=bq\n"+
+				`credentials: open "/tmp/secret.json": permission denied: detail hint=MySecretPassPhrase component=bq`+"\n"+
+				`credentials: open /tmp/secret.json: permission denied: raw_tail component="MY_ACTUAL_SECRET"`+"\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail error=ZZSECRET273 component=bq\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail error=ZZSECRET273\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail msg=ZZSECRET273\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail reason=ZZSECRET273\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail status=ZZSECRET273\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail host=ZZSECRET273\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail component=ZZSECRET273\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail code=0482 component=bq\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail code=4827 component=bq\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail status=403 component=bq\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail component=mypassphrase\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail service=my_secret_value component=bq\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail service=bigquery_exporter component=otel-collector\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail component=correcthorsebatterystaple\n"+
+				"credentials: open /tmp/secret.json: permission denied: detail service=mycredential component=bq\n",
+			"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq\n"+
+				`credentials: open "[REDACTED]": permission denied: [REDACTED] component=bq`+"\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq password=[REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq\n"+
+				`credentials: open "[REDACTED]": permission denied: [REDACTED] component=bq`+"\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED] status=403 component=bq\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED] service=bigquery_exporter component=otel-collector\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED]\n"+
+				"credentials: open [REDACTED]: permission denied: [REDACTED] component=bq",
+			false,
+		)
+	})
+
+	t.Run("non_root_go_configured_secret_idempotency_and_stream_parity", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			secrets []string
+			input   string
+			want    string
+		}{
+			{
+				name:    "unrecognized_configured_secret_masks_trailing_uuid",
+				secrets: []string{"MyCustomLiteral"},
+				input:   "authorization=ok GET /api/go/MyCustomLiteral/550e8400-e29b-41d4-a716-446655440000 200\n",
+				want:    "authorization=[REDACTED] GET /api/go/[REDACTED]/[REDACTED] 200",
+			},
+			{
+				name:    "resource_noun_configured_secret_masks_trailing_uuid_under_go",
+				secrets: []string{"items"},
+				input:   "authorization=ok GET /api/go/items/550e8400-e29b-41d4-a716-446655440000 200\n",
+				want:    "authorization=[REDACTED] GET /api/go/[REDACTED]/[REDACTED] 200",
+			},
+			{
+				name:    "resource_noun_configured_secret_masks_trailing_uuid_under_v1",
+				secrets: []string{"items"},
+				input:   "authorization=ok GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n",
+				want:    "authorization=[REDACTED] GET /api/v1/[REDACTED]/[REDACTED] 200",
+			},
+			{
+				name:    "unrelated_configured_secret_preserves_benign_go_items_uuid",
+				secrets: []string{"OtherSecretVal"},
+				input:   "authorization=ok GET /api/go/items/550e8400-e29b-41d4-a716-446655440000 200\n",
+				want:    "authorization=[REDACTED] GET /api/go/items/550e8400-e29b-41d4-a716-446655440000 200",
+			},
+			{
+				name:    "camel_secret_word_configured_secret_masks_trailing_uuid",
+				secrets: []string{"SuperSecretPass"},
+				input:   "authorization=ok GET /api/go/SuperSecretPass/550e8400-e29b-41d4-a716-446655440000 200\n",
+				want:    "authorization=[REDACTED] GET /api/go/[REDACTED]/[REDACTED] 200",
+			},
+			{
+				name:    "opaque_configured_secret_masks_trailing_uuid",
+				secrets: []string{"ZZSECRETOPAQUE273TOKENXX"},
+				input:   "authorization=ok GET /api/go/ZZSECRETOPAQUE273TOKENXX/550e8400-e29b-41d4-a716-446655440000 200\n",
+				want:    "authorization=[REDACTED] GET /api/go/[REDACTED]/[REDACTED] 200",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				direct := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(tc.input, tc.secrets, nil), "\r\n")
+				if direct != tc.want {
+					t.Fatalf("direct = %q, want %q", direct, tc.want)
+				}
+				doubleDirect := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(direct+"\n", tc.secrets, nil), "\r\n")
+				if doubleDirect != tc.want {
+					t.Fatalf("double-sanitized direct = %q, want %q", doubleDirect, tc.want)
+				}
+				for _, step := range []int{0, 1, 7, 64, 4096} {
+					var buf boundedDiagBuffer
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.secrets...)
+					writeDiagBoundaryChunks(t, &buf, tc.input, step)
+					if got := buf.String(); got != tc.want {
+						t.Fatalf("stream(step=%d) = %q, want %q", step, got, tc.want)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("scan_logfmt_unquoted_direct_key_start_resolution", func(t *testing.T) {
+		logfmtLine := "level=warn password=sec;host=db.example component=bq"
+		valStart := strings.Index(logfmtLine, "password=") + len("password=")
+		vEnd, _, _ := scanLogfmtUnquotedFieldEndWithFlags(logfmtLine, valStart, logfmtKeyExplicitCred)
+		wantEnd := strings.Index(logfmtLine, " component=bq")
+		if vEnd != wantEnd {
+			t.Fatalf("logfmt direct scan vEnd = %d (%q), want %d (%q)", vEnd, logfmtLine[valStart:vEnd], wantEnd, logfmtLine[valStart:wantEnd])
+		}
+		odbcLine := "Server=db;Uid=sa;Password=SecretPass273;Encrypt=yes"
+		odbcValStart := strings.Index(odbcLine, "Password=") + len("Password=")
+		odbcEnd, _, _ := scanLogfmtUnquotedFieldEndWithFlags(odbcLine, odbcValStart, logfmtKeyExplicitCred)
+		wantODBCEnd := strings.Index(odbcLine, ";Encrypt=yes")
+		if odbcEnd != wantODBCEnd {
+			t.Fatalf("odbc direct scan vEnd = %d (%q), want %d (%q)", odbcEnd, odbcLine[odbcValStart:odbcEnd], wantODBCEnd, odbcLine[odbcValStart:wantODBCEnd])
+		}
+	})
+
+	t.Run("nil_state_scan_logfmt_unquoted_linear_scaling", func(t *testing.T) {
+		smallIn := "password=" + strings.Repeat("a;", 500)
+		largeIn := "password=" + strings.Repeat("a;", 16000)
+		minDuration := func(in string) (time.Duration, int) {
+			var best time.Duration
+			vEnd := 0
+			for trial := range 5 {
+				t0 := time.Now()
+				vEnd, _, _ = scanLogfmtUnquotedFieldEndWithFlags(in, len("password="), logfmtKeyExplicitCred)
+				d := time.Since(t0)
+				if trial == 0 || d < best {
+					best = d
+				}
+			}
+			return best, vEnd
+		}
+		_, _, _ = scanLogfmtUnquotedFieldEndWithFlags(smallIn, len("password="), logfmtKeyExplicitCred)
+		durSmall, _ := minDuration(smallIn)
+		durLarge, vEnd := minDuration(largeIn)
+		if vEnd != len(largeIn) {
+			t.Fatalf("vEnd = %d, want %d", vEnd, len(largeIn))
+		}
+		t.Logf("nil_state_scan_logfmt_unquoted scaling (min-of-5): 500=%v 16000=%v", durSmall, durLarge)
+		maxLinear := max(400*time.Millisecond, 200*durSmall)
+		if durLarge > maxLinear || durLarge > 2*time.Second {
+			t.Fatalf("nil-state scan exceeded linear bound: small=%v large=%v (max=%v)", durSmall, durLarge, maxLinear)
+		}
 	})
 }
 
