@@ -21717,7 +21717,7 @@ func checkTestbenchParityWorkflowContractRecursive(raw []byte, loadLocal func(re
 	if isCalledReusable && !workflowOnHasTrigger(wf.On, "workflow_call") {
 		return fmt.Errorf("called local reusable workflow must declare on: workflow_call")
 	}
-	if !isCalledReusable && (len(wf.Permissions) == 0 || wf.Permissions["contents"] != "read") {
+	if len(wf.Permissions) == 0 || wf.Permissions["contents"] != "read" {
 		return fmt.Errorf("top-level permissions = %v, want explicit read-only permissions including contents: read", wf.Permissions)
 	}
 	for scope, level := range wf.Permissions {
@@ -21860,6 +21860,14 @@ jobs:
 			{
 				name: "missing_workflow_call_rejected",
 				body: strings.Replace(validHelper, "workflow_call:", "push:", 1),
+			},
+			{
+				name: "missing_permissions_in_local_reusable_rejected",
+				body: strings.Replace(validHelper, "permissions:\n  contents: read\n", "", 1),
+			},
+			{
+				name: "empty_permissions_in_local_reusable_rejected",
+				body: strings.Replace(validHelper, "permissions:\n  contents: read", "permissions: {}", 1),
 			},
 		} {
 			t.Run(bad.name, func(t *testing.T) {

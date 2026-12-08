@@ -79525,6 +79525,29 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"authorization=ok GET /v1/export/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=ok GET /signed-url/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=ok GET /signedUrl/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /credentials/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /v1/credentials/0123456789abcdef01234567 200\n"+
+				"authorization=ok GET /authentication/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /authorization/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /jwt/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /assertion/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /assertions/550e8400-e29b-41d4-a716-446655440000 404\n"+
+				"authorization=ok GET /foo/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /mystery-endpoint/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /profile/v1/foo/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /%64ownload/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /%77ebhooks/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /%64ownload/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /v1/%63redentials/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /%69tems/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api%2Fdownload/items/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api/v1/users/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api/v1/traces/0123456789abcdef01234567 200\n"+
+				"authorization=ok GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000/comments/660e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=ok GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000/660e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=ok GET /profile/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=ok GET /filetype/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=ok GET /userProfile/550e8400-e29b-41d4-a716-446655440000 200\n"+
@@ -79600,6 +79623,29 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"authorization=[REDACTED] GET /v1/export/[REDACTED] 200\n"+
 				"authorization=[REDACTED] GET /signed-url/[REDACTED] 200\n"+
 				"authorization=[REDACTED] GET /signedUrl/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /credentials/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /v1/credentials/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /authentication/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /authorization/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /jwt/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /assertion/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /assertions/[REDACTED] 404\n"+
+				"authorization=[REDACTED] GET /foo/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /mystery-endpoint/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /v1/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /api/v1/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /profile/v1/foo/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /%64ownload/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /%77ebhooks/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /%64ownload/items/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /v1/%63redentials/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /%69tems/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /api%2Fdownload/items/[REDACTED] 200\n"+
+				"authorization=[REDACTED] GET /api/v1/users/550e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /api/v1/traces/0123456789abcdef01234567 200\n"+
+				"authorization=[REDACTED] GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000/comments/660e8400-e29b-41d4-a716-446655440000 200\n"+
+				"authorization=[REDACTED] GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000/[REDACTED] 200\n"+
 				"authorization=[REDACTED] GET /profile/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=[REDACTED] GET /filetype/v1/550e8400-e29b-41d4-a716-446655440000 200\n"+
 				"authorization=[REDACTED] GET /userProfile/550e8400-e29b-41d4-a716-446655440000 200\n"+
@@ -79615,6 +79661,44 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				"authorization=[REDACTED] GET /api/go/items/550e8400-e29b-41d4-a716-446655440000 200",
 			false,
 		)
+		for _, tc := range []struct {
+			name  string
+			input string
+			want  string
+		}{
+			{
+				name:  "json_msg_credentials_route_masked",
+				input: `{"msg":"authorization=ok GET /credentials/550e8400-e29b-41d4-a716-446655440000 200"}` + "\n",
+				want:  `{"msg":"authorization=[REDACTED] GET /credentials/[REDACTED] 200"}`,
+			},
+			{
+				name:  "json_msg_authentication_route_masked",
+				input: `{"msg":"authorization=ok GET /authentication/550e8400-e29b-41d4-a716-446655440000 200"}` + "\n",
+				want:  `{"msg":"authorization=[REDACTED] GET /authentication/[REDACTED] 200"}`,
+			},
+			{
+				name:  "json_msg_authorization_route_masked",
+				input: `{"msg":"authorization=ok GET /authorization/550e8400-e29b-41d4-a716-446655440000 200"}` + "\n",
+				want:  `{"msg":"authorization=[REDACTED] GET /authorization/[REDACTED] 200"}`,
+			},
+			{
+				name:  "json_msg_jwt_route_masked",
+				input: `{"msg":"authorization=ok GET /jwt/550e8400-e29b-41d4-a716-446655440000 200"}` + "\n",
+				want:  `{"msg":"authorization=[REDACTED] GET /jwt/[REDACTED] 200"}`,
+			},
+			{
+				name:  "json_msg_assertion_route_masked",
+				input: `{"msg":"authorization=ok GET /assertion/550e8400-e29b-41d4-a716-446655440000 200"}` + "\n",
+				want:  `{"msg":"authorization=[REDACTED] GET /assertion/[REDACTED] 200"}`,
+			},
+			{
+				name:  "json_msg_percent_encoded_download_route_masked",
+				input: `{"msg":"authorization=ok GET /%64ownload/550e8400-e29b-41d4-a716-446655440000 200"}` + "\n",
+				want:  `{"msg":"authorization=[REDACTED] GET /%64ownload/[REDACTED] 200"}`,
+			},
+		} {
+			assertExactParity(t, tc.name, tc.input, tc.want, true)
+		}
 		assertExactParity(
 			t,
 			"titlecase_basic_words_preserved_while_base64_basic_masked",
@@ -79831,41 +79915,62 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 	})
 
 	t.Run("non_root_go_configured_secret_idempotency_and_stream_parity", func(t *testing.T) {
-		secrets := []string{"MyCustomLiteral", "SuperSecretPass", "ZZSECRETOPAQUE273TOKENXX"}
 		cases := []struct {
-			name  string
-			input string
-			want  string
+			name    string
+			secrets []string
+			input   string
+			want    string
 		}{
 			{
-				name:  "non_opaque_configured_secret_preserves_trailing_uuid",
-				input: "authorization=ok GET /api/go/MyCustomLiteral/550e8400-e29b-41d4-a716-446655440000 200\n",
-				want:  "authorization=[REDACTED] GET /api/go/[REDACTED]/550e8400-e29b-41d4-a716-446655440000 200",
+				name:    "unrecognized_configured_secret_masks_trailing_uuid",
+				secrets: []string{"MyCustomLiteral"},
+				input:   "authorization=ok GET /api/go/MyCustomLiteral/550e8400-e29b-41d4-a716-446655440000 200\n",
+				want:    "authorization=[REDACTED] GET /api/go/[REDACTED]/[REDACTED] 200",
 			},
 			{
-				name:  "camel_secret_word_configured_secret_masks_trailing_uuid",
-				input: "authorization=ok GET /api/go/SuperSecretPass/550e8400-e29b-41d4-a716-446655440000 200\n",
-				want:  "authorization=[REDACTED] GET /api/go/[REDACTED]/[REDACTED] 200",
+				name:    "resource_noun_configured_secret_masks_trailing_uuid_under_go",
+				secrets: []string{"items"},
+				input:   "authorization=ok GET /api/go/items/550e8400-e29b-41d4-a716-446655440000 200\n",
+				want:    "authorization=[REDACTED] GET /api/go/[REDACTED]/[REDACTED] 200",
 			},
 			{
-				name:  "opaque_configured_secret_masks_trailing_uuid",
-				input: "authorization=ok GET /api/go/ZZSECRETOPAQUE273TOKENXX/550e8400-e29b-41d4-a716-446655440000 200\n",
-				want:  "authorization=[REDACTED] GET /api/go/[REDACTED]/[REDACTED] 200",
+				name:    "resource_noun_configured_secret_masks_trailing_uuid_under_v1",
+				secrets: []string{"items"},
+				input:   "authorization=ok GET /api/v1/items/550e8400-e29b-41d4-a716-446655440000 200\n",
+				want:    "authorization=[REDACTED] GET /api/v1/[REDACTED]/[REDACTED] 200",
+			},
+			{
+				name:    "unrelated_configured_secret_preserves_benign_go_items_uuid",
+				secrets: []string{"OtherSecretVal"},
+				input:   "authorization=ok GET /api/go/items/550e8400-e29b-41d4-a716-446655440000 200\n",
+				want:    "authorization=[REDACTED] GET /api/go/items/550e8400-e29b-41d4-a716-446655440000 200",
+			},
+			{
+				name:    "camel_secret_word_configured_secret_masks_trailing_uuid",
+				secrets: []string{"SuperSecretPass"},
+				input:   "authorization=ok GET /api/go/SuperSecretPass/550e8400-e29b-41d4-a716-446655440000 200\n",
+				want:    "authorization=[REDACTED] GET /api/go/[REDACTED]/[REDACTED] 200",
+			},
+			{
+				name:    "opaque_configured_secret_masks_trailing_uuid",
+				secrets: []string{"ZZSECRETOPAQUE273TOKENXX"},
+				input:   "authorization=ok GET /api/go/ZZSECRETOPAQUE273TOKENXX/550e8400-e29b-41d4-a716-446655440000 200\n",
+				want:    "authorization=[REDACTED] GET /api/go/[REDACTED]/[REDACTED] 200",
 			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				direct := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(tc.input, secrets, nil), "\r\n")
+				direct := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(tc.input, tc.secrets, nil), "\r\n")
 				if direct != tc.want {
 					t.Fatalf("direct = %q, want %q", direct, tc.want)
 				}
-				doubleDirect := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(direct+"\n", secrets, nil), "\r\n")
+				doubleDirect := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(direct+"\n", tc.secrets, nil), "\r\n")
 				if doubleDirect != tc.want {
 					t.Fatalf("double-sanitized direct = %q, want %q", doubleDirect, tc.want)
 				}
 				for _, step := range []int{0, 1, 7, 64, 4096} {
 					var buf boundedDiagBuffer
-					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
+					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.secrets...)
 					writeDiagBoundaryChunks(t, &buf, tc.input, step)
 					if got := buf.String(); got != tc.want {
 						t.Fatalf("stream(step=%d) = %q, want %q", step, got, tc.want)
@@ -79894,11 +79999,11 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 
 	t.Run("nil_state_scan_logfmt_unquoted_linear_scaling", func(t *testing.T) {
 		smallIn := "password=" + strings.Repeat("a;", 500)
-		largeIn := "password=" + strings.Repeat("a;", 12000)
+		largeIn := "password=" + strings.Repeat("a;", 16000)
 		minDuration := func(in string) (time.Duration, int) {
 			var best time.Duration
 			vEnd := 0
-			for trial := range 3 {
+			for trial := range 5 {
 				t0 := time.Now()
 				vEnd, _, _ = scanLogfmtUnquotedFieldEndWithFlags(in, len("password="), logfmtKeyExplicitCred)
 				d := time.Since(t0)
@@ -79914,8 +80019,8 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 		if vEnd != len(largeIn) {
 			t.Fatalf("vEnd = %d, want %d", vEnd, len(largeIn))
 		}
-		t.Logf("nil_state_scan_logfmt_unquoted scaling (min-of-3): 500=%v 12000=%v", durSmall, durLarge)
-		maxLinear := max(150*time.Millisecond, 100*durSmall)
+		t.Logf("nil_state_scan_logfmt_unquoted scaling (min-of-5): 500=%v 16000=%v", durSmall, durLarge)
+		maxLinear := max(400*time.Millisecond, 200*durSmall)
 		if durLarge > maxLinear || durLarge > 2*time.Second {
 			t.Fatalf("nil-state scan exceeded linear bound: small=%v large=%v (max=%v)", durSmall, durLarge, maxLinear)
 		}

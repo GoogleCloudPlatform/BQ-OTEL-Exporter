@@ -16057,9 +16057,17 @@ func isStrictLowerHexID(s string) bool {
 
 func isCapabilityRouteWord(wordLow string) bool {
 	switch wordLow {
-	case "auth", "otp", "totp", "hotp", "token", "tokens", "secret", "secrets",
+	case "auth", "authentication", "authorization", "authorize", "authenticate",
+		"credential", "credentials", "cred", "creds",
+		"jwt", "jwts", "assertion", "assertions", "saml", "oidc", "sso",
+		"cert", "certs", "certificate", "certificates",
+		"consent", "impersonate", "impersonation", "delegation",
+		"grant", "grants", "exchange", "introspect", "revoke", "revocation",
+		"signature", "signatures",
+		"otp", "totp", "hotp", "token", "tokens", "secret", "secrets",
 		"password", "passwords", "key", "keys", "session", "sessions",
-		"login", "oauth", "oauth2", "reset", "verify", "invite", "invitations", "magic",
+		"login", "oauth", "oauth2", "reset", "verify", "verification",
+		"invite", "invitations", "magic",
 		"download", "downloads", "upload", "uploads", "export", "exports",
 		"signed", "presigned", "share", "shares", "shared", "file", "files",
 		"hook", "hooks", "webhook", "webhooks", "callback", "callbacks",
@@ -16070,24 +16078,12 @@ func isCapabilityRouteWord(wordLow string) bool {
 	}
 }
 
-func matchRouteSegSeparatorAt(seg string, i int) int {
-	switch seg[i] {
-	case '-', '_', '.':
-		return 1
-	case '%':
-		if i+2 < len(seg) {
-			h1 := foldASCIILowerByte(seg[i+1])
-			h2 := foldASCIILowerByte(seg[i+2])
-			if (h1 == '2' && (h2 == 'd' || h2 == 'e' || h2 == '0')) || (h1 == '5' && h2 == 'f') {
-				return 3
-			}
-		}
-	}
-	return 0
+func isRouteSegSeparatorByte(b byte) bool {
+	return b == '-' || b == '_' || b == '.' || b == ' ' || b == '/'
 }
 
-func hasCapabilityRouteWordInSegment(seg string) bool {
-	var buf [16]byte
+func hasCapabilityRouteWordInSegment(decodedSeg string) bool {
+	var buf [20]byte
 	prevWasSingleO := false
 	checkTok := func(start, end int) bool {
 		n := end - start
@@ -16096,7 +16092,7 @@ func hasCapabilityRouteWordInSegment(seg string) bool {
 			return false
 		}
 		for k := 0; k < n; k++ {
-			buf[k] = foldASCIILowerByte(seg[start+k])
+			buf[k] = foldASCIILowerByte(decodedSeg[start+k])
 		}
 		word := string(buf[:n])
 		if isCapabilityRouteWord(word) {
@@ -16109,8 +16105,9 @@ func hasCapabilityRouteWordInSegment(seg string) bool {
 		return false
 	}
 	tokStart := -1
-	for i := 0; i < len(seg); {
-		if sepLen := matchRouteSegSeparatorAt(seg, i); sepLen > 0 {
+	for i := 0; i < len(decodedSeg); i++ {
+		b := decodedSeg[i]
+		if isRouteSegSeparatorByte(b) {
 			if tokStart >= 0 {
 				if checkTok(tokStart, i) {
 					return true
@@ -16118,15 +16115,129 @@ func hasCapabilityRouteWordInSegment(seg string) bool {
 				tokStart = -1
 			}
 			prevWasSingleO = false
-			i += sepLen
 			continue
 		}
 		if tokStart < 0 {
 			tokStart = i
-			i++
 			continue
 		}
+		if b >= 'A' && b <= 'Z' {
+			prev := decodedSeg[i-1]
+			prevLowerOrDigit := (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')
+			nextLower := i+1 < len(decodedSeg) && decodedSeg[i+1] >= 'a' && decodedSeg[i+1] <= 'z'
+			if prevLowerOrDigit || nextLower {
+				if checkTok(tokStart, i) {
+					return true
+				}
+				tokStart = i
+			}
+		}
+	}
+	if tokStart >= 0 && checkTok(tokStart, len(decodedSeg)) {
+		return true
+	}
+	return false
+}
+
+func isRouteVersionSegment(segLow string) bool {
+	if len(segLow) < 2 || len(segLow) > 12 || segLow[0] != 'v' {
+		return false
+	}
+	i := 1
+	digits := 0
+	for i < len(segLow) && segLow[i] >= '0' && segLow[i] <= '9' {
+		digits++
+		i++
+	}
+	if digits == 0 || digits > 2 {
+		return false
+	}
+	if i == len(segLow) {
+		return true
+	}
+	rest := segLow[i:]
+	if rest[0] == '.' {
+		minor := rest[1:]
+		return len(minor) >= 1 && len(minor) <= 2 && isAllASCIIDigitsStr(minor)
+	}
+	for _, stage := range []string{"alpha", "beta"} {
+		if strings.HasPrefix(rest, stage) {
+			tail := rest[len(stage):]
+			return tail == "" || (len(tail) <= 2 && isAllASCIIDigitsStr(tail))
+		}
+	}
+	return false
+}
+
+func isOrdinaryResourceRouteWord(wordLow string) bool {
+	switch wordLow {
+	case "item", "items", "user", "users", "order", "orders", "product", "products",
+		"record", "records", "event", "events", "job", "jobs", "task", "tasks",
+		"run", "runs", "build", "builds", "project", "projects",
+		"dataset", "datasets", "table", "tables", "row", "rows", "query", "queries",
+		"pipeline", "pipelines", "stream", "streams", "trace", "traces",
+		"span", "spans", "log", "logs", "metric", "metrics", "batch", "batches",
+		"deployment", "deployments", "release", "releases", "cluster", "clusters",
+		"node", "nodes", "pod", "pods", "service", "services", "instance", "instances",
+		"workspace", "workspaces", "org", "orgs", "organization", "organizations",
+		"tenant", "tenants", "team", "teams", "group", "groups", "member", "members",
+		"profile", "profiles", "list", "lists", "dashboard", "dashboards",
+		"alert", "alerts", "incident", "incidents", "ticket", "tickets",
+		"issue", "issues", "pull", "pulls", "commit", "commits",
+		"repo", "repos", "repository", "repositories", "package", "packages",
+		"object", "objects", "entity", "entities", "resource", "resources",
+		"collection", "collections", "entry", "entries", "page", "pages",
+		"post", "posts", "comment", "comments", "message", "messages",
+		"thread", "threads", "channel", "channels", "notification", "notifications",
+		"customer", "customers", "subscription", "subscriptions", "plan", "plans",
+		"catalog", "catalogs", "inventory", "widget", "widgets",
+		"book", "books", "article", "articles", "filetype", "filetypes":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBenignOrdinaryResourceRouteSegment(seg, segLow string) bool {
+	if seg == "" || len(seg) > 64 {
+		return false
+	}
+	for i := 0; i < len(seg); i++ {
 		b := seg[i]
+		if !isASCIIAlnum(b) && b != '-' && b != '_' {
+			return false
+		}
+	}
+	if isOrdinaryResourceRouteWord(segLow) {
+		return true
+	}
+	var buf [20]byte
+	checkTok := func(start, end int) bool {
+		n := end - start
+		if n <= 0 || n > len(buf) {
+			return false
+		}
+		for k := 0; k < n; k++ {
+			buf[k] = foldASCIILowerByte(seg[start+k])
+		}
+		return isOrdinaryResourceRouteWord(string(buf[:n]))
+	}
+	tokStart := -1
+	for i := 0; i < len(seg); i++ {
+		b := seg[i]
+		if b == '-' || b == '_' {
+			if tokStart >= 0 {
+				if checkTok(tokStart, i) {
+					return true
+				}
+				tokStart = -1
+			}
+			continue
+		}
+		if tokStart < 0 {
+			tokStart = i
+			continue
+		}
 		if b >= 'A' && b <= 'Z' {
 			prev := seg[i-1]
 			prevLowerOrDigit := (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')
@@ -16138,12 +16249,8 @@ func hasCapabilityRouteWordInSegment(seg string) bool {
 				tokStart = i
 			}
 		}
-		i++
 	}
-	if tokStart >= 0 && checkTok(tokStart, len(seg)) {
-		return true
-	}
-	return false
+	return tokStart >= 0 && checkTok(tokStart, len(seg))
 }
 
 func nextNonEmptyPathBaseSeg(path string, from int) string {
@@ -16170,11 +16277,11 @@ func nextNonEmptyPathBaseSeg(path string, from int) string {
 	return ""
 }
 
-func isSensitiveOrCapabilityRouteSegmentAt(seg, segLow string, segIdx int, nextSeg string) bool {
-	if segLow == "s" || segLow == "r" {
+func isSensitiveOrCapabilityRouteSegmentAt(decodedSeg, decodedLow string, segIdx int, nextSeg string) bool {
+	if decodedLow == "s" || decodedLow == "r" {
 		return true
 	}
-	if segLow == "go" {
+	if decodedLow == "go" {
 		if segIdx == 0 || nextSeg == "" {
 			return true
 		}
@@ -16182,14 +16289,14 @@ func isSensitiveOrCapabilityRouteSegmentAt(seg, segLow string, segIdx int, nextS
 			isStandardUUIDLower(strings.ToLower(nextSeg)) ||
 			isStrictLowerHexID(nextSeg)
 	}
-	if isCapabilityRouteWord(segLow) {
+	if isCapabilityRouteWord(decodedLow) {
 		return true
 	}
-	return hasCapabilityRouteWordInSegment(seg)
+	return hasCapabilityRouteWordInSegment(decodedSeg)
 }
 
-func isBenignNonAuthPathResourceID(seg string, seenCapabilityOrAuthPrefix bool) bool {
-	if seenCapabilityOrAuthPrefix {
+func isBenignNonAuthPathResourceID(seg string, seenCapabilityOrAuthPrefix, prevResourceSegOK bool) bool {
+	if seenCapabilityOrAuthPrefix || !prevResourceSegOK {
 		return false
 	}
 	return isStandardUUIDLower(strings.ToLower(seg)) || isStrictLowerHexID(seg)
@@ -16201,7 +16308,7 @@ func isBenignNonAuthPathResourceID(seg string, seenCapabilityOrAuthPrefix bool) 
 // (e.g. authorization/401/403/credential-diagnostic context)—ambiguous opaque
 // capability segments (UUIDs, >=16-char hex, >=16-char mixed/Base64URL tokens)
 // while keeping ordinary 200 OK REST/OTel trace/UUID routes intact.
-func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque, exemptNonAuthBenignID bool, emit func(relStart, relEnd int)) {
+func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque, exemptNonAuthBenignID bool, isSegBlocked func(relStart, relEnd int) bool, emit func(relStart, relEnd int)) {
 	if rStart, rEnd, ok := secretWebhookPathRedactSpan(hostLow, path); ok {
 		emit(rStart, rEnd)
 		return
@@ -16211,6 +16318,7 @@ func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque, exemp
 	}
 	sensitiveActionDepth := 0
 	seenCapabilityOrAuthPrefix := false
+	prevResourceSegOK := false
 	segIdx := 0
 	for i := 1; i < len(path); {
 		j := i
@@ -16233,24 +16341,38 @@ func emitSensitiveURLPathSpans(hostLow, path string, allowAmbiguousOpaque, exemp
 					sensitiveActionDepth--
 				}
 				baseLow := strings.ToLower(baseSeg)
+				decodedSeg := decodePercentASCIIKey(baseSeg)
+				decodedLow := baseLow
+				if decodedSeg != baseSeg {
+					decodedLow = strings.ToLower(decodedSeg)
+				}
+				segBlocked := isSegBlocked != nil && isSegBlocked(i, i+baseEnd)
 				if tStart, tEnd, ok := matchTelegramBotTokenSegment(baseSeg); ok {
 					emit(i+tStart, i+tEnd)
-				} else if isSensitiveCapabilityActionPathSeg(baseLow) {
+				} else if isSensitiveCapabilityActionPathSeg(decodedLow) {
 					sensitiveActionDepth = 3
 					seenCapabilityOrAuthPrefix = true
 				} else if isOpaquePathCapabilitySegmentOnRoute(baseSeg, allowAmbiguousOpaque, onSensitiveRoute) {
-					if !exemptNonAuthBenignID || onSensitiveRoute || !isBenignNonAuthPathResourceID(baseSeg, seenCapabilityOrAuthPrefix) {
+					if !exemptNonAuthBenignID || onSensitiveRoute || !isBenignNonAuthPathResourceID(baseSeg, seenCapabilityOrAuthPrefix, prevResourceSegOK) {
 						emit(i, i+baseEnd)
 					}
 				}
 				if !seenCapabilityOrAuthPrefix {
 					nextSeg := ""
-					if baseLow == "go" && segIdx > 0 {
+					if decodedLow == "go" && segIdx > 0 {
 						nextSeg = nextNonEmptyPathBaseSeg(path, j+1)
 					}
-					if isSensitiveOrCapabilityRouteSegmentAt(baseSeg, baseLow, segIdx, nextSeg) {
+					if isSensitiveOrCapabilityRouteSegmentAt(decodedSeg, decodedLow, segIdx, nextSeg) {
 						seenCapabilityOrAuthPrefix = true
 					}
+				}
+				switch {
+				case seenCapabilityOrAuthPrefix || segBlocked || strings.IndexByte(baseSeg, '%') >= 0:
+					prevResourceSegOK = false
+				case isRouteVersionSegment(baseLow):
+					// Preserve positive evidence across an intervening version segment (e.g. /profile/v1/<id>).
+				default:
+					prevResourceSegOK = isBenignOrdinaryResourceRouteSegment(baseSeg, baseLow)
 				}
 				segIdx++
 			}
@@ -16388,14 +16510,40 @@ func appendSensitiveWebhookURLPathSpans(val string, baseOff int, appendSpan func
 }
 
 func appendSensitiveWebhookURLPathSpansWithOpts(val string, baseOff int, appendSpan func(start, end int), enclosingQuote byte, allowAmbiguousOpaque bool) {
-	appendSensitiveWebhookURLPathSpansWithExempt(val, baseOff, appendSpan, enclosingQuote, allowAmbiguousOpaque, false)
+	appendSensitiveWebhookURLPathSpansWithExempt(val, baseOff, appendSpan, enclosingQuote, allowAmbiguousOpaque, false, nil)
 }
 
-func appendSensitiveWebhookURLPathSpansWithExempt(val string, baseOff int, appendSpan func(start, end int), enclosingQuote byte, allowAmbiguousOpaque, exemptNonAuthBenignID bool) {
+func appendSensitiveWebhookURLPathSpansWithExempt(val string, baseOff int, appendSpan func(start, end int), enclosingQuote byte, allowAmbiguousOpaque, exemptNonAuthBenignID bool, blockedMasks []diagSpan) {
 	if strings.IndexByte(val, '/') < 0 {
 		return
 	}
 	norm, idxMap := normalizeJSONEscapedSlashesWithMap(val)
+	var isNormRangeBlocked func(nStart, nEnd int) bool
+	if len(blockedMasks) > 0 {
+		isNormRangeBlocked = func(nStart, nEnd int) bool {
+			if nEnd <= nStart {
+				return false
+			}
+			origStart := nStart
+			origEnd := nEnd
+			if idxMap != nil {
+				origStart = idxMap[nStart]
+				origEnd = idxMap[nEnd]
+			}
+			return isRangeOverlappedBySortedMasks(baseOff+origStart, baseOff+origEnd, blockedMasks)
+		}
+	}
+	makeSegBlocked := func(normBase, leadingSlash int) func(relStart, relEnd int) bool {
+		if isNormRangeBlocked == nil {
+			return nil
+		}
+		return func(relStart, relEnd int) bool {
+			if relStart < leadingSlash || relEnd <= relStart {
+				return false
+			}
+			return isNormRangeBlocked(normBase+relStart-leadingSlash, normBase+relEnd-leadingSlash)
+		}
+	}
 	emitMapped := func(nStart, nEnd int) {
 		if nEnd <= nStart {
 			return
@@ -16588,7 +16736,7 @@ func appendSensitiveWebhookURLPathSpansWithExempt(val string, baseOff int, appen
 			if hostEnd < len(norm) && norm[hostEnd] == '/' {
 				pathStart := hostEnd
 				urlEnd = scanPathEnd(norm, pathStart, tokenOpenQuote, wrappedInParen)
-				emitSensitiveURLPathSpans(hostLow, norm[pathStart:urlEnd], allowAmbiguousOpaque, exemptNonAuthBenignID, func(rStart, rEnd int) {
+				emitSensitiveURLPathSpans(hostLow, norm[pathStart:urlEnd], allowAmbiguousOpaque, exemptNonAuthBenignID, makeSegBlocked(pathStart, 0), func(rStart, rEnd int) {
 					emitMapped(pathStart+rStart, pathStart+rEnd)
 				})
 			}
@@ -16635,7 +16783,7 @@ func appendSensitiveWebhookURLPathSpansWithExempt(val string, baseOff int, appen
 					fragRouteStart := fragStart + bangLen
 					if fragRouteStart < len(norm) && norm[fragRouteStart] == '/' {
 						fragRouteEnd := scanPathEnd(norm, fragRouteStart, tokenOpenQuote, wrappedInParen)
-						emitSensitiveURLPathSpans(hostLow, norm[fragRouteStart:fragRouteEnd], allowAmbiguousOpaque, exemptNonAuthBenignID, func(rStart, rEnd int) {
+						emitSensitiveURLPathSpans(hostLow, norm[fragRouteStart:fragRouteEnd], allowAmbiguousOpaque, exemptNonAuthBenignID, makeSegBlocked(fragRouteStart, 0), func(rStart, rEnd int) {
 							emitMapped(fragRouteStart+rStart, fragRouteStart+rEnd)
 						})
 						urlEnd = fragRouteEnd
@@ -16643,7 +16791,7 @@ func appendSensitiveWebhookURLPathSpansWithExempt(val string, baseOff int, appen
 						fragRouteEnd := scanPathEnd(norm, fragRouteStart, tokenOpenQuote, wrappedInParen)
 						rawRoute := norm[fragRouteStart:fragRouteEnd]
 						if strings.IndexByte(rawRoute, '/') > 0 {
-							emitSensitiveURLPathSpans(hostLow, "/"+rawRoute, allowAmbiguousOpaque, exemptNonAuthBenignID, func(rStart, rEnd int) {
+							emitSensitiveURLPathSpans(hostLow, "/"+rawRoute, allowAmbiguousOpaque, exemptNonAuthBenignID, makeSegBlocked(fragRouteStart, 1), func(rStart, rEnd int) {
 								if rStart >= 1 && rEnd > rStart {
 									emitMapped(fragRouteStart+rStart-1, fragRouteStart+rEnd-1)
 								}
@@ -16718,7 +16866,7 @@ func appendSensitiveWebhookURLPathSpansWithExempt(val string, baseOff int, appen
 			tokenOpenQuote := enclosingQuote
 			wrappedInParen := false
 			urlEnd := scanPathEnd(norm, hashBangRouteStart, tokenOpenQuote, wrappedInParen)
-			emitSensitiveURLPathSpans("", "/"+norm[hashBangRouteStart:urlEnd], allowAmbiguousOpaque, exemptNonAuthBenignID, func(rStart, rEnd int) {
+			emitSensitiveURLPathSpans("", "/"+norm[hashBangRouteStart:urlEnd], allowAmbiguousOpaque, exemptNonAuthBenignID, makeSegBlocked(hashBangRouteStart, 1), func(rStart, rEnd int) {
 				if rStart >= 1 && rEnd > rStart {
 					emitMapped(hashBangRouteStart+rStart-1, hashBangRouteStart+rEnd-1)
 				}
@@ -16744,7 +16892,7 @@ func appendSensitiveWebhookURLPathSpansWithExempt(val string, baseOff int, appen
 			}
 		}
 		urlEnd := scanPathEnd(norm, pathStart, tokenOpenQuote, wrappedInParen)
-		emitSensitiveURLPathSpans("", norm[pathStart:urlEnd], allowAmbiguousOpaque, exemptNonAuthBenignID, func(rStart, rEnd int) {
+		emitSensitiveURLPathSpans("", norm[pathStart:urlEnd], allowAmbiguousOpaque, exemptNonAuthBenignID, makeSegBlocked(pathStart, 0), func(rStart, rEnd int) {
 			emitMapped(pathStart+rStart, pathStart+rEnd)
 		})
 		pos = max(pos, urlEnd)
@@ -25468,7 +25616,7 @@ func classifyBareHTTPStatusAfterTarget(line string, targetEnd int) (isAuthStatus
 	}
 }
 
-func appendBareHTTPRequestTargetSpans(line string, lineOffset int, appendSpan func(start, end int)) {
+func appendBareHTTPRequestTargetSpans(line string, lineOffset int, blockedMasks []diagSpan, appendSpan func(start, end int)) {
 	if strings.IndexByte(line, '/') < 0 {
 		return
 	}
@@ -25588,7 +25736,7 @@ func appendBareHTTPRequestTargetSpans(line string, lineOffset int, appendSpan fu
 			isAuthStatus, isExplicitNonAuthStatus := classifyBareHTTPStatusAfterTarget(line, targetEnd)
 			allowAmbiguousOpaque := isAuthStatus || hasLineAuthCtx()
 			exemptNonAuthBenignID := isExplicitNonAuthStatus && !isAuthStatus
-			appendSensitiveURLQueryParamSpansWithExempt(line[targetStart:targetEnd], lineOffset+targetStart, 0, 0, allowAmbiguousOpaque, false, exemptNonAuthBenignID, appendSpan)
+			appendSensitiveURLQueryParamSpansWithExempt(line[targetStart:targetEnd], lineOffset+targetStart, 0, 0, allowAmbiguousOpaque, false, exemptNonAuthBenignID, blockedMasks, appendSpan)
 			pos = targetEnd
 		}
 	}
@@ -28933,11 +29081,11 @@ func appendConnectionStringKVSecretSpans(val string, baseOff int, appendSpan fun
 }
 
 func appendSensitiveURLQueryParamSpansFull(val string, baseOff int, enclosingQuote byte, depth int, allowAmbiguousOpaque, jsonEncodedBS bool, appendSpan func(start, end int)) {
-	appendSensitiveURLQueryParamSpansWithExempt(val, baseOff, enclosingQuote, depth, allowAmbiguousOpaque, jsonEncodedBS, false, appendSpan)
+	appendSensitiveURLQueryParamSpansWithExempt(val, baseOff, enclosingQuote, depth, allowAmbiguousOpaque, jsonEncodedBS, false, nil, appendSpan)
 }
 
-func appendSensitiveURLQueryParamSpansWithExempt(val string, baseOff int, enclosingQuote byte, depth int, allowAmbiguousOpaque, jsonEncodedBS, exemptNonAuthBenignID bool, appendSpan func(start, end int)) {
-	appendSensitiveWebhookURLPathSpansWithExempt(val, baseOff, appendSpan, enclosingQuote, allowAmbiguousOpaque, exemptNonAuthBenignID)
+func appendSensitiveURLQueryParamSpansWithExempt(val string, baseOff int, enclosingQuote byte, depth int, allowAmbiguousOpaque, jsonEncodedBS, exemptNonAuthBenignID bool, blockedMasks []diagSpan, appendSpan func(start, end int)) {
+	appendSensitiveWebhookURLPathSpansWithExempt(val, baseOff, appendSpan, enclosingQuote, allowAmbiguousOpaque, exemptNonAuthBenignID, blockedMasks)
 	appendStandaloneFormEncodedSecretSpans(val, baseOff, appendSpan)
 	appendConnectionStringKVSecretSpans(val, baseOff, appendSpan)
 	hasLiteralEq := strings.IndexByte(val, '=') >= 0 || strings.Contains(val, "u003d") || strings.Contains(val, "u003D")
@@ -38117,7 +38265,7 @@ func appendNonQuotedStructuralSpansCore(
 					})
 				}
 			}, 0, false)
-			appendBareHTTPRequestTargetSpans(line[:eolLine], offset, func(s, e int) {
+			appendBareHTTPRequestTargetSpans(line[:eolLine], offset, extraNonCredBlocked, func(s, e int) {
 				if !isPosCoveredBySortedMasks(s, enclosingMasks) {
 					colonSpans = append(colonSpans, diagSpan{
 						start: s,
@@ -39032,6 +39180,25 @@ func isPosCoveredBySortedMasks(pos int, masks []diagSpan) bool {
 		return 0
 	})
 	return found && idx < len(masks)
+}
+
+func isRangeOverlappedBySortedMasks(start, end int, masks []diagSpan) bool {
+	if len(masks) == 0 || end <= start {
+		return false
+	}
+	idx, found := slices.BinarySearchFunc(masks, start, func(sp diagSpan, target int) int {
+		if sp.end <= target {
+			return -1
+		}
+		if sp.start > target {
+			return 1
+		}
+		return 0
+	})
+	if found {
+		return true
+	}
+	return idx < len(masks) && masks[idx].start < end
 }
 
 func appendQuotedCredentialPrefixSpansWithEntryKnownState(spans []diagSpan, raw string, baseOffset int, entryInLogfmtQuoted, entryInLogfmtKnown, atLineStart bool) ([]diagSpan, diagOpenQuoteKind) {
