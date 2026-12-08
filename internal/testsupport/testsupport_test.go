@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"testing"
@@ -339,4 +340,71 @@ func TestTestsupportImportBoundary(t *testing.T) {
 		`non-test file cmd/tool/bad.go imports "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"`,
 		`non-test file tools/helper/bad.go imports "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"`,
 	}, bad)
+}
+
+func TestExpectedManagedWriterTraceID(t *testing.T) {
+	const agent = "otel-bigqueryexporter/0.2.1"
+	got := ExpectedManagedWriterTraceID(t, agent)
+	assert.True(t, strings.HasPrefix(got, "go-managedwriter:"), "got %q", got)
+	assert.True(t, strings.HasSuffix(got, " "+agent), "got %q", got)
+	ver := strings.TrimSuffix(strings.TrimPrefix(got, "go-managedwriter:"), " "+agent)
+	assert.NotEmpty(t, ver, "expected non-empty bigquery module version in %q", got)
+	assert.False(t, strings.HasPrefix(ver, "v"), "version should strip leading v: %q", got)
+
+	t.Run("standard dependency version", func(t *testing.T) {
+		info := &debug.BuildInfo{
+			Deps: []*debug.Module{
+				{Path: "cloud.google.com/go/bigquery", Version: "v1.86.4"},
+			},
+		}
+		got, err := managedWriterTraceIDFromBuildInfo(info, agent)
+		require.NoError(t, err)
+		assert.Equal(t, "go-managedwriter:1.86.4 "+agent, got)
+	})
+
+	t.Run("replace version takes precedence", func(t *testing.T) {
+		info := &debug.BuildInfo{
+			Deps: []*debug.Module{
+				{
+					Path:    "cloud.google.com/go/bigquery",
+					Version: "v1.86.4",
+					Replace: &debug.Module{Path: "example.com/bigquery", Version: "v1.87.0"},
+				},
+			},
+		}
+		got, err := managedWriterTraceIDFromBuildInfo(info, agent)
+		require.NoError(t, err)
+		assert.Equal(t, "go-managedwriter:1.87.0 "+agent, got)
+	})
+
+	t.Run("local replace with empty version falls back to dep version", func(t *testing.T) {
+		info := &debug.BuildInfo{
+			Deps: []*debug.Module{
+				{
+					Path:    "cloud.google.com/go/bigquery",
+					Version: "v1.86.4",
+					Replace: &debug.Module{Path: "../local-bigquery"},
+				},
+			},
+		}
+		got, err := managedWriterTraceIDFromBuildInfo(info, agent)
+		require.NoError(t, err)
+		assert.Equal(t, "go-managedwriter:1.86.4 "+agent, got)
+	})
+
+	t.Run("error cases", func(t *testing.T) {
+		validInfo := &debug.BuildInfo{
+			Deps: []*debug.Module{
+				{Path: "cloud.google.com/go/bigquery", Version: "v1.86.4"},
+			},
+		}
+		_, err := managedWriterTraceIDFromBuildInfo(validInfo, "")
+		require.Error(t, err)
+		_, err = managedWriterTraceIDFromBuildInfo(validInfo, "   ")
+		require.Error(t, err)
+		_, err = managedWriterTraceIDFromBuildInfo(nil, agent)
+		require.Error(t, err)
+		_, err = managedWriterTraceIDFromBuildInfo(&debug.BuildInfo{}, agent)
+		require.Error(t, err)
+	})
 }

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -121,15 +122,18 @@ func TestValidateAttribution_UserAgentAndDryRunJobLabels(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 
-	wantUA := clientinfo.Agent(clientinfo.ValidateToken, "")
+	wantUA := clientinfo.ValidateToken
+	if modVer := clientinfo.ModuleVersion(); modVer != "" {
+		wantUA = clientinfo.ValidateToken + "/" + modVer
+	}
 	mu.Lock()
 	if !sawJobInsert {
 		mu.Unlock()
 		t.Fatal("expected dry-run job insert request")
 	}
 	for i, ua := range httpUserAgents {
-		if !strings.Contains(ua, wantUA) {
-			t.Errorf("HTTP request[%d] User-Agent = %q, want substring %q", i, ua, wantUA)
+		if !slices.Contains(strings.Fields(ua), wantUA) {
+			t.Errorf("HTTP request[%d] User-Agent = %q, want exact token %q", i, ua, wantUA)
 		}
 	}
 	if got := jobLabels[clientinfo.JobLabelKey]; got != clientinfo.JobLabelValidate {
@@ -143,7 +147,7 @@ func TestValidateAttribution_UserAgentAndDryRunJobLabels(t *testing.T) {
 	if len(captureWrite.userAgents) == 0 {
 		t.Fatal("expected Storage Write GetWriteStream probe")
 	}
-	if !strings.Contains(captureWrite.userAgents[0], wantUA) {
-		t.Errorf("gRPC GetWriteStream user-agent = %q, want substring %q", captureWrite.userAgents[0], wantUA)
+	if !slices.Contains(strings.Fields(captureWrite.userAgents[0]), wantUA) {
+		t.Errorf("gRPC GetWriteStream user-agent = %q, want exact token %q", captureWrite.userAgents[0], wantUA)
 	}
 }

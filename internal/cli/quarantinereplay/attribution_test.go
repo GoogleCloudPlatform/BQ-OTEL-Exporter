@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -84,7 +85,10 @@ func TestReplayAttribution_BigQueryAndGCSUserAgentAndJobLabels(t *testing.T) {
 		t.Fatalf("fetcher: %v", err)
 	}
 
-	wantUA := clientinfo.Agent(clientinfo.ReplayToken, "")
+	wantUA := clientinfo.ReplayToken
+	if modVer := clientinfo.ModuleVersion(); modVer != "" {
+		wantUA = clientinfo.ReplayToken + "/" + modVer
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if !sawQuery {
@@ -94,11 +98,11 @@ func TestReplayAttribution_BigQueryAndGCSUserAgentAndJobLabels(t *testing.T) {
 		t.Errorf("jobs.query label %q = %q, want %q", clientinfo.JobLabelKey, queryLabel, clientinfo.JobLabelReplay)
 	}
 	for i, ua := range bqUAs {
-		if !strings.Contains(ua, wantUA) {
-			t.Errorf("BigQuery request[%d] User-Agent = %q, want substring %q", i, ua, wantUA)
+		if !slices.Contains(strings.Fields(ua), wantUA) {
+			t.Errorf("BigQuery request[%d] User-Agent = %q, want exact token %q", i, ua, wantUA)
 		}
 	}
-	if !strings.Contains(gcsUA, wantUA) {
-		t.Errorf("GCS User-Agent = %q, want substring %q", gcsUA, wantUA)
+	if !slices.Contains(strings.Fields(gcsUA), wantUA) {
+		t.Errorf("GCS User-Agent = %q, want exact token %q", gcsUA, wantUA)
 	}
 }
