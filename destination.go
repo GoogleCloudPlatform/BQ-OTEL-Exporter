@@ -26,6 +26,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/clientinfo"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 )
 
@@ -106,6 +107,7 @@ func (a *bigQueryDestinationAdmin) RunDDL(ctx context.Context, sql string) error
 		}
 	}
 	q := a.client.Query(sql)
+	q.Labels = clientinfo.JobLabels(clientinfo.JobLabelDDL)
 	if loc != "" {
 		q.Location = loc
 	}

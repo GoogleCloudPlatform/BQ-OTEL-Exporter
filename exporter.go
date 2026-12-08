@@ -33,6 +33,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	bqi "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/clientinfo"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/diag"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/metadata"
@@ -44,7 +45,7 @@ import (
 )
 
 // writeAPITraceID identifies this client to the Storage Write API backend.
-const writeAPITraceID = "otel-bigqueryexporter"
+const writeAPITraceID = clientinfo.ExporterToken
 
 // scopeRead is sufficient for existence and schema validation when startup is
 // not authorized to create control-plane resources.
@@ -80,11 +81,12 @@ type rowEncoder interface {
 // logs, and metrics exporters differ only in which table they target and how
 // they build rows.
 type signalExporter struct {
-	cfg    *Config
-	table  string
-	logger *zap.Logger
-	tel    *metadata.Telemetry
-	host   component.Host
+	cfg          *Config
+	table        string
+	buildVersion string
+	logger       *zap.Logger
+	tel          *metadata.Telemetry
+	host         component.Host
 
 	lifetimeCtx    context.Context
 	lifetimeCancel context.CancelFunc
@@ -437,6 +439,13 @@ func credentialsFileOptionAndData(
 	return option.WithAuthCredentialsJSON(option.CredentialsType(declared.Type), data), data, nil
 }
 
+func (e *signalExporter) clientAgent() string {
+	if v := clientinfo.ModuleVersion(); v != "" {
+		return clientinfo.Agent(writeAPITraceID, v)
+	}
+	return clientinfo.Agent(writeAPITraceID, e.buildVersion)
+}
+
 func (e *signalExporter) metadataClientOptions(ctx context.Context) ([]option.ClientOption, error) {
 	opts, err := e.authenticationOptions(ctx, e.metadataScopes())
 	if err != nil {
@@ -445,6 +454,7 @@ func (e *signalExporter) metadataClientOptions(ctx context.Context) ([]option.Cl
 	if e.cfg.Endpoint.AdminURL != "" {
 		opts = append(opts, option.WithEndpoint(e.cfg.Endpoint.AdminURL))
 	}
+	opts = append(opts, option.WithUserAgent(e.clientAgent()))
 	return opts, nil
 }
 
@@ -532,15 +542,23 @@ func (e *signalExporter) writerClientOptions(ctx context.Context) ([]option.Clie
 		opts = append(opts, option.WithGRPCDialOption(
 			grpc.WithDefaultCallOptions(grpc.UseCompressor(gzip.Name))))
 	}
+	opts = append(opts, option.WithUserAgent(e.clientAgent()))
 
 	return opts, nil
 }
 
 func (e *signalExporter) offloadClientOptions(ctx context.Context) ([]option.ClientOption, error) {
 	if e.cfg.Endpoint.WithoutAuthentication {
-		return []option.ClientOption{option.WithoutAuthentication()}, nil
+		return []option.ClientOption{
+			option.WithoutAuthentication(),
+			option.WithUserAgent(e.clientAgent()),
+		}, nil
 	}
-	return e.authenticationOptions(ctx, []string{scopeStorageReadWrite})
+	opts, err := e.authenticationOptions(ctx, []string{scopeStorageReadWrite})
+	if err != nil {
+		return nil, err
+	}
+	return append(opts, option.WithUserAgent(e.clientAgent())), nil
 }
 
 func (e *signalExporter) start(ctx context.Context, host component.Host) (err error) {
@@ -646,7 +664,7 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 		MaxInflightRequests: e.cfg.Write.MaxInflightRequests,
 		MaxInflightBytes:    e.cfg.Write.MaxInflightBytes,
 		StreamPoolSize:      e.cfg.Write.StreamPoolSize,
-		TraceID:             writeAPITraceID,
+		TraceID:             e.clientAgent(),
 		Observer:            newWriterObserver(e.tel),
 		Backpressure:        bp,
 		Multiplexed:         &multiplexed,
@@ -680,7 +698,7 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 			MaxRequestBytes:     e.cfg.Write.MaxRequestBytes,
 			MaxInflightRequests: e.cfg.Write.MaxInflightRequests,
 			MaxInflightBytes:    e.cfg.Write.MaxInflightBytes,
-			TraceID:             writeAPITraceID,
+			TraceID:             e.clientAgent(),
 			Observer:            newWriterObserver(e.tel),
 			Multiplexed:         &multiplexed,
 		})

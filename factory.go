@@ -184,6 +184,7 @@ func CreateTracesExporter(
 	if err != nil {
 		return nil, err
 	}
+	exp.buildVersion = set.BuildInfo.Version
 
 	return exporterhelper.NewTraces(
 		ctx,
@@ -216,6 +217,7 @@ func CreateLogsExporter(
 	if err != nil {
 		return nil, err
 	}
+	exp.buildVersion = set.BuildInfo.Version
 
 	return exporterhelper.NewLogs(
 		ctx,
@@ -246,6 +248,7 @@ func CreateMetricsExporter(
 	if err != nil {
 		return nil, err
 	}
+	exp.buildVersion = set.BuildInfo.Version
 
 	return exporterhelper.NewMetrics(
 		ctx,
