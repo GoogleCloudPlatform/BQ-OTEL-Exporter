@@ -308,8 +308,8 @@ func validateContribVerifyWorkflow(raw []byte) error {
 						return fmt.Errorf("job %q setup-go step sets conditional if %q", jobID, step.If)
 					}
 					setupGoIdx = i
-					if got := fmt.Sprint(step.With["go-version"]); got != "1.27.4" {
-						return fmt.Errorf("job %q setup-go go-version = %q, want 1.27.4", jobID, got)
+					if got := fmt.Sprint(step.With["go-version"]); got != "1.27.5" {
+						return fmt.Errorf("job %q setup-go go-version = %q, want 1.27.5", jobID, got)
 					}
 				case strings.HasPrefix(step.Uses, "actions/upload-artifact@"):
 					ifCond := strings.TrimSpace(step.If)
@@ -820,7 +820,7 @@ func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 			name: "checkout step ordered after setup-go",
 			mutate: func(s string) string {
 				checkoutBlock := "      - name: Check out repository\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\n        with:\n          persist-credentials: false\n\n"
-				setupGoBlock := "      - name: Set up Go\n        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7\n        with:\n          go-version: '1.27.4'\n          cache: true\n\n"
+				setupGoBlock := "      - name: Set up Go\n        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7\n        with:\n          go-version: '1.27.5'\n          cache: true\n\n"
 				return strings.Replace(s, checkoutBlock+setupGoBlock, setupGoBlock+checkoutBlock, 1)
 			},
 			wantErr: "step order",
