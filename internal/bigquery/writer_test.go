@@ -17,6 +17,8 @@ import (
 
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"cloud.google.com/go/bigquery/storage/managedwriter"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -25,6 +27,7 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 func TestSplitRequests(t *testing.T) {
@@ -107,7 +110,7 @@ type fakeResult struct {
 func (f fakeResult) Ready() <-chan struct{}                   { return closedReadyCh }
 func (f fakeResult) GetResult(context.Context) (int64, error) { return 0, f.err }
 func (f fakeResult) FullResponse(context.Context) (*storagepb.AppendRowsResponse, error) {
-	return f.resp, nil
+	return f.resp, f.err
 }
 
 type fakeStream struct {
@@ -212,6 +215,7 @@ type controlledResult struct {
 	mu       sync.Mutex
 	getCalls int
 	err      error
+	resp     *storagepb.AppendRowsResponse
 }
 
 func newControlledResult() *controlledResult {
@@ -240,8 +244,12 @@ func (r *controlledResult) GetResult(ctx context.Context) (int64, error) {
 	}
 }
 
-func (r *controlledResult) FullResponse(context.Context) (*storagepb.AppendRowsResponse, error) {
-	return nil, nil
+func (r *controlledResult) FullResponse(ctx context.Context) (*storagepb.AppendRowsResponse, error) {
+	_, err := r.GetResult(ctx)
+	r.mu.Lock()
+	resp := r.resp
+	r.mu.Unlock()
+	return resp, err
 }
 
 func (r *controlledResult) calls() int {
@@ -409,8 +417,9 @@ func (r *flowWindowResult) GetResult(context.Context) (int64, error) {
 	return 0, nil
 }
 
-func (r *flowWindowResult) FullResponse(context.Context) (*storagepb.AppendRowsResponse, error) {
-	return nil, nil
+func (r *flowWindowResult) FullResponse(ctx context.Context) (*storagepb.AppendRowsResponse, error) {
+	_, err := r.GetResult(ctx)
+	return nil, err
 }
 
 type flowWindowStream struct {
@@ -2173,8 +2182,9 @@ func (r *attemptExpiryVirtualResult) GetResult(ctx context.Context) (int64, erro
 	return 0, nil
 }
 
-func (r *attemptExpiryVirtualResult) FullResponse(context.Context) (*storagepb.AppendRowsResponse, error) {
-	return nil, nil
+func (r *attemptExpiryVirtualResult) FullResponse(ctx context.Context) (*storagepb.AppendRowsResponse, error) {
+	_, err := r.GetResult(ctx)
+	return nil, err
 }
 
 type attemptExpiryVirtualStream struct {
@@ -3726,8 +3736,9 @@ func (r *byteTrackingResult) GetResult(ctx context.Context) (int64, error) {
 	}
 }
 
-func (r *byteTrackingResult) FullResponse(context.Context) (*storagepb.AppendRowsResponse, error) {
-	return nil, nil
+func (r *byteTrackingResult) FullResponse(ctx context.Context) (*storagepb.AppendRowsResponse, error) {
+	_, err := r.GetResult(ctx)
+	return nil, err
 }
 
 type byteTrackingStream struct {
@@ -5898,6 +5909,542 @@ func TestShutdownDuringAppendRowsIsUncertain(t *testing.T) {
 		if v.Class != Uncertain || v.Label != LabelShutdown || attemptEnded || siblingTeardown {
 			t.Fatalf("classifyAndRetire = %+v (attemptEnded=%v siblingTeardown=%v), want Class=Uncertain Label=%s from the writer's own shutdown",
 				v, attemptEnded, siblingTeardown, LabelShutdown)
+		}
+	})
+}
+
+func TestWriterObservesAndDeduplicatesUpdatedSchema(t *testing.T) {
+	core, recorded := observer.New(zap.InfoLevel)
+	logger := zap.New(core)
+	obs := &fakeObserver{}
+
+	initialDesc := &descriptorpb.DescriptorProto{
+		Name: proto.String("root"),
+		Field: []*descriptorpb.FieldDescriptorProto{
+			{Name: proto.String("event_id"), Number: proto.Int32(1), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+			{Name: proto.String("body"), Number: proto.Int32(2), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+		},
+	}
+
+	schemaV1 := &storagepb.TableSchema{
+		Fields: []*storagepb.TableFieldSchema{
+			{Name: "event_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+			{Name: "body", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+			{Name: "tenant_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+		},
+	}
+	schemaV2 := &storagepb.TableSchema{
+		Fields: []*storagepb.TableFieldSchema{
+			{Name: "event_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+			{Name: "body", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+			{Name: "tenant_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+			{Name: "region", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+		},
+	}
+
+	respWithSchema := func(ts *storagepb.TableSchema) *storagepb.AppendRowsResponse {
+		return &storagepb.AppendRowsResponse{
+			Response: &storagepb.AppendRowsResponse_AppendResult_{
+				AppendResult: &storagepb.AppendRowsResponse_AppendResult{},
+			},
+			UpdatedSchema: proto.CloneOf(ts),
+		}
+	}
+
+	var events []UpdatedSchemaEvent
+	s := &fakeStream{
+		results: []appendResult{
+			fakeResult{}, // 1. normal ack without UpdatedSchema
+			fakeResult{resp: respWithSchema(schemaV1)}, // 2. first additive schema update (v1)
+			fakeResult{resp: respWithSchema(schemaV1)}, // 3. duplicate v1 notification
+			fakeResult{resp: respWithSchema(schemaV1)}, // 4. duplicate v1 notification
+			fakeResult{ // 5. failed row-error response must NOT record UpdatedSchema
+				err: errors.New("row error"),
+				resp: &storagepb.AppendRowsResponse{
+					RowErrors:     []*storagepb.RowError{{Index: 0, Code: storagepb.RowError_FIELDS_ERROR, Message: "bad"}},
+					UpdatedSchema: proto.CloneOf(schemaV2),
+				},
+			},
+			fakeResult{resp: respWithSchema(schemaV2)}, // 6. second distinct additive schema update (v2)
+		},
+	}
+
+	w := &Writer{
+		opts: WriterOptions{
+			Project:         "proj",
+			Dataset:         "ds",
+			Table:           "otel_logs",
+			Signal:          "logs",
+			Descriptor:      initialDesc,
+			MaxRequestBytes: 4096,
+			Observer:        obs,
+			Logger:          logger,
+			OnSchemaUpdate: func(ev UpdatedSchemaEvent) {
+				events = append(events, ev)
+			},
+		},
+		factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			return s, nil
+		},
+	}
+	defer func() { _ = w.Close() }()
+
+	ctx := context.Background()
+
+	// 1. Normal append without UpdatedSchema.
+	if out := w.Append(ctx, [][]byte{{1}}); out.Err != nil || out.AcknowledgedRows != 1 {
+		t.Fatalf("append #1 = %+v", out)
+	}
+	if w.LastUpdatedSchema() != nil || w.LastUpdatedDescriptor() != nil || w.UpdatedSchemaCount() != 0 || w.UpdatedSchemaNotifications() != 0 {
+		t.Fatalf("unexpected schema update state after normal ack: count=%d notifications=%d",
+			w.UpdatedSchemaCount(), w.UpdatedSchemaNotifications())
+	}
+
+	// 2. First additive UpdatedSchema (v1).
+	if out := w.Append(ctx, [][]byte{{2}}); out.Err != nil || out.AcknowledgedRows != 1 {
+		t.Fatalf("append #2 = %+v", out)
+	}
+	gotV1 := w.LastUpdatedSchema()
+	if !proto.Equal(gotV1, schemaV1) {
+		t.Fatalf("LastUpdatedSchema = %v, want %v", gotV1, schemaV1)
+	}
+	// Mutating caller's returned clone must not corrupt writer's cached snapshot.
+	gotV1.Fields[0].Name = "mutated_by_caller"
+	if !proto.Equal(w.LastUpdatedSchema(), schemaV1) {
+		t.Fatal("LastUpdatedSchema returned an uncloned internal pointer")
+	}
+	if desc := w.LastUpdatedDescriptor(); desc == nil || len(desc.GetField()) != 3 {
+		t.Fatalf("LastUpdatedDescriptor = %v, want 3 fields", desc)
+	}
+	if w.UpdatedSchemaCount() != 1 || w.UpdatedSchemaNotifications() != 1 {
+		t.Fatalf("counts after v1 = (distinct=%d, total=%d), want (1, 1)",
+			w.UpdatedSchemaCount(), w.UpdatedSchemaNotifications())
+	}
+
+	// 3 & 4. Duplicate v1 notifications increment raw notifications but do not re-log or re-fire OnSchemaUpdate.
+	for i := 3; i <= 4; i++ {
+		if out := w.Append(ctx, [][]byte{{byte(i)}}); out.Err != nil || out.AcknowledgedRows != 1 {
+			t.Fatalf("append #%d = %+v", i, out)
+		}
+	}
+	if w.UpdatedSchemaCount() != 1 || w.UpdatedSchemaNotifications() != 3 {
+		t.Fatalf("counts after duplicate v1 = (distinct=%d, total=%d), want (1, 3)",
+			w.UpdatedSchemaCount(), w.UpdatedSchemaNotifications())
+	}
+	if len(events) != 1 || recorded.Len() != 1 {
+		t.Fatalf("events=%d logs=%d after duplicate v1, want 1 each", len(events), recorded.Len())
+	}
+
+	// 5. Failed row-error response does not advance UpdatedSchema to v2.
+	if out := w.Append(ctx, [][]byte{{5}}); len(out.RowErrors) != 1 {
+		t.Fatalf("append #5 row errors = %+v, want 1 row error", out)
+	}
+	if w.UpdatedSchemaCount() != 1 || !proto.Equal(w.LastUpdatedSchema(), schemaV1) {
+		t.Fatalf("failed append mutated UpdatedSchema state: count=%d", w.UpdatedSchemaCount())
+	}
+
+	// 6. Second distinct additive UpdatedSchema (v2).
+	if out := w.Append(ctx, [][]byte{{6}}); out.Err != nil || out.AcknowledgedRows != 1 {
+		t.Fatalf("append #6 = %+v", out)
+	}
+	if w.UpdatedSchemaCount() != 2 || w.UpdatedSchemaNotifications() != 4 || !proto.Equal(w.LastUpdatedSchema(), schemaV2) {
+		t.Fatalf("state after v2 = (distinct=%d, total=%d, schema=%v), want (2, 4, schemaV2)",
+			w.UpdatedSchemaCount(), w.UpdatedSchemaNotifications(), w.LastUpdatedSchema())
+	}
+	if len(events) != 2 || recorded.Len() != 2 {
+		t.Fatalf("events=%d logs=%d after v2, want 2 each", len(events), recorded.Len())
+	}
+	if !reflect.DeepEqual(events[0].AddedFields, []string{"tenant_id"}) {
+		t.Errorf("events[0].AddedFields = %v, want [tenant_id]", events[0].AddedFields)
+	}
+	if !reflect.DeepEqual(events[1].AddedFields, []string{"region"}) {
+		t.Errorf("events[1].AddedFields = %v, want [region]", events[1].AddedFields)
+	}
+	_, _, _, _, retirements := obs.snapshot()
+	if retirements != 0 || s.closed != 0 {
+		t.Fatalf("retirements=%d stream.closed=%d, want 0", retirements, s.closed)
+	}
+}
+
+func TestWriterObservesUpdatedSchemaFromLateTrackedResultAfterAttemptTimeout(t *testing.T) {
+	pending := newControlledResult()
+	replacement := &scriptedStream{results: []appendResult{fakeResult{}}}
+	first := &scriptedStream{results: []appendResult{pending}}
+
+	w, _ := newScriptedWriter(first, replacement)
+	defer func() { _ = w.Close() }()
+
+	attemptCtx, cancelAttempt := context.WithCancel(context.Background())
+	done := make(chan AppendOutcome, 1)
+	go func() {
+		done <- w.Append(attemptCtx, [][]byte{{1}})
+	}()
+	<-pending.started
+	cancelAttempt()
+	out := <-done
+	if out.Verdict.Class != Uncertain {
+		t.Fatalf("timed-out append verdict = %+v, want Uncertain", out.Verdict)
+	}
+
+	evolved := &storagepb.TableSchema{
+		Fields: []*storagepb.TableFieldSchema{
+			{Name: "event_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+			{Name: "late_col", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+		},
+	}
+	pending.mu.Lock()
+	pending.resp = &storagepb.AppendRowsResponse{
+		Response: &storagepb.AppendRowsResponse_AppendResult_{
+			AppendResult: &storagepb.AppendRowsResponse_AppendResult{},
+		},
+		UpdatedSchema: proto.CloneOf(evolved),
+	}
+	pending.mu.Unlock()
+	pending.complete(nil)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if w.UpdatedSchemaCount() == 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if w.UpdatedSchemaCount() != 1 || !proto.Equal(w.LastUpdatedSchema(), evolved) {
+		t.Fatalf("late tracked result did not record UpdatedSchema: count=%d schema=%v",
+			w.UpdatedSchemaCount(), w.LastUpdatedSchema())
+	}
+}
+
+func TestWriterRejectsStaleOutOfOrderUpdatedSchemaAndABAPingPong(t *testing.T) {
+	respWithSchema := func(ts *storagepb.TableSchema) *storagepb.AppendRowsResponse {
+		return &storagepb.AppendRowsResponse{
+			Response: &storagepb.AppendRowsResponse_AppendResult_{
+				AppendResult: &storagepb.AppendRowsResponse_AppendResult{},
+			},
+			UpdatedSchema: proto.CloneOf(ts),
+		}
+	}
+
+	t.Run("V2 -> V3 -> stale V2 -> V3 suppresses ABA regression and supports re-entrant OnSchemaUpdate", func(t *testing.T) {
+		core, recorded := observer.New(zap.InfoLevel)
+		schemaV2 := &storagepb.TableSchema{
+			Fields: []*storagepb.TableFieldSchema{
+				{Name: "event_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+				{Name: "tenant_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+			},
+		}
+		schemaV3 := &storagepb.TableSchema{
+			Fields: []*storagepb.TableFieldSchema{
+				{Name: "event_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+				{Name: "tenant_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "region", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+			},
+		}
+		// Case-insensitive stale V2 ("TENANT_ID" vs "tenant_id") must also be covered by V3.
+		staleV2MixedCase := &storagepb.TableSchema{
+			Fields: []*storagepb.TableFieldSchema{
+				{Name: "EVENT_ID", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+				{Name: "TENANT_ID", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+			},
+		}
+
+		s := &fakeStream{
+			results: []appendResult{
+				fakeResult{resp: respWithSchema(schemaV2)},
+				fakeResult{resp: respWithSchema(schemaV3)},
+				fakeResult{resp: respWithSchema(staleV2MixedCase)},
+				fakeResult{resp: respWithSchema(schemaV3)},
+			},
+		}
+
+		var (
+			w      *Writer
+			events []UpdatedSchemaEvent
+		)
+		w = &Writer{
+			opts: WriterOptions{
+				Project:         "proj",
+				Dataset:         "ds",
+				Table:           "otel_logs",
+				Signal:          "logs",
+				MaxRequestBytes: 4096,
+				Logger:          zap.New(core),
+				OnSchemaUpdate: func(ev UpdatedSchemaEvent) {
+					// Re-entrant reads inside OnSchemaUpdate must never deadlock
+					// and must reflect the newly stored snapshot.
+					if !proto.Equal(w.LastUpdatedSchema(), ev.Schema) {
+						t.Errorf("re-entrant LastUpdatedSchema mismatch inside OnSchemaUpdate")
+					}
+					if w.LastUpdatedDescriptor() == nil {
+						t.Errorf("re-entrant LastUpdatedDescriptor == nil inside OnSchemaUpdate")
+					}
+					if w.UpdatedSchemaCount() != ev.Version {
+						t.Errorf("re-entrant UpdatedSchemaCount = %d, want %d", w.UpdatedSchemaCount(), ev.Version)
+					}
+					events = append(events, ev)
+				},
+			},
+			factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+				return s, nil
+			},
+		}
+		defer func() { _ = w.Close() }()
+
+		ctx := context.Background()
+		for i := range 4 {
+			if out := w.Append(ctx, [][]byte{{byte(i + 1)}}); out.Err != nil || out.AcknowledgedRows != 1 {
+				t.Fatalf("append #%d = %+v", i+1, out)
+			}
+		}
+
+		if !proto.Equal(w.LastUpdatedSchema(), schemaV3) {
+			t.Fatalf("LastUpdatedSchema = %v, want schemaV3 (%v)", w.LastUpdatedSchema(), schemaV3)
+		}
+		if desc := w.LastUpdatedDescriptor(); desc == nil || len(desc.GetField()) != 3 {
+			t.Fatalf("LastUpdatedDescriptor = %v, want 3 fields (schemaV3)", desc)
+		}
+		if w.UpdatedSchemaCount() != 2 || w.UpdatedSchemaNotifications() != 4 {
+			t.Fatalf("counts = (distinct=%d, notifications=%d), want (2, 4)",
+				w.UpdatedSchemaCount(), w.UpdatedSchemaNotifications())
+		}
+		if len(events) != 2 || recorded.Len() != 2 {
+			t.Fatalf("events=%d logs=%d, want 2 each (V2, V3)", len(events), recorded.Len())
+		}
+
+		// Verify streamGeneration.updatedSchema holds V3 atomically without regressing to V2.
+		w.mu.Lock()
+		slot0 := w.slots[0]
+		w.mu.Unlock()
+		slot0.mu.Lock()
+		gen := slot0.ms
+		slot0.mu.Unlock()
+		if gen == nil {
+			t.Fatal("expected active streamGeneration on slot 0")
+		}
+		genSnap := gen.updatedSchema.Load()
+		if genSnap == nil || !proto.Equal(genSnap.schema, schemaV3) || genSnap.version != 2 {
+			t.Fatalf("gen.updatedSchema = %+v, want version 2 with schemaV3", genSnap)
+		}
+	})
+
+	t.Run("V3 observed first ignores never-seen stale V2 from late trackResult drain", func(t *testing.T) {
+		lateV2 := newControlledResult()
+		first := &scriptedStream{results: []appendResult{lateV2}}
+		schemaV2 := &storagepb.TableSchema{
+			Fields: []*storagepb.TableFieldSchema{
+				{Name: "event_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+				{Name: "col_v2", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+			},
+		}
+		schemaV3 := &storagepb.TableSchema{
+			Fields: []*storagepb.TableFieldSchema{
+				{Name: "event_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+				{Name: "col_v2", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "col_v3", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+			},
+		}
+		second := &scriptedStream{results: []appendResult{fakeResult{resp: respWithSchema(schemaV3)}}}
+
+		w, _ := newScriptedWriter(first, second)
+		defer func() { _ = w.Close() }()
+
+		// 1. Dispatch on first generation and let attempt expire so trackResult owns lateV2.
+		attemptCtx, cancelAttempt := context.WithCancel(context.Background())
+		done := make(chan AppendOutcome, 1)
+		go func() {
+			done <- w.Append(attemptCtx, [][]byte{{1}})
+		}()
+		<-lateV2.started
+		cancelAttempt()
+		<-done
+
+		// 2. Replacement stream observes V3 first.
+		if out := w.Append(context.Background(), [][]byte{{2}}); out.Err != nil || out.AcknowledgedRows != 1 {
+			t.Fatalf("append V3 = %+v", out)
+		}
+		if w.UpdatedSchemaCount() != 1 || !proto.Equal(w.LastUpdatedSchema(), schemaV3) {
+			t.Fatalf("after V3: count=%d schema=%v", w.UpdatedSchemaCount(), w.LastUpdatedSchema())
+		}
+
+		// 3. Late tracked result from retired stream resolves with never-seen stale V2.
+		lateV2.mu.Lock()
+		lateV2.resp = respWithSchema(schemaV2)
+		lateV2.mu.Unlock()
+		lateV2.complete(nil)
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if w.UpdatedSchemaNotifications() == 2 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if w.UpdatedSchemaNotifications() != 2 {
+			t.Fatalf("UpdatedSchemaNotifications = %d, want 2", w.UpdatedSchemaNotifications())
+		}
+		if w.UpdatedSchemaCount() != 1 || !proto.Equal(w.LastUpdatedSchema(), schemaV3) {
+			t.Fatalf("stale late V2 regressed writer schema: count=%d schema=%v, want (1, schemaV3)",
+				w.UpdatedSchemaCount(), w.LastUpdatedSchema())
+		}
+	})
+
+	t.Run("nested STRUCT subfield evolution and non-additive field attribute changes", func(t *testing.T) {
+		nestedV2 := &storagepb.TableSchema{
+			Fields: []*storagepb.TableFieldSchema{
+				{Name: "event_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+				{
+					Name: "meta",
+					Type: storagepb.TableFieldSchema_STRUCT,
+					Mode: storagepb.TableFieldSchema_NULLABLE,
+					Fields: []*storagepb.TableFieldSchema{
+						{Name: "cluster", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					},
+				},
+			},
+		}
+		nestedV3 := &storagepb.TableSchema{
+			Fields: []*storagepb.TableFieldSchema{
+				{Name: "event_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+				{
+					Name: "meta",
+					Type: storagepb.TableFieldSchema_STRUCT,
+					Mode: storagepb.TableFieldSchema_NULLABLE,
+					Fields: []*storagepb.TableFieldSchema{
+						{Name: "cluster", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+						{Name: "zone", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					},
+				},
+			},
+		}
+		// Non-additive changes on an existing column (mode, type, max_length, precision, timestamp_precision, range_element_type)
+		// must NOT be treated as covered by nestedV3.
+		modeChanged := proto.CloneOf(nestedV3)
+		modeChanged.Fields[0].Mode = storagepb.TableFieldSchema_NULLABLE // REQUIRED -> NULLABLE
+
+		typeChanged := proto.CloneOf(modeChanged)
+		typeChanged.Fields[1].Fields[0].Type = storagepb.TableFieldSchema_BYTES // STRING -> BYTES
+
+		constraintChanged := proto.CloneOf(typeChanged)
+		constraintChanged.Fields[1].Fields[0].MaxLength = 256
+		constraintChanged.Fields = append(constraintChanged.Fields,
+			&storagepb.TableFieldSchema{
+				Name:               "ingested_at",
+				Type:               storagepb.TableFieldSchema_TIMESTAMP,
+				Mode:               storagepb.TableFieldSchema_NULLABLE,
+				TimestampPrecision: wrapperspb.Int64(6),
+			},
+			&storagepb.TableFieldSchema{
+				Name: "valid_window",
+				Type: storagepb.TableFieldSchema_RANGE,
+				Mode: storagepb.TableFieldSchema_NULLABLE,
+				RangeElementType: &storagepb.TableFieldSchema_FieldElementType{
+					Type: storagepb.TableFieldSchema_DATE,
+				},
+			},
+		)
+
+		tsPrecisionChanged := proto.CloneOf(constraintChanged)
+		tsPrecisionChanged.Fields[2].TimestampPrecision = wrapperspb.Int64(12)
+
+		s := &fakeStream{
+			results: []appendResult{
+				fakeResult{resp: respWithSchema(nestedV2)},           // 1 -> distinct #1
+				fakeResult{resp: respWithSchema(nestedV3)},           // 2 -> distinct #2 (nested subfield added)
+				fakeResult{resp: respWithSchema(nestedV2)},           // 3 -> stale nestedV2 (ignored!)
+				fakeResult{resp: respWithSchema(modeChanged)},        // 4 -> distinct #3 (REQUIRED -> NULLABLE)
+				fakeResult{resp: respWithSchema(typeChanged)},        // 5 -> distinct #4 (STRING -> BYTES)
+				fakeResult{resp: respWithSchema(constraintChanged)},  // 6 -> distinct #5 (MaxLength + TS + RANGE)
+				fakeResult{resp: respWithSchema(tsPrecisionChanged)}, // 7 -> distinct #6 (TimestampPrecision 6 -> 12)
+			},
+		}
+		var events []UpdatedSchemaEvent
+		w := &Writer{
+			opts: WriterOptions{
+				Project:         "proj",
+				Dataset:         "ds",
+				Table:           "events",
+				Signal:          "traces",
+				MaxRequestBytes: 4096,
+				OnSchemaUpdate: func(ev UpdatedSchemaEvent) {
+					events = append(events, ev)
+				},
+			},
+			factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+				return s, nil
+			},
+		}
+		defer func() { _ = w.Close() }()
+
+		ctx := context.Background()
+		for i := range 7 {
+			if out := w.Append(ctx, [][]byte{{byte(i + 1)}}); out.Err != nil || out.AcknowledgedRows != 1 {
+				t.Fatalf("append #%d = %+v", i+1, out)
+			}
+		}
+		if w.UpdatedSchemaNotifications() != 7 || w.UpdatedSchemaCount() != 6 {
+			t.Fatalf("counts = (distinct=%d, notifications=%d), want (6, 7)",
+				w.UpdatedSchemaCount(), w.UpdatedSchemaNotifications())
+		}
+		if !proto.Equal(w.LastUpdatedSchema(), tsPrecisionChanged) {
+			t.Fatalf("LastUpdatedSchema = %v, want tsPrecisionChanged", w.LastUpdatedSchema())
+		}
+		if len(events) != 6 || !reflect.DeepEqual(events[1].AddedFields, []string{"meta.zone"}) {
+			t.Fatalf("events[1].AddedFields = %v (len=%d), want [meta.zone]", events[1].AddedFields, len(events))
+		}
+	})
+
+	t.Run("wide table (>8 fields) map lookup path and Precision/Scale/DefaultValueExpression checks", func(t *testing.T) {
+		buildWide := func(extraCols int, scale int64, defExpr string) *storagepb.TableSchema {
+			fields := make([]*storagepb.TableFieldSchema, 0, 10+extraCols)
+			for i := range 9 {
+				fields = append(fields, &storagepb.TableFieldSchema{
+					Name: fmt.Sprintf("col_%02d", i),
+					Type: storagepb.TableFieldSchema_STRING,
+					Mode: storagepb.TableFieldSchema_NULLABLE,
+				})
+			}
+			fields = append(fields, &storagepb.TableFieldSchema{
+				Name:                   "amount",
+				Type:                   storagepb.TableFieldSchema_NUMERIC,
+				Mode:                   storagepb.TableFieldSchema_MODE_UNSPECIFIED,
+				Precision:              20,
+				Scale:                  scale,
+				DefaultValueExpression: defExpr,
+			})
+			for i := range extraCols {
+				fields = append(fields, &storagepb.TableFieldSchema{
+					Name: fmt.Sprintf("added_%02d", i),
+					Type: storagepb.TableFieldSchema_INT64,
+					Mode: storagepb.TableFieldSchema_NULLABLE,
+				})
+			}
+			return &storagepb.TableSchema{Fields: fields}
+		}
+
+		wideV3 := buildWide(2, 4, "0")
+		staleWideV2 := buildWide(1, 4, "0")
+		staleWideV2.Fields[9].Mode = storagepb.TableFieldSchema_NULLABLE // MODE_UNSPECIFIED == NULLABLE
+		scaleChanged := buildWide(2, 6, "0")
+		defaultExprChanged := buildWide(2, 6, "1")
+
+		if !isSchemaCoveredBy(staleWideV2, wideV3) {
+			t.Fatal("expected staleWideV2 (>8 fields, MODE_UNSPECIFIED==NULLABLE) to be covered by wideV3")
+		}
+		if isSchemaCoveredBy(scaleChanged, wideV3) {
+			t.Fatal("expected scale change to NOT be covered")
+		}
+		if isSchemaCoveredBy(defaultExprChanged, scaleChanged) {
+			t.Fatal("expected DefaultValueExpression change to NOT be covered")
+		}
+		// Duplicate candidate field names must fail closed.
+		dupCand := &storagepb.TableSchema{
+			Fields: []*storagepb.TableFieldSchema{
+				{Name: "col_00", Type: storagepb.TableFieldSchema_STRING},
+				{Name: "COL_00", Type: storagepb.TableFieldSchema_STRING},
+			},
+		}
+		if isSchemaCoveredBy(dupCand, wideV3) {
+			t.Fatal("expected duplicate candidate field names (>8 fields) to fail closed")
 		}
 	})
 }

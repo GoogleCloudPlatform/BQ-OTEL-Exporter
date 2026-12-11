@@ -15,6 +15,9 @@ import (
 
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"cloud.google.com/go/bigquery/storage/managedwriter"
+	"cloud.google.com/go/bigquery/storage/managedwriter/adapt"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/api/option"
 	statuspb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
@@ -23,7 +26,12 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
+
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
 )
 
 // The tests in this file drive the real managedwriter client through Writer,
@@ -1040,5 +1048,183 @@ func TestWriterStreamPoolMultiplexRetirementDoesNotWaitForStalledMetadata(t *tes
 				t.Fatalf("appendConns = %d, want > wedgedThrough (%d) after retirement opened a fresh AppendRows RPC stream", gotConns, wedged)
 			}
 		})
+	}
+}
+
+func TestManagedWriterLiveAdditiveAlterTableAcrossStreamPool(t *testing.T) {
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", "")
+
+	srv := bqfake.NewServer(t)
+	ctx := context.Background()
+
+	baseSchema := &storagepb.TableSchema{
+		Fields: []*storagepb.TableFieldSchema{
+			{Name: "event_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+			{Name: "body", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+		},
+	}
+	if err := srv.SeedTable("proj", "ds", "events", baseSchema); err != nil {
+		t.Fatalf("SeedTable: %v", err)
+	}
+	rawDesc, err := adapt.StorageSchemaToProto2Descriptor(baseSchema, "root")
+	if err != nil {
+		t.Fatalf("StorageSchemaToProto2Descriptor: %v", err)
+	}
+	md := rawDesc.(protoreflect.MessageDescriptor)
+	writerDP := protodesc.ToDescriptorProto(md)
+
+	encodeRow := func(id string) []byte {
+		m := dynamicpb.NewMessage(md)
+		m.Set(md.Fields().ByName("event_id"), protoreflect.ValueOfString(id))
+		m.Set(md.Fields().ByName("body"), protoreflect.ValueOfString("payload-"+id))
+		b, err := proto.Marshal(m)
+		if err != nil {
+			t.Fatalf("proto.Marshal: %v", err)
+		}
+		return b
+	}
+
+	client, err := managedwriter.NewClient(ctx, "proj", srv.WriteClientOptions()...)
+	if err != nil {
+		t.Fatalf("managedwriter.NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	core, recorded := observer.New(zap.InfoLevel)
+	obs := &fakeObserver{}
+	var callbackMu sync.Mutex
+	var callbackVersions []int64
+
+	const poolSize = 4
+	w := NewWriter(ctx, client, WriterOptions{
+		Project:         "proj",
+		Dataset:         "ds",
+		Table:           "events",
+		Signal:          "logs",
+		Descriptor:      writerDP,
+		StreamPoolSize:  poolSize,
+		MaxRequestBytes: 1 << 20,
+		Observer:        obs,
+		Logger:          zap.New(core),
+		OnSchemaUpdate: func(ev UpdatedSchemaEvent) {
+			callbackMu.Lock()
+			callbackVersions = append(callbackVersions, ev.Version)
+			callbackMu.Unlock()
+		},
+	})
+	defer func() {
+		if err := w.Close(); err != nil {
+			t.Errorf("w.Close(): %v", err)
+		}
+	}()
+
+	// Phase 1: open all 4 stream slots and append initial batches before schema evolution.
+	var seq atomic.Int64
+	appendConcurrentWave := func(batches int) {
+		var wg sync.WaitGroup
+		for range batches {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				id1 := seq.Add(1)
+				id2 := seq.Add(1)
+				rows := [][]byte{
+					encodeRow("row-" + time.Duration(id1).String()),
+					encodeRow("row-" + time.Duration(id2).String()),
+				}
+				out := w.Append(ctx, rows)
+				if out.Err != nil || len(out.RowErrors) != 0 || out.AcknowledgedRows != 2 {
+					t.Errorf("Append outcome = %+v, want 2 acknowledged rows and nil error", out)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	appendConcurrentWave(8)
+	if w.UpdatedSchemaCount() != 0 || w.LastUpdatedSchema() != nil {
+		t.Fatalf("pre-evolution UpdatedSchemaCount = %d, want 0", w.UpdatedSchemaCount())
+	}
+
+	// Phase 2: live additive ALTER TABLE #1 (add nullable STRING + INT64).
+	schemaV2 := &storagepb.TableSchema{
+		Fields: []*storagepb.TableFieldSchema{
+			{Name: "event_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+			{Name: "body", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+			{Name: "tenant_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+			{Name: "rollout_stage", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+		},
+	}
+	if err := srv.UpdateTableSchema("proj", "ds", "events", schemaV2); err != nil {
+		t.Fatalf("UpdateTableSchema(v2): %v", err)
+	}
+	appendConcurrentWave(12)
+
+	if w.UpdatedSchemaCount() != 1 {
+		t.Fatalf("UpdatedSchemaCount after v2 = %d, want 1", w.UpdatedSchemaCount())
+	}
+	if !proto.Equal(w.LastUpdatedSchema(), schemaV2) {
+		t.Fatalf("LastUpdatedSchema after v2 = %v, want %v", w.LastUpdatedSchema(), schemaV2)
+	}
+
+	// Phase 3: live additive ALTER TABLE #2 (add nullable nested STRUCT).
+	schemaV3 := &storagepb.TableSchema{
+		Fields: []*storagepb.TableFieldSchema{
+			{Name: "event_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+			{Name: "body", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+			{Name: "tenant_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+			{Name: "rollout_stage", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+			{
+				Name: "extra_meta",
+				Type: storagepb.TableFieldSchema_STRUCT,
+				Mode: storagepb.TableFieldSchema_NULLABLE,
+				Fields: []*storagepb.TableFieldSchema{
+					{Name: "cluster", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				},
+			},
+		},
+	}
+	if err := srv.UpdateTableSchema("proj", "ds", "events", schemaV3); err != nil {
+		t.Fatalf("UpdateTableSchema(v3): %v", err)
+	}
+	appendConcurrentWave(12)
+
+	if w.UpdatedSchemaCount() != 2 {
+		t.Fatalf("UpdatedSchemaCount after v3 = %d, want 2", w.UpdatedSchemaCount())
+	}
+	if w.UpdatedSchemaNotifications() < 2 {
+		t.Fatalf("UpdatedSchemaNotifications = %d, want >= 2 across stream pool", w.UpdatedSchemaNotifications())
+	}
+	if !proto.Equal(w.LastUpdatedSchema(), schemaV3) {
+		t.Fatalf("LastUpdatedSchema after v3 = %v, want %v", w.LastUpdatedSchema(), schemaV3)
+	}
+	if desc := w.LastUpdatedDescriptor(); desc == nil || len(desc.GetField()) != 5 {
+		t.Fatalf("LastUpdatedDescriptor = %v, want 5 top-level fields", desc)
+	}
+	if recorded.Len() != 2 {
+		t.Fatalf("logged schema updates = %d, want 2 deduplicated entries", recorded.Len())
+	}
+
+	callbackMu.Lock()
+	gotVersions := append([]int64(nil), callbackVersions...)
+	callbackMu.Unlock()
+	if len(gotVersions) != 2 || gotVersions[0] != 1 || gotVersions[1] != 2 {
+		t.Fatalf("OnSchemaUpdate versions = %v, want [1 2]", gotVersions)
+	}
+
+	// Verify 0 dropped rows and 0 unnecessary stream retirements.
+	qualKey := bqfake.CanonicalTableKey("proj", "ds", "events")
+	wantRows := int(seq.Load())
+	if gotRows := srv.RowCount(qualKey); gotRows != wantRows {
+		t.Fatalf("bqfake RowCount = %d, want %d (0 dropped rows)", gotRows, wantRows)
+	}
+	_, _, _, _, retirements := obs.snapshot()
+	if retirements != 0 {
+		t.Fatalf("stream retirements = %d, want 0 across live additive ALTER TABLE rollouts", retirements)
+	}
+	conns, _, _ := srv.Counts()
+	if conns > poolSize {
+		t.Fatalf("gRPC AppendRows stream connections = %d, want <= %d (no stream recreation)", conns, poolSize)
 	}
 }
