@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
@@ -2818,6 +2820,197 @@ func TestResourceEncodedOnceAndNoOffloadDoubleEncode(t *testing.T) {
 		if resCount.Load() != 1 || scopeCount.Load() != 1 || recCount.Load() != batchSize {
 			t.Errorf("partial offload encode counts = (res=%d, scope=%d, rec=%d), want (1, 1, %d)",
 				resCount.Load(), scopeCount.Load(), recCount.Load(), batchSize)
+		}
+	})
+}
+
+type boundedConcurrentTestOffloader struct {
+	conc     int
+	minBytes int
+	maxBytes int
+}
+
+func (o *boundedConcurrentTestOffloader) OffloadSpan(context.Context, ptrace.Span, pcommon.Resource, pcommon.InstrumentationScope) ([]PayloadRef, error) {
+	return nil, nil
+}
+
+func (o *boundedConcurrentTestOffloader) OffloadLog(context.Context, plog.LogRecord, pcommon.Resource, pcommon.InstrumentationScope) ([]PayloadRef, error) {
+	return nil, nil
+}
+
+func (o *boundedConcurrentTestOffloader) MaxConcurrency() int { return o.conc }
+
+func (o *boundedConcurrentTestOffloader) QuarantineOffloadBounds() (int, int) {
+	return o.minBytes, o.maxBytes
+}
+
+func TestQuarantineConcurrentOffloadWithinInlineLimit(t *testing.T) {
+	const (
+		minOffload  = 256 * 1024
+		payloadSize = 512 * 1024
+		inlineLimit = 1024 * 1024
+		maxObject   = 50 * 1024 * 1024
+		poolLimit   = 3
+		numRecords  = 6
+	)
+
+	makeConcurrentOffloadFn := func(t *testing.T, requireParallel bool) (func(context.Context, string, []byte) ObjectRef, *atomic.Int32, *atomic.Int32) {
+		t.Helper()
+		var (
+			inFlight      atomic.Int32
+			maxInFlight   atomic.Int32
+			totalCalls    atomic.Int32
+			secondEntered = make(chan struct{})
+			barrierOnce   sync.Once
+		)
+		fn := func(_ context.Context, signal string, payload []byte) ObjectRef {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+			seq := totalCalls.Add(1)
+
+			if requireParallel {
+				if cur >= 2 {
+					barrierOnce.Do(func() { close(secondEntered) })
+				} else {
+					select {
+					case <-secondEntered:
+					case <-time.After(2 * time.Second):
+						t.Errorf("signal=%s quarantine offload ran serially (len=%d)", signal, len(payload))
+					}
+				}
+			}
+			if len(payload) < minOffload || len(payload) > maxObject {
+				return ObjectRef{}
+			}
+			return ObjectRef{
+				URI:     fmt.Sprintf("gs://bucket/quarantine/%s/%d.json", signal, seq),
+				Version: "1",
+			}
+		}
+		return fn, &maxInFlight, &totalCalls
+	}
+
+	t.Run("spans_512KiB_payloads_offload_concurrently_within_pool_bound", func(t *testing.T) {
+		td := ptrace.NewTraces()
+		ss := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+		entries := make([]QuarantineEntry, numRecords)
+		for i := range numRecords {
+			sp := ss.Spans().AppendEmpty()
+			sp.SetName(fmt.Sprintf("span-%d", i))
+			sp.Attributes().PutStr("blob", fmt.Sprintf("rec-%d-", i)+strings.Repeat("a", payloadSize))
+			entries[i] = QuarantineEntry{Rejection: Rejection{Index: i, Reason: ReasonMissingTimestamp}}
+		}
+
+		fn, maxInFlight, totalCalls := makeConcurrentOffloadFn(t, true)
+		opts := testOpts()
+		opts.MaxQuarantinePayloadBytes = inlineLimit
+		opts.PayloadOffloader = &boundedConcurrentTestOffloader{conc: poolLimit, minBytes: minOffload, maxBytes: maxObject}
+		opts.QuarantinePayloadOffloader = fn
+
+		rows := SpanQuarantineRows(td, entries, opts)
+		if len(rows) != numRecords {
+			t.Fatalf("SpanQuarantineRows len = %d, want %d", len(rows), numRecords)
+		}
+		if got := totalCalls.Load(); got != numRecords {
+			t.Fatalf("offload calls = %d, want %d", got, numRecords)
+		}
+		if got := maxInFlight.Load(); got < 2 || got > poolLimit {
+			t.Fatalf("maxInFlight = %d, want in [2, %d]", got, poolLimit)
+		}
+		for i, r := range rows {
+			if _, ok := r["payload_ref"].(Row); !ok {
+				t.Fatalf("row[%d] missing payload_ref: %#v", i, r)
+			}
+		}
+	})
+
+	t.Run("below_min_bytes_stays_inline_without_deferral", func(t *testing.T) {
+		td := ptrace.NewTraces()
+		ss := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+		entries := make([]QuarantineEntry, 4)
+		for i := range 4 {
+			sp := ss.Spans().AppendEmpty()
+			sp.SetName(fmt.Sprintf("small-span-%d", i))
+			sp.Attributes().PutStr("small", "tiny-value")
+			entries[i] = QuarantineEntry{Rejection: Rejection{Index: i, Reason: ReasonMissingTimestamp}}
+		}
+
+		fn, maxInFlight, totalCalls := makeConcurrentOffloadFn(t, false)
+		opts := testOpts()
+		opts.MaxQuarantinePayloadBytes = inlineLimit
+		opts.PayloadOffloader = &boundedConcurrentTestOffloader{conc: poolLimit, minBytes: minOffload, maxBytes: maxObject}
+		opts.QuarantinePayloadOffloader = fn
+
+		rows := SpanQuarantineRows(td, entries, opts)
+		if len(rows) != 4 {
+			t.Fatalf("SpanQuarantineRows len = %d, want 4", len(rows))
+		}
+		if got := totalCalls.Load(); got != 4 {
+			t.Fatalf("offload calls = %d, want 4", got)
+		}
+		if got := maxInFlight.Load(); got != 1 {
+			t.Fatalf("maxInFlight = %d, want 1 (below min_bytes must stay inline)", got)
+		}
+		for i, r := range rows {
+			if _, ok := r["raw_payload"].(string); !ok {
+				t.Fatalf("row[%d] missing inline raw_payload: %#v", i, r)
+			}
+		}
+	})
+
+	t.Run("logs_and_metrics_512KiB_payloads_offload_concurrently", func(t *testing.T) {
+		ld := plog.NewLogs()
+		sl := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty()
+		logEntries := make([]QuarantineEntry, 4)
+		for i := range 4 {
+			lr := sl.LogRecords().AppendEmpty()
+			lr.Body().SetStr(fmt.Sprintf("log-%d-", i) + strings.Repeat("b", payloadSize))
+			logEntries[i] = QuarantineEntry{Rejection: Rejection{Index: i, Reason: ReasonMissingTimestamp}}
+		}
+
+		logFn, logMax, _ := makeConcurrentOffloadFn(t, true)
+		logOpts := testOpts()
+		logOpts.MaxQuarantinePayloadBytes = inlineLimit
+		logOpts.PayloadOffloader = &boundedConcurrentTestOffloader{conc: poolLimit, minBytes: minOffload, maxBytes: maxObject}
+		logOpts.QuarantinePayloadOffloader = logFn
+		logRows := LogQuarantineRows(ld, logEntries, logOpts)
+		if len(logRows) != 4 {
+			t.Fatalf("LogQuarantineRows len = %d, want 4", len(logRows))
+		}
+		if got := logMax.Load(); got < 2 || got > poolLimit {
+			t.Fatalf("logs maxInFlight = %d, want in [2, %d]", got, poolLimit)
+		}
+
+		md := pmetric.NewMetrics()
+		sm := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
+		m := sm.Metrics().AppendEmpty()
+		m.SetName("quarantine.metric")
+		g := m.SetEmptyGauge()
+		metEntries := make([]QuarantineEntry, 4)
+		for i := range 4 {
+			dp := g.DataPoints().AppendEmpty()
+			dp.SetDoubleValue(float64(i))
+			dp.Attributes().PutStr("blob", fmt.Sprintf("met-%d-", i)+strings.Repeat("c", payloadSize))
+			metEntries[i] = QuarantineEntry{Rejection: Rejection{Index: i, Reason: ReasonMissingTimestamp}}
+		}
+
+		metFn, metMax, _ := makeConcurrentOffloadFn(t, true)
+		metOpts := testOpts()
+		metOpts.MaxQuarantinePayloadBytes = inlineLimit
+		metOpts.PayloadOffloader = &boundedConcurrentTestOffloader{conc: poolLimit, minBytes: minOffload, maxBytes: maxObject}
+		metOpts.QuarantinePayloadOffloader = metFn
+		metRows := MetricQuarantineRows(md, metEntries, metOpts)
+		if len(metRows) != 4 {
+			t.Fatalf("MetricQuarantineRows len = %d, want 4", len(metRows))
+		}
+		if got := metMax.Load(); got < 2 || got > poolLimit {
+			t.Fatalf("metrics maxInFlight = %d, want in [2, %d]", got, poolLimit)
 		}
 	})
 }

@@ -1591,3 +1591,85 @@ func TestOffloadTrackedMutatedFlagsAndEligibility(t *testing.T) {
 		t.Fatalf("OffloadSpanTracked(res+scope) = %+v, want all true and 2 refs", srep)
 	}
 }
+
+func TestOffloaderQuarantineOffloadBoundsAndConcurrentPool(t *testing.T) {
+	const (
+		minOffload = 256 * 1024
+		maxObject  = 4 * 1024 * 1024
+		poolLimit  = 3
+		numSpans   = 6
+	)
+	var (
+		inFlight      atomic.Int32
+		maxInFlight   atomic.Int32
+		secondEntered = make(chan struct{})
+		barrierOnce   sync.Once
+	)
+	store := &countingStore{
+		writeFn: func(_ context.Context, _, _, _ string, _ []byte) (string, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+			if cur >= 2 {
+				barrierOnce.Do(func() { close(secondEntered) })
+			} else {
+				select {
+				case <-secondEntered:
+				case <-time.After(2 * time.Second):
+					return "", errors.New("expected concurrent quarantine offload across worker pool")
+				}
+			}
+			return "gen-1", nil
+		},
+	}
+
+	off, err := New(store, Options{
+		Bucket:         "q-bucket",
+		MinBytes:       minOffload,
+		MaxObjectBytes: maxObject,
+		MaxConcurrency: poolLimit,
+		Now:            func() time.Time { return fixedOffloadTime },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotMin, gotMax := off.QuarantineOffloadBounds()
+	if gotMin != minOffload || gotMax != maxObject {
+		t.Fatalf("QuarantineOffloadBounds() = (%d, %d), want (%d, %d)", gotMin, gotMax, minOffload, maxObject)
+	}
+
+	td := ptrace.NewTraces()
+	ss := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+	entries := make([]transform.QuarantineEntry, numSpans)
+	for i := range numSpans {
+		sp := ss.Spans().AppendEmpty()
+		sp.SetName(fmt.Sprintf("span-%d", i))
+		sp.Attributes().PutStr("payload", fmt.Sprintf("span-%d-", i)+strings.Repeat("x", 300*1024))
+		entries[i] = transform.QuarantineEntry{Rejection: transform.Rejection{Index: i, Reason: transform.ReasonMissingTimestamp}}
+	}
+
+	opts := transform.Options{
+		Limits:                     transform.DefaultLimits(),
+		MaxQuarantinePayloadBytes:  1024 * 1024,
+		PayloadOffloader:           off,
+		QuarantinePayloadOffloader: off.OffloadQuarantine,
+		Now:                        func() time.Time { return fixedOffloadTime },
+	}
+	rows := transform.SpanQuarantineRows(td, entries, opts)
+	if len(rows) != numSpans {
+		t.Fatalf("SpanQuarantineRows len = %d, want %d", len(rows), numSpans)
+	}
+	if got := maxInFlight.Load(); got < 2 || got > poolLimit {
+		t.Fatalf("maxInFlight = %d, want in [2, %d]", got, poolLimit)
+	}
+	for i, r := range rows {
+		if _, ok := r["payload_ref"].(transform.Row); !ok {
+			t.Fatalf("row[%d] missing payload_ref: %#v", i, r)
+		}
+	}
+}

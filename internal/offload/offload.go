@@ -836,6 +836,12 @@ func (o *Offloader) OffloadQuarantine(ctx context.Context, signal string, payloa
 	return ref.ObjectRef
 }
 
+// QuarantineOffloadBounds reports the inclusive [minBytes, maxObjectBytes]
+// payload size range that OffloadQuarantine uploads to object storage.
+func (o *Offloader) QuarantineOffloadBounds() (minBytes, maxBytes int) {
+	return o.minBytes, o.maxObjectBytes
+}
+
 func (o *Offloader) collectMap(m pcommon.Map, basePath string, candidates *[]offloadCandidate) {
 	if m.Len() == 0 {
 		return

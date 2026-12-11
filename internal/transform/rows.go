@@ -1622,6 +1622,23 @@ func inlineQuarantinePayloadLimit(opts Options) int {
 	return limit
 }
 
+// QuarantineOffloadBoundsProvider is an optional interface implemented by
+// PayloadOffloader implementations that expose the inclusive byte-size range
+// [minBytes, maxBytes] eligible for quarantine payload offloading.
+type QuarantineOffloadBoundsProvider interface {
+	QuarantineOffloadBounds() (minBytes, maxBytes int)
+}
+
+func quarantineOffloadBounds(p PayloadOffloader) (minBytes, maxBytes int, ok bool) {
+	if bp, ok := p.(QuarantineOffloadBoundsProvider); ok {
+		minB, maxB := bp.QuarantineOffloadBounds()
+		if minB > 0 {
+			return minB, maxB, true
+		}
+	}
+	return 0, 0, false
+}
+
 type quarantineSlot struct {
 	rec        quarantinedRecord
 	group      []QuarantineEntry
@@ -1630,30 +1647,47 @@ type quarantineSlot struct {
 }
 
 type quarantineRowBuilder struct {
-	opts         Options
-	ingest       int64
-	conc         int
-	inlineLimit  int
-	slots        []quarantineSlot
-	deferredIdxs []int
+	opts             Options
+	ingest           int64
+	conc             int
+	inlineLimit      int
+	hasOffloadBounds bool
+	minOffloadBytes  int
+	maxOffloadBytes  int
+	slots            []quarantineSlot
+	deferredIdxs     []int
 }
 
 func newQuarantineRowBuilder(opts Options, numEntries int) *quarantineRowBuilder {
 	opts.Context = WithBatchUploadCache(opts.context())
+	minB, maxB, hasBounds := quarantineOffloadBounds(opts.PayloadOffloader)
 	return &quarantineRowBuilder{
-		opts:        opts,
-		ingest:      opts.now().UnixMicro(),
-		conc:        quarantineOffloadConcurrency(opts, numEntries),
-		inlineLimit: inlineQuarantinePayloadLimit(opts),
-		slots:       make([]quarantineSlot, 0, numEntries),
+		opts:             opts,
+		ingest:           opts.now().UnixMicro(),
+		conc:             quarantineOffloadConcurrency(opts, numEntries),
+		inlineLimit:      inlineQuarantinePayloadLimit(opts),
+		hasOffloadBounds: hasBounds,
+		minOffloadBytes:  minB,
+		maxOffloadBytes:  maxB,
+		slots:            make([]quarantineSlot, 0, numEntries),
 	}
+}
+
+func (b *quarantineRowBuilder) shouldDeferOffload(payloadLen int) bool {
+	if b.conc <= 1 || payloadLen == 0 {
+		return false
+	}
+	if b.hasOffloadBounds {
+		return payloadLen >= b.minOffloadBytes && (b.maxOffloadBytes <= 0 || payloadLen <= b.maxOffloadBytes)
+	}
+	return payloadLen > b.inlineLimit
 }
 
 func (b *quarantineRowBuilder) add(rec quarantinedRecord, group []QuarantineEntry) bool {
 	if contextExpired(b.opts.context()) {
 		return false
 	}
-	if b.conc > 1 && len(rec.payload) > b.inlineLimit {
+	if b.shouldDeferOffload(len(rec.payload)) {
 		slotIdx := len(b.slots)
 		b.slots = append(b.slots, quarantineSlot{
 			rec:      rec,
