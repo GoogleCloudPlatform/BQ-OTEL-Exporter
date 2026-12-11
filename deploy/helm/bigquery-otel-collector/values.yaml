@@ -172,6 +172,13 @@ telemetry:
 # with durable queue storage so pods do not contend on a single ReadWriteOnce PVC.
 persistentQueue:
   enabled: false
+  # Governing headless Service name for StatefulSet.spec.serviceName.
+  # Empty defaults to "<release>-headless" on fresh installs and `helm template`
+  # renders, while automatically preserving an existing StatefulSet's immutable
+  # spec.serviceName via `lookup` during live `helm upgrade`. Set explicitly
+  # (for example to "<release>") for GitOps or offline `helm template` upgrades
+  # of existing v0.1.0/v0.2.0 StatefulSet releases.
+  serviceName: ""
   storageClass: ""
   size: 1Gi
   mountPath: /var/lib/otel/queue
