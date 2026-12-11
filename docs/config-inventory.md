@@ -94,7 +94,7 @@ history before tagging is in `git log -S` over `config.go`.
 | `credentials.impersonate_service_account` | `string` | `""` | v0.0.1 | stable | Target principal for service account impersonation from the ambient credentials. |
 | `credentials.impersonate_delegates` | `[]string` | `unset` | v0.0.1 | stable | Delegation chain for impersonation; requires `credentials.impersonate_service_account`. |
 | `credentials.quota_project` | `string` | `""` | v0.0.1 | stable | Project billed for API quota when it differs from `project`. |
-| `credentials.universe_domain` | `string` | `""` | v0.0.1 | stable | Universe domain override (default `googleapis.com`) for Sovereign Cloud and Trusted Partner Cloud. |
+| `credentials.universe_domain` | `string` | `""` | v0.0.1 | stable | Universe domain override (default `googleapis.com`) for Sovereign Cloud and Trusted Partner Cloud. When unset, any `universe_domain` embedded in `credentials.file` or `credentials.json` is propagated automatically; conflicting YAML and embedded values fail startup. |
 | `endpoint.url` | `string` | `""` | v0.0.1 | stable | Alternate Storage Write API gRPC endpoint (emulator, Private Service Connect, Sovereign Cloud). |
 | `endpoint.admin_url` | `string` | `""` | v0.0.1 | stable | Alternate BigQuery REST v2 endpoint for startup metadata checks and DDL. |
 | `endpoint.insecure` | `bool` | `false` | v0.0.1 | stable | Disables TLS; accepted only for a loopback `endpoint.url`. |

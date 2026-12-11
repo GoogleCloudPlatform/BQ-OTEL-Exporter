@@ -7,22 +7,27 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/auth"
 	bq "cloud.google.com/go/bigquery"
 	"cloud.google.com/go/bigquery/storage/managedwriter"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/config/configopaque"
 	"go.uber.org/zap"
 	"google.golang.org/api/option"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/offload"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 )
@@ -59,6 +64,18 @@ const externalAccountFile = `{
   }
 }`
 
+// gdchServiceAccountFile is a syntactically valid GDCH service account key
+// without live key material; token sources are built lazily so loading it
+// never signs or dials anything.
+const gdchServiceAccountFile = `{
+  "type": "gdch_service_account",
+  "format_version": "1",
+  "project": "example-gdch-project",
+  "private_key_id": "example-gdch-key-id",
+  "name": "writer-sa",
+  "token_uri": "https://identity.gdch.example.invalid/token"
+}`
+
 // writeCredentialsFile stores contents in a temporary credentials file and
 // returns its path.
 func writeCredentialsFile(t *testing.T, contents string) string {
@@ -73,8 +90,10 @@ func writeCredentialsFile(t *testing.T, contents string) string {
 func TestCredentialsFileOptionLoadsSupportedTypes(t *testing.T) {
 	scopes := []string{"https://www.googleapis.com/auth/bigquery.insertdata"}
 	for name, contents := range map[string]string{
-		"service account": serviceAccountFile,
-		"authorized user": authorizedUserFile,
+		"service account":      serviceAccountFile,
+		"authorized user":      authorizedUserFile,
+		"external account":     externalAccountFile,
+		"gdch service account": gdchServiceAccountFile,
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := writeCredentialsFile(t, contents)
@@ -93,9 +112,8 @@ func TestCredentialsFileOptionLoadsSupportedTypes(t *testing.T) {
 func TestCredentialsFileOptionRejectsUnsupportedTypes(t *testing.T) {
 	const sentinel = "sentinel-must-not-leak"
 	for name, contents := range map[string]string{
-		"gdch service account": `{"type":"gdch_service_account","private_key":"` + sentinel + `"}`,
-		"unknown type":         `{"type":"something_else","private_key":"` + sentinel + `"}`,
-		"missing type":         `{"private_key":"` + sentinel + `"}`,
+		"unknown type": `{"type":"something_else","private_key":"` + sentinel + `"}`,
+		"missing type": `{"private_key":"` + sentinel + `"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := writeCredentialsFile(t, contents)
@@ -105,7 +123,8 @@ func TestCredentialsFileOptionRejectsUnsupportedTypes(t *testing.T) {
 				t.Fatal("credentialsFileOption() error = nil, want an unsupported type error")
 			}
 			if !strings.Contains(err.Error(), "unsupported type") ||
-				!strings.Contains(err.Error(), "service_account") {
+				!strings.Contains(err.Error(), "service_account") ||
+				!strings.Contains(err.Error(), "gdch_service_account") {
 				t.Errorf("error %q must report the unsupported type and list the supported ones", err)
 			}
 			if strings.Contains(err.Error(), sentinel) {
@@ -245,9 +264,10 @@ func TestCredentialsFileOptionUsesAuthCredentialsJSONPath(t *testing.T) {
 	scopes := []string{"https://www.googleapis.com/auth/bigquery.insertdata"}
 
 	for name, contents := range map[string]string{
-		"service account":  serviceAccountFile,
-		"authorized user":  authorizedUserFile,
-		"external account": externalAccountFile,
+		"service account":      serviceAccountFile,
+		"authorized user":      authorizedUserFile,
+		"external account":     externalAccountFile,
+		"gdch service account": gdchServiceAccountFile,
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := writeCredentialsFile(t, contents)
@@ -392,4 +412,508 @@ func TestSignalExporterShutdownWithExternalAccountStalledTokenEndpoint(t *testin
 		t.Fatal("shutdown hung waiting for stalled token refresh; " +
 			"WithAuthCredentialsJSON should allow per-call cancellation")
 	}
+}
+
+func findUniverseDomainOption(opts []option.ClientOption) (string, bool) {
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		if rt := reflect.TypeOf(opt); rt != nil && rt.Name() == "withUniverseDomain" {
+			return reflect.ValueOf(opt).String(), true
+		}
+	}
+	return "", false
+}
+
+func findAuthCredentialsOption(opts []option.ClientOption) *auth.Credentials {
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		rt := reflect.TypeOf(opt)
+		if rt == nil || rt.Name() != "withAuthCredentials" {
+			continue
+		}
+		apply := reflect.ValueOf(opt).MethodByName("Apply")
+		if !apply.IsValid() || apply.Type().NumIn() != 1 {
+			continue
+		}
+		settings := reflect.New(apply.Type().In(0).Elem())
+		apply.Call([]reflect.Value{settings})
+		if f := settings.Elem().FieldByName("AuthCredentials"); f.IsValid() && !f.IsNil() {
+			if creds, ok := f.Interface().(*auth.Credentials); ok {
+				return creds
+			}
+		}
+	}
+	return nil
+}
+
+func hasAuthCredentialsJSONOption(opts []option.ClientOption) bool {
+	return slices.ContainsFunc(opts, func(opt option.ClientOption) bool {
+		if opt == nil {
+			return false
+		}
+		rt := reflect.TypeOf(opt)
+		return rt != nil && strings.Contains(rt.String(), "withAuthCredentialsJSON")
+	})
+}
+
+func TestCredentialsGDCHFileAndJSONParity(t *testing.T) {
+	for _, source := range []string{"file", "json"} {
+		t.Run(source, func(t *testing.T) {
+			cfg := validConfig()
+			if source == "file" {
+				cfg.Credentials.File = writeCredentialsFile(t, gdchServiceAccountFile)
+			} else {
+				cfg.Credentials.JSON = configopaque.String(gdchServiceAccountFile)
+			}
+			e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+
+			for _, item := range []struct {
+				name string
+				fn   func(context.Context) ([]option.ClientOption, error)
+			}{
+				{"metadata", e.metadataClientOptions},
+				{"writer", e.writerClientOptions},
+				{"offload", e.offloadClientOptions},
+			} {
+				opts, err := item.fn(context.Background())
+				if err != nil {
+					t.Fatalf("%sClientOptions() error = %v", item.name, err)
+				}
+				if !hasAuthCredentialsJSONOption(opts) {
+					t.Errorf("%sClientOptions() missing withAuthCredentialsJSON option", item.name)
+				}
+				if got, ok := findUniverseDomainOption(opts); ok {
+					t.Errorf("%sClientOptions() unexpectedly set universe domain %q", item.name, got)
+				}
+			}
+		})
+	}
+}
+
+func TestCredentialsEmbeddedUniverseDomainPropagationAndConflict(t *testing.T) {
+	const (
+		embeddedUniverse = "apis-tpclp.goog"
+		secretSentinel   = "sentinel-private-key-material-must-not-leak"
+	)
+
+	credTemplates := map[string]string{
+		"service_account": `{
+			"type": "service_account",
+			"client_email": "writer@example-project.iam.gserviceaccount.com",
+			"private_key_id": "example-key-id",
+			"private_key": "` + secretSentinel + `",
+			"token_uri": "https://oauth2.apis-tpclp.goog/token",
+			"universe_domain": "` + embeddedUniverse + `"
+		}`,
+		"external_account": `{
+			"type": "external_account",
+			"audience": "//iam.apis-tpclp.goog/projects/_/locations/global/workloadIdentityPools/test/providers/test",
+			"subject_token_type": "urn:ietf:params:aws:token-type:1",
+			"token_url": "https://sts.apis-tpclp.goog/v1/token",
+			"credential_source": {
+				"file": "/var/run/secrets/token"
+			},
+			"universe_domain": "` + embeddedUniverse + `"
+		}`,
+		"gdch_service_account": `{
+			"type": "gdch_service_account",
+			"format_version": "1",
+			"project": "example-gdch-project",
+			"private_key_id": "example-gdch-key-id",
+			"private_key": "` + secretSentinel + `",
+			"name": "writer-sa",
+			"token_uri": "https://identity.apis-tpclp.goog/token",
+			"universe_domain": "` + embeddedUniverse + `"
+		}`,
+	}
+
+	configureCred := func(t *testing.T, cfg *Config, source, raw string) {
+		t.Helper()
+		if source == "file" {
+			cfg.Credentials.File = writeCredentialsFile(t, raw)
+		} else {
+			cfg.Credentials.JSON = configopaque.String(raw)
+		}
+	}
+
+	t.Run("propagates embedded universe_domain when YAML is unset", func(t *testing.T) {
+		for _, source := range []string{"file", "json"} {
+			for credKind, raw := range credTemplates {
+				t.Run(source+"/"+credKind, func(t *testing.T) {
+					cfg := validConfig()
+					configureCred(t, cfg, source, raw)
+					e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+
+					for _, item := range []struct {
+						name string
+						fn   func(context.Context) ([]option.ClientOption, error)
+					}{
+						{"metadata", e.metadataClientOptions},
+						{"writer", e.writerClientOptions},
+						{"offload", e.offloadClientOptions},
+					} {
+						opts, err := item.fn(context.Background())
+						if err != nil {
+							t.Fatalf("%sClientOptions() error = %v", item.name, err)
+						}
+						got, ok := findUniverseDomainOption(opts)
+						if !ok || got != embeddedUniverse {
+							t.Errorf("%sClientOptions() universe_domain = (%q, %v), want (%q, true)",
+								item.name, got, ok, embeddedUniverse)
+						}
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("start propagates embedded universe_domain to admin, writer, and offload clients", func(t *testing.T) {
+		for _, source := range []string{"file", "json"} {
+			t.Run(source, func(t *testing.T) {
+				origAdmin := newDestinationAdmin
+				origWriter := newManagedWriterClient
+				origBlob := newBlobStore
+				t.Cleanup(func() {
+					newDestinationAdmin = origAdmin
+					newManagedWriterClient = origWriter
+					newBlobStore = origBlob
+				})
+
+				var adminUniverse, writerUniverse, offloadUniverse string
+				newDestinationAdmin = func(
+					_ context.Context, _, _ string, opts ...option.ClientOption,
+				) (destinationAdmin, error) {
+					adminUniverse, _ = findUniverseDomainOption(opts)
+					return &fakeDestinationAdmin{
+						datasetMetadata: &bq.DatasetMetadata{},
+						tableMetadata: &bq.TableMetadata{
+							Schema: testsupport.MustBigQuerySchema(t, schema.SpansTableSchema()),
+						},
+					}, nil
+				}
+				newManagedWriterClient = func(
+					_ context.Context, _ string, opts ...option.ClientOption,
+				) (*managedwriter.Client, error) {
+					writerUniverse, _ = findUniverseDomainOption(opts)
+					return &managedwriter.Client{}, nil
+				}
+				newBlobStore = func(
+					_ context.Context, opts ...option.ClientOption,
+				) (offload.BlobStore, error) {
+					offloadUniverse, _ = findUniverseDomainOption(opts)
+					return offload.NewMemoryBlobStore(), nil
+				}
+
+				cfg := validConfig()
+				cfg.Offload.Enabled = true
+				cfg.Offload.Bucket = "sovereign-offload-bucket"
+				configureCred(t, cfg, source, credTemplates["service_account"])
+				e := newSignalExporter(
+					component.TelemetrySettings{Logger: zap.NewNop()},
+					cfg, cfg.Traces.Table, schema.SpansTableSchema(),
+				)
+				if err := e.start(context.Background(), nil); err != nil {
+					t.Fatalf("start() error = %v", err)
+				}
+				e.client = nil
+				t.Cleanup(func() { _ = e.shutdown(context.Background()) })
+
+				if adminUniverse != embeddedUniverse {
+					t.Errorf("admin client universe_domain = %q, want %q", adminUniverse, embeddedUniverse)
+				}
+				if writerUniverse != embeddedUniverse {
+					t.Errorf("writer client universe_domain = %q, want %q", writerUniverse, embeddedUniverse)
+				}
+				if offloadUniverse != embeddedUniverse {
+					t.Errorf("offload client universe_domain = %q, want %q", offloadUniverse, embeddedUniverse)
+				}
+			})
+		}
+	})
+
+	t.Run("embedded universe_domain routes destination admin REST calls", func(t *testing.T) {
+		var gotHost string
+		origHTTP := newBigQueryHTTPClient
+		t.Cleanup(func() { newBigQueryHTTPClient = origHTTP })
+		newBigQueryHTTPClient = func(context.Context, ...option.ClientOption) (*http.Client, *http.Transport, error) {
+			client := &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					gotHost = req.URL.Host
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{}`)),
+					}, nil
+				}),
+			}
+			return client, &http.Transport{}, nil
+		}
+
+		cfg := validConfig()
+		cfg.Credentials.File = writeCredentialsFile(t, credTemplates["service_account"])
+		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		metaOpts, err := e.metadataClientOptions(context.Background())
+		if err != nil {
+			t.Fatalf("metadataClientOptions() error = %v", err)
+		}
+		admin, err := newDestinationAdmin(context.Background(), cfg.Project, cfg.Dataset, metaOpts...)
+		if err != nil {
+			t.Fatalf("newDestinationAdmin() error = %v", err)
+		}
+		defer func() { _ = admin.Close() }()
+
+		if _, err := admin.DatasetMetadata(context.Background()); err != nil {
+			t.Fatalf("DatasetMetadata() error = %v", err)
+		}
+		if want := "bigquery." + embeddedUniverse; gotHost != want {
+			t.Fatalf("DatasetMetadata host = %q, want %q", gotHost, want)
+		}
+	})
+
+	t.Run("matching YAML and embedded universe_domain succeeds and preserves exact JSON casing", func(t *testing.T) {
+		for _, source := range []string{"file", "json"} {
+			for _, yamlDomain := range []string{embeddedUniverse, strings.ToUpper(embeddedUniverse)} {
+				t.Run(source+"/"+yamlDomain, func(t *testing.T) {
+					cfg := validConfig()
+					cfg.Credentials.UniverseDomain = yamlDomain
+					configureCred(t, cfg, source, credTemplates["gdch_service_account"])
+					e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+
+					opts, err := e.writerClientOptions(context.Background())
+					if err != nil {
+						t.Fatalf("writerClientOptions() error = %v", err)
+					}
+					got, ok := findUniverseDomainOption(opts)
+					if !ok || got != embeddedUniverse {
+						t.Errorf("writerClientOptions() universe_domain = (%q, %v), want exact JSON casing %q", got, ok, embeddedUniverse)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("start exercises gdch_service_account and verifies live auth.Credentials.UniverseDomain exact casing", func(t *testing.T) {
+		authorizedUserWithUniverse := `{
+			"type": "authorized_user",
+			"client_id": "example-client-id",
+			"client_secret": "example-client-secret",
+			"refresh_token": "example-refresh-token",
+			"universe_domain": "` + embeddedUniverse + `"
+		}`
+		for _, tc := range []struct {
+			name         string
+			payload      string
+			checkLiveUD  bool
+			yamlUniverse string
+		}{
+			{
+				name:         "gdch_service_account mixed-case YAML",
+				payload:      credTemplates["gdch_service_account"],
+				yamlUniverse: strings.ToUpper(embeddedUniverse),
+			},
+			{
+				name:         "authorized_user mixed-case YAML live creds UniverseDomain",
+				payload:      authorizedUserWithUniverse,
+				checkLiveUD:  true,
+				yamlUniverse: strings.ToUpper(embeddedUniverse),
+			},
+		} {
+			for _, source := range []string{"file", "json"} {
+				t.Run(tc.name+"/"+source, func(t *testing.T) {
+					origAdmin := newDestinationAdmin
+					origWriter := newManagedWriterClient
+					origBlob := newBlobStore
+					t.Cleanup(func() {
+						newDestinationAdmin = origAdmin
+						newManagedWriterClient = origWriter
+						newBlobStore = origBlob
+					})
+
+					var (
+						adminUniverse, writerUniverse, offloadUniverse string
+						adminCreds, writerCreds, offloadCreds          *auth.Credentials
+					)
+					newDestinationAdmin = func(
+						_ context.Context, _, _ string, opts ...option.ClientOption,
+					) (destinationAdmin, error) {
+						adminUniverse, _ = findUniverseDomainOption(opts)
+						adminCreds = findAuthCredentialsOption(opts)
+						return &fakeDestinationAdmin{
+							datasetMetadata: &bq.DatasetMetadata{},
+							tableMetadata: &bq.TableMetadata{
+								Schema: testsupport.MustBigQuerySchema(t, schema.SpansTableSchema()),
+							},
+						}, nil
+					}
+					newManagedWriterClient = func(
+						_ context.Context, _ string, opts ...option.ClientOption,
+					) (*managedwriter.Client, error) {
+						writerUniverse, _ = findUniverseDomainOption(opts)
+						writerCreds = findAuthCredentialsOption(opts)
+						return &managedwriter.Client{}, nil
+					}
+					newBlobStore = func(
+						_ context.Context, opts ...option.ClientOption,
+					) (offload.BlobStore, error) {
+						offloadUniverse, _ = findUniverseDomainOption(opts)
+						offloadCreds = findAuthCredentialsOption(opts)
+						return offload.NewMemoryBlobStore(), nil
+					}
+
+					cfg := validConfig()
+					cfg.Credentials.UniverseDomain = tc.yamlUniverse
+					cfg.Offload.Enabled = true
+					cfg.Offload.Bucket = "sovereign-offload-bucket"
+					configureCred(t, cfg, source, tc.payload)
+					e := newSignalExporter(
+						component.TelemetrySettings{Logger: zap.NewNop()},
+						cfg, cfg.Traces.Table, schema.SpansTableSchema(),
+					)
+					if err := e.start(context.Background(), nil); err != nil {
+						t.Fatalf("start() error = %v", err)
+					}
+					e.client = nil
+					t.Cleanup(func() { _ = e.shutdown(context.Background()) })
+
+					if adminUniverse != embeddedUniverse || writerUniverse != embeddedUniverse || offloadUniverse != embeddedUniverse {
+						t.Fatalf("client universe domains = (admin=%q, writer=%q, offload=%q), want exact %q",
+							adminUniverse, writerUniverse, offloadUniverse, embeddedUniverse)
+					}
+					if tc.checkLiveUD {
+						for name, creds := range map[string]*auth.Credentials{
+							"admin":   adminCreds,
+							"writer":  writerCreds,
+							"offload": offloadCreds,
+						} {
+							if creds == nil {
+								t.Fatalf("%s client missing *auth.Credentials option", name)
+							}
+							gotUD, err := creds.UniverseDomain(context.Background())
+							if err != nil {
+								t.Fatalf("%s creds.UniverseDomain() error = %v", name, err)
+							}
+							if gotUD != embeddedUniverse {
+								t.Errorf("%s creds.UniverseDomain() = %q, want exact %q (case-sensitive ValidateUniverseDomain parity)",
+									name, gotUD, embeddedUniverse)
+							}
+						}
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("rejects malformed universe_domain with URL injection or whitespace characters", func(t *testing.T) {
+		badDomains := []string{
+			"https://apis-tpclp.goog",
+			"evil.example/foo?",
+			"user@evil.example",
+			"evil.example#frag",
+			"apis-tpclp.goog:443",
+			"evil.example\nX-Injected: 1",
+			"   ",
+		}
+		for _, bad := range badDomains {
+			t.Run("yaml/"+bad, func(t *testing.T) {
+				cfg := validConfig()
+				cfg.Credentials.UniverseDomain = bad
+				if err := cfg.Validate(); err == nil {
+					t.Fatalf("Config.Validate() accepted malformed credentials.universe_domain %q", bad)
+				}
+				e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+				if _, err := e.writerClientOptions(context.Background()); err == nil {
+					t.Fatalf("writerClientOptions() accepted malformed credentials.universe_domain %q", bad)
+				}
+			})
+			for _, source := range []string{"file", "json"} {
+				t.Run("embedded/"+source+"/"+bad, func(t *testing.T) {
+					cfg := validConfig()
+					raw := fmt.Sprintf(`{
+						"type": "service_account",
+						"client_email": "writer@example-project.iam.gserviceaccount.com",
+						"private_key_id": "example-key-id",
+						"private_key": %q,
+						"universe_domain": %q
+					}`, secretSentinel, bad)
+					configureCred(t, cfg, source, raw)
+					e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+					_, err := e.writerClientOptions(context.Background())
+					if err == nil {
+						t.Fatalf("writerClientOptions() accepted malformed embedded universe_domain %q", bad)
+					}
+					if strings.Contains(err.Error(), secretSentinel) {
+						t.Errorf("error %q leaked private key material", err)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("conflicting YAML and embedded universe_domain fails closed without leaking secrets", func(t *testing.T) {
+		conflictCases := []struct {
+			name         string
+			yamlUniverse string
+			jsonPayload  string
+		}{
+			{
+				name:         "different custom domains",
+				yamlUniverse: "other-universe.goog",
+				jsonPayload:  credTemplates["service_account"],
+			},
+			{
+				name:         "custom YAML vs public googleapis.com embedded",
+				yamlUniverse: embeddedUniverse,
+				jsonPayload: `{
+					"type": "service_account",
+					"client_email": "writer@example-project.iam.gserviceaccount.com",
+					"private_key_id": "example-key-id",
+					"private_key": "` + secretSentinel + `",
+					"universe_domain": "googleapis.com"
+				}`,
+			},
+		}
+
+		for _, source := range []string{"file", "json"} {
+			for _, tc := range conflictCases {
+				t.Run(source+"/"+tc.name, func(t *testing.T) {
+					cfg := validConfig()
+					cfg.Credentials.UniverseDomain = tc.yamlUniverse
+					configureCred(t, cfg, source, tc.jsonPayload)
+					e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+
+					for _, item := range []struct {
+						name string
+						fn   func(context.Context) ([]option.ClientOption, error)
+					}{
+						{"metadata", e.metadataClientOptions},
+						{"writer", e.writerClientOptions},
+						{"offload", e.offloadClientOptions},
+					} {
+						_, err := item.fn(context.Background())
+						if err == nil {
+							t.Fatalf("%sClientOptions() error = nil, want universe_domain conflict error", item.name)
+						}
+						if !strings.Contains(err.Error(), "conflicts with embedded universe_domain") {
+							t.Errorf("%sClientOptions() error = %q, want conflict explanation", item.name, err)
+						}
+						if strings.Contains(err.Error(), secretSentinel) {
+							t.Errorf("%sClientOptions() error leaked private key material: %q", item.name, err)
+						}
+					}
+
+					if err := e.start(context.Background(), nil); err == nil {
+						t.Fatal("start() error = nil, want universe_domain conflict error")
+					} else if !strings.Contains(err.Error(), "conflicts with embedded universe_domain") {
+						t.Errorf("start() error = %q, want conflict explanation", err)
+					} else if strings.Contains(err.Error(), secretSentinel) {
+						t.Errorf("start() error leaked private key material: %q", err)
+					}
+				})
+			}
+		}
+	})
 }

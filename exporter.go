@@ -229,35 +229,85 @@ func exporterInstance(res pcommon.Resource) string {
 	return ""
 }
 
+// validateUniverseDomain verifies that a non-empty universe domain is a bare
+// host domain without URL-template injection characters ('/', '?', '#', ':',
+// '@', '\\') or whitespace/control characters, returning the trimmed value.
+func validateUniverseDomain(field, raw string) (string, error) {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		if raw != "" {
+			return "", fmt.Errorf("%s must not be blank or contain whitespace", field)
+		}
+		return "", nil
+	}
+	for i := 0; i < len(u); i++ {
+		c := u[i]
+		if c <= 0x20 || c == 0x7f || c == '/' || c == '?' || c == '#' || c == ':' || c == '@' || c == '\\' {
+			return "", fmt.Errorf(
+				"%s %q must be a bare host domain without scheme, path, query, credentials, or whitespace",
+				field, u,
+			)
+		}
+	}
+	return u, nil
+}
+
+// resolveCredentialsUniverseDomain combines an optional YAML
+// credentials.universe_domain override with an optional universe_domain field
+// embedded in credential JSON or a credentials file. When both are set and
+// differ (case-insensitively), it fails closed rather than silently choosing
+// one. When an embedded value is present and matches, it returns jsonU verbatim
+// so case-sensitive ValidateUniverseDomain checks in cloud.google.com/go/auth
+// match credential types that preserve f.UniverseDomain verbatim.
+func resolveCredentialsUniverseDomain(cfgUniverse, jsonUniverse string) (string, error) {
+	cfgU, err := validateUniverseDomain("credentials.universe_domain", cfgUniverse)
+	if err != nil {
+		return "", err
+	}
+	jsonU, err := validateUniverseDomain("embedded universe_domain", jsonUniverse)
+	if err != nil {
+		return "", err
+	}
+	if cfgU != "" && jsonU != "" && !strings.EqualFold(cfgU, jsonU) {
+		return "", fmt.Errorf(
+			"credentials.universe_domain %q conflicts with embedded universe_domain %q in credentials",
+			cfgU, jsonU,
+		)
+	}
+	if jsonU != "" {
+		return jsonU, nil
+	}
+	return cfgU, nil
+}
+
 func loadCredentialsJSON(
 	ctx context.Context, rawJSON []byte, scopes []string, universeDomain string,
-) (google.CredentialsType, error) {
+) (google.CredentialsType, string, error) {
 	var header struct {
-		Type string `json:"type"`
+		Type           string `json:"type"`
+		UniverseDomain string `json:"universe_domain"`
 	}
 	if err := json.Unmarshal(rawJSON, &header); err != nil {
-		return "", fmt.Errorf("parsing credentials JSON: %w", err)
+		return "", "", fmt.Errorf("parsing credentials JSON: %w", err)
 	}
 	credType := google.CredentialsType(header.Type)
-	switch credType {
-	case google.ServiceAccount,
-		google.AuthorizedUser,
-		google.ExternalAccount,
-		google.ExternalAccountAuthorizedUser,
-		google.ImpersonatedServiceAccount,
-		google.GDCHServiceAccount:
-	case "":
-		return "", errors.New("google: missing 'type' field in credentials")
-	default:
-		return "", fmt.Errorf("unsupported credentials type %q", header.Type)
+	switch {
+	case credType == "":
+		return "", "", errors.New("google: missing 'type' field in credentials")
+	case !slices.Contains(credentialFileTypes, credType):
+		return "", "", fmt.Errorf("unsupported credentials type %q", header.Type)
+	}
+	effectiveUniverse, err := resolveCredentialsUniverseDomain(universeDomain, header.UniverseDomain)
+	if err != nil {
+		return "", "", err
 	}
 	if _, err := google.CredentialsFromJSONWithTypeAndParams(ctx, rawJSON, credType, google.CredentialsParams{
 		Scopes:         scopes,
-		UniverseDomain: universeDomain,
+		UniverseDomain: effectiveUniverse,
 	}); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return credType, nil
+	return credType, effectiveUniverse, nil
 }
 
 // authenticationOptions renders the configured identity for either BigQuery
@@ -267,26 +317,33 @@ func (e *signalExporter) authenticationOptions(
 ) ([]option.ClientOption, error) {
 	var opts []option.ClientOption
 	var rawJSON []byte
+	effectiveUniverse, err := validateUniverseDomain("credentials.universe_domain", e.cfg.Credentials.UniverseDomain)
+	if err != nil {
+		return nil, err
+	}
 
 	switch {
 	case e.cfg.Credentials.JSON != "":
 		rawJSON = []byte(e.cfg.Credentials.JSON)
-		credType, err := loadCredentialsJSON(
+		credType, resolvedUniverse, err := loadCredentialsJSON(
 			ctx, rawJSON, scopes, e.cfg.Credentials.UniverseDomain)
 		if err != nil {
 			return nil, fmt.Errorf("loading credentials.json: %w", err)
 		}
+		effectiveUniverse = resolvedUniverse
 		opts = append(opts,
 			option.WithAuthCredentialsJSON(option.CredentialsType(credType), rawJSON),
 			option.WithScopes(scopes...),
 		)
 
 	case e.cfg.Credentials.File != "":
-		credOpt, data, err := credentialsFileOptionAndData(ctx, e.cfg.Credentials.File, scopes)
+		credOpt, data, resolvedUniverse, err := credentialsFileOptionAndData(
+			ctx, e.cfg.Credentials.File, scopes, e.cfg.Credentials.UniverseDomain)
 		if err != nil {
 			return nil, err
 		}
 		rawJSON = data
+		effectiveUniverse = resolvedUniverse
 		// The scopes are repeated as a client option so the client library
 		// sees the same explicit scope list on every authentication path.
 		opts = append(opts,
@@ -298,15 +355,15 @@ func (e *signalExporter) authenticationOptions(
 		if e.lifetimeCancel != nil {
 			creds, closeAuth, err := googlehttp.Credentials(credentials.DetectOptions{
 				Scopes: []string{bigqueryapi.CloudPlatformScope}, UseSelfSignedJWT: true,
-				UniverseDomain: e.cfg.Credentials.UniverseDomain,
+				UniverseDomain: effectiveUniverse,
 			}, nil)
 			if err != nil {
 				return nil, err
 			}
 			e.authCleanup = append(e.authCleanup, closeAuth)
 			sourceOpts := []option.ClientOption{option.WithAuthCredentials(creds)}
-			if e.cfg.Credentials.UniverseDomain != "" {
-				sourceOpts = append(sourceOpts, option.WithUniverseDomain(e.cfg.Credentials.UniverseDomain))
+			if effectiveUniverse != "" {
+				sourceOpts = append(sourceOpts, option.WithUniverseDomain(effectiveUniverse))
 			}
 			client, base, err := newBigQueryHTTPClient(ctx, sourceOpts...)
 			if err != nil {
@@ -343,7 +400,7 @@ func (e *signalExporter) authenticationOptions(
 	if e.lifetimeCancel != nil && e.cfg.Credentials.ImpersonateServiceAccount == "" {
 		creds, closeAuth, err := googlehttp.Credentials(credentials.DetectOptions{
 			Scopes: scopes, UseSelfSignedJWT: true,
-			UniverseDomain: e.cfg.Credentials.UniverseDomain,
+			UniverseDomain: effectiveUniverse,
 		}, rawJSON)
 		if err != nil {
 			return nil, err
@@ -355,23 +412,24 @@ func (e *signalExporter) authenticationOptions(
 	if e.cfg.Credentials.QuotaProject != "" {
 		opts = append(opts, option.WithQuotaProject(e.cfg.Credentials.QuotaProject))
 	}
-	if e.cfg.Credentials.UniverseDomain != "" {
-		opts = append(opts, option.WithUniverseDomain(e.cfg.Credentials.UniverseDomain))
+	if effectiveUniverse != "" {
+		opts = append(opts, option.WithUniverseDomain(effectiveUniverse))
 	}
 
 	return opts, nil
 }
 
-// credentialFileTypes lists the credential file formats that credentials.file
-// accepts. The file path comes from the collector's own configuration; the
-// declared type is still checked so that a file of an unexpected kind is
-// rejected with a clear error instead of being interpreted implicitly.
+// credentialFileTypes lists the credential formats accepted by credentials.file
+// and credentials.json. The declared type is checked explicitly so an
+// unexpected credential kind is rejected with a clear error instead of being
+// interpreted implicitly.
 var credentialFileTypes = []google.CredentialsType{
 	google.ServiceAccount,
 	google.AuthorizedUser,
 	google.ExternalAccount,
 	google.ExternalAccountAuthorizedUser,
 	google.ImpersonatedServiceAccount,
+	google.GDCHServiceAccount,
 }
 
 // credentialsFileOption loads the credentials file named by credentials.file,
@@ -404,39 +462,48 @@ var credentialFileTypes = []google.CredentialsType{
 func credentialsFileOption(
 	ctx context.Context, path string, scopes []string,
 ) (option.ClientOption, error) {
-	opt, _, err := credentialsFileOptionAndData(ctx, path, scopes)
+	opt, _, _, err := credentialsFileOptionAndData(ctx, path, scopes, "")
 	return opt, err
 }
 
 func credentialsFileOptionAndData(
-	ctx context.Context, path string, scopes []string,
-) (option.ClientOption, []byte, error) {
+	ctx context.Context, path string, scopes []string, universeDomain string,
+) (option.ClientOption, []byte, string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, nil, fmt.Errorf("reading credentials file: %w", err)
+		return nil, nil, "", fmt.Errorf("reading credentials file: %w", err)
 	}
 
 	var declared struct {
-		Type string `json:"type"`
+		Type           string `json:"type"`
+		UniverseDomain string `json:"universe_domain"`
 	}
 	if err := json.Unmarshal(data, &declared); err != nil {
-		return nil, nil, fmt.Errorf("parsing credentials file %q: %w", path, err)
+		return nil, nil, "", fmt.Errorf("parsing credentials file %q: %w", path, err)
 	}
 
 	credType := google.CredentialsType(declared.Type)
 	if !slices.Contains(credentialFileTypes, credType) {
-		return nil, nil, fmt.Errorf("credentials file %q has unsupported type %q; supported types: %v",
+		return nil, nil, "", fmt.Errorf("credentials file %q has unsupported type %q; supported types: %v",
 			path, declared.Type, credentialFileTypes)
+	}
+
+	effectiveUniverse, err := resolveCredentialsUniverseDomain(universeDomain, declared.UniverseDomain)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("loading credentials file %q: %w", path, err)
 	}
 
 	// Validate the file at startup so malformed credentials fail fast
 	// rather than on the first export. The token is not fetched here;
-	// CredentialsFromJSONWithType only parses and constructs the token source.
-	if _, err := google.CredentialsFromJSONWithType(ctx, data, credType, scopes...); err != nil {
-		return nil, nil, fmt.Errorf("loading credentials file %q: %w", path, err)
+	// CredentialsFromJSONWithTypeAndParams only parses and constructs the token source.
+	if _, err := google.CredentialsFromJSONWithTypeAndParams(ctx, data, credType, google.CredentialsParams{
+		Scopes:         scopes,
+		UniverseDomain: effectiveUniverse,
+	}); err != nil {
+		return nil, nil, "", fmt.Errorf("loading credentials file %q: %w", path, err)
 	}
 
-	return option.WithAuthCredentialsJSON(option.CredentialsType(declared.Type), data), data, nil
+	return option.WithAuthCredentialsJSON(option.CredentialsType(declared.Type), data), data, effectiveUniverse, nil
 }
 
 func (e *signalExporter) clientAgent() string {
