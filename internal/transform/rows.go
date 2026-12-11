@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -396,6 +397,18 @@ var (
 	logNameAttrs  = []string{"gcp.log_name", "logging.googleapis.com/logName", "log.iostream"}
 	insertIDAttrs = []string{"logging.googleapis.com/insertId", "gcp.insert.id", "gcp.insert_id", "log.record.uid"}
 )
+
+// DefaultLogNameAttributes returns the well-known log record attribute keys
+// consulted, in order, for log_name when logs.log_name_attribute is unset.
+func DefaultLogNameAttributes() []string {
+	return slices.Clone(logNameAttrs)
+}
+
+// DefaultInsertIDAttributes returns the well-known log record attribute keys
+// consulted, in order, for insert_id when logs.insert_id_attribute is unset.
+func DefaultInsertIDAttributes() []string {
+	return slices.Clone(insertIDAttrs)
+}
 
 // SpanRows converts a traces batch into rows, dropping records that violate
 // the span contract or breach the FR8 structural limits and reporting them as
