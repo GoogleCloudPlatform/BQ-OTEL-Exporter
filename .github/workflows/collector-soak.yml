@@ -1,0 +1,110 @@
+name: Scheduled Multi-Signal Collector Soak
+
+on:
+  schedule:
+    - cron: '17 5 * * 0'
+  workflow_dispatch:
+    inputs:
+      fail_if_unconfigured:
+        description: 'Fail closed if GCP/BigQuery repository variables are missing'
+        type: boolean
+        default: true
+      duration:
+        description: 'Soak measurement duration per signal (must be >= 60s)'
+        type: string
+        default: '15m'
+      signals:
+        description: 'Comma-separated OTLP signals to soak (traces, logs, metrics)'
+        type: string
+        default: 'traces,logs,metrics'
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  collector-soak:
+    name: Multi-Signal Live BigQuery Collector Soak
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      # deploy/terraform/ci_wif.tf restricts the default live-integration WIF
+      # provider's attribute_condition to .github/workflows/live-integration.yml.
+      # Prefer dedicated GCP_SOAK_WORKLOAD_IDENTITY_PROVIDER / GCP_SOAK_SERVICE_ACCOUNT
+      # repository variables (falling back to GCP_WORKLOAD_IDENTITY_PROVIDER /
+      # GCP_SERVICE_ACCOUNT when an operator expands attribute_condition to
+      # include .github/workflows/collector-soak.yml).
+      - name: Validate Live BigQuery soak configuration
+        id: check-config
+        env:
+          BQ_PROJECT: ${{ vars.BQ_PROJECT }}
+          WIF_PROVIDER: ${{ vars.GCP_SOAK_WORKLOAD_IDENTITY_PROVIDER || vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          WIF_SERVICE_ACCOUNT: ${{ vars.GCP_SOAK_SERVICE_ACCOUNT || vars.GCP_SERVICE_ACCOUNT }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          FAIL_IF_UNCONFIGURED: ${{ inputs.fail_if_unconfigured }}
+        run: |
+          BQ_PROJECT="${BQ_PROJECT:-}"
+          WIF_PROVIDER="${WIF_PROVIDER:-}"
+          WIF_SERVICE_ACCOUNT="${WIF_SERVICE_ACCOUNT:-}"
+          if [ -z "${BQ_PROJECT//[[:space:]]/}" ] || [ -z "${WIF_PROVIDER//[[:space:]]/}" ] || [ -z "${WIF_SERVICE_ACCOUNT//[[:space:]]/}" ]; then
+            if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] && [ "${FAIL_IF_UNCONFIGURED:-}" = "false" ]; then
+              echo "::warning::Live BigQuery soak prerequisites (vars.BQ_PROJECT and WIF provider/service account) are not configured. Skipping soak because fail_if_unconfigured=false was requested."
+              echo "configured=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::Live BigQuery soak prerequisites (vars.BQ_PROJECT and vars.GCP_SOAK_WORKLOAD_IDENTITY_PROVIDER/GCP_SOAK_SERVICE_ACCOUNT) are not configured. Scheduled runs and default manual dispatches fail closed."
+              exit 1
+            fi
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.check-config.outputs.configured == 'true'
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        if: steps.check-config.outputs.configured == 'true'
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Authenticate to Google Cloud via Workload Identity Federation
+        if: steps.check-config.outputs.configured == 'true'
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_SOAK_WORKLOAD_IDENTITY_PROVIDER || vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SOAK_SERVICE_ACCOUNT || vars.GCP_SERVICE_ACCOUNT }}
+
+      # Verifies live-mode delivery, clean drain, and peak RSS pass bars emitted
+      # by today's bq-otel-testbench JSON schema. Enable
+      # SOAK_REQUIRE_EXTENDED_METRICS="1" with SOAK_MAX_RSS_SLOPE_MIB_PER_HR="5.0"
+      # and SOAK_MAX_RSS_DRIFT_PCT="5.0" once bq-otel-testbench emits post-warmup
+      # RSS slope/drift, goroutine/FD deltas, and unresolved_results directly.
+      - name: Run multi-signal live Collector soak and verify pass bars
+        if: steps.check-config.outputs.configured == 'true'
+        env:
+          SOAK_TARGET: live
+          SOAK_SIGNALS: ${{ inputs.signals || 'traces,logs,metrics' }}
+          SOAK_WORKLOAD_PROFILE: genai-mixed
+          SOAK_DURATION: ${{ inputs.duration || '15m' }}
+          SOAK_JSON_OUT: soak-report.json
+          SOAK_VERIFY_THRESHOLDS: "1"
+          BQ_PROJECT: ${{ vars.BQ_PROJECT }}
+          BQ_DATASET: ${{ vars.BQ_SOAK_DATASET }}
+          BQ_LOCATION: ${{ vars.BQ_LOCATION || 'US' }}
+        run: |
+          if [ -z "${BQ_DATASET//[[:space:]]/}" ]; then
+            export SOAK_EPHEMERAL_DATASET="1"
+            unset BQ_DATASET
+          fi
+          ./scripts/run_collector_soak.sh
+
+      - name: Upload Collector soak JSON report artifact
+        if: ${{ !cancelled() && steps.check-config.outputs.configured == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: collector-soak-report
+          path: soak-report.json
+          retention-days: 30
+          if-no-files-found: warn
