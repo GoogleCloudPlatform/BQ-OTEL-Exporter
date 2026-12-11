@@ -516,6 +516,194 @@ func TestBroadTokenGlobIsOptIn(t *testing.T) {
 	}
 }
 
+func buildNestedValue(dst pcommon.Value, depth int, shape string, leaf string) {
+	cur := dst
+	for level := 1; level < depth; level++ {
+		useSlice := shape == "slice" || (shape == "mixed" && level%2 == 0)
+		if useSlice {
+			cur = cur.SetEmptySlice().AppendEmpty()
+		} else {
+			cur = cur.SetEmptyMap().PutEmpty("k")
+		}
+	}
+	cur.SetStr(leaf)
+}
+
+func maxNestedDepth(v pcommon.Value) int {
+	switch v.Type() {
+	case pcommon.ValueTypeMap:
+		best := 1
+		for _, child := range v.Map().All() {
+			if d := 1 + maxNestedDepth(child); d > best {
+				best = d
+			}
+		}
+		return best
+	case pcommon.ValueTypeSlice:
+		best := 1
+		for _, child := range v.Slice().All() {
+			if d := 1 + maxNestedDepth(child); d > best {
+				best = d
+			}
+		}
+		return best
+	default:
+		return 1
+	}
+}
+
+func TestRedactorMaxNestingDepthFailClosed(t *testing.T) {
+	const deepSecret = "sk-live-deep-secret-token-999999"
+
+	t.Run("default and explicit MaxNestingDepth", func(t *testing.T) {
+		def := mustNew(t, Config{BlockedKeys: []string{"password"}})
+		if got := def.MaxNestingDepth(); got != DefaultMaxNestingDepth {
+			t.Fatalf("default MaxNestingDepth() = %d, want %d", got, DefaultMaxNestingDepth)
+		}
+		neg := mustNew(t, Config{BlockedKeys: []string{"password"}, MaxNestingDepth: -5})
+		if got := neg.MaxNestingDepth(); got != DefaultMaxNestingDepth {
+			t.Fatalf("negative MaxNestingDepth() = %d, want %d", got, DefaultMaxNestingDepth)
+		}
+		custom := mustNew(t, Config{BlockedKeys: []string{"password"}, MaxNestingDepth: 4})
+		if got := custom.MaxNestingDepth(); got != 4 {
+			t.Fatalf("custom MaxNestingDepth() = %d, want 4", got)
+		}
+	})
+
+	t.Run("zero-value Redactor stays no-op", func(t *testing.T) {
+		var zero Redactor
+		m := pcommon.NewMap()
+		buildNestedValue(m.PutEmpty("deep"), 20, "map", deepSecret)
+		if k, v := zero.RedactMap(m); k != 0 || v != 0 {
+			t.Fatalf("zero-value Redactor modified map: keys=%d values=%d", k, v)
+		}
+	})
+
+	t.Run("exact boundary depth is scanned cleanly without false positive", func(t *testing.T) {
+		r := mustNew(t, Config{
+			BlockedKeys:          []string{"password"},
+			BlockedValuePatterns: []string{`sk-live-[a-z0-9-]+`},
+			RedactLogBody:        true,
+			MaxNestingDepth:      4,
+		})
+		for _, shape := range []string{"map", "slice", "mixed"} {
+			t.Run(shape+"/clean", func(t *testing.T) {
+				td := ptrace.NewTraces()
+				sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+				buildNestedValue(sp.Attributes().PutEmpty("ok"), 4, shape, "benign")
+				if out := r.Traces(td); out != td {
+					t.Fatalf("clean depth==MaxNestingDepth (%s) should return input uncloned", shape)
+				}
+			})
+			t.Run(shape+"/secret_at_exact_boundary", func(t *testing.T) {
+				m := pcommon.NewMap()
+				buildNestedValue(m.PutEmpty("edge"), 4, shape, "tok="+deepSecret)
+				_, values := r.RedactMap(m)
+				if values != 1 {
+					t.Fatalf("values = %d, want 1", values)
+				}
+				v, _ := m.Get("edge")
+				if got := maxNestedDepth(v); got != 4 {
+					t.Fatalf("depth = %d, want 4", got)
+				}
+			})
+		}
+	})
+
+	t.Run("adversarial depth 2000 fails closed across shapes and signals", func(t *testing.T) {
+		const (
+			capDepth  = 16
+			deepDepth = 2000
+		)
+		r := mustNew(t, Config{
+			BlockedKeys:          DefaultBlockedKeys(),
+			BlockedValuePatterns: []string{`sk-live-[a-z0-9-]+`},
+			RedactLogBody:        true,
+			MaxNestingDepth:      capDepth,
+		})
+
+		for _, shape := range []string{"map", "slice", "mixed"} {
+			t.Run("traces/"+shape, func(t *testing.T) {
+				td := ptrace.NewTraces()
+				sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+				sp.Attributes().PutStr("sibling_secret", deepSecret)
+				buildNestedValue(sp.Attributes().PutEmpty("payload"), deepDepth, shape, deepSecret)
+
+				out := r.Traces(td)
+				if out == td {
+					t.Fatal("over-depth traces must be cloned and redacted")
+				}
+				js := string(marshalTraces(t, out))
+				if strings.Contains(js, deepSecret) {
+					t.Fatalf("redacted traces leaked deep secret (shape=%s)", shape)
+				}
+				v, ok := out.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("payload")
+				if !ok {
+					t.Fatal("missing payload attribute")
+				}
+				if got := maxNestedDepth(v); got != capDepth+1 {
+					t.Fatalf("redacted depth = %d, want %d (must stay > MaxNestingDepth for Limits)", got, capDepth+1)
+				}
+				sib, _ := out.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("sibling_secret")
+				if sib.Str() != DefaultMaskReplacement {
+					t.Fatalf("sibling_secret = %q, want %q", sib.Str(), DefaultMaskReplacement)
+				}
+				// Input must remain untouched.
+				orig, _ := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("payload")
+				if got := maxNestedDepth(orig); got != deepDepth {
+					t.Fatalf("input depth mutated to %d, want %d", got, deepDepth)
+				}
+			})
+
+			t.Run("logs_body/"+shape, func(t *testing.T) {
+				ld := plog.NewLogs()
+				lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+				buildNestedValue(lr.Body(), deepDepth, shape, deepSecret)
+
+				out := r.Logs(ld)
+				if out == ld {
+					t.Fatal("over-depth log body must be cloned and redacted")
+				}
+				b, err := (&plog.JSONMarshaler{}).MarshalLogs(out)
+				if err != nil {
+					t.Fatalf("MarshalLogs: %v", err)
+				}
+				if strings.Contains(string(b), deepSecret) {
+					t.Fatalf("redacted logs leaked deep secret (shape=%s)", shape)
+				}
+				outBody := out.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body()
+				if got := maxNestedDepth(outBody); got != capDepth+1 {
+					t.Fatalf("redacted body depth = %d, want %d", got, capDepth+1)
+				}
+			})
+
+			t.Run("metrics/"+shape, func(t *testing.T) {
+				md := pmetric.NewMetrics()
+				m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+				m.SetName("deep_metric")
+				dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+				buildNestedValue(dp.Attributes().PutEmpty("payload"), deepDepth, shape, deepSecret)
+
+				out := r.Metrics(md)
+				if out == md {
+					t.Fatal("over-depth metrics must be cloned and redacted")
+				}
+				b, err := (&pmetric.JSONMarshaler{}).MarshalMetrics(out)
+				if err != nil {
+					t.Fatalf("MarshalMetrics: %v", err)
+				}
+				if strings.Contains(string(b), deepSecret) {
+					t.Fatalf("redacted metrics leaked deep secret (shape=%s)", shape)
+				}
+				outAttr, _ := out.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0).Attributes().Get("payload")
+				if got := maxNestedDepth(outAttr); got != capDepth+1 {
+					t.Fatalf("redacted metric attr depth = %d, want %d", got, capDepth+1)
+				}
+			})
+		}
+	})
+}
+
 func TestDefaultBlockedKeysSemconvHeaderVariants(t *testing.T) {
 	r := mustNew(t, Config{BlockedKeys: DefaultBlockedKeys()})
 	for _, k := range []string{

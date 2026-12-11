@@ -20,7 +20,10 @@ import (
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/protoenc"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
 
 func TestZeroContentLeakageRedactionCanary(t *testing.T) {
@@ -167,5 +170,56 @@ func TestZeroContentLeakageRedactionCanary(t *testing.T) {
 				t.Fatalf("sentinel %q leaked into returned error string: %s", s, errMsg)
 			}
 		}
+	}
+}
+
+func TestSignalExporterThreadsLimitsMaxNestingDepthToRedactor(t *testing.T) {
+	cfg := validConfig()
+	cfg.Redaction.Enabled = true
+	cfg.Redaction.BlockedValuePatterns = []string{`sk-live-[a-z0-9-]+`}
+	cfg.Limits.MaxNestingDepth = 5
+	se := newSignalExporter(component.TelemetrySettings{Logger: zap.NewNop()}, cfg, cfg.Traces.Table, schema.SpansTableSchema())
+	if se.startErr != nil {
+		t.Fatalf("newSignalExporter startErr = %v", se.startErr)
+	}
+	if se.opts.Redactor == nil {
+		t.Fatal("expected non-nil Redactor when redaction.enabled is true")
+	}
+	if got := se.opts.Redactor.MaxNestingDepth(); got != 5 {
+		t.Fatalf("Redactor.MaxNestingDepth() = %d, want 5 (from limits.max_nesting_depth)", got)
+	}
+
+	// Verify end-to-end streaming encoding rejects depth=2000 with
+	// ReasonNestingDepth and quarantines without leaking deep cleartext.
+	enc, err := protoenc.New(schema.SpansTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New: %v", err)
+	}
+	td := ptrace.NewTraces()
+	rs := td.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "svc")
+	sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	sp.SetTraceID(pcommon.TraceID([16]byte{1}))
+	sp.SetSpanID(pcommon.SpanID([8]byte{1}))
+	sp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+	sp.SetEndTimestamp(pcommon.Timestamp(1_700_000_000_001_000_000))
+	cur := sp.Attributes().PutEmpty("deep")
+	for range 1999 {
+		cur = cur.SetEmptyMap().PutEmpty("k")
+	}
+	const deepSecret = "sk-live-stream-depth-2000-secret"
+	cur.SetStr(deepSecret)
+
+	encoded, kept, rejects, drops := transform.StreamSpanRows(td, se.opts, cfg.Write.MaxRowBytes, enc)
+	if len(encoded) != 0 || len(kept) != 0 || len(drops) != 0 || len(rejects) != 1 || rejects[0].Reason != transform.ReasonNestingDepth {
+		t.Fatalf("StreamSpanRows = (encoded=%d kept=%d drops=%d rejects=%+v), want 1 ReasonNestingDepth rejection",
+			len(encoded), len(kept), len(drops), rejects)
+	}
+	qRows := transform.SpanQuarantineRows(td, []transform.QuarantineEntry{{Rejection: rejects[0]}}, se.opts)
+	if len(qRows) != 1 {
+		t.Fatalf("SpanQuarantineRows = %d, want 1", len(qRows))
+	}
+	if payload, _ := qRows[0]["raw_payload"].(string); strings.Contains(payload, deepSecret) {
+		t.Fatalf("quarantine raw_payload leaked deep secret: %s", payload)
 	}
 }

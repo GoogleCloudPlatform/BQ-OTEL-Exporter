@@ -44,6 +44,12 @@ const (
 // substring when the configuration names no replacement.
 const DefaultMaskReplacement = "[REDACTED]"
 
+// DefaultMaxNestingDepth is the default recursion depth ceiling applied when
+// Config.MaxNestingDepth is unset (<= 0). It matches
+// transform.DefaultLimits().MaxNestingDepth (depth 1 is a scalar attribute
+// value or top-level log body).
+const DefaultMaxNestingDepth = 16
+
 // DefaultBlockedKeys returns the key names and globs that are blocked unless
 // the configuration disables them. Matching is case-insensitive; a name
 // containing '*' is a glob.
@@ -134,6 +140,14 @@ type Config struct {
 	// RedactLogBody applies value patterns (and, for map bodies, key
 	// matching) to plog.LogRecord.Body as well as to attributes.
 	RedactLogBody bool
+	// MaxNestingDepth bounds recursive map/slice traversal during redaction,
+	// using the same depth model as transform.Limits.MaxNestingDepth (depth 1
+	// is a scalar attribute value or top-level log body). Values <= 0 default
+	// to DefaultMaxNestingDepth. Any value nested beyond MaxNestingDepth is
+	// replaced with MaskReplacement without recursing deeper so adversarial
+	// nesting cannot overflow the stack or leak deep cleartext while still
+	// preserving the depth > MaxNestingDepth violation for downstream Limits.
+	MaxNestingDepth int
 	// OnRedact, when set, is called once per redacted batch and match type
 	// with the number of keys or values replaced. It never receives key names
 	// or values.
@@ -153,10 +167,11 @@ type Redactor struct {
 	// valuePattern is every configured value pattern folded into one
 	// alternation, so each string value is scanned once however many
 	// patterns are configured. Nil when there are none.
-	valuePattern *regexp.Regexp
-	mask         string
-	logBody      bool
-	onRedact     func(matchType string, n int)
+	valuePattern    *regexp.Regexp
+	mask            string
+	logBody         bool
+	maxNestingDepth int
+	onRedact        func(matchType string, n int)
 }
 
 // CompilePatterns compiles RE2 value patterns, reporting the first invalid
@@ -188,11 +203,16 @@ func New(cfg Config) (*Redactor, error) {
 	if _, err := CompilePatterns(cfg.BlockedValuePatterns); err != nil {
 		return nil, err
 	}
+	maxDepth := cfg.MaxNestingDepth
+	if maxDepth <= 0 {
+		maxDepth = DefaultMaxNestingDepth
+	}
 	r := &Redactor{
-		exact:    make(map[string]struct{}, len(cfg.BlockedKeys)),
-		mask:     cfg.MaskReplacement,
-		logBody:  cfg.RedactLogBody,
-		onRedact: cfg.OnRedact,
+		exact:           make(map[string]struct{}, len(cfg.BlockedKeys)),
+		mask:            cfg.MaskReplacement,
+		logBody:         cfg.RedactLogBody,
+		maxNestingDepth: maxDepth,
+		onRedact:        cfg.OnRedact,
 	}
 	if len(cfg.BlockedValuePatterns) > 0 {
 		parts := make([]string, 0, len(cfg.BlockedValuePatterns))
@@ -307,10 +327,27 @@ func (r *Redactor) report(c counts) {
 	}
 }
 
+func (r *Redactor) isNoOp() bool {
+	return r == nil ||
+		(len(r.exact) == 0 && len(r.suffixes) == 0 && len(r.prefixes) == 0 && len(r.globs) == 0 && r.valuePattern == nil)
+}
+
+func (r *Redactor) maxDepth() int {
+	if r == nil || r.maxNestingDepth <= 0 {
+		return DefaultMaxNestingDepth
+	}
+	return r.maxNestingDepth
+}
+
+// MaxNestingDepth returns the effective recursion depth ceiling enforced by r.
+func (r *Redactor) MaxNestingDepth() int {
+	return r.maxDepth()
+}
+
 // Traces returns td unchanged when nothing in it matches, and otherwise a
 // redacted deep copy. The input is never mutated.
 func (r *Redactor) Traces(td ptrace.Traces) ptrace.Traces {
-	if r == nil || !r.walkTraces(td, false, nil) {
+	if r.isNoOp() || !r.walkTraces(td, false, nil) {
 		return td
 	}
 	out := ptrace.NewTraces()
@@ -324,7 +361,7 @@ func (r *Redactor) Traces(td ptrace.Traces) ptrace.Traces {
 // Logs returns ld unchanged when nothing in it matches, and otherwise a
 // redacted deep copy. The input is never mutated.
 func (r *Redactor) Logs(ld plog.Logs) plog.Logs {
-	if r == nil || !r.walkLogs(ld, false, nil) {
+	if r.isNoOp() || !r.walkLogs(ld, false, nil) {
 		return ld
 	}
 	out := plog.NewLogs()
@@ -338,7 +375,7 @@ func (r *Redactor) Logs(ld plog.Logs) plog.Logs {
 // Metrics returns md unchanged when nothing in it matches, and otherwise a
 // redacted deep copy. The input is never mutated.
 func (r *Redactor) Metrics(md pmetric.Metrics) pmetric.Metrics {
-	if r == nil || !r.walkMetrics(md, false, nil) {
+	if r.isNoOp() || !r.walkMetrics(md, false, nil) {
 		return md
 	}
 	out := pmetric.NewMetrics()
@@ -354,7 +391,7 @@ func (r *Redactor) Metrics(md pmetric.Metrics) pmetric.Metrics {
 // already made, such as the single-record payload of a quarantine row, whose
 // matches were counted when the batch went through Traces.
 func (r *Redactor) RedactTraces(td ptrace.Traces) (keys, values int) {
-	if r == nil {
+	if r.isNoOp() {
 		return 0, 0
 	}
 	var c counts
@@ -364,7 +401,7 @@ func (r *Redactor) RedactTraces(td ptrace.Traces) (keys, values int) {
 
 // RedactLogs is RedactTraces for logs.
 func (r *Redactor) RedactLogs(ld plog.Logs) (keys, values int) {
-	if r == nil {
+	if r.isNoOp() {
 		return 0, 0
 	}
 	var c counts
@@ -374,7 +411,7 @@ func (r *Redactor) RedactLogs(ld plog.Logs) (keys, values int) {
 
 // RedactMetrics is RedactTraces for metrics.
 func (r *Redactor) RedactMetrics(md pmetric.Metrics) (keys, values int) {
-	if r == nil {
+	if r.isNoOp() {
 		return 0, 0
 	}
 	var c counts
@@ -385,7 +422,7 @@ func (r *Redactor) RedactMetrics(md pmetric.Metrics) (keys, values int) {
 // RedactMap redacts one attribute map in place and returns how many keys and
 // values were replaced. It does not call OnRedact.
 func (r *Redactor) RedactMap(m pcommon.Map) (keys, values int) {
-	if r == nil {
+	if r.isNoOp() {
 		return 0, 0
 	}
 	var c counts
@@ -574,8 +611,13 @@ func (r *Redactor) walkMetric(m pmetric.Metric, apply bool, c *counts) (hit bool
 
 // walkMap matches keys first: a blocked key has its whole value replaced,
 // whatever its type, so a nested map under a blocked key is not descended
-// into. Other values are scanned for value patterns.
-func (r *Redactor) walkMap(m pcommon.Map, apply bool, c *counts) (hit bool) {
+// into. Other values are scanned for value patterns up to r.maxDepth().
+func (r *Redactor) walkMap(m pcommon.Map, apply bool, c *counts) bool {
+	return r.walkMapAtDepth(m, 1, apply, c)
+}
+
+func (r *Redactor) walkMapAtDepth(m pcommon.Map, valueDepth int, apply bool, c *counts) (hit bool) {
+	maxDepth := r.maxDepth()
 	for k, v := range m.All() {
 		if r.KeyBlocked(k) {
 			if !apply {
@@ -586,7 +628,16 @@ func (r *Redactor) walkMap(m pcommon.Map, apply bool, c *counts) (hit bool) {
 			hit = true
 			continue
 		}
-		if r.walkValue(v, apply, c) {
+		if valueDepth > maxDepth {
+			if !apply {
+				return true
+			}
+			v.SetStr(r.mask)
+			c.values++
+			hit = true
+			continue
+		}
+		if r.walkValueAtDepth(v, valueDepth, apply, c) {
 			if !apply {
 				return true
 			}
@@ -596,7 +647,19 @@ func (r *Redactor) walkMap(m pcommon.Map, apply bool, c *counts) (hit bool) {
 	return hit
 }
 
-func (r *Redactor) walkValue(v pcommon.Value, apply bool, c *counts) (hit bool) {
+func (r *Redactor) walkValue(v pcommon.Value, apply bool, c *counts) bool {
+	return r.walkValueAtDepth(v, 1, apply, c)
+}
+
+func (r *Redactor) walkValueAtDepth(v pcommon.Value, depth int, apply bool, c *counts) (hit bool) {
+	if depth > r.maxDepth() {
+		if !apply {
+			return true
+		}
+		v.SetStr(r.mask)
+		c.values++
+		return true
+	}
 	switch v.Type() {
 	case pcommon.ValueTypeStr:
 		if r.valuePattern == nil {
@@ -615,10 +678,10 @@ func (r *Redactor) walkValue(v pcommon.Value, apply bool, c *counts) (hit bool) 
 		c.values++
 		return true
 	case pcommon.ValueTypeMap:
-		return r.walkMap(v.Map(), apply, c)
+		return r.walkMapAtDepth(v.Map(), depth+1, apply, c)
 	case pcommon.ValueTypeSlice:
 		for _, el := range v.Slice().All() {
-			if r.walkValue(el, apply, c) {
+			if r.walkValueAtDepth(el, depth+1, apply, c) {
 				if !apply {
 					return true
 				}
