@@ -589,13 +589,13 @@ a precondition that `enable_column_level_security` is `false` when
 Set `enable_continuous_queries=true` in the Terraform module (with
 `service_account_id` at most 27 characters so `<service_account_id>-cq` fits
 Google Cloud's 30-character limit) to provision the
-`otel_alerts` table, Pub/Sub topic, dedicated service account
-(`<service_account_id>-cq`), IAM bindings, and Enterprise `CONTINUOUS`
-reservation assignment:
+`otel_alerts` table, Pub/Sub topic, Pub/Sub BigQuery subscription into
+`otel_alerts`, dedicated service account (`<service_account_id>-cq`), IAM
+bindings, and Enterprise `CONTINUOUS` reservation assignment:
 
 | Variable | Default | Purpose |
 |:---|:---|:---|
-| `enable_continuous_queries` | `false` | Create `otel_alerts`, the Pub/Sub alert topic, the Continuous Queries service account and IAM bindings, and the `CONTINUOUS` reservation assignment |
+| `enable_continuous_queries` | `false` | Create `otel_alerts`, the Pub/Sub alert topic and BigQuery subscription, the Continuous Queries service account and IAM bindings, and the `CONTINUOUS` reservation assignment |
 | `continuous_query_slot_capacity` | `100` | Baseline slot capacity for the `CONTINUOUS` reservation (whole multiple of 50 from 50 to 500) |
 | `continuous_query_edition` | `ENTERPRISE` | BigQuery edition for the `CONTINUOUS` reservation: `ENTERPRISE` or `ENTERPRISE_PLUS` |
 | `continuous_query_max_turn_input_tokens` | `100000` | Stateless per-span input token threshold rendered into `token_budget_burn.sql` |
@@ -614,11 +614,17 @@ terraform -chdir=deploy/terraform apply \
 ```
 
 Enable `bigquery.googleapis.com`, `bigqueryreservation.googleapis.com`,
-`pubsub.googleapis.com`, and `iam.googleapis.com` first. Provisioning
+`pubsub.googleapis.com`, `iam.googleapis.com`, and
+`cloudresourcemanager.googleapis.com` first (in a brand-new project where the
+Pub/Sub service agent has not yet been provisioned, run
+`gcloud beta services identity create --service=pubsub.googleapis.com --project=<project_id>`
+before `terraform apply`). Provisioning
 `continuous_query_slot_capacity = 100` creates 100 always-on baseline
-Enterprise slots; create a Pub/Sub subscription on `otel-alerts-<dataset_id>`
-(or the sanitized topic in `otel_alerts_pubsub_topic_id`) to consume published
-alerts. Terraform renders the SQL templates into
+Enterprise slots; Terraform attaches a Pub/Sub BigQuery subscription
+(`otel_alerts_pubsub_subscription_id`) on `otel-alerts-<dataset_id>` (or the
+sanitized topic in `otel_alerts_pubsub_topic_id`) to populate `otel_alerts`
+automatically, and you can add extra pull/push subscriptions for external
+alert consumers. Terraform renders the SQL templates into
 `continuous_queries_rendered_sql` and prints ready-to-run stdin-piped
 `bq query --continuous=true` commands in `continuous_queries_bq_cli_commands`.
 See [`deploy/continuous-queries/README.md`](continuous-queries/README.md) for
