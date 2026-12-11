@@ -80531,7 +80531,6 @@ func writeDiagBoundaryChunksWithWriterOpts(t *testing.T, writeFn func([]byte) (i
 	for off := 0; off < len(payload); {
 		if !isNonStrideable(payload[off]) {
 			if run := repeatedStringByteRunLen(payload[off:]); run >= minFillerRun {
-				runByte := payload[off]
 				runEnd := off + run
 				// Step the leading and trailing edges of identical filler runs on the k*step grid,
 				// plus +-edgeGuard windows around line/buffer thresholds, and stride pure interiors on grid multiples.
@@ -80553,10 +80552,6 @@ func writeDiagBoundaryChunksWithWriterOpts(t *testing.T, writeFn func([]byte) (i
 					lineStart + collectorMaxPendingDiagLineBytes,
 				}
 				stride := stepStride
-				if runByte == '\\' {
-					unit := step * 4
-					stride = max(unit, (strideSize/unit)*unit)
-				}
 				for off < tailGuardStart {
 					stop := tailGuardStart
 					inGuard := false
@@ -80580,10 +80575,6 @@ func writeDiagBoundaryChunksWithWriterOpts(t *testing.T, writeFn func([]byte) (i
 						continue
 					}
 					stopGrid := (stop / step) * step
-					if runByte == '\\' {
-						unit := step * 4
-						stopGrid = off + ((stop-off)/unit)*unit
-					}
 					if stopGrid > off {
 						for off < stopGrid {
 							end := min(stopGrid, off+stride)
