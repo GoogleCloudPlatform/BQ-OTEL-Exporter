@@ -475,7 +475,9 @@ func StreamMetricRows(
 					name:    sanitize(m.Name()),
 					rawName: m.Name(),
 					desc:    sanitize(m.Description()),
+					rawDesc: m.Description(),
 					unit:    sanitize(m.Unit()),
+					rawUnit: m.Unit(),
 					hasMeta: hasMeta,
 					rawMeta: m.Metadata(),
 				}

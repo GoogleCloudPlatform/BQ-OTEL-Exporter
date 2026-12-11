@@ -18,6 +18,7 @@ import (
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
@@ -876,4 +877,194 @@ func TestStreamLogRowsDropCandidateMergingPreservesOrdinal(t *testing.T) {
 	if slices.Equal(retryWithoutDrops, []int{0, 1}) {
 		t.Fatalf("PreserveLogOrdinalPeersForContract without drops unexpectedly included index 0: %v", retryWithoutDrops)
 	}
+}
+
+func TestStreamAndRowParityForMetricBucketsAndTopStrings(t *testing.T) {
+	spanEnc, err := protoenc.New(schema.SpansTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(spans): %v", err)
+	}
+	metEnc, err := protoenc.New(schema.MetricsTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(metrics): %v", err)
+	}
+	fixed := time.Unix(1_700_000_000, 0).UTC()
+	const maxRowBytes = 4 * 1024 * 1024
+
+	t.Run("span_top_strings", func(t *testing.T) {
+		const maxVal = 16
+		over := strings.Repeat("s", maxVal+1)
+		td := ptrace.NewTraces()
+		spans := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans()
+		initSpan := func(s ptrace.Span, id byte) {
+			s.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, id})
+			s.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, 7, id})
+			s.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+			s.SetEndTimestamp(pcommon.Timestamp(1_700_000_001_000_000_000))
+			s.SetName("ok")
+		}
+		// 0: valid span
+		initSpan(spans.AppendEmpty(), 1)
+		// 1: oversized span.Name()
+		s1 := spans.AppendEmpty()
+		initSpan(s1, 2)
+		s1.SetName(over)
+		// 2: oversized span.Status().Message()
+		s2 := spans.AppendEmpty()
+		initSpan(s2, 3)
+		s2.Status().SetMessage(over)
+		// 3: oversized event.Name()
+		s3 := spans.AppendEmpty()
+		initSpan(s3, 4)
+		ev := s3.Events().AppendEmpty()
+		ev.SetTimestamp(pcommon.Timestamp(1_700_000_000_500_000_000))
+		ev.SetName(over)
+
+		lim := transform.DefaultLimits()
+		lim.MaxValueBytes = maxVal
+		opts := transform.Options{
+			Limits:   lim,
+			Now:      func() time.Time { return fixed },
+			Contract: schema.ContractV1Candidate,
+		}
+		rows, rowRej := transform.SpanRows(td, opts)
+		enc, kept, streamRej, drops := transform.StreamSpanRows(td, opts, maxRowBytes, spanEnc)
+		if len(drops) != 0 {
+			t.Fatalf("unexpected drops: %+v", drops)
+		}
+		if len(rows) != 1 || len(enc) != 1 || !slices.Equal(kept, []int{0}) {
+			t.Fatalf("kept mismatch: rows=%d enc=%d kept=%v, want 1 row at index 0", len(rows), len(enc), kept)
+		}
+		wantRej := []transform.Rejection{
+			{Index: 1, Reason: transform.ReasonValueSize, FieldPath: "name", Limit: maxVal, Actual: maxVal + 1},
+			{Index: 2, Reason: transform.ReasonValueSize, FieldPath: "status.message", Limit: maxVal, Actual: maxVal + 1},
+			{Index: 3, Reason: transform.ReasonValueSize, FieldPath: "events.name", Limit: maxVal, Actual: maxVal + 1},
+		}
+		if !slices.Equal(rowRej, wantRej) {
+			t.Fatalf("SpanRows rejections =\n  %+v\nwant:\n  %+v", rowRej, wantRej)
+		}
+		if !slices.Equal(streamRej, wantRej) {
+			t.Fatalf("StreamSpanRows rejections =\n  %+v\nwant:\n  %+v", streamRej, wantRej)
+		}
+
+		// MaxValueBytes == 0 disables the bound identically on both paths.
+		opts.Limits.MaxValueBytes = 0
+		rows0, rowRej0 := transform.SpanRows(td, opts)
+		enc0, kept0, streamRej0, drops0 := transform.StreamSpanRows(td, opts, maxRowBytes, spanEnc)
+		if len(rows0) != 4 || len(rowRej0) != 0 || len(enc0) != 4 || len(streamRej0) != 0 || len(drops0) != 0 || len(kept0) != 4 {
+			t.Fatalf("MaxValueBytes=0 mismatch: rows=%d rowRej=%+v enc=%d streamRej=%+v drops=%+v", len(rows0), rowRej0, len(enc0), streamRej0, drops0)
+		}
+	})
+
+	t.Run("metric_top_strings_and_collections", func(t *testing.T) {
+		const (
+			maxVal  = 16
+			maxColl = 3
+		)
+		overStr := strings.Repeat("x", maxVal+1)
+		ts := pcommon.Timestamp(1_700_000_000_000_000_000)
+
+		md := pmetric.NewMetrics()
+		ms := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics()
+		addGauge := func(name, desc, unit string) {
+			m := ms.AppendEmpty()
+			m.SetName(name)
+			m.SetDescription(desc)
+			m.SetUnit(unit)
+			dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+			dp.SetTimestamp(ts)
+			dp.SetDoubleValue(1.0)
+		}
+		// 0: valid gauge
+		addGauge("ok.gauge", "ok", "1")
+		// 1: oversized metric.Name()
+		addGauge(overStr, "ok", "1")
+		// 2: oversized metric.Description()
+		addGauge("ok.desc", overStr, "1")
+		// 3: oversized metric.Unit()
+		addGauge("ok.unit", "ok", overStr)
+		// 4: oversized Histogram.ExplicitBounds()
+		mHistBounds := ms.AppendEmpty()
+		mHistBounds.SetName("hist.bounds")
+		hdp1 := mHistBounds.SetEmptyHistogram().DataPoints().AppendEmpty()
+		hdp1.SetTimestamp(ts)
+		hdp1.SetCount(1)
+		hdp1.ExplicitBounds().FromRaw([]float64{1, 2, 3, 4})
+		hdp1.BucketCounts().FromRaw([]uint64{1})
+		// 5: oversized Histogram.BucketCounts()
+		mHistCounts := ms.AppendEmpty()
+		mHistCounts.SetName("hist.counts")
+		hdp2 := mHistCounts.SetEmptyHistogram().DataPoints().AppendEmpty()
+		hdp2.SetTimestamp(ts)
+		hdp2.SetCount(1)
+		hdp2.ExplicitBounds().FromRaw([]float64{1})
+		hdp2.BucketCounts().FromRaw([]uint64{1, 2, 3, 4})
+		// 6: oversized ExponentialHistogram.Positive().BucketCounts()
+		mExpPos := ms.AppendEmpty()
+		mExpPos.SetName("exp.pos")
+		edp1 := mExpPos.SetEmptyExponentialHistogram().DataPoints().AppendEmpty()
+		edp1.SetTimestamp(ts)
+		edp1.SetCount(1)
+		edp1.Positive().BucketCounts().FromRaw([]uint64{1, 2, 3, 4})
+		// 7: oversized ExponentialHistogram.Negative().BucketCounts()
+		mExpNeg := ms.AppendEmpty()
+		mExpNeg.SetName("exp.neg")
+		edp2 := mExpNeg.SetEmptyExponentialHistogram().DataPoints().AppendEmpty()
+		edp2.SetTimestamp(ts)
+		edp2.SetCount(1)
+		edp2.Negative().BucketCounts().FromRaw([]uint64{1, 2, 3, 4})
+		// 8: oversized Summary.QuantileValues()
+		mSum := ms.AppendEmpty()
+		mSum.SetName("sum.quantiles")
+		sdp := mSum.SetEmptySummary().DataPoints().AppendEmpty()
+		sdp.SetTimestamp(ts)
+		sdp.SetCount(1)
+		for i := 0; i < maxColl+1; i++ {
+			qv := sdp.QuantileValues().AppendEmpty()
+			qv.SetQuantile(float64(i) * 0.25)
+			qv.SetValue(float64(i))
+		}
+
+		lim := transform.DefaultLimits()
+		lim.MaxValueBytes = maxVal
+		lim.MaxCollectionSize = maxColl
+		opts := transform.Options{
+			Limits:   lim,
+			Now:      func() time.Time { return fixed },
+			Contract: schema.ContractV1Candidate,
+		}
+		rows, rowRej := transform.MetricRows(md, opts)
+		enc, kept, streamRej, drops := transform.StreamMetricRows(md, opts, maxRowBytes, metEnc)
+		if len(drops) != 0 {
+			t.Fatalf("unexpected drops: %+v", drops)
+		}
+		if len(rows) != 1 || len(enc) != 1 || !slices.Equal(kept, []int{0}) {
+			t.Fatalf("kept mismatch: rows=%d enc=%d kept=%v, want 1 row at index 0", len(rows), len(enc), kept)
+		}
+		wantRej := []transform.Rejection{
+			{Index: 1, Reason: transform.ReasonValueSize, FieldPath: "metric_name", Limit: maxVal, Actual: maxVal + 1},
+			{Index: 2, Reason: transform.ReasonValueSize, FieldPath: "metric_description", Limit: maxVal, Actual: maxVal + 1},
+			{Index: 3, Reason: transform.ReasonValueSize, FieldPath: "metric_unit", Limit: maxVal, Actual: maxVal + 1},
+			{Index: 4, Reason: transform.ReasonCollectionSize, FieldPath: "explicit_bounds", Limit: maxColl, Actual: maxColl + 1},
+			{Index: 5, Reason: transform.ReasonCollectionSize, FieldPath: "bucket_counts", Limit: maxColl, Actual: maxColl + 1},
+			{Index: 6, Reason: transform.ReasonCollectionSize, FieldPath: "exp_positive.bucket_counts", Limit: maxColl, Actual: maxColl + 1},
+			{Index: 7, Reason: transform.ReasonCollectionSize, FieldPath: "exp_negative.bucket_counts", Limit: maxColl, Actual: maxColl + 1},
+			{Index: 8, Reason: transform.ReasonCollectionSize, FieldPath: "summary_quantiles", Limit: maxColl, Actual: maxColl + 1},
+		}
+		if !slices.Equal(rowRej, wantRej) {
+			t.Fatalf("MetricRows rejections =\n  %+v\nwant:\n  %+v", rowRej, wantRej)
+		}
+		if !slices.Equal(streamRej, wantRej) {
+			t.Fatalf("StreamMetricRows rejections =\n  %+v\nwant:\n  %+v", streamRej, wantRej)
+		}
+
+		// Both limits disabled (0): all 9 points pass identically on both paths.
+		opts.Limits.MaxValueBytes = 0
+		opts.Limits.MaxCollectionSize = 0
+		rows0, rowRej0 := transform.MetricRows(md, opts)
+		enc0, kept0, streamRej0, drops0 := transform.StreamMetricRows(md, opts, maxRowBytes, metEnc)
+		if len(rows0) != 9 || len(rowRej0) != 0 || len(enc0) != 9 || len(streamRej0) != 0 || len(drops0) != 0 || len(kept0) != 9 {
+			t.Fatalf("disabled limits mismatch: rows=%d rowRej=%+v enc=%d streamRej=%+v drops=%+v", len(rows0), rowRej0, len(enc0), streamRej0, drops0)
+		}
+	})
 }
