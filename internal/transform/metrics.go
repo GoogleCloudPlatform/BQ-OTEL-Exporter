@@ -949,7 +949,7 @@ func MetricQuarantineRows(md pmetric.Metrics, entries []QuarantineEntry, opts Op
 	if len(entries) == 0 {
 		return nil
 	}
-	if err := opts.context().Err(); err != nil {
+	if contextExpired(opts.context()) {
 		return nil
 	}
 	byIndex := entriesByIndex(entries)
@@ -958,19 +958,19 @@ func MetricQuarantineRows(md pmetric.Metrics, entries []QuarantineEntry, opts Op
 	idx := -1
 
 	for _, rm := range md.ResourceMetrics().All() {
-		if builder.opts.context().Err() != nil {
+		if contextExpired(builder.opts.context()) {
 			break
 		}
 		for _, sm := range rm.ScopeMetrics().All() {
-			if builder.opts.context().Err() != nil {
+			if contextExpired(builder.opts.context()) {
 				break
 			}
 			for _, m := range sm.Metrics().All() {
-				if builder.opts.context().Err() != nil {
+				if contextExpired(builder.opts.context()) {
 					break
 				}
 				cont := visitMetricPoints(m, func(_ int, pt metricPointRef) bool {
-					if builder.opts.context().Err() != nil {
+					if contextExpired(builder.opts.context()) {
 						return false
 					}
 					idx++

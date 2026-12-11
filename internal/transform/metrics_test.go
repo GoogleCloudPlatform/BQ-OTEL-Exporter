@@ -710,3 +710,64 @@ func TestV1CandidateMetricRowsTypeTaggedPointFingerprint(t *testing.T) {
 		t.Fatal("replayed ContractV1Candidate point_fingerprints drifted from original")
 	}
 }
+
+func TestMetricQuarantineRowsHonorsDeadlinePassedBeforeTimerFires(t *testing.T) {
+	md := pmetric.NewMetrics()
+	rm := md.ResourceMetrics().AppendEmpty()
+	sm := rm.ScopeMetrics().AppendEmpty()
+	m := sm.Metrics().AppendEmpty()
+	m.SetName("cpu.utilization")
+	dps := m.SetEmptyGauge().DataPoints()
+	for i := range 8 {
+		dp := dps.AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(1_760_000_000_000_000_000 + int64(i)))
+		dp.SetDoubleValue(float64(i))
+	}
+
+	// 1. Already-expired deadline with ctx.Err() == nil must return nil immediately
+	// without visiting points or calling Now().
+	nowCalls := 0
+	expiredOpts := Options{
+		Context: newDeadlineStepContext(0),
+		Limits:  DefaultLimits(),
+		Now: func() time.Time {
+			nowCalls++
+			return fixedNow
+		},
+	}
+	got := MetricQuarantineRows(md, []QuarantineEntry{{
+		Rejection: Rejection{Index: 7, Reason: ReasonAttributeCount},
+	}}, expiredOpts)
+	if got != nil {
+		t.Fatalf("MetricQuarantineRows on past-deadline nil-Err context = %v, want nil", got)
+	}
+	if nowCalls != 0 {
+		t.Fatalf("MetricQuarantineRows called Now() %d times on expired context, want 0 (must short-circuit before newQuarantineRowBuilder)", nowCalls)
+	}
+
+	// 2. Context expiring right inside quarantinedRecord.row() (7 live checks:
+	// top, ResourceMetrics, ScopeMetrics, Metrics, visitMetricPoints, builder.add,
+	// and builder.add loop) still populates REQUIRED error_message.
+	offloadCalls := 0
+	midRowOpts := Options{
+		Context: newDeadlineStepContext(7),
+		Limits:  DefaultLimits(),
+		Now:     func() time.Time { return fixedNow },
+		QuarantinePayloadOffloader: func(context.Context, string, []byte) ObjectRef {
+			offloadCalls++
+			return ObjectRef{URI: "gs://bucket/metric"}
+		},
+	}
+	rows := MetricQuarantineRows(md, []QuarantineEntry{{
+		Rejection: Rejection{Index: 0, Reason: ReasonAttributeCount, FieldPath: "attributes", Limit: 1, Actual: 2},
+	}}, midRowOpts)
+	if offloadCalls != 0 {
+		t.Fatalf("QuarantinePayloadOffloader calls = %d, want 0 after deadline passed", offloadCalls)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("len(rows) = %d, want 1", len(rows))
+	}
+	if msg, ok := rows[0]["error_message"].(string); !ok || msg == "" {
+		t.Fatalf("metric quarantine row missing REQUIRED error_message: %#v", rows[0]["error_message"])
+	}
+}
