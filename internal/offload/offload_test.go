@@ -1591,3 +1591,91 @@ func TestOffloadTrackedMutatedFlagsAndEligibility(t *testing.T) {
 		t.Fatalf("OffloadSpanTracked(res+scope) = %+v, want all true and 2 refs", srep)
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestGCSBlobStoreUniverseDomainEndpointRouting(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+
+	cases := []struct {
+		name     string
+		opts     []option.ClientOption
+		wantBase string
+		wantHost string
+	}{
+		{
+			name:     "default universe resolves to storage.googleapis.com",
+			opts:     nil,
+			wantBase: "https://storage.googleapis.com",
+			wantHost: "storage.googleapis.com",
+		},
+		{
+			name:     "custom universe_domain routes to storage.<universe_domain>",
+			opts:     []option.ClientOption{option.WithUniverseDomain("apis-tpclp.goog")},
+			wantBase: "https://storage.apis-tpclp.goog",
+			wantHost: "storage.apis-tpclp.goog",
+		},
+		{
+			name: "explicit endpoint overrides universe_domain template",
+			opts: []option.ClientOption{
+				option.WithUniverseDomain("apis-tpclp.goog"),
+				option.WithEndpoint("https://custom-gcs.example.test"),
+			},
+			wantBase: "https://custom-gcs.example.test",
+			wantHost: "custom-gcs.example.test",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Verify real googlehttp.NewClient endpoint resolution without WithHTTPClient.
+			noAuthOpts := append([]option.ClientOption{option.WithoutAuthentication()}, tc.opts...)
+			realStore, err := NewGCSBlobStore(context.Background(), noAuthOpts...)
+			if err != nil {
+				t.Fatalf("NewGCSBlobStore(real transport) error = %v", err)
+			}
+			t.Cleanup(func() { _ = realStore.Close() })
+			if realStore.baseURL != tc.wantBase {
+				t.Fatalf("realStore.baseURL = %q, want %q", realStore.baseURL, tc.wantBase)
+			}
+
+			// Verify WriteObject actually targets the resolved host.
+			var gotHost, gotPath string
+			captureClient := &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					gotHost = req.URL.Host
+					gotPath = req.URL.Path
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"generation":"7"}`)),
+					}, nil
+				}),
+			}
+			captureOpts := append([]option.ClientOption{option.WithHTTPClient(captureClient)}, tc.opts...)
+			store, err := NewGCSBlobStore(context.Background(), captureOpts...)
+			if err != nil {
+				t.Fatalf("NewGCSBlobStore(capture) error = %v", err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+
+			gen, err := store.WriteObject(context.Background(), "sovereign-bucket", "spans/obj", "application/octet-stream", []byte("payload"))
+			if err != nil {
+				t.Fatalf("WriteObject() error = %v", err)
+			}
+			if gen != "7" {
+				t.Errorf("generation = %q, want 7", gen)
+			}
+			if gotHost != tc.wantHost {
+				t.Errorf("WriteObject host = %q, want %q", gotHost, tc.wantHost)
+			}
+			if gotPath != "/upload/storage/v1/b/sovereign-bucket/o" {
+				t.Errorf("WriteObject path = %q, want /upload/storage/v1/b/sovereign-bucket/o", gotPath)
+			}
+		})
+	}
+}

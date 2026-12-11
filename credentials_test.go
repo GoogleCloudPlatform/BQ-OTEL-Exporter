@@ -5,10 +5,20 @@ package bigqueryexporter
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +26,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -64,17 +76,63 @@ const externalAccountFile = `{
   }
 }`
 
-// gdchServiceAccountFile is a syntactically valid GDCH service account key
-// without live key material; token sources are built lazily so loading it
-// never signs or dials anything.
-const gdchServiceAccountFile = `{
-  "type": "gdch_service_account",
-  "format_version": "1",
-  "project": "example-gdch-project",
-  "private_key_id": "example-gdch-key-id",
-  "name": "writer-sa",
-  "token_uri": "https://identity.gdch.example.invalid/token"
-}`
+// makeTestGDCHCredentials builds a structurally and cryptographically valid
+// gdch_service_account JSON payload backed by an ephemeral ECDSA P-256 key and
+// a readable ca_cert_path in t.TempDir() so cloud.google.com/go/auth validates
+// and signs ES256 STS assertions without external files or hardcoded keys.
+func makeTestGDCHCredentials(t *testing.T, tokenURI, caCertPath, universeDomain string) (string, string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generating ephemeral ECDSA key: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatalf("marshaling PKCS8 key: %v", err)
+	}
+	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+
+	if caCertPath == "" {
+		caCertPath = filepath.Join(t.TempDir(), "gdch-ca.pem")
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(1),
+			Subject:      pkix.Name{CommonName: "gdch-test-ca"},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			IsCA:         true,
+			KeyUsage:     x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		}
+		certDER, certErr := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if certErr != nil {
+			t.Fatalf("creating self-signed test CA cert: %v", certErr)
+		}
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+		if writeErr := os.WriteFile(caCertPath, certPEM, 0o600); writeErr != nil {
+			t.Fatalf("writing test CA cert: %v", writeErr)
+		}
+	}
+	if tokenURI == "" {
+		tokenURI = "https://identity.gdch.example.invalid/token"
+	}
+	doc := map[string]string{
+		"type":           "gdch_service_account",
+		"format_version": "1",
+		"project":        "example-gdch-project",
+		"private_key_id": "example-gdch-key-id",
+		"private_key":    keyPEM,
+		"name":           "writer-sa",
+		"ca_cert_path":   caCertPath,
+		"token_uri":      tokenURI,
+	}
+	if universeDomain != "" {
+		doc["universe_domain"] = universeDomain
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshaling GDCH credentials JSON: %v", err)
+	}
+	return string(raw), keyPEM
+}
 
 // writeCredentialsFile stores contents in a temporary credentials file and
 // returns its path.
@@ -90,10 +148,9 @@ func writeCredentialsFile(t *testing.T, contents string) string {
 func TestCredentialsFileOptionLoadsSupportedTypes(t *testing.T) {
 	scopes := []string{"https://www.googleapis.com/auth/bigquery.insertdata"}
 	for name, contents := range map[string]string{
-		"service account":      serviceAccountFile,
-		"authorized user":      authorizedUserFile,
-		"external account":     externalAccountFile,
-		"gdch service account": gdchServiceAccountFile,
+		"service account":  serviceAccountFile,
+		"authorized user":  authorizedUserFile,
+		"external account": externalAccountFile,
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := writeCredentialsFile(t, contents)
@@ -107,6 +164,20 @@ func TestCredentialsFileOptionLoadsSupportedTypes(t *testing.T) {
 			}
 		})
 	}
+	t.Run("gdch service account with sts_audience", func(t *testing.T) {
+		gdchJSON, _ := makeTestGDCHCredentials(t, "", "", "")
+		path := writeCredentialsFile(t, gdchJSON)
+
+		opt, data, _, err := credentialsFileOptionAndData(
+			context.Background(), path, scopes, "", "https://bigquery.gdch.example.invalid",
+		)
+		if err != nil {
+			t.Fatalf("credentialsFileOptionAndData() error = %v", err)
+		}
+		if opt == nil || len(data) == 0 {
+			t.Fatalf("credentialsFileOptionAndData() returned opt=%v len(data)=%d", opt, len(data))
+		}
+	})
 }
 
 func TestCredentialsFileOptionRejectsUnsupportedTypes(t *testing.T) {
@@ -264,10 +335,9 @@ func TestCredentialsFileOptionUsesAuthCredentialsJSONPath(t *testing.T) {
 	scopes := []string{"https://www.googleapis.com/auth/bigquery.insertdata"}
 
 	for name, contents := range map[string]string{
-		"service account":      serviceAccountFile,
-		"authorized user":      authorizedUserFile,
-		"external account":     externalAccountFile,
-		"gdch service account": gdchServiceAccountFile,
+		"service account":  serviceAccountFile,
+		"authorized user":  authorizedUserFile,
+		"external account": externalAccountFile,
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := writeCredentialsFile(t, contents)
@@ -295,6 +365,21 @@ func TestCredentialsFileOptionUsesAuthCredentialsJSONPath(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("gdch service account uses WithAuthCredentials carrying STSAudience", func(t *testing.T) {
+		gdchJSON, _ := makeTestGDCHCredentials(t, "", "", "")
+		path := writeCredentialsFile(t, gdchJSON)
+		opt, _, _, err := credentialsFileOptionAndData(
+			context.Background(), path, scopes, "", "https://bigquery.gdch.example.invalid",
+		)
+		if err != nil {
+			t.Fatalf("credentialsFileOptionAndData() error = %v", err)
+		}
+		typeName := reflect.TypeOf(opt).String()
+		if !strings.Contains(typeName, "withAuthCredentials") || strings.Contains(typeName, "withAuthCredentialsJSON") {
+			t.Errorf("GDCH option type = %s, want withAuthCredentials (carrying STSAudience)", typeName)
+		}
+	})
 }
 
 // TestCredentialsFileOptionServiceAccountLocalJWTSigning verifies that a
@@ -450,55 +535,157 @@ func findAuthCredentialsOption(opts []option.ClientOption) *auth.Credentials {
 	return nil
 }
 
-func hasAuthCredentialsJSONOption(opts []option.ClientOption) bool {
-	return slices.ContainsFunc(opts, func(opt option.ClientOption) bool {
-		if opt == nil {
-			return false
-		}
-		rt := reflect.TypeOf(opt)
-		return rt != nil && strings.Contains(rt.String(), "withAuthCredentialsJSON")
-	})
-}
-
 func TestCredentialsGDCHFileAndJSONParity(t *testing.T) {
-	for _, source := range []string{"file", "json"} {
-		t.Run(source, func(t *testing.T) {
-			cfg := validConfig()
-			if source == "file" {
-				cfg.Credentials.File = writeCredentialsFile(t, gdchServiceAccountFile)
-			} else {
-				cfg.Credentials.JSON = configopaque.String(gdchServiceAccountFile)
-			}
-			e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+	const testAudience = "https://bigquery.gdch.example.invalid"
 
-			for _, item := range []struct {
-				name string
-				fn   func(context.Context) ([]option.ClientOption, error)
-			}{
-				{"metadata", e.metadataClientOptions},
-				{"writer", e.writerClientOptions},
-				{"offload", e.offloadClientOptions},
-			} {
-				opts, err := item.fn(context.Background())
-				if err != nil {
-					t.Fatalf("%sClientOptions() error = %v", item.name, err)
+	t.Run("valid gdch_service_account loads identically from file and json", func(t *testing.T) {
+		gdchJSON, _ := makeTestGDCHCredentials(t, "", "", "")
+		for _, source := range []string{"file", "json"} {
+			t.Run(source, func(t *testing.T) {
+				cfg := validConfig()
+				cfg.Credentials.STSAudience = testAudience
+				if source == "file" {
+					cfg.Credentials.File = writeCredentialsFile(t, gdchJSON)
+				} else {
+					cfg.Credentials.JSON = configopaque.String(gdchJSON)
 				}
-				if !hasAuthCredentialsJSONOption(opts) {
-					t.Errorf("%sClientOptions() missing withAuthCredentialsJSON option", item.name)
+				if err := cfg.Validate(); err != nil {
+					t.Fatalf("Config.Validate() error = %v", err)
 				}
-				if got, ok := findUniverseDomainOption(opts); ok {
-					t.Errorf("%sClientOptions() unexpectedly set universe domain %q", item.name, got)
+				e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+
+				for _, item := range []struct {
+					name string
+					fn   func(context.Context) ([]option.ClientOption, error)
+				}{
+					{"metadata", e.metadataClientOptions},
+					{"writer", e.writerClientOptions},
+					{"offload", e.offloadClientOptions},
+				} {
+					opts, err := item.fn(context.Background())
+					if err != nil {
+						t.Fatalf("%sClientOptions() error = %v", item.name, err)
+					}
+					if findAuthCredentialsOption(opts) == nil {
+						t.Errorf("%sClientOptions() missing withAuthCredentials option", item.name)
+					}
+					if got, ok := findUniverseDomainOption(opts); ok {
+						t.Errorf("%sClientOptions() unexpectedly set universe domain %q", item.name, got)
+					}
 				}
+			})
+		}
+	})
+
+	t.Run("missing credentials.sts_audience fails fast at load and startup without leaking key", func(t *testing.T) {
+		gdchJSON, keyPEM := makeTestGDCHCredentials(t, "", "", "")
+		for _, source := range []string{"file", "json"} {
+			t.Run(source, func(t *testing.T) {
+				cfg := validConfig()
+				if source == "file" {
+					cfg.Credentials.File = writeCredentialsFile(t, gdchJSON)
+				} else {
+					cfg.Credentials.JSON = configopaque.String(gdchJSON)
+				}
+				e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+				_, err := e.writerClientOptions(context.Background())
+				if err == nil || !strings.Contains(err.Error(), "credentials.sts_audience") {
+					t.Fatalf("writerClientOptions() error = %v, want actionable error mentioning credentials.sts_audience", err)
+				}
+				if strings.Contains(err.Error(), keyPEM) {
+					t.Errorf("error leaked private key PEM")
+				}
+				if startErr := e.start(context.Background(), nil); startErr == nil || !strings.Contains(startErr.Error(), "credentials.sts_audience") {
+					t.Fatalf("start() error = %v, want actionable error mentioning credentials.sts_audience", startErr)
+				}
+			})
+		}
+	})
+
+	t.Run("malformed gdch_service_account fields fail fast at load time", func(t *testing.T) {
+		validJSON, _ := makeTestGDCHCredentials(t, "", "", "")
+		var base map[string]string
+		if err := json.Unmarshal([]byte(validJSON), &base); err != nil {
+			t.Fatal(err)
+		}
+		cases := []struct {
+			name    string
+			mutate  func(map[string]string)
+			wantErr string
+		}{
+			{
+				name:    "unsupported format_version",
+				mutate:  func(m map[string]string) { m["format_version"] = "2" },
+				wantErr: "format",
+			},
+			{
+				name:    "invalid private_key",
+				mutate:  func(m map[string]string) { m["private_key"] = "not-a-valid-pem-key" },
+				wantErr: "key",
+			},
+			{
+				name:    "unreadable ca_cert_path",
+				mutate:  func(m map[string]string) { m["ca_cert_path"] = filepath.Join(t.TempDir(), "missing-ca.pem") },
+				wantErr: "certificate",
+			},
+		}
+		for _, tc := range cases {
+			for _, source := range []string{"file", "json"} {
+				t.Run(tc.name+"/"+source, func(t *testing.T) {
+					m := make(map[string]string, len(base))
+					for k, v := range base {
+						m[k] = v
+					}
+					tc.mutate(m)
+					raw, err := json.Marshal(m)
+					if err != nil {
+						t.Fatal(err)
+					}
+					cfg := validConfig()
+					cfg.Credentials.STSAudience = testAudience
+					if source == "file" {
+						cfg.Credentials.File = writeCredentialsFile(t, string(raw))
+					} else {
+						cfg.Credentials.JSON = configopaque.String(raw)
+					}
+					e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+					_, err = e.writerClientOptions(context.Background())
+					if err == nil || !strings.Contains(strings.ToLower(err.Error()), tc.wantErr) {
+						t.Fatalf("writerClientOptions() error = %v, want error containing %q", err, tc.wantErr)
+					}
+				})
 			}
-		})
-	}
+		}
+	})
+
+	t.Run("rejects malformed credentials.sts_audience with whitespace or control chars", func(t *testing.T) {
+		for _, bad := range []string{
+			"   ",
+			" https://sts.gdch.example.invalid",
+			"https://sts.gdch.example.invalid ",
+			"\thttps://sts.gdch.example.invalid",
+			"https://sts.gdch.example.invalid\n",
+			"https://sts.gdch.example.invalid/foo bar",
+			"https://sts.gdch.example.invalid\x00",
+			"https://sts.gdch.example.invalid\x7f",
+		} {
+			cfg := validConfig()
+			cfg.Credentials.STSAudience = bad
+			if err := cfg.Validate(); err == nil {
+				t.Errorf("Config.Validate() accepted malformed credentials.sts_audience %q", bad)
+			}
+		}
+	})
 }
 
 func TestCredentialsEmbeddedUniverseDomainPropagationAndConflict(t *testing.T) {
 	const (
 		embeddedUniverse = "apis-tpclp.goog"
 		secretSentinel   = "sentinel-private-key-material-must-not-leak"
+		testSTSAudience  = "https://bigquery.apis-tpclp.goog"
 	)
+
+	gdchWithUniverse, _ := makeTestGDCHCredentials(t, "https://identity.apis-tpclp.goog/token", "", embeddedUniverse)
 
 	credTemplates := map[string]string{
 		"service_account": `{
@@ -519,16 +706,7 @@ func TestCredentialsEmbeddedUniverseDomainPropagationAndConflict(t *testing.T) {
 			},
 			"universe_domain": "` + embeddedUniverse + `"
 		}`,
-		"gdch_service_account": `{
-			"type": "gdch_service_account",
-			"format_version": "1",
-			"project": "example-gdch-project",
-			"private_key_id": "example-gdch-key-id",
-			"private_key": "` + secretSentinel + `",
-			"name": "writer-sa",
-			"token_uri": "https://identity.apis-tpclp.goog/token",
-			"universe_domain": "` + embeddedUniverse + `"
-		}`,
+		"gdch_service_account": gdchWithUniverse,
 	}
 
 	configureCred := func(t *testing.T, cfg *Config, source, raw string) {
@@ -537,6 +715,9 @@ func TestCredentialsEmbeddedUniverseDomainPropagationAndConflict(t *testing.T) {
 			cfg.Credentials.File = writeCredentialsFile(t, raw)
 		} else {
 			cfg.Credentials.JSON = configopaque.String(raw)
+		}
+		if strings.Contains(raw, `"gdch_service_account"`) && cfg.Credentials.STSAudience == "" {
+			cfg.Credentials.STSAudience = testSTSAudience
 		}
 	}
 
@@ -711,8 +892,9 @@ func TestCredentialsEmbeddedUniverseDomainPropagationAndConflict(t *testing.T) {
 			yamlUniverse string
 		}{
 			{
-				name:         "gdch_service_account mixed-case YAML",
+				name:         "gdch_service_account mixed-case YAML live creds UniverseDomain",
 				payload:      credTemplates["gdch_service_account"],
+				checkLiveUD:  true,
 				yamlUniverse: strings.ToUpper(embeddedUniverse),
 			},
 			{
@@ -816,6 +998,12 @@ func TestCredentialsEmbeddedUniverseDomainPropagationAndConflict(t *testing.T) {
 			"apis-tpclp.goog:443",
 			"evil.example\nX-Injected: 1",
 			"   ",
+			" apis-tpclp.goog",
+			"apis-tpclp.goog ",
+			"\tapis-tpclp.goog",
+			"apis-tpclp.goog\n",
+			"apis-\x00tpclp.goog",
+			"apis-\x7ftpclp.goog",
 		}
 		for _, bad := range badDomains {
 			t.Run("yaml/"+bad, func(t *testing.T) {
@@ -916,4 +1104,287 @@ func TestCredentialsEmbeddedUniverseDomainPropagationAndConflict(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestCredentialsGDCHEndToEndStartupAndOffload exercises the full, unmocked
+// startup and GCS offload path for gdch_service_account credentials:
+//   - REAL newDestinationAdmin (against a local BigQuery REST v2 server)
+//   - REAL managedwriter.NewClient
+//   - REAL offload.NewGCSBlobStore (with sovereign universe_domain routing)
+//   - REAL GDCH STS ES256 token exchange against a local TLS mock STS endpoint
+//     trusted via ca_cert_path.
+func TestCredentialsGDCHEndToEndStartupAndOffload(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+
+	const (
+		embeddedUniverse = "apis-tpclp.goog"
+		stsAudience      = "https://bigquery.apis-tpclp.goog"
+		issuedToken      = "gdch-test-access-token"
+		bucketName       = "sovereign-offload-bucket"
+	)
+
+	// 1. Mock GDCH STS TLS server; write its certificate to ca_cert_path.
+	var (
+		stsCalls    atomic.Int32
+		stsMu       sync.Mutex
+		gotSTSBody  map[string]string
+		gotSTSToken string
+	)
+	stsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/token" {
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		stsCalls.Add(1)
+		stsMu.Lock()
+		gotSTSBody = body
+		gotSTSToken = body["subject_token"]
+		stsMu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"access_token":%q,"token_type":"Bearer","expires_in":3600}`, issuedToken)
+	}))
+	t.Cleanup(stsSrv.Close)
+
+	caCertPath := filepath.Join(t.TempDir(), "sts-ca.pem")
+	stsCertPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: stsSrv.Certificate().Raw})
+	if err := os.WriteFile(caCertPath, stsCertPEM, 0o600); err != nil {
+		t.Fatalf("writing STS CA cert: %v", err)
+	}
+	gdchJSON, _ := makeTestGDCHCredentials(t, stsSrv.URL+"/token", caCertPath, embeddedUniverse)
+
+	// 2. Local BigQuery REST v2 admin server serving valid dataset + v1.0.0 spans table.
+	rawFields, err := testsupport.MustBigQuerySchema(t, schema.SpansTableSchema()).ToJSONFields()
+	if err != nil {
+		t.Fatalf("encoding spans schema fields: %v", err)
+	}
+	tablePayload, err := json.Marshal(map[string]any{
+		"tableReference": map[string]string{
+			"projectId": "my-project",
+			"datasetId": "otel",
+			"tableId":   "otel_spans",
+		},
+		"schema": map[string]any{
+			"fields": json.RawMessage(rawFields),
+		},
+		"labels": schema.ContractLabels(schema.ContractV1),
+	})
+	if err != nil {
+		t.Fatalf("marshaling table payload: %v", err)
+	}
+
+	var (
+		adminMu       sync.Mutex
+		adminAuthHdrs []string
+	)
+	adminSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		adminMu.Lock()
+		adminAuthHdrs = append(adminAuthHdrs, r.Header.Get("Authorization"))
+		adminMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch strings.TrimPrefix(r.URL.Path, "/bigquery/v2") {
+		case "/projects/my-project/datasets/otel":
+			_, _ = w.Write([]byte(`{"datasetReference":{"projectId":"my-project","datasetId":"otel"},"location":"US"}`))
+		case "/projects/my-project/datasets/otel/tables/otel_spans":
+			_, _ = w.Write(tablePayload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(adminSrv.Close)
+
+	// 3. Local TLS server with a cert valid for storage.<embeddedUniverse> to
+	// verify unmocked offload.NewGCSBlobStore routes to the sovereign host.
+	gcsKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generating GCS TLS key: %v", err)
+	}
+	gcsHost := "storage." + embeddedUniverse
+	gcsCertTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: gcsHost},
+		DNSNames:     []string{gcsHost},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IsCA:         true,
+	}
+	gcsCertDER, err := x509.CreateCertificate(rand.Reader, gcsCertTmpl, gcsCertTmpl, &gcsKey.PublicKey, gcsKey)
+	if err != nil {
+		t.Fatalf("creating GCS TLS cert: %v", err)
+	}
+	gcsTLSCert := tls.Certificate{
+		Certificate: [][]byte{gcsCertDER},
+		PrivateKey:  gcsKey,
+	}
+	gcsCert, err := x509.ParseCertificate(gcsCertDER)
+	if err != nil {
+		t.Fatalf("parsing GCS TLS cert: %v", err)
+	}
+	gcsPool := x509.NewCertPool()
+	gcsPool.AddCert(gcsCert)
+
+	var (
+		gcsMu      sync.Mutex
+		gcsGotHost string
+		gcsGotPath string
+		gcsGotAuth string
+	)
+	gcsSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gcsMu.Lock()
+		gcsGotHost = r.Host
+		gcsGotPath = r.URL.Path
+		gcsGotAuth = r.Header.Get("Authorization")
+		gcsMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"generation":"42"}`))
+	}))
+	gcsSrv.TLS = &tls.Config{Certificates: []tls.Certificate{gcsTLSCert}}
+	gcsSrv.StartTLS()
+	t.Cleanup(gcsSrv.Close)
+
+	// Redirect only storage.<embeddedUniverse>:443 to the local TLS GCS server
+	// while keeping DialContext plain TCP so gdch.go's ca_cert_path TLS config
+	// remains active for the STS server. Fail closed on storage.googleapis.com.
+	origDefaultTransport := http.DefaultTransport
+	clonedTransport := origDefaultTransport.(*http.Transport).Clone()
+	clonedTransport.TLSClientConfig = &tls.Config{RootCAs: gcsPool}
+	var (
+		dialMu    sync.Mutex
+		dialAddrs []string
+	)
+	baseDialer := &net.Dialer{Timeout: 5 * time.Second}
+	clonedTransport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialMu.Lock()
+		dialAddrs = append(dialAddrs, addr)
+		dialMu.Unlock()
+		if addr == gcsHost+":443" {
+			return baseDialer.DialContext(ctx, network, gcsSrv.Listener.Addr().String())
+		}
+		if strings.HasPrefix(addr, "storage.googleapis.com:") {
+			return nil, fmt.Errorf("unexpected dial to public GCS host %s", addr)
+		}
+		return baseDialer.DialContext(ctx, network, addr)
+	}
+	http.DefaultTransport = clonedTransport
+	t.Cleanup(func() {
+		clonedTransport.CloseIdleConnections()
+		http.DefaultTransport = origDefaultTransport
+	})
+
+	for _, source := range []string{"file", "json"} {
+		t.Run(source, func(t *testing.T) {
+			stsCalls.Store(0)
+			adminMu.Lock()
+			adminAuthHdrs = nil
+			adminMu.Unlock()
+			gcsMu.Lock()
+			gcsGotHost, gcsGotPath, gcsGotAuth = "", "", ""
+			gcsMu.Unlock()
+			dialMu.Lock()
+			dialAddrs = nil
+			dialMu.Unlock()
+
+			cfg := validConfig()
+			cfg.Credentials.STSAudience = stsAudience
+			cfg.Credentials.UniverseDomain = "" // Must propagate from embedded JSON!
+			if source == "file" {
+				cfg.Credentials.File = writeCredentialsFile(t, gdchJSON)
+			} else {
+				cfg.Credentials.JSON = configopaque.String(gdchJSON)
+			}
+			cfg.Endpoint.URL = "127.0.0.1:1"
+			cfg.Endpoint.AdminURL = adminSrv.URL
+			cfg.Offload.Enabled = true
+			cfg.Offload.Bucket = bucketName
+
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("Config.Validate() error = %v", err)
+			}
+
+			e := newSignalExporter(
+				component.TelemetrySettings{Logger: zap.NewNop()},
+				cfg, cfg.Traces.Table, schema.SpansTableSchema(),
+			)
+			if err := e.start(context.Background(), nil); err != nil {
+				t.Fatalf("unmocked start() with gdch_service_account failed: %v", err)
+			}
+			t.Cleanup(func() {
+				if shutdownErr := e.shutdown(context.Background()); shutdownErr != nil {
+					t.Errorf("shutdown() error = %v", shutdownErr)
+				}
+			})
+
+			if stsCalls.Load() == 0 {
+				t.Fatal("expected live GDCH STS token exchange during startup, got 0 calls")
+			}
+			stsMu.Lock()
+			if gotSTSBody["audience"] != stsAudience {
+				t.Errorf("STS audience = %q, want %q", gotSTSBody["audience"], stsAudience)
+			}
+			if gotSTSBody["grant_type"] != "urn:ietf:params:oauth:token-type:token-exchange" {
+				t.Errorf("STS grant_type = %q", gotSTSBody["grant_type"])
+			}
+			if len(strings.Split(gotSTSToken, ".")) != 3 {
+				t.Errorf("STS subject_token = %q, want 3-part ES256 JWT", gotSTSToken)
+			}
+			stsMu.Unlock()
+
+			adminMu.Lock()
+			if len(adminAuthHdrs) < 2 {
+				t.Fatalf("admin calls = %d, want at least 2 (dataset + table)", len(adminAuthHdrs))
+			}
+			for i, hdr := range adminAuthHdrs {
+				if hdr != "Bearer "+issuedToken {
+					t.Errorf("admin call[%d] Authorization = %q, want %q", i, hdr, "Bearer "+issuedToken)
+				}
+			}
+			adminMu.Unlock()
+
+			// Exercise the REAL offload store built during e.start().
+			if e.offloader == nil || e.offloader.Store() == nil {
+				t.Fatal("e.offloader.Store() is nil after start() with offload.enabled=true")
+			}
+			gen, err := e.offloader.Store().WriteObject(
+				context.Background(), bucketName, "spans/sovereign-obj",
+				"application/octet-stream", []byte("sovereign-payload"),
+			)
+			if err != nil {
+				t.Fatalf("unmocked offload WriteObject() failed: %v", err)
+			}
+			if gen != "42" {
+				t.Errorf("offload WriteObject() generation = %q, want 42", gen)
+			}
+			gcsMu.Lock()
+			if gcsGotHost != gcsHost {
+				t.Errorf("offload request Host = %q, want %q", gcsGotHost, gcsHost)
+			}
+			if gcsGotPath != "/upload/storage/v1/b/"+bucketName+"/o" {
+				t.Errorf("offload request Path = %q, want /upload/storage/v1/b/%s/o", gcsGotPath, bucketName)
+			}
+			if gcsGotAuth != "Bearer "+issuedToken {
+				t.Errorf("offload request Authorization = %q, want %q", gcsGotAuth, "Bearer "+issuedToken)
+			}
+			gcsMu.Unlock()
+
+			dialMu.Lock()
+			if !slices.Contains(dialAddrs, gcsHost+":443") {
+				t.Errorf("dialAddrs = %v, want sovereign GCS dial %s:443", dialAddrs, gcsHost)
+			}
+			for _, addr := range dialAddrs {
+				if strings.HasPrefix(addr, "storage.googleapis.com:") {
+					t.Errorf("sovereign offload leaked traffic to public %s", addr)
+				}
+			}
+			dialMu.Unlock()
+		})
+	}
 }

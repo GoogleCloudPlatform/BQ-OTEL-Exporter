@@ -212,6 +212,11 @@ type CredentialsConfig struct {
 	// or credentials.json is propagated automatically; conflicting YAML and
 	// embedded values fail startup.
 	UniverseDomain string `mapstructure:"universe_domain"`
+	// STSAudience is the target Security Token Service audience sent when
+	// exchanging tokens for gdch_service_account credentials. Required when
+	// using gdch_service_account credentials; ignored for other credential
+	// types.
+	STSAudience string `mapstructure:"sts_audience"`
 }
 
 // EndpointConfig overrides the service endpoints for emulator, Private Google
@@ -845,6 +850,9 @@ func (cfg *Config) validateCredentials() []error {
 			"credentials.impersonate_delegates requires credentials.impersonate_service_account"))
 	}
 	if _, err := validateUniverseDomain("credentials.universe_domain", c.UniverseDomain); err != nil {
+		errs = append(errs, err)
+	}
+	if err := validateSTSAudience("credentials.sts_audience", c.STSAudience); err != nil {
 		errs = append(errs, err)
 	}
 	return errs

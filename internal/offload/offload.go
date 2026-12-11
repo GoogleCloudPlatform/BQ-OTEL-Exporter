@@ -31,6 +31,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"google.golang.org/api/option"
+	"google.golang.org/api/option/internaloption"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
@@ -38,12 +39,13 @@ import (
 )
 
 const (
-	defaultPrefix         = "otel-offload"
-	defaultTimeout        = 10 * time.Second
-	defaultMaxConcurrency = 8
-	defaultGCSEndpoint    = "https://storage.googleapis.com"
-	gcsReadWriteScope     = "https://www.googleapis.com/auth/devstorage.read_write"
-	storageModeGCS        = "gcs_object_ref"
+	defaultPrefix              = "otel-offload"
+	defaultTimeout             = 10 * time.Second
+	defaultMaxConcurrency      = 8
+	defaultGCSEndpoint         = "https://storage.googleapis.com"
+	defaultGCSEndpointTemplate = "https://storage.UNIVERSE_DOMAIN"
+	gcsReadWriteScope          = "https://www.googleapis.com/auth/devstorage.read_write"
+	storageModeGCS             = "gcs_object_ref"
 )
 
 var (
@@ -231,7 +233,10 @@ type GCSBlobStore struct {
 // NewGCSBlobStore creates a GCSBlobStore configured with the provided client
 // options.
 func NewGCSBlobStore(ctx context.Context, opts ...option.ClientOption) (*GCSBlobStore, error) {
-	client, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{gcsReadWriteScope}, opts...)
+	allOpts := make([]option.ClientOption, 0, len(opts)+1)
+	allOpts = append(allOpts, internaloption.WithDefaultEndpointTemplate(defaultGCSEndpointTemplate))
+	allOpts = append(allOpts, opts...)
+	client, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{gcsReadWriteScope}, allOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("creating GCS HTTP client: %w", err)
 	}

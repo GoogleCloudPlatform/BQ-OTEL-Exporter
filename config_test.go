@@ -197,6 +197,7 @@ func TestLoadConfig(t *testing.T) {
 				cfg.Project = "my-project"
 				cfg.Dataset = "otel"
 				cfg.Credentials.File = "/path/to/service-account.json"
+				cfg.Credentials.STSAudience = "https://bigquery.gdch.example.invalid"
 				return cfg
 			}(),
 		},
