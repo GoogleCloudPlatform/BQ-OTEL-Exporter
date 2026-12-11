@@ -6480,6 +6480,32 @@ func TestDependabotAllowsIndirectOTelModules(t *testing.T) {
 	}
 }
 
+// TestDependabotConfiguresCooldown verifies that every Dependabot update entry
+// configures a release cooldown of at least 7 days so automated dependency PRs
+// wait out supply-chain and regression windows (matching zizmor's
+// dependabot-cooldown check).
+func TestDependabotConfiguresCooldown(t *testing.T) {
+	var doc struct {
+		Updates []struct {
+			PackageEcosystem string `yaml:"package-ecosystem"`
+			Cooldown         struct {
+				DefaultDays int `yaml:"default-days"`
+			} `yaml:"cooldown"`
+		} `yaml:"updates"`
+	}
+	if err := yaml.Unmarshal([]byte(testsupport.ReadRepoText(t, ".github/dependabot.yml")), &doc); err != nil {
+		t.Fatalf("parsing .github/dependabot.yml: %v", err)
+	}
+	if len(doc.Updates) == 0 {
+		t.Fatal(".github/dependabot.yml has no updates entries")
+	}
+	for i, u := range doc.Updates {
+		if u.Cooldown.DefaultDays < 7 {
+			t.Errorf("updates[%d] (%s) cooldown.default-days = %d, want >= 7", i, u.PackageEcosystem, u.Cooldown.DefaultDays)
+		}
+	}
+}
+
 // TestBenchFuzzWorkflowListsEveryFuzzTarget keeps the bounded fuzzing job in
 // .github/workflows/bench-fuzz.yml in step with the fuzz targets in the code.
 // `go test -fuzz` takes one target per run, so the job lists its targets one by
