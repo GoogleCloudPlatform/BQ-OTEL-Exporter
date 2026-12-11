@@ -157,6 +157,16 @@ healthCheck:
   enabled: true
   port: 13133
 
+# Collector internal self-telemetry metrics (Prometheus /metrics endpoint).
+# Explicitly binds 0.0.0.0:8888 inside the pod (overriding Collector v0.166.0's
+# localhost:8888 default) and exposes port 8888 on the Service so Prometheus,
+# Google Cloud Managed Service for Prometheus, and custom-metrics HPA adapters
+# can scrape pod metrics.
+telemetry:
+  metrics:
+    enabled: true
+    port: 8888
+
 # Per-pod persistent queue (StatefulSet with volumeClaimTemplates) for crash-replay
 # durability across multiple replicas. Required when autoscaling replicas > 1
 # with durable queue storage so pods do not contend on a single ReadWriteOnce PVC.

@@ -18,6 +18,16 @@ persistentQueue.mountPath is read through .Values only behind the guard below.
 {{- $quarantine := .Values.quarantine | default dict -}}
 {{- $redaction := .Values.redaction | default dict -}}
 {{- $healthCheck := .Values.healthCheck | default dict -}}
+{{- $telemetry := .Values.telemetry | default dict -}}
+{{- $telemetryMetrics := $telemetry.metrics | default dict -}}
+{{- $metricsEnabled := not (and (hasKey $telemetryMetrics "enabled") (eq (lower (printf "%v" $telemetryMetrics.enabled)) "false")) -}}
+{{- $metricsPort := 8888 -}}
+{{- if and (hasKey $telemetryMetrics "port") (ne (printf "%v" $telemetryMetrics.port) "<nil>") (ne (printf "%v" $telemetryMetrics.port) "") -}}
+{{- $metricsPort = int $telemetryMetrics.port -}}
+{{- end -}}
+{{- if and $metricsEnabled (or (le $metricsPort 0) (gt $metricsPort 65535)) -}}
+{{- fail (printf "telemetry.metrics.port (%d) must be a valid TCP port between 1 and 65535" $metricsPort) -}}
+{{- end -}}
 {{- $write := .Values.write | default dict -}}
 {{- $backpressure := $write.backpressure | default dict -}}
 {{- $sendingQueue := .Values.sendingQueue | default dict -}}
@@ -402,6 +412,17 @@ data:
       telemetry:
         logs:
           level: info
+        metrics:
+          {{- if $metricsEnabled }}
+          readers:
+            - pull:
+                exporter:
+                  prometheus:
+                    host: 0.0.0.0
+                    port: {{ $metricsPort }}
+          {{- else }}
+          level: none
+          {{- end }}
       pipelines:
         traces:
           receivers: [otlp]
