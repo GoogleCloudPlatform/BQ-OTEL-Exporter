@@ -1678,4 +1678,76 @@ func TestGCSBlobStoreUniverseDomainEndpointRouting(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("412 precondition failed follow-up metadata GET targets storage.<universe_domain>", func(t *testing.T) {
+		const (
+			wantHost = "storage.apis-tpclp.goog"
+			bucket   = "sovereign-bucket"
+			object   = "spans/2026-10-11/existing-obj"
+			payload  = "sovereign-existing-payload"
+		)
+		sum := md5.Sum([]byte(payload))
+		md5B64 := base64.StdEncoding.EncodeToString(sum[:])
+		wantMD5Hex := hex.EncodeToString(sum[:])
+
+		var postHost, getHost, getPath string
+		captureClient := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				switch {
+				case req.Method == http.MethodPost && req.URL.Path == "/upload/storage/v1/b/"+bucket+"/o":
+					postHost = req.URL.Host
+					return &http.Response{
+						StatusCode: http.StatusPreconditionFailed,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"error":{"code":412,"message":"Precondition Failed"}}`)),
+					}, nil
+				case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, "/storage/v1/b/"+bucket+"/o/"):
+					getHost = req.URL.Host
+					getPath = req.URL.Path
+					body := fmt.Sprintf(`{"generation":"55","size":"%d","contentType":"application/octet-stream","md5Hash":%q,"updated":"2026-10-11T12:00:00.123456Z"}`, len(payload), md5B64)
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(body)),
+					}, nil
+				default:
+					return &http.Response{
+						StatusCode: http.StatusNotFound,
+						Header:     http.Header{},
+						Body:       io.NopCloser(strings.NewReader("")),
+					}, nil
+				}
+			}),
+		}
+
+		store, err := NewGCSBlobStore(
+			context.Background(),
+			option.WithUniverseDomain("apis-tpclp.goog"),
+			option.WithHTTPClient(captureClient),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		meta, err := store.WriteObjectWithMetadata(context.Background(), bucket, object, "application/octet-stream", []byte(payload))
+		if err != nil {
+			t.Fatalf("WriteObjectWithMetadata() error = %v", err)
+		}
+		if postHost != wantHost {
+			t.Errorf("412 POST host = %q, want %q", postHost, wantHost)
+		}
+		if getHost != wantHost {
+			t.Errorf("412 follow-up GET host = %q, want %q", getHost, wantHost)
+		}
+		if getHost == "storage.googleapis.com" {
+			t.Error("412 follow-up metadata GET leaked to storage.googleapis.com")
+		}
+		if getPath != "/storage/v1/b/"+bucket+"/o/"+object {
+			t.Errorf("412 follow-up GET path = %q, want /storage/v1/b/%s/o/%s", getPath, bucket, object)
+		}
+		if meta.Version != "55" || meta.MD5Hex != wantMD5Hex || meta.UpdatedMicros == 0 {
+			t.Errorf("412 parsed metadata = %+v, want Version=55 MD5Hex=%s UpdatedMicros>0", meta, wantMD5Hex)
+		}
+	})
 }

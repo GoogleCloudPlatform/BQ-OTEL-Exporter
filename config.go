@@ -209,8 +209,8 @@ type CredentialsConfig struct {
 	// UniverseDomain overrides the Google Cloud universe domain (default
 	// "googleapis.com") for Sovereign Cloud / Trusted Partner Cloud
 	// deployments. When unset, any universe_domain embedded in credentials.file
-	// or credentials.json is propagated automatically; conflicting YAML and
-	// embedded values fail startup.
+	// or credentials.json is propagated automatically; conflicts with
+	// credentials.universe_domain or GOOGLE_CLOUD_UNIVERSE_DOMAIN fail startup.
 	UniverseDomain string `mapstructure:"universe_domain"`
 	// STSAudience is the target Security Token Service audience sent when
 	// exchanging tokens for gdch_service_account credentials. Required when

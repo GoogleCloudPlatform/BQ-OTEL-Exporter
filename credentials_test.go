@@ -668,6 +668,10 @@ func TestCredentialsGDCHFileAndJSONParity(t *testing.T) {
 			"https://sts.gdch.example.invalid/foo bar",
 			"https://sts.gdch.example.invalid\x00",
 			"https://sts.gdch.example.invalid\x7f",
+			"\u00a0https://sts.gdch.example.invalid",
+			"https://sts.gdch.example.invalid\u00a0",
+			"https://sts.gdch.example.invalid/\u00a0foo",
+			"https://sts.gdch.example.invalid/\u0085foo",
 		} {
 			cfg := validConfig()
 			cfg.Credentials.STSAudience = bad
@@ -679,6 +683,8 @@ func TestCredentialsGDCHFileAndJSONParity(t *testing.T) {
 }
 
 func TestCredentialsEmbeddedUniverseDomainPropagationAndConflict(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
 	const (
 		embeddedUniverse = "apis-tpclp.goog"
 		secretSentinel   = "sentinel-private-key-material-must-not-leak"
@@ -1004,6 +1010,13 @@ func TestCredentialsEmbeddedUniverseDomainPropagationAndConflict(t *testing.T) {
 			"apis-tpclp.goog\n",
 			"apis-\x00tpclp.goog",
 			"apis-\x7ftpclp.goog",
+			"\u00a0apis-tpclp.goog",
+			"apis-tpclp.goog\u00a0",
+			"apis-\u00a0tpclp.goog",
+			"apis-\u0085tpclp.goog",
+			"apis..tpclp.goog",
+			".apis-tpclp.goog",
+			"apis-tpclp.goog.",
 		}
 		for _, bad := range badDomains {
 			t.Run("yaml/"+bad, func(t *testing.T) {
@@ -1099,6 +1112,175 @@ func TestCredentialsEmbeddedUniverseDomainPropagationAndConflict(t *testing.T) {
 						t.Errorf("start() error = %q, want conflict explanation", err)
 					} else if strings.Contains(err.Error(), secretSentinel) {
 						t.Errorf("start() error leaked private key material: %q", err)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("GOOGLE_CLOUD_UNIVERSE_DOMAIN conflicts fail closed and matching succeeds", func(t *testing.T) {
+		publicSAWithEmbedded := `{
+			"type": "service_account",
+			"client_email": "writer@example-project.iam.gserviceaccount.com",
+			"private_key_id": "example-key-id",
+			"private_key": "` + secretSentinel + `",
+			"universe_domain": "googleapis.com"
+		}`
+		saWithoutEmbedded := `{
+			"type": "service_account",
+			"client_email": "writer@example-project.iam.gserviceaccount.com",
+			"private_key_id": "example-key-id",
+			"private_key": "` + secretSentinel + `"
+		}`
+
+		conflictCases := []struct {
+			name        string
+			envUniverse string
+			jsonPayload string
+		}{
+			{
+				name:        "sovereign env vs public embedded googleapis.com",
+				envUniverse: embeddedUniverse,
+				jsonPayload: publicSAWithEmbedded,
+			},
+			{
+				name:        "public env googleapis.com vs sovereign embedded",
+				envUniverse: "googleapis.com",
+				jsonPayload: credTemplates["service_account"],
+			},
+		}
+		for _, source := range []string{"file", "json"} {
+			for _, tc := range conflictCases {
+				t.Run("conflict/"+source+"/"+tc.name, func(t *testing.T) {
+					t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.envUniverse)
+					cfg := validConfig()
+					cfg.Credentials.UniverseDomain = ""
+					configureCred(t, cfg, source, tc.jsonPayload)
+					e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+
+					for _, item := range []struct {
+						name string
+						fn   func(context.Context) ([]option.ClientOption, error)
+					}{
+						{"metadata", e.metadataClientOptions},
+						{"writer", e.writerClientOptions},
+						{"offload", e.offloadClientOptions},
+					} {
+						_, err := item.fn(context.Background())
+						if err == nil {
+							t.Fatalf("%sClientOptions() error = nil, want GOOGLE_CLOUD_UNIVERSE_DOMAIN conflict", item.name)
+						}
+						if !strings.Contains(err.Error(), "GOOGLE_CLOUD_UNIVERSE_DOMAIN") ||
+							!strings.Contains(err.Error(), "conflicts with embedded universe_domain") {
+							t.Errorf("%sClientOptions() error = %q, want GOOGLE_CLOUD_UNIVERSE_DOMAIN conflict", item.name, err)
+						}
+						if strings.Contains(err.Error(), secretSentinel) {
+							t.Errorf("%sClientOptions() error leaked private key material", item.name)
+						}
+					}
+
+					if err := e.start(context.Background(), nil); err == nil {
+						t.Fatal("start() error = nil, want GOOGLE_CLOUD_UNIVERSE_DOMAIN conflict")
+					} else if !strings.Contains(err.Error(), "GOOGLE_CLOUD_UNIVERSE_DOMAIN") {
+						t.Errorf("start() error = %q, want GOOGLE_CLOUD_UNIVERSE_DOMAIN conflict", err)
+					} else if strings.Contains(err.Error(), secretSentinel) {
+						t.Errorf("start() error leaked private key material")
+					}
+				})
+			}
+
+			for _, envUD := range []string{embeddedUniverse, strings.ToUpper(embeddedUniverse)} {
+				t.Run("matching/"+source+"/"+envUD, func(t *testing.T) {
+					t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", envUD)
+					cfg := validConfig()
+					cfg.Credentials.UniverseDomain = ""
+					configureCred(t, cfg, source, credTemplates["service_account"])
+					e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+
+					opts, err := e.writerClientOptions(context.Background())
+					if err != nil {
+						t.Fatalf("writerClientOptions() error = %v", err)
+					}
+					got, ok := findUniverseDomainOption(opts)
+					if !ok || got != embeddedUniverse {
+						t.Errorf("writerClientOptions() universe_domain = (%q, %v), want exact embedded %q", got, ok, embeddedUniverse)
+					}
+				})
+			}
+
+			t.Run("env_preserved_when_key_omits_universe_domain/"+source, func(t *testing.T) {
+				t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", embeddedUniverse)
+				cfg := validConfig()
+				cfg.Credentials.UniverseDomain = ""
+				configureCred(t, cfg, source, saWithoutEmbedded)
+				e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+
+				opts, err := e.writerClientOptions(context.Background())
+				if err != nil {
+					t.Fatalf("writerClientOptions() error = %v", err)
+				}
+				if got, ok := findUniverseDomainOption(opts); ok {
+					t.Errorf("writerClientOptions() set explicit universe_domain %q when key omitted it; want unset so GOOGLE_CLOUD_UNIVERSE_DOMAIN stays active", got)
+				}
+			})
+
+			for _, badEnv := range []string{" apis-tpclp.goog", "apis..tpclp.goog", "evil.example/foo", "apis-\u00a0tpclp.goog"} {
+				t.Run("invalid_env/"+source+"/"+badEnv, func(t *testing.T) {
+					t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", badEnv)
+					cfg := validConfig()
+					cfg.Credentials.UniverseDomain = ""
+					configureCred(t, cfg, source, credTemplates["service_account"])
+					e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+					if _, err := e.writerClientOptions(context.Background()); err == nil {
+						t.Fatalf("writerClientOptions() accepted malformed GOOGLE_CLOUD_UNIVERSE_DOMAIN %q", badEnv)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("gdch_service_account omitting universe_domain fails fast at load time with zero STS requests", func(t *testing.T) {
+		var stsCalls atomic.Int32
+		stsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			stsCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		t.Cleanup(stsSrv.Close)
+
+		caCertPath := filepath.Join(t.TempDir(), "gdch-ca.pem")
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: stsSrv.Certificate().Raw})
+		if err := os.WriteFile(caCertPath, certPEM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gdchNoUniverse, _ := makeTestGDCHCredentials(t, stsSrv.URL+"/token", caCertPath, "")
+
+		for _, tc := range []struct {
+			name         string
+			yamlUniverse string
+			envUniverse  string
+		}{
+			{name: "yaml_sovereign_universe", yamlUniverse: embeddedUniverse},
+			{name: "env_sovereign_universe", envUniverse: embeddedUniverse},
+		} {
+			for _, source := range []string{"file", "json"} {
+				t.Run(tc.name+"/"+source, func(t *testing.T) {
+					stsCalls.Store(0)
+					t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.envUniverse)
+					cfg := validConfig()
+					cfg.Credentials.UniverseDomain = tc.yamlUniverse
+					cfg.Credentials.STSAudience = testSTSAudience
+					configureCred(t, cfg, source, gdchNoUniverse)
+
+					e := newSignalExporter(
+						component.TelemetrySettings{Logger: zap.NewNop()},
+						cfg, cfg.Traces.Table, schema.SpansTableSchema(),
+					)
+					err := e.start(context.Background(), nil)
+					if err == nil || !strings.Contains(err.Error(), "conflicts with configured universe_domain") {
+						t.Fatalf("start() error = %v, want load-time GDCH universe_domain conflict", err)
+					}
+					if got := stsCalls.Load(); got != 0 {
+						t.Errorf("STS server received %d calls, want 0 (must fail fast before live STS exchange)", got)
 					}
 				})
 			}

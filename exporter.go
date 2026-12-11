@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/auth/credentials"
@@ -232,7 +233,8 @@ func exporterInstance(res pcommon.Resource) string {
 
 // validateUniverseDomain verifies that a non-empty universe domain is a bare
 // host domain without URL-template injection characters ('/', '?', '#', ':',
-// '@', '\\'), leading/trailing whitespace, or ASCII whitespace/control bytes.
+// '@', '\\'), empty DNS labels (leading/trailing '.' or ".."), or Unicode
+// whitespace/control characters.
 func validateUniverseDomain(field, raw string) (string, error) {
 	if raw == "" {
 		return "", nil
@@ -240,9 +242,11 @@ func validateUniverseDomain(field, raw string) (string, error) {
 	if raw != strings.TrimSpace(raw) {
 		return "", fmt.Errorf("%s %q must not contain leading or trailing whitespace", field, raw)
 	}
-	for i := 0; i < len(raw); i++ {
-		c := raw[i]
-		if c <= 0x20 || c == 0x7f || c == '/' || c == '?' || c == '#' || c == ':' || c == '@' || c == '\\' {
+	if strings.HasPrefix(raw, ".") || strings.HasSuffix(raw, ".") || strings.Contains(raw, "..") {
+		return "", fmt.Errorf("%s %q must not contain empty DNS labels", field, raw)
+	}
+	for _, r := range raw {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r == '/' || r == '?' || r == '#' || r == ':' || r == '@' || r == '\\' {
 			return "", fmt.Errorf(
 				"%s %q must be a bare host domain without scheme, path, query, credentials, or whitespace",
 				field, raw,
@@ -253,7 +257,7 @@ func validateUniverseDomain(field, raw string) (string, error) {
 }
 
 // validateSTSAudience verifies that a non-empty STS audience has no
-// leading/trailing whitespace or ASCII whitespace/control characters.
+// leading/trailing whitespace or Unicode whitespace/control characters.
 func validateSTSAudience(field, raw string) error {
 	if raw == "" {
 		return nil
@@ -261,8 +265,8 @@ func validateSTSAudience(field, raw string) error {
 	if raw != strings.TrimSpace(raw) {
 		return fmt.Errorf("%s must not contain leading or trailing whitespace", field)
 	}
-	for i := 0; i < len(raw); i++ {
-		if raw[i] <= 0x20 || raw[i] == 0x7f {
+	for _, r := range raw {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
 			return fmt.Errorf("%s must not contain whitespace or control characters", field)
 		}
 	}
@@ -270,31 +274,54 @@ func validateSTSAudience(field, raw string) error {
 }
 
 // resolveCredentialsUniverseDomain combines an optional YAML
-// credentials.universe_domain override with an optional universe_domain field
-// embedded in credential JSON or a credentials file. When both are set and
-// differ (case-insensitively), it fails closed rather than silently choosing
-// one. When an embedded value is present and matches, it returns jsonU verbatim
-// so case-sensitive ValidateUniverseDomain checks in cloud.google.com/go/auth
-// match credential types that preserve f.UniverseDomain verbatim.
-func resolveCredentialsUniverseDomain(cfgUniverse, jsonUniverse string) (string, error) {
+// credentials.universe_domain override (or GOOGLE_CLOUD_UNIVERSE_DOMAIN when
+// YAML is unset) with an optional universe_domain field embedded in credential
+// JSON or a credentials file. When both are set and differ (case-insensitively),
+// it fails closed rather than silently overriding the configured or ambient
+// universe domain. When an embedded value is present and matches, it returns
+// jsonU verbatim so case-sensitive ValidateUniverseDomain checks in
+// cloud.google.com/go/auth match credential types that preserve f.UniverseDomain
+// verbatim. When YAML is unset, GOOGLE_CLOUD_UNIVERSE_DOMAIN is set, and the
+// credential omits universe_domain, effective is left empty so google.golang.org/api
+// preserves GOOGLE_CLOUD_UNIVERSE_DOMAIN fail-closed validation.
+func resolveCredentialsUniverseDomain(cfgUniverse, jsonUniverse string) (effective, envU string, err error) {
 	cfgU, err := validateUniverseDomain("credentials.universe_domain", cfgUniverse)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	jsonU, err := validateUniverseDomain("embedded universe_domain", jsonUniverse)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	if cfgU != "" && jsonU != "" && !strings.EqualFold(cfgU, jsonU) {
-		return "", fmt.Errorf(
-			"credentials.universe_domain %q conflicts with embedded universe_domain %q in credentials",
-			cfgU, jsonU,
-		)
+	if cfgU != "" {
+		if jsonU != "" && !strings.EqualFold(cfgU, jsonU) {
+			return "", "", fmt.Errorf(
+				"credentials.universe_domain %q conflicts with embedded universe_domain %q in credentials",
+				cfgU, jsonU,
+			)
+		}
+		if jsonU != "" {
+			return jsonU, "", nil
+		}
+		return cfgU, "", nil
 	}
-	if jsonU != "" {
-		return jsonU, nil
+	envU, err = validateUniverseDomain("GOOGLE_CLOUD_UNIVERSE_DOMAIN", os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN"))
+	if err != nil {
+		return "", "", err
 	}
-	return cfgU, nil
+	if envU != "" {
+		if jsonU != "" {
+			if !strings.EqualFold(envU, jsonU) {
+				return "", "", fmt.Errorf(
+					"GOOGLE_CLOUD_UNIVERSE_DOMAIN %q conflicts with embedded universe_domain %q in credentials",
+					envU, jsonU,
+				)
+			}
+			return jsonU, envU, nil
+		}
+		return "", envU, nil
+	}
+	return jsonU, "", nil
 }
 
 type validatedCredentials struct {
@@ -347,7 +374,7 @@ func validateAndLoadCredentialsJSON(
 			source, header.Type, credentialFileTypes,
 		)
 	}
-	effectiveUniverse, err := resolveCredentialsUniverseDomain(universeDomain, header.UniverseDomain)
+	effectiveUniverse, envUniverse, err := resolveCredentialsUniverseDomain(universeDomain, header.UniverseDomain)
 	if err != nil {
 		return validatedCredentials{}, err
 	}
@@ -372,6 +399,26 @@ func validateAndLoadCredentialsJSON(
 		)
 		if err != nil {
 			return validatedCredentials{}, err
+		}
+		// GDCHServiceAccount stores f.UniverseDomain via StaticCredentialsProperty,
+		// so creds.UniverseDomain(ctx) is purely local (no network RPC). Fail fast
+		// before any live STS token exchange when the credential's universe_domain
+		// does not match the configured or ambient universe domain.
+		expectedUniverse := effectiveUniverse
+		if expectedUniverse == "" {
+			expectedUniverse = envUniverse
+		}
+		if expectedUniverse != "" {
+			credUD, udErr := creds.UniverseDomain(ctx)
+			if udErr != nil {
+				return validatedCredentials{}, udErr
+			}
+			if !strings.EqualFold(credUD, expectedUniverse) {
+				return validatedCredentials{}, fmt.Errorf(
+					"gdch_service_account credential universe_domain %q conflicts with configured universe_domain %q",
+					credUD, expectedUniverse,
+				)
+			}
 		}
 		return validatedCredentials{
 			credType:       credType,
