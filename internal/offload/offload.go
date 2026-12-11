@@ -967,15 +967,19 @@ func (o *Offloader) upload(
 	md5Hex := hex.EncodeToString(md5Sum[:])
 	datePart := o.now().UTC().Format("2006-01-02")
 
-	uploadDeadline := time.Now().Add(o.timeout)
-	if dl, ok := ctx.Deadline(); ok {
-		if time.Until(dl) <= 0 {
-			return transform.PayloadRef{}, context.DeadlineExceeded
-		}
-		if dl.Before(uploadDeadline) {
-			uploadDeadline = dl
-		}
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= 0 {
+		return transform.PayloadRef{}, context.DeadlineExceeded
 	}
+	timeout := o.timeout
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+	// Bound the shared leader upload by o.timeout rather than the first
+	// waiter's deadline so coalesced followers with longer deadlines are not
+	// failed when waiter 1 times out early. When no BatchUploadCache is in ctx,
+	// DoMeta passes ctx directly as leaderCtx, so context.WithDeadline still
+	// honors the caller's tighter deadline.
+	uploadDeadline := time.Now().Add(timeout)
 
 	for {
 		attemptExt := ext
