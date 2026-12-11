@@ -6429,6 +6429,57 @@ func TestDependabotCombinesDockerEntries(t *testing.T) {
 	}
 }
 
+// TestDependabotAllowsIndirectOTelModules verifies that the gomod Dependabot
+// entry allows direct dependencies plus indirect go.opentelemetry.io/otel/*
+// modules and groups them under opentelemetry so indirect OTel SDK/exporter
+// modules do not lag behind direct OTel minor bumps.
+func TestDependabotAllowsIndirectOTelModules(t *testing.T) {
+	var doc struct {
+		Updates []struct {
+			PackageEcosystem string `yaml:"package-ecosystem"`
+			Allow            []struct {
+				DependencyName string `yaml:"dependency-name"`
+				DependencyType string `yaml:"dependency-type"`
+			} `yaml:"allow"`
+			Groups map[string]struct {
+				Patterns []string `yaml:"patterns"`
+			} `yaml:"groups"`
+		} `yaml:"updates"`
+	}
+	if err := yaml.Unmarshal([]byte(testsupport.ReadRepoText(t, ".github/dependabot.yml")), &doc); err != nil {
+		t.Fatalf("parsing .github/dependabot.yml: %v", err)
+	}
+	var foundGomod bool
+	for _, u := range doc.Updates {
+		if u.PackageEcosystem != "gomod" {
+			continue
+		}
+		foundGomod = true
+		var hasDirect, hasIndirectOTel bool
+		for _, a := range u.Allow {
+			if a.DependencyName == "" && a.DependencyType == "direct" {
+				hasDirect = true
+			}
+			if a.DependencyName == "go.opentelemetry.io/otel/*" && a.DependencyType == "indirect" {
+				hasIndirectOTel = true
+			}
+		}
+		if !hasDirect {
+			t.Error("gomod dependabot allow list missing {dependency-type: direct}")
+		}
+		if !hasIndirectOTel {
+			t.Error("gomod dependabot allow list missing {dependency-name: go.opentelemetry.io/otel/*, dependency-type: indirect}")
+		}
+		otelGroup, ok := u.Groups["opentelemetry"]
+		if !ok || !slices.Contains(otelGroup.Patterns, "go.opentelemetry.io/*") {
+			t.Errorf("gomod dependabot opentelemetry group patterns = %v, want go.opentelemetry.io/*", otelGroup.Patterns)
+		}
+	}
+	if !foundGomod {
+		t.Fatal(".github/dependabot.yml missing gomod entry")
+	}
+}
+
 // TestBenchFuzzWorkflowListsEveryFuzzTarget keeps the bounded fuzzing job in
 // .github/workflows/bench-fuzz.yml in step with the fuzz targets in the code.
 // `go test -fuzz` takes one target per run, so the job lists its targets one by

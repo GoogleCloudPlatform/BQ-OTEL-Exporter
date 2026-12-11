@@ -12185,7 +12185,7 @@ cp "$file" "$RELEASE_TEST_DIR/predicates/${mode}-${subject##*@}.json"`,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script)
+	cmd := newBoundedBashCommand(ctx, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script)
 	cmd.Dir = dir
 	cmd.Env = cleanBashEnv(
 		"PATH="+filepath.Join(dir, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"),
@@ -12193,6 +12193,9 @@ cp "$file" "$RELEASE_TEST_DIR/predicates/${mode}-${subject##*@}.json"`,
 		"DIGEST=sha256:"+strings.Repeat("c", 64),
 	)
 	if output, err := cmd.CombinedOutput(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("SBOM script timed out: %w (%w): %s", ctxErr, err, output)
+		}
 		return fmt.Errorf("SBOM script failed: %w: %s", err, output)
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, "commands"))
@@ -13601,7 +13604,7 @@ func runWorkflowBashScript(t *testing.T, script string, opts exitGateReplayOpts,
 
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "bash", "--noprofile", "--norc", "-c", script)
+	cmd := newBoundedBashCommand(ctx, "--noprofile", "--norc", "-c", script)
 	cmd.Dir = dir
 	cmd.Env = cleanBashEnv(extraEnv...)
 	combined, err := cmd.CombinedOutput()
@@ -13614,7 +13617,11 @@ func runWorkflowBashScript(t *testing.T, script string, opts exitGateReplayOpts,
 		ghCalls:     readTabLog(t, ghLogPath),
 	}
 	if err != nil {
-		res.err = fmt.Errorf("%w: %s", err, combined)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			res.err = fmt.Errorf("%w (%w): %s", ctxErr, err, combined)
+		} else {
+			res.err = fmt.Errorf("%w: %s", err, combined)
+		}
 	}
 	if raw, rerr := os.ReadFile(filepath.Join(dir, "gcloud.log")); rerr == nil {
 		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
@@ -14968,7 +14975,7 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 		execVerify := func(tag, refFull, forceResubmit string) error {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, "bash", "--noprofile", "--norc", "-c", verifyRefStep.Run)
+			cmd := newBoundedBashCommand(ctx, "--noprofile", "--norc", "-c", verifyRefStep.Run)
 			cmd.Dir = repoDir
 			cmd.Env = cleanBashEnv(
 				"GIT_CONFIG_GLOBAL=/dev/null",
@@ -14979,6 +14986,9 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 			)
 			out, err := cmd.CombinedOutput()
 			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return fmt.Errorf("%w (%w): %s", ctxErr, err, out)
+				}
 				return fmt.Errorf("%w: %s", err, out)
 			}
 			return nil
@@ -17811,10 +17821,15 @@ func replayPromoteLatestFull(t *testing.T, script string, opts promoteLatestRepl
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script)
+	cmd := newBoundedBashCommand(ctx, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script)
 	cmd.Dir = repoDir
 	cmd.Env = cleanBashEnv(extraEnv...)
 	out, err := cmd.CombinedOutput()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = fmt.Errorf("%w (%w)", ctxErr, err)
+		}
+	}
 	return promoteLatestReplayResult{
 		out:         string(out),
 		dockerCalls: readTabLog(t, dockerLogPath),
