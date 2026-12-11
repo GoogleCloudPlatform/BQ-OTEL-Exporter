@@ -4,6 +4,20 @@
 name: Contrib Gate Verification
 
 on:
+  pull_request:
+    paths:
+      - 'go.mod'
+      - 'go.sum'
+      - 'metadata.yaml'
+      - '*.go'
+      - 'internal/**'
+      - 'tools/internal/contribcheck/**'
+      - 'docs/upstream/**'
+      - 'scripts/verify_contrib_gates.sh'
+      - '.github/workflows/contrib-verify.yml'
+  schedule:
+    # Weekly non-blocking compatibility sweep against floating opentelemetry-collector-contrib main.
+    - cron: '17 7 * * 1'
   workflow_dispatch:
     inputs:
       contrib_sha:
@@ -25,9 +39,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify-contrib-gates:
     name: Verify staged contrib PR 1-3 gates
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     defaults:
@@ -36,6 +55,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
@@ -58,4 +79,90 @@ jobs:
         with:
           name: contrib-verify-logs
           path: ${{ runner.temp }}/contrib-verify-logs
+          if-no-files-found: error
+
+  verify-contrib-gates-pr:
+    name: Verify staged contrib PR 1-3 gates (pinned)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27.4'
+          cache: true
+
+      - name: Run staged contrib gates against pinned CONTRIB_SHA
+        env:
+          CONTRIB_SHA: 'e70e729ba001613ee170c5afb025d51546416b20'
+          LIBRARY_VERSION: 'v0.2.0'
+          USE_LOCAL_CHECKOUT: 'true'
+          WORK_DIR: ${{ runner.temp }}/contrib-verify-pr
+          LOG_DIR: ${{ runner.temp }}/contrib-verify-pr-logs
+        run: ./scripts/verify_contrib_gates.sh
+
+      - name: Upload per-gate logs and summary
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: contrib-verify-pr-logs
+          path: ${{ runner.temp }}/contrib-verify-pr-logs
+          if-no-files-found: error
+
+  verify-contrib-floating-main:
+    name: Verify staged contrib PR 1-3 gates (floating main, non-blocking)
+    if: github.event_name == 'schedule'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27.4'
+          cache: true
+
+      - name: Resolve floating opentelemetry-collector-contrib main SHA
+        id: resolve-main
+        run: |
+          set -euo pipefail
+          sha="$(git ls-remote --heads https://github.com/open-telemetry/opentelemetry-collector-contrib.git refs/heads/main | awk 'NR==1 {print $1}')"
+          if [[ ! "${sha}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: failed to resolve 40-char opentelemetry-collector-contrib main SHA (got ${sha:-empty})" >&2
+            exit 1
+          fi
+          printf 'contrib_sha=%s\n' "${sha}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run staged contrib gates against floating main
+        env:
+          CONTRIB_SHA: ${{ steps.resolve-main.outputs.contrib_sha }}
+          LIBRARY_VERSION: 'v0.2.0'
+          USE_LOCAL_CHECKOUT: 'true'
+          WORK_DIR: ${{ runner.temp }}/contrib-verify-floating
+          LOG_DIR: ${{ runner.temp }}/contrib-verify-floating-logs
+        run: ./scripts/verify_contrib_gates.sh
+
+      - name: Upload per-gate logs and summary
+        if: always() && steps.resolve-main.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: contrib-verify-floating-main-logs
+          path: ${{ runner.temp }}/contrib-verify-floating-logs
           if-no-files-found: error
