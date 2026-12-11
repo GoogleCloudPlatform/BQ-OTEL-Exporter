@@ -21,6 +21,7 @@ import (
 )
 
 func TestAccessLogsGeneratorShapeAndToggles(t *testing.T) {
+	t.Parallel()
 	t.Run("default access-logs is trace-less with 12 resource attrs and no insertId", func(t *testing.T) {
 		g1 := NewGenerator(GeneratorConfig{
 			WorkloadProfile: WorkloadProfileAccessLogs,
@@ -124,6 +125,7 @@ func TestAccessLogsGeneratorShapeAndToggles(t *testing.T) {
 }
 
 func TestNormalizeSoakAndProfileValidation(t *testing.T) {
+	t.Parallel()
 	soakCfg := RunnerConfig{
 		WorkloadProfile: WorkloadProfileAccessLogs,
 		Soak:            true,
@@ -305,6 +307,7 @@ func TestByteAccountingAndWarmupDiscard(t *testing.T) {
 }
 
 func TestPopulateLiveTableStorage(t *testing.T) {
+	t.Parallel()
 	var (
 		activePhysResp     = "450000"
 		longTermPhysResp   = "0"
@@ -437,6 +440,7 @@ func TestPopulateLiveTableStorage(t *testing.T) {
 }
 
 func TestWarmupPhaseLocalEventTimesAndDisjointIdentities(t *testing.T) {
+	t.Parallel()
 	baseTime := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
 
 	assertPhaseLocalWindow := func(t *testing.T, label string, ts time.Time) {
