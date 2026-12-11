@@ -1004,6 +1004,8 @@ func TestGeneratorAllSevenFrameworksAndMCP(t *testing.T) {
 }
 
 func TestRunBQFakeAllSignalsAndRedaction(t *testing.T) {
+	// Safe in parallel: asserts only positive counters across the 250ms window,
+	// with no wall-clock rate or arrival-spread threshold.
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -1071,6 +1073,8 @@ func TestRunBQFakeAllSignalsAndRedaction(t *testing.T) {
 }
 
 func TestRunBQFakeBackpressureAndLocalOffload(t *testing.T) {
+	// Safe in parallel: asserts only non-zero offload, backpressure, and retry
+	// counts under deterministic simulated faults (no wall-clock rate threshold).
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -1162,6 +1166,7 @@ func TestRunBQFakeBackpressureAndLocalOffload(t *testing.T) {
 }
 
 func TestRunMultiWorkerFaultsSurviveCrossWorkerCompletion(t *testing.T) {
+	// Safe in parallel: bounded by deterministic maxBatches=4 and a 20s timeout.
 	t.Parallel()
 	// With Workers > 1 and local offload latency between EnqueueFault and
 	// AppendRows, one worker can overtake another, pop its FaultDelayedAck, and
@@ -1214,6 +1219,8 @@ func TestRunMultiWorkerFaultsSurviveCrossWorkerCompletion(t *testing.T) {
 }
 
 func TestRunPerBatchCallTimeoutDoesNotExitWorker(t *testing.T) {
+	// Safe in parallel: bounded by maxBatches=4 with 300ms CallTimeout vs 900ms
+	// SimulateAckDelay (3x margin) and zero delay on non-faulted batches.
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -1271,6 +1278,8 @@ func TestRunPerBatchCallTimeoutDoesNotExitWorker(t *testing.T) {
 }
 
 func TestRunUniquePayloadsAndZeroAckErrors(t *testing.T) {
+	// Safe in parallel: uses wide duration/timeout margins and asserts
+	// deterministic dedup, rejection, and parent-cancellation outcomes.
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -1343,6 +1352,8 @@ func TestRunUniquePayloadsAndZeroAckErrors(t *testing.T) {
 }
 
 func TestRunStreamPoolSweepAndValidation(t *testing.T) {
+	// Safe in parallel: asserts only sweep shape and Normalize() validation,
+	// with no wall-clock rate bounds.
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
