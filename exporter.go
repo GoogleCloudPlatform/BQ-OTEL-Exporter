@@ -83,6 +83,7 @@ type rowEncoder interface {
 type signalExporter struct {
 	cfg          *Config
 	table        string
+	signal       string
 	buildVersion string
 	logger       *zap.Logger
 	tel          *metadata.Telemetry
@@ -130,9 +131,11 @@ func newSignalExporter(
 	tableSchema *storagepb.TableSchema,
 ) *signalExporter {
 	logConfigDeprecations(set.Logger, cfg)
+	signal := signalForSchema(tableSchema)
 	se := &signalExporter{
 		cfg:    cfg,
 		table:  table,
+		signal: signal,
 		logger: set.Logger,
 		schema: tableSchema,
 		opts: transform.Options{
@@ -147,7 +150,6 @@ func newSignalExporter(
 			MaxQuarantinePayloadBytes: cfg.Quarantine.MaxRawPayloadBytes,
 		},
 	}
-	signal := signalForSchema(tableSchema)
 	if cfg.Offload.Enabled {
 		off, err := offload.New(nil, offload.Options{
 			Bucket:         cfg.Offload.Bucket,
@@ -164,11 +166,11 @@ func newSignalExporter(
 				}
 				ctx := context.Background()
 				if payloads > 0 {
-					se.tel.RecordOffloadedPayloads(ctx, payloads)
-					se.tel.RecordOffloadedBytes(ctx, bytes)
+					se.tel.RecordOffloadedPayloads(ctx, signal, payloads)
+					se.tel.RecordOffloadedBytes(ctx, signal, bytes)
 				}
 				if errClass != "" {
-					se.tel.RecordOffloadError(ctx, errClass, 1)
+					se.tel.RecordOffloadError(ctx, signal, errClass, 1)
 				}
 			},
 			OnDedupHit: func() {
@@ -202,6 +204,15 @@ func newSignalExporter(
 		}
 	}
 	return se
+}
+
+// signalName returns the bounded self-telemetry signal label for e, falling
+// back to e.schema when a test constructs signalExporter directly.
+func (e *signalExporter) signalName() string {
+	if e.signal != "" {
+		return e.signal
+	}
+	return signalForSchema(e.schema)
 }
 
 // signalForSchema names the signal an exporter instance serves for the
@@ -637,7 +648,7 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 	}
 	e.enc = enc
 
-	signal := signalForSchema(e.schema)
+	signal := e.signalName()
 	var bp *bqi.BackpressureController
 	if e.cfg.Write.Backpressure.Enabled {
 		bp = bqi.NewBackpressureController(bqi.BackpressureOptions{
@@ -665,7 +676,7 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 		MaxInflightBytes:    e.cfg.Write.MaxInflightBytes,
 		StreamPoolSize:      e.cfg.Write.StreamPoolSize,
 		TraceID:             e.clientAgent(),
-		Observer:            newWriterObserver(e.tel),
+		Observer:            newWriterObserver(e.tel, signal, metadata.StreamRolePrimary),
 		Backpressure:        bp,
 		Multiplexed:         &multiplexed,
 	})
@@ -699,7 +710,7 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 			MaxInflightRequests: e.cfg.Write.MaxInflightRequests,
 			MaxInflightBytes:    e.cfg.Write.MaxInflightBytes,
 			TraceID:             e.clientAgent(),
-			Observer:            newWriterObserver(e.tel),
+			Observer:            newWriterObserver(e.tel, signal, metadata.StreamRoleQuarantine),
 			Multiplexed:         &multiplexed,
 		})
 		startedFields = append(startedFields, zap.String("quarantine", e.quarantineTableID()))
@@ -805,11 +816,12 @@ func (e *signalExporter) encodeRows(
 ) (encoded [][]byte, keptIndex []int, drops []transform.QuarantineEntry) {
 	encoded = make([][]byte, 0, len(rows))
 	keptIndex = make([]int, 0, len(rows))
+	signal := e.signalName()
 
 	for i, row := range rows {
 		b, err := e.enc.Encode(row)
 		if err != nil {
-			e.tel.RecordRejected(ctx, string(transform.ReasonSerialization), 1)
+			e.tel.RecordRejected(ctx, signal, string(transform.ReasonSerialization), 1)
 			e.logger.Debug("dropping row that failed serialization",
 				diag.Rejection(e.tableID(), opID, i, string(transform.ReasonSerialization), "unknown", 0, 0)...)
 			drops = append(drops, transform.QuarantineEntry{
@@ -819,7 +831,7 @@ func (e *signalExporter) encodeRows(
 			continue
 		}
 		if len(b) > e.cfg.Write.MaxRowBytes {
-			e.tel.RecordRejected(ctx, string(transform.ReasonRowBytes), 1)
+			e.tel.RecordRejected(ctx, signal, string(transform.ReasonRowBytes), 1)
 			e.logger.Debug("dropping oversized row",
 				diag.Rejection(e.tableID(), opID, i, string(transform.ReasonRowBytes), "unknown",
 					e.cfg.Write.MaxRowBytes, len(b))...)
@@ -840,8 +852,9 @@ func (e *signalExporter) encodeRows(
 // recordRejections counts and logs records the transform stage dropped for
 // violating the table contract or breaching a structural limit.
 func (e *signalExporter) recordRejections(ctx context.Context, rejects []transform.Rejection, opID string) {
+	signal := e.signalName()
 	for _, r := range rejects {
-		e.tel.RecordRejected(ctx, string(r.Reason), 1)
+		e.tel.RecordRejected(ctx, signal, string(r.Reason), 1)
 		e.logger.Debug("dropping record that violated the table contract or breached a structural limit",
 			diag.Rejection(e.tableID(), opID, r.Index, string(r.Reason), r.FieldPath, r.Limit, r.Actual)...)
 	}
@@ -850,8 +863,9 @@ func (e *signalExporter) recordRejections(ctx context.Context, rejects []transfo
 // recordEncodeDrops counts and logs rows the streaming encoder dropped for
 // failing serialization or exceeding Write.MaxRowBytes.
 func (e *signalExporter) recordEncodeDrops(ctx context.Context, drops []transform.QuarantineEntry, opID string) {
+	signal := e.signalName()
 	for _, d := range drops {
-		e.tel.RecordRejected(ctx, string(d.Reason), 1)
+		e.tel.RecordRejected(ctx, signal, string(d.Reason), 1)
 		if d.Reason == transform.ReasonRowBytes {
 			e.logger.Debug("dropping oversized row",
 				diag.Rejection(e.tableID(), opID, d.Index, string(transform.ReasonRowBytes), "unknown",
@@ -889,14 +903,15 @@ func (e *signalExporter) appendEncoded(
 		return appendDecision{}
 	}
 
+	signal := e.signalName()
 	var totalBytes int64
 	for _, b := range encoded {
 		totalBytes += int64(len(b))
 	}
-	e.tel.RecordAppendBytes(ctx, totalBytes)
+	e.tel.RecordAppendBytes(ctx, signal, totalBytes)
 
 	out := e.writer.Append(ctx, encoded)
-	e.tel.RecordAcknowledged(ctx, out.AcknowledgedRows)
+	e.tel.RecordAcknowledged(ctx, signal, out.AcknowledgedRows)
 
 	invalid := make(map[int]bool, len(out.RowErrors))
 	var rowErrors []transform.QuarantineEntry
@@ -913,7 +928,7 @@ func (e *signalExporter) appendEncoded(
 			Rejection: transform.Rejection{Index: keptIndex[pos], Reason: transform.ReasonRowError},
 			Detail:    rowErrorDetail(re),
 		})
-		e.tel.RecordRejected(ctx, string(transform.ReasonRowError), 1)
+		e.tel.RecordRejected(ctx, signal, string(transform.ReasonRowError), 1)
 		e.logger.Debug("service rejected a row",
 			diag.RowError(e.tableID(), opID, re.Index, re.Code, re.Message)...)
 	}
@@ -932,11 +947,11 @@ func (e *signalExporter) appendEncoded(
 			// The append may have been applied. Replaying can duplicate,
 			// which the at-least-once contract permits and the dedup SQL
 			// resolves.
-			e.tel.RecordUncertainAckReplay(ctx)
-			e.tel.RecordRetry(ctx, v.Label)
+			e.tel.RecordUncertainAckReplay(ctx, signal)
+			e.tel.RecordRetry(ctx, signal, v.Label)
 			componentstatus.ReportStatus(e.host, componentstatus.NewRecoverableErrorEvent(out.Err))
 		case v.Class == bqi.Retryable || v.StreamRecreate:
-			e.tel.RecordRetry(ctx, v.Label)
+			e.tel.RecordRetry(ctx, signal, v.Label)
 			componentstatus.ReportStatus(e.host, componentstatus.NewRecoverableErrorEvent(out.Err))
 		case v.Class == bqi.Permanent:
 			componentstatus.ReportStatus(e.host, componentstatus.NewPermanentErrorEvent(out.Err))
@@ -964,7 +979,7 @@ func (e *signalExporter) appendEncoded(
 		// unacknowledged rows on a freshly opened stream.
 		if v.Class == bqi.Permanent && !v.StreamRecreate && len(out.RowErrors) == 0 {
 			if len(retryable) > 0 {
-				e.tel.RecordRejected(ctx, string(transform.ReasonRequestPermanent), len(retryable))
+				e.tel.RecordRejected(ctx, signal, string(transform.ReasonRequestPermanent), len(retryable))
 				detail := v.Label + ": " + out.Err.Error()
 				for _, origIdx := range retryable {
 					rowErrors = append(rowErrors, transform.QuarantineEntry{
@@ -1026,12 +1041,13 @@ func (e *signalExporter) mergeOutcomeWithOffloadFailures(
 		return decision, nil
 	}
 
+	signal := e.signalName()
 	var retryableIndices []int
 	var retryableErr error
 	for _, f := range failures {
 		if offload.IsPermanentOffloadError(f.err) {
 			errCode, _ := offload.ClassifyOffloadError(f.err)
-			e.tel.RecordRejected(ctx, string(transform.ReasonOffloadPermanent), 1)
+			e.tel.RecordRejected(ctx, signal, string(transform.ReasonOffloadPermanent), 1)
 			e.logger.Warn("dropping record due to permanent payload offload error",
 				append(diag.Fields(e.tableID(), opID),
 					zap.Int("index", f.index),
@@ -1171,6 +1187,7 @@ func (e *signalExporter) writeQuarantine(
 	ctx context.Context, entries []transform.QuarantineEntry, rows []transform.Row, opID string,
 ) {
 	if unbuilt := len(entries) - len(rows); unbuilt > 0 {
+		signal := e.signalName()
 		missing := make(map[string]int, len(entries))
 		for _, entry := range entries {
 			missing[quarantineReasonLabel(entry.Reason)]++
@@ -1179,7 +1196,7 @@ func (e *signalExporter) writeQuarantine(
 			missing[quarantineRowReason(row)]--
 		}
 		for _, reason := range slices.Sorted(maps.Keys(missing)) {
-			e.tel.RecordQuarantineFailed(ctx, reason, missing[reason])
+			e.tel.RecordQuarantineFailed(ctx, signal, reason, missing[reason])
 		}
 		e.logger.Warn("quarantine budget exhausted; unwritten quarantine rows are dropped",
 			append(diag.Fields(e.quarantineTableID(), opID), zap.Int("rows", unbuilt))...)
@@ -1199,8 +1216,9 @@ func (e *signalExporter) quarantineRowsDropped(ctx context.Context, rows []trans
 	if len(rows) == 0 {
 		return
 	}
+	signal := e.signalName()
 	for _, row := range rows {
-		e.tel.RecordQuarantineFailed(ctx, quarantineRowReason(row), 1)
+		e.tel.RecordQuarantineFailed(ctx, signal, quarantineRowReason(row), 1)
 	}
 	e.logger.Warn("quarantine budget exhausted; unwritten quarantine rows are dropped",
 		append(diag.Fields(e.quarantineTableID(), opID), zap.Int("rows", len(rows)))...)
@@ -1220,6 +1238,7 @@ func (e *signalExporter) quarantineRows(ctx context.Context, rows []transform.Ro
 		e.quarantineRowsDropped(ctx, rows, opID)
 		return
 	}
+	signal := e.signalName()
 	qid := e.quarantineTableID()
 	encoded := make([][]byte, 0, len(rows))
 	encodedReasons := make([]string, 0, len(rows))
@@ -1231,13 +1250,13 @@ func (e *signalExporter) quarantineRows(ctx context.Context, rows []transform.Ro
 		}
 		b, err := e.quarantineEnc.Encode(row)
 		if err != nil {
-			e.tel.RecordQuarantineFailed(ctx, string(transform.ReasonSerialization), 1)
+			e.tel.RecordQuarantineFailed(ctx, signal, string(transform.ReasonSerialization), 1)
 			e.logger.Debug("dropping quarantine row that failed serialization",
 				diag.Rejection(qid, opID, i, string(transform.ReasonSerialization), "unknown", 0, 0)...)
 			continue
 		}
 		if len(b) > e.cfg.Write.MaxRowBytes {
-			e.tel.RecordQuarantineFailed(ctx, string(transform.ReasonRowBytes), 1)
+			e.tel.RecordQuarantineFailed(ctx, signal, string(transform.ReasonRowBytes), 1)
 			e.logger.Debug("dropping oversized quarantine row",
 				diag.Rejection(qid, opID, i, string(transform.ReasonRowBytes), "unknown",
 					e.cfg.Write.MaxRowBytes, len(b))...)
@@ -1272,9 +1291,9 @@ func (e *signalExporter) quarantineRows(ctx context.Context, rows []transform.Ro
 	for pos, reason := range encodedReasons {
 		acked := !invalid[pos] && (out.IsAcked(pos) || (len(out.AckedRanges) == 0 && out.Err == nil && len(out.RowErrors) == 0 && out.AcknowledgedRows == len(encodedReasons)))
 		if acked {
-			e.tel.RecordQuarantined(ctx, reason, 1)
+			e.tel.RecordQuarantined(ctx, signal, reason, 1)
 		} else {
-			e.tel.RecordQuarantineFailed(ctx, reason, 1)
+			e.tel.RecordQuarantineFailed(ctx, signal, reason, 1)
 		}
 	}
 	if out.Err == nil && len(out.RowErrors) == 0 {

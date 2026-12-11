@@ -57,6 +57,7 @@ telemetry:
       sum:
         value_type: int
         monotonic: true
+      attributes: [signal]
 
     exporter_bigquery_append_bytes:
       enabled: true
@@ -67,6 +68,7 @@ telemetry:
       sum:
         value_type: int
         monotonic: true
+      attributes: [signal]
 
     exporter_bigquery_append_result_wait:
       enabled: true
@@ -76,6 +78,7 @@ telemetry:
       histogram:
         value_type: double
         bucket_boundaries: [0.001, 0.01, 0.1, 1, 5, 30, 70, 120]
+      attributes: [signal, stream_role]
 
     exporter_bigquery_backpressure_events:
       enabled: true
@@ -122,6 +125,7 @@ telemetry:
       sum:
         value_type: int
         monotonic: false
+      attributes: [signal, stream_role]
 
     exporter_bigquery_offload_dedup_hits:
       enabled: true
@@ -145,7 +149,7 @@ telemetry:
       sum:
         value_type: int
         monotonic: true
-      attributes: [class]
+      attributes: [class, signal]
 
     exporter_bigquery_offloaded_bytes:
       enabled: true
@@ -156,6 +160,7 @@ telemetry:
       sum:
         value_type: int
         monotonic: true
+      attributes: [signal]
 
     exporter_bigquery_offloaded_payloads:
       enabled: true
@@ -166,6 +171,7 @@ telemetry:
       sum:
         value_type: int
         monotonic: true
+      attributes: [signal]
 
     exporter_bigquery_quarantine_failed_rows:
       enabled: true
@@ -177,7 +183,7 @@ telemetry:
       sum:
         value_type: int
         monotonic: true
-      attributes: [reason]
+      attributes: [reason, signal]
 
     exporter_bigquery_quarantined_rows:
       enabled: true
@@ -188,7 +194,7 @@ telemetry:
       sum:
         value_type: int
         monotonic: true
-      attributes: [reason]
+      attributes: [reason, signal]
 
     exporter_bigquery_redacted_values:
       enabled: true
@@ -216,7 +222,7 @@ telemetry:
       sum:
         value_type: int
         monotonic: true
-      attributes: [reason]
+      attributes: [reason, signal]
 
     exporter_bigquery_retries:
       enabled: true
@@ -226,7 +232,7 @@ telemetry:
       sum:
         value_type: int
         monotonic: true
-      attributes: [class]
+      attributes: [class, signal]
 
     exporter_bigquery_stream_retirements:
       enabled: true
@@ -237,6 +243,7 @@ telemetry:
       sum:
         value_type: int
         monotonic: true
+      attributes: [signal, stream_role]
 
     exporter_bigquery_timeouts_after_dispatch:
       enabled: true
@@ -246,6 +253,7 @@ telemetry:
       sum:
         value_type: int
         monotonic: true
+      attributes: [signal, stream_role]
 
     exporter_bigquery_uncertain_ack_replays:
       enabled: true
@@ -259,6 +267,7 @@ telemetry:
       sum:
         value_type: int
         monotonic: true
+      attributes: [signal]
 
     exporter_bigquery_unresolved_results:
       enabled: true
@@ -270,6 +279,7 @@ telemetry:
       sum:
         value_type: int
         monotonic: false
+      attributes: [signal, stream_role]
 
 attributes:
   class:
@@ -346,6 +356,16 @@ attributes:
       - logs
       - metrics
       - spans
+
+  stream_role:
+    description: >-
+      Whether a Storage Write API writer serves the primary signal destination
+      table or the quarantine table. Bounded by construction; this enumeration
+      is the whole domain.
+    type: string
+    enum:
+      - primary
+      - quarantine
 
   table:
     description: >-
