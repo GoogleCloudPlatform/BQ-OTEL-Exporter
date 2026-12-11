@@ -87,7 +87,7 @@ recipe passes the root directive to `go mod tidy -compat` (Makefile:181, with
 
 This library's `go.mod` declares `go 1.26.0`, matching the contrib root go
 directive, so `go mod tidy -compat=1.26.0` leaves the staged `go.mod` unchanged.
-The `toolchain go1.27.4` line stays in the library's `go.mod` so that local
+The `toolchain go1.27.5` line stays in the library's `go.mod` so that local
 builds and CI use the patched Go release that `example/Dockerfile` and the
 release workflow pin; contrib's `gotidy` recipe runs `go get toolchain@none`,
 which removes the line from the staged `go.mod`. Before this change, the library
