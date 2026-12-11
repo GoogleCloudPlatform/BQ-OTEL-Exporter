@@ -7,16 +7,26 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	bigqueryapi "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cliauth"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
 )
@@ -43,14 +53,13 @@ type fakeBigQuery struct {
 	objects         map[string]*bigqueryapi.Table
 	dryRuns         int
 	jobLocations    []string
+	authHeaders     []string
+	quotaProjects   []string
 	unexpected      []string
 }
 
-// startFake starts a fake of a conformant dataset and points the command's
-// client seams at it and at a bqfake Storage Write API server.
-func startFake(t *testing.T) *fakeBigQuery {
+func newConformantFakeBigQuery(t *testing.T, write *bqfake.Server) *fakeBigQuery {
 	t.Helper()
-	write := bqfake.NewServer(t)
 	f := &fakeBigQuery{objects: map[string]*bigqueryapi.Table{}}
 	for id, ts := range map[string]*storagepb.TableSchema{
 		"otel_spans":      schema.SpansTableSchema(),
@@ -89,6 +98,15 @@ func startFake(t *testing.T) *fakeBigQuery {
 	for _, v := range append([]string{"otel_spans_dedup", "otel_logs_dedup", "otel_metrics_dedup"}, viewNames...) {
 		f.objects[v] = &bigqueryapi.Table{Type: "VIEW", View: &bigqueryapi.ViewDefinition{Query: "SELECT 1"}}
 	}
+	return f
+}
+
+// startFake starts a fake of a conformant dataset and points the command's
+// client seams at it and at a bqfake Storage Write API server.
+func startFake(t *testing.T) *fakeBigQuery {
+	t.Helper()
+	write := bqfake.NewServer(t)
+	f := newConformantFakeBigQuery(t, write)
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
 
@@ -124,6 +142,12 @@ func (f *fakeBigQuery) verify(t *testing.T, wantDryRuns int) {
 func (f *fakeBigQuery) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if auth := r.Header.Get("Authorization"); auth != "" {
+		f.authHeaders = append(f.authHeaders, auth)
+	}
+	if qp := r.Header.Get("X-Goog-User-Project"); qp != "" {
+		f.quotaProjects = append(f.quotaProjects, qp)
+	}
 	const (
 		datasetPath  = "/bigquery/v2/projects/" + testProject + "/datasets/" + testDataset
 		tablesPath   = datasetPath + "/tables/"
@@ -435,6 +459,234 @@ func TestCustomLogsLayoutExitCodes(t *testing.T) {
 		}
 		if !strings.Contains(stdout, "FAIL  schema         logs table") || !strings.Contains(stdout, "NOT CONFORMANT:") {
 			t.Fatalf("unexpected stdout:\n%s", stdout)
+		}
+	})
+}
+
+type rewriteValidateTransport struct {
+	base    http.RoundTripper
+	target  *url.URL
+	onRound func(*http.Request)
+}
+
+func (rt rewriteValidateTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if rt.onRound != nil {
+		rt.onRound(req)
+	}
+	cloned := req.Clone(req.Context())
+	u := *req.URL
+	u.Scheme = rt.target.Scheme
+	u.Host = rt.target.Host
+	cloned.URL = &u
+	return rt.base.RoundTrip(cloned)
+}
+
+func writeValidateExtCreds(t *testing.T, tokenURL, universe string) string {
+	t.Helper()
+	dir := t.TempDir()
+	subj := filepath.Join(dir, "subj.jwt")
+	if err := os.WriteFile(subj, []byte("subject-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]any{
+		"type":               "external_account",
+		"audience":           "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr",
+		"subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+		"token_url":          tokenURL,
+		"credential_source":  map[string]any{"file": subj},
+	}
+	if universe != "" {
+		m["universe_domain"] = universe
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "creds.json")
+	if err := os.WriteFile(p, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestEnterpriseAuthAndEndpointFlags(t *testing.T) {
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	t.Run("credentials-file, quota-project, and unified REST+gRPC loopback -bigquery-endpoint", func(t *testing.T) {
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"validate-cred-token","token_type":"Bearer","expires_in":3600}`)
+		}))
+		defer tokenSrv.Close()
+		credFile := writeValidateExtCreds(t, tokenSrv.URL, "")
+
+		write := bqfake.NewServer(t)
+		f := newConformantFakeBigQuery(t, write)
+
+		var grpcMu sync.Mutex
+		var grpcAuth, grpcQuota []string
+		grpcSrv := grpc.NewServer(grpc.UnaryInterceptor(func(
+			ctx context.Context,
+			req any,
+			_ *grpc.UnaryServerInfo,
+			handler grpc.UnaryHandler,
+		) (any, error) {
+			if md, ok := metadata.FromIncomingContext(ctx); ok {
+				grpcMu.Lock()
+				grpcAuth = append(grpcAuth, md.Get("authorization")...)
+				grpcQuota = append(grpcQuota, md.Get("x-goog-user-project")...)
+				grpcMu.Unlock()
+			}
+			return handler(ctx, req)
+		}))
+		storagepb.RegisterBigQueryWriteServer(grpcSrv, write)
+		defer grpcSrv.Stop()
+
+		muxSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc") {
+				grpcSrv.ServeHTTP(w, r)
+				return
+			}
+			f.ServeHTTP(w, r)
+		}))
+		var protocols http.Protocols
+		protocols.SetHTTP1(true)
+		protocols.SetUnencryptedHTTP2(true)
+		muxSrv.Config.Protocols = &protocols
+		muxSrv.Start()
+		defer muxSrv.Close()
+
+		code, stdout, stderr := runCommand(t,
+			"-project="+testProject,
+			"-dataset="+testDataset,
+			"-credentials-file="+credFile,
+			"-quota-project=validate-billing-proj",
+			"-bigquery-endpoint="+muxSrv.URL,
+		)
+		if code != 0 || stderr != "" {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+		}
+		if !strings.Contains(stdout, "CONFORMANT: 27 passed") {
+			t.Errorf("unexpected stdout:\n%s", stdout)
+		}
+		f.verify(t, 1+3+len(viewNames))
+
+		f.mu.Lock()
+		restAuth := slices.Clone(f.authHeaders)
+		restQuota := slices.Clone(f.quotaProjects)
+		f.mu.Unlock()
+		if !slices.Contains(restAuth, "Bearer validate-cred-token") {
+			t.Errorf("REST Authorization headers = %v, want Bearer validate-cred-token", restAuth)
+		}
+		if !slices.Contains(restQuota, "validate-billing-proj") {
+			t.Errorf("REST X-Goog-User-Project headers = %v, want validate-billing-proj", restQuota)
+		}
+
+		grpcMu.Lock()
+		gotGRPCAuth := slices.Clone(grpcAuth)
+		gotGRPCQuota := slices.Clone(grpcQuota)
+		grpcMu.Unlock()
+		if !slices.Contains(gotGRPCAuth, "Bearer validate-cred-token") {
+			t.Errorf("gRPC authorization metadata = %v, want Bearer validate-cred-token", gotGRPCAuth)
+		}
+		if !slices.Contains(gotGRPCQuota, "validate-billing-proj") {
+			t.Errorf("gRPC x-goog-user-project metadata = %v, want validate-billing-proj", gotGRPCQuota)
+		}
+	})
+
+	t.Run("impersonate-service-account and universe-domain", func(t *testing.T) {
+		const universe = "sovereign.example"
+		const targetSA = "validator@sovereign-proj.iam.gserviceaccount.com"
+
+		srcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"ambient-validate-token","token_type":"Bearer","expires_in":3600}`)
+		}))
+		defer srcSrv.Close()
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", writeValidateExtCreds(t, srcSrv.URL, universe))
+
+		var gotIAMHost, gotIAMPath string
+		iamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotIAMPath = r.URL.Path
+			w.Header().Set("Content-Type", "application/json")
+			exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+			_, _ = fmt.Fprintf(w, `{"accessToken":"impersonated-validate-token","expireTime":%q}`, exp)
+		}))
+		defer iamSrv.Close()
+		iamURL, err := url.Parse(iamSrv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		restore := cliauth.SetImpersonationHTTPTransport(func(base http.RoundTripper) http.RoundTripper {
+			return rewriteValidateTransport{
+				base:   base,
+				target: iamURL,
+				onRound: func(req *http.Request) {
+					gotIAMHost = req.URL.Host
+				},
+			}
+		})
+		defer restore()
+
+		write := bqfake.NewServer(t)
+		f := newConformantFakeBigQuery(t, write)
+		restSrv := httptest.NewServer(f)
+		defer restSrv.Close()
+
+		code, stdout, stderr := runCommand(t,
+			"-project="+testProject,
+			"-dataset="+testDataset,
+			"-checks=schema,iam",
+			"-signals=traces",
+			"-quarantine=false",
+			"-impersonate-service-account="+targetSA,
+			"-universe-domain="+universe,
+			"-bigquery-endpoint="+restSrv.URL,
+		)
+		if code != 0 || stderr != "" {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+		}
+		if gotIAMHost != "iamcredentials."+universe || !strings.Contains(gotIAMPath, targetSA+":generateAccessToken") {
+			t.Errorf("IAM request = (host=%q, path=%q), want iamcredentials.%s & %s", gotIAMHost, gotIAMPath, universe, targetSA)
+		}
+		f.mu.Lock()
+		restAuth := slices.Clone(f.authHeaders)
+		f.mu.Unlock()
+		if !slices.Contains(restAuth, "Bearer impersonated-validate-token") {
+			t.Errorf("REST Authorization = %v, want Bearer impersonated-validate-token", restAuth)
+		}
+	})
+
+	t.Run("non-loopback http endpoints and conflicting auth flags exit 2", func(t *testing.T) {
+		credFile := writeValidateExtCreds(t, "https://sts.googleapis.com/v1/token", "")
+		for _, tc := range []struct {
+			name string
+			args []string
+			want string
+		}{
+			{
+				name: "non-loopback http bigquery-endpoint",
+				args: []string{"-project=p", "-dataset=d", "-bigquery-endpoint=http://bigquery.example.com"},
+				want: "plain http:// is only allowed for loopback",
+			},
+			{
+				name: "non-loopback http storage-endpoint",
+				args: []string{"-project=p", "-dataset=d", "-storage-endpoint=http://10.1.2.3:8080"},
+				want: "plain http:// is only allowed for loopback",
+			},
+			{
+				name: "conflicting credentials-file and impersonate-service-account",
+				args: []string{"-project=p", "-dataset=d", "-credentials-file=" + credFile, "-impersonate-service-account=sa@proj.iam.gserviceaccount.com"},
+				want: "mutually exclusive",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				code, stdout, stderr := runCommand(t, tc.args...)
+				if code != 2 || stdout != "" || !strings.Contains(stderr, tc.want) {
+					t.Errorf("exit %d, stdout %q, stderr %q; want exit 2 containing %q", code, stdout, stderr, tc.want)
+				}
+			})
 		}
 	})
 }

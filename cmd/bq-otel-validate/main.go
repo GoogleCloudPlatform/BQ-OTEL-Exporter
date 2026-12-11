@@ -34,6 +34,7 @@ import (
 	"google.golang.org/api/option"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cli/validate"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cliauth"
 )
 
 // bigQueryClientOptions and writeClientOptions return extra options for the
@@ -70,6 +71,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		probeTimeout    = fs.Duration("probe-timeout", validate.DefaultProbeTimeout, "Time limit for the Storage Write API reachability probe")
 		location        = fs.String("location", "", "BigQuery dataset/job location (optional; auto-detected from dataset metadata when empty)")
 	)
+	authFlags := cliauth.RegisterFlags(fs)
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -86,6 +88,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if *project == "" || *dataset == "" {
 		return usage("-project and -dataset are required")
+	}
+	if err := authFlags.Validate(); err != nil {
+		return usage("%v", err)
 	}
 	sigs, err := validate.ParseSignals(*signals)
 	if err != nil {
@@ -105,19 +110,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return usage("invalid -probe-timeout %v: want a positive duration", *probeTimeout)
 	}
 	cfg := validate.Config{
-		Project:            *project,
-		Dataset:            *dataset,
-		Signals:            sigs,
-		SkipQuarantine:     !*quarantine,
-		TracesTable:        *tracesTable,
-		LogsTable:          *logsTable,
-		MetricsTable:       *metricsTable,
-		QuarantineTable:    *quarantineTable,
-		Checks:             cats,
-		ClientOptions:      bigQueryClientOptions(),
-		WriteClientOptions: writeClientOptions(),
-		ProbeTimeout:       *probeTimeout,
-		Location:           *location,
+		Project:         *project,
+		Dataset:         *dataset,
+		Signals:         sigs,
+		SkipQuarantine:  !*quarantine,
+		TracesTable:     *tracesTable,
+		LogsTable:       *logsTable,
+		MetricsTable:    *metricsTable,
+		QuarantineTable: *quarantineTable,
+		Checks:          cats,
+		ProbeTimeout:    *probeTimeout,
+		Location:        *location,
 	}
 	if err := cfg.Validate(); err != nil {
 		return usage("%v", err)
@@ -125,6 +128,24 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
+
+	bqOpts, closeBQAuth, err := authFlags.BigQueryRESTOptions(ctx, bigQueryClientOptions()...)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "bq-otel-validate: %v\n", err)
+		return 1
+	}
+	defer closeBQAuth()
+
+	writeOpts, closeWriteAuth, err := authFlags.BigQueryWriteOptions(ctx, writeClientOptions()...)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "bq-otel-validate: %v\n", err)
+		return 1
+	}
+	defer closeWriteAuth()
+
+	cfg.ClientOptions = bqOpts
+	cfg.WriteClientOptions = writeOpts
+
 	report, err := validate.Run(ctx, cfg)
 	if report != nil {
 		write := report.WriteText

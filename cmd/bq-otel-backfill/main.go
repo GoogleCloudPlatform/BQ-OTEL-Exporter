@@ -45,6 +45,7 @@ import (
 	"google.golang.org/api/option"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cli/backfill"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cliauth"
 )
 
 // storageClientOptions and writeClientOptions return extra options for the
@@ -106,6 +107,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		progress                 = fs.Bool("progress", true, "Print a line to stderr as each object finishes")
 	)
 	fs.Var(&valuePatterns, "redact-value-pattern", "RE2 expression whose matches are masked inside string values (the exporter's redaction.blocked_value_patterns); repeat for more")
+	authFlags := cliauth.RegisterFlags(fs)
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -139,6 +141,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if *streamPoolSize < 1 || *streamPoolSize > backfill.MaxStreamPoolSize {
 		return usage("invalid -stream-pool-size %d: want between 1 and %d", *streamPoolSize, backfill.MaxStreamPoolSize)
+	}
+	if err := authFlags.Validate(); err != nil {
+		return usage("%v", err)
 	}
 	var keys []string
 	for _, k := range strings.Split(*redactKeys, ",") {
@@ -179,12 +184,27 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		InsertIDAttribute:    *insertIDAttribute,
 		MaxAttempts:          *maxAttempts,
 		MaxLineBytes:         *maxLineBytes,
-		StorageClientOptions: storageClientOptions(),
-		WriteClientOptions:   writeClientOptions(),
 	}
 	if err := cfg.Validate(); err != nil {
 		return usage("%v", err)
 	}
+
+	storageOpts, closeStorageAuth, err := authFlags.StorageOptions(ctx, nil, storageClientOptions()...)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "bq-otel-backfill: %v\n", err)
+		return 1
+	}
+	defer closeStorageAuth()
+
+	writeOpts, closeWriteAuth, err := authFlags.BigQueryWriteOptions(ctx, writeClientOptions()...)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "bq-otel-backfill: %v\n", err)
+		return 1
+	}
+	defer closeWriteAuth()
+
+	cfg.StorageClientOptions = storageOpts
+	cfg.WriteClientOptions = writeOpts
 	if *progress {
 		cfg.OnObject = func(r backfill.ObjectResult) {
 			status := "done"

@@ -23,6 +23,12 @@ Storage.
 | `-format` | string | `text` | Report format: text or json. |
 | `-timeout` | duration | `5m` | Time limit for the whole run. |
 | `-probe-timeout` | duration | (default) | Time limit for the Storage Write API reachability probe. |
+| `-credentials-file` | string | `""` | Path to a Google credentials JSON file (mutually exclusive with `-impersonate-service-account`). |
+| `-impersonate-service-account` | string | `""` | Target service account email to impersonate using ambient Application Default Credentials. |
+| `-quota-project` | string | `""` | Google Cloud project ID billed for API quota (`X-Goog-User-Project`). |
+| `-universe-domain` | string | `""` | Google Cloud universe domain override (defaults to `googleapis.com`). |
+| `-bigquery-endpoint` | string | `""` | Custom BigQuery API endpoint (`https://host[:port][/path]` or loopback `http://127.0.0.1:port`). |
+| `-storage-endpoint` | string | `""` | Custom Cloud Storage API endpoint (validated for shared CLI flag parity; `bq-otel-validate` contacts only BigQuery APIs). |
 
 ### Validating After Deploy
 
@@ -129,6 +135,12 @@ When `auto_create.tables` is `false`:
 | `-max-line-bytes` | int | (default) | Longest line read; a longer line is reported and skipped. |
 | `-format` | string | `text` | Report format: text or json. |
 | `-progress` | bool | `true` | Print a line to stderr as each object finishes. |
+| `-credentials-file` | string | `""` | Path to a Google credentials JSON file (mutually exclusive with `-impersonate-service-account`). |
+| `-impersonate-service-account` | string | `""` | Target service account email to impersonate using ambient Application Default Credentials. |
+| `-quota-project` | string | `""` | Google Cloud project ID billed for API quota (`X-Goog-User-Project`). |
+| `-universe-domain` | string | `""` | Google Cloud universe domain override (defaults to `googleapis.com`). |
+| `-bigquery-endpoint` | string | `""` | Custom BigQuery Storage Write API endpoint (`https://host[:port]`, `host:port`, or loopback `http://127.0.0.1:port`). |
+| `-storage-endpoint` | string | `""` | Custom Cloud Storage API endpoint (`https://host[:port][/path]` or loopback `http://127.0.0.1:port`). |
 
 ### Backfilling from Cloud Storage
 
