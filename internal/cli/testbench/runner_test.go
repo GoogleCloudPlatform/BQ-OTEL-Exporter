@@ -116,6 +116,7 @@ func TestRunnerConfigNormalizeRejectsUnsupportedCombinations(t *testing.T) {
 }
 
 func TestFormatMarkdownPeakRSSUnavailable(t *testing.T) {
+	t.Parallel()
 	report := &BenchmarkReport{
 		Config:    RunnerConfig{Mode: ModeBQFake, WorkloadProfile: WorkloadProfileGenAIMixed},
 		GoVersion: "go1.25",
@@ -193,6 +194,7 @@ func TestCollectorModeDefaultWorkloadAndSignalsAlignment(t *testing.T) {
 }
 
 func TestFormatMarkdownUnavailableMetricsAndDrainWarning(t *testing.T) {
+	t.Parallel()
 	report := &BenchmarkReport{
 		Config:    RunnerConfig{Mode: ModeCollector, WorkloadProfile: WorkloadProfileAccessLogs},
 		GoVersion: "go1.25",
@@ -240,6 +242,7 @@ func TestFormatMarkdownUnavailableMetricsAndDrainWarning(t *testing.T) {
 }
 
 func TestCheckSignalResultLosslessUniqueAndReplayAccounting(t *testing.T) {
+	t.Parallel()
 	cfg := RunnerConfig{AllowPartialFailures: false}
 
 	// 1. UniqueDeliveryVerified=true fails closed when DeliveredRows < RecordsSubmitted
@@ -317,6 +320,7 @@ func TestCheckSignalResultLosslessUniqueAndReplayAccounting(t *testing.T) {
 }
 
 func TestGeneratorAllSevenFrameworksAndMCP(t *testing.T) {
+	t.Parallel()
 	// Verify DefaultFrameworks matches testdata/otlp/manifest.yaml and fixture
 	// scope/service conventions 1-to-1 so any mutation to ScopeName/ServiceName fails.
 	wantFrameworks := map[string]FrameworkSpec{
@@ -1000,6 +1004,7 @@ func TestGeneratorAllSevenFrameworksAndMCP(t *testing.T) {
 }
 
 func TestRunBQFakeAllSignalsAndRedaction(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
@@ -1066,6 +1071,7 @@ func TestRunBQFakeAllSignalsAndRedaction(t *testing.T) {
 }
 
 func TestRunBQFakeBackpressureAndLocalOffload(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
@@ -1156,6 +1162,7 @@ func TestRunBQFakeBackpressureAndLocalOffload(t *testing.T) {
 }
 
 func TestRunMultiWorkerFaultsSurviveCrossWorkerCompletion(t *testing.T) {
+	t.Parallel()
 	// With Workers > 1 and local offload latency between EnqueueFault and
 	// AppendRows, one worker can overtake another, pop its FaultDelayedAck, and
 	// cancel its own callCtx while its own FaultResourceExhausted is still queued
@@ -1207,6 +1214,7 @@ func TestRunMultiWorkerFaultsSurviveCrossWorkerCompletion(t *testing.T) {
 }
 
 func TestRunPerBatchCallTimeoutDoesNotExitWorker(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
@@ -1263,6 +1271,7 @@ func TestRunPerBatchCallTimeoutDoesNotExitWorker(t *testing.T) {
 }
 
 func TestRunUniquePayloadsAndZeroAckErrors(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
@@ -1334,6 +1343,7 @@ func TestRunUniquePayloadsAndZeroAckErrors(t *testing.T) {
 }
 
 func TestRunStreamPoolSweepAndValidation(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
@@ -2052,6 +2062,7 @@ func TestRunPartialFailureEmptyWindowInvalidOffloadAndPanicRecovery(t *testing.T
 }
 
 func TestDocsCostModelOffloadSizesAndBenchmarkReportJSON(t *testing.T) {
+	t.Parallel()
 	// 1. Verify exact single-row ProtoRows serialized sizes (inline vs ObjectRef offload)
 	// and content-addressed GCS object key format (no .json extension) documented in docs/cost-estimation.md.
 	gen := NewGenerator(GeneratorConfig{
@@ -2380,6 +2391,7 @@ service:
 }
 
 func TestFormatMarkdownCollectorLatencyNote(t *testing.T) {
+	t.Parallel()
 	collectorRep := &BenchmarkReport{
 		GoVersion:  "go1.26.0",
 		GOOS:       "linux",
@@ -2434,6 +2446,7 @@ func TestFormatMarkdownCollectorLatencyNote(t *testing.T) {
 }
 
 func TestSubtractTelemetrySnapshotPreservesSub10msWaitPrecision(t *testing.T) {
+	t.Parallel()
 	makeRM := func(count uint64, sumSec float64) metricdata.ResourceMetrics {
 		return metricdata.ResourceMetrics{
 			ScopeMetrics: []metricdata.ScopeMetrics{
@@ -2476,6 +2489,7 @@ func TestSubtractTelemetrySnapshotPreservesSub10msWaitPrecision(t *testing.T) {
 }
 
 func TestRunModeBQFakeSimulateThrottleEveryNeverFiredFailsClosed(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
@@ -2646,6 +2660,7 @@ func TestNormalizeDefaultCollectorLogsConfigAbsolutePath(t *testing.T) {
 }
 
 func TestRunBQFakeUpstreamInsertIDUniqueIdentities(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
@@ -2707,6 +2722,7 @@ func TestRunBQFakeUpstreamInsertIDUniqueIdentities(t *testing.T) {
 }
 
 func TestRunZeroAckedReportsZeroWireMBPerSec(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
@@ -3692,6 +3708,7 @@ service:
 }
 
 func TestRunBQFakeDefaultWorkloadDistinctSignalIdentities(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 
@@ -3939,6 +3956,7 @@ func TestRunInProcessPrebuiltMemoryBoundedAndPreallocatedBeforeBaseline(t *testi
 }
 
 func TestCheckSignalResultLosslessBQFakeShortfallAndIncompleteDrain(t *testing.T) {
+	t.Parallel()
 	t.Run("ModeBQFakeDeliveryShortfall", func(t *testing.T) {
 		strictCfg := RunnerConfig{
 			Mode:                 ModeBQFake,
@@ -4021,6 +4039,7 @@ func TestCheckSignalResultLosslessBQFakeShortfallAndIncompleteDrain(t *testing.T
 }
 
 func TestParseGeneratedTraceAndSpanIDRoundTrip(t *testing.T) {
+	t.Parallel()
 	for _, treeID := range []uint64{0, 1, 6, 7, 125, 999_999, 700_000_000, 1 << 40} {
 		tid := traceIDFromTree(treeID)
 		gotTree, ok := parseGeneratedTraceID(tid)
@@ -4104,6 +4123,7 @@ func TestInProcessBQFakeDropPlusReplayFailsStrictLossless(t *testing.T) {
 }
 
 func TestPrebuiltMultiSignalCrossJoinParity(t *testing.T) {
+	t.Parallel()
 	verifyJoin := func(t *testing.T, workers, batchSize, maxBatches int, warmup time.Duration) {
 		t.Helper()
 		fakeSrv := bqfake.NewServer(t)
@@ -4396,6 +4416,7 @@ func TestAggregatePrebuiltBatchBudgetFailsClosed(t *testing.T) {
 }
 
 func TestModeBQFakeTier1TracksRealSignalsWithWarmupAndZeroTier2Hashes(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
@@ -4563,6 +4584,7 @@ func TestModeBQFakeTier1TracksRealSignalsWithWarmupAndZeroTier2Hashes(t *testing
 }
 
 func TestCheckSignalResultLosslessRejectsSurplusDistinctRows(t *testing.T) {
+	t.Parallel()
 	strictCfg := RunnerConfig{
 		Mode:                 ModeBQFake,
 		AllowPartialFailures: false,
@@ -4783,6 +4805,7 @@ func TestModeBQFakeEndToEndSurplusDistinctRowsRejected(t *testing.T) {
 }
 
 func TestModeBQFakeBatchSizeOneCoversAllFrameworksAndValidParentTrees(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -4867,6 +4890,7 @@ func TestModeBQFakeBatchSizeOneCoversAllFrameworksAndValidParentTrees(t *testing
 }
 
 func TestNewBigQueryClientForwardsUniverseDomainAndAdminURLPrecedence(t *testing.T) {
+	t.Parallel()
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("rsa.GenerateKey: %v", err)
@@ -5863,6 +5887,7 @@ func TestModeBQFakeMutatedInsertIDAndMetricFingerprintFailsLossless(t *testing.T
 }
 
 func TestCheckSignalResultLosslessRejectsExtraAcksWithoutFaultInjection(t *testing.T) {
+	t.Parallel()
 	baseRes := SignalResult{
 		Signal:                 "logs",
 		Mode:                   ModeCollector,
@@ -6009,6 +6034,7 @@ func TestWarmupReplayInSteadyStateFailsStrictGateWithFaultSim(t *testing.T) {
 }
 
 func TestEffectiveUniqueSaturatedLimitUsesExactBreachedLimit(t *testing.T) {
+	t.Parallel()
 	fakeSrv := bqfake.NewServer(t)
 
 	// Snapshot NULL-ID saturation (2,000,000) must beat tagged chunk cap (16,777,216).
@@ -6189,6 +6215,7 @@ service:
 }
 
 func TestComputeFakePhaseDeliveryStatsNullIDRepeatHandling(t *testing.T) {
+	t.Parallel()
 	// 1. Fault-enabled run: 4 submitted NULL-ID rows committed twice via retry (8 rows, 4 repeats).
 	d, b, r, u := computeFakePhaseDeliveryStats(
 		8, 8, 1600,
@@ -6371,6 +6398,7 @@ func TestModeBQFakeWarmupNullIDReplayInSteadyStateStatsAndGate(t *testing.T) {
 }
 
 func TestStampTracesPreservesSpanDurationAndEventOffsets(t *testing.T) {
+	t.Parallel()
 	base := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	gen := NewGenerator(GeneratorConfig{
 		WorkloadProfile: WorkloadProfileGenAIMixed,
@@ -7183,6 +7211,7 @@ func TestLatencyHistogramZeroAllocsFixedSizeMergeAndAccuracy(t *testing.T) {
 }
 
 func TestEnsureEphemeralDedupViewFailsClosed(t *testing.T) {
+	t.Parallel()
 	specs := []ephemeralTableSpec{{
 		signal: "logs",
 		table:  "logs_tbl",
@@ -7534,6 +7563,7 @@ func TestEnsureEphemeralDedupViewFailsClosed(t *testing.T) {
 }
 
 func TestEnsureEphemeralDatasetTablesRejectsNonRegularTableConflict(t *testing.T) {
+	t.Parallel()
 	specs := []ephemeralTableSpec{{
 		signal: "traces",
 		table:  "shared_collision_tbl",
@@ -8180,6 +8210,7 @@ service:
 }
 
 func TestSignalResultJSONReconciledEmitsZeroMatchedRows(t *testing.T) {
+	t.Parallel()
 	t.Run("ReconciledZeroMatchedRowsEmittedAndRoundTrips", func(t *testing.T) {
 		in := SignalResult{
 			Signal:      "logs",
