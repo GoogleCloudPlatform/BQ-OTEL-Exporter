@@ -3986,10 +3986,10 @@ func repeatedPeriodRunLen(b []byte, period int) int {
 	if period <= 1 || len(b) < period*4 {
 		return 0
 	}
-	if !bytes.Equal(b[:period], b[period:period*2]) {
+	if !bytes.Equal(b[:period], b[period:period*2]) || !bytes.Equal(b[:period*2], b[period*2:period*4]) {
 		return 0
 	}
-	matched := period * 2
+	matched := period * 4
 	for matched+period <= len(b) {
 		avail := min(matched-period, len(b)-matched)
 		step := (avail / period) * period
@@ -4019,10 +4019,10 @@ func repeatedStringPeriodRunLen(s string, period int) int {
 	if period <= 1 || len(s) < period*4 {
 		return 0
 	}
-	if s[:period] != s[period:period*2] {
+	if s[:period] != s[period:period*2] || s[:period*2] != s[period*2:period*4] {
 		return 0
 	}
-	matched := period * 2
+	matched := period * 4
 	for matched+period <= len(s) {
 		avail := min(matched-period, len(s)-matched)
 		step := (avail / period) * period
