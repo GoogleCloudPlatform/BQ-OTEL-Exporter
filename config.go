@@ -506,16 +506,8 @@ func (cfg *Config) ValidateForContract(c schema.Contract) error {
 		}
 	}
 	for i := 0; i < len(signalTables); i++ {
-		ti := strings.TrimSpace(signalTables[i].table)
-		if ti == "" {
-			continue
-		}
 		for j := i + 1; j < len(signalTables); j++ {
-			tj := strings.TrimSpace(signalTables[j].table)
-			if tj == "" {
-				continue
-			}
-			if strings.EqualFold(ti, tj) {
+			if tableNamesCollide(signalTables[i].table, signalTables[j].table) {
 				errs = append(errs, fmt.Errorf(
 					"%s (%q) and %s (%q) must differ case-insensitively",
 					signalTables[i].name, signalTables[i].table,
@@ -931,8 +923,7 @@ func (cfg *Config) validateQuarantine() []error {
 	if !q.Enabled {
 		return errs
 	}
-	qTable := strings.TrimSpace(q.Table)
-	if qTable == "" {
+	if q.Table == "" {
 		errs = append(errs, errors.New("quarantine.table must not be empty when quarantine.enabled is set"))
 	} else {
 		for _, sig := range []struct {
@@ -943,8 +934,7 @@ func (cfg *Config) validateQuarantine() []error {
 			{"logs.table", cfg.Logs.Table},
 			{"metrics.table", cfg.Metrics.Table},
 		} {
-			sTable := strings.TrimSpace(sig.table)
-			if sTable != "" && strings.EqualFold(qTable, sTable) {
+			if tableNamesCollide(q.Table, sig.table) {
 				// The quarantine table has its own schema, and BigQuery table
 				// names in a dataset can be case-insensitive, so sharing a
 				// signal table would fail schema validation at startup.
@@ -961,6 +951,16 @@ func (cfg *Config) validateQuarantine() []error {
 		errs = append(errs, errors.New("quarantine.timeout must be positive when quarantine.enabled is set"))
 	}
 	return errs
+}
+
+// tableNamesCollide reports whether two configured table names would name
+// the same table in a dataset whose table names are case-insensitive. Names
+// are compared exactly as configured, without trimming, and only when both
+// match idPattern: an empty or malformed name, including one that is only
+// whitespace, is already rejected by its own check, so it never adds a
+// collision error as well.
+func tableNamesCollide(a, b string) bool {
+	return idPattern.MatchString(a) && idPattern.MatchString(b) && strings.EqualFold(a, b)
 }
 
 func (cfg *Config) validateOffload() []error {
