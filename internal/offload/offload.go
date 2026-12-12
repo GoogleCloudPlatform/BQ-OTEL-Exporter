@@ -171,7 +171,10 @@ func ClassifyOffloadError(err error) (errorCode string, permanent bool) {
 		case http.StatusBadRequest:
 			return "http_400", true
 		case http.StatusUnauthorized:
-			return "http_401", true
+			// Transient OAuth2 or Workload Identity token rotation races are
+			// retryable (matching BigQuery Storage Write API codes.Unauthenticated),
+			// whereas HTTP 403 Forbidden stays fail-fast permanent.
+			return "http_401", false
 		case http.StatusForbidden:
 			return "http_403", true
 		case http.StatusNotFound:
