@@ -5,6 +5,9 @@
 # Verifies soak pass bars against a bq-otel-testbench BenchmarkReport JSON file.
 #
 # Enforced unconditionally against today's bq-otel-testbench JSON schema:
+#   - Run is a completed soak (`config.soak == true`, `config.duration >= 60s`
+#     in nanoseconds, and every signal's `elapsed_seconds` covers the
+#     configured measurement window).
 #   - Every signal listed in config.signals (required) and in
 #     SOAK_EXPECTED_SIGNALS (when set) is present in results.
 #   - Zero batch failures, zero rejected/quarantined rows, clean drain
@@ -166,6 +169,30 @@ def main() -> int:
     failures = []
     seen_signals = set()
 
+    if "soak" not in cfg:
+        failures.append("missing config.soak, want true (-soak run required)")
+    elif cfg["soak"] is not True:
+        failures.append(f"invalid config.soak={cfg['soak']!r}, want true (-soak run required)")
+
+    expected_duration_s = None
+    if "duration" not in cfg:
+        failures.append("missing config.duration, want integer nanoseconds >= 60000000000 (60s)")
+    else:
+        raw_duration = cfg["duration"]
+        if not is_exact_int(raw_duration) or raw_duration < 60_000_000_000:
+            failures.append(
+                f"invalid config.duration={raw_duration!r}, want integer nanoseconds >= 60000000000 (60s)"
+            )
+        else:
+            try:
+                dur_s = raw_duration / 1e9
+            except OverflowError:
+                dur_s = float("inf")
+            if not math.isfinite(dur_s):
+                failures.append(f"invalid config.duration={raw_duration!r}, overflows finite seconds")
+            else:
+                expected_duration_s = dur_s
+
     cfg_signals = []
     if "signals" not in cfg:
         failures.append("missing config.signals, want non-empty list of signal names")
@@ -202,11 +229,28 @@ def main() -> int:
             sig = raw_sig.strip()
             seen_signals.add(sig)
 
-        batches_failed = res.get("batches_failed", 0)
+        elapsed_s = None
+        if "elapsed_seconds" not in res:
+            failures.append(f"{sig}: missing elapsed_seconds, want positive finite number")
+        else:
+            raw_elapsed = res["elapsed_seconds"]
+            if not is_finite_num(raw_elapsed) or raw_elapsed <= 0:
+                failures.append(f"{sig}: invalid elapsed_seconds={raw_elapsed!r}, want positive finite number")
+            else:
+                elapsed_s = raw_elapsed
+                if expected_duration_s is not None:
+                    min_elapsed_s = max(expected_duration_s - 5.0, expected_duration_s * 0.95)
+                    if elapsed_s < min_elapsed_s:
+                        failures.append(
+                            f"{sig}: elapsed_seconds={elapsed_s:.2f} < minimum {min_elapsed_s:.2f}s "
+                            f"for configured soak duration {expected_duration_s:.2f}s (interrupted/incomplete soak)"
+                        )
+
+        batches_failed = res.get("batches_failed")
         if not is_exact_int(batches_failed) or batches_failed != 0:
             failures.append(f"{sig}: batches_failed={batches_failed!r}, want 0")
 
-        submitted = res.get("records_submitted", 0)
+        submitted = res.get("records_submitted")
         if not is_exact_int(submitted) or submitted <= 0:
             failures.append(f"{sig}: records_submitted={submitted!r}, want > 0")
 
@@ -282,10 +326,6 @@ def main() -> int:
             has_rss_drift, rss_drift_pct = lookup_optional(mem, res, "rss_drift_pct")
             has_rss_start, rss_start = lookup_optional(mem, res, "rss_start_mb")
             has_rss_end, rss_end = lookup_optional(mem, res, "rss_end_mb")
-            has_elapsed = "elapsed_seconds" in res
-            elapsed_s = res.get("elapsed_seconds")
-            if has_elapsed and (not is_finite_num(elapsed_s) or elapsed_s <= 0):
-                failures.append(f"{sig}: invalid elapsed_seconds={elapsed_s!r}, want positive finite number")
 
             has_slope_evidence = False
             has_drift_evidence = False
@@ -319,7 +359,7 @@ def main() -> int:
                         end_mb = sys_mb
                     if end_mb is not None:
                         delta_mb = end_mb - rss_start
-                        if not has_slope_evidence and is_finite_num(elapsed_s) and elapsed_s > 0:
+                        if not has_slope_evidence and elapsed_s is not None:
                             has_slope_evidence = True
                             derived_slope = delta_mb / (elapsed_s / 3600.0)
                             if derived_slope >= max_rss_slope:
@@ -351,13 +391,13 @@ def main() -> int:
         if not isinstance(telem, dict):
             failures.append(f"{sig}: missing telemetry snapshot object")
         else:
-            acked = telem.get("acknowledged_rows", 0)
+            acked = telem.get("acknowledged_rows")
             if not is_exact_int(acked) or acked < 0:
                 failures.append(f"{sig}: invalid telemetry.acknowledged_rows={acked!r}, want non-negative integer")
             elif report_is_live and is_exact_int(submitted) and submitted > 0 and acked < submitted:
                 failures.append(f"{sig}: telemetry.acknowledged_rows={acked!r} < records_submitted={submitted}")
             for zero_field in ("rejected_rows", "quarantined_rows"):
-                val = telem.get(zero_field, 0)
+                val = telem.get(zero_field)
                 if not is_exact_int(val) or val != 0:
                     failures.append(f"{sig}: telemetry.{zero_field}={val!r}, want 0")
             if "unresolved_results" in telem:

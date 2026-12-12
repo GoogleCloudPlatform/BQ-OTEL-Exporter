@@ -57,6 +57,9 @@ if [[ "${SOAK_VERIFY_THRESHOLDS}" == "1" ]]; then
     printf 'error: SOAK_JSON_OUT must be set when SOAK_VERIFY_THRESHOLDS=1\n' >&2
     exit 2
   fi
+elif [[ -n "${SOAK_JSON_OUT:-}" && -z "${SOAK_JSON_OUT//[[:space:]]/}" ]]; then
+  printf 'error: SOAK_JSON_OUT must not be whitespace-only\n' >&2
+  exit 2
 fi
 
 if [[ -n "${SOAK_JSON_OUT:-}" && $# -gt 0 ]]; then
@@ -102,6 +105,88 @@ if [[ "${#_clean_signals[@]}" -eq 0 ]]; then
   exit 2
 fi
 SOAK_SIGNALS="$(IFS=','; printf '%s' "${_clean_signals[*]}")"
+
+SOAK_DURATION="${SOAK_DURATION:-65s}"
+SOAK_JOB_TIMEOUT_MINUTES="${SOAK_JOB_TIMEOUT_MINUTES:-}"
+python3 - "${SOAK_DURATION}" "${#_clean_signals[@]}" "${SOAK_SIGNALS}" "${SOAK_JOB_TIMEOUT_MINUTES}" <<'PY'
+import math
+import re
+import sys
+
+raw_dur = sys.argv[1]
+sig_count = int(sys.argv[2])
+signals_csv = sys.argv[3]
+raw_timeout_min = sys.argv[4]
+
+if not raw_dur or raw_dur != raw_dur.strip() or any(ch.isspace() for ch in raw_dur):
+    print(
+        f"error: invalid SOAK_DURATION {raw_dur!r}: must be a Go duration >= 60s with no whitespace (e.g. 65s, 15m)",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+unit_s = {
+    "ns": 1e-9,
+    "us": 1e-6,
+    "µs": 1e-6,
+    "μs": 1e-6,
+    "ms": 1e-3,
+    "s": 1.0,
+    "m": 60.0,
+    "h": 3600.0,
+}
+token_re = r'(?:\d+(?:\.\d*)?|\.\d+)(?:ns|us|µs|μs|ms|s|m|h)'
+if not re.fullmatch(f'(?:{token_re})+', raw_dur):
+    print(
+        f"error: invalid SOAK_DURATION {raw_dur!r}: must be a positive Go duration >= 60s (e.g. 60s, 15m, 1h5m)",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+dur_s = 0.0
+for num_str, unit in re.findall(r'(\d+(?:\.\d*)?|\.\d+)(ns|us|µs|μs|ms|s|m|h)', raw_dur):
+    dur_s += float(num_str) * unit_s[unit]
+if not math.isfinite(dur_s) or dur_s < 60.0:
+    print(
+        f"error: SOAK_DURATION {raw_dur!r} ({dur_s}s) must be finite and >= 60s",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+if raw_timeout_min:
+    if raw_timeout_min != raw_timeout_min.strip() or any(ch.isspace() for ch in raw_timeout_min):
+        print(
+            f"error: invalid SOAK_JOB_TIMEOUT_MINUTES {raw_timeout_min!r}: must be a positive number of minutes",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    try:
+        timeout_min = float(raw_timeout_min)
+    except ValueError:
+        print(
+            f"error: invalid SOAK_JOB_TIMEOUT_MINUTES {raw_timeout_min!r}: must be a positive number of minutes",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    headroom_s = 900.0
+    if not math.isfinite(timeout_min) or timeout_min * 60.0 <= headroom_s:
+        print(
+            f"error: SOAK_JOB_TIMEOUT_MINUTES {raw_timeout_min!r} must exceed 15m setup/build/drain headroom",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    budget_s = timeout_min * 60.0 - headroom_s
+    warmup_s = min(max(dur_s / 10.0, 0.1), 5.0)
+    total_s = sig_count * (dur_s + warmup_s)
+    if total_s > budget_s:
+        print(
+            f"error: requested SOAK_DURATION={raw_dur} across {sig_count} signal(s) ({signals_csv}) "
+            f"requires {total_s:.0f}s (including {warmup_s:.1f}s warmup per signal), exceeding the "
+            f"{budget_s:.0f}s measurement budget ({raw_timeout_min}m job timeout minus 15m setup/build/drain headroom)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+PY
 
 if [[ -z "${SOAK_WORKLOAD_PROFILE:-}" ]]; then
   if [[ "${SOAK_SIGNALS}" == "logs" ]]; then

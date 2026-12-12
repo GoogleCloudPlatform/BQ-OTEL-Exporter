@@ -57,6 +57,7 @@ func requirePOSIXTool(t *testing.T, name string) {
 
 func TestRunCollectorSoakScriptContract(t *testing.T) {
 	requirePOSIXTool(t, "bash")
+	requirePOSIXTool(t, "python3")
 
 	repoRoot := testsupport.RepoRoot(t)
 	scriptPath := filepath.Join(repoRoot, filepath.FromSlash(soakScriptRelPath))
@@ -294,6 +295,62 @@ printf '\n' >> %q
 				env:     map[string]string{"SOAK_TARGET": "bqfake", "SOAK_EPHEMERAL_DATASET": "1"},
 				wantSub: "SOAK_EPHEMERAL_DATASET=1 requires SOAK_TARGET=live",
 			},
+			{
+				name:    "duration_below_60s",
+				env:     map[string]string{"SOAK_DURATION": "59s"},
+				wantSub: "must be finite and >= 60s",
+			},
+			{
+				name:    "duration_zero",
+				env:     map[string]string{"SOAK_DURATION": "0s"},
+				wantSub: "must be finite and >= 60s",
+			},
+			{
+				name:    "duration_negative",
+				env:     map[string]string{"SOAK_DURATION": "-60s"},
+				wantSub: "invalid SOAK_DURATION",
+			},
+			{
+				name:    "duration_unsupported_unit",
+				env:     map[string]string{"SOAK_DURATION": "1d"},
+				wantSub: "invalid SOAK_DURATION",
+			},
+			{
+				name:    "duration_whitespace",
+				env:     map[string]string{"SOAK_DURATION": " 15m "},
+				wantSub: "invalid SOAK_DURATION",
+			},
+			{
+				name:    "whitespace_json_out_without_verify",
+				env:     map[string]string{"SOAK_JSON_OUT": "   "},
+				wantSub: "SOAK_JSON_OUT must not be whitespace-only",
+			},
+			{
+				name: "job_budget_exceeded_30m_x_3_signals",
+				env: map[string]string{
+					"SOAK_SIGNALS":             "traces,logs,metrics",
+					"SOAK_DURATION":            "30m",
+					"SOAK_JOB_TIMEOUT_MINUTES": "90",
+				},
+				wantSub: "exceeding the 4500s measurement budget",
+			},
+			{
+				name: "job_budget_exceeded_25m_x_3_signals",
+				env: map[string]string{
+					"SOAK_SIGNALS":             "traces,logs,metrics",
+					"SOAK_DURATION":            "25m",
+					"SOAK_JOB_TIMEOUT_MINUTES": "90",
+				},
+				wantSub: "exceeding the 4500s measurement budget",
+			},
+			{
+				name: "job_budget_timeout_not_above_headroom",
+				env: map[string]string{
+					"SOAK_DURATION":            "60s",
+					"SOAK_JOB_TIMEOUT_MINUTES": "15",
+				},
+				wantSub: "must exceed 15m setup/build/drain headroom",
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -312,6 +369,36 @@ printf '\n' >> %q
 		}
 	})
 
+	t.Run("compliant_job_budget_durations_accepted", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			signals  string
+			duration string
+		}{
+			{name: "15m_x_3_signals", signals: "traces,logs,metrics", duration: "15m"},
+			{name: "20m_x_3_signals", signals: "traces,logs,metrics", duration: "20m"},
+			{name: "60m_x_1_signal", signals: "logs", duration: "60m"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				env, logPath := makeStubEnv(t, map[string]string{
+					"SOAK_SIGNALS":             tc.signals,
+					"SOAK_DURATION":            tc.duration,
+					"SOAK_JOB_TIMEOUT_MINUTES": "90",
+				})
+				if out, err := runBoundedSoakBash(t, env, scriptPath); err != nil {
+					t.Fatalf("compliant %s failed: %v\n%s", tc.name, err, out)
+				}
+				gotBytes, err := os.ReadFile(logPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(gotBytes), "-duration="+tc.duration) {
+					t.Errorf("stub go log missing -duration=%s:\n%s", tc.duration, string(gotBytes))
+				}
+			})
+		}
+	})
+
 	t.Run("verify_thresholds_end_to_end_fails_on_bad_report", func(t *testing.T) {
 		requirePOSIXTool(t, "python3")
 		tmp := t.TempDir()
@@ -320,7 +407,7 @@ printf '\n' >> %q
 		if err := os.WriteFile(fakeBin, []byte("#!/usr/bin/env bash\nexit 0\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		badReport := `{"config":{"mode":"collector","collector_allow_live":false,"signals":["logs"]},"results":[{"signal":"logs","batches_failed":1,"records_submitted":100,"delivered_rows":99,"reconciled":true,"unique_delivery_verified":true,"matched_rows":99,"memory":{"peak_rss_mb":50.0,"sys_mb":40.0},"telemetry":{"acknowledged_rows":99}}]}`
+		badReport := `{"config":{"mode":"collector","collector_allow_live":false,"soak":true,"duration":65000000000,"signals":["logs"]},"results":[{"signal":"logs","elapsed_seconds":65.0,"batches_failed":1,"records_submitted":100,"delivered_rows":99,"reconciled":true,"unique_delivery_verified":true,"matched_rows":99,"memory":{"peak_rss_mb":50.0,"sys_mb":40.0},"telemetry":{"acknowledged_rows":99,"rejected_rows":0,"quarantined_rows":0}}]}`
 		goStub := filepath.Join(tmp, "go")
 		stubScript := fmt.Sprintf("#!/usr/bin/env bash\nset -euo pipefail\nprintf '%%s' %q > %q\n", badReport, jsonOut)
 		if err := os.WriteFile(goStub, []byte(stubScript), 0o755); err != nil {
@@ -350,7 +437,7 @@ printf '\n' >> %q
 		if err := os.WriteFile(fakeBin, []byte("#!/usr/bin/env bash\nexit 0\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		goodReport := `{"config":{"mode":"collector","collector_allow_live":false,"signals":["logs"]},"results":[{"signal":"logs","batches_failed":0,"records_submitted":100,"delivered_rows":100,"reconciled":true,"unique_delivery_verified":true,"matched_rows":100,"memory":{"peak_rss_mb":50.0,"sys_mb":40.0},"telemetry":{"acknowledged_rows":100}}]}`
+		goodReport := `{"config":{"mode":"collector","collector_allow_live":false,"soak":true,"duration":65000000000,"signals":["logs"]},"results":[{"signal":"logs","elapsed_seconds":65.0,"batches_failed":0,"records_submitted":100,"delivered_rows":100,"reconciled":true,"unique_delivery_verified":true,"matched_rows":100,"memory":{"peak_rss_mb":50.0,"sys_mb":40.0},"telemetry":{"acknowledged_rows":100,"rejected_rows":0,"quarantined_rows":0}}]}`
 		goStub := filepath.Join(tmp, "go")
 		stubScript := fmt.Sprintf("#!/usr/bin/env bash\nset -euo pipefail\nprintf '%%s' %q > %q\n", goodReport, jsonOut)
 		if err := os.WriteFile(goStub, []byte(stubScript), 0o755); err != nil {
@@ -373,7 +460,7 @@ printf '\n' >> %q
 	})
 
 	t.Run("conflicting_json_out_args_rejected_before_running_go", func(t *testing.T) {
-		goodReport := `{"config":{"mode":"collector","collector_allow_live":false,"signals":["logs"]},"results":[{"signal":"logs","batches_failed":0,"records_submitted":100,"delivered_rows":100,"reconciled":true,"unique_delivery_verified":true,"matched_rows":100,"memory":{"peak_rss_mb":50.0,"sys_mb":40.0},"telemetry":{"acknowledged_rows":100}}]}`
+		goodReport := `{"config":{"mode":"collector","collector_allow_live":false,"soak":true,"duration":65000000000,"signals":["logs"]},"results":[{"signal":"logs","elapsed_seconds":65.0,"batches_failed":0,"records_submitted":100,"delivered_rows":100,"reconciled":true,"unique_delivery_verified":true,"matched_rows":100,"memory":{"peak_rss_mb":50.0,"sys_mb":40.0},"telemetry":{"acknowledged_rows":100,"rejected_rows":0,"quarantined_rows":0}}]}`
 		cases := []struct {
 			name   string
 			verify string
@@ -478,6 +565,8 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 			Config: testbench.RunnerConfig{
 				Mode:               testbench.ModeCollector,
 				CollectorAllowLive: live,
+				Soak:               true,
+				Duration:           900 * time.Second,
 				Signals:            []string{"traces", "logs", "metrics"},
 			},
 			Results: []testbench.SignalResult{
@@ -671,6 +760,7 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 
 	t.Run("explicit_rss_slope_and_drift_not_overridden_by_short_run_sys_mb_delta", func(t *testing.T) {
 		m := marshalToMap(t, makeRealReport(true))
+		m["config"].(map[string]any)["duration"] = int64(65 * time.Second)
 		res := m["results"].([]any)[0].(map[string]any)
 		res["elapsed_seconds"] = 65.0
 		mem := res["memory"].(map[string]any)
@@ -1046,6 +1136,98 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 			extraEnv: map[string]string{"SOAK_EXPECTED_SIGNALS": " , , "},
 			wantSub:  "SOAK_EXPECTED_SIGNALS must list at least one signal",
 		},
+		{
+			name: "interrupted_65s_soak_at_3s_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				r["config"].(map[string]any)["duration"] = int64(65 * time.Second)
+				r["config"].(map[string]any)["signals"] = []any{"logs"}
+				res := r["results"].([]any)[1].(map[string]any)
+				res["elapsed_seconds"] = 3.0
+				r["results"] = []any{res}
+			},
+			wantSub: "interrupted/incomplete soak",
+		},
+		{
+			name: "missing_config_soak_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				delete(r["config"].(map[string]any), "soak")
+			},
+			wantSub: "missing config.soak",
+		},
+		{
+			name: "false_config_soak_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				r["config"].(map[string]any)["soak"] = false
+			},
+			wantSub: "invalid config.soak=False",
+		},
+		{
+			name: "non_bool_config_soak_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				r["config"].(map[string]any)["soak"] = "true"
+			},
+			wantSub: "invalid config.soak='true'",
+		},
+		{
+			name: "missing_config_duration_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				delete(r["config"].(map[string]any), "duration")
+			},
+			wantSub: "missing config.duration",
+		},
+		{
+			name: "short_config_duration_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				r["config"].(map[string]any)["duration"] = int64(59 * time.Second)
+			},
+			wantSub: "invalid config.duration",
+		},
+		{
+			name: "string_config_duration_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				r["config"].(map[string]any)["duration"] = "15m"
+			},
+			wantSub: "invalid config.duration='15m'",
+		},
+		{
+			name: "missing_elapsed_seconds_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				delete(r["results"].([]any)[0].(map[string]any), "elapsed_seconds")
+			},
+			wantSub: "missing elapsed_seconds",
+		},
+		{
+			name: "missing_batches_failed_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				delete(r["results"].([]any)[0].(map[string]any), "batches_failed")
+			},
+			wantSub: "batches_failed=None",
+		},
+		{
+			name: "missing_rejected_rows_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				delete(r["results"].([]any)[0].(map[string]any)["telemetry"].(map[string]any), "rejected_rows")
+			},
+			wantSub: "telemetry.rejected_rows=None",
+		},
+		{
+			name: "missing_quarantined_rows_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				delete(r["results"].([]any)[0].(map[string]any)["telemetry"].(map[string]any), "quarantined_rows")
+			},
+			wantSub: "telemetry.quarantined_rows=None",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := marshalToMap(t, makeRealReport(tc.live))
@@ -1272,7 +1454,7 @@ func checkCollectorSoakWorkflowContract(raw string) []string {
 	}
 
 	fullSHARef := regexp.MustCompile(`^[^@\s]+@[0-9a-f]{40}$`)
-	var sawCheckout, sawAuth, sawRunSoak, sawUpload bool
+	var sawCheckConfig, sawCheckout, sawAuth, sawRunSoak, sawUpload bool
 	for i, step := range job.Steps {
 		if step.ContinueOnError {
 			problems = append(problems, fmt.Sprintf("step %d (%s) must not set continue-on-error: true", i, step.Name))
@@ -1283,6 +1465,18 @@ func checkCollectorSoakWorkflowContract(raw string) []string {
 		for envKey, envVal := range step.Env {
 			if strings.Contains(envVal, "vars.GCP_WORKLOAD_IDENTITY_PROVIDER") || strings.Contains(envVal, "vars.GCP_SERVICE_ACCOUNT") {
 				problems = append(problems, fmt.Sprintf("step %d (%s) env %s must not fall back to live-integration.yml WIF variables", i, step.Name, envKey))
+			}
+		}
+		if strings.Contains(step.Run, "SOAK_JOB_TIMEOUT_MINUTES") && strings.Contains(step.Run, "SOAK_DURATION") {
+			sawCheckConfig = true
+			if step.Env["SOAK_JOB_TIMEOUT_MINUTES"] != "90" {
+				problems = append(problems, fmt.Sprintf("check-config step SOAK_JOB_TIMEOUT_MINUTES = %q, want \"90\"", step.Env["SOAK_JOB_TIMEOUT_MINUTES"]))
+			}
+			if !strings.Contains(step.Env["SOAK_DURATION"], "inputs.duration") {
+				problems = append(problems, fmt.Sprintf("check-config step SOAK_DURATION = %q, want inputs.duration wiring", step.Env["SOAK_DURATION"]))
+			}
+			if !strings.Contains(step.Env["SOAK_SIGNALS"], "inputs.signals") {
+				problems = append(problems, fmt.Sprintf("check-config step SOAK_SIGNALS = %q, want inputs.signals wiring", step.Env["SOAK_SIGNALS"]))
 			}
 		}
 		if uses := strings.TrimSpace(step.Uses); uses != "" {
@@ -1327,7 +1521,13 @@ func checkCollectorSoakWorkflowContract(raw string) []string {
 			if step.Env["SOAK_JSON_OUT"] != soakReportArtifactName {
 				problems = append(problems, fmt.Sprintf("soak run step SOAK_JSON_OUT = %q, want %q", step.Env["SOAK_JSON_OUT"], soakReportArtifactName))
 			}
+			if step.Env["SOAK_JOB_TIMEOUT_MINUTES"] != "90" {
+				problems = append(problems, fmt.Sprintf("soak run step SOAK_JOB_TIMEOUT_MINUTES = %q, want \"90\"", step.Env["SOAK_JOB_TIMEOUT_MINUTES"]))
+			}
 		}
+	}
+	if !sawCheckConfig {
+		problems = append(problems, "collector-soak job missing upfront SOAK_DURATION/SOAK_SIGNALS budget check in check-config")
 	}
 	if !sawCheckout {
 		problems = append(problems, "collector-soak job missing actions/checkout step")
@@ -1437,6 +1637,13 @@ func TestCollectorSoakWorkflowSupplyChainContract(t *testing.T) {
 			},
 			wantSubs: "cancel-in-progress: false",
 		},
+		{
+			name: "missing_job_timeout_minutes_env_on_soak_step_rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, "          SOAK_JOB_TIMEOUT_MINUTES: \"90\"\n          SOAK_JSON_OUT:", "          SOAK_JSON_OUT:", 1)
+			},
+			wantSubs: "SOAK_JOB_TIMEOUT_MINUTES",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mutated := tc.mutate(raw)
@@ -1446,6 +1653,101 @@ func TestCollectorSoakWorkflowSupplyChainContract(t *testing.T) {
 			problems := checkCollectorSoakWorkflowContract(mutated)
 			if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, tc.wantSubs) }) {
 				t.Fatalf("expected problem containing %q, got %v", tc.wantSubs, problems)
+			}
+		})
+	}
+}
+
+func TestCollectorSoakWorkflowCheckConfigBudgetContract(t *testing.T) {
+	requirePOSIXTool(t, "bash")
+	requirePOSIXTool(t, "python3")
+
+	raw := testsupport.ReadRepoText(t, soakWorkflowRelPath)
+	var wf struct {
+		Jobs map[string]struct {
+			Steps []struct {
+				ID  string            `yaml:"id"`
+				Env map[string]string `yaml:"env"`
+				Run string            `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal([]byte(raw), &wf); err != nil {
+		t.Fatalf("unmarshaling %s: %v", soakWorkflowRelPath, err)
+	}
+	job := wf.Jobs["collector-soak"]
+	var checkScript string
+	var timeoutEnv string
+	for _, step := range job.Steps {
+		if step.ID == "check-config" {
+			checkScript = step.Run
+			timeoutEnv = step.Env["SOAK_JOB_TIMEOUT_MINUTES"]
+			break
+		}
+	}
+	if checkScript == "" {
+		t.Fatalf("missing check-config step in %s", soakWorkflowRelPath)
+	}
+
+	runCheck := func(t *testing.T, duration, signals string) (string, error) {
+		t.Helper()
+		tmp := t.TempDir()
+		scriptFile := filepath.Join(tmp, "check_config.sh")
+		if err := os.WriteFile(scriptFile, []byte("set -euo pipefail\n"+checkScript), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		ghOut := filepath.Join(tmp, "github_output")
+		var env []string
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "SOAK_") {
+				continue
+			}
+			env = append(env, kv)
+		}
+		env = append(env,
+			"BQ_PROJECT=proj",
+			"WIF_PROVIDER=prov",
+			"WIF_SERVICE_ACCOUNT=sa@proj.iam.gserviceaccount.com",
+			"GITHUB_EVENT_NAME=workflow_dispatch",
+			"FAIL_IF_UNCONFIGURED=true",
+			"GITHUB_OUTPUT="+ghOut,
+			"SOAK_DURATION="+duration,
+			"SOAK_SIGNALS="+signals,
+			"SOAK_JOB_TIMEOUT_MINUTES="+timeoutEnv,
+		)
+		out, err := runBoundedSoakBash(t, env, scriptFile)
+		return string(out), err
+	}
+
+	for _, tc := range []struct {
+		name     string
+		duration string
+		signals  string
+		wantOK   bool
+		wantSub  string
+	}{
+		{name: "default_15m_x_3_signals", duration: "15m", signals: "traces,logs,metrics", wantOK: true},
+		{name: "20m_x_3_signals_fits_90m_budget", duration: "20m", signals: "traces,logs,metrics", wantOK: true},
+		{name: "60m_x_1_signal_fits_90m_budget", duration: "60m", signals: "logs", wantOK: true},
+		{name: "30m_x_2_signals_fits_90m_budget", duration: "30m", signals: "traces,logs", wantOK: true},
+		{name: "30m_x_3_signals_rejected", duration: "30m", signals: "traces,logs,metrics", wantOK: false, wantSub: "exceeding the 4500s measurement budget"},
+		{name: "25m_x_3_signals_rejected", duration: "25m", signals: "traces,logs,metrics", wantOK: false, wantSub: "exceeding the 4500s measurement budget"},
+		{name: "59s_rejected", duration: "59s", signals: "logs", wantOK: false, wantSub: "must be finite and >= 60s"},
+		{name: "invalid_duration_rejected", duration: "bogus", signals: "logs", wantOK: false, wantSub: "Invalid soak duration"},
+		{name: "whitespace_duration_rejected", duration: " 15m ", signals: "logs", wantOK: false, wantSub: "Invalid soak duration"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runCheck(t, tc.duration, tc.signals)
+			if tc.wantOK && err != nil {
+				t.Fatalf("expected %s to pass, got %v:\n%s", tc.name, err, out)
+			}
+			if !tc.wantOK {
+				if err == nil {
+					t.Fatalf("expected %s to fail closed, succeeded:\n%s", tc.name, out)
+				}
+				if !strings.Contains(out, tc.wantSub) {
+					t.Errorf("%s output = %q, want substring %q", tc.name, out, tc.wantSub)
+				}
 			}
 		})
 	}
