@@ -28,7 +28,7 @@ OTLP/HTTP receiver.
 | `-credentials-file` | string | `""` | Path to a Google credentials JSON file (mutually exclusive with `-impersonate-service-account`). |
 | `-impersonate-service-account` | string | `""` | Target service account email to impersonate using ambient Application Default Credentials. |
 | `-quota-project` | string | `""` | Google Cloud project ID billed for API quota (`X-Goog-User-Project`). |
-| `-universe-domain` | string | `""` | Google Cloud universe domain override (defaults to `googleapis.com`). |
+| `-universe-domain` | string | `""` | Google Cloud universe domain override (defaults to `GOOGLE_CLOUD_UNIVERSE_DOMAIN`, credential `universe_domain`, or `googleapis.com`). |
 | `-bigquery-endpoint` | string | `""` | Custom BigQuery API endpoint (`https://host[:port][/path]` or loopback `http://127.0.0.1:port`, used with `-bq-project`/`-bq-dataset`). |
 | `-storage-endpoint` | string | `""` | Custom Cloud Storage API endpoint (`https://host[:port][/path]` or loopback `http://127.0.0.1:port`, used with `-fetch-gcs`). |
 

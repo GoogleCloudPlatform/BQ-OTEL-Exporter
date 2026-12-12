@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -2692,7 +2693,7 @@ func NewGCSObjectFetcher(ctx context.Context, opts ...option.ClientOption) (Obje
 	}
 	base := strings.TrimRight(endpoint, "/")
 	if base == "" {
-		base = defaultGCSEndpoint
+		base = defaultGCSBaseURL(allOpts)
 	} else if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
 		base = "https://" + base
 	}
@@ -2756,4 +2757,22 @@ func parseGSURI(uri string) (bucket, object, generation string, err error) {
 		generation = strings.TrimSpace(vals.Get("generation"))
 	}
 	return rest[:slash], rest[slash+1:], generation, nil
+}
+
+func defaultGCSBaseURL(opts []option.ClientOption) string {
+	var universe string
+	for _, opt := range opts {
+		if rt := reflect.TypeOf(opt); rt != nil && rt.Name() == "withUniverseDomain" {
+			if u := strings.TrimSpace(reflect.ValueOf(opt).String()); u != "" {
+				universe = u
+			}
+		}
+	}
+	if universe == "" {
+		universe = strings.TrimSpace(os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN"))
+	}
+	if universe != "" && !strings.EqualFold(universe, "googleapis.com") {
+		return "https://storage." + strings.ToLower(universe)
+	}
+	return defaultGCSEndpoint
 }

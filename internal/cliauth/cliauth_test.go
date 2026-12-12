@@ -238,6 +238,7 @@ func TestValidateSecurityAndCredentialTypes(t *testing.T) {
 
 	const secretSentinel = "SUPER_SECRET_CREDENTIAL_MATERIAL_DO_NOT_LEAK_9942"
 
+	extFileNoUniverse := writeExternalAccountCredFile(t, "https://sts.googleapis.com/v1/token", "")
 	extFileWithUniverse := writeExternalAccountCredFile(t, "https://sts.example.universe/v1/token", "example.universe")
 	userConflictFile := writeFile("user_conflict.json", fmt.Sprintf(`{
 		"type": "authorized_user",
@@ -455,6 +456,21 @@ func TestValidateSecurityAndCredentialTypes(t *testing.T) {
 			wantSubstr: "conflicts with universe_domain",
 		},
 		{
+			name:       "service_account without JSON universe_domain + non-default universe-domain rejected early",
+			cfg:        Config{CredentialsFile: saFile, UniverseDomain: "apis-tpclp.goog"},
+			wantSubstr: "conflicts with universe_domain",
+		},
+		{
+			name:       "external_account without JSON universe_domain + non-default universe-domain rejected early",
+			cfg:        Config{CredentialsFile: extFileNoUniverse, UniverseDomain: "apis-tpclp.goog"},
+			wantSubstr: "conflicts with universe_domain",
+		},
+		{
+			name:       "impersonated_service_account without JSON universe_domain + non-default universe-domain rejected early",
+			cfg:        Config{CredentialsFile: impersonatedSAFile, UniverseDomain: "apis-tpclp.goog"},
+			wantSubstr: "conflicts with universe_domain",
+		},
+		{
 			name:       "authorized_user without JSON universe_domain + non-default universe-domain rejected early",
 			cfg:        Config{CredentialsFile: authorizedUserFile, UniverseDomain: "apis-tpclp.goog"},
 			wantSubstr: "conflicts with universe_domain",
@@ -535,19 +551,31 @@ func TestWireCredentialsEndpointsQuotaProjectAndImpersonation(t *testing.T) {
 
 		credFile := writeExternalAccountCredFile(t, tokenSrv.URL, "")
 
-		var gotRESTAuth, gotRESTQuotaProj string
+		var (
+			restMu           sync.Mutex
+			gotRESTAuth      string
+			gotRESTQuotaProj string
+		)
 		restSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			restMu.Lock()
 			gotRESTAuth = r.Header.Get("Authorization")
 			gotRESTQuotaProj = r.Header.Get("X-Goog-User-Project")
+			restMu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"ok":true}`)
 		}))
 		defer restSrv.Close()
 
-		var gotGCSAuth, gotGCSQuotaProj string
+		var (
+			gcsMu           sync.Mutex
+			gotGCSAuth      string
+			gotGCSQuotaProj string
+		)
 		gcsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gcsMu.Lock()
 			gotGCSAuth = r.Header.Get("Authorization")
 			gotGCSQuotaProj = r.Header.Get("X-Goog-User-Project")
+			gcsMu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"items":[]}`)
 		}))
@@ -597,9 +625,12 @@ func TestWireCredentialsEndpointsQuotaProjectAndImpersonation(t *testing.T) {
 			t.Fatalf("bqClient.Get: %v", err)
 		}
 		_ = resp.Body.Close()
-		if gotRESTAuth != "Bearer file-cred-token" || gotRESTQuotaProj != "quota-billing-proj" {
+		restMu.Lock()
+		restAuthSnap, restQuotaSnap := gotRESTAuth, gotRESTQuotaProj
+		restMu.Unlock()
+		if restAuthSnap != "Bearer file-cred-token" || restQuotaSnap != "quota-billing-proj" {
 			t.Errorf("BQ REST headers = (Auth=%q, Quota=%q), want (Bearer file-cred-token, quota-billing-proj)",
-				gotRESTAuth, gotRESTQuotaProj)
+				restAuthSnap, restQuotaSnap)
 		}
 
 		// 2. Storage options
@@ -621,9 +652,12 @@ func TestWireCredentialsEndpointsQuotaProjectAndImpersonation(t *testing.T) {
 			t.Fatalf("stClient.Get: %v", err)
 		}
 		_ = stResp.Body.Close()
-		if gotGCSAuth != "Bearer file-cred-token" || gotGCSQuotaProj != "quota-billing-proj" {
+		gcsMu.Lock()
+		gcsAuthSnap, gcsQuotaSnap := gotGCSAuth, gotGCSQuotaProj
+		gcsMu.Unlock()
+		if gcsAuthSnap != "Bearer file-cred-token" || gcsQuotaSnap != "quota-billing-proj" {
 			t.Errorf("GCS headers = (Auth=%q, Quota=%q), want (Bearer file-cred-token, quota-billing-proj)",
-				gotGCSAuth, gotGCSQuotaProj)
+				gcsAuthSnap, gcsQuotaSnap)
 		}
 
 		// 3. BigQuery Storage Write gRPC options over loopback http://127.0.0.1:port
@@ -674,11 +708,18 @@ func TestWireCredentialsEndpointsQuotaProjectAndImpersonation(t *testing.T) {
 		adcFile := writeExternalAccountCredFile(t, sourceTokenSrv.URL, universe)
 		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcFile)
 
-		var gotIAMHost, gotIAMPath, gotIAMAuth string
+		var (
+			iamMu      sync.Mutex
+			gotIAMHost string
+			gotIAMPath string
+			gotIAMAuth string
+		)
 		iamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			iamCalls.Add(1)
+			iamMu.Lock()
 			gotIAMAuth = r.Header.Get("Authorization")
 			gotIAMPath = r.URL.Path
+			iamMu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
 			_, _ = fmt.Fprintf(w, `{"accessToken":"impersonated-sovereign-token","expireTime":%q}`, exp)
@@ -693,7 +734,9 @@ func TestWireCredentialsEndpointsQuotaProjectAndImpersonation(t *testing.T) {
 				base:   base,
 				target: iamURL,
 				onRound: func(req *http.Request) {
+					iamMu.Lock()
 					gotIAMHost = req.URL.Host
+					iamMu.Unlock()
 				},
 			}
 		})
@@ -736,9 +779,14 @@ func TestWireCredentialsEndpointsQuotaProjectAndImpersonation(t *testing.T) {
 		}
 
 		// Exercise an authenticated request against a local mock endpoint using the impersonated client.
-		var gotAPIAuth string
+		var (
+			apiMu      sync.Mutex
+			gotAPIAuth string
+		)
 		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			apiMu.Lock()
 			gotAPIAuth = r.Header.Get("Authorization")
+			apiMu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"ok":true}`)
 		}))
@@ -752,24 +800,35 @@ func TestWireCredentialsEndpointsQuotaProjectAndImpersonation(t *testing.T) {
 		if sourceCalls.Load() != 1 || iamCalls.Load() != 1 {
 			t.Errorf("token exchange counts = (source=%d, iam=%d), want (1, 1)", sourceCalls.Load(), iamCalls.Load())
 		}
-		if gotIAMHost != "iamcredentials."+universe {
-			t.Errorf("IAM Credentials host = %q, want %q", gotIAMHost, "iamcredentials."+universe)
+		iamMu.Lock()
+		iamHostSnap, iamAuthSnap, iamPathSnap := gotIAMHost, gotIAMAuth, gotIAMPath
+		iamMu.Unlock()
+		apiMu.Lock()
+		apiAuthSnap := gotAPIAuth
+		apiMu.Unlock()
+		if iamHostSnap != "iamcredentials."+universe {
+			t.Errorf("IAM Credentials host = %q, want %q", iamHostSnap, "iamcredentials."+universe)
 		}
-		if gotIAMAuth != "Bearer ambient-source-token" {
-			t.Errorf("IAM Credentials Authorization = %q, want Bearer ambient-source-token", gotIAMAuth)
+		if iamAuthSnap != "Bearer ambient-source-token" {
+			t.Errorf("IAM Credentials Authorization = %q, want Bearer ambient-source-token", iamAuthSnap)
 		}
-		if !strings.Contains(gotIAMPath, "serviceAccounts/"+targetSA+":generateAccessToken") {
-			t.Errorf("IAM Credentials path = %q, want target %s", gotIAMPath, targetSA)
+		if !strings.Contains(iamPathSnap, "serviceAccounts/"+targetSA+":generateAccessToken") {
+			t.Errorf("IAM Credentials path = %q, want target %s", iamPathSnap, targetSA)
 		}
-		if gotAPIAuth != "Bearer impersonated-sovereign-token" {
-			t.Errorf("downstream BigQuery Authorization = %q, want Bearer impersonated-sovereign-token", gotAPIAuth)
+		if apiAuthSnap != "Bearer impersonated-sovereign-token" {
+			t.Errorf("downstream BigQuery Authorization = %q, want Bearer impersonated-sovereign-token", apiAuthSnap)
 		}
 	})
 
 	t.Run("extraOpts WithoutAuthentication stays compatible with endpoint and quota flags", func(t *testing.T) {
-		var gotPath string
+		var (
+			pathMu  sync.Mutex
+			gotPath string
+		)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			pathMu.Lock()
 			gotPath = r.URL.Path
+			pathMu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"ok":true}`)
 		}))
@@ -799,8 +858,11 @@ func TestWireCredentialsEndpointsQuotaProjectAndImpersonation(t *testing.T) {
 			t.Fatalf("hc.Get: %v", err)
 		}
 		_ = resp.Body.Close()
-		if gotPath != "/bigquery/v2/projects/p/datasets/d" {
-			t.Errorf("request path = %q, want /bigquery/v2/projects/p/datasets/d", gotPath)
+		pathMu.Lock()
+		pathSnap := gotPath
+		pathMu.Unlock()
+		if pathSnap != "/bigquery/v2/projects/p/datasets/d" {
+			t.Errorf("request path = %q, want /bigquery/v2/projects/p/datasets/d", pathSnap)
 		}
 
 		stOpts, closeSt, err := cfg.StorageOptions(ctx, nil, option.WithoutAuthentication())
@@ -819,21 +881,31 @@ func TestWireCredentialsEndpointsQuotaProjectAndImpersonation(t *testing.T) {
 	})
 
 	t.Run("gdch_service_account exchanges token using target endpoint STSAudience", func(t *testing.T) {
-		var gotAudience string
+		var (
+			gdchMu      sync.Mutex
+			gotAudience string
+		)
 		gdchTokenSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var body map[string]string
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Errorf("Decode GDCH request: %v", err)
 			}
+			gdchMu.Lock()
 			gotAudience = body["audience"]
+			gdchMu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"access_token":"gdch-sts-token","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":3600}`)
 		}))
 		defer gdchTokenSrv.Close()
 
-		var gotAuth string
+		var (
+			apiMu   sync.Mutex
+			gotAuth string
+		)
 		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			apiMu.Lock()
 			gotAuth = r.Header.Get("Authorization")
+			apiMu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"ok":true}`)
 		}))
@@ -880,11 +952,17 @@ func TestWireCredentialsEndpointsQuotaProjectAndImpersonation(t *testing.T) {
 			t.Fatalf("GDCH hc.Get: %v", err)
 		}
 		_ = resp.Body.Close()
-		if gotAudience != apiSrv.URL {
-			t.Errorf("GDCH STS audience = %q, want %q", gotAudience, apiSrv.URL)
+		gdchMu.Lock()
+		audSnap := gotAudience
+		gdchMu.Unlock()
+		apiMu.Lock()
+		authSnap := gotAuth
+		apiMu.Unlock()
+		if audSnap != apiSrv.URL {
+			t.Errorf("GDCH STS audience = %q, want %q", audSnap, apiSrv.URL)
 		}
-		if gotAuth != "Bearer gdch-sts-token" {
-			t.Errorf("GDCH Authorization = %q, want Bearer gdch-sts-token", gotAuth)
+		if authSnap != "Bearer gdch-sts-token" {
+			t.Errorf("GDCH Authorization = %q, want Bearer gdch-sts-token", authSnap)
 		}
 	})
 
@@ -912,16 +990,15 @@ func TestWireCredentialsEndpointsQuotaProjectAndImpersonation(t *testing.T) {
 			<-grpcDone
 		}()
 
-		// Use authorized_user (whose cloud.google.com/go/auth loader sets
-		// creds.UniverseDomain strictly to f.UniverseDomain from JSON, ignoring
-		// DetectOptions.UniverseDomain) plus external_account for live gRPC RPCs.
+		// Use mixed-case "Apis-Tpclp.Goog" in JSON so lowercasing fileUniverse
+		// would mismatch creds.UniverseDomain() and fail this regression test.
 		authUserPath := filepath.Join(t.TempDir(), "auth_user_universe.json")
 		authUserJSON := `{
 			"type": "authorized_user",
 			"client_id": "cid",
 			"client_secret": "csec",
 			"refresh_token": "rtok",
-			"universe_domain": "apis-tpclp.goog"
+			"universe_domain": "Apis-Tpclp.Goog"
 		}`
 		if err := os.WriteFile(authUserPath, []byte(authUserJSON), 0o600); err != nil {
 			t.Fatal(err)
@@ -932,12 +1009,12 @@ func TestWireCredentialsEndpointsQuotaProjectAndImpersonation(t *testing.T) {
 			CredentialsFile: authUserPath,
 			UniverseDomain:  "APIS-TPCLP.GOOG",
 		}
-		effectiveUD, _, _, _, err := userCfg.resolveAndValidate(nil)
+		resolved, err := userCfg.resolveAndValidate(nil)
 		if err != nil {
 			t.Fatalf("resolveAndValidate: %v", err)
 		}
-		if effectiveUD != "apis-tpclp.goog" {
-			t.Fatalf("effectiveUniverse = %q, want exact JSON casing %q", effectiveUD, "apis-tpclp.goog")
+		if resolved.effectiveUniverse != "Apis-Tpclp.Goog" {
+			t.Fatalf("effectiveUniverse = %q, want exact JSON casing %q", resolved.effectiveUniverse, "Apis-Tpclp.Goog")
 		}
 		bqOpts, closeUserBQ, err := userCfg.BigQueryRESTOptions(ctx)
 		if err != nil {
@@ -973,9 +1050,9 @@ func TestWireCredentialsEndpointsQuotaProjectAndImpersonation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("creds.UniverseDomain: %v", err)
 		}
-		if gotCredUD != effectiveUD || clientUD != effectiveUD {
-			t.Fatalf("creds.UniverseDomain()=%q, clientUniverseDomain=%q, effectiveUniverse=%q; all must match case-sensitively",
-				gotCredUD, clientUD, effectiveUD)
+		if gotCredUD != "Apis-Tpclp.Goog" || clientUD != "Apis-Tpclp.Goog" {
+			t.Fatalf("creds.UniverseDomain()=%q, clientUniverseDomain=%q, want exact JSON casing %q",
+				gotCredUD, clientUD, "Apis-Tpclp.Goog")
 		}
 
 		_, bqEndpoint, closeHC, err := googlehttp.NewClient(ctx, []string{"https://www.googleapis.com/auth/bigquery"}, bqOpts...)
@@ -1121,4 +1198,431 @@ func TestDefaultUniversePreservesMTLSEndpoints(t *testing.T) {
 			}
 		})
 	}
+}
+
+func writeServiceAccountCredFile(t *testing.T, privPEM, universe string) string {
+	t.Helper()
+	payload := map[string]any{
+		"type":           "service_account",
+		"project_id":     "test-proj",
+		"private_key_id": "kid1",
+		"private_key":    privPEM,
+		"client_email":   "sa@test-proj.iam.gserviceaccount.com",
+		"token_uri":      "https://oauth2.googleapis.com/token",
+	}
+	if universe != "" {
+		payload["universe_domain"] = universe
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credPath := filepath.Join(t.TempDir(), "sa.json")
+	if err := os.WriteFile(credPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return credPath
+}
+
+func TestGoogleCloudUniverseDomainEnvAndSyncValidation(t *testing.T) {
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	privPEM := generateRSAPrivateKeyPEM(t)
+
+	gduSAWithoutUniverse := writeServiceAccountCredFile(t, privPEM, "")
+	gduSAExplicitUniverse := writeServiceAccountCredFile(t, privPEM, "googleapis.com")
+	sovereignSA := writeServiceAccountCredFile(t, privPEM, "sovereign.example")
+
+	t.Run("invalid GOOGLE_CLOUD_UNIVERSE_DOMAIN rejected when flag unset", func(t *testing.T) {
+		for _, bad := range []string{"   ", "https://sovereign.example", "not_a_domain"} {
+			t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", bad)
+			cfg := &Config{}
+			err := cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), "GOOGLE_CLOUD_UNIVERSE_DOMAIN") {
+				t.Errorf("GOOGLE_CLOUD_UNIVERSE_DOMAIN=%q: Validate()=%v, want GOOGLE_CLOUD_UNIVERSE_DOMAIN error", bad, err)
+			}
+		}
+	})
+
+	t.Run("GOOGLE_CLOUD_UNIVERSE_DOMAIN derives sovereign storage and BQ endpoints", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "sovereign.example")
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", sovereignSA)
+
+		for _, tc := range []struct {
+			name string
+			cfg  Config
+		}{
+			{name: "zero config with sovereign env and ADC", cfg: Config{}},
+			{name: "quota-project with sovereign env and ADC", cfg: Config{QuotaProject: "billing-proj"}},
+			{name: "impersonation with sovereign env and ADC", cfg: Config{ImpersonateServiceAccount: "target@test-proj.iam.gserviceaccount.com"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				cfg := tc.cfg
+
+				stOpts, closeSt, err := cfg.StorageOptions(ctx, nil)
+				if err != nil {
+					t.Fatalf("StorageOptions: %v", err)
+				}
+				defer closeSt()
+				_, stEP, closeStHC, err := googlehttp.NewClient(ctx, []string{defaultStorageReadOnlyScope}, stOpts...)
+				if err != nil {
+					t.Fatalf("googlehttp.NewClient(Storage): %v", err)
+				}
+				defer closeStHC()
+				if want := "https://storage.sovereign.example"; stEP != want {
+					t.Errorf("Storage endpoint = %q, want %q", stEP, want)
+				}
+
+				bqOpts, closeBQ, err := cfg.BigQueryRESTOptions(ctx)
+				if err != nil {
+					t.Fatalf("BigQueryRESTOptions: %v", err)
+				}
+				defer closeBQ()
+				_, bqEP, closeBQHC, err := googlehttp.NewClient(ctx, []string{bigqueryapi.BigqueryScope}, bqOpts...)
+				if err != nil {
+					t.Fatalf("googlehttp.NewClient(BQ): %v", err)
+				}
+				defer closeBQHC()
+				if want := "https://bigquery.sovereign.example/bigquery/v2/"; bqEP != want {
+					t.Errorf("BQ REST endpoint = %q, want %q", bqEP, want)
+				}
+			})
+		}
+	})
+
+	t.Run("GOOGLE_CLOUD_UNIVERSE_DOMAIN conflicts with GDU credentials-file", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "sovereign.example")
+		for _, tc := range []struct {
+			name string
+			path string
+		}{
+			{name: "explicit googleapis.com in file", path: gduSAExplicitUniverse},
+			{name: "omitted universe_domain in file", path: gduSAWithoutUniverse},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := &Config{CredentialsFile: tc.path}
+				err := cfg.Validate()
+				if err == nil || !strings.Contains(err.Error(), "GOOGLE_CLOUD_UNIVERSE_DOMAIN") || !strings.Contains(err.Error(), "conflicts with universe_domain") {
+					t.Fatalf("Validate() = %v, want GOOGLE_CLOUD_UNIVERSE_DOMAIN conflict error", err)
+				}
+			})
+		}
+	})
+
+	t.Run("-universe-domain overrides GOOGLE_CLOUD_UNIVERSE_DOMAIN", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "sovereign.example")
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "always")
+
+		cfg := &Config{
+			CredentialsFile: gduSAWithoutUniverse,
+			UniverseDomain:  "googleapis.com",
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate(): %v", err)
+		}
+		ctx := context.Background()
+		bqOpts, closeBQ, err := cfg.BigQueryRESTOptions(ctx)
+		if err != nil {
+			t.Fatalf("BigQueryRESTOptions: %v", err)
+		}
+		defer closeBQ()
+		bqSvc, err := bigqueryapi.NewService(ctx, bqOpts...)
+		if err != nil {
+			t.Fatalf("bigqueryapi.NewService: %v", err)
+		}
+		if want := "https://bigquery.mtls.googleapis.com/bigquery/v2/"; bqSvc.BasePath != want {
+			t.Errorf("bigqueryapi.Service.BasePath = %q, want %q", bqSvc.BasePath, want)
+		}
+	})
+
+	t.Run("ambient ADC universe mismatch fails synchronously in option builders", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", gduSAWithoutUniverse)
+
+		cases := []struct {
+			name string
+			env  string
+			cfg  Config
+		}{
+			{
+				name: "ambient GDU ADC + -universe-domain=apis-tpclp.goog",
+				cfg:  Config{UniverseDomain: "apis-tpclp.goog"},
+			},
+			{
+				name: "ambient GDU ADC + -impersonate-service-account + -universe-domain=apis-tpclp.goog",
+				cfg: Config{
+					ImpersonateServiceAccount: "target@test-proj.iam.gserviceaccount.com",
+					UniverseDomain:            "apis-tpclp.goog",
+				},
+			},
+			{
+				name: "ambient GDU ADC + GOOGLE_CLOUD_UNIVERSE_DOMAIN=sovereign.example",
+				env:  "sovereign.example",
+				cfg:  Config{QuotaProject: "billing-proj"},
+			},
+			{
+				name: "ambient GDU ADC + -impersonate-service-account + GOOGLE_CLOUD_UNIVERSE_DOMAIN=sovereign.example",
+				env:  "sovereign.example",
+				cfg:  Config{ImpersonateServiceAccount: "target@test-proj.iam.gserviceaccount.com"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.env)
+				ctx := context.Background()
+				cfg := tc.cfg
+
+				if _, closeBQ, err := cfg.BigQueryRESTOptions(ctx); err == nil {
+					closeBQ()
+					t.Error("BigQueryRESTOptions succeeded, want synchronous universe conflict error")
+				} else if !strings.Contains(err.Error(), "conflicts with credentials universe_domain") {
+					t.Errorf("BigQueryRESTOptions error = %q, want credentials universe_domain conflict", err.Error())
+				}
+
+				if _, closeW, err := cfg.BigQueryWriteOptions(ctx); err == nil {
+					closeW()
+					t.Error("BigQueryWriteOptions succeeded, want synchronous universe conflict error")
+				} else if !strings.Contains(err.Error(), "conflicts with credentials universe_domain") {
+					t.Errorf("BigQueryWriteOptions error = %q, want credentials universe_domain conflict", err.Error())
+				}
+
+				if _, closeSt, err := cfg.StorageOptions(ctx, nil); err == nil {
+					closeSt()
+					t.Error("StorageOptions succeeded, want synchronous universe conflict error")
+				} else if !strings.Contains(err.Error(), "conflicts with credentials universe_domain") {
+					t.Errorf("StorageOptions error = %q, want credentials universe_domain conflict", err.Error())
+				}
+			})
+		}
+	})
+
+	t.Run("ambient sovereign ADC with default universe fails synchronously", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", sovereignSA)
+
+		cfg := &Config{QuotaProject: "billing-proj"}
+		_, closeBQ, err := cfg.BigQueryRESTOptions(context.Background())
+		if err == nil {
+			closeBQ()
+			t.Fatal("BigQueryRESTOptions succeeded for sovereign ADC under default universe, want conflict error")
+		}
+		if !strings.Contains(err.Error(), "conflicts with credentials universe_domain") {
+			t.Errorf("BigQueryRESTOptions error = %q, want universe_domain conflict", err.Error())
+		}
+	})
+}
+
+func TestImpersonatedServiceAccountNestedSourceUniverse(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+
+	dir := t.TempDir()
+	writeFile := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	nestedOnlyFile := writeFile("imp_nested_only.json", `{
+		"type": "impersonated_service_account",
+		"service_account_impersonation_url": "https://iamcredentials.sovereign.example/v1/projects/-/serviceAccounts/target@test-proj.iam.gserviceaccount.com:generateAccessToken",
+		"source_credentials": {
+			"type": "authorized_user",
+			"client_id": "cid",
+			"client_secret": "csec",
+			"refresh_token": "rtok",
+			"universe_domain": "Sovereign.Example"
+		}
+	}`)
+	conflictFile := writeFile("imp_conflict.json", `{
+		"type": "impersonated_service_account",
+		"universe_domain": "googleapis.com",
+		"service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/target@test-proj.iam.gserviceaccount.com:generateAccessToken",
+		"source_credentials": {
+			"type": "authorized_user",
+			"client_id": "cid",
+			"client_secret": "csec",
+			"refresh_token": "rtok",
+			"universe_domain": "sovereign.example"
+		}
+	}`)
+	badSourceUniverseFile := writeFile("imp_bad_source_ud.json", `{
+		"type": "impersonated_service_account",
+		"service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/target@test-proj.iam.gserviceaccount.com:generateAccessToken",
+		"source_credentials": {
+			"type": "authorized_user",
+			"client_id": "cid",
+			"client_secret": "csec",
+			"refresh_token": "rtok",
+			"universe_domain": "https://bad.universe"
+		}
+	}`)
+
+	t.Run("promotes nested source_credentials.universe_domain for endpoints and credentials", func(t *testing.T) {
+		ctx := context.Background()
+		cfg := &Config{CredentialsFile: nestedOnlyFile}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate(): %v", err)
+		}
+
+		bqOpts, closeBQ, err := cfg.BigQueryRESTOptions(ctx)
+		if err != nil {
+			t.Fatalf("BigQueryRESTOptions: %v", err)
+		}
+		defer closeBQ()
+		_, bqEP, closeBQHC, err := googlehttp.NewClient(ctx, []string{bigqueryapi.BigqueryScope}, bqOpts...)
+		if err != nil {
+			t.Fatalf("googlehttp.NewClient(BQ): %v", err)
+		}
+		defer closeBQHC()
+		if want := "https://bigquery.sovereign.example/bigquery/v2/"; bqEP != want {
+			t.Errorf("BQ endpoint = %q, want %q", bqEP, want)
+		}
+
+		stOpts, closeSt, err := cfg.StorageOptions(ctx, nil)
+		if err != nil {
+			t.Fatalf("StorageOptions: %v", err)
+		}
+		defer closeSt()
+		_, stEP, closeStHC, err := googlehttp.NewClient(ctx, []string{defaultStorageReadOnlyScope}, stOpts...)
+		if err != nil {
+			t.Fatalf("googlehttp.NewClient(Storage): %v", err)
+		}
+		defer closeStHC()
+		if want := "https://storage.sovereign.example"; stEP != want {
+			t.Errorf("Storage endpoint = %q, want %q", stEP, want)
+		}
+	})
+
+	t.Run("nested source_credentials.universe_domain conflicts with -universe-domain=googleapis.com", func(t *testing.T) {
+		cfg := &Config{CredentialsFile: nestedOnlyFile, UniverseDomain: "googleapis.com"}
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "conflicts with universe_domain") {
+			t.Fatalf("Validate() = %v, want universe_domain conflict", err)
+		}
+	})
+
+	t.Run("top-level vs source_credentials universe_domain conflict rejected", func(t *testing.T) {
+		cfg := &Config{CredentialsFile: conflictFile}
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "conflicts with source_credentials universe_domain") {
+			t.Fatalf("Validate() = %v, want source_credentials universe_domain conflict", err)
+		}
+	})
+
+	t.Run("invalid source_credentials universe_domain rejected", func(t *testing.T) {
+		cfg := &Config{CredentialsFile: badSourceUniverseFile}
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "invalid source_credentials universe_domain") {
+			t.Fatalf("Validate() = %v, want invalid source_credentials universe_domain error", err)
+		}
+	})
+}
+
+func TestConfigIsZeroWhitespaceSliceHasAuthOptionAndNonSeekableFile(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+
+	t.Run("IsZero rejects whitespace-only fields and option builders validate them", func(t *testing.T) {
+		cases := []Config{
+			{CredentialsFile: "   "},
+			{ImpersonateServiceAccount: "   "},
+			{QuotaProject: "   "},
+			{UniverseDomain: "   "},
+			{BigQueryEndpoint: "   "},
+			{StorageEndpoint: "   "},
+		}
+		ctx := context.Background()
+		for _, tc := range cases {
+			cfg := tc
+			if cfg.IsZero() {
+				t.Errorf("Config(%+v).IsZero() = true, want false", cfg)
+			}
+			if _, closeBQ, err := cfg.BigQueryRESTOptions(ctx); err == nil {
+				closeBQ()
+				t.Errorf("BigQueryRESTOptions(%+v) succeeded, want validation error", cfg)
+			}
+			if _, closeW, err := cfg.BigQueryWriteOptions(ctx); err == nil {
+				closeW()
+				t.Errorf("BigQueryWriteOptions(%+v) succeeded, want validation error", cfg)
+			}
+			if _, closeSt, err := cfg.StorageOptions(ctx, nil); err == nil {
+				closeSt()
+				t.Errorf("StorageOptions(%+v) succeeded, want validation error", cfg)
+			}
+		}
+	})
+
+	t.Run("sliceHasAuthOption detects pointer-backed option.WithCredentials", func(t *testing.T) {
+		if !sliceHasAuthOption([]option.ClientOption{option.WithCredentials(nil)}) {
+			t.Fatal("sliceHasAuthOption(option.WithCredentials(nil)) = false, want true")
+		}
+		if sliceHasAuthOption([]option.ClientOption{option.WithEndpoint("https://example.com")}) {
+			t.Fatal("sliceHasAuthOption(option.WithEndpoint) = true, want false")
+		}
+	})
+
+	t.Run("non-seekable pipe /dev/fd credentials file works across Validate and option builders", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("non-seekable /dev/fd pipe test requires Linux /dev/fd")
+		}
+		privPEM := generateRSAPrivateKeyPEM(t)
+		raw, err := json.Marshal(map[string]any{
+			"type":           "service_account",
+			"project_id":     "test-proj",
+			"private_key_id": "kid1",
+			"private_key":    privPEM,
+			"client_email":   "sa@test-proj.iam.gserviceaccount.com",
+			"token_uri":      "https://oauth2.googleapis.com/token",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = r.Close() }()
+		writeErrCh := make(chan error, 1)
+		go func() {
+			_, werr := w.Write(raw)
+			cerr := w.Close()
+			if werr != nil {
+				writeErrCh <- werr
+				return
+			}
+			writeErrCh <- cerr
+		}()
+
+		fdPath := fmt.Sprintf("/dev/fd/%d", r.Fd())
+		cfg := &Config{CredentialsFile: fdPath}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate(%s): %v", fdPath, err)
+		}
+		if werr := <-writeErrCh; werr != nil {
+			t.Fatalf("pipe write: %v", werr)
+		}
+
+		ctx := context.Background()
+		_, closeBQ, err := cfg.BigQueryRESTOptions(ctx)
+		if err != nil {
+			t.Fatalf("BigQueryRESTOptions(%s): %v", fdPath, err)
+		}
+		defer closeBQ()
+
+		_, closeW, err := cfg.BigQueryWriteOptions(ctx)
+		if err != nil {
+			t.Fatalf("BigQueryWriteOptions(%s): %v", fdPath, err)
+		}
+		defer closeW()
+
+		_, closeSt, err := cfg.StorageOptions(ctx, nil)
+		if err != nil {
+			t.Fatalf("StorageOptions(%s): %v", fdPath, err)
+		}
+		defer closeSt()
+	})
 }

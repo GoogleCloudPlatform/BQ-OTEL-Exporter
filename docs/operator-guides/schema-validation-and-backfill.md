@@ -26,8 +26,8 @@ Storage.
 | `-credentials-file` | string | `""` | Path to a Google credentials JSON file (mutually exclusive with `-impersonate-service-account`). |
 | `-impersonate-service-account` | string | `""` | Target service account email to impersonate using ambient Application Default Credentials. |
 | `-quota-project` | string | `""` | Google Cloud project ID billed for API quota (`X-Goog-User-Project`). |
-| `-universe-domain` | string | `""` | Google Cloud universe domain override (defaults to `googleapis.com`). |
-| `-bigquery-endpoint` | string | `""` | Custom BigQuery API endpoint (`https://host[:port][/path]` or loopback `http://127.0.0.1:port`). |
+| `-universe-domain` | string | `""` | Google Cloud universe domain override (defaults to `GOOGLE_CLOUD_UNIVERSE_DOMAIN`, credential `universe_domain`, or `googleapis.com`). |
+| `-bigquery-endpoint` | string | `""` | Custom BigQuery API endpoint (`https://host[:port][/path]` or loopback `http://127.0.0.1:port`). Applied to both BigQuery REST (`schema`, `views`, `iam`) and Storage Write (`storage-write`) checks; PSC or regional deployments with separate `bigquery-*` and `bigquerystorage-*` hostnames need either a unified proxy or split `-checks=schema,views,iam` and `-checks=storage-write` invocations. |
 | `-storage-endpoint` | string | `""` | Custom Cloud Storage API endpoint (validated for shared CLI flag parity; `bq-otel-validate` contacts only BigQuery APIs). |
 
 ### Validating After Deploy
@@ -138,7 +138,7 @@ When `auto_create.tables` is `false`:
 | `-credentials-file` | string | `""` | Path to a Google credentials JSON file (mutually exclusive with `-impersonate-service-account`). |
 | `-impersonate-service-account` | string | `""` | Target service account email to impersonate using ambient Application Default Credentials. |
 | `-quota-project` | string | `""` | Google Cloud project ID billed for API quota (`X-Goog-User-Project`). |
-| `-universe-domain` | string | `""` | Google Cloud universe domain override (defaults to `googleapis.com`). |
+| `-universe-domain` | string | `""` | Google Cloud universe domain override (defaults to `GOOGLE_CLOUD_UNIVERSE_DOMAIN`, credential `universe_domain`, or `googleapis.com`). |
 | `-bigquery-endpoint` | string | `""` | Custom BigQuery Storage Write API endpoint (`https://host[:port]`, `host:port`, or loopback `http://127.0.0.1:port`). |
 | `-storage-endpoint` | string | `""` | Custom Cloud Storage API endpoint (`https://host[:port][/path]` or loopback `http://127.0.0.1:port`). |
 

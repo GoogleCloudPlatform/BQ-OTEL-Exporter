@@ -48,16 +48,32 @@ var (
 
 // extractFlags parses the Go source of cmd/<dir>/main.go and returns the
 // flag names defined via flag.NewFlagSet methods (fs.String, fs.Int, fs.Bool,
-// fs.Float64, fs.Duration, fs.Var) and flag package equivalents.
+// fs.Float64, fs.Duration, fs.Var), flag package equivalents, and any shared
+// cliauth.RegisterFlags registration.
 func extractFlags(t *testing.T, dir string) []string {
 	t.Helper()
-	src := filepath.Join(testsupport.RepoRoot(t), filepath.FromSlash(dir), "main.go")
+	repoRoot := testsupport.RepoRoot(t)
+	src := filepath.Join(repoRoot, filepath.FromSlash(dir), "main.go")
+	flags, usesCliauth := extractFlagsFromFile(t, src)
+	if usesCliauth {
+		sharedSrc := filepath.Join(repoRoot, "internal", "cliauth", "cliauth.go")
+		sharedFlags, _ := extractFlagsFromFile(t, sharedSrc)
+		flags = append(flags, sharedFlags...)
+	}
+	return flags
+}
+
+func extractFlagsFromFile(t *testing.T, src string) ([]string, bool) {
+	t.Helper()
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, src, nil, 0)
 	if err != nil {
 		t.Fatalf("parsing %s: %v", src, err)
 	}
-	var flags []string
+	var (
+		flags       []string
+		usesCliauth bool
+	)
 	flagMethods := map[string]bool{
 		"String": true, "Int": true, "Bool": true,
 		"Float64": true, "Duration": true, "Var": true,
@@ -71,6 +87,10 @@ func extractFlags(t *testing.T, dir string) []string {
 		}
 		sel, ok := call.Fun.(*ast.SelectorExpr)
 		if !ok {
+			return true
+		}
+		if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "cliauth" && sel.Sel.Name == "RegisterFlags" {
+			usesCliauth = true
 			return true
 		}
 		method := sel.Sel.Name
@@ -97,7 +117,7 @@ func extractFlags(t *testing.T, dir string) []string {
 		}
 		return true
 	})
-	return flags
+	return flags, usesCliauth
 }
 
 func TestOperatorGuidesExistAndNonEmpty(t *testing.T) {

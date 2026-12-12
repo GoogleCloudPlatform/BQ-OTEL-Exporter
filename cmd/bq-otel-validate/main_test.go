@@ -606,9 +606,15 @@ func TestEnterpriseAuthAndEndpointFlags(t *testing.T) {
 		defer srcSrv.Close()
 		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", writeValidateExtCreds(t, srcSrv.URL, universe))
 
-		var gotIAMHost, gotIAMPath string
+		var (
+			iamMu      sync.Mutex
+			gotIAMHost string
+			gotIAMPath string
+		)
 		iamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			iamMu.Lock()
 			gotIAMPath = r.URL.Path
+			iamMu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
 			_, _ = fmt.Fprintf(w, `{"accessToken":"impersonated-validate-token","expireTime":%q}`, exp)
@@ -623,7 +629,9 @@ func TestEnterpriseAuthAndEndpointFlags(t *testing.T) {
 				base:   base,
 				target: iamURL,
 				onRound: func(req *http.Request) {
+					iamMu.Lock()
 					gotIAMHost = req.URL.Host
+					iamMu.Unlock()
 				},
 			}
 		})
@@ -647,8 +655,11 @@ func TestEnterpriseAuthAndEndpointFlags(t *testing.T) {
 		if code != 0 || stderr != "" {
 			t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
 		}
-		if gotIAMHost != "iamcredentials."+universe || !strings.Contains(gotIAMPath, targetSA+":generateAccessToken") {
-			t.Errorf("IAM request = (host=%q, path=%q), want iamcredentials.%s & %s", gotIAMHost, gotIAMPath, universe, targetSA)
+		iamMu.Lock()
+		iamHostSnap, iamPathSnap := gotIAMHost, gotIAMPath
+		iamMu.Unlock()
+		if iamHostSnap != "iamcredentials."+universe || !strings.Contains(iamPathSnap, targetSA+":generateAccessToken") {
+			t.Errorf("IAM request = (host=%q, path=%q), want iamcredentials.%s & %s", iamHostSnap, iamPathSnap, universe, targetSA)
 		}
 		f.mu.Lock()
 		restAuth := slices.Clone(f.authHeaders)

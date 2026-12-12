@@ -6,7 +6,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
@@ -1244,9 +1248,14 @@ func TestCLIEnterpriseAuthAndEndpointFlags(t *testing.T) {
 		})
 		defer restore()
 
-		var gotGCSAuth string
+		var (
+			gcsMu      sync.Mutex
+			gotGCSAuth string
+		)
 		gcsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gcsMu.Lock()
 			gotGCSAuth = r.Header.Get("Authorization")
+			gcsMu.Unlock()
 			w.Header().Set("Content-Type", "application/octet-stream")
 			_, _ = io.WriteString(w, offloadedPayload)
 		}))
@@ -1282,8 +1291,11 @@ func TestCLIEnterpriseAuthAndEndpointFlags(t *testing.T) {
 		bqMu.Lock()
 		bqAuthSnap := gotBQAuth
 		bqMu.Unlock()
-		if bqAuthSnap != "Bearer impersonated-replay-token" || gotGCSAuth != "Bearer impersonated-replay-token" {
-			t.Errorf("auth headers = (bq=%q, gcs=%q), want Bearer impersonated-replay-token", bqAuthSnap, gotGCSAuth)
+		gcsMu.Lock()
+		gcsAuthSnap := gotGCSAuth
+		gcsMu.Unlock()
+		if bqAuthSnap != "Bearer impersonated-replay-token" || gcsAuthSnap != "Bearer impersonated-replay-token" {
+			t.Errorf("auth headers = (bq=%q, gcs=%q), want Bearer impersonated-replay-token", bqAuthSnap, gcsAuthSnap)
 		}
 	})
 
@@ -1338,6 +1350,127 @@ func TestCLIEnterpriseAuthAndEndpointFlags(t *testing.T) {
 		}
 		if string(gotOut) != existingContent {
 			t.Fatalf("-output was modified/truncated: got %q, want %q", string(gotOut), existingContent)
+		}
+	})
+
+	t.Run("ambient ADC and GOOGLE_CLOUD_UNIVERSE_DOMAIN mismatches fail before truncating -output", func(t *testing.T) {
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		privPEM := string(pem.EncodeToMemory(&pem.Block{
+			Type:  "RSA PRIVATE KEY",
+			Bytes: x509.MarshalPKCS1PrivateKey(key),
+		}))
+		saJSON, err := json.Marshal(map[string]any{
+			"type":           "service_account",
+			"project_id":     "proj",
+			"private_key_id": "kid1",
+			"private_key":    privPEM,
+			"client_email":   "sa@proj.iam.gserviceaccount.com",
+			"token_uri":      "https://oauth2.googleapis.com/token",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		saPath := filepath.Join(dir, "gdu_sa.json")
+		if err := os.WriteFile(saPath, saJSON, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			name     string
+			envUD    string
+			args     []string
+			wantCode int
+			wantErr  string
+		}{
+			{
+				name: "service_account file without universe_domain + -universe-domain=apis-tpclp.goog",
+				args: []string{
+					"-bq-project=proj",
+					"-bq-dataset=ds",
+					"-bigquery-endpoint=http://127.0.0.1:1",
+					"-credentials-file=" + saPath,
+					"-universe-domain=apis-tpclp.goog",
+				},
+				wantCode: 2,
+				wantErr:  "conflicts with universe_domain",
+			},
+			{
+				name: "ambient GDU ADC + -universe-domain=apis-tpclp.goog",
+				args: []string{
+					"-bq-project=proj",
+					"-bq-dataset=ds",
+					"-bigquery-endpoint=http://127.0.0.1:1",
+					"-universe-domain=apis-tpclp.goog",
+				},
+				wantCode: 1,
+				wantErr:  "conflicts with credentials universe_domain",
+			},
+			{
+				name: "ambient GDU ADC + -impersonate-service-account + -universe-domain=apis-tpclp.goog",
+				args: []string{
+					"-bq-project=proj",
+					"-bq-dataset=ds",
+					"-bigquery-endpoint=http://127.0.0.1:1",
+					"-impersonate-service-account=replay@proj.iam.gserviceaccount.com",
+					"-universe-domain=apis-tpclp.goog",
+				},
+				wantCode: 1,
+				wantErr:  "conflicts with credentials universe_domain",
+			},
+			{
+				name:  "ambient GDU ADC + GOOGLE_CLOUD_UNIVERSE_DOMAIN=sovereign.example",
+				envUD: "sovereign.example",
+				args: []string{
+					"-bq-project=proj",
+					"-bq-dataset=ds",
+					"-bigquery-endpoint=http://127.0.0.1:1",
+				},
+				wantCode: 1,
+				wantErr:  "conflicts with credentials universe_domain",
+			},
+			{
+				name:  "ambient GDU ADC + -impersonate-service-account + GOOGLE_CLOUD_UNIVERSE_DOMAIN=sovereign.example",
+				envUD: "sovereign.example",
+				args: []string{
+					"-bq-project=proj",
+					"-bq-dataset=ds",
+					"-bigquery-endpoint=http://127.0.0.1:1",
+					"-impersonate-service-account=replay@proj.iam.gserviceaccount.com",
+				},
+				wantCode: 1,
+				wantErr:  "conflicts with credentials universe_domain",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", saPath)
+				t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.envUD)
+				outPath := filepath.Join(t.TempDir(), "existing-output.jsonl")
+				const existingContent = "existing-replay-output-must-not-be-truncated\n"
+				if err := os.WriteFile(outPath, []byte(existingContent), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				args := append(slices.Clone(tc.args), "-output="+outPath)
+				var stdout, stderr bytes.Buffer
+				code := run(args, strings.NewReader(""), &stdout, &stderr)
+				if code != tc.wantCode {
+					t.Fatalf("code=%d stderr=%q, want exit %d", code, stderr.String(), tc.wantCode)
+				}
+				if !strings.Contains(stderr.String(), tc.wantErr) {
+					t.Errorf("stderr=%q, want substring %q", stderr.String(), tc.wantErr)
+				}
+				gotOut, err := os.ReadFile(outPath)
+				if err != nil {
+					t.Fatalf("reading -output after auth failure: %v", err)
+				}
+				if string(gotOut) != existingContent {
+					t.Fatalf("-output was modified/truncated: got %q, want %q", string(gotOut), existingContent)
+				}
+			})
 		}
 	})
 }

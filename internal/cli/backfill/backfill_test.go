@@ -2032,3 +2032,36 @@ func TestBackfillStreamPoolSizeWithCallerWriteClientOptions(t *testing.T) {
 		})
 	}
 }
+
+func TestNewGCSStoreUniverseDomainResolution(t *testing.T) {
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+
+	t.Run("derives sovereign GCS endpoint from GOOGLE_CLOUD_UNIVERSE_DOMAIN", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "sovereign.example")
+		store, err := newGCSStore(context.Background(), Config{MaxAttempts: 1}, option.WithoutAuthentication())
+		if err != nil {
+			t.Fatalf("newGCSStore: %v", err)
+		}
+		defer store.close()
+		if want := "https://storage.sovereign.example"; store.baseURL != want {
+			t.Errorf("baseURL = %q, want %q", store.baseURL, want)
+		}
+	})
+
+	t.Run("explicit WithUniverseDomain googleapis.com overrides sovereign env", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "sovereign.example")
+		store, err := newGCSStore(
+			context.Background(),
+			Config{MaxAttempts: 1},
+			option.WithUniverseDomain("googleapis.com"),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("newGCSStore: %v", err)
+		}
+		defer store.close()
+		if store.baseURL != defaultGCSEndpoint {
+			t.Errorf("baseURL = %q, want %q", store.baseURL, defaultGCSEndpoint)
+		}
+	})
+}

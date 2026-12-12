@@ -2109,3 +2109,83 @@ func TestRunFailsLegacyV0Alpha2Tables(t *testing.T) {
 		}
 	})
 }
+
+func TestRunForwardsUniverseDomainOverEnv(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "sovereign.example")
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+
+	for _, tc := range []struct {
+		name     string
+		mtlsMode string
+		wantHost string
+	}{
+		{
+			name:     "standard endpoint uses googleapis.com despite sovereign env",
+			mtlsMode: "never",
+			wantHost: "bigquery.googleapis.com:443",
+		},
+		{
+			name:     "mTLS endpoint uses googleapis.com despite sovereign env",
+			mtlsMode: "always",
+			wantHost: "bigquery.mtls.googleapis.com:443",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", tc.mtlsMode)
+
+			origDefault := http.DefaultTransport
+			base, ok := origDefault.(*http.Transport)
+			if !ok {
+				t.Fatalf("http.DefaultTransport is %T, want *http.Transport", origDefault)
+			}
+			var (
+				dialMu    sync.Mutex
+				dialAddrs []string
+			)
+			sentinel := errors.New("captured dial address")
+			cloned := base.Clone()
+			cloned.DialContext = func(_ context.Context, _, addr string) (net.Conn, error) {
+				dialMu.Lock()
+				dialAddrs = append(dialAddrs, addr)
+				dialMu.Unlock()
+				return nil, sentinel
+			}
+			cloned.DialTLSContext = func(_ context.Context, _, addr string) (net.Conn, error) {
+				dialMu.Lock()
+				dialAddrs = append(dialAddrs, addr)
+				dialMu.Unlock()
+				return nil, sentinel
+			}
+			http.DefaultTransport = cloned
+			t.Cleanup(func() { http.DefaultTransport = origDefault })
+
+			cfg := Config{
+				Project:        testProject,
+				Dataset:        testDataset,
+				Signals:        []Signal{SignalTraces},
+				SkipQuarantine: true,
+				Checks:         []Category{CategorySchema},
+				Location:       "US",
+				ClientOptions: []option.ClientOption{
+					option.WithUniverseDomain("googleapis.com"),
+					option.WithoutAuthentication(),
+				},
+			}
+			_, err := Run(context.Background(), cfg)
+			if err != nil && strings.Contains(err.Error(), "mTLS is not supported") {
+				t.Fatalf("bq.NewClient ignored option.WithUniverseDomain(\"googleapis.com\"): %v", err)
+			}
+			dialMu.Lock()
+			gotAddrs := slices.Clone(dialAddrs)
+			dialMu.Unlock()
+			if len(gotAddrs) == 0 {
+				t.Fatalf("no dial attempted; err = %v", err)
+			}
+			for _, addr := range gotAddrs {
+				if addr != tc.wantHost {
+					t.Errorf("dialed %q, want %q (must not leak to sovereign.example)", addr, tc.wantHost)
+				}
+			}
+		})
+	}
+}

@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 
+	"cloud.google.com/go/auth"
 	"cloud.google.com/go/auth/credentials"
 	bigqueryapi "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/option"
@@ -101,6 +102,12 @@ func newImpersonationHTTPClient(ctx context.Context, opts ...option.ClientOption
 	return &http.Client{Transport: rt}, base.CloseIdleConnections, nil
 }
 
+type credFileCache struct {
+	mu   sync.Mutex
+	path string
+	data []byte
+}
+
 // Config holds the shared enterprise authentication and service-endpoint flags
 // registered across operator CLIs.
 type Config struct {
@@ -110,41 +117,56 @@ type Config struct {
 	UniverseDomain            string
 	BigQueryEndpoint          string
 	StorageEndpoint           string
+
+	credCache *credFileCache
 }
 
 // RegisterFlags registers the shared single-dash authentication and endpoint
 // flags on fs and returns the bound *Config.
 func RegisterFlags(fs *flag.FlagSet) *Config {
-	var cfg Config
+	cfg := &Config{credCache: &credFileCache{}}
 	cfg.RegisterFlags(fs)
-	return &cfg
+	return cfg
 }
 
 // RegisterFlags registers the shared single-dash authentication and endpoint
 // flags on fs, binding them to c.
 func (c *Config) RegisterFlags(fs *flag.FlagSet) {
+	if c.credCache == nil {
+		c.credCache = &credFileCache{}
+	}
 	fs.StringVar(&c.CredentialsFile, "credentials-file", "", "Path to a Google credentials JSON file (mutually exclusive with -impersonate-service-account)")
 	fs.StringVar(&c.ImpersonateServiceAccount, "impersonate-service-account", "", "Target service account email to impersonate using ambient Application Default Credentials")
 	fs.StringVar(&c.QuotaProject, "quota-project", "", "Google Cloud project ID billed for API quota")
-	fs.StringVar(&c.UniverseDomain, "universe-domain", "", "Google Cloud universe domain override (default googleapis.com)")
-	fs.StringVar(&c.BigQueryEndpoint, "bigquery-endpoint", "", "Custom BigQuery API endpoint (https://host[:port][/path] or loopback http://127.0.0.1:port)")
+	fs.StringVar(&c.UniverseDomain, "universe-domain", "", "Google Cloud universe domain override (defaults to GOOGLE_CLOUD_UNIVERSE_DOMAIN, credential universe_domain, or googleapis.com)")
+	fs.StringVar(&c.BigQueryEndpoint, "bigquery-endpoint", "", "Custom BigQuery API endpoint (https://host[:port][/path] or loopback http://127.0.0.1:port; for separate REST and Storage Write PSC hosts in bq-otel-validate, use split -checks runs)")
 	fs.StringVar(&c.StorageEndpoint, "storage-endpoint", "", "Custom Cloud Storage API endpoint (https://host[:port][/path] or loopback http://127.0.0.1:port)")
 }
 
 // IsZero reports whether no authentication or endpoint flag was set.
-func (c Config) IsZero() bool {
-	return strings.TrimSpace(c.CredentialsFile) == "" &&
-		strings.TrimSpace(c.ImpersonateServiceAccount) == "" &&
-		strings.TrimSpace(c.QuotaProject) == "" &&
-		strings.TrimSpace(c.UniverseDomain) == "" &&
-		strings.TrimSpace(c.BigQueryEndpoint) == "" &&
-		strings.TrimSpace(c.StorageEndpoint) == ""
+func (c *Config) IsZero() bool {
+	if c == nil {
+		return true
+	}
+	return c.CredentialsFile == "" &&
+		c.ImpersonateServiceAccount == "" &&
+		c.QuotaProject == "" &&
+		c.UniverseDomain == "" &&
+		c.BigQueryEndpoint == "" &&
+		c.StorageEndpoint == ""
+}
+
+func (c *Config) hasEffectiveSettings() bool {
+	return !c.IsZero() || os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN") != ""
 }
 
 // Validate checks all configured flags synchronously before any network client
 // is opened.
-func (c Config) Validate() error {
-	_, _, _, _, err := c.resolveAndValidate([]string{cloudPlatformScope})
+func (c *Config) Validate() error {
+	if c == nil {
+		return nil
+	}
+	_, err := c.resolveAndValidate([]string{cloudPlatformScope})
 	return err
 }
 
@@ -154,6 +176,24 @@ type parsedEndpoint struct {
 	storageURL   string
 	grpcTarget   string
 	loopbackHTTP bool
+}
+
+type universeSource int
+
+const (
+	universeSourceNone universeSource = iota
+	universeSourceFlag
+	universeSourceEnv
+)
+
+type resolvedConfig struct {
+	configuredUniverse   string
+	universeSrc          universeSource
+	effectiveUniverse    string
+	nestedSourceUniverse string
+	credData             []byte
+	bqEP                 *parsedEndpoint
+	storageEP            *parsedEndpoint
 }
 
 func defaultUniverse(u string) string {
@@ -167,14 +207,29 @@ func isNonDefaultUniverse(u string) bool {
 	return u != "" && !strings.EqualFold(u, "googleapis.com")
 }
 
-func (c Config) resolveAndValidate(scopes []string) (
-	effectiveUniverse string,
-	credData []byte,
-	bqEP *parsedEndpoint,
-	storageEP *parsedEndpoint,
-	err error,
-) {
-	var errs []error
+func (c *Config) readCredentialsFileOnce(path string) ([]byte, error) {
+	if c.credCache == nil {
+		c.credCache = &credFileCache{}
+	}
+	c.credCache.mu.Lock()
+	defer c.credCache.mu.Unlock()
+	if c.credCache.data != nil && c.credCache.path == path {
+		return slices.Clone(c.credCache.data), nil
+	}
+	data, err := readBoundedCredentialsFile(path)
+	if err != nil {
+		return nil, err
+	}
+	c.credCache.path = path
+	c.credCache.data = slices.Clone(data)
+	return data, nil
+}
+
+func (c *Config) resolveAndValidate(scopes []string) (*resolvedConfig, error) {
+	var (
+		res  resolvedConfig
+		errs []error
+	)
 
 	credFile := strings.TrimSpace(c.CredentialsFile)
 	if c.CredentialsFile != "" && (credFile == "" || strings.ContainsRune(c.CredentialsFile, 0)) {
@@ -199,21 +254,42 @@ func (c Config) resolveAndValidate(scopes []string) (
 		errs = append(errs, fmt.Errorf("invalid -quota-project %q: must be a valid Google Cloud project ID", c.QuotaProject))
 	}
 
-	rawExplicitUniverse := strings.TrimSpace(c.UniverseDomain)
-	if c.UniverseDomain != "" && rawExplicitUniverse == "" {
+	// Precedence: -universe-domain flag > GOOGLE_CLOUD_UNIVERSE_DOMAIN env var >
+	// credential file universe_domain > "googleapis.com".
+	rawFlagUniverse := strings.TrimSpace(c.UniverseDomain)
+	switch {
+	case c.UniverseDomain != "" && rawFlagUniverse == "":
 		errs = append(errs, errors.New("invalid -universe-domain: value must not be blank"))
-	} else if rawExplicitUniverse != "" && !universeDomainPattern.MatchString(rawExplicitUniverse) {
-		errs = append(errs, fmt.Errorf("invalid -universe-domain %q: expected a bare domain name such as googleapis.com", c.UniverseDomain))
+	case rawFlagUniverse != "":
+		if !universeDomainPattern.MatchString(rawFlagUniverse) {
+			errs = append(errs, fmt.Errorf("invalid -universe-domain %q: expected a bare domain name such as googleapis.com", c.UniverseDomain))
+		} else {
+			res.configuredUniverse = rawFlagUniverse
+			res.universeSrc = universeSourceFlag
+			res.effectiveUniverse = strings.ToLower(rawFlagUniverse)
+		}
+	default:
+		if envVal := os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN"); envVal != "" {
+			rawEnvUniverse := strings.TrimSpace(envVal)
+			switch {
+			case rawEnvUniverse == "":
+				errs = append(errs, errors.New("invalid GOOGLE_CLOUD_UNIVERSE_DOMAIN: value must not be blank"))
+			case !universeDomainPattern.MatchString(rawEnvUniverse):
+				errs = append(errs, fmt.Errorf("invalid GOOGLE_CLOUD_UNIVERSE_DOMAIN %q: expected a bare domain name such as googleapis.com", envVal))
+			default:
+				res.configuredUniverse = rawEnvUniverse
+				res.universeSrc = universeSourceEnv
+				res.effectiveUniverse = strings.ToLower(rawEnvUniverse)
+			}
+		}
 	}
-	explicitUniverse := strings.ToLower(rawExplicitUniverse)
-	effectiveUniverse = explicitUniverse
 
 	if c.BigQueryEndpoint != "" {
 		ep, epErr := parseAndValidateEndpoint("-bigquery-endpoint", c.BigQueryEndpoint)
 		if epErr != nil {
 			errs = append(errs, epErr)
 		} else {
-			bqEP = &ep
+			res.bqEP = &ep
 		}
 	}
 	if c.StorageEndpoint != "" {
@@ -221,33 +297,36 @@ func (c Config) resolveAndValidate(scopes []string) (
 		if epErr != nil {
 			errs = append(errs, epErr)
 		} else {
-			storageEP = &ep
+			res.storageEP = &ep
 		}
 	}
 
 	if credFile != "" && !strings.ContainsRune(c.CredentialsFile, 0) {
-		valAudience := "https://bigquery." + defaultUniverse(effectiveUniverse)
+		valAudience := "https://bigquery." + defaultUniverse(res.effectiveUniverse)
 		switch {
-		case bqEP != nil:
-			valAudience = bqEP.origin
-		case storageEP != nil:
-			valAudience = storageEP.origin
+		case res.bqEP != nil:
+			valAudience = res.bqEP.origin
+		case res.storageEP != nil:
+			valAudience = res.storageEP.origin
 		}
-		data, fileUniverse, credErr := readAndValidateCredentialsFile(credFile, scopes, rawExplicitUniverse, valAudience)
+		data, fileUniverse, nestedSourceUniverse, credErr := c.readAndValidateCredentialsFile(
+			credFile, scopes, res.configuredUniverse, res.universeSrc, valAudience,
+		)
 		if credErr != nil {
 			errs = append(errs, credErr)
 		} else {
-			credData = data
+			res.credData = data
+			res.nestedSourceUniverse = nestedSourceUniverse
 			if fileUniverse != "" {
-				effectiveUniverse = fileUniverse
+				res.effectiveUniverse = fileUniverse
 			}
 		}
 	}
 
 	if len(errs) > 0 {
-		return "", nil, nil, nil, errors.Join(errs...)
+		return nil, errors.Join(errs...)
 	}
-	return effectiveUniverse, credData, bqEP, storageEP, nil
+	return &res, nil
 }
 
 func readBoundedCredentialsFile(path string) ([]byte, error) {
@@ -279,63 +358,149 @@ func readBoundedCredentialsFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-func readAndValidateCredentialsFile(path string, scopes []string, explicitUniverse, stsAudience string) ([]byte, string, error) {
-	data, err := readBoundedCredentialsFile(path)
+func extractNestedSourceUniverse(raw json.RawMessage, path string, depth int) (string, error) {
+	if len(raw) == 0 || string(raw) == "null" || depth > 8 {
+		return "", nil
+	}
+	var nested struct {
+		Type              string          `json:"type"`
+		UniverseDomain    string          `json:"universe_domain"`
+		SourceCredentials json.RawMessage `json:"source_credentials"`
+	}
+	if err := json.Unmarshal(raw, &nested); err != nil {
+		return "", nil
+	}
+	trimmed := strings.TrimSpace(nested.UniverseDomain)
+	if nested.UniverseDomain != "" && (trimmed == "" || !universeDomainPattern.MatchString(trimmed)) {
+		return "", fmt.Errorf("-credentials-file %q contains invalid source_credentials universe_domain %q", path, nested.UniverseDomain)
+	}
+	if credentials.CredType(nested.Type) == credentials.ImpersonatedServiceAccount {
+		deeper, err := extractNestedSourceUniverse(nested.SourceCredentials, path, depth+1)
+		if err != nil {
+			return "", err
+		}
+		if trimmed != "" && deeper != "" && !strings.EqualFold(trimmed, deeper) {
+			return "", fmt.Errorf("-credentials-file %q source_credentials universe_domain %q conflicts with nested universe_domain %q",
+				path, trimmed, deeper)
+		}
+		if trimmed == "" {
+			return deeper, nil
+		}
+	}
+	return trimmed, nil
+}
+
+func universeConflictError(configuredUniverse string, src universeSource, credUniverse, credPath string) error {
+	switch src {
+	case universeSourceFlag:
+		if credPath != "" {
+			return fmt.Errorf("-universe-domain %q conflicts with universe_domain %q in -credentials-file %q",
+				configuredUniverse, credUniverse, credPath)
+		}
+		return fmt.Errorf("-universe-domain %q conflicts with credentials universe_domain %q",
+			configuredUniverse, credUniverse)
+	case universeSourceEnv:
+		if credPath != "" {
+			return fmt.Errorf("GOOGLE_CLOUD_UNIVERSE_DOMAIN %q conflicts with universe_domain %q in -credentials-file %q",
+				configuredUniverse, credUniverse, credPath)
+		}
+		return fmt.Errorf("GOOGLE_CLOUD_UNIVERSE_DOMAIN %q conflicts with credentials universe_domain %q",
+			configuredUniverse, credUniverse)
+	default:
+		if credPath != "" {
+			return fmt.Errorf("configured universe_domain %q conflicts with universe_domain %q in -credentials-file %q",
+				configuredUniverse, credUniverse, credPath)
+		}
+		return fmt.Errorf("configured universe_domain %q conflicts with credentials universe_domain %q",
+			configuredUniverse, credUniverse)
+	}
+}
+
+func (c *Config) readAndValidateCredentialsFile(
+	path string,
+	scopes []string,
+	configuredUniverse string,
+	universeSrc universeSource,
+	stsAudience string,
+) (data []byte, fileUniverse string, nestedSourceUniverse string, err error) {
+	data, err = c.readCredentialsFileOnce(path)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	var header struct {
-		Type           string `json:"type"`
-		UniverseDomain string `json:"universe_domain"`
+		Type              string          `json:"type"`
+		UniverseDomain    string          `json:"universe_domain"`
+		SourceCredentials json.RawMessage `json:"source_credentials"`
 	}
 	if err := json.Unmarshal(data, &header); err != nil {
-		return nil, "", fmt.Errorf("parsing -credentials-file %q: %w", path, err)
+		return nil, "", "", fmt.Errorf("parsing -credentials-file %q: %w", path, err)
 	}
 	if header.Type == "" {
-		return nil, "", fmt.Errorf("-credentials-file %q is missing required \"type\" field", path)
+		return nil, "", "", fmt.Errorf("-credentials-file %q is missing required \"type\" field", path)
 	}
 	credType := credentials.CredType(header.Type)
 	if !slices.Contains(supportedCredentialTypes, credType) {
-		return nil, "", fmt.Errorf("-credentials-file %q has unsupported type %q; supported types: %v",
+		return nil, "", "", fmt.Errorf("-credentials-file %q has unsupported type %q; supported types: %v",
 			path, header.Type, supportedCredentialTypes)
 	}
-	fileUniverse := strings.TrimSpace(header.UniverseDomain)
-	if fileUniverse != "" && !universeDomainPattern.MatchString(fileUniverse) {
-		return nil, "", fmt.Errorf("-credentials-file %q contains invalid universe_domain %q", path, header.UniverseDomain)
+	topUniverse := strings.TrimSpace(header.UniverseDomain)
+	if header.UniverseDomain != "" && (topUniverse == "" || !universeDomainPattern.MatchString(topUniverse)) {
+		return nil, "", "", fmt.Errorf("-credentials-file %q contains invalid universe_domain %q", path, header.UniverseDomain)
 	}
-	if explicitUniverse != "" && fileUniverse != "" && !strings.EqualFold(explicitUniverse, fileUniverse) {
-		return nil, "", fmt.Errorf("-universe-domain %q conflicts with universe_domain %q in -credentials-file %q",
-			explicitUniverse, fileUniverse, path)
+
+	fileUniverse = topUniverse
+	if credType == credentials.ImpersonatedServiceAccount {
+		sourceUniverse, srcErr := extractNestedSourceUniverse(header.SourceCredentials, path, 0)
+		if srcErr != nil {
+			return nil, "", "", srcErr
+		}
+		if topUniverse != "" && sourceUniverse != "" && !strings.EqualFold(topUniverse, sourceUniverse) {
+			return nil, "", "", fmt.Errorf("-credentials-file %q universe_domain %q conflicts with source_credentials universe_domain %q",
+				path, topUniverse, sourceUniverse)
+		}
+		if fileUniverse == "" && sourceUniverse != "" {
+			fileUniverse = sourceUniverse
+			nestedSourceUniverse = sourceUniverse
+		}
 	}
-	effectiveUniverse := strings.ToLower(explicitUniverse)
-	if fileUniverse != "" {
-		effectiveUniverse = fileUniverse
+
+	if configuredUniverse != "" && fileUniverse != "" && !strings.EqualFold(configuredUniverse, fileUniverse) {
+		return nil, "", "", universeConflictError(configuredUniverse, universeSrc, fileUniverse, path)
 	}
 	if len(scopes) == 0 {
 		scopes = []string{cloudPlatformScope}
 	}
+	// Leave DetectOptions.UniverseDomain empty so cloud.google.com/go/auth
+	// resolves the credential's own universe_domain instead of echoing back the
+	// caller's flag or environment override.
 	creds, err := credentials.NewCredentialsFromJSON(credType, data, &credentials.DetectOptions{
 		Scopes:           scopes,
 		STSAudience:      stsAudience,
 		UseSelfSignedJWT: true,
-		UniverseDomain:   effectiveUniverse,
 	})
 	if err != nil {
-		return nil, "", fmt.Errorf("validating -credentials-file %q: %w", path, err)
+		return nil, "", "", fmt.Errorf("validating -credentials-file %q: %w", path, err)
 	}
 	credUniverse, err := creds.UniverseDomain(context.Background())
 	if err != nil {
-		return nil, "", fmt.Errorf("validating -credentials-file %q universe_domain: %w", path, err)
+		return nil, "", "", fmt.Errorf("validating -credentials-file %q universe_domain: %w", path, err)
 	}
-	if effectiveUniverse != "" && !strings.EqualFold(effectiveUniverse, credUniverse) {
-		if explicitUniverse != "" {
-			return nil, "", fmt.Errorf("-universe-domain %q conflicts with universe_domain %q in -credentials-file %q",
-				explicitUniverse, credUniverse, path)
-		}
-		return nil, "", fmt.Errorf("-credentials-file %q universe_domain %q conflicts with resolved universe_domain %q",
+	if nestedSourceUniverse != "" {
+		credUniverse = nestedSourceUniverse
+	}
+	if configuredUniverse != "" && !strings.EqualFold(configuredUniverse, credUniverse) {
+		return nil, "", "", universeConflictError(configuredUniverse, universeSrc, credUniverse, path)
+	}
+	if fileUniverse != "" && !strings.EqualFold(fileUniverse, credUniverse) {
+		return nil, "", "", fmt.Errorf("-credentials-file %q universe_domain %q conflicts with resolved universe_domain %q",
 			path, fileUniverse, credUniverse)
 	}
-	return data, fileUniverse, nil
+	if fileUniverse == "" && configuredUniverse != "" {
+		// Preserve the credential's resolved casing (e.g. "googleapis.com") when
+		// the flag or environment matched case-insensitively.
+		fileUniverse = credUniverse
+	}
+	return data, fileUniverse, nestedSourceUniverse, nil
 }
 
 func hasASCIIControl(s string) bool {
@@ -455,11 +620,15 @@ func isLoopbackHost(host string) bool {
 
 func sliceHasAuthOption(opts []option.ClientOption) bool {
 	for _, opt := range opts {
-		if typ := reflect.TypeOf(opt); typ != nil {
+		typ := reflect.TypeOf(opt)
+		for typ != nil && typ.Kind() == reflect.Pointer {
+			typ = typ.Elem()
+		}
+		if typ != nil {
 			switch typ.Name() {
 			case "withoutAuthentication", "withAuthCredentials", "withTokenSource",
 				"withCredFile", "withAuthCredentialsFile", "withCredentialsJSON",
-				"withAuthCredentialsJSON", "withCredentials", "withAPIKey":
+				"withAuthCredentialsJSON", "withCredentials", "withCreds", "withAPIKey":
 				return true
 			}
 		}
@@ -467,14 +636,48 @@ func sliceHasAuthOption(opts []option.ClientOption) bool {
 	return false
 }
 
-func (c Config) buildAuthOptions(
+func wrapCredentialUniverse(creds *auth.Credentials, universe string) *auth.Credentials {
+	return auth.NewCredentials(&auth.CredentialsOptions{
+		TokenProvider: auth.NewCachedTokenProvider(creds, &auth.CachedTokenProviderOptions{
+			DisableAsyncRefresh: true,
+		}),
+		JSON:                   creds.JSON(),
+		ProjectIDProvider:      auth.CredentialsPropertyFunc(creds.ProjectID),
+		QuotaProjectIDProvider: auth.CredentialsPropertyFunc(creds.QuotaProjectID),
+		UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+			return universe, nil
+		}),
+	})
+}
+
+func validateLoadedUniverse(ctx context.Context, creds *auth.Credentials, res *resolvedConfig) (string, error) {
+	credUniverse, err := creds.UniverseDomain(ctx)
+	if err != nil {
+		return "", fmt.Errorf("resolving credentials universe_domain: %w", err)
+	}
+	expected := defaultUniverse(res.effectiveUniverse)
+	if !strings.EqualFold(expected, credUniverse) {
+		configured := expected
+		if res.configuredUniverse != "" {
+			configured = res.configuredUniverse
+		}
+		return "", universeConflictError(configured, res.universeSrc, credUniverse, "")
+	}
+	// Preserve exact credential casing whenever a universe is configured or
+	// non-default so case-sensitive ValidateUniverseDomain checks succeed.
+	if res.effectiveUniverse != "" || isNonDefaultUniverse(credUniverse) {
+		return credUniverse, nil
+	}
+	return res.effectiveUniverse, nil
+}
+
+func (c *Config) buildAuthOptions(
 	ctx context.Context,
 	scopes []string,
 	stsAudience string,
-	effectiveUniverse string,
-	credData []byte,
+	res *resolvedConfig,
 	extraHasAuth bool,
-) ([]option.ClientOption, func(), error) {
+) ([]option.ClientOption, string, func(), error) {
 	var (
 		opts     []option.ClientOption
 		cleanups []func()
@@ -485,29 +688,37 @@ func (c Config) buildAuthOptions(
 		}
 	}
 
+	resolvedUniverse := res.effectiveUniverse
 	impersonateSA := strings.TrimSpace(c.ImpersonateServiceAccount)
-	explicitAuth := len(credData) > 0 || impersonateSA != ""
+	explicitAuth := len(res.credData) > 0 || impersonateSA != ""
 
 	switch {
 	case impersonateSA != "":
+		// Leave DetectOptions.UniverseDomain empty so ambient ADC reports its
+		// own universe_domain instead of echoing the caller's override.
 		sourceCreds, closeSource, err := googlehttp.Credentials(credentials.DetectOptions{
 			Scopes:           []string{cloudPlatformScope},
 			UseSelfSignedJWT: true,
-			UniverseDomain:   effectiveUniverse,
 		}, nil)
 		if err != nil {
-			return nil, nil, fmt.Errorf("loading source credentials for impersonation: %w", err)
+			return nil, "", nil, fmt.Errorf("loading source credentials for impersonation: %w", err)
 		}
 		cleanups = append(cleanups, closeSource)
 
+		resolvedUniverse, err = validateLoadedUniverse(ctx, sourceCreds, res)
+		if err != nil {
+			runCleanup()
+			return nil, "", nil, err
+		}
+
 		sourceOpts := []option.ClientOption{option.WithAuthCredentials(sourceCreds)}
-		if effectiveUniverse != "" {
-			sourceOpts = append(sourceOpts, option.WithUniverseDomain(effectiveUniverse))
+		if resolvedUniverse != "" {
+			sourceOpts = append(sourceOpts, option.WithUniverseDomain(resolvedUniverse))
 		}
 		iamClient, closeIAMTransport, err := newImpersonationHTTPClient(ctx, sourceOpts...)
 		if err != nil {
 			runCleanup()
-			return nil, nil, fmt.Errorf("creating IAM Credentials HTTP client: %w", err)
+			return nil, "", nil, fmt.Errorf("creating IAM Credentials HTTP client: %w", err)
 		}
 		cleanups = append(cleanups, closeIAMTransport)
 
@@ -518,56 +729,68 @@ func (c Config) buildAuthOptions(
 		opts = append(opts, option.WithAuthCredentials(impCreds), option.WithScopes(scopes...))
 
 	case explicitAuth || !extraHasAuth:
+		// Leave DetectOptions.UniverseDomain empty so service_account,
+		// external_account, impersonated_service_account, and ambient ADC keep
+		// their declared universe_domain for fail-closed validation.
 		creds, closeCreds, err := googlehttp.Credentials(credentials.DetectOptions{
 			Scopes:           scopes,
 			STSAudience:      stsAudience,
 			UseSelfSignedJWT: true,
-			UniverseDomain:   effectiveUniverse,
-		}, credData)
+		}, res.credData)
 		if err != nil {
-			return nil, nil, fmt.Errorf("loading credentials: %w", err)
+			return nil, "", nil, fmt.Errorf("loading credentials: %w", err)
 		}
 		cleanups = append(cleanups, closeCreds)
+
+		if res.nestedSourceUniverse != "" {
+			creds = wrapCredentialUniverse(creds, res.nestedSourceUniverse)
+		}
+		resolvedUniverse, err = validateLoadedUniverse(ctx, creds, res)
+		if err != nil {
+			runCleanup()
+			return nil, "", nil, err
+		}
 		opts = append(opts, option.WithAuthCredentials(creds), option.WithScopes(scopes...))
 	}
 
 	if qp := strings.TrimSpace(c.QuotaProject); qp != "" {
 		opts = append(opts, option.WithQuotaProject(qp))
 	}
-	if effectiveUniverse != "" {
-		opts = append(opts, option.WithUniverseDomain(effectiveUniverse))
+	if resolvedUniverse != "" {
+		opts = append(opts, option.WithUniverseDomain(resolvedUniverse))
 	}
-	return opts, runCleanup, nil
+	return opts, resolvedUniverse, runCleanup, nil
 }
 
 // BigQueryRESTOptions returns client options (and an owned-transport cleanup
 // callback) for BigQuery REST v2 clients, followed by any caller/test
-// extraOpts. When c.IsZero() is true, it returns extraOpts unchanged.
-func (c Config) BigQueryRESTOptions(ctx context.Context, extraOpts ...option.ClientOption) ([]option.ClientOption, func(), error) {
-	if c.IsZero() {
+// extraOpts. When c.IsZero() is true and GOOGLE_CLOUD_UNIVERSE_DOMAIN is unset,
+// it returns extraOpts unchanged.
+func (c *Config) BigQueryRESTOptions(ctx context.Context, extraOpts ...option.ClientOption) ([]option.ClientOption, func(), error) {
+	if !c.hasEffectiveSettings() {
 		if len(extraOpts) == 0 {
 			return nil, func() {}, nil
 		}
 		return slices.Clone(extraOpts), func() {}, nil
 	}
 	scopes := []string{bigqueryapi.BigqueryScope}
-	effectiveUniverse, credData, bqEP, _, err := c.resolveAndValidate(scopes)
+	res, err := c.resolveAndValidate(scopes)
 	if err != nil {
 		return nil, nil, err
 	}
-	stsAudience := "https://bigquery." + defaultUniverse(effectiveUniverse)
-	if bqEP != nil {
-		stsAudience = bqEP.origin
+	stsAudience := "https://bigquery." + defaultUniverse(res.effectiveUniverse)
+	if res.bqEP != nil {
+		stsAudience = res.bqEP.origin
 	}
-	opts, cleanup, err := c.buildAuthOptions(ctx, scopes, stsAudience, effectiveUniverse, credData, sliceHasAuthOption(extraOpts))
+	opts, resolvedUniverse, cleanup, err := c.buildAuthOptions(ctx, scopes, stsAudience, res, sliceHasAuthOption(extraOpts))
 	if err != nil {
 		return nil, nil, err
 	}
 	switch {
-	case bqEP != nil:
-		opts = append(opts, option.WithEndpoint(bqEP.bqRESTURL))
-	case isNonDefaultUniverse(effectiveUniverse):
-		opts = append(opts, option.WithEndpoint("https://bigquery."+strings.ToLower(effectiveUniverse)+"/bigquery/v2/"))
+	case res.bqEP != nil:
+		opts = append(opts, option.WithEndpoint(res.bqEP.bqRESTURL))
+	case isNonDefaultUniverse(resolvedUniverse):
+		opts = append(opts, option.WithEndpoint("https://bigquery."+strings.ToLower(resolvedUniverse)+"/bigquery/v2/"))
 	}
 	opts = append(opts, extraOpts...)
 	return opts, cleanup, nil
@@ -575,31 +798,32 @@ func (c Config) BigQueryRESTOptions(ctx context.Context, extraOpts ...option.Cli
 
 // BigQueryWriteOptions returns client options (and an owned-transport cleanup
 // callback) for BigQuery Storage Write API gRPC clients, followed by any
-// caller/test extraOpts. When c.IsZero() is true, it returns extraOpts
-// unchanged (preserving nil when extraOpts is empty).
-func (c Config) BigQueryWriteOptions(ctx context.Context, extraOpts ...option.ClientOption) ([]option.ClientOption, func(), error) {
-	if c.IsZero() {
+// caller/test extraOpts. When c.IsZero() is true and
+// GOOGLE_CLOUD_UNIVERSE_DOMAIN is unset, it returns extraOpts unchanged
+// (preserving nil when extraOpts is empty).
+func (c *Config) BigQueryWriteOptions(ctx context.Context, extraOpts ...option.ClientOption) ([]option.ClientOption, func(), error) {
+	if !c.hasEffectiveSettings() {
 		if len(extraOpts) == 0 {
 			return nil, func() {}, nil
 		}
 		return slices.Clone(extraOpts), func() {}, nil
 	}
 	scopes := []string{bigqueryapi.BigqueryInsertdataScope}
-	effectiveUniverse, credData, bqEP, _, err := c.resolveAndValidate(scopes)
+	res, err := c.resolveAndValidate(scopes)
 	if err != nil {
 		return nil, nil, err
 	}
-	stsAudience := "https://bigquerystorage." + defaultUniverse(effectiveUniverse)
-	if bqEP != nil {
-		stsAudience = bqEP.origin
+	stsAudience := "https://bigquerystorage." + defaultUniverse(res.effectiveUniverse)
+	if res.bqEP != nil {
+		stsAudience = res.bqEP.origin
 	}
-	opts, cleanup, err := c.buildAuthOptions(ctx, scopes, stsAudience, effectiveUniverse, credData, sliceHasAuthOption(extraOpts))
+	opts, _, cleanup, err := c.buildAuthOptions(ctx, scopes, stsAudience, res, sliceHasAuthOption(extraOpts))
 	if err != nil {
 		return nil, nil, err
 	}
-	if bqEP != nil {
-		opts = append(opts, option.WithEndpoint(bqEP.grpcTarget))
-		if bqEP.loopbackHTTP {
+	if res.bqEP != nil {
+		opts = append(opts, option.WithEndpoint(res.bqEP.grpcTarget))
+		if res.bqEP.loopbackHTTP {
 			opts = append(opts, option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())))
 		}
 	}
@@ -610,34 +834,35 @@ func (c Config) BigQueryWriteOptions(ctx context.Context, extraOpts ...option.Cl
 // StorageOptions returns client options (and an owned-transport cleanup
 // callback) for Google Cloud Storage JSON API HTTP clients, followed by any
 // caller/test extraOpts. When scopes is empty, it defaults to
-// devstorage.read_only. When c.IsZero() is true, it returns extraOpts unchanged.
-func (c Config) StorageOptions(ctx context.Context, scopes []string, extraOpts ...option.ClientOption) ([]option.ClientOption, func(), error) {
+// devstorage.read_only. When c.IsZero() is true and
+// GOOGLE_CLOUD_UNIVERSE_DOMAIN is unset, it returns extraOpts unchanged.
+func (c *Config) StorageOptions(ctx context.Context, scopes []string, extraOpts ...option.ClientOption) ([]option.ClientOption, func(), error) {
 	if len(scopes) == 0 {
 		scopes = []string{defaultStorageReadOnlyScope}
 	}
-	if c.IsZero() {
+	if !c.hasEffectiveSettings() {
 		if len(extraOpts) == 0 {
 			return nil, func() {}, nil
 		}
 		return slices.Clone(extraOpts), func() {}, nil
 	}
-	effectiveUniverse, credData, _, storageEP, err := c.resolveAndValidate(scopes)
+	res, err := c.resolveAndValidate(scopes)
 	if err != nil {
 		return nil, nil, err
 	}
-	stsAudience := "https://storage." + defaultUniverse(effectiveUniverse)
-	if storageEP != nil {
-		stsAudience = storageEP.origin
+	stsAudience := "https://storage." + defaultUniverse(res.effectiveUniverse)
+	if res.storageEP != nil {
+		stsAudience = res.storageEP.origin
 	}
-	opts, cleanup, err := c.buildAuthOptions(ctx, scopes, stsAudience, effectiveUniverse, credData, sliceHasAuthOption(extraOpts))
+	opts, resolvedUniverse, cleanup, err := c.buildAuthOptions(ctx, scopes, stsAudience, res, sliceHasAuthOption(extraOpts))
 	if err != nil {
 		return nil, nil, err
 	}
 	switch {
-	case storageEP != nil:
-		opts = append(opts, option.WithEndpoint(storageEP.storageURL))
-	case isNonDefaultUniverse(effectiveUniverse):
-		opts = append(opts, option.WithEndpoint("https://storage."+strings.ToLower(effectiveUniverse)))
+	case res.storageEP != nil:
+		opts = append(opts, option.WithEndpoint(res.storageEP.storageURL))
+	case isNonDefaultUniverse(resolvedUniverse):
+		opts = append(opts, option.WithEndpoint("https://storage."+strings.ToLower(resolvedUniverse)))
 	}
 	opts = append(opts, extraOpts...)
 	return opts, cleanup, nil
