@@ -1004,6 +1004,8 @@ func TestGeneratorAllSevenFrameworksAndMCP(t *testing.T) {
 }
 
 func TestRunBQFakeAllSignalsAndRedaction(t *testing.T) {
+	// Safe in parallel: asserts only positive counters across the 250ms window,
+	// with no wall-clock rate or arrival-spread threshold.
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -1071,6 +1073,8 @@ func TestRunBQFakeAllSignalsAndRedaction(t *testing.T) {
 }
 
 func TestRunBQFakeBackpressureAndLocalOffload(t *testing.T) {
+	// Safe in parallel: asserts only non-zero offload, backpressure, and retry
+	// counts under deterministic simulated faults (no wall-clock rate threshold).
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -1162,6 +1166,7 @@ func TestRunBQFakeBackpressureAndLocalOffload(t *testing.T) {
 }
 
 func TestRunMultiWorkerFaultsSurviveCrossWorkerCompletion(t *testing.T) {
+	// Safe in parallel: bounded by deterministic maxBatches=4 and a 20s timeout.
 	t.Parallel()
 	// With Workers > 1 and local offload latency between EnqueueFault and
 	// AppendRows, one worker can overtake another, pop its FaultDelayedAck, and
@@ -1214,6 +1219,8 @@ func TestRunMultiWorkerFaultsSurviveCrossWorkerCompletion(t *testing.T) {
 }
 
 func TestRunPerBatchCallTimeoutDoesNotExitWorker(t *testing.T) {
+	// Safe in parallel: bounded by maxBatches=4 with 300ms CallTimeout vs 900ms
+	// SimulateAckDelay (3x margin) and zero delay on non-faulted batches.
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -1271,6 +1278,8 @@ func TestRunPerBatchCallTimeoutDoesNotExitWorker(t *testing.T) {
 }
 
 func TestRunUniquePayloadsAndZeroAckErrors(t *testing.T) {
+	// Safe in parallel: uses wide duration/timeout margins and asserts
+	// deterministic dedup, rejection, and parent-cancellation outcomes.
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -1343,6 +1352,8 @@ func TestRunUniquePayloadsAndZeroAckErrors(t *testing.T) {
 }
 
 func TestRunStreamPoolSweepAndValidation(t *testing.T) {
+	// Safe in parallel: asserts only sweep shape and Normalize() validation,
+	// with no wall-clock rate bounds.
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -3708,8 +3719,10 @@ service:
 }
 
 func TestRunBQFakeDefaultWorkloadDistinctSignalIdentities(t *testing.T) {
+	// Safe in parallel: bounded by maxBatches=12 with generous Duration/timeout
+	// headroom so CPU contention under -race does not trip the cutoff early.
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
 	defer cancel()
 
 	runDefaultSignal := func(t *testing.T, signal, table string) []map[string]any {
@@ -3729,7 +3742,7 @@ func TestRunBQFakeDefaultWorkloadDistinctSignalIdentities(t *testing.T) {
 			Workers:          2,
 			BatchSize:        2,
 			maxBatches:       12,
-			Duration:         10 * time.Second,
+			Duration:         15 * time.Second,
 			WarmupDuration:   0,
 		}
 		if err := cfg.Normalize(); err != nil {
@@ -4122,14 +4135,15 @@ func TestInProcessBQFakeDropPlusReplayFailsStrictLossless(t *testing.T) {
 	}
 }
 
+// Kept serial: 235 KB prebuilt pool parity checks need uncontended CPU headroom
+// under -race so batch-count assertions do not hit the Duration cutoff early.
 func TestPrebuiltMultiSignalCrossJoinParity(t *testing.T) {
-	t.Parallel()
 	verifyJoin := func(t *testing.T, workers, batchSize, maxBatches int, warmup time.Duration) {
 		t.Helper()
 		fakeSrv := bqfake.NewServer(t)
 		fakeSrv.SetDiscardRows(false)
 
-		ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 		defer cancel()
 
 		for _, sig := range []string{"traces", "logs", "metrics"} {
@@ -4139,7 +4153,7 @@ func TestPrebuiltMultiSignalCrossJoinParity(t *testing.T) {
 				Workers:          workers,
 				BatchSize:        batchSize,
 				maxBatches:       maxBatches,
-				Duration:         10 * time.Second,
+				Duration:         20 * time.Second,
 				WarmupDuration:   warmup,
 				UniquePayloads:   false,
 				UpstreamInsertID: true,
@@ -4309,7 +4323,7 @@ func TestPrebuiltMultiSignalCrossJoinParity(t *testing.T) {
 			BatchSize:      37,
 			maxBatches:     30,
 			PayloadBytes:   235_000,
-			Duration:       20 * time.Second,
+			Duration:       45 * time.Second,
 			UniquePayloads: false,
 		}
 		if err := asymCfg.Normalize(); err != nil {
@@ -4320,7 +4334,7 @@ func TestPrebuiltMultiSignalCrossJoinParity(t *testing.T) {
 		}
 		fakeSrv := bqfake.NewServer(t)
 		fakeSrv.SetDiscardRows(false)
-		runCtx, cancelRun := context.WithTimeout(t.Context(), 25*time.Second)
+		runCtx, cancelRun := context.WithTimeout(t.Context(), 60*time.Second)
 		defer cancelRun()
 		wantRows := int64(asymCfg.BatchSize * asymCfg.maxBatches)
 		for _, sig := range asymCfg.Signals {
@@ -4416,8 +4430,10 @@ func TestAggregatePrebuiltBatchBudgetFailsClosed(t *testing.T) {
 }
 
 func TestModeBQFakeTier1TracksRealSignalsWithWarmupAndZeroTier2Hashes(t *testing.T) {
+	// Safe in parallel: 12 small 4-batch subtests bounded by maxBatches with
+	// generous Duration/timeout headroom under -race.
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 
 	maxWarmupNano := DefaultBaseTime.Add(time.Minute).UnixNano()
@@ -4476,7 +4492,7 @@ func TestModeBQFakeTier1TracksRealSignalsWithWarmupAndZeroTier2Hashes(t *testing
 				Workers:          2,
 				BatchSize:        tc.batchSize,
 				maxBatches:       tc.maxBatches,
-				Duration:         10 * time.Second,
+				Duration:         15 * time.Second,
 				WarmupDuration:   tc.warmup,
 			}
 			if normErr := cfg.Normalize(); normErr != nil {
@@ -4805,8 +4821,10 @@ func TestModeBQFakeEndToEndSurplusDistinctRowsRejected(t *testing.T) {
 }
 
 func TestModeBQFakeBatchSizeOneCoversAllFrameworksAndValidParentTrees(t *testing.T) {
+	// Safe in parallel: bounded by maxBatches=28 single-row batches with
+	// generous Duration/timeout headroom under -race.
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	for _, workers := range []int{1, 4} {
@@ -4824,7 +4842,7 @@ func TestModeBQFakeBatchSizeOneCoversAllFrameworksAndValidParentTrees(t *testing
 				Workers:        workers,
 				BatchSize:      1,
 				maxBatches:     28,
-				Duration:       5 * time.Second,
+				Duration:       15 * time.Second,
 				UniquePayloads: false,
 			}
 			if err := cfg.Normalize(); err != nil {
