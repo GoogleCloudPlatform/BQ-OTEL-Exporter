@@ -66,12 +66,13 @@ import (
 )
 
 type fakeAppender struct {
-	outcome  bqi.AppendOutcome
-	appendFn func(context.Context, [][]byte) bqi.AppendOutcome
-	closeErr error
-	gotRows  int
-	appended int
-	closed   int
+	outcome        bqi.AppendOutcome
+	appendFn       func(context.Context, [][]byte) bqi.AppendOutcome
+	closeContextFn func(context.Context) error
+	closeErr       error
+	gotRows        int
+	appended       int
+	closed         int
 }
 
 func (f *fakeAppender) Append(ctx context.Context, rows [][]byte) bqi.AppendOutcome {
@@ -84,6 +85,14 @@ func (f *fakeAppender) Append(ctx context.Context, rows [][]byte) bqi.AppendOutc
 }
 
 func (f *fakeAppender) Close() error { f.closed++; return f.closeErr }
+
+func (f *fakeAppender) CloseContext(ctx context.Context) error {
+	f.closed++
+	if f.closeContextFn != nil {
+		return f.closeContextFn(ctx)
+	}
+	return f.closeErr
+}
 
 func newTestTraces(spans int) ptrace.Traces {
 	td := ptrace.NewTraces()
@@ -4737,6 +4746,101 @@ func TestPushLogsStreamingWireMutatedOffloadMatchesLegacyIdentityAndAttributes(t
 			}
 		})
 	}
+}
+
+func TestSignalExporterShutdownPropagatesContext(t *testing.T) {
+	t.Run("stalled_writer_returns_deadline_and_still_cleans_up_quarantine_and_lifecycle", func(t *testing.T) {
+		te, primary := newTestTracesExporter(t, bqi.AppendOutcome{})
+		se := te.signalExporter
+
+		lifetimeCtx, lifetimeCancel := context.WithCancel(context.Background())
+		se.lifetimeCtx = lifetimeCtx
+		se.lifetimeCancel = lifetimeCancel
+
+		var authCleaned bool
+		se.authCleanup = []func(){func() { authCleaned = true }}
+
+		var (
+			primaryHadDeadline    bool
+			quarantineHadDeadline bool
+			quarantineSawExpired  bool
+		)
+		primary.closeContextFn = func(ctx context.Context) error {
+			_, primaryHadDeadline = ctx.Deadline()
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		quarantine := &fakeAppender{
+			closeContextFn: func(ctx context.Context) error {
+				_, quarantineHadDeadline = ctx.Deadline()
+				quarantineSawExpired = ctx.Err() != nil
+				return ctx.Err()
+			},
+		}
+		se.quarantine = quarantine
+
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		err := se.shutdown(ctx)
+		elapsed := time.Since(start)
+
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdown(100ms) = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("shutdown(100ms) took %v, expected prompt return near 100ms", elapsed)
+		}
+		if !primaryHadDeadline || !quarantineHadDeadline {
+			t.Fatalf("shutdown did not propagate deadline context: primary=%v quarantine=%v",
+				primaryHadDeadline, quarantineHadDeadline)
+		}
+		if primary.closed != 1 || quarantine.closed != 1 {
+			t.Fatalf("closed counts = (primary=%d, quarantine=%d), want (1, 1)",
+				primary.closed, quarantine.closed)
+		}
+		if !quarantineSawExpired {
+			t.Fatal("expected quarantine CloseContext to observe the expired shutdown context")
+		}
+		if lifetimeCtx.Err() == nil {
+			t.Fatal("expected lifetimeCancel to be invoked during shutdown")
+		}
+		if !authCleaned {
+			t.Fatal("expected authCleanup to run during shutdown")
+		}
+		if se.writer != nil || se.quarantine != nil {
+			t.Fatal("expected writer and quarantine fields to be cleared after shutdown")
+		}
+	})
+
+	t.Run("normal_shutdown_passes_context_and_succeeds", func(t *testing.T) {
+		te, primary := newTestTracesExporter(t, bqi.AppendOutcome{})
+		se := te.signalExporter
+
+		type ctxKey struct{}
+		wantVal := "shutdown-trace"
+		var primaryGot, quarantineGot any
+		primary.closeContextFn = func(ctx context.Context) error {
+			primaryGot = ctx.Value(ctxKey{})
+			return nil
+		}
+		quarantine := &fakeAppender{
+			closeContextFn: func(ctx context.Context) error {
+				quarantineGot = ctx.Value(ctxKey{})
+				return nil
+			},
+		}
+		se.quarantine = quarantine
+
+		ctx := context.WithValue(context.Background(), ctxKey{}, wantVal)
+		if err := se.shutdown(ctx); err != nil {
+			t.Fatalf("shutdown() = %v, want nil", err)
+		}
+		if primaryGot != wantVal || quarantineGot != wantVal {
+			t.Fatalf("shutdown context value = (primary=%v, quarantine=%v), want %q",
+				primaryGot, quarantineGot, wantVal)
+		}
+	})
 }
 
 func TestLogsExporterStartupWarnsOnRedactedFallbackIdentityAttrs(t *testing.T) {
