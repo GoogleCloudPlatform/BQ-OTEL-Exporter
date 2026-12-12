@@ -897,6 +897,11 @@ func EncodeMetricWire(in *transform.MetricWireInput, maxRowBytes int) ([]byte, i
 				buf = appendDoubleField(buf, 3, ex.DoubleValue())
 			case pmetric.ExemplarValueTypeInt:
 				buf = appendVarintField(buf, 4, uint64(ex.IntValue()))
+			case pmetric.ExemplarValueTypeEmpty:
+				// No exemplar value set; leave value_double and value_int64 unset.
+			default:
+				// Leave value fields unset for any unrecognized future
+				// pmetric.ExemplarValueType, matching internal/transform/metrics.go.
 			}
 			if sid := ex.SpanID(); !sid.IsEmpty() {
 				hex.Encode(hexBuf[:16], sid[:])
