@@ -6,8 +6,10 @@ package bigquery
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
@@ -44,6 +46,12 @@ func (writerBenchSyncStream) Close() error { return nil }
 // writerBenchAsyncResult starts unready and completes asynchronously when the
 // owning stream's responder closes ready, exercising Writer.Append's async
 // readiness watcher and sub-request drain path without sleep jitter.
+//
+// Because the responder closes ready concurrently as soon as AppendRows
+// enqueues it on ackCh, the responder can occasionally close ready before
+// Writer.Append reaches pollReady. Those calls skip spawning the readiness
+// watcher goroutine, which explains rare 1 alloc/op jitter (for example 88 vs
+// 89 allocs/op on multi_subreq/ack=async/mode=serial).
 type writerBenchAsyncResult struct {
 	ready chan struct{}
 }
@@ -63,8 +71,11 @@ func (r *writerBenchAsyncResult) FullResponse(context.Context) (*storagepb.Appen
 	return nil, nil
 }
 
+// writerBenchAsyncStream uses an RWMutex so concurrent AppendRows callers hold
+// a shared read lock instead of serializing on the fake stream's mutex, while
+// Close takes the exclusive write lock before closing ackCh.
 type writerBenchAsyncStream struct {
-	mu     sync.Mutex
+	mu     sync.RWMutex
 	closed bool
 	ackCh  chan chan struct{}
 	wg     sync.WaitGroup
@@ -89,13 +100,13 @@ func (s *writerBenchAsyncStream) AppendRows(ctx context.Context, _ [][]byte, _ .
 		return nil, err
 	}
 	ch := make(chan struct{})
-	s.mu.Lock()
+	s.mu.RLock()
 	if s.closed {
-		s.mu.Unlock()
+		s.mu.RUnlock()
 		return nil, errWriterClosed
 	}
 	s.ackCh <- ch
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	return &writerBenchAsyncResult{ready: ch}, nil
 }
 
@@ -134,12 +145,14 @@ func makeBenchSerializedRows(count, rowBytes int) [][]byte {
 }
 
 type writerBenchCase struct {
-	name            string
-	rowCount        int
-	rowBytes        int
-	maxRequestBytes int
-	maxInflightReqs int
-	wantMinSubReqs  int
+	name               string
+	rowCount           int
+	rowBytes           int
+	maxRequestBytes    int
+	maxInflightReqs    int
+	wantMinSubReqs     int
+	wantMaxSubReqs     int  // 0 means no upper bound
+	wantExceedInflight bool // require split count > effective MaxInflightRequests
 }
 
 func writerBenchCases() []writerBenchCase {
@@ -151,14 +164,16 @@ func writerBenchCases() []writerBenchCase {
 			maxRequestBytes: 64 * 1024,
 			maxInflightReqs: 8,
 			wantMinSubReqs:  1,
+			wantMaxSubReqs:  1,
 		},
 		{
-			name:            "multi_subreq",
-			rowCount:        32,
-			rowBytes:        1024,
-			maxRequestBytes: 8 * 1024,
-			maxInflightReqs: 4,
-			wantMinSubReqs:  6,
+			name:               "multi_subreq",
+			rowCount:           32,
+			rowBytes:           1024,
+			maxRequestBytes:    8 * 1024,
+			maxInflightReqs:    4,
+			wantMinSubReqs:     2,
+			wantExceedInflight: true,
 		},
 	}
 }
@@ -167,7 +182,8 @@ func newBenchmarkWriter(
 	desc *descriptorpb.DescriptorProto,
 	poolSize, maxRequestBytes, maxInflightReqs int,
 	async bool,
-) *Writer {
+) (*Writer, *atomic.Int64) {
+	var opened atomic.Int64
 	w := &Writer{
 		opts: WriterOptions{
 			Project:             "bench-project",
@@ -183,6 +199,7 @@ func newBenchmarkWriter(
 		},
 		lifetimeCtx: context.Background(),
 		factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			opened.Add(1)
 			if async {
 				return newWriterBenchAsyncStream(), nil
 			}
@@ -190,19 +207,23 @@ func newBenchmarkWriter(
 		},
 	}
 	w.ensureSlotsLocked()
-	return w
+	return w, &opened
 }
 
 // warmBenchmarkWriter opens every stream slot before measurement begins so
 // benchmark timings isolate steady-state Writer.Append overhead.
-func warmBenchmarkWriter(tb testing.TB, w *Writer, poolSize int, warmRows [][]byte) {
+func warmBenchmarkWriter(tb testing.TB, w *Writer, poolSize int, warmRows [][]byte, opened *atomic.Int64) {
 	tb.Helper()
 	ctx := context.Background()
-	for range max(1, poolSize) {
+	wantSlots := max(1, poolSize)
+	for range wantSlots {
 		out := w.Append(ctx, warmRows)
 		if out.Err != nil || out.AcknowledgedRows != len(warmRows) {
 			tb.Fatalf("warm-up Append outcome = %+v, want %d acked rows and nil err", out, len(warmRows))
 		}
+	}
+	if got := opened.Load(); got != int64(wantSlots) {
+		tb.Fatalf("warm-up opened %d streams, want %d", got, wantSlots)
 	}
 }
 
@@ -230,17 +251,23 @@ func BenchmarkWriterAppend(b *testing.B) {
 					}
 					subName := fmt.Sprintf("pool=%d/batch=%s/ack=%s/mode=%s", poolSize, bc.name, ackLabel, modeLabel)
 					b.Run(subName, func(b *testing.B) {
-						w := newBenchmarkWriter(desc, poolSize, bc.maxRequestBytes, bc.maxInflightReqs, async)
-						warmBenchmarkWriter(b, w, poolSize, warmRows)
+						w, opened := newBenchmarkWriter(desc, poolSize, bc.maxRequestBytes, bc.maxInflightReqs, async)
+						b.Cleanup(func() { _ = w.Close() })
+						warmBenchmarkWriter(b, w, poolSize, warmRows, opened)
 
+						var firstErr string
 						b.ReportAllocs()
 						b.ResetTimer()
 						if parallel {
+							var errOnce sync.Once
 							b.RunParallel(func(pb *testing.PB) {
 								for pb.Next() {
 									out := w.Append(ctx, rows)
 									if out.Err != nil || out.AcknowledgedRows != len(rows) {
-										b.Fatalf("Append outcome = %+v, want %d acked rows and nil err", out, len(rows))
+										errOnce.Do(func() {
+											firstErr = fmt.Sprintf("Append outcome = %+v, want %d acked rows and nil err", out, len(rows))
+										})
+										return
 									}
 								}
 							})
@@ -248,11 +275,15 @@ func BenchmarkWriterAppend(b *testing.B) {
 							for i := 0; i < b.N; i++ {
 								out := w.Append(ctx, rows)
 								if out.Err != nil || out.AcknowledgedRows != len(rows) {
-									b.Fatalf("Append outcome = %+v, want %d acked rows and nil err", out, len(rows))
+									firstErr = fmt.Sprintf("Append outcome = %+v, want %d acked rows and nil err", out, len(rows))
+									break
 								}
 							}
 						}
 						b.StopTimer()
+						if firstErr != "" {
+							b.Fatal(firstErr)
+						}
 						if err := w.Close(); err != nil {
 							b.Fatalf("Writer.Close(): %v", err)
 						}
@@ -264,8 +295,9 @@ func BenchmarkWriterAppend(b *testing.B) {
 }
 
 // TestBenchmarkWriterAppendHelpers smoke-tests every BenchmarkWriterAppend
-// configuration under -race and verifies that the multi_subreq workload splits
-// across multiple sub-requests exceeding MaxInflightRequests.
+// configuration under -race, verifies that single_subreq stays within a single
+// sub-request while multi_subreq exceeds MaxInflightRequests, and confirms
+// warm-up opens every stream slot.
 func TestBenchmarkWriterAppendHelpers(t *testing.T) {
 	desc := benchmarkSpansDescriptor(t)
 	warmRows := makeBenchSerializedRows(1, 128)
@@ -281,13 +313,24 @@ func TestBenchmarkWriterAppendHelpers(t *testing.T) {
 				}
 				name := fmt.Sprintf("pool=%d/batch=%s/ack=%s", poolSize, bc.name, ackLabel)
 				t.Run(name, func(t *testing.T) {
-					w := newBenchmarkWriter(desc, poolSize, bc.maxRequestBytes, bc.maxInflightReqs, async)
+					w, opened := newBenchmarkWriter(desc, poolSize, bc.maxRequestBytes, bc.maxInflightReqs, async)
+					t.Cleanup(func() { _ = w.Close() })
 					subReqs := splitRequestSlicesWithEnvelope(rows, w.EffectiveMaxRequestBytes(), w.envelopeOverheadBytes())
+					t.Logf("split sub-requests = %d (maxReq=%d, envelope=%d, maxInflight=%d)",
+						len(subReqs), w.EffectiveMaxRequestBytes(), w.envelopeOverheadBytes(), w.EffectiveMaxInflightRequests())
 					if len(subReqs) < bc.wantMinSubReqs {
 						t.Fatalf("split sub-requests = %d, want >= %d (maxReq=%d, envelope=%d)",
 							len(subReqs), bc.wantMinSubReqs, w.EffectiveMaxRequestBytes(), w.envelopeOverheadBytes())
 					}
-					warmBenchmarkWriter(t, w, poolSize, warmRows)
+					if bc.wantMaxSubReqs > 0 && len(subReqs) > bc.wantMaxSubReqs {
+						t.Fatalf("split sub-requests = %d, want <= %d (maxReq=%d, envelope=%d)",
+							len(subReqs), bc.wantMaxSubReqs, w.EffectiveMaxRequestBytes(), w.envelopeOverheadBytes())
+					}
+					if bc.wantExceedInflight && len(subReqs) <= w.EffectiveMaxInflightRequests() {
+						t.Fatalf("split sub-requests = %d, want > maxInflightReqs (%d) (maxReq=%d, envelope=%d)",
+							len(subReqs), w.EffectiveMaxInflightRequests(), w.EffectiveMaxRequestBytes(), w.envelopeOverheadBytes())
+					}
+					warmBenchmarkWriter(t, w, poolSize, warmRows, opened)
 
 					var wg sync.WaitGroup
 					for range 4 {
@@ -296,18 +339,75 @@ func TestBenchmarkWriterAppendHelpers(t *testing.T) {
 							defer wg.Done()
 							for range 3 {
 								out := w.Append(ctx, rows)
-								if out.Err != nil || out.AcknowledgedRows != len(rows) {
-									t.Errorf("Append outcome = %+v, want %d acked rows and nil err", out, len(rows))
+								if out.Err != nil || out.AcknowledgedRows != len(rows) || len(out.AckedRanges) != len(subReqs) {
+									t.Errorf("Append outcome = %+v, want %d acked rows across %d sub-requests and nil err",
+										out, len(rows), len(subReqs))
 								}
 							}
 						}()
 					}
 					wg.Wait()
+					if got, want := opened.Load(), int64(max(1, poolSize)); got != want {
+						t.Fatalf("total opened streams = %d, want %d", got, want)
+					}
 					if err := w.Close(); err != nil {
 						t.Fatalf("Writer.Close(): %v", err)
 					}
 				})
 			}
 		}
+	}
+}
+
+func TestWriterBenchAsyncStreamConcurrentAppendAndClose(t *testing.T) {
+	s := newWriterBenchAsyncStream()
+	t.Cleanup(func() { _ = s.Close() })
+
+	ctx := context.Background()
+	const workers = 8
+	var (
+		startedWG sync.WaitGroup
+		doneWG    sync.WaitGroup
+	)
+	startedWG.Add(workers)
+	for range workers {
+		doneWG.Add(1)
+		go func() {
+			defer doneWG.Done()
+			var signalStarted sync.Once
+			defer signalStarted.Do(startedWG.Done)
+			for {
+				res, err := s.AppendRows(ctx, nil)
+				if err != nil {
+					if !errors.Is(err, errWriterClosed) {
+						t.Errorf("AppendRows err = %v, want %v", err, errWriterClosed)
+					}
+					return
+				}
+				if _, rerr := res.GetResult(ctx); rerr != nil {
+					t.Errorf("GetResult err = %v, want nil", rerr)
+					return
+				}
+				signalStarted.Do(startedWG.Done)
+			}
+		}()
+	}
+
+	startedWG.Wait()
+	if err := s.Close(); err != nil {
+		t.Fatalf("first Close() = %v, want nil", err)
+	}
+	doneWG.Wait()
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("second Close() = %v, want nil", err)
+	}
+	if _, err := s.AppendRows(ctx, nil); !errors.Is(err, errWriterClosed) {
+		t.Fatalf("AppendRows after Close() err = %v, want %v", err, errWriterClosed)
+	}
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := s.AppendRows(canceledCtx, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("AppendRows with canceled ctx err = %v, want %v", err, context.Canceled)
 	}
 }
