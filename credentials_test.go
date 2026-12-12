@@ -6,8 +6,10 @@ package bigqueryexporter
 import (
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -580,7 +582,50 @@ func TestCredentialsGDCHFileAndJSONParity(t *testing.T) {
 		}
 	})
 
-	t.Run("missing credentials.sts_audience fails fast at load and startup without leaking key", func(t *testing.T) {
+	t.Run("valid SEC1 EC P-256 gdch_service_account loads from file and json", func(t *testing.T) {
+		sec1Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("generating ECDSA P-256 key: %v", err)
+		}
+		sec1DER, err := x509.MarshalECPrivateKey(sec1Key)
+		if err != nil {
+			t.Fatalf("marshaling SEC1 EC private key: %v", err)
+		}
+		sec1PEM := string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: sec1DER}))
+
+		baseJSON, _ := makeTestGDCHCredentials(t, "", "", "")
+		var doc map[string]string
+		if err := json.Unmarshal([]byte(baseJSON), &doc); err != nil {
+			t.Fatal(err)
+		}
+		doc["private_key"] = sec1PEM
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, source := range []string{"file", "json"} {
+			t.Run(source, func(t *testing.T) {
+				cfg := validConfig()
+				cfg.Credentials.STSAudience = testAudience
+				if source == "file" {
+					cfg.Credentials.File = writeCredentialsFile(t, string(raw))
+				} else {
+					cfg.Credentials.JSON = configopaque.String(raw)
+				}
+				e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+				opts, err := e.writerClientOptions(context.Background())
+				if err != nil {
+					t.Fatalf("writerClientOptions() error = %v", err)
+				}
+				if findAuthCredentialsOption(opts) == nil {
+					t.Fatal("writerClientOptions() missing withAuthCredentials option")
+				}
+			})
+		}
+	})
+
+	t.Run("missing credentials.sts_audience fails fast at Config.Validate, load, and startup without leaking key", func(t *testing.T) {
 		gdchJSON, keyPEM := makeTestGDCHCredentials(t, "", "", "")
 		for _, source := range []string{"file", "json"} {
 			t.Run(source, func(t *testing.T) {
@@ -589,6 +634,13 @@ func TestCredentialsGDCHFileAndJSONParity(t *testing.T) {
 					cfg.Credentials.File = writeCredentialsFile(t, gdchJSON)
 				} else {
 					cfg.Credentials.JSON = configopaque.String(gdchJSON)
+					valErr := cfg.Validate()
+					if valErr == nil || !strings.Contains(valErr.Error(), "credentials.sts_audience") {
+						t.Fatalf("Config.Validate() error = %v, want error mentioning credentials.sts_audience", valErr)
+					}
+					if strings.Contains(valErr.Error(), keyPEM) {
+						t.Errorf("Config.Validate() error leaked private key PEM")
+					}
 				}
 				e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
 				_, err := e.writerClientOptions(context.Background())
@@ -606,15 +658,74 @@ func TestCredentialsGDCHFileAndJSONParity(t *testing.T) {
 	})
 
 	t.Run("malformed gdch_service_account fields fail fast at load time", func(t *testing.T) {
-		validJSON, _ := makeTestGDCHCredentials(t, "", "", "")
+		var stsCalls atomic.Int32
+		stsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			stsCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		t.Cleanup(stsSrv.Close)
+
+		caCertPath := filepath.Join(t.TempDir(), "gdch-ca.pem")
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: stsSrv.Certificate().Raw})
+		if err := os.WriteFile(caCertPath, certPEM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		emptyCAPath := filepath.Join(t.TempDir(), "empty-ca.pem")
+		if err := os.WriteFile(emptyCAPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		const nonCertSentinel = "sentinel-non-cert-ca-file-content-must-not-leak"
+		nonCertCAPath := filepath.Join(t.TempDir(), "non-cert-ca.pem")
+		if err := os.WriteFile(nonCertCAPath, []byte(nonCertSentinel), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		p384Key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if err != nil {
+			t.Fatalf("generating ECDSA P-384 key: %v", err)
+		}
+		p384PKCS8DER, err := x509.MarshalPKCS8PrivateKey(p384Key)
+		if err != nil {
+			t.Fatalf("marshaling PKCS8 P-384 key: %v", err)
+		}
+		p384PKCS8PEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: p384PKCS8DER}))
+		p384SEC1DER, err := x509.MarshalECPrivateKey(p384Key)
+		if err != nil {
+			t.Fatalf("marshaling SEC1 P-384 key: %v", err)
+		}
+		p384SEC1PEM := string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: p384SEC1DER}))
+
+		rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatalf("generating RSA key: %v", err)
+		}
+		rsaPKCS8DER, err := x509.MarshalPKCS8PrivateKey(rsaKey)
+		if err != nil {
+			t.Fatalf("marshaling PKCS8 RSA key: %v", err)
+		}
+		rsaPKCS8PEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: rsaPKCS8DER}))
+		rsaPKCS1PEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)}))
+
+		_, edKey, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("generating Ed25519 key: %v", err)
+		}
+		edPKCS8DER, err := x509.MarshalPKCS8PrivateKey(edKey)
+		if err != nil {
+			t.Fatalf("marshaling PKCS8 Ed25519 key: %v", err)
+		}
+		edPKCS8PEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: edPKCS8DER}))
+
+		validJSON, _ := makeTestGDCHCredentials(t, stsSrv.URL+"/token", caCertPath, "")
 		var base map[string]string
 		if err := json.Unmarshal([]byte(validJSON), &base); err != nil {
 			t.Fatal(err)
 		}
 		cases := []struct {
-			name    string
-			mutate  func(map[string]string)
-			wantErr string
+			name        string
+			mutate      func(map[string]string)
+			wantErr     string
+			secretProbe string
 		}{
 			{
 				name:    "unsupported format_version",
@@ -622,19 +733,78 @@ func TestCredentialsGDCHFileAndJSONParity(t *testing.T) {
 				wantErr: "format",
 			},
 			{
-				name:    "invalid private_key",
-				mutate:  func(m map[string]string) { m["private_key"] = "not-a-valid-pem-key" },
-				wantErr: "key",
+				name:        "invalid private_key",
+				mutate:      func(m map[string]string) { m["private_key"] = "not-a-valid-pem-key" },
+				wantErr:     "key",
+				secretProbe: "not-a-valid-pem-key",
+			},
+			{
+				name:        "ecdsa p384 pkcs8 private_key",
+				mutate:      func(m map[string]string) { m["private_key"] = p384PKCS8PEM },
+				wantErr:     "p-256",
+				secretProbe: p384PKCS8PEM,
+			},
+			{
+				name:        "ecdsa p384 sec1 private_key",
+				mutate:      func(m map[string]string) { m["private_key"] = p384SEC1PEM },
+				wantErr:     "p-256",
+				secretProbe: p384SEC1PEM,
+			},
+			{
+				name:        "rsa pkcs8 private_key",
+				mutate:      func(m map[string]string) { m["private_key"] = rsaPKCS8PEM },
+				wantErr:     "p-256",
+				secretProbe: rsaPKCS8PEM,
+			},
+			{
+				name:        "rsa pkcs1 private_key",
+				mutate:      func(m map[string]string) { m["private_key"] = rsaPKCS1PEM },
+				wantErr:     "p-256",
+				secretProbe: rsaPKCS1PEM,
+			},
+			{
+				name:        "ed25519 private_key",
+				mutate:      func(m map[string]string) { m["private_key"] = edPKCS8PEM },
+				wantErr:     "p-256",
+				secretProbe: edPKCS8PEM,
+			},
+			{
+				name:    "missing token_uri",
+				mutate:  func(m map[string]string) { m["token_uri"] = "" },
+				wantErr: "token_uri",
+			},
+			{
+				name:        "insecure http token_uri",
+				mutate:      func(m map[string]string) { m["token_uri"] = "http://identity.gdch.example.invalid/token" },
+				wantErr:     "https://",
+				secretProbe: "identity.gdch.example.invalid",
+			},
+			{
+				name:    "relative token_uri",
+				mutate:  func(m map[string]string) { m["token_uri"] = "/token" },
+				wantErr: "https://",
 			},
 			{
 				name:    "unreadable ca_cert_path",
 				mutate:  func(m map[string]string) { m["ca_cert_path"] = filepath.Join(t.TempDir(), "missing-ca.pem") },
 				wantErr: "certificate",
 			},
+			{
+				name:    "empty ca_cert_path file",
+				mutate:  func(m map[string]string) { m["ca_cert_path"] = emptyCAPath },
+				wantErr: "certificate",
+			},
+			{
+				name:        "ca_cert_path with no valid pem certificates",
+				mutate:      func(m map[string]string) { m["ca_cert_path"] = nonCertCAPath },
+				wantErr:     "certificate",
+				secretProbe: nonCertSentinel,
+			},
 		}
 		for _, tc := range cases {
 			for _, source := range []string{"file", "json"} {
 				t.Run(tc.name+"/"+source, func(t *testing.T) {
+					stsCalls.Store(0)
 					m := make(map[string]string, len(base))
 					for k, v := range base {
 						m[k] = v
@@ -651,10 +821,32 @@ func TestCredentialsGDCHFileAndJSONParity(t *testing.T) {
 					} else {
 						cfg.Credentials.JSON = configopaque.String(raw)
 					}
-					e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+					e := newSignalExporter(
+						component.TelemetrySettings{Logger: zap.NewNop()},
+						cfg, cfg.Traces.Table, schema.SpansTableSchema(),
+					)
 					_, err = e.writerClientOptions(context.Background())
 					if err == nil || !strings.Contains(strings.ToLower(err.Error()), tc.wantErr) {
 						t.Fatalf("writerClientOptions() error = %v, want error containing %q", err, tc.wantErr)
+					}
+					if tc.secretProbe != "" && strings.Contains(err.Error(), tc.secretProbe) {
+						t.Errorf("writerClientOptions() error leaked sensitive credential contents")
+					}
+					if strings.Contains(err.Error(), "BEGIN ") {
+						t.Errorf("writerClientOptions() error leaked PEM header: %q", err)
+					}
+					startErr := e.start(context.Background(), nil)
+					if startErr == nil || !strings.Contains(strings.ToLower(startErr.Error()), tc.wantErr) {
+						t.Fatalf("start() error = %v, want error containing %q", startErr, tc.wantErr)
+					}
+					if tc.secretProbe != "" && strings.Contains(startErr.Error(), tc.secretProbe) {
+						t.Errorf("start() error leaked sensitive credential contents")
+					}
+					if strings.Contains(startErr.Error(), "BEGIN ") {
+						t.Errorf("start() error leaked PEM header: %q", startErr)
+					}
+					if got := stsCalls.Load(); got != 0 {
+						t.Errorf("STS server received %d calls, want 0", got)
 					}
 				})
 			}
@@ -1282,38 +1474,154 @@ func TestCredentialsEmbeddedUniverseDomainPropagationAndConflict(t *testing.T) {
 		if err := os.WriteFile(caCertPath, certPEM, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		gdchNoUniverse, _ := makeTestGDCHCredentials(t, stsSrv.URL+"/token", caCertPath, "")
+		gdchNoUniverse, gdchKeyPEM := makeTestGDCHCredentials(t, stsSrv.URL+"/token", caCertPath, "")
 
 		for _, tc := range []struct {
 			name         string
 			yamlUniverse string
 			envUniverse  string
+			wantSubstr   string
 		}{
-			{name: "yaml_sovereign_universe", yamlUniverse: embeddedUniverse},
-			{name: "env_sovereign_universe", envUniverse: embeddedUniverse},
+			{
+				name:         "yaml_sovereign_universe",
+				yamlUniverse: embeddedUniverse,
+				wantSubstr:   "credentials.universe_domain",
+			},
+			{
+				name:        "env_sovereign_universe",
+				envUniverse: embeddedUniverse,
+				wantSubstr:  "GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+			},
+			{
+				name:         "yaml_googleapis_cannot_mask_env_sovereign_universe",
+				yamlUniverse: "googleapis.com",
+				envUniverse:  embeddedUniverse,
+				wantSubstr:   "GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+			},
+			{
+				name:         "yaml_sovereign_conflicts_even_when_env_googleapis",
+				yamlUniverse: embeddedUniverse,
+				envUniverse:  "googleapis.com",
+				wantSubstr:   "credentials.universe_domain",
+			},
 		} {
 			for _, source := range []string{"file", "json"} {
 				t.Run(tc.name+"/"+source, func(t *testing.T) {
+					origAdmin := newDestinationAdmin
+					origWriter := newManagedWriterClient
+					origBlob := newBlobStore
+					t.Cleanup(func() {
+						newDestinationAdmin = origAdmin
+						newManagedWriterClient = origWriter
+						newBlobStore = origBlob
+					})
+
+					var adminCalls, writerCalls, offloadCalls atomic.Int32
+					newDestinationAdmin = func(context.Context, string, string, ...option.ClientOption) (destinationAdmin, error) {
+						adminCalls.Add(1)
+						return nil, errors.New("unexpected admin client construction")
+					}
+					newManagedWriterClient = func(context.Context, string, ...option.ClientOption) (*managedwriter.Client, error) {
+						writerCalls.Add(1)
+						return nil, errors.New("unexpected writer client construction")
+					}
+					newBlobStore = func(context.Context, ...option.ClientOption) (offload.BlobStore, error) {
+						offloadCalls.Add(1)
+						return nil, errors.New("unexpected offload client construction")
+					}
+
 					stsCalls.Store(0)
 					t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.envUniverse)
 					cfg := validConfig()
 					cfg.Credentials.UniverseDomain = tc.yamlUniverse
 					cfg.Credentials.STSAudience = testSTSAudience
+					cfg.Offload.Enabled = true
+					cfg.Offload.Bucket = "sovereign-offload-bucket"
 					configureCred(t, cfg, source, gdchNoUniverse)
 
 					e := newSignalExporter(
 						component.TelemetrySettings{Logger: zap.NewNop()},
 						cfg, cfg.Traces.Table, schema.SpansTableSchema(),
 					)
+					for _, item := range []struct {
+						name string
+						fn   func(context.Context) ([]option.ClientOption, error)
+					}{
+						{"metadata", e.metadataClientOptions},
+						{"writer", e.writerClientOptions},
+						{"offload", e.offloadClientOptions},
+					} {
+						_, optErr := item.fn(context.Background())
+						if optErr == nil || !strings.Contains(optErr.Error(), "conflicts with configured universe_domain") ||
+							!strings.Contains(optErr.Error(), tc.wantSubstr) {
+							t.Fatalf("%sClientOptions() error = %v, want GDCH universe_domain conflict mentioning %q",
+								item.name, optErr, tc.wantSubstr)
+						}
+						if strings.Contains(optErr.Error(), gdchKeyPEM) {
+							t.Errorf("%sClientOptions() error leaked private key material", item.name)
+						}
+					}
+
 					err := e.start(context.Background(), nil)
-					if err == nil || !strings.Contains(err.Error(), "conflicts with configured universe_domain") {
-						t.Fatalf("start() error = %v, want load-time GDCH universe_domain conflict", err)
+					if err == nil || !strings.Contains(err.Error(), "conflicts with configured universe_domain") ||
+						!strings.Contains(err.Error(), tc.wantSubstr) {
+						t.Fatalf("start() error = %v, want load-time GDCH universe_domain conflict mentioning %q",
+							err, tc.wantSubstr)
+					}
+					if strings.Contains(err.Error(), gdchKeyPEM) {
+						t.Errorf("start() error leaked private key material")
 					}
 					if got := stsCalls.Load(); got != 0 {
 						t.Errorf("STS server received %d calls, want 0 (must fail fast before live STS exchange)", got)
 					}
+					if got := adminCalls.Load(); got != 0 {
+						t.Errorf("admin client constructor called %d times, want 0", got)
+					}
+					if got := writerCalls.Load(); got != 0 {
+						t.Errorf("writer client constructor called %d times, want 0", got)
+					}
+					if got := offloadCalls.Load(); got != 0 {
+						t.Errorf("offload client constructor called %d times, want 0", got)
+					}
 				})
 			}
+		}
+
+		for _, source := range []string{"file", "json"} {
+			t.Run("matching_env_only_preserves_unset_with_universe_domain/"+source, func(t *testing.T) {
+				t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "googleapis.com")
+				cfg := validConfig()
+				cfg.Credentials.UniverseDomain = ""
+				cfg.Credentials.STSAudience = testSTSAudience
+				configureCred(t, cfg, source, gdchNoUniverse)
+
+				e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+				opts, err := e.writerClientOptions(context.Background())
+				if err != nil {
+					t.Fatalf("writerClientOptions() error = %v", err)
+				}
+				if got, ok := findUniverseDomainOption(opts); ok {
+					t.Errorf("writerClientOptions() set explicit universe_domain %q when YAML and embedded were unset; want unset", got)
+				}
+			})
+
+			t.Run("matching_mixed_case_yaml_and_env_uses_canonical_cred_domain/"+source, func(t *testing.T) {
+				t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "googleapis.com")
+				cfg := validConfig()
+				cfg.Credentials.UniverseDomain = "GOOGLEAPIS.COM"
+				cfg.Credentials.STSAudience = testSTSAudience
+				configureCred(t, cfg, source, gdchNoUniverse)
+
+				e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+				opts, err := e.writerClientOptions(context.Background())
+				if err != nil {
+					t.Fatalf("writerClientOptions() error = %v", err)
+				}
+				got, ok := findUniverseDomainOption(opts)
+				if !ok || got != "googleapis.com" {
+					t.Errorf("writerClientOptions() universe_domain = (%q, %v), want canonical (\"googleapis.com\", true)", got, ok)
+				}
+			})
 		}
 	})
 

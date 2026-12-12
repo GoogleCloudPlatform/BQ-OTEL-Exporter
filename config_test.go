@@ -199,6 +199,16 @@ func TestLoadConfig(t *testing.T) {
 				cfg.Project = "my-project"
 				cfg.Dataset = "otel"
 				cfg.Credentials.File = "/path/to/service-account.json"
+				return cfg
+			}(),
+		},
+		{
+			id: component.NewIDWithName(metadata.Type, "creds_gdch"),
+			expected: func() component.Config {
+				cfg := createDefaultConfig().(*Config)
+				cfg.Project = "my-project"
+				cfg.Dataset = "otel"
+				cfg.Credentials.File = "/path/to/gdch-service-account.json"
 				cfg.Credentials.STSAudience = "https://bigquery.gdch.example.invalid"
 				return cfg
 			}(),
@@ -349,6 +359,9 @@ func TestValidateRejects(t *testing.T) {
 		"impersonate delegates without target": {func(c *Config) {
 			c.Credentials.ImpersonateDelegates = []string{"delegate@p.iam.gserviceaccount.com"}
 		}, "credentials.impersonate_delegates requires credentials.impersonate_service_account"},
+		"inline gdch json without sts_audience": {func(c *Config) {
+			c.Credentials.JSON = configopaque.String(`{"type":"gdch_service_account","private_key":"secret-must-not-leak"}`)
+		}, "credentials.sts_audience must be set when using gdch_service_account credentials"},
 		"insecure without endpoint": {func(c *Config) { c.Endpoint.Insecure = true }, "endpoint.insecure requires endpoint.url"},
 		"no-auth without endpoint":  {func(c *Config) { c.Endpoint.WithoutAuthentication = true }, "requires endpoint.url"},
 		"no-auth with dataset creation": {func(c *Config) {

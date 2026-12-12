@@ -4,6 +4,7 @@
 package bigqueryexporter // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -20,6 +21,7 @@ import (
 	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configretry"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
+	"golang.org/x/oauth2/google"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
@@ -891,6 +893,15 @@ func (cfg *Config) validateCredentials() []error {
 	}
 	if err := validateSTSAudience("credentials.sts_audience", c.STSAudience); err != nil {
 		errs = append(errs, err)
+	}
+	if c.JSON != "" && c.STSAudience == "" {
+		var header struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal([]byte(c.JSON), &header) == nil && google.CredentialsType(header.Type) == google.GDCHServiceAccount {
+			errs = append(errs, errors.New(
+				"credentials.sts_audience must be set when using gdch_service_account credentials"))
+		}
 	}
 	return errs
 }

@@ -5,10 +5,17 @@ package bigqueryexporter // import "github.com/GoogleCloudPlatform/BQ-OTEL-Expor
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -395,12 +402,126 @@ func (v validatedCredentials) clientOption(rawJSON []byte) option.ClientOption {
 	return option.WithAuthCredentialsJSON(option.CredentialsType(v.credType), rawJSON)
 }
 
+// validateGDCHPayload verifies GDCH credential fields locally before creating
+// auth credentials or attempting an STS token exchange. It checks that:
+//   - private_key parses as an ECDSA P-256 key (required by ES256 JWS signing
+//     in cloud.google.com/go/auth; P-384/P-521 keys panic on FillBytes and RSA
+//     keys fail later at token exchange),
+//   - token_uri is an absolute https:// URL without whitespace/control chars,
+//   - ca_cert_path is readable and contains at least one parseable PEM X.509
+//     certificate.
+//
+// Returned errors never echo private_key bytes, PEM blocks, or token_uri
+// contents.
+func validateGDCHPayload(rawJSON []byte) error {
+	var payload struct {
+		PrivateKey string `json:"private_key"`
+		TokenURI   string `json:"token_uri"`
+		CACertPath string `json:"ca_cert_path"`
+	}
+	if err := json.Unmarshal(rawJSON, &payload); err != nil {
+		return errors.New("parsing gdch_service_account credentials")
+	}
+	if err := validateGDCHPrivateKey(payload.PrivateKey); err != nil {
+		return err
+	}
+	if err := validateGDCHTokenURI(payload.TokenURI); err != nil {
+		return err
+	}
+	return validateGDCHCACertPath(payload.CACertPath)
+}
+
+func validateGDCHPrivateKey(rawKey string) error {
+	if strings.TrimSpace(rawKey) == "" {
+		return errors.New("gdch_service_account private_key must not be empty")
+	}
+	keyBytes := []byte(rawKey)
+	if block, _ := pem.Decode(keyBytes); block != nil {
+		keyBytes = block.Bytes
+	}
+	var parsed any
+	if k, err := x509.ParsePKCS8PrivateKey(keyBytes); err == nil {
+		parsed = k
+	} else if k, err := x509.ParseECPrivateKey(keyBytes); err == nil {
+		parsed = k
+	} else if k, err := x509.ParsePKCS1PrivateKey(keyBytes); err == nil {
+		parsed = k
+	} else {
+		return errors.New("gdch_service_account private_key must be a valid PEM-encoded ECDSA P-256 private key")
+	}
+	ecKey, ok := parsed.(*ecdsa.PrivateKey)
+	if !ok {
+		return fmt.Errorf(
+			"gdch_service_account private_key must be an ECDSA P-256 private key for ES256 signing, got %s",
+			privateKeyTypeName(parsed),
+		)
+	}
+	if ecKey.Curve != elliptic.P256() {
+		curveName := "unknown"
+		if ecKey.Curve != nil {
+			if params := ecKey.Params(); params != nil && params.Name != "" {
+				curveName = params.Name
+			}
+		}
+		return fmt.Errorf(
+			"gdch_service_account private_key must use ECDSA curve P-256 for ES256 signing, got %s",
+			curveName,
+		)
+	}
+	return nil
+}
+
+func privateKeyTypeName(key any) string {
+	switch key.(type) {
+	case *rsa.PrivateKey:
+		return "RSA"
+	case ed25519.PrivateKey:
+		return "Ed25519"
+	default:
+		return fmt.Sprintf("%T", key)
+	}
+}
+
+func validateGDCHTokenURI(raw string) error {
+	if raw == "" {
+		return errors.New("gdch_service_account token_uri must not be empty")
+	}
+	if raw != strings.TrimSpace(raw) {
+		return errors.New("gdch_service_account token_uri must not contain leading or trailing whitespace")
+	}
+	for _, r := range raw {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return errors.New("gdch_service_account token_uri must not contain whitespace or control characters")
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.Hostname() == "" {
+		return errors.New("gdch_service_account token_uri must be an absolute https:// URL")
+	}
+	return nil
+}
+
+func validateGDCHCACertPath(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("gdch_service_account ca_cert_path must not be empty")
+	}
+	pemBytes, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("gdch_service_account ca_cert_path: failed to read certificate: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return errors.New("gdch_service_account ca_cert_path contains no valid PEM certificates")
+	}
+	return nil
+}
+
 // validateAndLoadCredentialsJSON is the single shared parser and validator for
 // both credentials.json and credentials.file. It enforces the allowed type list,
 // resolves and validates embedded vs. YAML universe_domain, and validates the
 // credential payload at startup (using cloud.google.com/go/auth directly for
-// gdch_service_account so STSAudience, format_version, private_key, and
-// ca_cert_path are verified before the first export).
+// gdch_service_account so STSAudience, format_version, private_key, token_uri,
+// and ca_cert_path are verified before the first export).
 func validateAndLoadCredentialsJSON(
 	ctx context.Context,
 	source string,
@@ -442,6 +563,9 @@ func validateAndLoadCredentialsJSON(
 		if err := validateSTSAudience("credentials.sts_audience", stsAudience); err != nil {
 			return validatedCredentials{}, err
 		}
+		if err := validateGDCHPayload(rawJSON); err != nil {
+			return validatedCredentials{}, err
+		}
 		creds, err := credentials.NewCredentialsFromJSON(
 			credentials.GDCHServiceAccount,
 			rawJSON,
@@ -456,24 +580,31 @@ func validateAndLoadCredentialsJSON(
 			return validatedCredentials{}, err
 		}
 		// GDCHServiceAccount stores f.UniverseDomain via StaticCredentialsProperty,
-		// so creds.UniverseDomain(ctx) is purely local (no network RPC). Fail fast
-		// before any live STS token exchange when the credential's universe_domain
-		// does not match the configured or ambient universe domain.
-		expectedUniverse := effectiveUniverse
-		if expectedUniverse == "" {
-			expectedUniverse = envUniverse
+		// so creds.UniverseDomain(ctx) is purely local (no network RPC). Compare
+		// the credential's resolved domain independently against every non-empty
+		// target (YAML credentials.universe_domain and GOOGLE_CLOUD_UNIVERSE_DOMAIN)
+		// even when the JSON omits universe_domain, so YAML cannot mask a
+		// conflicting GOOGLE_CLOUD_UNIVERSE_DOMAIN.
+		credUD, udErr := creds.UniverseDomain(ctx)
+		if udErr != nil {
+			return validatedCredentials{}, udErr
 		}
-		if expectedUniverse != "" {
-			credUD, udErr := creds.UniverseDomain(ctx)
-			if udErr != nil {
-				return validatedCredentials{}, udErr
-			}
-			if !strings.EqualFold(credUD, expectedUniverse) {
+		for _, target := range []struct {
+			label string
+			value string
+		}{
+			{"credentials.universe_domain", effectiveUniverse},
+			{"GOOGLE_CLOUD_UNIVERSE_DOMAIN", envUniverse},
+		} {
+			if target.value != "" && !strings.EqualFold(credUD, target.value) {
 				return validatedCredentials{}, fmt.Errorf(
-					"gdch_service_account credential universe_domain %q conflicts with configured universe_domain %q",
-					credUD, expectedUniverse,
+					"gdch_service_account credential universe_domain %q conflicts with configured universe_domain %q (%s)",
+					credUD, target.value, target.label,
 				)
 			}
+		}
+		if effectiveUniverse != "" {
+			effectiveUniverse = credUD
 		}
 		return validatedCredentials{
 			credType:       credType,
