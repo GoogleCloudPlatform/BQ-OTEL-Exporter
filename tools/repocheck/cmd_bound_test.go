@@ -6,47 +6,289 @@ package repocheck
 import (
 	"context"
 	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 )
 
-const boundedBashWaitDelay = 2 * time.Second
+const (
+	defaultBoundedWaitDelay = 2 * time.Second
+	boundedBashWaitDelay    = defaultBoundedWaitDelay
 
-func newBoundedBashCommand(ctx context.Context, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "bash", args...)
-	configureBoundedCommand(cmd, boundedBashWaitDelay)
+	boundedHelperModeEnv      = "REPOCHECK_BOUNDED_HELPER_MODE"
+	boundedHelperPIDFileEnv   = "REPOCHECK_BOUNDED_HELPER_PIDFILE"
+	boundedHelperExitEarlyEnv = "REPOCHECK_BOUNDED_HELPER_EXIT_EARLY"
+)
+
+// newBoundedCommand builds an exec.CommandContext configured with Unix
+// process-group teardown (-pid) and a bounded WaitDelay so a surviving
+// descendant holding stdout/stderr pipes open cannot hang CombinedOutput.
+//
+// Note on clean-exit WaitDelay: WaitDelay also applies when cmd exits 0 while a
+// background child still holds inherited stdout/stderr pipes open; in that case
+// CombinedOutput closes the pipes after WaitDelay and returns exec.ErrWaitDelay.
+func newBoundedCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	return newBoundedCommandWithWaitDelay(ctx, defaultBoundedWaitDelay, name, args...)
+}
+
+func newBoundedCommandWithWaitDelay(ctx context.Context, waitDelay time.Duration, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
+	configureBoundedCommand(cmd, waitDelay)
 	return cmd
 }
 
+func newBoundedBashCommand(ctx context.Context, args ...string) *exec.Cmd {
+	return newBoundedCommand(ctx, "bash", args...)
+}
+
+// describeBoundedCommandError formats err while naming exec.ErrWaitDelay
+// explicitly whenever pipe teardown triggered WaitDelay.
+func describeBoundedCommandError(err error) string {
+	if err == nil {
+		return "<nil>"
+	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return fmt.Sprintf("%v [exec.ErrWaitDelay: child held stdout/stderr pipes open past WaitDelay]", err)
+	}
+	return err.Error()
+}
+
+// failIfBoundedCommandTimedOut fails tb immediately when a bounded subprocess
+// hit its context deadline/cancellation or returned exec.ErrWaitDelay because a
+// background descendant kept stdout/stderr pipes open. Calling this before
+// returning a normal non-zero exit error prevents negative tests that only
+// check err != nil from mistaking a hung command for an expected rejection.
+func failIfBoundedCommandTimedOut(ctx context.Context, tb testing.TB, label string, err error, out []byte) {
+	tb.Helper()
+	if err == nil {
+		return
+	}
+	if ctx != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			tb.Fatalf("%s timed out or was canceled: %v (%s): %s",
+				label, ctxErr, describeBoundedCommandError(err), out)
+		}
+	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		tb.Fatalf("%s exited while a background process held stdout/stderr pipes open (%s): %s",
+			label, describeBoundedCommandError(err), out)
+	}
+}
+
+func writeHelperPIDAtomically(pidFile string, pid int) error {
+	tmp := pidFile + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strconv.Itoa(pid)+"\n"), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, pidFile)
+}
+
+func waitForRecordedPID(tb testing.TB, pidFile string, timeout time.Duration) int {
+	tb.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(pidFile)
+		if err == nil {
+			pid, perr := strconv.Atoi(strings.TrimSpace(string(raw)))
+			if perr == nil && pid > 0 {
+				return pid
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	tb.Fatalf("timed out after %v waiting for background child PID file %s", timeout, pidFile)
+	return 0
+}
+
+func cleanupRecordedPID(t *testing.T, pidFile string) {
+	t.Helper()
+	t.Cleanup(func() {
+		raw, err := os.ReadFile(pidFile)
+		if err != nil {
+			return
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if err != nil || pid <= 0 {
+			return
+		}
+		if proc, err := os.FindProcess(pid); err == nil {
+			_ = proc.Kill()
+		}
+	})
+}
+
+// TestBoundedCommandHelperProcess implements hermetic child/grandchild modes
+// via os.Executable() so session-escape (syscall.Setsid on macOS and Linux) and
+// cross-platform WaitDelay pipe-holder tests do not depend on external binaries
+// such as util-linux setsid.
+func TestBoundedCommandHelperProcess(_ *testing.T) {
+	mode := os.Getenv(boundedHelperModeEnv)
+	if mode == "" {
+		return
+	}
+	pidFile := os.Getenv(boundedHelperPIDFileEnv)
+	switch mode {
+	case "setsid_pipe_holder":
+		if err := detachSessionIfSupported(); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "detachSessionIfSupported: %v\n", err)
+			os.Exit(2)
+		}
+		if err := writeHelperPIDAtomically(pidFile, os.Getpid()); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "writeHelperPIDAtomically: %v\n", err)
+			os.Exit(2)
+		}
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+
+	case "pipe_sleeper":
+		if err := writeHelperPIDAtomically(pidFile, os.Getpid()); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "writeHelperPIDAtomically: %v\n", err)
+			os.Exit(2)
+		}
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+
+	case "spawner_holding_pipe":
+		exe, err := os.Executable()
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "os.Executable: %v\n", err)
+			os.Exit(2)
+		}
+		child := exec.Command(exe, "-test.run=^TestBoundedCommandHelperProcess$")
+		child.Stdout = os.Stdout
+		child.Stderr = os.Stderr
+		child.Env = append(os.Environ(),
+			boundedHelperModeEnv+"=pipe_sleeper",
+			boundedHelperPIDFileEnv+"="+pidFile,
+		)
+		if err := child.Start(); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "child.Start: %v\n", err)
+			os.Exit(2)
+		}
+		// Wait until pipe_sleeper has started and inherited stdout/stderr.
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(pidFile); err == nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if os.Getenv(boundedHelperExitEarlyEnv) == "1" {
+			_, _ = fmt.Fprintln(os.Stdout, "spawner-exiting-0")
+			os.Exit(0)
+		}
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+
+	default:
+		_, _ = fmt.Fprintf(os.Stderr, "unknown %s=%q\n", boundedHelperModeEnv, mode)
+		os.Exit(2)
+	}
+}
+
 func TestBoundedBashCommandTerminatesWithBackgroundPipeHolder(t *testing.T) {
+	t.Run("cross_platform_wait_delay_only_bounds_pipe_holder_on_cancel", func(t *testing.T) {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		dir := t.TempDir()
+		pidFile := filepath.Join(dir, "waitdelay_cancel.pid")
+		cleanupRecordedPID(t, pidFile)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		// Intentionally omit Unix process-group kill (configure only WaitDelay,
+		// matching cmd_bound_other_test.go on Windows) to prove WaitDelay alone
+		// bounds CombinedOutput on every OS when a grandchild holds the pipes.
+		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestBoundedCommandHelperProcess$")
+		cmd.WaitDelay = 200 * time.Millisecond
+		cmd.Env = append(os.Environ(),
+			boundedHelperModeEnv+"=spawner_holding_pipe",
+			boundedHelperPIDFileEnv+"="+pidFile,
+			boundedHelperExitEarlyEnv+"=0",
+		)
+
+		type cmdResult struct {
+			out []byte
+			err error
+		}
+		done := make(chan cmdResult, 1)
+		go func() {
+			out, err := cmd.CombinedOutput()
+			done <- cmdResult{out: out, err: err}
+		}()
+
+		_ = waitForRecordedPID(t, pidFile, 10*time.Second)
+		cancelAt := time.Now()
+		cancel()
+		res := <-done
+		teardownElapsed := time.Since(cancelAt)
+
+		if res.err == nil {
+			t.Fatalf("expected error after context cancellation + WaitDelay, got nil (out=%q)", res.out)
+		}
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Fatalf("ctx.Err() = %v, want %v", ctx.Err(), context.Canceled)
+		}
+		if teardownElapsed > 3*time.Second {
+			t.Fatalf("CombinedOutput waited %v after cancel despite 200ms WaitDelay", teardownElapsed)
+		}
+	})
+
+	t.Run("cross_platform_clean_exit_with_surviving_pipe_holder_returns_ErrWaitDelay", func(t *testing.T) {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		dir := t.TempDir()
+		pidFile := filepath.Join(dir, "waitdelay_clean_exit.pid")
+		cleanupRecordedPID(t, pidFile)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		cmd := newBoundedCommandWithWaitDelay(ctx, 200*time.Millisecond, exe, "-test.run=^TestBoundedCommandHelperProcess$")
+		cmd.Env = append(os.Environ(),
+			boundedHelperModeEnv+"=spawner_holding_pipe",
+			boundedHelperPIDFileEnv+"="+pidFile,
+			boundedHelperExitEarlyEnv+"=1",
+		)
+
+		start := time.Now()
+		out, runErr := cmd.CombinedOutput()
+		elapsed := time.Since(start)
+
+		if !errors.Is(runErr, exec.ErrWaitDelay) {
+			t.Fatalf("CombinedOutput err = %v, want errors.Is(_, exec.ErrWaitDelay) (out=%q)", runErr, out)
+		}
+		if desc := describeBoundedCommandError(runErr); !strings.Contains(desc, "exec.ErrWaitDelay") {
+			t.Fatalf("describeBoundedCommandError(%v) = %q, want exec.ErrWaitDelay annotation", runErr, desc)
+		}
+		if elapsed > 5*time.Second {
+			t.Fatalf("clean-exit WaitDelay took %v, expected prompt return after 200ms WaitDelay", elapsed)
+		}
+	})
+
 	if runtime.GOOS == "windows" {
-		t.Skip("POSIX bash process-group test requires a Unix host")
+		return
 	}
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not found in PATH")
-	}
-
-	cleanupRecordedPID := func(t *testing.T, pidFile string) {
-		t.Helper()
-		t.Cleanup(func() {
-			raw, err := os.ReadFile(pidFile)
-			if err != nil {
-				return
-			}
-			pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-			if err != nil || pid <= 0 {
-				return
-			}
-			if proc, err := os.FindProcess(pid); err == nil {
-				_ = proc.Kill()
-			}
-		})
 	}
 
 	t.Run("process_group_kill_terminates_descendant_holding_pipes", func(t *testing.T) {
@@ -54,72 +296,90 @@ func TestBoundedBashCommandTerminatesWithBackgroundPipeHolder(t *testing.T) {
 		pidFile := filepath.Join(dir, "child.pid")
 		cleanupRecordedPID(t, pidFile)
 
-		// Give WaitDelay a large value (10s) so this subtest proves process-group
-		// teardown kills the background sleeper immediately rather than waiting
-		// for WaitDelay or the 30s sleep to expire.
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 
 		script := `sleep 30 &
-echo $! > "$PIDFILE"
-wait`
-		cmd := exec.CommandContext(ctx, "bash", "--noprofile", "--norc", "-c", script)
+child=$!
+printf '%s\n' "$child" > "$PIDFILE.tmp"
+mv "$PIDFILE.tmp" "$PIDFILE"
+wait "$child"`
+		// Build through newBoundedBashCommand so removing configureBoundedCommand
+		// from newBoundedCommand breaks this test directly. Override WaitDelay to
+		// 10s so fast completion (<3s) proves -pid process-group SIGKILL killed
+		// the sleeper rather than waiting for WaitDelay.
+		cmd := newBoundedBashCommand(ctx, "--noprofile", "--norc", "-c", script)
+		cmd.WaitDelay = 10 * time.Second
 		cmd.Env = cleanBashEnv("PIDFILE=" + pidFile)
-		configureBoundedCommand(cmd, 10*time.Second)
 
-		start := time.Now()
-		_, err := cmd.CombinedOutput()
-		elapsed := time.Since(start)
+		done := make(chan error, 1)
+		go func() {
+			_, err := cmd.CombinedOutput()
+			done <- err
+		}()
+
+		_ = waitForRecordedPID(t, pidFile, 10*time.Second)
+		cancelAt := time.Now()
+		cancel()
+		err := <-done
+		teardownElapsed := time.Since(cancelAt)
 
 		if err == nil {
-			t.Fatalf("expected error after context deadline, got nil (elapsed %v)", elapsed)
+			t.Fatalf("expected error after context cancel, got nil (elapsed %v)", teardownElapsed)
 		}
-		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			t.Fatalf("ctx.Err() = %v, want %v", ctx.Err(), context.DeadlineExceeded)
-		}
-		if elapsed > 3*time.Second {
-			t.Fatalf("CombinedOutput waited %v past 200ms deadline; descendant likely survived process-group kill", elapsed)
+		if teardownElapsed > 3*time.Second {
+			t.Fatalf("CombinedOutput waited %v after cancel (WaitDelay=10s); descendant likely survived process-group kill",
+				teardownElapsed)
 		}
 	})
 
-	t.Run("wait_delay_bounds_pipe_when_descendant_escapes_process_group", func(t *testing.T) {
-		if _, err := exec.LookPath("setsid"); err != nil {
-			t.Skip("setsid not found in PATH")
+	t.Run("wait_delay_bounds_pipe_when_descendant_escapes_process_group_via_setsid", func(t *testing.T) {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
 		}
 		dir := t.TempDir()
 		pidFile := filepath.Join(dir, "escaped.pid")
 		cleanupRecordedPID(t, pidFile)
 
-		// Spawn a background sleeper in a new session (outside bash's process
-		// group) while keeping stdout/stderr pipes open. Even though -pid kill
-		// cannot reach the detached session, WaitDelay must bound CombinedOutput.
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 
-		script := `setsid sleep 30 &
-echo $! > "$PIDFILE"
+		// Re-exec the test binary to call syscall.Setsid() directly (portable across
+		// Linux and macOS without requiring util-linux setsid) while keeping bash's
+		// stdout/stderr pipes inherited.
+		script := `"$HELPER_EXE" -test.run='^TestBoundedCommandHelperProcess$' &
 sleep 30`
-		cmd := exec.CommandContext(ctx, "bash", "--noprofile", "--norc", "-c", script)
-		cmd.Env = cleanBashEnv("PIDFILE=" + pidFile)
-		configureBoundedCommand(cmd, 250*time.Millisecond)
+		cmd := newBoundedBashCommand(ctx, "--noprofile", "--norc", "-c", script)
+		cmd.WaitDelay = 250 * time.Millisecond
+		cmd.Env = cleanBashEnv(
+			"HELPER_EXE="+exe,
+			boundedHelperModeEnv+"=setsid_pipe_holder",
+			boundedHelperPIDFileEnv+"="+pidFile,
+		)
 
-		start := time.Now()
-		_, err := cmd.CombinedOutput()
-		elapsed := time.Since(start)
+		done := make(chan error, 1)
+		go func() {
+			_, err := cmd.CombinedOutput()
+			done <- err
+		}()
 
-		if err == nil {
-			t.Fatalf("expected error after context deadline + WaitDelay, got nil (elapsed %v)", elapsed)
+		_ = waitForRecordedPID(t, pidFile, 10*time.Second)
+		cancelAt := time.Now()
+		cancel()
+		runErr := <-done
+		teardownElapsed := time.Since(cancelAt)
+
+		if runErr == nil {
+			t.Fatalf("expected error after context cancel + WaitDelay, got nil (elapsed %v)", teardownElapsed)
 		}
-		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			t.Fatalf("ctx.Err() = %v, want %v", ctx.Err(), context.DeadlineExceeded)
-		}
-		if elapsed > 3*time.Second {
-			t.Fatalf("CombinedOutput waited %v despite 200ms deadline + 250ms WaitDelay", elapsed)
+		if teardownElapsed > 3*time.Second {
+			t.Fatalf("CombinedOutput waited %v after cancel despite 250ms WaitDelay", teardownElapsed)
 		}
 	})
 
-	t.Run("newBoundedBashCommand_sets_wait_delay", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	t.Run("newBoundedCommand_and_newBoundedBashCommand_set_wait_delay", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		cmd := newBoundedBashCommand(ctx, "--noprofile", "--norc", "-c", "echo ok")
 		if cmd.WaitDelay != boundedBashWaitDelay {
@@ -133,4 +393,197 @@ sleep 30`
 			t.Fatalf("output = %q, want %q", got, "ok")
 		}
 	})
+}
+
+type fatalCaptureTB struct {
+	testing.TB
+	mu       sync.Mutex
+	fatalMsg string
+	fatalled bool
+}
+
+func (f *fatalCaptureTB) Helper() {}
+
+func (f *fatalCaptureTB) Fatalf(format string, args ...any) {
+	f.mu.Lock()
+	f.fatalled = true
+	f.fatalMsg = fmt.Sprintf(format, args...)
+	f.mu.Unlock()
+	runtime.Goexit()
+}
+
+func runWithFatalCapture(t *testing.T, fn func(tb testing.TB)) (fatalled bool, msg string) {
+	t.Helper()
+	capTB := &fatalCaptureTB{TB: t}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		fn(capTB)
+	}()
+	wg.Wait()
+	capTB.mu.Lock()
+	defer capTB.mu.Unlock()
+	return capTB.fatalled, capTB.fatalMsg
+}
+
+func TestFailIfBoundedCommandTimedOutDistinguishesTimeoutFromRejection(t *testing.T) {
+	t.Run("deadline_exceeded_triggers_Fatalf", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+			failIfBoundedCommandTimedOut(ctx, tb, "SBOM script", context.DeadlineExceeded, []byte("partial"))
+		})
+		if !fatalled || !strings.Contains(msg, "SBOM script timed out or was canceled") {
+			t.Fatalf("fatalled=%v msg=%q, want Fatalf on context termination", fatalled, msg)
+		}
+	})
+
+	t.Run("ErrWaitDelay_triggers_Fatalf_naming_ErrWaitDelay", func(t *testing.T) {
+		ctx := context.Background()
+		fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+			failIfBoundedCommandTimedOut(ctx, tb, "workflow bash script", exec.ErrWaitDelay, []byte("out"))
+		})
+		if !fatalled || !strings.Contains(msg, "exec.ErrWaitDelay") {
+			t.Fatalf("fatalled=%v msg=%q, want Fatalf naming exec.ErrWaitDelay", fatalled, msg)
+		}
+	})
+
+	t.Run("ordinary_non_zero_exit_does_not_Fatalf", func(t *testing.T) {
+		ctx := context.Background()
+		fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+			failIfBoundedCommandTimedOut(ctx, tb, "verify_ref script", errors.New("exit status 1"), []byte("rejected"))
+		})
+		if fatalled {
+			t.Fatalf("ordinary rejection unexpectedly triggered Fatalf: %s", msg)
+		}
+	})
+}
+
+// deferredSliceBUnboundedRunnerFiles lists the only tools/repocheck file whose
+// migration to newBoundedCommand is deferred to Issue #337 Slice B so Slice A
+// stays 100% file-disjoint from open PR #316 (contrib_verify_workflow_test.go)
+// and open PR #318 (release_assets_test.go).
+var deferredSliceBUnboundedRunnerFiles = map[string]bool{
+	"contrib_verify_workflow_test.go": true,
+}
+
+func isMustBoundProgramLiteral(expr ast.Expr) (string, bool) {
+	lit, ok := expr.(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return "", false
+	}
+	unquoted, err := strconv.Unquote(lit.Value)
+	if err != nil {
+		return "", false
+	}
+	base := filepath.Base(unquoted)
+	switch base {
+	case "bash", "sh", "git":
+		return unquoted, true
+	default:
+		return "", false
+	}
+}
+
+// findUnboundedCommandViolations scans a Go source file in tools/repocheck for:
+//  1. Any raw exec.CommandContext(...) call (all context-bounded subprocesses
+//     must route through newBoundedCommand / newBoundedBashCommand so process
+//     groups and WaitDelay are configured consistently).
+//  2. Any raw exec.Command("bash"|"sh"|"git", ...) call with no context or
+//     WaitDelay.
+func findUnboundedCommandViolations(filename string, src []byte) ([]string, error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, filename, src, 0)
+	if err != nil {
+		return nil, err
+	}
+	var violations []string
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		pkgIdent, ok := sel.X.(*ast.Ident)
+		if !ok || pkgIdent.Name != "exec" {
+			return true
+		}
+		pos := fset.Position(call.Pos())
+		switch sel.Sel.Name {
+		case "CommandContext":
+			violations = append(violations, fmt.Sprintf("%s:%d: raw exec.CommandContext call; use newBoundedCommand or newBoundedBashCommand",
+				filename, pos.Line))
+		case "Command":
+			if len(call.Args) > 0 {
+				if prog, mustBound := isMustBoundProgramLiteral(call.Args[0]); mustBound {
+					violations = append(violations, fmt.Sprintf("%s:%d: unbounded exec.Command(%q, ...) call; use newBoundedCommand or newBoundedBashCommand",
+						filename, pos.Line, prog))
+				}
+			}
+		}
+		return true
+	})
+	return violations, nil
+}
+
+func TestRepocheckRunnersUseBoundedCommand(t *testing.T) {
+	t.Run("negative_mutations_flagged_by_AST_scanner", func(t *testing.T) {
+		badSrc := []byte(`package repocheck
+import (
+	"context"
+	"os/exec"
+)
+func bad(ctx context.Context) {
+	_ = exec.CommandContext(ctx, "bash", "-c", "echo hi")
+	_ = exec.CommandContext(ctx, "git", "status")
+	_ = exec.Command("sh", "-c", "echo hi")
+	_ = exec.Command("/bin/bash", "-c", "echo hi")
+	_ = exec.Command("git", "init")
+}
+`)
+		got, err := findUnboundedCommandViolations("synthetic_test.go", badSrc)
+		if err != nil {
+			t.Fatalf("findUnboundedCommandViolations: %v", err)
+		}
+		if len(got) != 5 {
+			t.Fatalf("violations = %d (%v), want 5", len(got), got)
+		}
+	})
+
+	repocheckDir := filepath.Join(testsupport.RepoRoot(t), "tools", "repocheck")
+	entries, err := os.ReadDir(repocheckDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", repocheckDir, err)
+	}
+
+	var allViolations []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") {
+			continue
+		}
+		// cmd_bound_test.go implements newBoundedCommand itself and houses the
+		// explicit WaitDelay-only unit test that omits process-group teardown.
+		if name == "cmd_bound_test.go" || deferredSliceBUnboundedRunnerFiles[name] {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(repocheckDir, name))
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", name, err)
+		}
+		v, err := findUnboundedCommandViolations(name, raw)
+		if err != nil {
+			t.Fatalf("parsing %s: %v", name, err)
+		}
+		allViolations = append(allViolations, v...)
+	}
+	slices.Sort(allViolations)
+	if len(allViolations) > 0 {
+		t.Fatalf("unbounded shell or raw exec.CommandContext calls in tools/repocheck:\n%s",
+			strings.Join(allViolations, "\n"))
+	}
 }
