@@ -1590,26 +1590,10 @@ func TestEncodeMetricWireExemplarValueTypes(t *testing.T) {
 		t.Fatalf("Encode: %v", err)
 	}
 
-	wantMsg := dynamicpb.NewMessage(dynMD)
-	if err := proto.Unmarshal(dynBytes, wantMsg); err != nil {
-		t.Fatalf("unmarshal dyn: %v", err)
-	}
-	gotPlanMsg := dynamicpb.NewMessage(dynMD)
-	if err := proto.Unmarshal(planBytes, gotPlanMsg); err != nil {
-		t.Fatalf("unmarshal plan: %v", err)
-	}
-	gotStreamMsg := dynamicpb.NewMessage(dynMD)
-	if err := proto.Unmarshal(streamWire[0], gotStreamMsg); err != nil {
-		t.Fatalf("unmarshal stream: %v", err)
-	}
-	if !proto.Equal(gotPlanMsg, wantMsg) || !proto.Equal(gotStreamMsg, wantMsg) {
-		t.Fatalf("streaming/plan/dynamicpb exemplar parity mismatch:\nstream=%v\nwant=%v", gotStreamMsg, wantMsg)
-	}
-
-	exList := gotStreamMsg.Get(dynMD.Fields().ByName("exemplars")).List()
-	if exList.Len() != 5 {
-		t.Fatalf("exemplars len = %d, want 5", exList.Len())
-	}
+	// Report three-way parity mismatches non-fatally (with want, plan, and
+	// stream messages) so the named per-exemplar assertions below still run
+	// to pinpoint which case regressed.
+	decoded := checkWireParity(t, "exemplar value types", dynMD, dynBytes, planBytes, streamWire[0])
 
 	wantCases := []struct {
 		name       string
@@ -1624,21 +1608,51 @@ func TestEncodeMetricWireExemplarValueTypes(t *testing.T) {
 		{name: "int_zero", hasInt: true, wantInt: 0},
 		{name: "empty", hasDouble: false, hasInt: false},
 	}
-	for i, tc := range wantCases {
-		exMsg := exList.Get(i).Message()
-		if gotHasDouble := has(t, exMsg, "value_double"); gotHasDouble != tc.hasDouble {
-			t.Errorf("%s: has(value_double) = %v, want %v", tc.name, gotHasDouble, tc.hasDouble)
-		} else if tc.hasDouble {
-			if got := get(t, exMsg, "value_double").Float(); got != tc.wantDouble {
-				t.Errorf("%s: value_double = %v, want %v", tc.name, got, tc.wantDouble)
-			}
+
+	exField := dynMD.Fields().ByName("exemplars")
+	for _, enc := range []struct {
+		name string
+		msg  *dynamicpb.Message
+	}{
+		{name: "stream", msg: decoded.stream},
+		{name: "plan", msg: decoded.plan},
+	} {
+		exList := enc.msg.Get(exField).List()
+		if exList.Len() != len(wantCases) {
+			t.Fatalf("%s: exemplars len = %d, want %d", enc.name, exList.Len(), len(wantCases))
 		}
-		if gotHasInt := has(t, exMsg, "value_int64"); gotHasInt != tc.hasInt {
-			t.Errorf("%s: has(value_int64) = %v, want %v", tc.name, gotHasInt, tc.hasInt)
-		} else if tc.hasInt {
-			if got := get(t, exMsg, "value_int64").Int(); got != tc.wantInt {
-				t.Errorf("%s: value_int64 = %d, want %d", tc.name, got, tc.wantInt)
+		for i, tc := range wantCases {
+			exMsg := exList.Get(i).Message()
+			if gotHasDouble := has(t, exMsg, "value_double"); gotHasDouble != tc.hasDouble {
+				t.Errorf("%s/%s: has(value_double) = %v, want %v", enc.name, tc.name, gotHasDouble, tc.hasDouble)
+			} else if tc.hasDouble {
+				if got := get(t, exMsg, "value_double").Float(); got != tc.wantDouble {
+					t.Errorf("%s/%s: value_double = %v, want %v", enc.name, tc.name, got, tc.wantDouble)
+				}
+			}
+			if gotHasInt := has(t, exMsg, "value_int64"); gotHasInt != tc.hasInt {
+				t.Errorf("%s/%s: has(value_int64) = %v, want %v", enc.name, tc.name, gotHasInt, tc.hasInt)
+			} else if tc.hasInt {
+				if got := get(t, exMsg, "value_int64").Int(); got != tc.wantInt {
+					t.Errorf("%s/%s: value_int64 = %d, want %d", enc.name, tc.name, got, tc.wantInt)
+				}
 			}
 		}
 	}
+
+	// Guard against future pdata releases introducing a new ExemplarValueType
+	// constant without updating the switches in internal/protoenc/wire_encoder.go
+	// and internal/transform/metrics.go (writeHashExemplarsV1, encodeExemplarsV1).
+	t.Run("known_pmetric_exemplar_value_types_are_exhaustive", func(t *testing.T) {
+		known := map[pmetric.ExemplarValueType]bool{
+			pmetric.ExemplarValueTypeEmpty:  true,
+			pmetric.ExemplarValueTypeInt:    true,
+			pmetric.ExemplarValueTypeDouble: true,
+		}
+		for v := pmetric.ExemplarValueType(0); v < 16; v++ {
+			if name := v.String(); name != "" && !known[v] {
+				t.Errorf("unhandled pmetric.ExemplarValueType %d (%q): update switches in internal/protoenc/wire_encoder.go and internal/transform/metrics.go", v, name)
+			}
+		}
+	})
 }
