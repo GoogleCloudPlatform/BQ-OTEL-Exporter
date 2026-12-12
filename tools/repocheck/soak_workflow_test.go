@@ -6,6 +6,7 @@ package repocheck
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -370,6 +371,64 @@ printf '\n' >> %q
 			t.Errorf("output = %q, want PASSED summary", string(out))
 		}
 	})
+
+	t.Run("conflicting_json_out_args_rejected_before_running_go", func(t *testing.T) {
+		goodReport := `{"config":{"mode":"collector","collector_allow_live":false,"signals":["logs"]},"results":[{"signal":"logs","batches_failed":0,"records_submitted":100,"delivered_rows":100,"reconciled":true,"unique_delivery_verified":true,"matched_rows":100,"memory":{"peak_rss_mb":50.0,"sys_mb":40.0},"telemetry":{"acknowledged_rows":100}}]}`
+		cases := []struct {
+			name   string
+			verify string
+			args   []string
+		}{
+			{name: "single_dash_separate_verify", verify: "1", args: []string{"-json-out", "/tmp/other.json"}},
+			{name: "double_dash_separate_verify", verify: "1", args: []string{"--json-out", "/tmp/other.json"}},
+			{name: "single_dash_equals_verify", verify: "1", args: []string{"-json-out=/tmp/other.json"}},
+			{name: "double_dash_equals_verify", verify: "1", args: []string{"--json-out=/tmp/other.json"}},
+			{name: "after_other_flag_verify", verify: "1", args: []string{"-rate=100", "-json-out=/tmp/other.json"}},
+			{name: "single_dash_equals_soak_json_out_only", verify: "0", args: []string{"-json-out=/tmp/other.json"}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				jsonOut := filepath.Join(t.TempDir(), "stale-good.json")
+				if err := os.WriteFile(jsonOut, []byte(goodReport), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				env, logPath := makeStubEnv(t, map[string]string{
+					"SOAK_JSON_OUT":          jsonOut,
+					"SOAK_VERIFY_THRESHOLDS": tc.verify,
+				})
+				cmdArgs := append([]string{scriptPath}, tc.args...)
+				out, err := runBoundedSoakBash(t, env, cmdArgs...)
+				if err == nil {
+					t.Fatalf("expected %s to fail closed with exit 2, succeeded with:\n%s", tc.name, out)
+				}
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+					t.Errorf("%s exit error = %v, want exit code 2\n%s", tc.name, err, out)
+				}
+				if !strings.Contains(string(out), "SOAK_JSON_OUT") {
+					t.Errorf("%s output = %q, want SOAK_JSON_OUT diagnostic", tc.name, string(out))
+				}
+				if logData, readErr := os.ReadFile(logPath); readErr == nil && len(logData) > 0 {
+					t.Errorf("%s rejected -json-out too late; stub go was already invoked:\n%s", tc.name, string(logData))
+				}
+			})
+		}
+	})
+
+	t.Run("caller_json_out_arg_forwarded_when_soak_json_out_unset", func(t *testing.T) {
+		customOut := filepath.Join(t.TempDir(), "custom.json")
+		env, logPath := makeStubEnv(t, nil)
+		if out, err := runBoundedSoakBash(t, env, scriptPath, "-json-out="+customOut); err != nil {
+			t.Fatalf("expected caller -json-out to succeed when SOAK_JSON_OUT is unset, got %v:\n%s", err, out)
+		}
+		gotBytes, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(gotBytes), "-json-out="+customOut) {
+			t.Errorf("stub go invocation missing forwarded -json-out=%s:\n%s", customOut, string(gotBytes))
+		}
+	})
 }
 
 func TestCheckSoakThresholdsContract(t *testing.T) {
@@ -468,6 +527,82 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 		}
 		return runCheckerRaw(t, raw, extraEnv)
 	}
+
+	t.Run("standalone_full_report_passes_without_expected_signals_env", func(t *testing.T) {
+		raw, err := json.Marshal(makeRealReport(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := runCheckerRaw(t, raw, nil)
+		if err != nil {
+			t.Fatalf("standalone full report unexpectedly failed: %v\n%s", err, out)
+		}
+	})
+
+	t.Run("standalone_config_signals_trimmed_whitespace_passes", func(t *testing.T) {
+		m := marshalToMap(t, makeRealReport(true))
+		m["config"].(map[string]any)["signals"] = []any{" traces ", "logs", "metrics"}
+		out, err := runCheckerMap(t, m, nil)
+		if err != nil {
+			t.Fatalf("whitespace-padded config.signals unexpectedly failed: %v\n%s", err, out)
+		}
+	})
+
+	t.Run("standalone_partial_report_missing_configured_signals_fails_closed", func(t *testing.T) {
+		m := marshalToMap(t, makeRealReport(true))
+		m["results"] = m["results"].([]any)[:1] // only traces; config.signals still lists traces, logs, metrics
+		out, err := runCheckerMap(t, m, nil)
+		if err == nil {
+			t.Fatalf("expected standalone partial report to fail closed, succeeded:\n%s", out)
+		}
+		for _, want := range []string{"missing configured signal 'logs'", "missing configured signal 'metrics'"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("output = %q, want substring %q", out, want)
+			}
+		}
+	})
+
+	t.Run("config_signals_enforced_even_when_expected_signals_is_narrower", func(t *testing.T) {
+		m := marshalToMap(t, makeRealReport(true))
+		m["results"] = m["results"].([]any)[:1] // only traces
+		out, err := runCheckerMap(t, m, map[string]string{"SOAK_EXPECTED_SIGNALS": "traces"})
+		if err == nil {
+			t.Fatalf("expected partial report to fail closed despite narrower SOAK_EXPECTED_SIGNALS, succeeded:\n%s", out)
+		}
+		for _, want := range []string{"missing configured signal 'logs'", "missing configured signal 'metrics'"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("output = %q, want substring %q", out, want)
+			}
+		}
+	})
+
+	t.Run("expected_signals_enforced_even_when_config_signals_is_narrower", func(t *testing.T) {
+		m := marshalToMap(t, makeRealReport(true))
+		m["config"].(map[string]any)["signals"] = []any{"traces", "logs"}
+		m["results"] = m["results"].([]any)[:2]
+		out, err := runCheckerMap(t, m, map[string]string{"SOAK_EXPECTED_SIGNALS": "traces,logs,metrics"})
+		if err == nil {
+			t.Fatalf("expected narrower config.signals report to fail SOAK_EXPECTED_SIGNALS, succeeded:\n%s", out)
+		}
+		if !strings.Contains(out, "missing expected signal 'metrics'") {
+			t.Errorf("output = %q, want missing expected signal 'metrics'", out)
+		}
+		if strings.Contains(out, "missing configured signal") {
+			t.Errorf("output = %q, unexpectedly reported missing configured signal", out)
+		}
+	})
+
+	t.Run("single_process_mode_high_sys_mb_not_treated_as_end_rss", func(t *testing.T) {
+		m := marshalToMap(t, makeRealReport(true))
+		m["config"].(map[string]any)["mode"] = "live"
+		mem := m["results"].([]any)[0].(map[string]any)["memory"].(map[string]any)
+		mem["rss_start_mb"] = 50.0
+		mem["sys_mb"] = 500.0
+		out, err := runCheckerMap(t, m, nil)
+		if err != nil {
+			t.Fatalf("expected single-process mode to ignore Go MemStats.Sys as end RSS, got %v:\n%s", err, out)
+		}
+	})
 
 	t.Run("real_live_collector_report_passes_without_bqfake_reconciled_fields", func(t *testing.T) {
 		raw, err := json.Marshal(makeRealReport(true))
@@ -805,12 +940,101 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 			live: true,
 			mutate: func(r map[string]any) {
 				r["config"].(map[string]any)["mode"] = "live"
-				mem := r["results"].([]any)[0].(map[string]any)["memory"].(map[string]any)
+				results := r["results"].([]any)
+				// Populate valid RSS slope/drift on logs and metrics so only traces
+				// exercises the single-process sys_mb exclusion.
+				for _, idx := range []int{1, 2} {
+					m := results[idx].(map[string]any)["memory"].(map[string]any)
+					m["rss_slope_mb_per_hr"] = 1.0
+					m["rss_drift_pct"] = 0.5
+				}
+				mem := results[0].(map[string]any)["memory"].(map[string]any)
+				mem["rss_start_mb"] = 50.0
+				// Keep sys_mb close to rss_start_mb so deriving RSS from sys_mb would
+				// falsely compute a passing slope (0.4 MiB/hr < 5.0) and exit 0.
+				mem["sys_mb"] = 50.1
+			},
+			extraEnv: map[string]string{"SOAK_MAX_RSS_SLOPE_MIB_PER_HR": "5.0"},
+			wantSub:  "traces: RSS slope check requested but report lacks rss_slope_mb_per_hr",
+		},
+		{
+			name: "collector_mode_derives_rss_slope_from_sys_mb",
+			live: true,
+			mutate: func(r map[string]any) {
+				results := r["results"].([]any)
+				for _, idx := range []int{1, 2} {
+					m := results[idx].(map[string]any)["memory"].(map[string]any)
+					m["rss_slope_mb_per_hr"] = 1.0
+					m["rss_drift_pct"] = 0.5
+				}
+				mem := results[0].(map[string]any)["memory"].(map[string]any)
 				mem["rss_start_mb"] = 50.0
 				mem["sys_mb"] = 500.0
 			},
-			extraEnv: map[string]string{"SOAK_MAX_RSS_SLOPE_MIB_PER_HR": "5.0"},
-			wantSub:  "lacks rss_slope_mb_per_hr",
+			wantSub: "traces: derived RSS slope",
+		},
+		{
+			name: "config_signals_null_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				r["config"].(map[string]any)["signals"] = nil
+			},
+			wantSub: "invalid config.signals=None",
+		},
+		{
+			name: "config_signals_non_list_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				r["config"].(map[string]any)["signals"] = "traces"
+			},
+			wantSub: "invalid config.signals='traces'",
+		},
+		{
+			name: "config_signals_empty_list_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				r["config"].(map[string]any)["signals"] = []any{}
+			},
+			wantSub: "invalid config.signals=[]",
+		},
+		{
+			name: "config_signals_empty_string_entry_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				r["config"].(map[string]any)["signals"] = []any{"traces", "", "metrics"}
+			},
+			wantSub: "invalid config.signals[1]=''",
+		},
+		{
+			name: "config_signals_whitespace_entry_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				r["config"].(map[string]any)["signals"] = []any{"traces", "   ", "metrics"}
+			},
+			wantSub: "invalid config.signals[1]='   '",
+		},
+		{
+			name: "config_signals_non_string_entry_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				r["config"].(map[string]any)["signals"] = []any{"traces", 123, "metrics"}
+			},
+			wantSub: "invalid config.signals[1]=123",
+		},
+		{
+			name: "config_signals_duplicate_entry_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				r["config"].(map[string]any)["signals"] = []any{"traces", " traces ", "logs", "metrics"}
+			},
+			wantSub: "duplicate signal 'traces' in config.signals",
+		},
+		{
+			name:     "expected_signals_commas_only_fails_closed",
+			live:     true,
+			mutate:   func(map[string]any) {},
+			extraEnv: map[string]string{"SOAK_EXPECTED_SIGNALS": " , , "},
+			wantSub:  "SOAK_EXPECTED_SIGNALS must list at least one signal",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

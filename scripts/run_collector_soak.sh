@@ -59,6 +59,20 @@ if [[ "${SOAK_VERIFY_THRESHOLDS}" == "1" ]]; then
   fi
 fi
 
+if [[ -n "${SOAK_JSON_OUT:-}" && $# -gt 0 ]]; then
+  for _arg in "$@"; do
+    case "${_arg}" in
+      --)
+        break
+        ;;
+      -json-out|--json-out|-json-out=*|--json-out=*)
+        printf 'error: do not pass %q when SOAK_JSON_OUT is set (use SOAK_JSON_OUT to control the report path)\n' "${_arg}" >&2
+        exit 2
+        ;;
+    esac
+  done
+fi
+
 SOAK_SIGNALS="${SOAK_SIGNALS:-logs}"
 _compact_signals="${SOAK_SIGNALS//[[:space:]]/}"
 if [[ -z "${_compact_signals}" ]]; then

@@ -5,6 +5,8 @@
 # Verifies soak pass bars against a bq-otel-testbench BenchmarkReport JSON file.
 #
 # Enforced unconditionally against today's bq-otel-testbench JSON schema:
+#   - Every signal listed in config.signals (when present) and in
+#     SOAK_EXPECTED_SIGNALS (when set) is present in results.
 #   - Zero batch failures, zero rejected/quarantined rows, clean drain
 #     (incomplete_drain=false, empty drain_warning), zero missing/unexpected/
 #     unexplained-replay rows.
@@ -93,6 +95,23 @@ def main() -> int:
         print(f"soak threshold config error: SOAK_TARGET must be 'bqfake' or 'live', got {env_target!r}", file=sys.stderr)
         return 2
 
+    expected_raw = os.environ.get("SOAK_EXPECTED_SIGNALS", "")
+    expected_signals = []
+    if expected_raw.strip():
+        seen_expected = set()
+        for part in expected_raw.split(","):
+            s = part.strip()
+            if not s or s in seen_expected:
+                continue
+            seen_expected.add(s)
+            expected_signals.append(s)
+        if not expected_signals:
+            print(
+                f"soak threshold config error: SOAK_EXPECTED_SIGNALS must list at least one signal, got {expected_raw!r}",
+                file=sys.stderr,
+            )
+            return 2
+
     try:
         with open(report_path, "r", encoding="utf-8") as fh:
             report = json.load(fh)
@@ -146,6 +165,28 @@ def main() -> int:
 
     failures = []
     seen_signals = set()
+
+    cfg_signals = []
+    if "signals" in cfg:
+        raw_cfg_signals = cfg["signals"]
+        if not isinstance(raw_cfg_signals, list) or len(raw_cfg_signals) == 0:
+            failures.append(
+                f"invalid config.signals={raw_cfg_signals!r}, want non-empty list of signal names"
+            )
+        else:
+            seen_cfg_signals = set()
+            for idx, raw_sig in enumerate(raw_cfg_signals):
+                if not isinstance(raw_sig, str) or not raw_sig.strip():
+                    failures.append(
+                        f"invalid config.signals[{idx}]={raw_sig!r}, want non-empty string"
+                    )
+                    continue
+                sig = raw_sig.strip()
+                if sig in seen_cfg_signals:
+                    failures.append(f"duplicate signal {sig!r} in config.signals")
+                    continue
+                seen_cfg_signals.add(sig)
+                cfg_signals.append(sig)
 
     for idx, res in enumerate(results):
         if not isinstance(res, dict):
@@ -324,12 +365,17 @@ def main() -> int:
             elif require_extended:
                 failures.append(f"{sig}: SOAK_REQUIRE_EXTENDED_METRICS=1 but report lacks telemetry.unresolved_results")
 
-    expected_raw = os.environ.get("SOAK_EXPECTED_SIGNALS", "").strip()
-    if expected_raw:
-        expected = [s.strip() for s in expected_raw.split(",") if s.strip()]
-        for sig in expected:
-            if sig not in seen_signals:
-                failures.append(f"missing expected signal {sig!r} in soak report results (saw {sorted(seen_signals)})")
+    for sig in cfg_signals:
+        if sig not in seen_signals:
+            failures.append(
+                f"missing configured signal {sig!r} from config.signals in soak report results (saw {sorted(seen_signals)})"
+            )
+
+    for sig in expected_signals:
+        if sig not in seen_signals:
+            failures.append(
+                f"missing expected signal {sig!r} in soak report results (saw {sorted(seen_signals)})"
+            )
 
     prom_path = os.environ.get("SOAK_PROMETHEUS_METRICS_FILE", "").strip()
     if prom_path:
