@@ -7316,6 +7316,11 @@ type cqNameSpec struct {
 	topicPrefix     string
 	topicFastMaxLen int
 	topicSlowCap    int
+	subCleanRE      *regexp.Regexp
+	subSuffixRE     *regexp.Regexp
+	subPrefix       string
+	subFastMaxLen   int
+	subSlowCap      int
 }
 
 func parseContinuousQueryNameSpec(t *testing.T, mainTF string) cqNameSpec {
@@ -7374,6 +7379,20 @@ func parseContinuousQueryNameSpec(t *testing.T, mainTF string) cqNameSpec {
 	topicFastMaxLen, _ := strconv.Atoi(topicMatch[4])
 	topicSlowCap, _ := strconv.Atoi(topicMatch[7])
 
+	subMatch := regexp.MustCompile(`(?s)otel_alerts_subscription_name\s*=\s*\(\s*` +
+		`can\(regex\("([^"]+)",\s*var\.dataset_id\)\)\s*&&\s*!can\(regex\("([^"]+)",\s*var\.dataset_id\)\)\s*&&\s*` +
+		`length\("([a-z0-9-]+)\$\{var\.dataset_id\}"\)\s*<=\s*([0-9]+)\s*` +
+		`\?\s*"([a-z0-9-]+)\$\{var\.dataset_id\}"\s*` +
+		`:\s*"([a-z0-9-]+)\$\{trim\(substr\(local\.cq_dataset_slug,\s*0,\s*min\(length\(local\.cq_dataset_slug\),\s*([0-9]+)\)\),\s*"-"\)\}-\$\{local\.cq_dataset_hash\}"\s*\)`).FindStringSubmatch(cqLocals)
+	if len(subMatch) != 8 {
+		t.Fatalf("could not parse otel_alerts_subscription_name from main.tf locals:\n%s", cqLocals)
+	}
+	if subMatch[3] != subMatch[5] || subMatch[3] != subMatch[6] {
+		t.Fatalf("otel_alerts_subscription_name prefixes disagree: %q vs %q vs %q", subMatch[3], subMatch[5], subMatch[6])
+	}
+	subFastMaxLen, _ := strconv.Atoi(subMatch[4])
+	subSlowCap, _ := strconv.Atoi(subMatch[7])
+
 	return cqNameSpec{
 		rawLocals:       cqLocals,
 		nonAlnumRE:      regexp.MustCompile(normMatch[1]),
@@ -7392,10 +7411,15 @@ func parseContinuousQueryNameSpec(t *testing.T, mainTF string) cqNameSpec {
 		topicPrefix:     topicMatch[3],
 		topicFastMaxLen: topicFastMaxLen,
 		topicSlowCap:    topicSlowCap,
+		subCleanRE:      regexp.MustCompile(subMatch[1]),
+		subSuffixRE:     regexp.MustCompile(subMatch[2]),
+		subPrefix:       subMatch[3],
+		subFastMaxLen:   subFastMaxLen,
+		subSlowCap:      subSlowCap,
 	}
 }
 
-func (s cqNameSpec) derive(datasetID string) (reservation, topic string) {
+func (s cqNameSpec) derive(datasetID string) (reservation, topic, sub string) {
 	norm := strings.Trim(s.nonAlnumRE.ReplaceAllString(strings.ToLower(datasetID), s.normReplace), s.normTrim)
 	slug := norm
 	if slug == "" {
@@ -7428,7 +7452,19 @@ func (s cqNameSpec) derive(datasetID string) (reservation, topic string) {
 		prefix = strings.Trim(prefix, "-")
 		topic = s.topicPrefix + prefix + "-" + hash
 	}
-	return reservation, topic
+
+	fastSub := s.subPrefix + datasetID
+	if s.subCleanRE.MatchString(datasetID) && !s.subSuffixRE.MatchString(datasetID) && len(fastSub) <= s.subFastMaxLen {
+		sub = fastSub
+	} else {
+		prefix := slug
+		if len(prefix) > s.subSlowCap {
+			prefix = prefix[:s.subSlowCap]
+		}
+		prefix = strings.Trim(prefix, "-")
+		sub = s.subPrefix + prefix + "-" + hash
+	}
+	return reservation, topic, sub
 }
 
 // Continuous Queries Terraform resources are opt-in: enable_continuous_queries
@@ -7491,6 +7527,10 @@ func TestTerraformContinuousQueriesAreOptIn(t *testing.T) {
 	resources := []string{
 		`resource "google_bigquery_table" "otel_alerts"`,
 		`resource "google_pubsub_topic" "otel_alerts"`,
+		`data "google_project" "continuous_queries"`,
+		`resource "google_bigquery_table_iam_member" "pubsub_alerts_writer"`,
+		`resource "google_bigquery_table_iam_member" "pubsub_alerts_metadata_viewer"`,
+		`resource "google_pubsub_subscription" "otel_alerts_bq"`,
 		`resource "google_service_account" "continuous_queries"`,
 		`resource "google_bigquery_dataset_iam_member" "continuous_queries_viewer"`,
 		`resource "google_bigquery_table_iam_member" "continuous_queries_alerts_writer"`,
@@ -7527,6 +7567,44 @@ func TestTerraformContinuousQueriesAreOptIn(t *testing.T) {
 		t.Errorf("google_pubsub_topic.otel_alerts missing Pub/Sub topic name precondition:\n%s", alertsTopic)
 	}
 
+	alertsSub := testsupport.TerraformBlock(mainTF, `resource "google_pubsub_subscription" "otel_alerts_bq"`)
+	if got := testsupport.TerraformAttribute(alertsSub, "name"); got != "local.otel_alerts_subscription_name" {
+		t.Errorf("google_pubsub_subscription.otel_alerts_bq sets name = %q, want local.otel_alerts_subscription_name", got)
+	}
+	if got := testsupport.TerraformAttribute(alertsSub, "topic"); got != "google_pubsub_topic.otel_alerts[0].id" {
+		t.Errorf("google_pubsub_subscription.otel_alerts_bq sets topic = %q, want google_pubsub_topic.otel_alerts[0].id", got)
+	}
+	if !strings.Contains(alertsSub, "expiration_policy {") {
+		t.Errorf("google_pubsub_subscription.otel_alerts_bq missing expiration_policy block (would silently expire after 31 quiet days):\n%s", alertsSub)
+	}
+	if got := testsupport.TerraformAttribute(alertsSub, "ttl"); got != `""` {
+		t.Errorf("google_pubsub_subscription.otel_alerts_bq expiration_policy.ttl = %q, want \"\"", got)
+	}
+	if !strings.Contains(alertsSub, "bigquery_config {") {
+		t.Errorf("google_pubsub_subscription.otel_alerts_bq missing bigquery_config block:\n%s", alertsSub)
+	}
+	if got := testsupport.TerraformAttribute(alertsSub, "use_table_schema"); got != "true" {
+		t.Errorf("google_pubsub_subscription.otel_alerts_bq sets use_table_schema = %q, want true", got)
+	}
+	if got := testsupport.TerraformAttribute(alertsSub, "drop_unknown_fields"); got != "false" {
+		t.Errorf("google_pubsub_subscription.otel_alerts_bq sets drop_unknown_fields = %q, want false", got)
+	}
+	wantTable := `"${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_alerts[0].table_id}"`
+	if got := testsupport.TerraformAttribute(alertsSub, "table"); got != wantTable {
+		t.Errorf("google_pubsub_subscription.otel_alerts_bq bigquery_config.table = %q, want %s", got, wantTable)
+	}
+	for _, wantDep := range []string{
+		"google_bigquery_table_iam_member.pubsub_alerts_writer",
+		"google_bigquery_table_iam_member.pubsub_alerts_metadata_viewer",
+	} {
+		if !strings.Contains(alertsSub, wantDep) {
+			t.Errorf("google_pubsub_subscription.otel_alerts_bq depends_on missing %s:\n%s", wantDep, alertsSub)
+		}
+	}
+	if !strings.Contains(alertsSub, `!can(regex("^(?i)goog", local.otel_alerts_subscription_name))`) {
+		t.Errorf("google_pubsub_subscription.otel_alerts_bq missing Pub/Sub subscription name precondition:\n%s", alertsSub)
+	}
+
 	reservation := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_reservation" "continuous_queries"`)
 	if got := testsupport.TerraformAttribute(reservation, "name"); got != "local.continuous_query_reservation_name" {
 		t.Errorf("continuous_queries reservation sets name = %q, want local.continuous_query_reservation_name", got)
@@ -7550,6 +7628,8 @@ func TestTerraformContinuousQueriesAreOptIn(t *testing.T) {
 	}
 
 	wantRoles := map[string]string{
+		`resource "google_bigquery_table_iam_member" "pubsub_alerts_writer"`:             `"roles/bigquery.dataEditor"`,
+		`resource "google_bigquery_table_iam_member" "pubsub_alerts_metadata_viewer"`:    `"roles/bigquery.metadataViewer"`,
 		`resource "google_bigquery_dataset_iam_member" "continuous_queries_viewer"`:      `"roles/bigquery.dataViewer"`,
 		`resource "google_bigquery_table_iam_member" "continuous_queries_alerts_writer"`: `"roles/bigquery.dataEditor"`,
 		`resource "google_pubsub_topic_iam_member" "continuous_queries_publisher"`:       `"roles/pubsub.publisher"`,
@@ -7557,8 +7637,18 @@ func TestTerraformContinuousQueriesAreOptIn(t *testing.T) {
 		`resource "google_project_iam_member" "continuous_queries_jobs"`:                 `"roles/bigquery.jobUser"`,
 	}
 	for header, wantRole := range wantRoles {
-		if got := testsupport.TerraformAttribute(testsupport.TerraformBlock(mainTF, header), "role"); got != wantRole {
+		block := testsupport.TerraformBlock(mainTF, header)
+		if got := testsupport.TerraformAttribute(block, "role"); got != wantRole {
 			t.Errorf("%s sets role = %q, want %s", header, got, wantRole)
+		}
+		if strings.Contains(header, "pubsub_alerts_") {
+			wantMember := `"serviceAccount:service-${data.google_project.continuous_queries[0].number}@gcp-sa-pubsub.iam.gserviceaccount.com"`
+			if got := testsupport.TerraformAttribute(block, "member"); got != wantMember {
+				t.Errorf("%s sets member = %q, want %s", header, got, wantMember)
+			}
+			if got := testsupport.TerraformAttribute(block, "table_id"); got != "google_bigquery_table.otel_alerts[0].table_id" {
+				t.Errorf("%s sets table_id = %q, want google_bigquery_table.otel_alerts[0].table_id", header, got)
+			}
 		}
 	}
 
@@ -7566,6 +7656,7 @@ func TestTerraformContinuousQueriesAreOptIn(t *testing.T) {
 	for _, outName := range []string{
 		"otel_alerts_table_id",
 		"otel_alerts_pubsub_topic_id",
+		"otel_alerts_pubsub_subscription_id",
 		"continuous_queries_service_account_email",
 		"continuous_queries_rendered_sql",
 		"continuous_queries_bq_cli_commands",
@@ -7613,12 +7704,16 @@ func TestTerraformContinuousQueriesAreOptIn(t *testing.T) {
 		resPrecondRE := testsupport.FirstCapture(`can\(regex\("([^"]+)",\s*local\.continuous_query_reservation_name\)\)`, reservation)
 		topicPrecondRE := testsupport.FirstCapture(`can\(regex\("([^"]+)",\s*local\.otel_alerts_topic_name\)\)`, alertsTopic)
 		topicNoGoogRE := testsupport.FirstCapture(`!can\(regex\("([^"]+)",\s*local\.otel_alerts_topic_name\)\)`, alertsTopic)
-		if resPrecondRE == "" || topicPrecondRE == "" || topicNoGoogRE == "" {
-			t.Fatalf("missing precondition regexes in main.tf (res=%q, topic=%q, nogoog=%q)", resPrecondRE, topicPrecondRE, topicNoGoogRE)
+		subPrecondRE := testsupport.FirstCapture(`can\(regex\("([^"]+)",\s*local\.otel_alerts_subscription_name\)\)`, alertsSub)
+		subNoGoogRE := testsupport.FirstCapture(`!can\(regex\("([^"]+)",\s*local\.otel_alerts_subscription_name\)\)`, alertsSub)
+		if resPrecondRE == "" || topicPrecondRE == "" || topicNoGoogRE == "" || subPrecondRE == "" || subNoGoogRE == "" {
+			t.Fatalf("missing precondition regexes in main.tf (res=%q, topic=%q, nogoog=%q, sub=%q, subNoGoog=%q)", resPrecondRE, topicPrecondRE, topicNoGoogRE, subPrecondRE, subNoGoogRE)
 		}
 		resRE := regexp.MustCompile(resPrecondRE)
 		topicRE := regexp.MustCompile(topicPrecondRE)
 		googRE := regexp.MustCompile(topicNoGoogRE)
+		subRE := regexp.MustCompile(subPrecondRE)
+		subGoogRE := regexp.MustCompile(subNoGoogRE)
 
 		datasets := []string{
 			"otel",
@@ -7652,21 +7747,25 @@ func TestTerraformContinuousQueriesAreOptIn(t *testing.T) {
 
 		seenRes := map[string]string{}
 		seenTopic := map[string]string{}
+		seenSub := map[string]string{}
 		for _, ds := range datasets {
-			res, topic := spec.derive(ds)
+			res, topic, sub := spec.derive(ds)
 			if !resRE.MatchString(res) || len(res) > 64 {
 				t.Errorf("dataset_id %q produced invalid reservation name %q (len=%d)", ds, res, len(res))
 			}
 			if !topicRE.MatchString(topic) || googRE.MatchString(topic) || len(topic) > 255 {
 				t.Errorf("dataset_id %q produced invalid topic name %q (len=%d)", ds, topic, len(topic))
 			}
-			if ds == "otel" && (res != "otel-cq-otel" || topic != "otel-alerts-otel") {
-				t.Errorf("dataset_id %q = (%q, %q), want (\"otel-cq-otel\", \"otel-alerts-otel\")", ds, res, topic)
+			if !subRE.MatchString(sub) || subGoogRE.MatchString(sub) || len(sub) > 255 {
+				t.Errorf("dataset_id %q produced invalid subscription name %q (len=%d)", ds, sub, len(sub))
+			}
+			if ds == "otel" && (res != "otel-cq-otel" || topic != "otel-alerts-otel" || sub != "otel-alerts-bq-otel") {
+				t.Errorf("dataset_id %q = (%q, %q, %q), want (\"otel-cq-otel\", \"otel-alerts-otel\", \"otel-alerts-bq-otel\")", ds, res, topic, sub)
 			}
 			if tfDir != "" {
 				cmd := exec.Command(tfBin, "-chdir="+tfDir, "console", "-var=dataset_id="+ds)
 				cmd.Env = append(os.Environ(), "CHECKPOINT_DISABLE=1")
-				cmd.Stdin = strings.NewReader("jsonencode([local.continuous_query_reservation_name, local.otel_alerts_topic_name])\n")
+				cmd.Stdin = strings.NewReader("jsonencode([local.continuous_query_reservation_name, local.otel_alerts_topic_name, local.otel_alerts_subscription_name])\n")
 				out, err := cmd.CombinedOutput()
 				if err != nil {
 					t.Fatalf("terraform console for dataset_id %q failed: %v\n%s", ds, err, out)
@@ -7675,12 +7774,12 @@ func TestTerraformContinuousQueriesAreOptIn(t *testing.T) {
 				if err := json.Unmarshal(bytes.TrimSpace(out), &encoded); err != nil {
 					t.Fatalf("unquoting terraform console output %q: %v", out, err)
 				}
-				var hclPair [2]string
-				if err := json.Unmarshal([]byte(encoded), &hclPair); err != nil {
+				var hclTriple [3]string
+				if err := json.Unmarshal([]byte(encoded), &hclTriple); err != nil {
 					t.Fatalf("unmarshaling terraform console JSON %q: %v", encoded, err)
 				}
-				if hclPair[0] != res || hclPair[1] != topic {
-					t.Errorf("terraform console for %q = (%q, %q), parsed spec derived (%q, %q)", ds, hclPair[0], hclPair[1], res, topic)
+				if hclTriple[0] != res || hclTriple[1] != topic || hclTriple[2] != sub {
+					t.Errorf("terraform console for %q = (%q, %q, %q), parsed spec derived (%q, %q, %q)", ds, hclTriple[0], hclTriple[1], hclTriple[2], res, topic, sub)
 				}
 			}
 			if prev, exists := seenRes[res]; exists {
@@ -7691,6 +7790,10 @@ func TestTerraformContinuousQueriesAreOptIn(t *testing.T) {
 				t.Errorf("topic name collision between %q and %q: %q", prev, ds, topic)
 			}
 			seenTopic[topic] = ds
+			if prev, exists := seenSub[sub]; exists {
+				t.Errorf("subscription name collision between %q and %q: %q", prev, ds, sub)
+			}
+			seenSub[sub] = ds
 		}
 	})
 }
