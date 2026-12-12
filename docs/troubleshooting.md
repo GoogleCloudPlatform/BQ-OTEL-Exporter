@@ -265,7 +265,8 @@ structural `limits.*` bounds before dispatch.
 | `otelcol_exporter_bigquery_rejected_rows` with `reason="row_bytes"` (quarantine `OVERSIZE_ROW`) | A single serialized protobuf row exceeded `write.max_row_bytes` (or the 10 MB API ceiling). | Enable `offload.enabled: true` and lower `offload.min_bytes` (for example `131072` or `262144`) so large string/bytes attributes move to Cloud Storage and only compact `ObjectRef` entries stay in `object_refs`. If rows still exceed 1 MiB with small individual values, raise `write.max_row_bytes` (must stay `<= write.max_request_bytes` and `< 10,000,000`) or trim redundant attributes upstream. |
 | `otelcol_exporter_bigquery_retries` with `class="oversize_request"` | A multi-row sub-request hit a request-size `ResourceExhausted` error while `write.backpressure.enabled` allowed splitting smaller. | Lower `write.max_request_bytes` (for example `4194304`) to leave wider protobuf framing headroom below BigQuery's 10 MB limit, and keep `write.backpressure.enabled: true`. |
 | `otelcol_exporter_bigquery_rejected_rows` with `reason="value_size"`, `attribute_count`, `attribute_key_size`, `event_count`, `link_count`, `nesting_depth`, or `collection_size` | A record exceeded `limits.max_value_bytes` (default `262144`), `limits.max_attribute_count` (`1024`), `limits.max_attribute_key_bytes` (`1024`), `limits.max_event_count` (`1024`), `limits.max_link_count` (`1024`), `limits.max_nesting_depth` (`16`), or `limits.max_collection_size` (`4096`). | Raise the specific `limits.*` threshold if legitimate telemetry needs it, or enable `offload.enabled: true` with `offload.min_bytes <= limits.max_value_bytes` so oversized values are offloaded instead of rejected (`limits.max_value_bytes` strictly rejects signal rows with `reason="value_size"` rather than truncating signal columns; truncation applies only to `raw_payload` in `otel_quarantine`). |
-| `otelcol_exporter_bigquery_offload_errors` (`class="http_403"`, `http_404`, etc.) and `rejected_rows` with `reason="offload_permanent"` | GCS upload failed permanently (`401`/`403`/`404` are permanent and route to quarantine instead of retrying). | Confirm `offload.bucket` is a bare bucket name (no `gs://` or `/`), verify the bucket exists, and grant the Collector identity `roles/storage.objectCreator` **plus** `storage.objects.get` (required to fetch existing object metadata on HTTP `412` `ifGenerationMatch=0` content-addressed dedup/retries; without `storage.objects.get`, GCS returns HTTP `403` and permanently drops/quarantines the row with `reason="offload_permanent"`). Raise `offload.timeout` (default `10s`) or tune `offload.max_concurrency` if `class="http_408"` / `class="http_429"` / `class="http_5xx"` appear, and monitor `otelcol_exporter_bigquery_offloaded_payloads`, `otelcol_exporter_bigquery_offloaded_bytes`, and `otelcol_exporter_bigquery_offload_dedup_hits` (controlled by `offload.cache_size`). |
+| `otelcol_exporter_bigquery_offload_errors` (`class="http_400"`, `http_403`, `http_404`, `http_4xx`, `md5_mismatch`, `size_mismatch`, `content_type_mismatch`) and `otelcol_exporter_bigquery_rejected_rows` (`reason="offload_permanent"`) | GCS upload failed permanently (`400`, `403`, `404`, other `4xx` excluding `401`/`408`/`429`, or object integrity mismatches) and routes affected rows to `otel_quarantine` instead of retrying. | Confirm `offload.bucket` is a bare bucket name (no `gs://` or `/`), verify the bucket exists, and grant the Collector identity `roles/storage.objectCreator` **plus** `storage.objects.get` (required to fetch existing object metadata on HTTP `412` `ifGenerationMatch=0` content-addressed dedup/retries; without `storage.objects.get`, GCS returns HTTP `403` and permanently drops/quarantines the row with `reason="offload_permanent"`). Investigate `md5_mismatch`, `size_mismatch`, or `content_type_mismatch` for object corruption or conflicting bucket writers. |
+| `otelcol_exporter_bigquery_offload_errors` (`class="http_401"`, `http_408`, `http_429`, `http_5xx`, `request_canceled`) without `reason="offload_permanent"` | Transient GCS offload failure (`401` Unauthorized during OAuth2 or Workload Identity token rotation, `408`, `429`, `5xx`, or timeouts). These errors are **retryable** and are **not** written to `otel_quarantine`; `exporterhelper` retries until credentials or GCS recover or `retry_on_failure.max_elapsed_time` expires. | For `class="http_401"`, verify Workload Identity Federation / ADC token refresh and service account credentials (see [Startup 403, 404, IAM, CMEK, and VPC-SC errors](#startup-403-404-iam-cmek-and-vpc-sc-errors)). For `class="http_408"`, `http_429`, `http_5xx`, or `request_canceled`, raise `offload.timeout` (default `10s`) or tune `offload.max_concurrency`, and monitor `otelcol_exporter_bigquery_offloaded_payloads`, `otelcol_exporter_bigquery_offloaded_bytes`, and `otelcol_exporter_bigquery_offload_dedup_hits` (controlled by `offload.cache_size`). |
 
 ---
 
@@ -344,7 +345,8 @@ Every `exporters.bigquery` block below is validated against the exporter's
 
 ### Recipe 1: High-volume logs with persistent queue, redaction, and safe batching
 
-Use `sending_queue.storage` backed by `file_storage`, keep
+Use `sending_queue.storage` backed by `file_storage`, pair
+`sending_queue.sizer: requests` with `sending_queue.batch.sizer: items`, keep
 `sending_queue.batch.max_size: 0` while `logs.synthesize_insert_id: true`, and
 enable gRPC `gzip` compression plus log-body redaction:
 
@@ -365,6 +367,7 @@ exporters:
       queue_size: 10000
       sizer: requests
       batch:
+        sizer: items
         min_size: 0
         max_size: 0
     retry_on_failure:
@@ -396,8 +399,11 @@ service:
 ### Recipe 2: Large GenAI and multimodal payloads with GCS offload and quarantine DLQ
 
 Redaction runs first (Step 0), before GCS offload, structural limits,
-fingerprinting, and quarantine, so neither GCS objects nor `otel_quarantine`
-ever store unredacted secrets:
+fingerprinting, and quarantine. Enabling both `redaction.enabled: true` and
+`redaction.redact_log_body: true` (plus any custom `redaction.blocked_keys` or
+`redaction.blocked_value_patterns` your payloads require) ensures neither GCS
+objects nor `otel_quarantine` store unredacted matches from span attributes or
+log bodies:
 
 ```yaml
 exporters:
@@ -429,6 +435,7 @@ exporters:
     redaction:
       enabled: true
       mask_replacement: "[REDACTED]"
+      redact_log_body: true
 ```
 
 ### Recipe 3: Adaptive AIMD backpressure under quota or latency congestion
@@ -460,21 +467,22 @@ exporters:
         latency_threshold: 2s
 ```
 
-### Recipe 4: Enterprise governance with impersonation, CMEK, labels, and private endpoints
+### Recipe 4: Enterprise governance with impersonation, quota project, and private endpoints
 
-Pre-provision tables via `deploy/terraform/` (`auto_create.dataset: false`,
-`auto_create.tables: false`), enforce partition filters, route through custom
-HTTPS endpoints, and impersonate a least-privilege writer service account:
+Pre-provision datasets, tables, CMEK (`kms_key_name`), resource `labels`, and
+partition filter enforcement (`traces.require_partition_filter`,
+`logs.require_partition_filter`, `metrics.require_partition_filter`) via
+`deploy/terraform/`. Omit those create-time-only keys from the Collector
+configuration when `auto_create.dataset: false` and `auto_create.tables: false`
+because the exporter ignores them on existing resources; configure steady-state
+impersonation, quota project billing, universe domain, and custom HTTPS
+endpoints:
 
 ```yaml
 exporters:
   bigquery:
     project: my-project
     dataset: otel
-    kms_key_name: projects/my-project/locations/us-central1/keyRings/otel/cryptoKeys/bq
-    labels:
-      environment: production
-      team: observability
     credentials:
       impersonate_service_account: otel-writer@my-project.iam.gserviceaccount.com
       quota_project: my-quota-project
@@ -485,12 +493,6 @@ exporters:
     auto_create:
       dataset: false
       tables: false
-    traces:
-      require_partition_filter: true
-    logs:
-      require_partition_filter: true
-    metrics:
-      require_partition_filter: true
 ```
 
 ### Recipe 5: Local loopback emulator without TLS or authentication

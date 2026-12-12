@@ -5,6 +5,8 @@ package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/too
 
 import (
 	"fmt"
+	"maps"
+	"net/http"
 	"os"
 	"path"
 	"path/filepath"
@@ -18,6 +20,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/offload"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 )
 
@@ -113,11 +116,12 @@ type tsCodeBlock struct {
 	body string
 }
 
-func tsExtractCodeBlocks(markdown string) []tsCodeBlock {
+func tsExtractCodeBlocks(markdown string) ([]tsCodeBlock, int) {
 	var out []tsCodeBlock
 	lines := strings.Split(docsNormalizeEOL(markdown), "\n")
 	fenceLen := 0
 	lang := ""
+	openLine := 0
 	startLine := 0
 	var buf strings.Builder
 	for i, line := range lines {
@@ -130,6 +134,7 @@ func tsExtractCodeBlocks(markdown string) []tsCodeBlock {
 				if sp := strings.IndexAny(lang, " \t"); sp >= 0 {
 					lang = lang[:sp]
 				}
+				openLine = i + 1
 				startLine = i + 2
 				buf.Reset()
 			}
@@ -139,12 +144,16 @@ func tsExtractCodeBlocks(markdown string) []tsCodeBlock {
 			out = append(out, tsCodeBlock{lang: lang, line: startLine, body: buf.String()})
 			fenceLen = 0
 			lang = ""
+			openLine = 0
 			continue
 		}
 		buf.WriteString(line)
 		buf.WriteByte('\n')
 	}
-	return out
+	if fenceLen != 0 {
+		return out, openLine
+	}
+	return out, 0
 }
 
 func tsLoadMetadataMetrics(t *testing.T) map[string]bool {
@@ -204,17 +213,20 @@ func troubleshootingLinkProblems(repoRoot, docRel, markdown string) []string {
 		docRel: tsHeadingAnchors(norm),
 	}
 	fenceLen := 0
+	openLine := 0
 	for i, line := range strings.Split(norm, "\n") {
 		trimmed := strings.TrimSpace(line)
 		runLen := leadingBackticks(trimmed)
 		if fenceLen == 0 {
 			if runLen >= 3 {
 				fenceLen = runLen
+				openLine = i + 1
 				continue
 			}
 		} else {
 			if runLen >= fenceLen && strings.TrimSpace(trimmed[runLen:]) == "" {
 				fenceLen = 0
+				openLine = 0
 			}
 			continue
 		}
@@ -262,6 +274,9 @@ func troubleshootingLinkProblems(repoRoot, docRel, markdown string) []string {
 			}
 		}
 	}
+	if fenceLen != 0 {
+		probs = append(probs, fmt.Sprintf("%s:%d: unclosed fenced code block", docRel, openLine))
+	}
 	return probs
 }
 
@@ -308,17 +323,20 @@ func troubleshootingConfigKeyProblems(inventoryKeys, liveStructKeys map[string]b
 	}
 
 	fenceLen := 0
+	openLine := 0
 	for lineIdx, line := range strings.Split(docsNormalizeEOL(markdown), "\n") {
 		trimmed := strings.TrimSpace(line)
 		runLen := leadingBackticks(trimmed)
 		if fenceLen == 0 {
 			if runLen >= 3 {
 				fenceLen = runLen
+				openLine = lineIdx + 1
 				continue
 			}
 		} else {
 			if runLen >= fenceLen && strings.TrimSpace(trimmed[runLen:]) == "" {
 				fenceLen = 0
+				openLine = 0
 			}
 			continue
 		}
@@ -339,6 +357,9 @@ func troubleshootingConfigKeyProblems(inventoryKeys, liveStructKeys map[string]b
 				}
 			}
 		}
+	}
+	if fenceLen != 0 {
+		probs = append(probs, fmt.Sprintf("%s:%d: unclosed fenced code block", docName, openLine))
 	}
 	return probs
 }
@@ -379,7 +400,11 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]map[string]bool, docName
 	}
 
 	// 1. Check shell fenced code blocks (joining backslash line continuations).
-	for _, blk := range tsExtractCodeBlocks(markdown) {
+	blocks, unclosedLine := tsExtractCodeBlocks(markdown)
+	if unclosedLine > 0 {
+		probs = append(probs, fmt.Sprintf("%s:%d: unclosed fenced code block", docName, unclosedLine))
+	}
+	for _, blk := range blocks {
 		if blk.lang != "bash" && blk.lang != "sh" && blk.lang != "shell" {
 			continue
 		}
@@ -441,7 +466,11 @@ func troubleshootingYAMLRecipeProblems(docName, markdown string) []string {
 	var probs []string
 	recipeCount := 0
 	factory := bigqueryexporter.NewFactory()
-	for _, blk := range tsExtractCodeBlocks(markdown) {
+	blocks, unclosedLine := tsExtractCodeBlocks(markdown)
+	if unclosedLine > 0 {
+		probs = append(probs, fmt.Sprintf("%s:%d: unclosed fenced code block", docName, unclosedLine))
+	}
+	for _, blk := range blocks {
 		if blk.lang != "yaml" && blk.lang != "yml" {
 			continue
 		}
@@ -450,32 +479,162 @@ func troubleshootingYAMLRecipeProblems(docName, markdown string) []string {
 			probs = append(probs, fmt.Sprintf("%s:%d: invalid YAML block: %v", docName, blk.line, err))
 			continue
 		}
-		exporters, ok := doc["exporters"].(map[string]any)
+		exportersRaw, hasExporters := doc["exporters"]
+		if !hasExporters {
+			continue
+		}
+		exporters, ok := exportersRaw.(map[string]any)
 		if !ok {
+			probs = append(probs, fmt.Sprintf("%s:%d: exporters block must be a YAML mapping", docName, blk.line))
 			continue
 		}
-		bqRaw, ok := exporters["bigquery"]
-		if !ok {
+		if len(exporters) == 0 {
+			probs = append(probs, fmt.Sprintf("%s:%d: exporters block must not be empty", docName, blk.line))
 			continue
 		}
-		bqMap, ok := bqRaw.(map[string]any)
-		if !ok {
-			probs = append(probs, fmt.Sprintf("%s:%d: exporters.bigquery must be a YAML mapping", docName, blk.line))
-			continue
-		}
-		recipeCount++
-		cfg := factory.CreateDefaultConfig().(*bigqueryexporter.Config)
-		cm := confmap.NewFromStringMap(bqMap)
-		if err := cm.Unmarshal(cfg); err != nil {
-			probs = append(probs, fmt.Sprintf("%s:%d: exporters.bigquery unmarshal failed: %v", docName, blk.line, err))
-			continue
-		}
-		if err := cfg.Validate(); err != nil {
-			probs = append(probs, fmt.Sprintf("%s:%d: exporters.bigquery Validate() failed: %v", docName, blk.line, err))
+		for _, id := range slices.Sorted(maps.Keys(exporters)) {
+			suffix, named := strings.CutPrefix(id, "bigquery/")
+			if id != "bigquery" && !named {
+				probs = append(probs, fmt.Sprintf("%s:%d: unexpected non-bigquery exporter key %q", docName, blk.line, id))
+				continue
+			}
+			if named && strings.TrimSpace(suffix) == "" {
+				probs = append(probs, fmt.Sprintf("%s:%d: invalid named exporter key %q", docName, blk.line, id))
+				continue
+			}
+			bqMap, ok := exporters[id].(map[string]any)
+			if !ok {
+				probs = append(probs, fmt.Sprintf("%s:%d: exporters.%s must be a YAML mapping", docName, blk.line, id))
+				continue
+			}
+			recipeCount++
+			cfg := factory.CreateDefaultConfig().(*bigqueryexporter.Config)
+			cm := confmap.NewFromStringMap(bqMap)
+			if err := cm.Unmarshal(cfg); err != nil {
+				probs = append(probs, fmt.Sprintf("%s:%d: exporters.%s unmarshal failed: %v", docName, blk.line, id, err))
+				continue
+			}
+			if err := cfg.Validate(); err != nil {
+				probs = append(probs, fmt.Sprintf("%s:%d: exporters.%s Validate() failed: %v", docName, blk.line, id, err))
+				continue
+			}
+			if err := confmap.Validate(cfg); err != nil {
+				probs = append(probs, fmt.Sprintf("%s:%d: exporters.%s confmap.Validate() failed: %v", docName, blk.line, id, err))
+				continue
+			}
+			if cfg.QueueSettings.HasValue() && cfg.QueueSettings.Get().StorageID.HasValue() {
+				storageID := cfg.QueueSettings.Get().StorageID.Get().ComponentID().String()
+				probs = append(probs, checkRecipeStorageExtensionWiring(docName, blk.line, id, storageID, doc)...)
+			}
 		}
 	}
 	if recipeCount < 5 {
 		probs = append(probs, fmt.Sprintf("%s: found %d exporters.bigquery YAML recipes, want at least 5", docName, recipeCount))
+	}
+	return probs
+}
+
+func checkRecipeStorageExtensionWiring(docName string, line int, exporterID, storageID string, doc map[string]any) []string {
+	var probs []string
+	exts, ok := doc["extensions"].(map[string]any)
+	if !ok {
+		probs = append(probs, fmt.Sprintf("%s:%d: exporters.%s references sending_queue.storage %q without a top-level extensions mapping", docName, line, exporterID, storageID))
+	} else if _, exists := exts[storageID]; !exists {
+		probs = append(probs, fmt.Sprintf("%s:%d: exporters.%s references sending_queue.storage %q which is not defined under extensions", docName, line, exporterID, storageID))
+	}
+
+	svc, ok := doc["service"].(map[string]any)
+	if !ok {
+		probs = append(probs, fmt.Sprintf("%s:%d: exporters.%s references sending_queue.storage %q without a service.extensions list", docName, line, exporterID, storageID))
+		return probs
+	}
+	svcExts, ok := svc["extensions"].([]any)
+	if !ok {
+		probs = append(probs, fmt.Sprintf("%s:%d: exporters.%s references sending_queue.storage %q without a service.extensions list", docName, line, exporterID, storageID))
+		return probs
+	}
+	found := false
+	for _, item := range svcExts {
+		if s, isStr := item.(string); isStr && s == storageID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		probs = append(probs, fmt.Sprintf("%s:%d: exporters.%s references sending_queue.storage %q which is not listed in service.extensions", docName, line, exporterID, storageID))
+	}
+	return probs
+}
+
+var tsOffload401PermanentRE = regexp.MustCompile("(?i)`?401`?\\s*/\\s*`?403`?")
+
+func troubleshootingOffloadClassificationProblems(docName, markdown string) []string {
+	var probs []string
+	code401, perm401 := offload.ClassifyOffloadError(&offload.GCSHTTPError{StatusCode: http.StatusUnauthorized})
+	if code401 != "http_401" || perm401 {
+		probs = append(probs, fmt.Sprintf("internal/offload classified HTTP 401 as (%q, permanent=%v), want (\"http_401\", permanent=false)", code401, perm401))
+	}
+	for _, status := range []int{http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound} {
+		if _, perm := offload.ClassifyOffloadError(&offload.GCSHTTPError{StatusCode: status}); !perm {
+			probs = append(probs, fmt.Sprintf("internal/offload classified HTTP %d as retryable, want permanent", status))
+		}
+	}
+
+	inSection := false
+	foundPermanentRow := false
+	foundRetryable401Row := false
+	for lineIdx, line := range strings.Split(docsNormalizeEOL(markdown), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "## ") {
+			inSection = strings.Contains(trimmed, "GCS Offload")
+			continue
+		}
+		if !inSection || !strings.HasPrefix(trimmed, "|") {
+			continue
+		}
+		cells := strings.Split(strings.Trim(trimmed, "|"), "|")
+		if len(cells) < 3 {
+			continue
+		}
+		col1 := strings.TrimSpace(cells[0])
+		col2 := strings.TrimSpace(cells[1])
+		if strings.HasPrefix(col1, "---") || col1 == "Metric / reason" {
+			continue
+		}
+		if !strings.Contains(col1, "otelcol_exporter_bigquery_offload_errors") {
+			continue
+		}
+		isPermanentRow := strings.Contains(col1, `reason="offload_permanent"`) && !strings.Contains(strings.ToLower(col1), "without")
+		if isPermanentRow {
+			foundPermanentRow = true
+			for _, want := range []string{"http_400", "http_403", "http_404"} {
+				if !strings.Contains(col1, want) {
+					probs = append(probs, fmt.Sprintf("%s:%d: permanent offload row missing %s", docName, lineIdx+1, want))
+				}
+			}
+			if strings.Contains(col1, "http_401") || tsOffload401PermanentRE.MatchString(col2) {
+				probs = append(probs, fmt.Sprintf("%s:%d: permanent offload row must not classify HTTP 401 as permanent/quarantined", docName, lineIdx+1))
+			}
+		}
+		if strings.Contains(col1, "http_401") {
+			foundRetryable401Row = true
+			lowerCol2 := strings.ToLower(col2)
+			if !strings.Contains(lowerCol2, "retryable") {
+				probs = append(probs, fmt.Sprintf("%s:%d: http_401 offload row must describe HTTP 401 as retryable", docName, lineIdx+1))
+			}
+			if !strings.Contains(lowerCol2, "not") || !strings.Contains(lowerCol2, "quarantine") {
+				probs = append(probs, fmt.Sprintf("%s:%d: http_401 offload row must note that 401 is not written to quarantine", docName, lineIdx+1))
+			}
+			if strings.Contains(lowerCol2, "failed permanently") {
+				probs = append(probs, fmt.Sprintf("%s:%d: http_401 offload row must not describe HTTP 401 as permanent", docName, lineIdx+1))
+			}
+		}
+	}
+	if !foundPermanentRow {
+		probs = append(probs, fmt.Sprintf("%s: missing permanent GCS offload row in offload troubleshooting table", docName))
+	}
+	if !foundRetryable401Row {
+		probs = append(probs, fmt.Sprintf("%s: missing retryable http_401 GCS offload row in offload troubleshooting table", docName))
 	}
 	return probs
 }
@@ -534,6 +693,12 @@ func TestTroubleshootingDocsConformance(t *testing.T) {
 		}
 	})
 
+	t.Run("offload_error_classification_matches_code", func(t *testing.T) {
+		for _, p := range troubleshootingOffloadClassificationProblems(troubleshootingDocRelPath, doc) {
+			t.Error(p)
+		}
+	})
+
 	t.Run("staged_contrib_readme_cross_links_troubleshooting", func(t *testing.T) {
 		for _, p := range troubleshootingCrossLinkProblems(stagedAlpha) {
 			t.Error(p)
@@ -548,6 +713,7 @@ func TestTroubleshootingDocsConformance(t *testing.T) {
 		require.Empty(t, troubleshootingConfigKeyProblems(inventoryKeys, liveStructKeys, troubleshootingDocRelPath, crlfDoc))
 		require.Empty(t, troubleshootingCLIFlagProblems(cliFlags, troubleshootingDocRelPath, crlfDoc))
 		require.Empty(t, troubleshootingYAMLRecipeProblems(troubleshootingDocRelPath, crlfDoc))
+		require.Empty(t, troubleshootingOffloadClassificationProblems(troubleshootingDocRelPath, crlfDoc))
 		require.Empty(t, troubleshootingCrossLinkProblems(crlfStaged))
 	})
 }
@@ -569,6 +735,7 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 		probs = append(probs, troubleshootingConfigKeyProblems(inventoryKeys, liveStructKeys, troubleshootingDocRelPath, doc)...)
 		probs = append(probs, troubleshootingCLIFlagProblems(cliFlags, troubleshootingDocRelPath, doc)...)
 		probs = append(probs, troubleshootingYAMLRecipeProblems(troubleshootingDocRelPath, doc)...)
+		probs = append(probs, troubleshootingOffloadClassificationProblems(troubleshootingDocRelPath, doc)...)
 		probs = append(probs, troubleshootingCrossLinkProblems(staged)...)
 		return probs
 	}
@@ -658,6 +825,64 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 			wantSubs: "exporters.bigquery Validate() failed",
 		},
 		{
+			name: "yaml_recipe_missing_batch_sizer_rejected_by_confmap_validate",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc, "        sizer: items\n", "", 1), staged
+			},
+			wantSubs: "exporters.bigquery confmap.Validate() failed",
+		},
+		{
+			name: "yaml_recipe_named_bigquery_exporter_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				mut := strings.Replace(doc, "  bigquery:\n", "  bigquery/logs:\n", 1)
+				mut = strings.Replace(mut, "        sizer: items\n", "", 1)
+				return mut, staged
+			},
+			wantSubs: "exporters.bigquery/logs confmap.Validate() failed",
+		},
+		{
+			name: "yaml_recipe_non_map_exporters_block_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return doc + "\n```yaml\nexporters:\n  - bigquery\n```\n", staged
+			},
+			wantSubs: "exporters block must be a YAML mapping",
+		},
+		{
+			name: "yaml_recipe_unclosed_code_fence_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return doc + "\n```yaml\nexporters:\n  bigquery:\n    project: my-project\n", staged
+			},
+			wantSubs: "unclosed fenced code block",
+		},
+		{
+			name: "yaml_recipe_unexpected_non_bigquery_exporter_key_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc, "  bigquery:\n", "  bigqurey:\n", 1), staged
+			},
+			wantSubs: `unexpected non-bigquery exporter key "bigqurey"`,
+		},
+		{
+			name: "yaml_recipe_storage_extension_missing_from_extensions_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc, "  file_storage:\n", "  other_storage:\n", 1), staged
+			},
+			wantSubs: `references sending_queue.storage "file_storage" which is not defined under extensions`,
+		},
+		{
+			name: "yaml_recipe_storage_extension_missing_from_service_extensions_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc, "  extensions: [file_storage]\n", "  extensions: []\n", 1), staged
+			},
+			wantSubs: `references sending_queue.storage "file_storage" which is not listed in service.extensions`,
+		},
+		{
+			name: "offload_401_misclassified_as_permanent_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc, "(`400`, `403`, `404`", "(`401`/`403`/`404`", 1), staged
+			},
+			wantSubs: "permanent offload row must not classify HTTP 401 as permanent/quarantined",
+		},
+		{
 			name: "staged_contrib_readme_missing_troubleshooting_link",
 			mutate: func(doc, staged string) (string, string) {
 				return doc, strings.ReplaceAll(staged, troubleshootingContribURL, "https://example.invalid/removed")
@@ -676,4 +901,90 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTroubleshootingYAMLRecipeScannerEdgeCases(t *testing.T) {
+	validRecipe := "```yaml\nexporters:\n  bigquery:\n    project: my-project\n    dataset: otel\n```\n"
+	fiveValid := strings.Repeat(validRecipe, 5)
+
+	t.Run("named_bigquery_exporter_valid_passes", func(t *testing.T) {
+		namedValid := "```yaml\nexporters:\n  bigquery/prod:\n    project: my-project\n    dataset: otel\n```\n"
+		probs := troubleshootingYAMLRecipeProblems("synthetic.md", strings.Repeat(namedValid, 5))
+		require.Empty(t, probs)
+	})
+
+	t.Run("named_bigquery_exporter_unknown_key_fails_closed", func(t *testing.T) {
+		doc := fiveValid + "```yaml\nexporters:\n  bigquery/prod:\n    project: my-project\n    dataset: otel\n    unknown_key: true\n```\n"
+		probs := troubleshootingYAMLRecipeProblems("synthetic.md", doc)
+		require.Truef(t, slices.ContainsFunc(probs, func(p string) bool {
+			return strings.Contains(p, "exporters.bigquery/prod unmarshal failed")
+		}), "got %v", probs)
+	})
+
+	t.Run("named_bigquery_exporter_empty_suffix_fails_closed", func(t *testing.T) {
+		doc := fiveValid + "```yaml\nexporters:\n  bigquery/:\n    project: my-project\n    dataset: otel\n```\n"
+		probs := troubleshootingYAMLRecipeProblems("synthetic.md", doc)
+		require.Truef(t, slices.ContainsFunc(probs, func(p string) bool {
+			return strings.Contains(p, `invalid named exporter key "bigquery/"`)
+		}), "got %v", probs)
+	})
+
+	t.Run("named_bigquery_exporter_non_map_value_fails_closed", func(t *testing.T) {
+		doc := fiveValid + "```yaml\nexporters:\n  bigquery/prod: true\n```\n"
+		probs := troubleshootingYAMLRecipeProblems("synthetic.md", doc)
+		require.Truef(t, slices.ContainsFunc(probs, func(p string) bool {
+			return strings.Contains(p, "exporters.bigquery/prod must be a YAML mapping")
+		}), "got %v", probs)
+	})
+
+	t.Run("non_map_exporters_sequence_fails_closed", func(t *testing.T) {
+		doc := fiveValid + "```yaml\nexporters:\n  - bigquery\n```\n"
+		probs := troubleshootingYAMLRecipeProblems("synthetic.md", doc)
+		require.Truef(t, slices.ContainsFunc(probs, func(p string) bool {
+			return strings.Contains(p, "exporters block must be a YAML mapping")
+		}), "got %v", probs)
+	})
+
+	t.Run("non_map_exporters_null_fails_closed", func(t *testing.T) {
+		doc := fiveValid + "```yaml\nexporters:\n```\n"
+		probs := troubleshootingYAMLRecipeProblems("synthetic.md", doc)
+		require.Truef(t, slices.ContainsFunc(probs, func(p string) bool {
+			return strings.Contains(p, "exporters block must be a YAML mapping")
+		}), "got %v", probs)
+	})
+
+	t.Run("unclosed_fence_after_valid_recipes_fails_closed", func(t *testing.T) {
+		doc := fiveValid + "```yaml\nexporters:\n  bigquery:\n    project: my-project\n    unknown_key: true\n"
+		probs := troubleshootingYAMLRecipeProblems("synthetic.md", doc)
+		require.Truef(t, slices.ContainsFunc(probs, func(p string) bool {
+			return strings.Contains(p, "unclosed fenced code block")
+		}), "got %v", probs)
+	})
+
+	t.Run("unexpected_non_bigquery_exporter_typo_fails_closed", func(t *testing.T) {
+		doc := fiveValid + "```yaml\nexporters:\n  bigqurey:\n    project: my-project\n    dataset: otel\n```\n"
+		probs := troubleshootingYAMLRecipeProblems("synthetic.md", doc)
+		require.Truef(t, slices.ContainsFunc(probs, func(p string) bool {
+			return strings.Contains(p, `unexpected non-bigquery exporter key "bigqurey"`)
+		}), "got %v", probs)
+	})
+
+	t.Run("empty_exporters_mapping_fails_closed", func(t *testing.T) {
+		doc := fiveValid + "```yaml\nexporters: {}\n```\n"
+		probs := troubleshootingYAMLRecipeProblems("synthetic.md", doc)
+		require.Truef(t, slices.ContainsFunc(probs, func(p string) bool {
+			return strings.Contains(p, "exporters block must not be empty")
+		}), "got %v", probs)
+	})
+
+	t.Run("storage_extension_missing_blocks_fails_closed", func(t *testing.T) {
+		doc := fiveValid + "```yaml\nexporters:\n  bigquery:\n    project: my-project\n    dataset: otel\n    sending_queue:\n      enabled: true\n      storage: file_storage\n```\n"
+		probs := troubleshootingYAMLRecipeProblems("synthetic.md", doc)
+		require.Truef(t, slices.ContainsFunc(probs, func(p string) bool {
+			return strings.Contains(p, "without a top-level extensions mapping")
+		}), "got %v", probs)
+		require.Truef(t, slices.ContainsFunc(probs, func(p string) bool {
+			return strings.Contains(p, "without a service.extensions list")
+		}), "got %v", probs)
+	})
 }
