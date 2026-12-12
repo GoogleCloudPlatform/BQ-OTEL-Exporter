@@ -1239,6 +1239,33 @@ func TestCredentialsEmbeddedUniverseDomainPropagationAndConflict(t *testing.T) {
 					}
 				})
 			}
+
+			for _, yamlUD := range []string{"", embeddedUniverse} {
+				t.Run("invalid_env_without_embedded/"+source+"/yaml_"+yamlUD, func(t *testing.T) {
+					t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "https://evil.example")
+					cfg := validConfig()
+					cfg.Credentials.UniverseDomain = yamlUD
+					configureCred(t, cfg, source, saWithoutEmbedded)
+					e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+					_, err := e.writerClientOptions(context.Background())
+					if err == nil {
+						t.Fatal("writerClientOptions() accepted malformed GOOGLE_CLOUD_UNIVERSE_DOMAIN when key omitted universe_domain")
+					}
+					if !strings.Contains(err.Error(), "GOOGLE_CLOUD_UNIVERSE_DOMAIN") ||
+						!strings.Contains(err.Error(), "must be a bare host domain") {
+						t.Errorf("writerClientOptions() error = %q, want GOOGLE_CLOUD_UNIVERSE_DOMAIN bare host domain error", err)
+					}
+					if strings.Contains(err.Error(), secretSentinel) {
+						t.Errorf("writerClientOptions() error leaked private key material")
+					}
+					if startErr := e.start(context.Background(), nil); startErr == nil {
+						t.Fatal("start() accepted malformed GOOGLE_CLOUD_UNIVERSE_DOMAIN when key omitted universe_domain")
+					} else if !strings.Contains(startErr.Error(), "GOOGLE_CLOUD_UNIVERSE_DOMAIN") ||
+						!strings.Contains(startErr.Error(), "must be a bare host domain") {
+						t.Errorf("start() error = %q, want GOOGLE_CLOUD_UNIVERSE_DOMAIN bare host domain error", startErr)
+					}
+				})
+			}
 		}
 	})
 
@@ -1382,11 +1409,27 @@ func TestCredentialsEmbeddedUniverseDomainPropagationAndConflict(t *testing.T) {
 						component.TelemetrySettings{Logger: zap.NewNop()},
 						cfg, cfg.Traces.Table, schema.SpansTableSchema(),
 					)
-					if _, err := e.writerClientOptions(context.Background()); err == nil {
+					_, err := e.writerClientOptions(context.Background())
+					if err == nil {
 						t.Fatal("writerClientOptions() accepted malformed GOOGLE_CLOUD_UNIVERSE_DOMAIN when YAML matched embedded")
 					}
-					if err := e.start(context.Background(), nil); err == nil {
+					if !strings.Contains(err.Error(), "GOOGLE_CLOUD_UNIVERSE_DOMAIN") ||
+						!strings.Contains(err.Error(), "must be a bare host domain") {
+						t.Errorf("writerClientOptions() error = %q, want GOOGLE_CLOUD_UNIVERSE_DOMAIN bare host domain error", err)
+					}
+					if strings.Contains(err.Error(), credCase.secret) {
+						t.Errorf("writerClientOptions() error leaked private key material")
+					}
+					err = e.start(context.Background(), nil)
+					if err == nil {
 						t.Fatal("start() accepted malformed GOOGLE_CLOUD_UNIVERSE_DOMAIN when YAML matched embedded")
+					}
+					if !strings.Contains(err.Error(), "GOOGLE_CLOUD_UNIVERSE_DOMAIN") ||
+						!strings.Contains(err.Error(), "must be a bare host domain") {
+						t.Errorf("start() error = %q, want GOOGLE_CLOUD_UNIVERSE_DOMAIN bare host domain error", err)
+					}
+					if strings.Contains(err.Error(), credCase.secret) {
+						t.Errorf("start() error leaked private key material")
 					}
 					if got := stsCalls.Load(); got != 0 {
 						t.Errorf("STS server received %d calls, want 0", got)
