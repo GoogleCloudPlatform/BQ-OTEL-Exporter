@@ -499,6 +499,397 @@ func TestBatchUploadCacheWaiterCancellationDoesNotFailFollowers(t *testing.T) {
 	}
 }
 
+type blockingMetaStore struct {
+	uploads atomic.Int32
+	writeFn func(ctx context.Context, bucket, object, contentType string, data []byte) (ObjectMetadata, error)
+}
+
+func (s *blockingMetaStore) WriteObject(ctx context.Context, bucket, object, contentType string, data []byte) (string, error) {
+	meta, err := s.WriteObjectWithMetadata(ctx, bucket, object, contentType, data)
+	return meta.Version, err
+}
+
+func (s *blockingMetaStore) WriteObjectWithMetadata(ctx context.Context, bucket, object, contentType string, data []byte) (ObjectMetadata, error) {
+	s.uploads.Add(1)
+	return s.writeFn(ctx, bucket, object, contentType, data)
+}
+
+func TestBatchUploadCacheWaiterTightDeadlineDoesNotFailFollowers(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	t.Cleanup(unblock)
+	var leaderDeadline atomic.Value
+	store := &blockingMetaStore{
+		writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+			if dl, ok := ctx.Deadline(); ok {
+				leaderDeadline.Store(dl)
+			}
+			close(started)
+			select {
+			case <-release:
+				return ObjectMetadata{
+					Version:       "gen-meta-42",
+					UpdatedMicros: 1700000000123456,
+				}, nil
+			case <-ctx.Done():
+				return ObjectMetadata{}, ctx.Err()
+			}
+		},
+	}
+
+	off, err := New(store, Options{
+		Bucket:         "shared-bucket",
+		MinBytes:       16,
+		MaxObjectBytes: 8192,
+		Timeout:        2 * time.Second,
+		Now:            func() time.Time { return fixedOffloadTime },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sharedCtx := transform.WithBatchUploadCache(context.Background())
+	waiter1Ctx, cancel1 := context.WithTimeout(sharedCtx, 100*time.Millisecond)
+	defer cancel1()
+	waiter1DL, _ := waiter1Ctx.Deadline()
+
+	waiter2Ctx, cancel2 := context.WithTimeout(sharedCtx, 2*time.Second)
+	defer cancel2()
+
+	payload := strings.Repeat("Q", 128)
+	errCh1 := make(chan error, 1)
+	go func() {
+		sp := ptrace.NewSpan()
+		sp.Attributes().PutStr("k", payload)
+		_, err := off.OffloadSpan(waiter1Ctx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+		errCh1 <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("leader upload did not start")
+	}
+
+	type waiter2Res struct {
+		refs []transform.PayloadRef
+		err  error
+	}
+	resCh2 := make(chan waiter2Res, 1)
+	go func() {
+		sp := ptrace.NewSpan()
+		sp.Attributes().PutStr("k", payload)
+		refs, err := off.OffloadSpan(waiter2Ctx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+		resCh2 <- waiter2Res{refs: refs, err: err}
+	}()
+
+	// Wait for waiter 1's tight 100ms deadline to expire while the shared upload
+	// is still blocked in flight.
+	select {
+	case err1 := <-errCh1:
+		if !errors.Is(err1, context.DeadlineExceeded) {
+			t.Fatalf("waiter1 error = %v, want context.DeadlineExceeded", err1)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter1 did not time out on its 100ms deadline")
+	}
+
+	gotDL, ok := leaderDeadline.Load().(time.Time)
+	if !ok || !gotDL.After(waiter1DL.Add(500*time.Millisecond)) {
+		t.Fatalf("leader upload deadline = %v (ok=%v), want decoupled from waiter1 deadline %v", gotDL, ok, waiter1DL)
+	}
+
+	// Simulate an upload completing after waiter 1 has already timed out.
+	unblock()
+
+	select {
+	case res2 := <-resCh2:
+		if res2.err != nil {
+			t.Fatalf("waiter2 error = %v, want nil", res2.err)
+		}
+		if len(res2.refs) != 1 {
+			t.Fatalf("waiter2 refs len = %d, want 1", len(res2.refs))
+		}
+		if res2.refs[0].ObjectRef.Version != "gen-meta-42" || !strings.Contains(res2.refs[0].ObjectRef.Details, `"updated":1700000000123456`) {
+			t.Fatalf("waiter2 ref = %+v, want Version=gen-meta-42 and updated=1700000000123456 in Details", res2.refs[0])
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter2 did not receive completed upload result")
+	}
+
+	if got := store.uploads.Load(); got != 1 {
+		t.Fatalf("store uploads = %d, want 1", got)
+	}
+}
+
+func TestOffloaderUploadDeadlineBounds(t *testing.T) {
+	t.Run("shared_leader_still_bounded_by_offloader_timeout", func(t *testing.T) {
+		store := &blockingMetaStore{
+			writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+				<-ctx.Done()
+				return ObjectMetadata{}, ctx.Err()
+			},
+		}
+		off, err := New(store, Options{
+			Bucket:         "shared-bucket",
+			MinBytes:       16,
+			MaxObjectBytes: 8192,
+			Timeout:        50 * time.Millisecond,
+			Now:            func() time.Time { return fixedOffloadTime },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sharedCtx := transform.WithBatchUploadCache(context.Background())
+		ctx, cancel := context.WithTimeout(sharedCtx, 2*time.Second)
+		defer cancel()
+
+		sp := ptrace.NewSpan()
+		sp.Attributes().PutStr("k", strings.Repeat("T", 128))
+		start := time.Now()
+		_, err = off.OffloadSpan(ctx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("OffloadSpan() = %v, want context.DeadlineExceeded from o.timeout", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("OffloadSpan() took %v, expected prompt o.timeout expiry", elapsed)
+		}
+	})
+
+	t.Run("unshared_upload_still_respects_caller_tighter_deadline", func(t *testing.T) {
+		store := &blockingMetaStore{
+			writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+				<-ctx.Done()
+				return ObjectMetadata{}, ctx.Err()
+			},
+		}
+		off, err := New(store, Options{
+			Bucket:         "shared-bucket",
+			MinBytes:       16,
+			MaxObjectBytes: 8192,
+			Timeout:        2 * time.Second,
+			Now:            func() time.Time { return fixedOffloadTime },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Direct upload without BatchUploadCache passes caller ctx as leaderCtx.
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		_, err = off.upload(ctx, "spans", "text/plain", []byte(strings.Repeat("U", 128)), "k", "")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("upload() = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("upload() took %v, expected prompt 50ms caller deadline", elapsed)
+		}
+		if got := store.uploads.Load(); got != 1 {
+			t.Fatalf("store uploads = %d, want 1 (caller deadline should abort inside WriteObjectWithMetadata)", got)
+		}
+	})
+
+	t.Run("zero_timeout_struct_falls_back_to_defaultTimeout", func(t *testing.T) {
+		var sawDeadline time.Time
+		store := &blockingMetaStore{
+			writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+				sawDeadline, _ = ctx.Deadline()
+				return ObjectMetadata{Version: "v1"}, nil
+			},
+		}
+		off := &Offloader{
+			store:          store,
+			bucket:         "shared-bucket",
+			minBytes:       16,
+			maxObjectBytes: 8192,
+			maxConcurrency: 1,
+			cache:          newGenerationCache(16),
+			timeout:        0,
+			now:            func() time.Time { return fixedOffloadTime },
+		}
+		ctx := transform.WithBatchUploadCache(context.Background())
+		if _, err := off.upload(ctx, "spans", "text/plain", []byte(strings.Repeat("D", 128)), "k", ""); err != nil {
+			t.Fatalf("upload() with zero timeout failed: %v", err)
+		}
+		remaining := time.Until(sawDeadline)
+		if remaining < defaultTimeout-2*time.Second || remaining > defaultTimeout+time.Second {
+			t.Fatalf("leader deadline remaining = %v, want near defaultTimeout (%v)", remaining, defaultTimeout)
+		}
+	})
+
+	t.Run("exported_apis_honor_caller_deadline_and_release_semaphore", func(t *testing.T) {
+		type apiCase struct {
+			name string
+			run  func(ctx context.Context, off *Offloader) error
+		}
+		cases := []apiCase{
+			{
+				name: "OffloadSpan_single_candidate",
+				run: func(ctx context.Context, off *Offloader) error {
+					sp := ptrace.NewSpan()
+					sp.Attributes().PutStr("k", strings.Repeat("A", 128))
+					_, err := off.OffloadSpan(ctx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+					return err
+				},
+			},
+			{
+				name: "OffloadSpan_multi_candidate",
+				run: func(ctx context.Context, off *Offloader) error {
+					sp := ptrace.NewSpan()
+					sp.Attributes().PutStr("k1", strings.Repeat("B", 128))
+					sp.Attributes().PutStr("k2", strings.Repeat("C", 128))
+					_, err := off.OffloadSpan(ctx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+					return err
+				},
+			},
+			{
+				name: "OffloadLog_single_candidate",
+				run: func(ctx context.Context, off *Offloader) error {
+					lr := plog.NewLogRecord()
+					lr.Body().SetStr(strings.Repeat("D", 128))
+					_, err := off.OffloadLog(ctx, lr, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+					return err
+				},
+			},
+			{
+				name: "OffloadLog_multi_candidate",
+				run: func(ctx context.Context, off *Offloader) error {
+					lr := plog.NewLogRecord()
+					lr.Body().SetStr(strings.Repeat("E", 128))
+					lr.Attributes().PutStr("extra", strings.Repeat("F", 128))
+					_, err := off.OffloadLog(ctx, lr, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+					return err
+				},
+			},
+			{
+				name: "OffloadQuarantine",
+				run: func(ctx context.Context, off *Offloader) error {
+					ref := off.OffloadQuarantine(ctx, "spans", []byte(strings.Repeat("G", 128)))
+					if ref.URI != "" {
+						return fmt.Errorf("unexpected quarantine URI %q", ref.URI)
+					}
+					return context.DeadlineExceeded
+				},
+			},
+			{
+				name: "per_batch_WithBatchUploadCache",
+				run: func(ctx context.Context, off *Offloader) error {
+					batchCtx := transform.WithBatchUploadCache(ctx)
+					sp := ptrace.NewSpan()
+					sp.Attributes().PutStr("k", strings.Repeat("H", 128))
+					_, err := off.OffloadSpan(batchCtx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+					return err
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var blockFirst atomic.Bool
+				blockFirst.Store(true)
+				storeAborted := make(chan error, 4)
+
+				store := &blockingMetaStore{
+					writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+						if blockFirst.Load() {
+							<-ctx.Done()
+							storeAborted <- ctx.Err()
+							return ObjectMetadata{}, ctx.Err()
+						}
+						return ObjectMetadata{Version: "recovered-gen"}, nil
+					},
+				}
+				off, err := New(store, Options{
+					Bucket:         "shared-bucket",
+					MinBytes:       16,
+					MaxObjectBytes: 8192,
+					MaxConcurrency: 1, // Single semaphore slot: proves zero starvation on follow-up!
+					Timeout:        10 * time.Second,
+					Now:            func() time.Time { return fixedOffloadTime },
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				tightCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				defer cancel()
+
+				start := time.Now()
+				err = tc.run(tightCtx, off)
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("%s error = %v, want context.DeadlineExceeded", tc.name, err)
+				}
+				if elapsed := time.Since(start); elapsed > time.Second {
+					t.Fatalf("%s took %v, expected prompt ~50ms expiry", tc.name, elapsed)
+				}
+
+				// The underlying store upload must abort promptly at the caller's ~50ms
+				// deadline rather than running for the full 10s offload timeout.
+				select {
+				case storeErr := <-storeAborted:
+					if !errors.Is(storeErr, context.DeadlineExceeded) {
+						t.Fatalf("store ctx err = %v, want context.DeadlineExceeded", storeErr)
+					}
+				case <-time.After(time.Second):
+					t.Fatalf("%s left store upload running past caller 50ms deadline (semaphore starvation)", tc.name)
+				}
+
+				// Immediately run a follow-up upload on the single-slot semaphore.
+				// If the timed-out leader had held o.sem for 10s, this would time out.
+				blockFirst.Store(false)
+				followCtx, followCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				defer followCancel()
+				sp2 := ptrace.NewSpan()
+				sp2.Attributes().PutStr("next", strings.Repeat("Z", 128))
+				refs, err := off.OffloadSpan(followCtx, sp2, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+				if err != nil || len(refs) != 1 || refs[0].ObjectRef.Version != "recovered-gen" {
+					t.Fatalf("follow-up OffloadSpan after timed-out %s = (%+v, %v), want immediate recovery", tc.name, refs, err)
+				}
+			})
+		}
+	})
+
+	t.Run("content_type_fallback_respects_caller_deadline_before_second_upload", func(t *testing.T) {
+		store := &blockingMetaStore{
+			writeFn: func(_ context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+				// First attempt takes longer than the caller's deadline and then
+				// returns errObjectContentTypeMismatch, which would trigger a
+				// second (.txt) upload if the loop did not re-check ctx.
+				time.Sleep(80 * time.Millisecond)
+				return ObjectMetadata{}, errObjectContentTypeMismatch
+			},
+		}
+		off, err := New(store, Options{
+			Bucket:         "shared-bucket",
+			MinBytes:       16,
+			MaxObjectBytes: 8192,
+			Timeout:        2 * time.Second,
+			Now:            func() time.Time { return fixedOffloadTime },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+
+		sp := ptrace.NewSpan()
+		sp.Attributes().PutStr("k", strings.Repeat("F", 128))
+		_, err = off.OffloadSpan(ctx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("OffloadSpan() error = %v, want context.DeadlineExceeded", err)
+		}
+		if got := store.uploads.Load(); got != 1 {
+			t.Fatalf("store uploads = %d, want 1 (must not start .txt fallback after caller deadline expired)", got)
+		}
+	})
+}
+
 func TestGCSHTTPErrorAndClassifyOffloadError(t *testing.T) {
 	cases := []struct {
 		err      error
@@ -2046,6 +2437,9 @@ func TestOffloaderQuarantineOffloadBoundsAndConcurrentPool(t *testing.T) {
 	if gotMin != minOffload || gotMax != maxObject {
 		t.Fatalf("QuarantineOffloadBounds() = (%d, %d), want (%d, %d)", gotMin, gotMax, minOffload, maxObject)
 	}
+	if nilMin, nilMax := (*Offloader)(nil).QuarantineOffloadBounds(); nilMin != 0 || nilMax != 0 {
+		t.Fatalf("(*Offloader)(nil).QuarantineOffloadBounds() = (%d, %d), want (0, 0)", nilMin, nilMax)
+	}
 
 	td := ptrace.NewTraces()
 	ss := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
@@ -2076,4 +2470,229 @@ func TestOffloaderQuarantineOffloadBoundsAndConcurrentPool(t *testing.T) {
 			t.Fatalf("row[%d] missing payload_ref: %#v", i, r)
 		}
 	}
+
+	t.Run("concurrent_duplicate_quarantine_payloads_coalesce_via_DoMeta_with_metadata", func(t *testing.T) {
+		var dedupHits atomic.Int32
+		metaStore := &blockingMetaStore{
+			writeFn: func(_ context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+				time.Sleep(15 * time.Millisecond)
+				return ObjectMetadata{
+					Version:       "gen-q-coalesced",
+					UpdatedMicros: 1700000000654321,
+				}, nil
+			},
+		}
+		dupOff, err := New(metaStore, Options{
+			Bucket:         "q-bucket",
+			MinBytes:       minOffload,
+			MaxObjectBytes: maxObject,
+			MaxConcurrency: poolLimit,
+			CacheSize:      0,
+			Now:            func() time.Time { return fixedOffloadTime },
+			OnDedupHit:     func() { dedupHits.Add(1) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		dupTD := ptrace.NewTraces()
+		dupSS := dupTD.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+		dupEntries := make([]transform.QuarantineEntry, numSpans)
+		sharedPayload := strings.Repeat("d", 300*1024)
+		for i := range numSpans {
+			sp := dupSS.Spans().AppendEmpty()
+			sp.SetName("identical-span")
+			sp.Attributes().PutStr("payload", sharedPayload)
+			dupEntries[i] = transform.QuarantineEntry{Rejection: transform.Rejection{Index: i, Reason: transform.ReasonMissingTimestamp}}
+		}
+
+		dupRows := transform.SpanQuarantineRows(dupTD, dupEntries, transform.Options{
+			Limits:                     transform.DefaultLimits(),
+			MaxQuarantinePayloadBytes:  1024 * 1024,
+			PayloadOffloader:           dupOff,
+			QuarantinePayloadOffloader: dupOff.OffloadQuarantine,
+			Now:                        func() time.Time { return fixedOffloadTime },
+		})
+		if len(dupRows) != numSpans {
+			t.Fatalf("dupRows len = %d, want %d", len(dupRows), numSpans)
+		}
+		if got := metaStore.uploads.Load(); got != 1 {
+			t.Fatalf("duplicate concurrent quarantine uploads = %d, want 1", got)
+		}
+		if got := dedupHits.Load(); got != numSpans-1 {
+			t.Fatalf("dedupHits = %d, want %d", got, numSpans-1)
+		}
+		for i, r := range dupRows {
+			refRow, ok := r["payload_ref"].(transform.Row)
+			if !ok {
+				t.Fatalf("dupRows[%d] missing payload_ref: %#v", i, r)
+			}
+			if refRow["version"] != "gen-q-coalesced" {
+				t.Fatalf("dupRows[%d] version = %v, want gen-q-coalesced", i, refRow["version"])
+			}
+			details, _ := refRow["details"].(string)
+			if !strings.Contains(details, `"updated":1700000000654321`) {
+				t.Fatalf("dupRows[%d] details = %q, want updated=1700000000654321", i, details)
+			}
+		}
+	})
+
+	t.Run("quarantine_pool_deadline_and_single_upload_cancel_release_semaphore", func(t *testing.T) {
+		const subMinOffload = 1024
+		t.Run("concurrent_pool_respects_quarantine_deadline_and_releases_semaphore", func(t *testing.T) {
+			var blockUploads atomic.Bool
+			blockUploads.Store(true)
+			entered := make(chan struct{})
+			var enteredOnce sync.Once
+			aborted := make(chan error, 4)
+			deadlineStore := &blockingMetaStore{
+				writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+					if blockUploads.Load() {
+						enteredOnce.Do(func() { close(entered) })
+						<-ctx.Done()
+						aborted <- ctx.Err()
+						return ObjectMetadata{}, ctx.Err()
+					}
+					return ObjectMetadata{Version: "recovered-after-q-deadline"}, nil
+				},
+			}
+			qOff, err := New(deadlineStore, Options{
+				Bucket:         "q-bucket",
+				MinBytes:       subMinOffload,
+				MaxObjectBytes: maxObject,
+				MaxConcurrency: 2,
+				Timeout:        10 * time.Second,
+				Now:            func() time.Time { return fixedOffloadTime },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			subTD := ptrace.NewTraces()
+			subSS := subTD.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+			subEntries := make([]transform.QuarantineEntry, 3)
+			for i := range 3 {
+				sp := subSS.Spans().AppendEmpty()
+				sp.SetName(fmt.Sprintf("q-span-%d", i))
+				sp.Attributes().PutStr("payload", fmt.Sprintf("q-%d-", i)+strings.Repeat("Q", 2*subMinOffload))
+				subEntries[i] = transform.QuarantineEntry{Rejection: transform.Rejection{Index: i, Reason: transform.ReasonMissingTimestamp}}
+			}
+
+			qCtx, qCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer qCancel()
+			start := time.Now()
+			gotRows := transform.SpanQuarantineRows(subTD, subEntries, transform.Options{
+				Context:                    qCtx,
+				Limits:                     transform.DefaultLimits(),
+				MaxQuarantinePayloadBytes:  1024 * 1024,
+				PayloadOffloader:           qOff,
+				QuarantinePayloadOffloader: qOff.OffloadQuarantine,
+				Now:                        func() time.Time { return fixedOffloadTime },
+			})
+			if len(gotRows) != 0 {
+				t.Fatalf("SpanQuarantineRows after budget expiry = %d rows, want 0", len(gotRows))
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("SpanQuarantineRows took %v, want prompt ~200ms expiry", elapsed)
+			}
+			select {
+			case <-entered:
+			default:
+				t.Fatal("concurrent quarantine worker never entered store upload before deadline")
+			}
+			select {
+			case abortErr := <-aborted:
+				if !errors.Is(abortErr, context.DeadlineExceeded) {
+					t.Fatalf("store abort err = %v, want context.DeadlineExceeded", abortErr)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("concurrent quarantine worker store upload did not abort at quarantine deadline")
+			}
+
+			blockUploads.Store(false)
+			for slot := range 2 {
+				followCtx, followCancel := context.WithTimeout(context.Background(), time.Second)
+				sp := ptrace.NewSpan()
+				sp.Attributes().PutStr("k", fmt.Sprintf("slot-%d-", slot)+strings.Repeat("R", subMinOffload))
+				refs, ferr := qOff.OffloadSpan(followCtx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+				followCancel()
+				if ferr != nil || len(refs) != 1 || refs[0].ObjectRef.Version != "recovered-after-q-deadline" {
+					t.Fatalf("follow-up OffloadSpan[%d] = (%+v, %v), want immediate semaphore recovery", slot, refs, ferr)
+				}
+			}
+		})
+
+		t.Run("single_eligible_quarantine_upload_honors_explicit_cancel", func(t *testing.T) {
+			started := make(chan struct{})
+			var startedOnce sync.Once
+			aborted := make(chan error, 2)
+			cancelStore := &blockingMetaStore{
+				writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+					startedOnce.Do(func() { close(started) })
+					<-ctx.Done()
+					aborted <- ctx.Err()
+					return ObjectMetadata{}, ctx.Err()
+				},
+			}
+			cOff, err := New(cancelStore, Options{
+				Bucket:         "q-bucket",
+				MinBytes:       subMinOffload,
+				MaxObjectBytes: maxObject,
+				MaxConcurrency: 2,
+				Timeout:        10 * time.Second,
+				Now:            func() time.Time { return fixedOffloadTime },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			mixedTD := ptrace.NewTraces()
+			mixedSS := mixedTD.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+			smallSpan := mixedSS.Spans().AppendEmpty()
+			smallSpan.SetName("small-inline")
+			smallSpan.Attributes().PutStr("k", "tiny")
+			bigSpan := mixedSS.Spans().AppendEmpty()
+			bigSpan.SetName("single-deferred")
+			bigSpan.Attributes().PutStr("payload", strings.Repeat("C", 2*subMinOffload))
+			mixedEntries := []transform.QuarantineEntry{
+				{Rejection: transform.Rejection{Index: 0, Reason: transform.ReasonMissingTimestamp}},
+				{Rejection: transform.Rejection{Index: 1, Reason: transform.ReasonMissingTimestamp}},
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan []transform.Row, 1)
+			go func() {
+				done <- transform.SpanQuarantineRows(mixedTD, mixedEntries, transform.Options{
+					Context:                    ctx,
+					Limits:                     transform.DefaultLimits(),
+					MaxQuarantinePayloadBytes:  1024 * 1024,
+					PayloadOffloader:           cOff,
+					QuarantinePayloadOffloader: cOff.OffloadQuarantine,
+					Now:                        func() time.Time { return fixedOffloadTime },
+				})
+			}()
+
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("single eligible quarantine upload did not start")
+			}
+			cancel()
+
+			select {
+			case abortErr := <-aborted:
+				if !errors.Is(abortErr, context.Canceled) {
+					t.Fatalf("store abort err = %v, want context.Canceled", abortErr)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("single eligible quarantine upload stayed running past explicit cancel")
+			}
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("SpanQuarantineRows did not return after cancel")
+			}
+		})
+	})
 }

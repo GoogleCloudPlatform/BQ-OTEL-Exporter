@@ -3013,4 +3013,146 @@ func TestQuarantineConcurrentOffloadWithinInlineLimit(t *testing.T) {
 			t.Fatalf("metrics maxInFlight = %d, want in [2, %d]", got, poolLimit)
 		}
 	})
+
+	t.Run("batch_upload_cache_attached_only_when_multiple_deferred_uploads_exist", func(t *testing.T) {
+		buildMixedTraces := func(numBig int) (ptrace.Traces, []QuarantineEntry) {
+			td := ptrace.NewTraces()
+			ss := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+			var entries []QuarantineEntry
+			sp0 := ss.Spans().AppendEmpty()
+			sp0.SetName("small-span")
+			sp0.Attributes().PutStr("k", "tiny")
+			entries = append(entries, QuarantineEntry{Rejection: Rejection{Index: 0, Reason: ReasonMissingTimestamp}})
+			for i := range numBig {
+				sp := ss.Spans().AppendEmpty()
+				sp.SetName(fmt.Sprintf("big-span-%d", i))
+				sp.Attributes().PutStr("blob", fmt.Sprintf("b-%d-", i)+strings.Repeat("z", payloadSize))
+				entries = append(entries, QuarantineEntry{Rejection: Rejection{Index: i + 1, Reason: ReasonMissingTimestamp}})
+			}
+			return td, entries
+		}
+
+		singleTD, singleEntries := buildMixedTraces(1)
+		var sawCacheSingle atomic.Bool
+		singleOpts := testOpts()
+		singleOpts.MaxQuarantinePayloadBytes = inlineLimit
+		singleOpts.PayloadOffloader = &boundedConcurrentTestOffloader{conc: poolLimit, minBytes: minOffload, maxBytes: maxObject}
+		singleOpts.QuarantinePayloadOffloader = func(ctx context.Context, _ string, payload []byte) ObjectRef {
+			if len(payload) >= minOffload && BatchUploadCacheFromContext(ctx) != nil {
+				sawCacheSingle.Store(true)
+			}
+			if len(payload) < minOffload {
+				return ObjectRef{}
+			}
+			return ObjectRef{URI: "gs://bucket/q/single.json", Version: "1"}
+		}
+		if rows := SpanQuarantineRows(singleTD, singleEntries, singleOpts); len(rows) != 2 {
+			t.Fatalf("single deferred SpanQuarantineRows len = %d, want 2", len(rows))
+		}
+		if sawCacheSingle.Load() {
+			t.Fatal("single deferred quarantine upload unexpectedly received a BatchUploadCache")
+		}
+
+		multiTD, multiEntries := buildMixedTraces(2)
+		var sawCacheMulti atomic.Int32
+		multiOpts := testOpts()
+		multiOpts.MaxQuarantinePayloadBytes = inlineLimit
+		multiOpts.PayloadOffloader = &boundedConcurrentTestOffloader{conc: poolLimit, minBytes: minOffload, maxBytes: maxObject}
+		multiOpts.QuarantinePayloadOffloader = func(ctx context.Context, _ string, payload []byte) ObjectRef {
+			if len(payload) >= minOffload && BatchUploadCacheFromContext(ctx) != nil {
+				sawCacheMulti.Add(1)
+			}
+			if len(payload) < minOffload {
+				return ObjectRef{}
+			}
+			return ObjectRef{URI: "gs://bucket/q/multi.json", Version: "1"}
+		}
+		if rows := SpanQuarantineRows(multiTD, multiEntries, multiOpts); len(rows) != 3 {
+			t.Fatalf("multi deferred SpanQuarantineRows len = %d, want 3", len(rows))
+		}
+		if got := sawCacheMulti.Load(); got != 2 {
+			t.Fatalf("multi deferred uploads with BatchUploadCache = %d, want 2", got)
+		}
+	})
+}
+
+func TestBatchUploadCacheCreatorDeadlineBounding(t *testing.T) {
+	t.Run("leader_bounded_by_cache_creator_deadline", func(t *testing.T) {
+		batchCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		cachedCtx := WithBatchUploadCache(batchCtx)
+		cache := BatchUploadCacheFromContext(cachedCtx)
+
+		leaderDone := make(chan error, 1)
+		start := time.Now()
+		_, _, err := cache.DoMeta(cachedCtx, "k-batch", func(leaderCtx context.Context) (BatchUploadResult, error) {
+			<-leaderCtx.Done()
+			leaderDone <- leaderCtx.Err()
+			return BatchUploadResult{}, leaderCtx.Err()
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("DoMeta() error = %v, want context.DeadlineExceeded", err)
+		}
+		select {
+		case lerr := <-leaderDone:
+			if !errors.Is(lerr, context.DeadlineExceeded) {
+				t.Fatalf("leader err = %v, want context.DeadlineExceeded", lerr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("leader goroutine did not stop at cache creator's 50ms deadline")
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("leader took %v, want ~50ms creator deadline", elapsed)
+		}
+	})
+
+	t.Run("shared_cache_creator_longer_deadline_decouples_waiter1_tight_deadline", func(t *testing.T) {
+		outerCtx, outerCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer outerCancel()
+		sharedCtx := WithBatchUploadCache(outerCtx)
+		cache := BatchUploadCacheFromContext(sharedCtx)
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		fn := func(leaderCtx context.Context) (BatchUploadResult, error) {
+			close(started)
+			select {
+			case <-release:
+				return BatchUploadResult{Version: "v-shared"}, nil
+			case <-leaderCtx.Done():
+				return BatchUploadResult{}, leaderCtx.Err()
+			}
+		}
+
+		waiter1Ctx, cancel1 := context.WithTimeout(sharedCtx, 40*time.Millisecond)
+		defer cancel1()
+		errCh1 := make(chan error, 1)
+		go func() {
+			_, _, err := cache.DoMeta(waiter1Ctx, "k-shared", fn)
+			errCh1 <- err
+		}()
+		<-started
+
+		resCh2 := make(chan BatchUploadResult, 1)
+		errCh2 := make(chan error, 1)
+		go func() {
+			res, shared, err := cache.DoMeta(sharedCtx, "k-shared", fn)
+			if err == nil && !shared {
+				err = errors.New("waiter2 expected shared=true")
+			}
+			resCh2 <- res
+			errCh2 <- err
+		}()
+
+		if err1 := <-errCh1; !errors.Is(err1, context.DeadlineExceeded) {
+			t.Fatalf("waiter1 error = %v, want context.DeadlineExceeded", err1)
+		}
+		close(release)
+		if err2 := <-errCh2; err2 != nil {
+			t.Fatalf("waiter2 error = %v, want nil", err2)
+		}
+		if res2 := <-resCh2; res2.Version != "v-shared" {
+			t.Fatalf("waiter2 version = %q, want v-shared", res2.Version)
+		}
+	})
 }
