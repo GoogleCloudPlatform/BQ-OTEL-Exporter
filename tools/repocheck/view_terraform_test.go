@@ -122,4 +122,64 @@ func TestTerraformOtelAlertsSchemaMatchesDDL(t *testing.T) {
 	if !strings.Contains(cqReadme, wantInsertCols) {
 		t.Errorf("deploy/continuous-queries/README.md INSERT INTO otel_alerts column list does not contain %q", wantInsertCols)
 	}
+
+	// Verify the Pub/Sub BigQuery subscription targets otel_alerts with
+	// use_table_schema = true and depends on the Pub/Sub service agent's
+	// table IAM bindings, and that all three Continuous Queries templates emit
+	// the exact 7 top-level otel_alerts columns (with detail fields serialized
+	// into payload for BigQuery's JSON column).
+	subBlock := testsupport.TerraformBlock(tf, `resource "google_pubsub_subscription" "otel_alerts_bq"`)
+	if subBlock == "" {
+		t.Fatal("deploy/terraform/main.tf missing google_pubsub_subscription.otel_alerts_bq")
+	}
+	if !strings.Contains(subBlock, "use_table_schema    = true") && !strings.Contains(subBlock, "use_table_schema = true") {
+		t.Errorf("google_pubsub_subscription.otel_alerts_bq missing use_table_schema = true:\n%s", subBlock)
+	}
+	if !strings.Contains(subBlock, "drop_unknown_fields = false") {
+		t.Errorf("google_pubsub_subscription.otel_alerts_bq missing drop_unknown_fields = false:\n%s", subBlock)
+	}
+	if !strings.Contains(subBlock, "expiration_policy {") || !strings.Contains(subBlock, `ttl = ""`) {
+		t.Errorf("google_pubsub_subscription.otel_alerts_bq missing expiration_policy { ttl = \"\" }:\n%s", subBlock)
+	}
+	if !strings.Contains(subBlock, `"${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_alerts[0].table_id}"`) {
+		t.Errorf("google_pubsub_subscription.otel_alerts_bq bigquery_config.table does not use canonical dot format targeting otel_alerts:\n%s", subBlock)
+	}
+	for _, iamRes := range []string{
+		`resource "google_bigquery_table_iam_member" "pubsub_alerts_writer"`,
+		`resource "google_bigquery_table_iam_member" "pubsub_alerts_metadata_viewer"`,
+	} {
+		iamBlock := testsupport.TerraformBlock(tf, iamRes)
+		if iamBlock == "" {
+			t.Errorf("deploy/terraform/main.tf missing %s", iamRes)
+			continue
+		}
+		if !strings.Contains(iamBlock, "@gcp-sa-pubsub.iam.gserviceaccount.com") {
+			t.Errorf("%s does not bind the Pub/Sub service agent:\n%s", iamRes, iamBlock)
+		}
+	}
+
+	lookerAlerts := testsupport.ReadRepoText(t, "dashboards/looker_studio/queries/security_sla_alerts.sql")
+	for _, col := range colNames {
+		if !strings.Contains(lookerAlerts, col) {
+			t.Errorf("security_sla_alerts.sql does not reference otel_alerts column %q", col)
+		}
+	}
+	for _, tmpl := range []string{
+		"deploy/continuous-queries/agent_latency_p95.sql",
+		"deploy/continuous-queries/token_budget_burn.sql",
+		"deploy/continuous-queries/tool_error_rate_alert.sql",
+	} {
+		sql := testsupport.StripSQLComments(testsupport.ReadRepoText(t, tmpl))
+		if !regexp.MustCompile(`TO_JSON_STRING\(\s*STRUCT\(`).MatchString(sql) {
+			t.Errorf("%s missing outer TO_JSON_STRING(STRUCT(...))", tmpl)
+		}
+		if !strings.Contains(sql, ") AS payload") {
+			t.Errorf("%s must nest alert details under TO_JSON_STRING(STRUCT(...)) AS payload to match otel_alerts 7-column schema under use_table_schema = true", tmpl)
+		}
+		for _, col := range colNames {
+			if !strings.Contains(sql, col) {
+				t.Errorf("%s missing otel_alerts column %q", tmpl, col)
+			}
+		}
+	}
 }

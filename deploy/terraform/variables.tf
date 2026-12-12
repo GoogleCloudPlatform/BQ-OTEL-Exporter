@@ -380,13 +380,14 @@ variable "masked_reader_members" {
 # --- Real-time alerting (Continuous Queries) ---
 #
 # Off by default. When enable_continuous_queries is set, main.tf provisions the
-# otel_alerts sink table, Pub/Sub alert topic, dedicated service account,
-# least-privilege IAM bindings, and Enterprise CONTINUOUS reservation.
+# otel_alerts sink table, Pub/Sub alert topic, Pub/Sub BigQuery subscription
+# into otel_alerts, dedicated service account, least-privilege IAM bindings,
+# and Enterprise CONTINUOUS reservation.
 # The shipped SQL templates are stateless per-span filters; see
 # deploy/continuous-queries/README.md for INSERT INTO and TUMBLE window variants.
 
 variable "enable_continuous_queries" {
-  description = "Provision the opt-in Continuous Queries alerting infrastructure: the otel_alerts table, Pub/Sub alert topic, service account, IAM bindings, and Enterprise CONTINUOUS slot reservation. Needs the BigQuery Reservation, Cloud Pub/Sub, and IAM APIs enabled, and cannot be combined with enable_column_level_security."
+  description = "Provision the opt-in Continuous Queries alerting infrastructure: the otel_alerts table, Pub/Sub alert topic, Pub/Sub BigQuery subscription into otel_alerts, service account, IAM bindings, and Enterprise CONTINUOUS slot reservation. Needs the BigQuery Reservation, Cloud Pub/Sub, IAM, and Cloud Resource Manager APIs enabled, and cannot be combined with enable_column_level_security."
   type        = bool
   default     = false
 }

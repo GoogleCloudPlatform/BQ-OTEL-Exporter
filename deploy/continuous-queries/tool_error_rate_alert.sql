@@ -34,17 +34,21 @@ AS (
         service_name,
         trace_id,
         span_id,
-        name AS span_name,
-        JSON_VALUE(attributes, '$."gen_ai.operation.name"') AS operation_name,
-        COALESCE(
-          JSON_VALUE(attributes, '$."gen_ai.agent.name"'),
-          JSON_VALUE(attributes, '$."gcp.vertex.agent.name"'),
-          JSON_VALUE(attributes, '$."gen_ai.main_agent.name"')
-        ) AS agent_name,
-        JSON_VALUE(attributes, '$."gen_ai.tool.name"') AS tool_name,
-        JSON_VALUE(attributes, '$."mcp.method.name"') AS mcp_method_name,
-        JSON_VALUE(attributes, '$."error.type"') AS error_type,
-        status.code AS status_code
+        TO_JSON_STRING(
+          STRUCT(
+            name AS span_name,
+            JSON_VALUE(attributes, '$."gen_ai.operation.name"') AS operation_name,
+            COALESCE(
+              JSON_VALUE(attributes, '$."gen_ai.agent.name"'),
+              JSON_VALUE(attributes, '$."gcp.vertex.agent.name"'),
+              JSON_VALUE(attributes, '$."gen_ai.main_agent.name"')
+            ) AS agent_name,
+            JSON_VALUE(attributes, '$."gen_ai.tool.name"') AS tool_name,
+            JSON_VALUE(attributes, '$."mcp.method.name"') AS mcp_method_name,
+            JSON_VALUE(attributes, '$."error.type"') AS error_type,
+            status.code AS status_code
+          )
+        ) AS payload
       )
     ) AS message
   FROM

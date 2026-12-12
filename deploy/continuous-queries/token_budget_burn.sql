@@ -36,24 +36,28 @@ AS (
         service_name,
         trace_id,
         span_id,
-        COALESCE(
-          JSON_VALUE(attributes, '$."gen_ai.conversation.id"'),
-          JSON_VALUE(attributes, '$."session.id"'),
-          JSON_VALUE(attributes, '$."gcp.vertex.agent.session_id"')
-        ) AS session_id,
-        COALESCE(
-          JSON_VALUE(attributes, '$."gen_ai.agent.name"'),
-          JSON_VALUE(attributes, '$."gcp.vertex.agent.name"'),
-          JSON_VALUE(attributes, '$."gen_ai.main_agent.name"')
-        ) AS agent_name,
-        JSON_VALUE(attributes, '$."gen_ai.request.model"') AS request_model,
-        JSON_VALUE(attributes, '$."gen_ai.response.model"') AS response_model,
-        LAX_INT64(attributes['gen_ai.usage.input_tokens']) AS input_tokens,
-        LAX_INT64(attributes['gen_ai.usage.output_tokens']) AS output_tokens,
-        COALESCE(
-          LAX_INT64(attributes['gen_ai.usage.reasoning.output_tokens']),
-          LAX_INT64(attributes['gen_ai.usage.reasoning_tokens'])
-        ) AS reasoning_tokens
+        TO_JSON_STRING(
+          STRUCT(
+            COALESCE(
+              JSON_VALUE(attributes, '$."gen_ai.conversation.id"'),
+              JSON_VALUE(attributes, '$."session.id"'),
+              JSON_VALUE(attributes, '$."gcp.vertex.agent.session_id"')
+            ) AS session_id,
+            COALESCE(
+              JSON_VALUE(attributes, '$."gen_ai.agent.name"'),
+              JSON_VALUE(attributes, '$."gcp.vertex.agent.name"'),
+              JSON_VALUE(attributes, '$."gen_ai.main_agent.name"')
+            ) AS agent_name,
+            JSON_VALUE(attributes, '$."gen_ai.request.model"') AS request_model,
+            JSON_VALUE(attributes, '$."gen_ai.response.model"') AS response_model,
+            LAX_INT64(attributes['gen_ai.usage.input_tokens']) AS input_tokens,
+            LAX_INT64(attributes['gen_ai.usage.output_tokens']) AS output_tokens,
+            COALESCE(
+              LAX_INT64(attributes['gen_ai.usage.reasoning.output_tokens']),
+              LAX_INT64(attributes['gen_ai.usage.reasoning_tokens'])
+            ) AS reasoning_tokens
+          )
+        ) AS payload
       )
     ) AS message
   FROM

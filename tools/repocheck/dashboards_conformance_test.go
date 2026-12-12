@@ -1336,6 +1336,7 @@ var dashPlaceholderPattern = regexp.MustCompile(`\$\{[a-z_]+\}`)
 // documented in the README adds error_spans.
 func dashAlertPayload(files dashFileSet) (keys, kinds map[string]bool, problems []string) {
 	keys, kinds = map[string]bool{}, map[string]bool{}
+	wantCols := dashAlertColumns(files)
 	paths := files.sortedPaths("deploy/continuous-queries/", ".sql")
 	if len(paths) != 3 {
 		problems = append(problems, fmt.Sprintf("deploy/continuous-queries has %d templates, want 3", len(paths)))
@@ -1347,6 +1348,51 @@ func dashAlertPayload(files dashFileSet) (keys, kinds map[string]bool, problems 
 			continue
 		}
 		found := false
+		parseStructFields := func(slice []dashTok, depth int) (names []string, hasPayloadStruct bool) {
+			start := 0
+			for k := 0; k <= len(slice); k++ {
+				if k < len(slice) && (slice[k].depth != depth || !slice[k].is(",")) {
+					continue
+				}
+				if k > start {
+					if it, err := dashParseItem(slice[start:k], depth); err == nil && it.name != "" {
+						names = append(names, it.name)
+						if it.name == "alert_kind" {
+							for _, t := range it.body {
+								if t.kind == dashString {
+									kinds[strings.Trim(t.text, "'")] = true
+								}
+							}
+						}
+						if it.name == "payload" {
+							for j := 0; j+1 < len(it.body); j++ {
+								if it.body[j].up == "STRUCT" && it.body[j+1].is("(") {
+									if pEnd := dashClosing(it.body, j+1); pEnd > j+1 {
+										hasPayloadStruct = true
+										pInner, pDepth := it.body[j+2:pEnd], it.body[j+1].depth+1
+										pStart := 0
+										for pk := 0; pk <= len(pInner); pk++ {
+											if pk < len(pInner) && (pInner[pk].depth != pDepth || !pInner[pk].is(",")) {
+												continue
+											}
+											if pk > pStart {
+												if pit, perr := dashParseItem(pInner[pStart:pk], pDepth); perr == nil && pit.name != "" {
+													keys[pit.name] = true
+												}
+											}
+											pStart = pk + 1
+										}
+									}
+									break
+								}
+							}
+						}
+					}
+				}
+				start = k + 1
+			}
+			return names, hasPayloadStruct
+		}
 		for i := 0; i+1 < len(toks) && !found; i++ {
 			if toks[i].up != "STRUCT" || !toks[i+1].is("(") {
 				continue
@@ -1356,24 +1402,12 @@ func dashAlertPayload(files dashFileSet) (keys, kinds map[string]bool, problems 
 				continue
 			}
 			found = true
-			inner, depth, start := toks[i+2:end], toks[i+1].depth+1, 0
-			for k := 0; k <= len(inner); k++ {
-				if k < len(inner) && (inner[k].depth != depth || !inner[k].is(",")) {
-					continue
-				}
-				if k > start {
-					if it, err := dashParseItem(inner[start:k], depth); err == nil && it.name != "" {
-						keys[it.name] = true
-						if it.name == "alert_kind" {
-							for _, t := range it.body {
-								if t.kind == dashString {
-									kinds[strings.Trim(t.text, "'")] = true
-								}
-							}
-						}
-					}
-				}
-				start = k + 1
+			outerNames, hasPayloadStruct := parseStructFields(toks[i+2:end], toks[i+1].depth+1)
+			if len(wantCols) > 0 && !slices.Equal(outerNames, wantCols) {
+				problems = append(problems, fmt.Sprintf("%s: outer STRUCT fields %v do not match otel_alerts columns %v", path, outerNames, wantCols))
+			}
+			if !hasPayloadStruct {
+				problems = append(problems, fmt.Sprintf("%s: payload field does not wrap alert details in STRUCT(...)", path))
 			}
 		}
 		if !found {
@@ -3849,6 +3883,10 @@ var dashMutations = []dashMutation{
 	// --- Looker Studio: the Continuous Queries templates the alerts read ------
 	{"looker_studio", "a Continuous Queries template publishes no alert fields", "deploy/continuous-queries/token_budget_burn.sql",
 		dashReplaceAll("STRUCT(", "STRUCTX("), "token_budget_burn.sql: no STRUCT of alert fields"},
+	{"looker_studio", "a Continuous Queries template adds an unnested outer STRUCT column", "deploy/continuous-queries/agent_latency_p95.sql",
+		dashReplaceFirst("        span_id,\n", "        span_id,\n        name AS extra_unnested,\n"), "outer STRUCT fields"},
+	{"looker_studio", "the alert query reads an outer column from payload JSON", dashLookerDir + "queries/security_sla_alerts.sql",
+		dashReplaceFirst("JSON_VALUE(payload, '$.span_name')", "JSON_VALUE(payload, '$.trace_id')"), "reads the alert payload key trace_id, which no Continuous Queries template publishes"},
 	{"looker_studio", "a Continuous Queries template is not SQL", "deploy/continuous-queries/tool_error_rate_alert.sql",
 		dashAppend("\n'unterminated\n"), "tool_error_rate_alert.sql: line break in string"},
 	{"looker_studio", "the Continuous Queries README stops documenting the error spans", "deploy/continuous-queries/README.md",
