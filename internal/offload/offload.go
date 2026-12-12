@@ -833,7 +833,6 @@ func (o *Offloader) OffloadSpan(
 func (o *Offloader) OffloadSpanTracked(
 	ctx context.Context, span ptrace.Span, resource pcommon.Resource, scope pcommon.InstrumentationScope,
 ) (transform.OffloadReport, error) {
-	ctx = transform.WithBatchUploadCache(ctx)
 	var candidates []offloadCandidate
 	o.collectMap(resource.Attributes(), "resource.attributes", &candidates)
 	resCount := len(candidates)
@@ -845,6 +844,9 @@ func (o *Offloader) OffloadSpanTracked(
 	}
 	for i := 0; i < span.Links().Len(); i++ {
 		o.collectMap(span.Links().At(i).Attributes(), fmt.Sprintf("links[%d].attributes", i), &candidates)
+	}
+	if len(candidates) > 1 {
+		ctx = transform.WithBatchUploadCache(ctx)
 	}
 	refs, err := o.uploadCandidates(ctx, schema.SignalSpans, candidates)
 	if err != nil || len(refs) == 0 {
@@ -875,7 +877,6 @@ func (o *Offloader) OffloadLog(
 func (o *Offloader) OffloadLogTracked(
 	ctx context.Context, lr plog.LogRecord, resource pcommon.Resource, scope pcommon.InstrumentationScope,
 ) (transform.OffloadReport, error) {
-	ctx = transform.WithBatchUploadCache(ctx)
 	var candidates []offloadCandidate
 	o.collectValue(lr.Body(), "body", &candidates)
 	beforeRes := len(candidates)
@@ -884,6 +885,9 @@ func (o *Offloader) OffloadLogTracked(
 	o.collectMap(scope.Attributes(), "instrumentation_scope.attributes", &candidates)
 	scopeCount := len(candidates) - beforeRes - resCount
 	o.collectMap(lr.Attributes(), "attributes", &candidates)
+	if len(candidates) > 1 {
+		ctx = transform.WithBatchUploadCache(ctx)
+	}
 	refs, err := o.uploadCandidates(ctx, schema.SignalLogs, candidates)
 	if err != nil || len(refs) == 0 {
 		return transform.OffloadReport{}, err
@@ -903,7 +907,6 @@ func (o *Offloader) OffloadQuarantine(ctx context.Context, signal string, payloa
 	if len(payload) < o.minBytes || len(payload) > o.maxObjectBytes {
 		return transform.ObjectRef{}
 	}
-	ctx = transform.WithBatchUploadCache(ctx)
 	ref, err := o.upload(ctx, "quarantine/"+signal, "application/json", payload, "raw_payload", ".json")
 	if err != nil {
 		return transform.ObjectRef{}
@@ -1042,17 +1045,28 @@ func (o *Offloader) upload(
 	md5Hex := hex.EncodeToString(md5Sum[:])
 	datePart := o.now().UTC().Format("2006-01-02")
 
-	uploadDeadline := time.Now().Add(o.timeout)
-	if dl, ok := ctx.Deadline(); ok {
-		if time.Until(dl) <= 0 {
-			return transform.PayloadRef{}, context.DeadlineExceeded
-		}
-		if dl.Before(uploadDeadline) {
-			uploadDeadline = dl
-		}
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= 0 {
+		return transform.PayloadRef{}, context.DeadlineExceeded
 	}
+	timeout := o.timeout
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+	// Bound the shared leader upload by o.timeout rather than the first
+	// waiter's tighter sub-deadline so coalesced followers sharing a
+	// BatchUploadCache are not failed when waiter 1 times out early. The leader
+	// still honors the cache creator's deadline (recorded by
+	// WithBatchUploadCache) or, when no BatchUploadCache is on ctx, the caller's
+	// ctx directly.
+	uploadDeadline := time.Now().Add(timeout)
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return transform.PayloadRef{}, err
+		}
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= 0 {
+			return transform.PayloadRef{}, context.DeadlineExceeded
+		}
 		attemptExt := ext
 		var objectKey string
 		if o.prefix != "" {
@@ -1078,6 +1092,13 @@ func (o *Offloader) upload(
 			}
 			uploadCtx, cancel := context.WithDeadline(leaderCtx, uploadDeadline)
 			defer cancel()
+			if err := uploadCtx.Err(); err != nil {
+				if o.onOffload != nil {
+					errClass, _ := ClassifyOffloadError(err)
+					o.onOffload(0, 0, errClass)
+				}
+				return transform.BatchUploadResult{}, err
+			}
 			if o.sem != nil {
 				select {
 				case o.sem <- struct{}{}:
