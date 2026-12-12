@@ -1619,7 +1619,8 @@ func TestEncodeMetricWireExemplarValueTypes(t *testing.T) {
 	} {
 		exList := enc.msg.Get(exField).List()
 		if exList.Len() != len(wantCases) {
-			t.Fatalf("%s: exemplars len = %d, want %d", enc.name, exList.Len(), len(wantCases))
+			t.Errorf("%s: exemplars len = %d, want %d", enc.name, exList.Len(), len(wantCases))
+			continue
 		}
 		for i, tc := range wantCases {
 			exMsg := exList.Get(i).Message()
@@ -1643,15 +1644,19 @@ func TestEncodeMetricWireExemplarValueTypes(t *testing.T) {
 	// Guard against future pdata releases introducing a new ExemplarValueType
 	// constant without updating the switches in internal/protoenc/wire_encoder.go
 	// and internal/transform/metrics.go (writeHashExemplarsV1, encodeExemplarsV1).
+	//
+	// Because the covered set is derived directly from dp.Exemplars() exercised
+	// above, adding support for any new ExemplarValueType requires adding a real
+	// exemplar fixture and wantCases assertion here paired with updating both
+	// switches in internal/protoenc/wire_encoder.go and internal/transform/metrics.go.
 	t.Run("known_pmetric_exemplar_value_types_are_exhaustive", func(t *testing.T) {
-		known := map[pmetric.ExemplarValueType]bool{
-			pmetric.ExemplarValueTypeEmpty:  true,
-			pmetric.ExemplarValueTypeInt:    true,
-			pmetric.ExemplarValueTypeDouble: true,
+		exercised := make(map[pmetric.ExemplarValueType]bool, dp.Exemplars().Len())
+		for i := range dp.Exemplars().Len() {
+			exercised[dp.Exemplars().At(i).ValueType()] = true
 		}
 		for v := pmetric.ExemplarValueType(0); v < 16; v++ {
-			if name := v.String(); name != "" && !known[v] {
-				t.Errorf("unhandled pmetric.ExemplarValueType %d (%q): update switches in internal/protoenc/wire_encoder.go and internal/transform/metrics.go", v, name)
+			if name := v.String(); name != "" && !exercised[v] {
+				t.Errorf("unhandled pmetric.ExemplarValueType %d (%q): update switches in internal/protoenc/wire_encoder.go and internal/transform/metrics.go and add an exemplar case above", v, name)
 			}
 		}
 	})
