@@ -2372,23 +2372,29 @@ func splitRequestSlicesWithEnvelope(rows [][]byte, maxBytes, envelopeBytes int) 
 	return out
 }
 
-// Close shuts all stream slots down. In-flight appends are drained by the
-// caller's context deadline before this is called.
+// Close shuts all stream slots down and waits for all background constructors,
+// in-flight appends, drainers, and teardowns to finish.
 func (w *Writer) Close() error {
+	return w.CloseContext(context.Background())
+}
+
+// CloseContext initiates shutdown of all stream slots and waits for teardown
+// until it completes or ctx expires. Cancellation is always signaled to slots,
+// constructors, and stream lifecycles synchronously before waiting, even when
+// ctx is already canceled.
+func (w *Writer) CloseContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	w.mu.Lock()
 	if w.closed {
 		done := w.closeDone
 		w.mu.Unlock()
-		if done != nil {
-			<-done
-		}
-		w.mu.Lock()
-		err := w.closeErr
-		w.mu.Unlock()
-		return err
+		return w.waitCloseDone(ctx, done)
 	}
 	w.closed = true
-	w.closeDone = make(chan struct{})
+	done := make(chan struct{})
+	w.closeDone = done
 	slots := w.ensureSlotsLocked()
 	cancel := w.ownedCancel
 	if w.byteSignal != nil {
@@ -2415,23 +2421,76 @@ func (w *Writer) Close() error {
 	if cancel != nil {
 		cancel()
 	}
-	var errs []error
 	for _, gen := range gens {
-		if err := gen.Close(); err != nil {
-			errs = append(errs, err)
+		if gen.createCancel != nil {
+			gen.createCancel()
 		}
-		w.completeGenerationTeardown(gen)
 	}
-	w.constructorWG.Wait()
-	// All Append calls must finish registering any asynchronous result owner
-	// before cancellation and Wait; this ordering avoids Add/Wait races.
-	w.appendWG.Wait()
-	w.drainWG.Wait()
-	w.teardownWG.Wait()
-	err := errors.Join(errs...)
+
+	finishClose := func() {
+		var errs []error
+		if len(gens) == 1 {
+			if err := gens[0].Close(); err != nil {
+				errs = append(errs, err)
+			}
+			w.completeGenerationTeardown(gens[0])
+		} else if len(gens) > 1 {
+			genErrs := make([]error, len(gens))
+			var genWG sync.WaitGroup
+			genWG.Add(len(gens))
+			for i, gen := range gens {
+				go func(idx int, g *streamGeneration) {
+					defer genWG.Done()
+					genErrs[idx] = g.Close()
+					w.completeGenerationTeardown(g)
+				}(i, gen)
+			}
+			genWG.Wait()
+			errs = genErrs
+		}
+		w.constructorWG.Wait()
+		// All Append calls must finish registering any asynchronous result owner
+		// before cancellation and Wait; this ordering avoids Add/Wait races.
+		w.appendWG.Wait()
+		w.drainWG.Wait()
+		w.teardownWG.Wait()
+		err := errors.Join(errs...)
+		w.mu.Lock()
+		w.closeErr = err
+		w.mu.Unlock()
+		close(done)
+	}
+
+	if ctx.Done() == nil {
+		finishClose()
+		w.mu.Lock()
+		err := w.closeErr
+		w.mu.Unlock()
+		return err
+	}
+
+	go finishClose()
+	return w.waitCloseDone(ctx, done)
+}
+
+func (w *Writer) waitCloseDone(ctx context.Context, done <-chan struct{}) error {
+	if done != nil {
+		select {
+		case <-done:
+			w.mu.Lock()
+			err := w.closeErr
+			w.mu.Unlock()
+			return err
+		default:
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	w.mu.Lock()
-	w.closeErr = err
-	close(w.closeDone)
+	err := w.closeErr
 	w.mu.Unlock()
 	return err
 }

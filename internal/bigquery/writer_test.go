@@ -6448,3 +6448,248 @@ func TestWriterRejectsStaleOutOfOrderUpdatedSchemaAndABAPingPong(t *testing.T) {
 		}
 	})
 }
+
+type blockingCloseStream struct {
+	lifecycleCtx  context.Context
+	closeEntered  chan struct{}
+	releaseClose  chan struct{}
+	closeErr      error
+	result        appendResult
+	lifecycleSeen atomic.Bool
+	closeOnce     sync.Once
+}
+
+func (s *blockingCloseStream) AppendRows(
+	context.Context, [][]byte, ...managedwriter.AppendOption,
+) (appendResult, error) {
+	if s.result != nil {
+		return s.result, nil
+	}
+	return fakeResult{}, nil
+}
+
+func (s *blockingCloseStream) Close() error {
+	s.lifecycleSeen.Store(s.lifecycleCtx.Err() != nil)
+	s.closeOnce.Do(func() { close(s.closeEntered) })
+	<-s.releaseClose
+	return s.closeErr
+}
+
+type stalledDrainerResult struct {
+	ready          chan struct{}
+	drainerEntered chan struct{}
+	release        chan struct{}
+	err            error
+	calls          atomic.Int32
+	enterOnce      sync.Once
+}
+
+func (r *stalledDrainerResult) Ready() <-chan struct{} {
+	return r.ready
+}
+
+func (r *stalledDrainerResult) GetResult(ctx context.Context) (int64, error) {
+	// First call comes from the caller's Append (respects caller timeout so
+	// trackResult takes over). Subsequent call comes from the background
+	// drainer in w.drainWG and stalls until release is closed.
+	if r.calls.Add(1) == 1 {
+		select {
+		case <-r.ready:
+			return 0, r.err
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+	r.enterOnce.Do(func() { close(r.drainerEntered) })
+	<-r.release
+	return 0, r.err
+}
+
+func (r *stalledDrainerResult) FullResponse(ctx context.Context) (*storagepb.AppendRowsResponse, error) {
+	_, err := r.GetResult(ctx)
+	return nil, err
+}
+
+func TestWriterCloseContext(t *testing.T) {
+	t.Run("stalled_drainer_respects_deadline_and_cleans_up_without_leak", func(t *testing.T) {
+		res := &stalledDrainerResult{
+			ready:          make(chan struct{}),
+			drainerEntered: make(chan struct{}),
+			release:        make(chan struct{}),
+			err:            context.Canceled,
+		}
+		var streamCtx context.Context
+		st := &fakeStream{results: []appendResult{res}}
+		w := &Writer{
+			opts: WriterOptions{
+				Project:             "p",
+				Dataset:             "d",
+				Table:               "t",
+				MaxRequestBytes:     1000,
+				MaxInflightRequests: 2,
+			},
+			lifetimeCtx: context.Background(),
+			factory: func(ctx context.Context, _ ...managedwriter.WriterOption) (stream, error) {
+				streamCtx = ctx
+				return st, nil
+			},
+		}
+
+		// Time out the caller append so the writer hands ownership to an async
+		// drainer blocked in w.drainWG.
+		appendCtx, appendCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer appendCancel()
+		out := w.Append(appendCtx, [][]byte{{1}})
+		if out.Err == nil {
+			t.Fatal("expected caller append timeout")
+		}
+		if streamCtx == nil {
+			t.Fatal("stream factory was not invoked")
+		}
+		select {
+		case <-res.drainerEntered:
+		case <-time.After(time.Second):
+			t.Fatal("background drainer did not enter GetResult")
+		}
+
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer closeCancel()
+		start := time.Now()
+		err := w.CloseContext(closeCtx)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("CloseContext(100ms) = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("CloseContext(100ms) took %v, expected prompt return near 100ms", elapsed)
+		}
+		// Even after deadline expiry, stream lifecycle cancellation must have
+		// fired synchronously before CloseContext returned.
+		if streamCtx.Err() == nil {
+			t.Fatal("stream lifecycle context was not canceled before CloseContext returned")
+		}
+
+		// Unblock the stalled drainer and join completion so no goroutines leak.
+		close(res.release)
+		if err := w.Close(); err != nil {
+			t.Fatalf("follow-up Close() after unblock = %v, want nil", err)
+		}
+	})
+
+	t.Run("stalled_stream_close_respects_deadline_and_concurrent_waiter", func(t *testing.T) {
+		releaseClose := make(chan struct{})
+		closeEntered := make(chan struct{})
+		var bcs *blockingCloseStream
+		w := &Writer{
+			opts:        WriterOptions{Project: "p", Dataset: "d", Table: "t", MaxRequestBytes: 1000},
+			lifetimeCtx: context.Background(),
+			factory: func(ctx context.Context, _ ...managedwriter.WriterOption) (stream, error) {
+				bcs = &blockingCloseStream{
+					lifecycleCtx: ctx,
+					closeEntered: closeEntered,
+					releaseClose: releaseClose,
+				}
+				return bcs, nil
+			},
+		}
+
+		if out := w.Append(context.Background(), [][]byte{{1}}); out.Err != nil {
+			t.Fatalf("Append() = %v, want nil", out.Err)
+		}
+
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer closeCancel()
+		start := time.Now()
+		err := w.CloseContext(closeCtx)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("CloseContext(100ms) = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("CloseContext(100ms) took %v, expected prompt return near 100ms", elapsed)
+		}
+		select {
+		case <-closeEntered:
+		case <-time.After(time.Second):
+			t.Fatal("stream.Close() was not started")
+		}
+		if !bcs.lifecycleSeen.Load() {
+			t.Fatal("stream lifecycle context was not canceled before stream.Close()")
+		}
+
+		// A concurrent/subsequent caller with an already-canceled context must
+		// also return promptly without blocking.
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := w.CloseContext(canceledCtx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("second CloseContext(canceled) = %v, want context.Canceled", err)
+		}
+
+		close(releaseClose)
+		if err := w.Close(); err != nil {
+			t.Fatalf("follow-up Close() after unblock = %v, want nil", err)
+		}
+	})
+
+	t.Run("already_expired_context_still_cancels_stream_lifecycle", func(t *testing.T) {
+		releaseClose := make(chan struct{})
+		closeEntered := make(chan struct{})
+		var streamCtx context.Context
+		w := &Writer{
+			opts:        WriterOptions{Project: "p", Dataset: "d", Table: "t", MaxRequestBytes: 1000},
+			lifetimeCtx: context.Background(),
+			factory: func(ctx context.Context, _ ...managedwriter.WriterOption) (stream, error) {
+				streamCtx = ctx
+				return &blockingCloseStream{
+					lifecycleCtx: ctx,
+					closeEntered: closeEntered,
+					releaseClose: releaseClose,
+				}, nil
+			},
+		}
+		if out := w.Append(context.Background(), [][]byte{{1}}); out.Err != nil {
+			t.Fatalf("Append() = %v, want nil", out.Err)
+		}
+
+		expiredCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := w.CloseContext(expiredCtx)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("CloseContext(expired) = %v, want context.Canceled", err)
+		}
+		if streamCtx.Err() == nil {
+			t.Fatal("stream lifecycle context was not canceled synchronously on expired CloseContext")
+		}
+		select {
+		case <-closeEntered:
+		case <-time.After(time.Second):
+			t.Fatal("stream.Close() was not initiated on expired CloseContext")
+		}
+
+		close(releaseClose)
+		if err := w.Close(); err != nil {
+			t.Fatalf("follow-up Close() = %v, want nil", err)
+		}
+	})
+
+	t.Run("nil_context_and_normal_close_succeed", func(t *testing.T) {
+		w1 := newTestWriter(&fakeStream{results: []appendResult{fakeResult{}}})
+		if out := w1.Append(context.Background(), [][]byte{{1}}); out.Err != nil {
+			t.Fatalf("w1.Append() = %v", out.Err)
+		}
+		//nolint:staticcheck // SA1012: intentionally exercising nil-context normalization.
+		if err := w1.CloseContext(nil); err != nil {
+			t.Fatalf("w1.CloseContext(nil) = %v, want nil", err)
+		}
+
+		w2 := newTestWriter(&fakeStream{results: []appendResult{fakeResult{}}})
+		if out := w2.Append(context.Background(), [][]byte{{1}}); out.Err != nil {
+			t.Fatalf("w2.Append() = %v", out.Err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := w2.CloseContext(ctx); err != nil {
+			t.Fatalf("w2.CloseContext(5s) = %v, want nil", err)
+		}
+	})
+}
