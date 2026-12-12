@@ -62,6 +62,7 @@ Helm chart defaults (`deploy/helm/bigquery-otel-collector/values.yaml` and `temp
 
 - `goMemLimit: "400MiB"` injects `GOMEMLIMIT` below the default `512Mi` container memory limit (`resources.limits.memory`).
 - `startupProbe` (active when `healthCheck.enabled: true`) polls `httpGet` `/` on port `health` (`healthCheck.port`, default `13133`) with `initialDelaySeconds: 5`, `periodSeconds: 5`, and `failureThreshold: 12`, giving startup `auto_create` DDL up to 60s after the initial delay before liveness/readiness probes fail the pod.
+- `telemetry.metrics` (`enabled: true`, `port: 8888` by default) binds the Collector's internal Prometheus self-telemetry listener to `0.0.0.0:8888` inside the pod (overriding Collector `v0.166.0`'s `localhost:8888` default) and publishes port `8888` (`metrics`) on the Kubernetes `Service`.
 - Pod template annotation `checksum/config` hashes `configmap.yaml` so ConfigMap updates roll pods automatically.
 - `podSecurityContext.seccompProfile.type: RuntimeDefault` pairs with container `securityContext` (`runAsNonRoot: true`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`).
 
@@ -168,7 +169,18 @@ terraform -chdir=deploy/terraform state rm 'google_kms_crypto_key_iam_member.bq_
 
 For crash-replay durability, enable the `file_storage` extension:
 
-- **Helm (multi-replica / HPA `StatefulSet`)**: Set `persistentQueue.enabled: true`. Renders a `StatefulSet` with per-pod `volumeClaimTemplates` (`ReadWriteOnce` per pod ordinal) so replicas never contend on a shared claim or bbolt lock.
+- **Helm (multi-replica / HPA `StatefulSet`)**: Set `persistentQueue.enabled: true`. Fresh installs render a `StatefulSet` paired with a dedicated headless Service `<release>-headless` (`clusterIP: None`, labeled `app.kubernetes.io/component: headless`) as `spec.serviceName`, with per-pod `volumeClaimTemplates` (`ReadWriteOnce` per pod ordinal) so replicas never contend on a shared claim or bbolt lock.
+  - **Upgrading existing `v0.1.0`/`v0.2.0` StatefulSet releases (`spec.serviceName` is immutable)**:
+    1. *In-place upgrade*: Live `helm upgrade` preserves an existing StatefulSet's `spec.serviceName` (for example `<release>`) automatically via `lookup`, omitting the duplicate headless Service when `serviceName` equals `<release>`. For GitOps or offline `helm template` pipelines where `lookup` does not query the cluster, pass `--set persistentQueue.serviceName=<release>` explicitly.
+    2. *Optional one-time cutover to `<release>-headless`*: Delete only the StatefulSet controller object without stopping pods or deleting PVCs, then upgrade with `persistentQueue.serviceName: ""`:
+
+       ```bash
+       kubectl delete statefulset <release> --cascade=orphan -n <namespace>
+       helm upgrade <release> deploy/helm/bigquery-otel-collector -n <namespace> ...
+       ```
+
+       Running pods and their `file-storage-<release>-<n>` PVCs are adopted intact by the recreated StatefulSet.
+  - **Prometheus / `ServiceMonitor` scrape selector (avoid double-scraping)**: Both the primary ClusterIP Service (`app.kubernetes.io/component: collector`) and the StatefulSet headless Service (`app.kubernetes.io/component: headless`) select the same Collector pods and expose the `metrics` port. Filter `ServiceMonitor` / `PodMonitoring` / Prometheus Service selectors by `app.kubernetes.io/component: collector` so StatefulSet pods are never scraped twice (double-scraping inflates counter rates and can trigger excessive HPA scale-out when scale-down is disabled).
 - **Helm (single-replica `Deployment`)**: Set `persistence.enabled: true` (`templates/pvc.yaml`). Renders `strategy.type: Recreate` on the `Deployment` so config/image updates release the `ReadWriteOnce` claim and bbolt lock before starting the replacement pod. Mutually exclusive with `persistentQueue.enabled: true`, `autoscaling.enabled: true`, and `replicaCount > 1` (enforced by Helm `fail` guards).
 - **Cloud Run**: Not supported (stateless).
 - **Docker Compose**: Uncomment the `file_storage` extension in the example
