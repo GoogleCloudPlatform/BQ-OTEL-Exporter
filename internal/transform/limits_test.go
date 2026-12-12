@@ -4,10 +4,13 @@
 package transform
 
 import (
+	"context"
+	"strings"
 	"testing"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
@@ -249,6 +252,343 @@ func TestLogViolationPathNamesTheColumn(t *testing.T) {
 			_, rejects := LogRows(ld, Options{Limits: tightLimits()})
 			if len(rejects) != 1 || rejects[0].FieldPath != want {
 				t.Fatalf("rejections = %+v, want field path %q", rejects, want)
+			}
+		})
+	}
+}
+
+type panicOffloader struct {
+	calls int
+}
+
+func (p *panicOffloader) OffloadSpan(_ context.Context, _ ptrace.Span, _ pcommon.Resource, _ pcommon.InstrumentationScope) ([]PayloadRef, error) {
+	p.calls++
+	return nil, nil
+}
+
+func (p *panicOffloader) OffloadLog(_ context.Context, _ plog.LogRecord, _ pcommon.Resource, _ pcommon.InstrumentationScope) ([]PayloadRef, error) {
+	p.calls++
+	return nil, nil
+}
+
+func TestTopLevelSpanStringMaxValueBytes(t *testing.T) {
+	const limit = 16
+	atLimit := strings.Repeat("a", limit)
+	overLimit := strings.Repeat("a", limit+1)
+
+	cases := []struct {
+		name      string
+		wantPath  string
+		setString func(ptrace.Span, string)
+	}{
+		{
+			name:     "span_name",
+			wantPath: "name",
+			setString: func(s ptrace.Span, v string) {
+				s.SetName(v)
+			},
+		},
+		{
+			name:     "span_status_message",
+			wantPath: "status.message",
+			setString: func(s ptrace.Span, v string) {
+				s.Status().SetMessage(v)
+			},
+		},
+		{
+			name:     "span_event_name",
+			wantPath: "events.name",
+			setString: func(s ptrace.Span, v string) {
+				ev := s.Events().AppendEmpty()
+				ev.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+				ev.SetName(v)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lim := DefaultLimits()
+			lim.MaxValueBytes = limit
+
+			// Boundary: exact limit passes.
+			tdOK := ptrace.NewTraces()
+			sOK := validSpan(tdOK.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty())
+			tc.setString(sOK, atLimit)
+			rows, rejects := SpanRows(tdOK, Options{Limits: lim})
+			if len(rows) != 1 || len(rejects) != 0 {
+				t.Fatalf("at-limit %s: rows=%d rejects=%+v, want 1 row, 0 rejects", tc.name, len(rows), rejects)
+			}
+
+			// One byte over limit: rejected with ReasonValueSize and exact path,
+			// and fails pre-offload without invoking PayloadOffloader.
+			tdBad := ptrace.NewTraces()
+			sBad := validSpan(tdBad.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty())
+			tc.setString(sBad, overLimit)
+			sBad.Attributes().PutStr("large_attr", strings.Repeat("z", 1024))
+			off := &panicOffloader{}
+			rows, rejects = SpanRows(tdBad, Options{Limits: lim, PayloadOffloader: off})
+			if len(rows) != 0 || len(rejects) != 1 {
+				t.Fatalf("over-limit %s: rows=%d rejects=%+v, want 0 rows, 1 reject", tc.name, len(rows), rejects)
+			}
+			wantRej := Rejection{
+				Index:     0,
+				Reason:    ReasonValueSize,
+				FieldPath: tc.wantPath,
+				Limit:     limit,
+				Actual:    limit + 1,
+			}
+			if rejects[0] != wantRej {
+				t.Fatalf("over-limit %s rejection = %+v, want %+v", tc.name, rejects[0], wantRej)
+			}
+			if off.calls != 0 {
+				t.Fatalf("over-limit %s invoked PayloadOffloader %d times, want 0 (pre-offload rejection)", tc.name, off.calls)
+			}
+
+			// Quarantine row captures VALUE_SIZE and field path cleanly.
+			qRows := SpanQuarantineRows(tdBad, []QuarantineEntry{{Rejection: rejects[0]}}, Options{Limits: lim})
+			if len(qRows) != 1 || qRows[0]["error_code"] != strings.ToUpper(string(ReasonValueSize)) {
+				t.Fatalf("quarantine rows = %+v, want 1 row with error_code=%q", qRows, strings.ToUpper(string(ReasonValueSize)))
+			}
+			if msg, _ := qRows[0]["error_message"].(string); !strings.Contains(msg, tc.wantPath) {
+				t.Fatalf("quarantine error_message = %q, want substring %q", msg, tc.wantPath)
+			}
+
+			// MaxValueBytes == 0 disables the check.
+			limDisabled := DefaultLimits()
+			limDisabled.MaxValueBytes = 0
+			rows, rejects = SpanRows(tdBad, Options{Limits: limDisabled})
+			if len(rows) != 1 || len(rejects) != 0 {
+				t.Fatalf("MaxValueBytes=0 %s: rows=%d rejects=%+v, want 1 row, 0 rejects", tc.name, len(rows), rejects)
+			}
+		})
+	}
+}
+
+func newValidGaugeMetric(name, desc, unit string) pmetric.Metrics {
+	md := pmetric.NewMetrics()
+	m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	m.SetName(name)
+	m.SetDescription(desc)
+	m.SetUnit(unit)
+	dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+	dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+	dp.SetDoubleValue(1.5)
+	return md
+}
+
+func TestMetricTopStringMaxValueBytes(t *testing.T) {
+	const limit = 16
+	atLimit := strings.Repeat("m", limit)
+	overLimit := strings.Repeat("m", limit+1)
+
+	cases := []struct {
+		name     string
+		wantPath string
+		build    func(string) pmetric.Metrics
+	}{
+		{
+			name:     "metric_name",
+			wantPath: "metric_name",
+			build:    func(v string) pmetric.Metrics { return newValidGaugeMetric(v, "ok", "1") },
+		},
+		{
+			name:     "metric_description",
+			wantPath: "metric_description",
+			build:    func(v string) pmetric.Metrics { return newValidGaugeMetric("ok", v, "1") },
+		},
+		{
+			name:     "metric_unit",
+			wantPath: "metric_unit",
+			build:    func(v string) pmetric.Metrics { return newValidGaugeMetric("ok", "ok", v) },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lim := DefaultLimits()
+			lim.MaxValueBytes = limit
+
+			// Boundary: exact limit passes.
+			rows, rejects := MetricRows(tc.build(atLimit), Options{Limits: lim})
+			if len(rows) != 1 || len(rejects) != 0 {
+				t.Fatalf("at-limit %s: rows=%d rejects=%+v, want 1 row, 0 rejects", tc.name, len(rows), rejects)
+			}
+
+			// Over limit: rejected with ReasonValueSize and exact path.
+			mdBad := tc.build(overLimit)
+			rows, rejects = MetricRows(mdBad, Options{Limits: lim})
+			if len(rows) != 0 || len(rejects) != 1 {
+				t.Fatalf("over-limit %s: rows=%d rejects=%+v, want 0 rows, 1 reject", tc.name, len(rows), rejects)
+			}
+			wantRej := Rejection{
+				Index:     0,
+				Reason:    ReasonValueSize,
+				FieldPath: tc.wantPath,
+				Limit:     limit,
+				Actual:    limit + 1,
+			}
+			if rejects[0] != wantRej {
+				t.Fatalf("over-limit %s rejection = %+v, want %+v", tc.name, rejects[0], wantRej)
+			}
+
+			// Quarantine row captures VALUE_SIZE and field path.
+			qRows := MetricQuarantineRows(mdBad, []QuarantineEntry{{Rejection: rejects[0]}}, Options{Limits: lim})
+			if len(qRows) != 1 || qRows[0]["error_code"] != strings.ToUpper(string(ReasonValueSize)) {
+				t.Fatalf("quarantine rows = %+v, want 1 row with error_code=%q", qRows, strings.ToUpper(string(ReasonValueSize)))
+			}
+			if msg, _ := qRows[0]["error_message"].(string); !strings.Contains(msg, tc.wantPath) {
+				t.Fatalf("quarantine error_message = %q, want substring %q", msg, tc.wantPath)
+			}
+
+			// MaxValueBytes == 0 disables the check.
+			limDisabled := DefaultLimits()
+			limDisabled.MaxValueBytes = 0
+			rows, rejects = MetricRows(mdBad, Options{Limits: limDisabled})
+			if len(rows) != 1 || len(rejects) != 0 {
+				t.Fatalf("MaxValueBytes=0 %s: rows=%d rejects=%+v, want 1 row, 0 rejects", tc.name, len(rows), rejects)
+			}
+		})
+	}
+}
+
+func TestMetricCollectionSizeLimits(t *testing.T) {
+	const limit = 3
+
+	buildHist := func(boundsN, countsN int, noVal bool) pmetric.Metrics {
+		md := pmetric.NewMetrics()
+		m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("req.duration")
+		dp := m.SetEmptyHistogram().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		if noVal {
+			dp.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+		}
+		dp.SetCount(1)
+		bounds := make([]float64, boundsN)
+		for i := range bounds {
+			bounds[i] = float64(i + 1)
+		}
+		dp.ExplicitBounds().FromRaw(bounds)
+		counts := make([]uint64, countsN)
+		dp.BucketCounts().FromRaw(counts)
+		return md
+	}
+
+	buildExpHist := func(posN, negN int, noVal bool) pmetric.Metrics {
+		md := pmetric.NewMetrics()
+		m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("req.exp_duration")
+		dp := m.SetEmptyExponentialHistogram().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		if noVal {
+			dp.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+		}
+		dp.SetCount(1)
+		dp.Positive().BucketCounts().FromRaw(make([]uint64, posN))
+		dp.Negative().BucketCounts().FromRaw(make([]uint64, negN))
+		return md
+	}
+
+	buildSummary := func(quantilesN int, noVal bool) pmetric.Metrics {
+		md := pmetric.NewMetrics()
+		m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("req.summary")
+		dp := m.SetEmptySummary().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		if noVal {
+			dp.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+		}
+		dp.SetCount(1)
+		for i := 0; i < quantilesN; i++ {
+			qv := dp.QuantileValues().AppendEmpty()
+			qv.SetQuantile(float64(i) / float64(max(quantilesN, 1)))
+			qv.SetValue(float64(i))
+		}
+		return md
+	}
+
+	cases := []struct {
+		name     string
+		wantPath string
+		build    func(n int, noVal bool) pmetric.Metrics
+	}{
+		{
+			name:     "histogram_explicit_bounds",
+			wantPath: "explicit_bounds",
+			build:    func(n int, noVal bool) pmetric.Metrics { return buildHist(n, 1, noVal) },
+		},
+		{
+			name:     "histogram_bucket_counts",
+			wantPath: "bucket_counts",
+			build:    func(n int, noVal bool) pmetric.Metrics { return buildHist(1, n, noVal) },
+		},
+		{
+			name:     "exp_histogram_positive_bucket_counts",
+			wantPath: "exp_positive.bucket_counts",
+			build:    func(n int, noVal bool) pmetric.Metrics { return buildExpHist(n, 1, noVal) },
+		},
+		{
+			name:     "exp_histogram_negative_bucket_counts",
+			wantPath: "exp_negative.bucket_counts",
+			build:    func(n int, noVal bool) pmetric.Metrics { return buildExpHist(1, n, noVal) },
+		},
+		{
+			name:     "summary_quantiles",
+			wantPath: "summary_quantiles",
+			build:    buildSummary,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lim := DefaultLimits()
+			lim.MaxCollectionSize = limit
+
+			// Boundary: exact limit passes.
+			rows, rejects := MetricRows(tc.build(limit, false), Options{Limits: lim})
+			if len(rows) != 1 || len(rejects) != 0 {
+				t.Fatalf("at-limit %s: rows=%d rejects=%+v, want 1 row, 0 rejects", tc.name, len(rows), rejects)
+			}
+
+			// One element over limit: rejected with ReasonCollectionSize and exact path.
+			mdBad := tc.build(limit+1, false)
+			rows, rejects = MetricRows(mdBad, Options{Limits: lim})
+			if len(rows) != 0 || len(rejects) != 1 {
+				t.Fatalf("over-limit %s: rows=%d rejects=%+v, want 0 rows, 1 reject", tc.name, len(rows), rejects)
+			}
+			wantRej := Rejection{
+				Index:     0,
+				Reason:    ReasonCollectionSize,
+				FieldPath: tc.wantPath,
+				Limit:     limit,
+				Actual:    limit + 1,
+			}
+			if rejects[0] != wantRej {
+				t.Fatalf("over-limit %s rejection = %+v, want %+v", tc.name, rejects[0], wantRej)
+			}
+
+			// Quarantine row captures COLLECTION_SIZE and field path.
+			qRows := MetricQuarantineRows(mdBad, []QuarantineEntry{{Rejection: rejects[0]}}, Options{Limits: lim})
+			if len(qRows) != 1 || qRows[0]["error_code"] != strings.ToUpper(string(ReasonCollectionSize)) {
+				t.Fatalf("quarantine rows = %+v, want 1 row with error_code=%q", qRows, strings.ToUpper(string(ReasonCollectionSize)))
+			}
+			if msg, _ := qRows[0]["error_message"].(string); !strings.Contains(msg, tc.wantPath) {
+				t.Fatalf("quarantine error_message = %q, want substring %q", msg, tc.wantPath)
+			}
+
+			// NoRecordedValue points omit bucket/quantile fields and remain accepted.
+			rows, rejects = MetricRows(tc.build(limit+1, true), Options{Limits: lim})
+			if len(rows) != 1 || len(rejects) != 0 {
+				t.Fatalf("NoRecordedValue %s: rows=%d rejects=%+v, want 1 row, 0 rejects", tc.name, len(rows), rejects)
+			}
+
+			// MaxCollectionSize == 0 disables the check.
+			limDisabled := DefaultLimits()
+			limDisabled.MaxCollectionSize = 0
+			rows, rejects = MetricRows(mdBad, Options{Limits: limDisabled})
+			if len(rows) != 1 || len(rejects) != 0 {
+				t.Fatalf("MaxCollectionSize=0 %s: rows=%d rejects=%+v, want 1 row, 0 rejects", tc.name, len(rows), rejects)
 			}
 		})
 	}

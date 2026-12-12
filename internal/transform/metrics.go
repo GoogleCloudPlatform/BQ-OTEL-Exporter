@@ -76,7 +76,9 @@ func MetricRows(md pmetric.Metrics, opts Options) ([]Row, []Rejection) {
 					name:    sanitize(m.Name()),
 					rawName: m.Name(),
 					desc:    sanitize(m.Description()),
+					rawDesc: m.Description(),
 					unit:    sanitize(m.Unit()),
+					rawUnit: m.Unit(),
 					meta:    otlpjson.EncodePlainMap(m.Metadata()),
 					hasMeta: m.Metadata().Len() > 0,
 					rawMeta: m.Metadata(),
@@ -162,7 +164,9 @@ type metricDescriptor struct {
 	name        string
 	rawName     string
 	desc        string
+	rawDesc     string
 	unit        string
+	rawUnit     string
 	metricType  string
 	temporality string
 	monotonic   *bool
@@ -205,6 +209,15 @@ func checkCommonPoint(
 		return &Violation{Reason: ReasonTimestampOverflow, FieldPath: "time_unix_nano"}
 	case overflowsInt64(startTS):
 		return &Violation{Reason: ReasonTimestampOverflow, FieldPath: "start_time_unix_nano"}
+	}
+	if bad := l.checkStringBytes(desc.rawName, "metric_name"); bad != nil {
+		return bad
+	}
+	if bad := l.checkStringBytes(desc.rawDesc, "metric_description"); bad != nil {
+		return bad
+	}
+	if bad := l.checkStringBytes(desc.rawUnit, "metric_unit"); bad != nil {
+		return bad
 	}
 	if bad := l.checkMap(resource.Attributes(), "resource.attributes"); bad != nil {
 		return bad
@@ -258,6 +271,12 @@ func checkHistogramPoint(
 	if dp.Count() > math.MaxInt64 {
 		return &Violation{Reason: ReasonSerialization, FieldPath: "count"}
 	}
+	if bad := l.checkCollectionLen(dp.ExplicitBounds().Len(), "explicit_bounds"); bad != nil {
+		return bad
+	}
+	if bad := l.checkCollectionLen(dp.BucketCounts().Len(), "bucket_counts"); bad != nil {
+		return bad
+	}
 	for _, c := range dp.BucketCounts().All() {
 		if c > math.MaxInt64 {
 			return &Violation{Reason: ReasonSerialization, FieldPath: "bucket_counts"}
@@ -284,6 +303,12 @@ func checkExpHistogramPoint(
 	}
 	if dp.ZeroCount() > math.MaxInt64 {
 		return &Violation{Reason: ReasonSerialization, FieldPath: "exp_zero_count"}
+	}
+	if bad := l.checkCollectionLen(dp.Positive().BucketCounts().Len(), "exp_positive.bucket_counts"); bad != nil {
+		return bad
+	}
+	if bad := l.checkCollectionLen(dp.Negative().BucketCounts().Len(), "exp_negative.bucket_counts"); bad != nil {
+		return bad
 	}
 	for _, c := range dp.Positive().BucketCounts().All() {
 		if c > math.MaxInt64 {
@@ -313,6 +338,9 @@ func checkSummaryPoint(
 	}
 	if dp.Count() > math.MaxInt64 {
 		return &Violation{Reason: ReasonSerialization, FieldPath: "count"}
+	}
+	if bad := l.checkCollectionLen(dp.QuantileValues().Len(), "summary_quantiles"); bad != nil {
+		return bad
 	}
 	return nil
 }
