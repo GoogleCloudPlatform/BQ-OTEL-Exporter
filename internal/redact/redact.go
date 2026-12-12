@@ -138,7 +138,9 @@ type Config struct {
 	// DefaultMaskReplacement.
 	MaskReplacement string
 	// RedactLogBody applies value patterns (and, for map bodies, key
-	// matching) to plog.LogRecord.Body as well as to attributes.
+	// matching) to plog.LogRecord.Body as well as to attributes. Regardless of
+	// this flag, values in plog.LogRecord.Body nested beyond MaxNestingDepth
+	// are still scrubbed to MaskReplacement without recursing deeper.
 	RedactLogBody bool
 	// MaxNestingDepth bounds recursive map/slice traversal during redaction,
 	// using the same depth model as transform.Limits.MaxNestingDepth (depth 1
@@ -245,7 +247,7 @@ func New(cfg Config) (*Redactor, error) {
 			r.globs = append(r.globs, k)
 		}
 	}
-	if len(r.exact) == 0 && len(r.suffixes) == 0 && len(r.prefixes) == 0 && len(r.globs) == 0 && r.valuePattern == nil {
+	if len(r.exact) == 0 && len(r.suffixes) == 0 && len(r.prefixes) == 0 && len(r.globs) == 0 && r.valuePattern == nil && cfg.MaxNestingDepth <= 0 {
 		return nil, errors.New("redaction has no blocked keys and no value patterns")
 	}
 	return r, nil
@@ -329,7 +331,14 @@ func (r *Redactor) report(c counts) {
 
 func (r *Redactor) isNoOp() bool {
 	return r == nil ||
-		(len(r.exact) == 0 && len(r.suffixes) == 0 && len(r.prefixes) == 0 && len(r.globs) == 0 && r.valuePattern == nil)
+		(len(r.exact) == 0 && len(r.suffixes) == 0 && len(r.prefixes) == 0 && len(r.globs) == 0 && r.valuePattern == nil && r.maxNestingDepth <= 0)
+}
+
+func (r *Redactor) maskText() string {
+	if r == nil || r.mask == "" {
+		return DefaultMaskReplacement
+	}
+	return r.mask
 }
 
 func (r *Redactor) maxDepth() int {
@@ -345,45 +354,159 @@ func (r *Redactor) MaxNestingDepth() int {
 }
 
 // Traces returns td unchanged when nothing in it matches, and otherwise a
-// redacted deep copy. The input is never mutated.
+// depth-bounded redacted deep copy. The input is never mutated.
 func (r *Redactor) Traces(td ptrace.Traces) ptrace.Traces {
 	if r.isNoOp() || !r.walkTraces(td, false, nil) {
 		return td
 	}
 	out := ptrace.NewTraces()
-	td.CopyTo(out)
 	var c counts
-	r.walkTraces(out, true, &c)
+	r.copyTraces(out, td, &c)
 	r.report(c)
 	return out
 }
 
 // Logs returns ld unchanged when nothing in it matches, and otherwise a
-// redacted deep copy. The input is never mutated.
+// depth-bounded redacted deep copy. The input is never mutated.
 func (r *Redactor) Logs(ld plog.Logs) plog.Logs {
 	if r.isNoOp() || !r.walkLogs(ld, false, nil) {
 		return ld
 	}
 	out := plog.NewLogs()
-	ld.CopyTo(out)
 	var c counts
-	r.walkLogs(out, true, &c)
+	r.copyLogs(out, ld, &c)
 	r.report(c)
 	return out
 }
 
 // Metrics returns md unchanged when nothing in it matches, and otherwise a
-// redacted deep copy. The input is never mutated.
+// depth-bounded redacted deep copy. The input is never mutated.
 func (r *Redactor) Metrics(md pmetric.Metrics) pmetric.Metrics {
 	if r.isNoOp() || !r.walkMetrics(md, false, nil) {
 		return md
 	}
 	out := pmetric.NewMetrics()
-	md.CopyTo(out)
 	var c counts
-	r.walkMetrics(out, true, &c)
+	r.copyMetrics(out, md, &c)
 	r.report(c)
 	return out
+}
+
+// CloneLogs returns ld unchanged when nothing matches, and otherwise a
+// depth-bounded redacted copy without calling OnRedact. It is meant for
+// secondary passes such as retry-peer fingerprinting whose matches were
+// already counted by Logs.
+func (r *Redactor) CloneLogs(ld plog.Logs) plog.Logs {
+	if r.isNoOp() || !r.walkLogs(ld, false, nil) {
+		return ld
+	}
+	out := plog.NewLogs()
+	r.copyLogs(out, ld, nil)
+	return out
+}
+
+// CloneMetrics is CloneLogs for metrics.
+func (r *Redactor) CloneMetrics(md pmetric.Metrics) pmetric.Metrics {
+	if r.isNoOp() || !r.walkMetrics(md, false, nil) {
+		return md
+	}
+	out := pmetric.NewMetrics()
+	r.copyMetrics(out, md, nil)
+	return out
+}
+
+// CopyResource copies src into dst while redacting and depth-capping its
+// attributes in a single bounded pass, without calling OnRedact. When r is nil
+// or a no-op, it falls back to src.CopyTo(dst).
+func (r *Redactor) CopyResource(dst, src pcommon.Resource) {
+	if r.isNoOp() {
+		src.CopyTo(dst)
+		return
+	}
+	r.copyResource(dst, src, nil)
+}
+
+// CopyScope copies src into dst while redacting and depth-capping its
+// attributes in a single bounded pass, without calling OnRedact. When r is nil
+// or a no-op, it falls back to src.CopyTo(dst).
+func (r *Redactor) CopyScope(dst, src pcommon.InstrumentationScope) {
+	if r.isNoOp() {
+		src.CopyTo(dst)
+		return
+	}
+	r.copyScope(dst, src, nil)
+}
+
+// CopyMap copies src into dst while redacting and depth-capping entries in a
+// single bounded pass, without calling OnRedact. When r is nil or a no-op, it
+// falls back to src.CopyTo(dst).
+func (r *Redactor) CopyMap(dst, src pcommon.Map) {
+	if r.isNoOp() {
+		src.CopyTo(dst)
+		return
+	}
+	r.copyMapRedacted(dst, src, 1, true, nil)
+}
+
+// CopySpan copies src into dst while redacting and depth-capping span, event,
+// and link attributes in a single bounded pass, without calling OnRedact. When
+// r is nil or a no-op, it falls back to src.CopyTo(dst).
+func (r *Redactor) CopySpan(dst, src ptrace.Span) {
+	if r.isNoOp() {
+		src.CopyTo(dst)
+		return
+	}
+	r.copySpan(dst, src, nil)
+}
+
+// CopyLogRecord copies src into dst while redacting and depth-capping its
+// attributes and body in a single bounded pass, without calling OnRedact. When
+// r is nil or a no-op, it falls back to src.CopyTo(dst).
+func (r *Redactor) CopyLogRecord(dst, src plog.LogRecord) {
+	if r.isNoOp() {
+		src.CopyTo(dst)
+		return
+	}
+	r.copyLogRecord(dst, src, nil)
+}
+
+// CopyNumberDataPoint copies src into dst while redacting and depth-capping
+// data-point and exemplar attributes in a single bounded pass, without calling
+// OnRedact. When r is nil or a no-op, it falls back to src.CopyTo(dst).
+func (r *Redactor) CopyNumberDataPoint(dst, src pmetric.NumberDataPoint) {
+	if r.isNoOp() {
+		src.CopyTo(dst)
+		return
+	}
+	r.copyNumberDataPoint(dst, src, nil)
+}
+
+// CopyHistogramDataPoint is CopyNumberDataPoint for histogram data points.
+func (r *Redactor) CopyHistogramDataPoint(dst, src pmetric.HistogramDataPoint) {
+	if r.isNoOp() {
+		src.CopyTo(dst)
+		return
+	}
+	r.copyHistogramDataPoint(dst, src, nil)
+}
+
+// CopyExponentialHistogramDataPoint is CopyNumberDataPoint for exponential
+// histogram data points.
+func (r *Redactor) CopyExponentialHistogramDataPoint(dst, src pmetric.ExponentialHistogramDataPoint) {
+	if r.isNoOp() {
+		src.CopyTo(dst)
+		return
+	}
+	r.copyExponentialHistogramDataPoint(dst, src, nil)
+}
+
+// CopySummaryDataPoint is CopyNumberDataPoint for summary data points.
+func (r *Redactor) CopySummaryDataPoint(dst, src pmetric.SummaryDataPoint) {
+	if r.isNoOp() {
+		src.CopyTo(dst)
+		return
+	}
+	r.copySummaryDataPoint(dst, src, nil)
 }
 
 // RedactTraces redacts td in place and returns how many keys and values were
@@ -510,7 +633,7 @@ func (r *Redactor) walkLogs(ld plog.Logs, apply bool, c *counts) (hit bool) {
 					}
 					hit = true
 				}
-				if r.logBody && r.walkValue(lr.Body(), apply, c) {
+				if r.walkValueAtDepth(lr.Body(), 1, r.logBody, apply, c) {
 					if !apply {
 						return true
 					}
@@ -613,18 +736,21 @@ func (r *Redactor) walkMetric(m pmetric.Metric, apply bool, c *counts) (hit bool
 // whatever its type, so a nested map under a blocked key is not descended
 // into. Other values are scanned for value patterns up to r.maxDepth().
 func (r *Redactor) walkMap(m pcommon.Map, apply bool, c *counts) bool {
-	return r.walkMapAtDepth(m, 1, apply, c)
+	return r.walkMapAtDepth(m, 1, true, apply, c)
 }
 
-func (r *Redactor) walkMapAtDepth(m pcommon.Map, valueDepth int, apply bool, c *counts) (hit bool) {
+func (r *Redactor) walkMapAtDepth(m pcommon.Map, valueDepth int, redactContent, apply bool, c *counts) (hit bool) {
 	maxDepth := r.maxDepth()
+	mask := r.maskText()
 	for k, v := range m.All() {
-		if r.KeyBlocked(k) {
+		if redactContent && r.KeyBlocked(k) {
 			if !apply {
 				return true
 			}
-			v.SetStr(r.mask)
-			c.keys++
+			v.SetStr(mask)
+			if c != nil {
+				c.keys++
+			}
 			hit = true
 			continue
 		}
@@ -632,12 +758,14 @@ func (r *Redactor) walkMapAtDepth(m pcommon.Map, valueDepth int, apply bool, c *
 			if !apply {
 				return true
 			}
-			v.SetStr(r.mask)
-			c.values++
+			v.SetStr(mask)
+			if c != nil {
+				c.values++
+			}
 			hit = true
 			continue
 		}
-		if r.walkValueAtDepth(v, valueDepth, apply, c) {
+		if r.walkValueAtDepth(v, valueDepth, redactContent, apply, c) {
 			if !apply {
 				return true
 			}
@@ -647,22 +775,20 @@ func (r *Redactor) walkMapAtDepth(m pcommon.Map, valueDepth int, apply bool, c *
 	return hit
 }
 
-func (r *Redactor) walkValue(v pcommon.Value, apply bool, c *counts) bool {
-	return r.walkValueAtDepth(v, 1, apply, c)
-}
-
-func (r *Redactor) walkValueAtDepth(v pcommon.Value, depth int, apply bool, c *counts) (hit bool) {
+func (r *Redactor) walkValueAtDepth(v pcommon.Value, depth int, redactContent, apply bool, c *counts) (hit bool) {
 	if depth > r.maxDepth() {
 		if !apply {
 			return true
 		}
-		v.SetStr(r.mask)
-		c.values++
+		v.SetStr(r.maskText())
+		if c != nil {
+			c.values++
+		}
 		return true
 	}
 	switch v.Type() {
 	case pcommon.ValueTypeStr:
-		if r.valuePattern == nil {
+		if !redactContent || r.valuePattern == nil {
 			return false
 		}
 		s := v.Str()
@@ -670,18 +796,20 @@ func (r *Redactor) walkValueAtDepth(v pcommon.Value, depth int, apply bool, c *c
 			return r.valuePattern.MatchString(s)
 		}
 		// Literal replacement: a mask such as "$1" must not expand.
-		out := r.valuePattern.ReplaceAllLiteralString(s, r.mask)
+		out := r.valuePattern.ReplaceAllLiteralString(s, r.maskText())
 		if out == s {
 			return false
 		}
 		v.SetStr(out)
-		c.values++
+		if c != nil {
+			c.values++
+		}
 		return true
 	case pcommon.ValueTypeMap:
-		return r.walkMapAtDepth(v.Map(), depth+1, apply, c)
+		return r.walkMapAtDepth(v.Map(), depth+1, redactContent, apply, c)
 	case pcommon.ValueTypeSlice:
 		for _, el := range v.Slice().All() {
-			if r.walkValueAtDepth(el, depth+1, apply, c) {
+			if r.walkValueAtDepth(el, depth+1, redactContent, apply, c) {
 				if !apply {
 					return true
 				}
@@ -693,4 +821,353 @@ func (r *Redactor) walkValueAtDepth(v pcommon.Value, depth int, apply bool, c *c
 	// Ints, doubles, bools, bytes, and empty values are never scanned: byte
 	// payloads are opaque and the others cannot carry a secret string.
 	return false
+}
+
+// Single-pass depth-bounded copy-and-redact helpers. Unlike pdata's recursive
+// CopyTo, these stop at r.maxDepth()+1 and mask blocked keys and over-depth
+// subtrees without recursing into or copying deeper nodes.
+
+func (r *Redactor) copyTraces(dst, src ptrace.Traces, c *counts) {
+	srcRS := src.ResourceSpans()
+	dstRS := dst.ResourceSpans()
+	dstRS.EnsureCapacity(srcRS.Len())
+	for _, rs := range srcRS.All() {
+		drs := dstRS.AppendEmpty()
+		r.copyResource(drs.Resource(), rs.Resource(), c)
+		drs.SetSchemaUrl(rs.SchemaUrl())
+		srcSS := rs.ScopeSpans()
+		dstSS := drs.ScopeSpans()
+		dstSS.EnsureCapacity(srcSS.Len())
+		for _, ss := range srcSS.All() {
+			dss := dstSS.AppendEmpty()
+			r.copyScope(dss.Scope(), ss.Scope(), c)
+			dss.SetSchemaUrl(ss.SchemaUrl())
+			srcSpans := ss.Spans()
+			dstSpans := dss.Spans()
+			dstSpans.EnsureCapacity(srcSpans.Len())
+			for _, sp := range srcSpans.All() {
+				r.copySpan(dstSpans.AppendEmpty(), sp, c)
+			}
+		}
+	}
+}
+
+func (r *Redactor) copyLogs(dst, src plog.Logs, c *counts) {
+	srcRL := src.ResourceLogs()
+	dstRL := dst.ResourceLogs()
+	dstRL.EnsureCapacity(srcRL.Len())
+	for _, rl := range srcRL.All() {
+		drl := dstRL.AppendEmpty()
+		r.copyResource(drl.Resource(), rl.Resource(), c)
+		drl.SetSchemaUrl(rl.SchemaUrl())
+		srcSL := rl.ScopeLogs()
+		dstSL := drl.ScopeLogs()
+		dstSL.EnsureCapacity(srcSL.Len())
+		for _, sl := range srcSL.All() {
+			dsl := dstSL.AppendEmpty()
+			r.copyScope(dsl.Scope(), sl.Scope(), c)
+			dsl.SetSchemaUrl(sl.SchemaUrl())
+			srcLRs := sl.LogRecords()
+			dstLRs := dsl.LogRecords()
+			dstLRs.EnsureCapacity(srcLRs.Len())
+			for _, lr := range srcLRs.All() {
+				r.copyLogRecord(dstLRs.AppendEmpty(), lr, c)
+			}
+		}
+	}
+}
+
+func (r *Redactor) copyMetrics(dst, src pmetric.Metrics, c *counts) {
+	srcRM := src.ResourceMetrics()
+	dstRM := dst.ResourceMetrics()
+	dstRM.EnsureCapacity(srcRM.Len())
+	for _, rm := range srcRM.All() {
+		drm := dstRM.AppendEmpty()
+		r.copyResource(drm.Resource(), rm.Resource(), c)
+		drm.SetSchemaUrl(rm.SchemaUrl())
+		srcSM := rm.ScopeMetrics()
+		dstSM := drm.ScopeMetrics()
+		dstSM.EnsureCapacity(srcSM.Len())
+		for _, sm := range srcSM.All() {
+			dsm := dstSM.AppendEmpty()
+			r.copyScope(dsm.Scope(), sm.Scope(), c)
+			dsm.SetSchemaUrl(sm.SchemaUrl())
+			srcMs := sm.Metrics()
+			dstMs := dsm.Metrics()
+			dstMs.EnsureCapacity(srcMs.Len())
+			for _, m := range srcMs.All() {
+				r.copyMetric(dstMs.AppendEmpty(), m, c)
+			}
+		}
+	}
+}
+
+func (r *Redactor) copyResource(dst, src pcommon.Resource, c *counts) {
+	dst.SetDroppedAttributesCount(src.DroppedAttributesCount())
+	r.copyMapRedacted(dst.Attributes(), src.Attributes(), 1, true, c)
+}
+
+func (r *Redactor) copyScope(dst, src pcommon.InstrumentationScope, c *counts) {
+	dst.SetName(src.Name())
+	dst.SetVersion(src.Version())
+	dst.SetDroppedAttributesCount(src.DroppedAttributesCount())
+	r.copyMapRedacted(dst.Attributes(), src.Attributes(), 1, true, c)
+}
+
+func (r *Redactor) copySpan(dst, src ptrace.Span, c *counts) {
+	dst.SetTraceID(src.TraceID())
+	dst.SetSpanID(src.SpanID())
+	dst.TraceState().FromRaw(src.TraceState().AsRaw())
+	dst.SetParentSpanID(src.ParentSpanID())
+	dst.SetFlags(src.Flags())
+	dst.SetName(src.Name())
+	dst.SetKind(src.Kind())
+	dst.SetStartTimestamp(src.StartTimestamp())
+	dst.SetEndTimestamp(src.EndTimestamp())
+	r.copyMapRedacted(dst.Attributes(), src.Attributes(), 1, true, c)
+	dst.SetDroppedAttributesCount(src.DroppedAttributesCount())
+	srcEvents := src.Events()
+	dstEvents := dst.Events()
+	dstEvents.EnsureCapacity(srcEvents.Len())
+	for _, ev := range srcEvents.All() {
+		dev := dstEvents.AppendEmpty()
+		dev.SetTimestamp(ev.Timestamp())
+		dev.SetName(ev.Name())
+		r.copyMapRedacted(dev.Attributes(), ev.Attributes(), 1, true, c)
+		dev.SetDroppedAttributesCount(ev.DroppedAttributesCount())
+	}
+	dst.SetDroppedEventsCount(src.DroppedEventsCount())
+	srcLinks := src.Links()
+	dstLinks := dst.Links()
+	dstLinks.EnsureCapacity(srcLinks.Len())
+	for _, ln := range srcLinks.All() {
+		dln := dstLinks.AppendEmpty()
+		dln.SetTraceID(ln.TraceID())
+		dln.SetSpanID(ln.SpanID())
+		dln.TraceState().FromRaw(ln.TraceState().AsRaw())
+		r.copyMapRedacted(dln.Attributes(), ln.Attributes(), 1, true, c)
+		dln.SetDroppedAttributesCount(ln.DroppedAttributesCount())
+		dln.SetFlags(ln.Flags())
+	}
+	dst.SetDroppedLinksCount(src.DroppedLinksCount())
+	src.Status().CopyTo(dst.Status())
+}
+
+func (r *Redactor) copyLogRecord(dst, src plog.LogRecord, c *counts) {
+	dst.SetTimestamp(src.Timestamp())
+	dst.SetObservedTimestamp(src.ObservedTimestamp())
+	dst.SetSeverityNumber(src.SeverityNumber())
+	dst.SetSeverityText(src.SeverityText())
+	r.copyValueRedacted(dst.Body(), src.Body(), 1, r.logBody, c)
+	r.copyMapRedacted(dst.Attributes(), src.Attributes(), 1, true, c)
+	dst.SetDroppedAttributesCount(src.DroppedAttributesCount())
+	dst.SetFlags(src.Flags())
+	dst.SetTraceID(src.TraceID())
+	dst.SetSpanID(src.SpanID())
+	dst.SetEventName(src.EventName())
+}
+
+func (r *Redactor) copyMetric(dst, src pmetric.Metric, c *counts) {
+	dst.SetName(src.Name())
+	dst.SetDescription(src.Description())
+	dst.SetUnit(src.Unit())
+	r.copyMapRedacted(dst.Metadata(), src.Metadata(), 1, true, c)
+	switch src.Type() {
+	case pmetric.MetricTypeGauge:
+		srcDPs := src.Gauge().DataPoints()
+		dstDPs := dst.SetEmptyGauge().DataPoints()
+		dstDPs.EnsureCapacity(srcDPs.Len())
+		for _, dp := range srcDPs.All() {
+			r.copyNumberDataPoint(dstDPs.AppendEmpty(), dp, c)
+		}
+	case pmetric.MetricTypeSum:
+		ss := src.Sum()
+		ds := dst.SetEmptySum()
+		ds.SetAggregationTemporality(ss.AggregationTemporality())
+		ds.SetIsMonotonic(ss.IsMonotonic())
+		srcDPs := ss.DataPoints()
+		dstDPs := ds.DataPoints()
+		dstDPs.EnsureCapacity(srcDPs.Len())
+		for _, dp := range srcDPs.All() {
+			r.copyNumberDataPoint(dstDPs.AppendEmpty(), dp, c)
+		}
+	case pmetric.MetricTypeHistogram:
+		sh := src.Histogram()
+		dh := dst.SetEmptyHistogram()
+		dh.SetAggregationTemporality(sh.AggregationTemporality())
+		srcDPs := sh.DataPoints()
+		dstDPs := dh.DataPoints()
+		dstDPs.EnsureCapacity(srcDPs.Len())
+		for _, dp := range srcDPs.All() {
+			r.copyHistogramDataPoint(dstDPs.AppendEmpty(), dp, c)
+		}
+	case pmetric.MetricTypeExponentialHistogram:
+		seh := src.ExponentialHistogram()
+		deh := dst.SetEmptyExponentialHistogram()
+		deh.SetAggregationTemporality(seh.AggregationTemporality())
+		srcDPs := seh.DataPoints()
+		dstDPs := deh.DataPoints()
+		dstDPs.EnsureCapacity(srcDPs.Len())
+		for _, dp := range srcDPs.All() {
+			r.copyExponentialHistogramDataPoint(dstDPs.AppendEmpty(), dp, c)
+		}
+	case pmetric.MetricTypeSummary:
+		srcDPs := src.Summary().DataPoints()
+		dstDPs := dst.SetEmptySummary().DataPoints()
+		dstDPs.EnsureCapacity(srcDPs.Len())
+		for _, dp := range srcDPs.All() {
+			r.copySummaryDataPoint(dstDPs.AppendEmpty(), dp, c)
+		}
+	}
+}
+
+func (r *Redactor) copyExemplars(dst, src pmetric.ExemplarSlice, c *counts) {
+	dst.EnsureCapacity(src.Len())
+	for _, ex := range src.All() {
+		dex := dst.AppendEmpty()
+		r.copyMapRedacted(dex.FilteredAttributes(), ex.FilteredAttributes(), 1, true, c)
+		dex.SetTimestamp(ex.Timestamp())
+		switch ex.ValueType() {
+		case pmetric.ExemplarValueTypeInt:
+			dex.SetIntValue(ex.IntValue())
+		case pmetric.ExemplarValueTypeDouble:
+			dex.SetDoubleValue(ex.DoubleValue())
+		}
+		dex.SetTraceID(ex.TraceID())
+		dex.SetSpanID(ex.SpanID())
+	}
+}
+
+func (r *Redactor) copyNumberDataPoint(dst, src pmetric.NumberDataPoint, c *counts) {
+	r.copyMapRedacted(dst.Attributes(), src.Attributes(), 1, true, c)
+	dst.SetStartTimestamp(src.StartTimestamp())
+	dst.SetTimestamp(src.Timestamp())
+	switch src.ValueType() {
+	case pmetric.NumberDataPointValueTypeInt:
+		dst.SetIntValue(src.IntValue())
+	case pmetric.NumberDataPointValueTypeDouble:
+		dst.SetDoubleValue(src.DoubleValue())
+	}
+	r.copyExemplars(dst.Exemplars(), src.Exemplars(), c)
+	dst.SetFlags(src.Flags())
+}
+
+func (r *Redactor) copyHistogramDataPoint(dst, src pmetric.HistogramDataPoint, c *counts) {
+	r.copyMapRedacted(dst.Attributes(), src.Attributes(), 1, true, c)
+	dst.SetStartTimestamp(src.StartTimestamp())
+	dst.SetTimestamp(src.Timestamp())
+	dst.SetCount(src.Count())
+	if src.HasSum() {
+		dst.SetSum(src.Sum())
+	}
+	src.BucketCounts().CopyTo(dst.BucketCounts())
+	src.ExplicitBounds().CopyTo(dst.ExplicitBounds())
+	r.copyExemplars(dst.Exemplars(), src.Exemplars(), c)
+	dst.SetFlags(src.Flags())
+	if src.HasMin() {
+		dst.SetMin(src.Min())
+	}
+	if src.HasMax() {
+		dst.SetMax(src.Max())
+	}
+}
+
+func (r *Redactor) copyExponentialHistogramDataPoint(dst, src pmetric.ExponentialHistogramDataPoint, c *counts) {
+	r.copyMapRedacted(dst.Attributes(), src.Attributes(), 1, true, c)
+	dst.SetStartTimestamp(src.StartTimestamp())
+	dst.SetTimestamp(src.Timestamp())
+	dst.SetCount(src.Count())
+	if src.HasSum() {
+		dst.SetSum(src.Sum())
+	}
+	dst.SetScale(src.Scale())
+	dst.SetZeroCount(src.ZeroCount())
+	src.Positive().CopyTo(dst.Positive())
+	src.Negative().CopyTo(dst.Negative())
+	dst.SetFlags(src.Flags())
+	r.copyExemplars(dst.Exemplars(), src.Exemplars(), c)
+	if src.HasMin() {
+		dst.SetMin(src.Min())
+	}
+	if src.HasMax() {
+		dst.SetMax(src.Max())
+	}
+	dst.SetZeroThreshold(src.ZeroThreshold())
+}
+
+func (r *Redactor) copySummaryDataPoint(dst, src pmetric.SummaryDataPoint, c *counts) {
+	r.copyMapRedacted(dst.Attributes(), src.Attributes(), 1, true, c)
+	dst.SetStartTimestamp(src.StartTimestamp())
+	dst.SetTimestamp(src.Timestamp())
+	dst.SetCount(src.Count())
+	dst.SetSum(src.Sum())
+	src.QuantileValues().CopyTo(dst.QuantileValues())
+	dst.SetFlags(src.Flags())
+}
+
+func (r *Redactor) copyMapRedacted(dst, src pcommon.Map, valueDepth int, redactContent bool, c *counts) {
+	maxDepth := r.maxDepth()
+	mask := r.maskText()
+	dst.EnsureCapacity(src.Len())
+	for k, v := range src.All() {
+		dv := dst.PutEmpty(k)
+		if redactContent && r.KeyBlocked(k) {
+			dv.SetStr(mask)
+			if c != nil {
+				c.keys++
+			}
+			continue
+		}
+		if valueDepth > maxDepth {
+			dv.SetStr(mask)
+			if c != nil {
+				c.values++
+			}
+			continue
+		}
+		r.copyValueRedacted(dv, v, valueDepth, redactContent, c)
+	}
+}
+
+func (r *Redactor) copyValueRedacted(dst, src pcommon.Value, depth int, redactContent bool, c *counts) {
+	if depth > r.maxDepth() {
+		dst.SetStr(r.maskText())
+		if c != nil {
+			c.values++
+		}
+		return
+	}
+	switch src.Type() {
+	case pcommon.ValueTypeEmpty:
+		// dst is already empty.
+	case pcommon.ValueTypeStr:
+		s := src.Str()
+		if redactContent && r.valuePattern != nil {
+			if out := r.valuePattern.ReplaceAllLiteralString(s, r.maskText()); out != s {
+				dst.SetStr(out)
+				if c != nil {
+					c.values++
+				}
+				return
+			}
+		}
+		dst.SetStr(s)
+	case pcommon.ValueTypeInt:
+		dst.SetInt(src.Int())
+	case pcommon.ValueTypeDouble:
+		dst.SetDouble(src.Double())
+	case pcommon.ValueTypeBool:
+		dst.SetBool(src.Bool())
+	case pcommon.ValueTypeBytes:
+		dst.SetEmptyBytes().FromRaw(src.Bytes().AsRaw())
+	case pcommon.ValueTypeMap:
+		r.copyMapRedacted(dst.SetEmptyMap(), src.Map(), depth+1, redactContent, c)
+	case pcommon.ValueTypeSlice:
+		srcSlice := src.Slice()
+		dstSlice := dst.SetEmptySlice()
+		dstSlice.EnsureCapacity(srcSlice.Len())
+		for _, el := range srcSlice.All() {
+			r.copyValueRedacted(dstSlice.AppendEmpty(), el, depth+1, redactContent, c)
+		}
+	}
 }

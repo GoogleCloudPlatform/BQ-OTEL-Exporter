@@ -7,8 +7,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"maps"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -523,19 +525,123 @@ func buildDeepValueForTest(dst pcommon.Value, depth int, shape, leaf string) {
 	cur.SetStr(leaf)
 }
 
+// otlpAnyValueJSONDepth returns the nesting depth of an OTLP/JSON AnyValue
+// object using the same convention as Limits.MaxNestingDepth (scalar = 1,
+// kvlistValue/arrayValue = 1 + max child depth).
+func otlpAnyValueJSONDepth(v any) int {
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return 0
+	}
+	if kv, ok := obj["kvlistValue"].(map[string]any); ok {
+		best := 1
+		if vals, ok := kv["values"].([]any); ok {
+			for _, item := range vals {
+				if entry, ok := item.(map[string]any); ok {
+					if d := 1 + otlpAnyValueJSONDepth(entry["value"]); d > best {
+						best = d
+					}
+				}
+			}
+		}
+		return best
+	}
+	if arr, ok := obj["arrayValue"].(map[string]any); ok {
+		best := 1
+		if vals, ok := arr["values"].([]any); ok {
+			for _, child := range vals {
+				if d := 1 + otlpAnyValueJSONDepth(child); d > best {
+					best = d
+				}
+			}
+		}
+		return best
+	}
+	return 1
+}
+
+// otlpPayloadMaxAnyValueDepth parses an OTLP/JSON quarantine raw_payload and
+// returns the maximum nesting depth of any attribute value or log body inside.
+func otlpPayloadMaxAnyValueDepth(t *testing.T, rawPayload string) int {
+	t.Helper()
+	var root any
+	if err := json.Unmarshal([]byte(rawPayload), &root); err != nil {
+		t.Fatalf("unmarshal quarantine raw_payload JSON: %v", err)
+	}
+	maxDepth := 0
+	var walk func(any)
+	walk = func(node any) {
+		switch x := node.(type) {
+		case map[string]any:
+			if attrs, ok := x["attributes"].([]any); ok {
+				for _, item := range attrs {
+					if kv, ok := item.(map[string]any); ok {
+						if d := otlpAnyValueJSONDepth(kv["value"]); d > maxDepth {
+							maxDepth = d
+						}
+					}
+				}
+			}
+			if body, ok := x["body"]; ok {
+				if d := otlpAnyValueJSONDepth(body); d > maxDepth {
+					maxDepth = d
+				}
+			}
+			for k, child := range x {
+				if k == "attributes" || k == "body" {
+					continue
+				}
+				walk(child)
+			}
+		case []any:
+			for _, child := range x {
+				walk(child)
+			}
+		}
+	}
+	walk(root)
+	return maxDepth
+}
+
 // TestRedactionMaxNestingDepthParityAndRejection verifies that redact's default
 // nesting ceiling matches DefaultLimits().MaxNestingDepth and that adversarial
-// depth=2000 payloads across spans, logs (attributes & body), and metrics are
-// scrubbed fail-closed without stack overflow, rejected with ReasonNestingDepth,
-// and quarantined with zero cleartext leakage.
+// depth=2000 payloads carrying an unpatterned leaf across spans, logs
+// (attributes, body with redact_log_body enabled, and body with redact_log_body
+// disabled), and metrics are scrubbed fail-closed without stack overflow,
+// rejected with ReasonNestingDepth, and quarantined with neither the deep leaf
+// nor more than Max+1 nesting levels in raw_payload.
 func TestRedactionMaxNestingDepthParityAndRejection(t *testing.T) {
 	if redact.DefaultMaxNestingDepth != DefaultLimits().MaxNestingDepth {
 		t.Fatalf("redact.DefaultMaxNestingDepth = %d, want DefaultLimits().MaxNestingDepth (%d)",
 			redact.DefaultMaxNestingDepth, DefaultLimits().MaxNestingDepth)
 	}
 
-	const deepDepth = 2000
+	const (
+		deepDepth           = 2000
+		unpatternedDeepLeaf = "unpatterned-deep-leaf-sentinel-9911"
+	)
 	shapes := []string{"map", "slice", "mixed"}
+
+	assertQuarantineDepthAndNoLeak := func(t *testing.T, qRow Row, wantMaxDepth int) {
+		t.Helper()
+		if got := qRow["error_code"]; got != "NESTING_DEPTH" {
+			t.Fatalf("quarantine error_code = %v, want NESTING_DEPTH", got)
+		}
+		rawPayload, ok := qRow["raw_payload"].(string)
+		if !ok || rawPayload == "" {
+			t.Fatalf("quarantine row missing raw_payload: %#v", qRow)
+		}
+		flat := flattenRow(qRow)
+		if strings.Contains(flat, unpatternedDeepLeaf) {
+			t.Fatalf("quarantine row leaked unpatterned over-depth leaf: %s", flat)
+		}
+		if !strings.Contains(flat, redactedMark) {
+			t.Fatalf("quarantine row missing redaction mask: %s", flat)
+		}
+		if gotDepth := otlpPayloadMaxAnyValueDepth(t, rawPayload); gotDepth != wantMaxDepth+1 {
+			t.Fatalf("quarantine raw_payload max AnyValue depth = %d, want %d (Max+1)", gotDepth, wantMaxDepth+1)
+		}
+	}
 
 	for _, shape := range shapes {
 		t.Run("spans/"+shape, func(t *testing.T) {
@@ -543,7 +649,7 @@ func TestRedactionMaxNestingDepthParityAndRejection(t *testing.T) {
 			rs := td.ResourceSpans().AppendEmpty()
 			rs.Resource().Attributes().PutStr("service.name", "checkout")
 			sp := validSpan(rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty())
-			buildDeepValueForTest(sp.Attributes().PutEmpty("deep"), deepDepth, shape, leakedSecret)
+			buildDeepValueForTest(sp.Attributes().PutEmpty("deep"), deepDepth, shape, unpatternedDeepLeaf)
 
 			opts := testOpts()
 			opts.Redactor = testRedactor(t, true)
@@ -556,16 +662,30 @@ func TestRedactionMaxNestingDepthParityAndRejection(t *testing.T) {
 			if len(qRows) != 1 {
 				t.Fatalf("SpanQuarantineRows = %d, want 1", len(qRows))
 			}
-			if got := qRows[0]["error_code"]; got != "NESTING_DEPTH" {
-				t.Fatalf("quarantine error_code = %v, want NESTING_DEPTH", got)
+			assertQuarantineDepthAndNoLeak(t, qRows[0], opts.Limits.MaxNestingDepth)
+		})
+
+		t.Run("logs_attrs/"+shape, func(t *testing.T) {
+			ld := plog.NewLogs()
+			rl := ld.ResourceLogs().AppendEmpty()
+			rl.Resource().Attributes().PutStr("service.name", "checkout")
+			lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+			lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+			lr.Body().SetStr("plain body")
+			buildDeepValueForTest(lr.Attributes().PutEmpty("deep"), deepDepth, shape, unpatternedDeepLeaf)
+
+			opts := testOpts()
+			opts.Redactor = testRedactor(t, false)
+			rows, rejects := LogRows(ld, opts)
+			if len(rows) != 0 || len(rejects) != 1 || rejects[0].Reason != ReasonNestingDepth {
+				t.Fatalf("LogRows = (rows=%d, rejects=%+v), want 1 ReasonNestingDepth rejection", len(rows), rejects)
 			}
-			flat := flattenRow(qRows[0])
-			if strings.Contains(flat, leakedSecret) {
-				t.Fatalf("span quarantine row leaked deep secret: %s", flat)
+
+			qRows := LogQuarantineRows(ld, []QuarantineEntry{{Rejection: rejects[0]}}, opts)
+			if len(qRows) != 1 {
+				t.Fatalf("LogQuarantineRows = %d, want 1", len(qRows))
 			}
-			if !strings.Contains(flat, redactedMark) {
-				t.Fatalf("span quarantine row missing redaction mask: %s", flat)
-			}
+			assertQuarantineDepthAndNoLeak(t, qRows[0], opts.Limits.MaxNestingDepth)
 		})
 
 		t.Run("logs_body/"+shape, func(t *testing.T) {
@@ -574,7 +694,7 @@ func TestRedactionMaxNestingDepthParityAndRejection(t *testing.T) {
 			rl.Resource().Attributes().PutStr("service.name", "checkout")
 			lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
 			lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
-			buildDeepValueForTest(lr.Body(), deepDepth, shape, leakedSecret)
+			buildDeepValueForTest(lr.Body(), deepDepth, shape, unpatternedDeepLeaf)
 
 			opts := testOpts()
 			opts.Redactor = testRedactor(t, true)
@@ -587,16 +707,29 @@ func TestRedactionMaxNestingDepthParityAndRejection(t *testing.T) {
 			if len(qRows) != 1 {
 				t.Fatalf("LogQuarantineRows = %d, want 1", len(qRows))
 			}
-			if got := qRows[0]["error_code"]; got != "NESTING_DEPTH" {
-				t.Fatalf("quarantine error_code = %v, want NESTING_DEPTH", got)
+			assertQuarantineDepthAndNoLeak(t, qRows[0], opts.Limits.MaxNestingDepth)
+		})
+
+		t.Run("logs_body_redact_disabled/"+shape, func(t *testing.T) {
+			ld := plog.NewLogs()
+			rl := ld.ResourceLogs().AppendEmpty()
+			rl.Resource().Attributes().PutStr("service.name", "checkout")
+			lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+			lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+			buildDeepValueForTest(lr.Body(), deepDepth, shape, unpatternedDeepLeaf)
+
+			opts := testOpts()
+			opts.Redactor = testRedactor(t, false)
+			rows, rejects := LogRows(ld, opts)
+			if len(rows) != 0 || len(rejects) != 1 || rejects[0].Reason != ReasonNestingDepth {
+				t.Fatalf("LogRows = (rows=%d, rejects=%+v), want 1 ReasonNestingDepth rejection", len(rows), rejects)
 			}
-			flat := flattenRow(qRows[0])
-			if strings.Contains(flat, leakedSecret) {
-				t.Fatalf("log quarantine row leaked deep secret: %s", flat)
+
+			qRows := LogQuarantineRows(ld, []QuarantineEntry{{Rejection: rejects[0]}}, opts)
+			if len(qRows) != 1 {
+				t.Fatalf("LogQuarantineRows = %d, want 1", len(qRows))
 			}
-			if !strings.Contains(flat, redactedMark) {
-				t.Fatalf("log quarantine row missing redaction mask: %s", flat)
-			}
+			assertQuarantineDepthAndNoLeak(t, qRows[0], opts.Limits.MaxNestingDepth)
 		})
 
 		t.Run("metrics/"+shape, func(t *testing.T) {
@@ -608,7 +741,7 @@ func TestRedactionMaxNestingDepthParityAndRejection(t *testing.T) {
 			dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
 			dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
 			dp.SetIntValue(1)
-			buildDeepValueForTest(dp.Attributes().PutEmpty("deep"), deepDepth, shape, leakedSecret)
+			buildDeepValueForTest(dp.Attributes().PutEmpty("deep"), deepDepth, shape, unpatternedDeepLeaf)
 
 			opts := testOpts()
 			opts.Redactor = testRedactor(t, true)
@@ -621,16 +754,90 @@ func TestRedactionMaxNestingDepthParityAndRejection(t *testing.T) {
 			if len(qRows) != 1 {
 				t.Fatalf("MetricQuarantineRows = %d, want 1", len(qRows))
 			}
-			if got := qRows[0]["error_code"]; got != "NESTING_DEPTH" {
-				t.Fatalf("quarantine error_code = %v, want NESTING_DEPTH", got)
-			}
-			flat := flattenRow(qRows[0])
-			if strings.Contains(flat, leakedSecret) {
-				t.Fatalf("metric quarantine row leaked deep secret: %s", flat)
-			}
-			if !strings.Contains(flat, redactedMark) {
-				t.Fatalf("metric quarantine row missing redaction mask: %s", flat)
-			}
+			assertQuarantineDepthAndNoLeak(t, qRows[0], opts.Limits.MaxNestingDepth)
 		})
 	}
+}
+
+// TestQuarantineBoundedCopyDepth5000UnderSmallStack verifies that end-to-end
+// row building and quarantine builders across spans, logs (with redact_log_body
+// disabled), and metrics stay bounded on depth-5000 inputs under a 512 KiB
+// goroutine stack limit.
+func TestQuarantineBoundedCopyDepth5000UnderSmallStack(t *testing.T) {
+	const (
+		deepDepth           = 5000
+		unpatternedDeepLeaf = "unpatterned-quarantine-5000-sentinel"
+		stackLimit          = 512 * 1024
+	)
+
+	td := ptrace.NewTraces()
+	rs := td.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "checkout")
+	sp := validSpan(rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty())
+	buildDeepValueForTest(sp.Attributes().PutEmpty("deep"), deepDepth, "mixed", unpatternedDeepLeaf)
+
+	ld := plog.NewLogs()
+	rl := ld.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("service.name", "checkout")
+	lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+	buildDeepValueForTest(lr.Body(), deepDepth, "mixed", unpatternedDeepLeaf)
+
+	md := pmetric.NewMetrics()
+	rm := md.ResourceMetrics().AppendEmpty()
+	rm.Resource().Attributes().PutStr("service.name", "checkout")
+	m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	m.SetName("deep_metric")
+	dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+	dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+	dp.SetIntValue(1)
+	buildDeepValueForTest(dp.Attributes().PutEmpty("deep"), deepDepth, "mixed", unpatternedDeepLeaf)
+
+	opts := testOpts()
+	opts.Redactor = testRedactor(t, false)
+	wantDepth := opts.Limits.MaxNestingDepth + 1
+
+	prev := debug.SetMaxStack(stackLimit)
+	defer debug.SetMaxStack(prev)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, sRej := SpanRows(td, opts)
+		if len(sRej) != 1 || sRej[0].Reason != ReasonNestingDepth {
+			t.Errorf("SpanRows rejects = %+v, want 1 ReasonNestingDepth", sRej)
+			return
+		}
+		sq := SpanQuarantineRows(td, []QuarantineEntry{{Rejection: sRej[0]}}, opts)
+		if len(sq) != 1 || strings.Contains(flattenRow(sq[0]), unpatternedDeepLeaf) {
+			t.Errorf("SpanQuarantineRows failed or leaked deep leaf: %d", len(sq))
+		} else if got := otlpPayloadMaxAnyValueDepth(t, sq[0]["raw_payload"].(string)); got != wantDepth {
+			t.Errorf("SpanQuarantineRows depth = %d, want %d", got, wantDepth)
+		}
+
+		_, lRej := LogRows(ld, opts)
+		if len(lRej) != 1 || lRej[0].Reason != ReasonNestingDepth {
+			t.Errorf("LogRows rejects = %+v, want 1 ReasonNestingDepth", lRej)
+			return
+		}
+		lq := LogQuarantineRows(ld, []QuarantineEntry{{Rejection: lRej[0]}}, opts)
+		if len(lq) != 1 || strings.Contains(flattenRow(lq[0]), unpatternedDeepLeaf) {
+			t.Errorf("LogQuarantineRows failed or leaked deep leaf: %d", len(lq))
+		} else if got := otlpPayloadMaxAnyValueDepth(t, lq[0]["raw_payload"].(string)); got != wantDepth {
+			t.Errorf("LogQuarantineRows depth = %d, want %d", got, wantDepth)
+		}
+
+		_, mRej := MetricRows(md, opts)
+		if len(mRej) != 1 || mRej[0].Reason != ReasonNestingDepth {
+			t.Errorf("MetricRows rejects = %+v, want 1 ReasonNestingDepth", mRej)
+			return
+		}
+		mq := MetricQuarantineRows(md, []QuarantineEntry{{Rejection: mRej[0]}}, opts)
+		if len(mq) != 1 || strings.Contains(flattenRow(mq[0]), unpatternedDeepLeaf) {
+			t.Errorf("MetricQuarantineRows failed or leaked deep leaf: %d", len(mq))
+		} else if got := otlpPayloadMaxAnyValueDepth(t, mq[0]["raw_payload"].(string)); got != wantDepth {
+			t.Errorf("MetricQuarantineRows depth = %d, want %d", got, wantDepth)
+		}
+	}()
+	<-done
 }

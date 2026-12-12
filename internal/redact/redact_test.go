@@ -5,6 +5,7 @@ package redact
 
 import (
 	"bytes"
+	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -702,6 +703,392 @@ func TestRedactorMaxNestingDepthFailClosed(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("depth_only_config_is_not_noop", func(t *testing.T) {
+		r := mustNew(t, Config{MaxNestingDepth: 4})
+		if r.isNoOp() {
+			t.Fatal("Redactor with explicit MaxNestingDepth must not be a no-op")
+		}
+		const plainLeaf = "unpatterned-depth-only-leaf"
+
+		// Clean depth == 4 must stay uncloned.
+		clean := ptrace.NewTraces()
+		buildNestedValue(clean.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty().Attributes().PutEmpty("ok"), 4, "map", plainLeaf)
+		if out := r.Traces(clean); out != clean {
+			t.Fatal("clean depth==4 traces should return input uncloned")
+		}
+
+		// Depth 20 must be scrubbed fail-closed to depth 5 without keys or patterns.
+		deep := ptrace.NewTraces()
+		buildNestedValue(deep.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty().Attributes().PutEmpty("deep"), 20, "mixed", plainLeaf)
+		out := r.Traces(deep)
+		if out == deep {
+			t.Fatal("over-depth traces must be cloned and redacted by depth-only redactor")
+		}
+		js := string(marshalTraces(t, out))
+		if strings.Contains(js, plainLeaf) {
+			t.Fatalf("depth-only redactor leaked deep leaf: %s", js)
+		}
+		if !strings.Contains(js, DefaultMaskReplacement) {
+			t.Fatalf("depth-only redactor missing mask replacement: %s", js)
+		}
+		v, _ := out.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("deep")
+		if got := maxNestedDepth(v); got != 5 {
+			t.Fatalf("redacted depth = %d, want 5", got)
+		}
+	})
+
+	t.Run("log_body_depth_capped_even_when_redact_log_body_is_false", func(t *testing.T) {
+		r := mustNew(t, Config{
+			BlockedKeys:          []string{"password"},
+			BlockedValuePatterns: []string{`sk-live-[a-z0-9-]+`},
+			RedactLogBody:        false,
+			MaxNestingDepth:      4,
+		})
+
+		// Normal depth log body with secret must stay untouched when RedactLogBody is false.
+		clean := plog.NewLogs()
+		cleanBody := clean.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetEmptyMap()
+		cleanBody.PutStr("password", "keep-when-disabled")
+		cleanBody.PutStr("note", deepSecret)
+		if out := r.Logs(clean); out != clean {
+			t.Fatal("normal-depth log body must not trigger cloning when RedactLogBody is false")
+		}
+
+		// Over-depth log body must still be depth-capped to Max+1 without leaking deep leaf,
+		// while preserving shallow body fields because RedactLogBody is false.
+		const plainLeaf = "unpatterned-deep-body-leaf"
+		deep := plog.NewLogs()
+		lr := deep.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		bodyMap := lr.Body().SetEmptyMap()
+		bodyMap.PutStr("password", "shallow-kept")
+		buildNestedValue(bodyMap.PutEmpty("deep"), 200, "mixed", plainLeaf)
+
+		out := r.Logs(deep)
+		if out == deep {
+			t.Fatal("over-depth log body must be cloned and depth-capped even when RedactLogBody is false")
+		}
+		b, err := (&plog.JSONMarshaler{}).MarshalLogs(out)
+		if err != nil {
+			t.Fatalf("MarshalLogs: %v", err)
+		}
+		if strings.Contains(string(b), plainLeaf) {
+			t.Fatalf("over-depth log body leaked deep leaf: %s", string(b))
+		}
+		outBody := out.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body()
+		if got := maxNestedDepth(outBody); got != 5 {
+			t.Fatalf("redacted body depth = %d, want 5", got)
+		}
+		if pw, ok := outBody.Map().Get("password"); !ok || pw.Str() != "shallow-kept" {
+			t.Fatalf("shallow body password = %q (ok=%v), want %q when RedactLogBody is false", pw.Str(), ok, "shallow-kept")
+		}
+	})
+}
+
+func TestBoundedCopyMatchesCopyToParity(t *testing.T) {
+	r := mustNew(t, Config{
+		BlockedKeys:          []string{"password"},
+		BlockedValuePatterns: []string{`sk-live-[a-z0-9-]+`},
+		RedactLogBody:        true,
+		MaxNestingDepth:      16,
+	})
+
+	t.Run("traces", func(t *testing.T) {
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.SetSchemaUrl("https://opentelemetry.io/schemas/1.24.0")
+		rs.Resource().SetDroppedAttributesCount(2)
+		rs.Resource().Attributes().PutStr("service.name", "checkout")
+		rs.Resource().Attributes().PutStr("password", "res-secret")
+		ss := rs.ScopeSpans().AppendEmpty()
+		ss.SetSchemaUrl("https://opentelemetry.io/schemas/scope")
+		ss.Scope().SetName("my-scope")
+		ss.Scope().SetVersion("1.2.3")
+		ss.Scope().SetDroppedAttributesCount(1)
+		ss.Scope().Attributes().PutStr("scope.note", "tok="+secret)
+		sp := ss.Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID([16]byte{1, 2, 3, 4}))
+		sp.SetSpanID(pcommon.SpanID([8]byte{5, 6, 7, 8}))
+		sp.SetParentSpanID(pcommon.SpanID([8]byte{9, 10}))
+		sp.TraceState().FromRaw("vendor=opaque")
+		sp.SetFlags(1)
+		sp.SetName("GET /checkout")
+		sp.SetKind(ptrace.SpanKindServer)
+		sp.SetStartTimestamp(100)
+		sp.SetEndTimestamp(200)
+		sp.SetDroppedAttributesCount(3)
+		sp.SetDroppedEventsCount(4)
+		sp.SetDroppedLinksCount(5)
+		sp.Status().SetCode(ptrace.StatusCodeError)
+		sp.Status().SetMessage("boom")
+		sp.Attributes().PutInt("i", 7)
+		sp.Attributes().PutDouble("d", 1.5)
+		sp.Attributes().PutBool("b", true)
+		sp.Attributes().PutEmptyBytes("raw").FromRaw([]byte{1, 2, 3})
+		sp.Attributes().PutEmpty("empty")
+		sp.Attributes().PutStr("password", "span-secret")
+		ev := sp.Events().AppendEmpty()
+		ev.SetTimestamp(150)
+		ev.SetName("exception")
+		ev.SetDroppedAttributesCount(1)
+		ev.Attributes().PutStr("msg", secret)
+		ln := sp.Links().AppendEmpty()
+		ln.SetTraceID(pcommon.TraceID([16]byte{11}))
+		ln.SetSpanID(pcommon.SpanID([8]byte{12}))
+		ln.TraceState().FromRaw("link=1")
+		ln.SetFlags(2)
+		ln.SetDroppedAttributesCount(1)
+		ln.Attributes().PutStr("password", "link-secret")
+
+		got := r.Traces(td)
+		want := ptrace.NewTraces()
+		td.CopyTo(want)
+		r.RedactTraces(want)
+
+		if !bytes.Equal(marshalTraces(t, got), marshalTraces(t, want)) {
+			t.Fatalf("Traces bounded copy mismatch:\ngot:  %s\nwant: %s", marshalTraces(t, got), marshalTraces(t, want))
+		}
+	})
+
+	t.Run("logs", func(t *testing.T) {
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.SetSchemaUrl("https://opentelemetry.io/schemas/1.24.0")
+		rl.Resource().SetDroppedAttributesCount(1)
+		rl.Resource().Attributes().PutStr("service.name", "auth")
+		sl := rl.ScopeLogs().AppendEmpty()
+		sl.SetSchemaUrl("https://opentelemetry.io/schemas/scope")
+		sl.Scope().SetName("log-scope")
+		sl.Scope().SetVersion("0.9")
+		sl.Scope().SetDroppedAttributesCount(2)
+		lr := sl.LogRecords().AppendEmpty()
+		lr.SetTimestamp(1000)
+		lr.SetObservedTimestamp(1005)
+		lr.SetSeverityNumber(plog.SeverityNumberWarn)
+		lr.SetSeverityText("WARN")
+		lr.SetFlags(plog.DefaultLogRecordFlags.WithIsSampled(true))
+		lr.SetTraceID(pcommon.TraceID([16]byte{3}))
+		lr.SetSpanID(pcommon.SpanID([8]byte{4}))
+		lr.SetEventName("user.login")
+		lr.SetDroppedAttributesCount(2)
+		lr.Attributes().PutStr("password", "pw")
+		bm := lr.Body().SetEmptyMap()
+		bm.PutStr("detail", "bearer "+secret)
+		slVal := bm.PutEmptySlice("items")
+		slVal.AppendEmpty().SetInt(9)
+		slVal.AppendEmpty().SetStr(secret)
+
+		got := r.Logs(ld)
+		want := plog.NewLogs()
+		ld.CopyTo(want)
+		r.RedactLogs(want)
+
+		m := &plog.JSONMarshaler{}
+		gotB, err := m.MarshalLogs(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantB, err := m.MarshalLogs(want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotB, wantB) {
+			t.Fatalf("Logs bounded copy mismatch:\ngot:  %s\nwant: %s", gotB, wantB)
+		}
+	})
+
+	t.Run("metrics", func(t *testing.T) {
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.SetSchemaUrl("https://opentelemetry.io/schemas/1.24.0")
+		rm.Resource().Attributes().PutStr("service.name", "billing")
+		sm := rm.ScopeMetrics().AppendEmpty()
+		sm.Scope().SetName("m-scope")
+		sm.Scope().SetVersion("2.0")
+
+		g := sm.Metrics().AppendEmpty()
+		g.SetName("g")
+		g.SetDescription("gauge")
+		g.SetUnit("1")
+		g.Metadata().PutStr("password", "meta-secret")
+		gdp := g.SetEmptyGauge().DataPoints().AppendEmpty()
+		gdp.SetStartTimestamp(1)
+		gdp.SetTimestamp(2)
+		gdp.SetIntValue(42)
+		gdp.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(false))
+		gdp.Attributes().PutStr("k", secret)
+		ex := gdp.Exemplars().AppendEmpty()
+		ex.SetTimestamp(2)
+		ex.SetDoubleValue(3.14)
+		ex.SetTraceID(pcommon.TraceID([16]byte{7}))
+		ex.SetSpanID(pcommon.SpanID([8]byte{8}))
+		ex.FilteredAttributes().PutStr("password", "ex-secret")
+
+		s := sm.Metrics().AppendEmpty()
+		s.SetName("s")
+		sum := s.SetEmptySum()
+		sum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+		sum.SetIsMonotonic(true)
+		sdp := sum.DataPoints().AppendEmpty()
+		sdp.SetDoubleValue(9.5)
+		sdp.Attributes().PutStr("password", "sum-secret")
+
+		h := sm.Metrics().AppendEmpty()
+		h.SetName("h")
+		hist := h.SetEmptyHistogram()
+		hist.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+		hdp := hist.DataPoints().AppendEmpty()
+		hdp.SetCount(3)
+		hdp.SetSum(6.0)
+		hdp.SetMin(1.0)
+		hdp.SetMax(3.0)
+		hdp.BucketCounts().FromRaw([]uint64{1, 2})
+		hdp.ExplicitBounds().FromRaw([]float64{2.0})
+		hdp.Attributes().PutStr("note", secret)
+
+		eh := sm.Metrics().AppendEmpty()
+		eh.SetName("eh")
+		ehist := eh.SetEmptyExponentialHistogram()
+		ehist.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+		ehdp := ehist.DataPoints().AppendEmpty()
+		ehdp.SetCount(4)
+		ehdp.SetSum(8.0)
+		ehdp.SetMin(1.0)
+		ehdp.SetMax(4.0)
+		ehdp.SetScale(1)
+		ehdp.SetZeroCount(1)
+		ehdp.SetZeroThreshold(0.01)
+		ehdp.Positive().SetOffset(0)
+		ehdp.Positive().BucketCounts().FromRaw([]uint64{1, 2})
+		ehdp.Negative().SetOffset(1)
+		ehdp.Negative().BucketCounts().FromRaw([]uint64{1})
+		ehdp.Attributes().PutStr("password", "eh-secret")
+
+		smry := sm.Metrics().AppendEmpty()
+		smry.SetName("summary")
+		smryDP := smry.SetEmptySummary().DataPoints().AppendEmpty()
+		smryDP.SetCount(2)
+		smryDP.SetSum(5.0)
+		qv := smryDP.QuantileValues().AppendEmpty()
+		qv.SetQuantile(0.5)
+		qv.SetValue(2.5)
+		smryDP.Attributes().PutStr("password", "summary-secret")
+
+		got := r.Metrics(md)
+		want := pmetric.NewMetrics()
+		md.CopyTo(want)
+		r.RedactMetrics(want)
+
+		m := &pmetric.JSONMarshaler{}
+		gotB, err := m.MarshalMetrics(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantB, err := m.MarshalMetrics(want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotB, wantB) {
+			t.Fatalf("Metrics bounded copy mismatch:\ngot:  %s\nwant: %s", gotB, wantB)
+		}
+	})
+}
+
+// TestBoundedCopyDepth5000UnderSmallStack proves Traces, Logs, Metrics,
+// CloneLogs, CloneMetrics, and single-record Copy* helpers never recurse into
+// pdata's unbounded CopyTo on depth-5000 inputs. Under a 512 KiB stack cap,
+// pdata.CopyTo overflows inside CopyKeyValueSlice, whereas depth-bounded
+// copy-and-redact finishes cleanly and caps output at MaxNestingDepth+1.
+func TestBoundedCopyDepth5000UnderSmallStack(t *testing.T) {
+	const (
+		capDepth   = 16
+		deepDepth  = 5000
+		plainLeaf  = "unpatterned-depth-5000-sentinel"
+		stackLimit = 512 * 1024
+	)
+	r := mustNew(t, Config{
+		BlockedKeys:     DefaultBlockedKeys(),
+		RedactLogBody:   false,
+		MaxNestingDepth: capDepth,
+	})
+
+	// Build depth-5000 fixtures iteratively before lowering the stack limit.
+	td := ptrace.NewTraces()
+	sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	buildNestedValue(sp.Attributes().PutEmpty("deep"), deepDepth, "mixed", plainLeaf)
+
+	ld := plog.NewLogs()
+	lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	buildNestedValue(lr.Attributes().PutEmpty("deep_attr"), deepDepth, "map", plainLeaf)
+	buildNestedValue(lr.Body(), deepDepth, "slice", plainLeaf)
+
+	md := pmetric.NewMetrics()
+	dp := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty().SetEmptyGauge().DataPoints().AppendEmpty()
+	buildNestedValue(dp.Attributes().PutEmpty("deep"), deepDepth, "mixed", plainLeaf)
+
+	prev := debug.SetMaxStack(stackLimit)
+	defer debug.SetMaxStack(prev)
+
+	done := make(chan error, 1)
+	go func() {
+		defer func() {
+			done <- nil
+		}()
+		outT := r.Traces(td)
+		vT, _ := outT.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("deep")
+		if got := maxNestedDepth(vT); got != capDepth+1 {
+			t.Errorf("Traces depth = %d, want %d", got, capDepth+1)
+		}
+		if strings.Contains(string(marshalTraces(t, outT)), plainLeaf) {
+			t.Error("Traces leaked depth-5000 leaf")
+		}
+
+		outL := r.Logs(ld)
+		outLR := outL.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+		vLA, _ := outLR.Attributes().Get("deep_attr")
+		if got := maxNestedDepth(vLA); got != capDepth+1 {
+			t.Errorf("Logs attr depth = %d, want %d", got, capDepth+1)
+		}
+		if got := maxNestedDepth(outLR.Body()); got != capDepth+1 {
+			t.Errorf("Logs body depth = %d, want %d", got, capDepth+1)
+		}
+
+		clonedL := r.CloneLogs(ld)
+		if clonedL == ld {
+			t.Error("CloneLogs should return a depth-capped clone")
+		}
+
+		outM := r.Metrics(md)
+		vM, _ := outM.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0).Attributes().Get("deep")
+		if got := maxNestedDepth(vM); got != capDepth+1 {
+			t.Errorf("Metrics depth = %d, want %d", got, capDepth+1)
+		}
+		clonedM := r.CloneMetrics(md)
+		if clonedM == md {
+			t.Error("CloneMetrics should return a depth-capped clone")
+		}
+
+		singleSpan := ptrace.NewSpan()
+		r.CopySpan(singleSpan, sp)
+		vSS, _ := singleSpan.Attributes().Get("deep")
+		if got := maxNestedDepth(vSS); got != capDepth+1 {
+			t.Errorf("CopySpan depth = %d, want %d", got, capDepth+1)
+		}
+
+		singleLR := plog.NewLogRecord()
+		r.CopyLogRecord(singleLR, lr)
+		if got := maxNestedDepth(singleLR.Body()); got != capDepth+1 {
+			t.Errorf("CopyLogRecord body depth = %d, want %d", got, capDepth+1)
+		}
+
+		singleDP := pmetric.NewNumberDataPoint()
+		r.CopyNumberDataPoint(singleDP, dp)
+		vDP, _ := singleDP.Attributes().Get("deep")
+		if got := maxNestedDepth(vDP); got != capDepth+1 {
+			t.Errorf("CopyNumberDataPoint depth = %d, want %d", got, capDepth+1)
+		}
+	}()
+	<-done
 }
 
 func TestDefaultBlockedKeysSemconvHeaderVariants(t *testing.T) {
