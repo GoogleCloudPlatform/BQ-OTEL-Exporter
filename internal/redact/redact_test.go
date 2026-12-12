@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
+	"go.opentelemetry.io/collector/pdata/xpdata/entity"
 )
 
 const secret = "sk-live-0123456789abcdef"
@@ -800,6 +801,11 @@ func TestBoundedCopyMatchesCopyToParity(t *testing.T) {
 		rs.Resource().SetDroppedAttributesCount(2)
 		rs.Resource().Attributes().PutStr("service.name", "checkout")
 		rs.Resource().Attributes().PutStr("password", "res-secret")
+		eref := entity.ResourceEntityRefs(rs.Resource()).AppendEmpty()
+		eref.SetSchemaUrl("https://opentelemetry.io/schemas/1.24.0")
+		eref.SetType("service")
+		eref.IdKeys().FromRaw([]string{"service.name"})
+		eref.DescriptionKeys().FromRaw([]string{"service.version"})
 		ss := rs.ScopeSpans().AppendEmpty()
 		ss.SetSchemaUrl("https://opentelemetry.io/schemas/scope")
 		ss.Scope().SetName("my-scope")
@@ -1029,11 +1035,9 @@ func TestBoundedCopyDepth5000UnderSmallStack(t *testing.T) {
 	prev := debug.SetMaxStack(stackLimit)
 	defer debug.SetMaxStack(prev)
 
-	done := make(chan error, 1)
+	done := make(chan struct{})
 	go func() {
-		defer func() {
-			done <- nil
-		}()
+		defer close(done)
 		outT := r.Traces(td)
 		vT, _ := outT.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("deep")
 		if got := maxNestedDepth(vT); got != capDepth+1 {
