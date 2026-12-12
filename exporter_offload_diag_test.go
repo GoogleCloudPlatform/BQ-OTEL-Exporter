@@ -14,18 +14,28 @@ import (
 	stdhttp "net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/component/componenttest"
+	"go.opentelemetry.io/collector/config/configoptional"
+	"go.opentelemetry.io/collector/exporter"
+	"go.opentelemetry.io/collector/exporter/exporterhelper"
+	"go.opentelemetry.io/collector/exporter/exportertest"
+	"go.opentelemetry.io/collector/pdata/plog"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/api/option"
 
 	bqi "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/metadata"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/offload"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/protoenc"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
 )
 
 func TestPermanentOffloadDropWarningLogIsContentFree(t *testing.T) {
@@ -191,4 +201,278 @@ func TestPermanentOffloadDropWarningLogIsContentFree(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOffloadHTTP401RetryableAndBoundedHorizon(t *testing.T) {
+	const bucket = "auth-retry-bucket"
+	payload := strings.Repeat("U", 128)
+
+	startExporterWithGCSHandler := func(
+		t *testing.T,
+		maxElapsed time.Duration,
+		handler stdhttp.HandlerFunc,
+	) (exporter.Traces, *bqfake.Server, *sdkmetric.ManualReader) {
+		t.Helper()
+		gcsSrv := httptest.NewServer(handler)
+		t.Cleanup(gcsSrv.Close)
+
+		origNewBlobStore := newBlobStore
+		newBlobStore = func(ctx context.Context, _ ...option.ClientOption) (offload.BlobStore, error) {
+			return offload.NewGCSBlobStore(
+				ctx,
+				option.WithEndpoint(gcsSrv.URL),
+				option.WithoutAuthentication(),
+			)
+		}
+		t.Cleanup(func() { newBlobStore = origNewBlobStore })
+
+		bqSrv := bqfake.NewServer(t)
+		reader := sdkmetric.NewManualReader()
+		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+		t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+
+		cfg := CreateDefaultConfig().(*Config)
+		cfg.Project = "my-project"
+		cfg.Dataset = "otel"
+		cfg.Endpoint.URL = bqSrv.Addr()
+		cfg.Endpoint.Insecure = true
+		cfg.Endpoint.WithoutAuthentication = true
+		cfg.Offload.Enabled = true
+		cfg.Offload.Bucket = bucket
+		cfg.Offload.MinBytes = 64
+		cfg.Offload.MaxConcurrency = 1
+		cfg.Quarantine.Enabled = true
+		cfg.QueueSettings = configoptional.None[exporterhelper.QueueBatchConfig]()
+		cfg.BackOffConfig.Enabled = true
+		cfg.BackOffConfig.InitialInterval = 15 * time.Millisecond
+		cfg.BackOffConfig.MaxInterval = 30 * time.Millisecond
+		cfg.BackOffConfig.MaxElapsedTime = maxElapsed
+
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("cfg.Validate: %v", err)
+		}
+
+		set := exportertest.NewNopSettings(metadata.Type)
+		set.MeterProvider = mp
+		exp, err := CreateTracesExporter(context.Background(), set, cfg)
+		if err != nil {
+			t.Fatalf("CreateTracesExporter: %v", err)
+		}
+		if err := exp.Start(context.Background(), componenttest.NewNopHost()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
+		return exp, bqSrv, reader
+	}
+
+	t.Run("transient 401 followed by 200 succeeds via exporterhelper retry with zero drops", func(t *testing.T) {
+		var attempts atomic.Int32
+		exp, bqSrv, reader := startExporterWithGCSHandler(t, 2*time.Second, func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+			if r.Method != stdhttp.MethodPost || r.URL.Path != "/upload/storage/v1/b/"+bucket+"/o" {
+				w.WriteHeader(stdhttp.StatusNotFound)
+				return
+			}
+			n := attempts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				w.WriteHeader(stdhttp.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"code":401,"message":"Invalid Credentials"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"generation":"401200"}`))
+		})
+
+		td := newTestTraces(1)
+		td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("prompt", payload)
+
+		if err := exp.ConsumeTraces(context.Background(), td); err != nil {
+			t.Fatalf("ConsumeTraces returned %v, want nil after transient 401 retry recovery", err)
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Errorf("GCS upload attempts = %d, want 2 (1 transient 401 + 1 successful retry)", got)
+		}
+		if got := bqSrv.RowCount("otel_spans"); got != 1 {
+			t.Errorf("otel_spans row count = %d, want 1", got)
+		}
+		if got := bqSrv.RowCount("otel_quarantine"); got != 0 {
+			t.Errorf("otel_quarantine row count = %d, want 0", got)
+		}
+		if got := metricInt64SumWithAttr(t, reader, "otelcol_exporter_bigquery_rejected_rows", "reason", "offload_permanent"); got != 0 {
+			t.Errorf("rejected_rows{reason=offload_permanent} = %d, want 0", got)
+		}
+		if got := metricInt64SumWithAttr(t, reader, "otelcol_exporter_bigquery_quarantined_rows", "reason", "offload_permanent"); got != 0 {
+			t.Errorf("quarantined_rows{reason=offload_permanent} = %d, want 0", got)
+		}
+		if got := metricInt64SumWithAttr(t, reader, "otelcol_exporter_bigquery_offload_errors", "class", "http_401"); got != 1 {
+			t.Errorf("offload_errors{class=http_401} = %d, want 1", got)
+		}
+		if got := metricInt64Sum(t, reader, "otelcol_exporter_bigquery_offloaded_payloads"); got != 1 {
+			t.Errorf("offloaded_payloads = %d, want 1", got)
+		}
+	})
+
+	t.Run("persistent 401 terminates cleanly once max_elapsed_time expires", func(t *testing.T) {
+		var attempts atomic.Int32
+		exp, bqSrv, reader := startExporterWithGCSHandler(t, 150*time.Millisecond, func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+			if r.Method != stdhttp.MethodPost || r.URL.Path != "/upload/storage/v1/b/"+bucket+"/o" {
+				w.WriteHeader(stdhttp.StatusNotFound)
+				return
+			}
+			attempts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(stdhttp.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":401,"message":"Expired OAuth2 token"}}`))
+		})
+
+		td := newTestTraces(1)
+		td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("prompt", payload)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		start := time.Now()
+		err := exp.ConsumeTraces(ctx, td)
+		elapsed := time.Since(start)
+
+		if err == nil {
+			t.Fatal("ConsumeTraces succeeded on persistent 401, want retry-horizon error")
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("persistent 401 did not terminate within retry_on_failure.max_elapsed_time (hit outer 3s ctx timeout: %v)", ctx.Err())
+		}
+		if elapsed > 2*time.Second {
+			t.Errorf("persistent 401 took %v, want bounded termination near 150ms max_elapsed_time", elapsed)
+		}
+		if got := attempts.Load(); got < 2 {
+			t.Errorf("GCS upload attempts = %d, want >= 2 retries before max_elapsed_time expiry", got)
+		}
+		if got := bqSrv.RowCount("otel_spans"); got != 0 {
+			t.Errorf("otel_spans row count = %d, want 0", got)
+		}
+		if got := metricInt64SumWithAttr(t, reader, "otelcol_exporter_bigquery_rejected_rows", "reason", "offload_permanent"); got != 0 {
+			t.Errorf("rejected_rows{reason=offload_permanent} = %d, want 0 (401 is retryable, not offload_permanent)", got)
+		}
+	})
+
+	t.Run("403 Forbidden remains fail-fast permanent without retrying", func(t *testing.T) {
+		var primaryAttempts atomic.Int32
+		exp, bqSrv, reader := startExporterWithGCSHandler(t, 2*time.Second, func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+			if r.Method != stdhttp.MethodPost || r.URL.Path != "/upload/storage/v1/b/"+bucket+"/o" {
+				w.WriteHeader(stdhttp.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.URL.Query().Get("name"), "quarantine/") {
+				_, _ = w.Write([]byte(`{"generation":"q-403"}`))
+				return
+			}
+			primaryAttempts.Add(1)
+			w.WriteHeader(stdhttp.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":403,"message":"storage.objects.create denied"}}`))
+		})
+
+		td := newTestTraces(1)
+		td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("prompt", payload)
+
+		if err := exp.ConsumeTraces(context.Background(), td); err != nil {
+			t.Fatalf("ConsumeTraces returned %v, want nil (403 permanent offload failure routes to quarantine without retry)", err)
+		}
+		if got := primaryAttempts.Load(); got != 1 {
+			t.Errorf("primary 403 upload attempts = %d, want 1 (fail-fast permanent without retry)", got)
+		}
+		if got := bqSrv.RowCount("otel_spans"); got != 0 {
+			t.Errorf("otel_spans row count = %d, want 0", got)
+		}
+		if got := bqSrv.RowCount("otel_quarantine"); got != 1 {
+			t.Errorf("otel_quarantine row count = %d, want 1", got)
+		}
+		if got := metricInt64SumWithAttr(t, reader, "otelcol_exporter_bigquery_rejected_rows", "reason", "offload_permanent"); got != 1 {
+			t.Errorf("rejected_rows{reason=offload_permanent} = %d, want 1", got)
+		}
+		if got := metricInt64SumWithAttr(t, reader, "otelcol_exporter_bigquery_quarantined_rows", "reason", "offload_permanent"); got != 1 {
+			t.Errorf("quarantined_rows{reason=offload_permanent} = %d, want 1", got)
+		}
+	})
+
+	t.Run("transient 401 on logs offload succeeds via exporterhelper retry with zero drops", func(t *testing.T) {
+		var attempts atomic.Int32
+		gcsSrv := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+			if r.Method != stdhttp.MethodPost || r.URL.Path != "/upload/storage/v1/b/"+bucket+"/o" {
+				w.WriteHeader(stdhttp.StatusNotFound)
+				return
+			}
+			n := attempts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				w.WriteHeader(stdhttp.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"code":401,"message":"Token refreshing"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"generation":"401201"}`))
+		}))
+		t.Cleanup(gcsSrv.Close)
+
+		origNewBlobStore := newBlobStore
+		newBlobStore = func(ctx context.Context, _ ...option.ClientOption) (offload.BlobStore, error) {
+			return offload.NewGCSBlobStore(
+				ctx,
+				option.WithEndpoint(gcsSrv.URL),
+				option.WithoutAuthentication(),
+			)
+		}
+		t.Cleanup(func() { newBlobStore = origNewBlobStore })
+
+		bqSrv := bqfake.NewServer(t)
+		reader := sdkmetric.NewManualReader()
+		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+		t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+
+		cfg := CreateDefaultConfig().(*Config)
+		cfg.Project = "my-project"
+		cfg.Dataset = "otel"
+		cfg.Endpoint.URL = bqSrv.Addr()
+		cfg.Endpoint.Insecure = true
+		cfg.Endpoint.WithoutAuthentication = true
+		cfg.Offload.Enabled = true
+		cfg.Offload.Bucket = bucket
+		cfg.Offload.MinBytes = 64
+		cfg.Offload.MaxConcurrency = 1
+		cfg.Quarantine.Enabled = true
+		cfg.QueueSettings = configoptional.None[exporterhelper.QueueBatchConfig]()
+		cfg.BackOffConfig.Enabled = true
+		cfg.BackOffConfig.InitialInterval = 15 * time.Millisecond
+		cfg.BackOffConfig.MaxInterval = 30 * time.Millisecond
+		cfg.BackOffConfig.MaxElapsedTime = 2 * time.Second
+
+		set := exportertest.NewNopSettings(metadata.Type)
+		set.MeterProvider = mp
+		logsExp, err := CreateLogsExporter(context.Background(), set, cfg)
+		if err != nil {
+			t.Fatalf("CreateLogsExporter: %v", err)
+		}
+		if err := logsExp.Start(context.Background(), componenttest.NewNopHost()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = logsExp.Shutdown(context.Background()) })
+
+		ld := plog.NewLogs()
+		lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(1_700_000_000_000_000_000)
+		lr.Body().SetStr(payload)
+
+		if err := logsExp.ConsumeLogs(context.Background(), ld); err != nil {
+			t.Fatalf("ConsumeLogs returned %v, want nil after transient 401 retry recovery", err)
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Errorf("GCS log upload attempts = %d, want 2", got)
+		}
+		if got := bqSrv.RowCount("otel_logs"); got != 1 {
+			t.Errorf("otel_logs row count = %d, want 1", got)
+		}
+		if got := bqSrv.RowCount("otel_quarantine"); got != 0 {
+			t.Errorf("otel_quarantine row count = %d, want 0", got)
+		}
+		if got := metricInt64SumWithAttr(t, reader, "otelcol_exporter_bigquery_rejected_rows", "reason", "offload_permanent"); got != 0 {
+			t.Errorf("rejected_rows{reason=offload_permanent} = %d, want 0", got)
+		}
+	})
 }
