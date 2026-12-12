@@ -126,7 +126,9 @@ type Config struct {
 	// '*' is a glob where '*' matches any run of characters.
 	BlockedKeys []string
 	// BlockedValuePatterns are RE2 regular expressions. Every match inside a
-	// string value is replaced by MaskReplacement.
+	// string attribute value, span name, span status message, span event name,
+	// or (when RedactLogBody is set) string log body is replaced by
+	// MaskReplacement.
 	BlockedValuePatterns []string
 	// MaskReplacement is the replacement text. Empty means
 	// DefaultMaskReplacement.
@@ -426,6 +428,22 @@ func (r *Redactor) walkTraces(td ptrace.Traces, apply bool, c *counts) (hit bool
 }
 
 func (r *Redactor) walkSpan(span ptrace.Span, apply bool, c *counts) (hit bool) {
+	if r.valuePattern != nil {
+		if out, ok := r.scrubString(span.Name(), apply, c); ok {
+			if !apply {
+				return true
+			}
+			span.SetName(out)
+			hit = true
+		}
+		if out, ok := r.scrubString(span.Status().Message(), apply, c); ok {
+			if !apply {
+				return true
+			}
+			span.Status().SetMessage(out)
+			hit = true
+		}
+	}
 	if r.walkMap(span.Attributes(), apply, c) {
 		if !apply {
 			return true
@@ -433,6 +451,15 @@ func (r *Redactor) walkSpan(span ptrace.Span, apply bool, c *counts) (hit bool) 
 		hit = true
 	}
 	for _, ev := range span.Events().All() {
+		if r.valuePattern != nil {
+			if out, ok := r.scrubString(ev.Name(), apply, c); ok {
+				if !apply {
+					return true
+				}
+				ev.SetName(out)
+				hit = true
+			}
+		}
 		if r.walkMap(ev.Attributes(), apply, c) {
 			if !apply {
 				return true
@@ -596,24 +623,33 @@ func (r *Redactor) walkMap(m pcommon.Map, apply bool, c *counts) (hit bool) {
 	return hit
 }
 
+func (r *Redactor) scrubString(s string, apply bool, c *counts) (string, bool) {
+	if r.valuePattern == nil || s == "" {
+		return "", false
+	}
+	if !apply {
+		return "", r.valuePattern.MatchString(s)
+	}
+	// Literal replacement: a mask such as "$1" must not expand.
+	out := r.valuePattern.ReplaceAllLiteralString(s, r.mask)
+	if out == s {
+		return "", false
+	}
+	c.values++
+	return out, true
+}
+
 func (r *Redactor) walkValue(v pcommon.Value, apply bool, c *counts) (hit bool) {
 	switch v.Type() {
 	case pcommon.ValueTypeStr:
-		if r.valuePattern == nil {
-			return false
+		if out, ok := r.scrubString(v.Str(), apply, c); ok {
+			if !apply {
+				return true
+			}
+			v.SetStr(out)
+			return true
 		}
-		s := v.Str()
-		if !apply {
-			return r.valuePattern.MatchString(s)
-		}
-		// Literal replacement: a mask such as "$1" must not expand.
-		out := r.valuePattern.ReplaceAllLiteralString(s, r.mask)
-		if out == s {
-			return false
-		}
-		v.SetStr(out)
-		c.values++
-		return true
+		return false
 	case pcommon.ValueTypeMap:
 		return r.walkMap(v.Map(), apply, c)
 	case pcommon.ValueTypeSlice:

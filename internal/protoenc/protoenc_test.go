@@ -1524,3 +1524,135 @@ func TestEncodeMetricWireMatchesPlanAndDynamicPBPackedWireBytes(t *testing.T) {
 		}
 	}
 }
+
+func TestEncodeMetricWireExemplarValueTypes(t *testing.T) {
+	metEnc, err := New(schema.MetricsTableSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const ts = pcommon.Timestamp(1_700_000_000_000_000_000)
+	fixed := time.Unix(1_700_000_000, 0).UTC()
+
+	md := pmetric.NewMetrics()
+	sm := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
+	m := sm.Metrics().AppendEmpty()
+	m.SetName("http.requests")
+	dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+	dp.SetTimestamp(ts)
+	dp.SetDoubleValue(1.5)
+
+	exDouble := dp.Exemplars().AppendEmpty()
+	exDouble.SetTimestamp(ts + 1)
+	exDouble.SetDoubleValue(12.5)
+	exDouble.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+	exDouble.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, 7, 8})
+	exDouble.FilteredAttributes().PutStr("k", "double")
+
+	exDoubleZero := dp.Exemplars().AppendEmpty()
+	exDoubleZero.SetTimestamp(ts + 2)
+	exDoubleZero.SetDoubleValue(0)
+
+	exInt := dp.Exemplars().AppendEmpty()
+	exInt.SetTimestamp(ts + 3)
+	exInt.SetIntValue(-42)
+	exInt.FilteredAttributes().PutStr("k", "int")
+
+	exIntZero := dp.Exemplars().AppendEmpty()
+	exIntZero.SetTimestamp(ts + 4)
+	exIntZero.SetIntValue(0)
+
+	exEmpty := dp.Exemplars().AppendEmpty()
+	exEmpty.SetTimestamp(ts + 5)
+	exEmpty.FilteredAttributes().PutStr("k", "empty")
+
+	mOpts := transform.Options{
+		Limits:   transform.DefaultLimits(),
+		Now:      func() time.Time { return fixed },
+		Contract: schema.ContractV1Candidate,
+	}
+	mRows, mRej := transform.MetricRows(md, mOpts)
+	if len(mRej) != 0 || len(mRows) != 1 {
+		t.Fatalf("MetricRows = (%d, %+v)", len(mRows), mRej)
+	}
+	streamWire, _, sRej, sDrops := transform.StreamMetricRows(md, mOpts, 0, metEnc)
+	if len(sRej) != 0 || len(sDrops) != 0 || len(streamWire) != 1 {
+		t.Fatalf("StreamMetricRows = (%d, %+v, %+v)", len(streamWire), sRej, sDrops)
+	}
+
+	dynMD := buildDynamicDescriptor(t, metEnc.Descriptor())
+	dynBytes, err := metEnc.encodeDynamicPB(mRows[0])
+	if err != nil {
+		t.Fatalf("encodeDynamicPB: %v", err)
+	}
+	planBytes, err := metEnc.Encode(mRows[0])
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+
+	// Report three-way parity mismatches non-fatally (with want, plan, and
+	// stream messages) so the named per-exemplar assertions below still run
+	// to pinpoint which case regressed.
+	decoded := checkWireParity(t, "exemplar value types", dynMD, dynBytes, planBytes, streamWire[0])
+
+	wantCases := []struct {
+		name       string
+		hasDouble  bool
+		wantDouble float64
+		hasInt     bool
+		wantInt    int64
+	}{
+		{name: "double_nonzero", hasDouble: true, wantDouble: 12.5},
+		{name: "double_zero", hasDouble: true, wantDouble: 0},
+		{name: "int_negative", hasInt: true, wantInt: -42},
+		{name: "int_zero", hasInt: true, wantInt: 0},
+		{name: "empty", hasDouble: false, hasInt: false},
+	}
+
+	exField := dynMD.Fields().ByName("exemplars")
+	for _, enc := range []struct {
+		name string
+		msg  *dynamicpb.Message
+	}{
+		{name: "stream", msg: decoded.stream},
+		{name: "plan", msg: decoded.plan},
+	} {
+		exList := enc.msg.Get(exField).List()
+		if exList.Len() != len(wantCases) {
+			t.Fatalf("%s: exemplars len = %d, want %d", enc.name, exList.Len(), len(wantCases))
+		}
+		for i, tc := range wantCases {
+			exMsg := exList.Get(i).Message()
+			if gotHasDouble := has(t, exMsg, "value_double"); gotHasDouble != tc.hasDouble {
+				t.Errorf("%s/%s: has(value_double) = %v, want %v", enc.name, tc.name, gotHasDouble, tc.hasDouble)
+			} else if tc.hasDouble {
+				if got := get(t, exMsg, "value_double").Float(); got != tc.wantDouble {
+					t.Errorf("%s/%s: value_double = %v, want %v", enc.name, tc.name, got, tc.wantDouble)
+				}
+			}
+			if gotHasInt := has(t, exMsg, "value_int64"); gotHasInt != tc.hasInt {
+				t.Errorf("%s/%s: has(value_int64) = %v, want %v", enc.name, tc.name, gotHasInt, tc.hasInt)
+			} else if tc.hasInt {
+				if got := get(t, exMsg, "value_int64").Int(); got != tc.wantInt {
+					t.Errorf("%s/%s: value_int64 = %d, want %d", enc.name, tc.name, got, tc.wantInt)
+				}
+			}
+		}
+	}
+
+	// Guard against future pdata releases introducing a new ExemplarValueType
+	// constant without updating the switches in internal/protoenc/wire_encoder.go
+	// and internal/transform/metrics.go (writeHashExemplarsV1, encodeExemplarsV1).
+	t.Run("known_pmetric_exemplar_value_types_are_exhaustive", func(t *testing.T) {
+		known := map[pmetric.ExemplarValueType]bool{
+			pmetric.ExemplarValueTypeEmpty:  true,
+			pmetric.ExemplarValueTypeInt:    true,
+			pmetric.ExemplarValueTypeDouble: true,
+		}
+		for v := pmetric.ExemplarValueType(0); v < 16; v++ {
+			if name := v.String(); name != "" && !known[v] {
+				t.Errorf("unhandled pmetric.ExemplarValueType %d (%q): update switches in internal/protoenc/wire_encoder.go and internal/transform/metrics.go", v, name)
+			}
+		}
+	})
+}

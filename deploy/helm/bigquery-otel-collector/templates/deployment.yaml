@@ -3,6 +3,8 @@
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
 {{- $autoscaling := .Values.autoscaling | default dict -}}
 {{- $healthCheck := .Values.healthCheck | default dict -}}
+{{- $metricsEnabled := eq (include "bigquery-otel-collector.metricsEnabled" .) "true" -}}
+{{- $metricsPort := include "bigquery-otel-collector.metricsPort" . -}}
 {{- if and $persistence.enabled $persistentQueue.enabled -}}
 {{- fail "persistence.enabled and persistentQueue.enabled are mutually exclusive: use persistence.enabled for a single-replica Deployment PVC or persistentQueue.enabled for StatefulSet per-pod volumeClaimTemplates" -}}
 {{- end -}}
@@ -29,7 +31,7 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
   {{- if $persistentQueue.enabled }}
-  serviceName: {{ .Release.Name }}
+  serviceName: {{ include "bigquery-otel-collector.statefulSetServiceName" . }}
   {{- end }}
   {{- if not $autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
@@ -82,9 +84,11 @@ spec:
             - name: otlp-http
               containerPort: {{ .Values.receivers.http.port }}
               protocol: TCP
+            {{- if $metricsEnabled }}
             - name: metrics
-              containerPort: 8888
+              containerPort: {{ $metricsPort }}
               protocol: TCP
+            {{- end }}
             {{- if $healthCheck.enabled }}
             - name: health
               containerPort: {{ $healthCheck.port }}
