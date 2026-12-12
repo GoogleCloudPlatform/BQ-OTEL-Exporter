@@ -10,6 +10,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -179,12 +180,19 @@ func TestBoundedCommandHelperProcess(_ *testing.T) {
 			os.Exit(2)
 		}
 		// Wait until pipe_sleeper has started and inherited stdout/stderr.
+		pidRecorded := false
 		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
 			if _, err := os.Stat(pidFile); err == nil {
+				pidRecorded = true
 				break
 			}
 			time.Sleep(5 * time.Millisecond)
+		}
+		if !pidRecorded {
+			_ = child.Process.Kill()
+			_, _ = fmt.Fprintf(os.Stderr, "spawner_holding_pipe: pipe_sleeper did not record its PID in %s within 10s\n", pidFile)
+			os.Exit(2)
 		}
 		if os.Getenv(boundedHelperExitEarlyEnv) == "1" {
 			_, _ = fmt.Fprintln(os.Stdout, "spawner-exiting-0")
@@ -269,9 +277,24 @@ func TestBoundedBashCommandTerminatesWithBackgroundPipeHolder(t *testing.T) {
 			boundedHelperExitEarlyEnv+"=1",
 		)
 
+		type cmdResult struct {
+			out []byte
+			err error
+		}
+		done := make(chan cmdResult, 1)
+		go func() {
+			out, err := cmd.CombinedOutput()
+			done <- cmdResult{out: out, err: err}
+		}()
+
+		// Start the clock only once pipe_sleeper has recorded its PID (the
+		// spawner exits right after), so cold helper startup under -race or
+		// -cover does not eat into the WaitDelay budget.
+		_ = waitForRecordedPID(t, pidFile, 10*time.Second)
 		start := time.Now()
-		out, runErr := cmd.CombinedOutput()
+		res := <-done
 		elapsed := time.Since(start)
+		out, runErr := res.out, res.err
 
 		if !errors.Is(runErr, exec.ErrWaitDelay) {
 			t.Fatalf("CombinedOutput err = %v, want errors.Is(_, exec.ErrWaitDelay) (out=%q)", runErr, out)
@@ -350,8 +373,13 @@ wait "$child"`
 		// stdout/stderr pipes inherited.
 		script := `"$HELPER_EXE" -test.run='^TestBoundedCommandHelperProcess$' &
 sleep 30`
-		cmd := newBoundedBashCommand(ctx, "--noprofile", "--norc", "-c", script)
-		cmd.WaitDelay = 250 * time.Millisecond
+		// Build through newBoundedCommandWithWaitDelay instead of assigning
+		// cmd.WaitDelay by hand, so dropping configureBoundedCommand from the
+		// helper fails this subtest.
+		cmd := newBoundedCommandWithWaitDelay(ctx, 250*time.Millisecond, "bash", "--noprofile", "--norc", "-c", script)
+		if cmd.WaitDelay != 250*time.Millisecond {
+			t.Fatalf("cmd.WaitDelay = %v, want 250ms from newBoundedCommandWithWaitDelay", cmd.WaitDelay)
+		}
 		cmd.Env = cleanBashEnv(
 			"HELPER_EXE="+exe,
 			boundedHelperModeEnv+"=setsid_pipe_holder",
@@ -460,38 +488,37 @@ func TestFailIfBoundedCommandTimedOutDistinguishesTimeoutFromRejection(t *testin
 	})
 }
 
-// deferredSliceBUnboundedRunnerFiles lists the only tools/repocheck file whose
-// migration to newBoundedCommand is deferred to Issue #337 Slice B so Slice A
-// stays 100% file-disjoint from open PR #316 (contrib_verify_workflow_test.go)
-// and open PR #318 (release_assets_test.go).
+// deferredSliceBUnboundedRunnerFiles lists the tools/repocheck files that still
+// build raw os/exec commands and are therefore exempt from
+// TestRepocheckRunnersUseBoundedCommand. contrib_verify_workflow_test.go stays
+// exempt while the pending Issue #360 change edits it. The test fails once an
+// exempt file no longer builds any raw command, so an exemption cannot outlive
+// the file's migration to newBoundedCommand.
 var deferredSliceBUnboundedRunnerFiles = map[string]bool{
 	"contrib_verify_workflow_test.go": true,
 }
 
-func isMustBoundProgramLiteral(expr ast.Expr) (string, bool) {
-	lit, ok := expr.(*ast.BasicLit)
-	if !ok || lit.Kind != token.STRING {
-		return "", false
-	}
-	unquoted, err := strconv.Unquote(lit.Value)
-	if err != nil {
-		return "", false
-	}
-	base := filepath.Base(unquoted)
-	switch base {
-	case "bash", "sh", "git":
-		return unquoted, true
-	default:
-		return "", false
-	}
+// rawCommandConstructors are the os/exec functions that create a subprocess.
+// Repocheck runners must reach them only through newBoundedCommand,
+// newBoundedCommandWithWaitDelay or newBoundedBashCommand.
+var rawCommandConstructors = map[string]bool{
+	"Command":        true,
+	"CommandContext": true,
 }
 
-// findUnboundedCommandViolations scans a Go source file in tools/repocheck for:
-//  1. Any raw exec.CommandContext(...) call (all context-bounded subprocesses
-//     must route through newBoundedCommand / newBoundedBashCommand so process
-//     groups and WaitDelay are configured consistently).
-//  2. Any raw exec.Command("bash"|"sh"|"git", ...) call with no context or
-//     WaitDelay.
+// findUnboundedCommandViolations scans a Go source file in tools/repocheck for
+// raw os/exec subprocess construction, whatever name the file imports os/exec
+// under (exec, an alias such as osexec, or a dot import):
+//  1. Any exec.CommandContext(...) call: context-bounded subprocesses must
+//     route through newBoundedCommand / newBoundedBashCommand so process
+//     groups and WaitDelay are configured consistently.
+//  2. Any exec.Command(...) call, whether argv0 is a literal program (bash,
+//     sh, git, python3, terraform, go, awk, ...) or a variable such as a
+//     resolved binary path: it has no deadline, no process-group teardown and
+//     no WaitDelay.
+//  3. exec.Command or exec.CommandContext used as a function value, which
+//     would hide the calls above behind a local name.
+//  4. A dot import of os/exec, which would make those calls unqualified.
 func findUnboundedCommandViolations(filename string, src []byte) ([]string, error) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, filename, src, 0)
@@ -499,31 +526,54 @@ func findUnboundedCommandViolations(filename string, src []byte) ([]string, erro
 		return nil, err
 	}
 	var violations []string
+	execNames := map[string]bool{}
+	for _, imp := range file.Imports {
+		if path, err := strconv.Unquote(imp.Path.Value); err != nil || path != "os/exec" {
+			continue
+		}
+		switch {
+		case imp.Name == nil:
+			execNames["exec"] = true
+		case imp.Name.Name == ".":
+			violations = append(violations, fmt.Sprintf(
+				"%s:%d: dot import of os/exec hides raw Command/CommandContext calls; import os/exec by name and use newBoundedCommand or newBoundedBashCommand",
+				filename, fset.Position(imp.Pos()).Line))
+		case imp.Name.Name != "_":
+			execNames[imp.Name.Name] = true
+		}
+	}
+
+	calls := map[ast.Expr]*ast.CallExpr{}
 	ast.Inspect(file, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok {
-			return true
-		}
-		pkgIdent, ok := sel.X.(*ast.Ident)
-		if !ok || pkgIdent.Name != "exec" {
-			return true
-		}
-		pos := fset.Position(call.Pos())
-		switch sel.Sel.Name {
-		case "CommandContext":
-			violations = append(violations, fmt.Sprintf("%s:%d: raw exec.CommandContext call; use newBoundedCommand or newBoundedBashCommand",
-				filename, pos.Line))
-		case "Command":
-			if len(call.Args) > 0 {
-				if prog, mustBound := isMustBoundProgramLiteral(call.Args[0]); mustBound {
-					violations = append(violations, fmt.Sprintf("%s:%d: unbounded exec.Command(%q, ...) call; use newBoundedCommand or newBoundedBashCommand",
-						filename, pos.Line, prog))
-				}
+		switch node := n.(type) {
+		case *ast.CallExpr:
+			// ast.Inspect visits a call before its Fun, so the selector case
+			// below already knows whether a constructor is being called.
+			calls[node.Fun] = node
+		case *ast.SelectorExpr:
+			pkgIdent, ok := node.X.(*ast.Ident)
+			if !ok || !execNames[pkgIdent.Name] || !rawCommandConstructors[node.Sel.Name] {
+				return true
 			}
+			line := fset.Position(node.Pos()).Line
+			call := calls[node]
+			if call == nil {
+				violations = append(violations, fmt.Sprintf(
+					"%s:%d: raw %s.%s used as a function value; use newBoundedCommand or newBoundedBashCommand",
+					filename, line, pkgIdent.Name, node.Sel.Name))
+				return true
+			}
+			argv0Idx := 0
+			if node.Sel.Name == "CommandContext" {
+				argv0Idx = 1
+			}
+			argv0 := "<missing>"
+			if len(call.Args) > argv0Idx {
+				argv0 = types.ExprString(call.Args[argv0Idx])
+			}
+			violations = append(violations, fmt.Sprintf(
+				"%s:%d: raw %s.%s call (argv0 %s); use newBoundedCommand or newBoundedBashCommand",
+				filename, line, pkgIdent.Name, node.Sel.Name, argv0))
 		}
 		return true
 	})
@@ -532,25 +582,94 @@ func findUnboundedCommandViolations(filename string, src []byte) ([]string, erro
 
 func TestRepocheckRunnersUseBoundedCommand(t *testing.T) {
 	t.Run("negative_mutations_flagged_by_AST_scanner", func(t *testing.T) {
-		badSrc := []byte(`package repocheck
+		for _, tc := range []struct {
+			name string
+			src  string
+			want int
+		}{
+			{
+				name: "literal_and_variable_programs_and_function_values",
+				src: `package repocheck
 import (
 	"context"
 	"os/exec"
 )
-func bad(ctx context.Context) {
+func bad(ctx context.Context, bin string) {
 	_ = exec.CommandContext(ctx, "bash", "-c", "echo hi")
 	_ = exec.CommandContext(ctx, "git", "status")
 	_ = exec.Command("sh", "-c", "echo hi")
 	_ = exec.Command("/bin/bash", "-c", "echo hi")
 	_ = exec.Command("git", "init")
+	_ = exec.Command(bin, "--version")
+	_ = exec.Command("python3", "-c", "pass")
+	_ = exec.Command("terraform", "version")
+	_ = exec.Command("go", "env")
+	run := exec.Command
+	_ = run
+}
+`,
+				want: 10,
+			},
+			{
+				name: "aliased_os_exec_import",
+				src: `package repocheck
+import (
+	"context"
+	osexec "os/exec"
+)
+func bad(ctx context.Context, tfBin string) {
+	_ = osexec.Command(tfBin, "console")
+	_ = osexec.CommandContext(ctx, "go", "env")
+}
+`,
+				want: 2,
+			},
+			{
+				name: "dot_os_exec_import",
+				src: `package repocheck
+import . "os/exec"
+func bad() { _ = Command("bash", "-c", "echo hi") }
+`,
+				want: 1,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := findUnboundedCommandViolations("synthetic_test.go", []byte(tc.src))
+				if err != nil {
+					t.Fatalf("findUnboundedCommandViolations: %v", err)
+				}
+				if len(got) != tc.want {
+					t.Fatalf("violations = %d (%v), want %d", len(got), got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("bounded_helpers_and_other_os_exec_uses_not_flagged", func(t *testing.T) {
+		src := []byte(`package repocheck
+import (
+	"context"
+	"errors"
+	"os/exec"
+)
+type runner struct{}
+func (runner) Command(string) {}
+func good(ctx context.Context, err error) {
+	_, _ = exec.LookPath("bash")
+	var exitErr *exec.ExitError
+	_ = errors.As(err, &exitErr)
+	_ = errors.Is(err, exec.ErrWaitDelay)
+	runner{}.Command("bash")
+	_ = newBoundedCommand(ctx, "bash")
+	_ = newBoundedBashCommand(ctx, "-c", "true")
 }
 `)
-		got, err := findUnboundedCommandViolations("synthetic_test.go", badSrc)
+		got, err := findUnboundedCommandViolations("synthetic_test.go", src)
 		if err != nil {
 			t.Fatalf("findUnboundedCommandViolations: %v", err)
 		}
-		if len(got) != 5 {
-			t.Fatalf("violations = %d (%v), want 5", len(got), got)
+		if len(got) != 0 {
+			t.Fatalf("violations = %v, want none", got)
 		}
 	})
 
@@ -561,14 +680,21 @@ func bad(ctx context.Context) {
 	}
 
 	var allViolations []string
+	for name := range deferredSliceBUnboundedRunnerFiles {
+		if _, err := os.Stat(filepath.Join(repocheckDir, name)); err != nil {
+			allViolations = append(allViolations, fmt.Sprintf(
+				"%s: listed in deferredSliceBUnboundedRunnerFiles but cannot be read: %v", name, err))
+		}
+	}
 	for _, entry := range entries {
 		name := entry.Name()
 		if entry.IsDir() || !strings.HasSuffix(name, ".go") {
 			continue
 		}
-		// cmd_bound_test.go implements newBoundedCommand itself and houses the
-		// explicit WaitDelay-only unit test that omits process-group teardown.
-		if name == "cmd_bound_test.go" || deferredSliceBUnboundedRunnerFiles[name] {
+		// cmd_bound_test.go implements newBoundedCommand itself, houses the
+		// explicit WaitDelay-only unit test that omits process-group teardown,
+		// and starts the pipe-holding helper grandchild with a raw command.
+		if name == "cmd_bound_test.go" {
 			continue
 		}
 		raw, err := os.ReadFile(filepath.Join(repocheckDir, name))
@@ -579,11 +705,18 @@ func bad(ctx context.Context) {
 		if err != nil {
 			t.Fatalf("parsing %s: %v", name, err)
 		}
+		if deferredSliceBUnboundedRunnerFiles[name] {
+			if len(v) == 0 {
+				allViolations = append(allViolations, fmt.Sprintf(
+					"%s: builds no raw os/exec commands any more; remove it from deferredSliceBUnboundedRunnerFiles", name))
+			}
+			continue
+		}
 		allViolations = append(allViolations, v...)
 	}
 	slices.Sort(allViolations)
 	if len(allViolations) > 0 {
-		t.Fatalf("unbounded shell or raw exec.CommandContext calls in tools/repocheck:\n%s",
+		t.Fatalf("raw os/exec subprocess construction in tools/repocheck:\n%s",
 			strings.Join(allViolations, "\n"))
 	}
 }
