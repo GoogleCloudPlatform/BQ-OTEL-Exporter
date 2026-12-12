@@ -260,8 +260,10 @@ offload:
 for the same payload across batches, avoiding redundant GCS uploads. The
 exporter does not delete offloaded objects; configure a [GCS lifecycle
 policy](https://cloud.google.com/storage/docs/lifecycle) to manage retention.
-A `401`/`403`/`404` on GCS upload is classified as a permanent error and
-routes the record to quarantine instead of triggering retries.
+A `403`/`404` on GCS upload is classified as a permanent error and
+routes the record to quarantine instead of triggering retries, whereas an HTTP
+`401` (such as a transient OAuth2 or Workload Identity token refresh race) is
+classified as retryable up to `retry_on_failure.max_elapsed_time`.
 
 ### Quarantine and Replay
 

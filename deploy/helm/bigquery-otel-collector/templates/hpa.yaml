@@ -9,6 +9,7 @@ cannot protect the second lookup there.
 {{- $autoscaling := .Values.autoscaling | default dict -}}
 {{- $persistence := .Values.persistence | default dict -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
+{{- $metricsEnabled := eq (include "bigquery-otel-collector.metricsEnabled" .) "true" -}}
 {{- if $autoscaling.enabled }}
 {{- if $persistence.enabled -}}
 {{- fail "persistence.enabled cannot be combined with autoscaling.enabled: standalone Deployment persistence mounts a single ReadWriteOnce PVC across all replicas; use persistentQueue.enabled=true (StatefulSet volumeClaimTemplates) instead" -}}
@@ -53,6 +54,9 @@ cannot protect the second lookup there.
 {{- $hasDepth := $queueDepthMetric.enabled -}}
 {{- if not (or $hasCPU $hasAdmitted $hasDepth) -}}
 {{- fail "autoscaling.enabled requires at least one active metric (targetCPUUtilizationPercentage > 0, admittedRateMetric.enabled, or queueDepthMetric.enabled)" -}}
+{{- end -}}
+{{- if and (or $hasAdmitted $hasDepth) (not $metricsEnabled) -}}
+{{- fail "autoscaling pod metrics (admittedRateMetric or queueDepthMetric) require telemetry.metrics.enabled to be true so Collector pods expose internal telemetry for scraping" -}}
 {{- end -}}
 {{- $scaleDownSelectPolicy := "" -}}
 {{- if hasKey $scaleDown "selectPolicy" -}}
