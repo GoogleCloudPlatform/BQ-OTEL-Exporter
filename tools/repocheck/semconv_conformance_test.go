@@ -13,7 +13,6 @@ import (
 	"go/token"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -154,9 +153,8 @@ func parsePinnedSemConvKeys(repoRoot string) (keys map[string]string, versions [
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "go", "list", "-m", "-f", "{{.Dir}}", "go.opentelemetry.io/otel")
+	cmd := newBoundedCommand(ctx, "go", "list", "-m", "-f", "{{.Dir}}", "go.opentelemetry.io/otel")
 	cmd.Dir = repoRoot
-	cmd.WaitDelay = 2 * time.Second
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
