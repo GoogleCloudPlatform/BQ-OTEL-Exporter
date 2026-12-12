@@ -1668,53 +1668,62 @@ func TestValidatePartitionGranularityClusteringAndSearchIndex(t *testing.T) {
 }
 
 func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
+	// Every quarantine collision error carries the same fixed text, which
+	// already names traces.table, logs.table, and metrics.table. Only the
+	// suffix says which signal table actually collided, so the quarantine
+	// cases assert the full message and that no other signal is blamed.
+	const quarantineFixedText = "must differ from traces.table and logs.table (and metrics.table): "
 	t.Run("collisions_rejected", func(t *testing.T) {
 		cases := []struct {
-			name     string
-			mutate   func(*Config)
-			wantSubs []string
+			name   string
+			mutate func(*Config)
+			// want lists every collision error the config must produce,
+			// verbatim. The error must report no other collision.
+			want []string
+			// notWant lists text the error must not contain.
+			notWant []string
 		}{
 			{
 				name: "traces_and_logs_exact",
 				mutate: func(c *Config) {
 					c.Logs.Table = c.Traces.Table
 				},
-				wantSubs: []string{"traces.table", "logs.table", "must differ"},
+				want: []string{`traces.table ("otel_spans") and logs.table ("otel_spans") must differ case-insensitively`},
 			},
 			{
 				name: "traces_and_logs_mixed_case",
 				mutate: func(c *Config) {
 					c.Logs.Table = "OTEL_SPANS"
 				},
-				wantSubs: []string{"traces.table", "logs.table", "OTEL_SPANS", "must differ"},
+				want: []string{`traces.table ("otel_spans") and logs.table ("OTEL_SPANS") must differ case-insensitively`},
 			},
 			{
 				name: "traces_and_metrics_exact",
 				mutate: func(c *Config) {
 					c.Metrics.Table = c.Traces.Table
 				},
-				wantSubs: []string{"traces.table", "metrics.table", "must differ"},
+				want: []string{`traces.table ("otel_spans") and metrics.table ("otel_spans") must differ case-insensitively`},
 			},
 			{
 				name: "traces_and_metrics_mixed_case",
 				mutate: func(c *Config) {
 					c.Metrics.Table = "Otel_Spans"
 				},
-				wantSubs: []string{"traces.table", "metrics.table", "Otel_Spans", "must differ"},
+				want: []string{`traces.table ("otel_spans") and metrics.table ("Otel_Spans") must differ case-insensitively`},
 			},
 			{
 				name: "logs_and_metrics_exact",
 				mutate: func(c *Config) {
 					c.Metrics.Table = c.Logs.Table
 				},
-				wantSubs: []string{"logs.table", "metrics.table", "must differ"},
+				want: []string{`logs.table ("otel_logs") and metrics.table ("otel_logs") must differ case-insensitively`},
 			},
 			{
 				name: "logs_and_metrics_mixed_case",
 				mutate: func(c *Config) {
 					c.Metrics.Table = "OTEL_LOGS"
 				},
-				wantSubs: []string{"logs.table", "metrics.table", "OTEL_LOGS", "must differ"},
+				want: []string{`logs.table ("otel_logs") and metrics.table ("OTEL_LOGS") must differ case-insensitively`},
 			},
 			{
 				name: "quarantine_and_traces_exact",
@@ -1722,7 +1731,9 @@ func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
 					c.Quarantine.Enabled = true
 					c.Quarantine.Table = c.Traces.Table
 				},
-				wantSubs: []string{"quarantine.table", "traces.table", "must differ"},
+				want: []string{`quarantine.table "otel_spans" ` + quarantineFixedText +
+					`collides case-insensitively with traces.table ("otel_spans")`},
+				notWant: []string{"collides case-insensitively with logs.table", "collides case-insensitively with metrics.table"},
 			},
 			{
 				name: "quarantine_and_traces_mixed_case",
@@ -1730,7 +1741,9 @@ func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
 					c.Quarantine.Enabled = true
 					c.Quarantine.Table = "OTEL_SPANS"
 				},
-				wantSubs: []string{"quarantine.table", "traces.table", "OTEL_SPANS", "must differ"},
+				want: []string{`quarantine.table "OTEL_SPANS" ` + quarantineFixedText +
+					`collides case-insensitively with traces.table ("otel_spans")`},
+				notWant: []string{"collides case-insensitively with logs.table", "collides case-insensitively with metrics.table"},
 			},
 			{
 				name: "quarantine_and_logs_exact",
@@ -1738,7 +1751,9 @@ func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
 					c.Quarantine.Enabled = true
 					c.Quarantine.Table = c.Logs.Table
 				},
-				wantSubs: []string{"quarantine.table", "logs.table", "must differ"},
+				want: []string{`quarantine.table "otel_logs" ` + quarantineFixedText +
+					`collides case-insensitively with logs.table ("otel_logs")`},
+				notWant: []string{"collides case-insensitively with traces.table", "collides case-insensitively with metrics.table"},
 			},
 			{
 				name: "quarantine_and_logs_mixed_case",
@@ -1746,7 +1761,9 @@ func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
 					c.Quarantine.Enabled = true
 					c.Quarantine.Table = "Otel_Logs"
 				},
-				wantSubs: []string{"quarantine.table", "logs.table", "Otel_Logs", "must differ"},
+				want: []string{`quarantine.table "Otel_Logs" ` + quarantineFixedText +
+					`collides case-insensitively with logs.table ("otel_logs")`},
+				notWant: []string{"collides case-insensitively with traces.table", "collides case-insensitively with metrics.table"},
 			},
 			{
 				name: "quarantine_and_metrics_exact",
@@ -1754,7 +1771,9 @@ func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
 					c.Quarantine.Enabled = true
 					c.Quarantine.Table = c.Metrics.Table
 				},
-				wantSubs: []string{"quarantine.table", "metrics.table", "must differ"},
+				want: []string{`quarantine.table "otel_metrics" ` + quarantineFixedText +
+					`collides case-insensitively with metrics.table ("otel_metrics")`},
+				notWant: []string{"collides case-insensitively with traces.table", "collides case-insensitively with logs.table"},
 			},
 			{
 				name: "quarantine_and_metrics_mixed_case",
@@ -1762,7 +1781,26 @@ func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
 					c.Quarantine.Enabled = true
 					c.Quarantine.Table = "OTEL_METRICS"
 				},
-				wantSubs: []string{"quarantine.table", "metrics.table", "OTEL_METRICS", "must differ"},
+				want: []string{`quarantine.table "OTEL_METRICS" ` + quarantineFixedText +
+					`collides case-insensitively with metrics.table ("otel_metrics")`},
+				notWant: []string{"collides case-insensitively with traces.table", "collides case-insensitively with logs.table"},
+			},
+			{
+				name: "quarantine_and_two_colliding_signals",
+				mutate: func(c *Config) {
+					c.Traces.Table = "shared_tbl"
+					c.Logs.Table = "SHARED_TBL"
+					c.Quarantine.Enabled = true
+					c.Quarantine.Table = "Shared_Tbl"
+				},
+				want: []string{
+					`traces.table ("shared_tbl") and logs.table ("SHARED_TBL") must differ case-insensitively`,
+					`quarantine.table "Shared_Tbl" ` + quarantineFixedText +
+						`collides case-insensitively with traces.table ("shared_tbl")`,
+					`quarantine.table "Shared_Tbl" ` + quarantineFixedText +
+						`collides case-insensitively with logs.table ("SHARED_TBL")`,
+				},
+				notWant: []string{"collides case-insensitively with metrics.table"},
 			},
 			{
 				name: "all_three_signals_same_case_insensitive",
@@ -1771,7 +1809,11 @@ func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
 					c.Logs.Table = "SHARED_TBL"
 					c.Metrics.Table = "Shared_Tbl"
 				},
-				wantSubs: []string{"traces.table", "logs.table", "metrics.table"},
+				want: []string{
+					`traces.table ("shared_tbl") and logs.table ("SHARED_TBL") must differ case-insensitively`,
+					`traces.table ("shared_tbl") and metrics.table ("Shared_Tbl") must differ case-insensitively`,
+					`logs.table ("SHARED_TBL") and metrics.table ("Shared_Tbl") must differ case-insensitively`,
+				},
 			},
 		}
 		for _, tc := range cases {
@@ -1780,13 +1822,21 @@ func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
 				tc.mutate(cfg)
 				err := cfg.Validate()
 				if err == nil {
-					t.Fatalf("Validate() = nil, want error containing %v", tc.wantSubs)
+					t.Fatalf("Validate() = nil, want errors %q", tc.want)
 				}
 				msg := err.Error()
-				for _, sub := range tc.wantSubs {
-					if !strings.Contains(msg, sub) {
-						t.Errorf("Validate() error = %q, missing substring %q", msg, sub)
+				for _, w := range tc.want {
+					if !strings.Contains(msg, w) {
+						t.Errorf("Validate() error = %q, missing %q", msg, w)
 					}
+				}
+				for _, nw := range tc.notWant {
+					if strings.Contains(msg, nw) {
+						t.Errorf("Validate() error = %q, must not contain %q", msg, nw)
+					}
+				}
+				if got := strings.Count(msg, "must differ"); got != len(tc.want) {
+					t.Errorf("Validate() error = %q reports %d collisions, want %d", msg, got, len(tc.want))
 				}
 			})
 		}
@@ -1821,6 +1871,20 @@ func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
 					c.Quarantine.Table = "OTEL_LOGS"
 				},
 			},
+			{
+				name: "disabled_quarantine_matching_metrics_exact",
+				mutate: func(c *Config) {
+					c.Quarantine.Enabled = false
+					c.Quarantine.Table = c.Metrics.Table
+				},
+			},
+			{
+				name: "disabled_quarantine_matching_metrics_mixed_case",
+				mutate: func(c *Config) {
+					c.Quarantine.Enabled = false
+					c.Quarantine.Table = "Otel_Metrics"
+				},
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1828,6 +1892,109 @@ func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
 				tc.mutate(cfg)
 				if err := cfg.Validate(); err != nil {
 					t.Fatalf("Validate() unexpected error = %v", err)
+				}
+			})
+		}
+	})
+
+	// Table names are validated as configured, without trimming: a name
+	// with whitespace fails the character check, and only names that pass
+	// it are compared for collisions. A whitespace-only name is therefore
+	// reported the same way for the signal tables and for quarantine.table,
+	// whether or not quarantine is enabled.
+	t.Run("whitespace_and_malformed_names_report_only_the_character_error", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			mutate  func(*Config)
+			want    []string
+			notWant []string
+		}{
+			{
+				name: "whitespace_only_traces_table",
+				mutate: func(c *Config) {
+					c.Traces.Table = "   "
+				},
+				want:    []string{`traces.table "   " must contain only letters, numbers and underscores`},
+				notWant: []string{"traces.table must not be empty", "must differ"},
+			},
+			{
+				name: "whitespace_only_traces_and_logs_tables",
+				mutate: func(c *Config) {
+					c.Traces.Table = "  "
+					c.Logs.Table = "  "
+				},
+				want: []string{
+					`traces.table "  " must contain only letters, numbers and underscores`,
+					`logs.table "  " must contain only letters, numbers and underscores`,
+				},
+				notWant: []string{"must not be empty", "must differ"},
+			},
+			{
+				name: "padded_logs_table_matching_traces",
+				mutate: func(c *Config) {
+					c.Logs.Table = " otel_spans"
+				},
+				want:    []string{`logs.table " otel_spans" must contain only letters, numbers and underscores`},
+				notWant: []string{"must differ"},
+			},
+			{
+				name: "malformed_tables_differing_only_in_case",
+				mutate: func(c *Config) {
+					c.Traces.Table = "otel-spans"
+					c.Metrics.Table = "OTEL-SPANS"
+				},
+				want: []string{
+					`traces.table "otel-spans" must contain only letters, numbers and underscores`,
+					`metrics.table "OTEL-SPANS" must contain only letters, numbers and underscores`,
+				},
+				notWant: []string{"must differ"},
+			},
+			{
+				name: "whitespace_only_quarantine_table_enabled",
+				mutate: func(c *Config) {
+					c.Quarantine.Enabled = true
+					c.Quarantine.Table = "   "
+				},
+				want:    []string{`quarantine.table "   " must contain only letters, numbers and underscores`},
+				notWant: []string{"quarantine.table must not be empty when quarantine.enabled is set", "must differ"},
+			},
+			{
+				name: "whitespace_only_quarantine_table_disabled",
+				mutate: func(c *Config) {
+					c.Quarantine.Enabled = false
+					c.Quarantine.Table = "   "
+				},
+				want:    []string{`quarantine.table "   " must contain only letters, numbers and underscores`},
+				notWant: []string{"must not be empty", "must differ"},
+			},
+			{
+				name: "padded_quarantine_table_matching_logs_enabled",
+				mutate: func(c *Config) {
+					c.Quarantine.Enabled = true
+					c.Quarantine.Table = " otel_logs"
+				},
+				want:    []string{`quarantine.table " otel_logs" must contain only letters, numbers and underscores`},
+				notWant: []string{"must differ"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := validConfig()
+				tc.mutate(cfg)
+				err := cfg.Validate()
+				if err == nil {
+					t.Fatalf("Validate() = nil, want errors %q", tc.want)
+				}
+				msg := err.Error()
+				for _, w := range tc.want {
+					if !strings.Contains(msg, w) {
+						t.Errorf("Validate() error = %q, missing %q", msg, w)
+					}
+				}
+				for _, nw := range tc.notWant {
+					if strings.Contains(msg, nw) {
+						t.Errorf("Validate() error = %q, must not contain %q", msg, nw)
+					}
 				}
 			})
 		}
