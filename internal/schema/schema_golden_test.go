@@ -941,14 +941,36 @@ func validateSearchIndex(tableName string, idx SearchIndexSnapshot) []string {
 	return violations
 }
 
+// columnNames records the column names seen at one level of a schema.
+// BigQuery compares column names case-insensitively, so a name that differs
+// from an earlier one only in case is a duplicate too.
+type columnNames map[string]string
+
+// add records name, a column under prefix, and returns the duplicate-column
+// violation for it, or "" when no earlier column under prefix has the same
+// name ignoring case.
+func (c columnNames) add(prefix, name string) string {
+	key := asciiLower(name)
+	first, dup := c[key]
+	if !dup {
+		c[key] = name
+		return ""
+	}
+	if first == name {
+		return fmt.Sprintf("%s.%s: duplicate column definition", prefix, name)
+	}
+	return fmt.Sprintf("%s.%s: duplicate column definition (collides case-insensitively with %s.%s)", prefix, name, prefix, first)
+}
+
 func checkFieldsBackwardCompatibility(prefix string, baseFields, curFields []FieldSnapshot, policy compatPolicy) []string {
 	var violations []string
 
 	curByName := make(map[string]FieldSnapshot, len(curFields))
 	curIndex := make(map[string]int, len(curFields))
+	curNames := make(columnNames, len(curFields))
 	for idx, f := range curFields {
-		if _, dup := curByName[f.Name]; dup {
-			violations = append(violations, fmt.Sprintf("%s.%s: duplicate column definition", prefix, f.Name))
+		if v := curNames.add(prefix, f.Name); v != "" {
+			violations = append(violations, v)
 			continue
 		}
 		curByName[f.Name] = f
@@ -1076,13 +1098,12 @@ func checkAdditiveField(fieldPath string, fld FieldSnapshot) []string {
 		if len(fld.Fields) == 0 {
 			violations = append(violations, fmt.Sprintf("%s: STRUCT column must declare at least one child field", fieldPath))
 		}
-		seen := make(map[string]bool, len(fld.Fields))
+		seen := make(columnNames, len(fld.Fields))
 		for _, child := range fld.Fields {
-			if seen[child.Name] {
-				violations = append(violations, fmt.Sprintf("%s.%s: duplicate column definition", fieldPath, child.Name))
+			if v := seen.add(fieldPath, child.Name); v != "" {
+				violations = append(violations, v)
 				continue
 			}
-			seen[child.Name] = true
 			violations = append(violations, checkAdditiveField(fieldPath+"."+child.Name, child)...)
 		}
 	}
@@ -1094,7 +1115,7 @@ func validateNewTable(tbl TableSnapshot) []string {
 		return []string{fmt.Sprintf("table %s: newly added table has no columns", tbl.Name)}
 	}
 	var violations []string
-	seen := make(map[string]bool, len(tbl.Fields))
+	seen := make(columnNames, len(tbl.Fields))
 	var validateStruct func(prefix string, f FieldSnapshot)
 	validateStruct = func(prefix string, f FieldSnapshot) {
 		if f.Type == "STRUCT" {
@@ -1102,23 +1123,21 @@ func validateNewTable(tbl TableSnapshot) []string {
 				violations = append(violations, fmt.Sprintf("%s: STRUCT column must declare at least one child field", prefix))
 				return
 			}
-			childSeen := make(map[string]bool, len(f.Fields))
+			childSeen := make(columnNames, len(f.Fields))
 			for _, c := range f.Fields {
-				if childSeen[c.Name] {
-					violations = append(violations, fmt.Sprintf("%s.%s: duplicate column definition", prefix, c.Name))
+				if v := childSeen.add(prefix, c.Name); v != "" {
+					violations = append(violations, v)
 					continue
 				}
-				childSeen[c.Name] = true
 				validateStruct(prefix+"."+c.Name, c)
 			}
 		}
 	}
 	for _, f := range tbl.Fields {
-		if seen[f.Name] {
-			violations = append(violations, fmt.Sprintf("%s.%s: duplicate column definition", tbl.Name, f.Name))
+		if v := seen.add(tbl.Name, f.Name); v != "" {
+			violations = append(violations, v)
 			continue
 		}
-		seen[f.Name] = true
 		validateStruct(tbl.Name+"."+f.Name, f)
 	}
 	if tbl.SearchIndex != nil {
@@ -1242,6 +1261,59 @@ func checkExactGoldenParity(golden SchemaSnapshot, goldenRaw []byte, current, dd
 		)
 	}
 	return nil
+}
+
+// The shipped contracts never name a column twice at any level, even in
+// different cases: BigQuery would treat the two names as one column.
+func TestShippedContractsHaveNoCaseInsensitiveDuplicateColumns(t *testing.T) {
+	golden, _ := loadGoldenSchemaSnapshot(t)
+	current, err := buildCurrentSchemaSnapshot()
+	if err != nil {
+		t.Fatalf("build current schema snapshot: %v", err)
+	}
+	ddlCurrent, err := buildDDLSchemaSnapshot()
+	if err != nil {
+		t.Fatalf("build DDL schema snapshot: %v", err)
+	}
+	for name, snap := range map[string]SchemaSnapshot{"golden": golden, "current": current, "ddl": ddlCurrent} {
+		var violations []string
+		var walk func(prefix string, fields []FieldSnapshot)
+		walk = func(prefix string, fields []FieldSnapshot) {
+			names := make(columnNames, len(fields))
+			for _, f := range fields {
+				if v := names.add(prefix, f.Name); v != "" {
+					violations = append(violations, v)
+					continue
+				}
+				walk(prefix+"."+f.Name, f.Fields)
+			}
+		}
+		for _, tbl := range snap.Tables {
+			walk(tbl.Name, tbl.Fields)
+		}
+		if len(violations) > 0 {
+			t.Errorf("%s snapshot has duplicate columns:\n  - %s", name, strings.Join(violations, "\n  - "))
+		}
+	}
+}
+
+// columnNames itself must report a case twin and an exact repeat, and only
+// those, or the shipped-contract check above could never fail.
+func TestColumnNamesReportsCaseInsensitiveDuplicates(t *testing.T) {
+	names := make(columnNames)
+	var got []string
+	for _, name := range []string{"trace_id", "span_id", "Trace_Id", "trace_id", "\u212Aey", "key"} {
+		if v := names.add("otel_spans", name); v != "" {
+			got = append(got, v)
+		}
+	}
+	want := []string{
+		"otel_spans.Trace_Id: duplicate column definition (collides case-insensitively with otel_spans.trace_id)",
+		"otel_spans.trace_id: duplicate column definition",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("columnNames.add violations =\n  %q\nwant\n  %q", got, want)
+	}
 }
 
 func TestUnrecordedAdditiveDriftFailsExactParity(t *testing.T) {
@@ -1448,6 +1520,80 @@ func TestCheckSchemaBackwardCompatibility(t *testing.T) {
 				})
 			},
 			wantSubstring: "otel_spans.prepended_nullable: newly added column must be appended after existing columns",
+		},
+		{
+			name: "adding a column that repeats an existing name fails",
+			mutate: func(s *SchemaSnapshot) {
+				tbl := findTable(s, "otel_spans")
+				tbl.Fields = append(tbl.Fields, FieldSnapshot{Name: "trace_state", Type: "STRING", Mode: "NULLABLE"})
+			},
+			wantSubstring: "otel_spans.trace_state: duplicate column definition",
+		},
+		{
+			// BigQuery column names are case-insensitive, so this NULLABLE
+			// column appended at the end would collide with trace_state.
+			name: "adding a column that differs from an existing one only in case fails",
+			mutate: func(s *SchemaSnapshot) {
+				tbl := findTable(s, "otel_spans")
+				tbl.Fields = append(tbl.Fields, FieldSnapshot{Name: "Trace_State", Type: "STRING", Mode: "NULLABLE"})
+			},
+			wantSubstring: "otel_spans.Trace_State: duplicate column definition (collides case-insensitively with otel_spans.trace_state)",
+		},
+		{
+			name: "adding a nested column that differs from an existing one only in case fails",
+			mutate: func(s *SchemaSnapshot) {
+				tbl := findTable(s, "otel_spans")
+				status := findField(tbl.Fields, "status")
+				status.Fields = append(status.Fields, FieldSnapshot{Name: "Code_Name", Type: "STRING", Mode: "NULLABLE"})
+			},
+			wantSubstring: "otel_spans.status.Code_Name: duplicate column definition (collides case-insensitively with otel_spans.status.code_name)",
+		},
+		{
+			name: "adding a STRUCT column whose children differ only in case fails",
+			mutate: func(s *SchemaSnapshot) {
+				tbl := findTable(s, "otel_spans")
+				tbl.Fields = append(tbl.Fields, FieldSnapshot{
+					Name: "operator_notes",
+					Type: "STRUCT",
+					Mode: "NULLABLE",
+					Fields: []FieldSnapshot{
+						{Name: "note", Type: "STRING", Mode: "NULLABLE"},
+						{Name: "Note", Type: "STRING", Mode: "NULLABLE"},
+					},
+				})
+			},
+			wantSubstring: "otel_spans.operator_notes.Note: duplicate column definition (collides case-insensitively with otel_spans.operator_notes.note)",
+		},
+		{
+			name: "adding a table whose columns differ only in case fails",
+			mutate: func(s *SchemaSnapshot) {
+				s.Tables = append(s.Tables, TableSnapshot{
+					Name: "otel_extra",
+					Fields: []FieldSnapshot{
+						{Name: "id", Type: "STRING", Mode: "NULLABLE"},
+						{Name: "ID", Type: "STRING", Mode: "NULLABLE"},
+					},
+				})
+			},
+			wantSubstring: "otel_extra.ID: duplicate column definition (collides case-insensitively with otel_extra.id)",
+		},
+		{
+			name: "adding a table whose nested columns differ only in case fails",
+			mutate: func(s *SchemaSnapshot) {
+				s.Tables = append(s.Tables, TableSnapshot{
+					Name: "otel_extra",
+					Fields: []FieldSnapshot{{
+						Name: "rec",
+						Type: "STRUCT",
+						Mode: "NULLABLE",
+						Fields: []FieldSnapshot{
+							{Name: "a", Type: "STRING", Mode: "NULLABLE"},
+							{Name: "A", Type: "STRING", Mode: "NULLABLE"},
+						},
+					}},
+				})
+			},
+			wantSubstring: "otel_extra.rec.A: duplicate column definition (collides case-insensitively with otel_extra.rec.a)",
 		},
 		{
 			name: "changing max_length fails",
