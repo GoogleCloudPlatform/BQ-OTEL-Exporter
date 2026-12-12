@@ -34,6 +34,7 @@ import (
 // failures after a constructor has used the owned transports.
 var newAPITransport = htransport.NewTransport
 var newAPIClient = htransport.NewClient
+var newAuthHTTPClient = httptransport.NewClient
 
 func newBase() (*http.Transport, error) {
 	base, ok := http.DefaultTransport.(*http.Transport)
@@ -61,7 +62,7 @@ func Credentials(detect credentials.DetectOptions, data []byte) (*auth.Credentia
 		BaseRoundTripper:      base,
 		UniverseDomain:        detect.UniverseDomain,
 	}
-	if _, err := httptransport.NewClient(opts); err != nil {
+	if _, err := newAuthHTTPClient(opts); err != nil {
 		base.CloseIdleConnections()
 		return nil, nil, err
 	}
@@ -311,7 +312,7 @@ func configureAPICertificate(base *http.Transport, opts []option.ClientOption) e
 			config.ClientCertProvider = source
 		}
 	}
-	if _, err := httptransport.NewClient(config); err != nil {
+	if _, err := newAuthHTTPClient(config); err != nil {
 		return err
 	}
 	if config.ClientCertProvider != nil {
