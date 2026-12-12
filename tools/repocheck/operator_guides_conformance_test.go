@@ -4,9 +4,11 @@
 package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/tools/repocheck"
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -14,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -40,7 +43,7 @@ var cliFlagDoc = map[string]string{
 
 var (
 	quarantineGuideBacktickRe  = regexp.MustCompile("`([^`\n]+)`")
-	quarantineGuideEnableKeyRe = regexp.MustCompile(`(?i)\benable\s+` + "`" + `([a-z_]+(?:\.[a-z_]+)+)` + "`")
+	quarantineGuideEnableKeyRe = regexp.MustCompile(`(?i)\benable\s+` + "`" + `([a-z_]+(?:\.[a-z_]+)+)(?::[^` + "`" + `\n]+)?` + "`")
 )
 
 // extractFlags parses the Go source of cmd/<dir>/main.go and returns the
@@ -205,10 +208,82 @@ func TestOperatorGuidesCollectorConfigsValidate(t *testing.T) {
 func extractQuarantineErrorCodes(t *testing.T) map[string]bool {
 	t.Helper()
 	repoRoot := testsupport.RepoRoot(t)
+	limitsPath := filepath.Join(repoRoot, "internal", "transform", "limits.go")
+	rowsPath := filepath.Join(repoRoot, "internal", "transform", "rows.go")
+	limitsSrc, err := os.ReadFile(limitsPath)
+	if err != nil {
+		t.Fatalf("reading %s: %v", limitsPath, err)
+	}
+	rowsSrc, err := os.ReadFile(rowsPath)
+	if err != nil {
+		t.Fatalf("reading %s: %v", rowsPath, err)
+	}
+	return extractQuarantineErrorCodesFromSource(t, limitsPath, limitsSrc, rowsPath, rowsSrc)
+}
+
+func isReasonSelector(expr ast.Expr) bool {
+	sel, ok := expr.(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == "Reason"
+}
+
+func hasTopLevelStringReturn(stmts []ast.Stmt) bool {
+	for _, stmt := range stmts {
+		ret, ok := stmt.(*ast.ReturnStmt)
+		if !ok || len(ret.Results) != 1 {
+			continue
+		}
+		if lit, ok := ret.Results[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+			return true
+		}
+	}
+	return false
+}
+
+// unconditionalReasonMatches returns the Reason constant identifiers that, on
+// their own, unconditionally satisfy expr (handling both r.Reason == ReasonX
+// and ReasonX == r.Reason as well as || combinations, while ignoring &&
+// conjunctions that depend on extra predicates like FieldPath).
+func unconditionalReasonMatches(expr ast.Expr, reasonsByIdent map[string]string) []string {
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return unconditionalReasonMatches(e.X, reasonsByIdent)
+	case *ast.BinaryExpr:
+		switch e.Op {
+		case token.EQL:
+			if isReasonSelector(e.X) {
+				if id, ok := e.Y.(*ast.Ident); ok {
+					if _, isReason := reasonsByIdent[id.Name]; isReason {
+						return []string{id.Name}
+					}
+				}
+			}
+			if isReasonSelector(e.Y) {
+				if id, ok := e.X.(*ast.Ident); ok {
+					if _, isReason := reasonsByIdent[id.Name]; isReason {
+						return []string{id.Name}
+					}
+				}
+			}
+		case token.LOR:
+			left := unconditionalReasonMatches(e.X, reasonsByIdent)
+			right := unconditionalReasonMatches(e.Y, reasonsByIdent)
+			return append(left, right...)
+		}
+	}
+	return nil
+}
+
+func extractQuarantineErrorCodesFromSource(
+	t *testing.T,
+	limitsPath string,
+	limitsSrc []byte,
+	rowsPath string,
+	rowsSrc []byte,
+) map[string]bool {
+	t.Helper()
 	fset := token.NewFileSet()
 
-	limitsPath := filepath.Join(repoRoot, "internal", "transform", "limits.go")
-	limitsFile, err := parser.ParseFile(fset, limitsPath, nil, 0)
+	limitsFile, err := parser.ParseFile(fset, limitsPath, limitsSrc, 0)
 	if err != nil {
 		t.Fatalf("parsing %s: %v", limitsPath, err)
 	}
@@ -247,8 +322,7 @@ func extractQuarantineErrorCodes(t *testing.T) map[string]bool {
 		t.Fatalf("found no transform.Reason constants in %s", limitsPath)
 	}
 
-	rowsPath := filepath.Join(repoRoot, "internal", "transform", "rows.go")
-	rowsFile, err := parser.ParseFile(fset, rowsPath, nil, 0)
+	rowsFile, err := parser.ParseFile(fset, rowsPath, rowsSrc, 0)
 	if err != nil {
 		t.Fatalf("parsing %s: %v", rowsPath, err)
 	}
@@ -262,38 +336,50 @@ func extractQuarantineErrorCodes(t *testing.T) map[string]bool {
 			continue
 		}
 		foundFunc = true
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			ret, ok := n.(*ast.ReturnStmt)
+			if !ok || len(ret.Results) != 1 {
+				return true
+			}
+			if lit, ok := ret.Results[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+				val, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					t.Fatalf("unquoting quarantineErrorCode literal %s: %v", lit.Value, err)
+				}
+				codes[val] = true
+			}
+			return true
+		})
 		for _, stmt := range fd.Body.List {
+			if ifStmt, ok := stmt.(*ast.IfStmt); ok && ifStmt.Body != nil && hasTopLevelStringReturn(ifStmt.Body.List) {
+				for _, ident := range unconditionalReasonMatches(ifStmt.Cond, reasonsByIdent) {
+					unconditionalReasons[ident] = true
+				}
+				continue
+			}
 			sw, ok := stmt.(*ast.SwitchStmt)
 			if !ok || sw.Body == nil {
 				continue
 			}
+			taggedReasonSwitch := isReasonSelector(sw.Tag)
 			for _, clause := range sw.Body.List {
 				cc, ok := clause.(*ast.CaseClause)
-				if !ok {
+				if !ok || !hasTopLevelStringReturn(cc.Body) {
 					continue
 				}
 				for _, expr := range cc.List {
-					bin, ok := expr.(*ast.BinaryExpr)
-					if !ok || bin.Op != token.EQL {
+					if taggedReasonSwitch {
+						if id, ok := expr.(*ast.Ident); ok {
+							if _, isReason := reasonsByIdent[id.Name]; isReason {
+								unconditionalReasons[id.Name] = true
+							}
+						}
 						continue
 					}
-					if id, ok := bin.Y.(*ast.Ident); ok {
-						if _, isReason := reasonsByIdent[id.Name]; isReason {
-							unconditionalReasons[id.Name] = true
+					if sw.Tag == nil {
+						for _, ident := range unconditionalReasonMatches(expr, reasonsByIdent) {
+							unconditionalReasons[ident] = true
 						}
-					}
-				}
-				for _, bodyStmt := range cc.Body {
-					ret, ok := bodyStmt.(*ast.ReturnStmt)
-					if !ok || len(ret.Results) != 1 {
-						continue
-					}
-					if lit, ok := ret.Results[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
-						val, err := strconv.Unquote(lit.Value)
-						if err != nil {
-							t.Fatalf("unquoting quarantineErrorCode literal %s: %v", lit.Value, err)
-						}
-						codes[val] = true
 					}
 				}
 			}
@@ -308,6 +394,36 @@ func extractQuarantineErrorCodes(t *testing.T) map[string]bool {
 		}
 	}
 	return codes
+}
+
+func validateConfigValueForType(rawVal, goType string) bool {
+	val := strings.TrimSpace(rawVal)
+	if val == "" {
+		return false
+	}
+	switch goType {
+	case "bool":
+		return val == "true" || val == "false"
+	case "int":
+		_, err := strconv.ParseInt(val, 10, 64)
+		return err == nil
+	case "float64":
+		f, err := strconv.ParseFloat(val, 64)
+		return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
+	case "time.Duration":
+		_, err := time.ParseDuration(val)
+		return err == nil
+	case "string", "configopaque.String":
+		// Reject bare YAML booleans (which unmarshal as bool, not string).
+		return val != "true" && val != "false"
+	case "[]string":
+		return strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]")
+	case "map[string]string":
+		return strings.HasPrefix(val, "{") && strings.HasSuffix(val, "}")
+	default:
+		// Opaque upstream struct/optional blocks (sending_queue, retry_on_failure).
+		return true
+	}
 }
 
 // parseConfigInventoryKeyTypes parses docs/config-inventory.md and maps each
@@ -387,8 +503,8 @@ func validateQuarantineReplayGuide(doc string, validErrorCodes map[string]bool, 
 			if !validErrorCodes[code] {
 				problems = append(problems, "Error Triage documents non-existent quarantine error_code "+code)
 			}
-			if code == "OVERSIZE_ROW" && strings.Contains(line, "10 MB") && !strings.Contains(line, "write.max_row_bytes") {
-				problems = append(problems, "OVERSIZE_ROW row attributes row size rejection to 10 MB without write.max_row_bytes")
+			if code == "OVERSIZE_ROW" && !strings.Contains(line, "write.max_row_bytes") {
+				problems = append(problems, "OVERSIZE_ROW row must reference write.max_row_bytes as the per-row size limit")
 			}
 		}
 	}
@@ -404,35 +520,45 @@ func validateQuarantineReplayGuide(doc string, validErrorCodes map[string]bool, 
 		problems = append(problems, "Error Triage missing quarantineErrorCode values: "+strings.Join(missingCodes, ", "))
 	}
 
-	// 2. Verify every dotted exporter YAML key referenced in the guide exists in docs/config-inventory.md,
-	// and catch "Enable `<non-bool-key>`" remediation typos (such as "Enable `offload.cache_size`").
-	exporterPrefixes := []string{
-		"traces.", "logs.", "metrics.", "credentials.", "endpoint.",
-		"auto_create.", "write.", "limits.", "quarantine.", "offload.",
-		"redaction.", "sending_queue.", "retry_on_failure.",
+	// 2. Verify every dotted native exporter YAML key referenced in the guide exists
+	// in docs/config-inventory.md, validate every backticked `key: value` literal
+	// against the key's declared type regardless of preceding verb, and catch
+	// "Enable `<non-bool-key>`" remediation typos.
+	//
+	// Derive native section prefixes from docs/config-inventory.md rather than
+	// hardcoding them, so opaque upstream Collector blocks (sending_queue,
+	// retry_on_failure) whose subkeys are not enumerated in the inventory do not
+	// false-fail on valid upstream subkeys like sending_queue.queue_size.
+	nativeSectionPrefixes := map[string]bool{}
+	for key := range configKeyTypes {
+		if dot := strings.IndexByte(key, '.'); dot > 0 {
+			nativeSectionPrefixes[key[:dot+1]] = true
+		}
 	}
 	nonFencedDoc := strings.Join(nonFencedLines, "\n")
 	for _, m := range quarantineGuideBacktickRe.FindAllStringSubmatch(nonFencedDoc, -1) {
 		tokenText := strings.TrimSpace(m[1])
 		keyCandidate := strings.TrimSpace(strings.TrimLeft(tokenText, "<>="))
+		hasValue := false
+		rawVal := ""
 		if colon := strings.IndexByte(keyCandidate, ':'); colon > 0 {
+			rawVal = strings.TrimSpace(keyCandidate[colon+1:])
 			keyCandidate = strings.TrimSpace(keyCandidate[:colon])
+			hasValue = true
 		}
 		if sp := strings.IndexAny(keyCandidate, " <=>"); sp > 0 {
 			keyCandidate = strings.TrimSpace(keyCandidate[:sp])
 		}
-		isExporterKey := false
-		for _, pfx := range exporterPrefixes {
-			if strings.HasPrefix(keyCandidate, pfx) {
-				isExporterKey = true
-				break
+		if dot := strings.IndexByte(keyCandidate, '.'); dot > 0 && nativeSectionPrefixes[keyCandidate[:dot+1]] && !strings.HasSuffix(keyCandidate, ".*") {
+			if _, ok := configKeyTypes[keyCandidate]; !ok {
+				problems = append(problems, "unknown exporter configuration key in guide: "+keyCandidate)
+				continue
 			}
 		}
-		if !isExporterKey || strings.HasSuffix(keyCandidate, ".*") {
-			continue
-		}
-		if _, ok := configKeyTypes[keyCandidate]; !ok {
-			problems = append(problems, "unknown exporter configuration key in guide: "+keyCandidate)
+		if hasValue {
+			if typ, ok := configKeyTypes[keyCandidate]; ok && !validateConfigValueForType(rawVal, typ) {
+				problems = append(problems, fmt.Sprintf("config key %s has type %s, incompatible with value %q in `%s`", keyCandidate, typ, rawVal, tokenText))
+			}
 		}
 	}
 	for _, m := range quarantineGuideEnableKeyRe.FindAllStringSubmatch(nonFencedDoc, -1) {
@@ -445,6 +571,78 @@ func validateQuarantineReplayGuide(doc string, validErrorCodes map[string]bool, 
 	return problems
 }
 
+func TestExtractQuarantineErrorCodesFromSource(t *testing.T) {
+	const limitsSrc = `package transform
+type Reason string
+const (
+	ReasonRowBytes  Reason = "row_bytes"
+	ReasonInvalidID Reason = "invalid_id"
+	ReasonValueSize Reason = "value_size"
+)
+`
+	t.Run("lhs_reason_comparison", func(t *testing.T) {
+		const rowsSrc = `package transform
+import "strings"
+func quarantineErrorCode(r Rejection) string {
+	switch {
+	case ReasonRowBytes == r.Reason:
+		return "OVERSIZE_ROW"
+	case r.Reason == ReasonInvalidID && r.FieldPath == "trace_id":
+		return "INVALID_TRACE_ID"
+	}
+	return strings.ToUpper(string(r.Reason))
+}
+`
+		got := extractQuarantineErrorCodesFromSource(t, "limits.go", []byte(limitsSrc), "rows.go", []byte(rowsSrc))
+		want := map[string]bool{
+			"OVERSIZE_ROW":     true,
+			"INVALID_TRACE_ID": true,
+			"INVALID_ID":       true,
+			"VALUE_SIZE":       true,
+		}
+		if len(got) != len(want) {
+			t.Fatalf("got codes %v, want %v", got, want)
+		}
+		for k := range want {
+			if !got[k] {
+				t.Errorf("missing expected code %q in %v", k, got)
+			}
+		}
+	})
+
+	t.Run("tagged_switch_with_nested_conditional_return", func(t *testing.T) {
+		const rowsSrc = `package transform
+import "strings"
+func quarantineErrorCode(r Rejection) string {
+	switch r.Reason {
+	case ReasonRowBytes:
+		return "OVERSIZE_ROW"
+	case ReasonInvalidID:
+		if r.FieldPath == "trace_id" {
+			return "INVALID_TRACE_ID"
+		}
+	}
+	return strings.ToUpper(string(r.Reason))
+}
+`
+		got := extractQuarantineErrorCodesFromSource(t, "limits.go", []byte(limitsSrc), "rows.go", []byte(rowsSrc))
+		want := map[string]bool{
+			"OVERSIZE_ROW":     true,
+			"INVALID_TRACE_ID": true,
+			"INVALID_ID":       true,
+			"VALUE_SIZE":       true,
+		}
+		if len(got) != len(want) {
+			t.Fatalf("got codes %v, want %v", got, want)
+		}
+		for k := range want {
+			if !got[k] {
+				t.Errorf("missing expected code %q in %v", k, got)
+			}
+		}
+	})
+}
+
 func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
 	validCodes := extractQuarantineErrorCodes(t)
 	invText := testsupport.ReadRepoText(t, "docs/config-inventory.md")
@@ -454,6 +652,28 @@ func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
 	if problems := validateQuarantineReplayGuide(guideText, validCodes, keyTypes); len(problems) > 0 {
 		t.Fatalf("docs/operator-guides/quarantine-replay-and-dlq.md conformance failures:\n- %s", strings.Join(problems, "\n- "))
 	}
+
+	t.Run("positive_cases", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			append string
+		}{
+			{
+				name:   "upstream_sending_queue_and_retry_subkeys_allowed",
+				append: "\nTune `sending_queue.queue_size`, `sending_queue.queue_size: 2048`, and `retry_on_failure.max_elapsed_time`.\n",
+			},
+			{
+				name:   "valid_typed_key_value_references_allowed",
+				append: "\nSet `offload.cache_size: 4096`, `offload.timeout: 15s`, and `write.backpressure.decrease_factor: 0.5`.\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if probs := validateQuarantineReplayGuide(guideText+tc.append, validCodes, keyTypes); len(probs) > 0 {
+					t.Fatalf("expected zero problems, got %v", probs)
+				}
+			})
+		}
+	})
 
 	t.Run("negative_probes", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -497,15 +717,74 @@ func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
 				want: "Enable `offload.cache_size`",
 			},
 			{
+				name: "enable_non_bool_cache_size_with_int_value_rejected",
+				mutate: func(s string) string {
+					return s + "\nEnable `offload.cache_size: 4096` to deduplicate uploads.\n"
+				},
+				want: "Enable `offload.cache_size`",
+			},
+			{
+				name: "enable_non_bool_cache_size_with_bool_value_rejected",
+				mutate: func(s string) string {
+					return s + "\nEnable `offload.cache_size: true` to deduplicate uploads.\n"
+				},
+				want: "config key offload.cache_size has type int, incompatible with value \"true\"",
+			},
+			{
+				name: "set_non_bool_cache_size_to_bool_rejected",
+				mutate: func(s string) string {
+					return s + "\nSet `offload.cache_size: true` to deduplicate uploads.\n"
+				},
+				want: "config key offload.cache_size has type int, incompatible with value \"true\"",
+			},
+			{
+				name: "set_bool_key_to_int_rejected",
+				mutate: func(s string) string {
+					return s + "\nSet `offload.enabled: 1`.\n"
+				},
+				want: "config key offload.enabled has type bool, incompatible with value \"1\"",
+			},
+			{
+				name: "set_duration_key_to_bool_rejected",
+				mutate: func(s string) string {
+					return s + "\nSet `offload.timeout: true`.\n"
+				},
+				want: "config key offload.timeout has type time.Duration, incompatible with value \"true\"",
+			},
+			{
+				name: "set_string_key_to_bool_rejected",
+				mutate: func(s string) string {
+					return s + "\nSet `offload.bucket: true`.\n"
+				},
+				want: "config key offload.bucket has type string, incompatible with value \"true\"",
+			},
+			{
 				name: "oversize_row_10mb_without_max_row_bytes_rejected",
 				mutate: func(s string) string {
 					return s + "\n| `OVERSIZE_ROW` | Row exceeded BigQuery 10 MB limit | Trim payload |\n"
 				},
-				want: "OVERSIZE_ROW row attributes row size rejection to 10 MB without write.max_row_bytes",
+				want: "OVERSIZE_ROW row must reference write.max_row_bytes",
+			},
+			{
+				name: "oversize_row_replacing_real_row_without_max_row_bytes_or_10mb_rejected",
+				mutate: func(s string) string {
+					lines := strings.Split(s, "\n")
+					for i, line := range lines {
+						if strings.HasPrefix(strings.TrimSpace(line), "| `OVERSIZE_ROW` |") {
+							lines[i] = "| `OVERSIZE_ROW` | Serialized row was too large | Trim payload |"
+						}
+					}
+					return strings.Join(lines, "\n")
+				},
+				want: "OVERSIZE_ROW row must reference write.max_row_bytes",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				probs := validateQuarantineReplayGuide(tc.mutate(guideText), validCodes, keyTypes)
+				mutated := tc.mutate(guideText)
+				if mutated == guideText {
+					t.Fatalf("mutation %q did not change guideText", tc.name)
+				}
+				probs := validateQuarantineReplayGuide(mutated, validCodes, keyTypes)
 				matched := false
 				for _, p := range probs {
 					if strings.Contains(p, tc.want) {
