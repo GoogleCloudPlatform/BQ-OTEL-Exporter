@@ -20,6 +20,7 @@ import (
 )
 
 func TestTableStorageRegionSQLFiltersDeleted(t *testing.T) {
+	t.Parallel()
 	sqlText, err := tableStorageRegionSQL("my-project", "US")
 	if err != nil {
 		t.Fatalf("tableStorageRegionSQL: %v", err)
