@@ -8,8 +8,17 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: "chore(deps)"
+    # Track all direct dependencies plus indirect go.opentelemetry.io/otel/*
+    # modules so the opentelemetry group bumps the full OTel Go SDK/exporter
+    # family together instead of leaving indirect exporters on an older minor.
+    allow:
+      - dependency-type: "direct"
+      - dependency-name: "go.opentelemetry.io/otel/*"
+        dependency-type: "indirect"
     groups:
       # The Collector, pdata and contrib modules are versioned in lockstep, so
       # they move together or not at all. After merging one of these PRs, also
@@ -37,6 +46,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: "chore(ci)"
 
@@ -50,6 +61,8 @@ updates:
       - /example
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: "chore(docker)"
     groups:
