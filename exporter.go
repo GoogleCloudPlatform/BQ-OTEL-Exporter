@@ -70,6 +70,7 @@ var newBlobStore = func(ctx context.Context, opts ...option.ClientOption) (offlo
 type rowAppender interface {
 	Append(ctx context.Context, rows [][]byte) bqi.AppendOutcome
 	Close() error
+	CloseContext(ctx context.Context) error
 }
 
 // rowEncoder serializes one row.
@@ -740,7 +741,10 @@ func (e *signalExporter) shutdown(ctx context.Context) error {
 	return e.shutdownStatus(ctx, true)
 }
 
-func (e *signalExporter) shutdownStatus(_ context.Context, report bool) error {
+func (e *signalExporter) shutdownStatus(ctx context.Context, report bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if report {
 		componentstatus.ReportStatus(e.host, componentstatus.NewEvent(componentstatus.StatusStopping))
 	}
@@ -749,13 +753,13 @@ func (e *signalExporter) shutdownStatus(_ context.Context, report bool) error {
 	// replayed after restart.
 	var errs []error
 	if e.writer != nil {
-		if err := e.writer.Close(); err != nil {
+		if err := e.writer.CloseContext(ctx); err != nil {
 			errs = append(errs, err)
 		}
 		e.writer = nil
 	}
 	if e.quarantine != nil {
-		if err := e.quarantine.Close(); err != nil {
+		if err := e.quarantine.CloseContext(ctx); err != nil {
 			errs = append(errs, err)
 		}
 		e.quarantine = nil
