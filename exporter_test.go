@@ -2000,7 +2000,7 @@ func TestQuarantineStopsProcessingOnceBudgetIsExhausted(t *testing.T) {
 	e.writer = &fakeAppender{outcome: bqi.AppendOutcome{AcknowledgedRows: 1}}
 	_, qStream := withQuarantine(t, e.signalExporter, bqi.AppendOutcome{})
 
-	// 32 rejected records with 512 KiB payloads
+	// 32 rejected records with offload-eligible payloads (2 KiB >= MinBytes 512).
 	const count = 32
 	td := newTestTraces(count)
 	spans := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans()
@@ -2013,14 +2013,19 @@ func TestQuarantineStopsProcessingOnceBudgetIsExhausted(t *testing.T) {
 	_ = e.pushTraceData(context.Background(), td)
 	elapsed := time.Since(start)
 
-	// Verify that callbacks stopped once deadline expired, rather than running for all 32 records
-	if calls := callbackCalls.Load(); calls > 2 {
-		t.Errorf("quarantine payload offload callback called %d times, want <= 2 after deadline expiry", calls)
+	// Eligible quarantine payloads run through the MaxConcurrency offload worker
+	// pool, so at most one initial wave starts before the 10ms deadline expires
+	// and the remaining records are skipped rather than uploading all 32.
+	maxCalls := int32(cfg.Offload.MaxConcurrency)
+	if calls := callbackCalls.Load(); calls < 1 || calls > maxCalls {
+		t.Errorf("quarantine payload offload callback called %d times, want in [1, %d] after deadline expiry", calls, maxCalls)
 	}
 	if elapsed > 100*time.Millisecond {
 		t.Errorf("pushTraceData delayed by %v, want <= 100ms", elapsed)
 	}
-	_ = qStream
+	if qStream.appended != 0 {
+		t.Errorf("quarantine appends = %d, want 0 after deadline expiry", qStream.appended)
+	}
 }
 
 // A record whose payload upload fails is withheld from the rows sent and does
@@ -2533,8 +2538,12 @@ func TestPushMetricsQuarantineStopsOnceBudgetIsExhausted(t *testing.T) {
 	}
 	elapsed := time.Since(start)
 
-	if got := calls.Load(); got > 2 {
-		t.Errorf("quarantine payload uploads = %d, want <= 2 once the 10ms budget is spent", got)
+	// Eligible quarantine payloads run through the MaxConcurrency offload worker
+	// pool, so at most one initial wave starts before the 10ms budget expires
+	// and the remaining points are not uploaded.
+	maxCalls := int32(cfg.Offload.MaxConcurrency)
+	if got := calls.Load(); got < 1 || got > maxCalls {
+		t.Errorf("quarantine payload uploads = %d, want in [1, %d] once the 10ms budget is spent", got, maxCalls)
 	}
 	if elapsed > 300*time.Millisecond {
 		t.Errorf("pushMetricsData took %v, want it bounded by the 10ms quarantine budget", elapsed)
