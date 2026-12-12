@@ -1401,6 +1401,162 @@ func TestConfigValidateLeavesConfigUnchanged(t *testing.T) {
 	}
 }
 
+func TestConfigValidateTableNameDistinctness(t *testing.T) {
+	t.Run("checked_tables_must_differ_case_insensitively", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			mutate func(*Config)
+			want   string
+		}{
+			{
+				name:   "traces_and_logs_exact",
+				mutate: func(c *Config) { c.LogsTable = DefaultTracesTable },
+				want:   `traces table "otel_spans" and logs table "otel_spans" must differ case-insensitively`,
+			},
+			{
+				name:   "traces_and_metrics_mixed_case",
+				mutate: func(c *Config) { c.MetricsTable = "OTEL_SPANS" },
+				want:   `traces table "otel_spans" and metrics table "OTEL_SPANS" must differ case-insensitively`,
+			},
+			{
+				name:   "logs_and_metrics_mixed_case",
+				mutate: func(c *Config) { c.MetricsTable = "Otel_Logs" },
+				want:   `logs table "otel_logs" and metrics table "Otel_Logs" must differ case-insensitively`,
+			},
+			{
+				name:   "quarantine_and_traces_exact",
+				mutate: func(c *Config) { c.QuarantineTable = DefaultTracesTable },
+				want:   `traces table "otel_spans" and quarantine table "otel_spans" must differ case-insensitively`,
+			},
+			{
+				name:   "quarantine_and_logs_mixed_case",
+				mutate: func(c *Config) { c.QuarantineTable = "OTEL_LOGS" },
+				want:   `logs table "otel_logs" and quarantine table "OTEL_LOGS" must differ case-insensitively`,
+			},
+			{
+				name:   "quarantine_and_metrics_mixed_case",
+				mutate: func(c *Config) { c.QuarantineTable = "Otel_Metrics" },
+				want:   `metrics table "otel_metrics" and quarantine table "Otel_Metrics" must differ case-insensitively`,
+			},
+			{
+				name:   "custom_names_mixed_case",
+				mutate: func(c *Config) { c.TracesTable, c.LogsTable = "Spans_V2", "spans_v2" },
+				want:   `traces table "Spans_V2" and logs table "spans_v2" must differ case-insensitively`,
+			},
+			{
+				name:   "names_with_spaces_mixed_case",
+				mutate: func(c *Config) { c.TracesTable, c.MetricsTable = "my spans", "My Spans" },
+				want:   `traces table "my spans" and metrics table "My Spans" must differ case-insensitively`,
+			},
+			{
+				// Pairs are reported in traces, logs, metrics, quarantine
+				// order, whatever the order of Signals.
+				name: "checked_signal_subset",
+				mutate: func(c *Config) {
+					c.Signals = []Signal{SignalMetrics, SignalLogs}
+					c.MetricsTable = "OTEL_LOGS"
+				},
+				want: `logs table "otel_logs" and metrics table "OTEL_LOGS" must differ case-insensitively`,
+			},
+			{
+				name: "checked_signal_subset_and_quarantine",
+				mutate: func(c *Config) {
+					c.Signals = []Signal{SignalLogs}
+					c.QuarantineTable = DefaultLogsTable
+				},
+				want: `logs table "otel_logs" and quarantine table "otel_logs" must differ case-insensitively`,
+			},
+			{
+				name: "every_table_same_name",
+				mutate: func(c *Config) {
+					c.TracesTable, c.LogsTable, c.MetricsTable, c.QuarantineTable = "shared", "SHARED", "Shared", "sHaReD"
+				},
+				want: `traces table "shared" and logs table "SHARED" must differ case-insensitively; ` +
+					`traces table "shared" and metrics table "Shared" must differ case-insensitively; ` +
+					`traces table "shared" and quarantine table "sHaReD" must differ case-insensitively; ` +
+					`logs table "SHARED" and metrics table "Shared" must differ case-insensitively; ` +
+					`logs table "SHARED" and quarantine table "sHaReD" must differ case-insensitively; ` +
+					`metrics table "Shared" and quarantine table "sHaReD" must differ case-insensitively`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := Config{Project: testProject, Dataset: testDataset}
+				tc.mutate(&cfg)
+				err := cfg.Validate()
+				if err == nil || err.Error() != tc.want {
+					t.Errorf("Validate() = %v, want %q", err, tc.want)
+				}
+				if err == nil {
+					// Run would go on to contact BigQuery with this config.
+					return
+				}
+				r, err := Run(context.Background(), cfg)
+				if err == nil || err.Error() != tc.want || r != nil {
+					t.Errorf("Run() = %v, %v; want no report and error %q", r, err, tc.want)
+				}
+			})
+		}
+	})
+
+	// Only the tables a run checks are compared, matching the exporter, which
+	// compares quarantine.table with the signal tables only when quarantine
+	// is enabled. A table left out of the run may carry a default name that
+	// says nothing about the deployment, so it must not fail validation.
+	t.Run("tables_left_out_of_the_run_are_not_compared", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			mutate func(*Config)
+		}{
+			{
+				name: "distinct_mixed_case_custom_names",
+				mutate: func(c *Config) {
+					c.TracesTable, c.LogsTable, c.MetricsTable, c.QuarantineTable = "Spans_V2", "Logs_V2", "Metrics_V2", "Dead_Letter"
+				},
+			},
+			{
+				name:   "space_and_underscore_differ",
+				mutate: func(c *Config) { c.TracesTable, c.LogsTable = "my spans", "my_spans" },
+			},
+			{
+				name: "unchecked_signal_default_matches_checked_signal",
+				mutate: func(c *Config) {
+					c.Signals = []Signal{SignalLogs}
+					c.LogsTable = DefaultTracesTable
+				},
+			},
+			{
+				name: "unchecked_signals_match_each_other",
+				mutate: func(c *Config) {
+					c.Signals = []Signal{SignalTraces}
+					c.LogsTable, c.MetricsTable = "x_tbl", "X_TBL"
+				},
+			},
+			{
+				name: "unchecked_signal_matches_quarantine",
+				mutate: func(c *Config) {
+					c.Signals = []Signal{SignalTraces, SignalMetrics}
+					c.LogsTable = "OTEL_QUARANTINE"
+				},
+			},
+			{
+				name: "skipped_quarantine_matches_checked_signal",
+				mutate: func(c *Config) {
+					c.SkipQuarantine = true
+					c.QuarantineTable = "OTEL_SPANS"
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := Config{Project: testProject, Dataset: testDataset}
+				tc.mutate(&cfg)
+				if err := cfg.Validate(); err != nil {
+					t.Errorf("Validate() = %v, want nil", err)
+				}
+			})
+		}
+	})
+}
+
 func TestConfigDefaults(t *testing.T) {
 	cfg := Config{Project: "example.com:my-project", Dataset: testDataset}
 	if err := cfg.normalize(); err != nil {
