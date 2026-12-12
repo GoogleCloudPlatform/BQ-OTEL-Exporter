@@ -1,0 +1,277 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+#
+# Kubernetes Prometheus Operator alerting rules for the OpenTelemetry Collector
+# BigQuery exporter (self-telemetry declared in metadata.yaml plus upstream
+# exporterhelper sending_queue metrics).
+#
+# Metric selectors match both OpenTelemetry-to-Prometheus translation modes
+# (with and without unit/_total/_ratio suffixes), and shared exporterhelper
+# queue metrics filter on exporter=~"bigquery(/.*)?" so sibling exporters in the
+# same Collector instance do not trigger BigQuery alerts.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: bigquery-otel-collector-alerts
+  labels:
+    app.kubernetes.io/name: bigquery-otel-collector
+    app.kubernetes.io/component: alerting
+    role: alert-rules
+spec:
+  groups:
+    - name: bigqueryexporter.queue
+      interval: 30s
+      rules:
+        - alert: BigQueryExporterSendingQueueHighUtilization
+          expr: |-
+            (
+              max by (job, instance, exporter, data_type) ({__name__=~"otelcol_exporter_queue_size", exporter=~"bigquery(/.*)?"})
+              /
+              (max by (job, instance, exporter, data_type) ({__name__=~"otelcol_exporter_queue_capacity", exporter=~"bigquery(/.*)?"}) > 0)
+            ) > 0.80
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "BigQuery exporter sending queue above 80% capacity on {{ $labels.instance }} ({{ $labels.exporter }}, {{ $labels.data_type }})"
+            description: >-
+              Collector sending_queue utilization for {{ $labels.exporter }}
+              ({{ $labels.data_type }}) on {{ $labels.instance }} (job
+              {{ $labels.job }}) has exceeded 80% for 5 minutes. Verify Storage
+              Write API quota headroom, downstream append latency, and HPA
+              replica capacity before the queue fills.
+            runbook_url: "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/deploy/README.md#safe-autoscaling-hpa-persistent-queue-scale-down-and-metrics-adapter-rules"
+
+        - alert: BigQueryExporterSendingQueueNearCapacity
+          expr: |-
+            (
+              max by (job, instance, exporter, data_type) ({__name__=~"otelcol_exporter_queue_size", exporter=~"bigquery(/.*)?"})
+              /
+              (max by (job, instance, exporter, data_type) ({__name__=~"otelcol_exporter_queue_capacity", exporter=~"bigquery(/.*)?"}) > 0)
+            ) > 0.95
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "BigQuery exporter sending queue above 95% capacity on {{ $labels.instance }} ({{ $labels.exporter }}, {{ $labels.data_type }})"
+            description: >-
+              Collector sending_queue utilization for {{ $labels.exporter }}
+              ({{ $labels.data_type }}) on {{ $labels.instance }} (job
+              {{ $labels.job }}) has exceeded 95% for 2 minutes and is close to
+              dropping incoming batches. Do not scale down StatefulSet replicas
+              while queue_size is non-zero.
+            runbook_url: "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/deploy/README.md#persistent-queue"
+
+        - alert: BigQueryExporterEnqueueFailures
+          expr: |-
+            (
+              sum by (job, instance, exporter) (
+                rate({__name__=~"otelcol_exporter_enqueue_failed_spans(_total)?", exporter=~"bigquery(/.*)?"}[5m])
+              ) > 0
+            )
+            or
+            (
+              sum by (job, instance, exporter) (
+                rate({__name__=~"otelcol_exporter_enqueue_failed_log_records(_total)?", exporter=~"bigquery(/.*)?"}[5m])
+              ) > 0
+            )
+            or
+            (
+              sum by (job, instance, exporter) (
+                rate({__name__=~"otelcol_exporter_enqueue_failed_metric_points(_total)?", exporter=~"bigquery(/.*)?"}[5m])
+              ) > 0
+            )
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "BigQuery exporter dropping telemetry on queue admission on {{ $labels.instance }} ({{ $labels.exporter }})"
+            description: >-
+              Collector {{ $labels.instance }} (job {{ $labels.job }}) failed to
+              enqueue spans, log records, or metric points into {{ $labels.exporter }}
+              sending_queue. Incoming telemetry is being dropped; check queue
+              capacity, PVC free space, and BigQuery append errors immediately.
+            runbook_url: "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/docs/operator-guides/load-testbench-and-sizing.md#high-volume-rate--storage-write-api-quota-reference"
+
+    - name: bigqueryexporter.backpressure_and_quota
+      interval: 30s
+      rules:
+        - alert: BigQueryExporterSustainedBackpressure
+          expr: |-
+            max by (job, instance, signal, table) (
+              {__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}
+            ) >= 0.80
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Sustained BigQuery AIMD backpressure on {{ $labels.instance }} ({{ $labels.signal }} -> {{ $labels.table }})"
+            description: >-
+              Adaptive AIMD backpressure level for signal {{ $labels.signal }}
+              writing to {{ $labels.table }} on {{ $labels.instance }} (job
+              {{ $labels.job }}) has remained at or above 0.80 for 10 minutes.
+              Do not autoscale Collector replicas on backpressure_level; inspect
+              Storage Write API quota exhaustion and append_result_wait latency.
+            runbook_url: "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/README.md#internal-telemetry"
+
+        - alert: BigQueryExporterQuotaExhaustedRetries
+          expr: |-
+            sum by (job, instance, class) (
+              rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m])
+            ) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "BigQuery Storage Write API quota_exhausted retries on {{ $labels.instance }}"
+            description: >-
+              Collector {{ $labels.instance }} (job {{ $labels.job }}) has
+              retried AppendRows due to {{ $labels.class }} continuously for 5
+              minutes. Check destination-project Storage Write API throughput
+              quota (300 MB/s single-region, 3 GB/s US/EU default) and
+              client-project connection concurrency quota; do not scale out
+              additional Collector writers against an exhausted project quota.
+            runbook_url: "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/docs/operator-guides/load-testbench-and-sizing.md#high-volume-rate--storage-write-api-quota-reference"
+
+    - name: bigqueryexporter.data_loss_and_quarantine
+      interval: 30s
+      rules:
+        - alert: BigQueryExporterUnquarantinedRowRejections
+          expr: |-
+            (
+              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+              ) > 0
+            )
+            unless
+            (
+              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0
+            )
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "BigQuery exporter dropping rejected rows ({{ $labels.reason }}) without quarantine on {{ $labels.instance }}"
+            description: >-
+              Collector {{ $labels.instance }} (job {{ $labels.job }}) has been
+              permanently rejecting rows with reason={{ $labels.reason }} for 5
+              minutes while acknowledging zero rows in otel_quarantine (for
+              example, quarantine.enabled is false or quarantine writes are
+              stalled). Partial quarantine write failures are covered by
+              BigQueryExporterQuarantineWriteFailures. Enable quarantine.enabled
+              or fix the structural, size, or schema issue causing
+              {{ $labels.reason }}.
+            runbook_url: "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/docs/operator-guides/quarantine-replay-and-dlq.md#error-triage"
+
+        - alert: BigQueryExporterQuarantineWriteFailures
+          expr: |-
+            sum by (job, instance, reason) (
+              rate({__name__=~"otelcol_exporter_bigquery_quarantine_failed_rows(_total)?"}[5m])
+            ) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "BigQuery quarantine table write failures ({{ $labels.reason }}) on {{ $labels.instance }}"
+            description: >-
+              Collector {{ $labels.instance }} (job {{ $labels.job }}) failed to
+              persist rejected rows (reason={{ $labels.reason }}) to
+              otel_quarantine, resulting in permanent dead-letter data loss.
+              Check otel_quarantine table existence, IAM permissions, and
+              quarantine.timeout / offload settings.
+            runbook_url: "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/docs/operator-guides/quarantine-replay-and-dlq.md#error-triage"
+
+        - alert: BigQueryExporterPermanentRequestRejections
+          expr: |-
+            sum by (job, instance, reason) (
+              rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?", reason=~"request_permanent|offload_permanent"}[5m])
+            ) > 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Permanent BigQuery or GCS offload rejections ({{ $labels.reason }}) on {{ $labels.instance }}"
+            description: >-
+              Collector {{ $labels.instance }} (job {{ $labels.job }}) is
+              dropping batches with permanent reason={{ $labels.reason }}
+              (request_permanent covers non-retryable Storage Write API failures
+              such as PermissionDenied, KMS/CMEK errors, InvalidArgument, or
+              static oversize requests; offload_permanent covers permanent GCS
+              offload errors). Verify BigQuery dataset/table IAM, KMS and
+              request limits, and GCS offload bucket permissions.
+            runbook_url: "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/docs/operator-guides/quarantine-replay-and-dlq.md#error-triage"
+
+        - alert: BigQueryExporterOffloadErrors
+          expr: |-
+            sum by (job, instance, class) (
+              rate({__name__=~"otelcol_exporter_bigquery_offload_errors(_total)?"}[5m])
+            ) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "GCS payload offload failures ({{ $labels.class }}) on {{ $labels.instance }}"
+            description: >-
+              Collector {{ $labels.instance }} (job {{ $labels.job }}) is
+              recording GCS payload offload errors with class={{ $labels.class }}.
+              Verify GCS bucket IAM (roles/storage.objectCreator and
+              roles/storage.objectViewer), bucket reachability, and offload.timeout.
+            runbook_url: "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/deploy/README.md#gcs-offload-iam"
+
+    - name: bigqueryexporter.stream_lifecycle
+      interval: 30s
+      rules:
+        - alert: BigQueryExporterStreamRetirementChurn
+          expr: |-
+            sum by (job, instance) (
+              rate({__name__=~"otelcol_exporter_bigquery_stream_retirements(_total)?"}[5m])
+            ) > 0.05
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "High BigQuery Storage Write stream retirement churn on {{ $labels.instance }}"
+            description: >-
+              Collector {{ $labels.instance }} (job {{ $labels.job }}) has
+              retired Storage Write API stream generations at more than 0.05/s
+              (>3/min) for 5 minutes. Inspect timeouts_after_dispatch, gRPC
+              transport stability, and per-attempt exporterhelper timeout
+              settings.
+            runbook_url: "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/README.md#stream-recovery"
+
+        - alert: BigQueryExporterSustainedUnresolvedResults
+          expr: |-
+            sum by (job, instance) (
+              {__name__=~"otelcol_exporter_bigquery_unresolved_results"}
+            ) > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Sustained unresolved BigQuery AppendRows results on {{ $labels.instance }}"
+            description: >-
+              Collector {{ $labels.instance }} (job {{ $labels.job }}) has held
+              non-zero unresolved AppendRows results in lifecycle drainers for 5
+              minutes after their original attempt context expired. Check
+              Storage Write API availability and Collector memory/goroutine
+              health.
+            runbook_url: "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/README.md#stream-recovery"
+
+        - alert: BigQueryExporterTimeoutsAfterDispatch
+          expr: |-
+            sum by (job, instance) (
+              rate({__name__=~"otelcol_exporter_bigquery_timeouts_after_dispatch(_total)?"}[5m])
+            ) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "BigQuery AppendRows timeouts after dispatch on {{ $labels.instance }}"
+            description: >-
+              Collector {{ $labels.instance }} (job {{ $labels.job }}) is timing
+              out export attempts after AppendRows dispatch began, forcing
+              stream generation retirement and uncertain-ack replays. Widen
+              timeout or reduce write.max_request_bytes / stream load.
+            runbook_url: "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/README.md#stream-recovery"
