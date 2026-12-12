@@ -54,6 +54,7 @@ func newStaticTestCredentials(tok, universe string) *auth.Credentials {
 }
 
 func TestImpersonatedCredentialsSuccessAndCaching(t *testing.T) {
+	resetAmbientAuthEnv(t)
 	var (
 		hits        atomic.Int32
 		gotPath     atomic.Value
@@ -187,6 +188,7 @@ func TestImpersonatedCredentialsSuccessAndCaching(t *testing.T) {
 }
 
 func TestImpersonatedCredentialsCancellationAndValidation(t *testing.T) {
+	resetAmbientAuthEnv(t)
 	source := newStaticTestCredentials("source-tok", "googleapis.com")
 
 	t.Run("already_canceled_lifetime", func(t *testing.T) {
@@ -244,7 +246,7 @@ func TestImpersonatedCredentialsCancellationAndValidation(t *testing.T) {
 
 		errCh := make(chan error, 1)
 		go func() {
-			_, err := creds.Token(context.Background())
+			_, err := creds.Token(t.Context())
 			errCh <- err
 		}()
 		select {
