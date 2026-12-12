@@ -144,7 +144,7 @@ func FuzzRedact(f *testing.F) {
 		out := logs.check(t, h, in)
 		h.checkBodies(t, in, out)
 
-		fuzzSignal[ptrace.Traces]{
+		tdOut := fuzzSignal[ptrace.Traces]{
 			name:    "traces",
 			build:   in.traces,
 			redact:  h.r.Traces,
@@ -160,6 +160,7 @@ func FuzzRedact(f *testing.F) {
 				}
 			},
 		}.check(t, h, in)
+		h.checkSpanFields(t, in, tdOut)
 
 		fuzzSignal[pmetric.Metrics]{
 			name:    "metrics",
@@ -334,6 +335,28 @@ func (h *fuzzRedactHarness) checkValue(t *testing.T, where string, v pcommon.Val
 	}
 }
 
+// checkSpanFields checks that span.Name, span.Status.Message, and event.Name
+// were scrubbed by value patterns and no planted secret survived.
+func (h *fuzzRedactHarness) checkSpanFields(t *testing.T, in fuzzRedactInput, out ptrace.Traces) {
+	t.Helper()
+	span := out.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
+	for _, field := range []struct {
+		where string
+		val   string
+	}{
+		{"span.name", span.Name()},
+		{"span.status.message", span.Status().Message()},
+		{"span.events[0].name", span.Events().At(0).Name()},
+	} {
+		if loc := fuzzSecretRE.FindStringIndex(field.val); loc != nil {
+			t.Fatalf("%s: %q survived redaction in %q", field.where, field.val[loc[0]:loc[1]], field.val)
+		}
+		if in.plant {
+			h.checkPlanted(t, field.where, in, field.val, h.idempotent)
+		}
+	}
+}
+
 // checkBodies checks the bodies of the redacted log records out holds, which
 // are redacted only when RedactLogBody is set. Otherwise every body, string
 // or map, must still be exactly the body the record was built with.
@@ -497,7 +520,8 @@ func (in fuzzRedactInput) logs() plog.Logs {
 }
 
 // traces places the tree on the resource, the scope, a span, and the span's
-// event and link.
+// event and link, and seeds span.Name, span.Status.Message, and event.Name
+// with the planted secret (or fuzzed carrier text).
 func (in fuzzRedactInput) traces() ptrace.Traces {
 	m := in.attrs()
 	td := ptrace.NewTraces()
@@ -506,8 +530,18 @@ func (in fuzzRedactInput) traces() ptrace.Traces {
 	ss := rs.ScopeSpans().AppendEmpty()
 	m.CopyTo(ss.Scope().Attributes())
 	span := ss.Spans().AppendEmpty()
+	ev := span.Events().AppendEmpty()
+	if in.plant {
+		span.SetName(in.planted())
+		span.Status().SetMessage(in.planted())
+		ev.SetName(in.planted())
+	} else {
+		span.SetName(in.carrier)
+		span.Status().SetMessage(in.carrier)
+		ev.SetName(in.carrier)
+	}
 	m.CopyTo(span.Attributes())
-	m.CopyTo(span.Events().AppendEmpty().Attributes())
+	m.CopyTo(ev.Attributes())
 	m.CopyTo(span.Links().AppendEmpty().Attributes())
 	return td
 }
