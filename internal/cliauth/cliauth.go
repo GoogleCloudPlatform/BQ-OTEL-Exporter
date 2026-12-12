@@ -64,6 +64,7 @@ var (
 
 	impersonationTransportMu   sync.RWMutex
 	impersonationTransportHook func(http.RoundTripper) http.RoundTripper
+	credCacheInitMu            sync.Mutex
 )
 
 // SetImpersonationHTTPTransport installs a module-internal transport wrapper
@@ -132,9 +133,7 @@ func RegisterFlags(fs *flag.FlagSet) *Config {
 // RegisterFlags registers the shared single-dash authentication and endpoint
 // flags on fs, binding them to c.
 func (c *Config) RegisterFlags(fs *flag.FlagSet) {
-	if c.credCache == nil {
-		c.credCache = &credFileCache{}
-	}
+	c.ensureCredCache()
 	fs.StringVar(&c.CredentialsFile, "credentials-file", "", "Path to a Google credentials JSON file (mutually exclusive with -impersonate-service-account)")
 	fs.StringVar(&c.ImpersonateServiceAccount, "impersonate-service-account", "", "Target service account email to impersonate using ambient Application Default Credentials")
 	fs.StringVar(&c.QuotaProject, "quota-project", "", "Google Cloud project ID billed for API quota")
@@ -161,10 +160,10 @@ func (c *Config) hasEffectiveSettings() bool {
 }
 
 // Validate checks all configured flags synchronously before any network client
-// is opened.
+// is opened. A nil receiver is treated identically to a zero Config.
 func (c *Config) Validate() error {
 	if c == nil {
-		return nil
+		c = &Config{}
 	}
 	_, err := c.resolveAndValidate([]string{cloudPlatformScope})
 	return err
@@ -207,25 +206,37 @@ func isNonDefaultUniverse(u string) bool {
 	return u != "" && !strings.EqualFold(u, "googleapis.com")
 }
 
-func (c *Config) readCredentialsFileOnce(path string) ([]byte, error) {
-	if c.credCache == nil {
-		c.credCache = &credFileCache{}
+func (c *Config) ensureCredCache() *credFileCache {
+	credCacheInitMu.Lock()
+	cache := c.credCache
+	if cache == nil {
+		cache = &credFileCache{}
+		c.credCache = cache
 	}
-	c.credCache.mu.Lock()
-	defer c.credCache.mu.Unlock()
-	if c.credCache.data != nil && c.credCache.path == path {
-		return slices.Clone(c.credCache.data), nil
+	credCacheInitMu.Unlock()
+	return cache
+}
+
+func (c *Config) readCredentialsFileOnce(path string) ([]byte, error) {
+	cache := c.ensureCredCache()
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.data != nil && cache.path == path {
+		return slices.Clone(cache.data), nil
 	}
 	data, err := readBoundedCredentialsFile(path)
 	if err != nil {
 		return nil, err
 	}
-	c.credCache.path = path
-	c.credCache.data = slices.Clone(data)
+	cache.path = path
+	cache.data = slices.Clone(data)
 	return data, nil
 }
 
 func (c *Config) resolveAndValidate(scopes []string) (*resolvedConfig, error) {
+	if c == nil {
+		c = &Config{}
+	}
 	var (
 		res  resolvedConfig
 		errs []error
@@ -678,6 +689,9 @@ func (c *Config) buildAuthOptions(
 	res *resolvedConfig,
 	extraHasAuth bool,
 ) ([]option.ClientOption, string, func(), error) {
+	if c == nil {
+		c = &Config{}
+	}
 	var (
 		opts     []option.ClientOption
 		cleanups []func()

@@ -70,6 +70,13 @@ func extractFlagsFromFile(t *testing.T, src string) ([]string, bool) {
 	if err != nil {
 		t.Fatalf("parsing %s: %v", src, err)
 	}
+	importsCliauth := false
+	for _, imp := range f.Imports {
+		if strings.Trim(imp.Path.Value, `"`) == "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cliauth" {
+			importsCliauth = true
+			break
+		}
+	}
 	var (
 		flags       []string
 		usesCliauth bool
@@ -89,7 +96,7 @@ func extractFlagsFromFile(t *testing.T, src string) ([]string, bool) {
 		if !ok {
 			return true
 		}
-		if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "cliauth" && sel.Sel.Name == "RegisterFlags" {
+		if importsCliauth && sel.Sel.Name == "RegisterFlags" {
 			usesCliauth = true
 			return true
 		}

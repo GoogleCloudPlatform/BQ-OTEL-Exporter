@@ -1626,3 +1626,138 @@ func TestConfigIsZeroWhitespaceSliceHasAuthOptionAndNonSeekableFile(t *testing.T
 		defer closeSt()
 	})
 }
+
+func TestNilConfigAndConcurrentCredCacheInit(t *testing.T) {
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+
+	t.Run("nil Config with valid GOOGLE_CLOUD_UNIVERSE_DOMAIN does not panic", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "sovereign.example")
+		var cfg *Config
+		if !cfg.IsZero() {
+			t.Fatal("(*Config)(nil).IsZero() = false, want true")
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("(*Config)(nil).Validate() = %v, want nil", err)
+		}
+		ctx := context.Background()
+
+		bqOpts, closeBQ, err := cfg.BigQueryRESTOptions(ctx, option.WithoutAuthentication())
+		if err != nil {
+			t.Fatalf("(*Config)(nil).BigQueryRESTOptions: %v", err)
+		}
+		defer closeBQ()
+		_, bqEP, closeBQHC, err := googlehttp.NewClient(ctx, nil, bqOpts...)
+		if err != nil {
+			t.Fatalf("googlehttp.NewClient(BQ): %v", err)
+		}
+		defer closeBQHC()
+		if want := "https://bigquery.sovereign.example/bigquery/v2/"; bqEP != want {
+			t.Errorf("BQ endpoint = %q, want %q", bqEP, want)
+		}
+
+		wOpts, closeW, err := cfg.BigQueryWriteOptions(ctx, option.WithoutAuthentication())
+		if err != nil {
+			t.Fatalf("(*Config)(nil).BigQueryWriteOptions: %v", err)
+		}
+		defer closeW()
+		if len(wOpts) == 0 {
+			t.Error("(*Config)(nil).BigQueryWriteOptions returned empty options")
+		}
+
+		stOpts, closeSt, err := cfg.StorageOptions(ctx, nil, option.WithoutAuthentication())
+		if err != nil {
+			t.Fatalf("(*Config)(nil).StorageOptions: %v", err)
+		}
+		defer closeSt()
+		_, stEP, closeStHC, err := googlehttp.NewClient(ctx, nil, stOpts...)
+		if err != nil {
+			t.Fatalf("googlehttp.NewClient(Storage): %v", err)
+		}
+		defer closeStHC()
+		if want := "https://storage.sovereign.example"; stEP != want {
+			t.Errorf("Storage endpoint = %q, want %q", stEP, want)
+		}
+	})
+
+	t.Run("nil Config rejects invalid GOOGLE_CLOUD_UNIVERSE_DOMAIN consistently", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "https://bad.universe")
+		var cfg *Config
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "GOOGLE_CLOUD_UNIVERSE_DOMAIN") {
+			t.Fatalf("(*Config)(nil).Validate() = %v, want GOOGLE_CLOUD_UNIVERSE_DOMAIN error", err)
+		}
+		ctx := context.Background()
+		if _, closeBQ, err := cfg.BigQueryRESTOptions(ctx); err == nil || !strings.Contains(err.Error(), "GOOGLE_CLOUD_UNIVERSE_DOMAIN") {
+			if closeBQ != nil {
+				closeBQ()
+			}
+			t.Fatalf("(*Config)(nil).BigQueryRESTOptions = %v, want GOOGLE_CLOUD_UNIVERSE_DOMAIN error", err)
+		}
+		if _, closeW, err := cfg.BigQueryWriteOptions(ctx); err == nil || !strings.Contains(err.Error(), "GOOGLE_CLOUD_UNIVERSE_DOMAIN") {
+			if closeW != nil {
+				closeW()
+			}
+			t.Fatalf("(*Config)(nil).BigQueryWriteOptions = %v, want GOOGLE_CLOUD_UNIVERSE_DOMAIN error", err)
+		}
+		if _, closeSt, err := cfg.StorageOptions(ctx, nil); err == nil || !strings.Contains(err.Error(), "GOOGLE_CLOUD_UNIVERSE_DOMAIN") {
+			if closeSt != nil {
+				closeSt()
+			}
+			t.Fatalf("(*Config)(nil).StorageOptions = %v, want GOOGLE_CLOUD_UNIVERSE_DOMAIN error", err)
+		}
+	})
+
+	t.Run("concurrent option builders on shared struct-literal Config are race-free", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		privPEM := generateRSAPrivateKeyPEM(t)
+		saPath := writeServiceAccountCredFile(t, privPEM, "")
+
+		// Construct directly without RegisterFlags or prior Validate so
+		// credCache starts nil and is initialized concurrently.
+		cfg := &Config{CredentialsFile: saPath}
+		ctx := context.Background()
+
+		const workers = 8
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, workers*3)
+		for range workers {
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, closeBQ, err := cfg.BigQueryRESTOptions(ctx)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				closeBQ()
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_, closeW, err := cfg.BigQueryWriteOptions(ctx)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				closeW()
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_, closeSt, err := cfg.StorageOptions(ctx, nil)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				closeSt()
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Errorf("concurrent option builder error: %v", err)
+		}
+	})
+}
