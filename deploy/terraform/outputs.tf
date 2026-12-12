@@ -93,6 +93,11 @@ output "otel_alerts_pubsub_topic_id" {
   value       = var.enable_continuous_queries ? google_pubsub_topic.otel_alerts[0].id : null
 }
 
+output "otel_alerts_pubsub_subscription_id" {
+  description = "Fully-qualified Pub/Sub BigQuery subscription ID streaming alerts into otel_alerts, or null unless enable_continuous_queries is set"
+  value       = var.enable_continuous_queries ? google_pubsub_subscription.otel_alerts_bq[0].id : null
+}
+
 output "continuous_queries_service_account_email" {
   description = "Service account email for BigQuery Continuous Queries, or null unless enable_continuous_queries is set"
   value       = var.enable_continuous_queries ? google_service_account.continuous_queries[0].email : null
