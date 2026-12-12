@@ -286,7 +286,8 @@ with a match is copied once. The masked form is what reaches:
 - the Storage Write API rows;
 - `otel_quarantine` rows, including `raw_payload` and `raw_attributes`.
 
-Scanned: resource and scope attributes; span, span event, and span link
+Scanned: resource and scope attributes; span names, span status messages, and
+span event names (for value patterns); span, span event, and span link
 attributes; log record attributes; metric metadata, data point attributes, and
 exemplar filtered attributes; and, when `redaction.redact_log_body` is `true`,
 string, map, and slice log bodies.
@@ -322,7 +323,13 @@ default; add `*token*` to `redaction.blocked_keys` if you want them masked.
 Startup also refuses a configuration where `logs.insert_id_attribute` or
 `logs.log_name_attribute` names a key the redaction would mask: every record
 would then carry the same `insert_id` or `log_name`, and the deduplication view
-would treat distinct records as duplicates.
+would treat distinct records as duplicates. When `logs.insert_id_attribute` or
+`logs.log_name_attribute` is left unset and `redaction.blocked_keys` matches
+one of the built-in fallback identity attributes (such as `gcp.log_name`,
+`logging.googleapis.com/logName`, `log.iostream`,
+`logging.googleapis.com/insertId`, `gcp.insert.id`, `gcp.insert_id`, or
+`log.record.uid`), startup logs a warning naming the matched attributes so the
+collision is visible without blocking startup.
 
 `otelcol_exporter_bigquery_redacted_values` (`{signal, match_type}`, where
 `match_type` is `key` or `value`) counts what was masked. It never records key
@@ -339,10 +346,10 @@ What it does not do:
 - It protects what this exporter writes. The Collector's `sending_queue`,
   including a persistent queue, holds batches as they arrived, before the
   exporter runs, and other components in the pipeline see the original data.
-- Value patterns apply only to string attribute values and, when enabled, log
-  bodies. Span, event, link, and metric names, span status messages, scope
-  names, and schema URLs are not scanned, and blocked keys are matched against
-  attribute and map-body keys only.
+- Value patterns apply only to string attribute values, span names, span status
+  messages, span event names, and, when enabled, log bodies. Metric names, log
+  event names, link trace states, scope names, and schema URLs are not scanned,
+  and blocked keys are matched against attribute and map-body keys only.
 - It does not find secrets that no configured key or pattern describes.
 
 <a id="getting-started"></a>
