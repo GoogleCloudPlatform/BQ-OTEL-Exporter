@@ -203,6 +203,7 @@ type RunnerConfig struct {
 
 	ephemeralDatasetGenerated bool
 	maxBatches                int
+	warmupMaxBatches          int
 	workerHook                func(workerID, seq int)
 	collectorAdminURL         string
 	collectorWithoutAuth      bool
@@ -408,6 +409,9 @@ func (c *RunnerConfig) Normalize() error {
 	if c.maxBatches < 0 {
 		return fmt.Errorf("max_batches %d must be >= 0", c.maxBatches)
 	}
+	if c.warmupMaxBatches < 0 {
+		return fmt.Errorf("warmup_max_batches %d must be >= 0", c.warmupMaxBatches)
+	}
 	if c.CollectorAllowLive && c.Mode != ModeCollector {
 		return errors.New("collector_allow_live is valid only when mode is \"collector\"")
 	}
@@ -529,7 +533,7 @@ func collectorPacedBatchCap(c RunnerConfig) int {
 	if c.BatchSize <= 0 {
 		return 0
 	}
-	if c.TargetRate > 0 && (c.maxBatches == 0 || c.WarmupDuration > 0) {
+	if c.TargetRate > 0 && (c.maxBatches == 0 || (c.WarmupDuration > 0 && c.warmupMaxBatches == 0)) {
 		return min(c.BatchSize, max(1, c.TargetRate/max(4, c.Workers)))
 	}
 	return c.BatchSize
@@ -3018,7 +3022,7 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 			warmupSubmitted = bqfake.NewSubmittedKeySet()
 		}
 		dispatchSeq.Store(warmupAccessLogSeqOffset)
-		runWorkers(cfg.WarmupDuration, 0, warmupEpochOffset, warmupSubmitted)
+		runWorkers(cfg.WarmupDuration, cfg.warmupMaxBatches, warmupEpochOffset, warmupSubmitted)
 		if panicErr != nil {
 			_ = shutdownExporter()
 			return SignalResult{}, firstConsumeErr, panicErr
