@@ -585,24 +585,26 @@ func reconcileBigQueryFields(existing, want bq.Schema) (bq.Schema, bool) {
 	wantByName := make(map[string]*bq.FieldSchema, len(want))
 	for _, f := range want {
 		if f != nil {
-			low := strings.ToLower(f.Name)
-			if _, exists := wantByName[low]; !exists {
-				wantByName[low] = f
+			key := asciiLower(f.Name)
+			if _, exists := wantByName[key]; !exists {
+				wantByName[key] = f
 			}
 		}
 	}
-	existingByName := make(map[string]bool, len(existing))
+	// seen holds the folded names of the existing fields and of the want
+	// fields already considered for adding.
+	seen := make(map[string]bool, len(existing)+len(want))
 	merged := make(bq.Schema, 0, len(existing))
 	changed := false
 	for _, ef := range existing {
 		if ef == nil {
 			continue
 		}
-		efLow := strings.ToLower(ef.Name)
-		existingByName[efLow] = true
+		key := asciiLower(ef.Name)
+		seen[key] = true
 		copyField := *ef
 		copyField.PolicyTags = clonePolicyTags(ef.PolicyTags)
-		wf, ok := wantByName[efLow]
+		wf, ok := wantByName[key]
 		switch {
 		case ok && ef.Type == bq.RecordFieldType && wf.Type == bq.RecordFieldType &&
 			ef.Required == wf.Required && ef.Repeated == wf.Repeated:
@@ -610,14 +612,27 @@ func reconcileBigQueryFields(existing, want bq.Schema) (bq.Schema, bool) {
 			copyField.Schema = nestedMerged
 			changed = changed || nestedChanged
 		case ef.Schema != nil:
-			// A RECORD that want does not reconcile is copied unchanged,
-			// nested policy tags included.
+			// A RECORD that want does not reconcile still passes through
+			// reconcileBigQueryFields(ef.Schema, nil), which drops the nil
+			// slots of its nested schema and deep-copies the nested fields,
+			// their policy tags and schemas included.
 			copyField.Schema, _ = reconcileBigQueryFields(ef.Schema, nil)
 		}
 		merged = append(merged, &copyField)
 	}
 	for _, wf := range want {
-		if wf == nil || existingByName[strings.ToLower(wf.Name)] || wf.Required {
+		if wf == nil {
+			continue
+		}
+		key := asciiLower(wf.Name)
+		if seen[key] {
+			continue
+		}
+		// As in wantByName, the first want field of a name decides: a later
+		// case twin names the same BigQuery column, so it is never added,
+		// even when the first is not added because it is REQUIRED.
+		seen[key] = true
+		if wf.Required {
 			continue
 		}
 		copyField := *wf
@@ -628,6 +643,26 @@ func reconcileBigQueryFields(existing, want bq.Schema) (bq.Schema, bool) {
 		changed = true
 	}
 	return merged, changed
+}
+
+// asciiLower returns s with the ASCII letters A-Z lower-cased and every other
+// byte unchanged. Column names are matched case-insensitively with it rather
+// than with strings.ToLower, which would also fold non-ASCII letters onto
+// ASCII ones (the Kelvin sign U+212A lower-cases to "k") and so make two
+// distinct columns look like one.
+func asciiLower(s string) string {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; 'A' <= c && c <= 'Z' {
+			b := []byte(s)
+			for j := i; j < len(b); j++ {
+				if c := b[j]; 'A' <= c && c <= 'Z' {
+					b[j] = c + ('a' - 'A')
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
 }
 
 // clonePolicyTags returns a copy of tags that shares no memory with it. An
@@ -807,16 +842,20 @@ func CompatibilityDifferences(want, have *storagepb.TableSchema) []string {
 	if have == nil {
 		return []string{"destination schema is nil"}
 	}
-	return fieldDifferences("", want.GetFields(), have.GetFields())
+	return fieldDifferences("", "", want.GetFields(), have.GetFields())
 }
 
-func fieldDifferences(prefix string, want, have []*storagepb.TableFieldSchema) []string {
+// fieldDifferences compares the want fields under the contract path prefix
+// with the have fields under the table path havePrefix, which can spell the
+// same columns in different cases. A mismatch on a column whose table path is
+// spelled differently from its contract path also names the table spelling.
+func fieldDifferences(prefix, havePrefix string, want, have []*storagepb.TableFieldSchema) []string {
 	byName := make(map[string]*storagepb.TableFieldSchema, len(have))
 	for _, field := range have {
 		if field != nil {
-			low := strings.ToLower(field.GetName())
-			if _, exists := byName[low]; !exists {
-				byName[low] = field
+			key := asciiLower(field.GetName())
+			if _, exists := byName[key]; !exists {
+				byName[key] = field
 			}
 		}
 	}
@@ -826,56 +865,61 @@ func fieldDifferences(prefix string, want, have []*storagepb.TableFieldSchema) [
 		if expected == nil {
 			continue
 		}
-		expLow := strings.ToLower(expected.GetName())
-		wantedNames[expLow] = true
+		key := asciiLower(expected.GetName())
+		wantedNames[key] = true
 		path := strings.TrimPrefix(prefix+"."+expected.GetName(), ".")
-		actual, ok := byName[expLow]
+		actual, ok := byName[key]
 		if !ok {
 			differences = append(differences, path+" is missing")
 			continue
 		}
+		havePath := strings.TrimPrefix(havePrefix+"."+actual.GetName(), ".")
+		label := path
+		if havePath != path {
+			label = fmt.Sprintf("%s (table column %q)", path, havePath)
+		}
 		if actual.GetType() != expected.GetType() {
 			differences = append(differences, fmt.Sprintf(
-				"%s has type %s, want %s", path, actual.GetType(), expected.GetType()))
+				"%s has type %s, want %s", label, actual.GetType(), expected.GetType()))
 		}
 		if !isCompatibleFieldMode(expected.GetMode(), actual.GetMode()) {
 			differences = append(differences, fmt.Sprintf(
-				"%s has mode %s, want %s", path, actual.GetMode(), expected.GetMode()))
+				"%s has mode %s, want %s", label, actual.GetMode(), expected.GetMode()))
 		}
 		if actual.GetMaxLength() != expected.GetMaxLength() {
 			differences = append(differences, fmt.Sprintf(
-				"%s has max length %d, want %d", path, actual.GetMaxLength(), expected.GetMaxLength()))
+				"%s has max length %d, want %d", label, actual.GetMaxLength(), expected.GetMaxLength()))
 		}
 		if actual.GetPrecision() != expected.GetPrecision() {
 			differences = append(differences, fmt.Sprintf(
-				"%s has precision %d, want %d", path, actual.GetPrecision(), expected.GetPrecision()))
+				"%s has precision %d, want %d", label, actual.GetPrecision(), expected.GetPrecision()))
 		}
 		if actual.GetScale() != expected.GetScale() {
 			differences = append(differences, fmt.Sprintf(
-				"%s has scale %d, want %d", path, actual.GetScale(), expected.GetScale()))
+				"%s has scale %d, want %d", label, actual.GetScale(), expected.GetScale()))
 		}
 		if actual.GetDefaultValueExpression() != expected.GetDefaultValueExpression() {
 			differences = append(differences, fmt.Sprintf(
-				"%s has default value expression %q, want %q", path,
+				"%s has default value expression %q, want %q", label,
 				actual.GetDefaultValueExpression(), expected.GetDefaultValueExpression()))
 		}
 		if actual.GetTimestampPrecision().GetValue() != expected.GetTimestampPrecision().GetValue() {
 			differences = append(differences, fmt.Sprintf(
-				"%s has timestamp precision %d, want %d", path,
+				"%s has timestamp precision %d, want %d", label,
 				actual.GetTimestampPrecision().GetValue(), expected.GetTimestampPrecision().GetValue()))
 		}
 		actualRangeType, expectedRangeType := actual.GetRangeElementType(), expected.GetRangeElementType()
 		if (actualRangeType == nil) != (expectedRangeType == nil) ||
 			actualRangeType.GetType() != expectedRangeType.GetType() {
 			differences = append(differences, fmt.Sprintf(
-				"%s has range element type %s, want %s", path,
+				"%s has range element type %s, want %s", label,
 				actualRangeType.GetType(), expectedRangeType.GetType()))
 		}
 		differences = append(differences,
-			fieldDifferences(path, expected.GetFields(), actual.GetFields())...)
+			fieldDifferences(path, havePath, expected.GetFields(), actual.GetFields())...)
 	}
 	for _, actual := range have {
-		if actual == nil || wantedNames[strings.ToLower(actual.GetName())] || actual.GetMode() != storagepb.TableFieldSchema_REQUIRED {
+		if actual == nil || wantedNames[asciiLower(actual.GetName())] || actual.GetMode() != storagepb.TableFieldSchema_REQUIRED {
 			continue
 		}
 		path := strings.TrimPrefix(prefix+"."+actual.GetName(), ".")
