@@ -1654,3 +1654,170 @@ func TestValidatePartitionGranularityClusteringAndSearchIndex(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
+	t.Run("collisions_rejected", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			mutate   func(*Config)
+			wantSubs []string
+		}{
+			{
+				name: "traces_and_logs_exact",
+				mutate: func(c *Config) {
+					c.Logs.Table = c.Traces.Table
+				},
+				wantSubs: []string{"traces.table", "logs.table", "must differ"},
+			},
+			{
+				name: "traces_and_logs_mixed_case",
+				mutate: func(c *Config) {
+					c.Logs.Table = "OTEL_SPANS"
+				},
+				wantSubs: []string{"traces.table", "logs.table", "OTEL_SPANS", "must differ"},
+			},
+			{
+				name: "traces_and_metrics_exact",
+				mutate: func(c *Config) {
+					c.Metrics.Table = c.Traces.Table
+				},
+				wantSubs: []string{"traces.table", "metrics.table", "must differ"},
+			},
+			{
+				name: "traces_and_metrics_mixed_case",
+				mutate: func(c *Config) {
+					c.Metrics.Table = "Otel_Spans"
+				},
+				wantSubs: []string{"traces.table", "metrics.table", "Otel_Spans", "must differ"},
+			},
+			{
+				name: "logs_and_metrics_exact",
+				mutate: func(c *Config) {
+					c.Metrics.Table = c.Logs.Table
+				},
+				wantSubs: []string{"logs.table", "metrics.table", "must differ"},
+			},
+			{
+				name: "logs_and_metrics_mixed_case",
+				mutate: func(c *Config) {
+					c.Metrics.Table = "OTEL_LOGS"
+				},
+				wantSubs: []string{"logs.table", "metrics.table", "OTEL_LOGS", "must differ"},
+			},
+			{
+				name: "quarantine_and_traces_exact",
+				mutate: func(c *Config) {
+					c.Quarantine.Enabled = true
+					c.Quarantine.Table = c.Traces.Table
+				},
+				wantSubs: []string{"quarantine.table", "traces.table", "must differ"},
+			},
+			{
+				name: "quarantine_and_traces_mixed_case",
+				mutate: func(c *Config) {
+					c.Quarantine.Enabled = true
+					c.Quarantine.Table = "OTEL_SPANS"
+				},
+				wantSubs: []string{"quarantine.table", "traces.table", "OTEL_SPANS", "must differ"},
+			},
+			{
+				name: "quarantine_and_logs_exact",
+				mutate: func(c *Config) {
+					c.Quarantine.Enabled = true
+					c.Quarantine.Table = c.Logs.Table
+				},
+				wantSubs: []string{"quarantine.table", "logs.table", "must differ"},
+			},
+			{
+				name: "quarantine_and_logs_mixed_case",
+				mutate: func(c *Config) {
+					c.Quarantine.Enabled = true
+					c.Quarantine.Table = "Otel_Logs"
+				},
+				wantSubs: []string{"quarantine.table", "logs.table", "Otel_Logs", "must differ"},
+			},
+			{
+				name: "quarantine_and_metrics_exact",
+				mutate: func(c *Config) {
+					c.Quarantine.Enabled = true
+					c.Quarantine.Table = c.Metrics.Table
+				},
+				wantSubs: []string{"quarantine.table", "metrics.table", "must differ"},
+			},
+			{
+				name: "quarantine_and_metrics_mixed_case",
+				mutate: func(c *Config) {
+					c.Quarantine.Enabled = true
+					c.Quarantine.Table = "OTEL_METRICS"
+				},
+				wantSubs: []string{"quarantine.table", "metrics.table", "OTEL_METRICS", "must differ"},
+			},
+			{
+				name: "all_three_signals_same_case_insensitive",
+				mutate: func(c *Config) {
+					c.Traces.Table = "shared_tbl"
+					c.Logs.Table = "SHARED_TBL"
+					c.Metrics.Table = "Shared_Tbl"
+				},
+				wantSubs: []string{"traces.table", "logs.table", "metrics.table"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := validConfig()
+				tc.mutate(cfg)
+				err := cfg.Validate()
+				if err == nil {
+					t.Fatalf("Validate() = nil, want error containing %v", tc.wantSubs)
+				}
+				msg := err.Error()
+				for _, sub := range tc.wantSubs {
+					if !strings.Contains(msg, sub) {
+						t.Errorf("Validate() error = %q, missing substring %q", msg, sub)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("distinct_and_disabled_quarantine_allowed", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(*Config)
+		}{
+			{
+				name: "distinct_custom_mixed_case_with_quarantine_enabled",
+				mutate: func(c *Config) {
+					c.Traces.Table = "Spans_V1"
+					c.Logs.Table = "Logs_V1"
+					c.Metrics.Table = "Metrics_V1"
+					c.Quarantine.Enabled = true
+					c.Quarantine.Table = "Quarantine_V1"
+				},
+			},
+			{
+				name: "disabled_quarantine_matching_traces_exact",
+				mutate: func(c *Config) {
+					c.Quarantine.Enabled = false
+					c.Quarantine.Table = c.Traces.Table
+				},
+			},
+			{
+				name: "disabled_quarantine_matching_logs_mixed_case",
+				mutate: func(c *Config) {
+					c.Quarantine.Enabled = false
+					c.Quarantine.Table = "OTEL_LOGS"
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := validConfig()
+				tc.mutate(cfg)
+				if err := cfg.Validate(); err != nil {
+					t.Fatalf("Validate() unexpected error = %v", err)
+				}
+			})
+		}
+	})
+}
