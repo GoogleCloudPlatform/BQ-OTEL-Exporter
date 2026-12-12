@@ -133,7 +133,9 @@ type Config struct {
 	// '*' is a glob where '*' matches any run of characters.
 	BlockedKeys []string
 	// BlockedValuePatterns are RE2 regular expressions. Every match inside a
-	// string value is replaced by MaskReplacement.
+	// string attribute value, span name, span status message, span event name,
+	// or (when RedactLogBody is set) string log body is replaced by
+	// MaskReplacement.
 	BlockedValuePatterns []string
 	// MaskReplacement is the replacement text. Empty means
 	// DefaultMaskReplacement.
@@ -451,10 +453,11 @@ func (r *Redactor) CopyMap(dst, src pcommon.Map) {
 	r.copyMapRedacted(dst, src, 1, true, nil)
 }
 
-// CopySpan overwrites dst with src while redacting and depth-capping span,
-// event, and link attributes in a single bounded pass, without calling
-// OnRedact. When r is nil or a no-op, it falls back to src.CopyTo(dst).
-// Callers typically pass a fresh dst (from AppendEmpty or NewSpan).
+// CopySpan overwrites dst with src while scrubbing span name, status message,
+// and event names and redacting and depth-capping span, event, and link
+// attributes in a single bounded pass, without calling OnRedact. When r is nil
+// or a no-op, it falls back to src.CopyTo(dst). Callers typically pass a fresh
+// dst (from AppendEmpty or NewSpan).
 func (r *Redactor) CopySpan(dst, src ptrace.Span) {
 	if r.isNoOp() {
 		src.CopyTo(dst)
@@ -592,6 +595,22 @@ func (r *Redactor) walkTraces(td ptrace.Traces, apply bool, c *counts) (hit bool
 }
 
 func (r *Redactor) walkSpan(span ptrace.Span, apply bool, c *counts) (hit bool) {
+	if r.valuePattern != nil {
+		if out, ok := r.scrubString(span.Name(), apply, c); ok {
+			if !apply {
+				return true
+			}
+			span.SetName(out)
+			hit = true
+		}
+		if out, ok := r.scrubString(span.Status().Message(), apply, c); ok {
+			if !apply {
+				return true
+			}
+			span.Status().SetMessage(out)
+			hit = true
+		}
+	}
 	if r.walkMap(span.Attributes(), apply, c) {
 		if !apply {
 			return true
@@ -599,6 +618,15 @@ func (r *Redactor) walkSpan(span ptrace.Span, apply bool, c *counts) (hit bool) 
 		hit = true
 	}
 	for _, ev := range span.Events().All() {
+		if r.valuePattern != nil {
+			if out, ok := r.scrubString(ev.Name(), apply, c); ok {
+				if !apply {
+					return true
+				}
+				ev.SetName(out)
+				hit = true
+			}
+		}
 		if r.walkMap(ev.Attributes(), apply, c) {
 			if !apply {
 				return true
@@ -781,6 +809,24 @@ func (r *Redactor) walkMapAtDepth(m pcommon.Map, valueDepth int, redactContent, 
 	return hit
 }
 
+func (r *Redactor) scrubString(s string, apply bool, c *counts) (string, bool) {
+	if r.valuePattern == nil || s == "" {
+		return "", false
+	}
+	if !apply {
+		return "", r.valuePattern.MatchString(s)
+	}
+	// Literal replacement: a mask such as "$1" must not expand.
+	out := r.valuePattern.ReplaceAllLiteralString(s, r.maskText())
+	if out == s {
+		return "", false
+	}
+	if c != nil {
+		c.values++
+	}
+	return out, true
+}
+
 func (r *Redactor) walkValueAtDepth(v pcommon.Value, depth int, redactContent, apply bool, c *counts) (hit bool) {
 	if depth > r.maxDepth() {
 		if !apply {
@@ -794,23 +840,17 @@ func (r *Redactor) walkValueAtDepth(v pcommon.Value, depth int, redactContent, a
 	}
 	switch v.Type() {
 	case pcommon.ValueTypeStr:
-		if !redactContent || r.valuePattern == nil {
+		if !redactContent {
 			return false
 		}
-		s := v.Str()
-		if !apply {
-			return r.valuePattern.MatchString(s)
+		if out, ok := r.scrubString(v.Str(), apply, c); ok {
+			if !apply {
+				return true
+			}
+			v.SetStr(out)
+			return true
 		}
-		// Literal replacement: a mask such as "$1" must not expand.
-		out := r.valuePattern.ReplaceAllLiteralString(s, r.maskText())
-		if out == s {
-			return false
-		}
-		v.SetStr(out)
-		if c != nil {
-			c.values++
-		}
-		return true
+		return false
 	case pcommon.ValueTypeMap:
 		return r.walkMapAtDepth(v.Map(), depth+1, redactContent, apply, c)
 	case pcommon.ValueTypeSlice:
@@ -927,7 +967,11 @@ func (r *Redactor) copySpan(dst, src ptrace.Span, c *counts) {
 	dst.TraceState().FromRaw(src.TraceState().AsRaw())
 	dst.SetParentSpanID(src.ParentSpanID())
 	dst.SetFlags(src.Flags())
-	dst.SetName(src.Name())
+	if out, ok := r.scrubString(src.Name(), true, c); ok {
+		dst.SetName(out)
+	} else {
+		dst.SetName(src.Name())
+	}
 	dst.SetKind(src.Kind())
 	dst.SetStartTimestamp(src.StartTimestamp())
 	dst.SetEndTimestamp(src.EndTimestamp())
@@ -942,7 +986,11 @@ func (r *Redactor) copySpan(dst, src ptrace.Span, c *counts) {
 	for _, ev := range srcEvents.All() {
 		dev := dstEvents.AppendEmpty()
 		dev.SetTimestamp(ev.Timestamp())
-		dev.SetName(ev.Name())
+		if out, ok := r.scrubString(ev.Name(), true, c); ok {
+			dev.SetName(out)
+		} else {
+			dev.SetName(ev.Name())
+		}
 		r.copyMapRedacted(dev.Attributes(), ev.Attributes(), 1, true, c)
 		dev.SetDroppedAttributesCount(ev.DroppedAttributesCount())
 	}
@@ -964,6 +1012,9 @@ func (r *Redactor) copySpan(dst, src ptrace.Span, c *counts) {
 	}
 	dst.SetDroppedLinksCount(src.DroppedLinksCount())
 	src.Status().CopyTo(dst.Status())
+	if out, ok := r.scrubString(src.Status().Message(), true, c); ok {
+		dst.Status().SetMessage(out)
+	}
 }
 
 func (r *Redactor) copyLogRecord(dst, src plog.LogRecord, c *counts) {
@@ -1176,12 +1227,9 @@ func (r *Redactor) copyValueRedacted(dst, src pcommon.Value, depth int, redactCo
 		// dst is already empty.
 	case pcommon.ValueTypeStr:
 		s := src.Str()
-		if redactContent && r.valuePattern != nil {
-			if out := r.valuePattern.ReplaceAllLiteralString(s, r.maskText()); out != s {
+		if redactContent {
+			if out, ok := r.scrubString(s, true, c); ok {
 				dst.SetStr(out)
-				if c != nil {
-					c.values++
-				}
 				return
 			}
 		}

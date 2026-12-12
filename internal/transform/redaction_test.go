@@ -841,3 +841,111 @@ func TestQuarantineBoundedCopyDepth5000UnderSmallStack(t *testing.T) {
 	}()
 	<-done
 }
+
+type recordingSpanOffloader struct {
+	seenName      string
+	seenStatusMsg string
+	seenEventName string
+}
+
+func (r *recordingSpanOffloader) OffloadSpan(_ context.Context, span ptrace.Span, _ pcommon.Resource, _ pcommon.InstrumentationScope) ([]PayloadRef, error) {
+	r.seenName = span.Name()
+	r.seenStatusMsg = span.Status().Message()
+	if span.Events().Len() > 0 {
+		r.seenEventName = span.Events().At(0).Name()
+	}
+	return nil, nil
+}
+
+func (r *recordingSpanOffloader) OffloadLog(_ context.Context, _ plog.LogRecord, _ pcommon.Resource, _ pcommon.InstrumentationScope) ([]PayloadRef, error) {
+	return nil, nil
+}
+
+func TestRedactionScrubsSpanFieldsBeforeOffloadRowAndQuarantine(t *testing.T) {
+	t.Run("SpanRows and PayloadOffloader receive scrubbed span name, status message, and event name", func(t *testing.T) {
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "checkout")
+		sp := validSpan(rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty())
+		sp.SetName("POST /auth/" + leakedSecret)
+		sp.Status().SetCode(ptrace.StatusCodeError)
+		sp.Status().SetMessage("rejected key " + leakedSecret)
+		sp.Events().AppendEmpty().SetName("token_refresh_" + leakedSecret)
+		before := marshalTracesJSON(t, td)
+
+		rec := &recordingSpanOffloader{}
+		opts := testOpts()
+		opts.PayloadOffloader = rec
+		opts.Redactor = testRedactor(t, false)
+
+		rows, rejects := SpanRows(td, opts)
+		if len(rows) != 1 || len(rejects) != 0 {
+			t.Fatalf("rows=%d rejects=%+v, want 1 row", len(rows), rejects)
+		}
+		if after := marshalTracesJSON(t, td); after != before {
+			t.Fatal("caller's ptrace.Traces was mutated by SpanRows")
+		}
+		for label, seen := range map[string]string{
+			"offloader span.Name":           rec.seenName,
+			"offloader span.Status.Message": rec.seenStatusMsg,
+			"offloader event.Name":          rec.seenEventName,
+			"flattened row":                 flattenRow(rows[0]),
+		} {
+			if strings.Contains(seen, leakedSecret) {
+				t.Errorf("%s leaks cleartext: %s", label, seen)
+			}
+			if !strings.Contains(seen, redactedMark) {
+				t.Errorf("%s missing %s: %s", label, redactedMark, seen)
+			}
+		}
+	})
+
+	t.Run("SpanQuarantineRows scrubs span name, status message, and event name in raw_payload and offload", func(t *testing.T) {
+		buildQuarantineSpan := func() ptrace.Traces {
+			td := ptrace.NewTraces()
+			rs := td.ResourceSpans().AppendEmpty()
+			rs.Resource().Attributes().PutStr("service.name", "checkout")
+			sp := validSpan(rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty())
+			sp.SetTraceID(pcommon.NewTraceIDEmpty()) // force quarantine rejection
+			sp.SetName("span_" + leakedSecret)
+			sp.Status().SetCode(ptrace.StatusCodeError)
+			sp.Status().SetMessage("status_" + leakedSecret)
+			sp.Events().AppendEmpty().SetName("event_" + leakedSecret)
+			return td
+		}
+
+		// Inline quarantine path: raw_payload holds the redacted OTLP JSON.
+		inlineOpts := quarantineOpts()
+		inlineOpts.QuarantinePayloadOffloader = nil
+		inlineOpts.Redactor = testRedactor(t, false)
+		td := buildQuarantineSpan()
+		before := marshalTracesJSON(t, td)
+		_, rejects := SpanRows(td, inlineOpts)
+		qRows := SpanQuarantineRows(td, entriesFor(rejects), inlineOpts)
+		if len(qRows) != 1 {
+			t.Fatalf("inline qRows=%d, want 1", len(qRows))
+		}
+		if after := marshalTracesJSON(t, td); after != before {
+			t.Fatal("SpanQuarantineRows mutated caller's batch")
+		}
+		assertQuarantineRedacted(t, "spans", qRows[0], []string{leakedSecret})
+
+		// Offloaded quarantine path: GCS payload offloader receives the redacted OTLP JSON.
+		offOpts := quarantineOpts()
+		offOpts.Redactor = testRedactor(t, false)
+		var uploaded []byte
+		offOpts.QuarantinePayloadOffloader = func(_ context.Context, _ string, payload []byte) ObjectRef {
+			uploaded = append([]byte(nil), payload...)
+			return ObjectRef{URI: "gs://bucket/q.json"}
+		}
+		tdOff := buildQuarantineSpan()
+		_, offRejects := SpanRows(tdOff, offOpts)
+		offRows := SpanQuarantineRows(tdOff, entriesFor(offRejects), offOpts)
+		if len(offRows) != 1 || uploaded == nil {
+			t.Fatalf("offRows=%d uploaded=%v", len(offRows), uploaded != nil)
+		}
+		if strings.Contains(string(uploaded), leakedSecret) || !strings.Contains(string(uploaded), redactedMark) {
+			t.Fatalf("quarantine offloaded payload leaked secret: %s", uploaded)
+		}
+	})
+}
