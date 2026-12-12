@@ -129,7 +129,8 @@ type Config struct {
 	// do not enable quarantine.
 	SkipQuarantine bool
 	// TracesTable, LogsTable, MetricsTable, and QuarantineTable name the
-	// tables. Empty means the exporter's default name.
+	// tables. Empty means the exporter's default name. The tables a run
+	// checks must have names that differ case-insensitively.
 	TracesTable     string
 	LogsTable       string
 	MetricsTable    string
@@ -372,6 +373,9 @@ func (c *Config) normalize() error {
 			return fmt.Errorf("unknown signal %q", s)
 		}
 	}
+	if err := c.checkDistinctTableNames(); err != nil {
+		return err
+	}
 	if len(c.Checks) == 0 {
 		c.Checks = slices.Clone(allCategories)
 	}
@@ -385,6 +389,47 @@ func (c *Config) normalize() error {
 	}
 	if c.ProbeTimeout == 0 {
 		c.ProbeTimeout = DefaultProbeTimeout
+	}
+	return nil
+}
+
+// checkDistinctTableNames rejects tables the run checks whose names are equal
+// ignoring case. In a dataset with case-insensitive table names they would be
+// one table, and the exporter refuses such a configuration. Like the
+// exporter, which compares quarantine.table only while quarantine is
+// enabled, it compares only the tables the run checks: a table left out may
+// carry a default name that says nothing about the deployment. Every
+// colliding pair is reported on one line, in traces, logs, metrics,
+// quarantine order.
+func (c *Config) checkDistinctTableNames() error {
+	type checkedTable struct{ label, id string }
+	var checked []checkedTable
+	for _, t := range []struct {
+		signal Signal
+		id     string
+	}{
+		{SignalTraces, c.TracesTable},
+		{SignalLogs, c.LogsTable},
+		{SignalMetrics, c.MetricsTable},
+	} {
+		if slices.Contains(c.Signals, t.signal) {
+			checked = append(checked, checkedTable{string(t.signal) + " table", t.id})
+		}
+	}
+	if !c.SkipQuarantine {
+		checked = append(checked, checkedTable{"quarantine table", c.QuarantineTable})
+	}
+	var collisions []string
+	for i, a := range checked {
+		for _, b := range checked[i+1:] {
+			if strings.EqualFold(a.id, b.id) {
+				collisions = append(collisions, fmt.Sprintf(
+					"%s %q and %s %q must differ case-insensitively", a.label, a.id, b.label, b.id))
+			}
+		}
+	}
+	if len(collisions) > 0 {
+		return errors.New(strings.Join(collisions, "; "))
 	}
 	return nil
 }
