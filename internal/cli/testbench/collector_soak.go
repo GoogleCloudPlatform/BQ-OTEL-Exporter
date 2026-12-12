@@ -50896,7 +50896,7 @@ func runCollectorSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, sig
 		}
 		dispatchSeq.Store(warmupAccessLogSeqOffset)
 		warmupStats := runCollectorWorkerPhasePrepared(
-			warmupRunCtx, cfg, signal, cfg.WarmupDuration, 0,
+			warmupRunCtx, cfg, signal, cfg.WarmupDuration, cfg.warmupMaxBatches,
 			workerBatches, treeStride, warmupEpochOffset,
 			warmupPartialMakeBatch, tracesClient, logsClient, metricsClient, doneCh, &dispatchSeq,
 			warmupSubmitted, traceKeyOpts, logKeyOpts, metricKeyOpts,
