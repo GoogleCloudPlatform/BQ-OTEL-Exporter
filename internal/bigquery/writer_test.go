@@ -6184,6 +6184,9 @@ func TestWriterRejectsStaleOutOfOrderUpdatedSchemaAndABAPingPong(t *testing.T) {
 					if w.UpdatedSchemaCount() != ev.Version {
 						t.Errorf("re-entrant UpdatedSchemaCount = %d, want %d", w.UpdatedSchemaCount(), ev.Version)
 					}
+					if w.UpdatedSchemaNotifications() < ev.Version {
+						t.Errorf("re-entrant UpdatedSchemaNotifications = %d, want >= %d", w.UpdatedSchemaNotifications(), ev.Version)
+					}
 					events = append(events, ev)
 				},
 			},
@@ -6816,10 +6819,97 @@ func TestWriterTrackResultReleasesFlowControlBeforeOnSchemaUpdate(t *testing.T) 
 
 func TestWriterObserveUpdatedSchemaMonotonicUnderConcurrentNonAdditiveUpdates(t *testing.T) {
 	const workers = 16
-	var (
-		mu       sync.Mutex
-		versions = make(map[int64]int, workers)
-	)
+	const rounds = 50
+	for round := range rounds {
+		var (
+			mu       sync.Mutex
+			versions = make(map[int64]int, workers)
+		)
+		var w *Writer
+		w = &Writer{
+			opts: WriterOptions{
+				Project:         "proj",
+				Dataset:         "ds",
+				Table:           "events",
+				Signal:          "logs",
+				MaxRequestBytes: 4096,
+				OnSchemaUpdate: func(ev UpdatedSchemaEvent) {
+					if got := w.UpdatedSchemaNotifications(); got < ev.Version {
+						t.Errorf("round %d: UpdatedSchemaNotifications = %d, want >= ev.Version (%d)", round, got, ev.Version)
+					}
+					mu.Lock()
+					versions[ev.Version]++
+					mu.Unlock()
+				},
+			},
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				ts := &storagepb.TableSchema{
+					Fields: []*storagepb.TableFieldSchema{
+						{
+							Name:      "col",
+							Type:      storagepb.TableFieldSchema_STRING,
+							Mode:      storagepb.TableFieldSchema_NULLABLE,
+							MaxLength: int64(idx + 1),
+						},
+					},
+				}
+				w.observeUpdatedSchema(&streamGeneration{slot: &streamSlot{index: idx % 4}}, ts)
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		if got := w.UpdatedSchemaCount(); got != workers {
+			t.Fatalf("round %d: UpdatedSchemaCount = %d, want %d", round, got, workers)
+		}
+		if got := w.UpdatedSchemaNotifications(); got != workers {
+			t.Fatalf("round %d: UpdatedSchemaNotifications = %d, want %d", round, got, workers)
+		}
+		if st := w.latestSchema.Load(); st == nil || st.version != workers {
+			t.Fatalf("round %d: latestSchema.version = %v, want %d", round, st, workers)
+		}
+		for v := int64(1); v <= workers; v++ {
+			if versions[v] != 1 {
+				t.Fatalf("round %d: OnSchemaUpdate count for version %d = %d, want 1", round, v, versions[v])
+			}
+		}
+	}
+}
+
+func TestWriterSkipsEmptyUpdatedSchema(t *testing.T) {
+	populated := &storagepb.TableSchema{
+		Fields: []*storagepb.TableFieldSchema{
+			{Name: "event_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+			{Name: "tenant_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+		},
+	}
+	respWith := func(ts *storagepb.TableSchema) *storagepb.AppendRowsResponse {
+		return &storagepb.AppendRowsResponse{
+			Response: &storagepb.AppendRowsResponse_AppendResult_{
+				AppendResult: &storagepb.AppendRowsResponse_AppendResult{},
+			},
+			UpdatedSchema: ts,
+		}
+	}
+
+	s := &fakeStream{
+		results: []appendResult{
+			fakeResult{resp: respWith(&storagepb.TableSchema{})},
+			fakeResult{resp: respWith(proto.CloneOf(populated))},
+			fakeResult{resp: respWith(&storagepb.TableSchema{})},
+			fakeResult{resp: respWith(&storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{}})},
+			fakeResult{resp: respWith(proto.CloneOf(populated))},
+		},
+	}
+	var events []UpdatedSchemaEvent
 	w := &Writer{
 		opts: WriterOptions{
 			Project:         "proj",
@@ -6828,50 +6918,267 @@ func TestWriterObserveUpdatedSchemaMonotonicUnderConcurrentNonAdditiveUpdates(t 
 			Signal:          "logs",
 			MaxRequestBytes: 4096,
 			OnSchemaUpdate: func(ev UpdatedSchemaEvent) {
-				mu.Lock()
-				versions[ev.Version]++
-				mu.Unlock()
+				events = append(events, ev)
+			},
+		},
+		factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			return s, nil
+		},
+	}
+	defer func() { _ = w.Close() }()
+
+	ctx := context.Background()
+	// 1. Empty UpdatedSchema before any populated schema is ignored.
+	if out := w.Append(ctx, [][]byte{{1}}); out.Err != nil || out.AcknowledgedRows != 1 {
+		t.Fatalf("append #1 = %+v", out)
+	}
+	if w.UpdatedSchemaCount() != 0 || w.UpdatedSchemaNotifications() != 0 || w.LastUpdatedSchema() != nil || w.LastUpdatedDescriptor() != nil {
+		t.Fatalf("empty initial schema mutated state: count=%d notif=%d schema=%v desc=%v",
+			w.UpdatedSchemaCount(), w.UpdatedSchemaNotifications(), w.LastUpdatedSchema(), w.LastUpdatedDescriptor())
+	}
+
+	// 2. Populated schema advances to v1.
+	if out := w.Append(ctx, [][]byte{{2}}); out.Err != nil || out.AcknowledgedRows != 1 {
+		t.Fatalf("append #2 = %+v", out)
+	}
+	if w.UpdatedSchemaCount() != 1 || w.UpdatedSchemaNotifications() != 1 || !proto.Equal(w.LastUpdatedSchema(), populated) {
+		t.Fatalf("after populated: count=%d notif=%d schema=%v",
+			w.UpdatedSchemaCount(), w.UpdatedSchemaNotifications(), w.LastUpdatedSchema())
+	}
+
+	// 3-4. Empty non-nil schemas must not clobber populated latestSchema.
+	for i := 3; i <= 4; i++ {
+		if out := w.Append(ctx, [][]byte{{byte(i)}}); out.Err != nil || out.AcknowledgedRows != 1 {
+			t.Fatalf("append #%d = %+v", i, out)
+		}
+		if w.UpdatedSchemaCount() != 1 || w.UpdatedSchemaNotifications() != 1 ||
+			!proto.Equal(w.LastUpdatedSchema(), populated) || w.LastUpdatedDescriptor() == nil {
+			t.Fatalf("empty schema at append #%d clobbered state: count=%d notif=%d schema=%v desc=%v",
+				i, w.UpdatedSchemaCount(), w.UpdatedSchemaNotifications(), w.LastUpdatedSchema(), w.LastUpdatedDescriptor())
+		}
+	}
+
+	// 5. Repeated populated schema remains covered (no ABA churn).
+	if out := w.Append(ctx, [][]byte{{5}}); out.Err != nil || out.AcknowledgedRows != 1 {
+		t.Fatalf("append #5 = %+v", out)
+	}
+	if w.UpdatedSchemaCount() != 1 || w.UpdatedSchemaNotifications() != 2 || len(events) != 1 {
+		t.Fatalf("post-empty duplicate caused churn: count=%d notif=%d events=%d",
+			w.UpdatedSchemaCount(), w.UpdatedSchemaNotifications(), len(events))
+	}
+}
+
+func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
+	schemaFor := func(maxLen int64) *storagepb.TableSchema {
+		return &storagepb.TableSchema{
+			Fields: []*storagepb.TableFieldSchema{
+				{
+					Name:      "col",
+					Type:      storagepb.TableFieldSchema_STRING,
+					Mode:      storagepb.TableFieldSchema_NULLABLE,
+					MaxLength: maxLen,
+				},
+			},
+		}
+	}
+
+	// Phase 1: 0 -> 1 transitions across fresh writers; polling UpdatedSchemaCount()
+	// must never observe count > 0 paired with nil LastUpdatedSchema or nil
+	// LastUpdatedDescriptor.
+	for iter := range 200 {
+		w := &Writer{
+			opts: WriterOptions{Project: "proj", Dataset: "ds", Table: "events", Signal: "logs"},
+		}
+		start := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			<-start
+			w.observeUpdatedSchema(nil, schemaFor(int64(iter+1)))
+		}()
+		close(start)
+		for {
+			if c := w.UpdatedSchemaCount(); c > 0 {
+				if s := w.LastUpdatedSchema(); s == nil {
+					<-done
+					t.Fatalf("iter %d: UpdatedSchemaCount=%d while LastUpdatedSchema()==nil", iter, c)
+				}
+				if d := w.LastUpdatedDescriptor(); d == nil {
+					<-done
+					t.Fatalf("iter %d: UpdatedSchemaCount=%d while LastUpdatedDescriptor()==nil", iter, c)
+				}
+				break
+			}
+		}
+		<-done
+	}
+
+	// Phase 2: monotonic multi-version updates; both UpdatedSchemaNotifications()
+	// and UpdatedSchemaCount() must never outpace the committed LastUpdatedSchema()
+	// or LastUpdatedDescriptor().
+	w := &Writer{
+		opts: WriterOptions{Project: "proj", Dataset: "ds", Table: "events", Signal: "logs"},
+	}
+	const updates = 64
+	stopReaders := make(chan struct{})
+	var readerErr atomic.Pointer[string]
+	var readerWG sync.WaitGroup
+	for range 4 {
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+				}
+				n := w.UpdatedSchemaNotifications()
+				c := w.UpdatedSchemaCount()
+				if n == 0 && c == 0 {
+					continue
+				}
+				if c < n {
+					msg := fmt.Sprintf("notifications outpaced count: notif=%d count=%d", n, c)
+					readerErr.CompareAndSwap(nil, &msg)
+					return
+				}
+				s := w.LastUpdatedSchema()
+				d := w.LastUpdatedDescriptor()
+				reqMin := max(n, c)
+				if s == nil || d == nil || len(s.GetFields()) == 0 || s.GetFields()[0].GetMaxLength() < reqMin {
+					msg := fmt.Sprintf("inconsistent snapshot: notif=%d count=%d schema=%v desc=%v", n, c, s, d)
+					readerErr.CompareAndSwap(nil, &msg)
+					return
+				}
+			}
+		}()
+	}
+
+	for v := int64(1); v <= updates; v++ {
+		w.observeUpdatedSchema(nil, schemaFor(v))
+	}
+	close(stopReaders)
+	readerWG.Wait()
+	if msg := readerErr.Load(); msg != nil {
+		t.Fatal(*msg)
+	}
+	if got := w.UpdatedSchemaCount(); got != updates {
+		t.Fatalf("UpdatedSchemaCount = %d, want %d", got, updates)
+	}
+	if got := w.UpdatedSchemaNotifications(); got != updates {
+		t.Fatalf("UpdatedSchemaNotifications = %d, want %d", got, updates)
+	}
+}
+
+func TestWriterUpdatedSchemaDerivesDescriptorWithUnspecifiedMode(t *testing.T) {
+	inputSchema := &storagepb.TableSchema{
+		Fields: []*storagepb.TableFieldSchema{
+			{Name: "event_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+			{Name: "top_unspecified", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_MODE_UNSPECIFIED},
+			{
+				Name: "attrs",
+				Type: storagepb.TableFieldSchema_STRUCT,
+				Mode: storagepb.TableFieldSchema_MODE_UNSPECIFIED,
+				Fields: []*storagepb.TableFieldSchema{
+					{Name: "nested_unspecified", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_MODE_UNSPECIFIED},
+					{
+						Name: "deep",
+						Type: storagepb.TableFieldSchema_STRUCT,
+						Mode: storagepb.TableFieldSchema_MODE_UNSPECIFIED,
+						Fields: []*storagepb.TableFieldSchema{
+							{Name: "leaf_unspecified", Type: storagepb.TableFieldSchema_BOOL},
+						},
+					},
+				},
 			},
 		},
 	}
 
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	for i := range workers {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			<-start
-			ts := &storagepb.TableSchema{
-				Fields: []*storagepb.TableFieldSchema{
-					{
-						Name:      "col",
-						Type:      storagepb.TableFieldSchema_STRING,
-						Mode:      storagepb.TableFieldSchema_NULLABLE,
-						MaxLength: int64(idx + 1),
+	var gotEvent UpdatedSchemaEvent
+	s := &fakeStream{
+		results: []appendResult{
+			fakeResult{
+				resp: &storagepb.AppendRowsResponse{
+					Response: &storagepb.AppendRowsResponse_AppendResult_{
+						AppendResult: &storagepb.AppendRowsResponse_AppendResult{},
 					},
+					UpdatedSchema: proto.CloneOf(inputSchema),
 				},
-			}
-			w.observeUpdatedSchema(&streamGeneration{slot: &streamSlot{index: idx % 4}}, ts)
-		}(i)
+			},
+		},
 	}
-	close(start)
-	wg.Wait()
+	w := &Writer{
+		opts: WriterOptions{
+			Project:         "proj",
+			Dataset:         "ds",
+			Table:           "events",
+			Signal:          "logs",
+			MaxRequestBytes: 4096,
+			OnSchemaUpdate: func(ev UpdatedSchemaEvent) {
+				gotEvent = ev
+			},
+		},
+		factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			return s, nil
+		},
+	}
+	defer func() { _ = w.Close() }()
 
-	if got := w.UpdatedSchemaCount(); got != workers {
-		t.Fatalf("UpdatedSchemaCount = %d, want %d", got, workers)
+	if out := w.Append(context.Background(), [][]byte{{1}}); out.Err != nil || out.AcknowledgedRows != 1 {
+		t.Fatalf("Append = %+v", out)
 	}
-	if got := w.UpdatedSchemaNotifications(); got != workers {
-		t.Fatalf("UpdatedSchemaNotifications = %d, want %d", got, workers)
+
+	// LastUpdatedSchema() and UpdatedSchemaEvent.Schema preserve MODE_UNSPECIFIED verbatim.
+	if got := w.LastUpdatedSchema(); !proto.Equal(got, inputSchema) {
+		t.Fatalf("LastUpdatedSchema() mutated input modes: got=%v want=%v", got, inputSchema)
 	}
-	if st := w.latestSchema.Load(); st == nil || st.version != workers {
-		t.Fatalf("latestSchema.version = %v, want %d", st, workers)
+	if !proto.Equal(gotEvent.Schema, inputSchema) {
+		t.Fatalf("UpdatedSchemaEvent.Schema mutated input modes: got=%v want=%v", gotEvent.Schema, inputSchema)
 	}
-	for v := int64(1); v <= workers; v++ {
-		if versions[v] != 1 {
-			t.Fatalf("OnSchemaUpdate count for version %d = %d, want 1", v, versions[v])
+
+	// Derived descriptors normalize MODE_UNSPECIFIED -> NULLABLE (proto2 optional).
+	assertDesc := func(label string, dp *descriptorpb.DescriptorProto) {
+		t.Helper()
+		if dp == nil {
+			t.Fatalf("%s descriptor is nil (MODE_UNSPECIFIED adaptation failed)", label)
+		}
+		fd, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+			Name:        proto.String(label + ".proto"),
+			Syntax:      proto.String("proto2"),
+			MessageType: []*descriptorpb.DescriptorProto{proto.CloneOf(dp)},
+		}, nil)
+		if err != nil {
+			t.Fatalf("%s protodesc.NewFile: %v", label, err)
+		}
+		md := fd.Messages().ByName(protoreflect.Name(dp.GetName()))
+		if md == nil {
+			t.Fatalf("%s missing root message %q", label, dp.GetName())
+		}
+		topFD := md.Fields().ByName("top_unspecified")
+		if topFD == nil || topFD.Cardinality() != protoreflect.Optional {
+			t.Fatalf("%s top_unspecified = %v, want optional", label, topFD)
+		}
+		attrsFD := md.Fields().ByName("attrs")
+		if attrsFD == nil || attrsFD.Cardinality() != protoreflect.Optional || attrsFD.Kind() != protoreflect.MessageKind {
+			t.Fatalf("%s attrs = %v, want optional message", label, attrsFD)
+		}
+		nestedFD := attrsFD.Message().Fields().ByName("nested_unspecified")
+		if nestedFD == nil || nestedFD.Cardinality() != protoreflect.Optional {
+			t.Fatalf("%s attrs.nested_unspecified = %v, want optional", label, nestedFD)
+		}
+		deepFD := attrsFD.Message().Fields().ByName("deep")
+		if deepFD == nil || deepFD.Cardinality() != protoreflect.Optional || deepFD.Kind() != protoreflect.MessageKind {
+			t.Fatalf("%s attrs.deep = %v, want optional message", label, deepFD)
+		}
+		leafFD := deepFD.Message().Fields().ByName("leaf_unspecified")
+		if leafFD == nil || leafFD.Cardinality() != protoreflect.Optional {
+			t.Fatalf("%s attrs.deep.leaf_unspecified = %v, want optional", label, leafFD)
 		}
 	}
+
+	assertDesc("LastUpdatedDescriptor", w.LastUpdatedDescriptor())
+	assertDesc("UpdatedSchemaEvent.Descriptor", gotEvent.Descriptor)
 }
 
 type blockingCloseStream struct {
