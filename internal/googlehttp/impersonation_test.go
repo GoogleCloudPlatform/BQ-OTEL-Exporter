@@ -7,24 +7,29 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/auth"
+	"cloud.google.com/go/auth/httptransport"
 )
 
 type rewriteHostTransport struct {
-	target *url.URL
-	base   http.RoundTripper
+	target   *url.URL
+	base     http.RoundTripper
+	lastHost atomic.Value
 }
 
 func (r *rewriteHostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.lastHost.Store(req.URL.Host)
 	cloned := req.Clone(req.Context())
 	cloned.URL.Scheme = r.target.Scheme
 	cloned.URL.Host = r.target.Host
@@ -52,15 +57,26 @@ func TestImpersonatedCredentialsSuccessAndCaching(t *testing.T) {
 	var (
 		hits        atomic.Int32
 		gotPath     atomic.Value
+		gotAuth     atomic.Value
 		gotBodyText atomic.Value
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
+		n := hits.Add(1)
 		gotPath.Store(r.URL.Path)
+		gotAuth.Store(r.Header.Get("Authorization"))
 		body, _ := io.ReadAll(r.Body)
 		gotBodyText.Store(string(body))
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"accessToken":"impersonated-tok-1","expireTime":"2099-01-01T00:00:00Z"}`))
+		if n == 1 {
+			// Within auth.NewCachedTokenProvider's 225s early-refresh window:
+			// valid, not expired, yet stale — exercising synchronous refresh
+			// under DisableAsyncRefresh on the next Token() call.
+			exp := time.Now().UTC().Add(time.Minute).Format(time.RFC3339)
+			_, _ = fmt.Fprintf(w, `{"accessToken":"impersonated-tok-1","expireTime":%q}`, exp)
+			return
+		}
+		exp := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+		_, _ = fmt.Fprintf(w, `{"accessToken":"impersonated-tok-2","expireTime":%q}`, exp)
 	}))
 	defer srv.Close()
 
@@ -70,11 +86,17 @@ func TestImpersonatedCredentialsSuccessAndCaching(t *testing.T) {
 	}
 	baseTransport := srv.Client().Transport.(*http.Transport).Clone()
 	defer baseTransport.CloseIdleConnections()
-	httpClient := &http.Client{
-		Transport: &rewriteHostTransport{target: srvURL, base: baseTransport},
+	rewriteRT := &rewriteHostTransport{target: srvURL, base: baseTransport}
+	source := newStaticTestCredentials("source-tok-1", "custom.universe.example")
+	httpClient, err := httptransport.NewClient(&httptransport.Options{
+		Credentials:      source,
+		BaseRoundTripper: rewriteRT,
+		UniverseDomain:   "custom.universe.example",
+	})
+	if err != nil {
+		t.Fatalf("httptransport.NewClient() error = %v", err)
 	}
 
-	source := newStaticTestCredentials("source-tok-1", "custom.universe.example")
 	creds := ImpersonatedCredentials(
 		context.Background(),
 		source,
@@ -94,27 +116,65 @@ func TestImpersonatedCredentialsSuccessAndCaching(t *testing.T) {
 	if got := hits.Load(); got != 1 {
 		t.Fatalf("IAM endpoint hits after first Token() = %d, want 1", got)
 	}
+	if host, _ := rewriteRT.lastHost.Load().(string); host != "iamcredentials.custom.universe.example" {
+		t.Fatalf("IAM request host = %q, want %q", host, "iamcredentials.custom.universe.example")
+	}
+	if authHdr, _ := gotAuth.Load().(string); authHdr != "Bearer source-tok-1" {
+		t.Fatalf("Authorization header = %q, want %q", authHdr, "Bearer source-tok-1")
+	}
 	if path, _ := gotPath.Load().(string); !strings.Contains(path, "target@example.iam.gserviceaccount.com:generateAccessToken") {
 		t.Fatalf("request path = %q, expected target principal generateAccessToken", path)
 	}
-	var payload map[string]any
+	var payload struct {
+		Delegates []string `json:"delegates"`
+		Scope     []string `json:"scope"`
+	}
 	if err := json.Unmarshal([]byte(gotBodyText.Load().(string)), &payload); err != nil {
 		t.Fatalf("unmarshal IAM request body: %v", err)
 	}
-	if delegates, ok := payload["delegates"].([]any); !ok || len(delegates) != 1 {
-		t.Fatalf("delegates in request body = %#v, want 1 delegate", payload["delegates"])
+	wantDelegates := []string{"projects/-/serviceAccounts/delegate@example.iam.gserviceaccount.com"}
+	if !reflect.DeepEqual(payload.Delegates, wantDelegates) {
+		t.Fatalf("delegates in request body = %#v, want %#v", payload.Delegates, wantDelegates)
+	}
+	wantScopes := []string{"https://www.googleapis.com/auth/bigquery"}
+	if !reflect.DeepEqual(payload.Scope, wantScopes) {
+		t.Fatalf("scope in request body = %#v, want %#v", payload.Scope, wantScopes)
 	}
 
-	// Second call must hit the outer synchronous cache without another HTTP call.
-	tok2, err := creds.Token(context.Background())
-	if err != nil {
-		t.Fatalf("second Token() error = %v", err)
-	}
-	if tok2.Value != "impersonated-tok-1" {
-		t.Fatalf("second Token() = %q, want %q", tok2.Value, "impersonated-tok-1")
+	// With DisableAsyncRefresh enabled, a stale token must attempt a synchronous
+	// refresh bound to the caller's RPC context rather than returning the stale
+	// token and spawning an async background refresh.
+	canceledCtx, cancelRPC := context.WithCancel(context.Background())
+	cancelRPC()
+	if _, err := creds.Token(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stale Token() with canceled RPC context = %v, want context.Canceled", err)
 	}
 	if got := hits.Load(); got != 1 {
-		t.Fatalf("IAM endpoint hits after cached Token() = %d, want 1", got)
+		t.Fatalf("IAM endpoint hits after canceled stale refresh = %d, want 1", got)
+	}
+
+	// Live RPC context synchronously refreshes the stale token to a fresh one.
+	tok2, err := creds.Token(context.Background())
+	if err != nil {
+		t.Fatalf("synchronous stale-refresh Token() error = %v", err)
+	}
+	if tok2.Value != "impersonated-tok-2" {
+		t.Fatalf("synchronous stale-refresh Token() = %q, want %q", tok2.Value, "impersonated-tok-2")
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("IAM endpoint hits after synchronous stale refresh = %d, want 2", got)
+	}
+
+	// Subsequent call while tok2 is fresh must hit the outer cache without another HTTP call.
+	tok3, err := creds.Token(context.Background())
+	if err != nil {
+		t.Fatalf("cached Token() error = %v", err)
+	}
+	if tok3.Value != "impersonated-tok-2" {
+		t.Fatalf("cached Token() = %q, want %q", tok3.Value, "impersonated-tok-2")
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("IAM endpoint hits after cached Token() = %d, want 2", got)
 	}
 
 	universe, err := creds.UniverseDomain(context.Background())
@@ -179,6 +239,7 @@ func TestImpersonatedCredentialsCancellationAndValidation(t *testing.T) {
 			}),
 		}
 		lifetime, cancelLifetime := context.WithCancel(context.Background())
+		defer cancelLifetime()
 		creds := ImpersonatedCredentials(lifetime, source, client, "target@example.iam.gserviceaccount.com", nil, []string{"https://www.googleapis.com/auth/bigquery"})
 
 		errCh := make(chan error, 1)
@@ -205,8 +266,9 @@ func TestImpersonatedCredentialsCancellationAndValidation(t *testing.T) {
 
 	t.Run("invalid_empty_target_principal", func(t *testing.T) {
 		creds := ImpersonatedCredentials(context.Background(), source, &http.Client{}, "", nil, []string{"https://www.googleapis.com/auth/bigquery"})
-		if _, err := creds.Token(context.Background()); err == nil {
-			t.Fatal("Token() with empty target principal succeeded; want validation error")
+		_, err := creds.Token(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "target service account must be provided") {
+			t.Fatalf("Token() with empty target principal = %v, want target service account validation error", err)
 		}
 	})
 }

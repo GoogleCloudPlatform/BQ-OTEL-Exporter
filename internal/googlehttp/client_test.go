@@ -6,6 +6,7 @@ package googlehttp
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -15,13 +16,22 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/auth/credentials"
+	"cloud.google.com/go/auth/httptransport"
 	"google.golang.org/api/option"
 )
+
+func resetAmbientAuthEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "auto")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+}
 
 func TestHasAuthOption(t *testing.T) {
 	cases := []struct {
@@ -75,6 +85,7 @@ func TestHasAuthOption(t *testing.T) {
 }
 
 func TestNewClientWithoutAuthentication(t *testing.T) {
+	resetAmbientAuthEnv(t)
 	ctx := context.Background()
 	client, endpoint, cleanup, err := NewClient(ctx, nil, option.WithoutAuthentication(), option.WithEndpoint("https://bigquery.googleapis.com/"))
 	if err != nil {
@@ -91,6 +102,7 @@ func TestNewClientWithoutAuthentication(t *testing.T) {
 }
 
 func TestNewClientWithHTTPClient(t *testing.T) {
+	resetAmbientAuthEnv(t)
 	ctx := context.Background()
 	customClient := &http.Client{}
 	client, _, cleanup, err := NewClient(ctx, nil, option.WithHTTPClient(customClient))
@@ -106,6 +118,7 @@ func TestNewClientWithHTTPClient(t *testing.T) {
 
 func TestLazyCredentialsEmptySliceAndMissingHome(t *testing.T) {
 	t.Run("explicit empty slice does not fall back to ADC", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
 		creds, cleanup, err := Credentials(credentials.DetectOptions{
 			Scopes: []string{"https://www.googleapis.com/auth/bigquery"},
 		}, []byte{})
@@ -113,12 +126,15 @@ func TestLazyCredentialsEmptySliceAndMissingHome(t *testing.T) {
 			t.Fatalf("Credentials() unexpected init error: %v", err)
 		}
 		defer cleanup()
-		if _, err := creds.ProjectID(context.Background()); err == nil {
-			t.Fatal("ProjectID() with explicit empty JSON slice succeeded; want parse error without ADC fallback")
+		_, err = creds.ProjectID(context.Background())
+		var synErr *json.SyntaxError
+		if !errors.As(err, &synErr) {
+			t.Fatalf("ProjectID() with explicit empty JSON slice = %v; want *json.SyntaxError without ADC fallback", err)
 		}
 	})
 
 	t.Run("empty HOME never reads CWD .config/gcloud", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
 		tmp := t.TempDir()
 		adcDir := filepath.Join(tmp, ".config", "gcloud")
 		if err := os.MkdirAll(adcDir, 0o700); err != nil {
@@ -165,9 +181,12 @@ func TestTokenConnectionTraceClosesObservedConnections(t *testing.T) {
 	})
 
 	t.Run("captures_real_http_client_connection", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conns := &lifecycleConnections{done: make(chan struct{})}
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		}))
+		srv.Config.ConnState = conns.state
+		srv.Start()
 		defer srv.Close()
 
 		tr := &http.Transport{}
@@ -184,12 +203,26 @@ func TestTokenConnectionTraceClosesObservedConnections(t *testing.T) {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 
+		if gotOpen, gotClosed := conns.opened.Load(), conns.closed.Load(); gotOpen != 1 || gotClosed != 0 {
+			t.Fatalf("before closeConns: opened=%d closed=%d, want 1 and 0 (keep-alive pooled)", gotOpen, gotClosed)
+		}
+
 		closeConns()
+
+		select {
+		case <-conns.done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("connection still open after closeConns: opened=%d closed=%d", conns.opened.Load(), conns.closed.Load())
+		}
+		if gotOpen, gotClosed := conns.opened.Load(), conns.closed.Load(); gotOpen != 1 || gotClosed != 1 {
+			t.Fatalf("after closeConns: opened=%d closed=%d, want 1 and 1", gotOpen, gotClosed)
+		}
 	})
 }
 
 func TestLazyCredentialsValidationAndTokenPaths(t *testing.T) {
 	t.Run("missing_google_application_credentials_file", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
 		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "does-not-exist.json"))
 		creds, cleanup, err := Credentials(credentials.DetectOptions{
 			Scopes: []string{"https://www.googleapis.com/auth/bigquery"},
@@ -198,12 +231,13 @@ func TestLazyCredentialsValidationAndTokenPaths(t *testing.T) {
 			t.Fatalf("Credentials() unexpected init error: %v", err)
 		}
 		defer cleanup()
-		if _, err := creds.Token(context.Background()); err == nil {
-			t.Fatal("Token() with missing GOOGLE_APPLICATION_CREDENTIALS succeeded; want read error")
+		if _, err := creds.Token(context.Background()); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Token() with missing GOOGLE_APPLICATION_CREDENTIALS = %v; want os.ErrNotExist", err)
 		}
 	})
 
 	t.Run("missing_type_field_in_json", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
 		creds, cleanup, err := Credentials(credentials.DetectOptions{
 			Scopes: []string{"https://www.googleapis.com/auth/bigquery"},
 		}, []byte(`{}`))
@@ -218,6 +252,7 @@ func TestLazyCredentialsValidationAndTokenPaths(t *testing.T) {
 	})
 
 	t.Run("unsupported_credentials_type", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
 		creds, cleanup, err := Credentials(credentials.DetectOptions{
 			Scopes: []string{"https://www.googleapis.com/auth/bigquery"},
 		}, []byte(`{"type":"custom_unsupported"}`))
@@ -232,6 +267,7 @@ func TestLazyCredentialsValidationAndTokenPaths(t *testing.T) {
 	})
 
 	t.Run("external_account_malformed_credential_source", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
 		creds, cleanup, err := Credentials(credentials.DetectOptions{
 			Scopes: []string{"https://www.googleapis.com/auth/bigquery"},
 		}, []byte(`{"type":"external_account","credential_source":"not-an-object"}`))
@@ -239,12 +275,15 @@ func TestLazyCredentialsValidationAndTokenPaths(t *testing.T) {
 			t.Fatalf("Credentials() unexpected init error: %v", err)
 		}
 		defer cleanup()
-		if _, err := creds.Token(context.Background()); err == nil {
-			t.Fatal("Token() with malformed external_account credential_source succeeded; want unmarshal error")
+		_, err = creds.Token(context.Background())
+		var typeErr *json.UnmarshalTypeError
+		if !errors.As(err, &typeErr) {
+			t.Fatalf("Token() with malformed external_account credential_source = %v; want *json.UnmarshalTypeError", err)
 		}
 	})
 
 	t.Run("external_account_certificate_enables_token_connection_closing", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
 		cert, _ := lifecycleTLSCertificate(t)
 		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -278,9 +317,13 @@ func TestLazyCredentialsValidationAndTokenPaths(t *testing.T) {
 	})
 
 	t.Run("lazy_token_traces_and_closes_when_closeTokenConnections_enabled", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		resetAmbientAuthEnv(t)
+		conns := &lifecycleConnections{done: make(chan struct{})}
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		}))
+		srv.Config.ConnState = conns.state
+		srv.Start()
 		defer srv.Close()
 
 		tr := &http.Transport{}
@@ -301,6 +344,9 @@ func TestLazyCredentialsValidationAndTokenPaths(t *testing.T) {
 					}
 					_, _ = io.Copy(io.Discard, resp.Body)
 					_ = resp.Body.Close()
+					if gotOpen, gotClosed := conns.opened.Load(), conns.closed.Load(); gotOpen != 1 || gotClosed != 0 {
+						t.Errorf("during TokenProvider: opened=%d closed=%d, want 1 and 0 before deferred close", gotOpen, gotClosed)
+					}
 					return &auth.Token{Value: "traced-tok", Expiry: time.Now().Add(time.Hour)}, nil
 				}),
 			})
@@ -312,9 +358,18 @@ func TestLazyCredentialsValidationAndTokenPaths(t *testing.T) {
 		if tok.Value != "traced-tok" || !sawTrace {
 			t.Fatalf("lazy.Token() = (%q, sawTrace=%v), want (traced-tok, true)", tok.Value, sawTrace)
 		}
+		select {
+		case <-conns.done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("token connection still open after lazy.Token() returned: opened=%d closed=%d", conns.opened.Load(), conns.closed.Load())
+		}
+		if gotOpen, gotClosed := conns.opened.Load(), conns.closed.Load(); gotOpen != 1 || gotClosed != 1 {
+			t.Fatalf("after lazy.Token(): opened=%d closed=%d, want 1 and 1", gotOpen, gotClosed)
+		}
 	})
 
 	t.Run("home_without_adc_file_falls_back_to_detect_default", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
 		t.Setenv("HOME", t.TempDir())
 		t.Setenv("APPDATA", "")
 		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
@@ -337,6 +392,7 @@ func TestLazyCredentialsValidationAndTokenPaths(t *testing.T) {
 
 func TestDefaultTransportAndCertificateErrorPaths(t *testing.T) {
 	t.Run("non_configurable_default_transport_rejected", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
 		orig := http.DefaultTransport
 		t.Cleanup(func() { http.DefaultTransport = orig })
 		http.DefaultTransport = roundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -346,18 +402,21 @@ func TestDefaultTransportAndCertificateErrorPaths(t *testing.T) {
 		if _, err := newBase(); err == nil || !strings.Contains(err.Error(), "not configurable") {
 			t.Fatalf("newBase() = %v, want not configurable error", err)
 		}
-		if _, _, err := Credentials(credentials.DetectOptions{}, nil); err == nil {
-			t.Fatal("Credentials() succeeded with non-*http.Transport DefaultTransport")
+		if _, _, err := Credentials(credentials.DetectOptions{}, nil); err == nil || !strings.Contains(err.Error(), "not configurable") {
+			t.Fatalf("Credentials() = %v, want not configurable error", err)
 		}
-		if _, _, _, err := NewClient(context.Background(), nil); err == nil {
-			t.Fatal("NewClient() (ADC path) succeeded with non-*http.Transport DefaultTransport")
+		if _, _, _, err := NewClient(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "not configurable") {
+			t.Fatalf("NewClient() (ADC path) = %v, want not configurable error", err)
 		}
-		if _, _, _, err := NewClient(context.Background(), nil, option.WithoutAuthentication()); err == nil {
-			t.Fatal("NewClient() (explicit auth path) succeeded with non-*http.Transport DefaultTransport")
+		if _, _, _, err := NewClient(context.Background(), nil, option.WithoutAuthentication()); err == nil || !strings.Contains(err.Error(), "not configurable") {
+			t.Fatalf("NewClient() (explicit auth path) = %v, want not configurable error", err)
 		}
 	})
 
 	t.Run("configureAPICertificate_handles_nil_option_and_nil_tls_config", func(t *testing.T) {
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "auto")
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
 		base := &http.Transport{}
 		called := false
 		opts := []option.ClientOption{
@@ -381,9 +440,100 @@ func TestDefaultTransportAndCertificateErrorPaths(t *testing.T) {
 		}
 	})
 
-	t.Run("mtls_and_non_default_universe_conflict_fails_configureAPICertificate", func(t *testing.T) {
+	t.Run("configureAPICertificate_error_cleans_up_newClient", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+		sentinel := errors.New("certificate provider initialization failed")
+		origAuthClient := newAuthHTTPClient
+		origAPITransport := newAPITransport
+		t.Cleanup(func() {
+			newAuthHTTPClient = origAuthClient
+			newAPITransport = origAPITransport
+		})
+
+		var authClientCalls atomic.Int32
+		newAuthHTTPClient = func(opts *httptransport.Options) (*http.Client, error) {
+			if authClientCalls.Add(1) == 1 {
+				// Let Credentials() succeed on the ADC path, then fail inside configureAPICertificate().
+				return origAuthClient(opts)
+			}
+			return nil, sentinel
+		}
+		var transportCalled atomic.Bool
+		newAPITransport = func(ctx context.Context, base http.RoundTripper, opts ...option.ClientOption) (http.RoundTripper, error) {
+			transportCalled.Store(true)
+			return origAPITransport(ctx, base, opts...)
+		}
+
+		client, endpoint, cleanup, err := NewClient(context.Background(), []string{"https://www.googleapis.com/auth/bigquery"})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("NewClient() error = %v, want %v", err, sentinel)
+		}
+		if client != nil || endpoint != "" || cleanup != nil {
+			t.Fatalf("NewClient() on configureAPICertificate error = (%v, %q, %v), want nil/empty", client, endpoint, cleanup != nil)
+		}
+		if transportCalled.Load() {
+			t.Fatal("newAPITransport was called despite configureAPICertificate failure")
+		}
+		if got := authClientCalls.Load(); got != 2 {
+			t.Fatalf("newAuthHTTPClient calls = %d, want 2 (Credentials + configureAPICertificate)", got)
+		}
+	})
+
+	t.Run("credentials_auth_client_error_and_mtls_provider", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+		origAuthClient := newAuthHTTPClient
+		t.Cleanup(func() { newAuthHTTPClient = origAuthClient })
+
+		sentinel := errors.New("ambient client certificate config invalid")
+		newAuthHTTPClient = func(*httptransport.Options) (*http.Client, error) {
+			return nil, sentinel
+		}
+		creds, cleanup, err := Credentials(credentials.DetectOptions{
+			Scopes: []string{"https://www.googleapis.com/auth/bigquery"},
+		}, nil)
+		if !errors.Is(err, sentinel) || creds != nil || cleanup != nil {
+			t.Fatalf("Credentials() on auth client error = (%v, %v, %v), want sentinel error", creds, cleanup != nil, err)
+		}
+
+		var (
+			gotCertProvider bool
+			capturedBase    *http.Transport
+		)
+		newAuthHTTPClient = func(opts *httptransport.Options) (*http.Client, error) {
+			capturedBase = opts.BaseRoundTripper.(*http.Transport)
+			capturedBase.TLSClientConfig = nil
+			opts.ClientCertProvider = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				gotCertProvider = true
+				return &tls.Certificate{}, nil
+			}
+			return &http.Client{Transport: opts.BaseRoundTripper}, nil
+		}
+
+		creds, cleanup, err = Credentials(credentials.DetectOptions{
+			Scopes: []string{"https://www.googleapis.com/auth/bigquery"},
+		}, []byte(`{"type":"authorized_user","client_id":"id","client_secret":"secret","refresh_token":"tok"}`))
+		if err != nil {
+			t.Fatalf("Credentials() with resolved ClientCertProvider error = %v", err)
+		}
+		defer cleanup()
+		if creds == nil {
+			t.Fatal("Credentials() returned nil credentials")
+		}
+		if capturedBase == nil || capturedBase.TLSClientConfig == nil || capturedBase.TLSClientConfig.GetClientCertificate == nil {
+			t.Fatal("expected Credentials() to initialize TLSClientConfig.GetClientCertificate on cloned base transport")
+		}
+		if _, err := capturedBase.TLSClientConfig.GetClientCertificate(&tls.CertificateRequestInfo{}); err != nil {
+			t.Fatalf("GetClientCertificate() error = %v", err)
+		}
+		if !gotCertProvider {
+			t.Fatal("expected Credentials() to install resolved ClientCertProvider callback")
+		}
+	})
+
+	t.Run("mtls_and_non_default_universe_conflict_fails_newAPITransport", func(t *testing.T) {
 		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
 		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "always")
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
 		opts := []option.ClientOption{
 			option.WithoutAuthentication(),
 			option.WithUniverseDomain("custom.universe.example"),
@@ -391,8 +541,12 @@ func TestDefaultTransportAndCertificateErrorPaths(t *testing.T) {
 				return &tls.Certificate{}, nil
 			}),
 		}
-		if _, _, _, err := NewClient(context.Background(), nil, opts...); err == nil {
-			t.Fatal("NewClient() succeeded with client certificate on non-default universe domain")
+		if err := configureAPICertificate(&http.Transport{}, opts); err != nil {
+			t.Fatalf("configureAPICertificate() with BaseRoundTripper unexpected error = %v", err)
+		}
+		_, _, _, err := NewClient(context.Background(), nil, opts...)
+		if err == nil || !strings.Contains(err.Error(), "mTLS") {
+			t.Fatalf("NewClient() error = %v, want newAPITransport mTLS/universe conflict error", err)
 		}
 	})
 }
