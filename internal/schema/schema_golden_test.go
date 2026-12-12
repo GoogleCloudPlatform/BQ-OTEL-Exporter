@@ -968,22 +968,26 @@ func checkFieldsBackwardCompatibility(prefix string, baseFields, curFields []Fie
 	curByName := make(map[string]FieldSnapshot, len(curFields))
 	curIndex := make(map[string]int, len(curFields))
 	curNames := make(columnNames, len(curFields))
+	duplicate := make([]bool, len(curFields))
 	for idx, f := range curFields {
 		if v := curNames.add(prefix, f.Name); v != "" {
 			violations = append(violations, v)
+			duplicate[idx] = true
 			continue
 		}
 		curByName[f.Name] = f
 		curIndex[f.Name] = idx
 	}
 
+	// baseNames holds the baseline column names folded as columnNames folds
+	// them.
 	baseNames := make(map[string]bool, len(baseFields))
 	lastCurPos := -1
 	lastRetainedName := ""
 	maxRetainedPos := -1
 
 	for _, baseField := range baseFields {
-		baseNames[baseField.Name] = true
+		baseNames[asciiLower(baseField.Name)] = true
 		fieldPath := prefix + "." + baseField.Name
 		curField, ok := curByName[baseField.Name]
 		if !ok {
@@ -1063,7 +1067,11 @@ func checkFieldsBackwardCompatibility(prefix string, baseFields, curFields []Fie
 	}
 
 	for idx, curField := range curFields {
-		if baseNames[curField.Name] {
+		// A duplicate was reported when curFields was indexed, and a column
+		// whose name matches a baseline column's ignoring case is that
+		// column or a respelling of it, which the loop above reports as
+		// removed: neither is a newly added column.
+		if duplicate[idx] || baseNames[asciiLower(curField.Name)] {
 			continue
 		}
 		fieldPath := prefix + "." + curField.Name
@@ -1314,6 +1322,131 @@ func TestColumnNamesReportsCaseInsensitiveDuplicates(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("columnNames.add violations =\n  %q\nwant\n  %q", got, want)
 	}
+}
+
+// A column reported as a duplicate is not also checked as a newly added
+// column, and neither is a column whose name matches a baseline column's
+// ignoring case: either would only add noise to a violation the check
+// already reports.
+func TestDuplicateColumnsAreNotAlsoReportedAsAdded(t *testing.T) {
+	nullable := func(name string) FieldSnapshot { return FieldSnapshot{Name: name, Type: "STRING", Mode: "NULLABLE"} }
+	required := func(name string) FieldSnapshot { return FieldSnapshot{Name: name, Type: "STRING", Mode: "REQUIRED"} }
+	base := []FieldSnapshot{
+		required("trace_id"),
+		nullable("trace_state"),
+		{Name: "status", Type: "STRUCT", Mode: "NULLABLE", Fields: []FieldSnapshot{nullable("code_name")}},
+	}
+	// inserted returns base with cols inserted at index at.
+	inserted := func(at int, cols ...FieldSnapshot) []FieldSnapshot {
+		return slices.Insert(slices.Clone(base), at, cols...)
+	}
+	nestedTwin := slices.Clone(base)
+	nestedTwin[2].Fields = slices.Concat(base[2].Fields, []FieldSnapshot{nullable("Code_Name")})
+	respelled := slices.Clone(base)
+	respelled[1].Name = "Trace_State"
+	patch := compatPolicy{}
+	minor := compatPolicy{allowColumnAdditions: true, allowRequiredToNullable: true}
+
+	for _, tc := range []struct {
+		name   string
+		policy compatPolicy
+		cur    []FieldSnapshot
+		want   []string
+	}{
+		{
+			name:   "twin_of_a_baseline_column_on_a_patch_bump",
+			policy: patch,
+			cur:    inserted(3, nullable("Trace_State")),
+			want: []string{
+				"otel_spans.Trace_State: duplicate column definition (collides case-insensitively with otel_spans.trace_state)",
+			},
+		},
+		{
+			name:   "required_twin_of_a_baseline_column_before_a_retained_column",
+			policy: minor,
+			cur:    inserted(2, required("TRACE_STATE")),
+			want: []string{
+				"otel_spans.TRACE_STATE: duplicate column definition (collides case-insensitively with otel_spans.trace_state)",
+			},
+		},
+		{
+			name:   "twin_of_a_nested_baseline_column_on_a_patch_bump",
+			policy: patch,
+			cur:    nestedTwin,
+			want: []string{
+				"otel_spans.status.Code_Name: duplicate column definition (collides case-insensitively with otel_spans.status.code_name)",
+			},
+		},
+		{
+			// The first spelling takes the name, so the baseline's own
+			// spelling is the duplicate, and the baseline column is
+			// reported as removed, as it is when respelled.
+			name:   "twin_before_its_baseline_column",
+			policy: minor,
+			cur:    inserted(1, nullable("Trace_State")),
+			want: []string{
+				"otel_spans.trace_state: duplicate column definition (collides case-insensitively with otel_spans.Trace_State)",
+				"otel_spans.trace_state: column was removed",
+			},
+		},
+		{
+			name:   "baseline_column_respelled_in_another_case",
+			policy: minor,
+			cur:    respelled,
+			want:   []string{"otel_spans.trace_state: column was removed"},
+		},
+		{
+			name:   "twins_of_a_new_column_on_a_patch_bump",
+			policy: patch,
+			cur:    inserted(3, nullable("note"), nullable("Note")),
+			want: []string{
+				"otel_spans.Note: duplicate column definition (collides case-insensitively with otel_spans.note)",
+				"otel_spans.note: newly added column is forbidden on a patch bump",
+			},
+		},
+		{
+			name:   "repeat_of_a_new_required_column",
+			policy: minor,
+			cur:    inserted(3, required("note"), required("note")),
+			want: []string{
+				"otel_spans.note: duplicate column definition",
+				"otel_spans.note: newly added column has mode REQUIRED; only NULLABLE or REPEATED columns are additive without bumping schema.Version",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkFieldsBackwardCompatibility("otel_spans", base, tc.cur, tc.policy)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("violations =\n  %q\nwant\n  %q", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("twin_of_a_shipped_column_on_a_patch_bump", func(t *testing.T) {
+		baseline, err := buildCurrentSchemaSnapshot()
+		if err != nil {
+			t.Fatalf("build baseline snapshot: %v", err)
+		}
+		baseline.Version = "v1.0.0"
+		candidate := cloneSchemaSnapshot(t, baseline)
+		candidate.Version = "v1.0.1"
+		found := false
+		for i := range candidate.Tables {
+			if tbl := &candidate.Tables[i]; tbl.Name == "otel_spans" {
+				tbl.Fields = append(tbl.Fields, nullable("Trace_State"))
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("snapshot has no otel_spans table")
+		}
+		want := []string{
+			"otel_spans.Trace_State: duplicate column definition (collides case-insensitively with otel_spans.trace_state)",
+		}
+		if got := checkSchemaBackwardCompatibility(baseline, candidate); !slices.Equal(got, want) {
+			t.Errorf("violations =\n  %q\nwant\n  %q", got, want)
+		}
+	})
 }
 
 func TestUnrecordedAdditiveDriftFailsExactParity(t *testing.T) {
