@@ -36,16 +36,20 @@ AS (
         service_name,
         trace_id,
         span_id,
-        name AS span_name,
-        ROUND(duration_nano / 1e6, 3) AS duration_ms,
-        JSON_VALUE(attributes, '$."gen_ai.operation.name"') AS operation_name,
-        COALESCE(
-          JSON_VALUE(attributes, '$."gen_ai.agent.name"'),
-          JSON_VALUE(attributes, '$."gcp.vertex.agent.name"'),
-          JSON_VALUE(attributes, '$."gen_ai.main_agent.name"')
-        ) AS agent_name,
-        JSON_VALUE(attributes, '$."gen_ai.request.model"') AS request_model,
-        JSON_VALUE(attributes, '$."gen_ai.tool.name"') AS tool_name
+        TO_JSON_STRING(
+          STRUCT(
+            name AS span_name,
+            ROUND(duration_nano / 1e6, 3) AS duration_ms,
+            JSON_VALUE(attributes, '$."gen_ai.operation.name"') AS operation_name,
+            COALESCE(
+              JSON_VALUE(attributes, '$."gen_ai.agent.name"'),
+              JSON_VALUE(attributes, '$."gcp.vertex.agent.name"'),
+              JSON_VALUE(attributes, '$."gen_ai.main_agent.name"')
+            ) AS agent_name,
+            JSON_VALUE(attributes, '$."gen_ai.request.model"') AS request_model,
+            JSON_VALUE(attributes, '$."gen_ai.tool.name"') AS tool_name
+          )
+        ) AS payload
       )
     ) AS message
   FROM
