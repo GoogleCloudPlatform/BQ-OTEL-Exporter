@@ -169,6 +169,7 @@ bigquery/creds_file:
   dataset: otel
   credentials:
     file: /path/to/service-account.json
+    sts_audience: https://bigquery.gdch.example.invalid
 
 # Credentials: inline JSON. Mutually exclusive with file and
 # impersonate_service_account, so in its own section.

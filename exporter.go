@@ -14,7 +14,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 
+	"cloud.google.com/go/auth"
 	"cloud.google.com/go/auth/credentials"
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"cloud.google.com/go/bigquery/storage/managedwriter"
@@ -284,35 +286,211 @@ func exporterInstance(res pcommon.Resource) string {
 	return ""
 }
 
-func loadCredentialsJSON(
-	ctx context.Context, rawJSON []byte, scopes []string, universeDomain string,
-) (google.CredentialsType, error) {
+// validateUniverseDomain verifies that a non-empty universe domain is a bare
+// host domain without URL-template injection characters ('/', '?', '#', ':',
+// '@', '\\'), empty DNS labels (leading/trailing '.' or ".."), or Unicode
+// whitespace/control characters.
+func validateUniverseDomain(field, raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if raw != strings.TrimSpace(raw) {
+		return "", fmt.Errorf("%s %q must not contain leading or trailing whitespace", field, raw)
+	}
+	if strings.HasPrefix(raw, ".") || strings.HasSuffix(raw, ".") || strings.Contains(raw, "..") {
+		return "", fmt.Errorf("%s %q must not contain empty DNS labels", field, raw)
+	}
+	for _, r := range raw {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r == '/' || r == '?' || r == '#' || r == ':' || r == '@' || r == '\\' {
+			return "", fmt.Errorf(
+				"%s %q must be a bare host domain without scheme, path, query, credentials, or whitespace",
+				field, raw,
+			)
+		}
+	}
+	return raw, nil
+}
+
+// validateSTSAudience verifies that a non-empty STS audience has no
+// leading/trailing whitespace or Unicode whitespace/control characters.
+func validateSTSAudience(field, raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if raw != strings.TrimSpace(raw) {
+		return fmt.Errorf("%s must not contain leading or trailing whitespace", field)
+	}
+	for _, r := range raw {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("%s must not contain whitespace or control characters", field)
+		}
+	}
+	return nil
+}
+
+// resolveCredentialsUniverseDomain combines an optional YAML
+// credentials.universe_domain override (or GOOGLE_CLOUD_UNIVERSE_DOMAIN when
+// YAML is unset) with an optional universe_domain field embedded in credential
+// JSON or a credentials file. When both are set and differ (case-insensitively),
+// it fails closed rather than silently overriding the configured or ambient
+// universe domain. When an embedded value is present and matches, it returns
+// jsonU verbatim so case-sensitive ValidateUniverseDomain checks in
+// cloud.google.com/go/auth match credential types that preserve f.UniverseDomain
+// verbatim. When YAML is unset, GOOGLE_CLOUD_UNIVERSE_DOMAIN is set, and the
+// credential omits universe_domain, effective is left empty so google.golang.org/api
+// preserves GOOGLE_CLOUD_UNIVERSE_DOMAIN fail-closed validation.
+func resolveCredentialsUniverseDomain(cfgUniverse, jsonUniverse string) (effective, envU string, err error) {
+	cfgU, err := validateUniverseDomain("credentials.universe_domain", cfgUniverse)
+	if err != nil {
+		return "", "", err
+	}
+	jsonU, err := validateUniverseDomain("embedded universe_domain", jsonUniverse)
+	if err != nil {
+		return "", "", err
+	}
+	if cfgU != "" {
+		if jsonU != "" && !strings.EqualFold(cfgU, jsonU) {
+			return "", "", fmt.Errorf(
+				"credentials.universe_domain %q conflicts with embedded universe_domain %q in credentials",
+				cfgU, jsonU,
+			)
+		}
+		if jsonU != "" {
+			return jsonU, "", nil
+		}
+		return cfgU, "", nil
+	}
+	envU, err = validateUniverseDomain("GOOGLE_CLOUD_UNIVERSE_DOMAIN", os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN"))
+	if err != nil {
+		return "", "", err
+	}
+	if envU != "" {
+		if jsonU != "" {
+			if !strings.EqualFold(envU, jsonU) {
+				return "", "", fmt.Errorf(
+					"GOOGLE_CLOUD_UNIVERSE_DOMAIN %q conflicts with embedded universe_domain %q in credentials",
+					envU, jsonU,
+				)
+			}
+			return jsonU, envU, nil
+		}
+		return "", envU, nil
+	}
+	return jsonU, "", nil
+}
+
+type validatedCredentials struct {
+	credType       google.CredentialsType
+	universeDomain string
+	// authCreds is populated for credential types (such as gdch_service_account)
+	// that require explicit DetectOptions (like STSAudience) which
+	// option.WithAuthCredentialsJSON cannot convey to google.golang.org/api.
+	authCreds *auth.Credentials
+}
+
+func (v validatedCredentials) clientOption(rawJSON []byte) option.ClientOption {
+	if v.authCreds != nil {
+		return option.WithAuthCredentials(v.authCreds)
+	}
+	return option.WithAuthCredentialsJSON(option.CredentialsType(v.credType), rawJSON)
+}
+
+// validateAndLoadCredentialsJSON is the single shared parser and validator for
+// both credentials.json and credentials.file. It enforces the allowed type list,
+// resolves and validates embedded vs. YAML universe_domain, and validates the
+// credential payload at startup (using cloud.google.com/go/auth directly for
+// gdch_service_account so STSAudience, format_version, private_key, and
+// ca_cert_path are verified before the first export).
+func validateAndLoadCredentialsJSON(
+	ctx context.Context,
+	source string,
+	rawJSON []byte,
+	scopes []string,
+	universeDomain string,
+	stsAudience string,
+) (validatedCredentials, error) {
 	var header struct {
-		Type string `json:"type"`
+		Type           string `json:"type"`
+		UniverseDomain string `json:"universe_domain"`
 	}
 	if err := json.Unmarshal(rawJSON, &header); err != nil {
-		return "", fmt.Errorf("parsing credentials JSON: %w", err)
+		return validatedCredentials{}, fmt.Errorf("parsing %s: %w", source, err)
 	}
 	credType := google.CredentialsType(header.Type)
-	switch credType {
-	case google.ServiceAccount,
-		google.AuthorizedUser,
-		google.ExternalAccount,
-		google.ExternalAccountAuthorizedUser,
-		google.ImpersonatedServiceAccount,
-		google.GDCHServiceAccount:
-	case "":
-		return "", errors.New("google: missing 'type' field in credentials")
-	default:
-		return "", fmt.Errorf("unsupported credentials type %q", header.Type)
+	if !slices.Contains(credentialFileTypes, credType) {
+		if credType == "" {
+			return validatedCredentials{}, fmt.Errorf(
+				"%s has unsupported type %q (missing 'type' field in credentials); supported types: %v",
+				source, header.Type, credentialFileTypes,
+			)
+		}
+		return validatedCredentials{}, fmt.Errorf(
+			"%s has unsupported type %q; supported types: %v",
+			source, header.Type, credentialFileTypes,
+		)
+	}
+	effectiveUniverse, envUniverse, err := resolveCredentialsUniverseDomain(universeDomain, header.UniverseDomain)
+	if err != nil {
+		return validatedCredentials{}, err
+	}
+	if credType == google.GDCHServiceAccount {
+		if stsAudience == "" {
+			return validatedCredentials{}, errors.New(
+				"credentials.sts_audience must be set when using gdch_service_account credentials",
+			)
+		}
+		if err := validateSTSAudience("credentials.sts_audience", stsAudience); err != nil {
+			return validatedCredentials{}, err
+		}
+		creds, err := credentials.NewCredentialsFromJSON(
+			credentials.GDCHServiceAccount,
+			rawJSON,
+			&credentials.DetectOptions{
+				Scopes:           scopes,
+				UseSelfSignedJWT: true,
+				UniverseDomain:   effectiveUniverse,
+				STSAudience:      stsAudience,
+			},
+		)
+		if err != nil {
+			return validatedCredentials{}, err
+		}
+		// GDCHServiceAccount stores f.UniverseDomain via StaticCredentialsProperty,
+		// so creds.UniverseDomain(ctx) is purely local (no network RPC). Fail fast
+		// before any live STS token exchange when the credential's universe_domain
+		// does not match the configured or ambient universe domain.
+		expectedUniverse := effectiveUniverse
+		if expectedUniverse == "" {
+			expectedUniverse = envUniverse
+		}
+		if expectedUniverse != "" {
+			credUD, udErr := creds.UniverseDomain(ctx)
+			if udErr != nil {
+				return validatedCredentials{}, udErr
+			}
+			if !strings.EqualFold(credUD, expectedUniverse) {
+				return validatedCredentials{}, fmt.Errorf(
+					"gdch_service_account credential universe_domain %q conflicts with configured universe_domain %q",
+					credUD, expectedUniverse,
+				)
+			}
+		}
+		return validatedCredentials{
+			credType:       credType,
+			universeDomain: effectiveUniverse,
+			authCreds:      creds,
+		}, nil
 	}
 	if _, err := google.CredentialsFromJSONWithTypeAndParams(ctx, rawJSON, credType, google.CredentialsParams{
 		Scopes:         scopes,
-		UniverseDomain: universeDomain,
+		UniverseDomain: effectiveUniverse,
 	}); err != nil {
-		return "", err
+		return validatedCredentials{}, err
 	}
-	return credType, nil
+	return validatedCredentials{
+		credType:       credType,
+		universeDomain: effectiveUniverse,
+	}, nil
 }
 
 // authenticationOptions renders the configured identity for either BigQuery
@@ -322,26 +500,40 @@ func (e *signalExporter) authenticationOptions(
 ) ([]option.ClientOption, error) {
 	var opts []option.ClientOption
 	var rawJSON []byte
+	effectiveUniverse, err := validateUniverseDomain("credentials.universe_domain", e.cfg.Credentials.UniverseDomain)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateSTSAudience("credentials.sts_audience", e.cfg.Credentials.STSAudience); err != nil {
+		return nil, err
+	}
 
 	switch {
 	case e.cfg.Credentials.JSON != "":
 		rawJSON = []byte(e.cfg.Credentials.JSON)
-		credType, err := loadCredentialsJSON(
-			ctx, rawJSON, scopes, e.cfg.Credentials.UniverseDomain)
+		loaded, err := validateAndLoadCredentialsJSON(
+			ctx, "credentials JSON", rawJSON, scopes,
+			e.cfg.Credentials.UniverseDomain, e.cfg.Credentials.STSAudience,
+		)
 		if err != nil {
 			return nil, fmt.Errorf("loading credentials.json: %w", err)
 		}
+		effectiveUniverse = loaded.universeDomain
 		opts = append(opts,
-			option.WithAuthCredentialsJSON(option.CredentialsType(credType), rawJSON),
+			loaded.clientOption(rawJSON),
 			option.WithScopes(scopes...),
 		)
 
 	case e.cfg.Credentials.File != "":
-		credOpt, data, err := credentialsFileOptionAndData(ctx, e.cfg.Credentials.File, scopes)
+		credOpt, data, resolvedUniverse, err := credentialsFileOptionAndData(
+			ctx, e.cfg.Credentials.File, scopes,
+			e.cfg.Credentials.UniverseDomain, e.cfg.Credentials.STSAudience,
+		)
 		if err != nil {
 			return nil, err
 		}
 		rawJSON = data
+		effectiveUniverse = resolvedUniverse
 		// The scopes are repeated as a client option so the client library
 		// sees the same explicit scope list on every authentication path.
 		opts = append(opts,
@@ -353,15 +545,16 @@ func (e *signalExporter) authenticationOptions(
 		if e.lifetimeCancel != nil {
 			creds, closeAuth, err := googlehttp.Credentials(credentials.DetectOptions{
 				Scopes: []string{bigqueryapi.CloudPlatformScope}, UseSelfSignedJWT: true,
-				UniverseDomain: e.cfg.Credentials.UniverseDomain,
+				UniverseDomain: effectiveUniverse,
+				STSAudience:    e.cfg.Credentials.STSAudience,
 			}, nil)
 			if err != nil {
 				return nil, err
 			}
 			e.authCleanup = append(e.authCleanup, closeAuth)
 			sourceOpts := []option.ClientOption{option.WithAuthCredentials(creds)}
-			if e.cfg.Credentials.UniverseDomain != "" {
-				sourceOpts = append(sourceOpts, option.WithUniverseDomain(e.cfg.Credentials.UniverseDomain))
+			if effectiveUniverse != "" {
+				sourceOpts = append(sourceOpts, option.WithUniverseDomain(effectiveUniverse))
 			}
 			client, base, err := newBigQueryHTTPClient(ctx, sourceOpts...)
 			if err != nil {
@@ -398,7 +591,8 @@ func (e *signalExporter) authenticationOptions(
 	if e.lifetimeCancel != nil && e.cfg.Credentials.ImpersonateServiceAccount == "" {
 		creds, closeAuth, err := googlehttp.Credentials(credentials.DetectOptions{
 			Scopes: scopes, UseSelfSignedJWT: true,
-			UniverseDomain: e.cfg.Credentials.UniverseDomain,
+			UniverseDomain: effectiveUniverse,
+			STSAudience:    e.cfg.Credentials.STSAudience,
 		}, rawJSON)
 		if err != nil {
 			return nil, err
@@ -410,23 +604,24 @@ func (e *signalExporter) authenticationOptions(
 	if e.cfg.Credentials.QuotaProject != "" {
 		opts = append(opts, option.WithQuotaProject(e.cfg.Credentials.QuotaProject))
 	}
-	if e.cfg.Credentials.UniverseDomain != "" {
-		opts = append(opts, option.WithUniverseDomain(e.cfg.Credentials.UniverseDomain))
+	if effectiveUniverse != "" {
+		opts = append(opts, option.WithUniverseDomain(effectiveUniverse))
 	}
 
 	return opts, nil
 }
 
-// credentialFileTypes lists the credential file formats that credentials.file
-// accepts. The file path comes from the collector's own configuration; the
-// declared type is still checked so that a file of an unexpected kind is
-// rejected with a clear error instead of being interpreted implicitly.
+// credentialFileTypes lists the credential formats accepted by credentials.file
+// and credentials.json. The declared type is checked explicitly so an
+// unexpected credential kind is rejected with a clear error instead of being
+// interpreted implicitly.
 var credentialFileTypes = []google.CredentialsType{
 	google.ServiceAccount,
 	google.AuthorizedUser,
 	google.ExternalAccount,
 	google.ExternalAccountAuthorizedUser,
 	google.ImpersonatedServiceAccount,
+	google.GDCHServiceAccount,
 }
 
 // credentialsFileOption loads the credentials file named by credentials.file,
@@ -459,39 +654,28 @@ var credentialFileTypes = []google.CredentialsType{
 func credentialsFileOption(
 	ctx context.Context, path string, scopes []string,
 ) (option.ClientOption, error) {
-	opt, _, err := credentialsFileOptionAndData(ctx, path, scopes)
+	opt, _, _, err := credentialsFileOptionAndData(ctx, path, scopes, "", "")
 	return opt, err
 }
 
 func credentialsFileOptionAndData(
-	ctx context.Context, path string, scopes []string,
-) (option.ClientOption, []byte, error) {
+	ctx context.Context, path string, scopes []string, universeDomain, stsAudience string,
+) (option.ClientOption, []byte, string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, nil, fmt.Errorf("reading credentials file: %w", err)
+		return nil, nil, "", fmt.Errorf("reading credentials file: %w", err)
 	}
 
-	var declared struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(data, &declared); err != nil {
-		return nil, nil, fmt.Errorf("parsing credentials file %q: %w", path, err)
-	}
-
-	credType := google.CredentialsType(declared.Type)
-	if !slices.Contains(credentialFileTypes, credType) {
-		return nil, nil, fmt.Errorf("credentials file %q has unsupported type %q; supported types: %v",
-			path, declared.Type, credentialFileTypes)
+	source := fmt.Sprintf("credentials file %q", path)
+	loaded, err := validateAndLoadCredentialsJSON(ctx, source, data, scopes, universeDomain, stsAudience)
+	if err != nil {
+		if strings.HasPrefix(err.Error(), "parsing "+source) || strings.HasPrefix(err.Error(), source+" has unsupported type") {
+			return nil, nil, "", err
+		}
+		return nil, nil, "", fmt.Errorf("loading %s: %w", source, err)
 	}
 
-	// Validate the file at startup so malformed credentials fail fast
-	// rather than on the first export. The token is not fetched here;
-	// CredentialsFromJSONWithType only parses and constructs the token source.
-	if _, err := google.CredentialsFromJSONWithType(ctx, data, credType, scopes...); err != nil {
-		return nil, nil, fmt.Errorf("loading credentials file %q: %w", path, err)
-	}
-
-	return option.WithAuthCredentialsJSON(option.CredentialsType(declared.Type), data), data, nil
+	return loaded.clientOption(data), data, loaded.universeDomain, nil
 }
 
 func (e *signalExporter) clientAgent() string {

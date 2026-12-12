@@ -1123,6 +1123,7 @@ var helmUnexposedExporterKeys = map[string]string{
 	"credentials.impersonate_delegates":       "the pod authenticates as its own Workload Identity service account",
 	"credentials.quota_project":               "the default quota project of the service account applies",
 	"credentials.universe_domain":             "the chart targets the public googleapis.com universe",
+	"credentials.sts_audience":                "the pod authenticates with Workload Identity Federation, not GDCH STS token exchange",
 
 	"endpoint.url":                    "custom and emulator endpoints are test configuration, not a deployment option",
 	"endpoint.admin_url":              "custom and emulator endpoints are test configuration, not a deployment option",

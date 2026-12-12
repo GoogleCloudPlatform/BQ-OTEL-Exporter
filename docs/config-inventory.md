@@ -10,7 +10,7 @@ the key set, types and defaults below are compared with the `Config` struct
 and its defaults on every test run, and a key cannot leave `Config` without a
 deprecation entry and a section in [`docs/migration.md`](migration.md).
 
-The exporter declares **105 keys**: 92 stable and **13 experimental**. Keys
+The exporter declares **106 keys**: 93 stable and **13 experimental**. Keys
 added after `v0.0.1` record the release that introduced them; the per-key
 history before tagging is in `git log -S` over `config.go`.
 
@@ -89,12 +89,13 @@ history before tagging is in `git log -S` over `config.go`.
 | `metrics.max_staleness` | `string` | `""` | v0.0.1 | stable | `max_staleness` option for the auto-created metrics table, as a duration between `1s` and `168h`. |
 | `metrics.search_index.columns` | `[]string` | `unset` | v0.2.0 | stable | Create-only search index column list (or `["ALL COLUMNS"]`) when `auto_create.search_indexes` is enabled; defaults to `[ALL COLUMNS]`. |
 | `metrics.search_index.analyzer` | `string` | `"NO_OP_ANALYZER"` | v0.2.0 | stable | Create-only search index analyzer (`NO_OP_ANALYZER`, `LOG_ANALYZER`, or `PATTERN_ANALYZER`); BigQuery allows one index and one analyzer per base table. |
-| `credentials.file` | `string` | `""` | v0.0.1 | stable | Path to a Google credentials JSON file. At most one of `file`, `json` and `impersonate_service_account` may be set; the default is application default credentials. |
-| `credentials.json` | `configopaque.String` | `""` | v0.0.1 | stable | Inline credentials JSON, masked in configuration dumps. |
+| `credentials.file` | `string` | `""` | v0.0.1 | stable | Path to a Google credentials JSON file. Accepted `type` values: `service_account`, `authorized_user`, `external_account`, `external_account_authorized_user`, `impersonated_service_account`, or `gdch_service_account`. At most one of `file`, `json` and `impersonate_service_account` may be set; the default is application default credentials. |
+| `credentials.json` | `configopaque.String` | `""` | v0.0.1 | stable | Inline credentials JSON (same accepted `type` values as `credentials.file`), masked in configuration dumps. |
 | `credentials.impersonate_service_account` | `string` | `""` | v0.0.1 | stable | Target principal for service account impersonation from the ambient credentials. |
 | `credentials.impersonate_delegates` | `[]string` | `unset` | v0.0.1 | stable | Delegation chain for impersonation; requires `credentials.impersonate_service_account`. |
 | `credentials.quota_project` | `string` | `""` | v0.0.1 | stable | Project billed for API quota when it differs from `project`. |
-| `credentials.universe_domain` | `string` | `""` | v0.0.1 | stable | Universe domain override (default `googleapis.com`) for Sovereign Cloud and Trusted Partner Cloud. |
+| `credentials.universe_domain` | `string` | `""` | v0.0.1 | stable | Universe domain override (default `googleapis.com`) for Sovereign Cloud and Trusted Partner Cloud. When unset, any `universe_domain` embedded in `credentials.file` or `credentials.json` is propagated automatically; conflicts with `credentials.universe_domain` or `GOOGLE_CLOUD_UNIVERSE_DOMAIN` fail startup. |
+| `credentials.sts_audience` | `string` | `""` | v0.3.0 | stable | Target STS audience sent during token exchange for `gdch_service_account` credentials. Required when using `gdch_service_account` credentials; ignored for other credential types. |
 | `endpoint.url` | `string` | `""` | v0.0.1 | stable | Alternate Storage Write API gRPC endpoint (emulator, Private Service Connect, Sovereign Cloud). |
 | `endpoint.admin_url` | `string` | `""` | v0.0.1 | stable | Alternate BigQuery REST v2 endpoint for startup metadata checks and DDL. |
 | `endpoint.insecure` | `bool` | `false` | v0.0.1 | stable | Disables TLS; accepted only for a loopback `endpoint.url`. |
