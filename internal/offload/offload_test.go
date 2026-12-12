@@ -2386,3 +2386,313 @@ func TestGCSBlobStoreKeepAliveConnectionReuse(t *testing.T) {
 		t.Errorf("distinct client RemoteAddrs = %d, want 1", numAddrs)
 	}
 }
+
+func TestOffloaderQuarantineOffloadBoundsAndConcurrentPool(t *testing.T) {
+	const (
+		minOffload = 256 * 1024
+		maxObject  = 4 * 1024 * 1024
+		poolLimit  = 3
+		numSpans   = 6
+	)
+	var (
+		inFlight      atomic.Int32
+		maxInFlight   atomic.Int32
+		secondEntered = make(chan struct{})
+		barrierOnce   sync.Once
+	)
+	store := &countingStore{
+		writeFn: func(_ context.Context, _, _, _ string, _ []byte) (string, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+			if cur >= 2 {
+				barrierOnce.Do(func() { close(secondEntered) })
+			} else {
+				select {
+				case <-secondEntered:
+				case <-time.After(2 * time.Second):
+					return "", errors.New("expected concurrent quarantine offload across worker pool")
+				}
+			}
+			return "gen-1", nil
+		},
+	}
+
+	off, err := New(store, Options{
+		Bucket:         "q-bucket",
+		MinBytes:       minOffload,
+		MaxObjectBytes: maxObject,
+		MaxConcurrency: poolLimit,
+		Now:            func() time.Time { return fixedOffloadTime },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotMin, gotMax := off.QuarantineOffloadBounds()
+	if gotMin != minOffload || gotMax != maxObject {
+		t.Fatalf("QuarantineOffloadBounds() = (%d, %d), want (%d, %d)", gotMin, gotMax, minOffload, maxObject)
+	}
+	if nilMin, nilMax := (*Offloader)(nil).QuarantineOffloadBounds(); nilMin != 0 || nilMax != 0 {
+		t.Fatalf("(*Offloader)(nil).QuarantineOffloadBounds() = (%d, %d), want (0, 0)", nilMin, nilMax)
+	}
+
+	td := ptrace.NewTraces()
+	ss := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+	entries := make([]transform.QuarantineEntry, numSpans)
+	for i := range numSpans {
+		sp := ss.Spans().AppendEmpty()
+		sp.SetName(fmt.Sprintf("span-%d", i))
+		sp.Attributes().PutStr("payload", fmt.Sprintf("span-%d-", i)+strings.Repeat("x", 300*1024))
+		entries[i] = transform.QuarantineEntry{Rejection: transform.Rejection{Index: i, Reason: transform.ReasonMissingTimestamp}}
+	}
+
+	opts := transform.Options{
+		Limits:                     transform.DefaultLimits(),
+		MaxQuarantinePayloadBytes:  1024 * 1024,
+		PayloadOffloader:           off,
+		QuarantinePayloadOffloader: off.OffloadQuarantine,
+		Now:                        func() time.Time { return fixedOffloadTime },
+	}
+	rows := transform.SpanQuarantineRows(td, entries, opts)
+	if len(rows) != numSpans {
+		t.Fatalf("SpanQuarantineRows len = %d, want %d", len(rows), numSpans)
+	}
+	if got := maxInFlight.Load(); got < 2 || got > poolLimit {
+		t.Fatalf("maxInFlight = %d, want in [2, %d]", got, poolLimit)
+	}
+	for i, r := range rows {
+		if _, ok := r["payload_ref"].(transform.Row); !ok {
+			t.Fatalf("row[%d] missing payload_ref: %#v", i, r)
+		}
+	}
+
+	t.Run("concurrent_duplicate_quarantine_payloads_coalesce_via_DoMeta_with_metadata", func(t *testing.T) {
+		var dedupHits atomic.Int32
+		metaStore := &blockingMetaStore{
+			writeFn: func(_ context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+				time.Sleep(15 * time.Millisecond)
+				return ObjectMetadata{
+					Version:       "gen-q-coalesced",
+					UpdatedMicros: 1700000000654321,
+				}, nil
+			},
+		}
+		dupOff, err := New(metaStore, Options{
+			Bucket:         "q-bucket",
+			MinBytes:       minOffload,
+			MaxObjectBytes: maxObject,
+			MaxConcurrency: poolLimit,
+			CacheSize:      0,
+			Now:            func() time.Time { return fixedOffloadTime },
+			OnDedupHit:     func() { dedupHits.Add(1) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		dupTD := ptrace.NewTraces()
+		dupSS := dupTD.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+		dupEntries := make([]transform.QuarantineEntry, numSpans)
+		sharedPayload := strings.Repeat("d", 300*1024)
+		for i := range numSpans {
+			sp := dupSS.Spans().AppendEmpty()
+			sp.SetName("identical-span")
+			sp.Attributes().PutStr("payload", sharedPayload)
+			dupEntries[i] = transform.QuarantineEntry{Rejection: transform.Rejection{Index: i, Reason: transform.ReasonMissingTimestamp}}
+		}
+
+		dupRows := transform.SpanQuarantineRows(dupTD, dupEntries, transform.Options{
+			Limits:                     transform.DefaultLimits(),
+			MaxQuarantinePayloadBytes:  1024 * 1024,
+			PayloadOffloader:           dupOff,
+			QuarantinePayloadOffloader: dupOff.OffloadQuarantine,
+			Now:                        func() time.Time { return fixedOffloadTime },
+		})
+		if len(dupRows) != numSpans {
+			t.Fatalf("dupRows len = %d, want %d", len(dupRows), numSpans)
+		}
+		if got := metaStore.uploads.Load(); got != 1 {
+			t.Fatalf("duplicate concurrent quarantine uploads = %d, want 1", got)
+		}
+		if got := dedupHits.Load(); got != numSpans-1 {
+			t.Fatalf("dedupHits = %d, want %d", got, numSpans-1)
+		}
+		for i, r := range dupRows {
+			refRow, ok := r["payload_ref"].(transform.Row)
+			if !ok {
+				t.Fatalf("dupRows[%d] missing payload_ref: %#v", i, r)
+			}
+			if refRow["version"] != "gen-q-coalesced" {
+				t.Fatalf("dupRows[%d] version = %v, want gen-q-coalesced", i, refRow["version"])
+			}
+			details, _ := refRow["details"].(string)
+			if !strings.Contains(details, `"updated":1700000000654321`) {
+				t.Fatalf("dupRows[%d] details = %q, want updated=1700000000654321", i, details)
+			}
+		}
+	})
+
+	t.Run("quarantine_pool_deadline_and_single_upload_cancel_release_semaphore", func(t *testing.T) {
+		const subMinOffload = 1024
+		t.Run("concurrent_pool_respects_quarantine_deadline_and_releases_semaphore", func(t *testing.T) {
+			var blockUploads atomic.Bool
+			blockUploads.Store(true)
+			entered := make(chan struct{})
+			var enteredOnce sync.Once
+			aborted := make(chan error, 4)
+			deadlineStore := &blockingMetaStore{
+				writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+					if blockUploads.Load() {
+						enteredOnce.Do(func() { close(entered) })
+						<-ctx.Done()
+						aborted <- ctx.Err()
+						return ObjectMetadata{}, ctx.Err()
+					}
+					return ObjectMetadata{Version: "recovered-after-q-deadline"}, nil
+				},
+			}
+			qOff, err := New(deadlineStore, Options{
+				Bucket:         "q-bucket",
+				MinBytes:       subMinOffload,
+				MaxObjectBytes: maxObject,
+				MaxConcurrency: 2,
+				Timeout:        10 * time.Second,
+				Now:            func() time.Time { return fixedOffloadTime },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			subTD := ptrace.NewTraces()
+			subSS := subTD.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+			subEntries := make([]transform.QuarantineEntry, 3)
+			for i := range 3 {
+				sp := subSS.Spans().AppendEmpty()
+				sp.SetName(fmt.Sprintf("q-span-%d", i))
+				sp.Attributes().PutStr("payload", fmt.Sprintf("q-%d-", i)+strings.Repeat("Q", 2*subMinOffload))
+				subEntries[i] = transform.QuarantineEntry{Rejection: transform.Rejection{Index: i, Reason: transform.ReasonMissingTimestamp}}
+			}
+
+			qCtx, qCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer qCancel()
+			start := time.Now()
+			gotRows := transform.SpanQuarantineRows(subTD, subEntries, transform.Options{
+				Context:                    qCtx,
+				Limits:                     transform.DefaultLimits(),
+				MaxQuarantinePayloadBytes:  1024 * 1024,
+				PayloadOffloader:           qOff,
+				QuarantinePayloadOffloader: qOff.OffloadQuarantine,
+				Now:                        func() time.Time { return fixedOffloadTime },
+			})
+			if len(gotRows) != 0 {
+				t.Fatalf("SpanQuarantineRows after budget expiry = %d rows, want 0", len(gotRows))
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("SpanQuarantineRows took %v, want prompt ~200ms expiry", elapsed)
+			}
+			select {
+			case <-entered:
+			default:
+				t.Fatal("concurrent quarantine worker never entered store upload before deadline")
+			}
+			select {
+			case abortErr := <-aborted:
+				if !errors.Is(abortErr, context.DeadlineExceeded) {
+					t.Fatalf("store abort err = %v, want context.DeadlineExceeded", abortErr)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("concurrent quarantine worker store upload did not abort at quarantine deadline")
+			}
+
+			blockUploads.Store(false)
+			for slot := range 2 {
+				followCtx, followCancel := context.WithTimeout(context.Background(), time.Second)
+				sp := ptrace.NewSpan()
+				sp.Attributes().PutStr("k", fmt.Sprintf("slot-%d-", slot)+strings.Repeat("R", subMinOffload))
+				refs, ferr := qOff.OffloadSpan(followCtx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+				followCancel()
+				if ferr != nil || len(refs) != 1 || refs[0].ObjectRef.Version != "recovered-after-q-deadline" {
+					t.Fatalf("follow-up OffloadSpan[%d] = (%+v, %v), want immediate semaphore recovery", slot, refs, ferr)
+				}
+			}
+		})
+
+		t.Run("single_eligible_quarantine_upload_honors_explicit_cancel", func(t *testing.T) {
+			started := make(chan struct{})
+			var startedOnce sync.Once
+			aborted := make(chan error, 2)
+			cancelStore := &blockingMetaStore{
+				writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+					startedOnce.Do(func() { close(started) })
+					<-ctx.Done()
+					aborted <- ctx.Err()
+					return ObjectMetadata{}, ctx.Err()
+				},
+			}
+			cOff, err := New(cancelStore, Options{
+				Bucket:         "q-bucket",
+				MinBytes:       subMinOffload,
+				MaxObjectBytes: maxObject,
+				MaxConcurrency: 2,
+				Timeout:        10 * time.Second,
+				Now:            func() time.Time { return fixedOffloadTime },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			mixedTD := ptrace.NewTraces()
+			mixedSS := mixedTD.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+			smallSpan := mixedSS.Spans().AppendEmpty()
+			smallSpan.SetName("small-inline")
+			smallSpan.Attributes().PutStr("k", "tiny")
+			bigSpan := mixedSS.Spans().AppendEmpty()
+			bigSpan.SetName("single-deferred")
+			bigSpan.Attributes().PutStr("payload", strings.Repeat("C", 2*subMinOffload))
+			mixedEntries := []transform.QuarantineEntry{
+				{Rejection: transform.Rejection{Index: 0, Reason: transform.ReasonMissingTimestamp}},
+				{Rejection: transform.Rejection{Index: 1, Reason: transform.ReasonMissingTimestamp}},
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan []transform.Row, 1)
+			go func() {
+				done <- transform.SpanQuarantineRows(mixedTD, mixedEntries, transform.Options{
+					Context:                    ctx,
+					Limits:                     transform.DefaultLimits(),
+					MaxQuarantinePayloadBytes:  1024 * 1024,
+					PayloadOffloader:           cOff,
+					QuarantinePayloadOffloader: cOff.OffloadQuarantine,
+					Now:                        func() time.Time { return fixedOffloadTime },
+				})
+			}()
+
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("single eligible quarantine upload did not start")
+			}
+			cancel()
+
+			select {
+			case abortErr := <-aborted:
+				if !errors.Is(abortErr, context.Canceled) {
+					t.Fatalf("store abort err = %v, want context.Canceled", abortErr)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("single eligible quarantine upload stayed running past explicit cancel")
+			}
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("SpanQuarantineRows did not return after cancel")
+			}
+		})
+	})
+}
