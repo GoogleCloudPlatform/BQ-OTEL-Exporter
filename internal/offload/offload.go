@@ -46,6 +46,9 @@ const (
 	defaultGCSEndpointTemplate = "https://storage.UNIVERSE_DOMAIN"
 	gcsReadWriteScope          = "https://www.googleapis.com/auth/devstorage.read_write"
 	storageModeGCS             = "gcs_object_ref"
+	gcsObjectMetadataFields    = "generation,updated,md5Hash,size,contentType"
+	maxGCSResponseBytes        = 64 * 1024
+	maxGCSDrainBytes           = 64 * 1024
 )
 
 var (
@@ -268,6 +271,59 @@ func (s *GCSBlobStore) WriteObject(
 	return meta.Version, err
 }
 
+func buildGCSUploadURL(baseURL, bucket, object string) (string, error) {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return "", err
+	}
+	basePath := strings.TrimRight(u.Path, "/")
+	baseEscaped := strings.TrimRight(u.EscapedPath(), "/")
+	u.Path = basePath + "/upload/storage/v1/b/" + bucket + "/o"
+	u.RawPath = baseEscaped + "/upload/storage/v1/b/" + url.PathEscape(bucket) + "/o"
+
+	q := u.Query()
+	q.Set("uploadType", "media")
+	q.Set("ifGenerationMatch", "0")
+	q.Set("name", object)
+	q.Set("fields", gcsObjectMetadataFields)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func buildGCSMetadataURL(baseURL, bucket, object string) (string, error) {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return "", err
+	}
+	basePath := strings.TrimRight(u.Path, "/")
+	baseEscaped := strings.TrimRight(u.EscapedPath(), "/")
+	u.Path = basePath + "/storage/v1/b/" + bucket + "/o/" + object
+	u.RawPath = baseEscaped + "/storage/v1/b/" + url.PathEscape(bucket) + "/o/" + url.PathEscape(object)
+
+	q := u.Query()
+	q.Set("fields", gcsObjectMetadataFields)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+// readAndCloseGCSResponseBody reads up to maxGCSResponseBytes from body,
+// reports whether the response exceeded that cap, drains up to maxGCSDrainBytes
+// of any remaining bytes, and closes body immediately so the underlying HTTP
+// transport can return the TCP/TLS connection to its keep-alive pool.
+func readAndCloseGCSResponseBody(body io.ReadCloser) ([]byte, bool, error) {
+	if body == nil {
+		return nil, false, nil
+	}
+	buf, err := io.ReadAll(io.LimitReader(body, maxGCSResponseBytes+1))
+	truncated := len(buf) > maxGCSResponseBytes
+	if truncated {
+		buf = buf[:maxGCSResponseBytes]
+		_, _ = io.CopyN(io.Discard, body, maxGCSDrainBytes)
+	}
+	_ = body.Close()
+	return buf, truncated, err
+}
+
 // WriteObjectWithMetadata uploads data to gs://bucket/object via the GCS JSON
 // media upload endpoint and returns verified object generation, update
 // timestamp (Unix microseconds), and lowercase-hex MD5 when provided by GCS.
@@ -277,12 +333,10 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 	if s == nil || s.client == nil {
 		return ObjectMetadata{}, errors.New("GCS blob store is not initialized")
 	}
-	uploadURL := fmt.Sprintf(
-		"%s/upload/storage/v1/b/%s/o?uploadType=media&ifGenerationMatch=0&name=%s",
-		s.baseURL,
-		url.PathEscape(bucket),
-		url.QueryEscape(object),
-	)
+	uploadURL, err := buildGCSUploadURL(s.baseURL, bucket, object)
+	if err != nil {
+		return ObjectMetadata{}, fmt.Errorf("building GCS upload URL: %w", err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(data))
 	if err != nil {
 		return ObjectMetadata{}, fmt.Errorf("building GCS upload request: %w", err)
@@ -296,10 +350,12 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 	if err != nil {
 		return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	body, truncated, readErr := readAndCloseGCSResponseBody(resp.Body)
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode == http.StatusPreconditionFailed {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", ctxErr)
+		}
 		md5Sum := md5.Sum(data)
 		return s.fetchExistingMetadata(ctx, bucket, object, contentType, int64(len(data)), hex.EncodeToString(md5Sum[:]))
 	}
@@ -310,25 +366,31 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 			Body:       string(body),
 		}
 	}
+	if readErr != nil {
+		return ObjectMetadata{}, fmt.Errorf("reading GCS upload response: %w", readErr)
+	}
+	if truncated {
+		return ObjectMetadata{}, fmt.Errorf("GCS upload response exceeded %d-byte limit", maxGCSResponseBytes)
+	}
 
 	var meta struct {
 		Generation string `json:"generation"`
 		Updated    string `json:"updated"`
 		MD5Hash    string `json:"md5Hash"`
 	}
-	_ = json.Unmarshal(body, &meta)
+	if err := json.Unmarshal(body, &meta); err != nil {
+		return ObjectMetadata{}, fmt.Errorf("decoding GCS upload response: %w", err)
+	}
 	return parseGCSObjectMetadata(meta.Generation, meta.Updated, meta.MD5Hash), nil
 }
 
 func (s *GCSBlobStore) fetchExistingMetadata(
 	ctx context.Context, bucket, object, wantContentType string, wantSize int64, wantMD5Hex string,
 ) (ObjectMetadata, error) {
-	metaURL := fmt.Sprintf(
-		"%s/storage/v1/b/%s/o/%s",
-		s.baseURL,
-		url.PathEscape(bucket),
-		url.PathEscape(object),
-	)
+	metaURL, err := buildGCSMetadataURL(s.baseURL, bucket, object)
+	if err != nil {
+		return ObjectMetadata{}, fmt.Errorf("building GCS metadata URL: %w", err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
 	if err != nil {
 		return ObjectMetadata{}, fmt.Errorf("building GCS metadata request: %w", err)
@@ -337,15 +399,20 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 	if err != nil {
 		return ObjectMetadata{}, fmt.Errorf("fetching existing GCS object metadata: %w", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	body, truncated, readErr := readAndCloseGCSResponseBody(resp.Body)
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return ObjectMetadata{}, fmt.Errorf("GCS metadata lookup after HTTP 412: %w", &GCSHTTPError{
 			StatusCode: resp.StatusCode,
 			Status:     resp.Status,
 			Body:       string(body),
 		})
+	}
+	if readErr != nil {
+		return ObjectMetadata{}, fmt.Errorf("reading existing GCS object metadata: %w", readErr)
+	}
+	if truncated {
+		return ObjectMetadata{}, fmt.Errorf("existing GCS object metadata response exceeded %d-byte limit", maxGCSResponseBytes)
 	}
 	var meta struct {
 		Generation  string `json:"generation"`
