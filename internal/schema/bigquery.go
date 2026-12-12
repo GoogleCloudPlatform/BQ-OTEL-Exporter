@@ -635,14 +635,37 @@ func reconcileBigQueryFields(existing, want bq.Schema) (bq.Schema, bool) {
 		if wf.Required {
 			continue
 		}
-		copyField := *wf
-		if wf.Schema != nil {
-			copyField.Schema, _ = reconcileBigQueryFields(wf.Schema, nil)
-		}
-		merged = append(merged, &copyField)
+		merged = append(merged, copyAddedField(wf))
 		changed = true
 	}
 	return merged, changed
+}
+
+// copyAddedField returns a copy of f, a field reconciliation adds from want,
+// that shares no memory with it: its policy tags and nested fields are copied
+// too, and the nil slots of its nested schemas are dropped. As in
+// reconcileBigQueryFields, the first nested field of a name decides and a
+// later case twin is dropped, but a REQUIRED nested field is kept, because
+// BigQuery accepts REQUIRED fields inside a new RECORD.
+func copyAddedField(f *bq.FieldSchema) *bq.FieldSchema {
+	copyField := *f
+	copyField.PolicyTags = clonePolicyTags(f.PolicyTags)
+	if f.Schema != nil {
+		seen := make(map[string]bool, len(f.Schema))
+		copyField.Schema = make(bq.Schema, 0, len(f.Schema))
+		for _, child := range f.Schema {
+			if child == nil {
+				continue
+			}
+			key := asciiLower(child.Name)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			copyField.Schema = append(copyField.Schema, copyAddedField(child))
+		}
+	}
+	return &copyField
 }
 
 // asciiLower returns s with the ASCII letters A-Z lower-cased and every other
@@ -848,7 +871,9 @@ func CompatibilityDifferences(want, have *storagepb.TableSchema) []string {
 // fieldDifferences compares the want fields under the contract path prefix
 // with the have fields under the table path havePrefix, which can spell the
 // same columns in different cases. A mismatch on a column whose table path is
-// spelled differently from its contract path also names the table spelling.
+// spelled differently from its contract path also names the table spelling,
+// and an extra REQUIRED column, which only the table has, is named by its
+// table path.
 func fieldDifferences(prefix, havePrefix string, want, have []*storagepb.TableFieldSchema) []string {
 	byName := make(map[string]*storagepb.TableFieldSchema, len(have))
 	for _, field := range have {
@@ -922,8 +947,8 @@ func fieldDifferences(prefix, havePrefix string, want, have []*storagepb.TableFi
 		if actual == nil || wantedNames[asciiLower(actual.GetName())] || actual.GetMode() != storagepb.TableFieldSchema_REQUIRED {
 			continue
 		}
-		path := strings.TrimPrefix(prefix+"."+actual.GetName(), ".")
-		differences = append(differences, path+" is an extra REQUIRED field")
+		havePath := strings.TrimPrefix(havePrefix+"."+actual.GetName(), ".")
+		differences = append(differences, havePath+" is an extra REQUIRED field")
 	}
 	return differences
 }
@@ -1118,10 +1143,11 @@ var v0alpha2RetiredColumns = map[string]bool{
 // FirstV0Alpha2Column returns the dotted path of the first column of have, in
 // table order, that v1.0.0 retired from v0alpha2, such as schema_version or
 // resource.attributes_schema. Only those exact paths count, compared without
-// regard to case as BigQuery compares column names: a column a customer added,
-// such as tenant_schema, resource.k8s_schema, or custom.schema_version, is not
-// a v0alpha2 column. The exporter's startup check and bq-otel-validate both
-// decide with it, so they agree on which tables need docs/migration.md.
+// regard to case as BigQuery compares column names, folding ASCII letters only
+// (see asciiLower): a column a customer added, such as tenant_schema,
+// resource.k8s_schema, or custom.schema_version, is not a v0alpha2 column.
+// The exporter's startup check and bq-otel-validate both decide with it, so
+// they agree on which tables need docs/migration.md.
 func FirstV0Alpha2Column(have *storagepb.TableSchema) (string, bool) {
 	if have == nil {
 		return "", false
@@ -1135,7 +1161,7 @@ func firstV0Alpha2Column(prefix string, fields []*storagepb.TableFieldSchema) (s
 			continue
 		}
 		path := prefix + fld.GetName()
-		if v0alpha2RetiredColumns[strings.ToLower(path)] {
+		if v0alpha2RetiredColumns[asciiLower(path)] {
 			return path, true
 		}
 		if col, ok := firstV0Alpha2Column(path+".", fld.GetFields()); ok {
