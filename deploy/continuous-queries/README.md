@@ -78,8 +78,11 @@ aggregate or rate-limit alerts.
 ## Prerequisites and Cost
 
 1. **APIs**: Enable `bigquery.googleapis.com`,
-   `bigqueryreservation.googleapis.com`, `pubsub.googleapis.com`, and
-   `iam.googleapis.com` in the project.
+   `bigqueryreservation.googleapis.com`, `pubsub.googleapis.com`,
+   `iam.googleapis.com`, and `cloudresourcemanager.googleapis.com` in the
+   project. In a brand-new project where the Pub/Sub service agent has not yet
+   been created, materialize it once before `terraform apply`:
+   `gcloud beta services identity create --service=pubsub.googleapis.com --project=<project_id>`.
 2. **BigQuery Edition, Reservation, and Slot Cost**: Continuous Queries require
    an `ENTERPRISE` or `ENTERPRISE_PLUS` reservation and a reservation
    assignment with `job_type = "CONTINUOUS"`. Each Continuous Query job needs
@@ -97,23 +100,30 @@ aggregate or rate-limit alerts.
      - `roles/bigquery.dataViewer` on the OTel dataset (`bigquery.tables.export` and `bigquery.tables.getData`).
      - `roles/pubsub.publisher` and `roles/pubsub.viewer` on the destination Pub/Sub topic (for `EXPORT DATA`).
      - `roles/bigquery.dataEditor` on `otel_alerts` (for the `INSERT INTO` variant).
+   - **Pub/Sub service agent (`service-<project-number>@gcp-sa-pubsub.iam.gserviceaccount.com`)**:
+     - `roles/bigquery.dataEditor` and `roles/bigquery.metadataViewer` on `otel_alerts` (granted automatically by Terraform before creating the Pub/Sub BigQuery subscription; if a fresh project reports that the service agent does not exist yet, run `gcloud beta services identity create --service=pubsub.googleapis.com --project=<project_id>`).
    - **Submitting operator**:
      - `roles/bigquery.jobUser` on the project.
      - `roles/iam.serviceAccountUser` on the Continuous Query service account.
-4. **Pub/Sub Subscription**: Terraform creates the alert topic
+4. **Pub/Sub BigQuery Subscription**: Terraform creates the alert topic
    (`otel-alerts-<dataset>`, or a sanitized `otel-alerts-<slug>-<hash>` name for
    datasets with uppercase characters, leading digits/underscores, or long IDs)
-   without a subscription. Create a pull or push subscription (or Cloud Run /
-   Dataflow trigger) to receive published alerts.
+   and attaches a BigQuery subscription (`otel_alerts_pubsub_subscription_id`,
+   using `use_table_schema = true`) that streams published JSON alerts directly
+   into `otel_alerts` (matching its 7-column schema and Looker Studio's
+   `security_sla_alerts.sql`). Add extra pull or push subscriptions (or Cloud
+   Run / Dataflow triggers) on the same topic if you also want external
+   paging/notification consumers.
 5. **CLI Tools**: Install the Google Cloud `bq` CLI and `jq` (used to extract
    rendered SQL from `terraform output -json`).
 
 ## Provisioning with Terraform
 
 From the repository root, set `enable_continuous_queries=true` in
-`deploy/terraform` to provision `otel_alerts`, the Pub/Sub topic, the dedicated
-service account (`<service_account_id>-cq`), IAM bindings, and the `CONTINUOUS`
-reservation assignment:
+`deploy/terraform` to provision `otel_alerts`, the Pub/Sub topic, the Pub/Sub
+BigQuery subscription into `otel_alerts`, the dedicated service account
+(`<service_account_id>-cq`), IAM bindings, and the `CONTINUOUS` reservation
+assignment:
 
 ```bash
 terraform -chdir=deploy/terraform init
