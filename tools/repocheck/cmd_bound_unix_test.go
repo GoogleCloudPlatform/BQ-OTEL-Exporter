@@ -15,11 +15,16 @@ import (
 
 // configureBoundedCommand isolates cmd in its own process group so context
 // cancellation terminates the entire process tree (-pid) rather than only the
-// top-level shell, and sets a bounded WaitDelay so any surviving descendant
+// top-level process, and sets a bounded WaitDelay so any surviving descendant
 // holding stdout/stderr pipes open cannot hang CombinedOutput past the deadline.
+//
+// WaitDelay also applies after a clean exit: if the top-level process exits 0
+// while a background child still holds inherited stdout/stderr pipes open,
+// CombinedOutput closes the pipes after WaitDelay and returns exec.ErrWaitDelay
+// (failing closed while leaving the un-reaped background child running).
 func configureBoundedCommand(cmd *exec.Cmd, waitDelay time.Duration) {
 	if waitDelay <= 0 {
-		waitDelay = boundedBashWaitDelay
+		waitDelay = defaultBoundedWaitDelay
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
@@ -33,4 +38,9 @@ func configureBoundedCommand(cmd *exec.Cmd, waitDelay time.Duration) {
 		return err
 	}
 	cmd.WaitDelay = waitDelay
+}
+
+func detachSessionIfSupported() error {
+	_, err := syscall.Setsid()
+	return err
 }
