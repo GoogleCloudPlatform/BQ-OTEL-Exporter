@@ -281,6 +281,11 @@ printf '\n' >> %q
 				env:     map[string]string{"SOAK_REQUIRE_EXTENDED_METRICS": "yes"},
 				wantSub: "SOAK_REQUIRE_EXTENDED_METRICS must be",
 			},
+			{
+				name:    "ephemeral_dataset_rejected_off_live",
+				env:     map[string]string{"SOAK_TARGET": "bqfake", "SOAK_EPHEMERAL_DATASET": "1"},
+				wantSub: "SOAK_EPHEMERAL_DATASET=1 requires SOAK_TARGET=live",
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -298,6 +303,68 @@ printf '\n' >> %q
 					t.Errorf("%s failed validation too late; stub go was already invoked:\n%s", tc.name, string(logData))
 				}
 			})
+		}
+	})
+
+	t.Run("verify_thresholds_end_to_end_fails_on_bad_report", func(t *testing.T) {
+		requirePOSIXTool(t, "python3")
+		tmp := t.TempDir()
+		jsonOut := filepath.Join(tmp, "soak.json")
+		fakeBin := filepath.Join(tmp, "otelcol-bq")
+		if err := os.WriteFile(fakeBin, []byte("#!/usr/bin/env bash\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		badReport := `{"config":{"mode":"collector","collector_allow_live":false},"results":[{"signal":"logs","batches_failed":1,"records_submitted":100,"delivered_rows":99,"reconciled":true,"unique_delivery_verified":true,"matched_rows":99,"memory":{"peak_rss_mb":50.0,"sys_mb":40.0},"telemetry":{"acknowledged_rows":99}}]}`
+		goStub := filepath.Join(tmp, "go")
+		stubScript := fmt.Sprintf("#!/usr/bin/env bash\nset -euo pipefail\nprintf '%%s' %q > %q\n", badReport, jsonOut)
+		if err := os.WriteFile(goStub, []byte(stubScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("bash", scriptPath)
+		cmd.Env = []string{
+			"PATH=" + tmp + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"COLLECTOR_BIN=" + fakeBin,
+			"REBUILD_COLLECTOR=0",
+			"SOAK_JSON_OUT=" + jsonOut,
+			"SOAK_VERIFY_THRESHOLDS=1",
+		}
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected SOAK_VERIFY_THRESHOLDS=1 to fail on bad report, succeeded:\n%s", out)
+		}
+		if !strings.Contains(string(out), "batches_failed=1") {
+			t.Errorf("output = %q, want batches_failed=1 failure", string(out))
+		}
+	})
+
+	t.Run("verify_thresholds_end_to_end_passes_on_good_report", func(t *testing.T) {
+		requirePOSIXTool(t, "python3")
+		tmp := t.TempDir()
+		jsonOut := filepath.Join(tmp, "soak.json")
+		fakeBin := filepath.Join(tmp, "otelcol-bq")
+		if err := os.WriteFile(fakeBin, []byte("#!/usr/bin/env bash\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		goodReport := `{"config":{"mode":"collector","collector_allow_live":false},"results":[{"signal":"logs","batches_failed":0,"records_submitted":100,"delivered_rows":100,"reconciled":true,"unique_delivery_verified":true,"matched_rows":100,"memory":{"peak_rss_mb":50.0,"sys_mb":40.0},"telemetry":{"acknowledged_rows":100}}]}`
+		goStub := filepath.Join(tmp, "go")
+		stubScript := fmt.Sprintf("#!/usr/bin/env bash\nset -euo pipefail\nprintf '%%s' %q > %q\n", goodReport, jsonOut)
+		if err := os.WriteFile(goStub, []byte(stubScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("bash", scriptPath)
+		cmd.Env = []string{
+			"PATH=" + tmp + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"COLLECTOR_BIN=" + fakeBin,
+			"REBUILD_COLLECTOR=0",
+			"SOAK_JSON_OUT=" + jsonOut,
+			"SOAK_VERIFY_THRESHOLDS=1",
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("expected SOAK_VERIFY_THRESHOLDS=1 to pass on good report, got %v:\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "Soak threshold verification PASSED") {
+			t.Errorf("output = %q, want PASSED summary", string(out))
 		}
 	})
 }
@@ -377,7 +444,13 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 			t.Fatal(err)
 		}
 		cmd := exec.Command("bash", checker, p)
-		env := append([]string{}, os.Environ()...)
+		var env []string
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "SOAK_") {
+				continue
+			}
+			env = append(env, kv)
+		}
 		for k, v := range extraEnv {
 			env = append(env, k+"="+v)
 		}
@@ -409,12 +482,15 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 		}
 	})
 
-	t.Run("real_bqfake_collector_report_passes_with_reconciliation_and_prometheus_zero", func(t *testing.T) {
+	t.Run("real_bqfake_collector_report_passes_with_realistic_prometheus_scrape_without_unresolved_series", func(t *testing.T) {
+		// Healthy timeout-free runs omit otelcol_exporter_bigquery_unresolved_results
+		// because RecordUnresolvedResults skips delta=0; always-emitted exporter
+		// series (acknowledged_rows_total / inflight_requests) validate the scrape.
 		promPath := filepath.Join(t.TempDir(), "metrics.prom")
-		promBody := "# TYPE otelcol_exporter_bigquery_unresolved_results gauge\n" +
-			`otelcol_exporter_bigquery_unresolved_results{signal="traces"} 0` + "\n" +
-			`otelcol_exporter_bigquery_unresolved_results{signal="logs"} 0` + "\n" +
-			`otelcol_exporter_bigquery_unresolved_results{signal="metrics"} 0` + "\n"
+		promBody := "# TYPE otelcol_exporter_bigquery_acknowledged_rows_total counter\n" +
+			"otelcol_exporter_bigquery_acknowledged_rows_total 150000\n" +
+			"# TYPE otelcol_exporter_bigquery_inflight_requests gauge\n" +
+			"otelcol_exporter_bigquery_inflight_requests 0\n"
 		if err := os.WriteFile(promPath, []byte(promBody), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -428,7 +504,53 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 			"SOAK_PROMETHEUS_METRICS_FILE": promPath,
 		})
 		if err != nil {
-			t.Fatalf("real bqfake BenchmarkReport unexpectedly failed: %v\n%s", err, out)
+			t.Fatalf("real bqfake BenchmarkReport unexpectedly failed on healthy scrape: %v\n%s", err, out)
+		}
+	})
+
+	t.Run("real_bqfake_collector_report_passes_with_explicit_zero_unresolved_series", func(t *testing.T) {
+		promPath := filepath.Join(t.TempDir(), "metrics_zero.prom")
+		promBody := "# TYPE otelcol_exporter_bigquery_inflight_requests gauge\n" +
+			"otelcol_exporter_bigquery_inflight_requests 0\n" +
+			"# TYPE otelcol_exporter_bigquery_unresolved_results gauge\n" +
+			"otelcol_exporter_bigquery_unresolved_results 0\n"
+		if err := os.WriteFile(promPath, []byte(promBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(makeRealReport(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := runCheckerRaw(t, raw, map[string]string{
+			"SOAK_TARGET":                  "bqfake",
+			"SOAK_EXPECTED_SIGNALS":        "traces,logs,metrics",
+			"SOAK_PROMETHEUS_METRICS_FILE": promPath,
+		})
+		if err != nil {
+			t.Fatalf("real bqfake BenchmarkReport unexpectedly failed with explicit zero unresolved_results: %v\n%s", err, out)
+		}
+	})
+
+	t.Run("explicit_rss_slope_and_drift_not_overridden_by_short_run_sys_mb_delta", func(t *testing.T) {
+		m := marshalToMap(t, makeRealReport(true))
+		res := m["results"].([]any)[0].(map[string]any)
+		res["elapsed_seconds"] = 65.0
+		mem := res["memory"].(map[string]any)
+		mem["rss_start_mb"] = 100.0
+		mem["sys_mb"] = 110.0 // naive 65s delta would derive ~553 MiB/hr & 10% drift
+		mem["rss_slope_mb_per_hr"] = 1.5
+		mem["rss_drift_pct"] = 1.0
+		out, err := runCheckerMap(t, m, map[string]string{
+			"SOAK_TARGET":                   "live",
+			"SOAK_MAX_RSS_SLOPE_MIB_PER_HR": "5.0",
+			"SOAK_MAX_RSS_DRIFT_PCT":        "5.0",
+		})
+		// Only results[0] has slope/drift; expect failure only on results[1]/[2] lacking evidence, not results[0] derived slope.
+		if err == nil {
+			t.Fatalf("expected results[1]/[2] missing slope/drift to fail, got pass:\n%s", out)
+		}
+		if strings.Contains(out, "derived RSS slope") || strings.Contains(out, "derived RSS drift") {
+			t.Fatalf("explicit rss_slope_mb_per_hr/rss_drift_pct was overridden by derived delta:\n%s", out)
 		}
 	})
 
@@ -591,6 +713,104 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 			},
 			wantSub: "telemetry.unresolved_results=1",
 		},
+		{
+			name: "null_config_mode_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				r["config"].(map[string]any)["mode"] = nil
+			},
+			wantSub: "invalid config.mode=None",
+		},
+		{
+			name: "null_signal_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				r["results"].([]any)[0].(map[string]any)["signal"] = nil
+			},
+			wantSub: "invalid signal=None",
+		},
+		{
+			name: "non_bool_incomplete_drain_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				r["results"].([]any)[0].(map[string]any)["incomplete_drain"] = "false"
+			},
+			wantSub: "invalid incomplete_drain='false'",
+		},
+		{
+			name: "non_bool_peak_rss_unavailable_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				r["results"].([]any)[0].(map[string]any)["memory"].(map[string]any)["peak_rss_unavailable"] = "false"
+			},
+			wantSub: "invalid memory.peak_rss_unavailable='false'",
+		},
+		{
+			name: "unknown_config_mode_fails_closed",
+			live: false,
+			mutate: func(r map[string]any) {
+				r["config"].(map[string]any)["mode"] = "bogus_mode"
+			},
+			wantSub: "invalid config.mode='bogus_mode'",
+		},
+		{
+			name: "null_memory_rss_slope_shadowing_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				res := r["results"].([]any)[0].(map[string]any)
+				res["rss_slope_mb_per_hr"] = 25.0
+				res["memory"].(map[string]any)["rss_slope_mb_per_hr"] = nil
+			},
+			wantSub: "rss_slope_mb_per_hr=None",
+		},
+		{
+			name: "null_memory_goroutine_delta_shadowing_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				res := r["results"].([]any)[0].(map[string]any)
+				res["goroutine_delta"] = 50
+				res["memory"].(map[string]any)["goroutine_delta"] = nil
+			},
+			wantSub: "goroutine_delta=None",
+		},
+		{
+			name: "non_bool_reconciled_in_live_mode_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				res := r["results"].([]any)[0].(map[string]any)
+				res["reconciled"] = "true"
+				res["matched_rows"] = 10
+			},
+			wantSub: "invalid reconciled='true'",
+		},
+		{
+			name: "null_acknowledged_rows_in_bqfake_fails_closed",
+			live: false,
+			mutate: func(r map[string]any) {
+				r["results"].([]any)[0].(map[string]any)["telemetry"].(map[string]any)["acknowledged_rows"] = nil
+			},
+			wantSub: "invalid telemetry.acknowledged_rows=None",
+		},
+		{
+			name: "invalid_elapsed_seconds_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				r["results"].([]any)[0].(map[string]any)["elapsed_seconds"] = nil
+			},
+			wantSub: "invalid elapsed_seconds=None",
+		},
+		{
+			name: "single_process_mode_does_not_derive_rss_from_sys_mb",
+			live: true,
+			mutate: func(r map[string]any) {
+				r["config"].(map[string]any)["mode"] = "live"
+				mem := r["results"].([]any)[0].(map[string]any)["memory"].(map[string]any)
+				mem["rss_start_mb"] = 50.0
+				mem["sys_mb"] = 500.0
+			},
+			extraEnv: map[string]string{"SOAK_MAX_RSS_SLOPE_MIB_PER_HR": "5.0"},
+			wantSub:  "lacks rss_slope_mb_per_hr",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := marshalToMap(t, makeRealReport(tc.live))
@@ -620,14 +840,37 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected empty prometheus metrics file to fail closed, got:\n%s", out)
 		}
-		if !strings.Contains(out, "contained no otelcol_exporter_bigquery_unresolved_results sample") {
-			t.Errorf("output = %q, want missing sample error", out)
+		if !strings.Contains(out, "contained no exporter series") {
+			t.Errorf("output = %q, want missing exporter series error", out)
+		}
+	})
+
+	t.Run("unrelated_prometheus_metrics_file_fails_closed", func(t *testing.T) {
+		promPath := filepath.Join(t.TempDir(), "unrelated.prom")
+		if err := os.WriteFile(promPath, []byte("go_goroutines 42\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(makeRealReport(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := runCheckerRaw(t, raw, map[string]string{
+			"SOAK_PROMETHEUS_METRICS_FILE": promPath,
+		})
+		if err == nil {
+			t.Fatalf("expected unrelated prometheus metrics file to fail closed, got:\n%s", out)
+		}
+		if !strings.Contains(out, "contained no exporter series") {
+			t.Errorf("output = %q, want missing exporter series error", out)
 		}
 	})
 
 	t.Run("nonzero_unresolved_results_in_prometheus_scrape_rejected", func(t *testing.T) {
 		promPath := filepath.Join(t.TempDir(), "metrics.prom")
-		if err := os.WriteFile(promPath, []byte(`otelcol_exporter_bigquery_unresolved_results{signal="logs"} 2`+"\n"), 0o600); err != nil {
+		promBody := "otelcol_exporter_bigquery_acknowledged_rows_total 50000\n" +
+			"otelcol_exporter_bigquery_inflight_requests 0\n" +
+			"otelcol_exporter_bigquery_unresolved_results 2\n"
+		if err := os.WriteFile(promPath, []byte(promBody), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		raw, err := json.Marshal(makeRealReport(true))
@@ -644,9 +887,86 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 			t.Errorf("output = %q, want unresolved_results diagnostic", out)
 		}
 	})
+
+	t.Run("prometheus_quoted_brace_label_nonzero_unresolved_rejected", func(t *testing.T) {
+		promPath := filepath.Join(t.TempDir(), "metrics.prom")
+		promBody := "otelcol_exporter_bigquery_acknowledged_rows_total{service_instance_id=\"node-{1}\"} 50000\n" +
+			"otelcol_exporter_bigquery_unresolved_results{service_instance_id=\"node-{1}\"} 2\n"
+		if err := os.WriteFile(promPath, []byte(promBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(makeRealReport(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := runCheckerRaw(t, raw, map[string]string{
+			"SOAK_PROMETHEUS_METRICS_FILE": promPath,
+		})
+		if err == nil {
+			t.Fatalf("expected quoted-brace nonzero unresolved_results to fail closed, got:\n%s", out)
+		}
+		if !strings.Contains(out, "otelcol_exporter_bigquery_unresolved_results=2") {
+			t.Errorf("output = %q, want unresolved_results diagnostic", out)
+		}
+	})
+
+	t.Run("prometheus_quoted_brace_label_zero_unresolved_with_timestamp_accepted", func(t *testing.T) {
+		promPath := filepath.Join(t.TempDir(), "metrics.prom")
+		promBody := "otelcol_exporter_bigquery_acknowledged_rows_total{service_instance_id=\"node-{1}\"} 50000 1734000000000\n" +
+			"otelcol_exporter_bigquery_unresolved_results{service_instance_id=\"node-{1}\"} 0 1734000000000\n"
+		if err := os.WriteFile(promPath, []byte(promBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(makeRealReport(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := runCheckerRaw(t, raw, map[string]string{
+			"SOAK_PROMETHEUS_METRICS_FILE": promPath,
+		})
+		if err != nil {
+			t.Fatalf("expected valid quoted-brace zero unresolved_results to pass, got %v:\n%s", err, out)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		line string
+	}{
+		{name: "truncated_eof", line: "otelcol_exporter_bigquery_unresolved_results"},
+		{name: "unclosed_brace", line: `otelcol_exporter_bigquery_unresolved_results{unclosed="foo" 2`},
+		{name: "bad_trailing_timestamp", line: "otelcol_exporter_bigquery_unresolved_results 0 bad_ts"},
+	} {
+		t.Run("prometheus_malformed_unresolved_"+tc.name, func(t *testing.T) {
+			promPath := filepath.Join(t.TempDir(), "metrics.prom")
+			promBody := "otelcol_exporter_bigquery_acknowledged_rows_total 50000\n" + tc.line + "\n"
+			if err := os.WriteFile(promPath, []byte(promBody), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(makeRealReport(true))
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := runCheckerRaw(t, raw, map[string]string{
+				"SOAK_PROMETHEUS_METRICS_FILE": promPath,
+			})
+			if err == nil {
+				t.Fatalf("expected malformed unresolved line %q to fail closed, got:\n%s", tc.line, out)
+			}
+			if !strings.Contains(out, "invalid otelcol_exporter_bigquery_unresolved_results sample") {
+				t.Errorf("output = %q, want invalid sample diagnostic", out)
+			}
+		})
+	}
 }
 
 func checkCollectorSoakWorkflowContract(raw string) []string {
+	var rawMap struct {
+		On map[string]any `yaml:"on"`
+	}
+	if err := yaml.Unmarshal([]byte(raw), &rawMap); err != nil {
+		return []string{fmt.Sprintf("unmarshaling %s triggers: %v", soakWorkflowRelPath, err)}
+	}
 	var wf struct {
 		On struct {
 			Schedule []struct {
@@ -660,7 +980,11 @@ func checkCollectorSoakWorkflowContract(raw string) []string {
 			} `yaml:"workflow_dispatch"`
 		} `yaml:"on"`
 		Permissions map[string]string `yaml:"permissions"`
-		Jobs        map[string]struct {
+		Concurrency struct {
+			Group            string `yaml:"group"`
+			CancelInProgress *bool  `yaml:"cancel-in-progress"`
+		} `yaml:"concurrency"`
+		Jobs map[string]struct {
 			RunsOn          string            `yaml:"runs-on"`
 			TimeoutMinutes  int               `yaml:"timeout-minutes"`
 			ContinueOnError bool              `yaml:"continue-on-error"`
@@ -680,6 +1004,11 @@ func checkCollectorSoakWorkflowContract(raw string) []string {
 		return []string{fmt.Sprintf("unmarshaling %s: %v", soakWorkflowRelPath, err)}
 	}
 	var problems []string
+	for trig := range rawMap.On {
+		if trig != "schedule" && trig != "workflow_dispatch" {
+			problems = append(problems, fmt.Sprintf("unexpected on.%s trigger (only schedule and workflow_dispatch are allowed)", trig))
+		}
+	}
 	if len(wf.On.Schedule) == 0 || strings.TrimSpace(wf.On.Schedule[0].Cron) == "" {
 		problems = append(problems, "missing on.schedule cron trigger")
 	}
@@ -690,9 +1019,15 @@ func checkCollectorSoakWorkflowContract(raw string) []string {
 	if wf.Permissions["contents"] != "read" || wf.Permissions["id-token"] != "write" || len(wf.Permissions) != 2 {
 		problems = append(problems, fmt.Sprintf("top-level permissions = %v, want exactly {contents: read, id-token: write}", wf.Permissions))
 	}
+	if strings.TrimSpace(wf.Concurrency.Group) == "" || wf.Concurrency.CancelInProgress == nil || *wf.Concurrency.CancelInProgress {
+		problems = append(problems, "workflow must define top-level concurrency group with cancel-in-progress: false")
+	}
 	job, ok := wf.Jobs["collector-soak"]
 	if !ok {
 		return append(problems, "missing collector-soak job")
+	}
+	if len(job.Permissions) > 0 {
+		problems = append(problems, fmt.Sprintf("collector-soak job must not override top-level permissions (got %v)", job.Permissions))
 	}
 	if job.ContinueOnError {
 		problems = append(problems, "collector-soak job must not set continue-on-error: true")
@@ -710,6 +1045,11 @@ func checkCollectorSoakWorkflowContract(raw string) []string {
 		if strings.Contains(step.Run, "${{") {
 			problems = append(problems, fmt.Sprintf("step %d (%s) interpolates ${{ directly into run:", i, step.Name))
 		}
+		for envKey, envVal := range step.Env {
+			if strings.Contains(envVal, "vars.GCP_WORKLOAD_IDENTITY_PROVIDER") || strings.Contains(envVal, "vars.GCP_SERVICE_ACCOUNT") {
+				problems = append(problems, fmt.Sprintf("step %d (%s) env %s must not fall back to live-integration.yml WIF variables", i, step.Name, envKey))
+			}
+		}
 		if uses := strings.TrimSpace(step.Uses); uses != "" {
 			if !fullSHARef.MatchString(uses) {
 				problems = append(problems, fmt.Sprintf("step %d uses %q which is not pinned to a full 40-char commit SHA", i, uses))
@@ -724,8 +1064,9 @@ func checkCollectorSoakWorkflowContract(raw string) []string {
 				sawAuth = true
 				prov, _ := step.With["workload_identity_provider"].(string)
 				sa, _ := step.With["service_account"].(string)
-				if !strings.Contains(prov, "vars.GCP_SOAK_WORKLOAD_IDENTITY_PROVIDER") || !strings.Contains(sa, "vars.GCP_SOAK_SERVICE_ACCOUNT") {
-					problems = append(problems, "auth step must support dedicated vars.GCP_SOAK_WORKLOAD_IDENTITY_PROVIDER and vars.GCP_SOAK_SERVICE_ACCOUNT")
+				if strings.TrimSpace(prov) != "${{ vars.GCP_SOAK_WORKLOAD_IDENTITY_PROVIDER }}" ||
+					strings.TrimSpace(sa) != "${{ vars.GCP_SOAK_SERVICE_ACCOUNT }}" {
+					problems = append(problems, "auth step must require dedicated vars.GCP_SOAK_WORKLOAD_IDENTITY_PROVIDER and vars.GCP_SOAK_SERVICE_ACCOUNT without fallback")
 				}
 			case strings.HasPrefix(uses, "actions/upload-artifact@"):
 				sawUpload = true
@@ -827,6 +1168,39 @@ func TestCollectorSoakWorkflowSupplyChainContract(t *testing.T) {
 				return strings.Replace(s, "!cancelled() && ", "always() && ", 1)
 			},
 			wantSubs: "want !cancelled() guard",
+		},
+		{
+			name: "live_integration_wif_fallback_rejected",
+			mutate: func(s string) string {
+				return strings.Replace(
+					s,
+					"workload_identity_provider: ${{ vars.GCP_SOAK_WORKLOAD_IDENTITY_PROVIDER }}",
+					"workload_identity_provider: ${{ vars.GCP_SOAK_WORKLOAD_IDENTITY_PROVIDER || vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}",
+					1,
+				)
+			},
+			wantSubs: "without fallback",
+		},
+		{
+			name: "pull_request_target_trigger_rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, "on:\n  schedule:", "on:\n  pull_request_target: {}\n  schedule:", 1)
+			},
+			wantSubs: "unexpected on.pull_request_target trigger",
+		},
+		{
+			name: "job_permissions_override_rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, "    runs-on: ubuntu-latest", "    runs-on: ubuntu-latest\n    permissions:\n      contents: write", 1)
+			},
+			wantSubs: "must not override top-level permissions",
+		},
+		{
+			name: "concurrency_cancel_in_progress_true_rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, "cancel-in-progress: false", "cancel-in-progress: true", 1)
+			},
+			wantSubs: "cancel-in-progress: false",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

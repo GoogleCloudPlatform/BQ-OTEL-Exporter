@@ -22,6 +22,12 @@ permissions:
   contents: read
   id-token: write
 
+# Prevent overlapping scheduled and manual runs from colliding on shared tables
+# or BigQuery Write API quota, without cancelling an in-flight run mid-cleanup.
+concurrency:
+  group: collector-soak-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   collector-soak:
     name: Multi-Signal Live BigQuery Collector Soak
@@ -30,16 +36,16 @@ jobs:
     steps:
       # deploy/terraform/ci_wif.tf restricts the default live-integration WIF
       # provider's attribute_condition to .github/workflows/live-integration.yml.
-      # Prefer dedicated GCP_SOAK_WORKLOAD_IDENTITY_PROVIDER / GCP_SOAK_SERVICE_ACCOUNT
-      # repository variables (falling back to GCP_WORKLOAD_IDENTITY_PROVIDER /
-      # GCP_SERVICE_ACCOUNT when an operator expands attribute_condition to
-      # include .github/workflows/collector-soak.yml).
+      # Require dedicated GCP_SOAK_WORKLOAD_IDENTITY_PROVIDER and
+      # GCP_SOAK_SERVICE_ACCOUNT repository variables so a repo configured only
+      # for live-integration.yml fails cleanly at check-config instead of with
+      # an IAM error during WIF auth.
       - name: Validate Live BigQuery soak configuration
         id: check-config
         env:
           BQ_PROJECT: ${{ vars.BQ_PROJECT }}
-          WIF_PROVIDER: ${{ vars.GCP_SOAK_WORKLOAD_IDENTITY_PROVIDER || vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          WIF_SERVICE_ACCOUNT: ${{ vars.GCP_SOAK_SERVICE_ACCOUNT || vars.GCP_SERVICE_ACCOUNT }}
+          WIF_PROVIDER: ${{ vars.GCP_SOAK_WORKLOAD_IDENTITY_PROVIDER }}
+          WIF_SERVICE_ACCOUNT: ${{ vars.GCP_SOAK_SERVICE_ACCOUNT }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           FAIL_IF_UNCONFIGURED: ${{ inputs.fail_if_unconfigured }}
         run: |
@@ -73,8 +79,8 @@ jobs:
         if: steps.check-config.outputs.configured == 'true'
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
-          workload_identity_provider: ${{ vars.GCP_SOAK_WORKLOAD_IDENTITY_PROVIDER || vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GCP_SOAK_SERVICE_ACCOUNT || vars.GCP_SERVICE_ACCOUNT }}
+          workload_identity_provider: ${{ vars.GCP_SOAK_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SOAK_SERVICE_ACCOUNT }}
 
       # Verifies live-mode delivery, clean drain, and peak RSS pass bars emitted
       # by today's bq-otel-testbench JSON schema. Enable

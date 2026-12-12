@@ -27,6 +27,10 @@ case "${SOAK_EPHEMERAL_DATASET}" in
     exit 2
     ;;
 esac
+if [[ "${SOAK_EPHEMERAL_DATASET}" == "1" && "${SOAK_TARGET}" != "live" ]]; then
+  printf 'error: SOAK_EPHEMERAL_DATASET=1 requires SOAK_TARGET=live (got %q)\n' "${SOAK_TARGET}" >&2
+  exit 2
+fi
 
 SOAK_VERIFY_THRESHOLDS="${SOAK_VERIFY_THRESHOLDS:-0}"
 case "${SOAK_VERIFY_THRESHOLDS}" in
@@ -56,16 +60,16 @@ if [[ "${SOAK_VERIFY_THRESHOLDS}" == "1" ]]; then
 fi
 
 SOAK_SIGNALS="${SOAK_SIGNALS:-logs}"
-if [[ -z "${SOAK_SIGNALS//[[:space:]]/}" ]]; then
+_compact_signals="${SOAK_SIGNALS//[[:space:]]/}"
+if [[ -z "${_compact_signals}" ]]; then
   printf 'error: SOAK_SIGNALS must not be empty\n' >&2
   exit 2
 fi
 
-IFS=',' read -r -a _raw_signals <<< "${SOAK_SIGNALS}"
+IFS=',' read -r -a _raw_signals <<< "${_compact_signals}"
 _clean_signals=()
 _seen_signals=","
 for _sig in "${_raw_signals[@]}"; do
-  _sig="${_sig//[[:space:]]/}"
   [[ -z "${_sig}" ]] && continue
   case "${_sig}" in
     traces|logs|metrics)
