@@ -5,6 +5,7 @@ package bigqueryexporter
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -22,7 +23,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
+	"go.uber.org/goleak"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 const benchBatchSize = 100
@@ -35,22 +38,32 @@ type benchWriteServer struct {
 	lis  net.Listener
 	srv  *grpc.Server
 	rows atomic.Int64
+	// done is closed when the Serve goroutine returns.
+	done chan struct{}
 }
 
-func newBenchWriteServer(b *testing.B) *benchWriteServer {
-	b.Helper()
+// newBenchWriteServer starts a benchWriteServer on a loopback port and
+// registers its close as a cleanup, so the server stops even when the caller
+// fails partway through setup. Cleanups run last-in, first-out: register an
+// exporter's Shutdown after this call, so the exporter ends its AppendRows
+// stream before GracefulStop waits for open RPCs to finish.
+func newBenchWriteServer(tb testing.TB) *benchWriteServer {
+	tb.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		b.Fatalf("net.Listen: %v", err)
+		tb.Fatalf("net.Listen: %v", err)
 	}
 	s := &benchWriteServer{
-		lis: lis,
-		srv: grpc.NewServer(),
+		lis:  lis,
+		srv:  grpc.NewServer(),
+		done: make(chan struct{}),
 	}
 	storagepb.RegisterBigQueryWriteServer(s.srv, s)
 	go func() {
+		defer close(s.done)
 		_ = s.srv.Serve(lis)
 	}()
+	tb.Cleanup(s.close)
 	return s
 }
 
@@ -58,8 +71,10 @@ func (s *benchWriteServer) addr() string {
 	return s.lis.Addr().String()
 }
 
+// close stops the server and waits for the Serve goroutine to return.
 func (s *benchWriteServer) close() {
 	s.srv.GracefulStop()
+	<-s.done
 	_ = s.lis.Close()
 }
 
@@ -121,11 +136,13 @@ func buildBenchTraces(n int) ptrace.Traces {
 
 	base := pcommon.Timestamp(1_700_000_000_000_000_000)
 	for i := range n {
+		// The last two bytes of each ID hold i+1, big-endian.
+		id := i + 1
 		sp := ss.Spans().AppendEmpty()
 		sp.SetName(fmt.Sprintf("gen_ai.chat.%d", i))
 		sp.SetKind(ptrace.SpanKindClient)
-		sp.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, byte(i >> 8), byte(i + 1)})
-		sp.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, byte(i >> 8), byte(i + 1)})
+		sp.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, byte(id >> 8), byte(id)})
+		sp.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, byte(id >> 8), byte(id)})
 		sp.SetStartTimestamp(base + pcommon.Timestamp(i)*1_000_000)
 		sp.SetEndTimestamp(base + pcommon.Timestamp(i+1)*1_000_000)
 		sp.Attributes().PutStr("gen_ai.operation.name", "chat")
@@ -146,13 +163,15 @@ func buildBenchLogs(n int) plog.Logs {
 
 	base := pcommon.Timestamp(1_700_000_000_000_000_000)
 	for i := range n {
+		// The last two bytes of each ID hold i+1, big-endian.
+		id := i + 1
 		lr := sl.LogRecords().AppendEmpty()
 		lr.SetTimestamp(base + pcommon.Timestamp(i)*1_000_000)
 		lr.SetObservedTimestamp(base + pcommon.Timestamp(i)*1_000_000)
 		lr.SetSeverityNumber(plog.SeverityNumberInfo)
 		lr.SetSeverityText("INFO")
-		lr.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, byte(i >> 8), byte(i + 1)})
-		lr.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, byte(i >> 8), byte(i + 1)})
+		lr.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, byte(id >> 8), byte(id)})
+		lr.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, byte(id >> 8), byte(id)})
 		lr.Body().SetStr("completed inference request")
 		lr.Attributes().PutStr("gen_ai.system", "gcp.vertex_ai")
 		lr.Attributes().PutInt("http.response.status_code", 200)
@@ -228,19 +247,17 @@ func BenchmarkConsumeTraces(b *testing.B) {
 
 	exp, err := factory.CreateTraces(ctx, set, cfg)
 	if err != nil {
-		srv.close()
 		b.Fatalf("CreateTraces: %v", err)
 	}
 	if err := exp.Start(ctx, componenttest.NewNopHost()); err != nil {
-		srv.close()
 		b.Fatalf("Start: %v", err)
 	}
-	defer func() {
+	// Runs before the server cleanup registered by newBenchWriteServer.
+	b.Cleanup(func() {
 		if err := exp.Shutdown(ctx); err != nil {
 			b.Errorf("Shutdown: %v", err)
 		}
-		srv.close()
-	}()
+	})
 
 	td := buildBenchTraces(benchBatchSize)
 	if err := exp.ConsumeTraces(ctx, td); err != nil {
@@ -276,19 +293,17 @@ func BenchmarkConsumeLogs(b *testing.B) {
 
 	exp, err := factory.CreateLogs(ctx, set, cfg)
 	if err != nil {
-		srv.close()
 		b.Fatalf("CreateLogs: %v", err)
 	}
 	if err := exp.Start(ctx, componenttest.NewNopHost()); err != nil {
-		srv.close()
 		b.Fatalf("Start: %v", err)
 	}
-	defer func() {
+	// Runs before the server cleanup registered by newBenchWriteServer.
+	b.Cleanup(func() {
 		if err := exp.Shutdown(ctx); err != nil {
 			b.Errorf("Shutdown: %v", err)
 		}
-		srv.close()
-	}()
+	})
 
 	ld := buildBenchLogs(benchBatchSize)
 	if err := exp.ConsumeLogs(ctx, ld); err != nil {
@@ -324,19 +339,17 @@ func BenchmarkConsumeMetrics(b *testing.B) {
 
 	exp, err := factory.CreateMetrics(ctx, set, cfg)
 	if err != nil {
-		srv.close()
 		b.Fatalf("CreateMetrics: %v", err)
 	}
 	if err := exp.Start(ctx, componenttest.NewNopHost()); err != nil {
-		srv.close()
 		b.Fatalf("Start: %v", err)
 	}
-	defer func() {
+	// Runs before the server cleanup registered by newBenchWriteServer.
+	b.Cleanup(func() {
 		if err := exp.Shutdown(ctx); err != nil {
 			b.Errorf("Shutdown: %v", err)
 		}
-		srv.close()
-	}()
+	})
 
 	md := buildBenchMetrics(benchBatchSize)
 	if err := exp.ConsumeMetrics(ctx, md); err != nil {
@@ -360,5 +373,87 @@ func BenchmarkConsumeMetrics(b *testing.B) {
 	}
 	if elapsed := b.Elapsed().Seconds(); elapsed > 0 {
 		b.ReportMetric(float64(gotRows)/elapsed, "rows/sec")
+	}
+}
+
+// TestBenchWriteServerCleanupJoinsServe checks the cleanup that
+// newBenchWriteServer registers. A benchmark that fails before it starts an
+// exporter, for example in newBenchConfig, returns without closing the server
+// itself, so that cleanup must stop the server, wait for the Serve goroutine
+// to return, and release the listener.
+func TestBenchWriteServerCleanupJoinsServe(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rpc  bool
+	}{
+		// The cleanup runs right after the server starts, as it would if
+		// newBenchConfig failed, possibly before the Serve goroutine runs.
+		{name: "no RPC"},
+		// Serve is running and has accepted a connection.
+		{name: "after RPC", rpc: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			baseline := goleak.IgnoreCurrent()
+			var srv *benchWriteServer
+			// Cleanups run last-in, first-out, so both checks run after the
+			// server's own cleanup.
+			t.Cleanup(func() { goleak.VerifyNone(t, baseline) })
+			t.Cleanup(func() {
+				if srv == nil {
+					return
+				}
+				select {
+				case <-srv.done:
+				default:
+					t.Error("Serve goroutine still running after cleanup")
+				}
+				if err := srv.lis.Close(); !errors.Is(err, net.ErrClosed) {
+					t.Errorf("listener Close() after cleanup = %v, want %v", err, net.ErrClosed)
+				}
+			})
+			srv = newBenchWriteServer(t)
+			if !tc.rpc {
+				return
+			}
+			conn, err := grpc.NewClient(srv.addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if err != nil {
+				t.Fatalf("grpc.NewClient: %v", err)
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			req := &storagepb.GetWriteStreamRequest{Name: "bench-stream"}
+			if _, err := storagepb.NewBigQueryWriteClient(conn).GetWriteStream(ctx, req); err != nil {
+				t.Fatalf("GetWriteStream: %v", err)
+			}
+		})
+	}
+}
+
+// TestBenchIDsCarryIntoHighByte checks that the last two bytes of every trace
+// and span ID the benchmark builders set hold i+1, big-endian, including
+// where i+1 first needs the high byte.
+func TestBenchIDsCarryIntoHighByte(t *testing.T) {
+	// i = 255 and i = 256 give IDs 0x0100 and 0x0101.
+	const n = 257
+	spans := buildBenchTraces(n).ResourceSpans().At(0).ScopeSpans().At(0).Spans()
+	logs := buildBenchLogs(n).ResourceLogs().At(0).ScopeLogs().At(0).LogRecords()
+	for i := range n {
+		want := uint16(i + 1)
+		spanTraceID, spanSpanID := spans.At(i).TraceID(), spans.At(i).SpanID()
+		logTraceID, logSpanID := logs.At(i).TraceID(), logs.At(i).SpanID()
+		for _, id := range []struct {
+			name string
+			tail []byte
+		}{
+			{"span trace ID", spanTraceID[14:]},
+			{"span span ID", spanSpanID[6:]},
+			{"log trace ID", logTraceID[14:]},
+			{"log span ID", logSpanID[6:]},
+		} {
+			if got := binary.BigEndian.Uint16(id.tail); got != want {
+				t.Errorf("i=%d: %s ends in %#04x, want %#04x", i, id.name, got, want)
+			}
+		}
 	}
 }
