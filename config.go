@@ -488,15 +488,38 @@ func (cfg *Config) ValidateForContract(c schema.Contract) error {
 		errs = append(errs, fmt.Errorf("location %q must not be blank or contain whitespace", cfg.Location))
 	}
 
-	for name, table := range map[string]string{
-		"traces.table":  cfg.Traces.Table,
-		"logs.table":    cfg.Logs.Table,
-		"metrics.table": cfg.Metrics.Table,
-	} {
-		if table == "" {
-			errs = append(errs, fmt.Errorf("%s must not be empty", name))
-		} else if !idPattern.MatchString(table) {
-			errs = append(errs, fmt.Errorf("%s %q must contain only letters, numbers and underscores", name, table))
+	signalTables := []struct {
+		name  string
+		table string
+	}{
+		{"traces.table", cfg.Traces.Table},
+		{"logs.table", cfg.Logs.Table},
+		{"metrics.table", cfg.Metrics.Table},
+	}
+	for _, st := range signalTables {
+		if st.table == "" {
+			errs = append(errs, fmt.Errorf("%s must not be empty", st.name))
+		} else if !idPattern.MatchString(st.table) {
+			errs = append(errs, fmt.Errorf("%s %q must contain only letters, numbers and underscores", st.name, st.table))
+		}
+	}
+	for i := 0; i < len(signalTables); i++ {
+		ti := strings.TrimSpace(signalTables[i].table)
+		if ti == "" {
+			continue
+		}
+		for j := i + 1; j < len(signalTables); j++ {
+			tj := strings.TrimSpace(signalTables[j].table)
+			if tj == "" {
+				continue
+			}
+			if strings.EqualFold(ti, tj) {
+				errs = append(errs, fmt.Errorf(
+					"%s (%q) and %s (%q) must differ case-insensitively",
+					signalTables[i].name, signalTables[i].table,
+					signalTables[j].name, signalTables[j].table,
+				))
+			}
 		}
 	}
 
@@ -906,14 +929,28 @@ func (cfg *Config) validateQuarantine() []error {
 	if !q.Enabled {
 		return errs
 	}
-	switch q.Table {
-	case "":
+	qTable := strings.TrimSpace(q.Table)
+	if qTable == "" {
 		errs = append(errs, errors.New("quarantine.table must not be empty when quarantine.enabled is set"))
-	case cfg.Traces.Table, cfg.Logs.Table, cfg.Metrics.Table:
-		// The quarantine table has its own schema, so sharing a signal
-		// table could only ever fail schema validation at startup.
-		errs = append(errs, fmt.Errorf(
-			"quarantine.table %q must differ from traces.table and logs.table (and metrics.table)", q.Table))
+	} else {
+		for _, sig := range []struct {
+			name  string
+			table string
+		}{
+			{"traces.table", cfg.Traces.Table},
+			{"logs.table", cfg.Logs.Table},
+			{"metrics.table", cfg.Metrics.Table},
+		} {
+			sTable := strings.TrimSpace(sig.table)
+			if sTable != "" && strings.EqualFold(qTable, sTable) {
+				// The quarantine table has its own schema, and BigQuery table
+				// names in a dataset can be case-insensitive, so sharing a
+				// signal table would fail schema validation at startup.
+				errs = append(errs, fmt.Errorf(
+					"quarantine.table %q must differ from traces.table and logs.table (and metrics.table): collides case-insensitively with %s (%q)",
+					q.Table, sig.name, sig.table))
+			}
+		}
 	}
 	if q.MaxRawPayloadBytes <= 0 {
 		errs = append(errs, errors.New("quarantine.max_raw_payload_bytes must be positive when quarantine.enabled is set"))

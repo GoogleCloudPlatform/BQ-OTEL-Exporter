@@ -554,18 +554,24 @@ func MetricExemplarsCompanionViewMetadataForContract(_ Contract, project, datase
 }
 
 // ReconcileAdditiveSchema appends any NULLABLE or REPEATED fields present in
-// want but missing from existing (both at top level and inside RECORD fields).
-// Required fields missing from existing are not added because BigQuery does
-// not permit adding REQUIRED columns to an existing table.
+// want but missing from existing (both at top level and inside RECORD fields),
+// matching column names case-insensitively as BigQuery does while preserving
+// the existing fields' casing. Required fields missing from existing are not
+// added because BigQuery does not permit adding REQUIRED columns to an
+// existing table.
 //
 // The schema update sends the whole schema back, so every existing field,
 // nested fields included, keeps the policy tags existing gives it, copied
 // rather than shared. want comes from ToBigQuery, which sets no policy tags,
 // so reconciliation never adds, changes or removes a tag, and a field that
-// differs from want only in its tags does not make the schema changed.
+// differs from want only in its tags or casing does not make the schema changed.
 func ReconcileAdditiveSchema(existing bq.Schema, want *storagepb.TableSchema) (bq.Schema, bool, error) {
 	if want == nil {
-		return existing, false, nil
+		if existing == nil {
+			return nil, false, nil
+		}
+		merged, _ := reconcileBigQueryFields(existing, nil)
+		return merged, false, nil
 	}
 	wantBQ, err := ToBigQuery(want)
 	if err != nil {
@@ -579,20 +585,24 @@ func reconcileBigQueryFields(existing, want bq.Schema) (bq.Schema, bool) {
 	wantByName := make(map[string]*bq.FieldSchema, len(want))
 	for _, f := range want {
 		if f != nil {
-			wantByName[f.Name] = f
+			low := strings.ToLower(f.Name)
+			if _, exists := wantByName[low]; !exists {
+				wantByName[low] = f
+			}
 		}
 	}
 	existingByName := make(map[string]bool, len(existing))
-	merged := make(bq.Schema, len(existing))
+	merged := make(bq.Schema, 0, len(existing))
 	changed := false
-	for i, ef := range existing {
+	for _, ef := range existing {
 		if ef == nil {
 			continue
 		}
-		existingByName[ef.Name] = true
+		efLow := strings.ToLower(ef.Name)
+		existingByName[efLow] = true
 		copyField := *ef
 		copyField.PolicyTags = clonePolicyTags(ef.PolicyTags)
-		wf, ok := wantByName[ef.Name]
+		wf, ok := wantByName[efLow]
 		switch {
 		case ok && ef.Type == bq.RecordFieldType && wf.Type == bq.RecordFieldType &&
 			ef.Required == wf.Required && ef.Repeated == wf.Repeated:
@@ -604,13 +614,16 @@ func reconcileBigQueryFields(existing, want bq.Schema) (bq.Schema, bool) {
 			// nested policy tags included.
 			copyField.Schema, _ = reconcileBigQueryFields(ef.Schema, nil)
 		}
-		merged[i] = &copyField
+		merged = append(merged, &copyField)
 	}
 	for _, wf := range want {
-		if wf == nil || existingByName[wf.Name] || wf.Required {
+		if wf == nil || existingByName[strings.ToLower(wf.Name)] || wf.Required {
 			continue
 		}
 		copyField := *wf
+		if wf.Schema != nil {
+			copyField.Schema, _ = reconcileBigQueryFields(wf.Schema, nil)
+		}
 		merged = append(merged, &copyField)
 		changed = true
 	}
@@ -783,9 +796,10 @@ func fieldsFromBigQuery(in bq.Schema) ([]*storagepb.TableFieldSchema, error) {
 	return out, nil
 }
 
-// CompatibilityDifferences reports missing or incompatible fields in have.
-// Extra destination fields are allowed because older exporters leave additive
-// nullable columns unset.
+// CompatibilityDifferences reports missing or incompatible fields in have,
+// matching column names case-insensitively as BigQuery does. Extra destination
+// fields are allowed because older exporters leave additive nullable columns
+// unset.
 func CompatibilityDifferences(want, have *storagepb.TableSchema) []string {
 	if want == nil {
 		return nil
@@ -800,7 +814,10 @@ func fieldDifferences(prefix string, want, have []*storagepb.TableFieldSchema) [
 	byName := make(map[string]*storagepb.TableFieldSchema, len(have))
 	for _, field := range have {
 		if field != nil {
-			byName[field.GetName()] = field
+			low := strings.ToLower(field.GetName())
+			if _, exists := byName[low]; !exists {
+				byName[low] = field
+			}
 		}
 	}
 	wantedNames := make(map[string]bool, len(want))
@@ -809,9 +826,10 @@ func fieldDifferences(prefix string, want, have []*storagepb.TableFieldSchema) [
 		if expected == nil {
 			continue
 		}
-		wantedNames[expected.GetName()] = true
+		expLow := strings.ToLower(expected.GetName())
+		wantedNames[expLow] = true
 		path := strings.TrimPrefix(prefix+"."+expected.GetName(), ".")
-		actual, ok := byName[expected.GetName()]
+		actual, ok := byName[expLow]
 		if !ok {
 			differences = append(differences, path+" is missing")
 			continue
@@ -857,7 +875,7 @@ func fieldDifferences(prefix string, want, have []*storagepb.TableFieldSchema) [
 			fieldDifferences(path, expected.GetFields(), actual.GetFields())...)
 	}
 	for _, actual := range have {
-		if actual == nil || wantedNames[actual.GetName()] || actual.GetMode() != storagepb.TableFieldSchema_REQUIRED {
+		if actual == nil || wantedNames[strings.ToLower(actual.GetName())] || actual.GetMode() != storagepb.TableFieldSchema_REQUIRED {
 			continue
 		}
 		path := strings.TrimPrefix(prefix+"."+actual.GetName(), ".")
