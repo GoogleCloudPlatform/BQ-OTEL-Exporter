@@ -450,7 +450,8 @@ func TestLazyCredentialsValidationAndTokenPaths(t *testing.T) {
 		defer metaSrv.Close()
 
 		t.Setenv("HOME", t.TempDir())
-		t.Setenv("APPDATA", "")
+		// An empty APPDATA would point the Windows ADC lookup at the working directory.
+		t.Setenv("APPDATA", t.TempDir())
 		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
 		t.Setenv("GCE_METADATA_HOST", strings.TrimPrefix(metaSrv.URL, "http://"))
 
