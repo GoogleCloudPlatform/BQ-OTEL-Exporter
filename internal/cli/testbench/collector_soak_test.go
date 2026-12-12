@@ -816,6 +816,7 @@ func (s *loopbackLogsOTLPServer) Export(context.Context, plogotlp.ExportRequest)
 	return plogotlp.NewExportResponse(), nil
 }
 
+// Kept serial: asserts wall-clock pacing deadline bounds.
 func TestRateLimitedCollectorWorkerPhaseRespectsDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -2979,8 +2980,9 @@ func (s *recordingLoopbackLogsOTLPServer) Export(_ context.Context, req plogotlp
 	return plogotlp.NewExportResponse(), nil
 }
 
+// Kept serial: asserts real-time >= 500ms pacing spread across a 1s wall-clock
+// window, matching sibling TestRateLimitedCollectorWorkerPhaseRespectsDeadline.
 func TestRateLimitedCollectorWorkerPhaseSpreadsAcrossWorkers(t *testing.T) {
-	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -80500,13 +80502,14 @@ func writeDiagBoundaryChunksWithWriterOpts(t *testing.T, writeFn func([]byte) (i
 		return
 	}
 	const minFillerRun = 256
-	// Keep line breaks, quotes, and key/value delimiters stepped byte-by-byte at all
-	// times; long homogeneous runs (>= minFillerRun) of other bytes including
-	// repeated backslashes or brackets still step leading/trailing edges and all
-	// buffer/line threshold windows at step while striding identical interiors.
+	// Keep line breaks, quotes, key/value delimiters, escapes, brackets/braces,
+	// and PEM/header dashes stepped at step at all times; long homogeneous runs
+	// (>= minFillerRun) of non-structural filler bytes still step leading/trailing
+	// edges and all buffer/line threshold windows at step while striding identical
+	// interiors.
 	isNonStrideable := func(b byte) bool {
 		switch b {
-		case '\n', '\r', '"', ':', '=':
+		case '\n', '\r', '"', ':', '=', '\\', '[', ']', '{', '}', '-':
 			return true
 		default:
 			return false
@@ -80528,7 +80531,6 @@ func writeDiagBoundaryChunksWithWriterOpts(t *testing.T, writeFn func([]byte) (i
 	for off := 0; off < len(payload); {
 		if !isNonStrideable(payload[off]) {
 			if run := repeatedStringByteRunLen(payload[off:]); run >= minFillerRun {
-				runByte := payload[off]
 				runEnd := off + run
 				// Step the leading and trailing edges of identical filler runs on the k*step grid,
 				// plus +-edgeGuard windows around line/buffer thresholds, and stride pure interiors on grid multiples.
@@ -80550,10 +80552,6 @@ func writeDiagBoundaryChunksWithWriterOpts(t *testing.T, writeFn func([]byte) (i
 					lineStart + collectorMaxPendingDiagLineBytes,
 				}
 				stride := stepStride
-				if runByte == '\\' {
-					unit := step * 4
-					stride = max(unit, (strideSize/unit)*unit)
-				}
 				for off < tailGuardStart {
 					stop := tailGuardStart
 					inGuard := false
@@ -80577,10 +80575,6 @@ func writeDiagBoundaryChunksWithWriterOpts(t *testing.T, writeFn func([]byte) (i
 						continue
 					}
 					stopGrid := (stop / step) * step
-					if runByte == '\\' {
-						unit := step * 4
-						stopGrid = off + ((stop-off)/unit)*unit
-					}
 					if stopGrid > off {
 						for off < stopGrid {
 							end := min(stopGrid, off+stride)
@@ -80705,6 +80699,38 @@ func TestOverlongBearerPeriodicCycleSkipLookaheadGuard(t *testing.T) {
 						t.Fatalf("stream(step=%d) missing %q:\n%s", step, keep, got[max(0, len(got)-400):])
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestRepeatedPeriodRunLen(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name   string
+		in     string
+		period int
+		want   int
+	}{
+		{name: "period_zero", in: "aaaaaaaa", period: 0, want: 0},
+		{name: "period_one", in: "aaaaaaaa", period: 1, want: 0},
+		{name: "shorter_than_four_copies", in: "ababab", period: 2, want: 0},
+		{name: "two_copies_with_trailing_bytes", in: "ababxxxx", period: 2, want: 0},
+		{name: "three_copies_with_trailing_bytes", in: "abababxx", period: 2, want: 0},
+		{name: "exact_four_copies", in: "abababab", period: 2, want: 8},
+		{name: "five_copies", in: "ababababab", period: 2, want: 10},
+		{name: "six_copies_plus_mismatch", in: "ababababababxx", period: 2, want: 12},
+		{name: "period3_three_copies", in: strings.Repeat("abc", 3) + "xyz", period: 3, want: 0},
+		{name: "period3_four_copies_plus_partial", in: strings.Repeat("abc", 4) + "ab", period: 3, want: 12},
+		{name: "period4_hundred_copies_plus_partial", in: strings.Repeat("abcd", 100) + "abxx", period: 4, want: 400},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := repeatedPeriodRunLen([]byte(tc.in), tc.period); got != tc.want {
+				t.Errorf("repeatedPeriodRunLen(%q, %d) = %d, want %d", tc.in, tc.period, got, tc.want)
+			}
+			if got := repeatedStringPeriodRunLen(tc.in, tc.period); got != tc.want {
+				t.Errorf("repeatedStringPeriodRunLen(%q, %d) = %d, want %d", tc.in, tc.period, got, tc.want)
 			}
 		})
 	}
