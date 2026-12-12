@@ -5,6 +5,7 @@ package protoenc
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -70,37 +71,74 @@ type decodedWireParity struct {
 	stream *dynamicpb.Message
 }
 
-// decodeWireParity unmarshals dynamicpb, plan, and optional stream wire bytes
-// against md. Unmarshal errors fail immediately because the decoded messages
-// cannot be inspected safely.
-func decodeWireParity(
-	t *testing.T,
+// unmarshalWireParity unmarshals dynamicpb, plan, and (when checkStream is
+// true) stream wire bytes against md. Three-way callers must pass
+// checkStream=true so a nil/empty stream row is still unmarshaled and never
+// silently skipped.
+func unmarshalWireParity(
 	label string,
 	md protoreflect.MessageDescriptor,
 	wantWire, gotPlanWire, gotStreamWire []byte,
-) decodedWireParity {
-	t.Helper()
+	checkStream bool,
+) (decodedWireParity, error) {
 	res := decodedWireParity{
 		want: dynamicpb.NewMessage(md),
 		plan: dynamicpb.NewMessage(md),
 	}
 	if err := proto.Unmarshal(wantWire, res.want); err != nil {
-		t.Fatalf("%s: unmarshal dynamicpb wire: %v", label, err)
+		return decodedWireParity{}, fmt.Errorf("%s: unmarshal dynamicpb wire: %w", label, err)
 	}
 	if err := proto.Unmarshal(gotPlanWire, res.plan); err != nil {
-		t.Fatalf("%s: unmarshal plan wire: %v", label, err)
+		return decodedWireParity{}, fmt.Errorf("%s: unmarshal plan wire: %w", label, err)
 	}
-	if gotStreamWire != nil {
+	if checkStream {
 		res.stream = dynamicpb.NewMessage(md)
 		if err := proto.Unmarshal(gotStreamWire, res.stream); err != nil {
-			t.Fatalf("%s: unmarshal stream wire: %v", label, err)
+			return decodedWireParity{}, fmt.Errorf("%s: unmarshal stream wire: %w", label, err)
 		}
+	}
+	return res, nil
+}
+
+// decodeWireParity unmarshals dynamicpb, plan, and (when checkStream is true)
+// stream wire bytes against md. Unmarshal errors fail immediately because the
+// decoded messages cannot be inspected safely.
+func decodeWireParity(
+	t *testing.T,
+	label string,
+	md protoreflect.MessageDescriptor,
+	wantWire, gotPlanWire, gotStreamWire []byte,
+	checkStream bool,
+) decodedWireParity {
+	t.Helper()
+	res, err := unmarshalWireParity(label, md, wantWire, gotPlanWire, gotStreamWire, checkStream)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return res
 }
 
-// checkWireParity decodes and compares dynamicpb, plan, and optional stream
-// wire encodings, reporting mismatches via t.Errorf with all three messages so
+// compareWireParity compares decoded dynamicpb, plan, and (when checkStream is
+// true) stream messages and returns a formatted diagnostic on mismatch.
+func compareWireParity(label string, decoded decodedWireParity, checkStream bool) (string, bool) {
+	planMatch := proto.Equal(decoded.want, decoded.plan)
+	if !checkStream {
+		if planMatch {
+			return "", true
+		}
+		return fmt.Sprintf("%s: wire parity mismatch (planMatch=%v streamMatch=n/a):\nwant:   %v\nplan:   %v",
+			label, planMatch, decoded.want, decoded.plan), false
+	}
+	streamMatch := decoded.stream != nil && proto.Equal(decoded.want, decoded.stream)
+	if planMatch && streamMatch {
+		return "", true
+	}
+	return fmt.Sprintf("%s: wire parity mismatch (planMatch=%v streamMatch=%v):\nwant:   %v\nplan:   %v\nstream: %v",
+		label, planMatch, streamMatch, decoded.want, decoded.plan, decoded.stream), false
+}
+
+// checkWireParity decodes and compares dynamicpb, plan, and stream wire
+// encodings, reporting mismatches via t.Errorf with all three messages so
 // subsequent per-field assertions still run to pinpoint which case regressed.
 func checkWireParity(
 	t *testing.T,
@@ -109,24 +147,30 @@ func checkWireParity(
 	wantWire, gotPlanWire, gotStreamWire []byte,
 ) decodedWireParity {
 	t.Helper()
-	decoded := decodeWireParity(t, label, md, wantWire, gotPlanWire, gotStreamWire)
-	planMatch := proto.Equal(decoded.want, decoded.plan)
-	streamMatch := decoded.stream == nil || proto.Equal(decoded.want, decoded.stream)
-	if !planMatch || !streamMatch {
-		t.Errorf("%s: wire parity mismatch (planMatch=%v streamMatch=%v):\nwant:   %v\nplan:   %v\nstream: %v",
-			label, planMatch, streamMatch, decoded.want, decoded.plan, decoded.stream)
+	decoded := decodeWireParity(t, label, md, wantWire, gotPlanWire, gotStreamWire, true)
+	if msg, ok := compareWireParity(label, decoded, true); !ok {
+		t.Error(msg)
 	}
 	return decoded
 }
 
+// assertWireParity decodes and compares dynamicpb, plan, and stream wire
+// encodings, failing immediately on any mismatch.
 func assertWireParity(t *testing.T, label string, md protoreflect.MessageDescriptor, wantWire, gotPlanWire, gotStreamWire []byte) {
 	t.Helper()
-	decoded := decodeWireParity(t, label, md, wantWire, gotPlanWire, gotStreamWire)
-	planMatch := proto.Equal(decoded.want, decoded.plan)
-	streamMatch := decoded.stream == nil || proto.Equal(decoded.want, decoded.stream)
-	if !planMatch || !streamMatch {
-		t.Fatalf("%s: wire parity mismatch (planMatch=%v streamMatch=%v):\nwant:   %v\nplan:   %v\nstream: %v",
-			label, planMatch, streamMatch, decoded.want, decoded.plan, decoded.stream)
+	decoded := decodeWireParity(t, label, md, wantWire, gotPlanWire, gotStreamWire, true)
+	if msg, ok := compareWireParity(label, decoded, true); !ok {
+		t.Fatal(msg)
+	}
+}
+
+// assertPlanWireParity decodes and compares dynamicpb and plan wire encodings
+// for tables without a streaming wire encoder (such as otel_quarantine).
+func assertPlanWireParity(t *testing.T, label string, md protoreflect.MessageDescriptor, wantWire, gotPlanWire []byte) {
+	t.Helper()
+	decoded := decodeWireParity(t, label, md, wantWire, gotPlanWire, nil, false)
+	if msg, ok := compareWireParity(label, decoded, false); !ok {
+		t.Fatal(msg)
 	}
 }
 
@@ -456,7 +500,7 @@ func newWireParityCheck(tb testing.TB, limits transform.Limits) func(t *testing.
 		if err != nil {
 			t.Fatalf("quarantine plan Encode: %v", err)
 		}
-		assertWireParity(t, "otel_quarantine", qMD, wantQWire, gotQPlanWire, nil)
+		assertPlanWireParity(t, "otel_quarantine", qMD, wantQWire, gotQPlanWire)
 		return wireParityRejections{spans: sRej, logs: lRej, metrics: mRej}
 	}
 }
@@ -495,6 +539,108 @@ func TestWireEncoderMatchesDynamicPBAtDefaultValueLimit(t *testing.T) {
 					t.Errorf("%s rejection = %+v, want reason %s", signal, r, transform.ReasonValueSize)
 				}
 			}
+		}
+	})
+}
+
+func TestWireParityHelpers(t *testing.T) {
+	metEnc, err := New(schema.MetricsTableSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	metMD := buildDynamicDescriptor(t, metEnc.Descriptor())
+	qEnc, err := New(schema.QuarantineTableSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	qMD := buildDynamicDescriptor(t, qEnc.Descriptor())
+
+	fixed := time.Unix(1_700_000_000, 0).UTC()
+	md := pmetric.NewMetrics()
+	dp := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	dp.SetName("helper.metric")
+	pt := dp.SetEmptyGauge().DataPoints().AppendEmpty()
+	pt.SetTimestamp(pcommon.NewTimestampFromTime(fixed))
+	pt.SetDoubleValue(1.0)
+
+	mRows, mRej := transform.MetricRows(md, transform.Options{
+		Limits:   transform.DefaultLimits(),
+		Now:      func() time.Time { return fixed },
+		Contract: schema.ContractV1Candidate,
+	})
+	if len(mRej) != 0 || len(mRows) != 1 {
+		t.Fatalf("MetricRows = (%d, %+v)", len(mRows), mRej)
+	}
+	wantMWire, err := metEnc.encodeDynamicPB(mRows[0])
+	if err != nil {
+		t.Fatalf("encodeDynamicPB: %v", err)
+	}
+	planMWire, err := metEnc.Encode(mRows[0])
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+
+	t.Run("three_way_unmarshal_fails_cleanly_on_nil_stream_wire", func(t *testing.T) {
+		_, err := unmarshalWireParity("otel_metrics", metMD, wantMWire, planMWire, nil, true)
+		if err == nil {
+			t.Fatal("unmarshalWireParity(checkStream=true, gotStreamWire=nil) succeeded, want stream unmarshal error")
+		}
+		if !strings.Contains(err.Error(), "unmarshal stream wire") {
+			t.Fatalf("error = %q, want substring %q", err.Error(), "unmarshal stream wire")
+		}
+	})
+
+	t.Run("plan_only_unmarshal_and_diagnostic_reports_stream_na", func(t *testing.T) {
+		qRowWant := transform.Row{
+			"ingest_time":   fixed.UnixMicro(),
+			"signal":        schema.SignalLogs,
+			"error_code":    "ROW_ERROR",
+			"error_message": "want",
+		}
+		qRowPlan := transform.Row{
+			"ingest_time":   fixed.UnixMicro(),
+			"signal":        schema.SignalLogs,
+			"error_code":    "ROW_ERROR",
+			"error_message": "plan-diff",
+		}
+		wantQWire, err := qEnc.encodeDynamicPB(qRowWant)
+		if err != nil {
+			t.Fatalf("quarantine want encodeDynamicPB: %v", err)
+		}
+		planQWire, err := qEnc.Encode(qRowPlan)
+		if err != nil {
+			t.Fatalf("quarantine plan Encode: %v", err)
+		}
+		decoded, err := unmarshalWireParity("otel_quarantine", qMD, wantQWire, planQWire, nil, false)
+		if err != nil {
+			t.Fatalf("plan-only unmarshalWireParity: %v", err)
+		}
+		if decoded.stream != nil {
+			t.Fatalf("plan-only decoded.stream = %v, want nil", decoded.stream)
+		}
+		msg, ok := compareWireParity("otel_quarantine", decoded, false)
+		if ok {
+			t.Fatal("compareWireParity(checkStream=false) = ok on mismatched plan, want mismatch")
+		}
+		if !strings.Contains(msg, "planMatch=false streamMatch=n/a") {
+			t.Fatalf("diagnostic = %q, want substring %q", msg, "planMatch=false streamMatch=n/a")
+		}
+		if strings.Contains(msg, "streamMatch=true") {
+			t.Fatalf("diagnostic = %q, must not report streamMatch=true when stream is n/a", msg)
+		}
+	})
+
+	t.Run("three_way_compare_rejects_nil_stream_message", func(t *testing.T) {
+		decoded, err := unmarshalWireParity("otel_metrics", metMD, wantMWire, planMWire, nil, false)
+		if err != nil {
+			t.Fatalf("unmarshalWireParity: %v", err)
+		}
+		msg, ok := compareWireParity("otel_metrics", decoded, true)
+		if ok {
+			t.Fatal("compareWireParity(checkStream=true) = ok with nil stream message, want mismatch")
+		}
+		if !strings.Contains(msg, "planMatch=true streamMatch=false") {
+			t.Fatalf("diagnostic = %q, want substring %q", msg, "planMatch=true streamMatch=false")
 		}
 	})
 }
