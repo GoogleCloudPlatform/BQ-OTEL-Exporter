@@ -70,6 +70,7 @@ var newBlobStore = func(ctx context.Context, opts ...option.ClientOption) (offlo
 type rowAppender interface {
 	Append(ctx context.Context, rows [][]byte) bqi.AppendOutcome
 	Close() error
+	CloseContext(ctx context.Context) error
 }
 
 // rowEncoder serializes one row.
@@ -199,9 +200,63 @@ func newSignalExporter(
 			se.startErr = errors.Join(se.startErr, fmt.Errorf("building redactor: %w", err))
 		} else {
 			se.opts.Redactor = rd
+			if signal == schema.SignalLogs {
+				warnRedactionFallbackCollisions(set.Logger, cfg, rd)
+			}
 		}
 	}
 	return se
+}
+
+// warnRedactionFallbackCollisions logs a startup warning when redaction.blocked_keys
+// masks a built-in fallback log identity attribute while the corresponding
+// explicit logs.*_attribute setting is unset. Config.Validate permits this so
+// existing configs redacting attributes such as log.iostream keep working.
+func warnRedactionFallbackCollisions(logger *zap.Logger, cfg *Config, rd *redact.Redactor) {
+	if logger == nil || cfg == nil || rd == nil || !cfg.Redaction.Enabled {
+		return
+	}
+	for _, check := range []struct {
+		column       string
+		configField  string
+		explicitAttr string
+		fallbacks    []string
+	}{
+		{
+			column:       "insert_id",
+			configField:  "logs.insert_id_attribute",
+			explicitAttr: cfg.Logs.InsertIDAttribute,
+			fallbacks:    transform.DefaultInsertIDAttributes(),
+		},
+		{
+			column:       "log_name",
+			configField:  "logs.log_name_attribute",
+			explicitAttr: cfg.Logs.LogNameAttribute,
+			fallbacks:    transform.DefaultLogNameAttributes(),
+		},
+	} {
+		if check.explicitAttr != "" {
+			continue
+		}
+		var matched []string
+		for _, attr := range check.fallbacks {
+			if rd.KeyBlocked(attr) {
+				matched = append(matched, attr)
+			}
+		}
+		if len(matched) == 0 {
+			continue
+		}
+		logger.Warn(
+			fmt.Sprintf(
+				"redaction.blocked_keys matches built-in fallback %s attribute(s) while %s is unset; matching records will have those attributes masked before %s resolution (configure an explicit %s or narrow redaction.blocked_keys)",
+				check.column, check.configField, check.column, check.configField,
+			),
+			zap.String("column", check.column),
+			zap.String("config_field", check.configField),
+			zap.Strings("matched_attributes", matched),
+		)
+	}
 }
 
 // signalForSchema names the signal an exporter instance serves for the
@@ -740,7 +795,10 @@ func (e *signalExporter) shutdown(ctx context.Context) error {
 	return e.shutdownStatus(ctx, true)
 }
 
-func (e *signalExporter) shutdownStatus(_ context.Context, report bool) error {
+func (e *signalExporter) shutdownStatus(ctx context.Context, report bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if report {
 		componentstatus.ReportStatus(e.host, componentstatus.NewEvent(componentstatus.StatusStopping))
 	}
@@ -749,13 +807,13 @@ func (e *signalExporter) shutdownStatus(_ context.Context, report bool) error {
 	// replayed after restart.
 	var errs []error
 	if e.writer != nil {
-		if err := e.writer.Close(); err != nil {
+		if err := e.writer.CloseContext(ctx); err != nil {
 			errs = append(errs, err)
 		}
 		e.writer = nil
 	}
 	if e.quarantine != nil {
-		if err := e.quarantine.Close(); err != nil {
+		if err := e.quarantine.CloseContext(ctx); err != nil {
 			errs = append(errs, err)
 		}
 		e.quarantine = nil
