@@ -121,18 +121,18 @@ and **All** matches every instance.
 | Metric, without the `otelcol_exporter_bigquery_` prefix | Panels |
 |:---|:---|
 | `acknowledged_rows` | Acknowledged rows per second |
-| `rejected_rows` | Rejected rows per second, by `reason` |
-| `quarantined_rows`, `quarantine_failed_rows` | Quarantined rows per second, by `reason`, and quarantine writes that failed |
+| `rejected_rows` | Rejected rows per second, by `signal` and `reason` |
+| `quarantined_rows`, `quarantine_failed_rows` | Quarantined rows per second, by `signal` and `reason`, and quarantine writes that failed |
 | `redacted_values` | Redacted values per second, by `signal` and `match_type` |
 | `append_result_wait` | p50, p95 and p99 of the wait for an append result |
-| `inflight_requests`, `unresolved_results` | Requests in flight and results not yet resolved |
-| `backpressure_events` | Events per second, by `trigger` (`latency`, `recovery` or `throttle`) |
+| `inflight_requests`, `unresolved_results` | Requests in flight and results not yet resolved, by `signal` and `stream_role` |
+| `backpressure_events` | Events per second, by `signal` and `trigger` (`latency`, `recovery` or `throttle`) |
 | `backpressure_level` | Current level, by `signal` and `table` |
 | `effective_request_bytes` | Current request size limit, by `signal` and `table` |
-| `append_bytes` | Appended bytes per second |
-| `retries` | Retries per second, by `class` |
-| `timeouts_after_dispatch`, `uncertain_ack_replays`, `stream_retirements` | Timeouts, uncertain acknowledgements replayed and retired streams |
-| `offloaded_payloads`, `offloaded_bytes`, `offload_dedup_hits`, `offload_errors` | Offload volume, deduplicated payloads and errors by `class` |
+| `append_bytes` | Appended bytes per second, by `signal` |
+| `retries` | Retries per second, by `signal` and `class` |
+| `timeouts_after_dispatch`, `uncertain_ack_replays`, `stream_retirements` | Timeouts and retired streams by `signal` and `stream_role`, and uncertain acknowledgements replayed by `signal` |
+| `offloaded_payloads`, `offloaded_bytes`, `offload_dedup_hits`, `offload_errors` | Offload volume, deduplicated payloads and errors by `signal` and `class` |
 
 Prometheus can add suffixes to the names that `metadata.yaml` declares: `_total`
 on counters, a unit suffix such as `_bytes` or `_seconds`, `_ratio` on a gauge
