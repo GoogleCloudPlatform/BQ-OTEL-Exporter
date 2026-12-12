@@ -745,12 +745,13 @@ func TestMetricQuarantineRowsHonorsDeadlinePassedBeforeTimerFires(t *testing.T) 
 		t.Fatalf("MetricQuarantineRows called Now() %d times on expired context, want 0 (must short-circuit before newQuarantineRowBuilder)", nowCalls)
 	}
 
-	// 2. Context expiring right inside quarantinedRecord.row() (7 live checks:
-	// top, ResourceMetrics, ScopeMetrics, Metrics, visitMetricPoints, builder.add,
-	// and builder.add loop) still populates REQUIRED error_message.
+	// 2. Context expiring right inside quarantinedRecord.row() (8 live checks:
+	// top, WithBatchUploadCache deadline capture, ResourceMetrics, ScopeMetrics,
+	// Metrics, visitMetricPoints, builder.add, and builder.add loop) still
+	// populates REQUIRED error_message.
 	offloadCalls := 0
 	midRowOpts := Options{
-		Context: newDeadlineStepContext(7),
+		Context: newDeadlineStepContext(8),
 		Limits:  DefaultLimits(),
 		Now:     func() time.Time { return fixedNow },
 		QuarantinePayloadOffloader: func(context.Context, string, []byte) ObjectRef {

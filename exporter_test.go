@@ -5200,20 +5200,20 @@ func TestPushTracesAndLogsPermanentOffloadFailureSkipsQuarantineGCSUpload(t *tes
 				name: "spans",
 				rows: transform.SpanQuarantineRows(td, []transform.QuarantineEntry{{
 					Rejection: transform.Rejection{Index: 0, Reason: transform.ReasonMissingTimestamp, FieldPath: "end_time"},
-				}}, transform.Options{Context: stepCtx(6), Limits: transform.DefaultLimits(), QuarantinePayloadOffloader: nopOffload}),
+				}}, transform.Options{Context: stepCtx(7), Limits: transform.DefaultLimits(), QuarantinePayloadOffloader: nopOffload}),
 			},
 			{
 				name: "logs",
 				rows: transform.LogQuarantineRows(ld, []transform.QuarantineEntry{{
 					Rejection: transform.Rejection{Index: 0, Reason: transform.ReasonRowError},
 					Detail:    "bad field",
-				}}, transform.Options{Context: stepCtx(6), Limits: transform.DefaultLimits(), QuarantinePayloadOffloader: nopOffload}),
+				}}, transform.Options{Context: stepCtx(7), Limits: transform.DefaultLimits(), QuarantinePayloadOffloader: nopOffload}),
 			},
 			{
 				name: "metrics",
 				rows: transform.MetricQuarantineRows(md, []transform.QuarantineEntry{{
 					Rejection: transform.Rejection{Index: 0, Reason: transform.ReasonMissingTimestamp, FieldPath: "timestamp"},
-				}}, transform.Options{Context: stepCtx(7), Limits: transform.DefaultLimits(), QuarantinePayloadOffloader: nopOffload}),
+				}}, transform.Options{Context: stepCtx(8), Limits: transform.DefaultLimits(), QuarantinePayloadOffloader: nopOffload}),
 			},
 		} {
 			if len(tc.rows) != 1 {
