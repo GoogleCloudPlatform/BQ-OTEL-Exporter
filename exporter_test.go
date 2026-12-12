@@ -5026,3 +5026,216 @@ func TestLogsExporterStartupWarnsOnRedactedFallbackIdentityAttrs(t *testing.T) {
 		}
 	})
 }
+
+func TestPushTracesAndLogsPermanentOffloadFailureSkipsQuarantineGCSUpload(t *testing.T) {
+	t.Run("traces", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Quarantine.Enabled = true
+		cfg.Offload.Enabled = true
+		cfg.Offload.Bucket = "broken-offload-bucket"
+		cfg.Offload.MinBytes = 512
+		cfg.Offload.MaxObjectBytes = 64 * 1024 * 1024
+
+		e, err := newTracesExporter(component.TelemetrySettings{
+			Logger:        zap.NewNop(),
+			MeterProvider: noop.NewMeterProvider(),
+		}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var primaryUploads, quarantineUploads atomic.Int32
+		e.offloader.SetStore(funcBlobStore{
+			writeFn: func(_ context.Context, _, object, _ string, _ []byte) (string, error) {
+				if strings.Contains(object, "/quarantine/") {
+					quarantineUploads.Add(1)
+				} else {
+					primaryUploads.Add(1)
+				}
+				return "", &offload.GCSHTTPError{
+					StatusCode: stdhttp.StatusForbidden,
+					Status:     "403 Forbidden",
+					Body:       "caller does not have storage.objects.create",
+				}
+			},
+		})
+		enc, err := protoenc.New(schema.SpansTableSchema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.enc = enc
+		e.writer = &fakeAppender{outcome: bqi.AppendOutcome{}}
+		quarantined, qStream := withQuarantine(t, e.signalExporter, bqi.AppendOutcome{AcknowledgedRows: 2})
+
+		td := newTestTraces(2)
+		spans := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans()
+		for i := range 2 {
+			spans.At(i).Attributes().PutStr("large_attr", fmt.Sprintf("span-%d-%s", i, strings.Repeat("X", 2048)))
+		}
+
+		if err := e.pushTraceData(context.Background(), td); err != nil && !consumererror.IsPermanent(err) {
+			t.Fatalf("pushTraceData returned unexpected retryable error: %v", err)
+		}
+		if primaryUploads.Load() != 2 {
+			t.Fatalf("primary GCS upload calls = %d, want 2", primaryUploads.Load())
+		}
+		if quarantineUploads.Load() != 0 {
+			t.Fatalf("quarantine GCS upload calls = %d, want 0 on ReasonOffloadPermanent", quarantineUploads.Load())
+		}
+		if qStream.gotRows != 2 || len(quarantined.rows) != 2 {
+			t.Fatalf("quarantined rows = %d (stream got %d), want 2", len(quarantined.rows), qStream.gotRows)
+		}
+		for i, row := range quarantined.rows {
+			if row["error_code"] != "OFFLOAD_PERMANENT" {
+				t.Errorf("row[%d] error_code = %v, want OFFLOAD_PERMANENT", i, row["error_code"])
+			}
+			if msg, _ := row["error_message"].(string); msg == "" {
+				t.Errorf("row[%d] missing REQUIRED error_message", i)
+			}
+			if _, hasRef := row["payload_ref"]; hasRef {
+				t.Errorf("row[%d] unexpectedly populated payload_ref", i)
+			}
+		}
+	})
+
+	t.Run("logs", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Quarantine.Enabled = true
+		cfg.Offload.Enabled = true
+		cfg.Offload.Bucket = "broken-offload-bucket"
+		cfg.Offload.MinBytes = 512
+		cfg.Offload.MaxObjectBytes = 64 * 1024 * 1024
+
+		e, err := newLogsExporter(component.TelemetrySettings{
+			Logger:        zap.NewNop(),
+			MeterProvider: noop.NewMeterProvider(),
+		}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var primaryUploads, quarantineUploads atomic.Int32
+		e.offloader.SetStore(funcBlobStore{
+			writeFn: func(_ context.Context, _, object, _ string, _ []byte) (string, error) {
+				if strings.Contains(object, "/quarantine/") {
+					quarantineUploads.Add(1)
+				} else {
+					primaryUploads.Add(1)
+				}
+				return "", &offload.GCSHTTPError{
+					StatusCode: stdhttp.StatusForbidden,
+					Status:     "403 Forbidden",
+					Body:       "caller does not have storage.objects.create",
+				}
+			},
+		})
+		enc, err := protoenc.New(schema.LogsTableSchema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.enc = enc
+		e.writer = &fakeAppender{outcome: bqi.AppendOutcome{}}
+		quarantined, qStream := withQuarantine(t, e.signalExporter, bqi.AppendOutcome{AcknowledgedRows: 2})
+
+		ld := plog.NewLogs()
+		sl := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty()
+		for i := range 2 {
+			lr := sl.LogRecords().AppendEmpty()
+			lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000 + int64(i)))
+			lr.Body().SetStr(fmt.Sprintf("log-%d-%s", i, strings.Repeat("Y", 2048)))
+		}
+
+		if err := e.pushLogData(context.Background(), ld); err != nil && !consumererror.IsPermanent(err) {
+			t.Fatalf("pushLogData returned unexpected retryable error: %v", err)
+		}
+		if primaryUploads.Load() != 2 {
+			t.Fatalf("primary GCS upload calls = %d, want 2", primaryUploads.Load())
+		}
+		if quarantineUploads.Load() != 0 {
+			t.Fatalf("quarantine GCS upload calls = %d, want 0 on ReasonOffloadPermanent", quarantineUploads.Load())
+		}
+		if qStream.gotRows != 2 || len(quarantined.rows) != 2 {
+			t.Fatalf("quarantined rows = %d (stream got %d), want 2", len(quarantined.rows), qStream.gotRows)
+		}
+		for i, row := range quarantined.rows {
+			if row["error_code"] != "OFFLOAD_PERMANENT" {
+				t.Errorf("row[%d] error_code = %v, want OFFLOAD_PERMANENT", i, row["error_code"])
+			}
+			if msg, _ := row["error_message"].(string); msg == "" {
+				t.Errorf("row[%d] missing REQUIRED error_message", i)
+			}
+		}
+	})
+
+	t.Run("expired_context_quarantine_rows_encode_cleanly", func(t *testing.T) {
+		qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		stepCtx := func(liveChecks int32) context.Context {
+			return &stepDeadlineCtx{Context: context.Background(), remaining: liveChecks}
+		}
+		td := newTestTraces(1)
+		td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).SetEndTimestamp(0)
+
+		ld := plog.NewLogs()
+		lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		lr.Body().SetStr("log body")
+
+		md := pmetric.NewMetrics()
+		m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("cpu.util")
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(0)
+
+		nopOffload := func(context.Context, string, []byte) transform.ObjectRef {
+			t.Error("QuarantinePayloadOffloader must not be called after context deadline expires")
+			return transform.ObjectRef{URI: "gs://b/k"}
+		}
+
+		for _, tc := range []struct {
+			name string
+			rows []transform.Row
+		}{
+			{
+				name: "spans",
+				rows: transform.SpanQuarantineRows(td, []transform.QuarantineEntry{{
+					Rejection: transform.Rejection{Index: 0, Reason: transform.ReasonMissingTimestamp, FieldPath: "end_time"},
+				}}, transform.Options{Context: stepCtx(7), Limits: transform.DefaultLimits(), QuarantinePayloadOffloader: nopOffload}),
+			},
+			{
+				name: "logs",
+				rows: transform.LogQuarantineRows(ld, []transform.QuarantineEntry{{
+					Rejection: transform.Rejection{Index: 0, Reason: transform.ReasonRowError},
+					Detail:    "bad field",
+				}}, transform.Options{Context: stepCtx(7), Limits: transform.DefaultLimits(), QuarantinePayloadOffloader: nopOffload}),
+			},
+			{
+				name: "metrics",
+				rows: transform.MetricQuarantineRows(md, []transform.QuarantineEntry{{
+					Rejection: transform.Rejection{Index: 0, Reason: transform.ReasonMissingTimestamp, FieldPath: "timestamp"},
+				}}, transform.Options{Context: stepCtx(8), Limits: transform.DefaultLimits(), QuarantinePayloadOffloader: nopOffload}),
+			},
+		} {
+			if len(tc.rows) != 1 {
+				t.Fatalf("%s: len(rows) = %d, want 1", tc.name, len(tc.rows))
+			}
+			if _, err := qEnc.Encode(tc.rows[0]); err != nil {
+				t.Fatalf("%s: QuarantineTableSchema Encode failed (missing REQUIRED error_message?): %v", tc.name, err)
+			}
+		}
+	})
+}
+
+type stepDeadlineCtx struct {
+	context.Context
+	remaining int32
+}
+
+func (c *stepDeadlineCtx) Deadline() (time.Time, bool) {
+	if atomic.AddInt32(&c.remaining, -1) >= 0 {
+		return time.Now().Add(time.Hour), true
+	}
+	return time.Now().Add(-time.Second), true
+}
+
+func (c *stepDeadlineCtx) Err() error { return nil }

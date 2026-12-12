@@ -2902,3 +2902,195 @@ func TestBatchUploadCacheCreatorDeadlineBounding(t *testing.T) {
 		}
 	})
 }
+
+// deadlineStepContext simulates a context whose deadline expires after a fixed
+// number of Deadline() checks while Err() remains nil (matching Go's
+// time.AfterFunc timer-goroutine scheduling lag under GOMAXPROCS=1).
+type deadlineStepContext struct {
+	context.Context
+	remainingLive atomic.Int32
+}
+
+func newDeadlineStepContext(liveChecks int32) *deadlineStepContext {
+	c := &deadlineStepContext{Context: context.Background()}
+	c.remainingLive.Store(liveChecks)
+	return c
+}
+
+func (c *deadlineStepContext) Deadline() (time.Time, bool) {
+	if c.remainingLive.Add(-1) >= 0 {
+		return time.Now().Add(time.Hour), true
+	}
+	return time.Now().Add(-time.Second), true
+}
+
+func (c *deadlineStepContext) Err() error { return nil }
+
+func TestQuarantineRowPopulatesRequiredErrorMessageOnContextExpiry(t *testing.T) {
+	t.Run("direct_row_early_return_on_expired_context", func(t *testing.T) {
+		var offloadCalls atomic.Int32
+		opts := quarantineOpts()
+		opts.Context = newDeadlineStepContext(0)
+		opts.QuarantinePayloadOffloader = func(context.Context, string, []byte) ObjectRef {
+			offloadCalls.Add(1)
+			return ObjectRef{URI: "gs://bucket/obj"}
+		}
+		rec := quarantinedRecord{
+			signal:  schema.SignalSpans,
+			service: "checkout",
+			traceID: "0102030405060708090a0b0c0d0e0f10",
+			spanID:  "0102030405060708",
+			payload: []byte(`{"resourceSpans":[]}`),
+		}
+		entry := QuarantineEntry{
+			Rejection: Rejection{Index: 0, Reason: ReasonInvalidID, FieldPath: "trace_id"},
+			Detail:    "empty trace_id",
+		}
+		row := rec.row(entry, fixedNow.UnixMicro(), opts)
+		if offloadCalls.Load() != 0 {
+			t.Fatalf("QuarantinePayloadOffloader calls = %d, want 0 after context expiry", offloadCalls.Load())
+		}
+		msg, ok := row["error_message"].(string)
+		if !ok || msg == "" {
+			t.Fatalf("row[\"error_message\"] = %#v, want non-empty string for REQUIRED column", row["error_message"])
+		}
+		if want := "invalid_id: trace_id: empty trace_id"; msg != want {
+			t.Fatalf("row[\"error_message\"] = %q, want %q", msg, want)
+		}
+	})
+
+	t.Run("span_and_log_builders_expire_just_before_offload", func(t *testing.T) {
+		// 7 live checks reach quarantinedRecord.row() after passing top-level,
+		// WithBatchUploadCache deadline capture, resource, scope, record,
+		// builder.add entry, and per-group loop checks.
+		td, span := newTraces()
+		span.SetTraceID(pcommon.NewTraceIDEmpty())
+		var spanOffloads atomic.Int32
+		sOpts := quarantineOpts()
+		sOpts.Context = newDeadlineStepContext(7)
+		sOpts.QuarantinePayloadOffloader = func(context.Context, string, []byte) ObjectRef {
+			spanOffloads.Add(1)
+			return ObjectRef{URI: "gs://bucket/span"}
+		}
+		sRows := SpanQuarantineRows(td, []QuarantineEntry{{
+			Rejection: Rejection{Index: 0, Reason: ReasonInvalidID, FieldPath: "trace_id"},
+		}}, sOpts)
+		if len(sRows) != 1 {
+			t.Fatalf("len(SpanQuarantineRows) = %d, want 1", len(sRows))
+		}
+		if spanOffloads.Load() != 0 {
+			t.Fatalf("span QuarantinePayloadOffloader calls = %d, want 0", spanOffloads.Load())
+		}
+		if msg, ok := sRows[0]["error_message"].(string); !ok || msg == "" {
+			t.Fatalf("span quarantine row missing REQUIRED error_message: %#v", sRows[0]["error_message"])
+		}
+
+		ld := plog.NewLogs()
+		lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		lr.Body().SetStr("quarantined log")
+		var logOffloads atomic.Int32
+		lOpts := quarantineOpts()
+		lOpts.Context = newDeadlineStepContext(7)
+		lOpts.QuarantinePayloadOffloader = func(context.Context, string, []byte) ObjectRef {
+			logOffloads.Add(1)
+			return ObjectRef{URI: "gs://bucket/log"}
+		}
+		lRows := LogQuarantineRows(ld, []QuarantineEntry{{
+			Rejection: Rejection{Index: 0, Reason: ReasonRowError},
+			Detail:    "schema drift",
+		}}, lOpts)
+		if len(lRows) != 1 {
+			t.Fatalf("len(LogQuarantineRows) = %d, want 1", len(lRows))
+		}
+		if logOffloads.Load() != 0 {
+			t.Fatalf("log QuarantinePayloadOffloader calls = %d, want 0", logOffloads.Load())
+		}
+		if msg, ok := lRows[0]["error_message"].(string); !ok || msg == "" {
+			t.Fatalf("log quarantine row missing REQUIRED error_message: %#v", lRows[0]["error_message"])
+		}
+	})
+}
+
+func TestQuarantineRowsSkipsPayloadOffloaderOnPermanentOffloadFailure(t *testing.T) {
+	t.Run("single_inline_permanent_offload_entry", func(t *testing.T) {
+		td, span := newTraces()
+		span.Attributes().PutStr("blob", strings.Repeat("A", 4096))
+		var offloadCalls atomic.Int32
+		opts := quarantineOpts()
+		opts.MaxRowBytes = 2048
+		opts.QuarantinePayloadOffloader = func(context.Context, string, []byte) ObjectRef {
+			offloadCalls.Add(1)
+			return ObjectRef{URI: "gs://broken-bucket/should-not-upload"}
+		}
+		rows := SpanQuarantineRows(td, []QuarantineEntry{{
+			Rejection: Rejection{Index: 0, Reason: ReasonOffloadPermanent},
+			Detail:    "http_403: GCS HTTP 403: access denied",
+		}}, opts)
+		if offloadCalls.Load() != 0 {
+			t.Fatalf("QuarantinePayloadOffloader calls = %d, want 0 for ReasonOffloadPermanent", offloadCalls.Load())
+		}
+		if len(rows) != 1 {
+			t.Fatalf("len(rows) = %d, want 1", len(rows))
+		}
+		if rows[0]["error_code"] != "OFFLOAD_PERMANENT" {
+			t.Errorf("error_code = %v, want OFFLOAD_PERMANENT", rows[0]["error_code"])
+		}
+		if _, hasRef := rows[0]["payload_ref"]; hasRef {
+			t.Errorf("unexpected payload_ref on ReasonOffloadPermanent row: %v", rows[0]["payload_ref"])
+		}
+		msg, _ := rows[0]["error_message"].(string)
+		if !strings.Contains(msg, "offload_permanent") || !strings.Contains(msg, "raw_payload truncated") {
+			t.Errorf("error_message = %q, want offload_permanent and truncation note", msg)
+		}
+		if raw, _ := rows[0]["raw_payload"].(string); raw == "" || len(raw) > opts.MaxRowBytes {
+			t.Errorf("len(raw_payload) = %d, want non-empty and <= %d", len(raw), opts.MaxRowBytes)
+		}
+	})
+
+	t.Run("multi_entry_oversize_batch_and_mixed_reasons", func(t *testing.T) {
+		// 3 records where records 0 and 1 failed with ReasonOffloadPermanent
+		// (payload > inlineLimit so deferred worker pool would normally fire)
+		// while record 2 failed with ReasonInvalidID (eligible for offload).
+		ld := plog.NewLogs()
+		sl := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty()
+		for i := range 3 {
+			lr := sl.LogRecords().AppendEmpty()
+			lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000 + int64(i)))
+			lr.Body().SetStr(fmt.Sprintf("rec-%d-%s", i, strings.Repeat("B", 4096)))
+		}
+		var offloadedPayloads []string
+		opts := quarantineOpts()
+		opts.MaxRowBytes = 2048 // inlineLimit = 1024 < 4096 payload, and numEntries = 3 -> b.conc > 1
+		opts.QuarantinePayloadOffloader = func(_ context.Context, _ string, payload []byte) ObjectRef {
+			offloadedPayloads = append(offloadedPayloads, string(payload))
+			return ObjectRef{URI: "gs://healthy-for-rec2/obj"}
+		}
+		entries := []QuarantineEntry{
+			{Rejection: Rejection{Index: 0, Reason: ReasonOffloadPermanent}, Detail: "http_403: access denied"},
+			{Rejection: Rejection{Index: 1, Reason: ReasonOffloadPermanent}, Detail: "http_403: access denied"},
+			{Rejection: Rejection{Index: 2, Reason: ReasonRowError}, Detail: "row error"},
+		}
+		rows := LogQuarantineRows(ld, entries, opts)
+		if len(rows) != 3 {
+			t.Fatalf("len(rows) = %d, want 3", len(rows))
+		}
+		if len(offloadedPayloads) != 1 || !strings.Contains(offloadedPayloads[0], "rec-2-") {
+			t.Fatalf("QuarantinePayloadOffloader called %d times, want 1 call strictly for non-offload-permanent rec-2", len(offloadedPayloads))
+		}
+		for i := range 2 {
+			if rows[i]["error_code"] != "OFFLOAD_PERMANENT" {
+				t.Errorf("rows[%d] error_code = %v, want OFFLOAD_PERMANENT", i, rows[i]["error_code"])
+			}
+			if _, hasRef := rows[i]["payload_ref"]; hasRef {
+				t.Errorf("rows[%d] unexpectedly set payload_ref: %v", i, rows[i]["payload_ref"])
+			}
+			if msg, _ := rows[i]["error_message"].(string); msg == "" {
+				t.Errorf("rows[%d] missing REQUIRED error_message", i)
+			}
+		}
+		if _, hasRef := rows[2]["payload_ref"]; !hasRef {
+			t.Errorf("rows[2] (ReasonRowError) expected offloaded payload_ref")
+		}
+	})
+}
