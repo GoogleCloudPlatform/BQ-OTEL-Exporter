@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -498,6 +499,397 @@ func TestBatchUploadCacheWaiterCancellationDoesNotFailFollowers(t *testing.T) {
 	}
 }
 
+type blockingMetaStore struct {
+	uploads atomic.Int32
+	writeFn func(ctx context.Context, bucket, object, contentType string, data []byte) (ObjectMetadata, error)
+}
+
+func (s *blockingMetaStore) WriteObject(ctx context.Context, bucket, object, contentType string, data []byte) (string, error) {
+	meta, err := s.WriteObjectWithMetadata(ctx, bucket, object, contentType, data)
+	return meta.Version, err
+}
+
+func (s *blockingMetaStore) WriteObjectWithMetadata(ctx context.Context, bucket, object, contentType string, data []byte) (ObjectMetadata, error) {
+	s.uploads.Add(1)
+	return s.writeFn(ctx, bucket, object, contentType, data)
+}
+
+func TestBatchUploadCacheWaiterTightDeadlineDoesNotFailFollowers(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	t.Cleanup(unblock)
+	var leaderDeadline atomic.Value
+	store := &blockingMetaStore{
+		writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+			if dl, ok := ctx.Deadline(); ok {
+				leaderDeadline.Store(dl)
+			}
+			close(started)
+			select {
+			case <-release:
+				return ObjectMetadata{
+					Version:       "gen-meta-42",
+					UpdatedMicros: 1700000000123456,
+				}, nil
+			case <-ctx.Done():
+				return ObjectMetadata{}, ctx.Err()
+			}
+		},
+	}
+
+	off, err := New(store, Options{
+		Bucket:         "shared-bucket",
+		MinBytes:       16,
+		MaxObjectBytes: 8192,
+		Timeout:        2 * time.Second,
+		Now:            func() time.Time { return fixedOffloadTime },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sharedCtx := transform.WithBatchUploadCache(context.Background())
+	waiter1Ctx, cancel1 := context.WithTimeout(sharedCtx, 100*time.Millisecond)
+	defer cancel1()
+	waiter1DL, _ := waiter1Ctx.Deadline()
+
+	waiter2Ctx, cancel2 := context.WithTimeout(sharedCtx, 2*time.Second)
+	defer cancel2()
+
+	payload := strings.Repeat("Q", 128)
+	errCh1 := make(chan error, 1)
+	go func() {
+		sp := ptrace.NewSpan()
+		sp.Attributes().PutStr("k", payload)
+		_, err := off.OffloadSpan(waiter1Ctx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+		errCh1 <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("leader upload did not start")
+	}
+
+	type waiter2Res struct {
+		refs []transform.PayloadRef
+		err  error
+	}
+	resCh2 := make(chan waiter2Res, 1)
+	go func() {
+		sp := ptrace.NewSpan()
+		sp.Attributes().PutStr("k", payload)
+		refs, err := off.OffloadSpan(waiter2Ctx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+		resCh2 <- waiter2Res{refs: refs, err: err}
+	}()
+
+	// Wait for waiter 1's tight 100ms deadline to expire while the shared upload
+	// is still blocked in flight.
+	select {
+	case err1 := <-errCh1:
+		if !errors.Is(err1, context.DeadlineExceeded) {
+			t.Fatalf("waiter1 error = %v, want context.DeadlineExceeded", err1)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter1 did not time out on its 100ms deadline")
+	}
+
+	gotDL, ok := leaderDeadline.Load().(time.Time)
+	if !ok || !gotDL.After(waiter1DL.Add(500*time.Millisecond)) {
+		t.Fatalf("leader upload deadline = %v (ok=%v), want decoupled from waiter1 deadline %v", gotDL, ok, waiter1DL)
+	}
+
+	// Simulate an upload completing after waiter 1 has already timed out.
+	unblock()
+
+	select {
+	case res2 := <-resCh2:
+		if res2.err != nil {
+			t.Fatalf("waiter2 error = %v, want nil", res2.err)
+		}
+		if len(res2.refs) != 1 {
+			t.Fatalf("waiter2 refs len = %d, want 1", len(res2.refs))
+		}
+		if res2.refs[0].ObjectRef.Version != "gen-meta-42" || !strings.Contains(res2.refs[0].ObjectRef.Details, `"updated":1700000000123456`) {
+			t.Fatalf("waiter2 ref = %+v, want Version=gen-meta-42 and updated=1700000000123456 in Details", res2.refs[0])
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter2 did not receive completed upload result")
+	}
+
+	if got := store.uploads.Load(); got != 1 {
+		t.Fatalf("store uploads = %d, want 1", got)
+	}
+}
+
+func TestOffloaderUploadDeadlineBounds(t *testing.T) {
+	t.Run("shared_leader_still_bounded_by_offloader_timeout", func(t *testing.T) {
+		store := &blockingMetaStore{
+			writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+				<-ctx.Done()
+				return ObjectMetadata{}, ctx.Err()
+			},
+		}
+		off, err := New(store, Options{
+			Bucket:         "shared-bucket",
+			MinBytes:       16,
+			MaxObjectBytes: 8192,
+			Timeout:        50 * time.Millisecond,
+			Now:            func() time.Time { return fixedOffloadTime },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sharedCtx := transform.WithBatchUploadCache(context.Background())
+		ctx, cancel := context.WithTimeout(sharedCtx, 2*time.Second)
+		defer cancel()
+
+		sp := ptrace.NewSpan()
+		sp.Attributes().PutStr("k", strings.Repeat("T", 128))
+		start := time.Now()
+		_, err = off.OffloadSpan(ctx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("OffloadSpan() = %v, want context.DeadlineExceeded from o.timeout", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("OffloadSpan() took %v, expected prompt o.timeout expiry", elapsed)
+		}
+	})
+
+	t.Run("unshared_upload_still_respects_caller_tighter_deadline", func(t *testing.T) {
+		store := &blockingMetaStore{
+			writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+				<-ctx.Done()
+				return ObjectMetadata{}, ctx.Err()
+			},
+		}
+		off, err := New(store, Options{
+			Bucket:         "shared-bucket",
+			MinBytes:       16,
+			MaxObjectBytes: 8192,
+			Timeout:        2 * time.Second,
+			Now:            func() time.Time { return fixedOffloadTime },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Direct upload without BatchUploadCache passes caller ctx as leaderCtx.
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		_, err = off.upload(ctx, "spans", "text/plain", []byte(strings.Repeat("U", 128)), "k", "")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("upload() = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("upload() took %v, expected prompt 50ms caller deadline", elapsed)
+		}
+		if got := store.uploads.Load(); got != 1 {
+			t.Fatalf("store uploads = %d, want 1 (caller deadline should abort inside WriteObjectWithMetadata)", got)
+		}
+	})
+
+	t.Run("zero_timeout_struct_falls_back_to_defaultTimeout", func(t *testing.T) {
+		var sawDeadline time.Time
+		store := &blockingMetaStore{
+			writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+				sawDeadline, _ = ctx.Deadline()
+				return ObjectMetadata{Version: "v1"}, nil
+			},
+		}
+		off := &Offloader{
+			store:          store,
+			bucket:         "shared-bucket",
+			minBytes:       16,
+			maxObjectBytes: 8192,
+			maxConcurrency: 1,
+			cache:          newGenerationCache(16),
+			timeout:        0,
+			now:            func() time.Time { return fixedOffloadTime },
+		}
+		ctx := transform.WithBatchUploadCache(context.Background())
+		if _, err := off.upload(ctx, "spans", "text/plain", []byte(strings.Repeat("D", 128)), "k", ""); err != nil {
+			t.Fatalf("upload() with zero timeout failed: %v", err)
+		}
+		remaining := time.Until(sawDeadline)
+		if remaining < defaultTimeout-2*time.Second || remaining > defaultTimeout+time.Second {
+			t.Fatalf("leader deadline remaining = %v, want near defaultTimeout (%v)", remaining, defaultTimeout)
+		}
+	})
+
+	t.Run("exported_apis_honor_caller_deadline_and_release_semaphore", func(t *testing.T) {
+		type apiCase struct {
+			name string
+			run  func(ctx context.Context, off *Offloader) error
+		}
+		cases := []apiCase{
+			{
+				name: "OffloadSpan_single_candidate",
+				run: func(ctx context.Context, off *Offloader) error {
+					sp := ptrace.NewSpan()
+					sp.Attributes().PutStr("k", strings.Repeat("A", 128))
+					_, err := off.OffloadSpan(ctx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+					return err
+				},
+			},
+			{
+				name: "OffloadSpan_multi_candidate",
+				run: func(ctx context.Context, off *Offloader) error {
+					sp := ptrace.NewSpan()
+					sp.Attributes().PutStr("k1", strings.Repeat("B", 128))
+					sp.Attributes().PutStr("k2", strings.Repeat("C", 128))
+					_, err := off.OffloadSpan(ctx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+					return err
+				},
+			},
+			{
+				name: "OffloadLog_single_candidate",
+				run: func(ctx context.Context, off *Offloader) error {
+					lr := plog.NewLogRecord()
+					lr.Body().SetStr(strings.Repeat("D", 128))
+					_, err := off.OffloadLog(ctx, lr, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+					return err
+				},
+			},
+			{
+				name: "OffloadLog_multi_candidate",
+				run: func(ctx context.Context, off *Offloader) error {
+					lr := plog.NewLogRecord()
+					lr.Body().SetStr(strings.Repeat("E", 128))
+					lr.Attributes().PutStr("extra", strings.Repeat("F", 128))
+					_, err := off.OffloadLog(ctx, lr, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+					return err
+				},
+			},
+			{
+				name: "OffloadQuarantine",
+				run: func(ctx context.Context, off *Offloader) error {
+					ref := off.OffloadQuarantine(ctx, "spans", []byte(strings.Repeat("G", 128)))
+					if ref.URI != "" {
+						return fmt.Errorf("unexpected quarantine URI %q", ref.URI)
+					}
+					return context.DeadlineExceeded
+				},
+			},
+			{
+				name: "per_batch_WithBatchUploadCache",
+				run: func(ctx context.Context, off *Offloader) error {
+					batchCtx := transform.WithBatchUploadCache(ctx)
+					sp := ptrace.NewSpan()
+					sp.Attributes().PutStr("k", strings.Repeat("H", 128))
+					_, err := off.OffloadSpan(batchCtx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+					return err
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var blockFirst atomic.Bool
+				blockFirst.Store(true)
+				storeAborted := make(chan error, 4)
+
+				store := &blockingMetaStore{
+					writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+						if blockFirst.Load() {
+							<-ctx.Done()
+							storeAborted <- ctx.Err()
+							return ObjectMetadata{}, ctx.Err()
+						}
+						return ObjectMetadata{Version: "recovered-gen"}, nil
+					},
+				}
+				off, err := New(store, Options{
+					Bucket:         "shared-bucket",
+					MinBytes:       16,
+					MaxObjectBytes: 8192,
+					MaxConcurrency: 1, // Single semaphore slot: proves zero starvation on follow-up!
+					Timeout:        10 * time.Second,
+					Now:            func() time.Time { return fixedOffloadTime },
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				tightCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				defer cancel()
+
+				start := time.Now()
+				err = tc.run(tightCtx, off)
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("%s error = %v, want context.DeadlineExceeded", tc.name, err)
+				}
+				if elapsed := time.Since(start); elapsed > time.Second {
+					t.Fatalf("%s took %v, expected prompt ~50ms expiry", tc.name, elapsed)
+				}
+
+				// The underlying store upload must abort promptly at the caller's ~50ms
+				// deadline rather than running for the full 10s offload timeout.
+				select {
+				case storeErr := <-storeAborted:
+					if !errors.Is(storeErr, context.DeadlineExceeded) {
+						t.Fatalf("store ctx err = %v, want context.DeadlineExceeded", storeErr)
+					}
+				case <-time.After(time.Second):
+					t.Fatalf("%s left store upload running past caller 50ms deadline (semaphore starvation)", tc.name)
+				}
+
+				// Immediately run a follow-up upload on the single-slot semaphore.
+				// If the timed-out leader had held o.sem for 10s, this would time out.
+				blockFirst.Store(false)
+				followCtx, followCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				defer followCancel()
+				sp2 := ptrace.NewSpan()
+				sp2.Attributes().PutStr("next", strings.Repeat("Z", 128))
+				refs, err := off.OffloadSpan(followCtx, sp2, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+				if err != nil || len(refs) != 1 || refs[0].ObjectRef.Version != "recovered-gen" {
+					t.Fatalf("follow-up OffloadSpan after timed-out %s = (%+v, %v), want immediate recovery", tc.name, refs, err)
+				}
+			})
+		}
+	})
+
+	t.Run("content_type_fallback_respects_caller_deadline_before_second_upload", func(t *testing.T) {
+		store := &blockingMetaStore{
+			writeFn: func(_ context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+				// First attempt takes longer than the caller's deadline and then
+				// returns errObjectContentTypeMismatch, which would trigger a
+				// second (.txt) upload if the loop did not re-check ctx.
+				time.Sleep(80 * time.Millisecond)
+				return ObjectMetadata{}, errObjectContentTypeMismatch
+			},
+		}
+		off, err := New(store, Options{
+			Bucket:         "shared-bucket",
+			MinBytes:       16,
+			MaxObjectBytes: 8192,
+			Timeout:        2 * time.Second,
+			Now:            func() time.Time { return fixedOffloadTime },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+
+		sp := ptrace.NewSpan()
+		sp.Attributes().PutStr("k", strings.Repeat("F", 128))
+		_, err = off.OffloadSpan(ctx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("OffloadSpan() error = %v, want context.DeadlineExceeded", err)
+		}
+		if got := store.uploads.Load(); got != 1 {
+			t.Fatalf("store uploads = %d, want 1 (must not start .txt fallback after caller deadline expired)", got)
+		}
+	})
+}
+
 func TestGCSHTTPErrorAndClassifyOffloadError(t *testing.T) {
 	cases := []struct {
 		err      error
@@ -505,7 +897,7 @@ func TestGCSHTTPErrorAndClassifyOffloadError(t *testing.T) {
 		wantPerm bool
 	}{
 		{&GCSHTTPError{StatusCode: http.StatusBadRequest, Status: "400 Bad Request"}, "http_400", true},
-		{&GCSHTTPError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"}, "http_401", true},
+		{&GCSHTTPError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"}, "http_401", false},
 		{&GCSHTTPError{StatusCode: http.StatusForbidden, Status: "403 Forbidden", Body: "access denied"}, "http_403", true},
 		{&GCSHTTPError{StatusCode: http.StatusNotFound, Status: "404 Not Found"}, "http_404", true},
 		{&GCSHTTPError{StatusCode: http.StatusRequestTimeout, Status: "408 Request Timeout"}, "http_408", false},
@@ -1589,5 +1981,408 @@ func TestOffloadTrackedMutatedFlagsAndEligibility(t *testing.T) {
 	}
 	if !srep.Mutated || !srep.ResourceMutated || !srep.ScopeMutated || len(srep.Refs) != 2 {
 		t.Fatalf("OffloadSpanTracked(res+scope) = %+v, want all true and 2 refs", srep)
+	}
+}
+
+func buildLargeCMEKGCSObjectJSON(generation, updated, md5B64, contentType string, size int, padBytes int) string {
+	// Place large CMEK, ACL, and custom metadata fields ahead of generation,
+	// updated, md5Hash, size, and contentType so those fields sit well past
+	// 8 KiB (and the historical 4,096-byte truncation boundary).
+	padding := strings.Repeat("k", padBytes)
+	return fmt.Sprintf(
+		`{"kind":"storage#object","kmsKeyName":"projects/p/locations/us/keyRings/kr/cryptoKeys/ck/cryptoKeyVersions/1","metadata":{"cmek_audit_blob":%q},"size":"%d","contentType":%q,"generation":%q,"updated":%q,"md5Hash":%q}`,
+		padding, size, contentType, generation, updated, md5B64,
+	)
+}
+
+func TestGCSBlobStoreLargeCMEKResponsesAndFieldsProjection(t *testing.T) {
+	const (
+		bucket            = "cmek-bucket"
+		objectPath        = "otel-offload/spans/2026-10-11/abc/def"
+		wantGeneration    = "1733915400123456"
+		wantUpdatedRFC339 = "2026-12-11T10:30:00.654321Z"
+		wantFields        = "generation,updated,md5Hash,size,contentType"
+	)
+	wantUpdatedTS, err := time.Parse(time.RFC3339Nano, wantUpdatedRFC339)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantUpdatedMicros := wantUpdatedTS.UnixMicro()
+
+	payload := []byte(strings.Repeat("C", 96))
+	md5Sum := md5.Sum(payload)
+	wantMD5Hex := hex.EncodeToString(md5Sum[:])
+	wantMD5B64 := base64.StdEncoding.EncodeToString(md5Sum[:])
+
+	largeBody := buildLargeCMEKGCSObjectJSON(
+		wantGeneration, wantUpdatedRFC339, wantMD5B64,
+		"text/plain; charset=utf-8", len(payload), 10*1024,
+	)
+	if len(largeBody) <= 8*1024 {
+		t.Fatalf("largeBody len = %d, want > 8192", len(largeBody))
+	}
+
+	t.Run("200 upload >8KiB CMEK JSON preserves metadata and sends fields query", func(t *testing.T) {
+		var gotFields, gotBaseParam, gotEscapedPath string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/proxy/upload/storage/v1/b/"+bucket+"/o" {
+				gotFields = r.URL.Query().Get("fields")
+				gotBaseParam = r.URL.Query().Get("trace")
+				gotEscapedPath = r.URL.EscapedPath()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, largeBody)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		store, err := NewGCSBlobStore(
+			context.Background(),
+			option.WithEndpoint(srv.URL+"/proxy?trace=1"),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+		defer func() { _ = store.Close() }()
+
+		meta, err := store.WriteObjectWithMetadata(context.Background(), bucket, objectPath, "text/plain; charset=utf-8", payload)
+		if err != nil {
+			t.Fatalf("WriteObjectWithMetadata() error = %v", err)
+		}
+		if gotFields != wantFields {
+			t.Errorf("upload query fields = %q, want %q", gotFields, wantFields)
+		}
+		if gotBaseParam != "1" {
+			t.Errorf("preserved base query param trace = %q, want 1", gotBaseParam)
+		}
+		if gotEscapedPath != "/proxy/upload/storage/v1/b/"+bucket+"/o" {
+			t.Errorf("escaped upload path = %q", gotEscapedPath)
+		}
+		if meta.Version != wantGeneration || meta.UpdatedMicros != wantUpdatedMicros || meta.MD5Hex != wantMD5Hex {
+			t.Errorf("meta = %+v, want Version=%q UpdatedMicros=%d MD5Hex=%q",
+				meta, wantGeneration, wantUpdatedMicros, wantMD5Hex)
+		}
+
+		// End-to-end Offloader check: ObjectRef.Version and gcs_metadata.updated
+		// must survive >8 KiB CMEK upload responses.
+		off, err := New(store, Options{
+			Bucket:         bucket,
+			MinBytes:       16,
+			MaxObjectBytes: 512,
+			Now:            func() time.Time { return fixedOffloadTime },
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		sp := ptrace.NewSpan()
+		sp.Attributes().PutStr("prompt", string(payload))
+		refs, err := off.OffloadSpan(context.Background(), sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+		if err != nil || len(refs) != 1 {
+			t.Fatalf("OffloadSpan() = (%+v, %v), want 1 ref", refs, err)
+		}
+		if refs[0].ObjectRef.Version != wantGeneration {
+			t.Errorf("ObjectRef.Version = %q, want %q", refs[0].ObjectRef.Version, wantGeneration)
+		}
+	})
+
+	t.Run("200 upload >8KiB CMEK JSON catches corrupt md5Hash past 4KiB boundary", func(t *testing.T) {
+		badSum := md5.Sum([]byte("corrupted-bytes"))
+		badMD5B64 := base64.StdEncoding.EncodeToString(badSum[:])
+		corruptLargeBody := buildLargeCMEKGCSObjectJSON(
+			wantGeneration, wantUpdatedRFC339, badMD5B64,
+			"text/plain; charset=utf-8", len(payload), 10*1024,
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, corruptLargeBody)
+		}))
+		defer srv.Close()
+
+		store, err := NewGCSBlobStore(
+			context.Background(),
+			option.WithEndpoint(srv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+		defer func() { _ = store.Close() }()
+
+		off, err := New(store, Options{
+			Bucket:         bucket,
+			MinBytes:       16,
+			MaxObjectBytes: 512,
+			Now:            func() time.Time { return fixedOffloadTime },
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		sp := ptrace.NewSpan()
+		sp.Attributes().PutStr("prompt", string(payload))
+		_, err = off.OffloadSpan(context.Background(), sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+		var md5Err *ObjectMD5MismatchError
+		if !errors.As(err, &md5Err) {
+			t.Fatalf("OffloadSpan() error = %v, want *ObjectMD5MismatchError for >8KiB corrupt MD5", err)
+		}
+	})
+
+	t.Run("412 dedup >8KiB CMEK metadata GET preserves metadata and sends fields query", func(t *testing.T) {
+		var gotUploadFields, gotMetaFields, gotMetaEscapedPath string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/upload/storage/v1/b/"+bucket+"/o":
+				gotUploadFields = r.URL.Query().Get("fields")
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_, _ = io.WriteString(w, `{"error":{"code":412,"message":"Precondition Failed"}}`)
+			case r.Method == http.MethodGet && r.URL.Path == "/storage/v1/b/"+bucket+"/o/"+objectPath:
+				gotMetaFields = r.URL.Query().Get("fields")
+				gotMetaEscapedPath = r.URL.EscapedPath()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, largeBody)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		store, err := NewGCSBlobStore(
+			context.Background(),
+			option.WithEndpoint(srv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+		defer func() { _ = store.Close() }()
+
+		meta, err := store.WriteObjectWithMetadata(context.Background(), bucket, objectPath, "text/plain; charset=utf-8", payload)
+		if err != nil {
+			t.Fatalf("WriteObjectWithMetadata() on 412 error = %v", err)
+		}
+		if gotUploadFields != wantFields {
+			t.Errorf("upload query fields = %q, want %q", gotUploadFields, wantFields)
+		}
+		if gotMetaFields != wantFields {
+			t.Errorf("metadata GET query fields = %q, want %q", gotMetaFields, wantFields)
+		}
+		wantEscaped := "/storage/v1/b/" + bucket + "/o/otel-offload%2Fspans%2F2026-10-11%2Fabc%2Fdef"
+		if gotMetaEscapedPath != wantEscaped {
+			t.Errorf("metadata GET EscapedPath = %q, want %q", gotMetaEscapedPath, wantEscaped)
+		}
+		if meta.Version != wantGeneration || meta.UpdatedMicros != wantUpdatedMicros || meta.MD5Hex != wantMD5Hex {
+			t.Errorf("412 meta = %+v, want Version=%q UpdatedMicros=%d MD5Hex=%q",
+				meta, wantGeneration, wantUpdatedMicros, wantMD5Hex)
+		}
+	})
+}
+
+func TestGCSBlobStoreMalformedAndOversized2xxResponsesReturnErrors(t *testing.T) {
+	const bucket = "malformed-bucket"
+	payload := []byte(strings.Repeat("E", 64))
+	md5Sum := md5.Sum(payload)
+	md5B64 := base64.StdEncoding.EncodeToString(md5Sum[:])
+
+	oversizedJSON := buildLargeCMEKGCSObjectJSON("111", "2026-12-11T00:00:00Z", md5B64, "text/plain", len(payload), 70*1024)
+	trailingOversizedJSON := `{"generation":"111"}` + strings.Repeat(" ", 70*1024)
+
+	for _, tc := range []struct {
+		name       string
+		statusCode int
+		uploadBody string
+		metaBody   string
+		wantSubstr string
+	}{
+		{
+			name:       "malformed 200 JSON object",
+			statusCode: http.StatusOK,
+			uploadBody: `{"generation":"123"`,
+			wantSubstr: "decoding GCS upload response",
+		},
+		{
+			name:       "empty 200 body",
+			statusCode: http.StatusOK,
+			uploadBody: "",
+			wantSubstr: "decoding GCS upload response",
+		},
+		{
+			name:       "200 JSON exceeding 64KiB cap",
+			statusCode: http.StatusOK,
+			uploadBody: oversizedJSON,
+			wantSubstr: "65536",
+		},
+		{
+			name:       "200 valid prefix with trailing whitespace exceeding 64KiB cap",
+			statusCode: http.StatusOK,
+			uploadBody: trailingOversizedJSON,
+			wantSubstr: "65536",
+		},
+		{
+			name:       "412 metadata GET exceeding 64KiB cap",
+			statusCode: http.StatusPreconditionFailed,
+			uploadBody: `{"error":{"code":412}}`,
+			metaBody:   oversizedJSON,
+			wantSubstr: "65536",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodPost:
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.statusCode)
+					_, _ = io.WriteString(w, tc.uploadBody)
+				case http.MethodGet:
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, tc.metaBody)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			store, err := NewGCSBlobStore(
+				context.Background(),
+				option.WithEndpoint(srv.URL),
+				option.WithoutAuthentication(),
+			)
+			if err != nil {
+				t.Fatalf("NewGCSBlobStore() error = %v", err)
+			}
+			defer func() { _ = store.Close() }()
+
+			meta, err := store.WriteObjectWithMetadata(context.Background(), bucket, "obj", "text/plain", payload)
+			if err == nil {
+				t.Fatalf("WriteObjectWithMetadata() succeeded with meta=%+v, want error containing %q", meta, tc.wantSubstr)
+			}
+			if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Errorf("error = %q, want substring %q", err.Error(), tc.wantSubstr)
+			}
+			if code, perm := ClassifyOffloadError(err); code != "unknown" || perm {
+				t.Errorf("ClassifyOffloadError(%v) = (%q, %v), want (\"unknown\", false)", err, code, perm)
+			}
+		})
+	}
+}
+
+func TestGCSBlobStoreKeepAliveConnectionReuse(t *testing.T) {
+	const bucket = "keepalive-bucket"
+	payload := []byte(strings.Repeat("K", 64))
+	md5Sum := md5.Sum(payload)
+	wantMD5Hex := hex.EncodeToString(md5Sum[:])
+	wantMD5B64 := base64.StdEncoding.EncodeToString(md5Sum[:])
+	const wantUpdated = "2026-12-11T11:00:00.500000Z"
+
+	largeValidWithTrailing := buildLargeCMEKGCSObjectJSON(
+		"555", wantUpdated, wantMD5B64, "text/plain", len(payload), 10*1024,
+	) + "\n" + strings.Repeat(" ", 4096) + "\n"
+
+	var (
+		newConns    atomic.Int32
+		reqCount    atomic.Int32
+		mu          sync.Mutex
+		remoteAddrs = map[string]struct{}{}
+	)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		remoteAddrs[r.RemoteAddr] = struct{}{}
+		mu.Unlock()
+
+		n := reqCount.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch n {
+		case 1:
+			// 1. 200 OK >8 KiB CMEK JSON with trailing whitespace/newlines.
+			_, _ = io.WriteString(w, largeValidWithTrailing)
+		case 2:
+			// 2. 412 Precondition Failed with >64 KiB body (70 KiB) requiring residual drain before GET.
+			w.WriteHeader(http.StatusPreconditionFailed)
+			_, _ = io.WriteString(w, `{"error":"precondition`+strings.Repeat("x", 70*1024)+`"}`)
+		case 3:
+			// 3. Follow-up metadata GET after 412 with >8 KiB CMEK JSON + trailing whitespace.
+			_, _ = io.WriteString(w, largeValidWithTrailing)
+		case 4:
+			// 4. Non-2xx 503 error response with 8 KiB body.
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":"unavailable`+strings.Repeat("u", 8*1024)+`"}`)
+		case 5:
+			// 5. >64 KiB (70 KiB) 200 OK response (rejected cleanly while draining residual 6 KiB).
+			_, _ = io.WriteString(w, buildLargeCMEKGCSObjectJSON("999", wantUpdated, wantMD5B64, "text/plain", len(payload), 70*1024))
+		case 6:
+			// 6. Subsequent valid 200 OK upload reusing the exact same TCP connection.
+			_, _ = io.WriteString(w, largeValidWithTrailing)
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	store, err := NewGCSBlobStore(
+		context.Background(),
+		option.WithEndpoint(srv.URL),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatalf("NewGCSBlobStore() error = %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	// Call 1: 200 OK with >8 KiB JSON + trailing bytes.
+	meta1, err := store.WriteObjectWithMetadata(context.Background(), bucket, "obj-1", "text/plain", payload)
+	if err != nil {
+		t.Fatalf("upload 1 error = %v", err)
+	}
+	if meta1.Version != "555" || meta1.MD5Hex != wantMD5Hex {
+		t.Fatalf("upload 1 meta = %+v, want Version=555 MD5Hex=%s", meta1, wantMD5Hex)
+	}
+
+	// Call 2 (requests 2 & 3): 412 with 70 KiB error body -> GET 200 with >8 KiB JSON + trailing bytes.
+	meta2, err := store.WriteObjectWithMetadata(context.Background(), bucket, "obj-1", "text/plain", payload)
+	if err != nil {
+		t.Fatalf("upload 2 (412 dedup) error = %v", err)
+	}
+	if meta2.Version != "555" || meta2.MD5Hex != wantMD5Hex {
+		t.Fatalf("upload 2 meta = %+v, want Version=555 MD5Hex=%s", meta2, wantMD5Hex)
+	}
+
+	// Call 3 (request 4): 503 error response.
+	if _, err := store.WriteObjectWithMetadata(context.Background(), bucket, "obj-3", "text/plain", payload); err == nil {
+		t.Fatal("upload 3 (503) succeeded, want *GCSHTTPError")
+	}
+
+	// Call 4 (request 5): >64 KiB 200 OK response returns explicit error while draining residual bytes.
+	if _, err := store.WriteObjectWithMetadata(context.Background(), bucket, "obj-4", "text/plain", payload); err == nil {
+		t.Fatal("upload 4 (>64 KiB 200) succeeded, want oversize error")
+	}
+
+	// Call 5 (request 6): valid 200 OK upload succeeds on the reused connection.
+	meta5, err := store.WriteObjectWithMetadata(context.Background(), bucket, "obj-5", "text/plain", payload)
+	if err != nil {
+		t.Fatalf("upload 5 error = %v", err)
+	}
+	if meta5.Version != "555" || meta5.MD5Hex != wantMD5Hex {
+		t.Fatalf("upload 5 meta = %+v, want Version=555 MD5Hex=%s", meta5, wantMD5Hex)
+	}
+
+	if got := reqCount.Load(); got != 6 {
+		t.Errorf("total HTTP requests = %d, want 6", got)
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Errorf("TCP StateNew connections = %d, want 1 (HTTP keep-alive reuse broken)", got)
+	}
+	mu.Lock()
+	numAddrs := len(remoteAddrs)
+	mu.Unlock()
+	if numAddrs != 1 {
+		t.Errorf("distinct client RemoteAddrs = %d, want 1", numAddrs)
 	}
 }

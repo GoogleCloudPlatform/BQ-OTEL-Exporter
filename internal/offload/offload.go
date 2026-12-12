@@ -38,12 +38,15 @@ import (
 )
 
 const (
-	defaultPrefix         = "otel-offload"
-	defaultTimeout        = 10 * time.Second
-	defaultMaxConcurrency = 8
-	defaultGCSEndpoint    = "https://storage.googleapis.com"
-	gcsReadWriteScope     = "https://www.googleapis.com/auth/devstorage.read_write"
-	storageModeGCS        = "gcs_object_ref"
+	defaultPrefix           = "otel-offload"
+	defaultTimeout          = 10 * time.Second
+	defaultMaxConcurrency   = 8
+	defaultGCSEndpoint      = "https://storage.googleapis.com"
+	gcsReadWriteScope       = "https://www.googleapis.com/auth/devstorage.read_write"
+	storageModeGCS          = "gcs_object_ref"
+	gcsObjectMetadataFields = "generation,updated,md5Hash,size,contentType"
+	maxGCSResponseBytes     = 64 * 1024
+	maxGCSDrainBytes        = 64 * 1024
 )
 
 var (
@@ -168,7 +171,10 @@ func ClassifyOffloadError(err error) (errorCode string, permanent bool) {
 		case http.StatusBadRequest:
 			return "http_400", true
 		case http.StatusUnauthorized:
-			return "http_401", true
+			// Transient OAuth2 or Workload Identity token rotation races are
+			// retryable (matching BigQuery Storage Write API codes.Unauthenticated),
+			// whereas HTTP 403 Forbidden stays fail-fast permanent.
+			return "http_401", false
 		case http.StatusForbidden:
 			return "http_403", true
 		case http.StatusNotFound:
@@ -263,6 +269,59 @@ func (s *GCSBlobStore) WriteObject(
 	return meta.Version, err
 }
 
+func buildGCSUploadURL(baseURL, bucket, object string) (string, error) {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return "", err
+	}
+	basePath := strings.TrimRight(u.Path, "/")
+	baseEscaped := strings.TrimRight(u.EscapedPath(), "/")
+	u.Path = basePath + "/upload/storage/v1/b/" + bucket + "/o"
+	u.RawPath = baseEscaped + "/upload/storage/v1/b/" + url.PathEscape(bucket) + "/o"
+
+	q := u.Query()
+	q.Set("uploadType", "media")
+	q.Set("ifGenerationMatch", "0")
+	q.Set("name", object)
+	q.Set("fields", gcsObjectMetadataFields)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func buildGCSMetadataURL(baseURL, bucket, object string) (string, error) {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return "", err
+	}
+	basePath := strings.TrimRight(u.Path, "/")
+	baseEscaped := strings.TrimRight(u.EscapedPath(), "/")
+	u.Path = basePath + "/storage/v1/b/" + bucket + "/o/" + object
+	u.RawPath = baseEscaped + "/storage/v1/b/" + url.PathEscape(bucket) + "/o/" + url.PathEscape(object)
+
+	q := u.Query()
+	q.Set("fields", gcsObjectMetadataFields)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+// readAndCloseGCSResponseBody reads up to maxGCSResponseBytes from body,
+// reports whether the response exceeded that cap, drains up to maxGCSDrainBytes
+// of any remaining bytes, and closes body immediately so the underlying HTTP
+// transport can return the TCP/TLS connection to its keep-alive pool.
+func readAndCloseGCSResponseBody(body io.ReadCloser) ([]byte, bool, error) {
+	if body == nil {
+		return nil, false, nil
+	}
+	buf, err := io.ReadAll(io.LimitReader(body, maxGCSResponseBytes+1))
+	truncated := len(buf) > maxGCSResponseBytes
+	if truncated {
+		buf = buf[:maxGCSResponseBytes]
+		_, _ = io.CopyN(io.Discard, body, maxGCSDrainBytes)
+	}
+	_ = body.Close()
+	return buf, truncated, err
+}
+
 // WriteObjectWithMetadata uploads data to gs://bucket/object via the GCS JSON
 // media upload endpoint and returns verified object generation, update
 // timestamp (Unix microseconds), and lowercase-hex MD5 when provided by GCS.
@@ -272,12 +331,10 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 	if s == nil || s.client == nil {
 		return ObjectMetadata{}, errors.New("GCS blob store is not initialized")
 	}
-	uploadURL := fmt.Sprintf(
-		"%s/upload/storage/v1/b/%s/o?uploadType=media&ifGenerationMatch=0&name=%s",
-		s.baseURL,
-		url.PathEscape(bucket),
-		url.QueryEscape(object),
-	)
+	uploadURL, err := buildGCSUploadURL(s.baseURL, bucket, object)
+	if err != nil {
+		return ObjectMetadata{}, fmt.Errorf("building GCS upload URL: %w", err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(data))
 	if err != nil {
 		return ObjectMetadata{}, fmt.Errorf("building GCS upload request: %w", err)
@@ -291,10 +348,12 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 	if err != nil {
 		return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	body, truncated, readErr := readAndCloseGCSResponseBody(resp.Body)
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode == http.StatusPreconditionFailed {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", ctxErr)
+		}
 		md5Sum := md5.Sum(data)
 		return s.fetchExistingMetadata(ctx, bucket, object, contentType, int64(len(data)), hex.EncodeToString(md5Sum[:]))
 	}
@@ -305,25 +364,31 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 			Body:       string(body),
 		}
 	}
+	if readErr != nil {
+		return ObjectMetadata{}, fmt.Errorf("reading GCS upload response: %w", readErr)
+	}
+	if truncated {
+		return ObjectMetadata{}, fmt.Errorf("GCS upload response exceeded %d-byte limit", maxGCSResponseBytes)
+	}
 
 	var meta struct {
 		Generation string `json:"generation"`
 		Updated    string `json:"updated"`
 		MD5Hash    string `json:"md5Hash"`
 	}
-	_ = json.Unmarshal(body, &meta)
+	if err := json.Unmarshal(body, &meta); err != nil {
+		return ObjectMetadata{}, fmt.Errorf("decoding GCS upload response: %w", err)
+	}
 	return parseGCSObjectMetadata(meta.Generation, meta.Updated, meta.MD5Hash), nil
 }
 
 func (s *GCSBlobStore) fetchExistingMetadata(
 	ctx context.Context, bucket, object, wantContentType string, wantSize int64, wantMD5Hex string,
 ) (ObjectMetadata, error) {
-	metaURL := fmt.Sprintf(
-		"%s/storage/v1/b/%s/o/%s",
-		s.baseURL,
-		url.PathEscape(bucket),
-		url.PathEscape(object),
-	)
+	metaURL, err := buildGCSMetadataURL(s.baseURL, bucket, object)
+	if err != nil {
+		return ObjectMetadata{}, fmt.Errorf("building GCS metadata URL: %w", err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
 	if err != nil {
 		return ObjectMetadata{}, fmt.Errorf("building GCS metadata request: %w", err)
@@ -332,15 +397,20 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 	if err != nil {
 		return ObjectMetadata{}, fmt.Errorf("fetching existing GCS object metadata: %w", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	body, truncated, readErr := readAndCloseGCSResponseBody(resp.Body)
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return ObjectMetadata{}, fmt.Errorf("GCS metadata lookup after HTTP 412: %w", &GCSHTTPError{
 			StatusCode: resp.StatusCode,
 			Status:     resp.Status,
 			Body:       string(body),
 		})
+	}
+	if readErr != nil {
+		return ObjectMetadata{}, fmt.Errorf("reading existing GCS object metadata: %w", readErr)
+	}
+	if truncated {
+		return ObjectMetadata{}, fmt.Errorf("existing GCS object metadata response exceeded %d-byte limit", maxGCSResponseBytes)
 	}
 	var meta struct {
 		Generation  string `json:"generation"`
@@ -758,7 +828,6 @@ func (o *Offloader) OffloadSpan(
 func (o *Offloader) OffloadSpanTracked(
 	ctx context.Context, span ptrace.Span, resource pcommon.Resource, scope pcommon.InstrumentationScope,
 ) (transform.OffloadReport, error) {
-	ctx = transform.WithBatchUploadCache(ctx)
 	var candidates []offloadCandidate
 	o.collectMap(resource.Attributes(), "resource.attributes", &candidates)
 	resCount := len(candidates)
@@ -770,6 +839,9 @@ func (o *Offloader) OffloadSpanTracked(
 	}
 	for i := 0; i < span.Links().Len(); i++ {
 		o.collectMap(span.Links().At(i).Attributes(), fmt.Sprintf("links[%d].attributes", i), &candidates)
+	}
+	if len(candidates) > 1 {
+		ctx = transform.WithBatchUploadCache(ctx)
 	}
 	refs, err := o.uploadCandidates(ctx, schema.SignalSpans, candidates)
 	if err != nil || len(refs) == 0 {
@@ -800,7 +872,6 @@ func (o *Offloader) OffloadLog(
 func (o *Offloader) OffloadLogTracked(
 	ctx context.Context, lr plog.LogRecord, resource pcommon.Resource, scope pcommon.InstrumentationScope,
 ) (transform.OffloadReport, error) {
-	ctx = transform.WithBatchUploadCache(ctx)
 	var candidates []offloadCandidate
 	o.collectValue(lr.Body(), "body", &candidates)
 	beforeRes := len(candidates)
@@ -809,6 +880,9 @@ func (o *Offloader) OffloadLogTracked(
 	o.collectMap(scope.Attributes(), "instrumentation_scope.attributes", &candidates)
 	scopeCount := len(candidates) - beforeRes - resCount
 	o.collectMap(lr.Attributes(), "attributes", &candidates)
+	if len(candidates) > 1 {
+		ctx = transform.WithBatchUploadCache(ctx)
+	}
 	refs, err := o.uploadCandidates(ctx, schema.SignalLogs, candidates)
 	if err != nil || len(refs) == 0 {
 		return transform.OffloadReport{}, err
@@ -828,7 +902,6 @@ func (o *Offloader) OffloadQuarantine(ctx context.Context, signal string, payloa
 	if len(payload) < o.minBytes || len(payload) > o.maxObjectBytes {
 		return transform.ObjectRef{}
 	}
-	ctx = transform.WithBatchUploadCache(ctx)
 	ref, err := o.upload(ctx, "quarantine/"+signal, "application/json", payload, "raw_payload", ".json")
 	if err != nil {
 		return transform.ObjectRef{}
@@ -967,17 +1040,28 @@ func (o *Offloader) upload(
 	md5Hex := hex.EncodeToString(md5Sum[:])
 	datePart := o.now().UTC().Format("2006-01-02")
 
-	uploadDeadline := time.Now().Add(o.timeout)
-	if dl, ok := ctx.Deadline(); ok {
-		if time.Until(dl) <= 0 {
-			return transform.PayloadRef{}, context.DeadlineExceeded
-		}
-		if dl.Before(uploadDeadline) {
-			uploadDeadline = dl
-		}
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= 0 {
+		return transform.PayloadRef{}, context.DeadlineExceeded
 	}
+	timeout := o.timeout
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+	// Bound the shared leader upload by o.timeout rather than the first
+	// waiter's tighter sub-deadline so coalesced followers sharing a
+	// BatchUploadCache are not failed when waiter 1 times out early. The leader
+	// still honors the cache creator's deadline (recorded by
+	// WithBatchUploadCache) or, when no BatchUploadCache is on ctx, the caller's
+	// ctx directly.
+	uploadDeadline := time.Now().Add(timeout)
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return transform.PayloadRef{}, err
+		}
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= 0 {
+			return transform.PayloadRef{}, context.DeadlineExceeded
+		}
 		attemptExt := ext
 		var objectKey string
 		if o.prefix != "" {
@@ -1003,6 +1087,13 @@ func (o *Offloader) upload(
 			}
 			uploadCtx, cancel := context.WithDeadline(leaderCtx, uploadDeadline)
 			defer cancel()
+			if err := uploadCtx.Err(); err != nil {
+				if o.onOffload != nil {
+					errClass, _ := ClassifyOffloadError(err)
+					o.onOffload(0, 0, errClass)
+				}
+				return transform.BatchUploadResult{}, err
+			}
 			if o.sem != nil {
 				select {
 				case o.sem <- struct{}{}:

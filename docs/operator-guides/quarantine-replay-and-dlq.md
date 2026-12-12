@@ -75,8 +75,9 @@ bq-quarantine-replay \
 
 ### Fetching Offloaded Payloads
 
-When `raw_payload` is empty and `payload_ref` points to a GCS object, use
-`-fetch-gcs` to download the original payload:
+When `offload.enabled: true` offloads a quarantined record's payload to Cloud
+Storage (`raw_payload` is empty and `payload_ref` points to a `gs://` object),
+use `-fetch-gcs` to download and replay the original payload:
 
 ```bash
 bq-quarantine-replay \
@@ -88,8 +89,38 @@ bq-quarantine-replay \
 
 ## Error Triage
 
+Every row written to `otel_quarantine` carries one of the closed `error_code`
+values below (derived from permanent rejection reasons in
+`internal/transform`), paired with a diagnostic `error_message`:
+
 | Error code | Meaning | Suggested action |
 |------------|---------|------------------|
-| `OVERSIZE_ROW` | Row exceeded BigQuery 10 MB limit | Enable `offload.cache_size` or reduce batch size |
-| `ROW_ERROR` | Schema mismatch or invalid encoding | Run `bq-otel-validate` to check schema conformance |
-| `QUOTA_EXCEEDED` | BigQuery write quota exhausted | Reduce `-rate-limit` or request quota increase |
+| `OVERSIZE_ROW` | Serialized row exceeded `write.max_row_bytes` (default `1048576` bytes / `1 MiB`; bounded by `write.max_request_bytes`, default `8388608` bytes / `8 MiB`, below the Storage Write API's `10 MB` per-request limit). | Set `offload.enabled: true` with `offload.bucket` to offload values `>= offload.min_bytes` (`262144` bytes / `256 KiB` default, up to `offload.max_object_bytes`, `67108864` bytes / `64 MiB` default; raise `offload.max_object_bytes` if individual values exceed `64 MiB`) on spans and logs (`offload.cache_size` only sizes the in-memory SHA-256 deduplication cache), trim large attributes or bodies with Collector processors, or raise `write.max_row_bytes`. |
+| `VALUE_SIZE` | An inline string or bytes value exceeded `limits.max_value_bytes` (default `262144` bytes / `256 KiB`) after any configured payload offload (including values larger than `offload.max_object_bytes`, which remain inline). | Set `offload.enabled: true` (with `offload.min_bytes` at or below `limits.max_value_bytes` and `offload.max_object_bytes` large enough for the payload on spans and logs), truncate oversized values upstream, or raise `limits.max_value_bytes`. |
+| `ATTRIBUTE_COUNT` | An attribute map on a record, `resource`, `instrumentation_scope`, `metric_metadata`, event, link, or `exemplars.filtered_attributes` bag exceeded `limits.max_attribute_count` (default `1024`). | Drop high-fanout attributes with Collector `attributes` or `transform` processors, or raise `limits.max_attribute_count`. |
+| `ATTRIBUTE_KEY_SIZE` | An attribute key or nested map key (including inside structured log bodies) exceeded `limits.max_attribute_key_bytes` (default `1024` UTF-8 bytes). | Fix upstream instrumentation emitting unbounded attribute or log-body map keys, or raise `limits.max_attribute_key_bytes`. |
+| `EVENT_COUNT` | Span `events` or metric data-point `exemplars` exceeded `limits.max_event_count` (default `1024`). | Cap per-span events or per-point exemplars in instrumentation, or raise `limits.max_event_count`. |
+| `LINK_COUNT` | Span `links` exceeded `limits.max_link_count` (default `1024`). | Bound span links in instrumentation, or raise `limits.max_link_count`. |
+| `NESTING_DEPTH` | Nested map or slice depth in attributes or structured log bodies exceeded `limits.max_nesting_depth` (default `16`). | Flatten deeply nested structured attributes or log bodies upstream, or raise `limits.max_nesting_depth`. |
+| `COLLECTION_SIZE` | A nested slice or map value in attributes or structured log bodies exceeded `limits.max_collection_size` (default `4096` entries). | Trim oversized collection attributes or log bodies upstream, or raise `limits.max_collection_size`. |
+| `INVALID_TRACE_ID` | Span `trace_id` is empty or all-zero (`REQUIRED` on `otel_spans`). | Fix upstream tracing SDK context propagation so exported spans carry a valid non-zero 16-byte `trace_id`. |
+| `INVALID_SPAN_ID` | Span `span_id` is empty or all-zero (`REQUIRED` on `otel_spans`). | Fix upstream tracing instrumentation so exported spans carry a valid non-zero 8-byte `span_id`. |
+| `INVALID_ID` | Metric data point has an empty `metric_name` (`REQUIRED` on `otel_metrics`). | Fix upstream metric producer or processor emitting unnamed metrics before replaying. |
+| `MISSING_START_TIME` | Span `start_time_unix_nano` is zero (`start_time` is `REQUIRED` on `otel_spans`). | Ensure the producer sets a valid span start timestamp before export. |
+| `MISSING_END_TIME` | Span `end_time_unix_nano` is zero (`end_time` is `REQUIRED` on `otel_spans`). | Ensure spans are ended (`End()`) with a non-zero timestamp before export. |
+| `MISSING_TIMESTAMP` | Metric data point `time_unix_nano` is zero (`timestamp` is `REQUIRED` on `otel_metrics`). | Populate a valid non-zero observation timestamp on metric points before export. |
+| `TIMESTAMP_OVERFLOW` | An unsigned OTLP nanosecond timestamp (`time_unix_nano`, `start_time_unix_nano`, `end_time_unix_nano`, `observed_time_unix_nano`, `events.time_unix_nano`, or `exemplars.time_unix_nano`) exceeds signed `INT64` range (`> 9223372036854775807`, i.e. after `2262-04-11T23:47:16.854775807Z`). | Fix timestamp unit bugs (for example nanoseconds multiplied twice or negative epochs cast to unsigned 64-bit integers) in upstream instrumentation. |
+| `SERIALIZATION` | Record failed protobuf row encoding before `AppendRows` or carried an unsigned metric count (`count`, `bucket_counts`, `exp_zero_count`, `exp_positive`, or `exp_negative`) exceeding signed `INT64` range (`> 9223372036854775807`). | Inspect `error_message` and `raw_payload` for protobuf encoding errors or overflowing metric counters and fix upstream telemetry before replaying. |
+| `ROW_ERROR` | BigQuery Storage Write API rejected an individual row in `AppendRowsResponse.row_errors` (destination schema drift or column constraint mismatch). | Run `bq-otel-validate` against the destination dataset (or enable `auto_create.tables: true` for additive reconciliation), fix schema drift, and replay. |
+| `REQUEST_PERMANENT` | BigQuery rejected an `AppendRows` request with a non-retryable status and no per-row errors (for example `PermissionDenied`, KMS/CMEK error, `InvalidArgument`, or static message-size overrun). | Inspect `error_message` for the BigQuery status class, run `bq-otel-validate -checks=iam,storage-write` to verify dataset/table access and Storage Write API reachability, separately verify Cloud KMS IAM (`cloudkms.cryptoKeyVersions.useToEncrypt` / `cloudkms.cryptoKeyVersions.useToDecrypt`) and `write.max_request_bytes` in the exporter config, and replay after resolving. |
+| `OFFLOAD_PERMANENT` | Cloud Storage payload offload failed permanently due to a non-retryable GCS HTTP `4xx` response (`400`/`401`/`403`/`404`, excluding retryable `408`/`429`) or an object integrity mismatch (`content_type_mismatch`, `md5_mismatch`, `size_mismatch`). | Verify `offload.bucket` existence, Storage Object Creator/Viewer IAM permissions, and object integrity across any proxy path, then replay. |
+
+> **Note on quota and transient Write API errors:** Throughput and
+> concurrent-connection quota throttling (`ResourceExhausted`), `Unavailable`,
+> `Internal`, `Aborted`, `Canceled`, and `DeadlineExceeded` are classified as
+> retryable/uncertain and backed off via `retry_on_failure` and `sending_queue`
+> rather than written to `otel_quarantine` (there is no `QUOTA_EXCEEDED`
+> quarantine `error_code`). Monitor `otelcol_exporter_bigquery_retries`
+> (`class="quota_exhausted"`) and `otelcol_exporter_queue_size` for quota pressure,
+> enable `write.backpressure.enabled: true` for adaptive AIMD pacing, or request
+> a BigQuery Storage Write API quota increase if sustained throttling occurs.

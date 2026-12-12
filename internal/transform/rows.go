@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -201,11 +202,18 @@ func offloadConcurrency(p PayloadOffloader) int {
 type batchUploadCacheKey struct{}
 
 // BatchUploadCache coalesces and caches content-addressed object uploads
-// within a single batch (or single OffloadSpan/OffloadLog call) so repeated
-// identical payloads in the same push only upload once.
+// within a single batch (or single multi-candidate OffloadSpan/OffloadLog call)
+// so repeated identical payloads in the same push only upload once.
+//
+// When created via WithBatchUploadCache(ctx), the cache records the creator
+// context's deadline (if any) so detached leader uploads remain bounded by both
+// the enclosing batch deadline and batchUploadTimeout, while staying decoupled
+// from individual waiter cancellations or tighter per-waiter sub-deadlines.
 type BatchUploadCache struct {
-	mu      sync.Mutex
-	entries map[string]*batchUploadEntry
+	mu          sync.Mutex
+	entries     map[string]*batchUploadEntry
+	deadline    time.Time
+	hasDeadline bool
 }
 
 // BatchUploadResult holds the object generation and optional verified update
@@ -222,7 +230,9 @@ type batchUploadEntry struct {
 }
 
 // WithBatchUploadCache returns a context carrying a BatchUploadCache if ctx
-// does not already carry one.
+// does not already carry one. If ctx carries a deadline, the new cache records
+// that deadline so leader uploads started in Do/DoMeta never outlive the
+// enclosing batch context.
 func WithBatchUploadCache(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -230,8 +240,11 @@ func WithBatchUploadCache(ctx context.Context) context.Context {
 	if BatchUploadCacheFromContext(ctx) != nil {
 		return ctx
 	}
+	dl, ok := ctx.Deadline()
 	return context.WithValue(ctx, batchUploadCacheKey{}, &BatchUploadCache{
-		entries: make(map[string]*batchUploadEntry),
+		entries:     make(map[string]*batchUploadEntry),
+		deadline:    dl,
+		hasDeadline: ok,
 	})
 }
 
@@ -251,9 +264,11 @@ var batchUploadTimeout = 2 * time.Minute
 
 // Do executes fn at most once per key for successful uploads within this
 // BatchUploadCache, coalescing concurrent callers for the same key. The leader
-// executes fn with a context detached from the first caller's cancellation
-// (via context.WithoutCancel(ctx)) and bounded by batchUploadTimeout so a
-// single waiter's cancel cannot fail every shared follower; every caller still
+// executes fn with a context detached from individual waiter cancellations
+// (via context.WithoutCancel(ctx)) and bounded by both batchUploadTimeout and
+// the deadline recorded when the cache was created via WithBatchUploadCache, so
+// a single waiter's cancel or tighter sub-deadline cannot fail shared followers
+// while per-batch caches still stop at the batch deadline; every caller still
 // selects on its own ctx.Done().
 // shared is true when the caller joined an existing or completed entry rather
 // than starting the upload itself.
@@ -284,7 +299,11 @@ func (c *BatchUploadCache) DoMeta(ctx context.Context, key string, fn func(conte
 		}
 		e = &batchUploadEntry{done: make(chan struct{})}
 		c.entries[key] = e
-		leaderCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), batchUploadTimeout)
+		leaderDeadline := time.Now().Add(batchUploadTimeout)
+		if c.hasDeadline && c.deadline.Before(leaderDeadline) {
+			leaderDeadline = c.deadline
+		}
+		leaderCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), leaderDeadline)
 		go func() {
 			defer cancel()
 			res, ferr := fn(leaderCtx)
@@ -396,6 +415,18 @@ var (
 	logNameAttrs  = []string{"gcp.log_name", "logging.googleapis.com/logName", "log.iostream"}
 	insertIDAttrs = []string{"logging.googleapis.com/insertId", "gcp.insert.id", "gcp.insert_id", "log.record.uid"}
 )
+
+// DefaultLogNameAttributes returns the well-known log record attribute keys
+// consulted, in order, for log_name when logs.log_name_attribute is unset.
+func DefaultLogNameAttributes() []string {
+	return slices.Clone(logNameAttrs)
+}
+
+// DefaultInsertIDAttributes returns the well-known log record attribute keys
+// consulted, in order, for insert_id when logs.insert_id_attribute is unset.
+func DefaultInsertIDAttributes() []string {
+	return slices.Clone(insertIDAttrs)
+}
 
 // SpanRows converts a traces batch into rows, dropping records that violate
 // the span contract or breach the FR8 structural limits and reporting them as

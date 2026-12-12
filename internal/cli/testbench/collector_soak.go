@@ -908,14 +908,41 @@ func stepNonCredJSONLine(line string, entry diagNonCredJSONState, allowFreshReco
 		strStart = 0
 	}
 	var logfmtSc logfmtPrefixScanner
+	nextBrace := -2
+	nextBracket := -2
 	for i := 0; i < eol; {
 		if !cur.active {
+			if nextBrace != -1 && (nextBrace == -2 || nextBrace < i) {
+				if rel := strings.IndexByte(line[i:eol], '{'); rel >= 0 {
+					nextBrace = i + rel
+				} else {
+					nextBrace = -1
+				}
+			}
+			if nextBracket != -1 && (nextBracket == -2 || nextBracket < i) {
+				if rel := strings.IndexByte(line[i:eol], '['); rel >= 0 {
+					nextBracket = i + rel
+				} else {
+					nextBracket = -1
+				}
+			}
+			switch {
+			case nextBrace < 0 && nextBracket < 0:
+				i = eol
+				continue
+			case nextBrace < 0:
+				i = nextBracket
+			case nextBracket < 0 || nextBrace < nextBracket:
+				i = nextBrace
+			default:
+				i = nextBracket
+			}
 			if cov, covered := coveringSortedSpanBinary(blockedMasks, i); covered {
 				i = min(eol, max(i+1, cov.end))
 				continue
 			}
 			b := line[i]
-			if (b == '{' || b == '[') && (i > 0 || allowFreshRecord) && canStartNonCredJSONContainerAt(line, i) &&
+			if (i > 0 || allowFreshRecord) && canStartNonCredJSONContainerAt(line, i) &&
 				(isLikelyJSONContainerPrefix(line[i:eol]) ||
 					(hasOnlyHorizontalSpaceToEOL(line[:eol], i+1) && (b == '{' || i == 0 || line[i-1] == ':' || line[i-1] == '='))) &&
 				(i == 0 || !logfmtSc.advanceTo(line[:eol], i)) {
@@ -1109,6 +1136,19 @@ type diagKeyTokenSlice struct {
 }
 
 func tokenizeNormalizedDiagKeyLeaf(leaf string, splitCamel bool) diagKeyTokenSlice {
+	if len(leaf) > 0 && len(leaf) <= 48 {
+		simpleLower := true
+		for i := 0; i < len(leaf); i++ {
+			b := leaf[i]
+			if b == '_' || b == '-' || b == '/' || (b >= 'A' && b <= 'Z') {
+				simpleLower = false
+				break
+			}
+		}
+		if simpleLower {
+			return diagKeyTokenSlice{toks: [4]string{leaf}, count: 1, totalToks: 1}
+		}
+	}
 	var rawBuf [4][48]byte
 	var rawLen [4]int
 	var out diagKeyTokenSlice
@@ -1232,6 +1272,9 @@ func isSafeNonSecretTelemetryTokens(t diagKeyTokenSlice) bool {
 }
 
 func isSafeNonSecretTelemetryKey(key string) bool {
+	if !containsASCIIFold(key, "token") {
+		return false
+	}
 	low := strings.ToLower(key)
 	if strings.HasPrefix(low, "x-") || strings.HasPrefix(low, "x_") {
 		return false
@@ -2071,37 +2114,59 @@ func isTrailingPlainRollPathOpPrefix(roll []byte) bool {
 		return false
 	}
 	trimmed := roll[:end]
-	if bytes.HasSuffix(trimmed, []byte("open")) ||
-		bytes.HasSuffix(trimmed, []byte("lstat")) ||
-		bytes.HasSuffix(trimmed, []byte("stat")) ||
-		bytes.HasSuffix(trimmed, []byte("CreateFile")) {
-		return true
-	}
-	if trimmed[len(trimmed)-1] == ':' {
-		trimmed = trimmed[:len(trimmed)-1]
-	}
-	if bytes.HasSuffix(trimmed, []byte("credentials.file")) {
-		return true
-	}
-	if bytes.HasSuffix(trimmed, []byte("file")) {
-		beforeFile := trimmed[:len(trimmed)-len("file")]
-		i := len(beforeFile)
-		for i > 0 && (beforeFile[i-1] == ' ' || beforeFile[i-1] == '\t') {
-			i--
-		}
-		if i < len(beforeFile) && bytes.HasSuffix(beforeFile[:i], []byte("credentials")) {
+	switch trimmed[len(trimmed)-1] {
+	case 'n':
+		return bytes.HasSuffix(trimmed, []byte("open"))
+	case 't':
+		return bytes.HasSuffix(trimmed, []byte("stat"))
+	case 'e':
+		if bytes.HasSuffix(trimmed, []byte("CreateFile")) || bytes.HasSuffix(trimmed, []byte("credentials.file")) {
 			return true
 		}
+		if bytes.HasSuffix(trimmed, []byte("file")) {
+			beforeFile := trimmed[:len(trimmed)-len("file")]
+			i := len(beforeFile)
+			for i > 0 && (beforeFile[i-1] == ' ' || beforeFile[i-1] == '\t') {
+				i--
+			}
+			return i < len(beforeFile) && bytes.HasSuffix(beforeFile[:i], []byte("credentials"))
+		}
+		return false
+	case ':':
+		trimmed = trimmed[:len(trimmed)-1]
+		if len(trimmed) < len("credentials.file") || trimmed[len(trimmed)-1] != 'e' {
+			return false
+		}
+		if bytes.HasSuffix(trimmed, []byte("credentials.file")) {
+			return true
+		}
+		if bytes.HasSuffix(trimmed, []byte("file")) {
+			beforeFile := trimmed[:len(trimmed)-len("file")]
+			i := len(beforeFile)
+			for i > 0 && (beforeFile[i-1] == ' ' || beforeFile[i-1] == '\t') {
+				i--
+			}
+			return i < len(beforeFile) && bytes.HasSuffix(beforeFile[:i], []byte("credentials"))
+		}
+		return false
+	default:
+		return false
 	}
-	return false
 }
 
 func bytesHasSuffixEqualFoldASCII(buf []byte, suffix string) bool {
-	if len(buf) < len(suffix) {
+	n := len(suffix)
+	if len(buf) < n {
 		return false
 	}
-	off := len(buf) - len(suffix)
-	for i := 0; i < len(suffix); i++ {
+	if n == 0 {
+		return true
+	}
+	off := len(buf) - n
+	if foldASCIILowerByte(buf[len(buf)-1]) != suffix[n-1] {
+		return false
+	}
+	for i := 0; i < n-1; i++ {
 		if foldASCIILowerByte(buf[off+i]) != suffix[i] {
 			return false
 		}
@@ -2110,36 +2175,49 @@ func bytesHasSuffixEqualFoldASCII(buf []byte, suffix string) bool {
 }
 
 func isTrailingPlainRollColonAuthHeader(roll []byte) (matched, directToken bool) {
+	if len(roll) < len("x-api-key") {
+		return false, false
+	}
 	var keyLen int
-	switch {
-	case bytesHasSuffixEqualFoldASCII(roll, "x-goog-iap-jwt-assertion"):
-		keyLen = len("x-goog-iap-jwt-assertion")
-		directToken = true
-	case bytesHasSuffixEqualFoldASCII(roll, "x_goog_iap_jwt_assertion"):
-		keyLen = len("x_goog_iap_jwt_assertion")
-		directToken = true
-	case bytesHasSuffixEqualFoldASCII(roll, "iap-jwt-assertion"):
-		keyLen = len("iap-jwt-assertion")
-		directToken = true
-	case bytesHasSuffixEqualFoldASCII(roll, "iap_jwt_assertion"):
-		keyLen = len("iap_jwt_assertion")
-		directToken = true
-	case bytesHasSuffixEqualFoldASCII(roll, "x-api-key"):
-		keyLen = len("x-api-key")
-		directToken = true
-	case bytesHasSuffixEqualFoldASCII(roll, "x_api_key"):
-		keyLen = len("x_api_key")
-		directToken = true
-	case bytesHasSuffixEqualFoldASCII(roll, "x-goog-api-key"):
-		keyLen = len("x-goog-api-key")
-		directToken = true
-	case bytesHasSuffixEqualFoldASCII(roll, "x_goog_api_key"):
-		keyLen = len("x_goog_api_key")
-		directToken = true
-	case bytesHasSuffixEqualFoldASCII(roll, "proxy-authorization"):
-		keyLen = len("proxy-authorization")
-	case bytesHasSuffixEqualFoldASCII(roll, "authorization"):
-		keyLen = len("authorization")
+	switch foldASCIILowerByte(roll[len(roll)-1]) {
+	case 'n':
+		switch {
+		case bytesHasSuffixEqualFoldASCII(roll, "x-goog-iap-jwt-assertion"):
+			keyLen = len("x-goog-iap-jwt-assertion")
+			directToken = true
+		case bytesHasSuffixEqualFoldASCII(roll, "x_goog_iap_jwt_assertion"):
+			keyLen = len("x_goog_iap_jwt_assertion")
+			directToken = true
+		case bytesHasSuffixEqualFoldASCII(roll, "iap-jwt-assertion"):
+			keyLen = len("iap-jwt-assertion")
+			directToken = true
+		case bytesHasSuffixEqualFoldASCII(roll, "iap_jwt_assertion"):
+			keyLen = len("iap_jwt_assertion")
+			directToken = true
+		case bytesHasSuffixEqualFoldASCII(roll, "proxy-authorization"):
+			keyLen = len("proxy-authorization")
+		case bytesHasSuffixEqualFoldASCII(roll, "authorization"):
+			keyLen = len("authorization")
+		default:
+			return false, false
+		}
+	case 'y':
+		switch {
+		case bytesHasSuffixEqualFoldASCII(roll, "x-api-key"):
+			keyLen = len("x-api-key")
+			directToken = true
+		case bytesHasSuffixEqualFoldASCII(roll, "x_api_key"):
+			keyLen = len("x_api_key")
+			directToken = true
+		case bytesHasSuffixEqualFoldASCII(roll, "x-goog-api-key"):
+			keyLen = len("x-goog-api-key")
+			directToken = true
+		case bytesHasSuffixEqualFoldASCII(roll, "x_goog_api_key"):
+			keyLen = len("x_goog_api_key")
+			directToken = true
+		default:
+			return false, false
+		}
 	default:
 		return false, false
 	}
@@ -3900,6 +3978,129 @@ func repeatedStringByteRunLen(s string) int {
 	return step
 }
 
+// repeatedPeriodRunLen returns the length (always a multiple of period) of the
+// longest prefix of b consisting of repetitions of b[:period], or 0 if b has
+// fewer than 4 consecutive copies. Uses bytes.Equal for O(log n) uninstrumented
+// scanning.
+func repeatedPeriodRunLen(b []byte, period int) int {
+	if period <= 1 || len(b) < period*4 {
+		return 0
+	}
+	if !bytes.Equal(b[:period], b[period:period*2]) || !bytes.Equal(b[:period*2], b[period*2:period*4]) {
+		return 0
+	}
+	matched := period * 4
+	for matched+period <= len(b) {
+		avail := min(matched-period, len(b)-matched)
+		step := (avail / period) * period
+		if step < period {
+			break
+		}
+		if !bytes.Equal(b[period:period+step], b[matched:matched+step]) {
+			lo, hi := 0, step/period
+			for lo < hi {
+				mid := lo + (hi-lo+1)/2
+				if bytes.Equal(b[period:period+mid*period], b[matched:matched+mid*period]) {
+					lo = mid
+				} else {
+					hi = mid - 1
+				}
+			}
+			matched += lo * period
+			break
+		}
+		matched += step
+	}
+	return matched
+}
+
+// repeatedStringPeriodRunLen is the string counterpart of repeatedPeriodRunLen.
+func repeatedStringPeriodRunLen(s string, period int) int {
+	if period <= 1 || len(s) < period*4 {
+		return 0
+	}
+	if s[:period] != s[period:period*2] || s[:period*2] != s[period*2:period*4] {
+		return 0
+	}
+	matched := period * 4
+	for matched+period <= len(s) {
+		avail := min(matched-period, len(s)-matched)
+		step := (avail / period) * period
+		if step < period {
+			break
+		}
+		if s[period:period+step] != s[matched:matched+step] {
+			lo, hi := 0, step/period
+			for lo < hi {
+				mid := lo + (hi-lo+1)/2
+				if s[period:period+mid*period] == s[matched:matched+mid*period] {
+					lo = mid
+				} else {
+					hi = mid - 1
+				}
+			}
+			matched += lo * period
+			break
+		}
+		matched += step
+	}
+	return matched
+}
+
+func detectSmallPeriodBytes(b []byte) (period, run int) {
+	if len(b) < 256 || b[0] == b[1] {
+		return 0, 0
+	}
+	for _, p := range [5]int{2, 3, 4, 6, 7} {
+		if b[0] == b[p] && b[1] == b[p+1] && b[16] == b[16+p] && bytes.IndexByte(b[:p], '\n') < 0 {
+			if r := repeatedPeriodRunLen(b, p); r >= 256 {
+				return p, r
+			}
+		}
+	}
+	return 0, 0
+}
+
+func detectSmallPeriodString(s string) (period, run int) {
+	if len(s) < 256 || s[0] == s[1] {
+		return 0, 0
+	}
+	for _, p := range [5]int{2, 3, 4, 6, 7} {
+		if s[0] == s[p] && s[1] == s[p+1] && s[16] == s[16+p] && strings.IndexByte(s[:p], '\n') < 0 {
+			if r := repeatedStringPeriodRunLen(s, p); r >= 256 {
+				return p, r
+			}
+		}
+	}
+	return 0, 0
+}
+
+func overlongQuoteStatesMatchForCycleSkip(a, b overlongQuotedSecretTracker, cycleLen int) bool {
+	if a.lineBytePos+int64(cycleLen) != b.lineBytePos {
+		return false
+	}
+	if a.secretArr.deepTop != nil || b.secretArr.deepTop != nil || a.nonCredJSON.deepTop != nil || b.nonCredJSON.deepTop != nil {
+		return false
+	}
+	a.lineBytePos = b.lineBytePos
+	return a == b
+}
+
+func pickASCIIFoldPivot(lowerNeedle string, avoidByte byte) int {
+	n := len(lowerNeedle)
+	pivot := 0
+	for i := 0; i < n; i++ {
+		c := lowerNeedle[i]
+		if (c < 'a' || c > 'z') && c != avoidByte {
+			return i
+		}
+		if c != avoidByte && pivot == 0 && lowerNeedle[0] == avoidByte {
+			pivot = i
+		}
+	}
+	return pivot
+}
+
 func containsASCIIFoldBytes(haystack []byte, lowerNeedle string) bool {
 	n := len(lowerNeedle)
 	if n == 0 {
@@ -3908,24 +4109,69 @@ func containsASCIIFoldBytes(haystack []byte, lowerNeedle string) bool {
 	if len(haystack) < n {
 		return false
 	}
-	firstLo := lowerNeedle[0]
+	pivot := 0
+	if len(haystack) >= 64 && n > 1 {
+		pivot = pickASCIIFoldPivot(lowerNeedle, foldASCIILowerByte(haystack[len(haystack)/2]))
+	}
+	firstLo := lowerNeedle[pivot]
 	firstHi := firstLo
 	if firstLo >= 'a' && firstLo <= 'z' {
 		firstHi = firstLo - ('a' - 'A')
 	}
-	limit := len(haystack) - n
-	for i := 0; i <= limit; i++ {
-		b := haystack[i]
-		if b != firstLo && b != firstHi {
-			continue
-		}
-		matched := true
-		for j := 1; j < n; j++ {
-			c := haystack[i+j]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
+	pLimit := len(haystack) - n + pivot
+	if firstLo == firstHi {
+		for p := pivot; p <= pLimit; {
+			rel := bytes.IndexByte(haystack[p:pLimit+1], firstLo)
+			if rel < 0 {
+				return false
 			}
-			if c != lowerNeedle[j] {
+			p += rel
+			i := p - pivot
+			matched := true
+			for j := 0; j < n; j++ {
+				if j != pivot && foldASCIILowerByte(haystack[i+j]) != lowerNeedle[j] {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				return true
+			}
+			p++
+		}
+		return false
+	}
+	nextLo := -2
+	nextHi := -2
+	for p := pivot; p <= pLimit; {
+		if nextLo != -1 && (nextLo == -2 || nextLo < p) {
+			if rel := bytes.IndexByte(haystack[p:pLimit+1], firstLo); rel >= 0 {
+				nextLo = p + rel
+			} else {
+				nextLo = -1
+			}
+		}
+		if nextHi != -1 && (nextHi == -2 || nextHi < p) {
+			if rel := bytes.IndexByte(haystack[p:pLimit+1], firstHi); rel >= 0 {
+				nextHi = p + rel
+			} else {
+				nextHi = -1
+			}
+		}
+		switch {
+		case nextLo < 0 && nextHi < 0:
+			return false
+		case nextLo < 0:
+			p = nextHi
+		case nextHi < 0 || nextLo < nextHi:
+			p = nextLo
+		default:
+			p = nextHi
+		}
+		i := p - pivot
+		matched := true
+		for j := 0; j < n; j++ {
+			if j != pivot && foldASCIILowerByte(haystack[i+j]) != lowerNeedle[j] {
 				matched = false
 				break
 			}
@@ -3933,6 +4179,7 @@ func containsASCIIFoldBytes(haystack []byte, lowerNeedle string) bool {
 		if matched {
 			return true
 		}
+		p++
 	}
 	return false
 }
@@ -3978,7 +4225,61 @@ func (t *overlongQuotedSecretTracker) feed(data []byte) {
 	nextBS := -2
 	nonSkipUntil := 0
 	nextNL := -2
+	cycleSnapAt := -1
+	cycleCheckAt := -1
+	cycleEnd := 0
+	cycleStride := 0
+	var cycleSnap overlongQuotedSecretTracker
 	for i := 0; i < len(data); {
+		if cycleSnapAt >= 0 {
+			if i == cycleSnapAt {
+				cycleSnap = *t
+				cycleSnapAt = -1
+			} else if i > cycleSnapAt {
+				cycleSnapAt = -1
+				cycleCheckAt = -1
+			}
+		} else if cycleCheckAt >= 0 {
+			if i == cycleCheckAt {
+				if overlongQuoteStatesMatchForCycleSkip(cycleSnap, *t, cycleStride) {
+					if remCycles := (cycleEnd - i) / cycleStride; remCycles > 0 {
+						skip := remCycles * cycleStride
+						i += skip
+						t.lineBytePos += int64(skip)
+						cycleCheckAt = -1
+						nonSkipUntil = cycleEnd
+						continue
+					}
+				}
+				cycleCheckAt = -1
+				nonSkipUntil = cycleEnd
+			} else if i > cycleCheckAt {
+				cycleCheckAt = -1
+			}
+		}
+		if cycleSnapAt < 0 && cycleCheckAt < 0 && i >= nonSkipUntil && len(data)-i >= 4096 && data[i] != data[i+1] {
+			if p, run := detectSmallPeriodBytes(data[i:]); p > 0 {
+				var stride int
+				switch p {
+				case 2, 4:
+					stride = rollPeriod
+				case 3, 6:
+					stride = rollPeriod * 3
+				case 7:
+					stride = rollPeriod * 7
+				}
+				// Warm in past two roll wraps so plainRoll/escapedRoll tails stabilize identically.
+				warmIn := rollTail + rollPeriod
+				if stride > 0 && run >= warmIn+2*stride {
+					cycleSnapAt = i + warmIn
+					cycleCheckAt = cycleSnapAt + stride
+					cycleEnd = i + run
+					cycleStride = stride
+				} else {
+					nonSkipUntil = i + run
+				}
+			}
+		}
 		if t.plainOpen && t.escapedOpen && !t.plainEsc && !t.escSawBS && t.pendingBareCloseCheck != 1 &&
 			!t.secretArr.active() && !t.credContainer.active && !t.plainAuthPending && !t.escapedAuthPending &&
 			!t.authOpenQuote.active() &&
@@ -4050,7 +4351,8 @@ func (t *overlongQuotedSecretTracker) feed(data []byte) {
 			!t.plainAuthPending && !t.escapedAuthPending &&
 			(!t.nonCredJSON.active || t.nonCredJSON.inString) &&
 			len(data)-i >= 16 && data[i+1] == b && data[i+15] == b {
-			if isHorizontalOrVerticalSpace(b) || b == '\r' {
+			switch {
+			case isHorizontalOrVerticalSpace(b) || b == '\r':
 				if run := repeatedByteRunLen(data[i:]); run > 2 {
 					i += run - 2
 					t.lineBytePos += int64(run - 2)
@@ -4059,8 +4361,61 @@ func (t *overlongQuotedSecretTracker) feed(data []byte) {
 				} else {
 					nonSkipUntil = i + run
 				}
-			} else if b != '"' && b != '\n' && b != '{' && b != '}' && b != '[' && b != ']' &&
-				len(data)-i > rollTail+rollPeriod && data[i+rollTail] == b && data[i+rollTail+rollPeriod] == b {
+			case (b == '{' || b == '}') && t.credContainer.active && !t.credContainer.inQuote &&
+				!t.nonCredJSON.active && !t.plainOpen && !t.escapedOpen && !t.authOpenQuote.active() && !t.secretArr.active() &&
+				t.httpAuthPhase == overlongHTTPAuthNone &&
+				t.topPlainKeyPhase == 0 && t.topEscKeyPhase == 0 && t.topEscKeyBS == 0 &&
+				!t.logfmtTrailingCR && t.logfmtPhase == logfmtOuterContainer && !t.logfmtContInQuote && t.logfmtContKeyBrk == 0 && t.logfmtKeyLen == 0 &&
+				len(data)-i > rollTail+rollPeriod && data[i+rollTail] == b && data[i+rollTail+rollPeriod] == b:
+				run := repeatedByteRunLen(data[i:])
+				maxSkip := run - rollTail
+				if b == '}' && t.logfmtContDepth-1 < maxSkip {
+					maxSkip = t.logfmtContDepth - 1
+				}
+				if maxSkip >= rollPeriod {
+					skip := (maxSkip / rollPeriod) * rollPeriod
+					if b == '{' {
+						t.logfmtContDepth += skip
+					} else {
+						t.logfmtContDepth -= skip
+					}
+					t.credContainer.depth = t.logfmtContDepth
+					i += skip
+					t.lineBytePos += int64(skip)
+					t.hasPrevByte = true
+					t.prevByte = b
+					continue
+				}
+				nonSkipUntil = i + run
+			case b == '[' && !t.nonCredJSON.active && !t.credContainer.active &&
+				!t.plainOpen && !t.escapedOpen && !t.authOpenQuote.active() &&
+				t.httpAuthPhase == overlongHTTPAuthNone &&
+				t.topPlainKeyPhase == 0 && t.topEscKeyPhase == 0 && t.topEscKeyBS == 0 &&
+				(!t.secretArr.active() || (t.secretArr.depthPinned && !t.secretArrayElemQuote)) &&
+				(t.secretArr.active() || (t.plainRollLen > 0 && t.plainRoll[t.plainRollLen-1] == '[' && t.escapedRollLen > 0 && t.escapedRoll[t.escapedRollLen-1] == '[')) &&
+				len(data)-i > rollTail+rollPeriod && data[i+rollTail] == '[' && data[i+rollTail+rollPeriod] == '[':
+				inNonLogfmt := t.inNonLogfmtQuotedOrArray()
+				logfmtSafe := inNonLogfmt ||
+					(!t.logfmtTrailingCR && (t.logfmtPhase == logfmtOuterInvalid ||
+						t.logfmtPhase == logfmtOuterSkipMalformed ||
+						(t.logfmtPhase == logfmtOuterContainer && !t.logfmtContInQuote && t.logfmtContKeyBrk == 0 && t.logfmtKeyLen == 0)))
+				if logfmtSafe {
+					run := repeatedByteRunLen(data[i:])
+					if run > rollTail+rollPeriod {
+						skip := ((run - rollTail) / rollPeriod) * rollPeriod
+						if !inNonLogfmt && t.logfmtPhase == logfmtOuterContainer {
+							t.logfmtContDepth += skip
+						}
+						i += skip
+						t.lineBytePos += int64(skip)
+						t.hasPrevByte = true
+						t.prevByte = '['
+						continue
+					}
+					nonSkipUntil = i + run
+				}
+			case b != '"' && b != '\n' && b != '{' && b != '}' && b != '[' && b != ']' &&
+				len(data)-i > rollTail+rollPeriod && data[i+rollTail] == b && data[i+rollTail+rollPeriod] == b:
 				run := repeatedByteRunLen(data[i:])
 				if run > rollTail+rollPeriod {
 					// rollPeriod (352) divides both 2 and 4 while rollTail (513) > overlongQuoteRollCapBytes,
@@ -4076,7 +4431,9 @@ func (t *overlongQuotedSecretTracker) feed(data []byte) {
 			}
 		}
 
-		t.stepHTTPAuthByte(b)
+		if t.httpAuthPhase != overlongHTTPAuthActive && (t.httpAuthPhase != overlongHTTPAuthNone || b == ':') {
+			t.stepHTTPAuthByte(b)
+		}
 		wasInNonLogfmt := t.inNonLogfmtQuotedOrArray()
 		if t.nonCredJSON.active {
 			wasInStr := t.nonCredJSON.inString
@@ -4164,7 +4521,7 @@ func (t *overlongQuotedSecretTracker) feed(data []byte) {
 					}
 				}
 			}
-		} else if t.credContainer.active || !wasInNonLogfmt {
+		} else if (t.credContainer.active || !wasInNonLogfmt) && (t.logfmtPhase != logfmtOuterInvalid || t.logfmtTrailingCR) {
 			t.stepLogfmtByte(b)
 		}
 
@@ -4197,8 +4554,10 @@ func (t *overlongQuotedSecretTracker) feed(data []byte) {
 			appendOverlongRollByte(&t.plainRoll, &t.plainRollLen, b)
 		}
 		appendOverlongRollByte(&t.escapedRoll, &t.escapedRollLen, b)
-		t.maybeDetectCredCtxFromPlainRoll()
-		if !t.nonCredJSON.active && !wasPlainOpen &&
+		if !t.logfmtSawCred && (b == 's' || b == 'S' || b == '{' || b == '"') {
+			t.maybeDetectCredCtxFromPlainRoll()
+		}
+		if !t.logfmtSawPathOp && !t.nonCredJSON.active && !wasPlainOpen &&
 			t.logfmtPhase != logfmtOuterQuoted && t.logfmtPhase != logfmtOuterPendingCloseQuote &&
 			(b == ' ' || b == '\t') && isTrailingPlainRollPathOpPrefix(t.plainRoll[:t.plainRollLen]) {
 			t.logfmtSawPathOp = true
@@ -4354,7 +4713,7 @@ func (t *overlongQuotedSecretTracker) feed(data []byte) {
 			t.topPlainKeyKind = overlongKeyMatchNone
 			t.topPlainKeyEsc = false
 			t.topPlainKey.reset()
-		} else {
+		} else if t.topPlainKeyPhase != 0 || b == '"' {
 			t.stepTopPlainKeyByte(b)
 		}
 		if t.escapedOpen || wasEscapedOpen {
@@ -4364,7 +4723,7 @@ func (t *overlongQuotedSecretTracker) feed(data []byte) {
 			t.topEscKeySawMultiBS = false
 			t.topEscKeyWSBS = false
 			t.topEscKey.reset()
-		} else {
+		} else if t.topEscKeyPhase != 0 || t.topEscKeyBS != 0 || b == '\\' {
 			t.stepTopEscKeyByte(b)
 		}
 		t.hasPrevByte = true
@@ -4910,7 +5269,7 @@ func (t *overlongBearerTracker) tryDeferBackslashRun(buf string, i int, phase ov
 	if atEOF || flushBeforePEM || i >= len(buf) || buf[i] != '\\' {
 		return false
 	}
-	j := i
+	j := i + repeatedStringByteRunLen(buf[i:])
 	for j < len(buf) && buf[j] == '\\' {
 		j++
 	}
@@ -4933,6 +5292,9 @@ func (t *overlongBearerTracker) tryDeferBackslashRun(buf string, i int, phase ov
 func (t *overlongBearerTracker) resolvePendingBackslash(buf string, atEOF, flushBeforePEM bool) (nextIdx int, stopped bool) {
 	phase := t.pendingBS
 	j := 0
+	if len(buf) > 0 && buf[0] == '\\' {
+		j = repeatedStringByteRunLen(buf)
+	}
 	for j < len(buf) && buf[j] == '\\' {
 		j++
 	}
@@ -5199,7 +5561,60 @@ func (t *overlongBearerTracker) feedWithLimit(data []byte, atEOF, flushBeforePEM
 			t.sepFromCurrentLineIntro = false
 		}
 	}
+	nonSkipUntil := 0
+	cycleWarmAt := -1
+	cycleSnapIdx := -1
+	cyclePeriod := 0
+	cycleEnd := 0
+	var cycleSnap overlongBearerTracker
 	for i < limit {
+		if cyclePeriod > 0 {
+			if i >= cycleEnd {
+				cyclePeriod = 0
+				cycleWarmAt = -1
+				cycleSnapIdx = -1
+			} else if cycleSnapIdx < 0 {
+				if i >= cycleWarmAt {
+					cycleSnap = *t
+					cycleSnapIdx = i
+				}
+			} else if delta := i - cycleSnapIdx; delta > 0 {
+				if delta%cyclePeriod == 0 && *t == cycleSnap {
+					// Preserve a 64-byte trailing lookahead guard before cycleEnd so multi-byte
+					// intro/escape/PEM lookaheads that straddle cycleEnd are always evaluated.
+					if safeEnd := cycleEnd - 64; safeEnd > i {
+						if remCycles := (safeEnd - i) / delta; remCycles > 0 {
+							i += remCycles * delta
+							nonSkipUntil = cycleEnd
+							cyclePeriod = 0
+							cycleWarmAt = -1
+							cycleSnapIdx = -1
+							continue
+						}
+					}
+					nonSkipUntil = cycleEnd
+					cyclePeriod = 0
+					cycleWarmAt = -1
+					cycleSnapIdx = -1
+				} else if delta >= cyclePeriod*8 {
+					nonSkipUntil = cycleEnd
+					cyclePeriod = 0
+					cycleWarmAt = -1
+					cycleSnapIdx = -1
+				}
+			}
+		} else if i >= nonSkipUntil && limit-i >= 512 && buf[i] != buf[i+1] {
+			if p, run := detectSmallPeriodString(buf[i:limit]); p > 0 {
+				if run >= 256+64+p*12 {
+					cyclePeriod = p
+					cycleWarmAt = i + 160
+					cycleSnapIdx = -1
+					cycleEnd = i + run
+				} else {
+					nonSkipUntil = i + run
+				}
+			}
+		}
 		if i+16 <= limit {
 			c := buf[i]
 			if c != '\\' && buf[i+1] == c && buf[i+15] == c {
@@ -5230,6 +5645,7 @@ func (t *overlongBearerTracker) feedWithLimit(data []byte, atEOF, flushBeforePEM
 				}
 				t.canStartBearer = true
 				t.canStartPendingBearer = true
+				i += repeatedStringByteRunLen(buf[i:limit])
 				for i < limit && buf[i] == '\\' {
 					i++
 				}
@@ -5239,7 +5655,9 @@ func (t *overlongBearerTracker) feedWithLimit(data []byte, atEOF, flushBeforePEM
 			if !isHorizontalOrVerticalSpace(c) {
 				t.atIndentOnly = false
 			}
-			t.advanceHeaderOnlyByte(buf, i)
+			if c == ':' || t.headerOnlyState != overlongHeaderOnlyNone {
+				t.advanceHeaderOnlyByte(buf, i)
+			}
 			t.canStartBearer = !isASCIIWordByte(c)
 			t.canStartPendingBearer = !isBearerTokenByte(c) || c == '='
 			i++
@@ -5659,10 +6077,70 @@ func (t *overlongSpaceOnlyTracker) feed(data []byte) {
 		}
 		return
 	}
-	for idx, b := range data {
+	nonSkipUntil := 0
+	cycleSnapAt := -1
+	cycleCheckAt := -1
+	cycleEnd := 0
+	cycleStride := 0
+	var cycleSnap overlongSpaceOnlyTracker
+	for idx := 0; idx < len(data); idx++ {
+		if cycleSnapAt >= 0 {
+			if idx == cycleSnapAt {
+				cycleSnap = *t
+				cycleSnapAt = -1
+			} else if idx > cycleSnapAt {
+				cycleSnapAt = -1
+				cycleCheckAt = -1
+			}
+		} else if cycleCheckAt >= 0 {
+			if idx == cycleCheckAt {
+				if *t == cycleSnap {
+					if remCycles := (cycleEnd - idx) / cycleStride; remCycles > 0 {
+						idx += remCycles * cycleStride
+						nonSkipUntil = cycleEnd
+						cycleCheckAt = -1
+						if idx >= len(data) {
+							break
+						}
+					}
+				} else {
+					nonSkipUntil = cycleEnd
+				}
+				cycleCheckAt = -1
+			} else if idx > cycleCheckAt {
+				cycleCheckAt = -1
+			}
+		}
+		if cycleSnapAt < 0 && cycleCheckAt < 0 && idx >= nonSkipUntil && len(data)-idx >= 512 && data[idx] != data[idx+1] {
+			if p, run := detectSmallPeriodBytes(data[idx:]); p > 0 {
+				warmIn := maxDroppedPEMTailBytes + 16
+				stride := p * 4
+				if run >= warmIn+2*stride {
+					cycleSnapAt = idx + warmIn
+					cycleCheckAt = cycleSnapAt + stride
+					cycleEnd = idx + run
+					cycleStride = stride
+				} else {
+					nonSkipUntil = idx + run
+				}
+			}
+		}
+		b := data[idx]
 		if t.phase == overlongSpaceFail {
 			if t.bracketState != 1 {
 				return
+			}
+			if t.bracketEscBS == 0 && (b == ' ' || b == '\t') && len(data)-idx >= 16 && data[idx+1] == b && data[idx+15] == b {
+				run := repeatedByteRunLen(data[idx:])
+				if int(t.bracketTailBytes)+run > maxDroppedPEMTailBytes-1 {
+					t.bracketTailBytes = maxDroppedPEMTailBytes - 1
+					t.bracketTailOverflow = true
+				} else {
+					t.bracketTailBytes += uint16(run)
+				}
+				t.bracketAfterBytesCap = uint16(min(int(t.bracketAfterBytesCap)+run, maxJSONAuthArrayLookbackBytes))
+				idx += run - 1
+				continue
 			}
 			if int(t.bracketTailBytes) >= maxDroppedPEMTailBytes-1 {
 				t.bracketTailOverflow = true
@@ -5694,6 +6172,10 @@ func (t *overlongSpaceOnlyTracker) feed(data []byte) {
 		case overlongSpaceFail:
 			return
 		case overlongSpaceBase:
+			if (b == ' ' || b == '\t') && len(data)-idx >= 16 && data[idx+1] == b && data[idx+15] == b {
+				idx += repeatedByteRunLen(data[idx:]) - 1
+				continue
+			}
 			if isHorizontalOrVerticalSpace(b) || b == '\r' || b == '\n' {
 				continue
 			}
@@ -6717,7 +7199,32 @@ func (b *boundedDiagBuffer) feedOverlongLineMatcherLocked(data []byte, atEOF boo
 			}
 			if patInfo.kmp != nil {
 				j := st.kmpPos[idx]
-				for _, ch := range chunk {
+				for i := 0; i < len(chunk); {
+					if j == 0 {
+						rel := bytes.IndexByte(chunk[i:], pat[0])
+						if rel < 0 {
+							break
+						}
+						i += rel
+					}
+					if j < len(pat) && chunk[i] == pat[j] {
+						rem := min(len(chunk)-i, len(pat)-j)
+						if rem >= 16 && string(chunk[i:i+rem]) == pat[j:j+rem] {
+							j += rem
+							i += rem
+							continue
+						}
+						if rem >= 16 && chunk[i+1] == chunk[i] && pat[j+1] == pat[j] {
+							step := min(repeatedByteRunLen(chunk[i:i+rem]), repeatedStringByteRunLen(pat[j:j+rem]))
+							if step > 1 {
+								j += step
+								i += step
+								continue
+							}
+						}
+					}
+					ch := chunk[i]
+					i++
 					if j == len(pat) {
 						j = patInfo.kmp[j-1]
 					}
@@ -6978,7 +7485,15 @@ func (b *boundedDiagBuffer) advanceOverlongNonCredBlockKMPLocked(data []byte) {
 	for idx, patInfo := range b.overlongNonCredBlockPats {
 		pat := patInfo.pat
 		j := b.overlongNonCredBlockKMP[idx]
-		for i, ch := range data {
+		for i := 0; i < len(data); {
+			if j == 0 {
+				rel := bytes.IndexByte(data[i:], pat[0])
+				if rel < 0 {
+					break
+				}
+				i += rel
+			}
+			ch := data[i]
 			for j > 0 && ch != pat[j] {
 				j = patInfo.kmp[j-1]
 			}
@@ -6993,6 +7508,7 @@ func (b *boundedDiagBuffer) advanceOverlongNonCredBlockKMPLocked(data []byte) {
 					j = patInfo.kmp[j-1]
 				}
 			}
+			i++
 		}
 		b.overlongNonCredBlockKMP[idx] = j
 	}
@@ -7012,7 +7528,30 @@ func (b *boundedDiagBuffer) feedOverlongQuoteTrackerWithNonCredBlockLocked(data 
 	fed := 0
 	pats := b.overlongNonCredBlockPats
 	kmpState := b.overlongNonCredBlockKMP
-	for i, ch := range data {
+	for i := 0; i < len(data); {
+		allZero := true
+		for idx := range kmpState {
+			if kmpState[idx] != 0 {
+				allZero = false
+				break
+			}
+		}
+		if allZero {
+			nearest := -1
+			for idx := range pats {
+				if rel := bytes.IndexByte(data[i:], pats[idx].pat[0]); rel >= 0 && (nearest < 0 || rel < nearest) {
+					nearest = rel
+					if nearest == 0 {
+						break
+					}
+				}
+			}
+			if nearest < 0 {
+				break
+			}
+			i += nearest
+		}
+		ch := data[i]
 		for idx := range pats {
 			pat := pats[idx].pat
 			j := kmpState[idx]
@@ -7036,6 +7575,7 @@ func (b *boundedDiagBuffer) feedOverlongQuoteTrackerWithNonCredBlockLocked(data 
 			}
 			kmpState[idx] = j
 		}
+		i++
 	}
 	if fed < len(data) {
 		b.overlongQuoteTracker.feed(data[fed:])
@@ -18213,6 +18753,9 @@ func matchJSONKeyAuthBeforeQuote(prefix string, innerEnd int) bool {
 		}
 		break
 	}
+	if baseEnd < len("authorization")+1 || (prefix[baseEnd-1] != 'n' && prefix[baseEnd-1] != 'N') {
+		return false
+	}
 	var leafStart int
 	switch {
 	case hasSuffixEqualFoldASCII(prefix, baseEnd, "proxy-authorization"):
@@ -18408,20 +18951,69 @@ func indexASCIIFold(s, lowerSub string) int {
 	if len(s) < n {
 		return -1
 	}
-	first := lowerSub[0]
+	pivot := 0
+	if len(s) >= 64 && n > 1 {
+		pivot = pickASCIIFoldPivot(lowerSub, foldASCIILowerByte(s[len(s)/2]))
+	}
+	first := lowerSub[pivot]
 	firstUpper := first
 	if first >= 'a' && first <= 'z' {
 		firstUpper = first - ('a' - 'A')
 	}
-	limit := len(s) - n
-	for i := 0; i <= limit; i++ {
-		c := s[i]
-		if c != first && c != firstUpper {
-			continue
+	pLimit := len(s) - n + pivot
+	if first == firstUpper {
+		for p := pivot; p <= pLimit; {
+			rel := strings.IndexByte(s[p:pLimit+1], first)
+			if rel < 0 {
+				return -1
+			}
+			p += rel
+			i := p - pivot
+			matched := true
+			for j := 0; j < n; j++ {
+				if j != pivot && foldASCIILowerByte(s[i+j]) != lowerSub[j] {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				return i
+			}
+			p++
 		}
+		return -1
+	}
+	nextLo := -2
+	nextHi := -2
+	for p := pivot; p <= pLimit; {
+		if nextLo != -1 && (nextLo == -2 || nextLo < p) {
+			if rel := strings.IndexByte(s[p:pLimit+1], first); rel >= 0 {
+				nextLo = p + rel
+			} else {
+				nextLo = -1
+			}
+		}
+		if nextHi != -1 && (nextHi == -2 || nextHi < p) {
+			if rel := strings.IndexByte(s[p:pLimit+1], firstUpper); rel >= 0 {
+				nextHi = p + rel
+			} else {
+				nextHi = -1
+			}
+		}
+		switch {
+		case nextLo < 0 && nextHi < 0:
+			return -1
+		case nextLo < 0:
+			p = nextHi
+		case nextHi < 0 || nextLo < nextHi:
+			p = nextLo
+		default:
+			p = nextHi
+		}
+		i := p - pivot
 		matched := true
-		for j := 1; j < n; j++ {
-			if foldASCIILowerByte(s[i+j]) != lowerSub[j] {
+		for j := 0; j < n; j++ {
+			if j != pivot && foldASCIILowerByte(s[i+j]) != lowerSub[j] {
 				matched = false
 				break
 			}
@@ -18429,6 +19021,7 @@ func indexASCIIFold(s, lowerSub string) int {
 		if matched {
 			return i
 		}
+		p++
 	}
 	return -1
 }
@@ -19680,6 +20273,10 @@ var (
 	reDiagPathOpPrefix                 = regexp.MustCompile(`(?:open|lstat|stat|CreateFile|(?:(?:reading|parsing|loading)\s+)?credentials(?:\s+file|\.file):?)\s+`)
 	reDiagPendingBearerLine            = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.~+/-]|\\+[nrtfv]|\\+u000[9a-dA-D])(Bearer)(?:[ \t\v\f\r]|\\+[nrtfv]|\\+u000[9a-dA-D])*(?:\\+\r?)?$`)
 )
+
+func mayContainDiagPathOpPrefix(s string) bool {
+	return len(s) >= 5 && (strings.IndexByte(s, ' ') >= 0 || strings.ContainsAny(s, "\t\n\r\f"))
+}
 
 func isDiagJSONCredentialKey(rawKey string) bool {
 	if strings.IndexByte(rawKey, '\\') >= 0 {
@@ -23918,14 +24515,11 @@ func collectStandaloneDataURISpansInLine(line string, lineOffset int, enclosingM
 	}
 	var spans []diagSpan
 	for i := 0; i+5 < len(line); {
-		if (line[i] != 'd' && line[i] != 'D') ||
-			(line[i+1] != 'a' && line[i+1] != 'A') ||
-			(line[i+2] != 't' && line[i+2] != 'T') ||
-			(line[i+3] != 'a' && line[i+3] != 'A') ||
-			line[i+4] != ':' {
-			i++
-			continue
+		rel := indexASCIIFold(line[i:], "data:")
+		if rel < 0 || i+rel+5 >= len(line) {
+			break
 		}
+		i += rel
 		if i > 0 && isASCIIWordByte(line[i-1]) {
 			i++
 			continue
@@ -29775,10 +30369,12 @@ func (s *logfmtCredEvalState) evalHardUnsafeSlice(key string, start, end int) {
 		s.appendHardUnsafe(start, end)
 		return
 	}
-	if opLoc := reDiagPathOpPrefix.FindStringIndex(val); opLoc != nil {
-		prefix := strings.ReplaceAll(val[:opLoc[0]], `\"`, "")
-		if isSafeLogfmtPathOpPrefix(prefix) {
-			return
+	if mayContainDiagPathOpPrefix(val) {
+		if opLoc := reDiagPathOpPrefix.FindStringIndex(val); opLoc != nil {
+			prefix := strings.ReplaceAll(val[:opLoc[0]], `\"`, "")
+			if isSafeLogfmtPathOpPrefix(prefix) {
+				return
+			}
 		}
 	}
 	if isUnsafeLogfmtSiblingValue(key, val) {
@@ -29809,7 +30405,10 @@ func (s *logfmtCredEvalState) evalQuotedField(key string, valStart, closeQ int) 
 		return
 	}
 	isSafePrimaryStatus := isPrimaryStatusLogfmtKey(key) && isSafePrimaryCredentialsStatusProse(val)
-	opLocs := reDiagPathOpPrefix.FindAllStringIndex(val, -1)
+	var opLocs [][]int
+	if mayContainDiagPathOpPrefix(val) {
+		opLocs = reDiagPathOpPrefix.FindAllStringIndex(val, -1)
+	}
 	switch {
 	case len(opLocs) > 0:
 		prefix := val[:opLocs[0][0]]
@@ -31814,9 +32413,32 @@ func hasLineAuthHTTPStatus401Or403(line string) bool {
 			if kEnd <= kStart {
 				continue
 			}
-			switch strings.ToLower(line[kStart:kEnd]) {
-			case "status", "status_code", "http.status_code", "response", "response_code", "http_status", "http_code":
-				return true
+			key := line[kStart:kEnd]
+			switch len(key) {
+			case len("status"):
+				if strings.EqualFold(key, "status") {
+					return true
+				}
+			case len("response"):
+				if strings.EqualFold(key, "response") {
+					return true
+				}
+			case len("http_code"):
+				if strings.EqualFold(key, "http_code") {
+					return true
+				}
+			case len("status_code"):
+				if strings.EqualFold(key, "status_code") || strings.EqualFold(key, "http_status") {
+					return true
+				}
+			case len("response_code"):
+				if strings.EqualFold(key, "response_code") {
+					return true
+				}
+			case len("http.status_code"):
+				if strings.EqualFold(key, "http.status_code") {
+					return true
+				}
 			}
 		}
 	}
@@ -32026,6 +32648,9 @@ func collectCollectorPathErrorSpansInLineWithContainerStateAndEnclosingMasks(lin
 	coveredTailEnd := -1
 	cursor := 0
 	for cursor < len(line) {
+		if !mayContainDiagPathOpPrefix(line[cursor:]) {
+			break
+		}
 		loc := reDiagPathOpPrefix.FindStringIndex(line[cursor:])
 		if loc == nil {
 			break
@@ -33101,8 +33726,10 @@ func hasUnsafeLogfmtFilenameOperandInSuffix(key, val string) bool {
 	if hasDisallowedCredentialFileExt(val) || strings.IndexByte(val, '/') >= 0 || hasWindowsDrivePrefixAnywhere(val) || hasExplicitBackslashPath(val) {
 		return true
 	}
-	if loc := reDiagPathOpPrefix.FindStringIndex(val); loc != nil && looksLikePathOrQuoteOperand(val[loc[1]:]) {
-		return true
+	if mayContainDiagPathOpPrefix(val) {
+		if loc := reDiagPathOpPrefix.FindStringIndex(val); loc != nil && looksLikePathOrQuoteOperand(val[loc[1]:]) {
+			return true
+		}
 	}
 	return false
 }
@@ -38118,7 +38745,17 @@ func collectJSONLogMessageKVSecretSpansInLine(line string, lineOffset int, enclo
 	}
 	eol := stripSingleTrailingCR(line, len(line))
 	bareTokensCtx := bareTokensCtxUncomputed
-	allowAmbiguousOpaque := hasLineAuthOrCapabilityContext(line)
+	var (
+		allowAmbiguousOpaqueComputed bool
+		allowAmbiguousOpaqueVal      bool
+	)
+	getAllowAmbiguousOpaque := func() bool {
+		if !allowAmbiguousOpaqueComputed {
+			allowAmbiguousOpaqueVal = hasLineAuthOrCapabilityContext(line)
+			allowAmbiguousOpaqueComputed = true
+		}
+		return allowAmbiguousOpaqueVal
+	}
 	var spans []diagSpan
 	for pos := 0; pos < eol; {
 		rel := strings.IndexByte(line[pos:eol], ':')
@@ -38178,11 +38815,11 @@ func collectJSONLogMessageKVSecretSpansInLine(line string, lineOffset int, enclo
 				nextPos = max(pos, valEnd+2)
 			}
 			if isMsgKey {
-				if kvSpans := collectKVSecretSpansInJSONMsgSlice(line, line[valStart:valEnd], lineOffset+valStart, true, allowAmbiguousOpaque, enclosingMasks, &bareTokensCtx); len(kvSpans) > 0 {
+				if kvSpans := collectKVSecretSpansInJSONMsgSlice(line, line[valStart:valEnd], lineOffset+valStart, true, getAllowAmbiguousOpaque(), enclosingMasks, &bareTokensCtx); len(kvSpans) > 0 {
 					spans = append(spans, kvSpans...)
 				}
 			} else {
-				spans = appendJSONStringURLQuerySpans(spans, line[valStart:valEnd], lineOffset+valStart, allowAmbiguousOpaque, enclosingMasks)
+				spans = appendJSONStringURLQuerySpans(spans, line[valStart:valEnd], lineOffset+valStart, getAllowAmbiguousOpaque(), enclosingMasks)
 			}
 			pos = nextPos
 			continue
@@ -38199,11 +38836,11 @@ func collectJSONLogMessageKVSecretSpansInLine(line string, lineOffset int, enclo
 			nextPos = max(pos, valEnd+1)
 		}
 		if isMsgKey {
-			if kvSpans := collectKVSecretSpansInJSONMsgSlice(line, line[valStart:valEnd], lineOffset+valStart, false, allowAmbiguousOpaque, enclosingMasks, &bareTokensCtx); len(kvSpans) > 0 {
+			if kvSpans := collectKVSecretSpansInJSONMsgSlice(line, line[valStart:valEnd], lineOffset+valStart, false, getAllowAmbiguousOpaque(), enclosingMasks, &bareTokensCtx); len(kvSpans) > 0 {
 				spans = append(spans, kvSpans...)
 			}
 		} else {
-			spans = appendJSONStringURLQuerySpans(spans, line[valStart:valEnd], lineOffset+valStart, allowAmbiguousOpaque, enclosingMasks)
+			spans = appendJSONStringURLQuerySpans(spans, line[valStart:valEnd], lineOffset+valStart, getAllowAmbiguousOpaque(), enclosingMasks)
 		}
 		pos = nextPos
 	}

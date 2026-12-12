@@ -16,6 +16,7 @@ import (
 
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -892,10 +893,15 @@ func EncodeMetricWire(in *transform.MetricWireInput, maxRowBytes int) ([]byte, i
 			}
 			buf = appendVarintField(buf, 2, uint64(ex.Timestamp()))
 			switch ex.ValueType() {
-			case 2: // pmetric.ExemplarValueTypeDouble
+			case pmetric.ExemplarValueTypeDouble:
 				buf = appendDoubleField(buf, 3, ex.DoubleValue())
-			case 1: // pmetric.ExemplarValueTypeInt
+			case pmetric.ExemplarValueTypeInt:
 				buf = appendVarintField(buf, 4, uint64(ex.IntValue()))
+			case pmetric.ExemplarValueTypeEmpty:
+				// No exemplar value set; leave value_double and value_int64 unset.
+			default:
+				// Leave value fields unset for any unrecognized future
+				// pmetric.ExemplarValueType, matching internal/transform/metrics.go.
 			}
 			if sid := ex.SpanID(); !sid.IsEmpty() {
 				hex.Encode(hexBuf[:16], sid[:])

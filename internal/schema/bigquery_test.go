@@ -893,3 +893,265 @@ func TestBuildSearchIndexDDLAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func assertNoNilFields(t *testing.T, s bq.Schema, prefix string) {
+	t.Helper()
+	for i, f := range s {
+		if f == nil {
+			t.Fatalf("%snil *bigquery.FieldSchema at index %d", prefix, i)
+		}
+		assertNoNilFields(t, f.Schema, prefix+f.Name+".")
+	}
+}
+
+func TestReconcileAdditiveSchemaCaseInsensitiveAndNilElements(t *testing.T) {
+	want := SpansTableSchema()
+
+	t.Run("mixed_case_complete_schema_reports_unchanged_and_preserves_casing", func(t *testing.T) {
+		live, err := ToBigQuery(want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		renameTop := map[string]string{
+			"start_time":   "Start_Time",
+			"trace_id":     "Trace_Id",
+			"service_name": "Service_Name",
+			"status":       "Status",
+			"object_refs":  "Object_Refs",
+			"resource":     "Resource",
+		}
+		for _, f := range live {
+			if mixed, ok := renameTop[f.Name]; ok {
+				f.Name = mixed
+			}
+			switch f.Name {
+			case "Status":
+				for _, sf := range f.Schema {
+					switch sf.Name {
+					case "code":
+						sf.Name = "Code"
+					case "code_name":
+						sf.Name = "Code_Name"
+					case "message":
+						sf.Name = "Message"
+						sf.PolicyTags = &bq.PolicyTagList{Names: []string{testPolicyTag}}
+					}
+				}
+			case "Object_Refs":
+				for _, sf := range f.Schema {
+					if sf.Name == "uri" {
+						sf.Name = "URI"
+						sf.PolicyTags = &bq.PolicyTagList{Names: []string{testPolicyTag}}
+					}
+				}
+			case "Resource":
+				for _, sf := range f.Schema {
+					if sf.Name == "dropped_attributes_count" {
+						sf.Name = "Dropped_Attributes_Count"
+					}
+				}
+			}
+		}
+
+		merged, changed, err := ReconcileAdditiveSchema(live, want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if changed {
+			t.Fatalf("mixed-case complete schema reported changed=true; len(merged)=%d len(live)=%d", len(merged), len(live))
+		}
+		assertNoNilFields(t, merged, "")
+		assertBigQuerySchemaEqual(t, merged, live)
+		assertPolicyTagsCopied(t, merged, live, []string{"Object_Refs.URI", "Status.Message"})
+
+		haveProto, err := FromBigQuery(merged)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diffs := CompatibilityDifferences(want, haveProto); len(diffs) != 0 {
+			t.Fatalf("CompatibilityDifferences on mixed-case complete schema = %v, want nil", diffs)
+		}
+		md := &bq.TableMetadata{
+			Schema: merged,
+			Labels: ContractLabels(ContractV1),
+		}
+		if _, err := ValidateTableLabelsAndStructure(ContractV1, want, md, "destination table proj.ds.otel_spans"); err != nil {
+			t.Fatalf("ValidateTableLabelsAndStructure rejected mixed-case schema: %v", err)
+		}
+	})
+
+	t.Run("mixed_case_partial_schema_with_nil_entries_adds_only_missing_and_strips_nils", func(t *testing.T) {
+		base, err := ToBigQuery(want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		existing := bq.Schema{nil}
+		for _, f := range base {
+			if f.Name == "scope_schema_url" || f.Name == "object_refs" {
+				continue
+			}
+			copyF := *f
+			switch copyF.Name {
+			case "trace_id":
+				copyF.Name = "Trace_Id"
+			case "service_name":
+				copyF.Name = "Service_Name"
+			case "status":
+				copyF.Name = "Status"
+				copyF.Schema = bq.Schema{
+					nil,
+					{Name: "Code", Type: bq.IntegerFieldType},
+					{
+						Name:       "Message",
+						Type:       bq.StringFieldType,
+						PolicyTags: &bq.PolicyTagList{Names: []string{testPolicyTag}},
+					},
+					nil,
+				}
+			}
+			existing = append(existing, &copyF)
+		}
+		existing = append(existing,
+			nil,
+			&bq.FieldSchema{
+				Name: "Operator_Notes",
+				Type: bq.RecordFieldType,
+				Schema: bq.Schema{
+					nil,
+					{
+						Name:       "Note_Text",
+						Type:       bq.StringFieldType,
+						PolicyTags: &bq.PolicyTagList{Names: []string{testPolicyTag}},
+					},
+				},
+			},
+			nil,
+		)
+
+		merged, changed, err := ReconcileAdditiveSchema(existing, want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !changed {
+			t.Fatal("expected changed=true when additive top-level and nested fields are missing")
+		}
+		assertNoNilFields(t, merged, "")
+
+		// Existing mixed-case names must be preserved without adding lowercase duplicates.
+		for _, preserved := range []string{"Trace_Id", "Service_Name", "Status", "Status.Code", "Status.Message", "Operator_Notes", "Operator_Notes.Note_Text"} {
+			if fieldAt(merged, preserved) == nil {
+				t.Errorf("merged schema lost existing field casing %s", preserved)
+			}
+		}
+		for _, dup := range []string{"trace_id", "service_name", "status", "Status.code", "Status.message"} {
+			if fieldAt(merged, dup) != nil {
+				t.Errorf("merged schema added duplicate lowercase column %s alongside mixed-case column", dup)
+			}
+		}
+		// Genuinely missing additive fields must be appended in canonical casing.
+		for _, added := range []string{"scope_schema_url", "object_refs", "object_refs.uri", "Status.code_name"} {
+			if fieldAt(merged, added) == nil {
+				t.Errorf("merged schema missing expected additive field %s", added)
+			}
+		}
+
+		haveProto, err := FromBigQuery(merged)
+		if err != nil {
+			t.Fatalf("FromBigQuery(merged) failed (possible nil slot): %v", err)
+		}
+		if diffs := CompatibilityDifferences(want, haveProto); len(diffs) != 0 {
+			t.Fatalf("reconciled mixed-case schema still has differences: %v", diffs)
+		}
+	})
+
+	t.Run("nil_want_strips_nil_slots_and_preserves_nil_existing", func(t *testing.T) {
+		gotNil, changed, err := ReconcileAdditiveSchema(nil, nil)
+		if err != nil || changed || gotNil != nil {
+			t.Fatalf("ReconcileAdditiveSchema(nil, nil) = (%v, %v, %v), want (nil, false, nil)", gotNil, changed, err)
+		}
+		withNils := bq.Schema{
+			nil,
+			{Name: "Trace_Id", Type: bq.StringFieldType},
+			nil,
+		}
+		got, changed, err := ReconcileAdditiveSchema(withNils, nil)
+		if err != nil || changed {
+			t.Fatalf("ReconcileAdditiveSchema(withNils, nil) = (_, %v, %v), want changed=false, err=nil", changed, err)
+		}
+		assertNoNilFields(t, got, "")
+		if len(got) != 1 || got[0].Name != "Trace_Id" {
+			t.Fatalf("ReconcileAdditiveSchema(withNils, nil) = %+v, want single Trace_Id field", got)
+		}
+	})
+}
+
+func TestCompatibilityDifferencesCaseInsensitive(t *testing.T) {
+	want := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+		{Name: "start_time", Type: storagepb.TableFieldSchema_TIMESTAMP, Mode: storagepb.TableFieldSchema_REQUIRED},
+		{Name: "trace_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+		{
+			Name: "status", Type: storagepb.TableFieldSchema_STRUCT, Mode: storagepb.TableFieldSchema_NULLABLE,
+			Fields: []*storagepb.TableFieldSchema{
+				{Name: "code", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "code_name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+			},
+		},
+		{
+			Name: "object_refs", Type: storagepb.TableFieldSchema_STRUCT, Mode: storagepb.TableFieldSchema_REPEATED,
+			Fields: []*storagepb.TableFieldSchema{
+				{Name: "uri", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+			},
+		},
+	}}
+
+	mixedCompatible := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+		{Name: "Start_Time", Type: storagepb.TableFieldSchema_TIMESTAMP, Mode: storagepb.TableFieldSchema_REQUIRED},
+		{Name: "TRACE_ID", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+		{
+			Name: "Status", Type: storagepb.TableFieldSchema_STRUCT, Mode: storagepb.TableFieldSchema_NULLABLE,
+			Fields: []*storagepb.TableFieldSchema{
+				{Name: "Code", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "Code_Name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "Extra_Note", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+			},
+		},
+		{
+			Name: "Object_Refs", Type: storagepb.TableFieldSchema_STRUCT, Mode: storagepb.TableFieldSchema_REPEATED,
+			Fields: []*storagepb.TableFieldSchema{
+				// REQUIRED -> NULLABLE relaxation on a mixed-case nested subfield remains compatible.
+				{Name: "URI", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+			},
+		},
+		{Name: "Custom_Tenant", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+	}}
+	if diffs := CompatibilityDifferences(want, mixedCompatible); len(diffs) != 0 {
+		t.Fatalf("CompatibilityDifferences(mixedCompatible) = %v, want nil", diffs)
+	}
+
+	t.Run("mixed_case_type_and_mode_mismatches_reported_not_missing", func(t *testing.T) {
+		bad := proto.Clone(mixedCompatible).(*storagepb.TableSchema)
+		bad.Fields[1].Type = storagepb.TableFieldSchema_INT64           // TRACE_ID: INT64 vs STRING
+		bad.Fields[1].Mode = storagepb.TableFieldSchema_REQUIRED        // TRACE_ID: REQUIRED vs NULLABLE
+		bad.Fields[2].Fields[1].Type = storagepb.TableFieldSchema_INT64 // Status.Code_Name: INT64 vs STRING
+		bad.Fields[3].Mode = storagepb.TableFieldSchema_NULLABLE        // Object_Refs: NULLABLE vs REPEATED
+		bad.Fields = append(bad.Fields, &storagepb.TableFieldSchema{    // Genuine extra REQUIRED top-level field
+			Name: "Extra_Required_Top", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED,
+		})
+		bad.Fields[2].Fields = append(bad.Fields[2].Fields, &storagepb.TableFieldSchema{ // Genuine extra REQUIRED nested field
+			Name: "Extra_Required_Sub", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED,
+		})
+
+		diffs := CompatibilityDifferences(want, bad)
+		wantDiffs := []string{
+			"trace_id has type INT64, want STRING",
+			"trace_id has mode REQUIRED, want NULLABLE",
+			"status.code_name has type INT64, want STRING",
+			"status.Extra_Required_Sub is an extra REQUIRED field",
+			"object_refs has mode NULLABLE, want REPEATED",
+			"Extra_Required_Top is an extra REQUIRED field",
+		}
+		if !slices.Equal(diffs, wantDiffs) {
+			t.Fatalf("CompatibilityDifferences(bad) =\n  %v\nwant:\n  %v", diffs, wantDiffs)
+		}
+	})
+}
