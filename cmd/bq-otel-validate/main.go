@@ -28,6 +28,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 	"time"
 
@@ -129,22 +130,28 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
 
-	bqOpts, closeBQAuth, err := authFlags.BigQueryRESTOptions(ctx, bigQueryClientOptions()...)
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "bq-otel-validate: %v\n", err)
-		return 1
+	needsREST := slices.Contains(cats, validate.CategorySchema) ||
+		slices.Contains(cats, validate.CategoryViews) ||
+		slices.Contains(cats, validate.CategoryIAM)
+	if needsREST {
+		bqOpts, closeBQAuth, err := authFlags.BigQueryRESTOptions(ctx, bigQueryClientOptions()...)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "bq-otel-validate: %v\n", err)
+			return 1
+		}
+		defer closeBQAuth()
+		cfg.ClientOptions = bqOpts
 	}
-	defer closeBQAuth()
 
-	writeOpts, closeWriteAuth, err := authFlags.BigQueryWriteOptions(ctx, writeClientOptions()...)
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "bq-otel-validate: %v\n", err)
-		return 1
+	if slices.Contains(cats, validate.CategoryStorageWrite) {
+		writeOpts, closeWriteAuth, err := authFlags.BigQueryWriteOptions(ctx, writeClientOptions()...)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "bq-otel-validate: %v\n", err)
+			return 1
+		}
+		defer closeWriteAuth()
+		cfg.WriteClientOptions = writeOpts
 	}
-	defer closeWriteAuth()
-
-	cfg.ClientOptions = bqOpts
-	cfg.WriteClientOptions = writeOpts
 
 	report, err := validate.Run(ctx, cfg)
 	if report != nil {

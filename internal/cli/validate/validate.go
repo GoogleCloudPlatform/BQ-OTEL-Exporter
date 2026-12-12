@@ -307,30 +307,33 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	if err := cfg.normalize(); err != nil {
 		return nil, err
 	}
-	ua := clientinfo.Agent(clientinfo.ValidateToken, "")
-	httpOpts := make([]option.ClientOption, 0, len(cfg.ClientOptions)+1)
-	httpOpts = append(httpOpts, option.WithUserAgent(ua))
-	httpOpts = append(httpOpts, cfg.ClientOptions...)
-	hc, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{bigqueryapi.BigqueryScope}, httpOpts...)
-	if err != nil {
-		return nil, fmt.Errorf("creating BigQuery HTTP client: %w", err)
-	}
-	defer cleanup()
-	opts := []option.ClientOption{option.WithHTTPClient(hc)}
-	if endpoint != "" {
-		opts = append(opts, option.WithEndpoint(endpoint))
-	} else {
-		for _, opt := range httpOpts {
-			if rt := reflect.TypeOf(opt); rt != nil && rt.Name() == "withUniverseDomain" {
-				opts = append(opts, opt)
+	var client *bq.Client
+	if cfg.needsRESTClient() {
+		ua := clientinfo.Agent(clientinfo.ValidateToken, "")
+		httpOpts := make([]option.ClientOption, 0, len(cfg.ClientOptions)+1)
+		httpOpts = append(httpOpts, option.WithUserAgent(ua))
+		httpOpts = append(httpOpts, cfg.ClientOptions...)
+		hc, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{bigqueryapi.BigqueryScope}, httpOpts...)
+		if err != nil {
+			return nil, fmt.Errorf("creating BigQuery HTTP client: %w", err)
+		}
+		defer cleanup()
+		opts := []option.ClientOption{option.WithHTTPClient(hc)}
+		if endpoint != "" {
+			opts = append(opts, option.WithEndpoint(endpoint))
+		} else {
+			for _, opt := range httpOpts {
+				if rt := reflect.TypeOf(opt); rt != nil && rt.Name() == "withUniverseDomain" {
+					opts = append(opts, opt)
+				}
 			}
 		}
+		client, err = bq.NewClient(ctx, cfg.Project, opts...)
+		if err != nil {
+			return nil, fmt.Errorf("creating BigQuery client: %w", err)
+		}
+		defer func() { _ = client.Close() }()
 	}
-	client, err := bq.NewClient(ctx, cfg.Project, opts...)
-	if err != nil {
-		return nil, fmt.Errorf("creating BigQuery client: %w", err)
-	}
-	defer func() { _ = client.Close() }()
 
 	v := &validator{
 		cfg:      cfg,
@@ -539,12 +542,16 @@ func (v *validator) qualify(id string) string {
 
 func (v *validator) add(c Check) { v.checks[c.Category] = append(v.checks[c.Category], c) }
 
+func (c Config) needsRESTClient() bool {
+	return slices.Contains(c.Checks, CategorySchema) ||
+		slices.Contains(c.Checks, CategoryViews) ||
+		slices.Contains(c.Checks, CategoryIAM)
+}
+
 func (v *validator) run(ctx context.Context) {
-	if v.checkDataset(ctx) {
-		if v.enabled(CategorySchema) || v.enabled(CategoryViews) || v.enabled(CategoryIAM) {
-			for _, t := range v.tables {
-				t.md, t.err = v.client.Dataset(v.cfg.Dataset).Table(t.id).Metadata(ctx)
-			}
+	if v.cfg.needsRESTClient() && v.checkDataset(ctx) {
+		for _, t := range v.tables {
+			t.md, t.err = v.client.Dataset(v.cfg.Dataset).Table(t.id).Metadata(ctx)
 		}
 		if v.enabled(CategorySchema) {
 			for _, t := range v.tables {
@@ -566,8 +573,8 @@ func (v *validator) run(ctx context.Context) {
 }
 
 // checkDataset reads the dataset's metadata and reports whether the table,
-// view, and permission checks can go on. A missing dataset always fails the
-// report, whichever categories run.
+// view, and permission checks can go on. A missing dataset fails the report
+// whenever any REST check category (schema, views, or iam) runs.
 func (v *validator) checkDataset(ctx context.Context) bool {
 	id := v.cfg.Project + "." + v.cfg.Dataset
 	md, err := v.client.Dataset(v.cfg.Dataset).Metadata(ctx)

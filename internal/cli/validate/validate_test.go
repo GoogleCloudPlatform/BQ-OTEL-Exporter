@@ -1307,22 +1307,22 @@ func TestRunCheckSubsets(t *testing.T) {
 		if len(r.Checks) != 1 || r.Checks[0].Category != CategoryStorageWrite || !r.Conforms {
 			t.Errorf("checks:%s\nwant only a passing write probe", listChecks(r))
 		}
-		if requests, _ := f.recorded(); len(requests) != 1 {
-			t.Errorf("calls = %q, want only datasets.get", requests)
+		if requests, _ := f.recorded(); len(requests) != 0 {
+			t.Errorf("calls = %q, want zero REST calls", requests)
 		}
 	})
-	t.Run("storage write only, dataset missing", func(t *testing.T) {
+	t.Run("views only, dataset missing", func(t *testing.T) {
 		f := newFake(t)
 		f.edit(func() {
 			f.datasetFailure = &apiFailure{code: http.StatusNotFound, reason: "notFound", message: "Not found"}
 		})
 		cfg := f.config()
-		cfg.Checks = []Category{CategoryStorageWrite}
+		cfg.Checks = []Category{CategoryViews}
 		r := f.run(cfg)
-		// A missing dataset fails the report whichever checks run.
+		// A missing dataset fails the report when REST check categories run.
 		expectCheck(t, r, CategorySchema, "dataset", StatusFail, "dataset not found")
-		if r.Conforms || len(r.Checks) != 2 {
-			t.Errorf("Conforms = %v, checks:%s\nwant the dataset failure and the write probe", r.Conforms, listChecks(r))
+		if r.Conforms || len(r.Checks) != 1 {
+			t.Errorf("Conforms = %v, checks:%s\nwant only the dataset failure", r.Conforms, listChecks(r))
 		}
 	})
 	t.Run("schema only", func(t *testing.T) {
@@ -2188,4 +2188,65 @@ func TestRunForwardsUniverseDomainOverEnv(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunStorageWriteOnlyAgainstWriteOnlyFake(t *testing.T) {
+	write := bqfake.NewServer(t)
+	if err := write.SeedTable(testProject, testDataset, DefaultTracesTable, schema.SpansTableSchema()); err != nil {
+		t.Fatalf("SeedTable: %v", err)
+	}
+
+	t.Run("rejects REST endpoint untouched and passes via Storage Write gRPC", func(t *testing.T) {
+		var restHits int
+		rejectREST := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			restHits++
+			http.Error(w, "Storage Write PSC host does not serve BigQuery REST: "+r.URL.Path, http.StatusNotFound)
+		}))
+		defer rejectREST.Close()
+
+		cfg := Config{
+			Project: testProject,
+			Dataset: testDataset,
+			Checks:  []Category{CategoryStorageWrite},
+			ClientOptions: []option.ClientOption{
+				option.WithEndpoint(rejectREST.URL + "/bigquery/v2/"),
+				option.WithoutAuthentication(),
+			},
+			WriteClientOptions: write.WriteClientOptions(),
+		}
+		report, err := Run(context.Background(), cfg)
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if restHits != 0 {
+			t.Errorf("REST endpoint received %d requests, want 0", restHits)
+		}
+		if !report.Conforms {
+			t.Errorf("report.Conforms = false, want true; checks:%s", listChecks(report))
+		}
+		if len(report.Checks) != 1 {
+			t.Fatalf("len(report.Checks) = %d, want 1; checks:%s", len(report.Checks), listChecks(report))
+		}
+		expectCheck(t, report, CategoryStorageWrite, "default stream", StatusPass, "GetWriteStream answered")
+	})
+
+	t.Run("skips REST client creation entirely when ClientOptions is nil", func(t *testing.T) {
+		// Point ADC at a nonexistent file so any REST client creation would fail.
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", t.TempDir()+"/missing-adc.json")
+
+		cfg := Config{
+			Project:            testProject,
+			Dataset:            testDataset,
+			Checks:             []Category{CategoryStorageWrite},
+			WriteClientOptions: write.WriteClientOptions(),
+		}
+		report, err := Run(context.Background(), cfg)
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if !report.Conforms || len(report.Checks) != 1 {
+			t.Fatalf("Conforms = %v, checks:%s; want single passing storage_write check", report.Conforms, listChecks(report))
+		}
+		expectCheck(t, report, CategoryStorageWrite, "default stream", StatusPass, "GetWriteStream answered")
+	})
 }

@@ -1396,18 +1396,78 @@ func TestGoogleCloudUniverseDomainEnvAndSyncValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("ambient sovereign ADC with default universe fails synchronously", func(t *testing.T) {
+	t.Run("ambient sovereign ADC with default universe fails synchronously across all builders with guidance", func(t *testing.T) {
 		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
 		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", sovereignSA)
 
+		ctx := context.Background()
 		cfg := &Config{QuotaProject: "billing-proj"}
-		_, closeBQ, err := cfg.BigQueryRESTOptions(context.Background())
-		if err == nil {
-			closeBQ()
-			t.Fatal("BigQueryRESTOptions succeeded for sovereign ADC under default universe, want conflict error")
+		for _, tc := range []struct {
+			name string
+			fn   func() ([]option.ClientOption, func(), error)
+		}{
+			{name: "BigQueryRESTOptions", fn: func() ([]option.ClientOption, func(), error) { return cfg.BigQueryRESTOptions(ctx) }},
+			{name: "BigQueryWriteOptions", fn: func() ([]option.ClientOption, func(), error) { return cfg.BigQueryWriteOptions(ctx) }},
+			{name: "StorageOptions", fn: func() ([]option.ClientOption, func(), error) { return cfg.StorageOptions(ctx, nil) }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, cleanup, err := tc.fn()
+				if err == nil {
+					cleanup()
+					t.Fatalf("%s succeeded for sovereign ADC under default universe, want conflict error", tc.name)
+				}
+				for _, want := range []string{
+					"conflicts with credentials universe_domain",
+					"-universe-domain",
+					"GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+				} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("%s error = %q, want substring %q", tc.name, err.Error(), want)
+					}
+				}
+			})
 		}
-		if !strings.Contains(err.Error(), "conflicts with credentials universe_domain") {
-			t.Errorf("BigQueryRESTOptions error = %q, want universe_domain conflict", err.Error())
+
+		// Explicit -universe-domain matching ambient sovereign ADC + -quota-project succeeds.
+		matchingCfg := &Config{
+			QuotaProject:   "billing-proj",
+			UniverseDomain: "sovereign.example",
+		}
+		bqOpts, closeBQ, err := matchingCfg.BigQueryRESTOptions(ctx)
+		if err != nil {
+			t.Fatalf("BigQueryRESTOptions with matching -universe-domain: %v", err)
+		}
+		defer closeBQ()
+		_, bqEP, closeBQHC, err := googlehttp.NewClient(ctx, []string{bigqueryapi.BigqueryScope}, bqOpts...)
+		if err != nil {
+			t.Fatalf("googlehttp.NewClient(BQ): %v", err)
+		}
+		defer closeBQHC()
+		if want := "https://bigquery.sovereign.example/bigquery/v2/"; bqEP != want {
+			t.Errorf("BQ REST endpoint = %q, want %q", bqEP, want)
+		}
+
+		wOpts, closeW, err := matchingCfg.BigQueryWriteOptions(ctx)
+		if err != nil {
+			t.Fatalf("BigQueryWriteOptions with matching -universe-domain: %v", err)
+		}
+		defer closeW()
+		if len(wOpts) == 0 {
+			t.Error("BigQueryWriteOptions returned empty options")
+		}
+
+		stOpts, closeSt, err := matchingCfg.StorageOptions(ctx, nil)
+		if err != nil {
+			t.Fatalf("StorageOptions with matching -universe-domain: %v", err)
+		}
+		defer closeSt()
+		_, stEP, closeStHC, err := googlehttp.NewClient(ctx, []string{defaultStorageReadOnlyScope}, stOpts...)
+		if err != nil {
+			t.Fatalf("googlehttp.NewClient(Storage): %v", err)
+		}
+		defer closeStHC()
+		if want := "https://storage.sovereign.example"; stEP != want {
+			t.Errorf("Storage endpoint = %q, want %q", stEP, want)
 		}
 	})
 }
@@ -1758,6 +1818,83 @@ func TestNilConfigAndConcurrentCredCacheInit(t *testing.T) {
 		close(errCh)
 		for err := range errCh {
 			t.Errorf("concurrent option builder error: %v", err)
+		}
+	})
+}
+
+func TestBigQueryWriteOptionsRejectsEndpointPath(t *testing.T) {
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	const secretSentinel = "WRITE_ENDPOINT_PATH_SECRET_SENTINEL_7331"
+	ctx := context.Background()
+
+	rejected := []struct {
+		name     string
+		endpoint string
+	}{
+		{name: "https path prefix", endpoint: "https://proxy.example.com/prefix"},
+		{name: "https bigquery v2 path", endpoint: "https://proxy.example.com/bigquery/v2/"},
+		{name: "https path with secret sentinel", endpoint: "https://proxy.example.com/prefix/" + secretSentinel},
+		{name: "loopback http with path", endpoint: "http://127.0.0.1:8080/prefix"},
+		{name: "double slash path", endpoint: "https://proxy.example.com//"},
+		{name: "percent-encoded slash path", endpoint: "https://proxy.example.com/%2f"},
+	}
+	for _, tc := range rejected {
+		t.Run("rejected/"+tc.name, func(t *testing.T) {
+			cfg := Config{BigQueryEndpoint: tc.endpoint}
+			_, cleanup, err := cfg.BigQueryWriteOptions(ctx, option.WithoutAuthentication())
+			if err == nil {
+				cleanup()
+				t.Fatalf("BigQueryWriteOptions(%q) succeeded, want URL path error", tc.endpoint)
+			}
+			if !strings.Contains(err.Error(), "must not include a URL path") {
+				t.Errorf("BigQueryWriteOptions(%q) error = %q, want URL path error", tc.endpoint, err.Error())
+			}
+			if strings.Contains(err.Error(), secretSentinel) {
+				t.Fatalf("BigQueryWriteOptions(%q) error leaked secret sentinel: %q", tc.endpoint, err.Error())
+			}
+		})
+	}
+
+	allowed := []struct {
+		name     string
+		endpoint string
+	}{
+		{name: "https host", endpoint: "https://bigquerystorage-psc.p.googleapis.com"},
+		{name: "https host with trailing root slash", endpoint: "https://bigquerystorage-psc.p.googleapis.com/"},
+		{name: "https host and port", endpoint: "https://bigquerystorage-psc.p.googleapis.com:443"},
+		{name: "bare host and port", endpoint: "bigquerystorage-psc.p.googleapis.com:443"},
+		{name: "loopback http", endpoint: "http://127.0.0.1:8080"},
+	}
+	for _, tc := range allowed {
+		t.Run("allowed/"+tc.name, func(t *testing.T) {
+			cfg := Config{BigQueryEndpoint: tc.endpoint}
+			opts, cleanup, err := cfg.BigQueryWriteOptions(ctx, option.WithoutAuthentication())
+			if err != nil {
+				t.Fatalf("BigQueryWriteOptions(%q) error = %v, want nil", tc.endpoint, err)
+			}
+			cleanup()
+			if len(opts) == 0 {
+				t.Errorf("BigQueryWriteOptions(%q) returned empty options", tc.endpoint)
+			}
+		})
+	}
+
+	t.Run("BigQueryRESTOptions still accepts path prefix", func(t *testing.T) {
+		cfg := Config{BigQueryEndpoint: "https://proxy.example.com/prefix"}
+		opts, cleanup, err := cfg.BigQueryRESTOptions(ctx, option.WithoutAuthentication())
+		if err != nil {
+			t.Fatalf("BigQueryRESTOptions error = %v, want nil", err)
+		}
+		defer cleanup()
+		_, ep, closeHC, err := googlehttp.NewClient(ctx, nil, opts...)
+		if err != nil {
+			t.Fatalf("googlehttp.NewClient: %v", err)
+		}
+		defer closeHC()
+		if want := "https://proxy.example.com/prefix/"; ep != want {
+			t.Errorf("REST endpoint = %q, want %q", ep, want)
 		}
 	})
 }

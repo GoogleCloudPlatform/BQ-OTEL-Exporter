@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -698,6 +699,122 @@ func TestEnterpriseAuthAndEndpointFlags(t *testing.T) {
 					t.Errorf("exit %d, stdout %q, stderr %q; want exit 2 containing %q", code, stdout, stderr, tc.want)
 				}
 			})
+		}
+	})
+
+	t.Run("split PSC -checks=storage-write against gRPC-only host skips REST datasets.get", func(t *testing.T) {
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"storage-write-only-token","token_type":"Bearer","expires_in":3600}`)
+		}))
+		defer tokenSrv.Close()
+		credFile := writeValidateExtCreds(t, tokenSrv.URL, "")
+
+		write := bqfake.NewServer(t)
+		if err := write.SeedTable(testProject, testDataset, "otel_spans", schema.SpansTableSchema()); err != nil {
+			t.Fatal(err)
+		}
+		var grpcMu sync.Mutex
+		var grpcAuth, grpcQuota []string
+		grpcSrv := grpc.NewServer(grpc.UnaryInterceptor(func(
+			ctx context.Context,
+			req any,
+			_ *grpc.UnaryServerInfo,
+			handler grpc.UnaryHandler,
+		) (any, error) {
+			if md, ok := metadata.FromIncomingContext(ctx); ok {
+				grpcMu.Lock()
+				grpcAuth = append(grpcAuth, md.Get("authorization")...)
+				grpcQuota = append(grpcQuota, md.Get("x-goog-user-project")...)
+				grpcMu.Unlock()
+			}
+			return handler(ctx, req)
+		}))
+		storagepb.RegisterBigQueryWriteServer(grpcSrv, write)
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = grpcSrv.Serve(lis)
+		}()
+		defer func() {
+			grpcSrv.Stop()
+			<-done
+		}()
+
+		code, stdout, stderr := runCommand(t,
+			"-project="+testProject,
+			"-dataset="+testDataset,
+			"-checks=storage-write",
+			"-credentials-file="+credFile,
+			"-quota-project=psc-write-billing",
+			"-bigquery-endpoint=http://"+lis.Addr().String(),
+		)
+		if code != 0 || stderr != "" {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+		}
+		if !strings.Contains(stdout, "CONFORMANT: 1 passed") {
+			t.Errorf("unexpected stdout:\n%s", stdout)
+		}
+		grpcMu.Lock()
+		gotAuth := slices.Clone(grpcAuth)
+		gotQuota := slices.Clone(grpcQuota)
+		grpcMu.Unlock()
+		if !slices.Contains(gotAuth, "Bearer storage-write-only-token") {
+			t.Errorf("gRPC authorization metadata = %v, want Bearer storage-write-only-token", gotAuth)
+		}
+		if !slices.Contains(gotQuota, "psc-write-billing") {
+			t.Errorf("gRPC x-goog-user-project metadata = %v, want psc-write-billing", gotQuota)
+		}
+	})
+
+	t.Run("REST-only checks allow -bigquery-endpoint path while storage-write rejects it", func(t *testing.T) {
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"rest-prefix-token","token_type":"Bearer","expires_in":3600}`)
+		}))
+		defer tokenSrv.Close()
+		credFile := writeValidateExtCreds(t, tokenSrv.URL, "")
+
+		write := bqfake.NewServer(t)
+		f := newConformantFakeBigQuery(t, write)
+		prefixSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			const prefix = "/custom-prefix"
+			if !strings.HasPrefix(r.URL.Path, prefix+"/") {
+				http.Error(w, "missing expected prefix: "+r.URL.Path, http.StatusNotFound)
+				return
+			}
+			r2 := r.Clone(r.Context())
+			r2.URL.Path = "/bigquery/v2" + strings.TrimPrefix(r.URL.Path, prefix)
+			f.ServeHTTP(w, r2)
+		}))
+		defer prefixSrv.Close()
+
+		code, stdout, stderr := runCommand(t,
+			"-project="+testProject,
+			"-dataset="+testDataset,
+			"-checks=schema,iam",
+			"-signals=traces",
+			"-quarantine=false",
+			"-credentials-file="+credFile,
+			"-bigquery-endpoint="+prefixSrv.URL+"/custom-prefix",
+		)
+		if code != 0 || stderr != "" {
+			t.Fatalf("REST-only with path prefix failed: exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+		}
+
+		code, stdout, stderr = runCommand(t,
+			"-project="+testProject,
+			"-dataset="+testDataset,
+			"-checks=storage-write",
+			"-credentials-file="+credFile,
+			"-bigquery-endpoint="+prefixSrv.URL+"/custom-prefix",
+		)
+		if code != 1 || stdout != "" || !strings.Contains(stderr, "must not include a URL path") {
+			t.Errorf("storage-write with path prefix: exit %d, stdout %q, stderr %q; want exit 1 with URL path error", code, stdout, stderr)
 		}
 	})
 }

@@ -137,8 +137,8 @@ func (c *Config) RegisterFlags(fs *flag.FlagSet) {
 	fs.StringVar(&c.CredentialsFile, "credentials-file", "", "Path to a Google credentials JSON file (mutually exclusive with -impersonate-service-account)")
 	fs.StringVar(&c.ImpersonateServiceAccount, "impersonate-service-account", "", "Target service account email to impersonate using ambient Application Default Credentials")
 	fs.StringVar(&c.QuotaProject, "quota-project", "", "Google Cloud project ID billed for API quota")
-	fs.StringVar(&c.UniverseDomain, "universe-domain", "", "Google Cloud universe domain override (defaults to GOOGLE_CLOUD_UNIVERSE_DOMAIN, credential universe_domain, or googleapis.com)")
-	fs.StringVar(&c.BigQueryEndpoint, "bigquery-endpoint", "", "Custom BigQuery API endpoint (https://host[:port][/path] or loopback http://127.0.0.1:port; for separate REST and Storage Write PSC hosts in bq-otel-validate, use split -checks runs)")
+	fs.StringVar(&c.UniverseDomain, "universe-domain", "", "Google Cloud universe domain override (defaults to GOOGLE_CLOUD_UNIVERSE_DOMAIN, -credentials-file universe_domain, or googleapis.com; set explicitly or via GOOGLE_CLOUD_UNIVERSE_DOMAIN for non-default ambient ADC)")
+	fs.StringVar(&c.BigQueryEndpoint, "bigquery-endpoint", "", "Custom BigQuery API endpoint (https://host[:port][/path] for REST, https://host[:port] or host:port for Storage Write gRPC, or loopback http://127.0.0.1:port; for separate REST and Storage Write PSC hosts in bq-otel-validate, use split -checks runs)")
 	fs.StringVar(&c.StorageEndpoint, "storage-endpoint", "", "Custom Cloud Storage API endpoint (https://host[:port][/path] or loopback http://127.0.0.1:port)")
 }
 
@@ -174,6 +174,7 @@ type parsedEndpoint struct {
 	bqRESTURL    string
 	storageURL   string
 	grpcTarget   string
+	hasPath      bool
 	loopbackHTTP bool
 }
 
@@ -422,7 +423,7 @@ func universeConflictError(configuredUniverse string, src universeSource, credUn
 			return fmt.Errorf("configured universe_domain %q conflicts with universe_domain %q in -credentials-file %q",
 				configuredUniverse, credUniverse, credPath)
 		}
-		return fmt.Errorf("configured universe_domain %q conflicts with credentials universe_domain %q",
+		return fmt.Errorf("configured universe_domain %q conflicts with credentials universe_domain %q (set -universe-domain or GOOGLE_CLOUD_UNIVERSE_DOMAIN to match)",
 			configuredUniverse, credUniverse)
 	}
 }
@@ -611,11 +612,14 @@ func parseAndValidateEndpoint(flagName, raw string) (parsedEndpoint, error) {
 	stU.Path = stPath
 	stU.RawPath = ""
 
+	hasPath := (u.Path != "" && u.Path != "/") || u.RawPath != ""
+
 	return parsedEndpoint{
 		origin:       scheme + "://" + u.Host,
 		bqRESTURL:    bqU.String(),
 		storageURL:   strings.TrimRight(stU.String(), "/"),
 		grpcTarget:   grpcTarget,
+		hasPath:      hasPath,
 		loopbackHTTP: loopbackHTTP,
 	}, nil
 }
@@ -674,12 +678,12 @@ func validateLoadedUniverse(ctx context.Context, creds *auth.Credentials, res *r
 		}
 		return "", universeConflictError(configured, res.universeSrc, credUniverse, "")
 	}
-	// Preserve exact credential casing whenever a universe is configured or
-	// non-default so case-sensitive ValidateUniverseDomain checks succeed.
-	if res.effectiveUniverse != "" || isNonDefaultUniverse(credUniverse) {
+	// Preserve exact credential casing whenever a universe is configured so
+	// case-sensitive ValidateUniverseDomain checks succeed.
+	if res.effectiveUniverse != "" {
 		return credUniverse, nil
 	}
-	return res.effectiveUniverse, nil
+	return "", nil
 }
 
 func (c *Config) buildAuthOptions(
@@ -826,6 +830,9 @@ func (c *Config) BigQueryWriteOptions(ctx context.Context, extraOpts ...option.C
 	res, err := c.resolveAndValidate(scopes)
 	if err != nil {
 		return nil, nil, err
+	}
+	if res.bqEP != nil && res.bqEP.hasPath {
+		return nil, nil, errors.New("invalid -bigquery-endpoint: Storage Write API gRPC endpoint must not include a URL path (expected https://host[:port], host:port, or loopback http://127.0.0.1:port)")
 	}
 	stsAudience := "https://bigquerystorage." + defaultUniverse(res.effectiveUniverse)
 	if res.bqEP != nil {
