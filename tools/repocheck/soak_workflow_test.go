@@ -319,7 +319,7 @@ printf '\n' >> %q
 		if err := os.WriteFile(fakeBin, []byte("#!/usr/bin/env bash\nexit 0\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		badReport := `{"config":{"mode":"collector","collector_allow_live":false},"results":[{"signal":"logs","batches_failed":1,"records_submitted":100,"delivered_rows":99,"reconciled":true,"unique_delivery_verified":true,"matched_rows":99,"memory":{"peak_rss_mb":50.0,"sys_mb":40.0},"telemetry":{"acknowledged_rows":99}}]}`
+		badReport := `{"config":{"mode":"collector","collector_allow_live":false,"signals":["logs"]},"results":[{"signal":"logs","batches_failed":1,"records_submitted":100,"delivered_rows":99,"reconciled":true,"unique_delivery_verified":true,"matched_rows":99,"memory":{"peak_rss_mb":50.0,"sys_mb":40.0},"telemetry":{"acknowledged_rows":99}}]}`
 		goStub := filepath.Join(tmp, "go")
 		stubScript := fmt.Sprintf("#!/usr/bin/env bash\nset -euo pipefail\nprintf '%%s' %q > %q\n", badReport, jsonOut)
 		if err := os.WriteFile(goStub, []byte(stubScript), 0o755); err != nil {
@@ -349,7 +349,7 @@ printf '\n' >> %q
 		if err := os.WriteFile(fakeBin, []byte("#!/usr/bin/env bash\nexit 0\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		goodReport := `{"config":{"mode":"collector","collector_allow_live":false},"results":[{"signal":"logs","batches_failed":0,"records_submitted":100,"delivered_rows":100,"reconciled":true,"unique_delivery_verified":true,"matched_rows":100,"memory":{"peak_rss_mb":50.0,"sys_mb":40.0},"telemetry":{"acknowledged_rows":100}}]}`
+		goodReport := `{"config":{"mode":"collector","collector_allow_live":false,"signals":["logs"]},"results":[{"signal":"logs","batches_failed":0,"records_submitted":100,"delivered_rows":100,"reconciled":true,"unique_delivery_verified":true,"matched_rows":100,"memory":{"peak_rss_mb":50.0,"sys_mb":40.0},"telemetry":{"acknowledged_rows":100}}]}`
 		goStub := filepath.Join(tmp, "go")
 		stubScript := fmt.Sprintf("#!/usr/bin/env bash\nset -euo pipefail\nprintf '%%s' %q > %q\n", goodReport, jsonOut)
 		if err := os.WriteFile(goStub, []byte(stubScript), 0o755); err != nil {
@@ -368,6 +368,37 @@ printf '\n' >> %q
 		}
 		if !strings.Contains(string(out), "Soak threshold verification PASSED") {
 			t.Errorf("output = %q, want PASSED summary", string(out))
+		}
+	})
+
+	t.Run("verify_thresholds_rejects_cli_json_out_override", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{name: "single_dash_equals", args: []string{"-json-out=/tmp/other.json"}},
+			{name: "double_dash_equals", args: []string{"--json-out=/tmp/other.json"}},
+			{name: "single_dash_space", args: []string{"-json-out", "/tmp/other.json"}},
+			{name: "double_dash_space", args: []string{"--json-out", "/tmp/other.json"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				jsonOut := filepath.Join(t.TempDir(), "soak.json")
+				env, logPath := makeStubEnv(t, map[string]string{
+					"SOAK_JSON_OUT":          jsonOut,
+					"SOAK_VERIFY_THRESHOLDS": "1",
+				})
+				callArgs := append([]string{scriptPath}, tc.args...)
+				out, err := runBoundedSoakBash(t, env, callArgs...)
+				if err == nil {
+					t.Fatalf("expected %s to fail closed, succeeded with:\n%s", tc.name, out)
+				}
+				if !strings.Contains(string(out), "SOAK_VERIFY_THRESHOLDS=1") || !strings.Contains(string(out), "json-out") {
+					t.Errorf("%s output = %q, want conflicting json-out error", tc.name, string(out))
+				}
+				if logData, readErr := os.ReadFile(logPath); readErr == nil && len(logData) > 0 {
+					t.Errorf("%s failed too late; stub go was invoked:\n%s", tc.name, string(logData))
+				}
+			})
 		}
 	})
 }
@@ -805,12 +836,46 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 			live: true,
 			mutate: func(r map[string]any) {
 				r["config"].(map[string]any)["mode"] = "live"
-				mem := r["results"].([]any)[0].(map[string]any)["memory"].(map[string]any)
+				results := r["results"].([]any)
+				// Populate valid explicit RSS slope on logs and metrics so only
+				// traces lacks explicit slope; removing the collector-only guard
+				// on sys_mb would produce "traces: derived RSS slope" instead of
+				// "traces: RSS slope check requested...".
+				for _, idx := range []int{1, 2} {
+					results[idx].(map[string]any)["memory"].(map[string]any)["rss_slope_mb_per_hr"] = 1.0
+				}
+				mem := results[0].(map[string]any)["memory"].(map[string]any)
 				mem["rss_start_mb"] = 50.0
 				mem["sys_mb"] = 500.0
 			},
 			extraEnv: map[string]string{"SOAK_MAX_RSS_SLOPE_MIB_PER_HR": "5.0"},
-			wantSub:  "lacks rss_slope_mb_per_hr",
+			wantSub:  "traces: RSS slope check requested but report lacks rss_slope_mb_per_hr",
+		},
+		{
+			name: "partial_multisignal_report_missing_config_signals_fails_standalone",
+			live: true,
+			mutate: func(r map[string]any) {
+				// Leave config.signals=["traces","logs","metrics"] intact, drop
+				// logs and metrics from results, and run without SOAK_EXPECTED_SIGNALS.
+				r["results"] = r["results"].([]any)[:1]
+			},
+			wantSub: "missing requested config.signals entry 'logs'",
+		},
+		{
+			name: "missing_config_signals_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				delete(r["config"].(map[string]any), "signals")
+			},
+			wantSub: "invalid config.signals=None",
+		},
+		{
+			name: "empty_config_signals_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				r["config"].(map[string]any)["signals"] = []any{}
+			},
+			wantSub: "invalid config.signals=[]",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -822,6 +887,9 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 			}
 			if !strings.Contains(out, tc.wantSub) {
 				t.Errorf("%s output = %q, want substring %q", tc.name, out, tc.wantSub)
+			}
+			if tc.name == "single_process_mode_does_not_derive_rss_from_sys_mb" && strings.Contains(out, "derived RSS slope") {
+				t.Errorf("%s unexpectedly derived RSS slope from MemStats.Sys:\n%s", tc.name, out)
 			}
 		})
 	}

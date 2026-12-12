@@ -57,6 +57,19 @@ if [[ "${SOAK_VERIFY_THRESHOLDS}" == "1" ]]; then
     printf 'error: SOAK_JSON_OUT must be set when SOAK_VERIFY_THRESHOLDS=1\n' >&2
     exit 2
   fi
+  if [[ "$#" -gt 0 ]]; then
+    for _arg in "$@"; do
+      case "${_arg}" in
+        --)
+          break
+          ;;
+        -json-out|--json-out|-json-out=*|--json-out=*)
+          printf 'error: cannot pass %q when SOAK_VERIFY_THRESHOLDS=1 (set SOAK_JSON_OUT instead)\n' "${_arg}" >&2
+          exit 2
+          ;;
+      esac
+    done
+  fi
 fi
 
 SOAK_SIGNALS="${SOAK_SIGNALS:-logs}"

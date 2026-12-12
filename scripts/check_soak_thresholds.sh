@@ -126,6 +126,19 @@ def main() -> int:
     cfg_allow_live = raw_allow_live
     report_is_live = (cfg_mode == "live") or (cfg_mode == "collector" and cfg_allow_live)
 
+    raw_cfg_signals = cfg.get("signals")
+    if (
+        not isinstance(raw_cfg_signals, list)
+        or len(raw_cfg_signals) == 0
+        or any(not isinstance(s, str) or not s.strip() for s in raw_cfg_signals)
+    ):
+        print(
+            f"soak report invalid config.signals={raw_cfg_signals!r}, want non-empty list of strings",
+            file=sys.stderr,
+        )
+        return 1
+    cfg_signals = [s.strip() for s in raw_cfg_signals]
+
     if env_target == "live" and not report_is_live:
         print(
             f"soak report config mismatch: SOAK_TARGET=live but report config has mode={cfg_mode!r}, collector_allow_live={cfg_allow_live!r}",
@@ -323,6 +336,12 @@ def main() -> int:
                     failures.append(f"{sig}: telemetry.unresolved_results={val!r}, want 0")
             elif require_extended:
                 failures.append(f"{sig}: SOAK_REQUIRE_EXTENDED_METRICS=1 but report lacks telemetry.unresolved_results")
+
+    for sig in cfg_signals:
+        if sig not in seen_signals:
+            failures.append(
+                f"missing requested config.signals entry {sig!r} in soak report results (saw {sorted(seen_signals)})"
+            )
 
     expected_raw = os.environ.get("SOAK_EXPECTED_SIGNALS", "").strip()
     if expected_raw:
