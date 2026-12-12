@@ -146,6 +146,7 @@ func writeCredentialsFile(t *testing.T, contents string) string {
 }
 
 func TestCredentialsFileOptionLoadsSupportedTypes(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
 	scopes := []string{"https://www.googleapis.com/auth/bigquery.insertdata"}
 	for name, contents := range map[string]string{
 		"service account":  serviceAccountFile,
@@ -332,6 +333,7 @@ func TestCredentialsFileOptionReturnsAuthCredentialsJSON(t *testing.T) {
 // cancellation), whereas withCredentials sets DialSettings.Credentials and
 // bypasses both.
 func TestCredentialsFileOptionUsesAuthCredentialsJSONPath(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
 	scopes := []string{"https://www.googleapis.com/auth/bigquery.insertdata"}
 
 	for name, contents := range map[string]string{
@@ -536,6 +538,7 @@ func findAuthCredentialsOption(opts []option.ClientOption) *auth.Credentials {
 }
 
 func TestCredentialsGDCHFileAndJSONParity(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
 	const testAudience = "https://bigquery.gdch.example.invalid"
 
 	t.Run("valid gdch_service_account loads identically from file and json", func(t *testing.T) {
@@ -1286,6 +1289,129 @@ func TestCredentialsEmbeddedUniverseDomainPropagationAndConflict(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("matching YAML and embedded universe_domain still fails closed when GOOGLE_CLOUD_UNIVERSE_DOMAIN differs", func(t *testing.T) {
+		var stsCalls atomic.Int32
+		stsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			stsCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		t.Cleanup(stsSrv.Close)
+
+		caCertPath := filepath.Join(t.TempDir(), "gdch-ca.pem")
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: stsSrv.Certificate().Raw})
+		if err := os.WriteFile(caCertPath, certPEM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gdchLiveWithUniverse, gdchKeyPEM := makeTestGDCHCredentials(t, stsSrv.URL+"/token", caCertPath, embeddedUniverse)
+
+		for _, credCase := range []struct {
+			name    string
+			payload string
+			secret  string
+		}{
+			{
+				name:    "service_account",
+				payload: credTemplates["service_account"],
+				secret:  secretSentinel,
+			},
+			{
+				name:    "gdch_service_account",
+				payload: gdchLiveWithUniverse,
+				secret:  gdchKeyPEM,
+			},
+		} {
+			for _, source := range []string{"file", "json"} {
+				for _, envUD := range []string{"other-universe.goog", "googleapis.com"} {
+					t.Run(credCase.name+"/"+source+"/"+envUD, func(t *testing.T) {
+						stsCalls.Store(0)
+						t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", envUD)
+						cfg := validConfig()
+						cfg.Credentials.UniverseDomain = embeddedUniverse
+						configureCred(t, cfg, source, credCase.payload)
+						e := newSignalExporter(
+							component.TelemetrySettings{Logger: zap.NewNop()},
+							cfg, cfg.Traces.Table, schema.SpansTableSchema(),
+						)
+
+						for _, item := range []struct {
+							name string
+							fn   func(context.Context) ([]option.ClientOption, error)
+						}{
+							{"metadata", e.metadataClientOptions},
+							{"writer", e.writerClientOptions},
+							{"offload", e.offloadClientOptions},
+						} {
+							_, err := item.fn(context.Background())
+							if err == nil {
+								t.Fatalf("%sClientOptions() error = nil, want GOOGLE_CLOUD_UNIVERSE_DOMAIN conflict", item.name)
+							}
+							if !strings.Contains(err.Error(), "GOOGLE_CLOUD_UNIVERSE_DOMAIN") ||
+								!strings.Contains(err.Error(), "conflicts with embedded universe_domain") {
+								t.Errorf("%sClientOptions() error = %q, want GOOGLE_CLOUD_UNIVERSE_DOMAIN conflict", item.name, err)
+							}
+							if strings.Contains(err.Error(), credCase.secret) {
+								t.Errorf("%sClientOptions() error leaked private key material", item.name)
+							}
+						}
+
+						err := e.start(context.Background(), nil)
+						if err == nil {
+							t.Fatal("start() error = nil, want GOOGLE_CLOUD_UNIVERSE_DOMAIN conflict")
+						}
+						if !strings.Contains(err.Error(), "GOOGLE_CLOUD_UNIVERSE_DOMAIN") ||
+							!strings.Contains(err.Error(), "conflicts with embedded universe_domain") {
+							t.Errorf("start() error = %q, want GOOGLE_CLOUD_UNIVERSE_DOMAIN conflict", err)
+						}
+						if strings.Contains(err.Error(), credCase.secret) {
+							t.Errorf("start() error leaked private key material")
+						}
+						if got := stsCalls.Load(); got != 0 {
+							t.Errorf("STS server received %d calls, want 0 (must fail fast before live STS exchange)", got)
+						}
+					})
+				}
+
+				t.Run("invalid_env_even_when_yaml_matches/"+credCase.name+"/"+source, func(t *testing.T) {
+					stsCalls.Store(0)
+					t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "https://evil.example")
+					cfg := validConfig()
+					cfg.Credentials.UniverseDomain = embeddedUniverse
+					configureCred(t, cfg, source, credCase.payload)
+					e := newSignalExporter(
+						component.TelemetrySettings{Logger: zap.NewNop()},
+						cfg, cfg.Traces.Table, schema.SpansTableSchema(),
+					)
+					if _, err := e.writerClientOptions(context.Background()); err == nil {
+						t.Fatal("writerClientOptions() accepted malformed GOOGLE_CLOUD_UNIVERSE_DOMAIN when YAML matched embedded")
+					}
+					if err := e.start(context.Background(), nil); err == nil {
+						t.Fatal("start() accepted malformed GOOGLE_CLOUD_UNIVERSE_DOMAIN when YAML matched embedded")
+					}
+					if got := stsCalls.Load(); got != 0 {
+						t.Errorf("STS server received %d calls, want 0", got)
+					}
+				})
+
+				t.Run("matching_env_and_yaml_succeeds/"+credCase.name+"/"+source, func(t *testing.T) {
+					t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", strings.ToUpper(embeddedUniverse))
+					cfg := validConfig()
+					cfg.Credentials.UniverseDomain = embeddedUniverse
+					configureCred(t, cfg, source, credCase.payload)
+					e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+
+					opts, err := e.writerClientOptions(context.Background())
+					if err != nil {
+						t.Fatalf("writerClientOptions() error = %v", err)
+					}
+					got, ok := findUniverseDomainOption(opts)
+					if !ok || got != embeddedUniverse {
+						t.Errorf("writerClientOptions() universe_domain = (%q, %v), want exact embedded %q", got, ok, embeddedUniverse)
+					}
+				})
+			}
+		}
+	})
 }
 
 // TestCredentialsGDCHEndToEndStartupAndOffload exercises the full, unmocked
@@ -1438,6 +1564,8 @@ func TestCredentialsGDCHEndToEndStartupAndOffload(t *testing.T) {
 	// remains active for the STS server. Fail closed on storage.googleapis.com.
 	origDefaultTransport := http.DefaultTransport
 	clonedTransport := origDefaultTransport.(*http.Transport).Clone()
+	// Bypass any HTTPS proxy env var so storage.<embeddedUniverse>:443 always hits DialContext.
+	clonedTransport.Proxy = nil
 	clonedTransport.TLSClientConfig = &tls.Config{RootCAs: gcsPool}
 	var (
 		dialMu    sync.Mutex

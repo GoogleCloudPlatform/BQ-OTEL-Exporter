@@ -330,13 +330,14 @@ func validateSTSAudience(field, raw string) error {
 	return nil
 }
 
-// resolveCredentialsUniverseDomain combines an optional YAML
-// credentials.universe_domain override (or GOOGLE_CLOUD_UNIVERSE_DOMAIN when
-// YAML is unset) with an optional universe_domain field embedded in credential
-// JSON or a credentials file. When both are set and differ (case-insensitively),
-// it fails closed rather than silently overriding the configured or ambient
-// universe domain. When an embedded value is present and matches, it returns
-// jsonU verbatim so case-sensitive ValidateUniverseDomain checks in
+// resolveCredentialsUniverseDomain combines optional YAML
+// credentials.universe_domain and ambient GOOGLE_CLOUD_UNIVERSE_DOMAIN targets
+// with an optional universe_domain field embedded in credential JSON or a
+// credentials file. All non-empty inputs are validated upfront, and when an
+// embedded value is present it is checked against each non-empty target
+// independently so matching YAML cannot mask a conflicting
+// GOOGLE_CLOUD_UNIVERSE_DOMAIN. When an embedded value matches, it returns jsonU
+// verbatim so case-sensitive ValidateUniverseDomain checks in
 // cloud.google.com/go/auth match credential types that preserve f.UniverseDomain
 // verbatim. When YAML is unset, GOOGLE_CLOUD_UNIVERSE_DOMAIN is set, and the
 // credential omits universe_domain, effective is left empty so google.golang.org/api
@@ -350,35 +351,32 @@ func resolveCredentialsUniverseDomain(cfgUniverse, jsonUniverse string) (effecti
 	if err != nil {
 		return "", "", err
 	}
-	if cfgU != "" {
-		if jsonU != "" && !strings.EqualFold(cfgU, jsonU) {
+	envU, err = validateUniverseDomain("GOOGLE_CLOUD_UNIVERSE_DOMAIN", os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN"))
+	if err != nil {
+		return "", "", err
+	}
+	if jsonU != "" {
+		if cfgU != "" && !strings.EqualFold(cfgU, jsonU) {
 			return "", "", fmt.Errorf(
 				"credentials.universe_domain %q conflicts with embedded universe_domain %q in credentials",
 				cfgU, jsonU,
 			)
 		}
-		if jsonU != "" {
-			return jsonU, "", nil
+		if envU != "" && !strings.EqualFold(envU, jsonU) {
+			return "", "", fmt.Errorf(
+				"GOOGLE_CLOUD_UNIVERSE_DOMAIN %q conflicts with embedded universe_domain %q in credentials",
+				envU, jsonU,
+			)
 		}
-		return cfgU, "", nil
+		return jsonU, envU, nil
 	}
-	envU, err = validateUniverseDomain("GOOGLE_CLOUD_UNIVERSE_DOMAIN", os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN"))
-	if err != nil {
-		return "", "", err
+	if cfgU != "" {
+		return cfgU, envU, nil
 	}
 	if envU != "" {
-		if jsonU != "" {
-			if !strings.EqualFold(envU, jsonU) {
-				return "", "", fmt.Errorf(
-					"GOOGLE_CLOUD_UNIVERSE_DOMAIN %q conflicts with embedded universe_domain %q in credentials",
-					envU, jsonU,
-				)
-			}
-			return jsonU, envU, nil
-		}
 		return "", envU, nil
 	}
-	return jsonU, "", nil
+	return "", "", nil
 }
 
 type validatedCredentials struct {
