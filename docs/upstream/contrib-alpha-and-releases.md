@@ -273,9 +273,11 @@ write tuning, structural limits, quarantine, payload offload to Cloud Storage,
 and redaction. See the
 [library README](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/README.md#configuration),
 the [configuration inventory](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/docs/config-inventory.md)
-(stability levels and defaults), and the
+(stability levels and defaults), the
 [migration guide](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/docs/migration.md)
-(deprecation rules and schema versions).
+(deprecation rules and schema versions), and the
+[troubleshooting guide](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/docs/troubleshooting.md)
+(startup errors, schema drift, backpressure, and DLQ recovery).
 
 ## Delivery semantics
 
