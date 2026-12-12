@@ -1,0 +1,419 @@
+#!/usr/bin/env bash
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+#
+# Verifies soak pass bars against a bq-otel-testbench BenchmarkReport JSON file.
+#
+# Enforced unconditionally against today's bq-otel-testbench JSON schema:
+#   - Zero batch failures, zero rejected/quarantined rows, clean drain
+#     (incomplete_drain=false, empty drain_warning), zero missing/unexpected/
+#     unexplained-replay rows.
+#   - In bqfake mode: reconciled=true, unique_delivery_verified=true,
+#     matched_rows == records_submitted, delivered_rows >= records_submitted.
+#   - In live mode (mode=live or mode=collector + collector_allow_live=true):
+#     delivered_rows >= records_submitted and
+#     telemetry.acknowledged_rows >= records_submitted (bq-otel-testbench omits
+#     bqfake-only reconciled/matched_rows fields in live mode).
+#   - Memory sampling succeeded (peak_rss_unavailable != true) and peak RSS is
+#     bounded (0 < peak_rss_mb <= SOAK_MAX_PEAK_RSS_MIB, sys_mb > 0).
+#
+# Enforced whenever present in the JSON report, or required fail-closed when
+# SOAK_REQUIRE_EXTENDED_METRICS=1 (or when SOAK_MAX_RSS_SLOPE_MIB_PER_HR /
+# SOAK_MAX_RSS_DRIFT_PCT / SOAK_PROMETHEUS_METRICS_FILE are explicitly set):
+#   - Post-warmup RSS growth slope < 5 MiB/hr and end-to-end drift < 5%.
+#   - Zero goroutine/FD leak deltas (goroutine_delta == 0, fd_delta == 0).
+#   - Zero unresolved results (telemetry.unresolved_results == 0 and/or
+#     otelcol_exporter_bigquery_unresolved_results == 0 in scraped metrics).
+
+set -euo pipefail
+
+if [[ $# -ne 1 ]]; then
+  printf 'usage: %s <soak-report.json>\n' "$0" >&2
+  exit 2
+fi
+
+REPORT_PATH="$1"
+if [[ ! -f "${REPORT_PATH}" ]]; then
+  printf 'error: soak report file not found: %s\n' "${REPORT_PATH}" >&2
+  exit 1
+fi
+
+python3 - "${REPORT_PATH}" <<'PY'
+import json
+import math
+import os
+import re
+import sys
+
+
+def env_float(name: str, default: float) -> tuple[float, bool]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default, False
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"{name} must be a positive finite number, got {raw!r}")
+    return val, True
+
+
+def is_finite_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def is_exact_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def lookup_optional(primary: dict, secondary: dict, key: str):
+    if key in primary:
+        return True, primary[key]
+    if key in secondary:
+        return True, secondary[key]
+    return False, None
+
+
+def main() -> int:
+    report_path = sys.argv[1]
+    try:
+        max_rss_slope, explicit_slope = env_float("SOAK_MAX_RSS_SLOPE_MIB_PER_HR", 5.0)
+        max_rss_drift_pct, explicit_drift = env_float("SOAK_MAX_RSS_DRIFT_PCT", 5.0)
+        max_peak_rss_mib, _ = env_float("SOAK_MAX_PEAK_RSS_MIB", 512.0)
+    except ValueError as exc:
+        print(f"soak threshold config error: {exc}", file=sys.stderr)
+        return 2
+
+    req_ext_raw = os.environ.get("SOAK_REQUIRE_EXTENDED_METRICS", "0").strip()
+    if req_ext_raw not in ("0", "1"):
+        print(f"soak threshold config error: SOAK_REQUIRE_EXTENDED_METRICS must be '0' or '1', got {req_ext_raw!r}", file=sys.stderr)
+        return 2
+    require_extended = req_ext_raw == "1"
+
+    env_target = os.environ.get("SOAK_TARGET", "").strip()
+    if env_target not in ("", "bqfake", "live"):
+        print(f"soak threshold config error: SOAK_TARGET must be 'bqfake' or 'live', got {env_target!r}", file=sys.stderr)
+        return 2
+
+    try:
+        with open(report_path, "r", encoding="utf-8") as fh:
+            report = json.load(fh)
+    except Exception as exc:
+        print(f"failed to parse soak report {report_path}: {exc}", file=sys.stderr)
+        return 1
+
+    if not isinstance(report, dict):
+        print("soak report top-level JSON value must be an object", file=sys.stderr)
+        return 1
+
+    cfg = report.get("config")
+    if not isinstance(cfg, dict):
+        print("soak report missing config object", file=sys.stderr)
+        return 1
+    raw_mode = cfg.get("mode")
+    if not isinstance(raw_mode, str) or raw_mode.strip() not in ("bqfake", "live", "collector"):
+        print(
+            f"soak report invalid config.mode={raw_mode!r}, want one of 'bqfake', 'live', or 'collector'",
+            file=sys.stderr,
+        )
+        return 1
+    cfg_mode = raw_mode.strip()
+    raw_allow_live = cfg.get("collector_allow_live", False)
+    if not isinstance(raw_allow_live, bool):
+        print(
+            f"soak report invalid config.collector_allow_live={raw_allow_live!r}, want boolean",
+            file=sys.stderr,
+        )
+        return 1
+    cfg_allow_live = raw_allow_live
+    report_is_live = (cfg_mode == "live") or (cfg_mode == "collector" and cfg_allow_live)
+
+    if env_target == "live" and not report_is_live:
+        print(
+            f"soak report config mismatch: SOAK_TARGET=live but report config has mode={cfg_mode!r}, collector_allow_live={cfg_allow_live!r}",
+            file=sys.stderr,
+        )
+        return 1
+    if env_target == "bqfake" and report_is_live:
+        print(
+            f"soak report config mismatch: SOAK_TARGET=bqfake but report config has mode={cfg_mode!r}, collector_allow_live={cfg_allow_live!r}",
+            file=sys.stderr,
+        )
+        return 1
+
+    results = report.get("results")
+    if not isinstance(results, list) or len(results) == 0:
+        print("soak report has no results", file=sys.stderr)
+        return 1
+
+    failures = []
+    seen_signals = set()
+
+    for idx, res in enumerate(results):
+        if not isinstance(res, dict):
+            failures.append(f"results[{idx}] is not a JSON object")
+            continue
+        raw_sig = res.get("signal")
+        if not isinstance(raw_sig, str) or not raw_sig.strip():
+            sig = f"results[{idx}]"
+            failures.append(f"{sig}: invalid signal={raw_sig!r}, want non-empty string")
+        else:
+            sig = raw_sig.strip()
+            seen_signals.add(sig)
+
+        batches_failed = res.get("batches_failed", 0)
+        if not is_exact_int(batches_failed) or batches_failed != 0:
+            failures.append(f"{sig}: batches_failed={batches_failed!r}, want 0")
+
+        submitted = res.get("records_submitted", 0)
+        if not is_exact_int(submitted) or submitted <= 0:
+            failures.append(f"{sig}: records_submitted={submitted!r}, want > 0")
+
+        missing_rows = res.get("missing_rows", 0)
+        if not is_exact_int(missing_rows) or missing_rows != 0:
+            failures.append(f"{sig}: missing_rows={missing_rows!r}, want 0")
+
+        unexpected_rows = res.get("unexpected_rows", 0)
+        if not is_exact_int(unexpected_rows) or unexpected_rows != 0:
+            failures.append(f"{sig}: unexpected_rows={unexpected_rows!r}, want 0")
+
+        unexplained_replays = res.get("unexplained_replay_rows", 0)
+        if not is_exact_int(unexplained_replays) or unexplained_replays != 0:
+            failures.append(f"{sig}: unexplained_replay_rows={unexplained_replays!r}, want 0")
+
+        delivered = res.get("delivered_rows", 0)
+        matched = res.get("matched_rows", 0)
+        if is_exact_int(submitted) and submitted > 0:
+            if not is_exact_int(delivered) or delivered < submitted:
+                failures.append(f"{sig}: delivered_rows={delivered!r} < records_submitted={submitted}")
+
+        reconciled = res.get("reconciled", False)
+        unique_verified = res.get("unique_delivery_verified", False)
+        if not isinstance(reconciled, bool):
+            failures.append(f"{sig}: invalid reconciled={reconciled!r}, want boolean")
+        if not isinstance(unique_verified, bool):
+            failures.append(f"{sig}: invalid unique_delivery_verified={unique_verified!r}, want boolean")
+        if not report_is_live:
+            if isinstance(reconciled, bool) and reconciled is not True:
+                failures.append(f"{sig}: reconciled={reconciled!r}, want true (bqfake mode)")
+            if isinstance(unique_verified, bool) and unique_verified is not True:
+                failures.append(f"{sig}: unique_delivery_verified={unique_verified!r}, want true (bqfake mode)")
+            if is_exact_int(submitted) and submitted > 0 and (not is_exact_int(matched) or matched != submitted):
+                failures.append(f"{sig}: matched_rows={matched!r} != records_submitted={submitted}")
+        elif reconciled is True:
+            if isinstance(unique_verified, bool) and unique_verified is not True:
+                failures.append(f"{sig}: unique_delivery_verified={unique_verified!r}, want true when reconciled=true")
+            if is_exact_int(submitted) and submitted > 0 and (not is_exact_int(matched) or matched != submitted):
+                failures.append(f"{sig}: matched_rows={matched!r} != records_submitted={submitted}")
+
+        incomplete_drain = res.get("incomplete_drain", False)
+        if not isinstance(incomplete_drain, bool):
+            failures.append(f"{sig}: invalid incomplete_drain={incomplete_drain!r}, want boolean")
+        elif incomplete_drain:
+            failures.append(f"{sig}: incomplete_drain=true (drain_warning={res.get('drain_warning')!r})")
+        drain_warning = res.get("drain_warning", "")
+        if not isinstance(drain_warning, str):
+            failures.append(f"{sig}: invalid drain_warning={drain_warning!r}, want string")
+        elif drain_warning.strip():
+            failures.append(f"{sig}: non-empty drain_warning={drain_warning!r}")
+
+        mem = res.get("memory")
+        if not isinstance(mem, dict):
+            failures.append(f"{sig}: missing memory summary object")
+        else:
+            peak_rss_unavail = mem.get("peak_rss_unavailable", False)
+            if not isinstance(peak_rss_unavail, bool):
+                failures.append(
+                    f"{sig}: invalid memory.peak_rss_unavailable={peak_rss_unavail!r}, want boolean"
+                )
+            elif peak_rss_unavail:
+                failures.append(f"{sig}: memory.peak_rss_unavailable=true")
+            peak_rss = mem.get("peak_rss_mb")
+            sys_mb = mem.get("sys_mb")
+            if not is_finite_num(peak_rss) or peak_rss <= 0:
+                failures.append(f"{sig}: memory.peak_rss_mb={peak_rss!r}, want > 0")
+            elif peak_rss > max_peak_rss_mib:
+                failures.append(f"{sig}: memory.peak_rss_mb={peak_rss:.2f} exceeds cap {max_peak_rss_mib:.2f} MiB")
+            if not is_finite_num(sys_mb) or sys_mb <= 0:
+                failures.append(f"{sig}: memory.sys_mb={sys_mb!r}, want > 0")
+
+            has_rss_slope, rss_slope = lookup_optional(mem, res, "rss_slope_mb_per_hr")
+            has_rss_drift, rss_drift_pct = lookup_optional(mem, res, "rss_drift_pct")
+            has_rss_start, rss_start = lookup_optional(mem, res, "rss_start_mb")
+            has_rss_end, rss_end = lookup_optional(mem, res, "rss_end_mb")
+            has_elapsed = "elapsed_seconds" in res
+            elapsed_s = res.get("elapsed_seconds")
+            if has_elapsed and (not is_finite_num(elapsed_s) or elapsed_s <= 0):
+                failures.append(f"{sig}: invalid elapsed_seconds={elapsed_s!r}, want positive finite number")
+
+            has_slope_evidence = False
+            has_drift_evidence = False
+
+            if has_rss_slope:
+                has_slope_evidence = True
+                if not is_finite_num(rss_slope) or rss_slope >= max_rss_slope:
+                    failures.append(f"{sig}: rss_slope_mb_per_hr={rss_slope!r} >= {max_rss_slope:.2f} MiB/hr")
+
+            if has_rss_drift:
+                has_drift_evidence = True
+                if not is_finite_num(rss_drift_pct) or rss_drift_pct >= max_rss_drift_pct:
+                    failures.append(f"{sig}: rss_drift_pct={rss_drift_pct!r} >= {max_rss_drift_pct:.2f}%")
+
+            valid_rss_end = None
+            if has_rss_end:
+                if not is_finite_num(rss_end) or rss_end <= 0:
+                    failures.append(f"{sig}: rss_end_mb={rss_end!r}, want positive finite number")
+                else:
+                    valid_rss_end = rss_end
+
+            if has_rss_start:
+                if not is_finite_num(rss_start) or rss_start <= 0:
+                    failures.append(f"{sig}: rss_start_mb={rss_start!r}, want positive finite number")
+                else:
+                    # In collector mode, memory.sys_mb records the Collector subprocess's
+                    # final RSS; in single-process modes it is Go MemStats.Sys, so only use
+                    # sys_mb as the fallback end-RSS when config.mode == "collector".
+                    end_mb = valid_rss_end
+                    if end_mb is None and cfg_mode == "collector" and is_finite_num(sys_mb):
+                        end_mb = sys_mb
+                    if end_mb is not None:
+                        delta_mb = end_mb - rss_start
+                        if not has_slope_evidence and is_finite_num(elapsed_s) and elapsed_s > 0:
+                            has_slope_evidence = True
+                            derived_slope = delta_mb / (elapsed_s / 3600.0)
+                            if derived_slope >= max_rss_slope:
+                                failures.append(
+                                    f"{sig}: derived RSS slope {derived_slope:.2f} MiB/hr >= {max_rss_slope:.2f} MiB/hr"
+                                )
+                        if not has_drift_evidence:
+                            has_drift_evidence = True
+                            derived_drift_pct = (delta_mb / rss_start) * 100.0
+                            if derived_drift_pct >= max_rss_drift_pct:
+                                failures.append(
+                                    f"{sig}: derived RSS drift {derived_drift_pct:.2f}% >= {max_rss_drift_pct:.2f}%"
+                                )
+
+            if (require_extended or explicit_slope) and not has_slope_evidence:
+                failures.append(f"{sig}: RSS slope check requested but report lacks rss_slope_mb_per_hr and rss_start_mb")
+            if (require_extended or explicit_drift) and not has_drift_evidence:
+                failures.append(f"{sig}: RSS drift check requested but report lacks rss_drift_pct and rss_start_mb")
+
+            for leak_field in ("goroutine_delta", "fd_delta"):
+                has_leak, val = lookup_optional(mem, res, leak_field)
+                if has_leak:
+                    if not is_exact_int(val) or val != 0:
+                        failures.append(f"{sig}: {leak_field}={val!r}, want 0")
+                elif require_extended:
+                    failures.append(f"{sig}: SOAK_REQUIRE_EXTENDED_METRICS=1 but report lacks {leak_field}")
+
+        telem = res.get("telemetry")
+        if not isinstance(telem, dict):
+            failures.append(f"{sig}: missing telemetry snapshot object")
+        else:
+            acked = telem.get("acknowledged_rows", 0)
+            if not is_exact_int(acked) or acked < 0:
+                failures.append(f"{sig}: invalid telemetry.acknowledged_rows={acked!r}, want non-negative integer")
+            elif report_is_live and is_exact_int(submitted) and submitted > 0 and acked < submitted:
+                failures.append(f"{sig}: telemetry.acknowledged_rows={acked!r} < records_submitted={submitted}")
+            for zero_field in ("rejected_rows", "quarantined_rows"):
+                val = telem.get(zero_field, 0)
+                if not is_exact_int(val) or val != 0:
+                    failures.append(f"{sig}: telemetry.{zero_field}={val!r}, want 0")
+            if "unresolved_results" in telem:
+                val = telem["unresolved_results"]
+                if not is_exact_int(val) or val != 0:
+                    failures.append(f"{sig}: telemetry.unresolved_results={val!r}, want 0")
+            elif require_extended:
+                failures.append(f"{sig}: SOAK_REQUIRE_EXTENDED_METRICS=1 but report lacks telemetry.unresolved_results")
+
+    expected_raw = os.environ.get("SOAK_EXPECTED_SIGNALS", "").strip()
+    if expected_raw:
+        expected = [s.strip() for s in expected_raw.split(",") if s.strip()]
+        for sig in expected:
+            if sig not in seen_signals:
+                failures.append(f"missing expected signal {sig!r} in soak report results (saw {sorted(seen_signals)})")
+
+    prom_path = os.environ.get("SOAK_PROMETHEUS_METRICS_FILE", "").strip()
+    if prom_path:
+        try:
+            with open(prom_path, "r", encoding="utf-8") as fh:
+                prom_lines = fh.readlines()
+        except Exception as exc:
+            failures.append(f"failed to read SOAK_PROMETHEUS_METRICS_FILE {prom_path}: {exc}")
+            prom_lines = None
+        if prom_lines is not None:
+            # RecordUnresolvedResults omits delta=0, so a healthy timeout-free
+            # run never emits otelcol_exporter_bigquery_unresolved_results.
+            # Require at least one always-emitted exporter series so an empty
+            # or unrelated scrape still fails closed, treat an absent
+            # unresolved_results series as 0, and fail on any present non-zero
+            # or malformed sample (including quoted '}' inside label values).
+            label_set = r'(?:\{(?:[^{}"\\]|"(?:\\.|[^"\\])*")*\})?'
+            prom_tail = r'\s+([^\s#]+)(?:\s+[+-]?\d+(?:\.\d+)?)?\s*(?:#.*)?$'
+            exporter_prefix_re = re.compile(
+                r'^otelcol_exporter_bigquery_(?:acknowledged_rows(?:_total)?|inflight_requests)(?=$|[\s{])'
+            )
+            exporter_series_re = re.compile(
+                r'^otelcol_exporter_bigquery_(?:acknowledged_rows(?:_total)?|inflight_requests)'
+                + label_set
+                + prom_tail
+            )
+            unresolved_prefix_re = re.compile(
+                r'^otelcol_exporter_bigquery_unresolved_results(?=$|[\s{_])'
+            )
+            unresolved_re = re.compile(
+                r'^otelcol_exporter_bigquery_unresolved_results'
+                + label_set
+                + prom_tail
+            )
+            exporter_samples = 0
+            for line in prom_lines:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if exporter_prefix_re.match(line):
+                    em = exporter_series_re.match(line)
+                    if not em:
+                        failures.append(f"invalid exporter metric sample in SOAK_PROMETHEUS_METRICS_FILE: {line!r}")
+                        continue
+                    try:
+                        eval_num = float(em.group(1))
+                    except ValueError:
+                        failures.append(f"invalid exporter metric sample in SOAK_PROMETHEUS_METRICS_FILE: {line!r}")
+                        continue
+                    if not math.isfinite(eval_num):
+                        failures.append(f"non-finite exporter metric sample in SOAK_PROMETHEUS_METRICS_FILE: {line!r}")
+                        continue
+                    exporter_samples += 1
+                    continue
+                if unresolved_prefix_re.match(line):
+                    m = unresolved_re.match(line)
+                    if not m:
+                        failures.append(f"invalid otelcol_exporter_bigquery_unresolved_results sample: {line!r}")
+                        continue
+                    try:
+                        val = float(m.group(1))
+                    except ValueError:
+                        failures.append(f"invalid otelcol_exporter_bigquery_unresolved_results sample: {line!r}")
+                        continue
+                    if not math.isfinite(val) or val != 0.0:
+                        failures.append(f"otelcol_exporter_bigquery_unresolved_results={val} != 0 ({line!r})")
+            if exporter_samples == 0:
+                failures.append(
+                    "SOAK_PROMETHEUS_METRICS_FILE contained no exporter series "
+                    "(expected otelcol_exporter_bigquery_acknowledged_rows[_total] or "
+                    "otelcol_exporter_bigquery_inflight_requests)"
+                )
+
+    if failures:
+        print("Soak threshold verification FAILED:", file=sys.stderr)
+        for item in failures:
+            print(f"  - {item}", file=sys.stderr)
+        return 1
+
+    mode_label = "live" if report_is_live else "bqfake"
+    print(f"Soak threshold verification PASSED ({mode_label}) for signals: {','.join(sorted(seen_signals))}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PY
