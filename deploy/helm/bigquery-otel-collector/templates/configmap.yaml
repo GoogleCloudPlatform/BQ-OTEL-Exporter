@@ -18,6 +18,8 @@ persistentQueue.mountPath is read through .Values only behind the guard below.
 {{- $quarantine := .Values.quarantine | default dict -}}
 {{- $redaction := .Values.redaction | default dict -}}
 {{- $healthCheck := .Values.healthCheck | default dict -}}
+{{- $metricsEnabled := eq (include "bigquery-otel-collector.metricsEnabled" .) "true" -}}
+{{- $metricsPort := include "bigquery-otel-collector.metricsPort" . -}}
 {{- $write := .Values.write | default dict -}}
 {{- $backpressure := $write.backpressure | default dict -}}
 {{- $sendingQueue := .Values.sendingQueue | default dict -}}
@@ -402,6 +404,17 @@ data:
       telemetry:
         logs:
           level: info
+        metrics:
+          {{- if $metricsEnabled }}
+          readers:
+            - pull:
+                exporter:
+                  prometheus:
+                    host: 0.0.0.0
+                    port: {{ $metricsPort }}
+          {{- else }}
+          level: none
+          {{- end }}
       pipelines:
         traces:
           receivers: [otlp]
