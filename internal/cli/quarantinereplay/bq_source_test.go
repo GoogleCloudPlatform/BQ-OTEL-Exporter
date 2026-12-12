@@ -6,8 +6,11 @@ package quarantinereplay
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -154,4 +157,154 @@ func TestReplayBigQueryLocationPropagation(t *testing.T) {
 			t.Fatalf("QueryRequest locations = %v, want [\"\"]", queryLocations)
 		}
 	})
+}
+
+func TestReplayBigQueryForwardsUniverseDomainOverEnv(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "sovereign.example")
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+
+	for _, tc := range []struct {
+		name     string
+		mtlsMode string
+		wantHost string
+	}{
+		{
+			name:     "standard endpoint uses googleapis.com despite sovereign env",
+			mtlsMode: "never",
+			wantHost: "bigquery.googleapis.com:443",
+		},
+		{
+			name:     "mTLS endpoint uses googleapis.com despite sovereign env",
+			mtlsMode: "always",
+			wantHost: "bigquery.mtls.googleapis.com:443",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", tc.mtlsMode)
+
+			origDefault := http.DefaultTransport
+			base, ok := origDefault.(*http.Transport)
+			if !ok {
+				t.Fatalf("http.DefaultTransport is %T, want *http.Transport", origDefault)
+			}
+			var (
+				dialMu    sync.Mutex
+				dialAddrs []string
+			)
+			sentinel := errors.New("captured dial address")
+			cloned := base.Clone()
+			cloned.DialContext = func(_ context.Context, _, addr string) (net.Conn, error) {
+				dialMu.Lock()
+				dialAddrs = append(dialAddrs, addr)
+				dialMu.Unlock()
+				return nil, sentinel
+			}
+			cloned.DialTLSContext = func(_ context.Context, _, addr string) (net.Conn, error) {
+				dialMu.Lock()
+				dialAddrs = append(dialAddrs, addr)
+				dialMu.Unlock()
+				return nil, sentinel
+			}
+			http.DefaultTransport = cloned
+			t.Cleanup(func() { http.DefaultTransport = origDefault })
+
+			src := BigQuerySource{Project: "proj", Dataset: "ds", Location: "US"}
+			_, err := ReplayBigQuery(
+				context.Background(),
+				src,
+				nopLocationSink{},
+				Options{},
+				option.WithUniverseDomain("googleapis.com"),
+				option.WithoutAuthentication(),
+			)
+			if err == nil {
+				t.Fatal("expected dial sentinel error, got nil")
+			}
+			if strings.Contains(err.Error(), "mTLS is not supported") {
+				t.Fatalf("bigqueryapi.NewService ignored option.WithUniverseDomain(\"googleapis.com\"): %v", err)
+			}
+			dialMu.Lock()
+			gotAddrs := append([]string(nil), dialAddrs...)
+			dialMu.Unlock()
+			if len(gotAddrs) == 0 {
+				t.Fatalf("no dial attempted; err = %v", err)
+			}
+			for _, addr := range gotAddrs {
+				if addr != tc.wantHost {
+					t.Errorf("dialed %q, want %q (must not leak to sovereign.example)", addr, tc.wantHost)
+				}
+			}
+		})
+	}
+}
+
+func TestNewGCSObjectFetcherUniverseDomainResolution(t *testing.T) {
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "sovereign.example")
+
+	for _, tc := range []struct {
+		name     string
+		opts     []option.ClientOption
+		wantHost string
+	}{
+		{
+			name:     "derives storage.<universe> from GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+			opts:     []option.ClientOption{option.WithoutAuthentication()},
+			wantHost: "storage.sovereign.example:443",
+		},
+		{
+			name:     "explicit WithUniverseDomain googleapis.com overrides sovereign env",
+			opts:     []option.ClientOption{option.WithUniverseDomain("googleapis.com"), option.WithoutAuthentication()},
+			wantHost: "storage.googleapis.com:443",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origDefault := http.DefaultTransport
+			base, ok := origDefault.(*http.Transport)
+			if !ok {
+				t.Fatalf("http.DefaultTransport is %T, want *http.Transport", origDefault)
+			}
+			var (
+				dialMu    sync.Mutex
+				dialAddrs []string
+			)
+			sentinel := errors.New("captured gcs dial")
+			cloned := base.Clone()
+			cloned.DialContext = func(_ context.Context, _, addr string) (net.Conn, error) {
+				dialMu.Lock()
+				dialAddrs = append(dialAddrs, addr)
+				dialMu.Unlock()
+				return nil, sentinel
+			}
+			cloned.DialTLSContext = func(_ context.Context, _, addr string) (net.Conn, error) {
+				dialMu.Lock()
+				dialAddrs = append(dialAddrs, addr)
+				dialMu.Unlock()
+				return nil, sentinel
+			}
+			http.DefaultTransport = cloned
+			t.Cleanup(func() { http.DefaultTransport = origDefault })
+
+			fetcher, cleanup, err := NewGCSObjectFetcher(context.Background(), tc.opts...)
+			if err != nil {
+				t.Fatalf("NewGCSObjectFetcher: %v", err)
+			}
+			defer cleanup()
+			_, err = fetcher(context.Background(), "gs://my-bucket/offload/item.json")
+			if err == nil {
+				t.Fatal("expected captured dial error, got nil")
+			}
+			dialMu.Lock()
+			gotAddrs := append([]string(nil), dialAddrs...)
+			dialMu.Unlock()
+			if len(gotAddrs) == 0 {
+				t.Fatalf("no dial attempted; err = %v", err)
+			}
+			for _, addr := range gotAddrs {
+				if addr != tc.wantHost {
+					t.Errorf("dialed %q, want %q", addr, tc.wantHost)
+				}
+			}
+		})
+	}
 }

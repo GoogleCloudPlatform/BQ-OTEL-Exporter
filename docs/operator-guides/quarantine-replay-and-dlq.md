@@ -25,6 +25,12 @@ OTLP/HTTP receiver.
 | `-otlp-endpoint` | string | `""` | Send replayed batches to this OTLP/HTTP receiver instead of `-output`, e.g. `http://localhost:4318`. |
 | `-rate-limit` | float64 | `0` | Maximum records replayed per second (0 means no limit). |
 | `-checkpoint-file` | string | `""` | File that records the run's progress; a rerun with the same file, source, and filters resumes after the last handled record. |
+| `-credentials-file` | string | `""` | Path to a Google credentials JSON file (mutually exclusive with `-impersonate-service-account`). |
+| `-impersonate-service-account` | string | `""` | Target service account email to impersonate using ambient Application Default Credentials. |
+| `-quota-project` | string | `""` | Google Cloud project ID billed for API quota (`X-Goog-User-Project`). |
+| `-universe-domain` | string | `""` | Google Cloud universe domain override (defaults to `GOOGLE_CLOUD_UNIVERSE_DOMAIN`, credential `universe_domain`, or `googleapis.com`). |
+| `-bigquery-endpoint` | string | `""` | Custom BigQuery API endpoint (`https://host[:port][/path]` or loopback `http://127.0.0.1:port`, used with `-bq-project`/`-bq-dataset`). |
+| `-storage-endpoint` | string | `""` | Custom Cloud Storage API endpoint (`https://host[:port][/path]` or loopback `http://127.0.0.1:port`, used with `-fetch-gcs`). |
 
 ## Workflows
 
@@ -86,6 +92,31 @@ bq-quarantine-replay \
   -fetch-gcs \
   -output=/tmp/replay.jsonl
 ```
+
+### Enterprise Authentication, Custom Endpoints, and Universe Domains
+
+For environments that require service-account impersonation, explicit credentials
+files, quota-project billing, Private Service Connect (PSC) endpoints, or
+sovereign cloud universe domains, pass the shared enterprise auth flags:
+
+```bash
+bq-quarantine-replay \
+  -bq-project=my-project \
+  -bq-dataset=otel \
+  -fetch-gcs \
+  -impersonate-service-account=replay-sa@my-project.iam.gserviceaccount.com \
+  -quota-project=billing-project \
+  -bigquery-endpoint=https://bigquery-psc.p.googleapis.com \
+  -storage-endpoint=https://storage-psc.p.googleapis.com \
+  -output=/tmp/replay.jsonl
+```
+
+For non-default universe domains (for example `-universe-domain=apis-tpclp.goog`),
+omit `-bigquery-endpoint` and `-storage-endpoint` to derive the standard universe
+service endpoints automatically, or supply custom HTTPS endpoints explicitly.
+`-credentials-file` and `-impersonate-service-account` are mutually exclusive;
+plain `http://` endpoints are permitted only for loopback hosts (`127.0.0.1`,
+`::1`, or `localhost`).
 
 ## Error Triage
 

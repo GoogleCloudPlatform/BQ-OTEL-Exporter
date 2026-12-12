@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -229,6 +230,12 @@ func ReplayBigQuery(ctx context.Context, src BigQuerySource, sink Sink, opts Opt
 	svcOpts := []option.ClientOption{option.WithHTTPClient(hc)}
 	if endpoint != "" {
 		svcOpts = append(svcOpts, option.WithEndpoint(endpoint))
+	} else {
+		for _, opt := range httpOpts {
+			if rt := reflect.TypeOf(opt); rt != nil && rt.Name() == "withUniverseDomain" {
+				svcOpts = append(svcOpts, opt)
+			}
+		}
 	}
 	svc, err := bigqueryapi.NewService(ctx, svcOpts...)
 	if err != nil {

@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -318,6 +319,12 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	opts := []option.ClientOption{option.WithHTTPClient(hc)}
 	if endpoint != "" {
 		opts = append(opts, option.WithEndpoint(endpoint))
+	} else {
+		for _, opt := range httpOpts {
+			if rt := reflect.TypeOf(opt); rt != nil && rt.Name() == "withUniverseDomain" {
+				opts = append(opts, opt)
+			}
+		}
 	}
 	client, err := bq.NewClient(ctx, cfg.Project, opts...)
 	if err != nil {

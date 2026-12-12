@@ -6,13 +6,20 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +30,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 	"google.golang.org/api/option"
+
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cliauth"
 )
 
 func TestCLIRun(t *testing.T) {
@@ -1029,4 +1038,439 @@ func TestCLICheckpointFailsClosedOnInteriorInvalidJSONLine(t *testing.T) {
 	if !bytes.Equal(afterFail, beforeFail) {
 		t.Fatalf("fail-closed error modified output file: got %q, want %q", string(afterFail), string(beforeFail))
 	}
+}
+
+type rewriteReplayTransport struct {
+	base    http.RoundTripper
+	target  *url.URL
+	onRound func(*http.Request)
+}
+
+func (rt rewriteReplayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if rt.onRound != nil {
+		rt.onRound(req)
+	}
+	cloned := req.Clone(req.Context())
+	u := *req.URL
+	u.Scheme = rt.target.Scheme
+	u.Host = rt.target.Host
+	cloned.URL = &u
+	return rt.base.RoundTrip(cloned)
+}
+
+func writeReplayExtCreds(t *testing.T, tokenURL, universe string) string {
+	t.Helper()
+	dir := t.TempDir()
+	subj := filepath.Join(dir, "subj.jwt")
+	if err := os.WriteFile(subj, []byte("subject-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]any{
+		"type":               "external_account",
+		"audience":           "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr",
+		"subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+		"token_url":          tokenURL,
+		"credential_source":  map[string]any{"file": subj},
+	}
+	if universe != "" {
+		m["universe_domain"] = universe
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "creds.json")
+	if err := os.WriteFile(p, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestCLIEnterpriseAuthAndEndpointFlags(t *testing.T) {
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	micros := strconv.FormatInt(time.Date(2026, 10, 11, 10, 0, 0, 0, time.UTC).UnixMicro(), 10)
+	offloadedPayload := spanPayload(t, "offloaded-gcs-span")
+
+	newOffloadBQServer := func(t *testing.T, gcsURI string, onReq func(*http.Request)) *httptest.Server {
+		t.Helper()
+		rowKeyBytes, err := json.Marshal(map[string]string{
+			"signal":              "spans",
+			"error_code":          "OVERSIZE_ROW",
+			"error_message":       "offloaded",
+			"raw_payload":         "",
+			"payload_ref_uri":     gcsURI,
+			"payload_ref_version": "77",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if onReq != nil {
+				onReq(r)
+			}
+			if r.Method == http.MethodGet && r.URL.Path == "/bigquery/v2/projects/proj/datasets/ds" {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"datasetReference": map[string]string{"projectId": "proj", "datasetId": "ds"},
+					"location":         "US",
+				})
+				return
+			}
+			if r.Method != http.MethodPost || r.URL.Path != "/bigquery/v2/projects/proj/queries" {
+				http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+				return
+			}
+			fields := []map[string]string{
+				{"name": "ingest_time_us", "type": "INTEGER"},
+				{"name": "signal", "type": "STRING"},
+				{"name": "error_code", "type": "STRING"},
+				{"name": "raw_payload", "type": "STRING"},
+				{"name": "payload_ref_uri", "type": "STRING"},
+				{"name": "payload_ref_version", "type": "STRING"},
+				{"name": "row_fp", "type": "INTEGER"},
+				{"name": "row_ord", "type": "INTEGER"},
+				{"name": "row_key", "type": "STRING"},
+			}
+			row := []any{micros, "spans", "OVERSIZE_ROW", "", gcsURI, "77", "101", "0", string(rowKeyBytes)}
+			var cells []map[string]any
+			for _, v := range row {
+				cells = append(cells, map[string]any{"v": v})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jobReference": map[string]string{"projectId": "proj", "jobId": "job-1", "location": "US"},
+				"jobComplete":  true,
+				"schema":       map[string]any{"fields": fields},
+				"rows":         []map[string]any{{"f": cells}},
+			})
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+
+	t.Run("credentials-file, quota-project, -bigquery-endpoint, and -storage-endpoint with -fetch-gcs", func(t *testing.T) {
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"replay-cred-token","token_type":"Bearer","expires_in":3600}`)
+		}))
+		defer tokenSrv.Close()
+		credFile := writeReplayExtCreds(t, tokenSrv.URL, "")
+
+		var mu sync.Mutex
+		var bqAuth, bqQuota, gcsAuth, gcsQuota []string
+
+		gcsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			gcsAuth = append(gcsAuth, r.Header.Get("Authorization"))
+			gcsQuota = append(gcsQuota, r.Header.Get("X-Goog-User-Project"))
+			mu.Unlock()
+			if r.URL.EscapedPath() != "/storage/v1/b/quarantine-bkt/o/offload%2Fspan1.json" ||
+				r.URL.Query().Get("alt") != "media" ||
+				r.URL.Query().Get("generation") != "77" {
+				http.Error(w, "unexpected GCS path "+r.URL.String(), http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = io.WriteString(w, offloadedPayload)
+		}))
+		defer gcsSrv.Close()
+
+		bqSrv := newOffloadBQServer(t, "gs://quarantine-bkt/offload/span1.json", func(r *http.Request) {
+			mu.Lock()
+			bqAuth = append(bqAuth, r.Header.Get("Authorization"))
+			bqQuota = append(bqQuota, r.Header.Get("X-Goog-User-Project"))
+			mu.Unlock()
+		})
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{
+			"-bq-project=proj",
+			"-bq-dataset=ds",
+			"-fetch-gcs",
+			"-credentials-file=" + credFile,
+			"-quota-project=replay-billing-proj",
+			"-bigquery-endpoint=" + bqSrv.URL,
+			"-storage-endpoint=" + gcsSrv.URL,
+		}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("code=%d stderr=%s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "offloaded-gcs-span") {
+			t.Errorf("stdout missing offloaded span: %s", stdout.String())
+		}
+		mu.Lock()
+		gotBQAuth, gotBQQuota := slices.Clone(bqAuth), slices.Clone(bqQuota)
+		gotGCSAuth, gotGCSQuota := slices.Clone(gcsAuth), slices.Clone(gcsQuota)
+		mu.Unlock()
+		if !slices.Contains(gotBQAuth, "Bearer replay-cred-token") || !slices.Contains(gotBQQuota, "replay-billing-proj") {
+			t.Errorf("BQ headers = (auth=%v, quota=%v)", gotBQAuth, gotBQQuota)
+		}
+		if !slices.Contains(gotGCSAuth, "Bearer replay-cred-token") || !slices.Contains(gotGCSQuota, "replay-billing-proj") {
+			t.Errorf("GCS headers = (auth=%v, quota=%v)", gotGCSAuth, gotGCSQuota)
+		}
+	})
+
+	t.Run("impersonate-service-account and universe-domain", func(t *testing.T) {
+		const universe = "sovereign.example"
+		const targetSA = "replay@sovereign-proj.iam.gserviceaccount.com"
+
+		srcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"ambient-replay-token","token_type":"Bearer","expires_in":3600}`)
+		}))
+		defer srcSrv.Close()
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", writeReplayExtCreds(t, srcSrv.URL, universe))
+
+		var iamHosts []string
+		var iamMu sync.Mutex
+		iamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+			_, _ = fmt.Fprintf(w, `{"accessToken":"impersonated-replay-token","expireTime":%q}`, exp)
+		}))
+		defer iamSrv.Close()
+		iamURL, err := url.Parse(iamSrv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		restore := cliauth.SetImpersonationHTTPTransport(func(base http.RoundTripper) http.RoundTripper {
+			return rewriteReplayTransport{
+				base:   base,
+				target: iamURL,
+				onRound: func(req *http.Request) {
+					iamMu.Lock()
+					iamHosts = append(iamHosts, req.URL.Host)
+					iamMu.Unlock()
+				},
+			}
+		})
+		defer restore()
+
+		var (
+			gcsMu      sync.Mutex
+			gotGCSAuth string
+		)
+		gcsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gcsMu.Lock()
+			gotGCSAuth = r.Header.Get("Authorization")
+			gcsMu.Unlock()
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = io.WriteString(w, offloadedPayload)
+		}))
+		defer gcsSrv.Close()
+
+		var gotBQAuth string
+		var bqMu sync.Mutex
+		bqSrv := newOffloadBQServer(t, "gs://quarantine-bkt/offload/span1.json", func(r *http.Request) {
+			bqMu.Lock()
+			gotBQAuth = r.Header.Get("Authorization")
+			bqMu.Unlock()
+		})
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{
+			"-bq-project=proj",
+			"-bq-dataset=ds",
+			"-fetch-gcs",
+			"-impersonate-service-account=" + targetSA,
+			"-universe-domain=" + universe,
+			"-bigquery-endpoint=" + bqSrv.URL,
+			"-storage-endpoint=" + gcsSrv.URL,
+		}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("code=%d stderr=%s", code, stderr.String())
+		}
+		iamMu.Lock()
+		gotHosts := slices.Clone(iamHosts)
+		iamMu.Unlock()
+		if !slices.Contains(gotHosts, "iamcredentials."+universe) {
+			t.Errorf("IAM hosts = %v, want iamcredentials.%s", gotHosts, universe)
+		}
+		bqMu.Lock()
+		bqAuthSnap := gotBQAuth
+		bqMu.Unlock()
+		gcsMu.Lock()
+		gcsAuthSnap := gotGCSAuth
+		gcsMu.Unlock()
+		if bqAuthSnap != "Bearer impersonated-replay-token" || gcsAuthSnap != "Bearer impersonated-replay-token" {
+			t.Errorf("auth headers = (bq=%q, gcs=%q), want Bearer impersonated-replay-token", bqAuthSnap, gcsAuthSnap)
+		}
+	})
+
+	t.Run("non-loopback http endpoints exit 2 even in file mode", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"-dry-run", "-bigquery-endpoint=http://bigquery.example.com"},
+			{"-dry-run", "-storage-endpoint=http://storage.example.com"},
+		} {
+			var stdout, stderr bytes.Buffer
+			code := run(args, strings.NewReader(""), &stdout, &stderr)
+			if code != 2 || !strings.Contains(stderr.String(), "plain http:// is only allowed for loopback") {
+				t.Errorf("args=%v: code=%d stderr=%q, want exit 2", args, code, stderr.String())
+			}
+		}
+	})
+
+	t.Run("authorized_user without JSON universe_domain + conflicting -universe-domain fails before truncating -output", func(t *testing.T) {
+		dir := t.TempDir()
+		credPath := filepath.Join(dir, "authorized_user.json")
+		if err := os.WriteFile(credPath, []byte(`{
+			"type": "authorized_user",
+			"client_id": "cid",
+			"client_secret": "csec",
+			"refresh_token": "rtok"
+		}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		outPath := filepath.Join(dir, "existing-output.jsonl")
+		const existingContent = "existing-replay-output-must-not-be-truncated\n"
+		if err := os.WriteFile(outPath, []byte(existingContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{
+			"-bq-project=proj",
+			"-bq-dataset=ds",
+			"-bigquery-endpoint=http://127.0.0.1:1",
+			"-credentials-file=" + credPath,
+			"-universe-domain=apis-tpclp.goog",
+			"-output=" + outPath,
+		}, strings.NewReader(""), &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("code=%d stderr=%q, want exit 2", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "conflicts with universe_domain") {
+			t.Errorf("stderr=%q, want universe_domain conflict error", stderr.String())
+		}
+		gotOut, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatalf("reading -output after validation failure: %v", err)
+		}
+		if string(gotOut) != existingContent {
+			t.Fatalf("-output was modified/truncated: got %q, want %q", string(gotOut), existingContent)
+		}
+	})
+
+	t.Run("ambient ADC and GOOGLE_CLOUD_UNIVERSE_DOMAIN mismatches fail before truncating -output", func(t *testing.T) {
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		privPEM := string(pem.EncodeToMemory(&pem.Block{
+			Type:  "RSA PRIVATE KEY",
+			Bytes: x509.MarshalPKCS1PrivateKey(key),
+		}))
+		saJSON, err := json.Marshal(map[string]any{
+			"type":           "service_account",
+			"project_id":     "proj",
+			"private_key_id": "kid1",
+			"private_key":    privPEM,
+			"client_email":   "sa@proj.iam.gserviceaccount.com",
+			"token_uri":      "https://oauth2.googleapis.com/token",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		saPath := filepath.Join(dir, "gdu_sa.json")
+		if err := os.WriteFile(saPath, saJSON, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			name     string
+			envUD    string
+			args     []string
+			wantCode int
+			wantErr  string
+		}{
+			{
+				name: "service_account file without universe_domain + -universe-domain=apis-tpclp.goog",
+				args: []string{
+					"-bq-project=proj",
+					"-bq-dataset=ds",
+					"-bigquery-endpoint=http://127.0.0.1:1",
+					"-credentials-file=" + saPath,
+					"-universe-domain=apis-tpclp.goog",
+				},
+				wantCode: 2,
+				wantErr:  "conflicts with universe_domain",
+			},
+			{
+				name: "ambient GDU ADC + -universe-domain=apis-tpclp.goog",
+				args: []string{
+					"-bq-project=proj",
+					"-bq-dataset=ds",
+					"-bigquery-endpoint=http://127.0.0.1:1",
+					"-universe-domain=apis-tpclp.goog",
+				},
+				wantCode: 1,
+				wantErr:  "conflicts with credentials universe_domain",
+			},
+			{
+				name: "ambient GDU ADC + -impersonate-service-account + -universe-domain=apis-tpclp.goog",
+				args: []string{
+					"-bq-project=proj",
+					"-bq-dataset=ds",
+					"-bigquery-endpoint=http://127.0.0.1:1",
+					"-impersonate-service-account=replay@proj.iam.gserviceaccount.com",
+					"-universe-domain=apis-tpclp.goog",
+				},
+				wantCode: 1,
+				wantErr:  "conflicts with credentials universe_domain",
+			},
+			{
+				name:  "ambient GDU ADC + GOOGLE_CLOUD_UNIVERSE_DOMAIN=sovereign.example",
+				envUD: "sovereign.example",
+				args: []string{
+					"-bq-project=proj",
+					"-bq-dataset=ds",
+					"-bigquery-endpoint=http://127.0.0.1:1",
+				},
+				wantCode: 1,
+				wantErr:  "conflicts with credentials universe_domain",
+			},
+			{
+				name:  "ambient GDU ADC + -impersonate-service-account + GOOGLE_CLOUD_UNIVERSE_DOMAIN=sovereign.example",
+				envUD: "sovereign.example",
+				args: []string{
+					"-bq-project=proj",
+					"-bq-dataset=ds",
+					"-bigquery-endpoint=http://127.0.0.1:1",
+					"-impersonate-service-account=replay@proj.iam.gserviceaccount.com",
+				},
+				wantCode: 1,
+				wantErr:  "conflicts with credentials universe_domain",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", saPath)
+				t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.envUD)
+				outPath := filepath.Join(t.TempDir(), "existing-output.jsonl")
+				const existingContent = "existing-replay-output-must-not-be-truncated\n"
+				if err := os.WriteFile(outPath, []byte(existingContent), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				args := append(slices.Clone(tc.args), "-output="+outPath)
+				var stdout, stderr bytes.Buffer
+				code := run(args, strings.NewReader(""), &stdout, &stderr)
+				if code != tc.wantCode {
+					t.Fatalf("code=%d stderr=%q, want exit %d", code, stderr.String(), tc.wantCode)
+				}
+				if !strings.Contains(stderr.String(), tc.wantErr) {
+					t.Errorf("stderr=%q, want substring %q", stderr.String(), tc.wantErr)
+				}
+				gotOut, err := os.ReadFile(outPath)
+				if err != nil {
+					t.Fatalf("reading -output after auth failure: %v", err)
+				}
+				if string(gotOut) != existingContent {
+					t.Fatalf("-output was modified/truncated: got %q, want %q", string(gotOut), existingContent)
+				}
+			})
+		}
+	})
 }
