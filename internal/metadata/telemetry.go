@@ -116,12 +116,19 @@ const (
 
 // Label keys.
 const (
-	AttrReason    = "reason"
-	AttrClass     = "class"
-	AttrSignal    = "signal"
-	AttrMatchType = "match_type"
-	AttrTable     = "table"
-	AttrTrigger   = "trigger"
+	AttrReason     = "reason"
+	AttrClass      = "class"
+	AttrSignal     = "signal"
+	AttrStreamRole = "stream_role"
+	AttrMatchType  = "match_type"
+	AttrTable      = "table"
+	AttrTrigger    = "trigger"
+)
+
+// Closed stream_role label values for writer-lifecycle instruments.
+const (
+	StreamRolePrimary    = "primary"
+	StreamRoleQuarantine = "quarantine"
 )
 
 // NewTelemetry builds the instrument set.
@@ -235,122 +242,149 @@ func NewTelemetry(mp metric.MeterProvider) (*Telemetry, error) {
 }
 
 // RecordAcknowledged records confirmed rows.
-func (t *Telemetry) RecordAcknowledged(ctx context.Context, n int) {
+func (t *Telemetry) RecordAcknowledged(ctx context.Context, signal string, n int) {
 	if t == nil || n <= 0 {
 		return
 	}
-	t.AcknowledgedRows.Add(ctx, int64(n))
+	t.AcknowledgedRows.Add(ctx, int64(n), metric.WithAttributes(attribute.String(AttrSignal, signal)))
 }
 
 // RecordRejected records permanently dropped rows under a bounded reason.
-func (t *Telemetry) RecordRejected(ctx context.Context, reason string, n int) {
+func (t *Telemetry) RecordRejected(ctx context.Context, signal, reason string, n int) {
 	if t == nil || n <= 0 {
 		return
 	}
-	t.RejectedRows.Add(ctx, int64(n), metric.WithAttributes(attribute.String(AttrReason, reason)))
+	t.RejectedRows.Add(ctx, int64(n), metric.WithAttributes(
+		attribute.String(AttrSignal, signal),
+		attribute.String(AttrReason, reason),
+	))
 }
 
 // RecordRetry records a retryable failure under a bounded class label.
-func (t *Telemetry) RecordRetry(ctx context.Context, class string) {
+func (t *Telemetry) RecordRetry(ctx context.Context, signal, class string) {
 	if t == nil {
 		return
 	}
-	t.Retries.Add(ctx, 1, metric.WithAttributes(attribute.String(AttrClass, class)))
+	t.Retries.Add(ctx, 1, metric.WithAttributes(
+		attribute.String(AttrSignal, signal),
+		attribute.String(AttrClass, class),
+	))
 }
 
 // RecordUncertainAckReplay records one in-loop replay from an uncertain ack.
-func (t *Telemetry) RecordUncertainAckReplay(ctx context.Context) {
+func (t *Telemetry) RecordUncertainAckReplay(ctx context.Context, signal string) {
 	if t == nil {
 		return
 	}
-	t.UncertainAckReplays.Add(ctx, 1)
+	t.UncertainAckReplays.Add(ctx, 1, metric.WithAttributes(attribute.String(AttrSignal, signal)))
 }
 
 // RecordInflightRequests adjusts the count of dispatched append results that
 // have not reached an exporter-owned terminal state. delta is positive when a
 // result enters that state and negative when it leaves.
-func (t *Telemetry) RecordInflightRequests(ctx context.Context, delta int64) {
+func (t *Telemetry) RecordInflightRequests(ctx context.Context, signal, streamRole string, delta int64) {
 	if t == nil || delta == 0 {
 		return
 	}
-	t.InflightRequests.Add(ctx, delta)
+	t.InflightRequests.Add(ctx, delta, metric.WithAttributes(
+		attribute.String(AttrSignal, signal),
+		attribute.String(AttrStreamRole, streamRole),
+	))
 }
 
 // RecordUnresolvedResults adjusts the count of append results retained by
 // lifecycle drainers after their exporterhelper attempt ended. delta is
 // positive when a result is handed to a drainer and negative when it resolves.
-func (t *Telemetry) RecordUnresolvedResults(ctx context.Context, delta int64) {
+func (t *Telemetry) RecordUnresolvedResults(ctx context.Context, signal, streamRole string, delta int64) {
 	if t == nil || delta == 0 {
 		return
 	}
-	t.UnresolvedResults.Add(ctx, delta)
+	t.UnresolvedResults.Add(ctx, delta, metric.WithAttributes(
+		attribute.String(AttrSignal, signal),
+		attribute.String(AttrStreamRole, streamRole),
+	))
 }
 
 // RecordAppendResultWait records the time from append dispatch until the
 // result owner finishes.
-func (t *Telemetry) RecordAppendResultWait(ctx context.Context, elapsed time.Duration) {
+func (t *Telemetry) RecordAppendResultWait(ctx context.Context, signal, streamRole string, elapsed time.Duration) {
 	if t == nil {
 		return
 	}
-	t.AppendResultWait.Record(ctx, elapsed.Seconds())
+	t.AppendResultWait.Record(ctx, elapsed.Seconds(), metric.WithAttributes(
+		attribute.String(AttrSignal, signal),
+		attribute.String(AttrStreamRole, streamRole),
+	))
 }
 
 // RecordTimeoutAfterDispatch records an append attempt whose context ended
 // after dispatch began.
-func (t *Telemetry) RecordTimeoutAfterDispatch(ctx context.Context) {
+func (t *Telemetry) RecordTimeoutAfterDispatch(ctx context.Context, signal, streamRole string) {
 	if t == nil {
 		return
 	}
-	t.TimeoutsAfterDispatch.Add(ctx, 1)
+	t.TimeoutsAfterDispatch.Add(ctx, 1, metric.WithAttributes(
+		attribute.String(AttrSignal, signal),
+		attribute.String(AttrStreamRole, streamRole),
+	))
 }
 
 // RecordStreamRetirement records a managed stream generation retired after an
 // unsafe outcome.
-func (t *Telemetry) RecordStreamRetirement(ctx context.Context) {
+func (t *Telemetry) RecordStreamRetirement(ctx context.Context, signal, streamRole string) {
 	if t == nil {
 		return
 	}
-	t.StreamRetirements.Add(ctx, 1)
+	t.StreamRetirements.Add(ctx, 1, metric.WithAttributes(
+		attribute.String(AttrSignal, signal),
+		attribute.String(AttrStreamRole, streamRole),
+	))
 }
 
 // RecordQuarantined records rows acknowledged by the quarantine stream under a bounded reason.
-func (t *Telemetry) RecordQuarantined(ctx context.Context, reason string, n int) {
+func (t *Telemetry) RecordQuarantined(ctx context.Context, signal, reason string, n int) {
 	if t == nil || n <= 0 {
 		return
 	}
-	t.QuarantinedRows.Add(ctx, int64(n), metric.WithAttributes(attribute.String(AttrReason, reason)))
+	t.QuarantinedRows.Add(ctx, int64(n), metric.WithAttributes(
+		attribute.String(AttrSignal, signal),
+		attribute.String(AttrReason, reason),
+	))
 }
 
 // RecordQuarantineFailed records quarantine rows that could not be written under a bounded reason.
-func (t *Telemetry) RecordQuarantineFailed(ctx context.Context, reason string, n int) {
+func (t *Telemetry) RecordQuarantineFailed(ctx context.Context, signal, reason string, n int) {
 	if t == nil || n <= 0 {
 		return
 	}
-	t.QuarantineFailedRows.Add(ctx, int64(n), metric.WithAttributes(attribute.String(AttrReason, reason)))
+	t.QuarantineFailedRows.Add(ctx, int64(n), metric.WithAttributes(
+		attribute.String(AttrSignal, signal),
+		attribute.String(AttrReason, reason),
+	))
 }
 
 // RecordAppendBytes records serialized protobuf wire bytes dispatched in an AppendRows call.
-func (t *Telemetry) RecordAppendBytes(ctx context.Context, n int64) {
+func (t *Telemetry) RecordAppendBytes(ctx context.Context, signal string, n int64) {
 	if t == nil || n <= 0 {
 		return
 	}
-	t.AppendBytes.Add(ctx, n)
+	t.AppendBytes.Add(ctx, n, metric.WithAttributes(attribute.String(AttrSignal, signal)))
 }
 
 // RecordOffloadedPayloads records payloads offloaded to external object storage.
-func (t *Telemetry) RecordOffloadedPayloads(ctx context.Context, n int) {
+func (t *Telemetry) RecordOffloadedPayloads(ctx context.Context, signal string, n int) {
 	if t == nil || n <= 0 {
 		return
 	}
-	t.OffloadedPayloads.Add(ctx, int64(n))
+	t.OffloadedPayloads.Add(ctx, int64(n), metric.WithAttributes(attribute.String(AttrSignal, signal)))
 }
 
 // RecordOffloadedBytes records payload bytes offloaded to external object storage.
-func (t *Telemetry) RecordOffloadedBytes(ctx context.Context, n int64) {
+func (t *Telemetry) RecordOffloadedBytes(ctx context.Context, signal string, n int64) {
 	if t == nil || n <= 0 {
 		return
 	}
-	t.OffloadedBytes.Add(ctx, n)
+	t.OffloadedBytes.Add(ctx, n, metric.WithAttributes(attribute.String(AttrSignal, signal)))
 }
 
 // RecordOffloadDedupHit records payload offload requests satisfied from the
@@ -363,11 +397,14 @@ func (t *Telemetry) RecordOffloadDedupHit(ctx context.Context, signal string, n 
 }
 
 // RecordOffloadError records a payload offload failure under a bounded error class.
-func (t *Telemetry) RecordOffloadError(ctx context.Context, class string, n int) {
+func (t *Telemetry) RecordOffloadError(ctx context.Context, signal, class string, n int) {
 	if t == nil || n <= 0 {
 		return
 	}
-	t.OffloadErrors.Add(ctx, int64(n), metric.WithAttributes(attribute.String(AttrClass, class)))
+	t.OffloadErrors.Add(ctx, int64(n), metric.WithAttributes(
+		attribute.String(AttrSignal, signal),
+		attribute.String(AttrClass, class),
+	))
 }
 
 // RecordRedactedValues records keys or values masked by redaction. matchType

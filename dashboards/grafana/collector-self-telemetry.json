@@ -353,8 +353,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (instance) (rate({__name__=~\"otelcol_exporter_bigquery_acknowledged_rows(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{instance}}",
+          "expr": "sum by (instance, signal) (rate({__name__=~\"otelcol_exporter_bigquery_acknowledged_rows(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} {{signal}}",
           "range": true,
           "refId": "A"
         }
@@ -416,8 +416,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (reason) (rate({__name__=~\"otelcol_exporter_bigquery_rejected_rows(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{reason}}",
+          "expr": "sum by (signal, reason) (rate({__name__=~\"otelcol_exporter_bigquery_rejected_rows(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{signal}} {{reason}}",
           "range": true,
           "refId": "A"
         }
@@ -495,8 +495,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (reason) (rate({__name__=~\"otelcol_exporter_bigquery_quarantined_rows(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{reason}}",
+          "expr": "sum by (signal, reason) (rate({__name__=~\"otelcol_exporter_bigquery_quarantined_rows(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{signal}} {{reason}}",
           "range": true,
           "refId": "A"
         },
@@ -733,8 +733,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (instance) ({__name__=~\"otelcol_exporter_bigquery_inflight_requests\", instance=~\"$instance\"})",
-          "legendFormat": "in flight {{instance}}",
+          "expr": "sum by (signal, stream_role) ({__name__=~\"otelcol_exporter_bigquery_inflight_requests\", instance=~\"$instance\"})",
+          "legendFormat": "in flight {{signal}} {{stream_role}}",
           "range": true,
           "refId": "A"
         },
@@ -744,8 +744,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (instance) ({__name__=~\"otelcol_exporter_bigquery_unresolved_results\", instance=~\"$instance\"})",
-          "legendFormat": "unresolved {{instance}}",
+          "expr": "sum by (signal, stream_role) ({__name__=~\"otelcol_exporter_bigquery_unresolved_results\", instance=~\"$instance\"})",
+          "legendFormat": "unresolved {{signal}} {{stream_role}}",
           "range": true,
           "refId": "B"
         }
@@ -808,8 +808,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (trigger) (rate({__name__=~\"otelcol_exporter_bigquery_backpressure_events(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{trigger}}",
+          "expr": "sum by (signal, trigger) (rate({__name__=~\"otelcol_exporter_bigquery_backpressure_events(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{signal}} {{trigger}}",
           "range": true,
           "refId": "A"
         }
@@ -1002,8 +1002,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (instance) (rate({__name__=~\"otelcol_exporter_bigquery_append_bytes(_bytes)?(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{instance}}",
+          "expr": "sum by (signal) (rate({__name__=~\"otelcol_exporter_bigquery_append_bytes(_bytes)?(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{signal}}",
           "range": true,
           "refId": "A"
         }
@@ -1078,8 +1078,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (class) (rate({__name__=~\"otelcol_exporter_bigquery_retries(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{class}}",
+          "expr": "sum by (signal, class) (rate({__name__=~\"otelcol_exporter_bigquery_retries(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{signal}} {{class}}",
           "range": true,
           "refId": "A"
         }
@@ -1141,8 +1141,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(rate({__name__=~\"otelcol_exporter_bigquery_timeouts_after_dispatch(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "timeouts after dispatch",
+          "expr": "sum by (signal, stream_role) (rate({__name__=~\"otelcol_exporter_bigquery_timeouts_after_dispatch(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "timeouts {{signal}} {{stream_role}}",
           "range": true,
           "refId": "A"
         },
@@ -1152,8 +1152,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(rate({__name__=~\"otelcol_exporter_bigquery_uncertain_ack_replays(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "uncertain ack replays",
+          "expr": "sum by (signal) (rate({__name__=~\"otelcol_exporter_bigquery_uncertain_ack_replays(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "uncertain ack replays {{signal}}",
           "range": true,
           "refId": "B"
         },
@@ -1163,8 +1163,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(rate({__name__=~\"otelcol_exporter_bigquery_stream_retirements(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "stream retirements",
+          "expr": "sum by (signal, stream_role) (rate({__name__=~\"otelcol_exporter_bigquery_stream_retirements(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "stream retirements {{signal}} {{stream_role}}",
           "range": true,
           "refId": "C"
         }
@@ -1328,8 +1328,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (class) (rate({__name__=~\"otelcol_exporter_bigquery_offload_errors(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{class}}",
+          "expr": "sum by (signal, class) (rate({__name__=~\"otelcol_exporter_bigquery_offload_errors(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{signal}} {{class}}",
           "range": true,
           "refId": "A"
         }

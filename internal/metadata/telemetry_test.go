@@ -32,25 +32,25 @@ func TestTelemetryRecordsEveryInstrument(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	tel.RecordAcknowledged(ctx, 5)
-	tel.RecordRejected(ctx, "row_error", 2)
-	tel.RecordRetry(ctx, "unavailable")
-	tel.RecordUncertainAckReplay(ctx)
-	tel.RecordInflightRequests(ctx, 3)
-	tel.RecordInflightRequests(ctx, -1)
-	tel.RecordUnresolvedResults(ctx, 2)
-	tel.RecordUnresolvedResults(ctx, -1)
-	tel.RecordAppendResultWait(ctx, 1500*time.Millisecond)
-	tel.RecordTimeoutAfterDispatch(ctx)
-	tel.RecordStreamRetirement(ctx)
-	tel.RecordQuarantined(ctx, "row_error", 3)
-	tel.RecordQuarantineFailed(ctx, "serialization", 1)
-	tel.RecordAppendBytes(ctx, 4096)
-	tel.RecordOffloadedPayloads(ctx, 2)
-	tel.RecordOffloadedBytes(ctx, 8192)
+	tel.RecordAcknowledged(ctx, "spans", 5)
+	tel.RecordRejected(ctx, "spans", "row_error", 2)
+	tel.RecordRetry(ctx, "spans", "unavailable")
+	tel.RecordUncertainAckReplay(ctx, "spans")
+	tel.RecordInflightRequests(ctx, "spans", StreamRolePrimary, 3)
+	tel.RecordInflightRequests(ctx, "spans", StreamRolePrimary, -1)
+	tel.RecordUnresolvedResults(ctx, "spans", StreamRoleQuarantine, 2)
+	tel.RecordUnresolvedResults(ctx, "spans", StreamRoleQuarantine, -1)
+	tel.RecordAppendResultWait(ctx, "spans", StreamRolePrimary, 1500*time.Millisecond)
+	tel.RecordTimeoutAfterDispatch(ctx, "logs", StreamRolePrimary)
+	tel.RecordStreamRetirement(ctx, "metrics", StreamRoleQuarantine)
+	tel.RecordQuarantined(ctx, "spans", "row_error", 3)
+	tel.RecordQuarantineFailed(ctx, "logs", "serialization", 1)
+	tel.RecordAppendBytes(ctx, "spans", 4096)
+	tel.RecordOffloadedPayloads(ctx, "spans", 2)
+	tel.RecordOffloadedBytes(ctx, "spans", 8192)
 	tel.RecordOffloadDedupHit(ctx, "spans", 3)
 	tel.RecordOffloadDedupHit(ctx, "spans", 0) // ignored
-	tel.RecordOffloadError(ctx, "unavailable", 1)
+	tel.RecordOffloadError(ctx, "spans", "unavailable", 1)
 	tel.RecordRedactedValues(ctx, "spans", "key", 4)
 	tel.RecordRedactedValues(ctx, "spans", "value", 2)
 	tel.RecordRedactedValues(ctx, "spans", "key", 0) // ignored
@@ -68,21 +68,60 @@ func TestTelemetryRecordsEveryInstrument(t *testing.T) {
 		t.Fatalf("collected %d metrics, want 20: %v", len(metrics), metricNames(metrics))
 	}
 
-	assertIntSum(t, metrics[nameAcknowledgedRows], 5, nil)
-	assertIntSum(t, metrics[nameRejectedRows], 2, []attribute.KeyValue{attribute.String(AttrReason, "row_error")})
-	assertIntSum(t, metrics[nameRetries], 1, []attribute.KeyValue{attribute.String(AttrClass, "unavailable")})
-	assertIntSum(t, metrics[nameUncertainAckReplays], 1, nil)
-	assertIntSum(t, metrics[nameInflightRequests], 2, nil)
-	assertIntSum(t, metrics[nameUnresolvedResults], 1, nil)
-	assertIntSum(t, metrics[nameTimeoutsAfterDispatch], 1, nil)
-	assertIntSum(t, metrics[nameStreamRetirements], 1, nil)
-	assertIntSum(t, metrics[nameQuarantinedRows], 3, []attribute.KeyValue{attribute.String(AttrReason, "row_error")})
-	assertIntSum(t, metrics[nameQuarantineFailedRows], 1, []attribute.KeyValue{attribute.String(AttrReason, "serialization")})
-	assertIntSum(t, metrics[nameAppendBytes], 4096, nil)
-	assertIntSum(t, metrics[nameOffloadedPayloads], 2, nil)
-	assertIntSum(t, metrics[nameOffloadedBytes], 8192, nil)
-	assertIntSum(t, metrics[nameOffloadDedupHits], 3, []attribute.KeyValue{attribute.String(AttrSignal, "spans")})
-	assertIntSum(t, metrics[nameOffloadErrors], 1, []attribute.KeyValue{attribute.String(AttrClass, "unavailable")})
+	assertIntSum(t, metrics[nameAcknowledgedRows], 5, []attribute.KeyValue{
+		attribute.String(AttrSignal, "spans"),
+	})
+	assertIntSum(t, metrics[nameRejectedRows], 2, []attribute.KeyValue{
+		attribute.String(AttrSignal, "spans"),
+		attribute.String(AttrReason, "row_error"),
+	})
+	assertIntSum(t, metrics[nameRetries], 1, []attribute.KeyValue{
+		attribute.String(AttrSignal, "spans"),
+		attribute.String(AttrClass, "unavailable"),
+	})
+	assertIntSum(t, metrics[nameUncertainAckReplays], 1, []attribute.KeyValue{
+		attribute.String(AttrSignal, "spans"),
+	})
+	assertIntSum(t, metrics[nameInflightRequests], 2, []attribute.KeyValue{
+		attribute.String(AttrSignal, "spans"),
+		attribute.String(AttrStreamRole, StreamRolePrimary),
+	})
+	assertIntSum(t, metrics[nameUnresolvedResults], 1, []attribute.KeyValue{
+		attribute.String(AttrSignal, "spans"),
+		attribute.String(AttrStreamRole, StreamRoleQuarantine),
+	})
+	assertIntSum(t, metrics[nameTimeoutsAfterDispatch], 1, []attribute.KeyValue{
+		attribute.String(AttrSignal, "logs"),
+		attribute.String(AttrStreamRole, StreamRolePrimary),
+	})
+	assertIntSum(t, metrics[nameStreamRetirements], 1, []attribute.KeyValue{
+		attribute.String(AttrSignal, "metrics"),
+		attribute.String(AttrStreamRole, StreamRoleQuarantine),
+	})
+	assertIntSum(t, metrics[nameQuarantinedRows], 3, []attribute.KeyValue{
+		attribute.String(AttrSignal, "spans"),
+		attribute.String(AttrReason, "row_error"),
+	})
+	assertIntSum(t, metrics[nameQuarantineFailedRows], 1, []attribute.KeyValue{
+		attribute.String(AttrSignal, "logs"),
+		attribute.String(AttrReason, "serialization"),
+	})
+	assertIntSum(t, metrics[nameAppendBytes], 4096, []attribute.KeyValue{
+		attribute.String(AttrSignal, "spans"),
+	})
+	assertIntSum(t, metrics[nameOffloadedPayloads], 2, []attribute.KeyValue{
+		attribute.String(AttrSignal, "spans"),
+	})
+	assertIntSum(t, metrics[nameOffloadedBytes], 8192, []attribute.KeyValue{
+		attribute.String(AttrSignal, "spans"),
+	})
+	assertIntSum(t, metrics[nameOffloadDedupHits], 3, []attribute.KeyValue{
+		attribute.String(AttrSignal, "spans"),
+	})
+	assertIntSum(t, metrics[nameOffloadErrors], 1, []attribute.KeyValue{
+		attribute.String(AttrSignal, "spans"),
+		attribute.String(AttrClass, "unavailable"),
+	})
 	assertFloatGauge(t, metrics[nameBackpressureLevel], 0.5, []attribute.KeyValue{
 		attribute.String(AttrSignal, "spans"),
 		attribute.String(AttrTable, "otel_spans"),
@@ -125,8 +164,12 @@ func TestTelemetryRecordsEveryInstrument(t *testing.T) {
 		t.Fatalf("append-result wait data = %#v, want one float64 histogram point", metrics[nameAppendResultWait].Data)
 	}
 	point := histogram.DataPoints[0]
-	if point.Count != 1 || point.Sum != 1.5 || point.Attributes.Len() != 0 {
-		t.Fatalf("append-result wait point = %#v, want count=1 sum=1.5 and no attributes", point)
+	wantWaitAttrs := attribute.NewSet(
+		attribute.String(AttrSignal, "spans"),
+		attribute.String(AttrStreamRole, StreamRolePrimary),
+	)
+	if point.Count != 1 || point.Sum != 1.5 || !point.Attributes.Equals(&wantWaitAttrs) {
+		t.Fatalf("append-result wait point = %#v, want count=1 sum=1.5 attrs=%v", point, wantWaitAttrs.ToSlice())
 	}
 	wantBounds := []float64{0.001, 0.01, 0.1, 1, 5, 30, 70, 120}
 	if !reflect.DeepEqual(point.Bounds, wantBounds) {
@@ -139,22 +182,22 @@ func TestTelemetryRecordsEveryInstrument(t *testing.T) {
 func TestNilTelemetryIsSafe(_ *testing.T) {
 	var tel *Telemetry
 	ctx := context.Background()
-	tel.RecordAcknowledged(ctx, 1)
-	tel.RecordRejected(ctx, "x", 1)
-	tel.RecordRetry(ctx, "y")
-	tel.RecordUncertainAckReplay(ctx)
-	tel.RecordInflightRequests(ctx, 1)
-	tel.RecordUnresolvedResults(ctx, 1)
-	tel.RecordAppendResultWait(ctx, time.Millisecond)
-	tel.RecordTimeoutAfterDispatch(ctx)
-	tel.RecordStreamRetirement(ctx)
-	tel.RecordQuarantined(ctx, "x", 1)
-	tel.RecordQuarantineFailed(ctx, "x", 1)
-	tel.RecordAppendBytes(ctx, 1)
-	tel.RecordOffloadedPayloads(ctx, 1)
-	tel.RecordOffloadedBytes(ctx, 1)
+	tel.RecordAcknowledged(ctx, "spans", 1)
+	tel.RecordRejected(ctx, "spans", "x", 1)
+	tel.RecordRetry(ctx, "spans", "y")
+	tel.RecordUncertainAckReplay(ctx, "spans")
+	tel.RecordInflightRequests(ctx, "spans", StreamRolePrimary, 1)
+	tel.RecordUnresolvedResults(ctx, "spans", StreamRolePrimary, 1)
+	tel.RecordAppendResultWait(ctx, "spans", StreamRolePrimary, time.Millisecond)
+	tel.RecordTimeoutAfterDispatch(ctx, "spans", StreamRolePrimary)
+	tel.RecordStreamRetirement(ctx, "spans", StreamRolePrimary)
+	tel.RecordQuarantined(ctx, "spans", "x", 1)
+	tel.RecordQuarantineFailed(ctx, "spans", "x", 1)
+	tel.RecordAppendBytes(ctx, "spans", 1)
+	tel.RecordOffloadedPayloads(ctx, "spans", 1)
+	tel.RecordOffloadedBytes(ctx, "spans", 1)
 	tel.RecordOffloadDedupHit(ctx, "spans", 1)
-	tel.RecordOffloadError(ctx, "y", 1)
+	tel.RecordOffloadError(ctx, "spans", "y", 1)
 	tel.RecordRedactedValues(ctx, "spans", "key", 1)
 	tel.RecordBackpressureLevel(ctx, "spans", "otel_spans", 0.5)
 	tel.RecordEffectiveRequestBytes(ctx, "spans", "otel_spans", 1024)

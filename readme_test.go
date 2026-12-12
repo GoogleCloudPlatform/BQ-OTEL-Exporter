@@ -2833,9 +2833,10 @@ func TestDocumentationMDMatchesMetadataYAML(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name     string
-		mutate   func(string) string
-		wantSubs string
+		name       string
+		mutate     func(string) string
+		mutateMeta func(string) string
+		wantSubs   string
 	}{
 		{
 			name: "missing Internal Telemetry heading fails",
@@ -2928,11 +2929,11 @@ func TestDocumentationMDMatchesMetadataYAML(t *testing.T) {
 		},
 		{
 			name: "unexpected Attributes subsection fails",
-			mutate: func(s string) string {
+			mutateMeta: func(s string) string {
 				return strings.Replace(
 					s,
-					"| {row} | Sum | Int | true | Development |\n",
-					"| {row} | Sum | Int | true | Development |\n\n#### Attributes\n\n| Name | Description | Values | Semantic Convention |\n| ---- | ----------- | ------ | ------------------- |\n| extra | Extra attribute. | Any Str | - |\n",
+					"    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: development\n      description: >-\n        Rows acknowledged by the BigQuery Storage Write API. Incremented only\n        after acknowledgement, never at enqueue time, so it can be compared\n        against what the producer sent.\n      unit: \"{row}\"\n      sum:\n        value_type: int\n        monotonic: true\n      attributes: [signal]\n",
+					"    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: development\n      description: >-\n        Rows acknowledged by the BigQuery Storage Write API. Incremented only\n        after acknowledgement, never at enqueue time, so it can be compared\n        against what the producer sent.\n      unit: \"{row}\"\n      sum:\n        value_type: int\n        monotonic: true\n",
 					1,
 				)
 			},
@@ -3024,11 +3025,21 @@ func TestDocumentationMDMatchesMetadataYAML(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mutated := tc.mutate(docMD)
-			if mutated == docMD {
-				t.Fatalf("mutation %q did not change documentation.md", tc.name)
+			mutated := docMD
+			if tc.mutate != nil {
+				mutated = tc.mutate(docMD)
+				if mutated == docMD {
+					t.Fatalf("mutation %q did not change documentation.md", tc.name)
+				}
 			}
-			problems := validateDocumentationMD(mutated, metaYAML)
+			mutatedMeta := metaYAML
+			if tc.mutateMeta != nil {
+				mutatedMeta = tc.mutateMeta(metaYAML)
+				if mutatedMeta == metaYAML {
+					t.Fatalf("mutation %q did not change metadata.yaml", tc.name)
+				}
+			}
+			problems := validateDocumentationMD(mutated, mutatedMeta)
 			if tc.wantSubs == "" {
 				for _, p := range problems {
 					t.Errorf("valid edit rejected: %s", p)
@@ -3057,7 +3068,7 @@ func TestReadmeSelfTelemetryRejectsMutations(t *testing.T) {
 			mutate: func(s string) string {
 				return strings.Replace(
 					s,
-					"| `otelcol_exporter_bigquery_acknowledged_rows` | `Counter (int)` | `{row}` | `none` | Rows acknowledged by BigQuery Storage Write API `AppendRows`. |\n",
+					"| `otelcol_exporter_bigquery_acknowledged_rows` | `Counter (int)` | `{row}` | `{signal}` | Rows acknowledged by BigQuery Storage Write API `AppendRows`. |\n",
 					"",
 					1,
 				)
@@ -3069,32 +3080,32 @@ func TestReadmeSelfTelemetryRejectsMutations(t *testing.T) {
 			mutate: func(s string) string {
 				return strings.Replace(
 					s,
-					"| `otelcol_exporter_bigquery_append_bytes` | `Counter (int)` | `By` | `none` |",
 					"| `otelcol_exporter_bigquery_append_bytes` | `Counter (int)` | `By` | `{signal}` |",
+					"| `otelcol_exporter_bigquery_append_bytes` | `Counter (int)` | `By` | `{signal, table}` |",
 					1,
 				)
 			},
-			wantSubs: "otelcol_exporter_bigquery_append_bytes attributes = {signal}, metadata.yaml declares none",
+			wantSubs: "otelcol_exporter_bigquery_append_bytes attributes = {signal, table}, metadata.yaml declares {signal}",
 		},
 		{
 			name: "omitted attribute on quarantined_rows fails",
 			mutate: func(s string) string {
 				return strings.Replace(
 					s,
-					"| `otelcol_exporter_bigquery_quarantined_rows` | `Counter (int)` | `{row}` | `{reason}` |",
+					"| `otelcol_exporter_bigquery_quarantined_rows` | `Counter (int)` | `{row}` | `{reason, signal}` |",
 					"| `otelcol_exporter_bigquery_quarantined_rows` | `Counter (int)` | `{row}` | `none` |",
 					1,
 				)
 			},
-			wantSubs: "otelcol_exporter_bigquery_quarantined_rows attributes = none, metadata.yaml declares {reason}",
+			wantSubs: "otelcol_exporter_bigquery_quarantined_rows attributes = none, metadata.yaml declares {reason, signal}",
 		},
 		{
 			name: "unlisted metric row fails",
 			mutate: func(s string) string {
 				return strings.Replace(
 					s,
-					"| `otelcol_exporter_bigquery_unresolved_results` | `UpDownCounter (int)` | `{result}` | `none` | Results still being drained after their original attempt ended. |",
-					"| `otelcol_exporter_bigquery_unresolved_results` | `UpDownCounter (int)` | `{result}` | `none` | Results still being drained after their original attempt ended. |\n| `otelcol_exporter_bigquery_bogus_metric` | `Counter (int)` | `{row}` | `none` | Bogus metric. |",
+					"| `otelcol_exporter_bigquery_unresolved_results` | `UpDownCounter (int)` | `{result}` | `{signal, stream_role}` | Results still being drained after their original attempt ended. |",
+					"| `otelcol_exporter_bigquery_unresolved_results` | `UpDownCounter (int)` | `{result}` | `{signal, stream_role}` | Results still being drained after their original attempt ended. |\n| `otelcol_exporter_bigquery_bogus_metric` | `Counter (int)` | `{row}` | `none` | Bogus metric. |",
 					1,
 				)
 			},
@@ -3105,8 +3116,8 @@ func TestReadmeSelfTelemetryRejectsMutations(t *testing.T) {
 			mutate: func(s string) string {
 				return strings.Replace(
 					s,
-					"| `otelcol_exporter_bigquery_append_result_wait` | `Histogram (double)` | `s` | `none` |",
-					"| `otelcol_exporter_bigquery_append_result_wait` | `Histogram (double)` | `ms` | `none` |",
+					"| `otelcol_exporter_bigquery_append_result_wait` | `Histogram (double)` | `s` | `{signal, stream_role}` |",
+					"| `otelcol_exporter_bigquery_append_result_wait` | `Histogram (double)` | `ms` | `{signal, stream_role}` |",
 					1,
 				)
 			},
@@ -3129,8 +3140,8 @@ func TestReadmeSelfTelemetryRejectsMutations(t *testing.T) {
 			mutate: func(s string) string {
 				return strings.Replace(
 					s,
-					"| `otelcol_exporter_bigquery_unresolved_results` | `UpDownCounter (int)` | `{result}` | `none` | Results still being drained after their original attempt ended. |\n",
-					"| `otelcol_exporter_bigquery_unresolved_results` | `UpDownCounter (int)` | `{result}` | `none` | Results still being drained after their original attempt ended. |\n\n| bq.exporter.orphaned | counter | 1 | desc |\n",
+					"| `otelcol_exporter_bigquery_unresolved_results` | `UpDownCounter (int)` | `{result}` | `{signal, stream_role}` | Results still being drained after their original attempt ended. |\n",
+					"| `otelcol_exporter_bigquery_unresolved_results` | `UpDownCounter (int)` | `{result}` | `{signal, stream_role}` | Results still being drained after their original attempt ended. |\n\n| bq.exporter.orphaned | counter | 1 | desc |\n",
 					1,
 				)
 			},
@@ -3301,18 +3312,18 @@ func TestReadmeSelfTelemetryRejectsMutations(t *testing.T) {
 			name: "telemetry.go recorded attribute drift fails",
 			mutateTelemetry: func(s string) string {
 				return strings.Replace(s,
-					"t.RejectedRows.Add(ctx, int64(n), metric.WithAttributes(attribute.String(AttrReason, reason)))",
-					"t.RejectedRows.Add(ctx, int64(n), metric.WithAttributes(attribute.String(AttrClass, reason)))",
+					"\tt.RejectedRows.Add(ctx, int64(n), metric.WithAttributes(\n\t\tattribute.String(AttrSignal, signal),\n\t\tattribute.String(AttrReason, reason),\n\t))",
+					"\tt.RejectedRows.Add(ctx, int64(n), metric.WithAttributes(\n\t\tattribute.String(AttrSignal, signal),\n\t\tattribute.String(AttrClass, reason),\n\t))",
 					1)
 			},
-			wantSubs: "records otelcol_exporter_bigquery_rejected_rows with attributes {class}, metadata.yaml declares {reason}",
+			wantSubs: "records otelcol_exporter_bigquery_rejected_rows with attributes {class, signal}, metadata.yaml declares {reason, signal}",
 		},
 		{
 			name: "telemetry.go attributes built elsewhere fail",
 			mutateTelemetry: func(s string) string {
 				return strings.Replace(s,
-					"t.Retries.Add(ctx, 1, metric.WithAttributes(attribute.String(AttrClass, class)))",
-					"t.Retries.Add(ctx, 1, retryAttributes(class))",
+					"\tt.Retries.Add(ctx, 1, metric.WithAttributes(\n\t\tattribute.String(AttrSignal, signal),\n\t\tattribute.String(AttrClass, class),\n\t))",
+					"\tt.Retries.Add(ctx, 1, retryAttributes(signal, class))",
 					1)
 			},
 			wantSubs: "cannot verify the attributes otelcol_exporter_bigquery_retries is recorded with",
@@ -3320,7 +3331,7 @@ func TestReadmeSelfTelemetryRejectsMutations(t *testing.T) {
 		{
 			name: "telemetry.go instrument never recorded fails",
 			mutateTelemetry: func(s string) string {
-				return strings.Replace(s, "\tt.UncertainAckReplays.Add(ctx, 1)\n", "", 1)
+				return strings.Replace(s, "\tt.UncertainAckReplays.Add(ctx, 1, metric.WithAttributes(attribute.String(AttrSignal, signal)))\n", "", 1)
 			},
 			wantSubs: "never records otelcol_exporter_bigquery_uncertain_ack_replays",
 		},
@@ -3440,8 +3451,8 @@ func TestReadmeSelfTelemetryReviewProbes(t *testing.T) {
 		lastRow    = "Results still being drained after their original attempt ended. |\n"
 		proseEnd   = "not yet confirmed by\nBigQuery.”\n"
 		laterHead  = "### Timeout and concurrency envelope\n"
-		retryLine  = "\tt.Retries.Add(ctx, 1, metric.WithAttributes(attribute.String(AttrClass, class)))\n"
-		rejectLine = "\tt.RejectedRows.Add(ctx, int64(n), metric.WithAttributes(attribute.String(AttrReason, reason)))\n"
+		retryLine  = "\tt.Retries.Add(ctx, 1, metric.WithAttributes(\n\t\tattribute.String(AttrSignal, signal),\n\t\tattribute.String(AttrClass, class),\n\t))\n"
+		rejectLine = "\tt.RejectedRows.Add(ctx, int64(n), metric.WithAttributes(\n\t\tattribute.String(AttrSignal, signal),\n\t\tattribute.String(AttrReason, reason),\n\t))\n"
 	)
 	after := func(anchor, text string) func(string) string {
 		return func(s string) string { return strings.Replace(s, anchor, anchor+text, 1) }
@@ -3816,22 +3827,22 @@ func TestReadmeSelfTelemetryReviewProbes(t *testing.T) {
 		{
 			name:            "additional bad alias recording",
 			mutateTelemetry: after(retryLine, "\tretry := t.Retries\n\tretry.Add(ctx, 1, metric.WithAttributes(attribute.String(AttrReason, class)))\n"),
-			wantSubs:        "records otelcol_exporter_bigquery_retries with attributes {reason}, metadata.yaml declares {class}",
+			wantSubs:        "records otelcol_exporter_bigquery_retries with attributes {reason}, metadata.yaml declares {class, signal}",
 		},
 		{
 			name:            "additional bad parenthesized recording",
 			mutateTelemetry: after(retryLine, "\t(t.Retries).Add(ctx, 1, metric.WithAttributes(attribute.String(AttrReason, class)))\n"),
-			wantSubs:        "records otelcol_exporter_bigquery_retries with attributes {reason}, metadata.yaml declares {class}",
+			wantSubs:        "records otelcol_exporter_bigquery_retries with attributes {reason}, metadata.yaml declares {class, signal}",
 		},
 		{
 			name:            "aliased recording with an undeclared attribute",
 			mutateTelemetry: after(rejectLine, "\trejected := t.RejectedRows\n\trejected.Add(ctx, 1, metric.WithAttributes(attribute.String(AttrClass, reason)))\n"),
-			wantSubs:        "records otelcol_exporter_bigquery_rejected_rows with attributes {class}, metadata.yaml declares {reason}",
+			wantSubs:        "records otelcol_exporter_bigquery_rejected_rows with attributes {class}, metadata.yaml declares {reason, signal}",
 		},
 		{
 			name:            "local constant shadowing a key",
 			mutateTelemetry: replace(retryLine, "\tconst AttrClass = \"reason\"\n"+retryLine),
-			wantSubs:        "records otelcol_exporter_bigquery_retries with attributes {reason}, metadata.yaml declares {class}",
+			wantSubs:        "records otelcol_exporter_bigquery_retries with attributes {reason, signal}, metadata.yaml declares {class, signal}",
 		},
 		{
 			name:            "alias reassigned before recording",
@@ -3841,8 +3852,8 @@ func TestReadmeSelfTelemetryReviewProbes(t *testing.T) {
 		{
 			name: "instrument passed to a helper",
 			mutateTelemetry: func(s string) string {
-				return strings.Replace(s, retryLine, "\taddClass(ctx, t.Retries, class)\n", 1) +
-					"\nfunc addClass(ctx context.Context, c metric.Int64Counter, class string) {\n\tc.Add(ctx, 1, metric.WithAttributes(attribute.String(AttrReason, class)))\n}\n"
+				return strings.Replace(s, retryLine, "\taddClass(ctx, t.Retries, signal, class)\n", 1) +
+					"\nfunc addClass(ctx context.Context, c metric.Int64Counter, signal, class string) {\n\tc.Add(ctx, 1, metric.WithAttributes(attribute.String(AttrSignal, signal), attribute.String(AttrReason, class)))\n}\n"
 			},
 			wantSubs: "cannot tell which Telemetry instrument this Add call records",
 		},
@@ -3864,7 +3875,7 @@ func TestReadmeSelfTelemetryReviewProbes(t *testing.T) {
 		{
 			name:         "recording in another file of the package",
 			addTelemetry: map[string]string{"extra.go": extraFile},
-			wantSubs:     "internal/metadata/extra.go line 12 records otelcol_exporter_bigquery_retries with attributes {reason}, metadata.yaml declares {class}",
+			wantSubs:     "internal/metadata/extra.go line 12 records otelcol_exporter_bigquery_retries with attributes {reason}, metadata.yaml declares {class, signal}",
 		},
 		{
 			name:            "observable instrument",
@@ -3873,15 +3884,15 @@ func TestReadmeSelfTelemetryReviewProbes(t *testing.T) {
 		},
 		{
 			name:            "valid: recording through a local alias",
-			mutateTelemetry: replace(retryLine, "\tretries := t.Retries\n\tretries.Add(ctx, 1, metric.WithAttributes(attribute.String(AttrClass, class)))\n"),
+			mutateTelemetry: replace(retryLine, "\tretries := t.Retries\n\tretries.Add(ctx, 1, metric.WithAttributes(attribute.String(AttrSignal, signal), attribute.String(AttrClass, class)))\n"),
 		},
 		{
 			name:            "valid: parenthesized receiver",
-			mutateTelemetry: replace(retryLine, "\t(t.Retries).Add(ctx, 1, metric.WithAttributes(attribute.String(AttrClass, class)))\n"),
+			mutateTelemetry: replace(retryLine, "\t(t.Retries).Add(ctx, 1, metric.WithAttributes(attribute.String(AttrSignal, signal), attribute.String(AttrClass, class)))\n"),
 		},
 		{
 			name:            "valid: attribute.Key constructor",
-			mutateTelemetry: replace(retryLine, "\tt.Retries.Add(ctx, 1, metric.WithAttributes(attribute.Key(AttrClass).String(class)))\n"),
+			mutateTelemetry: replace(retryLine, "\tt.Retries.Add(ctx, 1, metric.WithAttributes(attribute.Key(AttrSignal).String(signal), attribute.Key(AttrClass).String(class)))\n"),
 		},
 	}
 
@@ -4307,7 +4318,7 @@ func TestReadmeSelfTelemetryEmissionRejectsDrift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	retries.Add(ctx, 1, metric.WithAttributes(attribute.String("class", "unavailable")))
+	retries.Add(ctx, 1, metric.WithAttributes(attribute.String("class", "unavailable"), attribute.String("signal", "spans")))
 	retries.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", "unavailable")))
 	undeclared, err := m.Int64Counter("otelcol_exporter_bigquery_undeclared")
 	if err != nil {
@@ -4318,14 +4329,14 @@ func TestReadmeSelfTelemetryEmissionRejectsDrift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	unprefixed.Add(ctx, 1, metric.WithAttributes(attribute.String("class", "unavailable")))
+	unprefixed.Add(ctx, 1, metric.WithAttributes(attribute.String("class", "unavailable"), attribute.String("signal", "spans")))
 	var rm metricdata.ResourceMetrics
 	if err := reader.Collect(ctx, &rm); err != nil {
 		t.Fatal(err)
 	}
 	problems := readmeEmissionProblems(rm, metrics)
 	for _, want := range []string{
-		"Telemetry emits otelcol_exporter_bigquery_retries with attributes {reason}, metadata.yaml declares {class}",
+		"Telemetry emits otelcol_exporter_bigquery_retries with attributes {reason}, metadata.yaml declares {class, signal}",
 		"Telemetry emits otelcol_exporter_bigquery_undeclared, which metadata.yaml does not declare",
 		"Telemetry emits exporter_bigquery_retries, which metadata.yaml does not declare",
 		"no exported Telemetry method emits otelcol_exporter_bigquery_acknowledged_rows declared in metadata.yaml",
@@ -4334,7 +4345,7 @@ func TestReadmeSelfTelemetryEmissionRejectsDrift(t *testing.T) {
 			t.Errorf("missing problem %q in %v", want, problems)
 		}
 	}
-	if slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, "with attributes {class}") }) {
+	if slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, "with attributes {class, signal}") }) {
 		t.Errorf("the declared attribute set was reported: %v", problems)
 	}
 }

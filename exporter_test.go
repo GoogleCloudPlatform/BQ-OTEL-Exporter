@@ -4748,6 +4748,201 @@ func TestPushLogsStreamingWireMutatedOffloadMatchesLegacyIdentityAndAttributes(t
 	}
 }
 
+func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
+	srv := bqfake.NewServer(t)
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+
+	cfg := validConfig()
+	cfg.Endpoint.URL = srv.Addr()
+	cfg.Endpoint.Insecure = true
+	cfg.Endpoint.WithoutAuthentication = true
+	cfg.Quarantine.Enabled = true
+	cfg.Limits.MaxAttributeCount = 1
+
+	set := component.TelemetrySettings{
+		Logger:        zap.NewNop(),
+		MeterProvider: provider,
+	}
+	ctx := context.Background()
+	host := componenttest.NewNopHost()
+
+	te, err := newTracesExporter(set, cfg)
+	if err != nil {
+		t.Fatalf("newTracesExporter: %v", err)
+	}
+	if err := te.start(ctx, host); err != nil {
+		t.Fatalf("traces start: %v", err)
+	}
+	t.Cleanup(func() { _ = te.shutdown(ctx) })
+
+	le, err := newLogsExporter(set, cfg)
+	if err != nil {
+		t.Fatalf("newLogsExporter: %v", err)
+	}
+	if err := le.start(ctx, host); err != nil {
+		t.Fatalf("logs start: %v", err)
+	}
+	t.Cleanup(func() { _ = le.shutdown(ctx) })
+
+	me, err := newMetricsExporter(set, cfg)
+	if err != nil {
+		t.Fatalf("newMetricsExporter: %v", err)
+	}
+	if err := me.start(ctx, host); err != nil {
+		t.Fatalf("metrics start: %v", err)
+	}
+	t.Cleanup(func() { _ = me.shutdown(ctx) })
+
+	// Traces: 1 valid span + 1 over-limit span routed to quarantine.
+	td := newTestTraces(2)
+	badSpan := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(1)
+	badSpan.Attributes().PutStr("k1", "v1")
+	badSpan.Attributes().PutStr("k2", "v2")
+	if err := te.pushTraceData(ctx, td); err != nil {
+		t.Fatalf("pushTraceData: %v", err)
+	}
+
+	// Logs: 1 valid log + 1 over-limit log routed to quarantine.
+	ld := plog.NewLogs()
+	sl := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty()
+	lrGood := sl.LogRecords().AppendEmpty()
+	lrGood.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+	lrGood.Body().SetStr("ok")
+	lrBad := sl.LogRecords().AppendEmpty()
+	lrBad.SetTimestamp(pcommon.Timestamp(1_700_000_000_001_000_000))
+	lrBad.Body().SetStr("bad")
+	lrBad.Attributes().PutStr("k1", "v1")
+	lrBad.Attributes().PutStr("k2", "v2")
+	if err := le.pushLogData(ctx, ld); err != nil {
+		t.Fatalf("pushLogData: %v", err)
+	}
+
+	// Metrics: 1 valid point + 1 over-limit point routed to quarantine.
+	md := pmetric.NewMetrics()
+	sm := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
+	m := sm.Metrics().AppendEmpty()
+	m.SetName("demo.gauge")
+	dps := m.SetEmptyGauge().DataPoints()
+	dpGood := dps.AppendEmpty()
+	dpGood.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+	dpGood.SetIntValue(10)
+	dpBad := dps.AppendEmpty()
+	dpBad.SetTimestamp(pcommon.Timestamp(1_700_000_000_001_000_000))
+	dpBad.SetIntValue(20)
+	dpBad.Attributes().PutStr("k1", "v1")
+	dpBad.Attributes().PutStr("k2", "v2")
+	if err := me.pushMetricsData(ctx, md); err != nil {
+		t.Fatalf("pushMetricsData: %v", err)
+	}
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(ctx, &rm); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+
+	writerLifecycle := map[string]bool{
+		"otelcol_exporter_bigquery_append_result_wait":      true,
+		"otelcol_exporter_bigquery_inflight_requests":       true,
+		"otelcol_exporter_bigquery_stream_retirements":      true,
+		"otelcol_exporter_bigquery_timeouts_after_dispatch": true,
+		"otelcol_exporter_bigquery_unresolved_results":      true,
+	}
+	validSignals := map[string]bool{
+		schema.SignalLogs:    true,
+		schema.SignalMetrics: true,
+		schema.SignalSpans:   true,
+	}
+	validRoles := map[string]bool{
+		metadata.StreamRolePrimary:    true,
+		metadata.StreamRoleQuarantine: true,
+	}
+
+	type sigRole struct {
+		signal string
+		role   string
+	}
+	seenSignals := map[string]map[string]bool{}
+	seenSigRoles := map[string]map[sigRole]bool{}
+
+	checkAttrs := func(name string, attrs attribute.Set) {
+		sig, ok := attrs.Value(metadata.AttrSignal)
+		if !ok || !validSignals[sig.AsString()] {
+			t.Errorf("%s point missing valid %s label: %v", name, metadata.AttrSignal, attrs.ToSlice())
+		} else {
+			if seenSignals[name] == nil {
+				seenSignals[name] = map[string]bool{}
+			}
+			seenSignals[name][sig.AsString()] = true
+		}
+
+		role, hasRole := attrs.Value(metadata.AttrStreamRole)
+		if writerLifecycle[name] {
+			if !hasRole || !validRoles[role.AsString()] {
+				t.Errorf("writer-lifecycle metric %s missing valid %s label: %v", name, metadata.AttrStreamRole, attrs.ToSlice())
+			} else {
+				if seenSigRoles[name] == nil {
+					seenSigRoles[name] = map[sigRole]bool{}
+				}
+				seenSigRoles[name][sigRole{signal: sig.AsString(), role: role.AsString()}] = true
+			}
+		} else if hasRole {
+			t.Errorf("non-writer-lifecycle metric %s emitted forbidden %s=%q label", name, metadata.AttrStreamRole, role.AsString())
+		}
+	}
+
+	for _, scope := range rm.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			switch d := m.Data.(type) {
+			case metricdata.Sum[int64]:
+				for _, dp := range d.DataPoints {
+					checkAttrs(m.Name, dp.Attributes)
+				}
+			case metricdata.Histogram[float64]:
+				for _, dp := range d.DataPoints {
+					checkAttrs(m.Name, dp.Attributes)
+				}
+			case metricdata.Gauge[int64]:
+				for _, dp := range d.DataPoints {
+					checkAttrs(m.Name, dp.Attributes)
+				}
+			case metricdata.Gauge[float64]:
+				for _, dp := range d.DataPoints {
+					checkAttrs(m.Name, dp.Attributes)
+				}
+			}
+		}
+	}
+
+	for _, metricName := range []string{
+		"otelcol_exporter_bigquery_acknowledged_rows",
+		"otelcol_exporter_bigquery_append_bytes",
+		"otelcol_exporter_bigquery_rejected_rows",
+		"otelcol_exporter_bigquery_quarantined_rows",
+	} {
+		for _, sig := range []string{schema.SignalLogs, schema.SignalMetrics, schema.SignalSpans} {
+			if !seenSignals[metricName][sig] {
+				t.Errorf("%s missing %s=%q data point (seen: %v)", metricName, metadata.AttrSignal, sig, seenSignals[metricName])
+			}
+		}
+	}
+
+	for _, lifecycleMetric := range []string{
+		"otelcol_exporter_bigquery_append_result_wait",
+		"otelcol_exporter_bigquery_inflight_requests",
+	} {
+		for _, sig := range []string{schema.SignalLogs, schema.SignalMetrics, schema.SignalSpans} {
+			for _, role := range []string{metadata.StreamRolePrimary, metadata.StreamRoleQuarantine} {
+				if !seenSigRoles[lifecycleMetric][sigRole{signal: sig, role: role}] {
+					t.Errorf("%s missing {%s=%q, %s=%q} data point (seen: %v)",
+						lifecycleMetric, metadata.AttrSignal, sig, metadata.AttrStreamRole, role, seenSigRoles[lifecycleMetric])
+				}
+			}
+		}
+	}
+}
+
 func TestSignalExporterShutdownPropagatesContext(t *testing.T) {
 	t.Run("stalled_writer_returns_deadline_and_still_cleans_up_quarantine_and_lifecycle", func(t *testing.T) {
 		te, primary := newTestTracesExporter(t, bqi.AppendOutcome{})

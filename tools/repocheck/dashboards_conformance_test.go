@@ -4169,7 +4169,7 @@ var dashMutations = []dashMutation{
 	{"grafana_prometheus", "a query ignores the instance variable", dashGrafanaProm,
 		dashEditTarget("Rejected rows/s", "expr", `, instance=~"$instance"`, ""), `is not filtered on instance=~"$instance"`},
 	{"grafana_prometheus", "a query groups by a label that the metric lacks", dashGrafanaProm,
-		dashEditTarget("Acknowledged rows per second", "expr", "sum by (instance)", "sum by (trigger)"),
+		dashEditTarget("Acknowledged rows per second", "expr", "sum by (instance, signal)", "sum by (trigger)"),
 		"groups by trigger, which none of the metrics it reads has as an attribute"},
 	{"grafana_prometheus", "a query filters on a value outside the enum", dashGrafanaProm,
 		dashEditTarget("Backpressure events per second by trigger", "expr", `instance=~"$instance"}`, `instance=~"$instance", trigger="slowdown"}`),
@@ -4179,7 +4179,7 @@ var dashMutations = []dashMutation{
 	{"grafana_prometheus", "a histogram quantile gets the wrong legend", dashGrafanaProm,
 		dashSetTarget("Append result wait", "legendFormat", "p90"), `the legend of the quantile 0.5 is "p90", want "p50"`},
 	{"grafana_prometheus", "the backpressure panel stops splitting by trigger", dashGrafanaProm,
-		dashEditTarget("Backpressure events per second by trigger", "expr", "sum by (trigger)", "sum by (instance)"),
+		dashEditTarget("Backpressure events per second by trigger", "expr", "sum by (signal, trigger)", "sum by (instance)"),
 		"no panel splits backpressure_events by trigger"},
 	{"grafana_prometheus", "no panel shows the backpressure level", dashGrafanaProm,
 		dashEditJSON(func(doc map[string]any) error {
@@ -5136,7 +5136,7 @@ func TestGrafanaPromQLMatchesReadmeSelfTelemetry(t *testing.T) {
 			mutateReadme: func(s string) string {
 				return strings.Replace(
 					s,
-					"| `otelcol_exporter_bigquery_acknowledged_rows` | `Counter (int)` | `{row}` | `none` | Rows acknowledged by BigQuery Storage Write API `AppendRows`. |\n",
+					"| `otelcol_exporter_bigquery_acknowledged_rows` | `Counter (int)` | `{row}` | `{signal}` | Rows acknowledged by BigQuery Storage Write API `AppendRows`. |\n",
 					"",
 					1,
 				)
@@ -5148,8 +5148,8 @@ func TestGrafanaPromQLMatchesReadmeSelfTelemetry(t *testing.T) {
 			mutateReadme: func(s string) string {
 				return strings.Replace(
 					s,
-					"| `otelcol_exporter_bigquery_unresolved_results` | `UpDownCounter (int)` | `{result}` | `none` | Results still being drained after their original attempt ended. |",
-					"| `otelcol_exporter_bigquery_unresolved_results` | `UpDownCounter (int)` | `{result}` | `none` | Results still being drained after their original attempt ended. |\n| `otelcol_exporter_bigquery_bogus_metric` | `Counter (int)` | `{row}` | `none` | Bogus metric. |",
+					"| `otelcol_exporter_bigquery_unresolved_results` | `UpDownCounter (int)` | `{result}` | `{signal, stream_role}` | Results still being drained after their original attempt ended. |",
+					"| `otelcol_exporter_bigquery_unresolved_results` | `UpDownCounter (int)` | `{result}` | `{signal, stream_role}` | Results still being drained after their original attempt ended. |\n| `otelcol_exporter_bigquery_bogus_metric` | `Counter (int)` | `{row}` | `none` | Bogus metric. |",
 					1,
 				)
 			},
@@ -5160,8 +5160,8 @@ func TestGrafanaPromQLMatchesReadmeSelfTelemetry(t *testing.T) {
 			mutateReadme: func(s string) string {
 				return strings.Replace(
 					s,
-					"| `otelcol_exporter_bigquery_unresolved_results` | `UpDownCounter (int)` | `{result}` | `none` | Results still being drained after their original attempt ended. |\n\n",
-					"| `otelcol_exporter_bigquery_unresolved_results` | `UpDownCounter (int)` | `{result}` | `none` | Results still being drained after their original attempt ended. |\nstray prose line\n\n",
+					"| `otelcol_exporter_bigquery_unresolved_results` | `UpDownCounter (int)` | `{result}` | `{signal, stream_role}` | Results still being drained after their original attempt ended. |\n\n",
+					"| `otelcol_exporter_bigquery_unresolved_results` | `UpDownCounter (int)` | `{result}` | `{signal, stream_role}` | Results still being drained after their original attempt ended. |\nstray prose line\n\n",
 					1,
 				)
 			},

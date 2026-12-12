@@ -14,6 +14,12 @@ Rows acknowledged by the BigQuery Storage Write API. Incremented only after ackn
 | ---- | ----------- | ---------- | --------- | --------- |
 | {row} | Sum | Int | true | Development |
 
+#### Attributes
+
+| Name | Description | Values | Semantic Convention |
+| ---- | ----------- | ------ | ------------------- |
+| signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
+
 ### otelcol_exporter_bigquery_append_bytes
 
 Serialized protobuf wire bytes dispatched to the BigQuery Storage Write API.
@@ -22,6 +28,12 @@ Serialized protobuf wire bytes dispatched to the BigQuery Storage Write API.
 | ---- | ----------- | ---------- | --------- | --------- |
 | By | Sum | Int | true | Development |
 
+#### Attributes
+
+| Name | Description | Values | Semantic Convention |
+| ---- | ----------- | ------ | ------------------- |
+| signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
+
 ### otelcol_exporter_bigquery_append_result_wait
 
 Time from append dispatch until its result owner finishes.
@@ -29,6 +41,13 @@ Time from append dispatch until its result owner finishes.
 | Unit | Metric Type | Value Type | Stability |
 | ---- | ----------- | ---------- | --------- |
 | s | Histogram | Double | Development |
+
+#### Attributes
+
+| Name | Description | Values | Semantic Convention |
+| ---- | ----------- | ------ | ------------------- |
+| signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
+| stream_role | Whether a Storage Write API writer serves the primary signal destination table or the quarantine table. Bounded by construction; this enumeration is the whole domain. | Str: ``primary``, ``quarantine`` | - |
 
 ### otelcol_exporter_bigquery_backpressure_events
 
@@ -84,6 +103,13 @@ Dispatched append results that have not reached an exporter-owned terminal state
 | ---- | ----------- | ---------- | --------- | --------- |
 | {request} | Sum | Int | false | Development |
 
+#### Attributes
+
+| Name | Description | Values | Semantic Convention |
+| ---- | ----------- | ------ | ------------------- |
+| signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
+| stream_role | Whether a Storage Write API writer serves the primary signal destination table or the quarantine table. Bounded by construction; this enumeration is the whole domain. | Str: ``primary``, ``quarantine`` | - |
+
 ### otelcol_exporter_bigquery_offload_dedup_hits
 
 Payload offload requests satisfied from the intra-batch coalescing cache or cross-batch generation LRU cache without a GCS upload, by signal.
@@ -111,6 +137,7 @@ Payload offload attempts to external object storage that failed, by error class.
 | Name | Description | Values | Semantic Convention |
 | ---- | ----------- | ------ | ------------------- |
 | class | The error class of a retryable append or offload failure. Bounded by construction; this enumeration is the whole domain. | Str: ``quota_exhausted``, ``oversize_request``, ``unavailable``, ``internal``, ``permission_denied``, ``credential``, ``invalid_stream``, ``schema_mismatch``, ``invalid_argument``, ``uncertain_ack``, ``connection``, ``request_canceled``, ``shutdown_timeout``, ``http_400``, ``http_401``, ``http_403``, ``http_404``, ``http_408``, ``http_429``, ``http_4xx``, ``http_5xx``, ``content_type_mismatch``, ``md5_mismatch``, ``size_mismatch``, ``unknown`` | - |
+| signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
 
 ### otelcol_exporter_bigquery_offloaded_bytes
 
@@ -120,6 +147,12 @@ Payload bytes offloaded to external object storage.
 | ---- | ----------- | ---------- | --------- | --------- |
 | By | Sum | Int | true | Development |
 
+#### Attributes
+
+| Name | Description | Values | Semantic Convention |
+| ---- | ----------- | ------ | ------------------- |
+| signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
+
 ### otelcol_exporter_bigquery_offloaded_payloads
 
 Multimodal or oversized payloads offloaded to external object storage.
@@ -127,6 +160,12 @@ Multimodal or oversized payloads offloaded to external object storage.
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
 | {payload} | Sum | Int | true | Development |
+
+#### Attributes
+
+| Name | Description | Values | Semantic Convention |
+| ---- | ----------- | ------ | ------------------- |
+| signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
 
 ### otelcol_exporter_bigquery_quarantine_failed_rows
 
@@ -141,6 +180,7 @@ Rows targeted for quarantine that could not be written due to serialization, siz
 | Name | Description | Values | Semantic Convention |
 | ---- | ----------- | ------ | ------------------- |
 | reason | Why a row was permanently rejected or quarantined. Bounded by construction; this enumeration is the whole domain. | Str: ``attribute_count``, ``attribute_key_size``, ``event_count``, ``link_count``, ``nesting_depth``, ``collection_size``, ``value_size``, ``serialization``, ``offload_permanent``, ``request_permanent``, ``row_bytes``, ``row_error``, ``invalid_id``, ``missing_timestamp``, ``timestamp_overflow``, ``other`` | - |
+| signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
 
 ### otelcol_exporter_bigquery_quarantined_rows
 
@@ -155,6 +195,7 @@ Rows acknowledged by the BigQuery quarantine table stream, by reason.
 | Name | Description | Values | Semantic Convention |
 | ---- | ----------- | ------ | ------------------- |
 | reason | Why a row was permanently rejected or quarantined. Bounded by construction; this enumeration is the whole domain. | Str: ``attribute_count``, ``attribute_key_size``, ``event_count``, ``link_count``, ``nesting_depth``, ``collection_size``, ``value_size``, ``serialization``, ``offload_permanent``, ``request_permanent``, ``row_bytes``, ``row_error``, ``invalid_id``, ``missing_timestamp``, ``timestamp_overflow``, ``other`` | - |
+| signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
 
 ### otelcol_exporter_bigquery_redacted_values
 
@@ -184,6 +225,7 @@ Rows permanently rejected and dropped from the signal tables, by reason. Counted
 | Name | Description | Values | Semantic Convention |
 | ---- | ----------- | ------ | ------------------- |
 | reason | Why a row was permanently rejected or quarantined. Bounded by construction; this enumeration is the whole domain. | Str: ``attribute_count``, ``attribute_key_size``, ``event_count``, ``link_count``, ``nesting_depth``, ``collection_size``, ``value_size``, ``serialization``, ``offload_permanent``, ``request_permanent``, ``row_bytes``, ``row_error``, ``invalid_id``, ``missing_timestamp``, ``timestamp_overflow``, ``other`` | - |
+| signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
 
 ### otelcol_exporter_bigquery_retries
 
@@ -198,6 +240,7 @@ Retryable append failures, by error class.
 | Name | Description | Values | Semantic Convention |
 | ---- | ----------- | ------ | ------------------- |
 | class | The error class of a retryable append or offload failure. Bounded by construction; this enumeration is the whole domain. | Str: ``quota_exhausted``, ``oversize_request``, ``unavailable``, ``internal``, ``permission_denied``, ``credential``, ``invalid_stream``, ``schema_mismatch``, ``invalid_argument``, ``uncertain_ack``, ``connection``, ``request_canceled``, ``shutdown_timeout``, ``http_400``, ``http_401``, ``http_403``, ``http_404``, ``http_408``, ``http_429``, ``http_4xx``, ``http_5xx``, ``content_type_mismatch``, ``md5_mismatch``, ``size_mismatch``, ``unknown`` | - |
+| signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
 
 ### otelcol_exporter_bigquery_stream_retirements
 
@@ -207,6 +250,13 @@ Managed stream generations retired after an unsafe append outcome.
 | ---- | ----------- | ---------- | --------- | --------- |
 | {retirement} | Sum | Int | true | Development |
 
+#### Attributes
+
+| Name | Description | Values | Semantic Convention |
+| ---- | ----------- | ------ | ------------------- |
+| signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
+| stream_role | Whether a Storage Write API writer serves the primary signal destination table or the quarantine table. Bounded by construction; this enumeration is the whole domain. | Str: ``primary``, ``quarantine`` | - |
+
 ### otelcol_exporter_bigquery_timeouts_after_dispatch
 
 Append attempts whose context ended after dispatch began.
@@ -214,6 +264,13 @@ Append attempts whose context ended after dispatch began.
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
 | {timeout} | Sum | Int | true | Development |
+
+#### Attributes
+
+| Name | Description | Values | Semantic Convention |
+| ---- | ----------- | ------ | ------------------- |
+| signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
+| stream_role | Whether a Storage Write API writer serves the primary signal destination table or the quarantine table. Bounded by construction; this enumeration is the whole domain. | Str: ``primary``, ``quarantine`` | - |
 
 ### otelcol_exporter_bigquery_uncertain_ack_replays
 
@@ -223,6 +280,12 @@ Append replays triggered by an uncertain acknowledgement. This is the observable
 | ---- | ----------- | ---------- | --------- | --------- |
 | {replay} | Sum | Int | true | Development |
 
+#### Attributes
+
+| Name | Description | Values | Semantic Convention |
+| ---- | ----------- | ------ | ------------------- |
+| signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
+
 ### otelcol_exporter_bigquery_unresolved_results
 
 Append results retained by lifecycle drainers after their original exporterhelper attempt ended.
@@ -230,3 +293,10 @@ Append results retained by lifecycle drainers after their original exporterhelpe
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
 | {result} | Sum | Int | false | Development |
+
+#### Attributes
+
+| Name | Description | Values | Semantic Convention |
+| ---- | ----------- | ------ | ------------------- |
+| signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
+| stream_role | Whether a Storage Write API writer serves the primary signal destination table or the quarantine table. Bounded by construction; this enumeration is the whole domain. | Str: ``primary``, ``quarantine`` | - |
