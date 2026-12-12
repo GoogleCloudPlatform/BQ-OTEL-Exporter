@@ -64,27 +64,69 @@ func (f fuzzOffloader) OffloadLog(_ context.Context, _ plog.LogRecord, _ pcommon
 	}}, nil
 }
 
-func assertWireParity(t *testing.T, label string, md protoreflect.MessageDescriptor, wantWire, gotPlanWire, gotStreamWire []byte) {
+type decodedWireParity struct {
+	want   *dynamicpb.Message
+	plan   *dynamicpb.Message
+	stream *dynamicpb.Message
+}
+
+// decodeWireParity unmarshals dynamicpb, plan, and optional stream wire bytes
+// against md. Unmarshal errors fail immediately because the decoded messages
+// cannot be inspected safely.
+func decodeWireParity(
+	t *testing.T,
+	label string,
+	md protoreflect.MessageDescriptor,
+	wantWire, gotPlanWire, gotStreamWire []byte,
+) decodedWireParity {
 	t.Helper()
-	wantMsg := dynamicpb.NewMessage(md)
-	if err := proto.Unmarshal(wantWire, wantMsg); err != nil {
+	res := decodedWireParity{
+		want: dynamicpb.NewMessage(md),
+		plan: dynamicpb.NewMessage(md),
+	}
+	if err := proto.Unmarshal(wantWire, res.want); err != nil {
 		t.Fatalf("%s: unmarshal dynamicpb wire: %v", label, err)
 	}
-	gotPlanMsg := dynamicpb.NewMessage(md)
-	if err := proto.Unmarshal(gotPlanWire, gotPlanMsg); err != nil {
+	if err := proto.Unmarshal(gotPlanWire, res.plan); err != nil {
 		t.Fatalf("%s: unmarshal plan wire: %v", label, err)
 	}
-	if !proto.Equal(wantMsg, gotPlanMsg) {
-		t.Fatalf("%s: plan wire decoded mismatch:\nwant: %v\ngot:  %v", label, wantMsg, gotPlanMsg)
-	}
 	if gotStreamWire != nil {
-		gotStreamMsg := dynamicpb.NewMessage(md)
-		if err := proto.Unmarshal(gotStreamWire, gotStreamMsg); err != nil {
+		res.stream = dynamicpb.NewMessage(md)
+		if err := proto.Unmarshal(gotStreamWire, res.stream); err != nil {
 			t.Fatalf("%s: unmarshal stream wire: %v", label, err)
 		}
-		if !proto.Equal(wantMsg, gotStreamMsg) {
-			t.Fatalf("%s: stream wire decoded mismatch:\nwant: %v\ngot:  %v", label, wantMsg, gotStreamMsg)
-		}
+	}
+	return res
+}
+
+// checkWireParity decodes and compares dynamicpb, plan, and optional stream
+// wire encodings, reporting mismatches via t.Errorf with all three messages so
+// subsequent per-field assertions still run to pinpoint which case regressed.
+func checkWireParity(
+	t *testing.T,
+	label string,
+	md protoreflect.MessageDescriptor,
+	wantWire, gotPlanWire, gotStreamWire []byte,
+) decodedWireParity {
+	t.Helper()
+	decoded := decodeWireParity(t, label, md, wantWire, gotPlanWire, gotStreamWire)
+	planMatch := proto.Equal(decoded.want, decoded.plan)
+	streamMatch := decoded.stream == nil || proto.Equal(decoded.want, decoded.stream)
+	if !planMatch || !streamMatch {
+		t.Errorf("%s: wire parity mismatch (planMatch=%v streamMatch=%v):\nwant:   %v\nplan:   %v\nstream: %v",
+			label, planMatch, streamMatch, decoded.want, decoded.plan, decoded.stream)
+	}
+	return decoded
+}
+
+func assertWireParity(t *testing.T, label string, md protoreflect.MessageDescriptor, wantWire, gotPlanWire, gotStreamWire []byte) {
+	t.Helper()
+	decoded := decodeWireParity(t, label, md, wantWire, gotPlanWire, gotStreamWire)
+	planMatch := proto.Equal(decoded.want, decoded.plan)
+	streamMatch := decoded.stream == nil || proto.Equal(decoded.want, decoded.stream)
+	if !planMatch || !streamMatch {
+		t.Fatalf("%s: wire parity mismatch (planMatch=%v streamMatch=%v):\nwant:   %v\nplan:   %v\nstream: %v",
+			label, planMatch, streamMatch, decoded.want, decoded.plan, decoded.stream)
 	}
 }
 
