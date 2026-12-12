@@ -80551,7 +80551,6 @@ func writeDiagBoundaryChunksWithWriterOpts(t *testing.T, writeFn func([]byte) (i
 					lineStart + collectorMaxDiagBytes,
 					lineStart + collectorMaxPendingDiagLineBytes,
 				}
-				stride := stepStride
 				for off < tailGuardStart {
 					stop := tailGuardStart
 					inGuard := false
@@ -80577,7 +80576,7 @@ func writeDiagBoundaryChunksWithWriterOpts(t *testing.T, writeFn func([]byte) (i
 					stopGrid := (stop / step) * step
 					if stopGrid > off {
 						for off < stopGrid {
-							end := min(stopGrid, off+stride)
+							end := min(stopGrid, off+stepStride)
 							emitChunk(off, end)
 							off = end
 						}
