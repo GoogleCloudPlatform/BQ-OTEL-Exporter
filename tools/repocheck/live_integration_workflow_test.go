@@ -326,12 +326,15 @@ func runCheckConfigScript(t *testing.T, script string, envVars map[string]string
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "bash", "--noprofile", "--norc", "-eu", "-o", "pipefail", "-c", script)
+	cmd := newBoundedBashCommand(ctx, "--noprofile", "--norc", "-eu", "-o", "pipefail", "-c", script)
 	cmd.Dir = dir
 	cmd.Env = env
 
 	outBytes, err := cmd.CombinedOutput()
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			t.Fatalf("running check-config script timed out: %v (%v): %s", ctxErr, err, outBytes)
+		}
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			exitCode = exitErr.ExitCode()
