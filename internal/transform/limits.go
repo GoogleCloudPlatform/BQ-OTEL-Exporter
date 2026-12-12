@@ -28,14 +28,20 @@ type Limits struct {
 	MaxLinkCount int
 	// MaxNestingDepth bounds AnyValue nesting. Depth 1 is a scalar.
 	MaxNestingDepth int
-	// MaxCollectionSize bounds elements in a single array or kvlist value.
+	// MaxCollectionSize bounds elements in a single array or kvlist value, as
+	// well as repeated metric histogram bucket, explicit bound, and summary
+	// quantile slices. Zero or less disables this bound when Limits is used
+	// directly without Validate.
 	MaxCollectionSize int
 	// MaxAttributeKeyBytes bounds one attribute or nested map key, measured in
 	// UTF-8 bytes before encoding.
 	MaxAttributeKeyBytes int
-	// MaxValueBytes bounds one string or bytes value, measured before
-	// encoding. When a PayloadOffloader is configured, this bound is enforced
-	// after eligible large values have been offloaded.
+	// MaxValueBytes bounds one string or bytes value (including top-level span
+	// names, span status messages, span event names, and metric names,
+	// descriptions, and units), measured before encoding. When a
+	// PayloadOffloader is configured, attribute and log body bounds are
+	// enforced after eligible large values have been offloaded. Zero or less
+	// disables this bound when Limits is used directly without Validate.
 	MaxValueBytes int
 }
 
@@ -123,6 +129,26 @@ func (v Violation) Error() string {
 	return fmt.Sprintf("%s: %s exceeds limit (%d > %d)", v.Reason, v.FieldPath, v.Actual, v.Limit)
 }
 
+// checkStringBytes enforces MaxValueBytes on a string column (measured in raw
+// UTF-8 bytes before encoding). A non-positive MaxValueBytes disables the check.
+func (l Limits) checkStringBytes(s, path string) *Violation {
+	if l.MaxValueBytes > 0 {
+		if n := len(s); n > l.MaxValueBytes {
+			return &Violation{ReasonValueSize, path, l.MaxValueBytes, n}
+		}
+	}
+	return nil
+}
+
+// checkCollectionLen enforces MaxCollectionSize on a repeated collection
+// length. A non-positive MaxCollectionSize disables the check.
+func (l Limits) checkCollectionLen(n int, path string) *Violation {
+	if l.MaxCollectionSize > 0 && n > l.MaxCollectionSize {
+		return &Violation{ReasonCollectionSize, path, l.MaxCollectionSize, n}
+	}
+	return nil
+}
+
 // checkMap validates one attribute bag, including string/bytes value sizes.
 func (l Limits) checkMap(m pcommon.Map, path string) *Violation {
 	return l.checkMapMode(m, path, true)
@@ -156,20 +182,20 @@ func (l Limits) checkValueMode(v pcommon.Value, path string, depth int, checkVal
 	switch v.Type() {
 	case pcommon.ValueTypeStr:
 		if checkValueBytes {
-			if n := len(v.Str()); n > l.MaxValueBytes {
-				return &Violation{ReasonValueSize, path, l.MaxValueBytes, n}
+			if bad := l.checkStringBytes(v.Str(), path); bad != nil {
+				return bad
 			}
 		}
 	case pcommon.ValueTypeBytes:
-		if checkValueBytes {
+		if checkValueBytes && l.MaxValueBytes > 0 {
 			if n := v.Bytes().Len(); n > l.MaxValueBytes {
 				return &Violation{ReasonValueSize, path, l.MaxValueBytes, n}
 			}
 		}
 	case pcommon.ValueTypeSlice:
 		s := v.Slice()
-		if s.Len() > l.MaxCollectionSize {
-			return &Violation{ReasonCollectionSize, path, l.MaxCollectionSize, s.Len()}
+		if bad := l.checkCollectionLen(s.Len(), path); bad != nil {
+			return bad
 		}
 		for i := 0; i < s.Len(); i++ {
 			if bad := l.checkValueMode(s.At(i), path, depth+1, checkValueBytes); bad != nil {
@@ -178,8 +204,8 @@ func (l Limits) checkValueMode(v pcommon.Value, path string, depth int, checkVal
 		}
 	case pcommon.ValueTypeMap:
 		inner := v.Map()
-		if inner.Len() > l.MaxCollectionSize {
-			return &Violation{ReasonCollectionSize, path, l.MaxCollectionSize, inner.Len()}
+		if bad := l.checkCollectionLen(inner.Len(), path); bad != nil {
+			return bad
 		}
 		var found *Violation
 		inner.Range(func(k string, iv pcommon.Value) bool {
