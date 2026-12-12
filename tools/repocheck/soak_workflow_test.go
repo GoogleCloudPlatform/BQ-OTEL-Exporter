@@ -4,6 +4,7 @@
 package repocheck
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 
@@ -26,7 +28,21 @@ const (
 	soakThresholdRelPath   = "scripts/check_soak_thresholds.sh"
 	soakWorkflowRelPath    = ".github/workflows/collector-soak.yml"
 	soakReportArtifactName = "soak-report.json"
+	soakBashTimeout        = 30 * time.Second
 )
+
+func runBoundedSoakBash(t *testing.T, env []string, args ...string) ([]byte, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), soakBashTimeout)
+	defer cancel()
+	cmd := newBoundedBashCommand(ctx, args...)
+	if env != nil {
+		cmd.Env = env
+	}
+	out, err := cmd.CombinedOutput()
+	failIfBoundedCommandTimedOut(ctx, t, "bash "+strings.Join(args, " "), err, out)
+	return out, err
+}
 
 func requirePOSIXTool(t *testing.T, name string) {
 	t.Helper()
@@ -46,8 +62,7 @@ func TestRunCollectorSoakScriptContract(t *testing.T) {
 	thresholdPath := filepath.Join(repoRoot, filepath.FromSlash(soakThresholdRelPath))
 
 	for _, sh := range []string{scriptPath, thresholdPath} {
-		cmd := exec.Command("bash", "-n", sh)
-		if out, err := cmd.CombinedOutput(); err != nil {
+		if out, err := runBoundedSoakBash(t, nil, "-n", sh); err != nil {
 			t.Fatalf("bash -n %s failed: %v\n%s", sh, err, out)
 		}
 	}
@@ -92,9 +107,7 @@ printf '\n' >> %q
 
 	t.Run("zero_env_defaults_preserve_backward_compatible_bqfake_logs_soak", func(t *testing.T) {
 		env, logPath := makeStubEnv(t, nil)
-		cmd := exec.Command("bash", scriptPath)
-		cmd.Env = env
-		if out, err := cmd.CombinedOutput(); err != nil {
+		if out, err := runBoundedSoakBash(t, env, scriptPath); err != nil {
 			t.Fatalf("default run_collector_soak.sh failed: %v\n%s", err, out)
 		}
 		gotBytes, err := os.ReadFile(logPath)
@@ -131,9 +144,7 @@ printf '\n' >> %q
 			"SOAK_DURATION": "90s",
 			"SOAK_JSON_OUT": jsonOut,
 		})
-		cmd := exec.Command("bash", scriptPath)
-		cmd.Env = env
-		if out, err := cmd.CombinedOutput(); err != nil {
+		if out, err := runBoundedSoakBash(t, env, scriptPath); err != nil {
 			t.Fatalf("multisignal run_collector_soak.sh failed: %v\n%s", err, out)
 		}
 		gotBytes, err := os.ReadFile(logPath)
@@ -165,9 +176,7 @@ printf '\n' >> %q
 			"BQ_DATASET":   "my_soak_ds",
 			"BQ_LOCATION":  "EU",
 		})
-		cmd := exec.Command("bash", scriptPath)
-		cmd.Env = env
-		if out, err := cmd.CombinedOutput(); err != nil {
+		if out, err := runBoundedSoakBash(t, env, scriptPath); err != nil {
 			t.Fatalf("live run_collector_soak.sh failed: %v\n%s", err, out)
 		}
 		gotBytes, err := os.ReadFile(logPath)
@@ -195,9 +204,7 @@ printf '\n' >> %q
 			"BQ_PROJECT":             "my-live-proj",
 			"SOAK_EPHEMERAL_DATASET": "1",
 		})
-		cmd := exec.Command("bash", scriptPath)
-		cmd.Env = env
-		if out, err := cmd.CombinedOutput(); err != nil {
+		if out, err := runBoundedSoakBash(t, env, scriptPath); err != nil {
 			t.Fatalf("live ephemeral run_collector_soak.sh failed: %v\n%s", err, out)
 		}
 		gotBytes, err := os.ReadFile(logPath)
@@ -290,9 +297,7 @@ printf '\n' >> %q
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				env, logPath := makeStubEnv(t, tc.env)
-				cmd := exec.Command("bash", scriptPath)
-				cmd.Env = env
-				out, err := cmd.CombinedOutput()
+				out, err := runBoundedSoakBash(t, env, scriptPath)
 				if err == nil {
 					t.Fatalf("expected %s to fail closed, succeeded with output:\n%s", tc.name, out)
 				}
@@ -320,15 +325,14 @@ printf '\n' >> %q
 		if err := os.WriteFile(goStub, []byte(stubScript), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		cmd := exec.Command("bash", scriptPath)
-		cmd.Env = []string{
+		env := []string{
 			"PATH=" + tmp + string(os.PathListSeparator) + os.Getenv("PATH"),
 			"COLLECTOR_BIN=" + fakeBin,
 			"REBUILD_COLLECTOR=0",
 			"SOAK_JSON_OUT=" + jsonOut,
 			"SOAK_VERIFY_THRESHOLDS=1",
 		}
-		out, err := cmd.CombinedOutput()
+		out, err := runBoundedSoakBash(t, env, scriptPath)
 		if err == nil {
 			t.Fatalf("expected SOAK_VERIFY_THRESHOLDS=1 to fail on bad report, succeeded:\n%s", out)
 		}
@@ -351,15 +355,14 @@ printf '\n' >> %q
 		if err := os.WriteFile(goStub, []byte(stubScript), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		cmd := exec.Command("bash", scriptPath)
-		cmd.Env = []string{
+		env := []string{
 			"PATH=" + tmp + string(os.PathListSeparator) + os.Getenv("PATH"),
 			"COLLECTOR_BIN=" + fakeBin,
 			"REBUILD_COLLECTOR=0",
 			"SOAK_JSON_OUT=" + jsonOut,
 			"SOAK_VERIFY_THRESHOLDS=1",
 		}
-		out, err := cmd.CombinedOutput()
+		out, err := runBoundedSoakBash(t, env, scriptPath)
 		if err != nil {
 			t.Fatalf("expected SOAK_VERIFY_THRESHOLDS=1 to pass on good report, got %v:\n%s", err, out)
 		}
@@ -443,7 +446,6 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 		if err := os.WriteFile(p, raw, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		cmd := exec.Command("bash", checker, p)
 		var env []string
 		for _, kv := range os.Environ() {
 			if strings.HasPrefix(kv, "SOAK_") {
@@ -454,8 +456,7 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 		for k, v := range extraEnv {
 			env = append(env, k+"="+v)
 		}
-		cmd.Env = env
-		out, err := cmd.CombinedOutput()
+		out, err := runBoundedSoakBash(t, env, checker, p)
 		return string(out), err
 	}
 
