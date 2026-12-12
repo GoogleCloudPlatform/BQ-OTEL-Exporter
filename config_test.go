@@ -24,6 +24,7 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/metadata"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
 
 func TestLoadConfig(t *testing.T) {
@@ -1120,6 +1121,17 @@ func TestValidateRedaction(t *testing.T) {
 		cfg.Logs.LogNameAttribute = "gcp.log_name"
 		if err := cfg.Validate(); err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("built-in fallback identity attributes blocked while explicit attribute unset still validate", func(t *testing.T) {
+		for _, blockedKey := range append(transform.DefaultInsertIDAttributes(), transform.DefaultLogNameAttributes()...) {
+			cfg := validConfig()
+			cfg.Redaction.Enabled = true
+			cfg.Redaction.BlockedKeys = []string{blockedKey}
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("Validate() with blocked_keys=[%q] failed: %v; fallback collisions must warn at startup, not fail validation", blockedKey, err)
+			}
 		}
 	})
 

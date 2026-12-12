@@ -1068,3 +1068,78 @@ func TestStreamAndRowParityForMetricBucketsAndTopStrings(t *testing.T) {
 		}
 	})
 }
+
+func TestStreamSpanRowsScrubsSpanFieldsBeforeWireEncoding(t *testing.T) {
+	spanEnc, err := protoenc.New(schema.SpansTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(SpansTableSchema): %v", err)
+	}
+	spanMD := buildTestMessageDescriptor(t, "span_redact_wire_test", spanEnc.Descriptor())
+
+	redactor, err := redact.New(redact.Config{
+		BlockedKeys:          redact.DefaultBlockedKeys(),
+		BlockedValuePatterns: []string{`sk-live-[0-9a-f]+`},
+	})
+	if err != nil {
+		t.Fatalf("redact.New: %v", err)
+	}
+
+	const secret = "sk-live-0123456789abcdef"
+	td := ptrace.NewTraces()
+	rs := td.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "checkout")
+	sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	sp.SetTraceID(pcommon.TraceID([16]byte{1, 2, 3, 4}))
+	sp.SetSpanID(pcommon.SpanID([8]byte{1, 2, 3, 4}))
+	sp.SetStartTimestamp(pcommon.NewTimestampFromTime(time.Unix(1700000000, 0)))
+	sp.SetEndTimestamp(pcommon.NewTimestampFromTime(time.Unix(1700000001, 0)))
+	sp.SetName("GET /pay/" + secret)
+	sp.Status().SetCode(ptrace.StatusCodeError)
+	sp.Status().SetMessage("bad token " + secret)
+	sp.Events().AppendEmpty().SetName("ev_" + secret)
+
+	opts := transform.Options{
+		Limits:   transform.DefaultLimits(),
+		Contract: schema.DefaultContract,
+		Redactor: redactor,
+		Now:      func() time.Time { return time.Unix(1700000002, 0) },
+	}
+	encoded, keptIndex, rejects, drops := transform.StreamSpanRows(td, opts, 1<<20, spanEnc)
+	if len(rejects) != 0 || len(drops) != 0 || len(encoded) != 1 || !slices.Equal(keptIndex, []int{0}) {
+		t.Fatalf("StreamSpanRows unexpected result: len(encoded)=%d kept=%v rejects=%+v drops=%+v", len(encoded), keptIndex, rejects, drops)
+	}
+
+	gotMsg := dynamicpb.NewMessage(spanMD)
+	if err := proto.Unmarshal(encoded[0], gotMsg); err != nil {
+		t.Fatalf("proto.Unmarshal: %v", err)
+	}
+	if strings.Contains(string(encoded[0]), secret) {
+		t.Fatalf("raw encoded wire bytes still contain secret %q", secret)
+	}
+	gotName := gotMsg.Get(spanMD.Fields().ByName("name")).String()
+	if gotName != "GET /pay/"+redact.DefaultMaskReplacement {
+		t.Errorf("wire span.name = %q", gotName)
+	}
+	statusMsg := gotMsg.Get(spanMD.Fields().ByName("status")).Message()
+	gotStatusMsg := statusMsg.Get(statusMsg.Descriptor().Fields().ByName("message")).String()
+	if gotStatusMsg != "bad token "+redact.DefaultMaskReplacement {
+		t.Errorf("wire status.message = %q", gotStatusMsg)
+	}
+	eventsList := gotMsg.Get(spanMD.Fields().ByName("events")).List()
+	if eventsList.Len() != 1 {
+		t.Fatalf("wire events len = %d, want 1", eventsList.Len())
+	}
+	evMsg := eventsList.Get(0).Message()
+	gotEvName := evMsg.Get(evMsg.Descriptor().Fields().ByName("name")).String()
+	if gotEvName != "ev_"+redact.DefaultMaskReplacement {
+		t.Errorf("wire events[0].name = %q", gotEvName)
+	}
+
+	// Verify caller input remained unmutated.
+	origSpan := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
+	if origSpan.Name() != "GET /pay/"+secret ||
+		origSpan.Status().Message() != "bad token "+secret ||
+		origSpan.Events().At(0).Name() != "ev_"+secret {
+		t.Fatal("StreamSpanRows mutated caller's input ptrace.Traces")
+	}
+}
