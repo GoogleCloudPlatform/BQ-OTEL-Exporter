@@ -117,7 +117,7 @@ func runWaitScript(t *testing.T, python3 string, env map[string]string) waitScri
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	scriptPath := filepath.Join(testsupport.RepoRoot(t), filepath.FromSlash(searchIndexJobWaitScript))
-	cmd := exec.CommandContext(ctx, python3, scriptPath)
+	cmd := newBoundedCommand(ctx, python3, scriptPath)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
 	for name, value := range env {
 		cmd.Env = append(cmd.Env, name+"="+value)
@@ -125,6 +125,9 @@ func runWaitScript(t *testing.T, python3 string, env map[string]string) waitScri
 	start := time.Now()
 	out, err := cmd.CombinedOutput()
 	elapsed := time.Since(start)
+	if err != nil {
+		failIfBoundedCommandTimedOut(ctx, t, searchIndexJobWaitScript, err, out)
+	}
 	var exitErr *exec.ExitError
 	if err != nil && !errors.As(err, &exitErr) {
 		t.Fatalf("running %s: %v\n%s", searchIndexJobWaitScript, err, out)
@@ -741,12 +744,15 @@ spec.loader.exec_module(mod)
 mod.REQUEST_TIMEOUT_SECONDS = 0.25
 sys.exit(mod.main())
 `
-			cmd := exec.CommandContext(ctx, python3, "-c", pyRunner, absScript)
+			cmd := newBoundedCommand(ctx, python3, "-c", pyRunner, absScript)
 			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "PYTHONDONTWRITEBYTECODE=1"}
 			for name, value := range env {
 				cmd.Env = append(cmd.Env, name+"="+value)
 			}
 			out, err := cmd.CombinedOutput()
+			if err != nil {
+				failIfBoundedCommandTimedOut(ctx, t, "python wait wrapper", err, out)
+			}
 			var exitErr *exec.ExitError
 			if err != nil && !errors.As(err, &exitErr) {
 				t.Fatalf("running python wrapper: %v\n%s", err, out)
@@ -1274,10 +1280,13 @@ func (tf *terraformModule) run(args ...string) (string, error) {
 	tf.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, tf.bin, args...)
+	cmd := newBoundedCommand(ctx, tf.bin, args...)
 	cmd.Dir = tf.dir
 	cmd.Env = tf.env
 	out, err := cmd.CombinedOutput()
+	if err != nil {
+		failIfBoundedCommandTimedOut(ctx, tf.t, "terraform "+strings.Join(args, " "), err, out)
+	}
 	return string(out), err
 }
 

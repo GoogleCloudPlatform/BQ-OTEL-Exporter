@@ -12,10 +12,15 @@ import (
 
 // configureBoundedCommand bounds WaitDelay on non-Unix platforms so a
 // descendant holding stdout/stderr pipes open cannot hang CombinedOutput past
-// the context deadline.
+// the context deadline (or past a clean parent exit, which fails closed with
+// exec.ErrWaitDelay once WaitDelay elapses).
 func configureBoundedCommand(cmd *exec.Cmd, waitDelay time.Duration) {
 	if waitDelay <= 0 {
-		waitDelay = boundedBashWaitDelay
+		waitDelay = defaultBoundedWaitDelay
 	}
 	cmd.WaitDelay = waitDelay
+}
+
+func detachSessionIfSupported() error {
+	return nil
 }
