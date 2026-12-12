@@ -184,6 +184,7 @@ func TestModeCollectorNormalizeValidation(t *testing.T) {
 }
 
 func TestRewriteCollectorLoopbackConfigPreservesTrimPipeline(t *testing.T) {
+	t.Parallel()
 	const rawYAML = `
 extensions:
   health_check:
@@ -304,6 +305,7 @@ service:
 }
 
 func TestRewriteCollectorLoopbackConfigSafetyAndFidelity(t *testing.T) {
+	t.Parallel()
 	const customExporterYAML = `
 extensions:
   health_check:
@@ -586,6 +588,7 @@ service:
 }
 
 func TestParseCollectorPrometheusMetricsAndDrainTimeout(t *testing.T) {
+	t.Parallel()
 	const exposition = `
 # HELP otelcol_exporter_bigquery_acknowledged_rows Rows acknowledged by BigQuery
 # TYPE otelcol_exporter_bigquery_acknowledged_rows counter
@@ -870,6 +873,7 @@ func TestRateLimitedCollectorWorkerPhaseRespectsDeadline(t *testing.T) {
 }
 
 func TestReadPIDCPUAndMemoryHelpers(t *testing.T) {
+	t.Parallel()
 	if got, ok := readPIDCPUSeconds(0); got != 0 || ok {
 		t.Fatalf("readPIDCPUSeconds(0) = (%v, %v), want (0, false)", got, ok)
 	}
@@ -893,6 +897,7 @@ func TestReadPIDCPUAndMemoryHelpers(t *testing.T) {
 }
 
 func TestRewriteExtensionsIsolationAndPruning(t *testing.T) {
+	t.Parallel()
 	origQueueDir := t.TempDir()
 	sentinelPath := filepath.Join(origQueueDir, "sentinel.txt")
 	if err := os.WriteFile(sentinelPath, []byte("keep-untouched"), 0o600); err != nil {
@@ -1932,6 +1937,7 @@ func findCollectorDistBinary(t *testing.T) string {
 }
 
 func TestCollectorIntegrationNamedPipelineStorageIsolationAndFaults(t *testing.T) {
+	t.Parallel()
 	collectorBin := findCollectorDistBinary(t)
 
 	origQueueDir := t.TempDir()
@@ -2974,6 +2980,7 @@ func (s *recordingLoopbackLogsOTLPServer) Export(_ context.Context, req plogotlp
 }
 
 func TestRateLimitedCollectorWorkerPhaseSpreadsAcrossWorkers(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -3629,6 +3636,7 @@ service:
 }
 
 func TestDiffCollectorTelemetryPreservesSub10msWaitPrecision(t *testing.T) {
+	t.Parallel()
 	beforeProm := `
 otelcol_exporter_bigquery_append_result_wait_count{exporter="bigquery",signal="logs"} 2
 otelcol_exporter_bigquery_append_result_wait_sum{exporter="bigquery",signal="logs"} 0.0042
@@ -3823,6 +3831,7 @@ service:
 }
 
 func TestDrainCollectorPipelineDoesNotDoubleCountPermanentRejections(t *testing.T) {
+	t.Parallel()
 	const beforeBufferedFlush = `
 otelcol_exporter_bigquery_acknowledged_rows{signal="logs"} 4
 otelcol_exporter_bigquery_rejected_rows{signal="logs",reason="request_permanent"} 4
@@ -4093,6 +4102,7 @@ service:
 }
 
 func TestCollectorIntegrationPermanentRejectionDrainsBufferedBatch(t *testing.T) {
+	t.Parallel()
 	collectorBin := findCollectorDistBinary(t)
 
 	const cfgYAML = `
@@ -4185,6 +4195,7 @@ service:
 }
 
 func TestCollectorIntegrationTracesRedactionAndBackpressureMetrics(t *testing.T) {
+	t.Parallel()
 	collectorBin := findCollectorDistBinary(t)
 
 	const cfgYAML = `
@@ -8986,6 +8997,7 @@ service:
 }
 
 func TestSanitizeCollectorYAMLParseError(t *testing.T) {
+	t.Parallel()
 	t.Run("fail_closed_already_defined_non_double_quoted", func(t *testing.T) {
 		for _, tc := range []struct {
 			name    string
@@ -9394,6 +9406,7 @@ service:
 }
 
 func TestCollectorRejectsEmptyOrOmittedServicePipelines(t *testing.T) {
+	t.Parallel()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
@@ -9456,6 +9469,7 @@ service:
 }
 
 func TestCollectorRejectsOTLPGRPCTLSReceiver(t *testing.T) {
+	t.Parallel()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
@@ -9804,6 +9818,7 @@ service:
 }
 
 func TestCollectorPreflightRejectsIncompatibleSharedTables(t *testing.T) {
+	t.Parallel()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
@@ -10220,6 +10235,7 @@ service:
 }
 
 func TestCollectorIntegrationRowErrorRetryOffDrainsBufferedBatch(t *testing.T) {
+	t.Parallel()
 	collectorBin := findCollectorDistBinary(t)
 
 	cfgYAML := `
@@ -11582,6 +11598,7 @@ func collectMetricTimestamps(md pmetric.Metrics) []pcommon.Timestamp {
 }
 
 func TestCollectorDefaultWorkloadStampsDistinctSignalIdentities(t *testing.T) {
+	t.Parallel()
 	t.Run("LogsDefaultAndUpstreamInsertID", func(t *testing.T) {
 		for _, upstreamInsertID := range []bool{false, true} {
 			name := "upstream_insert_id_false"
@@ -12842,6 +12859,7 @@ func (s *testLargeOTLPServer) Export(_ context.Context, req plogotlp.ExportReque
 }
 
 func TestCollectorOTLPClientNotCappedAt32MiB(t *testing.T) {
+	t.Parallel()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("net.Listen: %v", err)
@@ -13142,6 +13160,7 @@ service:
 }
 
 func TestCollectorMultiSignalPrebuiltCrossJoinParity(t *testing.T) {
+	t.Parallel()
 	collectorBin := findCollectorDistBinary(t)
 
 	cfgPath := filepath.Join(t.TempDir(), "collector-multisig.yaml")
@@ -13516,6 +13535,7 @@ service:
 }
 
 func TestCollectorUniquePayloadsWarmupDisjointFromSteadyStateAndZeroTier2Hashes(t *testing.T) {
+	t.Parallel()
 	collectorBin := findCollectorDistBinary(t)
 
 	cfgPath := filepath.Join(t.TempDir(), "collector-tier1-unique-warmup.yaml")
@@ -13779,6 +13799,7 @@ service:
 }
 
 func TestCollectorRewritePreservesEscapedHealthCheckPathAndRealBinaryStarts(t *testing.T) {
+	t.Parallel()
 	const rawYAML = `
 extensions:
   health_check:
@@ -14133,6 +14154,7 @@ service:
 }
 
 func TestCollectorIntegrationAttributesProcessorEdgeInsertIDDoesNotCollapse(t *testing.T) {
+	t.Parallel()
 	collectorBin := findCollectorDistBinary(t)
 
 	cfgPath := filepath.Join(t.TempDir(), "collector-attributes-edge-id.yaml")
@@ -14209,6 +14231,7 @@ service:
 }
 
 func TestCollectorBuildWorkerBatchesAndPacedSliceContinuity(t *testing.T) {
+	t.Parallel()
 	cfg := RunnerConfig{
 		Mode:      ModeCollector,
 		Signals:   []string{"traces"},
@@ -14480,6 +14503,7 @@ func TestCollectorBuildWorkerBatchesAndPacedSliceContinuity(t *testing.T) {
 }
 
 func TestCollectorIntegrationPacedTracesAndMetricsJoinWithoutDanglingExemplar(t *testing.T) {
+	t.Parallel()
 	collectorBin := findCollectorDistBinary(t)
 
 	cfgPath := filepath.Join(t.TempDir(), "collector-traces-metrics.yaml")
@@ -14574,6 +14598,7 @@ service:
 }
 
 func TestCollectorIntegrationFaultSimPreservesPayloadBodiesWhenUniquePayloadsFalse(t *testing.T) {
+	t.Parallel()
 	collectorBin := findCollectorDistBinary(t)
 
 	cfgPath := filepath.Join(t.TempDir(), "collector-faultsim-bodies.yaml")
@@ -14898,6 +14923,7 @@ service:
 }
 
 func TestRewriteCollectorLoopbackConfigIsolatesFakeModeTelemetry(t *testing.T) {
+	t.Parallel()
 	baseYAML := []byte(`
 extensions:
   health_check:
@@ -15011,6 +15037,7 @@ service:
 }
 
 func TestCollectorIntegrationFakeModeIsolatesCollectorDiagnostics(t *testing.T) {
+	t.Parallel()
 	collectorBin := findCollectorDistBinary(t)
 
 	var (
@@ -15463,6 +15490,7 @@ service:
 }
 
 func TestCollectorPipelineIdentityEffectAndSanitizeDiagnostics(t *testing.T) {
+	t.Parallel()
 	t.Run("PipelineIdentityEffectClassification", func(t *testing.T) {
 		for _, tc := range []struct {
 			name         string
@@ -17132,6 +17160,7 @@ service:
 }
 
 func TestCollectorIntegrationRedactingServiceNamePreservesSpanReconciliation(t *testing.T) {
+	t.Parallel()
 	collectorBin := findCollectorDistBinary(t)
 
 	cfgPath := filepath.Join(t.TempDir(), "collector-redact-service-name-traces.yaml")
@@ -17649,6 +17678,7 @@ service:
 }
 
 func TestCollectorIntegrationPrunesUnusedProcessorsFromUnselectedPipelines(t *testing.T) {
+	t.Parallel()
 	collectorBin := findCollectorDistBinary(t)
 
 	cfgPath := filepath.Join(t.TempDir(), "collector-unused-trace-proc.yaml")
@@ -17730,6 +17760,7 @@ service:
 }
 
 func TestCollectorIntegrationQuotedWhitespaceLogNameAttributeReconciles(t *testing.T) {
+	t.Parallel()
 	collectorBin := findCollectorDistBinary(t)
 
 	rawYAML := []byte(`
@@ -17997,6 +18028,7 @@ service:
 }
 
 func TestCollectorIntegrationNullInsertIDFaultRetryPassesStrictGate(t *testing.T) {
+	t.Parallel()
 	collectorBin := findCollectorDistBinary(t)
 
 	writeNullIDCfg := func(t *testing.T) string {
@@ -20638,6 +20670,7 @@ service:
 }
 
 func TestHasMultiDocumentYAMLMarkersUnicodeBOMAndTabDirectives(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		val  string
@@ -20782,6 +20815,7 @@ func TestHasMultiDocumentYAMLMarkersUnicodeBOMAndTabDirectives(t *testing.T) {
 }
 
 func TestPreEscapeConfmapExpanderMatchesUpstreamConfmap(t *testing.T) {
+	t.Parallel()
 	resolveUpstream := func(inlineRoot any, lookupEnv func(string) (string, bool)) (any, []string, error, error) {
 		const rootURI = collectorInlineConfmapScheme + ":blocked_value_patterns"
 		rootFactory := confmap.NewProviderFactory(func(confmap.ProviderSettings) confmap.Provider {
@@ -29879,6 +29913,7 @@ func TestCollectorIssue168FollowUpHardening(t *testing.T) {
 	}
 
 	t.Run("item1_escaped_json_quotes_and_path_errors", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name      string
 			in        string
@@ -29958,6 +29993,7 @@ func TestCollectorIssue168FollowUpHardening(t *testing.T) {
 	})
 
 	t.Run("item2_pending_bearer_line_followed_by_credentials_json_and_pem", func(t *testing.T) {
+		t.Parallel()
 		for _, suffix := range []string{"\n", ""} {
 			var buf boundedDiagBuffer
 			buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "topsecret-cred-val")
@@ -30001,6 +30037,7 @@ func TestCollectorIssue168FollowUpHardening(t *testing.T) {
 	})
 
 	t.Run("item3_credentials_prose_errors_preserved_while_paths_redacted", func(t *testing.T) {
+		t.Parallel()
 		preserved := []string{
 			"credentials.file and credentials.json are mutually exclusive",
 			"parsing credentials.file: invalid JSON",
@@ -30043,6 +30080,7 @@ func TestCollectorIssue168FollowUpHardening(t *testing.T) {
 	})
 
 	t.Run("item4_complete_consumed_bearer_line_does_not_arm_next_line", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name string
 			secs []string
@@ -30397,6 +30435,7 @@ service:
 
 	t.Run("smaller_bullets_bounds_headers_intervals_quotes_and_folds", func(t *testing.T) {
 		t.Run("bullet1_strict_confmap_header_boundaries", func(t *testing.T) {
+			t.Parallel()
 			if isStrictConfmapErrorHeaderLine("'encoding'foo") {
 				t.Fatalf("'encoding'foo must not be treated as header")
 			}
@@ -30412,6 +30451,7 @@ service:
 		})
 
 		t.Run("bullet3_overlapping_comma_keys_interval_union", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name string
 				line string
@@ -30447,6 +30487,7 @@ service:
 		})
 
 		t.Run("bullet4_overlong_lines_and_folded_or_json_escaped_bearer", func(t *testing.T) {
+			t.Parallel()
 			overlongPad := strings.Repeat("x", collectorMaxPendingDiagLineBytes+64)
 
 			var trailBuf boundedDiagBuffer
@@ -30494,6 +30535,7 @@ service:
 		})
 
 		t.Run("bullet5_escaped_double_quotes_in_marker_search", func(t *testing.T) {
+			t.Parallel()
 			in := `"foo \" has invalid keys: sec_inside" has invalid keys: real_tail`
 			idx := findUnquotedInvalidKeysMarker(in)
 			if idx <= 0 || in[idx:] != "has invalid keys: real_tail" {
@@ -30991,7 +31033,7 @@ service:
 					case warmLarge < 2*time.Millisecond:
 						allocIters = 8
 					}
-					measureAllocOnce := func(run func() int, iters int) (float64, time.Duration) {
+					measureAllocOnce := func(run func() int, iters int) (float64, float64, time.Duration) {
 						defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 						runtime.GC()
 						var before, after runtime.MemStats
@@ -31002,47 +31044,41 @@ service:
 						}
 						elapsed := time.Since(start)
 						runtime.ReadMemStats(&after)
-						return float64(after.TotalAlloc-before.TotalAlloc) / float64(iters), elapsed / time.Duration(iters)
+						return float64(after.TotalAlloc-before.TotalAlloc) / float64(iters),
+							float64(after.Mallocs-before.Mallocs) / float64(iters),
+							elapsed / time.Duration(iters)
 					}
-					measureAllocMin := func(run func() int, iters int) (float64, time.Duration) {
+					measureAllocMin := func(run func() int, iters int, earlyOK float64) (float64, float64, time.Duration) {
 						bestBytes := math.MaxFloat64
-						bestDur := time.Duration(math.MaxInt64)
-						for range trials {
-							b, d := measureAllocOnce(run, iters)
-							if b < bestBytes {
-								bestBytes = b
-							}
-							if d < bestDur {
-								bestDur = d
-							}
-						}
-						return bestBytes, bestDur
-					}
-					measureAllocsMin := func(run func() int, iters int, earlyOK float64) float64 {
 						bestAllocs := math.MaxFloat64
+						bestDur := time.Duration(math.MaxInt64)
 						maxTrials := trials
 						if iters == 1 {
 							maxTrials = maxSingleAllocsTrials
 						}
 						for i := range maxTrials {
-							a := testing.AllocsPerRun(iters, func() { acc += run() })
+							b, a, d := measureAllocOnce(run, iters)
+							if b < bestBytes {
+								bestBytes = b
+							}
 							if a < bestAllocs {
 								bestAllocs = a
+							}
+							if d < bestDur {
+								bestDur = d
 							}
 							if i+1 >= trials && earlyOK > 0 && bestAllocs <= earlyOK {
 								break
 							}
 						}
-						return bestAllocs
+						return bestBytes, bestAllocs, bestDur
 					}
-					bSmall, perSmall := measureAllocMin(runSmall, allocIters)
-					bLarge, perLarge := measureAllocMin(runLarge, allocIters)
-					allocsSmall := measureAllocsMin(runSmall, allocIters, 32.0)
+					bSmall, allocsSmall, perSmall := measureAllocMin(runSmall, allocIters, 32.0)
 					largeEarlyOK := max(2.0, allocsSmall*4.0)
 					if probe.expectAlloc && allocsSmall > 0 {
 						largeEarlyOK = allocsSmall * 16.0
 					}
-					allocsLarge := measureAllocsMin(runLarge, allocIters, largeEarlyOK)
+					bLarge, allocsLarge, perLarge := measureAllocMin(runLarge, allocIters, largeEarlyOK)
 
 					cal := func(d time.Duration, maxI int) int {
 						if d >= targetWindow {
@@ -31290,6 +31326,7 @@ service:
 		})
 
 		t.Run("fix2_pending_bearer_token_byte_prefix_and_extra_spans", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				chunks    []string
@@ -31346,6 +31383,7 @@ service:
 		})
 
 		t.Run("fix3_overlong_bearer_and_split_crlf", func(t *testing.T) {
+			t.Parallel()
 			overlongX := strings.Repeat("X", 270*1024)
 			for _, tc := range []struct {
 				name      string
@@ -31419,6 +31457,7 @@ service:
 		})
 
 		t.Run("fix4_match_bearer_folded_gap_tabs", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				in        string
@@ -31465,6 +31504,7 @@ service:
 		})
 
 		t.Run("fix5_unclosed_json_open_slash_and_escaped_quotes_secret", func(t *testing.T) {
+			t.Parallel()
 			gotOpen := sanitizeCollectorDiagnosticsWithExporterID(`{"error":"credentials: open \"/creds/dir: sec_sub/key.json`, nil, nil)
 			if !strings.Contains(gotOpen, "[REDACTED]") || strings.Contains(gotOpen, "sec_sub") || strings.Contains(gotOpen, "key.json") {
 				t.Fatalf("unclosed JSON-escaped open path failed: %q", gotOpen)
@@ -31482,6 +31522,7 @@ service:
 		})
 
 		t.Run("fix6_literal_multiline_sibling_key_quoted_prefix_bridging", func(t *testing.T) {
+			t.Parallel()
 			lookup := func(k string) (string, bool) {
 				switch k {
 				case "K_SIBLING":
@@ -31557,6 +31598,7 @@ service:
 		})
 
 		t.Run("fix7_looks_like_path_or_quote_operand", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				in   string
 				want bool
@@ -31597,6 +31639,7 @@ service:
 	})
 
 	t.Run("s3_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("fix1_overlong_bearer_2048_boundary_and_split_deficit", func(t *testing.T) {
 			overlongA := strings.Repeat("a", 300000)
 			for _, tc := range []struct {
@@ -31804,6 +31847,7 @@ service:
 	})
 
 	t.Run("s4_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("fix1_escape_separator_chars_not_counted_as_bearer_token_bytes", func(t *testing.T) {
 			for _, tc := range []struct {
 				name      string
@@ -31881,6 +31925,7 @@ service:
 	})
 
 	t.Run("s5_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("item1_bare_credential_filenames_and_prose_preserved", func(t *testing.T) {
 			for _, tc := range []struct {
 				in   string
@@ -32281,6 +32326,7 @@ service:
 	})
 
 	t.Run("s6_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("item1_outermost_open_quote_parity", func(t *testing.T) {
 			in := "{\"credentials_json\": \"{\\\"type\\\": \\\"service_account\\\", \\\"client_secret\\\": \\\"part1\npart2\\\", \\\"extra_field\\\": \\\"secret_inside_creds\\\"}\"}\n{\"status\":\"ok\"}\n"
 			forbidden := []string{"service_account", "part1", "part2", "extra_field", "secret_inside_creds"}
@@ -32595,6 +32641,7 @@ service:
 	})
 
 	t.Run("s7_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("item1_pending_bearer_panic_boundary_and_auth_prefix_consistency", func(t *testing.T) {
 			for _, tc := range []struct {
 				name    string
@@ -32884,6 +32931,7 @@ service:
 	})
 
 	t.Run("s8_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("item1_overlong_nested_bearer_when_min_fold_bytes_1", func(t *testing.T) {
 			tok300K := strings.Repeat("a", 300*1024)
 			sp300K := strings.Repeat(" ", 300*1024)
@@ -33014,6 +33062,7 @@ service:
 	})
 
 	t.Run("s9_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("item1_overlong_fold_gap_trailing_bearer_arms_next_line", func(t *testing.T) {
 			fill300K := strings.Repeat("x", 300*1024)
 			sp1500 := strings.Repeat(" ", 1500)
@@ -33239,6 +33288,7 @@ service:
 	})
 
 	t.Run("s10_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("item1_whole_operand_bare_and_spaced_credential_filenames", func(t *testing.T) {
 			for _, tc := range []struct {
 				in   string
@@ -33823,6 +33873,7 @@ service:
 	})
 
 	t.Run("s11_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("item1_prose_prefix_colon_and_anchored_paths_redacted", func(t *testing.T) {
 			for _, tc := range []struct {
 				in   string
@@ -34159,6 +34210,7 @@ service:
 
 	t.Run("s12_review_followups", func(t *testing.T) {
 		t.Run("item1_fail_closed_errno_suffix_and_tight_invalid_detail", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				in   string
 				want string
@@ -34373,8 +34425,12 @@ service:
 					}
 					return float64(time.Since(start).Nanoseconds()) / float64(iters)
 				}
+				rounds := 3
+				if raceDetectorEnabled {
+					rounds = 2
+				}
 				var smallSamples, largeSamples []float64
-				for round := range 3 {
+				for round := range rounds {
 					if round%2 == 0 {
 						smallSamples = append(smallSamples, measOverlong(runSmall, itSmall))
 						largeSamples = append(largeSamples, measOverlong(runLarge, itLarge))
@@ -34397,6 +34453,7 @@ service:
 		})
 
 		t.Run("item3_escaped_fallback_bare_quote_reopens_plain_and_escaped_secret", func(t *testing.T) {
+			t.Parallel()
 			fill300K := strings.Repeat("x", 300*1024)
 			for _, tc := range []struct {
 				name      string
@@ -34462,6 +34519,7 @@ service:
 		})
 
 		t.Run("item4_pending_bearer_exporter_id_and_json_auth_header_parity", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name       string
 				exporterID string
@@ -34547,6 +34605,7 @@ service:
 	})
 
 	t.Run("s13_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("item1_reachable_io_allowlist_and_dotted_go_struct_errors", func(t *testing.T) {
 			for _, tc := range []struct {
 				in   string
@@ -34681,6 +34740,7 @@ service:
 	})
 
 	t.Run("s14_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("item1_go_unmarshal_smuggling_and_backslash_guard", func(t *testing.T) {
 			for _, tc := range []struct {
 				in   string
@@ -34815,6 +34875,7 @@ service:
 	})
 
 	t.Run("s15_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("item1_non_ascii_toLower_offset_safety_no_panic", func(t *testing.T) {
 			for _, tc := range []struct {
 				name string
@@ -34918,6 +34979,7 @@ service:
 	})
 
 	t.Run("s16_review_followups", func(t *testing.T) {
+		t.Parallel()
 		chunkSteps := []int{1, 3, 7, 64, 4096, 0}
 		writeAllChunks := writeDiagBoundaryChunks
 
@@ -35310,6 +35372,7 @@ service:
 	})
 
 	t.Run("s17_review_followups", func(t *testing.T) {
+		t.Parallel()
 		chunkSteps := []int{1, 3, 7, 64, 4096, 0}
 		writeAllChunks := writeDiagBoundaryChunks
 
@@ -35622,6 +35685,7 @@ service:
 	})
 
 	t.Run("s18_review_followups", func(t *testing.T) {
+		t.Parallel()
 		paritySteps := []int{0, 1, 2, 3, 7, 13, 64, 4096}
 		writeChunks := writeDiagBoundaryChunks
 
@@ -36032,6 +36096,7 @@ service:
 	})
 
 	t.Run("s19_review_followups", func(t *testing.T) {
+		t.Parallel()
 		paritySteps := []int{0, 1, 2, 3, 7, 13, 64, 4096}
 		writeChunks := writeDiagBoundaryChunks
 
@@ -36359,6 +36424,7 @@ service:
 	})
 
 	t.Run("s20_review_followups", func(t *testing.T) {
+		t.Parallel()
 		paritySteps := []int{0, 1, 64, 4096}
 		writeChunks := writeDiagBoundaryChunks
 
@@ -36552,6 +36618,7 @@ service:
 	})
 
 	t.Run("s21_review_followups", func(t *testing.T) {
+		t.Parallel()
 		paritySteps := []int{0, 1, 7, 64, 4096}
 		writeChunks := writeDiagBoundaryChunks
 
@@ -36904,6 +36971,7 @@ service:
 	})
 
 	t.Run("s22_review_followups", func(t *testing.T) {
+		t.Parallel()
 		paritySteps := []int{0, 1, 7, 64, 4096}
 		writeChunks := writeDiagBoundaryChunks
 
@@ -37254,6 +37322,7 @@ service:
 	})
 
 	t.Run("s23_review_followups", func(t *testing.T) {
+		t.Parallel()
 		paritySteps := []int{0, 1, 7, 4096}
 		writeChunks := writeDiagBoundaryChunks
 
@@ -37528,6 +37597,7 @@ service:
 	})
 
 	t.Run("s25_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("quote_escape_scanners_edge_equivalence", func(t *testing.T) {
 			pad18 := strings.Repeat("a", 18)
 			for _, tc := range []struct {
@@ -37642,6 +37712,7 @@ service:
 		writeChunks := writeDiagBoundaryChunks
 
 		t.Run("i174_4_overlong_bearer_escaped_whitespace_parity", func(t *testing.T) {
+			t.Parallel()
 			overlongPrefix := strings.Repeat("p", collectorMaxPendingDiagLineBytes+64)
 			for _, tc := range []struct {
 				name    string
@@ -37766,6 +37837,7 @@ service:
 		})
 
 		t.Run("i177_o2_folded_json_delimiter_and_serialized_tab_short_header", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				secs      []string
@@ -37828,6 +37900,7 @@ service:
 		})
 
 		t.Run("i177_o3_pem_quoted_suffix_and_cross_omitted_literal", func(t *testing.T) {
+			t.Parallel()
 			t.Run("unterminated_and_closed_quoted_suffix_after_multiline_pem", func(t *testing.T) {
 				for _, tc := range []struct {
 					name      string
@@ -37930,6 +38003,7 @@ service:
 		})
 
 		t.Run("i177_c1_crlf_output_after_64kib_eviction", func(t *testing.T) {
+			t.Parallel()
 			credsJSON := "{\n  \"type\": \"service_account\",\n  \"project_id\": \"secret-proj-crlf-c1\",\n  \"private_key_id\": \"kid-crlf-c1\"\n}"
 			creds := bigqueryexporter.CredentialsConfig{JSON: configopaque.String(credsJSON)}
 			credsCRLF := strings.ReplaceAll(credsJSON, "\n", "\r\n") + "\r\n"
@@ -37953,6 +38027,7 @@ service:
 		})
 
 		t.Run("i177_c2_overlapping_registered_literals_across_eviction_boundary", func(t *testing.T) {
+			t.Parallel()
 			t.Run("overlap_with_leading_bearer_flood", func(t *testing.T) {
 				litAB := "OVERLAP_LINE_A\nOVERLAP_LINE_B"
 				litBC := "OVERLAP_LINE_B\nOVERLAP_LINE_C"
@@ -38003,6 +38078,7 @@ service:
 		})
 
 		t.Run("i177_c3_single_line_over_64kib_ending_in_cred_brace", func(t *testing.T) {
+			t.Parallel()
 			credsJSON := "{\n  \"type\": \"service_account\",\n  \"project_id\": \"secret-proj-66kb-c3\",\n  \"private_key_id\": \"kid-66kb-c3\"\n}"
 			creds := bigqueryexporter.CredentialsConfig{JSON: configopaque.String(credsJSON)}
 			for _, tc := range []struct {
@@ -38044,6 +38120,7 @@ service:
 		})
 
 		t.Run("i177_c4_omitted_json_object_inside_wrapped_escaped_secret", func(t *testing.T) {
+			t.Parallel()
 			obj270K := `{"big_key":"` + strings.Repeat("z", 270*1024) + `"}`
 			payload := "{\"msg\":\"{\\\"client_secret\\\":\\\"part1\n" +
 				obj270K + "\n" +
@@ -38065,6 +38142,7 @@ service:
 		})
 
 		t.Run("i177_c5_and_s1_logfmt_punctuated_cred_ext_and_caller_go_line", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				payload   string
@@ -38139,6 +38217,7 @@ service:
 		})
 
 		t.Run("i177_s2_escaped_secret_inside_truncated_closed_logfmt_msg", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				payload   string
@@ -38257,6 +38336,7 @@ service:
 		})
 
 		t.Run("i177_c2_1_partial_unsupported_credentials_type", func(t *testing.T) {
+			t.Parallel()
 			t.Run("partial_write_after_escaped_quote_masked_and_resumed", func(t *testing.T) {
 				part1 := `unsupported credentials type "SECRET_UNSUPPORTED_PREFIX\"`
 				part2 := `SECRET_UNSUPPORTED_SUFFIX" trailing_visible` + "\n"
@@ -38294,6 +38374,7 @@ service:
 		})
 
 		t.Run("i177_c2_4_writeDiagBoundaryChunks_grid_alignment", func(t *testing.T) {
+			t.Parallel()
 			assertAlignedGrid := func(t *testing.T, payload string, step, wantCut int) {
 				t.Helper()
 				var boundaries []int
@@ -38344,6 +38425,7 @@ service:
 		})
 
 		t.Run("i177_s2_review_followups", func(t *testing.T) {
+			t.Parallel()
 			bearerFillLine := "Authorization: Bearer " + strings.Repeat("a", 1850) + "\n"
 
 			t.Run("1_evict_match_dirty_preserved", func(t *testing.T) {
@@ -38495,7 +38577,7 @@ service:
 					over2 := strings.Repeat("B", 260*1024)
 					sec := over1 + "\nSHORT_MID_3B\n" + over2
 					payload := "pre_3b\n" + sec + "\npost_3b\n"
-					for _, step := range steps {
+					for _, step := range diagParityChunkSteps(len(payload), steps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -38516,7 +38598,7 @@ service:
 					sec := "CR_H0\nCR_H1\n" + strings.Repeat("M", 256*1024+64) + "\nCR_T0"
 					filler := strings.Repeat(bearerFillLine, 42)
 					payload := filler + "CR_H0\nCR_H1\n" + strings.Repeat("M", 256*1024+64) + "\nCR_T0 trailing_3c\n"
-					for _, step := range steps {
+					for _, step := range diagParityChunkSteps(len(payload), steps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -38781,6 +38863,7 @@ service:
 		})
 
 		t.Run("i177_s3_review_followups", func(t *testing.T) {
+			t.Parallel()
 			bearerFillLine := "Authorization: Bearer " + strings.Repeat("a", 1850) + "\n"
 
 			t.Run("1_preserved_tail_ambiguous_lastindex_and_trimmed_unaligned", func(t *testing.T) {
@@ -38903,7 +38986,7 @@ service:
 						},
 					} {
 						t.Run(tc.name, func(t *testing.T) {
-							for _, step := range steps {
+							for _, step := range diagParityChunkSteps(len(tc.payload), steps) {
 								var buf boundedDiagBuffer
 								buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.secret)
 								writeDiagBoundaryChunks(t, &buf, tc.payload, step)
@@ -38924,7 +39007,7 @@ service:
 				t.Run("2b_short_3line_secret_bridging_two_omitted", func(t *testing.T) {
 					sec := "SEC_A\nSEC_B\nSEC_C"
 					payload := strings.Repeat("x", 260*1024) + " SEC_A\nSEC_B\nSEC_C " + strings.Repeat("y", 260*1024) + "\nvisible_2b_bridge\n"
-					for _, step := range steps {
+					for _, step := range diagParityChunkSteps(len(payload), steps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -38944,7 +39027,7 @@ service:
 					t.Run("front_evicted_segRaws_nextSeg", func(t *testing.T) {
 						sec := over260 + "\nCR_TAIL_PREFIX"
 						payload := over260 + "\nCR_TAIL_PREFIX\n" + strings.Repeat(bearerFillLine, 42) + "visible_2c_evicted\n"
-						for _, step := range steps {
+						for _, step := range diagParityChunkSteps(len(payload), steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 							writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -38961,7 +39044,7 @@ service:
 					t.Run("trimmedTail_segRaws_nextSeg", func(t *testing.T) {
 						sec := over260 + "\nCR_HEAD_PART"
 						payload := over260 + "\nCR_HEAD_PART Bearer " + strings.Repeat("p", 75*1024) + "\nvisible_2c_trim\n"
-						for _, step := range steps {
+						for _, step := range diagParityChunkSteps(len(payload), steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 							writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -39086,7 +39169,7 @@ service:
 						},
 					} {
 						t.Run(variant.name, func(t *testing.T) {
-							for _, step := range steps {
+							for _, step := range diagParityChunkSteps(len(variant.payload), steps) {
 								var buf boundedDiagBuffer
 								writeDiagBoundaryChunks(t, &buf, variant.payload, step)
 								got := buf.String()
@@ -39107,7 +39190,7 @@ service:
 					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"" + strings.Repeat("L", 260*1024) + "\n" +
 						"SECRET_4B_TAIL\" component=exporter\n" +
 						"visible_4b_end\n"
-					for _, step := range []int{0, 7, 4096} {
+					for _, step := range diagParityChunkSteps(len(payload), []int{0, 7, 4096}) {
 						var buf boundedDiagBuffer
 						writeDiagBoundaryChunks(t, &buf, payload, step)
 						got := buf.String()
@@ -39131,7 +39214,7 @@ service:
 						"part2\\\"}\" detail=\"{\\\"client_secret\\\":\\\"" + strings.Repeat("Q", 260*1024) + "\n" +
 						"SECRET_4C_TAIL\" component=exporter\n" +
 						"visible_4c_end\n"
-					for _, step := range []int{0, 7, 4096} {
+					for _, step := range diagParityChunkSteps(len(payload), []int{0, 7, 4096}) {
 						var buf boundedDiagBuffer
 						writeDiagBoundaryChunks(t, &buf, payload, step)
 						got := buf.String()
@@ -39168,6 +39251,7 @@ service:
 		})
 
 		t.Run("i177_s4_review_followups", func(t *testing.T) {
+			t.Parallel()
 			steps := []int{0, 7, 4096}
 
 			t.Run("1_resetLogfmtForNewLine_and_fast_skip_newlines", func(t *testing.T) {
@@ -39192,7 +39276,7 @@ service:
 						"MID\" a=b\n" +
 						"SECRET_S4_1A\\\"}\n" +
 						"visible_1a\n"
-					for _, step := range []int{0, 1, 7, 4096} {
+					for _, step := range diagParityChunkSteps(len(payload), []int{0, 1, 7, 4096}) {
 						var buf boundedDiagBuffer
 						writeDiagBoundaryChunks(t, &buf, payload, step)
 						got := buf.String()
@@ -39219,7 +39303,7 @@ service:
 						"part2\\\"}\" detail=\"{\\\"client_secret\\\":\\\"" + strings.Repeat("B", 260*1024) + "\n" +
 						"SECRET_S4_1B\" component=exporter\n" +
 						"visible_1b\n"
-					for _, step := range steps {
+					for _, step := range diagParityChunkSteps(len(payload), steps) {
 						var buf boundedDiagBuffer
 						writeDiagBoundaryChunks(t, &buf, payload, step)
 						got := buf.String()
@@ -39241,7 +39325,7 @@ service:
 				sec1 := over0 + "\nL0\nL1_PART"
 				sec2 := "L0\nL1_PART_MORE\n" + over1
 				payload := "visible_before_2\n" + over0 + "\nL0\nL1_PART_MORE\n" + over1 + "\nvisible_after_2\n"
-				for _, step := range []int{0, 1, 7, 4096} {
+				for _, step := range diagParityChunkSteps(len(payload), []int{0, 1, 7, 4096}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec1, sec2)
 					writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -39282,7 +39366,7 @@ service:
 				} {
 					t.Run(tc.name, func(t *testing.T) {
 						payload := filler + "visible_head_3 CR_H0 Bearer TOK_1\n" + overMid + "\n" + tc.midSeg + filler
-						for _, step := range steps {
+						for _, step := range diagParityChunkSteps(len(payload), steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.secret)
 							writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -39317,7 +39401,7 @@ service:
 			t.Run("4_overlong_escaped_logfmt_bare_close_valid_tail", func(t *testing.T) {
 				t.Run("overlong_line1_closes_with_logfmt_tail", func(t *testing.T) {
 					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"" + strings.Repeat("X", 260*1024) + "\" component=exporter\nvisible_after_l1\n"
-					for _, step := range steps {
+					for _, step := range diagParityChunkSteps(len(payload), steps) {
 						var buf boundedDiagBuffer
 						writeDiagBoundaryChunks(t, &buf, payload, step)
 						got := buf.String()
@@ -39330,7 +39414,7 @@ service:
 				t.Run("overlong_line2_closes_with_logfmt_tail", func(t *testing.T) {
 					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"part1\n" +
 						strings.Repeat("Y", 260*1024) + "\" component=exporter\nvisible_after_l2\n"
-					for _, step := range steps {
+					for _, step := range diagParityChunkSteps(len(payload), steps) {
 						var buf boundedDiagBuffer
 						writeDiagBoundaryChunks(t, &buf, payload, step)
 						got := buf.String()
@@ -39345,7 +39429,7 @@ service:
 
 				t.Run("overlong_line1_tail_opener_closes_with_logfmt_tail", func(t *testing.T) {
 					payload := "level=error msg=\"" + strings.Repeat("P", 260*1024) + "{\\\"client_secret\\\":\\\"SECRET_L1_TAIL\" component=exporter\nvisible_after_tail\n"
-					for _, step := range steps {
+					for _, step := range diagParityChunkSteps(len(payload), steps) {
 						var buf boundedDiagBuffer
 						writeDiagBoundaryChunks(t, &buf, payload, step)
 						got := buf.String()
@@ -39371,7 +39455,7 @@ service:
 						{name: "json_envelope", payload: jsonEnv, hidden: []string{"a=b", "MUST_STAY_HIDDEN_L2"}, visible: "visible_neg_2"},
 					} {
 						t.Run(tc.name, func(t *testing.T) {
-							for _, step := range steps {
+							for _, step := range diagParityChunkSteps(len(tc.payload), steps) {
 								var buf boundedDiagBuffer
 								writeDiagBoundaryChunks(t, &buf, tc.payload, step)
 								got := buf.String()
@@ -39399,7 +39483,7 @@ service:
 					}
 
 					payload := "level=error empty= msg=\"{\\\"client_secret\\\":\\\"" + strings.Repeat("Z", 260*1024) + "\nSECRET_5A\" component=exporter\nvisible_5a\n"
-					for _, step := range steps {
+					for _, step := range diagParityChunkSteps(len(payload), steps) {
 						var buf boundedDiagBuffer
 						writeDiagBoundaryChunks(t, &buf, payload, step)
 						got := buf.String()
@@ -39422,7 +39506,7 @@ service:
 					}
 
 					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"part1\npart2\\\",\\\"refresh_token\\\":\\\"" + strings.Repeat("W", 260*1024) + "\nSECRET_5B\" component=exporter\nvisible_5b\n"
-					for _, step := range steps {
+					for _, step := range diagParityChunkSteps(len(payload), steps) {
 						var buf boundedDiagBuffer
 						writeDiagBoundaryChunks(t, &buf, payload, step)
 						got := buf.String()
@@ -39450,6 +39534,7 @@ service:
 		})
 
 		t.Run("i177_s5_review_followups", func(t *testing.T) {
+			t.Parallel()
 			steps := []int{0, 1, 7, 4096}
 			bearerFillLine := "Authorization: Bearer " + strings.Repeat("a", 1850) + "\n"
 
@@ -39462,7 +39547,7 @@ service:
 				}
 
 				unclosedPayload := "level=error msg=\"{\\\"client_secret\\\":\\\"" + strings.Repeat("Z", 260*1024) + "\" detail=\"hello\\\"world\nAFTER_LINE1\\\"}\nvisible_1c\n"
-				for _, step := range steps {
+				for _, step := range diagParityChunkSteps(len(unclosedPayload), steps) {
 					var buf boundedDiagBuffer
 					writeDiagBoundaryChunks(t, &buf, unclosedPayload, step)
 					got := buf.String()
@@ -39477,7 +39562,7 @@ service:
 				}
 
 				closedPayload := "level=error msg=\"{\\\"client_secret\\\":\\\"" + strings.Repeat("Z", 260*1024) + "\" detail=\"hello\\\"world\"\nvisible_1c_closed\n"
-				for _, step := range []int{0, 7, 4096} {
+				for _, step := range diagParityChunkSteps(len(closedPayload), []int{0, 7, 4096}) {
 					var buf boundedDiagBuffer
 					writeDiagBoundaryChunks(t, &buf, closedPayload, step)
 					got := buf.String()
@@ -39499,7 +39584,7 @@ service:
 					if !strings.Contains(want, "\" tail=9") || !strings.Contains(want, "visible_after_short3") {
 						t.Fatalf("direct lost logfmt tail in %q", want)
 					}
-					for _, step := range steps {
+					for _, step := range diagParityChunkSteps(len(payload), steps) {
 						var buf boundedDiagBuffer
 						writeDiagBoundaryChunks(t, &buf, payload, step)
 						got := buf.String()
@@ -39514,7 +39599,7 @@ service:
 						"part2\\\",\\\"refresh_token\\\":\\\"SHORT_W\n" +
 						"SECRET_TAIL\" tail=1\n" +
 						"visible_after_post_overlong\n"
-					for _, step := range []int{0, 7, 4096} {
+					for _, step := range diagParityChunkSteps(len(payload), []int{0, 7, 4096}) {
 						var buf boundedDiagBuffer
 						writeDiagBoundaryChunks(t, &buf, payload, step)
 						got := buf.String()
@@ -39541,7 +39626,7 @@ service:
 					if !strings.Contains(want, "\" tail=9") || !strings.Contains(want, "visible_after_barrier") {
 						t.Fatalf("direct lost logfmt tail in %q", want)
 					}
-					for _, step := range steps {
+					for _, step := range diagParityChunkSteps(len(payload), steps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -39560,7 +39645,7 @@ service:
 				t.Run("negative_json_envelope_midline_barrier_stays_masked", func(t *testing.T) {
 					sec := "ML_A\nML_B"
 					payload := "{\"log\":\"{\\\"client_secret\\\":\\\"ML_A\nML_B\\\",\\\"refresh_token\\\":\\\"SHORT_TOK\nMID\" tail=9\nEND_S5\\\"}\nvisible_after_env\n"
-					for _, step := range steps {
+					for _, step := range diagParityChunkSteps(len(payload), steps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -39584,7 +39669,7 @@ service:
 					filler := strings.Repeat(bearerFillLine, 42)
 					sec := "SPEC_HEAD_S4\n" + overMid + "\nLEAK_AFTER_OMITTED_3A"
 					payload := filler + "visible_head_3a Authorization: Bearer \nSPEC_HEAD_S4\n" + overMid + "\nLEAK_AFTER_OMITTED_3A visible_tail_3a\n" + filler
-					for _, step := range []int{0, 7, 4096} {
+					for _, step := range diagParityChunkSteps(len(payload), []int{0, 7, 4096}) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -39606,7 +39691,7 @@ service:
 				t.Run("3c_inline_bearer_preserves_prefix_before_SPEC_0_TOKEN", func(t *testing.T) {
 					sec := "SPEC_0_TOKEN\n" + overMid + "\nTAIL_3C"
 					payload := "visible_prefix_3c Authorization: Bearer SPEC_0_TOKEN\n" + overMid + "\nTAIL_3C visible_tail_3c\n"
-					for _, step := range steps {
+					for _, step := range diagParityChunkSteps(len(payload), steps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -39645,6 +39730,7 @@ service:
 		})
 
 		t.Run("i177_s6_review_followups", func(t *testing.T) {
+			t.Parallel()
 			overMid := strings.Repeat("M", 260*1024)
 			fastSteps := []int{0, 7, 4096}
 			bearerFillLine := "Authorization: Bearer " + strings.Repeat("z", 1850) + "\n"
@@ -39654,7 +39740,7 @@ service:
 				t.Run("client_secret_prefix_does_not_leak_mid_secret", func(t *testing.T) {
 					sec := "bc\" LEAK_SECRET_MID Authorization: Bearer TOK\n" + overMid + "\nTAIL_SECRET"
 					payload := "\"client_secret\":\"abc\" LEAK_SECRET_MID Authorization: Bearer TOK\n" + overMid + "\nTAIL_SECRET visible_1a\n"
-					for _, step := range fastSteps {
+					for _, step := range diagParityChunkSteps(len(payload), fastSteps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -39673,7 +39759,7 @@ service:
 				t.Run("prior_line_pending_bearer_does_not_leak_mid_secret", func(t *testing.T) {
 					sec := "TOK1 LEAK_SECRET_MID Authorization: Bearer TOK2\n" + overMid + "\nTAIL_1B"
 					payload := "prefix Authorization: Bearer \nTOK1 LEAK_SECRET_MID Authorization: Bearer TOK2\n" + overMid + "\nTAIL_1B visible_1b\n"
-					for _, step := range fastSteps {
+					for _, step := range diagParityChunkSteps(len(payload), fastSteps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -39692,7 +39778,7 @@ service:
 				t.Run("inline_bearer_with_eviction_preserves_prefix", func(t *testing.T) {
 					sec := "SPEC_0_TOKEN\n" + overMid + "\nTAIL_3C_EV"
 					payload := filler + "visible_prefix_3c Authorization: Bearer SPEC_0_TOKEN\n" + overMid + "\nTAIL_3C_EV visible_tail_3c\n" + filler
-					for _, step := range []int{0, 4096} {
+					for _, step := range diagParityChunkSteps(len(payload), []int{0, 4096}) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -39712,7 +39798,7 @@ service:
 					sec := "SPEC_PEM_0\n" + overMid + "\nTAIL_2D"
 					payload := "visible_pem_prefix -----BEGIN PRIVATE KEY-----SPEC_PEM_0\n" + overMid + "\nTAIL_2D visible_2d\n"
 					directGot := sanitizeCollectorDiagnosticsWithExporterID(payload, collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, sec), nil)
-					for _, step := range fastSteps {
+					for _, step := range diagParityChunkSteps(len(payload), fastSteps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -39728,7 +39814,7 @@ service:
 					}
 
 					closedPayload := "visible_pem_prefix -----BEGIN PRIVATE KEY-----BODY-----END PRIVATE KEY-----SPEC_PEM_0\n" + overMid + "\nTAIL_2D visible_2d\n"
-					for _, step := range fastSteps {
+					for _, step := range diagParityChunkSteps(len(closedPayload), fastSteps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 						writeDiagBoundaryChunks(t, &buf, closedPayload, step)
@@ -39752,7 +39838,7 @@ service:
 				t.Run("bearer_redacts_spec1_after_spec0_trimmed", func(t *testing.T) {
 					sec := line0 + "\nAuthorization: Bearer \n" + line1 + "\n" + overMid + "\nLEAK_2C"
 					payload := "visible_2c\n" + line0 + "\nAuthorization: Bearer \n" + line1 + "\n" + overMid + "\nLEAK_2C visible_tail_2c\n" + filler
-					for _, step := range []int{0, 4096} {
+					for _, step := range diagParityChunkSteps(len(payload), []int{0, 4096}) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -39769,7 +39855,7 @@ service:
 				t.Run("bearer_redacts_evicted_spec0_line_completely", func(t *testing.T) {
 					sec := line0 + "\n" + line1 + "\n" + overMid + "\nLEAK_2C2"
 					payload := "visible_2c2 Authorization: Bearer \n" + line0 + "\n" + line1 + "\n" + overMid + "\nLEAK_2C2 visible_tail_2c2\n" + filler
-					for _, step := range []int{0, 4096} {
+					for _, step := range diagParityChunkSteps(len(payload), []int{0, 4096}) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -39877,7 +39963,7 @@ service:
 								t.Fatalf("direct lost visible %q in %q", vis, directGot)
 							}
 						}
-						for _, step := range fastSteps {
+						for _, step := range diagParityChunkSteps(len(tc.payload), fastSteps) {
 							var buf boundedDiagBuffer
 							if len(secs) > 0 {
 								buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secs...)
@@ -39903,7 +39989,7 @@ service:
 				t.Run("reproducer_payload", func(t *testing.T) {
 					sec := "ML_A\nML_B"
 					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"line1_val\nML_A\nML_B\\\",\\\"refresh_token\\\":\\\"SHORT_TOK\nSECRET_AFTER_BARRIER\" tail=9\nvisible_after_barrier\n"
-					for _, step := range fastSteps {
+					for _, step := range diagParityChunkSteps(len(payload), fastSteps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -39922,7 +40008,7 @@ service:
 				t.Run("barrier_right_after_newline_still_in_logfmt", func(t *testing.T) {
 					sec := "ML_A\nML_B\\\""
 					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"line1_val\nML_A\nML_B\\\"\n,\\\"refresh_token\\\":\\\"SHORT_TOK\nSECRET_AFTER_BARRIER\" tail=9\nvisible_after_nl_barrier\n"
-					for _, step := range fastSteps {
+					for _, step := range diagParityChunkSteps(len(payload), fastSteps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -39941,7 +40027,7 @@ service:
 				t.Run("negative_barrier_after_closed_logfmt_stays_masked", func(t *testing.T) {
 					sec := "ML_A\nML_B\\\"}\""
 					payload := "level=error msg=\"{\\\"client_secret\\\":\\\"line1_val\nML_A\nML_B\\\"}\"\n{\"log\":\"{\\\"refresh_token\\\":\\\"MUST_MASK\" a=1\nMUST_MASK_2\"}\nvisible_closed_barrier\n"
-					for _, step := range fastSteps {
+					for _, step := range diagParityChunkSteps(len(payload), fastSteps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -39989,7 +40075,7 @@ service:
 						logLines = append(logLines, overMid, "TAIL_2A visible_after_2a")
 						sec := strings.Join(secLines, "\n")
 						payload := strings.Join(logLines, "\n") + "\n"
-						for _, step := range fastSteps {
+						for _, step := range diagParityChunkSteps(len(payload), fastSteps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 							writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -40011,7 +40097,7 @@ service:
 						}
 
 						closedPayload := strings.Replace(payload, "TAIL_2A visible_after_2a", "TAIL_2A\" visible_after_2a", 1)
-						for _, step := range fastSteps {
+						for _, step := range diagParityChunkSteps(len(closedPayload), fastSteps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 							writeDiagBoundaryChunks(t, &buf, closedPayload, step)
@@ -40037,6 +40123,7 @@ service:
 		})
 
 		t.Run("i177_s7_review_followups", func(t *testing.T) {
+			t.Parallel()
 			overMid := strings.Repeat("M", 260*1024)
 			fastSteps := []int{0, 7, 4096}
 
@@ -40044,7 +40131,7 @@ service:
 				t.Run("suppressed_pem_spec0_does_not_leak_spec1", func(t *testing.T) {
 					sec := "TAG_S7\n-----END PRIVATE KEY-----\nLEAK_AFTER_PEM TAG_S7\n" + overMid + "\nTAIL_PEM_S7"
 					payload := "visible_before_s7_pem\n-----BEGIN PRIVATE KEY-----\nTAG_S7\n-----END PRIVATE KEY-----\nLEAK_AFTER_PEM TAG_S7\n" + overMid + "\nTAIL_PEM_S7 visible_after_s7_pem\n"
-					for _, step := range fastSteps {
+					for _, step := range diagParityChunkSteps(len(payload), fastSteps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -40065,7 +40152,7 @@ service:
 				t.Run("suppressed_empty_spec0_does_not_leak_spec1", func(t *testing.T) {
 					sec := "\nLEAK_EMPTY_S7\n" + overMid + "\nTAIL_EMPTY_S7"
 					payload := "visible_before_empty\n-----BEGIN PRIVATE KEY-----\n\n-----END PRIVATE KEY-----\nLEAK_EMPTY_S7\n" + overMid + "\nTAIL_EMPTY_S7 visible_after_empty\n"
-					for _, step := range fastSteps {
+					for _, step := range diagParityChunkSteps(len(payload), fastSteps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -40087,7 +40174,7 @@ service:
 					secCol := "L0_COL_S7\nMID_COL_S7"
 					secOver := "L0_COL_S7\nMID_COL_S7 LEAK_COL_S7 L0_COL_S7\n" + overMid + "\nTAIL_COL_S7"
 					payload := "visible_before_col\nL0_COL_S7\nMID_COL_S7 LEAK_COL_S7 L0_COL_S7\n" + overMid + "\nTAIL_COL_S7 visible_after_col\n"
-					for _, step := range fastSteps {
+					for _, step := range diagParityChunkSteps(len(payload), fastSteps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secCol, secOver)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -40123,7 +40210,7 @@ service:
 							t.Fatalf("direct over-redacted %q in %q", vis, directGot)
 						}
 					}
-					for _, step := range fastSteps {
+					for _, step := range diagParityChunkSteps(len(payload), fastSteps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secSingle, secML)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -40154,7 +40241,7 @@ service:
 							t.Fatalf("direct over-redacted %q in %q", vis, directGot)
 						}
 					}
-					for _, step := range fastSteps {
+					for _, step := range diagParityChunkSteps(len(payload), fastSteps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secSingle, secML)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -40185,7 +40272,7 @@ service:
 					}
 					secMat := matPartA + "\nMAT_B"
 					payload := filler + preLine + "MAT_B detail=\\\"{\\\"refresh_token\\\":\\\"POST_MAT_TOK\" tail=9\nvisible_s7_mat\n"
-					for _, step := range []int{0, 4096} {
+					for _, step := range diagParityChunkSteps(len(payload), []int{0, 4096}) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secMat)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -40254,6 +40341,7 @@ service:
 		})
 
 		t.Run("i177_s8_review_followups", func(t *testing.T) {
+			t.Parallel()
 			overMid := strings.Repeat("M", 260*1024)
 			bearerFillLine := "Authorization: Bearer " + strings.Repeat("z", 10000) + "\n"
 			evictFiller70K := strings.Repeat(bearerFillLine, 7)
@@ -40325,7 +40413,7 @@ service:
 								t.Fatalf("direct leaked %q in %q", bad, directGot)
 							}
 						}
-						for _, step := range []int{0, 1, 7, 4096} {
+						for _, step := range diagParityChunkSteps(len(tc.payload), []int{0, 1, 7, 4096}) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secSingle, secML)
 							writeDiagBoundaryChunks(t, &buf, tc.payload, step)
@@ -40357,7 +40445,7 @@ service:
 					lineC := "ML_B\\\"}\\\" tail=9 vis1a_tok\n"
 					evict60K := strings.Repeat(bearerFillLine, 6) + "Authorization: Bearer " + strings.Repeat("w", 8000) + "\n"
 					payload := preFiller + lineA + lineBBlock + lineC + evict60K + "visible_after_1a\n"
-					for _, step := range []int{0, 4096} {
+					for _, step := range diagParityChunkSteps(len(payload), []int{0, 4096}) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secML)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -40388,7 +40476,7 @@ service:
 					lineC := "ML2_B\\\"}\\\" detail=\\\"{\\\"refresh_token\\\":\\\"TAIL_SEC2\\\"\\\" tail=9 vis1a2\n"
 					evict60K := strings.Repeat(bearerFillLine, 6) + "Authorization: Bearer " + strings.Repeat("w", 8000) + "\n"
 					payload := preFiller + lineA + lineBBlock + lineC + evict60K + "visible_after_1a2\n"
-					for _, step := range []int{0, 4096} {
+					for _, step := range diagParityChunkSteps(len(payload), []int{0, 4096}) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secML)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -40417,7 +40505,7 @@ service:
 					lineB1 := "pre_mla " + mlA + "\n"
 					lineC := "ML_B " + strings.Repeat("v", 115) + " visible_1b\n"
 					payload := preFiller + lineA + lineB + lineB1 + lineC + "visible_after_1b\n"
-					for _, step := range []int{0, 4096} {
+					for _, step := range diagParityChunkSteps(len(payload), []int{0, 4096}) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secSingle, secML)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -40471,7 +40559,7 @@ service:
 					"ML_B\\\"}\\\" visible_middle_1d \"client_secret\":\"OPEN_1D\n" +
 					"OPEN_1D_CONT\" tail=9\n" +
 					"visible_after_1d\n"
-				for _, step := range []int{0, 1, 7, 4096} {
+				for _, step := range diagParityChunkSteps(len(payload), []int{0, 1, 7, 4096}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secML)
 					writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -40498,7 +40586,7 @@ service:
 				if !strings.Contains(directGot, "tail=1") {
 					t.Fatalf("direct missing tail=1: %q", directGot[:min(300, len(directGot))])
 				}
-				for _, step := range []int{0, 4096} {
+				for _, step := range diagParityChunkSteps(len(payload), []int{0, 4096}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec, "SPEC_0_2B_TOK")
 					writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -40520,7 +40608,7 @@ service:
 				secCol := "SPEC_0_2A\nSPEC_1_2A"
 				secOver := "SPEC_0_2A\nSPEC_1_2A\n" + overMid + "\nTAIL_2A"
 				payload := "UNREL_2A\nvis_prefix_2a SPEC_0_2A\nSPEC_1_2A\n" + overMid + "\nTAIL_2A vis_tail_2a\n"
-				for _, step := range []int{0, 7, 4096} {
+				for _, step := range diagParityChunkSteps(len(payload), []int{0, 7, 4096}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secCol, secOver)
 					writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -40540,12 +40628,13 @@ service:
 		})
 
 		t.Run("i177_s9_review_followups", func(t *testing.T) {
+			t.Parallel()
 			fastSteps := []int{0, 1, 7, 4096}
 
 			t.Run("1_midline_quote_barrier_slice_preserves_pos0_logfmt", func(t *testing.T) {
 				secML := "ML_A\nML_B\\\""
 				payload := "level=error msg=\"{\\\"client_secret\\\":\\\"FIRST\nML_A\nML_B\"[2026-11-27T10:00:00Z] note=\" ok=1\ndetail=\"{\\\"refresh_token\\\":\\\"SEC_LINE4\" k=1\nLEAK_LINE_5\"}\nvisible_s9_1\n"
-				for _, step := range fastSteps {
+				for _, step := range diagParityChunkSteps(len(payload), fastSteps) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secML)
 					writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -40649,7 +40738,7 @@ service:
 					secML := lineMid + "-----END PRIVATE KEY-----ML2N_END\\\"}\\\""
 					lineC := "-----END PRIVATE KEY-----ML2N_END\\\"}\\\" tail=9 vis_2n1\n"
 					payload := preFiller + mlShrink + lineA + lineB0 + lineMid + lineC + "visible_after_2n1\n"
-					for _, step := range []int{0, 4096} {
+					for _, step := range diagParityChunkSteps(len(payload), []int{0, 4096}) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secShrink, secML)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -40671,7 +40760,7 @@ service:
 					secML := lineMid + "-----END PRIVATE KEY-----ML2N_END\\\"}\\\""
 					lineC := "-----END PRIVATE KEY-----ML2N_END\\\"}\\\" vis_2n2 \"client_secret\":\"OPEN_2N2\nOPEN_2N2_CONT\"}\nvisible_after_2n2\n"
 					payload := preFiller + mlShrink + lineA + lineB0 + lineMid + lineC
-					for _, step := range []int{0, 4096} {
+					for _, step := range diagParityChunkSteps(len(payload), []int{0, 4096}) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secShrink, secML)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -40811,7 +40900,7 @@ service:
 
 				secML := "ML_A\nML_B\""
 				payload := "level=error msg=\"{\\\"client_secret\\\":\\\"FIRST\nML_A\nML_B\" visible_mid=1 note=\"ok\\\"2\"\n{\"refresh_token\":\"OPEN_2\nOPEN_2_CONT\"}\nvisible_after_s9_4\n"
-				for _, step := range fastSteps {
+				for _, step := range diagParityChunkSteps(len(payload), fastSteps) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secML)
 					writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -40843,7 +40932,7 @@ service:
 				lineD := "level=error detail=\\\"{\\\"refresh_token\\\":\\\"SEC_E\" k=1\nLEAK_E_P2\"}\nvisible_end_p2\n"
 				payload := preFiller + lineA + lineBBlock + lineC + lineD
 
-				for _, step := range []int{0, 4096} {
+				for _, step := range diagParityChunkSteps(len(payload), []int{0, 4096}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secML)
 					writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -40889,7 +40978,7 @@ service:
 				secML1 := "ML1_A\nML1_B\\\"}\\\""
 				secML2 := "ML2_A\nML2_B"
 				payload := "level=error msg=\"{\\\"client_secret\\\":\\\"FIRST ML1_A\nML1_B\\\"}\\\" visible_s9_6 ML2_A\nML2_B visible_s9_6_end\n"
-				for _, step := range fastSteps {
+				for _, step := range diagParityChunkSteps(len(payload), fastSteps) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secML1, secML2)
 					writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -40934,6 +41023,7 @@ service:
 		})
 
 		t.Run("i177_s10_review_followups", func(t *testing.T) {
+			t.Parallel()
 			bearerFillLine := "Authorization: Bearer " + strings.Repeat("z", 10000) + "\n"
 			evictFiller70K := strings.Repeat(bearerFillLine, 7)
 
@@ -40951,7 +41041,7 @@ service:
 					preFiller := strings.Repeat(fillUnit, 355)
 					payload := preFiller + lineB + lineC + lineD + evictFiller70K + "visible_end_9a\n"
 
-					for _, step := range []int{0, 65380, 4096} {
+					for _, step := range diagParityChunkSteps(len(payload), []int{0, 65380, 4096}) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, sec1, sec2)
 						writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -41252,6 +41342,7 @@ service:
 		})
 
 		t.Run("i177_s11_review_followups", func(t *testing.T) {
+			t.Parallel()
 			bearerFillLine := "Authorization: Bearer " + strings.Repeat("z", 10000) + "\n"
 			evictFiller70K := strings.Repeat(bearerFillLine, 7)
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
@@ -41772,6 +41863,7 @@ service:
 		})
 
 		t.Run("i177_s12_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
 				var ml []string
@@ -42288,6 +42380,7 @@ service:
 		})
 
 		t.Run("i177_s13_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
 				var ml []string
@@ -42577,6 +42670,7 @@ service:
 		})
 
 		t.Run("i177_s14_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
 				var ml []string
@@ -42961,6 +43055,7 @@ service:
 		})
 
 		t.Run("i177_s15_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
 				var ml []string
@@ -43053,6 +43148,7 @@ service:
 		})
 
 		t.Run("i177_s16_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
 				var ml []string
@@ -43486,6 +43582,7 @@ service:
 		})
 
 		t.Run("i177_s17_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
 				var ml []string
@@ -44141,6 +44238,7 @@ service:
 		})
 
 		t.Run("i177_s18_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
 				var ml []string
@@ -44997,6 +45095,7 @@ service:
 		})
 
 		t.Run("i177_s19_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
 				var ml []string
@@ -45714,6 +45813,7 @@ service:
 			}
 
 			t.Run("1a_hadInit_interior_PEM_closed_barrier", func(t *testing.T) {
+				t.Parallel()
 				cPref := "vis0=1 "
 				pemPart := "-----BEGIN PRIVATE KEY-----PEM\"-----END PRIVATE KEY-----"
 				l1Raw := "SEC_1A_LEAD k=\"" + pemPart + " after_1a=1"
@@ -45755,6 +45855,7 @@ service:
 			})
 
 			t.Run("1b_hadInit_interior_redacted_empty_suffix", func(t *testing.T) {
+				t.Parallel()
 				cPref := "vis0=1 "
 				l2Raw := `{"client_secret":"PASS_1B"}`
 				retained, segLines := buildTaintedEntries(
@@ -45792,6 +45893,7 @@ service:
 			})
 
 			t.Run("1c_hadInit_unbarriered_interior_redacted_closing_quote", func(t *testing.T) {
+				t.Parallel()
 				cPref := "vis0=1 "
 				l2Raw := `{"client_secret":"PASS_1C"}`
 				ml := "ML_0_1C\nSEC_1C_LEAD close\"SEC_1C_END"
@@ -45871,6 +45973,7 @@ service:
 			})
 
 			t.Run("1d_midline_structured_record_not_reset", func(t *testing.T) {
+				t.Parallel()
 				if !stepLogfmtQuotedSlice("INFO\tstill_in_quote", true, false) {
 					t.Fatalf("expected midline INFO\\t slice to stay in logfmt quote")
 				}
@@ -45938,6 +46041,7 @@ service:
 			})
 
 			t.Run("2a_trimmedTail_nonleading_redacted_advances_to_true", func(t *testing.T) {
+				t.Parallel()
 				l2Raw := `closer" {"client_secret":"PASS_2A"}`
 				ml := "ML_0_2A\nfoo SEC_R1_2A msg=\"OPEN_ML_2A"
 				t.Run("first_collapse_trimmedTail", func(t *testing.T) {
@@ -46010,6 +46114,7 @@ service:
 			})
 
 			t.Run("2b_trimmedTail_empty_suffix_uses_cleanLine_closing_quote", func(t *testing.T) {
+				t.Parallel()
 				l2Raw := `{"client_secret":"PASS_2B"}`
 				ml := "ML_0_2B\nTRIMMED_ML_1_2B"
 				t.Run("first_collapse_trimmedTail_no_false_open", func(t *testing.T) {
@@ -46077,6 +46182,7 @@ service:
 			})
 
 			t.Run("3a_failClosedPreserved_with_round1_in_both_halves", func(t *testing.T) {
+				t.Parallel()
 				l2Raw := `{"client_secret":"PASS_3A"}`
 				ml := "ML0_3A\nmsg=\"ML1_3A DUP SEC1_3A DUP SEC2_3A ML2_3A\""
 				t.Run("tainted_cPref_overlapPreserved", func(t *testing.T) {
@@ -46146,6 +46252,7 @@ service:
 			})
 
 			t.Run("3b_single_span_overlapping_into_round1_secret", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name    string
 					l0      string
@@ -46256,6 +46363,7 @@ service:
 			})
 
 			t.Run("3c_inline_and_coalesced_trailing_marker", func(t *testing.T) {
+				t.Parallel()
 				t.Run("barriered", func(t *testing.T) {
 					l2Raw := `{"client_secret":"PASS_3C1"}`
 					ml := "ML_0_3C1\ntok=INL_20C;SEC_CLOSE_20C"
@@ -46402,6 +46510,7 @@ service:
 			})
 
 			t.Run("4_boundedDiagBuffer_PEM_multiline_parity", func(t *testing.T) {
+				t.Parallel()
 				cases := []struct {
 					name      string
 					pemLines  []string
@@ -46642,6 +46751,7 @@ service:
 		})
 
 		t.Run("i177_s21_review_followups", func(t *testing.T) {
+			t.Parallel()
 			hasKnownBarrier := func(barriers []diagQuoteBarrier, pos int, wantQuoted bool) bool {
 				for _, br := range barriers {
 					if br.pos == pos && br.enterLogfmtKnown && br.enterLogfmtQuoted == wantQuoted {
@@ -47096,6 +47206,7 @@ service:
 		})
 
 		t.Run("i177_s22_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				var tb boundedDiagBuffer
 				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
@@ -47633,6 +47744,7 @@ service:
 		})
 
 		t.Run("i177_s23_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				var tb boundedDiagBuffer
 				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
@@ -47679,7 +47791,7 @@ service:
 					collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, ml1, inlineSecEnd, inlineSec, ml2),
 					nil,
 				), "\n")
-				for _, step := range []int{0, 17, 64} {
+				for _, step := range diagParityChunkSteps(len(input), []int{0, 17, 64}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml1, inlineSecEnd, inlineSec, ml2)
 					writeDiagBoundaryChunks(t, &buf, input, step)
@@ -48029,6 +48141,7 @@ service:
 		})
 
 		t.Run("i177_s24_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				var tb boundedDiagBuffer
 				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
@@ -48074,7 +48187,7 @@ service:
 				}
 				noMLGot := noMLBuf.String()
 				checkNoForbidden(t, "1a/noML", noMLGot, "OPEN_0", "VAL_24_1A_PART1", "LEAK_24_1A_PART2", "LEAK_24_1A_NEXT")
-				for _, step := range []int{0, 17, 64} {
+				for _, step := range diagParityChunkSteps(len(input), []int{0, 17, 64}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml)
 					writeDiagBoundaryChunks(t, &buf, input, step)
@@ -48120,7 +48233,7 @@ service:
 					"OPEN_0", "PEM_BODY_24_1B", "PRIVATE KEY", "ML2_24_1B_START", "ML2_24_1B_END",
 					"VAL_24_1B_PART1", "LEAK_24_1B_PART2", "LEAK_24_1B_NEXT",
 				)
-				for _, step := range []int{0, 17, 64} {
+				for _, step := range diagParityChunkSteps(len(input), []int{0, 17, 64}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml)
 					writeDiagBoundaryChunks(t, &buf, input, step)
@@ -48252,7 +48365,7 @@ service:
 					collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, ml1, ml2),
 					nil,
 				), "\n")
-				for _, step := range []int{0, 17, 64} {
+				for _, step := range diagParityChunkSteps(len(input), []int{0, 17, 64}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, ml1, ml2)
 					writeDiagBoundaryChunks(t, &buf, input, step)
@@ -48370,6 +48483,7 @@ service:
 		})
 
 		t.Run("i177_s25_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				var tb boundedDiagBuffer
 				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
@@ -48919,6 +49033,7 @@ service:
 		})
 
 		t.Run("i177_s26_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				var tb boundedDiagBuffer
 				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
@@ -49523,6 +49638,7 @@ service:
 		})
 
 		t.Run("i177_s27_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				var tb boundedDiagBuffer
 				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
@@ -49796,6 +49912,7 @@ service:
 		})
 
 		t.Run("i177_s28_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				var tb boundedDiagBuffer
 				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
@@ -50373,6 +50490,7 @@ service:
 		})
 
 		t.Run("i177_s29_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				var tb boundedDiagBuffer
 				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
@@ -50866,6 +50984,7 @@ service:
 		})
 
 		t.Run("i177_s30_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				var tb boundedDiagBuffer
 				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
@@ -51253,6 +51372,7 @@ service:
 		})
 
 		t.Run("i177_s31_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				var tb boundedDiagBuffer
 				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
@@ -51632,6 +51752,7 @@ service:
 		})
 
 		t.Run("i177_s32_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				var tb boundedDiagBuffer
 				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
@@ -51728,6 +51849,7 @@ service:
 		})
 
 		t.Run("i177_s33_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				var tb boundedDiagBuffer
 				tb.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
@@ -51950,6 +52072,7 @@ service:
 		})
 
 		t.Run("i177_s34_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
 				var ml []string
@@ -52196,6 +52319,7 @@ service:
 		})
 
 		t.Run("i177_s35_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
 				var ml []string
@@ -52528,6 +52652,7 @@ service:
 		})
 
 		t.Run("i177_s36_review_followups", func(t *testing.T) {
+			t.Parallel()
 			buildTestSecrets := func(secrets ...string) ([]string, []string) {
 				prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, secrets...)
 				var ml []string
@@ -52881,7 +53006,7 @@ service:
 					t.Fatalf("%s whole output missing %q:\n%s", label, want, whole)
 				}
 			}
-			for _, step := range []int{0, 1, 7, 64} {
+			for _, step := range diagParityChunkSteps(len(input), []int{0, 1, 7, 64}) {
 				var buf boundedDiagBuffer
 				buf.SetCredentialRedactions(creds, extraSecrets...)
 				writeDiagBoundaryChunks(t, &buf, input, step)
@@ -52894,6 +53019,7 @@ service:
 		}
 
 		t.Run("1_sibling_credentials_after_escaped_quote_fallback", func(t *testing.T) {
+			t.Parallel()
 			line := "ts=2026-11-28T00:00:00Z level=error msg=\"oauth failed: {\\\"access_token\\\":\\\"ACC_191_1\" refresh_token=RT_191_1 client_secret=\"CS_191_1\" credentials.file=/tmp/sa-191.json authorization=\"Bearer BR_191_1\" component=bq\n" +
 				"ts=2026-11-28T00:00:00Z level=info component=next_rec status=ok\n"
 			assertParity(
@@ -52922,6 +53048,7 @@ service:
 		})
 
 		t.Run("2_standalone_ext_hint_and_dotted_logger_preserve_context", func(t *testing.T) {
+			t.Parallel()
 			safeCtxLine := "level=error msg=\"credentials: open /tmp/sa-191-2.json: permission denied\" hint=\"expected a .json file\" logger=\"collector.bq.log\" component=bq\n"
 			assertParity(
 				t,
@@ -53042,6 +53169,7 @@ service:
 		})
 
 		t.Run("3_repeated_truncated_escaped_logfmt_fields", func(t *testing.T) {
+			t.Parallel()
 			const fieldCount = 2048
 			parts := make([]string, 0, fieldCount+3)
 			parts = append(parts, "level=error")
@@ -53148,12 +53276,13 @@ service:
 			})
 
 			t.Run("real_multiline_match_during_eviction_still_redacts", func(t *testing.T) {
+				t.Parallel()
 				compactFiller := strings.Repeat(fillLine, 60) // ~30 KB retained (< 64 KB limit)
 				bearerEvict := strings.Repeat("Authorization: Bearer "+strings.Repeat("z", 10000)+"\n", 7)
-				for _, step := range []int{0, 1, 64} {
+				payload := compactFiller + mlSecret + "\n" + bearerEvict + "visible_191_4_end\n"
+				for _, step := range diagParityChunkSteps(len(payload), []int{0, 1, 64}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, mlSecret)
-					payload := compactFiller + mlSecret + "\n" + bearerEvict + "visible_191_4_end\n"
 					writeDiagBoundaryChunks(t, &buf, payload, step)
 					got := buf.String()
 					secretBodyFrag := strings.Repeat("B", 64)
@@ -53173,6 +53302,7 @@ service:
 		})
 
 		t.Run("5_sibling_filename_masking_order_independent", func(t *testing.T) {
+			t.Parallel()
 			extraBefore := "extra=\"sample.pem: permission denied\" msg=\"credentials: open /secret/key-191-5.json: permission denied\" component=bq\n"
 			extraAfter := "msg=\"credentials: open /secret/key-191-5.json: permission denied\" extra=\"sample.pem: permission denied\" component=bq\n"
 
@@ -53201,6 +53331,7 @@ service:
 		})
 
 		t.Run("6_pending_explicit_bearer_header_redacts_before_newline", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				chunks    []string
@@ -53272,6 +53403,7 @@ service:
 		})
 
 		t.Run("7_trailing_connection_errno_suffixes_preserved", func(t *testing.T) {
+			t.Parallel()
 			for _, suffix := range []string{
 				"connection reset by peer",
 				"connection refused",
@@ -53305,6 +53437,7 @@ service:
 		})
 
 		t.Run("8_s2_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			t.Run("A_tail_cache_negative_isolation_and_suffix_collect", func(t *testing.T) {
 				// Invalid probe earlier on a line must not poison subsequent valid escaped JSON+logfmt fields.
 				negThenValidLine := `a="foo" bad_tok b="bar" refresh_token=RT_NEG_ISOLATE component=visible_a1`
@@ -53556,6 +53689,7 @@ service:
 		})
 
 		t.Run("9_s3_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			t.Run("unquoted_fail_closed_siblings_match_quoted_parity", func(t *testing.T) {
 				for _, tc := range []struct {
 					name      string
@@ -53666,6 +53800,7 @@ service:
 		})
 
 		t.Run("10_s4_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			t.Run("invalid_logfmt_retains_hard_unsafe_spans_without_overredacting_eq_hint", func(t *testing.T) {
 				assertChunkParityWithStep3 := func(t *testing.T, name, line string, forbidden, required []string, wantExact string) {
 					t.Helper()
@@ -53854,6 +53989,7 @@ service:
 		}
 
 		t.Run("1_sibling_credential_keys_and_http_headers", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				line      string
@@ -53908,6 +54044,7 @@ service:
 		})
 
 		t.Run("2_unicode_stems_and_rotated_compressed_extensions", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				line      string
@@ -53972,6 +54109,7 @@ service:
 		})
 
 		t.Run("3_eq_and_fail_closed_siblings_preserve_primary_framing", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				line      string
@@ -54014,6 +54152,7 @@ service:
 		})
 
 		t.Run("smaller_1_primary_credentials_status_prose", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				line      string
@@ -54099,6 +54238,7 @@ service:
 		})
 
 		t.Run("smaller_2_rotated_compressed_logger_and_filenames", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				line      string
@@ -54290,6 +54430,7 @@ service:
 		})
 
 		t.Run("smaller_5_and_6_truncated_tail_cache_trimmed_end_and_http_headers", func(t *testing.T) {
+			t.Parallel()
 			const fields = 1024
 			var sb strings.Builder
 			sb.WriteString("level=error")
@@ -54350,6 +54491,7 @@ service:
 		})
 
 		t.Run("smaller_7_completed_short_explicit_bearer_consistency", func(t *testing.T) {
+			t.Parallel()
 			mlSecret := "ML_HEAD_195\nML_TAIL_195"
 			for _, tc := range []struct {
 				name      string
@@ -54833,6 +54975,7 @@ service:
 		}
 
 		t.Run("1_http_header_iap_jwt_assertion_and_leaf_suffixes", func(t *testing.T) {
+			t.Parallel()
 			for _, leaf := range []string{
 				"x-goog-iap-jwt-assertion",
 				"x_goog_iap_jwt_assertion",
@@ -54886,6 +55029,7 @@ service:
 		})
 
 		t.Run("2_status_prose_path_op_errno_precedence", func(t *testing.T) {
+			t.Parallel()
 			for _, unsafeVal := range []string{
 				"open config: permission denied",
 				"open identity: permission denied",
@@ -54938,6 +55082,7 @@ service:
 		})
 
 		t.Run("3_logger_identifier_real_last_segment_rejection", func(t *testing.T) {
+			t.Parallel()
 			for _, bad := range []string{
 				"collector.bq.log.bak",
 				"collector.bq.tmp",
@@ -54973,6 +55118,7 @@ service:
 		})
 
 		t.Run("4_logfmt_unquoted_comma_empty_and_unclosed_quote", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				line      string
@@ -55028,6 +55174,7 @@ service:
 		})
 
 		t.Run("5_unicode_number_filename_stems", func(t *testing.T) {
+			t.Parallel()
 			for _, stem := range []string{"部署①", "service²", "keyⅢ"} {
 				if !isLogfmtFilenameStemBeforeDot(stem) {
 					t.Fatalf("isLogfmtFilenameStemBeforeDot(%q) = false, want true", stem)
@@ -55122,6 +55269,7 @@ service:
 		})
 
 		t.Run("7_tail_cache_direct_trim_work_and_invalid_at_abs", func(t *testing.T) {
+			t.Parallel()
 			const (
 				fieldCount = 64
 				paddingLen = 16384
@@ -55160,6 +55308,7 @@ service:
 		})
 
 		t.Run("8_standalone_non_credentials_logfmt_credentials", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				line      string
@@ -55235,6 +55384,7 @@ service:
 
 		t.Run("9_s1_review_regressions", func(t *testing.T) {
 			t.Run("cred_context_key_parity_including_unclosed_quotes", func(t *testing.T) {
+				t.Parallel()
 				for _, key := range []string{
 					"access_token", "access-token", "refresh_token", "id_token",
 					"session_token", "auth_token", "bearer_token", "api_token", "oauth_token",
@@ -55284,6 +55434,7 @@ service:
 			})
 
 			t.Run("wrapped_status_prose_after_errno_redacts_path_operand", func(t *testing.T) {
+				t.Parallel()
 				for _, unsafeVal := range []string{
 					"open config: permission denied: default credentials failed",
 					"open identity: permission denied: failed to refresh application default credentials",
@@ -55399,7 +55550,7 @@ service:
 				} {
 					t.Run(tc.name, func(t *testing.T) {
 						direct := assertParity(t, tc.name, tc.line, nil, tc.forbidden, nil, tc.wantExact)
-						for _, step := range []int{2, 5, 13, 17} {
+						for _, step := range diagParityChunkSteps(len(tc.line), []int{2, 5, 13, 17}) {
 							var buf boundedDiagBuffer
 							writeDiagBoundaryChunks(t, &buf, tc.line, step)
 							if got := buf.String(); got != direct {
@@ -55458,6 +55609,7 @@ service:
 			})
 
 			t.Run("logfmt_malformed_tokens_unclosed_prefix_and_structured_commas", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					line      string
@@ -55560,6 +55712,7 @@ service:
 			})
 
 			t.Run("logger_intermediate_ext_and_rejected_suffixes_redacted", func(t *testing.T) {
+				t.Parallel()
 				for _, bad := range []string{
 					"service-account.json.log",
 					"collector.bq.gz",
@@ -55606,6 +55759,7 @@ service:
 			})
 
 			t.Run("standalone_logfmt_before_trailing_json_object", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					line      string
@@ -55643,6 +55797,7 @@ service:
 			})
 
 			t.Run("looks_like_http_header_prefix_after_newline_direct", func(t *testing.T) {
+				t.Parallel()
 				if !looksLikeHTTPHeaderPrefixAfterNewline("X-Trace-Id: abc") {
 					t.Fatalf("expected valid header prefix")
 				}
@@ -55656,6 +55811,7 @@ service:
 
 		t.Run("10_s2_review_regressions", func(t *testing.T) {
 			t.Run("folded_json_array_continuation_multiple_bearer_elements", func(t *testing.T) {
+				t.Parallel()
 				directLine := `  "Bearer q1", "Bearer qk2"`
 				gotSpans := collectFoldedAuthHeaderBearerSpans(directLine)
 				if got := applyDiagRedactionSpans(directLine, gotSpans); got != `  "Bearer [REDACTED]", "Bearer [REDACTED]"` {
@@ -55693,7 +55849,7 @@ service:
 				} {
 					t.Run(tc.name, func(t *testing.T) {
 						direct := assertParity(t, tc.name, tc.line, nil, tc.forbidden, nil, tc.wantExact)
-						for _, step := range []int{2, 5, 13, 17} {
+						for _, step := range diagParityChunkSteps(len(tc.line), []int{2, 5, 13, 17}) {
 							var buf boundedDiagBuffer
 							writeDiagBoundaryChunks(t, &buf, tc.line, step)
 							if got := buf.String(); got != direct {
@@ -55705,6 +55861,7 @@ service:
 			})
 
 			t.Run("cred_context_logfmt_prefix_before_trailing_json_object", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					line      string
@@ -55742,6 +55899,7 @@ service:
 			})
 
 			t.Run("malformed_logfmt_unmatched_quote_does_not_swallow_downstream_creds", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					line      string
@@ -55836,6 +55994,7 @@ service:
 			})
 
 			t.Run("escaped_trailing_backslash_array_element_before_bearer", func(t *testing.T) {
+				t.Parallel()
 				if _, ok := findPrevJSONArrayStringStart(`[\"a\\\\\",`, 9, true, 1, 0); !ok {
 					t.Fatalf("expected findPrevJSONArrayStringStart to accept escaped trailing backslash (bsClose=5, valQuoteBS=1)")
 				}
@@ -55876,6 +56035,7 @@ service:
 
 		t.Run("11_s3_review_regressions", func(t *testing.T) {
 			t.Run("folded_auth_header_only_vs_json_array_lookback_parity", func(t *testing.T) {
+				t.Parallel()
 				b4095A := strings.Repeat("a", 2045)
 				b4095B := strings.Repeat("b", 2041)
 				b4096B := strings.Repeat("b", 2042)
@@ -55944,6 +56104,7 @@ service:
 			})
 
 			t.Run("logfmt_container_and_malformed_sibling_redaction", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					line      string
@@ -56200,6 +56361,7 @@ service:
 			})
 
 			t.Run("multiline_json_auth_array_quote_escaping_parity", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					line      string
@@ -56314,6 +56476,7 @@ service:
 			})
 
 			t.Run("escaped_array_bare_and_outer_quote_fail_closed_parity", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					line      string
@@ -56398,6 +56561,7 @@ service:
 
 		t.Run("14_s6_review_regressions", func(t *testing.T) {
 			t.Run("double_escaped_inner_quote_and_depth1_backslash_outer_parity", func(t *testing.T) {
+				t.Parallel()
 				sl11 := strings.Repeat(`\`, 11)
 				for _, tc := range []struct {
 					name      string
@@ -56469,6 +56633,7 @@ service:
 			})
 
 			t.Run("multiline_json_auth_array_inter_element_whitespace_parity", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					line      string
@@ -56509,6 +56674,7 @@ service:
 		})
 
 		t.Run("15_s7_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			t.Run("escaped_whitespace_symmetry_parity", func(t *testing.T) {
 				for _, tc := range []struct {
 					name      string
@@ -56641,6 +56807,7 @@ service:
 		})
 
 		t.Run("16_s8_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			t.Run("escaped_ws_only_continuation_lines_parity", func(t *testing.T) {
 				for _, tc := range []struct {
 					name      string
@@ -56873,6 +57040,7 @@ service:
 		})
 
 		t.Run("17_s9_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			t.Run("next_line_open_bracket_continuation_parity", func(t *testing.T) {
 				for _, tc := range []struct {
 					name      string
@@ -57190,6 +57358,7 @@ service:
 		})
 
 		t.Run("18_s10_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			t.Run("folded_quoted_or_bracketed_bearer_intro_parity", func(t *testing.T) {
 				redactedElemSecret := strings.Repeat("S", 100)
 				for _, tc := range []struct {
@@ -57512,6 +57681,7 @@ service:
 		})
 
 		t.Run("19_s11_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			t.Run("escaped_ws_separator_lines_between_folded_bearer_and_token_parity", func(t *testing.T) {
 				for _, tc := range []struct {
 					name      string
@@ -57694,6 +57864,7 @@ service:
 		})
 
 		t.Run("20_s12_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			t.Run("overlong_escaped_ws_continuation_lines", func(t *testing.T) {
 				t.Run("explicit_bearer_overlong_escaped_ws_variants", func(t *testing.T) {
 					for _, tc := range []struct {
@@ -57969,7 +58140,7 @@ service:
 									t.Fatalf("%s whole output unexpectedly kept %q:\n%s", tc.name, bad, direct)
 								}
 							}
-							for _, step := range paritySteps {
+							for _, step := range diagParityChunkSteps(len(tc.input), paritySteps) {
 								var buf boundedDiagBuffer
 								buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 								writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -58184,6 +58355,7 @@ service:
 		})
 
 		t.Run("21_s13_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			assertRedactedStreamingAndDirect := func(t *testing.T, name, input string, extraSecrets, forbidden, preserved []string) {
 				t.Helper()
 				direct := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(input, extraSecrets, nil))
@@ -58197,7 +58369,7 @@ service:
 						t.Fatalf("%s direct output missing %q:\n%s", name, keep, direct)
 					}
 				}
-				for _, step := range paritySteps {
+				for _, step := range diagParityChunkSteps(len(input), paritySteps) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, extraSecrets...)
 					writeDiagBoundaryChunks(t, &buf, input, step)
@@ -58733,7 +58905,7 @@ service:
 						t.Fatalf("%s direct output missing %q:\n%s", name, keep, direct)
 					}
 				}
-				for _, step := range paritySteps {
+				for _, step := range diagParityChunkSteps(len(input), paritySteps) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 					writeDiagBoundaryChunks(t, &buf, input, step)
@@ -58839,6 +59011,7 @@ service:
 			})
 
 			t.Run("overlong_midline_pem_preserves_resolved_short_fold", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					input     string
@@ -58884,7 +59057,7 @@ service:
 					},
 				} {
 					t.Run(tc.name, func(t *testing.T) {
-						for _, step := range tc.steps {
+						for _, step := range diagParityChunkSteps(len(tc.input), tc.steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -58941,6 +59114,7 @@ service:
 			})
 
 			t.Run("overlong_tryConsumeBearerIntro_start_fold_preservation", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					input     string
@@ -59015,7 +59189,7 @@ service:
 								t.Fatalf("%s direct output missing %q", tc.name, keep)
 							}
 						}
-						for _, step := range []int{0, 4096} {
+						for _, step := range diagParityChunkSteps(len(tc.input), []int{0, 4096}) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -59039,6 +59213,7 @@ service:
 			})
 
 			t.Run("unterminated_overlong_dropping_string_resolution", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					input     string
@@ -59072,7 +59247,7 @@ service:
 					},
 				} {
 					t.Run(tc.name, func(t *testing.T) {
-						for _, step := range []int{0, 17, 4096} {
+						for _, step := range diagParityChunkSteps(len(tc.input), []int{0, 17, 4096}) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -59124,6 +59299,7 @@ service:
 		})
 
 		t.Run("23_s15_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			t.Run("trailing_bearer_coexists_with_deferred_short_fold", func(t *testing.T) {
 				for _, tc := range []struct {
 					name        string
@@ -59224,7 +59400,7 @@ service:
 						if tc.bearerCount > 0 && strings.Count(direct, "Bearer") != tc.bearerCount {
 							t.Fatalf("%s direct Bearer count=%d want=%d:\n%s", tc.name, strings.Count(direct, "Bearer"), tc.bearerCount, direct)
 						}
-						for _, step := range tc.steps {
+						for _, step := range diagParityChunkSteps(len(tc.input), tc.steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -59299,7 +59475,7 @@ service:
 								t.Fatalf("%s direct output leaked %q", tc.name, bad)
 							}
 						}
-						for _, step := range tc.steps {
+						for _, step := range diagParityChunkSteps(len(tc.input), tc.steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -59388,7 +59564,7 @@ service:
 									t.Fatalf("%s direct leaked %q:\n%s", tc.name, bad, directTail)
 								}
 							}
-							for _, step := range tc.steps {
+							for _, step := range diagParityChunkSteps(len(tc.tail), tc.steps) {
 								var buf boundedDiagBuffer
 								buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secrets...)
 								padLine := "c16_" + strings.Repeat("p", 1018) + "\r\n"
@@ -59543,7 +59719,7 @@ service:
 						if idx := strings.IndexByte(direct, '\n'); idx >= 0 {
 							directTail = direct[idx+1:]
 						}
-						for _, step := range tc.steps {
+						for _, step := range diagParityChunkSteps(len(tc.input), tc.steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -59571,7 +59747,7 @@ service:
 				t.Run("parity_normal_explicit_auth_bearer_4_plus_2", func(t *testing.T) {
 					input := "tag=1 Authorization: Bearer abcd\n  xy\n"
 					direct := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(input, nil, nil))
-					for _, step := range []int{0, 1, 7, 17, 64} {
+					for _, step := range diagParityChunkSteps(len(input), []int{0, 1, 7, 17, 64}) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 						writeDiagBoundaryChunks(t, &buf, input, step)
@@ -59615,7 +59791,7 @@ service:
 				} {
 					t.Run(tc.name, func(t *testing.T) {
 						direct := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(tc.input, nil, nil))
-						for _, step := range []int{0, 1, 7, 17, 64} {
+						for _, step := range diagParityChunkSteps(len(tc.input), []int{0, 1, 7, 17, 64}) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -59643,6 +59819,7 @@ service:
 		})
 
 		t.Run("24_s16_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			t.Run("feedwithlimit_coexisting_pending_and_short_fold", func(t *testing.T) {
 				for _, tc := range []struct {
 					name        string
@@ -59707,7 +59884,7 @@ service:
 								t.Fatalf("%s direct leaked %q", tc.name, bad)
 							}
 						}
-						for _, step := range tc.steps {
+						for _, step := range diagParityChunkSteps(len(tc.input), tc.steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -59829,7 +60006,7 @@ service:
 						if idx := strings.IndexByte(direct, '\n'); idx >= 0 {
 							directTail = direct[idx+1:]
 						}
-						for _, step := range tc.steps {
+						for _, step := range diagParityChunkSteps(len(tc.input), tc.steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -59914,7 +60091,7 @@ service:
 								t.Fatalf("%s direct leaked %q", tc.name, bad)
 							}
 						}
-						for _, step := range tc.steps {
+						for _, step := range diagParityChunkSteps(len(tc.input), tc.steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -60100,7 +60277,7 @@ service:
 								t.Fatalf("%s direct leaked %q:\n%s", tc.name, bad, direct)
 							}
 						}
-						for _, step := range tc.steps {
+						for _, step := range diagParityChunkSteps(len(tc.input), tc.steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -60148,6 +60325,7 @@ service:
 		})
 
 		t.Run("25_s17_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			t.Run("multiline_rebuild_resolved_short_fold_trimmed_and_crlf", func(t *testing.T) {
 				ml1 := "ML_HEAD\nML_TAIL"
 				ml2 := "OK1_HEAD\nOK1_TAIL"
@@ -60197,7 +60375,7 @@ service:
 								t.Fatalf("%s direct leaked %q:\n%s", tc.name, bad, direct)
 							}
 						}
-						for _, step := range tc.steps {
+						for _, step := range diagParityChunkSteps(len(tc.input), tc.steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.secrets...)
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -60321,7 +60499,7 @@ service:
 					},
 				} {
 					t.Run(tc.name, func(t *testing.T) {
-						for _, step := range tc.steps {
+						for _, step := range diagParityChunkSteps(len(tc.input), tc.steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.secret)
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -60437,7 +60615,7 @@ service:
 								t.Fatalf("%s direct leaked %q", tc.name, bad)
 							}
 						}
-						for _, step := range tc.steps {
+						for _, step := range diagParityChunkSteps(len(tc.input), tc.steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -60503,6 +60681,7 @@ service:
 		})
 
 		t.Run("26_s18_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			runParityCases := func(t *testing.T, cases []struct {
 				name      string
 				input     string
@@ -60527,7 +60706,7 @@ service:
 								}
 							}
 						}
-						for _, step := range tc.steps {
+						for _, step := range diagParityChunkSteps(len(tc.input), tc.steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -60791,6 +60970,7 @@ service:
 		})
 
 		t.Run("27_s19_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			runParityCases := func(t *testing.T, cases []struct {
 				name      string
 				input     string
@@ -60815,7 +60995,7 @@ service:
 								}
 							}
 						}
-						for _, step := range tc.steps {
+						for _, step := range diagParityChunkSteps(len(tc.input), tc.steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -61039,6 +61219,7 @@ service:
 		})
 
 		t.Run("28_s20_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			runChunkParity := func(t *testing.T, cases []struct {
 				name      string
 				chunks    []string
@@ -61090,7 +61271,7 @@ service:
 							}
 							verifyGot("chunks", buf.String())
 						}
-						for _, step := range tc.steps {
+						for _, step := range diagParityChunkSteps(len(full), tc.steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, full, step)
@@ -61338,6 +61519,7 @@ service:
 		})
 
 		t.Run("29_s21_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			runChunkParity := func(t *testing.T, cases []struct {
 				name      string
 				chunks    []string
@@ -61401,7 +61583,7 @@ service:
 							}
 							verifyGot("chunks", buf.String())
 						}
-						for _, step := range tc.steps {
+						for _, step := range diagParityChunkSteps(len(full), tc.steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, full, step)
@@ -61635,6 +61817,7 @@ service:
 		})
 
 		t.Run("30_s22_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			runChunkParity := func(t *testing.T, cases []struct {
 				name      string
 				chunks    []string
@@ -61698,7 +61881,7 @@ service:
 							}
 							verifyGot("chunks", buf.String())
 						}
-						for _, step := range tc.steps {
+						for _, step := range diagParityChunkSteps(len(full), tc.steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, full, step)
@@ -61951,13 +62134,14 @@ service:
 		}
 
 		t.Run("1_incomplete_json_credential_object_snapshot_and_resume", func(t *testing.T) {
+			t.Parallel()
 			incomplete := `msg="credentials: open config: permission denied: default credentials failed" token_json={"k": "VALUE_FIXTURE"`
 			wantSnapshot := `msg="credentials: open [REDACTED]: permission denied: default credentials failed" token_json=[REDACTED]`
 			directSnap := sanitizeCollectorDiagnosticsWithExporterID(incomplete, nil, nil)
 			if directSnap != wantSnapshot {
 				t.Fatalf("direct snapshot = %q, want %q", directSnap, wantSnapshot)
 			}
-			for _, step := range paritySteps {
+			for _, step := range diagParityChunkSteps(len(incomplete), paritySteps) {
 				var buf boundedDiagBuffer
 				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 				writeDiagBoundaryChunks(t, &buf, incomplete, step)
@@ -61995,6 +62179,7 @@ service:
 		})
 
 		t.Run("2_encoded_data_uri_and_auth_scheme_payloads", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				line      string
@@ -62068,6 +62253,7 @@ service:
 		})
 
 		t.Run("3_wrapped_permission_error_preserves_errno_and_wrapper", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				line      string
@@ -62106,6 +62292,7 @@ service:
 		})
 
 		t.Run("4_extensionless_status_word_operands_after_path_op", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				line      string
@@ -62148,6 +62335,7 @@ service:
 		})
 
 		t.Run("5_legitimate_loggers_preserved_and_standalone_backup_loggers_redacted", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				line      string
@@ -62191,6 +62379,7 @@ service:
 		})
 
 		t.Run("6_unquoted_records_preserve_collector_component_ids", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				line      string
@@ -62223,6 +62412,7 @@ service:
 		})
 
 		t.Run("7_json_credential_fields_and_iap_assertion_headers", func(t *testing.T) {
+			t.Parallel()
 			overlongPad := strings.Repeat(" ", 262144)
 			for _, tc := range []struct {
 				name      string
@@ -62293,6 +62483,7 @@ service:
 		})
 
 		t.Run("8_tail_cache_trim_bytes_scanned_non_empty_no_padding", func(t *testing.T) {
+			t.Parallel()
 			const fieldCount = 64
 			field := `f=\"hello\" `
 			body := strings.TrimRight(strings.Repeat(field, fieldCount), " ")
@@ -62442,6 +62633,7 @@ service:
 
 		t.Run("10_s1_review_regressions", func(t *testing.T) {
 			t.Run("p1_1_json_secret_array_mixed_bare_quote_fresh_record_multiline_and_overlong", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					line      string
@@ -62520,7 +62712,7 @@ service:
 								t.Fatalf("%s direct missing %q in %q", tc.name, req, direct)
 							}
 						}
-						for _, step := range paritySteps {
+						for _, step := range diagParityChunkSteps(len(tc.line), paritySteps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.secrets...)
 							writeDiagBoundaryChunks(t, &buf, tc.line, step)
@@ -62542,7 +62734,7 @@ service:
 				t.Run("snapshot_mid_array_then_resume_parity", func(t *testing.T) {
 					part1 := "{\n  \"X-API-Key\": [\n    \"MID_SNAP_1\",\n"
 					part2 := "    \"MID_SNAP_2\"\n  ]\n}\n"
-					for _, step := range paritySteps {
+					for _, step := range diagParityChunkSteps(len(part1), paritySteps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 						writeDiagBoundaryChunks(t, &buf, part1, step)
@@ -62595,7 +62787,7 @@ service:
 						},
 					} {
 						t.Run(otc.name, func(t *testing.T) {
-							for _, step := range []int{0, 64} {
+							for _, step := range diagParityChunkSteps(len(otc.payload), []int{0, 64}) {
 								var buf boundedDiagBuffer
 								if otc.mlSecret != "" {
 									buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, otc.mlSecret)
@@ -62621,6 +62813,7 @@ service:
 			})
 
 			t.Run("p1_2_http_auth_compact_commas_quoted_base64_digest_oauth_and_double_eq", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					line      string
@@ -62689,6 +62882,7 @@ service:
 			})
 
 			t.Run("p1_3_json_keys_and_json_authorization_non_bearer_strings", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					line      string
@@ -62728,7 +62922,7 @@ service:
 				t.Run("overlong_json_authorization_basic_continuation_vs_bearer_continuation", func(t *testing.T) {
 					bigA := strings.Repeat("A", 265*1024)
 					basicLine := `{"Authorization":"Basic ` + bigA + "\nNEXT_BASIC_LINE\"\n"
-					for _, step := range []int{0, 64} {
+					for _, step := range diagParityChunkSteps(len(basicLine), []int{0, 64}) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 						writeDiagBoundaryChunks(t, &buf, basicLine, step)
@@ -62738,7 +62932,7 @@ service:
 						}
 					}
 					bearerLine := `{"Authorization":"Bearer ` + bigA + `"` + "\n" + `level=info safe=visible` + "\n"
-					for _, step := range []int{0, 64} {
+					for _, step := range diagParityChunkSteps(len(bearerLine), []int{0, 64}) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 						writeDiagBoundaryChunks(t, &buf, bearerLine, step)
@@ -62751,6 +62945,7 @@ service:
 			})
 
 			t.Run("p1_4_balanced_container_trailing_delims_and_multiline_container_parity", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					line      string
@@ -62802,7 +62997,7 @@ service:
 				t.Run("multiline_container_mid_snapshot_resume_and_overlong", func(t *testing.T) {
 					part1 := "token_json={\n  \"k\": \"VAL_SNAP_1\"\n"
 					part2 := "  \"k2\": \"VAL_SNAP_2\"\n} component=bq\n"
-					for _, step := range paritySteps {
+					for _, step := range diagParityChunkSteps(len(part1), paritySteps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 						writeDiagBoundaryChunks(t, &buf, part1, step)
@@ -62818,7 +63013,7 @@ service:
 
 					bigA := strings.Repeat("A", 265*1024)
 					overlongPayload := "level=info token_json={\"big\":\"" + bigA + "\",\n  \"k2\":\"VAL_AFTER_OVERLONG\"\n} component=bq\n"
-					for _, step := range []int{0, 64} {
+					for _, step := range diagParityChunkSteps(len(overlongPayload), []int{0, 64}) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 						writeDiagBoundaryChunks(t, &buf, overlongPayload, step)
@@ -62831,6 +63026,7 @@ service:
 			})
 
 			t.Run("p1_5_data_uri_after_errno_stays_redacted", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					line      string
@@ -62863,6 +63059,7 @@ service:
 			})
 
 			t.Run("p2_1_standalone_logger_over_12_segments_or_64_bytes", func(t *testing.T) {
+				t.Parallel()
 				longSeg := strings.Repeat("a", 65)
 				for _, tc := range []struct {
 					name      string
@@ -62895,9 +63092,10 @@ service:
 			})
 
 			t.Run("p2_2_overlong_roll_buffer_retains_over_80b_dotted_json_key", func(t *testing.T) {
+				t.Parallel()
 				dottedKey := strings.Repeat("ns.", 40) + "private_key"
 				payload := `{"` + dottedKey + `":"` + strings.Repeat("X", 265*1024) + "\nSECRET_120B_DOTTED_KEY_CONTINUATION\"\n"
-				for _, step := range []int{0, 64} {
+				for _, step := range diagParityChunkSteps(len(payload), []int{0, 64}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 					writeDiagBoundaryChunks(t, &buf, payload, step)
@@ -62942,6 +63140,7 @@ service:
 
 		t.Run("11_s2_review_regressions", func(t *testing.T) {
 			t.Run("p0_exit_cont_active_preserves_preceding_quoted_and_array_redaction", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					input     string
@@ -62992,7 +63191,7 @@ service:
 								t.Fatalf("%s direct missing %q: %q", tc.name, req, direct)
 							}
 						}
-						for _, step := range paritySteps {
+						for _, step := range diagParityChunkSteps(len(tc.input), paritySteps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -63006,6 +63205,7 @@ service:
 			})
 
 			t.Run("p1_2_4kb_to_256kb_multiline_cred_container_state", func(t *testing.T) {
+				t.Parallel()
 				big5KB := strings.Repeat("A", 5000)
 				for _, tc := range []struct {
 					name      string
@@ -63036,7 +63236,7 @@ service:
 						if !strings.Contains(direct, tc.wantSub) {
 							t.Fatalf("%s direct container closure check failed: %q (want substring %q)", tc.name, direct, tc.wantSub)
 						}
-						for _, step := range []int{0, 64} {
+						for _, step := range diagParityChunkSteps(len(tc.line), []int{0, 64}) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.line, step)
@@ -63049,6 +63249,7 @@ service:
 			})
 
 			t.Run("p1_3_multiline_and_overlong_obj_in_secret_array_resets_obj_in_quote", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					line      string
@@ -63100,7 +63301,7 @@ service:
 								t.Fatalf("%s direct leaked %q", tc.name, bad)
 							}
 						}
-						for _, step := range []int{0, 64} {
+						for _, step := range diagParityChunkSteps(len(tc.line), []int{0, 64}) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.line, step)
@@ -63165,7 +63366,7 @@ service:
 
 				big265 := strings.Repeat("A", 265*1024)
 				nestedOverlong := "{\"X-API-Key\":[{\"nested_api_key\":[\"" + big265 + "\nPART2_NEST\"]},\"OUTER\"]}\nlevel=info ok=1\n"
-				for _, step := range []int{0, 64} {
+				for _, step := range diagParityChunkSteps(len(nestedOverlong), []int{0, 64}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 					writeDiagBoundaryChunks(t, &buf, nestedOverlong, step)
@@ -63208,6 +63409,7 @@ service:
 			})
 
 			t.Run("p1_5_overlong_non_logfmt_prefix_comma_and_tail_handoff", func(t *testing.T) {
+				t.Parallel()
 				big265 := strings.Repeat("A", 265*1024)
 				for _, tc := range []struct {
 					name      string
@@ -63241,7 +63443,7 @@ service:
 					},
 				} {
 					t.Run(tc.name, func(t *testing.T) {
-						for _, step := range []int{0, 64} {
+						for _, step := range diagParityChunkSteps(len(tc.input), []int{0, 64}) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -63262,6 +63464,7 @@ service:
 			})
 
 			t.Run("p1_6_closed_plain_array_element_does_not_leak_spurious_quote", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					line      string
@@ -63319,6 +63522,7 @@ service:
 			})
 
 			t.Run("p1_8_overlong_escaped_secret_array_bare_close_with_logfmt_tail", func(t *testing.T) {
+				t.Parallel()
 				big265 := strings.Repeat("A", 265*1024)
 				for _, tc := range []struct {
 					name  string
@@ -63338,7 +63542,7 @@ service:
 						if !strings.Contains(direct, `msg="benign status line should survive" component=bq`) {
 							t.Fatalf("%s direct dropped benign line 2: %q", tc.name, direct)
 						}
-						for _, step := range []int{0, 64} {
+						for _, step := range diagParityChunkSteps(len(tc.input), []int{0, 64}) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -63352,6 +63556,7 @@ service:
 			})
 
 			t.Run("p1_9_multiline_json_authorization_bearer_non_indented", func(t *testing.T) {
+				t.Parallel()
 				assertParity(
 					t,
 					"short_multiline_json_auth_bearer_non_indented",
@@ -63401,7 +63606,7 @@ service:
 						if !strings.Contains(direct, "level=info ok=1") {
 							t.Fatalf("%s direct dropped ok=1: %q", tc.name, direct)
 						}
-						for _, step := range []int{0, 64} {
+						for _, step := range diagParityChunkSteps(len(tc.input), []int{0, 64}) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -63422,6 +63627,7 @@ service:
 			})
 
 			t.Run("p2_1_escaped_ws_in_escaped_json_secret_arrays", func(t *testing.T) {
+				t.Parallel()
 				assertParity(
 					t,
 					"pretty_escaped_json_array_literal_newlines_tabs_cr",
@@ -63443,6 +63649,7 @@ service:
 			})
 
 			t.Run("p2_2_scram_hoba_and_single_quoted_basic_auth_payloads", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					line      string
@@ -63487,6 +63694,7 @@ service:
 			})
 
 			t.Run("p2_3_entry_secret_array_mid_line_tail_and_unknown_eof_guard", func(t *testing.T) {
+				t.Parallel()
 				assertParity(
 					t,
 					"entry_secret_array_closes_mid_line_redacts_trailing_json_password",
@@ -63542,6 +63750,7 @@ service:
 
 		t.Run("12_s3_review_regressions", func(t *testing.T) {
 			t.Run("item1_unclosed_logfmt_container_before_json_obj", func(t *testing.T) {
+				t.Parallel()
 				assertParity(
 					t,
 					"unclosed_token_json_array_before_balanced_json_password",
@@ -63581,6 +63790,7 @@ service:
 			})
 
 			t.Run("item2_pem_block_inside_cred_container", func(t *testing.T) {
+				t.Parallel()
 				sixLineSA := "level=info token_json={\n" +
 					"  \"private_key\": \"-----BEGIN PRIVATE KEY-----\n" +
 					"MIIE_BODY_SECRET\n" +
@@ -63588,7 +63798,7 @@ service:
 					"  \"k2\": \"SECRET_VALUE_AFTER_PEM\"\n" +
 					"} component=bq\n" +
 					"level=info after_ok=1\n"
-				for _, step := range []int{0, 1, 7, 64} {
+				for _, step := range diagParityChunkSteps(len(sixLineSA), []int{0, 1, 7, 64}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 					writeDiagBoundaryChunks(t, &buf, sixLineSA, step)
@@ -63624,7 +63834,7 @@ service:
 					"  \"k2\": \"SECRET_OVERLONG_PEM\"\n" +
 					"} component=bq\n" +
 					"level=info after_ok=1\n"
-				for _, step := range []int{0, 64} {
+				for _, step := range diagParityChunkSteps(len(overlongPEM), []int{0, 64}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 					writeDiagBoundaryChunks(t, &buf, overlongPEM, step)
@@ -63643,6 +63853,7 @@ service:
 			})
 
 			t.Run("item3_closed_gt4kb_logfmt_container_continues_trailing_fields", func(t *testing.T) {
+				t.Parallel()
 				big5k := `{"big":"` + strings.Repeat("A", 5000) + `"}`
 				assertParity(
 					t,
@@ -63674,9 +63885,10 @@ service:
 			})
 
 			t.Run("item4_deep_66k_nesting_no_uint16_overflow", func(t *testing.T) {
+				t.Parallel()
 				const depth66k = 65536
 				arr66k := `{"X-API-Key":` + strings.Repeat("[", depth66k) + "\n\"LEAK_ARR_66K\"\n" + strings.Repeat("]", depth66k) + "}\nlevel=info safe=1\n"
-				for _, step := range []int{0, 64} {
+				for _, step := range diagParityChunkSteps(len(arr66k), []int{0, 64}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 					writeDiagBoundaryChunks(t, &buf, arr66k, step)
@@ -63691,7 +63903,7 @@ service:
 				}
 
 				cont66k := "level=info token_json=" + strings.Repeat("{", depth66k) + "\n\"k2\":\"LEAK_CONT_66K\"\n" + strings.Repeat("}", depth66k) + " component=bq\n"
-				for _, step := range []int{0, 64} {
+				for _, step := range diagParityChunkSteps(len(cont66k), []int{0, 64}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 					writeDiagBoundaryChunks(t, &buf, cont66k, step)
@@ -63716,7 +63928,7 @@ service:
 					{name: "overlong_arr_265k", in: arrOverlong, leak: "LEAK_OV_ARR"},
 					{name: "overlong_cont_265k", in: contOverlong, leak: "LEAK_OV_CONT"},
 				} {
-					for _, step := range []int{0, 64} {
+					for _, step := range diagParityChunkSteps(len(ov.in), []int{0, 64}) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 						writeDiagBoundaryChunks(t, &buf, ov.in, step)
@@ -63729,6 +63941,7 @@ service:
 			})
 
 			t.Run("item5_escaped_json_array_scalar_escaped_ws_terminator", func(t *testing.T) {
+				t.Parallel()
 				assertParity(
 					t,
 					"null_followed_by_escaped_newline",
@@ -63750,6 +63963,7 @@ service:
 			})
 
 			t.Run("item6_escaped_json_pretty_ws_after_colon_and_roll_end", func(t *testing.T) {
+				t.Parallel()
 				assertParity(
 					t,
 					"escaped_secret_array_escaped_nl_after_colon",
@@ -63779,7 +63993,7 @@ service:
 				)
 				big265 := strings.Repeat("A", 265*1024)
 				ovNested := `{"log":"{\"X-API-Key\":[\"` + big265 + `\",{\"nested_api_key\":\n  [\"SECRET_OVERLONG_NEST_ESC_WS\"]}]}"}` + "\nlevel=info ok=1\n"
-				for _, step := range []int{0, 64} {
+				for _, step := range diagParityChunkSteps(len(ovNested), []int{0, 64}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 					writeDiagBoundaryChunks(t, &buf, ovNested, step)
@@ -63791,6 +64005,7 @@ service:
 			})
 
 			t.Run("item7_multiline_json_bearer_newline_before_first_token", func(t *testing.T) {
+				t.Parallel()
 				assertParity(
 					t,
 					"v4a_short_plain_json_non_indented_line3",
@@ -63864,7 +64079,7 @@ service:
 						if strings.Contains(direct, ov.leak) || !strings.Contains(direct, "level=info ok=1") {
 							t.Fatalf("%s direct failed: %q", ov.name, direct)
 						}
-						for _, step := range []int{0, 64} {
+						for _, step := range diagParityChunkSteps(len(ov.input), []int{0, 64}) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, ov.input, step)
@@ -63878,13 +64093,14 @@ service:
 			})
 
 			t.Run("item8_inner_token_json_inside_quoted_secret_or_array", func(t *testing.T) {
+				t.Parallel()
 				big265 := strings.Repeat("A", 265*1024)
 				p32 := "{\"X-API-Key\":[\n  \"" + big265 + "\",\n  \"prefix token_json={\",\n  \"x}\",\n  \"LEAKED_AFTER_OVERLONG_EXITCONT\"\n]}\nlevel=info safe=1\n"
 				directP32 := sanitizeCollectorDiagnosticsWithExporterID(p32, nil, nil)
 				if strings.Contains(directP32, "LEAKED_AFTER_OVERLONG_EXITCONT") || !strings.Contains(directP32, "level=info safe=1") {
 					t.Fatalf("p3_2 direct failed: %q", directP32)
 				}
-				for _, step := range []int{0, 64} {
+				for _, step := range diagParityChunkSteps(len(p32), []int{0, 64}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 					writeDiagBoundaryChunks(t, &buf, p32, step)
@@ -63924,13 +64140,14 @@ service:
 			})
 
 			t.Run("item9_overlong_secret_array_stray_close_bracket_in_obj", func(t *testing.T) {
+				t.Parallel()
 				big265 := strings.Repeat("A", 265*1024)
 				v2f := `{"X-API-Key":[{"note":"` + big265 + "\" ]\n" + `,"k":"ok"},"LEAK_ON_MALFORMED_BRACKET"]}` + "\nlevel=info ok=1\n"
 				direct := sanitizeCollectorDiagnosticsWithExporterID(v2f, nil, nil)
 				if strings.Contains(direct, "LEAK_ON_MALFORMED_BRACKET") || !strings.Contains(direct, `,"k":"ok"`) || !strings.Contains(direct, "level=info ok=1") {
 					t.Fatalf("v2f direct failed: %q", direct)
 				}
-				for _, step := range []int{0, 64} {
+				for _, step := range diagParityChunkSteps(len(v2f), []int{0, 64}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 					writeDiagBoundaryChunks(t, &buf, v2f, step)
@@ -63983,6 +64200,7 @@ service:
 			})
 
 			t.Run("item11_escaped_array_before_plain_array_same_line", func(t *testing.T) {
+				t.Parallel()
 				assertParity(
 					t,
 					"escaped_then_plain_array_then_open_password",
@@ -63995,6 +64213,7 @@ service:
 			})
 
 			t.Run("item12_overlong_stale_auth_unicode_escape_mode", func(t *testing.T) {
+				t.Parallel()
 				big265 := strings.Repeat("A", 265*1024)
 				for _, tc := range []struct {
 					name  string
@@ -64019,7 +64238,7 @@ service:
 						if (tc.leak != "" && strings.Contains(direct, tc.leak)) || !strings.Contains(direct, tc.keep) {
 							t.Fatalf("%s direct failed: %q", tc.name, direct)
 						}
-						for _, step := range []int{0, 64} {
+						for _, step := range diagParityChunkSteps(len(tc.input), []int{0, 64}) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -64033,6 +64252,7 @@ service:
 			})
 
 			t.Run("item13_scram_plus_and_colon_http_auth_headers", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					line      string
@@ -64091,6 +64311,7 @@ service:
 
 		t.Run("13_s4_review_regressions", func(t *testing.T) {
 			t.Run("item1_overlong_tracker_no_false_cred_container", func(t *testing.T) {
+				t.Parallel()
 				big265 := strings.Repeat("a", 265*1024)
 				for _, tc := range []struct {
 					name  string
@@ -64127,7 +64348,7 @@ service:
 								t.Fatalf("%s direct missing %q:\n%s", tc.name, req, direct)
 							}
 						}
-						for _, step := range []int{0, 64} {
+						for _, step := range diagParityChunkSteps(len(tc.input), []int{0, 64}) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -64163,6 +64384,7 @@ service:
 			})
 
 			t.Run("item2_unclosed_entry_auth_quote_standalone_creds", func(t *testing.T) {
+				t.Parallel()
 				assertParity(
 					t,
 					"unclosed_auth_quote_line_redacts_password_and_basic_before_fresh_record",
@@ -64184,6 +64406,7 @@ service:
 			})
 
 			t.Run("item3_secret_array_inner_envelope_and_nested_masks", func(t *testing.T) {
+				t.Parallel()
 				assertParity(
 					t,
 					"unredacted_array_obj_sibling_with_nested_token_json_preserves_outer_array_exit",
@@ -64214,6 +64437,7 @@ service:
 			})
 
 			t.Run("item4_pend_auth_quote_multiline_recovery", func(t *testing.T) {
+				t.Parallel()
 				extraML := []string{"ML_S4_PART1\nML_S4_PART2"}
 				assertParity(
 					t,
@@ -64236,6 +64460,7 @@ service:
 			})
 
 			t.Run("item6_http_auth_schemes_escaped_quotes_and_prose_bounds", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					line      string
@@ -64292,6 +64517,7 @@ service:
 			})
 
 			t.Run("item7_single_line_escaped_nl_json_bearer", func(t *testing.T) {
+				t.Parallel()
 				assertParity(
 					t,
 					"plain_json_bearer_escaped_nl_token",
@@ -64340,6 +64566,7 @@ service:
 			})
 
 			t.Run("item8_14_15_pem_inside_open_auth_quote_and_overlong", func(t *testing.T) {
+				t.Parallel()
 				checkDirectAndStreamPEM := func(t *testing.T, name, in, wantDirect string, forbidden, requiredStream []string) {
 					t.Helper()
 					direct := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(in, nil, nil))
@@ -64351,7 +64578,7 @@ service:
 							t.Fatalf("%s direct leaked %q:\n%s", name, bad, direct)
 						}
 					}
-					for _, step := range []int{0, 1, 64} {
+					for _, step := range diagParityChunkSteps(len(in), []int{0, 1, 64}) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 						writeDiagBoundaryChunks(t, &buf, in, step)
@@ -64406,7 +64633,7 @@ service:
 					"  SECRET_OVERLONG_LOGFMT_AUTH\n" +
 					`\"}" component=bq` + "\n" +
 					"level=info ok=1\n"
-				for _, step := range []int{0, 64} {
+				for _, step := range diagParityChunkSteps(len(overlongLogfmtAuth), []int{0, 64}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 					writeDiagBoundaryChunks(t, &buf, overlongLogfmtAuth, step)
@@ -64423,6 +64650,7 @@ service:
 			})
 
 			t.Run("item9_case_c_cred_container_tail_with_token_json", func(t *testing.T) {
+				t.Parallel()
 				in := "level=info credentials={\n" +
 					"  \"k\": \"V1\"\n" +
 					`} {"api_key":"INNER_VAL token_json={","tail":"SAFE_TAIL"}` + "\n" +
@@ -64452,6 +64680,7 @@ service:
 			})
 
 			t.Run("item10_comma_separated_logfmt_and_step11", func(t *testing.T) {
+				t.Parallel()
 				cases := []struct {
 					name      string
 					in        string
@@ -64491,6 +64720,7 @@ service:
 			})
 
 			t.Run("item11_overlong_escaped_bearer_newlines", func(t *testing.T) {
+				t.Parallel()
 				big265 := strings.Repeat("C", 265*1024)
 				for _, tc := range []struct {
 					name  string
@@ -64516,7 +64746,7 @@ service:
 						if strings.Contains(direct, tc.leak) || !strings.Contains(direct, tc.keep) {
 							t.Fatalf("%s direct failed:\n%s", tc.name, direct)
 						}
-						for _, step := range []int{0, 64} {
+						for _, step := range diagParityChunkSteps(len(tc.input), []int{0, 64}) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -64530,6 +64760,7 @@ service:
 			})
 
 			t.Run("item12_errno_colon_path_safety_and_stripping", func(t *testing.T) {
+				t.Parallel()
 				assertParity(
 					t,
 					"nested_errno_without_inner_path_strips_at_first_errno",
@@ -64614,6 +64845,7 @@ service:
 
 		t.Run("14_s5_review_regressions", func(t *testing.T) {
 			t.Run("item1_active_pending_fold_overlap_no_panic_and_parity", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name  string
 					input string
@@ -64646,7 +64878,7 @@ service:
 								t.Fatalf("%s direct leaked %q:\n%s", tc.name, bad, direct)
 							}
 						}
-						for _, step := range []int{0, 1, 7, 11, 64} {
+						for _, step := range diagParityChunkSteps(len(tc.input), []int{0, 1, 7, 11, 64}) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -64665,6 +64897,7 @@ service:
 			})
 
 			t.Run("item2_overlong_pem_inside_cred_container_retains_container", func(t *testing.T) {
+				t.Parallel()
 				big258 := strings.Repeat("a", 258*1024)
 				for _, tc := range []struct {
 					name      string
@@ -64694,7 +64927,7 @@ service:
 						if strings.Contains(direct, tc.leak) || !strings.Contains(direct, tc.keep) {
 							t.Fatalf("%s direct failed (leak=%v keep=%v):\n%s", tc.name, strings.Contains(direct, tc.leak), strings.Contains(direct, tc.keep), direct)
 						}
-						for _, step := range tc.steps {
+						for _, step := range diagParityChunkSteps(len(tc.input), tc.steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -64721,6 +64954,7 @@ service:
 			})
 
 			t.Run("item3_multiline_secret_auth_defer_closes_on_passthrough_line", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					mlSecrets []string
@@ -64765,7 +64999,7 @@ service:
 								t.Fatalf("%s direct leaked %q:\n%s", tc.name, bad, direct)
 							}
 						}
-						for _, step := range []int{0, 1, 7, 11, 64} {
+						for _, step := range diagParityChunkSteps(len(tc.input), []int{0, 1, 7, 11, 64}) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.mlSecrets...)
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -64781,6 +65015,7 @@ service:
 			})
 
 			t.Run("item4_pre_pem_auth_quote_defers_and_reopened_bearer_tail", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name  string
 					input string
@@ -64814,7 +65049,7 @@ service:
 								t.Fatalf("%s direct leaked %q:\n%s", tc.name, bad, direct)
 							}
 						}
-						for _, step := range []int{0, 1, 7, 11, 64} {
+						for _, step := range diagParityChunkSteps(len(tc.input), []int{0, 1, 7, 11, 64}) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -64830,6 +65065,7 @@ service:
 			})
 
 			t.Run("item5_colon_http_auth_scheme_edge_cases_and_prose_preservation", func(t *testing.T) {
+				t.Parallel()
 				checkHTTPAuthParity := func(name, input string, forbidden, required []string, wantExact string) {
 					t.Helper()
 					t.Run(name, func(t *testing.T) {
@@ -64847,7 +65083,7 @@ service:
 						if wantExact != "" && direct != wantExact {
 							t.Fatalf("%s direct mismatch:\ngot:\n%s\nwant:\n%s", name, direct, wantExact)
 						}
-						for _, step := range []int{0, 1, 7, 11, 64} {
+						for _, step := range diagParityChunkSteps(len(input), []int{0, 1, 7, 11, 64}) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, input, step)
@@ -64910,6 +65146,7 @@ service:
 			})
 
 			t.Run("item6_json_token_json_false_container_and_non_cred_brace_recovery", func(t *testing.T) {
+				t.Parallel()
 				big258 := strings.Repeat("a", 258*1024)
 				for _, tc := range []struct {
 					name  string
@@ -64986,7 +65223,7 @@ service:
 								t.Fatalf("%s direct missing %q:\n%s", tc.name, req, direct)
 							}
 						}
-						for _, step := range tc.steps {
+						for _, step := range diagParityChunkSteps(len(tc.input), tc.steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -65090,12 +65327,13 @@ service:
 
 		t.Run("15_s6_review_regressions", func(t *testing.T) {
 			t.Run("p1_1_repeated_path_errno_colons_preserves_semantics", func(t *testing.T) {
+				t.Parallel()
 				in := "credentials: " + strings.Repeat("open /etc/secret.json: permission denied: ", 12) + "done\n"
 				direct := sanitizeCollectorDiagnosticsWithExporterID(in, nil, nil)
 				if strings.Contains(direct, "/etc/secret.json") || !strings.Contains(direct, "[REDACTED]: permission denied") {
 					t.Fatalf("direct path errno redaction mismatch:\n%s", direct)
 				}
-				for _, step := range []int{0, 1, 7, 11, 64} {
+				for _, step := range diagParityChunkSteps(len(in), []int{0, 1, 7, 11, 64}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 					writeDiagBoundaryChunks(t, &buf, in, step)
@@ -65106,6 +65344,7 @@ service:
 			})
 
 			t.Run("p1_2_json_arrays_containers_and_multiline_strings", func(t *testing.T) {
+				t.Parallel()
 				big260 := strings.Repeat("z", 260*1024)
 				for _, tc := range []struct {
 					name        string
@@ -65218,7 +65457,7 @@ service:
 								}
 							}
 						}
-						for _, step := range tc.steps {
+						for _, step := range diagParityChunkSteps(len(tc.input), tc.steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.mlSecrets...)
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -65262,6 +65501,7 @@ service:
 			})
 
 			t.Run("p1_3_pre_pem_folded_bearer_and_pem_marker_preservation", func(t *testing.T) {
+				t.Parallel()
 				pemBody70KLines := strings.Repeat("MIIE_BASE64_SECRET_LINE_0123456789ABCDEF0123456789ABCDEF0123456789\n", 1100)
 				pemBody70KSingle := strings.Repeat("K", 70*1024)
 				for _, tc := range []struct {
@@ -65366,7 +65606,7 @@ service:
 							}
 						}
 						keepCheck(direct, "direct", true)
-						for _, step := range tc.steps {
+						for _, step := range diagParityChunkSteps(len(tc.input), tc.steps) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.mlSecrets...)
 							writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -65495,6 +65735,7 @@ service:
 			}
 
 			t.Run("p1_1_pre_pem_auth_defer_raw_clean_sync_and_cap", func(t *testing.T) {
+				t.Parallel()
 				pemBody70KLines := strings.Repeat("MIIE_BASE64_SECRET_LINE_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/\n", 1120)
 				inLarge := "prefix ML_A\nML_B done\n" +
 					"{\"Authorization\":\"Bearer \n" +
@@ -65553,6 +65794,7 @@ service:
 			})
 
 			t.Run("p1_2_overflow_materialization_defer_auth_token_sync", func(t *testing.T) {
+				t.Parallel()
 				var padBuilder strings.Builder
 				for range 1418 {
 					padBuilder.WriteString("level=info msg=safe_pad_line_for_buffer_limit\n")
@@ -65621,6 +65863,7 @@ service:
 			})
 
 			t.Run("p1_3_nested_non_cred_objects_inside_secret_array", func(t *testing.T) {
+				t.Parallel()
 				for _, tc := range []struct {
 					name      string
 					input     string
@@ -65659,6 +65902,7 @@ service:
 			})
 
 			t.Run("p1_4_non_cred_json_across_auth_overlong_escaped_key_and_logfmt", func(t *testing.T) {
+				t.Parallel()
 				big265 := strings.Repeat("A", 265*1024)
 				longNonCredKey := strings.Repeat("k", 600)
 				for _, tc := range []struct {
@@ -65753,7 +65997,7 @@ service:
 					}
 
 					escKeyStreamIn := "{\"pad\":\"" + big265 + "\",\"a\\\"note\":\"LINE1_ESC_KEY_VAL\n  token_json={secret=SEC_INSIDE_ESC_KEY_MUST_REDACT}\n\",\"note\":\"line1\n  token_json={\",\"note2\":\"safe\"}\n"
-					for _, step := range steps {
+					for _, step := range diagParityChunkSteps(len(escKeyStreamIn), steps) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 						writeDiagBoundaryChunks(t, &buf, escKeyStreamIn, step)
@@ -65779,6 +66023,7 @@ service:
 			})
 
 			t.Run("p1_5_two_line_folded_bearer_before_pem", func(t *testing.T) {
+				t.Parallel()
 				pem36 := "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKcw"
 				for _, tc := range []struct {
 					name           string
@@ -65906,6 +66151,7 @@ service:
 			})
 
 			t.Run("p2_7_redacted_marker_json_delimiters_and_digest_quote_bs", func(t *testing.T) {
+				t.Parallel()
 				if end, ok := scanLikelyJSONContainerPrefixEnd(`{"k":[REDACTED]}`, 0, nil, nil); !ok || end != len(`{"k":[REDACTED]}`) {
 					t.Fatalf("scanLikelyJSONContainerPrefixEnd failed on object closing brace after [REDACTED]: end=%d ok=%v", end, ok)
 				}
@@ -66000,6 +66246,7 @@ service:
 			}
 
 			t.Run("overlong_leading_open_brace_does_not_suppress_tail", func(t *testing.T) {
+				t.Parallel()
 				overlongPrefix := `{"a":"` + strings.Repeat("x", collectorMaxPendingDiagLineBytes+4096) + `"}`
 				inSameLine := overlongPrefix + ` "api_key":"OVERLONG_BRACE_SAMELINE_SEC"` + "\n" + `{"api_key":"OVERLONG_BRACE_NEXTLINE_SEC"}` + "\n"
 				assertAllModes(
@@ -66025,6 +66272,7 @@ service:
 			})
 
 			t.Run("non_cred_already_scanned_and_fresh_record_masks", func(t *testing.T) {
+				t.Parallel()
 				assertAllModes(
 					t,
 					"multiline_under_credentials_container",
@@ -66055,6 +66303,7 @@ service:
 			})
 
 			t.Run("bearer_short_fold_with_pem_on_resolving_line", func(t *testing.T) {
+				t.Parallel()
 				if !doesLineResolveBearerShortFold("  efgh -----BEGIN PRIVATE KEY-----BODY-----END PRIVATE KEY-----", 4, true) {
 					t.Fatalf("expected short token before inline PEM to resolve explicit Bearer fold")
 				}
@@ -66084,6 +66333,7 @@ service:
 			})
 
 			t.Run("escaped_wrapper_pem_preserves_non_cred_and_tail_exit", func(t *testing.T) {
+				t.Parallel()
 				assertAllModes(
 					t,
 					"escaped_json_wrapper_multiline_pem_keeps_non_cred",
@@ -66194,6 +66444,7 @@ service:
 			})
 
 			t.Run("cr_whitespace_in_non_cred_json", func(t *testing.T) {
+				t.Parallel()
 				assertAllModes(
 					t,
 					"cr_after_bool_scalar_preserves_note",
@@ -66224,6 +66475,7 @@ service:
 			})
 
 			t.Run("logfmt_literal_redacted_string_parity", func(t *testing.T) {
+				t.Parallel()
 				assertAllModes(
 					t,
 					"literal_redacted_note_before_multiline_api_key",
@@ -66245,6 +66497,7 @@ service:
 			})
 
 			t.Run("explicit_folded_bearer_close_quote_and_pem", func(t *testing.T) {
+				t.Parallel()
 				assertAllModes(
 					t,
 					"explicit_folded_bearer_two_short_segments_newline",
@@ -66338,6 +66591,7 @@ service:
 			})
 
 			t.Run("digest_doubly_escaped_five_backslash_quote_guard", func(t *testing.T) {
+				t.Parallel()
 				in := `msg="{\"err\":\"Authorization: Digest realm=\\\"a\\\\\" not_a_param\\\", nonce=\\\"NONCE_AFTER_5BS\\\"\"}" component=bq` + "\n"
 				assertAllModes(
 					t,
@@ -66393,6 +66647,7 @@ service:
 			}
 
 			t.Run("non_cred_blocked_inside_redacted_spans", func(t *testing.T) {
+				t.Parallel()
 				inEscCred := `"{\"access_token\":\" {inner_tok_part1` + "\n" + `\"}\",\"note\":\"ok\"}"` + "\n" + `token_json={"k":"AFTER_ESC_CRED_BRACE_SEC"}` + "\n"
 				assertAllModes(
 					t,
@@ -66505,6 +66760,7 @@ service:
 			})
 
 			t.Run("multiline_quoted_and_auth_close_at_eol", func(t *testing.T) {
+				t.Parallel()
 				inPlainCloseEOL := "{\"api_key\":\"part1\npart2\"\n,\"note\":\"a=b\n  token_json={\"}\n"
 				assertAllModes(
 					t,
@@ -66611,6 +66867,7 @@ service:
 			})
 
 			t.Run("overlong_explicit_folded_short_bearer_all_disproofs", func(t *testing.T) {
+				t.Parallel()
 				overlongPad := strings.Repeat("p", collectorMaxPendingDiagLineBytes+4096)
 				overlongWS := strings.Repeat(" ", 512) + "\t   "
 
@@ -66716,7 +66973,7 @@ service:
 				if !strings.Contains(directNonClose, "safe_next=keep_me") || !strings.Contains(directNonClose, `  e\"`) {
 					t.Fatalf("non_closing_esc_overlong direct unexpectedly altered trailing prose:\n%s", directNonClose)
 				}
-				for _, step := range []int{0, 1, 64} {
+				for _, step := range diagParityChunkSteps(len(inNonClosingEsc), []int{0, 1, 64}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 					writeDiagBoundaryChunks(t, &buf, inNonClosingEsc, step)
@@ -66728,6 +66985,7 @@ service:
 			})
 
 			t.Run("nested_secret_array_colon_newline_and_escaped_ws", func(t *testing.T) {
+				t.Parallel()
 				inSameColonNL := `{"api_key":[{"nested_api_key":` + "\n" + `[` + "\n" + `"NESTED_COLON_NL_SEC"` + "\n" + `]` + "\n" + `}]}` + "\n"
 				assertAllModes(
 					t,
@@ -66791,6 +67049,7 @@ service:
 			})
 
 			t.Run("explicit_folded_bearer_close_quote_trailer_hardening", func(t *testing.T) {
+				t.Parallel()
 				if hasExplicitFoldedBearerCloseQuoteTrailer(`  cd\" safe_next=keep_me`, 4) {
 					t.Fatalf("odd backslash quote followed by prose must not qualify as explicit Bearer close-quote")
 				}
@@ -66887,6 +67146,7 @@ service:
 			}
 
 			t.Run("overlong_explicit_folded_bearer_boundary_completion", func(t *testing.T) {
+				t.Parallel()
 				overlongPad := strings.Repeat("p", collectorMaxPendingDiagLineBytes+4096)
 
 				for _, tc := range []struct {
@@ -66959,7 +67219,7 @@ service:
 						if !strings.Contains(direct, "  cd\n") {
 							t.Fatalf("%s expected direct mode to preserve deferred short continuation, got:\n%s", tc.name, direct)
 						}
-						for _, step := range []int{0, 1, 7, 64} {
+						for _, step := range diagParityChunkSteps(len(in), []int{0, 1, 7, 64}) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, in, step)
@@ -66998,6 +67258,7 @@ service:
 			})
 
 			t.Run("overlong_non_cred_suppressed_in_cred_path_auth_literal_exporter", func(t *testing.T) {
+				t.Parallel()
 				overlongPad := strings.Repeat("p", collectorMaxPendingDiagLineBytes+4096)
 
 				assertAllModes(
@@ -67209,6 +67470,7 @@ service:
 			})
 
 			t.Run("active_non_cred_json_respects_blocked_masks", func(t *testing.T) {
+				t.Parallel()
 				inStrNoNL := "{\"note\":\n\"LIT_UNCLOSED_STR\npassword=ACTIVE_NONCRED_PENDING_PW"
 				assertAllModes(
 					t,
@@ -67281,6 +67543,7 @@ service:
 			})
 
 			t.Run("overlong_secret_array_keys_gt_512_bytes", func(t *testing.T) {
+				t.Parallel()
 				for _, key := range []string{
 					"",
 					"api_key",
@@ -67412,6 +67675,7 @@ service:
 			})
 
 			t.Run("midline_cred_container_exit_direct_streaming_parity", func(t *testing.T) {
+				t.Parallel()
 				assertExactParity(
 					t,
 					"exit_then_noncred_json_note_with_token_json",
@@ -67464,6 +67728,7 @@ service:
 			})
 
 			t.Run("escaped_secret_array_bare_close_non_cred_parity", func(t *testing.T) {
+				t.Parallel()
 				assertExactParity(
 					t,
 					"escaped_json_secret_array_bare_close_preserves_outer_non_cred_note",
@@ -67487,6 +67752,7 @@ service:
 		})
 
 		t.Run("20_s11_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			steps := []int{0, 1, 7, 64}
 			overlongPad := strings.Repeat("p", collectorMaxPendingDiagLineBytes+4096)
 
@@ -68181,6 +68447,7 @@ service:
 		})
 
 		t.Run("21_s12_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			overlongPad := strings.Repeat("a", collectorMaxPendingDiagLineBytes+2048)
 
 			assertAllModes := func(t *testing.T, name, input string, secrets []string, exporter string, mustNotContain, directMustContain, streamMustContain []string) {
@@ -68248,7 +68515,7 @@ service:
 				)
 				t.Run("plain_pending_colon_inner_secret_no_spurious_line3_redaction", func(t *testing.T) {
 					input := `{"pad":"` + overlongPad + `","api_key":` + "\n" + `"prefix \"password\":\"unclosed" "note":"KEEP_LINE2_NOTE` + "\n" + `KEEP_LINE3_BENIGN"}` + "\n"
-					for _, step := range []int{0, 64, 7} {
+					for _, step := range diagParityChunkSteps(len(input), []int{0, 64, 7}) {
 						var buf boundedDiagBuffer
 						writeDiagBoundaryChunks(t, &buf, input, step)
 						stream := buf.String()
@@ -68864,6 +69131,7 @@ service:
 		})
 
 		t.Run("22_s14_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			overlongPad := strings.Repeat("a", collectorMaxPendingDiagLineBytes+2048)
 
 			assertAllModes := func(t *testing.T, name, input string, secrets []string, exporter string, mustNotContain, directMustContain, streamMustContain []string) {
@@ -69230,6 +69498,7 @@ service:
 		})
 
 		t.Run("23_s15_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			overlongPad := strings.Repeat("a", collectorMaxPendingDiagLineBytes+2048)
 
 			assertAllModes := func(t *testing.T, name, input string, secrets []string, exporter string, mustNotContain, directMustContain, streamMustContain []string) {
@@ -69322,7 +69591,7 @@ service:
 					t.Helper()
 					assertAllModes(t, name, input, nil, "", mustNotContain, want, want)
 					t.Run(name+"_retained_clean_during_write", func(t *testing.T) {
-						for _, step := range []int{0, 1, 7, 64} {
+						for _, step := range diagParityChunkSteps(len(input), []int{0, 1, 7, 64}) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, input, step)
@@ -69537,7 +69806,7 @@ service:
 				)
 				t.Run("literal_bearer_secret_still_disarms_overlong_pending", func(t *testing.T) {
 					input := "pad=" + overlongPad + " foo: Bearer \n  KEEP_AFTER_DISARMED_BEARER\n"
-					for _, step := range []int{0, 64, 7} {
+					for _, step := range diagParityChunkSteps(len(input), []int{0, 64, 7}) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "Bearer ")
 						writeDiagBoundaryChunks(t, &buf, input, step)
@@ -69584,6 +69853,7 @@ service:
 		})
 
 		t.Run("24_s16_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			overlongPad := strings.Repeat("a", collectorMaxPendingDiagLineBytes+2048)
 			assertParity := func(t *testing.T, name, payload string, extraSecrets []string, steps []int, forbidden, preservedDirect, preservedStream []string) {
 				t.Helper()
@@ -69988,6 +70258,7 @@ service:
 		})
 
 		t.Run("25_s17_review_regressions", func(t *testing.T) {
+			t.Parallel()
 			overlongPad := strings.Repeat("a", collectorMaxPendingDiagLineBytes+2048)
 			assertParity := func(t *testing.T, name, payload string, extraSecrets []string, steps []int, forbidden, preservedDirect, preservedStream []string) {
 				t.Helper()
@@ -70853,6 +71124,7 @@ func TestCollectorIssue204FollowUps(t *testing.T) {
 	}
 
 	t.Run("itemA_padded_basic_delimiters", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name      string
 			input     string
@@ -70913,6 +71185,7 @@ func TestCollectorIssue204FollowUps(t *testing.T) {
 	})
 
 	t.Run("itemB_and_2_wrapped_errno_tails", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name      string
 			input     string
@@ -70985,6 +71258,7 @@ func TestCollectorIssue204FollowUps(t *testing.T) {
 	})
 
 	t.Run("itemC_auth_header_prefix_and_multiline_array", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name      string
 			input     string
@@ -71107,6 +71381,7 @@ func TestCollectorIssue204FollowUps(t *testing.T) {
 	})
 
 	t.Run("item5_normalized_secret_keys_and_object_values", func(t *testing.T) {
+		t.Parallel()
 		overlongPad := strings.Repeat("p", collectorMaxPendingDiagLineBytes+2048)
 		for _, tc := range []struct {
 			name      string
@@ -71156,6 +71431,7 @@ func TestCollectorIssue204FollowUps(t *testing.T) {
 	})
 
 	t.Run("item6_unknown_auth_schemes_and_digest_params", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name      string
 			input     string
@@ -71198,6 +71474,7 @@ func TestCollectorIssue204FollowUps(t *testing.T) {
 	})
 
 	t.Run("item7_standalone_data_uri_and_iap_jwt_header", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name      string
 			input     string
@@ -71222,6 +71499,7 @@ func TestCollectorIssue204FollowUps(t *testing.T) {
 	})
 
 	t.Run("item8_over_redaction_leftovers", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name      string
 			input     string
@@ -71334,6 +71612,7 @@ func TestCollectorIssue204FollowUps(t *testing.T) {
 		})
 
 		t.Run("p1_2_camel_compound_and_oauth2_key_matcher", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				input     string
@@ -71388,6 +71667,7 @@ func TestCollectorIssue204FollowUps(t *testing.T) {
 		})
 
 		t.Run("p1_3_case_insensitive_header_auth_and_overlong_pending_colon", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				input     string
@@ -71418,6 +71698,7 @@ func TestCollectorIssue204FollowUps(t *testing.T) {
 		})
 
 		t.Run("p1_4_auth_object_containers_and_secret_obj_array_obj", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				input     string
@@ -71448,6 +71729,7 @@ func TestCollectorIssue204FollowUps(t *testing.T) {
 		})
 
 		t.Run("p2_1_iap_header_idempotency_exact", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name string
 				in   string
@@ -71473,7 +71755,7 @@ func TestCollectorIssue204FollowUps(t *testing.T) {
 					if doubleDirect != tc.want {
 						t.Fatalf("double-sanitized IAP header = %q, want %q", doubleDirect, tc.want)
 					}
-					for _, step := range []int{0, 1, 7, 64, 4096} {
+					for _, step := range diagParityChunkSteps(len(tc.in), []int{0, 1, 7, 64, 4096}) {
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 						writeDiagBoundaryChunks(t, &buf, tc.in, step)
@@ -71487,6 +71769,7 @@ func TestCollectorIssue204FollowUps(t *testing.T) {
 		})
 
 		t.Run("p2_2_hawk_mac_googlelogin_sharedkey_and_proxy_prose", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				input     string
@@ -71517,6 +71800,7 @@ func TestCollectorIssue204FollowUps(t *testing.T) {
 		})
 
 		t.Run("p2_3_telemetry_exemption_and_llm_tokens", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name      string
 				input     string
@@ -71541,6 +71825,7 @@ func TestCollectorIssue204FollowUps(t *testing.T) {
 		})
 
 		t.Run("final_review_followups", func(t *testing.T) {
+			t.Parallel()
 			t.Run("p1_1_standalone_client_id_preserved_and_prefixed_json_redacted", func(t *testing.T) {
 				assertParity(
 					t,
@@ -71610,7 +71895,7 @@ func TestCollectorIssue204FollowUps(t *testing.T) {
 						if direct != tc.want {
 							t.Fatalf("direct = %q, want %q", direct, tc.want)
 						}
-						for _, step := range []int{0, 1, 7, 64, 4096} {
+						for _, step := range diagParityChunkSteps(len(tc.in), []int{0, 1, 7, 64, 4096}) {
 							var buf boundedDiagBuffer
 							buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 							writeDiagBoundaryChunks(t, &buf, tc.in, step)
@@ -71647,7 +71932,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			if doubleDirect != want {
 				t.Fatalf("double-sanitized direct = %q, want %q", doubleDirect, want)
 			}
-			for _, step := range []int{0, 1, 7, 64, 4096} {
+			for _, step := range diagParityChunkSteps(len(input), []int{0, 1, 7, 64, 4096}) {
 				var buf boundedDiagBuffer
 				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 				writeDiagBoundaryChunks(t, &buf, input, step)
@@ -71659,6 +71944,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	}
 
 	t.Run("item1_empty_iap_assertion_framing", func(t *testing.T) {
+		t.Parallel()
 		assertExactParity(
 			t,
 			"json_empty_iap_assertion_valid_json",
@@ -71704,6 +71990,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("item2_standalone_auth_decision_preserves_response", func(t *testing.T) {
+		t.Parallel()
 		for _, status := range []string{
 			"denied", "none", "failed", "allowed", "granted", "required",
 			"missing", "invalid", "expired", "ok", "rejected", "unauthorized",
@@ -71737,6 +72024,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("item3_preserve_errno_with_unsafe_and_context_tails", func(t *testing.T) {
+		t.Parallel()
 		assertExactParity(
 			t,
 			"context_deadline_exceeded_preserved",
@@ -71864,6 +72152,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("item6_pin_unpinned_errno_allowlist_and_semicolon_break", func(t *testing.T) {
+		t.Parallel()
 		assertExactParity(
 			t,
 			"errno_tail_password_is_swordfish_logfmt",
@@ -71891,6 +72180,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("item7_iap_jwt_debug_exporter_slice_and_str", func(t *testing.T) {
+		t.Parallel()
 		assertExactParity(
 			t,
 			"iap_debug_slice_single_and_multi",
@@ -71912,6 +72202,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("item8_preexisting_shapes", func(t *testing.T) {
+		t.Parallel()
 		assertExactParity(
 			t,
 			"debug_exporter_str_slice_and_go_map_grpc_metadata",
@@ -71993,6 +72284,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("item9_unknown_scheme_prose_preserved", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name string
 			line string
@@ -72018,6 +72310,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("item10_data_volume_mounts_and_numeric_logfmt_tokens", func(t *testing.T) {
+		t.Parallel()
 		assertExactParity(
 			t,
 			"data_volume_mount_preserved",
@@ -72035,6 +72328,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("item12_folded_authorization_basic_direct_and_streaming_parity", func(t *testing.T) {
+		t.Parallel()
 		assertExactParity(
 			t,
 			"folded_authorization_basic",
@@ -72052,7 +72346,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 			if doubleDirect := sanitizeCollectorDiagnosticsWithExporterID(direct, nil, nil); doubleDirect != wantDirect {
 				t.Fatalf("double-sanitized direct = %q, want %q", doubleDirect, wantDirect)
 			}
-			for _, step := range []int{0, 1, 7, 64, 4096} {
+			for _, step := range diagParityChunkSteps(len(input), []int{0, 1, 7, 64, 4096}) {
 				var buf boundedDiagBuffer
 				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 				writeDiagBoundaryChunks(t, &buf, input, step)
@@ -72077,6 +72371,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 
 	t.Run("review_round2_regressions", func(t *testing.T) {
 		t.Run("unknown_scheme_credential_with_trailing_text", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"splunk_uuid_followed_by_prose",
@@ -72122,6 +72417,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("redacted_prefix_spoofing_in_http_auth_payload", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"colon_basic_redacted_spoof_dot_colon_underscore_backslash_and_b64",
@@ -72155,6 +72451,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("json_msg_kv_escapes_unclosed_spoof_containers_and_commas", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"json_msg_escaped_newline_before_password",
@@ -72214,6 +72511,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("go_map_authorization_with_embedded_redacted_bracket", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"go_map_authorization_embedded_redacted_before_basic",
@@ -72227,6 +72525,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("yaml_single_quote_placeholder_and_auth_key_variants", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"yaml_doubled_single_quote_escape",
@@ -72266,6 +72565,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("data_uri_bare_utf8_charset_vs_volume_mount", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"data_uri_utf8_redacted_and_volume_mount_preserved",
@@ -72346,6 +72646,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("authorization_decision_word_followed_by_credential", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"authorization_none_with_b64_payload_vs_response_kv",
@@ -72361,6 +72662,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("direct_colon_quoted_value_leading_space_or_colon", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"x_api_key_quoted_leading_space_and_colon_vs_empty_framing",
@@ -72383,6 +72685,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("issue_225_regressions", func(t *testing.T) {
+		t.Parallel()
 		t.Run("auth_array_unrecognized_first_param_fails_closed", func(t *testing.T) {
 			assertExactParity(
 				t,
@@ -72560,6 +72863,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("named_credentials_on_apikey_unknown_schemes_and_logfmt", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"apikey_and_unknown_scheme_single_param_eol",
@@ -72599,6 +72903,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("response_after_decision_word_limited_to_http_status_code", func(t *testing.T) {
+			t.Parallel()
 			const jwtTok = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig"
 			assertExactParity(
 				t,
@@ -72623,6 +72928,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("json_escaped_tab_inside_quoted_iap_assertion", func(t *testing.T) {
+			t.Parallel()
 			const jwtTok = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig"
 			assertExactParity(
 				t,
@@ -72641,6 +72947,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("apostrophe_before_closing_json_quote_does_not_swallow_record", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"lone_apostrophe_and_unclosed_single_quote_in_json",
@@ -72662,6 +72969,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("empty_direct_header_followed_by_non_allowlisted_logfmt_key", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"empty_direct_header_preserves_following_non_secret_logfmt_keys",
@@ -72685,6 +72993,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("bare_numeric_tokens_redacted_in_recovery_and_mfa_records", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"recovery_mfa_otp_backup_passcode_tokens_redacted_vs_telemetry_preserved",
@@ -72765,6 +73074,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("preexisting_dsn_semicolon_comma_json_backslash_and_str_digest_paren", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"dsn_userinfo_with_semicolon_and_comma",
@@ -72802,6 +73112,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("p1_1_url_query_fragment_userinfo_credentials_redacted", func(t *testing.T) {
+			t.Parallel()
 			const jwtTok = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig"
 			assertExactParity(
 				t,
@@ -72830,6 +73141,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("p1_2_multi_word_safe_status_prefix_with_trailing_credential", func(t *testing.T) {
+			t.Parallel()
 			const jwtTok = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig"
 			assertExactParity(
 				t,
@@ -72860,6 +73172,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("p1_3_short_hex_underscore_hyphen_tokens_after_prose_schemes", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"prose_scheme_short_hex_underscore_hyphen_redacted_vs_prose_preserved",
@@ -72881,6 +73194,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("p2_4_backup_tokens_plural_in_mfa_recovery_context", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"generated_backup_tokens_redacted",
@@ -72894,6 +73208,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 
 	t.Run("round3_review_regressions", func(t *testing.T) {
 		t.Run("blocking1_numeric_tokens_fail_closed_on_auth_verification_reset_and_ambiguous", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"auth_verification_reset_leading_zero_and_ambiguous_tokens_redacted",
@@ -72925,6 +73240,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("blocking2_webhook_capability_url_path_secrets_redacted", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"webhook_capability_urls_redacted_vs_public_verify_and_healthz_preserved",
@@ -73002,6 +73318,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("note_b_versioned_service_name_after_status_prose_preserved", func(t *testing.T) {
+			t.Parallel()
 			const jwtTok = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig"
 			assertExactParity(
 				t,
@@ -73018,6 +73335,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("note_c_errno_suffix_precedence_preserves_earliest_os_errno", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"permission_denied_before_retry_and_context_canceled_preserves_original_errno",
@@ -73033,6 +73351,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 
 	t.Run("round4_review_regressions", func(t *testing.T) {
 		t.Run("finding1_logfmt_and_colon_prose_scheme_hex_operands_redacted", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"proxy_and_client_hex_and_opaque_operands_redacted_vs_status_prose_preserved",
@@ -73064,6 +73383,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("finding2_quoted_params_on_non_digest_schemes", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"custom_and_apikey_quoted_param_lists_redacted_vs_decision_response_preserved",
@@ -73139,6 +73459,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("finding4_hooks_host_empty_path_and_subdomain_always_redacted", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"hooks_subdomains_and_empty_paths_redacted_vs_public_verify_preserved",
@@ -73178,6 +73499,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 
 	t.Run("round5_review_regressions", func(t *testing.T) {
 		t.Run("finding1_credential_lifecycle_and_strict_usage_counter_exemption", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"credential_lifecycle_words_win_and_generic_telemetry_or_remaining_rejected",
@@ -73217,6 +73539,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("finding2_explicit_auth_header_space_comma_and_single_params", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"explicit_auth_header_params_consumed_while_logfmt_decision_response_preserved",
@@ -73260,6 +73583,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller1_empty_authorization_blank_line_preserves_next_request_line", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"empty_auth_header_blank_line_does_not_swallow_http_request_line",
@@ -73281,6 +73605,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller2_proxy_connection_refused_ip_port_preserved", func(t *testing.T) {
+			t.Parallel()
 			const jwtTok = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig"
 			assertExactParity(
 				t,
@@ -73303,6 +73628,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller3_data_uri_empty_charset_param_redacted", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"data_uri_empty_charset_param_redacted_while_volume_mount_preserved",
@@ -73385,6 +73711,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("gate2_obs_fold_whitespace_vs_empty_blank_line", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"indented_obs_fold_whitespace_lines_preserve_pending_auth_while_empty_blank_clears",
@@ -73421,6 +73748,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("gate2_comma_multi_scheme_and_framing_named_auth_params", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"comma_separated_multi_scheme_and_comma_list_framing_params_redacted",
@@ -73484,6 +73812,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("gate2_bracketed_ipv6_bare_and_zero_word_proxy_endpoints", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"bracketed_ipv6_bare_and_port_preserved_while_trailing_secrets_redacted",
@@ -73505,6 +73834,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("gate2_oauth2_passkey_and_digit_to_upper_camelcase_tokens", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"oauth2_passkey_webauthn_and_digit_to_upper_splits_fail_closed",
@@ -73540,6 +73870,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("gate2_folded_header_overlong_scheme_not_sliced_mid_token", func(t *testing.T) {
+			t.Parallel()
 			longWord := strings.Repeat("a", 40)
 			assertExactParity(
 				t,
@@ -73556,6 +73887,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 
 	t.Run("round6_review_regressions", func(t *testing.T) {
 		t.Run("finding1_logfmt_authorization_scheme_params_parity", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"logfmt_authorization_consumes_scheme_params_while_preserving_decision_response_and_telemetry",
@@ -73585,6 +73917,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("finding2_numeric_tokens_oauth2_pin_validation_and_device_code", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"oauth2_pin_validation_and_device_code_fail_closed_over_rate_limit_remaining",
@@ -73612,6 +73945,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("finding3_unindented_folded_authorization_continuations", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"unindented_credential_continuations_redacted_while_http_request_and_headers_preserved",
@@ -73643,6 +73977,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller1_diagnostic_hostname_and_service_endpoints", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"diagnostic_hostname_port_preserved_in_proxy_refusal_while_secrets_and_known_schemes_redacted",
@@ -73680,6 +74015,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller2_unrelated_retry_count_not_swallowed", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"unrelated_retry_count_preserved_after_auth_params",
@@ -73695,6 +74031,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller3_quoted_list_empty_first_member_iap_assertion", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"quoted_and_unquoted_direct_colon_comma_lists_redacted_while_json_and_logfmt_preserved",
@@ -73758,6 +74095,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("round7_review_regressions", func(t *testing.T) {
+		t.Parallel()
 		t.Run("finding1_retained_uri_query_credentials_after_decision_response", func(t *testing.T) {
 			assertExactParity(
 				t,
@@ -73913,6 +74251,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 
 	t.Run("round8_review_regressions", func(t *testing.T) {
 		t.Run("finding1_oauth_code_query_and_fragment_in_retained_uris", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"oauth_code_masked_across_logfmt_json_msg_and_structured_json_while_non_secret_codes_preserved",
@@ -73940,6 +74279,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("finding2_explicit_pin_method_and_factor_veto_numeric_tokens", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"explicit_pin_method_amr_and_factor_veto_rate_limit_numeric_tokens_while_benign_pin_count_preserved",
@@ -73975,6 +74315,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller1_standalone_open_brace_and_x_api_key_trailing_logfmt", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"pretty_printed_json_open_brace_and_safe_trailing_logfmt_preserved_while_secrets_redacted",
@@ -74014,6 +74355,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller2_parenthesized_status_in_auth_refusal_prose", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"parenthesized_status_in_auth_prose_preserved_while_parenthesized_or_trailing_secrets_redacted",
@@ -74037,6 +74379,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller3_percent_encoded_query_and_fragment_param_names", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"percent_encoded_query_and_fragment_param_keys_masked_without_offset_drift",
@@ -74095,6 +74438,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("round9_review_regressions", func(t *testing.T) {
+		t.Parallel()
 		t.Run("finding1_token_validation_and_pin_lifecycle_veto_numeric_tokens", func(t *testing.T) {
 			assertExactParity(
 				t,
@@ -74282,6 +74626,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("round10_review_regressions", func(t *testing.T) {
+		t.Parallel()
 		slackHost := strings.Join([]string{"hooks", "slack", "com"}, ".")
 		slackSecretPath := strings.Join([]string{"", "services", "T00000000", "B00000000", strings.Repeat("X", 24)}, "/")
 		slackURL := "https://" + slackHost + slackSecretPath
@@ -74514,6 +74859,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 
 	t.Run("round11_review_regressions", func(t *testing.T) {
 		t.Run("finding1_influx_up_pair_with_long_username", func(t *testing.T) {
+			t.Parallel()
 			longUser := "monitoring-service-prod-01"
 			assertExactParity(
 				t,
@@ -74540,6 +74886,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("finding2_secret_key_as_basic_userinfo_username", func(t *testing.T) {
+			t.Parallel()
 			skKey := strings.Join([]string{"sk", "live", "998877665544332211"}, "_")
 			rkKey := strings.Join([]string{"rk", "live", "abcdef1234567890"}, "_")
 			ghPat := strings.Join([]string{"ghp", "AbCdEfGhIjKlMnOpQrStUvWxYz012345"}, "_")
@@ -74605,6 +74952,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("finding3_bracketed_form_query_parameters", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"bracketed_and_percent_encoded_bracket_form_params_redacted_while_benign_bracket_params_preserved",
@@ -74642,6 +74990,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("finding4_question_mark_inside_query_password", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"question_mark_and_unicode_u003f_inside_query_password_masked_while_nested_redirect_and_matrix_params_work",
@@ -74685,6 +75034,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("finding5_pin_retry_and_lockout_phrases_veto_numeric_tokens", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"pin_retry_lockout_throttle_phrases_override_rate_limit_while_prompt_usage_stays_preserved",
@@ -74745,6 +75095,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller_b_json_exponent_number_array_after_empty_api_key", func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				in   string
 				want bool
@@ -74786,6 +75137,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 
 	t.Run("round12_review_regressions", func(t *testing.T) {
 		t.Run("finding1_tokens_in_request_path_and_benign_webhook_status", func(t *testing.T) {
+			t.Parallel()
 			tgHost := strings.Join([]string{"api", "telegram", "org"}, ".")
 			tgBotSeg := "bot" + strings.Join([]string{"123456789", "AAH" + "SyntheticTokenValue1234567890abc"}, ":")
 			tgURL := "https://" + tgHost + "/" + tgBotSeg + "/getMe"
@@ -74870,6 +75222,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("finding2_postgresql_unix_socket_uris", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"postgresql_unix_socket_empty_host_and_percent_encoded_socket_passwords_masked",
@@ -74911,6 +75264,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("finding3_percent_encoded_login_redirect_tokens", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"percent_encoded_and_double_encoded_redirect_tokens_masked_while_benign_redirects_preserved",
@@ -74952,6 +75306,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller1_pin_comparison_failed_veto", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"pin_comparison_and_lookup_failed_veto_numeric_tokens_while_prompt_usage_preserved",
@@ -75018,6 +75373,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller3_component_api_server_preserved_while_real_api_key_redacted", func(t *testing.T) {
+			t.Parallel()
 			realAPIKey := strings.Join([]string{"api", "9f8e7d6c5b4a"}, "-")
 			assertExactParity(
 				t,
@@ -75036,6 +75392,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller4_semicolon_in_password_and_slash_influx_p_parity", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"semicolon_inside_password_and_slash_prefixed_influx_p_have_exact_direct_and_streaming_parity",
@@ -75073,6 +75430,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller5_same_line_x_api_key_json_container", func(t *testing.T) {
+			t.Parallel()
 			trailingKey := strings.Join([]string{"sk", "live", "trailing998877"}, "_")
 			assertExactParity(
 				t,
@@ -75161,6 +75519,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("round13_review_regressions", func(t *testing.T) {
+		t.Parallel()
 		t.Run("finding1_mongodb_and_ldap_dn_userinfo_commas", func(t *testing.T) {
 			dn := "cn=collector,ou=services,dc=example,dc=org"
 			assertExactParity(
@@ -75347,6 +75706,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("round14_review_regressions", func(t *testing.T) {
+		t.Parallel()
 		t.Run("blocking1_sensitive_route_base64_padded_tokens", func(t *testing.T) {
 			b64Core := "c2FtcGxlLXJlc2V0LWtleQ"
 			assertExactParity(
@@ -75562,6 +75922,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 
 	t.Run("round15_review_regressions", func(t *testing.T) {
 		t.Run("blocking1_jdbc_semicolon_properties_after_host_port", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"jdbc_sqlserver_db2_and_bare_semicolon_uri_passwords_redacted_while_non_uri_semicolon_preserved",
@@ -75617,6 +75978,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("blocking2_passwordless_and_email_code_veto_rate_limit", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"passwordless_email_code_and_auth_codes_override_rate_limit_while_status_exit_error_codes_preserved",
@@ -75666,6 +76028,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("blocking3_json_framing_preserved_for_padded_auth_apikey", func(t *testing.T) {
+			t.Parallel()
 			pad1 := "MDEyMzQ1Njc4OWFiY2RlZWY="
 			pad2 := "MDEyMzQ1Njc4OWFiY2RlZg=="
 			jsonLines := []struct {
@@ -75763,6 +76126,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller1_scheme_relative_webhook_uris", func(t *testing.T) {
+			t.Parallel()
 			slackHost := strings.Join([]string{"hooks", "slack", "com"}, ".")
 			slackPath := strings.Join([]string{"", "services", "T00000000", "B00000000", strings.Repeat("X", 24)}, "/")
 			discordHost := strings.Join([]string{"discord", "com"}, ".")
@@ -75837,6 +76201,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller3_single_space_x_api_key_span_id_preserved", func(t *testing.T) {
+			t.Parallel()
 			skTok := strings.Join([]string{"sk", "live", "9988776655"}, "_")
 			jwtTok := strings.Join([]string{"eyJhbGciOiJFUzI1NiJ9", "eyJzdWIiOiJ1c2VyIn0", "sig"}, ".")
 			assertExactParity(
@@ -75873,6 +76238,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("round16_review_regressions", func(t *testing.T) {
+		t.Parallel()
 		t.Run("blocking1_jdbc_braced_and_slash_passwords", func(t *testing.T) {
 			jsonCases := []struct {
 				in   string
@@ -76098,6 +76464,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 
 	t.Run("round17_review_regressions", func(t *testing.T) {
 		t.Run("blocking1_jdbc_whitespace_after_semicolon_and_around_equals", func(t *testing.T) {
+			t.Parallel()
 			jsonCases := []struct {
 				in   string
 				want string
@@ -76158,6 +76525,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("blocking2_oracle_thin_and_oci_user_password_urls", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"oracle_thin_and_oci_credentials_masked_while_passwordless_oracle_urls_preserved",
@@ -76197,6 +76565,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("blocking3_numeric_and_signed_dotted_verification_reset_links", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"numeric_codes_and_dotted_signed_tokens_on_sensitive_routes_masked_while_static_files_preserved",
@@ -76246,6 +76615,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("blocking4_parsed_accounting_fields_not_logger_or_free_text", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"logger_component_caller_and_free_text_never_exempt_bare_tokens_while_parsed_accounting_fields_do",
@@ -76338,6 +76708,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller2_named_checksum_hex_query_params_preserved", func(t *testing.T) {
+			t.Parallel()
 			md5Hex := strings.Repeat("a1", 16)
 			sha1Hex := strings.Repeat("b2", 20)
 			sha256Hex := strings.Repeat("c3", 32)
@@ -76368,6 +76739,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller3_path_bearing_jdbc_urls_with_slash_passwords", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"path_bearing_jdbc_urls_mask_slash_and_braced_passwords_while_http_matrix_stops_at_slash",
@@ -76404,6 +76776,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("round18_review_regressions", func(t *testing.T) {
+		t.Parallel()
 		t.Run("blocking1_oracle_common_users_and_hash_in_passwords", func(t *testing.T) {
 			assertExactParity(
 				t,
@@ -76681,6 +77054,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 
 	t.Run("round19_review_regressions", func(t *testing.T) {
 		t.Run("blocking1_oracle_password_punctuation_commas_and_semicolons", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"oracle_passwords_with_commas_semicolons_and_punctuation_masked_while_trailing_fields_preserved",
@@ -76714,6 +77088,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("blocking2_percent_encoded_colons_and_dots_in_signed_reset_links", func(t *testing.T) {
+			t.Parallel()
 			jwtTok := strings.Join([]string{"eyJhbGciOiJFUzI1NiJ9", "eyJzdWIiOiJ1c2VyIn0", "sig123456"}, ".")
 			skTok := strings.Join([]string{"sk", "live", "9988776655443322"}, "_")
 			assertExactParity(
@@ -76763,6 +77138,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("blocking3_quoted_logfmt_h2_doubled_backslash_semicolon", func(t *testing.T) {
+			t.Parallel()
 			jsonCases := []struct {
 				in   string
 				want string
@@ -76803,6 +77179,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("blocking4_billing_and_budget_actions_never_exempt_bare_tokens", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"non_token_billing_budget_and_usage_actions_mask_bare_tokens_while_token_accounting_events_preserve",
@@ -76830,6 +77207,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller1_user_agent_oauth2_proxy_preserves_trace_ids", func(t *testing.T) {
+			t.Parallel()
 			traceHex := "0123456789abcdef0123456789abcdef"
 			assertExactParity(
 				t,
@@ -76862,6 +77240,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 		})
 
 		t.Run("smaller2_x_quota_tokens_header_redacted_while_quota_tokens_counter_preserved", func(t *testing.T) {
+			t.Parallel()
 			assertExactParity(
 				t,
 				"header_prefixed_quota_tokens_masked_while_metric_quota_tokens_preserved",
@@ -76938,6 +77317,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("round20_review_regressions", func(t *testing.T) {
+		t.Parallel()
 		t.Run("blocking1_prompt_for_token_events_never_exempt_bare_tokens", func(t *testing.T) {
 			assertExactParity(
 				t,
@@ -77166,6 +77546,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("round21_review_regressions", func(t *testing.T) {
+		t.Parallel()
 		t.Run("blocking1_oracle_oci_local_bequeath_passwords", func(t *testing.T) {
 			jsonCases := []struct {
 				name string
@@ -77621,6 +78002,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("round22_review_regressions", func(t *testing.T) {
+		t.Parallel()
 		type parityCase struct {
 			name      string
 			in        string
@@ -78439,6 +78821,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("round25_review_regressions", func(t *testing.T) {
+		t.Parallel()
 		type parityCase struct {
 			name      string
 			in        string
@@ -78667,6 +79050,7 @@ func TestCollectorIssue213FollowUps(t *testing.T) {
 	})
 
 	t.Run("round26_review_regressions", func(t *testing.T) {
+		t.Parallel()
 		type parityCase struct {
 			name      string
 			in        string
@@ -79027,7 +79411,7 @@ func TestCollectorIssue225FollowUps(t *testing.T) {
 			if doubleDirect != want {
 				t.Fatalf("double-sanitized direct = %q, want %q", doubleDirect, want)
 			}
-			for _, step := range []int{0, 1, 7, 64, 4096} {
+			for _, step := range diagParityChunkSteps(len(input), []int{0, 1, 7, 64, 4096}) {
 				var buf boundedDiagBuffer
 				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 				writeDiagBoundaryChunks(t, &buf, input, step)
@@ -79402,7 +79786,7 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 			if doubleDirect != want {
 				t.Fatalf("double-sanitized direct = %q, want %q", doubleDirect, want)
 			}
-			for _, step := range []int{0, 1, 7, 64, 4096} {
+			for _, step := range diagParityChunkSteps(len(input), []int{0, 1, 7, 64, 4096}) {
 				var buf boundedDiagBuffer
 				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
 				writeDiagBoundaryChunks(t, &buf, input, step)
@@ -79984,7 +80368,7 @@ func TestCollectorIssue273FollowUps(t *testing.T) {
 				if doubleDirect != tc.want {
 					t.Fatalf("double-sanitized direct = %q, want %q", doubleDirect, tc.want)
 				}
-				for _, step := range []int{0, 1, 7, 64, 4096} {
+				for _, step := range diagParityChunkSteps(len(tc.input), []int{0, 1, 7, 64, 4096}) {
 					var buf boundedDiagBuffer
 					buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.secrets...)
 					writeDiagBoundaryChunks(t, &buf, tc.input, step)
@@ -80116,9 +80500,13 @@ func writeDiagBoundaryChunksWithWriterOpts(t *testing.T, writeFn func([]byte) (i
 		return
 	}
 	const minFillerRun = 256
-	isStructural := func(b byte) bool {
+	// Keep line breaks, quotes, and key/value delimiters stepped byte-by-byte at all
+	// times; long homogeneous runs (>= minFillerRun) of other bytes including
+	// repeated backslashes or brackets still step leading/trailing edges and all
+	// buffer/line threshold windows at step while striding identical interiors.
+	isNonStrideable := func(b byte) bool {
 		switch b {
-		case '\n', '\r', '"', '\\', '[', ']', '{', '}', ':', '=', '-':
+		case '\n', '\r', '"', ':', '=':
 			return true
 		default:
 			return false
@@ -80138,8 +80526,9 @@ func writeDiagBoundaryChunksWithWriterOpts(t *testing.T, writeFn func([]byte) (i
 		}
 	}
 	for off := 0; off < len(payload); {
-		if !isStructural(payload[off]) {
+		if !isNonStrideable(payload[off]) {
 			if run := repeatedStringByteRunLen(payload[off:]); run >= minFillerRun {
+				runByte := payload[off]
 				runEnd := off + run
 				// Step the leading and trailing edges of identical filler runs on the k*step grid,
 				// plus +-edgeGuard windows around line/buffer thresholds, and stride pure interiors on grid multiples.
@@ -80159,6 +80548,11 @@ func writeDiagBoundaryChunksWithWriterOpts(t *testing.T, writeFn func([]byte) (i
 					lineStart + 8192,
 					lineStart + collectorMaxDiagBytes,
 					lineStart + collectorMaxPendingDiagLineBytes,
+				}
+				stride := stepStride
+				if runByte == '\\' {
+					unit := step * 4
+					stride = max(unit, (strideSize/unit)*unit)
 				}
 				for off < tailGuardStart {
 					stop := tailGuardStart
@@ -80183,9 +80577,13 @@ func writeDiagBoundaryChunksWithWriterOpts(t *testing.T, writeFn func([]byte) (i
 						continue
 					}
 					stopGrid := (stop / step) * step
+					if runByte == '\\' {
+						unit := step * 4
+						stopGrid = off + ((stop-off)/unit)*unit
+					}
 					if stopGrid > off {
 						for off < stopGrid {
-							end := min(stopGrid, off+stepStride)
+							end := min(stopGrid, off+stride)
 							emitChunk(off, end)
 							off = end
 						}
@@ -80206,5 +80604,108 @@ func writeDiagBoundaryChunksWithWriterOpts(t *testing.T, writeFn func([]byte) (i
 		end := min(len(payload), off+step)
 		emitChunk(off, end)
 		off = end
+	}
+}
+
+func TestOverlongBearerPeriodicCycleSkipLookaheadGuard(t *testing.T) {
+	t.Parallel()
+	pad := strings.Repeat("p", collectorMaxPendingDiagLineBytes+256)
+	cases := []struct {
+		name            string
+		payload         string
+		forbidden       []string
+		preservedDirect []string
+		preservedStream []string
+	}{
+		{
+			name:            "comma_bearer_200_folded_next_line",
+			payload:         pad + " " + strings.Repeat(",Bearer", 200) + "\n  SECRET_TOK_12345678\nlevel=info ok=1\n",
+			forbidden:       []string{"SECRET_TOK_12345678"},
+			preservedDirect: []string{"[REDACTED]", "level=info ok=1"},
+			preservedStream: []string{"[overlong diagnostic line omitted]", "[REDACTED]", "level=info ok=1"},
+		},
+		{
+			name:            "semicolon_bearer_100_inline_and_folded_line2",
+			payload:         pad + " " + strings.Repeat(";Bearer", 100) + " SECRET_TOK_12345678\n  FOLDED_LINE2_SECRET\nlevel=info ok=1\n",
+			forbidden:       []string{"SECRET_TOK_12345678", "FOLDED_LINE2_SECRET"},
+			preservedDirect: []string{"[REDACTED]", "level=info ok=1"},
+			preservedStream: []string{"[overlong diagnostic line omitted]", "[REDACTED]", "level=info ok=1"},
+		},
+		{
+			name:            "auth_semicolon_bearer_100_indented_next_line",
+			payload:         pad + " Authorization: " + strings.Repeat(";Bearer", 100) + "\n  INDENTED_NEXT_LINE_TOK_12345\nlevel=info ok=1\n",
+			forbidden:       []string{"INDENTED_NEXT_LINE_TOK_12345"},
+			preservedDirect: []string{"[REDACTED]", "level=info ok=1"},
+			preservedStream: []string{"[overlong diagnostic line omitted]", "[REDACTED]", "level=info ok=1"},
+		},
+		{
+			name:            "bearer_backslash_100_escaped_nl_and_folded_continuation",
+			payload:         pad + " " + strings.Repeat(`Bearer\`, 100) + "nSECRET_BEARER_TOKEN_12345\n  FOLDED_CONTINUATION_SECRET\nlevel=info ok=1\n",
+			forbidden:       []string{"SECRET_BEARER_TOKEN_12345", "FOLDED_CONTINUATION_SECRET"},
+			preservedDirect: []string{"[REDACTED]", "level=info ok=1"},
+			preservedStream: []string{"[overlong diagnostic line omitted]", "[REDACTED]", "level=info ok=1"},
+		},
+		{
+			name:            "auth_bearer_backslash_100_escaped_tab_next_line",
+			payload:         pad + " Authorization: " + strings.Repeat(`Bearer\`, 100) + "t\n  NEXT_LINE_PENDING_BEARER_SECRET\nlevel=info ok=1\n",
+			forbidden:       []string{"NEXT_LINE_PENDING_BEARER_SECRET"},
+			preservedDirect: []string{"[REDACTED]", "level=info ok=1"},
+			preservedStream: []string{"[overlong diagnostic line omitted]", "[REDACTED]", "level=info ok=1"},
+		},
+		{
+			name:            "space_bearer_120_next_line_secret",
+			payload:         pad + " " + strings.Repeat(" Bearer", 120) + "\n  SPACE_BEARER_NEXT_LINE_SECRET\nlevel=info ok=1\n",
+			forbidden:       []string{"SPACE_BEARER_NEXT_LINE_SECRET"},
+			preservedDirect: []string{"[REDACTED]", "level=info ok=1"},
+			preservedStream: []string{"[overlong diagnostic line omitted]", "[REDACTED]", "level=info ok=1"},
+		},
+		{
+			name:            "periodic_dashes_trailing_into_pem_marker",
+			payload:         pad + " " + strings.Repeat("a-----", 120) + "BEGIN PRIVATE KEY-----\nMIIE_PERIODIC_PEM_SECRET\n-----END PRIVATE KEY-----\nlevel=info ok=1\n",
+			forbidden:       []string{"MIIE_PERIODIC_PEM_SECRET"},
+			preservedDirect: []string{"[REDACTED]", "level=info ok=1"},
+			preservedStream: []string{"[overlong diagnostic line omitted]", "level=info ok=1"},
+		},
+		{
+			name:            "periodic_x_backslash_trailing_into_escaped_nl_bearer",
+			payload:         pad + " " + strings.Repeat(`x\`, 300) + "nBearer \n  TRAILING_BS_FOLDED_SECRET_99\nlevel=info ok=1\n",
+			forbidden:       []string{"TRAILING_BS_FOLDED_SECRET_99"},
+			preservedDirect: []string{"[REDACTED]", "level=info ok=1"},
+			preservedStream: []string{"[overlong diagnostic line omitted]", "[REDACTED]", "level=info ok=1"},
+		},
+	}
+
+	steps := []int{0, 1, 7, 4096}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			direct := sanitizeCollectorDiagnosticsWithExporterID(tc.payload, nil, nil)
+			for _, bad := range tc.forbidden {
+				if strings.Contains(direct, bad) {
+					t.Fatalf("direct leaked %q:\n%s", bad, direct[max(0, len(direct)-400):])
+				}
+			}
+			for _, keep := range tc.preservedDirect {
+				if !strings.Contains(direct, keep) {
+					t.Fatalf("direct missing %q:\n%s", keep, direct[max(0, len(direct)-400):])
+				}
+			}
+			for _, step := range diagParityChunkSteps(len(tc.payload), steps) {
+				var buf boundedDiagBuffer
+				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+				writeDiagBoundaryChunks(t, &buf, tc.payload, step)
+				got := buf.String()
+				for _, bad := range tc.forbidden {
+					if strings.Contains(got, bad) {
+						t.Fatalf("stream(step=%d) leaked %q:\n%s", step, bad, got[max(0, len(got)-400):])
+					}
+				}
+				for _, keep := range tc.preservedStream {
+					if !strings.Contains(got, keep) {
+						t.Fatalf("stream(step=%d) missing %q:\n%s", step, keep, got[max(0, len(got)-400):])
+					}
+				}
+			}
+		})
 	}
 }
