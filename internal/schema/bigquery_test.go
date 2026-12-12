@@ -1147,12 +1147,13 @@ func TestCompatibilityDifferencesCaseInsensitive(t *testing.T) {
 
 		diffs := CompatibilityDifferences(want, bad)
 		// A mismatch on a column the table spells differently names the
-		// table's spelling of its whole path, so the operator can find it.
+		// table's spelling of its whole path, so the operator can find it,
+		// and so does an extra REQUIRED column, which only the table has.
 		wantDiffs := []string{
 			`trace_id (table column "TRACE_ID") has type INT64, want STRING`,
 			`trace_id (table column "TRACE_ID") has mode REQUIRED, want NULLABLE`,
 			`status.code_name (table column "Status.Code_Name") has type INT64, want STRING`,
-			"status.Extra_Required_Sub is an extra REQUIRED field",
+			"Status.Extra_Required_Sub is an extra REQUIRED field",
 			`object_refs (table column "Object_Refs") has mode NULLABLE, want REPEATED`,
 			"Extra_Required_Top is an extra REQUIRED field",
 		}
@@ -1216,7 +1217,8 @@ func assertSharesNoMemory(t *testing.T, got, src bq.Schema) {
 
 // A want schema that names one column twice, in different cases, describes
 // a single BigQuery column. The first spelling decides, both when an existing
-// field is matched against want and when a missing field is added.
+// field is matched against want and when a missing field is added: at the top
+// level, inside an existing RECORD, and inside a RECORD that want adds whole.
 func TestReconcileBigQueryFieldsAddsOnlyFirstOfCaseTwins(t *testing.T) {
 	t.Run("missing_column_added_once_in_first_spelling", func(t *testing.T) {
 		existing := bq.Schema{{Name: "id", Type: bq.StringFieldType, Required: true}}
@@ -1258,6 +1260,104 @@ func TestReconcileBigQueryFieldsAddsOnlyFirstOfCaseTwins(t *testing.T) {
 			t.Errorf("merged columns = %q, want %q", got, wantNames)
 		}
 	})
+	t.Run("twins_inside_a_record_added_from_want_are_added_once", func(t *testing.T) {
+		existing := bq.Schema{{Name: "id", Type: bq.StringFieldType, Required: true}}
+		want := bq.Schema{
+			{Name: "id", Type: bq.StringFieldType, Required: true},
+			{Name: "object_refs", Type: bq.RecordFieldType, Repeated: true, Schema: bq.Schema{
+				{Name: "uri", Type: bq.StringFieldType, Required: true},
+				{Name: "note", Type: bq.StringFieldType},
+				{Name: "Note", Type: bq.IntegerFieldType},
+				{Name: "URI", Type: bq.StringFieldType},
+				{Name: "detail", Type: bq.RecordFieldType, Schema: bq.Schema{
+					{Name: "Key", Type: bq.StringFieldType, Required: true},
+					{Name: "key", Type: bq.StringFieldType},
+				}},
+			}},
+		}
+		merged, changed := reconcileBigQueryFields(existing, want)
+		if !changed {
+			t.Fatal("changed = false, want true: object_refs is missing")
+		}
+		if got, wantNames := fieldNames(merged), []string{"id", "object_refs"}; !slices.Equal(got, wantNames) {
+			t.Fatalf("merged columns = %q, want %q", got, wantNames)
+		}
+		refs := merged[1].Schema
+		if got, wantNames := fieldNames(refs), []string{"uri", "note", "detail"}; !slices.Equal(got, wantNames) {
+			t.Fatalf("object_refs columns = %q, want %q", got, wantNames)
+		}
+		// A new RECORD may hold REQUIRED fields, so its first spelling of a
+		// name is kept even when it is REQUIRED, unlike a REQUIRED column
+		// added on its own.
+		if !refs[0].Required {
+			t.Error("object_refs.uri is not REQUIRED, want its REQUIRED first spelling")
+		}
+		if refs[1].Type != bq.StringFieldType {
+			t.Errorf("object_refs.note has type %s, want %s from its first spelling", refs[1].Type, bq.StringFieldType)
+		}
+		if got, wantNames := fieldNames(refs[2].Schema), []string{"Key"}; !slices.Equal(got, wantNames) {
+			t.Fatalf("object_refs.detail columns = %q, want %q", got, wantNames)
+		}
+		if !refs[2].Schema[0].Required {
+			t.Error("object_refs.detail.Key is not REQUIRED, want its REQUIRED first spelling")
+		}
+	})
+	t.Run("twins_inside_a_record_added_to_an_existing_record_are_added_once", func(t *testing.T) {
+		existing := bq.Schema{{Name: "status", Type: bq.RecordFieldType, Schema: bq.Schema{
+			{Name: "code", Type: bq.IntegerFieldType},
+		}}}
+		want := bq.Schema{{Name: "status", Type: bq.RecordFieldType, Schema: bq.Schema{
+			{Name: "code", Type: bq.IntegerFieldType},
+			{Name: "detail", Type: bq.RecordFieldType, Schema: bq.Schema{
+				{Name: "reason", Type: bq.StringFieldType},
+				{Name: "REASON", Type: bq.IntegerFieldType},
+			}},
+		}}}
+		merged, changed := reconcileBigQueryFields(existing, want)
+		if !changed {
+			t.Fatal("changed = false, want true: status.detail is missing")
+		}
+		if got, wantNames := fieldNames(merged[0].Schema), []string{"code", "detail"}; !slices.Equal(got, wantNames) {
+			t.Fatalf("status columns = %q, want %q", got, wantNames)
+		}
+		detail := merged[0].Schema[1]
+		if got, wantNames := fieldNames(detail.Schema), []string{"reason"}; !slices.Equal(got, wantNames) {
+			t.Fatalf("status.detail columns = %q, want %q", got, wantNames)
+		}
+		if detail.Schema[0].Type != bq.StringFieldType {
+			t.Errorf("status.detail.reason has type %s, want %s from its first spelling",
+				detail.Schema[0].Type, bq.StringFieldType)
+		}
+	})
+}
+
+// Production want schemas carry no policy tags, but a direct caller's may. A
+// field reconcileBigQueryFields adds from want gets its own copy of the tags,
+// whether it is added at the top level, inside an existing RECORD, or inside
+// a RECORD that want adds whole.
+func TestReconcileBigQueryFieldsCopiesPolicyTagsOfAddedFields(t *testing.T) {
+	tags := func() *bq.PolicyTagList { return &bq.PolicyTagList{Names: []string{testPolicyTag}} }
+	existing := bq.Schema{
+		{Name: "id", Type: bq.StringFieldType, Required: true},
+		{Name: "status", Type: bq.RecordFieldType, Schema: bq.Schema{{Name: "code", Type: bq.IntegerFieldType}}},
+	}
+	want := bq.Schema{
+		{Name: "id", Type: bq.StringFieldType, Required: true},
+		{Name: "status", Type: bq.RecordFieldType, Schema: bq.Schema{
+			{Name: "code", Type: bq.IntegerFieldType},
+			{Name: "message", Type: bq.StringFieldType, PolicyTags: tags()},
+		}},
+		{Name: "secret", Type: bq.StringFieldType, PolicyTags: tags()},
+		{Name: "extra", Type: bq.RecordFieldType, Schema: bq.Schema{
+			{Name: "text", Type: bq.StringFieldType, PolicyTags: tags()},
+		}},
+	}
+	merged, changed := reconcileBigQueryFields(existing, want)
+	if !changed {
+		t.Fatal("changed = false, want true: status.message, secret and extra are missing")
+	}
+	assertSharesNoMemory(t, merged, want)
+	assertPolicyTagsCopied(t, merged, want, []string{"extra.text", "secret", "status.message"})
 }
 
 // Both case-insensitive lookups keep the first field of a name: the want
@@ -1314,7 +1414,8 @@ func TestCaseInsensitiveLookupsKeepFirstField(t *testing.T) {
 
 // Column names are folded over ASCII only. Under Unicode rules the Kelvin
 // sign U+212A lower-cases to the ASCII letter k, but it is a different
-// character, so a column spelled with it must not stand in for "key".
+// character, so a column spelled with it must not stand in for "key", nor
+// for a column v1.0.0 retired from v0alpha2.
 func TestColumnNameFoldingIsASCIIOnly(t *testing.T) {
 	const kelvinKey = "\u212Aey"
 	t.Run("asciiLower", func(t *testing.T) {
@@ -1352,6 +1453,37 @@ func TestColumnNameFoldingIsASCIIOnly(t *testing.T) {
 		wantDiffs := []string{"key is missing"}
 		if diffs := CompatibilityDifferences(want, have); !slices.Equal(diffs, wantDiffs) {
 			t.Errorf("CompatibilityDifferences = %q, want %q", diffs, wantDiffs)
+		}
+	})
+	t.Run("v0alpha2_columns_are_matched_ignoring_ascii_case_only", func(t *testing.T) {
+		column := func(name string, children ...*storagepb.TableFieldSchema) *storagepb.TableFieldSchema {
+			f := &storagepb.TableFieldSchema{Name: name, Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE}
+			if len(children) > 0 {
+				f.Type, f.Fields = storagepb.TableFieldSchema_STRUCT, children
+			}
+			return f
+		}
+		for _, tc := range []struct {
+			name     string
+			column   *storagepb.TableFieldSchema
+			wantPath string
+		}{
+			// Under Unicode rules these lower-case to links.attributes_schema
+			// and schema_version (the dotted capital I U+0130 to i), but they
+			// are other columns.
+			{name: "kelvin_sign", column: column("lin\u212As", column("attributes_schema"))},
+			{name: "dotted_capital_i", column: column("schema_vers\u0130on")},
+			// The retired columns themselves, in another ASCII case.
+			{name: "ascii_nested", column: column("LINKS", column("Attributes_Schema")), wantPath: "LINKS.Attributes_Schema"},
+			{name: "ascii_top_level", column: column("Schema_Version"), wantPath: "Schema_Version"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				have := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{tc.column}}
+				path, ok := FirstV0Alpha2Column(have)
+				if wantOK := tc.wantPath != ""; path != tc.wantPath || ok != wantOK {
+					t.Errorf("FirstV0Alpha2Column = (%q, %v), want (%q, %v)", path, ok, tc.wantPath, wantOK)
+				}
+			})
 		}
 	})
 }
@@ -1410,7 +1542,8 @@ func TestReconcileBigQueryFieldsDeepCopiesNestedRecords(t *testing.T) {
 
 // A mismatch on a column the table spells differently from the contract
 // names the table's spelling of the whole path; a column spelled the same
-// way is named only once.
+// way is named only once. An extra REQUIRED column, which only the table
+// has, is named by its table path, however the contract spells its parents.
 func TestCompatibilityDifferencesNameTableSpelling(t *testing.T) {
 	field := func(name string, typ storagepb.TableFieldSchema_Type, edit func(*storagepb.TableFieldSchema)) *storagepb.TableFieldSchema {
 		f := &storagepb.TableFieldSchema{Name: name, Type: typ, Mode: storagepb.TableFieldSchema_NULLABLE}
@@ -1424,6 +1557,7 @@ func TestCompatibilityDifferencesNameTableSpelling(t *testing.T) {
 			Name: name, Type: storagepb.TableFieldSchema_STRUCT, Mode: storagepb.TableFieldSchema_NULLABLE, Fields: children,
 		}
 	}
+	required := func(f *storagepb.TableFieldSchema) { f.Mode = storagepb.TableFieldSchema_REQUIRED }
 	for _, tc := range []struct {
 		name       string
 		want, have *storagepb.TableFieldSchema
@@ -1502,6 +1636,27 @@ func TestCompatibilityDifferencesNameTableSpelling(t *testing.T) {
 			want:     record("status", field("code", storagepb.TableFieldSchema_INT64, nil)),
 			have:     record("status", field("code", storagepb.TableFieldSchema_STRING, nil)),
 			wantDiff: "status.code has type STRING, want INT64",
+		},
+		{
+			name: "extra_required_column_under_a_parent_spelled_differently",
+			want: record("status", field("code", storagepb.TableFieldSchema_INT64, nil)),
+			have: record("Status", field("code", storagepb.TableFieldSchema_INT64, nil),
+				field("Sub_Code", storagepb.TableFieldSchema_STRING, required)),
+			wantDiff: "Status.Sub_Code is an extra REQUIRED field",
+		},
+		{
+			name: "extra_required_column_under_a_parent_spelled_the_same_way",
+			want: record("status", field("code", storagepb.TableFieldSchema_INT64, nil)),
+			have: record("status", field("code", storagepb.TableFieldSchema_INT64, nil),
+				field("Sub_Code", storagepb.TableFieldSchema_STRING, required)),
+			wantDiff: "status.Sub_Code is an extra REQUIRED field",
+		},
+		{
+			name: "extra_required_column_under_two_parents_spelled_differently",
+			want: record("resource", record("scope", field("name", storagepb.TableFieldSchema_STRING, nil))),
+			have: record("Resource", record("SCOPE", field("name", storagepb.TableFieldSchema_STRING, nil),
+				field("Tenant", storagepb.TableFieldSchema_STRING, required))),
+			wantDiff: "Resource.SCOPE.Tenant is an extra REQUIRED field",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
