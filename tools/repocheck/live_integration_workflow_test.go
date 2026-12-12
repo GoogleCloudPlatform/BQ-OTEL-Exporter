@@ -332,9 +332,7 @@ func runCheckConfigScript(t *testing.T, script string, envVars map[string]string
 
 	outBytes, err := cmd.CombinedOutput()
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			t.Fatalf("running check-config script timed out: %v (%v): %s", ctxErr, err, outBytes)
-		}
+		failIfBoundedCommandTimedOut(ctx, t, "check-config script", err, outBytes)
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			exitCode = exitErr.ExitCode()
