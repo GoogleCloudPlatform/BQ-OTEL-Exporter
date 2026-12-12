@@ -163,6 +163,10 @@ func defaultUniverse(u string) string {
 	return "googleapis.com"
 }
 
+func isNonDefaultUniverse(u string) bool {
+	return u != "" && !strings.EqualFold(u, "googleapis.com")
+}
+
 func (c Config) resolveAndValidate(scopes []string) (
 	effectiveUniverse string,
 	credData []byte,
@@ -310,13 +314,26 @@ func readAndValidateCredentialsFile(path string, scopes []string, explicitUniver
 	if len(scopes) == 0 {
 		scopes = []string{cloudPlatformScope}
 	}
-	if _, err := credentials.NewCredentialsFromJSON(credType, data, &credentials.DetectOptions{
+	creds, err := credentials.NewCredentialsFromJSON(credType, data, &credentials.DetectOptions{
 		Scopes:           scopes,
 		STSAudience:      stsAudience,
 		UseSelfSignedJWT: true,
 		UniverseDomain:   effectiveUniverse,
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, "", fmt.Errorf("validating -credentials-file %q: %w", path, err)
+	}
+	credUniverse, err := creds.UniverseDomain(context.Background())
+	if err != nil {
+		return nil, "", fmt.Errorf("validating -credentials-file %q universe_domain: %w", path, err)
+	}
+	if effectiveUniverse != "" && !strings.EqualFold(effectiveUniverse, credUniverse) {
+		if explicitUniverse != "" {
+			return nil, "", fmt.Errorf("-universe-domain %q conflicts with universe_domain %q in -credentials-file %q",
+				explicitUniverse, credUniverse, path)
+		}
+		return nil, "", fmt.Errorf("-credentials-file %q universe_domain %q conflicts with resolved universe_domain %q",
+			path, fileUniverse, credUniverse)
 	}
 	return data, fileUniverse, nil
 }
@@ -333,59 +350,62 @@ func hasASCIIControl(s string) bool {
 func parseAndValidateEndpoint(flagName, raw string) (parsedEndpoint, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || hasASCIIControl(raw) || strings.ContainsRune(trimmed, ' ') {
-		return parsedEndpoint{}, fmt.Errorf("invalid %s %q: endpoint must not be blank or contain whitespace or control characters", flagName, raw)
+		return parsedEndpoint{}, fmt.Errorf("invalid %s: endpoint must not be blank or contain whitespace or control characters", flagName)
 	}
 	if strings.ContainsRune(trimmed, '\\') {
-		return parsedEndpoint{}, fmt.Errorf("invalid %s %q: backslash is not permitted in endpoint URL", flagName, raw)
+		return parsedEndpoint{}, fmt.Errorf("invalid %s: backslash is not permitted in endpoint URL", flagName)
 	}
 
 	candidate := trimmed
 	if !strings.Contains(trimmed, "://") {
 		// Bare host:port defaults to TLS (https:// for REST and TLS for gRPC).
 		if strings.ContainsRune(trimmed, '@') {
-			return parsedEndpoint{}, fmt.Errorf("invalid %s %q: userinfo is not permitted in endpoint URL", flagName, raw)
+			return parsedEndpoint{}, fmt.Errorf("invalid %s: userinfo is not permitted in endpoint URL", flagName)
 		}
 		if strings.ContainsAny(trimmed, "/?#") {
-			return parsedEndpoint{}, fmt.Errorf("invalid %s %q: bare host:port endpoint must include https:// when specifying a path or query", flagName, raw)
+			return parsedEndpoint{}, fmt.Errorf("invalid %s: bare host:port endpoint must include https:// when specifying a path or query", flagName)
 		}
 		host, portStr, err := net.SplitHostPort(trimmed)
 		if err != nil || strings.TrimSpace(host) == "" || portStr == "" {
-			return parsedEndpoint{}, fmt.Errorf("invalid %s %q: expected https://host[:port][/path], loopback http://127.0.0.1:port, or host:port", flagName, raw)
+			return parsedEndpoint{}, fmt.Errorf("invalid %s: expected https://host[:port][/path], loopback http://127.0.0.1:port, or host:port", flagName)
 		}
 		candidate = "https://" + trimmed
 	}
 
 	u, err := url.Parse(candidate)
 	if err != nil {
-		return parsedEndpoint{}, fmt.Errorf("invalid %s %q: %w", flagName, raw, err)
+		// Omit raw input and *url.Error (which embeds the raw URL and invalid
+		// port/escape tokens) so credentials or tokens in malformed endpoint
+		// flags are never echoed to stderr or logs.
+		return parsedEndpoint{}, fmt.Errorf("invalid %s: malformed endpoint URL (expected https://host[:port][/path], loopback http://127.0.0.1:port, or host:port)", flagName)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "https" && scheme != "http" {
-		return parsedEndpoint{}, fmt.Errorf("invalid %s %q: scheme must be https:// (or http:// for loopback)", flagName, raw)
+		return parsedEndpoint{}, fmt.Errorf("invalid %s: scheme must be https:// (or http:// for loopback)", flagName)
 	}
 	if u.User != nil || strings.ContainsRune(trimmed, '@') {
-		return parsedEndpoint{}, fmt.Errorf("invalid %s %q: userinfo is not permitted in endpoint URL", flagName, raw)
+		return parsedEndpoint{}, fmt.Errorf("invalid %s: userinfo is not permitted in endpoint URL", flagName)
 	}
 	if u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(trimmed, "?#") {
-		return parsedEndpoint{}, fmt.Errorf("invalid %s %q: query parameters and fragments are not permitted in endpoint URL", flagName, raw)
+		return parsedEndpoint{}, fmt.Errorf("invalid %s: query parameters and fragments are not permitted in endpoint URL", flagName)
 	}
 	hostname := u.Hostname()
 	if hostname == "" {
-		return parsedEndpoint{}, fmt.Errorf("invalid %s %q: missing host", flagName, raw)
+		return parsedEndpoint{}, fmt.Errorf("invalid %s: missing host", flagName)
 	}
 	if portStr := u.Port(); portStr != "" {
 		p, pErr := strconv.Atoi(portStr)
 		if pErr != nil || p < 1 || p > 65535 {
-			return parsedEndpoint{}, fmt.Errorf("invalid %s %q: port %q must be between 1 and 65535", flagName, raw, portStr)
+			return parsedEndpoint{}, fmt.Errorf("invalid %s: port must be between 1 and 65535", flagName)
 		}
 	}
 	if u.Port() == "" && strings.HasSuffix(u.Host, ":") {
-		return parsedEndpoint{}, fmt.Errorf("invalid %s %q: empty port after colon", flagName, raw)
+		return parsedEndpoint{}, fmt.Errorf("invalid %s: empty port after colon", flagName)
 	}
 	loopbackHTTP := false
 	if scheme == "http" {
 		if !isLoopbackHost(hostname) {
-			return parsedEndpoint{}, fmt.Errorf("invalid %s %q: plain http:// is only allowed for loopback endpoints", flagName, raw)
+			return parsedEndpoint{}, fmt.Errorf("invalid %s: plain http:// is only allowed for loopback endpoints", flagName)
 		}
 		loopbackHTTP = true
 	}
@@ -546,7 +566,7 @@ func (c Config) BigQueryRESTOptions(ctx context.Context, extraOpts ...option.Cli
 	switch {
 	case bqEP != nil:
 		opts = append(opts, option.WithEndpoint(bqEP.bqRESTURL))
-	case effectiveUniverse != "":
+	case isNonDefaultUniverse(effectiveUniverse):
 		opts = append(opts, option.WithEndpoint("https://bigquery."+strings.ToLower(effectiveUniverse)+"/bigquery/v2/"))
 	}
 	opts = append(opts, extraOpts...)
@@ -616,7 +636,7 @@ func (c Config) StorageOptions(ctx context.Context, scopes []string, extraOpts .
 	switch {
 	case storageEP != nil:
 		opts = append(opts, option.WithEndpoint(storageEP.storageURL))
-	case effectiveUniverse != "":
+	case isNonDefaultUniverse(effectiveUniverse):
 		opts = append(opts, option.WithEndpoint("https://storage."+strings.ToLower(effectiveUniverse)))
 	}
 	opts = append(opts, extraOpts...)

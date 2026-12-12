@@ -35,7 +35,9 @@ import (
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"cloud.google.com/go/bigquery/storage/managedwriter"
+	bigqueryapi "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/option"
+	storageapi "google.golang.org/api/storage/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 
@@ -285,6 +287,8 @@ func TestValidateSecurityAndCredentialTypes(t *testing.T) {
 		{name: "impersonated_service_account file", cfg: Config{CredentialsFile: impersonatedSAFile}},
 		{name: "external_account_authorized_user file", cfg: Config{CredentialsFile: extAuthorizedUserFile}},
 		{name: "authorized_user file", cfg: Config{CredentialsFile: authorizedUserFile}},
+		{name: "authorized_user without JSON universe + default googleapis.com", cfg: Config{CredentialsFile: authorizedUserFile, UniverseDomain: "googleapis.com"}},
+		{name: "gdch_service_account without JSON universe + default googleapis.com", cfg: Config{CredentialsFile: gdchFile, UniverseDomain: "googleapis.com"}},
 		{name: "external_account matching universe", cfg: Config{CredentialsFile: extFileWithUniverse, UniverseDomain: "example.universe"}},
 		{name: "loopback http ipv4 endpoints", cfg: Config{BigQueryEndpoint: "http://127.0.0.1:8080/bigquery/v2/", StorageEndpoint: "http://127.0.0.1:9090"}},
 		{name: "loopback http localhost and ipv6", cfg: Config{BigQueryEndpoint: "http://localhost:8080", StorageEndpoint: "http://[::1]:9090"}},
@@ -316,8 +320,8 @@ func TestValidateSecurityAndCredentialTypes(t *testing.T) {
 			wantSubstr: "mutually exclusive",
 		},
 		{
-			name:       "non-loopback http bigquery-endpoint rejected",
-			cfg:        Config{BigQueryEndpoint: "http://bigquery.example.com/bigquery/v2/"},
+			name:       "non-loopback http bigquery-endpoint rejected without leaking secret",
+			cfg:        Config{BigQueryEndpoint: "http://bigquery.example.com/bigquery/v2/" + secretSentinel},
 			wantSubstr: "plain http:// is only allowed for loopback",
 		},
 		{
@@ -326,23 +330,23 @@ func TestValidateSecurityAndCredentialTypes(t *testing.T) {
 			wantSubstr: "plain http:// is only allowed for loopback",
 		},
 		{
-			name:       "unsupported ftp scheme rejected",
-			cfg:        Config{BigQueryEndpoint: "ftp://127.0.0.1:21"},
+			name:       "unsupported ftp scheme rejected without leaking secret",
+			cfg:        Config{BigQueryEndpoint: "ftp://user:" + secretSentinel + "@127.0.0.1:21"},
 			wantSubstr: "scheme must be https://",
 		},
 		{
-			name:       "userinfo in endpoint rejected",
-			cfg:        Config{StorageEndpoint: "https://user:secret@storage.example.com"},
+			name:       "userinfo in endpoint rejected without leaking secret",
+			cfg:        Config{StorageEndpoint: "https://user:" + secretSentinel + "@storage.example.com"},
 			wantSubstr: "userinfo is not permitted",
 		},
 		{
-			name:       "bare host:port userinfo @ bypass rejected",
-			cfg:        Config{BigQueryEndpoint: "user@evil.example:443"},
+			name:       "bare host:port userinfo @ bypass rejected without leaking secret",
+			cfg:        Config{BigQueryEndpoint: "user:" + secretSentinel + "@evil.example:443"},
 			wantSubstr: "userinfo is not permitted",
 		},
 		{
-			name:       "query parameters in endpoint rejected",
-			cfg:        Config{BigQueryEndpoint: "https://bigquery.example.com?foo=bar"},
+			name:       "query parameters in endpoint rejected without leaking secret",
+			cfg:        Config{BigQueryEndpoint: "https://bigquery.example.com?token=" + secretSentinel},
 			wantSubstr: "query parameters and fragments are not permitted",
 		},
 		{
@@ -351,8 +355,8 @@ func TestValidateSecurityAndCredentialTypes(t *testing.T) {
 			wantSubstr: "query parameters and fragments are not permitted",
 		},
 		{
-			name:       "fragment in endpoint rejected",
-			cfg:        Config{StorageEndpoint: "https://storage.example.com#frag"},
+			name:       "fragment in endpoint rejected without leaking secret",
+			cfg:        Config{StorageEndpoint: "https://storage.example.com#token=" + secretSentinel},
 			wantSubstr: "query parameters and fragments are not permitted",
 		},
 		{
@@ -361,13 +365,38 @@ func TestValidateSecurityAndCredentialTypes(t *testing.T) {
 			wantSubstr: "query parameters and fragments are not permitted",
 		},
 		{
-			name:       "backslash authority confusion in endpoint rejected",
-			cfg:        Config{BigQueryEndpoint: `https://127.0.0.1\@evil.example`},
+			name:       "url.Parse malformed escape with secret rejected without leaking secret",
+			cfg:        Config{StorageEndpoint: "https://user:" + secretSentinel + "@storage.example.com/%zz"},
+			wantSubstr: "invalid -storage-endpoint",
+		},
+		{
+			name:       "url.Parse invalid port secret rejected without leaking secret",
+			cfg:        Config{BigQueryEndpoint: "https://bigquery.example.com:" + secretSentinel},
+			wantSubstr: "invalid -bigquery-endpoint",
+		},
+		{
+			name:       "out-of-range port with secret rejected without leaking secret",
+			cfg:        Config{BigQueryEndpoint: "https://bigquery.example.com:99999/" + secretSentinel},
+			wantSubstr: "port",
+		},
+		{
+			name:       "empty port after colon with secret rejected without leaking secret",
+			cfg:        Config{BigQueryEndpoint: "https://bigquery.example.com:/" + secretSentinel},
+			wantSubstr: "empty port after colon",
+		},
+		{
+			name:       "missing host with secret rejected without leaking secret",
+			cfg:        Config{StorageEndpoint: "https:///path/" + secretSentinel},
+			wantSubstr: "missing host",
+		},
+		{
+			name:       "backslash authority confusion in endpoint rejected without leaking secret",
+			cfg:        Config{BigQueryEndpoint: "https://127.0.0.1\\" + secretSentinel + "@evil.example"},
 			wantSubstr: "backslash is not permitted",
 		},
 		{
-			name:       "vertical tab control character in endpoint rejected",
-			cfg:        Config{BigQueryEndpoint: "https://bigquery.example.com/v2\x0b"},
+			name:       "vertical tab control character in endpoint rejected without leaking secret",
+			cfg:        Config{BigQueryEndpoint: "https://bigquery.example.com/v2/" + secretSentinel + "\x0b"},
 			wantSubstr: "control characters",
 		},
 		{
@@ -423,6 +452,21 @@ func TestValidateSecurityAndCredentialTypes(t *testing.T) {
 		{
 			name:       "conflicting universe-domain vs credentials file rejected",
 			cfg:        Config{CredentialsFile: userConflictFile, UniverseDomain: "other.universe"},
+			wantSubstr: "conflicts with universe_domain",
+		},
+		{
+			name:       "authorized_user without JSON universe_domain + non-default universe-domain rejected early",
+			cfg:        Config{CredentialsFile: authorizedUserFile, UniverseDomain: "apis-tpclp.goog"},
+			wantSubstr: "conflicts with universe_domain",
+		},
+		{
+			name:       "gdch_service_account without JSON universe_domain + non-default universe-domain rejected early",
+			cfg:        Config{CredentialsFile: gdchFile, UniverseDomain: "apis-tpclp.goog"},
+			wantSubstr: "conflicts with universe_domain",
+		},
+		{
+			name:       "external_account_authorized_user without JSON universe_domain + non-default universe-domain rejected early",
+			cfg:        Config{CredentialsFile: extAuthorizedUserFile, UniverseDomain: "apis-tpclp.goog"},
 			wantSubstr: "conflicts with universe_domain",
 		},
 		{
@@ -986,4 +1030,95 @@ func TestWireCredentialsEndpointsQuotaProjectAndImpersonation(t *testing.T) {
 			t.Errorf("derived Storage endpoint = %q, want lowercase %q", stEndpoint, want)
 		}
 	})
+}
+
+func TestDefaultUniversePreservesMTLSEndpoints(t *testing.T) {
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "always")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	gduCredFile := writeExternalAccountCredFile(t, "https://sts.googleapis.com/v1/token", "googleapis.com")
+	noUniverseCredFile := writeExternalAccountCredFile(t, "https://sts.googleapis.com/v1/token", "")
+
+	const (
+		wantBQMTLS      = "https://bigquery.mtls.googleapis.com/bigquery/v2/"
+		wantStorageMTLS = "https://storage.mtls.googleapis.com/storage/v1/"
+	)
+
+	cases := []struct {
+		name      string
+		cfg       Config
+		adcFile   string
+		extraOpts []option.ClientOption
+	}{
+		{
+			name: "credentials-file with explicit googleapis.com universe_domain",
+			cfg:  Config{CredentialsFile: gduCredFile},
+		},
+		{
+			name:    "explicit -universe-domain=googleapis.com with ambient credentials",
+			cfg:     Config{UniverseDomain: "googleapis.com"},
+			adcFile: noUniverseCredFile,
+		},
+		{
+			name:      "explicit mixed-case -universe-domain=GOOGLEAPIS.COM",
+			cfg:       Config{UniverseDomain: "GOOGLEAPIS.COM"},
+			extraOpts: []option.ClientOption{option.WithoutAuthentication()},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.adcFile != "" {
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", tc.adcFile)
+			}
+			ctx := context.Background()
+
+			bqOpts, closeBQ, err := tc.cfg.BigQueryRESTOptions(ctx, tc.extraOpts...)
+			if err != nil {
+				t.Fatalf("BigQueryRESTOptions: %v", err)
+			}
+			defer closeBQ()
+
+			bqSvc, err := bigqueryapi.NewService(ctx, bqOpts...)
+			if err != nil {
+				t.Fatalf("bigqueryapi.NewService: %v", err)
+			}
+			if bqSvc.BasePath != wantBQMTLS {
+				t.Errorf("bigqueryapi.Service.BasePath = %q, want mTLS endpoint %q", bqSvc.BasePath, wantBQMTLS)
+			}
+
+			// Also verify the googlehttp.NewClient -> bigqueryapi.NewService wiring
+			// used by operator CLIs leaves endpoint unset so NewService picks mTLS.
+			hc, ep, closeHC, err := googlehttp.NewClient(ctx, []string{bigqueryapi.BigqueryScope}, bqOpts...)
+			if err != nil {
+				t.Fatalf("googlehttp.NewClient(BQ): %v", err)
+			}
+			defer closeHC()
+			if ep != "" {
+				t.Errorf("googlehttp.NewClient(BQ) endpoint = %q, want empty so caller service uses mTLS", ep)
+			}
+			bqSvcHTTP, err := bigqueryapi.NewService(ctx, option.WithHTTPClient(hc))
+			if err != nil {
+				t.Fatalf("bigqueryapi.NewService(WithHTTPClient): %v", err)
+			}
+			if bqSvcHTTP.BasePath != wantBQMTLS {
+				t.Errorf("bigqueryapi.NewService(WithHTTPClient).BasePath = %q, want mTLS endpoint %q", bqSvcHTTP.BasePath, wantBQMTLS)
+			}
+
+			stOpts, closeSt, err := tc.cfg.StorageOptions(ctx, nil, tc.extraOpts...)
+			if err != nil {
+				t.Fatalf("StorageOptions: %v", err)
+			}
+			defer closeSt()
+
+			stSvc, err := storageapi.NewService(ctx, stOpts...)
+			if err != nil {
+				t.Fatalf("storageapi.NewService: %v", err)
+			}
+			if stSvc.BasePath != wantStorageMTLS {
+				t.Errorf("storageapi.Service.BasePath = %q, want mTLS endpoint %q", stSvc.BasePath, wantStorageMTLS)
+			}
+		})
+	}
 }

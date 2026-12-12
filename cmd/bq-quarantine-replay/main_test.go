@@ -1299,4 +1299,45 @@ func TestCLIEnterpriseAuthAndEndpointFlags(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("authorized_user without JSON universe_domain + conflicting -universe-domain fails before truncating -output", func(t *testing.T) {
+		dir := t.TempDir()
+		credPath := filepath.Join(dir, "authorized_user.json")
+		if err := os.WriteFile(credPath, []byte(`{
+			"type": "authorized_user",
+			"client_id": "cid",
+			"client_secret": "csec",
+			"refresh_token": "rtok"
+		}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		outPath := filepath.Join(dir, "existing-output.jsonl")
+		const existingContent = "existing-replay-output-must-not-be-truncated\n"
+		if err := os.WriteFile(outPath, []byte(existingContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{
+			"-bq-project=proj",
+			"-bq-dataset=ds",
+			"-bigquery-endpoint=http://127.0.0.1:1",
+			"-credentials-file=" + credPath,
+			"-universe-domain=apis-tpclp.goog",
+			"-output=" + outPath,
+		}, strings.NewReader(""), &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("code=%d stderr=%q, want exit 2", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "conflicts with universe_domain") {
+			t.Errorf("stderr=%q, want universe_domain conflict error", stderr.String())
+		}
+		gotOut, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatalf("reading -output after validation failure: %v", err)
+		}
+		if string(gotOut) != existingContent {
+			t.Fatalf("-output was modified/truncated: got %q, want %q", string(gotOut), existingContent)
+		}
+	})
 }
