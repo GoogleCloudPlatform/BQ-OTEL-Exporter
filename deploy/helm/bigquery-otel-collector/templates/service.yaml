@@ -1,5 +1,12 @@
-{{- /* Bind healthCheck once; see templates/configmap.yaml. */ -}}
+{{- /* Bind optional values blocks once; see templates/_helpers.tpl. */ -}}
 {{- $healthCheck := .Values.healthCheck | default dict -}}
+{{- $persistentQueue := .Values.persistentQueue | default dict -}}
+{{- $metricsEnabled := eq (include "bigquery-otel-collector.metricsEnabled" .) "true" -}}
+{{- $metricsPort := include "bigquery-otel-collector.metricsPort" . -}}
+{{- $stsServiceName := "" -}}
+{{- if $persistentQueue.enabled -}}
+{{- $stsServiceName = include "bigquery-otel-collector.statefulSetServiceName" . -}}
+{{- end -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -8,6 +15,7 @@ metadata:
   labels:
     app.kubernetes.io/name: bigquery-otel-collector
     app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: collector
 spec:
   type: ClusterIP
   selector:
@@ -22,9 +30,53 @@ spec:
       port: {{ .Values.receivers.http.port }}
       targetPort: otlp-http
       protocol: TCP
+    {{- if $metricsEnabled }}
+    - name: metrics
+      port: {{ $metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+    {{- end }}
     {{- if $healthCheck.enabled }}
     - name: health
       port: {{ $healthCheck.port }}
       targetPort: health
       protocol: TCP
     {{- end }}
+{{- if and $persistentQueue.enabled (ne $stsServiceName .Release.Name) }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $stsServiceName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: bigquery-otel-collector
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: headless
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: bigquery-otel-collector
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: otlp-grpc
+      port: {{ .Values.receivers.grpc.port }}
+      targetPort: otlp-grpc
+      protocol: TCP
+    - name: otlp-http
+      port: {{ .Values.receivers.http.port }}
+      targetPort: otlp-http
+      protocol: TCP
+    {{- if $metricsEnabled }}
+    - name: metrics
+      port: {{ $metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+    {{- end }}
+    {{- if $healthCheck.enabled }}
+    - name: health
+      port: {{ $healthCheck.port }}
+      targetPort: health
+      protocol: TCP
+    {{- end }}
+{{- end }}
