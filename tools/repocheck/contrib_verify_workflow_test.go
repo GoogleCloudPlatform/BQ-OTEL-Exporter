@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -35,58 +36,119 @@ type contribVerifyInput struct {
 type contribVerifyWorkflow struct {
 	Name string         `yaml:"name"`
 	On   map[string]any `yaml:"on"`
-	// Decoded separately from On.workflow_dispatch in validator to ensure no
-	// unintended triggers slip through.
+	// Decoded separately per trigger in validator to ensure no unintended
+	// triggers slip through.
 	Permissions map[string]string `yaml:"permissions"`
-	Env         map[string]string `yaml:"env"`
-	Defaults    struct {
+	Concurrency struct {
+		Group            string `yaml:"group"`
+		CancelInProgress string `yaml:"cancel-in-progress"`
+	} `yaml:"concurrency"`
+	Env      map[string]string `yaml:"env"`
+	Defaults struct {
 		Run struct {
 			Shell            string `yaml:"shell"`
 			WorkingDirectory string `yaml:"working-directory"`
 		} `yaml:"run"`
 	} `yaml:"defaults"`
-	Jobs map[string]struct {
-		If              string            `yaml:"if"`
-		Permissions     map[string]string `yaml:"permissions"`
-		Env             map[string]string `yaml:"env"`
-		Container       any               `yaml:"container"`
-		ContinueOnError any               `yaml:"continue-on-error"`
-		Defaults        struct {
-			Run struct {
-				Shell            string `yaml:"shell"`
-				WorkingDirectory string `yaml:"working-directory"`
-			} `yaml:"run"`
-		} `yaml:"defaults"`
-		Steps []struct {
-			Name             string            `yaml:"name"`
-			Uses             string            `yaml:"uses"`
-			If               string            `yaml:"if"`
-			Shell            string            `yaml:"shell"`
-			WorkingDirectory string            `yaml:"working-directory"`
-			ContinueOnError  any               `yaml:"continue-on-error"`
-			Env              map[string]string `yaml:"env"`
-			With             map[string]any    `yaml:"with"`
-			Run              string            `yaml:"run"`
-		} `yaml:"steps"`
-	} `yaml:"jobs"`
+	Jobs map[string]contribVerifyJob `yaml:"jobs"`
 }
 
-var fullSHAPinRE = regexp.MustCompile(`^[^@\s]+@[0-9a-f]{40}$`)
+type contribVerifyJob struct {
+	If              string            `yaml:"if"`
+	Permissions     map[string]string `yaml:"permissions"`
+	Env             map[string]string `yaml:"env"`
+	Container       any               `yaml:"container"`
+	ContinueOnError any               `yaml:"continue-on-error"`
+	Defaults        struct {
+		Run struct {
+			Shell            string `yaml:"shell"`
+			WorkingDirectory string `yaml:"working-directory"`
+		} `yaml:"run"`
+	} `yaml:"defaults"`
+	Steps []contribVerifyStep `yaml:"steps"`
+}
+
+type contribVerifyStep struct {
+	ID               string            `yaml:"id"`
+	Name             string            `yaml:"name"`
+	Uses             string            `yaml:"uses"`
+	If               string            `yaml:"if"`
+	Shell            string            `yaml:"shell"`
+	WorkingDirectory string            `yaml:"working-directory"`
+	ContinueOnError  any               `yaml:"continue-on-error"`
+	Env              map[string]string `yaml:"env"`
+	With             map[string]any    `yaml:"with"`
+	Run              string            `yaml:"run"`
+}
+
+var (
+	fullSHAPinRE   = regexp.MustCompile(`^[^@\s]+@[0-9a-f]{40}$`)
+	weeklyCronRE   = regexp.MustCompile(`^[0-9]{1,2}\s+[0-9]{1,2}\s+\*\s+\*\s+[0-6]$`)
+	requiredPRPath = []string{
+		"go.mod",
+		"go.sum",
+		"metadata.yaml",
+		"*.go",
+		"internal/**",
+		"tools/internal/contribcheck/**",
+		"docs/upstream/**",
+		"scripts/verify_contrib_gates.sh",
+		".github/workflows/contrib-verify.yml",
+	}
+)
 
 func validateContribVerifyWorkflow(raw []byte) error {
 	var wf contribVerifyWorkflow
 	if err := yaml.Unmarshal(raw, &wf); err != nil {
 		return fmt.Errorf("unmarshal workflow YAML: %w", err)
 	}
-	if len(wf.On) != 1 {
-		return fmt.Errorf("workflow triggers = %v, want only workflow_dispatch", wf.On)
+	wantTriggers := []string{"pull_request", "schedule", "workflow_dispatch"}
+	if len(wf.On) != len(wantTriggers) {
+		return fmt.Errorf("workflow triggers = %v, want strictly %v", wf.On, wantTriggers)
 	}
-	dispatchRaw, ok := wf.On["workflow_dispatch"]
-	if !ok {
-		return fmt.Errorf("missing workflow_dispatch trigger")
+	for _, trig := range wantTriggers {
+		if _, ok := wf.On[trig]; !ok {
+			return fmt.Errorf("missing %s trigger", trig)
+		}
 	}
 
-	dispatchBytes, err := yaml.Marshal(dispatchRaw)
+	// Validate pull_request path filters.
+	prBytes, err := yaml.Marshal(wf.On["pull_request"])
+	if err != nil {
+		return fmt.Errorf("marshal pull_request trigger: %w", err)
+	}
+	var prTrig struct {
+		Paths []string `yaml:"paths"`
+	}
+	if err := yaml.Unmarshal(prBytes, &prTrig); err != nil {
+		return fmt.Errorf("unmarshal pull_request trigger: %w", err)
+	}
+	if len(prTrig.Paths) == 0 {
+		return fmt.Errorf("pull_request trigger must define path filters")
+	}
+	for _, reqPath := range requiredPRPath {
+		if !slices.Contains(prTrig.Paths, reqPath) {
+			return fmt.Errorf("pull_request.paths missing required filter %q (got %v)", reqPath, prTrig.Paths)
+		}
+	}
+
+	// Validate weekly schedule cron.
+	schedBytes, err := yaml.Marshal(wf.On["schedule"])
+	if err != nil {
+		return fmt.Errorf("marshal schedule trigger: %w", err)
+	}
+	var schedEntries []struct {
+		Cron string `yaml:"cron"`
+	}
+	if err := yaml.Unmarshal(schedBytes, &schedEntries); err != nil {
+		return fmt.Errorf("unmarshal schedule trigger: %w", err)
+	}
+	if len(schedEntries) != 1 || !weeklyCronRE.MatchString(strings.TrimSpace(schedEntries[0].Cron)) {
+		return fmt.Errorf("schedule trigger = %+v, want single weekly cron expression", schedEntries)
+	}
+
+	// Validate workflow_dispatch inputs.
+	dispatchBytes, err := yaml.Marshal(wf.On["workflow_dispatch"])
 	if err != nil {
 		return fmt.Errorf("marshal workflow_dispatch: %w", err)
 	}
@@ -96,7 +158,6 @@ func validateContribVerifyWorkflow(raw []byte) error {
 	if err := yaml.Unmarshal(dispatchBytes, &dispatch); err != nil {
 		return fmt.Errorf("unmarshal workflow_dispatch inputs: %w", err)
 	}
-
 	for _, name := range []string{"contrib_sha", "library_version", "use_local_checkout"} {
 		if _, exists := dispatch.Inputs[name]; !exists {
 			return fmt.Errorf("missing workflow_dispatch input %q", name)
@@ -116,6 +177,12 @@ func validateContribVerifyWorkflow(raw []byte) error {
 	if len(wf.Permissions) != 1 || wf.Permissions["contents"] != "read" {
 		return fmt.Errorf("top-level permissions = %v, want strictly {contents: read}", wf.Permissions)
 	}
+	if strings.TrimSpace(wf.Concurrency.Group) == "" {
+		return fmt.Errorf("workflow concurrency.group must be set")
+	}
+	if got := strings.TrimSpace(wf.Concurrency.CancelInProgress); got != "${{ github.event_name == 'pull_request' }}" {
+		return fmt.Errorf("workflow concurrency.cancel-in-progress = %q, want PR-only cancel expression", got)
+	}
 	if len(wf.Env) > 0 {
 		return fmt.Errorf("workflow env = %v, want empty", wf.Env)
 	}
@@ -125,14 +192,65 @@ func validateContribVerifyWorkflow(raw []byte) error {
 	if defWD := strings.TrimSpace(wf.Defaults.Run.WorkingDirectory); defWD != "" {
 		return fmt.Errorf("workflow defaults.run.working-directory = %q, want empty", defWD)
 	}
-	if len(wf.Jobs) != 1 {
-		return fmt.Errorf("workflow defines %d jobs, want 1", len(wf.Jobs))
+
+	type jobSpec struct {
+		wantIf              string
+		wantContinueOnError bool
+		expectResolveMain   bool
+		wantContribSHAExpr  string
+		wantLibraryVerExpr  string
+		wantUseLocalExpr    string
+		wantUploadIf        []string
+	}
+	expectedJobs := map[string]jobSpec{
+		"verify-contrib-gates": {
+			wantIf:              "github.event_name == 'workflow_dispatch'",
+			wantContinueOnError: false,
+			expectResolveMain:   false,
+			wantContribSHAExpr:  "${{ inputs.contrib_sha }}",
+			wantLibraryVerExpr:  "${{ inputs.library_version }}",
+			wantUseLocalExpr:    "${{ inputs.use_local_checkout }}",
+			wantUploadIf:        []string{"always()", "${{ always() }}"},
+		},
+		"verify-contrib-gates-pr": {
+			wantIf:              "github.event_name == 'pull_request'",
+			wantContinueOnError: false,
+			expectResolveMain:   false,
+			wantContribSHAExpr:  contribcheck.PinnedCommit,
+			wantLibraryVerExpr:  contribcheck.LibraryVersion,
+			wantUseLocalExpr:    "true",
+			wantUploadIf:        []string{"always()", "${{ always() }}"},
+		},
+		"verify-contrib-floating-main": {
+			wantIf:              "github.event_name == 'schedule'",
+			wantContinueOnError: true,
+			expectResolveMain:   true,
+			wantContribSHAExpr:  "${{ steps.resolve-main.outputs.contrib_sha }}",
+			wantLibraryVerExpr:  contribcheck.LibraryVersion,
+			wantUseLocalExpr:    "true",
+			wantUploadIf: []string{
+				"always() && steps.resolve-main.outcome == 'success'",
+				"${{ always() && steps.resolve-main.outcome == 'success' }}",
+			},
+		},
 	}
 
-	var sawCheckout, sawScriptStep, sawAlwaysUpload, sawSetupGo bool
+	if len(wf.Jobs) != len(expectedJobs) {
+		return fmt.Errorf("workflow defines %d jobs, want %d", len(wf.Jobs), len(expectedJobs))
+	}
+	for jobID := range expectedJobs {
+		if _, ok := wf.Jobs[jobID]; !ok {
+			return fmt.Errorf("missing required job %q", jobID)
+		}
+	}
+
 	for jobID, job := range wf.Jobs {
-		if strings.TrimSpace(job.If) != "" {
-			return fmt.Errorf("job %q sets conditional if %q", jobID, job.If)
+		spec, ok := expectedJobs[jobID]
+		if !ok {
+			return fmt.Errorf("unexpected job %q", jobID)
+		}
+		if gotIf := strings.TrimSpace(job.If); gotIf != spec.wantIf {
+			return fmt.Errorf("job %q if = %q, want %q", jobID, gotIf, spec.wantIf)
 		}
 		if len(job.Permissions) > 0 {
 			return fmt.Errorf("job %q overrides permissions %v", jobID, job.Permissions)
@@ -143,7 +261,11 @@ func validateContribVerifyWorkflow(raw []byte) error {
 		if job.Container != nil {
 			return fmt.Errorf("job %q sets container %v, want nil", jobID, job.Container)
 		}
-		if job.ContinueOnError != nil && job.ContinueOnError != false {
+		if spec.wantContinueOnError {
+			if job.ContinueOnError != true {
+				return fmt.Errorf("job %q continue-on-error = %v, want true (must be non-blocking)", jobID, job.ContinueOnError)
+			}
+		} else if job.ContinueOnError != nil && job.ContinueOnError != false {
 			return fmt.Errorf("job %q sets continue-on-error = %v", jobID, job.ContinueOnError)
 		}
 		if jobShell := strings.TrimSpace(job.Defaults.Run.Shell); jobShell != "" && jobShell != "bash" {
@@ -152,7 +274,8 @@ func validateContribVerifyWorkflow(raw []byte) error {
 		if jobWD := strings.TrimSpace(job.Defaults.Run.WorkingDirectory); jobWD != "" {
 			return fmt.Errorf("job %q defaults.run.working-directory = %q, want empty", jobID, jobWD)
 		}
-		checkoutIdx, setupGoIdx, scriptIdx, uploadIdx := -1, -1, -1, -1
+
+		checkoutIdx, setupGoIdx, resolveIdx, scriptIdx, uploadIdx := -1, -1, -1, -1, -1
 		var verifyLogDir, uploadPath string
 		for i, step := range job.Steps {
 			if strings.Contains(step.Run, "${{") {
@@ -174,80 +297,112 @@ func validateContribVerifyWorkflow(raw []byte) error {
 				switch {
 				case strings.HasPrefix(step.Uses, "actions/checkout@"):
 					if strings.TrimSpace(step.If) != "" {
-						return fmt.Errorf("checkout step sets conditional if %q", step.If)
+						return fmt.Errorf("job %q checkout step sets conditional if %q", jobID, step.If)
 					}
-					if len(step.With) > 0 {
-						return fmt.Errorf("checkout step sets custom with %v, want empty", step.With)
+					if len(step.With) != 1 || step.With["persist-credentials"] != false {
+						return fmt.Errorf("job %q checkout step with = %v, want strictly {persist-credentials: false}", jobID, step.With)
 					}
-					sawCheckout = true
 					checkoutIdx = i
 				case strings.HasPrefix(step.Uses, "actions/setup-go@"):
 					if strings.TrimSpace(step.If) != "" {
-						return fmt.Errorf("setup-go step sets conditional if %q", step.If)
+						return fmt.Errorf("job %q setup-go step sets conditional if %q", jobID, step.If)
 					}
-					sawSetupGo = true
 					setupGoIdx = i
 					if got := fmt.Sprint(step.With["go-version"]); got != "1.27.5" {
-						return fmt.Errorf("setup-go go-version = %q, want 1.27.5", got)
+						return fmt.Errorf("job %q setup-go go-version = %q, want 1.27.5", jobID, got)
 					}
 				case strings.HasPrefix(step.Uses, "actions/upload-artifact@"):
 					ifCond := strings.TrimSpace(step.If)
-					if ifCond == "always()" || ifCond == "${{ always() }}" {
-						sawAlwaysUpload = true
+					if !slices.Contains(spec.wantUploadIf, ifCond) {
+						return fmt.Errorf("job %q upload-artifact if = %q, want one of %v", jobID, ifCond, spec.wantUploadIf)
 					}
 					uploadIdx = i
 					rawPath, ok := step.With["path"]
 					if !ok {
-						return fmt.Errorf("upload-artifact step missing path")
+						return fmt.Errorf("job %q upload-artifact step missing path", jobID)
 					}
 					pathStr, ok := rawPath.(string)
 					if !ok || strings.TrimSpace(pathStr) == "" {
-						return fmt.Errorf("upload-artifact step missing path")
+						return fmt.Errorf("job %q upload-artifact step missing path", jobID)
 					}
 					uploadPath = strings.TrimSpace(pathStr)
 					if got := fmt.Sprint(step.With["if-no-files-found"]); got != "error" {
-						return fmt.Errorf("upload-artifact if-no-files-found = %q, want \"error\"", got)
+						return fmt.Errorf("job %q upload-artifact if-no-files-found = %q, want \"error\"", jobID, got)
 					}
 				default:
 					return fmt.Errorf("job %q step %d uses unexpected action %q", jobID, i, step.Uses)
 				}
 			}
-			if strings.Contains(step.Run, "scripts/verify_contrib_gates.sh") {
+			switch {
+			case spec.expectResolveMain && step.ID == "resolve-main":
+				if strings.TrimSpace(step.If) != "" {
+					return fmt.Errorf("job %q resolve-main step sets conditional if %q", jobID, step.If)
+				}
+				if !strings.Contains(step.Run, "git ls-remote --heads https://github.com/open-telemetry/opentelemetry-collector-contrib.git refs/heads/main") ||
+					!strings.Contains(step.Run, "^[0-9a-f]{40}$") ||
+					!strings.Contains(step.Run, "GITHUB_OUTPUT") {
+					return fmt.Errorf("job %q resolve-main step must resolve and validate 40-char contrib main SHA into GITHUB_OUTPUT", jobID)
+				}
+				resolveIdx = i
+			case strings.Contains(step.Run, "scripts/verify_contrib_gates.sh"):
 				if strings.TrimSpace(step.Run) != "./scripts/verify_contrib_gates.sh" {
-					return fmt.Errorf("verify step run = %q, want exact \"./scripts/verify_contrib_gates.sh\"", step.Run)
+					return fmt.Errorf("job %q verify step run = %q, want exact \"./scripts/verify_contrib_gates.sh\"", jobID, step.Run)
 				}
 				if strings.TrimSpace(step.If) != "" {
-					return fmt.Errorf("verify step sets conditional if %q", step.If)
+					return fmt.Errorf("job %q verify step sets conditional if %q", jobID, step.If)
 				}
-				sawScriptStep = true
 				scriptIdx = i
 				expectedEnvKeys := []string{"CONTRIB_SHA", "LIBRARY_VERSION", "USE_LOCAL_CHECKOUT", "WORK_DIR", "LOG_DIR"}
 				for _, envKey := range expectedEnvKeys {
 					if strings.TrimSpace(step.Env[envKey]) == "" {
-						return fmt.Errorf("verify step missing env %s", envKey)
+						return fmt.Errorf("job %q verify step missing env %s", jobID, envKey)
 					}
 				}
 				if len(step.Env) != len(expectedEnvKeys) {
-					return fmt.Errorf("verify step env has %d keys (%v), want strictly %v", len(step.Env), step.Env, expectedEnvKeys)
+					return fmt.Errorf("job %q verify step env has %d keys (%v), want strictly %v", jobID, len(step.Env), step.Env, expectedEnvKeys)
 				}
 				for _, binding := range []struct {
 					envKey   string
 					wantExpr string
 				}{
-					{"CONTRIB_SHA", "${{ inputs.contrib_sha }}"},
-					{"LIBRARY_VERSION", "${{ inputs.library_version }}"},
-					{"USE_LOCAL_CHECKOUT", "${{ inputs.use_local_checkout }}"},
+					{"CONTRIB_SHA", spec.wantContribSHAExpr},
+					{"LIBRARY_VERSION", spec.wantLibraryVerExpr},
+					{"USE_LOCAL_CHECKOUT", spec.wantUseLocalExpr},
 				} {
 					if strings.TrimSpace(step.Env[binding.envKey]) != binding.wantExpr {
-						return fmt.Errorf("verify step env %s = %q, want %q", binding.envKey, step.Env[binding.envKey], binding.wantExpr)
+						return fmt.Errorf("job %q verify step env %s = %q, want %q", jobID, binding.envKey, step.Env[binding.envKey], binding.wantExpr)
 					}
 				}
 				verifyLogDir = strings.TrimSpace(step.Env["LOG_DIR"])
-			} else if strings.TrimSpace(step.Run) != "" {
+			case strings.TrimSpace(step.Run) != "":
 				return fmt.Errorf("job %q step %d (%q) runs unexpected command %q", jobID, i, step.Name, step.Run)
 			}
 		}
-		if checkoutIdx >= 0 && setupGoIdx >= 0 && scriptIdx >= 0 && uploadIdx >= 0 {
+
+		if checkoutIdx < 0 {
+			return fmt.Errorf("job %q missing actions/checkout step", jobID)
+		}
+		if setupGoIdx < 0 {
+			return fmt.Errorf("job %q missing actions/setup-go step", jobID)
+		}
+		if scriptIdx < 0 {
+			return fmt.Errorf("job %q missing step invoking scripts/verify_contrib_gates.sh", jobID)
+		}
+		if uploadIdx < 0 {
+			return fmt.Errorf("job %q missing actions/upload-artifact step", jobID)
+		}
+		if spec.expectResolveMain {
+			if resolveIdx < 0 {
+				return fmt.Errorf("job %q missing resolve-main step", jobID)
+			}
+			if checkoutIdx >= setupGoIdx || setupGoIdx >= resolveIdx || resolveIdx >= scriptIdx || scriptIdx >= uploadIdx {
+				return fmt.Errorf("job %q step order checkout=%d setup-go=%d resolve=%d verify=%d upload=%d, want strictly increasing",
+					jobID, checkoutIdx, setupGoIdx, resolveIdx, scriptIdx, uploadIdx)
+			}
+			if len(job.Steps) != 5 {
+				return fmt.Errorf("job %q has %d steps, want 5", jobID, len(job.Steps))
+			}
+		} else {
 			if checkoutIdx >= setupGoIdx || setupGoIdx >= scriptIdx || scriptIdx >= uploadIdx {
 				return fmt.Errorf("job %q step order checkout=%d setup-go=%d verify=%d upload=%d, want strictly increasing",
 					jobID, checkoutIdx, setupGoIdx, scriptIdx, uploadIdx)
@@ -261,24 +416,81 @@ func validateContribVerifyWorkflow(raw []byte) error {
 		}
 	}
 
-	if !sawCheckout {
-		return fmt.Errorf("missing actions/checkout step")
-	}
-	if !sawSetupGo {
-		return fmt.Errorf("missing actions/setup-go step")
-	}
-	if !sawScriptStep {
-		return fmt.Errorf("missing step invoking scripts/verify_contrib_gates.sh")
-	}
-	if !sawAlwaysUpload {
-		return fmt.Errorf("missing actions/upload-artifact step with if: always()")
-	}
 	return nil
 }
 
 func TestContribVerifyWorkflowContract(t *testing.T) {
 	raw := []byte(testsupport.ReadRepoText(t, contribVerifyWorkflowPath))
 	require.NoError(t, validateContribVerifyWorkflow(raw))
+
+	if _, lookErr := exec.LookPath("bash"); lookErr == nil {
+		var wf contribVerifyWorkflow
+		require.NoError(t, yaml.Unmarshal(raw, &wf))
+		var resolveRun string
+		for _, step := range wf.Jobs["verify-contrib-floating-main"].Steps {
+			if step.ID == "resolve-main" {
+				resolveRun = step.Run
+				p := filepath.Join(t.TempDir(), "resolve-main.sh")
+				require.NoError(t, os.WriteFile(p, []byte("#!/usr/bin/env bash\n"+step.Run+"\n"), 0o600))
+				require.NoError(t, checkBashSyntax(p))
+			}
+		}
+		require.NotEmpty(t, resolveRun, "resolve-main step script must be non-empty")
+
+		if runtime.GOOS != "windows" {
+			const goodSHA = "0123456789abcdef0123456789abcdef01234567"
+			for _, tc := range []struct {
+				name       string
+				lsOut      string
+				wantErr    bool
+				wantOutput string
+			}{
+				{
+					name:       "valid 40-char SHA",
+					lsOut:      goodSHA + "\trefs/heads/main\n",
+					wantOutput: "contrib_sha=" + goodSHA + "\n",
+				},
+				{
+					name:    "empty ls-remote output fails closed",
+					lsOut:   "",
+					wantErr: true,
+				},
+				{
+					name:    "non-hex injection output fails closed",
+					lsOut:   "--upload-pack=evil\trefs/heads/main\n",
+					wantErr: true,
+				},
+			} {
+				t.Run("resolve-main/"+tc.name, func(t *testing.T) {
+					binDir := t.TempDir()
+					outFile := filepath.Join(t.TempDir(), "github_output.txt")
+					require.NoError(t, os.WriteFile(outFile, nil, 0o600))
+					shim := filepath.Join(binDir, "git")
+					shimBody := "#!/bin/sh\nprintf '%s' \"$FAKE_LS_REMOTE_OUT\"\n"
+					require.NoError(t, os.WriteFile(shim, []byte(shimBody), 0o700))
+
+					cmd := exec.Command("bash", "--noprofile", "--norc", "-c", resolveRun)
+					cmd.Env = append(os.Environ(),
+						"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+						"GITHUB_OUTPUT="+outFile,
+						"FAKE_LS_REMOTE_OUT="+tc.lsOut,
+					)
+					out, err := cmd.CombinedOutput()
+					if tc.wantErr {
+						require.Error(t, err, "expected failure, got output: %s", string(out))
+						rawOut, readErr := os.ReadFile(outFile)
+						require.NoError(t, readErr)
+						assert.Empty(t, string(rawOut))
+						return
+					}
+					require.NoErrorf(t, err, "resolve-main failed: %s", string(out))
+					rawOut, readErr := os.ReadFile(outFile)
+					require.NoError(t, readErr)
+					assert.Equal(t, tc.wantOutput, string(rawOut))
+				})
+			}
+		}
+	}
 }
 
 func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
@@ -353,11 +565,46 @@ func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 			wantErr: "verify step sets conditional if",
 		},
 		{
-			name: "job-level conditional if",
+			name: "dispatch job conditional changed to false",
 			mutate: func(s string) string {
-				return strings.Replace(s, "    runs-on: ubuntu-latest\n", "    if: false\n    runs-on: ubuntu-latest\n", 1)
+				return strings.Replace(s, "    if: github.event_name == 'workflow_dispatch'\n", "    if: false\n", 1)
 			},
-			wantErr: "sets conditional if",
+			wantErr: "job \"verify-contrib-gates\" if",
+		},
+		{
+			name: "PR job sets continue-on-error true",
+			mutate: func(s string) string {
+				return strings.Replace(s, "    if: github.event_name == 'pull_request'\n", "    if: github.event_name == 'pull_request'\n    continue-on-error: true\n", 1)
+			},
+			wantErr: "job \"verify-contrib-gates-pr\" sets continue-on-error",
+		},
+		{
+			name: "floating main job drops continue-on-error true",
+			mutate: func(s string) string {
+				return strings.Replace(s, "    if: github.event_name == 'schedule'\n    continue-on-error: true\n", "    if: github.event_name == 'schedule'\n", 1)
+			},
+			wantErr: "must be non-blocking",
+		},
+		{
+			name: "floating main job runs on pull_request",
+			mutate: func(s string) string {
+				return strings.Replace(s, "    if: github.event_name == 'schedule'\n", "    if: github.event_name == 'pull_request'\n", 1)
+			},
+			wantErr: "job \"verify-contrib-floating-main\" if",
+		},
+		{
+			name: "PR job unpins CONTRIB_SHA to main",
+			mutate: func(s string) string {
+				return strings.Replace(s, "          CONTRIB_SHA: 'e70e729ba001613ee170c5afb025d51546416b20'\n", "          CONTRIB_SHA: 'main'\n", 1)
+			},
+			wantErr: "verify step env CONTRIB_SHA",
+		},
+		{
+			name: "PR job disables USE_LOCAL_CHECKOUT",
+			mutate: func(s string) string {
+				return strings.Replace(s, "          CONTRIB_SHA: 'e70e729ba001613ee170c5afb025d51546416b20'\n          LIBRARY_VERSION: 'v0.2.0'\n          USE_LOCAL_CHECKOUT: 'true'\n", "          CONTRIB_SHA: 'e70e729ba001613ee170c5afb025d51546416b20'\n          LIBRARY_VERSION: 'v0.2.0'\n          USE_LOCAL_CHECKOUT: 'false'\n", 1)
+			},
+			wantErr: "verify step env USE_LOCAL_CHECKOUT",
 		},
 		{
 			name: "extra pre-step overwriting verify_contrib_gates.sh",
@@ -402,11 +649,18 @@ func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 			wantErr: "workflow env",
 		},
 		{
+			name: "checkout step missing persist-credentials false",
+			mutate: func(s string) string {
+				return strings.Replace(s, "        with:\n          persist-credentials: false\n", "", 1)
+			},
+			wantErr: "persist-credentials: false",
+		},
+		{
 			name: "checkout step with custom repository",
 			mutate: func(s string) string {
-				return strings.Replace(s, "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\n", "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\n        with:\n          repository: someone/fork\n", 1)
+				return strings.Replace(s, "        with:\n          persist-credentials: false\n", "        with:\n          persist-credentials: false\n          repository: someone/fork\n", 1)
 			},
-			wantErr: "checkout step sets custom with",
+			wantErr: "persist-credentials: false",
 		},
 		{
 			name: "extra third-party SHA-pinned action step",
@@ -423,11 +677,11 @@ func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 			wantErr: "sets container",
 		},
 		{
-			name: "second job defined in workflow",
+			name: "fourth job defined in workflow",
 			mutate: func(s string) string {
 				return s + "\n  extra-job:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
 			},
-			wantErr: "workflow defines 2 jobs, want 1",
+			wantErr: "workflow defines 4 jobs, want 3",
 		},
 		{
 			name: "unpinned action tag",
@@ -444,18 +698,46 @@ func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 			wantErr: "top-level permissions",
 		},
 		{
-			name: "unexpected pull_request trigger",
+			name: "unexpected pull_request_target trigger",
 			mutate: func(s string) string {
-				return strings.Replace(s, "on:\n  workflow_dispatch:", "on:\n  pull_request:\n  workflow_dispatch:", 1)
+				return strings.Replace(s, "on:\n  pull_request:", "on:\n  pull_request_target:\n  pull_request:", 1)
 			},
-			wantErr: "want only workflow_dispatch",
+			wantErr: "want strictly",
+		},
+		{
+			name: "pull_request missing go.mod path filter",
+			mutate: func(s string) string {
+				return strings.Replace(s, "      - 'go.mod'\n", "", 1)
+			},
+			wantErr: "pull_request.paths missing required filter \"go.mod\"",
+		},
+		{
+			name: "schedule changed to daily instead of weekly",
+			mutate: func(s string) string {
+				return strings.Replace(s, "- cron: '17 7 * * 1'", "- cron: '17 7 * * *'", 1)
+			},
+			wantErr: "want single weekly cron expression",
+		},
+		{
+			name: "concurrency cancels non-PR runs",
+			mutate: func(s string) string {
+				return strings.Replace(s, "cancel-in-progress: ${{ github.event_name == 'pull_request' }}", "cancel-in-progress: true", 1)
+			},
+			wantErr: "concurrency.cancel-in-progress",
+		},
+		{
+			name: "resolve-main drops 40-char hex SHA validation",
+			mutate: func(s string) string {
+				return strings.Replace(s, "^[0-9a-f]{40}$", "^[0-9a-f]+$", 1)
+			},
+			wantErr: "resolve-main step must resolve and validate 40-char contrib main SHA",
 		},
 		{
 			name: "artifact upload missing always()",
 			mutate: func(s string) string {
 				return strings.Replace(s, "if: always()", "if: success()", 1)
 			},
-			wantErr: "if: always()",
+			wantErr: "upload-artifact if",
 		},
 		{
 			name: "missing use_local_checkout input",
@@ -495,7 +777,7 @@ func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 		{
 			name: "missing actions/checkout step",
 			mutate: func(s string) string {
-				return strings.Replace(s, "      - name: Check out repository\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\n", "", 1)
+				return strings.Replace(s, "      - name: Check out repository\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\n        with:\n          persist-credentials: false\n", "", 1)
 			},
 			wantErr: "missing actions/checkout step",
 		},
@@ -507,21 +789,21 @@ func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 			wantErr: "verify step missing env WORK_DIR",
 		},
 		{
-			name: "CONTRIB_SHA does not reference inputs",
+			name: "CONTRIB_SHA does not reference inputs on dispatch job",
 			mutate: func(s string) string {
 				return strings.Replace(s, "CONTRIB_SHA: ${{ inputs.contrib_sha }}", "CONTRIB_SHA: 87eb65f5e96d9d70315ee401515c330c105d2a63", 1)
 			},
 			wantErr: "verify step env CONTRIB_SHA",
 		},
 		{
-			name: "LIBRARY_VERSION does not reference inputs",
+			name: "LIBRARY_VERSION does not reference inputs on dispatch job",
 			mutate: func(s string) string {
 				return strings.Replace(s, "LIBRARY_VERSION: ${{ inputs.library_version }}", "LIBRARY_VERSION: v0.1.0", 1)
 			},
 			wantErr: "verify step env LIBRARY_VERSION",
 		},
 		{
-			name: "USE_LOCAL_CHECKOUT does not reference inputs",
+			name: "USE_LOCAL_CHECKOUT does not reference inputs on dispatch job",
 			mutate: func(s string) string {
 				return strings.Replace(s, "USE_LOCAL_CHECKOUT: ${{ inputs.use_local_checkout }}", "USE_LOCAL_CHECKOUT: \"false\"", 1)
 			},
@@ -537,7 +819,7 @@ func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 		{
 			name: "checkout step ordered after setup-go",
 			mutate: func(s string) string {
-				checkoutBlock := "      - name: Check out repository\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\n\n"
+				checkoutBlock := "      - name: Check out repository\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\n        with:\n          persist-credentials: false\n\n"
 				setupGoBlock := "      - name: Set up Go\n        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7\n        with:\n          go-version: '1.27.5'\n          cache: true\n\n"
 				return strings.Replace(s, checkoutBlock+setupGoBlock, setupGoBlock+checkoutBlock, 1)
 			},
