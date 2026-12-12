@@ -4842,3 +4842,187 @@ func TestSignalExporterShutdownPropagatesContext(t *testing.T) {
 		}
 	})
 }
+
+func TestLogsExporterStartupWarnsOnRedactedFallbackIdentityAttrs(t *testing.T) {
+	newSet := func() (component.TelemetrySettings, *observer.ObservedLogs) {
+		core, logs := observer.New(zap.WarnLevel)
+		return component.TelemetrySettings{
+			Logger:        zap.New(core),
+			MeterProvider: noop.NewMeterProvider(),
+		}, logs
+	}
+
+	t.Run("warns on log.iostream with normalized key while Validate succeeds", func(t *testing.T) {
+		set, logs := newSet()
+		cfg := validConfig()
+		cfg.Redaction.Enabled = true
+		cfg.Redaction.BlockedKeys = []string{" LOG.IOSTREAM "}
+
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() unexpected error: %v", err)
+		}
+		if _, err := newLogsExporter(set, cfg); err != nil {
+			t.Fatalf("newLogsExporter() unexpected error: %v", err)
+		}
+
+		warns := logs.FilterLevelExact(zap.WarnLevel).All()
+		if len(warns) != 1 {
+			t.Fatalf("warnings = %d, want 1 (%+v)", len(warns), warns)
+		}
+		ctxMap := warns[0].ContextMap()
+		if ctxMap["column"] != "log_name" || ctxMap["config_field"] != "logs.log_name_attribute" {
+			t.Fatalf("unexpected context fields: %+v", ctxMap)
+		}
+		if gotAttrs, ok := ctxMap["matched_attributes"].([]any); !ok || len(gotAttrs) != 1 || gotAttrs[0] != "log.iostream" {
+			t.Fatalf("matched_attributes = %#v, want [log.iostream]", ctxMap["matched_attributes"])
+		}
+	})
+
+	t.Run("warns on glob colliding with both fallback lists", func(t *testing.T) {
+		set, logs := newSet()
+		cfg := validConfig()
+		cfg.Redaction.Enabled = true
+		cfg.Redaction.BlockedKeys = []string{"gcp.*"}
+
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() unexpected error: %v", err)
+		}
+		if _, err := newLogsExporter(set, cfg); err != nil {
+			t.Fatalf("newLogsExporter() unexpected error: %v", err)
+		}
+
+		warns := logs.FilterLevelExact(zap.WarnLevel).All()
+		if len(warns) != 2 {
+			t.Fatalf("warnings = %d, want 2 (%+v)", len(warns), warns)
+		}
+		byCol := map[string]observer.LoggedEntry{}
+		for _, w := range warns {
+			col, _ := w.ContextMap()["column"].(string)
+			byCol[col] = w
+		}
+		insertWarn, ok := byCol["insert_id"]
+		if !ok {
+			t.Fatalf("missing insert_id warning: %+v", warns)
+		}
+		if gotAttrs, ok := insertWarn.ContextMap()["matched_attributes"].([]any); !ok || len(gotAttrs) != 2 || gotAttrs[0] != "gcp.insert.id" || gotAttrs[1] != "gcp.insert_id" {
+			t.Fatalf("insert_id matched_attributes = %#v, want [gcp.insert.id gcp.insert_id]", insertWarn.ContextMap()["matched_attributes"])
+		}
+		logNameWarn, ok := byCol["log_name"]
+		if !ok {
+			t.Fatalf("missing log_name warning: %+v", warns)
+		}
+		if gotAttrs, ok := logNameWarn.ContextMap()["matched_attributes"].([]any); !ok || len(gotAttrs) != 1 || gotAttrs[0] != "gcp.log_name" {
+			t.Fatalf("log_name matched_attributes = %#v, want [gcp.log_name]", logNameWarn.ContextMap()["matched_attributes"])
+		}
+	})
+
+	t.Run("covers every canonical fallback insert_id and log_name key", func(t *testing.T) {
+		for _, key := range transform.DefaultInsertIDAttributes() {
+			set, logs := newSet()
+			cfg := validConfig()
+			cfg.Redaction.Enabled = true
+			cfg.Redaction.DisableDefaultKeys = true
+			cfg.Redaction.BlockedKeys = []string{key}
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("Validate(%q): %v", key, err)
+			}
+			if _, err := newLogsExporter(set, cfg); err != nil {
+				t.Fatalf("newLogsExporter(%q): %v", key, err)
+			}
+			if got := logs.FilterField(zap.String("column", "insert_id")).Len(); got != 1 {
+				t.Fatalf("fallback insert_id key %q emitted %d warnings, want 1", key, got)
+			}
+		}
+		for _, key := range transform.DefaultLogNameAttributes() {
+			set, logs := newSet()
+			cfg := validConfig()
+			cfg.Redaction.Enabled = true
+			cfg.Redaction.DisableDefaultKeys = true
+			cfg.Redaction.BlockedKeys = []string{key}
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("Validate(%q): %v", key, err)
+			}
+			if _, err := newLogsExporter(set, cfg); err != nil {
+				t.Fatalf("newLogsExporter(%q): %v", key, err)
+			}
+			if got := logs.FilterField(zap.String("column", "log_name")).Len(); got != 1 {
+				t.Fatalf("fallback log_name key %q emitted %d warnings, want 1", key, got)
+			}
+		}
+	})
+
+	t.Run("does not warn when explicit attributes are set, unrelated key is blocked, redaction is off, or signal is not logs", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(*Config)
+			build  func(component.TelemetrySettings, *Config) error
+		}{
+			{
+				name: "explicit attributes set while fallback keys are blocked",
+				mutate: func(cfg *Config) {
+					cfg.Redaction.Enabled = true
+					cfg.Redaction.BlockedKeys = []string{"log.iostream", "gcp.insert.id"}
+					cfg.Logs.InsertIDAttribute = "custom.insert_id"
+					cfg.Logs.LogNameAttribute = "custom.log_name"
+				},
+				build: func(set component.TelemetrySettings, cfg *Config) error {
+					_, err := newLogsExporter(set, cfg)
+					return err
+				},
+			},
+			{
+				name: "unrelated custom blocked key",
+				mutate: func(cfg *Config) {
+					cfg.Redaction.Enabled = true
+					cfg.Redaction.BlockedKeys = []string{"x-custom-secret"}
+				},
+				build: func(set component.TelemetrySettings, cfg *Config) error {
+					_, err := newLogsExporter(set, cfg)
+					return err
+				},
+			},
+			{
+				name: "redaction disabled",
+				mutate: func(cfg *Config) {
+					cfg.Redaction.Enabled = false
+					cfg.Redaction.BlockedKeys = []string{"log.iostream", "gcp.insert.id"}
+				},
+				build: func(set component.TelemetrySettings, cfg *Config) error {
+					_, err := newLogsExporter(set, cfg)
+					return err
+				},
+			},
+			{
+				name: "traces and metrics exporters do not warn on logs fallback keys",
+				mutate: func(cfg *Config) {
+					cfg.Redaction.Enabled = true
+					cfg.Redaction.BlockedKeys = []string{"log.iostream", "gcp.insert.id"}
+				},
+				build: func(set component.TelemetrySettings, cfg *Config) error {
+					if _, err := newTracesExporter(set, cfg); err != nil {
+						return err
+					}
+					_, err := newMetricsExporter(set, cfg)
+					return err
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				set, logs := newSet()
+				cfg := validConfig()
+				tc.mutate(cfg)
+				if err := cfg.Validate(); err != nil {
+					t.Fatalf("Validate(): %v", err)
+				}
+				if err := tc.build(set, cfg); err != nil {
+					t.Fatalf("build(): %v", err)
+				}
+				if warns := logs.FilterLevelExact(zap.WarnLevel).All(); len(warns) != 0 {
+					t.Fatalf("unexpected warnings: %+v", warns)
+				}
+			})
+		}
+	})
+}
