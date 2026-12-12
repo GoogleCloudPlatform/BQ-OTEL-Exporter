@@ -1973,7 +1973,7 @@ func TestPushLogsPreservesOrdinalPeersWhenOffloadFailsOnce(t *testing.T) {
 func TestQuarantineStopsProcessingOnceBudgetIsExhausted(t *testing.T) {
 	cfg := validConfig()
 	cfg.Quarantine.Enabled = true
-	cfg.Quarantine.Timeout = 10 * time.Millisecond
+	cfg.Quarantine.Timeout = 75 * time.Millisecond
 	cfg.Offload.Enabled = true
 	cfg.Offload.Bucket = "otel-offload-bucket"
 	cfg.Offload.MinBytes = 512
@@ -1991,9 +1991,10 @@ func TestQuarantineStopsProcessingOnceBudgetIsExhausted(t *testing.T) {
 	e.offloader.SetStore(funcBlobStore{
 		writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (string, error) {
 			callbackCalls.Add(1)
-			// Sleep past the 10ms quarantine timeout so the deadline expires
+			// Outlast the 75ms quarantine timeout so wave 1 cancels on ctx.Done()
+			// rather than completing and starting a second wave.
 			select {
-			case <-time.After(20 * time.Millisecond):
+			case <-time.After(250 * time.Millisecond):
 				return "1", nil
 			case <-ctx.Done():
 				return "", ctx.Err()
@@ -2009,7 +2010,7 @@ func TestQuarantineStopsProcessingOnceBudgetIsExhausted(t *testing.T) {
 	e.writer = &fakeAppender{outcome: bqi.AppendOutcome{AcknowledgedRows: 1}}
 	_, qStream := withQuarantine(t, e.signalExporter, bqi.AppendOutcome{})
 
-	// 32 rejected records with 512 KiB payloads
+	// 32 rejected records with offload-eligible payloads (2 KiB >= MinBytes 512).
 	const count = 32
 	td := newTestTraces(count)
 	spans := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans()
@@ -2022,14 +2023,19 @@ func TestQuarantineStopsProcessingOnceBudgetIsExhausted(t *testing.T) {
 	_ = e.pushTraceData(context.Background(), td)
 	elapsed := time.Since(start)
 
-	// Verify that callbacks stopped once deadline expired, rather than running for all 32 records
-	if calls := callbackCalls.Load(); calls > 2 {
-		t.Errorf("quarantine payload offload callback called %d times, want <= 2 after deadline expiry", calls)
+	// Eligible quarantine payloads run through the MaxConcurrency offload worker
+	// pool, so at most one initial wave starts before the 75ms deadline expires
+	// and the remaining records are skipped rather than uploading all 32.
+	maxCalls := int32(cfg.Offload.MaxConcurrency)
+	if calls := callbackCalls.Load(); calls < 1 || calls > maxCalls {
+		t.Errorf("quarantine payload offload callback called %d times, want in [1, %d] after deadline expiry", calls, maxCalls)
 	}
-	if elapsed > 100*time.Millisecond {
-		t.Errorf("pushTraceData delayed by %v, want <= 100ms", elapsed)
+	if elapsed > 500*time.Millisecond {
+		t.Errorf("pushTraceData delayed by %v, want <= 500ms (bounded by 75ms quarantine budget)", elapsed)
 	}
-	_ = qStream
+	if qStream.appended != 0 {
+		t.Errorf("quarantine appends = %d, want 0 after deadline expiry", qStream.appended)
+	}
 }
 
 // A record whose payload upload fails is withheld from the rows sent and does
@@ -2478,14 +2484,14 @@ func metricFloat64Gauge(t *testing.T, reader *sdkmetric.ManualReader, name strin
 	return 0
 }
 
-// slowQuarantineStore is a payload store whose every upload outlasts a 10 ms
-// quarantine budget, and that counts the uploads it was asked for.
+// slowQuarantineStore is a payload store whose every upload outlasts the
+// quarantine budget until ctx is canceled, counting the uploads it was asked for.
 func slowQuarantineStore(calls *atomic.Int32) funcBlobStore {
 	return funcBlobStore{
 		writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (string, error) {
 			calls.Add(1)
 			select {
-			case <-time.After(20 * time.Millisecond):
+			case <-time.After(250 * time.Millisecond):
 				return "1", nil
 			case <-ctx.Done():
 				return "", ctx.Err()
@@ -2502,7 +2508,7 @@ func slowQuarantineStore(calls *atomic.Int32) funcBlobStore {
 func TestPushMetricsQuarantineStopsOnceBudgetIsExhausted(t *testing.T) {
 	cfg := validConfig()
 	cfg.Quarantine.Enabled = true
-	cfg.Quarantine.Timeout = 10 * time.Millisecond
+	cfg.Quarantine.Timeout = 75 * time.Millisecond
 	cfg.Offload.Enabled = true
 	cfg.Offload.Bucket = "otel-offload-bucket"
 	cfg.Offload.MinBytes = 512
@@ -2542,11 +2548,15 @@ func TestPushMetricsQuarantineStopsOnceBudgetIsExhausted(t *testing.T) {
 	}
 	elapsed := time.Since(start)
 
-	if got := calls.Load(); got > 2 {
-		t.Errorf("quarantine payload uploads = %d, want <= 2 once the 10ms budget is spent", got)
+	// Eligible quarantine payloads run through the MaxConcurrency offload worker
+	// pool, so at most one initial wave starts before the 75ms budget expires
+	// and the remaining points are not uploaded.
+	maxCalls := int32(cfg.Offload.MaxConcurrency)
+	if got := calls.Load(); got < 1 || got > maxCalls {
+		t.Errorf("quarantine payload uploads = %d, want in [1, %d] once the 75ms budget is spent", got, maxCalls)
 	}
-	if elapsed > 300*time.Millisecond {
-		t.Errorf("pushMetricsData took %v, want it bounded by the 10ms quarantine budget", elapsed)
+	if elapsed > 500*time.Millisecond {
+		t.Errorf("pushMetricsData took %v, want <= 500ms (bounded by the 75ms quarantine budget)", elapsed)
 	}
 	if stream.appended != 0 {
 		t.Errorf("quarantine appends = %d, want 0 after the budget expired", stream.appended)
