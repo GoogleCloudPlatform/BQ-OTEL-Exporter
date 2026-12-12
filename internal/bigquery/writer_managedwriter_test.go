@@ -1269,6 +1269,7 @@ func TestManagedWriterLiveAdditiveAlterTableAcrossStreamPool(t *testing.T) {
 		t.Fatalf("NewManagedStream for schema update verification: %v", err)
 	}
 	defer func() { _ = ms.Close() }()
+	streamCreatedAt := time.Now()
 
 	if res, err := ms.AppendRows(ctx, [][]byte{encodeRow("pre-update")}); err != nil {
 		t.Fatalf("initial AppendRows on verification stream: %v", err)
@@ -1288,15 +1289,29 @@ func TestManagedWriterLiveAdditiveAlterTableAcrossStreamPool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("proto.Marshal(rowV3): %v", err)
 	}
+	// managedwriter's simplex connection promotes UpdateSchemaDescriptor only
+	// when the revised template's time.Now() is strictly after the initial
+	// template's versionTime; wait for a clock tick so coarse monotonic timers
+	// (such as Windows) do not silently skip schema promotion and omit
+	// WriterSchema on the updated AppendRowsRequest.
+	for !time.Now().After(streamCreatedAt) {
+		time.Sleep(time.Millisecond)
+	}
 	if res, err := ms.AppendRows(ctx, [][]byte{rawV3}, managedwriter.UpdateSchemaDescriptor(desc)); err != nil {
 		t.Fatalf("AppendRows with UpdateSchemaDescriptor(LastUpdatedDescriptor): %v", err)
 	} else if _, err := res.GetResult(ctx); err != nil {
 		t.Fatalf("bqfake rejected LastUpdatedDescriptor on stream update: %v", err)
 	}
 	allRows := srv.Rows(qualKey)
+	if len(allRows) != wantRows+2 {
+		t.Fatalf("bqfake RowCount after stream update = %d, want %d", len(allRows), wantRows+2)
+	}
 	lastRow := allRows[len(allRows)-1]
+	if lastRow["event_id"] != "post-update" || lastRow["tenant_id"] != "tenant-a" || lastRow["rollout_stage"] != int64(3) {
+		t.Fatalf("decoded v3 row = %#v, want event_id=post-update tenant_id=tenant-a rollout_stage=3", lastRow)
+	}
 	metaMap, ok := lastRow["extra_meta"].(map[string]any)
 	if !ok || metaMap["cluster"] != "us-central1" {
-		t.Fatalf("decoded v3 row extra_meta = %#v, want map[cluster:us-central1]", lastRow["extra_meta"])
+		t.Fatalf("decoded v3 row extra_meta = %#v (row=%#v), want map[cluster:us-central1]", lastRow["extra_meta"], lastRow)
 	}
 }
