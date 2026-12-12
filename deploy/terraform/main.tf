@@ -2794,9 +2794,11 @@ resource "google_kms_crypto_key_iam_member" "bq_encryptor" {
 # --- Optional Continuous Queries alerting infrastructure ---
 #
 # When enable_continuous_queries is set, this module provisions the alert sink
-# table (otel_alerts), the Pub/Sub alert topic, a dedicated service account for
-# Continuous Query jobs, least-privilege IAM bindings, and an Enterprise or
-# Enterprise Plus reservation assignment with job_type = "CONTINUOUS".
+# table (otel_alerts), the Pub/Sub alert topic, a Pub/Sub BigQuery subscription
+# streaming topic alerts into otel_alerts, a dedicated service account for
+# Continuous Query jobs, least-privilege IAM bindings (including the Pub/Sub
+# service agent's table permissions), and an Enterprise or Enterprise Plus
+# reservation assignment with job_type = "CONTINUOUS".
 # otel_alerts inherits the dataset's default encryption when CMEK is enabled.
 
 locals {
@@ -2816,6 +2818,13 @@ locals {
     can(regex("^[a-z](?:[a-z0-9_]*[a-z0-9])?$", var.dataset_id)) && !can(regex("_[0-9a-f]{8}$", var.dataset_id)) && length("otel-alerts-${var.dataset_id}") <= 240
     ? "otel-alerts-${var.dataset_id}"
     : "otel-alerts-${trim(substr(local.cq_dataset_slug, 0, min(length(local.cq_dataset_slug), 234)), "-")}-${local.cq_dataset_hash}"
+  )
+  # Always starts with "otel-alerts-bq-" (letter, not "goog"), contains only [a-z0-9_-],
+  # is between 16 and 255 chars, and never collides across case/underscore/truncation variants.
+  otel_alerts_subscription_name = (
+    can(regex("^[a-z](?:[a-z0-9_]*[a-z0-9])?$", var.dataset_id)) && !can(regex("_[0-9a-f]{8}$", var.dataset_id)) && length("otel-alerts-bq-${var.dataset_id}") <= 240
+    ? "otel-alerts-bq-${var.dataset_id}"
+    : "otel-alerts-bq-${trim(substr(local.cq_dataset_slug, 0, min(length(local.cq_dataset_slug), 231)), "-")}-${local.cq_dataset_hash}"
   )
 }
 
@@ -2869,6 +2878,68 @@ resource "google_pubsub_topic" "otel_alerts" {
       error_message = "Derived Pub/Sub topic name ${local.otel_alerts_topic_name} must start with a letter, not begin with goog, and be 3 to 255 characters."
     }
   }
+}
+
+# Resolve the project number only when Continuous Queries are enabled so the
+# Google-managed Pub/Sub service agent (service-<number>@gcp-sa-pubsub...) can
+# be granted least-privilege write and metadata-read roles on otel_alerts
+# before creating the BigQuery subscription.
+data "google_project" "continuous_queries" {
+  count = var.enable_continuous_queries ? 1 : 0
+
+  project_id = var.project_id
+}
+
+resource "google_bigquery_table_iam_member" "pubsub_alerts_writer" {
+  count = var.enable_continuous_queries ? 1 : 0
+
+  project    = var.project_id
+  dataset_id = google_bigquery_dataset.otel.dataset_id
+  table_id   = google_bigquery_table.otel_alerts[0].table_id
+  role       = "roles/bigquery.dataEditor"
+  member     = "serviceAccount:service-${data.google_project.continuous_queries[0].number}@gcp-sa-pubsub.iam.gserviceaccount.com"
+}
+
+resource "google_bigquery_table_iam_member" "pubsub_alerts_metadata_viewer" {
+  count = var.enable_continuous_queries ? 1 : 0
+
+  project    = var.project_id
+  dataset_id = google_bigquery_dataset.otel.dataset_id
+  table_id   = google_bigquery_table.otel_alerts[0].table_id
+  role       = "roles/bigquery.metadataViewer"
+  member     = "serviceAccount:service-${data.google_project.continuous_queries[0].number}@gcp-sa-pubsub.iam.gserviceaccount.com"
+}
+
+resource "google_pubsub_subscription" "otel_alerts_bq" {
+  count = var.enable_continuous_queries ? 1 : 0
+
+  name   = local.otel_alerts_subscription_name
+  topic  = google_pubsub_topic.otel_alerts[0].id
+  labels = var.labels
+
+  # Keep the alert subscription alive across quiet alert-free periods; Pub/Sub
+  # otherwise expires and deletes inactive subscriptions after 31 days.
+  expiration_policy {
+    ttl = ""
+  }
+
+  bigquery_config {
+    table               = "${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_alerts[0].table_id}"
+    use_table_schema    = true
+    drop_unknown_fields = false
+  }
+
+  lifecycle {
+    precondition {
+      condition     = can(regex("^[A-Za-z][A-Za-z0-9_~+.%-]{2,254}$", local.otel_alerts_subscription_name)) && !can(regex("^(?i)goog", local.otel_alerts_subscription_name)) && length(local.otel_alerts_subscription_name) <= 255
+      error_message = "Derived Pub/Sub subscription name ${local.otel_alerts_subscription_name} must start with a letter, not begin with goog, and be 3 to 255 characters."
+    }
+  }
+
+  depends_on = [
+    google_bigquery_table_iam_member.pubsub_alerts_writer,
+    google_bigquery_table_iam_member.pubsub_alerts_metadata_viewer,
+  ]
 }
 
 resource "google_service_account" "continuous_queries" {
