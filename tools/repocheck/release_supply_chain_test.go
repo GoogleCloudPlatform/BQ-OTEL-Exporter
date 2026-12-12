@@ -12193,9 +12193,7 @@ cp "$file" "$RELEASE_TEST_DIR/predicates/${mode}-${subject##*@}.json"`,
 		"DIGEST=sha256:"+strings.Repeat("c", 64),
 	)
 	if output, err := cmd.CombinedOutput(); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("SBOM script timed out: %w (%w): %s", ctxErr, err, output)
-		}
+		failIfBoundedCommandTimedOut(ctx, t, "SBOM script", err, output)
 		return fmt.Errorf("SBOM script failed: %w: %s", err, output)
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, "commands"))
@@ -13490,7 +13488,7 @@ func runWorkflowBashScript(t *testing.T, script string, opts exitGateReplayOpts,
 			t.Helper()
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, "git", args...)
+			cmd := newBoundedCommand(ctx, "git", args...)
 			cmd.Dir = workDir
 			cmd.Env = gitEnv
 			out, err := cmd.CombinedOutput()
@@ -13617,11 +13615,8 @@ func runWorkflowBashScript(t *testing.T, script string, opts exitGateReplayOpts,
 		ghCalls:     readTabLog(t, ghLogPath),
 	}
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			res.err = fmt.Errorf("%w (%w): %s", ctxErr, err, combined)
-		} else {
-			res.err = fmt.Errorf("%w: %s", err, combined)
-		}
+		failIfBoundedCommandTimedOut(ctx, t, "workflow bash script", err, combined)
+		res.err = fmt.Errorf("%w: %s", err, combined)
 	}
 	if raw, rerr := os.ReadFile(filepath.Join(dir, "gcloud.log")); rerr == nil {
 		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
@@ -14081,7 +14076,9 @@ func TestReleaseExitGateSubmitScript(t *testing.T) {
 			}
 			runGit := func(workDir string, args ...string) string {
 				t.Helper()
-				cmd := exec.Command(realGitBin, args...)
+				gitCtx, gitCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer gitCancel()
+				cmd := newBoundedCommand(gitCtx, realGitBin, args...)
 				cmd.Dir = workDir
 				cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
 				out, err := cmd.CombinedOutput()
@@ -14178,7 +14175,9 @@ fi
 			if midFlight {
 				midFlag = "1"
 			}
-			cmd := newCleanBashCmd("bash", "--noprofile", "--norc", "-c", submitStep.Run)
+			stepCtx, stepCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer stepCancel()
+			cmd := newBoundedBashCommand(stepCtx, "--noprofile", "--norc", "-c", submitStep.Run)
 			cmd.Dir = workDir
 			cmd.Env = cleanBashEnv(
 				"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
@@ -14208,6 +14207,7 @@ fi
 			out, err := cmd.CombinedOutput()
 			var res exitGateReplayResult
 			if err != nil {
+				failIfBoundedCommandTimedOut(stepCtx, t, "submit_staged script", err, out)
 				res.err = fmt.Errorf("%w: %s", err, out)
 			}
 			if raw, rerr := os.ReadFile(filepath.Join(workDir, "gcloud.log")); rerr == nil {
@@ -14945,7 +14945,9 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 		repoDir := t.TempDir()
 		runGit := func(args ...string) string {
 			t.Helper()
-			cmd := exec.Command("git", args...)
+			gitCtx, gitCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer gitCancel()
+			cmd := newBoundedCommand(gitCtx, "git", args...)
 			cmd.Dir = repoDir
 			out, err := cmd.CombinedOutput()
 			if err != nil {
@@ -14986,9 +14988,7 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 			)
 			out, err := cmd.CombinedOutput()
 			if err != nil {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return fmt.Errorf("%w (%w): %s", ctxErr, err, out)
-				}
+				failIfBoundedCommandTimedOut(ctx, t, "verify_ref script", err, out)
 				return fmt.Errorf("%w: %s", err, out)
 			}
 			return nil
@@ -17343,7 +17343,9 @@ func TestReleaseResolveManifestDigestStep(t *testing.T) {
 		if dockerFail {
 			notFoundFlag = "1"
 		}
-		cmd := newCleanBashCmd("bash", "--noprofile", "--norc", "-c", step.Run)
+		stepCtx, stepCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer stepCancel()
+		cmd := newBoundedBashCommand(stepCtx, "--noprofile", "--norc", "-c", step.Run)
 		cmd.Dir = dir
 		cmd.Env = cleanBashEnv(
 			"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
@@ -17364,6 +17366,7 @@ func TestReleaseResolveManifestDigestStep(t *testing.T) {
 			}
 		}
 		if err != nil {
+			failIfBoundedCommandTimedOut(stepCtx, t, "resolve_digest script", err, out)
 			return outputs, fmt.Errorf("%w: %s", err, out)
 		}
 		return outputs, nil
@@ -17660,17 +17663,17 @@ func TestGoReleaserImmutabilityAndGitIgnore(t *testing.T) {
 	gitEnv := append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	initCmd := exec.CommandContext(ctx, "git", "-C", repoDir, "init", "-q")
+	initCmd := newBoundedCommand(ctx, "git", "-C", repoDir, "init", "-q")
 	initCmd.Env = gitEnv
 	if out, err := initCmd.CombinedOutput(); err != nil {
 		t.Fatalf("git init failed: %v: %s", err, out)
 	}
-	ignoreCmd := exec.CommandContext(ctx, "git", "-C", repoDir, "check-ignore", "-q", "gha-creds-12345.json")
+	ignoreCmd := newBoundedCommand(ctx, "git", "-C", repoDir, "check-ignore", "-q", "gha-creds-12345.json")
 	ignoreCmd.Env = gitEnv
 	if out, err := ignoreCmd.CombinedOutput(); err != nil {
 		t.Fatalf(".gitignore must ignore google-github-actions/auth credential files (gha-creds-*.json): %v: %s", err, out)
 	}
-	untrackedCmd := exec.CommandContext(ctx, "git", "-C", repoDir, "check-ignore", "-q", "untracked-control.txt")
+	untrackedCmd := newBoundedCommand(ctx, "git", "-C", repoDir, "check-ignore", "-q", "untracked-control.txt")
 	untrackedCmd.Env = gitEnv
 	if err := untrackedCmd.Run(); err == nil {
 		t.Fatal("git check-ignore unexpectedly ignored untracked-control.txt")
@@ -17722,7 +17725,7 @@ func replayPromoteLatestFull(t *testing.T, script string, opts promoteLatestRepl
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd := newBoundedCommand(ctx, "git", args...)
 		cmd.Dir = workDir
 		cmd.Env = gitEnv
 		out, err := cmd.CombinedOutput()
@@ -17826,9 +17829,7 @@ func replayPromoteLatestFull(t *testing.T, script string, opts promoteLatestRepl
 	cmd.Env = cleanBashEnv(extraEnv...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			err = fmt.Errorf("%w (%w)", ctxErr, err)
-		}
+		failIfBoundedCommandTimedOut(ctx, t, "promote-latest script", err, out)
 	}
 	return promoteLatestReplayResult{
 		out:         string(out),
@@ -22364,6 +22365,7 @@ func cleanBashEnv(extra ...string) []string {
 func newCleanBashCmd(bashBin string, args ...string) *exec.Cmd {
 	cmd := exec.Command(bashBin, args...)
 	cmd.Env = cleanBashEnv()
+	cmd.WaitDelay = boundedBashWaitDelay
 	return cmd
 }
 
