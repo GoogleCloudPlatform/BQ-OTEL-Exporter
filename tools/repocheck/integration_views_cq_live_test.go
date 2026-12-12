@@ -204,13 +204,19 @@ func extractContinuousQuerySQLVariants(t *testing.T, name, rendered, project, da
 		t.Fatalf("%s missing ') AS message' closing STRUCT wrapper", name)
 	}
 	const coreHeaderSuffix = "trace_id,\n        span_id,"
-	coreCols, payloadCols, ok := strings.Cut(structFields, coreHeaderSuffix)
+	coreCols, payloadExpr, ok := strings.Cut(structFields, coreHeaderSuffix)
 	if !ok {
 		t.Fatalf("%s STRUCT fields missing standard header ending with trace_id, span_id", name)
 	}
+	payloadTrim := strings.TrimSpace(payloadExpr)
+	if strings.HasPrefix(payloadTrim, "TO_JSON_STRING(") {
+		payloadTrim = "TO_JSON(" + strings.TrimPrefix(payloadTrim, "TO_JSON_STRING(")
+	} else {
+		payloadTrim = fmt.Sprintf("TO_JSON(STRUCT(\n%s\n  )) AS payload", payloadTrim)
+	}
 	insertSQL = fmt.Sprintf(
-		"INSERT INTO `%s.%s.otel_alerts` (\n  alert_id, alert_kind, event_time, service_name, trace_id, span_id, payload\n)\nSELECT\n%s%s\n  TO_JSON(STRUCT(\n%s\n  )) AS payload\n%s;",
-		project, dataset, coreCols, coreHeaderSuffix, strings.TrimSpace(payloadCols), strings.TrimSpace(fromTail),
+		"INSERT INTO `%s.%s.otel_alerts` (\n  alert_id, alert_kind, event_time, service_name, trace_id, span_id, payload\n)\nSELECT\n%s%s\n  %s\n%s;",
+		project, dataset, coreCols, coreHeaderSuffix, payloadTrim, strings.TrimSpace(fromTail),
 	)
 	return innerSelect, insertSQL
 }
