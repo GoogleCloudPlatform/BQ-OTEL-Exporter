@@ -5,6 +5,7 @@ package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/too
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 
 	"go.opentelemetry.io/collector/confmap"
@@ -4833,7 +4835,10 @@ func readRecordedInvocations(recDir, prefix string) ([]recordedInvocation, error
 	return out, nil
 }
 
-func runGKEBindingFence(lang, script string, envVars []string) ([]recordedInvocation, error) {
+func runGKEBindingFence(tb testing.TB, lang, script string, envVars []string) ([]recordedInvocation, error) {
+	if tb != nil {
+		tb.Helper()
+	}
 	recDir, err := os.MkdirTemp("", "repocheck-gke-*")
 	if err != nil {
 		return nil, fmt.Errorf("creating temp dir: %w", err)
@@ -4855,6 +4860,9 @@ func runGKEBindingFence(lang, script string, envVars []string) ([]recordedInvoca
 	// Define gcloud as an inline shell function (noexec-safe) recording full
 	// NUL-delimited argv for every invocation, and run with an empty PATH so
 	// unstubbed external host binaries (e.g. kubectl) can never execute.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
 	var wrappedScript string
 	var cmd *exec.Cmd
 	if lang == "sh" {
@@ -4867,7 +4875,7 @@ gcloud() {
   printf '%s\0' "$@" > "$GKE_REC_DIR/gcloud_${_gke_n}.args"
 }
 ` + script
-		cmd = exec.Command("sh", "-c", wrappedScript)
+		cmd = newBoundedCommand(ctx, "sh", "-c", wrappedScript)
 	} else {
 		wrappedScript = `
 set -euo pipefail
@@ -4878,7 +4886,7 @@ gcloud() {
   printf '%s\0' "$@" > "$GKE_REC_DIR/gcloud_${n}.args"
 }
 ` + script
-		cmd = exec.Command("bash", "--noprofile", "--norc", "-c", wrappedScript)
+		cmd = newBoundedBashCommand(ctx, "--noprofile", "--norc", "-c", wrappedScript)
 	}
 	// Filter out runner-owned keys (`PATH`, `HOME`, `GKE_REC_DIR`) from caller
 	// envVars so a guide setting `PATH=...` or `HOME=...` can never override the
@@ -4899,7 +4907,15 @@ gcloud() {
 	cmd.Env = env
 	out, runErr := cmd.CombinedOutput()
 	if runErr != nil {
-		return nil, fmt.Errorf("GKE binding script failed: %w\noutput:\n%s", runErr, string(out))
+		if tb != nil {
+			failIfBoundedCommandTimedOut(ctx, tb, "GKE binding script", runErr, out)
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("GKE binding script timed out: %w (%s)\noutput:\n%s",
+				ctxErr, describeBoundedCommandError(runErr), string(out))
+		}
+		return nil, fmt.Errorf("GKE binding script failed: %w (%s)\noutput:\n%s",
+			runErr, describeBoundedCommandError(runErr), string(out))
 	}
 	return readRecordedInvocations(recDir, "gcloud")
 }
@@ -6884,13 +6900,13 @@ func validateGKEBindingFenceWithEnv(b fencedBlock, wantSAID, wantReleaseName, wa
 				}
 				return out
 			}
-			distinctCalls, err := runGKEBindingFence(b.lang, b.body, buildLiveEnv(true))
+			distinctCalls, err := runGKEBindingFence(nil, b.lang, b.body, buildLiveEnv(true))
 			if err != nil {
 				problems = append(problems, fmt.Sprintf("GKE Workload Identity binding fence execution (distinct GKE_PROJECT): %v", err))
 			} else {
 				problems = append(problems, validateSingleGKEBindingInvocation(distinctCalls, wantSAID, sentinelBQProj, sentinelGKEProj, wantReleaseName, wantNamespace, wantServiceAccountName, wantKSASuffix)...)
 			}
-			fallbackCalls, err := runGKEBindingFence(b.lang, b.body, buildLiveEnv(false))
+			fallbackCalls, err := runGKEBindingFence(nil, b.lang, b.body, buildLiveEnv(false))
 			if err != nil {
 				problems = append(problems, fmt.Sprintf("GKE Workload Identity binding fence execution (default GKE_PROJECT fallback): %v", err))
 			} else {
@@ -7143,6 +7159,9 @@ func runQuickstartSmokeScriptRaw(t *testing.T, lang, script string, extraEnv []s
 	recDir := t.TempDir()
 	homeDir := t.TempDir()
 
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
 	// Define curl, bq, gcloud, and sleep as inline shell functions
 	// (no executables written under t.TempDir, so noexec-mounted temp dirs work)
 	// and execute with the shell declared on the fence (`bash` vs POSIX `sh`).
@@ -7173,7 +7192,7 @@ sleep() {
   return 0
 }
 ` + script
-		cmd = exec.Command("sh", "-c", wrappedScript)
+		cmd = newBoundedCommand(ctx, "sh", "-c", wrappedScript)
 	} else {
 		wrappedScript = `
 set -euo pipefail
@@ -7199,7 +7218,7 @@ sleep() {
   return 0
 }
 ` + script
-		cmd = exec.Command("bash", "--noprofile", "--norc", "-c", wrappedScript)
+		cmd = newBoundedBashCommand(ctx, "--noprofile", "--norc", "-c", wrappedScript)
 	}
 
 	env := []string{
@@ -7213,6 +7232,7 @@ sleep() {
 	cmd.Env = env
 	rawOut, runErr := cmd.CombinedOutput()
 	if runErr != nil {
+		failIfBoundedCommandTimedOut(ctx, t, "quickstart smoke script", runErr, rawOut)
 		return nil, nil, string(rawOut), runErr
 	}
 	curls, rerr := readRecordedInvocations(recDir, "curl")
@@ -9076,7 +9096,7 @@ func TestQuickstartGKEBindingExecutes(t *testing.T) {
 					t.Fatalf("static check did not reject --account decoy (%s): %v", tc.name, staticProbs)
 				}
 				// Assert the live execution path also rejects the decoy directly (and does NOT fail with exit 127).
-				calls, err := runGKEBindingFence(decoy.lang, decoy.body, []string{
+				calls, err := runGKEBindingFence(t, decoy.lang, decoy.body, []string{
 					"BQ_PROJECT=bq-dataset-proj-228",
 					"GKE_PROJECT=gke-cluster-proj-228",
 				})
@@ -9091,12 +9111,12 @@ func TestQuickstartGKEBindingExecutes(t *testing.T) {
 		}
 	})
 	t.Run("hermetic_path_blocks_external_host_binaries", func(t *testing.T) {
-		if _, err := runGKEBindingFence("bash", "uname -s\n"+gkeBlock.body, []string{"BQ_PROJECT=proj-a", "GKE_PROJECT=proj-b"}); err == nil {
+		if _, err := runGKEBindingFence(t, "bash", "uname -s\n"+gkeBlock.body, []string{"BQ_PROJECT=proj-a", "GKE_PROJECT=proj-b"}); err == nil {
 			t.Fatal("expected runGKEBindingFence with empty PATH to fail on unstubbed external command uname")
 		}
 		// Even when caller envVars includes PATH=/usr/bin:/bin (e.g. from a guide
 		// setting PATH), the runner-owned hermetic PATH must stay protected.
-		if _, err := runGKEBindingFence("bash", "uname -s\n"+gkeBlock.body, []string{"PATH=/usr/bin:/bin", "BQ_PROJECT=proj-a", "GKE_PROJECT=proj-b"}); err == nil {
+		if _, err := runGKEBindingFence(t, "bash", "uname -s\n"+gkeBlock.body, []string{"PATH=/usr/bin:/bin", "BQ_PROJECT=proj-a", "GKE_PROJECT=proj-b"}); err == nil {
 			t.Fatal("expected runGKEBindingFence to ignore caller PATH=/usr/bin:/bin and still block uname")
 		}
 		guideWithPATH := guideShellEnv{
@@ -9129,10 +9149,10 @@ func TestQuickstartGKEBindingExecutes(t *testing.T) {
 		// binding fence itself must fail closed under `readonly PATH HOME GKE_REC_DIR`
 		// in both `bash` and `sh` so host binaries can never be unmasked.
 		for _, lang := range []string{"bash", "sh"} {
-			if _, err := runGKEBindingFence(lang, "export PATH=\"/usr/bin:/bin\"\nuname -s\n"+gkeBlock.body, []string{"BQ_PROJECT=proj-a", "GKE_PROJECT=proj-b"}); err == nil {
+			if _, err := runGKEBindingFence(t, lang, "export PATH=\"/usr/bin:/bin\"\nuname -s\n"+gkeBlock.body, []string{"BQ_PROJECT=proj-a", "GKE_PROJECT=proj-b"}); err == nil {
 				t.Fatalf("expected runGKEBindingFence(%s) to fail closed on inline export PATH + uname -s", lang)
 			}
-			if _, err := runGKEBindingFence(lang, "GKE_REC_DIR=\"/tmp\"\n"+gkeBlock.body, []string{"BQ_PROJECT=proj-a", "GKE_PROJECT=proj-b"}); err == nil {
+			if _, err := runGKEBindingFence(t, lang, "GKE_REC_DIR=\"/tmp\"\n"+gkeBlock.body, []string{"BQ_PROJECT=proj-a", "GKE_PROJECT=proj-b"}); err == nil {
 				t.Fatalf("expected runGKEBindingFence(%s) to fail closed on inline GKE_REC_DIR override", lang)
 			}
 		}
@@ -9322,7 +9342,9 @@ func TestQuickstartSmokeBlockExecutesInBothModes(t *testing.T) {
 		// When /bin/sh is a strict POSIX shell (e.g. dash on Linux), running
 		// the array-using smoke script under sh also fails at execution time.
 		if _, err := exec.LookPath("sh"); err == nil {
-			if err := exec.Command("sh", "-c", "a=()").Run(); err != nil {
+			probeCtx, probeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer probeCancel()
+			if err := newBoundedCommand(probeCtx, "sh", "-c", "a=()").Run(); err != nil && probeCtx.Err() == nil {
 				if _, _, _, runErr := runQuickstartSmokeScriptRaw(t, "sh", smokeScript, nil); runErr == nil {
 					t.Fatal("expected sh-fenced smoke script using Bash arrays to fail under POSIX sh")
 				}
