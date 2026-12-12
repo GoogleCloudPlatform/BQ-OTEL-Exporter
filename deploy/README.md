@@ -8,6 +8,7 @@ model.
 
 ```
 deploy/
+  alerts/                          Prometheus Operator alerting rules for Collector health
   helm/bigquery-otel-collector/   Helm chart for Kubernetes / GKE
   cloudrun/service.yaml            Cloud Run v2 service manifest
   terraform/                       Terraform module for BigQuery provisioning

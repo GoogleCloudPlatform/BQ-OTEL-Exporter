@@ -61,7 +61,7 @@ var (
 	promAlertDurationRE       = regexp.MustCompile(`^(?:[0-9]+(?:ms|s|m|h|d|w|y))+$`)
 	promAlertZeroDurRE        = regexp.MustCompile(`^(?:0+(?:ms|s|m|h|d|w|y))+$`)
 	promAlertNameRE           = regexp.MustCompile(`^BigQueryExporter[A-Z][A-Za-z0-9]+$`)
-	promAlertSelectorRE       = regexp.MustCompile(`\{__name__(?:=|~|=~)"([^"]*)"((?:, *[a-z_]+(?:=|=~|!=|!~)"[^"]*")*)\}`)
+	promAlertSelectorRE       = regexp.MustCompile(`\{__name__=~"([^"]*)"((?:, *[a-z_]+(?:=|=~|!=|!~)"[^"]*")*)\}`)
 	promAlertMatcherRE        = regexp.MustCompile(`, *([a-z_]+)(=|=~|!=|!~)"([^"]*)"`)
 	promAlertOptGroupRE       = regexp.MustCompile(`\(_[a-z]+\)\?`)
 	promAlertByClauseRE       = regexp.MustCompile(`\bby *\(([a-z_, ]*)\)`)
@@ -103,7 +103,6 @@ var (
 	promAlertStandardTargetLabels = map[string]bool{
 		"job":      true,
 		"instance": true,
-		"exporter": true,
 	}
 
 	// Required failure-mode coverage across deploy/alerts/prometheus-rules.yaml.
@@ -207,8 +206,8 @@ func promAlertValidateExpr(
 	allowedGroupLabels := map[string]bool{
 		"job":      true,
 		"instance": true,
-		"exporter": true,
 	}
+	allHelperMetrics := true
 
 	for _, loc := range locs {
 		pattern := expr[loc[2]:loc[3]]
@@ -223,6 +222,7 @@ func promAlertValidateExpr(
 
 		switch {
 		case strings.HasPrefix(baseName, testsupport.PromMetricPrefix):
+			allHelperMetrics = false
 			m, ok := md.Telemetry.Metrics[baseName]
 			if !ok {
 				problems = append(problems, fmt.Sprintf("%s: references undeclared BigQuery exporter metric %q (absent from metadata.yaml)", prefix, baseName))
@@ -237,6 +237,7 @@ func promAlertValidateExpr(
 		default:
 			spec, ok := promAlertAllowedHelperMetrics[baseName]
 			if !ok {
+				allHelperMetrics = false
 				problems = append(problems, fmt.Sprintf("%s: references unallowlisted metric %q", prefix, baseName))
 				continue
 			}
@@ -257,6 +258,10 @@ func promAlertValidateExpr(
 		for _, mm := range promAlertMatcherRE.FindAllStringSubmatch(matchers, -1) {
 			lbl, op, val := mm[1], mm[2], mm[3]
 			if lbl == "exporter" {
+				if !isHelperMetric {
+					problems = append(problems, fmt.Sprintf("%s: metric %s filters on undeclared attribute %q (only exporterhelper series carry exporter)", prefix, baseName, lbl))
+					continue
+				}
 				if op == "=~" && val == promExporterFilter {
 					hasExporterScope = true
 				}
@@ -318,12 +323,20 @@ func promAlertValidateExpr(
 		}
 	}
 
+	if allHelperMetrics {
+		allowedGroupLabels["exporter"] = true
+	}
+
 	preservedLabels := map[string]bool{}
 	haveFirstBy := false
 	var firstByKey string
 	var firstByRaw string
 	hasVectorMatch := promAlertOnClauseRE.MatchString(stripped) || promAlertIgnoringClauseRE.MatchString(stripped)
-	for _, m := range promAlertByClauseRE.FindAllStringSubmatch(stripped, -1) {
+	byMatches := promAlertByClauseRE.FindAllStringSubmatch(stripped, -1)
+	if !hasVectorMatch && len(locs) > 1 && len(byMatches) != len(locs) {
+		problems = append(problems, fmt.Sprintf("%s: multi-selector expression has %d by (...) clauses for %d metric selectors without on/ignoring vector matching", prefix, len(byMatches), len(locs)))
+	}
+	for _, m := range byMatches {
 		var clauseLabels []string
 		for _, raw := range strings.Split(m[1], ",") {
 			lbl := strings.TrimSpace(raw)
@@ -409,8 +422,17 @@ func promAlertValidateConfigRefs(scope, text string, validKeys, configRoots map[
 		if start > 0 && isPromConfigTokenNeighbor(scrubbed[start-1]) {
 			continue
 		}
-		if end < len(scrubbed) && isPromConfigTokenNeighbor(scrubbed[end]) {
-			continue
+		if end < len(scrubbed) {
+			next := scrubbed[end]
+			if next == '.' {
+				// Treat a trailing period as sentence punctuation unless another
+				// identifier character follows (e.g. a malformed trailing segment).
+				if end+1 < len(scrubbed) && isPromIdentChar(scrubbed[end+1]) {
+					continue
+				}
+			} else if isPromConfigTokenNeighbor(next) {
+				continue
+			}
 		}
 		tok := scrubbed[start:end]
 		root, _, _ := strings.Cut(tok, ".")
@@ -806,6 +828,66 @@ func TestPrometheusAlertsConformanceRejectsMutations(t *testing.T) {
 				)
 			},
 			wantSubs: `groups by undeclared label "signal"`,
+		},
+		{
+			name: "exact equality selector on __name__ fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`{__name__=~"otelcol_exporter_bigquery_offload_errors(_total)?"}`,
+					`{__name__="otelcol_exporter_bigquery_offload_errors(_total)?"}`,
+					1,
+				)
+			},
+			wantSubs: `expr contains no {__name__=~"..."} metric selector`,
+		},
+		{
+			name: "sentence-final undeclared dotted config key fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					"and offload.timeout.",
+					"and offload.nonexistent_timeout.",
+					1,
+				)
+			},
+			wantSubs: `undeclared exporter config key "offload.nonexistent_timeout"`,
+		},
+		{
+			name: "BigQuery self-telemetry metric filtering or grouping by exporter fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					"sum by (job, instance, class) (\n              rate({__name__=~\"otelcol_exporter_bigquery_offload_errors(_total)?\"}[5m])",
+					"sum by (job, instance, exporter, class) (\n              rate({__name__=~\"otelcol_exporter_bigquery_offload_errors(_total)?\", exporter=~\"bigquery(/.*)?\"}[5m])",
+					1,
+				)
+			},
+			wantSubs: `filters on undeclared attribute "exporter"`,
+		},
+		{
+			name: "BigQuery self-telemetry metric grouping by exporter fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					"sum by (job, instance, class) (\n              rate({__name__=~\"otelcol_exporter_bigquery_offload_errors(_total)?\"}[5m])",
+					"sum by (job, instance, exporter, class) (\n              rate({__name__=~\"otelcol_exporter_bigquery_offload_errors(_total)?\"}[5m])",
+					1,
+				)
+			},
+			wantSubs: `groups by undeclared label "exporter"`,
+		},
+		{
+			name: "binary expression operand omitting by (...) entirely fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					"max by (job, instance, exporter, data_type) ({__name__=~\"otelcol_exporter_queue_capacity\"",
+					"max ({__name__=~\"otelcol_exporter_queue_capacity\"",
+					1,
+				)
+			},
+			wantSubs: "multi-selector expression has 1 by (...) clauses for 2 metric selectors",
 		},
 	}
 

@@ -139,39 +139,30 @@ spec:
         - alert: BigQueryExporterUnquarantinedRowRejections
           expr: |-
             (
-              (
-                sum by (job, instance, reason) (
-                  rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
-                )
-                -
-                sum by (job, instance, reason) (
-                  rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
-                )
+              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
               ) > 0
             )
-            or
+            unless
             (
-              (
-                sum by (job, instance, reason) (
-                  rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
-                ) > 0
-              )
-              unless
               sum by (job, instance, reason) (
                 rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
-              )
+              ) > 0
             )
-          for: 2m
+          for: 5m
           labels:
             severity: critical
           annotations:
             summary: "BigQuery exporter dropping rejected rows ({{ $labels.reason }}) without quarantine on {{ $labels.instance }}"
             description: >-
-              Collector {{ $labels.instance }} (job {{ $labels.job }}) is
-              permanently rejecting rows with reason={{ $labels.reason }} faster
-              than rows are acknowledged in otel_quarantine (quarantine is
-              disabled or failing). Enable quarantine.enabled or fix the
-              structural, size, or schema mismatch causing {{ $labels.reason }}.
+              Collector {{ $labels.instance }} (job {{ $labels.job }}) has been
+              permanently rejecting rows with reason={{ $labels.reason }} for 5
+              minutes while acknowledging zero rows in otel_quarantine (for
+              example, quarantine.enabled is false or quarantine writes are
+              stalled). Partial quarantine write failures are covered by
+              BigQueryExporterQuarantineWriteFailures. Enable quarantine.enabled
+              or fix the structural, size, or schema issue causing
+              {{ $labels.reason }}.
             runbook_url: "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/docs/operator-guides/quarantine-replay-and-dlq.md#error-triage"
 
         - alert: BigQueryExporterQuarantineWriteFailures
@@ -204,10 +195,12 @@ spec:
             summary: "Permanent BigQuery or GCS offload rejections ({{ $labels.reason }}) on {{ $labels.instance }}"
             description: >-
               Collector {{ $labels.instance }} (job {{ $labels.job }}) is
-              dropping batches with permanent reason={{ $labels.reason }} (such
-              as permission_denied, schema_mismatch, or permanent GCS offload
-              errors). Verify BigQuery dataset/table IAM, destination schema
-              compatibility, and GCS offload bucket permissions.
+              dropping batches with permanent reason={{ $labels.reason }}
+              (request_permanent covers non-retryable Storage Write API failures
+              such as PermissionDenied, KMS/CMEK errors, InvalidArgument, or
+              static oversize requests; offload_permanent covers permanent GCS
+              offload errors). Verify BigQuery dataset/table IAM, KMS and
+              request limits, and GCS offload bucket permissions.
             runbook_url: "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/docs/operator-guides/quarantine-replay-and-dlq.md#error-triage"
 
         - alert: BigQueryExporterOffloadErrors
@@ -225,7 +218,7 @@ spec:
               recording GCS payload offload errors with class={{ $labels.class }}.
               Verify GCS bucket IAM (roles/storage.objectCreator and
               roles/storage.objectViewer), bucket reachability, and offload.timeout.
-            runbook_url: "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/docs/operator-guides/quarantine-replay-and-dlq.md#fetching-offloaded-payloads"
+            runbook_url: "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/deploy/README.md#gcs-offload-iam"
 
     - name: bigqueryexporter.stream_lifecycle
       interval: 30s
