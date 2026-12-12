@@ -320,7 +320,7 @@ printf '\n' >> %q
 		if err := os.WriteFile(fakeBin, []byte("#!/usr/bin/env bash\nexit 0\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		badReport := `{"config":{"mode":"collector","collector_allow_live":false},"results":[{"signal":"logs","batches_failed":1,"records_submitted":100,"delivered_rows":99,"reconciled":true,"unique_delivery_verified":true,"matched_rows":99,"memory":{"peak_rss_mb":50.0,"sys_mb":40.0},"telemetry":{"acknowledged_rows":99}}]}`
+		badReport := `{"config":{"mode":"collector","collector_allow_live":false,"signals":["logs"]},"results":[{"signal":"logs","batches_failed":1,"records_submitted":100,"delivered_rows":99,"reconciled":true,"unique_delivery_verified":true,"matched_rows":99,"memory":{"peak_rss_mb":50.0,"sys_mb":40.0},"telemetry":{"acknowledged_rows":99}}]}`
 		goStub := filepath.Join(tmp, "go")
 		stubScript := fmt.Sprintf("#!/usr/bin/env bash\nset -euo pipefail\nprintf '%%s' %q > %q\n", badReport, jsonOut)
 		if err := os.WriteFile(goStub, []byte(stubScript), 0o755); err != nil {
@@ -350,7 +350,7 @@ printf '\n' >> %q
 		if err := os.WriteFile(fakeBin, []byte("#!/usr/bin/env bash\nexit 0\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		goodReport := `{"config":{"mode":"collector","collector_allow_live":false},"results":[{"signal":"logs","batches_failed":0,"records_submitted":100,"delivered_rows":100,"reconciled":true,"unique_delivery_verified":true,"matched_rows":100,"memory":{"peak_rss_mb":50.0,"sys_mb":40.0},"telemetry":{"acknowledged_rows":100}}]}`
+		goodReport := `{"config":{"mode":"collector","collector_allow_live":false,"signals":["logs"]},"results":[{"signal":"logs","batches_failed":0,"records_submitted":100,"delivered_rows":100,"reconciled":true,"unique_delivery_verified":true,"matched_rows":100,"memory":{"peak_rss_mb":50.0,"sys_mb":40.0},"telemetry":{"acknowledged_rows":100}}]}`
 		goStub := filepath.Join(tmp, "go")
 		stubScript := fmt.Sprintf("#!/usr/bin/env bash\nset -euo pipefail\nprintf '%%s' %q > %q\n", goodReport, jsonOut)
 		if err := os.WriteFile(goStub, []byte(stubScript), 0o755); err != nil {
@@ -384,6 +384,8 @@ printf '\n' >> %q
 			{name: "single_dash_equals_verify", verify: "1", args: []string{"-json-out=/tmp/other.json"}},
 			{name: "double_dash_equals_verify", verify: "1", args: []string{"--json-out=/tmp/other.json"}},
 			{name: "after_other_flag_verify", verify: "1", args: []string{"-rate=100", "-json-out=/tmp/other.json"}},
+			{name: "after_double_dash_flag_value_single_dash", verify: "1", args: []string{"-location", "--", "-json-out=/tmp/other.json"}},
+			{name: "after_double_dash_flag_value_double_dash", verify: "1", args: []string{"--location", "--", "--json-out=/tmp/other.json"}},
 			{name: "single_dash_equals_soak_json_out_only", verify: "0", args: []string{"-json-out=/tmp/other.json"}},
 		}
 		for _, tc := range cases {
@@ -972,6 +974,14 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 				mem["sys_mb"] = 500.0
 			},
 			wantSub: "traces: derived RSS slope",
+		},
+		{
+			name: "config_signals_omitted_fails_closed",
+			live: true,
+			mutate: func(r map[string]any) {
+				delete(r["config"].(map[string]any), "signals")
+			},
+			wantSub: "missing config.signals",
 		},
 		{
 			name: "config_signals_null_fails_closed",

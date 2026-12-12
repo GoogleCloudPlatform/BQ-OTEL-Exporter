@@ -5,7 +5,7 @@
 # Verifies soak pass bars against a bq-otel-testbench BenchmarkReport JSON file.
 #
 # Enforced unconditionally against today's bq-otel-testbench JSON schema:
-#   - Every signal listed in config.signals (when present) and in
+#   - Every signal listed in config.signals (required) and in
 #     SOAK_EXPECTED_SIGNALS (when set) is present in results.
 #   - Zero batch failures, zero rejected/quarantined rows, clean drain
 #     (incomplete_drain=false, empty drain_warning), zero missing/unexpected/
@@ -167,7 +167,9 @@ def main() -> int:
     seen_signals = set()
 
     cfg_signals = []
-    if "signals" in cfg:
+    if "signals" not in cfg:
+        failures.append("missing config.signals, want non-empty list of signal names")
+    else:
         raw_cfg_signals = cfg["signals"]
         if not isinstance(raw_cfg_signals, list) or len(raw_cfg_signals) == 0:
             failures.append(
