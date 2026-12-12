@@ -701,6 +701,15 @@ func checkSpanMode(span ptrace.Span, resource pcommon.Resource, scope pcommon.In
 	if bad := l.checkMapMode(span.Attributes(), "attributes", checkValueBytes); bad != nil {
 		return bad
 	}
+	// Top-level span strings are never offloaded, so enforce MaxValueBytes
+	// in both pre-offload and post-offload checks to avoid uploading payloads
+	// for spans that will still be rejected.
+	if bad := l.checkStringBytes(span.Name(), "name"); bad != nil {
+		return bad
+	}
+	if bad := l.checkStringBytes(span.Status().Message(), "status.message"); bad != nil {
+		return bad
+	}
 	if n := span.Events().Len(); n > l.MaxEventCount {
 		return &Violation{ReasonEventCount, "events", l.MaxEventCount, n}
 	}
@@ -712,6 +721,9 @@ func checkSpanMode(span ptrace.Span, resource pcommon.Resource, scope pcommon.In
 		// bounded by the event count limit above.
 		if overflowsInt64(e.Timestamp()) {
 			return &Violation{Reason: ReasonTimestampOverflow, FieldPath: "events.time_unix_nano"}
+		}
+		if bad := l.checkStringBytes(e.Name(), "events.name"); bad != nil {
+			return bad
 		}
 		if bad := l.checkMapMode(e.Attributes(), "events.attributes", checkValueBytes); bad != nil {
 			return bad
