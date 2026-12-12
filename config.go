@@ -431,7 +431,9 @@ type RedactionConfig struct {
 	// api_key, *token, *secret*, *password*, ...) so only BlockedKeys apply.
 	DisableDefaultKeys bool `mapstructure:"disable_default_keys"`
 	// BlockedValuePatterns are RE2 regular expressions; every match inside a
-	// string value is replaced by MaskReplacement.
+	// string attribute value, span name, span status message, span event name,
+	// or (when RedactLogBody is set) string log body is replaced by
+	// MaskReplacement.
 	BlockedValuePatterns []string `mapstructure:"blocked_value_patterns"`
 	// MaskReplacement is the replacement text. Defaults to "[REDACTED]".
 	MaskReplacement string `mapstructure:"mask_replacement"`
