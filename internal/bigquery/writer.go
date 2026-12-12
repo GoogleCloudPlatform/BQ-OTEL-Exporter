@@ -254,8 +254,6 @@ type streamGeneration struct {
 	teardownCompleted     bool
 	teardownDeferredBytes int
 	teardownDone          chan struct{}
-
-	updatedSchema atomic.Pointer[updatedSchemaState]
 }
 
 // clientUsesMultiplexing reports whether client was constructed with
@@ -693,21 +691,27 @@ func (w *Writer) trackResult(
 	w.mu.Unlock()
 	w.observeUnresolved(1)
 	go func() {
-		defer func() {
-			w.observeInflight(-1)
-			w.observeUnresolved(-1)
-			w.observeResultWait(started)
-			w.releaseResult(slot, gen, reqBytes)
-			slot.mu.Lock()
-			gen.unresolved--
-			if gen.unresolved == 0 && gen.unresolvedDone != nil {
-				close(gen.unresolvedDone)
-				gen.unresolvedDone = nil
-			}
-			slot.mu.Unlock()
-			w.drainWG.Done()
-		}()
+		defer w.drainWG.Done()
+		var releaseOnce sync.Once
+		release := func() {
+			releaseOnce.Do(func() {
+				w.observeInflight(-1)
+				w.observeUnresolved(-1)
+				w.observeResultWait(started)
+				w.releaseResult(slot, gen, reqBytes)
+				slot.mu.Lock()
+				gen.unresolved--
+				if gen.unresolved == 0 && gen.unresolvedDone != nil {
+					close(gen.unresolvedDone)
+					gen.unresolvedDone = nil
+				}
+				slot.mu.Unlock()
+			})
+		}
+		defer release()
+
 		resp, rerr := res.FullResponse(ctx)
+		release()
 		if rerr == nil {
 			if updated := resp.GetUpdatedSchema(); updated != nil {
 				w.observeUpdatedSchema(gen, updated)
@@ -1983,7 +1987,6 @@ func (w *Writer) observeUpdatedSchema(gen *streamGeneration, updated *storagepb.
 	w.rawSchemaNotifications.Add(1)
 
 	if cur := w.latestSchema.Load(); cur != nil && (proto.Equal(cur.schema, updated) || isSchemaCoveredBy(updated, cur.schema)) {
-		recordGenerationSchema(gen, cur)
 		return
 	}
 
@@ -1991,7 +1994,6 @@ func (w *Writer) observeUpdatedSchema(gen *streamGeneration, updated *storagepb.
 	prev := w.latestSchema.Load()
 	if prev != nil && (proto.Equal(prev.schema, updated) || isSchemaCoveredBy(updated, prev.schema)) {
 		w.schemaMu.Unlock()
-		recordGenerationSchema(gen, prev)
 		return
 	}
 
@@ -2002,8 +2004,12 @@ func (w *Writer) observeUpdatedSchema(gen *streamGeneration, updated *storagepb.
 	)
 	if rawDesc, err := adapt.StorageSchemaToProto2Descriptor(clonedSchema, "root"); err != nil {
 		deriveErr = err
-	} else if md, ok := rawDesc.(protoreflect.MessageDescriptor); ok {
-		derivedDesc = protodesc.ToDescriptorProto(md)
+	} else if md, ok := rawDesc.(protoreflect.MessageDescriptor); !ok {
+		deriveErr = fmt.Errorf("derived descriptor is %T, not a message descriptor", rawDesc)
+	} else if normalized, err := adapt.NormalizeDescriptor(md); err != nil {
+		deriveErr = err
+	} else {
+		derivedDesc = normalized
 	}
 
 	added := diffAddedFields(prev, w.opts.Descriptor, clonedSchema)
@@ -2022,7 +2028,6 @@ func (w *Writer) observeUpdatedSchema(gen *streamGeneration, updated *storagepb.
 		slotIndex:   slotIdx,
 	}
 	w.latestSchema.Store(next)
-	recordGenerationSchema(gen, next)
 	w.schemaMu.Unlock()
 
 	if w.opts.Logger != nil {
@@ -2055,23 +2060,6 @@ func (w *Writer) observeUpdatedSchema(gen *streamGeneration, updated *storagepb.
 			Descriptor:  clonedDesc,
 			ObservedAt:  observedAt,
 		})
-	}
-}
-
-func recordGenerationSchema(gen *streamGeneration, target *updatedSchemaState) {
-	if gen == nil || target == nil {
-		return
-	}
-	for {
-		existing := gen.updatedSchema.Load()
-		if existing != nil && (existing == target ||
-			proto.Equal(existing.schema, target.schema) ||
-			isSchemaCoveredBy(target.schema, existing.schema)) {
-			return
-		}
-		if gen.updatedSchema.CompareAndSwap(existing, target) {
-			return
-		}
 	}
 }
 
@@ -2182,20 +2170,149 @@ func diffAddedFields(
 	case prev != nil && prev.schema != nil:
 		return diffSchemaFields("", prev.schema.GetFields(), next.GetFields())
 	case initialDesc != nil:
-		baseline := make(map[string]struct{}, len(initialDesc.GetField()))
-		for _, f := range initialDesc.GetField() {
-			baseline[strings.ToLower(f.GetName())] = struct{}{}
-		}
-		var added []string
-		for _, f := range next.GetFields() {
-			if _, exists := baseline[strings.ToLower(f.GetName())]; !exists {
-				added = append(added, f.GetName())
-			}
-		}
-		return added
+		return diffInitialDescriptorFields(initialDesc, next.GetFields())
 	default:
 		return nil
 	}
+}
+
+func diffInitialDescriptorFields(
+	initialDesc *descriptorpb.DescriptorProto,
+	nextFields []*storagepb.TableFieldSchema,
+) []string {
+	if md := resolveInitialMessageDescriptor(initialDesc); md != nil {
+		return diffMessageDescriptorFields("", md, nextFields)
+	}
+	return diffDescriptorProtoFields("", initialDesc, nil, nextFields)
+}
+
+func resolveInitialMessageDescriptor(dp *descriptorpb.DescriptorProto) protoreflect.MessageDescriptor {
+	if dp == nil || dp.GetName() == "" {
+		return nil
+	}
+	fdp := &descriptorpb.FileDescriptorProto{
+		Name:        proto.String("initial_writer_schema.proto"),
+		Syntax:      proto.String("proto2"),
+		MessageType: []*descriptorpb.DescriptorProto{proto.CloneOf(dp)},
+	}
+	fd, err := protodesc.NewFile(fdp, nil)
+	if err != nil {
+		return nil
+	}
+	return fd.Messages().ByName(protoreflect.Name(dp.GetName()))
+}
+
+func diffMessageDescriptorFields(
+	prefix string,
+	prevMsg protoreflect.MessageDescriptor,
+	nextFields []*storagepb.TableFieldSchema,
+) []string {
+	prevFields := prevMsg.Fields()
+	prevByName := make(map[string]protoreflect.FieldDescriptor, prevFields.Len())
+	for i := range prevFields.Len() {
+		fd := prevFields.Get(i)
+		prevByName[strings.ToLower(string(fd.Name()))] = fd
+	}
+	var added []string
+	for _, nf := range nextFields {
+		if nf == nil {
+			continue
+		}
+		path := prefix + nf.GetName()
+		pf, exists := prevByName[strings.ToLower(nf.GetName())]
+		if !exists {
+			added = append(added, path)
+			continue
+		}
+		if len(nf.GetFields()) > 0 {
+			if pf.Kind() == protoreflect.MessageKind && pf.Message() != nil {
+				added = append(added, diffMessageDescriptorFields(path+".", pf.Message(), nf.GetFields())...)
+			} else {
+				added = append(added, diffSchemaFields(path+".", nil, nf.GetFields())...)
+			}
+		}
+	}
+	return added
+}
+
+func diffDescriptorProtoFields(
+	prefix string,
+	prevMsg *descriptorpb.DescriptorProto,
+	ancestors []*descriptorpb.DescriptorProto,
+	nextFields []*storagepb.TableFieldSchema,
+) []string {
+	prevByName := make(map[string]*descriptorpb.FieldDescriptorProto, len(prevMsg.GetField()))
+	for _, f := range prevMsg.GetField() {
+		if f != nil {
+			prevByName[strings.ToLower(f.GetName())] = f
+		}
+	}
+	scope := make([]*descriptorpb.DescriptorProto, len(ancestors)+1)
+	copy(scope, ancestors)
+	scope[len(ancestors)] = prevMsg
+
+	var added []string
+	for _, nf := range nextFields {
+		if nf == nil {
+			continue
+		}
+		path := prefix + nf.GetName()
+		pf, exists := prevByName[strings.ToLower(nf.GetName())]
+		if !exists {
+			added = append(added, path)
+			continue
+		}
+		if len(nf.GetFields()) > 0 {
+			if nested := resolveNestedDescriptorProto(scope, pf.GetTypeName()); nested != nil {
+				added = append(added, diffDescriptorProtoFields(path+".", nested, scope, nf.GetFields())...)
+			} else if pf.GetType() != descriptorpb.FieldDescriptorProto_TYPE_MESSAGE {
+				added = append(added, diffSchemaFields(path+".", nil, nf.GetFields())...)
+			}
+		}
+	}
+	return added
+}
+
+func resolveNestedDescriptorProto(
+	scope []*descriptorpb.DescriptorProto,
+	typeName string,
+) *descriptorpb.DescriptorProto {
+	trimmed := strings.TrimPrefix(typeName, ".")
+	if trimmed == "" {
+		return nil
+	}
+	parts := strings.Split(trimmed, ".")
+	walkNested := func(base *descriptorpb.DescriptorProto, names []string) *descriptorpb.DescriptorProto {
+		cur := base
+		for _, name := range names {
+			var next *descriptorpb.DescriptorProto
+			for _, nt := range cur.GetNestedType() {
+				if nt.GetName() == name {
+					next = nt
+					break
+				}
+			}
+			if next == nil {
+				return nil
+			}
+			cur = next
+		}
+		return cur
+	}
+	if len(scope) > 0 && parts[0] == scope[0].GetName() {
+		if len(parts) == 1 {
+			return scope[0]
+		}
+		if found := walkNested(scope[0], parts[1:]); found != nil {
+			return found
+		}
+	}
+	for i := len(scope) - 1; i >= 0; i-- {
+		if found := walkNested(scope[i], parts); found != nil {
+			return found
+		}
+	}
+	return nil
 }
 
 func diffSchemaFields(prefix string, prevFields, nextFields []*storagepb.TableFieldSchema) []string {
@@ -2234,9 +2351,9 @@ func (w *Writer) LastUpdatedSchema() *storagepb.TableSchema {
 	return proto.CloneOf(st.schema)
 }
 
-// LastUpdatedDescriptor returns a defensive clone of the proto2 row descriptor
-// derived from LastUpdatedSchema, or nil if no schema update has been received
-// or descriptor adaptation did not succeed.
+// LastUpdatedDescriptor returns a defensive clone of the self-contained
+// normalized proto2 row descriptor derived from LastUpdatedSchema, or nil if
+// no schema update has been received or descriptor adaptation did not succeed.
 func (w *Writer) LastUpdatedDescriptor() *descriptorpb.DescriptorProto {
 	st := w.latestSchema.Load()
 	if st == nil || st.descriptor == nil {

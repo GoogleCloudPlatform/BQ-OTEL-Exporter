@@ -1072,7 +1072,10 @@ func TestManagedWriterLiveAdditiveAlterTableAcrossStreamPool(t *testing.T) {
 		t.Fatalf("StorageSchemaToProto2Descriptor: %v", err)
 	}
 	md := rawDesc.(protoreflect.MessageDescriptor)
-	writerDP := protodesc.ToDescriptorProto(md)
+	writerDP, err := adapt.NormalizeDescriptor(md)
+	if err != nil {
+		t.Fatalf("NormalizeDescriptor: %v", err)
+	}
 
 	encodeRow := func(id string) []byte {
 		m := dynamicpb.NewMessage(md)
@@ -1094,7 +1097,7 @@ func TestManagedWriterLiveAdditiveAlterTableAcrossStreamPool(t *testing.T) {
 	core, recorded := observer.New(zap.InfoLevel)
 	obs := &fakeObserver{}
 	var callbackMu sync.Mutex
-	var callbackVersions []int64
+	var callbackEvents []UpdatedSchemaEvent
 
 	const poolSize = 4
 	w := NewWriter(ctx, client, WriterOptions{
@@ -1109,7 +1112,7 @@ func TestManagedWriterLiveAdditiveAlterTableAcrossStreamPool(t *testing.T) {
 		Logger:          zap.New(core),
 		OnSchemaUpdate: func(ev UpdatedSchemaEvent) {
 			callbackMu.Lock()
-			callbackVersions = append(callbackVersions, ev.Version)
+			callbackEvents = append(callbackEvents, ev)
 			callbackMu.Unlock()
 		},
 	})
@@ -1199,19 +1202,46 @@ func TestManagedWriterLiveAdditiveAlterTableAcrossStreamPool(t *testing.T) {
 	if !proto.Equal(w.LastUpdatedSchema(), schemaV3) {
 		t.Fatalf("LastUpdatedSchema after v3 = %v, want %v", w.LastUpdatedSchema(), schemaV3)
 	}
-	if desc := w.LastUpdatedDescriptor(); desc == nil || len(desc.GetField()) != 5 {
+	desc := w.LastUpdatedDescriptor()
+	if desc == nil || len(desc.GetField()) != 5 {
 		t.Fatalf("LastUpdatedDescriptor = %v, want 5 top-level fields", desc)
 	}
+	resolveDescriptor := func(label string, dp *descriptorpb.DescriptorProto) protoreflect.MessageDescriptor {
+		t.Helper()
+		if dp == nil {
+			t.Fatalf("%s descriptor is nil", label)
+		}
+		fd, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+			Name:        proto.String("updated_" + label + ".proto"),
+			Syntax:      proto.String("proto2"),
+			MessageType: []*descriptorpb.DescriptorProto{proto.CloneOf(dp)},
+		}, nil)
+		if err != nil {
+			t.Fatalf("%s descriptor does not resolve with protodesc.NewFile: %v", label, err)
+		}
+		resolved := fd.Messages().ByName(protoreflect.Name(dp.GetName()))
+		if resolved == nil {
+			t.Fatalf("%s descriptor missing root message %q", label, dp.GetName())
+		}
+		return resolved
+	}
+	v3MD := resolveDescriptor("last_updated", desc)
+	extraMetaFD := v3MD.Fields().ByName("extra_meta")
+	if extraMetaFD == nil || extraMetaFD.Kind() != protoreflect.MessageKind || extraMetaFD.Message().Fields().ByName("cluster") == nil {
+		t.Fatalf("resolved LastUpdatedDescriptor missing nested extra_meta.cluster field")
+	}
+
 	if recorded.Len() != 2 {
 		t.Fatalf("logged schema updates = %d, want 2 deduplicated entries", recorded.Len())
 	}
 
 	callbackMu.Lock()
-	gotVersions := append([]int64(nil), callbackVersions...)
+	gotEvents := append([]UpdatedSchemaEvent(nil), callbackEvents...)
 	callbackMu.Unlock()
-	if len(gotVersions) != 2 || gotVersions[0] != 1 || gotVersions[1] != 2 {
-		t.Fatalf("OnSchemaUpdate versions = %v, want [1 2]", gotVersions)
+	if len(gotEvents) != 2 || gotEvents[0].Version != 1 || gotEvents[1].Version != 2 {
+		t.Fatalf("OnSchemaUpdate events = %+v, want versions [1 2]", gotEvents)
 	}
+	resolveDescriptor("callback_v3", gotEvents[1].Descriptor)
 
 	// Verify 0 dropped rows and 0 unnecessary stream retirements.
 	qualKey := bqfake.CanonicalTableKey("proj", "ds", "events")
@@ -1226,5 +1256,47 @@ func TestManagedWriterLiveAdditiveAlterTableAcrossStreamPool(t *testing.T) {
 	conns, _, _ := srv.Counts()
 	if conns > poolSize {
 		t.Fatalf("gRPC AppendRows stream connections = %d, want <= %d (no stream recreation)", conns, poolSize)
+	}
+
+	// Verify the returned descriptor is accepted by bqfake when updating an
+	// active stream and can encode rows populating the new nested STRUCT field.
+	ms, err := client.NewManagedStream(ctx,
+		managedwriter.WithType(managedwriter.DefaultStream),
+		managedwriter.WithDestinationTable(managedwriter.TableParentFromParts("proj", "ds", "events")),
+		managedwriter.WithSchemaDescriptor(writerDP),
+	)
+	if err != nil {
+		t.Fatalf("NewManagedStream for schema update verification: %v", err)
+	}
+	defer func() { _ = ms.Close() }()
+
+	if res, err := ms.AppendRows(ctx, [][]byte{encodeRow("pre-update")}); err != nil {
+		t.Fatalf("initial AppendRows on verification stream: %v", err)
+	} else if _, err := res.GetResult(ctx); err != nil {
+		t.Fatalf("initial GetResult on verification stream: %v", err)
+	}
+
+	rowV3 := dynamicpb.NewMessage(v3MD)
+	rowV3.Set(v3MD.Fields().ByName("event_id"), protoreflect.ValueOfString("post-update"))
+	rowV3.Set(v3MD.Fields().ByName("body"), protoreflect.ValueOfString("payload-v3"))
+	rowV3.Set(v3MD.Fields().ByName("tenant_id"), protoreflect.ValueOfString("tenant-a"))
+	rowV3.Set(v3MD.Fields().ByName("rollout_stage"), protoreflect.ValueOfInt64(3))
+	extraMetaMsg := dynamicpb.NewMessage(extraMetaFD.Message())
+	extraMetaMsg.Set(extraMetaFD.Message().Fields().ByName("cluster"), protoreflect.ValueOfString("us-central1"))
+	rowV3.Set(extraMetaFD, protoreflect.ValueOfMessage(extraMetaMsg))
+	rawV3, err := proto.Marshal(rowV3)
+	if err != nil {
+		t.Fatalf("proto.Marshal(rowV3): %v", err)
+	}
+	if res, err := ms.AppendRows(ctx, [][]byte{rawV3}, managedwriter.UpdateSchemaDescriptor(desc)); err != nil {
+		t.Fatalf("AppendRows with UpdateSchemaDescriptor(LastUpdatedDescriptor): %v", err)
+	} else if _, err := res.GetResult(ctx); err != nil {
+		t.Fatalf("bqfake rejected LastUpdatedDescriptor on stream update: %v", err)
+	}
+	allRows := srv.Rows(qualKey)
+	lastRow := allRows[len(allRows)-1]
+	metaMap, ok := lastRow["extra_meta"].(map[string]any)
+	if !ok || metaMap["cluster"] != "us-central1" {
+		t.Fatalf("decoded v3 row extra_meta = %#v, want map[cluster:us-central1]", lastRow["extra_meta"])
 	}
 }

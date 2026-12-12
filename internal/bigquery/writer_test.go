@@ -17,6 +17,7 @@ import (
 
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"cloud.google.com/go/bigquery/storage/managedwriter"
+	"cloud.google.com/go/bigquery/storage/managedwriter/adapt"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/api/option"
@@ -26,6 +27,8 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
@@ -6210,21 +6213,6 @@ func TestWriterRejectsStaleOutOfOrderUpdatedSchemaAndABAPingPong(t *testing.T) {
 		if len(events) != 2 || recorded.Len() != 2 {
 			t.Fatalf("events=%d logs=%d, want 2 each (V2, V3)", len(events), recorded.Len())
 		}
-
-		// Verify streamGeneration.updatedSchema holds V3 atomically without regressing to V2.
-		w.mu.Lock()
-		slot0 := w.slots[0]
-		w.mu.Unlock()
-		slot0.mu.Lock()
-		gen := slot0.ms
-		slot0.mu.Unlock()
-		if gen == nil {
-			t.Fatal("expected active streamGeneration on slot 0")
-		}
-		genSnap := gen.updatedSchema.Load()
-		if genSnap == nil || !proto.Equal(genSnap.schema, schemaV3) || genSnap.version != 2 {
-			t.Fatalf("gen.updatedSchema = %+v, want version 2 with schemaV3", genSnap)
-		}
 	})
 
 	t.Run("V3 observed first ignores never-seen stale V2 from late trackResult drain", func(t *testing.T) {
@@ -6447,6 +6435,443 @@ func TestWriterRejectsStaleOutOfOrderUpdatedSchemaAndABAPingPong(t *testing.T) {
 			t.Fatal("expected duplicate candidate field names (>8 fields) to fail closed")
 		}
 	})
+}
+
+func TestWriterUpdatedSchemaDescriptorNormalizesNestedStructAndRange(t *testing.T) {
+	evolved := &storagepb.TableSchema{
+		Fields: []*storagepb.TableFieldSchema{
+			{Name: "trace_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+			{
+				Name: "resource",
+				Type: storagepb.TableFieldSchema_STRUCT,
+				Mode: storagepb.TableFieldSchema_NULLABLE,
+				Fields: []*storagepb.TableFieldSchema{
+					{Name: "service_name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{
+						Name: "nested",
+						Type: storagepb.TableFieldSchema_STRUCT,
+						Mode: storagepb.TableFieldSchema_NULLABLE,
+						Fields: []*storagepb.TableFieldSchema{
+							{Name: "zone", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+						},
+					},
+				},
+			},
+			{
+				Name: "events",
+				Type: storagepb.TableFieldSchema_STRUCT,
+				Mode: storagepb.TableFieldSchema_REPEATED,
+				Fields: []*storagepb.TableFieldSchema{
+					{Name: "name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				},
+			},
+			{
+				Name: "active_window",
+				Type: storagepb.TableFieldSchema_RANGE,
+				Mode: storagepb.TableFieldSchema_NULLABLE,
+				RangeElementType: &storagepb.TableFieldSchema_FieldElementType{
+					Type: storagepb.TableFieldSchema_DATE,
+				},
+			},
+		},
+	}
+
+	var gotEvent UpdatedSchemaEvent
+	s := &fakeStream{
+		results: []appendResult{
+			fakeResult{
+				resp: &storagepb.AppendRowsResponse{
+					Response: &storagepb.AppendRowsResponse_AppendResult_{
+						AppendResult: &storagepb.AppendRowsResponse_AppendResult{},
+					},
+					UpdatedSchema: proto.CloneOf(evolved),
+				},
+			},
+		},
+	}
+	w := &Writer{
+		opts: WriterOptions{
+			Project:         "proj",
+			Dataset:         "ds",
+			Table:           "otel_spans",
+			Signal:          "traces",
+			MaxRequestBytes: 4096,
+			OnSchemaUpdate: func(ev UpdatedSchemaEvent) {
+				gotEvent = ev
+			},
+		},
+		factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			return s, nil
+		},
+	}
+	defer func() { _ = w.Close() }()
+
+	if out := w.Append(context.Background(), [][]byte{{1}}); out.Err != nil || out.AcknowledgedRows != 1 {
+		t.Fatalf("Append = %+v", out)
+	}
+
+	assertSelfContained := func(label string, dp *descriptorpb.DescriptorProto) {
+		t.Helper()
+		if dp == nil {
+			t.Fatalf("%s descriptor is nil", label)
+		}
+		if len(dp.GetNestedType()) == 0 {
+			t.Fatalf("%s descriptor has empty NestedType; expected inlined STRUCT/RANGE types", label)
+		}
+		fd, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+			Name:        proto.String(label + ".proto"),
+			Syntax:      proto.String("proto2"),
+			MessageType: []*descriptorpb.DescriptorProto{proto.CloneOf(dp)},
+		}, nil)
+		if err != nil {
+			t.Fatalf("%s descriptor failed protodesc.NewFile: %v", label, err)
+		}
+		md := fd.Messages().ByName(protoreflect.Name(dp.GetName()))
+		if md == nil {
+			t.Fatalf("%s descriptor missing root message %q", label, dp.GetName())
+		}
+		resFD := md.Fields().ByName("resource")
+		if resFD == nil || resFD.Kind() != protoreflect.MessageKind {
+			t.Fatalf("%s missing message field resource", label)
+		}
+		nestedFD := resFD.Message().Fields().ByName("nested")
+		if nestedFD == nil || nestedFD.Kind() != protoreflect.MessageKind || nestedFD.Message().Fields().ByName("zone") == nil {
+			t.Fatalf("%s missing nested resource.nested.zone field", label)
+		}
+		evFD := md.Fields().ByName("events")
+		if evFD == nil || !evFD.IsList() || evFD.Kind() != protoreflect.MessageKind || evFD.Message().Fields().ByName("name") == nil {
+			t.Fatalf("%s missing repeated events.name field", label)
+		}
+		rangeFD := md.Fields().ByName("active_window")
+		if rangeFD == nil || rangeFD.Kind() != protoreflect.MessageKind ||
+			rangeFD.Message().Fields().ByName("start") == nil || rangeFD.Message().Fields().ByName("end") == nil {
+			t.Fatalf("%s missing normalized RANGE active_window.{start,end}", label)
+		}
+	}
+
+	assertSelfContained("LastUpdatedDescriptor", w.LastUpdatedDescriptor())
+	assertSelfContained("UpdatedSchemaEvent.Descriptor", gotEvent.Descriptor)
+}
+
+func TestWriterFirstUpdateAddedFieldsIncludesNestedStructSubfields(t *testing.T) {
+	initialSchema := &storagepb.TableSchema{
+		Fields: []*storagepb.TableFieldSchema{
+			{Name: "event_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+			{
+				Name: "resource",
+				Type: storagepb.TableFieldSchema_STRUCT,
+				Mode: storagepb.TableFieldSchema_NULLABLE,
+				Fields: []*storagepb.TableFieldSchema{
+					{Name: "service_name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{
+						Name: "nested",
+						Type: storagepb.TableFieldSchema_STRUCT,
+						Mode: storagepb.TableFieldSchema_NULLABLE,
+						Fields: []*storagepb.TableFieldSchema{
+							{Name: "region", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+						},
+					},
+				},
+			},
+			{
+				Name: "events",
+				Type: storagepb.TableFieldSchema_STRUCT,
+				Mode: storagepb.TableFieldSchema_REPEATED,
+				Fields: []*storagepb.TableFieldSchema{
+					{Name: "name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				},
+			},
+		},
+	}
+
+	rawDesc, err := adapt.StorageSchemaToProto2Descriptor(initialSchema, "root")
+	if err != nil {
+		t.Fatalf("StorageSchemaToProto2Descriptor: %v", err)
+	}
+	normalizedInitial, err := adapt.NormalizeDescriptor(rawDesc.(protoreflect.MessageDescriptor))
+	if err != nil {
+		t.Fatalf("NormalizeDescriptor: %v", err)
+	}
+
+	evolvedSchema := &storagepb.TableSchema{
+		Fields: []*storagepb.TableFieldSchema{
+			{Name: "event_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+			{
+				Name: "resource",
+				Type: storagepb.TableFieldSchema_STRUCT,
+				Mode: storagepb.TableFieldSchema_NULLABLE,
+				Fields: []*storagepb.TableFieldSchema{
+					{Name: "service_name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "cluster", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{
+						Name: "nested",
+						Type: storagepb.TableFieldSchema_STRUCT,
+						Mode: storagepb.TableFieldSchema_NULLABLE,
+						Fields: []*storagepb.TableFieldSchema{
+							{Name: "region", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+							{Name: "tier", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+						},
+					},
+				},
+			},
+			{
+				Name: "events",
+				Type: storagepb.TableFieldSchema_STRUCT,
+				Mode: storagepb.TableFieldSchema_REPEATED,
+				Fields: []*storagepb.TableFieldSchema{
+					{Name: "name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "code", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+				},
+			},
+			{Name: "tenant_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+		},
+	}
+
+	// Minimal hand-constructed DescriptorProto without explicit Field.Label
+	// (protodesc.NewFile rejects proto2 fields without Label, exercising fallback).
+	minimalInitial := &descriptorpb.DescriptorProto{
+		Name: proto.String("root"),
+		Field: []*descriptorpb.FieldDescriptorProto{
+			{Name: proto.String("event_id"), Number: proto.Int32(1), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+			{Name: proto.String("resource"), Number: proto.Int32(2), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".root.Resource")},
+			{Name: proto.String("events"), Number: proto.Int32(3), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String("Event")},
+		},
+		NestedType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("Resource"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("service_name"), Number: proto.Int32(1), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+					{Name: proto.String("nested"), Number: proto.Int32(2), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String("Nested")},
+				},
+				NestedType: []*descriptorpb.DescriptorProto{
+					{
+						Name: proto.String("Nested"),
+						Field: []*descriptorpb.FieldDescriptorProto{
+							{Name: proto.String("region"), Number: proto.Int32(1), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+						},
+					},
+				},
+			},
+			{
+				Name: proto.String("Event"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("name"), Number: proto.Int32(1), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+				},
+			},
+		},
+	}
+
+	wantAdded := []string{"resource.cluster", "resource.nested.tier", "events.code", "tenant_id"}
+	for _, tc := range []struct {
+		name string
+		desc *descriptorpb.DescriptorProto
+	}{
+		{name: "normalized_initial_descriptor", desc: normalizedInitial},
+		{name: "minimal_labelless_descriptor", desc: minimalInitial},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotEvent UpdatedSchemaEvent
+			s := &fakeStream{
+				results: []appendResult{
+					fakeResult{
+						resp: &storagepb.AppendRowsResponse{
+							Response: &storagepb.AppendRowsResponse_AppendResult_{
+								AppendResult: &storagepb.AppendRowsResponse_AppendResult{},
+							},
+							UpdatedSchema: proto.CloneOf(evolvedSchema),
+						},
+					},
+				},
+			}
+			w := &Writer{
+				opts: WriterOptions{
+					Project:         "proj",
+					Dataset:         "ds",
+					Table:           "otel_spans",
+					Signal:          "traces",
+					Descriptor:      tc.desc,
+					MaxRequestBytes: 4096,
+					OnSchemaUpdate: func(ev UpdatedSchemaEvent) {
+						gotEvent = ev
+					},
+				},
+				factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+					return s, nil
+				},
+			}
+			defer func() { _ = w.Close() }()
+
+			if out := w.Append(context.Background(), [][]byte{{1}}); out.Err != nil || out.AcknowledgedRows != 1 {
+				t.Fatalf("Append = %+v", out)
+			}
+			if !reflect.DeepEqual(gotEvent.AddedFields, wantAdded) {
+				t.Fatalf("AddedFields = %v, want %v", gotEvent.AddedFields, wantAdded)
+			}
+		})
+	}
+}
+
+func TestWriterTrackResultReleasesFlowControlBeforeOnSchemaUpdate(t *testing.T) {
+	pending := newControlledResult()
+	first := &scriptedStream{results: []appendResult{pending}}
+	second := &scriptedStream{results: []appendResult{fakeResult{}}}
+
+	callbackEntered := make(chan struct{})
+	releaseCallback := make(chan struct{})
+	var closeCallbackOnce sync.Once
+	unblockCallback := func() { closeCallbackOnce.Do(func() { close(releaseCallback) }) }
+
+	obs := &fakeObserver{}
+	var idx atomic.Int32
+	streams := []stream{first, second}
+	w := &Writer{
+		opts: WriterOptions{
+			Project:             "proj",
+			Dataset:             "ds",
+			Table:               "events",
+			Signal:              "logs",
+			MaxRequestBytes:     4096,
+			MaxInflightRequests: 1,
+			MaxInflightBytes:    1, // tight budget so any retained bytes block the next append
+			Observer:            obs,
+			OnSchemaUpdate: func(UpdatedSchemaEvent) {
+				close(callbackEntered)
+				<-releaseCallback
+			},
+		},
+		factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			i := int(idx.Add(1)) - 1
+			return streams[i], nil
+		},
+	}
+	defer func() {
+		unblockCallback()
+		_ = w.Close()
+	}()
+
+	attemptCtx, cancelAttempt := context.WithCancel(context.Background())
+	done := make(chan AppendOutcome, 1)
+	go func() {
+		done <- w.Append(attemptCtx, [][]byte{{1}})
+	}()
+	<-pending.started
+	cancelAttempt()
+	out := <-done
+	if out.Verdict.Class != Uncertain {
+		t.Fatalf("timed-out append verdict = %+v, want Uncertain", out.Verdict)
+	}
+
+	evolved := &storagepb.TableSchema{
+		Fields: []*storagepb.TableFieldSchema{
+			{Name: "event_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+			{Name: "late_col", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+		},
+	}
+	pending.mu.Lock()
+	pending.resp = &storagepb.AppendRowsResponse{
+		Response: &storagepb.AppendRowsResponse_AppendResult_{
+			AppendResult: &storagepb.AppendRowsResponse_AppendResult{},
+		},
+		UpdatedSchema: proto.CloneOf(evolved),
+	}
+	pending.mu.Unlock()
+	pending.complete(nil)
+
+	select {
+	case <-callbackEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnSchemaUpdate was not called from trackResult")
+	}
+
+	// While OnSchemaUpdate is still running, flow-control and unresolved
+	// accounting must already be released.
+	inflight, unresolved, waits, _, _ := obs.snapshot()
+	if inflight != 0 || unresolved != 0 || waits != 1 {
+		unblockCallback()
+		t.Fatalf("inside OnSchemaUpdate: inflight=%d unresolved=%d waits=%d, want 0/0/1", inflight, unresolved, waits)
+	}
+	w.mu.Lock()
+	gotBytes := w.inflightBytes
+	slot0 := w.slots[0]
+	w.mu.Unlock()
+	if gotBytes != 0 {
+		unblockCallback()
+		t.Fatalf("inside OnSchemaUpdate: inflightBytes=%d, want 0", gotBytes)
+	}
+	if gotPending := slot0.pending.Load(); gotPending != 0 {
+		unblockCallback()
+		t.Fatalf("inside OnSchemaUpdate: slot0.pending=%d, want 0", gotPending)
+	}
+
+	// A new Append must not block on the byte budget while OnSchemaUpdate runs.
+	appendCtx, cancelNew := context.WithTimeout(context.Background(), time.Second)
+	defer cancelNew()
+	if nextOut := w.Append(appendCtx, [][]byte{{2}}); nextOut.Err != nil || nextOut.AcknowledgedRows != 1 {
+		unblockCallback()
+		t.Fatalf("Append while trackResult OnSchemaUpdate blocked = %+v, want success", nextOut)
+	}
+
+	unblockCallback()
+}
+
+func TestWriterObserveUpdatedSchemaMonotonicUnderConcurrentNonAdditiveUpdates(t *testing.T) {
+	const workers = 16
+	var (
+		mu       sync.Mutex
+		versions = make(map[int64]int, workers)
+	)
+	w := &Writer{
+		opts: WriterOptions{
+			Project:         "proj",
+			Dataset:         "ds",
+			Table:           "events",
+			Signal:          "logs",
+			MaxRequestBytes: 4096,
+			OnSchemaUpdate: func(ev UpdatedSchemaEvent) {
+				mu.Lock()
+				versions[ev.Version]++
+				mu.Unlock()
+			},
+		},
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			ts := &storagepb.TableSchema{
+				Fields: []*storagepb.TableFieldSchema{
+					{
+						Name:      "col",
+						Type:      storagepb.TableFieldSchema_STRING,
+						Mode:      storagepb.TableFieldSchema_NULLABLE,
+						MaxLength: int64(idx + 1),
+					},
+				},
+			}
+			w.observeUpdatedSchema(&streamGeneration{slot: &streamSlot{index: idx % 4}}, ts)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if got := w.UpdatedSchemaCount(); got != workers {
+		t.Fatalf("UpdatedSchemaCount = %d, want %d", got, workers)
+	}
+	if got := w.UpdatedSchemaNotifications(); got != workers {
+		t.Fatalf("UpdatedSchemaNotifications = %d, want %d", got, workers)
+	}
+	if st := w.latestSchema.Load(); st == nil || st.version != workers {
+		t.Fatalf("latestSchema.version = %v, want %d", st, workers)
+	}
+	for v := int64(1); v <= workers; v++ {
+		if versions[v] != 1 {
+			t.Fatalf("OnSchemaUpdate count for version %d = %d, want 1", v, versions[v])
+		}
+	}
 }
 
 type blockingCloseStream struct {
