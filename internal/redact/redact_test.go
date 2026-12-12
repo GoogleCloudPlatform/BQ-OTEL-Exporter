@@ -570,3 +570,164 @@ func TestDefaultBlockedKeysCoversAdditionalCredentialShapes(t *testing.T) {
 		seen[k] = true
 	}
 }
+
+func TestTracesScrubSpanNameStatusMessageAndEventName(t *testing.T) {
+	newBatch := func(spanName, statusMsg, ev1Name, ev2Name string) ptrace.Traces {
+		td := ptrace.NewTraces()
+		sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID([16]byte{1}))
+		sp.SetSpanID(pcommon.SpanID([8]byte{1}))
+		sp.SetName(spanName)
+		sp.Status().SetCode(ptrace.StatusCodeError)
+		sp.Status().SetMessage(statusMsg)
+		sp.Events().AppendEmpty().SetName(ev1Name)
+		sp.Events().AppendEmpty().SetName(ev2Name)
+		return td
+	}
+
+	t.Run("copy-on-write and in-place scrub all three fields and count matches", func(t *testing.T) {
+		var gotKeys, gotValues int
+		r := mustNew(t, Config{
+			BlockedKeys:          DefaultBlockedKeys(),
+			BlockedValuePatterns: []string{`sk-live-[0-9a-f]+`, `(?i)bearer\s+\S+`},
+			OnRedact: func(mt string, n int) {
+				switch mt {
+				case MatchKey:
+					gotKeys += n
+				case MatchValue:
+					gotValues += n
+				}
+			},
+		})
+
+		in := newBatch(
+			"GET /callback?key="+secret,
+			"upstream rejected Bearer "+secret+" token",
+			"retry Bearer "+secret,
+			"clean-event",
+		)
+		before := marshalTraces(t, in)
+		out := r.Traces(in)
+		if out == in {
+			t.Fatal("expected matching span fields to trigger clone")
+		}
+		if after := marshalTraces(t, in); !bytes.Equal(before, after) {
+			t.Fatal("input traces were mutated")
+		}
+		if gotKeys != 0 {
+			t.Errorf("OnRedact keys = %d, want 0", gotKeys)
+		}
+		if gotValues != 3 {
+			t.Errorf("OnRedact values = %d, want 3 (span name, status message, event[0] name)", gotValues)
+		}
+
+		sp := out.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
+		if got := sp.Name(); got != "GET /callback?key="+DefaultMaskReplacement {
+			t.Errorf("span.Name = %q", got)
+		}
+		if got := sp.Status().Message(); got != "upstream rejected "+DefaultMaskReplacement+" token" {
+			t.Errorf("span.Status.Message = %q", got)
+		}
+		if got := sp.Events().At(0).Name(); got != "retry "+DefaultMaskReplacement {
+			t.Errorf("event[0].Name = %q", got)
+		}
+		if got := sp.Events().At(1).Name(); got != "clean-event" {
+			t.Errorf("event[1].Name = %q, want clean-event", got)
+		}
+
+		// In-place RedactTraces must match copy-on-write output and counts.
+		k, v := r.RedactTraces(in)
+		if k != 0 || v != 3 {
+			t.Errorf("RedactTraces = (%d, %d), want (0, 3)", k, v)
+		}
+		if !bytes.Equal(marshalTraces(t, in), marshalTraces(t, out)) {
+			t.Error("in-place RedactTraces disagrees with copy-on-write Traces")
+		}
+	})
+
+	t.Run("each span text field independently triggers clone", func(t *testing.T) {
+		r := mustNew(t, Config{BlockedValuePatterns: []string{`sk-live-[0-9a-f]+`}})
+		cases := []struct {
+			name      string
+			in        ptrace.Traces
+			checkSpan func(t *testing.T, sp ptrace.Span)
+		}{
+			{
+				name: "span.Name only",
+				in:   newBatch("op "+secret, "ok", "ev", "ev2"),
+				checkSpan: func(t *testing.T, sp ptrace.Span) {
+					if sp.Name() != "op "+DefaultMaskReplacement {
+						t.Fatalf("span.Name = %q", sp.Name())
+					}
+				},
+			},
+			{
+				name: "span.Status.Message only",
+				in:   newBatch("op", "err "+secret, "ev", "ev2"),
+				checkSpan: func(t *testing.T, sp ptrace.Span) {
+					if sp.Status().Message() != "err "+DefaultMaskReplacement {
+						t.Fatalf("span.Status.Message = %q", sp.Status().Message())
+					}
+				},
+			},
+			{
+				name: "event.Name only",
+				in:   newBatch("op", "ok", "ev", "boom "+secret),
+				checkSpan: func(t *testing.T, sp ptrace.Span) {
+					if sp.Events().At(1).Name() != "boom "+DefaultMaskReplacement {
+						t.Fatalf("event[1].Name = %q", sp.Events().At(1).Name())
+					}
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				out := r.Traces(tc.in)
+				if out == tc.in {
+					t.Fatal("expected clone when span text field matches")
+				}
+				tc.checkSpan(t, out.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0))
+			})
+		}
+	})
+
+	t.Run("literal mask expansion is prevented and keys-only leaves span text untouched", func(t *testing.T) {
+		lit := mustNew(t, Config{
+			BlockedValuePatterns: []string{`(sk-\w+)`},
+			MaskReplacement:      "$1<hidden>",
+		})
+		in := newBatch("sk-abc", "failed sk-abc", "ev sk-abc", "")
+		out := lit.Traces(in)
+		sp := out.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
+		if sp.Name() != "$1<hidden>" || sp.Status().Message() != "failed $1<hidden>" || sp.Events().At(0).Name() != "ev $1<hidden>" {
+			t.Fatalf("unexpected literal mask output: name=%q msg=%q ev=%q", sp.Name(), sp.Status().Message(), sp.Events().At(0).Name())
+		}
+
+		keysOnly := mustNew(t, Config{BlockedKeys: DefaultBlockedKeys()})
+		clean := newBatch("password", "authorization", "api_key", "")
+		if got := keysOnly.Traces(clean); got != clean {
+			t.Fatal("keys-only redactor must not alter or clone span/status/event names")
+		}
+	})
+
+	t.Run("empty span text strings fast-path with zero allocations", func(t *testing.T) {
+		r := mustNew(t, Config{BlockedValuePatterns: []string{`sk-live-[0-9a-f]+`}})
+		clean := ptrace.NewTraces()
+		sp := clean.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID([16]byte{1}))
+		sp.SetSpanID(pcommon.SpanID([8]byte{1}))
+		sp.Events().AppendEmpty() // empty event name
+
+		if out := r.Traces(clean); out != clean {
+			t.Fatal("clean batch with empty span strings must not clone")
+		}
+		allocs := testing.AllocsPerRun(100, func() {
+			if out := r.Traces(clean); out != clean {
+				t.Fatal("unexpected clone")
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("allocs = %v, want 0", allocs)
+		}
+	})
+}
