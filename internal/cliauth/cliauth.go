@@ -65,6 +65,8 @@ var (
 	impersonationTransportMu   sync.RWMutex
 	impersonationTransportHook func(http.RoundTripper) http.RoundTripper
 	credCacheInitMu            sync.Mutex
+
+	errBigQueryWriteEndpointPath = errors.New("invalid -bigquery-endpoint: Storage Write API gRPC endpoint must not include a URL path (expected https://host[:port], host:port, or loopback http://127.0.0.1:port)")
 )
 
 // SetImpersonationHTTPTransport installs a module-internal transport wrapper
@@ -167,6 +169,25 @@ func (c *Config) Validate() error {
 	}
 	_, err := c.resolveAndValidate([]string{cloudPlatformScope})
 	return err
+}
+
+// ValidateBigQueryWriteEndpoint checks that -bigquery-endpoint, when set, is
+// valid for the BigQuery Storage Write API gRPC client (which does not accept
+// a URL path). Callers that always use BigQueryWriteOptions can run this right
+// after Validate so invalid write endpoints exit as usage errors before any
+// client or credential setup runs.
+func (c *Config) ValidateBigQueryWriteEndpoint() error {
+	if c == nil || c.BigQueryEndpoint == "" {
+		return nil
+	}
+	ep, err := parseAndValidateEndpoint("-bigquery-endpoint", c.BigQueryEndpoint)
+	if err != nil {
+		return err
+	}
+	if ep.hasPath {
+		return errBigQueryWriteEndpointPath
+	}
+	return nil
 }
 
 type parsedEndpoint struct {
@@ -832,21 +853,24 @@ func (c *Config) BigQueryWriteOptions(ctx context.Context, extraOpts ...option.C
 		return nil, nil, err
 	}
 	if res.bqEP != nil && res.bqEP.hasPath {
-		return nil, nil, errors.New("invalid -bigquery-endpoint: Storage Write API gRPC endpoint must not include a URL path (expected https://host[:port], host:port, or loopback http://127.0.0.1:port)")
+		return nil, nil, errBigQueryWriteEndpointPath
 	}
 	stsAudience := "https://bigquerystorage." + defaultUniverse(res.effectiveUniverse)
 	if res.bqEP != nil {
 		stsAudience = res.bqEP.origin
 	}
-	opts, _, cleanup, err := c.buildAuthOptions(ctx, scopes, stsAudience, res, sliceHasAuthOption(extraOpts))
+	opts, resolvedUniverse, cleanup, err := c.buildAuthOptions(ctx, scopes, stsAudience, res, sliceHasAuthOption(extraOpts))
 	if err != nil {
 		return nil, nil, err
 	}
-	if res.bqEP != nil {
+	switch {
+	case res.bqEP != nil:
 		opts = append(opts, option.WithEndpoint(res.bqEP.grpcTarget))
 		if res.bqEP.loopbackHTTP {
 			opts = append(opts, option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())))
 		}
+	case isNonDefaultUniverse(resolvedUniverse):
+		opts = append(opts, option.WithEndpoint("bigquerystorage."+strings.ToLower(resolvedUniverse)+":443"))
 	}
 	opts = append(opts, extraOpts...)
 	return opts, cleanup, nil
