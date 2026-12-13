@@ -354,7 +354,7 @@ if [[ "${#LIVE_ARGS[@]}" -gt 0 ]]; then
 fi
 
 if [[ -n "${SOAK_JSON_OUT:-}" ]]; then
-  if [[ -f "${SOAK_JSON_OUT}" || -L "${SOAK_JSON_OUT}" ]]; then
+  if [[ "${SOAK_VERIFY_THRESHOLDS}" == "1" ]] && [[ -f "${SOAK_JSON_OUT}" || -L "${SOAK_JSON_OUT}" ]]; then
     rm -f -- "${SOAK_JSON_OUT}"
   fi
   TESTBENCH_ARGS+=(-json-out="${SOAK_JSON_OUT}")
