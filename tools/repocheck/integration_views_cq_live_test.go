@@ -7,7 +7,6 @@ package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/too
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -181,42 +180,9 @@ func assertDryRunJobSucceeded(t *testing.T, label string, job *bq.Job) {
 // 7-column otel_alerts table schema in deploy/terraform/main.tf.
 func extractContinuousQuerySQLVariants(t *testing.T, name, rendered, project, dataset string) (innerSelect string, insertSQL string) {
 	t.Helper()
-
-	_, afterAs, ok := strings.Cut(rendered, "AS (\n")
-	if !ok {
-		t.Fatalf("%s missing 'AS (' in EXPORT DATA block", name)
+	innerSelect, insertSQL, err := parseContinuousQuerySQLVariants(name, rendered, project, dataset)
+	if err != nil {
+		t.Fatalf("%v", err)
 	}
-	lastParen := strings.LastIndex(afterAs, ");")
-	if lastParen < 0 {
-		t.Fatalf("%s missing closing ');' in EXPORT DATA block", name)
-	}
-	innerSelect = strings.TrimSpace(afterAs[:lastParen])
-
-	// Extract the STRUCT(...) body and the FROM APPENDS(...) ... tail so we can
-	// dry-run the INSERT INTO `<project>.<dataset>.otel_alerts` variant against
-	// the live otel_alerts table schema.
-	_, afterStruct, ok := strings.Cut(innerSelect, "STRUCT(\n")
-	if !ok {
-		t.Fatalf("%s missing 'STRUCT(' in inner SELECT", name)
-	}
-	structFields, fromTail, ok := strings.Cut(afterStruct, "\n      )\n    ) AS message\n")
-	if !ok {
-		t.Fatalf("%s missing ') AS message' closing STRUCT wrapper", name)
-	}
-	const coreHeaderSuffix = "trace_id,\n        span_id,"
-	coreCols, payloadExpr, ok := strings.Cut(structFields, coreHeaderSuffix)
-	if !ok {
-		t.Fatalf("%s STRUCT fields missing standard header ending with trace_id, span_id", name)
-	}
-	payloadTrim := strings.TrimSpace(payloadExpr)
-	if strings.HasPrefix(payloadTrim, "TO_JSON_STRING(") {
-		payloadTrim = "TO_JSON(" + strings.TrimPrefix(payloadTrim, "TO_JSON_STRING(")
-	} else {
-		payloadTrim = fmt.Sprintf("TO_JSON(STRUCT(\n%s\n  )) AS payload", payloadTrim)
-	}
-	insertSQL = fmt.Sprintf(
-		"INSERT INTO `%s.%s.otel_alerts` (\n  alert_id, alert_kind, event_time, service_name, trace_id, span_id, payload\n)\nSELECT\n%s%s\n  %s\n%s;",
-		project, dataset, coreCols, coreHeaderSuffix, payloadTrim, strings.TrimSpace(fromTail),
-	)
 	return innerSelect, insertSQL
 }
