@@ -51,10 +51,22 @@ case "${SOAK_REQUIRE_EXTENDED_METRICS}" in
     exit 2
     ;;
 esac
+if [[ "${SOAK_REQUIRE_EXTENDED_METRICS}" == "1" && "${SOAK_VERIFY_THRESHOLDS}" != "1" ]]; then
+  printf 'error: SOAK_REQUIRE_EXTENDED_METRICS=1 requires SOAK_VERIFY_THRESHOLDS=1 (got %q)\n' "${SOAK_VERIFY_THRESHOLDS}" >&2
+  exit 2
+fi
 
 if [[ "${SOAK_VERIFY_THRESHOLDS}" == "1" ]]; then
   if [[ -z "${SOAK_JSON_OUT:-}" || -z "${SOAK_JSON_OUT//[[:space:]]/}" ]]; then
     printf 'error: SOAK_JSON_OUT must be set when SOAK_VERIFY_THRESHOLDS=1\n' >&2
+    exit 2
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf 'error: python3 is required when SOAK_VERIFY_THRESHOLDS=1\n' >&2
+    exit 2
+  fi
+  if [[ -n "${SOAK_EXPECTED_SIGNALS:-}" && -z "${SOAK_EXPECTED_SIGNALS//[[:space:],]/}" ]]; then
+    printf 'error: SOAK_EXPECTED_SIGNALS must list at least one signal when SOAK_VERIFY_THRESHOLDS=1\n' >&2
     exit 2
   fi
 elif [[ -n "${SOAK_JSON_OUT:-}" && -z "${SOAK_JSON_OUT//[[:space:]]/}" ]]; then
@@ -108,7 +120,56 @@ SOAK_SIGNALS="$(IFS=','; printf '%s' "${_clean_signals[*]}")"
 
 SOAK_DURATION="${SOAK_DURATION:-65s}"
 SOAK_JOB_TIMEOUT_MINUTES="${SOAK_JOB_TIMEOUT_MINUTES:-}"
-python3 - "${SOAK_DURATION}" "${#_clean_signals[@]}" "${SOAK_SIGNALS}" "${SOAK_JOB_TIMEOUT_MINUTES}" <<'PY'
+
+if [[ -z "${SOAK_DURATION}" || "${SOAK_DURATION}" != "${SOAK_DURATION//[[:space:]]/}" ]]; then
+  printf 'error: invalid SOAK_DURATION %q: must be a Go duration >= 60s with no whitespace (e.g. 65s, 15m)\n' "${SOAK_DURATION}" >&2
+  exit 2
+fi
+
+_need_python_duration_check=1
+if [[ -z "${SOAK_JOB_TIMEOUT_MINUTES}" ]]; then
+  _ascii_int_dur_re='^([0123456789]{1,15})(ns|us|ms|s|m|h)$'
+  if [[ "${SOAK_DURATION}" =~ $_ascii_int_dur_re ]]; then
+    _need_python_duration_check=0
+    _dur_num=$((10#${BASH_REMATCH[1]}))
+    _dur_unit="${BASH_REMATCH[2]}"
+    _dur_ok=0
+    case "${_dur_unit}" in
+      h|m)
+        if (( _dur_num >= 1 )); then _dur_ok=1; fi
+        ;;
+      s)
+        if (( _dur_num >= 60 )); then _dur_ok=1; fi
+        ;;
+      ms)
+        if (( _dur_num >= 60000 )); then _dur_ok=1; fi
+        ;;
+      us)
+        if (( _dur_num >= 60000000 )); then _dur_ok=1; fi
+        ;;
+      ns)
+        if (( _dur_num >= 60000000000 )); then _dur_ok=1; fi
+        ;;
+    esac
+    if [[ "${_dur_ok}" -ne 1 ]]; then
+      printf 'error: SOAK_DURATION %q must be finite and >= 60s\n' "${SOAK_DURATION}" >&2
+      exit 2
+    fi
+  elif [[ "${SOAK_DURATION}" != *µs* && "${SOAK_DURATION}" != *μs* ]]; then
+    _ascii_dur_chars_re='^[0123456789.nsumh]+$'
+    if [[ ! "${SOAK_DURATION}" =~ $_ascii_dur_chars_re ]]; then
+      printf 'error: invalid SOAK_DURATION %q: must be a positive Go duration >= 60s (e.g. 60s, 15m, 1h5m)\n' "${SOAK_DURATION}" >&2
+      exit 2
+    fi
+  fi
+fi
+
+if [[ "${_need_python_duration_check}" -eq 1 ]]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf 'error: python3 is required to validate compound/fractional SOAK_DURATION (%q) or SOAK_JOB_TIMEOUT_MINUTES\n' "${SOAK_DURATION}" >&2
+    exit 2
+  fi
+  python3 - "${SOAK_DURATION}" "${#_clean_signals[@]}" "${SOAK_SIGNALS}" "${SOAK_JOB_TIMEOUT_MINUTES}" <<'PY'
 import math
 import re
 import sys
@@ -135,7 +196,7 @@ unit_s = {
     "m": 60.0,
     "h": 3600.0,
 }
-token_re = r'(?:\d+(?:\.\d*)?|\.\d+)(?:ns|us|µs|μs|ms|s|m|h)'
+token_re = r'(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:ns|us|µs|μs|ms|s|m|h)'
 if not re.fullmatch(f'(?:{token_re})+', raw_dur):
     print(
         f"error: invalid SOAK_DURATION {raw_dur!r}: must be a positive Go duration >= 60s (e.g. 60s, 15m, 1h5m)",
@@ -144,7 +205,7 @@ if not re.fullmatch(f'(?:{token_re})+', raw_dur):
     sys.exit(2)
 
 dur_s = 0.0
-for num_str, unit in re.findall(r'(\d+(?:\.\d*)?|\.\d+)(ns|us|µs|μs|ms|s|m|h)', raw_dur):
+for num_str, unit in re.findall(r'([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h)', raw_dur):
     dur_s += float(num_str) * unit_s[unit]
 if not math.isfinite(dur_s) or dur_s < 60.0:
     print(
@@ -154,20 +215,17 @@ if not math.isfinite(dur_s) or dur_s < 60.0:
     sys.exit(2)
 
 if raw_timeout_min:
-    if raw_timeout_min != raw_timeout_min.strip() or any(ch.isspace() for ch in raw_timeout_min):
+    if (
+        raw_timeout_min != raw_timeout_min.strip()
+        or any(ch.isspace() for ch in raw_timeout_min)
+        or not re.fullmatch(r'(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)', raw_timeout_min)
+    ):
         print(
             f"error: invalid SOAK_JOB_TIMEOUT_MINUTES {raw_timeout_min!r}: must be a positive number of minutes",
             file=sys.stderr,
         )
         sys.exit(2)
-    try:
-        timeout_min = float(raw_timeout_min)
-    except ValueError:
-        print(
-            f"error: invalid SOAK_JOB_TIMEOUT_MINUTES {raw_timeout_min!r}: must be a positive number of minutes",
-            file=sys.stderr,
-        )
-        sys.exit(2)
+    timeout_min = float(raw_timeout_min)
     headroom_s = 900.0
     if not math.isfinite(timeout_min) or timeout_min * 60.0 <= headroom_s:
         print(
@@ -187,6 +245,18 @@ if raw_timeout_min:
         )
         sys.exit(2)
 PY
+fi
+
+if [[ -n "${SOAK_JOB_TIMEOUT_MINUTES}" && $# -gt 0 ]]; then
+  for _arg in "$@"; do
+    case "${_arg}" in
+      -duration|--duration|-duration=*|--duration=*|-signals|--signals|-signals=*|--signals=*|-stream-pool-sweep|--stream-pool-sweep|-stream-pool-sweep=*|--stream-pool-sweep=*)
+        printf 'error: do not pass %q when SOAK_JOB_TIMEOUT_MINUTES is set (use SOAK_DURATION and SOAK_SIGNALS without stream-pool sweeps so the job budget check remains authoritative)\n' "${_arg}" >&2
+        exit 2
+        ;;
+    esac
+  done
+fi
 
 if [[ -z "${SOAK_WORKLOAD_PROFILE:-}" ]]; then
   if [[ "${SOAK_SIGNALS}" == "logs" ]]; then
@@ -284,6 +354,9 @@ if [[ "${#LIVE_ARGS[@]}" -gt 0 ]]; then
 fi
 
 if [[ -n "${SOAK_JSON_OUT:-}" ]]; then
+  if [[ -f "${SOAK_JSON_OUT}" || -L "${SOAK_JSON_OUT}" ]]; then
+    rm -f -- "${SOAK_JSON_OUT}"
+  fi
   TESTBENCH_ARGS+=(-json-out="${SOAK_JSON_OUT}")
 fi
 
