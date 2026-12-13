@@ -338,15 +338,18 @@ func (zeroSizeFileInfo) Size() int64 { return 0 }
 
 // deferredTruncateFile wraps an eagerly opened non-checkpoint -output file
 // (opened without O_TRUNC so bad paths fail fast at startup) and preserves
-// existing regular-file contents until either the first complete envelope
-// writes without error or a zero-record replay finishes cleanly. For regular
-// non-symlink single-link files in a writable directory, the first non-empty
-// write is staged in a sibling temp file, synced, closed, atomically renamed
-// into place while neither handle is open, and reopened without O_APPEND;
-// fallback handles (symlinks, hard links, read-only/bind-mounted targets, or
-// test outputFile fakes) write before truncating to the written length.
-// Startup, auth, credential-universe, and first-write failures before bytes
-// commit therefore leave existing output intact.
+// existing regular-file contents until either a non-empty record writes
+// without error or a zero-record replay finishes cleanly. On Linux and
+// Windows, for non-empty regular single-link non-symlink targets without
+// setuid/setgid/sticky bits in a writable directory, the first non-empty write
+// stages in a sibling temp file after verifying UID, GID, mode, and
+// ACL/xattr/SDDL parity, then syncs, closes both handles, atomically renames
+// into place, and reopens without O_APPEND. If that first write or sync
+// fails, the staged temp file is discarded without altering the original file
+// (a later succeeding record can still replace it). Platforms without staged
+// ACL verification (such as darwin/BSD), zero-size targets, special mode bits,
+// symlinks, hard links, unverified metadata/ACL mismatches, read-only/bind
+// targets, and test outputFile fakes fall back to in-place writes.
 type deferredTruncateFile struct {
 	mu        sync.Mutex
 	file      outputFile

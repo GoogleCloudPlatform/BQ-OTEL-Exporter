@@ -23,13 +23,7 @@ func supportsStagedACLVerification() bool {
 	return true
 }
 
-func verifyStagedOutputSecurity(
-	targetDir string,
-	targetFile *os.File,
-	targetFI os.FileInfo,
-	stagedFile outputFile,
-	stagedFI os.FileInfo,
-) bool {
+func verifyStagedOutputSecurity(targetDir string, targetFile *os.File, targetFI os.FileInfo, stagedFile outputFile, stagedFI os.FileInfo) bool {
 	if targetDir == "" || targetFile == nil || targetFI == nil || stagedFile == nil || stagedFI == nil {
 		return false
 	}
@@ -49,11 +43,11 @@ func verifyStagedOutputSecurity(
 		return false
 	}
 
-	targetACL, targetACLPresent, ok := readPosixACLFromFile(targetFile)
+	targetACL, targetACLPresent, ok := readPOSIXACLFromFile(targetFile)
 	if !ok {
 		return false
 	}
-	stagedACL, stagedACLPresent, ok := readPosixACLFromFile(stagedFile)
+	stagedACL, stagedACLPresent, ok := readPOSIXACLFromFile(stagedFile)
 	if !ok {
 		return false
 	}
@@ -61,7 +55,7 @@ func verifyStagedOutputSecurity(
 		return false
 	}
 	if !targetACLPresent {
-		dirDefaultACL, dirHasDefaultACL, ok := readPosixDefaultACLFromPath(targetDir)
+		dirDefaultACL, dirHasDefaultACL, ok := readPOSIXDefaultACLFromPath(targetDir)
 		if !ok || dirHasDefaultACL || len(dirDefaultACL) > 0 {
 			return false
 		}
@@ -83,7 +77,7 @@ func verifyStagedOutputSecurity(
 	return true
 }
 
-func readPosixACLFromFile(f any) ([]byte, bool, bool) {
+func readPOSIXACLFromFile(f any) ([]byte, bool, bool) {
 	connProvider, ok := f.(interface {
 		SyscallConn() (syscall.RawConn, error)
 	})
@@ -113,7 +107,7 @@ func readPosixACLFromFile(f any) ([]byte, bool, bool) {
 	return val, present, true
 }
 
-func readPosixDefaultACLFromPath(dir string) ([]byte, bool, bool) {
+func readPOSIXDefaultACLFromPath(dir string) ([]byte, bool, bool) {
 	val, present, err := readPathXattr(dir, "system.posix_acl_default")
 	if err != nil {
 		if errors.Is(err, unix.ENODATA) {

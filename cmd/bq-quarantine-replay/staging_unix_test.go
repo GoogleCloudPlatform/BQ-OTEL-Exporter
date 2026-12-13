@@ -14,7 +14,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
@@ -338,7 +337,6 @@ func TestDeferredTruncateFileUnixStagingFallbacksAndHardLinks(t *testing.T) {
 			uidDelta uint32
 			gidDelta uint32
 			chownErr error
-			noChown  bool
 			nilStat  bool
 		}{
 			{name: "gid_chown_eperm", gidDelta: 1, chownErr: syscall.EPERM},
@@ -571,7 +569,4 @@ func (f *chownTempSpy) Write(p []byte) (int, error) {
 	return f.File.Write(p)
 }
 
-var (
-	_ fs.FileInfo = statOverrideFileInfo{}
-	_ time.Time   = time.Time{}
-)
+var _ fs.FileInfo = statOverrideFileInfo{}

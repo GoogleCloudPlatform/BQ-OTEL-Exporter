@@ -40,7 +40,7 @@ const (
 	aclUndefinedID uint32 = 0xffffffff
 )
 
-func encodePosixACL(entries ...posixACLEntry) []byte {
+func encodePOSIXACL(entries ...posixACLEntry) []byte {
 	buf := make([]byte, 4+8*len(entries))
 	binary.LittleEndian.PutUint32(buf[:4], 2)
 	for i, e := range entries {
@@ -58,7 +58,7 @@ func TestDeferredTruncateFileLinuxACLParity(t *testing.T) {
 
 	setDefaultGroupReadACL := func(t *testing.T, dir string) {
 		t.Helper()
-		acl := encodePosixACL(
+		acl := encodePOSIXACL(
 			posixACLEntry{tag: aclTagUserObj, perm: aclPermRWX, id: aclUndefinedID},
 			posixACLEntry{tag: aclTagGroupObj, perm: 0, id: aclUndefinedID},
 			posixACLEntry{tag: aclTagGroup, perm: aclPermRead, id: gid},
@@ -73,17 +73,19 @@ func TestDeferredTruncateFileLinuxACLParity(t *testing.T) {
 		}
 	}
 
-	assertNoLeftoverTmp := func(t *testing.T, dir string) {
+	leftoverTmpFiles := func(t *testing.T, dir string) []string {
 		t.Helper()
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
+		var leftover []string
 		for _, entry := range entries {
 			if strings.HasPrefix(entry.Name(), ".bq-replay-tmp-") {
-				t.Fatalf("leftover staging temp file %q in %q", entry.Name(), dir)
+				leftover = append(leftover, entry.Name())
 			}
 		}
+		return leftover
 	}
 
 	t.Run("shared_dir_default_acl_falls_back_in_place_and_keeps_0600_private", func(t *testing.T) {
@@ -128,7 +130,9 @@ func TestDeferredTruncateFileLinuxACLParity(t *testing.T) {
 		if !strings.Contains(string(got), "acl-private-span") {
 			t.Fatalf("out.jsonl = %q, want replayed span", string(got))
 		}
-		assertNoLeftoverTmp(t, dir)
+		if leftover := leftoverTmpFiles(t, dir); len(leftover) > 0 {
+			t.Fatalf("leftover staging temp files %q in %q", leftover, dir)
+		}
 	})
 
 	t.Run("shared_dir_default_acl_with_0640_target_falls_back_without_widening", func(t *testing.T) {
@@ -143,7 +147,7 @@ func TestDeferredTruncateFileLinuxACLParity(t *testing.T) {
 
 		// Add a default ACL granting read access to a distinct UID so mode
 		// 0640 on a freshly staged file would activate that ACL via mask::r--.
-		acl := encodePosixACL(
+		acl := encodePOSIXACL(
 			posixACLEntry{tag: aclTagUserObj, perm: aclPermRWX, id: aclUndefinedID},
 			posixACLEntry{tag: aclTagUser, perm: aclPermRead, id: uid + 1},
 			posixACLEntry{tag: aclTagGroupObj, perm: aclPermRead, id: aclUndefinedID},
@@ -188,7 +192,9 @@ func TestDeferredTruncateFileLinuxACLParity(t *testing.T) {
 		if want := "short\n"; string(got) != want {
 			t.Fatalf("out.jsonl = %q, want %q", got, want)
 		}
-		assertNoLeftoverTmp(t, dir)
+		if leftover := leftoverTmpFiles(t, dir); len(leftover) > 0 {
+			t.Fatalf("leftover staging temp files %q in %q", leftover, dir)
+		}
 	})
 
 	t.Run("explicit_target_acl_without_dir_default_falls_back_to_preserve_acl", func(t *testing.T) {
@@ -197,7 +203,7 @@ func TestDeferredTruncateFileLinuxACLParity(t *testing.T) {
 		if err := os.WriteFile(outPath, []byte("older-with-explicit-acl\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		wantACL := encodePosixACL(
+		wantACL := encodePOSIXACL(
 			posixACLEntry{tag: aclTagUserObj, perm: aclPermRW, id: aclUndefinedID},
 			posixACLEntry{tag: aclTagUser, perm: aclPermRead, id: uid + 1},
 			posixACLEntry{tag: aclTagGroupObj, perm: 0, id: aclUndefinedID},
@@ -231,7 +237,9 @@ func TestDeferredTruncateFileLinuxACLParity(t *testing.T) {
 		if !bytes.Equal(gotACL, wantACL) {
 			t.Fatalf("access ACL = %x, want %x", gotACL, wantACL)
 		}
-		assertNoLeftoverTmp(t, dir)
+		if leftover := leftoverTmpFiles(t, dir); len(leftover) > 0 {
+			t.Fatalf("leftover staging temp files %q in %q", leftover, dir)
+		}
 	})
 
 	t.Run("matching_target_and_dir_default_acl_stages_and_preserves_mode_and_acl", func(t *testing.T) {
@@ -288,7 +296,9 @@ func TestDeferredTruncateFileLinuxACLParity(t *testing.T) {
 		if !bytes.Equal(gotACL, wantACL) {
 			t.Fatalf("committed ACL = %x, want %x", gotACL, wantACL)
 		}
-		assertNoLeftoverTmp(t, dir)
+		if leftover := leftoverTmpFiles(t, dir); len(leftover) > 0 {
+			t.Fatalf("leftover staging temp files %q in %q", leftover, dir)
+		}
 	})
 
 	t.Run("injected_xattr_errors_and_mismatches_fall_back_before_payload_write", func(t *testing.T) {
@@ -423,7 +433,9 @@ func TestDeferredTruncateFileLinuxACLParity(t *testing.T) {
 				if want := "in-place\n"; string(got) != want {
 					t.Fatalf("out.jsonl = %q, want %q", got, want)
 				}
-				assertNoLeftoverTmp(t, dir)
+				if leftover := leftoverTmpFiles(t, dir); len(leftover) > 0 {
+					t.Fatalf("leftover staging temp files %q in %q", leftover, dir)
+				}
 			})
 		}
 	})
@@ -480,15 +492,16 @@ func TestCLIRestrictiveUmask0222Preserves0600AndWritesMultipleRecords(t *testing
 	runHelper := func(t *testing.T, outPath string, verifyStaging bool) {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCLIRestrictiveUmask0222Helper$")
-		extra := []string{
-			umaskHelperEnv + "=1",
-			"BQ_UMASK_INPUT=" + inPath,
-			"BQ_UMASK_OUTPUT=" + outPath,
-		}
+		verifyVal := "0"
 		if verifyStaging {
-			extra = append(extra, "BQ_UMASK_VERIFY_STAGING=1")
+			verifyVal = "1"
 		}
-		cmd.Env = append(slices.Clone(os.Environ()), extra...)
+		cmd.Env = append(slices.Clone(os.Environ()),
+			umaskHelperEnv+"=1",
+			"BQ_UMASK_INPUT="+inPath,
+			"BQ_UMASK_OUTPUT="+outPath,
+			"BQ_UMASK_VERIFY_STAGING="+verifyVal,
+		)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("umask 0222 helper failed: %v\n%s", err, out)
 		}

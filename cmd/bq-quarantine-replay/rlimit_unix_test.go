@@ -95,6 +95,10 @@ func TestCLINonCheckpointFirstWriteRLimitFSizePreservesExistingOutput(t *testing
 	rec0Size := int64(len(probeBytes))
 
 	const existing = "preexisting-replay-output-must-be-preserved\n"
+	partialFirstWant := []byte(existing)
+	if !supportsStagedACLVerification() {
+		partialFirstWant = nil
+	}
 
 	for _, tc := range []struct {
 		name       string
@@ -109,7 +113,7 @@ func TestCLINonCheckpointFirstWriteRLimitFSizePreservesExistingOutput(t *testing
 		{
 			name:       "partial_first_envelope_rlimit_fsize_preserves_existing_file",
 			limitBytes: 64,
-			wantBytes:  []byte(existing),
+			wantBytes:  partialFirstWant,
 		},
 		{
 			name:       "second_envelope_rlimit_fsize_rolls_back_to_committed_first_record",

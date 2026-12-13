@@ -24,13 +24,7 @@ func supportsStagedACLVerification() bool {
 	return true
 }
 
-func verifyStagedOutputSecurity(
-	_ string,
-	targetFile *os.File,
-	targetFI os.FileInfo,
-	stagedFile outputFile,
-	stagedFI os.FileInfo,
-) bool {
+func verifyStagedOutputSecurity(_ string, targetFile *os.File, targetFI os.FileInfo, stagedFile outputFile, stagedFI os.FileInfo) bool {
 	if targetFile == nil || targetFI == nil || stagedFile == nil || stagedFI == nil {
 		return false
 	}
