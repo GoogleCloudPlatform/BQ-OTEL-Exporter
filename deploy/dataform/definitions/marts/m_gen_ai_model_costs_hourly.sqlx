@@ -10,13 +10,17 @@
  *
  * Pricing: dim_gen_ai_model_pricing supplies operator-maintained USD rates per
  * 1,000,000 uncached input, cached input and output tokens, versioned by
- * effective_from <= DATE(usage_hour). When a model has no matching valid rate
- * row, the hourly row is kept and all estimated_*_cost_usd columns remain NULL
- * (never silently coerced to 0). When input_tokens_include_cached is TRUE,
- * cached read tokens are subtracted before billing uncached input (clamped at
- * zero so malformed spans cannot yield negative spend and cached tokens are
- * never double-billed); when FALSE, total_input_tokens is billed as uncached.
- * QUALIFY ROW_NUMBER() prevents duplicate pricing rows from fanning out rows.
+ * effective_from <= DATE(usage_hour). The latest effective_from <= DATE(usage_hour)
+ * revision for a model is resolved first; when a model has no matching revision
+ * or the winning revision has any NULL or negative rate (including when an
+ * invalid duplicate shares the same effective_from date), the hourly row is
+ * kept and all estimated_*_cost_usd columns remain NULL (never silently coerced
+ * to 0 and never falling back to an earlier valid revision). When
+ * input_tokens_include_cached is TRUE (or NULL), cached read tokens are
+ * subtracted before billing uncached input (clamped at zero so malformed spans
+ * cannot yield negative spend and cached tokens are never double-billed); when
+ * FALSE, total_input_tokens is billed as uncached. QUALIFY ROW_NUMBER()
+ * prevents duplicate pricing rows from fanning out rows.
  *
  * Refresh: the view computes every row of an hour from the spans of that hour
  * alone (the token-parent window is partitioned by usage_hour), so an
@@ -78,17 +82,30 @@ pricing AS (
     input_usd_per_1m_tokens,
     cached_input_usd_per_1m_tokens,
     output_usd_per_1m_tokens,
-    input_tokens_include_cached
+    input_tokens_include_cached,
+    COALESCE(
+      input_usd_per_1m_tokens >= NUMERIC '0'
+        AND cached_input_usd_per_1m_tokens >= NUMERIC '0'
+        AND output_usd_per_1m_tokens >= NUMERIC '0',
+      FALSE
+    ) AS has_valid_rates
   FROM ${ref("dim_gen_ai_model_pricing")}
   WHERE model IS NOT NULL
     AND TRIM(model) != ''
     AND effective_from IS NOT NULL
-    AND input_usd_per_1m_tokens >= NUMERIC '0'
-    AND cached_input_usd_per_1m_tokens >= NUMERIC '0'
-    AND output_usd_per_1m_tokens >= NUMERIC '0'
   QUALIFY ROW_NUMBER() OVER (
     PARTITION BY LOWER(TRIM(model)), effective_from
-    ORDER BY input_usd_per_1m_tokens DESC, cached_input_usd_per_1m_tokens DESC, output_usd_per_1m_tokens DESC, COALESCE(input_tokens_include_cached, TRUE) DESC
+    ORDER BY
+      COALESCE(
+        input_usd_per_1m_tokens >= NUMERIC '0'
+          AND cached_input_usd_per_1m_tokens >= NUMERIC '0'
+          AND output_usd_per_1m_tokens >= NUMERIC '0',
+        FALSE
+      ) ASC,
+      input_usd_per_1m_tokens DESC,
+      cached_input_usd_per_1m_tokens DESC,
+      output_usd_per_1m_tokens DESC,
+      COALESCE(input_tokens_include_cached, TRUE) DESC
   ) = 1
 ),
 priced_costs AS (
@@ -111,16 +128,16 @@ priced_costs AS (
     c.typed_error_count,
     c.top_error_types,
     CASE
-      WHEN p.model_key IS NULL THEN NULL
+      WHEN NOT COALESCE(p.has_valid_rates, FALSE) THEN NULL
       WHEN COALESCE(p.input_tokens_include_cached, TRUE) THEN GREATEST(COALESCE(c.total_input_tokens, 0) - GREATEST(COALESCE(c.total_cache_read_input_tokens, 0), 0), 0)
       ELSE GREATEST(COALESCE(c.total_input_tokens, 0), 0)
     END AS uncached_input_tokens,
     CASE
-      WHEN p.model_key IS NULL THEN NULL
+      WHEN NOT COALESCE(p.has_valid_rates, FALSE) THEN NULL
       ELSE GREATEST(COALESCE(c.total_cache_read_input_tokens, 0), 0)
     END AS cached_input_tokens,
     CASE
-      WHEN p.model_key IS NULL THEN NULL
+      WHEN NOT COALESCE(p.has_valid_rates, FALSE) THEN NULL
       ELSE GREATEST(COALESCE(c.total_output_tokens, 0), 0)
     END AS billable_output_tokens,
     p.input_usd_per_1m_tokens,
