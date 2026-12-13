@@ -1,5 +1,6 @@
 {{- /* Bind optional values blocks once; see templates/_helpers.tpl. */ -}}
 {{- $healthCheck := .Values.healthCheck | default dict -}}
+{{- $healthEnabled := eq (include "bigquery-otel-collector.healthCheckEnabled" .) "true" -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
 {{- $metricsEnabled := eq (include "bigquery-otel-collector.metricsEnabled" .) "true" -}}
 {{- $metricsPort := include "bigquery-otel-collector.metricsPort" . -}}
@@ -36,7 +37,7 @@ spec:
       targetPort: metrics
       protocol: TCP
     {{- end }}
-    {{- if $healthCheck.enabled }}
+    {{- if $healthEnabled }}
     - name: health
       port: {{ $healthCheck.port }}
       targetPort: health
@@ -67,13 +68,7 @@ spec:
       port: {{ .Values.receivers.http.port }}
       targetPort: otlp-http
       protocol: TCP
-    {{- if $metricsEnabled }}
-    - name: metrics
-      port: {{ $metricsPort }}
-      targetPort: metrics
-      protocol: TCP
-    {{- end }}
-    {{- if $healthCheck.enabled }}
+    {{- if $healthEnabled }}
     - name: health
       port: {{ $healthCheck.port }}
       targetPort: health
