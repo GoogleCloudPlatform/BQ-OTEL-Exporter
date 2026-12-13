@@ -156,9 +156,13 @@ func StreamSpanRows(
 	idx := -1
 	for _, rs := range td.ResourceSpans().All() {
 		resource := rs.Resource()
-		resWire := sink.EncodeSpanResource(resource.Attributes(), resource.DroppedAttributesCount())
-		if opts.onEncodeResource != nil {
-			opts.onEncodeResource()
+		resTooDeep := opts.Limits.exceedsMaxDepthMap(resource.Attributes())
+		var resWire []byte
+		if !resTooDeep {
+			resWire = sink.EncodeSpanResource(resource.Attributes(), resource.DroppedAttributesCount())
+			if opts.onEncodeResource != nil {
+				opts.onEncodeResource()
+			}
 		}
 		svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
 		resSchemaURL := sanitize(rs.SchemaUrl())
@@ -167,9 +171,13 @@ func StreamSpanRows(
 			scope := ss.Scope()
 			scopeName := sanitize(scope.Name())
 			scopeVer := sanitize(scope.Version())
-			scopeWire := sink.EncodeSpanScope(scopeName, scopeVer, scope.Attributes(), scope.DroppedAttributesCount())
-			if opts.onEncodeScope != nil {
-				opts.onEncodeScope()
+			scopeTooDeep := resTooDeep || opts.Limits.exceedsMaxDepthMap(scope.Attributes())
+			var scopeWire []byte
+			if !scopeTooDeep {
+				scopeWire = sink.EncodeSpanScope(scopeName, scopeVer, scope.Attributes(), scope.DroppedAttributesCount())
+				if opts.onEncodeScope != nil {
+					opts.onEncodeScope()
+				}
 			}
 			scopeSchemaURL := sanitize(ss.SchemaUrl())
 
@@ -260,9 +268,13 @@ func StreamLogRows(
 	idx := -1
 	for _, rl := range ld.ResourceLogs().All() {
 		resource := rl.Resource()
-		resWire := sink.EncodeLogResource(resource.Attributes(), resource.DroppedAttributesCount())
-		if opts.onEncodeResource != nil {
-			opts.onEncodeResource()
+		resTooDeep := opts.Limits.exceedsMaxDepthMap(resource.Attributes())
+		var resWire []byte
+		if !resTooDeep {
+			resWire = sink.EncodeLogResource(resource.Attributes(), resource.DroppedAttributesCount())
+			if opts.onEncodeResource != nil {
+				opts.onEncodeResource()
+			}
 		}
 		svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
 		resSchemaURL := sanitize(rl.SchemaUrl())
@@ -271,9 +283,13 @@ func StreamLogRows(
 			scope := sl.Scope()
 			scopeName := sanitize(scope.Name())
 			scopeVer := sanitize(scope.Version())
-			scopeWire := sink.EncodeLogScope(scopeName, scopeVer, scope.Attributes(), scope.DroppedAttributesCount())
-			if opts.onEncodeScope != nil {
-				opts.onEncodeScope()
+			scopeTooDeep := resTooDeep || opts.Limits.exceedsMaxDepthMap(scope.Attributes())
+			var scopeWire []byte
+			if !scopeTooDeep {
+				scopeWire = sink.EncodeLogScope(scopeName, scopeVer, scope.Attributes(), scope.DroppedAttributesCount())
+				if opts.onEncodeScope != nil {
+					opts.onEncodeScope()
+				}
 			}
 			scopeSchemaURL := sanitize(sl.SchemaUrl())
 			origin := logOrigin{
@@ -444,31 +460,42 @@ func StreamMetricRows(
 
 	for _, rm := range md.ResourceMetrics().All() {
 		resource := rm.Resource()
-		resWire := sink.EncodeMetricResource(resource.Attributes(), resource.DroppedAttributesCount())
-		if opts.onEncodeResource != nil {
-			opts.onEncodeResource()
+		resTooDeep := opts.Limits.exceedsMaxDepthMap(resource.Attributes())
+		var resWire []byte
+		if !resTooDeep {
+			resWire = sink.EncodeMetricResource(resource.Attributes(), resource.DroppedAttributesCount())
+			if opts.onEncodeResource != nil {
+				opts.onEncodeResource()
+			}
 		}
 		svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
 		resSchemaURL := sanitize(rm.SchemaUrl())
 
 		for _, sm := range rm.ScopeMetrics().All() {
 			scope := sm.Scope()
-			scopeWire := sink.EncodeMetricScope(sanitize(scope.Name()), sanitize(scope.Version()), scope.Attributes(), scope.DroppedAttributesCount())
-			if opts.onEncodeScope != nil {
-				opts.onEncodeScope()
+			scopeTooDeep := resTooDeep || opts.Limits.exceedsMaxDepthMap(scope.Attributes())
+			var scopeWire []byte
+			var originDigest [32]byte
+			if !scopeTooDeep {
+				scopeWire = sink.EncodeMetricScope(sanitize(scope.Name()), sanitize(scope.Version()), scope.Attributes(), scope.DroppedAttributesCount())
+				if opts.onEncodeScope != nil {
+					opts.onEncodeScope()
+				}
+				originDigest = hashOriginV1(v1Hash, resource, rm.SchemaUrl(), scope, sm.SchemaUrl(), opts.onSHA256)
 			}
 			scopeSchemaURL := sanitize(sm.SchemaUrl())
 			origin := metricOrigin{
 				resSchemaURL:   rm.SchemaUrl(),
 				scopeSchemaURL: sm.SchemaUrl(),
 				svc:            svc,
-				v1Digest:       hashOriginV1(v1Hash, resource, rm.SchemaUrl(), scope, sm.SchemaUrl(), opts.onSHA256),
+				v1Digest:       originDigest,
 			}
 
 			for _, m := range sm.Metrics().All() {
 				hasMeta := m.Metadata().Len() > 0
+				metaTooDeep := scopeTooDeep || opts.Limits.exceedsMaxDepthMap(m.Metadata())
 				var metaJSON []byte
-				if hasMeta {
+				if hasMeta && !metaTooDeep {
 					metaJSON = otlpjson.AppendPlainMap(nil, m.Metadata())
 				}
 				desc := metricDescriptor{
