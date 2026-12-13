@@ -226,14 +226,22 @@ printf '\n' >> %q
 
 	t.Run("invalid_env_combinations_fail_closed_before_running_go", func(t *testing.T) {
 		cases := []struct {
-			name    string
-			env     map[string]string
-			wantSub string
+			name               string
+			env                map[string]string
+			useSentinelJSONOut bool
+			wantSub            string
 		}{
 			{
-				name:    "unknown_target",
-				env:     map[string]string{"SOAK_TARGET": "staging"},
-				wantSub: "unsupported SOAK_TARGET",
+				name:               "unknown_target",
+				env:                map[string]string{"SOAK_TARGET": "staging"},
+				useSentinelJSONOut: true,
+				wantSub:            "unsupported SOAK_TARGET",
+			},
+			{
+				name:               "unknown_target_with_verify",
+				env:                map[string]string{"SOAK_TARGET": "staging", "SOAK_VERIFY_THRESHOLDS": "1"},
+				useSentinelJSONOut: true,
+				wantSub:            "unsupported SOAK_TARGET",
 			},
 			{
 				name:    "live_missing_project",
@@ -276,9 +284,10 @@ printf '\n' >> %q
 				wantSub: "SOAK_JSON_OUT must be set",
 			},
 			{
-				name:    "invalid_verify_thresholds_value",
-				env:     map[string]string{"SOAK_VERIFY_THRESHOLDS": "true"},
-				wantSub: "SOAK_VERIFY_THRESHOLDS must be",
+				name:               "invalid_verify_thresholds_value",
+				env:                map[string]string{"SOAK_VERIFY_THRESHOLDS": "true"},
+				useSentinelJSONOut: true,
+				wantSub:            "SOAK_VERIFY_THRESHOLDS must be",
 			},
 			{
 				name:    "invalid_ephemeral_dataset_value",
@@ -296,9 +305,10 @@ printf '\n' >> %q
 				wantSub: "SOAK_REQUIRE_EXTENDED_METRICS=1 requires SOAK_VERIFY_THRESHOLDS=1",
 			},
 			{
-				name:    "require_extended_metrics_with_verify_thresholds_zero",
-				env:     map[string]string{"SOAK_REQUIRE_EXTENDED_METRICS": "1", "SOAK_VERIFY_THRESHOLDS": "0", "SOAK_JSON_OUT": "/tmp/soak.json"},
-				wantSub: "SOAK_REQUIRE_EXTENDED_METRICS=1 requires SOAK_VERIFY_THRESHOLDS=1",
+				name:               "require_extended_metrics_with_verify_thresholds_zero",
+				env:                map[string]string{"SOAK_REQUIRE_EXTENDED_METRICS": "1", "SOAK_VERIFY_THRESHOLDS": "0"},
+				useSentinelJSONOut: true,
+				wantSub:            "SOAK_REQUIRE_EXTENDED_METRICS=1 requires SOAK_VERIFY_THRESHOLDS=1",
 			},
 			{
 				name:    "ephemeral_dataset_rejected_off_live",
@@ -331,39 +341,64 @@ printf '\n' >> %q
 				wantSub: "invalid SOAK_DURATION",
 			},
 			{
-				name:    "duration_unicode_digits",
-				env:     map[string]string{"SOAK_DURATION": "٦٠m"},
-				wantSub: "invalid SOAK_DURATION",
+				name:               "duration_unicode_digits",
+				env:                map[string]string{"SOAK_DURATION": "٦٠m", "SOAK_VERIFY_THRESHOLDS": "1"},
+				useSentinelJSONOut: true,
+				wantSub:            "must be a positive Go duration >= 60s",
 			},
 			{
-				name:    "duration_unicode_digits_with_job_timeout",
-				env:     map[string]string{"SOAK_DURATION": "٦٠m", "SOAK_JOB_TIMEOUT_MINUTES": "90"},
-				wantSub: "invalid SOAK_DURATION",
+				name:               "duration_unicode_digits_with_job_timeout",
+				env:                map[string]string{"SOAK_DURATION": "٦٠m", "SOAK_JOB_TIMEOUT_MINUTES": "90", "SOAK_VERIFY_THRESHOLDS": "1"},
+				useSentinelJSONOut: true,
+				wantSub:            "must be a positive Go duration >= 60s",
 			},
 			{
 				name:    "duration_microseconds_unicode_digits",
 				env:     map[string]string{"SOAK_DURATION": "٦٠µs"},
-				wantSub: "invalid SOAK_DURATION",
+				wantSub: "must be a positive Go duration >= 60s",
+			},
+			{
+				name:    "duration_microseconds_valid_length_unicode_digits",
+				env:     map[string]string{"SOAK_DURATION": "٦٠٠٠٠٠٠٠µs"},
+				wantSub: "must be a positive Go duration >= 60s",
+			},
+			{
+				name:    "duration_microseconds_valid_length_unicode_digits_with_job_timeout",
+				env:     map[string]string{"SOAK_DURATION": "٦٠٠٠٠٠٠٠µs", "SOAK_JOB_TIMEOUT_MINUTES": "90"},
+				wantSub: "must be a positive Go duration >= 60s",
+			},
+			{
+				name:    "duration_mixed_ascii_unicode_digits",
+				env:     map[string]string{"SOAK_DURATION": "1m١s"},
+				wantSub: "must be a positive Go duration >= 60s",
+			},
+			{
+				name:    "duration_mixed_ascii_unicode_digits_with_job_timeout",
+				env:     map[string]string{"SOAK_DURATION": "1m١s", "SOAK_JOB_TIMEOUT_MINUTES": "90"},
+				wantSub: "must be a positive Go duration >= 60s",
 			},
 			{
 				name:    "job_timeout_unicode_digits",
 				env:     map[string]string{"SOAK_DURATION": "60s", "SOAK_JOB_TIMEOUT_MINUTES": "٩٠"},
-				wantSub: "invalid SOAK_JOB_TIMEOUT_MINUTES",
+				wantSub: "must be a positive number of minutes",
 			},
 			{
-				name:    "verify_thresholds_whitespace_expected_signals_spaces",
-				env:     map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_JSON_OUT": "/tmp/soak.json", "SOAK_EXPECTED_SIGNALS": "   "},
-				wantSub: "SOAK_EXPECTED_SIGNALS must list at least one signal",
+				name:               "verify_thresholds_whitespace_expected_signals_spaces",
+				env:                map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_EXPECTED_SIGNALS": "   "},
+				useSentinelJSONOut: true,
+				wantSub:            "SOAK_EXPECTED_SIGNALS must list at least one signal",
 			},
 			{
-				name:    "verify_thresholds_whitespace_expected_signals_tab",
-				env:     map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_JSON_OUT": "/tmp/soak.json", "SOAK_EXPECTED_SIGNALS": "\t"},
-				wantSub: "SOAK_EXPECTED_SIGNALS must list at least one signal",
+				name:               "verify_thresholds_whitespace_expected_signals_tab",
+				env:                map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_EXPECTED_SIGNALS": "\t"},
+				useSentinelJSONOut: true,
+				wantSub:            "SOAK_EXPECTED_SIGNALS must list at least one signal",
 			},
 			{
-				name:    "verify_thresholds_commas_only_expected_signals",
-				env:     map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_JSON_OUT": "/tmp/soak.json", "SOAK_EXPECTED_SIGNALS": " , "},
-				wantSub: "SOAK_EXPECTED_SIGNALS must list at least one signal",
+				name:               "verify_thresholds_commas_only_expected_signals",
+				env:                map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_EXPECTED_SIGNALS": " , "},
+				useSentinelJSONOut: true,
+				wantSub:            "SOAK_EXPECTED_SIGNALS must list at least one signal",
 			},
 			{
 				name:    "whitespace_json_out_without_verify",
@@ -397,18 +432,74 @@ printf '\n' >> %q
 				wantSub: "must exceed 15m setup/build/drain headroom",
 			},
 		}
+		const sentinelContent = "{\"sentinel\":\"preserved\"}\n"
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				env, logPath := makeStubEnv(t, tc.env)
+				caseEnv := make(map[string]string, len(tc.env)+1)
+				for k, v := range tc.env {
+					caseEnv[k] = v
+				}
+				var sentinelPath string
+				if tc.useSentinelJSONOut {
+					sentinelPath = filepath.Join(t.TempDir(), "sentinel-soak.json")
+					if err := os.WriteFile(sentinelPath, []byte(sentinelContent), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					caseEnv["SOAK_JSON_OUT"] = sentinelPath
+				}
+				env, logPath := makeStubEnv(t, caseEnv)
 				out, err := runBoundedSoakBash(t, env, scriptPath)
 				if err == nil {
 					t.Fatalf("expected %s to fail closed, succeeded with output:\n%s", tc.name, out)
+				}
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+					t.Errorf("%s exit error = %v, want exit code 2\n%s", tc.name, err, out)
 				}
 				if !strings.Contains(string(out), tc.wantSub) {
 					t.Errorf("%s output = %q, want substring %q", tc.name, string(out), tc.wantSub)
 				}
 				if logData, readErr := os.ReadFile(logPath); readErr == nil && len(logData) > 0 {
 					t.Errorf("%s failed validation too late; stub go was already invoked:\n%s", tc.name, string(logData))
+				}
+				if sentinelPath != "" {
+					gotSentinel, readErr := os.ReadFile(sentinelPath)
+					if readErr != nil {
+						t.Fatalf("%s sentinel report missing after preflight failure: %v", tc.name, readErr)
+					}
+					if string(gotSentinel) != sentinelContent {
+						t.Errorf("%s sentinel report modified: got %q, want %q", tc.name, string(gotSentinel), sentinelContent)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("ascii_microseconds_duration_accepted", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			env  map[string]string
+		}{
+			{
+				name: "without_job_timeout",
+				env:  map[string]string{"SOAK_DURATION": "60000000µs"},
+			},
+			{
+				name: "with_job_timeout",
+				env:  map[string]string{"SOAK_DURATION": "60000000µs", "SOAK_JOB_TIMEOUT_MINUTES": "90"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				env, logPath := makeStubEnv(t, tc.env)
+				if out, err := runBoundedSoakBash(t, env, scriptPath); err != nil {
+					t.Fatalf("expected ASCII microseconds duration to pass, got %v:\n%s", err, out)
+				}
+				gotBytes, err := os.ReadFile(logPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(gotBytes), "-duration=60000000µs") {
+					t.Errorf("stub go log missing -duration=60000000µs:\n%s", string(gotBytes))
 				}
 			})
 		}
@@ -545,6 +636,13 @@ printf '\n' >> %q
 				if logData, readErr := os.ReadFile(logPath); readErr == nil && len(logData) > 0 {
 					t.Errorf("%s rejected -json-out too late; stub go was already invoked:\n%s", tc.name, string(logData))
 				}
+				gotReport, readErr := os.ReadFile(jsonOut)
+				if readErr != nil {
+					t.Fatalf("%s existing report %s removed on preflight failure: %v", tc.name, jsonOut, readErr)
+				}
+				if string(gotReport) != goodReport {
+					t.Errorf("%s existing report modified on preflight failure", tc.name)
+				}
 			})
 		}
 	})
@@ -670,6 +768,83 @@ printf '\n' >> %q
 		}
 		if logData, readErr := os.ReadFile(logPath); readErr != nil || !strings.Contains(string(logData), "--help") {
 			t.Errorf("expected stub go to be invoked with --help, got log err=%v:\n%s", readErr, string(logData))
+		}
+	})
+
+	t.Run("unverified_run_preserves_existing_soak_json_out_on_help_and_bad_flag", func(t *testing.T) {
+		const keptReport = `{"config":{"mode":"collector","collector_allow_live":false,"soak":true,"duration":65000000000,"signals":["logs"]},"results":[{"signal":"logs","elapsed_seconds":65.0,"batches_failed":0,"records_submitted":100,"delivered_rows":100,"reconciled":true,"unique_delivery_verified":true,"matched_rows":100,"memory":{"peak_rss_mb":50.0,"sys_mb":40.0},"telemetry":{"acknowledged_rows":100,"rejected_rows":0,"quarantined_rows":0}}]}`
+		for _, tc := range []struct {
+			name         string
+			verifyEnv    string
+			setVerifyEnv bool
+			stubExitCode int
+			args         []string
+		}{
+			{
+				name:         "unset_verify_help",
+				setVerifyEnv: false,
+				stubExitCode: 0,
+				args:         []string{"--help"},
+			},
+			{
+				name:         "zero_verify_help",
+				verifyEnv:    "0",
+				setVerifyEnv: true,
+				stubExitCode: 0,
+				args:         []string{"--help"},
+			},
+			{
+				name:         "zero_verify_bad_format_flag",
+				verifyEnv:    "0",
+				setVerifyEnv: true,
+				stubExitCode: 2,
+				args:         []string{"-format=bogus"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tmp := t.TempDir()
+				jsonOut := filepath.Join(tmp, "kept-soak.json")
+				if err := os.WriteFile(jsonOut, []byte(keptReport), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				fakeBin := filepath.Join(tmp, "otelcol-bq")
+				if err := os.WriteFile(fakeBin, []byte("#!/usr/bin/env bash\nexit 0\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				logPath := filepath.Join(tmp, "go_calls.log")
+				goStub := filepath.Join(tmp, "go")
+				stubScript := fmt.Sprintf("#!/usr/bin/env bash\nset -euo pipefail\nprintf '%%s\\n' \"$*\" >> %q\nexit %d\n", logPath, tc.stubExitCode)
+				if err := os.WriteFile(goStub, []byte(stubScript), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				env := []string{
+					"PATH=" + tmp + string(os.PathListSeparator) + os.Getenv("PATH"),
+					"COLLECTOR_BIN=" + fakeBin,
+					"REBUILD_COLLECTOR=0",
+					"SOAK_JSON_OUT=" + jsonOut,
+				}
+				if tc.setVerifyEnv {
+					env = append(env, "SOAK_VERIFY_THRESHOLDS="+tc.verifyEnv)
+				}
+				cmdArgs := append([]string{scriptPath}, tc.args...)
+				out, err := runBoundedSoakBash(t, env, cmdArgs...)
+				if tc.stubExitCode == 0 && err != nil {
+					t.Fatalf("%s unexpectedly failed: %v\n%s", tc.name, err, out)
+				}
+				if tc.stubExitCode != 0 {
+					var exitErr *exec.ExitError
+					if !errors.As(err, &exitErr) || exitErr.ExitCode() != tc.stubExitCode {
+						t.Fatalf("%s exit error = %v, want exit code %d\n%s", tc.name, err, tc.stubExitCode, out)
+					}
+				}
+				gotBytes, readErr := os.ReadFile(jsonOut)
+				if readErr != nil {
+					t.Fatalf("%s existing SOAK_JSON_OUT deleted when verification was off: %v", tc.name, readErr)
+				}
+				if string(gotBytes) != keptReport {
+					t.Errorf("%s existing SOAK_JSON_OUT modified: got %q, want %q", tc.name, string(gotBytes), keptReport)
+				}
+			})
 		}
 	})
 
@@ -1816,6 +1991,57 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("blank_or_whitespace_threshold_env_fails_closed_when_extended_off", func(t *testing.T) {
+		raw, err := json.Marshal(makeRealReport(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, envName := range []string{
+			"SOAK_MAX_RSS_SLOPE_MIB_PER_HR",
+			"SOAK_MAX_RSS_DRIFT_PCT",
+			"SOAK_MAX_PEAK_RSS_MIB",
+			"SOAK_PROMETHEUS_METRICS_FILE",
+		} {
+			for _, blankVal := range []struct {
+				label string
+				val   string
+			}{
+				{label: "empty", val: ""},
+				{label: "spaces", val: "   "},
+				{label: "tab", val: "\t"},
+			} {
+				for _, extMode := range []struct {
+					label string
+					set   bool
+					val   string
+				}{
+					{label: "ext_unset", set: false},
+					{label: "ext_zero", set: true, val: "0"},
+				} {
+					name := fmt.Sprintf("%s_%s_%s", envName, blankVal.label, extMode.label)
+					t.Run(name, func(t *testing.T) {
+						extraEnv := map[string]string{envName: blankVal.val}
+						if extMode.set {
+							extraEnv["SOAK_REQUIRE_EXTENDED_METRICS"] = extMode.val
+						}
+						out, runErr := runCheckerRaw(t, raw, extraEnv)
+						if runErr == nil {
+							t.Fatalf("expected %s to fail closed with exit 2, succeeded:\n%s", name, out)
+						}
+						var exitErr *exec.ExitError
+						if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 2 {
+							t.Errorf("%s exit error = %v, want exit code 2\n%s", name, runErr, out)
+						}
+						wantSub := "soak threshold config error: " + envName + " must not be blank when set"
+						if !strings.Contains(out, wantSub) {
+							t.Errorf("%s output = %q, want substring %q", name, out, wantSub)
+						}
+					})
+				}
+			}
+		}
+	})
 }
 
 func checkCollectorSoakWorkflowContract(raw string) []string {
@@ -2130,7 +2356,7 @@ func TestCollectorSoakWorkflowCheckConfigBudgetContract(t *testing.T) {
 		t.Fatalf("missing check-config step in %s", soakWorkflowRelPath)
 	}
 
-	runCheck := func(t *testing.T, duration, signals, timeoutOverride string) (string, error) {
+	runCheck := func(t *testing.T, duration, signals, timeoutOverride string) (string, string, error) {
 		t.Helper()
 		tmp := t.TempDir()
 		scriptFile := filepath.Join(tmp, "check_config.sh")
@@ -2161,7 +2387,8 @@ func TestCollectorSoakWorkflowCheckConfigBudgetContract(t *testing.T) {
 			"SOAK_JOB_TIMEOUT_MINUTES="+effectiveTimeout,
 		)
 		out, err := runBoundedSoakBash(t, env, scriptFile)
-		return string(out), err
+		ghBytes, _ := os.ReadFile(ghOut)
+		return string(out), string(ghBytes), err
 	}
 
 	for _, tc := range []struct {
@@ -2176,27 +2403,38 @@ func TestCollectorSoakWorkflowCheckConfigBudgetContract(t *testing.T) {
 		{name: "20m_x_3_signals_fits_90m_budget", duration: "20m", signals: "traces,logs,metrics", wantOK: true},
 		{name: "60m_x_1_signal_fits_90m_budget", duration: "60m", signals: "logs", wantOK: true},
 		{name: "30m_x_2_signals_fits_90m_budget", duration: "30m", signals: "traces,logs", wantOK: true},
+		{name: "ascii_microseconds_positive_control", duration: "60000000µs", signals: "logs", wantOK: true},
 		{name: "30m_x_3_signals_rejected", duration: "30m", signals: "traces,logs,metrics", wantOK: false, wantSub: "exceeding the 4500s measurement budget"},
 		{name: "25m_x_3_signals_rejected", duration: "25m", signals: "traces,logs,metrics", wantOK: false, wantSub: "exceeding the 4500s measurement budget"},
 		{name: "59s_rejected", duration: "59s", signals: "logs", wantOK: false, wantSub: "must be finite and >= 60s"},
-		{name: "invalid_duration_rejected", duration: "bogus", signals: "logs", wantOK: false, wantSub: "Invalid soak duration"},
-		{name: "whitespace_duration_rejected", duration: " 15m ", signals: "logs", wantOK: false, wantSub: "Invalid soak duration"},
-		{name: "unicode_digits_duration_rejected", duration: "٦٠m", signals: "logs", wantOK: false, wantSub: "Invalid soak duration"},
-		{name: "unicode_digits_microseconds_rejected", duration: "٦٠µs", signals: "logs", wantOK: false, wantSub: "Invalid soak duration"},
-		{name: "unicode_digits_timeout_rejected", duration: "15m", signals: "logs", timeout: "٩٠", wantOK: false, wantSub: "Invalid SOAK_JOB_TIMEOUT_MINUTES"},
+		{name: "invalid_duration_rejected", duration: "bogus", signals: "logs", wantOK: false, wantSub: "must be a positive Go duration >= 60s"},
+		{name: "whitespace_duration_rejected", duration: " 15m ", signals: "logs", wantOK: false, wantSub: "must be a Go duration >= 60s with no whitespace"},
+		{name: "unicode_digits_duration_rejected", duration: "٦٠m", signals: "logs", wantOK: false, wantSub: "must be a positive Go duration >= 60s"},
+		{name: "unicode_digits_microseconds_rejected", duration: "٦٠µs", signals: "logs", wantOK: false, wantSub: "must be a positive Go duration >= 60s"},
+		{name: "unicode_digits_valid_length_microseconds_rejected", duration: "٦٠٠٠٠٠٠٠µs", signals: "logs", wantOK: false, wantSub: "must be a positive Go duration >= 60s"},
+		{name: "mixed_ascii_unicode_duration_rejected", duration: "1m١s", signals: "logs", wantOK: false, wantSub: "must be a positive Go duration >= 60s"},
+		{name: "unicode_digits_timeout_rejected", duration: "15m", signals: "logs", timeout: "٩٠", wantOK: false, wantSub: "must be a positive number of minutes"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := runCheck(t, tc.duration, tc.signals, tc.timeout)
-			if tc.wantOK && err != nil {
-				t.Fatalf("expected %s to pass, got %v:\n%s", tc.name, err, out)
+			out, ghOut, err := runCheck(t, tc.duration, tc.signals, tc.timeout)
+			if tc.wantOK {
+				if err != nil {
+					t.Fatalf("expected %s to pass, got %v:\n%s", tc.name, err, out)
+				}
+				if !strings.Contains(ghOut, "configured=true") {
+					t.Errorf("%s GITHUB_OUTPUT = %q, want configured=true", tc.name, ghOut)
+				}
+				return
 			}
-			if !tc.wantOK {
-				if err == nil {
-					t.Fatalf("expected %s to fail closed, succeeded:\n%s", tc.name, out)
-				}
-				if !strings.Contains(out, tc.wantSub) {
-					t.Errorf("%s output = %q, want substring %q", tc.name, out, tc.wantSub)
-				}
+			if err == nil {
+				t.Fatalf("expected %s to fail closed, succeeded (GITHUB_OUTPUT=%q):\n%s", tc.name, ghOut, out)
+			}
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+				t.Errorf("%s exit error = %v, want exit code 2\n%s", tc.name, err, out)
+			}
+			if !strings.Contains(out, tc.wantSub) {
+				t.Errorf("%s output = %q, want substring %q", tc.name, out, tc.wantSub)
 			}
 		})
 	}
