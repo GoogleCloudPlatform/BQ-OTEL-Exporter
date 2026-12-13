@@ -1726,11 +1726,21 @@ func (b *quarantineRowBuilder) shouldDeferOffload(payloadLen int) bool {
 	return payloadLen > b.inlineLimit
 }
 
+func groupHasPermanentOffloadFailure(group []QuarantineEntry) bool {
+	for _, e := range group {
+		if e.Reason == ReasonOffloadPermanent {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *quarantineRowBuilder) add(rec quarantinedRecord, group []QuarantineEntry) bool {
 	if contextExpired(b.opts.context()) {
 		return false
 	}
-	if b.shouldDeferOffload(len(rec.payload)) {
+	rec.skipOffload = groupHasPermanentOffloadFailure(group)
+	if !rec.skipOffload && b.shouldDeferOffload(len(rec.payload)) {
 		slotIdx := len(b.slots)
 		b.slots = append(b.slots, quarantineSlot{
 			rec:      rec,
@@ -1820,6 +1830,7 @@ type quarantinedRecord struct {
 	attrs         pcommon.Map
 	offloaded     Row
 	hasPreOffload bool
+	skipOffload   bool
 }
 
 func (q *quarantinedRecord) row(e QuarantineEntry, ingest int64, opts Options) Row {
@@ -1854,15 +1865,17 @@ func (q *quarantinedRecord) row(e QuarantineEntry, ingest int64, opts Options) R
 			}
 		}
 	}
+	r["error_message"] = message
 	if q.payload != nil {
-		if !q.hasPreOffload && opts.QuarantinePayloadOffloader != nil {
+		skipOffload := q.skipOffload || e.Reason == ReasonOffloadPermanent
+		if !skipOffload && !q.hasPreOffload && opts.QuarantinePayloadOffloader != nil {
 			if contextExpired(opts.context()) {
 				return r
 			}
 			q.offloaded = opts.QuarantinePayloadOffloader(opts.context(), q.signal, q.payload).ToRow()
 			q.hasPreOffload = true
 		}
-		if q.offloaded != nil {
+		if !skipOffload && q.offloaded != nil {
 			r["payload_ref"] = q.offloaded
 		} else {
 			payload := sanitize(string(q.payload))
