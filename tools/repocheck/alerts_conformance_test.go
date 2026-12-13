@@ -5,6 +5,7 @@ package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/too
 
 import (
 	"fmt"
+	"math"
 	"path"
 	"regexp"
 	"slices"
@@ -78,7 +79,8 @@ type promAlertByScope struct {
 }
 
 var (
-	promAlertDurationRE            = regexp.MustCompile(`^(?:[0-9]+(?:ms|s|m|h|d|w|y))+$`)
+	// PromQL duration: non-empty descending units (y, w, d, h, m, s, ms).
+	promAlertDurationRE            = regexp.MustCompile(`^(?:[0-9]+y)?(?:[0-9]+w)?(?:[0-9]+d)?(?:[0-9]+h)?(?:[0-9]+m)?(?:[0-9]+s)?(?:[0-9]+ms)?$`)
 	promAlertZeroDurRE             = regexp.MustCompile(`^(?:0+(?:ms|s|m|h|d|w|y))+$`)
 	promAlertNameRE                = regexp.MustCompile(`^BigQueryExporter[A-Z][A-Za-z0-9]+$`)
 	promAlertSelectorRE            = regexp.MustCompile(`\{__name__=~"([^"]*)"((?:, *[a-z_]+(?:=|=~|!=|!~)"[^"]*")*)\}`)
@@ -95,8 +97,6 @@ var (
 	promAlertTmplLabelRE           = regexp.MustCompile(`\{\{ *\$labels\.([a-z_]+) *\}\}`)
 	promAlertTmplBlockRE           = regexp.MustCompile(`\{\{[^{}]*\}\}`)
 	promAlertOtelWordRE            = regexp.MustCompile(`\botelcol_[A-Za-z0-9_]+\b`)
-	promAlertRangeTailRE           = regexp.MustCompile(`^\[((?:[0-9]+(?:ms|s|m|h|d|w|y))+)\]\s*\)`)
-	promAlertAbsentCloseTailRE     = regexp.MustCompile(`^(?:(?:offset\s+-?\s*(?:[0-9]+(?:ms|[smhdwy]))+|@\s*(?:start\s*\(\s*\)|end\s*\(\s*\)|-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?))\s*)*\)`)
 	promConfigKeyRowRE             = regexp.MustCompile("^\\| `([a-z0-9_.]+)` \\|")
 	promDottedConfigTokenRE        = regexp.MustCompile(`[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)+`)
 
@@ -524,7 +524,7 @@ func promAlertValidateExpr(
 		hasAbsentFn         bool
 		hasAbsentOverTimeFn bool
 		hasAnyRange         bool
-		rangeMatch          []string
+		hasValidRangeTail   bool
 	}
 	selectorScopes := make([]promAlertSelectorScope, 0, len(validLocs))
 	rateChecks := make([]promAlertSelectorRateCheck, 0, len(validLocs))
@@ -651,9 +651,10 @@ func promAlertValidateExpr(
 		hasAbsentFn := hasPromFnCallPrefix(before, "absent(")
 		hasAbsentOverTimeFn := hasPromFnCallPrefix(before, "absent_over_time(")
 		hasAnyRange := strings.HasPrefix(after, "[")
-		rangeMatch := promAlertRangeTailRE.FindStringSubmatch(after)
-		if rangeMatch != nil && (!promAlertDurationRE.MatchString(rangeMatch[1]) || promAlertZeroDurRE.MatchString(rangeMatch[1])) {
-			problems = append(problems, fmt.Sprintf("%s: invalid range duration [%s] on %s", prefix, rangeMatch[1], baseName))
+		rangeTail, hasRangeTail := matchPromAlertRangeTail(after)
+		hasValidRangeTail := hasRangeTail && isPromAlertDuration(rangeTail, false)
+		if hasRangeTail && !hasValidRangeTail {
+			problems = append(problems, fmt.Sprintf("%s: invalid range duration [%s] on %s", prefix, rangeTail, baseName))
 		}
 		if hasAbsentFn && hasAnyRange {
 			problems = append(problems, fmt.Sprintf("%s: absent() on %s requires an instant vector and must not take a range selector", prefix, baseName))
@@ -670,7 +671,7 @@ func promAlertValidateExpr(
 			hasAbsentFn:         hasAbsentFn,
 			hasAbsentOverTimeFn: hasAbsentOverTimeFn,
 			hasAnyRange:         hasAnyRange,
-			rangeMatch:          rangeMatch,
+			hasValidRangeTail:   hasValidRangeTail,
 		})
 	}
 
@@ -680,6 +681,7 @@ func promAlertValidateExpr(
 		selectors:             selectorScopes,
 		visitedOnStart:        map[int]bool{},
 		visitedByStart:        map[int]bool{},
+		visitedSelectors:      map[int]bool{},
 		ratedSelectors:        map[int]bool{},
 		nonRatedRateSelectors: map[int]bool{},
 		prefix:                prefix,
@@ -695,9 +697,10 @@ func promAlertValidateExpr(
 	problems = append(problems, parser.problems...)
 
 	for _, rc := range rateChecks {
-		isRated := (rc.hasRateFn && rc.rangeMatch != nil) || parser.ratedSelectors[rc.start]
-		isDirectAbsent := rc.hasAbsentFn && promAlertAbsentCloseTailRE.MatchString(rc.after)
-		isDirectAbsentOverTime := rc.hasAbsentOverTimeFn && rc.rangeMatch != nil
+		isRated := parser.ratedSelectors[rc.start] ||
+			(!parsedFullExpr && !parser.visitedSelectors[rc.start] && rc.hasRateFn && rc.hasValidRangeTail)
+		isDirectAbsent := rc.hasAbsentFn && isPromAlertAbsentCloseTail(rc.after)
+		isDirectAbsentOverTime := rc.hasAbsentOverTimeFn && rc.hasValidRangeTail
 		wantRated := rc.kind == "counter" || rc.kind == "histogram"
 		if wantRated && !isRated && !isDirectAbsent && !isDirectAbsentOverTime && (!rc.hasAbsentOverTimeFn || rc.hasAnyRange) && (!rc.hasAbsentFn || !rc.hasAnyRange) {
 			problems = append(problems, fmt.Sprintf("%s: %s is a %s and must be wrapped in rate(...[<duration>]) or increase(...[<duration>])", prefix, rc.baseName, rc.kind))
@@ -807,6 +810,7 @@ type promAlertExprVal struct {
 	isDirectSelector     bool
 	hasRange             bool
 	isSubquery           bool
+	modifiersValid       bool
 	selectorStart        int
 	selectorBaseName     string
 	selectorKind         string
@@ -823,6 +827,7 @@ type promAlertJoinParser struct {
 	targetScopes          []promAlertSelectorScope
 	visitedOnStart        map[int]bool
 	visitedByStart        map[int]bool
+	visitedSelectors      map[int]bool
 	ratedSelectors        map[int]bool
 	nonRatedRateSelectors map[int]bool
 	prefix                string
@@ -1253,83 +1258,190 @@ func (p *promAlertJoinParser) skipNumber() {
 	}
 }
 
-func (p *promAlertJoinParser) skipPostfixModifiers() (hasRange, isSubquery bool) {
+func isPromAlertDuration(s string, allowZero bool) bool {
+	if s == "" || !promAlertDurationRE.MatchString(s) {
+		return false
+	}
+	return allowZero || !promAlertZeroDurRE.MatchString(s)
+}
+
+func isPromAlertTimestamp(s string) bool {
+	if s == "" {
+		return false
+	}
+	if _, err := strconv.ParseInt(s, 0, 64); err == nil {
+		return true
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
+}
+
+func matchPromAlertRangeTail(after string) (string, bool) {
+	if !strings.HasPrefix(after, "[") {
+		return "", false
+	}
+	closeIdx := strings.IndexByte(after, ']')
+	if closeIdx < 0 {
+		return "", false
+	}
+	rest := strings.TrimLeft(after[closeIdx+1:], " \t\n\r")
+	if !strings.HasPrefix(rest, ")") {
+		return "", false
+	}
+	inner := strings.TrimSpace(after[1:closeIdx])
+	if !isPromAlertDuration(inner, true) {
+		return "", false
+	}
+	return inner, true
+}
+
+func isPromAlertAbsentCloseTail(after string) bool {
+	p := &promAlertJoinParser{masked: after}
+	if !p.parseOffsetAndAtModifiers() {
+		return false
+	}
+	return p.peekByte() == ')'
+}
+
+func (p *promAlertJoinParser) peekKeyword(kw string) bool {
+	p.skipWS()
+	word, _ := p.scanWordAt(p.pos)
+	return word != "" && strings.EqualFold(word, kw)
+}
+
+func (p *promAlertJoinParser) parseAtModifier() bool {
+	p.pos++
+	p.skipWS()
+	if word, wEnd := p.scanWordAt(p.pos); strings.EqualFold(word, "start") || strings.EqualFold(word, "end") {
+		p.pos = wEnd
+		if p.peekByte() != '(' {
+			return false
+		}
+		p.pos++
+		if p.peekByte() != ')' {
+			return false
+		}
+		p.pos++
+		return true
+	}
+	if p.pos < len(p.masked) && p.masked[p.pos] == '-' {
+		p.pos++
+		p.skipWS()
+	}
+	numStart := p.pos
+	p.skipNumber()
+	ts := p.masked[numStart:p.pos]
+	if !isPromAlertTimestamp(ts) {
+		if ts != "" {
+			p.problems = append(p.problems, fmt.Sprintf("%s: invalid @ timestamp %q", p.prefix, ts))
+		}
+		return false
+	}
+	return true
+}
+
+func (p *promAlertJoinParser) parseOffsetModifier() bool {
+	p.skipWS()
+	if p.pos < len(p.masked) && p.masked[p.pos] == '-' {
+		p.pos++
+		p.skipWS()
+	}
+	durStart := p.pos
+	for p.pos < len(p.masked) {
+		c := p.masked[p.pos]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			p.pos++
+			continue
+		}
+		break
+	}
+	dur := p.masked[durStart:p.pos]
+	if !isPromAlertDuration(dur, true) {
+		p.problems = append(p.problems, fmt.Sprintf("%s: invalid offset duration %q", p.prefix, dur))
+		return false
+	}
+	return true
+}
+
+// parseOffsetAndAtModifiers parses at most one offset and one @ modifier in
+// either order.
+func (p *promAlertJoinParser) parseOffsetAndAtModifiers() bool {
+	seenOffset := false
+	seenAt := false
 	for {
 		p.skipWS()
 		if p.pos >= len(p.masked) {
-			return hasRange, isSubquery
+			return true
 		}
 		switch {
-		case p.masked[p.pos] == '[':
-			closeIdx := strings.IndexByte(p.masked[p.pos:], ']')
-			if closeIdx < 0 {
-				p.failed = true
-				return hasRange, isSubquery
+		case !seenAt && p.masked[p.pos] == '@':
+			seenAt = true
+			if !p.parseAtModifier() {
+				return false
 			}
-			inner := strings.TrimSpace(p.masked[p.pos+1 : p.pos+closeIdx])
-			if colonIdx := strings.IndexByte(inner, ':'); colonIdx >= 0 {
-				isSubquery = true
-				rangePart := strings.TrimSpace(inner[:colonIdx])
-				stepPart := strings.TrimSpace(inner[colonIdx+1:])
-				if !promAlertDurationRE.MatchString(rangePart) || promAlertZeroDurRE.MatchString(rangePart) {
-					p.problems = append(p.problems, fmt.Sprintf("%s: invalid range duration [%s]", p.prefix, inner))
-				} else if stepPart != "" && (!promAlertDurationRE.MatchString(stepPart) || promAlertZeroDurRE.MatchString(stepPart)) {
-					p.problems = append(p.problems, fmt.Sprintf("%s: invalid range duration [%s]", p.prefix, inner))
-				}
-			} else if !promAlertDurationRE.MatchString(inner) || promAlertZeroDurRE.MatchString(inner) {
-				p.problems = append(p.problems, fmt.Sprintf("%s: invalid range duration [%s]", p.prefix, inner))
-			}
-			hasRange = true
-			p.pos += closeIdx + 1
-		case p.masked[p.pos] == '@':
-			p.pos++
-			p.skipWS()
-			if word, wEnd := p.scanWordAt(p.pos); strings.EqualFold(word, "start") || strings.EqualFold(word, "end") {
-				p.pos = wEnd
-				if p.peekByte() != '(' {
-					p.failed = true
-					return hasRange, isSubquery
-				}
-				p.pos++
-				if p.peekByte() != ')' {
-					p.failed = true
-					return hasRange, isSubquery
-				}
-				p.pos++
-			} else {
-				if p.pos < len(p.masked) && p.masked[p.pos] == '-' {
-					p.pos++
-				}
-				numStart := p.pos
-				p.skipNumber()
-				if p.pos == numStart {
-					p.failed = true
-					return hasRange, isSubquery
-				}
-			}
-		case p.consumeKeyword("offset"):
-			p.skipWS()
-			if p.pos < len(p.masked) && p.masked[p.pos] == '-' {
-				p.pos++
-				p.skipWS()
-			}
-			durStart := p.pos
-			for p.pos < len(p.masked) {
-				c := p.masked[p.pos]
-				if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
-					p.pos++
-					continue
-				}
-				break
-			}
-			if p.pos == durStart {
-				p.failed = true
-				return hasRange, isSubquery
+		case !seenOffset && p.consumeKeyword("offset"):
+			seenOffset = true
+			if !p.parseOffsetModifier() {
+				return false
 			}
 		default:
-			return hasRange, isSubquery
+			return true
 		}
 	}
+}
+
+// parsePostfixModifiers parses at most one optional [...] range or subquery,
+// followed by at most one offset and one @ modifier in either order.
+func (p *promAlertJoinParser) parsePostfixModifiers(allowVectorRange bool) (hasRange, isSubquery, ok bool) {
+	ok = true
+	if p.peekByte() == '[' {
+		closeIdx := strings.IndexByte(p.masked[p.pos:], ']')
+		if closeIdx < 0 {
+			p.failed = true
+			return false, false, false
+		}
+		inner := strings.TrimSpace(p.masked[p.pos+1 : p.pos+closeIdx])
+		if colonIdx := strings.IndexByte(inner, ':'); colonIdx >= 0 {
+			isSubquery = true
+			rangePart := strings.TrimSpace(inner[:colonIdx])
+			stepPart := strings.TrimSpace(inner[colonIdx+1:])
+			if !isPromAlertDuration(rangePart, false) ||
+				(stepPart != "" && !isPromAlertDuration(stepPart, false)) {
+				p.problems = append(p.problems, fmt.Sprintf("%s: invalid range duration [%s]", p.prefix, inner))
+				ok = false
+			}
+		} else {
+			if !allowVectorRange {
+				p.problems = append(p.problems, fmt.Sprintf("%s: ranges only allowed for vector selectors", p.prefix))
+				p.failed = true
+				return false, false, false
+			}
+			if !isPromAlertDuration(inner, false) {
+				p.problems = append(p.problems, fmt.Sprintf("%s: invalid range duration [%s]", p.prefix, inner))
+				ok = false
+			}
+		}
+		hasRange = true
+		p.pos += closeIdx + 1
+	}
+
+	if !allowVectorRange && !isSubquery {
+		if p.peekByte() == '[' || p.peekByte() == '@' || p.peekKeyword("offset") {
+			p.failed = true
+			return hasRange, isSubquery, false
+		}
+		return hasRange, isSubquery, ok
+	}
+
+	if !p.parseOffsetAndAtModifiers() {
+		p.failed = true
+		return hasRange, isSubquery, false
+	}
+	if p.peekByte() == '[' || p.peekByte() == '@' || p.peekKeyword("offset") {
+		p.failed = true
+		return hasRange, isSubquery, false
+	}
+	return hasRange, isSubquery, ok
 }
 
 func (p *promAlertJoinParser) peekBinaryOp() (op string, prec int, rightAssoc bool, end int, ok bool) {
@@ -1549,7 +1661,10 @@ func (p *promAlertJoinParser) parseAggregation(op string) promAlertExprVal {
 			clauseLabels = labels
 		}
 	}
-	hasRange, isSubquery := p.skipPostfixModifiers()
+	hasRange, isSubquery, modOK := p.parsePostfixModifiers(false)
+	if !modOK && p.failed {
+		return promAlertExprVal{}
+	}
 
 	var inner promAlertExprVal
 	foundVec := false
@@ -1616,7 +1731,10 @@ func (p *promAlertJoinParser) parsePrimary() promAlertExprVal {
 			return val
 		}
 		p.pos++
-		hasRange, isSubquery := p.skipPostfixModifiers()
+		hasRange, isSubquery, modOK := p.parsePostfixModifiers(false)
+		if !modOK && p.failed {
+			return val
+		}
 		val.isDirectSelector = false
 		val.directSelectorLabels = nil
 		if hasRange {
@@ -1630,11 +1748,16 @@ func (p *promAlertJoinParser) parsePrimary() promAlertExprVal {
 		for _, sel := range p.selectors {
 			if sel.start == p.pos {
 				p.pos = sel.end
-				hasRange, isSubquery := p.skipPostfixModifiers()
+				p.visitedSelectors[sel.start] = true
+				hasRange, isSubquery, modOK := p.parsePostfixModifiers(true)
+				if !modOK && p.failed {
+					return promAlertExprVal{}
+				}
 				return promAlertExprVal{
 					isDirectSelector:     true,
 					hasRange:             hasRange,
 					isSubquery:           isSubquery,
+					modifiersValid:       modOK,
 					selectorStart:        sel.start,
 					selectorBaseName:     sel.baseName,
 					selectorKind:         sel.kind,
@@ -1675,7 +1798,11 @@ func (p *promAlertJoinParser) parsePrimary() promAlertExprVal {
 		if !ok {
 			return promAlertExprVal{}
 		}
-		hasRange, isSubquery := p.skipPostfixModifiers()
+		hasRange, isSubquery, modOK := p.parsePostfixModifiers(false)
+		if !modOK {
+			p.failed = true
+			return promAlertExprVal{}
+		}
 		if lower == "absent" && (len(args) != 1 || args[0].isScalar || args[0].hasRange) {
 			p.problems = append(p.problems, fmt.Sprintf("%s: absent() requires a single instant vector argument", p.prefix))
 		}
@@ -1686,9 +1813,13 @@ func (p *promAlertJoinParser) parsePrimary() promAlertExprVal {
 			for _, a := range args {
 				if a.selectorKind != "" && a.selectorKind != "counter" && a.selectorKind != "histogram" {
 					p.nonRatedRateSelectors[a.selectorStart] = true
-				} else if a.isDirectSelector && a.hasRange && !a.isSubquery {
-					p.ratedSelectors[a.selectorStart] = true
 				}
+			}
+			callValid := len(args) == 1 && !args[0].isScalar && args[0].hasRange && !args[0].isSubquery
+			if !callValid {
+				p.problems = append(p.problems, fmt.Sprintf("%s: %s() requires a single range vector argument", p.prefix, lower))
+			} else if args[0].isDirectSelector && args[0].modifiersValid && !p.failed {
+				p.ratedSelectors[args[0].selectorStart] = true
 			}
 		}
 		if !isPromAlertRangeVectorFunc(lower) && lower != "absent" {
@@ -1707,7 +1838,10 @@ func (p *promAlertJoinParser) parsePrimary() promAlertExprVal {
 		}
 		return val
 	}
-	hasRange, isSubquery := p.skipPostfixModifiers()
+	hasRange, isSubquery, modOK := p.parsePostfixModifiers(true)
+	if !modOK && p.failed {
+		return promAlertExprVal{}
+	}
 	if promAlertStandardTargetMetrics[word] {
 		p.targetScopes = append(p.targetScopes, promAlertSelectorScope{
 			start:         wordStart,
@@ -1858,7 +1992,7 @@ func validatePrometheusAlerts(rulesYAML, alertsReadme, metadataYAML string, repo
 		}
 		seenGroups[g.Name] = true
 
-		if !promAlertDurationRE.MatchString(g.Interval) || promAlertZeroDurRE.MatchString(g.Interval) {
+		if !isPromAlertDuration(g.Interval, false) {
 			problems = append(problems, fmt.Sprintf("%s: group %q has invalid interval %q", promAlertsRulePath, g.Name, g.Interval))
 		}
 		if len(g.Rules) == 0 {
@@ -1877,7 +2011,7 @@ func validatePrometheusAlerts(rulesYAML, alertsReadme, metadataYAML string, repo
 			}
 			seenAlerts[r.Alert] = true
 
-			if !promAlertDurationRE.MatchString(r.For) || promAlertZeroDurRE.MatchString(r.For) {
+			if !isPromAlertDuration(r.For, false) {
 				problems = append(problems, fmt.Sprintf("%s: alert %s has invalid for duration %q", promAlertsRulePath, r.Alert, r.For))
 			}
 			sev := r.Labels["severity"]
@@ -2007,6 +2141,20 @@ func TestPrometheusAlertsConformance(t *testing.T) {
 		}
 		if problems := validatePrometheusAlerts(mutRules, alertsReadme, metadataYAML, repoFiles); len(problems) != 0 {
 			t.Fatalf("validatePrometheusAlerts(multiline max_over_time on updown) = %v, want no problems", problems)
+		}
+	})
+	t.Run("quota_retries_with_range_offset_and_at_passes_conformance", func(t *testing.T) {
+		mutRules := strings.Replace(
+			rulesYAML,
+			`{__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m]`,
+			`{__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m] @ start() offset 1m`,
+			1,
+		)
+		if mutRules == rulesYAML {
+			t.Fatal("mutation did not change rulesYAML")
+		}
+		if problems := validatePrometheusAlerts(mutRules, alertsReadme, metadataYAML, repoFiles); len(problems) != 0 {
+			t.Fatalf("validatePrometheusAlerts(range @ start() offset) = %v, want no problems", problems)
 		}
 	})
 }
@@ -2225,6 +2373,18 @@ func TestPrometheusAlertsConformanceRejectsMutations(t *testing.T) {
 				)
 			},
 			wantSubs: `otelcol_exporter_bigquery_offload_errors is a counter and must be wrapped in rate(...[<duration>]) or increase(...[<duration>])`,
+		},
+		{
+			name: "quota_retries_selector_offset_before_range_fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`{__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m]`,
+					`{__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"} offset 1h[5m]`,
+					1,
+				)
+			},
+			wantSubs: `could not parse PromQL expression`,
 		},
 		{
 			name: "broken runbook_url anchor fails",
@@ -4576,6 +4736,204 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 				"description": "Collector job {{ $labels.job }}",
 			},
 			wantSub: `function abs() cannot take a range vector argument`,
+		},
+		{
+			name: "valid_rate_with_range_offset_and_at_in_both_orders",
+			expr: `(
+				sum by (job, instance, class) (
+					rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[1h30m] offset 1m @ 100)
+				)
+				+
+				sum by (job, instance, class) (
+					rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m] @ start() offset -5m)
+				)
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "rejects_rate_selector_offset_before_range",
+			expr: `sum by (job, instance, class) (
+				rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"} offset 1h[5m])
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`could not parse PromQL expression`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
+		},
+		{
+			name: "rejects_rate_selector_range_then_offset_then_range",
+			expr: `sum by (job, instance, class) (
+				rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m] offset 1h[1m])
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`could not parse PromQL expression`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
+		},
+		{
+			name: "rejects_rate_selector_repeated_ranges",
+			expr: `sum by (job, instance, class) (
+				rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m][1m])
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`could not parse PromQL expression`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
+		},
+		{
+			name: "rejects_rate_selector_repeated_offsets",
+			expr: `sum by (job, instance, class) (
+				rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m] offset 1m offset 2m)
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`could not parse PromQL expression`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
+		},
+		{
+			name: "rejects_rate_selector_repeated_at_modifiers",
+			expr: `sum by (job, instance, class) (
+				rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m] @ 100 @ 200)
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`could not parse PromQL expression`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
+		},
+		{
+			name: "rejects_rate_selector_range_after_at_modifier",
+			expr: `sum by (job, instance, class) (
+				rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"} @ 100[5m])
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`could not parse PromQL expression`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
+		},
+		{
+			name: "rejects_rate_selector_invalid_unit_order_duration",
+			expr: `sum by (job, instance, class) (
+				rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[1m1h])
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`invalid range duration [1m1h]`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
+		},
+		{
+			name: "rejects_rate_selector_invalid_offset_duration",
+			expr: `sum by (job, instance, class) (
+				rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m] offset 1m1h)
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`invalid offset duration`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
+		},
+		{
+			name: "rejects_rate_selector_loose_offset_token",
+			expr: `sum by (job, instance, class) (
+				rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m] offset bogus)
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`invalid offset duration`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
+		},
+		{
+			name: "rejects_rate_call_with_extra_argument",
+			expr: `sum by (job, instance, class) (
+				rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m], 1)
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`rate() requires a single range vector argument`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
+		},
+		{
+			name: "rejects_rate_call_with_trailing_non_subquery_range",
+			expr: `sum by (job, instance, class) (
+				rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m])[1m]
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`ranges only allowed for vector selectors`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
+		},
+		{
+			name: "rejects_rate_call_with_trailing_offset_modifier",
+			expr: `sum by (job, instance, class) (
+				rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m]) offset 1m
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`could not parse PromQL expression`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
+		},
+		{
+			name: "rejects_absent_selector_repeated_offsets",
+			expr: `absent({__name__=~"otelcol_exporter_bigquery_retries(_total)?", job="c", instance="i", class="quota_exhausted"} offset 1m offset 2m)
+			/ on(job, instance, class)
+			sum by (job, instance, class) (rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?"}[5m]))`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`could not parse PromQL expression`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
 		},
 	}
 
