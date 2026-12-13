@@ -6,7 +6,9 @@ package transform
 import (
 	"context"
 	"errors"
+	"runtime/debug"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -651,4 +653,204 @@ func TestBatchUploadCacheLeaderContextBoundedByTimeout(t *testing.T) {
 	if err != nil || shared || ver != "v2" {
 		t.Fatalf("subsequent Do = (ver=%q, shared=%v, err=%v), want (v2, false, nil)", ver, shared, err)
 	}
+}
+
+func TestSelectBoundedCopyDepth5000UnderSmallStack(t *testing.T) {
+	const (
+		deepDepth  = 5000
+		deepLeaf   = "blocked-key-depth-5000-sentinel"
+		stackLimit = 512 * 1024
+	)
+
+	td := ptrace.NewTraces()
+	rs := td.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "checkout")
+	buildDeepValueForTest(rs.Resource().Attributes().PutEmpty("password"), deepDepth, "mixed", deepLeaf)
+	ss := rs.ScopeSpans().AppendEmpty()
+	ss.Scope().SetName("scope")
+	buildDeepValueForTest(ss.Scope().Attributes().PutEmpty("client_secret"), deepDepth, "map", deepLeaf)
+	sp := validSpan(ss.Spans().AppendEmpty())
+	sp.SetName("retry-span")
+	sp.Attributes().PutStr("note", leakedSecret)
+	buildDeepValueForTest(sp.Attributes().PutEmpty("authorization"), deepDepth, "mixed", deepLeaf)
+
+	ld := plog.NewLogs()
+	rl := ld.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("service.name", "checkout")
+	sl := rl.ScopeLogs().AppendEmpty()
+	sl.Scope().SetName("scope")
+	lr := sl.LogRecords().AppendEmpty()
+	lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+	lr.Attributes().PutStr("note", leakedSecret)
+	buildDeepValueForTest(lr.Attributes().PutEmpty("password"), deepDepth, "mixed", deepLeaf)
+	buildDeepValueForTest(lr.Body().SetEmptyMap().PutEmpty("password"), deepDepth, "slice", deepLeaf)
+
+	md := pmetric.NewMetrics()
+	rm := md.ResourceMetrics().AppendEmpty()
+	rm.Resource().Attributes().PutStr("service.name", "checkout")
+	sm := rm.ScopeMetrics().AppendEmpty()
+	sm.Scope().SetName("scope")
+	m := sm.Metrics().AppendEmpty()
+	m.SetName("retry_metric")
+	buildDeepValueForTest(m.Metadata().PutEmpty("password"), deepDepth, "map", deepLeaf)
+	dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+	dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+	dp.SetIntValue(7)
+	dp.Attributes().PutStr("note", leakedSecret)
+	buildDeepValueForTest(dp.Attributes().PutEmpty("password"), deepDepth, "mixed", deepLeaf)
+	ex := dp.Exemplars().AppendEmpty()
+	ex.SetIntValue(7)
+	buildDeepValueForTest(ex.FilteredAttributes().PutEmpty("password"), deepDepth, "map", deepLeaf)
+
+	type selectResult struct {
+		gotTD ptrace.Traces
+		gotLD plog.Logs
+		gotMD pmetric.Metrics
+	}
+
+	prev := debug.SetMaxStack(stackLimit)
+	defer debug.SetMaxStack(prev)
+
+	resCh := make(chan selectResult, 1)
+	go func() {
+		resCh <- selectResult{
+			gotTD: SelectSpans(td, []int{0}),
+			gotLD: SelectLogs(ld, []int{0}),
+			gotMD: SelectMetrics(md, []int{0}),
+		}
+	}()
+	res := <-resCh
+	debug.SetMaxStack(prev)
+
+	wantDepth := DefaultLimits().MaxNestingDepth + 1
+
+	if res.gotTD.SpanCount() != 1 {
+		t.Fatalf("SelectSpans count = %d, want 1", res.gotTD.SpanCount())
+	}
+	gotTDJSON := marshalTracesJSON(t, res.gotTD)
+	if strings.Contains(gotTDJSON, deepLeaf) {
+		t.Fatalf("SelectSpans leaked depth-5000 leaf")
+	}
+	if got := otlpPayloadMaxAnyValueDepth(t, gotTDJSON); got != wantDepth {
+		t.Fatalf("SelectSpans max AnyValue depth = %d, want %d", got, wantDepth)
+	}
+	gotSpan := res.gotTD.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
+	if note, ok := gotSpan.Attributes().Get("note"); !ok || note.Str() != leakedSecret {
+		t.Fatalf("SelectSpans altered normal-depth note = %q (ok=%v), want unredacted original", note.Str(), ok)
+	}
+
+	if res.gotLD.LogRecordCount() != 1 {
+		t.Fatalf("SelectLogs count = %d, want 1", res.gotLD.LogRecordCount())
+	}
+	gotLDJSON := marshalLogsJSON(t, res.gotLD)
+	if strings.Contains(gotLDJSON, deepLeaf) {
+		t.Fatalf("SelectLogs leaked depth-5000 leaf")
+	}
+	if got := otlpPayloadMaxAnyValueDepth(t, gotLDJSON); got != wantDepth {
+		t.Fatalf("SelectLogs max AnyValue depth = %d, want %d", got, wantDepth)
+	}
+	gotLR := res.gotLD.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+	if note, ok := gotLR.Attributes().Get("note"); !ok || note.Str() != leakedSecret {
+		t.Fatalf("SelectLogs altered normal-depth note = %q (ok=%v), want unredacted original", note.Str(), ok)
+	}
+
+	if res.gotMD.DataPointCount() != 1 {
+		t.Fatalf("SelectMetrics count = %d, want 1", res.gotMD.DataPointCount())
+	}
+	gotMDJSON := marshalMetricsJSON(t, res.gotMD)
+	if strings.Contains(gotMDJSON, deepLeaf) {
+		t.Fatalf("SelectMetrics leaked depth-5000 leaf")
+	}
+	if got := otlpPayloadMaxAnyValueDepth(t, gotMDJSON); got != wantDepth {
+		t.Fatalf("SelectMetrics max AnyValue depth = %d, want %d", got, wantDepth)
+	}
+	gotDP := res.gotMD.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0)
+	if note, ok := gotDP.Attributes().Get("note"); !ok || note.Str() != leakedSecret {
+		t.Fatalf("SelectMetrics altered normal-depth note = %q (ok=%v), want unredacted original", note.Str(), ok)
+	}
+}
+
+func TestSelectWithMaxDepthRespectsCustomAndDefaultBounds(t *testing.T) {
+	t.Run("custom low maxDepth caps at maxDepth+1", func(t *testing.T) {
+		const (
+			customCap = 5
+			leaf      = "custom-cap-deep-leaf"
+		)
+		td := ptrace.NewTraces()
+		sp := validSpan(td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty())
+		buildDeepValueForTest(sp.Attributes().PutEmpty("password"), 20, "mixed", leaf)
+
+		ld := plog.NewLogs()
+		lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		buildDeepValueForTest(lr.Body(), 20, "mixed", leaf)
+
+		md := pmetric.NewMetrics()
+		dp := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty().SetEmptyGauge().DataPoints().AppendEmpty()
+		buildDeepValueForTest(dp.Attributes().PutEmpty("password"), 20, "mixed", leaf)
+
+		gotTD := SelectSpansWithMaxDepth(td, []int{0}, customCap)
+		gotLD := SelectLogsWithMaxDepth(ld, []int{0}, customCap)
+		gotMD := SelectMetricsWithMaxDepth(md, []int{0}, customCap)
+
+		for name, payload := range map[string]string{
+			"spans":   marshalTracesJSON(t, gotTD),
+			"logs":    marshalLogsJSON(t, gotLD),
+			"metrics": marshalMetricsJSON(t, gotMD),
+		} {
+			if strings.Contains(payload, leaf) {
+				t.Errorf("%s leaked over-depth leaf under customCap=%d", name, customCap)
+			}
+			if got := otlpPayloadMaxAnyValueDepth(t, payload); got != customCap+1 {
+				t.Errorf("%s max AnyValue depth = %d, want %d", name, got, customCap+1)
+			}
+		}
+	})
+
+	t.Run("custom high maxDepth preserves valid payloads deeper than default 16", func(t *testing.T) {
+		const (
+			customCap  = 20
+			validDepth = 18
+			leaf       = "valid-depth-18-leaf"
+		)
+		td := ptrace.NewTraces()
+		sp := validSpan(td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty())
+		buildDeepValueForTest(sp.Attributes().PutEmpty("nested"), validDepth, "mixed", leaf)
+
+		ld := plog.NewLogs()
+		lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		buildDeepValueForTest(lr.Body(), validDepth, "mixed", leaf)
+
+		md := pmetric.NewMetrics()
+		dp := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty().SetEmptyGauge().DataPoints().AppendEmpty()
+		buildDeepValueForTest(dp.Attributes().PutEmpty("nested"), validDepth, "mixed", leaf)
+
+		gotTD := SelectSpansWithMaxDepth(td, []int{0}, customCap)
+		gotLD := SelectLogsWithMaxDepth(ld, []int{0}, customCap)
+		gotMD := SelectMetricsWithMaxDepth(md, []int{0}, customCap)
+
+		for name, payload := range map[string]string{
+			"spans":   marshalTracesJSON(t, gotTD),
+			"logs":    marshalLogsJSON(t, gotLD),
+			"metrics": marshalMetricsJSON(t, gotMD),
+		} {
+			if !strings.Contains(payload, leaf) {
+				t.Errorf("%s truncated valid depth-%d leaf under customCap=%d", name, validDepth, customCap)
+			}
+			if got := otlpPayloadMaxAnyValueDepth(t, payload); got != validDepth {
+				t.Errorf("%s max AnyValue depth = %d, want %d", name, got, validDepth)
+			}
+		}
+	})
+
+	t.Run("non-positive maxDepth falls back to DefaultLimits().MaxNestingDepth", func(t *testing.T) {
+		td := ptrace.NewTraces()
+		sp := validSpan(td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty())
+		buildDeepValueForTest(sp.Attributes().PutEmpty("deep"), 40, "map", "leaf")
+
+		got := SelectSpansWithMaxDepth(td, []int{0}, 0)
+		wantDepth := DefaultLimits().MaxNestingDepth + 1
+		if d := otlpPayloadMaxAnyValueDepth(t, marshalTracesJSON(t, got)); d != wantDepth {
+			t.Fatalf("SelectSpansWithMaxDepth(..., 0) depth = %d, want %d", d, wantDepth)
+		}
+	})
 }

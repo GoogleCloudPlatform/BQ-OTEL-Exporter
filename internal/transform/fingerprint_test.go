@@ -243,7 +243,7 @@ func TestResolveLogInsertIDsParityWithLogRows(t *testing.T) {
 		opts := testOpts()
 		opts.InsertIDAttribute = "custom.id"
 		opts.SynthesizeInsertID = true
-		opts.Redactor = testRedactor(t, true)
+		opts.Redactor = testRedactor(t, true, opts.Limits.MaxNestingDepth)
 
 		rows, rejects := LogRows(ld, opts)
 		if len(rejects) != 0 || len(rows) != 2 {
@@ -487,7 +487,7 @@ func TestResolveMetricPointFingerprintsParityWithMetricRows(t *testing.T) {
 		before := marshalMetricsJSON(t, md)
 
 		opts := testOpts()
-		opts.Redactor = testRedactor(t, false)
+		opts.Redactor = testRedactor(t, false, opts.Limits.MaxNestingDepth)
 		rows, rejects := MetricRows(md, opts)
 		if len(rejects) != 0 || len(rows) != 1 {
 			t.Fatalf("MetricRows = (%d, %+v)", len(rows), rejects)
