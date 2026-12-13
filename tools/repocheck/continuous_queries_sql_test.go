@@ -185,6 +185,31 @@ func TestExtractContinuousQuerySQLVariants(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects_unnamed_computed_dotted_expression", func(t *testing.T) {
+		mutated := strings.Replace(baseSQL,
+			"        service_name,\n",
+			"        'prod:' || s.service_name,\n", 1)
+		if mutated == baseSQL {
+			t.Fatal("mutation did not change tool_error_rate_alert.sql")
+		}
+		_, _, err := parseContinuousQuerySQLVariants("unnamed_computed.sql", mutated, "test-project", "otel")
+		if err == nil || !strings.Contains(err.Error(), "unnamed field") {
+			t.Fatalf("parseContinuousQuerySQLVariants() err = %v, want unnamed field error", err)
+		}
+	})
+
+	t.Run("accepts_aliased_computed_dotted_expression", func(t *testing.T) {
+		mutated := strings.Replace(baseSQL,
+			"        service_name,\n",
+			"        'prod:' || s.service_name AS service_name,\n", 1)
+		if mutated == baseSQL {
+			t.Fatal("mutation did not change tool_error_rate_alert.sql")
+		}
+		if _, _, err := parseContinuousQuerySQLVariants("aliased_computed.sql", mutated, "test-project", "otel"); err != nil {
+			t.Fatalf("parseContinuousQuerySQLVariants() unexpected err = %v", err)
+		}
+	})
+
 	t.Run("rejects_trailing_comma_in_outer_struct", func(t *testing.T) {
 		mutated := strings.Replace(baseSQL,
 			"        ) AS payload\n      )\n    ) AS message",
@@ -195,6 +220,45 @@ func TestExtractContinuousQuerySQLVariants(t *testing.T) {
 		_, _, err := parseContinuousQuerySQLVariants("trailing_comma.sql", mutated, "test-project", "otel")
 		if err == nil || !strings.Contains(err.Error(), "empty field") {
 			t.Fatalf("parseContinuousQuerySQLVariants() err = %v, want empty field error", err)
+		}
+	})
+
+	t.Run("rejects_unnamed_inner_payload_field", func(t *testing.T) {
+		mutated := strings.Replace(baseSQL,
+			"            JSON_VALUE(attributes, '$.\"gen_ai.tool.name\"') AS tool_name,\n",
+			"            'prod:' || s.tool_name,\n", 1)
+		if mutated == baseSQL {
+			t.Fatal("mutation did not change tool_error_rate_alert.sql")
+		}
+		_, _, err := parseContinuousQuerySQLVariants("unnamed_inner.sql", mutated, "test-project", "otel")
+		if err == nil || !strings.Contains(err.Error(), "payload STRUCT contains unnamed field") {
+			t.Fatalf("parseContinuousQuerySQLVariants() err = %v, want payload unnamed field error", err)
+		}
+	})
+
+	t.Run("rejects_duplicate_inner_payload_field", func(t *testing.T) {
+		mutated := strings.Replace(baseSQL,
+			"            JSON_VALUE(attributes, '$.\"mcp.method.name\"') AS mcp_method_name,\n",
+			"            JSON_VALUE(attributes, '$.\"mcp.method.name\"') AS Tool_Name,\n", 1)
+		if mutated == baseSQL {
+			t.Fatal("mutation did not change tool_error_rate_alert.sql")
+		}
+		_, _, err := parseContinuousQuerySQLVariants("dup_inner.sql", mutated, "test-project", "otel")
+		if err == nil || !strings.Contains(err.Error(), "payload STRUCT contains duplicate field") {
+			t.Fatalf("parseContinuousQuerySQLVariants() err = %v, want payload duplicate field error", err)
+		}
+	})
+
+	t.Run("rejects_empty_inner_payload_struct", func(t *testing.T) {
+		startIdx := strings.Index(baseSQL, "TO_JSON_STRING(\n          STRUCT(")
+		endIdx := strings.Index(baseSQL, ") AS payload")
+		if startIdx < 0 || endIdx < 0 || endIdx <= startIdx {
+			t.Fatal("could not locate inner payload STRUCT in tool_error_rate_alert.sql")
+		}
+		mutated := baseSQL[:startIdx] + "TO_JSON_STRING(STRUCT()) AS payload" + baseSQL[endIdx+len(") AS payload"):]
+		_, _, err := parseContinuousQuerySQLVariants("empty_inner.sql", mutated, "test-project", "otel")
+		if err == nil || !strings.Contains(err.Error(), "payload STRUCT must not be empty") {
+			t.Fatalf("parseContinuousQuerySQLVariants() err = %v, want empty payload STRUCT error", err)
 		}
 	})
 }
@@ -314,6 +378,9 @@ func parseContinuousQuerySQLVariants(name, rendered, project, dataset string) (i
 	payloadField := fields[len(fields)-1]
 	if !dashIsToJSONStringStruct(payloadField.item.body) {
 		return "", "", fmt.Errorf("%s payload field = %q, want TO_JSON_STRING(STRUCT(...)) AS payload", name, payloadField.raw)
+	}
+	if _, pProbs := dashValidateInnerPayloadStructFields(payloadField.item.body); len(pProbs) > 0 {
+		return "", "", fmt.Errorf("%s %s", name, pProbs[0])
 	}
 
 	selectExprs := make([]string, len(fields))

@@ -569,13 +569,36 @@ func dashParseItem(toks []dashTok, base int) (dashItem, error) {
 		}
 		return it, nil
 	}
-	last := toks[n-1]
-	if last.kind == dashWord || last.kind == dashIdent {
-		if n == 1 && !dashSQLKeywords[last.up] || n >= 3 && toks[n-2].is(".") && toks[n-3].kind == dashWord {
-			it.name = last.text
-		}
+	if dashIsDottedPath(toks) {
+		it.name = toks[n-1].text
 	}
 	return it, nil
+}
+
+// dashIsDottedPath reports whether toks is a bare identifier or pure dotted
+// identifier path (e.g. service_name or s.service_name) with no operators,
+// literals, or function calls. BigQuery assigns an implicit column/field name
+// only to such paths, leaving computed expressions like 'prod:' || s.service_name
+// anonymous unless explicitly aliased with AS.
+func dashIsDottedPath(toks []dashTok) bool {
+	if len(toks) == 0 || len(toks)%2 == 0 {
+		return false
+	}
+	for i, t := range toks {
+		if i%2 == 1 {
+			if !t.is(".") {
+				return false
+			}
+			continue
+		}
+		if t.kind != dashWord && t.kind != dashIdent {
+			return false
+		}
+		if i == 0 && t.kind == dashWord && dashSQLKeywords[t.up] {
+			return false
+		}
+	}
+	return true
 }
 
 // lookup returns the WITH table that the name refers to from q, or nil.
@@ -1337,6 +1360,54 @@ func dashIsToJSONStringStruct(body []dashTok) bool {
 	return body[2].up == "STRUCT" && body[3].is("(") && dashClosing(body, 3) == len(body)-2
 }
 
+// dashValidateInnerPayloadStructFields parses the inner STRUCT(...) fields of a
+// TO_JSON_STRING(STRUCT(...)) payload expression and reports every field name
+// plus any parse error, empty slot, wildcard, unnamed expression, or duplicate
+// field name (case-insensitive, matching BigQuery STRUCT field uniqueness).
+func dashValidateInnerPayloadStructFields(body []dashTok) ([]string, []string) {
+	if !dashIsToJSONStringStruct(body) {
+		return nil, []string{"payload field does not wrap alert details in TO_JSON_STRING(STRUCT(...))"}
+	}
+	pInner := body[4 : len(body)-2]
+	if len(pInner) == 0 {
+		return nil, []string{"payload STRUCT must not be empty"}
+	}
+	pDepth := body[3].depth + 1
+	var names []string
+	var probs []string
+	seen := map[string]bool{}
+	pStart := 0
+	for pk := 0; pk <= len(pInner); pk++ {
+		if pk < len(pInner) && (pInner[pk].depth != pDepth || !pInner[pk].is(",")) {
+			continue
+		}
+		if pk == pStart {
+			probs = append(probs, fmt.Sprintf("payload STRUCT contains empty field at position %d", len(names)))
+			pStart = pk + 1
+			continue
+		}
+		pit, perr := dashParseItem(pInner[pStart:pk], pDepth)
+		switch {
+		case perr != nil:
+			probs = append(probs, fmt.Sprintf("payload STRUCT field %d parse error: %v", len(names), perr))
+		case pit.star:
+			probs = append(probs, "payload STRUCT must not use wildcard *")
+		case pit.name == "":
+			probs = append(probs, fmt.Sprintf("payload STRUCT contains unnamed field at position %d", len(names)))
+		default:
+			key := strings.ToLower(pit.name)
+			if seen[key] {
+				probs = append(probs, fmt.Sprintf("payload STRUCT contains duplicate field %q", pit.name))
+			} else {
+				seen[key] = true
+				names = append(names, pit.name)
+			}
+		}
+		pStart = pk + 1
+	}
+	return names, probs
+}
+
 var dashPlaceholderPattern = regexp.MustCompile(`\$\{[a-z_]+\}`)
 
 // dashAlertPayload reads the Continuous Queries templates and returns the keys
@@ -1391,18 +1462,12 @@ func dashAlertPayload(files dashFileSet) (keys, kinds map[string]bool, problems 
 					}
 					if it.name == "payload" && dashIsToJSONStringStruct(it.body) {
 						hasPayloadStruct = true
-						pInner, pDepth := it.body[4:len(it.body)-2], it.body[3].depth+1
-						pStart := 0
-						for pk := 0; pk <= len(pInner); pk++ {
-							if pk < len(pInner) && (pInner[pk].depth != pDepth || !pInner[pk].is(",")) {
-								continue
-							}
-							if pk > pStart {
-								if pit, perr := dashParseItem(pInner[pStart:pk], pDepth); perr == nil && pit.name != "" {
-									keys[pit.name] = true
-								}
-							}
-							pStart = pk + 1
+						pNames, pProbs := dashValidateInnerPayloadStructFields(it.body)
+						for _, pp := range pProbs {
+							fieldProblems = append(fieldProblems, fmt.Sprintf("%s: %s", path, pp))
+						}
+						for _, pn := range pNames {
+							keys[pn] = true
 						}
 					}
 				}
@@ -3914,6 +3979,12 @@ var dashMutations = []dashMutation{
 	{"looker_studio", "a Continuous Queries template adds an extra unnamed field after payload", "deploy/continuous-queries/tool_error_rate_alert.sql",
 		dashReplaceFirst("        ) AS payload\n      )\n    ) AS message", "        ) AS payload,\n        CURRENT_TIMESTAMP()\n      )\n    ) AS message"),
 		"outer STRUCT contains unnamed field"},
+	{"looker_studio", "a Continuous Queries template leaves a computed dotted expression unnamed", "deploy/continuous-queries/tool_error_rate_alert.sql",
+		dashReplaceFirst("        service_name,\n", "        'prod:' || s.service_name,\n"),
+		"outer STRUCT contains unnamed field"},
+	{"looker_studio", "a Continuous Queries template leaves an inner payload field unnamed", "deploy/continuous-queries/tool_error_rate_alert.sql",
+		dashReplaceFirst("            JSON_VALUE(attributes, '$.\"gen_ai.tool.name\"') AS tool_name,\n", "            'prod:' || s.tool_name,\n"),
+		"payload STRUCT contains unnamed field"},
 	{"looker_studio", "a Continuous Queries template is not SQL", "deploy/continuous-queries/tool_error_rate_alert.sql",
 		dashAppend("\n'unterminated\n"), "tool_error_rate_alert.sql: line break in string"},
 	{"looker_studio", "the Continuous Queries README stops documenting the error spans", "deploy/continuous-queries/README.md",

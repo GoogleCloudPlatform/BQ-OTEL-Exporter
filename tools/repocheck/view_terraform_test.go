@@ -4,6 +4,7 @@
 package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/tools/repocheck"
 
 import (
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -122,21 +123,8 @@ func TestTerraformOtelAlertsSchemaMatchesDDL(t *testing.T) {
 	if !strings.Contains(cqReadme, wantInsertCols) {
 		t.Errorf("deploy/continuous-queries/README.md INSERT INTO otel_alerts column list does not contain %q", wantInsertCols)
 	}
-	_, afterUpgrade, hasUpgrade := strings.Cut(cqReadme, "### Upgrading from v0.2.0 Flat-Field Continuous Queries")
-	if !hasUpgrade {
-		t.Error("deploy/continuous-queries/README.md missing v0.2.0 upgrade section")
-	} else {
-		upgradeSection, _, _ := strings.Cut(afterUpgrade, "\n## ")
-		for _, wantFrag := range []string{
-			"terraform -chdir=deploy/terraform plan",
-			"terraform -chdir=deploy/terraform apply",
-			`-var="project_id=`,
-			`-var="enable_continuous_queries=true"`,
-		} {
-			if !strings.Contains(upgradeSection, wantFrag) {
-				t.Errorf("deploy/continuous-queries/README.md upgrade section missing %q", wantFrag)
-			}
-		}
+	for _, p := range cqUpgradeReadmeProblems(cqReadme) {
+		t.Error(p)
 	}
 
 	// Verify the Pub/Sub BigQuery subscription targets otel_alerts with
@@ -317,6 +305,297 @@ func TestTerraformOtelAlertsSchemaMatchesDDL(t *testing.T) {
 	}
 }
 
+func isShellEnvAssign(word string) bool {
+	k, _, ok := strings.Cut(word, "=")
+	if !ok || k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if !isLetter && !(i > 0 && isDigit) {
+			return false
+		}
+	}
+	return true
+}
+
+func cqUpgradeReadmeProblems(cqReadme string) []string {
+	_, afterUpgrade, hasUpgrade := strings.Cut(cqReadme, "### Upgrading from v0.2.0 Flat-Field Continuous Queries")
+	if !hasUpgrade {
+		return []string{"deploy/continuous-queries/README.md missing v0.2.0 upgrade section"}
+	}
+	upgradeSection, _, _ := strings.Cut(afterUpgrade, "\n## ")
+	if beforeSub, _, hasSub := strings.Cut(upgradeSection, "\n### "); hasSub {
+		upgradeSection = beforeSub
+	}
+
+	var probs []string
+	planCount, applyCount := 0, 0
+	applyBeforePlan := false
+
+	for _, blk := range extractFencedBlocks(upgradeSection) {
+		switch blk.lang {
+		case "", "bash", "sh", "shell":
+		default:
+			continue
+		}
+		for _, cmd := range logicalShellCommands(blk.body) {
+			for _, stmt := range splitSimpleShellStatements(cmd) {
+				words := splitQuickstartShellWords(stmt)
+				idx := 0
+				for idx < len(words) && isShellEnvAssign(words[idx]) {
+					idx++
+				}
+				if idx < len(words) && words[idx] == "env" {
+					idx++
+					for idx < len(words) && (isShellEnvAssign(words[idx]) || strings.HasPrefix(words[idx], "-")) {
+						idx++
+					}
+				}
+				if idx >= len(words) || path.Base(words[idx]) != "terraform" {
+					continue
+				}
+
+				args := words[idx+1:]
+				chdir := ""
+				subcmd := ""
+				subIdx := -1
+				for i := 0; i < len(args); i++ {
+					w := args[i]
+					if w == "--" {
+						break
+					}
+					if v, ok := strings.CutPrefix(w, "-chdir="); ok {
+						chdir = v
+						continue
+					}
+					if v, ok := strings.CutPrefix(w, "--chdir="); ok {
+						chdir = v
+						continue
+					}
+					if w == "-chdir" || w == "--chdir" {
+						if i+1 < len(args) {
+							i++
+							chdir = args[i]
+						}
+						continue
+					}
+					if strings.HasPrefix(w, "-") {
+						continue
+					}
+					subcmd = w
+					subIdx = i
+					break
+				}
+				if subcmd != "plan" && subcmd != "apply" {
+					continue
+				}
+
+				if subcmd == "plan" {
+					planCount++
+				} else {
+					applyCount++
+					if planCount == 0 {
+						applyBeforePlan = true
+					}
+				}
+
+				if chdir == "" || path.Clean(chdir) != "deploy/terraform" {
+					probs = append(probs, "deploy/continuous-queries/README.md upgrade `terraform "+subcmd+"` command must pass -chdir=deploy/terraform: "+stmt)
+				}
+
+				vars := map[string]string{}
+				missingVarValue := false
+				for i := subIdx + 1; i < len(args); i++ {
+					w := args[i]
+					if w == "--" {
+						break
+					}
+					if v, ok := strings.CutPrefix(w, "-var="); ok {
+						if k, val, hasEq := strings.Cut(v, "="); hasEq {
+							vars[k] = val
+						}
+						continue
+					}
+					if v, ok := strings.CutPrefix(w, "--var="); ok {
+						if k, val, hasEq := strings.Cut(v, "="); hasEq {
+							vars[k] = val
+						}
+						continue
+					}
+					if w == "-var" || w == "--var" {
+						if i+1 < len(args) {
+							i++
+							if k, val, hasEq := strings.Cut(args[i], "="); hasEq {
+								vars[k] = val
+							}
+						} else {
+							missingVarValue = true
+						}
+						continue
+					}
+				}
+				if missingVarValue {
+					probs = append(probs, "deploy/continuous-queries/README.md upgrade `terraform "+subcmd+"` command has dangling -var flag: "+stmt)
+				}
+				if strings.TrimSpace(vars["project_id"]) == "" {
+					probs = append(probs, "deploy/continuous-queries/README.md upgrade `terraform "+subcmd+"` command missing non-empty -var project_id: "+stmt)
+				}
+				if vars["enable_continuous_queries"] != "true" {
+					probs = append(probs, "deploy/continuous-queries/README.md upgrade `terraform "+subcmd+"` command missing -var enable_continuous_queries=true: "+stmt)
+				}
+			}
+		}
+	}
+
+	if planCount == 0 {
+		probs = append(probs, "deploy/continuous-queries/README.md upgrade section missing fenced `terraform -chdir=deploy/terraform plan` command")
+	}
+	if applyCount == 0 {
+		probs = append(probs, "deploy/continuous-queries/README.md upgrade section missing fenced `terraform -chdir=deploy/terraform apply` command")
+	}
+	if applyBeforePlan {
+		probs = append(probs, "deploy/continuous-queries/README.md upgrade section must run `terraform plan` before `terraform apply`")
+	}
+	return probs
+}
+
+func TestContinuousQueriesUpgradeReadmeGuards(t *testing.T) {
+	cqReadme := testsupport.ReadRepoText(t, "deploy/continuous-queries/README.md")
+	if probs := cqUpgradeReadmeProblems(cqReadme); len(probs) != 0 {
+		t.Fatalf("shipped deploy/continuous-queries/README.md upgrade section failed: %v", probs)
+	}
+
+	cases := []struct {
+		name    string
+		old     string
+		new     string
+		wantSub string
+	}{
+		{
+			name:    "plan_drops_project_id",
+			old:     "terraform -chdir=deploy/terraform plan \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\"",
+			new:     "terraform -chdir=deploy/terraform plan \\\n     -var=\"enable_continuous_queries=true\"",
+			wantSub: "upgrade `terraform plan` command missing non-empty -var project_id",
+		},
+		{
+			name:    "plan_drops_enable_continuous_queries",
+			old:     "terraform -chdir=deploy/terraform plan \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			new:     "terraform -chdir=deploy/terraform plan \\\n     -var=\"project_id=my-project\" \\",
+			wantSub: "upgrade `terraform plan` command missing -var enable_continuous_queries=true",
+		},
+		{
+			name:    "apply_drops_project_id",
+			old:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\"",
+			new:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"enable_continuous_queries=true\"",
+			wantSub: "upgrade `terraform apply` command missing non-empty -var project_id",
+		},
+		{
+			name:    "apply_drops_enable_continuous_queries",
+			old:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			new:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\",
+			wantSub: "upgrade `terraform apply` command missing -var enable_continuous_queries=true",
+		},
+		{
+			name:    "apply_comments_out_enable_continuous_queries",
+			old:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			new:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     # -var=\"enable_continuous_queries=true\" \\",
+			wantSub: "upgrade `terraform apply` command missing -var enable_continuous_queries=true",
+		},
+		{
+			name:    "apply_overrides_enable_continuous_queries_false",
+			old:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			new:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\\n     -var=\"enable_continuous_queries=false\" \\",
+			wantSub: "upgrade `terraform apply` command missing -var enable_continuous_queries=true",
+		},
+		{
+			name:    "apply_empty_project_id",
+			old:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\"",
+			new:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=\"",
+			wantSub: "upgrade `terraform apply` command missing non-empty -var project_id",
+		},
+		{
+			name:    "chained_terraform_apply_drops_cq",
+			old:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\\n     -var=\"enable_alerts_dead_letter_topic=true\"",
+			new:     "terraform -chdir=deploy/terraform apply -var=\"project_id=my-project\" -var=\"enable_continuous_queries=true\" && terraform -chdir=deploy/terraform apply -var=\"project_id=my-project\"",
+			wantSub: "upgrade `terraform apply` command missing -var enable_continuous_queries=true",
+		},
+		{
+			name:    "bare_terraform_apply_omits_chdir",
+			old:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\"",
+			new:     "terraform apply \\\n     -var=\"project_id=my-project\"",
+			wantSub: "upgrade `terraform apply` command must pass -chdir=deploy/terraform",
+		},
+		{
+			name:    "missing_plan_command",
+			old:     "terraform -chdir=deploy/terraform plan",
+			new:     "terraform -chdir=deploy/terraform validate",
+			wantSub: "missing fenced `terraform -chdir=deploy/terraform plan` command",
+		},
+		{
+			name:    "missing_apply_command",
+			old:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\"",
+			new:     "terraform -chdir=deploy/terraform show \\\n     -var=\"project_id=my-project\"",
+			wantSub: "missing fenced `terraform -chdir=deploy/terraform apply` command",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := strings.Replace(cqReadme, tc.old, tc.new, 1)
+			if mutated == cqReadme {
+				t.Fatalf("mutation %q did not change deploy/continuous-queries/README.md", tc.name)
+			}
+			probs := cqUpgradeReadmeProblems(mutated)
+			found := false
+			for _, p := range probs {
+				if strings.Contains(p, tc.wantSub) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("cqUpgradeReadmeProblems() = %v, want substring %q", probs, tc.wantSub)
+			}
+		})
+	}
+
+	t.Run("apply_before_plan", func(t *testing.T) {
+		mutated := strings.NewReplacer(
+			"terraform -chdir=deploy/terraform plan \\", "terraform -chdir=deploy/terraform apply \\",
+			"terraform -chdir=deploy/terraform apply \\", "terraform -chdir=deploy/terraform plan \\",
+		).Replace(cqReadme)
+		if mutated == cqReadme {
+			t.Fatal("mutation did not change deploy/continuous-queries/README.md")
+		}
+		probs := cqUpgradeReadmeProblems(mutated)
+		found := false
+		for _, p := range probs {
+			if strings.Contains(p, "must run `terraform plan` before `terraform apply`") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("cqUpgradeReadmeProblems() = %v, want apply-before-plan error", probs)
+		}
+	})
+
+	t.Run("accepts_single_quoted_and_space_separated_vars_and_env_prefix", func(t *testing.T) {
+		mutated := strings.Replace(cqReadme,
+			"terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			"TF_IN_AUTOMATION=1 terraform -chdir='deploy/terraform' apply \\\n     -var='project_id=my-project' \\\n     -var enable_continuous_queries=true \\", 1)
+		if mutated == cqReadme {
+			t.Fatal("mutation did not change deploy/continuous-queries/README.md")
+		}
+		if probs := cqUpgradeReadmeProblems(mutated); len(probs) != 0 {
+			t.Fatalf("cqUpgradeReadmeProblems() = %v, want empty for valid quoting/env prefix", probs)
+		}
+	})
+}
+
 func TestHasPayloadToJSONStringStruct(t *testing.T) {
 	tests := []struct {
 		name string
@@ -332,6 +611,21 @@ func TestHasPayloadToJSONStringStruct(t *testing.T) {
 			name: "case_insensitive_keywords",
 			sql:  "SELECT to_json_string(struct(alert_id, to_json_string( struct(name AS span_name) ) as payload)) AS message",
 			want: true,
+		},
+		{
+			name: "parens_inside_string_literals_ignored",
+			sql:  "SELECT TO_JSON_STRING(STRUCT(alert_id, TO_JSON_STRING(STRUCT('unbalanced ) ( literal' AS label)) AS payload)) AS message",
+			want: true,
+		},
+		{
+			name: "as_payload_inside_string_literal_ignored",
+			sql:  "SELECT TO_JSON_STRING(STRUCT(alert_id, 'TO_JSON_STRING(STRUCT(a)) AS payload' AS note)) AS message",
+			want: false,
+		},
+		{
+			name: "empty_payload_struct_rejected",
+			sql:  "SELECT TO_JSON_STRING(STRUCT(alert_id, TO_JSON_STRING(STRUCT()) AS payload)) AS message",
+			want: false,
 		},
 		{
 			name: "outer_wrapper_with_to_json_payload_rejected",
@@ -368,73 +662,40 @@ func TestHasPayloadToJSONStringStruct(t *testing.T) {
 	}
 }
 
-var payloadAliasRE = regexp.MustCompile(`(?i)\bAS\s+payload\b`)
-
 // hasPayloadToJSONStringStruct reports whether the expression immediately
-// preceding "AS payload" is TO_JSON_STRING(STRUCT(...)), without being fooled
-// by the outer TO_JSON_STRING(STRUCT(...)) AS message wrapper.
+// preceding "AS payload" is a non-empty TO_JSON_STRING(STRUCT(...)), using
+// dashTokenize so string literals and comments containing parentheses or
+// keywords cannot fool the check.
 func hasPayloadToJSONStringStruct(sql string) bool {
-	locs := payloadAliasRE.FindAllStringIndex(sql, -1)
-	if len(locs) == 0 {
+	toks, err := dashTokenize(dashPlaceholderPattern.ReplaceAllString(sql, "0"))
+	if err != nil {
 		return false
 	}
-	i := locs[len(locs)-1][0] - 1
-	for i >= 0 && (sql[i] == ' ' || sql[i] == '\t' || sql[i] == '\n' || sql[i] == '\r') {
-		i--
-	}
-	if i < 0 || sql[i] != ')' {
-		return false
-	}
-	outerClose := i
-	depth := 0
-	outerOpen := -1
-	for ; i >= 0; i-- {
-		switch sql[i] {
-		case ')':
-			depth++
-		case '(':
-			depth--
-			if depth == 0 {
-				outerOpen = i
-			}
-		}
-		if outerOpen >= 0 {
+	asIdx := -1
+	for i := len(toks) - 2; i >= 0; i-- {
+		if toks[i].up == "AS" &&
+			toks[i+1].depth == toks[i].depth &&
+			(toks[i+1].kind == dashWord || toks[i+1].kind == dashIdent) &&
+			strings.EqualFold(toks[i+1].text, "payload") {
+			asIdx = i
 			break
 		}
 	}
-	if outerOpen < 0 {
+	if asIdx <= 0 {
 		return false
 	}
-	fnEnd := outerOpen
-	for fnEnd > 0 && (sql[fnEnd-1] == ' ' || sql[fnEnd-1] == '\t' || sql[fnEnd-1] == '\n' || sql[fnEnd-1] == '\r') {
-		fnEnd--
-	}
-	fnStart := fnEnd
-	for fnStart > 0 && (sql[fnStart-1] == '_' || (sql[fnStart-1] >= 'A' && sql[fnStart-1] <= 'Z') || (sql[fnStart-1] >= 'a' && sql[fnStart-1] <= 'z') || (sql[fnStart-1] >= '0' && sql[fnStart-1] <= '9')) {
-		fnStart--
-	}
-	if !strings.EqualFold(sql[fnStart:fnEnd], "TO_JSON_STRING") {
-		return false
-	}
-	inner := strings.TrimSpace(sql[outerOpen+1 : outerClose])
-	if len(inner) < 8 || !strings.EqualFold(inner[:6], "STRUCT") {
-		return false
-	}
-	rest := strings.TrimSpace(inner[6:])
-	if !strings.HasPrefix(rest, "(") || !strings.HasSuffix(rest, ")") {
-		return false
-	}
-	d := 0
-	for j := 0; j < len(rest); j++ {
-		switch rest[j] {
-		case '(':
-			d++
-		case ')':
-			d--
-			if d == 0 {
-				return j == len(rest)-1
-			}
+	d := toks[asIdx].depth
+	exprStart := asIdx
+	for exprStart > 0 {
+		prev := toks[exprStart-1]
+		if prev.depth < d {
+			break
 		}
+		if prev.depth == d && (prev.is(",") || prev.up == "SELECT" || prev.up == "DISTINCT" || prev.up == "ALL") {
+			break
+		}
+		exprStart--
 	}
-	return false
+	expr := toks[exprStart:asIdx]
+	return dashIsToJSONStringStruct(expr) && len(expr) > 6
 }

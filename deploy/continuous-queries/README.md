@@ -188,8 +188,10 @@ messages before creating `otel_alerts_bq`:
 
    (Omit `-var="enable_alerts_dead_letter_topic=true"` if you do not want a
    dead-letter topic and pull subscription.)
-4. Seek/purge any remaining unacknowledged v0.2.0 backlog on existing alert
-   subscriptions if needed (`gcloud pubsub subscriptions seek <subscription> --time=$(date -u +%Y-%m-%dT%H:%M:%SZ)`).
+4. Drain or snapshot any unprocessed backlog on existing alert subscriptions
+   first; then, if you want to discard remaining unacknowledged v0.2.0 messages
+   (note that `seek --time=...` acknowledges and skips unread backlog), run
+   `gcloud pubsub subscriptions seek <subscription> --time=$(date -u +%Y-%m-%dT%H:%M:%SZ)`.
 5. Start the new Continuous Query jobs from `continuous_queries_bq_cli_commands`.
 
 ## Running a Continuous Query with `bq`
