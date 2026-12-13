@@ -5868,7 +5868,10 @@ func resolveAwkParityInterpreters() awkParityInterpreters {
 	}
 	res.awkBin, res.awkLookErr = exec.LookPath("awk")
 	if res.awkLookErr == nil {
-		if verOut, verErr := exec.Command(res.awkBin, "--version").CombinedOutput(); verErr == nil {
+		verCtx, verCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		verOut, verErr := newBoundedCommand(verCtx, res.awkBin, "--version").CombinedOutput()
+		verCancel()
+		if verErr == nil {
 			res.awkFlavor = classifyAwkVersionOutput(string(verOut))
 		}
 	}
@@ -5950,8 +5953,10 @@ func TestReleaseScriptsBaseline(t *testing.T) {
 		if slices.Contains(executableReleaseScriptPaths, rel) && !strings.Contains(text, "set -euo pipefail") {
 			t.Errorf("%s must enable set -euo pipefail", rel)
 		}
-		cmd := newCleanBashCmd("bash", "-n", abs)
-		if out, err := cmd.CombinedOutput(); err != nil {
+		syntaxCtx, syntaxCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		out, err := newCleanBashCmd(syntaxCtx, "bash", "-n", abs).CombinedOutput()
+		syntaxCancel()
+		if err != nil {
 			t.Errorf("bash -n %s failed: %v\n%s", rel, err, out)
 		}
 	}
@@ -5997,7 +6002,9 @@ func TestReleaseScriptsBaseline(t *testing.T) {
 		t.Fatalf("could not locate check_referrers_filters_applied awk program in %s", releaseCommonScriptPath)
 	}
 	commonAbs := filepath.Join(root, filepath.FromSlash(releaseCommonScriptPath))
-	if out, err := newCleanBashCmd("bash", "-c", `source "$1" || exit 2; if extract_final_http_headers "$2" >/dev/null 2>&1; then exit 1; fi`, "bash", commonAbs, filepath.Join(t.TempDir(), "missing.hdr")).CombinedOutput(); err != nil {
+	missingHdrCtx, missingHdrCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer missingHdrCancel()
+	if out, err := newCleanBashCmd(missingHdrCtx, "bash", "-c", `source "$1" || exit 2; if extract_final_http_headers "$2" >/dev/null 2>&1; then exit 1; fi`, "bash", commonAbs, filepath.Join(t.TempDir(), "missing.hdr")).CombinedOutput(); err != nil {
 		t.Fatalf("extract_final_http_headers failed open on unreadable header file: err=%v out=%s", err, string(out))
 	}
 	wantDigest := "sha256:" + strings.Repeat("a", 64)
@@ -6269,7 +6276,9 @@ for good_te in "$@"; do
   [ -z "$out_te_next" ] || exit 40
 done
 `
-		cmd := newCleanBashCmd(
+		bashCheckCtx, bashCheckCancel := context.WithTimeout(context.Background(), 120*time.Second)
+		defer bashCheckCancel()
+		cmd := newCleanBashCmd(bashCheckCtx,
 			"bash", "--noprofile", "--norc", "-c", bashCheck, "bash",
 			commonAbs, wantDigest, stubBin, failOdBin, failHexOdBin, emptyOdBin, starOdBin, failAwkBin, nulTrailerHdr,
 			missingHdr, corruptHdr, trunc103Hdr,
@@ -6341,14 +6350,24 @@ done
 				}
 			}
 			r.bin = resolvedBin
-			runHexCheck := func(hexInput string) error {
-				args := append([]string(nil), r.args...)
-				args = append(args, hexAwkProg)
-				c := exec.Command(r.bin, args...)
+			// runAwkProg runs one awk program over stdin through
+			// newBoundedCommand. A timeout or exec.ErrWaitDelay fails this
+			// subtest at once, so the fail-open checks below never count a
+			// hung awk as the expected rejection.
+			runAwkProg := func(label, stdin string, progArgs ...string) (string, error) {
+				awkCtx, awkCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer awkCancel()
+				args := append(append([]string(nil), r.args...), progArgs...)
+				c := newBoundedCommand(awkCtx, r.bin, args...)
 				c.Env = append(os.Environ(), "LC_ALL=C")
-				c.Stdin = strings.NewReader(hexInput)
-				if out, err := c.CombinedOutput(); err != nil {
-					return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+				c.Stdin = strings.NewReader(stdin)
+				out, err := c.CombinedOutput()
+				failIfBoundedCommandTimedOut(awkCtx, t, r.name+" "+label+" awk program", err, out)
+				return string(out), err
+			}
+			runHexCheck := func(hexInput string) error {
+				if out, err := runAwkProg("hex pre-check", hexInput, hexAwkProg); err != nil {
+					return fmt.Errorf("%w: %s", err, strings.TrimSpace(out))
 				}
 				return nil
 			}
@@ -6374,26 +6393,15 @@ done
 				}
 			}
 			runFinalHdr := func(rawDump string) (string, error) {
-				args := append([]string(nil), r.args...)
-				args = append(args, finalHdrAwkProg)
-				c := exec.Command(r.bin, args...)
-				c.Env = append(os.Environ(), "LC_ALL=C")
-				c.Stdin = strings.NewReader(rawDump)
-				out, err := c.CombinedOutput()
-				return string(out), err
+				return runAwkProg("final-header", rawDump, finalHdrAwkProg)
 			}
 			runAwk := func(input, curURL string) (string, error) {
 				finalHdrs, err := runFinalHdr(input)
 				if err != nil {
 					return strings.TrimSpace(finalHdrs), err
 				}
-				args := append([]string(nil), r.args...)
-				args = append(args, "-v", "expected_repo=googlecloudplatform/bq-otel-collector", "-v", "expected_digest="+wantDigest, "-v", "current_url="+curURL, linkAwkProg)
-				c := exec.Command(r.bin, args...)
-				c.Env = append(os.Environ(), "LC_ALL=C")
-				c.Stdin = strings.NewReader(finalHdrs)
-				out, err := c.CombinedOutput()
-				return strings.TrimSpace(string(out)), err
+				out, err := runAwkProg("next-Link", finalHdrs, "-v", "expected_repo=googlecloudplatform/bq-otel-collector", "-v", "expected_digest="+wantDigest, "-v", "current_url="+curURL, linkAwkProg)
+				return strings.TrimSpace(out), err
 			}
 			got, err := runAwk(validHdr, baseRefURL)
 			if err != nil || got != wantURL {
@@ -7149,13 +7157,8 @@ done
 				if err != nil {
 					return strings.TrimSpace(finalHdrs), err
 				}
-				args := append([]string(nil), r.args...)
-				args = append(args, digestAwkProg)
-				c := exec.Command(r.bin, args...)
-				c.Env = append(os.Environ(), "LC_ALL=C")
-				c.Stdin = strings.NewReader(finalHdrs)
-				out, err := c.CombinedOutput()
-				return strings.TrimSpace(string(out)), err
+				out, err := runAwkProg("Docker-Content-Digest", finalHdrs, digestAwkProg)
+				return strings.TrimSpace(out), err
 			}
 			for _, goodDig := range []string{
 				"HTTP/2 200\nDocker-Content-Digest: " + wantDigest + "\n\n",
@@ -7183,13 +7186,8 @@ done
 				if err != nil {
 					return strings.TrimSpace(finalHdrs), err
 				}
-				args := append([]string(nil), r.args...)
-				args = append(args, filtersAwkProg)
-				c := exec.Command(r.bin, args...)
-				c.Env = append(os.Environ(), "LC_ALL=C")
-				c.Stdin = strings.NewReader(finalHdrs)
-				out, err := c.CombinedOutput()
-				return strings.TrimSpace(string(out)), err
+				out, err := runAwkProg("OCI-Filters-Applied", finalHdrs, filtersAwkProg)
+				return strings.TrimSpace(out), err
 			}
 			for _, cleanHdr := range []string{
 				"HTTP/2 200\ncontent-type: application/vnd.oci.image.index.v1+json\n\n",
@@ -11226,7 +11224,9 @@ func TestWalkAwkTokensAndBashScanState(t *testing.T) {
 		})
 
 		if info, statErr := os.Stat("/bin/bash"); statErr == nil && info.Mode()&0o111 != 0 {
-			out, bashErr := newCleanBashCmd("/bin/bash", "-euo", "pipefail", "-c", strings.Join([]string{
+			bashCtx, bashCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer bashCancel()
+			out, bashErr := newCleanBashCmd(bashCtx, "/bin/bash", "-euo", "pipefail", "-c", strings.Join([]string{
 				`x_p=''`,
 				`cat <<EOF`,
 				`'$(echo P_SQ_EXPANDS) # $'`,
@@ -12099,7 +12099,9 @@ func TestWalkAwkTokensAndBashScanState(t *testing.T) {
 						t.Skipf("%s", skipReason)
 					}
 					for _, bin := range bins {
-						out, awkErr := exec.Command(bin, tc.prog).CombinedOutput()
+						awkCtx, awkCancel := context.WithTimeout(context.Background(), 30*time.Second)
+						out, awkErr := newBoundedCommand(awkCtx, bin, tc.prog).CombinedOutput()
+						awkCancel()
 						if awkErr != nil {
 							t.Fatalf("awk parity check %q (%s) failed: %v\n%s", tc.name, bin, awkErr, out)
 						}
@@ -14064,7 +14066,7 @@ func TestReleaseExitGateSubmitScript(t *testing.T) {
 			cosignLog  [][]string
 			ghLogCalls [][]string
 		}
-		runRealOriginSubmit := func(retag, withdraw, midFlight bool) realOriginSubmitResult {
+		runRealOriginSubmit := func(t *testing.T, retag, withdraw, midFlight bool) realOriginSubmitResult {
 			t.Helper()
 			dir := t.TempDir()
 			originDir := filepath.Join(dir, "origin.git")
@@ -14236,15 +14238,15 @@ fi
 			}
 		}
 
-		resValid := runRealOriginSubmit(false, false, false)
+		resValid := runRealOriginSubmit(t, false, false, false)
 		if resValid.res.err != nil || resValid.res.outputs["submission_status"] != "submitted" || len(resValid.res.stagedFiles) != 1 || len(resValid.gitCalls) != 2 {
 			t.Fatalf("real annotated origin submit failed: err=%v outputs=%v manifests=%v gitCalls=%d", resValid.res.err, resValid.res.outputs, resValid.res.stagedFiles, len(resValid.gitCalls))
 		}
-		resMoved := runRealOriginSubmit(true, false, false)
+		resMoved := runRealOriginSubmit(t, true, false, false)
 		if resMoved.res.err == nil || len(resMoved.res.stagedFiles) != 0 {
 			t.Fatalf("moved origin tag submitted manifest: err=%v manifests=%v", resMoved.res.err, resMoved.res.stagedFiles)
 		}
-		resDeleted := runRealOriginSubmit(false, true, false)
+		resDeleted := runRealOriginSubmit(t, false, true, false)
 		if resDeleted.res.err == nil || len(resDeleted.res.stagedFiles) != 0 {
 			t.Fatalf("withdrawn origin tag submitted manifest: err=%v manifests=%v", resDeleted.res.err, resDeleted.res.stagedFiles)
 		}
@@ -14257,7 +14259,7 @@ fi
 			{"midflight_withdraw_between_initial_check_and_upload", false, true},
 		} {
 			t.Run(toctouCase.name, func(t *testing.T) {
-				got := runRealOriginSubmit(toctouCase.retag, toctouCase.withdraw, true)
+				got := runRealOriginSubmit(t, toctouCase.retag, toctouCase.withdraw, true)
 				if got.res.err == nil {
 					t.Fatalf("%s unexpectedly succeeded: outputs=%v", toctouCase.name, got.res.outputs)
 				}
@@ -17675,8 +17677,16 @@ func TestGoReleaserImmutabilityAndGitIgnore(t *testing.T) {
 	}
 	untrackedCmd := newBoundedCommand(ctx, "git", "-C", repoDir, "check-ignore", "-q", "untracked-control.txt")
 	untrackedCmd.Env = gitEnv
-	if err := untrackedCmd.Run(); err == nil {
+	out, err := untrackedCmd.CombinedOutput()
+	if err == nil {
 		t.Fatal("git check-ignore unexpectedly ignored untracked-control.txt")
+	}
+	failIfBoundedCommandTimedOut(ctx, t, "git check-ignore untracked-control.txt", err, out)
+	// git check-ignore exits 1 when no path is ignored; any other failure
+	// (such as a fatal exit 128) must not pass as "not ignored".
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("git check-ignore untracked-control.txt = %v, want exit status 1 (not ignored): %s", err, out)
 	}
 }
 
@@ -22362,10 +22372,13 @@ func cleanBashEnv(extra ...string) []string {
 	return out
 }
 
-func newCleanBashCmd(bashBin string, args ...string) *exec.Cmd {
-	cmd := exec.Command(bashBin, args...)
+// newCleanBashCmd builds bashBin with the scrubbed cleanBashEnv environment
+// through newBoundedCommandWithWaitDelay, so ctx bounds the run, cancellation
+// kills bash's whole process group and WaitDelay caps how long a descendant
+// holding the output pipes can stall CombinedOutput.
+func newCleanBashCmd(ctx context.Context, bashBin string, args ...string) *exec.Cmd {
+	cmd := newBoundedCommandWithWaitDelay(ctx, boundedBashWaitDelay, bashBin, args...)
 	cmd.Env = cleanBashEnv()
-	cmd.WaitDelay = boundedBashWaitDelay
 	return cmd
 }
 
@@ -22510,8 +22523,10 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 		}
 
 		if bashBin, err := exec.LookPath("bash"); err == nil {
+			reproCtx, reproCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer reproCancel()
 			repro := "x=`echo 1\necho 2`\\\n; cat <<'EOF'\n\"\nEOF\nset +e\nfalse\necho BYPASSED"
-			out, runErr := newCleanBashCmd(bashBin, "-ec", repro).CombinedOutput()
+			out, runErr := newCleanBashCmd(reproCtx, bashBin, "-ec", repro).CombinedOutput()
 			if runErr != nil || !strings.Contains(string(out), "BYPASSED") {
 				t.Fatalf("bash -ec reproducer = (%q, %v), want BYPASSED output", out, runErr)
 			}
@@ -25409,7 +25424,9 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 		if runtime.GOOS != "windows" {
 			if foundBin, err := exec.LookPath("bash"); err == nil {
 				bashBin = foundBin
-				verOut, verErr := newCleanBashCmd(bashBin, "--noprofile", "--norc", "-c", `printf '%s.%s' "${BASH_VERSINFO[0]:-0}" "${BASH_VERSINFO[1]:-0}"`).Output()
+				verCtx, verCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				verOut, verErr := newCleanBashCmd(verCtx, bashBin, "--noprofile", "--norc", "-c", `printf '%s.%s' "${BASH_VERSINFO[0]:-0}" "${BASH_VERSINFO[1]:-0}"`).Output()
+				verCancel()
 				if verErr != nil {
 					t.Fatalf("failed to query bash version from %s: %v", bashBin, verErr)
 				}
@@ -25528,12 +25545,20 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 			if bin == "" {
 				return false, errors.New("bash probe called with empty bash binary")
 			}
+			// Probes run from nested subtests, so a timed-out probe is returned
+			// as an error (never read as an unsupported-feature exit 1 or 2)
+			// instead of failing a captured parent t.
+			probeCtx, probeCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer probeCancel()
 			args := []string{"--noprofile", "--norc"}
 			if syntaxOnly {
 				args = append(args, "-n", "-c", script)
-				out, err := newCleanBashCmd(bin, args...).CombinedOutput()
+				out, err := newCleanBashCmd(probeCtx, bin, args...).CombinedOutput()
 				if err == nil {
 					return len(strings.TrimSpace(string(out))) == 0, nil
+				}
+				if ctxErr := probeCtx.Err(); ctxErr != nil {
+					return false, fmt.Errorf("bash syntax probe %q timed out or was canceled: %w (%s)", bin, ctxErr, describeBoundedCommandError(err))
 				}
 				var exitErr *exec.ExitError
 				if !errors.As(err, &exitErr) {
@@ -25545,9 +25570,12 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 				return false, nil
 			}
 			args = append(args, "-c", script)
-			out, err := newCleanBashCmd(bin, args...).CombinedOutput()
+			out, err := newCleanBashCmd(probeCtx, bin, args...).CombinedOutput()
 			if err == nil {
 				return true, nil
+			}
+			if ctxErr := probeCtx.Err(); ctxErr != nil {
+				return false, fmt.Errorf("bash runtime probe %q timed out or was canceled: %w (%s)", bin, ctxErr, describeBoundedCommandError(err))
 			}
 			var exitErr *exec.ExitError
 			if !errors.As(err, &exitErr) {
@@ -26815,7 +26843,9 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 			t.Setenv("y", "POISON")
 			t.Setenv("seed", "POISON")
 			t.Setenv("x", "POISON")
-			out, envErr := newCleanBashCmd(bashBin, "--noprofile", "--norc", "-c", `printf '%s:%s:%s:%s' "${y:-clean}" "${seed:-clean}" "${POSIXLY_CORRECT:-clean}" "${BASH_ENV:-clean}"`).CombinedOutput()
+			envCtx, envCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer envCancel()
+			out, envErr := newCleanBashCmd(envCtx, bashBin, "--noprofile", "--norc", "-c", `printf '%s:%s:%s:%s' "${y:-clean}" "${seed:-clean}" "${POSIXLY_CORRECT:-clean}" "${BASH_ENV:-clean}"`).CombinedOutput()
 			if envErr != nil || string(out) != "clean:clean:clean:clean" {
 				t.Fatalf("newCleanBashCmd leaked caller environment: out=%q err=%v", out, envErr)
 			}
@@ -27091,7 +27121,9 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 						return
 					}
 				}
-				out, runErr := newCleanBashCmd(bashBin, "--noprofile", "--norc", "-e", "-c", tc.script).CombinedOutput()
+				runCtx, runCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer runCancel()
+				out, runErr := newCleanBashCmd(runCtx, bashBin, "--noprofile", "--norc", "-e", "-c", tc.script).CombinedOutput()
 				if tc.wantBashOK {
 					if runErr != nil {
 						t.Fatalf("bash failed unexpectedly: %v\n%s", runErr, out)
@@ -27099,8 +27131,15 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 					if got := string(out); got != tc.wantOut {
 						t.Fatalf("bash output = %q, want %q", got, tc.wantOut)
 					}
-				} else if runErr == nil {
-					t.Fatalf("expected bash non-zero exit, got ok output=%q", out)
+				} else {
+					if runErr == nil {
+						t.Fatalf("expected bash non-zero exit, got ok output=%q", out)
+					}
+					failIfBoundedCommandTimedOut(runCtx, t, "bash -e parity script", runErr, out)
+					var exitErr *exec.ExitError
+					if !errors.As(runErr, &exitErr) {
+						t.Fatalf("expected bash to run and exit non-zero, got %v\n%s", runErr, out)
+					}
 				}
 			})
 		}
