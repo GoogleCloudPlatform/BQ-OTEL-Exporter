@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -474,13 +475,19 @@ func TestRunTLSAndTimeoutAndSecurityGuards(t *testing.T) {
 			})
 		}
 
-		if err := probeWithOptions(context.Background(), probeOptions{
+		err := probeWithOptions(context.Background(), probeOptions{
 			target:   tlsSrv.URL,
 			timeout:  time.Second,
 			caFile:   caPath,
 			insecure: true,
-		}); err == nil {
+		})
+		if err == nil {
 			t.Fatal("probeWithOptions(caFile + insecure) = nil, want error")
+		}
+		for _, wantSub := range []string{"--ca-file", envCAFile, "--insecure", envInsecure + "=true"} {
+			if !strings.Contains(err.Error(), wantSub) {
+				t.Errorf("probeWithOptions(caFile + insecure) error = %q, want substring %q", err.Error(), wantSub)
+			}
 		}
 	})
 
@@ -504,6 +511,7 @@ func TestRunTLSAndTimeoutAndSecurityGuards(t *testing.T) {
 		ipv6Srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		}))
+		_ = ipv6Srv.Listener.Close()
 		ipv6Srv.Listener = ln
 		ipv6Srv.StartTLS()
 		t.Cleanup(ipv6Srv.Close)
@@ -794,9 +802,14 @@ func TestLoopbackDialContextAndInsecureResolution(t *testing.T) {
 				{IP: net.ParseIP("127.0.0.1")},
 			},
 		}
-		var dialed []string
+		var (
+			mu     sync.Mutex
+			dialed []string
+		)
 		dialFn := func(_ context.Context, _, addr string) (net.Conn, error) {
+			mu.Lock()
 			dialed = append(dialed, addr)
+			mu.Unlock()
 			if addr == "127.0.0.1:8443" {
 				c1, c2 := net.Pipe()
 				_ = c2.Close()
@@ -810,9 +823,12 @@ func TestLoopbackDialContextAndInsecureResolution(t *testing.T) {
 			t.Fatalf("DialContext(localhost) error = %v", err)
 		}
 		_ = conn.Close()
+		mu.Lock()
+		gotDialed := append([]string(nil), dialed...)
+		mu.Unlock()
 		want := []string{"[::1]:8443", "127.0.0.1:8443"}
-		if !reflect.DeepEqual(dialed, want) {
-			t.Fatalf("dialed addresses = %v, want %v", dialed, want)
+		if !reflect.DeepEqual(gotDialed, want) {
+			t.Fatalf("dialed addresses = %v, want %v", gotDialed, want)
 		}
 	})
 
@@ -865,6 +881,505 @@ func TestLoopbackDialContextAndInsecureResolution(t *testing.T) {
 		}
 		if hits.Load() != 1 {
 			t.Fatalf("server received %d hits, want 1", hits.Load())
+		}
+	})
+}
+
+type trackingConn struct {
+	net.Conn
+	closed    atomic.Bool
+	closeOnce sync.Once
+	closedCh  chan struct{}
+}
+
+func newTrackingConn() *trackingConn {
+	c1, c2 := net.Pipe()
+	_ = c2.Close()
+	return &trackingConn{
+		Conn:     c1,
+		closedCh: make(chan struct{}),
+	}
+}
+
+func (c *trackingConn) Close() error {
+	c.closed.Store(true)
+	c.closeOnce.Do(func() {
+		close(c.closedCh)
+	})
+	return c.Conn.Close()
+}
+
+func TestLoopbackDialContextDualStackStagger(t *testing.T) {
+	t.Run("stalled_first_address_fails_over_within_shared_timeout_and_cancels_loser", func(t *testing.T) {
+		var hits atomic.Int32
+		tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(tlsSrv.Close)
+
+		u, err := url.Parse(tlsSrv.URL)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", tlsSrv.URL, err)
+		}
+		localhostURL := "https://localhost:" + u.Port() + "/"
+		ipv6Addr := net.JoinHostPort("::1", u.Port())
+		ipv4Addr := net.JoinHostPort("127.0.0.1", u.Port())
+
+		res := &stubResolver{
+			ips: []net.IPAddr{
+				{IP: net.ParseIP("::1")},
+				{IP: net.ParseIP("127.0.0.1")},
+			},
+		}
+
+		var (
+			stalledStarted  atomic.Int32
+			stalledCanceled atomic.Bool
+			stalledDone     = make(chan struct{})
+			realDialer      = &net.Dialer{}
+		)
+		dialFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
+			switch addr {
+			case ipv6Addr:
+				stalledStarted.Add(1)
+				defer close(stalledDone)
+				<-ctx.Done()
+				stalledCanceled.Store(true)
+				return nil, ctx.Err()
+			case ipv4Addr:
+				return realDialer.DialContext(ctx, network, addr)
+			default:
+				return nil, errors.New("unexpected dial target: " + addr)
+			}
+		}
+
+		const probeTimeout = 600 * time.Millisecond
+		start := time.Now()
+		err = probeWithOptions(context.Background(), probeOptions{
+			target:   localhostURL,
+			timeout:  probeTimeout,
+			insecure: true,
+			resolver: res,
+			dialFn:   dialFn,
+		})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("probeWithOptions(stalled IPv6, healthy IPv4) = %v, want nil (elapsed=%v)", err, elapsed)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("server received %d hits, want 1", hits.Load())
+		}
+		if elapsed >= 450*time.Millisecond {
+			t.Fatalf("probeWithOptions took %v, want prompt failover well before %v timeout", elapsed, probeTimeout)
+		}
+		select {
+		case <-stalledDone:
+		case <-time.After(time.Second):
+			t.Fatal("stalled IPv6 dial goroutine did not exit after IPv4 won")
+		}
+		if stalledStarted.Load() != 1 || !stalledCanceled.Load() {
+			t.Fatalf("stalledStarted=%d stalledCanceled=%v, want 1 and true", stalledStarted.Load(), stalledCanceled.Load())
+		}
+	})
+
+	t.Run("losing_connection_closed_when_both_addresses_succeed", func(t *testing.T) {
+		res := &stubResolver{
+			ips: []net.IPAddr{
+				{IP: net.ParseIP("::1")},
+				{IP: net.ParseIP("127.0.0.1")},
+			},
+		}
+		firstConn := newTrackingConn()
+		secondConn := newTrackingConn()
+		releaseFirst := make(chan struct{})
+		firstDone := make(chan struct{})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+		defer cancel()
+
+		dialFn := func(_ context.Context, _, addr string) (net.Conn, error) {
+			switch addr {
+			case "[::1]:8443":
+				defer close(firstDone)
+				select {
+				case <-releaseFirst:
+					return firstConn, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			case "127.0.0.1:8443":
+				return secondConn, nil
+			default:
+				return nil, errors.New("unexpected address: " + addr)
+			}
+		}
+
+		dc := newLoopbackDialContext(res, dialFn)
+
+		conn, err := dc(ctx, "tcp", "localhost:8443")
+		if err != nil {
+			close(releaseFirst)
+			<-firstDone
+			t.Fatalf("DialContext(localhost) error = %v, want nil", err)
+		}
+		if conn != secondConn {
+			close(releaseFirst)
+			<-firstDone
+			_ = conn.Close()
+			t.Fatalf("DialContext returned unexpected conn, want secondConn")
+		}
+		if secondConn.closed.Load() {
+			close(releaseFirst)
+			<-firstDone
+			t.Fatal("winning connection was prematurely closed")
+		}
+
+		close(releaseFirst)
+		select {
+		case <-firstConn.closedCh:
+		case <-time.After(time.Second):
+			t.Fatal("losing connection was not closed after winner returned")
+		}
+		<-firstDone
+		if !firstConn.closed.Load() {
+			t.Fatal("firstConn.closed = false, want true")
+		}
+		_ = conn.Close()
+	})
+
+	t.Run("short_timeout_scales_stagger_so_failover_still_succeeds", func(t *testing.T) {
+		res := &stubResolver{
+			ips: []net.IPAddr{
+				{IP: net.ParseIP("::1")},
+				{IP: net.ParseIP("127.0.0.1")},
+			},
+		}
+		stalledDone := make(chan struct{})
+		winConn := newTrackingConn()
+
+		dialFn := func(ctx context.Context, _, addr string) (net.Conn, error) {
+			if addr == "[::1]:8443" {
+				defer close(stalledDone)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return winConn, nil
+		}
+
+		// Timeout is strictly below defaultDialFallbackDelay (150ms) so failover
+		// requires deadline-aware stagger scaling.
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer cancel()
+
+		dc := newLoopbackDialContext(res, dialFn)
+		conn, err := dc(ctx, "tcp", "localhost:8443")
+		if err != nil {
+			t.Fatalf("DialContext(short timeout) error = %v, want nil", err)
+		}
+		_ = conn.Close()
+		select {
+		case <-stalledDone:
+		case <-time.After(time.Second):
+			t.Fatal("stalled dial did not exit after short-timeout failover")
+		}
+	})
+
+	t.Run("all_addresses_stalled_returns_deadline_exceeded_and_cleans_up", func(t *testing.T) {
+		res := &stubResolver{
+			ips: []net.IPAddr{
+				{IP: net.ParseIP("::1")},
+				{IP: net.ParseIP("127.0.0.1")},
+			},
+		}
+		var started atomic.Int32
+		exited := make(chan struct{}, 2)
+		dialFn := func(ctx context.Context, _, _ string) (net.Conn, error) {
+			started.Add(1)
+			defer func() {
+				exited <- struct{}{}
+			}()
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer cancel()
+
+		dc := newLoopbackDialContext(res, dialFn)
+		conn, err := dc(ctx, "tcp", "localhost:8443")
+		if conn != nil {
+			_ = conn.Close()
+			t.Fatal("DialContext(all stalled) returned non-nil conn")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("DialContext(all stalled) error = %v, want context.DeadlineExceeded", err)
+		}
+		gotStarted := int(started.Load())
+		for i := range gotStarted {
+			select {
+			case <-exited:
+			case <-time.After(time.Second):
+				t.Fatalf("stalled dial goroutine %d did not exit after deadline", i)
+			}
+		}
+		if gotStarted != 2 {
+			t.Fatalf("started = %d, want 2 addresses attempted before deadline", gotStarted)
+		}
+	})
+
+	t.Run("all_addresses_refused_returns_dial_error_promptly", func(t *testing.T) {
+		res := &stubResolver{
+			ips: []net.IPAddr{
+				{IP: net.ParseIP("::1")},
+				{IP: net.ParseIP("127.0.0.1")},
+			},
+		}
+		errV6 := errors.New("ipv6 connection refused")
+		wantErr := errors.New("ipv4 connection refused")
+		dialFn := func(_ context.Context, _, addr string) (net.Conn, error) {
+			if addr == "[::1]:8443" {
+				return nil, errV6
+			}
+			return nil, wantErr
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		start := time.Now()
+		dc := newLoopbackDialContext(res, dialFn)
+		conn, err := dc(ctx, "tcp", "localhost:8443")
+		elapsed := time.Since(start)
+		if conn != nil {
+			_ = conn.Close()
+			t.Fatal("DialContext(all refused) returned non-nil conn")
+		}
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("DialContext(all refused) error = %v, want %v", err, wantErr)
+		}
+		if elapsed >= defaultDialFallbackDelay/2 {
+			t.Fatalf("DialContext(all refused) took %v, want prompt failure < %v", elapsed, defaultDialFallbackDelay/2)
+		}
+	})
+
+	t.Run("three_addresses_fast_advance_on_immediate_error", func(t *testing.T) {
+		res := &stubResolver{
+			ips: []net.IPAddr{
+				{IP: net.ParseIP("::1")},
+				{IP: net.ParseIP("127.0.0.2")},
+				{IP: net.ParseIP("127.0.0.1")},
+			},
+		}
+		stalledDone := make(chan struct{})
+		winConn := newTrackingConn()
+		var (
+			timeMu         sync.Mutex
+			secondFailedAt time.Time
+			thirdStartedAt time.Time
+		)
+
+		dialFn := func(ctx context.Context, _, addr string) (net.Conn, error) {
+			switch addr {
+			case "[::1]:8443":
+				defer close(stalledDone)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			case "127.0.0.2:8443":
+				timeMu.Lock()
+				secondFailedAt = time.Now()
+				timeMu.Unlock()
+				return nil, errors.New("connection refused")
+			case "127.0.0.1:8443":
+				timeMu.Lock()
+				thirdStartedAt = time.Now()
+				timeMu.Unlock()
+				return winConn, nil
+			default:
+				return nil, errors.New("unexpected addr: " + addr)
+			}
+		}
+
+		// With 2s timeout and 3 addresses, stagger is capped at defaultDialFallbackDelay (150ms),
+		// so a 2nd stagger would add another 150ms (~300ms total) if fast-advance were missing.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		start := time.Now()
+		dc := newLoopbackDialContext(res, dialFn)
+		conn, err := dc(ctx, "tcp", "localhost:8443")
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("DialContext(3 addrs) error = %v, want nil", err)
+		}
+		_ = conn.Close()
+
+		timeMu.Lock()
+		advanceGap := thirdStartedAt.Sub(secondFailedAt)
+		timeMu.Unlock()
+		if advanceGap >= defaultDialFallbackDelay/2 {
+			t.Fatalf("3rd address started %v after 2nd failed, want immediate advance < %v", advanceGap, defaultDialFallbackDelay/2)
+		}
+		if elapsed >= 260*time.Millisecond {
+			t.Fatalf("DialContext(3 addrs) took %v, want single-stagger failover < 260ms", elapsed)
+		}
+		select {
+		case <-stalledDone:
+		case <-time.After(time.Second):
+			t.Fatal("stalled first dial did not exit")
+		}
+	})
+
+	t.Run("three_addresses_two_stalled_resets_timer_and_reaches_third", func(t *testing.T) {
+		res := &stubResolver{
+			ips: []net.IPAddr{
+				{IP: net.ParseIP("::1")},
+				{IP: net.ParseIP("127.0.0.2")},
+				{IP: net.ParseIP("127.0.0.1")},
+			},
+		}
+		stalledExited := make(chan struct{}, 2)
+		winConn := newTrackingConn()
+
+		dialFn := func(ctx context.Context, _, addr string) (net.Conn, error) {
+			switch addr {
+			case "[::1]:8443", "127.0.0.2:8443":
+				defer func() {
+					stalledExited <- struct{}{}
+				}()
+				<-ctx.Done()
+				return nil, ctx.Err()
+			case "127.0.0.1:8443":
+				return winConn, nil
+			default:
+				return nil, errors.New("unexpected addr: " + addr)
+			}
+		}
+
+		// With 600ms timeout and 3 addresses, stagger is 100ms (2 staggers = 200ms < 600ms).
+		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+		defer cancel()
+
+		dc := newLoopbackDialContext(res, dialFn)
+		conn, err := dc(ctx, "tcp", "localhost:8443")
+		if err != nil {
+			t.Fatalf("DialContext(2 stalled, 3rd healthy) error = %v, want nil", err)
+		}
+		if conn != winConn {
+			_ = conn.Close()
+			t.Fatal("DialContext(2 stalled, 3rd healthy) returned unexpected conn")
+		}
+		_ = conn.Close()
+		for i := range 2 {
+			select {
+			case <-stalledExited:
+			case <-time.After(time.Second):
+				t.Fatalf("stalled dial %d did not exit after 3rd address won", i)
+			}
+		}
+	})
+
+	t.Run("dialVerifiedAddrs_edge_cases", func(t *testing.T) {
+		t.Run("empty_verified_returns_error_without_dialing", func(t *testing.T) {
+			var calls atomic.Int32
+			dialFn := func(context.Context, string, string) (net.Conn, error) {
+				calls.Add(1)
+				return nil, errors.New("unexpected dial")
+			}
+			conn, err := dialVerifiedAddrs(context.Background(), dialFn, "tcp", nil, "8443")
+			if conn != nil {
+				_ = conn.Close()
+				t.Fatal("dialVerifiedAddrs(empty) returned non-nil conn")
+			}
+			if err == nil || !strings.Contains(err.Error(), "no verified loopback addresses") {
+				t.Fatalf("dialVerifiedAddrs(empty) error = %v, want no verified loopback addresses", err)
+			}
+			if calls.Load() != 0 {
+				t.Fatalf("dialVerifiedAddrs(empty) made %d calls, want 0", calls.Load())
+			}
+		})
+
+		t.Run("single_verified_dials_directly", func(t *testing.T) {
+			wantConn := newTrackingConn()
+			var (
+				calls  atomic.Int32
+				gotDst string
+			)
+			dialFn := func(_ context.Context, _, addr string) (net.Conn, error) {
+				calls.Add(1)
+				gotDst = addr
+				return wantConn, nil
+			}
+			conn, err := dialVerifiedAddrs(context.Background(), dialFn, "tcp", []string{"127.0.0.1"}, "8443")
+			if err != nil {
+				t.Fatalf("dialVerifiedAddrs(single) error = %v, want nil", err)
+			}
+			if conn != wantConn {
+				_ = conn.Close()
+				t.Fatal("dialVerifiedAddrs(single) returned unexpected conn")
+			}
+			_ = conn.Close()
+			if calls.Load() != 1 || gotDst != "127.0.0.1:8443" {
+				t.Fatalf("calls=%d dst=%q, want 1 and 127.0.0.1:8443", calls.Load(), gotDst)
+			}
+		})
+
+		t.Run("pre_expired_context_makes_zero_dial_calls", func(t *testing.T) {
+			var calls atomic.Int32
+			dialFn := func(context.Context, string, string) (net.Conn, error) {
+				calls.Add(1)
+				return nil, errors.New("unexpected dial")
+			}
+			expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			defer cancel()
+
+			for _, addrs := range [][]string{{"127.0.0.1"}, {"::1", "127.0.0.1"}} {
+				conn, err := dialVerifiedAddrs(expiredCtx, dialFn, "tcp", addrs, "8443")
+				if conn != nil {
+					_ = conn.Close()
+					t.Fatalf("dialVerifiedAddrs(expired, %v) returned non-nil conn", addrs)
+				}
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("dialVerifiedAddrs(expired, %v) error = %v, want DeadlineExceeded", addrs, err)
+				}
+			}
+			if calls.Load() != 0 {
+				t.Fatalf("dialVerifiedAddrs(expired) made %d calls, want 0", calls.Load())
+			}
+		})
+	})
+
+	t.Run("dialFallbackDelay_bounds", func(t *testing.T) {
+		for _, n := range []int{0, 1, 2, 3} {
+			if got := dialFallbackDelay(context.Background(), n); got != defaultDialFallbackDelay {
+				t.Errorf("dialFallbackDelay(Background, %d) = %v, want %v", n, got, defaultDialFallbackDelay)
+			}
+		}
+
+		expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancelExpired()
+		if got := dialFallbackDelay(expiredCtx, 2); got != 0 {
+			t.Errorf("dialFallbackDelay(expired, 2) = %v, want 0", got)
+		}
+
+		shortCtx, cancelShort := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer cancelShort()
+		for _, n := range []int{0, 1} {
+			if got := dialFallbackDelay(shortCtx, n); got != defaultDialFallbackDelay {
+				t.Errorf("dialFallbackDelay(short, %d) = %v, want %v", n, got, defaultDialFallbackDelay)
+			}
+		}
+		if got := dialFallbackDelay(shortCtx, 2); got <= 0 || got > 30*time.Millisecond {
+			t.Errorf("dialFallbackDelay(120ms, 2) = %v, want in (0, 30ms]", got)
+		}
+		if got := dialFallbackDelay(shortCtx, 3); got <= 0 || got > 20*time.Millisecond {
+			t.Errorf("dialFallbackDelay(120ms, 3) = %v, want in (0, 20ms]", got)
+		}
+
+		longCtx, cancelLong := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelLong()
+		if got := dialFallbackDelay(longCtx, 2); got != defaultDialFallbackDelay {
+			t.Errorf("dialFallbackDelay(2s, 2) = %v, want %v", got, defaultDialFallbackDelay)
 		}
 	})
 }
