@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -271,6 +272,10 @@ func newTriggeredDeadlineContext(parent context.Context) (ctx context.Context, e
 		Context: parent,
 		done:    make(chan struct{}),
 	}
+	if err := parent.Err(); err != nil {
+		c.finish(err)
+		return c, func() {}, func() {}
+	}
 	stop := context.AfterFunc(parent, func() {
 		c.finish(parent.Err())
 	})
@@ -289,8 +294,10 @@ func (c *triggeredDeadlineContext) finish(err error) {
 	c.once.Do(func() {
 		c.mu.Lock()
 		c.err = err
-		c.mu.Unlock()
+		// Close done before releasing mu so any concurrent Err() caller that
+		// observes a non-nil error is guaranteed to observe Done() already closed.
 		close(c.done)
+		c.mu.Unlock()
 	})
 }
 
@@ -302,6 +309,182 @@ func (c *triggeredDeadlineContext) Err() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.err
+}
+
+func TestTriggeredDeadlineContextContract(t *testing.T) {
+	t.Run("done closed before err visible", func(t *testing.T) {
+		readers := min(4, runtime.GOMAXPROCS(0)-1)
+		if readers < 1 {
+			t.Skip("needs GOMAXPROCS >= 2 to race Err() against Done()")
+		}
+
+		type probeBox struct {
+			iter  int
+			ctx   context.Context
+			polls atomic.Int64
+		}
+
+		const iterations = 4000
+
+		var (
+			current atomic.Pointer[probeBox]
+			stopped atomic.Bool
+			failCh  = make(chan string, 1)
+			wg      sync.WaitGroup
+		)
+		reportFailure := func(msg string) {
+			select {
+			case failCh <- msg:
+			default:
+			}
+		}
+
+		for range readers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for !stopped.Load() {
+					b := current.Load()
+					if b == nil {
+						runtime.Gosched()
+						continue
+					}
+					b.polls.Add(1)
+					if err := b.ctx.Err(); err != nil {
+						select {
+						case <-b.ctx.Done():
+						default:
+							reportFailure(fmt.Sprintf("iter %d: Err()=%v returned while Done() was still open", b.iter, err))
+							return
+						}
+					}
+					select {
+					case <-b.ctx.Done():
+						if err := b.ctx.Err(); err == nil {
+							reportFailure(fmt.Sprintf("iter %d: Done() closed while Err() returned nil", b.iter))
+							return
+						}
+					default:
+					}
+				}
+			}()
+		}
+
+		defer func() {
+			stopped.Store(true)
+			wg.Wait()
+		}()
+
+		timer := time.NewTimer(2 * time.Second)
+		timer.Stop()
+		defer timer.Stop()
+
+		for i := range iterations {
+			select {
+			case msg := <-failCh:
+				t.Fatal(msg)
+			default:
+			}
+
+			parent, cancelParent := context.WithCancel(context.Background())
+			ctx, expire, cancel := newTriggeredDeadlineContext(parent)
+			b := &probeBox{iter: i, ctx: ctx}
+			current.Store(b)
+
+			for b.polls.Load() < int64(readers) {
+				select {
+				case msg := <-failCh:
+					cancel()
+					cancelParent()
+					t.Fatal(msg)
+				default:
+				}
+				runtime.Gosched()
+			}
+
+			switch i % 3 {
+			case 0:
+				expire()
+			case 1:
+				cancel()
+			case 2:
+				cancelParent()
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(2 * time.Second)
+				select {
+				case <-ctx.Done():
+				case <-timer.C:
+					cancel()
+					t.Fatalf("iter %d: parent cancellation did not propagate to derived context", i)
+				}
+				if !errors.Is(ctx.Err(), context.Canceled) {
+					cancel()
+					t.Fatalf("iter %d: Err() after parent cancel = %v, want context.Canceled", i, ctx.Err())
+				}
+			}
+			cancel()
+			cancelParent()
+		}
+
+		stopped.Store(true)
+		wg.Wait()
+
+		select {
+		case msg := <-failCh:
+			t.Fatal(msg)
+		default:
+		}
+	})
+
+	t.Run("already canceled parent", func(t *testing.T) {
+		for i := range 100 {
+			parent, cancelParent := context.WithCancel(context.Background())
+			cancelParent()
+
+			ctx, expire, cancel := newTriggeredDeadlineContext(parent)
+			select {
+			case <-ctx.Done():
+			default:
+				cancel()
+				t.Fatalf("iter %d: Done() is still open when parent was already canceled", i)
+			}
+			if !errors.Is(ctx.Err(), context.Canceled) {
+				cancel()
+				t.Fatalf("iter %d: Err() = %v, want context.Canceled", i, ctx.Err())
+			}
+
+			expire()
+			if !errors.Is(ctx.Err(), context.Canceled) {
+				cancel()
+				t.Fatalf("iter %d: Err() after expire() = %v, want context.Canceled", i, ctx.Err())
+			}
+			cancel()
+		}
+	})
+
+	t.Run("live parent cancellation propagates", func(t *testing.T) {
+		parent, cancelParent := context.WithCancel(context.Background())
+		ctx, _, cancel := newTriggeredDeadlineContext(parent)
+		defer cancel()
+		defer cancelParent()
+
+		cancelParent()
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+			t.Fatal("Done() did not close after parent was canceled")
+		}
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Fatalf("Err() = %v, want context.Canceled", ctx.Err())
+		}
+	})
 }
 
 type perStreamStallServer struct {
@@ -487,7 +670,9 @@ func TestWriterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 
 	// Put healthy sibling slot 1 in flight on the server first so it is
 	// guaranteed to be open and actively waiting when slot 0 times out.
-	ctx1, cancel1 := context.WithTimeout(context.Background(), 10*time.Second)
+	// Keep the backstop comfortably above the worst-case sum of both slot
+	// setups, slot 0 outcome drain, the hold window, and slot 1 drain (~20s).
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel1()
 	w.nextSlot.Store(1)
 	done1 := make(chan AppendOutcome, 1)
@@ -501,7 +686,10 @@ func TestWriterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 
 	// Send slot 0 and wait until its AppendRows request reaches the stalled
 	// server and is tracked in flight before firing its client deadline.
-	parent0, cancelParent0 := context.WithTimeout(context.Background(), 5*time.Second)
+	// Keep parent0 well above the pre-expire waitForSignal (3s) +
+	// waitForInflight (2s) budget so a slow runner surfaces the specific wait
+	// timeout instead of a premature backstop cancellation.
+	parent0, cancelParent0 := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancelParent0()
 	ctx0, expire0, cancel0 := newTriggeredDeadlineContext(parent0)
 	defer cancel0()

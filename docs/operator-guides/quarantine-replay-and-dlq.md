@@ -83,7 +83,12 @@ bq-quarantine-replay \
 
 When `offload.enabled: true` offloads a quarantined record's payload to Cloud
 Storage (`raw_payload` is empty and `payload_ref` points to a `gs://` object),
-use `-fetch-gcs` to download and replay the original payload:
+use `-fetch-gcs` to download and replay the original payload. Note that even
+when `redaction.enabled: false`, values nested deeper than
+`limits.max_nesting_depth` in inline `raw_payload` and GCS-offloaded
+`payload_ref` quarantine copies are masked with `[REDACTED]` to bound
+serialization depth; raising `limits.max_nesting_depth` later cannot restore
+those masked values:
 
 ```bash
 bq-quarantine-replay \
@@ -132,7 +137,7 @@ values below (derived from permanent rejection reasons in
 | `ATTRIBUTE_KEY_SIZE` | An attribute key or nested map key (including inside structured log bodies) exceeded `limits.max_attribute_key_bytes` (default `1024` UTF-8 bytes). | Fix upstream instrumentation emitting unbounded attribute or log-body map keys, or raise `limits.max_attribute_key_bytes`. |
 | `EVENT_COUNT` | Span `events` or metric data-point `exemplars` exceeded `limits.max_event_count` (default `1024`). | Cap per-span events or per-point exemplars in instrumentation, or raise `limits.max_event_count`. |
 | `LINK_COUNT` | Span `links` exceeded `limits.max_link_count` (default `1024`). | Bound span links in instrumentation, or raise `limits.max_link_count`. |
-| `NESTING_DEPTH` | Nested map or slice depth in attributes or structured log bodies exceeded `limits.max_nesting_depth` (default `16`). | Flatten deeply nested structured attributes or log bodies upstream, or raise `limits.max_nesting_depth`. |
+| `NESTING_DEPTH` | Nested map or slice depth in attributes or structured log bodies exceeded `limits.max_nesting_depth` (default `16`). | Flatten deeply nested structured attributes or log bodies upstream, or raise `limits.max_nesting_depth` for future traffic (even with `redaction.enabled: false`, over-depth values in inline and offloaded quarantine copies are masked with `[REDACTED]`, so raising the limit later cannot restore them). |
 | `COLLECTION_SIZE` | A nested slice or map value in attributes or structured log bodies exceeded `limits.max_collection_size` (default `4096` entries). | Trim oversized collection attributes or log bodies upstream, or raise `limits.max_collection_size`. |
 | `INVALID_TRACE_ID` | Span `trace_id` is empty or all-zero (`REQUIRED` on `otel_spans`). | Fix upstream tracing SDK context propagation so exported spans carry a valid non-zero 16-byte `trace_id`. |
 | `INVALID_SPAN_ID` | Span `span_id` is empty or all-zero (`REQUIRED` on `otel_spans`). | Fix upstream tracing instrumentation so exported spans carry a valid non-zero 8-byte `span_id`. |

@@ -40,14 +40,22 @@ func TestCLIRlimitFSizeHelper(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bad BQ_RLIMIT_BYTES: %v", err)
 	}
-	var limit syscall.Rlimit
-	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+	var origLimit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &origLimit); err != nil {
 		t.Fatalf("Getrlimit: %v", err)
 	}
+	limit := origLimit
 	limit.Cur = bytesLimit
 	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
 		t.Fatalf("Setrlimit: %v", err)
 	}
+	// Restore the soft RLIMIT_FSIZE before the helper test process exits so
+	// Go's -cover report writer can emit covmeta/covcounters files without EFBIG.
+	t.Cleanup(func() {
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &origLimit); err != nil {
+			t.Errorf("restoring RLIMIT_FSIZE: %v", err)
+		}
+	})
 
 	var stdout, stderr bytes.Buffer
 	code := run([]string{"-input=" + inPath, "-output=" + outPath, "-checkpoint-file=" + cpPath}, strings.NewReader(""), &stdout, &stderr)

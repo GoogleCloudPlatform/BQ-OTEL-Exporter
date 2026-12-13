@@ -145,6 +145,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := authFlags.Validate(); err != nil {
 		return usage("%v", err)
 	}
+	if err := authFlags.ValidateBigQueryWriteEndpoint(); err != nil {
+		return usage("%v", err)
+	}
 	var keys []string
 	for _, k := range strings.Split(*redactKeys, ",") {
 		if k = strings.TrimSpace(k); k != "" {

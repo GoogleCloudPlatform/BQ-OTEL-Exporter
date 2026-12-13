@@ -335,8 +335,11 @@ func (r *Redactor) report(c counts) {
 }
 
 func (r *Redactor) isNoOp() bool {
-	return r == nil ||
-		(len(r.exact) == 0 && len(r.suffixes) == 0 && len(r.prefixes) == 0 && len(r.globs) == 0 && r.valuePattern == nil && r.maxNestingDepth <= 0)
+	return r == nil || (!r.hasContentRules() && r.maxNestingDepth <= 0)
+}
+
+func (r *Redactor) hasContentRules() bool {
+	return r != nil && (len(r.exact) > 0 || len(r.suffixes) > 0 || len(r.prefixes) > 0 || len(r.globs) > 0 || r.valuePattern != nil)
 }
 
 func (r *Redactor) maskText() string {
@@ -1274,19 +1277,64 @@ func (r *Redactor) copySummaryDataPoint(dst, src pmetric.SummaryDataPoint, c *co
 	dst.SetFlags(src.Flags())
 }
 
+func (r *Redactor) mapWithinDepth(m pcommon.Map, valueDepth, maxDepth int) bool {
+	if valueDepth > maxDepth {
+		return m.Len() == 0
+	}
+	for _, v := range m.All() {
+		if !r.valueWithinDepth(v, valueDepth, maxDepth) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Redactor) valueWithinDepth(v pcommon.Value, depth, maxDepth int) bool {
+	if depth > maxDepth {
+		return false
+	}
+	switch v.Type() {
+	case pcommon.ValueTypeMap:
+		return r.mapWithinDepth(v.Map(), depth+1, maxDepth)
+	case pcommon.ValueTypeSlice:
+		for _, el := range v.Slice().All() {
+			if !r.valueWithinDepth(el, depth+1, maxDepth) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (r *Redactor) copyMapRedacted(dst, src pcommon.Map, valueDepth int, redactContent bool, c *counts) {
 	if dst == src {
 		r.walkMapAtDepth(dst, valueDepth, redactContent, true, c)
 		return
 	}
+	if src.Len() == 0 {
+		if dst.Len() > 0 {
+			dst.Clear()
+		}
+		return
+	}
 	maxDepth := r.maxDepth()
+	if r.mapWithinDepth(src, valueDepth, maxDepth) {
+		src.CopyTo(dst)
+		if redactContent && r.hasContentRules() {
+			r.walkMapAtDepth(dst, valueDepth, true, true, c)
+		}
+		return
+	}
 	mask := r.maskText()
 	if dst.Len() > 0 {
 		dst.Clear()
 	}
 	dst.EnsureCapacity(src.Len())
 	for k, v := range src.All() {
-		dv := dst.PutEmpty(k)
+		dv, loaded := dst.GetOrPutEmpty(k)
+		if loaded {
+			continue
+		}
 		if redactContent && r.KeyBlocked(k) {
 			dv.SetStr(mask)
 			if c != nil {
@@ -1306,7 +1354,8 @@ func (r *Redactor) copyMapRedacted(dst, src pcommon.Map, valueDepth int, redactC
 }
 
 func (r *Redactor) copyValueRedacted(dst, src pcommon.Value, depth int, redactContent bool, c *counts) {
-	if depth > r.maxDepth() {
+	maxDepth := r.maxDepth()
+	if depth > maxDepth {
 		dst.SetStr(r.maskText())
 		if c != nil {
 			c.values++
@@ -1336,6 +1385,13 @@ func (r *Redactor) copyValueRedacted(dst, src pcommon.Value, depth int, redactCo
 	case pcommon.ValueTypeMap:
 		r.copyMapRedacted(dst.SetEmptyMap(), src.Map(), depth+1, redactContent, c)
 	case pcommon.ValueTypeSlice:
+		if r.valueWithinDepth(src, depth, maxDepth) {
+			src.CopyTo(dst)
+			if redactContent && r.hasContentRules() {
+				r.walkValueAtDepth(dst, depth, true, true, c)
+			}
+			return
+		}
 		srcSlice := src.Slice()
 		dstSlice := dst.SetEmptySlice()
 		dstSlice.EnsureCapacity(srcSlice.Len())
