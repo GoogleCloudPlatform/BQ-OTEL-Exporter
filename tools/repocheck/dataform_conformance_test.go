@@ -3866,13 +3866,13 @@ func dfxValidateDocs(files dashFileSet) []string {
 		"`dataform run --tags otel_marts --full-refresh` still rebuilds the unprotected shared `stg_run_window` with `window_start = 1970-01-01 00:00:00+00`",
 		"deletes every hour since that cutoff and only re-inserts hours still present in the raw source",
 		"Apply the raw retention check to every post-migration run (including the first ordinary incremental run after the schema upgrade as well as any targeted `--vars=run_timestamp=...` or widened-lookback re-run): first confirm `stg_run_window` has no uncommitted `is_committed = FALSE` row from a prior failed run or failed full refresh (which widens `window_start` via `prev_window_start`, potentially back to `1970-01-01`), and keep both the resulting `window_start` (after subtracting the lookback) and, because `otel_marts` also runs `m_gen_ai_sessions_daily`, the entire first UTC date `DATE(window_start)` fully inside raw retention.",
-		"Because `m_gen_ai_sessions_daily` deletes and recomputes whole UTC dates from `00:00 UTC`, during the first 3 hours of a UTC day (`00:00..02:59 UTC`) an ordinary incremental run (such as `02:05 UTC`, which sets `window_start` to `23:00 UTC` of the previous UTC day `D-1`) wipes `D-1` sessions whose spans sat in expired `00:00..01:59 UTC` raw hourly partitions under 1-day (`24h`) retention; keeping `DATE(window_start)` intact through `02:59 UTC` (plus DAG execution time) requires more than 26 hours of raw span retention (`spans_partition_expiration_days >= 2`).",
+		"Because `m_gen_ai_sessions_daily` deletes and recomputes whole UTC dates from `00:00 UTC`, during the first 3 hours of a UTC day (`00:00..02:59 UTC`) an ordinary incremental run (such as `02:05 UTC`, which sets `window_start` to `23:00 UTC` of the previous UTC day `D-1`) wipes `D-1` sessions whose spans sat in expired `00:00..01:59 UTC` raw hourly partitions under 1-day (`24h`) retention; keeping `DATE(window_start)` intact through `02:59 UTC` (plus DAG execution time) requires more than 26 hours of raw span retention (leave the default `spans_partition_expiration_days = 0` for no expiration, or set `spans_partition_expiration_days >= 2` if expiration is enabled).",
 		"protecting a mart alone does not preserve expired history during `dataform run --tags otel_marts --full-refresh`",
 		"causing `stg_spans_dedup` and the three trace aggregate marts (`m_gen_ai_model_costs_hourly`, `m_mcp_tool_usage_hourly`, `m_gen_ai_sessions_daily`) to delete every row (spans, hours, or UTC dates) since that cutoff and only re-insert rows still present in the raw source",
 		"For `m_gen_ai_agent_trajectory`, its incremental `DELETE` is scoped to `touched_traces` still present in `stg_spans_dedup`, so fully expired traces absent from `stg_spans_dedup` are not deleted, while traces still in `stg_spans_dedup` are rewritten (dropping expired spans of straddling traces).",
 		"For the opt-in log rollup (disabled by default), running `dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true --full-refresh` likewise rebuilds the unprotected `stg_logs_run_window` with `window_start = 1970-01-01 00:00:00+00`, so `m_otel_log_volume_rollup` deletes every hour (`usage_hour >= window_start`) since that cutoff and only re-inserts hours still present in raw `otel_logs`, even if `protected: true` is set.",
-		"Apply the raw retention check to every post-migration run (both that first ordinary incremental run and any targeted `--vars=run_timestamp=...` or widened-lookback re-run; see [When to run](#when-to-run)): verify `stg_run_window` has no uncommitted `is_committed = FALSE` row from an earlier failed run or failed full refresh, and keep both the resulting `window_start` (after subtracting the lookback) and, for `otel_marts`, the entire first UTC date `DATE(window_start)` deleted by `m_gen_ai_sessions_daily` fully inside raw retention",
-		"keeping `DATE(window_start)` intact through `02:59 UTC`, plus DAG execution time, requires more than 26 hours of raw retention, or `spans_partition_expiration_days >= 2`",
+		"Apply the raw retention check to every post-migration run (both that first ordinary incremental run and any targeted `--vars=run_timestamp=...` or widened-lookback re-run; see [When to run](#when-to-run)): verify `stg_run_window` (or `stg_logs_run_window` for the opt-in log rollup) has no uncommitted `is_committed = FALSE` row from an earlier failed run or failed full refresh, and keep both the resulting `window_start` (after subtracting the lookback) and, for `otel_marts`, the entire first UTC date `DATE(window_start)` deleted by `m_gen_ai_sessions_daily` fully inside raw retention",
+		"keeping `DATE(window_start)` intact through `02:59 UTC`, plus DAG execution time, requires more than 26 hours of raw retention: leave the default `spans_partition_expiration_days = 0` for no expiration, or set `spans_partition_expiration_days >= 2` if expiration is enabled",
 		"incremental runs execute `DELETE` + `INSERT` within the existing table definition without changing schema, clustering, or partitioning",
 		"**Clustering changes** can be applied in place via `bq update --clustering_fields=col1,col2 project:dataset.table` or the BigQuery `tables.update` / `tables.patch` API (matching how Terraform updates raw-table clustering in `deploy/README.md`), preserving expired mart history, and updating the mart's SQLX `bigquery.clusterBy` config to match (existing rows can be reclustered with `UPDATE ... SET col = col WHERE true` if desired).",
 		"**Partitioning changes** (changing the partitioning column, granularity, or kind) cannot be applied in place or through `CREATE OR REPLACE TABLE` (so `--full-refresh` fails on an existing table with a different partitioning spec) and instead require creating a new table",
@@ -3987,7 +3987,7 @@ func dfxValidateDocs(files dashFileSet) []string {
 			"rebuilds the unprotected shared stg_run_window with window_start = TIMESTAMP('1970-01-01 00:00:00+00')",
 			"removes every hour since 1970 and only re-inserts hours still present in v_gen_ai_model_costs",
 			"Schema upgrades on a protected: true table (whose schema --full-refresh does not alter) or that must preserve expired history should add columns in place (ALTER TABLE ... ADD COLUMN IF NOT EXISTS) followed by a normal incremental run",
-			"Every post-migration run (including the first ordinary incremental run as well as any --vars=run_timestamp=... repricing or backfill re-run, which runs the full otel_marts DAG over [window_start, now) so m_gen_ai_agent_trajectory commits stg_run_window.is_committed = TRUE) must confirm stg_run_window has no uncommitted is_committed = FALSE row and keep the resulting window_start (after subtracting the lookback) and the entire first UTC date DATE(window_start) (deleted by m_gen_ai_sessions_daily) fully inside raw retention (more than 26h / spans_partition_expiration_days >= 2 so a 02:05 UTC run during 00:00..02:59 UTC reading 23:00 UTC does not wipe D-1 sessions from expired 00:00..01:59 UTC raw partitions).",
+			"Every post-migration run (including the first ordinary incremental run as well as any --vars=run_timestamp=... repricing or backfill re-run, which runs the full otel_marts DAG over [window_start, now) so m_gen_ai_agent_trajectory commits stg_run_window.is_committed = TRUE) must confirm stg_run_window has no uncommitted is_committed = FALSE row and keep the resulting window_start (after subtracting the lookback) and the entire first UTC date DATE(window_start) (deleted by m_gen_ai_sessions_daily) fully inside raw retention (more than 26h; leave the default spans_partition_expiration_days = 0 for no expiration, or set spans_partition_expiration_days >= 2 if expiration is enabled, so a 02:05 UTC run during 00:00..02:59 UTC reading 23:00 UTC does not wipe D-1 sessions from expired 00:00..01:59 UTC raw partitions).",
 		}
 		if lerr == nil {
 			mcNeedles = append(mcNeedles,
@@ -4007,11 +4007,332 @@ func dfxValidateDocs(files dashFileSet) []string {
 	}
 	if lerr == nil {
 		dfxCheckWindowSnippet(&p, text, lookback)
+		dfxCheckRepricingCommand(&p, text, lookback)
 	}
 	dfxCheckActionTable(&p, pkg, text)
 	dfxCheckViewTable(&p, text)
 	dfxCheckAssertionTable(&p, pkg, text)
 	return p
+}
+
+var (
+	dfxRepricingHeadingRE = regexp.MustCompile(`\*\*Editing\s+historical\s+pricing\s+rows\.\*\*`)
+	dfxRepricingEndRE     = regexp.MustCompile(`\r?\n(?:#{1,6}\s|[ \t]*\r?\n\*\*)`)
+	dfxInlineCodeRE       = regexp.MustCompile("`([^`]+)`")
+	dfxRunTimestampUTCRE  = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)$`)
+)
+
+func dfxIsShellEnvAssign(word string) bool {
+	k, _, ok := strings.Cut(word, "=")
+	if !ok || k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if !isLetter && (i == 0 || !isDigit) {
+			return false
+		}
+	}
+	return true
+}
+
+// dfxRepricingStatements splits a Markdown section into fenced code blocks
+// (CommonMark 3+ backticks, tolerating indentation and blockquote prefixes)
+// and non-fence prose in a single pass, returning shell statements from both
+// fenced commands and inline backtick spans without double-counting.
+func dfxRepricingStatements(section string) []string {
+	var stmts []string
+	var proseBuf strings.Builder
+	lines := strings.Split(strings.ReplaceAll(section, "\r\n", "\n"), "\n")
+
+	inFence := false
+	fenceLen := 0
+	fenceLang := ""
+	var fenceLines []string
+
+	stripBlockquote := func(line string) string {
+		s := strings.TrimLeft(line, " \t")
+		for strings.HasPrefix(s, ">") {
+			s = strings.TrimLeft(s[1:], " \t")
+		}
+		return s
+	}
+
+	flushFence := func() {
+		lang := strings.ToLower(strings.TrimSpace(fenceLang))
+		switch lang {
+		case "sql", "sqlx", "yaml", "yml", "json", "hcl", "terraform":
+		default:
+			for _, cmd := range logicalShellCommands(strings.Join(fenceLines, "\n")) {
+				stmts = append(stmts, splitSimpleShellStatements(cmd)...)
+			}
+		}
+		inFence = false
+		fenceLen = 0
+		fenceLang = ""
+		fenceLines = nil
+	}
+
+	for _, rawLine := range lines {
+		trimmed := stripBlockquote(rawLine)
+		if !inFence {
+			if strings.HasPrefix(trimmed, "```") {
+				n := 0
+				for n < len(trimmed) && trimmed[n] == '`' {
+					n++
+				}
+				rest := strings.TrimSpace(trimmed[n:])
+				if !strings.Contains(rest, "`") {
+					inFence = true
+					fenceLen = n
+					fields := strings.Fields(rest)
+					if len(fields) > 0 {
+						fenceLang = fields[0]
+					}
+					fenceLines = nil
+					proseBuf.WriteByte('\n')
+					continue
+				}
+			}
+			proseBuf.WriteString(rawLine)
+			proseBuf.WriteByte('\n')
+			continue
+		}
+		if strings.HasPrefix(trimmed, "```") {
+			n := 0
+			for n < len(trimmed) && trimmed[n] == '`' {
+				n++
+			}
+			if n >= fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
+				flushFence()
+				continue
+			}
+		}
+		fenceLines = append(fenceLines, trimmed)
+	}
+	if inFence {
+		flushFence()
+	}
+
+	for _, m := range dfxInlineCodeRE.FindAllStringSubmatch(proseBuf.String(), -1) {
+		span := strings.ReplaceAll(m[1], "\r\n", "\n")
+		if strings.Contains(span, "\n") {
+			// Preserve per-line comment boundaries in multi-line spans while
+			// still joining soft-wrapped command lines that lack `#` comments.
+			var kept []string
+			for _, ln := range strings.Split(span, "\n") {
+				t := strings.TrimSpace(ln)
+				if t == "" || strings.HasPrefix(t, "#") {
+					continue
+				}
+				kept = append(kept, t)
+			}
+			span = strings.Join(kept, " ")
+		}
+		stmts = append(stmts, splitSimpleShellStatements(dashSquash(span))...)
+	}
+	return stmts
+}
+
+// dfxFindDataformRunArgs locates a `dataform ... run` invocation (including
+// env prefixes, global flags before `run`, or `npx [-p @dataform/cli] ...`)
+// and returns the arguments following `run`.
+func dfxFindDataformRunArgs(words []string) ([]string, bool) {
+	idx := 0
+	for idx < len(words) && dfxIsShellEnvAssign(words[idx]) {
+		idx++
+	}
+	if idx < len(words) && words[idx] == "env" {
+		idx++
+		for idx < len(words) && (dfxIsShellEnvAssign(words[idx]) || strings.HasPrefix(words[idx], "-")) {
+			idx++
+		}
+	}
+	if idx < len(words) && path.Base(words[idx]) == "npx" {
+		idx++
+		for idx < len(words) && strings.HasPrefix(words[idx], "-") {
+			flagPart, _, hasEq := strings.Cut(words[idx], "=")
+			idx++
+			if !hasEq && (flagPart == "-p" || flagPart == "--package") && idx < len(words) {
+				idx++
+			}
+		}
+	}
+	if idx >= len(words) {
+		return nil, false
+	}
+	bin := words[idx]
+	base := path.Base(bin)
+	isDataform := base == "dataform" || bin == "@dataform/cli" || strings.HasPrefix(bin, "@dataform/cli@")
+	if !isDataform {
+		return nil, false
+	}
+	idx++
+	for idx < len(words) && strings.HasPrefix(words[idx], "-") {
+		flagPart, _, hasEq := strings.Cut(words[idx], "=")
+		idx++
+		if !hasEq && flagPart != "--" && idx < len(words) && !strings.HasPrefix(words[idx], "-") && words[idx] != "run" {
+			idx++
+		}
+	}
+	if idx >= len(words) || words[idx] != "run" {
+		return nil, false
+	}
+	return words[idx+1:], true
+}
+
+// dfxCheckRepricingCommand verifies that the historical pricing repricing
+// guidance in deploy/dataform/README.md includes an actual `dataform run`
+// invocation targeting only the full `otel_marts` tag with a valid ISO-8601 UTC
+// `--vars=run_timestamp=...` override (matching the documented `window_start`)
+// and without `--full-refresh`, `--actions`, or unknown/filtering flags.
+func dfxCheckRepricingCommand(p *dashProblems, text string, lookback int) {
+	loc := dfxRepricingHeadingRE.FindStringIndex(text)
+	if loc == nil {
+		p.addf("%s: missing **Editing historical pricing rows.** section", dfxDoc)
+		return
+	}
+	section := text[loc[0]:]
+	if endLoc := dfxRepricingEndRE.FindStringIndex(section[loc[1]-loc[0]:]); endLoc != nil {
+		section = section[:(loc[1]-loc[0])+endLoc[0]]
+	}
+
+	squashedSection := dashSquash(section)
+	foundCmds := 0
+	for _, stmt := range dfxRepricingStatements(section) {
+		words := splitQuickstartShellWords(stmt)
+		runArgs, ok := dfxFindDataformRunArgs(words)
+		if !ok {
+			continue
+		}
+		foundCmds++
+		dfxValidateRepricingInvocation(p, stmt, runArgs, squashedSection, lookback)
+	}
+	if foundCmds == 0 {
+		p.addf("%s: repricing section missing example `dataform run --tags %s --vars=run_timestamp=...` command", dfxDoc, dfxTag)
+	}
+}
+
+func dfxValidateRepricingInvocation(p *dashProblems, stmt string, args []string, squashedSection string, lookback int) {
+	tags := map[string]bool{}
+	vars := map[string]string{}
+	varsFlags := 0
+	hasFullRefresh := false
+	hasActions := false
+
+	normFlag := func(raw string) string {
+		s := strings.ToLower(strings.TrimLeft(raw, "-"))
+		s = strings.ReplaceAll(s, "-", "")
+		s = strings.ReplaceAll(s, "_", "")
+		return s
+	}
+
+	parseCSV := func(val string, out map[string]bool) bool {
+		added := false
+		for _, part := range strings.Split(val, ",") {
+			if t := strings.TrimSpace(part); t != "" {
+				out[t] = true
+				added = true
+			}
+		}
+		return added
+	}
+
+	parseVars := func(val string, out map[string]string) bool {
+		if strings.TrimSpace(val) == "" {
+			return false
+		}
+		for _, part := range strings.Split(val, ",") {
+			k, v, ok := strings.Cut(part, "=")
+			if !ok || strings.TrimSpace(k) == "" || strings.TrimSpace(v) == "" {
+				return false
+			}
+			out[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+		return true
+	}
+
+	consumeValue := func(flagLabel, valPart string, hasEq bool, i *int) (string, bool) {
+		if hasEq {
+			return valPart, true
+		}
+		if *i+1 >= len(args) || strings.HasPrefix(args[*i+1], "-") {
+			p.addf("%s: repricing dataform run flag %s is missing its value: %s", dfxDoc, flagLabel, stmt)
+			return "", false
+		}
+		*i++
+		return args[*i], true
+	}
+
+	for i := 0; i < len(args); i++ {
+		w := args[i]
+		if w == "--" {
+			p.addf("%s: repricing dataform run command must not use -- argument separator: %s", dfxDoc, stmt)
+			continue
+		}
+		if !strings.HasPrefix(w, "-") || w == "-" {
+			p.addf("%s: repricing dataform run command has unexpected positional argument %q: %s", dfxDoc, w, stmt)
+			continue
+		}
+		flagPart, valPart, hasEq := strings.Cut(w, "=")
+		switch normFlag(flagPart) {
+		case "fullrefresh":
+			hasFullRefresh = true
+		case "action", "actions":
+			hasActions = true
+			if !hasEq && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+			}
+		case "tag", "tags":
+			val, ok := consumeValue(flagPart, valPart, hasEq, &i)
+			if ok && !parseCSV(val, tags) {
+				p.addf("%s: repricing dataform run flag %s has empty tag list: %s", dfxDoc, flagPart, stmt)
+			}
+		case "vars":
+			varsFlags++
+			val, ok := consumeValue(flagPart, valPart, hasEq, &i)
+			if ok && !parseVars(val, vars) {
+				p.addf("%s: repricing dataform run flag %s must contain non-empty key=value entries: %s", dfxDoc, flagPart, stmt)
+			}
+		case "projectdir", "credentials":
+			_, _ = consumeValue(flagPart, valPart, hasEq, &i)
+		default:
+			p.addf("%s: repricing dataform run command uses disallowed flag %q: %s", dfxDoc, flagPart, stmt)
+		}
+	}
+
+	if hasFullRefresh {
+		p.addf("%s: repricing dataform run command must not pass --full-refresh: %s", dfxDoc, stmt)
+	}
+	if hasActions {
+		p.addf("%s: repricing dataform run command must run the full %s tag without --actions: %s", dfxDoc, dfxTag, stmt)
+	}
+	if varsFlags > 1 {
+		p.addf("%s: repricing dataform run command must pass a single --vars flag (got %d): %s", dfxDoc, varsFlags, stmt)
+	}
+	if len(tags) != 1 || !tags[dfxTag] {
+		p.addf("%s: repricing dataform run command must pass --tags %s (and no extra tags): %s", dfxDoc, dfxTag, stmt)
+	}
+	runTS, hasRunTS := vars["run_timestamp"]
+	if !hasRunTS || runTS == "" {
+		p.addf("%s: repricing dataform run command missing --vars=run_timestamp=<ISO-8601 UTC>: %s", dfxDoc, stmt)
+		return
+	}
+	if !dfxRunTimestampUTCRE.MatchString(runTS) {
+		p.addf("%s: repricing dataform run command --vars=run_timestamp=%q must be a valid ISO-8601 UTC timestamp: %s", dfxDoc, runTS, stmt)
+		return
+	}
+	parsed, err := time.Parse(time.RFC3339, runTS)
+	if err != nil {
+		p.addf("%s: repricing dataform run command --vars=run_timestamp=%q is not a valid RFC3339 timestamp (%v): %s", dfxDoc, runTS, err, stmt)
+		return
+	}
+	wantWindow := parsed.UTC().Truncate(time.Hour).Add(-time.Duration(lookback) * time.Hour).Format("2006-01-02 15:04:05+00")
+	if !strings.Contains(squashedSection, "window_start = "+wantWindow) {
+		p.addf("%s: repricing section must document window_start = %s matching --vars=run_timestamp=%s with %dh lookback", dfxDoc, wantWindow, runTS, lookback)
+	}
 }
 
 // dfxSquashSQLComments strips leading SQL comment markers per line and
@@ -4659,6 +4980,22 @@ var dfxMutations = []dfxMutation{
 		edit: dfxReplaceProse("Editing historical pricing rows in `dim_gen_ai_model_pricing` therefore updates only those recent hours on a normal run.", "Editing historical pricing rows updates all hours automatically."), want: "Editing historical pricing rows in `dim_gen_ai_model_pricing` therefore updates only those recent hours on a normal run."},
 	{area: "docs", name: "pricing_repricing_run_timestamp_omitted", file: dfxDoc,
 		edit: dfxReplaceProse("To reprice older hours still inside raw span retention without running a destructive `--full-refresh`", "To reprice older hours, run a full refresh instead of a destructive `--full-refresh`"), want: "To reprice older hours still inside raw span retention without running a destructive `--full-refresh`, run the full `otel_marts` DAG with `vars.run_timestamp` set to the target start hour plus the 3-hour lookback"},
+	{area: "docs", name: "pricing_repricing_run_timestamp_flag_dropped", file: dfxDoc,
+		edit: dfxReplaceProse("`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z`", "`dataform run --tags otel_marts`"), want: "repricing dataform run command missing --vars=run_timestamp=<ISO-8601 UTC>"},
+	{area: "docs", name: "pricing_repricing_swapped_for_full_refresh", file: dfxDoc,
+		edit: dfxReplaceProse("`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z`", "`dataform run --tags otel_marts --full-refresh`"), want: "repricing dataform run command must not pass --full-refresh"},
+	{area: "docs", name: "pricing_repricing_adds_full_refresh_alongside_run_timestamp", file: dfxDoc,
+		edit: dfxReplaceProse("`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z`", "`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z --full-refresh`"), want: "repricing dataform run command must not pass --full-refresh"},
+	{area: "docs", name: "pricing_repricing_wrong_tag_single_mart", file: dfxDoc,
+		edit: dfxReplaceProse("`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z`", "`dataform run --actions m_gen_ai_model_costs_hourly --vars=run_timestamp=2026-01-14T15:00:00Z`"), want: "repricing dataform run command must run the full otel_marts tag without --actions"},
+	{area: "docs", name: "pricing_repricing_wrong_tag_logs", file: dfxDoc,
+		edit: dfxReplaceProse("`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z`", "`dataform run --tags otel_log_marts --vars=run_timestamp=2026-01-14T15:00:00Z`"), want: "repricing dataform run command must pass --tags otel_marts"},
+	{area: "docs", name: "pricing_repricing_invalid_run_timestamp", file: dfxDoc,
+		edit: dfxReplaceProse("`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z`", "`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00+05:30`"), want: "must be a valid ISO-8601 UTC timestamp"},
+	{area: "docs", name: "pricing_repricing_window_math_mismatch", file: dfxDoc,
+		edit: dfxReplaceProse("`window_start = 2026-01-14 12:00:00+00`", "`window_start = 2026-01-14 11:00:00+00`"), want: "repricing section must document window_start = 2026-01-14 12:00:00+00"},
+	{area: "docs", name: "pricing_repricing_example_command_removed", file: dfxDoc,
+		edit: dfxReplaceProse("(for example, `dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` sets `window_start = 2026-01-14 12:00:00+00` via `stg_run_window`)", "(see Dataform CLI docs for syntax)"), want: "repricing section missing example `dataform run --tags otel_marts --vars=run_timestamp=...` command"},
 	{area: "docs", name: "pricing_repricing_unbounded_window_caveat_omitted", file: dfxDoc,
 		edit: dfxReplaceProse("with no `window_end` upper bound", "over only the chosen hour"), want: "Because `stg_run_window` sets only `window_start` with no `window_end` upper bound, every mart recomputes `[window_start, now)` from raw spans; run the full `otel_marts` tag rather than `m_gen_ai_model_costs_hourly` alone so `m_gen_ai_agent_trajectory` commits `stg_run_window.is_committed = TRUE`"},
 	{area: "docs", name: "pricing_repricing_commit_dag_omitted", file: dfxDoc,
@@ -4743,14 +5080,18 @@ var dfxMutations = []dfxMutation{
 		edit: dfxReplaceProse("keeping `DATE(window_start)` intact through `02:59 UTC` (plus DAG execution time) requires more than 26 hours of raw span retention", "keeping `DATE(window_start)` intact through `02:59 UTC` requires 24 hours of raw span retention"), want: "requires more than 26 hours of raw span retention"},
 	{area: "docs", name: "upgrade_off_by_one_retention_bound_reintroduced", file: dfxDoc,
 		edit: dfxReplaceProse("keeping `DATE(window_start)` intact through `02:59 UTC` (plus DAG execution time) requires more than 26 hours of raw span retention", "keeping `DATE(window_start)` intact through `03:59 UTC` requires at least 28 hours of raw span retention"), want: "still contains off-by-one UTC retention bound"},
+	{area: "docs", name: "upgrade_expiration_default_zero_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("(leave the default `spans_partition_expiration_days = 0` for no expiration, or set `spans_partition_expiration_days >= 2` if expiration is enabled)", "(`spans_partition_expiration_days >= 2`)"), want: "leave the default `spans_partition_expiration_days = 0` for no expiration, or set `spans_partition_expiration_days >= 2` if expiration is enabled"},
 	{area: "docs", name: "full_refresh_log_rollup_var_omitted", file: dfxDoc,
 		edit: dfxReplaceProse("`dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true --full-refresh`", "`dataform run --tags otel_log_marts --full-refresh`"), want: "lacks \"For the opt-in log rollup (disabled by default), running `dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true --full-refresh`"},
 	{area: "docs", name: "full_refresh_backfill_unqualified_reintroduced", file: dfxDoc,
 		edit: dfxReplaceProse("followed by a normal incremental run. Apply the raw retention check", "followed by a normal incremental run (or run a targeted backfill). Apply the raw retention check"), want: "still recommends an unqualified backfill to preserve expired history"},
 	{area: "docs", name: "full_refresh_ordinary_run_retention_omitted", file: dfxDoc,
 		edit: dfxReplaceProse("Apply the raw retention check to every post-migration run (both that first ordinary incremental run and any targeted", "Apply the raw retention check to any targeted"), want: "lacks \"Apply the raw retention check to every post-migration run (both that first ordinary incremental run"},
+	{area: "docs", name: "full_refresh_logs_run_window_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("verify `stg_run_window` (or `stg_logs_run_window` for the opt-in log rollup) has no uncommitted", "verify `stg_run_window` has no uncommitted"), want: "verify `stg_run_window` (or `stg_logs_run_window` for the opt-in log rollup) has no uncommitted"},
 	{area: "docs", name: "full_refresh_ordinary_run_26h_example_omitted", file: dfxDoc,
-		edit: dfxReplaceProse("keeping `DATE(window_start)` intact through `02:59 UTC`, plus DAG execution time, requires more than 26 hours of raw retention, or `spans_partition_expiration_days >= 2`", "keeping `DATE(window_start)` intact through `02:59 UTC` requires 24 hours of raw retention, or `spans_partition_expiration_days >= 1`"), want: "keeping `DATE(window_start)` intact through `02:59 UTC`, plus DAG execution time, requires more than 26 hours of raw retention"},
+		edit: dfxReplaceProse("keeping `DATE(window_start)` intact through `02:59 UTC`, plus DAG execution time, requires more than 26 hours of raw retention: leave the default `spans_partition_expiration_days = 0` for no expiration, or set `spans_partition_expiration_days >= 2` if expiration is enabled", "keeping `DATE(window_start)` intact through `02:59 UTC` requires 24 hours of raw retention, or `spans_partition_expiration_days >= 1`"), want: "keeping `DATE(window_start)` intact through `02:59 UTC`, plus DAG execution time, requires more than 26 hours of raw retention"},
 	{area: "docs", name: "full_refresh_clustering_in_place_omitted", file: dfxDoc,
 		edit: dfxReplaceProse("**Clustering changes** can be applied in place via `bq update --clustering_fields=col1,col2 project:dataset.table` or the BigQuery `tables.update` / `tables.patch` API", "**Clustering changes** require `--full-refresh`"), want: "lacks \"**Clustering changes** can be applied in place via `bq update --clustering_fields=col1,col2 project:dataset.table`"},
 	{area: "docs", name: "full_refresh_invalid_alter_table_clustering_reintroduced", file: dfxDoc,
@@ -4768,7 +5109,7 @@ var dfxMutations = []dfxMutation{
 	{area: "docs", name: "costs_mart_26h_retention_comment_omitted", file: dfxFCosts,
 		edit: dfxReplaceProse("the entire first UTC date DATE(window_start) (deleted by m_gen_ai_sessions_daily) fully inside raw retention (more than 26h", "window_start fully inside raw retention (24h"), want: "lacks \"Every post-migration run (including the first ordinary incremental run"},
 	{area: "docs", name: "costs_mart_off_by_one_retention_bound_reintroduced", file: dfxFCosts,
-		edit: dfxReplaceProse("more than 26h / spans_partition_expiration_days >= 2 so a 02:05 UTC run during 00:00..02:59 UTC", "at least 28h / spans_partition_expiration_days >= 2 so a 02:05 UTC run during 00:00..03:59 UTC"), want: "still contains off-by-one UTC retention bound"},
+		edit: dfxReplaceProse("more than 26h; leave the default spans_partition_expiration_days = 0 for no expiration, or set spans_partition_expiration_days >= 2 if expiration is enabled, so a 02:05 UTC run during 00:00..02:59 UTC", "at least 28h / spans_partition_expiration_days >= 2 so a 02:05 UTC run during 00:00..03:59 UTC"), want: "still contains off-by-one UTC retention bound"},
 }
 
 // TestDataformMutationResistsCommentReflow verifies that aggressively wrapping
@@ -4826,9 +5167,21 @@ func TestDataformMutationResistsCommentReflow(t *testing.T) {
 	reflowMarkdownParagraphs := func(src string, anchors []string, width int) string {
 		out := src
 		for _, anchor := range anchors {
-			idx := strings.Index(out, anchor)
-			if idx < 0 {
+			words := strings.Fields(anchor)
+			parts := make([]string, len(words))
+			for i, w := range words {
+				parts[i] = regexp.QuoteMeta(w)
+			}
+			re := regexp.MustCompile(strings.Join(parts, `\s+`))
+			loc := re.FindStringIndex(out)
+			if loc == nil {
 				t.Fatalf("reflow setup failed: missing anchor %q", anchor)
+			}
+			idx := loc[0]
+			if nl := strings.LastIndexByte(out[:idx], '\n'); nl >= 0 {
+				idx = nl + 1
+			} else {
+				idx = 0
 			}
 			end := len(out) - idx
 			for _, sep := range []string{"\n\n", "\n- "} {
@@ -4843,6 +5196,20 @@ func TestDataformMutationResistsCommentReflow(t *testing.T) {
 	}
 
 	files := dashLoadFileSet(t)
+	// Verify reflow setup itself tolerates pre-wrapped anchor lines without
+	// depending on single-line formatting of the shipped README.
+	preWrappedDoc, err := dfxReplaceProse(
+		"For schema upgrades that must keep long-term expired history",
+		"For schema upgrades that must\nkeep\nlong-term expired history",
+	)(files[dfxDoc])
+	if err != nil {
+		t.Fatalf("pre-wrap check failed to locate schema-upgrade anchor: %v", err)
+	}
+	preWrappedFiles := files.clone()
+	preWrappedFiles[dfxDoc] = reflowMarkdownParagraphs(preWrappedDoc, []string{"For schema upgrades that must keep long-term expired history"}, 36)
+	if problems := dfxValidateDocs(preWrappedFiles); len(problems) > 0 {
+		t.Fatalf("pre-wrapped reflowed docs unexpectedly failed dfxValidateDocs: %v", problems)
+	}
 	reflowed := files.clone()
 	reflowed[dfxFCosts] = reflowSQLComments(reflowed[dfxFCosts], 34)
 	reflowed[dfxFRunWindow] = reflowSQLComments(reflowed[dfxFRunWindow], 34)
@@ -4890,6 +5257,136 @@ func TestDataformMutationResistsCommentReflow(t *testing.T) {
 	}
 	if tested < 20 {
 		t.Fatalf("expected >= 20 reflowed docs mutations tested, got %d", tested)
+	}
+}
+
+func TestDataformRepricingCommandGuards(t *testing.T) {
+	base := "**Editing historical pricing rows.** Reprice with " +
+		"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+		"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+		"**Upgrading an existing deployment.** Run `dataform run --tags otel_marts --full-refresh` once.\n"
+
+	check := func(md string) []string {
+		var p dashProblems
+		dfxCheckRepricingCommand(&p, md, 3)
+		return p
+	}
+	if probs := check(base); len(probs) != 0 {
+		t.Fatalf("base repricing doc failed: %v", probs)
+	}
+
+	acceptCases := []struct {
+		name string
+		md   string
+	}{
+		{
+			name: "soft_wrapped_inline_bold_does_not_truncate_section",
+			md: "**Editing historical pricing rows.** Do\n**not** drop history; run " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"### Upgrading an existing deployment\nRun `dataform run --tags otel_marts --full-refresh` once.\n",
+		},
+		{
+			name: "indented_fenced_block_with_project_dir",
+			md: "**Editing historical pricing rows.** Example (`window_start = 2026-01-14 12:00:00+00`):\n\n" +
+				"    ```bash\n" +
+				"    dataform run --project-dir deploy/dataform --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z\n" +
+				"    ```\n\n" +
+				"**Upgrading an existing deployment.** Run `dataform run --tags otel_marts --full-refresh` once.\n",
+		},
+	}
+	for _, tc := range acceptCases {
+		t.Run("accepts_"+tc.name, func(t *testing.T) {
+			if probs := check(tc.md); len(probs) != 0 {
+				t.Fatalf("expected 0 problems, got %v", probs)
+			}
+		})
+	}
+
+	rejectCases := []struct {
+		name    string
+		md      string
+		wantSub string
+	}{
+		{
+			name:    "vars_swallowing_full_refresh",
+			md:      strings.Replace(base, "--vars=run_timestamp=2026-01-14T15:00:00Z", "--vars --full-refresh --vars=run_timestamp=2026-01-14T15:00:00Z", 1),
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name:    "tags_swallowing_full_refresh",
+			md:      strings.Replace(base, "--tags otel_marts", "--tags --full-refresh --tags otel_marts", 1),
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name:    "extra_tag_otel_log_marts",
+			md:      strings.Replace(base, "--tags otel_marts", "--tags otel_marts,otel_log_marts", 1),
+			wantSub: "and no extra tags",
+		},
+		{
+			name:    "camelcase_fullRefresh",
+			md:      strings.Replace(base, "--vars=run_timestamp=2026-01-14T15:00:00Z", "--vars=run_timestamp=2026-01-14T15:00:00Z --fullRefresh", 1),
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name:    "singular_action_flag",
+			md:      strings.Replace(base, "--vars=run_timestamp=2026-01-14T15:00:00Z", "--action m_gen_ai_model_costs_hourly --vars=run_timestamp=2026-01-14T15:00:00Z", 1),
+			wantSub: "without --actions",
+		},
+		{
+			name:    "disallowed_dry_run_flag",
+			md:      strings.Replace(base, "--vars=run_timestamp=2026-01-14T15:00:00Z", "--dry-run --vars=run_timestamp=2026-01-14T15:00:00Z", 1),
+			wantSub: `uses disallowed flag "--dry-run"`,
+		},
+		{
+			name:    "double_dash_hiding_full_refresh",
+			md:      strings.Replace(base, "--vars=run_timestamp=2026-01-14T15:00:00Z", "--vars=run_timestamp=2026-01-14T15:00:00Z -- --full-refresh", 1),
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name:    "duplicate_vars_flags",
+			md:      strings.Replace(base, "--vars=run_timestamp=2026-01-14T15:00:00Z", "--vars=run_timestamp=2026-01-14T15:00:00Z --vars=source_dataset=otel", 1),
+			wantSub: "must pass a single --vars flag",
+		},
+		{
+			name:    "malformed_vars_entry_without_equals",
+			md:      strings.Replace(base, "--vars=run_timestamp=2026-01-14T15:00:00Z", "--vars=run_timestamp=2026-01-14T15:00:00Z,bogus", 1),
+			wantSub: "must contain non-empty key=value entries",
+		},
+		{
+			name: "second_broken_command_with_global_flag_and_4_backtick_fence",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n" +
+				"**Note:** avoid this:\n" +
+				"    ````console\n" +
+				"    dataform --project-dir=. run --tags otel_marts --full-refresh\n" +
+				"    ````\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "npx_package_dataform_cli_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`npx -p @dataform/cli dataform run --tags otel_marts --full-refresh` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "multiline_inline_comment_then_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`# note\ndataform run --tags otel_marts --full-refresh` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n",
+			wantSub: "must not pass --full-refresh",
+		},
+	}
+	for _, tc := range rejectCases {
+		t.Run("rejects_"+tc.name, func(t *testing.T) {
+			probs := check(tc.md)
+			if !containsText(probs, tc.wantSub) {
+				t.Fatalf("dfxCheckRepricingCommand() = %v, want substring %q", probs, tc.wantSub)
+			}
+		})
 	}
 }
 

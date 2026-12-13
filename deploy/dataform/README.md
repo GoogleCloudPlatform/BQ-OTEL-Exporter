@@ -387,8 +387,9 @@ ordinary incremental run (such as `02:05 UTC`, which sets `window_start` to
 `23:00 UTC` of the previous UTC day `D-1`) wipes `D-1` sessions whose spans
 sat in expired `00:00..01:59 UTC` raw hourly partitions under 1-day (`24h`)
 retention; keeping `DATE(window_start)` intact through `02:59 UTC` (plus DAG
-execution time) requires more than 26 hours of raw span retention
-(`spans_partition_expiration_days >= 2`).
+execution time) requires more than 26 hours of raw span retention (leave the
+default `spans_partition_expiration_days = 0` for no expiration, or set
+`spans_partition_expiration_days >= 2` if expiration is enabled).
 Reaching past the earliest surviving raw hour deletes mart hours between
 `window_start` and that first surviving hour, and reaching a partly expired
 oldest day wipes sessions from that UTC date's expired earlier hours.
@@ -553,20 +554,22 @@ add nullable columns in place with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`
 followed by a normal incremental run. Apply the raw retention check to every
 post-migration run (both that first ordinary incremental run and any targeted
 `--vars=run_timestamp=...` or widened-lookback re-run; see
-[When to run](#when-to-run)): verify `stg_run_window` has no uncommitted
-`is_committed = FALSE` row from an earlier failed run or failed full refresh,
-and keep both the resulting `window_start` (after subtracting the lookback) and,
-for `otel_marts`, the entire first UTC date `DATE(window_start)` deleted by
-`m_gen_ai_sessions_daily` fully inside raw retention so neither hourly marts
-nor partly expired oldest session days lose history. During `00:00..02:59 UTC`,
-`window_start` falls on the previous UTC day `D-1`, so an ordinary incremental
-run at `02:05 UTC` reads raw spans from `23:00 UTC` on `D-1` while
-`m_gen_ai_sessions_daily` deletes and recomputes all of `D-1` from `00:00 UTC`;
-with `spans_partition_expiration_days = 1` (`24h`), sessions whose only spans
-sat in expired `00:00..01:59 UTC` partitions are dropped (keeping
-`DATE(window_start)` intact through `02:59 UTC`, plus DAG execution time,
-requires more than 26 hours of raw retention, or
-`spans_partition_expiration_days >= 2`).
+[When to run](#when-to-run)): verify `stg_run_window` (or `stg_logs_run_window`
+for the opt-in log rollup) has no uncommitted `is_committed = FALSE` row from an
+earlier failed run or failed full refresh, and keep both the resulting
+`window_start` (after subtracting the lookback) and, for `otel_marts`, the
+entire first UTC date `DATE(window_start)` deleted by `m_gen_ai_sessions_daily`
+fully inside raw retention so neither hourly marts nor partly expired oldest
+session days lose history. During `00:00..02:59 UTC`, `window_start` falls on
+the previous UTC day `D-1`, so an ordinary incremental run at `02:05 UTC` reads
+raw spans from `23:00 UTC` on `D-1` while `m_gen_ai_sessions_daily` deletes and
+recomputes all of `D-1` from `00:00 UTC`; with
+`spans_partition_expiration_days = 1` (`24h`), sessions whose only spans sat in
+expired `00:00..01:59 UTC` partitions are dropped (keeping `DATE(window_start)`
+intact through `02:59 UTC`, plus DAG execution time, requires more than 26 hours
+of raw retention: leave the default `spans_partition_expiration_days = 0` for no
+expiration, or set `spans_partition_expiration_days >= 2` if expiration is
+enabled).
 
 Other structural changes follow BigQuery table rules rather than
 `--full-refresh` (incremental runs execute `DELETE` + `INSERT` within the
