@@ -7453,9 +7453,22 @@ func TestWriterCloseContext(t *testing.T) {
 		errSlot0 := errors.New("slot 0 close failed")
 		errSlot2 := errors.New("slot 2 close failed")
 
-		releaseSlot0 := make(chan struct{})
-		alreadyReleased := make(chan struct{})
-		close(alreadyReleased)
+		releaseSlots := [3]chan struct{}{
+			make(chan struct{}),
+			make(chan struct{}),
+			make(chan struct{}),
+		}
+		var releaseOnce [3]sync.Once
+		releaseSlot := func(idx int) {
+			releaseOnce[idx].Do(func() {
+				close(releaseSlots[idx])
+			})
+		}
+		t.Cleanup(func() {
+			for i := range releaseSlots {
+				releaseSlot(i)
+			}
+		})
 
 		streams := make([]*blockingCloseStream, 3)
 		var nextIdx atomic.Int32
@@ -7473,11 +7486,9 @@ func TestWriterCloseContext(t *testing.T) {
 				if idx >= len(streams) {
 					return nil, fmt.Errorf("unexpected stream index %d", idx)
 				}
-				release := alreadyReleased
 				var closeErr error
 				switch idx {
 				case 0:
-					release = releaseSlot0
 					closeErr = errSlot0
 				case 2:
 					closeErr = errSlot2
@@ -7485,7 +7496,7 @@ func TestWriterCloseContext(t *testing.T) {
 				st := &blockingCloseStream{
 					lifecycleCtx: ctx,
 					closeEntered: make(chan struct{}),
-					releaseClose: release,
+					releaseClose: releaseSlots[idx],
 					closeExited:  make(chan struct{}),
 					closeErr:     closeErr,
 				}
@@ -7504,25 +7515,39 @@ func TestWriterCloseContext(t *testing.T) {
 			t.Fatalf("opened %d streams, want 3", got)
 		}
 
-		closeCtx, closeCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		defer closeCancel()
 		start := time.Now()
-		err := w.CloseContext(closeCtx)
-		elapsed := time.Since(start)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("CloseContext(100ms) = %v, want context.DeadlineExceeded", err)
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- w.CloseContext(closeCtx)
+		}()
+
+		// Wait for ALL three slots to enter stream.Close() before releasing any
+		// of them. A serial teardown in either order (0,1,2 or 2,1,0) deadlocks
+		// at this barrier and fails.
+		for idx, st := range streams {
+			select {
+			case <-st.closeEntered:
+			case <-time.After(time.Second):
+				t.Fatalf("slot %d stream.Close() did not enter concurrently while all slots were gated", idx)
+			}
 		}
-		if elapsed > 2*time.Second {
-			t.Fatalf("CloseContext(100ms) took %v, expected prompt return near 100ms", elapsed)
+		for idx, st := range streams {
+			select {
+			case <-st.closeExited:
+				t.Fatalf("slot %d stream.Close() exited before its release gate opened", idx)
+			default:
+			}
+			if !st.lifecycleSeen.Load() {
+				t.Fatalf("slot %d lifecycle context was not canceled before stream.Close()", idx)
+			}
 		}
 
-		// Slot 0 must have entered Close, and slots 1 and 2 must have completed
-		// Close concurrently without waiting for slot 0 to unblock.
-		select {
-		case <-streams[0].closeEntered:
-		case <-time.After(time.Second):
-			t.Fatal("slot 0 stream.Close() was not started")
-		}
+		// Release slots 1 and 2 while slot 0 stays blocked, proving healthy slots
+		// complete concurrently while slot 0 remains stalled.
+		releaseSlot(1)
+		releaseSlot(2)
 		for _, idx := range []int{1, 2} {
 			select {
 			case <-streams[idx].closeExited:
@@ -7530,15 +7555,19 @@ func TestWriterCloseContext(t *testing.T) {
 				t.Fatalf("slot %d stream.Close() did not complete concurrently while slot 0 was blocked", idx)
 			}
 		}
-		for idx, st := range streams {
-			if !st.lifecycleSeen.Load() {
-				t.Fatalf("slot %d lifecycle context was not canceled before stream.Close()", idx)
-			}
+
+		err := <-closeDone
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("CloseContext(200ms) = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("CloseContext(200ms) took %v, expected prompt return near 200ms", elapsed)
 		}
 
 		// Unblock slot 0 and verify deterministic fixed slot error ordering
 		// (slot 0 before slot 2, even though slot 2 returned before slot 0).
-		close(releaseSlot0)
+		releaseSlot(0)
 		joinedErr := w.Close()
 		if !errors.Is(joinedErr, errSlot0) || !errors.Is(joinedErr, errSlot2) {
 			t.Fatalf("follow-up Close() = %v, want both %v and %v", joinedErr, errSlot0, errSlot2)
