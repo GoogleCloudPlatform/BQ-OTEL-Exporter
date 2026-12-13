@@ -331,16 +331,31 @@ operators with cache-write surcharges can extend the pricing table and cost
 query in their repository.
 
 **Editing historical pricing rows.** Incremental runs only recompute hours
-inside the 3-hour incremental lookback window (`usage_hour >= window_start`).
-Editing historical pricing rows in `dim_gen_ai_model_pricing` therefore updates
-only those recent hours until you run a full refresh
-(`dataform run --tags otel_marts --full-refresh`).
+from `window_start` onward (`usage_hour >= window_start`, using the 3-hour
+lookback on normal scheduled runs). Editing historical pricing rows in
+`dim_gen_ai_model_pricing` therefore updates only those recent hours on a normal
+run. To reprice older hours still inside raw span retention without running a
+destructive `--full-refresh`, run the full `otel_marts` DAG with
+`vars.run_timestamp` set to the target start hour plus the 3-hour lookback (for
+example, `dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z`
+sets `window_start = 2026-01-14 12:00:00+00` via `stg_run_window`). Because
+`stg_run_window` sets only `window_start` with no `window_end` upper bound,
+every mart recomputes `[window_start, now)` from raw spans; run the full
+`otel_marts` tag rather than `m_gen_ai_model_costs_hourly` alone so
+`m_gen_ai_agent_trajectory` commits `stg_run_window.is_committed = TRUE` and
+does not leave the backdated `window_start` uncommitted for the next scheduled
+run. Confirm `stg_run_window` has no older uncommitted `is_committed = FALSE`
+row, and keep both `window_start` and the entire first UTC date
+`DATE(window_start)` (deleted by `m_gen_ai_sessions_daily`) inside raw
+retention; hours older than raw retention cannot be repriced from raw spans,
+and `--full-refresh` drops all expired mart history.
 
-**Upgrading an existing deployment.** Because an incremental run only inserts
-rows, existing unprotected deployments upgrading `m_gen_ai_model_costs_hourly`
-should run `dataform run --tags otel_marts --full-refresh` once so BigQuery adds
-the four `estimated_*_cost_usd` columns before incremental runs resume, unless
-you need to preserve expired mart history. If `m_gen_ai_model_costs_hourly` sets
+**Upgrading an existing deployment.** Because an incremental run deletes and
+re-inserts the active window without altering the existing table schema,
+existing unprotected deployments upgrading `m_gen_ai_model_costs_hourly` should
+run `dataform run --tags otel_marts --full-refresh` once so BigQuery adds the
+four `estimated_*_cost_usd` columns before incremental runs resume, unless you
+need to preserve expired mart history. If `m_gen_ai_model_costs_hourly` sets
 `protected: true`, Dataform keeps it on the incremental path on `--full-refresh`
 and leaves its existing schema unchanged, so the four cost columns are never
 added by a full refresh; protected cost tables must add the four nullable
@@ -357,15 +372,27 @@ re-inserts hours still present in the raw source (see
 that must preserve expired history (or upgrade a `protected: true` cost table)
 should therefore add the four nullable `NUMERIC` columns in place with
 `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` and then run a normal incremental
-run (historical rows keep `NULL` costs). Only use a targeted backfill
-(`--vars=run_timestamp=...` or a temporarily widened lookback; see
-[When to run](#when-to-run)) when the resulting `window_start` (after
-subtracting the lookback) and, because `otel_marts` also runs
-`m_gen_ai_sessions_daily`, the entire first UTC date `DATE(window_start)` sit
-fully inside raw retention; reaching past the earliest surviving raw hour
-deletes mart hours between `window_start` and that first surviving hour, and
-reaching a partly expired oldest day wipes sessions from that UTC date's
-expired earlier hours.
+run (historical rows keep `NULL` costs). Apply the raw retention check to every
+post-migration run (including the first ordinary incremental run after the
+schema upgrade as well as any targeted `--vars=run_timestamp=...` or
+widened-lookback re-run): first confirm `stg_run_window` has no uncommitted
+`is_committed = FALSE` row from a prior failed run or failed full refresh
+(which widens `window_start` via `prev_window_start`, potentially back to
+`1970-01-01`), and keep both the resulting `window_start` (after subtracting
+the lookback) and, because `otel_marts` also runs `m_gen_ai_sessions_daily`,
+the entire first UTC date `DATE(window_start)` fully inside raw retention.
+Because `m_gen_ai_sessions_daily` deletes and recomputes whole UTC dates from
+`00:00 UTC`, during the first 3 hours of a UTC day (`00:00..02:59 UTC`) an
+ordinary incremental run (such as `02:05 UTC`, which sets `window_start` to
+`23:00 UTC` of the previous UTC day `D-1`) wipes `D-1` sessions whose spans
+sat in expired `00:00..01:59 UTC` raw hourly partitions under 1-day (`24h`)
+retention; keeping `DATE(window_start)` intact through `02:59 UTC` (plus DAG
+execution time) requires more than 26 hours of raw span retention (leave the
+default `spans_partition_expiration_days = 0` for no expiration, or set
+`spans_partition_expiration_days >= 2` if expiration is enabled).
+Reaching past the earliest surviving raw hour deletes mart hours between
+`window_start` and that first surviving hour, and reaching a partly expired
+oldest day wipes sessions from that UTC date's expired earlier hours.
 
 ## Parity with the views
 
@@ -524,15 +551,43 @@ hours still present in raw `otel_logs`, even if `protected: true` is set.
 For schema upgrades that must keep long-term expired history (or any
 `protected: true` table, which keeps its existing schema on `--full-refresh`),
 add nullable columns in place with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`
-followed by a normal incremental run. If you follow up with a targeted backfill
-(`--vars=run_timestamp=...` or a temporarily widened lookback as described in
-[When to run](#when-to-run)), keep the resulting `window_start` (after
-subtracting the lookback) and, for `otel_marts`, the entire first UTC date
-`DATE(window_start)` deleted by `m_gen_ai_sessions_daily` fully inside raw
-retention so neither hourly marts nor partly expired oldest session days lose
-history. Other structural changes (partitioning or clustering) require
-recreating the table or a full refresh, because an incremental run only inserts
-rows.
+followed by a normal incremental run. Apply the raw retention check to every
+post-migration run (both that first ordinary incremental run and any targeted
+`--vars=run_timestamp=...` or widened-lookback re-run; see
+[When to run](#when-to-run)): verify `stg_run_window` (or `stg_logs_run_window`
+for the opt-in log rollup) has no uncommitted `is_committed = FALSE` row from an
+earlier failed run or failed full refresh, and keep both the resulting
+`window_start` (after subtracting the lookback) and, for `otel_marts`, the
+entire first UTC date `DATE(window_start)` deleted by `m_gen_ai_sessions_daily`
+fully inside raw retention so neither hourly marts nor partly expired oldest
+session days lose history. During `00:00..02:59 UTC`, `window_start` falls on
+the previous UTC day `D-1`, so an ordinary incremental run at `02:05 UTC` reads
+raw spans from `23:00 UTC` on `D-1` while `m_gen_ai_sessions_daily` deletes and
+recomputes all of `D-1` from `00:00 UTC`; with
+`spans_partition_expiration_days = 1` (`24h`), sessions whose only spans sat in
+expired `00:00..01:59 UTC` partitions are dropped (keeping `DATE(window_start)`
+intact through `02:59 UTC`, plus DAG execution time, requires more than 26 hours
+of raw retention: leave the default `spans_partition_expiration_days = 0` for no
+expiration, or set `spans_partition_expiration_days >= 2` if expiration is
+enabled).
+
+Other structural changes follow BigQuery table rules rather than
+`--full-refresh` (incremental runs execute `DELETE` + `INSERT` within the
+existing table definition without changing schema, clustering, or
+partitioning):
+
+- **Clustering changes** can be applied in place via
+  `bq update --clustering_fields=col1,col2 project:dataset.table` or the
+  BigQuery `tables.update` / `tables.patch` API (matching how Terraform updates
+  raw-table clustering in `deploy/README.md`), preserving expired mart history,
+  and updating the mart's SQLX `bigquery.clusterBy` config to match (existing
+  rows can be reclustered with `UPDATE ... SET col = col WHERE true` if desired).
+  A tagged `--full-refresh` is unnecessary and drops expired mart history.
+- **Partitioning changes** (changing the partitioning column, granularity, or
+  kind) cannot be applied in place or through `CREATE OR REPLACE TABLE` (so
+  `--full-refresh` fails on an existing table with a different partitioning
+  spec) and instead require creating a new table (or dropping and recreating
+  the table, which drops history no longer in the raw tables).
 
 ## Troubleshooting
 

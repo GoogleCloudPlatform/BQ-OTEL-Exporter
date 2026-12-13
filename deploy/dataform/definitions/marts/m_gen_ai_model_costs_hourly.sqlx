@@ -44,10 +44,17 @@
  * Schema upgrades on a protected: true table (whose schema --full-refresh does
  * not alter) or that must preserve expired history should add columns in place
  * (ALTER TABLE ... ADD COLUMN IF NOT EXISTS) followed by a normal incremental
- * run; any targeted --vars=run_timestamp=... backfill must keep the resulting
- * window_start (after subtracting the lookback) and the entire first UTC date
+ * run. Every post-migration run (including the first ordinary incremental run as
+ * well as any --vars=run_timestamp=... repricing or backfill re-run, which runs
+ * the full otel_marts DAG over [window_start, now) so m_gen_ai_agent_trajectory
+ * commits stg_run_window.is_committed = TRUE) must confirm stg_run_window has no
+ * uncommitted is_committed = FALSE row and keep the resulting window_start
+ * (after subtracting the lookback) and the entire first UTC date
  * DATE(window_start) (deleted by m_gen_ai_sessions_daily) fully inside raw
- * retention.
+ * retention (more than 26h; leave the default spans_partition_expiration_days = 0
+ * for no expiration, or set spans_partition_expiration_days >= 2 if expiration is
+ * enabled, so a 02:05 UTC run during 00:00..02:59 UTC reading 23:00 UTC does not
+ * wipe D-1 sessions from expired 00:00..01:59 UTC raw partitions).
  *
  * Spans that arrive more than 3 hours after the end of their hour are not
  * picked up until a full refresh. Percentiles are per hour, model and agent;
