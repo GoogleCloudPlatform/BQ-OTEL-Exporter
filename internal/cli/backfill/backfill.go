@@ -44,6 +44,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -1303,7 +1305,7 @@ func newGCSStore(ctx context.Context, cfg Config, opts ...option.ClientOption) (
 	base := strings.TrimRight(endpoint, "/")
 	switch {
 	case base == "":
-		base = defaultGCSEndpoint
+		base = defaultGCSBaseURL(allOpts)
 	case !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://"):
 		base = "https://" + base
 	}
@@ -1315,6 +1317,24 @@ func newGCSStore(ctx context.Context, cfg Config, opts ...option.ClientOption) (
 		backoff:    cfg.RetryBackoff,
 		maxBackoff: cfg.RetryMaxBackoff,
 	}, nil
+}
+
+func defaultGCSBaseURL(opts []option.ClientOption) string {
+	var universe string
+	for _, opt := range opts {
+		if rt := reflect.TypeOf(opt); rt != nil && rt.Name() == "withUniverseDomain" {
+			if u := strings.TrimSpace(reflect.ValueOf(opt).String()); u != "" {
+				universe = u
+			}
+		}
+	}
+	if universe == "" {
+		universe = strings.TrimSpace(os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN"))
+	}
+	if universe != "" && !strings.EqualFold(universe, "googleapis.com") {
+		return "https://storage." + strings.ToLower(universe)
+	}
+	return defaultGCSEndpoint
 }
 
 func (s *gcsStore) close() {
