@@ -784,8 +784,9 @@ func TestBenchWriteServerOpenStreamCleanupWatchdogOnPreAssertionAbort(t *testing
 // that extra teardown failures and non-test exits in the watchdog-abort child
 // are rejected by the parent validator: post-cleanup assertion and goroutine
 // leak failures suppress benchPostCleanupOKMarker, while exporter Shutdown
-// errors and cleanup panics (exit code 2) are caught by the forbidden-phrase
-// and exit-code checks even when the marker is present.
+// errors and cleanup panics (exit code 2, even when the parent sets
+// GOTRACEBACK=crash) are caught by the forbidden-phrase and exit-code checks
+// even when the marker is present.
 func TestBenchWriteServerOpenStreamCleanupWatchdogRejectsExtraFailures(t *testing.T) {
 	const wantAbortLine = "acknowledged rows = 1, want 2"
 
@@ -841,8 +842,13 @@ func TestBenchWriteServerOpenStreamCleanupWatchdogRejectsExtraFailures(t *testin
 			},
 		},
 		{
-			name:       "cleanup_panic_exit_2",
-			inject:     "panic",
+			name:   "cleanup_panic_exit_2",
+			inject: "panic",
+			// Set GOTRACEBACK=crash in the parent so that, if it reached the
+			// child, the panic would abort with SIGABRT (exit code -1) instead
+			// of exiting with code 2. runWatchdogAbortSubprocess strips ambient
+			// GOTRACEBACK and forces GOTRACEBACK=single before exec;
+			// TestBuildWatchdogAbortSubprocessEnv pins those env contents.
 			ambientEnv: map[string]string{"GOTRACEBACK": "crash"},
 			wantMarker: true,
 			wantErrSubstrs: []string{
