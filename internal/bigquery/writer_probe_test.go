@@ -311,6 +311,135 @@ func (c *triggeredDeadlineContext) Err() error {
 	return c.err
 }
 
+func resetProbeTimer(timer *time.Timer, d time.Duration) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timer.Reset(d)
+}
+
+func waitForProbePolls(iter int, polls *atomic.Int64, wantPolls int64, failCh <-chan string, timer *time.Timer, timeout time.Duration) error {
+	got := polls.Load()
+	if got >= wantPolls {
+		return nil
+	}
+	resetProbeTimer(timer, timeout)
+	defer timer.Stop()
+	for ; got < wantPolls; got = polls.Load() {
+		select {
+		case msg := <-failCh:
+			return errors.New(msg)
+		default:
+		}
+		select {
+		case msg := <-failCh:
+			return errors.New(msg)
+		case <-timer.C:
+			if got = polls.Load(); got >= wantPolls {
+				return nil
+			}
+			return fmt.Errorf(
+				"iter %d: timed out after %v waiting for readers to poll context: got %d, want >= %d",
+				iter, timeout, got, wantPolls,
+			)
+		default:
+		}
+		runtime.Gosched()
+	}
+	return nil
+}
+
+func TestWaitForProbePolls(t *testing.T) {
+	t.Run("timeout", func(t *testing.T) {
+		timer := time.NewTimer(time.Second)
+		timer.Stop()
+		defer timer.Stop()
+
+		var polls atomic.Int64
+		polls.Store(1)
+		failCh := make(chan string, 1)
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- waitForProbePolls(7, &polls, 3, failCh, timer, 10*time.Millisecond)
+		}()
+
+		outerTimer := time.NewTimer(5 * time.Second)
+		defer outerTimer.Stop()
+
+		var err error
+		select {
+		case err = <-errCh:
+		case <-outerTimer.C:
+			t.Fatal("waitForProbePolls(iter=7, polls=1, wantPolls=3, timeout=10ms) did not return within 5s")
+		}
+		if err == nil {
+			t.Fatal("waitForProbePolls(iter=7, polls=1, wantPolls=3, timeout=10ms) = nil, want timeout error")
+		}
+		got := err.Error()
+		for _, wantSubstr := range []string{"iter 7:", "timed out", "got 1", "want >= 3"} {
+			if !strings.Contains(got, wantSubstr) {
+				t.Errorf("waitForProbePolls(iter=7, polls=1, wantPolls=3, timeout=10ms) error = %q, want substring %q", got, wantSubstr)
+			}
+		}
+	})
+
+	t.Run("reader_failure_precedes_timeout", func(t *testing.T) {
+		timer := time.NewTimer(time.Second)
+		timer.Stop()
+		defer timer.Stop()
+
+		var polls atomic.Int64
+		failCh := make(chan string, 1)
+
+		for i := range 200 {
+			wantMsg := fmt.Sprintf("iter %d: synthetic reader failure", i)
+			failCh <- wantMsg
+			err := waitForProbePolls(i, &polls, 1, failCh, timer, 0)
+			if err == nil || err.Error() != wantMsg {
+				t.Fatalf("round %d: waitForProbePolls(iter=%d, polls=0, wantPolls=1, timeout=0) = %v, want %q", i, i, err, wantMsg)
+			}
+		}
+	})
+
+	t.Run("already_ready", func(t *testing.T) {
+		timer := time.NewTimer(time.Second)
+		timer.Stop()
+		defer timer.Stop()
+
+		var polls atomic.Int64
+		polls.Store(3)
+		failCh := make(chan string, 1)
+
+		if err := waitForProbePolls(10, &polls, 3, failCh, timer, time.Second); err != nil {
+			t.Fatalf("waitForProbePolls(iter=10, polls=3, wantPolls=3, timeout=1s) = %v, want nil", err)
+		}
+	})
+
+	t.Run("stops_timer_on_early_return", func(t *testing.T) {
+		timer := time.NewTimer(time.Second)
+		timer.Stop()
+		defer timer.Stop()
+
+		var polls atomic.Int64
+		polls.Store(1)
+		failCh := make(chan string, 1)
+		const wantMsg = "iter 11: early reader failure"
+		failCh <- wantMsg
+
+		err := waitForProbePolls(11, &polls, 3, failCh, timer, time.Second)
+		if err == nil || err.Error() != wantMsg {
+			t.Fatalf("waitForProbePolls(iter=11, polls=1, wantPolls=3, timeout=1s) = %v, want %q", err, wantMsg)
+		}
+		if timer.Stop() {
+			t.Errorf("timer.Stop() after waitForProbePolls(iter=11, polls=1, wantPolls=3, timeout=1s) early return = true, want false")
+		}
+	})
+}
+
 func TestTriggeredDeadlineContextContract(t *testing.T) {
 	t.Run("done closed before err visible", func(t *testing.T) {
 		readers := min(4, runtime.GOMAXPROCS(0)-1)
@@ -386,20 +515,15 @@ func TestTriggeredDeadlineContextContract(t *testing.T) {
 			default:
 			}
 
-			parent, cancelParent := context.WithCancel(context.Background())
+			parent, cancelParent := context.WithCancel(t.Context())
 			ctx, expire, cancel := newTriggeredDeadlineContext(parent)
 			b := &probeBox{iter: i, ctx: ctx}
 			current.Store(b)
 
-			for b.polls.Load() < int64(readers) {
-				select {
-				case msg := <-failCh:
-					cancel()
-					cancelParent()
-					t.Fatal(msg)
-				default:
-				}
-				runtime.Gosched()
+			if err := waitForProbePolls(i, &b.polls, int64(readers), failCh, timer, 2*time.Second); err != nil {
+				cancel()
+				cancelParent()
+				t.Fatal(err)
 			}
 
 			switch i % 3 {
@@ -409,13 +533,7 @@ func TestTriggeredDeadlineContextContract(t *testing.T) {
 				cancel()
 			case 2:
 				cancelParent()
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				timer.Reset(2 * time.Second)
+				resetProbeTimer(timer, 2*time.Second)
 				select {
 				case <-ctx.Done():
 				case <-timer.C:
