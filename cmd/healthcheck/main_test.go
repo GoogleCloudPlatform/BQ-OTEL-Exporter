@@ -909,6 +909,58 @@ func (c *trackingConn) Close() error {
 	return c.Conn.Close()
 }
 
+type boundaryDeadlineContext struct {
+	context.Context
+	baseCancel context.CancelFunc
+	deadline   time.Time
+	armed      atomic.Bool
+	onArmed    func()
+	once       sync.Once
+	mu         sync.Mutex
+	err        error
+}
+
+func newBoundaryDeadlineContext(deadline time.Time, onArmed func()) *boundaryDeadlineContext {
+	base, cancel := context.WithCancel(context.Background())
+	return &boundaryDeadlineContext{
+		Context:    base,
+		baseCancel: cancel,
+		deadline:   deadline,
+		onArmed:    onArmed,
+	}
+}
+
+func (c *boundaryDeadlineContext) Deadline() (time.Time, bool) {
+	c.armed.Store(true)
+	return c.deadline, true
+}
+
+func (c *boundaryDeadlineContext) Done() <-chan struct{} {
+	if c.armed.CompareAndSwap(true, false) && c.onArmed != nil {
+		c.onArmed()
+	}
+	return c.Context.Done()
+}
+
+func (c *boundaryDeadlineContext) Err() error {
+	c.mu.Lock()
+	err := c.err
+	c.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return c.Context.Err()
+}
+
+func (c *boundaryDeadlineContext) expire(err error) {
+	c.once.Do(func() {
+		c.mu.Lock()
+		c.err = err
+		c.mu.Unlock()
+		c.baseCancel()
+	})
+}
+
 func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 	t.Run("stalled_first_address_fails_over_within_shared_timeout_and_cancels_loser", func(t *testing.T) {
 		var hits atomic.Int32
@@ -980,6 +1032,253 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 		}
 		if stalledStarted.Load() != 1 || !stalledCanceled.Load() {
 			t.Fatalf("stalledStarted=%d stalledCanceled=%v, want 1 and true", stalledStarted.Load(), stalledCanceled.Load())
+		}
+	})
+
+	t.Run("short_timeout_through_http_transport_scales_stagger_and_succeeds", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			useTLS        bool
+			stalledIPs    []string
+			parentTimeout time.Duration
+			probeTimeout  time.Duration
+		}{
+			{
+				name:          "probe_timeout_120ms",
+				useTLS:        false,
+				stalledIPs:    []string{"::1"},
+				parentTimeout: 0,
+				probeTimeout:  120 * time.Millisecond,
+			},
+			{
+				name:          "tighter_parent_deadline_120ms",
+				useTLS:        false,
+				stalledIPs:    []string{"::1"},
+				parentTimeout: 120 * time.Millisecond,
+				probeTimeout:  2 * time.Second,
+			},
+			{
+				name:          "https_multi_addr_1s",
+				useTLS:        true,
+				stalledIPs:    []string{"::1", "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5", "127.0.0.6", "127.0.0.7"},
+				parentTimeout: 0,
+				probeTimeout:  time.Second,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var hits atomic.Int32
+				handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					hits.Add(1)
+					w.WriteHeader(http.StatusOK)
+				})
+				var srv *httptest.Server
+				scheme := "http"
+				if tc.useTLS {
+					srv = httptest.NewTLSServer(handler)
+					scheme = "https"
+				} else {
+					srv = httptest.NewServer(handler)
+				}
+				t.Cleanup(srv.Close)
+
+				u, err := url.Parse(srv.URL)
+				if err != nil {
+					t.Fatalf("url.Parse(%q): %v", srv.URL, err)
+				}
+				localhostURL := scheme + "://localhost:" + u.Port() + "/"
+				ipv4Addr := net.JoinHostPort("127.0.0.1", u.Port())
+
+				ips := make([]net.IPAddr, 0, len(tc.stalledIPs)+1)
+				stalledSet := make(map[string]struct{}, len(tc.stalledIPs))
+				for _, ip := range tc.stalledIPs {
+					ips = append(ips, net.IPAddr{IP: net.ParseIP(ip)})
+					stalledSet[net.JoinHostPort(ip, u.Port())] = struct{}{}
+				}
+				ips = append(ips, net.IPAddr{IP: net.ParseIP("127.0.0.1")})
+				res := &stubResolver{ips: ips}
+
+				var (
+					stalledStarted     atomic.Int32
+					stalledCanceled    atomic.Int32
+					stalledHasDeadline atomic.Int32
+					ipv4Dialed         atomic.Int32
+					stalledDone        = make(chan struct{}, len(tc.stalledIPs))
+					realDialer         = &net.Dialer{}
+				)
+				dialFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
+					if _, isStalled := stalledSet[addr]; isStalled {
+						stalledStarted.Add(1)
+						if _, ok := ctx.Deadline(); ok {
+							stalledHasDeadline.Add(1)
+						}
+						defer func() {
+							stalledDone <- struct{}{}
+						}()
+						<-ctx.Done()
+						stalledCanceled.Add(1)
+						return nil, ctx.Err()
+					}
+					if addr == ipv4Addr {
+						ipv4Dialed.Add(1)
+						return realDialer.DialContext(ctx, network, addr)
+					}
+					return nil, errors.New("unexpected dial target: " + addr)
+				}
+
+				parent := context.Background()
+				if tc.parentTimeout > 0 {
+					var cancel context.CancelFunc
+					parent, cancel = context.WithTimeout(parent, tc.parentTimeout)
+					defer cancel()
+				}
+
+				// In every case, unscaled staggering (len(stalledIPs) * 150ms) exceeds
+				// the effective deadline, so succeeding through http.Transport requires
+				// propagating the probe deadline into transport.DialContext.
+				start := time.Now()
+				err = probeWithOptions(parent, probeOptions{
+					target:   localhostURL,
+					timeout:  tc.probeTimeout,
+					insecure: true,
+					resolver: res,
+					dialFn:   dialFn,
+				})
+				elapsed := time.Since(start)
+				if err != nil {
+					t.Fatalf("probeWithOptions(%s) = %v, want nil (elapsed=%v)", tc.name, err, elapsed)
+				}
+				if hits.Load() != 1 {
+					t.Fatalf("server received %d hits, want 1", hits.Load())
+				}
+				if ipv4Dialed.Load() != 1 {
+					t.Fatalf("ipv4Dialed = %d, want 1", ipv4Dialed.Load())
+				}
+				wantStalled := int32(len(tc.stalledIPs))
+				for i := range len(tc.stalledIPs) {
+					select {
+					case <-stalledDone:
+					case <-time.After(time.Second):
+						t.Fatalf("stalled dial goroutine %d did not exit after IPv4 won", i)
+					}
+				}
+				if stalledHasDeadline.Load() != wantStalled {
+					t.Fatalf("stalledHasDeadline=%d, want %d (deadline propagated from probeWithOptions)", stalledHasDeadline.Load(), wantStalled)
+				}
+				if stalledStarted.Load() != wantStalled || stalledCanceled.Load() != wantStalled {
+					t.Fatalf("stalledStarted=%d stalledCanceled=%d, want %d and %d", stalledStarted.Load(), stalledCanceled.Load(), wantStalled, wantStalled)
+				}
+			})
+		}
+	})
+
+	t.Run("withDialDeadline_bounds_without_loosening_existing_deadline", func(t *testing.T) {
+		now := time.Now()
+		probeDeadline := now.Add(200 * time.Millisecond)
+		tighterDeadline := now.Add(50 * time.Millisecond)
+		looserDeadline := now.Add(2 * time.Second)
+
+		captureDeadline := func(dialCtx context.Context) (time.Time, bool) {
+			var (
+				gotDeadline time.Time
+				gotOK       bool
+			)
+			wrapped := withDialDeadline(func(ctx context.Context, _, _ string) (net.Conn, error) {
+				gotDeadline, gotOK = ctx.Deadline()
+				return nil, errors.New("sentinel")
+			}, probeDeadline)
+			_, _ = wrapped(dialCtx, "tcp", "127.0.0.1:443")
+			return gotDeadline, gotOK
+		}
+
+		if got, ok := captureDeadline(context.Background()); !ok || !got.Equal(probeDeadline) {
+			t.Fatalf("no existing deadline: got (%v, %v), want (%v, true)", got, ok, probeDeadline)
+		}
+
+		looserCtx, cancelLooser := context.WithDeadline(context.Background(), looserDeadline)
+		defer cancelLooser()
+		if got, ok := captureDeadline(looserCtx); !ok || !got.Equal(probeDeadline) {
+			t.Fatalf("looser existing deadline: got (%v, %v), want (%v, true)", got, ok, probeDeadline)
+		}
+
+		tighterCtx, cancelTighter := context.WithDeadline(context.Background(), tighterDeadline)
+		defer cancelTighter()
+		if got, ok := captureDeadline(tighterCtx); !ok || !got.Equal(tighterDeadline) {
+			t.Fatalf("tighter existing deadline: got (%v, %v), want (%v, true)", got, ok, tighterDeadline)
+		}
+	})
+
+	t.Run("parent_cancel_without_deadline_propagates_to_inner_dial", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		u, err := url.Parse(srv.URL)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", srv.URL, err)
+		}
+		localhostURL := "http://localhost:" + u.Port() + "/"
+
+		res := &stubResolver{
+			ips: []net.IPAddr{
+				{IP: net.ParseIP("::1")},
+				{IP: net.ParseIP("127.0.0.1")},
+			},
+		}
+
+		dialStarted := make(chan struct{}, 1)
+		dialDone := make(chan error, 1)
+		dialFn := func(ctx context.Context, _, _ string) (net.Conn, error) {
+			select {
+			case dialStarted <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			err := ctx.Err()
+			select {
+			case dialDone <- err:
+			default:
+			}
+			return nil, err
+		}
+
+		parent, cancelParent := context.WithCancel(context.Background())
+		defer cancelParent()
+
+		cancelDone := make(chan struct{})
+		go func() {
+			defer close(cancelDone)
+			select {
+			case <-dialStarted:
+				cancelParent()
+			case <-parent.Done():
+			}
+		}()
+
+		start := time.Now()
+		err = probeWithOptions(parent, probeOptions{
+			target:   localhostURL,
+			timeout:  5 * time.Second,
+			insecure: true,
+			resolver: res,
+			dialFn:   dialFn,
+		})
+		cancelParent()
+		<-cancelDone
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("probeWithOptions(parent canceled) = %v, want context.Canceled", err)
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("probeWithOptions(parent canceled) took %v, want prompt cancellation", elapsed)
+		}
+		select {
+		case innerErr := <-dialDone:
+			if !errors.Is(innerErr, context.Canceled) {
+				t.Fatalf("inner dial ctx.Err() = %v, want context.Canceled", innerErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("inner dial did not observe parent cancellation")
 		}
 	})
 
@@ -1276,6 +1575,188 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatalf("stalled dial %d did not exit after 3rd address won", i)
 			}
+		}
+	})
+
+	t.Run("first_refused_second_stalled_resets_timer_and_reaches_third", func(t *testing.T) {
+		res := &stubResolver{
+			ips: []net.IPAddr{
+				{IP: net.ParseIP("::1")},
+				{IP: net.ParseIP("127.0.0.2")},
+				{IP: net.ParseIP("127.0.0.1")},
+			},
+		}
+		stalledExited := make(chan struct{}, 1)
+		winConn := newTrackingConn()
+
+		// With 1.2s timeout and 3 addresses, stagger is capped at
+		// defaultDialFallbackDelay (150ms). Delaying the 1st refusal by 90ms
+		// (0.6x stagger) distinguishes a re-armed timer (2nd->3rd gap ~150ms)
+		// from an un-reset original timer (gap ~60ms).
+		const firstRefusalDelay = 90 * time.Millisecond
+		var (
+			timeMu          sync.Mutex
+			secondStartedAt time.Time
+			thirdStartedAt  time.Time
+		)
+
+		dialFn := func(ctx context.Context, _, addr string) (net.Conn, error) {
+			switch addr {
+			case "[::1]:8443":
+				timer := time.NewTimer(firstRefusalDelay)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+					return nil, errors.New("ipv6 connection refused")
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			case "127.0.0.2:8443":
+				timeMu.Lock()
+				secondStartedAt = time.Now()
+				timeMu.Unlock()
+				defer func() {
+					stalledExited <- struct{}{}
+				}()
+				<-ctx.Done()
+				return nil, ctx.Err()
+			case "127.0.0.1:8443":
+				timeMu.Lock()
+				thirdStartedAt = time.Now()
+				timeMu.Unlock()
+				return winConn, nil
+			default:
+				return nil, errors.New("unexpected addr: " + addr)
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+		defer cancel()
+
+		dc := newLoopbackDialContext(res, dialFn)
+		conn, err := dc(ctx, "tcp", "localhost:8443")
+		if err != nil {
+			t.Fatalf("DialContext(1st refused, 2nd stalled, 3rd healthy) error = %v, want nil", err)
+		}
+		if conn != winConn {
+			_ = conn.Close()
+			t.Fatal("DialContext(1st refused, 2nd stalled, 3rd healthy) returned unexpected conn")
+		}
+		_ = conn.Close()
+		select {
+		case <-stalledExited:
+		case <-time.After(time.Second):
+			t.Fatal("stalled 2nd dial did not exit after 3rd address won")
+		}
+		timeMu.Lock()
+		rearmGap := thirdStartedAt.Sub(secondStartedAt)
+		timeMu.Unlock()
+		const minRearmGap = 90 * time.Millisecond // 0.6x stagger (150ms)
+		if rearmGap < minRearmGap {
+			t.Fatalf("3rd address started %v after 2nd launched, want re-armed stagger >= %v", rearmGap, minRearmGap)
+		}
+	})
+
+	t.Run("winner_arriving_as_deadline_expires_is_preserved", func(t *testing.T) {
+		for iter := range 32 {
+			gotDialCtx := make(chan context.Context, 1)
+			releaseWinner := make(chan struct{})
+			winConn := newTrackingConn()
+
+			var ctx *boundaryDeadlineContext
+			ctx = newBoundaryDeadlineContext(time.Now().Add(time.Second), func() {
+				// Runs right when the main select evaluates <-ctx.Done(), after the
+				// non-blocking winCh priority check took default. Release the winning
+				// dial, wait until it stores winner and cancels dialCtx, then expire
+				// ctx before returning the already-closed Done channel to select.
+				dialCtx := <-gotDialCtx
+				close(releaseWinner)
+				<-dialCtx.Done()
+				ctx.expire(context.DeadlineExceeded)
+			})
+
+			dialFn := func(dialCtx context.Context, _, addr string) (net.Conn, error) {
+				if addr == "[::1]:8443" {
+					gotDialCtx <- dialCtx
+					<-releaseWinner
+					return winConn, nil
+				}
+				<-dialCtx.Done()
+				return nil, dialCtx.Err()
+			}
+
+			conn, err := dialVerifiedAddrs(ctx, dialFn, "tcp", []string{"::1", "127.0.0.1"}, "8443")
+			ctx.baseCancel()
+			if err != nil {
+				t.Fatalf("iter %d: dialVerifiedAddrs() error = %v, want nil (winner should be preserved on deadline boundary)", iter, err)
+			}
+			if conn != winConn {
+				if conn != nil {
+					_ = conn.Close()
+				}
+				t.Fatalf("iter %d: dialVerifiedAddrs() returned unexpected conn", iter)
+			}
+			if winConn.closed.Load() {
+				t.Fatalf("iter %d: winning connection was unexpectedly closed", iter)
+			}
+			_ = conn.Close()
+		}
+	})
+
+	t.Run("winner_arriving_as_context_canceled_does_not_leak", func(t *testing.T) {
+		canceledCount := 0
+		for iter := range 32 {
+			gotDialCtx := make(chan context.Context, 1)
+			releaseWinner := make(chan struct{})
+			winConn := newTrackingConn()
+
+			var ctx *boundaryDeadlineContext
+			ctx = newBoundaryDeadlineContext(time.Now().Add(time.Second), func() {
+				dialCtx := <-gotDialCtx
+				close(releaseWinner)
+				<-dialCtx.Done()
+				ctx.expire(context.Canceled)
+			})
+
+			dialFn := func(dialCtx context.Context, _, addr string) (net.Conn, error) {
+				if addr == "[::1]:8443" {
+					gotDialCtx <- dialCtx
+					<-releaseWinner
+					return winConn, nil
+				}
+				<-dialCtx.Done()
+				return nil, dialCtx.Err()
+			}
+
+			conn, err := dialVerifiedAddrs(ctx, dialFn, "tcp", []string{"::1", "127.0.0.1"}, "8443")
+			ctx.baseCancel()
+			if err != nil {
+				canceledCount++
+				if conn != nil {
+					_ = conn.Close()
+					t.Fatalf("iter %d: returned non-nil conn with error %v", iter, err)
+				}
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("iter %d: error = %v, want context.Canceled", iter, err)
+				}
+				if !winConn.closed.Load() {
+					t.Fatalf("iter %d: winning connection leaked when context.Canceled returned", iter)
+				}
+			} else {
+				if conn != winConn {
+					if conn != nil {
+						_ = conn.Close()
+					}
+					t.Fatalf("iter %d: returned unexpected conn", iter)
+				}
+				if winConn.closed.Load() {
+					t.Fatalf("iter %d: returned closed winning conn", iter)
+				}
+				_ = conn.Close()
+			}
+		}
+		if canceledCount == 0 {
+			t.Fatal("expected at least one cancellation-boundary select pick across 32 iterations")
 		}
 	})
 
