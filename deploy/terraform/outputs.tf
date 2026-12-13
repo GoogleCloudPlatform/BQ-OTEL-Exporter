@@ -98,6 +98,16 @@ output "otel_alerts_pubsub_subscription_id" {
   value       = var.enable_continuous_queries ? google_pubsub_subscription.otel_alerts_bq[0].id : null
 }
 
+output "otel_alerts_dead_letter_pubsub_topic_id" {
+  description = "Fully-qualified Pub/Sub dead-letter topic ID for otel_alerts_bq schema or delivery failures, or null unless enable_continuous_queries and enable_alerts_dead_letter_topic are set"
+  value       = var.enable_continuous_queries && var.enable_alerts_dead_letter_topic ? google_pubsub_topic.otel_alerts_dlq[0].id : null
+}
+
+output "otel_alerts_dead_letter_pubsub_subscription_id" {
+  description = "Fully-qualified Pub/Sub pull subscription ID retaining dead-lettered alert messages, or null unless enable_continuous_queries and enable_alerts_dead_letter_topic are set"
+  value       = var.enable_continuous_queries && var.enable_alerts_dead_letter_topic ? google_pubsub_subscription.otel_alerts_dlq[0].id : null
+}
+
 output "continuous_queries_service_account_email" {
   description = "Service account email for BigQuery Continuous Queries, or null unless enable_continuous_queries is set"
   value       = var.enable_continuous_queries ? google_service_account.continuous_queries[0].email : null
