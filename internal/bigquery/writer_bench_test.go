@@ -7,8 +7,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
+	"os"
+	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -341,18 +345,228 @@ func (s writerBenchToggleFailStream) AppendRows(context.Context, [][]byte, ...ma
 
 func (writerBenchToggleFailStream) Close() error { return nil }
 
-func TestRunBenchmarkWriterAppend(t *testing.T) {
+const (
+	writerBenchGOMAXPROCSHelperEnv        = "BQ_OTEL_WRITER_BENCH_GOMAXPROCS_HELPER"
+	writerBenchGOMAXPROCSHelperArgPrefix  = "bq-otel-writer-bench-helper-case="
+	writerBenchGOMAXPROCSHelperAckPrefix  = "BQ_OTEL_WRITER_BENCH_GOMAXPROCS_HELPER_OK "
+	writerBenchGOMAXPROCSHelperSkipPrefix = "BQ_OTEL_WRITER_BENCH_GOMAXPROCS_HELPER_SKIP "
+	writerBenchHelperTimeout              = 30 * time.Second
+	writerBenchHelperWaitDelay            = 2 * time.Second
+
+	writerBenchHelperCaseClosedWriter     = "closed_writer"
+	writerBenchHelperCaseStreamErrorDrain = "stream_error_drain"
+)
+
+// writerBenchActiveParentRuns tracks active in-process TestRunBenchmarkWriterAppend
+// invocations so the GOMAXPROCS-mutating helper cases refuse to run inside the
+// parent test process.
+var writerBenchActiveParentRuns atomic.Int64
+
+type writerBenchHelperResult struct {
+	pid               int
+	initialGOMAXPROCS int
+	activeGOMAXPROCS  int
+	skipped           bool
+	skipReason        string
+}
+
+func writerBenchHelperCaseFromArgs(args []string) (string, bool) {
+	for _, arg := range args {
+		if mode, ok := strings.CutPrefix(arg, writerBenchGOMAXPROCSHelperArgPrefix); ok && mode != "" {
+			return mode, true
+		}
+	}
+	return "", false
+}
+
+// writerBenchSubprocessEnv returns a copy of base with any existing GOMAXPROCS
+// or helper-control entries removed (case-insensitively for Windows
+// compatibility) and extra entries appended.
+func writerBenchSubprocessEnv(base []string, extra ...string) []string {
+	out := make([]string, 0, len(base)+len(extra))
+	for _, kv := range base {
+		key, _, _ := strings.Cut(kv, "=")
+		if strings.EqualFold(key, "GOMAXPROCS") ||
+			strings.EqualFold(key, writerBenchGOMAXPROCSHelperEnv) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, extra...)
+}
+
+func parseWriterBenchHelperMarker(rest string) (mode string, pid, initialProcs, activeProcs int, tail string, err error) {
+	parts := strings.SplitN(strings.TrimSpace(rest), " ", 5)
+	if len(parts) < 4 {
+		return "", 0, 0, 0, "", fmt.Errorf("expected at least 4 fields, got %d", len(parts))
+	}
+	var ok bool
+	mode, ok = strings.CutPrefix(parts[0], "mode=")
+	if !ok || mode == "" {
+		return "", 0, 0, 0, "", fmt.Errorf("missing mode= in %q", parts[0])
+	}
+	pidStr, ok := strings.CutPrefix(parts[1], "pid=")
+	if !ok {
+		return "", 0, 0, 0, "", fmt.Errorf("missing pid= in %q", parts[1])
+	}
+	pid, err = strconv.Atoi(pidStr)
+	if err != nil {
+		return "", 0, 0, 0, "", fmt.Errorf("invalid pid in %q: %w", parts[1], err)
+	}
+	initStr, ok := strings.CutPrefix(parts[2], "initial_gomaxprocs=")
+	if !ok {
+		return "", 0, 0, 0, "", fmt.Errorf("missing initial_gomaxprocs= in %q", parts[2])
+	}
+	initialProcs, err = strconv.Atoi(initStr)
+	if err != nil {
+		return "", 0, 0, 0, "", fmt.Errorf("invalid initial_gomaxprocs in %q: %w", parts[2], err)
+	}
+	activeStr, ok := strings.CutPrefix(parts[3], "gomaxprocs=")
+	if !ok {
+		return "", 0, 0, 0, "", fmt.Errorf("missing gomaxprocs= in %q", parts[3])
+	}
+	activeProcs, err = strconv.Atoi(activeStr)
+	if err != nil {
+		return "", 0, 0, 0, "", fmt.Errorf("invalid gomaxprocs in %q: %w", parts[3], err)
+	}
+	if len(parts) == 5 {
+		tail = parts[4]
+	}
+	return mode, pid, initialProcs, activeProcs, tail, nil
+}
+
+func runWriterBenchGOMAXPROCSHelperSubprocess(
+	t *testing.T,
+	exe string,
+	mode string,
+	validChildProcs func(int) bool,
+) writerBenchHelperResult {
+	t.Helper()
+
+	subCtx, cancel := context.WithTimeout(t.Context(), writerBenchHelperTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(
+		subCtx,
+		exe,
+		"-test.v",
+		"-test.run=^TestRunBenchmarkWriterAppendHelperProcess$",
+		"--",
+		writerBenchGOMAXPROCSHelperArgPrefix+mode,
+	)
+	cmd.WaitDelay = writerBenchHelperWaitDelay
+	cmd.Env = writerBenchSubprocessEnv(os.Environ(), writerBenchGOMAXPROCSHelperEnv+"=1")
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		if ctxErr := subCtx.Err(); ctxErr != nil {
+			t.Fatalf("helper subprocess %q timed out or was canceled (%v; err=%v):\n%s",
+				mode, ctxErr, err, out)
+		}
+		if errors.Is(err, exec.ErrWaitDelay) {
+			t.Fatalf("helper subprocess %q held stdout/stderr pipes open past WaitDelay (%v):\n%s",
+				mode, err, out)
+		}
+		t.Fatalf("helper subprocess %q failed (%v):\n%s", mode, err, out)
+	}
+
+	var (
+		markerCount int
+		res         writerBenchHelperResult
+	)
+	for _, rawLine := range strings.Split(string(out), "\n") {
+		line := strings.TrimSpace(rawLine)
+		switch {
+		case strings.HasPrefix(line, writerBenchGOMAXPROCSHelperAckPrefix):
+			rest := strings.TrimPrefix(line, writerBenchGOMAXPROCSHelperAckPrefix)
+			gotMode, pid, initProcs, activeProcs, tail, perr := parseWriterBenchHelperMarker(rest)
+			if perr != nil || tail != "" {
+				t.Fatalf("malformed helper ack marker %q (err=%v, tail=%q):\n%s", line, perr, tail, out)
+			}
+			if gotMode != mode {
+				t.Fatalf("helper ack mode = %q, want %q:\n%s", gotMode, mode, out)
+			}
+			markerCount++
+			res = writerBenchHelperResult{
+				pid:               pid,
+				initialGOMAXPROCS: initProcs,
+				activeGOMAXPROCS:  activeProcs,
+			}
+		case strings.HasPrefix(line, writerBenchGOMAXPROCSHelperSkipPrefix):
+			rest := strings.TrimPrefix(line, writerBenchGOMAXPROCSHelperSkipPrefix)
+			gotMode, pid, initProcs, activeProcs, tail, perr := parseWriterBenchHelperMarker(rest)
+			reason, hasReason := strings.CutPrefix(tail, "reason=")
+			if perr != nil || !hasReason || reason == "" {
+				t.Fatalf("malformed helper skip marker %q (err=%v, tail=%q):\n%s", line, perr, tail, out)
+			}
+			if gotMode != mode {
+				t.Fatalf("helper skip mode = %q, want %q:\n%s", gotMode, mode, out)
+			}
+			markerCount++
+			res = writerBenchHelperResult{
+				pid:               pid,
+				initialGOMAXPROCS: initProcs,
+				activeGOMAXPROCS:  activeProcs,
+				skipped:           true,
+				skipReason:        reason,
+			}
+		}
+	}
+
+	if markerCount != 1 {
+		t.Fatalf("helper subprocess %q emitted %d completion markers, want 1:\n%s", mode, markerCount, out)
+	}
+	if res.pid <= 0 || res.pid == os.Getpid() {
+		t.Fatalf("helper subprocess %q reported invalid pid=%d (parent pid=%d):\n%s",
+			mode, res.pid, os.Getpid(), out)
+	}
+	if !validChildProcs(res.activeGOMAXPROCS) {
+		t.Fatalf("helper subprocess %q ran with GOMAXPROCS=%d, unexpected for mode:\n%s",
+			mode, res.activeGOMAXPROCS, out)
+	}
+	return res
+}
+
+// TestRunBenchmarkWriterAppendHelperProcess executes the GOMAXPROCS-shaping
+// BenchmarkWriterAppend runner assertions in an isolated child process so the
+// parent package test binary never mutates process-wide GOMAXPROCS.
+func TestRunBenchmarkWriterAppendHelperProcess(t *testing.T) {
+	if os.Getenv(writerBenchGOMAXPROCSHelperEnv) != "1" {
+		return
+	}
+	mode, ok := writerBenchHelperCaseFromArgs(flag.Args())
+	if !ok {
+		return
+	}
+	runWriterBenchGOMAXPROCSHelperCase(t, mode)
+}
+
+func runWriterBenchGOMAXPROCSHelperCase(t *testing.T, mode string) {
+	t.Helper()
+	if writerBenchActiveParentRuns.Load() > 0 {
+		t.Fatalf("helper case %q must run in an isolated subprocess, not inside parent TestRunBenchmarkWriterAppend (pid=%d)",
+			mode, os.Getpid())
+	}
+
+	initialProcs := runtime.GOMAXPROCS(0)
 	desc := benchmarkSpansDescriptor(t)
 	bc := writerBenchCases()[0]
 	rows := makeBenchSerializedRows(bc.rowCount, bc.rowBytes)
 	warmRows := makeBenchSerializedRows(1, 128)
 	ctx := context.Background()
 
-	t.Run("parallel_preserves_first_error_on_closed_writer", func(t *testing.T) {
-		// Pin GOMAXPROCS=1 so RunParallel spawns 1 worker for b.N=1; returning
-		// after the first failed Append without draining pb.Next() leaves
-		// n == b.N (<= b.N) and triggers RunParallel's early-exit abort.
-		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	switch mode {
+	case writerBenchHelperCaseClosedWriter:
+		// Pin GOMAXPROCS=1 inside this isolated helper subprocess so
+		// RunParallel spawns 1 worker for b.N=1; returning after the first
+		// failed Append without draining pb.Next() leaves n == b.N (<= b.N) and
+		// triggers RunParallel's early-exit abort.
+		prevProcs := runtime.GOMAXPROCS(1)
+		t.Cleanup(func() { runtime.GOMAXPROCS(prevProcs) })
+		activeProcs := runtime.GOMAXPROCS(0)
+		if activeProcs != 1 {
+			t.Fatalf("helper GOMAXPROCS = %d, want 1", activeProcs)
+		}
 
 		w, opened := newBenchmarkWriter(desc, 1, bc.maxRequestBytes, bc.maxInflightReqs, false)
 		t.Cleanup(func() { _ = w.Close() })
@@ -379,10 +593,17 @@ func TestRunBenchmarkWriterAppend(t *testing.T) {
 		if !strings.Contains(gotErr, errWriterClosed.Error()) {
 			t.Fatalf("runBenchmarkWriterAppend err = %q, want substring %q", gotErr, errWriterClosed.Error())
 		}
-	})
+		_, _ = fmt.Fprintf(os.Stdout, "%smode=%s pid=%d initial_gomaxprocs=%d gomaxprocs=%d\n",
+			writerBenchGOMAXPROCSHelperAckPrefix, mode, os.Getpid(), initialProcs, activeProcs)
 
-	t.Run("parallel_drains_without_extra_appends_on_stream_error", func(t *testing.T) {
-		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(min(runtime.GOMAXPROCS(0), 4)))
+	case writerBenchHelperCaseStreamErrorDrain:
+		targetProcs := min(initialProcs, 4)
+		prevProcs := runtime.GOMAXPROCS(targetProcs)
+		t.Cleanup(func() { runtime.GOMAXPROCS(prevProcs) })
+		workers := runtime.GOMAXPROCS(0)
+		if workers != targetProcs {
+			t.Fatalf("helper GOMAXPROCS = %d, want %d", workers, targetProcs)
+		}
 
 		var (
 			fail        atomic.Bool
@@ -417,7 +638,6 @@ func TestRunBenchmarkWriterAppend(t *testing.T) {
 		t.Cleanup(func() { _ = w.Close() })
 		warmBenchmarkWriter(t, w, 1, warmRows, &opened)
 
-		workers := runtime.GOMAXPROCS(0)
 		var (
 			started  bool
 			returned bool
@@ -445,7 +665,10 @@ func TestRunBenchmarkWriterAppend(t *testing.T) {
 			b.Skip("single-pass drain check")
 		})
 		if !started {
-			t.Skipf("testing.Benchmark did not scale b.N above %d workers", workers)
+			skipMsg := fmt.Sprintf("testing.Benchmark did not scale b.N above %d workers", workers)
+			_, _ = fmt.Fprintf(os.Stdout, "%smode=%s pid=%d initial_gomaxprocs=%d gomaxprocs=%d reason=%s\n",
+				writerBenchGOMAXPROCSHelperSkipPrefix, mode, os.Getpid(), initialProcs, workers, skipMsg)
+			t.Skip(skipMsg)
 		}
 		if !returned {
 			t.Fatal("runBenchmarkWriterAppend aborted inside RunParallel before returning firstErr")
@@ -455,6 +678,98 @@ func TestRunBenchmarkWriterAppend(t *testing.T) {
 		}
 		if gotCalls := failedCalls.Load(); gotCalls < 1 || gotCalls > int64(workers) {
 			t.Fatalf("failed AppendRows calls = %d, want in [1, %d] (benchN=%d)", gotCalls, workers, benchN)
+		}
+		_, _ = fmt.Fprintf(os.Stdout, "%smode=%s pid=%d initial_gomaxprocs=%d gomaxprocs=%d\n",
+			writerBenchGOMAXPROCSHelperAckPrefix, mode, os.Getpid(), initialProcs, workers)
+
+	default:
+		t.Fatalf("unknown helper mode %q", mode)
+	}
+}
+
+func TestRunBenchmarkWriterAppend(t *testing.T) {
+	wantParentProcs := runtime.GOMAXPROCS(0)
+	writerBenchActiveParentRuns.Add(1)
+	t.Cleanup(func() { writerBenchActiveParentRuns.Add(-1) })
+
+	var observedForeignProcs atomic.Int64
+	observerReady := make(chan struct{})
+	stopObserver := make(chan struct{})
+	var observerWG sync.WaitGroup
+	observerWG.Add(1)
+	go func() {
+		defer observerWG.Done()
+		close(observerReady)
+		for {
+			if got := runtime.GOMAXPROCS(0); got != wantParentProcs {
+				observedForeignProcs.CompareAndSwap(0, int64(got))
+			}
+			select {
+			case <-stopObserver:
+				return
+			default:
+				runtime.Gosched()
+			}
+		}
+	}()
+	<-observerReady
+
+	assertParentGOMAXPROCSUnchanged := func(tb testing.TB) {
+		tb.Helper()
+		if got := runtime.GOMAXPROCS(0); got != wantParentProcs {
+			tb.Fatalf("parent GOMAXPROCS = %d, want unchanged %d", got, wantParentProcs)
+		}
+		if foreign := observedForeignProcs.Load(); foreign != 0 {
+			tb.Fatalf("parent GOMAXPROCS transiently changed to %d, want invariant %d", foreign, wantParentProcs)
+		}
+	}
+	t.Cleanup(func() {
+		close(stopObserver)
+		observerWG.Wait()
+		if got := runtime.GOMAXPROCS(0); got != wantParentProcs {
+			t.Errorf("parent GOMAXPROCS after TestRunBenchmarkWriterAppend = %d, want %d", got, wantParentProcs)
+		}
+		if foreign := observedForeignProcs.Load(); foreign != 0 {
+			t.Errorf("parent GOMAXPROCS transiently changed to %d, want invariant %d", foreign, wantParentProcs)
+		}
+	})
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	desc := benchmarkSpansDescriptor(t)
+	bc := writerBenchCases()[0]
+	rows := makeBenchSerializedRows(bc.rowCount, bc.rowBytes)
+	warmRows := makeBenchSerializedRows(1, 128)
+	ctx := context.Background()
+
+	t.Run("parallel_preserves_first_error_on_closed_writer", func(t *testing.T) {
+		assertParentGOMAXPROCSUnchanged(t)
+		res := runWriterBenchGOMAXPROCSHelperSubprocess(
+			t,
+			exe,
+			writerBenchHelperCaseClosedWriter,
+			func(procs int) bool { return procs == 1 },
+		)
+		assertParentGOMAXPROCSUnchanged(t)
+		if res.skipped {
+			t.Skipf("helper subprocess skipped: %s", res.skipReason)
+		}
+	})
+
+	t.Run("parallel_drains_without_extra_appends_on_stream_error", func(t *testing.T) {
+		assertParentGOMAXPROCSUnchanged(t)
+		res := runWriterBenchGOMAXPROCSHelperSubprocess(
+			t,
+			exe,
+			writerBenchHelperCaseStreamErrorDrain,
+			func(procs int) bool { return procs >= 1 && procs <= 4 },
+		)
+		assertParentGOMAXPROCSUnchanged(t)
+		if res.skipped {
+			t.Skipf("helper subprocess skipped: %s", res.skipReason)
 		}
 	})
 
@@ -490,6 +805,7 @@ func TestRunBenchmarkWriterAppend(t *testing.T) {
 			if !strings.Contains(gotErr, wantSub) {
 				t.Fatalf("runBenchmarkWriterAppend err = %q, want substring %q", gotErr, wantSub)
 			}
+			assertParentGOMAXPROCSUnchanged(t)
 		})
 
 		for _, poolSize := range []int{0, 2} {
@@ -522,9 +838,70 @@ func TestRunBenchmarkWriterAppend(t *testing.T) {
 				if got, want := opened.Load(), int64(max(1, poolSize)); got != want {
 					t.Fatalf("opened streams = %d, want %d", got, want)
 				}
+				assertParentGOMAXPROCSUnchanged(t)
 			})
 		}
 	}
+}
+
+func TestWriterBenchGOMAXPROCSHelperEnvIsolation(t *testing.T) {
+	t.Run("strips_gomaxprocs_and_helper_env_case_insensitively", func(t *testing.T) {
+		got := writerBenchSubprocessEnv([]string{
+			"PATH=/usr/bin",
+			"GOMAXPROCS=1",
+			"gomaxprocs=99",
+			writerBenchGOMAXPROCSHelperEnv + "=0",
+			strings.ToLower(writerBenchGOMAXPROCSHelperEnv) + "=0",
+			"GOCOVERDIR=/tmp/cov",
+		}, writerBenchGOMAXPROCSHelperEnv+"=1")
+
+		want := []string{
+			"PATH=/usr/bin",
+			"GOCOVERDIR=/tmp/cov",
+			writerBenchGOMAXPROCSHelperEnv + "=1",
+		}
+		if len(got) != len(want) {
+			t.Fatalf("writerBenchSubprocessEnv len = %d (%v), want %d (%v)", len(got), got, len(want), want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("writerBenchSubprocessEnv[%d] = %q, want %q", i, got[i], want[i])
+			}
+		}
+	})
+
+	t.Run("ambient_helper_env_without_case_arg_is_noop", func(t *testing.T) {
+		before := runtime.GOMAXPROCS(0)
+		t.Setenv(writerBenchGOMAXPROCSHelperEnv, "1")
+		TestRunBenchmarkWriterAppendHelperProcess(t)
+		if after := runtime.GOMAXPROCS(0); after != before {
+			t.Fatalf("GOMAXPROCS changed from %d to %d on ambient helper env no-op", before, after)
+		}
+	})
+
+	t.Run("polluted_ambient_env_does_not_leak_into_helper_subprocess", func(t *testing.T) {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		poisonProcs := runtime.NumCPU() + 37
+		t.Setenv("GOMAXPROCS", strconv.Itoa(poisonProcs))
+		t.Setenv(writerBenchGOMAXPROCSHelperEnv, "0")
+
+		before := runtime.GOMAXPROCS(0)
+		res := runWriterBenchGOMAXPROCSHelperSubprocess(
+			t,
+			exe,
+			writerBenchHelperCaseClosedWriter,
+			func(procs int) bool { return procs == 1 },
+		)
+		if after := runtime.GOMAXPROCS(0); after != before {
+			t.Fatalf("parent GOMAXPROCS changed from %d to %d", before, after)
+		}
+		if res.initialGOMAXPROCS == poisonProcs {
+			t.Fatalf("child inherited poisoned ambient GOMAXPROCS=%d", res.initialGOMAXPROCS)
+		}
+	})
 }
 
 // TestBenchmarkWriterAppendHelpers smoke-tests every BenchmarkWriterAppend
