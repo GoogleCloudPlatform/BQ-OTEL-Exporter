@@ -442,6 +442,25 @@ func TestCLIRestrictiveUmask0222Helper(t *testing.T) {
 	old := unix.Umask(0o222)
 	defer unix.Umask(old)
 
+	if os.Getenv("BQ_UMASK_VERIFY_STAGING") == "1" {
+		origRename := renameStagedOutput
+		defer func() { renameStagedOutput = origRename }()
+		renameCalled := false
+		renameStagedOutput = func(oldPath, newPath string) error {
+			renameCalled = true
+			return os.Rename(oldPath, newPath)
+		}
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"-input=" + inPath, "-output=" + outPath}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("run() under umask 0222 = %d, stderr=%s", code, stderr.String())
+		}
+		if !renameCalled {
+			t.Fatal("expected staged rename for existing 0600 output under umask 0222")
+		}
+		return
+	}
+
 	var stdout, stderr bytes.Buffer
 	code := run([]string{"-input=" + inPath, "-output=" + outPath}, strings.NewReader(""), &stdout, &stderr)
 	if code != 0 {
@@ -458,14 +477,18 @@ func TestCLIRestrictiveUmask0222Preserves0600AndWritesMultipleRecords(t *testing
 		t.Fatal(err)
 	}
 
-	runHelper := func(t *testing.T, outPath string) {
+	runHelper := func(t *testing.T, outPath string, verifyStaging bool) {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCLIRestrictiveUmask0222Helper$")
-		cmd.Env = append(slices.Clone(os.Environ()),
-			umaskHelperEnv+"=1",
-			"BQ_UMASK_INPUT="+inPath,
-			"BQ_UMASK_OUTPUT="+outPath,
-		)
+		extra := []string{
+			umaskHelperEnv + "=1",
+			"BQ_UMASK_INPUT=" + inPath,
+			"BQ_UMASK_OUTPUT=" + outPath,
+		}
+		if verifyStaging {
+			extra = append(extra, "BQ_UMASK_VERIFY_STAGING=1")
+		}
+		cmd.Env = append(slices.Clone(os.Environ()), extra...)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("umask 0222 helper failed: %v\n%s", err, out)
 		}
@@ -481,7 +504,7 @@ func TestCLIRestrictiveUmask0222Preserves0600AndWritesMultipleRecords(t *testing
 			t.Fatal(err)
 		}
 
-		runHelper(t, outPath)
+		runHelper(t, outPath, true)
 
 		fi, err := os.Stat(outPath)
 		if err != nil {
@@ -509,7 +532,7 @@ func TestCLIRestrictiveUmask0222Preserves0600AndWritesMultipleRecords(t *testing
 			t.Fatal(err)
 		}
 
-		runHelper(t, outPath)
+		runHelper(t, outPath, false)
 
 		fi, err := os.Stat(outPath)
 		if err != nil {
@@ -531,7 +554,7 @@ func TestCLIRestrictiveUmask0222Preserves0600AndWritesMultipleRecords(t *testing
 		subDir := t.TempDir()
 		outPath := filepath.Join(subDir, "new.ndjson")
 
-		runHelper(t, outPath)
+		runHelper(t, outPath, false)
 
 		got, err := os.ReadFile(outPath)
 		if err != nil {
