@@ -262,9 +262,9 @@ structural `limits.*` bounds before dispatch.
 
 | Metric / reason | Meaning | Remediation |
 | --- | --- | --- |
-| `otelcol_exporter_bigquery_rejected_rows` with `reason="row_bytes"` (quarantine `OVERSIZE_ROW`) | A single serialized protobuf row exceeded `write.max_row_bytes` (or the 10 MB API ceiling). | Enable `offload.enabled: true` and lower `offload.min_bytes` (for example `131072` or `262144`) so large string/bytes attributes move to Cloud Storage and only compact `ObjectRef` entries stay in `object_refs`. If rows still exceed 1 MiB with small individual values, raise `write.max_row_bytes` (must stay `<= write.max_request_bytes` and `< 10,000,000`) or trim redundant attributes upstream. |
+| `otelcol_exporter_bigquery_rejected_rows` with `reason="row_bytes"` (quarantine `OVERSIZE_ROW`) | A single serialized protobuf row exceeded `write.max_row_bytes` (or the 10 MB API ceiling). | For spans and logs, enable `offload.enabled: true` and lower `offload.min_bytes` (for example `131072` or `262144`) so large string/bytes values up to `offload.max_object_bytes` (default `67108864` / 64 MiB) move to Cloud Storage and only compact `ObjectRef` entries stay in `object_refs`; metric values are never offloaded. For metric rows, or if rows still exceed 1 MiB with small individual values, raise `write.max_row_bytes` (must stay `<= write.max_request_bytes` and `< 10,000,000`) or trim redundant attributes upstream. |
 | `otelcol_exporter_bigquery_retries` with `class="oversize_request"` | A multi-row sub-request hit a request-size `ResourceExhausted` error while `write.backpressure.enabled` allowed splitting smaller. | Lower `write.max_request_bytes` (for example `4194304`) to leave wider protobuf framing headroom below BigQuery's 10 MB limit, and keep `write.backpressure.enabled: true`. |
-| `otelcol_exporter_bigquery_rejected_rows` with `reason="value_size"`, `attribute_count`, `attribute_key_size`, `event_count`, `link_count`, `nesting_depth`, or `collection_size` | A record exceeded `limits.max_value_bytes` (default `262144`), `limits.max_attribute_count` (`1024`), `limits.max_attribute_key_bytes` (`1024`), `limits.max_event_count` (`1024`), `limits.max_link_count` (`1024`), `limits.max_nesting_depth` (`16`), or `limits.max_collection_size` (`4096`). | Raise the specific `limits.*` threshold if legitimate telemetry needs it, or enable `offload.enabled: true` with `offload.min_bytes <= limits.max_value_bytes` so oversized values are offloaded instead of rejected (`limits.max_value_bytes` strictly rejects signal rows with `reason="value_size"` rather than truncating signal columns; truncation applies only to `raw_payload` in `otel_quarantine`). |
+| `otelcol_exporter_bigquery_rejected_rows` with `reason="value_size"`, `attribute_count`, `attribute_key_size`, `event_count`, `link_count`, `nesting_depth`, or `collection_size` | A record exceeded `limits.max_value_bytes` (default `262144`), `limits.max_attribute_count` (`1024`), `limits.max_attribute_key_bytes` (`1024`), `limits.max_event_count` (`1024`), `limits.max_link_count` (`1024`), `limits.max_nesting_depth` (`16`), or `limits.max_collection_size` (`4096`). | Raise the specific `limits.*` threshold if legitimate telemetry needs it. For `reason="value_size"` on spans and logs, you can instead enable `offload.enabled: true` with `offload.min_bytes <= limits.max_value_bytes` so oversized values are offloaded instead of rejected; metric values are never offloaded, and values larger than `offload.max_object_bytes` (default `67108864` / 64 MiB) stay inline and are still rejected (`limits.max_value_bytes` strictly rejects signal rows with `reason="value_size"` rather than truncating signal columns; truncation applies only to `raw_payload` in `otel_quarantine`). |
 | `otelcol_exporter_bigquery_offload_errors` (`class="http_400"`, `http_403`, `http_404`, `http_4xx`, `md5_mismatch`, `size_mismatch`, `content_type_mismatch`) and `otelcol_exporter_bigquery_rejected_rows` (`reason="offload_permanent"`) | GCS upload failed permanently (`400`, `403`, `404`, other `4xx` excluding `401`/`408`/`429`, or object integrity mismatches) and routes affected rows to `otel_quarantine` instead of retrying. | Confirm `offload.bucket` is a bare bucket name (no `gs://` or `/`), verify the bucket exists, and grant the Collector identity `roles/storage.objectCreator` **plus** `storage.objects.get` (required to fetch existing object metadata on HTTP `412` `ifGenerationMatch=0` content-addressed dedup/retries; without `storage.objects.get`, GCS returns HTTP `403` and permanently drops/quarantines the row with `reason="offload_permanent"`). Investigate `md5_mismatch`, `size_mismatch`, or `content_type_mismatch` for object corruption or conflicting bucket writers. |
 | `otelcol_exporter_bigquery_offload_errors` (`class="http_401"`, `http_408`, `http_429`, `http_5xx`, `request_canceled`) without `reason="offload_permanent"` | Transient GCS offload failure (`401` Unauthorized during OAuth2 or Workload Identity token rotation, `408`, `429`, `5xx`, or timeouts). These errors are **retryable** and are **not** written to `otel_quarantine`; `exporterhelper` retries until credentials or GCS recover or `retry_on_failure.max_elapsed_time` expires. | For `class="http_401"`, verify Workload Identity Federation / ADC token refresh and service account credentials (see [Startup 403, 404, IAM, CMEK, and VPC-SC errors](#startup-403-404-iam-cmek-and-vpc-sc-errors)). For `class="http_408"`, `http_429`, `http_5xx`, or `request_canceled`, raise `offload.timeout` (default `10s`) or tune `offload.max_concurrency`, and monitor `otelcol_exporter_bigquery_offloaded_payloads`, `otelcol_exporter_bigquery_offloaded_bytes`, and `otelcol_exporter_bigquery_offload_dedup_hits` (controlled by `offload.cache_size`). |
 
@@ -316,8 +316,11 @@ bq-quarantine-replay \
 ```
 
 To inspect reconstructed OTLP JSONL offline instead of sending live traffic,
-replace `-otlp-endpoint` with `-output=/tmp/replayed.jsonl` (or read an
-exported file with `-input=/tmp/quarantine.jsonl`).
+replace `-otlp-endpoint` with `-output=/tmp/replayed.jsonl`. To replay an
+exported quarantine JSONL file instead of querying BigQuery, replace
+`-bq-project`, `-bq-dataset`, and `-bq-table` with
+`-input=/tmp/quarantine.jsonl`; the CLI exits with status `2` when `-input` is
+combined with any `-bq-*` flag.
 
 ### 3. Backfill historical GCS OTLP archives
 
@@ -341,7 +344,15 @@ bq-otel-backfill \
 ## Advanced Configuration Recipes
 
 Every `exporters.bigquery` block below is validated against the exporter's
-`Config` schema and `Validate()` rules in automated conformance tests.
+`Config` schema and `Validate()` rules in automated conformance tests. The
+recipes are exporter-only snippets, not complete Collector configurations: they
+omit `receivers` and `service.pipelines` (Recipe 1 also shows the
+`file_storage` extension its queue needs), so merge each one into your
+configuration and list `bigquery` under `exporters` in every pipeline that
+should use it. Recipes that leave `auto_create.tables` off also omit
+creation-time table settings such as `*.partition_granularity`,
+`*.clustering`, and `*.partition_expiration_days`, which the exporter never
+applies to an existing table.
 
 ### Recipe 1: High-volume logs with persistent queue, redaction, and safe batching
 
@@ -377,7 +388,6 @@ exporters:
       max_elapsed_time: 900s
     logs:
       table: otel_logs
-      partition_granularity: HOUR
       synthesize_insert_id: true
     write:
       stream_pool_size: 4
@@ -395,6 +405,14 @@ exporters:
 service:
   extensions: [file_storage]
 ```
+
+BigQuery fixes partitioning when `otel_logs` is created, and this recipe leaves
+`auto_create.tables` off, so it keeps the default `logs.partition_granularity`
+(`DAY`). For hourly partitions, create the table with `HOUR` (Terraform
+`logs_partition_type = "HOUR"`, or `logs.partition_granularity: HOUR` with
+`auto_create.tables: true`) and set `logs.partition_granularity` to match it;
+the exporter never repartitions an existing table and only logs a startup
+`WARN` when they differ.
 
 ### Recipe 2: Large GenAI and multimodal payloads with GCS offload and quarantine DLQ
 
@@ -428,7 +446,6 @@ exporters:
     quarantine:
       enabled: true
       table: otel_quarantine
-      partition_expiration_days: 30
       metadata_only: false
       max_raw_payload_bytes: 8388608
       timeout: 5s
