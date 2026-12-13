@@ -1308,8 +1308,10 @@ func (r *liveIssuesRun) checkSelfTelemetry(ctx context.Context, t *testing.T, re
 		name, attrs string
 		want        int64
 	}{
-		{p + "rejected_rows", "reason=attribute_count", 2},
-		{p + "quarantined_rows", "reason=attribute_count", 2},
+		{p + "rejected_rows", "reason=attribute_count,signal=logs", 1},
+		{p + "rejected_rows", "reason=attribute_count,signal=spans", 1},
+		{p + "quarantined_rows", "reason=attribute_count,signal=logs", 1},
+		{p + "quarantined_rows", "reason=attribute_count,signal=spans", 1},
 	} {
 		if got := sums[c.name][c.attrs]; got != c.want {
 			t.Errorf("%s{%s} = %d, want %d (all points: %v)", c.name, c.attrs, got, c.want, sums[c.name])
