@@ -36,11 +36,16 @@ import (
 	"google.golang.org/api/option"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cli/quarantinereplay"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cliauth"
 )
 
-// bigQueryClientOptions returns extra client options for the BigQuery
-// source. Tests point it at a fake server.
-var bigQueryClientOptions = func() []option.ClientOption { return nil }
+// bigQueryClientOptions and storageClientOptions return extra client options
+// for the BigQuery source and Cloud Storage object fetcher. Tests point them at
+// fake servers.
+var (
+	bigQueryClientOptions = func() []option.ClientOption { return nil }
+	storageClientOptions  = func() []option.ClientOption { return nil }
+)
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -74,6 +79,7 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		rateLimit      = fs.Float64("rate-limit", 0, "Maximum records replayed per second (0 means no limit)")
 		checkpointPath = fs.String("checkpoint-file", "", "File that records the run's progress; a rerun with the same file, source, and filters resumes after the last handled record (or replays the cursor ingest_time BigQuery bucket across all row_fp groups at least once when a legacy, empty-key, or boundary-group-mutated cursor whose saved (canonical_row_key, group_count, prefix_sha256, group_sha256) no longer matches is rewound, while earlier ingest_time values stay excluded and later ingest_time values proceed normally)")
 	)
+	authFlags := cliauth.RegisterFlags(fs)
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -89,6 +95,9 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	}
 	if fs.NArg() > 0 {
 		return usage("unexpected arguments %q", fs.Args())
+	}
+	if err := authFlags.Validate(); err != nil {
+		return usage("%v", err)
 	}
 
 	if strings.TrimSpace(*signal) != "" {
@@ -204,13 +213,31 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	}
 
 	if *fetchGCS {
-		fetcher, cleanup, err := quarantinereplay.NewGCSObjectFetcher(ctx)
+		storageOpts, closeStorageAuth, err := authFlags.StorageOptions(ctx, nil, storageClientOptions()...)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "initializing GCS authentication: %v\n", err)
+			return 1
+		}
+		defer closeStorageAuth()
+		fetcher, cleanup, err := quarantinereplay.NewGCSObjectFetcher(ctx, storageOpts...)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "initializing GCS object fetcher: %v\n", err)
 			return 1
 		}
 		defer cleanup()
 		opts.ObjectFetcher = fetcher
+	}
+
+	var bqOpts []option.ClientOption
+	if bqMode {
+		var closeBQAuth func()
+		var bqAuthErr error
+		bqOpts, closeBQAuth, bqAuthErr = authFlags.BigQueryRESTOptions(ctx, bigQueryClientOptions()...)
+		if bqAuthErr != nil {
+			_, _ = fmt.Fprintf(stderr, "initializing BigQuery authentication: %v\n", bqAuthErr)
+			return 1
+		}
+		defer closeBQAuth()
 	}
 
 	var (
@@ -252,7 +279,7 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		err error
 	)
 	if bqMode {
-		sum, err = quarantinereplay.ReplayBigQuery(ctx, src, sink, opts, bigQueryClientOptions()...)
+		sum, err = quarantinereplay.ReplayBigQuery(ctx, src, sink, opts, bqOpts...)
 	} else {
 		sum, err = quarantinereplay.Replay(ctx, in, sink, opts)
 	}
