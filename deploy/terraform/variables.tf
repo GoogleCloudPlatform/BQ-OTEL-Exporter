@@ -464,6 +464,23 @@ variable "alerts_partition_expiration_days" {
   }
 }
 
+variable "enable_alerts_dead_letter_topic" {
+  description = "When enable_continuous_queries is true, also create a Pub/Sub dead-letter topic and attach dead_letter_policy to the otel_alerts BigQuery subscription so messages that fail schema conversion or delivery are routed to the dead-letter topic instead of being redelivered until retention expires."
+  type        = bool
+  default     = false
+}
+
+variable "alerts_dead_letter_max_delivery_attempts" {
+  description = "Maximum delivery attempts before otel_alerts_bq forwards an undeliverable alert message to the dead-letter topic when enable_alerts_dead_letter_topic is true (5 to 100)."
+  type        = number
+  default     = 5
+
+  validation {
+    condition     = var.alerts_dead_letter_max_delivery_attempts >= 5 && var.alerts_dead_letter_max_delivery_attempts <= 100 && floor(var.alerts_dead_letter_max_delivery_attempts) == var.alerts_dead_letter_max_delivery_attempts
+    error_message = "alerts_dead_letter_max_delivery_attempts must be a whole number from 5 to 100."
+  }
+}
+
 # --- Looker Studio dashboard template ---
 #
 # Off by default. When looker_studio_template_report_id is set, outputs.tf
