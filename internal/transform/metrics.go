@@ -381,7 +381,10 @@ func PreserveMetricOrdinalPeers(md pmetric.Metrics, candidateIndices, retryableI
 // ResolveMetricPointFingerprints computes the point_fingerprint for every data
 // point in md in the exact flattened (ResourceMetrics -> ScopeMetrics ->
 // Metrics -> DataPoints) walk order of MetricRows, without allocating Row maps
-// or JSON strings.
+// or JSON strings. Data points whose resource, scope, metadata, attributes, or
+// exemplar filtered_attributes exceed Limits.MaxNestingDepth (defaulting to
+// DefaultLimits().MaxNestingDepth when <= 0) produce "" without unbounded
+// recursion.
 func ResolveMetricPointFingerprints(md pmetric.Metrics, opts Options) []string {
 	// Redact first so point fingerprints match MetricRows without mutating
 	// caller-owned md.
@@ -391,54 +394,69 @@ func ResolveMetricPointFingerprints(md pmetric.Metrics, opts Options) []string {
 		return out
 	}
 
+	depthLimits := opts.Limits
+	if depthLimits.MaxNestingDepth <= 0 {
+		depthLimits.MaxNestingDepth = DefaultLimits().MaxNestingDepth
+	}
+
 	v1Fingerprints := fingerprinterV1{}
 	v1Hash := sha256.New()
 
 	for _, rm := range md.ResourceMetrics().All() {
 		resource := rm.Resource()
+		resTooDeep := depthLimits.exceedsMaxDepthMap(resource.Attributes())
 		svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
 
 		for _, sm := range rm.ScopeMetrics().All() {
 			scope := sm.Scope()
+			scopeTooDeep := resTooDeep || depthLimits.exceedsMaxDepthMap(scope.Attributes())
 			var origin metricOrigin
 			hasOrigin := false
 			ensureOrigin := func() metricOrigin {
 				if !hasOrigin {
+					var originDigest [32]byte
+					if !scopeTooDeep {
+						originDigest = hashOriginV1(v1Hash, resource, rm.SchemaUrl(), scope, sm.SchemaUrl(), opts.onSHA256)
+					}
 					origin = metricOrigin{
 						svc:      svc,
-						v1Digest: hashOriginV1(v1Hash, resource, rm.SchemaUrl(), scope, sm.SchemaUrl(), opts.onSHA256),
+						v1Digest: originDigest,
 					}
 					hasOrigin = true
 				}
 				return origin
 			}
-			appendFP := func(
-				ts, startTS pcommon.Timestamp,
-				flags pmetric.DataPointFlags,
-				attrs pcommon.Map,
-				exemplars pmetric.ExemplarSlice,
-				desc metricDescriptor,
-				writeValue func(hash.Hash),
-			) {
-				orig := ensureOrigin()
-				fp := v1Fingerprints.nextMetricFingerprint(func(ordinal int) [32]byte {
-					return hashMetricPointV1(v1Hash, ts, startTS, flags, attrs, exemplars, desc, orig, writeValue, ordinal)
-				})
-				out = append(out, fp)
-			}
 
 			for _, m := range sm.Metrics().All() {
+				metaTooDeep := scopeTooDeep || depthLimits.exceedsMaxDepthMap(m.Metadata())
 				desc := metricDescriptor{
 					name:    sanitize(m.Name()),
 					unit:    sanitize(m.Unit()),
 					rawMeta: m.Metadata(),
+				}
+				appendFP := func(
+					ts, startTS pcommon.Timestamp,
+					flags pmetric.DataPointFlags,
+					attrs pcommon.Map,
+					exemplars pmetric.ExemplarSlice,
+					writeValue func(hash.Hash),
+				) {
+					if metaTooDeep || pointExceedsMaxDepth(depthLimits, attrs, exemplars) {
+						out = append(out, "")
+						return
+					}
+					orig := ensureOrigin()
+					fp := v1Fingerprints.nextMetricFingerprint(func(ordinal int) [32]byte {
+						return hashMetricPointV1(v1Hash, ts, startTS, flags, attrs, exemplars, desc, orig, writeValue, ordinal)
+					})
+					out = append(out, fp)
 				}
 
 				switch m.Type() {
 				case pmetric.MetricTypeGauge:
 					desc.metricType = MetricTypeGauge
 					for _, dp := range m.Gauge().DataPoints().All() {
-						appendFP(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, func(hh hash.Hash) {
+						appendFP(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), func(hh hash.Hash) {
 							writeHashNumberValueV1(hh, dp)
 						})
 					}
@@ -449,7 +467,7 @@ func ResolveMetricPointFingerprints(md pmetric.Metrics, opts Options) []string {
 					monotonic := m.Sum().IsMonotonic()
 					desc.monotonic = &monotonic
 					for _, dp := range m.Sum().DataPoints().All() {
-						appendFP(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, func(hh hash.Hash) {
+						appendFP(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), func(hh hash.Hash) {
 							writeHashNumberValueV1(hh, dp)
 						})
 					}
@@ -458,7 +476,7 @@ func ResolveMetricPointFingerprints(md pmetric.Metrics, opts Options) []string {
 					desc.metricType = MetricTypeHistogram
 					desc.temporality = temporalityName(m.Histogram().AggregationTemporality())
 					for _, dp := range m.Histogram().DataPoints().All() {
-						appendFP(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, func(hh hash.Hash) {
+						appendFP(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), func(hh hash.Hash) {
 							writeHashHistogramValueV1(hh, dp)
 						})
 					}
@@ -467,7 +485,7 @@ func ResolveMetricPointFingerprints(md pmetric.Metrics, opts Options) []string {
 					desc.metricType = MetricTypeExponentialHistogram
 					desc.temporality = temporalityName(m.ExponentialHistogram().AggregationTemporality())
 					for _, dp := range m.ExponentialHistogram().DataPoints().All() {
-						appendFP(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, func(hh hash.Hash) {
+						appendFP(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), func(hh hash.Hash) {
 							writeHashExpHistogramValueV1(hh, dp)
 						})
 					}
@@ -475,7 +493,7 @@ func ResolveMetricPointFingerprints(md pmetric.Metrics, opts Options) []string {
 				case pmetric.MetricTypeSummary:
 					desc.metricType = MetricTypeSummary
 					for _, dp := range m.Summary().DataPoints().All() {
-						appendFP(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), pmetric.NewExemplarSlice(), desc, func(hh hash.Hash) {
+						appendFP(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), pmetric.NewExemplarSlice(), func(hh hash.Hash) {
 							writeHashSummaryValueV1(hh, dp)
 						})
 					}
@@ -484,6 +502,18 @@ func ResolveMetricPointFingerprints(md pmetric.Metrics, opts Options) []string {
 		}
 	}
 	return out
+}
+
+func pointExceedsMaxDepth(l Limits, attrs pcommon.Map, exemplars pmetric.ExemplarSlice) bool {
+	if l.exceedsMaxDepthMap(attrs) {
+		return true
+	}
+	for _, ex := range exemplars.All() {
+		if l.exceedsMaxDepthMap(ex.FilteredAttributes()) {
+			return true
+		}
+	}
+	return false
 }
 
 func uint64SliceToInt64(in []uint64) []int64 {
