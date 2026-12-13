@@ -91,9 +91,9 @@ jobs:
           reuse_chart="$RUNNER_TEMP/reuse-values-chart"
           rm -rf "$reuse_chart"
           cp -r deploy/helm/bigquery-otel-collector "$reuse_chart"
-          awk '/^(persistence|autoscaling|sendingQueue|terminationGracePeriodSeconds):/ {skip=1; next} /^[^[:space:]#]/ {skip=0} !skip' \
+          awk '/^(persistence|autoscaling|sendingQueue|terminationGracePeriodSeconds|telemetry):/ {skip=1; next} /^[^[:space:]#]/ {skip=0} !skip' \
             deploy/helm/bigquery-otel-collector/values.yaml > "$reuse_chart/values.yaml"
-          if grep -Eq '^(persistence|autoscaling|sendingQueue|terminationGracePeriodSeconds):' "$reuse_chart/values.yaml"; then
+          if grep -Eq '^(persistence|autoscaling|sendingQueue|terminationGracePeriodSeconds|telemetry):' "$reuse_chart/values.yaml"; then
             echo "the reuse-values chart copy still has a block it must lack"; exit 1
           fi
           # expect_render_failure HELM WANT ARGS... fails the job unless
@@ -136,6 +136,9 @@ jobs:
             # as it does for the rendered exporter config.
             "$helm_bin" template bq-otel deploy/helm/bigquery-otel-collector --set sendingQueue.batch.enabled=true --set sendingQueue.batch.maxSize=4000 \
               --set-string bigquery.logs.synthesizeInsertID=FALSE > /dev/null
+            # "false" disables health_check across templates and frees port 13133.
+            "$helm_bin" template bq-otel deploy/helm/bigquery-otel-collector --set-string healthCheck.enabled=false \
+              --set telemetry.metrics.port=13133 > /dev/null
             # Values a resource cannot do without fail the render with a message
             # rather than an empty field that Kubernetes would refuse.
             expect_render_failure "$helm_bin" 'persistentQueue.mountPath must be set' \
@@ -150,6 +153,14 @@ jobs:
               deploy/helm/bigquery-otel-collector --set persistence.enabled=true --set persistence.size=null
             expect_render_failure "$helm_bin" 'persistentQueue.size must be set' \
               deploy/helm/bigquery-otel-collector --set persistentQueue.enabled=true --set persistentQueue.size=null
+            expect_render_failure "$helm_bin" 'valid DNS-1035 label' \
+              deploy/helm/bigquery-otel-collector --set persistentQueue.enabled=true --set persistentQueue.serviceName=123-headless
+            expect_render_failure "$helm_bin" 'without leading zeros' \
+              deploy/helm/bigquery-otel-collector --set-string telemetry.metrics.port=010
+            expect_render_failure "$helm_bin" 'must be a boolean' \
+              deploy/helm/bigquery-otel-collector --set-string healthCheck.enabled=no
+            expect_render_failure "$helm_bin" 'must be a boolean' \
+              deploy/helm/bigquery-otel-collector --set-string healthCheck.enabled=0
           }
           validate_chart helm
           helm341_dir="$RUNNER_TEMP/helm-v3.4.1"
