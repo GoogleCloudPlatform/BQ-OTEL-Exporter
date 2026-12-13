@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -364,6 +365,22 @@ func troubleshootingConfigKeyProblems(inventoryKeys, liveStructKeys map[string]b
 	return probs
 }
 
+// tsCLIConflictingFlags lists flag pairs that a CLI rejects with exit status 2
+// when one invocation sets both (see the flag validation in
+// cmd/bq-quarantine-replay/main.go), so a documented invocation must choose
+// one of each pair.
+var tsCLIConflictingFlags = map[string][][2]string{
+	"bq-quarantine-replay": {
+		{"input", "bq-project"},
+		{"input", "bq-dataset"},
+		{"input", "bq-table"},
+		{"input", "bq-location"},
+		{"output", "otlp-endpoint"},
+		{"dry-run", "otlp-endpoint"},
+		{"dry-run", "checkpoint-file"},
+	},
+}
+
 func troubleshootingCLIFlagProblems(cliFlags map[string]map[string]bool, docName, markdown string) []string {
 	var probs []string
 	seenCmds := map[string]bool{}
@@ -377,6 +394,7 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]map[string]bool, docName
 				continue
 			}
 			seenCmds[cmd] = true
+			used := map[string]bool{}
 			for j := i + 1; j < len(fields); j++ {
 				tok := fields[j]
 				if tok == "&&" || tok == "||" || tok == "|" || tok == ";" {
@@ -392,8 +410,14 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]map[string]bool, docName
 					continue
 				}
 				flagName := m[1]
+				used[flagName] = true
 				if !allowed[flagName] {
 					probs = append(probs, fmt.Sprintf("%s:%d: %s uses unknown flag %q", docName, lineNo, cmd, tok))
+				}
+			}
+			for _, pair := range tsCLIConflictingFlags[cmd] {
+				if used[pair[0]] && used[pair[1]] {
+					probs = append(probs, fmt.Sprintf("%s:%d: %s combines -%s with -%s; the CLI rejects that pair with exit status 2", docName, lineNo, cmd, pair[0], pair[1]))
 				}
 			}
 		}
@@ -462,6 +486,54 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]map[string]bool, docName
 	return probs
 }
 
+// tsCreateTimeOnlyTableKeys returns the per-table settings that the exporter
+// applies only on its auto_create.tables provisioning path (new tables, plus
+// the dedup view and search index that path manages). With auto_create.tables
+// off it applies none of them to an existing table, and only compares
+// partitioning and clustering with it to log a startup WARN, so a recipe that
+// leaves table creation off must not set them.
+func tsCreateTimeOnlyTableKeys() []string {
+	tableKeys := []string{"partition_expiration_days", "require_partition_filter", "kms_key_name", "labels", "max_staleness"}
+	signalKeys := slices.Concat(tableKeys, []string{"partition_granularity", "clustering", "search_index"})
+	var keys []string
+	for _, signal := range []string{"traces", "logs", "metrics"} {
+		for _, key := range signalKeys {
+			keys = append(keys, signal+"."+key)
+		}
+	}
+	for _, key := range tableKeys {
+		keys = append(keys, "quarantine."+key)
+	}
+	return keys
+}
+
+// tsMapHasPath reports whether the decoded YAML mapping m sets the dotted key.
+func tsMapHasPath(m map[string]any, dotted string) bool {
+	head, rest, nested := strings.Cut(dotted, ".")
+	v, ok := m[head]
+	if !ok || !nested {
+		return ok
+	}
+	child, ok := v.(map[string]any)
+	return ok && tsMapHasPath(child, rest)
+}
+
+// tsRecipeScopeProblems keeps recipes exporter-only, as the guide's recipe
+// note says: a block that defines receivers or service pipelines would read as
+// a complete Collector configuration.
+func tsRecipeScopeProblems(docName string, line int, doc map[string]any) []string {
+	var probs []string
+	if _, ok := doc["receivers"]; ok {
+		probs = append(probs, fmt.Sprintf("%s:%d: recipe defines receivers; recipes are exporter-only snippets", docName, line))
+	}
+	if svc, ok := doc["service"].(map[string]any); ok {
+		if _, ok := svc["pipelines"]; ok {
+			probs = append(probs, fmt.Sprintf("%s:%d: recipe defines service.pipelines; recipes are exporter-only snippets", docName, line))
+		}
+	}
+	return probs
+}
+
 func troubleshootingYAMLRecipeProblems(docName, markdown string) []string {
 	var probs []string
 	recipeCount := 0
@@ -483,6 +555,7 @@ func troubleshootingYAMLRecipeProblems(docName, markdown string) []string {
 		if !hasExporters {
 			continue
 		}
+		probs = append(probs, tsRecipeScopeProblems(docName, blk.line, doc)...)
 		exporters, ok := exportersRaw.(map[string]any)
 		if !ok {
 			probs = append(probs, fmt.Sprintf("%s:%d: exporters block must be a YAML mapping", docName, blk.line))
@@ -521,6 +594,13 @@ func troubleshootingYAMLRecipeProblems(docName, markdown string) []string {
 			if err := confmap.Validate(cfg); err != nil {
 				probs = append(probs, fmt.Sprintf("%s:%d: exporters.%s confmap.Validate() failed: %v", docName, blk.line, id, err))
 				continue
+			}
+			if !cfg.AutoCreate.Tables {
+				for _, key := range tsCreateTimeOnlyTableKeys() {
+					if tsMapHasPath(bqMap, key) {
+						probs = append(probs, fmt.Sprintf("%s:%d: exporters.%s sets create-time-only %s without auto_create.tables: true; the exporter never applies it to an existing table", docName, blk.line, id, key))
+					}
+				}
 			}
 			if cfg.QueueSettings.HasValue() && cfg.QueueSettings.Get().StorageID.HasValue() {
 				storageID := cfg.QueueSettings.Get().StorageID.Get().ComponentID().String()
@@ -566,7 +646,193 @@ func checkRecipeStorageExtensionWiring(docName string, line int, exporterID, sto
 	return probs
 }
 
-var tsOffload401PermanentRE = regexp.MustCompile("(?i)`?401`?\\s*/\\s*`?403`?")
+var (
+	// tsHTTPStatusRE matches a three-digit HTTP 4xx or 5xx status code in
+	// prose, whatever backticks, commas, slashes, or words surround it.
+	tsHTTPStatusRE = regexp.MustCompile(`\b[45][0-9]{2}\b`)
+	// tsOffloadExcludingRE matches an "excluding ..." or "except ..." clause
+	// and captures the run of status codes it names, whether they are
+	// separated by commas, slashes, spaces, "or", or "and".
+	tsOffloadExcludingRE = regexp.MustCompile("(?i)\\b(?:excluding|except)\\b[^0-9();|]{0,40}?(`?\\b[45][0-9]{2}\\b`?(?:(?:\\s*[,/]\\s*|\\s+)(?:(?:or|and)\\s+)?`?\\b[45][0-9]{2}\\b`?)*)")
+	// tsOffloadHTTPClassRE matches an offload_errors HTTP class label value.
+	tsOffloadHTTPClassRE = regexp.MustCompile(`\bhttp_(?:[45][0-9]{2}|[45]xx)\b`)
+)
+
+// tsOffloadHTTPClassification is the GCS offload HTTP status classification,
+// derived from offload.ClassifyOffloadError so the docs checks follow the code
+// rather than a hand-maintained status list.
+type tsOffloadHTTPClassification struct {
+	statusPermanent map[int]bool    // permanence of each 4xx and 5xx status
+	classPermanent  map[string]bool // permanence of each http_* class label
+	namedPermanent  []int           // permanent statuses with their own class, such as 403
+	retryable4xx    []int           // 4xx statuses that are retried, not quarantined, such as 401
+}
+
+func tsClassifyOffloadHTTPStatuses() (tsOffloadHTTPClassification, []string) {
+	cls := tsOffloadHTTPClassification{
+		statusPermanent: map[int]bool{},
+		classPermanent:  map[string]bool{},
+	}
+	var probs []string
+	for status := 400; status <= 599; status++ {
+		class, permanent := offload.ClassifyOffloadError(&offload.GCSHTTPError{StatusCode: status})
+		if seen, ok := cls.classPermanent[class]; ok && seen != permanent {
+			probs = append(probs, fmt.Sprintf("internal/offload classifies %s as both permanent and retryable (HTTP %d)", class, status))
+		}
+		cls.statusPermanent[status] = permanent
+		cls.classPermanent[class] = permanent
+		if permanent && class == "http_"+strconv.Itoa(status) {
+			cls.namedPermanent = append(cls.namedPermanent, status)
+		}
+		if !permanent && status < 500 {
+			cls.retryable4xx = append(cls.retryable4xx, status)
+		}
+	}
+	return cls, probs
+}
+
+// classes returns the sorted http_* class labels with the given permanence.
+func (c tsOffloadHTTPClassification) classes(permanent bool) []string {
+	var out []string
+	for class, p := range c.classPermanent {
+		if p == permanent {
+			out = append(out, class)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// tsHTTPStatusSet returns the 4xx and 5xx status codes named in s.
+func tsHTTPStatusSet(s string) map[int]bool {
+	out := map[int]bool{}
+	for _, m := range tsHTTPStatusRE.FindAllString(s, -1) {
+		if n, err := strconv.Atoi(m); err == nil {
+			out[n] = true
+		}
+	}
+	return out
+}
+
+// tsOffloadHTTPClassSet returns the http_* class labels named in s.
+func tsOffloadHTTPClassSet(s string) map[string]bool {
+	out := map[string]bool{}
+	for _, class := range tsOffloadHTTPClassRE.FindAllString(s, -1) {
+		out[class] = true
+	}
+	return out
+}
+
+// tsSplitPermanentOffloadMeaning splits the status codes in the permanent
+// offload row's Meaning cell into those its excluding clauses name and all
+// others, which the row claims fail permanently.
+func tsSplitPermanentOffloadMeaning(meaning string) (claimed, excluded map[int]bool, hasExcluding bool) {
+	excluded = map[int]bool{}
+	var outside strings.Builder
+	last := 0
+	for _, m := range tsOffloadExcludingRE.FindAllStringSubmatchIndex(meaning, -1) {
+		hasExcluding = true
+		outside.WriteString(meaning[last:m[2]])
+		outside.WriteByte(' ')
+		maps.Copy(excluded, tsHTTPStatusSet(meaning[m[2]:m[3]]))
+		last = m[3]
+	}
+	outside.WriteString(meaning[last:])
+	return tsHTTPStatusSet(outside.String()), excluded, hasExcluding
+}
+
+// troubleshootingPermanentOffloadRowProblems checks the offload row that
+// routes rows to quarantine: its classes and the statuses it claims fail
+// permanently must be permanent in internal/offload, and its excluding clause
+// must name exactly the retried 4xx statuses (401, 408, 429).
+func troubleshootingPermanentOffloadRowProblems(where string, cls tsOffloadHTTPClassification, metric, meaning string) []string {
+	var probs []string
+	listed := tsOffloadHTTPClassSet(metric)
+	for _, class := range cls.classes(true) {
+		if !listed[class] {
+			probs = append(probs, fmt.Sprintf("%s: permanent offload row missing %s", where, class))
+		}
+	}
+	for _, class := range slices.Sorted(maps.Keys(listed)) {
+		permanent, known := cls.classPermanent[class]
+		switch {
+		case !known:
+			probs = append(probs, fmt.Sprintf("%s: permanent offload row lists unknown offload class %s", where, class))
+		case !permanent:
+			probs = append(probs, fmt.Sprintf("%s: permanent offload row must not classify HTTP %s as permanent/quarantined (internal/offload retries class %s)", where, strings.TrimPrefix(class, "http_"), class))
+		}
+	}
+
+	claimed, excluded, hasExcluding := tsSplitPermanentOffloadMeaning(meaning)
+	for _, status := range slices.Sorted(maps.Keys(claimed)) {
+		if !cls.statusPermanent[status] {
+			probs = append(probs, fmt.Sprintf("%s: permanent offload row must not classify HTTP %d as permanent/quarantined (internal/offload retries it; name it only in the excluding clause)", where, status))
+		}
+	}
+	for _, status := range cls.namedPermanent {
+		if !claimed[status] {
+			probs = append(probs, fmt.Sprintf("%s: permanent offload row must name permanent HTTP %d outside its excluding clause", where, status))
+		}
+	}
+	if !hasExcluding {
+		return append(probs, fmt.Sprintf("%s: permanent offload row must name the retryable 4xx statuses %v in an excluding clause", where, cls.retryable4xx))
+	}
+	for _, status := range cls.retryable4xx {
+		if !excluded[status] {
+			probs = append(probs, fmt.Sprintf("%s: permanent offload row's excluding clause must name retryable HTTP %d", where, status))
+		}
+	}
+	for _, status := range slices.Sorted(maps.Keys(excluded)) {
+		if cls.statusPermanent[status] {
+			probs = append(probs, fmt.Sprintf("%s: permanent offload row's excluding clause names HTTP %d, which internal/offload classifies as permanent", where, status))
+		}
+	}
+	return probs
+}
+
+// troubleshootingRetryableOffloadRowProblems checks the http_401 offload row:
+// it must list every retryable class, name every retried 4xx status, and say
+// that these failures are retried rather than quarantined.
+func troubleshootingRetryableOffloadRowProblems(where string, cls tsOffloadHTTPClassification, metric, meaning string) []string {
+	var probs []string
+	listed := tsOffloadHTTPClassSet(metric)
+	for _, class := range cls.classes(false) {
+		if !listed[class] {
+			probs = append(probs, fmt.Sprintf("%s: retryable offload row missing %s", where, class))
+		}
+	}
+	for _, class := range slices.Sorted(maps.Keys(listed)) {
+		permanent, known := cls.classPermanent[class]
+		switch {
+		case !known:
+			probs = append(probs, fmt.Sprintf("%s: retryable offload row lists unknown offload class %s", where, class))
+		case permanent:
+			probs = append(probs, fmt.Sprintf("%s: retryable offload row must not list permanent class %s", where, class))
+		}
+	}
+	named := tsHTTPStatusSet(meaning)
+	for _, status := range slices.Sorted(maps.Keys(named)) {
+		if cls.statusPermanent[status] {
+			probs = append(probs, fmt.Sprintf("%s: retryable offload row must not describe permanent HTTP %d as retryable", where, status))
+		}
+	}
+	for _, status := range cls.retryable4xx {
+		if !named[status] {
+			probs = append(probs, fmt.Sprintf("%s: retryable offload row must name retryable HTTP %d", where, status))
+		}
+	}
+	lower := strings.ToLower(meaning)
+	if !strings.Contains(lower, "retryable") {
+		probs = append(probs, fmt.Sprintf("%s: http_401 offload row must describe HTTP 401 as retryable", where))
+	}
+	if !strings.Contains(lower, "not") || !strings.Contains(lower, "quarantine") {
+		probs = append(probs, fmt.Sprintf("%s: http_401 offload row must note that 401 is not written to quarantine", where))
+	}
+	if strings.Contains(lower, "failed permanently") {
+		probs = append(probs, fmt.Sprintf("%s: http_401 offload row must not describe HTTP 401 as permanent", where))
+	}
+	return probs
+}
 
 func troubleshootingOffloadClassificationProblems(docName, markdown string) []string {
 	var probs []string
@@ -579,6 +845,8 @@ func troubleshootingOffloadClassificationProblems(docName, markdown string) []st
 			probs = append(probs, fmt.Sprintf("internal/offload classified HTTP %d as retryable, want permanent", status))
 		}
 	}
+	cls, clsProbs := tsClassifyOffloadHTTPStatuses()
+	probs = append(probs, clsProbs...)
 
 	inSection := false
 	foundPermanentRow := false
@@ -604,30 +872,14 @@ func troubleshootingOffloadClassificationProblems(docName, markdown string) []st
 		if !strings.Contains(col1, "otelcol_exporter_bigquery_offload_errors") {
 			continue
 		}
-		isPermanentRow := strings.Contains(col1, `reason="offload_permanent"`) && !strings.Contains(strings.ToLower(col1), "without")
-		if isPermanentRow {
+		where := fmt.Sprintf("%s:%d", docName, lineIdx+1)
+		switch {
+		case strings.Contains(col1, `reason="offload_permanent"`) && !strings.Contains(strings.ToLower(col1), "without"):
 			foundPermanentRow = true
-			for _, want := range []string{"http_400", "http_403", "http_404"} {
-				if !strings.Contains(col1, want) {
-					probs = append(probs, fmt.Sprintf("%s:%d: permanent offload row missing %s", docName, lineIdx+1, want))
-				}
-			}
-			if strings.Contains(col1, "http_401") || tsOffload401PermanentRE.MatchString(col2) {
-				probs = append(probs, fmt.Sprintf("%s:%d: permanent offload row must not classify HTTP 401 as permanent/quarantined", docName, lineIdx+1))
-			}
-		}
-		if strings.Contains(col1, "http_401") {
+			probs = append(probs, troubleshootingPermanentOffloadRowProblems(where, cls, col1, col2)...)
+		case strings.Contains(col1, "http_401"):
 			foundRetryable401Row = true
-			lowerCol2 := strings.ToLower(col2)
-			if !strings.Contains(lowerCol2, "retryable") {
-				probs = append(probs, fmt.Sprintf("%s:%d: http_401 offload row must describe HTTP 401 as retryable", docName, lineIdx+1))
-			}
-			if !strings.Contains(lowerCol2, "not") || !strings.Contains(lowerCol2, "quarantine") {
-				probs = append(probs, fmt.Sprintf("%s:%d: http_401 offload row must note that 401 is not written to quarantine", docName, lineIdx+1))
-			}
-			if strings.Contains(lowerCol2, "failed permanently") {
-				probs = append(probs, fmt.Sprintf("%s:%d: http_401 offload row must not describe HTTP 401 as permanent", docName, lineIdx+1))
-			}
+			probs = append(probs, troubleshootingRetryableOffloadRowProblems(where, cls, col1, col2)...)
 		}
 	}
 	if !foundPermanentRow {
@@ -746,6 +998,7 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 		name     string
 		mutate   func(doc, staged string) (string, string)
 		wantSubs string
+		alsoWant []string
 	}{
 		{
 			name: "broken_relative_file_link",
@@ -883,6 +1136,77 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 			wantSubs: "permanent offload row must not classify HTTP 401 as permanent/quarantined",
 		},
 		{
+			name: "offload_401_comma_separated_in_permanent_list_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc, "(`400`, `403`, `404`", "(`400`, `401`, `403`, `404`", 1), staged
+			},
+			wantSubs: "permanent offload row must not classify HTTP 401 as permanent/quarantined",
+		},
+		{
+			name: "offload_401_dropped_from_excluding_clause_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc, "excluding `401`/`408`/`429`", "excluding `408`/`429`", 1), staged
+			},
+			wantSubs: "permanent offload row's excluding clause must name retryable HTTP 401",
+		},
+		{
+			name: "offload_401_comma_listed_and_dropped_from_excluding_clause_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"(`400`, `403`, `404`, other `4xx` excluding `401`/`408`/`429`",
+					"(`400`, `401`, `403`, `404`, other `4xx` excluding `408`/`429`", 1), staged
+			},
+			wantSubs: "permanent offload row must not classify HTTP 401 as permanent/quarantined",
+			alsoWant: []string{"permanent offload row's excluding clause must name retryable HTTP 401"},
+		},
+		{
+			name: "yaml_recipe_create_time_partition_granularity_without_auto_create_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc, "      table: otel_logs\n", "      table: otel_logs\n      partition_granularity: HOUR\n", 1), staged
+			},
+			wantSubs: "exporters.bigquery sets create-time-only logs.partition_granularity without auto_create.tables: true",
+		},
+		{
+			name: "yaml_recipe_create_time_quarantine_expiration_without_auto_create_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc, "      table: otel_quarantine\n", "      table: otel_quarantine\n      partition_expiration_days: 30\n", 1), staged
+			},
+			wantSubs: "exporters.bigquery sets create-time-only quarantine.partition_expiration_days without auto_create.tables: true",
+		},
+		{
+			name: "yaml_recipe_with_receivers_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc, "```yaml\nexporters:\n", "```yaml\nreceivers:\n  otlp: {}\n\nexporters:\n", 1), staged
+			},
+			wantSubs: "recipe defines receivers; recipes are exporter-only snippets",
+		},
+		{
+			name: "yaml_recipe_with_service_pipelines_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc, "  extensions: [file_storage]\n", "  extensions: [file_storage]\n  pipelines:\n    logs:\n      exporters: [bigquery]\n", 1), staged
+			},
+			wantSubs: "recipe defines service.pipelines; recipes are exporter-only snippets",
+		},
+		{
+			name: "quarantine_replay_input_combined_with_bq_source_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"  -checkpoint-file=/tmp/quarantine-replay.ckpt\n",
+					"  -checkpoint-file=/tmp/quarantine-replay.ckpt \\\n  -input=/tmp/quarantine.jsonl\n", 1), staged
+			},
+			wantSubs: "bq-quarantine-replay combines -input with -bq-project",
+			alsoWant: []string{"combines -input with -bq-dataset", "combines -input with -bq-table"},
+		},
+		{
+			name: "quarantine_replay_output_combined_with_otlp_endpoint_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"  -otlp-endpoint=http://localhost:4318 \\\n",
+					"  -otlp-endpoint=http://localhost:4318 \\\n  -output=/tmp/replayed.jsonl \\\n", 1), staged
+			},
+			wantSubs: "bq-quarantine-replay combines -output with -otlp-endpoint",
+		},
+		{
 			name: "staged_contrib_readme_missing_troubleshooting_link",
 			mutate: func(doc, staged string) (string, string) {
 				return doc, strings.ReplaceAll(staged, troubleshootingContribURL, "https://example.invalid/removed")
@@ -896,8 +1220,10 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 			mutDoc, mutStaged := tc.mutate(baseDoc, baseStaged)
 			require.Truef(t, mutDoc != baseDoc || mutStaged != baseStaged, "mutation %s did not change input", tc.name)
 			probs := allProblems(mutDoc, mutStaged)
-			if !slices.ContainsFunc(probs, func(p string) bool { return strings.Contains(p, tc.wantSubs) }) {
-				t.Fatalf("expected problem containing %q, got %v", tc.wantSubs, probs)
+			for _, want := range append([]string{tc.wantSubs}, tc.alsoWant...) {
+				if !slices.ContainsFunc(probs, func(p string) bool { return strings.Contains(p, want) }) {
+					t.Fatalf("expected problem containing %q, got %v", want, probs)
+				}
 			}
 		})
 	}
@@ -987,4 +1313,234 @@ func TestTroubleshootingYAMLRecipeScannerEdgeCases(t *testing.T) {
 			return strings.Contains(p, "without a service.extensions list")
 		}), "got %v", probs)
 	})
+
+	createTimeRecipe := func(autoCreate string) string {
+		return "```yaml\nexporters:\n  bigquery:\n    project: my-project\n    dataset: otel\n" + autoCreate +
+			"    traces:\n      search_index:\n        columns: [trace_id, span_id]\n" +
+			"    logs:\n      partition_granularity: HOUR\n" +
+			"    quarantine:\n      enabled: true\n      partition_expiration_days: 30\n```\n"
+	}
+
+	t.Run("create_time_table_keys_without_auto_create_tables_fail_closed", func(t *testing.T) {
+		probs := troubleshootingYAMLRecipeProblems("synthetic.md", fiveValid+createTimeRecipe(""))
+		for _, key := range []string{"traces.search_index", "logs.partition_granularity", "quarantine.partition_expiration_days"} {
+			tsRequireProblem(t, probs, "exporters.bigquery sets create-time-only "+key+" without auto_create.tables: true")
+		}
+	})
+
+	t.Run("create_time_table_keys_with_auto_create_tables_pass", func(t *testing.T) {
+		require.Empty(t, troubleshootingYAMLRecipeProblems("synthetic.md", fiveValid+createTimeRecipe("    auto_create:\n      tables: true\n")))
+	})
+
+	t.Run("create_time_table_keys_are_exporter_config_keys", func(t *testing.T) {
+		live := exporterKeySet()
+		for _, key := range tsCreateTimeOnlyTableKeys() {
+			require.Truef(t, isValidDocumentedConfigToken(live, key), "create-time-only key %q is not an exporter config key", key)
+		}
+	})
+
+	t.Run("full_collector_config_recipe_fails_closed", func(t *testing.T) {
+		doc := fiveValid + "```yaml\nreceivers:\n  otlp:\n    protocols:\n      grpc: {}\nexporters:\n  bigquery:\n    project: my-project\n    dataset: otel\nservice:\n  pipelines:\n    traces:\n      receivers: [otlp]\n      exporters: [bigquery]\n```\n"
+		probs := troubleshootingYAMLRecipeProblems("synthetic.md", doc)
+		tsRequireProblem(t, probs, "synthetic.md:32: recipe defines receivers")
+		tsRequireProblem(t, probs, "synthetic.md:32: recipe defines service.pipelines")
+	})
+}
+
+// tsRequireProblem fails the test unless some problem contains want.
+func tsRequireProblem(t *testing.T, probs []string, want string) {
+	t.Helper()
+	require.Truef(t, slices.ContainsFunc(probs, func(p string) bool { return strings.Contains(p, want) }),
+		"want a problem containing %q, got %v", want, probs)
+}
+
+// TestTroubleshootingOffloadClassificationSeparatorAgnostic proves the offload
+// table checks read status lists however they are punctuated: a retried 4xx
+// status (401, 408, 429) listed as permanent, or left out of the excluding
+// clause, fails whether the codes are separated by slashes, commas, spaces, or
+// words.
+func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
+	type offloadRows struct {
+		permanentClasses, permanentMeaning, retryableClasses, retryableMeaning string
+	}
+	base := offloadRows{
+		permanentClasses: "`class=\"http_400\"`, `http_403`, `http_404`, `http_4xx`, `md5_mismatch`",
+		permanentMeaning: "GCS upload failed permanently (`400`, `403`, `404`, other `4xx` excluding `401`/`408`/`429`, or object integrity mismatches) and routes affected rows to `otel_quarantine` instead of retrying.",
+		retryableClasses: "`class=\"http_401\"`, `http_408`, `http_429`, `http_5xx`, `request_canceled`",
+		retryableMeaning: "Transient GCS offload failure (`401`, `408`, `429`, `5xx`, or timeouts). These errors are **retryable** and are **not** written to `otel_quarantine`.",
+	}
+	section := func(r offloadRows) string {
+		return "## Oversize Rows and GCS Offload Tuning\n\n" +
+			"| Metric / reason | Meaning | Remediation |\n" +
+			"| --- | --- | --- |\n" +
+			"| `otelcol_exporter_bigquery_offload_errors` (" + r.permanentClasses + ") and `otelcol_exporter_bigquery_rejected_rows` (`reason=\"offload_permanent\"`) | " + r.permanentMeaning + " | Fix the bucket. |\n" +
+			"| `otelcol_exporter_bigquery_offload_errors` (" + r.retryableClasses + ") without `reason=\"offload_permanent\"` | " + r.retryableMeaning + " | Check credentials. |\n"
+	}
+	const (
+		permanent401  = "permanent offload row must not classify HTTP 401 as permanent/quarantined"
+		unexcluded401 = "permanent offload row's excluding clause must name retryable HTTP 401"
+	)
+	cases := []struct {
+		name   string
+		mutate func(r *offloadRows)
+		want   []string // empty: the section must pass
+	}{
+		{name: "slash_separated_excluding_clause_passes", mutate: func(*offloadRows) {}},
+		{name: "comma_separated_excluding_clause_passes", mutate: func(r *offloadRows) {
+			r.permanentMeaning = "GCS upload failed permanently (`400`, `403`, `404`, or other `4xx` excluding `401`, `408`, and `429`) and routes rows to `otel_quarantine`."
+		}},
+		{name: "plain_or_separated_except_clause_passes", mutate: func(r *offloadRows) {
+			r.permanentMeaning = "GCS upload failed permanently (400, 403, 404, or any other 4xx except 401, 408, or 429) and routes rows to otel_quarantine."
+		}},
+		{name: "space_separated_backtick_codes_pass", mutate: func(r *offloadRows) {
+			r.permanentMeaning = "GCS upload failed permanently (`400` `403` `404` and other `4xx` excluding retryable `401` `408` `429`) and routes rows to `otel_quarantine`."
+		}},
+		{name: "comma_separated_401_in_permanent_list_fails", want: []string{permanent401}, mutate: func(r *offloadRows) {
+			r.permanentMeaning = "GCS upload failed permanently (`400`, `401`, `403`, `404`, other `4xx` excluding `401`/`408`/`429`) and routes rows to `otel_quarantine`."
+		}},
+		{name: "slash_separated_401_in_permanent_list_fails", want: []string{permanent401}, mutate: func(r *offloadRows) {
+			r.permanentMeaning = "GCS upload failed permanently (`400`/`401`/`403`/`404`, other `4xx` excluding `401`/`408`/`429`) and routes rows to `otel_quarantine`."
+		}},
+		{name: "or_separated_401_in_permanent_list_fails", want: []string{permanent401}, mutate: func(r *offloadRows) {
+			r.permanentMeaning = "GCS upload failed permanently (400, 403, 404, or 401, or any other 4xx except 401, 408, or 429) and routes rows to otel_quarantine."
+		}},
+		{name: "401_dropped_from_excluding_clause_fails", want: []string{unexcluded401}, mutate: func(r *offloadRows) {
+			r.permanentMeaning = "GCS upload failed permanently (`400`, `403`, `404`, other `4xx` excluding `408`/`429`) and routes rows to `otel_quarantine`."
+		}},
+		{name: "401_comma_listed_and_dropped_from_excluding_clause_fails", want: []string{permanent401, unexcluded401}, mutate: func(r *offloadRows) {
+			r.permanentMeaning = "GCS upload failed permanently (`400`, `401`, `403`, `404`, other `4xx` excluding `408`/`429`) and routes rows to `otel_quarantine`."
+		}},
+		{name: "excluding_clause_removed_fails", want: []string{"permanent offload row must name the retryable 4xx statuses [401 408 429] in an excluding clause"}, mutate: func(r *offloadRows) {
+			r.permanentMeaning = "GCS upload failed permanently (`400`, `403`, `404`, or other `4xx`) and routes rows to `otel_quarantine`."
+		}},
+		{name: "429_dropped_from_comma_separated_excluding_clause_fails", want: []string{"permanent offload row's excluding clause must name retryable HTTP 429"}, mutate: func(r *offloadRows) {
+			r.permanentMeaning = "GCS upload failed permanently (`400`, `403`, `404`, or other `4xx` excluding `401`, `408`) and routes rows to `otel_quarantine`."
+		}},
+		{name: "permanent_403_moved_into_excluding_clause_fails", want: []string{
+			"permanent offload row's excluding clause names HTTP 403, which internal/offload classifies as permanent",
+			"permanent offload row must name permanent HTTP 403 outside its excluding clause",
+		}, mutate: func(r *offloadRows) {
+			r.permanentMeaning = "GCS upload failed permanently (`400`, `404`, other `4xx` excluding `401`/`403`/`408`/`429`) and routes rows to `otel_quarantine`."
+		}},
+		{name: "http_401_class_in_permanent_row_fails", want: []string{permanent401}, mutate: func(r *offloadRows) {
+			r.permanentClasses += ", `http_401`"
+		}},
+		{name: "permanent_row_missing_http_4xx_fails", want: []string{"permanent offload row missing http_4xx"}, mutate: func(r *offloadRows) {
+			r.permanentClasses = strings.Replace(r.permanentClasses, ", `http_4xx`", "", 1)
+		}},
+		{name: "unknown_class_in_permanent_row_fails", want: []string{"permanent offload row lists unknown offload class http_499"}, mutate: func(r *offloadRows) {
+			r.permanentClasses += ", `http_499`"
+		}},
+		{name: "retryable_row_lists_permanent_class_fails", want: []string{"retryable offload row must not list permanent class http_403"}, mutate: func(r *offloadRows) {
+			r.retryableClasses += ", `http_403`"
+		}},
+		{name: "retryable_row_missing_http_429_fails", want: []string{"retryable offload row missing http_429"}, mutate: func(r *offloadRows) {
+			r.retryableClasses = strings.Replace(r.retryableClasses, ", `http_429`", "", 1)
+		}},
+		{name: "retryable_row_meaning_drops_401_fails", want: []string{"retryable offload row must name retryable HTTP 401"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "`401`, ", "", 1)
+		}},
+		{name: "retryable_row_meaning_names_permanent_403_fails", want: []string{"retryable offload row must not describe permanent HTTP 403 as retryable"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "`401`, ", "`401`, `403`, ", 1)
+		}},
+		{name: "retryable_row_without_http_401_is_missing", want: []string{"missing retryable http_401 GCS offload row"}, mutate: func(r *offloadRows) {
+			r.retryableClasses = strings.Replace(r.retryableClasses, "`class=\"http_401\"`, ", "", 1)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := base
+			tc.mutate(&rows)
+			probs := troubleshootingOffloadClassificationProblems("synthetic.md", section(rows))
+			if len(tc.want) == 0 {
+				require.Empty(t, probs)
+				return
+			}
+			for _, want := range tc.want {
+				tsRequireProblem(t, probs, want)
+			}
+		})
+	}
+}
+
+// TestTroubleshootingCLIFlagConflicts proves that a documented invocation
+// combining flags the CLI rejects together fails the docs check, in shell
+// blocks and inline code alike, while separate invocations stay independent.
+func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
+	cliFlags := tsLoadCLIFlags(t)
+	for cmd, pairs := range tsCLIConflictingFlags {
+		for _, pair := range pairs {
+			require.Truef(t, cliFlags[cmd][pair[0]] && cliFlags[cmd][pair[1]], "%s does not define both -%s and -%s", cmd, pair[0], pair[1])
+		}
+	}
+	conflicts := func(doc string) []string {
+		var out []string
+		for _, p := range troubleshootingCLIFlagProblems(cliFlags, "synthetic.md", doc) {
+			if strings.Contains(p, " combines -") {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	cases := []struct {
+		name string
+		doc  string
+		want []string // empty: no conflict may be reported
+	}{
+		{
+			name: "input_with_bq_source_fails_closed",
+			doc:  "```bash\nbq-quarantine-replay \\\n  -bq-project=my-project \\\n  -bq-dataset=otel \\\n  -input=/tmp/quarantine.jsonl\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-dataset",
+			},
+		},
+		{
+			name: "input_with_bq_table_only_fails_closed",
+			doc:  "```sh\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-table=otel_quarantine\n```\n",
+			want: []string{"bq-quarantine-replay combines -input with -bq-table"},
+		},
+		{
+			name: "input_with_bq_location_in_inline_code_fails_closed",
+			doc:  "Run `bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-location=US` offline.\n",
+			want: []string{"synthetic.md:1: bq-quarantine-replay combines -input with -bq-location"},
+		},
+		{
+			name: "output_with_otlp_endpoint_fails_closed",
+			doc:  "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl -otlp-endpoint=http://localhost:4318\n```\n",
+			want: []string{"bq-quarantine-replay combines -output with -otlp-endpoint"},
+		},
+		{
+			name: "dry_run_with_checkpoint_file_and_otlp_endpoint_fails_closed",
+			doc:  "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -dry-run -checkpoint-file=/tmp/replay.ckpt -otlp-endpoint=http://localhost:4318\n```\n",
+			want: []string{
+				"bq-quarantine-replay combines -dry-run with -otlp-endpoint",
+				"bq-quarantine-replay combines -dry-run with -checkpoint-file",
+			},
+		},
+		{
+			name: "input_with_output_passes",
+			doc:  "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl -signal=spans\n```\n",
+		},
+		{
+			name: "bq_source_with_otlp_endpoint_passes",
+			doc:  "```bash\nbq-quarantine-replay -bq-project=my-project -bq-dataset=otel -bq-table=otel_quarantine -otlp-endpoint=http://localhost:4318\n```\n",
+		},
+		{
+			name: "separate_invocations_do_not_conflict",
+			doc:  "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl && bq-quarantine-replay -bq-project=my-project -bq-dataset=otel -dry-run\n```\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := conflicts(tc.doc)
+			if len(tc.want) == 0 {
+				require.Empty(t, got)
+				return
+			}
+			for _, want := range tc.want {
+				tsRequireProblem(t, got, want)
+			}
+		})
+	}
 }
