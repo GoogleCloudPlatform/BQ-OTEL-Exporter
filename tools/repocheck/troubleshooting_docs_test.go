@@ -571,7 +571,7 @@ func tsStripUnquotedShellComment(s string) string {
 
 // tsShellTokens splits a logical shell command line into unquoted words and
 // shell separators (&&, ||, |, ;), stripping unquoted `#` comments and
-// preserving explicit empty quoted arguments (`""`, `''`).
+// preserving explicit empty double- and single-quoted arguments.
 func tsShellTokens(cmdText string) []string {
 	s := tsStripUnquotedShellComment(cmdText)
 	var (
