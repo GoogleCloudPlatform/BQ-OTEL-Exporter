@@ -1671,3 +1671,283 @@ func TestTracesScrubSpanNameStatusMessageAndEventName(t *testing.T) {
 		}
 	})
 }
+
+func TestCopyMapPreservesFirstDuplicateKeyAndBoundedFastPath(t *testing.T) {
+	unmarshalDupLog := func(t *testing.T, raw string) plog.Logs {
+		t.Helper()
+		ld, err := (&plog.JSONUnmarshaler{}).UnmarshalLogs([]byte(raw))
+		if err != nil {
+			t.Fatalf("UnmarshalLogs: %v", err)
+		}
+		return ld
+	}
+
+	const dupPayload = `{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"attributes":[` +
+		`{"key":"k","value":{"stringValue":"first"}},` +
+		`{"key":"k","value":{"stringValue":"second"}},` +
+		`{"key":"nested","value":{"kvlistValue":{"values":[` +
+		`{"key":"nk","value":{"stringValue":"n-first"}},` +
+		`{"key":"nk","value":{"stringValue":"n-second"}}` +
+		`]}}},` +
+		`{"key":"list","value":{"arrayValue":{"values":[` +
+		`{"kvlistValue":{"values":[` +
+		`{"key":"sk","value":{"stringValue":"s-first"}},` +
+		`{"key":"sk","value":{"stringValue":"s-second"}}` +
+		`]}}` +
+		`]}}}` +
+		`]}]}]}]}`
+
+	assertFirstValues := func(t *testing.T, m pcommon.Map) {
+		t.Helper()
+		if v, ok := m.Get("k"); !ok || v.Str() != "first" {
+			t.Fatalf("k = %q (ok=%v), want %q", v.Str(), ok, "first")
+		}
+		nested, ok := m.Get("nested")
+		if !ok || nested.Type() != pcommon.ValueTypeMap {
+			t.Fatalf("missing nested map")
+		}
+		if v, ok := nested.Map().Get("nk"); !ok || v.Str() != "n-first" {
+			t.Fatalf("nested.nk = %q (ok=%v), want %q", v.Str(), ok, "n-first")
+		}
+		list, ok := m.Get("list")
+		if !ok || list.Type() != pcommon.ValueTypeSlice || list.Slice().Len() < 1 {
+			t.Fatalf("missing list slice")
+		}
+		if v, ok := list.Slice().At(0).Map().Get("sk"); !ok || v.Str() != "s-first" {
+			t.Fatalf("list[0].sk = %q (ok=%v), want %q", v.Str(), ok, "s-first")
+		}
+	}
+
+	t.Run("depth_only_within_depth_preserves_first_values", func(t *testing.T) {
+		r := mustNew(t, Config{MaxNestingDepth: 16})
+		ld := unmarshalDupLog(t, dupPayload)
+		src := ld.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+
+		dst := plog.NewLogRecord()
+		dst.Attributes().PutStr("stale", "drop-me")
+		r.CopyLogRecord(dst, src)
+
+		if _, ok := dst.Attributes().Get("stale"); ok {
+			t.Fatal("stale destination key survived CopyLogRecord")
+		}
+		assertFirstValues(t, dst.Attributes())
+
+		// Empty source clears pre-populated destination map.
+		nonEmpty := pcommon.NewMap()
+		nonEmpty.PutStr("stale", "drop-me")
+		r.CopyMap(nonEmpty, pcommon.NewMap())
+		if nonEmpty.Len() != 0 {
+			t.Fatalf("CopyMap with empty src left %d keys, want 0", nonEmpty.Len())
+		}
+	})
+
+	t.Run("depth_only_over_depth_fallback_keeps_first_values_and_caps_deep_nodes", func(t *testing.T) {
+		const maxDepth = 6
+		r := mustNew(t, Config{MaxNestingDepth: maxDepth})
+		ld := unmarshalDupLog(t, dupPayload)
+		src := ld.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+		// Force fallback rebuild at top-level map, nested map, and slice element.
+		buildNestedValue(src.Attributes().PutEmpty("deep_top"), 40, "mixed", "top-leaf")
+		nested, _ := src.Attributes().Get("nested")
+		buildNestedValue(nested.Map().PutEmpty("deep_nested"), 40, "map", "nested-leaf")
+		list, _ := src.Attributes().Get("list")
+		buildNestedValue(list.Slice().At(0).Map().PutEmpty("deep_slice_map"), 40, "slice", "slice-leaf")
+
+		dst := plog.NewLogRecord()
+		r.CopyLogRecord(dst, src)
+
+		assertFirstValues(t, dst.Attributes())
+		for _, path := range []struct {
+			name string
+			val  func() pcommon.Value
+			want int
+		}{
+			{"deep_top", func() pcommon.Value { v, _ := dst.Attributes().Get("deep_top"); return v }, maxDepth + 1},
+			{"deep_nested", func() pcommon.Value {
+				n, _ := dst.Attributes().Get("nested")
+				v, _ := n.Map().Get("deep_nested")
+				return v
+			}, maxDepth},
+			{"deep_slice_map", func() pcommon.Value {
+				l, _ := dst.Attributes().Get("list")
+				v, _ := l.Slice().At(0).Map().Get("deep_slice_map")
+				return v
+			}, maxDepth - 1},
+		} {
+			if got := maxNestedDepth(path.val()); got != path.want {
+				t.Errorf("%s depth = %d, want %d", path.name, got, path.want)
+			}
+		}
+		outLD := plog.NewLogs()
+		dst.CopyTo(outLD.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty())
+		b, err := (&plog.JSONMarshaler{}).MarshalLogs(outLD)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, leaf := range []string{"top-leaf", "nested-leaf", "slice-leaf"} {
+			if strings.Contains(string(b), leaf) {
+				t.Errorf("fallback copy leaked %q", leaf)
+			}
+		}
+	})
+
+	t.Run("content_redactor_scrubs_secret_in_duplicate_entries_within_and_over_depth", func(t *testing.T) {
+		r := mustNew(t, Config{
+			BlockedKeys:          []string{"password"},
+			BlockedValuePatterns: []string{`sk-live-[0-9a-f]+`},
+			MaxNestingDepth:      5,
+		})
+		raw := `{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"attributes":[` +
+			`{"key":"k","value":{"stringValue":"first"}},` +
+			`{"key":"k","value":{"stringValue":"dup-secret ` + secret + `"}}` +
+			`]}]}]}]}`
+
+		for _, withDeep := range []bool{false, true} {
+			name := "within_depth"
+			if withDeep {
+				name = "over_depth_fallback"
+			}
+			t.Run(name, func(t *testing.T) {
+				ld := unmarshalDupLog(t, raw)
+				lr := ld.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+				if withDeep {
+					buildNestedValue(lr.Attributes().PutEmpty("deep"), 30, "mixed", "deep-secret-"+secret)
+				}
+				out := r.Logs(ld)
+				b, err := (&plog.JSONMarshaler{}).MarshalLogs(out)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(b), secret) {
+					t.Fatalf("redacted output leaked secret from duplicate key: %s", b)
+				}
+				gotLR := out.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+				if v, ok := gotLR.Attributes().Get("k"); !ok || v.Str() != "first" {
+					t.Fatalf("k = %q (ok=%v), want %q", v.Str(), ok, "first")
+				}
+			})
+		}
+	})
+}
+
+func TestCopyValueRedactedBoundedSliceScrubsSecrets(t *testing.T) {
+	t.Run("bounded_slice_sibling_of_over_depth_attr", func(t *testing.T) {
+		var gotKeys, gotValues int
+		r := mustNew(t, Config{
+			BlockedKeys:          []string{"password"},
+			BlockedValuePatterns: []string{`sk-live-[0-9a-f]+`},
+			MaxNestingDepth:      5,
+			OnRedact: func(mt string, n int) {
+				switch mt {
+				case MatchKey:
+					gotKeys += n
+				case MatchValue:
+					gotValues += n
+				}
+			},
+		})
+
+		td := ptrace.NewTraces()
+		sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		// Over-depth sibling forces copyMapRedacted onto the fallback path, which
+		// calls copyValueRedacted on the depth-bounded slice sibling.
+		buildNestedValue(sp.Attributes().PutEmpty("deep"), 30, "mixed", "deep-leaf")
+		items := sp.Attributes().PutEmptySlice("items")
+		items.AppendEmpty().SetStr("tok=" + secret)
+		elMap := items.AppendEmpty().SetEmptyMap()
+		elMap.PutStr("password", "slice-pw")
+		elMap.PutStr("note", "nested "+secret)
+
+		out := r.Traces(td)
+		js := string(marshalTraces(t, out))
+		for _, leak := range []string{secret, "slice-pw", "deep-leaf"} {
+			if strings.Contains(js, leak) {
+				t.Fatalf("Traces leaked %q through bounded slice fast path: %s", leak, js)
+			}
+		}
+		gotItems, ok := out.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("items")
+		if !ok || gotItems.Type() != pcommon.ValueTypeSlice || gotItems.Slice().Len() != 2 {
+			t.Fatalf("unexpected items slice: ok=%v type=%v", ok, gotItems.Type())
+		}
+		if got := gotItems.Slice().At(0).Str(); got != "tok="+DefaultMaskReplacement {
+			t.Fatalf("items[0] = %q, want %q", got, "tok="+DefaultMaskReplacement)
+		}
+		gotMap := gotItems.Slice().At(1).Map()
+		if v, _ := gotMap.Get("password"); v.Str() != DefaultMaskReplacement {
+			t.Fatalf("items[1].password = %q, want %q", v.Str(), DefaultMaskReplacement)
+		}
+		if v, _ := gotMap.Get("note"); v.Str() != "nested "+DefaultMaskReplacement {
+			t.Fatalf("items[1].note = %q, want %q", v.Str(), "nested "+DefaultMaskReplacement)
+		}
+		// 1 blocked key (items[1].password) + 3 value replacements (items[0], items[1].note, deep cap).
+		if gotKeys != 1 || gotValues != 3 {
+			t.Fatalf("OnRedact counts = (keys=%d, values=%d), want (1, 3)", gotKeys, gotValues)
+		}
+
+		// Also cover CopyMap directly.
+		dstMap := pcommon.NewMap()
+		r.CopyMap(dstMap, sp.Attributes())
+		dstItems, _ := dstMap.Get("items")
+		if dstItems.Slice().At(0).Str() != "tok="+DefaultMaskReplacement {
+			t.Fatalf("CopyMap items[0] = %q, want redacted", dstItems.Slice().At(0).Str())
+		}
+		if v, _ := dstItems.Slice().At(1).Map().Get("password"); v.Str() != DefaultMaskReplacement {
+			t.Fatalf("CopyMap items[1].password = %q, want redacted", v.Str())
+		}
+	})
+
+	t.Run("bounded_slice_log_body_with_redact_log_body_true", func(t *testing.T) {
+		var gotKeys, gotValues int
+		r := mustNew(t, Config{
+			BlockedKeys:          []string{"password"},
+			BlockedValuePatterns: []string{`sk-live-[0-9a-f]+`},
+			RedactLogBody:        true,
+			MaxNestingDepth:      5,
+			OnRedact: func(mt string, n int) {
+				switch mt {
+				case MatchKey:
+					gotKeys += n
+				case MatchValue:
+					gotValues += n
+				}
+			},
+		})
+
+		ld := plog.NewLogs()
+		lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		body := lr.Body().SetEmptySlice()
+		body.AppendEmpty().SetStr("body " + secret)
+		m := body.AppendEmpty().SetEmptyMap()
+		m.PutStr("password", "body-pw")
+
+		out := r.Logs(ld)
+		b, err := (&plog.JSONMarshaler{}).MarshalLogs(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, leak := range []string{secret, "body-pw"} {
+			if strings.Contains(string(b), leak) {
+				t.Fatalf("Logs leaked %q through bounded slice body fast path: %s", leak, b)
+			}
+		}
+		outBody := out.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body().Slice()
+		if outBody.At(0).Str() != "body "+DefaultMaskReplacement {
+			t.Fatalf("body[0] = %q, want %q", outBody.At(0).Str(), "body "+DefaultMaskReplacement)
+		}
+		if v, _ := outBody.At(1).Map().Get("password"); v.Str() != DefaultMaskReplacement {
+			t.Fatalf("body[1].password = %q, want %q", v.Str(), DefaultMaskReplacement)
+		}
+		if gotKeys != 1 || gotValues != 1 {
+			t.Fatalf("OnRedact counts = (keys=%d, values=%d), want (1, 1)", gotKeys, gotValues)
+		}
+
+		dstLR := plog.NewLogRecord()
+		r.CopyLogRecord(dstLR, lr)
+		if dstLR.Body().Slice().At(0).Str() != "body "+DefaultMaskReplacement {
+			t.Fatalf("CopyLogRecord body[0] = %q, want redacted", dstLR.Body().Slice().At(0).Str())
+		}
+		if v, _ := dstLR.Body().Slice().At(1).Map().Get("password"); v.Str() != DefaultMaskReplacement {
+			t.Fatalf("CopyLogRecord body[1].password = %q, want redacted", v.Str())
+		}
+	})
+}

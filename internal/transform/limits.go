@@ -149,6 +149,41 @@ func (l Limits) checkCollectionLen(n int, path string) *Violation {
 	return nil
 }
 
+// exceedsMaxDepthMap reports whether any value in m nests deeper than
+// l.MaxNestingDepth without recursing past MaxNestingDepth+1. Callers use it
+// to guard shared resource, scope, and metric-metadata bags before eager
+// encoding or hashing when redaction is disabled.
+func (l Limits) exceedsMaxDepthMap(m pcommon.Map) bool {
+	for _, v := range m.All() {
+		if l.exceedsMaxDepthValue(v, 1) {
+			return true
+		}
+	}
+	return false
+}
+
+func (l Limits) exceedsMaxDepthValue(v pcommon.Value, depth int) bool {
+	if depth > l.MaxNestingDepth {
+		return true
+	}
+	switch v.Type() {
+	case pcommon.ValueTypeSlice:
+		s := v.Slice()
+		for i := 0; i < s.Len(); i++ {
+			if l.exceedsMaxDepthValue(s.At(i), depth+1) {
+				return true
+			}
+		}
+	case pcommon.ValueTypeMap:
+		for _, iv := range v.Map().All() {
+			if l.exceedsMaxDepthValue(iv, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // checkMap validates one attribute bag, including string/bytes value sizes.
 func (l Limits) checkMap(m pcommon.Map, path string) *Violation {
 	return l.checkMapMode(m, path, true)
