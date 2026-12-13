@@ -30,6 +30,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -241,8 +242,9 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	}
 
 	var (
-		sink    quarantinereplay.Sink
-		outFile *os.File
+		sink        quarantinereplay.Sink
+		outCloser   io.Closer
+		deferredOut *deferredTruncateFile
 	)
 	switch {
 	case *dryRun:
@@ -257,7 +259,7 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 					return usage("-output %q must not refer to the same file as -input", *outputPath)
 				}
 			}
-			flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+			flags := os.O_WRONLY | os.O_CREATE
 			if opts.Checkpoint != nil {
 				// A resumed run repairs any incomplete trailing line before
 				// appending records written after the prior checkpoint.
@@ -268,8 +270,14 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 				_, _ = fmt.Fprintf(stderr, "creating output %q: %v\n", *outputPath, err)
 				return 1
 			}
-			outFile = f
-			out = f
+			if opts.Checkpoint != nil {
+				outCloser = f
+				out = f
+			} else {
+				deferredOut = newDeferredTruncateFile(f)
+				outCloser = deferredOut
+				out = deferredOut
+			}
 		}
 		sink = quarantinereplay.NewJSONWriterSink(out)
 	}
@@ -283,8 +291,15 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	} else {
 		sum, err = quarantinereplay.Replay(ctx, in, sink, opts)
 	}
-	if outFile != nil {
-		if cerr := outFile.Close(); cerr != nil && err == nil {
+	if deferredOut != nil && err == nil {
+		if terr := deferredOut.truncateOnce(); terr != nil {
+			_ = outCloser.Close()
+			_, _ = fmt.Fprintf(stderr, "%v\n", terr)
+			return 1
+		}
+	}
+	if outCloser != nil {
+		if cerr := outCloser.Close(); cerr != nil && err == nil {
 			_, _ = fmt.Fprintf(stderr, "closing output %q: %v\n", *outputPath, cerr)
 			return 1
 		}
@@ -300,4 +315,147 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return 1
 	}
 	return 0
+}
+
+type outputFile interface {
+	io.Writer
+	io.Closer
+	io.Seeker
+	Name() string
+	Stat() (os.FileInfo, error)
+	Truncate(int64) error
+	Sync() error
+}
+
+// zeroSizeFileInfo wraps a regular file's os.FileInfo before its deferred
+// truncation runs so JSONWriterSink.writeEnvelope records startSize=0 for
+// first-write partial-write rollback rather than the pre-truncation length.
+type zeroSizeFileInfo struct {
+	os.FileInfo
+}
+
+func (zeroSizeFileInfo) Size() int64 { return 0 }
+
+// deferredTruncateFile wraps an eagerly opened non-checkpoint -output file
+// (opened without O_TRUNC so bad paths fail fast at startup) and defers
+// truncating a regular file to size 0 until the first record is written or a
+// zero-record replay finishes without error. Startup, auth, or
+// credential-universe failures therefore leave an existing output file intact.
+type deferredTruncateFile struct {
+	mu        sync.Mutex
+	file      outputFile
+	truncated bool
+}
+
+func newDeferredTruncateFile(f outputFile) *deferredTruncateFile {
+	return &deferredTruncateFile{file: f}
+}
+
+func (w *deferredTruncateFile) truncateOnceLocked() error {
+	if w.file == nil {
+		return os.ErrClosed
+	}
+	if w.truncated {
+		return nil
+	}
+	fi, err := w.file.Stat()
+	if err != nil {
+		return fmt.Errorf("stat output %q: %w", w.file.Name(), err)
+	}
+	if fi.Mode().IsRegular() {
+		if err := w.file.Truncate(0); err != nil {
+			return fmt.Errorf("truncating output %q: %w", w.file.Name(), err)
+		}
+		w.truncated = true
+		if _, err := w.file.Seek(0, io.SeekStart); err != nil {
+			return fmt.Errorf("seeking output %q: %w", w.file.Name(), err)
+		}
+		return nil
+	}
+	w.truncated = true
+	return nil
+}
+
+func (w *deferredTruncateFile) truncateOnce() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.truncateOnceLocked()
+}
+
+func (w *deferredTruncateFile) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.truncateOnceLocked(); err != nil {
+		return 0, err
+	}
+	return w.file.Write(p)
+}
+
+func (w *deferredTruncateFile) Name() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return ""
+	}
+	return w.file.Name()
+}
+
+func (w *deferredTruncateFile) Stat() (os.FileInfo, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return nil, os.ErrClosed
+	}
+	fi, err := w.file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !w.truncated && fi.Mode().IsRegular() {
+		return zeroSizeFileInfo{FileInfo: fi}, nil
+	}
+	return fi, nil
+}
+
+func (w *deferredTruncateFile) Truncate(size int64) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return os.ErrClosed
+	}
+	if !w.truncated {
+		return nil
+	}
+	return w.file.Truncate(size)
+}
+
+func (w *deferredTruncateFile) Seek(offset int64, whence int) (int64, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return 0, os.ErrClosed
+	}
+	if !w.truncated {
+		return 0, nil
+	}
+	return w.file.Seek(offset, whence)
+}
+
+func (w *deferredTruncateFile) Sync() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return os.ErrClosed
+	}
+	return w.file.Sync()
+}
+
+func (w *deferredTruncateFile) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return nil
+	}
+	f := w.file
+	w.file = nil
+	return f.Close()
 }
