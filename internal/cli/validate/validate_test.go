@@ -2250,3 +2250,66 @@ func TestRunStorageWriteOnlyAgainstWriteOnlyFake(t *testing.T) {
 		expectCheck(t, report, CategoryStorageWrite, "default stream", StatusPass, "GetWriteStream answered")
 	})
 }
+
+func TestRunForwardsUniverseDomainWithExplicitEndpoint(t *testing.T) {
+	f := newFake(t)
+
+	origNewClient := newBigQueryClient
+	var (
+		mu       sync.Mutex
+		seenOpts []option.ClientOption
+	)
+	newBigQueryClient = func(ctx context.Context, projectID string, opts ...option.ClientOption) (*bq.Client, error) {
+		mu.Lock()
+		seenOpts = slices.Clone(opts)
+		mu.Unlock()
+		return origNewClient(ctx, projectID, opts...)
+	}
+	t.Cleanup(func() { newBigQueryClient = origNewClient })
+
+	wantEndpoint := f.srv.URL + "/bigquery/v2/"
+	const wantUniverse = "sovereign.example"
+
+	cfg := Config{
+		Project:        testProject,
+		Dataset:        testDataset,
+		Signals:        []Signal{SignalTraces},
+		SkipQuarantine: true,
+		Checks:         []Category{CategorySchema},
+		ClientOptions: []option.ClientOption{
+			option.WithEndpoint(wantEndpoint),
+			option.WithUniverseDomain(wantUniverse),
+			option.WithoutAuthentication(),
+		},
+	}
+	report, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if !report.Conforms {
+		t.Fatalf("report.Conforms = false, checks:%s", listChecks(report))
+	}
+
+	mu.Lock()
+	gotOpts := slices.Clone(seenOpts)
+	mu.Unlock()
+
+	var gotEndpoint, gotUniverse string
+	for _, opt := range gotOpts {
+		if opt == nil {
+			continue
+		}
+		switch reflect.TypeOf(opt).Name() {
+		case "withEndpoint":
+			gotEndpoint = reflect.ValueOf(opt).String()
+		case "withUniverseDomain":
+			gotUniverse = reflect.ValueOf(opt).String()
+		}
+	}
+	if gotEndpoint != wantEndpoint {
+		t.Errorf("forwarded withEndpoint = %q, want %q", gotEndpoint, wantEndpoint)
+	}
+	if gotUniverse != wantUniverse {
+		t.Errorf("forwarded withUniverseDomain = %q, want %q", gotUniverse, wantUniverse)
+	}
+}
