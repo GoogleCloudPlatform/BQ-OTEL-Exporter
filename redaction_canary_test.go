@@ -496,20 +496,41 @@ func TestExporterRetrySubsetBoundedUnderBlockedKeyDepth5000(t *testing.T) {
 		}
 
 		// Replaying each bounded retry payload succeeds cleanly after the transient error clears.
+		// Assert each fake appender receives exactly one additional Append call carrying 1 row
+		// so a dropped replay returning nil cannot pass silently.
+		if tApp.appended != 1 || lApp.appended != 1 || mApp.appended != 1 {
+			t.Fatalf("pre-replay append counts = (traces=%d, logs=%d, metrics=%d), want (1, 1, 1)",
+				tApp.appended, lApp.appended, mApp.appended)
+		}
 		ackAll := func(_ context.Context, rows [][]byte) bqi.AppendOutcome {
 			return bqi.AppendOutcome{AcknowledgedRows: len(rows)}
 		}
 		tApp.appendFn = ackAll
 		lApp.appendFn = ackAll
 		mApp.appendFn = ackAll
+		tAppBefore, lAppBefore, mAppBefore := tApp.appended, lApp.appended, mApp.appended
+		tApp.gotRows, lApp.gotRows, mApp.gotRows = 0, 0, 0
+
 		if err := te.pushTraceData(context.Background(), tdErr.Data()); err != nil {
 			t.Fatalf("traces retry replay failed: %v", err)
+		}
+		if tApp.appended != tAppBefore+1 || tApp.gotRows != 1 {
+			t.Fatalf("traces retry replay appended calls=%d rows=%d, want calls=%d rows=1",
+				tApp.appended, tApp.gotRows, tAppBefore+1)
 		}
 		if err := le.pushLogData(context.Background(), ldErr.Data()); err != nil {
 			t.Fatalf("logs retry replay failed: %v", err)
 		}
+		if lApp.appended != lAppBefore+1 || lApp.gotRows != 1 {
+			t.Fatalf("logs retry replay appended calls=%d rows=%d, want calls=%d rows=1",
+				lApp.appended, lApp.gotRows, lAppBefore+1)
+		}
 		if err := me.pushMetricsData(context.Background(), mdErr.Data()); err != nil {
 			t.Fatalf("metrics retry replay failed: %v", err)
+		}
+		if mApp.appended != mAppBefore+1 || mApp.gotRows != 1 {
+			t.Fatalf("metrics retry replay appended calls=%d rows=%d, want calls=%d rows=1",
+				mApp.appended, mApp.gotRows, mAppBefore+1)
 		}
 	})
 
@@ -616,4 +637,91 @@ func TestExporterRetrySubsetBoundedUnderBlockedKeyDepth5000(t *testing.T) {
 			t.Fatalf("metrics retry truncated valid depth-%d attribute: %s", validDepth, mb)
 		}
 	})
+}
+
+func TestPushMetricsPartialRetrySkipsDeepDroppedResourceWithRedactionDisabled(t *testing.T) {
+	const (
+		deepDepth  = 5000
+		stackLimit = 512 * 1024
+	)
+
+	cfg := validConfig()
+	cfg.Redaction.Enabled = false
+	tel := component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()}
+
+	me, err := newMetricsExporter(tel, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	me.enc, err = protoenc.New(schema.MetricsTableSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tempErr := status.Error(codes.Unavailable, "partial retry failure")
+	app := &fakeAppender{
+		outcome: bqi.AppendOutcome{
+			AcknowledgedRows: 1,
+			AckedRanges:      [][2]int{{0, 1}},
+			Verdict:          bqi.Classify(tempErr),
+			Err:              tempErr,
+		},
+	}
+	me.writer = app
+
+	// ResourceMetrics[0]: over-depth resource attribute dropped by StreamMetricRows.
+	// ResourceMetrics[1]: two healthy data points, row 0 acked and row 1 retried
+	// so PreserveMetricOrdinalPeersForContract runs with allCandidatesRetried == false.
+	md := pmetric.NewMetrics()
+	rm0 := md.ResourceMetrics().AppendEmpty()
+	rm0.Resource().Attributes().PutStr("service.name", "bad-svc")
+	buildDeepCanaryValue(rm0.Resource().Attributes().PutEmpty("deep"), deepDepth, "deep-leaf")
+	m0 := rm0.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	m0.SetName("dropped_metric")
+	dp0 := m0.SetEmptyGauge().DataPoints().AppendEmpty()
+	dp0.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+	dp0.SetIntValue(1)
+
+	rm1 := md.ResourceMetrics().AppendEmpty()
+	rm1.Resource().Attributes().PutStr("service.name", "good-svc")
+	m1 := rm1.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	m1.SetName("healthy_metric")
+	g1 := m1.SetEmptyGauge().DataPoints()
+	dp1 := g1.AppendEmpty()
+	dp1.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+	dp1.SetIntValue(10)
+	dp1.Attributes().PutStr("part", "acked")
+	dp2 := g1.AppendEmpty()
+	dp2.SetTimestamp(pcommon.Timestamp(1_700_000_001_000_000_000))
+	dp2.SetIntValue(20)
+	dp2.Attributes().PutStr("part", "retried")
+
+	prev := debug.SetMaxStack(stackLimit)
+	defer debug.SetMaxStack(prev)
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- me.pushMetricsData(context.Background(), md)
+	}()
+	pushErr := <-errCh
+	debug.SetMaxStack(prev)
+
+	var mdErr consumererror.Metrics
+	if !errors.As(pushErr, &mdErr) {
+		t.Fatalf("pushMetricsData err = %v, want consumererror.Metrics", pushErr)
+	}
+	if got := mdErr.Data().DataPointCount(); got != 1 {
+		t.Fatalf("retry DataPointCount = %d, want 1", got)
+	}
+	if app.appended != 1 || app.gotRows != 2 {
+		t.Fatalf("initial append calls=%d rows=%d, want calls=1 rows=2", app.appended, app.gotRows)
+	}
+	gotRM := mdErr.Data().ResourceMetrics().At(0)
+	if svc, _ := gotRM.Resource().Attributes().Get("service.name"); svc.Str() != "good-svc" {
+		t.Fatalf("retry resource service.name = %q, want good-svc", svc.Str())
+	}
+	gotDP := gotRM.ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0)
+	if part, _ := gotDP.Attributes().Get("part"); part.Str() != "retried" || gotDP.IntValue() != 20 {
+		t.Fatalf("retry point = (part=%q, val=%d), want (retried, 20)", part.Str(), gotDP.IntValue())
+	}
 }
