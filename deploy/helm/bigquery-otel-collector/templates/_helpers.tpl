@@ -30,6 +30,28 @@ true
 {{- end -}}
 
 {{- /*
+Resolve whether the Collector health_check extension and probes are enabled.
+Defaults to "false" when healthCheck / healthCheck.enabled is unset, null, or
+empty; accepts boolean true/false and case-insensitive "true"/"false" strings;
+fails closed on invalid values.
+*/ -}}
+{{- define "bigquery-otel-collector.healthCheckEnabled" -}}
+{{- $healthCheck := .Values.healthCheck | default dict -}}
+{{- if hasKey $healthCheck "enabled" -}}
+{{- $raw := trim (lower (printf "%v" $healthCheck.enabled)) -}}
+{{- if or (eq $raw "") (eq $raw "<nil>") (eq $raw "false") -}}
+false
+{{- else if eq $raw "true" -}}
+true
+{{- else -}}
+{{- fail (printf "healthCheck.enabled (%q) must be a boolean (true or false)" (printf "%v" $healthCheck.enabled)) -}}
+{{- end -}}
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}
+
+{{- /*
 Resolve and validate the Collector self-telemetry Prometheus TCP port (default
 8888). When metrics are enabled, enforces 1..65535 integer bounds and rejects
 collisions with OTLP gRPC, OTLP HTTP, and effective healthCheck ports.
@@ -42,9 +64,9 @@ collisions with OTLP gRPC, OTLP HTTP, and effective healthCheck ports.
 {{- if hasKey $telemetryMetrics "port" -}}
 {{- $rawPort := trim (printf "%v" $telemetryMetrics.port) -}}
 {{- if and (ne $rawPort "<nil>") (ne $rawPort "") -}}
-{{- if not (regexMatch "^-?[0-9]+$" $rawPort) -}}
+{{- if not (regexMatch "^-?(0|[1-9][0-9]*)$" $rawPort) -}}
 {{- if $metricsEnabled -}}
-{{- fail (printf "telemetry.metrics.port (%q) must be an integer TCP port between 1 and 65535" $rawPort) -}}
+{{- fail (printf "telemetry.metrics.port (%q) must be a base-10 integer TCP port between 1 and 65535 without leading zeros" $rawPort) -}}
 {{- end -}}
 {{- else -}}
 {{- $metricsPort = int $rawPort -}}
@@ -79,7 +101,8 @@ collisions with OTLP gRPC, OTLP HTTP, and effective healthCheck ports.
 {{- fail (printf "telemetry.metrics.port (%d) must not collide with receivers.http.port (%d)" $metricsPort $httpPort) -}}
 {{- end -}}
 {{- $healthCheck := .Values.healthCheck | default dict -}}
-{{- if $healthCheck.enabled -}}
+{{- $healthEnabled := eq (include "bigquery-otel-collector.healthCheckEnabled" .) "true" -}}
+{{- if $healthEnabled -}}
 {{- $healthPort := 13133 -}}
 {{- if hasKey $healthCheck "port" -}}
 {{- $rawHealth := trim (printf "%v" $healthCheck.port) -}}
@@ -97,7 +120,7 @@ collisions with OTLP gRPC, OTLP HTTP, and effective healthCheck ports.
 
 {{- /*
 Resolve the StatefulSet spec.serviceName when persistentQueue.enabled is true:
-  1. Explicit non-empty persistentQueue.serviceName (validated as a DNS-1123
+  1. Explicit non-empty persistentQueue.serviceName (validated as a DNS-1035
      label) wins verbatim.
   2. During live `helm upgrade`, preserves the existing StatefulSet's immutable
      spec.serviceName via `lookup` (for example `<release>` from v0.1.0/v0.2.0
@@ -115,8 +138,8 @@ Resolve the StatefulSet spec.serviceName when persistentQueue.enabled is true:
 {{- end -}}
 {{- end -}}
 {{- if ne $explicit "" -}}
-{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" $explicit) -}}
-{{- fail (printf "persistentQueue.serviceName (%q) must be a valid DNS-1123 label (1-63 lowercase alphanumeric characters or '-', starting and ending with an alphanumeric character)" $explicit) -}}
+{{- if not (regexMatch "^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$" $explicit) -}}
+{{- fail (printf "persistentQueue.serviceName (%q) must be a valid DNS-1035 label (1-63 lowercase alphanumeric characters or '-', starting with a lowercase letter and ending with an alphanumeric character)" $explicit) -}}
 {{- end -}}
 {{- $explicit -}}
 {{- else -}}
