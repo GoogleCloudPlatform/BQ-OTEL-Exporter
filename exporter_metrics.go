@@ -109,5 +109,5 @@ func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metric
 		mdForPeers = e.opts.Redactor.CloneMetrics(md)
 	}
 	retry := transform.PreserveMetricOrdinalPeersForContract(mdForPeers, candidates, decision.retryableIndices, e.opts.Contract)
-	return consumererror.NewMetrics(decision.err, transform.SelectMetrics(md, retry))
+	return consumererror.NewMetrics(decision.err, transform.SelectMetricsWithMaxDepth(md, retry, e.opts.Limits.MaxNestingDepth))
 }

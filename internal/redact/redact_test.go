@@ -444,6 +444,9 @@ func TestNilRedactorIsANoOp(t *testing.T) {
 	if k, v := r.RedactMap(pcommon.NewMap()); k != 0 || v != 0 {
 		t.Error("nil.RedactMap must count nothing")
 	}
+	if got := r.MaxNestingDepth(); got != 0 {
+		t.Errorf("nil.MaxNestingDepth() = %d, want 0", got)
+	}
 }
 
 func TestOnRedactNeverFiresFromInPlaceVariants(t *testing.T) {
@@ -574,6 +577,9 @@ func TestRedactorMaxNestingDepthFailClosed(t *testing.T) {
 
 	t.Run("zero-value Redactor stays no-op", func(t *testing.T) {
 		var zero Redactor
+		if got := zero.MaxNestingDepth(); got != 0 {
+			t.Fatalf("zero.MaxNestingDepth() = %d, want 0", got)
+		}
 		m := pcommon.NewMap()
 		buildNestedValue(m.PutEmpty("deep"), 20, "map", deepSecret)
 		if k, v := zero.RedactMap(m); k != 0 || v != 0 {
@@ -709,6 +715,9 @@ func TestRedactorMaxNestingDepthFailClosed(t *testing.T) {
 		r := mustNew(t, Config{MaxNestingDepth: 4})
 		if r.isNoOp() {
 			t.Fatal("Redactor with explicit MaxNestingDepth must not be a no-op")
+		}
+		if got := r.MaxNestingDepth(); got != 4 {
+			t.Fatalf("depth-only MaxNestingDepth() = %d, want 4", got)
 		}
 		const plainLeaf = "unpatterned-depth-only-leaf"
 
@@ -1035,67 +1044,397 @@ func TestBoundedCopyDepth5000UnderSmallStack(t *testing.T) {
 	dp := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty().SetEmptyGauge().DataPoints().AppendEmpty()
 	buildNestedValue(dp.Attributes().PutEmpty("deep"), deepDepth, "mixed", plainLeaf)
 
+	type smallStackResult struct {
+		outT     ptrace.Traces
+		outL     plog.Logs
+		clonedL  plog.Logs
+		outM     pmetric.Metrics
+		clonedM  pmetric.Metrics
+		singleSp ptrace.Span
+		singleLR plog.LogRecord
+		singleDP pmetric.NumberDataPoint
+	}
+
 	prev := debug.SetMaxStack(stackLimit)
 	defer debug.SetMaxStack(prev)
 
-	done := make(chan struct{})
+	resCh := make(chan smallStackResult, 1)
 	go func() {
-		defer close(done)
-		outT := r.Traces(td)
-		vT, _ := outT.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("deep")
-		if got := maxNestedDepth(vT); got != capDepth+1 {
-			t.Errorf("Traces depth = %d, want %d", got, capDepth+1)
-		}
-		if strings.Contains(string(marshalTraces(t, outT)), plainLeaf) {
-			t.Error("Traces leaked depth-5000 leaf")
-		}
-
-		outL := r.Logs(ld)
-		outLR := outL.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
-		vLA, _ := outLR.Attributes().Get("deep_attr")
-		if got := maxNestedDepth(vLA); got != capDepth+1 {
-			t.Errorf("Logs attr depth = %d, want %d", got, capDepth+1)
-		}
-		if got := maxNestedDepth(outLR.Body()); got != capDepth+1 {
-			t.Errorf("Logs body depth = %d, want %d", got, capDepth+1)
-		}
-
-		clonedL := r.CloneLogs(ld)
-		if clonedL == ld {
-			t.Error("CloneLogs should return a depth-capped clone")
-		}
-
-		outM := r.Metrics(md)
-		vM, _ := outM.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0).Attributes().Get("deep")
-		if got := maxNestedDepth(vM); got != capDepth+1 {
-			t.Errorf("Metrics depth = %d, want %d", got, capDepth+1)
-		}
-		clonedM := r.CloneMetrics(md)
-		if clonedM == md {
-			t.Error("CloneMetrics should return a depth-capped clone")
-		}
-
 		singleSpan := ptrace.NewSpan()
 		r.CopySpan(singleSpan, sp)
-		vSS, _ := singleSpan.Attributes().Get("deep")
-		if got := maxNestedDepth(vSS); got != capDepth+1 {
-			t.Errorf("CopySpan depth = %d, want %d", got, capDepth+1)
-		}
 
 		singleLR := plog.NewLogRecord()
 		r.CopyLogRecord(singleLR, lr)
-		if got := maxNestedDepth(singleLR.Body()); got != capDepth+1 {
-			t.Errorf("CopyLogRecord body depth = %d, want %d", got, capDepth+1)
-		}
 
 		singleDP := pmetric.NewNumberDataPoint()
 		r.CopyNumberDataPoint(singleDP, dp)
-		vDP, _ := singleDP.Attributes().Get("deep")
-		if got := maxNestedDepth(vDP); got != capDepth+1 {
-			t.Errorf("CopyNumberDataPoint depth = %d, want %d", got, capDepth+1)
+
+		resCh <- smallStackResult{
+			outT:     r.Traces(td),
+			outL:     r.Logs(ld),
+			clonedL:  r.CloneLogs(ld),
+			outM:     r.Metrics(md),
+			clonedM:  r.CloneMetrics(md),
+			singleSp: singleSpan,
+			singleLR: singleLR,
+			singleDP: singleDP,
 		}
 	}()
-	<-done
+	res := <-resCh
+	debug.SetMaxStack(prev)
+
+	vT, _ := res.outT.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("deep")
+	if got := maxNestedDepth(vT); got != capDepth+1 {
+		t.Errorf("Traces depth = %d, want %d", got, capDepth+1)
+	}
+	if strings.Contains(string(marshalTraces(t, res.outT)), plainLeaf) {
+		t.Error("Traces leaked depth-5000 leaf")
+	}
+
+	outLR := res.outL.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+	vLA, _ := outLR.Attributes().Get("deep_attr")
+	if got := maxNestedDepth(vLA); got != capDepth+1 {
+		t.Errorf("Logs attr depth = %d, want %d", got, capDepth+1)
+	}
+	if got := maxNestedDepth(outLR.Body()); got != capDepth+1 {
+		t.Errorf("Logs body depth = %d, want %d", got, capDepth+1)
+	}
+
+	if res.clonedL == ld {
+		t.Error("CloneLogs should return a depth-capped clone")
+	}
+
+	vM, _ := res.outM.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0).Attributes().Get("deep")
+	if got := maxNestedDepth(vM); got != capDepth+1 {
+		t.Errorf("Metrics depth = %d, want %d", got, capDepth+1)
+	}
+	if res.clonedM == md {
+		t.Error("CloneMetrics should return a depth-capped clone")
+	}
+
+	vSS, _ := res.singleSp.Attributes().Get("deep")
+	if got := maxNestedDepth(vSS); got != capDepth+1 {
+		t.Errorf("CopySpan depth = %d, want %d", got, capDepth+1)
+	}
+
+	if got := maxNestedDepth(res.singleLR.Body()); got != capDepth+1 {
+		t.Errorf("CopyLogRecord body depth = %d, want %d", got, capDepth+1)
+	}
+
+	vDP, _ := res.singleDP.Attributes().Get("deep")
+	if got := maxNestedDepth(vDP); got != capDepth+1 {
+		t.Errorf("CopyNumberDataPoint depth = %d, want %d", got, capDepth+1)
+	}
+}
+
+func TestCopyNumberDataPointResetsStaleValueWhenSrcIsEmpty(t *testing.T) {
+	r := mustNew(t, Config{
+		BlockedKeys:          []string{"password"},
+		BlockedValuePatterns: []string{`sk-live-[0-9a-f]+`},
+	})
+
+	for _, tc := range []struct {
+		name     string
+		seedDst  func(dp pmetric.NumberDataPoint)
+		seedSrc  func(dp pmetric.NumberDataPoint)
+		wantType pmetric.NumberDataPointValueType
+	}{
+		{
+			name: "empty src clears stale int dst",
+			seedDst: func(dp pmetric.NumberDataPoint) {
+				dp.SetIntValue(99)
+				dp.SetStartTimestamp(11)
+				dp.SetTimestamp(22)
+				dp.Attributes().PutStr("stale", "old")
+				dp.Exemplars().AppendEmpty().SetIntValue(5)
+			},
+			seedSrc: func(dp pmetric.NumberDataPoint) {
+				dp.SetStartTimestamp(100)
+				dp.SetTimestamp(200)
+				dp.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+				dp.Attributes().PutStr("password", "pw")
+				dp.Attributes().PutStr("ok", "keep")
+				ex := dp.Exemplars().AppendEmpty()
+				ex.SetTimestamp(200)
+				ex.SetIntValue(7)
+				ex.FilteredAttributes().PutStr("password", "ex-pw")
+			},
+			wantType: pmetric.NumberDataPointValueTypeEmpty,
+		},
+		{
+			name: "empty src clears stale double dst",
+			seedDst: func(dp pmetric.NumberDataPoint) {
+				dp.SetDoubleValue(3.14)
+				dp.Attributes().PutStr("stale", "old")
+			},
+			seedSrc: func(dp pmetric.NumberDataPoint) {
+				dp.SetTimestamp(300)
+				dp.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+				dp.Attributes().PutStr("note", secret)
+			},
+			wantType: pmetric.NumberDataPointValueTypeEmpty,
+		},
+		{
+			name: "double src overwrites stale int dst",
+			seedDst: func(dp pmetric.NumberDataPoint) {
+				dp.SetIntValue(42)
+			},
+			seedSrc: func(dp pmetric.NumberDataPoint) {
+				dp.SetDoubleValue(2.5)
+			},
+			wantType: pmetric.NumberDataPointValueTypeDouble,
+		},
+		{
+			name: "int src overwrites stale double dst",
+			seedDst: func(dp pmetric.NumberDataPoint) {
+				dp.SetDoubleValue(2.5)
+			},
+			seedSrc: func(dp pmetric.NumberDataPoint) {
+				dp.SetIntValue(42)
+			},
+			wantType: pmetric.NumberDataPointValueTypeInt,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srcMD := pmetric.NewMetrics()
+			srcDP := srcMD.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty().SetEmptyGauge().DataPoints().AppendEmpty()
+			tc.seedSrc(srcDP)
+
+			gotMD := pmetric.NewMetrics()
+			gotDP := gotMD.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty().SetEmptyGauge().DataPoints().AppendEmpty()
+			tc.seedDst(gotDP)
+			r.CopyNumberDataPoint(gotDP, srcDP)
+
+			wantMD := pmetric.NewMetrics()
+			wantDP := wantMD.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty().SetEmptyGauge().DataPoints().AppendEmpty()
+			tc.seedDst(wantDP)
+			srcDP.CopyTo(wantDP)
+			r.RedactMetrics(wantMD)
+
+			if gotDP.ValueType() != tc.wantType {
+				t.Fatalf("ValueType = %v, want %v", gotDP.ValueType(), tc.wantType)
+			}
+			if tc.wantType == pmetric.NumberDataPointValueTypeEmpty && (gotDP.IntValue() != 0 || gotDP.DoubleValue() != 0) {
+				t.Fatalf("stale numeric value survived on empty point: int=%d double=%v", gotDP.IntValue(), gotDP.DoubleValue())
+			}
+
+			m := &pmetric.JSONMarshaler{}
+			gotJSON, err := m.MarshalMetrics(gotMD)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantJSON, err := m.MarshalMetrics(wantMD)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(gotJSON, wantJSON) {
+				t.Fatalf("CopyNumberDataPoint mismatch:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
+			}
+		})
+	}
+}
+
+func TestCopyHelpersHandleSelfAliasing(t *testing.T) {
+	fired := 0
+	r := mustNew(t, Config{
+		BlockedKeys:          []string{"password"},
+		BlockedValuePatterns: []string{`sk-live-[0-9a-f]+`},
+		RedactLogBody:        true,
+		MaxNestingDepth:      4,
+		OnRedact:             func(string, int) { fired++ },
+	})
+
+	t.Run("CopyMap", func(t *testing.T) {
+		m := pcommon.NewMap()
+		m.PutStr("keep", "ok")
+		m.PutStr("password", "pw")
+		m.PutStr("note", "tok="+secret)
+		buildNestedValue(m.PutEmpty("deep"), 10, "map", "deep-leaf")
+
+		r.CopyMap(m, m)
+
+		if v, ok := m.Get("keep"); !ok || v.Str() != "ok" {
+			t.Fatalf("keep = %q (ok=%v), want ok", v.Str(), ok)
+		}
+		if v, ok := m.Get("password"); !ok || v.Str() != DefaultMaskReplacement {
+			t.Fatalf("password = %q (ok=%v), want mask", v.Str(), ok)
+		}
+		if v, ok := m.Get("note"); !ok || v.Str() != "tok="+DefaultMaskReplacement {
+			t.Fatalf("note = %q (ok=%v), want redacted", v.Str(), ok)
+		}
+		if v, ok := m.Get("deep"); !ok || maxNestedDepth(v) != 5 {
+			t.Fatalf("deep depth = %d (ok=%v), want 5", maxNestedDepth(v), ok)
+		}
+
+		var nilR *Redactor
+		nilR.CopyMap(m, m)
+		if v, ok := m.Get("keep"); !ok || v.Str() != "ok" {
+			t.Fatalf("nil CopyMap self-alias lost keep: %q (ok=%v)", v.Str(), ok)
+		}
+	})
+
+	t.Run("CopyResource_and_CopyScope", func(t *testing.T) {
+		res := pcommon.NewResource()
+		res.Attributes().PutStr("service.name", "checkout")
+		res.Attributes().PutStr("password", "pw")
+		r.CopyResource(res, res)
+		if v, ok := res.Attributes().Get("service.name"); !ok || v.Str() != "checkout" {
+			t.Fatalf("resource service.name = %q (ok=%v)", v.Str(), ok)
+		}
+		if v, ok := res.Attributes().Get("password"); !ok || v.Str() != DefaultMaskReplacement {
+			t.Fatalf("resource password = %q (ok=%v)", v.Str(), ok)
+		}
+
+		sc := pcommon.NewInstrumentationScope()
+		sc.SetName("my-scope")
+		sc.Attributes().PutStr("keep", "1")
+		sc.Attributes().PutStr("password", "pw")
+		r.CopyScope(sc, sc)
+		if sc.Name() != "my-scope" {
+			t.Fatalf("scope name = %q", sc.Name())
+		}
+		if v, ok := sc.Attributes().Get("keep"); !ok || v.Str() != "1" {
+			t.Fatalf("scope keep = %q (ok=%v)", v.Str(), ok)
+		}
+		if v, ok := sc.Attributes().Get("password"); !ok || v.Str() != DefaultMaskReplacement {
+			t.Fatalf("scope password = %q (ok=%v)", v.Str(), ok)
+		}
+	})
+
+	t.Run("CopySpan", func(t *testing.T) {
+		sp := ptrace.NewSpan()
+		sp.SetName("op " + secret)
+		sp.Status().SetMessage("msg " + secret)
+		sp.Attributes().PutStr("keep", "v")
+		sp.Attributes().PutStr("password", "pw")
+		ev := sp.Events().AppendEmpty()
+		ev.SetName("ev " + secret)
+		ev.Attributes().PutStr("password", "ev-pw")
+		ln := sp.Links().AppendEmpty()
+		ln.Attributes().PutStr("password", "ln-pw")
+
+		r.CopySpan(sp, sp)
+		if sp.Name() != "op "+DefaultMaskReplacement || sp.Status().Message() != "msg "+DefaultMaskReplacement {
+			t.Fatalf("span text = (%q, %q)", sp.Name(), sp.Status().Message())
+		}
+		if v, ok := sp.Attributes().Get("keep"); !ok || v.Str() != "v" {
+			t.Fatalf("span keep = %q (ok=%v)", v.Str(), ok)
+		}
+		if v, ok := sp.Attributes().Get("password"); !ok || v.Str() != DefaultMaskReplacement {
+			t.Fatalf("span password = %q (ok=%v)", v.Str(), ok)
+		}
+		if sp.Events().Len() != 1 || sp.Events().At(0).Name() != "ev "+DefaultMaskReplacement {
+			t.Fatalf("span events corrupted: len=%d", sp.Events().Len())
+		}
+		if v, _ := sp.Events().At(0).Attributes().Get("password"); v.Str() != DefaultMaskReplacement {
+			t.Fatalf("event password = %q", v.Str())
+		}
+		if sp.Links().Len() != 1 {
+			t.Fatalf("span links len = %d, want 1", sp.Links().Len())
+		}
+		if v, _ := sp.Links().At(0).Attributes().Get("password"); v.Str() != DefaultMaskReplacement {
+			t.Fatalf("link password = %q", v.Str())
+		}
+	})
+
+	t.Run("CopyLogRecord", func(t *testing.T) {
+		lr := plog.NewLogRecord()
+		lr.Attributes().PutStr("keep", "v")
+		lr.Attributes().PutStr("password", "pw")
+		lr.Body().SetStr("body " + secret)
+
+		r.CopyLogRecord(lr, lr)
+		if v, ok := lr.Attributes().Get("keep"); !ok || v.Str() != "v" {
+			t.Fatalf("log keep = %q (ok=%v)", v.Str(), ok)
+		}
+		if v, ok := lr.Attributes().Get("password"); !ok || v.Str() != DefaultMaskReplacement {
+			t.Fatalf("log password = %q (ok=%v)", v.Str(), ok)
+		}
+		if lr.Body().Str() != "body "+DefaultMaskReplacement {
+			t.Fatalf("log body = %q", lr.Body().Str())
+		}
+	})
+
+	t.Run("CopyDataPoints", func(t *testing.T) {
+		ndp := pmetric.NewNumberDataPoint()
+		ndp.SetIntValue(12)
+		ndp.Attributes().PutStr("keep", "v")
+		ndp.Attributes().PutStr("password", "pw")
+		ndp.Exemplars().AppendEmpty().FilteredAttributes().PutStr("password", "epw")
+		r.CopyNumberDataPoint(ndp, ndp)
+		if ndp.IntValue() != 12 {
+			t.Fatalf("ndp int = %d, want 12", ndp.IntValue())
+		}
+		if v, ok := ndp.Attributes().Get("keep"); !ok || v.Str() != "v" {
+			t.Fatalf("ndp keep = %q (ok=%v)", v.Str(), ok)
+		}
+		if v, _ := ndp.Attributes().Get("password"); v.Str() != DefaultMaskReplacement {
+			t.Fatalf("ndp password = %q", v.Str())
+		}
+		if ndp.Exemplars().Len() != 1 {
+			t.Fatalf("ndp exemplars len = %d, want 1", ndp.Exemplars().Len())
+		}
+		if v, _ := ndp.Exemplars().At(0).FilteredAttributes().Get("password"); v.Str() != DefaultMaskReplacement {
+			t.Fatalf("ndp exemplar password = %q", v.Str())
+		}
+
+		hdp := pmetric.NewHistogramDataPoint()
+		hdp.SetCount(3)
+		hdp.Attributes().PutStr("keep", "v")
+		hdp.Attributes().PutStr("password", "pw")
+		hdp.Exemplars().AppendEmpty().FilteredAttributes().PutStr("password", "epw")
+		r.CopyHistogramDataPoint(hdp, hdp)
+		if hdp.Count() != 3 || hdp.Exemplars().Len() != 1 {
+			t.Fatalf("hdp corrupted: count=%d exemplars=%d", hdp.Count(), hdp.Exemplars().Len())
+		}
+		if v, ok := hdp.Attributes().Get("keep"); !ok || v.Str() != "v" {
+			t.Fatalf("hdp keep = %q (ok=%v)", v.Str(), ok)
+		}
+		if v, _ := hdp.Attributes().Get("password"); v.Str() != DefaultMaskReplacement {
+			t.Fatalf("hdp password = %q", v.Str())
+		}
+		if v, _ := hdp.Exemplars().At(0).FilteredAttributes().Get("password"); v.Str() != DefaultMaskReplacement {
+			t.Fatalf("hdp exemplar password = %q", v.Str())
+		}
+
+		ehdp := pmetric.NewExponentialHistogramDataPoint()
+		ehdp.SetCount(4)
+		ehdp.Attributes().PutStr("keep", "v")
+		ehdp.Attributes().PutStr("password", "pw")
+		ehdp.Exemplars().AppendEmpty().FilteredAttributes().PutStr("password", "epw")
+		r.CopyExponentialHistogramDataPoint(ehdp, ehdp)
+		if ehdp.Count() != 4 || ehdp.Exemplars().Len() != 1 {
+			t.Fatalf("ehdp corrupted: count=%d exemplars=%d", ehdp.Count(), ehdp.Exemplars().Len())
+		}
+		if v, ok := ehdp.Attributes().Get("keep"); !ok || v.Str() != "v" {
+			t.Fatalf("ehdp keep = %q (ok=%v)", v.Str(), ok)
+		}
+		if v, _ := ehdp.Attributes().Get("password"); v.Str() != DefaultMaskReplacement {
+			t.Fatalf("ehdp password = %q", v.Str())
+		}
+		if v, _ := ehdp.Exemplars().At(0).FilteredAttributes().Get("password"); v.Str() != DefaultMaskReplacement {
+			t.Fatalf("ehdp exemplar password = %q", v.Str())
+		}
+
+		sdp := pmetric.NewSummaryDataPoint()
+		sdp.SetCount(5)
+		sdp.Attributes().PutStr("keep", "v")
+		sdp.Attributes().PutStr("password", "pw")
+		r.CopySummaryDataPoint(sdp, sdp)
+		if sdp.Count() != 5 {
+			t.Fatalf("sdp count = %d, want 5", sdp.Count())
+		}
+		if v, ok := sdp.Attributes().Get("keep"); !ok || v.Str() != "v" {
+			t.Fatalf("sdp keep = %q (ok=%v)", v.Str(), ok)
+		}
+		if v, _ := sdp.Attributes().Get("password"); v.Str() != DefaultMaskReplacement {
+			t.Fatalf("sdp password = %q", v.Str())
+		}
+	})
+
+	if fired != 0 {
+		t.Fatalf("OnRedact fired %d times on self-aliased Copy* helpers, want 0", fired)
+	}
 }
 
 func TestDefaultBlockedKeysSemconvHeaderVariants(t *testing.T) {
