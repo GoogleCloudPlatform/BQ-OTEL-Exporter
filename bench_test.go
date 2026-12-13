@@ -15,8 +15,10 @@ import (
 	"time"
 
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
+	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/configoptional"
+	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
 	"go.opentelemetry.io/collector/exporter/exportertest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -35,9 +37,10 @@ const benchBatchSize = 100
 // so high-iteration benchmarks never accumulate unbounded row slices.
 type benchWriteServer struct {
 	storagepb.UnimplementedBigQueryWriteServer
-	lis  net.Listener
-	srv  *grpc.Server
-	rows atomic.Int64
+	lis         net.Listener
+	srv         *grpc.Server
+	rows        atomic.Int64
+	openStreams atomic.Int64
 	// done is closed when the Serve goroutine returns.
 	done chan struct{}
 }
@@ -89,6 +92,9 @@ func (s *benchWriteServer) GetWriteStream(
 }
 
 func (s *benchWriteServer) AppendRows(stream storagepb.BigQueryWrite_AppendRowsServer) error {
+	s.openStreams.Add(1)
+	defer s.openStreams.Add(-1)
+
 	ack := &storagepb.AppendRowsResponse{
 		Response: &storagepb.AppendRowsResponse_AppendResult_{
 			AppendResult: &storagepb.AppendRowsResponse_AppendResult{},
@@ -109,8 +115,8 @@ func (s *benchWriteServer) AppendRows(stream storagepb.BigQueryWrite_AppendRowsS
 	}
 }
 
-func newBenchConfig(b *testing.B, addr string) *Config {
-	b.Helper()
+func newBenchConfig(tb testing.TB, addr string) *Config {
+	tb.Helper()
 	cfg := NewFactory().CreateDefaultConfig().(*Config)
 	cfg.Project = "bench-project"
 	cfg.Dataset = "otel_bench"
@@ -121,9 +127,37 @@ func newBenchConfig(b *testing.B, addr string) *Config {
 	cfg.BackOffConfig.Enabled = false
 	cfg.TimeoutSettings.Timeout = 10 * time.Second
 	if err := cfg.Validate(); err != nil {
-		b.Fatalf("cfg.Validate: %v", err)
+		tb.Fatalf("cfg.Validate: %v", err)
 	}
 	return cfg
+}
+
+// startBenchExporter starts a benchWriteServer and an exporter built by create,
+// registering cleanups so the exporter shuts down and closes its AppendRows
+// stream before GracefulStop waits on the server.
+func startBenchExporter[E component.Component](
+	ctx context.Context,
+	tb testing.TB,
+	create func(exporter.Factory, context.Context, exporter.Settings, component.Config) (E, error),
+) (*benchWriteServer, E) {
+	tb.Helper()
+	srv := newBenchWriteServer(tb)
+	factory := NewFactory()
+	cfg := newBenchConfig(tb, srv.addr())
+	exp, err := create(factory, ctx, exportertest.NewNopSettings(factory.Type()), cfg)
+	if err != nil {
+		tb.Fatalf("create exporter: %v", err)
+	}
+	if err := exp.Start(ctx, componenttest.NewNopHost()); err != nil {
+		tb.Fatalf("Start: %v", err)
+	}
+	// Runs before the server cleanup registered by newBenchWriteServer.
+	tb.Cleanup(func() {
+		if err := exp.Shutdown(ctx); err != nil {
+			tb.Errorf("Shutdown: %v", err)
+		}
+	})
+	return srv, exp
 }
 
 func buildBenchTraces(n int) ptrace.Traces {
@@ -240,24 +274,7 @@ func buildBenchMetrics(n int) pmetric.Metrics {
 
 func BenchmarkConsumeTraces(b *testing.B) {
 	ctx := context.Background()
-	srv := newBenchWriteServer(b)
-	factory := NewFactory()
-	cfg := newBenchConfig(b, srv.addr())
-	set := exportertest.NewNopSettings(factory.Type())
-
-	exp, err := factory.CreateTraces(ctx, set, cfg)
-	if err != nil {
-		b.Fatalf("CreateTraces: %v", err)
-	}
-	if err := exp.Start(ctx, componenttest.NewNopHost()); err != nil {
-		b.Fatalf("Start: %v", err)
-	}
-	// Runs before the server cleanup registered by newBenchWriteServer.
-	b.Cleanup(func() {
-		if err := exp.Shutdown(ctx); err != nil {
-			b.Errorf("Shutdown: %v", err)
-		}
-	})
+	srv, exp := startBenchExporter(ctx, b, exporter.Factory.CreateTraces)
 
 	td := buildBenchTraces(benchBatchSize)
 	if err := exp.ConsumeTraces(ctx, td); err != nil {
@@ -286,24 +303,7 @@ func BenchmarkConsumeTraces(b *testing.B) {
 
 func BenchmarkConsumeLogs(b *testing.B) {
 	ctx := context.Background()
-	srv := newBenchWriteServer(b)
-	factory := NewFactory()
-	cfg := newBenchConfig(b, srv.addr())
-	set := exportertest.NewNopSettings(factory.Type())
-
-	exp, err := factory.CreateLogs(ctx, set, cfg)
-	if err != nil {
-		b.Fatalf("CreateLogs: %v", err)
-	}
-	if err := exp.Start(ctx, componenttest.NewNopHost()); err != nil {
-		b.Fatalf("Start: %v", err)
-	}
-	// Runs before the server cleanup registered by newBenchWriteServer.
-	b.Cleanup(func() {
-		if err := exp.Shutdown(ctx); err != nil {
-			b.Errorf("Shutdown: %v", err)
-		}
-	})
+	srv, exp := startBenchExporter(ctx, b, exporter.Factory.CreateLogs)
 
 	ld := buildBenchLogs(benchBatchSize)
 	if err := exp.ConsumeLogs(ctx, ld); err != nil {
@@ -332,24 +332,7 @@ func BenchmarkConsumeLogs(b *testing.B) {
 
 func BenchmarkConsumeMetrics(b *testing.B) {
 	ctx := context.Background()
-	srv := newBenchWriteServer(b)
-	factory := NewFactory()
-	cfg := newBenchConfig(b, srv.addr())
-	set := exportertest.NewNopSettings(factory.Type())
-
-	exp, err := factory.CreateMetrics(ctx, set, cfg)
-	if err != nil {
-		b.Fatalf("CreateMetrics: %v", err)
-	}
-	if err := exp.Start(ctx, componenttest.NewNopHost()); err != nil {
-		b.Fatalf("Start: %v", err)
-	}
-	// Runs before the server cleanup registered by newBenchWriteServer.
-	b.Cleanup(func() {
-		if err := exp.Shutdown(ctx); err != nil {
-			b.Errorf("Shutdown: %v", err)
-		}
-	})
+	srv, exp := startBenchExporter(ctx, b, exporter.Factory.CreateMetrics)
 
 	md := buildBenchMetrics(benchBatchSize)
 	if err := exp.ConsumeMetrics(ctx, md); err != nil {
@@ -426,6 +409,108 @@ func TestBenchWriteServerCleanupJoinsServe(t *testing.T) {
 			if _, err := storagepb.NewBigQueryWriteClient(conn).GetWriteStream(ctx, req); err != nil {
 				t.Fatalf("GetWriteStream: %v", err)
 			}
+		})
+	}
+}
+
+// TestBenchWriteServerOpenStreamCleanupOrder checks that startBenchExporter
+// shuts the exporter down before stopping benchWriteServer while an AppendRows
+// stream is held open. If GracefulStop ran before Shutdown, it would block
+// waiting for the live stream to close.
+func TestBenchWriteServerOpenStreamCleanupOrder(t *testing.T) {
+	const cleanupTimeout = 3 * time.Second
+
+	for _, tc := range []struct {
+		name     string
+		wantRows int64
+		send     func(ctx context.Context, t *testing.T) *benchWriteServer
+	}{
+		{
+			name:     "traces",
+			wantRows: 1,
+			send: func(ctx context.Context, t *testing.T) *benchWriteServer {
+				t.Helper()
+				srv, exp := startBenchExporter(ctx, t, exporter.Factory.CreateTraces)
+				if err := exp.ConsumeTraces(ctx, buildBenchTraces(1)); err != nil {
+					t.Fatalf("ConsumeTraces: %v", err)
+				}
+				return srv
+			},
+		},
+		{
+			name:     "logs",
+			wantRows: 1,
+			send: func(ctx context.Context, t *testing.T) *benchWriteServer {
+				t.Helper()
+				srv, exp := startBenchExporter(ctx, t, exporter.Factory.CreateLogs)
+				if err := exp.ConsumeLogs(ctx, buildBenchLogs(1)); err != nil {
+					t.Fatalf("ConsumeLogs: %v", err)
+				}
+				return srv
+			},
+		},
+		{
+			name:     "metrics",
+			wantRows: 3,
+			send: func(ctx context.Context, t *testing.T) *benchWriteServer {
+				t.Helper()
+				srv, exp := startBenchExporter(ctx, t, exporter.Factory.CreateMetrics)
+				if err := exp.ConsumeMetrics(ctx, buildBenchMetrics(3)); err != nil {
+					t.Fatalf("ConsumeMetrics: %v", err)
+				}
+				return srv
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
+			var (
+				srv      *benchWriteServer
+				timer    *time.Timer
+				timedOut atomic.Bool
+			)
+			// Cleanups run last-in, first-out, so these checks run after both
+			// exporter Shutdown and server close.
+			t.Cleanup(func() { goleak.VerifyNone(t, opts...) })
+			t.Cleanup(func() {
+				if timer != nil {
+					timer.Stop()
+				}
+				if timedOut.Load() {
+					t.Errorf("cleanups exceeded %v with an open AppendRows stream; server GracefulStop ran before exporter Shutdown", cleanupTimeout)
+				}
+				if srv == nil {
+					return
+				}
+				if got := srv.openStreams.Load(); got != 0 {
+					t.Errorf("open AppendRows streams after cleanup = %d, want 0", got)
+				}
+				select {
+				case <-srv.done:
+				default:
+					t.Error("Serve goroutine still running after cleanup")
+				}
+				if err := srv.lis.Close(); !errors.Is(err, net.ErrClosed) {
+					t.Errorf("listener Close() after cleanup = %v, want %v", err, net.ErrClosed)
+				}
+			})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			t.Cleanup(cancel)
+
+			srv = tc.send(ctx, t)
+			if got := srv.rows.Load(); got != tc.wantRows {
+				t.Fatalf("acknowledged rows = %d, want %d", got, tc.wantRows)
+			}
+			if got := srv.openStreams.Load(); got != 1 {
+				t.Fatalf("open AppendRows streams before cleanup = %d, want 1", got)
+			}
+
+			s := srv
+			timer = time.AfterFunc(cleanupTimeout, func() {
+				timedOut.Store(true)
+				s.srv.Stop()
+			})
 		})
 	}
 }
