@@ -254,11 +254,62 @@ func TestWriterStreamPoolActualServerWireBytesStayWithinCap(t *testing.T) {
 	}
 }
 
+// triggeredDeadlineContext wraps a parent context so a test can fire
+// context.DeadlineExceeded only after an RPC has provably reached the server,
+// avoiding scheduler-dependent races where a short wall-clock timeout expires
+// before stream setup or dispatch completes.
+type triggeredDeadlineContext struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+	mu   sync.Mutex
+	err  error
+}
+
+func newTriggeredDeadlineContext(parent context.Context) (ctx context.Context, expire, cancel func()) {
+	c := &triggeredDeadlineContext{
+		Context: parent,
+		done:    make(chan struct{}),
+	}
+	stop := context.AfterFunc(parent, func() {
+		c.finish(parent.Err())
+	})
+	expire = func() {
+		stop()
+		c.finish(context.DeadlineExceeded)
+	}
+	cancel = func() {
+		stop()
+		c.finish(context.Canceled)
+	}
+	return c, expire, cancel
+}
+
+func (c *triggeredDeadlineContext) finish(err error) {
+	c.once.Do(func() {
+		c.mu.Lock()
+		c.err = err
+		c.mu.Unlock()
+		close(c.done)
+	})
+}
+
+func (c *triggeredDeadlineContext) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *triggeredDeadlineContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
 type perStreamStallServer struct {
 	storagepb.UnimplementedBigQueryWriteServer
 
 	streamOpens atomic.Int32
 	stallFirst  atomic.Bool
+	holdSecond  atomic.Bool
 	firstSeen   chan struct{}
 	firstOnce   sync.Once
 	secondSeen  chan struct{}
@@ -284,9 +335,13 @@ func (s *perStreamStallServer) AppendRows(srv storagepb.BigQueryWrite_AppendRows
 			<-srv.Context().Done()
 			return nil
 		}
-		if streamNum == 2 {
+		if streamNum == 2 && s.holdSecond.Load() {
 			s.secondOnce.Do(func() { close(s.secondSeen) })
-			<-s.allowSecond
+			select {
+			case <-s.allowSecond:
+			case <-srv.Context().Done():
+				return nil
+			}
 		}
 		resp := &storagepb.AppendRowsResponse{
 			Response: &storagepb.AppendRowsResponse_AppendResult_{
@@ -306,7 +361,7 @@ func TestWriterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 		secondSeen:  make(chan struct{}),
 		allowSecond: make(chan struct{}),
 	}
-	backend.stallFirst.Store(true)
+	releaseSecondOnce := sync.OnceFunc(func() { close(backend.allowSecond) })
 	server := grpc.NewServer()
 	storagepb.RegisterBigQueryWriteServer(server, backend)
 	served := make(chan struct{})
@@ -315,6 +370,7 @@ func TestWriterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 		_ = server.Serve(lis)
 	}()
 	t.Cleanup(func() {
+		releaseSecondOnce()
 		server.Stop()
 		<-served
 	})
@@ -344,6 +400,9 @@ func TestWriterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 		_ = conn.Close()
 	})
 
+	var appendWG sync.WaitGroup
+	t.Cleanup(appendWG.Wait)
+
 	obs := &fakeObserver{}
 	w := NewWriter(lifetimeCtx, client, WriterOptions{
 		Project: "p", Dataset: "d", Table: "t",
@@ -355,46 +414,139 @@ func TestWriterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 		TraceID:             "writer-test",
 		Observer:            obs,
 	})
-	t.Cleanup(func() { _ = w.Close() })
+	t.Cleanup(func() {
+		releaseSecondOnce()
+		_ = w.Close()
+	})
 	if w.multiplexed {
 		t.Fatal("w.multiplexed = true on non-multiplexed managedwriter.Client, want false")
 	}
 
 	row := []byte{0x0a, 0x01, 'a'}
-	w.nextSlot.Store(0)
-	done0 := make(chan AppendOutcome, 1)
-	go func() {
-		done0 <- appendWithin(w, 80*time.Millisecond, [][]byte{row})
-	}()
-	<-backend.firstSeen
 
+	// Warm both slots so cold dial, GetWriteStream, and initial AppendRows
+	// stream setup are complete before timing out slot 0.
+	for i := range 2 {
+		w.nextSlot.Store(uint64(i))
+		out := appendWithin(w, 5*time.Second, [][]byte{row})
+		if out.Err != nil || out.AcknowledgedRows != 1 {
+			t.Fatalf("warmup slot %d append = %+v, want 1 acknowledged row", i, out)
+		}
+	}
+	if got := backend.streamOpens.Load(); got != 2 {
+		t.Fatalf("warmup streamOpens = %d, want 2 (one simplex stream per slot)", got)
+	}
+
+	waitForSignal := func(name string, seen <-chan struct{}, done <-chan AppendOutcome, timeout time.Duration) {
+		t.Helper()
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-seen:
+		case out := <-done:
+			t.Fatalf("%s append finished before reaching server: %+v", name, out)
+		case <-timer.C:
+			t.Fatalf("timed out after %v waiting for %s append to reach server", timeout, name)
+		}
+	}
+	waitForInflight := func(name string, want int64, done <-chan AppendOutcome, timeout time.Duration) {
+		t.Helper()
+		deadline := time.NewTimer(timeout)
+		defer deadline.Stop()
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if inflight, _, _, _, _ := obs.snapshot(); inflight == want {
+				return
+			}
+			select {
+			case out := <-done:
+				t.Fatalf("%s append finished while waiting for inflight=%d: %+v", name, want, out)
+			case <-deadline.C:
+				inflight, _, _, _, _ := obs.snapshot()
+				t.Fatalf("timed out after %v waiting for %s inflight=%d (got %d)", timeout, name, want, inflight)
+			case <-ticker.C:
+			}
+		}
+	}
+	waitForOutcome := func(name string, done <-chan AppendOutcome, timeout time.Duration) AppendOutcome {
+		t.Helper()
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case out := <-done:
+			return out
+		case <-timer.C:
+			t.Fatalf("timed out after %v waiting for %s append outcome", timeout, name)
+			return AppendOutcome{}
+		}
+	}
+
+	backend.holdSecond.Store(true)
+	backend.stallFirst.Store(true)
+
+	// Put healthy sibling slot 1 in flight on the server first so it is
+	// guaranteed to be open and actively waiting when slot 0 times out.
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel1()
 	w.nextSlot.Store(1)
 	done1 := make(chan AppendOutcome, 1)
+	appendWG.Add(1)
 	go func() {
-		done1 <- appendWithin(w, 2*time.Second, [][]byte{row})
+		defer appendWG.Done()
+		done1 <- w.Append(ctx1, [][]byte{row})
 	}()
-	<-backend.secondSeen
+	waitForSignal("slot 1", backend.secondSeen, done1, 3*time.Second)
+	waitForInflight("slot 1", 1, done1, 2*time.Second)
 
-	out0 := <-done0
+	// Send slot 0 and wait until its AppendRows request reaches the stalled
+	// server and is tracked in flight before firing its client deadline.
+	parent0, cancelParent0 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelParent0()
+	ctx0, expire0, cancel0 := newTriggeredDeadlineContext(parent0)
+	defer cancel0()
+	w.nextSlot.Store(0)
+	done0 := make(chan AppendOutcome, 1)
+	appendWG.Add(1)
+	go func() {
+		defer appendWG.Done()
+		done0 <- w.Append(ctx0, [][]byte{row})
+	}()
+	waitForSignal("slot 0", backend.firstSeen, done0, 3*time.Second)
+	waitForInflight("slot 0", 2, done0, 2*time.Second)
+
+	expire0()
+	out0 := waitForOutcome("slot 0", done0, 5*time.Second)
 	if !errors.Is(out0.Err, context.DeadlineExceeded) {
-		close(backend.allowSecond)
 		t.Fatalf("slot 0 timed-out append = %+v, want context.DeadlineExceeded", out0)
+	}
+	if out0.Verdict.Label != LabelUncertainAck {
+		t.Fatalf("slot 0 timed-out verdict = %+v, want %s", out0.Verdict, LabelUncertainAck)
+	}
+	if _, _, _, timeouts, retirements := obs.snapshot(); timeouts != 1 || retirements != 1 {
+		t.Fatalf("after slot 0 timeout: timeouts=%d retirements=%d, want 1 and 1", timeouts, retirements)
 	}
 
 	// Keep slot 1's request in flight for another 20ms after slot 0 retired,
 	// then let the server acknowledge it. Slot 1 must not have been retired.
-	time.Sleep(20 * time.Millisecond)
-	close(backend.allowSecond)
+	holdTimer := time.NewTimer(20 * time.Millisecond)
+	select {
+	case out1 := <-done1:
+		holdTimer.Stop()
+		t.Fatalf("slot 1 completed while held on server after slot 0 retired: %+v", out1)
+	case <-holdTimer.C:
+	}
+	releaseSecondOnce()
 
-	out1 := <-done1
+	out1 := waitForOutcome("slot 1", done1, 5*time.Second)
 	if out1.Err != nil || out1.AcknowledgedRows != 1 {
 		t.Fatalf("slot 1 healthy sibling outcome = %+v, want 1 acknowledged row and nil error", out1)
 	}
-	obs.mu.Lock()
-	retirements := obs.retirements
-	obs.mu.Unlock()
-	if retirements != 1 {
-		t.Fatalf("stream retirements = %d, want 1 (only slot 0)", retirements)
+	if _, _, _, timeouts, retirements := obs.snapshot(); timeouts != 1 || retirements != 1 {
+		t.Fatalf("stream timeouts=%d retirements=%d, want 1 and 1 (only slot 0)", timeouts, retirements)
+	}
+	if got := backend.streamOpens.Load(); got != 2 {
+		t.Fatalf("streamOpens = %d, want 2 (healthy sibling must stay on its original stream)", got)
 	}
 }
 
