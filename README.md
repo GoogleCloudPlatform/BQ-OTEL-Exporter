@@ -945,7 +945,14 @@ WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 HOUR);
   Optional Terraform wiring in
   [`deploy/terraform`](deploy/README.md#real-time-alerting-continuous-queries)
   (`enable_continuous_queries=true`) provisions the `otel_alerts` table, Pub/Sub
-  topic, service account, IAM bindings, and `CONTINUOUS` reservation assignment.
+  topic, BigQuery subscription (`otel_alerts_bq`), service account, IAM
+  bindings, and `CONTINUOUS` reservation assignment (see
+  [`deploy/continuous-queries/README.md`](deploy/continuous-queries/README.md#prerequisites-and-cost)
+  for optional dead-letter topic and 7-day pull subscription provisioning via
+  `enable_alerts_dead_letter_topic=true`). Because newly granted `otel_alerts`
+  table IAM permissions for the Pub/Sub service agent can take a minute to
+  propagate on a brand-new project, an initial `terraform apply` may need a
+  re-run if subscription creation reports a permission error.
 
 ## Delivery semantics
 
