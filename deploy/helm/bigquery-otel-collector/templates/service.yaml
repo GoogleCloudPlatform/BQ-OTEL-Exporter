@@ -1,6 +1,8 @@
 {{- /* Bind optional values blocks once; see templates/_helpers.tpl. */ -}}
-{{- $healthCheck := .Values.healthCheck | default dict -}}
 {{- $healthEnabled := eq (include "bigquery-otel-collector.healthCheckEnabled" .) "true" -}}
+{{- $healthPort := include "bigquery-otel-collector.healthCheckPort" . -}}
+{{- $grpcPort := include "bigquery-otel-collector.grpcPort" . -}}
+{{- $httpPort := include "bigquery-otel-collector.httpPort" . -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
 {{- $metricsEnabled := eq (include "bigquery-otel-collector.metricsEnabled" .) "true" -}}
 {{- $metricsPort := include "bigquery-otel-collector.metricsPort" . -}}
@@ -11,24 +13,24 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ .Release.Name }}
-  namespace: {{ .Release.Namespace }}
+  name: {{ .Release.Name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     app.kubernetes.io/name: bigquery-otel-collector
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
     app.kubernetes.io/component: collector
 spec:
   type: ClusterIP
   selector:
     app.kubernetes.io/name: bigquery-otel-collector
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
   ports:
     - name: otlp-grpc
-      port: {{ .Values.receivers.grpc.port }}
+      port: {{ $grpcPort }}
       targetPort: otlp-grpc
       protocol: TCP
     - name: otlp-http
-      port: {{ .Values.receivers.http.port }}
+      port: {{ $httpPort }}
       targetPort: otlp-http
       protocol: TCP
     {{- if $metricsEnabled }}
@@ -39,7 +41,7 @@ spec:
     {{- end }}
     {{- if $healthEnabled }}
     - name: health
-      port: {{ $healthCheck.port }}
+      port: {{ $healthPort }}
       targetPort: health
       protocol: TCP
     {{- end }}
@@ -48,29 +50,29 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ $stsServiceName }}
-  namespace: {{ .Release.Namespace }}
+  name: {{ $stsServiceName | quote }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     app.kubernetes.io/name: bigquery-otel-collector
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
     app.kubernetes.io/component: headless
 spec:
   clusterIP: None
   selector:
     app.kubernetes.io/name: bigquery-otel-collector
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
   ports:
     - name: otlp-grpc
-      port: {{ .Values.receivers.grpc.port }}
+      port: {{ $grpcPort }}
       targetPort: otlp-grpc
       protocol: TCP
     - name: otlp-http
-      port: {{ .Values.receivers.http.port }}
+      port: {{ $httpPort }}
       targetPort: otlp-http
       protocol: TCP
     {{- if $healthEnabled }}
     - name: health
-      port: {{ $healthCheck.port }}
+      port: {{ $healthPort }}
       targetPort: health
       protocol: TCP
     {{- end }}

@@ -172,13 +172,20 @@ telemetry:
 # with durable queue storage so pods do not contend on a single ReadWriteOnce PVC.
 persistentQueue:
   enabled: false
-  # Governing headless Service name for StatefulSet.spec.serviceName (DNS-1035 label).
+  # Governing Service name for StatefulSet.spec.serviceName.
   # Empty defaults to "<release>-headless" on fresh installs and `helm template`
   # renders, while automatically preserving an existing StatefulSet's immutable
-  # spec.serviceName via `lookup` during live `helm upgrade`. Because `lookup`
-  # returns nothing in GitOps (Argo CD / Flux) or offline `helm template`
-  # pipelines, set this explicitly (for example "<release>") when upgrading an
-  # existing v0.1.0/v0.2.0 StatefulSet release via `helm template`.
+  # spec.serviceName via `lookup` during live `helm upgrade` (including Flux
+  # HelmRelease, which performs live Helm upgrades so pinning is optional).
+  # Offline `helm template` pipelines (such as standard Argo CD) receive an
+  # empty `lookup` result, so set this explicitly (for example "<release>") when
+  # upgrading an existing v0.1.0/v0.2.0 StatefulSet release via `helm template`.
+  # Explicit values distinct from "<release>" create a dedicated headless
+  # Service and are validated as DNS-1035 labels (starting with a lowercase
+  # letter). Leaving this empty on a digit-leading release (such as "1-prod")
+  # skips that check and still renders a "<release>-headless" Service. Pinning
+  # equal to "<release>" creates no new headless Service and accepts any valid
+  # DNS-1123 release name (including legacy digit-leading names like "1-prod").
   serviceName: ""
   storageClass: ""
   size: 1Gi
