@@ -92,13 +92,13 @@ func (e *logsExporter) pushLogData(ctx context.Context, ld plog.Logs) error {
 
 	decision := e.appendEncoded(ctx, encoded, recordIndex, opID)
 	decision, retryableOffloadIndices := e.mergeOutcomeWithOffloadFailures(ctx, decision, offloadFailures, opID)
-	if e.quarantine != nil {
+	if q := e.activeQuarantine(); q != nil {
 		entries := quarantineEntries(rejects, drops, rowToRecord, decision.rowErrors)
 		if len(entries) > 0 {
 			qCtx, cancel := e.quarantineContext(ctx)
 			qOpts := e.opts
 			qOpts.Context = qCtx
-			e.writeQuarantine(qCtx, entries, transform.LogQuarantineRows(ld, entries, qOpts), opID)
+			e.writeQuarantine(qCtx, q, entries, transform.LogQuarantineRows(ld, entries, qOpts), opID)
 			cancel()
 		}
 	}
