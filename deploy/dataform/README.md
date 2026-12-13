@@ -284,7 +284,7 @@ externally managed billing table.
 
 | Column | Type | Meaning |
 |:---|:---|:---|
-| `model` | `STRING` | Model identifier matched case-insensitively after `TRIM` against `v_gen_ai_model_costs.model` |
+| `model` | `STRING` | Model identifier matched case-insensitively after `TRIM` against `v_gen_ai_model_costs.model` (provider-agnostic: rows with the same `model` across providers share the same rate unless you extend the join key) |
 | `effective_from` | `DATE` | UTC date from which the rate row applies; `m_gen_ai_model_costs_hourly` joins the latest row with `effective_from <= DATE(usage_hour)` so price revisions preserve historical spend |
 | `input_usd_per_1m_tokens` | `NUMERIC` | USD per 1,000,000 uncached input tokens (`>= 0`) |
 | `cached_input_usd_per_1m_tokens` | `NUMERIC` | USD per 1,000,000 cache-read input tokens (`>= 0`) |
@@ -307,22 +307,43 @@ appends four `NUMERIC` columns after the view columns:
 - `estimated_output_cost_usd`: `GREATEST(COALESCE(total_output_tokens, 0), 0)`
   multiplied by `output_usd_per_1m_tokens / 1000000`.
 - `estimated_total_cost_usd`: total estimated USD across uncached input, cached
-  input and output tokens.
+  input and output tokens (excludes `total_cache_creation_input_tokens`; see
+  below).
 
-**Missing models and fanout safety.** When a model has no matching valid rate
-row (or its earliest `effective_from` is after `DATE(usage_hour)`, or a rate is
-negative or `NULL`), the hourly row is preserved and all four
-`estimated_*_cost_usd` columns are `NULL` rather than coerced to `0`. Both the
-pricing lookup (`(LOWER(TRIM(model)), effective_from)`) and the as-of join
-deduplicate with `QUALIFY ROW_NUMBER() ... = 1`, so duplicate pricing rows
-never multiply hourly cost rows. `total_cache_creation_input_tokens` is kept in
-the mart for inspection; operators with cache-write surcharges can extend the
-pricing table in their repository.
+**Missing models, invalid revisions and fanout safety.**
+`m_gen_ai_model_costs_hourly` resolves the latest
+`effective_from <= DATE(usage_hour)` revision for each model first, then checks
+that all three rates on that winning revision are non-`NULL` and non-negative.
+When a model has no matching revision (or its earliest `effective_from` is after
+`DATE(usage_hour)`), or when the latest matching revision has a negative or
+`NULL` rate (including when an invalid duplicate shares the same
+`effective_from` date as a valid row), the hourly row is preserved and all four
+`estimated_*_cost_usd` columns are `NULL` rather than coerced to `0` or falling
+back to an earlier valid revision. Both the pricing lookup
+(`(LOWER(TRIM(model)), effective_from)`) and the as-of join deduplicate with
+`QUALIFY ROW_NUMBER() ... = 1`, so duplicate pricing rows never multiply hourly
+cost rows. `total_cache_creation_input_tokens` is excluded from
+`estimated_total_cost_usd` and kept in the mart for inspection; operators with
+cache-write surcharges can extend the pricing table and cost query in their
+repository.
+
+**Editing historical pricing rows.** Incremental runs only recompute hours
+inside the 3-hour incremental lookback window (`usage_hour >= window_start`).
+Editing historical pricing rows in `dim_gen_ai_model_pricing` therefore updates
+only those recent hours until you run a full refresh
+(`dataform run --tags otel_marts --full-refresh`).
 
 **Upgrading an existing deployment.** Because an incremental run only inserts
 rows, existing deployments upgrading `m_gen_ai_model_costs_hourly` should run
 `dataform run --tags otel_marts --full-refresh` once so BigQuery adds the four
-`estimated_*_cost_usd` columns before incremental runs resume.
+`estimated_*_cost_usd` columns before incremental runs resume. Note that
+`--full-refresh` rebuilds from the raw spans table, so it drops mart rows older
+than `spans_partition_expiration_days` and is refused if `protected: true` is
+set (see [Full refresh and retention](#full-refresh-and-retention)); deployments
+that must keep expired history or `protected: true` can instead add the four
+nullable `NUMERIC` columns in place with
+`ALTER TABLE ... ADD COLUMN IF NOT EXISTS` before resuming incremental runs
+(historical rows keep `NULL` costs until backfilled).
 
 ## Parity with the views
 
@@ -435,8 +456,12 @@ before the fallback `CASE` runs, so log rows without `severity_number` in
 ## Pointing the dashboards at the marts
 
 Replace the view in the `FROM` clause of a dashboard query by the mart in the
-marts dataset. The columns are the same, except `status_message`, which the
-dashboard queries do not select:
+marts dataset. The view columns keep the same names and order except
+`status_message` (left out of `m_gen_ai_agent_trajectory` and not selected by
+the dashboard queries), and `m_gen_ai_model_costs_hourly` appends the four
+`estimated_*_cost_usd` columns (`estimated_input_cost_usd`,
+`estimated_cached_input_cost_usd`, `estimated_output_cost_usd`,
+`estimated_total_cost_usd`):
 
 | View | Mart |
 |:---|:---|
