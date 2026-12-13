@@ -1667,11 +1667,11 @@ func TestPrometheusAlertsConformanceRejectsMutations(t *testing.T) {
         - alert: BigQueryExporterJoinedDistinctAttrProbe
           expr: |-
             (
-              sum by (job, instance, signal) (
-                rate({__name__=~"otelcol_exporter_bigquery_offload_dedup_hits(_total)?"}[5m])
+              sum by (job, instance, match_type) (
+                rate({__name__=~"otelcol_exporter_bigquery_redacted_values(_total)?"}[5m])
               )
               / on(job, instance)
-              sum by (job, instance, signal) (
+              sum by (job, instance, match_type) (
                 rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?"}[5m])
               )
             ) > 0
@@ -1679,15 +1679,15 @@ func TestPrometheusAlertsConformanceRejectsMutations(t *testing.T) {
           labels:
             severity: warning
           annotations:
-            summary: "Joined probe on {{ $labels.instance }} ({{ $labels.signal }})"
-            description: "Collector {{ $labels.instance }} (job {{ $labels.job }}) joined signal {{ $labels.signal }}."
+            summary: "Joined probe on {{ $labels.instance }} ({{ $labels.match_type }})"
+            description: "Collector {{ $labels.instance }} (job {{ $labels.job }}) joined match_type {{ $labels.match_type }}."
             runbook_url: "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/README.md#internal-telemetry"`
 				return s + joinedRule
 			},
 			mutateReadme: func(s string) string {
 				return s + "\n- `BigQueryExporterJoinedDistinctAttrProbe`\n"
 			},
-			wantSubs: `groups by undeclared label "signal"`,
+			wantSubs: `groups by undeclared label "match_type"`,
 		},
 		{
 			name: "mixed helper and BigQuery rule joining on(exporter) fails",
@@ -1764,8 +1764,8 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 		{
 			name: "valid cross-metric join where each aggregation uses only its own attributes",
 			expr: `(
-				sum by (job, instance, signal) (
-					rate({__name__=~"otelcol_exporter_bigquery_offload_dedup_hits(_total)?"}[5m])
+				sum by (job, instance, match_type) (
+					rate({__name__=~"otelcol_exporter_bigquery_redacted_values(_total)?"}[5m])
 				)
 				/ on(job, instance) group_left()
 				sum by (job, instance) (
@@ -1773,19 +1773,19 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 				)
 			) > 0`,
 			annotations: map[string]string{
-				"summary":     "Test alert on {{ $labels.instance }} ({{ $labels.signal }})",
+				"summary":     "Test alert on {{ $labels.instance }} ({{ $labels.match_type }})",
 				"description": "Collector {{ $labels.instance }} (job {{ $labels.job }})",
 			},
 		},
 		{
 			name: "valid postfix by where each aggregation uses only its own attributes",
 			expr: `(
-				sum(rate({__name__=~"otelcol_exporter_bigquery_offload_dedup_hits(_total)?"}[5m])) by (job, instance, signal)
+				sum(rate({__name__=~"otelcol_exporter_bigquery_redacted_values(_total)?"}[5m])) by (job, instance, match_type)
 				/ on(job, instance) group_left()
 				sum(rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?"}[5m])) by (job, instance)
 			) > 0`,
 			annotations: map[string]string{
-				"summary":     "Test alert on {{ $labels.instance }} ({{ $labels.signal }})",
+				"summary":     "Test alert on {{ $labels.instance }} ({{ $labels.match_type }})",
 				"description": "Collector {{ $labels.instance }} (job {{ $labels.job }})",
 			},
 		},
@@ -1857,22 +1857,22 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 		{
 			name: "rejects prefix by using label only present on the other metric in a join",
 			expr: `(
-				sum by (job, instance, signal) (
-					rate({__name__=~"otelcol_exporter_bigquery_offload_dedup_hits(_total)?"}[5m])
+				sum by (job, instance, match_type) (
+					rate({__name__=~"otelcol_exporter_bigquery_redacted_values(_total)?"}[5m])
 				)
 				/ on(job, instance)
-				sum by (job, instance, signal) (
+				sum by (job, instance, match_type) (
 					rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?"}[5m])
 				)
 			) > 0`,
 			annotations: annotations,
-			wantSub:     `groups by undeclared label "signal"`,
+			wantSub:     `groups by undeclared label "match_type"`,
 		},
 		{
 			name: "rejects first operand grouping by label only present on second metric",
 			expr: `(
 				sum by (job, instance, class) (
-					rate({__name__=~"otelcol_exporter_bigquery_offload_dedup_hits(_total)?"}[5m])
+					rate({__name__=~"otelcol_exporter_bigquery_redacted_values(_total)?"}[5m])
 				)
 				/ on(job, instance)
 				sum by (job, instance, class) (
@@ -1885,26 +1885,26 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 		{
 			name: "rejects uppercase BY using label only present on the other metric",
 			expr: `(
-				sum by (job, instance, signal) (
-					rate({__name__=~"otelcol_exporter_bigquery_offload_dedup_hits(_total)?"}[5m])
+				sum by (job, instance, match_type) (
+					rate({__name__=~"otelcol_exporter_bigquery_redacted_values(_total)?"}[5m])
 				)
 				/ ON(job, instance)
-				sum BY (job, instance, signal) (
+				sum BY (job, instance, match_type) (
 					rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?"}[5m])
 				)
 			) > 0`,
 			annotations: annotations,
-			wantSub:     `groups by undeclared label "signal"`,
+			wantSub:     `groups by undeclared label "match_type"`,
 		},
 		{
 			name: "rejects postfix by using label only present on the other metric in a join",
 			expr: `(
-				sum(rate({__name__=~"otelcol_exporter_bigquery_offload_dedup_hits(_total)?"}[5m])) by (job, instance, signal)
+				sum(rate({__name__=~"otelcol_exporter_bigquery_redacted_values(_total)?"}[5m])) by (job, instance, match_type)
 				/ on(job, instance)
-				sum(rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?"}[5m])) by (job, instance, signal)
+				sum(rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?"}[5m])) by (job, instance, match_type)
 			) > 0`,
 			annotations: annotations,
-			wantSub:     `groups by undeclared label "signal"`,
+			wantSub:     `groups by undeclared label "match_type"`,
 			forbidSub:   "has no aggregation operand",
 		},
 		{
