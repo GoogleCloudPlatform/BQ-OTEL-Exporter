@@ -111,5 +111,5 @@ func (e *tracesExporter) pushTraceData(ctx context.Context, td ptrace.Traces) er
 	if len(decision.retryableIndices) == 0 {
 		return decision.err
 	}
-	return consumererror.NewTraces(decision.err, transform.SelectSpans(td, decision.retryableIndices))
+	return consumererror.NewTraces(decision.err, transform.SelectSpansWithMaxDepth(td, decision.retryableIndices, e.opts.Limits.MaxNestingDepth))
 }

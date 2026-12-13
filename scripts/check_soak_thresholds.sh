@@ -14,11 +14,18 @@
 #     (incomplete_drain=false, empty drain_warning), zero missing/unexpected/
 #     unexplained-replay rows.
 #   - In bqfake mode: reconciled=true, unique_delivery_verified=true,
-#     matched_rows == records_submitted, delivered_rows >= records_submitted.
+#     matched_rows == records_submitted, delivered_rows == records_submitted,
+#     and telemetry.acknowledged_rows == records_submitted with
+#     telemetry.replayed_rows == 0 (unless fault simulation is configured on a
+#     unique_delivery_verified=true run with observed retries or
+#     uncertain-commit faults, in which case replayed_rows must stay within the
+#     observed uncertain-commit / delayed-ack retry bound and
+#     acknowledged_rows <= delivered_rows + replayed_rows).
 #   - In live mode (mode=live or mode=collector + collector_allow_live=true):
-#     delivered_rows >= records_submitted and
-#     telemetry.acknowledged_rows >= records_submitted (bq-otel-testbench omits
-#     bqfake-only reconciled/matched_rows fields in live mode).
+#     delivered_rows == records_submitted,
+#     telemetry.acknowledged_rows == records_submitted, and
+#     telemetry.replayed_rows == 0 (bq-otel-testbench omits bqfake-only
+#     reconciled/matched_rows fields in live mode).
 #   - Memory sampling succeeded (peak_rss_unavailable != true) and peak RSS is
 #     bounded (0 < peak_rss_mb <= SOAK_MAX_PEAK_RSS_MIB, sys_mb > 0).
 #
@@ -27,8 +34,12 @@
 # SOAK_MAX_RSS_DRIFT_PCT / SOAK_PROMETHEUS_METRICS_FILE are explicitly set):
 #   - Post-warmup RSS growth slope < 5 MiB/hr and end-to-end drift < 5%.
 #   - Zero goroutine/FD leak deltas (goroutine_delta == 0, fd_delta == 0).
-#   - Zero unresolved results (telemetry.unresolved_results == 0 and/or
-#     otelcol_exporter_bigquery_unresolved_results == 0 in scraped metrics).
+#   - Zero unresolved results: telemetry.unresolved_results == 0 in JSON (when
+#     present, or required when SOAK_REQUIRE_EXTENDED_METRICS=1), and
+#     otelcol_exporter_bigquery_unresolved_results == 0 in
+#     SOAK_PROMETHEUS_METRICS_FILE (or absent when at least one always-emitted
+#     exporter series proves the scrape, since healthy timeout-free runs omit
+#     delta=0).
 
 set -euo pipefail
 
@@ -52,9 +63,11 @@ import sys
 
 
 def env_float(name: str, default: float) -> tuple[float, bool]:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
+    if name not in os.environ:
         return default, False
+    raw = os.environ[name].strip()
+    if not raw:
+        raise ValueError(f"{name} must not be blank when set")
     val = float(raw)
     if not math.isfinite(val) or val <= 0:
         raise ValueError(f"{name} must be a positive finite number, got {raw!r}")
@@ -100,17 +113,33 @@ def main() -> int:
 
     expected_raw = os.environ.get("SOAK_EXPECTED_SIGNALS", "")
     expected_signals = []
-    if expected_raw.strip():
+    if expected_raw:
         seen_expected = set()
         for part in expected_raw.split(","):
             s = part.strip()
-            if not s or s in seen_expected:
+            if not s:
                 continue
+            if s in seen_expected:
+                print(
+                    f"soak threshold config error: duplicate signal {s!r} in SOAK_EXPECTED_SIGNALS",
+                    file=sys.stderr,
+                )
+                return 2
             seen_expected.add(s)
             expected_signals.append(s)
         if not expected_signals:
             print(
                 f"soak threshold config error: SOAK_EXPECTED_SIGNALS must list at least one signal, got {expected_raw!r}",
+                file=sys.stderr,
+            )
+            return 2
+
+    prom_path = None
+    if "SOAK_PROMETHEUS_METRICS_FILE" in os.environ:
+        prom_path = os.environ["SOAK_PROMETHEUS_METRICS_FILE"].strip()
+        if not prom_path:
+            print(
+                "soak threshold config error: SOAK_PROMETHEUS_METRICS_FILE must not be blank when set",
                 file=sys.stderr,
             )
             return 2
@@ -173,6 +202,37 @@ def main() -> int:
         failures.append("missing config.soak, want true (-soak run required)")
     elif cfg["soak"] is not True:
         failures.append(f"invalid config.soak={cfg['soak']!r}, want true (-soak run required)")
+
+    raw_allow_partial = cfg.get("allow_partial_failures", False)
+    if not isinstance(raw_allow_partial, bool) or raw_allow_partial is not False:
+        failures.append(
+            f"invalid config.allow_partial_failures={raw_allow_partial!r}, want false for soak pass-bar verification"
+        )
+
+    raw_sim_ack_delay = cfg.get("simulate_ack_delay", 0)
+    sim_ack_delay = 0
+    if not is_exact_int(raw_sim_ack_delay) or raw_sim_ack_delay < 0:
+        failures.append(
+            f"invalid config.simulate_ack_delay={raw_sim_ack_delay!r}, want non-negative integer nanoseconds"
+        )
+    else:
+        sim_ack_delay = raw_sim_ack_delay
+
+    raw_sim_throttle = cfg.get("simulate_throttle_every", 0)
+    sim_throttle = 0
+    if not is_exact_int(raw_sim_throttle) or raw_sim_throttle < 0:
+        failures.append(
+            f"invalid config.simulate_throttle_every={raw_sim_throttle!r}, want non-negative integer"
+        )
+    else:
+        sim_throttle = raw_sim_throttle
+
+    fault_sim_configured = sim_ack_delay > 0 or sim_throttle > 0
+    if report_is_live and fault_sim_configured:
+        failures.append(
+            "invalid config: simulate_ack_delay and simulate_throttle_every are only supported in bqfake mode"
+        )
+        fault_sim_configured = False
 
     expected_duration_s = None
     if "duration" not in cfg:
@@ -271,6 +331,10 @@ def main() -> int:
         if is_exact_int(submitted) and submitted > 0:
             if not is_exact_int(delivered) or delivered < submitted:
                 failures.append(f"{sig}: delivered_rows={delivered!r} < records_submitted={submitted}")
+            elif delivered != submitted:
+                failures.append(f"{sig}: delivered_rows={delivered!r} != records_submitted={submitted}")
+        elif not is_exact_int(delivered) or delivered < 0:
+            failures.append(f"{sig}: invalid delivered_rows={delivered!r}, want non-negative integer")
 
         reconciled = res.get("reconciled", False)
         unique_verified = res.get("unique_delivery_verified", False)
@@ -353,9 +417,10 @@ def main() -> int:
                 else:
                     # In collector mode, memory.sys_mb records the Collector subprocess's
                     # final RSS; in single-process modes it is Go MemStats.Sys, so only use
-                    # sys_mb as the fallback end-RSS when config.mode == "collector".
+                    # sys_mb as the fallback end-RSS when config.mode == "collector" and
+                    # rss_end_mb was omitted rather than explicitly malformed.
                     end_mb = valid_rss_end
-                    if end_mb is None and cfg_mode == "collector" and is_finite_num(sys_mb):
+                    if end_mb is None and not has_rss_end and cfg_mode == "collector" and is_finite_num(sys_mb):
                         end_mb = sys_mb
                     if end_mb is not None:
                         delta_mb = end_mb - rss_start
@@ -375,9 +440,15 @@ def main() -> int:
                                 )
 
             if (require_extended or explicit_slope) and not has_slope_evidence:
-                failures.append(f"{sig}: RSS slope check requested but report lacks rss_slope_mb_per_hr and rss_start_mb")
+                failures.append(
+                    f"{sig}: RSS slope check requested but report lacks rss_slope_mb_per_hr "
+                    "(and rss_start_mb/rss_end_mb to derive it)"
+                )
             if (require_extended or explicit_drift) and not has_drift_evidence:
-                failures.append(f"{sig}: RSS drift check requested but report lacks rss_drift_pct and rss_start_mb")
+                failures.append(
+                    f"{sig}: RSS drift check requested but report lacks rss_drift_pct "
+                    "(and rss_start_mb/rss_end_mb to derive it)"
+                )
 
             for leak_field in ("goroutine_delta", "fd_delta"):
                 has_leak, val = lookup_optional(mem, res, leak_field)
@@ -391,11 +462,77 @@ def main() -> int:
         if not isinstance(telem, dict):
             failures.append(f"{sig}: missing telemetry snapshot object")
         else:
+            retries = telem.get("retries", 0)
+            valid_retries = is_exact_int(retries) and retries >= 0
+            if not valid_retries:
+                failures.append(f"{sig}: invalid telemetry.retries={retries!r}, want non-negative integer")
+
+            replayed_rows = telem.get("replayed_rows", 0)
+            valid_replayed = is_exact_int(replayed_rows) and replayed_rows >= 0
+            if not valid_replayed:
+                failures.append(f"{sig}: invalid telemetry.replayed_rows={replayed_rows!r}, want non-negative integer")
+
+            obs_uncertain_faults = res.get("observed_uncertain_commit_faults", 0)
+            valid_uncertain_faults = is_exact_int(obs_uncertain_faults) and obs_uncertain_faults >= 0
+            if not valid_uncertain_faults:
+                failures.append(
+                    f"{sig}: invalid observed_uncertain_commit_faults={obs_uncertain_faults!r}, want non-negative integer"
+                )
+
+            obs_uncertain_rows = res.get("observed_uncertain_commit_rows", 0)
+            valid_uncertain_rows = is_exact_int(obs_uncertain_rows) and obs_uncertain_rows >= 0
+            if not valid_uncertain_rows:
+                failures.append(
+                    f"{sig}: invalid observed_uncertain_commit_rows={obs_uncertain_rows!r}, want non-negative integer"
+                )
+
+            obs_delayed_faults = res.get("observed_delayed_ack_faults", 0)
+            valid_delayed_faults = is_exact_int(obs_delayed_faults) and obs_delayed_faults >= 0
+            if not valid_delayed_faults:
+                failures.append(
+                    f"{sig}: invalid observed_delayed_ack_faults={obs_delayed_faults!r}, want non-negative integer"
+                )
+
+            batch_size = res.get("batch_size", 0)
+            valid_batch_size = is_exact_int(batch_size) and batch_size >= 0
+            if not valid_batch_size:
+                failures.append(f"{sig}: invalid batch_size={batch_size!r}, want non-negative integer")
+
+            observed_fault_or_retry = (
+                (valid_retries and retries > 0)
+                or (valid_uncertain_faults and obs_uncertain_faults > 0)
+            )
+            replay_allowed = (
+                fault_sim_configured
+                and (unique_verified is True)
+                and observed_fault_or_retry
+            )
+
             acked = telem.get("acknowledged_rows")
             if not is_exact_int(acked) or acked < 0:
                 failures.append(f"{sig}: invalid telemetry.acknowledged_rows={acked!r}, want non-negative integer")
-            elif report_is_live and is_exact_int(submitted) and submitted > 0 and acked < submitted:
-                failures.append(f"{sig}: telemetry.acknowledged_rows={acked!r} < records_submitted={submitted}")
+            elif is_exact_int(submitted) and submitted > 0:
+                if acked < submitted:
+                    failures.append(f"{sig}: telemetry.acknowledged_rows={acked!r} < records_submitted={submitted}")
+                elif not replay_allowed and acked != submitted:
+                    failures.append(f"{sig}: telemetry.acknowledged_rows={acked!r} != records_submitted={submitted}")
+                elif replay_allowed and is_exact_int(delivered) and valid_replayed and acked > delivered + replayed_rows:
+                    failures.append(
+                        f"{sig}: telemetry.acknowledged_rows={acked!r} > delivered_rows + telemetry.replayed_rows ({delivered + replayed_rows})"
+                    )
+
+            if valid_replayed and replayed_rows != 0:
+                if not replay_allowed:
+                    failures.append(f"{sig}: telemetry.replayed_rows={replayed_rows!r}, want 0")
+                elif valid_uncertain_rows and valid_delayed_faults and valid_retries and valid_batch_size:
+                    max_allowed_replays = obs_uncertain_rows
+                    if obs_delayed_faults > 0 and retries > 0 and batch_size > 0:
+                        max_allowed_replays += retries * batch_size
+                    if replayed_rows > max_allowed_replays:
+                        failures.append(
+                            f"{sig}: telemetry.replayed_rows={replayed_rows!r} exceeds allowed fault-simulation bound {max_allowed_replays}"
+                        )
+
             for zero_field in ("rejected_rows", "quarantined_rows"):
                 val = telem.get(zero_field)
                 if not is_exact_int(val) or val != 0:
@@ -419,8 +556,7 @@ def main() -> int:
                 f"missing expected signal {sig!r} in soak report results (saw {sorted(seen_signals)})"
             )
 
-    prom_path = os.environ.get("SOAK_PROMETHEUS_METRICS_FILE", "").strip()
-    if prom_path:
+    if prom_path is not None:
         try:
             with open(prom_path, "r", encoding="utf-8") as fh:
                 prom_lines = fh.readlines()

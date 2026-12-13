@@ -543,40 +543,323 @@ func findUnboundedCommandViolations(filename string, src []byte) ([]string, erro
 		}
 	}
 
-	calls := map[ast.Expr]*ast.CallExpr{}
-	ast.Inspect(file, func(n ast.Node) bool {
-		switch node := n.(type) {
-		case *ast.CallExpr:
-			// ast.Inspect visits a call before its Fun, so the selector case
-			// below already knows whether a constructor is being called.
-			calls[node.Fun] = node
-		case *ast.SelectorExpr:
-			pkgIdent, ok := node.X.(*ast.Ident)
-			if !ok || !execNames[pkgIdent.Name] || !rawCommandConstructors[node.Sel.Name] {
-				return true
-			}
-			line := fset.Position(node.Pos()).Line
-			call := calls[node]
-			if call == nil {
-				violations = append(violations, fmt.Sprintf(
-					"%s:%d: raw %s.%s used as a function value; use newBoundedCommand or newBoundedBashCommand",
-					filename, line, pkgIdent.Name, node.Sel.Name))
-				return true
-			}
-			argv0Idx := 0
-			if node.Sel.Name == "CommandContext" {
-				argv0Idx = 1
-			}
-			argv0 := "<missing>"
-			if len(call.Args) > argv0Idx {
-				argv0 = types.ExprString(call.Args[argv0Idx])
-			}
-			violations = append(violations, fmt.Sprintf(
-				"%s:%d: raw %s.%s call (argv0 %s); use newBoundedCommand or newBoundedBashCommand",
-				filename, line, pkgIdent.Name, node.Sel.Name, argv0))
+	var scopes []map[string]bool
+	pushScope := func() {
+		scopes = append(scopes, map[string]bool{})
+	}
+	popScope := func() {
+		scopes = scopes[:len(scopes)-1]
+	}
+	bindIdent := func(id *ast.Ident) {
+		if id == nil || id.Name == "" || id.Name == "_" || len(scopes) == 0 {
+			return
 		}
-		return true
-	})
+		scopes[len(scopes)-1][id.Name] = true
+	}
+	bindFieldNames := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, field := range fl.List {
+			for _, name := range field.Names {
+				bindIdent(name)
+			}
+		}
+	}
+	walkFieldTypes := func(walkFn func(ast.Node), fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, field := range fl.List {
+			if field.Type != nil {
+				walkFn(field.Type)
+			}
+		}
+	}
+	bindRecvTypeParams := func(recv *ast.FieldList) {
+		if recv == nil || len(recv.List) == 0 {
+			return
+		}
+		t := recv.List[0].Type
+		if star, ok := t.(*ast.StarExpr); ok {
+			t = star.X
+		}
+		switch idx := t.(type) {
+		case *ast.IndexExpr:
+			if id, ok := idx.Index.(*ast.Ident); ok {
+				bindIdent(id)
+			}
+		case *ast.IndexListExpr:
+			for _, expr := range idx.Indices {
+				if id, ok := expr.(*ast.Ident); ok {
+					bindIdent(id)
+				}
+			}
+		}
+	}
+	isShadowed := func(name string) bool {
+		for i := len(scopes) - 1; i >= 0; i-- {
+			if scopes[i][name] {
+				return true
+			}
+		}
+		return false
+	}
+
+	calls := map[ast.Expr]*ast.CallExpr{}
+	var walk func(ast.Node)
+	walk = func(n ast.Node) {
+		if n == nil {
+			return
+		}
+		switch node := n.(type) {
+		case *ast.FuncDecl:
+			pushScope()
+			bindRecvTypeParams(node.Recv)
+			bindFieldNames(node.Type.TypeParams)
+			walkFieldTypes(walk, node.Type.TypeParams)
+			walkFieldTypes(walk, node.Recv)
+			walkFieldTypes(walk, node.Type.Params)
+			walkFieldTypes(walk, node.Type.Results)
+			bindFieldNames(node.Recv)
+			bindFieldNames(node.Type.Params)
+			bindFieldNames(node.Type.Results)
+			if node.Body != nil {
+				walk(node.Body)
+			}
+			popScope()
+		case *ast.FuncLit:
+			pushScope()
+			walkFieldTypes(walk, node.Type.Params)
+			walkFieldTypes(walk, node.Type.Results)
+			bindFieldNames(node.Type.Params)
+			bindFieldNames(node.Type.Results)
+			if node.Body != nil {
+				walk(node.Body)
+			}
+			popScope()
+		case *ast.BlockStmt:
+			pushScope()
+			for _, stmt := range node.List {
+				walk(stmt)
+			}
+			popScope()
+		case *ast.IfStmt:
+			pushScope()
+			if node.Init != nil {
+				walk(node.Init)
+			}
+			walk(node.Cond)
+			walk(node.Body)
+			if node.Else != nil {
+				walk(node.Else)
+			}
+			popScope()
+		case *ast.ForStmt:
+			pushScope()
+			if node.Init != nil {
+				walk(node.Init)
+			}
+			if node.Cond != nil {
+				walk(node.Cond)
+			}
+			if node.Post != nil {
+				walk(node.Post)
+			}
+			walk(node.Body)
+			popScope()
+		case *ast.RangeStmt:
+			pushScope()
+			walk(node.X)
+			if node.Tok == token.DEFINE {
+				if id, ok := node.Key.(*ast.Ident); ok {
+					bindIdent(id)
+				}
+				if id, ok := node.Value.(*ast.Ident); ok {
+					bindIdent(id)
+				}
+			} else {
+				if node.Key != nil {
+					walk(node.Key)
+				}
+				if node.Value != nil {
+					walk(node.Value)
+				}
+			}
+			walk(node.Body)
+			popScope()
+		case *ast.SwitchStmt:
+			pushScope()
+			if node.Init != nil {
+				walk(node.Init)
+			}
+			if node.Tag != nil {
+				walk(node.Tag)
+			}
+			if node.Body != nil {
+				for _, stmt := range node.Body.List {
+					cc, ok := stmt.(*ast.CaseClause)
+					if !ok {
+						walk(stmt)
+						continue
+					}
+					for _, expr := range cc.List {
+						walk(expr)
+					}
+					pushScope()
+					for _, bodyStmt := range cc.Body {
+						walk(bodyStmt)
+					}
+					popScope()
+				}
+			}
+			popScope()
+		case *ast.TypeSwitchStmt:
+			pushScope()
+			if node.Init != nil {
+				walk(node.Init)
+			}
+			var guardIdent *ast.Ident
+			if assign, ok := node.Assign.(*ast.AssignStmt); ok && assign.Tok == token.DEFINE {
+				for _, rhs := range assign.Rhs {
+					walk(rhs)
+				}
+				if len(assign.Lhs) == 1 {
+					guardIdent, _ = assign.Lhs[0].(*ast.Ident)
+				}
+			} else {
+				walk(node.Assign)
+			}
+			if node.Body != nil {
+				for _, stmt := range node.Body.List {
+					cc, ok := stmt.(*ast.CaseClause)
+					if !ok {
+						walk(stmt)
+						continue
+					}
+					for _, expr := range cc.List {
+						walk(expr)
+					}
+					pushScope()
+					if guardIdent != nil {
+						bindIdent(guardIdent)
+					}
+					for _, bodyStmt := range cc.Body {
+						walk(bodyStmt)
+					}
+					popScope()
+				}
+			}
+			popScope()
+		case *ast.SelectStmt:
+			if node.Body != nil {
+				for _, stmt := range node.Body.List {
+					cc, ok := stmt.(*ast.CommClause)
+					if !ok {
+						walk(stmt)
+						continue
+					}
+					pushScope()
+					if cc.Comm != nil {
+						walk(cc.Comm)
+					}
+					for _, bodyStmt := range cc.Body {
+						walk(bodyStmt)
+					}
+					popScope()
+				}
+			}
+		case *ast.AssignStmt:
+			if node.Tok == token.DEFINE {
+				for _, rhs := range node.Rhs {
+					walk(rhs)
+				}
+				for _, lhs := range node.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok {
+						bindIdent(id)
+					} else {
+						walk(lhs)
+					}
+				}
+			} else {
+				for _, lhs := range node.Lhs {
+					walk(lhs)
+				}
+				for _, rhs := range node.Rhs {
+					walk(rhs)
+				}
+			}
+		case *ast.GenDecl:
+			for _, s := range node.Specs {
+				switch spec := s.(type) {
+				case *ast.ValueSpec:
+					if spec.Type != nil {
+						walk(spec.Type)
+					}
+					for _, val := range spec.Values {
+						walk(val)
+					}
+					for _, name := range spec.Names {
+						bindIdent(name)
+					}
+				case *ast.TypeSpec:
+					bindIdent(spec.Name)
+					if spec.TypeParams != nil {
+						pushScope()
+						bindFieldNames(spec.TypeParams)
+						walkFieldTypes(walk, spec.TypeParams)
+						walk(spec.Type)
+						popScope()
+					} else {
+						walk(spec.Type)
+					}
+				default:
+					walk(s)
+				}
+			}
+		case *ast.CallExpr:
+			calls[ast.Unparen(node.Fun)] = node
+			walk(node.Fun)
+			for _, arg := range node.Args {
+				walk(arg)
+			}
+		case *ast.SelectorExpr:
+			if pkgIdent, ok := node.X.(*ast.Ident); ok &&
+				execNames[pkgIdent.Name] &&
+				!isShadowed(pkgIdent.Name) &&
+				rawCommandConstructors[node.Sel.Name] {
+				line := fset.Position(node.Pos()).Line
+				call := calls[node]
+				if call == nil {
+					violations = append(violations, fmt.Sprintf(
+						"%s:%d: raw %s.%s used as a function value; use newBoundedCommand or newBoundedBashCommand",
+						filename, line, pkgIdent.Name, node.Sel.Name))
+				} else {
+					argv0Idx := 0
+					if node.Sel.Name == "CommandContext" {
+						argv0Idx = 1
+					}
+					argv0 := "<missing>"
+					if len(call.Args) > argv0Idx {
+						argv0 = types.ExprString(call.Args[argv0Idx])
+					}
+					violations = append(violations, fmt.Sprintf(
+						"%s:%d: raw %s.%s call (argv0 %s); use newBoundedCommand or newBoundedBashCommand",
+						filename, line, pkgIdent.Name, node.Sel.Name, argv0))
+				}
+			}
+			walk(node.X)
+		default:
+			ast.Inspect(node, func(child ast.Node) bool {
+				if child == nil || child == node {
+					return true
+				}
+				walk(child)
+				return false
+			})
+		}
+	}
+	walk(file)
 	return violations, nil
 }
 
@@ -654,6 +937,43 @@ import (
 )
 type runner struct{}
 func (runner) Command(string) {}
+func (runner) CommandContext(context.Context, string) {}
+func (exec runner) methodReceiverShadow(ctx context.Context) {
+	exec.Command("go")
+	exec.CommandContext(ctx, "go")
+	_ = exec.Command
+}
+func paramShadow(ctx context.Context, exec runner) {
+	exec.Command("go")
+	exec.CommandContext(ctx, "go")
+}
+func localAndControlFlowShadow(ctx context.Context, list []runner, anyVal any, ch <-chan runner) {
+	_, _ = exec.LookPath("bash")
+	{
+		exec := runner{}
+		exec.Command("go")
+	}
+	{
+		var exec runner
+		exec.CommandContext(ctx, "go")
+		_ = exec.Command
+	}
+	if exec := (runner{}); true {
+		exec.Command("go")
+	}
+	for _, exec := range list {
+		exec.Command("go")
+	}
+	switch exec := anyVal.(type) {
+	case runner:
+		exec.Command("go")
+	}
+	select {
+	case exec := <-ch:
+		exec.Command("go")
+	default:
+	}
+}
 func good(ctx context.Context, err error) {
 	_, _ = exec.LookPath("bash")
 	var exitErr *exec.ExitError
@@ -670,6 +990,50 @@ func good(ctx context.Context, err error) {
 		}
 		if len(got) != 0 {
 			t.Fatalf("violations = %v, want none", got)
+		}
+	})
+
+	t.Run("shadowed_import_alias_and_lexical_boundary_checks", func(t *testing.T) {
+		src := []byte(`package repocheck
+import (
+	"context"
+	runner "os/exec"
+)
+type fakeRunner struct{}
+func (fakeRunner) Command(string) {}
+func (fakeRunner) CommandContext(context.Context, string) {}
+
+func shadowedParam(ctx context.Context, runner fakeRunner) {
+	runner.Command("go")
+	runner.CommandContext(ctx, "go")
+}
+
+func unshadowedBeforeAndOnRHSAndAfterInnerBlock(ctx context.Context) {
+	_ = runner.Command("sh")
+	{
+		runner := fakeRunner{}
+		runner.Command("go")
+	}
+	_ = runner.CommandContext(ctx, "sh")
+	runner := runner.Command("git")
+	_ = runner
+}
+
+func unshadowedOnVarSpecRHS() {
+	var runner = runner.Command("python3")
+	_ = runner
+}
+
+func unshadowedSibling() {
+	_ = (runner.Command)("go")
+}
+`)
+		got, err := findUnboundedCommandViolations("shadow_alias_test.go", src)
+		if err != nil {
+			t.Fatalf("findUnboundedCommandViolations: %v", err)
+		}
+		if len(got) != 5 {
+			t.Fatalf("violations = %d (%v), want 5 unshadowed calls flagged while shadowed calls pass", len(got), got)
 		}
 	})
 

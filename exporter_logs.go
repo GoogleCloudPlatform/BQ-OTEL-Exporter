@@ -139,5 +139,5 @@ func (e *logsExporter) pushLogData(ctx context.Context, ld plog.Logs) error {
 		}
 		retry = transform.PreserveLogOrdinalPeersForContract(ldForPeers, candidates, decision.retryableIndices, e.opts)
 	}
-	return consumererror.NewLogs(decision.err, transform.SelectLogs(ld, retry))
+	return consumererror.NewLogs(decision.err, transform.SelectLogsWithMaxDepth(ld, retry, e.opts.Limits.MaxNestingDepth))
 }
