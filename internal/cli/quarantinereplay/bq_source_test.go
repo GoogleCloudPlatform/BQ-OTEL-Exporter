@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -306,5 +308,63 @@ func TestNewGCSObjectFetcherUniverseDomainResolution(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReplayBigQueryForwardsUniverseDomainWithExplicitEndpoint(t *testing.T) {
+	fake := &locationFakeBigQuery{datasetLocation: "US"}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+
+	origNewService := newBigQueryService
+	var (
+		mu       sync.Mutex
+		seenOpts []option.ClientOption
+	)
+	newBigQueryService = func(ctx context.Context, opts ...option.ClientOption) (*bigqueryapi.Service, error) {
+		mu.Lock()
+		seenOpts = slices.Clone(opts)
+		mu.Unlock()
+		return origNewService(ctx, opts...)
+	}
+	t.Cleanup(func() { newBigQueryService = origNewService })
+
+	wantEndpoint := srv.URL + "/bigquery/v2/"
+	const wantUniverse = "sovereign.example"
+
+	src := BigQuerySource{Project: "proj", Dataset: "ds", Location: "US"}
+	if _, err := ReplayBigQuery(
+		context.Background(),
+		src,
+		nopLocationSink{},
+		Options{},
+		option.WithEndpoint(wantEndpoint),
+		option.WithUniverseDomain(wantUniverse),
+		option.WithoutAuthentication(),
+	); err != nil {
+		t.Fatalf("ReplayBigQuery() error = %v", err)
+	}
+
+	mu.Lock()
+	gotOpts := slices.Clone(seenOpts)
+	mu.Unlock()
+
+	var gotEndpoint, gotUniverse string
+	for _, opt := range gotOpts {
+		if opt == nil {
+			continue
+		}
+		switch reflect.TypeOf(opt).Name() {
+		case "withEndpoint":
+			gotEndpoint = reflect.ValueOf(opt).String()
+		case "withUniverseDomain":
+			gotUniverse = reflect.ValueOf(opt).String()
+		}
+	}
+	if gotEndpoint != wantEndpoint {
+		t.Errorf("forwarded withEndpoint = %q, want %q", gotEndpoint, wantEndpoint)
+	}
+	if gotUniverse != wantUniverse {
+		t.Errorf("forwarded withUniverseDomain = %q, want %q", gotUniverse, wantUniverse)
 	}
 }
