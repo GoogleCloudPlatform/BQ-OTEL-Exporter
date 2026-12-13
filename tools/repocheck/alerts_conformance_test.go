@@ -62,6 +62,8 @@ type promAlertHelperSpec struct {
 type promAlertSelectorScope struct {
 	start         int
 	end           int
+	baseName      string
+	kind          string
 	allowedLabels map[string]bool
 	absentLabels  map[string]bool
 }
@@ -513,7 +515,19 @@ func promAlertValidateExpr(
 		return problems
 	}
 
+	type promAlertSelectorRateCheck struct {
+		start               int
+		baseName            string
+		kind                string
+		after               string
+		hasRateFn           bool
+		hasAbsentFn         bool
+		hasAbsentOverTimeFn bool
+		hasAnyRange         bool
+		rangeMatch          []string
+	}
 	selectorScopes := make([]promAlertSelectorScope, 0, len(validLocs))
+	rateChecks := make([]promAlertSelectorRateCheck, 0, len(validLocs))
 
 	for _, loc := range validLocs {
 		pattern := expr[loc[2]:loc[3]]
@@ -568,6 +582,8 @@ func promAlertValidateExpr(
 		selectorScopes = append(selectorScopes, promAlertSelectorScope{
 			start:         loc[0],
 			end:           loc[1],
+			baseName:      baseName,
+			kind:          kind,
 			allowedLabels: selAllowed,
 		})
 		selIdx := len(selectorScopes) - 1
@@ -636,7 +652,6 @@ func promAlertValidateExpr(
 		hasAbsentOverTimeFn := hasPromFnCallPrefix(before, "absent_over_time(")
 		hasAnyRange := strings.HasPrefix(after, "[")
 		rangeMatch := promAlertRangeTailRE.FindStringSubmatch(after)
-		isRated := hasRateFn && rangeMatch != nil
 		if rangeMatch != nil && (!promAlertDurationRE.MatchString(rangeMatch[1]) || promAlertZeroDurRE.MatchString(rangeMatch[1])) {
 			problems = append(problems, fmt.Sprintf("%s: invalid range duration [%s] on %s", prefix, rangeMatch[1], baseName))
 		}
@@ -646,33 +661,51 @@ func promAlertValidateExpr(
 		if hasAbsentOverTimeFn && !hasAnyRange {
 			problems = append(problems, fmt.Sprintf("%s: absent_over_time() on %s requires a range duration [...]", prefix, baseName))
 		}
-
-		isDirectAbsent := hasAbsentFn && promAlertAbsentCloseTailRE.MatchString(after)
-		isDirectAbsentOverTime := hasAbsentOverTimeFn && rangeMatch != nil
-		wantRated := kind == "counter" || kind == "histogram"
-		if wantRated && !isRated && !isDirectAbsent && !isDirectAbsentOverTime && (!hasAbsentOverTimeFn || hasAnyRange) && (!hasAbsentFn || !hasAnyRange) {
-			problems = append(problems, fmt.Sprintf("%s: %s is a %s and must be wrapped in rate(...[<duration>]) or increase(...[<duration>])", prefix, baseName, kind))
-		}
-		if !wantRated && (hasRateFn || (rangeMatch != nil && !hasAbsentOverTimeFn && !hasAbsentFn)) {
-			problems = append(problems, fmt.Sprintf("%s: %s is a %s and must not be wrapped in rate() or increase()", prefix, baseName, kind))
-		}
+		rateChecks = append(rateChecks, promAlertSelectorRateCheck{
+			start:               loc[0],
+			baseName:            baseName,
+			kind:                kind,
+			after:               after,
+			hasRateFn:           hasRateFn,
+			hasAbsentFn:         hasAbsentFn,
+			hasAbsentOverTimeFn: hasAbsentOverTimeFn,
+			hasAnyRange:         hasAnyRange,
+			rangeMatch:          rangeMatch,
+		})
 	}
 
 	parser := &promAlertJoinParser{
-		expr:           expr,
-		masked:         masked,
-		selectors:      selectorScopes,
-		visitedOnStart: map[int]bool{},
-		visitedByStart: map[int]bool{},
-		prefix:         prefix,
+		expr:                  expr,
+		masked:                masked,
+		selectors:             selectorScopes,
+		visitedOnStart:        map[int]bool{},
+		visitedByStart:        map[int]bool{},
+		ratedSelectors:        map[int]bool{},
+		nonRatedRateSelectors: map[int]bool{},
+		prefix:                prefix,
 	}
 	topVal := parser.parseExpr(1)
 	parser.skipWS()
 	parsedFullExpr := !parser.failed && parser.pos == len(masked)
 	if !parsedFullExpr {
 		problems = append(problems, fmt.Sprintf("%s: could not parse PromQL expression for join-key validation", prefix))
+	} else if topVal.hasRange && !topVal.isSubquery {
+		problems = append(problems, fmt.Sprintf("%s: expression cannot evaluate to a bare range vector", prefix))
 	}
 	problems = append(problems, parser.problems...)
+
+	for _, rc := range rateChecks {
+		isRated := (rc.hasRateFn && rc.rangeMatch != nil) || parser.ratedSelectors[rc.start]
+		isDirectAbsent := rc.hasAbsentFn && promAlertAbsentCloseTailRE.MatchString(rc.after)
+		isDirectAbsentOverTime := rc.hasAbsentOverTimeFn && rc.rangeMatch != nil
+		wantRated := rc.kind == "counter" || rc.kind == "histogram"
+		if wantRated && !isRated && !isDirectAbsent && !isDirectAbsentOverTime && (!rc.hasAbsentOverTimeFn || rc.hasAnyRange) && (!rc.hasAbsentFn || !rc.hasAnyRange) {
+			problems = append(problems, fmt.Sprintf("%s: %s is a %s and must be wrapped in rate(...[<duration>]) or increase(...[<duration>])", prefix, rc.baseName, rc.kind))
+		}
+		if !wantRated && (rc.hasRateFn || parser.nonRatedRateSelectors[rc.start]) {
+			problems = append(problems, fmt.Sprintf("%s: %s is a %s and must not be wrapped in rate() or increase()", prefix, rc.baseName, rc.kind))
+		}
+	}
 
 	preservedLabels := map[string]bool{}
 	haveFirstBy := false
@@ -774,22 +807,27 @@ type promAlertExprVal struct {
 	isDirectSelector     bool
 	hasRange             bool
 	isSubquery           bool
+	selectorStart        int
+	selectorBaseName     string
+	selectorKind         string
 	directSelectorLabels map[string]bool
 	declaredLabels       map[string]bool
 	survivingLabels      map[string]bool
 }
 
 type promAlertJoinParser struct {
-	expr           string
-	masked         string
-	pos            int
-	selectors      []promAlertSelectorScope
-	targetScopes   []promAlertSelectorScope
-	visitedOnStart map[int]bool
-	visitedByStart map[int]bool
-	prefix         string
-	problems       []string
-	failed         bool
+	expr                  string
+	masked                string
+	pos                   int
+	selectors             []promAlertSelectorScope
+	targetScopes          []promAlertSelectorScope
+	visitedOnStart        map[int]bool
+	visitedByStart        map[int]bool
+	ratedSelectors        map[int]bool
+	nonRatedRateSelectors map[int]bool
+	prefix                string
+	problems              []string
+	failed                bool
 }
 
 func copyLabelSet(s map[string]bool) map[string]bool {
@@ -860,6 +898,19 @@ func isPromAlertLabelPreservingAggregationOp(lower string) bool {
 	return false
 }
 
+func isPromAlertRangeVectorFunc(lower string) bool {
+	if strings.HasSuffix(lower, "_over_time") {
+		return true
+	}
+	switch lower {
+	case "rate", "increase", "irate", "delta", "idelta", "deriv",
+		"predict_linear", "resets", "changes", "holt_winters",
+		"double_exponential_smoothing":
+		return true
+	}
+	return false
+}
+
 func evalPromAlertFunc(lower string, args []promAlertExprVal) promAlertExprVal {
 	switch lower {
 	case "vector":
@@ -910,6 +961,9 @@ func evalPromAlertFunc(lower string, args []promAlertExprVal) promAlertExprVal {
 				out.isDirectSelector = false
 				out.hasRange = false
 				out.isSubquery = false
+				out.selectorStart = -1
+				out.selectorBaseName = ""
+				out.selectorKind = ""
 				out.directSelectorLabels = nil
 				return out
 			}
@@ -1508,6 +1562,9 @@ func (p *promAlertJoinParser) parseAggregation(op string) promAlertExprVal {
 	if !foundVec {
 		return promAlertExprVal{}
 	}
+	if inner.hasRange && !inner.isSubquery {
+		p.problems = append(p.problems, fmt.Sprintf("%s: aggregation %s() cannot take a range vector operand", p.prefix, op))
+	}
 
 	if hasBy {
 		p.visitedByStart[byStart] = true
@@ -1578,6 +1635,9 @@ func (p *promAlertJoinParser) parsePrimary() promAlertExprVal {
 					isDirectSelector:     true,
 					hasRange:             hasRange,
 					isSubquery:           isSubquery,
+					selectorStart:        sel.start,
+					selectorBaseName:     sel.baseName,
+					selectorKind:         sel.kind,
 					directSelectorLabels: copyLabelSet(sel.absentLabels),
 					declaredLabels:       copyLabelSet(sel.allowedLabels),
 					survivingLabels:      copyLabelSet(sel.allowedLabels),
@@ -1621,6 +1681,22 @@ func (p *promAlertJoinParser) parsePrimary() promAlertExprVal {
 		}
 		if lower == "absent_over_time" && (len(args) != 1 || args[0].isScalar || !args[0].hasRange) {
 			p.problems = append(p.problems, fmt.Sprintf("%s: absent_over_time() requires a single range vector or subquery argument", p.prefix))
+		}
+		if lower == "rate" || lower == "increase" || lower == "irate" {
+			for _, a := range args {
+				if a.selectorKind != "" && a.selectorKind != "counter" && a.selectorKind != "histogram" {
+					p.nonRatedRateSelectors[a.selectorStart] = true
+				} else if a.isDirectSelector && a.hasRange && !a.isSubquery {
+					p.ratedSelectors[a.selectorStart] = true
+				}
+			}
+		}
+		if !isPromAlertRangeVectorFunc(lower) && lower != "absent" {
+			for _, a := range args {
+				if a.hasRange && !a.isSubquery {
+					p.problems = append(p.problems, fmt.Sprintf("%s: function %s() cannot take a range vector argument", p.prefix, lower))
+				}
+			}
 		}
 		val := evalPromAlertFunc(lower, args)
 		if hasRange {
@@ -1905,6 +1981,34 @@ func TestPrometheusAlertsConformance(t *testing.T) {
 			t.Errorf("CRLF validation failed: %s", p)
 		}
 	})
+	t.Run("multiline_avg_over_time_on_backpressure_gauge_passes_conformance", func(t *testing.T) {
+		mutRules := strings.Replace(
+			rulesYAML,
+			`{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}`,
+			"avg_over_time(\n                {__name__=~\"otelcol_exporter_bigquery_backpressure_level(_ratio)?\"}[5m]\n              )",
+			1,
+		)
+		if mutRules == rulesYAML {
+			t.Fatal("mutation did not change rulesYAML")
+		}
+		if problems := validatePrometheusAlerts(mutRules, alertsReadme, metadataYAML, repoFiles); len(problems) != 0 {
+			t.Fatalf("validatePrometheusAlerts(multiline avg_over_time on gauge) = %v, want no problems", problems)
+		}
+	})
+	t.Run("multiline_max_over_time_on_updown_unresolved_results_passes_conformance", func(t *testing.T) {
+		mutRules := strings.Replace(
+			rulesYAML,
+			`{__name__=~"otelcol_exporter_bigquery_unresolved_results"}`,
+			"max_over_time(\n                {__name__=~\"otelcol_exporter_bigquery_unresolved_results\"}[5m]\n              )",
+			1,
+		)
+		if mutRules == rulesYAML {
+			t.Fatal("mutation did not change rulesYAML")
+		}
+		if problems := validatePrometheusAlerts(mutRules, alertsReadme, metadataYAML, repoFiles); len(problems) != 0 {
+			t.Fatalf("validatePrometheusAlerts(multiline max_over_time on updown) = %v, want no problems", problems)
+		}
+	})
 }
 
 func TestPrometheusAlertsConformanceRejectsMutations(t *testing.T) {
@@ -2037,6 +2141,78 @@ func TestPrometheusAlertsConformanceRejectsMutations(t *testing.T) {
 				)
 			},
 			wantSubs: `otelcol_exporter_bigquery_backpressure_level is a gauge and must not be wrapped in rate() or increase()`,
+		},
+		{
+			name: "multiline_increase_with_offset_applied_to_gauge_metric_fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}`,
+					"increase(\n                {__name__=~\"otelcol_exporter_bigquery_backpressure_level(_ratio)?\"}[5m] offset 5m\n              )",
+					1,
+				)
+			},
+			wantSubs: `otelcol_exporter_bigquery_backpressure_level is a gauge and must not be wrapped in rate() or increase()`,
+		},
+		{
+			name: "rate_with_at_modifier_applied_to_gauge_metric_fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}`,
+					`rate({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m] @ start())`,
+					1,
+				)
+			},
+			wantSubs: `otelcol_exporter_bigquery_backpressure_level is a gauge and must not be wrapped in rate() or increase()`,
+		},
+		{
+			name: "irate_applied_to_gauge_metric_fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}`,
+					`irate({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m])`,
+					1,
+				)
+			},
+			wantSubs: `otelcol_exporter_bigquery_backpressure_level is a gauge and must not be wrapped in rate() or increase()`,
+		},
+		{
+			name: "irate_applied_to_updown_metric_fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`{__name__=~"otelcol_exporter_bigquery_unresolved_results"}`,
+					`irate({__name__=~"otelcol_exporter_bigquery_unresolved_results"}[5m])`,
+					1,
+				)
+			},
+			wantSubs: `otelcol_exporter_bigquery_unresolved_results is a updown and must not be wrapped in rate() or increase()`,
+		},
+		{
+			name: "increase_with_parenthesized_selector_applied_to_updown_metric_fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`{__name__=~"otelcol_exporter_bigquery_unresolved_results"}`,
+					`increase(({__name__=~"otelcol_exporter_bigquery_unresolved_results"}[5m]))`,
+					1,
+				)
+			},
+			wantSubs: `otelcol_exporter_bigquery_unresolved_results is a updown and must not be wrapped in rate() or increase()`,
+		},
+		{
+			name: "rate_with_whitespace_applied_to_updown_metric_fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`{__name__=~"otelcol_exporter_bigquery_unresolved_results"}`,
+					`rate ({__name__=~"otelcol_exporter_bigquery_unresolved_results"}[5m])`,
+					1,
+				)
+			},
+			wantSubs: `otelcol_exporter_bigquery_unresolved_results is a updown and must not be wrapped in rate() or increase()`,
 		},
 		{
 			name: "counter metric without rate() or increase() fails",
@@ -4261,6 +4437,145 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 			expr:        `job:absent({__name__=~"otelcol_exporter_bigquery_retries(_total)?"})`,
 			annotations: annotations,
 			wantSub:     `otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+		},
+		{
+			name: "valid_multiline_avg_over_time_on_backpressure_gauge",
+			expr: `max by (job, instance, signal, table) (
+				avg_over_time(
+					{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m]
+				)
+			) >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.signal }} -> {{ $labels.table }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "rejects_multiline_rate_on_backpressure_gauge",
+			expr: `max by (job, instance, signal, table) (
+				rate(
+					{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m]
+				)
+			) >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.signal }} -> {{ $labels.table }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantSub: `otelcol_exporter_bigquery_backpressure_level is a gauge and must not be wrapped in rate() or increase()`,
+		},
+		{
+			name: "rejects_increase_with_offset_and_at_on_backpressure_gauge",
+			expr: `max by (job, instance, signal, table) (
+				increase(
+					{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m] offset 5m @ start()
+				)
+			) >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.signal }} -> {{ $labels.table }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantSub: `otelcol_exporter_bigquery_backpressure_level is a gauge and must not be wrapped in rate() or increase()`,
+		},
+		{
+			name: "rejects_bare_range_vector_in_aggregation_on_gauge",
+			expr: `max by (job, instance, signal, table) (
+				{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m]
+			) >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.signal }} -> {{ $labels.table }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantSub: `aggregation max() cannot take a range vector operand`,
+		},
+		{
+			name:        "rejects_bare_range_vector_at_top_level",
+			expr:        `{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m]`,
+			annotations: map[string]string{},
+			wantSub:     `expression cannot evaluate to a bare range vector`,
+		},
+		{
+			name: "valid_multiline_max_over_time_on_updown_metric",
+			expr: `sum by (job, instance) (
+				max_over_time(
+					{__name__=~"otelcol_exporter_bigquery_unresolved_results"}[5m]
+				)
+			) > 0`,
+			annotations: annotations,
+		},
+		{
+			name: "rejects_irate_on_updown_metric",
+			expr: `sum by (job, instance) (
+				irate({__name__=~"otelcol_exporter_bigquery_unresolved_results"}[5m])
+			) > 0`,
+			annotations: annotations,
+			wantSub:     `otelcol_exporter_bigquery_unresolved_results is a updown and must not be wrapped in rate() or increase()`,
+		},
+		{
+			name: "rejects_increase_parenthesized_selector_on_updown_metric",
+			expr: `sum by (job, instance) (
+				increase(({__name__=~"otelcol_exporter_bigquery_unresolved_results"}[5m]))
+			) > 0`,
+			annotations: annotations,
+			wantSub:     `otelcol_exporter_bigquery_unresolved_results is a updown and must not be wrapped in rate() or increase()`,
+		},
+		{
+			name: "rejects_rate_with_space_on_updown_metric",
+			expr: `sum by (job, instance) (
+				rate ({__name__=~"otelcol_exporter_bigquery_unresolved_results"}[5m])
+			) > 0`,
+			annotations: annotations,
+			wantSub:     `otelcol_exporter_bigquery_unresolved_results is a updown and must not be wrapped in rate() or increase()`,
+		},
+		{
+			name: "valid_irate_and_offset_rate_on_counter_metrics",
+			expr: `(
+				sum by (job, instance) (
+					irate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+				)
+				+
+				sum by (job, instance) (
+					rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m] offset 1m)
+				)
+			) > 0`,
+			annotations: annotations,
+		},
+		{
+			name: "valid_deriv_and_predict_linear_on_gauge_metrics",
+			expr: `(
+				max by (job, instance, signal, table) (
+					deriv({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m])
+				)
+				+
+				max by (job, instance, signal, table) (
+					predict_linear({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m], 300)
+				)
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.signal }} -> {{ $labels.table }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "rejects_increase_parenthesized_selector_on_gauge_metric",
+			expr: `max by (job, instance, signal, table) (
+				increase(({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m]))
+			) >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.signal }} -> {{ $labels.table }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantSub: `otelcol_exporter_bigquery_backpressure_level is a gauge and must not be wrapped in rate() or increase()`,
+		},
+		{
+			name: "rejects_instant_vector_func_with_range_vector_argument",
+			expr: `max by (job, instance, signal, table) (
+				abs({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m])
+			) >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.signal }} -> {{ $labels.table }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantSub: `function abs() cannot take a range vector argument`,
 		},
 	}
 
