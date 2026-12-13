@@ -1020,3 +1020,294 @@ func TestRedactionScrubsSpanFieldsBeforeOffloadRowAndQuarantine(t *testing.T) {
 		}
 	})
 }
+
+func TestDeepSharedAttributesRejectedBeforeEncodingWithRedactionDisabled(t *testing.T) {
+	const (
+		deepDepth  = 5000
+		stackLimit = 512 * 1024
+	)
+
+	opts := testOpts()
+	// Redactor intentionally nil (redaction disabled).
+	opts.Redactor = nil
+
+	buildDeepSpan := func(target string) ptrace.Traces {
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "svc")
+		ss := rs.ScopeSpans().AppendEmpty()
+		ss.Scope().SetName("scope")
+		sp := validSpan(ss.Spans().AppendEmpty())
+		sp.SetName("op")
+		switch target {
+		case "resource.attributes":
+			buildDeepValueForTest(rs.Resource().Attributes().PutEmpty("deep"), deepDepth, "mixed", "leaf")
+		case "instrumentation_scope.attributes":
+			buildDeepValueForTest(ss.Scope().Attributes().PutEmpty("deep"), deepDepth, "mixed", "leaf")
+		}
+		return td
+	}
+
+	buildDeepLog := func(target string) plog.Logs {
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", "svc")
+		sl := rl.ScopeLogs().AppendEmpty()
+		sl.Scope().SetName("scope")
+		lr := sl.LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		lr.Body().SetStr("ok")
+		switch target {
+		case "resource.attributes":
+			buildDeepValueForTest(rl.Resource().Attributes().PutEmpty("deep"), deepDepth, "mixed", "leaf")
+		case "instrumentation_scope.attributes":
+			buildDeepValueForTest(sl.Scope().Attributes().PutEmpty("deep"), deepDepth, "mixed", "leaf")
+		}
+		return ld
+	}
+
+	buildDeepMetric := func(target string) pmetric.Metrics {
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "svc")
+		sm := rm.ScopeMetrics().AppendEmpty()
+		sm.Scope().SetName("scope")
+		m := sm.Metrics().AppendEmpty()
+		m.SetName("deep_metric")
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		dp.SetIntValue(1)
+		switch target {
+		case "resource.attributes":
+			buildDeepValueForTest(rm.Resource().Attributes().PutEmpty("deep"), deepDepth, "mixed", "leaf")
+		case "instrumentation_scope.attributes":
+			buildDeepValueForTest(sm.Scope().Attributes().PutEmpty("deep"), deepDepth, "mixed", "leaf")
+		case "metric_metadata":
+			buildDeepValueForTest(m.Metadata().PutEmpty("deep"), deepDepth, "mixed", "leaf")
+		}
+		return md
+	}
+
+	type runOut struct {
+		rows    []Row
+		rejects []Rejection
+	}
+	type allOut struct {
+		spanRes    runOut
+		spanScope  runOut
+		logRes     runOut
+		logScope   runOut
+		metricRes  runOut
+		metricScp  runOut
+		metricMeta runOut
+		emptyRes   runOut
+	}
+
+	tdRes := buildDeepSpan("resource.attributes")
+	tdScope := buildDeepSpan("instrumentation_scope.attributes")
+	ldRes := buildDeepLog("resource.attributes")
+	ldScope := buildDeepLog("instrumentation_scope.attributes")
+	mdRes := buildDeepMetric("resource.attributes")
+	mdScope := buildDeepMetric("instrumentation_scope.attributes")
+	mdMeta := buildDeepMetric("metric_metadata")
+
+	tdEmpty := ptrace.NewTraces()
+	buildDeepValueForTest(tdEmpty.ResourceSpans().AppendEmpty().Resource().Attributes().PutEmpty("deep"), deepDepth, "mixed", "leaf")
+
+	prev := debug.SetMaxStack(stackLimit)
+	defer debug.SetMaxStack(prev)
+
+	resCh := make(chan allOut, 1)
+	go func() {
+		var out allOut
+		out.spanRes.rows, out.spanRes.rejects = SpanRows(tdRes, opts)
+		out.spanScope.rows, out.spanScope.rejects = SpanRows(tdScope, opts)
+		out.logRes.rows, out.logRes.rejects = LogRows(ldRes, opts)
+		out.logScope.rows, out.logScope.rejects = LogRows(ldScope, opts)
+		out.metricRes.rows, out.metricRes.rejects = MetricRows(mdRes, opts)
+		out.metricScp.rows, out.metricScp.rejects = MetricRows(mdScope, opts)
+		out.metricMeta.rows, out.metricMeta.rejects = MetricRows(mdMeta, opts)
+		out.emptyRes.rows, out.emptyRes.rejects = SpanRows(tdEmpty, opts)
+		resCh <- out
+	}()
+	out := <-resCh
+	debug.SetMaxStack(prev)
+
+	for _, tc := range []struct {
+		name      string
+		got       runOut
+		wantField string
+	}{
+		{"SpanRows/resource", out.spanRes, "resource.attributes"},
+		{"SpanRows/scope", out.spanScope, "instrumentation_scope.attributes"},
+		{"LogRows/resource", out.logRes, "resource.attributes"},
+		{"LogRows/scope", out.logScope, "instrumentation_scope.attributes"},
+		{"MetricRows/resource", out.metricRes, "resource.attributes"},
+		{"MetricRows/scope", out.metricScp, "instrumentation_scope.attributes"},
+		{"MetricRows/metadata", out.metricMeta, "metric_metadata"},
+	} {
+		if len(tc.got.rows) != 0 || len(tc.got.rejects) != 1 {
+			t.Errorf("%s: got rows=%d rejects=%+v, want 0 rows and 1 rejection", tc.name, len(tc.got.rows), tc.got.rejects)
+			continue
+		}
+		if tc.got.rejects[0].Reason != ReasonNestingDepth || tc.got.rejects[0].FieldPath != tc.wantField {
+			t.Errorf("%s: rejection = %+v, want Reason=%q FieldPath=%q", tc.name, tc.got.rejects[0], ReasonNestingDepth, tc.wantField)
+		}
+	}
+	if len(out.emptyRes.rows) != 0 || len(out.emptyRes.rejects) != 0 {
+		t.Errorf("empty ResourceSpans with deep resource = (rows=%d, rejects=%+v), want empty", len(out.emptyRes.rows), out.emptyRes.rejects)
+	}
+}
+
+func TestSharedAttributesExactMaxDepthBoundaryEmittedIntact(t *testing.T) {
+	const (
+		maxDepth = 5
+		leaf     = "exact-max-depth-boundary-leaf"
+	)
+
+	opts := testOpts()
+	opts.Limits.MaxNestingDepth = maxDepth
+	opts.Redactor = nil
+
+	t.Run("SpanRows_at_maxDepth_emits_bags_and_at_maxDepth_plus_1_rejects", func(t *testing.T) {
+		for _, target := range []string{"resource.attributes", "instrumentation_scope.attributes"} {
+			t.Run(target, func(t *testing.T) {
+				build := func(depth int) ptrace.Traces {
+					td := ptrace.NewTraces()
+					rs := td.ResourceSpans().AppendEmpty()
+					rs.Resource().Attributes().PutStr("service.name", "svc")
+					ss := rs.ScopeSpans().AppendEmpty()
+					ss.Scope().SetName("scope")
+					validSpan(ss.Spans().AppendEmpty()).SetName("op")
+					if target == "resource.attributes" {
+						buildDeepValueForTest(rs.Resource().Attributes().PutEmpty("nested"), depth, "mixed", leaf)
+					} else {
+						buildDeepValueForTest(ss.Scope().Attributes().PutEmpty("nested"), depth, "mixed", leaf)
+					}
+					return td
+				}
+
+				rows, rejects := SpanRows(build(maxDepth), opts)
+				if len(rejects) != 0 || len(rows) != 1 {
+					t.Fatalf("depth=%d SpanRows = (rows=%d, rejects=%+v), want 1 row", maxDepth, len(rows), rejects)
+				}
+				bagKey := "resource"
+				if target == "instrumentation_scope.attributes" {
+					bagKey = "instrumentation_scope"
+				}
+				bag := rows[0][bagKey].(Row)
+				attrsJSON, _ := bag["attributes"].(string)
+				if !strings.Contains(attrsJSON, leaf) {
+					t.Fatalf("depth=%d %s lost attributes: %q", maxDepth, target, attrsJSON)
+				}
+
+				overRows, overRejects := SpanRows(build(maxDepth+1), opts)
+				if len(overRows) != 0 || len(overRejects) != 1 || overRejects[0].Reason != ReasonNestingDepth || overRejects[0].FieldPath != target {
+					t.Fatalf("depth=%d SpanRows = (rows=%d, rejects=%+v), want ReasonNestingDepth on %s", maxDepth+1, len(overRows), overRejects, target)
+				}
+			})
+		}
+	})
+
+	t.Run("LogRows_at_maxDepth_emits_bags_and_at_maxDepth_plus_1_rejects", func(t *testing.T) {
+		for _, target := range []string{"resource.attributes", "instrumentation_scope.attributes"} {
+			t.Run(target, func(t *testing.T) {
+				build := func(depth int) plog.Logs {
+					ld := plog.NewLogs()
+					rl := ld.ResourceLogs().AppendEmpty()
+					rl.Resource().Attributes().PutStr("service.name", "svc")
+					sl := rl.ScopeLogs().AppendEmpty()
+					sl.Scope().SetName("scope")
+					lr := sl.LogRecords().AppendEmpty()
+					lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+					lr.Body().SetStr("ok")
+					if target == "resource.attributes" {
+						buildDeepValueForTest(rl.Resource().Attributes().PutEmpty("nested"), depth, "mixed", leaf)
+					} else {
+						buildDeepValueForTest(sl.Scope().Attributes().PutEmpty("nested"), depth, "mixed", leaf)
+					}
+					return ld
+				}
+
+				rows, rejects := LogRows(build(maxDepth), opts)
+				if len(rejects) != 0 || len(rows) != 1 {
+					t.Fatalf("depth=%d LogRows = (rows=%d, rejects=%+v), want 1 row", maxDepth, len(rows), rejects)
+				}
+				bagKey := "resource"
+				if target == "instrumentation_scope.attributes" {
+					bagKey = "instrumentation_scope"
+				}
+				bag := rows[0][bagKey].(Row)
+				attrsJSON, _ := bag["attributes"].(string)
+				if !strings.Contains(attrsJSON, leaf) {
+					t.Fatalf("depth=%d %s lost attributes: %q", maxDepth, target, attrsJSON)
+				}
+
+				overRows, overRejects := LogRows(build(maxDepth+1), opts)
+				if len(overRows) != 0 || len(overRejects) != 1 || overRejects[0].Reason != ReasonNestingDepth || overRejects[0].FieldPath != target {
+					t.Fatalf("depth=%d LogRows = (rows=%d, rejects=%+v), want ReasonNestingDepth on %s", maxDepth+1, len(overRows), overRejects, target)
+				}
+			})
+		}
+	})
+
+	t.Run("MetricRows_at_maxDepth_emits_bags_and_fingerprint_and_at_maxDepth_plus_1_rejects", func(t *testing.T) {
+		for _, target := range []string{"resource.attributes", "instrumentation_scope.attributes", "metric_metadata"} {
+			t.Run(target, func(t *testing.T) {
+				build := func(depth int) pmetric.Metrics {
+					md := pmetric.NewMetrics()
+					rm := md.ResourceMetrics().AppendEmpty()
+					rm.Resource().Attributes().PutStr("service.name", "svc")
+					sm := rm.ScopeMetrics().AppendEmpty()
+					sm.Scope().SetName("scope")
+					m := sm.Metrics().AppendEmpty()
+					m.SetName("boundary_metric")
+					dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+					dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+					dp.SetIntValue(1)
+					switch target {
+					case "resource.attributes":
+						buildDeepValueForTest(rm.Resource().Attributes().PutEmpty("nested"), depth, "mixed", leaf)
+					case "instrumentation_scope.attributes":
+						buildDeepValueForTest(sm.Scope().Attributes().PutEmpty("nested"), depth, "mixed", leaf)
+					case "metric_metadata":
+						buildDeepValueForTest(m.Metadata().PutEmpty("nested"), depth, "mixed", leaf)
+					}
+					return md
+				}
+
+				mdExact := build(maxDepth)
+				rows, rejects := MetricRows(mdExact, opts)
+				if len(rejects) != 0 || len(rows) != 1 {
+					t.Fatalf("depth=%d MetricRows = (rows=%d, rejects=%+v), want 1 row", maxDepth, len(rows), rejects)
+				}
+				switch target {
+				case "resource.attributes":
+					attrsJSON, _ := rows[0]["resource"].(Row)["attributes"].(string)
+					if !strings.Contains(attrsJSON, leaf) {
+						t.Fatalf("depth=%d resource.attributes lost: %q", maxDepth, attrsJSON)
+					}
+				case "instrumentation_scope.attributes":
+					attrsJSON, _ := rows[0]["instrumentation_scope"].(Row)["attributes"].(string)
+					if !strings.Contains(attrsJSON, leaf) {
+						t.Fatalf("depth=%d instrumentation_scope.attributes lost: %q", maxDepth, attrsJSON)
+					}
+				case "metric_metadata":
+					metaJSON, _ := rows[0]["metric_metadata"].(string)
+					if !strings.Contains(metaJSON, leaf) {
+						t.Fatalf("depth=%d metric_metadata lost: %q", maxDepth, metaJSON)
+					}
+				}
+				wantFPs := ResolveMetricPointFingerprints(mdExact, opts)
+				if len(wantFPs) != 1 || rows[0]["point_fingerprint"] != wantFPs[0] {
+					t.Fatalf("depth=%d point_fingerprint = %v, want %v", maxDepth, rows[0]["point_fingerprint"], wantFPs)
+				}
+
+				overRows, overRejects := MetricRows(build(maxDepth+1), opts)
+				if len(overRows) != 0 || len(overRejects) != 1 || overRejects[0].Reason != ReasonNestingDepth || overRejects[0].FieldPath != target {
+					t.Fatalf("depth=%d MetricRows = (rows=%d, rejects=%+v), want ReasonNestingDepth on %s", maxDepth+1, len(overRows), overRejects, target)
+				}
+			})
+		}
+	})
+}

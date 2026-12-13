@@ -457,21 +457,29 @@ func SpanRows(td ptrace.Traces, opts Options) ([]Row, []Rejection) {
 	idx := -1
 	for _, rs := range td.ResourceSpans().All() {
 		resource := rs.Resource()
-		res := encodeBagForContract(resource.Attributes(), resource.DroppedAttributesCount(), opts.Contract)
-		if opts.onEncodeResource != nil {
-			opts.onEncodeResource()
+		resTooDeep := opts.Limits.exceedsMaxDepthMap(resource.Attributes())
+		var res encodedBag
+		if !resTooDeep {
+			res = encodeBagForContract(resource.Attributes(), resource.DroppedAttributesCount(), opts.Contract)
+			if opts.onEncodeResource != nil {
+				opts.onEncodeResource()
+			}
 		}
 		svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
 
 		for _, ss := range rs.ScopeSpans().All() {
 			scope := ss.Scope()
-			sc := encodedScope{
-				name:    sanitize(scope.Name()),
-				version: sanitize(scope.Version()),
-				bag:     encodeBagForContract(scope.Attributes(), scope.DroppedAttributesCount(), opts.Contract),
-			}
-			if opts.onEncodeScope != nil {
-				opts.onEncodeScope()
+			scopeTooDeep := resTooDeep || opts.Limits.exceedsMaxDepthMap(scope.Attributes())
+			var sc encodedScope
+			if !scopeTooDeep {
+				sc = encodedScope{
+					name:    sanitize(scope.Name()),
+					version: sanitize(scope.Version()),
+					bag:     encodeBagForContract(scope.Attributes(), scope.DroppedAttributesCount(), opts.Contract),
+				}
+				if opts.onEncodeScope != nil {
+					opts.onEncodeScope()
+				}
 			}
 
 			for _, span := range ss.Spans().All() {
@@ -987,21 +995,29 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 	idx := -1
 	for _, rl := range ld.ResourceLogs().All() {
 		resource := rl.Resource()
-		res := encodeBagForContract(resource.Attributes(), resource.DroppedAttributesCount(), opts.Contract)
-		if opts.onEncodeResource != nil {
-			opts.onEncodeResource()
+		resTooDeep := opts.Limits.exceedsMaxDepthMap(resource.Attributes())
+		var res encodedBag
+		if !resTooDeep {
+			res = encodeBagForContract(resource.Attributes(), resource.DroppedAttributesCount(), opts.Contract)
+			if opts.onEncodeResource != nil {
+				opts.onEncodeResource()
+			}
 		}
 		svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
 
 		for _, sl := range rl.ScopeLogs().All() {
 			scope := sl.Scope()
-			sc := encodedScope{
-				name:    sanitize(scope.Name()),
-				version: sanitize(scope.Version()),
-				bag:     encodeBagForContract(scope.Attributes(), scope.DroppedAttributesCount(), opts.Contract),
-			}
-			if opts.onEncodeScope != nil {
-				opts.onEncodeScope()
+			scopeTooDeep := resTooDeep || opts.Limits.exceedsMaxDepthMap(scope.Attributes())
+			var sc encodedScope
+			if !scopeTooDeep {
+				sc = encodedScope{
+					name:    sanitize(scope.Name()),
+					version: sanitize(scope.Version()),
+					bag:     encodeBagForContract(scope.Attributes(), scope.DroppedAttributesCount(), opts.Contract),
+				}
+				if opts.onEncodeScope != nil {
+					opts.onEncodeScope()
+				}
 			}
 			origin := logOrigin{
 				res:            res,

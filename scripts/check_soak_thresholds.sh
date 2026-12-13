@@ -63,9 +63,11 @@ import sys
 
 
 def env_float(name: str, default: float) -> tuple[float, bool]:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
+    if name not in os.environ:
         return default, False
+    raw = os.environ[name].strip()
+    if not raw:
+        raise ValueError(f"{name} must not be blank when set")
     val = float(raw)
     if not math.isfinite(val) or val <= 0:
         raise ValueError(f"{name} must be a positive finite number, got {raw!r}")
@@ -128,6 +130,16 @@ def main() -> int:
         if not expected_signals:
             print(
                 f"soak threshold config error: SOAK_EXPECTED_SIGNALS must list at least one signal, got {expected_raw!r}",
+                file=sys.stderr,
+            )
+            return 2
+
+    prom_path = None
+    if "SOAK_PROMETHEUS_METRICS_FILE" in os.environ:
+        prom_path = os.environ["SOAK_PROMETHEUS_METRICS_FILE"].strip()
+        if not prom_path:
+            print(
+                "soak threshold config error: SOAK_PROMETHEUS_METRICS_FILE must not be blank when set",
                 file=sys.stderr,
             )
             return 2
@@ -544,8 +556,7 @@ def main() -> int:
                 f"missing expected signal {sig!r} in soak report results (saw {sorted(seen_signals)})"
             )
 
-    prom_path = os.environ.get("SOAK_PROMETHEUS_METRICS_FILE", "").strip()
-    if prom_path:
+    if prom_path is not None:
         try:
             with open(prom_path, "r", encoding="utf-8") as fh:
                 prom_lines = fh.readlines()
