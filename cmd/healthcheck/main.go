@@ -302,9 +302,10 @@ func dialFallbackDelay(ctx context.Context, numAddrs int) time.Duration {
 // Eyeballs-style staggering within the caller's shared deadline. The first
 // successful connection cancels all sibling dial contexts; each losing dial
 // closes its own connection (possibly asynchronously after dialVerifiedAddrs
-// returns). If a connection wins right as the deadline expires, that winner
-// is returned rather than discarded; explicit parent cancellation
-// (context.Canceled) closes it and returns the cancellation error.
+// returns). When multiple addresses are dialed, a connection winning as the
+// deadline expires (context.DeadlineExceeded) is returned rather than
+// discarded, whereas explicit parent cancellation (context.Canceled) closes
+// any pending or arriving winner and returns the cancellation error.
 func dialVerifiedAddrs(ctx context.Context, dialFn dialContextFunc, network string, verified []string, port string) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -368,24 +369,30 @@ func dialVerifiedAddrs(ctx context.Context, dialFn dialContextFunc, network stri
 	failed := 0
 	var lastErr error
 
+	takeWinner := func() (net.Conn, error) {
+		mu.Lock()
+		conn := winner
+		winner = nil
+		mu.Unlock()
+		if err := ctx.Err(); errors.Is(err, context.Canceled) {
+			if conn != nil {
+				_ = conn.Close()
+			}
+			return nil, err
+		}
+		return conn, nil
+	}
+
 	for {
 		select {
 		case <-winCh:
-			mu.Lock()
-			conn := winner
-			winner = nil
-			mu.Unlock()
-			return conn, nil
+			return takeWinner()
 		default:
 		}
 
 		select {
 		case <-winCh:
-			mu.Lock()
-			conn := winner
-			winner = nil
-			mu.Unlock()
-			return conn, nil
+			return takeWinner()
 
 		case err := <-errCh:
 			lastErr = err
