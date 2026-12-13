@@ -5862,18 +5862,27 @@ type awkParityInterpreters struct {
 	requireGNU bool
 }
 
-func resolveAwkParityInterpreters() awkParityInterpreters {
+func resolveAwkParityInterpreters(tb testing.TB) awkParityInterpreters {
+	tb.Helper()
+	return resolveAwkParityInterpretersWithTimeouts(tb, 30*time.Second, defaultBoundedWaitDelay)
+}
+
+func resolveAwkParityInterpretersWithTimeouts(tb testing.TB, probeTimeout, waitDelay time.Duration) awkParityInterpreters {
+	tb.Helper()
 	res := awkParityInterpreters{
 		requireGNU: os.Getenv(requireGawkEnv) == "1",
 	}
 	res.awkBin, res.awkLookErr = exec.LookPath("awk")
 	if res.awkLookErr == nil {
-		verCtx, verCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		verOut, verErr := newBoundedCommand(verCtx, res.awkBin, "--version").CombinedOutput()
-		verCancel()
-		if verErr == nil {
-			res.awkFlavor = classifyAwkVersionOutput(string(verOut))
-		}
+		func() {
+			verCtx, verCancel := context.WithTimeout(context.Background(), probeTimeout)
+			defer verCancel()
+			verOut, verErr := newBoundedCommandWithWaitDelay(verCtx, waitDelay, res.awkBin, "--version").CombinedOutput()
+			failIfBoundedCommandTimedOut(verCtx, tb, "awk --version probe", verErr, verOut)
+			if verErr == nil {
+				res.awkFlavor = classifyAwkVersionOutput(string(verOut))
+			}
+		}()
 	}
 	res.gawkBin, res.gawkErr = exec.LookPath("gawk")
 	if res.gawkErr != nil && res.awkFlavor == awkFlavorGNU {
@@ -6329,7 +6338,7 @@ done
 	relQueryHdr := "HTTP/2 200\nLink: <?page=2>; rel=\"next\"\n\n"
 	wantRelURL := baseRefURL + "?page=2"
 	emptyRelHdr := "HTTP/2 200\nLink: </v2/googlecloudplatform/bq-otel-collector/referrers/" + wantDigest + "?last=next>; rel=\"\"\n\n"
-	interps := resolveAwkParityInterpreters()
+	interps := resolveAwkParityInterpreters(t)
 	for _, r := range runners {
 		t.Run("awk_posix_"+r.name, func(t *testing.T) {
 			resolvedBin, lookErr := exec.LookPath(r.bin)
@@ -11828,7 +11837,7 @@ func TestWalkAwkTokensAndBashScanState(t *testing.T) {
 		}
 
 		t.Run("live_awk_parity", func(t *testing.T) {
-			interps := resolveAwkParityInterpreters()
+			interps := resolveAwkParityInterpreters(t)
 			if interps.awkLookErr != nil && runtime.GOOS != "windows" {
 				t.Fatalf("default awk binary not found in PATH: %v", interps.awkLookErr)
 			}
@@ -12099,9 +12108,13 @@ func TestWalkAwkTokensAndBashScanState(t *testing.T) {
 						t.Skipf("%s", skipReason)
 					}
 					for _, bin := range bins {
-						awkCtx, awkCancel := context.WithTimeout(context.Background(), 30*time.Second)
-						out, awkErr := newBoundedCommand(awkCtx, bin, tc.prog).CombinedOutput()
-						awkCancel()
+						out, awkErr := func() ([]byte, error) {
+							awkCtx, awkCancel := context.WithTimeout(context.Background(), 30*time.Second)
+							defer awkCancel()
+							out, err := newBoundedCommand(awkCtx, bin, tc.prog).CombinedOutput()
+							failIfBoundedCommandTimedOut(awkCtx, t, fmt.Sprintf("awk parity %q (%s)", tc.name, bin), err, out)
+							return out, err
+						}()
 						if awkErr != nil {
 							t.Fatalf("awk parity check %q (%s) failed: %v\n%s", tc.name, bin, awkErr, out)
 						}
@@ -22212,7 +22225,7 @@ func TestAwkParityInterpreterSelection(t *testing.T) {
 			awkShim := writeShim(t, shimDir, "awk", "awk version 20200816")
 			t.Setenv("PATH", shimDir)
 			t.Setenv(requireGawkEnv, "1")
-			interps := resolveAwkParityInterpreters()
+			interps := resolveAwkParityInterpreters(t)
 			if interps.awkFlavor != awkFlavorBWK || interps.gawkErr == nil {
 				t.Fatalf("unexpected resolved interpreters: %+v", interps)
 			}
@@ -22223,7 +22236,7 @@ func TestAwkParityInterpreterSelection(t *testing.T) {
 				t.Fatal("expected fail-closed error for awkScopeBWKOrGawk when gawk is missing")
 			}
 			t.Setenv(requireGawkEnv, "")
-			interpsNoReq := resolveAwkParityInterpreters()
+			interpsNoReq := resolveAwkParityInterpreters(t)
 			bins, skip, err := selectAwkParityBins(interpsNoReq, awkScopeBWKOrGawk)
 			if err != nil || skip != "" || !slices.Equal(bins, []string{awkShim}) {
 				t.Fatalf("expected BWK fallback without REPOCHECK_REQUIRE_GAWK, got bins=%v skip=%q err=%v", bins, skip, err)
@@ -22237,7 +22250,7 @@ func TestAwkParityInterpreterSelection(t *testing.T) {
 			origShim := writeShim(t, shimDir, "original-awk", "awk version 20200816")
 			t.Setenv("PATH", shimDir)
 			t.Setenv(requireGawkEnv, "1")
-			interps := resolveAwkParityInterpreters()
+			interps := resolveAwkParityInterpreters(t)
 			bins, skip, err := selectAwkParityBins(interps, awkScopeBWKOrGawk)
 			if err != nil || skip != "" || !slices.Equal(bins, []string{gawkShim, origShim}) {
 				t.Fatalf("got bins=%v skip=%q err=%v, want [%s %s]", bins, skip, err, gawkShim, origShim)
@@ -22249,10 +22262,76 @@ func TestAwkParityInterpreterSelection(t *testing.T) {
 			awkShim := writeShim(t, shimDir, "awk", "GNU Awk 5.3.0")
 			t.Setenv("PATH", shimDir)
 			t.Setenv(requireGawkEnv, "1")
-			interps := resolveAwkParityInterpreters()
+			interps := resolveAwkParityInterpreters(t)
 			bins, skip, err := selectAwkParityBins(interps, awkScopeGawkOnly)
 			if err != nil || skip != "" || !slices.Equal(bins, []string{awkShim}) {
 				t.Fatalf("got bins=%v skip=%q err=%v, want [%s]", bins, skip, err, awkShim)
+			}
+		})
+
+		t.Run("awk --version non-zero exit does not fail test and keeps portable awk", func(t *testing.T) {
+			shimDir := t.TempDir()
+			awkShim := filepath.Join(shimDir, "awk")
+			if err := os.WriteFile(awkShim, []byte("#!/bin/sh\necho 'awk: unknown option --version' >&2\nexit 1\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", shimDir)
+			t.Setenv(requireGawkEnv, "")
+			interps := resolveAwkParityInterpreters(t)
+			if interps.awkFlavor != awkFlavorUnknown {
+				t.Fatalf("awkFlavor = %v, want %v on exit-1 --version", interps.awkFlavor, awkFlavorUnknown)
+			}
+			bins, skip, err := selectAwkParityBins(interps, awkScopePortable)
+			if err != nil || skip != "" || !slices.Equal(bins, []string{awkShim}) {
+				t.Fatalf("portable scope got bins=%v skip=%q err=%v, want [%s]", bins, skip, err, awkShim)
+			}
+		})
+
+		t.Run("awk --version timeout fails loudly instead of silently skipping parity", func(t *testing.T) {
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatalf("os.Executable: %v", err)
+			}
+			shimDir := t.TempDir()
+			pidFile := filepath.Join(shimDir, "awk_timeout.pid")
+			cleanupRecordedPID(t, pidFile)
+			awkShim := filepath.Join(shimDir, "awk")
+			shimBody := fmt.Sprintf("#!/bin/sh\nexport %s=pipe_sleeper\nexport %s=%q\nexec %q -test.run='^TestBoundedCommandHelperProcess$'\n",
+				boundedHelperModeEnv, boundedHelperPIDFileEnv, pidFile, exe)
+			if err := os.WriteFile(awkShim, []byte(shimBody), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", shimDir)
+			t.Setenv(requireGawkEnv, "")
+			fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+				_ = resolveAwkParityInterpretersWithTimeouts(tb, 100*time.Millisecond, 100*time.Millisecond)
+			})
+			if !fatalled || !strings.Contains(msg, "awk --version probe timed out or was canceled") {
+				t.Fatalf("fatalled=%v msg=%q, want loud Fatalf on awk --version timeout", fatalled, msg)
+			}
+		})
+
+		t.Run("awk --version ErrWaitDelay fails loudly instead of silently skipping parity", func(t *testing.T) {
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatalf("os.Executable: %v", err)
+			}
+			shimDir := t.TempDir()
+			pidFile := filepath.Join(shimDir, "awk_waitdelay.pid")
+			cleanupRecordedPID(t, pidFile)
+			awkShim := filepath.Join(shimDir, "awk")
+			shimBody := fmt.Sprintf("#!/bin/sh\nexport %s=spawner_holding_pipe\nexport %s=%q\nexport %s=1\nexec %q -test.run='^TestBoundedCommandHelperProcess$'\n",
+				boundedHelperModeEnv, boundedHelperPIDFileEnv, pidFile, boundedHelperExitEarlyEnv, exe)
+			if err := os.WriteFile(awkShim, []byte(shimBody), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", shimDir)
+			t.Setenv(requireGawkEnv, "")
+			fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+				_ = resolveAwkParityInterpretersWithTimeouts(tb, 10*time.Second, 100*time.Millisecond)
+			})
+			if !fatalled || !strings.Contains(msg, "exec.ErrWaitDelay") || !strings.Contains(msg, "held stdout/stderr pipes open") {
+				t.Fatalf("fatalled=%v msg=%q, want loud Fatalf naming exec.ErrWaitDelay", fatalled, msg)
 			}
 		})
 	}
@@ -22380,6 +22459,70 @@ func newCleanBashCmd(ctx context.Context, bashBin string, args ...string) *exec.
 	cmd := newBoundedCommandWithWaitDelay(ctx, boundedBashWaitDelay, bashBin, args...)
 	cmd.Env = cleanBashEnv()
 	return cmd
+}
+
+func classifyBashProbeError(probeCtx context.Context, kind, bin string, err error, out []byte) (bool, error) {
+	if probeCtx != nil {
+		if ctxErr := probeCtx.Err(); ctxErr != nil {
+			return false, fmt.Errorf("bash %s probe %q timed out or was canceled: %w (%s)",
+				kind, bin, ctxErr, describeBoundedCommandError(err))
+		}
+	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return false, fmt.Errorf("bash %s probe %q exited while a background process held stdout/stderr pipes open (%s): %w (%s)",
+			kind, bin, describeBoundedCommandError(err), err, strings.TrimSpace(string(out)))
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return false, fmt.Errorf("launch bash %s probe %q: %w", kind, bin, err)
+	}
+	if code := exitErr.ExitCode(); code != 1 && code != 2 {
+		return false, fmt.Errorf("unexpected bash %s probe exit %d: %w (%s)",
+			kind, code, err, strings.TrimSpace(string(out)))
+	}
+	return false, nil
+}
+
+func runBashProbeWithTimeouts(bin string, syntaxOnly bool, script string, timeout, waitDelay time.Duration) (bool, error) {
+	if bin == "" {
+		return false, errors.New("bash probe called with empty bash binary")
+	}
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), timeout)
+	defer probeCancel()
+	args := []string{"--noprofile", "--norc"}
+	kind := "runtime"
+	if syntaxOnly {
+		kind = "syntax"
+		args = append(args, "-n")
+	}
+	args = append(args, "-c", script)
+	cmd := newBoundedCommandWithWaitDelay(probeCtx, waitDelay, bin, args...)
+	cmd.Env = cleanBashEnv()
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		if syntaxOnly {
+			return len(strings.TrimSpace(string(out))) == 0, nil
+		}
+		return true, nil
+	}
+	return classifyBashProbeError(probeCtx, kind, bin, err, out)
+}
+
+func verifyBashNegativeExit(ctx context.Context, tb testing.TB, label string, runErr error, out []byte) {
+	tb.Helper()
+	if runErr == nil {
+		tb.Fatalf("expected %s non-zero exit, got ok output=%q", label, out)
+	}
+	failIfBoundedCommandTimedOut(ctx, tb, label, runErr, out)
+	var exitErr *exec.ExitError
+	if !errors.As(runErr, &exitErr) || exitErr.ExitCode() <= 0 {
+		code := -1
+		if exitErr != nil {
+			code = exitErr.ExitCode()
+		}
+		tb.Fatalf("expected %s to run and exit with positive non-zero status (not signal termination), got exit=%d err=%v\n%s",
+			label, code, runErr, out)
+	}
 }
 
 func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
@@ -25542,49 +25685,10 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 		}
 
 		runBashProbe := func(bin string, syntaxOnly bool, script string) (bool, error) {
-			if bin == "" {
-				return false, errors.New("bash probe called with empty bash binary")
-			}
-			// Probes run from nested subtests, so a timed-out probe is returned
-			// as an error (never read as an unsupported-feature exit 1 or 2)
-			// instead of failing a captured parent t.
-			probeCtx, probeCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer probeCancel()
-			args := []string{"--noprofile", "--norc"}
-			if syntaxOnly {
-				args = append(args, "-n", "-c", script)
-				out, err := newCleanBashCmd(probeCtx, bin, args...).CombinedOutput()
-				if err == nil {
-					return len(strings.TrimSpace(string(out))) == 0, nil
-				}
-				if ctxErr := probeCtx.Err(); ctxErr != nil {
-					return false, fmt.Errorf("bash syntax probe %q timed out or was canceled: %w (%s)", bin, ctxErr, describeBoundedCommandError(err))
-				}
-				var exitErr *exec.ExitError
-				if !errors.As(err, &exitErr) {
-					return false, fmt.Errorf("launch bash syntax probe %q: %w", bin, err)
-				}
-				if code := exitErr.ExitCode(); code != 1 && code != 2 {
-					return false, fmt.Errorf("unexpected bash syntax probe exit %d: %w (%s)", code, err, strings.TrimSpace(string(out)))
-				}
-				return false, nil
-			}
-			args = append(args, "-c", script)
-			out, err := newCleanBashCmd(probeCtx, bin, args...).CombinedOutput()
-			if err == nil {
-				return true, nil
-			}
-			if ctxErr := probeCtx.Err(); ctxErr != nil {
-				return false, fmt.Errorf("bash runtime probe %q timed out or was canceled: %w (%s)", bin, ctxErr, describeBoundedCommandError(err))
-			}
-			var exitErr *exec.ExitError
-			if !errors.As(err, &exitErr) {
-				return false, fmt.Errorf("launch bash runtime probe %q: %w", bin, err)
-			}
-			if code := exitErr.ExitCode(); code != 1 && code != 2 {
-				return false, fmt.Errorf("unexpected bash runtime probe exit %d: %w (%s)", code, err, strings.TrimSpace(string(out)))
-			}
-			return false, nil
+			// Probes run from nested subtests, so a timed-out or pipe-holding
+			// probe is returned as an error (never read as an unsupported-feature
+			// exit 1 or 2) instead of failing a captured parent t.
+			return runBashProbeWithTimeouts(bin, syntaxOnly, script, 30*time.Second, boundedBashWaitDelay)
 		}
 		evalFeatureProbe := func(bin string, cache map[bashFeature]bool, feat bashFeature) (bool, error) {
 			if cached, ok := cache[feat]; ok {
@@ -27132,17 +27236,74 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 						t.Fatalf("bash output = %q, want %q", got, tc.wantOut)
 					}
 				} else {
-					if runErr == nil {
-						t.Fatalf("expected bash non-zero exit, got ok output=%q", out)
-					}
-					failIfBoundedCommandTimedOut(runCtx, t, "bash -e parity script", runErr, out)
-					var exitErr *exec.ExitError
-					if !errors.As(runErr, &exitErr) {
-						t.Fatalf("expected bash to run and exit non-zero, got %v\n%s", runErr, out)
-					}
+					verifyBashNegativeExit(runCtx, t, "bash -e parity script", runErr, out)
 				}
 			})
 		}
+		t.Run("bash_probe_ErrWaitDelay_and_negative_signal_exit_guards", func(t *testing.T) {
+			for _, syntaxOnly := range []bool{false, true} {
+				kind := "runtime"
+				if syntaxOnly {
+					kind = "syntax"
+				}
+				ok, err := classifyBashProbeError(context.Background(), kind, "/bin/bash", exec.ErrWaitDelay, []byte("trailing output"))
+				if ok || !errors.Is(err, exec.ErrWaitDelay) {
+					t.Fatalf("classifyBashProbeError(%s, ErrWaitDelay) = (%v, %v), want (false, ErrWaitDelay)", kind, ok, err)
+				}
+				if !strings.Contains(err.Error(), "exited while a background process held stdout/stderr pipes open") ||
+					!strings.Contains(err.Error(), "exec.ErrWaitDelay") ||
+					strings.Contains(err.Error(), "launch bash") {
+					t.Fatalf("classifyBashProbeError(%s, ErrWaitDelay) = %q, want WaitDelay diagnostic aligned with failIfBoundedCommandTimedOut", kind, err.Error())
+				}
+			}
+			if runtime.GOOS == "windows" {
+				return
+			}
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatalf("os.Executable: %v", err)
+			}
+			for _, syntaxOnly := range []bool{false, true} {
+				dir := t.TempDir()
+				pidFile := filepath.Join(dir, "bash_probe_waitdelay.pid")
+				cleanupRecordedPID(t, pidFile)
+				shim := filepath.Join(dir, "bash")
+				shimBody := fmt.Sprintf("#!/bin/sh\nexport %s=spawner_holding_pipe\nexport %s=%q\nexport %s=1\nexec %q -test.run='^TestBoundedCommandHelperProcess$'\n",
+					boundedHelperModeEnv, boundedHelperPIDFileEnv, pidFile, boundedHelperExitEarlyEnv, exe)
+				if err := os.WriteFile(shim, []byte(shimBody), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				ok, probeErr := runBashProbeWithTimeouts(shim, syntaxOnly, ":", 10*time.Second, 100*time.Millisecond)
+				if ok || !errors.Is(probeErr, exec.ErrWaitDelay) {
+					t.Fatalf("runBashProbeWithTimeouts(syntaxOnly=%v) = (%v, %v), want (false, ErrWaitDelay)", syntaxOnly, ok, probeErr)
+				}
+				if !strings.Contains(probeErr.Error(), "exited while a background process held stdout/stderr pipes open") ||
+					!strings.Contains(probeErr.Error(), "exec.ErrWaitDelay") {
+					t.Fatalf("runBashProbeWithTimeouts(syntaxOnly=%v) err = %q, want WaitDelay diagnostic", syntaxOnly, probeErr.Error())
+				}
+			}
+			if bashBin != "" {
+				sigCtx, sigCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer sigCancel()
+				sigOut, sigErr := newCleanBashCmd(sigCtx, bashBin, "--noprofile", "--norc", "-c", "kill -TERM $$").CombinedOutput()
+				fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+					verifyBashNegativeExit(sigCtx, tb, "bash -e parity script", sigErr, sigOut)
+				})
+				if !fatalled || !strings.Contains(msg, "not signal termination") || !strings.Contains(msg, "exit=-1") {
+					t.Fatalf("signal-terminated shell fatalled=%v msg=%q, want loud rejection of exit=-1", fatalled, msg)
+				}
+
+				exitCtx, exitCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer exitCancel()
+				exitOut, exitErr := newCleanBashCmd(exitCtx, bashBin, "--noprofile", "--norc", "-c", "exit 2").CombinedOutput()
+				fatalledExit, msgExit := runWithFatalCapture(t, func(tb testing.TB) {
+					verifyBashNegativeExit(exitCtx, tb, "bash -e parity script", exitErr, exitOut)
+				})
+				if fatalledExit {
+					t.Fatalf("positive non-zero exit unexpectedly triggered Fatalf: %s", msgExit)
+				}
+			}
+		})
 		t.Run("sim32_features_live_bash32_match", func(t *testing.T) {
 			if !shouldRunSim32LiveBash32(bashBin, bashHasVer, bashMajor, bashMinor) {
 				t.Skipf("skipping live Bash 3.2 drift check: bash %q (%d.%d, hasVer=%v) is not stock Bash 3.2", bashBin, bashMajor, bashMinor, bashHasVer)

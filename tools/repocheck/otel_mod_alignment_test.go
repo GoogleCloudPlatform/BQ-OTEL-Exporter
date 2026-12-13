@@ -52,16 +52,124 @@ var otelGoV0ModuleSets = map[string]string{
 	"go.opentelemetry.io/otel/schema":                             "experimental-schema",
 }
 
-var semverPartsRE = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z.-]+))?$`)
+const semverPrereleaseIdentPattern = `(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)`
+
+var semverPartsRE = regexp.MustCompile(
+	`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(` +
+		semverPrereleaseIdentPattern + `(?:\.` + semverPrereleaseIdentPattern + `)*))?$`,
+)
 
 type parsedModVersion struct {
-	module     string
-	version    string
-	major      int
-	minor      int
-	patch      int
-	prerelease string
-	line       int
+	module          string
+	version         string
+	rawVersionStart int
+	rawVersionEnd   int
+	major           int
+	minor           int
+	patch           int
+	prerelease      string
+	line            int
+}
+
+type goModToken struct {
+	raw   string
+	start int
+	end   int
+}
+
+func isGoModTokenDelimiter(line string, idx int) bool {
+	if idx >= len(line) {
+		return true
+	}
+	switch line[idx] {
+	case ' ', '\t', '\r', '(', ')':
+		return true
+	case '/':
+		return idx+1 < len(line) && line[idx+1] == '/'
+	default:
+		return false
+	}
+}
+
+func lexGoModLineTokens(rawLine string, lineStart, lineNo int) ([]goModToken, error) {
+	var tokens []goModToken
+	for i := 0; i < len(rawLine); {
+		switch rawLine[i] {
+		case ' ', '\t', '\r':
+			i++
+		case '/':
+			if i+1 < len(rawLine) && rawLine[i+1] == '/' {
+				return tokens, nil
+			}
+			j := i + 1
+			for !isGoModTokenDelimiter(rawLine, j) {
+				j++
+			}
+			tokens = append(tokens, goModToken{raw: rawLine[i:j], start: lineStart + i, end: lineStart + j})
+			i = j
+		case '(', ')':
+			tokens = append(tokens, goModToken{raw: rawLine[i : i+1], start: lineStart + i, end: lineStart + i + 1})
+			i++
+		case '"':
+			j := i + 1
+			closed := false
+			for j < len(rawLine) {
+				if rawLine[j] == '\\' {
+					if j+1 >= len(rawLine) {
+						break
+					}
+					j += 2
+					continue
+				}
+				if rawLine[j] == '"' {
+					j++
+					closed = true
+					break
+				}
+				j++
+			}
+			if !closed || !isGoModTokenDelimiter(rawLine, j) {
+				return nil, fmt.Errorf("go.mod:%d: malformed quoted token %s in require entry",
+					lineNo, strings.TrimRight(rawLine[i:], "\r"))
+			}
+			tokens = append(tokens, goModToken{raw: rawLine[i:j], start: lineStart + i, end: lineStart + j})
+			i = j
+		case '`':
+			j := i + 1
+			for j < len(rawLine) && rawLine[j] != '`' {
+				j++
+			}
+			if j >= len(rawLine) || !isGoModTokenDelimiter(rawLine, j+1) {
+				return nil, fmt.Errorf("go.mod:%d: malformed quoted token %s in require entry",
+					lineNo, strings.TrimRight(rawLine[i:], "\r"))
+			}
+			j++
+			tokens = append(tokens, goModToken{raw: rawLine[i:j], start: lineStart + i, end: lineStart + j})
+			i = j
+		default:
+			j := i + 1
+			for !isGoModTokenDelimiter(rawLine, j) {
+				j++
+			}
+			tokens = append(tokens, goModToken{raw: rawLine[i:j], start: lineStart + i, end: lineStart + j})
+			i = j
+		}
+	}
+	return tokens, nil
+}
+
+func unquoteGoModToken(lineNo int, raw string) (string, error) {
+	if strings.HasPrefix(raw, `"`) || strings.HasPrefix(raw, "`") {
+		unquoted, err := strconv.Unquote(raw)
+		if err != nil {
+			return "", fmt.Errorf("go.mod:%d: malformed quoted token %s in require entry", lineNo, raw)
+		}
+		return unquoted, nil
+	}
+	if strings.ContainsAny(raw, "\"`") {
+		return "", fmt.Errorf("go.mod:%d: malformed quoted token %s in require entry", lineNo, raw)
+	}
+	return raw, nil
 }
 
 func isOTelGoModule(module string) bool {
@@ -97,28 +205,26 @@ func parseSemverParts(ver string) (parts [3]int, prerelease string, ok bool) {
 // the alignment checks. Other modules with versions outside that form (such as
 // +incompatible releases) are skipped.
 func parseGoModRequires(goModText string) ([]parsedModVersion, error) {
-	lines := strings.Split(strings.ReplaceAll(goModText, "\r\n", "\n"), "\n")
-	parenSpacer := strings.NewReplacer("(", " ( ", ")", " ) ")
 	inBlock := false
 	blockStart := 0
 	var out []parsedModVersion
 
-	addEntry := func(lineNo int, fields []string) error {
-		if len(fields) != 2 || slices.Contains(fields, "(") || slices.Contains(fields, ")") {
-			return fmt.Errorf("go.mod:%d: malformed require entry %q", lineNo, strings.Join(fields, " "))
-		}
-		var tokens [2]string
-		for i, field := range fields {
-			tokens[i] = field
-			if strings.HasPrefix(field, `"`) || strings.HasPrefix(field, "`") {
-				unquoted, err := strconv.Unquote(field)
-				if err != nil {
-					return fmt.Errorf("go.mod:%d: malformed quoted token %s in require entry", lineNo, field)
-				}
-				tokens[i] = unquoted
+	addEntry := func(lineNo int, fields []goModToken) error {
+		if len(fields) != 2 || fields[0].raw == "(" || fields[0].raw == ")" || fields[1].raw == "(" || fields[1].raw == ")" {
+			rawJoined := make([]string, len(fields))
+			for i, f := range fields {
+				rawJoined[i] = f.raw
 			}
+			return fmt.Errorf("go.mod:%d: malformed require entry %q", lineNo, strings.Join(rawJoined, " "))
 		}
-		mod, ver := tokens[0], tokens[1]
+		mod, err := unquoteGoModToken(lineNo, fields[0].raw)
+		if err != nil {
+			return err
+		}
+		ver, err := unquoteGoModToken(lineNo, fields[1].raw)
+		if err != nil {
+			return err
+		}
 		parts, prerelease, ok := parseSemverParts(ver)
 		if !ok {
 			if strings.HasPrefix(mod, "go.opentelemetry.io/") {
@@ -128,29 +234,43 @@ func parseGoModRequires(goModText string) ([]parsedModVersion, error) {
 			return nil
 		}
 		out = append(out, parsedModVersion{
-			module:     mod,
-			version:    ver,
-			major:      parts[0],
-			minor:      parts[1],
-			patch:      parts[2],
-			prerelease: prerelease,
-			line:       lineNo,
+			module:          mod,
+			version:         ver,
+			rawVersionStart: fields[1].start,
+			rawVersionEnd:   fields[1].end,
+			major:           parts[0],
+			minor:           parts[1],
+			patch:           parts[2],
+			prerelease:      prerelease,
+			line:            lineNo,
 		})
 		return nil
 	}
 
-	for idx, rawLine := range lines {
-		lineNo := idx + 1
-		line := rawLine
-		if c := strings.Index(line, "//"); c >= 0 {
-			line = line[:c]
+	lineNo := 0
+	for lineStart := 0; lineStart <= len(goModText); {
+		lineNo++
+		nlOffset := strings.IndexByte(goModText[lineStart:], '\n')
+		var rawLine string
+		var nextStart int
+		if nlOffset < 0 {
+			rawLine = goModText[lineStart:]
+			nextStart = len(goModText) + 1
+		} else {
+			rawLine = goModText[lineStart : lineStart+nlOffset]
+			nextStart = lineStart + nlOffset + 1
 		}
-		fields := strings.Fields(parenSpacer.Replace(line))
+
+		fields, err := lexGoModLineTokens(rawLine, lineStart, lineNo)
+		if err != nil {
+			return nil, err
+		}
+		lineStart = nextStart
 		if len(fields) == 0 {
 			continue
 		}
 		if inBlock {
-			if fields[0] == ")" {
+			if fields[0].raw == ")" {
 				if len(fields) != 1 {
 					return nil, fmt.Errorf("go.mod:%d: unexpected tokens after the closing paren of a require block", lineNo)
 				}
@@ -162,10 +282,13 @@ func parseGoModRequires(goModText string) ([]parsedModVersion, error) {
 			}
 			continue
 		}
-		if fields[0] != "require" {
+		if fields[0].raw != "require" {
 			continue
 		}
-		if len(fields) > 1 && fields[1] == "(" {
+		if len(fields) > 1 && fields[1].raw == "(" {
+			if len(fields) == 3 && fields[2].raw == ")" {
+				continue
+			}
 			if len(fields) != 2 {
 				return nil, fmt.Errorf("go.mod:%d: a require block must open with %q on its own line", lineNo, "require (")
 			}
@@ -180,6 +303,51 @@ func parseGoModRequires(goModText string) ([]parsedModVersion, error) {
 		return nil, fmt.Errorf("go.mod:%d: unterminated require block", blockStart)
 	}
 	return out, nil
+}
+
+func replaceModVersionToken(goModText string, target parsedModVersion, newVer string) (string, error) {
+	if target.rawVersionStart < 0 || target.rawVersionEnd <= target.rawVersionStart || target.rawVersionEnd > len(goModText) {
+		return "", fmt.Errorf("invalid version token span [%d:%d] for %s (len=%d)",
+			target.rawVersionStart, target.rawVersionEnd, target.module, len(goModText))
+	}
+	rawTok := goModText[target.rawVersionStart:target.rawVersionEnd]
+	replacement := newVer
+	if strings.HasPrefix(rawTok, `"`) {
+		replacement = strconv.Quote(newVer)
+	} else if strings.HasPrefix(rawTok, "`") {
+		replacement = "`" + newVer + "`"
+	}
+	if replacement == rawTok {
+		return "", fmt.Errorf("replacement version %s did not change raw token %s", replacement, rawTok)
+	}
+	return goModText[:target.rawVersionStart] + replacement + goModText[target.rawVersionEnd:], nil
+}
+
+func mutateFirstOTelV1PatchSkew(goModText string) (mutated, oldVer, newVer string, err error) {
+	entries, err := parseGoModRequires(goModText)
+	if err != nil {
+		return "", "", "", fmt.Errorf("parseGoModRequires: %w", err)
+	}
+	var target *parsedModVersion
+	for i := range entries {
+		e := &entries[i]
+		if isOTelGoModule(e.module) && e.major == 1 {
+			target = e
+			break
+		}
+	}
+	if target == nil {
+		return "", "", "", fmt.Errorf("expected at least one v1.x go.opentelemetry.io/otel module")
+	}
+	newVer = fmt.Sprintf("v%d.%d.%d", target.major, target.minor, target.patch+1)
+	if target.prerelease != "" {
+		newVer += "-" + target.prerelease
+	}
+	mutated, err = replaceModVersionToken(goModText, *target, newVer)
+	if err != nil {
+		return "", "", "", err
+	}
+	return mutated, target.version, newVer, nil
 }
 
 // checkOTelGoModAlignment reports version-alignment problems among the
@@ -319,31 +487,14 @@ func TestOTelAndCollectorGoModVersionAlignment(t *testing.T) {
 	// stays verified against live go.mod across all future Dependabot bumps
 	// without hardcoding any current version literal.
 	t.Run("live_go_mod_dynamic_otel_v1_patch_skew_rejected", func(t *testing.T) {
-		entries, err := parseGoModRequires(liveGoMod)
+		mutated, oldVer, newVer, err := mutateFirstOTelV1PatchSkew(liveGoMod)
 		if err != nil {
-			t.Fatalf("parseGoModRequires(live go.mod): %v", err)
-		}
-		var target *parsedModVersion
-		for i := range entries {
-			e := &entries[i]
-			if isOTelGoModule(e.module) && e.major == 1 {
-				target = e
-				break
-			}
-		}
-		if target == nil {
-			t.Fatal("expected at least one v1.x go.opentelemetry.io/otel module in live go.mod")
-		}
-		oldToken := target.module + " " + target.version
-		newVer := fmt.Sprintf("v%d.%d.%d", target.major, target.minor, target.patch+1)
-		mutated := strings.Replace(liveGoMod, oldToken, target.module+" "+newVer, 1)
-		if mutated == liveGoMod {
-			t.Fatalf("failed to replace %q in live go.mod", oldToken)
+			t.Fatalf("mutateFirstOTelV1PatchSkew(live go.mod): %v", err)
 		}
 		probs := checkOTelGoModAlignment(mutated)
 		if len(probs) == 0 || !strings.Contains(probs[0], "stable v1.x go.opentelemetry.io/otel modules") {
 			t.Fatalf("expected dynamic live go.mod skew (%s -> %s) to fail, got %v",
-				target.version, newVer, probs)
+				oldVer, newVer, probs)
 		}
 	})
 
@@ -470,19 +621,114 @@ require (
 	})
 
 	t.Run("parses_prerelease_versions", func(t *testing.T) {
-		entries, err := parseGoModRequires("require go.opentelemetry.io/collector/service v0.166.0-rc.1\n")
+		const line = "require go.opentelemetry.io/collector/service v0.166.0-rc.1\n"
+		entries, err := parseGoModRequires(line)
 		if err != nil {
 			t.Fatalf("parseGoModRequires: %v", err)
 		}
+		wantStart := strings.Index(line, "v0.166.0-rc.1")
 		want := parsedModVersion{
-			module:     "go.opentelemetry.io/collector/service",
-			version:    "v0.166.0-rc.1",
-			minor:      166,
-			prerelease: "rc.1",
-			line:       1,
+			module:          "go.opentelemetry.io/collector/service",
+			version:         "v0.166.0-rc.1",
+			rawVersionStart: wantStart,
+			rawVersionEnd:   wantStart + len("v0.166.0-rc.1"),
+			minor:           166,
+			prerelease:      "rc.1",
+			line:            1,
 		}
 		if len(entries) != 1 || entries[0] != want {
 			t.Fatalf("parseGoModRequires = %+v, want [%+v]", entries, want)
+		}
+
+		for _, valid := range []struct {
+			ver  string
+			want string
+		}{
+			{"v0.166.0-rc.1", "rc.1"},
+			{"v0.70.0-rc.0", "rc.0"},
+			{"v0.70.0-01a", "01a"},
+			{"v0.0.0-20260102150405-012345abcdef", "20260102150405-012345abcdef"},
+			{"v1.48.1-0.20260102150405-012345abcdef", "0.20260102150405-012345abcdef"},
+		} {
+			_, gotPre, ok := parseSemverParts(valid.ver)
+			if !ok || gotPre != valid.want {
+				t.Errorf("parseSemverParts(%q) = (%q, %v), want (%q, true)", valid.ver, gotPre, ok, valid.want)
+			}
+		}
+
+		for _, invalid := range []string{
+			"v0.70.0-rc..1",
+			"v0.70.0-.rc1",
+			"v0.70.0-rc1.",
+			"v0.70.0-",
+			"v0.70.0-01",
+			"v0.70.0-rc.01",
+		} {
+			if _, _, ok := parseSemverParts(invalid); ok {
+				t.Errorf("parseSemverParts(%q) unexpectedly succeeded", invalid)
+			}
+			probs := checkOTelGoModAlignment(mutateFixture(t, fixtureGoMod,
+				"go.opentelemetry.io/otel/exporters/prometheus v0.70.0",
+				"go.opentelemetry.io/otel/exporters/prometheus "+invalid))
+			if len(probs) != 1 || !strings.Contains(probs[0], "cannot parse version") {
+				t.Errorf("checkOTelGoModAlignment(%s) = %v, want single cannot parse version error", invalid, probs)
+			}
+		}
+	})
+
+	t.Run("dynamic_patch_skew_mutates_quoted_tabbed_crlf_and_comment_decoy_requires", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			goMod string
+		}{
+			{
+				name: "quoted_module_path",
+				goMod: strings.Replace(fixtureGoMod,
+					"\tgo.opentelemetry.io/otel v1.48.0\n",
+					"\t\"go.opentelemetry.io/otel\" v1.48.0\n", 1),
+			},
+			{
+				name: "quoted_module_and_quoted_version_with_tabs",
+				goMod: strings.Replace(fixtureGoMod,
+					"\tgo.opentelemetry.io/otel v1.48.0\n",
+					"\t\"go.opentelemetry.io/otel\"\t\t\"v1.48.0\"\n", 1),
+			},
+			{
+				name: "crlf_with_leading_comment_decoy",
+				goMod: strings.ReplaceAll(
+					"// Decoy comment: go.opentelemetry.io/otel v1.48.0 must not be edited.\n"+
+						strings.Replace(fixtureGoMod,
+							"\tgo.opentelemetry.io/otel v1.48.0\n",
+							"\t\"go.opentelemetry.io/otel\"   v1.48.0\n", 1),
+					"\n", "\r\n"),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if probs := checkOTelGoModAlignment(tc.goMod); len(probs) > 0 {
+					t.Fatalf("baseline unexpectedly failed: %v", probs)
+				}
+				mutated, oldVer, newVer, err := mutateFirstOTelV1PatchSkew(tc.goMod)
+				if err != nil {
+					t.Fatalf("mutateFirstOTelV1PatchSkew: %v", err)
+				}
+				probs := checkOTelGoModAlignment(mutated)
+				if len(probs) == 0 || !strings.Contains(probs[0], "stable v1.x go.opentelemetry.io/otel modules") {
+					t.Fatalf("expected mutated skew (%s -> %s) to fail alignment, got %v\nmutated:\n%s",
+						oldVer, newVer, probs, mutated)
+				}
+			})
+		}
+	})
+
+	t.Run("accepts_empty_require_blocks_and_rejects_inline_nonempty_block", func(t *testing.T) {
+		withEmptyBlocks := "require()\nrequire ()\nrequire (   ) // empty\nrequire (\n)\nrequire(\n)\n" + fixtureGoMod
+		if probs := checkOTelGoModAlignment(withEmptyBlocks); len(probs) > 0 {
+			t.Fatalf("expected empty require() blocks to pass alignment check, got %v", probs)
+		}
+		inlineNonEmpty := fixtureGoMod + "\nrequire ( go.opentelemetry.io/otel/log v1.47.0 )\n"
+		probs := checkOTelGoModAlignment(inlineNonEmpty)
+		if len(probs) != 1 || !strings.Contains(probs[0], `a require block must open with "require (" on its own line`) {
+			t.Fatalf("expected inline non-empty require block to fail closed, got %v", probs)
 		}
 	})
 
