@@ -69,8 +69,8 @@ func TestRunCollectorSoakScriptContract(t *testing.T) {
 		}
 	}
 
-	// Build a hermetic stub `go` binary in a temp directory that records every
-	// invocation's arguments without building a Collector or running a 65s soak.
+	// Build a hermetic stub `go` binary in a temp directory that records
+	// NUL-delimited argv without building a Collector or running a soak.
 	makeStubEnv := func(t *testing.T, extraEnv map[string]string) ([]string, string) {
 		t.Helper()
 		tmp := t.TempDir()
@@ -80,14 +80,7 @@ func TestRunCollectorSoakScriptContract(t *testing.T) {
 			t.Fatal(err)
 		}
 		goStub := filepath.Join(tmp, "go")
-		stubScript := fmt.Sprintf(`#!/usr/bin/env bash
-set -euo pipefail
-printf 'CALL:' >> %q
-for arg in "$@"; do
-  printf ' %%s' "$arg" >> %q
-done
-printf '\n' >> %q
-`, logPath, logPath, logPath)
+		stubScript := "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\0' \"$@\" >> \"${GO_STUB_LOG}\"\n"
 		if err := os.WriteFile(goStub, []byte(stubScript), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -96,6 +89,7 @@ printf '\n' >> %q
 			"PATH":              tmp + string(os.PathListSeparator) + os.Getenv("PATH"),
 			"COLLECTOR_BIN":     fakeBin,
 			"REBUILD_COLLECTOR": "0",
+			"GO_STUB_LOG":       logPath,
 		}
 		for k, v := range extraEnv {
 			envMap[k] = v
@@ -107,18 +101,47 @@ printf '\n' >> %q
 		return env, logPath
 	}
 
+	readLoggedArgs := func(t *testing.T, logPath string) []string {
+		t.Helper()
+		raw, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("reading stub log %s: %v", logPath, err)
+		}
+		if len(raw) == 0 {
+			return nil
+		}
+		return strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
+	}
+
+	verifyGoTestbenchCallArgs := func(args []string, wantJSONOut string, wantExtraArgs ...string) error {
+		if len(args) < 2 || args[0] != "run" || args[1] != "./cmd/bq-otel-testbench" {
+			return fmt.Errorf("args = %q, want prefix [\"run\" \"./cmd/bq-otel-testbench\"]", args)
+		}
+		rest := args[2:]
+		if !slices.Contains(rest, "-mode=collector") {
+			return fmt.Errorf("args = %q, missing separate -mode=collector argument", args)
+		}
+		if wantJSONOut != "" && !slices.Contains(rest, "-json-out="+wantJSONOut) {
+			return fmt.Errorf("args = %q, missing separate %q argument", args, "-json-out="+wantJSONOut)
+		}
+		for _, wantArg := range wantExtraArgs {
+			if !slices.Contains(rest, wantArg) {
+				return fmt.Errorf("args = %q, missing separate forwarded flag %q", args, wantArg)
+			}
+		}
+		return nil
+	}
+
 	t.Run("zero_env_defaults_preserve_backward_compatible_bqfake_logs_soak", func(t *testing.T) {
 		env, logPath := makeStubEnv(t, nil)
 		if out, err := runBoundedSoakBash(t, env, scriptPath); err != nil {
 			t.Fatalf("default run_collector_soak.sh failed: %v\n%s", err, out)
 		}
-		gotBytes, err := os.ReadFile(logPath)
-		if err != nil {
-			t.Fatalf("reading stub log: %v", err)
+		args := readLoggedArgs(t, logPath)
+		if err := verifyGoTestbenchCallArgs(args, ""); err != nil {
+			t.Fatalf("default invocation invalid argv: %v", err)
 		}
-		got := string(gotBytes)
 		for _, want := range []string{
-			"run ./cmd/bq-otel-testbench",
 			"-mode=collector",
 			"-collector-config=example/otel-collector-high-volume-logs.yaml",
 			"-workload-profile=access-logs",
@@ -128,13 +151,13 @@ printf '\n' >> %q
 			"-duration=65s",
 			"-max-procs=4",
 		} {
-			if !strings.Contains(got, want) {
-				t.Errorf("default invocation missing %q in:\n%s", want, got)
+			if !slices.Contains(args[2:], want) {
+				t.Errorf("default invocation missing %q in %q", want, args)
 			}
 		}
 		for _, forbidden := range []string{"-collector-allow-live", "-project=", "-dataset=", "-ephemeral-dataset"} {
-			if strings.Contains(got, forbidden) {
-				t.Errorf("default bqfake invocation unexpectedly passed %q:\n%s", forbidden, got)
+			if slices.ContainsFunc(args[2:], func(arg string) bool { return strings.Contains(arg, forbidden) }) {
+				t.Errorf("default bqfake invocation unexpectedly passed %q in %q", forbidden, args)
 			}
 		}
 	})
@@ -149,11 +172,10 @@ printf '\n' >> %q
 		if out, err := runBoundedSoakBash(t, env, scriptPath); err != nil {
 			t.Fatalf("multisignal run_collector_soak.sh failed: %v\n%s", err, out)
 		}
-		gotBytes, err := os.ReadFile(logPath)
-		if err != nil {
-			t.Fatal(err)
+		args := readLoggedArgs(t, logPath)
+		if err := verifyGoTestbenchCallArgs(args, jsonOut); err != nil {
+			t.Fatalf("multisignal invocation invalid argv: %v", err)
 		}
-		got := string(gotBytes)
 		for _, want := range []string{
 			"-collector-config=example/otel-collector-config.yml",
 			"-workload-profile=genai-mixed",
@@ -161,12 +183,12 @@ printf '\n' >> %q
 			"-duration=90s",
 			"-json-out=" + jsonOut,
 		} {
-			if !strings.Contains(got, want) {
-				t.Errorf("multisignal invocation missing %q in:\n%s", want, got)
+			if !slices.Contains(args[2:], want) {
+				t.Errorf("multisignal invocation missing %q in %q", want, args)
 			}
 		}
-		if strings.Contains(got, "-resource-attrs=") {
-			t.Errorf("genai-mixed invocation unexpectedly passed -resource-attrs:\n%s", got)
+		if slices.ContainsFunc(args[2:], func(arg string) bool { return strings.HasPrefix(arg, "-resource-attrs=") }) {
+			t.Errorf("genai-mixed invocation unexpectedly passed -resource-attrs in %q", args)
 		}
 	})
 
@@ -181,11 +203,10 @@ printf '\n' >> %q
 		if out, err := runBoundedSoakBash(t, env, scriptPath); err != nil {
 			t.Fatalf("live run_collector_soak.sh failed: %v\n%s", err, out)
 		}
-		gotBytes, err := os.ReadFile(logPath)
-		if err != nil {
-			t.Fatal(err)
+		args := readLoggedArgs(t, logPath)
+		if err := verifyGoTestbenchCallArgs(args, ""); err != nil {
+			t.Fatalf("live invocation invalid argv: %v", err)
 		}
-		got := string(gotBytes)
 		for _, want := range []string{
 			"-collector-allow-live",
 			"-project=my-live-proj",
@@ -193,8 +214,8 @@ printf '\n' >> %q
 			"-location=EU",
 			"-signals=traces,logs,metrics",
 		} {
-			if !strings.Contains(got, want) {
-				t.Errorf("live invocation missing %q in:\n%s", want, got)
+			if !slices.Contains(args[2:], want) {
+				t.Errorf("live invocation missing %q in %q", want, args)
 			}
 		}
 	})
@@ -209,18 +230,17 @@ printf '\n' >> %q
 		if out, err := runBoundedSoakBash(t, env, scriptPath); err != nil {
 			t.Fatalf("live ephemeral run_collector_soak.sh failed: %v\n%s", err, out)
 		}
-		gotBytes, err := os.ReadFile(logPath)
-		if err != nil {
-			t.Fatal(err)
+		args := readLoggedArgs(t, logPath)
+		if err := verifyGoTestbenchCallArgs(args, ""); err != nil {
+			t.Fatalf("live ephemeral invocation invalid argv: %v", err)
 		}
-		got := string(gotBytes)
 		for _, want := range []string{"-collector-allow-live", "-project=my-live-proj", "-ephemeral-dataset", "-location=US"} {
-			if !strings.Contains(got, want) {
-				t.Errorf("live ephemeral invocation missing %q in:\n%s", want, got)
+			if !slices.Contains(args[2:], want) {
+				t.Errorf("live ephemeral invocation missing %q in %q", want, args)
 			}
 		}
-		if strings.Contains(got, "-dataset=") {
-			t.Errorf("live ephemeral invocation unexpectedly passed -dataset:\n%s", got)
+		if slices.ContainsFunc(args[2:], func(arg string) bool { return strings.HasPrefix(arg, "-dataset=") }) {
+			t.Errorf("live ephemeral invocation unexpectedly passed -dataset in %q", args)
 		}
 	})
 
@@ -494,12 +514,9 @@ printf '\n' >> %q
 				if out, err := runBoundedSoakBash(t, env, scriptPath); err != nil {
 					t.Fatalf("expected ASCII microseconds duration to pass, got %v:\n%s", err, out)
 				}
-				gotBytes, err := os.ReadFile(logPath)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !strings.Contains(string(gotBytes), "-duration=60000000µs") {
-					t.Errorf("stub go log missing -duration=60000000µs:\n%s", string(gotBytes))
+				args := readLoggedArgs(t, logPath)
+				if !slices.Contains(args, "-duration=60000000µs") {
+					t.Errorf("stub go log missing -duration=60000000µs: %q", args)
 				}
 			})
 		}
@@ -524,12 +541,9 @@ printf '\n' >> %q
 				if out, err := runBoundedSoakBash(t, env, scriptPath); err != nil {
 					t.Fatalf("compliant %s failed: %v\n%s", tc.name, err, out)
 				}
-				gotBytes, err := os.ReadFile(logPath)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !strings.Contains(string(gotBytes), "-duration="+tc.duration) {
-					t.Errorf("stub go log missing -duration=%s:\n%s", tc.duration, string(gotBytes))
+				args := readLoggedArgs(t, logPath)
+				if !slices.Contains(args, "-duration="+tc.duration) {
+					t.Errorf("stub go log missing -duration=%s: %q", tc.duration, args)
 				}
 			})
 		}
@@ -653,12 +667,9 @@ printf '\n' >> %q
 		if out, err := runBoundedSoakBash(t, env, scriptPath, "-json-out="+customOut); err != nil {
 			t.Fatalf("expected caller -json-out to succeed when SOAK_JSON_OUT is unset, got %v:\n%s", err, out)
 		}
-		gotBytes, err := os.ReadFile(logPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(string(gotBytes), "-json-out="+customOut) {
-			t.Errorf("stub go invocation missing forwarded -json-out=%s:\n%s", customOut, string(gotBytes))
+		args := readLoggedArgs(t, logPath)
+		if err := verifyGoTestbenchCallArgs(args, customOut, "-json-out="+customOut); err != nil {
+			t.Errorf("stub go invocation invalid argv: %v", err)
 		}
 	})
 
@@ -766,8 +777,9 @@ printf '\n' >> %q
 		if !strings.Contains(string(out), "soak report file not found") {
 			t.Errorf("output = %q, want missing soak report file error", string(out))
 		}
-		if logData, readErr := os.ReadFile(logPath); readErr != nil || !strings.Contains(string(logData), "--help") {
-			t.Errorf("expected stub go to be invoked with --help, got log err=%v:\n%s", readErr, string(logData))
+		args := readLoggedArgs(t, logPath)
+		if err := verifyGoTestbenchCallArgs(args, jsonOut, "--help"); err != nil {
+			t.Errorf("expected stub go to preserve argv boundaries with --help: %v", err)
 		}
 	})
 
@@ -814,8 +826,8 @@ printf '\n' >> %q
 				logPath := filepath.Join(tmp, "go_calls.log")
 				goStub := filepath.Join(tmp, "go")
 				stubScript := fmt.Sprintf(
-					"#!/usr/bin/env bash\nset -euo pipefail\nprintf '%%s\\n' \"$*\" >> %q\nfor arg in \"$@\"; do\n  if [[ \"$arg\" == %q ]]; then\n    exit %d\n  fi\ndone\nexit 99\n",
-					logPath, tc.args[0], tc.stubExitCode,
+					"#!/usr/bin/env bash\nset -euo pipefail\nprintf '%%s\\0' \"$@\" >> \"${GO_STUB_LOG}\"\nfor arg in \"$@\"; do\n  if [[ \"$arg\" == \"${GO_STUB_WANT_ARG}\" ]]; then\n    exit %d\n  fi\ndone\nexit 99\n",
+					tc.stubExitCode,
 				)
 				if err := os.WriteFile(goStub, []byte(stubScript), 0o755); err != nil {
 					t.Fatal(err)
@@ -825,6 +837,8 @@ printf '\n' >> %q
 					"COLLECTOR_BIN=" + fakeBin,
 					"REBUILD_COLLECTOR=0",
 					"SOAK_JSON_OUT=" + jsonOut,
+					"GO_STUB_LOG=" + logPath,
+					"GO_STUB_WANT_ARG=" + tc.args[0],
 				}
 				if tc.setVerifyEnv {
 					env = append(env, "SOAK_VERIFY_THRESHOLDS="+tc.verifyEnv)
@@ -840,24 +854,9 @@ printf '\n' >> %q
 						t.Fatalf("%s exit error = %v, want exit code %d\n%s", tc.name, err, tc.stubExitCode, out)
 					}
 				}
-				logBytes, readLogErr := os.ReadFile(logPath)
-				if readLogErr != nil {
-					t.Fatalf("%s failed to read %s: %v", tc.name, logPath, readLogErr)
-				}
-				logLine := strings.TrimSpace(string(logBytes))
-				if !strings.HasPrefix(logLine, "run ./cmd/bq-otel-testbench ") {
-					t.Errorf("%s go_calls.log = %q, want prefix %q", tc.name, logLine, "run ./cmd/bq-otel-testbench ")
-				}
-				hasLoggedToken := func(tok string) bool {
-					return strings.Contains(logLine, " "+tok+" ") || strings.HasSuffix(logLine, " "+tok)
-				}
-				if !hasLoggedToken("-json-out=" + jsonOut) {
-					t.Errorf("%s go_calls.log = %q, want arg %q", tc.name, logLine, "-json-out="+jsonOut)
-				}
-				for _, wantArg := range tc.args {
-					if !hasLoggedToken(wantArg) {
-						t.Errorf("%s go_calls.log = %q, want forwarded flag %q", tc.name, logLine, wantArg)
-					}
+				args := readLoggedArgs(t, logPath)
+				if verifyErr := verifyGoTestbenchCallArgs(args, jsonOut, tc.args...); verifyErr != nil {
+					t.Errorf("%s %v", tc.name, verifyErr)
 				}
 				gotBytes, readErr := os.ReadFile(jsonOut)
 				if readErr != nil {
@@ -867,6 +866,37 @@ printf '\n' >> %q
 					t.Errorf("%s existing SOAK_JSON_OUT modified: got %q, want %q", tc.name, string(gotBytes), keptReport)
 				}
 			})
+		}
+	})
+
+	t.Run("mutated_joined_testbench_args_fails_closed", func(t *testing.T) {
+		rawScriptBytes, err := os.ReadFile(scriptPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const targetCall = `go run ./cmd/bq-otel-testbench "${TESTBENCH_ARGS[@]}" ${1+"$@"}`
+		const mutatedCall = `go run ./cmd/bq-otel-testbench "${TESTBENCH_ARGS[*]}" ${1+"$@"}`
+		rawScript := string(rawScriptBytes)
+		if !strings.Contains(rawScript, targetCall) {
+			t.Fatalf("%s missing expected invocation %q", soakScriptRelPath, targetCall)
+		}
+		mutatedScript := strings.Replace(rawScript, targetCall, mutatedCall, 1)
+
+		tmp := t.TempDir()
+		mutatedPath := filepath.Join(tmp, "run_collector_soak.sh")
+		if err := os.WriteFile(mutatedPath, []byte(mutatedScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		jsonOut := filepath.Join(tmp, "soak.json")
+		env, logPath := makeStubEnv(t, map[string]string{
+			"SOAK_JSON_OUT": jsonOut,
+		})
+		if out, runErr := runBoundedSoakBash(t, env, mutatedPath, "--help"); runErr != nil {
+			t.Fatalf("mutated wrapper failed before stub: %v\n%s", runErr, out)
+		}
+		args := readLoggedArgs(t, logPath)
+		if verifyErr := verifyGoTestbenchCallArgs(args, jsonOut, "--help"); verifyErr == nil {
+			t.Fatalf("verifyGoTestbenchCallArgs(%q, %q, \"--help\") = nil, want error for joined TESTBENCH_ARGS[*]", args, jsonOut)
 		}
 	})
 
@@ -887,7 +917,7 @@ printf '\n' >> %q
 			t.Fatal(err)
 		}
 		goStub := filepath.Join(binDir, "go")
-		stubScript := fmt.Sprintf("#!/usr/bin/env bash\nset -euo pipefail\nprintf 'CALL: %%s\\n' \"$*\" >> %q\n", logPath)
+		stubScript := "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\0' \"$@\" >> \"${GO_STUB_LOG}\"\n"
 		if err := os.WriteFile(goStub, []byte(stubScript), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -895,16 +925,14 @@ printf '\n' >> %q
 			"PATH=" + binDir,
 			"COLLECTOR_BIN=" + fakeBin,
 			"REBUILD_COLLECTOR=0",
+			"GO_STUB_LOG=" + logPath,
 		}
 		if out, err := runBoundedSoakBash(t, baseEnv, scriptPath); err != nil {
 			t.Fatalf("expected default run_collector_soak.sh to succeed without python3 in PATH, got %v:\n%s", err, out)
 		}
-		gotBytes, err := os.ReadFile(logPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(string(gotBytes), "-duration=65s") {
-			t.Errorf("stub go invocation missing -duration=65s:\n%s", string(gotBytes))
+		args := readLoggedArgs(t, logPath)
+		if err := verifyGoTestbenchCallArgs(args, "", "-duration=65s"); err != nil {
+			t.Errorf("stub go invocation invalid argv: %v", err)
 		}
 
 		for _, badDur := range []string{"59s", "0m", "-60s", "1d"} {
@@ -2522,7 +2550,17 @@ func TestCollectorSoakWorkflowCheckConfigBudgetContract(t *testing.T) {
 			},
 			{
 				name:        "heredoc_precedence_over_equals_rejected",
-				replacement: "printf 'note<<configured=true\\nhello\\nconfigured=true\\n' >> \"$GITHUB_OUTPUT\"",
+				replacement: "printf 'note<<configured=true\\nnote=hello\\nconfigured=true\\n' >> \"$GITHUB_OUTPUT\"",
+				wantAccept:  false,
+			},
+			{
+				name:        "empty_key_equals_rejected",
+				replacement: "echo \"=ignored\" >> \"$GITHUB_OUTPUT\"\n  echo \"configured=true\" >> \"$GITHUB_OUTPUT\"",
+				wantAccept:  false,
+			},
+			{
+				name:        "empty_key_heredoc_rejected",
+				replacement: "printf '<<EOF\\nhello\\nEOF\\n' >> \"$GITHUB_OUTPUT\"\n  echo \"configured=true\" >> \"$GITHUB_OUTPUT\"",
 				wantAccept:  false,
 			},
 		} {
@@ -2565,6 +2603,9 @@ func verifyGitHubOutputConfiguredTrue(ghOut string) error {
 		switch {
 		case hdIdx >= 0 && (eqIdx < 0 || hdIdx < eqIdx):
 			key = line[:hdIdx]
+			if key == "" {
+				return fmt.Errorf("empty output key in GITHUB_OUTPUT line %q", line)
+			}
 			delim := line[hdIdx+2:]
 			if delim == "" {
 				return fmt.Errorf("empty heredoc delimiter in GITHUB_OUTPUT line %q", line)
@@ -2584,6 +2625,9 @@ func verifyGitHubOutputConfiguredTrue(ghOut string) error {
 			val = strings.Join(body, "\n")
 		case eqIdx >= 0:
 			key = line[:eqIdx]
+			if key == "" {
+				return fmt.Errorf("empty output key in GITHUB_OUTPUT line %q", line)
+			}
 			val = line[eqIdx+1:]
 		default:
 			return fmt.Errorf("malformed GITHUB_OUTPUT line %q in %q", line, ghOut)
