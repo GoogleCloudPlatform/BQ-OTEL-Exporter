@@ -76,7 +76,7 @@ jobs:
               "m": 60.0,
               "h": 3600.0,
           }
-          token_re = r'(?:\d+(?:\.\d*)?|\.\d+)(?:ns|us|µs|μs|ms|s|m|h)'
+          token_re = r'(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:ns|us|µs|μs|ms|s|m|h)'
           if not re.fullmatch(f'(?:{token_re})+', raw_dur):
               print(
                   f"::error::Invalid soak duration {raw_dur!r}: must be a positive Go duration >= 60s (e.g. 60s, 15m, 1h5m).",
@@ -85,7 +85,7 @@ jobs:
               sys.exit(2)
 
           dur_s = 0.0
-          for num_str, unit in re.findall(r'(\d+(?:\.\d*)?|\.\d+)(ns|us|µs|μs|ms|s|m|h)', raw_dur):
+          for num_str, unit in re.findall(r'([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h)', raw_dur):
               dur_s += float(num_str) * unit_s[unit]
           if not math.isfinite(dur_s) or dur_s < 60.0:
               print(
@@ -120,8 +120,26 @@ jobs:
               print(f"::error::signals={raw_sigs!r} must list at least one signal.", file=sys.stderr)
               sys.exit(2)
 
-          timeout_min = int(os.environ["SOAK_JOB_TIMEOUT_MINUTES"])
+          raw_timeout_min = os.environ.get("SOAK_JOB_TIMEOUT_MINUTES", "")
+          if (
+              not raw_timeout_min
+              or raw_timeout_min != raw_timeout_min.strip()
+              or any(ch.isspace() for ch in raw_timeout_min)
+              or not re.fullmatch(r'(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)', raw_timeout_min)
+          ):
+              print(
+                  f"::error::Invalid SOAK_JOB_TIMEOUT_MINUTES {raw_timeout_min!r}: must be a positive number of minutes.",
+                  file=sys.stderr,
+              )
+              sys.exit(2)
+          timeout_min = float(raw_timeout_min)
           headroom_s = 900.0
+          if not math.isfinite(timeout_min) or timeout_min * 60.0 <= headroom_s:
+              print(
+                  f"::error::Invalid SOAK_JOB_TIMEOUT_MINUTES {raw_timeout_min!r}: must exceed 15m setup/build/drain headroom.",
+                  file=sys.stderr,
+              )
+              sys.exit(2)
           budget_s = timeout_min * 60.0 - headroom_s
           warmup_s = min(max(dur_s / 10.0, 0.1), 5.0)
           total_s = len(clean_sigs) * (dur_s + warmup_s)
