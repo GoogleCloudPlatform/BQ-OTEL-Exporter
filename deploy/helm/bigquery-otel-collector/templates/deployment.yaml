@@ -3,6 +3,7 @@
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
 {{- $autoscaling := .Values.autoscaling | default dict -}}
 {{- $healthCheck := .Values.healthCheck | default dict -}}
+{{- $healthEnabled := eq (include "bigquery-otel-collector.healthCheckEnabled" .) "true" -}}
 {{- $metricsEnabled := eq (include "bigquery-otel-collector.metricsEnabled" .) "true" -}}
 {{- $metricsPort := include "bigquery-otel-collector.metricsPort" . -}}
 {{- if and $persistence.enabled $persistentQueue.enabled -}}
@@ -89,12 +90,12 @@ spec:
               containerPort: {{ $metricsPort }}
               protocol: TCP
             {{- end }}
-            {{- if $healthCheck.enabled }}
+            {{- if $healthEnabled }}
             - name: health
               containerPort: {{ $healthCheck.port }}
               protocol: TCP
             {{- end }}
-          {{- if $healthCheck.enabled }}
+          {{- if $healthEnabled }}
           startupProbe:
             httpGet:
               path: /
