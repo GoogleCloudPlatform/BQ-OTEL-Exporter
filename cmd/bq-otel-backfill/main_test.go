@@ -742,4 +742,37 @@ func TestEnterpriseAuthAndEndpointFlags(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("bigquery-endpoint with URL path exits 2 before GCS auth setup", func(t *testing.T) {
+		const secretSentinel = "BACKFILL_ENDPOINT_PATH_SECRET_9911"
+		// Point ambient ADC at a nonexistent path and trap storageClientOptions
+		// so storage auth errors cannot mask the invalid flag or run first.
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "missing-adc.json"))
+
+		origStorage := storageClientOptions
+		storageCalled := false
+		storageClientOptions = func() []option.ClientOption {
+			storageCalled = true
+			return nil
+		}
+		t.Cleanup(func() { storageClientOptions = origStorage })
+
+		for _, ep := range []string{
+			"https://proxy.example.com/v1",
+			"https://proxy.example.com/bigquery/v2/",
+			"http://127.0.0.1:8080/prefix",
+			"https://proxy.example.com/prefix/" + secretSentinel,
+		} {
+			code, stdout, stderr := runCommand(t, withRequired("-bigquery-endpoint="+ep)...)
+			if code != 2 || stdout != "" || !strings.Contains(stderr, "must not include a URL path") {
+				t.Errorf("endpoint=%q: exit %d, stdout %q, stderr %q; want exit 2 with URL path error", ep, code, stdout, stderr)
+			}
+			if strings.Contains(stderr, secretSentinel) {
+				t.Fatalf("endpoint=%q: stderr leaked secret sentinel: %q", ep, stderr)
+			}
+			if storageCalled {
+				t.Fatalf("endpoint=%q: storageClientOptions was invoked before write endpoint validation", ep)
+			}
+		}
+	})
 }
