@@ -57,22 +57,40 @@ type promAlertHelperSpec struct {
 	attrs   []string
 }
 
+type promAlertSelectorScope struct {
+	start         int
+	end           int
+	allowedLabels map[string]bool
+}
+
+type promAlertByScope struct {
+	clauseText string
+	bodyStart  int
+	bodyEnd    int
+}
+
 var (
-	promAlertDurationRE       = regexp.MustCompile(`^(?:[0-9]+(?:ms|s|m|h|d|w|y))+$`)
-	promAlertZeroDurRE        = regexp.MustCompile(`^(?:0+(?:ms|s|m|h|d|w|y))+$`)
-	promAlertNameRE           = regexp.MustCompile(`^BigQueryExporter[A-Z][A-Za-z0-9]+$`)
-	promAlertSelectorRE       = regexp.MustCompile(`\{__name__=~"([^"]*)"((?:, *[a-z_]+(?:=|=~|!=|!~)"[^"]*")*)\}`)
-	promAlertMatcherRE        = regexp.MustCompile(`, *([a-z_]+)(=|=~|!=|!~)"([^"]*)"`)
-	promAlertOptGroupRE       = regexp.MustCompile(`\(_[a-z]+\)\?`)
-	promAlertByClauseRE       = regexp.MustCompile(`\bby *\(([a-z_, ]*)\)`)
-	promAlertOnClauseRE       = regexp.MustCompile(`\bon *\(([a-z_, ]*)\)`)
-	promAlertIgnoringClauseRE = regexp.MustCompile(`\bignoring *\(([a-z_, ]*)\)`)
-	promAlertTmplLabelRE      = regexp.MustCompile(`\{\{ *\$labels\.([a-z_]+) *\}\}`)
-	promAlertTmplBlockRE      = regexp.MustCompile(`\{\{[^{}]*\}\}`)
-	promAlertOtelWordRE       = regexp.MustCompile(`\botelcol_[A-Za-z0-9_]+\b`)
-	promAlertRangeTailRE      = regexp.MustCompile(`^\[([0-9]+(?:ms|s|m|h|d|w|y))\]\)`)
-	promConfigKeyRowRE        = regexp.MustCompile("^\\| `([a-z0-9_.]+)` \\|")
-	promDottedConfigTokenRE   = regexp.MustCompile(`[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)+`)
+	promAlertDurationRE            = regexp.MustCompile(`^(?:[0-9]+(?:ms|s|m|h|d|w|y))+$`)
+	promAlertZeroDurRE             = regexp.MustCompile(`^(?:0+(?:ms|s|m|h|d|w|y))+$`)
+	promAlertNameRE                = regexp.MustCompile(`^BigQueryExporter[A-Z][A-Za-z0-9]+$`)
+	promAlertSelectorRE            = regexp.MustCompile(`\{__name__=~"([^"]*)"((?:, *[a-z_]+(?:=|=~|!=|!~)"[^"]*")*)\}`)
+	promAlertMatcherRE             = regexp.MustCompile(`, *([a-z_]+)(=|=~|!=|!~)"([^"]*)"`)
+	promAlertOptGroupRE            = regexp.MustCompile(`\(_[a-z]+\)\?`)
+	promAlertByKeywordRE           = regexp.MustCompile(`(?i)\bby\s*\(`)
+	promAlertOnClauseRE            = regexp.MustCompile(`(?i)\bon\s*\(([^)]*)\)`)
+	promAlertIgnoringClauseRE      = regexp.MustCompile(`(?i)\bignoring\s*\(([^)]*)\)`)
+	promAlertUnlessRE              = regexp.MustCompile(`(?i)\bunless\b`)
+	promAlertGtZeroEndRE           = regexp.MustCompile(`>\s*0(?:\.0+)?\s*$`)
+	promAlertDisallowedUnqRE       = regexp.MustCompile(`(?i)\b(?:on|ignoring)\s*\(|\b(?:group_left|group_right|or|and|vector|scalar)\b|[+\-*/%^]`)
+	promAlertUnqRejectedShapeRE    = regexp.MustCompile(`^\s*(?i:sum\s+by)\s*\(\s*job\s*,\s*instance\s*,\s*reason\s*\)\s*\(\s*rate\s*\(\s*\{__name__=~"otelcol_exporter_bigquery_rejected_rows\(_total\)\?"\}\s*\[\s*5m\s*\]\s*\)\s*\)\s*>\s*0(?:\.0+)?\s*$`)
+	promAlertUnqQuarantinedShapeRE = regexp.MustCompile(`^\s*(?i:sum\s+by)\s*\(\s*job\s*,\s*instance\s*,\s*reason\s*\)\s*\(\s*rate\s*\(\s*\{__name__=~"otelcol_exporter_bigquery_quarantined_rows\(_total\)\?"\}\s*\[\s*5m\s*\]\s*\)\s*\)\s*>\s*0(?:\.0+)?\s*$`)
+	promAlertTmplLabelRE           = regexp.MustCompile(`\{\{ *\$labels\.([a-z_]+) *\}\}`)
+	promAlertTmplBlockRE           = regexp.MustCompile(`\{\{[^{}]*\}\}`)
+	promAlertOtelWordRE            = regexp.MustCompile(`\botelcol_[A-Za-z0-9_]+\b`)
+	promAlertQuotedNameRE          = regexp.MustCompile("\\{\\s*[\"'\x60]")
+	promAlertRangeTailRE           = regexp.MustCompile(`^\[([0-9]+(?:ms|s|m|h|d|w|y))\]\)`)
+	promConfigKeyRowRE             = regexp.MustCompile("^\\| `([a-z0-9_.]+)` \\|")
+	promDottedConfigTokenRE        = regexp.MustCompile(`[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)+`)
 
 	// Allowlisted upstream OpenTelemetry Collector exporterhelper queue metrics.
 	promAlertAllowedHelperMetrics = map[string]promAlertHelperSpec{
@@ -126,27 +144,38 @@ var (
 
 func promAlertCheckBalanced(expr string) string {
 	var stack []byte
-	inString := false
+	var quote byte
 	escaped := false
+	inComment := false
 	for i := 0; i < len(expr); i++ {
 		c := expr[i]
-		if inString {
-			if escaped {
-				escaped = false
-				continue
+		if inComment {
+			if c == '\n' {
+				inComment = false
 			}
-			if c == '\\' {
-				escaped = true
-				continue
+			continue
+		}
+		if quote != 0 {
+			if quote != '`' {
+				if escaped {
+					escaped = false
+					continue
+				}
+				if c == '\\' {
+					escaped = true
+					continue
+				}
 			}
-			if c == '"' {
-				inString = false
+			if c == quote {
+				quote = 0
 			}
 			continue
 		}
 		switch c {
-		case '"':
-			inString = true
+		case '"', '\'', '`':
+			quote = c
+		case '#':
+			inComment = true
 		case '(', '[', '{':
 			stack = append(stack, c)
 		case ')', ']', '}':
@@ -165,13 +194,244 @@ func promAlertCheckBalanced(expr string) string {
 			stack = stack[:len(stack)-1]
 		}
 	}
-	if inString {
-		return "unterminated double-quoted string literal"
+	if quote != 0 {
+		return fmt.Sprintf("unterminated %c-quoted string literal", quote)
 	}
 	if len(stack) > 0 {
 		return fmt.Sprintf("unclosed %q in PromQL expression", stack[len(stack)-1])
 	}
 	return ""
+}
+
+func promAlertScanMask(expr string, blankStrings bool) string {
+	buf := []byte(expr)
+	var quote byte
+	escaped := false
+	inComment := false
+	for i := 0; i < len(buf); i++ {
+		c := buf[i]
+		if inComment {
+			if c == '\n' {
+				inComment = false
+			} else {
+				buf[i] = ' '
+			}
+			continue
+		}
+		if quote != 0 {
+			if quote != '`' {
+				if escaped {
+					escaped = false
+					if blankStrings {
+						buf[i] = ' '
+					}
+					continue
+				}
+				if c == '\\' {
+					escaped = true
+					if blankStrings {
+						buf[i] = ' '
+					}
+					continue
+				}
+			}
+			if c == quote {
+				quote = 0
+				continue
+			}
+			if blankStrings {
+				buf[i] = ' '
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'', '`':
+			quote = c
+		case '#':
+			inComment = true
+			buf[i] = ' '
+		}
+	}
+	return string(buf)
+}
+
+func promAlertMaskStringsAndComments(expr string) string {
+	return promAlertScanMask(expr, true)
+}
+
+func promAlertStripComments(expr string) string {
+	return promAlertScanMask(expr, false)
+}
+
+func promAlertMatchForwardParen(masked string, openIdx int) int {
+	if openIdx < 0 || openIdx >= len(masked) || masked[openIdx] != '(' {
+		return -1
+	}
+	depth := 0
+	for i := openIdx; i < len(masked); i++ {
+		switch masked[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func promAlertMatchBackwardParen(masked string, closeIdx int) int {
+	if closeIdx < 0 || closeIdx >= len(masked) || masked[closeIdx] != ')' {
+		return -1
+	}
+	depth := 0
+	for i := closeIdx; i >= 0; i-- {
+		switch masked[i] {
+		case ')':
+			depth++
+		case '(':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func promAlertStripOuterParens(expr, masked string) (string, string) {
+	for {
+		trimStart := 0
+		for trimStart < len(masked) && (masked[trimStart] == ' ' || masked[trimStart] == '\t' || masked[trimStart] == '\n' || masked[trimStart] == '\r') {
+			trimStart++
+		}
+		trimEnd := len(masked)
+		for trimEnd > trimStart && (masked[trimEnd-1] == ' ' || masked[trimEnd-1] == '\t' || masked[trimEnd-1] == '\n' || masked[trimEnd-1] == '\r') {
+			trimEnd--
+		}
+		expr = expr[trimStart:trimEnd]
+		masked = masked[trimStart:trimEnd]
+		if len(masked) < 2 || masked[0] != '(' || masked[len(masked)-1] != ')' {
+			return expr, masked
+		}
+		if promAlertMatchForwardParen(masked, 0) != len(masked)-1 {
+			return expr, masked
+		}
+		expr = expr[1 : len(expr)-1]
+		masked = masked[1 : len(masked)-1]
+	}
+}
+
+func promAlertParenDepthAt(masked string, idx int) int {
+	depth := 0
+	for i := 0; i < idx && i < len(masked); i++ {
+		switch masked[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		}
+	}
+	return depth
+}
+
+func promAlertFindByScopes(masked string) []promAlertByScope {
+	matches := promAlertByKeywordRE.FindAllStringIndex(masked, -1)
+	scopes := make([]promAlertByScope, 0, len(matches))
+	for _, m := range matches {
+		kwStart := m[0]
+		listOpen := m[1] - 1
+		listClose := promAlertMatchForwardParen(masked, listOpen)
+		if listClose < 0 {
+			continue
+		}
+		sc := promAlertByScope{
+			clauseText: masked[listOpen+1 : listClose],
+			bodyStart:  -1,
+			bodyEnd:    -1,
+		}
+		after := listClose + 1
+		for after < len(masked) && (masked[after] == ' ' || masked[after] == '\t' || masked[after] == '\n' || masked[after] == '\r') {
+			after++
+		}
+		if after < len(masked) && masked[after] == '(' {
+			if bodyClose := promAlertMatchForwardParen(masked, after); bodyClose >= 0 {
+				sc.bodyStart = after
+				sc.bodyEnd = bodyClose + 1
+			}
+		} else {
+			before := kwStart - 1
+			for before >= 0 && (masked[before] == ' ' || masked[before] == '\t' || masked[before] == '\n' || masked[before] == '\r') {
+				before--
+			}
+			if before >= 0 && masked[before] == ')' {
+				if bodyOpen := promAlertMatchBackwardParen(masked, before); bodyOpen >= 0 {
+					sc.bodyStart = bodyOpen
+					sc.bodyEnd = before + 1
+				}
+			}
+		}
+		scopes = append(scopes, sc)
+	}
+	return scopes
+}
+
+func promAlertSelectorNames(expr string) []string {
+	matches := promAlertSelectorRE.FindAllStringSubmatch(expr, -1)
+	names := make([]string, 0, len(matches))
+	for _, m := range matches {
+		names = append(names, strings.TrimSuffix(promAlertOptGroupRE.ReplaceAllString(m[1], ""), "_bucket"))
+	}
+	return names
+}
+
+func promAlertValidateUnquarantinedRule(r promAlertRule) []string {
+	var problems []string
+	prefix := fmt.Sprintf("%s: alert %s", promAlertsRulePath, r.Alert)
+	if r.For != "5m" {
+		problems = append(problems, fmt.Sprintf("%s: must use for: 5m (got %q)", prefix, r.For))
+	}
+
+	masked := promAlertMaskStringsAndComments(r.Expr)
+	if promAlertDisallowedUnqRE.MatchString(masked) {
+		problems = append(problems, fmt.Sprintf("%s: must not use vector matching, arithmetic, or set overrides in unquarantined rejection rule", prefix))
+	}
+
+	normExpr, normMasked := promAlertStripOuterParens(r.Expr, masked)
+	unlessLocs := promAlertUnlessRE.FindAllStringIndex(normMasked, -1)
+	if len(unlessLocs) != 1 || promAlertParenDepthAt(normMasked, unlessLocs[0][0]) != 0 {
+		return append(problems, fmt.Sprintf("%s: must gate rejected_rows with a single top-level \"unless\" on quarantined_rows > 0", prefix))
+	}
+
+	lhs, lhsMasked := promAlertStripOuterParens(normExpr[:unlessLocs[0][0]], normMasked[:unlessLocs[0][0]])
+	rhs, rhsMasked := promAlertStripOuterParens(normExpr[unlessLocs[0][1]:], normMasked[unlessLocs[0][1]:])
+
+	lhsMetrics := promAlertSelectorNames(lhs)
+	rhsMetrics := promAlertSelectorNames(rhs)
+
+	if len(lhsMetrics) != 1 || lhsMetrics[0] != "otelcol_exporter_bigquery_rejected_rows" {
+		problems = append(problems, fmt.Sprintf("%s: left side of unless must select only otelcol_exporter_bigquery_rejected_rows (got %v)", prefix, lhsMetrics))
+	}
+	if !promAlertGtZeroEndRE.MatchString(lhsMasked) {
+		problems = append(problems, fmt.Sprintf("%s: rejected_rows branch must require > 0", prefix))
+	}
+	if !promAlertUnqRejectedShapeRE.MatchString(promAlertStripComments(lhs)) {
+		problems = append(problems, fmt.Sprintf("%s: rejected_rows branch must match sum by (job, instance, reason) (rate({__name__=~\"otelcol_exporter_bigquery_rejected_rows(_total)?\"}[5m])) > 0", prefix))
+	}
+
+	if len(rhsMetrics) != 1 || rhsMetrics[0] != "otelcol_exporter_bigquery_quarantined_rows" {
+		problems = append(problems, fmt.Sprintf("%s: right side of unless must select only otelcol_exporter_bigquery_quarantined_rows (got %v)", prefix, rhsMetrics))
+	}
+	if !promAlertGtZeroEndRE.MatchString(rhsMasked) {
+		problems = append(problems, fmt.Sprintf("%s: quarantined_rows unless branch must require > 0", prefix))
+	}
+	if !promAlertUnqQuarantinedShapeRE.MatchString(promAlertStripComments(rhs)) {
+		problems = append(problems, fmt.Sprintf("%s: quarantined_rows unless branch must match sum by (job, instance, reason) (rate({__name__=~\"otelcol_exporter_bigquery_quarantined_rows(_total)?\"}[5m])) > 0", prefix))
+	}
+
+	return problems
 }
 
 func promAlertValidateExpr(
@@ -196,24 +456,32 @@ func promAlertValidateExpr(
 		return append(problems, prefix+`: expr contains no {__name__=~"..."} metric selector`)
 	}
 
+	masked := promAlertMaskStringsAndComments(expr)
+
 	// Reject any bare otelcol_* identifier outside {__name__=~"..."} selectors so
 	// no rule can bypass selector suffix and attribute checks.
-	stripped := promAlertSelectorRE.ReplaceAllString(expr, "SEL")
+	stripped := promAlertSelectorRE.ReplaceAllString(masked, "SEL")
 	for _, bare := range promAlertOtelWordRE.FindAllString(stripped, -1) {
 		problems = append(problems, fmt.Sprintf("%s: bare metric identifier %q must use a {__name__=~\"...\"} selector", prefix, bare))
 	}
-
-	allowedGroupLabels := map[string]bool{
-		"job":      true,
-		"instance": true,
+	// Masking blanks quoted names, so also reject __name__ matchers and quoted
+	// metric names that promAlertSelectorRE did not recognize.
+	if strings.Contains(stripped, "__name__") || promAlertQuotedNameRE.MatchString(stripped) {
+		problems = append(problems, fmt.Sprintf("%s: metric selector must use the {__name__=~\"...\"} form", prefix))
 	}
-	allHelperMetrics := true
+
+	selectorScopes := make([]promAlertSelectorScope, 0, len(locs))
 
 	for _, loc := range locs {
 		pattern := expr[loc[2]:loc[3]]
 		matchers := expr[loc[4]:loc[5]]
 		baseName := strings.TrimSuffix(promAlertOptGroupRE.ReplaceAllString(pattern, ""), "_bucket")
 		seenMetrics[baseName] = true
+
+		selAllowed := map[string]bool{
+			"job":      true,
+			"instance": true,
+		}
 
 		var kind string
 		var wantPattern string
@@ -222,37 +490,43 @@ func promAlertValidateExpr(
 
 		switch {
 		case strings.HasPrefix(baseName, testsupport.PromMetricPrefix):
-			allHelperMetrics = false
 			m, ok := md.Telemetry.Metrics[baseName]
 			if !ok {
 				problems = append(problems, fmt.Sprintf("%s: references undeclared BigQuery exporter metric %q (absent from metadata.yaml)", prefix, baseName))
+				selectorScopes = append(selectorScopes, promAlertSelectorScope{start: loc[0], end: loc[1], allowedLabels: selAllowed})
 				continue
 			}
 			kind = m.kind()
 			wantPattern = m.promPattern(baseName)
 			declaredAttrs = m.Attributes
 			if kind == "histogram" {
-				allowedGroupLabels["le"] = true
+				selAllowed["le"] = true
 			}
 		default:
 			spec, ok := promAlertAllowedHelperMetrics[baseName]
 			if !ok {
-				allHelperMetrics = false
 				problems = append(problems, fmt.Sprintf("%s: references unallowlisted metric %q", prefix, baseName))
+				selectorScopes = append(selectorScopes, promAlertSelectorScope{start: loc[0], end: loc[1], allowedLabels: selAllowed})
 				continue
 			}
 			isHelperMetric = true
 			kind = spec.kind
 			wantPattern = spec.pattern
 			declaredAttrs = spec.attrs
+			selAllowed["exporter"] = true
 		}
 
 		if pattern != wantPattern {
 			problems = append(problems, fmt.Sprintf("%s: selector pattern %q for %s must be %q", prefix, pattern, baseName, wantPattern))
 		}
 		for _, a := range declaredAttrs {
-			allowedGroupLabels[a] = true
+			selAllowed[a] = true
 		}
+		selectorScopes = append(selectorScopes, promAlertSelectorScope{
+			start:         loc[0],
+			end:           loc[1],
+			allowedLabels: selAllowed,
+		})
 
 		hasExporterScope := false
 		for _, mm := range promAlertMatcherRE.FindAllStringSubmatch(matchers, -1) {
@@ -323,29 +597,38 @@ func promAlertValidateExpr(
 		}
 	}
 
-	if allHelperMetrics {
-		allowedGroupLabels["exporter"] = true
-	}
-
 	preservedLabels := map[string]bool{}
 	haveFirstBy := false
 	var firstByKey string
 	var firstByRaw string
-	hasVectorMatch := promAlertOnClauseRE.MatchString(stripped) || promAlertIgnoringClauseRE.MatchString(stripped)
-	byMatches := promAlertByClauseRE.FindAllStringSubmatch(stripped, -1)
-	if !hasVectorMatch && len(locs) > 1 && len(byMatches) != len(locs) {
-		problems = append(problems, fmt.Sprintf("%s: multi-selector expression has %d by (...) clauses for %d metric selectors without on/ignoring vector matching", prefix, len(byMatches), len(locs)))
+	hasVectorMatch := promAlertOnClauseRE.MatchString(masked) || promAlertIgnoringClauseRE.MatchString(masked)
+	byScopes := promAlertFindByScopes(masked)
+	if !hasVectorMatch && len(locs) > 1 && len(byScopes) != len(locs) {
+		problems = append(problems, fmt.Sprintf("%s: multi-selector expression has %d by (...) clauses for %d metric selectors without on/ignoring vector matching", prefix, len(byScopes), len(locs)))
 	}
-	for _, m := range byMatches {
+	for _, sc := range byScopes {
+		aggAllowed := map[string]bool{}
+		if sc.bodyStart >= 0 {
+			for _, sel := range selectorScopes {
+				if sel.start >= sc.bodyStart && sel.end <= sc.bodyEnd {
+					for k := range sel.allowedLabels {
+						aggAllowed[k] = true
+					}
+				}
+			}
+		} else {
+			problems = append(problems, fmt.Sprintf("%s: by (%s) has no aggregation operand", prefix, strings.TrimSpace(sc.clauseText)))
+		}
+
 		var clauseLabels []string
-		for _, raw := range strings.Split(m[1], ",") {
+		for _, raw := range strings.Split(sc.clauseText, ",") {
 			lbl := strings.TrimSpace(raw)
 			if lbl == "" {
 				continue
 			}
 			clauseLabels = append(clauseLabels, lbl)
 			preservedLabels[lbl] = true
-			if !allowedGroupLabels[lbl] {
+			if !aggAllowed[lbl] {
 				problems = append(problems, fmt.Sprintf("%s: groups by undeclared label %q", prefix, lbl))
 			}
 		}
@@ -355,15 +638,30 @@ func promAlertValidateExpr(
 		if !haveFirstBy {
 			haveFirstBy = true
 			firstByKey = byKey
-			firstByRaw = m[1]
+			firstByRaw = sc.clauseText
 		} else if !hasVectorMatch && byKey != firstByKey {
-			problems = append(problems, fmt.Sprintf("%s: inconsistent by (...) label sets (%q vs %q) without on/ignoring vector matching", prefix, firstByRaw, m[1]))
+			problems = append(problems, fmt.Sprintf("%s: inconsistent by (...) label sets (%q vs %q) without on/ignoring vector matching", prefix, firstByRaw, sc.clauseText))
 		}
 	}
-	for _, m := range promAlertOnClauseRE.FindAllStringSubmatch(stripped, -1) {
+	var onAllowedGroupLabels map[string]bool
+	for i, sel := range selectorScopes {
+		if i == 0 {
+			onAllowedGroupLabels = make(map[string]bool, len(sel.allowedLabels))
+			for k := range sel.allowedLabels {
+				onAllowedGroupLabels[k] = true
+			}
+			continue
+		}
+		for k := range onAllowedGroupLabels {
+			if !sel.allowedLabels[k] {
+				delete(onAllowedGroupLabels, k)
+			}
+		}
+	}
+	for _, m := range promAlertOnClauseRE.FindAllStringSubmatch(masked, -1) {
 		for _, raw := range strings.Split(m[1], ",") {
 			lbl := strings.TrimSpace(raw)
-			if lbl != "" && !allowedGroupLabels[lbl] {
+			if lbl != "" && !onAllowedGroupLabels[lbl] {
 				problems = append(problems, fmt.Sprintf("%s: joins on undeclared label %q", prefix, lbl))
 			}
 		}
@@ -554,9 +852,15 @@ func validatePrometheusAlerts(rulesYAML, alertsReadme, metadataYAML string, repo
 			}
 
 			problems = append(problems, promAlertValidateExpr(r.Alert, r.Expr, r.Annotations, md, seenMetrics)...)
+			if r.Alert == "BigQueryExporterUnquarantinedRowRejections" {
+				problems = append(problems, promAlertValidateUnquarantinedRule(r)...)
+			}
 		}
 	}
 
+	if !seenAlerts["BigQueryExporterUnquarantinedRowRejections"] {
+		problems = append(problems, fmt.Sprintf("%s: missing required alert BigQueryExporterUnquarantinedRowRejections", promAlertsRulePath))
+	}
 	for _, reqMetric := range promAlertRequiredMetrics {
 		if !seenMetrics[reqMetric] {
 			problems = append(problems, fmt.Sprintf("%s: no alert rule monitors required metric %s", promAlertsRulePath, reqMetric))
@@ -842,6 +1146,54 @@ func TestPrometheusAlertsConformanceRejectsMutations(t *testing.T) {
 			wantSubs: `expr contains no {__name__=~"..."} metric selector`,
 		},
 		{
+			name: "exact equality bogus selector alongside valid selector fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`{__name__=~"otelcol_exporter_bigquery_unresolved_results"}`,
+					`{__name__=~"otelcol_exporter_bigquery_unresolved_results"} + {__name__="otelcol_exporter_bigquery_bogus_metric_total"}`,
+					1,
+				)
+			},
+			wantSubs: "metric selector must use",
+		},
+		{
+			name: "space-padded __name__ selector inside multi-selector rule body fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`{__name__=~"otelcol_exporter_queue_capacity", exporter=~"bigquery(/.*)?"}`,
+					`{ __name__=~"otelcol_exporter_queue_capacity", exporter=~"bigquery(/.*)?"}`,
+					1,
+				)
+			},
+			wantSubs: "metric selector must use",
+		},
+		{
+			name: "Prometheus 3 quoted metric selector fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`{__name__=~"otelcol_exporter_bigquery_unresolved_results"}`,
+					`{__name__=~"otelcol_exporter_bigquery_unresolved_results"} + {"otelcol_exporter_bigquery_bogus_metric_total"}`,
+					1,
+				)
+			},
+			wantSubs: "metric selector must use",
+		},
+		{
+			name: "negated __name__ matcher or reordered __name__ selector fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`{__name__=~"otelcol_exporter_queue_capacity", exporter=~"bigquery(/.*)?"}`,
+					`{exporter=~"bigquery(/.*)?", __name__=~"otelcol_exporter_queue_capacity"}`,
+					1,
+				)
+			},
+			wantSubs: "metric selector must use",
+		},
+		{
 			name: "sentence-final undeclared dotted config key fails",
 			mutateRules: func(s string) string {
 				return strings.Replace(
@@ -889,6 +1241,481 @@ func TestPrometheusAlertsConformanceRejectsMutations(t *testing.T) {
 			},
 			wantSubs: "multi-selector expression has 1 by (...) clauses for 2 metric selectors",
 		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections reverting to rate subtraction and for: 2m fails",
+			mutateRules: func(s string) string {
+				oldRule := `        - alert: BigQueryExporterUnquarantinedRowRejections
+          expr: |-
+            (
+              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+              ) > 0
+            )
+            unless
+            (
+              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0
+            )
+          for: 5m`
+				revertedRule := `        - alert: BigQueryExporterUnquarantinedRowRejections
+          expr: |-
+            (
+              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+              )
+              -
+              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              )
+            ) > 0
+          for: 2m`
+				return strings.Replace(s, oldRule, revertedRule, 1)
+			},
+			wantSubs: `must gate rejected_rows with a single top-level "unless" on quarantined_rows > 0`,
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections without quarantined > 0 guard fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0`,
+					`              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              )`,
+					1,
+				)
+			},
+			wantSubs: "quarantined_rows unless branch must require > 0",
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections with for: 2m fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`            (
+              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0
+            )
+          for: 5m`,
+					`            (
+              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0
+            )
+          for: 2m`,
+					1,
+				)
+			},
+			wantSubs: `must use for: 5m (got "2m")`,
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections with > 0.5 on quarantined branch fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0`,
+					`              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0.5`,
+					1,
+				)
+			},
+			wantSubs: "quarantined_rows unless branch must require > 0",
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections with > 0.01 on rejected branch fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+              ) > 0`,
+					`              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+              ) > 0.01`,
+					1,
+				)
+			},
+			wantSubs: "rejected_rows branch must require > 0",
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections outer paren > 0 bypass fails",
+			mutateRules: func(s string) string {
+				oldBlock := `            (
+              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+              ) > 0
+            )
+            unless
+            (
+              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0
+            )`
+				bypassBlock := `            (
+              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+              ) > 0
+              unless
+              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              )
+            ) > 0`
+				return strings.Replace(s, oldBlock, bypassBlock, 1)
+			},
+			wantSubs: `must gate rejected_rows with a single top-level "unless" on quarantined_rows > 0`,
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections unless on(...) bypass fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					"\n            unless\n",
+					"\n            unless on(job, instance)\n",
+					1,
+				)
+			},
+			wantSubs: "must not use vector matching, arithmetic, or set overrides in unquarantined rejection rule",
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections unless ignoring(...) bypass fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					"\n            unless\n",
+					"\n            unless ignoring(reason)\n",
+					1,
+				)
+			},
+			wantSubs: "must not use vector matching, arithmetic, or set overrides in unquarantined rejection rule",
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections or vector(0) > 0 bypass fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0`,
+					`              (sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) or vector(0)) > 0`,
+					1,
+				)
+			},
+			wantSubs: "must not use vector matching, arithmetic, or set overrides in unquarantined rejection rule",
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections missing rejected > 0 guard fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+              ) > 0`,
+					`              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+              )`,
+					1,
+				)
+			},
+			wantSubs: "rejected_rows branch must require > 0",
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections extra metric on LHS fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+              ) > 0`,
+					`              (sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+              ) + sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+              )) > 0`,
+					1,
+				)
+			},
+			wantSubs: "left side of unless must select only otelcol_exporter_bigquery_rejected_rows",
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections swapped LHS and RHS metrics fails",
+			mutateRules: func(s string) string {
+				oldBlock := `            (
+              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+              ) > 0
+            )
+            unless
+            (
+              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0
+            )`
+				swappedBlock := `            (
+              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0
+            )
+            unless
+            (
+              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+              ) > 0
+            )`
+				return strings.Replace(s, oldBlock, swappedBlock, 1)
+			},
+			wantSubs: "left side of unless must select only otelcol_exporter_bigquery_rejected_rows",
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections spoofed unless in comment fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					"\n            unless\n",
+					"\n            # unless\n            -\n",
+					1,
+				)
+			},
+			wantSubs: `must gate rejected_rows with a single top-level "unless" on quarantined_rows > 0`,
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections RHS quarantine_failed_rows fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])`,
+					`rate({__name__=~"otelcol_exporter_bigquery_quarantine_failed_rows(_total)?"}[5m])`,
+					1,
+				)
+			},
+			wantSubs: "right side of unless must select only otelcol_exporter_bigquery_quarantined_rows",
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections extra metric on RHS fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0`,
+					`              (sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) + sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantine_failed_rows(_total)?"}[5m])
+              )) > 0`,
+					1,
+				)
+			},
+			wantSubs: "right side of unless must select only otelcol_exporter_bigquery_quarantined_rows",
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections second unless operator fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`            (
+              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0
+            )`,
+					`            (
+              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0
+            )
+            unless
+            (
+              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0
+            )`,
+					1,
+				)
+			},
+			wantSubs: `must gate rejected_rows with a single top-level "unless" on quarantined_rows > 0`,
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections vector(0) addition bypass fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0`,
+					`              (sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) + vector(0)) > 0`,
+					1,
+				)
+			},
+			wantSubs: "must not use vector matching, arithmetic, or set overrides in unquarantined rejection rule",
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections * 0 arithmetic bypass fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0`,
+					`              (sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) * 0) > 0`,
+					1,
+				)
+			},
+			wantSubs: "must not use vector matching, arithmetic, or set overrides in unquarantined rejection rule",
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections [1h] window drift fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])`,
+					`rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[1h])`,
+					1,
+				)
+			},
+			wantSubs: "quarantined_rows unless branch must match",
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections clamp_max(...,0) > 0 fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0`,
+					`              clamp_max(sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ), 0) > 0`,
+					1,
+				)
+			},
+			wantSubs: "quarantined_rows unless branch must match",
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections max_over_time(...[1d:5m]) fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0`,
+					`              max_over_time((sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0)[1d:5m]) > 0`,
+					1,
+				)
+			},
+			wantSubs: "quarantined_rows unless branch must match",
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections topk(1,...) fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+              ) > 0`,
+					`              topk(1, sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+              )) > 0`,
+					1,
+				)
+			},
+			wantSubs: "rejected_rows branch must match",
+		},
+		{
+			name: "BigQueryExporterUnquarantinedRowRejections == 0 > 0 fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`              sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) > 0`,
+					`              (sum by (job, instance, reason) (
+                rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+              ) == 0) > 0`,
+					1,
+				)
+			},
+			wantSubs: "quarantined_rows unless branch must match",
+		},
+		{
+			name: "missing BigQueryExporterUnquarantinedRowRejections alert fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(s, "alert: BigQueryExporterUnquarantinedRowRejections", "alert: BigQueryExporterOtherRejectionAlert", 1)
+			},
+			mutateReadme: func(s string) string {
+				return strings.Replace(s, "`BigQueryExporterUnquarantinedRowRejections`", "`BigQueryExporterOtherRejectionAlert`", 1)
+			},
+			wantSubs: "missing required alert BigQueryExporterUnquarantinedRowRejections",
+		},
+		{
+			name: "joined rule aggregating by label only on the other metric fails",
+			mutateRules: func(s string) string {
+				joinedRule := `
+        - alert: BigQueryExporterJoinedDistinctAttrProbe
+          expr: |-
+            (
+              sum by (job, instance, match_type) (
+                rate({__name__=~"otelcol_exporter_bigquery_redacted_values(_total)?"}[5m])
+              )
+              / on(job, instance)
+              sum by (job, instance, match_type) (
+                rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?"}[5m])
+              )
+            ) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Joined probe on {{ $labels.instance }} ({{ $labels.match_type }})"
+            description: "Collector {{ $labels.instance }} (job {{ $labels.job }}) joined match_type {{ $labels.match_type }}."
+            runbook_url: "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/README.md#internal-telemetry"`
+				return s + joinedRule
+			},
+			mutateReadme: func(s string) string {
+				return s + "\n- `BigQueryExporterJoinedDistinctAttrProbe`\n"
+			},
+			wantSubs: `groups by undeclared label "match_type"`,
+		},
+		{
+			name: "mixed helper and BigQuery rule joining on(exporter) fails",
+			mutateRules: func(s string) string {
+				joinedRule := `
+        - alert: BigQueryExporterMixedOnExporterProbe
+          expr: |-
+            (
+              max by (job, instance, exporter) ({__name__=~"otelcol_exporter_queue_size", exporter=~"bigquery(/.*)?"})
+              / on(job, instance, exporter)
+              sum by (job, instance) (
+                rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+              )
+            ) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Joined probe on {{ $labels.instance }} ({{ $labels.exporter }})"
+            description: "Collector {{ $labels.instance }} (job {{ $labels.job }}) exporter {{ $labels.exporter }}."
+            runbook_url: "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/README.md#internal-telemetry"`
+				return s + joinedRule
+			},
+			mutateReadme: func(s string) string {
+				return s + "\n- `BigQueryExporterMixedOnExporterProbe`\n"
+			},
+			wantSubs: `joins on undeclared label "exporter"`,
+		},
 	}
 
 	for _, tc := range cases {
@@ -910,6 +1737,294 @@ func TestPrometheusAlertsConformanceRejectsMutations(t *testing.T) {
 			problems := validatePrometheusAlerts(mutRules, mutReadme, metadataYAML, repoFiles)
 			if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, tc.wantSubs) }) {
 				t.Fatalf("expected problem containing %q, got %v", tc.wantSubs, problems)
+			}
+		})
+	}
+}
+
+func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
+	metadataYAML := testsupport.NormalizeEOL(testsupport.ReadRepoText(t, "metadata.yaml"))
+	md, err := dashDecodeMetadata(dashFileSet{"metadata.yaml": metadataYAML})
+	if err != nil {
+		t.Fatalf("dashDecodeMetadata: %v", err)
+	}
+
+	annotations := map[string]string{
+		"summary":     "Test alert on {{ $labels.instance }} ({{ $labels.job }})",
+		"description": "Collector {{ $labels.instance }} (job {{ $labels.job }})",
+	}
+
+	cases := []struct {
+		name        string
+		expr        string
+		annotations map[string]string
+		wantSub     string
+		forbidSub   string
+	}{
+		{
+			name: "valid cross-metric join where each aggregation uses only its own attributes",
+			expr: `(
+				sum by (job, instance, match_type) (
+					rate({__name__=~"otelcol_exporter_bigquery_redacted_values(_total)?"}[5m])
+				)
+				/ on(job, instance) group_left()
+				sum by (job, instance) (
+					rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?"}[5m])
+				)
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.instance }} ({{ $labels.match_type }})",
+				"description": "Collector {{ $labels.instance }} (job {{ $labels.job }})",
+			},
+		},
+		{
+			name: "valid postfix by where each aggregation uses only its own attributes",
+			expr: `(
+				sum(rate({__name__=~"otelcol_exporter_bigquery_redacted_values(_total)?"}[5m])) by (job, instance, match_type)
+				/ on(job, instance) group_left()
+				sum(rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?"}[5m])) by (job, instance)
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.instance }} ({{ $labels.match_type }})",
+				"description": "Collector {{ $labels.instance }} (job {{ $labels.job }})",
+			},
+		},
+		{
+			name: "valid mixed helper and BigQuery join where only helper metric groups by exporter",
+			expr: `(
+				max by (job, instance, exporter, data_type) ({__name__=~"otelcol_exporter_queue_size", exporter=~"bigquery(/.*)?"})
+				/ on(job, instance) group_left()
+				sum by (job, instance) (
+					rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+				)
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.instance }} ({{ $labels.exporter }}, {{ $labels.data_type }})",
+				"description": "Collector {{ $labels.instance }} (job {{ $labels.job }})",
+			},
+		},
+		{
+			name: "valid helper metric join on exporter",
+			expr: `(
+				max by (job, instance, exporter, data_type) ({__name__=~"otelcol_exporter_queue_size", exporter=~"bigquery(/.*)?"})
+				/ on(job, instance, exporter, data_type)
+				max by (job, instance, exporter, data_type) ({__name__=~"otelcol_exporter_queue_capacity", exporter=~"bigquery(/.*)?"})
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.instance }} ({{ $labels.exporter }}, {{ $labels.data_type }})",
+				"description": "Collector {{ $labels.instance }} (job {{ $labels.job }})",
+			},
+		},
+		{
+			name: "valid aggregation with comment inside by clause and string literal containing hash",
+			expr: `sum by (job, # ignore ) comment
+				instance, signal) (
+				label_replace(
+					rate({__name__=~"otelcol_exporter_bigquery_offload_dedup_hits(_total)?"}[5m]),
+					'tag', '# by (bogus)', 'signal', '(.*)'
+				)
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.instance }} ({{ $labels.signal }})",
+				"description": "Collector {{ $labels.instance }} (job {{ $labels.job }})",
+			},
+		},
+		{
+			name: "valid aggregation with double-quoted, single-quoted paren, backtick, and escaped quotes",
+			expr: `sum by (job, instance, signal) (
+				label_replace(
+					label_replace(
+						label_replace(
+							rate({__name__=~"otelcol_exporter_bigquery_offload_dedup_hits(_total)?"}[5m]),
+							"tag1", "by (bogus) \" escaped )", "signal", "(.*)"
+						),
+						'tag2', ')', 'signal', '(.*)'
+					),
+					` + "`tag3`" + `, ` + "`by (bogus) # not comment )`" + `, ` + "`signal`" + `, ` + "`(.*)`" + `
+				)
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.instance }} ({{ $labels.signal }})",
+				"description": "Collector {{ $labels.instance }} (job {{ $labels.job }})",
+			},
+		},
+		{
+			name:        "rejects detached by clause with no aggregation operand",
+			expr:        `rate({__name__=~"otelcol_exporter_bigquery_offload_errors(_total)?"}[5m]) > 0 + by (job)`,
+			annotations: annotations,
+			wantSub:     "has no aggregation operand",
+		},
+		{
+			name: "rejects prefix by using label only present on the other metric in a join",
+			expr: `(
+				sum by (job, instance, match_type) (
+					rate({__name__=~"otelcol_exporter_bigquery_redacted_values(_total)?"}[5m])
+				)
+				/ on(job, instance)
+				sum by (job, instance, match_type) (
+					rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?"}[5m])
+				)
+			) > 0`,
+			annotations: annotations,
+			wantSub:     `groups by undeclared label "match_type"`,
+		},
+		{
+			name: "rejects first operand grouping by label only present on second metric",
+			expr: `(
+				sum by (job, instance, class) (
+					rate({__name__=~"otelcol_exporter_bigquery_redacted_values(_total)?"}[5m])
+				)
+				/ on(job, instance)
+				sum by (job, instance, class) (
+					rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?"}[5m])
+				)
+			) > 0`,
+			annotations: annotations,
+			wantSub:     `groups by undeclared label "class"`,
+		},
+		{
+			name: "rejects uppercase BY using label only present on the other metric",
+			expr: `(
+				sum by (job, instance, match_type) (
+					rate({__name__=~"otelcol_exporter_bigquery_redacted_values(_total)?"}[5m])
+				)
+				/ ON(job, instance)
+				sum BY (job, instance, match_type) (
+					rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?"}[5m])
+				)
+			) > 0`,
+			annotations: annotations,
+			wantSub:     `groups by undeclared label "match_type"`,
+		},
+		{
+			name: "rejects postfix by using label only present on the other metric in a join",
+			expr: `(
+				sum(rate({__name__=~"otelcol_exporter_bigquery_redacted_values(_total)?"}[5m])) by (job, instance, match_type)
+				/ on(job, instance)
+				sum(rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?"}[5m])) by (job, instance, match_type)
+			) > 0`,
+			annotations: annotations,
+			wantSub:     `groups by undeclared label "match_type"`,
+			forbidSub:   "has no aggregation operand",
+		},
+		{
+			name: "rejects BigQuery metric grouping by exporter in mixed helper join",
+			expr: `(
+				max by (job, instance, exporter, data_type) ({__name__=~"otelcol_exporter_queue_size", exporter=~"bigquery(/.*)?"})
+				/ on(job, instance)
+				sum by (job, instance, exporter) (
+					rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+				)
+			) > 0`,
+			annotations: annotations,
+			wantSub:     `groups by undeclared label "exporter"`,
+		},
+		{
+			name: "rejects mixed helper and BigQuery join using on(..., exporter)",
+			expr: `(
+				max by (job, instance, exporter) ({__name__=~"otelcol_exporter_queue_size", exporter=~"bigquery(/.*)?"})
+				/ on(job, instance, exporter)
+				sum by (job, instance) (
+					rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+				)
+			) > 0`,
+			annotations: annotations,
+			wantSub:     `joins on undeclared label "exporter"`,
+		},
+		{
+			name: "rejects mixed helper and BigQuery join using uppercase ON(..., exporter)",
+			expr: `(
+				max by (job, instance, exporter) ({__name__=~"otelcol_exporter_queue_size", exporter=~"bigquery(/.*)?"})
+				/ ON(job, instance, exporter)
+				sum by (job, instance) (
+					rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+				)
+			) > 0`,
+			annotations: annotations,
+			wantSub:     `joins on undeclared label "exporter"`,
+		},
+		{
+			name:        "rejects negated __name__ matcher alongside valid selector",
+			expr:        `{__name__=~"otelcol_exporter_bigquery_unresolved_results"} + {__name__!~"otelcol_exporter_bigquery_bogus_metric_total"}`,
+			annotations: annotations,
+			wantSub:     "metric selector must use",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			seenMetrics := map[string]bool{}
+			problems := promAlertValidateExpr("BigQueryExporterSyntheticTest", tc.expr, tc.annotations, md, seenMetrics)
+			if tc.wantSub == "" {
+				if len(problems) != 0 {
+					t.Fatalf("expected no problems, got %v", problems)
+				}
+				return
+			}
+			if tc.forbidSub != "" && slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, tc.forbidSub) }) {
+				t.Fatalf("unexpected problem containing %q in %v", tc.forbidSub, problems)
+			}
+			if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, tc.wantSub) }) {
+				t.Fatalf("expected problem containing %q, got %v", tc.wantSub, problems)
+			}
+		})
+	}
+}
+
+func TestPrometheusAlertsUnquarantinedRejectionsContract(t *testing.T) {
+	lhs := `sum by (job, instance, reason) (
+		rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+	) > 0`
+	rhs := `sum by (job, instance, reason) (
+		rate({__name__=~"otelcol_exporter_bigquery_quarantined_rows(_total)?"}[5m])
+	) > 0`
+
+	cases := []struct {
+		name    string
+		expr    string
+		forDur  string
+		wantSub string
+	}{
+		{
+			name:   "valid fully wrapped outer parens ((LHS) unless (RHS))",
+			expr:   "((" + lhs + ") unless (" + rhs + "))",
+			forDur: "5m",
+		},
+		{
+			name:   "valid uppercase UNLESS with comments",
+			expr:   "((" + lhs + " # reject\n) UNLESS (" + rhs + " # quarantine\n))",
+			forDur: "5m",
+		},
+		{
+			name:    "rejects [1h] on LHS",
+			expr:    `sum by (job, instance, reason) (rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[1h])) > 0 unless (` + rhs + `)`,
+			forDur:  "5m",
+			wantSub: "rejected_rows branch must match",
+		},
+		{
+			name:    "rejects bare vector(0) on RHS",
+			expr:    `(` + lhs + `) unless vector(0)`,
+			forDur:  "5m",
+			wantSub: "must not use vector matching, arithmetic, or set overrides",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := promAlertRule{
+				Alert: "BigQueryExporterUnquarantinedRowRejections",
+				Expr:  tc.expr,
+				For:   tc.forDur,
+			}
+			problems := promAlertValidateUnquarantinedRule(r)
+			if tc.wantSub == "" {
+				if len(problems) != 0 {
+					t.Fatalf("expected no problems, got %v", problems)
+				}
+				return
+			}
+			if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, tc.wantSub) }) {
+				t.Fatalf("expected problem containing %q, got %v", tc.wantSub, problems)
 			}
 		})
 	}
