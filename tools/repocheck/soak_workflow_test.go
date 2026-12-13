@@ -132,6 +132,64 @@ func TestRunCollectorSoakScriptContract(t *testing.T) {
 		return nil
 	}
 
+	// hasGoFlag matches single- and double-dash Go flag forms
+	// (-name, --name, -name=..., --name=...).
+	hasGoFlag := func(args []string, name string) bool {
+		for _, arg := range args {
+			flagPart, _, _ := strings.Cut(arg, "=")
+			trimmed, ok := strings.CutPrefix(flagPart, "-")
+			if !ok {
+				continue
+			}
+			trimmed = strings.TrimPrefix(trimmed, "-")
+			if trimmed == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	verifyGenAIMixedArgs := func(args []string, jsonOut string) error {
+		if err := verifyGoTestbenchCallArgs(args, jsonOut); err != nil {
+			return fmt.Errorf("multisignal invocation invalid argv: %w", err)
+		}
+		for _, want := range []string{
+			"-collector-config=example/otel-collector-config.yml",
+			"-workload-profile=genai-mixed",
+			"-signals=traces,logs,metrics",
+			"-duration=90s",
+			"-json-out=" + jsonOut,
+		} {
+			if !slices.Contains(args[2:], want) {
+				return fmt.Errorf("multisignal invocation missing %q in %q", want, args)
+			}
+		}
+		if hasGoFlag(args[2:], "resource-attrs") {
+			return fmt.Errorf("genai-mixed invocation unexpectedly passed resource-attrs in %q", args)
+		}
+		return nil
+	}
+
+	verifyLiveEphemeralArgs := func(args []string) error {
+		if err := verifyGoTestbenchCallArgs(args, ""); err != nil {
+			return fmt.Errorf("live ephemeral invocation invalid argv: %w", err)
+		}
+		for _, want := range []string{
+			"-collector-allow-live",
+			"-project=my-live-proj",
+			"-ephemeral-dataset",
+			"-location=US",
+		} {
+			if !slices.Contains(args[2:], want) {
+				return fmt.Errorf("live ephemeral invocation missing %q in %q", want, args)
+			}
+		}
+		if hasGoFlag(args[2:], "dataset") {
+			return fmt.Errorf("live ephemeral invocation unexpectedly passed dataset in %q", args)
+		}
+		return nil
+	}
+
 	t.Run("zero_env_defaults_preserve_backward_compatible_bqfake_logs_soak", func(t *testing.T) {
 		env, logPath := makeStubEnv(t, nil)
 		if out, err := runBoundedSoakBash(t, env, scriptPath); err != nil {
@@ -155,9 +213,9 @@ func TestRunCollectorSoakScriptContract(t *testing.T) {
 				t.Errorf("default invocation missing %q in %q", want, args)
 			}
 		}
-		for _, forbidden := range []string{"-collector-allow-live", "-project=", "-dataset=", "-ephemeral-dataset"} {
-			if slices.ContainsFunc(args[2:], func(arg string) bool { return strings.Contains(arg, forbidden) }) {
-				t.Errorf("default bqfake invocation unexpectedly passed %q in %q", forbidden, args)
+		for _, forbidden := range []string{"collector-allow-live", "project", "dataset", "ephemeral-dataset"} {
+			if hasGoFlag(args[2:], forbidden) {
+				t.Errorf("default bqfake invocation unexpectedly passed -%s in %q", forbidden, args)
 			}
 		}
 	})
@@ -173,22 +231,8 @@ func TestRunCollectorSoakScriptContract(t *testing.T) {
 			t.Fatalf("multisignal run_collector_soak.sh failed: %v\n%s", err, out)
 		}
 		args := readLoggedArgs(t, logPath)
-		if err := verifyGoTestbenchCallArgs(args, jsonOut); err != nil {
-			t.Fatalf("multisignal invocation invalid argv: %v", err)
-		}
-		for _, want := range []string{
-			"-collector-config=example/otel-collector-config.yml",
-			"-workload-profile=genai-mixed",
-			"-signals=traces,logs,metrics",
-			"-duration=90s",
-			"-json-out=" + jsonOut,
-		} {
-			if !slices.Contains(args[2:], want) {
-				t.Errorf("multisignal invocation missing %q in %q", want, args)
-			}
-		}
-		if slices.ContainsFunc(args[2:], func(arg string) bool { return strings.HasPrefix(arg, "-resource-attrs=") }) {
-			t.Errorf("genai-mixed invocation unexpectedly passed -resource-attrs in %q", args)
+		if err := verifyGenAIMixedArgs(args, jsonOut); err != nil {
+			t.Error(err)
 		}
 	})
 
@@ -231,17 +275,139 @@ func TestRunCollectorSoakScriptContract(t *testing.T) {
 			t.Fatalf("live ephemeral run_collector_soak.sh failed: %v\n%s", err, out)
 		}
 		args := readLoggedArgs(t, logPath)
-		if err := verifyGoTestbenchCallArgs(args, ""); err != nil {
-			t.Fatalf("live ephemeral invocation invalid argv: %v", err)
+		if err := verifyLiveEphemeralArgs(args); err != nil {
+			t.Error(err)
 		}
-		for _, want := range []string{"-collector-allow-live", "-project=my-live-proj", "-ephemeral-dataset", "-location=US"} {
-			if !slices.Contains(args[2:], want) {
-				t.Errorf("live ephemeral invocation missing %q in %q", want, args)
+	})
+
+	t.Run("forbidden_double_dash_flags_fail_closed", func(t *testing.T) {
+		rawScriptBytes, err := os.ReadFile(scriptPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawScript := string(rawScriptBytes)
+
+		t.Run("ephemeral_double_dash_dataset_equals", func(t *testing.T) {
+			const target = `LIVE_ARGS+=("-ephemeral-dataset")`
+			const mutated = `LIVE_ARGS+=("-ephemeral-dataset" "--dataset=default_ds")`
+			if !strings.Contains(rawScript, target) {
+				t.Fatalf("%s missing %q", soakScriptRelPath, target)
 			}
-		}
-		if slices.ContainsFunc(args[2:], func(arg string) bool { return strings.HasPrefix(arg, "-dataset=") }) {
-			t.Errorf("live ephemeral invocation unexpectedly passed -dataset in %q", args)
-		}
+			tmp := t.TempDir()
+			mutatedPath := filepath.Join(tmp, "run_collector_soak.sh")
+			if err := os.WriteFile(mutatedPath, []byte(strings.Replace(rawScript, target, mutated, 1)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			env, logPath := makeStubEnv(t, map[string]string{
+				"SOAK_TARGET":            "live",
+				"SOAK_SIGNALS":           "traces,logs,metrics",
+				"BQ_PROJECT":             "my-live-proj",
+				"SOAK_EPHEMERAL_DATASET": "1",
+			})
+			if out, runErr := runBoundedSoakBash(t, env, mutatedPath); runErr != nil {
+				t.Fatalf("mutated wrapper failed: %v\n%s", runErr, out)
+			}
+			args := readLoggedArgs(t, logPath)
+			if err := verifyLiveEphemeralArgs(args); err == nil {
+				t.Fatalf("verifyLiveEphemeralArgs(%q) = nil, want error for --dataset=default_ds", args)
+			}
+		})
+
+		t.Run("ephemeral_double_dash_dataset_separate", func(t *testing.T) {
+			const target = `LIVE_ARGS+=("-ephemeral-dataset")`
+			const mutated = `LIVE_ARGS+=("-ephemeral-dataset" "--dataset" "default_ds")`
+			if !strings.Contains(rawScript, target) {
+				t.Fatalf("%s missing %q", soakScriptRelPath, target)
+			}
+			tmp := t.TempDir()
+			mutatedPath := filepath.Join(tmp, "run_collector_soak.sh")
+			if err := os.WriteFile(mutatedPath, []byte(strings.Replace(rawScript, target, mutated, 1)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			env, logPath := makeStubEnv(t, map[string]string{
+				"SOAK_TARGET":            "live",
+				"SOAK_SIGNALS":           "traces,logs,metrics",
+				"BQ_PROJECT":             "my-live-proj",
+				"SOAK_EPHEMERAL_DATASET": "1",
+			})
+			if out, runErr := runBoundedSoakBash(t, env, mutatedPath); runErr != nil {
+				t.Fatalf("mutated wrapper failed: %v\n%s", runErr, out)
+			}
+			args := readLoggedArgs(t, logPath)
+			if err := verifyLiveEphemeralArgs(args); err == nil {
+				t.Fatalf("verifyLiveEphemeralArgs(%q) = nil, want error for --dataset default_ds", args)
+			}
+		})
+
+		t.Run("genai_mixed_double_dash_resource_attrs_equals", func(t *testing.T) {
+			const target = `if [[ "${SOAK_WORKLOAD_PROFILE}" == "access-logs" || -n "${RESOURCE_ATTRS:-}" ]]; then`
+			const replacement = "TESTBENCH_ARGS+=(--resource-attrs=16)\n" + target
+			if !strings.Contains(rawScript, target) {
+				t.Fatalf("%s missing %q", soakScriptRelPath, target)
+			}
+			tmp := t.TempDir()
+			mutatedPath := filepath.Join(tmp, "run_collector_soak.sh")
+			if err := os.WriteFile(mutatedPath, []byte(strings.Replace(rawScript, target, replacement, 1)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			jsonOut := filepath.Join(tmp, "soak.json")
+			env, logPath := makeStubEnv(t, map[string]string{
+				"SOAK_SIGNALS":  "traces,logs,metrics",
+				"SOAK_DURATION": "90s",
+				"SOAK_JSON_OUT": jsonOut,
+			})
+			if out, runErr := runBoundedSoakBash(t, env, mutatedPath); runErr != nil {
+				t.Fatalf("mutated wrapper failed: %v\n%s", runErr, out)
+			}
+			args := readLoggedArgs(t, logPath)
+			if err := verifyGenAIMixedArgs(args, jsonOut); err == nil {
+				t.Fatalf("verifyGenAIMixedArgs(%q, %q) = nil, want error for --resource-attrs=16", args, jsonOut)
+			}
+		})
+
+		t.Run("genai_mixed_double_dash_resource_attrs_separate", func(t *testing.T) {
+			const target = `if [[ "${SOAK_WORKLOAD_PROFILE}" == "access-logs" || -n "${RESOURCE_ATTRS:-}" ]]; then`
+			const replacement = "TESTBENCH_ARGS+=(--resource-attrs 16)\n" + target
+			if !strings.Contains(rawScript, target) {
+				t.Fatalf("%s missing %q", soakScriptRelPath, target)
+			}
+			tmp := t.TempDir()
+			mutatedPath := filepath.Join(tmp, "run_collector_soak.sh")
+			if err := os.WriteFile(mutatedPath, []byte(strings.Replace(rawScript, target, replacement, 1)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			jsonOut := filepath.Join(tmp, "soak.json")
+			env, logPath := makeStubEnv(t, map[string]string{
+				"SOAK_SIGNALS":  "traces,logs,metrics",
+				"SOAK_DURATION": "90s",
+				"SOAK_JSON_OUT": jsonOut,
+			})
+			if out, runErr := runBoundedSoakBash(t, env, mutatedPath); runErr != nil {
+				t.Fatalf("mutated wrapper failed: %v\n%s", runErr, out)
+			}
+			args := readLoggedArgs(t, logPath)
+			if err := verifyGenAIMixedArgs(args, jsonOut); err == nil {
+				t.Fatalf("verifyGenAIMixedArgs(%q, %q) = nil, want error for --resource-attrs 16", args, jsonOut)
+			}
+		})
+
+		t.Run("flag_matcher_handles_single_double_dash_and_rejects_unrelated", func(t *testing.T) {
+			for _, flagArg := range []string{"-dataset", "--dataset", "-dataset=default_ds", "--dataset=default_ds"} {
+				if !hasGoFlag([]string{flagArg}, "dataset") {
+					t.Errorf("hasGoFlag([%q], \"dataset\") = false, want true", flagArg)
+				}
+			}
+			for _, flagArg := range []string{"-resource-attrs", "--resource-attrs", "-resource-attrs=16", "--resource-attrs=16"} {
+				if !hasGoFlag([]string{flagArg}, "resource-attrs") {
+					t.Errorf("hasGoFlag([%q], \"resource-attrs\") = false, want true", flagArg)
+				}
+			}
+			for _, nonMatch := range []string{"-ephemeral-dataset", "-json-out=/tmp/--dataset=default_ds.json", "---dataset=default_ds", "dataset=default_ds"} {
+				if hasGoFlag([]string{nonMatch}, "dataset") {
+					t.Errorf("hasGoFlag([%q], \"dataset\") = true, want false", nonMatch)
+				}
+			}
+		})
 	})
 
 	t.Run("invalid_env_combinations_fail_closed_before_running_go", func(t *testing.T) {
