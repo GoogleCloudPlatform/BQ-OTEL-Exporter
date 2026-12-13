@@ -7,7 +7,7 @@ release installed before it existed, upgraded with `helm upgrade
 --reuse-values`) or set to null then renders as empty instead of failing on a
 nil pointer. Helm v3.4.1 evaluates every argument of `and`/`or`, so a `hasKey`
 guard in front of a lookup in the same `and` does not protect it. receivers
-ports are resolved via _helpers.tpl (`default dict`), and
+ports are resolved via _helpers.tpl (missing/null defaults, non-map blocks fail closed), and
 persistentQueue.mountPath is read through .Values only behind the guard below.
 */ -}}
 {{- $bigquery := .Values.bigquery | default dict -}}
@@ -60,10 +60,10 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: {{ .Release.Name }}-config
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     app.kubernetes.io/name: bigquery-otel-collector
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
 data:
   config.yml: |
     receivers:

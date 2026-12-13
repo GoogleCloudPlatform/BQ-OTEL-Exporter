@@ -150,6 +150,22 @@ jobs:
             # Legacy digit-leading release names pinned to themselves are valid DNS-1123 pins.
             "$helm_bin" template 1-prod deploy/helm/bigquery-otel-collector --set persistentQueue.enabled=true \
               --set persistentQueue.serviceName=1-prod > /dev/null
+            # Numeric and scientific-notation release names stay quoted YAML strings.
+            for num_rel in 123 1e3; do
+              rendered_num=$("$helm_bin" template "$num_rel" deploy/helm/bigquery-otel-collector \
+                --set persistentQueue.enabled=true \
+                --set-string "persistentQueue.serviceName=$num_rel")
+              for want_quoted in "name: \"$num_rel\"" "serviceName: \"$num_rel\"" "app.kubernetes.io/instance: \"$num_rel\""; do
+                if ! grep -qF -- "$want_quoted" <<<"$rendered_num"; then
+                  echo "helm template $num_rel did not quote scalar ($want_quoted):"
+                  echo "$rendered_num"
+                  exit 1
+                fi
+              done
+            done
+            # Missing or null receiver blocks fall back to default ports.
+            "$helm_bin" template bq-otel deploy/helm/bigquery-otel-collector --set receivers=null > /dev/null
+            "$helm_bin" template bq-otel deploy/helm/bigquery-otel-collector --set receivers.grpc=null --set receivers.http=null > /dev/null
             # null scaleDown.selectPolicy is treated as unset across stateless and StatefulSet charts.
             "$helm_bin" template bq-otel deploy/helm/bigquery-otel-collector --set autoscaling.enabled=true \
               --set autoscaling.behavior.scaleDown.selectPolicy=null > /dev/null
@@ -202,6 +218,16 @@ jobs:
               deploy/helm/bigquery-otel-collector --set-string receivers.http.port=04318
             expect_render_failure "$helm_bin" 'without leading zeros' \
               deploy/helm/bigquery-otel-collector --set-string healthCheck.port=013133
+            expect_render_failure "$helm_bin" 'not a base-10 integer' \
+              deploy/helm/bigquery-otel-collector --set-string receivers.grpc.port=abc
+            expect_render_failure "$helm_bin" 'not a base-10 integer' \
+              deploy/helm/bigquery-otel-collector --set-string 'healthCheck.port=<nil>'
+            expect_render_failure "$helm_bin" 'receivers must be a mapping' \
+              deploy/helm/bigquery-otel-collector --set receivers=false
+            expect_render_failure "$helm_bin" 'receivers.grpc must be a mapping' \
+              deploy/helm/bigquery-otel-collector --set receivers.grpc=false
+            expect_render_failure "$helm_bin" 'receivers.http must be a mapping' \
+              deploy/helm/bigquery-otel-collector --set receivers.http=false
             expect_render_failure "$helm_bin" 'must be a boolean' \
               deploy/helm/bigquery-otel-collector --set-string healthCheck.enabled=no
             expect_render_failure "$helm_bin" 'must be a boolean' \

@@ -74,9 +74,13 @@ and fails closed on malformed values including literal "<nil>" strings.
 {{- if ne (printf "%T" $block.port) "<nil>" -}}
 {{- $raw := trim (printf "%v" $block.port) -}}
 {{- if ne $raw "" -}}
-{{- if not (regexMatch "^-?(0|[1-9][0-9]*)$" $raw) -}}
+{{- if regexMatch "^-?0[0-9]+$" $raw -}}
 {{- if $enabled -}}
 {{- fail (printf "%s (%q) must be a base-10 integer TCP port between 1 and 65535 without leading zeros" $name $raw) -}}
+{{- end -}}
+{{- else if not (regexMatch "^-?(0|[1-9][0-9]*)$" $raw) -}}
+{{- if $enabled -}}
+{{- fail (printf "%s (%q) is not a base-10 integer TCP port between 1 and 65535" $name $raw) -}}
 {{- end -}}
 {{- else -}}
 {{- $port = int $raw -}}
@@ -93,21 +97,48 @@ and fails closed on malformed values including literal "<nil>" strings.
 {{- end -}}
 
 {{- /*
+Resolve and validate an OTLP receiver port (`receivers.<protocol>.port`).
+Missing or null `receivers` / `receivers.<protocol>` fall back to the default
+port, while explicit non-map values (such as `receivers.grpc=false`) fail
+closed instead of silently falling back via `default dict`.
+*/ -}}
+{{- define "bigquery-otel-collector.receiverPort" -}}
+{{- $root := .root -}}
+{{- $protocol := .protocol -}}
+{{- $defaultPort := .default -}}
+{{- $receivers := dict -}}
+{{- $rawReceivers := $root.Values.receivers -}}
+{{- if ne (printf "%T" $rawReceivers) "<nil>" -}}
+{{- if not (kindIs "map" $rawReceivers) -}}
+{{- fail (printf "receivers must be a mapping when set (got %T)" $rawReceivers) -}}
+{{- end -}}
+{{- $receivers = $rawReceivers -}}
+{{- end -}}
+{{- $block := dict -}}
+{{- if hasKey $receivers $protocol -}}
+{{- $rawBlock := index $receivers $protocol -}}
+{{- if ne (printf "%T" $rawBlock) "<nil>" -}}
+{{- if not (kindIs "map" $rawBlock) -}}
+{{- fail (printf "receivers.%s must be a mapping when set (got %T)" $protocol $rawBlock) -}}
+{{- end -}}
+{{- $block = $rawBlock -}}
+{{- end -}}
+{{- end -}}
+{{- include "bigquery-otel-collector.parseTCPPort" (dict "name" (printf "receivers.%s.port" $protocol) "block" $block "default" $defaultPort "enabled" true) -}}
+{{- end -}}
+
+{{- /*
 Resolve and validate the OTLP gRPC receiver TCP port (default 4317).
 */ -}}
 {{- define "bigquery-otel-collector.grpcPort" -}}
-{{- $receivers := .Values.receivers | default dict -}}
-{{- $grpc := $receivers.grpc | default dict -}}
-{{- include "bigquery-otel-collector.parseTCPPort" (dict "name" "receivers.grpc.port" "block" $grpc "default" 4317 "enabled" true) -}}
+{{- include "bigquery-otel-collector.receiverPort" (dict "root" . "protocol" "grpc" "default" 4317) -}}
 {{- end -}}
 
 {{- /*
 Resolve and validate the OTLP HTTP receiver TCP port (default 4318).
 */ -}}
 {{- define "bigquery-otel-collector.httpPort" -}}
-{{- $receivers := .Values.receivers | default dict -}}
-{{- $http := $receivers.http | default dict -}}
-{{- include "bigquery-otel-collector.parseTCPPort" (dict "name" "receivers.http.port" "block" $http "default" 4318 "enabled" true) -}}
+{{- include "bigquery-otel-collector.receiverPort" (dict "root" . "protocol" "http" "default" 4318) -}}
 {{- end -}}
 
 {{- /*

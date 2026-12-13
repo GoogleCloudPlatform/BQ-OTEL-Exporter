@@ -89,11 +89,11 @@ cannot protect the second lookup there.
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
-  name: {{ .Release.Name }}
-  namespace: {{ .Release.Namespace }}
+  name: {{ .Release.Name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     app.kubernetes.io/name: bigquery-otel-collector
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
@@ -102,7 +102,7 @@ spec:
     {{- else }}
     kind: Deployment
     {{- end }}
-    name: {{ .Release.Name }}
+    name: {{ .Release.Name | quote }}
   minReplicas: {{ $autoscaling.minReplicas }}
   maxReplicas: {{ $autoscaling.maxReplicas }}
   metrics:

@@ -180,10 +180,12 @@ persistentQueue:
   # Offline `helm template` pipelines (such as standard Argo CD) receive an
   # empty `lookup` result, so set this explicitly (for example "<release>") when
   # upgrading an existing v0.1.0/v0.2.0 StatefulSet release via `helm template`.
-  # New headless Services require a DNS-1035 label (starting with a lowercase
-  # letter); pinning equal to "<release>" creates no new headless Service and
-  # also accepts DNS-1123 release names (including digit-leading names like
-  # "1-prod").
+  # Explicit values distinct from "<release>" create a dedicated headless
+  # Service and are validated as DNS-1035 labels (starting with a lowercase
+  # letter). Leaving this empty on a digit-leading release (such as "1-prod")
+  # skips that check and still renders a "<release>-headless" Service. Pinning
+  # equal to "<release>" creates no new headless Service and accepts any valid
+  # DNS-1123 release name (including legacy digit-leading names like "1-prod").
   serviceName: ""
   storageClass: ""
   size: 1Gi
