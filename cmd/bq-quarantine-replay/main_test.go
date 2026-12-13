@@ -2163,14 +2163,23 @@ func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 		var stagedPath string
 
 		origCreate := createTempOutput
+		origClose := closeOutputFile
 		origRename := renameStagedOutput
 		origReopen := reopenOutputFile
 		t.Cleanup(func() {
 			createTempOutput = origCreate
+			closeOutputFile = origClose
 			renameStagedOutput = origRename
 			reopenOutputFile = origReopen
 		})
 
+		origCloseCalls := 0
+		closeOutputFile = func(f outputFile) error {
+			if f == origFile {
+				origCloseCalls++
+			}
+			return origClose(f)
+		}
 		createTempOutput = func(d, pattern string) (outputFile, error) {
 			tf, cerr := os.CreateTemp(d, pattern)
 			if cerr != nil {
@@ -2192,8 +2201,11 @@ func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 			if tmpSpy.closeCalls != 1 {
 				t.Fatalf("staged Close() calls before rename = %d, want 1", tmpSpy.closeCalls)
 			}
-			if _, serr := origFile.Stat(); !errors.Is(serr, os.ErrClosed) {
-				t.Fatalf("origFile.Stat() before rename = %v, want os.ErrClosed", serr)
+			if origCloseCalls != 1 {
+				t.Fatalf("origFile close calls before rename = %d, want 1", origCloseCalls)
+			}
+			if cerr := origFile.Close(); !errors.Is(cerr, os.ErrClosed) {
+				t.Fatalf("origFile.Close() before rename = %v, want os.ErrClosed", cerr)
 			}
 			return os.Rename(oldPath, newPath)
 		}
