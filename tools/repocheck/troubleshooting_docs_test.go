@@ -1446,8 +1446,10 @@ func troubleshootingOffloadClassificationProblems(docName, markdown string) []st
 }
 
 var (
-	tsSpanFieldsNotOffloadedRE  = regexp.MustCompile(`span names[^.;)]*status messages[^.;)]*event names[^.;)]*(?:never offloaded|not offloaded|size-rejected before offload)`)
-	tsSpanFieldsBeforeOffloadRE = regexp.MustCompile(`span names[^.;)]*status messages[^.;)]*event names[^.;)]*size-rejected before offload`)
+	tsSpanFieldsNotOffloadedRE     = regexp.MustCompile(`span names[^.;)]*status messages[^.;)]*event names[^.;)]*(?:never offloaded|not offloaded|size-rejected before offload)`)
+	tsSpanFieldsBeforeOffloadRE    = regexp.MustCompile(`span names[^.;)]*status messages[^.;)]*event names[^.;)]*size-rejected before offload`)
+	tsMetricFieldsNotOffloadedRE   = regexp.MustCompile(`\bmetric signal fields\s+are\s+(?:never|not)\s+offloaded\b`)
+	tsQuarantineMetricPayloadRefRE = regexp.MustCompile(`\bquarantine\s+(?:can|may)\s+(?:still\s+)?(?:upload|offload|store)\b[^.;)]*\bmetric point\b[^.;)]*\b(?:as|to|via)\s+` + "`?payload_ref`?")
 )
 
 // troubleshootingOffloadEligibilityProblems verifies that the row_bytes and
@@ -1475,6 +1477,12 @@ func troubleshootingOffloadEligibilityProblems(docName, markdown string) []strin
 		}
 		if requireBeforeOffload && !tsSpanFieldsBeforeOffloadRE.MatchString(lower) {
 			probs = append(probs, fmt.Sprintf("%s: %s row must note that non-offloadable span fields are size-rejected before offload", where, label))
+		}
+		if !tsMetricFieldsNotOffloadedRE.MatchString(lower) {
+			probs = append(probs, fmt.Sprintf("%s: %s row must state that metric signal fields are never offloaded", where, label))
+		}
+		if !tsQuarantineMetricPayloadRefRE.MatchString(lower) {
+			probs = append(probs, fmt.Sprintf("%s: %s row must note that quarantine can upload a metric point as payload_ref", where, label))
 		}
 	}
 	for lineIdx, line := range strings.Split(docsNormalizeEOL(markdown), "\n") {
@@ -1948,6 +1956,51 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 			},
 			wantSubs: `reason="value_size" row must clarify "status messages"`,
 			alsoWant: []string{`reason="value_size" row must note that non-offloadable span fields are size-rejected before offload`},
+		},
+		{
+			name: "offload_row_bytes_reversed_metric_signal_offload_polarity_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"metric signal fields are never offloaded into `object_refs`",
+					"metric signal fields are also offloaded into `object_refs`", 1), staged
+			},
+			wantSubs: `reason="row_bytes" row must state that metric signal fields are never offloaded`,
+		},
+		{
+			name: "offload_row_bytes_reversed_quarantine_metric_upload_polarity_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"though quarantine can still upload a whole quarantined metric point as `payload_ref`",
+					"though quarantine cannot still upload a whole quarantined metric point as `payload_ref`", 1), staged
+			},
+			wantSubs: `reason="row_bytes" row must note that quarantine can upload a metric point as payload_ref`,
+		},
+		{
+			name: "offload_value_size_reversed_metric_signal_offload_polarity_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"metric signal fields are never offloaded (quarantine can still upload a whole quarantined metric point as `payload_ref`)",
+					"metric signal fields are also offloaded (quarantine can still upload a whole quarantined metric point as `payload_ref`)", 1), staged
+			},
+			wantSubs: `reason="value_size" row must state that metric signal fields are never offloaded`,
+		},
+		{
+			name: "offload_value_size_reversed_quarantine_metric_upload_polarity_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"metric signal fields are never offloaded (quarantine can still upload a whole quarantined metric point as `payload_ref`)",
+					"metric signal fields are never offloaded (quarantine cannot still upload a whole quarantined metric point as `payload_ref`)", 1), staged
+			},
+			wantSubs: `reason="value_size" row must note that quarantine can upload a metric point as payload_ref`,
+		},
+		{
+			name: "offload_value_size_quarantine_can_not_upload_polarity_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"metric signal fields are never offloaded (quarantine can still upload a whole quarantined metric point as `payload_ref`)",
+					"metric signal fields are never offloaded (quarantine can not upload a whole quarantined metric point as `payload_ref`)", 1), staged
+			},
+			wantSubs: `reason="value_size" row must note that quarantine can upload a metric point as payload_ref`,
 		},
 		{
 			name: "yaml_recipe_create_time_partition_granularity_without_auto_create_fails_closed",
