@@ -8,9 +8,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"cloud.google.com/go/bigquery/storage/managedwriter"
@@ -227,6 +230,60 @@ func warmBenchmarkWriter(tb testing.TB, w *Writer, poolSize int, warmRows [][]by
 	}
 }
 
+// runBenchmarkWriterAppend executes the timed Writer.Append loop for
+// BenchmarkWriterAppend and returns the first failure message, if any, after
+// stopping the timer and verifying no extra streams were opened during steady
+// state.
+func runBenchmarkWriterAppend(
+	ctx context.Context,
+	b *testing.B,
+	w *Writer,
+	opened *atomic.Int64,
+	poolSize int,
+	rows [][]byte,
+	parallel bool,
+) string {
+	var firstErr string
+	b.ReportAllocs()
+	b.ResetTimer()
+	if parallel {
+		var errOnce sync.Once
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				out := w.Append(ctx, rows)
+				if out.Err != nil || out.AcknowledgedRows != len(rows) {
+					errOnce.Do(func() {
+						firstErr = fmt.Sprintf("Append outcome = %+v, want %d acked rows and nil err", out, len(rows))
+					})
+					// Drain pb.Next() so testing.(*B).RunParallel does not
+					// abort with "body exited without pb.Next() == false"
+					// before the main goroutine reports firstErr.
+					for pb.Next() {
+					}
+					return
+				}
+			}
+		})
+	} else {
+		for i := 0; i < b.N; i++ {
+			out := w.Append(ctx, rows)
+			if out.Err != nil || out.AcknowledgedRows != len(rows) {
+				firstErr = fmt.Sprintf("Append outcome = %+v, want %d acked rows and nil err", out, len(rows))
+				break
+			}
+		}
+	}
+	b.StopTimer()
+	if firstErr != "" {
+		return firstErr
+	}
+	wantOpened := int64(max(1, poolSize))
+	if got := opened.Load(); got != wantOpened {
+		return fmt.Sprintf("total opened streams = %d, want %d", got, wantOpened)
+	}
+	return ""
+}
+
 // BenchmarkWriterAppend establishes a steady-state baseline for Writer.Append
 // across stream_pool_size=1 and 4, single- and multi-subrequest batches, sync
 // and async result delivery, and serial vs concurrent callers using the real
@@ -255,34 +312,8 @@ func BenchmarkWriterAppend(b *testing.B) {
 						b.Cleanup(func() { _ = w.Close() })
 						warmBenchmarkWriter(b, w, poolSize, warmRows, opened)
 
-						var firstErr string
-						b.ReportAllocs()
-						b.ResetTimer()
-						if parallel {
-							var errOnce sync.Once
-							b.RunParallel(func(pb *testing.PB) {
-								for pb.Next() {
-									out := w.Append(ctx, rows)
-									if out.Err != nil || out.AcknowledgedRows != len(rows) {
-										errOnce.Do(func() {
-											firstErr = fmt.Sprintf("Append outcome = %+v, want %d acked rows and nil err", out, len(rows))
-										})
-										return
-									}
-								}
-							})
-						} else {
-							for i := 0; i < b.N; i++ {
-								out := w.Append(ctx, rows)
-								if out.Err != nil || out.AcknowledgedRows != len(rows) {
-									firstErr = fmt.Sprintf("Append outcome = %+v, want %d acked rows and nil err", out, len(rows))
-									break
-								}
-							}
-						}
-						b.StopTimer()
-						if firstErr != "" {
-							b.Fatal(firstErr)
+						if errMsg := runBenchmarkWriterAppend(ctx, b, w, opened, poolSize, rows, parallel); errMsg != "" {
+							b.Fatal(errMsg)
 						}
 						if err := w.Close(); err != nil {
 							b.Fatalf("Writer.Close(): %v", err)
@@ -290,6 +321,208 @@ func BenchmarkWriterAppend(b *testing.B) {
 					})
 				}
 			}
+		}
+	}
+}
+
+type writerBenchToggleFailStream struct {
+	fail        *atomic.Bool
+	failedCalls *atomic.Int64
+	err         error
+}
+
+func (s writerBenchToggleFailStream) AppendRows(context.Context, [][]byte, ...managedwriter.AppendOption) (appendResult, error) {
+	if s.fail.Load() {
+		s.failedCalls.Add(1)
+		return nil, s.err
+	}
+	return writerBenchSyncResult{}, nil
+}
+
+func (writerBenchToggleFailStream) Close() error { return nil }
+
+func TestRunBenchmarkWriterAppend(t *testing.T) {
+	desc := benchmarkSpansDescriptor(t)
+	bc := writerBenchCases()[0]
+	rows := makeBenchSerializedRows(bc.rowCount, bc.rowBytes)
+	warmRows := makeBenchSerializedRows(1, 128)
+	ctx := context.Background()
+
+	t.Run("parallel_preserves_first_error_on_closed_writer", func(t *testing.T) {
+		// Pin GOMAXPROCS=1 so RunParallel spawns 1 worker for b.N=1; returning
+		// after the first failed Append without draining pb.Next() leaves
+		// n == b.N (<= b.N) and triggers RunParallel's early-exit abort.
+		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+
+		w, opened := newBenchmarkWriter(desc, 1, bc.maxRequestBytes, bc.maxInflightReqs, false)
+		t.Cleanup(func() { _ = w.Close() })
+		warmBenchmarkWriter(t, w, 1, warmRows, opened)
+		if err := w.Close(); err != nil {
+			t.Fatalf("Writer.Close(): %v", err)
+		}
+
+		var (
+			returned bool
+			gotErr   string
+		)
+		testing.Benchmark(func(b *testing.B) {
+			gotErr = runBenchmarkWriterAppend(ctx, b, w, opened, 1, rows, true)
+			returned = true
+			if gotErr != "" {
+				b.Fatal(gotErr)
+			}
+			b.Skip("single-pass error reporting check")
+		})
+		if !returned {
+			t.Fatal("runBenchmarkWriterAppend aborted inside RunParallel before returning firstErr")
+		}
+		if !strings.Contains(gotErr, errWriterClosed.Error()) {
+			t.Fatalf("runBenchmarkWriterAppend err = %q, want substring %q", gotErr, errWriterClosed.Error())
+		}
+	})
+
+	t.Run("parallel_drains_without_extra_appends_on_stream_error", func(t *testing.T) {
+		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(min(runtime.GOMAXPROCS(0), 4)))
+
+		var (
+			fail        atomic.Bool
+			failedCalls atomic.Int64
+			opened      atomic.Int64
+		)
+		sentinelErr := errors.New("bench injected append failure")
+		w := &Writer{
+			opts: WriterOptions{
+				Project:             "bench-project",
+				Dataset:             "otel",
+				Table:               "otel_spans",
+				Signal:              "traces",
+				Descriptor:          desc,
+				MaxRequestBytes:     bc.maxRequestBytes,
+				MaxInflightRequests: bc.maxInflightReqs,
+				MaxInflightBytes:    64 * 1024 * 1024,
+				StreamPoolSize:      1,
+				TraceID:             "bq-otel-bench",
+			},
+			lifetimeCtx: context.Background(),
+			factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+				opened.Add(1)
+				return writerBenchToggleFailStream{
+					fail:        &fail,
+					failedCalls: &failedCalls,
+					err:         sentinelErr,
+				}, nil
+			},
+		}
+		w.ensureSlotsLocked()
+		t.Cleanup(func() { _ = w.Close() })
+		warmBenchmarkWriter(t, w, 1, warmRows, &opened)
+
+		workers := runtime.GOMAXPROCS(0)
+		var (
+			started  bool
+			returned bool
+			gotErr   string
+			benchN   int
+		)
+		testing.Benchmark(func(b *testing.B) {
+			if b.N <= workers {
+				// Let testing.Benchmark scale b.N above RunParallel's worker
+				// count while keeping b.previousDuration >= 200us so
+				// RunParallel computes grain=1 instead of a grain larger than
+				// b.N, ensuring an undrained early return triggers the abort.
+				time.Sleep(200 * time.Microsecond)
+				return
+			}
+			started = true
+			returned = false
+			benchN = b.N
+			fail.Store(true)
+			gotErr = runBenchmarkWriterAppend(ctx, b, w, &opened, 1, rows, true)
+			returned = true
+			if gotErr != "" {
+				b.Fatal(gotErr)
+			}
+			b.Skip("single-pass drain check")
+		})
+		if !started {
+			t.Skipf("testing.Benchmark did not scale b.N above %d workers", workers)
+		}
+		if !returned {
+			t.Fatal("runBenchmarkWriterAppend aborted inside RunParallel before returning firstErr")
+		}
+		if !strings.Contains(gotErr, sentinelErr.Error()) {
+			t.Fatalf("runBenchmarkWriterAppend err = %q, want substring %q", gotErr, sentinelErr.Error())
+		}
+		if gotCalls := failedCalls.Load(); gotCalls < 1 || gotCalls > int64(workers) {
+			t.Fatalf("failed AppendRows calls = %d, want in [1, %d] (benchN=%d)", gotCalls, workers, benchN)
+		}
+	})
+
+	for _, parallel := range []bool{false, true} {
+		mode := "serial"
+		if parallel {
+			mode = "parallel"
+		}
+		t.Run("detects_extra_stream_opened_during_measurement/"+mode, func(t *testing.T) {
+			// Configure 2 slots on the writer, warm only 1 (advancing round-robin
+			// to slot 1), and assert poolSize=1 so the very first steady-state
+			// append succeeds while opening a second stream.
+			w, opened := newBenchmarkWriter(desc, 2, bc.maxRequestBytes, bc.maxInflightReqs, false)
+			t.Cleanup(func() { _ = w.Close() })
+			warmBenchmarkWriter(t, w, 1, warmRows, opened)
+
+			var (
+				returned bool
+				gotErr   string
+			)
+			testing.Benchmark(func(b *testing.B) {
+				gotErr = runBenchmarkWriterAppend(ctx, b, w, opened, 1, rows, parallel)
+				returned = true
+				if gotErr != "" {
+					b.Fatal(gotErr)
+				}
+				b.Skip("single-pass stream count check")
+			})
+			if !returned {
+				t.Fatal("runBenchmarkWriterAppend aborted before returning stream-count error")
+			}
+			const wantSub = "total opened streams = 2, want 1"
+			if !strings.Contains(gotErr, wantSub) {
+				t.Fatalf("runBenchmarkWriterAppend err = %q, want substring %q", gotErr, wantSub)
+			}
+		})
+
+		for _, poolSize := range []int{0, 2} {
+			t.Run(fmt.Sprintf("steady_state_passes/pool=%d/%s", poolSize, mode), func(t *testing.T) {
+				w, opened := newBenchmarkWriter(desc, poolSize, bc.maxRequestBytes, bc.maxInflightReqs, false)
+				t.Cleanup(func() { _ = w.Close() })
+				warmBenchmarkWriter(t, w, poolSize, warmRows, opened)
+
+				var (
+					returned bool
+					gotErr   string
+				)
+				testing.Benchmark(func(b *testing.B) {
+					returned = false
+					gotErr = runBenchmarkWriterAppend(ctx, b, w, opened, poolSize, rows, parallel)
+					returned = true
+					if gotErr != "" {
+						b.Fatal(gotErr)
+					}
+					if b.N > 1 {
+						b.Skip("completed multi-iteration steady-state check")
+					}
+				})
+				if !returned {
+					t.Fatal("runBenchmarkWriterAppend aborted unexpectedly")
+				}
+				if gotErr != "" {
+					t.Fatalf("runBenchmarkWriterAppend err = %q, want empty", gotErr)
+				}
+				if got, want := opened.Load(), int64(max(1, poolSize)); got != want {
+					t.Fatalf("opened streams = %d, want %d", got, want)
+				}
+			})
 		}
 	}
 }
@@ -376,10 +609,13 @@ func TestWriterBenchAsyncStreamConcurrentAppendAndClose(t *testing.T) {
 			defer doneWG.Done()
 			var signalStarted sync.Once
 			defer signalStarted.Do(startedWG.Done)
+			succeeded := false
 			for {
 				res, err := s.AppendRows(ctx, nil)
 				if err != nil {
-					if !errors.Is(err, errWriterClosed) {
+					if !succeeded {
+						t.Errorf("AppendRows failed before first successful append: %v", err)
+					} else if !errors.Is(err, errWriterClosed) {
 						t.Errorf("AppendRows err = %v, want %v", err, errWriterClosed)
 					}
 					return
@@ -388,6 +624,7 @@ func TestWriterBenchAsyncStreamConcurrentAppendAndClose(t *testing.T) {
 					t.Errorf("GetResult err = %v, want nil", rerr)
 					return
 				}
+				succeeded = true
 				signalStarted.Do(startedWG.Done)
 			}
 		}()

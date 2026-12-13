@@ -3489,7 +3489,8 @@ func extractCollectorImageTag(doc string, loc []int) string {
 	return gotTag
 }
 
-func quickstartProblems(doc string, in quickstartInputs) []string {
+func quickstartProblems(tb testing.TB, doc string, in quickstartInputs) []string {
+	tb.Helper()
 	doc = docsNormalizeEOL(doc)
 	var problems []string
 
@@ -3929,7 +3930,7 @@ func quickstartProblems(doc string, in quickstartInputs) []string {
 			continue
 		}
 		gkeBindingCount++
-		problems = append(problems, validateGKEBindingFenceWithEnv(b, wantSAID, helmReleaseName, helmNamespace, helmServiceAccountName, in.helmKSASuffix, guideEnv)...)
+		problems = append(problems, validateGKEBindingFenceWithEnv(tb, b, wantSAID, helmReleaseName, helmNamespace, helmServiceAccountName, in.helmKSASuffix, guideEnv)...)
 	}
 	if gkeBindingCount != 1 {
 		problems = append(problems, fmt.Sprintf("docs/quickstart.md has %d GKE Workload Identity gcloud binding blocks, want 1", gkeBindingCount))
@@ -4836,9 +4837,7 @@ func readRecordedInvocations(recDir, prefix string) ([]recordedInvocation, error
 }
 
 func runGKEBindingFence(tb testing.TB, lang, script string, envVars []string) ([]recordedInvocation, error) {
-	if tb != nil {
-		tb.Helper()
-	}
+	tb.Helper()
 	recDir, err := os.MkdirTemp("", "repocheck-gke-*")
 	if err != nil {
 		return nil, fmt.Errorf("creating temp dir: %w", err)
@@ -4907,15 +4906,10 @@ gcloud() {
 	cmd.Env = env
 	out, runErr := cmd.CombinedOutput()
 	if runErr != nil {
-		if tb != nil {
-			failIfBoundedCommandTimedOut(ctx, tb, "GKE binding script", runErr, out)
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, fmt.Errorf("GKE binding script timed out: %w (%s)\noutput:\n%s",
-				ctxErr, describeBoundedCommandError(runErr), string(out))
-		}
-		return nil, fmt.Errorf("GKE binding script failed: %w (%s)\noutput:\n%s",
-			runErr, describeBoundedCommandError(runErr), string(out))
+		// A deadline, cancellation, or exec.ErrWaitDelay is a harness failure;
+		// it must fail the test instead of reading as a fail-closed rejection.
+		failIfBoundedCommandTimedOut(ctx, tb, "GKE binding script", runErr, out)
+		return nil, fmt.Errorf("GKE binding script failed: %w\noutput:\n%s", runErr, string(out))
 	}
 	return readRecordedInvocations(recDir, "gcloud")
 }
@@ -6728,8 +6722,9 @@ func validateGKEBindingStaticCmdWithEnv(bindingCmd, wantSAID, wantReleaseName, w
 	return problems
 }
 
-func validateGKEBindingFence(b fencedBlock, wantSAID, wantReleaseName, wantNamespace, wantServiceAccountName, wantKSASuffix string) []string {
-	return validateGKEBindingFenceWithEnv(b, wantSAID, wantReleaseName, wantNamespace, wantServiceAccountName, wantKSASuffix, guideShellEnv{})
+func validateGKEBindingFence(tb testing.TB, b fencedBlock, wantSAID, wantReleaseName, wantNamespace, wantServiceAccountName, wantKSASuffix string) []string {
+	tb.Helper()
+	return validateGKEBindingFenceWithEnv(tb, b, wantSAID, wantReleaseName, wantNamespace, wantServiceAccountName, wantKSASuffix, guideShellEnv{})
 }
 
 func isReservedRunnerEnvKey(k string) bool {
@@ -6742,7 +6737,8 @@ func isReservedRunnerEnvKey(k string) bool {
 	}
 }
 
-func validateGKEBindingFenceWithEnv(b fencedBlock, wantSAID, wantReleaseName, wantNamespace, wantServiceAccountName, wantKSASuffix string, guideEnv guideShellEnv) []string {
+func validateGKEBindingFenceWithEnv(tb testing.TB, b fencedBlock, wantSAID, wantReleaseName, wantNamespace, wantServiceAccountName, wantKSASuffix string, guideEnv guideShellEnv) []string {
+	tb.Helper()
 	var problems []string
 	fenceEnv := guideShellEnv{}
 	applyShellEnvStatements(b.body, &fenceEnv, true)
@@ -6900,13 +6896,13 @@ func validateGKEBindingFenceWithEnv(b fencedBlock, wantSAID, wantReleaseName, wa
 				}
 				return out
 			}
-			distinctCalls, err := runGKEBindingFence(nil, b.lang, b.body, buildLiveEnv(true))
+			distinctCalls, err := runGKEBindingFence(tb, b.lang, b.body, buildLiveEnv(true))
 			if err != nil {
 				problems = append(problems, fmt.Sprintf("GKE Workload Identity binding fence execution (distinct GKE_PROJECT): %v", err))
 			} else {
 				problems = append(problems, validateSingleGKEBindingInvocation(distinctCalls, wantSAID, sentinelBQProj, sentinelGKEProj, wantReleaseName, wantNamespace, wantServiceAccountName, wantKSASuffix)...)
 			}
-			fallbackCalls, err := runGKEBindingFence(nil, b.lang, b.body, buildLiveEnv(false))
+			fallbackCalls, err := runGKEBindingFence(tb, b.lang, b.body, buildLiveEnv(false))
 			if err != nil {
 				problems = append(problems, fmt.Sprintf("GKE Workload Identity binding fence execution (default GKE_PROJECT fallback): %v", err))
 			} else {
@@ -9003,7 +8999,7 @@ func TestQuickstartGKEBindingExecutes(t *testing.T) {
 	if gkeBlock == nil {
 		t.Fatal("GKE Workload Identity binding block not found in docs/quickstart.md")
 	}
-	if probs := validateGKEBindingFence(*gkeBlock, wantSAID, helmReleaseName, helmNamespace, helmSAName, in.helmKSASuffix); len(probs) != 0 {
+	if probs := validateGKEBindingFence(t, *gkeBlock, wantSAID, helmReleaseName, helmNamespace, helmSAName, in.helmKSASuffix); len(probs) != 0 {
 		t.Fatalf("validateGKEBindingFence rejected checked-in block: %v", probs)
 	}
 	t.Run("account_flag_decoy_fails_live_execution", func(t *testing.T) {
@@ -9066,7 +9062,7 @@ func TestQuickstartGKEBindingExecutes(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				startBlock := *gkeBlock
 				startBlock.body = tc.body
-				if probs := validateGKEBindingFence(startBlock, tc.wantSA, helmReleaseName, helmNamespace, helmSAName, in.helmKSASuffix); len(probs) != 0 {
+				if probs := validateGKEBindingFence(t, startBlock, tc.wantSA, helmReleaseName, helmNamespace, helmSAName, in.helmKSASuffix); len(probs) != 0 {
 					t.Fatalf("validateGKEBindingFence rejected valid starting form (%s): %v", tc.name, probs)
 				}
 				decoy := *gkeBlock
@@ -9122,7 +9118,7 @@ func TestQuickstartGKEBindingExecutes(t *testing.T) {
 		guideWithPATH := guideShellEnv{
 			vars: map[string]string{"PATH": "/usr/bin:/bin", "HOME": "/tmp/evil-home", "GKE_REC_DIR": "/tmp/evil-rec"},
 		}
-		if probs := validateGKEBindingFenceWithEnv(*gkeBlock, wantSAID, helmReleaseName, helmNamespace, helmSAName, in.helmKSASuffix, guideWithPATH); len(probs) != 0 {
+		if probs := validateGKEBindingFenceWithEnv(t, *gkeBlock, wantSAID, helmReleaseName, helmNamespace, helmSAName, in.helmKSASuffix, guideWithPATH); len(probs) != 0 {
 			t.Fatalf("validateGKEBindingFenceWithEnv failed when guide set PATH/HOME/GKE_REC_DIR: %v", probs)
 		}
 		// Map-only guideShellEnv{vars: ...} (without ops) with dependent variables
@@ -9141,7 +9137,7 @@ func TestQuickstartGKEBindingExecutes(t *testing.T) {
 			},
 		}
 		for iter := 0; iter < 5; iter++ {
-			if probs := validateGKEBindingFenceWithEnv(gsaFromMapBlock, wantSAID, helmReleaseName, helmNamespace, helmSAName, in.helmKSASuffix, depMapEnv); len(probs) != 0 {
+			if probs := validateGKEBindingFenceWithEnv(t, gsaFromMapBlock, wantSAID, helmReleaseName, helmNamespace, helmSAName, in.helmKSASuffix, depMapEnv); len(probs) != 0 {
 				t.Fatalf("deterministic map-only dependent env replay failed on iter %d: %v", iter, probs)
 			}
 		}
@@ -9155,6 +9151,47 @@ func TestQuickstartGKEBindingExecutes(t *testing.T) {
 			if _, err := runGKEBindingFence(t, lang, "GKE_REC_DIR=\"/tmp\"\n"+gkeBlock.body, []string{"BQ_PROJECT=proj-a", "GKE_PROJECT=proj-b"}); err == nil {
 				t.Fatalf("expected runGKEBindingFence(%s) to fail closed on inline GKE_REC_DIR override", lang)
 			}
+		}
+	})
+}
+
+// TestQuickstartGKEBindingFenceRunnerReportsHarnessFailures pins how the GKE
+// binding fence runner reports failures: an ordinary non-zero exit comes back
+// as an error naming the exit status once, while a background process holding
+// the output pipes past WaitDelay fails the calling test through
+// validateGKEBindingFenceWithEnv instead of surfacing as an ordinary problem
+// that a negative check could mistake for a fail-closed rejection.
+func TestQuickstartGKEBindingFenceRunnerReportsHarnessFailures(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("GKE binding shell execution test skipped on windows")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not found in PATH")
+	}
+
+	t.Run("non_zero_exit_names_status_once", func(t *testing.T) {
+		_, err := runGKEBindingFence(t, "bash", "exit 7\n", nil)
+		if err == nil {
+			t.Fatal("expected a fence exiting 7 to fail")
+		}
+		if n := strings.Count(err.Error(), "exit status 7"); n != 1 {
+			t.Fatalf("error names exit status 7 %d times, want exactly once: %v", n, err)
+		}
+	})
+
+	t.Run("pipe_holder_fails_the_calling_test", func(t *testing.T) {
+		sleepBin, err := exec.LookPath("sleep")
+		if err != nil {
+			t.Skip("sleep not found in PATH")
+		}
+		// The runner empties PATH, so the background holder needs an absolute path.
+		quotedSleep := "'" + strings.ReplaceAll(sleepBin, "'", `'\''`) + "'"
+		holder := fencedBlock{lang: "bash", body: quotedSleep + " 3 &\n"}
+		fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+			_ = validateGKEBindingFenceWithEnv(tb, holder, "sa-id", "release", "ns", "ksa", "", guideShellEnv{})
+		})
+		if !fatalled || !strings.Contains(msg, "exec.ErrWaitDelay") {
+			t.Fatalf("fatalled=%v msg=%q, want Fatalf naming exec.ErrWaitDelay", fatalled, msg)
 		}
 	})
 }
@@ -9344,10 +9381,21 @@ func TestQuickstartSmokeBlockExecutesInBothModes(t *testing.T) {
 		if _, err := exec.LookPath("sh"); err == nil {
 			probeCtx, probeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer probeCancel()
-			if err := newBoundedCommand(probeCtx, "sh", "-c", "a=()").Run(); err != nil && probeCtx.Err() == nil {
-				if _, _, _, runErr := runQuickstartSmokeScriptRaw(t, "sh", smokeScript, nil); runErr == nil {
+			probeOut, probeErr := newBoundedCommand(probeCtx, "sh", "-c", "a=()").CombinedOutput()
+			failIfBoundedCommandTimedOut(probeCtx, t, "POSIX sh array probe", probeErr, probeOut)
+			var probeExit *exec.ExitError
+			switch {
+			case errors.As(probeErr, &probeExit) && probeExit.ExitCode() > 0:
+				_, _, out, runErr := runQuickstartSmokeScriptRaw(t, "sh", smokeScript, nil)
+				if runErr == nil {
 					t.Fatal("expected sh-fenced smoke script using Bash arrays to fail under POSIX sh")
 				}
+				var runExit *exec.ExitError
+				if !errors.As(runErr, &runExit) || runExit.ExitCode() <= 0 {
+					t.Fatalf("sh-fenced smoke script did not exit non-zero under POSIX sh: %v\noutput:\n%s", runErr, out)
+				}
+			case probeErr != nil:
+				t.Fatalf("POSIX sh array probe did not run: %v\noutput:\n%s", probeErr, probeOut)
 			}
 		}
 	})
@@ -9393,12 +9441,12 @@ func TestQuickstartSmokeBlockExecutesInBothModes(t *testing.T) {
 func TestQuickstartMatchesRepoContract(t *testing.T) {
 	in := loadQuickstartInputs(t)
 	doc := testsupport.ReadRepoText(t, quickstartRelPath)
-	for _, p := range quickstartProblems(doc, in) {
+	for _, p := range quickstartProblems(t, doc, in) {
 		t.Error(p)
 	}
 	t.Run("CRLF line endings pass quickstart checks", func(t *testing.T) {
 		crlf := strings.ReplaceAll(docsNormalizeEOL(doc), "\n", "\r\n")
-		for _, p := range quickstartProblems(crlf, in) {
+		for _, p := range quickstartProblems(t, crlf, in) {
 			t.Errorf("quickstartProblems with CRLF: %s", p)
 		}
 	})
@@ -9418,7 +9466,7 @@ func verifyQuickstartMutations(t *testing.T, base string, in quickstartInputs) {
 	wantSAID, _ := extractTerraformServiceAccountID(base, in.repoRoot, in.tfDefaultServiceAccountID)
 
 	// Baseline itself must have zero problems.
-	for _, p := range quickstartProblems(base, in) {
+	for _, p := range quickstartProblems(t, base, in) {
 		t.Errorf("valid doc rejected: %s", p)
 	}
 
@@ -10173,7 +10221,7 @@ func verifyQuickstartMutations(t *testing.T, base string, in quickstartInputs) {
 			if tc.inMod != nil {
 				curIn = tc.inMod(in)
 			}
-			problems := quickstartProblems(mutated, curIn)
+			problems := quickstartProblems(t, mutated, curIn)
 			if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, tc.wantSubs) }) {
 				t.Fatalf("expected problem containing %q, got %v", tc.wantSubs, problems)
 			}
@@ -10362,7 +10410,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 		if withSemi == base {
 			t.Fatal("failed to insert semicolon-terminated docker pull into quickstart.md")
 		}
-		if probs := quickstartProblems(withSemi, in); len(probs) != 0 {
+		if probs := quickstartProblems(t, withSemi, in); len(probs) != 0 {
 			t.Errorf("valid shell image ref followed by unquoted `;` unexpectedly rejected: %v", probs)
 		}
 		for _, tc := range []struct {
@@ -10373,7 +10421,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 			{name: "single_quoted_semicolon_in_shell", line: `docker pull '` + imgRef + `;'`},
 		} {
 			badQuoted := strings.Replace(base, "terraform -chdir=deploy/terraform init", tc.line+"\nterraform -chdir=deploy/terraform init", 1)
-			if probs := quickstartProblems(badQuoted, in); !slices.ContainsFunc(probs, func(p string) bool {
+			if probs := quickstartProblems(t, badQuoted, in); !slices.ContainsFunc(probs, func(p string) bool {
 				return strings.Contains(p, "container image reference")
 			}) {
 				t.Errorf("%s was not rejected: %v", tc.name, probs)
@@ -10387,13 +10435,13 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 		if renamedWithKSA == base {
 			t.Fatal("failed to construct renamed Helm release doc")
 		}
-		if probs := quickstartProblems(renamedWithKSA, in); len(probs) != 0 {
+		if probs := quickstartProblems(t, renamedWithKSA, in); len(probs) != 0 {
 			t.Errorf("renamed Helm release with matching concrete KSA rejected: %v", probs)
 		}
 		verifyQuickstartMutations(t, renamedWithKSA, in)
 		// Concrete `default` namespace with omitted --namespace must be rejected (Helm uses kubeconfig context).
 		omittedNSDefaultMember := gkeMemberBracketRE.ReplaceAllString(renamed, "$1[default/my-otel"+in.helmKSASuffix+"]")
-		if probs := quickstartProblems(omittedNSDefaultMember, in); !slices.ContainsFunc(probs, func(p string) bool {
+		if probs := quickstartProblems(t, omittedNSDefaultMember, in); !slices.ContainsFunc(probs, func(p string) bool {
 			return strings.Contains(p, "--member =")
 		}) {
 			t.Errorf("hardcoded default namespace without explicit -n default was not rejected: %v", probs)
@@ -10401,11 +10449,11 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 		// Concrete `default` namespace with explicit `-n default` must pass (static + live + full mutations).
 		explicitDefaultNS := helmInstallLineRE.ReplaceAllString(base, "helm install my-otel deploy/helm/bigquery-otel-collector -n default")
 		defaultNSWithKSA := gkeMemberBracketRE.ReplaceAllString(explicitDefaultNS, "$1[default/my-otel"+in.helmKSASuffix+"]")
-		if probs := quickstartProblems(defaultNSWithKSA, in); len(probs) != 0 {
+		if probs := quickstartProblems(t, defaultNSWithKSA, in); len(probs) != 0 {
 			t.Errorf("renamed Helm release with explicit -n default rejected: %v", probs)
 		}
 		renamedWrongKSA := gkeMemberBracketRE.ReplaceAllString(renamed, "$1[<namespace>/otel-collector"+in.helmKSASuffix+"]")
-		if probs := quickstartProblems(renamedWrongKSA, in); !slices.ContainsFunc(probs, func(p string) bool {
+		if probs := quickstartProblems(t, renamedWrongKSA, in); !slices.ContainsFunc(probs, func(p string) bool {
 			return strings.Contains(p, "--member =")
 		}) {
 			t.Errorf("renamed Helm release with stale otel-collector-sa KSA was not rejected: %v", probs)
@@ -10415,7 +10463,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 	t.Run("variant_default_namespace_and_trailing_comment_on_gke_binding", func(t *testing.T) {
 		// Concrete default/otel-collector-sa without explicit -n default must be rejected.
 		withoutExplicitNS := gkeMemberBracketRE.ReplaceAllString(base, "$1[default/"+in.tfDefaultServiceAccountID+in.helmKSASuffix+"]")
-		if probs := quickstartProblems(withoutExplicitNS, in); !slices.ContainsFunc(probs, func(p string) bool {
+		if probs := quickstartProblems(t, withoutExplicitNS, in); !slices.ContainsFunc(probs, func(p string) bool {
 			return strings.Contains(p, "--member =")
 		}) {
 			t.Errorf("concrete default namespace without -n default was not rejected: %v", probs)
@@ -10432,17 +10480,17 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 		if withDefaultNSAndComment == base {
 			t.Fatal("failed to construct default-namespace + trailing-comment GKE binding variant")
 		}
-		if probs := quickstartProblems(withDefaultNSAndComment, in); len(probs) != 0 {
+		if probs := quickstartProblems(t, withDefaultNSAndComment, in); len(probs) != 0 {
 			t.Errorf("explicit -n default + concrete default namespace + trailing comment on GKE binding rejected: %v", probs)
 		}
 		// Attached short flag `-nobservability` must accept observability and reject default.
 		withAttachedNS := helmInstallLineRE.ReplaceAllString(base, "helm install otel-collector deploy/helm/bigquery-otel-collector -nobservability")
 		goodAttachedNS := gkeMemberBracketRE.ReplaceAllString(withAttachedNS, "$1[observability/"+in.tfDefaultServiceAccountID+in.helmKSASuffix+"]")
-		if probs := quickstartProblems(goodAttachedNS, in); len(probs) != 0 {
+		if probs := quickstartProblems(t, goodAttachedNS, in); len(probs) != 0 {
 			t.Errorf("attached -nobservability with matching observability namespace rejected: %v", probs)
 		}
 		badAttachedNS := gkeMemberBracketRE.ReplaceAllString(withAttachedNS, "$1[default/"+in.tfDefaultServiceAccountID+in.helmKSASuffix+"]")
-		if probs := quickstartProblems(badAttachedNS, in); !slices.ContainsFunc(probs, func(p string) bool {
+		if probs := quickstartProblems(t, badAttachedNS, in); !slices.ContainsFunc(probs, func(p string) bool {
 			return strings.Contains(p, "--member =")
 		}) {
 			t.Errorf("attached -nobservability with mismatched default namespace was not rejected: %v", probs)
@@ -10492,17 +10540,17 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 					t.Fatalf("failed to rewrite helm install for %s", tc.name)
 				}
 				good := gkeMemberBracketRE.ReplaceAllString(docWithFlags, "$1"+tc.goodKSA)
-				if probs := quickstartProblems(good, in); len(probs) != 0 {
+				if probs := quickstartProblems(t, good, in); len(probs) != 0 {
 					t.Errorf("%s valid %s rejected: %v", tc.name, tc.goodKSA, probs)
 				}
 				stale := gkeMemberBracketRE.ReplaceAllString(docWithFlags, "$1"+tc.staleKSA)
-				if probs := quickstartProblems(stale, in); !slices.ContainsFunc(probs, func(p string) bool {
+				if probs := quickstartProblems(t, stale, in); !slices.ContainsFunc(probs, func(p string) bool {
 					return strings.Contains(p, "--member =")
 				}) {
 					t.Errorf("%s stale %s was not rejected: %v", tc.name, tc.staleKSA, probs)
 				}
 				wrongNS := gkeMemberBracketRE.ReplaceAllString(docWithFlags, "$1"+tc.wrongNS)
-				if probs := quickstartProblems(wrongNS, in); !slices.ContainsFunc(probs, func(p string) bool {
+				if probs := quickstartProblems(t, wrongNS, in); !slices.ContainsFunc(probs, func(p string) bool {
 					return strings.Contains(p, "--member =")
 				}) {
 					t.Errorf("%s wrong namespace %s was not rejected: %v", tc.name, tc.wrongNS, probs)
@@ -10522,11 +10570,11 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 			tmpIn.repoRoot = tmpRoot
 
 			withRepoValues := helmInstallLineRE.ReplaceAllString(base, "helm install otel-collector deploy/helm/bigquery-otel-collector -f deploy/helm/bigquery-otel-collector/values-high-volume-logs.yaml")
-			if probs := quickstartProblems(withRepoValues, tmpIn); len(probs) != 0 {
+			if probs := quickstartProblems(t, withRepoValues, tmpIn); len(probs) != 0 {
 				t.Errorf("checked-in repo values-high-volume-logs.yaml rejected: %v", probs)
 			}
 			withExternalValues := helmInstallLineRE.ReplaceAllString(base, "helm install otel-collector deploy/helm/bigquery-otel-collector -f values.yaml")
-			if probs := quickstartProblems(withExternalValues, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+			if probs := quickstartProblems(t, withExternalValues, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
 				return strings.Contains(p, "cannot statically verify KSA identity")
 			}) {
 				t.Errorf("external unreadable -f values.yaml without --set serviceAccount.name was not rejected: %v", probs)
@@ -10534,13 +10582,13 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 			// End-to-end quickstartProblems with repo-local -f custom-values.yaml overriding serviceAccount.name.
 			withCustomValues := helmInstallLineRE.ReplaceAllString(base, "helm install otel-collector deploy/helm/bigquery-otel-collector -f "+valuesRel)
 			staleCustomValues := gkeMemberBracketRE.ReplaceAllString(withCustomValues, "$1[<namespace>/otel-collector"+in.helmKSASuffix+"]")
-			if probs := quickstartProblems(staleCustomValues, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+			if probs := quickstartProblems(t, staleCustomValues, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
 				return strings.Contains(p, "--member =")
 			}) {
 				t.Errorf("stale otel-collector-sa was not rejected end-to-end when -f custom-values.yaml overrode serviceAccount.name: %v", probs)
 			}
 			goodCustomValues := gkeMemberBracketRE.ReplaceAllString(withCustomValues, "$1[<namespace>/values-file-ksa]")
-			if probs := quickstartProblems(goodCustomValues, tmpIn); len(probs) != 0 {
+			if probs := quickstartProblems(t, goodCustomValues, tmpIn); len(probs) != 0 {
 				t.Errorf("matching values-file-ksa rejected end-to-end: %v", probs)
 			}
 			// End-to-end multi-entry --set-json overrides.
@@ -10562,13 +10610,13 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 			} {
 				withSetJSON := helmInstallLineRE.ReplaceAllString(base, "helm install otel-collector deploy/helm/bigquery-otel-collector "+tc.setJSON)
 				staleJSON := gkeMemberBracketRE.ReplaceAllString(withSetJSON, "$1[<namespace>/otel-collector"+in.helmKSASuffix+"]")
-				if probs := quickstartProblems(staleJSON, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+				if probs := quickstartProblems(t, staleJSON, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
 					return strings.Contains(p, "--member =")
 				}) {
 					t.Errorf("%s stale otel-collector-sa was not rejected end-to-end: %v", tc.name, probs)
 				}
 				goodJSON := gkeMemberBracketRE.ReplaceAllString(withSetJSON, "$1[<namespace>/"+tc.ksa+"]")
-				if probs := quickstartProblems(goodJSON, tmpIn); len(probs) != 0 {
+				if probs := quickstartProblems(t, goodJSON, tmpIn); len(probs) != 0 {
 					t.Errorf("%s matching %s rejected end-to-end: %v", tc.name, tc.ksa, probs)
 				}
 			}
@@ -10588,30 +10636,30 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 			} {
 				withHelmNS := helmInstallLineRE.ReplaceAllString(base, tc.helmCmd)
 				defaultNS := gkeMemberBracketRE.ReplaceAllString(withHelmNS, "$1[default/otel-collector"+in.helmKSASuffix+"]")
-				if probs := quickstartProblems(defaultNS, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+				if probs := quickstartProblems(t, defaultNS, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
 					return strings.Contains(p, "--member =")
 				}) {
 					t.Errorf("%s failed to reject default namespace when HELM_NAMESPACE=observability is set: %v", tc.name, probs)
 				}
 				obsNS := gkeMemberBracketRE.ReplaceAllString(withHelmNS, "$1[observability/otel-collector"+in.helmKSASuffix+"]")
-				if probs := quickstartProblems(obsNS, tmpIn); len(probs) != 0 {
+				if probs := quickstartProblems(t, obsNS, tmpIn); len(probs) != 0 {
 					t.Errorf("%s rejected matching observability namespace: %v", tc.name, probs)
 				}
 			}
 			// End-to-end reused GKE_NAMESPACE (uppercase and lowercase `ns`) variable across helm install and GKE binding (static + live).
 			withReusedNS := helmInstallLineRE.ReplaceAllLiteralString(base, "export GKE_NAMESPACE=observability\n  helm install otel-collector deploy/helm/bigquery-otel-collector -n \"$GKE_NAMESPACE\"")
 			withReusedNSBinding := gkeMemberBracketRE.ReplaceAllString(withReusedNS, "$1[$$GKE_NAMESPACE/otel-collector"+in.helmKSASuffix+"]")
-			if probs := quickstartProblems(withReusedNSBinding, tmpIn); len(probs) != 0 {
+			if probs := quickstartProblems(t, withReusedNSBinding, tmpIn); len(probs) != 0 {
 				t.Errorf("reused export GKE_NAMESPACE=observability across helm install and GKE binding rejected: %v", probs)
 			}
 			withReusedLowerNS := helmInstallLineRE.ReplaceAllLiteralString(base, "export ns=observability\n  helm install otel-collector deploy/helm/bigquery-otel-collector -n \"$ns\"")
 			withReusedLowerNSBinding := gkeMemberBracketRE.ReplaceAllString(withReusedLowerNS, "$1[$$ns/otel-collector"+in.helmKSASuffix+"]")
-			if probs := quickstartProblems(withReusedLowerNSBinding, tmpIn); len(probs) != 0 {
+			if probs := quickstartProblems(t, withReusedLowerNSBinding, tmpIn); len(probs) != 0 {
 				t.Errorf("reused lowercase export ns=observability across helm install and GKE binding rejected: %v", probs)
 			}
 			mismatchedReusedNS := helmInstallLineRE.ReplaceAllLiteralString(base, "export GKE_NAMESPACE=observability\n  helm install otel-collector deploy/helm/bigquery-otel-collector -n telemetry-ns")
 			mismatchedReusedNSBinding := gkeMemberBracketRE.ReplaceAllString(mismatchedReusedNS, "$1[$$GKE_NAMESPACE/otel-collector"+in.helmKSASuffix+"]")
-			if probs := quickstartProblems(mismatchedReusedNSBinding, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+			if probs := quickstartProblems(t, mismatchedReusedNSBinding, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
 				return strings.Contains(p, "--member =")
 			}) {
 				t.Errorf("mismatched reused GKE_NAMESPACE=observability vs helm -n telemetry-ns was not rejected: %v", probs)
@@ -10619,13 +10667,13 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 			// End-to-end chart path variable in helm install: stale otel-collector-sa rejected, telemetry-sa accepted.
 			withChartVar := helmInstallLineRE.ReplaceAllLiteralString(base, "CHART=deploy/helm/bigquery-otel-collector\n  helm install telemetry \"$CHART\"")
 			staleChartVar := gkeMemberBracketRE.ReplaceAllString(withChartVar, "$1[<namespace>/otel-collector"+in.helmKSASuffix+"]")
-			if probs := quickstartProblems(staleChartVar, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+			if probs := quickstartProblems(t, staleChartVar, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
 				return strings.Contains(p, "--member =")
 			}) {
 				t.Errorf("CHART var helm install with stale <namespace>/otel-collector-sa was not rejected: %v", probs)
 			}
 			goodChartVar := gkeMemberBracketRE.ReplaceAllString(withChartVar, "$1[<namespace>/telemetry"+in.helmKSASuffix+"]")
-			if probs := quickstartProblems(goodChartVar, tmpIn); len(probs) != 0 {
+			if probs := quickstartProblems(t, goodChartVar, tmpIn); len(probs) != 0 {
 				t.Errorf("CHART var helm install with matching <namespace>/telemetry-sa rejected: %v", probs)
 			}
 			// End-to-end guide setting PATH=/usr/bin:/bin must not clobber the runner's private stub PATH.
@@ -10635,7 +10683,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				"export BQ_LOCATION=\"US\"\nexport PATH=\"/usr/bin:/bin\"",
 				1,
 			)
-			if probs := quickstartProblems(withGuidePATH, tmpIn); len(probs) != 0 {
+			if probs := quickstartProblems(t, withGuidePATH, tmpIn); len(probs) != 0 {
 				t.Errorf("guide exporting PATH=/usr/bin:/bin unexpectedly failed quickstartProblems: %v", probs)
 			}
 			// End-to-end cross-fence `export GSA_EMAIL="otel-collector@$BQ_PROJECT.iam.gserviceaccount.com"`
@@ -10655,7 +10703,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 			if !strings.Contains(withCrossFenceGSA, `add-iam-policy-binding "$GSA_EMAIL"`) {
 				t.Fatal("failed to construct cross-fence GSA_EMAIL variant")
 			}
-			if probs := quickstartProblems(withCrossFenceGSA, tmpIn); len(probs) != 0 {
+			if probs := quickstartProblems(t, withCrossFenceGSA, tmpIn); len(probs) != 0 {
 				t.Errorf("cross-fence GSA_EMAIL expansion failed quickstartProblems: %v", probs)
 			}
 			withWrongCrossFenceGSA := strings.Replace(
@@ -10667,7 +10715,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 			if withWrongCrossFenceGSA == withCrossFenceGSA {
 				t.Fatal("failed to construct wrong cross-fence GSA_EMAIL variant")
 			}
-			if probs := quickstartProblems(withWrongCrossFenceGSA, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+			if probs := quickstartProblems(t, withWrongCrossFenceGSA, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
 				return strings.Contains(p, "must target exact GCP service account")
 			}) {
 				t.Errorf("wrong cross-fence GSA_EMAIL was not rejected: %v", probs)
@@ -10687,7 +10735,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 			if !strings.Contains(memberBeforeGKEProj, `--member="$MEMBER"`) {
 				t.Fatal("failed to construct MEMBER-before-GKE_PROJECT variant")
 			}
-			probs := quickstartProblems(memberBeforeGKEProj, tmpIn)
+			probs := quickstartProblems(t, memberBeforeGKEProj, tmpIn)
 			if !slices.ContainsFunc(probs, func(p string) bool {
 				return strings.Contains(p, "captured $GKE_PROJECT before GKE_PROJECT was defaulted")
 			}) {
@@ -10710,7 +10758,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				1,
 			)
 			singleExportMember = strings.Replace(singleExportMember, origMemberArg, `--member="$MEMBER"`, 1)
-			if seProbs := quickstartProblems(singleExportMember, tmpIn); !slices.ContainsFunc(seProbs, func(p string) bool {
+			if seProbs := quickstartProblems(t, singleExportMember, tmpIn); !slices.ContainsFunc(seProbs, func(p string) bool {
 				return strings.Contains(p, "captured $GKE_PROJECT before GKE_PROJECT was defaulted")
 			}) || (runtime.GOOS != "windows" && !slices.ContainsFunc(seProbs, func(p string) bool {
 				return strings.Contains(p, `got --member="serviceAccount:.svc.id.goog[`)
@@ -10724,7 +10772,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				1,
 			)
 			memberAfterEarlyDefault = strings.Replace(memberAfterEarlyDefault, origMemberArg, `--member="$MEMBER"`, 1)
-			if probs := quickstartProblems(memberAfterEarlyDefault, tmpIn); len(probs) != 0 {
+			if probs := quickstartProblems(t, memberAfterEarlyDefault, tmpIn); len(probs) != 0 {
 				t.Errorf("cross-fence MEMBER assigned after GKE_PROJECT default rejected: %v", probs)
 			}
 			memberAfterColonEqDefault := strings.Replace(
@@ -10734,7 +10782,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				1,
 			)
 			memberAfterColonEqDefault = strings.Replace(memberAfterColonEqDefault, origMemberArg, `--member="$MEMBER"`, 1)
-			if probs := quickstartProblems(memberAfterColonEqDefault, tmpIn); len(probs) != 0 {
+			if probs := quickstartProblems(t, memberAfterColonEqDefault, tmpIn); len(probs) != 0 {
 				t.Errorf("cross-fence MEMBER assigned after GKE_PROJECT:=$BQ_PROJECT rejected: %v", probs)
 			}
 			// Valid `: "${GKE_PROJECT:=$BQ_PROJECT}"` and `if [ -z "${GKE_PROJECT:-}" ]`
@@ -10764,7 +10812,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				if docVar == base {
 					t.Fatalf("failed to build %s variant", tc.name)
 				}
-				if probs := quickstartProblems(docVar, tmpIn); len(probs) != 0 {
+				if probs := quickstartProblems(t, docVar, tmpIn); len(probs) != 0 {
 					t.Errorf("valid GKE_PROJECT default (%s) rejected end-to-end: %v", tc.name, probs)
 				}
 			}
@@ -10788,32 +10836,32 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 					1,
 				)
 				docVar = strings.Replace(docVar, origMemberArg, `--member="$MEMBER"`, 1)
-				if probs := quickstartProblems(docVar, tmpIn); len(probs) != 0 {
+				if probs := quickstartProblems(t, docVar, tmpIn); len(probs) != 0 {
 					t.Errorf("valid %s rejected end-to-end: %v", tc.name, probs)
 				}
 			}
 			// Empty default `export GKE_PROJECT="${GKE_PROJECT:-}"` and inverted `-n` guard must fail.
 			emptyGKEProjDoc := strings.Replace(base, `export GKE_PROJECT="${GKE_PROJECT:-$BQ_PROJECT}"`, `export GKE_PROJECT="${GKE_PROJECT:-}"`, 1)
-			if probs := quickstartProblems(emptyGKEProjDoc, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+			if probs := quickstartProblems(t, emptyGKEProjDoc, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
 				return strings.Contains(p, "must define GKE_PROJECT")
 			}) {
 				t.Errorf("empty GKE_PROJECT=${GKE_PROJECT:-} was not rejected: %v", probs)
 			}
 			wrongGuardDoc := strings.Replace(base, `export GKE_PROJECT="${GKE_PROJECT:-$BQ_PROJECT}"`, "if [ -n \"${GKE_PROJECT:-}\" ]; then\n    export GKE_PROJECT=\"$BQ_PROJECT\"\n  fi", 1)
-			if probs := quickstartProblems(wrongGuardDoc, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+			if probs := quickstartProblems(t, wrongGuardDoc, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
 				return strings.Contains(p, `must not force GKE_PROJECT="$BQ_PROJECT"`)
 			}) {
 				t.Errorf("inverted if [ -n ... ] forcing GKE_PROJECT=$BQ_PROJECT was not rejected: %v", probs)
 			}
 			singleQuotedColonNoopDoc := strings.Replace(base, `export GKE_PROJECT="${GKE_PROJECT:-$BQ_PROJECT}"`, `: '${GKE_PROJECT:=$BQ_PROJECT}'`, 1)
-			if probs := quickstartProblems(singleQuotedColonNoopDoc, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+			if probs := quickstartProblems(t, singleQuotedColonNoopDoc, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
 				return strings.Contains(p, "wraps GKE_PROJECT variable expansion in single quotes")
 			}) {
 				t.Errorf("single-quoted : '${GKE_PROJECT:=$BQ_PROJECT}' was not rejected: %v", probs)
 			}
 			// Disjunctive `if [ -z "${GKE_PROJECT:-}" ] || [ -n "$BQ_PROJECT" ]` overwrites set GKE_PROJECT.
 			disjOrGuardDoc := strings.Replace(base, `export GKE_PROJECT="${GKE_PROJECT:-$BQ_PROJECT}"`, `if [ -z "${GKE_PROJECT:-}" ] || [ -n "$BQ_PROJECT" ]; then export GKE_PROJECT="$BQ_PROJECT"; fi`, 1)
-			if probs := quickstartProblems(disjOrGuardDoc, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+			if probs := quickstartProblems(t, disjOrGuardDoc, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
 				return strings.Contains(p, `must not force GKE_PROJECT="$BQ_PROJECT"`)
 			}) {
 				t.Errorf("disjunctive if [ -z GKE_PROJECT ] || [ -n BQ_PROJECT ] was not rejected: %v", probs)
@@ -10826,7 +10874,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				1,
 			)
 			unreachableBeforeMember = strings.Replace(unreachableBeforeMember, origMemberArg, `--member="$MEMBER"`, 1)
-			if uProbs := quickstartProblems(unreachableBeforeMember, tmpIn); !slices.ContainsFunc(uProbs, func(p string) bool {
+			if uProbs := quickstartProblems(t, unreachableBeforeMember, tmpIn); !slices.ContainsFunc(uProbs, func(p string) bool {
 				return strings.Contains(p, "captured $GKE_PROJECT before GKE_PROJECT was defaulted")
 			}) || (runtime.GOOS != "windows" && !slices.ContainsFunc(uProbs, func(p string) bool {
 				return strings.Contains(p, `got --member="serviceAccount:.svc.id.goog[`)
@@ -10834,7 +10882,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				t.Errorf("unreachable conditional GKE_PROJECT default before MEMBER was not rejected statically and live: %v", uProbs)
 			}
 			unreachableInFence := strings.Replace(base, `export GKE_PROJECT="${GKE_PROJECT:-$BQ_PROJECT}"`, `if [ "${NEVER_SET:-}" = 1 ]; then export GKE_PROJECT="${GKE_PROJECT:-$BQ_PROJECT}"; fi`, 1)
-			if probs := quickstartProblems(unreachableInFence, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+			if probs := quickstartProblems(t, unreachableInFence, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
 				return strings.Contains(p, "must define GKE_PROJECT")
 			}) {
 				t.Errorf("unreachable conditional GKE_PROJECT default in fence was not rejected: %v", probs)
@@ -10846,7 +10894,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				1,
 			)
 			memberAfterInFenceDefault = strings.Replace(memberAfterInFenceDefault, origMemberArg, `--member="$MEMBER"`, 1)
-			if probs := quickstartProblems(memberAfterInFenceDefault, tmpIn); len(probs) != 0 {
+			if probs := quickstartProblems(t, memberAfterInFenceDefault, tmpIn); len(probs) != 0 {
 				t.Errorf("in-fence MEMBER assigned after GKE_PROJECT default rejected: %v", probs)
 			}
 			// End-to-end clustered Helm `-in <ns>` and `-in<ns>` plus dangling `-n`/`--namespace`/`-in`.
@@ -10865,11 +10913,11 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 			} {
 				withClustered := helmInstallLineRE.ReplaceAllString(base, tc.helmCmd)
 				goodClustered := gkeMemberBracketRE.ReplaceAllString(withClustered, "$1[observability/"+in.tfDefaultServiceAccountID+in.helmKSASuffix+"]")
-				if probs := quickstartProblems(goodClustered, tmpIn); len(probs) != 0 {
+				if probs := quickstartProblems(t, goodClustered, tmpIn); len(probs) != 0 {
 					t.Errorf("%s matching observability rejected: %v", tc.name, probs)
 				}
 				badClustered := gkeMemberBracketRE.ReplaceAllString(withClustered, "$1[default/"+in.tfDefaultServiceAccountID+in.helmKSASuffix+"]")
-				if probs := quickstartProblems(badClustered, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+				if probs := quickstartProblems(t, badClustered, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
 					return strings.Contains(p, "--member =")
 				}) {
 					t.Errorf("%s mismatched default namespace was not rejected: %v", tc.name, probs)
@@ -10889,7 +10937,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 					t.Errorf("extractHelmInstallTarget(%q) did not report dangling flag: %v", danglingCmd, directProbs)
 				}
 				withDangling := helmInstallLineRE.ReplaceAllString(base, danglingCmd)
-				if probs := quickstartProblems(withDangling, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+				if probs := quickstartProblems(t, withDangling, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
 					return strings.Contains(p, "dangling")
 				}) {
 					t.Errorf("dangling Helm namespace flag %q was not rejected end-to-end: %v", danglingCmd, probs)
@@ -10933,7 +10981,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				},
 			} {
 				validDoc := strings.Replace(base, origValidate, tc.cmd, 1)
-				if probs := quickstartProblems(validDoc, tmpIn); len(probs) != 0 {
+				if probs := quickstartProblems(t, validDoc, tmpIn); len(probs) != 0 {
 					t.Errorf("validator %s rejected end-to-end: %v", tc.name, probs)
 				}
 				narrowedCmd := tc.cmd + " -signals=logs"
@@ -10943,13 +10991,13 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 					bogusCmd = `env -S 'go run ./cmd/bq-otel-validate -project="${BQ_PROJECT}" -dataset="${BQ_DATASET}" -bogus-flag=true'`
 				}
 				narrowedDoc := strings.Replace(base, origValidate, narrowedCmd, 1)
-				if probs := quickstartProblems(narrowedDoc, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+				if probs := quickstartProblems(t, narrowedDoc, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
 					return strings.Contains(p, "shared bq-otel-validate command must validate all three signals")
 				}) {
 					t.Errorf("validator %s with -signals=logs was not caught end-to-end: %v", tc.name, probs)
 				}
 				bogusFlagDoc := strings.Replace(base, origValidate, bogusCmd, 1)
-				if probs := quickstartProblems(bogusFlagDoc, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+				if probs := quickstartProblems(t, bogusFlagDoc, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
 					return strings.Contains(p, "unknown flag -bogus-flag for cmd/bq-otel-validate")
 				}) {
 					t.Errorf("validator %s with -bogus-flag was not caught end-to-end: %v", tc.name, probs)
@@ -10966,7 +11014,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				`env -S "go run ./cmd/bq-otel-validate -project='\${BQ_PROJECT}' -dataset='\${BQ_DATASET}'"`,
 			} {
 				nonExecDoc := strings.Replace(base, origValidate, nonExecCmd, 1)
-				if probs := quickstartProblems(nonExecDoc, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+				if probs := quickstartProblems(t, nonExecDoc, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
 					return strings.Contains(p, "missing bq-otel-validate bash block")
 				}) {
 					t.Errorf("non-executing/invalid %q was not caught as missing validate block: %v", nonExecCmd, probs)
@@ -10988,7 +11036,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 			name := p[0] + "_" + p[1] + "_" + p[2]
 			t.Run(name, func(t *testing.T) {
 				permDoc := rewriteHelmThreeSignalsOrder(base, p[0], p[1], p[2])
-				if probs := quickstartProblems(permDoc, in); len(probs) != 0 {
+				if probs := quickstartProblems(t, permDoc, in); len(probs) != 0 {
 					t.Fatalf("permutation %s rejected: %v", name, probs)
 				}
 				rev := reverseHelmThreeSignalsOrder(permDoc)
@@ -10998,7 +11046,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				if roundTrip := reverseHelmThreeSignalsOrder(rev); roundTrip != permDoc {
 					t.Fatalf("reverseHelmThreeSignalsOrder was not self-inverse on permutation %s", name)
 				}
-				if probs := quickstartProblems(rev, in); len(probs) != 0 {
+				if probs := quickstartProblems(t, rev, in); len(probs) != 0 {
 					t.Fatalf("reversed permutation %s rejected: %v", name, probs)
 				}
 				// Verify negative controls still mutate and fire from this permutation.
@@ -11006,7 +11054,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				if noCaveat == permDoc {
 					t.Fatalf("failed to drop Track B caveat on permutation %s", name)
 				}
-				if probs := quickstartProblems(noCaveat, in); !slices.ContainsFunc(probs, func(s string) bool {
+				if probs := quickstartProblems(t, noCaveat, in); !slices.ContainsFunc(probs, func(s string) bool {
 					return strings.Contains(s, "Track B prose must distinguish Helm")
 				}) {
 					t.Fatalf("dropping Track B caveat not rejected on permutation %s: %v", name, probs)
@@ -11051,7 +11099,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 					t.Fatalf("failed to inject %s into terraform apply", tc.varFlag)
 				}
 				// Keeping the module default GSA when service_account_id is overridden must fail.
-				if probs := quickstartProblems(withTFVar, in); !slices.ContainsFunc(probs, func(p string) bool {
+				if probs := quickstartProblems(t, withTFVar, in); !slices.ContainsFunc(probs, func(p string) bool {
 					return strings.Contains(p, "must target exact GCP service account")
 				}) {
 					t.Fatalf("stale default GSA not rejected when %s is set: %v", tc.varFlag, probs)
@@ -11063,7 +11111,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 					`"`+tc.saID+`@`,
 					1,
 				)
-				if probs := quickstartProblems(matched, in); len(probs) != 0 {
+				if probs := quickstartProblems(t, matched, in); len(probs) != 0 {
 					t.Fatalf("matching overridden service_account_id GSA rejected: %v", probs)
 				}
 				if tc.name == "equals_quoted_var_flag" {
@@ -11081,13 +11129,13 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 			if withTFEnv == base {
 				t.Fatal("failed to inject TF_VAR_service_account_id into Section 1 bash block")
 			}
-			if probs := quickstartProblems(withTFEnv, in); !slices.ContainsFunc(probs, func(p string) bool {
+			if probs := quickstartProblems(t, withTFEnv, in); !slices.ContainsFunc(probs, func(p string) bool {
 				return strings.Contains(p, "must target exact GCP service account")
 			}) {
 				t.Fatalf("stale default GSA not rejected when TF_VAR_service_account_id=telemetry-prod is exported: %v", probs)
 			}
 			matched := strings.Replace(withTFEnv, `"`+in.tfDefaultServiceAccountID+`@`, `"telemetry-prod@`, 1)
-			if probs := quickstartProblems(matched, in); len(probs) != 0 {
+			if probs := quickstartProblems(t, matched, in); len(probs) != 0 {
 				t.Fatalf("matching TF_VAR_service_account_id GSA rejected: %v", probs)
 			}
 		})
@@ -11098,7 +11146,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				"-var=\"location=$BQ_LOCATION\" \\\n  -var-file=prod.tfvars",
 				1,
 			)
-			if probs := quickstartProblems(withExtVarFile, in); !slices.ContainsFunc(probs, func(p string) bool {
+			if probs := quickstartProblems(t, withExtVarFile, in); !slices.ContainsFunc(probs, func(p string) bool {
 				return strings.Contains(p, "-var-file=")
 			}) {
 				t.Fatalf("external -var-file=prod.tfvars was not rejected: %v", probs)
@@ -11110,7 +11158,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				"-var=\"location=$BQ_LOCATION\" \\\n  -var=\"service_account_id="+in.tfDefaultServiceAccountID+"\" \\\n  -var-file=prod.tfvars",
 				1,
 			)
-			if probs := quickstartProblems(withVarThenExtVarFile, in); !slices.ContainsFunc(probs, func(p string) bool {
+			if probs := quickstartProblems(t, withVarThenExtVarFile, in); !slices.ContainsFunc(probs, func(p string) bool {
 				return strings.Contains(p, "-var-file=")
 			}) {
 				t.Fatalf("-var followed by external -var-file=prod.tfvars was not rejected: %v", probs)
@@ -11133,13 +11181,13 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				"-var=\"location=$BQ_LOCATION\" \\\n  -var=\"service_account_id=first-sa\" \\\n  -var-file=custom.tfvars",
 				1,
 			)
-			if probs := quickstartProblems(withVarThenLocalFile, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
+			if probs := quickstartProblems(t, withVarThenLocalFile, tmpIn); !slices.ContainsFunc(probs, func(p string) bool {
 				return strings.Contains(p, "must target exact GCP service account")
 			}) {
 				t.Fatalf("stale default GSA not rejected end-to-end with -var-file=custom.tfvars: %v", probs)
 			}
 			matched := strings.Replace(withVarThenLocalFile, `"`+in.tfDefaultServiceAccountID+`@`, `"chdir-override-sa@`, 1)
-			if probs := quickstartProblems(matched, tmpIn); len(probs) != 0 {
+			if probs := quickstartProblems(t, matched, tmpIn); len(probs) != 0 {
 				t.Fatalf("matching chdir-override-sa GSA rejected end-to-end: %v", probs)
 			}
 		})
@@ -11156,7 +11204,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 		if withComment == base {
 			t.Fatal("failed to insert -signals comment note")
 		}
-		if probs := quickstartProblems(withComment, in); len(probs) != 0 {
+		if probs := quickstartProblems(t, withComment, in); len(probs) != 0 {
 			t.Errorf("valid -signals comment note unexpectedly rejected: %v", probs)
 		}
 		withProse := strings.Replace(
@@ -11168,7 +11216,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 		if withProse == base {
 			t.Fatal("failed to insert -signals prose note")
 		}
-		if probs := quickstartProblems(withProse, in); len(probs) != 0 {
+		if probs := quickstartProblems(t, withProse, in); len(probs) != 0 {
 			t.Errorf("valid -signals prose note unexpectedly rejected: %v", probs)
 		}
 		// Malformed explicit `-signals=` assignments in validate section must fail.
@@ -11185,7 +11233,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 				"# Pass -quarantine=false if otel_quarantine was not provisioned.\n# Example: "+badFlag+" for testing.",
 				1,
 			)
-			if probs := quickstartProblems(badDoc, in); !slices.ContainsFunc(probs, func(p string) bool {
+			if probs := quickstartProblems(t, badDoc, in); !slices.ContainsFunc(probs, func(p string) bool {
 				return strings.Contains(p, "invalid bq-otel-validate -signals=")
 			}) {
 				t.Errorf("malformed %s in validate section was not rejected: %v", badFlag, probs)
@@ -11227,7 +11275,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 		if cautioned == base {
 			t.Fatal("failed to construct negated Helm caution variant")
 		}
-		if probs := quickstartProblems(cautioned, in); len(probs) != 0 {
+		if probs := quickstartProblems(t, cautioned, in); len(probs) != 0 {
 			t.Errorf("negated Helm cautions unexpectedly rejected: %v", probs)
 		}
 	})
@@ -11256,13 +11304,13 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 			{name: "from_detached_up_d_with_up_comment", doc: detachedWithComment},
 		} {
 			t.Run(start.name, func(t *testing.T) {
-				if probs := quickstartProblems(start.doc, in); len(probs) != 0 {
+				if probs := quickstartProblems(t, start.doc, in); len(probs) != 0 {
 					t.Fatalf("starting form %s rejected: %v", start.name, probs)
 				}
 				for _, flag := range []string{"-d", "--detach"} {
 					detached := setComposeUpDetachFlag(start.doc, flag)
 					detached = composeForegroundLineRE.ReplaceAllString(detached, "")
-					if probs := quickstartProblems(detached, in); len(probs) != 0 {
+					if probs := quickstartProblems(t, detached, in); len(probs) != 0 {
 						t.Errorf("detached compose up (%s) without foreground note unexpectedly rejected: %v", flag, probs)
 					}
 					if flag == "-d" {
@@ -11272,7 +11320,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 					}
 					// Dropping -d/--detach while still omitting the foreground note must fail.
 					foregroundNoNote := setComposeUpDetachFlag(detached, "")
-					if probs := quickstartProblems(foregroundNoNote, in); !slices.ContainsFunc(probs, func(p string) bool {
+					if probs := quickstartProblems(t, foregroundNoNote, in); !slices.ContainsFunc(probs, func(p string) bool {
 						return strings.Contains(p, "Docker Compose bullet must note that compose up runs in the foreground")
 					}) {
 						t.Errorf("foreground compose up without foreground note not rejected after dropping %s: %v", flag, probs)
@@ -11286,7 +11334,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 					if trick == fgNoNote {
 						t.Fatalf("failed to append %q to docker compose up line (%s)", suffix, start.name)
 					}
-					if probs := quickstartProblems(trick, in); !slices.ContainsFunc(probs, func(p string) bool {
+					if probs := quickstartProblems(t, trick, in); !slices.ContainsFunc(probs, func(p string) bool {
 						return strings.Contains(p, "Docker Compose bullet must note that compose up runs in the foreground")
 					}) {
 						t.Errorf("foreground compose up followed by %q unexpectedly treated as detached (%s): %v", suffix, start.name, probs)
@@ -11312,7 +11360,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 		if adopted == base {
 			t.Fatal("combined equivalent edits did not change quickstart.md")
 		}
-		for _, p := range quickstartProblems(adopted, in) {
+		for _, p := range quickstartProblems(t, adopted, in) {
 			t.Errorf("combined equivalent doc rejected: %s", p)
 		}
 		for _, v := range bidirectional {
@@ -11320,7 +11368,7 @@ func TestQuickstartRejectsMutations(t *testing.T) {
 			if toggled == adopted {
 				t.Fatalf("bidirectional variant %s became a no-op after adopting equivalent edits", v.name)
 			}
-			for _, p := range quickstartProblems(toggled, in) {
+			for _, p := range quickstartProblems(t, toggled, in) {
 				t.Errorf("toggled bidirectional variant %s rejected: %s", v.name, p)
 			}
 		}
