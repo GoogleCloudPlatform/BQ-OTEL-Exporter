@@ -13,6 +13,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -40,6 +41,7 @@ import (
 	storageapi "google.golang.org/api/storage/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/resolver"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 )
@@ -1897,4 +1899,216 @@ func TestBigQueryWriteOptionsRejectsEndpointPath(t *testing.T) {
 			t.Errorf("REST endpoint = %q, want %q", ep, want)
 		}
 	})
+}
+
+type captureResolverBuilder struct {
+	scheme  string
+	onBuild func(endpoint string)
+}
+
+func (b *captureResolverBuilder) Scheme() string { return b.scheme }
+
+func (b *captureResolverBuilder) Build(target resolver.Target, cc resolver.ClientConn, _ resolver.BuildOptions) (resolver.Resolver, error) {
+	ep := target.Endpoint()
+	if b.onBuild != nil {
+		b.onBuild(ep)
+	}
+	if err := cc.UpdateState(resolver.State{
+		Addresses: []resolver.Address{{Addr: ep}},
+	}); err != nil {
+		return nil, err
+	}
+	return nopResolver{}, nil
+}
+
+type nopResolver struct{}
+
+func (nopResolver) ResolveNow(resolver.ResolveNowOptions) {}
+func (nopResolver) Close()                                {}
+
+func TestBigQueryWriteOptionsDerivesNonDefaultUniverseEndpointUnderMTLS(t *testing.T) {
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "always")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	privPEM := generateRSAPrivateKeyPEM(t)
+	gduSA := writeServiceAccountCredFile(t, privPEM, "googleapis.com")
+	sovereignSA := writeServiceAccountCredFile(t, privPEM, "sovereign.example")
+	mixedCaseSA := writeServiceAccountCredFile(t, privPEM, "Apis-Tpclp.Goog")
+
+	nestedImpersonatedPath := filepath.Join(t.TempDir(), "imp_nested_write.json")
+	if err := os.WriteFile(nestedImpersonatedPath, []byte(`{
+		"type": "impersonated_service_account",
+		"service_account_impersonation_url": "https://iamcredentials.sovereign.example/v1/projects/-/serviceAccounts/target@test-proj.iam.gserviceaccount.com:generateAccessToken",
+		"source_credentials": {
+			"type": "authorized_user",
+			"client_id": "cid",
+			"client_secret": "csec",
+			"refresh_token": "rtok",
+			"universe_domain": "Sovereign.Example"
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name      string
+		envUD     string
+		adcFile   string
+		cfg       Config
+		extraOpts []option.ClientOption
+		wantHost  string
+	}{
+		{
+			name:     "sovereign credentials-file derives bigquerystorage.<universe>:443 under mTLS always",
+			cfg:      Config{CredentialsFile: sovereignSA},
+			wantHost: "bigquerystorage.sovereign.example:443",
+		},
+		{
+			name:     "mixed-case credentials-file and flag lowercases derived write endpoint",
+			cfg:      Config{CredentialsFile: mixedCaseSA, UniverseDomain: "APIS-TPCLP.GOOG"},
+			wantHost: "bigquerystorage.apis-tpclp.goog:443",
+		},
+		{
+			name:     "zero-flag GOOGLE_CLOUD_UNIVERSE_DOMAIN derives bigquerystorage.<universe>:443",
+			envUD:    "sovereign.example",
+			adcFile:  sovereignSA,
+			cfg:      Config{},
+			wantHost: "bigquerystorage.sovereign.example:443",
+		},
+		{
+			name:      "explicit -universe-domain with WithoutAuthentication derives bigquerystorage.<universe>:443",
+			cfg:       Config{UniverseDomain: "sovereign.example"},
+			extraOpts: []option.ClientOption{option.WithoutAuthentication()},
+			wantHost:  "bigquerystorage.sovereign.example:443",
+		},
+		{
+			name:     "nested impersonated_service_account source_credentials universe derives write endpoint",
+			cfg:      Config{CredentialsFile: nestedImpersonatedPath},
+			wantHost: "bigquerystorage.sovereign.example:443",
+		},
+		{
+			name: "explicit -bigquery-endpoint takes precedence over non-default universe derivation",
+			cfg: Config{
+				CredentialsFile:  sovereignSA,
+				UniverseDomain:   "sovereign.example",
+				BigQueryEndpoint: "https://write-psc.sovereign.example:8443",
+			},
+			wantHost: "write-psc.sovereign.example:8443",
+		},
+		{
+			name:     "default googleapis.com universe preserves mTLS endpoint under mTLS always",
+			cfg:      Config{CredentialsFile: gduSA, UniverseDomain: "googleapis.com"},
+			wantHost: "bigquerystorage.mtls.googleapis.com:443",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.envUD)
+			if tc.adcFile != "" {
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", tc.adcFile)
+			}
+
+			var (
+				mu          sync.Mutex
+				dialTargets []string
+			)
+			callCtx, cancelCall := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancelCall()
+
+			sentinel := errors.New("captured write dial")
+			rb := &captureResolverBuilder{scheme: "dns"}
+			extra := append(slices.Clone(tc.extraOpts),
+				option.WithGRPCDialOption(grpc.WithResolvers(rb)),
+				option.WithGRPCDialOption(grpc.WithContextDialer(func(_ context.Context, addr string) (net.Conn, error) {
+					mu.Lock()
+					dialTargets = append(dialTargets, addr)
+					mu.Unlock()
+					cancelCall()
+					return nil, sentinel
+				})),
+			)
+
+			wOpts, closeW, err := tc.cfg.BigQueryWriteOptions(context.Background(), extra...)
+			if err != nil {
+				t.Fatalf("BigQueryWriteOptions: %v", err)
+			}
+			defer closeW()
+
+			mwClient, err := managedwriter.NewClient(context.Background(), "test-proj", wOpts...)
+			if err != nil {
+				t.Fatalf("managedwriter.NewClient: %v", err)
+			}
+			defer func() { _ = mwClient.Close() }()
+
+			_, _ = mwClient.GetWriteStream(callCtx, &storagepb.GetWriteStreamRequest{
+				Name: "projects/test-proj/datasets/otel/tables/otel_spans/streams/_default",
+			})
+
+			mu.Lock()
+			got := slices.Clone(dialTargets)
+			mu.Unlock()
+			if len(got) == 0 {
+				t.Fatalf("expected managedwriter client to attempt a dial to %q, got none", tc.wantHost)
+			}
+			for _, addr := range got {
+				if addr != tc.wantHost {
+					t.Errorf("managedwriter dialed %q, want %q", addr, tc.wantHost)
+				}
+			}
+		})
+	}
+}
+
+func TestValidateBigQueryWriteEndpoint(t *testing.T) {
+	const secretSentinel = "WRITE_ENDPOINT_VALIDATE_SECRET_8412"
+
+	var nilCfg *Config
+	if err := nilCfg.ValidateBigQueryWriteEndpoint(); err != nil {
+		t.Fatalf("(*Config)(nil).ValidateBigQueryWriteEndpoint() = %v, want nil", err)
+	}
+	if err := (&Config{}).ValidateBigQueryWriteEndpoint(); err != nil {
+		t.Fatalf("empty Config.ValidateBigQueryWriteEndpoint() = %v, want nil", err)
+	}
+
+	for _, ep := range []string{
+		"https://bigquerystorage-psc.p.googleapis.com",
+		"https://bigquerystorage-psc.p.googleapis.com/",
+		"https://bigquerystorage-psc.p.googleapis.com:443",
+		"bigquerystorage-psc.p.googleapis.com:443",
+		"http://127.0.0.1:8080",
+	} {
+		t.Run("valid/"+ep, func(t *testing.T) {
+			if err := (&Config{BigQueryEndpoint: ep}).ValidateBigQueryWriteEndpoint(); err != nil {
+				t.Errorf("ValidateBigQueryWriteEndpoint(%q) = %v, want nil", ep, err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name     string
+		endpoint string
+		want     string
+	}{
+		{name: "https path", endpoint: "https://proxy.example.com/v1", want: "must not include a URL path"},
+		{name: "https path with secret", endpoint: "https://proxy.example.com/prefix/" + secretSentinel, want: "must not include a URL path"},
+		{name: "loopback http path", endpoint: "http://127.0.0.1:8080/prefix", want: "must not include a URL path"},
+		{name: "encoded slash path", endpoint: "https://proxy.example.com/%2f", want: "must not include a URL path"},
+		{name: "non-loopback http", endpoint: "http://proxy.example.com:443", want: "plain http:// is only allowed for loopback"},
+		{name: "blank endpoint", endpoint: "   ", want: "must not be blank"},
+	} {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			err := (&Config{BigQueryEndpoint: tc.endpoint}).ValidateBigQueryWriteEndpoint()
+			if err == nil {
+				t.Fatalf("ValidateBigQueryWriteEndpoint(%q) = nil, want error containing %q", tc.endpoint, tc.want)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %q, want substring %q", err.Error(), tc.want)
+			}
+			if strings.Contains(err.Error(), secretSentinel) {
+				t.Fatalf("error leaked secret sentinel: %q", err.Error())
+			}
+		})
+	}
 }

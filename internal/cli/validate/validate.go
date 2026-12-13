@@ -299,6 +299,9 @@ func dryRunSQL(project, dataset string, v companionView) string {
 // query jobs in the project at all.
 const jobsCreateProbeSQL = "SELECT 1"
 
+// newBigQueryClient wraps bq.NewClient so unit tests can inspect forwarded options.
+var newBigQueryClient = bq.NewClient
+
 // Run checks the dataset cfg names and reports every check's outcome. It
 // returns an error, and no report, when cfg is invalid or the BigQuery client
 // cannot be created. When ctx ends early it returns the checks made so far
@@ -321,14 +324,13 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		opts := []option.ClientOption{option.WithHTTPClient(hc)}
 		if endpoint != "" {
 			opts = append(opts, option.WithEndpoint(endpoint))
-		} else {
-			for _, opt := range httpOpts {
-				if rt := reflect.TypeOf(opt); rt != nil && rt.Name() == "withUniverseDomain" {
-					opts = append(opts, opt)
-				}
+		}
+		for _, opt := range httpOpts {
+			if rt := reflect.TypeOf(opt); rt != nil && rt.Name() == "withUniverseDomain" {
+				opts = append(opts, opt)
 			}
 		}
-		client, err = bq.NewClient(ctx, cfg.Project, opts...)
+		client, err = newBigQueryClient(ctx, cfg.Project, opts...)
 		if err != nil {
 			return nil, fmt.Errorf("creating BigQuery client: %w", err)
 		}

@@ -151,6 +151,10 @@ func (s BigQuerySource) Validate() error {
 	return nil
 }
 
+// newBigQueryService wraps bigqueryapi.NewService so unit tests can inspect
+// forwarded options.
+var newBigQueryService = bigqueryapi.NewService
+
 // ReplayBigQuery reads quarantine rows straight from src's table and replays
 // them as Replay does. It runs one parameterized GoogleSQL query whose WHERE
 // clause compares ingest_time with the run's time window, so BigQuery prunes
@@ -230,14 +234,13 @@ func ReplayBigQuery(ctx context.Context, src BigQuerySource, sink Sink, opts Opt
 	svcOpts := []option.ClientOption{option.WithHTTPClient(hc)}
 	if endpoint != "" {
 		svcOpts = append(svcOpts, option.WithEndpoint(endpoint))
-	} else {
-		for _, opt := range httpOpts {
-			if rt := reflect.TypeOf(opt); rt != nil && rt.Name() == "withUniverseDomain" {
-				svcOpts = append(svcOpts, opt)
-			}
+	}
+	for _, opt := range httpOpts {
+		if rt := reflect.TypeOf(opt); rt != nil && rt.Name() == "withUniverseDomain" {
+			svcOpts = append(svcOpts, opt)
 		}
 	}
-	svc, err := bigqueryapi.NewService(ctx, svcOpts...)
+	svc, err := newBigQueryService(ctx, svcOpts...)
 	if err != nil {
 		return Summary{}, fmt.Errorf("creating BigQuery client: %w", err)
 	}
