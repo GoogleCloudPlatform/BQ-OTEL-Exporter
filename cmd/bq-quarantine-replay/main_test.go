@@ -2147,6 +2147,9 @@ func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 	})
 
 	t.Run("staging_closes_both_handles_and_syncs_before_rename", func(t *testing.T) {
+		if !supportsStagedACLVerification() {
+			t.Skip("staged replacement requires platform ACL verification")
+		}
 		dir := t.TempDir()
 		outPath := filepath.Join(dir, "out.jsonl")
 		if err := os.WriteFile(outPath, []byte("preexisting-content\n"), 0o600); err != nil {
@@ -2237,6 +2240,9 @@ func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 	})
 
 	t.Run("staging_rename_failure_cleans_temp_and_handles_reopen", func(t *testing.T) {
+		if !supportsStagedACLVerification() {
+			t.Skip("staged replacement requires platform ACL verification")
+		}
 		const orig = "preexisting-longer-untouched\n"
 		for _, tc := range []struct {
 			name         string
@@ -2379,6 +2385,9 @@ func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 	})
 
 	t.Run("staging_close_staged_failure_cleans_temp_and_preserves_original", func(t *testing.T) {
+		if !supportsStagedACLVerification() {
+			t.Skip("staged replacement requires platform ACL verification")
+		}
 		const orig = "preexisting-before-tmp-close-err\n"
 		dir := t.TempDir()
 		outPath := filepath.Join(dir, "out.jsonl")
@@ -2445,6 +2454,9 @@ func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 	})
 
 	t.Run("staging_close_original_failure_cleans_temp_and_reopens", func(t *testing.T) {
+		if !supportsStagedACLVerification() {
+			t.Skip("staged replacement requires platform ACL verification")
+		}
 		const orig = "preexisting-before-close-err\n"
 		for _, tc := range []struct {
 			name       string
@@ -2547,6 +2559,9 @@ func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 	})
 
 	t.Run("staging_sync_error_and_chmod_fallback", func(t *testing.T) {
+		if !supportsStagedACLVerification() {
+			t.Skip("staged replacement requires platform ACL verification")
+		}
 		t.Run("sync_error_cleans_temp_and_preserves_original", func(t *testing.T) {
 			const orig = "preserve-on-sync-err\n"
 			dir := t.TempDir()
@@ -2658,6 +2673,9 @@ func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 	})
 
 	t.Run("staging_reopen_or_seek_after_commit_failure_reports_without_rollback", func(t *testing.T) {
+		if !supportsStagedACLVerification() {
+			t.Skip("staged replacement requires platform ACL verification")
+		}
 		for _, tc := range []struct {
 			name    string
 			mode    string // "reopen_fail", "identity_mismatch", "seek_fail"
@@ -2815,24 +2833,122 @@ func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 				t.Fatalf("out.jsonl = %q, want %q", gotOrig, want)
 			}
 		})
+		t.Run("empty_target_file_skips_staging", func(t *testing.T) {
+			dir := t.TempDir()
+			outPath := filepath.Join(dir, "empty.jsonl")
+			if err := os.WriteFile(outPath, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := newDeferredTruncateFile(origFile)
+			t.Cleanup(func() { _ = w.Close() })
+
+			origCreate := createTempOutput
+			t.Cleanup(func() { createTempOutput = origCreate })
+			createCalled := false
+			createTempOutput = func(d, pattern string) (outputFile, error) {
+				createCalled = true
+				return os.CreateTemp(d, pattern)
+			}
+
+			if _, err := w.Write([]byte("line1\n")); err != nil {
+				t.Fatalf("Write() = %v, want nil", err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("Close() = %v, want nil", err)
+			}
+			if createCalled {
+				t.Fatal("createTempOutput called on empty target file")
+			}
+			got, err := os.ReadFile(outPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := "line1\n"; string(got) != want {
+				t.Fatalf("empty.jsonl = %q, want %q", got, want)
+			}
+		})
+
+		t.Run("unconfirmable_acl_platform_falls_back_in_place_without_staging", func(t *testing.T) {
+			if supportsStagedACLVerification() {
+				t.Skip("platform supports ACL parity verification")
+			}
+			dir := t.TempDir()
+			outPath := filepath.Join(dir, "out.jsonl")
+			if err := os.WriteFile(outPath, []byte("preexisting-content\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := newDeferredTruncateFile(origFile)
+			t.Cleanup(func() { _ = w.Close() })
+
+			origCreate := createTempOutput
+			t.Cleanup(func() { createTempOutput = origCreate })
+			createCalled := false
+			createTempOutput = func(d, pattern string) (outputFile, error) {
+				createCalled = true
+				return os.CreateTemp(d, pattern)
+			}
+
+			if _, err := w.Write([]byte("in-place\n")); err != nil {
+				t.Fatalf("Write() = %v, want nil", err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("Close() = %v, want nil", err)
+			}
+			if createCalled {
+				t.Fatal("createTempOutput called on platform without ACL verification")
+			}
+			got, err := os.ReadFile(outPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := "in-place\n"; string(got) != want {
+				t.Fatalf("out.jsonl = %q, want %q", got, want)
+			}
+		})
 	})
 }
 
 type spyTempFile struct {
 	*os.File
 	chmodErr   error
+	writeErr   error
+	writeShort int
 	syncErr    error
 	closeErr   error
 	seekErr    error
+	chmodCalls int
+	writeCalls int
 	syncCalls  int
 	closeCalls int
 }
 
 func (f *spyTempFile) Chmod(mode fs.FileMode) error {
+	f.chmodCalls++
 	if f.chmodErr != nil {
 		return f.chmodErr
 	}
 	return f.File.Chmod(mode)
+}
+
+func (f *spyTempFile) Write(p []byte) (int, error) {
+	f.writeCalls++
+	if f.writeErr != nil {
+		toWrite := p
+		if f.writeShort > 0 && f.writeShort < len(p) {
+			toWrite = p[:f.writeShort]
+		}
+		n, _ := f.File.Write(toWrite)
+		return n, f.writeErr
+	}
+	return f.File.Write(p)
 }
 
 func (f *spyTempFile) Sync() error {

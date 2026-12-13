@@ -421,7 +421,11 @@ func reopenVerifiedOutput(name string, wantFI os.FileInfo) (outputFile, error) {
 
 func (w *deferredTruncateFile) stageFirstRegularWriteLocked(p []byte, fi os.FileInfo) (bool, int, error) {
 	osFile, ok := w.file.(*os.File)
-	if !ok || w.name == "" {
+	if !ok || w.name == "" || fi.Size() == 0 || !supportsStagedACLVerification() {
+		return false, 0, nil
+	}
+	const specialModeBits = os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+	if fi.Mode()&specialModeBits != 0 {
 		return false, 0, nil
 	}
 	lfi, err := os.Lstat(w.name)
@@ -431,7 +435,8 @@ func (w *deferredTruncateFile) stageFirstRegularWriteLocked(p []byte, fi os.File
 	if hasMultipleHardLinks(fi) || hasMultipleHardLinks(lfi) {
 		return false, 0, nil
 	}
-	tmp, err := createTempOutput(filepath.Dir(w.name), ".bq-replay-tmp-*")
+	targetDir := filepath.Dir(w.name)
+	tmp, err := createTempOutput(targetDir, ".bq-replay-tmp-*")
 	if err != nil {
 		// No staged data was written yet; fall back to direct in-place
 		// write-before-truncate while w.file remains open and valid.
@@ -442,14 +447,28 @@ func (w *deferredTruncateFile) stageFirstRegularWriteLocked(p []byte, fi os.File
 		_ = closeOutputFile(tmp)
 		_ = removeStagedOutput(tmpName)
 	}
-	chownStagingFile(tmp, fi)
-	if perm := fi.Mode().Perm(); perm != 0o600 {
-		if chmodder, ok := tmp.(interface{ Chmod(os.FileMode) error }); ok {
-			if cerr := chmodder.Chmod(perm); cerr != nil {
-				cleanupTmp()
-				return false, 0, nil
-			}
-		}
+	if !chownStagingFile(tmp, fi) {
+		cleanupTmp()
+		return false, 0, nil
+	}
+	chmodder, ok := tmp.(interface{ Chmod(os.FileMode) error })
+	if !ok {
+		cleanupTmp()
+		return false, 0, nil
+	}
+	wantPerm := fi.Mode().Perm()
+	if cerr := chmodder.Chmod(wantPerm); cerr != nil {
+		cleanupTmp()
+		return false, 0, nil
+	}
+	preWriteFI, err := tmp.Stat()
+	if err != nil || preWriteFI.Mode()&specialModeBits != 0 || preWriteFI.Mode().Perm() != wantPerm {
+		cleanupTmp()
+		return false, 0, nil
+	}
+	if !verifyStagedOutputSecurity(targetDir, osFile, fi, tmp, preWriteFI) {
+		cleanupTmp()
+		return false, 0, nil
 	}
 	n, werr := tmp.Write(p)
 	if werr == nil && n < len(p) {

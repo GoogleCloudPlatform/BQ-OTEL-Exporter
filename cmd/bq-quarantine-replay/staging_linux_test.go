@@ -1,0 +1,544 @@
+// Copyright 2026 Google LLC
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build linux
+
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+const umaskHelperEnv = "BQ_QUARANTINE_REPLAY_UMASK_HELPER"
+
+type posixACLEntry struct {
+	tag  uint16
+	perm uint16
+	id   uint32
+}
+
+const (
+	aclTagUserObj  uint16 = 0x01
+	aclTagUser     uint16 = 0x02
+	aclTagGroupObj uint16 = 0x04
+	aclTagGroup    uint16 = 0x08
+	aclTagMask     uint16 = 0x10
+	aclTagOther    uint16 = 0x20
+	aclPermRead    uint16 = 0x04
+	aclPermRW      uint16 = 0x06
+	aclPermRWX     uint16 = 0x07
+	aclUndefinedID uint32 = 0xffffffff
+)
+
+func encodePosixACL(entries ...posixACLEntry) []byte {
+	buf := make([]byte, 4+8*len(entries))
+	binary.LittleEndian.PutUint32(buf[:4], 2)
+	for i, e := range entries {
+		off := 4 + i*8
+		binary.LittleEndian.PutUint16(buf[off:off+2], e.tag)
+		binary.LittleEndian.PutUint16(buf[off+2:off+4], e.perm)
+		binary.LittleEndian.PutUint32(buf[off+4:off+8], e.id)
+	}
+	return buf
+}
+
+func TestDeferredTruncateFileLinuxACLParity(t *testing.T) {
+	uid := uint32(os.Geteuid())
+	gid := uint32(os.Getegid())
+
+	setDefaultGroupReadACL := func(t *testing.T, dir string) {
+		t.Helper()
+		acl := encodePosixACL(
+			posixACLEntry{tag: aclTagUserObj, perm: aclPermRWX, id: aclUndefinedID},
+			posixACLEntry{tag: aclTagGroupObj, perm: 0, id: aclUndefinedID},
+			posixACLEntry{tag: aclTagGroup, perm: aclPermRead, id: gid},
+			posixACLEntry{tag: aclTagMask, perm: aclPermRead, id: aclUndefinedID},
+			posixACLEntry{tag: aclTagOther, perm: 0, id: aclUndefinedID},
+		)
+		if err := unix.Setxattr(dir, "system.posix_acl_default", acl, 0); err != nil {
+			if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.ENOSYS) {
+				t.Skipf("POSIX ACL xattrs unsupported on %s: %v", dir, err)
+			}
+			t.Fatalf("Setxattr(system.posix_acl_default): %v", err)
+		}
+	}
+
+	assertNoLeftoverTmp := func(t *testing.T, dir string) {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".bq-replay-tmp-") {
+				t.Fatalf("leftover staging temp file %q in %q", entry.Name(), dir)
+			}
+		}
+	}
+
+	t.Run("shared_dir_default_acl_falls_back_in_place_and_keeps_0600_private", func(t *testing.T) {
+		dir := t.TempDir()
+		inPath := filepath.Join(dir, "in.jsonl")
+		outPath := filepath.Join(dir, "out.jsonl")
+		if err := os.WriteFile(inPath, []byte(quarantineLine(t, "acl-private-span")), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(outPath, []byte("preexisting-private-telemetry\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(outPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		setDefaultGroupReadACL(t, dir)
+
+		if _, present, err := readPathXattrBytes(outPath, "system.posix_acl_access"); err != nil || present {
+			t.Fatalf("initial access ACL got present=%v err=%v, want false/nil", present, err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"-input=" + inPath, "-output=" + outPath}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("run() = %d, stderr=%s", code, stderr.String())
+		}
+
+		fi, err := os.Stat(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := fi.Mode().Perm(), os.FileMode(0o600); got != want {
+			t.Fatalf("out.jsonl mode = %04o, want %04o", got, want)
+		}
+		if acl, present, err := readPathXattrBytes(outPath, "system.posix_acl_access"); err != nil || present {
+			t.Fatalf("out.jsonl inherited POSIX ACL after replay: present=%v len=%d err=%v, want no ACL", present, len(acl), err)
+		}
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(got), "acl-private-span") {
+			t.Fatalf("out.jsonl = %q, want replayed span", string(got))
+		}
+		assertNoLeftoverTmp(t, dir)
+	})
+
+	t.Run("shared_dir_default_acl_with_0640_target_falls_back_without_widening", func(t *testing.T) {
+		dir := t.TempDir()
+		outPath := filepath.Join(dir, "out.jsonl")
+		if err := os.WriteFile(outPath, []byte("older-longer-private-group\n"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(outPath, 0o640); err != nil {
+			t.Fatal(err)
+		}
+
+		// Add a default ACL granting read access to a distinct UID so mode
+		// 0640 on a freshly staged file would activate that ACL via mask::r--.
+		acl := encodePosixACL(
+			posixACLEntry{tag: aclTagUserObj, perm: aclPermRWX, id: aclUndefinedID},
+			posixACLEntry{tag: aclTagUser, perm: aclPermRead, id: uid + 1},
+			posixACLEntry{tag: aclTagGroupObj, perm: aclPermRead, id: aclUndefinedID},
+			posixACLEntry{tag: aclTagMask, perm: aclPermRead, id: aclUndefinedID},
+			posixACLEntry{tag: aclTagOther, perm: 0, id: aclUndefinedID},
+		)
+		if err := unix.Setxattr(dir, "system.posix_acl_default", acl, 0); err != nil {
+			if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.ENOSYS) {
+				t.Skipf("POSIX ACL xattrs unsupported on %s: %v", dir, err)
+			}
+			t.Fatalf("Setxattr(system.posix_acl_default): %v", err)
+		}
+
+		origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := newDeferredTruncateFile(origFile)
+		t.Cleanup(func() { _ = w.Close() })
+
+		if _, err := w.Write([]byte("short\n")); err != nil {
+			t.Fatalf("Write() = %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close() = %v", err)
+		}
+
+		fi, err := os.Stat(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := fi.Mode().Perm(), os.FileMode(0o640); got != want {
+			t.Fatalf("out.jsonl mode = %04o, want %04o", got, want)
+		}
+		if gotACL, present, err := readPathXattrBytes(outPath, "system.posix_acl_access"); err != nil || present {
+			t.Fatalf("out.jsonl gained ACL: present=%v len=%d err=%v, want none", present, len(gotACL), err)
+		}
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "short\n"; string(got) != want {
+			t.Fatalf("out.jsonl = %q, want %q", got, want)
+		}
+		assertNoLeftoverTmp(t, dir)
+	})
+
+	t.Run("explicit_target_acl_without_dir_default_falls_back_to_preserve_acl", func(t *testing.T) {
+		dir := t.TempDir()
+		outPath := filepath.Join(dir, "out.jsonl")
+		if err := os.WriteFile(outPath, []byte("older-with-explicit-acl\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wantACL := encodePosixACL(
+			posixACLEntry{tag: aclTagUserObj, perm: aclPermRW, id: aclUndefinedID},
+			posixACLEntry{tag: aclTagUser, perm: aclPermRead, id: uid + 1},
+			posixACLEntry{tag: aclTagGroupObj, perm: 0, id: aclUndefinedID},
+			posixACLEntry{tag: aclTagMask, perm: 0, id: aclUndefinedID},
+			posixACLEntry{tag: aclTagOther, perm: 0, id: aclUndefinedID},
+		)
+		if err := unix.Setxattr(outPath, "system.posix_acl_access", wantACL, 0); err != nil {
+			if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.ENOSYS) {
+				t.Skipf("POSIX ACL xattrs unsupported on %s: %v", outPath, err)
+			}
+			t.Fatalf("Setxattr(system.posix_acl_access): %v", err)
+		}
+
+		origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := newDeferredTruncateFile(origFile)
+		t.Cleanup(func() { _ = w.Close() })
+
+		if _, err := w.Write([]byte("updated\n")); err != nil {
+			t.Fatalf("Write() = %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close() = %v", err)
+		}
+		gotACL, present, err := readPathXattrBytes(outPath, "system.posix_acl_access")
+		if err != nil || !present {
+			t.Fatalf("readPathXattrBytes got present=%v err=%v, want true/nil", present, err)
+		}
+		if !bytes.Equal(gotACL, wantACL) {
+			t.Fatalf("access ACL = %x, want %x", gotACL, wantACL)
+		}
+		assertNoLeftoverTmp(t, dir)
+	})
+
+	t.Run("matching_target_and_dir_default_acl_stages_and_preserves_mode_and_acl", func(t *testing.T) {
+		dir := t.TempDir()
+		setDefaultGroupReadACL(t, dir)
+
+		outPath := filepath.Join(dir, "out.jsonl")
+		if err := os.WriteFile(outPath, []byte("older-matching-acl-content\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(outPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wantACL, present, err := readPathXattrBytes(outPath, "system.posix_acl_access")
+		if err != nil || !present {
+			t.Fatalf("target missing inherited POSIX ACL: present=%v err=%v", present, err)
+		}
+
+		origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := newDeferredTruncateFile(origFile)
+		t.Cleanup(func() { _ = w.Close() })
+
+		origRename := renameStagedOutput
+		t.Cleanup(func() { renameStagedOutput = origRename })
+		renameCalled := false
+		renameStagedOutput = func(oldPath, newPath string) error {
+			renameCalled = true
+			return os.Rename(oldPath, newPath)
+		}
+
+		if _, err := w.Write([]byte("staged\n")); err != nil {
+			t.Fatalf("Write() = %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close() = %v", err)
+		}
+		if !renameCalled {
+			t.Fatal("expected staged rename when mode and ACLs match")
+		}
+		fi, err := os.Stat(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := fi.Mode().Perm(), os.FileMode(0o600); got != want {
+			t.Fatalf("out.jsonl mode = %04o, want %04o", got, want)
+		}
+		gotACL, present, err := readPathXattrBytes(outPath, "system.posix_acl_access")
+		if err != nil || !present {
+			t.Fatalf("committed access ACL got present=%v err=%v, want true/nil", present, err)
+		}
+		if !bytes.Equal(gotACL, wantACL) {
+			t.Fatalf("committed ACL = %x, want %x", gotACL, wantACL)
+		}
+		assertNoLeftoverTmp(t, dir)
+	})
+
+	t.Run("injected_xattr_errors_and_mismatches_fall_back_before_payload_write", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			fdXattrFn   func(targetFD int, fd int, attr string) ([]byte, bool, error)
+			pathXattrFn func(path, attr string) ([]byte, bool, error)
+		}{
+			{
+				name: "eopnotsupp_unconfirmable_acl",
+				fdXattrFn: func(_, _ int, attr string) ([]byte, bool, error) {
+					if attr == "system.posix_acl_access" {
+						return nil, false, unix.EOPNOTSUPP
+					}
+					return nil, false, unix.ENODATA
+				},
+			},
+			{
+				name: "posix_acl_mismatch",
+				fdXattrFn: func(targetFD, fd int, attr string) ([]byte, bool, error) {
+					if attr == "system.posix_acl_access" {
+						if fd == targetFD {
+							return nil, false, nil
+						}
+						return []byte{2, 0, 0, 0}, true, nil
+					}
+					return nil, false, nil
+				},
+			},
+			{
+				name: "selinux_xattr_mismatch",
+				fdXattrFn: func(targetFD, fd int, attr string) ([]byte, bool, error) {
+					if attr == "security.selinux" {
+						if fd == targetFD {
+							return []byte("system_u:object_r:target_t:s0"), true, nil
+						}
+						return []byte("system_u:object_r:tmp_t:s0"), true, nil
+					}
+					return nil, false, nil
+				},
+			},
+			{
+				name: "parent_default_acl_present_with_no_target_acl",
+				fdXattrFn: func(_, _ int, _ string) ([]byte, bool, error) {
+					return nil, false, nil
+				},
+				pathXattrFn: func(_, attr string) ([]byte, bool, error) {
+					if attr == "system.posix_acl_default" {
+						return []byte{2, 0, 0, 0}, true, nil
+					}
+					return nil, false, nil
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				outPath := filepath.Join(dir, "out.jsonl")
+				if err := os.WriteFile(outPath, []byte("older-longer-content\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				w := newDeferredTruncateFile(origFile)
+				t.Cleanup(func() { _ = w.Close() })
+
+				targetFD := int(origFile.Fd())
+				var tmpSpy *spyTempFile
+				var stagedPath string
+				var removedPath string
+				renameCalled := false
+
+				origCreate := createTempOutput
+				origRemove := removeStagedOutput
+				origRename := renameStagedOutput
+				origFDXattr := readFDXattr
+				origPathXattr := readPathXattr
+				t.Cleanup(func() {
+					createTempOutput = origCreate
+					removeStagedOutput = origRemove
+					renameStagedOutput = origRename
+					readFDXattr = origFDXattr
+					readPathXattr = origPathXattr
+				})
+
+				createTempOutput = func(d, pattern string) (outputFile, error) {
+					tf, cerr := os.CreateTemp(d, pattern)
+					if cerr != nil {
+						return nil, cerr
+					}
+					stagedPath = tf.Name()
+					tmpSpy = &spyTempFile{File: tf}
+					return tmpSpy, nil
+				}
+				removeStagedOutput = func(p string) error {
+					removedPath = p
+					return os.Remove(p)
+				}
+				renameStagedOutput = func(oldPath, newPath string) error {
+					renameCalled = true
+					return os.Rename(oldPath, newPath)
+				}
+				readFDXattr = func(fd int, attr string) ([]byte, bool, error) {
+					return tc.fdXattrFn(targetFD, fd, attr)
+				}
+				if tc.pathXattrFn != nil {
+					readPathXattr = tc.pathXattrFn
+				} else {
+					readPathXattr = func(_, _ string) ([]byte, bool, error) { return nil, false, nil }
+				}
+
+				if _, err := w.Write([]byte("in-place\n")); err != nil {
+					t.Fatalf("Write() = %v", err)
+				}
+				if err := w.Close(); err != nil {
+					t.Fatalf("Close() = %v", err)
+				}
+				if tmpSpy == nil || tmpSpy.writeCalls != 0 {
+					t.Fatalf("staged Write calls = %v, want 0 before security verification", tmpSpy)
+				}
+				if renameCalled {
+					t.Fatal("renameStagedOutput called despite security verification fallback")
+				}
+				if removedPath != stagedPath {
+					t.Fatalf("removedPath = %q, want %q", removedPath, stagedPath)
+				}
+				got, err := os.ReadFile(outPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if want := "in-place\n"; string(got) != want {
+					t.Fatalf("out.jsonl = %q, want %q", got, want)
+				}
+				assertNoLeftoverTmp(t, dir)
+			})
+		}
+	})
+}
+
+func TestCLIRestrictiveUmask0222Helper(t *testing.T) {
+	if os.Getenv(umaskHelperEnv) != "1" {
+		return
+	}
+	inPath := os.Getenv("BQ_UMASK_INPUT")
+	outPath := os.Getenv("BQ_UMASK_OUTPUT")
+	if inPath == "" || outPath == "" {
+		t.Fatal("missing helper env vars")
+	}
+
+	old := unix.Umask(0o222)
+	defer unix.Umask(old)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"-input=" + inPath, "-output=" + outPath}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("run() under umask 0222 = %d, stderr=%s", code, stderr.String())
+	}
+}
+
+func TestCLIRestrictiveUmask0222Preserves0600AndWritesMultipleRecords(t *testing.T) {
+	dir := t.TempDir()
+	inPath := filepath.Join(dir, "in.ndjson")
+	rec0 := quarantineLine(t, "umask-span-0")
+	rec1 := quarantineLine(t, "umask-span-1")
+	if err := os.WriteFile(inPath, []byte(rec0+rec1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runHelper := func(t *testing.T, outPath string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCLIRestrictiveUmask0222Helper$")
+		cmd.Env = append(slices.Clone(os.Environ()),
+			umaskHelperEnv+"=1",
+			"BQ_UMASK_INPUT="+inPath,
+			"BQ_UMASK_OUTPUT="+outPath,
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("umask 0222 helper failed: %v\n%s", err, out)
+		}
+	}
+
+	t.Run("existing_0600_nonempty_output_preserves_0600_and_writes_all_records", func(t *testing.T) {
+		subDir := t.TempDir()
+		outPath := filepath.Join(subDir, "out.ndjson")
+		if err := os.WriteFile(outPath, []byte("stale-longer-existing-output\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(outPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		runHelper(t, outPath)
+
+		fi, err := os.Stat(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := fi.Mode().Perm(), os.FileMode(0o600); got != want {
+			t.Fatalf("out.ndjson mode = %04o, want %04o", got, want)
+		}
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(got), "umask-span-0") || !strings.Contains(string(got), "umask-span-1") {
+			t.Fatalf("out.ndjson = %q, want both replayed spans", string(got))
+		}
+	})
+
+	t.Run("existing_0600_empty_output_writes_all_records", func(t *testing.T) {
+		subDir := t.TempDir()
+		outPath := filepath.Join(subDir, "empty.ndjson")
+		if err := os.WriteFile(outPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(outPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		runHelper(t, outPath)
+
+		fi, err := os.Stat(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := fi.Mode().Perm(), os.FileMode(0o600); got != want {
+			t.Fatalf("empty.ndjson mode = %04o, want %04o", got, want)
+		}
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(got), "umask-span-0") || !strings.Contains(string(got), "umask-span-1") {
+			t.Fatalf("empty.ndjson = %q, want both replayed spans", string(got))
+		}
+	})
+
+	t.Run("new_output_under_umask_0222_writes_all_records", func(t *testing.T) {
+		subDir := t.TempDir()
+		outPath := filepath.Join(subDir, "new.ndjson")
+
+		runHelper(t, outPath)
+
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(got), "umask-span-0") || !strings.Contains(string(got), "umask-span-1") {
+			t.Fatalf("new.ndjson = %q, want both replayed spans", string(got))
+		}
+	})
+}

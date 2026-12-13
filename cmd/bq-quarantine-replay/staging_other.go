@@ -1,7 +1,7 @@
 // Copyright 2026 Google LLC
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build !unix
+//go:build !unix && !windows
 
 package main
 
@@ -11,4 +11,14 @@ func hasMultipleHardLinks(os.FileInfo) bool {
 	return false
 }
 
-func chownStagingFile(outputFile, os.FileInfo) {}
+func chownStagingFile(outputFile, os.FileInfo) bool {
+	return false
+}
+
+func supportsStagedACLVerification() bool {
+	return false
+}
+
+func verifyStagedOutputSecurity(string, *os.File, os.FileInfo, outputFile, os.FileInfo) bool {
+	return false
+}
