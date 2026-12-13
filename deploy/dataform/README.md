@@ -307,8 +307,8 @@ appends four `NUMERIC` columns after the view columns:
 - `estimated_output_cost_usd`: `GREATEST(COALESCE(total_output_tokens, 0), 0)`
   multiplied by `output_usd_per_1m_tokens / 1000000`.
 - `estimated_total_cost_usd`: total estimated USD across uncached input, cached
-  input and output tokens (excludes `total_cache_creation_input_tokens`; see
-  below).
+  input and output tokens (applies no separate cache-write rate for
+  `total_cache_creation_input_tokens`; see below).
 
 **Missing models, invalid revisions and fanout safety.**
 `m_gen_ai_model_costs_hourly` resolves the latest
@@ -322,10 +322,13 @@ When a model has no matching revision (or its earliest `effective_from` is after
 back to an earlier valid revision. Both the pricing lookup
 (`(LOWER(TRIM(model)), effective_from)`) and the as-of join deduplicate with
 `QUALIFY ROW_NUMBER() ... = 1`, so duplicate pricing rows never multiply hourly
-cost rows. `total_cache_creation_input_tokens` is excluded from
-`estimated_total_cost_usd` and kept in the mart for inspection; operators with
-cache-write surcharges can extend the pricing table and cost query in their
-repository.
+cost rows. The mart applies no separate cache-write rate: any
+`total_cache_creation_input_tokens` counted in `total_input_tokens` are billed
+at the normal `input_usd_per_1m_tokens` rate because only
+`total_cache_read_input_tokens` are subtracted, and
+`total_cache_creation_input_tokens` is kept in the mart for inspection;
+operators with cache-write surcharges can extend the pricing table and cost
+query in their repository.
 
 **Editing historical pricing rows.** Incremental runs only recompute hours
 inside the 3-hour incremental lookback window (`usage_hour >= window_start`).
@@ -336,14 +339,21 @@ only those recent hours until you run a full refresh
 **Upgrading an existing deployment.** Because an incremental run only inserts
 rows, existing deployments upgrading `m_gen_ai_model_costs_hourly` should run
 `dataform run --tags otel_marts --full-refresh` once so BigQuery adds the four
-`estimated_*_cost_usd` columns before incremental runs resume. Note that
-`--full-refresh` rebuilds from the raw spans table, so it drops mart rows older
-than `spans_partition_expiration_days` and is refused if `protected: true` is
-set (see [Full refresh and retention](#full-refresh-and-retention)); deployments
-that must keep expired history or `protected: true` can instead add the four
-nullable `NUMERIC` columns in place with
-`ALTER TABLE ... ADD COLUMN IF NOT EXISTS` before resuming incremental runs
-(historical rows keep `NULL` costs until backfilled).
+`estimated_*_cost_usd` columns before incremental runs resume, unless you need
+to preserve expired mart history. Note that `--full-refresh` rebuilds from the
+raw spans table, and protecting the cost mart alone with `protected: true` does
+not preserve expired history on a tagged full refresh: Dataform runs a
+`protected: true` mart on its incremental path, while
+`dataform run --tags otel_marts --full-refresh` still rebuilds the unprotected
+shared `stg_run_window` with `window_start = 1970-01-01 00:00:00+00`, so
+`m_gen_ai_model_costs_hourly` deletes every hour since that cutoff and only
+re-inserts hours still present in the raw source (see
+[Full refresh and retention](#full-refresh-and-retention)). Schema upgrades
+that must preserve expired history should instead add the four nullable
+`NUMERIC` columns in place with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` and
+then run a normal incremental run (or the targeted backfill in
+[When to run](#when-to-run); historical rows keep `NULL` costs until
+backfilled).
 
 ## Parity with the views
 
@@ -477,10 +487,31 @@ the dashboard queries), and `m_gen_ai_model_costs_hourly` appends the four
 `--full-refresh` replaces each incremental table from the views, which read
 the raw spans. It scans all the history the raw tables still hold and rebuilds
 only that: if the spans table expires partitions (`spans_partition_expiration_days`),
-a full refresh drops the mart rows older than that. To keep long-term history
-in a mart, add `protected: true` to its `config` block; Dataform then refuses
-to full-refresh it. A change to a mart's columns, partitioning or clustering
-also needs a full refresh, because an incremental run only inserts rows.
+a full refresh drops the mart rows older than that. Adding `protected: true`
+to a mart's `config` block prevents Dataform from dropping and recreating that
+table on `--full-refresh` and forces it onto its incremental path, but
+protecting a mart alone does not preserve expired history during
+`dataform run --tags otel_marts --full-refresh`: the shared `stg_run_window`
+action is unprotected, so a tagged full refresh rebuilds `stg_run_window` with
+`window_start = 1970-01-01 00:00:00+00`, causing `stg_spans_dedup` and the
+three trace aggregate marts (`m_gen_ai_model_costs_hourly`,
+`m_mcp_tool_usage_hourly`, `m_gen_ai_sessions_daily`) to delete every row
+(spans, hours, or UTC dates) since that cutoff and only re-insert rows still
+present in the raw source (and if the run fails before committing,
+`stg_run_window` retains the 1970 cutoff across retries until a run succeeds).
+For `m_gen_ai_agent_trajectory`, its incremental `DELETE` is scoped to
+`touched_traces` still present in `stg_spans_dedup`, so fully expired traces
+absent from `stg_spans_dedup` are not deleted, while traces still in
+`stg_spans_dedup` are rewritten (dropping expired spans of straddling traces).
+(`m_otel_log_volume_rollup` and its unprotected shared `stg_logs_run_window`
+share the same behavior under `dataform run --tags otel_log_marts --full-refresh`.)
+For schema upgrades that must keep long-term expired history, add nullable
+columns in place with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` followed by
+a normal incremental run (or run a targeted backfill with
+`--vars=run_timestamp=...` or a temporarily widened lookback as described in
+[When to run](#when-to-run)). Other structural changes (partitioning or
+clustering) require recreating the table or a full refresh, because an
+incremental run only inserts rows.
 
 ## Troubleshooting
 

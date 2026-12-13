@@ -3855,7 +3855,15 @@ func dfxValidateDocs(files dashFileSet) []string {
 		"are `NULL` rather than coerced to `0`",
 		"or falling back to an earlier valid revision",
 		"Editing historical pricing rows in `dim_gen_ai_model_pricing` therefore updates only those recent hours until you run a full refresh",
-		"`total_cache_creation_input_tokens` is excluded from `estimated_total_cost_usd`",
+		"applies no separate cache-write rate for `total_cache_creation_input_tokens`",
+		"any `total_cache_creation_input_tokens` counted in `total_input_tokens` are billed at the normal `input_usd_per_1m_tokens` rate because only `total_cache_read_input_tokens` are subtracted",
+		"protecting the cost mart alone with `protected: true` does not preserve expired history on a tagged full refresh",
+		"`dataform run --tags otel_marts --full-refresh` still rebuilds the unprotected shared `stg_run_window` with `window_start = 1970-01-01 00:00:00+00`",
+		"deletes every hour since that cutoff and only re-inserts hours still present in the raw source",
+		"protecting a mart alone does not preserve expired history during `dataform run --tags otel_marts --full-refresh`",
+		"causing `stg_spans_dedup` and the three trace aggregate marts (`m_gen_ai_model_costs_hourly`, `m_mcp_tool_usage_hourly`, `m_gen_ai_sessions_daily`) to delete every row (spans, hours, or UTC dates) since that cutoff and only re-insert rows still present in the raw source",
+		"For `m_gen_ai_agent_trajectory`, its incremental `DELETE` is scoped to `touched_traces` still present in `stg_spans_dedup`, so fully expired traces absent from `stg_spans_dedup` are not deleted, while traces still in `stg_spans_dedup` are rewritten (dropping expired spans of straddling traces).",
+		"(`m_otel_log_volume_rollup` and its unprotected shared `stg_logs_run_window` share the same behavior under `dataform run --tags otel_log_marts --full-refresh`.)",
 		"ALTER TABLE ... ADD COLUMN IF NOT EXISTS",
 		"provider-agnostic",
 		"and `m_gen_ai_model_costs_hourly` appends the four `estimated_*_cost_usd` columns",
@@ -3895,6 +3903,38 @@ func dfxValidateDocs(files dashFileSet) []string {
 		needles = append(needles, fmt.Sprintf("deeper than %d levels", depth))
 	}
 	dashNeedles(&p, dfxDoc, text, needles...)
+	squashed := dashSquash(text)
+	for _, stale := range []string{
+		"excludes `total_cache_creation_input_tokens`",
+		"`total_cache_creation_input_tokens` is excluded from `estimated_total_cost_usd`",
+	} {
+		if strings.Contains(squashed, stale) {
+			p.addf("%s still contains stale cache-creation exclusion wording %q", dfxDoc, stale)
+		}
+	}
+	for _, stale := range []string{
+		"Dataform then refuses to full-refresh it",
+		"is refused if `protected: true` is set",
+	} {
+		if strings.Contains(squashed, stale) {
+			p.addf("%s still contains inaccurate protected: true refusal claim %q", dfxDoc, stale)
+		}
+	}
+	if rwText, ok := files[dfxFRunWindow]; ok {
+		dashNeedles(&p, dfxFRunWindow, dfxSquashSQLComments(rwText),
+			"stg_run_window is unprotected, so `dataform run --tags otel_marts --full-refresh` rebuilds it with window_start = TIMESTAMP('1970-01-01 00:00:00+00')",
+			"stg_spans_dedup and the three trace aggregate marts (m_gen_ai_model_costs_hourly, m_mcp_tool_usage_hourly, m_gen_ai_sessions_daily) read that 1970 cutoff, delete every row (spans, hours, or UTC dates) since 1970-01-01, and only re-insert rows still present in the raw source.",
+			"For m_gen_ai_agent_trajectory, its incremental DELETE is scoped to touched_traces still present in stg_spans_dedup, so fully expired traces absent from stg_spans_dedup are not deleted, while traces still in stg_spans_dedup are rewritten (dropping expired spans of straddling traces).",
+		)
+	}
+	if mcText, ok := files[dfxFCosts]; ok {
+		dashNeedles(&p, dfxFCosts, dfxSquashSQLComments(mcText),
+			"No separate cache-write rate is applied: any total_cache_creation_input_tokens counted in total_input_tokens are billed at input_usd_per_1m_tokens since only total_cache_read_input_tokens are subtracted",
+			"even if protected: true is added to this mart's config",
+			"rebuilds the unprotected shared stg_run_window with window_start = TIMESTAMP('1970-01-01 00:00:00+00')",
+			"removes every hour since 1970 and only re-inserts hours still present in v_gen_ai_model_costs",
+		)
+	}
 	if lerr == nil {
 		dfxCheckWindowSnippet(&p, text, lookback)
 	}
@@ -3902,6 +3942,21 @@ func dfxValidateDocs(files dashFileSet) []string {
 	dfxCheckViewTable(&p, text)
 	dfxCheckAssertionTable(&p, pkg, text)
 	return p
+}
+
+// dfxSquashSQLComments strips leading SQL comment markers per line and
+// collapses whitespace so prose checks on .sqlx comments survive line wrapping.
+func dfxSquashSQLComments(src string) string {
+	var lines []string
+	for _, line := range strings.Split(src, "\n") {
+		line = strings.TrimSpace(line)
+		line = strings.TrimPrefix(line, "--")
+		line = strings.TrimPrefix(line, "/*")
+		line = strings.TrimSuffix(line, "*/")
+		line = strings.TrimPrefix(line, "*")
+		lines = append(lines, strings.TrimSpace(line))
+	}
+	return dashSquash(strings.Join(lines, " "))
 }
 
 // ---------------------------------------------------------------------------
@@ -4552,6 +4607,26 @@ var dfxMutations = []dfxMutation{
 		edit: dashReplaceAll("`otel_logs.severity_text`", "`otel_logs.body`"), want: "`otel_logs.severity_text`"},
 	{area: "docs", name: "terraform_variable_unknown", file: dfxFTerra,
 		edit: dashReplaceFirst("variable \"allow_unprunable_views\"", "variable \"allow_unprunable\""), want: "names the Terraform variable allow_unprunable_views, which deploy/terraform/variables.tf does not declare"},
+	{area: "docs", name: "cache_creation_stale_excluded_summary", file: dfxDoc,
+		edit: dashReplaceFirst("applies no separate cache-write rate for\n  `total_cache_creation_input_tokens`", "excludes `total_cache_creation_input_tokens`"), want: "still contains stale cache-creation exclusion wording"},
+	{area: "docs", name: "cache_creation_summary_omits_bullet", file: dfxDoc,
+		edit: dashReplaceFirst("applies no separate cache-write rate for\n  `total_cache_creation_input_tokens`", "omits `total_cache_creation_input_tokens`"), want: "lacks \"applies no separate cache-write rate for `total_cache_creation_input_tokens`\""},
+	{area: "docs", name: "cache_creation_stale_excluded_paragraph", file: dfxDoc,
+		edit: dashReplaceFirst("The mart applies no separate cache-write rate: any\n`total_cache_creation_input_tokens` counted in `total_input_tokens` are billed\nat the normal `input_usd_per_1m_tokens` rate because only\n`total_cache_read_input_tokens` are subtracted, and\n`total_cache_creation_input_tokens` is kept in the mart for inspection", "`total_cache_creation_input_tokens` is excluded from\n`estimated_total_cost_usd` and kept in the mart for inspection"), want: "still contains stale cache-creation exclusion wording"},
+	{area: "docs", name: "full_refresh_protected_false_refusal_claim", file: dfxDoc,
+		edit: dashReplaceFirst("Adding `protected: true`\nto a mart's `config` block prevents Dataform from dropping and recreating that\ntable on `--full-refresh`", "To keep long-term history\nin a mart, add `protected: true` to its `config` block; Dataform then refuses\nto full-refresh it"), want: "still contains inaccurate protected: true refusal claim"},
+	{area: "docs", name: "upgrade_protected_false_refusal_claim", file: dfxDoc,
+		edit: dashReplaceFirst("protecting the cost mart alone with `protected: true` does\nnot preserve expired history on a tagged full refresh", "is refused if `protected: true` is set"), want: "still contains inaccurate protected: true refusal claim"},
+	{area: "docs", name: "upgrade_full_refresh_shared_window_warning_removed", file: dfxDoc,
+		edit: dashReplaceFirst("protecting the cost mart alone with `protected: true` does\nnot preserve expired history on a tagged full refresh", "setting `protected: true` avoids a full refresh"), want: "lacks \"protecting the cost mart alone with `protected: true` does not preserve expired history on a tagged full refresh\""},
+	{area: "docs", name: "run_window_full_refresh_comment_removed", file: dfxFRunWindow,
+		edit: dashReplaceFirst("stg_run_window is\n-- unprotected", "stg_run_window is\n-- incremental"), want: "lacks \"stg_run_window is unprotected"},
+	{area: "docs", name: "run_window_trajectory_scope_omitted", file: dfxFRunWindow,
+		edit: dashReplaceFirst("For m_gen_ai_agent_trajectory, its incremental DELETE is\n-- scoped to touched_traces still present in stg_spans_dedup", "Every trace mart\n-- deletes every row since 1970-01-01"), want: "lacks \"For m_gen_ai_agent_trajectory, its incremental DELETE is scoped to touched_traces still present in stg_spans_dedup"},
+	{area: "docs", name: "costs_mart_cache_write_comment_removed", file: dfxFCosts,
+		edit: dashReplaceFirst("No separate cache-write\n * rate is applied:", "Cache-creation tokens\n * are excluded:"), want: "lacks \"No separate cache-write rate is applied"},
+	{area: "docs", name: "costs_mart_full_refresh_comment_removed", file: dfxFCosts,
+		edit: dashReplaceFirst("rebuilds the\n * unprotected shared stg_run_window", "rebuilds the\n * mart"), want: "lacks \"rebuilds the unprotected shared stg_run_window"},
 }
 
 // ---------------------------------------------------------------------------
