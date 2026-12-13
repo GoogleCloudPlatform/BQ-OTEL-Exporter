@@ -6997,17 +6997,36 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 			w.observeUpdatedSchema(nil, schemaFor(int64(iter+1)))
 		}()
 		close(start)
-		for {
+		assertSnapshot := func(c int64) {
+			t.Helper()
+			if s := w.LastUpdatedSchema(); s == nil {
+				<-done
+				t.Fatalf("iter %d: UpdatedSchemaCount=%d while LastUpdatedSchema()==nil", iter, c)
+			}
+			if d := w.LastUpdatedDescriptor(); d == nil {
+				<-done
+				t.Fatalf("iter %d: UpdatedSchemaCount=%d while LastUpdatedDescriptor()==nil", iter, c)
+			}
+		}
+		deadline := time.Now().Add(5 * time.Second)
+	pollLoop:
+		for spins := 0; ; spins++ {
 			if c := w.UpdatedSchemaCount(); c > 0 {
-				if s := w.LastUpdatedSchema(); s == nil {
-					<-done
-					t.Fatalf("iter %d: UpdatedSchemaCount=%d while LastUpdatedSchema()==nil", iter, c)
-				}
-				if d := w.LastUpdatedDescriptor(); d == nil {
-					<-done
-					t.Fatalf("iter %d: UpdatedSchemaCount=%d while LastUpdatedDescriptor()==nil", iter, c)
-				}
+				assertSnapshot(c)
 				break
+			}
+			select {
+			case <-done:
+				c := w.UpdatedSchemaCount()
+				if c > 0 {
+					assertSnapshot(c)
+					break pollLoop
+				}
+				t.Fatalf("iter %d: observer finished without publishing positive UpdatedSchemaCount (got %d)", iter, c)
+			default:
+			}
+			if spins&1023 == 0 && time.Now().After(deadline) {
+				t.Fatalf("iter %d: timed out waiting for positive UpdatedSchemaCount", iter)
 			}
 		}
 		<-done
