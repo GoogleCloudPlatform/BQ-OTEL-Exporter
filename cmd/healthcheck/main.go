@@ -20,18 +20,22 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
-	defaultTargetURL    = "http://127.0.0.1:13133/"
-	defaultProbeTimeout = 3 * time.Second
-	maxCAFileBytes      = 1 << 20
+	defaultTargetURL         = "http://127.0.0.1:13133/"
+	defaultProbeTimeout      = 3 * time.Second
+	defaultDialFallbackDelay = 150 * time.Millisecond
+	maxCAFileBytes           = 1 << 20
 
 	envTimeout  = "HEALTHCHECK_TIMEOUT"
 	envCAFile   = "HEALTHCHECK_CA_FILE"
 	envInsecure = "HEALTHCHECK_INSECURE"
 )
+
+var errConflictingTLSOptions = errors.New("cannot combine --ca-file (or HEALTHCHECK_CA_FILE) with --insecure (or HEALTHCHECK_INSECURE=true)")
 
 type ipAddrResolver interface {
 	LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error)
@@ -45,6 +49,7 @@ type probeOptions struct {
 	caFile   string
 	insecure bool
 	resolver ipAddrResolver
+	dialFn   dialContextFunc
 }
 
 func main() {
@@ -145,7 +150,7 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (p
 	}
 
 	if opts.caFile != "" && opts.insecure {
-		return probeOptions{}, errors.New("cannot combine --ca-file (or HEALTHCHECK_CA_FILE) with --insecure (or HEALTHCHECK_INSECURE=true)")
+		return probeOptions{}, errConflictingTLSOptions
 	}
 
 	return opts, nil
@@ -272,18 +277,159 @@ func newLoopbackDialContext(resolver ipAddrResolver, dialFn dialContextFunc) dia
 				verified = append(verified, ipStr)
 			}
 		}
-		var lastErr error
-		for _, ipStr := range verified {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			conn, err := dialFn(ctx, network, net.JoinHostPort(ipStr, port))
-			if err == nil {
-				return conn, nil
-			}
-			lastErr = err
+		return dialVerifiedAddrs(ctx, dialFn, network, verified, port)
+	}
+}
+
+func dialFallbackDelay(ctx context.Context, numAddrs int) time.Duration {
+	delay := defaultDialFallbackDelay
+	if numAddrs <= 1 {
+		return delay
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return 0
 		}
-		return nil, lastErr
+		if scaled := remaining / time.Duration(2*numAddrs); scaled < delay {
+			delay = scaled
+		}
+	}
+	return delay
+}
+
+// dialVerifiedAddrs dials pre-verified numeric loopback IPs using Happy
+// Eyeballs-style staggering within the caller's shared deadline. The first
+// successful connection cancels all sibling dial contexts, and any losing
+// connection that completes concurrently is closed before returning.
+func dialVerifiedAddrs(ctx context.Context, dialFn dialContextFunc, network string, verified []string, port string) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(verified) == 0 {
+		return nil, errors.New("no verified loopback addresses to dial")
+	}
+	if len(verified) == 1 {
+		return dialFn(ctx, network, net.JoinHostPort(verified[0], port))
+	}
+
+	dialCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		mu     sync.Mutex
+		done   bool
+		winner net.Conn
+	)
+	winCh := make(chan struct{}, 1)
+	errCh := make(chan error, len(verified))
+
+	launch := func(ipStr string) {
+		target := net.JoinHostPort(ipStr, port)
+		go func() {
+			conn, err := dialFn(dialCtx, network, target)
+			if err == nil && conn != nil {
+				mu.Lock()
+				if !done {
+					done = true
+					winner = conn
+					mu.Unlock()
+					cancel()
+					select {
+					case winCh <- struct{}{}:
+					default:
+					}
+					return
+				}
+				mu.Unlock()
+				_ = conn.Close()
+				return
+			}
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if err == nil {
+				err = errors.New("dial returned nil connection")
+			}
+			errCh <- err
+		}()
+	}
+
+	stagger := dialFallbackDelay(ctx, len(verified))
+	timer := time.NewTimer(stagger)
+	defer timer.Stop()
+	timerC := timer.C
+
+	launch(verified[0])
+	nextIdx := 1
+	failed := 0
+	var lastErr error
+
+	for {
+		select {
+		case <-winCh:
+			mu.Lock()
+			conn := winner
+			winner = nil
+			mu.Unlock()
+			return conn, nil
+		default:
+		}
+
+		select {
+		case <-winCh:
+			mu.Lock()
+			conn := winner
+			winner = nil
+			mu.Unlock()
+			return conn, nil
+
+		case err := <-errCh:
+			lastErr = err
+			failed++
+			if failed == len(verified) {
+				mu.Lock()
+				done = true
+				mu.Unlock()
+				return nil, lastErr
+			}
+			if nextIdx < len(verified) && dialCtx.Err() == nil {
+				launch(verified[nextIdx])
+				nextIdx++
+				if nextIdx < len(verified) {
+					timer.Reset(stagger)
+					timerC = timer.C
+				} else {
+					timer.Stop()
+					timerC = nil
+				}
+			}
+
+		case <-timerC:
+			if nextIdx < len(verified) && dialCtx.Err() == nil {
+				launch(verified[nextIdx])
+				nextIdx++
+				if nextIdx < len(verified) {
+					timer.Reset(stagger)
+				} else {
+					timerC = nil
+				}
+			} else {
+				timerC = nil
+			}
+
+		case <-ctx.Done():
+			mu.Lock()
+			done = true
+			conn := winner
+			winner = nil
+			mu.Unlock()
+			cancel()
+			if conn != nil {
+				_ = conn.Close()
+			}
+			return nil, ctx.Err()
+		}
 	}
 }
 
@@ -308,8 +454,12 @@ func buildTransport(opts probeOptions) (*http.Transport, error) {
 		TLSClientConfig:   tlsCfg,
 	}
 	if opts.insecure {
-		dialer := &net.Dialer{Timeout: opts.timeout}
-		transport.DialContext = newLoopbackDialContext(opts.resolver, dialer.DialContext)
+		dialFn := opts.dialFn
+		if dialFn == nil {
+			dialer := &net.Dialer{Timeout: opts.timeout}
+			dialFn = dialer.DialContext
+		}
+		transport.DialContext = newLoopbackDialContext(opts.resolver, dialFn)
 	}
 	return transport, nil
 }
@@ -326,7 +476,7 @@ func probeWithOptions(parent context.Context, opts probeOptions) error {
 		return fmt.Errorf("invalid healthcheck timeout %v: must be positive", opts.timeout)
 	}
 	if opts.caFile != "" && opts.insecure {
-		return errors.New("cannot combine --ca-file with --insecure")
+		return errConflictingTLSOptions
 	}
 	u, err := validateTargetURL(opts.target)
 	if err != nil {
