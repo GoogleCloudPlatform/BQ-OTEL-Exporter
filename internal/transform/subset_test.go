@@ -854,3 +854,172 @@ func TestSelectWithMaxDepthRespectsCustomAndDefaultBounds(t *testing.T) {
 		}
 	})
 }
+
+func TestDuplicateAttributeKeysPreserveContentAndIdentityAcrossRetryAndQuarantine(t *testing.T) {
+	const dupLogJSON = `{"resourceLogs":[{"resource":{"attributes":[` +
+		`{"key":"service.name","value":{"stringValue":"svc-first"}},` +
+		`{"key":"service.name","value":{"stringValue":"svc-second"}}` +
+		`]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000000000000000","body":{"stringValue":"hello"},"attributes":[` +
+		`{"key":"k","value":{"stringValue":"first"}},` +
+		`{"key":"k","value":{"stringValue":"second"}},` +
+		`{"key":"nested","value":{"kvlistValue":{"values":[` +
+		`{"key":"nk","value":{"stringValue":"n-first"}},` +
+		`{"key":"nk","value":{"stringValue":"n-second"}}` +
+		`]}}},` +
+		`{"key":"list","value":{"arrayValue":{"values":[` +
+		`{"kvlistValue":{"values":[` +
+		`{"key":"sk","value":{"stringValue":"s-first"}},` +
+		`{"key":"sk","value":{"stringValue":"s-second"}}` +
+		`]}}` +
+		`]}}}` +
+		`]}]}]}]}`
+
+	t.Run("logs_retry_subset_and_quarantine_keep_first_value_and_insert_id", func(t *testing.T) {
+		ld, err := (&plog.JSONUnmarshaler{}).UnmarshalLogs([]byte(dupLogJSON))
+		if err != nil {
+			t.Fatalf("UnmarshalLogs: %v", err)
+		}
+		opts := Options{
+			Limits:             DefaultLimits(),
+			Now:                func() time.Time { return time.Unix(1_700_000_000, 0).UTC() },
+			SynthesizeInsertID: true,
+		}
+
+		origRows, origRejects := LogRows(ld, opts)
+		if len(origRejects) != 0 || len(origRows) != 1 {
+			t.Fatalf("orig LogRows = (rows=%d, rejects=%+v), want 1 row", len(origRows), origRejects)
+		}
+
+		retried := SelectLogs(ld, []int{0})
+		retryRows, retryRejects := LogRows(retried, opts)
+		if len(retryRejects) != 0 || len(retryRows) != 1 {
+			t.Fatalf("retry LogRows = (rows=%d, rejects=%+v), want 1 row", len(retryRows), retryRejects)
+		}
+		if retryRows[0]["insert_id"] != origRows[0]["insert_id"] {
+			t.Fatalf("retry insert_id = %v, want original %v", retryRows[0]["insert_id"], origRows[0]["insert_id"])
+		}
+		if retryRows[0]["attributes"] != origRows[0]["attributes"] {
+			t.Fatalf("retry attributes = %v, want original %v", retryRows[0]["attributes"], origRows[0]["attributes"])
+		}
+		if retryRows[0]["service_name"] != "svc-first" {
+			t.Fatalf("retry service_name = %v, want svc-first", retryRows[0]["service_name"])
+		}
+
+		qRows := LogQuarantineRows(ld, []QuarantineEntry{{Rejection: Rejection{Index: 0, Reason: ReasonRowError}}}, opts)
+		if len(qRows) != 1 {
+			t.Fatalf("LogQuarantineRows = %d, want 1", len(qRows))
+		}
+		if got := qRows[0]["service_name"]; got != "svc-first" {
+			t.Fatalf("quarantine service_name = %v, want svc-first", got)
+		}
+		rawAttrs, _ := qRows[0]["raw_attributes"].(string)
+		for _, want := range []string{`"k":"first"`, `"nk":"n-first"`, `"sk":"s-first"`} {
+			if !strings.Contains(rawAttrs, want) {
+				t.Errorf("quarantine raw_attributes missing %s: %s", want, rawAttrs)
+			}
+		}
+		for _, bad := range []string{`"second"`, `"n-second"`, `"s-second"`} {
+			if strings.Contains(rawAttrs, bad) {
+				t.Errorf("quarantine raw_attributes used later duplicate %s: %s", bad, rawAttrs)
+			}
+		}
+		rawPayload, _ := qRows[0]["raw_payload"].(string)
+		replayedLD, err := (&plog.JSONUnmarshaler{}).UnmarshalLogs([]byte(rawPayload))
+		if err != nil {
+			t.Fatalf("UnmarshalLogs(quarantine raw_payload): %v", err)
+		}
+		replayedRows, replayedRejects := LogRows(replayedLD, opts)
+		if len(replayedRejects) != 0 || len(replayedRows) != 1 {
+			t.Fatalf("replayed LogRows = (rows=%d, rejects=%+v), want 1 row", len(replayedRows), replayedRejects)
+		}
+		if replayedRows[0]["insert_id"] != origRows[0]["insert_id"] {
+			t.Fatalf("quarantine replay insert_id = %v, want original %v", replayedRows[0]["insert_id"], origRows[0]["insert_id"])
+		}
+	})
+
+	t.Run("logs_with_over_depth_sibling_still_keep_first_duplicate_on_retry_and_quarantine", func(t *testing.T) {
+		ld, err := (&plog.JSONUnmarshaler{}).UnmarshalLogs([]byte(dupLogJSON))
+		if err != nil {
+			t.Fatalf("UnmarshalLogs: %v", err)
+		}
+		lr := ld.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+		buildDeepValueForTest(lr.Attributes().PutEmpty("deep"), 40, "mixed", "over-depth-leaf")
+
+		gotRetry := SelectLogsWithMaxDepth(ld, []int{0}, 6)
+		retryLR := gotRetry.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+		if v, ok := retryLR.Attributes().Get("k"); !ok || v.Str() != "first" {
+			t.Fatalf("retry k = %q (ok=%v), want first", v.Str(), ok)
+		}
+
+		opts := Options{
+			Limits: Limits{
+				MaxAttributeCount:    1024,
+				MaxEventCount:        1024,
+				MaxLinkCount:         1024,
+				MaxNestingDepth:      6,
+				MaxCollectionSize:    4096,
+				MaxAttributeKeyBytes: 1024,
+				MaxValueBytes:        256 * 1024,
+			},
+			Now: func() time.Time { return time.Unix(1_700_000_000, 0).UTC() },
+		}
+		qRows := LogQuarantineRows(ld, []QuarantineEntry{{Rejection: Rejection{Index: 0, Reason: ReasonNestingDepth}}}, opts)
+		if len(qRows) != 1 {
+			t.Fatalf("LogQuarantineRows = %d, want 1", len(qRows))
+		}
+		rawPayload, _ := qRows[0]["raw_payload"].(string)
+		if strings.Contains(rawPayload, "over-depth-leaf") {
+			t.Fatalf("quarantine raw_payload leaked over-depth leaf")
+		}
+		qLD, err := (&plog.JSONUnmarshaler{}).UnmarshalLogs([]byte(rawPayload))
+		if err != nil {
+			t.Fatalf("UnmarshalLogs(quarantine raw_payload): %v", err)
+		}
+		qAttrs := qLD.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Attributes()
+		if v, ok := qAttrs.Get("k"); !ok || v.Str() != "first" {
+			t.Fatalf("quarantine k = %q (ok=%v), want first", v.Str(), ok)
+		}
+		if strings.Contains(rawPayload, `"second"`) {
+			t.Fatalf("quarantine raw_payload retained overwritten duplicate value: %s", rawPayload)
+		}
+	})
+
+	t.Run("spans_and_metrics_retry_keep_first_duplicate_and_fingerprint", func(t *testing.T) {
+		const dupSpanJSON = `{"resourceSpans":[{"scopeSpans":[{"spans":[{` +
+			`"traceId":"01000000000000000000000000000000","spanId":"0100000000000000",` +
+			`"name":"op","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000001000000000",` +
+			`"attributes":[{"key":"k","value":{"stringValue":"first"}},{"key":"k","value":{"stringValue":"second"}}]` +
+			`}]}]}]}`
+		td, err := (&ptrace.JSONUnmarshaler{}).UnmarshalTraces([]byte(dupSpanJSON))
+		if err != nil {
+			t.Fatalf("UnmarshalTraces: %v", err)
+		}
+		opts := Options{Limits: DefaultLimits(), Now: func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }}
+		origSpanRows, _ := SpanRows(td, opts)
+		retrySpanRows, _ := SpanRows(SelectSpans(td, []int{0}), opts)
+		if len(origSpanRows) != 1 || len(retrySpanRows) != 1 || retrySpanRows[0]["attributes"] != origSpanRows[0]["attributes"] {
+			t.Fatalf("span retry attributes mismatch: got=%v want=%v", retrySpanRows, origSpanRows)
+		}
+
+		const dupMetricJSON = `{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{` +
+			`"name":"m","gauge":{"dataPoints":[{` +
+			`"timeUnixNano":"1700000000000000000","asInt":"7",` +
+			`"attributes":[{"key":"k","value":{"stringValue":"first"}},{"key":"k","value":{"stringValue":"second"}}]` +
+			`}]}}]}]}]}`
+		md, err := (&pmetric.JSONUnmarshaler{}).UnmarshalMetrics([]byte(dupMetricJSON))
+		if err != nil {
+			t.Fatalf("UnmarshalMetrics: %v", err)
+		}
+		origMetricRows, _ := MetricRows(md, opts)
+		retryMetricRows, _ := MetricRows(SelectMetrics(md, []int{0}), opts)
+		if len(origMetricRows) != 1 || len(retryMetricRows) != 1 {
+			t.Fatalf("metric rows unexpected: orig=%d retry=%d", len(origMetricRows), len(retryMetricRows))
+		}
+		if retryMetricRows[0]["point_fingerprint"] != origMetricRows[0]["point_fingerprint"] {
+			t.Fatalf("metric retry fingerprint = %v, want %v", retryMetricRows[0]["point_fingerprint"], origMetricRows[0]["point_fingerprint"])
+		}
+		if retryMetricRows[0]["attributes"] != origMetricRows[0]["attributes"] {
+			t.Fatalf("metric retry attributes = %v, want %v", retryMetricRows[0]["attributes"], origMetricRows[0]["attributes"])
+		}
+	})
+}

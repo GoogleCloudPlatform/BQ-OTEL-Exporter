@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strings"
@@ -1142,4 +1143,334 @@ func TestStreamSpanRowsScrubsSpanFieldsBeforeWireEncoding(t *testing.T) {
 		origSpan.Events().At(0).Name() != "ev_"+secret {
 		t.Fatal("StreamSpanRows mutated caller's input ptrace.Traces")
 	}
+}
+
+func TestStreamRowsDeepSharedAttributesRejectedBeforeEncodingWithRedactionDisabled(t *testing.T) {
+	const (
+		deepDepth  = 5000
+		stackLimit = 512 * 1024
+	)
+
+	buildDeep := func(dst pcommon.Value) {
+		cur := dst
+		for level := 1; level < deepDepth; level++ {
+			if level%2 == 0 {
+				cur = cur.SetEmptySlice().AppendEmpty()
+			} else {
+				cur = cur.SetEmptyMap().PutEmpty("k")
+			}
+		}
+		cur.SetStr("leaf")
+	}
+
+	spanEnc, err := protoenc.New(schema.SpansTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(spans): %v", err)
+	}
+	logEnc, err := protoenc.New(schema.LogsTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(logs): %v", err)
+	}
+	metricEnc, err := protoenc.New(schema.MetricsTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(metrics): %v", err)
+	}
+
+	opts := transform.Options{
+		Limits:   transform.DefaultLimits(),
+		Contract: schema.DefaultContract,
+		Now:      func() time.Time { return time.Unix(1_700_000_000, 0).UTC() },
+		// Redactor intentionally nil (redaction disabled).
+	}
+
+	makeSpan := func(target string) ptrace.Traces {
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "svc")
+		ss := rs.ScopeSpans().AppendEmpty()
+		ss.Scope().SetName("scope")
+		sp := ss.Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID([16]byte{1}))
+		sp.SetSpanID(pcommon.SpanID([8]byte{1}))
+		sp.SetName("op")
+		sp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		sp.SetEndTimestamp(pcommon.Timestamp(1_700_000_001_000_000_000))
+		if target == "resource" {
+			buildDeep(rs.Resource().Attributes().PutEmpty("deep"))
+		} else {
+			buildDeep(ss.Scope().Attributes().PutEmpty("deep"))
+		}
+		return td
+	}
+
+	makeLog := func(target string) plog.Logs {
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", "svc")
+		sl := rl.ScopeLogs().AppendEmpty()
+		sl.Scope().SetName("scope")
+		lr := sl.LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		lr.Body().SetStr("ok")
+		if target == "resource" {
+			buildDeep(rl.Resource().Attributes().PutEmpty("deep"))
+		} else {
+			buildDeep(sl.Scope().Attributes().PutEmpty("deep"))
+		}
+		return ld
+	}
+
+	makeMetric := func(target string) pmetric.Metrics {
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "svc")
+		sm := rm.ScopeMetrics().AppendEmpty()
+		sm.Scope().SetName("scope")
+		m := sm.Metrics().AppendEmpty()
+		m.SetName("deep_metric")
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		dp.SetIntValue(1)
+		switch target {
+		case "resource":
+			buildDeep(rm.Resource().Attributes().PutEmpty("deep"))
+		case "scope":
+			buildDeep(sm.Scope().Attributes().PutEmpty("deep"))
+		case "metadata":
+			buildDeep(m.Metadata().PutEmpty("deep"))
+		}
+		return md
+	}
+
+	tdRes, tdScope := makeSpan("resource"), makeSpan("scope")
+	ldRes, ldScope := makeLog("resource"), makeLog("scope")
+	mdRes, mdScope, mdMeta := makeMetric("resource"), makeMetric("scope"), makeMetric("metadata")
+
+	type streamRes struct {
+		encoded int
+		rejects []transform.Rejection
+		drops   []transform.QuarantineEntry
+	}
+	type allStreamRes struct {
+		spanRes    streamRes
+		spanScope  streamRes
+		logRes     streamRes
+		logScope   streamRes
+		metricRes  streamRes
+		metricScp  streamRes
+		metricMeta streamRes
+	}
+
+	prev := debug.SetMaxStack(stackLimit)
+	defer debug.SetMaxStack(prev)
+
+	resCh := make(chan allStreamRes, 1)
+	go func() {
+		var out allStreamRes
+		enc, _, rej, drp := transform.StreamSpanRows(tdRes, opts, 1<<20, spanEnc)
+		out.spanRes = streamRes{len(enc), rej, drp}
+		enc, _, rej, drp = transform.StreamSpanRows(tdScope, opts, 1<<20, spanEnc)
+		out.spanScope = streamRes{len(enc), rej, drp}
+		enc, _, rej, drp = transform.StreamLogRows(ldRes, opts, 1<<20, logEnc)
+		out.logRes = streamRes{len(enc), rej, drp}
+		enc, _, rej, drp = transform.StreamLogRows(ldScope, opts, 1<<20, logEnc)
+		out.logScope = streamRes{len(enc), rej, drp}
+		enc, _, rej, drp = transform.StreamMetricRows(mdRes, opts, 1<<20, metricEnc)
+		out.metricRes = streamRes{len(enc), rej, drp}
+		enc, _, rej, drp = transform.StreamMetricRows(mdScope, opts, 1<<20, metricEnc)
+		out.metricScp = streamRes{len(enc), rej, drp}
+		enc, _, rej, drp = transform.StreamMetricRows(mdMeta, opts, 1<<20, metricEnc)
+		out.metricMeta = streamRes{len(enc), rej, drp}
+		resCh <- out
+	}()
+	out := <-resCh
+	debug.SetMaxStack(prev)
+
+	for _, tc := range []struct {
+		name      string
+		got       streamRes
+		wantField string
+	}{
+		{"StreamSpanRows/resource", out.spanRes, "resource.attributes"},
+		{"StreamSpanRows/scope", out.spanScope, "instrumentation_scope.attributes"},
+		{"StreamLogRows/resource", out.logRes, "resource.attributes"},
+		{"StreamLogRows/scope", out.logScope, "instrumentation_scope.attributes"},
+		{"StreamMetricRows/resource", out.metricRes, "resource.attributes"},
+		{"StreamMetricRows/scope", out.metricScp, "instrumentation_scope.attributes"},
+		{"StreamMetricRows/metadata", out.metricMeta, "metric_metadata"},
+	} {
+		if tc.got.encoded != 0 || len(tc.got.drops) != 0 || len(tc.got.rejects) != 1 {
+			t.Errorf("%s: encoded=%d drops=%d rejects=%+v, want 0/0/1", tc.name, tc.got.encoded, len(tc.got.drops), tc.got.rejects)
+			continue
+		}
+		if tc.got.rejects[0].Reason != transform.ReasonNestingDepth || tc.got.rejects[0].FieldPath != tc.wantField {
+			t.Errorf("%s: rejection = %+v, want Reason=%q FieldPath=%q", tc.name, tc.got.rejects[0], transform.ReasonNestingDepth, tc.wantField)
+		}
+	}
+}
+
+func TestStreamRowsSharedAttributesExactMaxDepthBoundaryEmittedIntact(t *testing.T) {
+	const (
+		maxDepth = 5
+		leaf     = "stream-exact-max-depth-leaf"
+	)
+
+	buildAtDepth := func(dst pcommon.Value, depth int) {
+		cur := dst
+		for level := 1; level < depth; level++ {
+			if level%2 == 0 {
+				cur = cur.SetEmptySlice().AppendEmpty()
+			} else {
+				cur = cur.SetEmptyMap().PutEmpty("k")
+			}
+		}
+		cur.SetStr(leaf)
+	}
+
+	spanEnc, err := protoenc.New(schema.SpansTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(spans): %v", err)
+	}
+	logEnc, err := protoenc.New(schema.LogsTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(logs): %v", err)
+	}
+	metricEnc, err := protoenc.New(schema.MetricsTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(metrics): %v", err)
+	}
+
+	opts := transform.Options{
+		Limits:   transform.DefaultLimits(),
+		Contract: schema.DefaultContract,
+		Now:      func() time.Time { return time.Unix(1_700_000_000, 0).UTC() },
+	}
+	opts.Limits.MaxNestingDepth = maxDepth
+
+	t.Run("StreamSpanRows", func(t *testing.T) {
+		for _, target := range []string{"resource.attributes", "instrumentation_scope.attributes"} {
+			t.Run(target, func(t *testing.T) {
+				build := func(depth int) ptrace.Traces {
+					td := ptrace.NewTraces()
+					rs := td.ResourceSpans().AppendEmpty()
+					rs.Resource().Attributes().PutStr("service.name", "svc")
+					ss := rs.ScopeSpans().AppendEmpty()
+					ss.Scope().SetName("scope")
+					sp := ss.Spans().AppendEmpty()
+					sp.SetTraceID(pcommon.TraceID([16]byte{1}))
+					sp.SetSpanID(pcommon.SpanID([8]byte{1}))
+					sp.SetName("op")
+					sp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+					sp.SetEndTimestamp(pcommon.Timestamp(1_700_000_001_000_000_000))
+					if target == "resource.attributes" {
+						buildAtDepth(rs.Resource().Attributes().PutEmpty("nested"), depth)
+					} else {
+						buildAtDepth(ss.Scope().Attributes().PutEmpty("nested"), depth)
+					}
+					return td
+				}
+
+				enc, _, rej, drp := transform.StreamSpanRows(build(maxDepth), opts, 1<<20, spanEnc)
+				if len(enc) != 1 || len(rej) != 0 || len(drp) != 0 {
+					t.Fatalf("depth=%d StreamSpanRows = (enc=%d, rej=%+v, drp=%+v), want 1/0/0", maxDepth, len(enc), rej, drp)
+				}
+				if !strings.Contains(string(enc[0]), leaf) {
+					t.Fatalf("depth=%d StreamSpanRows dropped %s wire payload", maxDepth, target)
+				}
+
+				overEnc, _, overRej, _ := transform.StreamSpanRows(build(maxDepth+1), opts, 1<<20, spanEnc)
+				if len(overEnc) != 0 || len(overRej) != 1 || overRej[0].Reason != transform.ReasonNestingDepth || overRej[0].FieldPath != target {
+					t.Fatalf("depth=%d StreamSpanRows = (enc=%d, rej=%+v), want ReasonNestingDepth on %s", maxDepth+1, len(overEnc), overRej, target)
+				}
+			})
+		}
+	})
+
+	t.Run("StreamLogRows", func(t *testing.T) {
+		for _, target := range []string{"resource.attributes", "instrumentation_scope.attributes"} {
+			t.Run(target, func(t *testing.T) {
+				build := func(depth int) plog.Logs {
+					ld := plog.NewLogs()
+					rl := ld.ResourceLogs().AppendEmpty()
+					rl.Resource().Attributes().PutStr("service.name", "svc")
+					sl := rl.ScopeLogs().AppendEmpty()
+					sl.Scope().SetName("scope")
+					lr := sl.LogRecords().AppendEmpty()
+					lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+					lr.Body().SetStr("ok")
+					if target == "resource.attributes" {
+						buildAtDepth(rl.Resource().Attributes().PutEmpty("nested"), depth)
+					} else {
+						buildAtDepth(sl.Scope().Attributes().PutEmpty("nested"), depth)
+					}
+					return ld
+				}
+
+				enc, _, rej, drp := transform.StreamLogRows(build(maxDepth), opts, 1<<20, logEnc)
+				if len(enc) != 1 || len(rej) != 0 || len(drp) != 0 {
+					t.Fatalf("depth=%d StreamLogRows = (enc=%d, rej=%+v, drp=%+v), want 1/0/0", maxDepth, len(enc), rej, drp)
+				}
+				if !strings.Contains(string(enc[0]), leaf) {
+					t.Fatalf("depth=%d StreamLogRows dropped %s wire payload", maxDepth, target)
+				}
+
+				overEnc, _, overRej, _ := transform.StreamLogRows(build(maxDepth+1), opts, 1<<20, logEnc)
+				if len(overEnc) != 0 || len(overRej) != 1 || overRej[0].Reason != transform.ReasonNestingDepth || overRej[0].FieldPath != target {
+					t.Fatalf("depth=%d StreamLogRows = (enc=%d, rej=%+v), want ReasonNestingDepth on %s", maxDepth+1, len(overEnc), overRej, target)
+				}
+			})
+		}
+	})
+
+	t.Run("StreamMetricRows", func(t *testing.T) {
+		metricMD := buildTestMessageDescriptor(t, "stream_boundary_metrics", metricEnc.Descriptor())
+		for _, target := range []string{"resource.attributes", "instrumentation_scope.attributes", "metric_metadata"} {
+			t.Run(target, func(t *testing.T) {
+				build := func(depth int) pmetric.Metrics {
+					md := pmetric.NewMetrics()
+					rm := md.ResourceMetrics().AppendEmpty()
+					rm.Resource().Attributes().PutStr("service.name", "svc")
+					sm := rm.ScopeMetrics().AppendEmpty()
+					sm.Scope().SetName("scope")
+					m := sm.Metrics().AppendEmpty()
+					m.SetName("boundary_metric")
+					dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+					dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+					dp.SetIntValue(1)
+					switch target {
+					case "resource.attributes":
+						buildAtDepth(rm.Resource().Attributes().PutEmpty("nested"), depth)
+					case "instrumentation_scope.attributes":
+						buildAtDepth(sm.Scope().Attributes().PutEmpty("nested"), depth)
+					case "metric_metadata":
+						buildAtDepth(m.Metadata().PutEmpty("nested"), depth)
+					}
+					return md
+				}
+
+				mdExact := build(maxDepth)
+				enc, _, rej, drp := transform.StreamMetricRows(mdExact, opts, 1<<20, metricEnc)
+				if len(enc) != 1 || len(rej) != 0 || len(drp) != 0 {
+					t.Fatalf("depth=%d StreamMetricRows = (enc=%d, rej=%+v, drp=%+v), want 1/0/0", maxDepth, len(enc), rej, drp)
+				}
+				if !strings.Contains(string(enc[0]), leaf) {
+					t.Fatalf("depth=%d StreamMetricRows dropped %s wire payload", maxDepth, target)
+				}
+				msg := dynamicpb.NewMessage(metricMD)
+				if err := proto.Unmarshal(enc[0], msg); err != nil {
+					t.Fatalf("proto.Unmarshal: %v", err)
+				}
+				wantFPs := transform.ResolveMetricPointFingerprints(mdExact, opts)
+				gotFP := msg.Get(metricMD.Fields().ByName("point_fingerprint")).String()
+				if len(wantFPs) != 1 || gotFP != wantFPs[0] {
+					t.Fatalf("depth=%d StreamMetricRows point_fingerprint = %q, want %v", maxDepth, gotFP, wantFPs)
+				}
+
+				overEnc, _, overRej, _ := transform.StreamMetricRows(build(maxDepth+1), opts, 1<<20, metricEnc)
+				if len(overEnc) != 0 || len(overRej) != 1 || overRej[0].Reason != transform.ReasonNestingDepth || overRej[0].FieldPath != target {
+					t.Fatalf("depth=%d StreamMetricRows = (enc=%d, rej=%+v), want ReasonNestingDepth on %s", maxDepth+1, len(overEnc), overRej, target)
+				}
+			})
+		}
+	})
 }

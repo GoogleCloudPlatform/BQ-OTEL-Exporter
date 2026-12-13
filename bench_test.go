@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -472,39 +473,65 @@ func TestBenchWriteServerOpenStreamCleanupOrder(t *testing.T) {
 	}
 }
 
+const (
+	benchWatchdogHelperTimeout = 150 * time.Millisecond
+	benchPostCleanupOKMarker   = "bench_post_cleanup_ok=true"
+)
+
+func benchWatchdogTimeoutLine(d time.Duration) string {
+	return fmt.Sprintf("cleanup exceeded %v with an open AppendRows stream", d)
+}
+
 func runBenchOpenStreamCleanupCase(t *testing.T, cleanupTimeout time.Duration, wantRows int64, send func(ctx context.Context, t *testing.T) *benchWriteServer) {
 	t.Helper()
 	opts := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
 	var (
-		srv          *benchWriteServer
-		timer        *time.Timer
-		watchdogDone chan struct{}
-		timedOut     atomic.Bool
+		srv           *benchWriteServer
+		timer         *time.Timer
+		watchdogDone  chan struct{}
+		timedOut      atomic.Bool
+		postCleanupOK bool
 	)
 	// Cleanups run last-in, first-out, so these checks run after both
-	// exporter Shutdown and server close.
-	t.Cleanup(func() { goleak.VerifyNone(t, opts...) })
+	// exporter Shutdown and server close. Track post-cleanup status separately
+	// from t.Failed() because the watchdog-abort child intentionally fails its
+	// pre-cleanup assertion and timeout check while still requiring clean
+	// teardown.
+	t.Cleanup(func() {
+		if err := goleak.Find(opts...); err != nil {
+			t.Error(err)
+			return
+		}
+		if postCleanupOK {
+			t.Log(benchPostCleanupOKMarker)
+		}
+	})
 	t.Cleanup(func() {
 		if timer != nil && !timer.Stop() {
 			<-watchdogDone
 		}
 		if timedOut.Load() {
-			t.Errorf("cleanup exceeded %v with an open AppendRows stream", cleanupTimeout)
+			t.Error(benchWatchdogTimeoutLine(cleanupTimeout))
 		}
 		if srv == nil {
 			return
 		}
+		ok := true
 		if got := srv.openStreams.Load(); got != 0 {
+			ok = false
 			t.Errorf("open AppendRows streams after cleanup = %d, want 0", got)
 		}
 		select {
 		case <-srv.done:
 		default:
+			ok = false
 			t.Error("Serve goroutine still running after cleanup")
 		}
 		if err := srv.lis.Close(); !errors.Is(err, net.ErrClosed) {
+			ok = false
 			t.Errorf("listener Close() after cleanup = %v, want %v", err, net.ErrClosed)
 		}
+		postCleanupOK = ok
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -530,28 +557,180 @@ func runBenchOpenStreamCleanupCase(t *testing.T, cleanupTimeout time.Duration, w
 	}
 }
 
+// watchdogAbortChildResult holds the output and exit status of a
+// watchdog-abort helper subprocess.
+type watchdogAbortChildResult struct {
+	output string
+	err    error
+	ctxErr error
+}
+
+func shouldStripWatchdogEnv(upper string) bool {
+	if strings.HasPrefix(upper, "BQ_TEST_BENCH_WATCHDOG_") {
+		return true
+	}
+	return strings.HasPrefix(upper, "GORACE=") || strings.HasPrefix(upper, "GOTRACEBACK=")
+}
+
+// buildWatchdogAbortSubprocessEnv constructs the environment for the
+// watchdog-abort helper subprocess, stripping ambient watchdog, race, and
+// traceback controls before applying explicit values.
+func buildWatchdogAbortSubprocessEnv(environ []string, wantRows int64, inject string) []string {
+	env := make([]string, 0, len(environ)+5)
+	for _, kv := range environ {
+		if shouldStripWatchdogEnv(strings.ToUpper(kv)) {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(
+		env,
+		"GORACE=halt_on_error=1",
+		"GOTRACEBACK=single",
+		"BQ_TEST_BENCH_WATCHDOG_ABORT=1",
+		"BQ_TEST_BENCH_WATCHDOG_WANT_ROWS="+strconv.FormatInt(wantRows, 10),
+	)
+	if inject != "" {
+		env = append(env, "BQ_TEST_BENCH_WATCHDOG_INJECT="+inject)
+	}
+	return env
+}
+
+// runWatchdogAbortSubprocess runs the watchdog-abort child test with an
+// isolated environment and bounded timeout.
+func runWatchdogAbortSubprocess(t *testing.T, wantRows int64, inject string) watchdogAbortChildResult {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(
+		ctx,
+		os.Args[0],
+		"-test.run=^TestBenchWriteServerOpenStreamCleanupWatchdogOnPreAssertionAbort$",
+		"-test.timeout=7s",
+		"-test.v",
+	)
+	cmd.Env = buildWatchdogAbortSubprocessEnv(os.Environ(), wantRows, inject)
+	out, err := cmd.CombinedOutput()
+	return watchdogAbortChildResult{
+		output: string(out),
+		err:    err,
+		ctxErr: ctx.Err(),
+	}
+}
+
+// validateWatchdogAbortChildResult verifies that a watchdog-abort child exited
+// within its watchdog bound with test-failure code 1 and clean teardown output.
+func validateWatchdogAbortChildResult(wantAbortLine string, res watchdogAbortChildResult) error {
+	if res.ctxErr != nil {
+		return fmt.Errorf("subprocess did not unwind within watchdog bound (%w):\n%s", res.ctxErr, res.output)
+	}
+	if res.err == nil {
+		return fmt.Errorf("helper subprocess CombinedOutput() = nil, want exit code 1; output:\n%s", res.output)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(res.err, &exitErr) {
+		return fmt.Errorf("helper subprocess error = %w, want *exec.ExitError with exit code 1; output:\n%s", res.err, res.output)
+	}
+	return validateWatchdogAbortChildOutput(wantAbortLine, res.output, exitErr.ExitCode())
+}
+
+// validateWatchdogAbortChildOutput checks the exit code, required lines, and
+// forbidden teardown or race-detector phrases of a watchdog-abort child.
+func validateWatchdogAbortChildOutput(wantAbortLine, output string, exitCode int) error {
+	var errs []error
+	if exitCode != 1 {
+		errs = append(errs, fmt.Errorf("helper subprocess exit code = %d, want 1", exitCode))
+	}
+	for _, want := range []string{
+		wantAbortLine,
+		benchWatchdogTimeoutLine(benchWatchdogHelperTimeout),
+		benchPostCleanupOKMarker,
+	} {
+		if !strings.Contains(output, want) {
+			errs = append(errs, fmt.Errorf("subprocess output missing %q", want))
+		}
+	}
+	for _, forbidden := range []string{
+		"GracefulStop ran before exporter Shutdown",
+		"found unexpected goroutines",
+		"open AppendRows streams after cleanup",
+		"Serve goroutine still running after cleanup",
+		"listener Close() after cleanup",
+		"Shutdown:",
+		"WARNING: DATA RACE",
+		"race detected during execution of test",
+	} {
+		if strings.Contains(output, forbidden) {
+			errs = append(errs, fmt.Errorf("subprocess output unexpectedly contained %q", forbidden))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%w\noutput:\n%s", errors.Join(errs...), output)
+	}
+	return nil
+}
+
 // TestBenchWriteServerOpenStreamCleanupWatchdogOnPreAssertionAbort checks that
 // a pre-cleanup t.Fatalf while an unexpected open AppendRows stream remains
 // still trips the cleanup watchdog and bounds teardown instead of stalling
 // until the 10s subtest context expires.
 func TestBenchWriteServerOpenStreamCleanupWatchdogOnPreAssertionAbort(t *testing.T) {
 	if os.Getenv("BQ_TEST_BENCH_WATCHDOG_ABORT") == "1" {
-		const helperTimeout = 150 * time.Millisecond
 		wantRows, err := strconv.ParseInt(os.Getenv("BQ_TEST_BENCH_WATCHDOG_WANT_ROWS"), 10, 64)
 		if err != nil {
 			t.Fatalf("parse BQ_TEST_BENCH_WATCHDOG_WANT_ROWS: %v", err)
 		}
-		runBenchOpenStreamCleanupCase(t, helperTimeout, wantRows, func(ctx context.Context, t *testing.T) *benchWriteServer {
+		inject := os.Getenv("BQ_TEST_BENCH_WATCHDOG_INJECT")
+		switch inject {
+		case "", "open_stream_leak", "serve_not_done", "listener_still_open", "goroutine_leak", "shutdown_error", "panic":
+		default:
+			t.Fatalf("unknown BQ_TEST_BENCH_WATCHDOG_INJECT: %q", inject)
+		}
+		runBenchOpenStreamCleanupCase(t, benchWatchdogHelperTimeout, wantRows, func(ctx context.Context, t *testing.T) *benchWriteServer {
 			t.Helper()
-			var extraConn *grpc.ClientConn
+			var (
+				srv       *benchWriteServer
+				extraConn *grpc.ClientConn
+			)
 			// Register before startBenchExporter so LIFO cleanup closes the extra
-			// connection after GracefulStop/Stop, rather than unblocking it early.
+			// connection (and runs any injected post-stop fault) after
+			// GracefulStop/Stop and before runBenchOpenStreamCleanupCase's
+			// post-cleanup assertions.
 			t.Cleanup(func() {
 				if extraConn != nil {
 					_ = extraConn.Close()
 				}
+				if srv == nil || inject == "" {
+					return
+				}
+				switch inject {
+				case "open_stream_leak":
+					srv.openStreams.Add(1)
+				case "serve_not_done":
+					srv.done = make(chan struct{})
+				case "listener_still_open":
+					lis, listenErr := net.Listen("tcp", "127.0.0.1:0")
+					if listenErr != nil {
+						t.Fatalf("net.Listen: %v", listenErr)
+					}
+					srv.lis = lis
+				case "goroutine_leak":
+					started := make(chan struct{})
+					block := make(chan struct{})
+					go func() {
+						close(started)
+						<-block
+					}()
+					<-started
+				case "shutdown_error":
+					t.Errorf("Shutdown: injected shutdown failure")
+				case "panic":
+					panic("injected cleanup panic")
+				}
 			})
-			srv, exp := startBenchExporter(ctx, t, exporter.Factory.CreateTraces)
+			var exp exporter.Traces
+			srv, exp = startBenchExporter(ctx, t, exporter.Factory.CreateTraces)
 			if err := exp.ConsumeTraces(ctx, buildBenchTraces(1)); err != nil {
 				t.Fatalf("ConsumeTraces: %v", err)
 			}
@@ -591,44 +770,328 @@ func TestBenchWriteServerOpenStreamCleanupWatchdogOnPreAssertionAbort(t *testing
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
-			defer cancel()
+			// Verify ambient watchdog env vars cannot leak into the child.
+			t.Setenv("BQ_TEST_BENCH_WATCHDOG_INJECT", "open_stream_leak")
+			res := runWatchdogAbortSubprocess(t, tc.wantRows, "")
+			if err := validateWatchdogAbortChildResult(tc.wantAbortLine, res); err != nil {
+				t.Fatalf("validateWatchdogAbortChildResult(%q, runWatchdogAbortSubprocess(wantRows=%d)) failed: %v", tc.wantAbortLine, tc.wantRows, err)
+			}
+		})
+	}
+}
 
-			cmd := exec.CommandContext(
-				ctx,
-				os.Args[0],
-				"-test.run=^TestBenchWriteServerOpenStreamCleanupWatchdogOnPreAssertionAbort$",
-				"-test.timeout=7s",
-				"-test.v",
-			)
-			cmd.Env = append(
-				os.Environ(),
-				"BQ_TEST_BENCH_WATCHDOG_ABORT=1",
-				"BQ_TEST_BENCH_WATCHDOG_WANT_ROWS="+strconv.FormatInt(tc.wantRows, 10),
-			)
-			out, err := cmd.CombinedOutput()
+// TestBenchWriteServerOpenStreamCleanupWatchdogRejectsExtraFailures verifies
+// that extra teardown failures and non-test exits in the watchdog-abort child
+// are rejected by the parent validator: post-cleanup assertion and goroutine
+// leak failures suppress benchPostCleanupOKMarker, while exporter Shutdown
+// errors and cleanup panics (exit code 2) are caught by the forbidden-phrase
+// and exit-code checks even when the marker is present.
+func TestBenchWriteServerOpenStreamCleanupWatchdogRejectsExtraFailures(t *testing.T) {
+	const wantAbortLine = "acknowledged rows = 1, want 2"
+
+	for _, tc := range []struct {
+		name           string
+		inject         string
+		ambientEnv     map[string]string
+		wantMarker     bool
+		wantErrSubstrs []string
+	}{
+		{
+			name:       "open_stream_leak",
+			inject:     "open_stream_leak",
+			wantMarker: false,
+			wantErrSubstrs: []string{
+				fmt.Sprintf("subprocess output missing %q", benchPostCleanupOKMarker),
+				fmt.Sprintf("subprocess output unexpectedly contained %q", "open AppendRows streams after cleanup"),
+			},
+		},
+		{
+			name:       "serve_not_done",
+			inject:     "serve_not_done",
+			wantMarker: false,
+			wantErrSubstrs: []string{
+				fmt.Sprintf("subprocess output missing %q", benchPostCleanupOKMarker),
+				fmt.Sprintf("subprocess output unexpectedly contained %q", "Serve goroutine still running after cleanup"),
+			},
+		},
+		{
+			name:       "listener_still_open",
+			inject:     "listener_still_open",
+			wantMarker: false,
+			wantErrSubstrs: []string{
+				fmt.Sprintf("subprocess output missing %q", benchPostCleanupOKMarker),
+				fmt.Sprintf("subprocess output unexpectedly contained %q", "listener Close() after cleanup"),
+			},
+		},
+		{
+			name:       "goroutine_leak",
+			inject:     "goroutine_leak",
+			wantMarker: false,
+			wantErrSubstrs: []string{
+				fmt.Sprintf("subprocess output missing %q", benchPostCleanupOKMarker),
+				fmt.Sprintf("subprocess output unexpectedly contained %q", "found unexpected goroutines"),
+			},
+		},
+		{
+			name:       "shutdown_error",
+			inject:     "shutdown_error",
+			wantMarker: true,
+			wantErrSubstrs: []string{
+				fmt.Sprintf("subprocess output unexpectedly contained %q", "Shutdown:"),
+			},
+		},
+		{
+			name:       "cleanup_panic_exit_2",
+			inject:     "panic",
+			ambientEnv: map[string]string{"GOTRACEBACK": "crash"},
+			wantMarker: true,
+			wantErrSubstrs: []string{
+				"helper subprocess exit code = 2, want 1",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for k, v := range tc.ambientEnv {
+				t.Setenv(k, v)
+			}
+			res := runWatchdogAbortSubprocess(t, 2, tc.inject)
+			if gotMarker := strings.Contains(res.output, benchPostCleanupOKMarker); gotMarker != tc.wantMarker {
+				t.Errorf("strings.Contains(runWatchdogAbortSubprocess(2, %q).output, %q) = %v, want %v; output:\n%s", tc.inject, benchPostCleanupOKMarker, gotMarker, tc.wantMarker, res.output)
+			}
+			err := validateWatchdogAbortChildResult(wantAbortLine, res)
 			if err == nil {
-				t.Fatalf("helper subprocess CombinedOutput() = nil, want non-zero exit; output:\n%s", out)
+				t.Fatalf("validateWatchdogAbortChildResult(%q, runWatchdogAbortSubprocess(2, %q)) = nil, want error; output:\n%s", wantAbortLine, tc.inject, res.output)
 			}
-			if ctx.Err() != nil {
-				t.Fatalf("subprocess did not unwind within watchdog bound (%v):\n%s", ctx.Err(), out)
-			}
-			output := string(out)
-			for _, want := range []string{
-				tc.wantAbortLine,
-				"cleanup exceeded 150ms with an open AppendRows stream",
-			} {
-				if !strings.Contains(output, want) {
-					t.Errorf("subprocess output missing %q:\n%s", want, output)
+			for _, sub := range tc.wantErrSubstrs {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("validateWatchdogAbortChildResult(%q, runWatchdogAbortSubprocess(2, %q)) error = %q, want substring %q", wantAbortLine, tc.inject, err.Error(), sub)
 				}
 			}
-			for _, forbidden := range []string{
-				"GracefulStop ran before exporter Shutdown",
-				"found unexpected goroutines",
-			} {
-				if strings.Contains(output, forbidden) {
-					t.Errorf("subprocess output unexpectedly contained %q:\n%s", forbidden, output)
-				}
+		})
+	}
+}
+
+func TestBuildWatchdogAbortSubprocessEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		environ  []string
+		wantRows int64
+		inject   string
+		want     []string
+	}{
+		{
+			name: "no_inject_strips_ambient_controls",
+			environ: []string{
+				"PATH=/usr/bin",
+				"bq_test_bench_watchdog_inject=open_stream_leak",
+				"BQ_TEST_BENCH_WATCHDOG_ABORT=0",
+				"Bq_Test_Bench_Watchdog_Want_Rows=99",
+				"gorace=halt_on_error=0",
+				"GoTraceback=crash",
+				"GOTRACEBACK_EXTRA=keep",
+				"GORACE_EXTRA=keep",
+			},
+			wantRows: 2,
+			want: []string{
+				"PATH=/usr/bin",
+				"GOTRACEBACK_EXTRA=keep",
+				"GORACE_EXTRA=keep",
+				"GORACE=halt_on_error=1",
+				"GOTRACEBACK=single",
+				"BQ_TEST_BENCH_WATCHDOG_ABORT=1",
+				"BQ_TEST_BENCH_WATCHDOG_WANT_ROWS=2",
+			},
+		},
+		{
+			name: "with_inject_sets_inject_var",
+			environ: []string{
+				"PATH=/usr/bin",
+				"GORACE=log_path=/tmp/race",
+				"GOTRACEBACK=all",
+				"BQ_TEST_BENCH_WATCHDOG_INJECT=panic",
+			},
+			wantRows: 1,
+			inject:   "goroutine_leak",
+			want: []string{
+				"PATH=/usr/bin",
+				"GORACE=halt_on_error=1",
+				"GOTRACEBACK=single",
+				"BQ_TEST_BENCH_WATCHDOG_ABORT=1",
+				"BQ_TEST_BENCH_WATCHDOG_WANT_ROWS=1",
+				"BQ_TEST_BENCH_WATCHDOG_INJECT=goroutine_leak",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildWatchdogAbortSubprocessEnv(tc.environ, tc.wantRows, tc.inject)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("buildWatchdogAbortSubprocessEnv(%q, %d, %q) = %q, want %q", tc.environ, tc.wantRows, tc.inject, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestValidateWatchdogAbortChildResult(t *testing.T) {
+	const wantAbortLine = "acknowledged rows = 1, want 2"
+	validOutput := strings.Join([]string{
+		wantAbortLine,
+		benchWatchdogTimeoutLine(benchWatchdogHelperTimeout),
+		benchPostCleanupOKMarker,
+	}, "\n")
+
+	for _, tc := range []struct {
+		name    string
+		res     watchdogAbortChildResult
+		wantSub string
+	}{
+		{
+			name: "context_deadline_exceeded",
+			res: watchdogAbortChildResult{
+				output: validOutput,
+				err:    errors.New("signal: killed"),
+				ctxErr: context.DeadlineExceeded,
+			},
+			wantSub: "watchdog bound",
+		},
+		{
+			name: "nil_error_exit_0",
+			res: watchdogAbortChildResult{
+				output: validOutput,
+			},
+			wantSub: "want exit code 1",
+		},
+		{
+			name: "non_exit_error",
+			res: watchdogAbortChildResult{
+				output: validOutput,
+				err:    errors.New("exec failed"),
+			},
+			wantSub: "want *exec.ExitError",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateWatchdogAbortChildResult(wantAbortLine, tc.res)
+			if err == nil {
+				t.Fatalf("validateWatchdogAbortChildResult(%q, %+v) = nil, want error containing %q", wantAbortLine, tc.res, tc.wantSub)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("validateWatchdogAbortChildResult(%q, %+v) error = %q, want substring %q", wantAbortLine, tc.res, err.Error(), tc.wantSub)
+			}
+		})
+	}
+}
+
+func TestValidateWatchdogAbortChildOutput(t *testing.T) {
+	const wantAbortLine = "acknowledged rows = 1, want 2"
+	timeoutLine := benchWatchdogTimeoutLine(benchWatchdogHelperTimeout)
+	validOutput := strings.Join([]string{
+		wantAbortLine,
+		timeoutLine,
+		benchPostCleanupOKMarker,
+	}, "\n")
+
+	if err := validateWatchdogAbortChildOutput(wantAbortLine, validOutput, 1); err != nil {
+		t.Fatalf("validateWatchdogAbortChildOutput(%q, %q, 1) = %v, want nil", wantAbortLine, validOutput, err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		output   string
+		exitCode int
+		wantSub  string
+	}{
+		{
+			name:     "exit_code_0",
+			output:   validOutput,
+			exitCode: 0,
+			wantSub:  "exit code = 0, want 1",
+		},
+		{
+			name:     "exit_code_2",
+			output:   validOutput,
+			exitCode: 2,
+			wantSub:  "exit code = 2, want 1",
+		},
+		{
+			name:     "exit_code_signal",
+			output:   validOutput,
+			exitCode: -1,
+			wantSub:  "exit code = -1, want 1",
+		},
+		{
+			name:     "missing_abort_line",
+			output:   timeoutLine + "\n" + benchPostCleanupOKMarker,
+			exitCode: 1,
+			wantSub:  fmt.Sprintf("subprocess output missing %q", wantAbortLine),
+		},
+		{
+			name:     "missing_timeout_line",
+			output:   wantAbortLine + "\n" + benchPostCleanupOKMarker,
+			exitCode: 1,
+			wantSub:  fmt.Sprintf("subprocess output missing %q", timeoutLine),
+		},
+		{
+			name:     "missing_post_cleanup_marker",
+			output:   wantAbortLine + "\n" + timeoutLine,
+			exitCode: 1,
+			wantSub:  fmt.Sprintf("subprocess output missing %q", benchPostCleanupOKMarker),
+		},
+		{
+			name:     "forbidden_graceful_stop_order",
+			output:   validOutput + "\nGracefulStop ran before exporter Shutdown",
+			exitCode: 1,
+			wantSub:  fmt.Sprintf("subprocess output unexpectedly contained %q", "GracefulStop ran before exporter Shutdown"),
+		},
+		{
+			name:     "forbidden_goleak",
+			output:   validOutput + "\nfound unexpected goroutines:",
+			exitCode: 1,
+			wantSub:  fmt.Sprintf("subprocess output unexpectedly contained %q", "found unexpected goroutines"),
+		},
+		{
+			name:     "forbidden_open_streams_after_cleanup",
+			output:   validOutput + "\nopen AppendRows streams after cleanup = 1, want 0",
+			exitCode: 1,
+			wantSub:  fmt.Sprintf("subprocess output unexpectedly contained %q", "open AppendRows streams after cleanup"),
+		},
+		{
+			name:     "forbidden_serve_still_running",
+			output:   validOutput + "\nServe goroutine still running after cleanup",
+			exitCode: 1,
+			wantSub:  fmt.Sprintf("subprocess output unexpectedly contained %q", "Serve goroutine still running after cleanup"),
+		},
+		{
+			name:     "forbidden_listener_not_closed",
+			output:   validOutput + "\nlistener Close() after cleanup = <nil>, want use of closed network connection",
+			exitCode: 1,
+			wantSub:  fmt.Sprintf("subprocess output unexpectedly contained %q", "listener Close() after cleanup"),
+		},
+		{
+			name:     "forbidden_shutdown_error",
+			output:   validOutput + "\nShutdown: context deadline exceeded",
+			exitCode: 1,
+			wantSub:  fmt.Sprintf("subprocess output unexpectedly contained %q", "Shutdown:"),
+		},
+		{
+			name:     "forbidden_data_race_warning",
+			output:   validOutput + "\nWARNING: DATA RACE",
+			exitCode: 1,
+			wantSub:  fmt.Sprintf("subprocess output unexpectedly contained %q", "WARNING: DATA RACE"),
+		},
+		{
+			name:     "forbidden_testing_race_detected",
+			output:   validOutput + "\n    testing.go:1867: race detected during execution of test",
+			exitCode: 1,
+			wantSub:  fmt.Sprintf("subprocess output unexpectedly contained %q", "race detected during execution of test"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateWatchdogAbortChildOutput(wantAbortLine, tc.output, tc.exitCode)
+			if err == nil {
+				t.Fatalf("validateWatchdogAbortChildOutput(%q, %q, %d) = nil, want error containing %q", wantAbortLine, tc.output, tc.exitCode, tc.wantSub)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("validateWatchdogAbortChildOutput(%q, %q, %d) error = %q, want substring %q", wantAbortLine, tc.output, tc.exitCode, err.Error(), tc.wantSub)
 			}
 		})
 	}
