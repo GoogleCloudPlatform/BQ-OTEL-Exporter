@@ -5,12 +5,14 @@ package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/too
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -1174,6 +1176,21 @@ func tsClassifyOffloadErrors() (tsOffloadClassification, []string) {
 		}
 		cls.classPermanent[class] = permanent
 	}
+
+	transportErr := fmt.Errorf("uploading object to GCS: %w", &url.Error{
+		Op:  "Post",
+		URL: "https://storage.googleapis.com/upload/storage/v1/b/test/o",
+		Err: errors.New("dial tcp: lookup storage.googleapis.com: no such host"),
+	})
+	unknownClass, unknownPerm := offload.ClassifyOffloadError(transportErr)
+	if unknownClass != "unknown" || unknownPerm {
+		probs = append(probs, fmt.Sprintf("internal/offload classified transport error as (%q, permanent=%v), want (\"unknown\", permanent=false)", unknownClass, unknownPerm))
+	} else {
+		if seen, ok := cls.classPermanent[unknownClass]; ok && seen != unknownPerm {
+			probs = append(probs, fmt.Sprintf("internal/offload classifies %s as both permanent and retryable (transport error)", unknownClass))
+		}
+		cls.classPermanent[unknownClass] = unknownPerm
+	}
 	return cls, probs
 }
 
@@ -1446,11 +1463,35 @@ func troubleshootingOffloadClassificationProblems(docName, markdown string) []st
 }
 
 var (
-	tsSpanFieldsNotOffloadedRE     = regexp.MustCompile(`span names[^.;)]*status messages[^.;)]*event names[^.;)]*(?:never offloaded|not offloaded|size-rejected before offload)`)
-	tsSpanFieldsBeforeOffloadRE    = regexp.MustCompile(`span names[^.;)]*status messages[^.;)]*event names[^.;)]*size-rejected before offload`)
+	tsSpanFieldsNotOffloadedRE     = regexp.MustCompile(`(?:^|[.;(]\s*|,\s*(?:and|but|while|whereas|though|although)\s+)span names,\s*status messages,?\s+and\s+event names\s+are\s+(?:never offloaded|size-rejected before offload)\b`)
+	tsSpanFieldsBeforeOffloadRE    = regexp.MustCompile(`(?:^|[.;(]\s*|,\s*(?:and|but|while|whereas|though|although)\s+)span names,\s*status messages,?\s+and\s+event names\s+are\s+size-rejected before offload\b`)
+	tsOffloadableFieldsRE          = regexp.MustCompile(`(?:^|[\s(])string/bytes attributes and log bodies(?:\s+up\s+to\s+` + "`offload\\.max_object_bytes`" + `(?:\s*\([^()]*\))?\s+move to cloud storage|\s+are\s+offloaded)\b`)
 	tsMetricFieldsNotOffloadedRE   = regexp.MustCompile(`\bmetric signal fields\s+are\s+(?:never|not)\s+offloaded\b`)
-	tsQuarantineMetricPayloadRefRE = regexp.MustCompile(`\bquarantine\s+(?:can|may)\s+(?:still\s+)?(?:upload|offload|store)\b[^.;)]*\bmetric point\b[^.;)]*\b(?:as|to|via)\s+` + "`?payload_ref`?")
+	tsQuarantineMetricPayloadRefRE = regexp.MustCompile(`\bquarantine\s+(?:can|may)\s+(?:still\s+)?(?:upload|offload|store)\s+(?:a|an|the)\s+(?:whole\s+)?(?:quarantined\s+)?metric point\s+(?:as|to|via)\s+(?:` + "`payload_ref`" + `|payload_ref\b)`)
 )
+
+func tsHasBalancedParensAndBackticks(s string) bool {
+	inCode := false
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '`':
+			inCode = !inCode
+		case '(':
+			if !inCode {
+				depth++
+			}
+		case ')':
+			if !inCode {
+				depth--
+				if depth < 0 {
+					return false
+				}
+			}
+		}
+	}
+	return !inCode && depth == 0
+}
 
 // troubleshootingOffloadEligibilityProblems verifies that the row_bytes and
 // value_size offload guidance accurately scopes offload eligibility to span/log
@@ -1463,6 +1504,9 @@ func troubleshootingOffloadEligibilityProblems(docName, markdown string) []strin
 	foundRowBytes := false
 	foundValueSize := false
 	checkRow := func(where, label, remediation string, requireBeforeOffload bool) {
+		if !tsHasBalancedParensAndBackticks(remediation) {
+			probs = append(probs, fmt.Sprintf("%s: %s row has unbalanced parentheses or inline code backticks", where, label))
+		}
 		lower := strings.ToLower(remediation)
 		if strings.Contains(lower, "metric values are never offloaded") {
 			probs = append(probs, fmt.Sprintf("%s: %s row must qualify metric offload (signal fields only; quarantine can still upload a metric point as payload_ref)", where, label))
@@ -1471,6 +1515,9 @@ func troubleshootingOffloadEligibilityProblems(docName, markdown string) []strin
 			if !strings.Contains(lower, needle) {
 				probs = append(probs, fmt.Sprintf("%s: %s row must clarify %q in offload eligibility guidance", where, label, needle))
 			}
+		}
+		if !tsOffloadableFieldsRE.MatchString(lower) {
+			probs = append(probs, fmt.Sprintf("%s: %s row must clarify that string/bytes attributes and log bodies are offload-eligible", where, label))
 		}
 		if !tsSpanFieldsNotOffloadedRE.MatchString(lower) {
 			probs = append(probs, fmt.Sprintf("%s: %s row must state that span names, status messages, and event names are never offloaded or are size-rejected before offload", where, label))
@@ -1921,9 +1968,16 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 		{
 			name: "offload_retryable_row_drops_request_canceled_fails_closed",
 			mutate: func(doc, staged string) (string, string) {
-				return strings.Replace(doc, ", `request_canceled`)", ")", 1), staged
+				return strings.Replace(doc, ", `request_canceled`", "", 1), staged
 			},
 			wantSubs: "retryable offload row missing request_canceled",
+		},
+		{
+			name: "offload_retryable_row_drops_unknown_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc, ", `unknown`", "", 1), staged
+			},
+			wantSubs: "retryable offload row missing unknown",
 		},
 		{
 			name: "offload_row_bytes_unqualified_metric_claim_fails_closed",
@@ -1956,6 +2010,78 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 			},
 			wantSubs: `reason="value_size" row must clarify "status messages"`,
 			alsoWant: []string{`reason="value_size" row must note that non-offloadable span fields are size-rejected before offload`},
+		},
+		{
+			name: "offload_value_size_negated_span_before_offload_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"span names, status messages, and event names are size-rejected before offload",
+					"span names, status messages, and event names are not size-rejected before offload", 1), staged
+			},
+			wantSubs: `reason="value_size" row must note that non-offloadable span fields are size-rejected before offload`,
+		},
+		{
+			name: "offload_row_bytes_mutated_offloadable_attributes_phrase_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"string/bytes attributes and log bodies",
+					"string/bytes span names and log bodies", 1), staged
+			},
+			wantSubs: `reason="row_bytes" row must clarify that string/bytes attributes and log bodies are offload-eligible`,
+		},
+		{
+			name: "offload_row_bytes_negated_offloadable_fields_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"move to Cloud Storage",
+					"never move to Cloud Storage", 1), staged
+			},
+			wantSubs: `reason="row_bytes" row must clarify that string/bytes attributes and log bodies are offload-eligible`,
+		},
+		{
+			name: "offload_value_size_negated_offloadable_fields_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"oversized string/bytes attributes and log bodies are offloaded instead of rejected",
+					"oversized string/bytes attributes and log bodies are not offloaded instead of rejected", 1), staged
+			},
+			wantSubs: `reason="value_size" row must clarify that string/bytes attributes and log bodies are offload-eligible`,
+		},
+		{
+			name: "offload_value_size_split_clause_span_fields_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"span names, status messages, and event names are size-rejected before offload",
+					"span names and status messages are offloaded, while event names are size-rejected before offload", 1), staged
+			},
+			wantSubs: `reason="value_size" row must note that non-offloadable span fields are size-rejected before offload`,
+		},
+		{
+			name: "offload_value_size_neither_nor_span_fields_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"span names, status messages, and event names are size-rejected before offload",
+					"neither span names, status messages, nor event names are size-rejected before offload", 1), staged
+			},
+			wantSubs: `reason="value_size" row must note that non-offloadable span fields are size-rejected before offload`,
+		},
+		{
+			name: "offload_value_size_quarantine_negated_metric_object_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"(quarantine can still upload a whole quarantined metric point as `payload_ref`)",
+					"(quarantine can still upload a span, not a metric point, as `payload_ref`)", 1), staged
+			},
+			wantSubs: `reason="value_size" row must note that quarantine can upload a metric point as payload_ref`,
+		},
+		{
+			name: "offload_value_size_unbalanced_paren_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"(quarantine can still upload a whole quarantined metric point as `payload_ref`),",
+					"(quarantine can still upload a whole quarantined metric point as `payload_ref`,", 1), staged
+			},
+			wantSubs: `reason="value_size" row has unbalanced parentheses or inline code backticks`,
 		},
 		{
 			name: "offload_row_bytes_reversed_metric_signal_offload_polarity_fails_closed",
@@ -2218,7 +2344,7 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 	base := offloadRows{
 		permanentClasses: "`class=\"http_400\"`, `http_403`, `http_404`, `http_4xx`, `md5_mismatch`, `size_mismatch`, `content_type_mismatch`",
 		permanentMeaning: "GCS upload failed permanently (`400`, `403`, `404`, other `4xx` excluding `401`/`408`/`429`, or object integrity mismatches) and routes affected rows to `otel_quarantine` instead of retrying.",
-		retryableClasses: "`class=\"http_401\"`, `http_408`, `http_429`, `http_5xx`, `request_canceled`",
+		retryableClasses: "`class=\"http_401\"`, `http_408`, `http_429`, `http_5xx`, `request_canceled`, `unknown`",
 		retryableMeaning: "Transient GCS offload failure (`401`, `408`, `429`, `5xx`, or timeouts). These errors are **retryable** and are **not** written to `otel_quarantine`.",
 	}
 	section := func(r offloadRows) string {
