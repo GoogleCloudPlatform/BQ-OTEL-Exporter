@@ -516,6 +516,27 @@ func tsIsShellSep(tok string) bool {
 	return tok == "&&" || tok == "||" || tok == "|" || tok == ";"
 }
 
+var (
+	tsShellRedirOpOnlyRE = regexp.MustCompile(`^(?:[0-9]*(?:>>|>\|?|<>|<)|&>>?)$`)
+	tsShellRedirInlineRE = regexp.MustCompile(`^(?:[0-9]*(?:>&[0-9-]+|<&[0-9-]+|>>?\S+|>\|\S+)|&>>?\S+|[0-9]+<\S+)$`)
+)
+
+// tsShellRedirOp reports whether tok is a shell redirection token and, if so,
+// whether it consumes the following token as its filename target. Markdown
+// placeholders such as `<project>` are never treated as stdin redirections.
+func tsShellRedirOp(tok string) (isRedir, consumesNext bool) {
+	if tsShellRedirOpOnlyRE.MatchString(tok) {
+		return true, true
+	}
+	if tsShellRedirInlineRE.MatchString(tok) {
+		return true, false
+	}
+	if strings.HasPrefix(tok, "<") && len(tok) > 1 && !strings.HasSuffix(tok, ">") {
+		return true, false
+	}
+	return false, false
+}
+
 // tsStripUnquotedShellComment removes an unquoted `# ...` shell comment tail
 // starting at a word boundary while preserving `#` inside single/double quotes,
 // escaped `\#`, and mid-word `#` (such as URL fragments).
@@ -804,7 +825,14 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]tsCLIFlagSpec, docName, 
 				if tsIsShellSep(tok) {
 					break
 				}
+				if isRedir, consumesNext := tsShellRedirOp(tok); isRedir {
+					if consumesNext && j+1 < len(fields) && !tsIsShellSep(fields[j+1]) {
+						j++
+					}
+					continue
+				}
 				if endFlags {
+					probs = append(probs, fmt.Sprintf("%s:%d: %s does not accept positional argument %q after --", docName, lineNo, cmd, tok))
 					continue
 				}
 				if tok == "--" {
@@ -812,6 +840,8 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]tsCLIFlagSpec, docName, 
 					continue
 				}
 				if !strings.HasPrefix(tok, "-") || tok == "-" {
+					probs = append(probs, fmt.Sprintf("%s:%d: %s does not accept positional argument %q", docName, lineNo, cmd, tok))
+					endFlags = true
 					continue
 				}
 				namePart, valPart, hasEq := strings.Cut(tok, "=")
@@ -828,19 +858,27 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]tsCLIFlagSpec, docName, 
 				seen[flagName] = true
 				if spec.bools[flagName] {
 					if hasEq {
+						if _, err := strconv.ParseBool(valPart); err != nil {
+							probs = append(probs, fmt.Sprintf("%s:%d: %s has invalid boolean value %q for -%s", docName, lineNo, cmd, valPart, flagName))
+						}
 						lastVal[flagName] = valPart
 					} else {
 						lastVal[flagName] = "true"
 					}
 					continue
 				}
+				nextIsRedir := false
+				if j+1 < len(fields) {
+					nextIsRedir, _ = tsShellRedirOp(fields[j+1])
+				}
 				switch {
 				case hasEq:
 					lastVal[flagName] = valPart
-				case j+1 < len(fields) && !tsIsShellSep(fields[j+1]):
+				case j+1 < len(fields) && !tsIsShellSep(fields[j+1]) && !nextIsRedir:
 					j++
 					lastVal[flagName] = fields[j]
 				default:
+					probs = append(probs, fmt.Sprintf("%s:%d: %s flag -%s is missing its value", docName, lineNo, cmd, flagName))
 					lastVal[flagName] = ""
 				}
 			}
@@ -1095,7 +1133,7 @@ var (
 		"`?\\b4[0-9]{2}\\b`?(?:(?:\\s*,\\s*|\\s+)(?:(?:or|and)\\s+)?`?\\b4[0-9]{2}\\b`?)*" +
 		")")
 	// tsOffloadHTTPClassRE matches an offload_errors HTTP class label value.
-	tsOffloadHTTPClassRE = regexp.MustCompile(`\bhttp_(?:[45][0-9]{2}|[45]xx)\b`)
+	tsOffloadHTTPClassRE = regexp.MustCompile(`(?i)\bhttp_(?:[45][0-9]{2}|[45]xx)\b`)
 	// tsOffloadErrorsClauseRE scopes non-HTTP class extraction to the
 	// parenthesized class list immediately following
 	// otelcol_exporter_bigquery_offload_errors so unrelated metric/reason
@@ -1232,7 +1270,7 @@ func tsHTTPWildcardSet(s string) map[string]bool {
 func tsOffloadClassSet(metric string) map[string]bool {
 	out := map[string]bool{}
 	for _, class := range tsOffloadHTTPClassRE.FindAllString(metric, -1) {
-		out[class] = true
+		out[strings.ToLower(class)] = true
 	}
 	for _, m := range tsOffloadErrorsClauseRE.FindAllStringSubmatch(metric, -1) {
 		fields := strings.FieldsFunc(m[1], func(r rune) bool {
@@ -1277,7 +1315,7 @@ func tsSplitPermanentOffloadMeaning(meaning string) (claimed, excluded map[int]b
 	outsideText := outside.String()
 	claimedHTTPClasses = map[string]bool{}
 	for _, class := range tsOffloadHTTPClassRE.FindAllString(outsideText, -1) {
-		claimedHTTPClasses[class] = true
+		claimedHTTPClasses[strings.ToLower(class)] = true
 	}
 	return tsHTTPStatusSet(outsideText), excluded, tsHTTPWildcardSet(outsideText), claimedHTTPClasses, hasExcluding
 }
@@ -1375,6 +1413,17 @@ func troubleshootingRetryableOffloadRowProblems(where string, cls tsOffloadClass
 	if wildcards["4xx"] && cls.any4xxPermanent {
 		probs = append(probs, fmt.Sprintf("%s: retryable offload row must not describe HTTP 4xx as retryable (internal/offload classifies most 4xx statuses as permanent)", where))
 	}
+	seenMeaningClass := map[string]bool{}
+	for _, rawClass := range tsOffloadHTTPClassRE.FindAllString(meaning, -1) {
+		class := strings.ToLower(rawClass)
+		if seenMeaningClass[class] {
+			continue
+		}
+		seenMeaningClass[class] = true
+		if cls.classPermanent[class] {
+			probs = append(probs, fmt.Sprintf("%s: retryable offload row must not describe permanent class %s as retryable", where, class))
+		}
+	}
 	for _, status := range cls.retryable4xx {
 		if !named[status] {
 			probs = append(probs, fmt.Sprintf("%s: retryable offload row must name retryable HTTP %d", where, status))
@@ -1401,6 +1450,12 @@ func troubleshootingRetryableOffloadRowProblems(where string, cls tsOffloadClass
 	}
 	if strings.Contains(lower, "failed permanently") {
 		probs = append(probs, fmt.Sprintf("%s: http_401 offload row must not describe HTTP 401 as permanent", where))
+	}
+	if !tsRetryableSpanLogScopeRE.MatchString(lower) {
+		probs = append(probs, fmt.Sprintf("%s: retryable offload row must scope its retry/no-quarantine promise to span/log field uploads", where))
+	}
+	if !tsRetryableQuarantineFallbackRE.MatchString(lower) {
+		probs = append(probs, fmt.Sprintf("%s: retryable offload row must note that a failed quarantine upload can still increment the counter and fall back to an inline (possibly truncated) raw_payload", where))
 	}
 	return probs
 }
@@ -1463,12 +1518,24 @@ func troubleshootingOffloadClassificationProblems(docName, markdown string) []st
 }
 
 var (
-	tsSpanFieldsNotOffloadedRE     = regexp.MustCompile(`(?:^|[.;(]\s*|,\s*(?:and|but|while|whereas|though|although)\s+)span names,\s*status messages,?\s+and\s+event names\s+are\s+(?:never offloaded|size-rejected before offload)\b`)
-	tsSpanFieldsBeforeOffloadRE    = regexp.MustCompile(`(?:^|[.;(]\s*|,\s*(?:and|but|while|whereas|though|although)\s+)span names,\s*status messages,?\s+and\s+event names\s+are\s+size-rejected before offload\b`)
-	tsOffloadableFieldsRE          = regexp.MustCompile(`(?:^|[\s(])string/bytes attributes and log bodies(?:\s+up\s+to\s+` + "`offload\\.max_object_bytes`" + `(?:\s*\([^()]*\))?\s+move to cloud storage|\s+are\s+offloaded)\b`)
-	tsMetricFieldsNotOffloadedRE   = regexp.MustCompile(`\bmetric signal fields\s+are\s+(?:never|not)\s+offloaded\b`)
-	tsQuarantineMetricPayloadRefRE = regexp.MustCompile(`\bquarantine\s+(?:can|may)\s+(?:still\s+)?(?:upload|offload|store)\s+(?:a|an|the)\s+(?:whole\s+)?(?:quarantined\s+)?metric point\s+(?:as|to|via)\s+(?:` + "`payload_ref`" + `|payload_ref\b)`)
+	tsRetryableSpanLogScopeRE       = regexp.MustCompile(`(?:^|[.;]\s*)for\s+span/log\s+field\s+uploads,\s*these\s+errors\s+are\s+(?:\*\*)?retryable(?:\*\*)?\s+and\s+are\s+(?:\*\*)?not(?:\*\*)?\s+written\s+to\s+` + "`?otel_quarantine`?" + `\b`)
+	tsRetryableQuarantineFallbackRE = regexp.MustCompile(`(?:^|[.;]\s*)(?:a\s+)?failed\s+quarantine\s+upload(?:\s*\([^()]*\))?\s+can\s+(?:also\s+)?(?:increment|bump)\s+this\s+counter(?:\s+without\s+triggering\s+an\s+export\s+retry)?(?:,\s*falling|\s+and\s+fall)\s+back\s+to\s+an\s+inline(?:\s*\(possibly\s+truncated\)|,?\s+possibly\s+truncated)\s+` + "`?raw_payload`?")
+	tsSpanFieldsNotOffloadedRE      = regexp.MustCompile(`(?:^|[.;(]\s*|,\s*(?:and|but|while|whereas|though|although)\s+)span names,\s*status messages,?\s+and\s+event names\s+are\s+(?:never offloaded|size-rejected before offload)\b`)
+	tsSpanFieldsBeforeOffloadRE     = regexp.MustCompile(`(?:^|[.;(]\s*|,\s*(?:and|but|while|whereas|though|although)\s+)span names,\s*status messages,?\s+and\s+event names\s+are\s+size-rejected before offload\b`)
+	tsOffloadableFieldsRE           = regexp.MustCompile(`(?:^|[.;(]\s*|\b(?:so|and|but|while|whereas|though|although)\s+)(?:(?:large|oversized)\s+)?string/bytes attributes and log bodies(?:\s+up\s+to\s+` + "`offload\\.max_object_bytes`" + `(?:\s*\([^()]*\))?\s+move to cloud storage|\s+are\s+offloaded)\b`)
+	tsMetricFieldsNotOffloadedRE    = regexp.MustCompile(`(?:^|[.;(]\s*|,\s*(?:and|but|while|whereas|though|although)\s+)metric signal fields\s+are\s+(?:never|not)\s+offloaded\b`)
+	tsQuarantineMetricPayloadRefRE  = regexp.MustCompile(`(?:^|[.;(]\s*|(?:,\s*)?(?:and|but|while|whereas|though|although)\s+)quarantine\s+(?:can|may)\s+(?:still\s+)?(?:upload|offload|store)\s+(?:a|an|the)\s+(?:whole\s+)?(?:quarantined\s+)?metric point\s+(?:as|to|via)\s+(?:` + "`payload_ref`" + `|payload_ref\b)`)
+	tsTrailingNarrowingExceptionRE  = regexp.MustCompile(`^\s*(?:into\s+` + "`?object_refs`?" + `\s*|instead\s+of\s+rejected\s*)?(?:except|unless|only\s+(?:when|if|for))\b`)
 )
+
+func tsMatchesWithoutTrailingException(re *regexp.Regexp, lower string) bool {
+	for _, loc := range re.FindAllStringIndex(lower, -1) {
+		if !tsTrailingNarrowingExceptionRE.MatchString(lower[loc[1]:]) {
+			return true
+		}
+	}
+	return false
+}
 
 func tsHasBalancedParensAndBackticks(s string) bool {
 	inCode := false
@@ -1516,19 +1583,19 @@ func troubleshootingOffloadEligibilityProblems(docName, markdown string) []strin
 				probs = append(probs, fmt.Sprintf("%s: %s row must clarify %q in offload eligibility guidance", where, label, needle))
 			}
 		}
-		if !tsOffloadableFieldsRE.MatchString(lower) {
+		if !tsMatchesWithoutTrailingException(tsOffloadableFieldsRE, lower) {
 			probs = append(probs, fmt.Sprintf("%s: %s row must clarify that string/bytes attributes and log bodies are offload-eligible", where, label))
 		}
-		if !tsSpanFieldsNotOffloadedRE.MatchString(lower) {
+		if !tsMatchesWithoutTrailingException(tsSpanFieldsNotOffloadedRE, lower) {
 			probs = append(probs, fmt.Sprintf("%s: %s row must state that span names, status messages, and event names are never offloaded or are size-rejected before offload", where, label))
 		}
-		if requireBeforeOffload && !tsSpanFieldsBeforeOffloadRE.MatchString(lower) {
+		if requireBeforeOffload && !tsMatchesWithoutTrailingException(tsSpanFieldsBeforeOffloadRE, lower) {
 			probs = append(probs, fmt.Sprintf("%s: %s row must note that non-offloadable span fields are size-rejected before offload", where, label))
 		}
-		if !tsMetricFieldsNotOffloadedRE.MatchString(lower) {
+		if !tsMatchesWithoutTrailingException(tsMetricFieldsNotOffloadedRE, lower) {
 			probs = append(probs, fmt.Sprintf("%s: %s row must state that metric signal fields are never offloaded", where, label))
 		}
-		if !tsQuarantineMetricPayloadRefRE.MatchString(lower) {
+		if !tsMatchesWithoutTrailingException(tsQuarantineMetricPayloadRefRE, lower) {
 			probs = append(probs, fmt.Sprintf("%s: %s row must note that quarantine can upload a metric point as payload_ref", where, label))
 		}
 	}
@@ -1982,9 +2049,8 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 		{
 			name: "offload_row_bytes_unqualified_metric_claim_fails_closed",
 			mutate: func(doc, staged string) (string, string) {
-				return strings.Replace(doc,
-					"metric signal fields are never offloaded into `object_refs`, though quarantine can still upload a whole quarantined metric point as `payload_ref`",
-					"metric values are never offloaded", 1), staged
+				re := regexp.MustCompile("metric signal fields are (?:never|not) offloaded into `object_refs`, though quarantine can still upload a whole quarantined metric point as `payload_ref`")
+				return re.ReplaceAllString(doc, "metric values are never offloaded"), staged
 			},
 			wantSubs: `reason="row_bytes" row must qualify metric offload`,
 			alsoWant: []string{`reason="row_bytes" row must clarify "payload_ref"`},
@@ -2086,9 +2152,8 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 		{
 			name: "offload_row_bytes_reversed_metric_signal_offload_polarity_fails_closed",
 			mutate: func(doc, staged string) (string, string) {
-				return strings.Replace(doc,
-					"metric signal fields are never offloaded into `object_refs`",
-					"metric signal fields are also offloaded into `object_refs`", 1), staged
+				re := regexp.MustCompile("metric signal fields are (?:never|not) offloaded into `object_refs`")
+				return re.ReplaceAllString(doc, "metric signal fields are also offloaded into `object_refs`"), staged
 			},
 			wantSubs: `reason="row_bytes" row must state that metric signal fields are never offloaded`,
 		},
@@ -2104,27 +2169,128 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 		{
 			name: "offload_value_size_reversed_metric_signal_offload_polarity_fails_closed",
 			mutate: func(doc, staged string) (string, string) {
-				return strings.Replace(doc,
-					"metric signal fields are never offloaded (quarantine can still upload a whole quarantined metric point as `payload_ref`)",
-					"metric signal fields are also offloaded (quarantine can still upload a whole quarantined metric point as `payload_ref`)", 1), staged
+				re := regexp.MustCompile(`metric signal fields are (?:never|not) offloaded \(quarantine can still upload a whole quarantined metric point as ` + "`payload_ref`" + `\)`)
+				return re.ReplaceAllString(doc, "metric signal fields are also offloaded (quarantine can still upload a whole quarantined metric point as `payload_ref`)"), staged
 			},
 			wantSubs: `reason="value_size" row must state that metric signal fields are never offloaded`,
 		},
 		{
 			name: "offload_value_size_reversed_quarantine_metric_upload_polarity_fails_closed",
 			mutate: func(doc, staged string) (string, string) {
-				return strings.Replace(doc,
-					"metric signal fields are never offloaded (quarantine can still upload a whole quarantined metric point as `payload_ref`)",
-					"metric signal fields are never offloaded (quarantine cannot still upload a whole quarantined metric point as `payload_ref`)", 1), staged
+				re := regexp.MustCompile(`metric signal fields are (?:never|not) offloaded \(quarantine can still upload a whole quarantined metric point as ` + "`payload_ref`" + `\)`)
+				return re.ReplaceAllString(doc, "metric signal fields are never offloaded (quarantine cannot still upload a whole quarantined metric point as `payload_ref`)"), staged
 			},
 			wantSubs: `reason="value_size" row must note that quarantine can upload a metric point as payload_ref`,
 		},
 		{
-			name: "offload_value_size_quarantine_can_not_upload_polarity_fails_closed",
+			name: "offload_value_size_leading_negation_no_oversized_fails_closed",
 			mutate: func(doc, staged string) (string, string) {
 				return strings.Replace(doc,
-					"metric signal fields are never offloaded (quarantine can still upload a whole quarantined metric point as `payload_ref`)",
-					"metric signal fields are never offloaded (quarantine can not upload a whole quarantined metric point as `payload_ref`)", 1), staged
+					"oversized string/bytes attributes and log bodies are offloaded",
+					"no oversized string/bytes attributes and log bodies are offloaded", 1), staged
+			},
+			wantSubs: `reason="value_size" row must clarify that string/bytes attributes and log bodies are offload-eligible`,
+		},
+		{
+			name: "offload_value_size_that_fronted_negation_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"so oversized string/bytes attributes and log bodies are offloaded",
+					"never assume that oversized string/bytes attributes and log bodies are offloaded", 1), staged
+			},
+			wantSubs: `reason="value_size" row must clarify that string/bytes attributes and log bodies are offload-eligible`,
+		},
+		{
+			name: "offload_row_bytes_leading_negation_no_large_attributes_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"large string/bytes attributes and log bodies up to",
+					"no large string/bytes attributes and log bodies up to", 1), staged
+			},
+			wantSubs: `reason="row_bytes" row must clarify that string/bytes attributes and log bodies are offload-eligible`,
+		},
+		{
+			name: "offload_row_bytes_leading_narrowing_only_numeric_metrics_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				re := regexp.MustCompile("metric signal fields are (?:never|not) offloaded into `object_refs`")
+				return re.ReplaceAllString(doc, "only numeric metric signal fields are not offloaded into `object_refs`"), staged
+			},
+			wantSubs: `reason="row_bytes" row must state that metric signal fields are never offloaded`,
+		},
+		{
+			name: "offload_row_bytes_comma_fronted_exception_metrics_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				re := regexp.MustCompile("metric signal fields are (?:never|not) offloaded into `object_refs`")
+				return re.ReplaceAllString(doc, "except for histograms, metric signal fields are not offloaded into `object_refs`"), staged
+			},
+			wantSubs: `reason="row_bytes" row must state that metric signal fields are never offloaded`,
+		},
+		{
+			name: "offload_row_bytes_trailing_exception_metrics_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				re := regexp.MustCompile("metric signal fields are (?:never|not) offloaded into `object_refs`")
+				return re.ReplaceAllString(doc, "metric signal fields are not offloaded into `object_refs` except when large"), staged
+			},
+			wantSubs: `reason="row_bytes" row must state that metric signal fields are never offloaded`,
+		},
+		{
+			name: "offload_value_size_leading_narrowing_only_numeric_metrics_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				re := regexp.MustCompile(`metric signal fields are (?:never|not) offloaded \(quarantine`)
+				return re.ReplaceAllString(doc, "only numeric metric signal fields are not offloaded (quarantine"), staged
+			},
+			wantSubs: `reason="value_size" row must state that metric signal fields are never offloaded`,
+		},
+		{
+			name: "offload_row_bytes_leading_negation_no_quarantine_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"though quarantine can still upload a whole quarantined metric point as `payload_ref`",
+					"though no quarantine can still upload a whole quarantined metric point as `payload_ref`", 1), staged
+			},
+			wantSubs: `reason="row_bytes" row must note that quarantine can upload a metric point as payload_ref`,
+		},
+		{
+			name: "offload_retryable_row_unscoped_retry_promise_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"For span/log field uploads, these errors are **retryable**",
+					"These errors are **retryable**", 1), staged
+			},
+			wantSubs: "retryable offload row must scope its retry/no-quarantine promise to span/log field uploads",
+		},
+		{
+			name: "offload_retryable_row_inverted_not_retryable_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"For span/log field uploads, these errors are **retryable** and are **not** written to `otel_quarantine`",
+					"For span/log field uploads, these errors are **not retryable** and are written to `otel_quarantine`", 1), staged
+			},
+			wantSubs: "retryable offload row must scope its retry/no-quarantine promise to span/log field uploads",
+		},
+		{
+			name: "offload_retryable_row_drops_quarantine_fallback_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					" A failed quarantine upload (for example, an oversized metric point via `OffloadQuarantine`) can also increment this counter without triggering an export retry, falling back to an inline (possibly truncated) `raw_payload` in `otel_quarantine` that still requires replay.",
+					"", 1), staged
+			},
+			wantSubs: "retryable offload row must note that a failed quarantine upload can still increment the counter",
+		},
+		{
+			name: "offload_retryable_row_inverted_quarantine_fallback_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"A failed quarantine upload (for example, an oversized metric point via `OffloadQuarantine`) can also increment this counter without triggering an export retry, falling back to an inline (possibly truncated) `raw_payload`",
+					"A failed quarantine upload never falls back to an inline (possibly truncated) `raw_payload`", 1), staged
+			},
+			wantSubs: "retryable offload row must note that a failed quarantine upload can still increment the counter",
+		},
+		{
+			name: "offload_value_size_quarantine_can_not_upload_polarity_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				re := regexp.MustCompile(`metric signal fields are (?:never|not) offloaded \(quarantine can still upload a whole quarantined metric point as ` + "`payload_ref`" + `\)`)
+				return re.ReplaceAllString(doc, "metric signal fields are never offloaded (quarantine can not upload a whole quarantined metric point as `payload_ref`)"), staged
 			},
 			wantSubs: `reason="value_size" row must note that quarantine can upload a metric point as payload_ref`,
 		},
@@ -2345,7 +2511,7 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 		permanentClasses: "`class=\"http_400\"`, `http_403`, `http_404`, `http_4xx`, `md5_mismatch`, `size_mismatch`, `content_type_mismatch`",
 		permanentMeaning: "GCS upload failed permanently (`400`, `403`, `404`, other `4xx` excluding `401`/`408`/`429`, or object integrity mismatches) and routes affected rows to `otel_quarantine` instead of retrying.",
 		retryableClasses: "`class=\"http_401\"`, `http_408`, `http_429`, `http_5xx`, `request_canceled`, `unknown`",
-		retryableMeaning: "Transient GCS offload failure (`401`, `408`, `429`, `5xx`, or timeouts). These errors are **retryable** and are **not** written to `otel_quarantine`.",
+		retryableMeaning: "Transient GCS offload failure (`401`, `408`, `429`, `5xx`, or timeouts). For span/log field uploads, these errors are **retryable** and are **not** written to `otel_quarantine`. A failed quarantine upload can also increment this counter and fall back to an inline (possibly truncated) `raw_payload`.",
 	}
 	section := func(r offloadRows) string {
 		return "## Oversize Rows and GCS Offload Tuning\n\n" +
@@ -2453,6 +2619,21 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 		}},
 		{name: "retryable_row_lists_permanent_non_http_class_fails", want: []string{"retryable offload row must not list permanent class md5_mismatch"}, mutate: func(r *offloadRows) {
 			r.retryableClasses += ", `md5_mismatch`"
+		}},
+		{name: "http_4xx_class_in_retryable_meaning_fails", want: []string{"retryable offload row must not describe permanent class http_4xx as retryable"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "`5xx`", "`5xx`, `HTTP_4XX`", 1)
+		}},
+		{name: "retryable_meaning_unscoped_retry_promise_fails", want: []string{"retryable offload row must scope its retry/no-quarantine promise to span/log field uploads"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "For span/log field uploads, these errors", "These errors", 1)
+		}},
+		{name: "retryable_meaning_inverted_not_retryable_fails", want: []string{"retryable offload row must scope its retry/no-quarantine promise to span/log field uploads"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "these errors are **retryable** and are **not** written to `otel_quarantine`", "these errors are **not retryable** and are written to `otel_quarantine`", 1)
+		}},
+		{name: "retryable_meaning_missing_quarantine_fallback_fails", want: []string{"retryable offload row must note that a failed quarantine upload can still increment the counter"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, " A failed quarantine upload can also increment this counter and fall back to an inline (possibly truncated) `raw_payload`.", "", 1)
+		}},
+		{name: "retryable_meaning_inverted_quarantine_fallback_fails", want: []string{"retryable offload row must note that a failed quarantine upload can still increment the counter"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "A failed quarantine upload can also increment this counter and fall back", "A failed quarantine upload triggers an export retry instead of falling back", 1)
 		}},
 		{name: "retryable_row_missing_http_429_fails", want: []string{"retryable offload row missing http_429"}, mutate: func(r *offloadRows) {
 			r.retryableClasses = strings.Replace(r.retryableClasses, ", `http_429`", "", 1)
@@ -2800,5 +2981,40 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 		doc := "```bash\ngo run ./cmd/bq-quarantine-replay -bq-project=my-project -bq-dataset=otel -dry-run # -not-a-real-flag\n```\n"
 		require.Empty(t, unknowns(doc))
 		require.Empty(t, conflicts(doc))
+	})
+
+	t.Run("double_dash_rejects_positional_arg_after_terminator", func(t *testing.T) {
+		doc := "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl -- -otlp-endpoint=http://localhost:4318\n```\n"
+		require.Empty(t, conflicts(doc))
+		tsRequireProblem(t, troubleshootingCLIFlagProblems(cliFlags, "synthetic.md", doc), `bq-quarantine-replay does not accept positional argument "-otlp-endpoint=http://localhost:4318" after --`)
+	})
+
+	t.Run("invalid_bool_value_dry_run_yes_fails_closed", func(t *testing.T) {
+		doc := "```bash\nbq-quarantine-replay -bq-project=my-project -bq-dataset=otel -dry-run=yes -otlp-endpoint=http://localhost:4318\n```\n"
+		tsRequireProblem(t, troubleshootingCLIFlagProblems(cliFlags, "synthetic.md", doc), `bq-quarantine-replay has invalid boolean value "yes" for -dry-run`)
+	})
+
+	t.Run("bare_value_flag_missing_argument_fails_closed", func(t *testing.T) {
+		doc := "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project\n```\n"
+		tsRequireProblem(t, troubleshootingCLIFlagProblems(cliFlags, "synthetic.md", doc), `bq-quarantine-replay flag -bq-project is missing its value`)
+	})
+
+	t.Run("bare_value_flag_before_shell_redirection_missing_argument", func(t *testing.T) {
+		doc := "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project > /tmp/out.jsonl\n```\n"
+		tsRequireProblem(t, troubleshootingCLIFlagProblems(cliFlags, "synthetic.md", doc), `bq-quarantine-replay flag -bq-project is missing its value`)
+	})
+
+	t.Run("shell_redirection_after_double_dash_is_not_positional_arg", func(t *testing.T) {
+		doc := "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl -- > /tmp/out.log 2>&1\n```\n"
+		for _, p := range troubleshootingCLIFlagProblems(cliFlags, "synthetic.md", doc) {
+			if strings.Contains(p, "bq-quarantine-replay") {
+				t.Fatalf("unexpected bq-quarantine-replay problem: %s", p)
+			}
+		}
+	})
+
+	t.Run("positional_argument_before_double_dash_fails_closed", func(t *testing.T) {
+		doc := "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -dry-run true\n```\n"
+		tsRequireProblem(t, troubleshootingCLIFlagProblems(cliFlags, "synthetic.md", doc), `bq-quarantine-replay does not accept positional argument "true"`)
 	})
 }
