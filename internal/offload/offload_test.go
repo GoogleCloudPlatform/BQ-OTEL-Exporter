@@ -2856,3 +2856,113 @@ func TestOffloaderQuarantineOffloadBoundsAndConcurrentPool(t *testing.T) {
 		})
 	})
 }
+
+func TestOffloadDeduplicatesDuplicateMapKeysWhileKeepingDistinctKeys(t *testing.T) {
+	store := NewMemoryBlobStore()
+	off, err := New(store, Options{
+		Bucket:         "dup-key-bucket",
+		Prefix:         "otel",
+		MinBytes:       32,
+		MaxObjectBytes: 4096,
+		Now:            func() time.Time { return fixedOffloadTime },
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	firstPrompt := strings.Repeat("P", 64)
+	secondPrompt := strings.Repeat("Q", 64)
+
+	t.Run("log_duplicate_prompt_keys_emit_single_ref", func(t *testing.T) {
+		raw := fmt.Sprintf(`{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000000000000000","body":{"kvlistValue":{"values":[`+
+			`{"key":"body_dup","value":{"stringValue":%q}},`+
+			`{"key":"body_dup","value":{"stringValue":%q}}`+
+			`]}},"attributes":[`+
+			`{"key":"prompt","value":{"stringValue":%q}},`+
+			`{"key":"prompt","value":{"stringValue":%q}},`+
+			`{"key":"nested","value":{"kvlistValue":{"values":[`+
+			`{"key":"dup","value":{"stringValue":%q}},`+
+			`{"key":"dup","value":{"stringValue":%q}}`+
+			`]}}}`+
+			`]}]}]}]}`, firstPrompt, secondPrompt, firstPrompt, secondPrompt, firstPrompt, secondPrompt)
+		ld, err := (&plog.JSONUnmarshaler{}).UnmarshalLogs([]byte(raw))
+		if err != nil {
+			t.Fatalf("UnmarshalLogs: %v", err)
+		}
+		rl := ld.ResourceLogs().At(0)
+		sl := rl.ScopeLogs().At(0)
+		lr := sl.LogRecords().At(0)
+
+		refs, err := off.OffloadLog(t.Context(), lr, rl.Resource(), sl.Scope())
+		if err != nil {
+			t.Fatalf("OffloadLog: %v", err)
+		}
+		if len(refs) != 3 {
+			t.Fatalf("OffloadLog refs len = %d, want 3 (body.body_dup, attributes.nested.dup, attributes.prompt): %+v", len(refs), refs)
+		}
+		if refs[0].AttributePath != "body.body_dup" || refs[1].AttributePath != "attributes.nested.dup" || refs[2].AttributePath != "attributes.prompt" {
+			t.Fatalf("refs paths = [%q, %q, %q], want [body.body_dup, attributes.nested.dup, attributes.prompt]", refs[0].AttributePath, refs[1].AttributePath, refs[2].AttributePath)
+		}
+		sum := sha256.Sum256([]byte(firstPrompt))
+		wantSHA := hex.EncodeToString(sum[:])
+		if refs[0].SHA256 != wantSHA || refs[1].SHA256 != wantSHA || refs[2].SHA256 != wantSHA {
+			t.Fatalf("refs SHAs = [%q, %q, %q], want first-entry SHA %q", refs[0].SHA256, refs[1].SHA256, refs[2].SHA256, wantSHA)
+		}
+	})
+
+	t.Run("span_duplicate_prompt_keys_emit_single_ref", func(t *testing.T) {
+		raw := fmt.Sprintf(`{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0102030405060708","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000001000000000","attributes":[`+
+			`{"key":"prompt","value":{"stringValue":%q}},`+
+			`{"key":"prompt","value":{"stringValue":%q}}`+
+			`],"events":[{"timeUnixNano":"1700000000500000000","name":"ev","attributes":[`+
+			`{"key":"ev_payload","value":{"stringValue":%q}},`+
+			`{"key":"ev_payload","value":{"stringValue":%q}}`+
+			`]}],"links":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0102030405060709","attributes":[`+
+			`{"key":"link_payload","value":{"stringValue":%q}},`+
+			`{"key":"link_payload","value":{"stringValue":%q}}`+
+			`]}]}]}]}]}`, firstPrompt, secondPrompt, firstPrompt, secondPrompt, firstPrompt, secondPrompt)
+		td, err := (&ptrace.JSONUnmarshaler{}).UnmarshalTraces([]byte(raw))
+		if err != nil {
+			t.Fatalf("UnmarshalTraces: %v", err)
+		}
+		rs := td.ResourceSpans().At(0)
+		ss := rs.ScopeSpans().At(0)
+		sp := ss.Spans().At(0)
+
+		refs, err := off.OffloadSpan(t.Context(), sp, rs.Resource(), ss.Scope())
+		if err != nil {
+			t.Fatalf("OffloadSpan: %v", err)
+		}
+		if len(refs) != 3 {
+			t.Fatalf("OffloadSpan refs len = %d, want 3 (attributes.prompt, events[0].attributes.ev_payload, links[0].attributes.link_payload): %+v", len(refs), refs)
+		}
+		if refs[0].AttributePath != "attributes.prompt" || refs[1].AttributePath != "events[0].attributes.ev_payload" || refs[2].AttributePath != "links[0].attributes.link_payload" {
+			t.Fatalf("refs paths = [%q, %q, %q], want [attributes.prompt, events[0].attributes.ev_payload, links[0].attributes.link_payload]", refs[0].AttributePath, refs[1].AttributePath, refs[2].AttributePath)
+		}
+		sum := sha256.Sum256([]byte(firstPrompt))
+		wantSHA := hex.EncodeToString(sum[:])
+		if refs[0].SHA256 != wantSHA || refs[1].SHA256 != wantSHA || refs[2].SHA256 != wantSHA {
+			t.Fatalf("refs SHAs = [%q, %q, %q], want first-entry SHA %q", refs[0].SHA256, refs[1].SHA256, refs[2].SHA256, wantSHA)
+		}
+	})
+
+	t.Run("distinct_keys_with_identical_content_emit_two_refs", func(t *testing.T) {
+		lr := plog.NewLogRecord()
+		lr.Attributes().PutStr("prompt_a", firstPrompt)
+		lr.Attributes().PutStr("prompt_b", firstPrompt)
+
+		refs, err := off.OffloadLog(t.Context(), lr, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+		if err != nil {
+			t.Fatalf("OffloadLog: %v", err)
+		}
+		if len(refs) != 2 {
+			t.Fatalf("OffloadLog distinct-key identical-content refs len = %d, want 2: %+v", len(refs), refs)
+		}
+		if refs[0].AttributePath != "attributes.prompt_a" || refs[1].AttributePath != "attributes.prompt_b" {
+			t.Fatalf("refs paths = [%q, %q], want [attributes.prompt_a, attributes.prompt_b]", refs[0].AttributePath, refs[1].AttributePath)
+		}
+		if refs[0].ObjectRef.URI != refs[1].ObjectRef.URI {
+			t.Fatalf("URIs = (%q, %q), want identical content-addressed URI", refs[0].ObjectRef.URI, refs[1].ObjectRef.URI)
+		}
+	})
+}
