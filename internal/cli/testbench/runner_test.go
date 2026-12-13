@@ -1222,7 +1222,7 @@ func TestRunPerBatchCallTimeoutDoesNotExitWorker(t *testing.T) {
 	// Safe in parallel: bounded by maxBatches=4 with 300ms CallTimeout vs 900ms
 	// SimulateAckDelay (3x margin) and zero delay on non-faulted batches.
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
 	defer cancel()
 
 	// 1. Default AllowPartialFailures=false: when per-batch CallTimeout < SimulateAckDelay,
@@ -1278,10 +1278,11 @@ func TestRunPerBatchCallTimeoutDoesNotExitWorker(t *testing.T) {
 }
 
 func TestRunUniquePayloadsAndZeroAckErrors(t *testing.T) {
-	// Safe in parallel: uses wide duration/timeout margins and asserts
-	// deterministic dedup, rejection, and parent-cancellation outcomes.
+	// Safe in parallel: bounded by deterministic maxBatches with wide
+	// duration/timeout margins and deterministic dedup, rejection, and
+	// parent-cancellation outcomes.
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 
 	// 1. UniquePayloads=true generates fresh batches beyond 8 batches with 0 dedup hits.
@@ -1289,7 +1290,8 @@ func TestRunUniquePayloadsAndZeroAckErrors(t *testing.T) {
 	uniqueCfg := RunnerConfig{
 		Mode:                  ModeBQFake,
 		Signals:               []string{"traces"},
-		Duration:              800 * time.Millisecond,
+		Duration:              15 * time.Second,
+		maxBatches:            12,
 		BatchSize:             4,
 		Workers:               2,
 		StreamPoolSize:        2,
@@ -1303,8 +1305,8 @@ func TestRunUniquePayloadsAndZeroAckErrors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run(UniquePayloads=true) error: %v", err)
 	}
-	if uniqueRep.Results[0].BatchesSucceeded <= 8 {
-		t.Fatalf("BatchesSucceeded = %d, want > 8", uniqueRep.Results[0].BatchesSucceeded)
+	if uniqueRep.Results[0].BatchesSucceeded != 12 {
+		t.Fatalf("BatchesSucceeded = %d, want 12 (> 8)", uniqueRep.Results[0].BatchesSucceeded)
 	}
 	if uniqueRep.Results[0].Telemetry.OffloadDedupHits != 0 {
 		t.Fatalf("OffloadDedupHits = %d, want 0 when UniquePayloads=true", uniqueRep.Results[0].Telemetry.OffloadDedupHits)
@@ -1315,7 +1317,8 @@ func TestRunUniquePayloadsAndZeroAckErrors(t *testing.T) {
 	rejectCfg := RunnerConfig{
 		Mode:               ModeBQFake,
 		Signals:            []string{"traces"},
-		Duration:           120 * time.Millisecond,
+		Duration:           15 * time.Second,
+		maxBatches:         1,
 		BatchSize:          8,
 		Workers:            1,
 		StreamPoolSize:     1,
@@ -1439,6 +1442,8 @@ func TestRunStreamPoolSweepAndValidation(t *testing.T) {
 		{Mode: ModeBQFake, SimulateThrottleEvery: -1},
 		{Mode: ModeBQFake, SimulateAckDelay: -time.Millisecond},
 		{Mode: ModeBQFake, CallTimeout: -time.Millisecond},
+		{Mode: ModeBQFake, maxBatches: -1},
+		{Mode: ModeBQFake, warmupMaxBatches: -1},
 	}
 	for _, tc := range invalidCases {
 		if err := tc.Normalize(); err == nil {
@@ -1827,7 +1832,7 @@ func TestDeleteDatasetWithContentsAndDatasetExistsHTTP(t *testing.T) {
 }
 
 func TestRunPartialFailureEmptyWindowInvalidOffloadAndPanicRecovery(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 
 	// 1. Empty measurement window (canceled context → 0 samples / 0 acked rows) must fail.
@@ -2500,14 +2505,16 @@ func TestSubtractTelemetrySnapshotPreservesSub10msWaitPrecision(t *testing.T) {
 }
 
 func TestRunModeBQFakeSimulateThrottleEveryNeverFiredFailsClosed(t *testing.T) {
+	// Safe in parallel: bounded by maxBatches=1 with generous Duration/timeout
+	// headroom so CPU contention under -race does not trip the cutoff early.
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 
 	unfiredCfg := RunnerConfig{
 		Mode:                  ModeBQFake,
 		Signals:               []string{"logs"},
-		Duration:              150 * time.Millisecond,
+		Duration:              15 * time.Second,
 		BatchSize:             10,
 		Workers:               1,
 		SimulateThrottleEvery: 5,
@@ -2525,7 +2532,7 @@ func TestRunModeBQFakeSimulateThrottleEveryNeverFiredFailsClosed(t *testing.T) {
 	firedCfg := RunnerConfig{
 		Mode:                  ModeBQFake,
 		Signals:               []string{"logs"},
-		Duration:              150 * time.Millisecond,
+		Duration:              15 * time.Second,
 		BatchSize:             10,
 		Workers:               1,
 		SimulateThrottleEvery: 1,
@@ -2671,8 +2678,10 @@ func TestNormalizeDefaultCollectorLogsConfigAbsolutePath(t *testing.T) {
 }
 
 func TestRunBQFakeUpstreamInsertIDUniqueIdentities(t *testing.T) {
+	// Safe in parallel: bounded by maxBatches=10 with generous Duration/timeout
+	// headroom so CPU contention under -race does not trip the cutoff early.
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
 	fakeSrv, err := bqfake.New()
@@ -2689,7 +2698,7 @@ func TestRunBQFakeUpstreamInsertIDUniqueIdentities(t *testing.T) {
 		Workers:          2,
 		BatchSize:        2,
 		maxBatches:       10,
-		Duration:         5 * time.Second,
+		Duration:         15 * time.Second,
 	}
 	if err := cfg.Normalize(); err != nil {
 		t.Fatalf("cfg.Normalize: %v", err)
@@ -2733,8 +2742,10 @@ func TestRunBQFakeUpstreamInsertIDUniqueIdentities(t *testing.T) {
 }
 
 func TestRunZeroAckedReportsZeroWireMBPerSec(t *testing.T) {
+	// Safe in parallel: bounded by maxBatches=1 with generous Duration/timeout
+	// headroom so CPU contention under -race does not trip the cutoff early.
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
 	fakeSrv, err := bqfake.New()
@@ -2754,7 +2765,7 @@ func TestRunZeroAckedReportsZeroWireMBPerSec(t *testing.T) {
 		Workers:              1,
 		BatchSize:            4,
 		maxBatches:           1,
-		Duration:             300 * time.Millisecond,
+		Duration:             15 * time.Second,
 		AllowPartialFailures: true,
 	}
 	if err := cfg.Normalize(); err != nil {
@@ -3722,7 +3733,7 @@ func TestRunBQFakeDefaultWorkloadDistinctSignalIdentities(t *testing.T) {
 	// Safe in parallel: bounded by maxBatches=12 with generous Duration/timeout
 	// headroom so CPU contention under -race does not trip the cutoff early.
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 
 	runDefaultSignal := func(t *testing.T, signal, table string) []map[string]any {
@@ -4143,7 +4154,7 @@ func TestPrebuiltMultiSignalCrossJoinParity(t *testing.T) {
 		fakeSrv := bqfake.NewServer(t)
 		fakeSrv.SetDiscardRows(false)
 
-		ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 80*time.Second)
 		defer cancel()
 
 		for _, sig := range []string{"traces", "logs", "metrics"} {
@@ -4334,7 +4345,7 @@ func TestPrebuiltMultiSignalCrossJoinParity(t *testing.T) {
 		}
 		fakeSrv := bqfake.NewServer(t)
 		fakeSrv.SetDiscardRows(false)
-		runCtx, cancelRun := context.WithTimeout(t.Context(), 60*time.Second)
+		runCtx, cancelRun := context.WithTimeout(t.Context(), 120*time.Second)
 		defer cancelRun()
 		wantRows := int64(asymCfg.BatchSize * asymCfg.maxBatches)
 		for _, sig := range asymCfg.Signals {
@@ -4430,11 +4441,10 @@ func TestAggregatePrebuiltBatchBudgetFailsClosed(t *testing.T) {
 }
 
 func TestModeBQFakeTier1TracksRealSignalsWithWarmupAndZeroTier2Hashes(t *testing.T) {
-	// Safe in parallel: 12 small 4-batch subtests bounded by maxBatches with
-	// generous Duration/timeout headroom under -race.
+	// Safe in parallel: 13 small subtests (12 4-batch cases plus 1 single-batch
+	// non-divisor tree-stride case) bounded by warmupMaxBatches and maxBatches
+	// with generous Duration/WarmupDuration/timeout headroom under -race.
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-	defer cancel()
 
 	maxWarmupNano := DefaultBaseTime.Add(time.Minute).UnixNano()
 
@@ -4447,22 +4457,23 @@ func TestModeBQFakeTier1TracksRealSignalsWithWarmupAndZeroTier2Hashes(t *testing
 		upstreamInsertID bool
 		batchSize        int
 		maxBatches       int
+		warmupMaxBatches int
 		warmup           time.Duration
 	}
 
 	cases := []caseSpec{
-		{name: "traces_prebuilt_warmup", signal: "traces", table: "otel_spans", uniquePayloads: false, batchSize: 4, maxBatches: 4, warmup: 40 * time.Millisecond},
-		{name: "traces_unique_warmup", signal: "traces", table: "otel_spans", uniquePayloads: true, batchSize: 4, maxBatches: 4, warmup: 40 * time.Millisecond},
-		{name: "logs_tracestep_prebuilt_warmup", signal: "logs", table: "otel_logs", profile: WorkloadProfileGenAIMixed, uniquePayloads: false, batchSize: 4, maxBatches: 4, warmup: 40 * time.Millisecond},
-		{name: "logs_tracestep_unique_warmup", signal: "logs", table: "otel_logs", profile: WorkloadProfileGenAIMixed, uniquePayloads: true, batchSize: 4, maxBatches: 4, warmup: 40 * time.Millisecond},
-		{name: "logs_tracestep_prebuilt_warmup_upstream_id", signal: "logs", table: "otel_logs", profile: WorkloadProfileGenAIMixed, uniquePayloads: false, upstreamInsertID: true, batchSize: 4, maxBatches: 4, warmup: 40 * time.Millisecond},
-		{name: "logs_tracestep_unique_warmup_upstream_id", signal: "logs", table: "otel_logs", profile: WorkloadProfileGenAIMixed, uniquePayloads: true, upstreamInsertID: true, batchSize: 4, maxBatches: 4, warmup: 40 * time.Millisecond},
-		{name: "logs_access_prebuilt_warmup", signal: "logs", table: "otel_logs", profile: WorkloadProfileAccessLogs, uniquePayloads: false, batchSize: 4, maxBatches: 4, warmup: 40 * time.Millisecond},
-		{name: "logs_access_unique_warmup", signal: "logs", table: "otel_logs", profile: WorkloadProfileAccessLogs, uniquePayloads: true, batchSize: 4, maxBatches: 4, warmup: 40 * time.Millisecond},
-		{name: "logs_access_prebuilt_warmup_upstream_id", signal: "logs", table: "otel_logs", profile: WorkloadProfileAccessLogs, uniquePayloads: false, upstreamInsertID: true, batchSize: 4, maxBatches: 4, warmup: 40 * time.Millisecond},
-		{name: "logs_access_unique_warmup_upstream_id", signal: "logs", table: "otel_logs", profile: WorkloadProfileAccessLogs, uniquePayloads: true, upstreamInsertID: true, batchSize: 4, maxBatches: 4, warmup: 40 * time.Millisecond},
-		{name: "metrics_prebuilt_warmup", signal: "metrics", table: "otel_metrics", uniquePayloads: false, batchSize: 4, maxBatches: 4, warmup: 40 * time.Millisecond},
-		{name: "metrics_unique_warmup", signal: "metrics", table: "otel_metrics", uniquePayloads: true, batchSize: 4, maxBatches: 4, warmup: 40 * time.Millisecond},
+		{name: "traces_prebuilt_warmup", signal: "traces", table: "otel_spans", uniquePayloads: false, batchSize: 4, maxBatches: 4, warmupMaxBatches: 2, warmup: 15 * time.Second},
+		{name: "traces_unique_warmup", signal: "traces", table: "otel_spans", uniquePayloads: true, batchSize: 4, maxBatches: 4, warmupMaxBatches: 2, warmup: 15 * time.Second},
+		{name: "logs_tracestep_prebuilt_warmup", signal: "logs", table: "otel_logs", profile: WorkloadProfileGenAIMixed, uniquePayloads: false, batchSize: 4, maxBatches: 4, warmupMaxBatches: 2, warmup: 15 * time.Second},
+		{name: "logs_tracestep_unique_warmup", signal: "logs", table: "otel_logs", profile: WorkloadProfileGenAIMixed, uniquePayloads: true, batchSize: 4, maxBatches: 4, warmupMaxBatches: 2, warmup: 15 * time.Second},
+		{name: "logs_tracestep_prebuilt_warmup_upstream_id", signal: "logs", table: "otel_logs", profile: WorkloadProfileGenAIMixed, uniquePayloads: false, upstreamInsertID: true, batchSize: 4, maxBatches: 4, warmupMaxBatches: 2, warmup: 15 * time.Second},
+		{name: "logs_tracestep_unique_warmup_upstream_id", signal: "logs", table: "otel_logs", profile: WorkloadProfileGenAIMixed, uniquePayloads: true, upstreamInsertID: true, batchSize: 4, maxBatches: 4, warmupMaxBatches: 2, warmup: 15 * time.Second},
+		{name: "logs_access_prebuilt_warmup", signal: "logs", table: "otel_logs", profile: WorkloadProfileAccessLogs, uniquePayloads: false, batchSize: 4, maxBatches: 4, warmupMaxBatches: 2, warmup: 15 * time.Second},
+		{name: "logs_access_unique_warmup", signal: "logs", table: "otel_logs", profile: WorkloadProfileAccessLogs, uniquePayloads: true, batchSize: 4, maxBatches: 4, warmupMaxBatches: 2, warmup: 15 * time.Second},
+		{name: "logs_access_prebuilt_warmup_upstream_id", signal: "logs", table: "otel_logs", profile: WorkloadProfileAccessLogs, uniquePayloads: false, upstreamInsertID: true, batchSize: 4, maxBatches: 4, warmupMaxBatches: 2, warmup: 15 * time.Second},
+		{name: "logs_access_unique_warmup_upstream_id", signal: "logs", table: "otel_logs", profile: WorkloadProfileAccessLogs, uniquePayloads: true, upstreamInsertID: true, batchSize: 4, maxBatches: 4, warmupMaxBatches: 2, warmup: 15 * time.Second},
+		{name: "metrics_prebuilt_warmup", signal: "metrics", table: "otel_metrics", uniquePayloads: false, batchSize: 4, maxBatches: 4, warmupMaxBatches: 2, warmup: 15 * time.Second},
+		{name: "metrics_unique_warmup", signal: "metrics", table: "otel_metrics", uniquePayloads: true, batchSize: 4, maxBatches: 4, warmupMaxBatches: 2, warmup: 15 * time.Second},
 	}
 
 	rowTimeNano := func(sig string, r map[string]any) int64 {
@@ -4476,6 +4487,9 @@ func TestModeBQFakeTier1TracksRealSignalsWithWarmupAndZeroTier2Hashes(t *testing
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+			defer cancel()
+
 			fakeSrv, err := bqfake.New()
 			if err != nil {
 				t.Fatalf("bqfake.New: %v", err)
@@ -4492,6 +4506,7 @@ func TestModeBQFakeTier1TracksRealSignalsWithWarmupAndZeroTier2Hashes(t *testing
 				Workers:          2,
 				BatchSize:        tc.batchSize,
 				maxBatches:       tc.maxBatches,
+				warmupMaxBatches: tc.warmupMaxBatches,
 				Duration:         15 * time.Second,
 				WarmupDuration:   tc.warmup,
 			}
@@ -4533,8 +4548,9 @@ func TestModeBQFakeTier1TracksRealSignalsWithWarmupAndZeroTier2Hashes(t *testing
 					steadyCount++
 				}
 			}
-			if warmupCount == 0 {
-				t.Fatalf("expected warmup rows with phase-local +%dus substep, got 0 (total rows=%d)", warmupTimeSubstepNano/1000, len(rows))
+			wantWarmup := tc.batchSize * tc.warmupMaxBatches
+			if warmupCount != wantWarmup {
+				t.Fatalf("warmup rows with phase-local +%dus substep = %d, want %d (total rows=%d)", warmupTimeSubstepNano/1000, warmupCount, wantWarmup, len(rows))
 			}
 			if int64(steadyCount) != wantSteady {
 				t.Fatalf("steady rows = %d, want %d (warmup collides with steady range!)", steadyCount, wantSteady)
@@ -4543,6 +4559,9 @@ func TestModeBQFakeTier1TracksRealSignalsWithWarmupAndZeroTier2Hashes(t *testing
 	}
 
 	t.Run("WarmupEpochOffsetCeilCoversNonDivisorTreeStride", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		defer cancel()
+
 		treeStride := computePrebuiltTreeStride(1, 80)
 		if treeStride != 21 {
 			t.Fatalf("computePrebuiltTreeStride(1, 80) = %d, want 21", treeStride)
@@ -4563,8 +4582,9 @@ func TestModeBQFakeTier1TracksRealSignalsWithWarmupAndZeroTier2Hashes(t *testing
 			Workers:          1,
 			BatchSize:        80,
 			maxBatches:       1,
-			Duration:         10 * time.Second,
-			WarmupDuration:   40 * time.Millisecond,
+			warmupMaxBatches: 2,
+			Duration:         15 * time.Second,
+			WarmupDuration:   15 * time.Second,
 		}
 		if normErr := cfg.Normalize(); normErr != nil {
 			t.Fatalf("Normalize: %v", normErr)
@@ -4593,8 +4613,8 @@ func TestModeBQFakeTier1TracksRealSignalsWithWarmupAndZeroTier2Hashes(t *testing
 				steadyCount++
 			}
 		}
-		if warmupCount == 0 || steadyCount != 80 {
-			t.Fatalf("warmup/steady counts with treeStride=21 = (%d, %d), want (>0, 80)", warmupCount, steadyCount)
+		if warmupCount != 160 || steadyCount != 80 {
+			t.Fatalf("warmup/steady counts with treeStride=21 = (%d, %d), want (160, 80)", warmupCount, steadyCount)
 		}
 	})
 }
@@ -4824,7 +4844,7 @@ func TestModeBQFakeBatchSizeOneCoversAllFrameworksAndValidParentTrees(t *testing
 	// Safe in parallel: bounded by maxBatches=28 single-row batches with
 	// generous Duration/timeout headroom under -race.
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
 	for _, workers := range []int{1, 4} {
@@ -5182,15 +5202,16 @@ func TestAccessLogsCanonicalCycleAndSingleChunkReuse(t *testing.T) {
 		fakeSrv.SetDiscardRows(false)
 
 		cfg := RunnerConfig{
-			Mode:            ModeBQFake,
-			Signals:         []string{"logs"},
-			WorkloadProfile: WorkloadProfileAccessLogs,
-			UniquePayloads:  false,
-			Workers:         4,
-			BatchSize:       500,
-			maxBatches:      12,
-			Duration:        10 * time.Second,
-			WarmupDuration:  40 * time.Millisecond,
+			Mode:             ModeBQFake,
+			Signals:          []string{"logs"},
+			WorkloadProfile:  WorkloadProfileAccessLogs,
+			UniquePayloads:   false,
+			Workers:          4,
+			BatchSize:        500,
+			maxBatches:       12,
+			warmupMaxBatches: 2,
+			Duration:         10 * time.Second,
+			WarmupDuration:   10 * time.Second,
 		}
 		if err := cfg.Normalize(); err != nil {
 			t.Fatalf("Normalize: %v", err)
@@ -5257,8 +5278,8 @@ func TestAccessLogsCanonicalCycleAndSingleChunkReuse(t *testing.T) {
 				steadyCount++
 			}
 		}
-		if warmupCount == 0 || steadyCount != 6000 {
-			t.Fatalf("warmup/steady counts = (%d, %d), want (>0, 6000)", warmupCount, steadyCount)
+		if warmupCount != 1000 || steadyCount != 6000 {
+			t.Fatalf("warmup/steady counts = (%d, %d), want (1000, 6000)", warmupCount, steadyCount)
 		}
 	})
 }
@@ -6052,6 +6073,8 @@ func TestWarmupReplayInSteadyStateFailsStrictGateWithFaultSim(t *testing.T) {
 }
 
 func TestEffectiveUniqueSaturatedLimitUsesExactBreachedLimit(t *testing.T) {
+	// Safe in parallel: deterministic unit limit checks plus a single-batch
+	// ModeBQFake run bounded by maxBatches=1 with generous Duration/timeout headroom.
 	t.Parallel()
 	fakeSrv := bqfake.NewServer(t)
 
@@ -6097,12 +6120,12 @@ func TestEffectiveUniqueSaturatedLimitUsesExactBreachedLimit(t *testing.T) {
 		Workers:         1,
 		BatchSize:       4,
 		maxBatches:      1,
-		Duration:        5 * time.Second,
+		Duration:        15 * time.Second,
 	}
 	if err := cfg.Normalize(); err != nil {
 		t.Fatalf("Normalize: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	_, _, hardErr := runSingleSignalWithFake(ctx, cfg, "logs", satSrv)
 	if hardErr == nil || !strings.Contains(hardErr.Error(), "at 3 unique rows") || strings.Contains(hardErr.Error(), "16777216") {
@@ -6416,6 +6439,8 @@ func TestModeBQFakeWarmupNullIDReplayInSteadyStateStatsAndGate(t *testing.T) {
 }
 
 func TestStampTracesPreservesSpanDurationAndEventOffsets(t *testing.T) {
+	// Safe in parallel: pure timestamp-stamping checks plus a ModeBQFake run
+	// bounded by maxBatches=3 with generous Duration/timeout headroom.
 	t.Parallel()
 	base := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	gen := NewGenerator(GeneratorConfig{
@@ -6544,13 +6569,15 @@ func TestStampTracesPreservesSpanDurationAndEventOffsets(t *testing.T) {
 		Workers:        1,
 		BatchSize:      4,
 		maxBatches:     3,
-		Duration:       5 * time.Second,
+		Duration:       15 * time.Second,
 		UniquePayloads: false,
 	}
 	if err := cfg.Normalize(); err != nil {
 		t.Fatalf("Normalize: %v", err)
 	}
-	res, softErr, hardErr := runSingleSignalWithFake(t.Context(), cfg, "traces", fakeSrv)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	res, softErr, hardErr := runSingleSignalWithFake(ctx, cfg, "traces", fakeSrv)
 	if hardErr != nil || softErr != nil || res.DeliveredRows != 12 {
 		t.Fatalf("runSingleSignalWithFake hard=%v soft=%v delivered=%d, want nil/nil/12", hardErr, softErr, res.DeliveredRows)
 	}

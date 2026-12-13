@@ -84,14 +84,25 @@ type WriterOptions struct {
 	// AppendRowsResponse advances the writer's observed UpdatedSchema to a new,
 	// non-covered schema snapshot.
 	//
+	// Subset suppression: a notification whose fields (including nested STRUCT
+	// subfields) are all already present in the latest recorded schema with
+	// matching types, modes, and constraints is treated as stale/out-of-order
+	// and suppressed. This prevents older stream slots or late tracked results
+	// from regressing state during additive rollouts (ALTER TABLE ... ADD
+	// COLUMN), with the deliberate trade-off that a column-only removal
+	// (ALTER TABLE ... DROP COLUMN) is a strict subset of the recorded schema
+	// and will not fire OnSchemaUpdate or remove the dropped fields from
+	// LastUpdatedSchema.
+	//
 	// Concurrency contract: OnSchemaUpdate is invoked outside all internal
 	// writer locks (so calling Writer.LastUpdatedSchema,
 	// Writer.LastUpdatedDescriptor, Writer.UpdatedSchemaCount, or
 	// Writer.UpdatedSchemaNotifications from inside the callback will not
 	// deadlock). Because distinct transitions may complete concurrently across
 	// sibling stream slots or background late-result drains, callbacks must be
-	// safe for concurrent use and should remain non-blocking so Append latency
-	// is not delayed.
+	// safe for concurrent use, may observe distinct Version values out of order
+	// across goroutines, and should remain non-blocking so Append latency is
+	// not delayed.
 	OnSchemaUpdate func(UpdatedSchemaEvent)
 }
 
@@ -186,7 +197,6 @@ type Writer struct {
 	// UpdatedSchema arrives and is never held alongside mu or slot.mu.
 	schemaMu               sync.Mutex
 	latestSchema           atomic.Pointer[updatedSchemaState]
-	distinctSchemaUpdates  atomic.Int64
 	rawSchemaNotifications atomic.Int64
 }
 
@@ -1981,12 +1991,12 @@ func extractRowErrorsFromResponse(resp *storagepb.AppendRowsResponse, base int) 
 }
 
 func (w *Writer) observeUpdatedSchema(gen *streamGeneration, updated *storagepb.TableSchema) {
-	if updated == nil {
+	if updated == nil || len(updated.GetFields()) == 0 {
 		return
 	}
-	w.rawSchemaNotifications.Add(1)
 
 	if cur := w.latestSchema.Load(); cur != nil && (proto.Equal(cur.schema, updated) || isSchemaCoveredBy(updated, cur.schema)) {
+		w.rawSchemaNotifications.Add(1)
 		return
 	}
 
@@ -1994,15 +2004,17 @@ func (w *Writer) observeUpdatedSchema(gen *streamGeneration, updated *storagepb.
 	prev := w.latestSchema.Load()
 	if prev != nil && (proto.Equal(prev.schema, updated) || isSchemaCoveredBy(updated, prev.schema)) {
 		w.schemaMu.Unlock()
+		w.rawSchemaNotifications.Add(1)
 		return
 	}
 
 	clonedSchema := proto.CloneOf(updated)
+	adaptSchema := schemaForDescriptorAdapt(clonedSchema)
 	var (
 		derivedDesc *descriptorpb.DescriptorProto
 		deriveErr   error
 	)
-	if rawDesc, err := adapt.StorageSchemaToProto2Descriptor(clonedSchema, "root"); err != nil {
+	if rawDesc, err := adapt.StorageSchemaToProto2Descriptor(adaptSchema, "root"); err != nil {
 		deriveErr = err
 	} else if md, ok := rawDesc.(protoreflect.MessageDescriptor); !ok {
 		deriveErr = fmt.Errorf("derived descriptor is %T, not a message descriptor", rawDesc)
@@ -2018,7 +2030,10 @@ func (w *Writer) observeUpdatedSchema(gen *streamGeneration, updated *storagepb.
 		slotIdx = gen.slot.index
 	}
 	observedAt := w.now()
-	version := w.distinctSchemaUpdates.Add(1)
+	var version int64 = 1
+	if prev != nil {
+		version = prev.version + 1
+	}
 	next := &updatedSchemaState{
 		schema:      clonedSchema,
 		descriptor:  derivedDesc,
@@ -2028,6 +2043,7 @@ func (w *Writer) observeUpdatedSchema(gen *streamGeneration, updated *storagepb.
 		slotIndex:   slotIdx,
 	}
 	w.latestSchema.Store(next)
+	w.rawSchemaNotifications.Add(1)
 	w.schemaMu.Unlock()
 
 	if w.opts.Logger != nil {
@@ -2068,6 +2084,26 @@ func effectiveFieldMode(m storagepb.TableFieldSchema_Mode) storagepb.TableFieldS
 		return storagepb.TableFieldSchema_NULLABLE
 	}
 	return m
+}
+
+func schemaForDescriptorAdapt(ts *storagepb.TableSchema) *storagepb.TableSchema {
+	out := proto.CloneOf(ts)
+	normalizeUnspecifiedFieldModes(out.GetFields())
+	return out
+}
+
+func normalizeUnspecifiedFieldModes(fields []*storagepb.TableFieldSchema) {
+	for _, f := range fields {
+		if f == nil {
+			continue
+		}
+		if f.GetMode() == storagepb.TableFieldSchema_MODE_UNSPECIFIED {
+			f.Mode = storagepb.TableFieldSchema_NULLABLE
+		}
+		if len(f.GetFields()) > 0 {
+			normalizeUnspecifiedFieldModes(f.GetFields())
+		}
+	}
 }
 
 // isSchemaCoveredBy reports whether every field (and nested STRUCT subfield) in
@@ -2342,7 +2378,14 @@ func diffSchemaFields(prefix string, prevFields, nextFields []*storagepb.TableFi
 
 // LastUpdatedSchema returns a defensive clone of the most recent
 // AppendRowsResponse.UpdatedSchema observed on an acknowledged append, or nil
-// if none has been received.
+// if none has been received (empty TableSchema notifications with no fields
+// are ignored).
+//
+// Because stale/subset UpdatedSchema notifications are suppressed to keep
+// additive rollouts (ALTER TABLE ... ADD COLUMN) monotonic across stream
+// slots, a column-only removal (ALTER TABLE ... DROP COLUMN) produces a strict
+// subset of the recorded schema and does not advance LastUpdatedSchema (the
+// previously recorded fields remain present).
 func (w *Writer) LastUpdatedSchema() *storagepb.TableSchema {
 	st := w.latestSchema.Load()
 	if st == nil || st.schema == nil {
@@ -2363,14 +2406,22 @@ func (w *Writer) LastUpdatedDescriptor() *descriptorpb.DescriptorProto {
 }
 
 // UpdatedSchemaCount returns the number of distinct server-reported
-// UpdatedSchema transitions observed on acknowledged appends.
+// UpdatedSchema transitions observed on acknowledged appends. It is read from
+// the same atomic snapshot as LastUpdatedSchema and LastUpdatedDescriptor so
+// callers never observe an incremented count paired with an older or nil
+// schema.
 func (w *Writer) UpdatedSchemaCount() int64 {
-	return w.distinctSchemaUpdates.Load()
+	st := w.latestSchema.Load()
+	if st == nil {
+		return 0
+	}
+	return st.version
 }
 
 // UpdatedSchemaNotifications returns the total number of acknowledged
-// AppendRowsResponse messages that carried a non-nil UpdatedSchema, including
-// duplicate notifications across stream slots or repeated responses.
+// AppendRowsResponse messages that carried a non-nil, non-empty UpdatedSchema,
+// including duplicate or stale-subset notifications across stream slots or
+// repeated responses.
 func (w *Writer) UpdatedSchemaNotifications() int64 {
 	return w.rawSchemaNotifications.Load()
 }
