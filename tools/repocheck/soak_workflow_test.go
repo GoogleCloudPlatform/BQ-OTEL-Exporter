@@ -797,7 +797,7 @@ printf '\n' >> %q
 				name:         "zero_verify_bad_format_flag",
 				verifyEnv:    "0",
 				setVerifyEnv: true,
-				stubExitCode: 2,
+				stubExitCode: 1,
 				args:         []string{"-format=bogus"},
 			},
 		} {
@@ -813,7 +813,10 @@ printf '\n' >> %q
 				}
 				logPath := filepath.Join(tmp, "go_calls.log")
 				goStub := filepath.Join(tmp, "go")
-				stubScript := fmt.Sprintf("#!/usr/bin/env bash\nset -euo pipefail\nprintf '%%s\\n' \"$*\" >> %q\nexit %d\n", logPath, tc.stubExitCode)
+				stubScript := fmt.Sprintf(
+					"#!/usr/bin/env bash\nset -euo pipefail\nprintf '%%s\\n' \"$*\" >> %q\nfor arg in \"$@\"; do\n  if [[ \"$arg\" == %q ]]; then\n    exit %d\n  fi\ndone\nexit 99\n",
+					logPath, tc.args[0], tc.stubExitCode,
+				)
 				if err := os.WriteFile(goStub, []byte(stubScript), 0o755); err != nil {
 					t.Fatal(err)
 				}
@@ -835,6 +838,25 @@ printf '\n' >> %q
 					var exitErr *exec.ExitError
 					if !errors.As(err, &exitErr) || exitErr.ExitCode() != tc.stubExitCode {
 						t.Fatalf("%s exit error = %v, want exit code %d\n%s", tc.name, err, tc.stubExitCode, out)
+					}
+				}
+				logBytes, readLogErr := os.ReadFile(logPath)
+				if readLogErr != nil {
+					t.Fatalf("%s failed to read %s: %v", tc.name, logPath, readLogErr)
+				}
+				logLine := strings.TrimSpace(string(logBytes))
+				if !strings.HasPrefix(logLine, "run ./cmd/bq-otel-testbench ") {
+					t.Errorf("%s go_calls.log = %q, want prefix %q", tc.name, logLine, "run ./cmd/bq-otel-testbench ")
+				}
+				hasLoggedToken := func(tok string) bool {
+					return strings.Contains(logLine, " "+tok+" ") || strings.HasSuffix(logLine, " "+tok)
+				}
+				if !hasLoggedToken("-json-out=" + jsonOut) {
+					t.Errorf("%s go_calls.log = %q, want arg %q", tc.name, logLine, "-json-out="+jsonOut)
+				}
+				for _, wantArg := range tc.args {
+					if !hasLoggedToken(wantArg) {
+						t.Errorf("%s go_calls.log = %q, want forwarded flag %q", tc.name, logLine, wantArg)
 					}
 				}
 				gotBytes, readErr := os.ReadFile(jsonOut)
@@ -2356,11 +2378,11 @@ func TestCollectorSoakWorkflowCheckConfigBudgetContract(t *testing.T) {
 		t.Fatalf("missing check-config step in %s", soakWorkflowRelPath)
 	}
 
-	runCheck := func(t *testing.T, duration, signals, timeoutOverride string) (string, string, error) {
+	runCheckWithScript := func(t *testing.T, script, duration, signals, timeoutOverride string) (string, string, error) {
 		t.Helper()
 		tmp := t.TempDir()
 		scriptFile := filepath.Join(tmp, "check_config.sh")
-		if err := os.WriteFile(scriptFile, []byte("set -euo pipefail\n"+checkScript), 0o700); err != nil {
+		if err := os.WriteFile(scriptFile, []byte("set -euo pipefail\n"+script), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		ghOut := filepath.Join(tmp, "github_output")
@@ -2389,6 +2411,10 @@ func TestCollectorSoakWorkflowCheckConfigBudgetContract(t *testing.T) {
 		out, err := runBoundedSoakBash(t, env, scriptFile)
 		ghBytes, _ := os.ReadFile(ghOut)
 		return string(out), string(ghBytes), err
+	}
+	runCheck := func(t *testing.T, duration, signals, timeoutOverride string) (string, string, error) {
+		t.Helper()
+		return runCheckWithScript(t, checkScript, duration, signals, timeoutOverride)
 	}
 
 	for _, tc := range []struct {
@@ -2421,8 +2447,8 @@ func TestCollectorSoakWorkflowCheckConfigBudgetContract(t *testing.T) {
 				if err != nil {
 					t.Fatalf("expected %s to pass, got %v:\n%s", tc.name, err, out)
 				}
-				if !strings.Contains(ghOut, "configured=true") {
-					t.Errorf("%s GITHUB_OUTPUT = %q, want configured=true", tc.name, ghOut)
+				if checkErr := verifyGitHubOutputConfiguredTrue(ghOut); checkErr != nil {
+					t.Errorf("%s: verifyGitHubOutputConfiguredTrue(%q) = %v, want nil", tc.name, ghOut, checkErr)
 				}
 				return
 			}
@@ -2438,4 +2464,140 @@ func TestCollectorSoakWorkflowCheckConfigBudgetContract(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("rejects_mutated_github_output_contract", func(t *testing.T) {
+		const targetLine = `echo "configured=true" >> "$GITHUB_OUTPUT"`
+		if !strings.Contains(checkScript, targetLine) {
+			t.Fatalf("check-config script missing expected line %q", targetLine)
+		}
+		for _, tc := range []struct {
+			name        string
+			replacement string
+			wantAccept  bool
+		}{
+			{
+				name:        "unconfigured_true_rejected",
+				replacement: `echo "unconfigured=true" >> "$GITHUB_OUTPUT"`,
+				wantAccept:  false,
+			},
+			{
+				name:        "configured_false_and_true_rejected",
+				replacement: "echo \"configured=false\" >> \"$GITHUB_OUTPUT\"\n  echo \"configured=true\" >> \"$GITHUB_OUTPUT\"",
+				wantAccept:  false,
+			},
+			{
+				name:        "duplicate_configured_true_rejected",
+				replacement: "echo \"configured=true\" >> \"$GITHUB_OUTPUT\"\n  echo \"configured=true\" >> \"$GITHUB_OUTPUT\"",
+				wantAccept:  false,
+			},
+			{
+				name:        "crlf_configured_true_rejected",
+				replacement: `printf 'configured=true\r\n' >> "$GITHUB_OUTPUT"`,
+				wantAccept:  false,
+			},
+			{
+				name:        "lone_cr_before_configured_true_rejected",
+				replacement: "printf 'note=x\\r' >> \"$GITHUB_OUTPUT\"\n  echo \"configured=true\" >> \"$GITHUB_OUTPUT\"",
+				wantAccept:  false,
+			},
+			{
+				name:        "trailing_comment_configured_true_rejected",
+				replacement: `echo "configured=true # note" >> "$GITHUB_OUTPUT"`,
+				wantAccept:  false,
+			},
+			{
+				name:        "right_edge_suffix_configured_truex_rejected",
+				replacement: `echo "configured=truex" >> "$GITHUB_OUTPUT"`,
+				wantAccept:  false,
+			},
+			{
+				name:        "case_insensitive_configured_false_and_true_rejected",
+				replacement: "echo \"Configured=false\" >> \"$GITHUB_OUTPUT\"\n  echo \"configured=true\" >> \"$GITHUB_OUTPUT\"",
+				wantAccept:  false,
+			},
+			{
+				name:        "heredoc_configured_false_rejected",
+				replacement: "printf 'configured<<EOF\\nfalse\\nEOF\\n' >> \"$GITHUB_OUTPUT\"",
+				wantAccept:  false,
+			},
+			{
+				name:        "heredoc_precedence_over_equals_rejected",
+				replacement: "printf 'note<<configured=true\\nhello\\nconfigured=true\\n' >> \"$GITHUB_OUTPUT\"",
+				wantAccept:  false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mutated := strings.Replace(checkScript, targetLine, tc.replacement, 1)
+				if mutated == checkScript {
+					t.Fatalf("mutation %s did not change checkScript", tc.name)
+				}
+				out, ghOut, err := runCheckWithScript(t, mutated, "15m", "logs", "")
+				if err != nil {
+					t.Fatalf("mutated check-config script failed unexpectedly: %v\n%s", err, out)
+				}
+				checkErr := verifyGitHubOutputConfiguredTrue(ghOut)
+				if tc.wantAccept && checkErr != nil {
+					t.Fatalf("verifyGitHubOutputConfiguredTrue(%q) = %v, want nil", ghOut, checkErr)
+				}
+				if !tc.wantAccept && checkErr == nil {
+					t.Fatalf("verifyGitHubOutputConfiguredTrue(%q) = nil, want error", ghOut)
+				}
+			})
+		}
+	})
+}
+
+func verifyGitHubOutputConfiguredTrue(ghOut string) error {
+	if strings.ContainsRune(ghOut, '\r') {
+		return fmt.Errorf("unexpected carriage return in GITHUB_OUTPUT %q", ghOut)
+	}
+	lines := strings.Split(ghOut, "\n")
+	configuredAssignments := 0
+
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if line == "" {
+			continue
+		}
+		eqIdx := strings.IndexByte(line, '=')
+		hdIdx := strings.Index(line, "<<")
+		var key, val string
+		switch {
+		case hdIdx >= 0 && (eqIdx < 0 || hdIdx < eqIdx):
+			key = line[:hdIdx]
+			delim := line[hdIdx+2:]
+			if delim == "" {
+				return fmt.Errorf("empty heredoc delimiter in GITHUB_OUTPUT line %q", line)
+			}
+			var body []string
+			closed := false
+			for i++; i < len(lines); i++ {
+				if lines[i] == delim {
+					closed = true
+					break
+				}
+				body = append(body, lines[i])
+			}
+			if !closed {
+				return fmt.Errorf("unterminated heredoc %q for key %q in GITHUB_OUTPUT %q", delim, key, ghOut)
+			}
+			val = strings.Join(body, "\n")
+		case eqIdx >= 0:
+			key = line[:eqIdx]
+			val = line[eqIdx+1:]
+		default:
+			return fmt.Errorf("malformed GITHUB_OUTPUT line %q in %q", line, ghOut)
+		}
+
+		if strings.EqualFold(key, "configured") {
+			configuredAssignments++
+			if val != "true" {
+				return fmt.Errorf("configured output = %q, want %q in %q", val, "true", ghOut)
+			}
+		}
+	}
+	if configuredAssignments != 1 {
+		return fmt.Errorf("configured output assignment count = %d, want 1 in %q", configuredAssignments, ghOut)
+	}
+	return nil
 }
