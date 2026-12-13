@@ -1405,8 +1405,9 @@ func (p *promAlertJoinParser) parsePostfixModifiers(allowVectorRange bool) (hasR
 			isSubquery = true
 			rangePart := strings.TrimSpace(inner[:colonIdx])
 			stepPart := strings.TrimSpace(inner[colonIdx+1:])
-			if !isPromAlertDuration(rangePart, false) ||
-				(stepPart != "" && !isPromAlertDuration(stepPart, false)) {
+			rangeOK := isPromAlertDuration(rangePart, false)
+			stepOK := stepPart == "" || isPromAlertDuration(stepPart, false)
+			if !rangeOK || !stepOK {
 				p.problems = append(p.problems, fmt.Sprintf("%s: invalid range duration [%s]", p.prefix, inner))
 				ok = false
 			}
@@ -4932,6 +4933,62 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 			},
 			wantAllSubs: []string{
 				`could not parse PromQL expression`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
+		},
+		{
+			name: "rejects_rate_call_without_range",
+			expr: `sum by (job, instance, class) (
+				rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"})
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`rate() requires a single range vector argument`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
+		},
+		{
+			name: "rejects_rate_selector_non_numeric_at_timestamp",
+			expr: `sum by (job, instance, class) (
+				rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m] @ yesterday)
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`invalid @ timestamp`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
+		},
+		{
+			name: "rejects_rate_selector_nan_at_timestamp",
+			expr: `sum by (job, instance, class) (
+				rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m] @ NaN)
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`invalid @ timestamp`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
+		},
+		{
+			name: "rejects_rate_selector_inf_at_timestamp",
+			expr: `sum by (job, instance, class) (
+				rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m] @ Inf)
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`invalid @ timestamp`,
 				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
 			},
 		},
