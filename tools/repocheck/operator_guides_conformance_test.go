@@ -490,6 +490,8 @@ func validateQuarantineReplayGuide(doc string, validErrorCodes map[string]bool, 
 	// 1. Parse the ## Error Triage table and verify exact 1-to-1 coverage with quarantineErrorCode.
 	lines := strings.Split(doc, "\n")
 	inTriage := false
+	inFetchingOffloaded := false
+	var fetchingOffloadedLines []string
 	inFence := false
 	var nonFencedLines []string
 	documentedCodes := map[string]bool{}
@@ -506,7 +508,15 @@ func validateQuarantineReplayGuide(doc string, validErrorCodes map[string]bool, 
 		nonFencedLines = append(nonFencedLines, rawLine)
 		if strings.HasPrefix(line, "## ") {
 			inTriage = line == "## Error Triage"
+			inFetchingOffloaded = false
 			continue
+		}
+		if strings.HasPrefix(line, "### ") {
+			inFetchingOffloaded = line == "### Fetching Offloaded Payloads"
+			continue
+		}
+		if inFetchingOffloaded {
+			fetchingOffloadedLines = append(fetchingOffloadedLines, rawLine)
 		}
 		if !inTriage || !strings.HasPrefix(line, "|") {
 			continue
@@ -533,7 +543,18 @@ func validateQuarantineReplayGuide(doc string, validErrorCodes map[string]bool, 
 			if code == "OVERSIZE_ROW" && !strings.Contains(line, "write.max_row_bytes") {
 				problems = append(problems, "OVERSIZE_ROW row must reference write.max_row_bytes as the per-row size limit")
 			}
+			if code == "NESTING_DEPTH" && (!strings.Contains(line, "redaction.enabled: false") || !strings.Contains(line, "[REDACTED]")) {
+				problems = append(problems, "NESTING_DEPTH row must warn that over-depth values in quarantine copies are masked with [REDACTED] even when redaction.enabled: false")
+			}
 		}
+	}
+
+	fetchingOffloadedSection := strings.Join(fetchingOffloadedLines, "\n")
+	hasFetchingDepthWarning := strings.Contains(fetchingOffloadedSection, "redaction.enabled: false") &&
+		strings.Contains(fetchingOffloadedSection, "limits.max_nesting_depth") &&
+		strings.Contains(fetchingOffloadedSection, "[REDACTED]")
+	if !hasFetchingDepthWarning {
+		problems = append(problems, "Fetching Offloaded Payloads section must warn that values deeper than limits.max_nesting_depth are masked with [REDACTED] even when redaction.enabled: false")
 	}
 
 	var missingCodes []string
@@ -804,6 +825,80 @@ func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
 					return strings.Join(lines, "\n")
 				},
 				want: "OVERSIZE_ROW row must reference write.max_row_bytes",
+			},
+			{
+				name: "fetching_offloaded_payloads_missing_redacted_only_rejected",
+				mutate: func(s string) string {
+					return strings.Replace(s, "are masked with `[REDACTED]` to bound", "are masked with `placeholder` to bound", 1)
+				},
+				want: "Fetching Offloaded Payloads section must warn",
+			},
+			{
+				name: "fetching_offloaded_payloads_missing_redaction_enabled_false_only_rejected",
+				mutate: func(s string) string {
+					return strings.Replace(s, "when `redaction.enabled: false`, values nested deeper than", "when `redaction.enabled: true`, values nested deeper than", 1)
+				},
+				want: "Fetching Offloaded Payloads section must warn",
+			},
+			{
+				name: "fetching_offloaded_payloads_missing_max_nesting_depth_only_rejected",
+				mutate: func(s string) string {
+					const startMarker = "### Fetching Offloaded Payloads"
+					const endMarker = "### Enterprise Authentication"
+					start := strings.Index(s, startMarker)
+					end := strings.Index(s, endMarker)
+					if start < 0 || end <= start {
+						return s
+					}
+					section := strings.ReplaceAll(s[start:end], "limits.max_nesting_depth", "limits.max_collection_size")
+					return s[:start] + section + s[end:]
+				},
+				want: "Fetching Offloaded Payloads section must warn",
+			},
+			{
+				name: "fetching_offloaded_payloads_resets_at_h2_section_boundary",
+				mutate: func(s string) string {
+					const fetchMarker = "### Fetching Offloaded Payloads"
+					const enterpriseMarker = "### Enterprise Authentication"
+					const triageMarker = "## Error Triage"
+					fetchIdx := strings.Index(s, fetchMarker)
+					entIdx := strings.Index(s, enterpriseMarker)
+					triageIdx := strings.Index(s, triageMarker)
+					if fetchIdx < 0 || entIdx <= fetchIdx || triageIdx <= entIdx {
+						return s
+					}
+					strippedFetch := strings.ReplaceAll(s[fetchIdx:entIdx], "redaction.enabled: false", "redaction.enabled: true")
+					strippedFetch = strings.ReplaceAll(strippedFetch, "limits.max_nesting_depth", "limits.max_collection_size")
+					strippedFetch = strings.ReplaceAll(strippedFetch, "[REDACTED]", "placeholder")
+					return s[:fetchIdx] + strippedFetch + s[triageIdx:]
+				},
+				want: "Fetching Offloaded Payloads section must warn",
+			},
+			{
+				name: "nesting_depth_row_missing_redaction_enabled_false_only_rejected",
+				mutate: func(s string) string {
+					lines := strings.Split(s, "\n")
+					for i, line := range lines {
+						if strings.HasPrefix(strings.TrimSpace(line), "| `NESTING_DEPTH` |") {
+							lines[i] = strings.Replace(line, "redaction.enabled: false", "redaction.enabled: true", 1)
+						}
+					}
+					return strings.Join(lines, "\n")
+				},
+				want: "NESTING_DEPTH row must warn",
+			},
+			{
+				name: "nesting_depth_row_missing_redacted_only_rejected",
+				mutate: func(s string) string {
+					lines := strings.Split(s, "\n")
+					for i, line := range lines {
+						if strings.HasPrefix(strings.TrimSpace(line), "| `NESTING_DEPTH` |") {
+							lines[i] = strings.Replace(line, "`[REDACTED]`", "`placeholder`", 1)
+						}
+					}
+					return strings.Join(lines, "\n")
+				},
+				want: "NESTING_DEPTH row must warn",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
