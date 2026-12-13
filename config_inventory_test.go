@@ -126,6 +126,7 @@ var configInventoryGolden = map[string]configKeyGolden{
 	"credentials.impersonate_delegates":       {Since: "v0.0.1", Stability: stabilityStable},
 	"credentials.quota_project":               {Since: "v0.0.1", Stability: stabilityStable},
 	"credentials.universe_domain":             {Since: "v0.0.1", Stability: stabilityStable},
+	"credentials.sts_audience":                {Since: "v0.3.0", Stability: stabilityStable},
 
 	"endpoint.url":                    {Since: "v0.0.1", Stability: stabilityStable},
 	"endpoint.admin_url":              {Since: "v0.0.1", Stability: stabilityStable},

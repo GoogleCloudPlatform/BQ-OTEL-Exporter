@@ -171,6 +171,14 @@ bigquery/creds_file:
   credentials:
     file: /path/to/service-account.json
 
+# Credentials: GDCH file-based key with required sts_audience.
+bigquery/creds_gdch:
+  project: my-project
+  dataset: otel
+  credentials:
+    file: /path/to/gdch-service-account.json
+    sts_audience: https://bigquery.gdch.example.invalid
+
 # Credentials: inline JSON. Mutually exclusive with file and
 # impersonate_service_account, so in its own section.
 bigquery/creds_json:

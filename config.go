@@ -4,6 +4,7 @@
 package bigqueryexporter // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -20,6 +21,7 @@ import (
 	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configretry"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
+	"golang.org/x/oauth2/google"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
@@ -192,7 +194,8 @@ type LogsConfig struct {
 type CredentialsConfig struct {
 	// File is a path to a Google credentials JSON file. The file's type must be
 	// one of service_account, authorized_user, external_account,
-	// external_account_authorized_user, or impersonated_service_account.
+	// external_account_authorized_user, impersonated_service_account, or
+	// gdch_service_account.
 	File string `mapstructure:"file"`
 	// JSON is an inline credential JSON payload, masked when formatted.
 	JSON configopaque.String `mapstructure:"json"`
@@ -207,8 +210,15 @@ type CredentialsConfig struct {
 	QuotaProject string `mapstructure:"quota_project"`
 	// UniverseDomain overrides the Google Cloud universe domain (default
 	// "googleapis.com") for Sovereign Cloud / Trusted Partner Cloud
-	// deployments.
+	// deployments. When unset, any universe_domain embedded in credentials.file
+	// or credentials.json is propagated automatically; conflicts with
+	// credentials.universe_domain or GOOGLE_CLOUD_UNIVERSE_DOMAIN fail startup.
 	UniverseDomain string `mapstructure:"universe_domain"`
+	// STSAudience is the target Security Token Service audience sent when
+	// exchanging tokens for gdch_service_account credentials. Required when
+	// using gdch_service_account credentials; ignored for other credential
+	// types.
+	STSAudience string `mapstructure:"sts_audience"`
 }
 
 // EndpointConfig overrides the service endpoints for emulator, Private Google
@@ -877,6 +887,21 @@ func (cfg *Config) validateCredentials() []error {
 	if len(c.ImpersonateDelegates) > 0 && c.ImpersonateServiceAccount == "" {
 		errs = append(errs, errors.New(
 			"credentials.impersonate_delegates requires credentials.impersonate_service_account"))
+	}
+	if _, err := validateUniverseDomain("credentials.universe_domain", c.UniverseDomain); err != nil {
+		errs = append(errs, err)
+	}
+	if err := validateSTSAudience("credentials.sts_audience", c.STSAudience); err != nil {
+		errs = append(errs, err)
+	}
+	if c.JSON != "" && c.STSAudience == "" {
+		var header struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal([]byte(c.JSON), &header) == nil && google.CredentialsType(header.Type) == google.GDCHServiceAccount {
+			errs = append(errs, errors.New(
+				"credentials.sts_audience must be set when using gdch_service_account credentials"))
+		}
 	}
 	return errs
 }
