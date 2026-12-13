@@ -10,6 +10,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -463,54 +467,169 @@ func TestBenchWriteServerOpenStreamCleanupOrder(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opts := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
-			var (
-				srv      *benchWriteServer
-				timer    *time.Timer
-				timedOut atomic.Bool
-			)
-			// Cleanups run last-in, first-out, so these checks run after both
-			// exporter Shutdown and server close.
-			t.Cleanup(func() { goleak.VerifyNone(t, opts...) })
+			runBenchOpenStreamCleanupCase(t, cleanupTimeout, tc.wantRows, tc.send)
+		})
+	}
+}
+
+func runBenchOpenStreamCleanupCase(t *testing.T, cleanupTimeout time.Duration, wantRows int64, send func(ctx context.Context, t *testing.T) *benchWriteServer) {
+	t.Helper()
+	opts := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
+	var (
+		srv          *benchWriteServer
+		timer        *time.Timer
+		watchdogDone chan struct{}
+		timedOut     atomic.Bool
+	)
+	// Cleanups run last-in, first-out, so these checks run after both
+	// exporter Shutdown and server close.
+	t.Cleanup(func() { goleak.VerifyNone(t, opts...) })
+	t.Cleanup(func() {
+		if timer != nil && !timer.Stop() {
+			<-watchdogDone
+		}
+		if timedOut.Load() {
+			t.Errorf("cleanup exceeded %v with an open AppendRows stream", cleanupTimeout)
+		}
+		if srv == nil {
+			return
+		}
+		if got := srv.openStreams.Load(); got != 0 {
+			t.Errorf("open AppendRows streams after cleanup = %d, want 0", got)
+		}
+		select {
+		case <-srv.done:
+		default:
+			t.Error("Serve goroutine still running after cleanup")
+		}
+		if err := srv.lis.Close(); !errors.Is(err, net.ErrClosed) {
+			t.Errorf("listener Close() after cleanup = %v, want %v", err, net.ErrClosed)
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+
+	srv = send(ctx, t)
+	// Arm the watchdog before the pre-cleanup assertions so a t.Fatalf with an
+	// unexpected open stream still bounds cleanup instead of stalling until the
+	// 10s subtest context expires.
+	s := srv
+	watchdogDone = make(chan struct{})
+	timer = time.AfterFunc(cleanupTimeout, func() {
+		defer close(watchdogDone)
+		timedOut.Store(true)
+		s.srv.Stop()
+	})
+
+	if got := srv.rows.Load(); got != wantRows {
+		t.Fatalf("acknowledged rows = %d, want %d", got, wantRows)
+	}
+	if got := srv.openStreams.Load(); got != 1 {
+		t.Fatalf("open AppendRows streams before cleanup = %d, want 1", got)
+	}
+}
+
+// TestBenchWriteServerOpenStreamCleanupWatchdogOnPreAssertionAbort checks that
+// a pre-cleanup t.Fatalf while an unexpected open AppendRows stream remains
+// still trips the cleanup watchdog and bounds teardown instead of stalling
+// until the 10s subtest context expires.
+func TestBenchWriteServerOpenStreamCleanupWatchdogOnPreAssertionAbort(t *testing.T) {
+	if os.Getenv("BQ_TEST_BENCH_WATCHDOG_ABORT") == "1" {
+		const helperTimeout = 150 * time.Millisecond
+		wantRows, err := strconv.ParseInt(os.Getenv("BQ_TEST_BENCH_WATCHDOG_WANT_ROWS"), 10, 64)
+		if err != nil {
+			t.Fatalf("parse BQ_TEST_BENCH_WATCHDOG_WANT_ROWS: %v", err)
+		}
+		runBenchOpenStreamCleanupCase(t, helperTimeout, wantRows, func(ctx context.Context, t *testing.T) *benchWriteServer {
+			t.Helper()
+			var extraConn *grpc.ClientConn
+			// Register before startBenchExporter so LIFO cleanup closes the extra
+			// connection after GracefulStop/Stop, rather than unblocking it early.
 			t.Cleanup(func() {
-				if timer != nil {
-					timer.Stop()
-				}
-				if timedOut.Load() {
-					t.Errorf("cleanups exceeded %v with an open AppendRows stream; server GracefulStop ran before exporter Shutdown", cleanupTimeout)
-				}
-				if srv == nil {
-					return
-				}
-				if got := srv.openStreams.Load(); got != 0 {
-					t.Errorf("open AppendRows streams after cleanup = %d, want 0", got)
-				}
-				select {
-				case <-srv.done:
-				default:
-					t.Error("Serve goroutine still running after cleanup")
-				}
-				if err := srv.lis.Close(); !errors.Is(err, net.ErrClosed) {
-					t.Errorf("listener Close() after cleanup = %v, want %v", err, net.ErrClosed)
+				if extraConn != nil {
+					_ = extraConn.Close()
 				}
 			})
-
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			t.Cleanup(cancel)
-
-			srv = tc.send(ctx, t)
-			if got := srv.rows.Load(); got != tc.wantRows {
-				t.Fatalf("acknowledged rows = %d, want %d", got, tc.wantRows)
+			srv, exp := startBenchExporter(ctx, t, exporter.Factory.CreateTraces)
+			if err := exp.ConsumeTraces(ctx, buildBenchTraces(1)); err != nil {
+				t.Fatalf("ConsumeTraces: %v", err)
 			}
-			if got := srv.openStreams.Load(); got != 1 {
-				t.Fatalf("open AppendRows streams before cleanup = %d, want 1", got)
+			extraConn, err = grpc.NewClient(srv.addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if err != nil {
+				t.Fatalf("grpc.NewClient: %v", err)
 			}
+			extraStream, err := storagepb.NewBigQueryWriteClient(extraConn).AppendRows(ctx)
+			if err != nil {
+				t.Fatalf("AppendRows: %v", err)
+			}
+			if err := extraStream.Send(&storagepb.AppendRowsRequest{}); err != nil {
+				t.Fatalf("extraStream.Send: %v", err)
+			}
+			if _, err := extraStream.Recv(); err != nil {
+				t.Fatalf("extraStream.Recv: %v", err)
+			}
+			return srv
+		})
+		return
+	}
 
-			s := srv
-			timer = time.AfterFunc(cleanupTimeout, func() {
-				timedOut.Store(true)
-				s.srv.Stop()
-			})
+	for _, tc := range []struct {
+		name          string
+		wantRows      int64
+		wantAbortLine string
+	}{
+		{
+			name:          "rows_mismatch",
+			wantRows:      2,
+			wantAbortLine: "acknowledged rows = 1, want 2",
+		},
+		{
+			name:          "open_streams_mismatch",
+			wantRows:      1,
+			wantAbortLine: "open AppendRows streams before cleanup = 2, want 1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+
+			cmd := exec.CommandContext(
+				ctx,
+				os.Args[0],
+				"-test.run=^TestBenchWriteServerOpenStreamCleanupWatchdogOnPreAssertionAbort$",
+				"-test.timeout=7s",
+				"-test.v",
+			)
+			cmd.Env = append(
+				os.Environ(),
+				"BQ_TEST_BENCH_WATCHDOG_ABORT=1",
+				"BQ_TEST_BENCH_WATCHDOG_WANT_ROWS="+strconv.FormatInt(tc.wantRows, 10),
+			)
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("helper subprocess CombinedOutput() = nil, want non-zero exit; output:\n%s", out)
+			}
+			if ctx.Err() != nil {
+				t.Fatalf("subprocess did not unwind within watchdog bound (%v):\n%s", ctx.Err(), out)
+			}
+			output := string(out)
+			for _, want := range []string{
+				tc.wantAbortLine,
+				"cleanup exceeded 150ms with an open AppendRows stream",
+			} {
+				if !strings.Contains(output, want) {
+					t.Errorf("subprocess output missing %q:\n%s", want, output)
+				}
+			}
+			for _, forbidden := range []string{
+				"GracefulStop ran before exporter Shutdown",
+				"found unexpected goroutines",
+			} {
+				if strings.Contains(output, forbidden) {
+					t.Errorf("subprocess output unexpectedly contained %q:\n%s", forbidden, output)
+				}
+			}
 		})
 	}
 }
