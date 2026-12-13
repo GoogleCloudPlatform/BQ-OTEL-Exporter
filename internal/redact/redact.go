@@ -13,10 +13,12 @@
 // later stage.
 //
 // Redaction never mutates the batch it is given. Traces, Logs, and Metrics
-// scan first and return the input untouched when nothing matches; only when
-// a key or value matches is the batch cloned, once, and redacted in place.
-// That keeps the no-match hot path allocation-free, and a matching batch
-// costs one clone rather than one per record. Resource and
+// scan first and return the input untouched when nothing matches and no value
+// exceeds MaxNestingDepth; only when a key, value, or over-depth node triggers
+// redaction is the batch copied and redacted in a single depth-bounded pass,
+// replacing blocked keys and over-depth subtrees without recursing deeper.
+// That keeps the no-match hot path allocation-free, and a matching batch costs
+// one bounded copy rather than one per record. Resource and
 // InstrumentationScope attributes are shared by every record in their group,
 // so they are scanned and masked once per group, not once per record.
 package redact // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
@@ -262,7 +264,7 @@ func normalizeKey(k string) string {
 
 // KeyBlocked reports whether an attribute key would have its value masked.
 func (r *Redactor) KeyBlocked(key string) bool {
-	if r == nil {
+	if r == nil || (len(r.exact) == 0 && len(r.suffixes) == 0 && len(r.prefixes) == 0 && len(r.globs) == 0) {
 		return false
 	}
 	k := normalizeKey(key)
@@ -351,8 +353,12 @@ func (r *Redactor) maxDepth() int {
 	return r.maxNestingDepth
 }
 
-// MaxNestingDepth returns the effective recursion depth ceiling enforced by r.
+// MaxNestingDepth returns the effective recursion depth ceiling enforced by r,
+// or 0 when r is nil or a zero-value no-op Redactor that enforces no limit.
 func (r *Redactor) MaxNestingDepth() int {
+	if r.isNoOp() {
+		return 0
+	}
 	return r.maxDepth()
 }
 
@@ -420,10 +426,14 @@ func (r *Redactor) CloneMetrics(md pmetric.Metrics) pmetric.Metrics {
 
 // CopyResource overwrites dst with src while redacting and depth-capping its
 // attributes in a single bounded pass, without calling OnRedact. When r is nil
-// or a no-op, it falls back to src.CopyTo(dst). Callers typically pass a fresh
-// dst (from AppendEmpty or New*).
+// or a no-op, it falls back to src.CopyTo(dst). If dst aliases src (dst == src),
+// dst is redacted and depth-capped in place; dst must not otherwise overlap src.
+// Callers typically pass a fresh dst (from AppendEmpty or New*).
 func (r *Redactor) CopyResource(dst, src pcommon.Resource) {
 	if r.isNoOp() {
+		if dst == src {
+			return
+		}
 		src.CopyTo(dst)
 		return
 	}
@@ -432,10 +442,14 @@ func (r *Redactor) CopyResource(dst, src pcommon.Resource) {
 
 // CopyScope overwrites dst with src while redacting and depth-capping its
 // attributes in a single bounded pass, without calling OnRedact. When r is nil
-// or a no-op, it falls back to src.CopyTo(dst). Callers typically pass a fresh
-// dst (from AppendEmpty or New*).
+// or a no-op, it falls back to src.CopyTo(dst). If dst aliases src (dst == src),
+// dst is redacted and depth-capped in place; dst must not otherwise overlap src.
+// Callers typically pass a fresh dst (from AppendEmpty or New*).
 func (r *Redactor) CopyScope(dst, src pcommon.InstrumentationScope) {
 	if r.isNoOp() {
+		if dst == src {
+			return
+		}
 		src.CopyTo(dst)
 		return
 	}
@@ -444,9 +458,14 @@ func (r *Redactor) CopyScope(dst, src pcommon.InstrumentationScope) {
 
 // CopyMap overwrites dst with src while redacting and depth-capping entries in
 // a single bounded pass, without calling OnRedact. When r is nil or a no-op, it
-// falls back to src.CopyTo(dst). Callers typically pass a fresh dst.
+// falls back to src.CopyTo(dst). If dst aliases src (dst == src), dst is
+// redacted and depth-capped in place; dst must not otherwise overlap src.
+// Callers typically pass a fresh dst.
 func (r *Redactor) CopyMap(dst, src pcommon.Map) {
 	if r.isNoOp() {
+		if dst == src {
+			return
+		}
 		src.CopyTo(dst)
 		return
 	}
@@ -456,10 +475,14 @@ func (r *Redactor) CopyMap(dst, src pcommon.Map) {
 // CopySpan overwrites dst with src while scrubbing span name, status message,
 // and event names and redacting and depth-capping span, event, and link
 // attributes in a single bounded pass, without calling OnRedact. When r is nil
-// or a no-op, it falls back to src.CopyTo(dst). Callers typically pass a fresh
-// dst (from AppendEmpty or NewSpan).
+// or a no-op, it falls back to src.CopyTo(dst). If dst aliases src (dst == src),
+// dst is redacted and depth-capped in place; dst must not otherwise overlap src.
+// Callers typically pass a fresh dst (from AppendEmpty or NewSpan).
 func (r *Redactor) CopySpan(dst, src ptrace.Span) {
 	if r.isNoOp() {
+		if dst == src {
+			return
+		}
 		src.CopyTo(dst)
 		return
 	}
@@ -468,10 +491,15 @@ func (r *Redactor) CopySpan(dst, src ptrace.Span) {
 
 // CopyLogRecord overwrites dst with src while redacting and depth-capping its
 // attributes and body in a single bounded pass, without calling OnRedact. When
-// r is nil or a no-op, it falls back to src.CopyTo(dst). Callers typically pass
-// a fresh dst (from AppendEmpty or NewLogRecord).
+// r is nil or a no-op, it falls back to src.CopyTo(dst). If dst aliases src
+// (dst == src), dst is redacted and depth-capped in place; dst must not
+// otherwise overlap src. Callers typically pass a fresh dst (from AppendEmpty
+// or NewLogRecord).
 func (r *Redactor) CopyLogRecord(dst, src plog.LogRecord) {
 	if r.isNoOp() {
+		if dst == src {
+			return
+		}
 		src.CopyTo(dst)
 		return
 	}
@@ -480,10 +508,15 @@ func (r *Redactor) CopyLogRecord(dst, src plog.LogRecord) {
 
 // CopyNumberDataPoint overwrites dst with src while redacting and depth-capping
 // data-point and exemplar attributes in a single bounded pass, without calling
-// OnRedact. When r is nil or a no-op, it falls back to src.CopyTo(dst).
-// Callers typically pass a fresh dst (from AppendEmpty or NewNumberDataPoint).
+// OnRedact. When r is nil or a no-op, it falls back to src.CopyTo(dst). If dst
+// aliases src (dst == src), dst is redacted and depth-capped in place; dst must
+// not otherwise overlap src. Callers typically pass a fresh dst (from
+// AppendEmpty or NewNumberDataPoint).
 func (r *Redactor) CopyNumberDataPoint(dst, src pmetric.NumberDataPoint) {
 	if r.isNoOp() {
+		if dst == src {
+			return
+		}
 		src.CopyTo(dst)
 		return
 	}
@@ -493,6 +526,9 @@ func (r *Redactor) CopyNumberDataPoint(dst, src pmetric.NumberDataPoint) {
 // CopyHistogramDataPoint is CopyNumberDataPoint for histogram data points.
 func (r *Redactor) CopyHistogramDataPoint(dst, src pmetric.HistogramDataPoint) {
 	if r.isNoOp() {
+		if dst == src {
+			return
+		}
 		src.CopyTo(dst)
 		return
 	}
@@ -503,6 +539,9 @@ func (r *Redactor) CopyHistogramDataPoint(dst, src pmetric.HistogramDataPoint) {
 // histogram data points.
 func (r *Redactor) CopyExponentialHistogramDataPoint(dst, src pmetric.ExponentialHistogramDataPoint) {
 	if r.isNoOp() {
+		if dst == src {
+			return
+		}
 		src.CopyTo(dst)
 		return
 	}
@@ -512,6 +551,9 @@ func (r *Redactor) CopyExponentialHistogramDataPoint(dst, src pmetric.Exponentia
 // CopySummaryDataPoint is CopyNumberDataPoint for summary data points.
 func (r *Redactor) CopySummaryDataPoint(dst, src pmetric.SummaryDataPoint) {
 	if r.isNoOp() {
+		if dst == src {
+			return
+		}
 		src.CopyTo(dst)
 		return
 	}
@@ -949,12 +991,20 @@ func (r *Redactor) copyMetrics(dst, src pmetric.Metrics, c *counts) {
 }
 
 func (r *Redactor) copyResource(dst, src pcommon.Resource, c *counts) {
+	if dst == src {
+		r.walkMap(dst.Attributes(), true, c)
+		return
+	}
 	dst.SetDroppedAttributesCount(src.DroppedAttributesCount())
 	r.copyMapRedacted(dst.Attributes(), src.Attributes(), 1, true, c)
 	entity.ResourceEntityRefs(src).CopyTo(entity.ResourceEntityRefs(dst))
 }
 
 func (r *Redactor) copyScope(dst, src pcommon.InstrumentationScope, c *counts) {
+	if dst == src {
+		r.walkMap(dst.Attributes(), true, c)
+		return
+	}
 	dst.SetName(src.Name())
 	dst.SetVersion(src.Version())
 	dst.SetDroppedAttributesCount(src.DroppedAttributesCount())
@@ -962,6 +1012,10 @@ func (r *Redactor) copyScope(dst, src pcommon.InstrumentationScope, c *counts) {
 }
 
 func (r *Redactor) copySpan(dst, src ptrace.Span, c *counts) {
+	if dst == src {
+		r.walkSpan(dst, true, c)
+		return
+	}
 	dst.SetTraceID(src.TraceID())
 	dst.SetSpanID(src.SpanID())
 	dst.TraceState().FromRaw(src.TraceState().AsRaw())
@@ -1018,6 +1072,11 @@ func (r *Redactor) copySpan(dst, src ptrace.Span, c *counts) {
 }
 
 func (r *Redactor) copyLogRecord(dst, src plog.LogRecord, c *counts) {
+	if dst == src {
+		r.walkMap(dst.Attributes(), true, c)
+		r.walkValueAtDepth(dst.Body(), 1, r.logBody, true, c)
+		return
+	}
 	dst.SetTimestamp(src.Timestamp())
 	dst.SetObservedTimestamp(src.ObservedTimestamp())
 	dst.SetSeverityNumber(src.SeverityNumber())
@@ -1109,6 +1168,16 @@ func (r *Redactor) copyExemplars(dst, src pmetric.ExemplarSlice, c *counts) {
 }
 
 func (r *Redactor) copyNumberDataPoint(dst, src pmetric.NumberDataPoint, c *counts) {
+	if dst == src {
+		r.walkMap(dst.Attributes(), true, c)
+		for _, ex := range dst.Exemplars().All() {
+			r.walkMap(ex.FilteredAttributes(), true, c)
+		}
+		return
+	}
+	if src.ValueType() == pmetric.NumberDataPointValueTypeEmpty && dst.ValueType() != pmetric.NumberDataPointValueTypeEmpty {
+		pmetric.NewNumberDataPoint().CopyTo(dst)
+	}
 	r.copyMapRedacted(dst.Attributes(), src.Attributes(), 1, true, c)
 	dst.SetStartTimestamp(src.StartTimestamp())
 	dst.SetTimestamp(src.Timestamp())
@@ -1123,6 +1192,13 @@ func (r *Redactor) copyNumberDataPoint(dst, src pmetric.NumberDataPoint, c *coun
 }
 
 func (r *Redactor) copyHistogramDataPoint(dst, src pmetric.HistogramDataPoint, c *counts) {
+	if dst == src {
+		r.walkMap(dst.Attributes(), true, c)
+		for _, ex := range dst.Exemplars().All() {
+			r.walkMap(ex.FilteredAttributes(), true, c)
+		}
+		return
+	}
 	r.copyMapRedacted(dst.Attributes(), src.Attributes(), 1, true, c)
 	dst.SetStartTimestamp(src.StartTimestamp())
 	dst.SetTimestamp(src.Timestamp())
@@ -1149,6 +1225,13 @@ func (r *Redactor) copyHistogramDataPoint(dst, src pmetric.HistogramDataPoint, c
 }
 
 func (r *Redactor) copyExponentialHistogramDataPoint(dst, src pmetric.ExponentialHistogramDataPoint, c *counts) {
+	if dst == src {
+		r.walkMap(dst.Attributes(), true, c)
+		for _, ex := range dst.Exemplars().All() {
+			r.walkMap(ex.FilteredAttributes(), true, c)
+		}
+		return
+	}
 	r.copyMapRedacted(dst.Attributes(), src.Attributes(), 1, true, c)
 	dst.SetStartTimestamp(src.StartTimestamp())
 	dst.SetTimestamp(src.Timestamp())
@@ -1178,6 +1261,10 @@ func (r *Redactor) copyExponentialHistogramDataPoint(dst, src pmetric.Exponentia
 }
 
 func (r *Redactor) copySummaryDataPoint(dst, src pmetric.SummaryDataPoint, c *counts) {
+	if dst == src {
+		r.walkMap(dst.Attributes(), true, c)
+		return
+	}
 	r.copyMapRedacted(dst.Attributes(), src.Attributes(), 1, true, c)
 	dst.SetStartTimestamp(src.StartTimestamp())
 	dst.SetTimestamp(src.Timestamp())
@@ -1188,6 +1275,10 @@ func (r *Redactor) copySummaryDataPoint(dst, src pmetric.SummaryDataPoint, c *co
 }
 
 func (r *Redactor) copyMapRedacted(dst, src pcommon.Map, valueDepth int, redactContent bool, c *counts) {
+	if dst == src {
+		r.walkMapAtDepth(dst, valueDepth, redactContent, true, c)
+		return
+	}
 	maxDepth := r.maxDepth()
 	mask := r.maskText()
 	if dst.Len() > 0 {

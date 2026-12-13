@@ -6,21 +6,28 @@ package bigqueryexporter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/otel/metric/noop"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
+	bqi "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/protoenc"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
@@ -305,4 +312,308 @@ func otlpCanaryPayloadMaxAnyValueDepth(t *testing.T, rawPayload string) int {
 	}
 	walk(root)
 	return maxDepth
+}
+
+func buildDeepCanaryValue(dst pcommon.Value, depth int, leaf string) {
+	cur := dst
+	for level := 1; level < depth; level++ {
+		if level%2 == 0 {
+			cur = cur.SetEmptySlice().AppendEmpty()
+		} else {
+			cur = cur.SetEmptyMap().PutEmpty("k")
+		}
+	}
+	cur.SetStr(leaf)
+}
+
+func TestExporterRetrySubsetBoundedUnderBlockedKeyDepth5000(t *testing.T) {
+	const (
+		deepDepth  = 5000
+		deepLeaf   = "retry-blocked-key-depth-5000-sentinel"
+		stackLimit = 512 * 1024
+		noteSecret = "sk-live-deadbeef1234"
+	)
+
+	tempErr := status.Error(codes.Unavailable, "transient append failure")
+	newFailingAppender := func() *fakeAppender {
+		return &fakeAppender{
+			outcome: bqi.AppendOutcome{
+				Verdict: bqi.Classify(tempErr),
+				Err:     tempErr,
+			},
+		}
+	}
+	newConfig := func(maxDepth int) *Config {
+		cfg := validConfig()
+		cfg.Redaction.Enabled = true
+		cfg.Redaction.BlockedValuePatterns = []string{`sk-live-[0-9a-f]+`}
+		cfg.Limits.MaxNestingDepth = maxDepth
+		return cfg
+	}
+
+	t.Run("blocked_key_depth_5000_retry_stays_bounded_under_small_stack", func(t *testing.T) {
+		const maxDepth = 5
+		cfg := newConfig(maxDepth)
+		tel := component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()}
+
+		te, err := newTracesExporter(tel, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		te.enc, err = protoenc.New(schema.SpansTableSchema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		tApp := newFailingAppender()
+		te.writer = tApp
+
+		le, err := newLogsExporter(tel, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		le.enc, err = protoenc.New(schema.LogsTableSchema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		lApp := newFailingAppender()
+		le.writer = lApp
+
+		me, err := newMetricsExporter(tel, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		me.enc, err = protoenc.New(schema.MetricsTableSchema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mApp := newFailingAppender()
+		me.writer = mApp
+
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "svc")
+		sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID([16]byte{1}))
+		sp.SetSpanID(pcommon.SpanID([8]byte{1}))
+		sp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		sp.SetEndTimestamp(pcommon.Timestamp(1_700_000_000_001_000_000))
+		sp.Attributes().PutStr("note", noteSecret)
+		buildDeepCanaryValue(sp.Attributes().PutEmpty("password"), deepDepth, deepLeaf)
+
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", "svc")
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		lr.Body().SetStr("ok")
+		lr.Attributes().PutStr("note", noteSecret)
+		buildDeepCanaryValue(lr.Attributes().PutEmpty("password"), deepDepth, deepLeaf)
+
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "svc")
+		m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("m")
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		dp.SetIntValue(7)
+		dp.Attributes().PutStr("note", noteSecret)
+		buildDeepCanaryValue(dp.Attributes().PutEmpty("password"), deepDepth, deepLeaf)
+
+		type pushErrs struct {
+			traceErr  error
+			logErr    error
+			metricErr error
+		}
+
+		prev := debug.SetMaxStack(stackLimit)
+		defer debug.SetMaxStack(prev)
+
+		resCh := make(chan pushErrs, 1)
+		go func() {
+			ctx := context.Background()
+			resCh <- pushErrs{
+				traceErr:  te.pushTraceData(ctx, td),
+				logErr:    le.pushLogData(ctx, ld),
+				metricErr: me.pushMetricsData(ctx, md),
+			}
+		}()
+		res := <-resCh
+		debug.SetMaxStack(prev)
+
+		var tdErr consumererror.Traces
+		if !errors.As(res.traceErr, &tdErr) {
+			t.Fatalf("pushTraceData err = %v, want consumererror.Traces", res.traceErr)
+		}
+		tb, err := (&ptrace.JSONMarshaler{}).MarshalTraces(tdErr.Data())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(tb), deepLeaf) {
+			t.Fatalf("traces retry payload leaked depth-5000 leaf")
+		}
+		if got := otlpCanaryPayloadMaxAnyValueDepth(t, string(tb)); got != maxDepth+1 {
+			t.Fatalf("traces retry payload max depth = %d, want %d", got, maxDepth+1)
+		}
+		if note, _ := tdErr.Data().ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("note"); note.Str() != noteSecret {
+			t.Fatalf("traces retry note = %q, want unredacted original", note.Str())
+		}
+
+		var ldErr consumererror.Logs
+		if !errors.As(res.logErr, &ldErr) {
+			t.Fatalf("pushLogData err = %v, want consumererror.Logs", res.logErr)
+		}
+		lb, err := (&plog.JSONMarshaler{}).MarshalLogs(ldErr.Data())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(lb), deepLeaf) {
+			t.Fatalf("logs retry payload leaked depth-5000 leaf")
+		}
+		if got := otlpCanaryPayloadMaxAnyValueDepth(t, string(lb)); got != maxDepth+1 {
+			t.Fatalf("logs retry payload max depth = %d, want %d", got, maxDepth+1)
+		}
+		if note, _ := ldErr.Data().ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Attributes().Get("note"); note.Str() != noteSecret {
+			t.Fatalf("logs retry note = %q, want unredacted original", note.Str())
+		}
+
+		var mdErr consumererror.Metrics
+		if !errors.As(res.metricErr, &mdErr) {
+			t.Fatalf("pushMetricsData err = %v, want consumererror.Metrics", res.metricErr)
+		}
+		mb, err := (&pmetric.JSONMarshaler{}).MarshalMetrics(mdErr.Data())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(mb), deepLeaf) {
+			t.Fatalf("metrics retry payload leaked depth-5000 leaf")
+		}
+		if got := otlpCanaryPayloadMaxAnyValueDepth(t, string(mb)); got != maxDepth+1 {
+			t.Fatalf("metrics retry payload max depth = %d, want %d", got, maxDepth+1)
+		}
+		if note, _ := mdErr.Data().ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0).Attributes().Get("note"); note.Str() != noteSecret {
+			t.Fatalf("metrics retry note = %q, want unredacted original", note.Str())
+		}
+
+		// Replaying each bounded retry payload succeeds cleanly after the transient error clears.
+		ackAll := func(_ context.Context, rows [][]byte) bqi.AppendOutcome {
+			return bqi.AppendOutcome{AcknowledgedRows: len(rows)}
+		}
+		tApp.appendFn = ackAll
+		lApp.appendFn = ackAll
+		mApp.appendFn = ackAll
+		if err := te.pushTraceData(context.Background(), tdErr.Data()); err != nil {
+			t.Fatalf("traces retry replay failed: %v", err)
+		}
+		if err := le.pushLogData(context.Background(), ldErr.Data()); err != nil {
+			t.Fatalf("logs retry replay failed: %v", err)
+		}
+		if err := me.pushMetricsData(context.Background(), mdErr.Data()); err != nil {
+			t.Fatalf("metrics retry replay failed: %v", err)
+		}
+	})
+
+	t.Run("custom_high_limits_depth_preserved_across_exporter_retries", func(t *testing.T) {
+		const (
+			maxDepth   = 20
+			validDepth = 18
+			validLeaf  = "valid-depth-18-retry-leaf"
+		)
+		cfg := newConfig(maxDepth)
+		tel := component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()}
+
+		te, err := newTracesExporter(tel, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		te.enc, err = protoenc.New(schema.SpansTableSchema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		te.writer = newFailingAppender()
+
+		le, err := newLogsExporter(tel, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		le.enc, err = protoenc.New(schema.LogsTableSchema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		le.writer = newFailingAppender()
+
+		me, err := newMetricsExporter(tel, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		me.enc, err = protoenc.New(schema.MetricsTableSchema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		me.writer = newFailingAppender()
+
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "svc")
+		sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID([16]byte{1}))
+		sp.SetSpanID(pcommon.SpanID([8]byte{1}))
+		sp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		sp.SetEndTimestamp(pcommon.Timestamp(1_700_000_000_001_000_000))
+		buildDeepCanaryValue(sp.Attributes().PutEmpty("nested"), validDepth, validLeaf)
+
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", "svc")
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		lr.Body().SetStr("ok")
+		buildDeepCanaryValue(lr.Attributes().PutEmpty("nested"), validDepth, validLeaf)
+
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "svc")
+		m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("m")
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		dp.SetIntValue(7)
+		buildDeepCanaryValue(dp.Attributes().PutEmpty("nested"), validDepth, validLeaf)
+
+		var tdErr consumererror.Traces
+		if err := te.pushTraceData(context.Background(), td); !errors.As(err, &tdErr) {
+			t.Fatalf("pushTraceData err = %v, want consumererror.Traces", err)
+		}
+		tb, err := (&ptrace.JSONMarshaler{}).MarshalTraces(tdErr.Data())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(tb), validLeaf) || otlpCanaryPayloadMaxAnyValueDepth(t, string(tb)) != validDepth {
+			t.Fatalf("traces retry truncated valid depth-%d attribute: %s", validDepth, tb)
+		}
+
+		var ldErr consumererror.Logs
+		if err := le.pushLogData(context.Background(), ld); !errors.As(err, &ldErr) {
+			t.Fatalf("pushLogData err = %v, want consumererror.Logs", err)
+		}
+		lb, err := (&plog.JSONMarshaler{}).MarshalLogs(ldErr.Data())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(lb), validLeaf) || otlpCanaryPayloadMaxAnyValueDepth(t, string(lb)) != validDepth {
+			t.Fatalf("logs retry truncated valid depth-%d attribute: %s", validDepth, lb)
+		}
+
+		var mdErr consumererror.Metrics
+		if err := me.pushMetricsData(context.Background(), md); !errors.As(err, &mdErr) {
+			t.Fatalf("pushMetricsData err = %v, want consumererror.Metrics", err)
+		}
+		mb, err := (&pmetric.JSONMarshaler{}).MarshalMetrics(mdErr.Data())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(mb), validLeaf) || otlpCanaryPayloadMaxAnyValueDepth(t, string(mb)) != validDepth {
+			t.Fatalf("metrics retry truncated valid depth-%d attribute: %s", validDepth, mb)
+		}
+	})
 }

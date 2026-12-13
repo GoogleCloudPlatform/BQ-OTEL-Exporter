@@ -983,6 +983,7 @@ func MetricQuarantineRows(md pmetric.Metrics, entries []QuarantineEntry, opts Op
 	}
 	byIndex := entriesByIndex(entries)
 	builder := newQuarantineRowBuilder(opts, len(entries))
+	copier := quarantineCopier(builder.opts)
 	marshaler := &pmetric.JSONMarshaler{}
 	idx := -1
 
@@ -1008,20 +1009,21 @@ func MetricQuarantineRows(md pmetric.Metrics, entries []QuarantineEntry, opts Op
 						return true
 					}
 					// Step 0 for the quarantine path; see SpanQuarantineRows.
-					// Copy and redact in one depth-bounded pass so adversarial
-					// nesting never recurses unboundedly through pdata.CopyTo.
-					// Attributes and exemplars are read back from the redacted
-					// copy, never from the visitor's view of the original.
+					// Copy and redact (or depth-cap when redaction is disabled)
+					// in one bounded pass so adversarial nesting never recurses
+					// unboundedly through pdata.CopyTo. Attributes and
+					// exemplars are read back from the bounded copy, never from
+					// the visitor's view of the original.
 					one := pmetric.NewMetrics()
 					orm := one.ResourceMetrics().AppendEmpty()
-					builder.opts.Redactor.CopyResource(orm.Resource(), rm.Resource())
+					copier.CopyResource(orm.Resource(), rm.Resource())
 					orm.SetSchemaUrl(rm.SchemaUrl())
 					osm := orm.ScopeMetrics().AppendEmpty()
-					builder.opts.Redactor.CopyScope(osm.Scope(), sm.Scope())
+					copier.CopyScope(osm.Scope(), sm.Scope())
 					osm.SetSchemaUrl(sm.SchemaUrl())
 					om := osm.Metrics().AppendEmpty()
-					copyMetricHeader(m, om, builder.opts.Redactor)
-					pt.copyInto(om, builder.opts.Redactor)
+					copyMetricHeader(m, om, copier)
+					pt.copyInto(om, copier)
 					attrs, exemplars := singleMetricPoint(om)
 
 					payload, err := marshaler.MarshalMetrics(one)
@@ -1086,10 +1088,21 @@ func singleMetricPoint(m pmetric.Metric) (pcommon.Map, pmetric.ExemplarSlice) {
 }
 
 // SelectMetrics rebuilds a metrics payload containing only the data points at
-// the given flattened indices, in the same walk order as MetricRows.
+// the given flattened indices, in the same walk order as MetricRows, bounding
+// nested attribute and metadata copies to DefaultLimits().MaxNestingDepth.
 func SelectMetrics(md pmetric.Metrics, indices []int) pmetric.Metrics {
-	keep := indexSet(indices)
+	return SelectMetricsWithMaxDepth(md, indices, DefaultLimits().MaxNestingDepth)
+}
+
+// SelectMetricsWithMaxDepth is SelectMetrics with an explicit nesting depth
+// ceiling matching Limits.MaxNestingDepth; see SelectSpansWithMaxDepth.
+func SelectMetricsWithMaxDepth(md pmetric.Metrics, indices []int, maxDepth int) pmetric.Metrics {
 	out := pmetric.NewMetrics()
+	if len(indices) == 0 {
+		return out
+	}
+	keep := indexSet(indices)
+	copier := depthCopier(maxDepth)
 	idx := -1
 
 	for _, rm := range md.ResourceMetrics().All() {
@@ -1111,22 +1124,22 @@ func SelectMetrics(md pmetric.Metrics, indices []int) pmetric.Metrics {
 					}
 					if !rmStarted {
 						destRM = out.ResourceMetrics().AppendEmpty()
-						rm.Resource().CopyTo(destRM.Resource())
+						copier.CopyResource(destRM.Resource(), rm.Resource())
 						destRM.SetSchemaUrl(rm.SchemaUrl())
 						rmStarted = true
 					}
 					if !smStarted {
 						destSM = destRM.ScopeMetrics().AppendEmpty()
-						sm.Scope().CopyTo(destSM.Scope())
+						copier.CopyScope(destSM.Scope(), sm.Scope())
 						destSM.SetSchemaUrl(sm.SchemaUrl())
 						smStarted = true
 					}
 					if !mStarted {
 						destM = destSM.Metrics().AppendEmpty()
-						copyMetricHeader(m, destM, nil)
+						copyMetricHeader(m, destM, copier)
 						mStarted = true
 					}
-					pt.copyInto(destM, nil)
+					pt.copyInto(destM, copier)
 					return true
 				})
 			}
