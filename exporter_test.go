@@ -5728,6 +5728,99 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 		}
 	})
 
+	t.Run("quarantine_snapshot_concurrent_with_shutdown_detach", func(t *testing.T) {
+		qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		runCase := func(t *testing.T, newExporter func(*testing.T) (*signalExporter, func(context.Context) error)) {
+			t.Helper()
+			se, push := newExporter(t)
+			se.cfg.Quarantine.Enabled = true
+			se.quarantineEnc = qEnc
+
+			appendEntered := make(chan struct{})
+			releaseAppend := make(chan struct{})
+			primary := &syncAppender{
+				appendFn: func(context.Context, [][]byte) bqi.AppendOutcome {
+					close(appendEntered)
+					<-releaseAppend
+					return bqi.AppendOutcome{
+						RowErrors: []bqi.RowError{{Index: 0, Code: "INVALID_VALUE", Message: "bad row"}},
+					}
+				},
+			}
+			quarantine := &syncAppender{
+				appendFn: func(context.Context, [][]byte) bqi.AppendOutcome {
+					return bqi.AppendOutcome{
+						Err:     errors.New("writer is closed"),
+						Verdict: bqi.Verdict{Class: bqi.Retryable, Owner: bqi.OwnerExporterHelper, Label: bqi.LabelShutdown},
+					}
+				},
+			}
+			se.writer = primary
+			se.quarantine = quarantine
+
+			pushDone := make(chan error, 1)
+			go func() {
+				pushDone <- push(context.Background())
+			}()
+			<-appendEntered
+
+			// Release primary append and start shutdown concurrently without
+			// waiting for either to finish first so activeQuarantine() races
+			// directly against shutdown's writerMu-guarded detach.
+			shutdownDone := make(chan error, 1)
+			go func() {
+				shutdownDone <- se.shutdown(context.Background())
+			}()
+			close(releaseAppend)
+
+			if err := <-shutdownDone; err != nil {
+				t.Fatalf("shutdown() = %v, want nil", err)
+			}
+			if err := <-pushDone; err != nil {
+				t.Fatalf("push() = %v, want nil (all rows rejected as RowError)", err)
+			}
+			if got := quarantine.appended.Load(); got != 0 && got != 1 {
+				t.Fatalf("quarantine.appended = %d, want 0 or 1", got)
+			}
+			if se.activeQuarantine() != nil {
+				t.Fatal("expected quarantine writer to be detached after shutdown")
+			}
+		}
+
+		t.Run("traces", func(t *testing.T) {
+			runCase(t, func(t *testing.T) (*signalExporter, func(context.Context) error) {
+				te, _ := newTestTracesExporter(t, bqi.AppendOutcome{})
+				return te.signalExporter, func(ctx context.Context) error {
+					return te.pushTraceData(ctx, newTestTraces(1))
+				}
+			})
+		})
+		t.Run("logs", func(t *testing.T) {
+			runCase(t, func(t *testing.T) (*signalExporter, func(context.Context) error) {
+				le, _ := newTestLogsExporter(t, bqi.AppendOutcome{})
+				ld := plog.NewLogs()
+				lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+				lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+				lr.Body().SetStr("bad-log")
+				return le.signalExporter, func(ctx context.Context) error {
+					return le.pushLogData(ctx, ld)
+				}
+			})
+		})
+		t.Run("metrics", func(t *testing.T) {
+			runCase(t, func(t *testing.T) (*signalExporter, func(context.Context) error) {
+				me, _ := newTestMetricsExporter(t, bqi.AppendOutcome{})
+				return me.signalExporter, func(ctx context.Context) error {
+					return me.pushMetricsData(ctx, newTestMetrics(1))
+				}
+			})
+		})
+	})
+
 	t.Run("quarantine_detached_between_check_and_append_uses_stable_reference", func(t *testing.T) {
 		qEnc, err := protoenc.New(schema.QuarantineTableSchema())
 		if err != nil {
