@@ -101,6 +101,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return usage("invalid -checks: %v", err)
 	}
+	if slices.Contains(cats, validate.CategoryStorageWrite) {
+		if err := authFlags.ValidateBigQueryWriteEndpoint(); err != nil {
+			return usage("%v", err)
+		}
+	}
 	if *format != "text" && *format != "json" {
 		return usage("invalid -format %q: want text or json", *format)
 	}

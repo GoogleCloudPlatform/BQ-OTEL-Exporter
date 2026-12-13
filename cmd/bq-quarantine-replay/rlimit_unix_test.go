@@ -31,7 +31,7 @@ func TestCLIRlimitFSizeHelper(t *testing.T) {
 	inPath := os.Getenv("BQ_RLIMIT_INPUT")
 	outPath := os.Getenv("BQ_RLIMIT_OUTPUT")
 	cpPath := os.Getenv("BQ_RLIMIT_CHECKPOINT")
-	if inPath == "" || outPath == "" || cpPath == "" {
+	if inPath == "" || outPath == "" {
 		t.Fatal("missing helper env vars")
 	}
 
@@ -57,10 +57,102 @@ func TestCLIRlimitFSizeHelper(t *testing.T) {
 		}
 	})
 
+	args := []string{"-input=" + inPath, "-output=" + outPath}
+	if cpPath != "" {
+		args = append(args, "-checkpoint-file="+cpPath)
+	}
 	var stdout, stderr bytes.Buffer
-	code := run([]string{"-input=" + inPath, "-output=" + outPath, "-checkpoint-file=" + cpPath}, strings.NewReader(""), &stdout, &stderr)
+	code := run(args, strings.NewReader(""), &stdout, &stderr)
 	if code == 0 {
 		t.Fatalf("expected non-zero exit under RLIMIT_FSIZE=%d, got 0", bytesLimit)
+	}
+}
+
+func TestCLINonCheckpointFirstWriteRLimitFSizePreservesExistingOutput(t *testing.T) {
+	dir := t.TempDir()
+	inPath := filepath.Join(dir, "in.ndjson")
+
+	pad := strings.Repeat("x", 1024)
+	rec0 := quarantineLine(t, "span-zero-"+pad)
+	rec1 := quarantineLine(t, "span-one-"+pad)
+	if err := os.WriteFile(inPath, []byte(rec0+rec1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	probeIn := filepath.Join(dir, "probe-in.ndjson")
+	if err := os.WriteFile(probeIn, []byte(rec0), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	probeOut := filepath.Join(dir, "probe.ndjson")
+	var probeStdout, probeStderr bytes.Buffer
+	if code := run([]string{"-input=" + probeIn, "-output=" + probeOut}, strings.NewReader(""), &probeStdout, &probeStderr); code != 0 {
+		t.Fatalf("probe failed: code=%d stderr=%s", code, probeStderr.String())
+	}
+	probeBytes, err := os.ReadFile(probeOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec0Size := int64(len(probeBytes))
+
+	const existing = "preexisting-replay-output-must-be-preserved\n"
+
+	for _, tc := range []struct {
+		name       string
+		limitBytes int64
+		wantBytes  []byte
+	}{
+		{
+			name:       "zero_rlimit_fsize_preserves_existing_file",
+			limitBytes: 0,
+			wantBytes:  []byte(existing),
+		},
+		{
+			name:       "partial_first_envelope_rlimit_fsize_preserves_existing_file",
+			limitBytes: 64,
+			wantBytes:  []byte(existing),
+		},
+		{
+			name:       "second_envelope_rlimit_fsize_rolls_back_to_committed_first_record",
+			limitBytes: rec0Size + 64,
+			wantBytes:  probeBytes,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			subDir := t.TempDir()
+			outPath := filepath.Join(subDir, "out.ndjson")
+			if err := os.WriteFile(outPath, []byte(existing), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCLIRlimitFSizeHelper$")
+			cmd.Env = append(os.Environ(),
+				rlimitHelperEnv+"=1",
+				"BQ_RLIMIT_INPUT="+inPath,
+				"BQ_RLIMIT_OUTPUT="+outPath,
+				"BQ_RLIMIT_CHECKPOINT=",
+				"BQ_RLIMIT_BYTES="+strconv.FormatInt(tc.limitBytes, 10),
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("RLIMIT_FSIZE helper failed unexpectedly: %v\n%s", err, out)
+			}
+
+			got, err := os.ReadFile(outPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, tc.wantBytes) {
+				t.Fatalf("out.ndjson bytes mismatch: got %d bytes (%q), want %d bytes (%q)", len(got), got, len(tc.wantBytes), tc.wantBytes)
+			}
+			entries, err := os.ReadDir(subDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), ".bq-replay-tmp-") {
+					t.Fatalf("leftover staging temp file %q in %q", entry.Name(), subDir)
+				}
+			}
+		})
 	}
 }
 

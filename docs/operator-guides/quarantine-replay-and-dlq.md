@@ -11,7 +11,7 @@ OTLP/HTTP receiver.
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `-input` | string | `-` | Path to quarantine JSONL or JSON array file (`-` for stdin). |
-| `-output` | string | `-` | Path to write replayed OTLP JSONL (`-` for stdout; created with owner-only `0600` file mode and synced on checkpoint advances). |
+| `-output` | string | `-` | Path to write replayed OTLP JSONL (`-` for stdout; created with owner-only `0600` file mode and synced on checkpoint advances; without `-checkpoint-file`, regular single-link non-symlink files stage the first write in a sibling `.bq-replay-tmp-*` temp file and replace the target inode on commit so pre-commit write/sync failures leave existing bytes intact, while in-place fallbacks for symlinks, hard links, or read-only/bind-mounted targets and uncatchable crashes such as `SIGKILL` can still truncate in place or leave a `.bq-replay-tmp-*` file). |
 | `-signal` | string | `""` | Optional comma-separated signal filter (`spans`, `logs`, `metrics`). |
 | `-error-code` | string | `""` | Optional comma-separated error_code filter (e.g. `OVERSIZE_ROW,ROW_ERROR`). |
 | `-since` | string | `""` | Optional inclusive lower bound on ingest_time (RFC3339). |

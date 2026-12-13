@@ -1701,7 +1701,9 @@ type fakeOutputFile struct {
 	offset        int64
 	statErr       error
 	writeErr      error
+	writeErrAt    int // 1-based Write call index to fail; 0 means always if writeErr != nil
 	writeShort    int
+	writeZero     bool // when true on a failing Write, return (0, writeErr) without modifying buf
 	truncateErr   error
 	truncateErrAt int // 1-based call index to fail; 0 means always if truncateErr != nil
 	seekErr       error
@@ -1709,6 +1711,7 @@ type fakeOutputFile struct {
 	syncErr       error
 	closeErr      error
 
+	writeCalls    int
 	truncateCalls int
 	truncateSizes []int64
 	seekCalls     int
@@ -1730,8 +1733,13 @@ func (f *fakeOutputFile) Stat() (os.FileInfo, error) {
 }
 
 func (f *fakeOutputFile) Write(p []byte) (int, error) {
+	f.writeCalls++
+	failing := f.writeErr != nil && (f.writeErrAt == 0 || f.writeCalls == f.writeErrAt)
+	if failing && f.writeZero {
+		return 0, f.writeErr
+	}
 	toWrite := p
-	if f.writeShort > 0 && f.writeShort < len(p) {
+	if failing && f.writeShort > 0 && f.writeShort < len(p) {
 		toWrite = p[:f.writeShort]
 	}
 	end := int(f.offset) + len(toWrite)
@@ -1742,7 +1750,7 @@ func (f *fakeOutputFile) Write(p []byte) (int, error) {
 	}
 	copy(f.buf[int(f.offset):], toWrite)
 	f.offset += int64(len(toWrite))
-	if f.writeErr != nil {
+	if failing {
 		return len(toWrite), f.writeErr
 	}
 	return len(toWrite), nil
@@ -1800,7 +1808,41 @@ func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 		return td
 	}
 
-	t.Run("first-write partial write rolls back to size 0 rather than pre-truncation size", func(t *testing.T) {
+	t.Run("first_write_zero_bytes_error_preserves_preexisting_bytes", func(t *testing.T) {
+		orig := bytes.Repeat([]byte("X"), 100)
+		ff := &fakeOutputFile{
+			name:      "out.jsonl",
+			buf:       slices.Clone(orig),
+			writeZero: true,
+			writeErr:  errors.New("file too large"),
+		}
+		w := newDeferredTruncateFile(ff)
+
+		fi, err := w.Stat()
+		if err != nil {
+			t.Fatalf("Stat before write: %v", err)
+		}
+		if got, want := fi.Size(), int64(0); got != want {
+			t.Fatalf("pre-truncation Stat().Size() = %d, want %d", got, want)
+		}
+
+		sink := quarantinereplay.NewJSONWriterSink(w)
+		err = sink.ExportTraces(t.Context(), makeTraces("zero-byte-fail-span"))
+		if err == nil || !strings.Contains(err.Error(), "file too large") {
+			t.Fatalf("ExportTraces() = %v, want file too large error", err)
+		}
+		if strings.Contains(err.Error(), "rollback") {
+			t.Fatalf("ExportTraces() = %v, should not report rollback error when nothing committed", err)
+		}
+		if !bytes.Equal(ff.buf, orig) {
+			t.Fatalf("preexisting buffer modified: got %q, want %q", ff.buf, orig)
+		}
+		if ff.truncateCalls != 0 || ff.seekCalls != 0 {
+			t.Fatalf("got Truncate=%d Seek=%d calls, want 0 and 0", ff.truncateCalls, ff.seekCalls)
+		}
+	})
+
+	t.Run("first_write_partial_in_place_fallback_rolls_back_to_zero", func(t *testing.T) {
 		ff := &fakeOutputFile{
 			name:       "out.jsonl",
 			buf:        bytes.Repeat([]byte("X"), 100),
@@ -1820,7 +1862,7 @@ func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 		}
 
 		sink := quarantinereplay.NewJSONWriterSink(w)
-		err = sink.ExportTraces(context.Background(), makeTraces("partial-span"))
+		err = sink.ExportTraces(t.Context(), makeTraces("partial-span"))
 		if err == nil || !strings.Contains(err.Error(), "disk full") {
 			t.Fatalf("ExportTraces() = %v, want disk full error", err)
 		}
@@ -1830,8 +1872,34 @@ func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 		if ff.offset != 0 {
 			t.Fatalf("file offset after first-write rollback = %d, want 0", ff.offset)
 		}
-		if !slices.Equal(ff.truncateSizes, []int64{0, 0}) {
-			t.Fatalf("truncate sizes = %v, want [0 0]", ff.truncateSizes)
+		if !slices.Equal(ff.truncateSizes, []int64{0}) {
+			t.Fatalf("truncate sizes = %v, want [0]", ff.truncateSizes)
+		}
+	})
+
+	t.Run("midstream_partial_write_after_first_commit_rolls_back_to_first_record_end", func(t *testing.T) {
+		ff := &fakeOutputFile{
+			name:       "out.jsonl",
+			buf:        bytes.Repeat([]byte("X"), 200),
+			writeShort: 12,
+			writeErr:   errors.New("disk full"),
+			writeErrAt: 2,
+		}
+		w := newDeferredTruncateFile(ff)
+		sink := quarantinereplay.NewJSONWriterSink(w)
+
+		if err := sink.ExportTraces(t.Context(), makeTraces("first-ok")); err != nil {
+			t.Fatalf("first ExportTraces() = %v, want nil", err)
+		}
+		committed := slices.Clone(ff.buf)
+		if err := sink.ExportTraces(t.Context(), makeTraces("second-partial")); err == nil || !strings.Contains(err.Error(), "disk full") {
+			t.Fatalf("second ExportTraces() = %v, want disk full error", err)
+		}
+		if !bytes.Equal(ff.buf, committed) {
+			t.Fatalf("file contents after midstream rollback = %q, want %q", ff.buf, committed)
+		}
+		if ff.offset != int64(len(committed)) {
+			t.Fatalf("file offset after midstream rollback = %d, want %d", ff.offset, len(committed))
 		}
 	})
 
@@ -1842,10 +1910,10 @@ func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 			writeShort:    8,
 			writeErr:      errors.New("write io err"),
 			truncateErr:   errors.New("rollback trunc err"),
-			truncateErrAt: 2,
+			truncateErrAt: 1,
 		}
 		sinkTrunc := quarantinereplay.NewJSONWriterSink(newDeferredTruncateFile(ffTrunc))
-		err := sinkTrunc.ExportTraces(context.Background(), makeTraces("s1"))
+		err := sinkTrunc.ExportTraces(t.Context(), makeTraces("s1"))
 		if err == nil || !strings.Contains(err.Error(), "write io err") || !strings.Contains(err.Error(), "rollback trunc err") {
 			t.Fatalf("ExportTraces(rollback trunc fail) = %v, want both write and rollback truncate errors", err)
 		}
@@ -1856,10 +1924,10 @@ func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 			writeShort: 8,
 			writeErr:   errors.New("write io err"),
 			seekErr:    errors.New("rollback seek err"),
-			seekErrAt:  2,
+			seekErrAt:  1,
 		}
 		sinkSeek := quarantinereplay.NewJSONWriterSink(newDeferredTruncateFile(ffSeek))
-		err = sinkSeek.ExportTraces(context.Background(), makeTraces("s2"))
+		err = sinkSeek.ExportTraces(t.Context(), makeTraces("s2"))
 		if err == nil || !strings.Contains(err.Error(), "write io err") || !strings.Contains(err.Error(), "rollback seek err") {
 			t.Fatalf("ExportTraces(rollback seek fail) = %v, want both write and rollback seek errors", err)
 		}
@@ -1872,13 +1940,9 @@ func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 			buf:         slices.Clone(orig),
 			truncateErr: errors.New("initial truncate denied"),
 		}
-		sink := quarantinereplay.NewJSONWriterSink(newDeferredTruncateFile(ff))
-		err := sink.ExportTraces(context.Background(), makeTraces("s1"))
-		if err == nil || !strings.Contains(err.Error(), "initial truncate denied") {
-			t.Fatalf("ExportTraces() = %v, want initial truncate error", err)
-		}
-		if strings.Contains(err.Error(), "rollback") {
-			t.Fatalf("ExportTraces() = %v, should not report rollback error when initial truncate never ran", err)
+		w := newDeferredTruncateFile(ff)
+		if err := w.truncateOnce(); err == nil || !strings.Contains(err.Error(), "initial truncate denied") {
+			t.Fatalf("truncateOnce() = %v, want initial truncate error", err)
 		}
 		if !bytes.Equal(ff.buf, orig) {
 			t.Fatalf("preexisting buffer modified: got %q, want %q", ff.buf, orig)
@@ -1947,4 +2011,838 @@ func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 			t.Fatalf("char device called Truncate=%d Seek=%d, want 0 and 0", ff.truncateCalls, ff.seekCalls)
 		}
 	})
+
+	t.Run("real_regular_file_staging_commits_first_write_and_trims_longer_tail", func(t *testing.T) {
+		dir := t.TempDir()
+		outPath := filepath.Join(dir, "out.jsonl")
+		if err := os.WriteFile(outPath, bytes.Repeat([]byte("old-stale-line\n"), 20), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(outPath, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := newDeferredTruncateFile(f)
+		t.Cleanup(func() { _ = w.Close() })
+
+		if _, err := w.Write([]byte("line1\n")); err != nil {
+			t.Fatalf("first Write: %v", err)
+		}
+		if got, want := w.Name(), outPath; got != want {
+			t.Fatalf("Name() after staged replace = %q, want %q", got, want)
+		}
+		if _, err := w.Write([]byte("line2\n")); err != nil {
+			t.Fatalf("second Write: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "line1\nline2\n"; string(got) != want {
+			t.Fatalf("out.jsonl = %q, want %q", got, want)
+		}
+		if runtime.GOOS != "windows" {
+			fi, err := os.Stat(outPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotPerm, wantPerm := fi.Mode().Perm(), fs.FileMode(0o640); gotPerm != wantPerm {
+				t.Fatalf("mode = %o, want %o", gotPerm, wantPerm)
+			}
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".bq-replay-tmp-") {
+				t.Fatalf("leftover staging temp file %q", entry.Name())
+			}
+		}
+	})
+
+	t.Run("symlink_output_writes_through_without_replacing_symlink", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks require elevated privileges on Windows")
+		}
+		dir := t.TempDir()
+		targetPath := filepath.Join(dir, "target.jsonl")
+		linkPath := filepath.Join(dir, "link.jsonl")
+		if err := os.WriteFile(targetPath, bytes.Repeat([]byte("old-target-data\n"), 10), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(targetPath, linkPath); err != nil {
+			t.Skipf("os.Symlink unavailable: %v", err)
+		}
+		f, err := os.OpenFile(linkPath, os.O_WRONLY|os.O_CREATE, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := newDeferredTruncateFile(f)
+		if _, err := w.Write([]byte("new-line\n")); err != nil {
+			_ = w.Close()
+			t.Fatalf("Write through symlink: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		lfi, err := os.Lstat(linkPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lfi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("%q is no longer a symlink (mode=%v)", linkPath, lfi.Mode())
+		}
+		got, err := os.ReadFile(targetPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "new-line\n"; string(got) != want {
+			t.Fatalf("target.jsonl = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("read_only_parent_dir_falls_back_to_in_place_write_before_truncate", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("requires non-root Unix directory permissions")
+		}
+		dir := filepath.Join(t.TempDir(), "rodir")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		outPath := filepath.Join(dir, "out.jsonl")
+		if err := os.WriteFile(outPath, []byte("older-longer-contents\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := newDeferredTruncateFile(f)
+		if _, err := w.Write([]byte("short\n")); err != nil {
+			_ = w.Close()
+			t.Fatalf("Write in 0500 dir: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "short\n"; string(got) != want {
+			t.Fatalf("out.jsonl = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("staging_closes_both_handles_and_syncs_before_rename", func(t *testing.T) {
+		dir := t.TempDir()
+		outPath := filepath.Join(dir, "out.jsonl")
+		if err := os.WriteFile(outPath, []byte("preexisting-content\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := newDeferredTruncateFile(origFile)
+		t.Cleanup(func() { _ = w.Close() })
+
+		var tmpSpy *spyTempFile
+		var stagedPath string
+
+		origCreate := createTempOutput
+		origRename := renameStagedOutput
+		origReopen := reopenOutputFile
+		t.Cleanup(func() {
+			createTempOutput = origCreate
+			renameStagedOutput = origRename
+			reopenOutputFile = origReopen
+		})
+
+		createTempOutput = func(d, pattern string) (outputFile, error) {
+			tf, cerr := os.CreateTemp(d, pattern)
+			if cerr != nil {
+				return nil, cerr
+			}
+			stagedPath = tf.Name()
+			tmpSpy = &spyTempFile{File: tf}
+			return tmpSpy, nil
+		}
+		renameCalled := false
+		renameStagedOutput = func(oldPath, newPath string) error {
+			renameCalled = true
+			if oldPath != stagedPath || newPath != outPath {
+				t.Fatalf("rename(%q, %q), want (%q, %q)", oldPath, newPath, stagedPath, outPath)
+			}
+			if tmpSpy.syncCalls != 1 {
+				t.Fatalf("staged Sync() calls before rename = %d, want 1", tmpSpy.syncCalls)
+			}
+			if tmpSpy.closeCalls != 1 {
+				t.Fatalf("staged Close() calls before rename = %d, want 1", tmpSpy.closeCalls)
+			}
+			if _, serr := origFile.Stat(); !errors.Is(serr, os.ErrClosed) {
+				t.Fatalf("origFile.Stat() before rename = %v, want os.ErrClosed", serr)
+			}
+			return os.Rename(oldPath, newPath)
+		}
+		reopenCalled := false
+		reopenOutputFile = func(name string) (outputFile, error) {
+			reopenCalled = true
+			return os.OpenFile(name, os.O_WRONLY, 0)
+		}
+
+		if _, err := w.Write([]byte("line1\n")); err != nil {
+			t.Fatalf("Write 1: %v", err)
+		}
+		if !renameCalled || !reopenCalled {
+			t.Fatalf("renameCalled=%v reopenCalled=%v, want both true", renameCalled, reopenCalled)
+		}
+		if _, err := w.Write([]byte("line2\n")); err != nil {
+			t.Fatalf("Write 2: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "line1\nline2\n"; string(got) != want {
+			t.Fatalf("out.jsonl = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("staging_rename_failure_cleans_temp_and_handles_reopen", func(t *testing.T) {
+		const orig = "preexisting-longer-untouched\n"
+		for _, tc := range []struct {
+			name         string
+			renameErr    error
+			reopenMode   string // "ok", "fail", "mismatch"
+			wantErr      string
+			wantFallback bool
+		}{
+			{
+				name:         "reopen_succeeds_falls_back_in_place",
+				renameErr:    errors.New("rename failed"),
+				reopenMode:   "ok",
+				wantFallback: true,
+			},
+			{
+				name:         "permission_link_error_falls_back_in_place",
+				renameErr:    &os.LinkError{Op: "rename", Err: os.ErrPermission},
+				reopenMode:   "ok",
+				wantFallback: true,
+			},
+			{
+				name:       "reopen_also_fails",
+				renameErr:  errors.New("rename failed"),
+				reopenMode: "fail",
+				wantErr:    "reopen denied",
+			},
+			{
+				name:       "reopen_identity_mismatch",
+				renameErr:  errors.New("rename failed"),
+				reopenMode: "mismatch",
+				wantErr:    "changed identity while reopening",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				outPath := filepath.Join(dir, "out.jsonl")
+				if err := os.WriteFile(outPath, []byte(orig), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				otherPath := filepath.Join(dir, "other.jsonl")
+				if err := os.WriteFile(otherPath, []byte("other\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				w := newDeferredTruncateFile(origFile)
+				t.Cleanup(func() { _ = w.Close() })
+
+				origRename := renameStagedOutput
+				origRemove := removeStagedOutput
+				origReopen := reopenOutputFile
+				t.Cleanup(func() {
+					renameStagedOutput = origRename
+					removeStagedOutput = origRemove
+					reopenOutputFile = origReopen
+				})
+
+				var removedPath string
+				removeStagedOutput = func(p string) error {
+					removedPath = p
+					return os.Remove(p)
+				}
+				renameStagedOutput = func(string, string) error {
+					return tc.renameErr
+				}
+				var closeSpy *spyTempFile
+				reopenOutputFile = func(p string) (outputFile, error) {
+					switch tc.reopenMode {
+					case "fail":
+						return nil, errors.New("reopen denied")
+					case "mismatch":
+						sf, serr := os.OpenFile(otherPath, os.O_WRONLY, 0)
+						if serr != nil {
+							return nil, serr
+						}
+						closeSpy = &spyTempFile{File: sf}
+						return closeSpy, nil
+					default:
+						return os.OpenFile(p, os.O_WRONLY, 0)
+					}
+				}
+
+				if tc.wantFallback {
+					if _, err := w.Write([]byte("ok\n")); err != nil {
+						t.Fatalf("Write() = %v, want nil fallback", err)
+					}
+					if removedPath == "" {
+						t.Fatal("expected staged temp cleanup on rename fallback")
+					}
+					if _, serr := os.Stat(removedPath); !errors.Is(serr, os.ErrNotExist) {
+						t.Fatalf("staged temp %q still exists: %v", removedPath, serr)
+					}
+					if cerr := w.Close(); cerr != nil {
+						t.Fatalf("Close() = %v, want nil", cerr)
+					}
+					got, err := os.ReadFile(outPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if want := "ok\n"; string(got) != want {
+						t.Fatalf("out.jsonl = %q, want %q", got, want)
+					}
+					return
+				}
+
+				sink := quarantinereplay.NewJSONWriterSink(w)
+				err = sink.ExportTraces(t.Context(), makeTraces("rename-fail"))
+				if err == nil || !strings.Contains(err.Error(), "rename failed") || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("ExportTraces() = %v, want rename failed and %q", err, tc.wantErr)
+				}
+				if strings.Contains(err.Error(), "rollback") {
+					t.Fatalf("ExportTraces() = %v, unexpected rollback error", err)
+				}
+				if removedPath == "" {
+					t.Fatal("expected staged temp file cleanup after rename failure")
+				}
+				if _, serr := os.Stat(removedPath); !errors.Is(serr, os.ErrNotExist) {
+					t.Fatalf("staged temp %q still exists: %v", removedPath, serr)
+				}
+				if tc.reopenMode == "mismatch" && (closeSpy == nil || closeSpy.closeCalls != 1) {
+					t.Fatalf("expected swapped handle to be closed once, closeSpy=%v", closeSpy)
+				}
+				if _, serr := w.Stat(); !errors.Is(serr, os.ErrClosed) {
+					t.Fatalf("Stat when reopen failed = %v, want os.ErrClosed", serr)
+				}
+				if cerr := w.Close(); cerr != nil {
+					t.Fatalf("Close() = %v, want nil", cerr)
+				}
+				got, err := os.ReadFile(outPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(got) != orig {
+					t.Fatalf("out.jsonl = %q, want %q", got, orig)
+				}
+			})
+		}
+	})
+
+	t.Run("staging_close_staged_failure_cleans_temp_and_preserves_original", func(t *testing.T) {
+		const orig = "preexisting-before-tmp-close-err\n"
+		dir := t.TempDir()
+		outPath := filepath.Join(dir, "out.jsonl")
+		if err := os.WriteFile(outPath, []byte(orig), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := newDeferredTruncateFile(origFile)
+		t.Cleanup(func() { _ = w.Close() })
+
+		var tmpSpy *spyTempFile
+		var stagedPath string
+		origCreate := createTempOutput
+		origRemove := removeStagedOutput
+		t.Cleanup(func() {
+			createTempOutput = origCreate
+			removeStagedOutput = origRemove
+		})
+		createTempOutput = func(d, pattern string) (outputFile, error) {
+			tf, cerr := os.CreateTemp(d, pattern)
+			if cerr != nil {
+				return nil, cerr
+			}
+			stagedPath = tf.Name()
+			tmpSpy = &spyTempFile{File: tf, closeErr: errors.New("close staged io error")}
+			return tmpSpy, nil
+		}
+		removed := ""
+		removeStagedOutput = func(p string) error {
+			removed = p
+			return os.Remove(p)
+		}
+
+		sink := quarantinereplay.NewJSONWriterSink(w)
+		err = sink.ExportTraces(t.Context(), makeTraces("tmp-close-fail"))
+		if err == nil || !strings.Contains(err.Error(), "close staged io error") {
+			t.Fatalf("ExportTraces() = %v, want close staged io error", err)
+		}
+		if strings.Contains(err.Error(), "rollback") {
+			t.Fatalf("ExportTraces() = %v, unexpected rollback error", err)
+		}
+		if removed != stagedPath || tmpSpy == nil || tmpSpy.closeCalls != 1 {
+			t.Fatalf("cleanup got removed=%q closeSpy=%v, want %q and closeCalls=1", removed, tmpSpy, stagedPath)
+		}
+		if _, serr := os.Stat(stagedPath); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("staged temp %q still exists: %v", stagedPath, serr)
+		}
+		if _, serr := w.Stat(); serr != nil {
+			t.Fatalf("origFile Stat after tmp close fail = %v, want nil", serr)
+		}
+		if cerr := w.Close(); cerr != nil {
+			t.Fatalf("Close() = %v, want nil", cerr)
+		}
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != orig {
+			t.Fatalf("out.jsonl = %q, want %q", got, orig)
+		}
+	})
+
+	t.Run("staging_close_original_failure_cleans_temp_and_reopens", func(t *testing.T) {
+		const orig = "preexisting-before-close-err\n"
+		for _, tc := range []struct {
+			name       string
+			reopenMode string // "ok", "fail", "mismatch"
+		}{
+			{name: "reopen_succeeds", reopenMode: "ok"},
+			{name: "reopen_fails", reopenMode: "fail"},
+			{name: "reopen_identity_mismatch", reopenMode: "mismatch"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				outPath := filepath.Join(dir, "out.jsonl")
+				if err := os.WriteFile(outPath, []byte(orig), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				otherPath := filepath.Join(dir, "other.jsonl")
+				if err := os.WriteFile(otherPath, []byte("other\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				w := newDeferredTruncateFile(origFile)
+				t.Cleanup(func() { _ = w.Close() })
+
+				origClose := closeOutputFile
+				origRemove := removeStagedOutput
+				origReopen := reopenOutputFile
+				t.Cleanup(func() {
+					closeOutputFile = origClose
+					removeStagedOutput = origRemove
+					reopenOutputFile = origReopen
+				})
+
+				var removedPath string
+				removeStagedOutput = func(p string) error {
+					removedPath = p
+					return os.Remove(p)
+				}
+				closeOutputFile = func(f outputFile) error {
+					if f == origFile {
+						_ = f.Close()
+						return errors.New("close orig io error")
+					}
+					return f.Close()
+				}
+				var mismatchSpy *spyTempFile
+				reopenOutputFile = func(p string) (outputFile, error) {
+					switch tc.reopenMode {
+					case "fail":
+						return nil, errors.New("reopen denied")
+					case "mismatch":
+						sf, serr := os.OpenFile(otherPath, os.O_WRONLY, 0)
+						if serr != nil {
+							return nil, serr
+						}
+						mismatchSpy = &spyTempFile{File: sf}
+						return mismatchSpy, nil
+					default:
+						return os.OpenFile(p, os.O_WRONLY, 0)
+					}
+				}
+
+				sink := quarantinereplay.NewJSONWriterSink(w)
+				err = sink.ExportTraces(t.Context(), makeTraces("close-fail"))
+				if err == nil || !strings.Contains(err.Error(), "close orig io error") {
+					t.Fatalf("ExportTraces() = %v, want close orig io error", err)
+				}
+				if removedPath == "" {
+					t.Fatal("expected staged temp cleanup on origFile close failure")
+				}
+				if _, serr := os.Stat(removedPath); !errors.Is(serr, os.ErrNotExist) {
+					t.Fatalf("staged temp %q still exists: %v", removedPath, serr)
+				}
+				if tc.reopenMode == "ok" {
+					if _, serr := w.Stat(); serr != nil {
+						t.Fatalf("Stat after reopen = %v, want nil", serr)
+					}
+				} else {
+					if _, serr := w.Stat(); !errors.Is(serr, os.ErrClosed) {
+						t.Fatalf("Stat when reopen failed = %v, want os.ErrClosed", serr)
+					}
+					if tc.reopenMode == "mismatch" && (mismatchSpy == nil || mismatchSpy.closeCalls != 1) {
+						t.Fatalf("expected swapped handle closed once, mismatchSpy=%v", mismatchSpy)
+					}
+				}
+				if cerr := w.Close(); cerr != nil {
+					t.Fatalf("Close() = %v, want nil", cerr)
+				}
+				got, err := os.ReadFile(outPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(got) != orig {
+					t.Fatalf("out.jsonl = %q, want %q", got, orig)
+				}
+			})
+		}
+	})
+
+	t.Run("staging_sync_error_and_chmod_fallback", func(t *testing.T) {
+		t.Run("sync_error_cleans_temp_and_preserves_original", func(t *testing.T) {
+			const orig = "preserve-on-sync-err\n"
+			dir := t.TempDir()
+			outPath := filepath.Join(dir, "out.jsonl")
+			if err := os.WriteFile(outPath, []byte(orig), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := newDeferredTruncateFile(origFile)
+			t.Cleanup(func() { _ = w.Close() })
+
+			var tmpSpy *spyTempFile
+			var stagedPath string
+			origCreate := createTempOutput
+			origRemove := removeStagedOutput
+			t.Cleanup(func() {
+				createTempOutput = origCreate
+				removeStagedOutput = origRemove
+			})
+			createTempOutput = func(d, pattern string) (outputFile, error) {
+				tf, cerr := os.CreateTemp(d, pattern)
+				if cerr != nil {
+					return nil, cerr
+				}
+				stagedPath = tf.Name()
+				tmpSpy = &spyTempFile{File: tf, syncErr: errors.New("staged sync io error")}
+				return tmpSpy, nil
+			}
+			removed := ""
+			removeStagedOutput = func(p string) error {
+				removed = p
+				return os.Remove(p)
+			}
+
+			if _, err := w.Write([]byte("new\n")); err == nil || !strings.Contains(err.Error(), "staged sync io error") {
+				t.Fatalf("Write() = %v, want staged sync io error", err)
+			}
+			if removed != stagedPath || tmpSpy == nil || tmpSpy.closeCalls != 1 {
+				t.Fatalf("cleanup got removed=%q tmpSpy=%v, want %q and closeCalls=1", removed, tmpSpy, stagedPath)
+			}
+			got, err := os.ReadFile(outPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != orig {
+				t.Fatalf("out.jsonl = %q, want %q", got, orig)
+			}
+		})
+
+		t.Run("chmod_error_falls_back_in_place", func(t *testing.T) {
+			dir := t.TempDir()
+			outPath := filepath.Join(dir, "out.jsonl")
+			if err := os.WriteFile(outPath, []byte("older-longer-contents\n"), 0o640); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(outPath, 0o640); err != nil {
+				t.Fatal(err)
+			}
+			origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := newDeferredTruncateFile(origFile)
+			t.Cleanup(func() { _ = w.Close() })
+
+			var tmpSpy *spyTempFile
+			var stagedPath string
+			origCreate := createTempOutput
+			origRemove := removeStagedOutput
+			t.Cleanup(func() {
+				createTempOutput = origCreate
+				removeStagedOutput = origRemove
+			})
+			createTempOutput = func(d, pattern string) (outputFile, error) {
+				tf, cerr := os.CreateTemp(d, pattern)
+				if cerr != nil {
+					return nil, cerr
+				}
+				stagedPath = tf.Name()
+				tmpSpy = &spyTempFile{File: tf, chmodErr: errors.New("staged chmod denied")}
+				return tmpSpy, nil
+			}
+			removed := ""
+			removeStagedOutput = func(p string) error {
+				removed = p
+				return os.Remove(p)
+			}
+
+			if _, err := w.Write([]byte("short\n")); err != nil {
+				t.Fatalf("Write() = %v, want nil fallback on chmod error", err)
+			}
+			if removed != stagedPath || tmpSpy == nil || tmpSpy.closeCalls != 1 {
+				t.Fatalf("cleanup got removed=%q tmpSpy=%v, want %q and closeCalls=1", removed, tmpSpy, stagedPath)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("Close() = %v, want nil", err)
+			}
+			got, err := os.ReadFile(outPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := "short\n"; string(got) != want {
+				t.Fatalf("out.jsonl = %q, want %q", got, want)
+			}
+		})
+	})
+
+	t.Run("staging_reopen_or_seek_after_commit_failure_reports_without_rollback", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			mode    string // "reopen_fail", "identity_mismatch", "seek_fail"
+			wantErr string
+		}{
+			{name: "reopen_fails", mode: "reopen_fail", wantErr: "reopen committed fail"},
+			{name: "reopen_identity_mismatch", mode: "identity_mismatch", wantErr: "changed identity while reopening"},
+			{name: "seek_fails", mode: "seek_fail", wantErr: "seek committed fail"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				outPath := filepath.Join(dir, "out.jsonl")
+				if err := os.WriteFile(outPath, []byte("old\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				otherPath := filepath.Join(dir, "other.jsonl")
+				if err := os.WriteFile(otherPath, []byte("other\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				w := newDeferredTruncateFile(origFile)
+				t.Cleanup(func() { _ = w.Close() })
+
+				origReopen := reopenOutputFile
+				t.Cleanup(func() { reopenOutputFile = origReopen })
+				var closeSpy *spyTempFile
+				reopenOutputFile = func(p string) (outputFile, error) {
+					switch tc.mode {
+					case "identity_mismatch":
+						sf, serr := os.OpenFile(otherPath, os.O_WRONLY, 0)
+						if serr != nil {
+							return nil, serr
+						}
+						closeSpy = &spyTempFile{File: sf}
+						return closeSpy, nil
+					case "seek_fail":
+						sf, serr := os.OpenFile(p, os.O_WRONLY, 0)
+						if serr != nil {
+							return nil, serr
+						}
+						closeSpy = &spyTempFile{File: sf, seekErr: errors.New("seek committed fail")}
+						return closeSpy, nil
+					default:
+						return nil, errors.New("reopen committed fail")
+					}
+				}
+
+				sink := quarantinereplay.NewJSONWriterSink(w)
+				err = sink.ExportTraces(t.Context(), makeTraces("commit-reopen"))
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("ExportTraces() = %v, want %q", err, tc.wantErr)
+				}
+				if strings.Contains(err.Error(), "rollback") {
+					t.Fatalf("ExportTraces() = %v, unexpected rollback error", err)
+				}
+				if (tc.mode == "identity_mismatch" || tc.mode == "seek_fail") && (closeSpy == nil || closeSpy.closeCalls != 1) {
+					t.Fatalf("expected reopened handle closed once, closeSpy=%v", closeSpy)
+				}
+				if cerr := w.Close(); cerr != nil {
+					t.Fatalf("Close() = %v, want nil", cerr)
+				}
+			})
+		}
+	})
+
+	t.Run("staging_create_temp_error_and_samefile_mismatch_fall_back_in_place", func(t *testing.T) {
+		t.Run("create_temp_error", func(t *testing.T) {
+			dir := t.TempDir()
+			outPath := filepath.Join(dir, "out.jsonl")
+			if err := os.WriteFile(outPath, []byte("older-much-longer-contents\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := newDeferredTruncateFile(origFile)
+			t.Cleanup(func() { _ = w.Close() })
+
+			origCreate := createTempOutput
+			t.Cleanup(func() { createTempOutput = origCreate })
+			createTempOutput = func(string, string) (outputFile, error) {
+				return nil, errors.New("create temp unavailable")
+			}
+
+			if _, err := w.Write([]byte("short\n")); err != nil {
+				t.Fatalf("Write() = %v, want nil fallback", err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("Close() = %v, want nil", err)
+			}
+			got, err := os.ReadFile(outPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := "short\n"; string(got) != want {
+				t.Fatalf("out.jsonl = %q, want %q", got, want)
+			}
+		})
+
+		t.Run("samefile_mismatch_skips_staging", func(t *testing.T) {
+			dir := t.TempDir()
+			outPath := filepath.Join(dir, "out.jsonl")
+			if err := os.WriteFile(outPath, []byte("old-1\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := newDeferredTruncateFile(origFile)
+			t.Cleanup(func() { _ = w.Close() })
+
+			// Point w.name at a distinct existing file so os.SameFile(fi, lfi)
+			// is false without removing an open handle (portable on Windows).
+			otherPath := filepath.Join(dir, "other.jsonl")
+			const untouched = "other-file-must-stay\n"
+			if err := os.WriteFile(otherPath, []byte(untouched), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			w.name = otherPath
+
+			origCreate := createTempOutput
+			t.Cleanup(func() { createTempOutput = origCreate })
+			createCalled := false
+			createTempOutput = func(d, pattern string) (outputFile, error) {
+				createCalled = true
+				return os.CreateTemp(d, pattern)
+			}
+
+			if _, err := w.Write([]byte("to-orig-fd\n")); err != nil {
+				t.Fatalf("Write() = %v, want nil", err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("Close() = %v, want nil", err)
+			}
+			if createCalled {
+				t.Fatal("createTempOutput called despite os.SameFile mismatch")
+			}
+			gotOther, err := os.ReadFile(otherPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotOther) != untouched {
+				t.Fatalf("other file = %q, want %q", gotOther, untouched)
+			}
+			gotOrig, err := os.ReadFile(outPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := "to-orig-fd\n"; string(gotOrig) != want {
+				t.Fatalf("out.jsonl = %q, want %q", gotOrig, want)
+			}
+		})
+	})
+}
+
+type spyTempFile struct {
+	*os.File
+	chmodErr   error
+	syncErr    error
+	closeErr   error
+	seekErr    error
+	syncCalls  int
+	closeCalls int
+}
+
+func (f *spyTempFile) Chmod(mode fs.FileMode) error {
+	if f.chmodErr != nil {
+		return f.chmodErr
+	}
+	return f.File.Chmod(mode)
+}
+
+func (f *spyTempFile) Sync() error {
+	f.syncCalls++
+	if f.syncErr != nil {
+		return f.syncErr
+	}
+	return f.File.Sync()
+}
+
+func (f *spyTempFile) Seek(offset int64, whence int) (int64, error) {
+	if f.seekErr != nil {
+		return 0, f.seekErr
+	}
+	return f.File.Seek(offset, whence)
+}
+
+func (f *spyTempFile) Close() error {
+	f.closeCalls++
+	err := f.File.Close()
+	if f.closeErr != nil {
+		return f.closeErr
+	}
+	return err
 }
