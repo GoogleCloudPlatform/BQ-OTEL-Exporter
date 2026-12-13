@@ -19,8 +19,12 @@
  * input_tokens_include_cached is TRUE (or NULL), cached read tokens are
  * subtracted before billing uncached input (clamped at zero so malformed spans
  * cannot yield negative spend and cached tokens are never double-billed); when
- * FALSE, total_input_tokens is billed as uncached. QUALIFY ROW_NUMBER()
- * prevents duplicate pricing rows from fanning out rows.
+ * FALSE, total_input_tokens is billed as uncached. No separate cache-write
+ * rate is applied: any total_cache_creation_input_tokens counted in
+ * total_input_tokens are billed at input_usd_per_1m_tokens since only
+ * total_cache_read_input_tokens are subtracted, while
+ * total_cache_creation_input_tokens is kept in the mart for inspection.
+ * QUALIFY ROW_NUMBER() prevents duplicate pricing rows from fanning out rows.
  *
  * Refresh: the view computes every row of an hour from the spans of that hour
  * alone (the token-parent window is partitioned by usage_hour), so an
@@ -29,6 +33,21 @@
  * in one transaction. A rerun is idempotent and a failed run leaves the table
  * unchanged. A first or full-refresh run uses the Unix epoch as window_start and
  * therefore rebuilds every hour.
+ *
+ * Warning: even if protected: true is added to this mart's config (forcing it
+ * onto its incremental path on --full-refresh), running
+ * `dataform run --tags otel_marts --full-refresh` still rebuilds the
+ * unprotected shared stg_run_window with
+ * window_start = TIMESTAMP('1970-01-01 00:00:00+00'), so its incremental
+ * DELETE (usage_hour >= window_start) removes every hour since 1970 and only
+ * re-inserts hours still present in v_gen_ai_model_costs.
+ * Schema upgrades on a protected: true table (whose schema --full-refresh does
+ * not alter) or that must preserve expired history should add columns in place
+ * (ALTER TABLE ... ADD COLUMN IF NOT EXISTS) followed by a normal incremental
+ * run; any targeted --vars=run_timestamp=... backfill must keep the resulting
+ * window_start (after subtracting the lookback) and the entire first UTC date
+ * DATE(window_start) (deleted by m_gen_ai_sessions_daily) fully inside raw
+ * retention.
  *
  * Spans that arrive more than 3 hours after the end of their hour are not
  * picked up until a full refresh. Percentiles are per hour, model and agent;
