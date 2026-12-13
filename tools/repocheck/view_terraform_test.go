@@ -314,7 +314,7 @@ func isShellEnvAssign(word string) bool {
 		c := k[i]
 		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
 		isDigit := c >= '0' && c <= '9'
-		if !isLetter && !(i > 0 && isDigit) {
+		if !isLetter && (i == 0 || !isDigit) {
 			return false
 		}
 	}
