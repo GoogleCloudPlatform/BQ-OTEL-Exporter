@@ -3854,23 +3854,31 @@ func dfxValidateDocs(files dashFileSet) []string {
 		"`estimated_input_cost_usd`", "`estimated_cached_input_cost_usd`", "`estimated_output_cost_usd`", "`estimated_total_cost_usd`",
 		"are `NULL` rather than coerced to `0`",
 		"or falling back to an earlier valid revision",
-		"Editing historical pricing rows in `dim_gen_ai_model_pricing` therefore updates only those recent hours until you run a full refresh",
+		"Editing historical pricing rows in `dim_gen_ai_model_pricing` therefore updates only those recent hours on a normal run.",
+		"To reprice older hours still inside raw span retention without running a destructive `--full-refresh`, run the full `otel_marts` DAG with `vars.run_timestamp` set to the target start hour plus the 3-hour lookback",
+		"Because `stg_run_window` sets only `window_start` with no `window_end` upper bound, every mart recomputes `[window_start, now)` from raw spans; run the full `otel_marts` tag rather than `m_gen_ai_model_costs_hourly` alone so `m_gen_ai_agent_trajectory` commits `stg_run_window.is_committed = TRUE`",
+		"Confirm `stg_run_window` has no older uncommitted `is_committed = FALSE` row, and keep both `window_start` and the entire first UTC date `DATE(window_start)` (deleted by `m_gen_ai_sessions_daily`) inside raw retention",
 		"applies no separate cache-write rate for `total_cache_creation_input_tokens`",
 		"any `total_cache_creation_input_tokens` counted in `total_input_tokens` are billed at the normal `input_usd_per_1m_tokens` rate because only `total_cache_read_input_tokens` are subtracted",
+		"Because an incremental run deletes and re-inserts the active window without altering the existing table schema, existing unprotected deployments upgrading `m_gen_ai_model_costs_hourly` should run `dataform run --tags otel_marts --full-refresh` once",
 		"protecting the cost mart alone with `protected: true` does not preserve expired history on a tagged full refresh",
 		"protected cost tables must add the four nullable `NUMERIC` columns in place with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` regardless of raw retention",
 		"`dataform run --tags otel_marts --full-refresh` still rebuilds the unprotected shared `stg_run_window` with `window_start = 1970-01-01 00:00:00+00`",
 		"deletes every hour since that cutoff and only re-inserts hours still present in the raw source",
-		"when the resulting `window_start` (after subtracting the lookback) and, because `otel_marts` also runs `m_gen_ai_sessions_daily`, the entire first UTC date `DATE(window_start)` sit fully inside raw retention",
+		"Apply the raw retention check to every post-migration run (including the first ordinary incremental run after the schema upgrade as well as any targeted `--vars=run_timestamp=...` or widened-lookback re-run): first confirm `stg_run_window` has no uncommitted `is_committed = FALSE` row from a prior failed run or failed full refresh (which widens `window_start` via `prev_window_start`, potentially back to `1970-01-01`), and keep both the resulting `window_start` (after subtracting the lookback) and, because `otel_marts` also runs `m_gen_ai_sessions_daily`, the entire first UTC date `DATE(window_start)` fully inside raw retention.",
+		"Because `m_gen_ai_sessions_daily` deletes and recomputes whole UTC dates from `00:00 UTC`, during the first 3 hours of a UTC day (`00:00..02:59 UTC`) an ordinary incremental run (such as `02:05 UTC`, which sets `window_start` to `23:00 UTC` of the previous UTC day `D-1`) wipes `D-1` sessions whose spans sat in expired `00:00..01:59 UTC` raw hourly partitions under 1-day (`24h`) retention; keeping `DATE(window_start)` intact through `02:59 UTC` (plus DAG execution time) requires more than 26 hours of raw span retention (`spans_partition_expiration_days >= 2`).",
 		"protecting a mart alone does not preserve expired history during `dataform run --tags otel_marts --full-refresh`",
 		"causing `stg_spans_dedup` and the three trace aggregate marts (`m_gen_ai_model_costs_hourly`, `m_mcp_tool_usage_hourly`, `m_gen_ai_sessions_daily`) to delete every row (spans, hours, or UTC dates) since that cutoff and only re-insert rows still present in the raw source",
 		"For `m_gen_ai_agent_trajectory`, its incremental `DELETE` is scoped to `touched_traces` still present in `stg_spans_dedup`, so fully expired traces absent from `stg_spans_dedup` are not deleted, while traces still in `stg_spans_dedup` are rewritten (dropping expired spans of straddling traces).",
 		"For the opt-in log rollup (disabled by default), running `dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true --full-refresh` likewise rebuilds the unprotected `stg_logs_run_window` with `window_start = 1970-01-01 00:00:00+00`, so `m_otel_log_volume_rollup` deletes every hour (`usage_hour >= window_start`) since that cutoff and only re-inserts hours still present in raw `otel_logs`, even if `protected: true` is set.",
-		"keep the resulting `window_start` (after subtracting the lookback) and, for `otel_marts`, the entire first UTC date `DATE(window_start)` deleted by `m_gen_ai_sessions_daily` fully inside raw retention",
+		"Apply the raw retention check to every post-migration run (both that first ordinary incremental run and any targeted `--vars=run_timestamp=...` or widened-lookback re-run; see [When to run](#when-to-run)): verify `stg_run_window` has no uncommitted `is_committed = FALSE` row from an earlier failed run or failed full refresh, and keep both the resulting `window_start` (after subtracting the lookback) and, for `otel_marts`, the entire first UTC date `DATE(window_start)` deleted by `m_gen_ai_sessions_daily` fully inside raw retention",
+		"keeping `DATE(window_start)` intact through `02:59 UTC`, plus DAG execution time, requires more than 26 hours of raw retention, or `spans_partition_expiration_days >= 2`",
+		"incremental runs execute `DELETE` + `INSERT` within the existing table definition without changing schema, clustering, or partitioning",
+		"**Clustering changes** can be applied in place via `bq update --clustering_fields=col1,col2 project:dataset.table` or the BigQuery `tables.update` / `tables.patch` API (matching how Terraform updates raw-table clustering in `deploy/README.md`), preserving expired mart history, and updating the mart's SQLX `bigquery.clusterBy` config to match (existing rows can be reclustered with `UPDATE ... SET col = col WHERE true` if desired).",
+		"**Partitioning changes** (changing the partitioning column, granularity, or kind) cannot be applied in place or through `CREATE OR REPLACE TABLE` (so `--full-refresh` fails on an existing table with a different partitioning spec) and instead require creating a new table",
 		"ALTER TABLE ... ADD COLUMN IF NOT EXISTS",
 		"provider-agnostic",
 		"and `m_gen_ai_model_costs_hourly` appends the four `estimated_*_cost_usd` columns",
-		"existing unprotected deployments upgrading `m_gen_ai_model_costs_hourly` should run `dataform run --tags otel_marts --full-refresh` once",
 		"npm install -g @dataform/cli", "dataform init-creds bigquery", "`.df-credentials.json`",
 		"`.gitignore` in this directory lists it", "dataform compile", "dataform run --tags " + dfxTag, "--full-refresh",
 		"## Refresh model and freshness", "### Lookback completeness bound", "### What the refresh does not promise",
@@ -3902,6 +3910,12 @@ func dfxValidateDocs(files dashFileSet) []string {
 	if lerr == nil && rerr == nil {
 		needles = append(needles, dfxLookbackNeedles(pkg, lookback, reach)...)
 	}
+	if lerr == nil {
+		needles = append(needles,
+			fmt.Sprintf("00:00..%02d:59 UTC", lookback-1),
+			fmt.Sprintf("more than %d hours", 24+lookback-1),
+		)
+	}
 	if derr == nil {
 		needles = append(needles, fmt.Sprintf("deeper than %d levels", depth))
 	}
@@ -3931,6 +3945,33 @@ func dfxValidateDocs(files dashFileSet) []string {
 			p.addf("%s still recommends an unqualified backfill to preserve expired history %q", dfxDoc, stale)
 		}
 	}
+	for _, stale := range []string{
+		"only inserts rows",
+	} {
+		if strings.Contains(squashed, stale) {
+			p.addf("%s still claims incremental runs only insert rows %q", dfxDoc, stale)
+		}
+	}
+	for _, stale := range []string{
+		"updates only those recent hours until you run a full refresh",
+		"Only use a targeted backfill",
+		"If you follow up with a targeted backfill",
+		"Other structural changes (partitioning or clustering) require recreating the table or a full refresh",
+		"SET OPTIONS (clustering_fields",
+	} {
+		if strings.Contains(squashed, stale) {
+			p.addf("%s still contains stale retention/repricing/structural-change wording %q", dfxDoc, stale)
+		}
+	}
+	for _, stale := range []string{
+		"03:59 UTC",
+		"28 hours",
+		"28h",
+	} {
+		if strings.Contains(squashed, stale) {
+			p.addf("%s still contains off-by-one UTC retention bound %q", dfxDoc, stale)
+		}
+	}
 	if rwText, ok := files[dfxFRunWindow]; ok {
 		dashNeedles(&p, dfxFRunWindow, dfxSquashSQLComments(rwText),
 			"stg_run_window is unprotected, so `dataform run --tags otel_marts --full-refresh` rebuilds it with window_start = TIMESTAMP('1970-01-01 00:00:00+00')",
@@ -3940,16 +3981,28 @@ func dfxValidateDocs(files dashFileSet) []string {
 	}
 	if mcText, ok := files[dfxFCosts]; ok {
 		mcComments := dfxSquashSQLComments(mcText)
-		dashNeedles(&p, dfxFCosts, mcComments,
+		mcNeedles := []string{
 			"No separate cache-write rate is applied: any total_cache_creation_input_tokens counted in total_input_tokens are billed at input_usd_per_1m_tokens since only total_cache_read_input_tokens are subtracted",
 			"even if protected: true is added to this mart's config",
 			"rebuilds the unprotected shared stg_run_window with window_start = TIMESTAMP('1970-01-01 00:00:00+00')",
 			"removes every hour since 1970 and only re-inserts hours still present in v_gen_ai_model_costs",
 			"Schema upgrades on a protected: true table (whose schema --full-refresh does not alter) or that must preserve expired history should add columns in place (ALTER TABLE ... ADD COLUMN IF NOT EXISTS) followed by a normal incremental run",
-			"any targeted --vars=run_timestamp=... backfill must keep the resulting window_start (after subtracting the lookback) and the entire first UTC date DATE(window_start) (deleted by m_gen_ai_sessions_daily) fully inside raw retention",
-		)
+			"Every post-migration run (including the first ordinary incremental run as well as any --vars=run_timestamp=... repricing or backfill re-run, which runs the full otel_marts DAG over [window_start, now) so m_gen_ai_agent_trajectory commits stg_run_window.is_committed = TRUE) must confirm stg_run_window has no uncommitted is_committed = FALSE row and keep the resulting window_start (after subtracting the lookback) and the entire first UTC date DATE(window_start) (deleted by m_gen_ai_sessions_daily) fully inside raw retention (more than 26h / spans_partition_expiration_days >= 2 so a 02:05 UTC run during 00:00..02:59 UTC reading 23:00 UTC does not wipe D-1 sessions from expired 00:00..01:59 UTC raw partitions).",
+		}
+		if lerr == nil {
+			mcNeedles = append(mcNeedles,
+				fmt.Sprintf("00:00..%02d:59 UTC", lookback-1),
+				fmt.Sprintf("more than %dh", 24+lookback-1),
+			)
+		}
+		dashNeedles(&p, dfxFCosts, mcComments, mcNeedles...)
 		if strings.Contains(mcComments, "(or use a targeted --vars=run_timestamp=... backfill)") {
 			p.addf("%s still recommends an unqualified backfill to preserve expired history", dfxFCosts)
+		}
+		for _, stale := range []string{"03:59 UTC", "28h"} {
+			if strings.Contains(mcComments, stale) {
+				p.addf("%s still contains off-by-one UTC retention bound %q", dfxFCosts, stale)
+			}
 		}
 	}
 	if lerr == nil {
@@ -4106,6 +4159,30 @@ func dfxDropLine(marker string) func(string) (string, error) {
 			}
 		}
 		return "", fmt.Errorf("no line contains %q", marker)
+	}
+}
+
+// dfxReplaceProse replaces the first occurrence of phrase even when wrapped
+// across spaces, newlines, or SQL comment prefixes ("--" or "*").
+func dfxReplaceProse(phrase, repl string) func(string) (string, error) {
+	words := strings.Fields(phrase)
+	if len(words) == 0 {
+		return func(string) (string, error) {
+			return "", fmt.Errorf("empty prose phrase")
+		}
+	}
+	parts := make([]string, len(words))
+	for i, w := range words {
+		parts[i] = regexp.QuoteMeta(w)
+	}
+	const sep = `(?:[ \t]*\r?\n[ \t]*(?:--|\*[ \t]?)?[ \t]*|[ \t]+)`
+	re := regexp.MustCompile(strings.Join(parts, sep))
+	return func(s string) (string, error) {
+		loc := re.FindStringIndex(s)
+		if loc == nil {
+			return "", fmt.Errorf("the file does not contain prose %q", phrase)
+		}
+		return s[:loc[0]] + repl + s[loc[1]:], nil
 	}
 }
 
@@ -4579,7 +4656,17 @@ var dfxMutations = []dfxMutation{
 	{area: "docs", name: "pricing_no_fallback_contract_removed", file: dfxDoc,
 		edit: dashReplaceFirst("or falling\nback to an earlier valid revision", "and fall back to an earlier revision"), want: "lacks \"or falling back to an earlier valid revision\""},
 	{area: "docs", name: "pricing_historical_edit_lookback_caveat_removed", file: dfxDoc,
-		edit: dashReplaceFirst("Editing historical pricing rows in `dim_gen_ai_model_pricing` therefore updates\nonly those recent hours until you run a full refresh", "Editing historical pricing rows updates all hours automatically"), want: "Editing historical pricing rows in `dim_gen_ai_model_pricing` therefore updates only those recent hours until you run a full refresh"},
+		edit: dfxReplaceProse("Editing historical pricing rows in `dim_gen_ai_model_pricing` therefore updates only those recent hours on a normal run.", "Editing historical pricing rows updates all hours automatically."), want: "Editing historical pricing rows in `dim_gen_ai_model_pricing` therefore updates only those recent hours on a normal run."},
+	{area: "docs", name: "pricing_repricing_run_timestamp_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("To reprice older hours still inside raw span retention without running a destructive `--full-refresh`", "To reprice older hours, run a full refresh instead of a destructive `--full-refresh`"), want: "To reprice older hours still inside raw span retention without running a destructive `--full-refresh`, run the full `otel_marts` DAG with `vars.run_timestamp` set to the target start hour plus the 3-hour lookback"},
+	{area: "docs", name: "pricing_repricing_unbounded_window_caveat_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("with no `window_end` upper bound", "over only the chosen hour"), want: "Because `stg_run_window` sets only `window_start` with no `window_end` upper bound, every mart recomputes `[window_start, now)` from raw spans; run the full `otel_marts` tag rather than `m_gen_ai_model_costs_hourly` alone so `m_gen_ai_agent_trajectory` commits `stg_run_window.is_committed = TRUE`"},
+	{area: "docs", name: "pricing_repricing_commit_dag_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("run the full `otel_marts` tag rather than `m_gen_ai_model_costs_hourly` alone", "run `m_gen_ai_model_costs_hourly` alone"), want: "Because `stg_run_window` sets only `window_start` with no `window_end` upper bound, every mart recomputes `[window_start, now)` from raw spans; run the full `otel_marts` tag rather than `m_gen_ai_model_costs_hourly` alone so `m_gen_ai_agent_trajectory` commits `stg_run_window.is_committed = TRUE`"},
+	{area: "docs", name: "pricing_repricing_retention_caveat_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("and keep both `window_start` and the entire first UTC date", "and ignore raw retention for"), want: "Confirm `stg_run_window` has no older uncommitted `is_committed = FALSE` row, and keep both `window_start` and the entire first UTC date `DATE(window_start)` (deleted by `m_gen_ai_sessions_daily`) inside raw retention"},
+	{area: "docs", name: "pricing_stale_until_full_refresh_reintroduced", file: dfxDoc,
+		edit: dfxReplaceProse("updates only those recent hours on a normal run.", "updates only those recent hours until you run a full refresh."), want: "still contains stale retention/repricing/structural-change wording"},
 	{area: "docs", name: "pointing_dashboards_omits_usd_columns", file: dfxDoc,
 		edit: dashReplaceFirst("and `m_gen_ai_model_costs_hourly` appends the four\n`estimated_*_cost_usd` columns", "and every mart has the exact same column count"), want: "and `m_gen_ai_model_costs_hourly` appends the four `estimated_*_cost_usd` columns"},
 	{area: "docs", name: "type_documented_wrongly", file: dfxDoc,
@@ -4631,37 +4718,179 @@ var dfxMutations = []dfxMutation{
 	{area: "docs", name: "cache_creation_stale_excluded_paragraph", file: dfxDoc,
 		edit: dashReplaceFirst("The mart applies no separate cache-write rate: any\n`total_cache_creation_input_tokens` counted in `total_input_tokens` are billed\nat the normal `input_usd_per_1m_tokens` rate because only\n`total_cache_read_input_tokens` are subtracted, and\n`total_cache_creation_input_tokens` is kept in the mart for inspection", "`total_cache_creation_input_tokens` is excluded from\n`estimated_total_cost_usd` and kept in the mart for inspection"), want: "still contains stale cache-creation exclusion wording"},
 	{area: "docs", name: "full_refresh_protected_false_refusal_claim", file: dfxDoc,
-		edit: dashReplaceFirst("Adding `protected: true`\nto a mart's `config` block prevents Dataform from dropping and recreating that\ntable on `--full-refresh`", "To keep long-term history\nin a mart, add `protected: true` to its `config` block; Dataform then refuses\nto full-refresh it"), want: "still contains inaccurate protected: true refusal claim"},
+		edit: dfxReplaceProse("Adding `protected: true` to a mart's `config` block prevents Dataform from dropping and recreating that table on `--full-refresh`", "To keep long-term history in a mart, add `protected: true` to its `config` block; Dataform then refuses to full-refresh it"), want: "still contains inaccurate protected: true refusal claim"},
 	{area: "docs", name: "upgrade_protected_false_refusal_claim", file: dfxDoc,
-		edit: dashReplaceFirst("protecting the cost mart alone with `protected: true` does not\npreserve expired history on a tagged full refresh", "is refused if `protected: true` is set"), want: "still contains inaccurate protected: true refusal claim"},
+		edit: dfxReplaceProse("protecting the cost mart alone with `protected: true` does not preserve expired history on a tagged full refresh", "is refused if `protected: true` is set"), want: "still contains inaccurate protected: true refusal claim"},
 	{area: "docs", name: "upgrade_full_refresh_shared_window_warning_removed", file: dfxDoc,
-		edit: dashReplaceFirst("protecting the cost mart alone with `protected: true` does not\npreserve expired history on a tagged full refresh", "setting `protected: true` avoids a full refresh"), want: "lacks \"protecting the cost mart alone with `protected: true` does not preserve expired history on a tagged full refresh\""},
+		edit: dfxReplaceProse("protecting the cost mart alone with `protected: true` does not preserve expired history on a tagged full refresh", "setting `protected: true` avoids a full refresh"), want: "lacks \"protecting the cost mart alone with `protected: true` does not preserve expired history on a tagged full refresh\""},
 	{area: "docs", name: "run_window_full_refresh_comment_removed", file: dfxFRunWindow,
-		edit: dashReplaceFirst("stg_run_window is\n-- unprotected", "stg_run_window is\n-- incremental"), want: "lacks \"stg_run_window is unprotected"},
+		edit: dfxReplaceProse("stg_run_window is unprotected", "stg_run_window is incremental"), want: "lacks \"stg_run_window is unprotected"},
 	{area: "docs", name: "run_window_trajectory_scope_omitted", file: dfxFRunWindow,
-		edit: dashReplaceFirst("For m_gen_ai_agent_trajectory, its incremental DELETE is\n-- scoped to touched_traces still present in stg_spans_dedup", "Every trace mart\n-- deletes every row since 1970-01-01"), want: "lacks \"For m_gen_ai_agent_trajectory, its incremental DELETE is scoped to touched_traces still present in stg_spans_dedup"},
+		edit: dfxReplaceProse("For m_gen_ai_agent_trajectory, its incremental DELETE is scoped to touched_traces still present in stg_spans_dedup", "Every trace mart deletes every row since 1970-01-01"), want: "lacks \"For m_gen_ai_agent_trajectory, its incremental DELETE is scoped to touched_traces still present in stg_spans_dedup"},
 	{area: "docs", name: "costs_mart_cache_write_comment_removed", file: dfxFCosts,
-		edit: dashReplaceFirst("No separate cache-write\n * rate is applied:", "Cache-creation tokens\n * are excluded:"), want: "lacks \"No separate cache-write rate is applied"},
+		edit: dfxReplaceProse("No separate cache-write rate is applied:", "Cache-creation tokens are excluded:"), want: "lacks \"No separate cache-write rate is applied"},
 	{area: "docs", name: "costs_mart_full_refresh_comment_removed", file: dfxFCosts,
-		edit: dashReplaceFirst("rebuilds the\n * unprotected shared stg_run_window", "rebuilds the\n * mart"), want: "lacks \"rebuilds the unprotected shared stg_run_window"},
+		edit: dfxReplaceProse("rebuilds the unprotected shared stg_run_window", "rebuilds the mart"), want: "lacks \"rebuilds the unprotected shared stg_run_window"},
+	{area: "docs", name: "upgrade_only_inserts_rows_reintroduced", file: dfxDoc,
+		edit: dfxReplaceProse("deletes and re-inserts the active window without altering the existing table schema", "only inserts rows"), want: "still claims incremental runs only insert rows"},
 	{area: "docs", name: "upgrade_protected_schema_guidance_removed", file: dfxDoc,
-		edit: dashReplaceFirst("protected cost tables must add the four nullable\n`NUMERIC` columns in place with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`\nregardless of raw retention", "protected cost\ntables gain the columns on full refresh"), want: "lacks \"protected cost tables must add the four nullable `NUMERIC` columns in place with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` regardless of raw retention\""},
+		edit: dfxReplaceProse("protected cost tables must add the four nullable `NUMERIC` columns in place with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` regardless of raw retention", "protected cost tables gain the columns on full refresh"), want: "lacks \"protected cost tables must add the four nullable `NUMERIC` columns in place with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` regardless of raw retention\""},
 	{area: "docs", name: "upgrade_backfill_unqualified_reintroduced", file: dfxDoc,
-		edit: dashReplaceFirst("run a normal incremental\nrun (historical rows keep `NULL` costs).", "run a normal incremental\nrun (or the targeted backfill in [When to run](#when-to-run))."), want: "still recommends an unqualified backfill to preserve expired history"},
-	{area: "docs", name: "upgrade_backfill_session_date_omitted", file: dfxDoc,
-		edit: dashReplaceFirst("and, because `otel_marts` also runs\n`m_gen_ai_sessions_daily`, the entire first UTC date `DATE(window_start)` sit\nfully inside raw retention", "sits inside raw retention"), want: "lacks \"when the resulting `window_start` (after subtracting the lookback) and, because `otel_marts` also runs `m_gen_ai_sessions_daily`, the entire first UTC date `DATE(window_start)` sit fully inside raw retention\""},
+		edit: dfxReplaceProse("run (historical rows keep `NULL` costs).", "run (or the targeted backfill in [When to run](#when-to-run))."), want: "still recommends an unqualified backfill to preserve expired history"},
+	{area: "docs", name: "upgrade_ordinary_run_retention_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("Apply the raw retention check to every post-migration run (including the first ordinary incremental run after the schema upgrade", "Apply the raw retention check only to targeted backfills after the schema upgrade"), want: "lacks \"Apply the raw retention check to every post-migration run (including the first ordinary incremental run after the schema upgrade"},
+	{area: "docs", name: "upgrade_ordinary_run_26h_example_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("keeping `DATE(window_start)` intact through `02:59 UTC` (plus DAG execution time) requires more than 26 hours of raw span retention", "keeping `DATE(window_start)` intact through `02:59 UTC` requires 24 hours of raw span retention"), want: "requires more than 26 hours of raw span retention"},
+	{area: "docs", name: "upgrade_off_by_one_retention_bound_reintroduced", file: dfxDoc,
+		edit: dfxReplaceProse("keeping `DATE(window_start)` intact through `02:59 UTC` (plus DAG execution time) requires more than 26 hours of raw span retention", "keeping `DATE(window_start)` intact through `03:59 UTC` requires at least 28 hours of raw span retention"), want: "still contains off-by-one UTC retention bound"},
 	{area: "docs", name: "full_refresh_log_rollup_var_omitted", file: dfxDoc,
-		edit: dashReplaceFirst("`dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true --full-refresh`", "`dataform run --tags otel_log_marts --full-refresh`"), want: "lacks \"For the opt-in log rollup (disabled by default), running `dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true --full-refresh`"},
+		edit: dfxReplaceProse("`dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true --full-refresh`", "`dataform run --tags otel_log_marts --full-refresh`"), want: "lacks \"For the opt-in log rollup (disabled by default), running `dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true --full-refresh`"},
 	{area: "docs", name: "full_refresh_backfill_unqualified_reintroduced", file: dfxDoc,
-		edit: dashReplaceFirst("followed by a normal incremental run. If you follow up with a targeted backfill", "followed by a normal incremental run (or run a targeted backfill). If you follow up with a targeted backfill"), want: "still recommends an unqualified backfill to preserve expired history"},
-	{area: "docs", name: "full_refresh_backfill_session_date_omitted", file: dfxDoc,
-		edit: dashReplaceFirst("and, for `otel_marts`, the entire first UTC date\n`DATE(window_start)` deleted by `m_gen_ai_sessions_daily` fully inside raw\nretention", "inside raw retention"), want: "lacks \"keep the resulting `window_start` (after subtracting the lookback) and, for `otel_marts`, the entire first UTC date `DATE(window_start)` deleted by `m_gen_ai_sessions_daily` fully inside raw retention\""},
+		edit: dfxReplaceProse("followed by a normal incremental run. Apply the raw retention check", "followed by a normal incremental run (or run a targeted backfill). Apply the raw retention check"), want: "still recommends an unqualified backfill to preserve expired history"},
+	{area: "docs", name: "full_refresh_ordinary_run_retention_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("Apply the raw retention check to every post-migration run (both that first ordinary incremental run and any targeted", "Apply the raw retention check to any targeted"), want: "lacks \"Apply the raw retention check to every post-migration run (both that first ordinary incremental run"},
+	{area: "docs", name: "full_refresh_ordinary_run_26h_example_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("keeping `DATE(window_start)` intact through `02:59 UTC`, plus DAG execution time, requires more than 26 hours of raw retention, or `spans_partition_expiration_days >= 2`", "keeping `DATE(window_start)` intact through `02:59 UTC` requires 24 hours of raw retention, or `spans_partition_expiration_days >= 1`"), want: "keeping `DATE(window_start)` intact through `02:59 UTC`, plus DAG execution time, requires more than 26 hours of raw retention"},
+	{area: "docs", name: "full_refresh_clustering_in_place_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("**Clustering changes** can be applied in place via `bq update --clustering_fields=col1,col2 project:dataset.table` or the BigQuery `tables.update` / `tables.patch` API", "**Clustering changes** require `--full-refresh`"), want: "lacks \"**Clustering changes** can be applied in place via `bq update --clustering_fields=col1,col2 project:dataset.table`"},
+	{area: "docs", name: "full_refresh_invalid_alter_table_clustering_reintroduced", file: dfxDoc,
+		edit: dfxReplaceProse("`bq update --clustering_fields=col1,col2 project:dataset.table`", "`ALTER TABLE ... SET OPTIONS (clustering_fields = ...)`"), want: "still contains stale retention/repricing/structural-change wording"},
+	{area: "docs", name: "full_refresh_partitioning_new_table_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("**Partitioning changes** (changing the partitioning column, granularity, or kind)", "**Partitioning changes** can be updated in place ("), want: "lacks \"**Partitioning changes** (changing the partitioning column, granularity, or kind)"},
+	{area: "docs", name: "full_refresh_only_inserts_rows_reintroduced", file: dfxDoc,
+		edit: dfxReplaceProse("incremental runs execute `DELETE` + `INSERT` within the existing table definition", "incremental runs only inserts rows within the existing table definition"), want: "still claims incremental runs only insert rows"},
 	{area: "docs", name: "costs_mart_protected_schema_comment_removed", file: dfxFCosts,
-		edit: dashReplaceFirst("Schema upgrades on a protected: true table (whose schema --full-refresh does\n * not alter)", "Schema upgrades on a table (which --full-refresh alters)"), want: "lacks \"Schema upgrades on a protected: true table (whose schema --full-refresh does not alter)"},
+		edit: dfxReplaceProse("Schema upgrades on a protected: true table (whose schema --full-refresh does not alter)", "Schema upgrades on a table (which --full-refresh alters)"), want: "lacks \"Schema upgrades on a protected: true table (whose schema --full-refresh does not alter)"},
 	{area: "docs", name: "costs_mart_backfill_unqualified_reintroduced", file: dfxFCosts,
-		edit: dashReplaceFirst("followed by a normal incremental\n * run; any targeted --vars=run_timestamp=... backfill", "followed by a normal incremental\n * run (or use a targeted --vars=run_timestamp=... backfill); any targeted --vars=run_timestamp=... backfill"), want: "still recommends an unqualified backfill to preserve expired history"},
-	{area: "docs", name: "costs_mart_backfill_session_date_omitted", file: dfxFCosts,
-		edit: dashReplaceFirst("and the entire first UTC date\n * DATE(window_start) (deleted by m_gen_ai_sessions_daily) fully inside raw\n * retention", "inside raw retention"), want: "lacks \"any targeted --vars=run_timestamp=... backfill must keep the resulting window_start (after subtracting the lookback) and the entire first UTC date DATE(window_start) (deleted by m_gen_ai_sessions_daily) fully inside raw retention\""},
+		edit: dfxReplaceProse("followed by a normal incremental run.", "followed by a normal incremental run (or use a targeted --vars=run_timestamp=... backfill)."), want: "still recommends an unqualified backfill to preserve expired history"},
+	{area: "docs", name: "costs_mart_ordinary_run_retention_omitted", file: dfxFCosts,
+		edit: dfxReplaceProse("Every post-migration run (including the first ordinary incremental run", "Any targeted backfill (including"), want: "lacks \"Every post-migration run (including the first ordinary incremental run"},
+	{area: "docs", name: "costs_mart_26h_retention_comment_omitted", file: dfxFCosts,
+		edit: dfxReplaceProse("the entire first UTC date DATE(window_start) (deleted by m_gen_ai_sessions_daily) fully inside raw retention (more than 26h", "window_start fully inside raw retention (24h"), want: "lacks \"Every post-migration run (including the first ordinary incremental run"},
+	{area: "docs", name: "costs_mart_off_by_one_retention_bound_reintroduced", file: dfxFCosts,
+		edit: dfxReplaceProse("more than 26h / spans_partition_expiration_days >= 2 so a 02:05 UTC run during 00:00..02:59 UTC", "at least 28h / spans_partition_expiration_days >= 2 so a 02:05 UTC run during 00:00..03:59 UTC"), want: "still contains off-by-one UTC retention bound"},
+}
+
+// TestDataformMutationResistsCommentReflow verifies that aggressively wrapping
+// SQL comments (m_gen_ai_model_costs_hourly.sqlx, stg_run_window.sqlx) and
+// README prose paragraphs (deploy/dataform/README.md) keeps dfxValidateDocs
+// green while every docs mutation targeting those comments and paragraphs still
+// matches and fails closed.
+func TestDataformMutationResistsCommentReflow(t *testing.T) {
+	wrapWords := func(text, prefix string, width int) string {
+		words := strings.Fields(text)
+		if len(words) == 0 {
+			return prefix
+		}
+		var lines []string
+		cur := prefix + words[0]
+		for _, w := range words[1:] {
+			if len(cur)+1+len(w) > width {
+				lines = append(lines, cur)
+				cur = prefix + w
+			} else {
+				cur += " " + w
+			}
+		}
+		return strings.Join(append(lines, cur), "\n")
+	}
+
+	reflowSQLComments := func(src string, width int) string {
+		lines := strings.Split(src, "\n")
+		var out []string
+		for i := 0; i < len(lines); {
+			if strings.HasPrefix(lines[i], " * ") {
+				var words []string
+				for i < len(lines) && strings.HasPrefix(lines[i], " * ") {
+					words = append(words, strings.Fields(strings.TrimPrefix(lines[i], " * "))...)
+					i++
+				}
+				out = append(out, wrapWords(strings.Join(words, " "), " * ", width))
+				continue
+			}
+			if strings.HasPrefix(lines[i], "-- ") {
+				var words []string
+				for i < len(lines) && strings.HasPrefix(lines[i], "-- ") {
+					words = append(words, strings.Fields(strings.TrimPrefix(lines[i], "-- "))...)
+					i++
+				}
+				out = append(out, wrapWords(strings.Join(words, " "), "-- ", width))
+				continue
+			}
+			out = append(out, lines[i])
+			i++
+		}
+		return strings.Join(out, "\n")
+	}
+
+	reflowMarkdownParagraphs := func(src string, anchors []string, width int) string {
+		out := src
+		for _, anchor := range anchors {
+			idx := strings.Index(out, anchor)
+			if idx < 0 {
+				t.Fatalf("reflow setup failed: missing anchor %q", anchor)
+			}
+			end := len(out) - idx
+			for _, sep := range []string{"\n\n", "\n- "} {
+				if pos := strings.Index(out[idx+1:], sep); pos >= 0 && pos+1 < end {
+					end = pos + 1
+				}
+			}
+			para := out[idx : idx+end]
+			out = out[:idx] + wrapWords(para, "", width) + out[idx+end:]
+		}
+		return out
+	}
+
+	files := dashLoadFileSet(t)
+	reflowed := files.clone()
+	reflowed[dfxFCosts] = reflowSQLComments(reflowed[dfxFCosts], 34)
+	reflowed[dfxFRunWindow] = reflowSQLComments(reflowed[dfxFRunWindow], 34)
+	reflowed[dfxDoc] = reflowMarkdownParagraphs(reflowed[dfxDoc], []string{
+		"**Editing historical pricing rows.**",
+		"**Upgrading an existing deployment.**",
+		"For schema upgrades that must keep long-term expired history",
+		"Other structural changes follow BigQuery table rules",
+		"- **Clustering changes**",
+		"- **Partitioning changes**",
+	}, 36)
+
+	if problems := dfxValidateDocs(reflowed); len(problems) > 0 {
+		t.Fatalf("reflowed docs unexpectedly failed dfxValidateDocs: %v", problems)
+	}
+
+	var tested int
+	for _, m := range dfxMutations {
+		if m.area != "docs" {
+			continue
+		}
+		if m.file != dfxFCosts && m.file != dfxFRunWindow &&
+			!strings.HasPrefix(m.name, "pricing_historical_") &&
+			!strings.HasPrefix(m.name, "pricing_repricing_") &&
+			!strings.HasPrefix(m.name, "pricing_stale_") &&
+			!strings.HasPrefix(m.name, "upgrade_") &&
+			!strings.HasPrefix(m.name, "full_refresh_") {
+			continue
+		}
+		tested++
+		t.Run(m.name, func(t *testing.T) {
+			broken := reflowed.clone()
+			mutated, err := m.edit(broken[m.file])
+			if err != nil {
+				t.Fatalf("mutation %s failed on reflowed %s: %v", m.name, m.file, err)
+			}
+			if mutated == broken[m.file] {
+				t.Fatalf("mutation %s was a no-op on reflowed %s", m.name, m.file)
+			}
+			broken[m.file] = mutated
+			if problems := dfxValidateDocs(broken); !containsText(problems, m.want) {
+				t.Fatalf("reflowed mutation %s did not report %q; got %v", m.name, m.want, problems)
+			}
+		})
+	}
+	if tested < 20 {
+		t.Fatalf("expected >= 20 reflowed docs mutations tested, got %d", tested)
+	}
 }
 
 // ---------------------------------------------------------------------------
