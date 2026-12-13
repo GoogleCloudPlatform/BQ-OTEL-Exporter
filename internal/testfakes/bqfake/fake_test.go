@@ -8803,3 +8803,299 @@ func TestAppendRowsEmitsUpdatedSchemaOnLiveSchemaEvolutionAndQueue(t *testing.T)
 		t.Fatalf("RowCount = %d, want 9", rows)
 	}
 }
+
+func TestAppendRowsMultiplexedTracksUpdatedSchemaPerTable(t *testing.T) {
+	srv := NewServer(t)
+	ctx := context.Background()
+
+	baseSchema := &storagepb.TableSchema{
+		Fields: []*storagepb.TableFieldSchema{
+			{Name: "event_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+			{Name: "message", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+		},
+	}
+	for _, tbl := range []string{"table_a", "table_b", "table_c"} {
+		if err := srv.SeedTable("proj", "ds", tbl, baseSchema); err != nil {
+			t.Fatalf("SeedTable(ds.%s): %v", tbl, err)
+		}
+	}
+	if err := srv.SeedTable("proj", "ds2", "table_a", baseSchema); err != nil {
+		t.Fatalf("SeedTable(ds2.table_a): %v", err)
+	}
+	md, err := descriptorFromTableSchema(baseSchema)
+	if err != nil {
+		t.Fatalf("descriptorFromTableSchema: %v", err)
+	}
+	writerDP := protodesc.ToDescriptorProto(md)
+
+	encodeRow := func(id string) []byte {
+		m := dynamicpb.NewMessage(md)
+		m.Set(md.Fields().ByName("event_id"), protoreflect.ValueOfString(id))
+		m.Set(md.Fields().ByName("message"), protoreflect.ValueOfString("payload-"+id))
+		b, err := proto.Marshal(m)
+		if err != nil {
+			t.Fatalf("proto.Marshal: %v", err)
+		}
+		return b
+	}
+
+	opts := append(srv.WriteClientOptions(), managedwriter.WithMultiplexing())
+	client, err := managedwriter.NewClient(ctx, "proj", opts...)
+	if err != nil {
+		t.Fatalf("managedwriter.NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	openStream := func(ds, tbl string) *managedwriter.ManagedStream {
+		ms, err := client.NewManagedStream(ctx,
+			managedwriter.WithDestinationTable(managedwriter.TableParentFromParts("proj", ds, tbl)),
+			managedwriter.WithType(managedwriter.DefaultStream),
+			managedwriter.WithSchemaDescriptor(writerDP),
+		)
+		if err != nil {
+			t.Fatalf("NewManagedStream(%s.%s): %v", ds, tbl, err)
+		}
+		t.Cleanup(func() { _ = ms.Close() })
+		return ms
+	}
+
+	appendOne := func(ms *managedwriter.ManagedStream, id string) *storagepb.AppendRowsResponse {
+		res, err := ms.AppendRows(ctx, [][]byte{encodeRow(id)})
+		if err != nil {
+			t.Fatalf("AppendRows(%s): %v", id, err)
+		}
+		full, err := res.FullResponse(ctx)
+		if err != nil {
+			t.Fatalf("FullResponse(%s): %v", id, err)
+		}
+		return full
+	}
+
+	stA := openStream("ds", "table_a")
+	stADs2 := openStream("ds2", "table_a")
+	stB := openStream("ds", "table_b")
+
+	// Initial writes bind proj.ds.table_a, proj.ds2.table_a, and proj.ds.table_b independently at v1.
+	if got := appendOne(stA, "a1").GetUpdatedSchema(); got != nil {
+		t.Fatalf("initial ds.table_a UpdatedSchema = %v, want nil", got)
+	}
+	if got := appendOne(stADs2, "a2_ds2").GetUpdatedSchema(); got != nil {
+		t.Fatalf("initial ds2.table_a UpdatedSchema = %v, want nil", got)
+	}
+	if got := appendOne(stB, "b1").GetUpdatedSchema(); got != nil {
+		t.Fatalf("initial table_b UpdatedSchema = %v, want nil", got)
+	}
+	if conns, _, _ := srv.Counts(); conns != 1 {
+		t.Fatalf("connections = %d, want 1 multiplexed connection", conns)
+	}
+
+	// Evolve ds.table_a twice (v1 -> v2 -> v3), ds2.table_a once (v1 -> v2),
+	// and ds.table_b once (v1 -> v2).
+	// Both ds2.table_a (same bare name "table_a") and ds.table_b have version 2 < 3.
+	withExtraCol := func(col string) *storagepb.TableSchema {
+		s := proto.CloneOf(baseSchema)
+		s.Fields = append(s.Fields, &storagepb.TableFieldSchema{
+			Name: col,
+			Type: storagepb.TableFieldSchema_STRING,
+			Mode: storagepb.TableFieldSchema_NULLABLE,
+		})
+		return s
+	}
+	schemaAv2 := withExtraCol("col_a2")
+	schemaAv3 := withExtraCol("col_a3")
+	schemaDs2Av2 := withExtraCol("col_ds2_a2")
+	schemaBv2 := withExtraCol("col_b2")
+	schemaCv2 := withExtraCol("col_c2")
+	schemaCv3 := withExtraCol("col_c3")
+
+	if err := srv.UpdateTableSchema("proj", "ds", "table_a", schemaAv2); err != nil {
+		t.Fatalf("UpdateTableSchema(ds.table_a, v2): %v", err)
+	}
+	if err := srv.UpdateTableSchema("proj", "ds", "table_a", schemaAv3); err != nil {
+		t.Fatalf("UpdateTableSchema(ds.table_a, v3): %v", err)
+	}
+	if err := srv.UpdateTableSchema("proj", "ds2", "table_a", schemaDs2Av2); err != nil {
+		t.Fatalf("UpdateTableSchema(ds2.table_a, v2): %v", err)
+	}
+	// ds.table_a sees v3; ds2.table_a must independently see its v2 (not collide on bare "table_a");
+	// ds.table_b (still v1) must NOT see a spurious update.
+	if got := appendOne(stA, "a2").GetUpdatedSchema(); !proto.Equal(got, schemaAv3) {
+		t.Fatalf("ds.table_a post-evolution UpdatedSchema = %v, want %v", got, schemaAv3)
+	}
+	if got := appendOne(stADs2, "a2_ds2_evol").GetUpdatedSchema(); !proto.Equal(got, schemaDs2Av2) {
+		t.Fatalf("ds2.table_a post-evolution UpdatedSchema = %v, want %v", got, schemaDs2Av2)
+	}
+	if got := appendOne(stB, "b2").GetUpdatedSchema(); got != nil {
+		t.Fatalf("table_b pre-evolution UpdatedSchema = %v, want nil", got)
+	}
+
+	// Now evolve table_b to v2 while ds.table_a is already at v3.
+	if err := srv.UpdateTableSchema("proj", "ds", "table_b", schemaBv2); err != nil {
+		t.Fatalf("UpdateTableSchema(table_b, v2): %v", err)
+	}
+	if got := appendOne(stB, "b3").GetUpdatedSchema(); !proto.Equal(got, schemaBv2) {
+		t.Fatalf("table_b post-evolution UpdatedSchema = %v, want %v", got, schemaBv2)
+	}
+	if got := appendOne(stB, "b4").GetUpdatedSchema(); got != nil {
+		t.Fatalf("table_b second post-evolution UpdatedSchema = %v, want nil", got)
+	}
+
+	// Evolve table_c (v1 -> v2 -> v3) before its first write on the same
+	// multiplexed connection; its first write binds v3 without a spurious update.
+	if err := srv.UpdateTableSchema("proj", "ds", "table_c", schemaCv2); err != nil {
+		t.Fatalf("UpdateTableSchema(table_c, v2): %v", err)
+	}
+	if err := srv.UpdateTableSchema("proj", "ds", "table_c", schemaCv3); err != nil {
+		t.Fatalf("UpdateTableSchema(table_c, v3): %v", err)
+	}
+	stC := openStream("ds", "table_c")
+	if got := appendOne(stC, "c1").GetUpdatedSchema(); got != nil {
+		t.Fatalf("initial table_c UpdatedSchema = %v, want nil", got)
+	}
+
+	if conns, _, _ := srv.Counts(); conns != 1 {
+		t.Fatalf("final connections = %d, want 1 multiplexed connection", conns)
+	}
+	if got := srv.UpdatedSchemaSentCount(CanonicalTableKey("proj", "ds", "table_a")); got != 1 {
+		t.Fatalf("ds.table_a UpdatedSchemaSentCount = %d, want 1", got)
+	}
+	if got := srv.UpdatedSchemaSentCount(CanonicalTableKey("proj", "ds2", "table_a")); got != 1 {
+		t.Fatalf("ds2.table_a UpdatedSchemaSentCount = %d, want 1", got)
+	}
+	if got := srv.UpdatedSchemaSentCount(CanonicalTableKey("proj", "ds", "table_b")); got != 1 {
+		t.Fatalf("table_b UpdatedSchemaSentCount = %d, want 1", got)
+	}
+	if got := srv.UpdatedSchemaSentCount(CanonicalTableKey("proj", "ds", "table_c")); got != 0 {
+		t.Fatalf("table_c UpdatedSchemaSentCount = %d, want 0", got)
+	}
+	// Bare table name sums across both datasets; empty string sums across all tables.
+	if got := srv.UpdatedSchemaSentCount("table_a"); got != 2 {
+		t.Fatalf("bare table_a UpdatedSchemaSentCount = %d, want 2", got)
+	}
+	if got := srv.UpdatedSchemaSentCount(""); got != 3 {
+		t.Fatalf("total UpdatedSchemaSentCount = %d, want 3", got)
+	}
+}
+
+func TestAppendRowsUpdateTableSchemaAndEnqueueUpdatedSchemaCoincide(t *testing.T) {
+	srv := NewServer(t)
+	ctx := context.Background()
+
+	baseSchema := &storagepb.TableSchema{
+		Fields: []*storagepb.TableFieldSchema{
+			{Name: "event_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+			{Name: "message", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+		},
+	}
+	if err := srv.SeedTable("proj", "ds", "events", baseSchema); err != nil {
+		t.Fatalf("SeedTable: %v", err)
+	}
+	md, err := descriptorFromTableSchema(baseSchema)
+	if err != nil {
+		t.Fatalf("descriptorFromTableSchema: %v", err)
+	}
+	writerDP := protodesc.ToDescriptorProto(md)
+
+	encodeRow := func(id string) []byte {
+		m := dynamicpb.NewMessage(md)
+		m.Set(md.Fields().ByName("event_id"), protoreflect.ValueOfString(id))
+		m.Set(md.Fields().ByName("message"), protoreflect.ValueOfString("payload-"+id))
+		b, err := proto.Marshal(m)
+		if err != nil {
+			t.Fatalf("proto.Marshal: %v", err)
+		}
+		return b
+	}
+
+	client, err := managedwriter.NewClient(ctx, "proj", srv.WriteClientOptions()...)
+	if err != nil {
+		t.Fatalf("managedwriter.NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	openStream := func() *managedwriter.ManagedStream {
+		ms, err := client.NewManagedStream(ctx,
+			managedwriter.WithDestinationTable(managedwriter.TableParentFromParts("proj", "ds", "events")),
+			managedwriter.WithType(managedwriter.DefaultStream),
+			managedwriter.WithSchemaDescriptor(writerDP),
+		)
+		if err != nil {
+			t.Fatalf("NewManagedStream: %v", err)
+		}
+		t.Cleanup(func() { _ = ms.Close() })
+		return ms
+	}
+	appendOne := func(ms *managedwriter.ManagedStream, id string) *storagepb.AppendRowsResponse {
+		res, err := ms.AppendRows(ctx, [][]byte{encodeRow(id)})
+		if err != nil {
+			t.Fatalf("AppendRows(%s): %v", id, err)
+		}
+		full, err := res.FullResponse(ctx)
+		if err != nil {
+			t.Fatalf("FullResponse(%s): %v", id, err)
+		}
+		return full
+	}
+
+	qualKey := CanonicalTableKey("proj", "ds", "events")
+	queuedSchema := proto.CloneOf(baseSchema)
+	queuedSchema.Fields = append(queuedSchema.Fields, &storagepb.TableFieldSchema{
+		Name: "queued_col",
+		Type: storagepb.TableFieldSchema_STRING,
+		Mode: storagepb.TableFieldSchema_NULLABLE,
+	})
+	evolvedV2 := proto.CloneOf(baseSchema)
+	evolvedV2.Fields = append(evolvedV2.Fields, &storagepb.TableFieldSchema{
+		Name: "live_v2_col",
+		Type: storagepb.TableFieldSchema_STRING,
+		Mode: storagepb.TableFieldSchema_NULLABLE,
+	})
+	evolvedV3 := proto.CloneOf(evolvedV2)
+	evolvedV3.Fields = append(evolvedV3.Fields, &storagepb.TableFieldSchema{
+		Name: "live_v3_col",
+		Type: storagepb.TableFieldSchema_INT64,
+		Mode: storagepb.TableFieldSchema_NULLABLE,
+	})
+
+	// Case A: initial (!bound) append with queued schema still binds the stream's
+	// starting version (v1) so a subsequent UpdateTableSchema(v2) is delivered.
+	stInit := openStream()
+	srv.EnqueueUpdatedSchema(qualKey, queuedSchema, 1)
+	if got := appendOne(stInit, "init-1").GetUpdatedSchema(); !proto.Equal(got, queuedSchema) {
+		t.Fatalf("initial queued UpdatedSchema = %v, want %v", got, queuedSchema)
+	}
+	if err := srv.UpdateTableSchema("proj", "ds", "events", evolvedV2); err != nil {
+		t.Fatalf("UpdateTableSchema(v2): %v", err)
+	}
+	if got := appendOne(stInit, "init-2").GetUpdatedSchema(); !proto.Equal(got, evolvedV2) {
+		t.Fatalf("post-init-queue UpdateTableSchema(v2) = %v, want %v", got, evolvedV2)
+	}
+	if got := appendOne(stInit, "init-3").GetUpdatedSchema(); got != nil {
+		t.Fatalf("post-v2 steady state UpdatedSchema = %v, want nil", got)
+	}
+
+	// Case B: already-bound stream where UpdateTableSchema(v3) and
+	// EnqueueUpdatedSchema coincide on the next append must deliver queued on
+	// that append and NOT lose v3 on the following append.
+	stBound := openStream()
+	if got := appendOne(stBound, "bound-1").GetUpdatedSchema(); got != nil {
+		t.Fatalf("bound-1 UpdatedSchema = %v, want nil", got)
+	}
+	if err := srv.UpdateTableSchema("proj", "ds", "events", evolvedV3); err != nil {
+		t.Fatalf("UpdateTableSchema(v3): %v", err)
+	}
+	srv.EnqueueUpdatedSchema(qualKey, queuedSchema, 1)
+
+	if got := appendOne(stBound, "bound-2").GetUpdatedSchema(); !proto.Equal(got, queuedSchema) {
+		t.Fatalf("coincident append UpdatedSchema = %v, want queued %v", got, queuedSchema)
+	}
+	if got := appendOne(stBound, "bound-3").GetUpdatedSchema(); !proto.Equal(got, evolvedV3) {
+		t.Fatalf("follow-up append UpdatedSchema = %v, want live %v (not dropped)", got, evolvedV3)
+	}
+	if got := appendOne(stBound, "bound-4").GetUpdatedSchema(); got != nil {
+		t.Fatalf("post-v3 steady state UpdatedSchema = %v, want nil", got)
+	}
+	if got := srv.UpdatedSchemaSentCount("events"); got != 4 {
+		t.Fatalf("bare UpdatedSchemaSentCount(events) = %d, want 4", got)
+	}
+}

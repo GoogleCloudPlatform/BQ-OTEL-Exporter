@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	stdhttp "net/http"
 	"os"
 	"path/filepath"
@@ -88,6 +89,7 @@ type analyticsLiveEnv struct {
 	now            time.Time
 	todayMidnight  time.Time
 	recentBase     time.Time
+	pricingBase    time.Time
 	svcPrimary     string
 	svcMidnight    string
 	svcEmptyUser   string
@@ -133,6 +135,7 @@ func newAnalyticsLiveEnv(ctx context.Context, t *testing.T, project, location st
 		now:           now,
 		todayMidnight: todayMidnight,
 		recentBase:    now.Add(-10 * time.Minute),
+		pricingBase:   now.Add(-10 * time.Minute).Truncate(time.Minute),
 		svcPrimary:    "it-analytics-primary-" + runID,
 		svcMidnight:   "it-analytics-midnight-" + runID,
 		svcEmptyUser:  "it-analytics-nouser-" + runID,
@@ -322,23 +325,26 @@ func analyticsSpanID(tag byte) pcommon.SpanID {
 }
 
 var (
-	analyticsTraceMain       = analyticsTraceID(0xa1)
-	analyticsSpanRoot        = analyticsSpanID(0xb1)
-	analyticsSpanSubagent    = analyticsSpanID(0xb2)
-	analyticsSpanToolErr     = analyticsSpanID(0xb3)
-	analyticsSpanChat        = analyticsSpanID(0xb4)
-	analyticsTracePrimaryErr = analyticsTraceID(0xa3)
-	analyticsTraceMCP        = analyticsTraceID(0xa2)
-	analyticsSpanMCPDual     = analyticsSpanID(0xc1)
-	analyticsSpanMCPServer   = analyticsSpanID(0xc2)
-	analyticsTraceMidD1      = analyticsTraceID(0xd1)
-	analyticsTraceMidD2a     = analyticsTraceID(0xd2)
-	analyticsTraceMidD2b     = analyticsTraceID(0xd3)
-	analyticsTraceMidD2c     = analyticsTraceID(0xd4)
-	analyticsTraceMidD2d     = analyticsTraceID(0xd5)
-	analyticsTraceEmptyUser  = analyticsTraceID(0xe1)
-	analyticsTraceQuarantine = analyticsTraceID(0xf1)
-	analyticsTraceInc        = analyticsTraceID(0xe2)
+	analyticsTraceMain         = analyticsTraceID(0xa1)
+	analyticsSpanRoot          = analyticsSpanID(0xb1)
+	analyticsSpanSubagent      = analyticsSpanID(0xb2)
+	analyticsSpanToolErr       = analyticsSpanID(0xb3)
+	analyticsSpanChat          = analyticsSpanID(0xb4)
+	analyticsTracePrimaryErr   = analyticsTraceID(0xa3)
+	analyticsTraceMCP          = analyticsTraceID(0xa2)
+	analyticsSpanMCPDual       = analyticsSpanID(0xc1)
+	analyticsSpanMCPServer     = analyticsSpanID(0xc2)
+	analyticsTraceMidD1        = analyticsTraceID(0xd1)
+	analyticsTraceMidD2a       = analyticsTraceID(0xd2)
+	analyticsTraceMidD2b       = analyticsTraceID(0xd3)
+	analyticsTraceMidD2c       = analyticsTraceID(0xd4)
+	analyticsTraceMidD2d       = analyticsTraceID(0xd5)
+	analyticsTraceEmptyUser    = analyticsTraceID(0xe1)
+	analyticsTraceQuarantine   = analyticsTraceID(0xf1)
+	analyticsTraceInc          = analyticsTraceID(0xe2)
+	analyticsTracePricingLarge = analyticsTraceID(0xe3)
+	analyticsTracePricingSmall = analyticsTraceID(0xe4)
+	analyticsTracePricingExcl  = analyticsTraceID(0xe5)
 )
 
 func (e *analyticsLiveEnv) buildBatch1Traces() ptrace.Traces {
@@ -536,7 +542,34 @@ func (e *analyticsLiveEnv) buildBatch1Traces() ptrace.Traces {
 	spEmpty.Attributes().PutInt("gen_ai.usage.input_tokens", 20)
 	spEmpty.Attributes().PutInt("gen_ai.usage.output_tokens", 10)
 
-	// 4. Over-limit span routed to otel_quarantine (66 > MaxAttributeCount=64).
+	// 4. Priced-model spans matching shipped dim_gen_ai_model_pricing placeholder
+	//    rows (inclusive cached-input subtraction, small model, and exclusive
+	//    cached-input mode). Omitting session_id / user.id keeps session and user
+	//    totals in v_gen_ai_sessions and Grafana panels unchanged.
+	addPricingSpan := func(trID pcommon.TraceID, spTag byte, off time.Duration, model, agent string, inTok, cacheReadTok, outTok int64) {
+		sp := ss.Spans().AppendEmpty()
+		sp.SetTraceID(trID)
+		sp.SetSpanID(analyticsSpanID(spTag))
+		sp.SetName("chat " + model)
+		sp.SetKind(ptrace.SpanKindClient)
+		sp.SetStartTimestamp(pcommon.NewTimestampFromTime(e.pricingBase.Add(off)))
+		sp.SetEndTimestamp(pcommon.NewTimestampFromTime(e.pricingBase.Add(off + 250*time.Millisecond)))
+		sp.Status().SetCode(ptrace.StatusCodeOk)
+		sp.Attributes().PutStr("gen_ai.operation.name", "chat")
+		sp.Attributes().PutStr("gen_ai.system", "gcp.vertex.agent")
+		sp.Attributes().PutStr("gen_ai.provider.name", "gcp.vertex_ai")
+		sp.Attributes().PutStr("gen_ai.request.model", model)
+		sp.Attributes().PutStr("gen_ai.response.model", model)
+		sp.Attributes().PutStr("gen_ai.agent.name", agent)
+		sp.Attributes().PutInt("gen_ai.usage.input_tokens", inTok)
+		sp.Attributes().PutInt("gen_ai.usage.cache_read_input_tokens", cacheReadTok)
+		sp.Attributes().PutInt("gen_ai.usage.output_tokens", outTok)
+	}
+	addPricingSpan(analyticsTracePricingLarge, 0xe3, 1*time.Second, "example-large-model", "pricing-inclusive", 1_000_000, 400_000, 200_000)
+	addPricingSpan(analyticsTracePricingSmall, 0xe4, 2*time.Second, "example-small-model", "pricing-small", 1_000_000, 0, 1_000_000)
+	addPricingSpan(analyticsTracePricingExcl, 0xe5, 3*time.Second, "example-exclusive-input-model", "pricing-exclusive", 500_000, 800_000, 100_000)
+
+	// 5. Over-limit span routed to otel_quarantine (66 > MaxAttributeCount=64).
 	rsQ := td.ResourceSpans().AppendEmpty()
 	rsQ.Resource().Attributes().PutStr("service.name", e.svcPrimary)
 	spQ := rsQ.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
@@ -728,7 +761,7 @@ func (e *analyticsLiveEnv) seedBatch1AndWait(ctx context.Context, t *testing.T, 
 
 	// Wait until streamed spans, logs, metrics, exemplars, and quarantine rows are visible.
 	e.waitForCount(ctx, t, "otel_spans_dedup batch1 count",
-		fmt.Sprintf("SELECT COUNT(*) FROM `%s.%s.otel_spans_dedup`", e.project, e.srcDataset), 13)
+		fmt.Sprintf("SELECT COUNT(*) FROM `%s.%s.otel_spans_dedup`", e.project, e.srcDataset), 16)
 	e.waitForCount(ctx, t, "otel_quarantine count",
 		fmt.Sprintf("SELECT COUNT(*) FROM `%s.%s.otel_quarantine`", e.project, e.srcDataset), 1)
 	e.waitForCount(ctx, t, "v_gen_ai_metric_exemplars count",
@@ -1349,7 +1382,7 @@ func (e *analyticsLiveEnv) ensureBatch2Seeded(ctx context.Context, t *testing.T,
 		t.Fatalf("ConsumeTraces batch2: %v", err)
 	}
 	e.waitForCount(ctx, t, "otel_spans_dedup batch2 count",
-		fmt.Sprintf("SELECT COUNT(*) FROM `%s.%s.otel_spans_dedup`", e.project, e.srcDataset), 14)
+		fmt.Sprintf("SELECT COUNT(*) FROM `%s.%s.otel_spans_dedup`", e.project, e.srcDataset), 17)
 	e.batch2Seeded = true
 }
 
@@ -1422,7 +1455,16 @@ func (e *analyticsLiveEnv) verifyDataformDAGAndAssertions(ctx context.Context, t
 	if pricingCnt < 3 {
 		t.Fatalf("dim_gen_ai_model_pricing COUNT(*) = %d, want >= 3", pricingCnt)
 	}
-	costUSDCheck, _ := e.mustQueryRows(ctx, t, "m_gen_ai_model_costs_hourly USD columns check",
+	viewCostCountRows, _ := e.mustQueryRows(ctx, t, "count v_gen_ai_model_costs",
+		fmt.Sprintf("SELECT COUNT(*) FROM `%s.%s.v_gen_ai_model_costs`", e.project, e.srcDataset))
+	martCostCountRows, _ := e.mustQueryRows(ctx, t, "count m_gen_ai_model_costs_hourly parity",
+		fmt.Sprintf("SELECT COUNT(*) FROM `%s.%s.m_gen_ai_model_costs_hourly`", e.project, e.martDataset))
+	viewCostCnt, _ := viewCostCountRows[0][0].(int64)
+	martCostCnt, _ := martCostCountRows[0][0].(int64)
+	if martCostCnt != viewCostCnt {
+		t.Fatalf("m_gen_ai_model_costs_hourly COUNT(*) = %d, want exact parity with v_gen_ai_model_costs COUNT(*) = %d", martCostCnt, viewCostCnt)
+	}
+	costUSDCheck, _ := e.mustQueryRows(ctx, t, "m_gen_ai_model_costs_hourly unpriced USD columns check",
 		fmt.Sprintf("SELECT COUNT(*), COUNTIF(estimated_input_cost_usd IS NOT NULL OR estimated_cached_input_cost_usd IS NOT NULL OR estimated_output_cost_usd IS NOT NULL OR estimated_total_cost_usd IS NOT NULL) FROM `%s.%s.m_gen_ai_model_costs_hourly` AS c WHERE NOT EXISTS (SELECT 1 FROM `%s.%s.dim_gen_ai_model_pricing` AS p WHERE LOWER(TRIM(p.model)) = LOWER(TRIM(c.model)))",
 			e.project, e.martDataset, e.project, e.martDataset))
 	if totalUnpriced, _ := costUSDCheck[0][0].(int64); totalUnpriced < 1 {
@@ -1431,6 +1473,43 @@ func (e *analyticsLiveEnv) verifyDataformDAGAndAssertions(ctx context.Context, t
 	if nonNullUnpriced, _ := costUSDCheck[0][1].(int64); nonNullUnpriced != 0 {
 		t.Fatalf("m_gen_ai_model_costs_hourly has %d unpriced row(s) with non-NULL estimated_*_cost_usd, want 0", nonNullUnpriced)
 	}
+	// Verify exact NUMERIC USD estimates against the shipped placeholder pricing
+	// rows (inclusive cached-input split, small model, and exclusive cached-input mode).
+	pricedRows, _ := e.mustQueryRows(ctx, t, "m_gen_ai_model_costs_hourly shipped priced rows",
+		fmt.Sprintf("SELECT model, estimated_input_cost_usd, estimated_cached_input_cost_usd, estimated_output_cost_usd, estimated_total_cost_usd FROM `%s.%s.m_gen_ai_model_costs_hourly` WHERE service_name = @svc AND model IN ('example-large-model', 'example-small-model', 'example-exclusive-input-model')",
+			e.project, e.martDataset),
+		bq.QueryParameter{Name: "svc", Value: e.svcPrimary},
+	)
+	if len(pricedRows) != 3 {
+		t.Fatalf("m_gen_ai_model_costs_hourly shipped priced rows = %d, want 3: %#v", len(pricedRows), pricedRows)
+	}
+	wantShippedCosts := map[string][4]string{
+		"example-large-model":           {"0.75", "0.125", "2", "2.875"},
+		"example-small-model":           {"0.15", "0", "0.6", "0.75"},
+		"example-exclusive-input-model": {"1.5", "0.24", "1.5", "3.24"},
+	}
+	seenShippedModels := map[string]bool{}
+	for _, r := range pricedRows {
+		model, _ := r[0].(string)
+		want, ok := wantShippedCosts[model]
+		if !ok {
+			t.Fatalf("unexpected shipped priced model %q", model)
+		}
+		seenShippedModels[model] = true
+		assertLiveBQNumericEq(t, model+".estimated_input_cost_usd", r[1], want[0])
+		assertLiveBQNumericEq(t, model+".estimated_cached_input_cost_usd", r[2], want[1])
+		assertLiveBQNumericEq(t, model+".estimated_output_cost_usd", r[3], want[2])
+		assertLiveBQNumericEq(t, model+".estimated_total_cost_usd", r[4], want[3])
+	}
+	if len(seenShippedModels) != len(wantShippedCosts) {
+		t.Fatalf("seen shipped priced models = %v, want all of %v", seenShippedModels, wantShippedCosts)
+	}
+
+	// Verify multi-date effective_from selection, duplicate-key deduplication,
+	// NULL input_tokens_include_cached fallback, newer invalid (negative/NULL)
+	// revision fail-closed semantics, and same-date valid+invalid duplicate fail-closed
+	// semantics directly in BigQuery using a scratch pricing table.
+	e.verifyModelPricingLiveScenarios(ctx, t, byName, viewCostCnt)
 
 	trajCheck, _ := e.mustQueryRows(ctx, t, "trajectory token integrity check",
 		fmt.Sprintf("SELECT COUNT(*), COALESCE(SUM(IF(is_token_leaf, COALESCE(gen_ai_usage_input_tokens, 0), 0)), 0), COALESCE(SUM(IF(is_token_leaf, COALESCE(gen_ai_usage_reasoning_tokens, 0), 0)), 0) FROM `%s.%s.m_gen_ai_agent_trajectory` WHERE trace_id = @tid",
@@ -1537,6 +1616,160 @@ func (e *analyticsLiveEnv) captureMartSnapshot(ctx context.Context, t *testing.T
 		out[mart] = rows[0][0].(int64)
 	}
 	return out
+}
+
+func assertLiveBQNumericEq(t *testing.T, label string, got bq.Value, wantDecimal string) {
+	t.Helper()
+	if wantDecimal == "" {
+		if got != nil {
+			t.Fatalf("%s = %#v (%T), want NULL", label, got, got)
+		}
+		return
+	}
+	want, ok := new(big.Rat).SetString(wantDecimal)
+	if !ok {
+		t.Fatalf("invalid expected decimal %q for %s", wantDecimal, label)
+	}
+	gotRat, ok := got.(*big.Rat)
+	if !ok || gotRat == nil {
+		t.Fatalf("%s = %#v (%T), want *big.Rat(%s)", label, got, got, wantDecimal)
+	}
+	if gotRat.Cmp(want) != 0 {
+		t.Fatalf("%s = %s, want %s", label, gotRat.FloatString(9), want.FloatString(9))
+	}
+}
+
+func (e *analyticsLiveEnv) verifyModelPricingLiveScenarios(ctx context.Context, t *testing.T, baseByName map[string]dataformAction, wantRowCount int64) {
+	t.Helper()
+	scratchByName := make(map[string]dataformAction, len(baseByName))
+	for k, v := range baseByName {
+		if v.actionType != "declaration" {
+			v.schema = e.assertDataset
+		}
+		scratchByName[k] = v
+	}
+
+	dMidPrev := e.todayMidnight.Add(-10 * time.Minute).UTC().Format("2006-01-02")
+	dMidCurr := e.todayMidnight.Add(2 * time.Minute).UTC().Format("2006-01-02")
+	dChat := e.recentBase.Add(800 * time.Millisecond).UTC().Format("2006-01-02")
+	dPricing := e.pricingBase.UTC().Format("2006-01-02")
+	dPricingEarlier := e.pricingBase.Add(-48 * time.Hour).UTC().Format("2006-01-02")
+
+	// Build a scratch dim_gen_ai_model_pricing covering:
+	//  - multi-date effective_from + same-date duplicate-key dedup (gemini-2.5-flash)
+	//  - NULL input_tokens_include_cached inclusive fallback (gemini-2.5-pro)
+	//  - older valid revision + newer negative revision -> NULL (example-large-model)
+	//  - older valid revision + newer NULL revision -> NULL (example-exclusive-input-model)
+	//  - same-date valid + invalid duplicate -> NULL (example-small-model)
+	scratchPricingSQL := fmt.Sprintf(`CREATE OR REPLACE TABLE %s AS
+SELECT CAST('gemini-2.5-flash' AS STRING) AS model, DATE '%s' AS effective_from, NUMERIC '10.00' AS input_usd_per_1m_tokens, NUMERIC '1.00' AS cached_input_usd_per_1m_tokens, NUMERIC '20.00' AS output_usd_per_1m_tokens, TRUE AS input_tokens_include_cached
+UNION ALL
+SELECT CAST('gemini-2.5-flash' AS STRING), DATE '%s', NUMERIC '20.00', NUMERIC '2.00', NUMERIC '40.00', TRUE
+UNION ALL
+SELECT CAST('  GEMINI-2.5-FLASH  ' AS STRING), DATE '%s', NUMERIC '5.00', NUMERIC '0.50', NUMERIC '10.00', TRUE
+UNION ALL
+SELECT CAST('gemini-2.5-pro' AS STRING), DATE '%s', NUMERIC '10.00', NUMERIC '1.00', NUMERIC '20.00', CAST(NULL AS BOOL)
+UNION ALL
+SELECT CAST('example-large-model' AS STRING), DATE '%s', NUMERIC '1.25', NUMERIC '0.3125', NUMERIC '10.00', TRUE
+UNION ALL
+SELECT CAST('example-large-model' AS STRING), DATE '%s', NUMERIC '-1.00', NUMERIC '0.3125', NUMERIC '10.00', TRUE
+UNION ALL
+SELECT CAST('example-exclusive-input-model' AS STRING), DATE '%s', NUMERIC '3.00', NUMERIC '0.30', NUMERIC '15.00', FALSE
+UNION ALL
+SELECT CAST('example-exclusive-input-model' AS STRING), DATE '%s', NUMERIC '3.00', CAST(NULL AS NUMERIC), NUMERIC '15.00', FALSE
+UNION ALL
+SELECT CAST('example-small-model' AS STRING), DATE '%s', NUMERIC '0.15', NUMERIC '0.0375', NUMERIC '0.60', TRUE
+UNION ALL
+SELECT CAST('EXAMPLE-SMALL-MODEL' AS STRING), DATE '%s', NUMERIC '0.15', NUMERIC '0.0375', NUMERIC '-0.60', TRUE`,
+		fmt.Sprintf("`%s.%s.dim_gen_ai_model_pricing`", e.project, e.assertDataset),
+		dMidPrev,
+		dMidCurr, dMidCurr,
+		dChat,
+		dPricingEarlier, dPricing,
+		dPricingEarlier, dPricing,
+		dPricing, dPricing,
+	)
+	e.mustExecSQL(ctx, t, "create scratch dim_gen_ai_model_pricing", scratchPricingSQL)
+
+	costsAct, ok := scratchByName["m_gen_ai_model_costs_hourly"]
+	if !ok {
+		t.Fatalf("missing Dataform action m_gen_ai_model_costs_hourly")
+	}
+	script := compileActionScript(t, costsAct, scratchByName, false)
+	e.mustExecSQL(ctx, t, "run scratch m_gen_ai_model_costs_hourly", script)
+
+	// 1. Exact unchanged row count: no fanout on duplicate keys and no dropped rows on invalid revisions.
+	cntRows, _ := e.mustQueryRows(ctx, t, "scratch m_gen_ai_model_costs_hourly count",
+		fmt.Sprintf("SELECT COUNT(*) FROM `%s.%s.m_gen_ai_model_costs_hourly`", e.project, e.assertDataset))
+	if gotCnt, _ := cntRows[0][0].(int64); gotCnt != wantRowCount {
+		t.Fatalf("scratch m_gen_ai_model_costs_hourly COUNT(*) = %d, want exact v_gen_ai_model_costs count %d", gotCnt, wantRowCount)
+	}
+
+	// 2. Multi-date as-of selection + same-date duplicate-key dedup on gemini-2.5-flash (svcMidnight).
+	flashRows, _ := e.mustQueryRows(ctx, t, "scratch gemini-2.5-flash multi-date costs",
+		fmt.Sprintf("SELECT FORMAT_DATE('%%Y-%%m-%%d', DATE(usage_hour)), estimated_input_cost_usd, estimated_cached_input_cost_usd, estimated_output_cost_usd, estimated_total_cost_usd FROM `%s.%s.m_gen_ai_model_costs_hourly` WHERE service_name = @svc AND model = 'gemini-2.5-flash' ORDER BY usage_hour ASC",
+			e.project, e.assertDataset),
+		bq.QueryParameter{Name: "svc", Value: e.svcMidnight},
+	)
+	if len(flashRows) != 2 {
+		t.Fatalf("scratch gemini-2.5-flash svcMidnight rows = %d, want 2 (1 per UTC date): %#v", len(flashRows), flashRows)
+	}
+	if d, _ := flashRows[0][0].(string); d != dMidPrev {
+		t.Fatalf("scratch gemini-2.5-flash row[0] date = %q, want %q", d, dMidPrev)
+	}
+	// Yesterday: 50 in, 0 cache, 25 out @ $10/$1/$20 per 1M -> 0.0005 / 0 / 0.0005 / 0.001.
+	assertLiveBQNumericEq(t, "flash_prev.input", flashRows[0][1], "0.0005")
+	assertLiveBQNumericEq(t, "flash_prev.cached", flashRows[0][2], "0")
+	assertLiveBQNumericEq(t, "flash_prev.output", flashRows[0][3], "0.0005")
+	assertLiveBQNumericEq(t, "flash_prev.total", flashRows[0][4], "0.001")
+	if d, _ := flashRows[1][0].(string); d != dMidCurr {
+		t.Fatalf("scratch gemini-2.5-flash row[1] date = %q, want %q", d, dMidCurr)
+	}
+	// Today (deduped higher rate wins over lower-rate duplicate): 40 in, 0 cache, 20 out @ $20/$2/$40 -> 0.0008 / 0 / 0.0008 / 0.0016.
+	assertLiveBQNumericEq(t, "flash_curr.input", flashRows[1][1], "0.0008")
+	assertLiveBQNumericEq(t, "flash_curr.cached", flashRows[1][2], "0")
+	assertLiveBQNumericEq(t, "flash_curr.output", flashRows[1][3], "0.0008")
+	assertLiveBQNumericEq(t, "flash_curr.total", flashRows[1][4], "0.0016")
+
+	// 3. NULL input_tokens_include_cached defaults to inclusive TRUE on gemini-2.5-pro (researcher: 100 in, 20 cache, 40 out).
+	proRows, _ := e.mustQueryRows(ctx, t, "scratch gemini-2.5-pro null include_cached fallback",
+		fmt.Sprintf("SELECT estimated_input_cost_usd, estimated_cached_input_cost_usd, estimated_output_cost_usd, estimated_total_cost_usd FROM `%s.%s.m_gen_ai_model_costs_hourly` WHERE service_name = @svc AND gen_ai_agent_name = 'researcher' AND model = 'gemini-2.5-pro'",
+			e.project, e.assertDataset),
+		bq.QueryParameter{Name: "svc", Value: e.svcPrimary},
+	)
+	if len(proRows) != 1 {
+		t.Fatalf("scratch gemini-2.5-pro researcher rows = %d, want 1: %#v", len(proRows), proRows)
+	}
+	// Inclusive fallback: 80 uncached * $10 + 20 cached * $1 + 40 out * $20 per 1M -> 0.0008 / 0.00002 / 0.0008 / 0.00162.
+	assertLiveBQNumericEq(t, "pro_null_flag.input", proRows[0][0], "0.0008")
+	assertLiveBQNumericEq(t, "pro_null_flag.cached", proRows[0][1], "0.00002")
+	assertLiveBQNumericEq(t, "pro_null_flag.output", proRows[0][2], "0.0008")
+	assertLiveBQNumericEq(t, "pro_null_flag.total", proRows[0][3], "0.00162")
+
+	// 4. Newer invalid revisions (negative or NULL rate) and same-date valid+invalid
+	//    duplicates fail closed to NULL on all 4 columns without falling back.
+	invalidRows, _ := e.mustQueryRows(ctx, t, "scratch invalid revision fail-closed check",
+		fmt.Sprintf("SELECT model, estimated_input_cost_usd, estimated_cached_input_cost_usd, estimated_output_cost_usd, estimated_total_cost_usd FROM `%s.%s.m_gen_ai_model_costs_hourly` WHERE service_name = @svc AND model IN ('example-large-model', 'example-exclusive-input-model', 'example-small-model')",
+			e.project, e.assertDataset),
+		bq.QueryParameter{Name: "svc", Value: e.svcPrimary},
+	)
+	if len(invalidRows) != 3 {
+		t.Fatalf("scratch invalid-revision rows = %d, want 3 (rows preserved, no fanout): %#v", len(invalidRows), invalidRows)
+	}
+	seenInvalidModels := map[string]bool{}
+	for _, r := range invalidRows {
+		model, _ := r[0].(string)
+		seenInvalidModels[model] = true
+		assertLiveBQNumericEq(t, model+".invalid.input", r[1], "")
+		assertLiveBQNumericEq(t, model+".invalid.cached", r[2], "")
+		assertLiveBQNumericEq(t, model+".invalid.output", r[3], "")
+		assertLiveBQNumericEq(t, model+".invalid.total", r[4], "")
+	}
+	for _, wantModel := range []string{"example-large-model", "example-exclusive-input-model", "example-small-model"} {
+		if !seenInvalidModels[wantModel] {
+			t.Fatalf("scratch invalid-revision check missing model %q (seen %v)", wantModel, seenInvalidModels)
+		}
+	}
 }
 
 func (e *analyticsLiveEnv) verifyAssertionMutantsCanFail(ctx context.Context, t *testing.T, baseByName map[string]dataformAction) {
