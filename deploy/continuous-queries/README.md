@@ -154,14 +154,43 @@ messages directly, whereas `otel_alerts` and the current templates use the
 or moves them to the dead-letter topic). Stop emitting v0.2.0 flat-field
 messages before creating `otel_alerts_bq`:
 
-1. Cancel the running v0.2.0 Continuous Query jobs (`bq cancel <job_id>`).
-2. Run `terraform -chdir=deploy/terraform apply` to update the rendered
-   templates and create `otel_alerts_bq` (pass
+1. Preview the Terraform plan **before stopping any running jobs**, passing
+   your original `.tfvars` file or the same `-var` flags you used to provision
+   Continuous Queries (including `-var="project_id=..."` and
+   `-var="enable_continuous_queries=true"`), plus optional
    `-var="enable_alerts_dead_letter_topic=true"` if you want dead-letter
-   routing and a 7-day pull subscription for schema-conversion failures).
-3. Seek/purge any remaining unacknowledged v0.2.0 backlog on existing alert
+   routing and a 7-day pull subscription for schema-conversion failures:
+
+   ```bash
+   terraform -chdir=deploy/terraform plan \
+     -var="project_id=my-project" \
+     -var="enable_continuous_queries=true" \
+     -var="enable_alerts_dead_letter_topic=true"
+   ```
+
+   Confirm the plan **keeps** the existing `otel_alerts` table and alert
+   Pub/Sub topic (zero destroy actions on `google_bigquery_table.otel_alerts`
+   or `google_pubsub_topic.otel_alerts`) and only adds `otel_alerts_bq` and its
+   Pub/Sub service-agent IAM bindings (plus any enabled dead-letter resources). Omitting
+   `-var="enable_continuous_queries=true"` (or your original var file) resets
+   `enable_continuous_queries` to its default `false` and plans to destroy the
+   alert table and topic (`alerts_deletion_protection` defaults to `false`).
+2. Cancel the running v0.2.0 Continuous Query jobs (`bq cancel <job_id>`).
+3. Run `terraform -chdir=deploy/terraform apply` with the same var file or
+   `-var` flags to update the rendered templates and create `otel_alerts_bq`:
+
+   ```bash
+   terraform -chdir=deploy/terraform apply \
+     -var="project_id=my-project" \
+     -var="enable_continuous_queries=true" \
+     -var="enable_alerts_dead_letter_topic=true"
+   ```
+
+   (Omit `-var="enable_alerts_dead_letter_topic=true"` if you do not want a
+   dead-letter topic and pull subscription.)
+4. Seek/purge any remaining unacknowledged v0.2.0 backlog on existing alert
    subscriptions if needed (`gcloud pubsub subscriptions seek <subscription> --time=$(date -u +%Y-%m-%dT%H:%M:%SZ)`).
-4. Start the new Continuous Query jobs from `continuous_queries_bq_cli_commands`.
+5. Start the new Continuous Query jobs from `continuous_queries_bq_cli_commands`.
 
 ## Running a Continuous Query with `bq`
 

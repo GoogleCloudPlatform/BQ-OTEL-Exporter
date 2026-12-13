@@ -1356,43 +1356,59 @@ func dashAlertPayload(files dashFileSet) (keys, kinds map[string]bool, problems 
 			continue
 		}
 		found := false
-		parseStructFields := func(slice []dashTok, depth int) (names []string, hasPayloadStruct bool) {
+		parseStructFields := func(slice []dashTok, depth int) (names []string, hasPayloadStruct bool, fieldProblems []string) {
 			start := 0
 			for k := 0; k <= len(slice); k++ {
 				if k < len(slice) && (slice[k].depth != depth || !slice[k].is(",")) {
 					continue
 				}
-				if k > start {
-					if it, err := dashParseItem(slice[start:k], depth); err == nil && it.name != "" {
-						names = append(names, it.name)
-						if it.name == "alert_kind" {
-							for _, t := range it.body {
-								if t.kind == dashString {
-									kinds[strings.Trim(t.text, "'")] = true
-								}
+				if k == start {
+					if len(slice) > 0 {
+						fieldProblems = append(fieldProblems, fmt.Sprintf("%s: outer STRUCT contains empty field", path))
+					}
+					start = k + 1
+					continue
+				}
+				it, err := dashParseItem(slice[start:k], depth)
+				switch {
+				case err != nil:
+					fieldProblems = append(fieldProblems, fmt.Sprintf("%s: outer STRUCT field parse error: %v", path, err))
+					names = append(names, "<invalid>")
+				case it.star:
+					fieldProblems = append(fieldProblems, fmt.Sprintf("%s: outer STRUCT must not use wildcard *", path))
+					names = append(names, "*")
+				case it.name == "":
+					fieldProblems = append(fieldProblems, fmt.Sprintf("%s: outer STRUCT contains unnamed field", path))
+					names = append(names, "<unnamed>")
+				default:
+					names = append(names, it.name)
+					if it.name == "alert_kind" {
+						for _, t := range it.body {
+							if t.kind == dashString {
+								kinds[strings.Trim(t.text, "'")] = true
 							}
 						}
-						if it.name == "payload" && dashIsToJSONStringStruct(it.body) {
-							hasPayloadStruct = true
-							pInner, pDepth := it.body[4:len(it.body)-2], it.body[3].depth+1
-							pStart := 0
-							for pk := 0; pk <= len(pInner); pk++ {
-								if pk < len(pInner) && (pInner[pk].depth != pDepth || !pInner[pk].is(",")) {
-									continue
-								}
-								if pk > pStart {
-									if pit, perr := dashParseItem(pInner[pStart:pk], pDepth); perr == nil && pit.name != "" {
-										keys[pit.name] = true
-									}
-								}
-								pStart = pk + 1
+					}
+					if it.name == "payload" && dashIsToJSONStringStruct(it.body) {
+						hasPayloadStruct = true
+						pInner, pDepth := it.body[4:len(it.body)-2], it.body[3].depth+1
+						pStart := 0
+						for pk := 0; pk <= len(pInner); pk++ {
+							if pk < len(pInner) && (pInner[pk].depth != pDepth || !pInner[pk].is(",")) {
+								continue
 							}
+							if pk > pStart {
+								if pit, perr := dashParseItem(pInner[pStart:pk], pDepth); perr == nil && pit.name != "" {
+									keys[pit.name] = true
+								}
+							}
+							pStart = pk + 1
 						}
 					}
 				}
 				start = k + 1
 			}
-			return names, hasPayloadStruct
+			return names, hasPayloadStruct, fieldProblems
 		}
 		for i := 0; i+1 < len(toks) && !found; i++ {
 			if toks[i].up != "STRUCT" || !toks[i+1].is("(") {
@@ -1403,7 +1419,8 @@ func dashAlertPayload(files dashFileSet) (keys, kinds map[string]bool, problems 
 				continue
 			}
 			found = true
-			outerNames, hasPayloadStruct := parseStructFields(toks[i+2:end], toks[i+1].depth+1)
+			outerNames, hasPayloadStruct, fieldProblems := parseStructFields(toks[i+2:end], toks[i+1].depth+1)
+			problems = append(problems, fieldProblems...)
 			if len(wantCols) > 0 && !slices.Equal(outerNames, wantCols) {
 				problems = append(problems, fmt.Sprintf("%s: outer STRUCT fields %v do not match otel_alerts columns %v", path, outerNames, wantCols))
 			}
@@ -3891,6 +3908,12 @@ var dashMutations = []dashMutation{
 	{"looker_studio", "a Continuous Queries template encodes payload with TO_JSON instead of TO_JSON_STRING", "deploy/continuous-queries/tool_error_rate_alert.sql",
 		dashReplaceFirst("        TO_JSON_STRING(\n          STRUCT(\n            name AS span_name,", "        TO_JSON(\n          STRUCT(\n            name AS span_name,"),
 		"payload field does not wrap alert details in TO_JSON_STRING(STRUCT(...))"},
+	{"looker_studio", "a Continuous Queries template adds an extra named field after payload", "deploy/continuous-queries/tool_error_rate_alert.sql",
+		dashReplaceFirst("        ) AS payload\n      )\n    ) AS message", "        ) AS payload,\n        CURRENT_TIMESTAMP() AS emitted_at\n      )\n    ) AS message"),
+		"outer STRUCT fields"},
+	{"looker_studio", "a Continuous Queries template adds an extra unnamed field after payload", "deploy/continuous-queries/tool_error_rate_alert.sql",
+		dashReplaceFirst("        ) AS payload\n      )\n    ) AS message", "        ) AS payload,\n        CURRENT_TIMESTAMP()\n      )\n    ) AS message"),
+		"outer STRUCT contains unnamed field"},
 	{"looker_studio", "a Continuous Queries template is not SQL", "deploy/continuous-queries/tool_error_rate_alert.sql",
 		dashAppend("\n'unterminated\n"), "tool_error_rate_alert.sql: line break in string"},
 	{"looker_studio", "the Continuous Queries README stops documenting the error spans", "deploy/continuous-queries/README.md",

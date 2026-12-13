@@ -122,6 +122,22 @@ func TestTerraformOtelAlertsSchemaMatchesDDL(t *testing.T) {
 	if !strings.Contains(cqReadme, wantInsertCols) {
 		t.Errorf("deploy/continuous-queries/README.md INSERT INTO otel_alerts column list does not contain %q", wantInsertCols)
 	}
+	_, afterUpgrade, hasUpgrade := strings.Cut(cqReadme, "### Upgrading from v0.2.0 Flat-Field Continuous Queries")
+	if !hasUpgrade {
+		t.Error("deploy/continuous-queries/README.md missing v0.2.0 upgrade section")
+	} else {
+		upgradeSection, _, _ := strings.Cut(afterUpgrade, "\n## ")
+		for _, wantFrag := range []string{
+			"terraform -chdir=deploy/terraform plan",
+			"terraform -chdir=deploy/terraform apply",
+			`-var="project_id=`,
+			`-var="enable_continuous_queries=true"`,
+		} {
+			if !strings.Contains(upgradeSection, wantFrag) {
+				t.Errorf("deploy/continuous-queries/README.md upgrade section missing %q", wantFrag)
+			}
+		}
+	}
 
 	// Verify the Pub/Sub BigQuery subscription targets otel_alerts with
 	// use_table_schema = true and depends on the Pub/Sub service agent's

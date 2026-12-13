@@ -7,7 +7,6 @@ package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/too
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -175,76 +174,6 @@ func assertDryRunJobSucceeded(t *testing.T, label string, job *bq.Job) {
 	}
 }
 
-// TestExtractContinuousQuerySQLVariants verifies offline that every shipped
-// Continuous Queries template yields a valid INSERT INTO query and that
-// non-TO_JSON_STRING payloads or legacy flat-field templates fail closed.
-func TestExtractContinuousQuerySQLVariants(t *testing.T) {
-	replacer := strings.NewReplacer(
-		"${project_id}", "test-project",
-		"${dataset_id}", "otel",
-		"${spans_table}", "otel_spans",
-		"${pubsub_topic}", "otel-alerts-test",
-		"${max_turn_input_tokens}", "32000",
-		"${max_turn_output_tokens}", "8192",
-		"${max_turn_duration_ms}", "30000",
-	)
-	for _, name := range []string{
-		"tool_error_rate_alert.sql",
-		"token_budget_burn.sql",
-		"agent_latency_p95.sql",
-	} {
-		t.Run(name, func(t *testing.T) {
-			rendered := replacer.Replace(testsupport.ReadRepoText(t, filepath.Join("deploy", "continuous-queries", name)))
-			innerSelect, insertSQL, err := parseContinuousQuerySQLVariants(name, rendered, "test-project", "otel")
-			if err != nil {
-				t.Fatalf("parseContinuousQuerySQLVariants(%q) error = %v", name, err)
-			}
-			if !strings.Contains(innerSelect, "TO_JSON_STRING(") {
-				t.Errorf("%s innerSelect missing TO_JSON_STRING(", name)
-			}
-			if !strings.Contains(insertSQL, "INSERT INTO `test-project.otel.otel_alerts`") || !strings.Contains(insertSQL, "TO_JSON(") {
-				t.Errorf("%s insertSQL missing expected INSERT INTO / TO_JSON(:\n%s", name, insertSQL)
-			}
-		})
-	}
-
-	t.Run("rejects_to_json_payload", func(t *testing.T) {
-		raw := replacer.Replace(testsupport.ReadRepoText(t, filepath.Join("deploy", "continuous-queries", "tool_error_rate_alert.sql")))
-		mutated := strings.Replace(raw,
-			"        TO_JSON_STRING(\n          STRUCT(\n            name AS span_name,",
-			"        TO_JSON(\n          STRUCT(\n            name AS span_name,", 1)
-		if mutated == raw {
-			t.Fatal("mutation did not change tool_error_rate_alert.sql")
-		}
-		_, _, err := parseContinuousQuerySQLVariants("mutant.sql", mutated, "test-project", "otel")
-		if err == nil || !strings.Contains(err.Error(), "want TO_JSON_STRING(STRUCT(...)) AS payload") {
-			t.Fatalf("parseContinuousQuerySQLVariants() err = %v, want TO_JSON_STRING(STRUCT(...)) AS payload error", err)
-		}
-	})
-
-	t.Run("rejects_legacy_flat_fields", func(t *testing.T) {
-		flat := "EXPORT DATA OPTIONS (format = 'CLOUD_PUBSUB', uri = 'u') AS (\n" +
-			"  SELECT\n" +
-			"    TO_JSON_STRING(\n" +
-			"      STRUCT(\n" +
-			"        CONCAT('TOOL_ERROR:', trace_id, ':', span_id) AS alert_id,\n" +
-			"        'TOOL_ERROR' AS alert_kind,\n" +
-			"        start_time AS event_time,\n" +
-			"        service_name,\n" +
-			"        trace_id,\n" +
-			"        span_id,\n" +
-			"        name AS span_name\n" +
-			"      )\n" +
-			"    ) AS message\n" +
-			"  FROM APPENDS(TABLE `test-project.otel.otel_spans`, CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE)\n" +
-			");"
-		_, _, err := parseContinuousQuerySQLVariants("flat.sql", flat, "test-project", "otel")
-		if err == nil || !strings.Contains(err.Error(), "want TO_JSON_STRING(STRUCT(...)) AS payload") {
-			t.Fatalf("parseContinuousQuerySQLVariants() err = %v, want TO_JSON_STRING(STRUCT(...)) AS payload error", err)
-		}
-	})
-}
-
 // extractContinuousQuerySQLVariants extracts (1) the inner SELECT ... FROM APPENDS(...)
 // query from the EXPORT DATA statement and (2) the INSERT INTO otel_alerts
 // table-sink variant matching deploy/continuous-queries/README.md and the
@@ -256,43 +185,4 @@ func extractContinuousQuerySQLVariants(t *testing.T, name, rendered, project, da
 		t.Fatalf("%v", err)
 	}
 	return innerSelect, insertSQL
-}
-
-func parseContinuousQuerySQLVariants(name, rendered, project, dataset string) (innerSelect, insertSQL string, err error) {
-	_, afterAs, ok := strings.Cut(rendered, "AS (\n")
-	if !ok {
-		return "", "", fmt.Errorf("%s missing 'AS (' in EXPORT DATA block", name)
-	}
-	lastParen := strings.LastIndex(afterAs, ");")
-	if lastParen < 0 {
-		return "", "", fmt.Errorf("%s missing closing ');' in EXPORT DATA block", name)
-	}
-	innerSelect = strings.TrimSpace(afterAs[:lastParen])
-
-	// Extract the STRUCT(...) body and the FROM APPENDS(...) ... tail so we can
-	// dry-run the INSERT INTO `<project>.<dataset>.otel_alerts` variant against
-	// the live otel_alerts table schema.
-	_, afterStruct, ok := strings.Cut(innerSelect, "STRUCT(\n")
-	if !ok {
-		return "", "", fmt.Errorf("%s missing 'STRUCT(' in inner SELECT", name)
-	}
-	structFields, fromTail, ok := strings.Cut(afterStruct, "\n      )\n    ) AS message\n")
-	if !ok {
-		return "", "", fmt.Errorf("%s missing ') AS message' closing STRUCT wrapper", name)
-	}
-	const coreHeaderSuffix = "trace_id,\n        span_id,"
-	coreCols, payloadExpr, ok := strings.Cut(structFields, coreHeaderSuffix)
-	if !ok {
-		return "", "", fmt.Errorf("%s STRUCT fields missing standard header ending with trace_id, span_id", name)
-	}
-	payloadTrim := strings.TrimSpace(payloadExpr)
-	if !strings.HasPrefix(payloadTrim, "TO_JSON_STRING(") {
-		return "", "", fmt.Errorf("%s payload field = %q, want TO_JSON_STRING(STRUCT(...)) AS payload", name, payloadTrim)
-	}
-	payloadTrim = "TO_JSON(" + strings.TrimPrefix(payloadTrim, "TO_JSON_STRING(")
-	insertSQL = fmt.Sprintf(
-		"INSERT INTO `%s.%s.otel_alerts` (\n  alert_id, alert_kind, event_time, service_name, trace_id, span_id, payload\n)\nSELECT\n%s%s\n  %s\n%s;",
-		project, dataset, coreCols, coreHeaderSuffix, payloadTrim, strings.TrimSpace(fromTail),
-	)
-	return innerSelect, insertSQL, nil
 }
