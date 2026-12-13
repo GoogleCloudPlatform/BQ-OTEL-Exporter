@@ -241,6 +241,8 @@ func parseGoModRequires(goModText string) ([]parsedModVersion, error) {
 	inBlock := false
 	inOtherBlock := false
 	blockStart := 0
+	otherBlockStart := 0
+	otherBlockDirective := ""
 	var out []parsedModVersion
 
 	addEntry := func(lineNo int, fields []goModToken) error {
@@ -297,7 +299,12 @@ func parseGoModRequires(goModText string) ([]parsedModVersion, error) {
 
 		if inOtherBlock {
 			lineStart = nextStart
-			if strings.HasPrefix(strings.TrimLeft(rawLine, " \t\r"), ")") {
+			trimmed := strings.TrimLeft(rawLine, " \t\r")
+			if strings.HasPrefix(trimmed, ")") {
+				afterParen := strings.TrimLeft(trimmed[1:], " \t\r")
+				if afterParen != "" && !strings.HasPrefix(afterParen, "//") {
+					return nil, fmt.Errorf("go.mod:%d: unexpected tokens after the closing paren of a %s block", lineNo, otherBlockDirective)
+				}
 				inOtherBlock = false
 			}
 			continue
@@ -308,6 +315,8 @@ func parseGoModRequires(goModText string) ([]parsedModVersion, error) {
 				lineStart = nextStart
 				if directive != "" && opensGoModMultilineBlock(rest) {
 					inOtherBlock = true
+					otherBlockStart = lineNo
+					otherBlockDirective = directive
 				}
 				continue
 			}
@@ -353,6 +362,9 @@ func parseGoModRequires(goModText string) ([]parsedModVersion, error) {
 	}
 	if inBlock {
 		return nil, fmt.Errorf("go.mod:%d: unterminated require block", blockStart)
+	}
+	if inOtherBlock {
+		return nil, fmt.Errorf("go.mod:%d: unterminated %s block", otherBlockStart, otherBlockDirective)
 	}
 	return out, nil
 }
@@ -858,6 +870,17 @@ require (
 				directive: "exclude (\n\t// ) decoy\n\trequire v1.0.0\n)",
 			},
 			{
+				name: "empty_retract_after_closed_retract_block",
+				directive: "retract (\n" +
+					"\tv1.5.0\n" +
+					")\nretract()\nretract ()",
+				wantRetract: []wantRetract{{Low: "v1.5.0", High: "v1.5.0"}},
+			},
+			{
+				name:      "exclude_block_with_opening_comment_and_require_entry",
+				directive: "exclude ( // note\n\trequire v1.0.0\n)",
+			},
+			{
 				name:        "retract_block_with_indented_closing_paren",
 				directive:   "retract (\n\tv1.0.0\n\t)",
 				wantRetract: []wantRetract{{Low: "v1.0.0", High: "v1.0.0"}},
@@ -887,7 +910,8 @@ require (
 					}
 
 					if goLookErr != nil {
-						t.Skip("go binary not in PATH; skipping go mod edit -json cross-check")
+						t.Log("go binary not in PATH; skipping go mod edit -json cross-check")
+						return
 					}
 					modPath := filepath.Join(t.TempDir(), "go.mod")
 					if err := os.WriteFile(modPath, []byte(withDirectives), 0o600); err != nil {
@@ -1021,6 +1045,42 @@ require (
 		withIncompatible := fixtureGoMod + "\nrequire github.com/example/legacy v2.0.0+incompatible\n"
 		if probs := checkOTelGoModAlignment(withIncompatible); len(probs) > 0 {
 			t.Errorf("expected a non-OpenTelemetry +incompatible requirement to be ignored, got %v", probs)
+		}
+	})
+
+	t.Run("fails_closed_on_malformed_non_require_blocks", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			suffix      string
+			wantProblem string
+		}{
+			{
+				name:        "unterminated_retract_block",
+				suffix:      "\nretract (\n\tv1.0.0\n",
+				wantProblem: "unterminated retract block",
+			},
+			{
+				name:        "unterminated_exclude_block",
+				suffix:      "\nexclude (\n\tgo.opentelemetry.io/otel v1.47.0\n",
+				wantProblem: "unterminated exclude block",
+			},
+			{
+				name:        "trailing_token_after_retract_close",
+				suffix:      "\nretract (\n\tv1.0.0\n) extra\n",
+				wantProblem: "unexpected tokens after the closing paren of a retract block",
+			},
+			{
+				name:        "trailing_require_after_exclude_close",
+				suffix:      "\nexclude (\n\tgo.opentelemetry.io/otel v1.47.0\n) require go.opentelemetry.io/otel/log v1.47.0\n",
+				wantProblem: "unexpected tokens after the closing paren of a exclude block",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				probs := checkOTelGoModAlignment(fixtureGoMod + tc.suffix)
+				if len(probs) != 1 || !strings.Contains(probs[0], tc.wantProblem) {
+					t.Errorf("expected exactly one %q problem, got %v", tc.wantProblem, probs)
+				}
+			})
 		}
 	})
 

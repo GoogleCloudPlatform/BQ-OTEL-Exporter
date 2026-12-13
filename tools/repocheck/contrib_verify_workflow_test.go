@@ -1511,13 +1511,22 @@ wire_testbed_files
 		advTmp := filepath.Join(t.TempDir(), "tmp$dollar `echo pwned` 'q' space")
 		require.NoError(t, os.MkdirAll(advTmp, 0o755))
 		t.Setenv("TMPDIR", advTmp)
+		mkAdvDir := func(tb testing.TB, prefix string) string {
+			tb.Helper()
+			dir, err := os.MkdirTemp(advTmp, prefix)
+			require.NoError(tb, err)
+			tb.Cleanup(func() {
+				_ = os.RemoveAll(dir)
+			})
+			return dir
+		}
 
 		t.Run("isolated_tmpdir_subtests", func(t *testing.T) {
 			advRepoLink := filepath.Join(advTmp, "repo$link `echo pwned` 'q' space")
 			require.NoError(t, os.Symlink(repoRoot, advRepoLink))
 
-			stageContribDir := t.TempDir()
-			stageWorkDir := t.TempDir()
+			stageContribDir := mkAdvDir(t, "fixture-")
+			stageWorkDir := mkAdvDir(t, "fixture-")
 			require.True(t, strings.HasPrefix(stageContribDir, advTmp), "stageContribDir=%q must live under advTmp=%q", stageContribDir, advTmp)
 			require.True(t, strings.HasPrefix(stageWorkDir, advTmp), "stageWorkDir=%q must live under advTmp=%q", stageWorkDir, advTmp)
 			out, runErr := runStageTestbed(t, advRepoLink, stageContribDir, stageWorkDir)
@@ -1529,19 +1538,19 @@ wire_testbed_files
 
 			origDoc, err := os.ReadFile(filepath.Join(repoRoot, "docs", "upstream", "contrib-testbed-staging.md"))
 			require.NoError(t, err)
-			fakeRepo := t.TempDir()
+			fakeRepo := mkAdvDir(t, "fixture-")
 			require.True(t, strings.HasPrefix(fakeRepo, advTmp), "fakeRepo=%q must live under advTmp=%q", fakeRepo, advTmp)
 			require.NoError(t, os.MkdirAll(filepath.Join(fakeRepo, "docs", "upstream"), 0o755))
 			require.NoError(t, os.WriteFile(filepath.Join(fakeRepo, "docs", "upstream", "contrib-testbed-staging.md"), origDoc, 0o600))
-			fakeContribDir := t.TempDir()
-			fakeWorkDir := t.TempDir()
+			fakeContribDir := mkAdvDir(t, "fixture-")
+			fakeWorkDir := mkAdvDir(t, "fixture-")
 			require.True(t, strings.HasPrefix(fakeContribDir, advTmp), "fakeContribDir=%q must live under advTmp=%q", fakeContribDir, advTmp)
 			require.True(t, strings.HasPrefix(fakeWorkDir, advTmp), "fakeWorkDir=%q must live under advTmp=%q", fakeWorkDir, advTmp)
 			fakeOut, fakeErr := runStageTestbed(t, fakeRepo, fakeContribDir, fakeWorkDir)
 			require.NoErrorf(t, fakeErr, "stage_testbed (fakeRepo) with adversarial TMPDIR failed: %s", string(fakeOut))
 
-			wireContribDir := t.TempDir()
-			wireWorkDir := t.TempDir()
+			wireContribDir := mkAdvDir(t, "fixture-")
+			wireWorkDir := mkAdvDir(t, "fixture-")
 			require.True(t, strings.HasPrefix(wireContribDir, advTmp), "wireContribDir=%q must live under advTmp=%q", wireContribDir, advTmp)
 			require.True(t, strings.HasPrefix(wireWorkDir, advTmp), "wireWorkDir=%q must live under advTmp=%q", wireWorkDir, advTmp)
 			cfgDir := filepath.Join(wireContribDir, "cmd", "oteltestbedcol")

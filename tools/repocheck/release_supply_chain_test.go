@@ -22381,9 +22381,20 @@ func TestAwkParityInterpreterSelection(t *testing.T) {
 			if err := os.Symlink(exe, advExe); err != nil {
 				t.Fatal(err)
 			}
+			mkAdvFixtureDir := func(tb testing.TB, prefix string) string {
+				tb.Helper()
+				dir, err := os.MkdirTemp(advTmp, prefix)
+				if err != nil {
+					tb.Fatal(err)
+				}
+				tb.Cleanup(func() {
+					_ = os.RemoveAll(dir)
+				})
+				return dir
+			}
 
 			t.Run("timeout", func(t *testing.T) {
-				shimDir := t.TempDir()
+				shimDir := mkAdvFixtureDir(t, "fixture-")
 				if !strings.HasPrefix(shimDir, advTmp) {
 					t.Fatalf("shimDir=%q must live under advTmp=%q", shimDir, advTmp)
 				}
@@ -22405,7 +22416,7 @@ func TestAwkParityInterpreterSelection(t *testing.T) {
 			})
 
 			t.Run("ErrWaitDelay", func(t *testing.T) {
-				shimDir := t.TempDir()
+				shimDir := mkAdvFixtureDir(t, "fixture-")
 				if !strings.HasPrefix(shimDir, advTmp) {
 					t.Fatalf("shimDir=%q must live under advTmp=%q", shimDir, advTmp)
 				}
