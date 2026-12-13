@@ -307,8 +307,8 @@ appends four `NUMERIC` columns after the view columns:
 - `estimated_output_cost_usd`: `GREATEST(COALESCE(total_output_tokens, 0), 0)`
   multiplied by `output_usd_per_1m_tokens / 1000000`.
 - `estimated_total_cost_usd`: total estimated USD across uncached input, cached
-  input and output tokens (excludes `total_cache_creation_input_tokens`; see
-  below).
+  input and output tokens (applies no separate cache-write rate for
+  `total_cache_creation_input_tokens`; see below).
 
 **Missing models, invalid revisions and fanout safety.**
 `m_gen_ai_model_costs_hourly` resolves the latest
@@ -322,10 +322,13 @@ When a model has no matching revision (or its earliest `effective_from` is after
 back to an earlier valid revision. Both the pricing lookup
 (`(LOWER(TRIM(model)), effective_from)`) and the as-of join deduplicate with
 `QUALIFY ROW_NUMBER() ... = 1`, so duplicate pricing rows never multiply hourly
-cost rows. `total_cache_creation_input_tokens` is excluded from
-`estimated_total_cost_usd` and kept in the mart for inspection; operators with
-cache-write surcharges can extend the pricing table and cost query in their
-repository.
+cost rows. The mart applies no separate cache-write rate: any
+`total_cache_creation_input_tokens` counted in `total_input_tokens` are billed
+at the normal `input_usd_per_1m_tokens` rate because only
+`total_cache_read_input_tokens` are subtracted, and
+`total_cache_creation_input_tokens` is kept in the mart for inspection;
+operators with cache-write surcharges can extend the pricing table and cost
+query in their repository.
 
 **Editing historical pricing rows.** Incremental runs only recompute hours
 inside the 3-hour incremental lookback window (`usage_hour >= window_start`).
@@ -334,16 +337,35 @@ only those recent hours until you run a full refresh
 (`dataform run --tags otel_marts --full-refresh`).
 
 **Upgrading an existing deployment.** Because an incremental run only inserts
-rows, existing deployments upgrading `m_gen_ai_model_costs_hourly` should run
-`dataform run --tags otel_marts --full-refresh` once so BigQuery adds the four
-`estimated_*_cost_usd` columns before incremental runs resume. Note that
-`--full-refresh` rebuilds from the raw spans table, so it drops mart rows older
-than `spans_partition_expiration_days` and is refused if `protected: true` is
-set (see [Full refresh and retention](#full-refresh-and-retention)); deployments
-that must keep expired history or `protected: true` can instead add the four
-nullable `NUMERIC` columns in place with
-`ALTER TABLE ... ADD COLUMN IF NOT EXISTS` before resuming incremental runs
-(historical rows keep `NULL` costs until backfilled).
+rows, existing unprotected deployments upgrading `m_gen_ai_model_costs_hourly`
+should run `dataform run --tags otel_marts --full-refresh` once so BigQuery adds
+the four `estimated_*_cost_usd` columns before incremental runs resume, unless
+you need to preserve expired mart history. If `m_gen_ai_model_costs_hourly` sets
+`protected: true`, Dataform keeps it on the incremental path on `--full-refresh`
+and leaves its existing schema unchanged, so the four cost columns are never
+added by a full refresh; protected cost tables must add the four nullable
+`NUMERIC` columns in place with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`
+regardless of raw retention. Note that `--full-refresh` rebuilds from the raw
+spans table, and protecting the cost mart alone with `protected: true` does not
+preserve expired history on a tagged full refresh: Dataform runs a
+`protected: true` mart on its incremental path, while
+`dataform run --tags otel_marts --full-refresh` still rebuilds the unprotected
+shared `stg_run_window` with `window_start = 1970-01-01 00:00:00+00`, so
+`m_gen_ai_model_costs_hourly` deletes every hour since that cutoff and only
+re-inserts hours still present in the raw source (see
+[Full refresh and retention](#full-refresh-and-retention)). Schema upgrades
+that must preserve expired history (or upgrade a `protected: true` cost table)
+should therefore add the four nullable `NUMERIC` columns in place with
+`ALTER TABLE ... ADD COLUMN IF NOT EXISTS` and then run a normal incremental
+run (historical rows keep `NULL` costs). Only use a targeted backfill
+(`--vars=run_timestamp=...` or a temporarily widened lookback; see
+[When to run](#when-to-run)) when the resulting `window_start` (after
+subtracting the lookback) and, because `otel_marts` also runs
+`m_gen_ai_sessions_daily`, the entire first UTC date `DATE(window_start)` sit
+fully inside raw retention; reaching past the earliest surviving raw hour
+deletes mart hours between `window_start` and that first surviving hour, and
+reaching a partly expired oldest day wipes sessions from that UTC date's
+expired earlier hours.
 
 ## Parity with the views
 
@@ -477,10 +499,40 @@ the dashboard queries), and `m_gen_ai_model_costs_hourly` appends the four
 `--full-refresh` replaces each incremental table from the views, which read
 the raw spans. It scans all the history the raw tables still hold and rebuilds
 only that: if the spans table expires partitions (`spans_partition_expiration_days`),
-a full refresh drops the mart rows older than that. To keep long-term history
-in a mart, add `protected: true` to its `config` block; Dataform then refuses
-to full-refresh it. A change to a mart's columns, partitioning or clustering
-also needs a full refresh, because an incremental run only inserts rows.
+a full refresh drops the mart rows older than that. Adding `protected: true`
+to a mart's `config` block prevents Dataform from dropping and recreating that
+table on `--full-refresh` and forces it onto its incremental path, but
+protecting a mart alone does not preserve expired history during
+`dataform run --tags otel_marts --full-refresh`: the shared `stg_run_window`
+action is unprotected, so a tagged full refresh rebuilds `stg_run_window` with
+`window_start = 1970-01-01 00:00:00+00`, causing `stg_spans_dedup` and the
+three trace aggregate marts (`m_gen_ai_model_costs_hourly`,
+`m_mcp_tool_usage_hourly`, `m_gen_ai_sessions_daily`) to delete every row
+(spans, hours, or UTC dates) since that cutoff and only re-insert rows still
+present in the raw source (and if the run fails before committing,
+`stg_run_window` retains the 1970 cutoff across retries until a run succeeds).
+For `m_gen_ai_agent_trajectory`, its incremental `DELETE` is scoped to
+`touched_traces` still present in `stg_spans_dedup`, so fully expired traces
+absent from `stg_spans_dedup` are not deleted, while traces still in
+`stg_spans_dedup` are rewritten (dropping expired spans of straddling traces).
+For the opt-in log rollup (disabled by default), running
+`dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true --full-refresh`
+likewise rebuilds the unprotected `stg_logs_run_window` with
+`window_start = 1970-01-01 00:00:00+00`, so `m_otel_log_volume_rollup` deletes
+every hour (`usage_hour >= window_start`) since that cutoff and only re-inserts
+hours still present in raw `otel_logs`, even if `protected: true` is set.
+For schema upgrades that must keep long-term expired history (or any
+`protected: true` table, which keeps its existing schema on `--full-refresh`),
+add nullable columns in place with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`
+followed by a normal incremental run. If you follow up with a targeted backfill
+(`--vars=run_timestamp=...` or a temporarily widened lookback as described in
+[When to run](#when-to-run)), keep the resulting `window_start` (after
+subtracting the lookback) and, for `otel_marts`, the entire first UTC date
+`DATE(window_start)` deleted by `m_gen_ai_sessions_daily` fully inside raw
+retention so neither hourly marts nor partly expired oldest session days lose
+history. Other structural changes (partitioning or clustering) require
+recreating the table or a full refresh, because an incremental run only inserts
+rows.
 
 ## Troubleshooting
 

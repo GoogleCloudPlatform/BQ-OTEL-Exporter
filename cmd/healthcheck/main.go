@@ -300,8 +300,12 @@ func dialFallbackDelay(ctx context.Context, numAddrs int) time.Duration {
 
 // dialVerifiedAddrs dials pre-verified numeric loopback IPs using Happy
 // Eyeballs-style staggering within the caller's shared deadline. The first
-// successful connection cancels all sibling dial contexts, and any losing
-// connection that completes concurrently is closed before returning.
+// successful connection cancels all sibling dial contexts; each losing dial
+// closes its own connection (possibly asynchronously after dialVerifiedAddrs
+// returns). When multiple addresses are dialed, a connection winning as the
+// deadline expires (context.DeadlineExceeded) is returned rather than
+// discarded, whereas explicit parent cancellation (context.Canceled) closes
+// any pending or arriving winner and returns the cancellation error.
 func dialVerifiedAddrs(ctx context.Context, dialFn dialContextFunc, network string, verified []string, port string) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -365,24 +369,30 @@ func dialVerifiedAddrs(ctx context.Context, dialFn dialContextFunc, network stri
 	failed := 0
 	var lastErr error
 
+	takeWinner := func() (net.Conn, error) {
+		mu.Lock()
+		conn := winner
+		winner = nil
+		mu.Unlock()
+		if err := ctx.Err(); errors.Is(err, context.Canceled) {
+			if conn != nil {
+				_ = conn.Close()
+			}
+			return nil, err
+		}
+		return conn, nil
+	}
+
 	for {
 		select {
 		case <-winCh:
-			mu.Lock()
-			conn := winner
-			winner = nil
-			mu.Unlock()
-			return conn, nil
+			return takeWinner()
 		default:
 		}
 
 		select {
 		case <-winCh:
-			mu.Lock()
-			conn := winner
-			winner = nil
-			mu.Unlock()
-			return conn, nil
+			return takeWinner()
 
 		case err := <-errCh:
 			lastErr = err
@@ -397,10 +407,10 @@ func dialVerifiedAddrs(ctx context.Context, dialFn dialContextFunc, network stri
 				launch(verified[nextIdx])
 				nextIdx++
 				if nextIdx < len(verified) {
-					timer.Reset(stagger)
+					resetTimer(timer, stagger)
 					timerC = timer.C
 				} else {
-					timer.Stop()
+					stopTimer(timer)
 					timerC = nil
 				}
 			}
@@ -410,7 +420,7 @@ func dialVerifiedAddrs(ctx context.Context, dialFn dialContextFunc, network stri
 				launch(verified[nextIdx])
 				nextIdx++
 				if nextIdx < len(verified) {
-					timer.Reset(stagger)
+					resetTimer(timer, stagger)
 				} else {
 					timerC = nil
 				}
@@ -426,10 +436,40 @@ func dialVerifiedAddrs(ctx context.Context, dialFn dialContextFunc, network stri
 			mu.Unlock()
 			cancel()
 			if conn != nil {
+				if !errors.Is(ctx.Err(), context.Canceled) {
+					return conn, nil
+				}
 				_ = conn.Close()
 			}
 			return nil, ctx.Err()
 		}
+	}
+}
+
+func stopTimer(timer *time.Timer) {
+	// Non-blocking drain is defensive (Go 1.23+ timers already discard stale
+	// ticks on Stop/Reset, so a blocking receive here could deadlock).
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+}
+
+func resetTimer(timer *time.Timer, d time.Duration) {
+	stopTimer(timer)
+	timer.Reset(d)
+}
+
+func withDialDeadline(dialFn dialContextFunc, deadline time.Time) dialContextFunc {
+	return func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+		if existing, hasDeadline := dialCtx.Deadline(); !hasDeadline || deadline.Before(existing) {
+			var cancel context.CancelFunc
+			dialCtx, cancel = context.WithDeadline(dialCtx, deadline)
+			defer cancel()
+		}
+		return dialFn(dialCtx, network, addr)
 	}
 }
 
@@ -496,6 +536,12 @@ func probeWithOptions(parent context.Context, opts probeOptions) error {
 
 	ctx, cancel := context.WithTimeout(parent, opts.timeout)
 	defer cancel()
+
+	if transport.DialContext != nil {
+		if deadline, ok := ctx.Deadline(); ok {
+			transport.DialContext = withDialDeadline(transport.DialContext, deadline)
+		}
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {

@@ -41223,6 +41223,11 @@ type collectorPreparedBatch struct {
 	recordCount int64
 }
 
+const (
+	collectorPortBindMaxAttempts = 5
+	collectorPortBindRetryDelay  = 15 * time.Millisecond
+)
+
 func reserveLoopbackAddr(ctx context.Context) (net.Listener, string, error) {
 	var lc net.ListenConfig
 	lis, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
@@ -41230,6 +41235,324 @@ func reserveLoopbackAddr(ctx context.Context) (net.Listener, string, error) {
 		return nil, "", fmt.Errorf("reserving loopback TCP port: %w", err)
 	}
 	return lis, lis.Addr().String(), nil
+}
+
+func containsBoundToken(msg, needle string, checkPrefixBoundary bool) bool {
+	if needle == "" {
+		return false
+	}
+	start := 0
+	for {
+		idx := strings.Index(msg[start:], needle)
+		if idx < 0 {
+			return false
+		}
+		absStart := start + idx
+		end := absStart + len(needle)
+		prefixOK := !checkPrefixBoundary || absStart == 0 || ((msg[absStart-1] < '0' || msg[absStart-1] > '9') && msg[absStart-1] != '.')
+		suffixOK := end == len(msg) || msg[end] < '0' || msg[end] > '9'
+		if prefixOK && suffixOK {
+			return true
+		}
+		start = end
+	}
+}
+
+func hasCollectorBindPhrase(line string) bool {
+	lower := strings.ToLower(line)
+	return strings.Contains(lower, "address already in use") ||
+		strings.Contains(lower, "only one usage of each socket address")
+}
+
+func lineMatchesReservedAddr(line string, reservedAddrs []string) bool {
+	for _, addr := range reservedAddrs {
+		if addr == "" {
+			continue
+		}
+		if containsBoundToken(line, addr, true) {
+			return true
+		}
+		if _, port, splitErr := net.SplitHostPort(addr); splitErr == nil && port != "" && containsBoundToken(line, ":"+port, false) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCollectorStartupPortBindErr(err error, reservedAddrs []string) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "collector exited before becoming ready") {
+		return false
+	}
+	for line := range strings.SplitSeq(msg, "\n") {
+		if hasCollectorBindPhrase(line) && lineMatchesReservedAddr(line, reservedAddrs) {
+			return true
+		}
+	}
+	return false
+}
+
+type collectorLaunchSpec struct {
+	collectorBin    string
+	collectorBinArg string
+	rawYAML         []byte
+	cfg             RunnerConfig
+	signal          string
+	useBQFake       bool
+	fakeSrv         *bqfake.Server
+	extraOTLPCount  int
+	maxProcs        int
+	// beforeStart, when non-nil, is invoked once on attempt 1 after
+	// rewriteCollectorLoopbackConfig succeeds and while the initial loopback
+	// reservation listeners are still held.
+	beforeStart func(meta collectorRewriteMeta) error
+}
+
+type startedCollectorProcess struct {
+	cmd         *exec.Cmd
+	doneCh      <-chan struct{}
+	cmdWaitErr  *error
+	diag        *boundedDiagBuffer
+	meta        collectorRewriteMeta
+	otlpAddr    string
+	healthAddr  string
+	metricsAddr string
+	childDone   bool
+	tempCfg     string
+	storageDir  string
+}
+
+func (s *startedCollectorProcess) terminate() {
+	if s == nil {
+		return
+	}
+	if !s.childDone && s.cmd != nil && s.cmd.Process != nil {
+		stopCollectorProcess(s.cmd.Process)
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-s.doneCh:
+		case <-timer.C:
+			_ = s.cmd.Process.Kill()
+			<-s.doneCh
+		}
+		s.childDone = true
+	}
+}
+
+func (s *startedCollectorProcess) finalizeShutdown(ctxErr error) error {
+	var shutdownErr error
+	s.childDone, shutdownErr = finalizeCollectorShutdown(s.cmd.Process, s.doneCh, s.cmdWaitErr, ctxErr, s.diag)
+	return shutdownErr
+}
+
+func (s *startedCollectorProcess) cleanup() {
+	if s == nil {
+		return
+	}
+	s.terminate()
+	if s.tempCfg != "" {
+		_ = os.Remove(s.tempCfg)
+		s.tempCfg = ""
+	}
+	if s.storageDir != "" {
+		_ = os.RemoveAll(s.storageDir)
+		s.storageDir = ""
+	}
+}
+
+func startCollectorWithLoopbackRetry(ctx context.Context, spec collectorLaunchSpec) (*startedCollectorProcess, error) {
+	binArg := spec.collectorBinArg
+	if binArg == "" {
+		binArg = spec.collectorBin
+	}
+	for attempt := 1; attempt <= collectorPortBindMaxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		storageRoot, err := os.MkdirTemp("", "bq-otel-collector-storage-*")
+		if err != nil {
+			return nil, fmt.Errorf("creating temporary collector storage directory: %w", err)
+		}
+
+		otlpLis, otlpAddr, err := reserveLoopbackAddr(ctx)
+		if err != nil {
+			_ = os.RemoveAll(storageRoot)
+			return nil, err
+		}
+		healthLis, healthAddr, err := reserveLoopbackAddr(ctx)
+		if err != nil {
+			_ = otlpLis.Close()
+			_ = os.RemoveAll(storageRoot)
+			return nil, err
+		}
+		metricsLis, metricsAddr, err := reserveLoopbackAddr(ctx)
+		if err != nil {
+			_ = otlpLis.Close()
+			_ = healthLis.Close()
+			_ = os.RemoveAll(storageRoot)
+			return nil, err
+		}
+
+		extraCount := max(0, spec.extraOTLPCount)
+		extraListeners := make([]net.Listener, 0, extraCount)
+		extraOTLPAddrs := make([]string, 0, extraCount)
+		closeReservedListeners := func() {
+			_ = otlpLis.Close()
+			_ = healthLis.Close()
+			_ = metricsLis.Close()
+			for _, l := range extraListeners {
+				_ = l.Close()
+			}
+		}
+		for range extraCount {
+			exLis, exAddr, exErr := reserveLoopbackAddr(ctx)
+			if exErr != nil {
+				closeReservedListeners()
+				_ = os.RemoveAll(storageRoot)
+				return nil, exErr
+			}
+			extraListeners = append(extraListeners, exLis)
+			extraOTLPAddrs = append(extraOTLPAddrs, exAddr)
+		}
+
+		metricsHost, metricsPortStr, splitErr := net.SplitHostPort(metricsAddr)
+		if splitErr != nil {
+			closeReservedListeners()
+			_ = os.RemoveAll(storageRoot)
+			return nil, fmt.Errorf("splitting metrics address %q: %w", metricsAddr, splitErr)
+		}
+		metricsPort, portErr := strconv.Atoi(metricsPortStr)
+		if portErr != nil {
+			closeReservedListeners()
+			_ = os.RemoveAll(storageRoot)
+			return nil, fmt.Errorf("parsing metrics port %q: %w", metricsPortStr, portErr)
+		}
+
+		override := collectorEndpointOverride{
+			otlpAddr:       otlpAddr,
+			extraOTLPAddrs: extraOTLPAddrs,
+			healthAddr:     healthAddr,
+			metricsHost:    metricsHost,
+			metricsPort:    metricsPort,
+			storageRoot:    storageRoot,
+			useBQFake:      spec.useBQFake,
+		}
+		if spec.fakeSrv != nil {
+			override.fakeGRPCURL = spec.fakeSrv.Addr()
+			override.fakeRESTURL = strings.TrimRight(spec.fakeSrv.RESTURL(), "/") + "/bigquery/v2/"
+		}
+
+		rewrittenYAML, meta, err := rewriteCollectorLoopbackConfig(spec.rawYAML, spec.cfg, spec.signal, override)
+		if err != nil {
+			closeReservedListeners()
+			_ = os.RemoveAll(storageRoot)
+			return nil, err
+		}
+
+		if attempt == 1 && spec.beforeStart != nil {
+			if bErr := spec.beforeStart(meta); bErr != nil {
+				closeReservedListeners()
+				_ = os.RemoveAll(storageRoot)
+				return nil, bErr
+			}
+		}
+
+		tempCfgFile, err := os.CreateTemp("", "bq-otel-collector-*.yaml")
+		if err != nil {
+			closeReservedListeners()
+			_ = os.RemoveAll(storageRoot)
+			return nil, fmt.Errorf("creating temporary collector config: %w", err)
+		}
+		tempCfgPath := tempCfgFile.Name()
+		if _, writeErr := tempCfgFile.Write(rewrittenYAML); writeErr != nil {
+			_ = tempCfgFile.Close()
+			closeReservedListeners()
+			_ = os.Remove(tempCfgPath)
+			_ = os.RemoveAll(storageRoot)
+			return nil, fmt.Errorf("writing temporary collector config: %w", writeErr)
+		}
+		if closeErr := tempCfgFile.Close(); closeErr != nil {
+			closeReservedListeners()
+			_ = os.Remove(tempCfgPath)
+			_ = os.RemoveAll(storageRoot)
+			return nil, fmt.Errorf("closing temporary collector config: %w", closeErr)
+		}
+
+		reservedAddrs := make([]string, 0, 3+len(extraOTLPAddrs))
+		reservedAddrs = append(reservedAddrs, otlpAddr, healthAddr, metricsAddr)
+		reservedAddrs = append(reservedAddrs, extraOTLPAddrs...)
+
+		closeReservedListeners()
+
+		diag := &boundedDiagBuffer{}
+		if meta.activeExporterDiagnosticID == interpolatedExporterPlaceholder && meta.activeExporterID != "" {
+			diag.SetExporterIDRedaction(meta.activeExporterID)
+		}
+		diagSecrets := slices.Clone(meta.rawCredentialSecrets)
+		if spec.cfg.CollectorAllowLive {
+			diagSecrets = append(diagSecrets, collectEndpointURLSecrets(meta.effectiveEndpoint)...)
+		}
+		diag.SetCredentialRedactions(meta.effectiveCredentials, diagSecrets...)
+
+		cmd := exec.CommandContext(ctx, spec.collectorBin, "--config="+tempCfgPath)
+		cmd.Env = buildCollectorEnv(spec.maxProcs)
+		cmd.Stdout = diag
+		cmd.Stderr = diag
+		cmd.Cancel = func() error {
+			stopCollectorProcess(cmd.Process)
+			return nil
+		}
+		cmd.WaitDelay = 10 * time.Second
+
+		if startErr := cmd.Start(); startErr != nil {
+			_ = os.Remove(tempCfgPath)
+			_ = os.RemoveAll(storageRoot)
+			return nil, fmt.Errorf("starting collector %q: %w", binArg, startErr)
+		}
+
+		doneCh := make(chan struct{})
+		var cmdWaitErr error
+		go func() {
+			cmdWaitErr = cmd.Wait()
+			close(doneCh)
+		}()
+
+		proc := &startedCollectorProcess{
+			cmd:         cmd,
+			doneCh:      doneCh,
+			cmdWaitErr:  &cmdWaitErr,
+			diag:        diag,
+			meta:        meta,
+			otlpAddr:    otlpAddr,
+			healthAddr:  healthAddr,
+			metricsAddr: metricsAddr,
+			tempCfg:     tempCfgPath,
+			storageDir:  storageRoot,
+		}
+
+		readyErr := waitCollectorReady(ctx, doneCh, &cmdWaitErr, diag, healthAddr, meta.healthCheckPath, metricsAddr, otlpAddr, meta.hasHealthCheck)
+		if readyErr == nil {
+			return proc, nil
+		}
+
+		proc.cleanup()
+		if attempt < collectorPortBindMaxAttempts && ctx.Err() == nil && isCollectorStartupPortBindErr(readyErr, reservedAddrs) {
+			timer := time.NewTimer(collectorPortBindRetryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
+		return nil, readyErr
+	}
+	return nil, ctx.Err()
 }
 
 func ensureInlineYAMLSubmap(parent map[string]any, key, pathDesc string) (map[string]any, error) {
@@ -50523,243 +50846,125 @@ func runCollectorSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, sig
 		fakeSrv.SeedDataset(cfg.ProjectID, cfg.DatasetID, cfg.Location)
 	}
 
-	storageRoot, err := os.MkdirTemp("", "bq-otel-collector-storage-*")
-	if err != nil {
-		return SignalResult{}, nil, fmt.Errorf("creating temporary collector storage directory: %w", err)
-	}
-	defer func() { _ = os.RemoveAll(storageRoot) }()
-
-	otlpLis, otlpAddr, err := reserveLoopbackAddr(ctx)
-	if err != nil {
-		return SignalResult{}, nil, err
-	}
-	healthLis, healthAddr, err := reserveLoopbackAddr(ctx)
-	if err != nil {
-		_ = otlpLis.Close()
-		return SignalResult{}, nil, err
-	}
-	metricsLis, metricsAddr, err := reserveLoopbackAddr(ctx)
-	if err != nil {
-		_ = otlpLis.Close()
-		_ = healthLis.Close()
-		return SignalResult{}, nil, err
-	}
-
-	extraCount := max(0, countActiveSignalOTLPReceivers(rawYAML, signal)-1)
-	extraListeners := make([]net.Listener, 0, extraCount)
-	extraOTLPAddrs := make([]string, 0, extraCount)
-	closeReservedListeners := func() {
-		_ = otlpLis.Close()
-		_ = healthLis.Close()
-		_ = metricsLis.Close()
-		for _, l := range extraListeners {
-			_ = l.Close()
-		}
-	}
-	for range extraCount {
-		exLis, exAddr, exErr := reserveLoopbackAddr(ctx)
-		if exErr != nil {
-			closeReservedListeners()
-			return SignalResult{}, nil, exErr
-		}
-		extraListeners = append(extraListeners, exLis)
-		extraOTLPAddrs = append(extraOTLPAddrs, exAddr)
-	}
-
-	metricsHost, metricsPortStr, splitErr := net.SplitHostPort(metricsAddr)
-	if splitErr != nil {
-		closeReservedListeners()
-		return SignalResult{}, nil, fmt.Errorf("splitting metrics address %q: %w", metricsAddr, splitErr)
-	}
-	metricsPort, portErr := strconv.Atoi(metricsPortStr)
-	if portErr != nil {
-		closeReservedListeners()
-		return SignalResult{}, nil, fmt.Errorf("parsing metrics port %q: %w", metricsPortStr, portErr)
-	}
-
-	override := collectorEndpointOverride{
-		otlpAddr:       otlpAddr,
-		extraOTLPAddrs: extraOTLPAddrs,
-		healthAddr:     healthAddr,
-		metricsHost:    metricsHost,
-		metricsPort:    metricsPort,
-		storageRoot:    storageRoot,
-		useBQFake:      useBQFake,
-	}
-	if fakeSrv != nil {
-		override.fakeGRPCURL = fakeSrv.Addr()
-		override.fakeRESTURL = strings.TrimRight(fakeSrv.RESTURL(), "/") + "/bigquery/v2/"
-	}
-
-	rewrittenYAML, meta, err := rewriteCollectorLoopbackConfig(rawYAML, cfg, signal, override)
-	if err != nil {
-		closeReservedListeners()
-		return SignalResult{}, nil, err
-	}
-	if fakeSrv != nil && meta.effectiveTable != collectorTargetTable(signal) {
-		if seedErr := fakeSrv.SeedTable(cfg.ProjectID, cfg.DatasetID, meta.effectiveTable, signalTableSchema(signal)); seedErr != nil {
-			closeReservedListeners()
-			return SignalResult{}, nil, fmt.Errorf("seeding custom table %q in bqfake: %w", meta.effectiveTable, seedErr)
-		}
-	}
-
-	tempCfgFile, err := os.CreateTemp("", "bq-otel-collector-*.yaml")
-	if err != nil {
-		closeReservedListeners()
-		return SignalResult{}, nil, fmt.Errorf("creating temporary collector config: %w", err)
-	}
-	tempCfgPath := tempCfgFile.Name()
-	defer func() { _ = os.Remove(tempCfgPath) }()
-	if _, writeErr := tempCfgFile.Write(rewrittenYAML); writeErr != nil {
-		_ = tempCfgFile.Close()
-		closeReservedListeners()
-		return SignalResult{}, nil, fmt.Errorf("writing temporary collector config: %w", writeErr)
-	}
-	if closeErr := tempCfgFile.Close(); closeErr != nil {
-		closeReservedListeners()
-		return SignalResult{}, nil, fmt.Errorf("closing temporary collector config: %w", closeErr)
-	}
-
-	usesNullIDTracker := signal == "logs" && !meta.effectiveLogsSynthesizeInsertID && !cfg.UpstreamInsertID
-	usesTaggedTracker := signal == "metrics" || (signal == "logs" && meta.effectiveLogsSynthesizeInsertID && !cfg.UpstreamInsertID)
-	faultSimEnabled := fakeSrv != nil && (cfg.SimulateThrottleEvery > 0 || cfg.SimulateAckDelay > 0)
-	if faultSimEnabled && cfg.TargetRate > 0 {
-		var limit int64
-		if usesNullIDTracker {
-			limit = int64(fakeSrv.MaxTrackedNullIDLogRows())
-		} else {
-			limit = int64(fakeSrv.MaxTrackedGeneratedRowsForSignal(signal, usesTaggedTracker))
-		}
-		estimatedRows := max(int64(1), int64(math.Round(float64(cfg.TargetRate)*cfg.Duration.Seconds())))
-		if estimatedRows > limit {
-			closeReservedListeners()
-			return SignalResult{}, nil, fmt.Errorf(
-				"estimated steady-state volume (%d rows at rate=%d for duration=%s) exceeds bqfake unique-acked row tracking limit (%d) on destination table %q; lower -rate or -duration so fault-simulated runs stay within %d unique rows, or omit -simulate-throttle-every / -simulate-ack-delay",
-				estimatedRows, cfg.TargetRate, cfg.Duration, limit, meta.effectiveTable, limit,
-			)
-		}
-	}
-	effectiveUniquePayloads := cfg.UniquePayloads
-	usePrebuilt := !effectiveUniquePayloads && !collectorUsesDynamicPacing(cfg)
-	if usePrebuilt {
-		if bErr := validatePrebuiltBatchBudget(cfg); bErr != nil {
-			closeReservedListeners()
-			return SignalResult{}, nil, bErr
-		}
-	}
-	batchCfg := cfg
+	var (
+		usesNullIDTracker       bool
+		usesTaggedTracker       bool
+		faultSimEnabled         = fakeSrv != nil && (cfg.SimulateThrottleEvery > 0 || cfg.SimulateAckDelay > 0)
+		effectiveUniquePayloads = cfg.UniquePayloads
+		batchCfg                = cfg
+		workerBatches           [][]collectorWorkerBatch
+		treeStride              uint64 = 7
+		makeBatch               func(int) (collectorPreparedBatch, error)
+		warmupPartialMakeBatch  func(int) (collectorPreparedBatch, error)
+		steadyPartialMakeBatch  func(int) (collectorPreparedBatch, error)
+		warmupEpochOffset       uint64
+	)
 	batchCfg.UniquePayloads = effectiveUniquePayloads
 
-	var (
-		workerBatches          [][]collectorWorkerBatch
-		treeStride             uint64 = 7
-		makeBatch              func(int) (collectorPreparedBatch, error)
-		warmupPartialMakeBatch func(int) (collectorPreparedBatch, error)
-		steadyPartialMakeBatch func(int) (collectorPreparedBatch, error)
-	)
-	if usePrebuilt && cfg.Workers > 0 {
-		geom := computeWorkerSlotGeometry(cfg, signal)
-		if geom.seedBatchCount > 0 {
-			seedMakeBatch, sErr := newCollectorBatchBuilder(batchCfg, signal)
-			if sErr != nil {
-				closeReservedListeners()
-				return SignalResult{}, nil, sErr
-			}
-			seedBatches := make([]collectorPreparedBatch, geom.seedBatchCount)
-			for i := range geom.seedBatchCount {
-				sb, bErr := seedMakeBatch(cfg.BatchSize)
-				if bErr != nil {
-					closeReservedListeners()
-					return SignalResult{}, nil, bErr
+	started, err := startCollectorWithLoopbackRetry(ctx, collectorLaunchSpec{
+		collectorBin:    resolvedBin,
+		collectorBinArg: cfg.CollectorBin,
+		rawYAML:         rawYAML,
+		cfg:             cfg,
+		signal:          signal,
+		useBQFake:       useBQFake,
+		fakeSrv:         fakeSrv,
+		extraOTLPCount:  max(0, countActiveSignalOTLPReceivers(rawYAML, signal)-1),
+		maxProcs:        cfg.MaxProcs,
+		beforeStart: func(meta collectorRewriteMeta) error {
+			if fakeSrv != nil && meta.effectiveTable != collectorTargetTable(signal) {
+				if seedErr := fakeSrv.SeedTable(cfg.ProjectID, cfg.DatasetID, meta.effectiveTable, signalTableSchema(signal)); seedErr != nil {
+					return fmt.Errorf("seeding custom table %q in bqfake: %w", meta.effectiveTable, seedErr)
 				}
-				seedBatches[i] = sb
 			}
-			workerBatches = buildCollectorWorkerBatchesFromPrebuilt(cfg.Workers, seedBatches, true)
-			seedBatches = nil
+
+			usesNullIDTracker = signal == "logs" && !meta.effectiveLogsSynthesizeInsertID && !cfg.UpstreamInsertID
+			usesTaggedTracker = signal == "metrics" || (signal == "logs" && meta.effectiveLogsSynthesizeInsertID && !cfg.UpstreamInsertID)
+			if faultSimEnabled && cfg.TargetRate > 0 {
+				var limit int64
+				if usesNullIDTracker {
+					limit = int64(fakeSrv.MaxTrackedNullIDLogRows())
+				} else {
+					limit = int64(fakeSrv.MaxTrackedGeneratedRowsForSignal(signal, usesTaggedTracker))
+				}
+				estimatedRows := max(int64(1), int64(math.Round(float64(cfg.TargetRate)*cfg.Duration.Seconds())))
+				if estimatedRows > limit {
+					return fmt.Errorf(
+						"estimated steady-state volume (%d rows at rate=%d for duration=%s) exceeds bqfake unique-acked row tracking limit (%d) on destination table %q; lower -rate or -duration so fault-simulated runs stay within %d unique rows, or omit -simulate-throttle-every / -simulate-ack-delay",
+						estimatedRows, cfg.TargetRate, cfg.Duration, limit, meta.effectiveTable, limit,
+					)
+				}
+			}
+
+			usePrebuilt := !effectiveUniquePayloads && !collectorUsesDynamicPacing(cfg)
+			if usePrebuilt {
+				if bErr := validatePrebuiltBatchBudget(cfg); bErr != nil {
+					return bErr
+				}
+			}
+			if usePrebuilt && cfg.Workers > 0 {
+				geom := computeWorkerSlotGeometry(cfg, signal)
+				if geom.seedBatchCount > 0 {
+					seedMakeBatch, sErr := newCollectorBatchBuilder(batchCfg, signal)
+					if sErr != nil {
+						return sErr
+					}
+					seedBatches := make([]collectorPreparedBatch, geom.seedBatchCount)
+					for i := range geom.seedBatchCount {
+						sb, bErr := seedMakeBatch(cfg.BatchSize)
+						if bErr != nil {
+							return bErr
+						}
+						seedBatches[i] = sb
+					}
+					workerBatches = buildCollectorWorkerBatchesFromPrebuilt(cfg.Workers, seedBatches, true)
+					seedBatches = nil
+					if signal == "logs" && cfg.WorkloadProfile == WorkloadProfileAccessLogs {
+						treeStride = computePrebuiltAccessLogSeqStride(geom.seedBatchCount, cfg.BatchSize)
+					} else {
+						treeStride = computePrebuiltTreeStride(geom.seedBatchCount, cfg.BatchSize)
+					}
+				}
+			}
+			if len(workerBatches) == 0 {
+				var makeBatchSeed uint64
+				if cfg.WarmupDuration > 0 && !usePrebuilt {
+					makeBatchSeed = uint64(warmupTreeBaseOffset)
+				}
+				var mErr error
+				makeBatch, mErr = newCollectorBatchBuilderWithSeed(batchCfg, signal, makeBatchSeed)
+				if mErr != nil {
+					return mErr
+				}
+				warmupPartialMakeBatch = makeBatch
+				steadyPartialMakeBatch = makeBatch
+				if signal == "logs" && cfg.WorkloadProfile == WorkloadProfileAccessLogs {
+					treeStride = computePrebuiltAccessLogSeqStride(1, cfg.BatchSize)
+				} else {
+					treeStride = computePrebuiltTreeStride(1, cfg.BatchSize)
+				}
+			}
 			if signal == "logs" && cfg.WorkloadProfile == WorkloadProfileAccessLogs {
-				treeStride = computePrebuiltAccessLogSeqStride(geom.seedBatchCount, cfg.BatchSize)
+				warmupEpochOffset = max(uint64(1), (uint64(warmupAccessLogSeqOffset)+treeStride-1)/treeStride)
 			} else {
-				treeStride = computePrebuiltTreeStride(geom.seedBatchCount, cfg.BatchSize)
+				warmupEpochOffset = max(uint64(1), (uint64(warmupTreeBaseOffset)+treeStride-1)/treeStride)
 			}
-		}
+			return nil
+		},
+	})
+	if err != nil {
+		return SignalResult{}, nil, err
 	}
-	if len(workerBatches) == 0 {
-		var makeBatchSeed uint64
-		if cfg.WarmupDuration > 0 && !usePrebuilt {
-			makeBatchSeed = uint64(warmupTreeBaseOffset)
-		}
-		makeBatch, err = newCollectorBatchBuilderWithSeed(batchCfg, signal, makeBatchSeed)
-		if err != nil {
-			closeReservedListeners()
-			return SignalResult{}, nil, err
-		}
-		warmupPartialMakeBatch = makeBatch
-		steadyPartialMakeBatch = makeBatch
-		if signal == "logs" && cfg.WorkloadProfile == WorkloadProfileAccessLogs {
-			treeStride = computePrebuiltAccessLogSeqStride(1, cfg.BatchSize)
-		} else {
-			treeStride = computePrebuiltTreeStride(1, cfg.BatchSize)
-		}
-	}
-	var warmupEpochOffset uint64
-	if signal == "logs" && cfg.WorkloadProfile == WorkloadProfileAccessLogs {
-		warmupEpochOffset = max(uint64(1), (uint64(warmupAccessLogSeqOffset)+treeStride-1)/treeStride)
-	} else {
-		warmupEpochOffset = max(uint64(1), (uint64(warmupTreeBaseOffset)+treeStride-1)/treeStride)
-	}
+	defer started.cleanup()
 
-	closeReservedListeners()
-
-	diag := &boundedDiagBuffer{}
-	if meta.activeExporterDiagnosticID == interpolatedExporterPlaceholder && meta.activeExporterID != "" {
-		diag.SetExporterIDRedaction(meta.activeExporterID)
-	}
-	diagSecrets := slices.Clone(meta.rawCredentialSecrets)
-	if cfg.CollectorAllowLive {
-		diagSecrets = append(diagSecrets, collectEndpointURLSecrets(meta.effectiveEndpoint)...)
-	}
-	diag.SetCredentialRedactions(meta.effectiveCredentials, diagSecrets...)
-	cmd := exec.CommandContext(ctx, resolvedBin, "--config="+tempCfgPath)
-	cmd.Env = buildCollectorEnv(cfg.MaxProcs)
-	cmd.Stdout = diag
-	cmd.Stderr = diag
-	cmd.Cancel = func() error {
-		stopCollectorProcess(cmd.Process)
-		return nil
-	}
-	cmd.WaitDelay = 10 * time.Second
-
-	if startErr := cmd.Start(); startErr != nil {
-		return SignalResult{}, nil, fmt.Errorf("starting collector %q: %w", cfg.CollectorBin, startErr)
-	}
-
-	doneCh := make(chan struct{})
-	var cmdWaitErr error
-	go func() {
-		cmdWaitErr = cmd.Wait()
-		close(doneCh)
-	}()
-
-	childDone := false
-	terminateCollector := func() {
-		if !childDone && cmd.Process != nil {
-			stopCollectorProcess(cmd.Process)
-			timer := time.NewTimer(5 * time.Second)
-			defer timer.Stop()
-			select {
-			case <-doneCh:
-			case <-timer.C:
-				_ = cmd.Process.Kill()
-				<-doneCh
-			}
-			childDone = true
-		}
-	}
-	defer terminateCollector()
-
-	if readyErr := waitCollectorReady(ctx, doneCh, &cmdWaitErr, diag, healthAddr, meta.healthCheckPath, metricsAddr, otlpAddr, meta.hasHealthCheck); readyErr != nil {
-		return SignalResult{}, nil, readyErr
-	}
+	cmd := started.cmd
+	doneCh := started.doneCh
+	cmdWaitErr := started.cmdWaitErr
+	diag := started.diag
+	meta := started.meta
+	otlpAddr := started.otlpAddr
+	metricsAddr := started.metricsAddr
+	terminateCollector := started.terminate
 
 	metricsClientHTTP := &http.Client{Timeout: 2 * time.Second}
 	defer metricsClientHTTP.CloseIdleConnections()
@@ -50923,7 +51128,7 @@ func runCollectorSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, sig
 		}
 		warmupAfter, _, drainErr := drainCollectorPipelineWithBatchWait(
 			ctx, metricsClientHTTP, metricsAddr, signal, meta.activeExporterID,
-			baseMetrics, warmupStats.recordsSubmitted, drainTimeout, doneCh, &cmdWaitErr, diag,
+			baseMetrics, warmupStats.recordsSubmitted, drainTimeout, doneCh, cmdWaitErr, diag,
 			warmupSinkAckedBefore, warmupSinkAckedFn, batchWaitCfg,
 		)
 		if drainErr != nil {
@@ -51124,7 +51329,7 @@ func runCollectorSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, sig
 	} else {
 		afterMetrics, idleBatchWait, drainErr = drainCollectorPipelineWithBatchWait(
 			ctx, metricsClientHTTP, metricsAddr, signal, meta.activeExporterID,
-			baseMetrics, steadyStats.recordsSubmitted, drainTimeout, doneCh, &cmdWaitErr, diag,
+			baseMetrics, steadyStats.recordsSubmitted, drainTimeout, doneCh, cmdWaitErr, diag,
 			sinkAckedBefore, sinkAckedFn, batchWaitCfg,
 		)
 	}
@@ -51184,8 +51389,7 @@ func runCollectorSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, sig
 
 	_ = conn.Close()
 
-	var shutdownErr error
-	childDone, shutdownErr = finalizeCollectorShutdown(cmd.Process, doneCh, &cmdWaitErr, ctx.Err(), diag)
+	shutdownErr := started.finalizeShutdown(ctx.Err())
 
 	cpuUnavailable := !cpuBeforeOK || !cpuAfterOK
 	var cpuDeltaSec float64

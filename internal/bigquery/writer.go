@@ -174,7 +174,7 @@ type Writer struct {
 	// constructs a multiplexed managedwriter.Client with StreamPoolSize > 1.
 	sharedRetireMu sync.Mutex
 
-	// mu guards writer-wide lifecycle (closed, closeDone, closeErr,
+	// mu guards writer-wide lifecycle (closed, cancelDone, closeDone, closeErr,
 	// ownedCtx, ownedCancel, slots) and the pool-wide in-flight byte budget
 	// (inflightBytes, byteSignal). It is never held at the same time as any
 	// slot.mu.
@@ -184,6 +184,7 @@ type Writer struct {
 	inflightBytes int
 	byteSignal    chan struct{}
 	closed        bool
+	cancelDone    chan struct{}
 	closeDone     chan struct{}
 	closeErr      error
 
@@ -2556,11 +2557,17 @@ func (w *Writer) CloseContext(ctx context.Context) error {
 	}
 	w.mu.Lock()
 	if w.closed {
+		cancelDone := w.cancelDone
 		done := w.closeDone
 		w.mu.Unlock()
+		if cancelDone != nil {
+			<-cancelDone
+		}
 		return w.waitCloseDone(ctx, done)
 	}
 	w.closed = true
+	cancelDone := make(chan struct{})
+	w.cancelDone = cancelDone
 	done := make(chan struct{})
 	w.closeDone = done
 	slots := w.ensureSlotsLocked()
@@ -2594,6 +2601,7 @@ func (w *Writer) CloseContext(ctx context.Context) error {
 			gen.createCancel()
 		}
 	}
+	close(cancelDone)
 
 	finishClose := func() {
 		var errs []error
@@ -2670,14 +2678,23 @@ func (r realStream) AppendRows(ctx context.Context, data [][]byte, opts ...manag
 	return r.ms.AppendRows(ctx, data, opts...)
 }
 
-// Close reports a stream's expected terminal state as success. managedwriter
-// records io.EOF for a stream closed on purpose, and the cancellation of the
-// lifecycle context Writer.Close cancels just before closing the stream; a
-// clean shutdown is not a failure.
-func (r realStream) Close() error {
-	err := r.ms.Close()
-	if errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) {
+// normalizeStreamCloseError maps expected managedwriter terminal close states
+// to nil so clean shutdown is not reported as a failure. managedwriter records
+// io.EOF for an intentionally closed stream, context.Canceled after
+// Writer.CloseContext cancels the lifecycle context, and "writer not currently
+// attached" in non-multiplexed mode when an in-flight ManagedStream.AppendRows
+// already self-closed on <-ms.ctx.Done() before Close() ran.
+func normalizeStreamCloseError(err error) error {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) {
+		return nil
+	}
+	if strings.Contains(err.Error(), "writer not currently attached") {
 		return nil
 	}
 	return err
+}
+
+// Close reports a stream's expected terminal state as success.
+func (r realStream) Close() error {
+	return normalizeStreamCloseError(r.ms.Close())
 }

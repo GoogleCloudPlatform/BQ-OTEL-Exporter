@@ -893,3 +893,48 @@ func benchMetrics(withSecret bool) pmetric.Metrics {
 
 	return md
 }
+
+func benchWideFlatLog4096() plog.Logs {
+	ld := plog.NewLogs()
+	rl := ld.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("service.name", "wide-bench")
+	lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+	lr.Body().SetStr("wide flat attribute benchmark")
+	attrs := lr.Attributes()
+	attrs.EnsureCapacity(4096)
+	for i := 0; i < 4096; i++ {
+		attrs.PutStr("k_"+strconv.Itoa(i), "v_"+strconv.Itoa(i))
+	}
+	return ld
+}
+
+func BenchmarkSelectLogsWideFlatMap4096(b *testing.B) {
+	ld := benchWideFlatLog4096()
+	indices := []int{0}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		got := SelectLogs(ld, indices)
+		if got.LogRecordCount() != 1 {
+			b.Fatalf("LogRecordCount = %d, want 1", got.LogRecordCount())
+		}
+	}
+}
+
+func BenchmarkLogQuarantineRowsWideFlatMap4096(b *testing.B) {
+	ld := benchWideFlatLog4096()
+	entries := []QuarantineEntry{{Rejection: Rejection{Index: 0, Reason: ReasonAttributeCount}}}
+	opts := Options{
+		Limits: DefaultLimits(),
+		Now:    func() time.Time { return time.Unix(1_700_000_000, 0).UTC() },
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rows := LogQuarantineRows(ld, entries, opts)
+		if len(rows) != 1 {
+			b.Fatalf("len(rows) = %d, want 1", len(rows))
+		}
+	}
+}

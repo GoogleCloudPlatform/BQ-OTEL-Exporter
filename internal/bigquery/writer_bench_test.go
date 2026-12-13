@@ -352,6 +352,7 @@ const (
 	writerBenchGOMAXPROCSHelperSkipPrefix = "BQ_OTEL_WRITER_BENCH_GOMAXPROCS_HELPER_SKIP "
 	writerBenchHelperTimeout              = 30 * time.Second
 	writerBenchHelperWaitDelay            = 2 * time.Second
+	writerBenchGOMAXPROCSObserverInterval = 2 * time.Millisecond
 
 	writerBenchHelperCaseClosedWriter     = "closed_writer"
 	writerBenchHelperCaseStreamErrorDrain = "stream_error_drain"
@@ -370,13 +371,26 @@ type writerBenchHelperResult struct {
 	skipReason        string
 }
 
-func writerBenchHelperCaseFromArgs(args []string) (string, bool) {
+func writerBenchHelperCaseFromOptIn(envVal string, args []string) (string, bool) {
+	if envVal != "1" {
+		return "", false
+	}
 	for _, arg := range args {
 		if mode, ok := strings.CutPrefix(arg, writerBenchGOMAXPROCSHelperArgPrefix); ok && mode != "" {
 			return mode, true
 		}
 	}
 	return "", false
+}
+
+func validateWriterBenchHelperPID(markerPID, childPID, parentPID int) error {
+	if childPID <= 0 {
+		return fmt.Errorf("missing valid child pid=%d", childPID)
+	}
+	if markerPID <= 0 || markerPID == parentPID || markerPID != childPID {
+		return fmt.Errorf("reported pid=%d, want child pid=%d (parent pid=%d)", markerPID, childPID, parentPID)
+	}
+	return nil
 }
 
 // writerBenchSubprocessEnv returns a copy of base with any existing GOMAXPROCS
@@ -516,9 +530,12 @@ func runWriterBenchGOMAXPROCSHelperSubprocess(
 	if markerCount != 1 {
 		t.Fatalf("helper subprocess %q emitted %d completion markers, want 1:\n%s", mode, markerCount, out)
 	}
-	if res.pid <= 0 || res.pid == os.Getpid() {
-		t.Fatalf("helper subprocess %q reported invalid pid=%d (parent pid=%d):\n%s",
-			mode, res.pid, os.Getpid(), out)
+	var childPID int
+	if cmd.Process != nil {
+		childPID = cmd.Process.Pid
+	}
+	if err := validateWriterBenchHelperPID(res.pid, childPID, os.Getpid()); err != nil {
+		t.Fatalf("helper subprocess %q %v:\n%s", mode, err, out)
 	}
 	if !validChildProcs(res.activeGOMAXPROCS) {
 		t.Fatalf("helper subprocess %q ran with GOMAXPROCS=%d, unexpected for mode:\n%s",
@@ -527,18 +544,21 @@ func runWriterBenchGOMAXPROCSHelperSubprocess(
 	return res
 }
 
+func runWriterBenchHelperProcessIfSelected(t *testing.T, envVal string, args []string) bool {
+	t.Helper()
+	mode, ok := writerBenchHelperCaseFromOptIn(envVal, args)
+	if !ok {
+		return false
+	}
+	runWriterBenchGOMAXPROCSHelperCase(t, mode)
+	return true
+}
+
 // TestRunBenchmarkWriterAppendHelperProcess executes the GOMAXPROCS-shaping
 // BenchmarkWriterAppend runner assertions in an isolated child process so the
 // parent package test binary never mutates process-wide GOMAXPROCS.
 func TestRunBenchmarkWriterAppendHelperProcess(t *testing.T) {
-	if os.Getenv(writerBenchGOMAXPROCSHelperEnv) != "1" {
-		return
-	}
-	mode, ok := writerBenchHelperCaseFromArgs(flag.Args())
-	if !ok {
-		return
-	}
-	runWriterBenchGOMAXPROCSHelperCase(t, mode)
+	runWriterBenchHelperProcessIfSelected(t, os.Getenv(writerBenchGOMAXPROCSHelperEnv), flag.Args())
 }
 
 func runWriterBenchGOMAXPROCSHelperCase(t *testing.T, mode string) {
@@ -687,32 +707,60 @@ func runWriterBenchGOMAXPROCSHelperCase(t *testing.T, mode string) {
 	}
 }
 
+func startWriterBenchGOMAXPROCSObserver(
+	want int,
+	interval time.Duration,
+	sample func() int,
+) (observed *atomic.Int64, stop func()) {
+	if sample == nil {
+		sample = func() int { return runtime.GOMAXPROCS(0) }
+	}
+	var observedForeign atomic.Int64
+	ready := make(chan struct{})
+	stopCh := make(chan struct{})
+	var (
+		wg       sync.WaitGroup
+		stopOnce sync.Once
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		if got := sample(); got != want {
+			observedForeign.CompareAndSwap(0, int64(got))
+		}
+		close(ready)
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				if got := sample(); got != want {
+					observedForeign.CompareAndSwap(0, int64(got))
+				}
+			}
+		}
+	}()
+	<-ready
+	return &observedForeign, func() {
+		stopOnce.Do(func() {
+			close(stopCh)
+		})
+		wg.Wait()
+	}
+}
+
 func TestRunBenchmarkWriterAppend(t *testing.T) {
 	wantParentProcs := runtime.GOMAXPROCS(0)
 	writerBenchActiveParentRuns.Add(1)
 	t.Cleanup(func() { writerBenchActiveParentRuns.Add(-1) })
 
-	var observedForeignProcs atomic.Int64
-	observerReady := make(chan struct{})
-	stopObserver := make(chan struct{})
-	var observerWG sync.WaitGroup
-	observerWG.Add(1)
-	go func() {
-		defer observerWG.Done()
-		close(observerReady)
-		for {
-			if got := runtime.GOMAXPROCS(0); got != wantParentProcs {
-				observedForeignProcs.CompareAndSwap(0, int64(got))
-			}
-			select {
-			case <-stopObserver:
-				return
-			default:
-				runtime.Gosched()
-			}
-		}
-	}()
-	<-observerReady
+	observedForeignProcs, stopObserver := startWriterBenchGOMAXPROCSObserver(
+		wantParentProcs,
+		writerBenchGOMAXPROCSObserverInterval,
+		nil,
+	)
 
 	assertParentGOMAXPROCSUnchanged := func(tb testing.TB) {
 		tb.Helper()
@@ -724,8 +772,7 @@ func TestRunBenchmarkWriterAppend(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() {
-		close(stopObserver)
-		observerWG.Wait()
+		stopObserver()
 		if got := runtime.GOMAXPROCS(0); got != wantParentProcs {
 			t.Errorf("parent GOMAXPROCS after TestRunBenchmarkWriterAppend = %d, want %d", got, wantParentProcs)
 		}
@@ -755,7 +802,7 @@ func TestRunBenchmarkWriterAppend(t *testing.T) {
 		)
 		assertParentGOMAXPROCSUnchanged(t)
 		if res.skipped {
-			t.Skipf("helper subprocess skipped: %s", res.skipReason)
+			t.Fatalf("closed-writer helper subprocess unexpectedly skipped: %s", res.skipReason)
 		}
 	})
 
@@ -870,12 +917,102 @@ func TestWriterBenchGOMAXPROCSHelperEnvIsolation(t *testing.T) {
 		}
 	})
 
-	t.Run("ambient_helper_env_without_case_arg_is_noop", func(t *testing.T) {
+	t.Run("helper_opt_in_requires_env_and_case_arg", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			envVal   string
+			args     []string
+			wantMode string
+			wantOK   bool
+		}{
+			{
+				name:     "positive_closed_writer",
+				envVal:   "1",
+				args:     []string{writerBenchGOMAXPROCSHelperArgPrefix + writerBenchHelperCaseClosedWriter},
+				wantMode: writerBenchHelperCaseClosedWriter,
+				wantOK:   true,
+			},
+			{
+				name:     "positive_after_unrelated_args",
+				envVal:   "1",
+				args:     []string{"--", "other=val", writerBenchGOMAXPROCSHelperArgPrefix + writerBenchHelperCaseStreamErrorDrain},
+				wantMode: writerBenchHelperCaseStreamErrorDrain,
+				wantOK:   true,
+			},
+			{
+				name:   "missing_env",
+				envVal: "",
+				args:   []string{writerBenchGOMAXPROCSHelperArgPrefix + writerBenchHelperCaseClosedWriter},
+			},
+			{
+				name:   "wrong_env_value",
+				envVal: "0",
+				args:   []string{writerBenchGOMAXPROCSHelperArgPrefix + writerBenchHelperCaseClosedWriter},
+			},
+			{
+				name:   "nil_args",
+				envVal: "1",
+				args:   nil,
+			},
+			{
+				name:   "empty_case_suffix",
+				envVal: "1",
+				args:   []string{writerBenchGOMAXPROCSHelperArgPrefix},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				gotMode, gotOK := writerBenchHelperCaseFromOptIn(tc.envVal, tc.args)
+				if gotMode != tc.wantMode || gotOK != tc.wantOK {
+					t.Fatalf("writerBenchHelperCaseFromOptIn(%q, %v) = (%q, %v), want (%q, %v)",
+						tc.envVal, tc.args, gotMode, gotOK, tc.wantMode, tc.wantOK)
+				}
+			})
+		}
+	})
+
+	t.Run("helper_opt_in_without_case_arg_is_noop", func(t *testing.T) {
 		before := runtime.GOMAXPROCS(0)
-		t.Setenv(writerBenchGOMAXPROCSHelperEnv, "1")
-		TestRunBenchmarkWriterAppendHelperProcess(t)
+		// Pass explicit slices instead of reading os.Getenv/flag.Args so this test
+		// remains hermetic even if the test binary is invoked with the helper case arg.
+		if ran := runWriterBenchHelperProcessIfSelected(t, "1", nil); ran {
+			t.Fatal("runWriterBenchHelperProcessIfSelected ran helper without case arg")
+		}
+		if ran := runWriterBenchHelperProcessIfSelected(
+			t,
+			"",
+			[]string{writerBenchGOMAXPROCSHelperArgPrefix + writerBenchHelperCaseClosedWriter},
+		); ran {
+			t.Fatal("runWriterBenchHelperProcessIfSelected ran helper without env=1 opt-in")
+		}
 		if after := runtime.GOMAXPROCS(0); after != before {
-			t.Fatalf("GOMAXPROCS changed from %d to %d on ambient helper env no-op", before, after)
+			t.Fatalf("GOMAXPROCS changed from %d to %d on helper opt-in no-op", before, after)
+		}
+	})
+
+	t.Run("validates_exact_child_pid", func(t *testing.T) {
+		parentPID := os.Getpid()
+		childPID := parentPID + 100
+		if err := validateWriterBenchHelperPID(childPID, childPID, parentPID); err != nil {
+			t.Fatalf("validateWriterBenchHelperPID(valid) = %v, want nil", err)
+		}
+		for _, tc := range []struct {
+			name      string
+			markerPID int
+			childPID  int
+		}{
+			{name: "zero_marker", markerPID: 0, childPID: childPID},
+			{name: "negative_marker", markerPID: -1, childPID: childPID},
+			{name: "parent_pid", markerPID: parentPID, childPID: childPID},
+			{name: "unrelated_positive_pid", markerPID: childPID + 1, childPID: childPID},
+			{name: "missing_child_pid", markerPID: childPID, childPID: 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := validateWriterBenchHelperPID(tc.markerPID, tc.childPID, parentPID); err == nil {
+					t.Fatalf("validateWriterBenchHelperPID(%d, %d, %d) = nil, want error",
+						tc.markerPID, tc.childPID, parentPID)
+				}
+			})
 		}
 	})
 
@@ -898,10 +1035,51 @@ func TestWriterBenchGOMAXPROCSHelperEnvIsolation(t *testing.T) {
 		if after := runtime.GOMAXPROCS(0); after != before {
 			t.Fatalf("parent GOMAXPROCS changed from %d to %d", before, after)
 		}
+		if res.skipped {
+			t.Fatalf("closed-writer helper subprocess unexpectedly skipped: %s", res.skipReason)
+		}
 		if res.initialGOMAXPROCS == poisonProcs {
 			t.Fatalf("child inherited poisoned ambient GOMAXPROCS=%d", res.initialGOMAXPROCS)
 		}
 	})
+}
+
+func TestWriterBenchGOMAXPROCSObserverDetectsDrift(t *testing.T) {
+	const (
+		baseline = 4
+		drifted  = 1
+	)
+	var sampleVal atomic.Int64
+	sampleVal.Store(baseline)
+
+	observed, stop := startWriterBenchGOMAXPROCSObserver(
+		baseline,
+		writerBenchGOMAXPROCSObserverInterval,
+		func() int { return int(sampleVal.Load()) },
+	)
+	defer stop()
+
+	if got := observed.Load(); got != 0 {
+		t.Fatalf("initial observed foreign sample = %d, want 0", got)
+	}
+
+	sampleVal.Store(drifted)
+	deadline := time.Now().Add(2 * time.Second)
+	for observed.Load() != drifted {
+		if time.Now().After(deadline) {
+			t.Fatalf("observer did not record transient drift=%d (observed=%d, baseline=%d)",
+				drifted, observed.Load(), baseline)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// Return to baseline and verify the first observed foreign sample is retained.
+	sampleVal.Store(baseline)
+	time.Sleep(3 * writerBenchGOMAXPROCSObserverInterval)
+	stop()
+
+	if got := observed.Load(); got != drifted {
+		t.Fatalf("observed foreign sample = %d, want %d", got, drifted)
+	}
 }
 
 // TestBenchmarkWriterAppendHelpers smoke-tests every BenchmarkWriterAppend

@@ -11,8 +11,10 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -31,6 +33,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 	"google.golang.org/api/option"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cli/quarantinereplay"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cliauth"
 )
 
@@ -1471,6 +1474,477 @@ func TestCLIEnterpriseAuthAndEndpointFlags(t *testing.T) {
 					t.Fatalf("-output was modified/truncated: got %q, want %q", string(gotOut), existingContent)
 				}
 			})
+		}
+	})
+
+	t.Run("zero-flag bqMode with mismatched or broken ambient ADC does not truncate -output", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		privPEM := string(pem.EncodeToMemory(&pem.Block{
+			Type:  "RSA PRIVATE KEY",
+			Bytes: x509.MarshalPKCS1PrivateKey(key),
+		}))
+		sovereignSAJSON, err := json.Marshal(map[string]any{
+			"type":            "service_account",
+			"project_id":      "proj",
+			"private_key_id":  "kid1",
+			"private_key":     privPEM,
+			"client_email":    "sa@proj.iam.gserviceaccount.com",
+			"token_uri":       "https://oauth2.sovereign.example/token",
+			"universe_domain": "sovereign.example",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sovereignSAPath := filepath.Join(t.TempDir(), "sovereign_sa.json")
+		if err := os.WriteFile(sovereignSAPath, sovereignSAJSON, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"sovereign-ext-token","token_type":"Bearer","expires_in":3600}`)
+		}))
+		defer tokenSrv.Close()
+		sovereignExtPath := writeReplayExtCreds(t, tokenSrv.URL, "sovereign.example")
+
+		missingADCPath := filepath.Join(t.TempDir(), "missing-adc.json")
+
+		for _, tc := range []struct {
+			name    string
+			adcPath string
+			wantErr string
+		}{
+			{
+				name:    "ambient sovereign service_account ADC",
+				adcPath: sovereignSAPath,
+				wantErr: "universe domain",
+			},
+			{
+				name:    "ambient sovereign external_account ADC",
+				adcPath: sovereignExtPath,
+				wantErr: "universe domain",
+			},
+			{
+				name:    "missing ambient ADC file",
+				adcPath: missingADCPath,
+				wantErr: "creating BigQuery HTTP client",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", tc.adcPath)
+				outPath := filepath.Join(t.TempDir(), "existing-output.jsonl")
+				const existingContent = "existing-zero-flag-output-must-not-be-truncated\n"
+				if err := os.WriteFile(outPath, []byte(existingContent), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				var stdout, stderr bytes.Buffer
+				code := run([]string{
+					"-bq-project=proj",
+					"-bq-dataset=ds",
+					"-output=" + outPath,
+				}, strings.NewReader(""), &stdout, &stderr)
+				if code != 1 {
+					t.Fatalf("code=%d stderr=%q, want exit 1", code, stderr.String())
+				}
+				if !strings.Contains(stderr.String(), tc.wantErr) {
+					t.Errorf("stderr=%q, want substring %q", stderr.String(), tc.wantErr)
+				}
+				gotOut, err := os.ReadFile(outPath)
+				if err != nil {
+					t.Fatalf("reading -output after zero-flag failure: %v", err)
+				}
+				if string(gotOut) != existingContent {
+					t.Fatalf("-output was modified/truncated: got %q, want %q", string(gotOut), existingContent)
+				}
+			})
+		}
+	})
+
+	t.Run("successful zero-row bqMode still truncates -output when no checkpoint is set", func(t *testing.T) {
+		bq := &fakeBigQuery{datasetLocation: "US"}
+		bqSrv := httptest.NewServer(bq)
+		defer bqSrv.Close()
+
+		prev := bigQueryClientOptions
+		bigQueryClientOptions = func() []option.ClientOption {
+			return []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()}
+		}
+		t.Cleanup(func() { bigQueryClientOptions = prev })
+
+		outPath := filepath.Join(t.TempDir(), "stale-output.jsonl")
+		if err := os.WriteFile(outPath, []byte("stale-content\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{
+			"-bq-project=proj",
+			"-bq-dataset=ds",
+			"-output=" + outPath,
+		}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("code=%d stderr=%q, want exit 0", code, stderr.String())
+		}
+		gotOut, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatalf("reading -output after zero-row replay: %v", err)
+		}
+		if len(gotOut) != 0 {
+			t.Fatalf("-output = %q, want empty after successful zero-row replay", string(gotOut))
+		}
+	})
+
+	t.Run("bad -output path fails fast at startup without reading records or querying BigQuery", func(t *testing.T) {
+		dir := t.TempDir()
+		inPath := filepath.Join(dir, "in.jsonl")
+		if err := os.WriteFile(inPath, []byte(quarantineLine(t, "span-a")+quarantineLine(t, "span-b")), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		badOutputs := []struct {
+			name string
+			path string
+		}{
+			{name: "missing parent directory", path: filepath.Join(dir, "no-such-dir", "out.jsonl")},
+			{name: "directory path", path: dir},
+		}
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			roPath := filepath.Join(dir, "readonly.jsonl")
+			if err := os.WriteFile(roPath, []byte("keep\n"), 0o400); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(roPath, 0o600) })
+			badOutputs = append(badOutputs, struct {
+				name string
+				path string
+			}{name: "read-only output file", path: roPath})
+		}
+
+		for _, tc := range badOutputs {
+			t.Run("file-mode/"+tc.name, func(t *testing.T) {
+				var stdout, stderr bytes.Buffer
+				code := run([]string{"-input=" + inPath, "-output=" + tc.path}, strings.NewReader(""), &stdout, &stderr)
+				if code != 1 {
+					t.Fatalf("code=%d stderr=%q, want exit 1", code, stderr.String())
+				}
+				if !strings.Contains(stderr.String(), "creating output") {
+					t.Errorf("stderr=%q, want 'creating output'", stderr.String())
+				}
+				if strings.Contains(stderr.String(), "record 0:") || strings.Contains(stderr.String(), "quarantine replay summary:") {
+					t.Errorf("stderr=%q, bad -output should fail fast before replaying records", stderr.String())
+				}
+			})
+		}
+
+		t.Run("bq-mode fails fast before querying BigQuery", func(t *testing.T) {
+			var bqRequests int
+			var mu sync.Mutex
+			bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				mu.Lock()
+				bqRequests++
+				mu.Unlock()
+				http.Error(w, "should not be queried", http.StatusInternalServerError)
+			}))
+			defer bqSrv.Close()
+
+			prev := bigQueryClientOptions
+			bigQueryClientOptions = func() []option.ClientOption {
+				return []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()}
+			}
+			t.Cleanup(func() { bigQueryClientOptions = prev })
+
+			var stdout, stderr bytes.Buffer
+			code := run([]string{
+				"-bq-project=proj",
+				"-bq-dataset=ds",
+				"-output=" + filepath.Join(dir, "no-such-dir", "out.jsonl"),
+			}, strings.NewReader(""), &stdout, &stderr)
+			if code != 1 {
+				t.Fatalf("code=%d stderr=%q, want exit 1", code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "creating output") {
+				t.Errorf("stderr=%q, want 'creating output'", stderr.String())
+			}
+			mu.Lock()
+			gotReqs := bqRequests
+			mu.Unlock()
+			if gotReqs != 0 {
+				t.Fatalf("BigQuery received %d requests, want 0 when -output cannot be opened", gotReqs)
+			}
+		})
+	})
+}
+
+type fakeFileInfo struct {
+	name string
+	size int64
+	mode fs.FileMode
+}
+
+func (fi fakeFileInfo) Name() string       { return fi.name }
+func (fi fakeFileInfo) Size() int64        { return fi.size }
+func (fi fakeFileInfo) Mode() fs.FileMode  { return fi.mode }
+func (fi fakeFileInfo) ModTime() time.Time { return time.Time{} }
+func (fi fakeFileInfo) IsDir() bool        { return fi.mode.IsDir() }
+func (fi fakeFileInfo) Sys() any           { return nil }
+
+type fakeOutputFile struct {
+	name          string
+	mode          fs.FileMode
+	buf           []byte
+	offset        int64
+	statErr       error
+	writeErr      error
+	writeShort    int
+	truncateErr   error
+	truncateErrAt int // 1-based call index to fail; 0 means always if truncateErr != nil
+	seekErr       error
+	seekErrAt     int // 1-based call index to fail; 0 means always if seekErr != nil
+	syncErr       error
+	closeErr      error
+
+	truncateCalls int
+	truncateSizes []int64
+	seekCalls     int
+	syncCalls     int
+	closeCalls    int
+}
+
+func (f *fakeOutputFile) Name() string { return f.name }
+
+func (f *fakeOutputFile) Stat() (os.FileInfo, error) {
+	if f.statErr != nil {
+		return nil, f.statErr
+	}
+	mode := f.mode
+	if mode == 0 {
+		mode = 0o600
+	}
+	return fakeFileInfo{name: f.name, size: int64(len(f.buf)), mode: mode}, nil
+}
+
+func (f *fakeOutputFile) Write(p []byte) (int, error) {
+	toWrite := p
+	if f.writeShort > 0 && f.writeShort < len(p) {
+		toWrite = p[:f.writeShort]
+	}
+	end := int(f.offset) + len(toWrite)
+	if end > len(f.buf) {
+		grown := make([]byte, end)
+		copy(grown, f.buf)
+		f.buf = grown
+	}
+	copy(f.buf[int(f.offset):], toWrite)
+	f.offset += int64(len(toWrite))
+	if f.writeErr != nil {
+		return len(toWrite), f.writeErr
+	}
+	return len(toWrite), nil
+}
+
+func (f *fakeOutputFile) Truncate(size int64) error {
+	f.truncateCalls++
+	f.truncateSizes = append(f.truncateSizes, size)
+	if f.truncateErr != nil && (f.truncateErrAt == 0 || f.truncateCalls == f.truncateErrAt) {
+		return f.truncateErr
+	}
+	if size < int64(len(f.buf)) {
+		f.buf = f.buf[:size]
+	} else if size > int64(len(f.buf)) {
+		grown := make([]byte, size)
+		copy(grown, f.buf)
+		f.buf = grown
+	}
+	return nil
+}
+
+func (f *fakeOutputFile) Seek(offset int64, whence int) (int64, error) {
+	f.seekCalls++
+	if f.seekErr != nil && (f.seekErrAt == 0 || f.seekCalls == f.seekErrAt) {
+		return 0, f.seekErr
+	}
+	switch whence {
+	case io.SeekStart:
+		f.offset = offset
+	case io.SeekCurrent:
+		f.offset += offset
+	case io.SeekEnd:
+		f.offset = int64(len(f.buf)) + offset
+	}
+	return f.offset, nil
+}
+
+func (f *fakeOutputFile) Sync() error {
+	f.syncCalls++
+	return f.syncErr
+}
+
+func (f *fakeOutputFile) Close() error {
+	f.closeCalls++
+	return f.closeErr
+}
+
+func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
+	makeTraces := func(name string) ptrace.Traces {
+		td := ptrace.NewTraces()
+		sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetName(name)
+		sp.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+		sp.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, 7, 8})
+		return td
+	}
+
+	t.Run("first-write partial write rolls back to size 0 rather than pre-truncation size", func(t *testing.T) {
+		ff := &fakeOutputFile{
+			name:       "out.jsonl",
+			buf:        bytes.Repeat([]byte("X"), 100),
+			writeShort: 12,
+			writeErr:   errors.New("disk full"),
+		}
+		w := newDeferredTruncateFile(ff)
+
+		// Pre-truncation Stat must report size 0 for regular files so
+		// JSONWriterSink records startSize=0 rather than 100.
+		fi, err := w.Stat()
+		if err != nil {
+			t.Fatalf("Stat before write: %v", err)
+		}
+		if fi.Size() != 0 {
+			t.Fatalf("pre-truncation Stat().Size() = %d, want 0", fi.Size())
+		}
+
+		sink := quarantinereplay.NewJSONWriterSink(w)
+		err = sink.ExportTraces(context.Background(), makeTraces("partial-span"))
+		if err == nil || !strings.Contains(err.Error(), "disk full") {
+			t.Fatalf("ExportTraces() = %v, want disk full error", err)
+		}
+		if len(ff.buf) != 0 {
+			t.Fatalf("file length after first-write rollback = %d (%q), want 0", len(ff.buf), ff.buf)
+		}
+		if ff.offset != 0 {
+			t.Fatalf("file offset after first-write rollback = %d, want 0", ff.offset)
+		}
+		if !slices.Equal(ff.truncateSizes, []int64{0, 0}) {
+			t.Fatalf("truncate sizes = %v, want [0 0]", ff.truncateSizes)
+		}
+	})
+
+	t.Run("rollback truncate and seek errors are propagated on first-write failure", func(t *testing.T) {
+		ffTrunc := &fakeOutputFile{
+			name:          "out.jsonl",
+			buf:           []byte("preexisting"),
+			writeShort:    8,
+			writeErr:      errors.New("write io err"),
+			truncateErr:   errors.New("rollback trunc err"),
+			truncateErrAt: 2,
+		}
+		sinkTrunc := quarantinereplay.NewJSONWriterSink(newDeferredTruncateFile(ffTrunc))
+		err := sinkTrunc.ExportTraces(context.Background(), makeTraces("s1"))
+		if err == nil || !strings.Contains(err.Error(), "write io err") || !strings.Contains(err.Error(), "rollback trunc err") {
+			t.Fatalf("ExportTraces(rollback trunc fail) = %v, want both write and rollback truncate errors", err)
+		}
+
+		ffSeek := &fakeOutputFile{
+			name:       "out.jsonl",
+			buf:        []byte("preexisting"),
+			writeShort: 8,
+			writeErr:   errors.New("write io err"),
+			seekErr:    errors.New("rollback seek err"),
+			seekErrAt:  2,
+		}
+		sinkSeek := quarantinereplay.NewJSONWriterSink(newDeferredTruncateFile(ffSeek))
+		err = sinkSeek.ExportTraces(context.Background(), makeTraces("s2"))
+		if err == nil || !strings.Contains(err.Error(), "write io err") || !strings.Contains(err.Error(), "rollback seek err") {
+			t.Fatalf("ExportTraces(rollback seek fail) = %v, want both write and rollback seek errors", err)
+		}
+	})
+
+	t.Run("initial truncate failure leaves preexisting bytes untouched without bogus rollback error", func(t *testing.T) {
+		orig := []byte("preexisting-data-untouched\n")
+		ff := &fakeOutputFile{
+			name:        "out.jsonl",
+			buf:         slices.Clone(orig),
+			truncateErr: errors.New("initial truncate denied"),
+		}
+		sink := quarantinereplay.NewJSONWriterSink(newDeferredTruncateFile(ff))
+		err := sink.ExportTraces(context.Background(), makeTraces("s1"))
+		if err == nil || !strings.Contains(err.Error(), "initial truncate denied") {
+			t.Fatalf("ExportTraces() = %v, want initial truncate error", err)
+		}
+		if strings.Contains(err.Error(), "rollback") {
+			t.Fatalf("ExportTraces() = %v, should not report rollback error when initial truncate never ran", err)
+		}
+		if !bytes.Equal(ff.buf, orig) {
+			t.Fatalf("preexisting buffer modified: got %q, want %q", ff.buf, orig)
+		}
+	})
+
+	t.Run("post-truncation Stat reports real size, Sync and Close propagate errors and close once", func(t *testing.T) {
+		ff := &fakeOutputFile{
+			name:     "out.jsonl",
+			buf:      []byte("old-stale-bytes\n"),
+			syncErr:  errors.New("sync failed"),
+			closeErr: errors.New("close failed"),
+		}
+		w := newDeferredTruncateFile(ff)
+		if _, err := w.Write([]byte("line1\n")); err != nil {
+			t.Fatalf("Write 1: %v", err)
+		}
+		if _, err := w.Write([]byte("line2\n")); err != nil {
+			t.Fatalf("Write 2: %v", err)
+		}
+		if ff.truncateCalls != 1 {
+			t.Fatalf("truncateCalls = %d, want 1 across multiple writes", ff.truncateCalls)
+		}
+		fi, err := w.Stat()
+		if err != nil {
+			t.Fatalf("Stat after writes: %v", err)
+		}
+		if fi.Size() != int64(len("line1\nline2\n")) {
+			t.Fatalf("Stat().Size() = %d, want %d", fi.Size(), len("line1\nline2\n"))
+		}
+		if err := w.Sync(); err == nil || !strings.Contains(err.Error(), "sync failed") {
+			t.Fatalf("Sync() = %v, want sync failed", err)
+		}
+		if err := w.Close(); err == nil || !strings.Contains(err.Error(), "close failed") {
+			t.Fatalf("Close() = %v, want close failed", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("second Close() = %v, want nil", err)
+		}
+		if ff.closeCalls != 1 {
+			t.Fatalf("closeCalls = %d, want 1", ff.closeCalls)
+		}
+		if _, err := w.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("Stat after Close = %v, want os.ErrClosed", err)
+		}
+		if err := w.Sync(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("Sync after Close = %v, want os.ErrClosed", err)
+		}
+	})
+
+	t.Run("non-regular char device skips Truncate and Seek", func(t *testing.T) {
+		ff := &fakeOutputFile{
+			name:        "/dev/null",
+			mode:        fs.ModeDevice | fs.ModeCharDevice | 0o666,
+			truncateErr: errors.New("EINVAL on char device"),
+			seekErr:     errors.New("ESPIPE on char device"),
+		}
+		w := newDeferredTruncateFile(ff)
+		if err := w.truncateOnce(); err != nil {
+			t.Fatalf("truncateOnce on char device: %v", err)
+		}
+		if _, err := w.Write([]byte("payload\n")); err != nil {
+			t.Fatalf("Write on char device: %v", err)
+		}
+		if ff.truncateCalls != 0 || ff.seekCalls != 0 {
+			t.Fatalf("char device called Truncate=%d Seek=%d, want 0 and 0", ff.truncateCalls, ff.seekCalls)
 		}
 	})
 }
