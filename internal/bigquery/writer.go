@@ -174,7 +174,7 @@ type Writer struct {
 	// constructs a multiplexed managedwriter.Client with StreamPoolSize > 1.
 	sharedRetireMu sync.Mutex
 
-	// mu guards writer-wide lifecycle (closed, closeDone, closeErr,
+	// mu guards writer-wide lifecycle (closed, cancelDone, closeDone, closeErr,
 	// ownedCtx, ownedCancel, slots) and the pool-wide in-flight byte budget
 	// (inflightBytes, byteSignal). It is never held at the same time as any
 	// slot.mu.
@@ -184,6 +184,7 @@ type Writer struct {
 	inflightBytes int
 	byteSignal    chan struct{}
 	closed        bool
+	cancelDone    chan struct{}
 	closeDone     chan struct{}
 	closeErr      error
 
@@ -2556,11 +2557,17 @@ func (w *Writer) CloseContext(ctx context.Context) error {
 	}
 	w.mu.Lock()
 	if w.closed {
+		cancelDone := w.cancelDone
 		done := w.closeDone
 		w.mu.Unlock()
+		if cancelDone != nil {
+			<-cancelDone
+		}
 		return w.waitCloseDone(ctx, done)
 	}
 	w.closed = true
+	cancelDone := make(chan struct{})
+	w.cancelDone = cancelDone
 	done := make(chan struct{})
 	w.closeDone = done
 	slots := w.ensureSlotsLocked()
@@ -2594,6 +2601,7 @@ func (w *Writer) CloseContext(ctx context.Context) error {
 			gen.createCancel()
 		}
 	}
+	close(cancelDone)
 
 	finishClose := func() {
 		var errs []error

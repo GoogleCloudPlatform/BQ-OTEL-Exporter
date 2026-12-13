@@ -7204,10 +7204,12 @@ type blockingCloseStream struct {
 	lifecycleCtx  context.Context
 	closeEntered  chan struct{}
 	releaseClose  chan struct{}
+	closeExited   chan struct{}
 	closeErr      error
 	result        appendResult
 	lifecycleSeen atomic.Bool
 	closeOnce     sync.Once
+	exitOnce      sync.Once
 }
 
 func (s *blockingCloseStream) AppendRows(
@@ -7223,6 +7225,9 @@ func (s *blockingCloseStream) Close() error {
 	s.lifecycleSeen.Store(s.lifecycleCtx.Err() != nil)
 	s.closeOnce.Do(func() { close(s.closeEntered) })
 	<-s.releaseClose
+	if s.closeExited != nil {
+		s.exitOnce.Do(func() { close(s.closeExited) })
+	}
 	return s.closeErr
 }
 
@@ -7441,6 +7446,255 @@ func TestWriterCloseContext(t *testing.T) {
 		defer cancel()
 		if err := w2.CloseContext(ctx); err != nil {
 			t.Fatalf("w2.CloseContext(5s) = %v, want nil", err)
+		}
+	})
+
+	t.Run("multi_slot_concurrent_close_and_deterministic_error_joining", func(t *testing.T) {
+		errSlot0 := errors.New("slot 0 close failed")
+		errSlot2 := errors.New("slot 2 close failed")
+
+		releaseSlot0 := make(chan struct{})
+		alreadyReleased := make(chan struct{})
+		close(alreadyReleased)
+
+		streams := make([]*blockingCloseStream, 3)
+		var nextIdx atomic.Int32
+		w := &Writer{
+			opts: WriterOptions{
+				Project:         "p",
+				Dataset:         "d",
+				Table:           "t",
+				MaxRequestBytes: 1000,
+				StreamPoolSize:  3,
+			},
+			lifetimeCtx: context.Background(),
+			factory: func(ctx context.Context, _ ...managedwriter.WriterOption) (stream, error) {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(streams) {
+					return nil, fmt.Errorf("unexpected stream index %d", idx)
+				}
+				release := alreadyReleased
+				var closeErr error
+				switch idx {
+				case 0:
+					release = releaseSlot0
+					closeErr = errSlot0
+				case 2:
+					closeErr = errSlot2
+				}
+				st := &blockingCloseStream{
+					lifecycleCtx: ctx,
+					closeEntered: make(chan struct{}),
+					releaseClose: release,
+					closeExited:  make(chan struct{}),
+					closeErr:     closeErr,
+				}
+				streams[idx] = st
+				return st, nil
+			},
+		}
+
+		// Three sequential appends rotate across all three slots, opening slots 0, 1, and 2.
+		for i := range 3 {
+			if out := w.Append(context.Background(), [][]byte{{byte(i + 1)}}); out.Err != nil {
+				t.Fatalf("Append(%d) = %v, want nil", i, out.Err)
+			}
+		}
+		if got := nextIdx.Load(); got != 3 {
+			t.Fatalf("opened %d streams, want 3", got)
+		}
+
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer closeCancel()
+		start := time.Now()
+		err := w.CloseContext(closeCtx)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("CloseContext(100ms) = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("CloseContext(100ms) took %v, expected prompt return near 100ms", elapsed)
+		}
+
+		// Slot 0 must have entered Close, and slots 1 and 2 must have completed
+		// Close concurrently without waiting for slot 0 to unblock.
+		select {
+		case <-streams[0].closeEntered:
+		case <-time.After(time.Second):
+			t.Fatal("slot 0 stream.Close() was not started")
+		}
+		for _, idx := range []int{1, 2} {
+			select {
+			case <-streams[idx].closeExited:
+			case <-time.After(time.Second):
+				t.Fatalf("slot %d stream.Close() did not complete concurrently while slot 0 was blocked", idx)
+			}
+		}
+		for idx, st := range streams {
+			if !st.lifecycleSeen.Load() {
+				t.Fatalf("slot %d lifecycle context was not canceled before stream.Close()", idx)
+			}
+		}
+
+		// Unblock slot 0 and verify deterministic fixed slot error ordering
+		// (slot 0 before slot 2, even though slot 2 returned before slot 0).
+		close(releaseSlot0)
+		joinedErr := w.Close()
+		if !errors.Is(joinedErr, errSlot0) || !errors.Is(joinedErr, errSlot2) {
+			t.Fatalf("follow-up Close() = %v, want both %v and %v", joinedErr, errSlot0, errSlot2)
+		}
+		wantJoined := errors.Join(errSlot0, errSlot2).Error()
+		if joinedErr.Error() != wantJoined {
+			t.Fatalf("follow-up Close() error order = %q, want %q", joinedErr.Error(), wantJoined)
+		}
+		if again := w.Close(); again == nil || again.Error() != wantJoined {
+			t.Fatalf("second follow-up Close() = %v, want %q", again, wantJoined)
+		}
+	})
+
+	t.Run("concurrent_close_waits_for_phase_one_cancellation", func(t *testing.T) {
+		releaseClose := make(chan struct{})
+		closeEntered := make(chan struct{})
+		var streamCtx context.Context
+		w := &Writer{
+			opts:        WriterOptions{Project: "p", Dataset: "d", Table: "t", MaxRequestBytes: 1000},
+			lifetimeCtx: context.Background(),
+			factory: func(ctx context.Context, _ ...managedwriter.WriterOption) (stream, error) {
+				streamCtx = ctx
+				return &blockingCloseStream{
+					lifecycleCtx: ctx,
+					closeEntered: closeEntered,
+					releaseClose: releaseClose,
+				}, nil
+			},
+		}
+		if out := w.Append(context.Background(), [][]byte{{1}}); out.Err != nil {
+			t.Fatalf("Append() = %v, want nil", out.Err)
+		}
+
+		// Intercept phase-one cancellation at both slot closure (via slot.mu) and
+		// generation createCancel to prove a concurrent canceled CloseContext
+		// waits for all of phase one before returning.
+		slot := w.slots[0]
+		createCancelEntered := make(chan struct{})
+		releaseCreateCancel := make(chan struct{})
+		var createCancelOnce sync.Once
+		slot.mu.Lock()
+		origCreateCancel := slot.ms.createCancel
+		slot.ms.createCancel = func() {
+			createCancelOnce.Do(func() { close(createCancelEntered) })
+			<-releaseCreateCancel
+			if origCreateCancel != nil {
+				origCreateCancel()
+			}
+		}
+
+		err1Ch := make(chan error, 1)
+		go func() {
+			err1Ch <- w.CloseContext(context.Background())
+		}()
+
+		// Wait until the first caller has set w.closed and released w.mu, so it
+		// is now paused inside phase one waiting for slot.mu.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			w.mu.Lock()
+			closed := w.closed
+			w.mu.Unlock()
+			if closed {
+				break
+			}
+			if time.Now().After(deadline) {
+				slot.mu.Unlock()
+				close(releaseCreateCancel)
+				close(releaseClose)
+				t.Fatal("first CloseContext did not mark writer closed")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err2Ch := make(chan error, 1)
+		go func() {
+			err2Ch <- w.CloseContext(canceledCtx)
+		}()
+
+		// Second caller must NOT return while slot closure is blocked.
+		select {
+		case err := <-err2Ch:
+			slot.mu.Unlock()
+			close(releaseCreateCancel)
+			close(releaseClose)
+			t.Fatalf("concurrent canceled CloseContext returned early (%v) before slot closure completed", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+		if streamCtx.Err() != nil {
+			slot.mu.Unlock()
+			close(releaseCreateCancel)
+			close(releaseClose)
+			t.Fatal("stream lifecycle context canceled unexpectedly while slot.mu was held")
+		}
+
+		// Allow slot closure to proceed, pausing inside gen.createCancel().
+		slot.mu.Unlock()
+		select {
+		case <-createCancelEntered:
+		case <-time.After(2 * time.Second):
+			close(releaseCreateCancel)
+			close(releaseClose)
+			t.Fatal("first CloseContext did not reach gen.createCancel")
+		}
+
+		// Second caller must STILL not return before gen.createCancel finishes.
+		select {
+		case err := <-err2Ch:
+			close(releaseCreateCancel)
+			close(releaseClose)
+			t.Fatalf("concurrent canceled CloseContext returned early (%v) before createCancel completed", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		// Finish phase one; second caller must now return context.Canceled
+		// without waiting for the blocked phase-two stream.Close().
+		close(releaseCreateCancel)
+		select {
+		case err := <-err2Ch:
+			if !errors.Is(err, context.Canceled) {
+				close(releaseClose)
+				t.Fatalf("concurrent canceled CloseContext = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			close(releaseClose)
+			t.Fatal("concurrent canceled CloseContext did not unblock after phase-one cancellation finished")
+		}
+
+		if streamCtx.Err() == nil {
+			close(releaseClose)
+			t.Fatal("stream lifecycle context was not canceled before concurrent CloseContext returned")
+		}
+		slot.mu.Lock()
+		slotClosed := slot.closed
+		slot.mu.Unlock()
+		if !slotClosed {
+			close(releaseClose)
+			t.Fatal("slot was not marked closed before concurrent CloseContext returned")
+		}
+
+		select {
+		case <-closeEntered:
+		case <-time.After(2 * time.Second):
+			close(releaseClose)
+			t.Fatal("stream.Close() was not started after phase-one cancellation")
+		}
+		close(releaseClose)
+		select {
+		case err := <-err1Ch:
+			if err != nil {
+				t.Fatalf("first CloseContext = %v, want nil", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("first CloseContext did not finish after unblocking stream.Close()")
 		}
 	})
 }

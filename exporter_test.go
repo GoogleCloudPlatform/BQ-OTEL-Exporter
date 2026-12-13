@@ -4953,8 +4953,21 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 	}
 }
 
+type fakeCloser struct {
+	closeFn func() error
+	closed  atomic.Int32
+}
+
+func (f *fakeCloser) Close() error {
+	f.closed.Add(1)
+	if f.closeFn != nil {
+		return f.closeFn()
+	}
+	return nil
+}
+
 func TestSignalExporterShutdownPropagatesContext(t *testing.T) {
-	t.Run("stalled_writer_returns_deadline_and_still_cleans_up_quarantine_and_lifecycle", func(t *testing.T) {
+	t.Run("stalled_primary_gives_quarantine_concurrent_flush_budget_and_cleans_up", func(t *testing.T) {
 		te, primary := newTestTracesExporter(t, bqi.AppendOutcome{})
 		se := te.signalExporter
 
@@ -4965,21 +4978,29 @@ func TestSignalExporterShutdownPropagatesContext(t *testing.T) {
 		var authCleaned bool
 		se.authCleanup = []func(){func() { authCleaned = true }}
 
+		quarantineDone := make(chan struct{})
 		var (
-			primaryHadDeadline    bool
-			quarantineHadDeadline bool
-			quarantineSawExpired  bool
+			primaryHadDeadline               bool
+			quarantineHadDeadline            bool
+			quarantineSawLiveCtx             bool
+			quarantineFinishedBeforeDeadline bool
 		)
 		primary.closeContextFn = func(ctx context.Context) error {
 			_, primaryHadDeadline = ctx.Deadline()
 			<-ctx.Done()
+			select {
+			case <-quarantineDone:
+				quarantineFinishedBeforeDeadline = true
+			default:
+			}
 			return ctx.Err()
 		}
 		quarantine := &fakeAppender{
 			closeContextFn: func(ctx context.Context) error {
 				_, quarantineHadDeadline = ctx.Deadline()
-				quarantineSawExpired = ctx.Err() != nil
-				return ctx.Err()
+				quarantineSawLiveCtx = ctx.Err() == nil
+				close(quarantineDone)
+				return nil
 			},
 		}
 		se.quarantine = quarantine
@@ -5004,8 +5025,11 @@ func TestSignalExporterShutdownPropagatesContext(t *testing.T) {
 			t.Fatalf("closed counts = (primary=%d, quarantine=%d), want (1, 1)",
 				primary.closed, quarantine.closed)
 		}
-		if !quarantineSawExpired {
-			t.Fatal("expected quarantine CloseContext to observe the expired shutdown context")
+		if !quarantineSawLiveCtx {
+			t.Fatal("expected quarantine CloseContext to start with a live shutdown context concurrently with primary")
+		}
+		if !quarantineFinishedBeforeDeadline {
+			t.Fatal("expected quarantine CloseContext to finish before primary's shutdown deadline expired")
 		}
 		if lifetimeCtx.Err() == nil {
 			t.Fatal("expected lifetimeCancel to be invoked during shutdown")
@@ -5015,6 +5039,196 @@ func TestSignalExporterShutdownPropagatesContext(t *testing.T) {
 		}
 		if se.writer != nil || se.quarantine != nil {
 			t.Fatal("expected writer and quarantine fields to be cleared after shutdown")
+		}
+	})
+
+	t.Run("concurrent_primary_and_quarantine_errors_joined_in_fixed_order", func(t *testing.T) {
+		te, primary := newTestTracesExporter(t, bqi.AppendOutcome{})
+		se := te.signalExporter
+
+		lifetimeCtx, lifetimeCancel := context.WithCancel(context.Background())
+		se.lifetimeCtx = lifetimeCtx
+		se.lifetimeCancel = lifetimeCancel
+
+		errPrimary := errors.New("primary close failed")
+		errQuarantine := errors.New("quarantine close failed")
+		quarantineFinished := make(chan struct{})
+		var (
+			primarySawLiveLifetime    bool
+			quarantineSawLiveLifetime bool
+		)
+		// Primary waits for quarantine to complete first: sequential teardown
+		// would deadlock until ctx expires, and concurrent teardown must still
+		// report primary's error before quarantine's error.
+		primary.closeContextFn = func(ctx context.Context) error {
+			primarySawLiveLifetime = lifetimeCtx.Err() == nil
+			select {
+			case <-quarantineFinished:
+				return errPrimary
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		quarantine := &fakeAppender{
+			closeContextFn: func(context.Context) error {
+				quarantineSawLiveLifetime = lifetimeCtx.Err() == nil
+				close(quarantineFinished)
+				return errQuarantine
+			},
+		}
+		se.quarantine = quarantine
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		err := se.shutdown(ctx)
+		if !errors.Is(err, errPrimary) || !errors.Is(err, errQuarantine) {
+			t.Fatalf("shutdown() = %v, want both %v and %v", err, errPrimary, errQuarantine)
+		}
+		wantJoined := errors.Join(errPrimary, errQuarantine).Error()
+		if err.Error() != wantJoined {
+			t.Fatalf("shutdown() error order = %q, want %q", err.Error(), wantJoined)
+		}
+		if !primarySawLiveLifetime || !quarantineSawLiveLifetime {
+			t.Fatalf("lifetime context canceled before writers finished: primary=%v quarantine=%v",
+				primarySawLiveLifetime, quarantineSawLiveLifetime)
+		}
+		if lifetimeCtx.Err() == nil {
+			t.Fatal("expected lifetimeCancel to be invoked after writers finished")
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		makeCtx   func() (context.Context, context.CancelFunc)
+		wantErr   error
+		blockWait bool
+	}{
+		{
+			name: "deadline_exceeded_cancels_lifetime_before_closing_clients",
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				return context.WithTimeout(context.Background(), 100*time.Millisecond)
+			},
+			wantErr:   context.DeadlineExceeded,
+			blockWait: true,
+		},
+		{
+			name: "canceled_context_cancels_lifetime_before_closing_clients",
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				return ctx, cancel
+			},
+			wantErr: context.Canceled,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			te, primary := newTestTracesExporter(t, bqi.AppendOutcome{})
+			se := te.signalExporter
+
+			var (
+				eventsMu sync.Mutex
+				events   []string
+			)
+			record := func(ev string) {
+				eventsMu.Lock()
+				events = append(events, ev)
+				eventsMu.Unlock()
+			}
+
+			lifetimeCtx, rawCancel := context.WithCancel(context.Background())
+			se.lifetimeCtx = lifetimeCtx
+			se.lifetimeCancel = func() {
+				record("lifetimeCancel")
+				rawCancel()
+			}
+
+			primary.closeContextFn = func(ctx context.Context) error {
+				if tc.blockWait {
+					<-ctx.Done()
+				}
+				return ctx.Err()
+			}
+			se.quarantine = &fakeAppender{
+				closeContextFn: func(ctx context.Context) error {
+					if tc.blockWait {
+						<-ctx.Done()
+					}
+					return ctx.Err()
+				},
+			}
+
+			errClientBlocked := errors.New("client Close blocked waiting for lifetime cancellation")
+			var qClientSawCanceled, primaryClientSawCanceled bool
+			qClient := &fakeCloser{
+				closeFn: func() error {
+					qClientSawCanceled = lifetimeCtx.Err() != nil
+					select {
+					case <-lifetimeCtx.Done():
+						record("quarantineClient.Close")
+						return nil
+					case <-time.After(time.Second):
+						return errClientBlocked
+					}
+				},
+			}
+			primaryClient := &fakeCloser{
+				closeFn: func() error {
+					primaryClientSawCanceled = lifetimeCtx.Err() != nil
+					select {
+					case <-lifetimeCtx.Done():
+						record("client.Close")
+						return nil
+					case <-time.After(time.Second):
+						return errClientBlocked
+					}
+				},
+			}
+			se.quarantineClient = qClient
+			se.client = primaryClient
+			se.authCleanup = []func(){func() { record("authCleanup") }}
+
+			ctx, cancel := tc.makeCtx()
+			defer cancel()
+			start := time.Now()
+			err := se.shutdown(ctx)
+			elapsed := time.Since(start)
+
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("shutdown() = %v, want %v", err, tc.wantErr)
+			}
+			if errors.Is(err, errClientBlocked) {
+				t.Fatal("client Close() blocked because lifetimeCancel did not run first")
+			}
+			if elapsed > 2*time.Second {
+				t.Fatalf("shutdown() took %v, expected prompt return", elapsed)
+			}
+			if !qClientSawCanceled || !primaryClientSawCanceled {
+				t.Fatalf("lifetime context not canceled before client Close(): quarantineClient=%v client=%v",
+					qClientSawCanceled, primaryClientSawCanceled)
+			}
+			wantEvents := []string{"lifetimeCancel", "quarantineClient.Close", "client.Close", "authCleanup"}
+			if !slices.Equal(events, wantEvents) {
+				t.Fatalf("cleanup order = %v, want %v", events, wantEvents)
+			}
+			if qClient.closed.Load() != 1 || primaryClient.closed.Load() != 1 {
+				t.Fatalf("client close counts = (quarantine=%d, primary=%d), want (1, 1)",
+					qClient.closed.Load(), primaryClient.closed.Load())
+			}
+			if se.quarantineClient != nil || se.client != nil {
+				t.Fatal("expected client fields to be cleared after shutdown")
+			}
+		})
+	}
+
+	t.Run("quarantine_only_shutdown_propagates_error", func(t *testing.T) {
+		wantErr := errors.New("quarantine-only close failed")
+		q := &fakeAppender{closeErr: wantErr}
+		se := &signalExporter{quarantine: q}
+		if err := se.shutdown(context.Background()); !errors.Is(err, wantErr) {
+			t.Fatalf("shutdown() = %v, want %v", err, wantErr)
+		}
+		if q.closed != 1 || se.quarantine != nil {
+			t.Fatalf("quarantine closed=%d field=%v, want 1 and nil", q.closed, se.quarantine)
 		}
 	})
 

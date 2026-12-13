@@ -14,11 +14,13 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/url"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -103,7 +105,7 @@ type signalExporter struct {
 	lifetimeCancel context.CancelFunc
 	authCleanup    []func()
 
-	client *managedwriter.Client
+	client io.Closer
 	writer rowAppender
 	enc    rowEncoder
 
@@ -111,7 +113,7 @@ type signalExporter struct {
 	// quarantine table on a client and stream of its own so an idle quarantine
 	// stream never holds open the primary writer's multiplexed connection. All
 	// stay nil unless quarantine is enabled.
-	quarantineClient *managedwriter.Client
+	quarantineClient io.Closer
 	quarantine       rowAppender
 	quarantineEnc    rowEncoder
 
@@ -1010,7 +1012,9 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 	if err != nil {
 		return fmt.Errorf("creating BigQuery Storage Write client: %w", err)
 	}
-	e.client = client
+	if client != nil {
+		e.client = client
+	}
 
 	enc, err := protoenc.New(e.schema)
 	if err != nil {
@@ -1070,7 +1074,9 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 		if qClientErr != nil {
 			return fmt.Errorf("creating BigQuery quarantine Storage Write client: %w", qClientErr)
 		}
-		e.quarantineClient = qClient
+		if qClient != nil {
+			e.quarantineClient = qClient
+		}
 		e.quarantine = bqi.NewWriter(lifetimeCtx, qClient, bqi.WriterOptions{
 			Project:             e.cfg.Project,
 			Dataset:             e.cfg.Dataset,
@@ -1130,19 +1136,51 @@ func (e *signalExporter) shutdownStatus(ctx context.Context, report bool) error 
 	}
 	// In-flight appends drain against the caller's context deadline; whatever
 	// has not been acknowledged fails back to the persistent queue and is
-	// replayed after restart.
+	// replayed after restart. Close the primary and quarantine writers
+	// concurrently under the same ctx so a stalled primary does not exhaust
+	// the quarantine writer's flush budget, then join errors in a fixed order.
 	var errs []error
-	if e.writer != nil {
-		if err := e.writer.CloseContext(ctx); err != nil {
+	w := e.writer
+	q := e.quarantine
+	e.writer = nil
+	e.quarantine = nil
+	switch {
+	case w != nil && q != nil:
+		var (
+			wErr, qErr error
+			wg         sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			wErr = w.CloseContext(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			qErr = q.CloseContext(ctx)
+		}()
+		wg.Wait()
+		if wErr != nil {
+			errs = append(errs, wErr)
+		}
+		if qErr != nil {
+			errs = append(errs, qErr)
+		}
+	case w != nil:
+		if err := w.CloseContext(ctx); err != nil {
 			errs = append(errs, err)
 		}
-		e.writer = nil
+	case q != nil:
+		if err := q.CloseContext(ctx); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	if e.quarantine != nil {
-		if err := e.quarantine.CloseContext(ctx); err != nil {
-			errs = append(errs, err)
-		}
-		e.quarantine = nil
+	// Cancel the exporter lifetime context before closing the context-less
+	// managedwriter clients so any stalled send inside managedwriter unblocks
+	// instead of holding client Close() past the shutdown deadline.
+	if e.lifetimeCancel != nil {
+		e.lifetimeCancel()
+		e.lifetimeCancel = nil
 	}
 	if e.quarantineClient != nil {
 		if err := e.quarantineClient.Close(); err != nil {
@@ -1161,10 +1199,6 @@ func (e *signalExporter) shutdownStatus(ctx context.Context, report bool) error 
 			errs = append(errs, err)
 		}
 		e.client = nil
-	}
-	if e.lifetimeCancel != nil {
-		e.lifetimeCancel()
-		e.lifetimeCancel = nil
 	}
 	for i := len(e.authCleanup) - 1; i >= 0; i-- {
 		e.authCleanup[i]()
