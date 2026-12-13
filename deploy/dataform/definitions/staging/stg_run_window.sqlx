@@ -16,6 +16,22 @@ config {
 -- invocation did not reach m_gen_ai_agent_trajectory's post_operations
 -- (is_committed = FALSE), retain its earlier window_start via LEAST so the
 -- next run re-covers the uncommitted window without a lookback gap.
+--
+-- Warning on --full-refresh and protected: true marts: stg_run_window is
+-- unprotected, so `dataform run --tags otel_marts --full-refresh` rebuilds it
+-- with window_start = TIMESTAMP('1970-01-01 00:00:00+00') and
+-- is_committed = FALSE. Even if a downstream table sets protected: true (taking
+-- its incremental path instead of dropping and recreating the table),
+-- stg_spans_dedup and the three trace aggregate marts
+-- (m_gen_ai_model_costs_hourly, m_mcp_tool_usage_hourly,
+-- m_gen_ai_sessions_daily) read that 1970 cutoff, delete every row (spans,
+-- hours, or UTC dates) since 1970-01-01, and only re-insert rows still present
+-- in the raw source. For m_gen_ai_agent_trajectory, its incremental DELETE is
+-- scoped to touched_traces still present in stg_spans_dedup, so fully expired
+-- traces absent from stg_spans_dedup are not deleted, while traces still in
+-- stg_spans_dedup are rewritten (dropping expired spans of straddling traces).
+-- If that run fails before committing, prev_window_start retains the 1970
+-- cutoff across retries until a run succeeds.
 
 pre_operations {
   DECLARE prev_window_start TIMESTAMP DEFAULT ${when(incremental(), `(SELECT MIN(IF(is_committed, TIMESTAMP('9999-12-31 23:59:59+00'), window_start)) FROM ${self()})`, `TIMESTAMP('1970-01-01 00:00:00+00')`)}
