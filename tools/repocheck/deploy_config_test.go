@@ -474,11 +474,8 @@ var helmFuncs = template.FuncMap{
 			}
 			return 0
 		case string:
-			if n, err := strconv.Atoi(strings.TrimSpace(x)); err == nil {
-				return n
-			}
-			if f, err := strconv.ParseFloat(strings.TrimSpace(x), 64); err == nil {
-				return int(f)
+			if n, err := strconv.ParseInt(strings.TrimSpace(x), 0, 64); err == nil {
+				return int(n)
 			}
 			return 0
 		default:
@@ -2598,7 +2595,8 @@ func TestHelmTemplatesRenderWithMissingOrNullValueBlocks(t *testing.T) {
 		{name: "telemetry omitted", edits: []helmValuesEdit{helmDrop("telemetry")}, kind: "Deployment"},
 		{name: "telemetry null", edits: []helmValuesEdit{helmSet(nil, "telemetry")}, kind: "Deployment"},
 		{name: "telemetry.metrics null with persistentQueue enabled", edits: []helmValuesEdit{helmSet(nil, "telemetry", "metrics"), helmSet(true, "persistentQueue", "enabled")}, kind: "StatefulSet", fileStorage: true},
-		{name: "persistentQueue.serviceName omitted and null with persistentQueue enabled", edits: []helmValuesEdit{helmDrop("persistentQueue", "serviceName"), helmSet(true, "persistentQueue", "enabled")}, kind: "StatefulSet", fileStorage: true},
+		{name: "persistentQueue.serviceName omitted with persistentQueue enabled", edits: []helmValuesEdit{helmDrop("persistentQueue", "serviceName"), helmSet(true, "persistentQueue", "enabled")}, kind: "StatefulSet", fileStorage: true},
+		{name: "persistentQueue.serviceName null with persistentQueue enabled", edits: []helmValuesEdit{helmSet(nil, "persistentQueue", "serviceName"), helmSet(true, "persistentQueue", "enabled")}, kind: "StatefulSet", fileStorage: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			values := helmValues(t, nil)
@@ -3464,11 +3462,15 @@ func assertPrometheusPullReader(t *testing.T, name string, collectorDoc map[stri
 		t.Fatalf("%s decoded Metrics.Readers = %+v, want 1 Prometheus pull reader", name, cfg.Metrics.Readers)
 	}
 	prom := cfg.Metrics.Readers[0].Pull.Exporter.Prometheus
-	if prom.Host == nil || *prom.Host != wantHost {
-		t.Errorf("%s Prometheus reader host = %v, want %q", name, prom.Host, wantHost)
+	if prom.Host == nil {
+		t.Errorf("%s Prometheus reader host = <nil>, want %q", name, wantHost)
+	} else if *prom.Host != wantHost {
+		t.Errorf("%s Prometheus reader host = %q, want %q", name, *prom.Host, wantHost)
 	}
-	if prom.Port == nil || *prom.Port != wantPort {
-		t.Errorf("%s Prometheus reader port = %v, want %d", name, prom.Port, wantPort)
+	if prom.Port == nil {
+		t.Errorf("%s Prometheus reader port = <nil>, want %d", name, wantPort)
+	} else if *prom.Port != wantPort {
+		t.Errorf("%s Prometheus reader port = %d, want %d", name, *prom.Port, wantPort)
 	}
 	// If any Prometheus translation flag is explicitly set, it must remain true
 	// (otelconftelemetry v0.166.0 defaults nil flags to true via applyPrometheusDefaults)
@@ -3619,11 +3621,13 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 		if sel := testsupport.YAMLPath(headless, "spec", "selector"); !reflect.DeepEqual(sel, stsSelector) {
 			t.Errorf("headless Service selector = %v, want matching StatefulSet selector %v", sel, stsSelector)
 		}
-		for i, svc := range svcDocs {
-			sPorts, _ := testsupport.YAMLPath(svc, "spec", "ports").([]any)
-			if mp, ok := findPortEntry(sPorts, "metrics"); !ok || mp["port"] != 8888 || mp["targetPort"] != "metrics" {
-				t.Errorf("Service[%d] metrics port = %v (found=%v), want port=8888 targetPort=metrics", i, mp, ok)
-			}
+		primaryPorts, _ := testsupport.YAMLPath(svcDocs[0], "spec", "ports").([]any)
+		if mp, ok := findPortEntry(primaryPorts, "metrics"); !ok || mp["port"] != 8888 || mp["targetPort"] != "metrics" {
+			t.Errorf("primary Service metrics port = %v (found=%v), want port=8888 targetPort=metrics", mp, ok)
+		}
+		headlessPorts, _ := testsupport.YAMLPath(headless, "spec", "ports").([]any)
+		if mp, ok := findPortEntry(headlessPorts, "metrics"); ok {
+			t.Errorf("headless Service must not expose metrics port (avoids ServiceMonitor double-scraping), got %v", mp)
 		}
 	})
 
@@ -3679,7 +3683,7 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			t.Fatalf("pinned service.yaml rendered %d Services, want 1 ClusterIP Service (no duplicate)", len(pinnedSvcs))
 		}
 
-		// Explicit custom DNS-1123 serviceName overrides lookup and names the headless Service.
+		// Explicit custom DNS-1035 serviceName overrides lookup and names the headless Service.
 		customValues := helmValues(t, map[string]any{
 			"persistentQueue": map[string]any{
 				"enabled":     true,
@@ -3709,8 +3713,29 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			t.Errorf("custom headless Service app.kubernetes.io/component = %v, want headless", comp)
 		}
 
-		// Invalid DNS-1123 labels must fail closed.
-		for _, badName := range []string{"Bad_Name!", "-leading", "trailing-", "has.dot", strings.Repeat("a", 64)} {
+		// Positive DNS-1035 boundary lengths (1 and 63 chars) must render cleanly.
+		for _, validName := range []string{"a", strings.Repeat("a", 63)} {
+			validValues := helmValues(t, map[string]any{
+				"persistentQueue": map[string]any{
+					"enabled":     true,
+					"serviceName": validName,
+				},
+			})
+			validSts := testsupport.ParseYAMLMap(t, "boundary deployment.yaml", renderHelmTemplateWithValues(t, "deployment.yaml", validValues))
+			if got := testsupport.YAMLPath(validSts, "spec", "serviceName"); got != validName {
+				t.Errorf("boundary StatefulSet spec.serviceName = %v, want %q (len=%d)", got, validName, len(validName))
+			}
+			validSvcs := parseMultiDocYAML(t, "boundary service.yaml", renderHelmTemplateWithValues(t, "service.yaml", validValues))
+			if len(validSvcs) != 2 {
+				t.Fatalf("boundary service.yaml (%q) rendered %d Services, want 2", validName, len(validSvcs))
+			}
+			if name := testsupport.YAMLPath(validSvcs[1], "metadata", "name"); name != validName {
+				t.Errorf("boundary headless Service name = %v, want %q (len=%d)", name, validName, len(validName))
+			}
+		}
+
+		// Invalid DNS-1035 labels (including digit-leading names) must fail closed.
+		for _, badName := range []string{"123-headless", "0", "9abc", "Bad_Name!", "-leading", "trailing-", "has.dot", strings.Repeat("a", 64)} {
 			badValues := helmValues(t, map[string]any{
 				"persistentQueue": map[string]any{
 					"enabled":     true,
@@ -3719,30 +3744,54 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			})
 			for _, tmpl := range []string{"deployment.yaml", "service.yaml"} {
 				_, err := renderHelmTemplateWithValuesErr(t, tmpl, badValues)
-				if err == nil || !strings.Contains(err.Error(), "valid DNS-1123 label") {
-					t.Errorf("negative control failed: %s with persistentQueue.serviceName=%q returned %v, want DNS-1123 error", tmpl, badName, err)
+				if err == nil || !strings.Contains(err.Error(), "valid DNS-1035 label") {
+					t.Errorf("negative control failed: %s with persistentQueue.serviceName=%q returned %v, want DNS-1035 error", tmpl, badName, err)
 				}
 			}
 		}
 	})
 
 	t.Run("custom port override, port collision guards, disabled metrics, and HPA pod-metrics guard", func(t *testing.T) {
-		customPortValues := helmValues(t, map[string]any{
-			"persistentQueue": map[string]any{"enabled": true},
-			"telemetry": map[string]any{
-				"metrics": map[string]any{"port": int64(9090)},
-			},
-		})
-		assertPrometheusPullReader(t, "custom port 9090 configmap.yaml", helmCollectorConfigWithValues(t, customPortValues), "0.0.0.0", 9090)
-		svcDocs := parseMultiDocYAML(t, "custom port service.yaml", renderHelmTemplateWithValues(t, "service.yaml", customPortValues))
-		for i, svc := range svcDocs {
-			sPorts, _ := testsupport.YAMLPath(svc, "spec", "ports").([]any)
-			if mp, ok := findPortEntry(sPorts, "metrics"); !ok || mp["port"] != 9090 {
-				t.Errorf("Service[%d] custom metrics port = %v (found=%v), want 9090", i, mp, ok)
+		for _, pqEnabled := range []bool{false, true} {
+			customPortValues := helmValues(t, map[string]any{
+				"persistentQueue": map[string]any{"enabled": pqEnabled},
+				"telemetry": map[string]any{
+					"metrics": map[string]any{"port": int64(9090)},
+				},
+			})
+			assertPrometheusPullReader(t, fmt.Sprintf("custom port 9090 (pq=%v) configmap.yaml", pqEnabled), helmCollectorConfigWithValues(t, customPortValues), "0.0.0.0", 9090)
+
+			deployDoc := testsupport.ParseYAMLMap(t, "custom port deployment.yaml", renderHelmTemplateWithValues(t, "deployment.yaml", customPortValues))
+			containers, _ := testsupport.YAMLPath(deployDoc, "spec", "template", "spec", "containers").([]any)
+			if len(containers) != 1 {
+				t.Fatalf("custom port deployment.yaml (pq=%v) containers = %d, want 1", pqEnabled, len(containers))
+			}
+			cPorts, _ := testsupport.YAMLPath(containers[0], "ports").([]any)
+			if mp, ok := findPortEntry(cPorts, "metrics"); !ok || mp["containerPort"] != 9090 {
+				t.Errorf("custom port deployment.yaml (pq=%v) container metrics port = %v (found=%v), want containerPort 9090", pqEnabled, mp, ok)
+			}
+
+			svcDocs := parseMultiDocYAML(t, "custom port service.yaml", renderHelmTemplateWithValues(t, "service.yaml", customPortValues))
+			wantSvcs := 1
+			if pqEnabled {
+				wantSvcs = 2
+			}
+			if len(svcDocs) != wantSvcs {
+				t.Fatalf("custom port service.yaml (pq=%v) rendered %d Services, want %d", pqEnabled, len(svcDocs), wantSvcs)
+			}
+			sPorts, _ := testsupport.YAMLPath(svcDocs[0], "spec", "ports").([]any)
+			if mp, ok := findPortEntry(sPorts, "metrics"); !ok || mp["port"] != 9090 || mp["targetPort"] != "metrics" {
+				t.Errorf("primary Service (pq=%v) custom metrics port = %v (found=%v), want port=9090 targetPort=metrics", pqEnabled, mp, ok)
+			}
+			if pqEnabled {
+				hPorts, _ := testsupport.YAMLPath(svcDocs[1], "spec", "ports").([]any)
+				if mp, ok := findPortEntry(hPorts, "metrics"); ok {
+					t.Errorf("headless Service must not expose custom metrics port, got %v", mp)
+				}
 			}
 		}
 
-		for _, badPort := range []any{int64(0), int64(-1), int64(70000), "abc", "8888.5"} {
+		for _, badPort := range []any{int64(0), int64(-1), int64(70000), "abc", "8888.5", "010", "00", "-010", "08888"} {
 			badValues := helmValues(t, map[string]any{
 				"telemetry": map[string]any{"metrics": map[string]any{"port": badPort}},
 			})
@@ -3792,12 +3841,71 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			}
 		}
 
-		// Port 13133 is allowed when healthCheck is disabled.
-		healthDisabledValues := helmValues(t, map[string]any{
-			"healthCheck": map[string]any{"enabled": false},
+		// Port 13133 is allowed when healthCheck is disabled (boolean false, string "false"/"FALSE", or nil/empty),
+		// and health_check extension, health containerPort/probes, and health Service ports must all be omitted.
+		for _, offVal := range []any{false, "false", "FALSE"} {
+			healthDisabledValues := helmValues(t, map[string]any{
+				"persistentQueue": map[string]any{"enabled": true},
+				"healthCheck":     map[string]any{"enabled": offVal},
+				"telemetry":       map[string]any{"metrics": map[string]any{"port": int64(13133)}},
+			})
+			cmDoc := helmCollectorConfigWithValues(t, healthDisabledValues)
+			assertPrometheusPullReader(t, fmt.Sprintf("healthCheck disabled (%v) port 13133", offVal), cmDoc, "0.0.0.0", 13133)
+			if ext, _ := testsupport.YAMLPath(cmDoc, "extensions").(map[string]any); ext != nil {
+				if _, found := ext["health_check"]; found {
+					t.Errorf("healthCheck.enabled=%v must omit extensions.health_check from configmap.yaml, got %v", offVal, ext)
+				}
+			}
+			if svcExts, _ := testsupport.YAMLPath(cmDoc, "service", "extensions").([]any); slices.Contains(svcExts, any("health_check")) {
+				t.Errorf("healthCheck.enabled=%v must omit health_check from service.extensions, got %v", offVal, svcExts)
+			}
+
+			deployDoc := testsupport.ParseYAMLMap(t, fmt.Sprintf("healthCheck disabled (%v) deployment.yaml", offVal), renderHelmTemplateWithValues(t, "deployment.yaml", healthDisabledValues))
+			containers, _ := testsupport.YAMLPath(deployDoc, "spec", "template", "spec", "containers").([]any)
+			if len(containers) != 1 {
+				t.Fatalf("healthCheck disabled (%v) deployment.yaml containers = %d, want 1", offVal, len(containers))
+			}
+			cPorts, _ := testsupport.YAMLPath(containers[0], "ports").([]any)
+			if mp, ok := findPortEntry(cPorts, "health"); ok {
+				t.Errorf("healthCheck.enabled=%v still exposed health containerPort on deployment.yaml: %v", offVal, mp)
+			}
+			for _, probe := range []string{"startupProbe", "livenessProbe", "readinessProbe"} {
+				if got := testsupport.YAMLPath(containers[0], probe); got != nil {
+					t.Errorf("healthCheck.enabled=%v still rendered %s on deployment.yaml: %v", offVal, probe, got)
+				}
+			}
+
+			svcDocs := parseMultiDocYAML(t, fmt.Sprintf("healthCheck disabled (%v) service.yaml", offVal), renderHelmTemplateWithValues(t, "service.yaml", healthDisabledValues))
+			if len(svcDocs) != 2 {
+				t.Fatalf("healthCheck disabled (%v) service.yaml rendered %d Services, want 2", offVal, len(svcDocs))
+			}
+			for i, svc := range svcDocs {
+				sPorts, _ := testsupport.YAMLPath(svc, "spec", "ports").([]any)
+				if mp, ok := findPortEntry(sPorts, "health"); ok {
+					t.Errorf("healthCheck.enabled=%v still exposed health port on Service[%d]: %v", offVal, i, mp)
+				}
+			}
+		}
+		// String "true" still counts as enabled for collision checks.
+		healthStrTrueValues := helmValues(t, map[string]any{
+			"healthCheck": map[string]any{"enabled": "true"},
 			"telemetry":   map[string]any{"metrics": map[string]any{"port": int64(13133)}},
 		})
-		assertPrometheusPullReader(t, "healthCheck disabled port 13133", helmCollectorConfigWithValues(t, healthDisabledValues), "0.0.0.0", 13133)
+		if _, err := renderHelmTemplateWithValuesErr(t, "configmap.yaml", healthStrTrueValues); err == nil {
+			t.Error("negative control failed: configmap.yaml allowed metrics port 13133 when healthCheck.enabled=\"true\"")
+		}
+		// Invalid non-boolean healthCheck.enabled values must fail closed across configmap, deployment, and service.
+		for _, badHealthEnabled := range []any{"0", "no", "off", "yes", "fals"} {
+			badValues := helmValues(t, map[string]any{
+				"healthCheck": map[string]any{"enabled": badHealthEnabled},
+			})
+			for _, tmpl := range []string{"configmap.yaml", "deployment.yaml", "service.yaml"} {
+				_, err := renderHelmTemplateWithValuesErr(t, tmpl, badValues)
+				if err == nil || !strings.Contains(err.Error(), "must be a boolean") {
+					t.Errorf("negative control failed: %s accepted healthCheck.enabled=%q (%v)", tmpl, badHealthEnabled, err)
+				}
+			}
+		}
 
 		// Invalid non-boolean telemetry.metrics.enabled strings must fail closed.
 		for _, badEnabled := range []any{"yes", "off", "0", "fals"} {
@@ -3830,6 +3938,15 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			if !strings.EqualFold(strings.TrimSpace(decodedDisabled.Metrics.Level), "none") {
 				t.Errorf("disabled metrics (%v) Level = %q, want none", offVal, decodedDisabled.Metrics.Level)
 			}
+			disabledDeploy := testsupport.ParseYAMLMap(t, fmt.Sprintf("disabled metrics (%v) deployment.yaml", offVal), renderHelmTemplateWithValues(t, "deployment.yaml", disabledValues))
+			containers, _ := testsupport.YAMLPath(disabledDeploy, "spec", "template", "spec", "containers").([]any)
+			if len(containers) != 1 {
+				t.Fatalf("disabled metrics (%v) deployment.yaml containers = %d, want 1", offVal, len(containers))
+			}
+			cPorts, _ := testsupport.YAMLPath(containers[0], "ports").([]any)
+			if _, found := findPortEntry(cPorts, "metrics"); found {
+				t.Errorf("disabled telemetry.metrics (%v) still exposed metrics containerPort on Deployment: %v", offVal, cPorts)
+			}
 			disabledSvc := parseMultiDocYAML(t, fmt.Sprintf("disabled metrics (%v) service.yaml", offVal), renderHelmTemplateWithValues(t, "service.yaml", disabledValues))[0]
 			sPorts, _ := testsupport.YAMLPath(disabledSvc, "spec", "ports").([]any)
 			if _, found := findPortEntry(sPorts, "metrics"); found {
@@ -3838,28 +3955,49 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 		}
 
 		// HPA with custom pod metrics must fail closed when telemetry.metrics.enabled is false.
-		hpaWithDisabledTelemetry := helmValues(t, map[string]any{
-			"telemetry": map[string]any{"metrics": map[string]any{"enabled": false}},
-			"autoscaling": map[string]any{
-				"enabled":          true,
-				"queueDepthMetric": map[string]any{"enabled": true},
-			},
-		})
-		if _, err := renderHelmTemplateWithValuesErr(t, "hpa.yaml", hpaWithDisabledTelemetry); err == nil {
-			t.Error("negative control failed: hpa.yaml allowed queueDepthMetric.enabled=true when telemetry.metrics.enabled=false")
+		for _, metricKey := range []string{"queueDepthMetric", "admittedRateMetric"} {
+			hpaWithDisabledTelemetry := helmValues(t, map[string]any{
+				"telemetry": map[string]any{"metrics": map[string]any{"enabled": false}},
+				"autoscaling": map[string]any{
+					"enabled": true,
+					metricKey: map[string]any{"enabled": true},
+				},
+			})
+			if _, err := renderHelmTemplateWithValuesErr(t, "hpa.yaml", hpaWithDisabledTelemetry); err == nil {
+				t.Errorf("negative control failed: hpa.yaml allowed %s.enabled=true when telemetry.metrics.enabled=false", metricKey)
+			}
 		}
 	})
 
-	t.Run("deploy/README.md documents StatefulSet upgrade paths and Prometheus component selector", func(t *testing.T) {
+	t.Run("deploy/README.md documents StatefulSet upgrade paths, PodMonitoring vs ServiceMonitor selectors, and CI reuse-values strips telemetry", func(t *testing.T) {
 		readme := testsupport.ReadRepoText(t, "deploy/README.md")
 		for _, want := range []string{
 			"persistentQueue.serviceName",
 			"--cascade=orphan",
 			"app.kubernetes.io/component: collector",
+			"PodMonitoring",
+			"selects **pods** directly",
 		} {
 			if !strings.Contains(readme, want) {
 				t.Errorf("deploy/README.md is missing required operator guidance %q", want)
 			}
+		}
+		gitOpsSnippet := regexp.MustCompile("(?m)^\\s*```yaml\\r?\\n\\s*persistentQueue:\\r?\\n\\s*enabled: true\\r?\\n\\s*serviceName: <release>[^\\n]*\\r?\\n\\s*```$")
+		if !gitOpsSnippet.MatchString(readme) {
+			t.Error("deploy/README.md is missing the fenced YAML values snippet for GitOps persistentQueue.serviceName: <release>")
+		}
+		for _, stale := range []string{
+			"ServiceMonitor` / `PodMonitoring`",
+			"Filter `ServiceMonitor` / `PodMonitoring`",
+		} {
+			if strings.Contains(readme, stale) {
+				t.Errorf("deploy/README.md still groups PodMonitoring with Service-component selector %q", stale)
+			}
+		}
+		ci := testsupport.ReadRepoText(t, ".github/workflows/ci.yml")
+		const reuseStripPattern = "persistence|autoscaling|sendingQueue|terminationGracePeriodSeconds|telemetry"
+		if strings.Count(ci, reuseStripPattern) < 2 {
+			t.Errorf(".github/workflows/ci.yml must strip telemetry in both the awk filter and grep verification (found %d occurrences of %q, want >= 2)", strings.Count(ci, reuseStripPattern), reuseStripPattern)
 		}
 	})
 }
