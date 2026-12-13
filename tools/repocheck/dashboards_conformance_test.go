@@ -1329,6 +1329,14 @@ func dashInferExprType(toks []dashTok, colTypes map[string]string) string {
 	return ""
 }
 
+// dashIsToJSONStringStruct reports whether body is TO_JSON_STRING(STRUCT(...)).
+func dashIsToJSONStringStruct(body []dashTok) bool {
+	if len(body) < 5 || body[0].up != "TO_JSON_STRING" || !body[1].is("(") || dashClosing(body, 1) != len(body)-1 {
+		return false
+	}
+	return body[2].up == "STRUCT" && body[3].is("(") && dashClosing(body, 3) == len(body)-2
+}
+
 var dashPlaceholderPattern = regexp.MustCompile(`\$\{[a-z_]+\}`)
 
 // dashAlertPayload reads the Continuous Queries templates and returns the keys
@@ -1364,27 +1372,20 @@ func dashAlertPayload(files dashFileSet) (keys, kinds map[string]bool, problems 
 								}
 							}
 						}
-						if it.name == "payload" {
-							for j := 0; j+1 < len(it.body); j++ {
-								if it.body[j].up == "STRUCT" && it.body[j+1].is("(") {
-									if pEnd := dashClosing(it.body, j+1); pEnd > j+1 {
-										hasPayloadStruct = true
-										pInner, pDepth := it.body[j+2:pEnd], it.body[j+1].depth+1
-										pStart := 0
-										for pk := 0; pk <= len(pInner); pk++ {
-											if pk < len(pInner) && (pInner[pk].depth != pDepth || !pInner[pk].is(",")) {
-												continue
-											}
-											if pk > pStart {
-												if pit, perr := dashParseItem(pInner[pStart:pk], pDepth); perr == nil && pit.name != "" {
-													keys[pit.name] = true
-												}
-											}
-											pStart = pk + 1
-										}
-									}
-									break
+						if it.name == "payload" && dashIsToJSONStringStruct(it.body) {
+							hasPayloadStruct = true
+							pInner, pDepth := it.body[4:len(it.body)-2], it.body[3].depth+1
+							pStart := 0
+							for pk := 0; pk <= len(pInner); pk++ {
+								if pk < len(pInner) && (pInner[pk].depth != pDepth || !pInner[pk].is(",")) {
+									continue
 								}
+								if pk > pStart {
+									if pit, perr := dashParseItem(pInner[pStart:pk], pDepth); perr == nil && pit.name != "" {
+										keys[pit.name] = true
+									}
+								}
+								pStart = pk + 1
 							}
 						}
 					}
@@ -1407,7 +1408,7 @@ func dashAlertPayload(files dashFileSet) (keys, kinds map[string]bool, problems 
 				problems = append(problems, fmt.Sprintf("%s: outer STRUCT fields %v do not match otel_alerts columns %v", path, outerNames, wantCols))
 			}
 			if !hasPayloadStruct {
-				problems = append(problems, fmt.Sprintf("%s: payload field does not wrap alert details in STRUCT(...)", path))
+				problems = append(problems, fmt.Sprintf("%s: payload field does not wrap alert details in TO_JSON_STRING(STRUCT(...))", path))
 			}
 		}
 		if !found {
@@ -3887,6 +3888,9 @@ var dashMutations = []dashMutation{
 		dashReplaceFirst("        span_id,\n", "        span_id,\n        name AS extra_unnested,\n"), "outer STRUCT fields"},
 	{"looker_studio", "the alert query reads an outer column from payload JSON", dashLookerDir + "queries/security_sla_alerts.sql",
 		dashReplaceFirst("JSON_VALUE(payload, '$.span_name')", "JSON_VALUE(payload, '$.trace_id')"), "reads the alert payload key trace_id, which no Continuous Queries template publishes"},
+	{"looker_studio", "a Continuous Queries template encodes payload with TO_JSON instead of TO_JSON_STRING", "deploy/continuous-queries/tool_error_rate_alert.sql",
+		dashReplaceFirst("        TO_JSON_STRING(\n          STRUCT(\n            name AS span_name,", "        TO_JSON(\n          STRUCT(\n            name AS span_name,"),
+		"payload field does not wrap alert details in TO_JSON_STRING(STRUCT(...))"},
 	{"looker_studio", "a Continuous Queries template is not SQL", "deploy/continuous-queries/tool_error_rate_alert.sql",
 		dashAppend("\n'unterminated\n"), "tool_error_rate_alert.sql: line break in string"},
 	{"looker_studio", "the Continuous Queries README stops documenting the error spans", "deploy/continuous-queries/README.md",

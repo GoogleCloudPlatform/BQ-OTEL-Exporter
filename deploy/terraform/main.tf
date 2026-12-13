@@ -2826,6 +2826,20 @@ locals {
     ? "otel-alerts-bq-${var.dataset_id}"
     : "otel-alerts-bq-${trim(substr(local.cq_dataset_slug, 0, min(length(local.cq_dataset_slug), 231)), "-")}-${local.cq_dataset_hash}"
   )
+  # Always starts with "otel-alerts-dlq-" (letter, not "goog"), contains only [a-z0-9_-],
+  # is between 17 and 255 chars, and never collides across case/underscore/truncation variants.
+  otel_alerts_dlq_topic_name = (
+    can(regex("^[a-z](?:[a-z0-9_]*[a-z0-9])?$", var.dataset_id)) && !can(regex("_[0-9a-f]{8}$", var.dataset_id)) && length("otel-alerts-dlq-${var.dataset_id}") <= 240
+    ? "otel-alerts-dlq-${var.dataset_id}"
+    : "otel-alerts-dlq-${trim(substr(local.cq_dataset_slug, 0, min(length(local.cq_dataset_slug), 230)), "-")}-${local.cq_dataset_hash}"
+  )
+  # Always starts with "otel-alerts-dlq-sub-" (letter, not "goog"), contains only [a-z0-9_-],
+  # is between 21 and 255 chars, and never collides across case/underscore/truncation variants.
+  otel_alerts_dlq_subscription_name = (
+    can(regex("^[a-z](?:[a-z0-9_]*[a-z0-9])?$", var.dataset_id)) && !can(regex("_[0-9a-f]{8}$", var.dataset_id)) && length("otel-alerts-dlq-sub-${var.dataset_id}") <= 240
+    ? "otel-alerts-dlq-sub-${var.dataset_id}"
+    : "otel-alerts-dlq-sub-${trim(substr(local.cq_dataset_slug, 0, min(length(local.cq_dataset_slug), 226)), "-")}-${local.cq_dataset_hash}"
+  )
 }
 
 resource "google_bigquery_table" "otel_alerts" {
@@ -2869,13 +2883,54 @@ resource "google_bigquery_table" "otel_alerts" {
 resource "google_pubsub_topic" "otel_alerts" {
   count = var.enable_continuous_queries ? 1 : 0
 
-  name   = local.otel_alerts_topic_name
-  labels = var.labels
+  project = var.project_id
+  name    = local.otel_alerts_topic_name
+  labels  = var.labels
 
   lifecycle {
     precondition {
       condition     = can(regex("^[A-Za-z][A-Za-z0-9_~+.%-]{2,254}$", local.otel_alerts_topic_name)) && !can(regex("^(?i)goog", local.otel_alerts_topic_name)) && length(local.otel_alerts_topic_name) <= 255
       error_message = "Derived Pub/Sub topic name ${local.otel_alerts_topic_name} must start with a letter, not begin with goog, and be 3 to 255 characters."
+    }
+  }
+}
+
+resource "google_pubsub_topic" "otel_alerts_dlq" {
+  count = var.enable_continuous_queries && var.enable_alerts_dead_letter_topic ? 1 : 0
+
+  project                    = var.project_id
+  name                       = local.otel_alerts_dlq_topic_name
+  message_retention_duration = "604800s"
+  labels                     = var.labels
+
+  lifecycle {
+    precondition {
+      condition     = can(regex("^[A-Za-z][A-Za-z0-9_~+.%-]{2,254}$", local.otel_alerts_dlq_topic_name)) && !can(regex("^(?i)goog", local.otel_alerts_dlq_topic_name)) && length(local.otel_alerts_dlq_topic_name) <= 255
+      error_message = "Derived Pub/Sub dead-letter topic name ${local.otel_alerts_dlq_topic_name} must start with a letter, not begin with goog, and be 3 to 255 characters."
+    }
+  }
+}
+
+# Default pull subscription on the dead-letter topic so Pub/Sub retains
+# dead-lettered messages for 7 days instead of silently dropping them when no
+# external consumer is attached yet.
+resource "google_pubsub_subscription" "otel_alerts_dlq" {
+  count = var.enable_continuous_queries && var.enable_alerts_dead_letter_topic ? 1 : 0
+
+  project                    = var.project_id
+  name                       = local.otel_alerts_dlq_subscription_name
+  topic                      = google_pubsub_topic.otel_alerts_dlq[0].id
+  message_retention_duration = "604800s"
+  labels                     = var.labels
+
+  expiration_policy {
+    ttl = ""
+  }
+
+  lifecycle {
+    precondition {
+      condition     = can(regex("^[A-Za-z][A-Za-z0-9_~+.%-]{2,254}$", local.otel_alerts_dlq_subscription_name)) && !can(regex("^(?i)goog", local.otel_alerts_dlq_subscription_name)) && length(local.otel_alerts_dlq_subscription_name) <= 255
+      error_message = "Derived Pub/Sub dead-letter subscription name ${local.otel_alerts_dlq_subscription_name} must start with a letter, not begin with goog, and be 3 to 255 characters."
     }
   }
 }
@@ -2910,17 +2965,42 @@ resource "google_bigquery_table_iam_member" "pubsub_alerts_metadata_viewer" {
   member     = "serviceAccount:service-${data.google_project.continuous_queries[0].number}@gcp-sa-pubsub.iam.gserviceaccount.com"
 }
 
+resource "google_pubsub_topic_iam_member" "pubsub_alerts_dlq_publisher" {
+  count = var.enable_continuous_queries && var.enable_alerts_dead_letter_topic ? 1 : 0
+
+  project = var.project_id
+  topic   = google_pubsub_topic.otel_alerts_dlq[0].name
+  role    = "roles/pubsub.publisher"
+  member  = "serviceAccount:service-${data.google_project.continuous_queries[0].number}@gcp-sa-pubsub.iam.gserviceaccount.com"
+}
+
 resource "google_pubsub_subscription" "otel_alerts_bq" {
   count = var.enable_continuous_queries ? 1 : 0
 
-  name   = local.otel_alerts_subscription_name
-  topic  = google_pubsub_topic.otel_alerts[0].id
-  labels = var.labels
+  project = var.project_id
+  name    = local.otel_alerts_subscription_name
+  topic   = google_pubsub_topic.otel_alerts[0].id
+  labels  = var.labels
 
   # Keep the alert subscription alive across quiet alert-free periods; Pub/Sub
   # otherwise expires and deletes inactive subscriptions after 31 days.
   expiration_policy {
     ttl = ""
+  }
+
+  # Pace schema-conversion or transient delivery failures with exponential
+  # backoff instead of tight-loop nack redelivery.
+  retry_policy {
+    minimum_backoff = "10s"
+    maximum_backoff = "600s"
+  }
+
+  dynamic "dead_letter_policy" {
+    for_each = var.enable_alerts_dead_letter_topic ? [1] : []
+    content {
+      dead_letter_topic     = google_pubsub_topic.otel_alerts_dlq[0].id
+      max_delivery_attempts = var.alerts_dead_letter_max_delivery_attempts
+    }
   }
 
   bigquery_config {
@@ -2939,7 +3019,17 @@ resource "google_pubsub_subscription" "otel_alerts_bq" {
   depends_on = [
     google_bigquery_table_iam_member.pubsub_alerts_writer,
     google_bigquery_table_iam_member.pubsub_alerts_metadata_viewer,
+    google_pubsub_topic_iam_member.pubsub_alerts_dlq_publisher,
   ]
+}
+
+resource "google_pubsub_subscription_iam_member" "pubsub_alerts_dlq_subscriber" {
+  count = var.enable_continuous_queries && var.enable_alerts_dead_letter_topic ? 1 : 0
+
+  project      = var.project_id
+  subscription = google_pubsub_subscription.otel_alerts_bq[0].name
+  role         = "roles/pubsub.subscriber"
+  member       = "serviceAccount:service-${data.google_project.continuous_queries[0].number}@gcp-sa-pubsub.iam.gserviceaccount.com"
 }
 
 resource "google_service_account" "continuous_queries" {
@@ -2959,6 +3049,7 @@ resource "google_service_account" "continuous_queries" {
 resource "google_bigquery_dataset_iam_member" "continuous_queries_viewer" {
   count = var.enable_continuous_queries ? 1 : 0
 
+  project    = var.project_id
   dataset_id = google_bigquery_dataset.otel.dataset_id
   role       = "roles/bigquery.dataViewer"
   member     = "serviceAccount:${google_service_account.continuous_queries[0].email}"
@@ -2977,17 +3068,19 @@ resource "google_bigquery_table_iam_member" "continuous_queries_alerts_writer" {
 resource "google_pubsub_topic_iam_member" "continuous_queries_publisher" {
   count = var.enable_continuous_queries ? 1 : 0
 
-  topic  = google_pubsub_topic.otel_alerts[0].name
-  role   = "roles/pubsub.publisher"
-  member = "serviceAccount:${google_service_account.continuous_queries[0].email}"
+  project = var.project_id
+  topic   = google_pubsub_topic.otel_alerts[0].name
+  role    = "roles/pubsub.publisher"
+  member  = "serviceAccount:${google_service_account.continuous_queries[0].email}"
 }
 
 resource "google_pubsub_topic_iam_member" "continuous_queries_pubsub_viewer" {
   count = var.enable_continuous_queries ? 1 : 0
 
-  topic  = google_pubsub_topic.otel_alerts[0].name
-  role   = "roles/pubsub.viewer"
-  member = "serviceAccount:${google_service_account.continuous_queries[0].email}"
+  project = var.project_id
+  topic   = google_pubsub_topic.otel_alerts[0].name
+  role    = "roles/pubsub.viewer"
+  member  = "serviceAccount:${google_service_account.continuous_queries[0].email}"
 }
 
 resource "google_project_iam_member" "continuous_queries_jobs" {

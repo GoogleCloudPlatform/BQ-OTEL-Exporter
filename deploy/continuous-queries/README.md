@@ -101,7 +101,8 @@ aggregate or rate-limit alerts.
      - `roles/pubsub.publisher` and `roles/pubsub.viewer` on the destination Pub/Sub topic (for `EXPORT DATA`).
      - `roles/bigquery.dataEditor` on `otel_alerts` (for the `INSERT INTO` variant).
    - **Pub/Sub service agent (`service-<project-number>@gcp-sa-pubsub.iam.gserviceaccount.com`)**:
-     - `roles/bigquery.dataEditor` and `roles/bigquery.metadataViewer` on `otel_alerts` (granted automatically by Terraform before creating the Pub/Sub BigQuery subscription; if a fresh project reports that the service agent does not exist yet, run `gcloud beta services identity create --service=pubsub.googleapis.com --project=<project_id>`).
+     - `roles/bigquery.dataEditor` and `roles/bigquery.metadataViewer` on `otel_alerts` (granted automatically by Terraform before creating the Pub/Sub BigQuery subscription; if a fresh project reports that the service agent does not exist yet, run `gcloud beta services identity create --service=pubsub.googleapis.com --project=<project_id>`, and if subscription creation reports a permission error while newly granted table IAM propagates, re-run `terraform apply`).
+     - When `enable_alerts_dead_letter_topic=true`, Terraform also grants the Pub/Sub service agent `roles/pubsub.publisher` on the dead-letter topic and `roles/pubsub.subscriber` on `otel_alerts_bq`.
    - **Submitting operator**:
      - `roles/bigquery.jobUser` on the project.
      - `roles/iam.serviceAccountUser` on the Continuous Query service account.
@@ -109,11 +110,19 @@ aggregate or rate-limit alerts.
    (`otel-alerts-<dataset>`, or a sanitized `otel-alerts-<slug>-<hash>` name for
    datasets with uppercase characters, leading digits/underscores, or long IDs)
    and attaches a BigQuery subscription (`otel_alerts_pubsub_subscription_id`,
-   using `use_table_schema = true`) that streams published JSON alerts directly
-   into `otel_alerts` (matching its 7-column schema and Looker Studio's
-   `security_sla_alerts.sql`). Add extra pull or push subscriptions (or Cloud
-   Run / Dataflow triggers) on the same topic if you also want external
-   paging/notification consumers.
+   using `use_table_schema = true`, `drop_unknown_fields = false`, and an
+   exponential backoff `retry_policy` of `10s` to `600s`) that streams published
+   JSON alerts directly into `otel_alerts` (matching its 7-column schema and
+   Looker Studio's `security_sla_alerts.sql`). Set
+   `enable_alerts_dead_letter_topic=true` to provision an optional dead-letter
+   topic (`otel_alerts_dead_letter_pubsub_topic_id`) with 7-day retention, a
+   companion default pull subscription
+   (`otel_alerts_dead_letter_pubsub_subscription_id`, 7-day message retention) so
+   Pub/Sub retains dead-lettered messages until inspected instead of dropping
+   them when no external consumer is attached yet, and bounded
+   `alerts_dead_letter_max_delivery_attempts` (default `5`). Add extra pull or
+   push subscriptions (or Cloud Run / Dataflow triggers) on the same topic if
+   you also want external paging/notification consumers.
 5. **CLI Tools**: Install the Google Cloud `bq` CLI and `jq` (used to extract
    rendered SQL from `terraform output -json`).
 
@@ -135,6 +144,24 @@ terraform -chdir=deploy/terraform apply \
 Terraform renders all three SQL templates into the
 `continuous_queries_rendered_sql` output and prints ready-to-run `bq query`
 commands in `continuous_queries_bq_cli_commands`.
+
+### Upgrading from v0.2.0 Flat-Field Continuous Queries
+
+v0.2.0 had no `otel_alerts_bq` subscription and emitted flat-field JSON
+messages directly, whereas `otel_alerts` and the current templates use the
+7-column `payload` schema (`drop_unknown_fields = false` on the new
+`otel_alerts_bq` subscription nacks old-shape messages until retention expires
+or moves them to the dead-letter topic). Stop emitting v0.2.0 flat-field
+messages before creating `otel_alerts_bq`:
+
+1. Cancel the running v0.2.0 Continuous Query jobs (`bq cancel <job_id>`).
+2. Run `terraform -chdir=deploy/terraform apply` to update the rendered
+   templates and create `otel_alerts_bq` (pass
+   `-var="enable_alerts_dead_letter_topic=true"` if you want dead-letter
+   routing and a 7-day pull subscription for schema-conversion failures).
+3. Seek/purge any remaining unacknowledged v0.2.0 backlog on existing alert
+   subscriptions if needed (`gcloud pubsub subscriptions seek <subscription> --time=$(date -u +%Y-%m-%dT%H:%M:%SZ)`).
+4. Start the new Continuous Query jobs from `continuous_queries_bq_cli_commands`.
 
 ## Running a Continuous Query with `bq`
 
@@ -182,7 +209,9 @@ sed \
 
 To write alerts into the `otel_alerts` table instead of Pub/Sub, replace the
 `EXPORT DATA ... AS (SELECT TO_JSON_STRING(STRUCT(...)) AS message ...)`
-wrapper with `INSERT INTO` matching the `otel_alerts` columns:
+wrapper with `INSERT INTO` matching the `otel_alerts` columns, and change the
+inner `payload` expression from `TO_JSON_STRING(STRUCT(...))` (JSON string for
+Pub/Sub) to `TO_JSON(STRUCT(...))` (native BigQuery `JSON` value):
 
 ```sql
 INSERT INTO `my-project.otel.otel_alerts` (
