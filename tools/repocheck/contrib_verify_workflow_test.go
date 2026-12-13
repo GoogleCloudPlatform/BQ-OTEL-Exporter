@@ -1376,18 +1376,36 @@ func TestVerifyContribGatesScriptTestbedStagingAndWiring(t *testing.T) {
 	helpers := extractScriptFunctions(t, contribVerifyScriptPath)
 	repoRoot := testsupport.RepoRoot(t)
 
+	runStageTestbed := func(tb *testing.T, repoDir, contribDir, workDir string) ([]byte, error) {
+		tb.Helper()
+		runScript := fmt.Sprintf(`set -euo pipefail
+REPO_ROOT=%s
+CONTRIB_DIR=%s
+WORK_DIR=%s
+%s
+stage_testbed
+`, posixSingleQuote(repoDir), posixSingleQuote(contribDir), posixSingleQuote(workDir), helpers)
+		return exec.Command("bash", "-c", runScript).CombinedOutput()
+	}
+
+	runWireTestbed := func(tb *testing.T, contribDir, workDir, localRepoDir string) ([]byte, error) {
+		tb.Helper()
+		runScript := fmt.Sprintf(`set -euo pipefail
+CONTRIB_DIR=%s
+WORK_DIR=%s
+LIBRARY_VERSION="v0.1.0"
+USE_LOCAL_CHECKOUT="true"
+LOCAL_REPO_DIR=%s
+%s
+wire_testbed_files
+`, posixSingleQuote(contribDir), posixSingleQuote(workDir), posixSingleQuote(localRepoDir), helpers)
+		return exec.Command("bash", "-c", runScript).CombinedOutput()
+	}
+
 	t.Run("stage_testbed succeeds on real staging doc", func(t *testing.T) {
 		contribDir := t.TempDir()
 		workDir := t.TempDir()
-		runScript := fmt.Sprintf(`set -euo pipefail
-REPO_ROOT=%q
-CONTRIB_DIR=%q
-WORK_DIR=%q
-%s
-stage_testbed
-`, repoRoot, contribDir, workDir, helpers)
-		cmd := exec.Command("bash", "-c", runScript)
-		out, runErr := cmd.CombinedOutput()
+		out, runErr := runStageTestbed(t, repoRoot, contribDir, workDir)
 		require.NoErrorf(t, runErr, "stage_testbed failed: %s", string(out))
 
 		recvBytes, err := os.ReadFile(filepath.Join(contribDir, "testbed", "datareceivers", "bigquerydatareceiver", "receiver.go"))
@@ -1412,14 +1430,7 @@ stage_testbed
 
 		contribDir := t.TempDir()
 		workDir := t.TempDir()
-		runScript := fmt.Sprintf(`set -euo pipefail
-REPO_ROOT=%q
-CONTRIB_DIR=%q
-WORK_DIR=%q
-%s
-stage_testbed
-`, fakeRepo, contribDir, workDir, helpers)
-		out, runErr := exec.Command("bash", "-c", runScript).CombinedOutput()
+		out, runErr := runStageTestbed(t, fakeRepo, contribDir, workDir)
 		require.NoErrorf(t, runErr, "stage_testbed should ignore commented package lines: %s", string(out))
 
 		for _, tc := range []struct {
@@ -1432,7 +1443,7 @@ stage_testbed
 			t.Run(tc.name, func(t *testing.T) {
 				dupDoc := string(origDoc) + "\n```go\n" + tc.pkg + "\n```\n"
 				require.NoError(t, os.WriteFile(docPath, []byte(dupDoc), 0o600))
-				dupOut, dupErr := exec.Command("bash", "-c", runScript).CombinedOutput()
+				dupOut, dupErr := runStageTestbed(t, fakeRepo, contribDir, workDir)
 				require.Error(t, dupErr, "expected stage_testbed to fail on %s", tc.name)
 				assert.Contains(t, string(dupOut), "duplicate")
 			})
@@ -1472,16 +1483,7 @@ stage_testbed
 				require.NoError(t, os.WriteFile(cfgPath, []byte(cfgBody), 0o600))
 				require.NoError(t, os.WriteFile(filepath.Join(testbedDir, "go.mod"), []byte("module github.com/open-telemetry/opentelemetry-collector-contrib/testbed\n\ngo 1.26.0\n"), 0o600))
 
-				runScript := fmt.Sprintf(`set -euo pipefail
-CONTRIB_DIR=%q
-WORK_DIR=%q
-LIBRARY_VERSION="v0.1.0"
-USE_LOCAL_CHECKOUT="true"
-LOCAL_REPO_DIR=%q
-%s
-wire_testbed_files
-`, contribDir, workDir, repoRoot, helpers)
-				out, runErr := exec.Command("bash", "-c", runScript).CombinedOutput()
+				out, runErr := runWireTestbed(t, contribDir, workDir, repoRoot)
 				if tc.wantErr != "" {
 					require.Error(t, runErr)
 					assert.Contains(t, string(out), tc.wantErr)
@@ -1503,6 +1505,67 @@ wire_testbed_files
 				assert.Contains(t, parsed.Replaces, "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter => "+repoRoot)
 			})
 		}
+	})
+
+	t.Run("tmpdir_with_dollar_backtick_quote_and_spaces", func(t *testing.T) {
+		advTmp := filepath.Join(t.TempDir(), "tmp$dollar `echo pwned` 'q' space")
+		require.NoError(t, os.MkdirAll(advTmp, 0o755))
+		t.Setenv("TMPDIR", advTmp)
+
+		t.Run("isolated_tmpdir_subtests", func(t *testing.T) {
+			advRepoLink := filepath.Join(advTmp, "repo$link `echo pwned` 'q' space")
+			require.NoError(t, os.Symlink(repoRoot, advRepoLink))
+
+			stageContribDir := t.TempDir()
+			stageWorkDir := t.TempDir()
+			require.True(t, strings.HasPrefix(stageContribDir, advTmp), "stageContribDir=%q must live under advTmp=%q", stageContribDir, advTmp)
+			require.True(t, strings.HasPrefix(stageWorkDir, advTmp), "stageWorkDir=%q must live under advTmp=%q", stageWorkDir, advTmp)
+			out, runErr := runStageTestbed(t, advRepoLink, stageContribDir, stageWorkDir)
+			require.NoErrorf(t, runErr, "stage_testbed with adversarial TMPDIR failed: %s", string(out))
+
+			recvBytes, err := os.ReadFile(filepath.Join(stageContribDir, "testbed", "datareceivers", "bigquerydatareceiver", "receiver.go"))
+			require.NoError(t, err)
+			assert.Contains(t, string(recvBytes), "package bigquerydatareceiver")
+
+			origDoc, err := os.ReadFile(filepath.Join(repoRoot, "docs", "upstream", "contrib-testbed-staging.md"))
+			require.NoError(t, err)
+			fakeRepo := t.TempDir()
+			require.True(t, strings.HasPrefix(fakeRepo, advTmp), "fakeRepo=%q must live under advTmp=%q", fakeRepo, advTmp)
+			require.NoError(t, os.MkdirAll(filepath.Join(fakeRepo, "docs", "upstream"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(fakeRepo, "docs", "upstream", "contrib-testbed-staging.md"), origDoc, 0o600))
+			fakeContribDir := t.TempDir()
+			fakeWorkDir := t.TempDir()
+			require.True(t, strings.HasPrefix(fakeContribDir, advTmp), "fakeContribDir=%q must live under advTmp=%q", fakeContribDir, advTmp)
+			require.True(t, strings.HasPrefix(fakeWorkDir, advTmp), "fakeWorkDir=%q must live under advTmp=%q", fakeWorkDir, advTmp)
+			fakeOut, fakeErr := runStageTestbed(t, fakeRepo, fakeContribDir, fakeWorkDir)
+			require.NoErrorf(t, fakeErr, "stage_testbed (fakeRepo) with adversarial TMPDIR failed: %s", string(fakeOut))
+
+			wireContribDir := t.TempDir()
+			wireWorkDir := t.TempDir()
+			require.True(t, strings.HasPrefix(wireContribDir, advTmp), "wireContribDir=%q must live under advTmp=%q", wireContribDir, advTmp)
+			require.True(t, strings.HasPrefix(wireWorkDir, advTmp), "wireWorkDir=%q must live under advTmp=%q", wireWorkDir, advTmp)
+			cfgDir := filepath.Join(wireContribDir, "cmd", "oteltestbedcol")
+			testbedDir := filepath.Join(wireContribDir, "testbed")
+			require.NoError(t, os.MkdirAll(cfgDir, 0o755))
+			require.NoError(t, os.MkdirAll(testbedDir, 0o755))
+			cfgPath := filepath.Join(cfgDir, "builder-config.yaml")
+			cfgBody := "exporters:\n  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/exporter/zipkinexporter v0.164.1\n\nreplaces:\n\ncomponents:\n  - keep-me\n"
+			require.NoError(t, os.WriteFile(cfgPath, []byte(cfgBody), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(testbedDir, "go.mod"), []byte("module github.com/open-telemetry/opentelemetry-collector-contrib/testbed\n\ngo 1.26.0\n"), 0o600))
+
+			wireOut, wireErr := runWireTestbed(t, wireContribDir, wireWorkDir, advRepoLink)
+			require.NoErrorf(t, wireErr, "wire_testbed_files with adversarial TMPDIR failed: %s", string(wireOut))
+
+			updatedBytes, err := os.ReadFile(cfgPath)
+			require.NoError(t, err)
+			var parsed struct {
+				Replaces   []string `yaml:"replaces"`
+				Components []string `yaml:"components"`
+			}
+			require.NoError(t, yaml.Unmarshal(updatedBytes, &parsed))
+			assert.Equal(t, []string{"keep-me"}, parsed.Components)
+			assert.Contains(t, parsed.Replaces, "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter => "+advRepoLink)
+		})
 	})
 }
 
