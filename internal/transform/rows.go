@@ -1512,6 +1512,7 @@ func SpanQuarantineRows(td ptrace.Traces, entries []QuarantineEntry, opts Option
 	}
 	byIndex := entriesByIndex(entries)
 	builder := newQuarantineRowBuilder(opts, len(entries))
+	copier := quarantineCopier(builder.opts)
 	marshaler := &ptrace.JSONMarshaler{}
 	idx := -1
 
@@ -1534,18 +1535,19 @@ func SpanQuarantineRows(td ptrace.Traces, entries []QuarantineEntry, opts Option
 				}
 				// The span is serialized alone with its own resource and
 				// scope, so an untruncated raw_payload is a complete OTLP/JSON
-				// export request for just this record. Copy and redact in one
-				// depth-bounded pass so adversarial nesting never recurses
-				// unboundedly through pdata.CopyTo; matches were already
-				// counted by SpanRows, so this does not report telemetry.
+				// export request for just this record. Copy and redact (or
+				// depth-cap when redaction is disabled) in one bounded pass so
+				// adversarial nesting never recurses unboundedly through
+				// pdata.CopyTo; matches were already counted by SpanRows, so
+				// this does not report telemetry.
 				one := ptrace.NewTraces()
 				ors := one.ResourceSpans().AppendEmpty()
-				builder.opts.Redactor.CopyResource(ors.Resource(), rs.Resource())
+				copier.CopyResource(ors.Resource(), rs.Resource())
 				ors.SetSchemaUrl(rs.SchemaUrl())
 				oss := ors.ScopeSpans().AppendEmpty()
-				builder.opts.Redactor.CopyScope(oss.Scope(), ss.Scope())
+				copier.CopyScope(oss.Scope(), ss.Scope())
 				oss.SetSchemaUrl(ss.SchemaUrl())
-				builder.opts.Redactor.CopySpan(oss.Spans().AppendEmpty(), span)
+				copier.CopySpan(oss.Spans().AppendEmpty(), span)
 				oneSpan := oss.Spans().At(0)
 				payload, err := marshaler.MarshalTraces(one)
 				if err != nil {
@@ -1580,6 +1582,7 @@ func LogQuarantineRows(ld plog.Logs, entries []QuarantineEntry, opts Options) []
 	}
 	byIndex := entriesByIndex(entries)
 	builder := newQuarantineRowBuilder(opts, len(entries))
+	copier := quarantineCopier(builder.opts)
 	marshaler := &plog.JSONMarshaler{}
 	idx := -1
 
@@ -1603,12 +1606,12 @@ func LogQuarantineRows(ld plog.Logs, entries []QuarantineEntry, opts Options) []
 				// Step 0 for the quarantine path; see SpanQuarantineRows.
 				one := plog.NewLogs()
 				orl := one.ResourceLogs().AppendEmpty()
-				builder.opts.Redactor.CopyResource(orl.Resource(), rl.Resource())
+				copier.CopyResource(orl.Resource(), rl.Resource())
 				orl.SetSchemaUrl(rl.SchemaUrl())
 				osl := orl.ScopeLogs().AppendEmpty()
-				builder.opts.Redactor.CopyScope(osl.Scope(), sl.Scope())
+				copier.CopyScope(osl.Scope(), sl.Scope())
 				osl.SetSchemaUrl(sl.SchemaUrl())
-				builder.opts.Redactor.CopyLogRecord(osl.LogRecords().AppendEmpty(), lr)
+				copier.CopyLogRecord(osl.LogRecords().AppendEmpty(), lr)
 				oneLR := osl.LogRecords().At(0)
 				payload, err := marshaler.MarshalLogs(one)
 				if err != nil {
