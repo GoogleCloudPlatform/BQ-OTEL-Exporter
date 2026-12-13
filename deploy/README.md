@@ -172,8 +172,8 @@ For crash-replay durability, enable the `file_storage` extension:
 
 - **Helm (multi-replica / HPA `StatefulSet`)**: Set `persistentQueue.enabled: true`. Fresh installs render a `StatefulSet` paired with a dedicated headless Service `<release>-headless` (`clusterIP: None`, labeled `app.kubernetes.io/component: headless`) as `spec.serviceName`, with per-pod `volumeClaimTemplates` (`ReadWriteOnce` per pod ordinal) so replicas never contend on a shared claim or bbolt lock.
   - **Upgrading existing `v0.1.0`/`v0.2.0` StatefulSet releases (`spec.serviceName` is immutable)**:
-    1. *In-place upgrade*: Live `helm upgrade` preserves an existing StatefulSet's `spec.serviceName` (for example `<release>`) automatically via `lookup`, omitting the duplicate headless Service when `serviceName` equals `<release>`.
-       - **Important for GitOps / `helm template` (Argo CD, Flux)**: `helm template` does not query the cluster, so `lookup` returns empty and an unpinned upgrade renders `spec.serviceName: <release>-headless`, which Kubernetes rejects on the existing StatefulSet's immutable `spec.serviceName`. Pin `persistentQueue.serviceName` explicitly in your values file (or pass `--set persistentQueue.serviceName=<release>`):
+    1. *In-place upgrade*: Live `helm upgrade`—including Flux `HelmRelease` (`helm-controller`), which performs live Helm upgrades so pinning `persistentQueue.serviceName` is optional—preserves an existing StatefulSet's `spec.serviceName` (for example `<release>`) automatically via `lookup`, omitting the duplicate headless Service when `serviceName` equals `<release>`.
+       - **Important for offline `helm template` pipelines (standard Argo CD, Kustomize)**: `helm template` does not query the cluster, so `lookup` returns empty and an unpinned upgrade renders `spec.serviceName: <release>-headless`, which Kubernetes rejects on the existing StatefulSet's immutable `spec.serviceName`. Pin `persistentQueue.serviceName` explicitly in your values file (or pass `--set persistentQueue.serviceName=<release>`). New headless Services require a DNS-1035 label (starting with a lowercase letter), whereas pinning `persistentQueue.serviceName: <release>` skips creating a new headless Service and accepts any DNS-1123 release name (including legacy digit-leading names such as `1-prod`):
 
          ```yaml
          persistentQueue:
@@ -190,7 +190,23 @@ For crash-replay durability, enable the `file_storage` extension:
 
        Running pods and their `file-storage-<release>-<n>` PVCs are adopted intact by the recreated StatefulSet.
   - **Metrics scraping (`ServiceMonitor` vs. `PodMonitoring`)**:
-    - *Service-based discovery (`ServiceMonitor` / Prometheus Service endpoints)*: The StatefulSet headless Service (`app.kubernetes.io/component: headless`) intentionally omits the `metrics` port so `ServiceMonitor`s matching `app.kubernetes.io/name` / `app.kubernetes.io/instance` will not double-scrape pods. If your Service selector also filters by component, set `app.kubernetes.io/component: collector` (present only on the primary ClusterIP Service).
+    - *Service-based discovery (`ServiceMonitor` / Prometheus Service endpoints)*: The StatefulSet headless Service (`app.kubernetes.io/component: headless`) intentionally omits the `metrics` port so a `ServiceMonitor` selecting by Service port name (`spec.endpoints[].port: metrics`) matches only the primary ClusterIP Service (`app.kubernetes.io/component: collector`). However, both Services share the same pod selector (`app.kubernetes.io/name` and `app.kubernetes.io/instance`) and pods still expose containerPort `metrics`, so selecting by `targetPort: metrics` (or numeric port `8888`, or raw `role: endpoints` jobs filtering on container ports) still discovers pods through **both** Services when `persistentQueue.enabled: true` unless filtered by `app.kubernetes.io/component: collector`. Set `app.kubernetes.io/component: collector` in the `ServiceMonitor` selector and select `port: metrics`:
+
+      ```yaml
+      apiVersion: monitoring.coreos.com/v1
+      kind: ServiceMonitor
+      metadata:
+        name: <release>
+      spec:
+        selector:
+          matchLabels:
+            app.kubernetes.io/name: bigquery-otel-collector
+            app.kubernetes.io/instance: <release>
+            app.kubernetes.io/component: collector
+        endpoints:
+          - port: metrics
+      ```
+
     - *Pod-based discovery (GKE `PodMonitoring`)*: `PodMonitoring` selects **pods** directly, so it is unaffected by the headless Service. Select pods with `app.kubernetes.io/name: bigquery-otel-collector` and `app.kubernetes.io/instance: <release>`—do **not** add `app.kubernetes.io/component: collector` to a `PodMonitoring` selector, because pod template labels intentionally omit `app.kubernetes.io/component` to keep workload selectors upgrade-safe (filtering pods by it would scrape 0 pods).
 - **Helm (single-replica `Deployment`)**: Set `persistence.enabled: true` (`templates/pvc.yaml`). Renders `strategy.type: Recreate` on the `Deployment` so config/image updates release the `ReadWriteOnce` claim and bbolt lock before starting the replacement pod. Mutually exclusive with `persistentQueue.enabled: true`, `autoscaling.enabled: true`, and `replicaCount > 1` (enforced by Helm `fail` guards).
 - **Cloud Run**: Not supported (stateless).

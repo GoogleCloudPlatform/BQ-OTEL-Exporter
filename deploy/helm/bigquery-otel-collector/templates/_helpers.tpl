@@ -16,13 +16,17 @@ and case-insensitive "true"/"false" strings; fails closed on invalid values.
 {{- $telemetry := .Values.telemetry | default dict -}}
 {{- $telemetryMetrics := $telemetry.metrics | default dict -}}
 {{- if hasKey $telemetryMetrics "enabled" -}}
+{{- if eq (printf "%T" $telemetryMetrics.enabled) "<nil>" -}}
+true
+{{- else -}}
 {{- $raw := trim (lower (printf "%v" $telemetryMetrics.enabled)) -}}
-{{- if or (eq $raw "") (eq $raw "<nil>") (eq $raw "true") -}}
+{{- if or (eq $raw "") (eq $raw "true") -}}
 true
 {{- else if eq $raw "false" -}}
 false
 {{- else -}}
 {{- fail (printf "telemetry.metrics.enabled (%q) must be a boolean (true or false)" (printf "%v" $telemetryMetrics.enabled)) -}}
+{{- end -}}
 {{- end -}}
 {{- else -}}
 true
@@ -33,22 +37,86 @@ true
 Resolve whether the Collector health_check extension and probes are enabled.
 Defaults to "false" when healthCheck / healthCheck.enabled is unset, null, or
 empty; accepts boolean true/false and case-insensitive "true"/"false" strings;
-fails closed on invalid values.
+fails closed on invalid values (including literal "<nil>" strings).
 */ -}}
 {{- define "bigquery-otel-collector.healthCheckEnabled" -}}
 {{- $healthCheck := .Values.healthCheck | default dict -}}
 {{- if hasKey $healthCheck "enabled" -}}
+{{- if eq (printf "%T" $healthCheck.enabled) "<nil>" -}}
+false
+{{- else -}}
 {{- $raw := trim (lower (printf "%v" $healthCheck.enabled)) -}}
-{{- if or (eq $raw "") (eq $raw "<nil>") (eq $raw "false") -}}
+{{- if or (eq $raw "") (eq $raw "false") -}}
 false
 {{- else if eq $raw "true" -}}
 true
 {{- else -}}
 {{- fail (printf "healthCheck.enabled (%q) must be a boolean (true or false)" (printf "%v" $healthCheck.enabled)) -}}
 {{- end -}}
+{{- end -}}
 {{- else -}}
 false
 {{- end -}}
+{{- end -}}
+
+{{- /*
+Parse and validate a base-10 TCP port from a values block (rejecting leading
+zeros so Sprig's base-0 `int` never treats values as octal or parses invalid
+octal digits to 0). When `enabled` is true, enforces 1..65535 integer bounds
+and fails closed on malformed values including literal "<nil>" strings.
+*/ -}}
+{{- define "bigquery-otel-collector.parseTCPPort" -}}
+{{- $name := .name -}}
+{{- $block := .block | default dict -}}
+{{- $port := int .default -}}
+{{- $enabled := .enabled -}}
+{{- if hasKey $block "port" -}}
+{{- if ne (printf "%T" $block.port) "<nil>" -}}
+{{- $raw := trim (printf "%v" $block.port) -}}
+{{- if ne $raw "" -}}
+{{- if not (regexMatch "^-?(0|[1-9][0-9]*)$" $raw) -}}
+{{- if $enabled -}}
+{{- fail (printf "%s (%q) must be a base-10 integer TCP port between 1 and 65535 without leading zeros" $name $raw) -}}
+{{- end -}}
+{{- else -}}
+{{- $port = int $raw -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $enabled -}}
+{{- if or (le $port 0) (gt $port 65535) -}}
+{{- fail (printf "%s (%d) must be a valid TCP port between 1 and 65535" $name $port) -}}
+{{- end -}}
+{{- end -}}
+{{- printf "%d" $port -}}
+{{- end -}}
+
+{{- /*
+Resolve and validate the OTLP gRPC receiver TCP port (default 4317).
+*/ -}}
+{{- define "bigquery-otel-collector.grpcPort" -}}
+{{- $receivers := .Values.receivers | default dict -}}
+{{- $grpc := $receivers.grpc | default dict -}}
+{{- include "bigquery-otel-collector.parseTCPPort" (dict "name" "receivers.grpc.port" "block" $grpc "default" 4317 "enabled" true) -}}
+{{- end -}}
+
+{{- /*
+Resolve and validate the OTLP HTTP receiver TCP port (default 4318).
+*/ -}}
+{{- define "bigquery-otel-collector.httpPort" -}}
+{{- $receivers := .Values.receivers | default dict -}}
+{{- $http := $receivers.http | default dict -}}
+{{- include "bigquery-otel-collector.parseTCPPort" (dict "name" "receivers.http.port" "block" $http "default" 4318 "enabled" true) -}}
+{{- end -}}
+
+{{- /*
+Resolve and validate the health_check extension TCP port (default 13133).
+*/ -}}
+{{- define "bigquery-otel-collector.healthCheckPort" -}}
+{{- $healthCheck := .Values.healthCheck | default dict -}}
+{{- $healthEnabled := eq (include "bigquery-otel-collector.healthCheckEnabled" .) "true" -}}
+{{- include "bigquery-otel-collector.parseTCPPort" (dict "name" "healthCheck.port" "block" $healthCheck "default" 13133 "enabled" $healthEnabled) -}}
 {{- end -}}
 
 {{- /*
@@ -60,56 +128,19 @@ collisions with OTLP gRPC, OTLP HTTP, and effective healthCheck ports.
 {{- $metricsEnabled := eq (include "bigquery-otel-collector.metricsEnabled" .) "true" -}}
 {{- $telemetry := .Values.telemetry | default dict -}}
 {{- $telemetryMetrics := $telemetry.metrics | default dict -}}
-{{- $metricsPort := 8888 -}}
-{{- if hasKey $telemetryMetrics "port" -}}
-{{- $rawPort := trim (printf "%v" $telemetryMetrics.port) -}}
-{{- if and (ne $rawPort "<nil>") (ne $rawPort "") -}}
-{{- if not (regexMatch "^-?(0|[1-9][0-9]*)$" $rawPort) -}}
+{{- $metricsPort := int (include "bigquery-otel-collector.parseTCPPort" (dict "name" "telemetry.metrics.port" "block" $telemetryMetrics "default" 8888 "enabled" $metricsEnabled)) -}}
 {{- if $metricsEnabled -}}
-{{- fail (printf "telemetry.metrics.port (%q) must be a base-10 integer TCP port between 1 and 65535 without leading zeros" $rawPort) -}}
-{{- end -}}
-{{- else -}}
-{{- $metricsPort = int $rawPort -}}
-{{- end -}}
-{{- end -}}
-{{- end -}}
-{{- if $metricsEnabled -}}
-{{- if or (le $metricsPort 0) (gt $metricsPort 65535) -}}
-{{- fail (printf "telemetry.metrics.port (%d) must be a valid TCP port between 1 and 65535" $metricsPort) -}}
-{{- end -}}
-{{- $receivers := .Values.receivers | default dict -}}
-{{- $grpc := $receivers.grpc | default dict -}}
-{{- $grpcPort := 4317 -}}
-{{- if hasKey $grpc "port" -}}
-{{- $rawGrpc := trim (printf "%v" $grpc.port) -}}
-{{- if and (ne $rawGrpc "<nil>") (ne $rawGrpc "") -}}
-{{- $grpcPort = int $rawGrpc -}}
-{{- end -}}
-{{- end -}}
+{{- $grpcPort := int (include "bigquery-otel-collector.grpcPort" .) -}}
 {{- if eq $metricsPort $grpcPort -}}
 {{- fail (printf "telemetry.metrics.port (%d) must not collide with receivers.grpc.port (%d)" $metricsPort $grpcPort) -}}
 {{- end -}}
-{{- $http := $receivers.http | default dict -}}
-{{- $httpPort := 4318 -}}
-{{- if hasKey $http "port" -}}
-{{- $rawHttp := trim (printf "%v" $http.port) -}}
-{{- if and (ne $rawHttp "<nil>") (ne $rawHttp "") -}}
-{{- $httpPort = int $rawHttp -}}
-{{- end -}}
-{{- end -}}
+{{- $httpPort := int (include "bigquery-otel-collector.httpPort" .) -}}
 {{- if eq $metricsPort $httpPort -}}
 {{- fail (printf "telemetry.metrics.port (%d) must not collide with receivers.http.port (%d)" $metricsPort $httpPort) -}}
 {{- end -}}
-{{- $healthCheck := .Values.healthCheck | default dict -}}
 {{- $healthEnabled := eq (include "bigquery-otel-collector.healthCheckEnabled" .) "true" -}}
 {{- if $healthEnabled -}}
-{{- $healthPort := 13133 -}}
-{{- if hasKey $healthCheck "port" -}}
-{{- $rawHealth := trim (printf "%v" $healthCheck.port) -}}
-{{- if and (ne $rawHealth "<nil>") (ne $rawHealth "") -}}
-{{- $healthPort = int $rawHealth -}}
-{{- end -}}
-{{- end -}}
+{{- $healthPort := int (include "bigquery-otel-collector.healthCheckPort" .) -}}
 {{- if eq $metricsPort $healthPort -}}
 {{- fail (printf "telemetry.metrics.port (%d) must not collide with healthCheck.port (%d)" $metricsPort $healthPort) -}}
 {{- end -}}
@@ -120,8 +151,12 @@ collisions with OTLP gRPC, OTLP HTTP, and effective healthCheck ports.
 
 {{- /*
 Resolve the StatefulSet spec.serviceName when persistentQueue.enabled is true:
-  1. Explicit non-empty persistentQueue.serviceName (validated as a DNS-1035
-     label) wins verbatim.
+  1. Explicit non-empty persistentQueue.serviceName wins verbatim. When it
+     equals .Release.Name, templates/service.yaml creates no new headless
+     Service, so any valid DNS-1123 label (including legacy digit-leading
+     release names such as "1-prod") is accepted to keep upgrades unblocked.
+     All other values create a dedicated headless Service and must be valid
+     DNS-1035 labels (starting with a lowercase letter).
   2. During live `helm upgrade`, preserves the existing StatefulSet's immutable
      spec.serviceName via `lookup` (for example `<release>` from v0.1.0/v0.2.0
      installs) so upgrades succeed in place.
@@ -132,14 +167,17 @@ Resolve the StatefulSet spec.serviceName when persistentQueue.enabled is true:
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
 {{- $explicit := "" -}}
 {{- if hasKey $persistentQueue "serviceName" -}}
-{{- $rawSvc := trim (printf "%v" $persistentQueue.serviceName) -}}
-{{- if ne $rawSvc "<nil>" -}}
-{{- $explicit = $rawSvc -}}
+{{- if ne (printf "%T" $persistentQueue.serviceName) "<nil>" -}}
+{{- $explicit = trim (printf "%v" $persistentQueue.serviceName) -}}
 {{- end -}}
 {{- end -}}
 {{- if ne $explicit "" -}}
-{{- if not (regexMatch "^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$" $explicit) -}}
-{{- fail (printf "persistentQueue.serviceName (%q) must be a valid DNS-1035 label (1-63 lowercase alphanumeric characters or '-', starting with a lowercase letter and ending with an alphanumeric character)" $explicit) -}}
+{{- if eq $explicit .Release.Name -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" $explicit) -}}
+{{- fail (printf "persistentQueue.serviceName (%q) must be a valid DNS-1123 label (1-63 lowercase alphanumeric characters or '-', starting and ending with an alphanumeric character) when matching .Release.Name" $explicit) -}}
+{{- end -}}
+{{- else if not (regexMatch "^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$" $explicit) -}}
+{{- fail (printf "persistentQueue.serviceName (%q) must be a valid DNS-1035 label (1-63 lowercase alphanumeric characters or '-', starting with a lowercase letter and ending with an alphanumeric character; DNS-1123 digit-leading names are only permitted when matching .Release.Name)" $explicit) -}}
 {{- end -}}
 {{- $explicit -}}
 {{- else -}}
@@ -147,9 +185,8 @@ Resolve the StatefulSet spec.serviceName when persistentQueue.enabled is true:
 {{- $existingSpec := $existing.spec | default dict -}}
 {{- $existingSvc := "" -}}
 {{- if hasKey $existingSpec "serviceName" -}}
-{{- $rawExisting := trim (printf "%v" $existingSpec.serviceName) -}}
-{{- if ne $rawExisting "<nil>" -}}
-{{- $existingSvc = $rawExisting -}}
+{{- if ne (printf "%T" $existingSpec.serviceName) "<nil>" -}}
+{{- $existingSvc = trim (printf "%v" $existingSpec.serviceName) -}}
 {{- end -}}
 {{- end -}}
 {{- if ne $existingSvc "" -}}

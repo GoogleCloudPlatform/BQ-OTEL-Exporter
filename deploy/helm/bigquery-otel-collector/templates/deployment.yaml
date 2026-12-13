@@ -2,8 +2,10 @@
 {{- $persistence := .Values.persistence | default dict -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
 {{- $autoscaling := .Values.autoscaling | default dict -}}
-{{- $healthCheck := .Values.healthCheck | default dict -}}
 {{- $healthEnabled := eq (include "bigquery-otel-collector.healthCheckEnabled" .) "true" -}}
+{{- $healthPort := include "bigquery-otel-collector.healthCheckPort" . -}}
+{{- $grpcPort := include "bigquery-otel-collector.grpcPort" . -}}
+{{- $httpPort := include "bigquery-otel-collector.httpPort" . -}}
 {{- $metricsEnabled := eq (include "bigquery-otel-collector.metricsEnabled" .) "true" -}}
 {{- $metricsPort := include "bigquery-otel-collector.metricsPort" . -}}
 {{- if and $persistence.enabled $persistentQueue.enabled -}}
@@ -80,10 +82,10 @@ spec:
             {{- end }}
           ports:
             - name: otlp-grpc
-              containerPort: {{ .Values.receivers.grpc.port }}
+              containerPort: {{ $grpcPort }}
               protocol: TCP
             - name: otlp-http
-              containerPort: {{ .Values.receivers.http.port }}
+              containerPort: {{ $httpPort }}
               protocol: TCP
             {{- if $metricsEnabled }}
             - name: metrics
@@ -92,7 +94,7 @@ spec:
             {{- end }}
             {{- if $healthEnabled }}
             - name: health
-              containerPort: {{ $healthCheck.port }}
+              containerPort: {{ $healthPort }}
               protocol: TCP
             {{- end }}
           {{- if $healthEnabled }}

@@ -1,6 +1,8 @@
 {{- /* Bind optional values blocks once; see templates/_helpers.tpl. */ -}}
-{{- $healthCheck := .Values.healthCheck | default dict -}}
 {{- $healthEnabled := eq (include "bigquery-otel-collector.healthCheckEnabled" .) "true" -}}
+{{- $healthPort := include "bigquery-otel-collector.healthCheckPort" . -}}
+{{- $grpcPort := include "bigquery-otel-collector.grpcPort" . -}}
+{{- $httpPort := include "bigquery-otel-collector.httpPort" . -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
 {{- $metricsEnabled := eq (include "bigquery-otel-collector.metricsEnabled" .) "true" -}}
 {{- $metricsPort := include "bigquery-otel-collector.metricsPort" . -}}
@@ -24,11 +26,11 @@ spec:
     app.kubernetes.io/instance: {{ .Release.Name }}
   ports:
     - name: otlp-grpc
-      port: {{ .Values.receivers.grpc.port }}
+      port: {{ $grpcPort }}
       targetPort: otlp-grpc
       protocol: TCP
     - name: otlp-http
-      port: {{ .Values.receivers.http.port }}
+      port: {{ $httpPort }}
       targetPort: otlp-http
       protocol: TCP
     {{- if $metricsEnabled }}
@@ -39,7 +41,7 @@ spec:
     {{- end }}
     {{- if $healthEnabled }}
     - name: health
-      port: {{ $healthCheck.port }}
+      port: {{ $healthPort }}
       targetPort: health
       protocol: TCP
     {{- end }}
@@ -61,16 +63,16 @@ spec:
     app.kubernetes.io/instance: {{ .Release.Name }}
   ports:
     - name: otlp-grpc
-      port: {{ .Values.receivers.grpc.port }}
+      port: {{ $grpcPort }}
       targetPort: otlp-grpc
       protocol: TCP
     - name: otlp-http
-      port: {{ .Values.receivers.http.port }}
+      port: {{ $httpPort }}
       targetPort: otlp-http
       protocol: TCP
     {{- if $healthEnabled }}
     - name: health
-      port: {{ $healthCheck.port }}
+      port: {{ $healthPort }}
       targetPort: health
       protocol: TCP
     {{- end }}

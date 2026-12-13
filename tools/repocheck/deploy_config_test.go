@@ -11,6 +11,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -586,6 +587,11 @@ func renderHelmTemplateWithValuesErr(t *testing.T, templateName string, values m
 // live `helm upgrade` cluster state alongside offline `helm template` renders.
 func renderHelmTemplateWithLookupErr(t *testing.T, templateName string, values map[string]any, lookupFn helmLookupFunc) (string, error) {
 	t.Helper()
+	return renderHelmTemplateWithReleaseAndLookupErr(t, "bq-otel", templateName, values, lookupFn)
+}
+
+func renderHelmTemplateWithReleaseAndLookupErr(t *testing.T, releaseName, templateName string, values map[string]any, lookupFn helmLookupFunc) (string, error) {
+	t.Helper()
 	funcMap := template.FuncMap{}
 	for k, v := range helmFuncs {
 		funcMap[k] = v
@@ -610,7 +616,7 @@ func renderHelmTemplateWithLookupErr(t *testing.T, templateName string, values m
 	var tmpl *template.Template
 	funcMap["include"] = func(name string, data any) (string, error) {
 		if name == "bigquery-otel-collector.serviceAccountName" {
-			return "bq-otel-sa", nil
+			return releaseName + "-sa", nil
 		}
 		if tmpl != nil && tmpl.Lookup(name) != nil {
 			var buf bytes.Buffer
@@ -633,7 +639,7 @@ func renderHelmTemplateWithLookupErr(t *testing.T, templateName string, values m
 	}
 	var out bytes.Buffer
 	data := map[string]any{
-		"Release":  map[string]any{"Name": "bq-otel", "Namespace": "observability"},
+		"Release":  map[string]any{"Name": releaseName, "Namespace": "observability"},
 		"Chart":    map[string]any{"AppVersion": "0.2.0"},
 		"Template": map[string]any{"BasePath": helmChartDir + "/templates"},
 		"Values":   values,
@@ -2795,36 +2801,65 @@ func TestHelmPersistentQueueDisablesHPAScaleDown(t *testing.T) {
 		t.Errorf("stateless disabled HPA spec.behavior.scaleDown.stabilizationWindowSeconds = %v, want 600", got)
 	}
 
-	// Negative control: invalid stateless selectPolicy value must fail render.
-	invalidStatelessPolicy := helmValues(t, map[string]any{
-		"persistentQueue": map[string]any{"enabled": false},
-		"autoscaling": map[string]any{
-			"enabled": true,
-			"behavior": map[string]any{
-				"scaleDown": map[string]any{
-					"selectPolicy": "InvalidPolicy",
+	// Positive control: real nil (YAML null) selectPolicy is treated as unset
+	// for both stateless Deployments and StatefulSets with persistentQueue.
+	for _, pqEnabled := range []bool{false, true} {
+		nullPolicyValues := helmValues(t, map[string]any{
+			"persistentQueue": map[string]any{"enabled": pqEnabled},
+			"autoscaling": map[string]any{
+				"enabled": true,
+				"behavior": map[string]any{
+					"scaleDown": map[string]any{
+						"selectPolicy": nil,
+					},
 				},
 			},
-		},
-	})
-	if _, err := renderHelmTemplateWithValuesErr(t, "hpa.yaml", invalidStatelessPolicy); err == nil {
-		t.Fatal("negative control failed: hpa.yaml accepted invalid stateless scaleDown.selectPolicy")
+		})
+		nullPolicyHPA := testsupport.ParseYAMLMap(t, fmt.Sprintf("null selectPolicy (pq=%v) hpa.yaml", pqEnabled), renderHelmTemplateWithValues(t, "hpa.yaml", nullPolicyValues))
+		got := testsupport.YAMLPath(nullPolicyHPA, "spec", "behavior", "scaleDown", "selectPolicy")
+		if pqEnabled {
+			if got != "Disabled" {
+				t.Errorf("null selectPolicy with persistentQueue.enabled=true: spec.behavior.scaleDown.selectPolicy = %v, want Disabled", got)
+			}
+		} else if got != nil {
+			t.Errorf("null selectPolicy with persistentQueue.enabled=false: spec.behavior.scaleDown.selectPolicy = %v, want nil", got)
+		}
 	}
 
-	// 4. Negative control: explicitly overriding selectPolicy away from Disabled with persistentQueue.enabled=true must fail render.
-	overrideScaleDown := helmValues(t, map[string]any{
-		"persistentQueue": map[string]any{"enabled": true},
-		"autoscaling": map[string]any{
-			"enabled": true,
-			"behavior": map[string]any{
-				"scaleDown": map[string]any{
-					"selectPolicy": "Max",
+	// Negative control: invalid stateless selectPolicy value (including literal "<nil>") must fail render.
+	for _, badPolicy := range []string{"InvalidPolicy", "<nil>"} {
+		invalidStatelessPolicy := helmValues(t, map[string]any{
+			"persistentQueue": map[string]any{"enabled": false},
+			"autoscaling": map[string]any{
+				"enabled": true,
+				"behavior": map[string]any{
+					"scaleDown": map[string]any{
+						"selectPolicy": badPolicy,
+					},
 				},
 			},
-		},
-	})
-	if _, err := renderHelmTemplateWithValuesErr(t, "hpa.yaml", overrideScaleDown); err == nil {
-		t.Fatal("negative control failed: hpa.yaml allowed non-Disabled scaleDown.selectPolicy with persistentQueue.enabled=true")
+		})
+		if _, err := renderHelmTemplateWithValuesErr(t, "hpa.yaml", invalidStatelessPolicy); err == nil {
+			t.Fatalf("negative control failed: hpa.yaml accepted invalid stateless scaleDown.selectPolicy=%q", badPolicy)
+		}
+	}
+
+	// 4. Negative control: explicitly overriding selectPolicy away from Disabled (including literal "<nil>") with persistentQueue.enabled=true must fail render.
+	for _, badPolicy := range []string{"Max", "<nil>"} {
+		overrideScaleDown := helmValues(t, map[string]any{
+			"persistentQueue": map[string]any{"enabled": true},
+			"autoscaling": map[string]any{
+				"enabled": true,
+				"behavior": map[string]any{
+					"scaleDown": map[string]any{
+						"selectPolicy": badPolicy,
+					},
+				},
+			},
+		})
+		if _, err := renderHelmTemplateWithValuesErr(t, "hpa.yaml", overrideScaleDown); err == nil {
+			t.Fatalf("negative control failed: hpa.yaml allowed scaleDown.selectPolicy=%q with persistentQueue.enabled=true", badPolicy)
+		}
 	}
 }
 
@@ -3735,7 +3770,7 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 		}
 
 		// Invalid DNS-1035 labels (including digit-leading names) must fail closed.
-		for _, badName := range []string{"123-headless", "0", "9abc", "Bad_Name!", "-leading", "trailing-", "has.dot", strings.Repeat("a", 64)} {
+		for _, badName := range []string{"123-headless", "0", "9abc", "Bad_Name!", "-leading", "trailing-", "has.dot", "<nil>", strings.Repeat("a", 64)} {
 			badValues := helmValues(t, map[string]any{
 				"persistentQueue": map[string]any{
 					"enabled":     true,
@@ -3748,6 +3783,55 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 					t.Errorf("negative control failed: %s with persistentQueue.serviceName=%q returned %v, want DNS-1035 error", tmpl, badName, err)
 				}
 			}
+		}
+
+		// Legacy digit-leading release names pinned equal to .Release.Name (DNS-1123)
+		// skip creating a new headless Service and stay upgradable, while any
+		// differing headless Service name still requires DNS-1035.
+		legacyDigitPin := helmValues(t, map[string]any{
+			"persistentQueue": map[string]any{
+				"enabled":     true,
+				"serviceName": "1-prod",
+			},
+		})
+		digitStsRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, "1-prod", "deployment.yaml", legacyDigitPin, nil)
+		if err != nil {
+			t.Fatalf("rendering deployment.yaml for release 1-prod with matching pin: %v", err)
+		}
+		digitSts := testsupport.ParseYAMLMap(t, "1-prod deployment.yaml", digitStsRaw)
+		if got := testsupport.YAMLPath(digitSts, "spec", "serviceName"); got != "1-prod" {
+			t.Errorf("1-prod StatefulSet spec.serviceName = %v, want 1-prod", got)
+		}
+		digitSvcRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, "1-prod", "service.yaml", legacyDigitPin, nil)
+		if err != nil {
+			t.Fatalf("rendering service.yaml for release 1-prod with matching pin: %v", err)
+		}
+		digitSvcs := parseMultiDocYAML(t, "1-prod service.yaml", digitSvcRaw)
+		if len(digitSvcs) != 1 {
+			t.Fatalf("1-prod pinned service.yaml rendered %d Services, want 1 ClusterIP Service", len(digitSvcs))
+		}
+		for _, badDigitSvc := range []string{"1-prod-headless", "1-other"} {
+			badDigitValues := helmValues(t, map[string]any{
+				"persistentQueue": map[string]any{
+					"enabled":     true,
+					"serviceName": badDigitSvc,
+				},
+			})
+			for _, tmpl := range []string{"deployment.yaml", "service.yaml"} {
+				_, err := renderHelmTemplateWithReleaseAndLookupErr(t, "1-prod", tmpl, badDigitValues, nil)
+				if err == nil || !strings.Contains(err.Error(), "valid DNS-1035 label") {
+					t.Errorf("negative control failed: 1-prod %s with serviceName=%q returned %v, want DNS-1035 error", tmpl, badDigitSvc, err)
+				}
+			}
+		}
+		badDNS1123Pin := helmValues(t, map[string]any{
+			"persistentQueue": map[string]any{
+				"enabled":     true,
+				"serviceName": "-bad",
+			},
+		})
+		if _, err := renderHelmTemplateWithReleaseAndLookupErr(t, "-bad", "deployment.yaml", badDNS1123Pin, nil); err == nil || !strings.Contains(err.Error(), "valid DNS-1123 label") {
+			t.Errorf("negative control failed: -bad release with matching pin returned %v, want DNS-1123 error", err)
 		}
 	})
 
@@ -3894,8 +3978,16 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 		if _, err := renderHelmTemplateWithValuesErr(t, "configmap.yaml", healthStrTrueValues); err == nil {
 			t.Error("negative control failed: configmap.yaml allowed metrics port 13133 when healthCheck.enabled=\"true\"")
 		}
-		// Invalid non-boolean healthCheck.enabled values must fail closed across configmap, deployment, and service.
-		for _, badHealthEnabled := range []any{"0", "no", "off", "yes", "fals"} {
+		// Invalid non-boolean healthCheck.enabled values (including literal "<nil>")
+		// must fail closed across configmap, deployment, and service, while real nil
+		// disables probes cleanly.
+		nilHealthValues := helmValues(t, map[string]any{
+			"healthCheck": map[string]any{"enabled": nil},
+			"telemetry":   map[string]any{"metrics": map[string]any{"port": int64(13133)}},
+		})
+		assertPrometheusPullReader(t, "nil healthCheck.enabled frees port 13133", helmCollectorConfigWithValues(t, nilHealthValues), "0.0.0.0", 13133)
+
+		for _, badHealthEnabled := range []any{"0", "no", "off", "yes", "fals", "<nil>"} {
 			badValues := helmValues(t, map[string]any{
 				"healthCheck": map[string]any{"enabled": badHealthEnabled},
 			})
@@ -3907,8 +3999,8 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			}
 		}
 
-		// Invalid non-boolean telemetry.metrics.enabled strings must fail closed.
-		for _, badEnabled := range []any{"yes", "off", "0", "fals"} {
+		// Invalid non-boolean telemetry.metrics.enabled strings (including literal "<nil>") must fail closed.
+		for _, badEnabled := range []any{"yes", "off", "0", "fals", "<nil>"} {
 			badValues := helmValues(t, map[string]any{
 				"telemetry": map[string]any{"metrics": map[string]any{"enabled": badEnabled}},
 			})
@@ -3977,9 +4069,28 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			"app.kubernetes.io/component: collector",
 			"PodMonitoring",
 			"selects **pods** directly",
+			"ServiceMonitor",
+			"port: metrics",
+			"targetPort: metrics",
+			"Flux",
+			"HelmRelease",
+			"Argo CD",
+			"DNS-1123",
+			"DNS-1035",
+			"1-prod",
 		} {
 			if !strings.Contains(readme, want) {
 				t.Errorf("deploy/README.md is missing required operator guidance %q", want)
+			}
+		}
+		serviceMonitorSnippet := regexp.MustCompile("(?s)```yaml\\r?\\n\\s*apiVersion: monitoring\\.coreos\\.com/v1\\r?\\n\\s*kind: ServiceMonitor\\r?\\n.*?app\\.kubernetes\\.io/component: collector\\r?\\n.*?endpoints:\\r?\\n\\s*- port: metrics\\r?\\n\\s*```")
+		if !serviceMonitorSnippet.MatchString(readme) {
+			t.Error("deploy/README.md is missing the fenced YAML ServiceMonitor example selecting app.kubernetes.io/component: collector and endpoints[].port: metrics")
+		}
+		valuesYAML := testsupport.ReadRepoText(t, helmChartDir+"/values.yaml")
+		for _, want := range []string{"Flux", "HelmRelease", "Argo CD", "DNS-1123", "DNS-1035"} {
+			if !strings.Contains(valuesYAML, want) {
+				t.Errorf("%s/values.yaml is missing %q in persistentQueue.serviceName guidance", helmChartDir, want)
 			}
 		}
 		gitOpsSnippet := regexp.MustCompile("(?m)^\\s*```yaml\\r?\\n\\s*persistentQueue:\\r?\\n\\s*enabled: true\\r?\\n\\s*serviceName: <release>[^\\n]*\\r?\\n\\s*```$")
@@ -3998,6 +4109,348 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 		const reuseStripPattern = "persistence|autoscaling|sendingQueue|terminationGracePeriodSeconds|telemetry"
 		if strings.Count(ci, reuseStripPattern) < 2 {
 			t.Errorf(".github/workflows/ci.yml must strip telemetry in both the awk filter and grep verification (found %d occurrences of %q, want >= 2)", strings.Count(ci, reuseStripPattern), reuseStripPattern)
+		}
+	})
+}
+
+// TestHelmServiceNameMonitorPortAndLiteralNil covers follow-up guards for
+// legacy DNS-1123 release pins, ServiceMonitor vs PodMonitoring selector/port
+// guidance, literal "<nil>" handling, and consistent base-10 port validation
+// across receivers.grpc.port, receivers.http.port, healthCheck.port, and
+// telemetry.metrics.port.
+func TestHelmServiceNameMonitorPortAndLiteralNil(t *testing.T) {
+	t.Run("base-10 port validation rejects leading zeros and invalid ports on grpc, http, and healthCheck", func(t *testing.T) {
+		badPorts := []any{int64(0), int64(-1), int64(70000), "abc", "4317.5", "04317", "08888", "017750", "00", "-010", "<nil>"}
+		for _, tc := range []struct {
+			name      string
+			makeEdits func(port any) map[string]any
+		}{
+			{
+				name: "receivers.grpc.port",
+				makeEdits: func(port any) map[string]any {
+					return map[string]any{"receivers": map[string]any{"grpc": map[string]any{"port": port}}}
+				},
+			},
+			{
+				name: "receivers.http.port",
+				makeEdits: func(port any) map[string]any {
+					return map[string]any{"receivers": map[string]any{"http": map[string]any{"port": port}}}
+				},
+			},
+			{
+				name: "healthCheck.port",
+				makeEdits: func(port any) map[string]any {
+					return map[string]any{"healthCheck": map[string]any{"enabled": true, "port": port}}
+				},
+			},
+		} {
+			for _, badPort := range badPorts {
+				badValues := helmValues(t, tc.makeEdits(badPort))
+				for _, tmpl := range []string{"configmap.yaml", "deployment.yaml", "service.yaml"} {
+					if _, err := renderHelmTemplateWithValuesErr(t, tmpl, badValues); err == nil {
+						t.Errorf("negative control failed: %s accepted invalid %s=%v", tmpl, tc.name, badPort)
+					}
+				}
+			}
+		}
+
+		assertValidatedPorts := func(label string, values map[string]any, wantGrpc, wantHTTP, wantHealth int) {
+			t.Helper()
+			cmDoc := helmCollectorConfigWithValues(t, values)
+			if got := testsupport.YAMLPath(cmDoc, "receivers", "otlp", "protocols", "grpc", "endpoint"); got != fmt.Sprintf("0.0.0.0:%d", wantGrpc) {
+				t.Errorf("%s: configmap grpc endpoint = %v, want 0.0.0.0:%d", label, got, wantGrpc)
+			}
+			if got := testsupport.YAMLPath(cmDoc, "receivers", "otlp", "protocols", "http", "endpoint"); got != fmt.Sprintf("0.0.0.0:%d", wantHTTP) {
+				t.Errorf("%s: configmap http endpoint = %v, want 0.0.0.0:%d", label, got, wantHTTP)
+			}
+			if got := testsupport.YAMLPath(cmDoc, "extensions", "health_check", "endpoint"); got != fmt.Sprintf("0.0.0.0:%d", wantHealth) {
+				t.Errorf("%s: configmap health_check endpoint = %v, want 0.0.0.0:%d", label, got, wantHealth)
+			}
+
+			deployDoc := testsupport.ParseYAMLMap(t, label+" deployment.yaml", renderHelmTemplateWithValues(t, "deployment.yaml", values))
+			containers, _ := testsupport.YAMLPath(deployDoc, "spec", "template", "spec", "containers").([]any)
+			if len(containers) != 1 {
+				t.Fatalf("%s: deployment.yaml containers = %d, want 1", label, len(containers))
+			}
+			cPorts, _ := testsupport.YAMLPath(containers[0], "ports").([]any)
+			for _, want := range []struct {
+				name string
+				port int
+			}{
+				{name: "otlp-grpc", port: wantGrpc},
+				{name: "otlp-http", port: wantHTTP},
+				{name: "health", port: wantHealth},
+			} {
+				if mp, ok := findPortEntry(cPorts, want.name); !ok || mp["containerPort"] != want.port {
+					t.Errorf("%s: deployment containerPort %s = %v (found=%v), want %d", label, want.name, mp, ok, want.port)
+				}
+			}
+
+			svcDocs := parseMultiDocYAML(t, label+" service.yaml", renderHelmTemplateWithValues(t, "service.yaml", values))
+			if len(svcDocs) != 2 {
+				t.Fatalf("%s: service.yaml rendered %d Services, want 2 (primary + headless)", label, len(svcDocs))
+			}
+			for svcIdx, svcDoc := range svcDocs {
+				sPorts, _ := testsupport.YAMLPath(svcDoc, "spec", "ports").([]any)
+				for _, want := range []struct {
+					name string
+					port int
+				}{
+					{name: "otlp-grpc", port: wantGrpc},
+					{name: "otlp-http", port: wantHTTP},
+					{name: "health", port: wantHealth},
+				} {
+					if mp, ok := findPortEntry(sPorts, want.name); !ok || mp["port"] != want.port {
+						t.Errorf("%s: Service[%d] port %s = %v (found=%v), want %d", label, svcIdx, want.name, mp, ok, want.port)
+					}
+				}
+			}
+		}
+
+		// Valid custom ports propagate cleanly to configmap, deployment, and both primary & headless services.
+		validCustom := helmValues(t, map[string]any{
+			"persistentQueue": map[string]any{"enabled": true},
+			"receivers": map[string]any{
+				"grpc": map[string]any{"port": int64(14317)},
+				"http": map[string]any{"port": int64(14318)},
+			},
+			"healthCheck": map[string]any{
+				"enabled": true,
+				"port":    int64(13134),
+			},
+		})
+		assertValidatedPorts("custom ports", validCustom, 14317, 14318, 13134)
+
+		// Missing, nil, empty, or whitespace-trimmed ports fall back to / normalize to 4317, 4318, and 13133
+		// across configmap endpoints, deployment containerPorts, and both primary & headless Services.
+		for _, tc := range []struct {
+			name     string
+			httpPort any
+			wantHTTP int
+		}{
+			{name: "empty http port", httpPort: "", wantHTTP: 4318},
+			{name: "whitespace padded http port", httpPort: " 4318 ", wantHTTP: 4318},
+			{name: "whitespace padded custom http port", httpPort: " 14318 ", wantHTTP: 14318},
+		} {
+			nilOrBlankPorts := helmValues(t, map[string]any{
+				"persistentQueue": map[string]any{"enabled": true},
+				"receivers": map[string]any{
+					"grpc": map[string]any{"port": nil},
+					"http": map[string]any{"port": tc.httpPort},
+				},
+				"healthCheck": map[string]any{
+					"enabled": true,
+					"port":    nil,
+				},
+			})
+			assertValidatedPorts(tc.name, nilOrBlankPorts, 4317, tc.wantHTTP, 13133)
+		}
+
+		// Disabled healthCheck (false or nil) leaves healthCheck.port unvalidated
+		// across configmap, deployment, and service.
+		for _, disabledHealth := range []any{false, nil} {
+			for _, unvalidatedPort := range []any{int64(0), "bad", "013133", "<nil>"} {
+				disabledValues := helmValues(t, map[string]any{
+					"healthCheck": map[string]any{
+						"enabled": disabledHealth,
+						"port":    unvalidatedPort,
+					},
+				})
+				for _, tmpl := range []string{"configmap.yaml", "deployment.yaml", "service.yaml"} {
+					if _, err := renderHelmTemplateWithValuesErr(t, tmpl, disabledValues); err != nil {
+						t.Errorf("healthCheck.enabled=%v should leave healthCheck.port=%v unvalidated, but %s failed: %v", disabledHealth, unvalidatedPort, tmpl, err)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("Service and Deployment selectors keep collector component label isolated to primary Service", func(t *testing.T) {
+		values := helmValues(t, map[string]any{"persistentQueue": map[string]any{"enabled": true}})
+		stsDoc := testsupport.ParseYAMLMap(t, "statefulset deployment.yaml", renderHelmTemplateWithValues(t, "deployment.yaml", values))
+		if comp := testsupport.YAMLPath(stsDoc, "spec", "selector", "matchLabels", "app.kubernetes.io/component"); comp != nil {
+			t.Errorf("StatefulSet spec.selector.matchLabels must omit app.kubernetes.io/component, got %v", comp)
+		}
+		if comp := testsupport.YAMLPath(stsDoc, "spec", "template", "metadata", "labels", "app.kubernetes.io/component"); comp != nil {
+			t.Errorf("StatefulSet pod template labels must omit app.kubernetes.io/component (PodMonitoring safety), got %v", comp)
+		}
+		svcDocs := parseMultiDocYAML(t, "statefulset service.yaml", renderHelmTemplateWithValues(t, "service.yaml", values))
+		if len(svcDocs) != 2 {
+			t.Fatalf("service.yaml rendered %d docs, want 2", len(svcDocs))
+		}
+		if comp := testsupport.YAMLPath(svcDocs[0], "metadata", "labels", "app.kubernetes.io/component"); comp != "collector" {
+			t.Errorf("primary Service component label = %v, want collector", comp)
+		}
+		if comp := testsupport.YAMLPath(svcDocs[1], "metadata", "labels", "app.kubernetes.io/component"); comp != "headless" {
+			t.Errorf("headless Service component label = %v, want headless", comp)
+		}
+		if comp := testsupport.YAMLPath(svcDocs[0], "spec", "selector", "app.kubernetes.io/component"); comp != nil {
+			t.Errorf("primary Service pod selector must omit app.kubernetes.io/component, got %v", comp)
+		}
+	})
+}
+
+func TestHelmCLITemplateValidation(t *testing.T) {
+	helmBin, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found in PATH")
+	}
+	root := testsupport.RepoRoot(t)
+	chartPath := filepath.Join(root, helmChartDir)
+
+	t.Setenv("HELM_NAMESPACE", "ambient-helm-ns-override")
+	t.Setenv("HELM_DEBUG", "1")
+	cleanHelmEnv := func() []string {
+		var env []string
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "HELM_") {
+				continue
+			}
+			env = append(env, kv)
+		}
+		return env
+	}
+	runHelm := func(args ...string) (string, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		cmd := newBoundedCommand(ctx, helmBin, args...)
+		cmd.Env = cleanHelmEnv()
+		out, err := cmd.CombinedOutput()
+		failIfBoundedCommandTimedOut(ctx, t, "helm "+strings.Join(args, " "), err, out)
+		return string(out), err
+	}
+
+	if out, err := runHelm("lint", chartPath); err != nil {
+		t.Fatalf("helm lint failed: %v\n%s", err, out)
+	}
+
+	t.Run("legacy digit-leading release pin accepted only when matching release name", func(t *testing.T) {
+		out, err := runHelm("template", "1-prod", chartPath,
+			"--set", "persistentQueue.enabled=true",
+			"--set", "persistentQueue.serviceName=1-prod",
+		)
+		if err != nil {
+			t.Fatalf("helm template 1-prod with matching pin failed: %v\n%s", err, out)
+		}
+		docs := parseMultiDocYAML(t, "1-prod helm template", out)
+		var stsCount, svcCount int
+		for _, doc := range docs {
+			switch doc["kind"] {
+			case "StatefulSet":
+				stsCount++
+				if got := testsupport.YAMLPath(doc, "spec", "serviceName"); got != "1-prod" {
+					t.Errorf("StatefulSet spec.serviceName = %v, want 1-prod", got)
+				}
+			case "Service":
+				svcCount++
+				if got := testsupport.YAMLPath(doc, "metadata", "name"); got != "1-prod" {
+					t.Errorf("Service metadata.name = %v, want 1-prod", got)
+				}
+			}
+		}
+		if stsCount != 1 || svcCount != 1 {
+			t.Errorf("1-prod pinned render emitted %d StatefulSets and %d Services, want 1 and 1", stsCount, svcCount)
+		}
+
+		for _, badSvc := range []string{"1-prod-headless", "1-other"} {
+			badOut, err := runHelm("template", "1-prod", chartPath,
+				"--set", "persistentQueue.enabled=true",
+				"--set", "persistentQueue.serviceName="+badSvc,
+			)
+			if err == nil || !strings.Contains(badOut, "valid DNS-1035 label") {
+				t.Errorf("helm template 1-prod with serviceName=%q returned err=%v out=%s, want DNS-1035 error", badSvc, err, badOut)
+			}
+		}
+
+		badNilSvcOut, err := runHelm("template", "bq-otel", chartPath,
+			"--set", "persistentQueue.enabled=true",
+			"--set-string", "persistentQueue.serviceName=<nil>",
+		)
+		if err == nil || !strings.Contains(badNilSvcOut, "valid DNS-1035 label") {
+			t.Errorf("helm template with --set-string persistentQueue.serviceName=<nil> returned err=%v out=%s, want DNS-1035 error", err, badNilSvcOut)
+		}
+	})
+
+	t.Run("healthCheck.enabled null vs literal <nil> and base-10 port guards", func(t *testing.T) {
+		nullOut, err := runHelm("template", "bq-otel", chartPath,
+			"--set", "healthCheck.enabled=null",
+			"--set", "telemetry.metrics.port=13133",
+		)
+		if err != nil {
+			t.Fatalf("helm template with --set healthCheck.enabled=null failed: %v\n%s", err, nullOut)
+		}
+		sawDeployment := false
+		for _, doc := range parseMultiDocYAML(t, "healthCheck null render", nullOut) {
+			if ns := testsupport.YAMLPath(doc, "metadata", "namespace"); ns == "ambient-helm-ns-override" {
+				t.Errorf("ambient HELM_NAMESPACE leaked into helm template output: %v", doc)
+			}
+			if doc["kind"] == "Deployment" {
+				sawDeployment = true
+				containers, _ := testsupport.YAMLPath(doc, "spec", "template", "spec", "containers").([]any)
+				if len(containers) != 1 {
+					t.Fatalf("healthCheck null render Deployment containers = %d, want 1", len(containers))
+				}
+				cPorts, _ := testsupport.YAMLPath(containers[0], "ports").([]any)
+				if _, found := findPortEntry(cPorts, "health"); found {
+					t.Errorf("--set healthCheck.enabled=null still rendered health containerPort")
+				}
+				for _, probe := range []string{"startupProbe", "livenessProbe", "readinessProbe"} {
+					if testsupport.YAMLPath(containers[0], probe) != nil {
+						t.Errorf("--set healthCheck.enabled=null still rendered %s", probe)
+					}
+				}
+			}
+		}
+		if !sawDeployment {
+			t.Fatal("healthCheck null render emitted no Deployment document")
+		}
+
+		for _, tc := range []struct {
+			name    string
+			setArgs []string
+			wantErr string
+		}{
+			{
+				name:    "literal nil healthCheck.enabled",
+				setArgs: []string{"--set-string", "healthCheck.enabled=<nil>"},
+				wantErr: "must be a boolean",
+			},
+			{
+				name:    "literal nil telemetry.metrics.enabled",
+				setArgs: []string{"--set-string", "telemetry.metrics.enabled=<nil>"},
+				wantErr: "must be a boolean",
+			},
+			{
+				name:    "leading zero receivers.grpc.port",
+				setArgs: []string{"--set-string", "receivers.grpc.port=04317"},
+				wantErr: "without leading zeros",
+			},
+			{
+				name:    "leading zero receivers.http.port",
+				setArgs: []string{"--set-string", "receivers.http.port=04318"},
+				wantErr: "without leading zeros",
+			},
+			{
+				name:    "leading zero healthCheck.port",
+				setArgs: []string{"--set-string", "healthCheck.port=013133"},
+				wantErr: "without leading zeros",
+			},
+			{
+				name:    "leading zero telemetry.metrics.port",
+				setArgs: []string{"--set-string", "telemetry.metrics.port=08888"},
+				wantErr: "without leading zeros",
+			},
+			{
+				name:    "literal nil healthCheck.port",
+				setArgs: []string{"--set-string", "healthCheck.port=<nil>"},
+				wantErr: "without leading zeros",
+			},
+		} {
+			args := append([]string{"template", "bq-otel", chartPath}, tc.setArgs...)
+			badOut, err := runHelm(args...)
+			if err == nil || !strings.Contains(badOut, tc.wantErr) {
+				t.Errorf("%s: helm template returned err=%v out=%s, want error containing %q", tc.name, err, badOut, tc.wantErr)
+			}
 		}
 	})
 }

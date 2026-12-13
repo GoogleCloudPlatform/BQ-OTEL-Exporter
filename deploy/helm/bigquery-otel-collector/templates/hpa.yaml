@@ -60,9 +60,8 @@ cannot protect the second lookup there.
 {{- end -}}
 {{- $scaleDownSelectPolicy := "" -}}
 {{- if hasKey $scaleDown "selectPolicy" -}}
-{{- $rawPolicy := trim (printf "%v" $scaleDown.selectPolicy) -}}
-{{- if ne $rawPolicy "<nil>" -}}
-{{- $scaleDownSelectPolicy = $rawPolicy -}}
+{{- if ne (printf "%T" $scaleDown.selectPolicy) "<nil>" -}}
+{{- $scaleDownSelectPolicy = trim (printf "%v" $scaleDown.selectPolicy) -}}
 {{- end -}}
 {{- end -}}
 {{- if $persistentQueue.enabled -}}
