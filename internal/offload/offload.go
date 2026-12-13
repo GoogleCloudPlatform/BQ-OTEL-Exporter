@@ -933,6 +933,7 @@ func (o *Offloader) collectMap(m pcommon.Map, basePath string, candidates *[]off
 		return true
 	})
 	slices.Sort(keys)
+	keys = slices.Compact(keys)
 	for _, k := range keys {
 		v, ok := m.Get(k)
 		if !ok {
