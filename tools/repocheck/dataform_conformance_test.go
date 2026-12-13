@@ -3858,16 +3858,19 @@ func dfxValidateDocs(files dashFileSet) []string {
 		"applies no separate cache-write rate for `total_cache_creation_input_tokens`",
 		"any `total_cache_creation_input_tokens` counted in `total_input_tokens` are billed at the normal `input_usd_per_1m_tokens` rate because only `total_cache_read_input_tokens` are subtracted",
 		"protecting the cost mart alone with `protected: true` does not preserve expired history on a tagged full refresh",
+		"protected cost tables must add the four nullable `NUMERIC` columns in place with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` regardless of raw retention",
 		"`dataform run --tags otel_marts --full-refresh` still rebuilds the unprotected shared `stg_run_window` with `window_start = 1970-01-01 00:00:00+00`",
 		"deletes every hour since that cutoff and only re-inserts hours still present in the raw source",
+		"when the resulting `window_start` (after subtracting the lookback) and, because `otel_marts` also runs `m_gen_ai_sessions_daily`, the entire first UTC date `DATE(window_start)` sit fully inside raw retention",
 		"protecting a mart alone does not preserve expired history during `dataform run --tags otel_marts --full-refresh`",
 		"causing `stg_spans_dedup` and the three trace aggregate marts (`m_gen_ai_model_costs_hourly`, `m_mcp_tool_usage_hourly`, `m_gen_ai_sessions_daily`) to delete every row (spans, hours, or UTC dates) since that cutoff and only re-insert rows still present in the raw source",
 		"For `m_gen_ai_agent_trajectory`, its incremental `DELETE` is scoped to `touched_traces` still present in `stg_spans_dedup`, so fully expired traces absent from `stg_spans_dedup` are not deleted, while traces still in `stg_spans_dedup` are rewritten (dropping expired spans of straddling traces).",
-		"(`m_otel_log_volume_rollup` and its unprotected shared `stg_logs_run_window` share the same behavior under `dataform run --tags otel_log_marts --full-refresh`.)",
+		"For the opt-in log rollup (disabled by default), running `dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true --full-refresh` likewise rebuilds the unprotected `stg_logs_run_window` with `window_start = 1970-01-01 00:00:00+00`, so `m_otel_log_volume_rollup` deletes every hour (`usage_hour >= window_start`) since that cutoff and only re-inserts hours still present in raw `otel_logs`, even if `protected: true` is set.",
+		"keep the resulting `window_start` (after subtracting the lookback) and, for `otel_marts`, the entire first UTC date `DATE(window_start)` deleted by `m_gen_ai_sessions_daily` fully inside raw retention",
 		"ALTER TABLE ... ADD COLUMN IF NOT EXISTS",
 		"provider-agnostic",
 		"and `m_gen_ai_model_costs_hourly` appends the four `estimated_*_cost_usd` columns",
-		"existing deployments upgrading `m_gen_ai_model_costs_hourly` should run `dataform run --tags otel_marts --full-refresh` once",
+		"existing unprotected deployments upgrading `m_gen_ai_model_costs_hourly` should run `dataform run --tags otel_marts --full-refresh` once",
 		"npm install -g @dataform/cli", "dataform init-creds bigquery", "`.df-credentials.json`",
 		"`.gitignore` in this directory lists it", "dataform compile", "dataform run --tags " + dfxTag, "--full-refresh",
 		"## Refresh model and freshness", "### Lookback completeness bound", "### What the refresh does not promise",
@@ -3920,6 +3923,14 @@ func dfxValidateDocs(files dashFileSet) []string {
 			p.addf("%s still contains inaccurate protected: true refusal claim %q", dfxDoc, stale)
 		}
 	}
+	for _, stale := range []string{
+		"run a normal incremental run (or the targeted backfill",
+		"followed by a normal incremental run (or run a targeted backfill",
+	} {
+		if strings.Contains(squashed, stale) {
+			p.addf("%s still recommends an unqualified backfill to preserve expired history %q", dfxDoc, stale)
+		}
+	}
 	if rwText, ok := files[dfxFRunWindow]; ok {
 		dashNeedles(&p, dfxFRunWindow, dfxSquashSQLComments(rwText),
 			"stg_run_window is unprotected, so `dataform run --tags otel_marts --full-refresh` rebuilds it with window_start = TIMESTAMP('1970-01-01 00:00:00+00')",
@@ -3928,12 +3939,18 @@ func dfxValidateDocs(files dashFileSet) []string {
 		)
 	}
 	if mcText, ok := files[dfxFCosts]; ok {
-		dashNeedles(&p, dfxFCosts, dfxSquashSQLComments(mcText),
+		mcComments := dfxSquashSQLComments(mcText)
+		dashNeedles(&p, dfxFCosts, mcComments,
 			"No separate cache-write rate is applied: any total_cache_creation_input_tokens counted in total_input_tokens are billed at input_usd_per_1m_tokens since only total_cache_read_input_tokens are subtracted",
 			"even if protected: true is added to this mart's config",
 			"rebuilds the unprotected shared stg_run_window with window_start = TIMESTAMP('1970-01-01 00:00:00+00')",
 			"removes every hour since 1970 and only re-inserts hours still present in v_gen_ai_model_costs",
+			"Schema upgrades on a protected: true table (whose schema --full-refresh does not alter) or that must preserve expired history should add columns in place (ALTER TABLE ... ADD COLUMN IF NOT EXISTS) followed by a normal incremental run",
+			"any targeted --vars=run_timestamp=... backfill must keep the resulting window_start (after subtracting the lookback) and the entire first UTC date DATE(window_start) (deleted by m_gen_ai_sessions_daily) fully inside raw retention",
 		)
+		if strings.Contains(mcComments, "(or use a targeted --vars=run_timestamp=... backfill)") {
+			p.addf("%s still recommends an unqualified backfill to preserve expired history", dfxFCosts)
+		}
 	}
 	if lerr == nil {
 		dfxCheckWindowSnippet(&p, text, lookback)
@@ -4616,9 +4633,9 @@ var dfxMutations = []dfxMutation{
 	{area: "docs", name: "full_refresh_protected_false_refusal_claim", file: dfxDoc,
 		edit: dashReplaceFirst("Adding `protected: true`\nto a mart's `config` block prevents Dataform from dropping and recreating that\ntable on `--full-refresh`", "To keep long-term history\nin a mart, add `protected: true` to its `config` block; Dataform then refuses\nto full-refresh it"), want: "still contains inaccurate protected: true refusal claim"},
 	{area: "docs", name: "upgrade_protected_false_refusal_claim", file: dfxDoc,
-		edit: dashReplaceFirst("protecting the cost mart alone with `protected: true` does\nnot preserve expired history on a tagged full refresh", "is refused if `protected: true` is set"), want: "still contains inaccurate protected: true refusal claim"},
+		edit: dashReplaceFirst("protecting the cost mart alone with `protected: true` does not\npreserve expired history on a tagged full refresh", "is refused if `protected: true` is set"), want: "still contains inaccurate protected: true refusal claim"},
 	{area: "docs", name: "upgrade_full_refresh_shared_window_warning_removed", file: dfxDoc,
-		edit: dashReplaceFirst("protecting the cost mart alone with `protected: true` does\nnot preserve expired history on a tagged full refresh", "setting `protected: true` avoids a full refresh"), want: "lacks \"protecting the cost mart alone with `protected: true` does not preserve expired history on a tagged full refresh\""},
+		edit: dashReplaceFirst("protecting the cost mart alone with `protected: true` does not\npreserve expired history on a tagged full refresh", "setting `protected: true` avoids a full refresh"), want: "lacks \"protecting the cost mart alone with `protected: true` does not preserve expired history on a tagged full refresh\""},
 	{area: "docs", name: "run_window_full_refresh_comment_removed", file: dfxFRunWindow,
 		edit: dashReplaceFirst("stg_run_window is\n-- unprotected", "stg_run_window is\n-- incremental"), want: "lacks \"stg_run_window is unprotected"},
 	{area: "docs", name: "run_window_trajectory_scope_omitted", file: dfxFRunWindow,
@@ -4627,6 +4644,24 @@ var dfxMutations = []dfxMutation{
 		edit: dashReplaceFirst("No separate cache-write\n * rate is applied:", "Cache-creation tokens\n * are excluded:"), want: "lacks \"No separate cache-write rate is applied"},
 	{area: "docs", name: "costs_mart_full_refresh_comment_removed", file: dfxFCosts,
 		edit: dashReplaceFirst("rebuilds the\n * unprotected shared stg_run_window", "rebuilds the\n * mart"), want: "lacks \"rebuilds the unprotected shared stg_run_window"},
+	{area: "docs", name: "upgrade_protected_schema_guidance_removed", file: dfxDoc,
+		edit: dashReplaceFirst("protected cost tables must add the four nullable\n`NUMERIC` columns in place with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`\nregardless of raw retention", "protected cost\ntables gain the columns on full refresh"), want: "lacks \"protected cost tables must add the four nullable `NUMERIC` columns in place with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` regardless of raw retention\""},
+	{area: "docs", name: "upgrade_backfill_unqualified_reintroduced", file: dfxDoc,
+		edit: dashReplaceFirst("run a normal incremental\nrun (historical rows keep `NULL` costs).", "run a normal incremental\nrun (or the targeted backfill in [When to run](#when-to-run))."), want: "still recommends an unqualified backfill to preserve expired history"},
+	{area: "docs", name: "upgrade_backfill_session_date_omitted", file: dfxDoc,
+		edit: dashReplaceFirst("and, because `otel_marts` also runs\n`m_gen_ai_sessions_daily`, the entire first UTC date `DATE(window_start)` sit\nfully inside raw retention", "sits inside raw retention"), want: "lacks \"when the resulting `window_start` (after subtracting the lookback) and, because `otel_marts` also runs `m_gen_ai_sessions_daily`, the entire first UTC date `DATE(window_start)` sit fully inside raw retention\""},
+	{area: "docs", name: "full_refresh_log_rollup_var_omitted", file: dfxDoc,
+		edit: dashReplaceFirst("`dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true --full-refresh`", "`dataform run --tags otel_log_marts --full-refresh`"), want: "lacks \"For the opt-in log rollup (disabled by default), running `dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true --full-refresh`"},
+	{area: "docs", name: "full_refresh_backfill_unqualified_reintroduced", file: dfxDoc,
+		edit: dashReplaceFirst("followed by a normal incremental run. If you follow up with a targeted backfill", "followed by a normal incremental run (or run a targeted backfill). If you follow up with a targeted backfill"), want: "still recommends an unqualified backfill to preserve expired history"},
+	{area: "docs", name: "full_refresh_backfill_session_date_omitted", file: dfxDoc,
+		edit: dashReplaceFirst("and, for `otel_marts`, the entire first UTC date\n`DATE(window_start)` deleted by `m_gen_ai_sessions_daily` fully inside raw\nretention", "inside raw retention"), want: "lacks \"keep the resulting `window_start` (after subtracting the lookback) and, for `otel_marts`, the entire first UTC date `DATE(window_start)` deleted by `m_gen_ai_sessions_daily` fully inside raw retention\""},
+	{area: "docs", name: "costs_mart_protected_schema_comment_removed", file: dfxFCosts,
+		edit: dashReplaceFirst("Schema upgrades on a protected: true table (whose schema --full-refresh does\n * not alter)", "Schema upgrades on a table (which --full-refresh alters)"), want: "lacks \"Schema upgrades on a protected: true table (whose schema --full-refresh does not alter)"},
+	{area: "docs", name: "costs_mart_backfill_unqualified_reintroduced", file: dfxFCosts,
+		edit: dashReplaceFirst("followed by a normal incremental\n * run; any targeted --vars=run_timestamp=... backfill", "followed by a normal incremental\n * run (or use a targeted --vars=run_timestamp=... backfill); any targeted --vars=run_timestamp=... backfill"), want: "still recommends an unqualified backfill to preserve expired history"},
+	{area: "docs", name: "costs_mart_backfill_session_date_omitted", file: dfxFCosts,
+		edit: dashReplaceFirst("and the entire first UTC date\n * DATE(window_start) (deleted by m_gen_ai_sessions_daily) fully inside raw\n * retention", "inside raw retention"), want: "lacks \"any targeted --vars=run_timestamp=... backfill must keep the resulting window_start (after subtracting the lookback) and the entire first UTC date DATE(window_start) (deleted by m_gen_ai_sessions_daily) fully inside raw retention\""},
 }
 
 // ---------------------------------------------------------------------------

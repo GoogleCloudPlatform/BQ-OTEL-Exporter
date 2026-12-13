@@ -41,9 +41,13 @@
  * window_start = TIMESTAMP('1970-01-01 00:00:00+00'), so its incremental
  * DELETE (usage_hour >= window_start) removes every hour since 1970 and only
  * re-inserts hours still present in v_gen_ai_model_costs.
- * Schema upgrades that must preserve expired history should add columns in
- * place (ALTER TABLE ... ADD COLUMN IF NOT EXISTS) followed by a normal
- * incremental run (or use a targeted --vars=run_timestamp=... backfill).
+ * Schema upgrades on a protected: true table (whose schema --full-refresh does
+ * not alter) or that must preserve expired history should add columns in place
+ * (ALTER TABLE ... ADD COLUMN IF NOT EXISTS) followed by a normal incremental
+ * run; any targeted --vars=run_timestamp=... backfill must keep the resulting
+ * window_start (after subtracting the lookback) and the entire first UTC date
+ * DATE(window_start) (deleted by m_gen_ai_sessions_daily) fully inside raw
+ * retention.
  *
  * Spans that arrive more than 3 hours after the end of their hour are not
  * picked up until a full refresh. Percentiles are per hour, model and agent;
