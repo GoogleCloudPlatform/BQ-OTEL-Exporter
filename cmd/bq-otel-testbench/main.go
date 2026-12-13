@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"runtime/pprof"
 	"strconv"
@@ -210,7 +211,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (retErr e
 	if fmtErr != nil {
 		runErr = errors.Join(runErr, fmtErr)
 	} else if jsonOut != "" {
-		if writeErr := os.WriteFile(jsonOut, []byte(jsonStr), 0o600); writeErr != nil {
+		if writeErr := writeJSONOut(jsonOut, []byte(jsonStr)); writeErr != nil {
 			runErr = errors.Join(runErr, fmt.Errorf("writing --json-out %q: %w", jsonOut, writeErr))
 		}
 	}
@@ -264,4 +265,42 @@ func parseIntCSV(raw string) ([]int, error) {
 		out = append(out, v)
 	}
 	return out, nil
+}
+
+func writeJSONOut(path string, data []byte) error {
+	// Write directly to existing non-regular destinations (e.g. /dev/null,
+	// /dev/stdout, named pipes) instead of replacing them via temp+rename.
+	if info, err := os.Stat(path); err == nil && !info.IsDir() && !info.Mode().IsRegular() {
+		return os.WriteFile(path, data, 0o600)
+	}
+
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }
