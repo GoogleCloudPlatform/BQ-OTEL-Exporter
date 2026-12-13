@@ -4,7 +4,11 @@
 package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/tools/repocheck"
 
 import (
+	"context"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"maps"
 	"net/http"
 	"os"
@@ -36,7 +40,7 @@ var (
 	tsMDHeadingRE     = regexp.MustCompile(`^#{1,6}\s+(.+?)\s*$`)
 	tsBQMetricRE      = regexp.MustCompile(`\botelcol_exporter_bigquery_[a-z0-9_]+\b`)
 	tsExporterMetRE   = regexp.MustCompile(`\botelcol_exporter_[a-z0-9_]+\b`)
-	tsCLIFlagRE       = regexp.MustCompile(`^--?([a-z][a-z0-9-]*)(?:=.*)?$`)
+	tsCLIFlagNameRE   = regexp.MustCompile(`^--?([a-z][a-z0-9-]*)$`)
 	tsUpstreamSubKeys = map[string]bool{
 		"sending_queue.enabled":                 true,
 		"sending_queue.storage":                 true,
@@ -173,14 +177,75 @@ func tsLoadMetadataMetrics(t *testing.T) map[string]bool {
 	return out
 }
 
-func tsLoadCLIFlags(t *testing.T) map[string]map[string]bool {
+// tsCLIFlagSpec holds the valid flag names and boolean flag names extracted
+// from a CLI's main.go (and internal/cliauth when imported).
+type tsCLIFlagSpec struct {
+	allowed map[string]bool
+	bools   map[string]bool
+}
+
+func tsExtractBoolFlagsFromFile(t *testing.T, src string) (map[string]bool, bool) {
 	t.Helper()
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, src, nil, 0)
+	if err != nil {
+		t.Fatalf("parsing %s: %v", src, err)
+	}
+	importsCliauth := false
+	for _, imp := range f.Imports {
+		if strings.Trim(imp.Path.Value, `"`) == "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cliauth" {
+			importsCliauth = true
+			break
+		}
+	}
+	bools := map[string]bool{}
+	usesCliauth := false
+	ast.Inspect(f, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		if importsCliauth && sel.Sel.Name == "RegisterFlags" {
+			usesCliauth = true
+			return true
+		}
+		var nameIdx int
+		switch sel.Sel.Name {
+		case "Bool":
+			nameIdx = 0
+		case "BoolVar":
+			nameIdx = 1
+		default:
+			return true
+		}
+		if len(call.Args) <= nameIdx {
+			return true
+		}
+		lit, ok := call.Args[nameIdx].(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			return true
+		}
+		if name, err := strconv.Unquote(lit.Value); err == nil && name != "" {
+			bools[name] = true
+		}
+		return true
+	})
+	return bools, usesCliauth
+}
+
+func tsLoadCLIFlags(t *testing.T) map[string]tsCLIFlagSpec {
+	t.Helper()
+	repoRoot := testsupport.RepoRoot(t)
 	cliDirs := map[string]string{
 		"bq-otel-validate":     "cmd/bq-otel-validate",
 		"bq-quarantine-replay": "cmd/bq-quarantine-replay",
 		"bq-otel-backfill":     "cmd/bq-otel-backfill",
 	}
-	out := make(map[string]map[string]bool, len(cliDirs))
+	out := make(map[string]tsCLIFlagSpec, len(cliDirs))
 	for cmdName, dir := range cliDirs {
 		flags := extractFlags(t, dir)
 		require.NotEmptyf(t, flags, "no flags extracted from %s/main.go", dir)
@@ -188,7 +253,14 @@ func tsLoadCLIFlags(t *testing.T) map[string]map[string]bool {
 		for _, f := range flags {
 			set[f] = true
 		}
-		out[cmdName] = set
+		src := filepath.Join(repoRoot, filepath.FromSlash(dir), "main.go")
+		bools, usesCliauth := tsExtractBoolFlagsFromFile(t, src)
+		if usesCliauth {
+			sharedSrc := filepath.Join(repoRoot, "internal", "cliauth", "cliauth.go")
+			sharedBools, _ := tsExtractBoolFlagsFromFile(t, sharedSrc)
+			maps.Copy(bools, sharedBools)
+		}
+		out[cmdName] = tsCLIFlagSpec{allowed: set, bools: bools}
 	}
 	return out
 }
@@ -365,6 +437,22 @@ func troubleshootingConfigKeyProblems(inventoryKeys, liveStructKeys map[string]b
 	return probs
 }
 
+// tsCLIFlagMode describes how a CLI decides whether a flag participates in a
+// mutual-exclusion check in main.go.
+type tsCLIFlagMode int
+
+const (
+	// tsFlagPresence treats a flag as active whenever it appears on the command
+	// line (flag.FlagSet.Visit / set[name]), regardless of value.
+	tsFlagPresence tsCLIFlagMode = iota
+	// tsFlagNonEmpty treats a string flag as active only when its final value
+	// is non-empty (*flag != "").
+	tsFlagNonEmpty
+	// tsFlagBoolTrue treats a boolean flag as active only when its final value
+	// evaluates to true (*flag).
+	tsFlagBoolTrue
+)
+
 // tsCLIConflictingFlags lists flag pairs that a CLI rejects with exit status 2
 // when one invocation sets both (see the flag validation in
 // cmd/bq-quarantine-replay/main.go), so a documented invocation must choose
@@ -381,42 +469,382 @@ var tsCLIConflictingFlags = map[string][][2]string{
 	},
 }
 
-func troubleshootingCLIFlagProblems(cliFlags map[string]map[string]bool, docName, markdown string) []string {
+// tsCLIConflictFlagModes records the exact activation semantics from
+// cmd/bq-quarantine-replay/main.go for every flag listed in
+// tsCLIConflictingFlags.
+var tsCLIConflictFlagModes = map[string]map[string]tsCLIFlagMode{
+	"bq-quarantine-replay": {
+		"input":           tsFlagPresence,
+		"output":          tsFlagPresence,
+		"bq-table":        tsFlagPresence,
+		"bq-location":     tsFlagPresence,
+		"bq-project":      tsFlagNonEmpty,
+		"bq-dataset":      tsFlagNonEmpty,
+		"otlp-endpoint":   tsFlagNonEmpty,
+		"checkpoint-file": tsFlagNonEmpty,
+		"dry-run":         tsFlagBoolTrue,
+	},
+}
+
+// tsGoRunValueFlags lists `go run` build flags that take a separate argument
+// token when written without `=`.
+var tsGoRunValueFlags = map[string]bool{
+	"C":             true,
+	"asmflags":      true,
+	"buildmode":     true,
+	"compiler":      true,
+	"covermode":     true,
+	"coverpkg":      true,
+	"exec":          true,
+	"gccgoflags":    true,
+	"gcflags":       true,
+	"installsuffix": true,
+	"ldflags":       true,
+	"mod":           true,
+	"modfile":       true,
+	"overlay":       true,
+	"p":             true,
+	"pgo":           true,
+	"pkgdir":        true,
+	"tags":          true,
+	"toolexec":      true,
+}
+
+func tsIsShellSep(tok string) bool {
+	return tok == "&&" || tok == "||" || tok == "|" || tok == ";"
+}
+
+// tsStripUnquotedShellComment removes an unquoted `# ...` shell comment tail
+// starting at a word boundary while preserving `#` inside single/double quotes,
+// escaped `\#`, and mid-word `#` (such as URL fragments).
+func tsStripUnquotedShellComment(s string) string {
+	inSingle := false
+	inDouble := false
+	escaped := false
+	atWordStart := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '\\':
+				if i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\' || s[i+1] == '$' || s[i+1] == '`') {
+					escaped = true
+				}
+			case '"':
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case '#':
+			if atWordStart {
+				return s[:i]
+			}
+			atWordStart = false
+		case ' ', '\t', ';', '|', '&':
+			atWordStart = true
+		case '\\':
+			escaped = true
+			atWordStart = false
+		case '\'':
+			inSingle = true
+			atWordStart = false
+		case '"':
+			inDouble = true
+			atWordStart = false
+		default:
+			atWordStart = false
+		}
+	}
+	return s
+}
+
+// tsShellTokens splits a logical shell command line into unquoted words and
+// shell separators (&&, ||, |, ;), stripping unquoted `#` comments and
+// preserving explicit empty quoted arguments (`""`, `''`).
+func tsShellTokens(cmdText string) []string {
+	s := tsStripUnquotedShellComment(cmdText)
+	var (
+		tokens   []string
+		buf      strings.Builder
+		inWord   bool
+		inSingle bool
+		inDouble bool
+		escaped  bool
+	)
+	flush := func() {
+		if inWord {
+			tokens = append(tokens, buf.String())
+			buf.Reset()
+			inWord = false
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			buf.WriteByte(c)
+			inWord = true
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			} else {
+				buf.WriteByte(c)
+			}
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '\\':
+				if i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\' || s[i+1] == '$' || s[i+1] == '`') {
+					escaped = true
+				} else {
+					buf.WriteByte(c)
+				}
+			case '"':
+				inDouble = false
+			default:
+				buf.WriteByte(c)
+			}
+			continue
+		}
+		switch c {
+		case ' ', '\t':
+			flush()
+		case ';':
+			flush()
+			tokens = append(tokens, ";")
+		case '|':
+			flush()
+			if i+1 < len(s) && s[i+1] == '|' {
+				tokens = append(tokens, "||")
+				i++
+			} else {
+				tokens = append(tokens, "|")
+			}
+		case '&':
+			if i+1 < len(s) && s[i+1] == '&' {
+				flush()
+				tokens = append(tokens, "&&")
+				i++
+			} else {
+				buf.WriteByte(c)
+				inWord = true
+			}
+		case '\\':
+			escaped = true
+			inWord = true
+		case '\'':
+			inSingle = true
+			inWord = true
+		case '"':
+			inDouble = true
+			inWord = true
+		default:
+			buf.WriteByte(c)
+			inWord = true
+		}
+	}
+	flush()
+	return tokens
+}
+
+// tsMatchGoRunCLI normalizes `go run [build-flags...] ./cmd/<known CLI>` (and
+// equivalent `.go` file, `-C`, or module-path forms) to the known CLI name and
+// returns the index of the first CLI flag/argument token.
+func tsMatchGoRunCLI(fields []string, start int, cliFlags map[string]tsCLIFlagSpec) (cmd string, argStart int, ok bool) {
+	if start+2 >= len(fields) || fields[start] != "go" || fields[start+1] != "run" {
+		return "", 0, false
+	}
+	chdir := ""
+	k := start + 2
+	for k < len(fields) {
+		tok := fields[k]
+		if tsIsShellSep(tok) {
+			return "", 0, false
+		}
+		if tok == "--" {
+			k++
+			break
+		}
+		if strings.HasPrefix(tok, "-") && tok != "-" {
+			flagPart, valPart, hasEq := strings.Cut(tok, "=")
+			flagName := strings.TrimLeft(flagPart, "-")
+			if flagName == "C" {
+				if hasEq {
+					chdir = valPart
+				} else if k+1 < len(fields) && !tsIsShellSep(fields[k+1]) {
+					k++
+					chdir = fields[k]
+				}
+			} else if !hasEq && tsGoRunValueFlags[flagName] {
+				if k+1 < len(fields) && !tsIsShellSep(fields[k+1]) {
+					k++
+				}
+			}
+			k++
+			continue
+		}
+		break
+	}
+	if k >= len(fields) || tsIsShellSep(fields[k]) {
+		return "", 0, false
+	}
+	pkg := fields[k]
+	const modCmdPrefix = "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/cmd/"
+	modPkg := pkg
+	if slash := strings.LastIndexByte(modPkg, '/'); slash >= 0 {
+		if at := strings.IndexByte(modPkg[slash+1:], '@'); at >= 0 {
+			modPkg = modPkg[:slash+1+at]
+		}
+	}
+	modPkg = strings.TrimRight(modPkg, "/")
+	if name, matched := strings.CutPrefix(modPkg, modCmdPrefix); matched && !strings.Contains(name, "/") {
+		if _, isCLI := cliFlags[name]; isCLI {
+			return name, k + 1, true
+		}
+		return "", 0, false
+	}
+
+	isGoFile := strings.HasSuffix(pkg, ".go")
+	baseDir := chdir
+	if baseDir == "" {
+		baseDir = "."
+	}
+	target := filepath.ToSlash(pkg)
+	if isGoFile {
+		target = path.Dir(target)
+	}
+	resolved := path.Clean(path.Join(filepath.ToSlash(baseDir), target))
+	name, matched := strings.CutPrefix(resolved, "cmd/")
+	if !matched || strings.Contains(name, "/") {
+		return "", 0, false
+	}
+	if _, isCLI := cliFlags[name]; !isCLI {
+		return "", 0, false
+	}
+	next := k + 1
+	if isGoFile {
+		for next < len(fields) && !tsIsShellSep(fields[next]) && strings.HasSuffix(fields[next], ".go") {
+			next++
+		}
+	}
+	return name, next, true
+}
+
+func tsCLIFlagActive(cmd, flagName string, seen map[string]bool, lastVal map[string]string) bool {
+	if !seen[flagName] {
+		return false
+	}
+	mode, ok := tsCLIConflictFlagModes[cmd][flagName]
+	if !ok {
+		return true
+	}
+	switch mode {
+	case tsFlagPresence:
+		return true
+	case tsFlagNonEmpty:
+		return lastVal[flagName] != ""
+	case tsFlagBoolTrue:
+		b, err := strconv.ParseBool(lastVal[flagName])
+		return err == nil && b
+	default:
+		return true
+	}
+}
+
+func troubleshootingCLIFlagProblems(cliFlags map[string]tsCLIFlagSpec, docName, markdown string) []string {
 	var probs []string
 	seenCmds := map[string]bool{}
 
 	checkCmdLine := func(lineNo int, cmdText string) {
-		fields := strings.Fields(cmdText)
+		fields := tsShellTokens(cmdText)
 		for i := 0; i < len(fields); i++ {
-			cmd := fields[i]
-			allowed, isCLI := cliFlags[cmd]
+			var (
+				cmd      string
+				spec     tsCLIFlagSpec
+				argStart int
+				isCLI    bool
+			)
+			if matchedCmd, nextIdx, ok := tsMatchGoRunCLI(fields, i, cliFlags); ok {
+				cmd = matchedCmd
+				spec = cliFlags[cmd]
+				argStart = nextIdx
+				isCLI = true
+			} else if s, ok := cliFlags[fields[i]]; ok {
+				cmd = fields[i]
+				spec = s
+				argStart = i + 1
+				isCLI = true
+			}
 			if !isCLI {
 				continue
 			}
 			seenCmds[cmd] = true
-			used := map[string]bool{}
-			for j := i + 1; j < len(fields); j++ {
+			seen := map[string]bool{}
+			lastVal := map[string]string{}
+			endFlags := false
+			j := argStart
+			for ; j < len(fields); j++ {
 				tok := fields[j]
-				if tok == "&&" || tok == "||" || tok == "|" || tok == ";" {
-					i = j
+				if tsIsShellSep(tok) {
 					break
+				}
+				if endFlags {
+					continue
+				}
+				if tok == "--" {
+					endFlags = true
+					continue
 				}
 				if !strings.HasPrefix(tok, "-") || tok == "-" {
 					continue
 				}
-				m := tsCLIFlagRE.FindStringSubmatch(tok)
+				namePart, valPart, hasEq := strings.Cut(tok, "=")
+				m := tsCLIFlagNameRE.FindStringSubmatch(namePart)
 				if m == nil {
 					probs = append(probs, fmt.Sprintf("%s:%d: %s has malformed flag token %q", docName, lineNo, cmd, tok))
 					continue
 				}
 				flagName := m[1]
-				used[flagName] = true
-				if !allowed[flagName] {
+				if !spec.allowed[flagName] {
 					probs = append(probs, fmt.Sprintf("%s:%d: %s uses unknown flag %q", docName, lineNo, cmd, tok))
+					continue
+				}
+				seen[flagName] = true
+				if spec.bools[flagName] {
+					if hasEq {
+						lastVal[flagName] = valPart
+					} else {
+						lastVal[flagName] = "true"
+					}
+					continue
+				}
+				switch {
+				case hasEq:
+					lastVal[flagName] = valPart
+				case j+1 < len(fields) && !tsIsShellSep(fields[j+1]):
+					j++
+					lastVal[flagName] = fields[j]
+				default:
+					lastVal[flagName] = ""
 				}
 			}
+			i = j
 			for _, pair := range tsCLIConflictingFlags[cmd] {
-				if used[pair[0]] && used[pair[1]] {
+				if tsCLIFlagActive(cmd, pair[0], seen, lastVal) && tsCLIFlagActive(cmd, pair[1], seen, lastVal) {
 					probs = append(probs, fmt.Sprintf("%s:%d: %s combines -%s with -%s; the CLI rejects that pair with exit status 2", docName, lineNo, cmd, pair[0], pair[1]))
 				}
 			}
@@ -436,9 +864,9 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]map[string]bool, docName
 		var joined strings.Builder
 		cmdStartLine := blk.line
 		for idx, raw := range rawLines {
-			trimmed := strings.TrimSpace(raw)
+			trimmed := strings.TrimSpace(tsStripUnquotedShellComment(raw))
 			if joined.Len() == 0 {
-				if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				if trimmed == "" {
 					continue
 				}
 				cmdStartLine = blk.line + idx
@@ -650,26 +1078,43 @@ var (
 	// tsHTTPStatusRE matches a three-digit HTTP 4xx or 5xx status code in
 	// prose, whatever backticks, commas, slashes, or words surround it.
 	tsHTTPStatusRE = regexp.MustCompile(`\b[45][0-9]{2}\b`)
+	// tsHTTPWildcardRE matches standalone 4xx or 5xx shorthand tokens in prose
+	// without matching http_4xx / http_5xx class identifiers (underscore is a
+	// word character).
+	tsHTTPWildcardRE = regexp.MustCompile(`(?i)\b([45])xx\b`)
 	// tsOffloadExcludingRE matches an "excluding ..." or "except ..." clause
-	// and captures the run of status codes it names, whether they are
-	// separated by commas, slashes, spaces, "or", or "and".
-	tsOffloadExcludingRE = regexp.MustCompile("(?i)\\b(?:excluding|except)\\b[^0-9();|]{0,40}?(`?\\b[45][0-9]{2}\\b`?(?:(?:\\s*[,/]\\s*|\\s+)(?:(?:or|and)\\s+)?`?\\b[45][0-9]{2}\\b`?)*)")
+	// and captures the run of 4xx status codes it names, keeping slash-separated
+	// lists distinct from trailing comma-separated clauses so a later retryable
+	// status (e.g. `, or 500-599` or `, 503`) is never swallowed into the
+	// exclusion.
+	tsOffloadExcludingRE = regexp.MustCompile("(?i)\\b(?:excluding|except)\\b[^0-9();|]{0,40}?(" +
+		"`?\\b4[0-9]{2}\\b`?(?:\\s*/\\s*`?\\b4[0-9]{2}\\b`?)+" +
+		"|" +
+		"`?\\b4[0-9]{2}\\b`?(?:(?:\\s*,\\s*|\\s+)(?:(?:or|and)\\s+)?`?\\b4[0-9]{2}\\b`?)*" +
+		")")
 	// tsOffloadHTTPClassRE matches an offload_errors HTTP class label value.
 	tsOffloadHTTPClassRE = regexp.MustCompile(`\bhttp_(?:[45][0-9]{2}|[45]xx)\b`)
+	// tsOffloadErrorsClauseRE scopes non-HTTP class extraction to the
+	// parenthesized class list immediately following
+	// otelcol_exporter_bigquery_offload_errors so unrelated metric/reason
+	// tokens in the same table cell are never misread as offload classes.
+	tsOffloadErrorsClauseRE = regexp.MustCompile("`?otelcol_exporter_bigquery_offload_errors`?\\s*\\(([^)]*)\\)")
 )
 
-// tsOffloadHTTPClassification is the GCS offload HTTP status classification,
-// derived from offload.ClassifyOffloadError so the docs checks follow the code
-// rather than a hand-maintained status list.
-type tsOffloadHTTPClassification struct {
+// tsOffloadClassification is the GCS offload error classification derived from
+// offload.ClassifyOffloadError across HTTP 400..599 and representative non-HTTP
+// error inputs so docs checks follow the code rather than hand-maintained lists.
+type tsOffloadClassification struct {
 	statusPermanent map[int]bool    // permanence of each 4xx and 5xx status
-	classPermanent  map[string]bool // permanence of each http_* class label
+	classPermanent  map[string]bool // permanence of each HTTP and non-HTTP offload error class
 	namedPermanent  []int           // permanent statuses with their own class, such as 403
 	retryable4xx    []int           // 4xx statuses that are retried, not quarantined, such as 401
+	any4xxPermanent bool            // true when at least one 4xx status is permanent
+	any5xxRetryable bool            // true when at least one 5xx status is retryable
 }
 
-func tsClassifyOffloadHTTPStatuses() (tsOffloadHTTPClassification, []string) {
-	cls := tsOffloadHTTPClassification{
+func tsClassifyOffloadErrors() (tsOffloadClassification, []string) {
+	cls := tsOffloadClassification{
 		statusPermanent: map[int]bool{},
 		classPermanent:  map[string]bool{},
 	}
@@ -681,6 +1126,12 @@ func tsClassifyOffloadHTTPStatuses() (tsOffloadHTTPClassification, []string) {
 		}
 		cls.statusPermanent[status] = permanent
 		cls.classPermanent[class] = permanent
+		if permanent && status < 500 {
+			cls.any4xxPermanent = true
+		}
+		if !permanent && status >= 500 {
+			cls.any5xxRetryable = true
+		}
 		if permanent && class == "http_"+strconv.Itoa(status) {
 			cls.namedPermanent = append(cls.namedPermanent, status)
 		}
@@ -688,11 +1139,46 @@ func tsClassifyOffloadHTTPStatuses() (tsOffloadHTTPClassification, []string) {
 			cls.retryable4xx = append(cls.retryable4xx, status)
 		}
 	}
+
+	// Produce a genuine content-type mismatch error through the exported
+	// MemoryBlobStore precondition path so the expected class follows
+	// internal/offload without duplicating unexported sentinels.
+	memStore := offload.NewMemoryBlobStore()
+	_, _ = memStore.WriteObject(context.Background(), "b", "k", "text/plain", []byte("x"))
+	_, contentTypeMismatchErr := memStore.WriteObject(context.Background(), "b", "k", "application/octet-stream", []byte("x"))
+	if contentTypeMismatchErr == nil {
+		probs = append(probs, "internal/offload MemoryBlobStore did not return a content-type mismatch error for conflicting content types")
+	}
+
+	nonHTTPErrs := []struct {
+		label string
+		err   error
+	}{
+		{"context.Canceled", context.Canceled},
+		{"context.DeadlineExceeded", context.DeadlineExceeded},
+		{"ObjectMD5MismatchError", &offload.ObjectMD5MismatchError{}},
+		{"ObjectSizeMismatchError", &offload.ObjectSizeMismatchError{}},
+		{"content-type mismatch", contentTypeMismatchErr},
+	}
+	for _, sample := range nonHTTPErrs {
+		if sample.err == nil {
+			continue
+		}
+		class, permanent := offload.ClassifyOffloadError(sample.err)
+		if class == "" || class == "unknown" {
+			probs = append(probs, fmt.Sprintf("internal/offload classified %s as %q, want a specific non-HTTP class", sample.label, class))
+			continue
+		}
+		if seen, ok := cls.classPermanent[class]; ok && seen != permanent {
+			probs = append(probs, fmt.Sprintf("internal/offload classifies %s as both permanent and retryable (%s)", class, sample.label))
+		}
+		cls.classPermanent[class] = permanent
+	}
 	return cls, probs
 }
 
-// classes returns the sorted http_* class labels with the given permanence.
-func (c tsOffloadHTTPClassification) classes(permanent bool) []string {
+// classes returns the sorted offload error class labels with the given permanence.
+func (c tsOffloadClassification) classes(permanent bool) []string {
 	var out []string
 	for class, p := range c.classPermanent {
 		if p == permanent {
@@ -714,19 +1200,52 @@ func tsHTTPStatusSet(s string) map[int]bool {
 	return out
 }
 
-// tsOffloadHTTPClassSet returns the http_* class labels named in s.
-func tsOffloadHTTPClassSet(s string) map[string]bool {
+// tsHTTPWildcardSet returns the lowercased 4xx/5xx shorthand tokens named in s.
+func tsHTTPWildcardSet(s string) map[string]bool {
 	out := map[string]bool{}
-	for _, class := range tsOffloadHTTPClassRE.FindAllString(s, -1) {
-		out[class] = true
+	for _, m := range tsHTTPWildcardRE.FindAllString(s, -1) {
+		out[strings.ToLower(m)] = true
 	}
 	return out
 }
 
-// tsSplitPermanentOffloadMeaning splits the status codes in the permanent
-// offload row's Meaning cell into those its excluding clauses name and all
-// others, which the row claims fail permanently.
-func tsSplitPermanentOffloadMeaning(meaning string) (claimed, excluded map[int]bool, hasExcluding bool) {
+// tsOffloadClassSet returns all offload error class labels listed inside the
+// parenthesized otelcol_exporter_bigquery_offload_errors (...) clause, plus
+// any stray http_* class token elsewhere in metric.
+func tsOffloadClassSet(metric string) map[string]bool {
+	out := map[string]bool{}
+	for _, class := range tsOffloadHTTPClassRE.FindAllString(metric, -1) {
+		out[class] = true
+	}
+	for _, m := range tsOffloadErrorsClauseRE.FindAllStringSubmatch(metric, -1) {
+		fields := strings.FieldsFunc(m[1], func(r rune) bool {
+			return r == ',' || r == '/' || r == ' ' || r == '\t'
+		})
+		for _, raw := range fields {
+			tok := strings.Trim(raw, "`\"'.,;:")
+			if eq := strings.IndexByte(tok, '='); eq >= 0 {
+				if strings.EqualFold(strings.TrimSpace(tok[:eq]), "class") {
+					tok = strings.Trim(tok[eq+1:], "`\"'.,;:")
+				}
+			}
+			if tok == "" {
+				continue
+			}
+			switch strings.ToLower(tok) {
+			case "and", "or", "etc":
+				continue
+			}
+			out[tok] = true
+		}
+	}
+	return out
+}
+
+// tsSplitPermanentOffloadMeaning splits the status codes, 4xx/5xx wildcards,
+// and http_* class tokens in the permanent offload row's Meaning cell into
+// those its excluding clauses name and all others, which the row claims fail
+// permanently.
+func tsSplitPermanentOffloadMeaning(meaning string) (claimed, excluded map[int]bool, claimedWildcards, claimedHTTPClasses map[string]bool, hasExcluding bool) {
 	excluded = map[int]bool{}
 	var outside strings.Builder
 	last := 0
@@ -738,16 +1257,22 @@ func tsSplitPermanentOffloadMeaning(meaning string) (claimed, excluded map[int]b
 		last = m[3]
 	}
 	outside.WriteString(meaning[last:])
-	return tsHTTPStatusSet(outside.String()), excluded, hasExcluding
+	outsideText := outside.String()
+	claimedHTTPClasses = map[string]bool{}
+	for _, class := range tsOffloadHTTPClassRE.FindAllString(outsideText, -1) {
+		claimedHTTPClasses[class] = true
+	}
+	return tsHTTPStatusSet(outsideText), excluded, tsHTTPWildcardSet(outsideText), claimedHTTPClasses, hasExcluding
 }
 
 // troubleshootingPermanentOffloadRowProblems checks the offload row that
-// routes rows to quarantine: its classes and the statuses it claims fail
-// permanently must be permanent in internal/offload, and its excluding clause
-// must name exactly the retried 4xx statuses (401, 408, 429).
-func troubleshootingPermanentOffloadRowProblems(where string, cls tsOffloadHTTPClassification, metric, meaning string) []string {
+// routes rows to quarantine: its classes (both HTTP and non-HTTP) and the
+// statuses/wildcards it claims fail permanently must be permanent in
+// internal/offload, and its excluding clause must name exactly the retried 4xx
+// statuses (401, 408, 429).
+func troubleshootingPermanentOffloadRowProblems(where string, cls tsOffloadClassification, metric, meaning string) []string {
 	var probs []string
-	listed := tsOffloadHTTPClassSet(metric)
+	listed := tsOffloadClassSet(metric)
 	for _, class := range cls.classes(true) {
 		if !listed[class] {
 			probs = append(probs, fmt.Sprintf("%s: permanent offload row missing %s", where, class))
@@ -759,14 +1284,26 @@ func troubleshootingPermanentOffloadRowProblems(where string, cls tsOffloadHTTPC
 		case !known:
 			probs = append(probs, fmt.Sprintf("%s: permanent offload row lists unknown offload class %s", where, class))
 		case !permanent:
-			probs = append(probs, fmt.Sprintf("%s: permanent offload row must not classify HTTP %s as permanent/quarantined (internal/offload retries class %s)", where, strings.TrimPrefix(class, "http_"), class))
+			if status, isHTTP := strings.CutPrefix(class, "http_"); isHTTP {
+				probs = append(probs, fmt.Sprintf("%s: permanent offload row must not classify HTTP %s as permanent/quarantined (internal/offload retries class %s)", where, status, class))
+			} else {
+				probs = append(probs, fmt.Sprintf("%s: permanent offload row must not classify %s as permanent/quarantined (internal/offload retries class %s)", where, class, class))
+			}
 		}
 	}
 
-	claimed, excluded, hasExcluding := tsSplitPermanentOffloadMeaning(meaning)
+	claimed, excluded, claimedWildcards, claimedHTTPClasses, hasExcluding := tsSplitPermanentOffloadMeaning(meaning)
 	for _, status := range slices.Sorted(maps.Keys(claimed)) {
 		if !cls.statusPermanent[status] {
 			probs = append(probs, fmt.Sprintf("%s: permanent offload row must not classify HTTP %d as permanent/quarantined (internal/offload retries it; name it only in the excluding clause)", where, status))
+		}
+	}
+	if claimedWildcards["5xx"] && cls.any5xxRetryable {
+		probs = append(probs, fmt.Sprintf("%s: permanent offload row must not classify HTTP 5xx as permanent/quarantined (internal/offload retries 5xx statuses)", where))
+	}
+	for _, class := range slices.Sorted(maps.Keys(claimedHTTPClasses)) {
+		if permanent, known := cls.classPermanent[class]; known && !permanent {
+			probs = append(probs, fmt.Sprintf("%s: permanent offload row must not classify HTTP %s as permanent/quarantined (internal/offload retries class %s)", where, strings.TrimPrefix(class, "http_"), class))
 		}
 	}
 	for _, status := range cls.namedPermanent {
@@ -791,11 +1328,12 @@ func troubleshootingPermanentOffloadRowProblems(where string, cls tsOffloadHTTPC
 }
 
 // troubleshootingRetryableOffloadRowProblems checks the http_401 offload row:
-// it must list every retryable class, name every retried 4xx status, and say
-// that these failures are retried rather than quarantined.
-func troubleshootingRetryableOffloadRowProblems(where string, cls tsOffloadHTTPClassification, metric, meaning string) []string {
+// it must list every retryable class (HTTP and non-HTTP), name every retried
+// 4xx status plus 5xx, avoid claiming permanent 4xx statuses or 4xx shorthand,
+// and say that these failures are retried rather than quarantined.
+func troubleshootingRetryableOffloadRowProblems(where string, cls tsOffloadClassification, metric, meaning string) []string {
 	var probs []string
-	listed := tsOffloadHTTPClassSet(metric)
+	listed := tsOffloadClassSet(metric)
 	for _, class := range cls.classes(false) {
 		if !listed[class] {
 			probs = append(probs, fmt.Sprintf("%s: retryable offload row missing %s", where, class))
@@ -811,14 +1349,30 @@ func troubleshootingRetryableOffloadRowProblems(where string, cls tsOffloadHTTPC
 		}
 	}
 	named := tsHTTPStatusSet(meaning)
+	wildcards := tsHTTPWildcardSet(meaning)
 	for _, status := range slices.Sorted(maps.Keys(named)) {
 		if cls.statusPermanent[status] {
 			probs = append(probs, fmt.Sprintf("%s: retryable offload row must not describe permanent HTTP %d as retryable", where, status))
 		}
 	}
+	if wildcards["4xx"] && cls.any4xxPermanent {
+		probs = append(probs, fmt.Sprintf("%s: retryable offload row must not describe HTTP 4xx as retryable (internal/offload classifies most 4xx statuses as permanent)", where))
+	}
 	for _, status := range cls.retryable4xx {
 		if !named[status] {
 			probs = append(probs, fmt.Sprintf("%s: retryable offload row must name retryable HTTP %d", where, status))
+		}
+	}
+	if cls.any5xxRetryable && !wildcards["5xx"] {
+		has5xxCode := false
+		for status := range named {
+			if status >= 500 && status <= 599 {
+				has5xxCode = true
+				break
+			}
+		}
+		if !has5xxCode {
+			probs = append(probs, fmt.Sprintf("%s: retryable offload row must mention retryable HTTP 5xx", where))
 		}
 	}
 	lower := strings.ToLower(meaning)
@@ -845,7 +1399,7 @@ func troubleshootingOffloadClassificationProblems(docName, markdown string) []st
 			probs = append(probs, fmt.Sprintf("internal/offload classified HTTP %d as retryable, want permanent", status))
 		}
 	}
-	cls, clsProbs := tsClassifyOffloadHTTPStatuses()
+	cls, clsProbs := tsClassifyOffloadErrors()
 	probs = append(probs, clsProbs...)
 
 	inSection := false
@@ -891,6 +1445,75 @@ func troubleshootingOffloadClassificationProblems(docName, markdown string) []st
 	return probs
 }
 
+var (
+	tsSpanFieldsNotOffloadedRE  = regexp.MustCompile(`span names[^.;)]*status messages[^.;)]*event names[^.;)]*(?:never offloaded|not offloaded|size-rejected before offload)`)
+	tsSpanFieldsBeforeOffloadRE = regexp.MustCompile(`span names[^.;)]*status messages[^.;)]*event names[^.;)]*size-rejected before offload`)
+)
+
+// troubleshootingOffloadEligibilityProblems verifies that the row_bytes and
+// value_size offload guidance accurately scopes offload eligibility to span/log
+// attributes and log bodies (not span names, status messages, or event names)
+// and qualifies that metric signal fields are never offloaded while quarantine
+// can still upload a whole metric point as payload_ref.
+func troubleshootingOffloadEligibilityProblems(docName, markdown string) []string {
+	var probs []string
+	inSection := false
+	foundRowBytes := false
+	foundValueSize := false
+	checkRow := func(where, label, remediation string, requireBeforeOffload bool) {
+		lower := strings.ToLower(remediation)
+		if strings.Contains(lower, "metric values are never offloaded") {
+			probs = append(probs, fmt.Sprintf("%s: %s row must qualify metric offload (signal fields only; quarantine can still upload a metric point as payload_ref)", where, label))
+		}
+		for _, needle := range []string{"attributes", "log bodies", "span names", "status messages", "event names", "payload_ref", "quarantine"} {
+			if !strings.Contains(lower, needle) {
+				probs = append(probs, fmt.Sprintf("%s: %s row must clarify %q in offload eligibility guidance", where, label, needle))
+			}
+		}
+		if !tsSpanFieldsNotOffloadedRE.MatchString(lower) {
+			probs = append(probs, fmt.Sprintf("%s: %s row must state that span names, status messages, and event names are never offloaded or are size-rejected before offload", where, label))
+		}
+		if requireBeforeOffload && !tsSpanFieldsBeforeOffloadRE.MatchString(lower) {
+			probs = append(probs, fmt.Sprintf("%s: %s row must note that non-offloadable span fields are size-rejected before offload", where, label))
+		}
+	}
+	for lineIdx, line := range strings.Split(docsNormalizeEOL(markdown), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "## ") {
+			inSection = strings.Contains(trimmed, "GCS Offload")
+			continue
+		}
+		if !inSection || !strings.HasPrefix(trimmed, "|") {
+			continue
+		}
+		cells := strings.Split(strings.Trim(trimmed, "|"), "|")
+		if len(cells) < 3 {
+			continue
+		}
+		col1 := strings.TrimSpace(cells[0])
+		col3 := strings.TrimSpace(cells[2])
+		if strings.HasPrefix(col1, "---") || col1 == "Metric / reason" {
+			continue
+		}
+		where := fmt.Sprintf("%s:%d", docName, lineIdx+1)
+		switch {
+		case strings.Contains(col1, `reason="row_bytes"`):
+			foundRowBytes = true
+			checkRow(where, `reason="row_bytes"`, col3, false)
+		case strings.Contains(col1, `reason="value_size"`):
+			foundValueSize = true
+			checkRow(where, `reason="value_size"`, col3, true)
+		}
+	}
+	if !foundRowBytes {
+		probs = append(probs, fmt.Sprintf("%s: missing reason=\"row_bytes\" row in offload troubleshooting table", docName))
+	}
+	if !foundValueSize {
+		probs = append(probs, fmt.Sprintf("%s: missing reason=\"value_size\" row in offload troubleshooting table", docName))
+	}
+	return probs
+}
+
 func troubleshootingCrossLinkProblems(stagedAlphaDoc string) []string {
 	blocks := extractStagedContribReadmes(docsNormalizeEOL(stagedAlphaDoc))
 	if len(blocks) == 0 {
@@ -903,6 +1526,104 @@ func troubleshootingCrossLinkProblems(stagedAlphaDoc string) []string {
 		}
 	}
 	return probs
+}
+
+var tsOffloadStatusTokenRE = regexp.MustCompile("`?\\b[45][0-9]{2}\\b`?")
+
+func tsIsPermanentOffloadTableRow(line string) ([]string, bool) {
+	parts := strings.Split(line, "|")
+	if len(parts) < 4 {
+		return nil, false
+	}
+	col1 := strings.TrimSpace(parts[1])
+	if !strings.Contains(col1, "otelcol_exporter_bigquery_offload_errors") ||
+		!strings.Contains(col1, `reason="offload_permanent"`) ||
+		strings.Contains(strings.ToLower(col1), "without") {
+		return nil, false
+	}
+	return parts, true
+}
+
+// tsDropStatusFromOffloadExcludingClause removes targetStatus from the
+// excluding/except clause of the permanent offload row in doc, handling both
+// slash-separated (`401`/`408`/`429`) and comma/word-separated (`401`, `408`,
+// and `429`) exclusion wording.
+func tsDropStatusFromOffloadExcludingClause(doc string, targetStatus int) string {
+	want := strconv.Itoa(targetStatus)
+	lines := strings.Split(docsNormalizeEOL(doc), "\n")
+	inSection := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "## ") {
+			inSection = strings.Contains(trimmed, "GCS Offload")
+			continue
+		}
+		if !inSection || !strings.HasPrefix(trimmed, "|") {
+			continue
+		}
+		parts, ok := tsIsPermanentOffloadTableRow(line)
+		if !ok {
+			continue
+		}
+		meaning := parts[2]
+		m := tsOffloadExcludingRE.FindStringSubmatchIndex(meaning)
+		if m == nil {
+			return doc
+		}
+		listText := meaning[m[2]:m[3]]
+		tokens := tsOffloadStatusTokenRE.FindAllString(listText, -1)
+		var kept []string
+		removed := false
+		for _, tok := range tokens {
+			if strings.Trim(tok, "`") == want {
+				removed = true
+				continue
+			}
+			kept = append(kept, tok)
+		}
+		if !removed || len(kept) == 0 {
+			return doc
+		}
+		sep := ", "
+		if strings.Contains(listText, "/") {
+			sep = "/"
+		}
+		parts[2] = meaning[:m[2]] + strings.Join(kept, sep) + meaning[m[3]:]
+		lines[i] = strings.Join(parts, "|")
+		return strings.Join(lines, "\n")
+	}
+	return doc
+}
+
+// tsInsertIntoPermanentOffloadMeaning inserts a status or wildcard token into
+// the permanent offload row's Meaning cell outside its excluding clause,
+// regardless of whether the row uses comma or slash punctuation.
+func tsInsertIntoPermanentOffloadMeaning(doc, insert string) string {
+	lines := strings.Split(docsNormalizeEOL(doc), "\n")
+	inSection := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "## ") {
+			inSection = strings.Contains(trimmed, "GCS Offload")
+			continue
+		}
+		if !inSection || !strings.HasPrefix(trimmed, "|") {
+			continue
+		}
+		parts, ok := tsIsPermanentOffloadTableRow(line)
+		if !ok {
+			continue
+		}
+		meaning := parts[2]
+		loc := tsOffloadStatusTokenRE.FindStringIndex(meaning)
+		if loc == nil {
+			return doc
+		}
+		parts[2] = meaning[:loc[1]] + ", " + insert + meaning[loc[1]:]
+		lines[i] = strings.Join(parts, "|")
+		return strings.Join(lines, "\n")
+	}
+	return doc
 }
 
 func TestTroubleshootingDocsConformance(t *testing.T) {
@@ -951,6 +1672,12 @@ func TestTroubleshootingDocsConformance(t *testing.T) {
 		}
 	})
 
+	t.Run("offload_eligibility_wording_matches_code", func(t *testing.T) {
+		for _, p := range troubleshootingOffloadEligibilityProblems(troubleshootingDocRelPath, doc) {
+			t.Error(p)
+		}
+	})
+
 	t.Run("staged_contrib_readme_cross_links_troubleshooting", func(t *testing.T) {
 		for _, p := range troubleshootingCrossLinkProblems(stagedAlpha) {
 			t.Error(p)
@@ -966,6 +1693,7 @@ func TestTroubleshootingDocsConformance(t *testing.T) {
 		require.Empty(t, troubleshootingCLIFlagProblems(cliFlags, troubleshootingDocRelPath, crlfDoc))
 		require.Empty(t, troubleshootingYAMLRecipeProblems(troubleshootingDocRelPath, crlfDoc))
 		require.Empty(t, troubleshootingOffloadClassificationProblems(troubleshootingDocRelPath, crlfDoc))
+		require.Empty(t, troubleshootingOffloadEligibilityProblems(troubleshootingDocRelPath, crlfDoc))
 		require.Empty(t, troubleshootingCrossLinkProblems(crlfStaged))
 	})
 }
@@ -988,6 +1716,7 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 		probs = append(probs, troubleshootingCLIFlagProblems(cliFlags, troubleshootingDocRelPath, doc)...)
 		probs = append(probs, troubleshootingYAMLRecipeProblems(troubleshootingDocRelPath, doc)...)
 		probs = append(probs, troubleshootingOffloadClassificationProblems(troubleshootingDocRelPath, doc)...)
+		probs = append(probs, troubleshootingOffloadEligibilityProblems(troubleshootingDocRelPath, doc)...)
 		probs = append(probs, troubleshootingCrossLinkProblems(staged)...)
 		return probs
 	}
@@ -1138,26 +1867,87 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 		{
 			name: "offload_401_comma_separated_in_permanent_list_fails_closed",
 			mutate: func(doc, staged string) (string, string) {
-				return strings.Replace(doc, "(`400`, `403`, `404`", "(`400`, `401`, `403`, `404`", 1), staged
+				return tsInsertIntoPermanentOffloadMeaning(doc, "`401`"), staged
 			},
 			wantSubs: "permanent offload row must not classify HTTP 401 as permanent/quarantined",
 		},
 		{
 			name: "offload_401_dropped_from_excluding_clause_fails_closed",
 			mutate: func(doc, staged string) (string, string) {
-				return strings.Replace(doc, "excluding `401`/`408`/`429`", "excluding `408`/`429`", 1), staged
+				return tsDropStatusFromOffloadExcludingClause(doc, 401), staged
 			},
 			wantSubs: "permanent offload row's excluding clause must name retryable HTTP 401",
 		},
 		{
 			name: "offload_401_comma_listed_and_dropped_from_excluding_clause_fails_closed",
 			mutate: func(doc, staged string) (string, string) {
-				return strings.Replace(doc,
-					"(`400`, `403`, `404`, other `4xx` excluding `401`/`408`/`429`",
-					"(`400`, `401`, `403`, `404`, other `4xx` excluding `408`/`429`", 1), staged
+				mut := tsInsertIntoPermanentOffloadMeaning(doc, "`401`")
+				mut = tsDropStatusFromOffloadExcludingClause(mut, 401)
+				return mut, staged
 			},
 			wantSubs: "permanent offload row must not classify HTTP 401 as permanent/quarantined",
 			alsoWant: []string{"permanent offload row's excluding clause must name retryable HTTP 401"},
+		},
+		{
+			name: "offload_5xx_shorthand_in_permanent_list_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return tsInsertIntoPermanentOffloadMeaning(doc, "`5xx`"), staged
+			},
+			wantSubs: "permanent offload row must not classify HTTP 5xx as permanent/quarantined",
+		},
+		{
+			name: "offload_500_599_range_in_permanent_list_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return tsInsertIntoPermanentOffloadMeaning(doc, "`500-599`"), staged
+			},
+			wantSubs: "permanent offload row must not classify HTTP 500 as permanent/quarantined",
+			alsoWant: []string{"permanent offload row must not classify HTTP 599 as permanent/quarantined"},
+		},
+		{
+			name: "offload_permanent_row_drops_non_http_class_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc, ", `content_type_mismatch`)", ")", 1), staged
+			},
+			wantSubs: "permanent offload row missing content_type_mismatch",
+		},
+		{
+			name: "offload_retryable_row_drops_request_canceled_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc, ", `request_canceled`)", ")", 1), staged
+			},
+			wantSubs: "retryable offload row missing request_canceled",
+		},
+		{
+			name: "offload_row_bytes_unqualified_metric_claim_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"metric signal fields are never offloaded into `object_refs`, though quarantine can still upload a whole quarantined metric point as `payload_ref`",
+					"metric values are never offloaded", 1), staged
+			},
+			wantSubs: `reason="row_bytes" row must qualify metric offload`,
+			alsoWant: []string{`reason="row_bytes" row must clarify "payload_ref"`},
+		},
+		{
+			name: "offload_row_bytes_drops_log_bodies_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc, "large string/bytes attributes and log bodies up to", "large string/bytes attributes up to", 1), staged
+			},
+			wantSubs: `reason="row_bytes" row must clarify "log bodies"`,
+		},
+		{
+			name: "offload_row_bytes_negated_span_fields_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc, "span names, status messages, and event names are never offloaded", "span names, status messages, and event names are also offloaded", 1), staged
+			},
+			wantSubs: `reason="row_bytes" row must state that span names, status messages, and event names are never offloaded`,
+		},
+		{
+			name: "offload_value_size_drops_span_status_message_clarification_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc, "span names, status messages, and event names are size-rejected before offload", "oversized fields are rejected", 1), staged
+			},
+			wantSubs: `reason="value_size" row must clarify "status messages"`,
+			alsoWant: []string{`reason="value_size" row must note that non-offloadable span fields are size-rejected before offload`},
 		},
 		{
 			name: "yaml_recipe_create_time_partition_granularity_without_auto_create_fails_closed",
@@ -1191,6 +1981,17 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 			name: "quarantine_replay_input_combined_with_bq_source_fails_closed",
 			mutate: func(doc, staged string) (string, string) {
 				return strings.Replace(doc,
+					"  -checkpoint-file=/tmp/quarantine-replay.ckpt\n",
+					"  -checkpoint-file=/tmp/quarantine-replay.ckpt \\\n  -input=/tmp/quarantine.jsonl\n", 1), staged
+			},
+			wantSubs: "bq-quarantine-replay combines -input with -bq-project",
+			alsoWant: []string{"combines -input with -bq-dataset", "combines -input with -bq-table"},
+		},
+		{
+			name: "quarantine_replay_go_run_input_combined_with_bq_source_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				mut := strings.Replace(doc, "bq-quarantine-replay \\\n  -bq-project=my-project \\\n  -bq-dataset=otel \\\n  -bq-table=otel_quarantine \\\n  -signal=spans,logs", "go run ./cmd/bq-quarantine-replay \\\n  -bq-project=my-project \\\n  -bq-dataset=otel \\\n  -bq-table=otel_quarantine \\\n  -signal=spans,logs", 1)
+				return strings.Replace(mut,
 					"  -checkpoint-file=/tmp/quarantine-replay.ckpt\n",
 					"  -checkpoint-file=/tmp/quarantine-replay.ckpt \\\n  -input=/tmp/quarantine.jsonl\n", 1), staged
 			},
@@ -1355,16 +2156,14 @@ func tsRequireProblem(t *testing.T, probs []string, want string) {
 }
 
 // TestTroubleshootingOffloadClassificationSeparatorAgnostic proves the offload
-// table checks read status lists however they are punctuated: a retried 4xx
-// status (401, 408, 429) listed as permanent, or left out of the excluding
-// clause, fails whether the codes are separated by slashes, commas, spaces, or
-// words.
+// table checks read status lists however they are punctuated, guard 5xx/4xx
+// shorthand wildcards, and verify non-HTTP classes derived from internal/offload.
 func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 	type offloadRows struct {
 		permanentClasses, permanentMeaning, retryableClasses, retryableMeaning string
 	}
 	base := offloadRows{
-		permanentClasses: "`class=\"http_400\"`, `http_403`, `http_404`, `http_4xx`, `md5_mismatch`",
+		permanentClasses: "`class=\"http_400\"`, `http_403`, `http_404`, `http_4xx`, `md5_mismatch`, `size_mismatch`, `content_type_mismatch`",
 		permanentMeaning: "GCS upload failed permanently (`400`, `403`, `404`, other `4xx` excluding `401`/`408`/`429`, or object integrity mismatches) and routes affected rows to `otel_quarantine` instead of retrying.",
 		retryableClasses: "`class=\"http_401\"`, `http_408`, `http_429`, `http_5xx`, `request_canceled`",
 		retryableMeaning: "Transient GCS offload failure (`401`, `408`, `429`, `5xx`, or timeouts). These errors are **retryable** and are **not** written to `otel_quarantine`.",
@@ -1378,6 +2177,7 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 	}
 	const (
 		permanent401  = "permanent offload row must not classify HTTP 401 as permanent/quarantined"
+		permanent5xx  = "permanent offload row must not classify HTTP 5xx as permanent/quarantined"
 		unexcluded401 = "permanent offload row's excluding clause must name retryable HTTP 401"
 	)
 	cases := []struct {
@@ -1395,6 +2195,9 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 		{name: "space_separated_backtick_codes_pass", mutate: func(r *offloadRows) {
 			r.permanentMeaning = "GCS upload failed permanently (`400` `403` `404` and other `4xx` excluding retryable `401` `408` `429`) and routes rows to `otel_quarantine`."
 		}},
+		{name: "class_list_with_conjunction_passes", mutate: func(r *offloadRows) {
+			r.permanentClasses = "`class=\"http_400\"`, `http_403`, `http_404`, `http_4xx`, `md5_mismatch`, `size_mismatch`, and `content_type_mismatch`"
+		}},
 		{name: "comma_separated_401_in_permanent_list_fails", want: []string{permanent401}, mutate: func(r *offloadRows) {
 			r.permanentMeaning = "GCS upload failed permanently (`400`, `401`, `403`, `404`, other `4xx` excluding `401`/`408`/`429`) and routes rows to `otel_quarantine`."
 		}},
@@ -1403,6 +2206,26 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 		}},
 		{name: "or_separated_401_in_permanent_list_fails", want: []string{permanent401}, mutate: func(r *offloadRows) {
 			r.permanentMeaning = "GCS upload failed permanently (400, 403, 404, or 401, or any other 4xx except 401, 408, or 429) and routes rows to otel_quarantine."
+		}},
+		{name: "5xx_shorthand_in_permanent_list_fails", want: []string{permanent5xx}, mutate: func(r *offloadRows) {
+			r.permanentMeaning = "GCS upload failed permanently (`400`, `403`, `404`, other `4xx` excluding `401`/`408`/`429`, `5xx`, or object integrity mismatches) and routes rows to `otel_quarantine`."
+		}},
+		{name: "uppercase_5XX_slash_with_4xx_in_permanent_list_fails", want: []string{permanent5xx}, mutate: func(r *offloadRows) {
+			r.permanentMeaning = "GCS upload failed permanently (`400`, `403`, `404`, other `4xx`/`5XX` excluding `401`/`408`/`429`) and routes rows to `otel_quarantine`."
+		}},
+		{name: "500_to_599_range_in_permanent_list_fails", want: []string{
+			"permanent offload row must not classify HTTP 500 as permanent/quarantined",
+			"permanent offload row must not classify HTTP 599 as permanent/quarantined",
+		}, mutate: func(r *offloadRows) {
+			r.permanentMeaning = "GCS upload failed permanently (`400`, `403`, `404`, other `4xx` excluding `401`/`408`/`429`, or `500-599`) and routes rows to `otel_quarantine`."
+		}},
+		{name: "503_after_comma_excluding_clause_in_permanent_list_fails", want: []string{
+			"permanent offload row must not classify HTTP 503 as permanent/quarantined",
+		}, mutate: func(r *offloadRows) {
+			r.permanentMeaning = "GCS upload failed permanently (`400`, `403`, `404`, other `4xx` excluding `401`, `408`, and `429`, or `503`) and routes rows to `otel_quarantine`."
+		}},
+		{name: "http_5xx_class_in_permanent_meaning_fails", want: []string{permanent5xx}, mutate: func(r *offloadRows) {
+			r.permanentMeaning = "GCS upload failed permanently (`400`, `403`, `404`, other `4xx` excluding `401`/`408`/`429`, or `http_5xx`) and routes rows to `otel_quarantine`."
 		}},
 		{name: "401_dropped_from_excluding_clause_fails", want: []string{unexcluded401}, mutate: func(r *offloadRows) {
 			r.permanentMeaning = "GCS upload failed permanently (`400`, `403`, `404`, other `4xx` excluding `408`/`429`) and routes rows to `otel_quarantine`."
@@ -1428,17 +2251,44 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 		{name: "permanent_row_missing_http_4xx_fails", want: []string{"permanent offload row missing http_4xx"}, mutate: func(r *offloadRows) {
 			r.permanentClasses = strings.Replace(r.permanentClasses, ", `http_4xx`", "", 1)
 		}},
+		{name: "permanent_row_missing_md5_mismatch_fails", want: []string{"permanent offload row missing md5_mismatch"}, mutate: func(r *offloadRows) {
+			r.permanentClasses = strings.Replace(r.permanentClasses, ", `md5_mismatch`", "", 1)
+		}},
+		{name: "permanent_row_missing_size_mismatch_fails", want: []string{"permanent offload row missing size_mismatch"}, mutate: func(r *offloadRows) {
+			r.permanentClasses = strings.Replace(r.permanentClasses, ", `size_mismatch`", "", 1)
+		}},
+		{name: "permanent_row_missing_content_type_mismatch_fails", want: []string{"permanent offload row missing content_type_mismatch"}, mutate: func(r *offloadRows) {
+			r.permanentClasses = strings.Replace(r.permanentClasses, ", `content_type_mismatch`", "", 1)
+		}},
+		{name: "permanent_row_lists_request_canceled_fails", want: []string{"permanent offload row must not classify request_canceled as permanent/quarantined"}, mutate: func(r *offloadRows) {
+			r.permanentClasses += ", `request_canceled`"
+		}},
 		{name: "unknown_class_in_permanent_row_fails", want: []string{"permanent offload row lists unknown offload class http_499"}, mutate: func(r *offloadRows) {
 			r.permanentClasses += ", `http_499`"
+		}},
+		{name: "typo_non_http_class_in_permanent_row_fails", want: []string{"permanent offload row lists unknown offload class size_mismtach", "permanent offload row missing size_mismatch"}, mutate: func(r *offloadRows) {
+			r.permanentClasses = strings.Replace(r.permanentClasses, "size_mismatch", "size_mismtach", 1)
 		}},
 		{name: "retryable_row_lists_permanent_class_fails", want: []string{"retryable offload row must not list permanent class http_403"}, mutate: func(r *offloadRows) {
 			r.retryableClasses += ", `http_403`"
 		}},
+		{name: "retryable_row_lists_permanent_non_http_class_fails", want: []string{"retryable offload row must not list permanent class md5_mismatch"}, mutate: func(r *offloadRows) {
+			r.retryableClasses += ", `md5_mismatch`"
+		}},
 		{name: "retryable_row_missing_http_429_fails", want: []string{"retryable offload row missing http_429"}, mutate: func(r *offloadRows) {
 			r.retryableClasses = strings.Replace(r.retryableClasses, ", `http_429`", "", 1)
 		}},
+		{name: "retryable_row_missing_request_canceled_fails", want: []string{"retryable offload row missing request_canceled"}, mutate: func(r *offloadRows) {
+			r.retryableClasses = strings.Replace(r.retryableClasses, ", `request_canceled`", "", 1)
+		}},
 		{name: "retryable_row_meaning_drops_401_fails", want: []string{"retryable offload row must name retryable HTTP 401"}, mutate: func(r *offloadRows) {
 			r.retryableMeaning = strings.Replace(r.retryableMeaning, "`401`, ", "", 1)
+		}},
+		{name: "retryable_row_meaning_drops_5xx_fails", want: []string{"retryable offload row must mention retryable HTTP 5xx"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, ", `5xx`", "", 1)
+		}},
+		{name: "retryable_row_meaning_names_4xx_wildcard_fails", want: []string{"retryable offload row must not describe HTTP 4xx as retryable"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "`5xx`", "`4xx`, `5xx`", 1)
 		}},
 		{name: "retryable_row_meaning_names_permanent_403_fails", want: []string{"retryable offload row must not describe permanent HTTP 403 as retryable"}, mutate: func(r *offloadRows) {
 			r.retryableMeaning = strings.Replace(r.retryableMeaning, "`401`, ", "`401`, `403`, ", 1)
@@ -1463,20 +2313,100 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 	}
 }
 
+// TestTroubleshootingOffloadMutationHelpersAcceptCommaAndSlashExclusions proves
+// that rewording the permanent offload row's excluding clause between slash
+// (`401`/`408`/`429`) and comma/word (`401`, `408`, and `429`) punctuation
+// keeps both the baseline check and the mutation helpers working without
+// "did not change input" no-ops.
+func TestTroubleshootingOffloadMutationHelpersAcceptCommaAndSlashExclusions(t *testing.T) {
+	baseDoc := docsNormalizeEOL(testsupport.ReadRepoText(t, troubleshootingDocRelPath))
+	replaceExcludingClause := func(doc, replacement string) (string, bool) {
+		lines := strings.Split(docsNormalizeEOL(doc), "\n")
+		inSection := false
+		for i, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "## ") {
+				inSection = strings.Contains(trimmed, "GCS Offload")
+				continue
+			}
+			if !inSection || !strings.HasPrefix(trimmed, "|") {
+				continue
+			}
+			parts, ok := tsIsPermanentOffloadTableRow(line)
+			if !ok {
+				continue
+			}
+			loc := tsOffloadExcludingRE.FindStringIndex(parts[2])
+			if loc == nil {
+				return doc, false
+			}
+			parts[2] = parts[2][:loc[0]] + replacement + parts[2][loc[1]:]
+			lines[i] = strings.Join(parts, "|")
+			return strings.Join(lines, "\n"), true
+		}
+		return doc, false
+	}
+	variants := []struct {
+		name      string
+		excluding string
+	}{
+		{name: "slash_separated", excluding: "excluding `401`/`408`/`429`"},
+		{name: "comma_and_separated", excluding: "excluding `401`, `408`, and `429`"},
+		{name: "plain_except_or_separated", excluding: "except 401, 408, or 429"},
+		{name: "target_401_last_comma", excluding: "excluding `408`, `429`, and `401`"},
+	}
+	for _, v := range variants {
+		t.Run(v.name, func(t *testing.T) {
+			reworded, replaced := replaceExcludingClause(baseDoc, v.excluding)
+			require.Truef(t, replaced, "failed to locate excluding clause in %s", troubleshootingDocRelPath)
+			require.Empty(t, troubleshootingOffloadClassificationProblems(troubleshootingDocRelPath, reworded))
+
+			dropped := tsDropStatusFromOffloadExcludingClause(reworded, 401)
+			require.NotEqual(t, reworded, dropped, "dropping 401 from %q must change input", v.excluding)
+			dropProbs := troubleshootingOffloadClassificationProblems(troubleshootingDocRelPath, dropped)
+			tsRequireProblem(t, dropProbs, "permanent offload row's excluding clause must name retryable HTTP 401")
+
+			combined := tsDropStatusFromOffloadExcludingClause(tsInsertIntoPermanentOffloadMeaning(reworded, "`401`"), 401)
+			require.NotEqual(t, reworded, combined, "combined 401 mutation on %q must change input", v.excluding)
+			combProbs := troubleshootingOffloadClassificationProblems(troubleshootingDocRelPath, combined)
+			tsRequireProblem(t, combProbs, "permanent offload row must not classify HTTP 401 as permanent/quarantined")
+			tsRequireProblem(t, combProbs, "permanent offload row's excluding clause must name retryable HTTP 401")
+		})
+	}
+}
+
 // TestTroubleshootingCLIFlagConflicts proves that a documented invocation
-// combining flags the CLI rejects together fails the docs check, in shell
-// blocks and inline code alike, while separate invocations stay independent.
+// combining flags the CLI rejects together fails the docs check in both bare
+// binary and `go run` forms, shell blocks and inline code alike, while
+// separate invocations, unquoted `#` comments, and inactive flag values pass.
 func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 	cliFlags := tsLoadCLIFlags(t)
 	for cmd, pairs := range tsCLIConflictingFlags {
 		for _, pair := range pairs {
-			require.Truef(t, cliFlags[cmd][pair[0]] && cliFlags[cmd][pair[1]], "%s does not define both -%s and -%s", cmd, pair[0], pair[1])
+			spec := cliFlags[cmd]
+			require.Truef(t, spec.allowed[pair[0]] && spec.allowed[pair[1]], "%s does not define both -%s and -%s", cmd, pair[0], pair[1])
+			for _, name := range pair {
+				mode, ok := tsCLIConflictFlagModes[cmd][name]
+				require.Truef(t, ok, "%s conflict flag -%s missing activation mode", cmd, name)
+				if mode == tsFlagBoolTrue {
+					require.Truef(t, spec.bools[name], "%s conflict flag -%s uses tsFlagBoolTrue but is not a bool flag", cmd, name)
+				}
+			}
 		}
 	}
 	conflicts := func(doc string) []string {
 		var out []string
 		for _, p := range troubleshootingCLIFlagProblems(cliFlags, "synthetic.md", doc) {
 			if strings.Contains(p, " combines -") {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	unknowns := func(doc string) []string {
+		var out []string
+		for _, p := range troubleshootingCLIFlagProblems(cliFlags, "synthetic.md", doc) {
+			if strings.Contains(p, " uses unknown flag ") {
 				out = append(out, p)
 			}
 		}
@@ -1496,8 +2426,58 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 			},
 		},
 		{
+			name: "go_run_input_with_bq_source_fails_closed",
+			doc:  "```bash\ngo run ./cmd/bq-quarantine-replay \\\n  -bq-project=my-project \\\n  -bq-dataset=otel \\\n  -input=/tmp/quarantine.jsonl\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-dataset",
+			},
+		},
+		{
+			name: "go_run_main_go_with_build_flags_fails_closed",
+			doc:  "```bash\ngo run -tags=local ./cmd/bq-quarantine-replay/main.go -input=/tmp/quarantine.jsonl -bq-project=my-project -bq-dataset=otel\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-dataset",
+			},
+		},
+		{
+			name: "go_run_space_separated_build_flag_fails_closed",
+			doc:  "```bash\ngo run -tags local ./cmd/bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project -bq-dataset=otel\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-dataset",
+			},
+		},
+		{
+			name: "go_run_chdir_dot_fails_closed",
+			doc:  "```bash\ngo run -C ./cmd/bq-quarantine-replay . -input=/tmp/quarantine.jsonl -bq-project=my-project -bq-dataset=otel\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-dataset",
+			},
+		},
+		{
+			name: "go_run_module_path_with_version_fails_closed",
+			doc:  "```bash\ngo run github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/cmd/bq-quarantine-replay@v0.2.0 -input=/tmp/quarantine.jsonl -bq-project=my-project -bq-dataset=otel\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-dataset",
+			},
+		},
+		{
+			name: "go_run_inline_code_fails_closed",
+			doc:  "Run `go run ./cmd/bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-location=US` offline.\n",
+			want: []string{"synthetic.md:1: bq-quarantine-replay combines -input with -bq-location"},
+		},
+		{
 			name: "input_with_bq_table_only_fails_closed",
 			doc:  "```sh\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-table=otel_quarantine\n```\n",
+			want: []string{"bq-quarantine-replay combines -input with -bq-table"},
+		},
+		{
+			name: "input_with_empty_bq_table_still_fails_closed",
+			doc:  "```sh\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-table=\"\"\n```\n",
 			want: []string{"bq-quarantine-replay combines -input with -bq-table"},
 		},
 		{
@@ -1511,12 +2491,95 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 			want: []string{"bq-quarantine-replay combines -output with -otlp-endpoint"},
 		},
 		{
+			name: "space_separated_output_and_otlp_endpoint_fails_closed",
+			doc:  "```bash\nbq-quarantine-replay -input /tmp/quarantine.jsonl -output /tmp/replayed.jsonl -otlp-endpoint http://localhost:4318\n```\n",
+			want: []string{"bq-quarantine-replay combines -output with -otlp-endpoint"},
+		},
+		{
 			name: "dry_run_with_checkpoint_file_and_otlp_endpoint_fails_closed",
 			doc:  "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -dry-run -checkpoint-file=/tmp/replay.ckpt -otlp-endpoint=http://localhost:4318\n```\n",
 			want: []string{
 				"bq-quarantine-replay combines -dry-run with -otlp-endpoint",
 				"bq-quarantine-replay combines -dry-run with -checkpoint-file",
 			},
+		},
+		{
+			name: "last_value_dry_run_true_after_false_fails_closed",
+			doc:  "```bash\nbq-quarantine-replay -bq-project=my-project -bq-dataset=otel -dry-run=false -dry-run=true -otlp-endpoint=http://localhost:4318\n```\n",
+			want: []string{"bq-quarantine-replay combines -dry-run with -otlp-endpoint"},
+		},
+		{
+			name: "empty_input_value_still_fails_closed",
+			doc:  "```bash\nbq-quarantine-replay -input=\"\" -bq-project=my-project -bq-dataset=otel\n```\n",
+			want: []string{"combines -input with -bq-project", "combines -input with -bq-dataset"},
+		},
+		{
+			name: "empty_output_value_still_conflicts_with_otlp_endpoint",
+			doc:  "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -output=\"\" -otlp-endpoint=http://localhost:4318\n```\n",
+			want: []string{"combines -output with -otlp-endpoint"},
+		},
+		{
+			name: "empty_bq_location_value_still_fails_closed",
+			doc:  "```sh\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-location=\"\"\n```\n",
+			want: []string{"combines -input with -bq-location"},
+		},
+		{
+			name: "unquoted_mid_word_hash_is_not_a_comment",
+			doc:  "```bash\nbq-quarantine-replay -bq-project=my-project -bq-dataset=otel -otlp-endpoint=http://localhost:4318/#frag -dry-run\n```\n",
+			want: []string{"combines -dry-run with -otlp-endpoint"},
+		},
+		{
+			name: "double_quoted_word_start_hash_is_not_a_comment",
+			doc:  "```bash\nbq-quarantine-replay -bq-project=my-project -bq-dataset=otel -checkpoint-file \"/tmp/replay #1.ckpt\" -dry-run\n```\n",
+			want: []string{"combines -dry-run with -checkpoint-file"},
+		},
+		{
+			name: "single_quoted_word_start_hash_is_not_a_comment",
+			doc:  "```bash\nbq-quarantine-replay -bq-project=my-project -bq-dataset=otel -checkpoint-file '/tmp/replay #1.ckpt' -dry-run\n```\n",
+			want: []string{"combines -dry-run with -checkpoint-file"},
+		},
+		{
+			name: "repeated_equals_flag_last_value_wins",
+			doc:  "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl -otlp-endpoint=\"\" -otlp-endpoint=http://localhost:4318\n```\n",
+			want: []string{"combines -output with -otlp-endpoint"},
+		},
+		{
+			name: "space_separated_empty_value_does_not_swallow_next_flag",
+			doc:  "```bash\nbq-quarantine-replay -bq-project=my-project -bq-dataset=otel -checkpoint-file '' -dry-run -otlp-endpoint=http://localhost:4318\n```\n",
+			want: []string{"combines -dry-run with -otlp-endpoint"},
+		},
+		{
+			name: "comment_ending_in_backslash_does_not_continue_line",
+			doc:  "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl  # offline replay \\\nbq-quarantine-replay -bq-project=my-project -bq-dataset=otel -dry-run -otlp-endpoint=http://localhost:4318\n```\n",
+			want: []string{"synthetic.md:3: bq-quarantine-replay combines -dry-run with -otlp-endpoint"},
+		},
+		{
+			name: "unquoted_trailing_comment_is_ignored_in_go_run_form",
+			doc:  "```bash\ngo run ./cmd/bq-quarantine-replay -bq-project=\"$BQ_PROJECT\" -bq-dataset=\"$BQ_DATASET\" -dry-run   # Replace -dry-run with -otlp-endpoint=http://localhost:4318 to replay\n```\n",
+		},
+		{
+			name: "inactive_dry_run_false_does_not_conflict",
+			doc:  "```bash\nbq-quarantine-replay -bq-project=my-project -bq-dataset=otel -dry-run=false -otlp-endpoint=http://localhost:4318 -checkpoint-file=/tmp/replay.ckpt\n```\n",
+		},
+		{
+			name: "last_value_dry_run_false_overrides_earlier_dry_run_true",
+			doc:  "```bash\nbq-quarantine-replay -bq-project=my-project -bq-dataset=otel -dry-run -dry-run=false -otlp-endpoint=http://localhost:4318\n```\n",
+		},
+		{
+			name: "empty_otlp_endpoint_does_not_conflict_with_output_or_dry_run",
+			doc:  "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl -otlp-endpoint=\"\" -dry-run -checkpoint-file=\"\"\n```\n",
+		},
+		{
+			name: "space_separated_empty_otlp_endpoint_overrides_earlier_value",
+			doc:  "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl -otlp-endpoint=http://localhost:4318 -otlp-endpoint ''\n```\n",
+		},
+		{
+			name: "empty_bq_project_and_dataset_do_not_conflict_with_input",
+			doc:  "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=\"\" -bq-dataset=\n```\n",
+		},
+		{
+			name: "double_dash_stops_flag_scanning",
+			doc:  "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl -- -otlp-endpoint=http://localhost:4318\n```\n",
 		},
 		{
 			name: "input_with_output_passes",
@@ -1527,12 +2590,17 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 			doc:  "```bash\nbq-quarantine-replay -bq-project=my-project -bq-dataset=otel -bq-table=otel_quarantine -otlp-endpoint=http://localhost:4318\n```\n",
 		},
 		{
+			name: "go_run_valid_input_invocation_passes",
+			doc:  "```bash\ngo run ./cmd/bq-quarantine-replay \\\n  --input=quarantine.jsonl \\\n  --signal=spans,logs \\\n  --error-code=OVERSIZE_ROW\n```\n",
+		},
+		{
 			name: "separate_invocations_do_not_conflict",
-			doc:  "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl && bq-quarantine-replay -bq-project=my-project -bq-dataset=otel -dry-run\n```\n",
+			doc:  "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl && go run ./cmd/bq-quarantine-replay -bq-project=my-project -bq-dataset=otel -dry-run\n```\n",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			require.Empty(t, unknowns(tc.doc), "unexpected unknown-flag diagnostics")
 			got := conflicts(tc.doc)
 			if len(tc.want) == 0 {
 				require.Empty(t, got)
@@ -1543,4 +2611,15 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("go_run_unknown_flag_fails_closed", func(t *testing.T) {
+		doc := "```bash\ngo run ./cmd/bq-quarantine-replay -bq-project=my-project -bq-dataset=otel -max-rps=200\n```\n"
+		tsRequireProblem(t, unknowns(doc), `bq-quarantine-replay uses unknown flag "-max-rps=200"`)
+	})
+
+	t.Run("unquoted_comment_with_unknown_flag_ignored", func(t *testing.T) {
+		doc := "```bash\ngo run ./cmd/bq-quarantine-replay -bq-project=my-project -bq-dataset=otel -dry-run # -not-a-real-flag\n```\n"
+		require.Empty(t, unknowns(doc))
+		require.Empty(t, conflicts(doc))
+	})
 }
