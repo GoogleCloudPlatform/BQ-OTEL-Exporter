@@ -1796,6 +1796,52 @@ func runFakeCollectorHelperMain(mode string) {
 		tableID = "otel_logs"
 	}
 
+	if collideFile := os.Getenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FILE"); collideFile != "" {
+		f, fErr := os.OpenFile(collideFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if fErr != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "open collide state file: %v\n", fErr)
+			os.Exit(2)
+		}
+		_, _ = fmt.Fprintf(f, "%s|%s|%s\n", hcEndpoint, otlpEndpoint, metricsAddr)
+		_ = f.Close()
+
+		data, rErr := os.ReadFile(collideFile)
+		if rErr != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "read collide state file: %v\n", rErr)
+			os.Exit(2)
+		}
+		lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+		failCount, _ := strconv.Atoi(os.Getenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FAIL_COUNT"))
+		if len(lines) <= failCount {
+			target := os.Getenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_TARGET")
+			switch target {
+			case "cross_line_unrelated":
+				_, _ = fmt.Fprintf(os.Stderr, "2026-12-13T00:00:00.000Z\tinfo\thealthcheckextension\tStarting healthcheck extension\t{\"Endpoint\": %q}\n", hcEndpoint)
+				_, _ = fmt.Fprintln(os.Stderr, "Error: failed to start receivers: listen tcp 127.0.0.1:4317: bind: address already in use")
+				os.Exit(1)
+			case "info_then_nonbind":
+				_, _ = fmt.Fprintf(os.Stderr, "2026-12-13T00:00:00.000Z\tinfo\thealthcheckextension\tStarting healthcheck extension\t{\"Endpoint\": %q}\n", hcEndpoint)
+				_, _ = fmt.Fprintln(os.Stderr, "Error: cannot start pipelines: failed to resolve authenticator")
+				os.Exit(1)
+			}
+			targetAddr := hcEndpoint
+			component := "extensions: failed to bind to address " + hcEndpoint + ":"
+			switch target {
+			case "otlp":
+				targetAddr = otlpEndpoint
+				component = "receivers:"
+			case "metrics":
+				targetAddr = metricsAddr
+				component = "telemetry:"
+			case "unrelated":
+				targetAddr = "127.0.0.1:4317"
+				component = "receivers:"
+			}
+			_, _ = fmt.Fprintf(os.Stderr, "Error: failed to start %s listen tcp %s: bind: address already in use\n", component, targetAddr)
+			os.Exit(1)
+		}
+	}
+
 	if mode == "fail_startup_with_exporter_id" {
 		_, _ = fmt.Fprintf(
 			os.Stderr,
@@ -17796,24 +17842,6 @@ service:
       exporters: [bigquery]
 `)
 
-	otlpLis, otlpAddr, err := reserveLoopbackAddr(t.Context())
-	if err != nil {
-		t.Fatalf("reserve OTLP addr: %v", err)
-	}
-	hcLis, hcAddr, err := reserveLoopbackAddr(t.Context())
-	if err != nil {
-		_ = otlpLis.Close()
-		t.Fatalf("reserve health addr: %v", err)
-	}
-	metricsLis, metricsAddr, err := reserveLoopbackAddr(t.Context())
-	if err != nil {
-		_ = otlpLis.Close()
-		_ = hcLis.Close()
-		t.Fatalf("reserve metrics addr: %v", err)
-	}
-	mHost, mPortStr, _ := net.SplitHostPort(metricsAddr)
-	mPort, _ := strconv.Atoi(mPortStr)
-
 	fakeSrv := bqfake.NewServer(t)
 	fakeSrv.SetDiscardRows(false)
 
@@ -17829,65 +17857,36 @@ service:
 		Duration:     5 * time.Second,
 		CallTimeout:  5 * time.Second,
 	}
-	rewrittenYAML, meta, err := rewriteCollectorLoopbackConfig(rawYAML, cfg, "logs", collectorEndpointOverride{
-		otlpAddr:    otlpAddr,
-		healthAddr:  hcAddr,
-		metricsHost: mHost,
-		metricsPort: mPort,
-		storageRoot: t.TempDir(),
-		useBQFake:   true,
-		fakeGRPCURL: fakeSrv.Addr(),
-		fakeRESTURL: strings.TrimRight(fakeSrv.RESTURL(), "/") + "/bigquery/v2/",
-	})
-	if err != nil {
-		_ = otlpLis.Close()
-		_ = hcLis.Close()
-		_ = metricsLis.Close()
-		t.Fatalf("rewriteCollectorLoopbackConfig: %v", err)
-	}
-	if meta.effectiveLogsLogNameAttr != " event.name " {
-		t.Fatalf("meta.effectiveLogsLogNameAttr = %q, want %q", meta.effectiveLogsLogNameAttr, " event.name ")
-	}
-
-	tmpCfg := filepath.Join(t.TempDir(), "collector-spaced-log-name.yaml")
-	if err := os.WriteFile(tmpCfg, rewrittenYAML, 0o600); err != nil {
-		_ = otlpLis.Close()
-		_ = hcLis.Close()
-		_ = metricsLis.Close()
-		t.Fatalf("write rewritten config: %v", err)
-	}
-	_ = otlpLis.Close()
-	_ = hcLis.Close()
-	_ = metricsLis.Close()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
-	diag := &boundedDiagBuffer{}
-	cmd := exec.CommandContext(ctx, collectorBin, "--config="+tmpCfg)
-	cmd.Stdout = diag
-	cmd.Stderr = diag
-	cmd.Cancel = func() error {
-		stopCollectorProcess(cmd.Process)
-		return nil
+	started, err := startCollectorWithLoopbackRetry(ctx, collectorLaunchSpec{
+		collectorBin:    collectorBin,
+		collectorBinArg: collectorBin,
+		rawYAML:         rawYAML,
+		cfg:             cfg,
+		signal:          "logs",
+		useBQFake:       true,
+		fakeSrv:         fakeSrv,
+		beforeStart: func(meta collectorRewriteMeta) error {
+			if meta.effectiveLogsLogNameAttr != " event.name " {
+				return fmt.Errorf("meta.effectiveLogsLogNameAttr = %q, want %q", meta.effectiveLogsLogNameAttr, " event.name ")
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("startCollectorWithLoopbackRetry: %v", err)
 	}
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start collector: %v", err)
-	}
-	doneCh := make(chan struct{})
-	var cmdWaitErr error
-	go func() {
-		cmdWaitErr = cmd.Wait()
-		close(doneCh)
-	}()
-	defer func() {
-		stopCollectorProcess(cmd.Process)
-		<-doneCh
-	}()
+	defer started.cleanup()
 
-	if err := waitCollectorReady(ctx, doneCh, &cmdWaitErr, diag, hcAddr, meta.healthCheckPath, metricsAddr, otlpAddr, meta.hasHealthCheck); err != nil {
-		t.Fatalf("waitCollectorReady: %v", err)
-	}
+	meta := started.meta
+	otlpAddr := started.otlpAddr
+	metricsAddr := started.metricsAddr
+	doneCh := started.doneCh
+	cmdWaitErr := started.cmdWaitErr
+	diag := started.diag
 
 	fakeSrv.SetTrackUniqueAcked(true)
 	fakeSrv.BeginUniqueAckedPhase(meta.effectiveTable)
@@ -17928,7 +17927,7 @@ service:
 	metricsClientHTTP := &http.Client{Timeout: 2 * time.Second}
 	baseM := collectorMetricsSample{}
 	snapFn := func() int64 { return fakeSrv.TableStatsSnapshotForTable(meta.effectiveTable).UniqueAckedRows }
-	if _, _, dErr := drainCollectorPipelineWithBatchWait(ctx, metricsClientHTTP, metricsAddr, "logs", meta.activeExporterID, baseM, 4, 5*time.Second, doneCh, &cmdWaitErr, diag, 0, snapFn, collectorBatchWaitConfig{}); dErr != nil {
+	if _, _, dErr := drainCollectorPipelineWithBatchWait(ctx, metricsClientHTTP, metricsAddr, "logs", meta.activeExporterID, baseM, 4, 5*time.Second, doneCh, cmdWaitErr, diag, 0, snapFn, collectorBatchWaitConfig{}); dErr != nil {
 		t.Fatalf("drainCollectorPipelineWithBatchWait: %v", dErr)
 	}
 
@@ -80733,4 +80732,443 @@ func TestRepeatedPeriodRunLen(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIsCollectorStartupPortBindErr(t *testing.T) {
+	t.Parallel()
+	reserved := []string{"127.0.0.1:40451", "127.0.0.1:39055", "127.0.0.1:41903"}
+	cases := []struct {
+		name     string
+		err      error
+		reserved []string
+		want     bool
+	}{
+		{
+			name:     "nil_error",
+			err:      nil,
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "unix_health_check_bind_conflict",
+			err:      errors.New("collector exited before becoming ready (exit status 1): Error: failed to start extensions: failed to bind to address 127.0.0.1:40451: listen tcp 127.0.0.1:40451: bind: address already in use"),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "unix_otlp_bind_conflict",
+			err:      errors.New("collector exited before becoming ready (exit status 2): listen otlp: listen tcp 127.0.0.1:39055: bind: address already in use"),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "unix_metrics_ipv6_colon_port_token",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp [::1]:41903: bind: address already in use"),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "windows_wsa_eaddrinuse",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp 127.0.0.1:40451: bind: Only one usage of each socket address (protocol/network address/port) is normally permitted"),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "unrelated_port_does_not_retry",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp 127.0.0.1:4317: bind: address already in use"),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "port_prefix_substring_does_not_match",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp 127.0.0.1:40451: bind: address already in use"),
+			reserved: []string{"127.0.0.1:4045"},
+			want:     false,
+		},
+		{
+			name:     "readiness_timeout_does_not_retry",
+			err:      errors.New("timed out after 20s waiting for collector readiness on 127.0.0.1:39055: listen tcp 127.0.0.1:40451: bind: address already in use"),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "non_bind_startup_failure_does_not_retry",
+			err:      errors.New("collector exited before becoming ready (exit status 1): Error: cannot start pipelines: failed to resolve authenticator"),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "info_endpoint_before_non_bind_error",
+			err:      errors.New("collector exited before becoming ready (exit status 1): 2026-12-13T00:00:00.000Z\tinfo\thealthcheckextension\tStarting healthcheck extension\t{\"Endpoint\": \"127.0.0.1:40451\"}\nError: cannot start pipelines: failed to resolve authenticator"),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "cross_line_info_endpoint_and_unrelated_bind_error",
+			err:      errors.New("collector exited before becoming ready (exit status 1): 2026-12-13T00:00:00.000Z\tinfo\thealthcheckextension\tStarting healthcheck extension\t{\"Endpoint\": \"127.0.0.1:40451\"}\nError: failed to start receivers: listen tcp 127.0.0.1:8888: bind: address already in use"),
+			reserved: reserved,
+			want:     false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := isCollectorStartupPortBindErr(tc.err, tc.reserved); got != tc.want {
+				t.Fatalf("isCollectorStartupPortBindErr(%v, %v) = %v, want %v", tc.err, tc.reserved, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCollectorPortBindRetryInSubprocess(t *testing.T) {
+	baseYAML := `
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+    path: /readyz
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+exporters:
+  bigquery:
+    project: orig-proj
+    dataset: orig_ds
+    location: US
+service:
+  extensions: [health_check]
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+	cfgPath := filepath.Join(t.TempDir(), "retry-collector.yaml")
+	if err := os.WriteFile(cfgPath, []byte(baseYAML), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	readAttempts := func(t *testing.T, stateFile string) []string {
+		t.Helper()
+		raw, err := os.ReadFile(stateFile)
+		if err != nil {
+			t.Fatalf("read collide state file: %v", err)
+		}
+		trimmed := strings.TrimSpace(string(raw))
+		if trimmed == "" {
+			return nil
+		}
+		return strings.Split(trimmed, "\n")
+	}
+
+	targetCol := map[string]int{
+		"health":  0,
+		"otlp":    1,
+		"metrics": 2,
+	}
+
+	for _, target := range []string{"health", "otlp", "metrics"} {
+		t.Run("recovers_transient_"+target+"_bind_conflict", func(t *testing.T) {
+			stateFile := filepath.Join(t.TempDir(), "collide.log")
+			t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FILE", stateFile)
+			t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FAIL_COUNT", "2")
+			t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_TARGET", target)
+
+			bin := configureCollectorHelperEnv(t, "ok")
+			cfg := RunnerConfig{
+				Mode:            ModeCollector,
+				CollectorBin:    bin,
+				CollectorConfig: cfgPath,
+				Signals:         []string{"logs"},
+				Workers:         1,
+				BatchSize:       4,
+				maxBatches:      1,
+				Duration:        5 * time.Second,
+			}
+			if err := cfg.Normalize(); err != nil {
+				t.Fatalf("Normalize: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+
+			res, softErr, hardErr := runCollectorSingleSignal(ctx, cfg, "logs")
+			if hardErr != nil || softErr != nil {
+				t.Fatalf("runCollectorSingleSignal() hardErr=%v softErr=%v, want nil/nil after retry", hardErr, softErr)
+			}
+			if res.DeliveredRows != 4 || !res.UniqueDeliveryVerified {
+				t.Fatalf("res.DeliveredRows=%d res.UniqueDeliveryVerified=%v, want 4/true", res.DeliveredRows, res.UniqueDeliveryVerified)
+			}
+			attempts := readAttempts(t, stateFile)
+			if len(attempts) != 3 {
+				t.Fatalf("attempt count = %d, want 3 (2 bind failures + 1 success): %v", len(attempts), attempts)
+			}
+			colIdx := targetCol[target]
+			distinctAddrs := make(map[string]struct{}, len(attempts))
+			for i, line := range attempts {
+				parts := strings.Split(line, "|")
+				if len(parts) != 3 {
+					t.Fatalf("attempt[%d] = %q, want 3 pipe-separated endpoints", i, line)
+				}
+				distinctAddrs[parts[colIdx]] = struct{}{}
+			}
+			// The kernel can hand back a just-released port, so one repeat is
+			// legitimate; the same endpoint on every attempt means retries are
+			// not re-reserving ports.
+			if len(distinctAddrs) == 1 {
+				t.Fatalf("all %d attempts used the same %s endpoint, want a fresh reservation per retry (attempts=%v)", len(attempts), target, attempts)
+			}
+		})
+	}
+
+	t.Run("recovers_in_startCollectorWithLoopbackRetry_direct", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "collide-direct.log")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FILE", stateFile)
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FAIL_COUNT", "1")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_TARGET", "health")
+
+		scratchTmp := t.TempDir()
+		t.Setenv("TMPDIR", scratchTmp)
+		t.Setenv("TMP", scratchTmp)
+		t.Setenv("TEMP", scratchTmp)
+
+		bin := configureCollectorHelperEnv(t, "ok")
+		fakeSrv := bqfake.NewServer(t)
+		cfg := RunnerConfig{
+			Mode:         ModeCollector,
+			CollectorBin: bin,
+			ProjectID:    "bench-project",
+			DatasetID:    "otel_bench",
+			Location:     "US",
+			Signals:      []string{"logs"},
+			Workers:      1,
+			BatchSize:    4,
+			Duration:     5 * time.Second,
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+
+		var beforeCalls int
+		started, err := startCollectorWithLoopbackRetry(ctx, collectorLaunchSpec{
+			collectorBin:    bin,
+			collectorBinArg: bin,
+			rawYAML:         []byte(baseYAML),
+			cfg:             cfg,
+			signal:          "logs",
+			useBQFake:       true,
+			fakeSrv:         fakeSrv,
+			beforeStart: func(collectorRewriteMeta) error {
+				beforeCalls++
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("startCollectorWithLoopbackRetry() err = %v, want nil", err)
+		}
+
+		entriesWhileRunning, err := os.ReadDir(scratchTmp)
+		if err != nil {
+			started.cleanup()
+			t.Fatalf("os.ReadDir(%q) = %v, want nil", scratchTmp, err)
+		}
+		var activeCfgs, activeDirs int
+		for _, ent := range entriesWhileRunning {
+			switch {
+			case strings.HasPrefix(ent.Name(), "bq-otel-collector-") && strings.HasSuffix(ent.Name(), ".yaml"):
+				activeCfgs++
+			case strings.HasPrefix(ent.Name(), "bq-otel-collector-storage-") && ent.IsDir():
+				activeDirs++
+			}
+		}
+		if activeCfgs != 1 || activeDirs != 1 {
+			started.cleanup()
+			t.Fatalf("active temp configs=%d storageDirs=%d while running, want 1/1 (failed attempt artifacts must be cleaned before retry)", activeCfgs, activeDirs)
+		}
+
+		started.cleanup()
+		entriesAfterCleanup, err := os.ReadDir(scratchTmp)
+		if err != nil {
+			t.Fatalf("os.ReadDir(%q) after cleanup = %v, want nil", scratchTmp, err)
+		}
+		if len(entriesAfterCleanup) != 0 {
+			t.Fatalf("remaining temp entries after cleanup = %d, want 0", len(entriesAfterCleanup))
+		}
+
+		if beforeCalls != 1 {
+			t.Fatalf("beforeStart calls = %d, want 1", beforeCalls)
+		}
+		attempts := readAttempts(t, stateFile)
+		if len(attempts) != 2 {
+			t.Fatalf("attempt count = %d, want 2: %v", len(attempts), attempts)
+		}
+		if attempts[0] == attempts[1] {
+			t.Fatalf("retry attempts reused identical endpoints %q, want fresh reserved ports", attempts[0])
+		}
+		if strings.Contains(started.diag.String(), "address already in use") {
+			t.Fatalf("successful retry diag = %q, want attempt 1 bind error excluded", started.diag.String())
+		}
+	})
+
+	t.Run("fails_after_max_attempts_on_persistent_bind_conflict", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "collide-exhaust.log")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FILE", stateFile)
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FAIL_COUNT", "10")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_TARGET", "health")
+
+		bin := configureCollectorHelperEnv(t, "ok")
+		cfg := RunnerConfig{
+			Mode:            ModeCollector,
+			CollectorBin:    bin,
+			CollectorConfig: cfgPath,
+			Signals:         []string{"logs"},
+			Workers:         1,
+			BatchSize:       4,
+			maxBatches:      1,
+			Duration:        5 * time.Second,
+		}
+		if err := cfg.Normalize(); err != nil {
+			t.Fatalf("Normalize: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+
+		_, _, hardErr := runCollectorSingleSignal(ctx, cfg, "logs")
+		if hardErr == nil || !strings.Contains(hardErr.Error(), "address already in use") {
+			t.Fatalf("runCollectorSingleSignal() hardErr = %v, want error containing %q", hardErr, "address already in use")
+		}
+		attempts := readAttempts(t, stateFile)
+		if len(attempts) != collectorPortBindMaxAttempts {
+			t.Fatalf("attempt count = %d, want %d", len(attempts), collectorPortBindMaxAttempts)
+		}
+	})
+
+	t.Run("does_not_retry_unrelated_port_bind_conflict", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "collide-unrelated.log")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FILE", stateFile)
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FAIL_COUNT", "1")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_TARGET", "unrelated")
+
+		bin := configureCollectorHelperEnv(t, "ok")
+		cfg := RunnerConfig{
+			Mode:            ModeCollector,
+			CollectorBin:    bin,
+			CollectorConfig: cfgPath,
+			Signals:         []string{"logs"},
+			Workers:         1,
+			BatchSize:       4,
+			maxBatches:      1,
+			Duration:        5 * time.Second,
+		}
+		if err := cfg.Normalize(); err != nil {
+			t.Fatalf("Normalize: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+
+		_, _, hardErr := runCollectorSingleSignal(ctx, cfg, "logs")
+		if hardErr == nil || !strings.Contains(hardErr.Error(), "127.0.0.1:4317") {
+			t.Fatalf("runCollectorSingleSignal() hardErr = %v, want immediate failure containing %q", hardErr, "127.0.0.1:4317")
+		}
+		attempts := readAttempts(t, stateFile)
+		if len(attempts) != 1 {
+			t.Fatalf("attempt count = %d, want 1 (must not retry unrelated port)", len(attempts))
+		}
+	})
+
+	t.Run("does_not_retry_cross_line_info_endpoint_and_unrelated_bind", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "collide-cross-line.log")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FILE", stateFile)
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FAIL_COUNT", "1")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_TARGET", "cross_line_unrelated")
+
+		bin := configureCollectorHelperEnv(t, "ok")
+		cfg := RunnerConfig{
+			Mode:            ModeCollector,
+			CollectorBin:    bin,
+			CollectorConfig: cfgPath,
+			Signals:         []string{"logs"},
+			Workers:         1,
+			BatchSize:       4,
+			maxBatches:      1,
+			Duration:        5 * time.Second,
+		}
+		if err := cfg.Normalize(); err != nil {
+			t.Fatalf("Normalize: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+
+		_, _, hardErr := runCollectorSingleSignal(ctx, cfg, "logs")
+		if hardErr == nil || !strings.Contains(hardErr.Error(), "127.0.0.1:4317") {
+			t.Fatalf("runCollectorSingleSignal() hardErr = %v, want immediate failure containing %q", hardErr, "127.0.0.1:4317")
+		}
+		attempts := readAttempts(t, stateFile)
+		if len(attempts) != 1 {
+			t.Fatalf("attempt count = %d, want 1 (must not match reserved endpoint across lines)", len(attempts))
+		}
+	})
+
+	t.Run("does_not_retry_info_endpoint_before_non_bind_failure", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "collide-info-nonbind.log")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FILE", stateFile)
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FAIL_COUNT", "1")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_TARGET", "info_then_nonbind")
+
+		bin := configureCollectorHelperEnv(t, "ok")
+		cfg := RunnerConfig{
+			Mode:            ModeCollector,
+			CollectorBin:    bin,
+			CollectorConfig: cfgPath,
+			Signals:         []string{"logs"},
+			Workers:         1,
+			BatchSize:       4,
+			maxBatches:      1,
+			Duration:        5 * time.Second,
+		}
+		if err := cfg.Normalize(); err != nil {
+			t.Fatalf("Normalize: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+
+		_, _, hardErr := runCollectorSingleSignal(ctx, cfg, "logs")
+		if hardErr == nil {
+			t.Fatal("runCollectorSingleSignal() hardErr = nil, want non-bind startup error")
+		}
+		attempts := readAttempts(t, stateFile)
+		if len(attempts) != 1 {
+			t.Fatalf("attempt count = %d, want 1 (must not retry non-bind failure even when reserved endpoint appears in info logs)", len(attempts))
+		}
+	})
+
+	t.Run("does_not_retry_non_bind_startup_failure", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "collide-nonbind.log")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FILE", stateFile)
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FAIL_COUNT", "0")
+
+		bin := configureCollectorHelperEnv(t, "fail_startup_with_exporter_id")
+		cfg := RunnerConfig{
+			Mode:            ModeCollector,
+			CollectorBin:    bin,
+			CollectorConfig: cfgPath,
+			Signals:         []string{"logs"},
+			Workers:         1,
+			BatchSize:       4,
+			maxBatches:      1,
+			Duration:        5 * time.Second,
+		}
+		if err := cfg.Normalize(); err != nil {
+			t.Fatalf("Normalize: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+
+		_, _, hardErr := runCollectorSingleSignal(ctx, cfg, "logs")
+		if hardErr == nil {
+			t.Fatal("runCollectorSingleSignal() hardErr = nil, want non-bind startup error")
+		}
+		attempts := readAttempts(t, stateFile)
+		if len(attempts) != 1 {
+			t.Fatalf("attempt count = %d, want 1 (must not retry non-bind failure)", len(attempts))
+		}
+	})
 }
