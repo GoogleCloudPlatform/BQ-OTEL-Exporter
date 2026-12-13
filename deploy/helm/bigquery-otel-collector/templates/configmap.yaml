@@ -18,6 +18,7 @@ persistentQueue.mountPath is read through .Values only behind the guard below.
 {{- $quarantine := .Values.quarantine | default dict -}}
 {{- $redaction := .Values.redaction | default dict -}}
 {{- $healthCheck := .Values.healthCheck | default dict -}}
+{{- $healthEnabled := eq (include "bigquery-otel-collector.healthCheckEnabled" .) "true" -}}
 {{- $metricsEnabled := eq (include "bigquery-otel-collector.metricsEnabled" .) "true" -}}
 {{- $metricsPort := include "bigquery-otel-collector.metricsPort" . -}}
 {{- $write := .Values.write | default dict -}}
@@ -367,7 +368,7 @@ data:
           {{- end }}
 
     {{- /* The mountPath guard at the top fails the render before a directory below can read a missing persistentQueue. */}}
-    {{- if $healthCheck.enabled }}
+    {{- if $healthEnabled }}
     extensions:
       {{- if or $persistentQueue.enabled $persistence.enabled }}
       file_storage:
@@ -395,7 +396,7 @@ data:
 
     service:
       extensions:
-        {{- if $healthCheck.enabled }}
+        {{- if $healthEnabled }}
         - health_check
         {{- end }}
         {{- if or $persistentQueue.enabled $persistence.enabled }}
