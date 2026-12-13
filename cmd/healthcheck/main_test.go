@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -914,6 +915,7 @@ type boundaryDeadlineContext struct {
 	baseCancel context.CancelFunc
 	deadline   time.Time
 	armed      atomic.Bool
+	skipDone   atomic.Int32
 	onArmed    func()
 	once       sync.Once
 	mu         sync.Mutex
@@ -936,7 +938,7 @@ func (c *boundaryDeadlineContext) Deadline() (time.Time, bool) {
 }
 
 func (c *boundaryDeadlineContext) Done() <-chan struct{} {
-	if c.armed.CompareAndSwap(true, false) && c.onArmed != nil {
+	if c.armed.Load() && c.skipDone.Add(-1) < 0 && c.armed.CompareAndSwap(true, false) && c.onArmed != nil {
 		c.onArmed()
 	}
 	return c.Context.Done()
@@ -1208,6 +1210,11 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 	})
 
 	t.Run("parent_cancel_without_deadline_propagates_to_inner_dial", func(t *testing.T) {
+		// Pins both sides of withDialDeadline in probeWithOptions: http.Transport
+		// strips the request deadline from DialContext, so observing a bounded
+		// probe deadline in dialFn proves withDialDeadline is active, while prompt
+		// context.Canceled proves it preserves parent cancellation instead of
+		// detaching onto context.Background().
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		}))
@@ -1226,9 +1233,19 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 			},
 		}
 
+		type dialDeadlineInfo struct {
+			deadline time.Time
+			ok       bool
+		}
+		dialDeadline := make(chan dialDeadlineInfo, 1)
 		dialStarted := make(chan struct{}, 1)
 		dialDone := make(chan error, 1)
 		dialFn := func(ctx context.Context, _, _ string) (net.Conn, error) {
+			d, ok := ctx.Deadline()
+			select {
+			case dialDeadline <- dialDeadlineInfo{deadline: d, ok: ok}:
+			default:
+			}
 			select {
 			case dialStarted <- struct{}{}:
 			default:
@@ -1255,22 +1272,35 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 			}
 		}()
 
+		const probeTimeout = 5 * time.Second
 		start := time.Now()
 		err = probeWithOptions(parent, probeOptions{
 			target:   localhostURL,
-			timeout:  5 * time.Second,
+			timeout:  probeTimeout,
 			insecure: true,
 			resolver: res,
 			dialFn:   dialFn,
 		})
+		end := time.Now()
 		cancelParent()
 		<-cancelDone
-		elapsed := time.Since(start)
+		elapsed := end.Sub(start)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("probeWithOptions(parent canceled) = %v, want context.Canceled", err)
 		}
 		if elapsed >= time.Second {
 			t.Fatalf("probeWithOptions(parent canceled) took %v, want prompt cancellation", elapsed)
+		}
+		select {
+		case got := <-dialDeadline:
+			if !got.ok {
+				t.Fatal("inner dial ctx.Deadline() missing, want probe deadline propagated by withDialDeadline")
+			}
+			if got.deadline.Before(start.Add(probeTimeout)) || got.deadline.After(end.Add(probeTimeout)) {
+				t.Fatalf("inner dial deadline = %v, want within [%v, %v]", got.deadline, start.Add(probeTimeout), end.Add(probeTimeout))
+			}
+		case <-time.After(time.Second):
+			t.Fatal("inner dial did not report deadline")
 		}
 		select {
 		case innerErr := <-dialDone:
@@ -1589,6 +1619,12 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 		stalledExited := make(chan struct{}, 1)
 		winConn := newTrackingConn()
 
+		// Behavioral regression check pinning errCh stagger timer re-arming
+		// (resetTimer in dialVerifiedAddrs; removing it fails the gap check
+		// below), rather than withDialDeadline or the deadline-boundary guard
+		// (which are pinned by short_timeout_through_http_transport_scales_stagger_and_succeeds,
+		// parent_cancel_without_deadline_propagates_to_inner_dial, and
+		// winner_arriving_as_deadline_expires_is_preserved).
 		// With 1.2s timeout and 3 addresses, stagger is capped at
 		// defaultDialFallbackDelay (150ms). Delaying the 1st refusal by 90ms
 		// (0.6x stagger) distinguishes a re-armed timer (2nd->3rd gap ~150ms)
@@ -1704,24 +1740,82 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 	})
 
 	t.Run("winner_arriving_as_context_canceled_does_not_leak", func(t *testing.T) {
-		canceledCount := 0
 		for iter := range 32 {
-			gotDialCtx := make(chan context.Context, 1)
+			gotWinnerCtx := make(chan context.Context, 1)
 			releaseWinner := make(chan struct{})
+			releaseErr := make(chan struct{})
+			errReturning := make(chan struct{})
+			firstDone := make(chan struct{})
+			winConn := newTrackingConn()
+
+			var ctx *boundaryDeadlineContext
+			ctx = newBoundaryDeadlineContext(time.Now().Add(4*time.Millisecond), func() {
+				dialCtx := <-gotWinnerCtx
+				close(releaseWinner)
+				<-dialCtx.Done()
+				close(releaseErr)
+				<-errReturning
+				runtime.Gosched()
+				ctx.expire(context.Canceled)
+			})
+			ctx.skipDone.Store(1)
+
+			dialFn := func(dialCtx context.Context, _, addr string) (net.Conn, error) {
+				if addr == "[::1]:8443" {
+					defer close(firstDone)
+					<-releaseErr
+					close(errReturning)
+					return nil, errors.New("sibling failure")
+				}
+				gotWinnerCtx <- dialCtx
+				<-releaseWinner
+				return winConn, nil
+			}
+
+			conn, err := dialVerifiedAddrs(ctx, dialFn, "tcp", []string{"::1", "127.0.0.1"}, "8443")
+			ctx.baseCancel()
+			<-firstDone
+			if conn != nil {
+				_ = conn.Close()
+				t.Fatalf("iter %d: returned non-nil conn with err=%v, want nil on context.Canceled", iter, err)
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("iter %d: error = %v, want context.Canceled", iter, err)
+			}
+			select {
+			case <-winConn.closedCh:
+			case <-time.After(time.Second):
+				t.Fatalf("iter %d: winning connection leaked when parent canceled", iter)
+			}
+			if !winConn.closed.Load() {
+				t.Fatalf("iter %d: winConn.closed = false, want true", iter)
+			}
+		}
+	})
+
+	t.Run("late_winner_after_parent_cancel_is_closed_and_returns_canceled", func(t *testing.T) {
+		// Force parent cancellation BEFORE the winning dial publishes, covering
+		// both synchronous close via winCh/ctx.Done() and asynchronous close
+		// inside launch when ctx.Done() wins the race first.
+		for iter := range 32 {
+			gotWinnerCtx := make(chan context.Context, 1)
+			releaseWinner := make(chan struct{})
+			winnerReturning := make(chan struct{})
 			winConn := newTrackingConn()
 
 			var ctx *boundaryDeadlineContext
 			ctx = newBoundaryDeadlineContext(time.Now().Add(time.Second), func() {
-				dialCtx := <-gotDialCtx
-				close(releaseWinner)
-				<-dialCtx.Done()
+				<-gotWinnerCtx
 				ctx.expire(context.Canceled)
+				close(releaseWinner)
+				<-winnerReturning
 			})
 
 			dialFn := func(dialCtx context.Context, _, addr string) (net.Conn, error) {
 				if addr == "[::1]:8443" {
-					gotDialCtx <- dialCtx
+					gotWinnerCtx <- dialCtx
 					<-releaseWinner
+					close(winnerReturning)
 					return winConn, nil
 				}
 				<-dialCtx.Done()
@@ -1730,33 +1824,21 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 
 			conn, err := dialVerifiedAddrs(ctx, dialFn, "tcp", []string{"::1", "127.0.0.1"}, "8443")
 			ctx.baseCancel()
-			if err != nil {
-				canceledCount++
-				if conn != nil {
-					_ = conn.Close()
-					t.Fatalf("iter %d: returned non-nil conn with error %v", iter, err)
-				}
-				if !errors.Is(err, context.Canceled) {
-					t.Fatalf("iter %d: error = %v, want context.Canceled", iter, err)
-				}
-				if !winConn.closed.Load() {
-					t.Fatalf("iter %d: winning connection leaked when context.Canceled returned", iter)
-				}
-			} else {
-				if conn != winConn {
-					if conn != nil {
-						_ = conn.Close()
-					}
-					t.Fatalf("iter %d: returned unexpected conn", iter)
-				}
-				if winConn.closed.Load() {
-					t.Fatalf("iter %d: returned closed winning conn", iter)
-				}
+			if conn != nil {
 				_ = conn.Close()
+				t.Fatalf("iter %d: returned non-nil conn with err=%v, want nil after parent cancel", iter, err)
 			}
-		}
-		if canceledCount == 0 {
-			t.Fatal("expected at least one cancellation-boundary select pick across 32 iterations")
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("iter %d: error = %v, want context.Canceled", iter, err)
+			}
+			select {
+			case <-winConn.closedCh:
+			case <-time.After(time.Second):
+				t.Fatalf("iter %d: late winning connection leaked after parent cancel", iter)
+			}
+			if !winConn.closed.Load() {
+				t.Fatalf("iter %d: winConn.closed = false, want true", iter)
+			}
 		}
 	})
 
