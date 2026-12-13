@@ -53,15 +53,25 @@ func MetricRows(md pmetric.Metrics, opts Options) ([]Row, []Rejection) {
 
 	for _, rm := range md.ResourceMetrics().All() {
 		resource := rm.Resource()
-		res := encodeBag(resource.Attributes(), resource.DroppedAttributesCount())
+		resTooDeep := opts.Limits.exceedsMaxDepthMap(resource.Attributes())
+		var res encodedBag
+		if !resTooDeep {
+			res = encodeBag(resource.Attributes(), resource.DroppedAttributesCount())
+		}
 		svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
 
 		for _, sm := range rm.ScopeMetrics().All() {
 			scope := sm.Scope()
-			sc := encodedScope{
-				name:    sanitize(scope.Name()),
-				version: sanitize(scope.Version()),
-				bag:     encodeBag(scope.Attributes(), scope.DroppedAttributesCount()),
+			scopeTooDeep := resTooDeep || opts.Limits.exceedsMaxDepthMap(scope.Attributes())
+			var sc encodedScope
+			var originDigest [32]byte
+			if !scopeTooDeep {
+				sc = encodedScope{
+					name:    sanitize(scope.Name()),
+					version: sanitize(scope.Version()),
+					bag:     encodeBag(scope.Attributes(), scope.DroppedAttributesCount()),
+				}
+				originDigest = hashOriginV1(v1Hash, resource, rm.SchemaUrl(), scope, sm.SchemaUrl(), opts.onSHA256)
 			}
 			origin := metricOrigin{
 				res:            res,
@@ -69,10 +79,15 @@ func MetricRows(md pmetric.Metrics, opts Options) ([]Row, []Rejection) {
 				scope:          sc,
 				scopeSchemaURL: sm.SchemaUrl(),
 				svc:            svc,
-				v1Digest:       hashOriginV1(v1Hash, resource, rm.SchemaUrl(), scope, sm.SchemaUrl(), opts.onSHA256),
+				v1Digest:       originDigest,
 			}
 
 			for _, m := range sm.Metrics().All() {
+				metaTooDeep := scopeTooDeep || opts.Limits.exceedsMaxDepthMap(m.Metadata())
+				var metaJSON string
+				if !metaTooDeep {
+					metaJSON = otlpjson.EncodePlainMap(m.Metadata())
+				}
 				desc := metricDescriptor{
 					name:    sanitize(m.Name()),
 					rawName: m.Name(),
@@ -80,7 +95,7 @@ func MetricRows(md pmetric.Metrics, opts Options) ([]Row, []Rejection) {
 					rawDesc: m.Description(),
 					unit:    sanitize(m.Unit()),
 					rawUnit: m.Unit(),
-					meta:    otlpjson.EncodePlainMap(m.Metadata()),
+					meta:    metaJSON,
 					hasMeta: m.Metadata().Len() > 0,
 					rawMeta: m.Metadata(),
 				}
@@ -858,8 +873,15 @@ func PreserveMetricOrdinalPeersForContract(
 		for _, sm := range rm.ScopeMetrics().All() {
 			scope := sm.Scope()
 			origin := metricOrigin{
-				svc:      svc,
-				v1Digest: hashOriginV1(h, resource, rm.SchemaUrl(), scope, sm.SchemaUrl(), nil),
+				svc: svc,
+			}
+			hasOrigin := false
+			ensureOrigin := func() metricOrigin {
+				if !hasOrigin {
+					origin.v1Digest = hashOriginV1(h, resource, rm.SchemaUrl(), scope, sm.SchemaUrl(), nil)
+					hasOrigin = true
+				}
+				return origin
 			}
 
 			for _, m := range sm.Metrics().All() {
@@ -880,7 +902,7 @@ func PreserveMetricOrdinalPeersForContract(
 						if !candidate[idx] && !retryable[idx] {
 							continue
 						}
-						group := hashMetricPointV1(h, dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, origin, func(hh hash.Hash) {
+						group := hashMetricPointV1(h, dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, ensureOrigin(), func(hh hash.Hash) {
 							writeHashNumberValueV1(hh, dp)
 						}, 0)
 						members = append(members, member{idx: idx, group: group})
@@ -899,7 +921,7 @@ func PreserveMetricOrdinalPeersForContract(
 						if !candidate[idx] && !retryable[idx] {
 							continue
 						}
-						group := hashMetricPointV1(h, dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, origin, func(hh hash.Hash) {
+						group := hashMetricPointV1(h, dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, ensureOrigin(), func(hh hash.Hash) {
 							writeHashNumberValueV1(hh, dp)
 						}, 0)
 						members = append(members, member{idx: idx, group: group})
@@ -916,7 +938,7 @@ func PreserveMetricOrdinalPeersForContract(
 						if !candidate[idx] && !retryable[idx] {
 							continue
 						}
-						group := hashMetricPointV1(h, dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, origin, func(hh hash.Hash) {
+						group := hashMetricPointV1(h, dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, ensureOrigin(), func(hh hash.Hash) {
 							writeHashHistogramValueV1(hh, dp)
 						}, 0)
 						members = append(members, member{idx: idx, group: group})
@@ -933,7 +955,7 @@ func PreserveMetricOrdinalPeersForContract(
 						if !candidate[idx] && !retryable[idx] {
 							continue
 						}
-						group := hashMetricPointV1(h, dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, origin, func(hh hash.Hash) {
+						group := hashMetricPointV1(h, dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, ensureOrigin(), func(hh hash.Hash) {
 							writeHashExpHistogramValueV1(hh, dp)
 						}, 0)
 						members = append(members, member{idx: idx, group: group})
@@ -949,7 +971,7 @@ func PreserveMetricOrdinalPeersForContract(
 						if !candidate[idx] && !retryable[idx] {
 							continue
 						}
-						group := hashMetricPointV1(h, dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), pmetric.NewExemplarSlice(), desc, origin, func(hh hash.Hash) {
+						group := hashMetricPointV1(h, dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), pmetric.NewExemplarSlice(), desc, ensureOrigin(), func(hh hash.Hash) {
 							writeHashSummaryValueV1(hh, dp)
 						}, 0)
 						members = append(members, member{idx: idx, group: group})
