@@ -87,13 +87,14 @@ func (c *contentOffloader) OffloadLog(_ context.Context, lr plog.LogRecord, res 
 	return refs, nil
 }
 
-func testRedactor(t *testing.T, logBody bool) *redact.Redactor {
+func testRedactor(t *testing.T, logBody bool, maxNestingDepth int) *redact.Redactor {
 	t.Helper()
 	r, err := redact.New(redact.Config{
 		BlockedKeys:          redact.DefaultBlockedKeys(),
 		BlockedValuePatterns: []string{`sk-live-[0-9a-f]+`},
 		MaskReplacement:      redactedMark,
 		RedactLogBody:        logBody,
+		MaxNestingDepth:      maxNestingDepth,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -179,7 +180,7 @@ func TestRedactionRunsBeforeOffloadAndFingerprint(t *testing.T) {
 		off := newContentOffloader()
 		opts := testOpts()
 		opts.PayloadOffloader = off
-		opts.Redactor = testRedactor(t, false)
+		opts.Redactor = testRedactor(t, false, opts.Limits.MaxNestingDepth)
 
 		rows, rejects := SpanRows(td, opts)
 		if len(rows) != 1 || len(rejects) != 0 {
@@ -229,7 +230,7 @@ func TestRedactionRunsBeforeOffloadAndFingerprint(t *testing.T) {
 		if _, rejects := SpanRows(td, opts); len(rejects) != 1 || rejects[0].Reason != ReasonValueSize {
 			t.Fatalf("without redaction the span must be rejected for value_size, got %+v", rejects)
 		}
-		opts.Redactor = testRedactor(t, false)
+		opts.Redactor = testRedactor(t, false, opts.Limits.MaxNestingDepth)
 		rows, rejects := SpanRows(td, opts)
 		if len(rows) != 1 || len(rejects) != 0 {
 			t.Fatalf("with redaction before limits the span must pass: rows=%d rejects=%+v", len(rows), rejects)
@@ -257,7 +258,7 @@ func TestRedactionRunsBeforeOffloadAndFingerprint(t *testing.T) {
 		opts := testOpts()
 		plain, _ := LogRows(build(), opts)
 
-		opts.Redactor = testRedactor(t, true)
+		opts.Redactor = testRedactor(t, true, opts.Limits.MaxNestingDepth)
 		rows, rejects := LogRows(ld, opts)
 		if len(rows) != 1 || len(rejects) != 0 {
 			t.Fatalf("rows=%d rejects=%+v", len(rows), rejects)
@@ -301,7 +302,7 @@ func TestRedactionRunsBeforeOffloadAndFingerprint(t *testing.T) {
 		off := newContentOffloader()
 		opts := testOpts()
 		opts.PayloadOffloader = off
-		opts.Redactor = testRedactor(t, true)
+		opts.Redactor = testRedactor(t, true, opts.Limits.MaxNestingDepth)
 		rows, rejects := LogRows(ld, opts)
 		if len(rows) != 1 || len(rejects) != 0 {
 			t.Fatalf("rows=%d rejects=%+v", len(rows), rejects)
@@ -333,7 +334,7 @@ func TestRedactionRunsBeforeOffloadAndFingerprint(t *testing.T) {
 		plain, _ := MetricRows(build(), testOpts())
 
 		opts := testOpts()
-		opts.Redactor = testRedactor(t, false)
+		opts.Redactor = testRedactor(t, false, opts.Limits.MaxNestingDepth)
 		rows, rejects := MetricRows(md, opts)
 		if len(rows) != 1 || len(rejects) != 0 {
 			t.Fatalf("rows=%d rejects=%+v", len(rows), rejects)
@@ -360,7 +361,7 @@ func TestRedactionRunsBeforeOffloadAndFingerprint(t *testing.T) {
 
 	t.Run("quarantine: raw_payload and raw_attributes are redacted for all three signals", func(t *testing.T) {
 		opts := quarantineOpts()
-		opts.Redactor = testRedactor(t, true)
+		opts.Redactor = testRedactor(t, true, opts.Limits.MaxNestingDepth)
 
 		// Spans: an invalid trace ID forces rejection.
 		td := ptrace.NewTraces()
@@ -433,7 +434,7 @@ func TestRedactionRunsBeforeOffloadAndFingerprint(t *testing.T) {
 
 	t.Run("quarantine: the offloaded payload is the redacted one", func(t *testing.T) {
 		opts := quarantineOpts()
-		opts.Redactor = testRedactor(t, false)
+		opts.Redactor = testRedactor(t, false, opts.Limits.MaxNestingDepth)
 		var uploaded []byte
 		opts.QuarantinePayloadOffloader = func(_ context.Context, _ string, payload []byte) ObjectRef {
 			uploaded = append([]byte(nil), payload...)
@@ -573,11 +574,13 @@ func otlpPayloadMaxAnyValueDepth(t *testing.T, rawPayload string) int {
 	walk = func(node any) {
 		switch x := node.(type) {
 		case map[string]any:
-			if attrs, ok := x["attributes"].([]any); ok {
-				for _, item := range attrs {
-					if kv, ok := item.(map[string]any); ok {
-						if d := otlpAnyValueJSONDepth(kv["value"]); d > maxDepth {
-							maxDepth = d
+			for _, bagKey := range []string{"attributes", "filteredAttributes", "metadata"} {
+				if attrs, ok := x[bagKey].([]any); ok {
+					for _, item := range attrs {
+						if kv, ok := item.(map[string]any); ok {
+							if d := otlpAnyValueJSONDepth(kv["value"]); d > maxDepth {
+								maxDepth = d
+							}
 						}
 					}
 				}
@@ -588,7 +591,7 @@ func otlpPayloadMaxAnyValueDepth(t *testing.T, rawPayload string) int {
 				}
 			}
 			for k, child := range x {
-				if k == "attributes" || k == "body" {
+				if k == "attributes" || k == "filteredAttributes" || k == "metadata" || k == "body" {
 					continue
 				}
 				walk(child)
@@ -652,7 +655,7 @@ func TestRedactionMaxNestingDepthParityAndRejection(t *testing.T) {
 			buildDeepValueForTest(sp.Attributes().PutEmpty("deep"), deepDepth, shape, unpatternedDeepLeaf)
 
 			opts := testOpts()
-			opts.Redactor = testRedactor(t, true)
+			opts.Redactor = testRedactor(t, true, opts.Limits.MaxNestingDepth)
 			rows, rejects := SpanRows(td, opts)
 			if len(rows) != 0 || len(rejects) != 1 || rejects[0].Reason != ReasonNestingDepth {
 				t.Fatalf("SpanRows = (rows=%d, rejects=%+v), want 1 ReasonNestingDepth rejection", len(rows), rejects)
@@ -675,7 +678,7 @@ func TestRedactionMaxNestingDepthParityAndRejection(t *testing.T) {
 			buildDeepValueForTest(lr.Attributes().PutEmpty("deep"), deepDepth, shape, unpatternedDeepLeaf)
 
 			opts := testOpts()
-			opts.Redactor = testRedactor(t, false)
+			opts.Redactor = testRedactor(t, false, opts.Limits.MaxNestingDepth)
 			rows, rejects := LogRows(ld, opts)
 			if len(rows) != 0 || len(rejects) != 1 || rejects[0].Reason != ReasonNestingDepth {
 				t.Fatalf("LogRows = (rows=%d, rejects=%+v), want 1 ReasonNestingDepth rejection", len(rows), rejects)
@@ -697,7 +700,7 @@ func TestRedactionMaxNestingDepthParityAndRejection(t *testing.T) {
 			buildDeepValueForTest(lr.Body(), deepDepth, shape, unpatternedDeepLeaf)
 
 			opts := testOpts()
-			opts.Redactor = testRedactor(t, true)
+			opts.Redactor = testRedactor(t, true, opts.Limits.MaxNestingDepth)
 			rows, rejects := LogRows(ld, opts)
 			if len(rows) != 0 || len(rejects) != 1 || rejects[0].Reason != ReasonNestingDepth {
 				t.Fatalf("LogRows = (rows=%d, rejects=%+v), want 1 ReasonNestingDepth rejection", len(rows), rejects)
@@ -719,7 +722,7 @@ func TestRedactionMaxNestingDepthParityAndRejection(t *testing.T) {
 			buildDeepValueForTest(lr.Body(), deepDepth, shape, unpatternedDeepLeaf)
 
 			opts := testOpts()
-			opts.Redactor = testRedactor(t, false)
+			opts.Redactor = testRedactor(t, false, opts.Limits.MaxNestingDepth)
 			rows, rejects := LogRows(ld, opts)
 			if len(rows) != 0 || len(rejects) != 1 || rejects[0].Reason != ReasonNestingDepth {
 				t.Fatalf("LogRows = (rows=%d, rejects=%+v), want 1 ReasonNestingDepth rejection", len(rows), rejects)
@@ -744,7 +747,7 @@ func TestRedactionMaxNestingDepthParityAndRejection(t *testing.T) {
 			buildDeepValueForTest(dp.Attributes().PutEmpty("deep"), deepDepth, shape, unpatternedDeepLeaf)
 
 			opts := testOpts()
-			opts.Redactor = testRedactor(t, true)
+			opts.Redactor = testRedactor(t, true, opts.Limits.MaxNestingDepth)
 			rows, rejects := MetricRows(md, opts)
 			if len(rows) != 0 || len(rejects) != 1 || rejects[0].Reason != ReasonNestingDepth {
 				t.Fatalf("MetricRows = (rows=%d, rejects=%+v), want 1 ReasonNestingDepth rejection", len(rows), rejects)
@@ -757,12 +760,37 @@ func TestRedactionMaxNestingDepthParityAndRejection(t *testing.T) {
 			assertQuarantineDepthAndNoLeak(t, qRows[0], opts.Limits.MaxNestingDepth)
 		})
 	}
+
+	t.Run("custom_limits_depth_threaded_through_testRedactor", func(t *testing.T) {
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "checkout")
+		sp := validSpan(rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty())
+		buildDeepValueForTest(sp.Attributes().PutEmpty("deep"), 10, "mixed", unpatternedDeepLeaf)
+
+		opts := testOpts()
+		opts.Limits.MaxNestingDepth = 5
+		opts.Redactor = testRedactor(t, false, opts.Limits.MaxNestingDepth)
+		if got := opts.Redactor.MaxNestingDepth(); got != 5 {
+			t.Fatalf("testRedactor MaxNestingDepth() = %d, want 5", got)
+		}
+		rows, rejects := SpanRows(td, opts)
+		if len(rows) != 0 || len(rejects) != 1 || rejects[0].Reason != ReasonNestingDepth {
+			t.Fatalf("SpanRows = (rows=%d, rejects=%+v), want 1 ReasonNestingDepth rejection", len(rows), rejects)
+		}
+		qRows := SpanQuarantineRows(td, []QuarantineEntry{{Rejection: rejects[0]}}, opts)
+		if len(qRows) != 1 {
+			t.Fatalf("SpanQuarantineRows = %d, want 1", len(qRows))
+		}
+		assertQuarantineDepthAndNoLeak(t, qRows[0], opts.Limits.MaxNestingDepth)
+	})
 }
 
 // TestQuarantineBoundedCopyDepth5000UnderSmallStack verifies that end-to-end
 // row building and quarantine builders across spans, logs (with redact_log_body
 // disabled), and metrics stay bounded on depth-5000 inputs under a 512 KiB
-// goroutine stack limit.
+// goroutine stack limit, both with a configured Redactor and with the
+// nil / zero-value Redactor quarantine fallback.
 func TestQuarantineBoundedCopyDepth5000UnderSmallStack(t *testing.T) {
 	const (
 		deepDepth           = 5000
@@ -793,53 +821,96 @@ func TestQuarantineBoundedCopyDepth5000UnderSmallStack(t *testing.T) {
 	dp.SetIntValue(1)
 	buildDeepValueForTest(dp.Attributes().PutEmpty("deep"), deepDepth, "mixed", unpatternedDeepLeaf)
 
-	opts := testOpts()
-	opts.Redactor = testRedactor(t, false)
-	wantDepth := opts.Limits.MaxNestingDepth + 1
+	type quarantineSmallStackResult struct {
+		sRej []Rejection
+		sq   []Row
+		lRej []Rejection
+		lq   []Row
+		mRej []Rejection
+		mq   []Row
+	}
 
-	prev := debug.SetMaxStack(stackLimit)
-	defer debug.SetMaxStack(prev)
+	modes := []struct {
+		name     string
+		redactor func(t *testing.T, maxDepth int) *redact.Redactor
+	}{
+		{
+			name: "configured_redactor",
+			redactor: func(t *testing.T, maxDepth int) *redact.Redactor {
+				return testRedactor(t, false, maxDepth)
+			},
+		},
+		{
+			name: "nil_redactor",
+			redactor: func(*testing.T, int) *redact.Redactor {
+				return nil
+			},
+		},
+		{
+			name: "zero_value_redactor",
+			redactor: func(*testing.T, int) *redact.Redactor {
+				return &redact.Redactor{}
+			},
+		},
+	}
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_, sRej := SpanRows(td, opts)
-		if len(sRej) != 1 || sRej[0].Reason != ReasonNestingDepth {
-			t.Errorf("SpanRows rejects = %+v, want 1 ReasonNestingDepth", sRej)
-			return
-		}
-		sq := SpanQuarantineRows(td, []QuarantineEntry{{Rejection: sRej[0]}}, opts)
-		if len(sq) != 1 || strings.Contains(flattenRow(sq[0]), unpatternedDeepLeaf) {
-			t.Errorf("SpanQuarantineRows failed or leaked deep leaf: %d", len(sq))
-		} else if got := otlpPayloadMaxAnyValueDepth(t, sq[0]["raw_payload"].(string)); got != wantDepth {
-			t.Errorf("SpanQuarantineRows depth = %d, want %d", got, wantDepth)
-		}
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			opts := testOpts()
+			opts.Redactor = mode.redactor(t, opts.Limits.MaxNestingDepth)
+			wantDepth := opts.Limits.MaxNestingDepth + 1
 
-		_, lRej := LogRows(ld, opts)
-		if len(lRej) != 1 || lRej[0].Reason != ReasonNestingDepth {
-			t.Errorf("LogRows rejects = %+v, want 1 ReasonNestingDepth", lRej)
-			return
-		}
-		lq := LogQuarantineRows(ld, []QuarantineEntry{{Rejection: lRej[0]}}, opts)
-		if len(lq) != 1 || strings.Contains(flattenRow(lq[0]), unpatternedDeepLeaf) {
-			t.Errorf("LogQuarantineRows failed or leaked deep leaf: %d", len(lq))
-		} else if got := otlpPayloadMaxAnyValueDepth(t, lq[0]["raw_payload"].(string)); got != wantDepth {
-			t.Errorf("LogQuarantineRows depth = %d, want %d", got, wantDepth)
-		}
+			prev := debug.SetMaxStack(stackLimit)
+			defer debug.SetMaxStack(prev)
 
-		_, mRej := MetricRows(md, opts)
-		if len(mRej) != 1 || mRej[0].Reason != ReasonNestingDepth {
-			t.Errorf("MetricRows rejects = %+v, want 1 ReasonNestingDepth", mRej)
-			return
-		}
-		mq := MetricQuarantineRows(md, []QuarantineEntry{{Rejection: mRej[0]}}, opts)
-		if len(mq) != 1 || strings.Contains(flattenRow(mq[0]), unpatternedDeepLeaf) {
-			t.Errorf("MetricQuarantineRows failed or leaked deep leaf: %d", len(mq))
-		} else if got := otlpPayloadMaxAnyValueDepth(t, mq[0]["raw_payload"].(string)); got != wantDepth {
-			t.Errorf("MetricQuarantineRows depth = %d, want %d", got, wantDepth)
-		}
-	}()
-	<-done
+			resCh := make(chan quarantineSmallStackResult, 1)
+			go func() {
+				var out quarantineSmallStackResult
+				_, out.sRej = SpanRows(td, opts)
+				if len(out.sRej) == 1 {
+					out.sq = SpanQuarantineRows(td, []QuarantineEntry{{Rejection: out.sRej[0]}}, opts)
+				}
+				_, out.lRej = LogRows(ld, opts)
+				if len(out.lRej) == 1 {
+					out.lq = LogQuarantineRows(ld, []QuarantineEntry{{Rejection: out.lRej[0]}}, opts)
+				}
+				_, out.mRej = MetricRows(md, opts)
+				if len(out.mRej) == 1 {
+					out.mq = MetricQuarantineRows(md, []QuarantineEntry{{Rejection: out.mRej[0]}}, opts)
+				}
+				resCh <- out
+			}()
+			res := <-resCh
+			debug.SetMaxStack(prev)
+
+			checkSignal := func(name string, rej []Rejection, qRows []Row) {
+				t.Helper()
+				if len(rej) != 1 || rej[0].Reason != ReasonNestingDepth {
+					t.Errorf("%s rejects = %+v, want 1 ReasonNestingDepth", name, rej)
+					return
+				}
+				if len(qRows) != 1 {
+					t.Errorf("%s quarantine rows = %d, want 1", name, len(qRows))
+					return
+				}
+				if strings.Contains(flattenRow(qRows[0]), unpatternedDeepLeaf) {
+					t.Errorf("%s quarantine row leaked deep leaf", name)
+				}
+				rawPayload, ok := qRows[0]["raw_payload"].(string)
+				if !ok || rawPayload == "" {
+					t.Errorf("%s quarantine row missing raw_payload string: %#v", name, qRows[0]["raw_payload"])
+					return
+				}
+				if got := otlpPayloadMaxAnyValueDepth(t, rawPayload); got != wantDepth {
+					t.Errorf("%s quarantine raw_payload depth = %d, want %d", name, got, wantDepth)
+				}
+			}
+
+			checkSignal("spans", res.sRej, res.sq)
+			checkSignal("logs", res.lRej, res.lq)
+			checkSignal("metrics", res.mRej, res.mq)
+		})
+	}
 }
 
 type recordingSpanOffloader struct {
@@ -876,7 +947,7 @@ func TestRedactionScrubsSpanFieldsBeforeOffloadRowAndQuarantine(t *testing.T) {
 		rec := &recordingSpanOffloader{}
 		opts := testOpts()
 		opts.PayloadOffloader = rec
-		opts.Redactor = testRedactor(t, false)
+		opts.Redactor = testRedactor(t, false, opts.Limits.MaxNestingDepth)
 
 		rows, rejects := SpanRows(td, opts)
 		if len(rows) != 1 || len(rejects) != 0 {
@@ -917,7 +988,7 @@ func TestRedactionScrubsSpanFieldsBeforeOffloadRowAndQuarantine(t *testing.T) {
 		// Inline quarantine path: raw_payload holds the redacted OTLP JSON.
 		inlineOpts := quarantineOpts()
 		inlineOpts.QuarantinePayloadOffloader = nil
-		inlineOpts.Redactor = testRedactor(t, false)
+		inlineOpts.Redactor = testRedactor(t, false, inlineOpts.Limits.MaxNestingDepth)
 		td := buildQuarantineSpan()
 		before := marshalTracesJSON(t, td)
 		_, rejects := SpanRows(td, inlineOpts)
@@ -932,7 +1003,7 @@ func TestRedactionScrubsSpanFieldsBeforeOffloadRowAndQuarantine(t *testing.T) {
 
 		// Offloaded quarantine path: GCS payload offloader receives the redacted OTLP JSON.
 		offOpts := quarantineOpts()
-		offOpts.Redactor = testRedactor(t, false)
+		offOpts.Redactor = testRedactor(t, false, offOpts.Limits.MaxNestingDepth)
 		var uploaded []byte
 		offOpts.QuarantinePayloadOffloader = func(_ context.Context, _ string, payload []byte) ObjectRef {
 			uploaded = append([]byte(nil), payload...)
