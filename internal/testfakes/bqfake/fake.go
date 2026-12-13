@@ -523,11 +523,12 @@ func (s *Server) EnqueueUpdatedSchema(table string, ts *storagepb.TableSchema, c
 }
 
 // UpdatedSchemaSentCount returns the total number of acknowledged
-// AppendRowsResponse messages for table on which UpdatedSchema was populated.
+// AppendRowsResponse messages for table on which UpdatedSchema was populated
+// (accepts CanonicalTableKey, bare table name, or "" for all tables).
 func (s *Server) UpdatedSchemaSentCount(table string) int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.updatedSchemaSentByTable[table]
+	return sumMatchingInt64(s.updatedSchemaSentByTable, table)
 }
 
 func (s *Server) activeSchemaLocked(streamTable, streamBareTable string) (*storagepb.TableSchema, uint64) {
@@ -2793,8 +2794,7 @@ func (s *Server) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error 
 	var streamTable string
 	var streamBareTable string
 	var streamDesc protoreflect.MessageDescriptor
-	var streamSchemaBound bool
-	var streamSchemaVersion uint64
+	streamSchemaVersions := make(map[string]uint64)
 	var ignoreFields [3]protowire.Number
 	var seqFDs sequenceKeyFieldDescriptors
 
@@ -3336,14 +3336,18 @@ func (s *Server) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error 
 			s.recordUncertainCommitFaultLocked(streamTable, uncertainRowCount)
 		} else {
 			curTS, curVer := s.activeSchemaLocked(streamTable, streamBareTable)
-			if !streamSchemaBound {
-				streamSchemaBound = true
-				streamSchemaVersion = curVer
-			} else if curTS != nil && curVer > streamSchemaVersion {
-				respUpdatedSchema = proto.CloneOf(curTS)
-				streamSchemaVersion = curVer
+			tableKey := streamTable
+			if tableKey == "" {
+				tableKey = streamBareTable
 			}
-			if queued := s.popQueuedUpdatedSchemaLocked(streamTable, streamBareTable); queued != nil {
+			queued := s.popQueuedUpdatedSchemaLocked(streamTable, streamBareTable)
+			if lastVer, bound := streamSchemaVersions[tableKey]; !bound {
+				streamSchemaVersions[tableKey] = curVer
+			} else if queued == nil && curTS != nil && curVer > lastVer {
+				respUpdatedSchema = proto.CloneOf(curTS)
+				streamSchemaVersions[tableKey] = curVer
+			}
+			if queued != nil {
 				respUpdatedSchema = queued
 			}
 		}

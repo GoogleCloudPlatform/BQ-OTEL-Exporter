@@ -3152,7 +3152,9 @@ func TestCrossOSMatrixInCIWorkflowRejectsBrokenConfigs(t *testing.T) {
 				{name: "split_heredoc_opener", script: "cat <<EO\\\nF >/dev/null\n# body\nEOF\necho done", want: "done"},
 				{name: "back_to_back_multiline_backticks", script: "x=`echo ok\n` && y=`\necho '\n# quoted\n'\n`\n# real comment\nprintf '%s' \"$x,$y\"", want: "ok,\n# quoted"},
 			} {
-				out, bashErr := newCleanBashCmd("/bin/bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", tc.script).CombinedOutput()
+				bashCtx, bashCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				out, bashErr := newCleanBashCmd(bashCtx, "/bin/bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", tc.script).CombinedOutput()
+				bashCancel()
 				if bashErr != nil {
 					t.Fatalf("bash parity %q failed: %v\n%s", tc.name, bashErr, out)
 				}
@@ -7763,10 +7765,12 @@ func TestTerraformContinuousQueriesAreOptIn(t *testing.T) {
 				t.Errorf("dataset_id %q = (%q, %q, %q), want (\"otel-cq-otel\", \"otel-alerts-otel\", \"otel-alerts-bq-otel\")", ds, res, topic, sub)
 			}
 			if tfDir != "" {
-				cmd := exec.Command(tfBin, "-chdir="+tfDir, "console", "-var=dataset_id="+ds)
+				tfCtx, tfCancel := context.WithTimeout(context.Background(), 60*time.Second)
+				cmd := newBoundedCommand(tfCtx, tfBin, "-chdir="+tfDir, "console", "-var=dataset_id="+ds)
 				cmd.Env = append(os.Environ(), "CHECKPOINT_DISABLE=1")
 				cmd.Stdin = strings.NewReader("jsonencode([local.continuous_query_reservation_name, local.otel_alerts_topic_name, local.otel_alerts_subscription_name])\n")
 				out, err := cmd.CombinedOutput()
+				tfCancel()
 				if err != nil {
 					t.Fatalf("terraform console for dataset_id %q failed: %v\n%s", ds, err, out)
 				}
