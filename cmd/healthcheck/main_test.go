@@ -1794,9 +1794,10 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 	})
 
 	t.Run("late_winner_after_parent_cancel_is_closed_and_returns_canceled", func(t *testing.T) {
-		// Force parent cancellation BEFORE the winning dial publishes, covering
-		// both synchronous close via winCh/ctx.Done() and asynchronous close
-		// inside launch when ctx.Done() wins the race first.
+		// Cancel parent just before the winning dial returns, racing its
+		// completion against dialVerifiedAddrs's <-ctx.Done() branch (see
+		// TestDialVerifiedAddrsClosesLateWinnerAfterCanceledReturn for
+		// deterministic post-return worker-side close coverage inside launch).
 		for iter := range 32 {
 			gotWinnerCtx := make(chan context.Context, 1)
 			releaseWinner := make(chan struct{})
@@ -1945,6 +1946,80 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 			t.Errorf("dialFallbackDelay(2s, 2) = %v, want %v", got, defaultDialFallbackDelay)
 		}
 	})
+}
+
+func TestDialVerifiedAddrsClosesLateWinnerAfterCanceledReturn(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var (
+		startedOnce sync.Once
+		releaseOnce sync.Once
+	)
+	winConn := newTrackingConn()
+	t.Cleanup(func() {
+		releaseOnce.Do(func() {
+			close(release)
+		})
+		_ = winConn.Close()
+	})
+
+	dialFn := func(dialCtx context.Context, _, addr string) (net.Conn, error) {
+		switch addr {
+		case "[::1]:8443":
+			startedOnce.Do(func() {
+				close(started)
+			})
+			<-release
+			return winConn, nil
+		case "127.0.0.1:8443":
+			<-dialCtx.Done()
+			return nil, dialCtx.Err()
+		default:
+			return nil, errors.New("unexpected addr: " + addr)
+		}
+	}
+
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		select {
+		case <-started:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	conn, err := dialVerifiedAddrs(ctx, dialFn, "tcp", []string{"::1", "127.0.0.1"}, "8443")
+	cancel()
+	<-cancelDone
+	if conn != nil {
+		_ = conn.Close()
+		t.Fatalf("dialVerifiedAddrs(...) conn = %v, want nil (err=%v)", conn, err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("dialVerifiedAddrs(...) error = %v, want context.Canceled", err)
+	}
+	if winConn.closed.Load() {
+		t.Fatal("winConn.closed = true before release, want false until late winner returns")
+	}
+
+	releaseOnce.Do(func() {
+		close(release)
+	})
+
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case <-winConn.closedCh:
+	case <-timer.C:
+		t.Fatal("dialVerifiedAddrs(...) did not close late winning connection after canceled return")
+	}
+	if !winConn.closed.Load() {
+		t.Fatal("winConn.closed = false, want true")
+	}
 }
 
 func TestDefaultTransportTLS12Floor(t *testing.T) {
