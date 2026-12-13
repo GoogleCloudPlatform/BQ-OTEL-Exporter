@@ -26,8 +26,10 @@ import (
 	"go.opentelemetry.io/collector/component/componentstatus"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/configopaque"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/exporter"
+	"go.opentelemetry.io/collector/exporter/exporterhelper"
 	"go.opentelemetry.io/collector/exporter/exportertest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -4978,15 +4980,18 @@ func TestSignalExporterShutdownPropagatesContext(t *testing.T) {
 		var authCleaned bool
 		se.authCleanup = []func(){func() { authCleaned = true }}
 
+		primaryEntered := make(chan struct{})
 		quarantineDone := make(chan struct{})
 		var (
 			primaryHadDeadline               bool
 			quarantineHadDeadline            bool
+			quarantineSawPrimaryEntered      bool
 			quarantineSawLiveCtx             bool
 			quarantineFinishedBeforeDeadline bool
 		)
 		primary.closeContextFn = func(ctx context.Context) error {
 			_, primaryHadDeadline = ctx.Deadline()
+			close(primaryEntered)
 			<-ctx.Done()
 			select {
 			case <-quarantineDone:
@@ -4998,6 +5003,12 @@ func TestSignalExporterShutdownPropagatesContext(t *testing.T) {
 		quarantine := &fakeAppender{
 			closeContextFn: func(ctx context.Context) error {
 				_, quarantineHadDeadline = ctx.Deadline()
+				select {
+				case <-primaryEntered:
+					quarantineSawPrimaryEntered = true
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 				quarantineSawLiveCtx = ctx.Err() == nil
 				close(quarantineDone)
 				return nil
@@ -5024,6 +5035,9 @@ func TestSignalExporterShutdownPropagatesContext(t *testing.T) {
 		if primary.closed != 1 || quarantine.closed != 1 {
 			t.Fatalf("closed counts = (primary=%d, quarantine=%d), want (1, 1)",
 				primary.closed, quarantine.closed)
+		}
+		if !quarantineSawPrimaryEntered {
+			t.Fatal("expected quarantine CloseContext to overlap with primary CloseContext (not run sequentially quarantine-first)")
 		}
 		if !quarantineSawLiveCtx {
 			t.Fatal("expected quarantine CloseContext to start with a live shutdown context concurrently with primary")
@@ -5052,16 +5066,26 @@ func TestSignalExporterShutdownPropagatesContext(t *testing.T) {
 
 		errPrimary := errors.New("primary close failed")
 		errQuarantine := errors.New("quarantine close failed")
+		primaryEntered := make(chan struct{})
+		quarantineEntered := make(chan struct{})
 		quarantineFinished := make(chan struct{})
 		var (
 			primarySawLiveLifetime    bool
 			quarantineSawLiveLifetime bool
 		)
-		// Primary waits for quarantine to complete first: sequential teardown
-		// would deadlock until ctx expires, and concurrent teardown must still
-		// report primary's error before quarantine's error.
+		// Symmetric rendezvous: both primary and quarantine must enter
+		// CloseContext concurrently before quarantine finishes first and
+		// unblocks primary, so neither sequential primary-first nor sequential
+		// quarantine-first can pass, while joined errors keep fixed primary-
+		// then-quarantine order.
 		primary.closeContextFn = func(ctx context.Context) error {
 			primarySawLiveLifetime = lifetimeCtx.Err() == nil
+			close(primaryEntered)
+			select {
+			case <-quarantineEntered:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 			select {
 			case <-quarantineFinished:
 				return errPrimary
@@ -5070,8 +5094,14 @@ func TestSignalExporterShutdownPropagatesContext(t *testing.T) {
 			}
 		}
 		quarantine := &fakeAppender{
-			closeContextFn: func(context.Context) error {
+			closeContextFn: func(ctx context.Context) error {
 				quarantineSawLiveLifetime = lifetimeCtx.Err() == nil
+				close(quarantineEntered)
+				select {
+				case <-primaryEntered:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 				close(quarantineFinished)
 				return errQuarantine
 			},
@@ -5261,6 +5291,506 @@ func TestSignalExporterShutdownPropagatesContext(t *testing.T) {
 		}
 	})
 }
+
+// syncAppender is a concurrency-safe rowAppender double for race-tested
+// concurrent push vs. shutdown scenarios.
+type syncAppender struct {
+	appendFn       func(context.Context, [][]byte) bqi.AppendOutcome
+	closeContextFn func(context.Context) error
+	appended       atomic.Int32
+	closed         atomic.Int32
+}
+
+func (a *syncAppender) Append(ctx context.Context, rows [][]byte) bqi.AppendOutcome {
+	a.appended.Add(1)
+	if a.appendFn != nil {
+		return a.appendFn(ctx, rows)
+	}
+	return bqi.AppendOutcome{AcknowledgedRows: len(rows)}
+}
+
+func (a *syncAppender) Close() error {
+	return a.CloseContext(context.Background())
+}
+
+func (a *syncAppender) CloseContext(ctx context.Context) error {
+	a.closed.Add(1)
+	if a.closeContextFn != nil {
+		return a.closeContextFn(ctx)
+	}
+	return nil
+}
+
+func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		multiplexed bool
+	}{
+		{name: "multiplexed", multiplexed: true},
+		{name: "simplex", multiplexed: false},
+	} {
+		t.Run("public_factory_concurrent_push_during_stalled_shutdown_returns_retryable_error/"+tc.name, func(t *testing.T) {
+			originalAdmin := newDestinationAdmin
+			originalWriter := newManagedWriterClient
+			t.Cleanup(func() {
+				newDestinationAdmin = originalAdmin
+				newManagedWriterClient = originalWriter
+			})
+
+			bqSrv := bqfake.NewServer(t)
+			bqSrv.SeedDataset("my-project", "otel", "US")
+			if err := bqSrv.SeedTable("my-project", "otel", "otel_spans", schema.SpansTableSchema()); err != nil {
+				t.Fatalf("SeedTable spans: %v", err)
+			}
+			if err := bqSrv.SeedTable("my-project", "otel", "otel_quarantine", schema.QuarantineTableSchema()); err != nil {
+				t.Fatalf("SeedTable quarantine: %v", err)
+			}
+
+			firstSendEntered := make(chan struct{})
+			releaseFirstSend := make(chan struct{})
+			var (
+				firstSendOnce   sync.Once
+				releaseSendOnce sync.Once
+			)
+			releaseFirst := func() { releaseSendOnce.Do(func() { close(releaseFirstSend) }) }
+			t.Cleanup(releaseFirst)
+			bqSrv.SetBeforeCommitHook(func(table string, serialized [][]byte) [][]byte {
+				if strings.HasSuffix(table, "/otel_spans") || table == "otel_spans" {
+					firstSendOnce.Do(func() {
+						close(firstSendEntered)
+						<-releaseFirstSend
+					})
+				}
+				return serialized
+			})
+
+			newManagedWriterClient = func(ctx context.Context, project string, _ ...option.ClientOption) (*managedwriter.Client, error) {
+				clientOpts := bqSrv.WriteClientOptions()
+				if tc.multiplexed {
+					clientOpts = append(clientOpts, managedwriter.WithMultiplexing())
+				}
+				return managedwriter.NewClient(ctx, project, clientOpts...)
+			}
+			newDestinationAdmin = func(context.Context, string, string, ...option.ClientOption) (destinationAdmin, error) {
+				return &fakeDestinationAdmin{
+					datasetMetadata: &bq.DatasetMetadata{},
+					tableMetadataByID: map[string]fakeTableMetadataResponse{
+						"otel_spans": {metadata: &bq.TableMetadata{
+							Schema: testsupport.MustBigQuerySchema(t, schema.SpansTableSchema()),
+						}},
+						"otel_quarantine": {metadata: &bq.TableMetadata{
+							Schema: testsupport.MustBigQuerySchema(t, schema.QuarantineTableSchema()),
+						}},
+					},
+				}, nil
+			}
+
+			cfg := validConfig()
+			cfg.Credentials.JSON = configopaque.String(`{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok"}`)
+			cfg.AutoCreate.Tables = false
+			cfg.Quarantine.Enabled = true
+			cfg.Write.EnableMultiplexing = tc.multiplexed
+			cfg.QueueSettings = configoptional.None[exporterhelper.QueueBatchConfig]()
+			cfg.BackOffConfig.Enabled = false
+
+			exp, err := NewFactory().CreateTraces(context.Background(), exportertest.NewNopSettings(metadata.Type), cfg)
+			if err != nil {
+				t.Fatalf("CreateTraces: %v", err)
+			}
+			if err := exp.Start(context.Background(), componenttest.NewNopHost()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+
+			firstDone := make(chan error, 1)
+			go func() {
+				firstDone <- exp.ConsumeTraces(context.Background(), newTestTraces(1))
+			}()
+
+			select {
+			case <-firstSendEntered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for first send to reach BigQuery fake")
+			}
+
+			shutdownDone := make(chan error, 1)
+			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer shutdownCancel()
+			go func() {
+				shutdownDone <- exp.Shutdown(shutdownCtx)
+			}()
+
+			// Send concurrent batches while Shutdown is waiting on the stalled
+			// first send. Once Shutdown detaches the writers, ConsumeTraces must
+			// return a retryable error carrying the unacknowledged spans rather
+			// than panicking on a nil writer.
+			var secondErr error
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				secondErr = exp.ConsumeTraces(context.Background(), newTestTraces(2))
+				if secondErr != nil {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+
+			releaseFirst()
+
+			if err := <-firstDone; err != nil && consumererror.IsPermanent(err) {
+				t.Fatalf("first ConsumeTraces returned permanent error during shutdown: %v", err)
+			}
+			if err := <-shutdownDone; err != nil {
+				t.Fatalf("Shutdown unexpected error: %v", err)
+			}
+			assertRetryableTraces := func(label string, err error, wantSpans int) {
+				t.Helper()
+				if err == nil {
+					t.Fatalf("%s: expected retryable error, got nil", label)
+				}
+				if consumererror.IsPermanent(err) {
+					t.Fatalf("%s: error must be retryable, got permanent: %v", label, err)
+				}
+				var retryTraces consumererror.Traces
+				if !errors.As(err, &retryTraces) {
+					t.Fatalf("%s: expected consumererror.Traces for retryable unacknowledged spans, got %T: %v", label, err, err)
+				}
+				if got := retryTraces.Data().SpanCount(); got != wantSpans {
+					t.Fatalf("%s: retryable span count = %d, want %d", label, got, wantSpans)
+				}
+			}
+			assertRetryableTraces("concurrent ConsumeTraces during Shutdown", secondErr, 2)
+			// Also exercise ConsumeTraces strictly after Shutdown detached
+			// e.writer so the detached-writer path is guaranteed to execute
+			// through the public factory even if the concurrent call entered
+			// Writer.Append before detach.
+			assertRetryableTraces("post-Shutdown ConsumeTraces on detached writer", exp.ConsumeTraces(context.Background(), newTestTraces(2)), 2)
+		})
+	}
+
+	t.Run("traces_logs_metrics_detached_writer_returns_retryable_unacked_indices", func(t *testing.T) {
+		qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+		if err != nil {
+			t.Fatalf("protoenc.New(quarantine): %v", err)
+		}
+
+		t.Run("traces", func(t *testing.T) {
+			te, _ := newTestTracesExporter(t, bqi.AppendOutcome{})
+			se := te.signalExporter
+			se.cfg.Quarantine.Enabled = true
+			se.quarantineEnc = qEnc
+
+			closeEntered := make(chan struct{})
+			releaseClose := make(chan struct{})
+			primary := &syncAppender{
+				closeContextFn: func(context.Context) error {
+					close(closeEntered)
+					<-releaseClose
+					return nil
+				},
+			}
+			quarantine := &syncAppender{}
+			se.writer = primary
+			se.quarantine = quarantine
+
+			shutdownDone := make(chan error, 1)
+			go func() {
+				shutdownDone <- se.shutdown(context.Background())
+			}()
+			<-closeEntered
+
+			// Batch with 2 valid spans plus 1 invalid (empty trace ID) rejected row.
+			td := newTestTraces(2)
+			bad := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().AppendEmpty()
+			bad.SetName("invalid-zero-trace")
+
+			pushErr := te.pushTraceData(context.Background(), td)
+			close(releaseClose)
+			if err := <-shutdownDone; err != nil {
+				t.Fatalf("shutdown() = %v, want nil", err)
+			}
+			if pushErr == nil {
+				t.Fatal("expected retryable error on detached writer, got nil")
+			}
+			if consumererror.IsPermanent(pushErr) {
+				t.Fatalf("pushTraceData error must be retryable, got permanent: %v", pushErr)
+			}
+			var retry consumererror.Traces
+			if !errors.As(pushErr, &retry) {
+				t.Fatalf("expected consumererror.Traces, got %T: %v", pushErr, pushErr)
+			}
+			if got := retry.Data().SpanCount(); got != 2 {
+				t.Fatalf("retryable span count = %d, want 2", got)
+			}
+			if primary.appended.Load() != 0 {
+				t.Fatalf("detached primary should not be appended to, got %d", primary.appended.Load())
+			}
+		})
+
+		t.Run("logs", func(t *testing.T) {
+			le, _ := newTestLogsExporter(t, bqi.AppendOutcome{})
+			se := le.signalExporter
+			se.cfg.Quarantine.Enabled = true
+			se.quarantineEnc = qEnc
+
+			closeEntered := make(chan struct{})
+			releaseClose := make(chan struct{})
+			primary := &syncAppender{
+				closeContextFn: func(context.Context) error {
+					close(closeEntered)
+					<-releaseClose
+					return nil
+				},
+			}
+			se.writer = primary
+			se.quarantine = &syncAppender{}
+
+			shutdownDone := make(chan error, 1)
+			go func() {
+				shutdownDone <- se.shutdown(context.Background())
+			}()
+			<-closeEntered
+
+			ld := plog.NewLogs()
+			sl := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty()
+			for _, body := range []string{"one", "two"} {
+				lr := sl.LogRecords().AppendEmpty()
+				lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+				lr.Body().SetStr(body)
+			}
+
+			pushErr := le.pushLogData(context.Background(), ld)
+			close(releaseClose)
+			if err := <-shutdownDone; err != nil {
+				t.Fatalf("shutdown() = %v, want nil", err)
+			}
+			if pushErr == nil {
+				t.Fatal("expected retryable error on detached writer, got nil")
+			}
+			if consumererror.IsPermanent(pushErr) {
+				t.Fatalf("pushLogData error must be retryable, got permanent: %v", pushErr)
+			}
+			var retry consumererror.Logs
+			if !errors.As(pushErr, &retry) {
+				t.Fatalf("expected consumererror.Logs, got %T: %v", pushErr, pushErr)
+			}
+			if got := retry.Data().LogRecordCount(); got != 2 {
+				t.Fatalf("retryable log count = %d, want 2", got)
+			}
+		})
+
+		t.Run("metrics", func(t *testing.T) {
+			me, _ := newTestMetricsExporter(t, bqi.AppendOutcome{})
+			se := me.signalExporter
+			se.cfg.Quarantine.Enabled = true
+			se.quarantineEnc = qEnc
+
+			closeEntered := make(chan struct{})
+			releaseClose := make(chan struct{})
+			primary := &syncAppender{
+				closeContextFn: func(context.Context) error {
+					close(closeEntered)
+					<-releaseClose
+					return nil
+				},
+			}
+			se.writer = primary
+			se.quarantine = &syncAppender{}
+
+			shutdownDone := make(chan error, 1)
+			go func() {
+				shutdownDone <- se.shutdown(context.Background())
+			}()
+			<-closeEntered
+
+			pushErr := me.pushMetricsData(context.Background(), newTestMetrics(2))
+			close(releaseClose)
+			if err := <-shutdownDone; err != nil {
+				t.Fatalf("shutdown() = %v, want nil", err)
+			}
+			if pushErr == nil {
+				t.Fatal("expected retryable error on detached writer, got nil")
+			}
+			if consumererror.IsPermanent(pushErr) {
+				t.Fatalf("pushMetricsData error must be retryable, got permanent: %v", pushErr)
+			}
+			var retry consumererror.Metrics
+			if !errors.As(pushErr, &retry) {
+				t.Fatalf("expected consumererror.Metrics, got %T: %v", pushErr, pushErr)
+			}
+			if got := retry.Data().DataPointCount(); got != 2 {
+				t.Fatalf("retryable metric point count = %d, want 2", got)
+			}
+		})
+	})
+
+	t.Run("quarantine_concurrent_with_shutdown_detach_never_panics_or_races", func(t *testing.T) {
+		reader := sdkmetric.NewManualReader()
+		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+		t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+		tel, err := metadata.NewTelemetry(mp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		te, _ := newTestTracesExporter(t, bqi.AppendOutcome{})
+		se := te.signalExporter
+		se.tel = tel
+		se.cfg.Quarantine.Enabled = true
+		se.quarantineEnc = qEnc
+
+		appendEntered := make(chan struct{})
+		releaseAppend := make(chan struct{})
+		primary := &syncAppender{
+			appendFn: func(context.Context, [][]byte) bqi.AppendOutcome {
+				close(appendEntered)
+				<-releaseAppend
+				return bqi.AppendOutcome{
+					RowErrors: []bqi.RowError{{Index: 0, Code: "INVALID_VALUE", Message: "bad row"}},
+				}
+			},
+		}
+		quarantine := &syncAppender{
+			appendFn: func(context.Context, [][]byte) bqi.AppendOutcome {
+				return bqi.AppendOutcome{
+					Err:     errors.New("writer is closed"),
+					Verdict: bqi.Verdict{Class: bqi.Retryable, Owner: bqi.OwnerExporterHelper, Label: bqi.LabelShutdown},
+				}
+			},
+		}
+		se.writer = primary
+		se.quarantine = quarantine
+
+		pushDone := make(chan error, 1)
+		go func() {
+			pushDone <- te.pushTraceData(context.Background(), newTestTraces(1))
+		}()
+		<-appendEntered
+
+		// Shutdown detaches e.writer and e.quarantine while the in-flight push
+		// is still inside primary.Append; once primary returns a RowError, the
+		// push checks quarantine without racing or panicking.
+		shutdownDone := make(chan error, 1)
+		go func() {
+			shutdownDone <- se.shutdown(context.Background())
+		}()
+		if err := <-shutdownDone; err != nil {
+			t.Fatalf("shutdown() = %v, want nil", err)
+		}
+		close(releaseAppend)
+		if err := <-pushDone; err != nil {
+			t.Fatalf("pushTraceData() = %v, want nil (all rows rejected as RowError)", err)
+		}
+
+		// Calling quarantineRows directly after detach (with a valid
+		// QuarantineTableSchema row) must fail cleanly without panicking and
+		// record quarantine_failed_rows with reason="row_error" (never
+		// "serialization").
+		validQuarantineRow := transform.Row{
+			"ingest_time":   int64(1_700_000_000_000_000),
+			"signal":        schema.SignalSpans,
+			"error_code":    "ROW_ERROR",
+			"error_message": "bad row",
+			"raw_payload":   "{}",
+		}
+		se.quarantineRows(context.Background(), []transform.Row{validQuarantineRow}, "op-detached")
+
+		// Also verify direct quarantineRows with nil quarantineEnc does not panic.
+		se.quarantineEnc = nil
+		se.quarantineRows(context.Background(), []transform.Row{validQuarantineRow}, "op-nil-enc")
+
+		var rm metricdata.ResourceMetrics
+		if err := reader.Collect(context.Background(), &rm); err != nil {
+			t.Fatalf("Collect metrics: %v", err)
+		}
+		byReason := map[string]int64{}
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				if m.Name == "otelcol_exporter_bigquery_quarantine_failed_rows" {
+					sum, ok := m.Data.(metricdata.Sum[int64])
+					if !ok {
+						t.Fatalf("unexpected metric data type %T", m.Data)
+					}
+					for _, dp := range sum.DataPoints {
+						reasonVal, _ := dp.Attributes.Value(attribute.Key("reason"))
+						byReason[reasonVal.AsString()] += dp.Value
+					}
+				}
+			}
+		}
+		if byReason["row_error"] != 2 {
+			t.Fatalf("quarantine_failed_rows[reason=row_error] = %d, want 2 (all reasons: %v)", byReason["row_error"], byReason)
+		}
+		if byReason["serialization"] != 0 {
+			t.Fatalf("quarantine_failed_rows[reason=serialization] = %d, want 0 (all reasons: %v)", byReason["serialization"], byReason)
+		}
+	})
+
+	t.Run("quarantine_detached_between_check_and_append_uses_stable_reference", func(t *testing.T) {
+		qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		encodeEntered := make(chan struct{})
+		releaseEncode := make(chan struct{})
+		var encodeOnce sync.Once
+		blockingEnc := funcRowEncoder(func(row transform.Row) ([]byte, error) {
+			encodeOnce.Do(func() {
+				close(encodeEntered)
+				<-releaseEncode
+			})
+			return qEnc.Encode(row)
+		})
+
+		te, _ := newTestTracesExporter(t, bqi.AppendOutcome{})
+		se := te.signalExporter
+		se.cfg.Quarantine.Enabled = true
+		se.quarantineEnc = blockingEnc
+
+		se.writer = &syncAppender{
+			appendFn: func(context.Context, [][]byte) bqi.AppendOutcome {
+				return bqi.AppendOutcome{
+					RowErrors: []bqi.RowError{{Index: 0, Code: "INVALID_VALUE", Message: "bad row"}},
+				}
+			},
+		}
+		quarantine := &syncAppender{
+			appendFn: func(context.Context, [][]byte) bqi.AppendOutcome {
+				return bqi.AppendOutcome{
+					Err:     errors.New("writer is closed"),
+					Verdict: bqi.Verdict{Class: bqi.Retryable, Owner: bqi.OwnerExporterHelper, Label: bqi.LabelShutdown},
+				}
+			},
+		}
+		se.quarantine = quarantine
+
+		pushDone := make(chan error, 1)
+		go func() {
+			pushDone <- te.pushTraceData(context.Background(), newTestTraces(1))
+		}()
+		<-encodeEntered
+
+		// Shutdown runs to completion and clears se.quarantine while
+		// pushTraceData is paused inside quarantine encoding, between the
+		// non-nil quarantine check and the quarantine Append call.
+		if err := se.shutdown(context.Background()); err != nil {
+			t.Fatalf("shutdown() = %v, want nil", err)
+		}
+		close(releaseEncode)
+		if err := <-pushDone; err != nil {
+			t.Fatalf("pushTraceData() = %v, want nil", err)
+		}
+		if quarantine.appended.Load() != 1 {
+			t.Fatalf("stable quarantine reference appended = %d, want 1", quarantine.appended.Load())
+		}
+	})
+}
+
+type funcRowEncoder func(transform.Row) ([]byte, error)
+
+func (f funcRowEncoder) Encode(row transform.Row) ([]byte, error) { return f(row) }
 
 func TestLogsExporterStartupWarnsOnRedactedFallbackIdentityAttrs(t *testing.T) {
 	newSet := func() (component.TelemetrySettings, *observer.ObservedLogs) {

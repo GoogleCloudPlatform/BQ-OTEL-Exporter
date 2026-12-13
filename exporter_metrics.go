@@ -82,13 +82,13 @@ func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metric
 	}
 
 	decision := e.appendEncoded(ctx, encoded, pointIndex, opID)
-	if e.quarantine != nil {
+	if q := e.activeQuarantine(); q != nil {
 		entries := quarantineEntries(rejects, drops, rowToPoint, decision.rowErrors)
 		if len(entries) > 0 {
 			qCtx, cancel := e.quarantineContext(ctx)
 			qOpts := e.opts
 			qOpts.Context = qCtx
-			e.writeQuarantine(qCtx, entries, transform.MetricQuarantineRows(md, entries, qOpts), opID)
+			e.writeQuarantine(qCtx, q, entries, transform.MetricQuarantineRows(md, entries, qOpts), opID)
 			cancel()
 		}
 	}

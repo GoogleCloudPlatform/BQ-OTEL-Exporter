@@ -2678,14 +2678,23 @@ func (r realStream) AppendRows(ctx context.Context, data [][]byte, opts ...manag
 	return r.ms.AppendRows(ctx, data, opts...)
 }
 
-// Close reports a stream's expected terminal state as success. managedwriter
-// records io.EOF for a stream closed on purpose, and the cancellation of the
-// lifecycle context Writer.Close cancels just before closing the stream; a
-// clean shutdown is not a failure.
-func (r realStream) Close() error {
-	err := r.ms.Close()
-	if errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) {
+// normalizeStreamCloseError maps expected managedwriter terminal close states
+// to nil so clean shutdown is not reported as a failure. managedwriter records
+// io.EOF for an intentionally closed stream, context.Canceled after
+// Writer.CloseContext cancels the lifecycle context, and "writer not currently
+// attached" in non-multiplexed mode when an in-flight ManagedStream.AppendRows
+// already self-closed on <-ms.ctx.Done() before Close() ran.
+func normalizeStreamCloseError(err error) error {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) {
+		return nil
+	}
+	if strings.Contains(err.Error(), "writer not currently attached") {
 		return nil
 	}
 	return err
+}
+
+// Close reports a stream's expected terminal state as success.
+func (r realStream) Close() error {
+	return normalizeStreamCloseError(r.ms.Close())
 }

@@ -92,13 +92,13 @@ func (e *tracesExporter) pushTraceData(ctx context.Context, td ptrace.Traces) er
 
 	decision := e.appendEncoded(ctx, encoded, spanIndex, opID)
 	decision, _ = e.mergeOutcomeWithOffloadFailures(ctx, decision, offloadFailures, opID)
-	if e.quarantine != nil {
+	if q := e.activeQuarantine(); q != nil {
 		entries := quarantineEntries(rejects, drops, rowToSpan, decision.rowErrors)
 		if len(entries) > 0 {
 			qCtx, cancel := e.quarantineContext(ctx)
 			qOpts := e.opts
 			qOpts.Context = qCtx
-			e.writeQuarantine(qCtx, entries, transform.SpanQuarantineRows(td, entries, qOpts), opID)
+			e.writeQuarantine(qCtx, q, entries, transform.SpanQuarantineRows(td, entries, qOpts), opID)
 			cancel()
 		}
 	}

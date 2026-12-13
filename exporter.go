@@ -89,6 +89,12 @@ type rowEncoder interface {
 	Encode(row transform.Row) ([]byte, error)
 }
 
+// errWriterClosed is returned when a push reaches an exporter whose writer has
+// already been detached by Shutdown. It matches internal/bigquery's closed
+// writer error and is classified as a retryable shutdown error so
+// exporterhelper returns unacknowledged records to the queue.
+var errWriterClosed = errors.New("writer is closed")
+
 // signalExporter holds everything the signal pipelines share. The traces,
 // logs, and metrics exporters differ only in which table they target and how
 // they build rows.
@@ -105,9 +111,12 @@ type signalExporter struct {
 	lifetimeCancel context.CancelFunc
 	authCleanup    []func()
 
-	client io.Closer
-	writer rowAppender
-	enc    rowEncoder
+	// writerMu guards writer and quarantine between concurrent push calls and
+	// shutdown detach. Always released before any network call or wait.
+	writerMu sync.RWMutex
+	client   io.Closer
+	writer   rowAppender
+	enc      rowEncoder
 
 	// quarantine, quarantineClient, and quarantineEnc write the opt-in
 	// quarantine table on a client and stream of its own so an idle quarantine
@@ -1039,7 +1048,7 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 	}
 
 	multiplexed := e.cfg.Write.EnableMultiplexing && e.cfg.Write.StreamPoolSize <= 1
-	e.writer = bqi.NewWriter(lifetimeCtx, client, bqi.WriterOptions{
+	primaryWriter := bqi.NewWriter(lifetimeCtx, client, bqi.WriterOptions{
 		Project:             e.cfg.Project,
 		Dataset:             e.cfg.Dataset,
 		Table:               e.table,
@@ -1054,6 +1063,9 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 		Backpressure:        bp,
 		Multiplexed:         &multiplexed,
 	})
+	e.writerMu.Lock()
+	e.writer = primaryWriter
+	e.writerMu.Unlock()
 
 	startedFields := []zap.Field{
 		zap.String("destination", e.tableID()),
@@ -1077,7 +1089,7 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 		if qClient != nil {
 			e.quarantineClient = qClient
 		}
-		e.quarantine = bqi.NewWriter(lifetimeCtx, qClient, bqi.WriterOptions{
+		quarantineWriter := bqi.NewWriter(lifetimeCtx, qClient, bqi.WriterOptions{
 			Project:             e.cfg.Project,
 			Dataset:             e.cfg.Dataset,
 			Table:               e.cfg.Quarantine.Table,
@@ -1089,6 +1101,9 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 			Observer:            newWriterObserver(e.tel, signal, metadata.StreamRoleQuarantine),
 			Multiplexed:         &multiplexed,
 		})
+		e.writerMu.Lock()
+		e.quarantine = quarantineWriter
+		e.writerMu.Unlock()
 		startedFields = append(startedFields, zap.String("quarantine", e.quarantineTableID()))
 	}
 	if e.cfg.Offload.Enabled && e.offloader != nil {
@@ -1123,6 +1138,20 @@ func (e *signalExporter) quarantineTableID() string {
 	return fmt.Sprintf("%s.%s.%s", e.cfg.Project, e.cfg.Dataset, e.cfg.Quarantine.Table)
 }
 
+func (e *signalExporter) activeWriter() rowAppender {
+	e.writerMu.RLock()
+	w := e.writer
+	e.writerMu.RUnlock()
+	return w
+}
+
+func (e *signalExporter) activeQuarantine() rowAppender {
+	e.writerMu.RLock()
+	q := e.quarantine
+	e.writerMu.RUnlock()
+	return q
+}
+
 func (e *signalExporter) shutdown(ctx context.Context) error {
 	return e.shutdownStatus(ctx, true)
 }
@@ -1136,14 +1165,18 @@ func (e *signalExporter) shutdownStatus(ctx context.Context, report bool) error 
 	}
 	// In-flight appends drain against the caller's context deadline; whatever
 	// has not been acknowledged fails back to the persistent queue and is
-	// replayed after restart. Close the primary and quarantine writers
-	// concurrently under the same ctx so a stalled primary does not exhaust
-	// the quarantine writer's flush budget, then join errors in a fixed order.
+	// replayed after restart. Detach writer references under writerMu before
+	// waiting so concurrent pushes observe a consistent non-nil reference or a
+	// clean retryable shutdown error instead of racing on nil fields, then
+	// close primary and quarantine concurrently under the same ctx so a stalled
+	// primary does not exhaust quarantine's flush budget.
 	var errs []error
+	e.writerMu.Lock()
 	w := e.writer
 	q := e.quarantine
 	e.writer = nil
 	e.quarantine = nil
+	e.writerMu.Unlock()
 	switch {
 	case w != nil && q != nil:
 		var (
@@ -1317,7 +1350,15 @@ func (e *signalExporter) appendEncoded(
 	}
 	e.tel.RecordAppendBytes(ctx, signal, totalBytes)
 
-	out := e.writer.Append(ctx, encoded)
+	var out bqi.AppendOutcome
+	if w := e.activeWriter(); w == nil {
+		out = bqi.AppendOutcome{
+			Err:     errWriterClosed,
+			Verdict: bqi.Verdict{Class: bqi.Retryable, Owner: bqi.OwnerExporterHelper, Label: bqi.LabelShutdown},
+		}
+	} else {
+		out = w.Append(ctx, encoded)
+	}
 	e.tel.RecordAcknowledged(ctx, signal, out.AcknowledgedRows)
 
 	invalid := make(map[int]bool, len(out.RowErrors))
@@ -1591,7 +1632,7 @@ func quarantineRowReason(row transform.Row) string {
 // write, so quarantine_failed_rows covers everything targeted for quarantine
 // that never reached the table.
 func (e *signalExporter) writeQuarantine(
-	ctx context.Context, entries []transform.QuarantineEntry, rows []transform.Row, opID string,
+	ctx context.Context, q rowAppender, entries []transform.QuarantineEntry, rows []transform.Row, opID string,
 ) {
 	if unbuilt := len(entries) - len(rows); unbuilt > 0 {
 		signal := e.signalName()
@@ -1608,7 +1649,7 @@ func (e *signalExporter) writeQuarantine(
 		e.logger.Warn("quarantine budget exhausted; unwritten quarantine rows are dropped",
 			append(diag.Fields(e.quarantineTableID(), opID), zap.Int("rows", unbuilt))...)
 	}
-	e.quarantineRows(ctx, rows, opID)
+	e.quarantineRowsWith(ctx, q, rows, opID)
 }
 
 // quarantineReasonLabel is the reason label quarantineRowReason gives the
@@ -1638,6 +1679,10 @@ func (e *signalExporter) quarantineRowsDropped(ctx context.Context, rows []trans
 // append fails, the failure is logged without any row content and the rows
 // are dropped, exactly as they would be with quarantine disabled.
 func (e *signalExporter) quarantineRows(ctx context.Context, rows []transform.Row, opID string) {
+	e.quarantineRowsWith(ctx, e.activeQuarantine(), rows, opID)
+}
+
+func (e *signalExporter) quarantineRowsWith(ctx context.Context, q rowAppender, rows []transform.Row, opID string) {
 	if len(rows) == 0 {
 		return
 	}
@@ -1647,6 +1692,20 @@ func (e *signalExporter) quarantineRows(ctx context.Context, rows []transform.Ro
 	}
 	signal := e.signalName()
 	qid := e.quarantineTableID()
+	if q == nil || e.quarantineEnc == nil {
+		for _, row := range rows {
+			e.tel.RecordQuarantineFailed(ctx, signal, quarantineRowReason(row), 1)
+		}
+		e.logger.Warn("quarantine append failed; unacknowledged quarantine rows are dropped",
+			append(diag.Fields(qid, opID),
+				zap.Int("rows", len(rows)),
+				zap.Int("acknowledged", 0),
+				zap.Int("row_errors", 0),
+				zap.String("error_code", bqi.LabelShutdown),
+				zap.String("class", bqi.Retryable.String()),
+			)...)
+		return
+	}
 	encoded := make([][]byte, 0, len(rows))
 	encodedReasons := make([]string, 0, len(rows))
 	var encodedRows []transform.Row
@@ -1688,7 +1747,7 @@ func (e *signalExporter) quarantineRows(ctx context.Context, rows []transform.Ro
 		defer cancel()
 	}
 
-	out := e.quarantine.Append(qCtx, encoded)
+	out := q.Append(qCtx, encoded)
 	invalid := make(map[int]bool, len(out.RowErrors))
 	for _, re := range out.RowErrors {
 		if pos := int(re.Index); pos >= 0 && pos < len(encodedReasons) {

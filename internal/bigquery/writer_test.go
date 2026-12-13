@@ -7698,3 +7698,30 @@ func TestWriterCloseContext(t *testing.T) {
 		}
 	})
 }
+
+func TestNormalizeStreamCloseError(t *testing.T) {
+	otherErr := errors.New("transport reset")
+	for _, tc := range []struct {
+		name    string
+		in      error
+		wantErr error
+	}{
+		{name: "nil", in: nil, wantErr: nil},
+		{name: "eof", in: io.EOF, wantErr: nil},
+		{name: "wrapped_eof", in: fmt.Errorf("stream closed: %w", io.EOF), wantErr: nil},
+		{name: "canceled", in: context.Canceled, wantErr: nil},
+		{name: "simplex_already_detached", in: errors.New("writer not currently attached"), wantErr: nil},
+		{name: "wrapped_simplex_already_detached", in: fmt.Errorf("detach: %w", errors.New("writer not currently attached")), wantErr: nil},
+		{name: "unexpected_error_preserved", in: otherErr, wantErr: otherErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := normalizeStreamCloseError(tc.in)
+			if !errors.Is(got, tc.wantErr) {
+				t.Fatalf("normalizeStreamCloseError(%v) = %v, want %v", tc.in, got, tc.wantErr)
+			}
+			if tc.wantErr == nil && got != nil {
+				t.Fatalf("normalizeStreamCloseError(%v) = %v, want nil", tc.in, got)
+			}
+		})
+	}
+}
