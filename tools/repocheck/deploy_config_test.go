@@ -3920,9 +3920,9 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			}
 		}
 
-		// Live `helm upgrade` of an existing legacy digit-leading or >54-char
-		// StatefulSet release preserves spec.serviceName via `lookup` without
-		// hitting the post-lookup fallback DNS-1035 guard.
+		// Live `helm upgrade` of an existing legacy digit-leading or
+		// >54-char StatefulSet release preserves spec.serviceName via
+		// `lookup` without hitting the fallback DNS-1035 guard.
 		long55Release := strings.Repeat("a", 55)
 		for _, legacyRel := range []string{"1-prod", long55Release} {
 			relLookup := func(apiVersion, kind, namespace, name string) map[string]any {
@@ -3959,11 +3959,13 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			}
 		}
 
-		// Fresh installs / offline `helm template` renders (empty lookup) must
-		// reject unpinned releases whose `<release>-headless` Service name is not
-		// a valid DNS-1035 label (digit-leading, uppercase, or >54 chars -> >63 chars),
-		// while accepting the 54-char boundary (63-char `<release>-headless`) and
-		// explicit DNS-1035 overrides on digit-leading releases.
+		// Fresh installs and offline `helm template` renders (empty
+		// lookup) must reject unpinned releases whose
+		// `<release>-headless` Service name is not a valid DNS-1035
+		// label (digit-leading, uppercase, or >54 chars -> >63 chars),
+		// while accepting the 54-char boundary (63-char
+		// `<release>-headless`) and explicit DNS-1035 overrides on
+		// digit-leading releases.
 		for _, badDefaultRel := range []string{"1-prod", "123", "1e3", "My-Prod", long55Release} {
 			for _, unpinned := range []helmValuesEdit{
 				helmSet("", "persistentQueue", "serviceName"),
@@ -3977,7 +3979,7 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 					if err == nil || !strings.Contains(err.Error(), "valid DNS-1035 label") {
 						t.Errorf("negative control failed: %s for unpinned release %q returned %v, want DNS-1035 error", tmpl, badDefaultRel, err)
 					} else if !strings.Contains(err.Error(), "pin persistentQueue.serviceName=") || !strings.Contains(err.Error(), "54 characters") {
-						t.Errorf("%s error for unpinned release %q must distinguish offline upgrade pin vs fresh-install DNS-1035/54-char guidance, got: %v", tmpl, badDefaultRel, err)
+						t.Errorf("%s error for unpinned release %q = %v, want offline upgrade pin and fresh-install DNS-1035/54-char guidance", tmpl, badDefaultRel, err)
 					}
 				}
 			}
@@ -4071,9 +4073,10 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			t.Errorf("negative control failed: -bad release with matching pin returned %v, want DNS-1123 error", err)
 		}
 
-		// Numeric and scientific-notation release names pinned to themselves must
-		// render as quoted YAML strings (not integers or floats like 123 or 1000)
-		// across StatefulSet, Deployment, Service, ConfigMap, HPA, PVC, and ServiceAccount.
+		// Numeric and scientific-notation release names pinned to
+		// themselves must render as quoted YAML strings (not integers
+		// or floats like 123 or 1000) across StatefulSet, Deployment,
+		// Service, ConfigMap, HPA, PVC, and ServiceAccount.
 		for _, numRelease := range []string{"123", "1e3"} {
 			numPinValues := helmValues(t, map[string]any{
 				"persistentQueue": map[string]any{
@@ -4107,13 +4110,9 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 					t.Errorf("release %q %s = %T(%v), want string(%q)", numRelease, check.label, check.val, check.val, numRelease)
 				}
 			}
-			if got := testsupport.YAMLPath(stsDoc, "spec", "template", "spec", "volumes"); got != nil {
-				vols, _ := got.([]any)
-				if cfgVol, ok := findPortEntry(vols, "config"); !ok || testsupport.YAMLPath(cfgVol, "configMap", "name") != wantConfigName {
-					t.Errorf("release %q StatefulSet config volume = %v (found=%v), want configMap.name=%q", numRelease, cfgVol, ok, wantConfigName)
-				}
-			} else {
-				t.Errorf("release %q StatefulSet missing volumes", numRelease)
+			stsVols, _ := testsupport.YAMLPath(stsDoc, "spec", "template", "spec", "volumes").([]any)
+			if cfgVol, ok := findPortEntry(stsVols, "config"); !ok || testsupport.YAMLPath(cfgVol, "configMap", "name") != wantConfigName {
+				t.Errorf("release %q StatefulSet config volume = %v (found=%v), want configMap.name=%q", numRelease, cfgVol, ok, wantConfigName)
 			}
 
 			svcRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, numRelease, "service.yaml", numPinValues, nil)
@@ -4189,6 +4188,12 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			pvcDeployRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, numRelease, "deployment.yaml", pvcValues, nil)
 			if err != nil {
 				t.Fatalf("rendering persistence deployment.yaml for release %q: %v", numRelease, err)
+			}
+			if !strings.Contains(pvcDeployRaw, fmt.Sprintf("name: %q", wantConfigName)) {
+				t.Errorf("release %q persistence deployment.yaml did not quote configMap volume name %q:\n%s", numRelease, wantConfigName, pvcDeployRaw)
+			}
+			if !strings.Contains(pvcDeployRaw, fmt.Sprintf("claimName: %q", wantQueueName)) {
+				t.Errorf("release %q persistence deployment.yaml did not quote PVC claimName %q:\n%s", numRelease, wantQueueName, pvcDeployRaw)
 			}
 			pvcDeployDoc := testsupport.ParseYAMLMap(t, numRelease+" persistence deployment.yaml", pvcDeployRaw)
 			pvcVols, _ := testsupport.YAMLPath(pvcDeployDoc, "spec", "template", "spec", "volumes").([]any)
@@ -5055,7 +5060,7 @@ func TestHelmCLITemplateValidation(t *testing.T) {
 			}
 		}
 
-		for _, unpinnedBadRel := range []string{"1-prod", strings.Repeat("a", 55)} {
+		for _, unpinnedBadRel := range []string{"1-prod", "123", "1e3"} {
 			badDefaultOut, badDefaultErr, err := runHelm("template", unpinnedBadRel, chartPath,
 				"--set", "persistentQueue.enabled=true",
 			)
