@@ -6,6 +6,7 @@ package bigquery
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand"
 	"net"
 	"sync"
@@ -1400,5 +1401,18 @@ func TestManagedWriterSimplexDoubleCloseReturnsNil(t *testing.T) {
 	}
 	if err := rs.Close(); err != nil {
 		t.Fatalf("second realStream.Close() = %v, want nil", err)
+	}
+
+	// Capture the raw detach error returned by managedwriter on a closed simplex
+	// stream and verify that wrapping it in a first-message multi-error alongside
+	// another error preserves the sibling error.
+	detachErr := ms.Close()
+	if detachErr == nil || detachErr.Error() != errMsgWriterNotAttached {
+		t.Fatalf("raw ms.Close() = %v, want %q", detachErr, errMsgWriterNotAttached)
+	}
+	otherErr := errors.New("stream flush failed")
+	wrapped := fmt.Errorf("%w", firstMsgMultiErr{errs: []error{detachErr, otherErr}})
+	if got := normalizeStreamCloseError(wrapped); !errors.Is(got, otherErr) {
+		t.Fatalf("normalizeStreamCloseError(%v) = %v, want %v", wrapped, got, otherErr)
 	}
 }

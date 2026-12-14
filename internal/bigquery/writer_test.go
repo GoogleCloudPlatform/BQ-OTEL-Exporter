@@ -7774,9 +7774,43 @@ func (e firstMsgMultiErr) Error() string {
 
 func (e firstMsgMultiErr) Unwrap() []error { return e.errs }
 
+type detachTextMultiErr struct {
+	errs []error
+}
+
+func (e *detachTextMultiErr) Error() string { return errMsgWriterNotAttached }
+
+func (e *detachTextMultiErr) Unwrap() []error { return e.errs }
+
+type customIsErr struct {
+	target error
+	inner  error
+}
+
+func (e *customIsErr) Error() string { return "custom close error" }
+
+func (e *customIsErr) Is(target error) bool { return target == e.target }
+
+func (e *customIsErr) Unwrap() error { return e.inner }
+
+type cyclicErr struct {
+	next error
+}
+
+func (e *cyclicErr) Error() string { return errMsgWriterNotAttached }
+
+func (e *cyclicErr) Unwrap() error { return e.next }
+
 func TestNormalizeStreamCloseError(t *testing.T) {
 	otherErr := errors.New("transport reset")
 	detachErr := errors.New("writer not currently attached")
+	emptyMulti := &detachTextMultiErr{}
+	allNilMulti := &detachTextMultiErr{errs: []error{nil, nil}}
+	cyclic := &cyclicErr{}
+	cyclic.next = cyclic
+	customEOF := &customIsErr{target: io.EOF, inner: errors.New("underlying detail")}
+	customCanceled := &customIsErr{target: context.Canceled}
+
 	for _, tc := range []struct {
 		name    string
 		in      error
@@ -7786,15 +7820,25 @@ func TestNormalizeStreamCloseError(t *testing.T) {
 		{name: "eof", in: io.EOF, wantErr: nil},
 		{name: "wrapped_eof", in: fmt.Errorf("stream closed: %w", io.EOF), wantErr: nil},
 		{name: "canceled", in: context.Canceled, wantErr: nil},
+		{name: "custom_is_eof_with_inner", in: fmt.Errorf("wrap: %w", customEOF), wantErr: nil},
+		{name: "custom_is_canceled", in: customCanceled, wantErr: nil},
 		{name: "simplex_already_detached", in: detachErr, wantErr: nil},
 		{name: "wrapped_simplex_already_detached", in: fmt.Errorf("detach: %w", detachErr), wantErr: nil},
 		{name: "multi_wrapped_simplex_already_detached", in: fmt.Errorf("outer: %w", fmt.Errorf("detach: %w", detachErr)), wantErr: nil},
 		{name: "joined_wrapped_detach_with_nil", in: errors.Join(fmt.Errorf("detach: %w", detachErr), nil), wantErr: nil},
+		{name: "joined_all_expected_sentinels", in: errors.Join(detachErr, io.EOF, context.Canceled), wantErr: nil},
 		{name: "first_msg_multi_only_detach", in: firstMsgMultiErr{errs: []error{fmt.Errorf("detach: %w", detachErr)}}, wantErr: nil},
 		{name: "first_msg_multi_with_other_error_preserved", in: firstMsgMultiErr{errs: []error{detachErr, otherErr}}, wantErr: otherErr},
+		{name: "wrapped_first_msg_multi_with_other_error_preserved", in: fmt.Errorf("%w", firstMsgMultiErr{errs: []error{detachErr, otherErr}}), wantErr: otherErr},
 		{name: "multi_wrap_fmt_with_other_error_preserved", in: fmt.Errorf("wrap: %w: %w", detachErr, otherErr), wantErr: otherErr},
 		{name: "joined_detach_with_other_error_preserved", in: errors.Join(detachErr, otherErr), wantErr: otherErr},
+		{name: "joined_detach_eof_with_other_error_preserved", in: errors.Join(detachErr, io.EOF, otherErr), wantErr: otherErr},
+		{name: "joined_detach_canceled_with_other_error_preserved", in: errors.Join(detachErr, context.Canceled, otherErr), wantErr: otherErr},
 		{name: "wrapped_joined_detach_with_other_error_preserved", in: fmt.Errorf("close: %w", errors.Join(detachErr, otherErr)), wantErr: otherErr},
+		{name: "wrapped_joined_eof_with_other_error_preserved", in: fmt.Errorf("close: %w", errors.Join(io.EOF, otherErr)), wantErr: otherErr},
+		{name: "empty_multi_with_detach_msg_preserved", in: emptyMulti, wantErr: emptyMulti},
+		{name: "all_nil_multi_with_detach_msg_preserved", in: allNilMulti, wantErr: allNilMulti},
+		{name: "cyclic_detach_msg_preserved", in: cyclic, wantErr: cyclic},
 		{name: "substring_detach_without_exact_match_preserved", in: fmt.Errorf("prefix: writer not currently attached: %w", otherErr), wantErr: otherErr},
 		{name: "unexpected_error_preserved", in: otherErr, wantErr: otherErr},
 	} {

@@ -2680,31 +2680,44 @@ func (r realStream) AppendRows(ctx context.Context, data [][]byte, opts ...manag
 
 const errMsgWriterNotAttached = "writer not currently attached"
 
-// isStreamDetachedError matches managedwriter's exact non-multiplexed detach
-// message through single-error wrappers without swallowing unrelated causes in
-// multi-error joins. Multi-error wrappers are inspected before Error() so a
-// multi-error whose Error() formats only its first child cannot mask siblings.
-func isStreamDetachedError(err error) bool {
-	for err != nil {
-		if multi, ok := err.(interface{ Unwrap() []error }); ok {
-			hasChild := false
-			for _, sub := range multi.Unwrap() {
-				if sub == nil {
-					continue
-				}
-				hasChild = true
-				if !isStreamDetachedError(sub) {
-					return false
-				}
+const maxCloseErrorDepth = 64
+
+// isExpectedStreamCloseError matches managedwriter's expected terminal close
+// sentinels (io.EOF, context.Canceled, and the exact non-multiplexed detach
+// message) through single-error wrappers and multi-error joins. Multi-error
+// wrappers are inspected before single-error unwrapping, custom Is, and Error()
+// so one expected branch or first-child message cannot mask unrelated siblings,
+// and single-error wrappers are unwrapped before matching bare Error() text.
+func isExpectedStreamCloseError(err error) bool {
+	return isExpectedStreamCloseErrorDepth(err, 0)
+}
+
+func isExpectedStreamCloseErrorDepth(err error, depth int) bool {
+	if err == nil || depth > maxCloseErrorDepth {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		hasChild := false
+		for _, sub := range multi.Unwrap() {
+			if sub == nil {
+				continue
 			}
-			return hasChild
+			hasChild = true
+			if !isExpectedStreamCloseErrorDepth(sub, depth+1) {
+				return false
+			}
 		}
-		if err.Error() == errMsgWriterNotAttached {
+		return hasChild
+	}
+	if matcher, ok := err.(interface{ Is(error) bool }); ok {
+		if matcher.Is(io.EOF) || matcher.Is(context.Canceled) {
 			return true
 		}
-		err = errors.Unwrap(err)
 	}
-	return false
+	if inner := errors.Unwrap(err); inner != nil {
+		return isExpectedStreamCloseErrorDepth(inner, depth+1)
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) || err.Error() == errMsgWriterNotAttached
 }
 
 // normalizeStreamCloseError maps expected managedwriter terminal close states
@@ -2714,10 +2727,7 @@ func isStreamDetachedError(err error) bool {
 // attached" in non-multiplexed mode when an in-flight ManagedStream.AppendRows
 // already self-closed on <-ms.ctx.Done() before Close() ran.
 func normalizeStreamCloseError(err error) error {
-	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) {
-		return nil
-	}
-	if isStreamDetachedError(err) {
+	if err == nil || isExpectedStreamCloseError(err) {
 		return nil
 	}
 	return err

@@ -6023,6 +6023,13 @@ func runSignalCase(
 
 	appendEntered := make(chan struct{})
 	releaseAppend := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			close(releaseAppend)
+		})
+	}
+	defer release()
 	se.writer = &syncAppender{
 		appendFn: func(_ context.Context, rows [][]byte) bqi.AppendOutcome {
 			appendedRows.Store(int32(len(rows)))
@@ -6055,14 +6062,38 @@ func runSignalCase(
 	select {
 	case <-appendEntered:
 	case <-timer.C:
-		close(releaseAppend)
+		release()
 		return detachedQuarantineResult{}, errors.New("primary.Append did not start within 5s")
 	}
 
-	shutdownErr := se.shutdown(ctx)
-	close(releaseAppend)
-	if shutdownErr != nil {
-		return detachedQuarantineResult{}, fmt.Errorf("shutdown(): %w", shutdownErr)
+	shutdownDone := make(chan error, 1)
+	go func() {
+		shutdownDone <- se.shutdown(ctx)
+	}()
+
+	shutdownTimer := time.NewTimer(5 * time.Second)
+	defer shutdownTimer.Stop()
+	select {
+	case shutdownErr := <-shutdownDone:
+		release()
+		if shutdownErr != nil {
+			return detachedQuarantineResult{}, fmt.Errorf("shutdown(): %w", shutdownErr)
+		}
+	case <-shutdownTimer.C:
+		release()
+		drainTimer := time.NewTimer(2 * time.Second)
+		defer drainTimer.Stop()
+		select {
+		case err := <-pushDone:
+			_ = err
+		case <-drainTimer.C:
+		}
+		select {
+		case err := <-shutdownDone:
+			_ = err
+		case <-drainTimer.C:
+		}
+		return detachedQuarantineResult{}, errors.New("shutdown() did not finish within 5s while primary.Append was blocked")
 	}
 
 	pushTimer := time.NewTimer(5 * time.Second)
