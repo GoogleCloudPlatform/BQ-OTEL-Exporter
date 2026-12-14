@@ -7048,6 +7048,12 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 	var readerSamples atomic.Int64
 	var readerErr atomic.Pointer[string]
 	var readerWG sync.WaitGroup
+	var stopOnce sync.Once
+	stopAllReaders := func() {
+		stopOnce.Do(func() { close(stopReaders) })
+		readerWG.Wait()
+	}
+	defer stopAllReaders()
 	for range 4 {
 		readerWG.Add(1)
 		go func() {
@@ -7066,7 +7072,6 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 				if n == 0 && c == 0 {
 					continue
 				}
-				readerSamples.Add(1)
 				if c < n {
 					msg := fmt.Sprintf("notifications outpaced count: notif=%d count=%d", n, c)
 					readerErr.CompareAndSwap(nil, &msg)
@@ -7079,6 +7084,11 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 					msg := fmt.Sprintf("inconsistent snapshot: notif=%d count=%d schema=%v desc=%v", n, c, s, d)
 					readerErr.CompareAndSwap(nil, &msg)
 					return
+				}
+				// Require an in-flight snapshot so
+				// final-version reads do not pass.
+				if s.GetFields()[0].GetMaxLength() < updates {
+					readerSamples.Add(1)
 				}
 			}
 		}()
@@ -7094,7 +7104,11 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 			deadline := time.Now().Add(5 * time.Second)
 			for spins := 0; readerSamples.Load() == 0 && readerErr.Load() == nil; spins++ {
 				if time.Now().After(deadline) {
-					break
+					stopAllReaders()
+					if msg := readerErr.Load(); msg != nil {
+						t.Fatal(*msg)
+					}
+					t.Fatalf("Phase 2 readerSamples = 0, want > 0")
 				}
 				runtime.Gosched()
 				if spins&63 == 63 {
@@ -7103,8 +7117,7 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 			}
 		}
 	}
-	close(stopReaders)
-	readerWG.Wait()
+	stopAllReaders()
 	if msg := readerErr.Load(); msg != nil {
 		t.Fatal(*msg)
 	}
