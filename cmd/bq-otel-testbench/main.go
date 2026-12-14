@@ -267,6 +267,21 @@ func parseIntCSV(raw string) ([]int, error) {
 	return out, nil
 }
 
+// writeJSONOutDir returns the target directory for temp-file creation.
+// It uses filepath.Split instead of filepath.Dir so ".." segments after
+// symlinked parents are preserved until kernel resolution, maps empty dirs
+// to ".", and turns bare Windows volume names (e.g. "C:") into "C:.".
+func writeJSONOutDir(path string) string {
+	dir, _ := filepath.Split(path)
+	if dir == "" {
+		return "."
+	}
+	if dir == filepath.VolumeName(dir) {
+		return dir + "."
+	}
+	return dir
+}
+
 func writeJSONOut(path string, data []byte) error {
 	// Write directly to existing non-regular destinations (e.g. /dev/null,
 	// /dev/stdout, named pipes) instead of replacing them via temp+rename.
@@ -274,8 +289,7 @@ func writeJSONOut(path string, data []byte) error {
 		return os.WriteFile(path, data, 0o600)
 	}
 
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	tmp, err := os.CreateTemp(writeJSONOutDir(path), ".json-out.tmp-*")
 	if err != nil {
 		return err
 	}
