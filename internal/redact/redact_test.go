@@ -1687,7 +1687,8 @@ func TestTracesScrubSpanNameStatusMessageAndEventName(t *testing.T) {
 		if out := r.Traces(clean); out != clean {
 			t.Fatal("clean batch with non-empty span strings must not clone")
 		}
-		// regexp.MatchString uses sync.Pool, which drops items under -race.
+		// regexp.MatchString uses sync.Pool, which drops items under
+		// -race.
 		if !raceEnabled {
 			if allocs := testing.AllocsPerRun(100, func() {
 				if out := r.Traces(clean); out != clean {

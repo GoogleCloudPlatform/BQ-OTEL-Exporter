@@ -287,8 +287,8 @@ with a match is copied once. The masked form is what reaches:
 - the Storage Write API rows;
 - `otel_quarantine` rows, including `raw_payload` and `raw_attributes`.
 
-Scanned: resource and scope attributes; span names, span status messages, and
-span event names, log event names, and log severity text (for value patterns);
+Scanned: resource and scope attributes; span names, span status messages, span
+event names, log event names, and log severity text (for value patterns);
 span, span event, and span link attributes; log record attributes; metric
 metadata, data point attributes, and exemplar filtered attributes; and, when
 `redaction.redact_log_body` is `true`, string, map, and slice log bodies.
