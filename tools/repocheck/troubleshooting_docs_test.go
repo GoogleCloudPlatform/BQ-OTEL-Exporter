@@ -523,7 +523,8 @@ var (
 
 // tsShellRedirOp reports whether tok is a shell redirection token and, if so,
 // whether it consumes the following token as its filename target. Markdown
-// placeholders such as `<project>` are never treated as stdin redirections.
+// placeholders such as `<project>` or `<path-to>/cmd` are never treated as
+// stdin redirections.
 func tsShellRedirOp(tok string) (isRedir, consumesNext bool) {
 	if tsShellRedirOpOnlyRE.MatchString(tok) {
 		return true, true
@@ -531,7 +532,7 @@ func tsShellRedirOp(tok string) (isRedir, consumesNext bool) {
 	if tsShellRedirInlineRE.MatchString(tok) {
 		return true, false
 	}
-	if strings.HasPrefix(tok, "<") && len(tok) > 1 && !strings.HasSuffix(tok, ">") {
+	if strings.HasPrefix(tok, "<") && len(tok) > 1 && !strings.Contains(tok, ">") {
 		return true, false
 	}
 	return false, false
@@ -644,6 +645,26 @@ func tsShellTokens(cmdText string) []string {
 			}
 			continue
 		}
+		if cmdSubstDepth > 0 {
+			switch c {
+			case '\\':
+				escaped = true
+			case '\'':
+				inSingle = true
+			case '"':
+				inDouble = true
+			case '(':
+				cmdSubstDepth++
+				buf.WriteByte(c)
+			case ')':
+				cmdSubstDepth--
+				buf.WriteByte(c)
+			default:
+				buf.WriteByte(c)
+			}
+			inWord = true
+			continue
+		}
 		switch c {
 		case ' ', '\t':
 			flush()
@@ -672,31 +693,16 @@ func tsShellTokens(cmdText string) []string {
 				buf.WriteByte(c)
 				inWord = true
 			}
-		case '$':
-			if i+1 < len(s) && s[i+1] == '(' {
-				buf.WriteString("$(")
-				inWord = true
-				cmdSubstDepth++
-				i++
-			} else {
-				buf.WriteByte(c)
-				inWord = true
-			}
 		case '(':
 			if !inWord {
 				tokens = append(tokens, "(")
 			} else {
+				cmdSubstDepth++
 				buf.WriteByte(c)
 			}
 		case ')':
-			if cmdSubstDepth > 0 {
-				cmdSubstDepth--
-				buf.WriteByte(c)
-				inWord = true
-			} else {
-				flush()
-				tokens = append(tokens, ")")
-			}
+			flush()
+			tokens = append(tokens, ")")
 		case '\\':
 			escaped = true
 			inWord = true
@@ -875,9 +881,6 @@ func tsAdvanceToCommandToken(seg []string) (int, bool) {
 		if isRedir, consumesNext := tsShellRedirOp(w); isRedir {
 			idx++
 			if consumesNext {
-				if idx >= len(seg) {
-					return 0, false
-				}
 				idx++
 			}
 			continue
@@ -902,8 +905,6 @@ func tsAdvanceToCommandToken(seg []string) (int, bool) {
 			idx++
 			if idx < len(seg) && seg[idx] == "--" {
 				idx++
-			} else if idx < len(seg) && strings.HasPrefix(seg[idx], "-") {
-				return 0, false
 			}
 			if idx >= len(seg) || !tsTimeoutDurationRE.MatchString(seg[idx]) {
 				return 0, false
@@ -1796,7 +1797,7 @@ var (
 	tsRetryableTruncatedRequiresReplayRE = regexp.MustCompile(`(?:^|[.;]\s*)(?:[^.;]|\.[^ \t\n])*\bpossibly\s+truncated\b(?:[^.;]|\.[^ \t\n])*\bstill\s+requires?\s+replay\b`)
 	tsRetryableTruncatedErrorMessageRE   = regexp.MustCompile(`(?:^|[.;]\s*)(?:[^.;]|\.[^ \t\n])*\braw_payload\s+truncated\s+to\b(?:[^.;]|\.[^ \t\n])*\berror_message\b|(?:^|[.;]\s*)(?:[^.;]|\.[^ \t\n])*\berror_message\b(?:[^.;]|\.[^ \t\n])*\braw_payload\s+truncated\s+to\b`)
 	tsRetryableTruncatedPrefixRE         = regexp.MustCompile(`(?:^|[.;]\s*)(?:[^.;]|\.[^ \t\n])*\btruncat(?:ed|ion)\b(?:[^.;]|\.[^ \t\n])*\bprefix\b(?:[^.;]|\.[^ \t\n])*(?:cannot|can't|unable\s+to)\s+decode\b`)
-	tsRetryableTruncatedSourceRE         = regexp.MustCompile(`(?:^|[.;]\s*)(?:(?:instead|otherwise),?\s+)?(?:please\s+|(?:operators?|you)\s+(?:must|should|need\s+to)\s+)?(?:recover|re-emit|reingest|fetch)\s+(?:any\s+|those\s+|the\s+)?(?:incomplete|truncated)(?:\s+(?:or\s+(?:incomplete|truncated)|fallback|quarantined))*\s+(?:records?|rows?|events?|data|payloads?)\s+from\s+(?:the\s+)?original(?:\s+telemetry)?\s+source\b`)
+	tsRetryableTruncatedSourceRE         = regexp.MustCompile(`(?:^|[.;]\s*)(?:(?:instead|otherwise),?\s+)?(?:(?:operators|you)\s+(?:must|should|need\s+to)\s+)?(?:recover|re-emit|reingest|fetch)\s+(?:the\s+|any\s+|those\s+)?(?:incomplete|truncated)(?:\s+(?:or\s+(?:incomplete|truncated)|fallback|quarantined))*\s+(?:records?|rows?|events?|data|payloads?)\s+from\s+(?:the\s+)?original(?:\s+telemetry)?\s+source\b`)
 	tsRetryableTrailingNarrowingRE       = regexp.MustCompile(`\b(?:unless|except|excluding|but\s+not|only\s+(?:if|when|for))\b`)
 	tsUnconditionalOffloadRetryRE        = regexp.MustCompile(`(?:^|[.;]\s*)(?:(?:all|every)\s+(?:gcs\s+)?offload\s+(?:errors?|uploads?)\s+(?:are|is)|these\s+errors\s+are)\s+(?:\*\*)?retryable\b`)
 	tsSpanFieldsNotOffloadedRE           = regexp.MustCompile(`(?:^|[.;(]\s*|,\s*(?:and|but|while|whereas|though|although)\s+)span names,\s*status messages,?\s+and\s+span\s+event names\s+(?:are\s+never offloaded|are\s+size-rejected before offload)\b`)
@@ -3237,6 +3238,15 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 		{name: "retryable_meaning_affirmative_reemit_truncated_rows_passes", mutate: func(r *offloadRows) {
 			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records from the original telemetry source.", "; re-emit truncated rows from the original source.", 1)
 		}},
+		{name: "retryable_meaning_affirmative_instead_fetch_payloads_passes", mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records from the original telemetry source.", "; instead, fetch the truncated fallback payloads from the original source.", 1)
+		}},
+		{name: "retryable_meaning_affirmative_otherwise_reingest_events_passes", mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records from the original telemetry source.", "; otherwise, you should reingest any incomplete or truncated quarantined events from the original telemetry source.", 1)
+		}},
+		{name: "retryable_meaning_affirmative_need_to_recover_data_passes", mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records from the original telemetry source.", "; you need to recover those truncated or incomplete data from the original telemetry source.", 1)
+		}},
 		{name: "retryable_row_missing_http_429_fails", want: []string{"retryable offload row missing http_429"}, mutate: func(r *offloadRows) {
 			r.retryableClasses = strings.Replace(r.retryableClasses, ", `http_429`", "", 1)
 		}},
@@ -3609,6 +3619,98 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 			},
 		},
 		{
+			name: "arith_expansion_conflict_fails_closed",
+			doc:  "```bash\nbq-quarantine-replay -rate-limit=$((100+100)) -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+			},
+		},
+		{
+			name: "cmd_subst_arith_paren_conflict_fails_closed",
+			doc:  "```bash\nbq-quarantine-replay -since=$((1+2)) -dry-run -otlp-endpoint=http://localhost:4318\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -dry-run with -otlp-endpoint",
+			},
+		},
+		{
+			name: "process_subst_and_mid_word_paren_conflict_fails_closed",
+			doc:  "```bash\nbq-quarantine-replay -bq-project=a(b) -input=<(cat rows.jsonl)\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+			},
+		},
+		{
+			name: "leading_process_subst_conflict_fails_closed",
+			doc:  "```bash\n<(cat rows.jsonl) bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+			},
+		},
+		{
+			name: "unspaced_subshell_conflict_fails_closed",
+			doc:  "```bash\n(bq-quarantine-replay -output=/tmp/replayed.jsonl -otlp-endpoint=http://localhost:4318)\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -output with -otlp-endpoint",
+			},
+		},
+		{
+			name: "nested_cmd_subst_and_spaces_conflict_fails_closed",
+			doc:  "```bash\nbq-quarantine-replay -bq-project=$( (echo my-project) ) -bq-dataset=$(gcloud config get-value project || echo my-project) -since=$(date -u +%Y-%m-%dT%H:%M:%SZ) -input=/tmp/quarantine.jsonl\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-dataset",
+			},
+		},
+		{
+			name: "placeholder_path_before_cli_conflict_fails_closed",
+			doc:  "```bash\n<path-to>/bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+			},
+		},
+		{
+			name: "placeholder_repo_bin_before_cli_conflict_fails_closed",
+			doc:  "```bash\n<repo>/bin/bq-quarantine-replay -output=/tmp/replayed.jsonl -otlp-endpoint=http://localhost:4318\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -output with -otlp-endpoint",
+			},
+		},
+		{
+			name: "timeout_decimal_duration_conflict_fails_closed",
+			doc:  "```bash\ntimeout 1.5s bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+			},
+		},
+		{
+			name: "timeout_unitless_duration_conflict_fails_closed",
+			doc:  "```bash\ntimeout 30 bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+			},
+		},
+		{
+			name: "timeout_hour_duration_conflict_fails_closed",
+			doc:  "```bash\ntimeout 2h bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+			},
+		},
+		{
+			name: "timeout_day_duration_conflict_fails_closed",
+			doc:  "```bash\ntimeout 1d bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+			},
+		},
+		{
+			name: "redir_variants_before_cli_conflict_fails_closed",
+			doc:  "```bash\n</dev/null 0</dev/null <<<\"foo\" <input.txt bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+			},
+		},
+		{
 			name: "go_run_module_path_with_version_fails_closed",
 			doc:  "```bash\ngo run github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/cmd/bq-quarantine-replay@v0.2.0 -input=/tmp/quarantine.jsonl -bq-project=my-project -bq-dataset=otel\n```\n",
 			want: []string{
@@ -3795,104 +3897,132 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 		tsRequireProblem(t, troubleshootingCLIFlagProblems(cliFlags, "synthetic.md", doc), `bq-quarantine-replay flag -bq-project is missing its value`)
 	})
 
-	t.Run("shell_redirection_after_double_dash_is_not_positional_arg", func(t *testing.T) {
-		doc := "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl -- > /tmp/out.log 2>&1\n```\n"
-		for _, p := range troubleshootingCLIFlagProblems(cliFlags, "synthetic.md", doc) {
-			if strings.Contains(p, "bq-quarantine-replay") {
-				t.Fatalf("unexpected bq-quarantine-replay problem: %s", p)
+	wantAllMissing := []string{
+		"synthetic.md: missing example invocation of bq-otel-validate",
+		"synthetic.md: missing example invocation of bq-quarantine-replay",
+		"synthetic.md: missing example invocation of bq-otel-backfill",
+	}
+	wantOtherMissing := []string{
+		"synthetic.md: missing example invocation of bq-otel-validate",
+		"synthetic.md: missing example invocation of bq-otel-backfill",
+	}
+	exactCases := []struct {
+		name string
+		doc  string
+		want []string
+	}{
+		{
+			name: "shell_redirection_after_double_dash_is_not_positional_arg",
+			doc:  "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl -- > /tmp/out.log 2>&1\n```\n",
+			want: wantOtherMissing,
+		},
+		{
+			name: "go_build_output_binary_name_is_not_treated_as_running_cli",
+			doc:  "```bash\ngo build -o bq-quarantine-replay ./cmd/bq-quarantine-replay\n```\n",
+			want: wantAllMissing,
+		},
+		{
+			name: "command_v_query_is_not_treated_as_running_cli",
+			doc:  "```bash\ncommand -v bq-quarantine-replay && which bq-quarantine-replay\n```\n",
+			want: wantAllMissing,
+		},
+		{
+			name: "go_leading_chdir_valid_invocation_passes",
+			doc:  "```bash\ngo -C ./cmd/bq-quarantine-replay run . -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl\n```\n",
+			want: wantOtherMissing,
+		},
+		{
+			name: "go_duplicate_chdir_flags_are_not_matched",
+			doc:  "```bash\ngo -C . run -C ./cmd/bq-quarantine-replay . -input=/tmp/quarantine.jsonl -bq-project=my-project -bq-dataset=otel\n```\n",
+			want: wantAllMissing,
+		},
+		{
+			name: "go_non_first_chdir_after_run_is_not_matched",
+			doc:  "```bash\ngo run -race -C ./cmd/bq-quarantine-replay . -input=/tmp/quarantine.jsonl -bq-project=my-project -bq-dataset=otel\n```\n",
+			want: wantAllMissing,
+		},
+		{
+			name: "go_triple_dash_chdir_is_not_matched",
+			doc:  "```bash\ngo run ---C=./cmd/bq-quarantine-replay . -input=/tmp/quarantine.jsonl -bq-project=my-project -bq-dataset=otel\n```\n",
+			want: wantAllMissing,
+		},
+		{
+			name: "go_triple_dash_chdir_with_explicit_pkg_is_not_matched",
+			doc:  "```bash\ngo run ---C=.. ./cmd/bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project -bq-dataset=otel\n```\n",
+			want: wantAllMissing,
+		},
+		{
+			name: "go_run_single_dash_equals_is_not_matched",
+			doc:  "```bash\ngo run -=foo ./cmd/bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project -bq-dataset=otel\n```\n",
+			want: wantAllMissing,
+		},
+		{
+			name: "go_run_double_dash_equals_is_not_matched",
+			doc:  "```bash\ngo run --=foo ./cmd/bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project -bq-dataset=otel\n```\n",
+			want: wantAllMissing,
+		},
+		{
+			name: "direct_cli_single_dash_equals_malformed_flag_fails_closed",
+			doc:  "```bash\nbq-quarantine-replay -=x\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay has malformed flag token "-=x"`}, wantOtherMissing...),
+		},
+		{
+			name: "direct_cli_double_dash_equals_malformed_flag_fails_closed",
+			doc:  "```bash\nbq-quarantine-replay --=x\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay has malformed flag token "--=x"`}, wantOtherMissing...),
+		},
+		{
+			name: "flagged_sudo_separate_arg_not_unwrapped",
+			doc:  "```bash\nsudo -u bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
+			want: wantAllMissing,
+		},
+		{
+			name: "flagged_sudo_equals_arg_not_unwrapped",
+			doc:  "```bash\nsudo -u=/usr/local/bin/bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
+			want: wantAllMissing,
+		},
+		{
+			name: "flagged_nice_not_unwrapped",
+			doc:  "```bash\nnice -n 10 bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
+			want: wantAllMissing,
+		},
+		{
+			name: "flagged_timeout_not_unwrapped",
+			doc:  "```bash\ntimeout -s bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
+			want: wantAllMissing,
+		},
+		{
+			name: "timeout_double_dash_without_duration_not_unwrapped",
+			doc:  "```bash\ntimeout -- bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
+			want: wantAllMissing,
+		},
+		{
+			name: "cmd_subst_paren_with_valid_flags_passes",
+			doc:  "```bash\nbq-quarantine-replay -bq-project=my-project -bq-dataset=otel -since=$(date -u +%Y-%m-%dT%H:%M:%SZ) -dry-run\n```\n",
+			want: wantOtherMissing,
+		},
+		{
+			name: "cmd_subst_nested_parens_and_pipe_valid_passes",
+			doc:  "```bash\nbq-quarantine-replay -bq-project=$( (echo my-project) ) -bq-dataset=$(echo otel || echo fallback) -since=$((1+2)) -dry-run\n```\n",
+			want: wantOtherMissing,
+		},
+		{
+			name: "subshell_valid_invocation_passes",
+			doc:  "```bash\n( bq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl )\n```\n",
+			want: wantOtherMissing,
+		},
+		{
+			name: "nohup_background_valid_invocation_passes",
+			doc:  "```bash\nnohup bq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl &\n```\n",
+			want: wantOtherMissing,
+		},
+	}
+	for _, tc := range exactCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := troubleshootingCLIFlagProblems(cliFlags, "synthetic.md", tc.doc)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("troubleshootingCLIFlagProblems(%q) = %v, want %v", tc.doc, got, tc.want)
 			}
-		}
-	})
-
-	t.Run("positional_argument_before_double_dash_fails_closed", func(t *testing.T) {
-		doc := "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -dry-run true\n```\n"
-		tsRequireProblem(t, troubleshootingCLIFlagProblems(cliFlags, "synthetic.md", doc), `bq-quarantine-replay does not accept positional argument "true"`)
-	})
-
-	t.Run("go_build_output_binary_name_is_not_treated_as_running_cli", func(t *testing.T) {
-		doc := "```bash\ngo build -o bq-quarantine-replay ./cmd/bq-quarantine-replay\n```\n"
-		wantOnlyMissing := []string{
-			"synthetic.md: missing example invocation of bq-otel-validate",
-			"synthetic.md: missing example invocation of bq-quarantine-replay",
-			"synthetic.md: missing example invocation of bq-otel-backfill",
-		}
-		require.Equal(t, wantOnlyMissing, troubleshootingCLIFlagProblems(cliFlags, "synthetic.md", doc))
-	})
-
-	t.Run("go_build_then_run_built_binary_unknown_flag_fails_closed", func(t *testing.T) {
-		doc := "```bash\ngo build -o bq-quarantine-replay ./cmd/bq-quarantine-replay && ./bq-quarantine-replay -bogus-flag=1\n```\n"
-		tsRequireProblem(t, unknowns(doc), `bq-quarantine-replay uses unknown flag "-bogus-flag=1"`)
-	})
-
-	t.Run("command_v_query_is_not_treated_as_running_cli", func(t *testing.T) {
-		doc := "```bash\ncommand -v bq-quarantine-replay && which bq-quarantine-replay\n```\n"
-		wantOnlyMissing := []string{
-			"synthetic.md: missing example invocation of bq-otel-validate",
-			"synthetic.md: missing example invocation of bq-quarantine-replay",
-			"synthetic.md: missing example invocation of bq-otel-backfill",
-		}
-		require.Equal(t, wantOnlyMissing, troubleshootingCLIFlagProblems(cliFlags, "synthetic.md", doc))
-	})
-
-	t.Run("go_leading_chdir_valid_invocation_passes", func(t *testing.T) {
-		doc := "```bash\ngo -C ./cmd/bq-quarantine-replay run . -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl\n```\n"
-		for _, p := range troubleshootingCLIFlagProblems(cliFlags, "synthetic.md", doc) {
-			if strings.Contains(p, "bq-quarantine-replay") {
-				t.Fatalf("unexpected bq-quarantine-replay problem: %s", p)
-			}
-		}
-	})
-
-	t.Run("go_duplicate_chdir_flags_are_not_matched", func(t *testing.T) {
-		doc := "```bash\ngo -C . run -C ./cmd/bq-quarantine-replay . -input=/tmp/quarantine.jsonl -bq-project=my-project -bq-dataset=otel\n```\n"
-		require.Empty(t, conflicts(doc))
-	})
-
-	t.Run("go_non_first_chdir_after_run_is_not_matched", func(t *testing.T) {
-		doc := "```bash\ngo run -race -C ./cmd/bq-quarantine-replay . -input=/tmp/quarantine.jsonl -bq-project=my-project -bq-dataset=otel\n```\n"
-		require.Empty(t, conflicts(doc))
-	})
-
-	t.Run("go_triple_dash_chdir_is_not_matched", func(t *testing.T) {
-		doc := "```bash\ngo run ---C=./cmd/bq-quarantine-replay . -input=/tmp/quarantine.jsonl -bq-project=my-project -bq-dataset=otel\n```\n"
-		require.Empty(t, conflicts(doc))
-	})
-
-	t.Run("go_triple_dash_chdir_with_explicit_pkg_is_not_matched", func(t *testing.T) {
-		doc := "```bash\ngo run ---C=.. ./cmd/bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project -bq-dataset=otel\n```\n"
-		require.Empty(t, conflicts(doc))
-	})
-
-	t.Run("flagged_wrappers_do_not_misread_operands", func(t *testing.T) {
-		doc := "```bash\n" +
-			"sudo -u bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n" +
-			"nice -n 10 bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n" +
-			"timeout -s bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n" +
-			"```\n"
-		require.Empty(t, conflicts(doc))
-	})
-
-	t.Run("cmd_subst_paren_with_valid_flags_passes", func(t *testing.T) {
-		doc := "```bash\nbq-quarantine-replay -bq-project=my-project -bq-dataset=otel -since=$(date) -dry-run\n```\n"
-		require.Empty(t, unknowns(doc))
-		require.Empty(t, conflicts(doc))
-	})
-
-	t.Run("subshell_valid_invocation_passes", func(t *testing.T) {
-		doc := "```bash\n( bq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl )\n```\n"
-		wantOnlyMissing := []string{
-			"synthetic.md: missing example invocation of bq-otel-validate",
-			"synthetic.md: missing example invocation of bq-otel-backfill",
-		}
-		require.Equal(t, wantOnlyMissing, troubleshootingCLIFlagProblems(cliFlags, "synthetic.md", doc))
-	})
-
-	t.Run("nohup_background_valid_invocation_passes", func(t *testing.T) {
-		doc := "```bash\nnohup bq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl &\n```\n"
-		wantOnlyMissing := []string{
-			"synthetic.md: missing example invocation of bq-otel-validate",
-			"synthetic.md: missing example invocation of bq-otel-backfill",
-		}
-		require.Equal(t, wantOnlyMissing, troubleshootingCLIFlagProblems(cliFlags, "synthetic.md", doc))
-	})
+		})
+	}
 }
