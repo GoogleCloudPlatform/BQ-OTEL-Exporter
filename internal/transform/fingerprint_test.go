@@ -5,6 +5,7 @@ package transform
 
 import (
 	"math"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 )
 
@@ -500,6 +502,453 @@ func TestResolveMetricPointFingerprintsParityWithMetricRows(t *testing.T) {
 		}
 		if !slices.Equal(got, want) {
 			t.Fatalf("ResolveMetricPointFingerprints with Redactor = %v, want %v", got, want)
+		}
+	})
+}
+
+func buildDeepFingerprintValue(dst pcommon.Value, depth int, leaf string) {
+	cur := dst
+	for level := 1; level < depth; level++ {
+		if level%2 == 0 {
+			cur = cur.SetEmptySlice().AppendEmpty()
+		} else {
+			cur = cur.SetEmptyMap().PutEmpty("k")
+		}
+	}
+	cur.SetStr(leaf)
+}
+
+type fingerprintMetricWireSink struct{}
+
+func (fingerprintMetricWireSink) EncodeMetricResource(pcommon.Map, uint32) []byte { return nil }
+func (fingerprintMetricWireSink) EncodeMetricScope(string, string, pcommon.Map, uint32) []byte {
+	return nil
+}
+func (fingerprintMetricWireSink) EncodeMetricWire(in *MetricWireInput, _ int) ([]byte, int, bool) {
+	return []byte(in.PointFingerprint), 0, false
+}
+
+func TestResolveMetricPointFingerprintsDepthGuard(t *testing.T) {
+	const (
+		deepDepth  = 5000
+		stackLimit = 512 * 1024
+	)
+
+	allTypes := []pmetric.MetricType{
+		pmetric.MetricTypeGauge,
+		pmetric.MetricTypeSum,
+		pmetric.MetricTypeHistogram,
+		pmetric.MetricTypeExponentialHistogram,
+		pmetric.MetricTypeSummary,
+	}
+
+	initMetricPoint := func(m pmetric.Metric, typ pmetric.MetricType, val int64) (pcommon.Map, pmetric.ExemplarSlice) {
+		const ts = pcommon.Timestamp(1_700_000_000_000_000_000)
+		switch typ {
+		case pmetric.MetricTypeGauge:
+			dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+			dp.SetTimestamp(ts)
+			dp.SetIntValue(val)
+			return dp.Attributes(), dp.Exemplars()
+		case pmetric.MetricTypeSum:
+			s := m.SetEmptySum()
+			s.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+			s.SetIsMonotonic(true)
+			dp := s.DataPoints().AppendEmpty()
+			dp.SetTimestamp(ts)
+			dp.SetIntValue(val)
+			return dp.Attributes(), dp.Exemplars()
+		case pmetric.MetricTypeHistogram:
+			h := m.SetEmptyHistogram()
+			h.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+			dp := h.DataPoints().AppendEmpty()
+			dp.SetTimestamp(ts)
+			dp.SetCount(uint64(val))
+			dp.SetSum(float64(val))
+			dp.ExplicitBounds().FromRaw([]float64{1.0})
+			dp.BucketCounts().FromRaw([]uint64{uint64(val), 0})
+			return dp.Attributes(), dp.Exemplars()
+		case pmetric.MetricTypeExponentialHistogram:
+			eh := m.SetEmptyExponentialHistogram()
+			eh.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+			dp := eh.DataPoints().AppendEmpty()
+			dp.SetTimestamp(ts)
+			dp.SetCount(uint64(val))
+			dp.SetScale(1)
+			dp.Positive().BucketCounts().FromRaw([]uint64{uint64(val)})
+			return dp.Attributes(), dp.Exemplars()
+		case pmetric.MetricTypeSummary:
+			dp := m.SetEmptySummary().DataPoints().AppendEmpty()
+			dp.SetTimestamp(ts)
+			dp.SetCount(uint64(val))
+			dp.SetSum(float64(val))
+			qv := dp.QuantileValues().AppendEmpty()
+			qv.SetQuantile(0.5)
+			qv.SetValue(float64(val))
+			return dp.Attributes(), pmetric.NewExemplarSlice()
+		default:
+			t.Fatalf("unexpected metric type %v", typ)
+			return pcommon.Map{}, pmetric.ExemplarSlice{}
+		}
+	}
+
+	buildDeepBagBatchForType := func(typ pmetric.MetricType, target string, depth int) pmetric.Metrics {
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "deep-svc")
+		sm := rm.ScopeMetrics().AppendEmpty()
+		sm.Scope().SetName("deep-scope")
+		m := sm.Metrics().AppendEmpty()
+		m.SetName("deep.metric." + typ.String())
+		dpAttrs, dpExemplars := initMetricPoint(m, typ, 1)
+
+		switch target {
+		case "resource.attributes":
+			buildDeepFingerprintValue(rm.Resource().Attributes().PutEmpty("deep"), depth, "leaf")
+		case "instrumentation_scope.attributes":
+			buildDeepFingerprintValue(sm.Scope().Attributes().PutEmpty("deep"), depth, "leaf")
+		case "metric_metadata":
+			buildDeepFingerprintValue(m.Metadata().PutEmpty("deep"), depth, "leaf")
+		case "attributes":
+			buildDeepFingerprintValue(dpAttrs.PutEmpty("deep"), depth, "leaf")
+		case "exemplars.filtered_attributes":
+			ex := dpExemplars.AppendEmpty()
+			ex.SetTimestamp(1_700_000_000_000_000_000)
+			ex.SetIntValue(1)
+			buildDeepFingerprintValue(ex.FilteredAttributes().PutEmpty("deep"), depth, "leaf")
+		default:
+			t.Fatalf("unknown target %q", target)
+		}
+
+		// Append a healthy second ResourceMetrics point so we verify index
+		// alignment and normal fingerprinting for valid siblings.
+		rmOK := md.ResourceMetrics().AppendEmpty()
+		rmOK.Resource().Attributes().PutStr("service.name", "healthy-svc")
+		smOK := rmOK.ScopeMetrics().AppendEmpty()
+		smOK.Scope().SetName("healthy-scope")
+		mOK := smOK.Metrics().AppendEmpty()
+		mOK.SetName("healthy.metric")
+		initMetricPoint(mOK, pmetric.MetricTypeGauge, 2)
+		return md
+	}
+
+	buildDeepBagBatch := func(target string, depth int) pmetric.Metrics {
+		return buildDeepBagBatchForType(pmetric.MetricTypeGauge, target, depth)
+	}
+
+	// Build a standalone healthy reference batch matching the second RM above.
+	healthyRef := pmetric.NewMetrics()
+	rmRef := healthyRef.ResourceMetrics().AppendEmpty()
+	rmRef.Resource().Attributes().PutStr("service.name", "healthy-svc")
+	smRef := rmRef.ScopeMetrics().AppendEmpty()
+	smRef.Scope().SetName("healthy-scope")
+	mRef := smRef.Metrics().AppendEmpty()
+	mRef.SetName("healthy.metric")
+	initMetricPoint(mRef, pmetric.MetricTypeGauge, 2)
+	wantHealthyRows, wantHealthyRejects := MetricRows(healthyRef, testOpts())
+	if len(wantHealthyRejects) != 0 || len(wantHealthyRows) != 1 {
+		t.Fatalf("healthy reference MetricRows = (%d, %+v)", len(wantHealthyRows), wantHealthyRejects)
+	}
+	wantHealthyFP := wantHealthyRows[0]["point_fingerprint"].(string)
+
+	targets := []string{
+		"resource.attributes",
+		"instrumentation_scope.attributes",
+		"metric_metadata",
+		"attributes",
+		"exemplars.filtered_attributes",
+	}
+
+	modes := []struct {
+		name string
+		opts func(*atomic.Int64) Options
+	}{
+		{
+			name: "zero_options_defaults_to_max_depth",
+			opts: func(sha *atomic.Int64) Options {
+				return Options{onSHA256: func() { sha.Add(1) }}
+			},
+		},
+		{
+			name: "nil_redactor_with_limits",
+			opts: func(sha *atomic.Int64) Options {
+				opts := testOpts()
+				opts.Redactor = nil
+				opts.onSHA256 = func() { sha.Add(1) }
+				return opts
+			},
+		},
+		{
+			name: "zero_value_redactor_with_limits",
+			opts: func(sha *atomic.Int64) Options {
+				opts := testOpts()
+				opts.Redactor = &redact.Redactor{}
+				opts.onSHA256 = func() { sha.Add(1) }
+				return opts
+			},
+		},
+		{
+			name: "configured_redactor_with_limits",
+			opts: func(sha *atomic.Int64) Options {
+				opts := testOpts()
+				opts.Redactor = testRedactor(t, false, opts.Limits.MaxNestingDepth)
+				opts.onSHA256 = func() { sha.Add(1) }
+				return opts
+			},
+		},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			for _, target := range targets {
+				t.Run(target, func(t *testing.T) {
+					md := buildDeepBagBatch(target, deepDepth)
+					var shaCalls atomic.Int64
+					opts := mode.opts(&shaCalls)
+
+					prev := debug.SetMaxStack(stackLimit)
+					defer debug.SetMaxStack(prev)
+
+					ch := make(chan []string, 1)
+					go func() {
+						ch <- ResolveMetricPointFingerprints(md, opts)
+					}()
+					got := <-ch
+					debug.SetMaxStack(prev)
+
+					if len(got) != 2 {
+						t.Fatalf("len(fps) = %d, want 2 (%v)", len(got), got)
+					}
+					if got[0] != "" {
+						t.Fatalf("over-depth point fp = %q, want empty string", got[0])
+					}
+					if got[1] != wantHealthyFP {
+						t.Fatalf("healthy sibling fp = %q, want %q", got[1], wantHealthyFP)
+					}
+					// Only the healthy origin's hashOriginV1 should run (1 onSHA256 call).
+					if shaCalls.Load() != 1 {
+						t.Fatalf("onSHA256 calls = %d, want 1 (over-depth point must skip origin hashing)", shaCalls.Load())
+					}
+				})
+			}
+		})
+	}
+
+	t.Run("zero_options_default_max_depth_16_vs_17_boundary", func(t *testing.T) {
+		defaultMax := DefaultLimits().MaxNestingDepth
+		rowOpts := testOpts()
+		rowOpts.Limits.MaxNestingDepth = defaultMax
+		rowOpts.Redactor = nil
+		var sink fingerprintMetricWireSink
+
+		for _, target := range targets {
+			t.Run(target, func(t *testing.T) {
+				mdExact := buildDeepBagBatch(target, defaultMax)
+				rows, rejects := MetricRows(mdExact, rowOpts)
+				if len(rejects) != 0 || len(rows) != 2 {
+					t.Fatalf("depth=%d MetricRows = (%d, %+v)", defaultMax, len(rows), rejects)
+				}
+				want := extractMetricRowFingerprints(rows)
+				enc, kept, sRej, drops := StreamMetricRows(mdExact, rowOpts, 1<<20, sink)
+				if len(sRej) != 0 || len(drops) != 0 || !slices.Equal(kept, []int{0, 1}) {
+					t.Fatalf("depth=%d StreamMetricRows = (kept=%v, rej=%+v, drops=%+v)", defaultMax, kept, sRej, drops)
+				}
+				streamFPs := []string{string(enc[0]), string(enc[1])}
+				if !slices.Equal(streamFPs, want) {
+					t.Fatalf("depth=%d StreamMetricRows fps = %v, want %v", defaultMax, streamFPs, want)
+				}
+
+				got := ResolveMetricPointFingerprints(mdExact, Options{})
+				if !slices.Equal(got, want) {
+					t.Fatalf("depth=%d ResolveMetricPointFingerprints(Options{}) = %v, want %v", defaultMax, got, want)
+				}
+
+				mdOver := buildDeepBagBatch(target, defaultMax+1)
+				overRows, overRejects := MetricRows(mdOver, rowOpts)
+				if len(overRows) != 1 || len(overRejects) != 1 || overRejects[0].Reason != ReasonNestingDepth || overRejects[0].FieldPath != target {
+					t.Fatalf("depth=%d MetricRows = (rows=%d, rej=%+v), want 1 kept and ReasonNestingDepth on %s", defaultMax+1, len(overRows), overRejects, target)
+				}
+				overEnc, overKept, overSRej, overDrops := StreamMetricRows(mdOver, rowOpts, 1<<20, sink)
+				if len(overEnc) != 1 || len(overDrops) != 0 || !slices.Equal(overKept, []int{1}) || len(overSRej) != 1 || overSRej[0].Reason != ReasonNestingDepth || overSRej[0].FieldPath != target {
+					t.Fatalf("depth=%d StreamMetricRows = (kept=%v, rej=%+v, drops=%+v)", defaultMax+1, overKept, overSRej, overDrops)
+				}
+				if string(overEnc[0]) != wantHealthyFP {
+					t.Fatalf("depth=%d StreamMetricRows kept fp = %q, want %q", defaultMax+1, string(overEnc[0]), wantHealthyFP)
+				}
+
+				overGot := ResolveMetricPointFingerprints(mdOver, Options{})
+				if len(overGot) != 2 || overGot[0] != "" || overGot[1] != wantHealthyFP {
+					t.Fatalf("depth=%d ResolveMetricPointFingerprints(Options{}) = %v, want [\"\" %q]", defaultMax+1, overGot, wantHealthyFP)
+				}
+			})
+		}
+	})
+
+	t.Run("all_five_metric_types_parity_across_metric_metadata_attributes_and_exemplars", func(t *testing.T) {
+		const customMaxDepth = 5
+		opts := testOpts()
+		opts.Limits.MaxNestingDepth = customMaxDepth
+		opts.Redactor = nil
+		var sink fingerprintMetricWireSink
+
+		pointTargets := []string{"metric_metadata", "attributes", "exemplars.filtered_attributes"}
+		for _, typ := range allTypes {
+			t.Run(typ.String(), func(t *testing.T) {
+				for _, target := range pointTargets {
+					if typ == pmetric.MetricTypeSummary && target == "exemplars.filtered_attributes" {
+						continue
+					}
+					t.Run(target, func(t *testing.T) {
+						// Exact MaxNestingDepth matches MetricRows and StreamMetricRows.
+						mdExact := buildDeepBagBatchForType(typ, target, customMaxDepth)
+						rows, rejects := MetricRows(mdExact, opts)
+						if len(rejects) != 0 || len(rows) != 2 {
+							t.Fatalf("depth=%d MetricRows = (%d, %+v)", customMaxDepth, len(rows), rejects)
+						}
+						want := extractMetricRowFingerprints(rows)
+						enc, kept, sRej, drops := StreamMetricRows(mdExact, opts, 1<<20, sink)
+						if len(sRej) != 0 || len(drops) != 0 || !slices.Equal(kept, []int{0, 1}) {
+							t.Fatalf("depth=%d StreamMetricRows = (kept=%v, rej=%+v, drops=%+v)", customMaxDepth, kept, sRej, drops)
+						}
+						if gotStream := []string{string(enc[0]), string(enc[1])}; !slices.Equal(gotStream, want) {
+							t.Fatalf("depth=%d StreamMetricRows fps = %v, want %v", customMaxDepth, gotStream, want)
+						}
+						if got := ResolveMetricPointFingerprints(mdExact, opts); !slices.Equal(got, want) {
+							t.Fatalf("depth=%d ResolveMetricPointFingerprints = %v, want %v", customMaxDepth, got, want)
+						}
+
+						// MaxNestingDepth+1 rejects point 0 on MetricRows/StreamMetricRows and returns "" on ResolveMetricPointFingerprints.
+						mdOver := buildDeepBagBatchForType(typ, target, customMaxDepth+1)
+						overRows, overRej := MetricRows(mdOver, opts)
+						if len(overRows) != 1 || len(overRej) != 1 || overRej[0].Reason != ReasonNestingDepth || overRej[0].FieldPath != target {
+							t.Fatalf("depth=%d MetricRows = (rows=%d, rej=%+v), want ReasonNestingDepth on %s", customMaxDepth+1, len(overRows), overRej, target)
+						}
+						overEnc, overKept, overSRej, overDrops := StreamMetricRows(mdOver, opts, 1<<20, sink)
+						if len(overEnc) != 1 || len(overDrops) != 0 || !slices.Equal(overKept, []int{1}) || len(overSRej) != 1 || overSRej[0].Reason != ReasonNestingDepth || overSRej[0].FieldPath != target {
+							t.Fatalf("depth=%d StreamMetricRows = (kept=%v, rej=%+v, drops=%+v)", customMaxDepth+1, overKept, overSRej, overDrops)
+						}
+						if string(overEnc[0]) != wantHealthyFP {
+							t.Fatalf("depth=%d StreamMetricRows kept fp = %q, want %q", customMaxDepth+1, string(overEnc[0]), wantHealthyFP)
+						}
+						if overGot := ResolveMetricPointFingerprints(mdOver, opts); len(overGot) != 2 || overGot[0] != "" || overGot[1] != wantHealthyFP {
+							t.Fatalf("depth=%d ResolveMetricPointFingerprints = %v, want [\"\" %q]", customMaxDepth+1, overGot, wantHealthyFP)
+						}
+
+						// Depth 5000 stays bounded under a 512 KiB stack.
+						mdDeep := buildDeepBagBatchForType(typ, target, deepDepth)
+						prev := debug.SetMaxStack(stackLimit)
+						defer debug.SetMaxStack(prev)
+						ch := make(chan []string, 1)
+						go func() {
+							ch <- ResolveMetricPointFingerprints(mdDeep, opts)
+						}()
+						deepGot := <-ch
+						debug.SetMaxStack(prev)
+						if len(deepGot) != 2 || deepGot[0] != "" || deepGot[1] != wantHealthyFP {
+							t.Fatalf("depth=%d ResolveMetricPointFingerprints = %v, want [\"\" %q]", deepDepth, deepGot, wantHealthyFP)
+						}
+					})
+				}
+			})
+		}
+	})
+
+	t.Run("same_scope_healthy_sibling_after_over_depth_point_hashes_origin_once", func(t *testing.T) {
+		for _, target := range []string{"metric_metadata", "attributes", "exemplars.filtered_attributes"} {
+			t.Run(target, func(t *testing.T) {
+				md := pmetric.NewMetrics()
+				rm := md.ResourceMetrics().AppendEmpty()
+				rm.Resource().Attributes().PutStr("service.name", "shared-svc")
+				sm := rm.ScopeMetrics().AppendEmpty()
+				sm.Scope().SetName("shared-scope")
+
+				badM := sm.Metrics().AppendEmpty()
+				badM.SetName("bad.metric")
+				badDP := badM.SetEmptyGauge().DataPoints().AppendEmpty()
+				badDP.SetTimestamp(1_700_000_000_000_000_000)
+				badDP.SetIntValue(1)
+				switch target {
+				case "metric_metadata":
+					buildDeepFingerprintValue(badM.Metadata().PutEmpty("deep"), deepDepth, "leaf")
+				case "attributes":
+					buildDeepFingerprintValue(badDP.Attributes().PutEmpty("deep"), deepDepth, "leaf")
+				case "exemplars.filtered_attributes":
+					ex := badDP.Exemplars().AppendEmpty()
+					ex.SetTimestamp(1_700_000_000_000_000_000)
+					ex.SetIntValue(1)
+					buildDeepFingerprintValue(ex.FilteredAttributes().PutEmpty("deep"), deepDepth, "leaf")
+				}
+
+				goodM := sm.Metrics().AppendEmpty()
+				goodM.SetName("good.metric")
+				goodDP := goodM.SetEmptyGauge().DataPoints().AppendEmpty()
+				goodDP.SetTimestamp(1_700_000_000_000_000_000)
+				goodDP.SetIntValue(2)
+
+				refMD := pmetric.NewMetrics()
+				refRM := refMD.ResourceMetrics().AppendEmpty()
+				refRM.Resource().Attributes().PutStr("service.name", "shared-svc")
+				refSM := refRM.ScopeMetrics().AppendEmpty()
+				refSM.Scope().SetName("shared-scope")
+				refM := refSM.Metrics().AppendEmpty()
+				refM.SetName("good.metric")
+				refDP := refM.SetEmptyGauge().DataPoints().AppendEmpty()
+				refDP.SetTimestamp(1_700_000_000_000_000_000)
+				refDP.SetIntValue(2)
+				wantRows, wantRej := MetricRows(refMD, testOpts())
+				if len(wantRej) != 0 || len(wantRows) != 1 {
+					t.Fatalf("MetricRows(ref) = (%d, %+v)", len(wantRows), wantRej)
+				}
+				wantGoodFP := wantRows[0]["point_fingerprint"].(string)
+
+				var shaCalls atomic.Int64
+				opts := Options{onSHA256: func() { shaCalls.Add(1) }}
+
+				prev := debug.SetMaxStack(stackLimit)
+				defer debug.SetMaxStack(prev)
+
+				ch := make(chan []string, 1)
+				go func() {
+					ch <- ResolveMetricPointFingerprints(md, opts)
+				}()
+				got := <-ch
+				debug.SetMaxStack(prev)
+
+				if len(got) != 2 || got[0] != "" || got[1] != wantGoodFP {
+					t.Fatalf("ResolveMetricPointFingerprints = %v, want [\"\" %q]", got, wantGoodFP)
+				}
+				if shaCalls.Load() != 1 {
+					t.Fatalf("onSHA256 calls = %d, want 1", shaCalls.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("exact_max_depth_matches_metric_rows_and_max_depth_plus_1_skips", func(t *testing.T) {
+		const customMaxDepth = 5
+		opts := testOpts()
+		opts.Limits.MaxNestingDepth = customMaxDepth
+		opts.Redactor = nil
+
+		for _, target := range targets {
+			t.Run(target, func(t *testing.T) {
+				mdExact := buildDeepBagBatch(target, customMaxDepth)
+				rows, rejects := MetricRows(mdExact, opts)
+				if len(rejects) != 0 || len(rows) != 2 {
+					t.Fatalf("depth=%d MetricRows = (%d, %+v)", customMaxDepth, len(rows), rejects)
+				}
+				want := extractMetricRowFingerprints(rows)
+				got := ResolveMetricPointFingerprints(mdExact, opts)
+				if !slices.Equal(got, want) {
+					t.Fatalf("depth=%d ResolveMetricPointFingerprints = %v, want %v", customMaxDepth, got, want)
+				}
+
+				mdOver := buildDeepBagBatch(target, customMaxDepth+1)
+				overGot := ResolveMetricPointFingerprints(mdOver, opts)
+				if len(overGot) != 2 || overGot[0] != "" || overGot[1] != wantHealthyFP {
+					t.Fatalf("depth=%d ResolveMetricPointFingerprints = %v, want [\"\" %q]", customMaxDepth+1, overGot, wantHealthyFP)
+				}
+			})
 		}
 	})
 }

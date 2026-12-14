@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -849,4 +851,452 @@ func TestCLIInterpolatedExporterRedactsSelectedRouteInStartupLogs(t *testing.T) 
 	if !strings.Contains(literalErr, `"otelcol.component.id": "bigquery/bqroutebeta"`) || strings.Contains(literalErr, "<interpolated-exporter>") {
 		t.Fatalf("literal startup stderr = %q, want unredacted bigquery/bqroutebeta", literalErr)
 	}
+}
+
+func leftoverTempFiles(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var leftovers []string
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ".tmp") {
+			leftovers = append(leftovers, entry.Name())
+		}
+	}
+	return leftovers, nil
+}
+
+func TestCLIJSONOutAtomicOverwriteAndPermissions(t *testing.T) {
+	const archiveSentinel = "{\"sentinel\":\"archive\"}\n"
+
+	t.Run("replaces_symlink_without_clobbering_target", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		if runtime.GOOS != "windows" {
+			t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "nonexistent-tmpdir"))
+		}
+
+		tmpDir := t.TempDir()
+		archivePath := filepath.Join(tmpDir, "archive.json")
+		if err := os.WriteFile(archivePath, []byte(archiveSentinel), 0o644); err != nil {
+			t.Fatalf("WriteFile(archive): %v", err)
+		}
+		if runtime.GOOS != "windows" {
+			if err := os.Chmod(archivePath, 0o644); err != nil {
+				t.Fatalf("Chmod(archive): %v", err)
+			}
+		}
+		latestPath := filepath.Join(tmpDir, "latest.json")
+		if err := os.Symlink(archivePath, latestPath); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		if err := run(ctx, []string{
+			"-mode=bqfake",
+			"-signals=traces",
+			"-duration=100ms",
+			"-batch-size=10",
+			"-workers=1",
+			"-stream-pool-size=1",
+			"-format=json",
+			"-json-out=" + latestPath,
+		}, &stdout, &stderr); err != nil {
+			t.Fatalf("run() unexpected error: %v (stderr: %s)", err, stderr.String())
+		}
+
+		info, err := os.Lstat(latestPath)
+		if err != nil {
+			t.Fatalf("Lstat(%s): %v", latestPath, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			t.Fatalf("%s remained a symlink after atomic write", latestPath)
+		}
+		if !info.Mode().IsRegular() {
+			t.Fatalf("%s mode = %v, want regular file", latestPath, info.Mode())
+		}
+		if runtime.GOOS != "windows" {
+			if perm := info.Mode().Perm(); perm != 0o600 {
+				t.Errorf("%s mode = %o, want 0600", latestPath, perm)
+			}
+		}
+
+		raw, err := os.ReadFile(latestPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", latestPath, err)
+		}
+		var report testbench.BenchmarkReport
+		if err := json.Unmarshal(raw, &report); err != nil {
+			t.Fatalf("unmarshaling %s: %v", latestPath, err)
+		}
+		if len(report.Results) != 1 {
+			t.Fatalf("len(report.Results) = %d, want 1", len(report.Results))
+		}
+
+		gotArchive, err := os.ReadFile(archivePath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", archivePath, err)
+		}
+		if string(gotArchive) != archiveSentinel {
+			t.Fatalf("archive target %s was clobbered: got %q, want %q", archivePath, string(gotArchive), archiveSentinel)
+		}
+		if runtime.GOOS != "windows" {
+			archiveInfo, err := os.Stat(archivePath)
+			if err != nil {
+				t.Fatalf("Stat(%s): %v", archivePath, err)
+			}
+			if perm := archiveInfo.Mode().Perm(); perm != 0o644 {
+				t.Errorf("archive %s mode = %o, want 0644", archivePath, perm)
+			}
+		}
+		if leftovers, err := leftoverTempFiles(tmpDir); err != nil {
+			t.Fatalf("leftoverTempFiles(%q): %v", tmpDir, err)
+		} else if len(leftovers) > 0 {
+			t.Errorf("leftoverTempFiles(%q) = %v, want none", tmpDir, leftovers)
+		}
+	})
+
+	t.Run("overwrites_existing_0644_file_with_0600_mode", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		tmpDir := t.TempDir()
+		jsonPath := filepath.Join(tmpDir, "report.json")
+		if err := os.WriteFile(jsonPath, []byte(`{"stale":true}`+"\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile(existing): %v", err)
+		}
+		if runtime.GOOS != "windows" {
+			if err := os.Chmod(jsonPath, 0o644); err != nil {
+				t.Fatalf("Chmod(existing): %v", err)
+			}
+		}
+
+		var stdout, stderr bytes.Buffer
+		if err := run(ctx, []string{
+			"-mode=bqfake",
+			"-signals=traces",
+			"-duration=100ms",
+			"-batch-size=10",
+			"-workers=1",
+			"-stream-pool-size=1",
+			"-format=json",
+			"-json-out=" + jsonPath,
+		}, &stdout, &stderr); err != nil {
+			t.Fatalf("run() unexpected error: %v (stderr: %s)", err, stderr.String())
+		}
+
+		info, err := os.Lstat(jsonPath)
+		if err != nil {
+			t.Fatalf("Lstat(%s): %v", jsonPath, err)
+		}
+		if runtime.GOOS != "windows" {
+			if perm := info.Mode().Perm(); perm != 0o600 {
+				t.Errorf("%s mode = %o, want 0600 after overwrite", jsonPath, perm)
+			}
+		}
+		raw, err := os.ReadFile(jsonPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", jsonPath, err)
+		}
+		var report testbench.BenchmarkReport
+		if err := json.Unmarshal(raw, &report); err != nil {
+			t.Fatalf("unmarshaling %s: %v", jsonPath, err)
+		}
+		if len(report.Results) != 1 {
+			t.Fatalf("len(report.Results) = %d, want 1", len(report.Results))
+		}
+		if leftovers, err := leftoverTempFiles(tmpDir); err != nil {
+			t.Fatalf("leftoverTempFiles(%q): %v", tmpDir, err)
+		} else if len(leftovers) > 0 {
+			t.Errorf("leftoverTempFiles(%q) = %v, want none", tmpDir, leftovers)
+		}
+	})
+
+	t.Run("error_paths_leave_no_temp_files", func(t *testing.T) {
+		t.Run("missing_parent", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+
+			tmpDir := t.TempDir()
+			missingPath := filepath.Join(tmpDir, "missing", "report.json")
+			var stdout, stderr bytes.Buffer
+			code := runArgs(ctx, []string{
+				"-mode=bqfake",
+				"-duration=10ms",
+				"-batch-size=1",
+				"-workers=1",
+				"-json-out=" + missingPath,
+			}, &stdout, &stderr)
+			if code != 1 {
+				t.Fatalf("runArgs() = %d, want 1 (stderr=%q)", code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "writing --json-out") {
+				t.Errorf("stderr = %q, want writing --json-out error", stderr.String())
+			}
+			if leftovers, err := leftoverTempFiles(tmpDir); err != nil {
+				t.Fatalf("leftoverTempFiles(%q): %v", tmpDir, err)
+			} else if len(leftovers) > 0 {
+				t.Errorf("leftoverTempFiles(%q) = %v, want none", tmpDir, leftovers)
+			}
+		})
+
+		t.Run("rename_over_directory_cleans_up_temp_file", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+
+			tmpDir := t.TempDir()
+			dirTarget := filepath.Join(tmpDir, "report-dir")
+			if err := os.Mkdir(dirTarget, 0o755); err != nil {
+				t.Fatalf("Mkdir: %v", err)
+			}
+			var stdout, stderr bytes.Buffer
+			code := runArgs(ctx, []string{
+				"-mode=bqfake",
+				"-duration=10ms",
+				"-batch-size=1",
+				"-workers=1",
+				"-json-out=" + dirTarget,
+			}, &stdout, &stderr)
+			if code != 1 {
+				t.Fatalf("runArgs() = %d, want 1 (stderr=%q)", code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "writing --json-out") {
+				t.Errorf("stderr = %q, want writing --json-out error", stderr.String())
+			}
+			if leftovers, err := leftoverTempFiles(tmpDir); err != nil {
+				t.Fatalf("leftoverTempFiles(%q): %v", tmpDir, err)
+			} else if len(leftovers) > 0 {
+				t.Errorf("leftoverTempFiles(%q) = %v, want none", tmpDir, leftovers)
+			}
+		})
+
+		t.Run("unwritable_parent", func(t *testing.T) {
+			if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+				t.Skip("chmod 0555 directory permission check not enforced")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+
+			tmpDir := t.TempDir()
+			roDir := filepath.Join(tmpDir, "readonly")
+			if err := os.Mkdir(roDir, 0o755); err != nil {
+				t.Fatalf("Mkdir: %v", err)
+			}
+			if err := os.Chmod(roDir, 0o555); err != nil {
+				t.Fatalf("Chmod(0555): %v", err)
+			}
+			t.Cleanup(func() {
+				_ = os.Chmod(roDir, 0o755)
+			})
+			var stdout, stderr bytes.Buffer
+			code := runArgs(ctx, []string{
+				"-mode=bqfake",
+				"-duration=10ms",
+				"-batch-size=1",
+				"-workers=1",
+				"-json-out=" + filepath.Join(roDir, "report.json"),
+			}, &stdout, &stderr)
+			if code != 1 {
+				t.Fatalf("runArgs() = %d, want 1 (stderr=%q)", code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "writing --json-out") {
+				t.Errorf("stderr = %q, want writing --json-out error", stderr.String())
+			}
+			if leftovers, err := leftoverTempFiles(roDir); err != nil {
+				t.Fatalf("leftoverTempFiles(%q): %v", roDir, err)
+			} else if len(leftovers) > 0 {
+				t.Errorf("leftoverTempFiles(%q) = %v, want none", roDir, leftovers)
+			}
+		})
+	})
+
+	t.Run("non_regular_targets_write_without_replacing_target", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Unix char device and FIFO test")
+		}
+
+		t.Run("dev_null", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+
+			var stdout, stderr bytes.Buffer
+			if err := run(ctx, []string{
+				"-mode=bqfake",
+				"-signals=traces",
+				"-duration=50ms",
+				"-batch-size=10",
+				"-workers=1",
+				"-stream-pool-size=1",
+				"-format=json",
+				"-json-out=/dev/null",
+			}, &stdout, &stderr); err != nil {
+				t.Fatalf("run(-json-out=/dev/null) unexpected error: %v (stderr: %s)", err, stderr.String())
+			}
+			info, err := os.Stat("/dev/null")
+			if err != nil {
+				t.Fatalf("Stat(/dev/null): %v", err)
+			}
+			if info.Mode().IsRegular() {
+				t.Fatalf("/dev/null became a regular file")
+			}
+		})
+
+		t.Run("named_pipe", func(t *testing.T) {
+			if _, err := exec.LookPath("mkfifo"); err != nil {
+				t.Skipf("mkfifo unavailable: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+
+			tmpDir := t.TempDir()
+			fifoPath := filepath.Join(tmpDir, "report.fifo")
+			if out, err := exec.CommandContext(ctx, "mkfifo", fifoPath).CombinedOutput(); err != nil {
+				t.Fatalf("mkfifo %s: %v (%s)", fifoPath, err, string(out))
+			}
+
+			type readResult struct {
+				data []byte
+				err  error
+			}
+			readCh := make(chan readResult, 1)
+			go func() {
+				f, err := os.Open(fifoPath)
+				if err != nil {
+					readCh <- readResult{err: err}
+					return
+				}
+				defer func() { _ = f.Close() }()
+				b, err := io.ReadAll(f)
+				readCh <- readResult{data: b, err: err}
+			}()
+
+			var stdout, stderr bytes.Buffer
+			runErr := run(ctx, []string{
+				"-mode=bqfake",
+				"-signals=traces",
+				"-duration=50ms",
+				"-batch-size=10",
+				"-workers=1",
+				"-stream-pool-size=1",
+				"-format=json",
+				"-json-out=" + fifoPath,
+			}, &stdout, &stderr)
+			if runErr != nil {
+				// Unblock FIFO reader if run failed before opening fifoPath.
+				if info, statErr := os.Lstat(fifoPath); statErr == nil && info.Mode()&os.ModeNamedPipe != 0 {
+					if w, wErr := os.OpenFile(fifoPath, os.O_WRONLY, 0); wErr == nil {
+						_ = w.Close()
+					}
+				}
+				t.Fatalf("run(-json-out=%s) unexpected error: %v (stderr: %s)", fifoPath, runErr, stderr.String())
+			}
+
+			info, err := os.Lstat(fifoPath)
+			if err != nil {
+				t.Fatalf("Lstat(%s): %v", fifoPath, err)
+			}
+			if info.Mode()&os.ModeNamedPipe == 0 {
+				t.Fatalf("%s mode = %v, want named pipe", fifoPath, info.Mode())
+			}
+
+			var res readResult
+			select {
+			case res = <-readCh:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for FIFO %s reader", fifoPath)
+			}
+			if res.err != nil {
+				t.Fatalf("reading FIFO %s: %v", fifoPath, res.err)
+			}
+			var report testbench.BenchmarkReport
+			if err := json.Unmarshal(res.data, &report); err != nil {
+				t.Fatalf("unmarshaling FIFO JSON: %v", err)
+			}
+			if len(report.Results) != 1 {
+				t.Fatalf("len(report.Results) = %d, want 1", len(report.Results))
+			}
+			if leftovers, err := leftoverTempFiles(tmpDir); err != nil {
+				t.Fatalf("leftoverTempFiles(%q): %v", tmpDir, err)
+			} else if len(leftovers) > 0 {
+				t.Errorf("leftoverTempFiles(%q) = %v, want none", tmpDir, leftovers)
+			}
+		})
+	})
+
+	t.Run("failed_run_persists_diagnostic_report_atomically_without_clobbering_symlink", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		tmpDir := t.TempDir()
+		archivePath := filepath.Join(tmpDir, "archive.json")
+		if err := os.WriteFile(archivePath, []byte(archiveSentinel), 0o644); err != nil {
+			t.Fatalf("WriteFile(archive): %v", err)
+		}
+		if runtime.GOOS != "windows" {
+			if err := os.Chmod(archivePath, 0o644); err != nil {
+				t.Fatalf("Chmod(archive): %v", err)
+			}
+		}
+		latestPath := filepath.Join(tmpDir, "latest.json")
+		if err := os.Symlink(archivePath, latestPath); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runArgs(ctx, []string{
+			"-mode=bqfake",
+			"-signals=traces",
+			"-simulate-ack-delay=200ms",
+			"-call-timeout=40ms",
+			"-duration=350ms",
+			"-batch-size=10",
+			"-workers=1",
+			"-stream-pool-size=1",
+			"-format=json",
+			"-json-out=" + latestPath,
+		}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("runArgs() = %d, want 1 (stderr=%q)", code, stderr.String())
+		}
+
+		info, err := os.Lstat(latestPath)
+		if err != nil {
+			t.Fatalf("Lstat(%s): %v", latestPath, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			t.Fatalf("%s remained a symlink after failed run", latestPath)
+		}
+		if runtime.GOOS != "windows" {
+			if perm := info.Mode().Perm(); perm != 0o600 {
+				t.Errorf("%s mode = %o, want 0600", latestPath, perm)
+			}
+		}
+
+		raw, err := os.ReadFile(latestPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", latestPath, err)
+		}
+		var report testbench.BenchmarkReport
+		if err := json.Unmarshal(raw, &report); err != nil {
+			t.Fatalf("unmarshaling failed-run %s: %v", latestPath, err)
+		}
+		if len(report.Results) != 1 || report.Results[0].BatchesFailed <= 0 {
+			t.Fatalf("unexpected failed-run report results: %+v", report.Results)
+		}
+
+		gotArchive, err := os.ReadFile(archivePath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", archivePath, err)
+		}
+		if string(gotArchive) != archiveSentinel {
+			t.Fatalf("archive target %s was clobbered on failed run: got %q, want %q", archivePath, string(gotArchive), archiveSentinel)
+		}
+		if leftovers, err := leftoverTempFiles(tmpDir); err != nil {
+			t.Fatalf("leftoverTempFiles(%q): %v", tmpDir, err)
+		} else if len(leftovers) > 0 {
+			t.Errorf("leftoverTempFiles(%q) = %v, want none", tmpDir, leftovers)
+		}
+	})
 }

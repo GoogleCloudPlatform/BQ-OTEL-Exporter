@@ -14479,7 +14479,8 @@ fi
 		if jqErr != nil {
 			t.Fatalf("looking up real jq: %v", jqErr)
 		}
-		failChangelogJQ := fmt.Sprintf(`#!/usr/bin/env bash
+		buildFailChangelogJQShim := func(jqBin string) string {
+			return fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 for arg in "$@"; do
   if [[ "$arg" == *'any(.[]; .fname == "EXIT_GATE_CHANGELOG")'* ]]; then
@@ -14487,8 +14488,10 @@ for arg in "$@"; do
     exit 5
   fi
 done
-exec %q "$@"
-`, realJQBin)
+exec %s "$@"
+`, posixSingleQuote(jqBin))
+		}
+		failChangelogJQ := buildFailChangelogJQShim(realJQBin)
 		for _, mode := range []string{"full_release", "submit_staged", "resubmit_existing"} {
 			jqErrStore := t.TempDir()
 			seedCompleteARVersion(t, jqErrStore, "v0.2.0", ver, true)
@@ -14501,9 +14504,40 @@ exec %q "$@"
 				action: mode, releaseStagingVersion: ver, preflightStagingVer: ver, priorStagingVersion: ver,
 				extraBins: map[string]string{"jq": failChangelogJQ},
 			})
-			if subJQErr.err == nil || len(listStoreManifests(t, jqErrStore)) != 0 {
-				t.Fatalf("submit-exit-gate (%s) failed open when changelog jq query errored: err=%v manifests=%v", mode, subJQErr.err, listStoreManifests(t, jqErrStore))
+			if subJQErr.err == nil || len(listStoreManifests(t, jqErrStore)) != 0 ||
+				!strings.Contains(subJQErr.combinedOut, "simulated changelog inspection error") {
+				t.Fatalf("submit-exit-gate (%s) failed open or aborted before changelog jq query: err=%v manifests=%v out=%s",
+					mode, subJQErr.err, listStoreManifests(t, jqErrStore), subJQErr.combinedOut)
 			}
+		}
+
+		// Ensure the failChangelogJQ shim quotes paths containing $, backticks,
+		// single quotes, and spaces without shell expansion under set -euo pipefail.
+		advDir := filepath.Join(t.TempDir(), "tmp$dollar `echo pwned` 'q' space")
+		if err := os.MkdirAll(advDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		advJQTarget := filepath.Join(advDir, "jq$bin `echo pwned` 'q' space")
+		if err := os.Symlink(realJQBin, advJQTarget); err != nil {
+			t.Fatal(err)
+		}
+		advJQShim := filepath.Join(advDir, "jq")
+		if err := os.WriteFile(advJQShim, []byte(buildFailChangelogJQShim(advJQTarget)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		passCtx, passCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer passCancel()
+		passOut, passErr := newBoundedCommand(passCtx, advJQShim, "-n", "42").CombinedOutput()
+		if passErr != nil {
+			failIfBoundedCommandTimedOut(passCtx, t, "adv failChangelogJQ pass-through", passErr, passOut)
+			t.Fatalf("failChangelogJQ pass-through with adversarial path failed: %v\n%s", passErr, passOut)
+		}
+		if strings.TrimSpace(string(passOut)) != "42" {
+			t.Fatalf("failChangelogJQ pass-through output = %q, want 42", string(passOut))
+		}
+		failOut, failErr := newBoundedCommand(passCtx, advJQShim, `any(.[]; .fname == "EXIT_GATE_CHANGELOG")`).CombinedOutput()
+		if failErr == nil || !strings.Contains(string(failOut), "simulated changelog inspection error") {
+			t.Fatalf("failChangelogJQ changelog check with adversarial path = (%v, %q), want simulated error", failErr, string(failOut))
 		}
 
 		// Mismatched STAGING_VERSION binding is rejected across all submit modes.
@@ -22296,8 +22330,7 @@ func TestAwkParityInterpreterSelection(t *testing.T) {
 			pidFile := filepath.Join(shimDir, "awk_timeout.pid")
 			cleanupRecordedPID(t, pidFile)
 			awkShim := filepath.Join(shimDir, "awk")
-			shimBody := fmt.Sprintf("#!/bin/sh\nexport %s=pipe_sleeper\nexport %s=%q\nexec %q -test.run='^TestBoundedCommandHelperProcess$'\n",
-				boundedHelperModeEnv, boundedHelperPIDFileEnv, pidFile, exe)
+			shimBody := buildBoundedHelperShimBody("pipe_sleeper", pidFile, exe, false)
 			if err := os.WriteFile(awkShim, []byte(shimBody), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -22320,8 +22353,7 @@ func TestAwkParityInterpreterSelection(t *testing.T) {
 			pidFile := filepath.Join(shimDir, "awk_waitdelay.pid")
 			cleanupRecordedPID(t, pidFile)
 			awkShim := filepath.Join(shimDir, "awk")
-			shimBody := fmt.Sprintf("#!/bin/sh\nexport %s=spawner_holding_pipe\nexport %s=%q\nexport %s=1\nexec %q -test.run='^TestBoundedCommandHelperProcess$'\n",
-				boundedHelperModeEnv, boundedHelperPIDFileEnv, pidFile, boundedHelperExitEarlyEnv, exe)
+			shimBody := buildBoundedHelperShimBody("spawner_holding_pipe", pidFile, exe, true)
 			if err := os.WriteFile(awkShim, []byte(shimBody), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -22333,6 +22365,77 @@ func TestAwkParityInterpreterSelection(t *testing.T) {
 			if !fatalled || !strings.Contains(msg, "exec.ErrWaitDelay") || !strings.Contains(msg, "held stdout/stderr pipes open") {
 				t.Fatalf("fatalled=%v msg=%q, want loud Fatalf naming exec.ErrWaitDelay", fatalled, msg)
 			}
+		})
+
+		t.Run("awk_version_shims_handle_special_chars_in_tmpdir", func(t *testing.T) {
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatalf("os.Executable: %v", err)
+			}
+			advTmp := filepath.Join(t.TempDir(), "tmp$dollar `echo pwned` 'q' space")
+			if err := os.MkdirAll(advTmp, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("TMPDIR", advTmp)
+			advExe := filepath.Join(advTmp, "repocheck$bin `echo pwned` 'q' space.exe")
+			if err := os.Symlink(exe, advExe); err != nil {
+				t.Fatal(err)
+			}
+			mkAdvFixtureDir := func(tb testing.TB, prefix string) string {
+				tb.Helper()
+				dir, err := os.MkdirTemp(advTmp, prefix)
+				if err != nil {
+					tb.Fatal(err)
+				}
+				tb.Cleanup(func() {
+					_ = os.RemoveAll(dir)
+				})
+				return dir
+			}
+
+			t.Run("timeout", func(t *testing.T) {
+				shimDir := mkAdvFixtureDir(t, "fixture-")
+				if !strings.HasPrefix(shimDir, advTmp) {
+					t.Fatalf("shimDir=%q must live under advTmp=%q", shimDir, advTmp)
+				}
+				pidFile := filepath.Join(shimDir, "awk_timeout.pid")
+				cleanupRecordedPID(t, pidFile)
+				awkShim := filepath.Join(shimDir, "awk")
+				shimBody := buildBoundedHelperShimBody("pipe_sleeper", pidFile, advExe, false)
+				if err := os.WriteFile(awkShim, []byte(shimBody), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", shimDir)
+				t.Setenv(requireGawkEnv, "")
+				fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+					_ = resolveAwkParityInterpretersWithTimeouts(tb, 100*time.Millisecond, 100*time.Millisecond)
+				})
+				if !fatalled || !strings.Contains(msg, "awk --version probe timed out or was canceled") {
+					t.Fatalf("fatalled=%v msg=%q, want loud Fatalf on awk --version timeout", fatalled, msg)
+				}
+			})
+
+			t.Run("ErrWaitDelay", func(t *testing.T) {
+				shimDir := mkAdvFixtureDir(t, "fixture-")
+				if !strings.HasPrefix(shimDir, advTmp) {
+					t.Fatalf("shimDir=%q must live under advTmp=%q", shimDir, advTmp)
+				}
+				pidFile := filepath.Join(shimDir, "awk_waitdelay.pid")
+				cleanupRecordedPID(t, pidFile)
+				awkShim := filepath.Join(shimDir, "awk")
+				shimBody := buildBoundedHelperShimBody("spawner_holding_pipe", pidFile, advExe, true)
+				if err := os.WriteFile(awkShim, []byte(shimBody), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", shimDir)
+				t.Setenv(requireGawkEnv, "")
+				fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+					_ = resolveAwkParityInterpretersWithTimeouts(tb, 10*time.Second, 100*time.Millisecond)
+				})
+				if !fatalled || !strings.Contains(msg, "exec.ErrWaitDelay") || !strings.Contains(msg, "held stdout/stderr pipes open") {
+					t.Fatalf("fatalled=%v msg=%q, want loud Fatalf naming exec.ErrWaitDelay", fatalled, msg)
+				}
+			})
 		})
 	}
 }
@@ -27263,23 +27366,42 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 			if err != nil {
 				t.Fatalf("os.Executable: %v", err)
 			}
-			for _, syntaxOnly := range []bool{false, true} {
-				dir := t.TempDir()
-				pidFile := filepath.Join(dir, "bash_probe_waitdelay.pid")
+			advTmp := filepath.Join(t.TempDir(), "tmp$dollar `echo pwned` 'q' space")
+			if err := os.MkdirAll(advTmp, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			advExe := filepath.Join(advTmp, "repocheck$bin `echo pwned` 'q' space.exe")
+			if err := os.Symlink(exe, advExe); err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				name       string
+				dir        string
+				helperExe  string
+				syntaxOnly bool
+			}{
+				{name: "standard_runtime", dir: t.TempDir(), helperExe: exe, syntaxOnly: false},
+				{name: "standard_syntax", dir: t.TempDir(), helperExe: exe, syntaxOnly: true},
+				{name: "adversarial_tmpdir_runtime", dir: filepath.Join(advTmp, "runtime"), helperExe: advExe, syntaxOnly: false},
+				{name: "adversarial_tmpdir_syntax", dir: filepath.Join(advTmp, "syntax"), helperExe: advExe, syntaxOnly: true},
+			} {
+				if err := os.MkdirAll(tc.dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				pidFile := filepath.Join(tc.dir, "bash_probe_waitdelay.pid")
 				cleanupRecordedPID(t, pidFile)
-				shim := filepath.Join(dir, "bash")
-				shimBody := fmt.Sprintf("#!/bin/sh\nexport %s=spawner_holding_pipe\nexport %s=%q\nexport %s=1\nexec %q -test.run='^TestBoundedCommandHelperProcess$'\n",
-					boundedHelperModeEnv, boundedHelperPIDFileEnv, pidFile, boundedHelperExitEarlyEnv, exe)
+				shim := filepath.Join(tc.dir, "bash")
+				shimBody := buildBoundedHelperShimBody("spawner_holding_pipe", pidFile, tc.helperExe, true)
 				if err := os.WriteFile(shim, []byte(shimBody), 0o700); err != nil {
 					t.Fatal(err)
 				}
-				ok, probeErr := runBashProbeWithTimeouts(shim, syntaxOnly, ":", 10*time.Second, 100*time.Millisecond)
+				ok, probeErr := runBashProbeWithTimeouts(shim, tc.syntaxOnly, ":", 10*time.Second, 100*time.Millisecond)
 				if ok || !errors.Is(probeErr, exec.ErrWaitDelay) {
-					t.Fatalf("runBashProbeWithTimeouts(syntaxOnly=%v) = (%v, %v), want (false, ErrWaitDelay)", syntaxOnly, ok, probeErr)
+					t.Fatalf("%s: runBashProbeWithTimeouts(syntaxOnly=%v) = (%v, %v), want (false, ErrWaitDelay)", tc.name, tc.syntaxOnly, ok, probeErr)
 				}
 				if !strings.Contains(probeErr.Error(), "exited while a background process held stdout/stderr pipes open") ||
 					!strings.Contains(probeErr.Error(), "exec.ErrWaitDelay") {
-					t.Fatalf("runBashProbeWithTimeouts(syntaxOnly=%v) err = %q, want WaitDelay diagnostic", syntaxOnly, probeErr.Error())
+					t.Fatalf("%s: runBashProbeWithTimeouts(syntaxOnly=%v) err = %q, want WaitDelay diagnostic", tc.name, tc.syntaxOnly, probeErr.Error())
 				}
 			}
 			if bashBin != "" {

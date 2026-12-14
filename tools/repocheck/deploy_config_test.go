@@ -11,9 +11,11 @@ import (
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -453,6 +455,12 @@ var helmFuncs = template.FuncMap{
 		_, ok := m[key]
 		return ok
 	},
+	"kindIs": func(target string, v any) bool {
+		if v == nil {
+			return target == "invalid"
+		}
+		return reflect.ValueOf(v).Kind().String() == target
+	},
 	"fail": func(msg string) (string, error) {
 		return "", errors.New(msg)
 	},
@@ -586,6 +594,11 @@ func renderHelmTemplateWithValuesErr(t *testing.T, templateName string, values m
 // live `helm upgrade` cluster state alongside offline `helm template` renders.
 func renderHelmTemplateWithLookupErr(t *testing.T, templateName string, values map[string]any, lookupFn helmLookupFunc) (string, error) {
 	t.Helper()
+	return renderHelmTemplateWithReleaseAndLookupErr(t, "bq-otel", templateName, values, lookupFn)
+}
+
+func renderHelmTemplateWithReleaseAndLookupErr(t *testing.T, releaseName, templateName string, values map[string]any, lookupFn helmLookupFunc) (string, error) {
+	t.Helper()
 	funcMap := template.FuncMap{}
 	for k, v := range helmFuncs {
 		funcMap[k] = v
@@ -610,7 +623,7 @@ func renderHelmTemplateWithLookupErr(t *testing.T, templateName string, values m
 	var tmpl *template.Template
 	funcMap["include"] = func(name string, data any) (string, error) {
 		if name == "bigquery-otel-collector.serviceAccountName" {
-			return "bq-otel-sa", nil
+			return releaseName + "-sa", nil
 		}
 		if tmpl != nil && tmpl.Lookup(name) != nil {
 			var buf bytes.Buffer
@@ -633,7 +646,7 @@ func renderHelmTemplateWithLookupErr(t *testing.T, templateName string, values m
 	}
 	var out bytes.Buffer
 	data := map[string]any{
-		"Release":  map[string]any{"Name": "bq-otel", "Namespace": "observability"},
+		"Release":  map[string]any{"Name": releaseName, "Namespace": "observability"},
 		"Chart":    map[string]any{"AppVersion": "0.2.0"},
 		"Template": map[string]any{"BasePath": helmChartDir + "/templates"},
 		"Values":   values,
@@ -2597,6 +2610,10 @@ func TestHelmTemplatesRenderWithMissingOrNullValueBlocks(t *testing.T) {
 		{name: "telemetry.metrics null with persistentQueue enabled", edits: []helmValuesEdit{helmSet(nil, "telemetry", "metrics"), helmSet(true, "persistentQueue", "enabled")}, kind: "StatefulSet", fileStorage: true},
 		{name: "persistentQueue.serviceName omitted with persistentQueue enabled", edits: []helmValuesEdit{helmDrop("persistentQueue", "serviceName"), helmSet(true, "persistentQueue", "enabled")}, kind: "StatefulSet", fileStorage: true},
 		{name: "persistentQueue.serviceName null with persistentQueue enabled", edits: []helmValuesEdit{helmSet(nil, "persistentQueue", "serviceName"), helmSet(true, "persistentQueue", "enabled")}, kind: "StatefulSet", fileStorage: true},
+		{name: "receivers omitted falls back to default OTLP ports", edits: []helmValuesEdit{helmDrop("receivers")}, kind: "Deployment"},
+		{name: "receivers null falls back to default OTLP ports", edits: []helmValuesEdit{helmSet(nil, "receivers")}, kind: "Deployment"},
+		{name: "receivers.grpc and receivers.http null fall back to default OTLP ports", edits: []helmValuesEdit{helmSet(nil, "receivers", "grpc"), helmSet(nil, "receivers", "http")}, kind: "Deployment"},
+		{name: "receivers.grpc and receivers.http empty maps fall back to default OTLP ports", edits: []helmValuesEdit{helmSet(map[string]any{}, "receivers", "grpc"), helmSet(map[string]any{}, "receivers", "http")}, kind: "Deployment"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			values := helmValues(t, nil)
@@ -2795,36 +2812,65 @@ func TestHelmPersistentQueueDisablesHPAScaleDown(t *testing.T) {
 		t.Errorf("stateless disabled HPA spec.behavior.scaleDown.stabilizationWindowSeconds = %v, want 600", got)
 	}
 
-	// Negative control: invalid stateless selectPolicy value must fail render.
-	invalidStatelessPolicy := helmValues(t, map[string]any{
-		"persistentQueue": map[string]any{"enabled": false},
-		"autoscaling": map[string]any{
-			"enabled": true,
-			"behavior": map[string]any{
-				"scaleDown": map[string]any{
-					"selectPolicy": "InvalidPolicy",
+	// Positive control: real nil (YAML null) selectPolicy is treated as unset
+	// for both stateless Deployments and StatefulSets with persistentQueue.
+	for _, pqEnabled := range []bool{false, true} {
+		nullPolicyValues := helmValues(t, map[string]any{
+			"persistentQueue": map[string]any{"enabled": pqEnabled},
+			"autoscaling": map[string]any{
+				"enabled": true,
+				"behavior": map[string]any{
+					"scaleDown": map[string]any{
+						"selectPolicy": nil,
+					},
 				},
 			},
-		},
-	})
-	if _, err := renderHelmTemplateWithValuesErr(t, "hpa.yaml", invalidStatelessPolicy); err == nil {
-		t.Fatal("negative control failed: hpa.yaml accepted invalid stateless scaleDown.selectPolicy")
+		})
+		nullPolicyHPA := testsupport.ParseYAMLMap(t, fmt.Sprintf("null selectPolicy (pq=%v) hpa.yaml", pqEnabled), renderHelmTemplateWithValues(t, "hpa.yaml", nullPolicyValues))
+		got := testsupport.YAMLPath(nullPolicyHPA, "spec", "behavior", "scaleDown", "selectPolicy")
+		if pqEnabled {
+			if got != "Disabled" {
+				t.Errorf("null selectPolicy with persistentQueue.enabled=true: spec.behavior.scaleDown.selectPolicy = %v, want Disabled", got)
+			}
+		} else if got != nil {
+			t.Errorf("null selectPolicy with persistentQueue.enabled=false: spec.behavior.scaleDown.selectPolicy = %v, want nil", got)
+		}
 	}
 
-	// 4. Negative control: explicitly overriding selectPolicy away from Disabled with persistentQueue.enabled=true must fail render.
-	overrideScaleDown := helmValues(t, map[string]any{
-		"persistentQueue": map[string]any{"enabled": true},
-		"autoscaling": map[string]any{
-			"enabled": true,
-			"behavior": map[string]any{
-				"scaleDown": map[string]any{
-					"selectPolicy": "Max",
+	// Negative control: invalid stateless selectPolicy value (including literal "<nil>") must fail render.
+	for _, badPolicy := range []string{"InvalidPolicy", "<nil>"} {
+		invalidStatelessPolicy := helmValues(t, map[string]any{
+			"persistentQueue": map[string]any{"enabled": false},
+			"autoscaling": map[string]any{
+				"enabled": true,
+				"behavior": map[string]any{
+					"scaleDown": map[string]any{
+						"selectPolicy": badPolicy,
+					},
 				},
 			},
-		},
-	})
-	if _, err := renderHelmTemplateWithValuesErr(t, "hpa.yaml", overrideScaleDown); err == nil {
-		t.Fatal("negative control failed: hpa.yaml allowed non-Disabled scaleDown.selectPolicy with persistentQueue.enabled=true")
+		})
+		if _, err := renderHelmTemplateWithValuesErr(t, "hpa.yaml", invalidStatelessPolicy); err == nil {
+			t.Fatalf("negative control failed: hpa.yaml accepted invalid stateless scaleDown.selectPolicy=%q", badPolicy)
+		}
+	}
+
+	// 4. Negative control: explicitly overriding selectPolicy away from Disabled (including literal "<nil>") with persistentQueue.enabled=true must fail render.
+	for _, badPolicy := range []string{"Max", "<nil>"} {
+		overrideScaleDown := helmValues(t, map[string]any{
+			"persistentQueue": map[string]any{"enabled": true},
+			"autoscaling": map[string]any{
+				"enabled": true,
+				"behavior": map[string]any{
+					"scaleDown": map[string]any{
+						"selectPolicy": badPolicy,
+					},
+				},
+			},
+		})
+		if _, err := renderHelmTemplateWithValuesErr(t, "hpa.yaml", overrideScaleDown); err == nil {
+			t.Fatalf("negative control failed: hpa.yaml allowed scaleDown.selectPolicy=%q with persistentQueue.enabled=true", badPolicy)
+		}
 	}
 }
 
@@ -3323,7 +3369,9 @@ var terraformViewHeredocRE = regexp.MustCompile(`(?s)query\s*=\s*<<-?EOT\n(.*?)\
 var terraformViewReplacer = strings.NewReplacer(
 	"${var.project_id}", "p",
 	"${google_bigquery_dataset.otel.dataset_id}", "d",
+	"${google_bigquery_table.otel_spans.table_id}", "otel_spans",
 	"${google_bigquery_table.otel_logs.table_id}", "otel_logs",
+	"${google_bigquery_table.otel_metrics.table_id}", "otel_metrics",
 	"${google_bigquery_table.otel_spans_dedup.table_id}", "otel_spans_dedup",
 	"${google_bigquery_table.otel_logs_dedup.table_id}", "otel_logs_dedup",
 	"${google_bigquery_table.otel_metrics_dedup.table_id}", "otel_metrics_dedup",
@@ -3331,6 +3379,33 @@ var terraformViewReplacer = strings.NewReplacer(
 	"${google_bigquery_table.v_gen_ai_metrics.table_id}", "v_gen_ai_metrics",
 	"${google_bigquery_table.v_mcp_spans.table_id}", "v_mcp_spans",
 )
+
+type terraformViewSpec struct {
+	resource string
+	query    string
+	args     []any
+}
+
+var terraformDedupViewSpecs = []terraformViewSpec{
+	{resource: "otel_spans_dedup", query: schema.SpansDedupViewQuery, args: []any{"p", "d", "otel_spans"}},
+	{resource: "otel_logs_dedup", query: schema.LogsDedupViewQuery, args: []any{"p", "d", "otel_logs"}},
+	{resource: "otel_metrics_dedup", query: schema.MetricsDedupViewQuery, args: []any{"p", "d", "otel_metrics"}},
+}
+
+var terraformCompanionViewSpecs = []terraformViewSpec{
+	{resource: schema.SpansAsAllSpansViewName, query: schema.SpansAsAllSpansViewQuery, args: []any{"p", "d", "otel_spans"}},
+	{resource: schema.LogsAsAllLogsViewName, query: schema.LogsAsAllLogsViewQuery, args: []any{"p", "d", "otel_logs"}},
+	{resource: schema.GenAISpansViewName, query: schema.GenAISpansViewQuery, args: []any{"p", "d", "otel_spans"}},
+	{resource: schema.GenAILogsViewName, query: schema.GenAILogsViewQuery, args: []any{"p", "d", "otel_logs", "otel_spans"}},
+	{resource: schema.GenAIMetricsViewName, query: schema.GenAIMetricsViewQuery, args: []any{"p", "d", "otel_metrics"}},
+	{resource: schema.GenAIMetricExemplarsViewName, query: schema.GenAIMetricExemplarsViewQuery, args: []any{"p", "d", "otel_spans"}},
+	{resource: schema.GenAIModelCostsViewName, query: schema.GenAIModelCostsViewQuery, args: []any{"p", "d"}},
+	{resource: schema.GenAISessionsViewName, query: schema.GenAISessionsViewQuery, args: []any{"p", "d"}},
+	{resource: schema.GenAIToolUsageViewName, query: schema.GenAIToolUsageViewQuery, args: []any{"p", "d"}},
+	{resource: schema.GenAIAgentTrajectoryViewName, query: schema.GenAIAgentTrajectoryViewQuery, args: []any{"p", "d"}},
+	{resource: schema.MCPSpansViewName, query: schema.MCPSpansViewQuery, args: []any{"p", "d", "otel_spans"}},
+	{resource: schema.MCPToolUsageViewName, query: schema.MCPToolUsageViewQuery, args: []any{"p", "d"}},
+}
 
 func normalizeCompanionViewSQL(sql string) string {
 	var lines []string
@@ -3346,48 +3421,94 @@ func normalizeCompanionViewSQL(sql string) string {
 	return collapsed
 }
 
-// Each companion view in deploy/terraform/main.tf must match the SQL query the
-// exporter creates via internal/schema, so a view change in one place cannot
-// drift from the other.
+func terraformViewSQLProblem(mainTF string, tc terraformViewSpec) string {
+	block := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_table" "`+tc.resource+`"`)
+	if block == "" {
+		return fmt.Sprintf("deploy/terraform/main.tf has no google_bigquery_table.%s resource", tc.resource)
+	}
+	m := terraformViewHeredocRE.FindStringSubmatch(block)
+	if m == nil {
+		return fmt.Sprintf("google_bigquery_table.%s has no <<EOT or <<-EOT view query heredoc", tc.resource)
+	}
+	tfQuery := terraformViewReplacer.Replace(m[1])
+	if i := strings.Index(tfQuery, "${"); i >= 0 {
+		return fmt.Sprintf("google_bigquery_table.%s contains an unexpected Terraform interpolation near %q",
+			tc.resource, tfQuery[i:min(len(tfQuery), i+60)])
+	}
+	got := normalizeCompanionViewSQL(tfQuery)
+	want := normalizeCompanionViewSQL(fmt.Sprintf(tc.query, tc.args...))
+	if got != want {
+		return fmt.Sprintf("Terraform view %s SQL does not match exporter view SQL:\n--- terraform ---\n%s\n--- exporter ---\n%s",
+			tc.resource, got, want)
+	}
+	return ""
+}
+
+func replaceTerraformViewBlock(mainTF, resource, old, repl string) string {
+	header := `resource "google_bigquery_table" "` + resource + `" {`
+	start := strings.Index(mainTF, header)
+	if start < 0 {
+		return mainTF
+	}
+	endRel := strings.Index(mainTF[start:], "\n}")
+	if endRel < 0 {
+		return mainTF
+	}
+	end := start + endRel + 2
+	return mainTF[:start] + strings.Replace(mainTF[start:end], old, repl, 1) + mainTF[end:]
+}
+
+// Each dedup and companion view in deploy/terraform/main.tf must match the SQL
+// query the exporter creates via internal/schema, so a view change in one
+// place cannot drift from the other.
 func TestTerraformCompanionViewsMatchExporter(t *testing.T) {
 	mainTF := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
-	for _, tc := range []struct {
-		resource string
-		query    string
-		args     []any
-	}{
-		{schema.SpansAsAllSpansViewName, schema.SpansAsAllSpansViewQuery, []any{"p", "d", "otel_spans"}},
-		{schema.LogsAsAllLogsViewName, schema.LogsAsAllLogsViewQuery, []any{"p", "d", "otel_logs"}},
-		{schema.GenAISpansViewName, schema.GenAISpansViewQuery, []any{"p", "d", "otel_spans"}},
-		{schema.GenAILogsViewName, schema.GenAILogsViewQuery, []any{"p", "d", "otel_logs", "otel_spans"}},
-		{schema.GenAIMetricsViewName, schema.GenAIMetricsViewQuery, []any{"p", "d", "otel_metrics"}},
-		{schema.GenAIMetricExemplarsViewName, schema.GenAIMetricExemplarsViewQuery, []any{"p", "d", "otel_spans"}},
-		{schema.GenAIModelCostsViewName, schema.GenAIModelCostsViewQuery, []any{"p", "d"}},
-		{schema.GenAISessionsViewName, schema.GenAISessionsViewQuery, []any{"p", "d"}},
-		{schema.GenAIToolUsageViewName, schema.GenAIToolUsageViewQuery, []any{"p", "d"}},
-		{schema.GenAIAgentTrajectoryViewName, schema.GenAIAgentTrajectoryViewQuery, []any{"p", "d"}},
-		{schema.MCPSpansViewName, schema.MCPSpansViewQuery, []any{"p", "d", "otel_spans"}},
-		{schema.MCPToolUsageViewName, schema.MCPToolUsageViewQuery, []any{"p", "d"}},
-	} {
+	allViews := append(slices.Clone(terraformDedupViewSpecs), terraformCompanionViewSpecs...)
+	for _, tc := range allViews {
 		t.Run(tc.resource, func(t *testing.T) {
-			block := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_table" "`+tc.resource+`"`)
-			if block == "" {
-				t.Fatalf("deploy/terraform/main.tf has no google_bigquery_table.%s resource", tc.resource)
+			if problem := terraformViewSQLProblem(mainTF, tc); problem != "" {
+				t.Error(problem)
 			}
-			m := terraformViewHeredocRE.FindStringSubmatch(block)
-			if m == nil {
-				t.Fatalf("google_bigquery_table.%s has no <<EOT or <<-EOT view query heredoc", tc.resource)
+		})
+	}
+}
+
+func TestTerraformDedupCompanionViewsRejectOrderByMutations(t *testing.T) {
+	mainTF := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
+	for _, tc := range []struct {
+		name     string
+		spec     terraformViewSpec
+		oldOrder string
+		newOrder string
+	}{
+		{
+			name:     "otel_spans_dedup_order_by_rewrite",
+			spec:     terraformDedupViewSpecs[0],
+			oldOrder: "end_time_unix_nano DESC,\n          receive_time_unix_nano DESC",
+			newOrder: "receive_time_unix_nano ASC",
+		},
+		{
+			name:     "otel_logs_dedup_order_by_rewrite",
+			spec:     terraformDedupViewSpecs[1],
+			oldOrder: "receive_time_unix_nano DESC,\n          receive_time DESC",
+			newOrder: "receive_time ASC",
+		},
+		{
+			name:     "otel_metrics_dedup_order_by_rewrite",
+			spec:     terraformDedupViewSpecs[2],
+			oldOrder: "receive_time_unix_nano DESC",
+			newOrder: "receive_time ASC",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := replaceTerraformViewBlock(mainTF, tc.spec.resource, tc.oldOrder, tc.newOrder)
+			if mutated == mainTF {
+				t.Fatalf("mutation %s did not modify %s block", tc.name, tc.spec.resource)
 			}
-			tfQuery := terraformViewReplacer.Replace(m[1])
-			if i := strings.Index(tfQuery, "${"); i >= 0 {
-				t.Fatalf("google_bigquery_table.%s contains an unexpected Terraform interpolation near %q",
-					tc.resource, tfQuery[i:min(len(tfQuery), i+60)])
-			}
-			got := normalizeCompanionViewSQL(tfQuery)
-			want := normalizeCompanionViewSQL(fmt.Sprintf(tc.query, tc.args...))
-			if got != want {
-				t.Errorf("Terraform view %s SQL does not match exporter view SQL:\n--- terraform ---\n%s\n--- exporter ---\n%s",
-					tc.resource, got, want)
+			got := terraformViewSQLProblem(mutated, tc.spec)
+			wantSub := fmt.Sprintf("Terraform view %s SQL does not match exporter view SQL", tc.spec.resource)
+			if !strings.Contains(got, wantSub) {
+				t.Fatalf("terraformViewSQLProblem(%s, %q) = %q, want substring %q", tc.name, tc.spec.resource, got, wantSub)
 			}
 		})
 	}
@@ -3735,7 +3856,7 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 		}
 
 		// Invalid DNS-1035 labels (including digit-leading names) must fail closed.
-		for _, badName := range []string{"123-headless", "0", "9abc", "Bad_Name!", "-leading", "trailing-", "has.dot", strings.Repeat("a", 64)} {
+		for _, badName := range []string{"123-headless", "0", "9abc", "Bad_Name!", "-leading", "trailing-", "has.dot", "<nil>", strings.Repeat("a", 64)} {
 			badValues := helmValues(t, map[string]any{
 				"persistentQueue": map[string]any{
 					"enabled":     true,
@@ -3747,6 +3868,157 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), "valid DNS-1035 label") {
 					t.Errorf("negative control failed: %s with persistentQueue.serviceName=%q returned %v, want DNS-1035 error", tmpl, badName, err)
 				}
+			}
+		}
+
+		// Legacy digit-leading release names pinned equal to .Release.Name (DNS-1123)
+		// skip creating a new headless Service and stay upgradable, while any
+		// differing headless Service name still requires DNS-1035.
+		legacyDigitPin := helmValues(t, map[string]any{
+			"persistentQueue": map[string]any{
+				"enabled":     true,
+				"serviceName": "1-prod",
+			},
+		})
+		digitStsRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, "1-prod", "deployment.yaml", legacyDigitPin, nil)
+		if err != nil {
+			t.Fatalf("rendering deployment.yaml for release 1-prod with matching pin: %v", err)
+		}
+		digitSts := testsupport.ParseYAMLMap(t, "1-prod deployment.yaml", digitStsRaw)
+		if got := testsupport.YAMLPath(digitSts, "spec", "serviceName"); got != "1-prod" {
+			t.Errorf("1-prod StatefulSet spec.serviceName = %v, want 1-prod", got)
+		}
+		digitSvcRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, "1-prod", "service.yaml", legacyDigitPin, nil)
+		if err != nil {
+			t.Fatalf("rendering service.yaml for release 1-prod with matching pin: %v", err)
+		}
+		digitSvcs := parseMultiDocYAML(t, "1-prod service.yaml", digitSvcRaw)
+		if len(digitSvcs) != 1 {
+			t.Fatalf("1-prod pinned service.yaml rendered %d Services, want 1 ClusterIP Service", len(digitSvcs))
+		}
+		for _, badDigitSvc := range []string{"1-prod-headless", "1-other"} {
+			badDigitValues := helmValues(t, map[string]any{
+				"persistentQueue": map[string]any{
+					"enabled":     true,
+					"serviceName": badDigitSvc,
+				},
+			})
+			for _, tmpl := range []string{"deployment.yaml", "service.yaml"} {
+				_, err := renderHelmTemplateWithReleaseAndLookupErr(t, "1-prod", tmpl, badDigitValues, nil)
+				if err == nil || !strings.Contains(err.Error(), "valid DNS-1035 label") {
+					t.Errorf("negative control failed: 1-prod %s with serviceName=%q returned %v, want DNS-1035 error", tmpl, badDigitSvc, err)
+				}
+			}
+		}
+		badDNS1123Pin := helmValues(t, map[string]any{
+			"persistentQueue": map[string]any{
+				"enabled":     true,
+				"serviceName": "-bad",
+			},
+		})
+		if _, err := renderHelmTemplateWithReleaseAndLookupErr(t, "-bad", "deployment.yaml", badDNS1123Pin, nil); err == nil || !strings.Contains(err.Error(), "valid DNS-1123 label") {
+			t.Errorf("negative control failed: -bad release with matching pin returned %v, want DNS-1123 error", err)
+		}
+
+		// Numeric and scientific-notation release names pinned to themselves must
+		// render as quoted YAML strings (not integers or floats like 123 or 1000)
+		// across StatefulSet, Service, ConfigMap, HPA, PVC, and ServiceAccount.
+		for _, numRelease := range []string{"123", "1e3"} {
+			numPinValues := helmValues(t, map[string]any{
+				"persistentQueue": map[string]any{
+					"enabled":     true,
+					"serviceName": numRelease,
+				},
+				"autoscaling": map[string]any{
+					"enabled": true,
+				},
+			})
+			stsRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, numRelease, "deployment.yaml", numPinValues, nil)
+			if err != nil {
+				t.Fatalf("rendering deployment.yaml for release %q: %v", numRelease, err)
+			}
+			stsDoc := testsupport.ParseYAMLMap(t, numRelease+" deployment.yaml", stsRaw)
+			for _, check := range []struct {
+				label string
+				val   any
+			}{
+				{label: "StatefulSet metadata.name", val: testsupport.YAMLPath(stsDoc, "metadata", "name")},
+				{label: "StatefulSet metadata.labels.instance", val: testsupport.YAMLPath(stsDoc, "metadata", "labels", "app.kubernetes.io/instance")},
+				{label: "StatefulSet spec.serviceName", val: testsupport.YAMLPath(stsDoc, "spec", "serviceName")},
+				{label: "StatefulSet spec.selector.matchLabels.instance", val: testsupport.YAMLPath(stsDoc, "spec", "selector", "matchLabels", "app.kubernetes.io/instance")},
+				{label: "StatefulSet pod template instance label", val: testsupport.YAMLPath(stsDoc, "spec", "template", "metadata", "labels", "app.kubernetes.io/instance")},
+			} {
+				if s, ok := check.val.(string); !ok || s != numRelease {
+					t.Errorf("release %q %s = %T(%v), want string(%q)", numRelease, check.label, check.val, check.val, numRelease)
+				}
+			}
+
+			svcRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, numRelease, "service.yaml", numPinValues, nil)
+			if err != nil {
+				t.Fatalf("rendering service.yaml for release %q: %v", numRelease, err)
+			}
+			svcDocs := parseMultiDocYAML(t, numRelease+" service.yaml", svcRaw)
+			if len(svcDocs) != 1 {
+				t.Fatalf("release %q service.yaml rendered %d Services, want 1", numRelease, len(svcDocs))
+			}
+			for _, check := range []struct {
+				label string
+				val   any
+			}{
+				{label: "Service metadata.name", val: testsupport.YAMLPath(svcDocs[0], "metadata", "name")},
+				{label: "Service metadata.labels.instance", val: testsupport.YAMLPath(svcDocs[0], "metadata", "labels", "app.kubernetes.io/instance")},
+				{label: "Service spec.selector.instance", val: testsupport.YAMLPath(svcDocs[0], "spec", "selector", "app.kubernetes.io/instance")},
+			} {
+				if s, ok := check.val.(string); !ok || s != numRelease {
+					t.Errorf("release %q %s = %T(%v), want string(%q)", numRelease, check.label, check.val, check.val, numRelease)
+				}
+			}
+
+			cmRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, numRelease, "configmap.yaml", numPinValues, nil)
+			if err != nil {
+				t.Fatalf("rendering configmap.yaml for release %q: %v", numRelease, err)
+			}
+			cmDoc := testsupport.ParseYAMLMap(t, numRelease+" configmap.yaml", cmRaw)
+			if got := testsupport.YAMLPath(cmDoc, "metadata", "labels", "app.kubernetes.io/instance"); got != numRelease {
+				t.Errorf("release %q ConfigMap instance label = %T(%v), want string(%q)", numRelease, got, got, numRelease)
+			}
+
+			hpaRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, numRelease, "hpa.yaml", numPinValues, nil)
+			if err != nil {
+				t.Fatalf("rendering hpa.yaml for release %q: %v", numRelease, err)
+			}
+			hpaDoc := testsupport.ParseYAMLMap(t, numRelease+" hpa.yaml", hpaRaw)
+			for _, check := range []struct {
+				label string
+				val   any
+			}{
+				{label: "HPA metadata.name", val: testsupport.YAMLPath(hpaDoc, "metadata", "name")},
+				{label: "HPA metadata.labels.instance", val: testsupport.YAMLPath(hpaDoc, "metadata", "labels", "app.kubernetes.io/instance")},
+				{label: "HPA spec.scaleTargetRef.name", val: testsupport.YAMLPath(hpaDoc, "spec", "scaleTargetRef", "name")},
+			} {
+				if s, ok := check.val.(string); !ok || s != numRelease {
+					t.Errorf("release %q %s = %T(%v), want string(%q)", numRelease, check.label, check.val, check.val, numRelease)
+				}
+			}
+
+			pvcValues := helmValues(t, map[string]any{"persistence": map[string]any{"enabled": true}})
+			pvcRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, numRelease, "pvc.yaml", pvcValues, nil)
+			if err != nil {
+				t.Fatalf("rendering pvc.yaml for release %q: %v", numRelease, err)
+			}
+			pvcDoc := testsupport.ParseYAMLMap(t, numRelease+" pvc.yaml", pvcRaw)
+			if got := testsupport.YAMLPath(pvcDoc, "metadata", "labels", "app.kubernetes.io/instance"); got != numRelease {
+				t.Errorf("release %q PVC instance label = %T(%v), want string(%q)", numRelease, got, got, numRelease)
+			}
+
+			saValues := helmValues(t, map[string]any{"serviceAccount": map[string]any{"create": true}})
+			saRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, numRelease, "serviceaccount.yaml", saValues, nil)
+			if err != nil {
+				t.Fatalf("rendering serviceaccount.yaml for release %q: %v", numRelease, err)
+			}
+			saDoc := testsupport.ParseYAMLMap(t, numRelease+" serviceaccount.yaml", saRaw)
+			if got := testsupport.YAMLPath(saDoc, "metadata", "labels", "app.kubernetes.io/instance"); got != numRelease {
+				t.Errorf("release %q ServiceAccount instance label = %T(%v), want string(%q)", numRelease, got, got, numRelease)
 			}
 		}
 	})
@@ -3894,8 +4166,16 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 		if _, err := renderHelmTemplateWithValuesErr(t, "configmap.yaml", healthStrTrueValues); err == nil {
 			t.Error("negative control failed: configmap.yaml allowed metrics port 13133 when healthCheck.enabled=\"true\"")
 		}
-		// Invalid non-boolean healthCheck.enabled values must fail closed across configmap, deployment, and service.
-		for _, badHealthEnabled := range []any{"0", "no", "off", "yes", "fals"} {
+		// Invalid non-boolean healthCheck.enabled values (including literal "<nil>")
+		// must fail closed across configmap, deployment, and service, while real nil
+		// disables probes cleanly.
+		nilHealthValues := helmValues(t, map[string]any{
+			"healthCheck": map[string]any{"enabled": nil},
+			"telemetry":   map[string]any{"metrics": map[string]any{"port": int64(13133)}},
+		})
+		assertPrometheusPullReader(t, "nil healthCheck.enabled frees port 13133", helmCollectorConfigWithValues(t, nilHealthValues), "0.0.0.0", 13133)
+
+		for _, badHealthEnabled := range []any{"0", "no", "off", "yes", "fals", "<nil>"} {
 			badValues := helmValues(t, map[string]any{
 				"healthCheck": map[string]any{"enabled": badHealthEnabled},
 			})
@@ -3907,8 +4187,8 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			}
 		}
 
-		// Invalid non-boolean telemetry.metrics.enabled strings must fail closed.
-		for _, badEnabled := range []any{"yes", "off", "0", "fals"} {
+		// Invalid non-boolean telemetry.metrics.enabled strings (including literal "<nil>") must fail closed.
+		for _, badEnabled := range []any{"yes", "off", "0", "fals", "<nil>"} {
 			badValues := helmValues(t, map[string]any{
 				"telemetry": map[string]any{"metrics": map[string]any{"enabled": badEnabled}},
 			})
@@ -3977,9 +4257,30 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			"app.kubernetes.io/component: collector",
 			"PodMonitoring",
 			"selects **pods** directly",
+			"ServiceMonitor",
+			"port: metrics",
+			"targetPort: metrics",
+			"Flux",
+			"HelmRelease",
+			"Argo CD",
+			"DNS-1123",
+			"DNS-1035",
+			"1-prod",
+			"distinct from `<release>`",
+			"Leaving `persistentQueue.serviceName` empty on a digit-leading release",
 		} {
 			if !strings.Contains(readme, want) {
 				t.Errorf("deploy/README.md is missing required operator guidance %q", want)
+			}
+		}
+		serviceMonitorSnippet := regexp.MustCompile("(?s)```yaml\\r?\\n\\s*apiVersion: monitoring\\.coreos\\.com/v1\\r?\\n\\s*kind: ServiceMonitor\\r?\\n.*?app\\.kubernetes\\.io/component: collector\\r?\\n.*?endpoints:\\r?\\n\\s*- port: metrics\\r?\\n\\s*```")
+		if !serviceMonitorSnippet.MatchString(readme) {
+			t.Error("deploy/README.md is missing the fenced YAML ServiceMonitor example selecting app.kubernetes.io/component: collector and endpoints[].port: metrics")
+		}
+		valuesYAML := testsupport.ReadRepoText(t, helmChartDir+"/values.yaml")
+		for _, want := range []string{"Flux", "HelmRelease", "Argo CD", "DNS-1123", "DNS-1035", `distinct from "<release>"`, "digit-leading release"} {
+			if !strings.Contains(valuesYAML, want) {
+				t.Errorf("%s/values.yaml is missing %q in persistentQueue.serviceName guidance", helmChartDir, want)
 			}
 		}
 		gitOpsSnippet := regexp.MustCompile("(?m)^\\s*```yaml\\r?\\n\\s*persistentQueue:\\r?\\n\\s*enabled: true\\r?\\n\\s*serviceName: <release>[^\\n]*\\r?\\n\\s*```$")
@@ -3998,6 +4299,665 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 		const reuseStripPattern = "persistence|autoscaling|sendingQueue|terminationGracePeriodSeconds|telemetry"
 		if strings.Count(ci, reuseStripPattern) < 2 {
 			t.Errorf(".github/workflows/ci.yml must strip telemetry in both the awk filter and grep verification (found %d occurrences of %q, want >= 2)", strings.Count(ci, reuseStripPattern), reuseStripPattern)
+		}
+	})
+}
+
+// TestHelmServiceNameMonitorPortAndLiteralNil covers follow-up guards for
+// legacy DNS-1123 release pins, ServiceMonitor vs PodMonitoring selector/port
+// guidance, literal "<nil>" handling, and consistent base-10 port validation
+// across receivers.grpc.port, receivers.http.port, healthCheck.port, and
+// telemetry.metrics.port.
+func TestHelmServiceNameMonitorPortAndLiteralNil(t *testing.T) {
+	t.Run("base-10 port validation rejects leading zeros and invalid ports on grpc, http, and healthCheck", func(t *testing.T) {
+		badPortCases := []struct {
+			port       any
+			wantErr    string
+			forbidText string
+		}{
+			{port: int64(0), wantErr: "valid TCP port between 1 and 65535"},
+			{port: int64(-1), wantErr: "valid TCP port between 1 and 65535"},
+			{port: int64(65536), wantErr: "valid TCP port between 1 and 65535"},
+			{port: int64(70000), wantErr: "valid TCP port between 1 and 65535"},
+			{port: "abc", wantErr: "not a base-10 integer", forbidText: "without leading zeros"},
+			{port: "4317.5", wantErr: "not a base-10 integer", forbidText: "without leading zeros"},
+			{port: "0x10dd", wantErr: "not a base-10 integer", forbidText: "without leading zeros"},
+			{port: "<nil>", wantErr: "not a base-10 integer", forbidText: "without leading zeros"},
+			{port: "04317", wantErr: "without leading zeros"},
+			{port: "08888", wantErr: "without leading zeros"},
+			{port: "017750", wantErr: "without leading zeros"},
+			{port: "00", wantErr: "without leading zeros"},
+			{port: "-010", wantErr: "without leading zeros"},
+		}
+		for _, tc := range []struct {
+			name      string
+			makeEdits func(port any) map[string]any
+		}{
+			{
+				name: "receivers.grpc.port",
+				makeEdits: func(port any) map[string]any {
+					return map[string]any{"receivers": map[string]any{"grpc": map[string]any{"port": port}}}
+				},
+			},
+			{
+				name: "receivers.http.port",
+				makeEdits: func(port any) map[string]any {
+					return map[string]any{"receivers": map[string]any{"http": map[string]any{"port": port}}}
+				},
+			},
+			{
+				name: "healthCheck.port",
+				makeEdits: func(port any) map[string]any {
+					return map[string]any{"healthCheck": map[string]any{"enabled": true, "port": port}}
+				},
+			},
+		} {
+			for _, bad := range badPortCases {
+				badValues := helmValues(t, tc.makeEdits(bad.port))
+				for _, tmpl := range []string{"configmap.yaml", "deployment.yaml", "service.yaml"} {
+					_, err := renderHelmTemplateWithValuesErr(t, tmpl, badValues)
+					if err == nil || !strings.Contains(err.Error(), bad.wantErr) {
+						t.Errorf("negative control failed: %s with %s=%v returned %v, want error containing %q", tmpl, tc.name, bad.port, err, bad.wantErr)
+					} else if bad.forbidText != "" && strings.Contains(err.Error(), bad.forbidText) {
+						t.Errorf("%s with %s=%v returned misleading error %q (must not contain %q)", tmpl, tc.name, bad.port, err.Error(), bad.forbidText)
+					}
+				}
+			}
+		}
+
+		assertValidatedPorts := func(label string, values map[string]any, wantGrpc, wantHTTP, wantHealth int) {
+			t.Helper()
+			cmDoc := helmCollectorConfigWithValues(t, values)
+			if got := testsupport.YAMLPath(cmDoc, "receivers", "otlp", "protocols", "grpc", "endpoint"); got != fmt.Sprintf("0.0.0.0:%d", wantGrpc) {
+				t.Errorf("%s: configmap grpc endpoint = %v, want 0.0.0.0:%d", label, got, wantGrpc)
+			}
+			if got := testsupport.YAMLPath(cmDoc, "receivers", "otlp", "protocols", "http", "endpoint"); got != fmt.Sprintf("0.0.0.0:%d", wantHTTP) {
+				t.Errorf("%s: configmap http endpoint = %v, want 0.0.0.0:%d", label, got, wantHTTP)
+			}
+			if got := testsupport.YAMLPath(cmDoc, "extensions", "health_check", "endpoint"); got != fmt.Sprintf("0.0.0.0:%d", wantHealth) {
+				t.Errorf("%s: configmap health_check endpoint = %v, want 0.0.0.0:%d", label, got, wantHealth)
+			}
+
+			deployDoc := testsupport.ParseYAMLMap(t, label+" deployment.yaml", renderHelmTemplateWithValues(t, "deployment.yaml", values))
+			containers, _ := testsupport.YAMLPath(deployDoc, "spec", "template", "spec", "containers").([]any)
+			if len(containers) != 1 {
+				t.Fatalf("%s: deployment.yaml containers = %d, want 1", label, len(containers))
+			}
+			cPorts, _ := testsupport.YAMLPath(containers[0], "ports").([]any)
+			for _, want := range []struct {
+				name string
+				port int
+			}{
+				{name: "otlp-grpc", port: wantGrpc},
+				{name: "otlp-http", port: wantHTTP},
+				{name: "health", port: wantHealth},
+			} {
+				if mp, ok := findPortEntry(cPorts, want.name); !ok || mp["containerPort"] != want.port {
+					t.Errorf("%s: deployment containerPort %s = %v (found=%v), want %d", label, want.name, mp, ok, want.port)
+				}
+			}
+
+			svcDocs := parseMultiDocYAML(t, label+" service.yaml", renderHelmTemplateWithValues(t, "service.yaml", values))
+			if len(svcDocs) != 2 {
+				t.Fatalf("%s: service.yaml rendered %d Services, want 2 (primary + headless)", label, len(svcDocs))
+			}
+			for svcIdx, svcDoc := range svcDocs {
+				sPorts, _ := testsupport.YAMLPath(svcDoc, "spec", "ports").([]any)
+				for _, want := range []struct {
+					name string
+					port int
+				}{
+					{name: "otlp-grpc", port: wantGrpc},
+					{name: "otlp-http", port: wantHTTP},
+					{name: "health", port: wantHealth},
+				} {
+					if mp, ok := findPortEntry(sPorts, want.name); !ok || mp["port"] != want.port {
+						t.Errorf("%s: Service[%d] port %s = %v (found=%v), want %d", label, svcIdx, want.name, mp, ok, want.port)
+					}
+				}
+			}
+		}
+
+		// Valid custom ports (including boundary ports 1 and 65535) propagate cleanly
+		// to configmap, deployment, and both primary & headless services.
+		validCustom := helmValues(t, map[string]any{
+			"persistentQueue": map[string]any{"enabled": true},
+			"receivers": map[string]any{
+				"grpc": map[string]any{"port": int64(14317)},
+				"http": map[string]any{"port": int64(14318)},
+			},
+			"healthCheck": map[string]any{
+				"enabled": true,
+				"port":    int64(13134),
+			},
+		})
+		assertValidatedPorts("custom ports", validCustom, 14317, 14318, 13134)
+
+		validBoundary := helmValues(t, map[string]any{
+			"persistentQueue": map[string]any{"enabled": true},
+			"receivers": map[string]any{
+				"grpc": map[string]any{"port": int64(1)},
+				"http": map[string]any{"port": int64(65535)},
+			},
+			"healthCheck": map[string]any{
+				"enabled": true,
+				"port":    int64(13133),
+			},
+		})
+		assertValidatedPorts("boundary ports 1 and 65535", validBoundary, 1, 65535, 13133)
+
+		// Missing, nil, empty, or whitespace-trimmed ports fall back to / normalize to 4317, 4318, and 13133
+		// across configmap endpoints, deployment containerPorts, and both primary & headless Services.
+		for _, tc := range []struct {
+			name     string
+			httpPort any
+			wantHTTP int
+		}{
+			{name: "empty http port", httpPort: "", wantHTTP: 4318},
+			{name: "whitespace padded http port", httpPort: " 4318 ", wantHTTP: 4318},
+			{name: "whitespace padded custom http port", httpPort: " 14318 ", wantHTTP: 14318},
+		} {
+			nilOrBlankPorts := helmValues(t, map[string]any{
+				"persistentQueue": map[string]any{"enabled": true},
+				"receivers": map[string]any{
+					"grpc": map[string]any{"port": nil},
+					"http": map[string]any{"port": tc.httpPort},
+				},
+				"healthCheck": map[string]any{
+					"enabled": true,
+					"port":    nil,
+				},
+			})
+			assertValidatedPorts(tc.name, nilOrBlankPorts, 4317, tc.wantHTTP, 13133)
+		}
+
+		// Disabled healthCheck (false or nil) leaves healthCheck.port unvalidated
+		// across configmap, deployment, and service.
+		for _, disabledHealth := range []any{false, nil} {
+			for _, unvalidatedPort := range []any{int64(0), "bad", "013133", "<nil>"} {
+				disabledValues := helmValues(t, map[string]any{
+					"healthCheck": map[string]any{
+						"enabled": disabledHealth,
+						"port":    unvalidatedPort,
+					},
+				})
+				for _, tmpl := range []string{"configmap.yaml", "deployment.yaml", "service.yaml"} {
+					if _, err := renderHelmTemplateWithValuesErr(t, tmpl, disabledValues); err != nil {
+						t.Errorf("healthCheck.enabled=%v should leave healthCheck.port=%v unvalidated, but %s failed: %v", disabledHealth, unvalidatedPort, tmpl, err)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("non-map receiver blocks fail closed instead of falling back to default ports", func(t *testing.T) {
+		nonMaps := []any{false, true, int64(0), int64(4317), "", "false", "<nil>", []any{"grpc"}}
+		for _, tc := range []struct {
+			name      string
+			wantErr   string
+			makeEdits func(val any) map[string]any
+		}{
+			{
+				name:    "receivers",
+				wantErr: "receivers must be a mapping",
+				makeEdits: func(val any) map[string]any {
+					return map[string]any{"receivers": val}
+				},
+			},
+			{
+				name:    "receivers.grpc",
+				wantErr: "receivers.grpc must be a mapping",
+				makeEdits: func(val any) map[string]any {
+					return map[string]any{"receivers": map[string]any{"grpc": val}}
+				},
+			},
+			{
+				name:    "receivers.http",
+				wantErr: "receivers.http must be a mapping",
+				makeEdits: func(val any) map[string]any {
+					return map[string]any{"receivers": map[string]any{"http": val}}
+				},
+			},
+		} {
+			for _, badVal := range nonMaps {
+				badValues := helmValues(t, tc.makeEdits(badVal))
+				for _, tmpl := range []string{"configmap.yaml", "deployment.yaml", "service.yaml"} {
+					_, err := renderHelmTemplateWithValuesErr(t, tmpl, badValues)
+					if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+						t.Errorf("negative control failed: %s accepted non-map %s=%#v (err=%v, want %q)", tmpl, tc.name, badVal, err, tc.wantErr)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("Service and Deployment selectors keep collector component label isolated to primary Service", func(t *testing.T) {
+		values := helmValues(t, map[string]any{"persistentQueue": map[string]any{"enabled": true}})
+		stsDoc := testsupport.ParseYAMLMap(t, "statefulset deployment.yaml", renderHelmTemplateWithValues(t, "deployment.yaml", values))
+		if comp := testsupport.YAMLPath(stsDoc, "spec", "selector", "matchLabels", "app.kubernetes.io/component"); comp != nil {
+			t.Errorf("StatefulSet spec.selector.matchLabels must omit app.kubernetes.io/component, got %v", comp)
+		}
+		if comp := testsupport.YAMLPath(stsDoc, "spec", "template", "metadata", "labels", "app.kubernetes.io/component"); comp != nil {
+			t.Errorf("StatefulSet pod template labels must omit app.kubernetes.io/component (PodMonitoring safety), got %v", comp)
+		}
+		svcDocs := parseMultiDocYAML(t, "statefulset service.yaml", renderHelmTemplateWithValues(t, "service.yaml", values))
+		if len(svcDocs) != 2 {
+			t.Fatalf("service.yaml rendered %d docs, want 2", len(svcDocs))
+		}
+		if comp := testsupport.YAMLPath(svcDocs[0], "metadata", "labels", "app.kubernetes.io/component"); comp != "collector" {
+			t.Errorf("primary Service component label = %v, want collector", comp)
+		}
+		if comp := testsupport.YAMLPath(svcDocs[1], "metadata", "labels", "app.kubernetes.io/component"); comp != "headless" {
+			t.Errorf("headless Service component label = %v, want headless", comp)
+		}
+		if comp := testsupport.YAMLPath(svcDocs[0], "spec", "selector", "app.kubernetes.io/component"); comp != nil {
+			t.Errorf("primary Service pod selector must omit app.kubernetes.io/component, got %v", comp)
+		}
+	})
+}
+
+const (
+	helmCLIHelperModeEnv           = "REPOCHECK_HELM_CLI_HELPER_MODE"
+	helmCLIHelperWantKubeconfigEnv = "REPOCHECK_HELM_CLI_HELPER_WANT_KUBECONFIG"
+)
+
+// cleanHelmCLIEnv removes ambient HELM_* and KUBECONFIG variables
+// (case-insensitively) and points KUBECONFIG at kubeconfigPath so Helm CLI
+// invocations do not depend on host kubeconfig permissions or ambient settings.
+func cleanHelmCLIEnv(environ []string, kubeconfigPath string) []string {
+	env := make([]string, 0, len(environ)+1)
+	for _, kv := range environ {
+		key, _, _ := strings.Cut(kv, "=")
+		upper := strings.ToUpper(key)
+		if strings.HasPrefix(upper, "HELM_") || upper == "KUBECONFIG" {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, "KUBECONFIG="+kubeconfigPath)
+}
+
+// runHelmCLICommand runs a bounded Helm CLI (or helper) process capturing
+// stdout and stderr separately so Helm warnings on stderr cannot corrupt YAML
+// decoding of stdout while remaining available in failure diagnostics.
+func runHelmCLICommand(ctx context.Context, t *testing.T, bin string, env []string, args ...string) (string, string, error) {
+	t.Helper()
+	cmd := newBoundedCommand(ctx, bin, args...)
+	cmd.Env = env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err != nil {
+		combined := append(append([]byte(nil), stdout.Bytes()...), stderr.Bytes()...)
+		failIfBoundedCommandTimedOut(ctx, t, bin+" "+strings.Join(args, " "), err, combined)
+	}
+	return stdout.String(), stderr.String(), err
+}
+
+func writeKubeconfigWithMode(t *testing.T, name string, mode os.FileMode) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, nil, mode); err != nil {
+		t.Fatalf("writing kubeconfig %s: %v", name, err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatalf("chmod %#o on %s: %v", mode, name, err)
+		}
+	}
+	return path
+}
+
+// TestHelmCLIHelperProcess acts as a cross-platform subprocess fixture for
+// TestHelmCLIRunnerIsolatesEnvAndStderr so stdout/stderr separation and env
+// stripping are verified even when the helm binary is not installed locally.
+func TestHelmCLIHelperProcess(_ *testing.T) {
+	mode := os.Getenv(helmCLIHelperModeEnv)
+	if mode == "" {
+		return
+	}
+	switch mode {
+	case "emit_warning_and_yaml":
+		for _, kv := range os.Environ() {
+			key, _, _ := strings.Cut(kv, "=")
+			if strings.HasPrefix(strings.ToUpper(key), "HELM_") {
+				_, _ = fmt.Fprintf(os.Stderr, "ambient helm variable leaked: %s\n", key)
+				os.Exit(2)
+			}
+		}
+		if got, want := os.Getenv("KUBECONFIG"), os.Getenv(helmCLIHelperWantKubeconfigEnv); got != want {
+			_, _ = fmt.Fprintf(os.Stderr, "KUBECONFIG = %q, want %q\n", got, want)
+			os.Exit(2)
+		}
+		_, _ = fmt.Fprintln(os.Stderr, "WARNING: Kubernetes configuration file is group-readable. This is insecure. Location: /etc/rancher/k3s/k3s.yaml")
+		_, _ = fmt.Fprint(os.Stdout, "apiVersion: apps/v1\nkind: StatefulSet\nmetadata:\n  name: \"123\"\nspec:\n  serviceName: \"123\"\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: \"123\"\n")
+		os.Exit(0)
+	case "emit_error":
+		_, _ = fmt.Fprintln(os.Stderr, "Error: execution error at (bigquery-otel-collector/templates/deployment.yaml): simulated failure")
+		os.Exit(1)
+	default:
+		_, _ = fmt.Fprintf(os.Stderr, "unknown %s=%q\n", helmCLIHelperModeEnv, mode)
+		os.Exit(2)
+	}
+}
+
+func TestHelmCLIRunnerIsolatesEnvAndStderr(t *testing.T) {
+	privateKC := writeKubeconfigWithMode(t, "private-kubeconfig", 0o600)
+	groupReadableKC := writeKubeconfigWithMode(t, "group-readable-kubeconfig", 0o644)
+
+	t.Run("cleanHelmCLIEnv strips HELM_* and KUBECONFIG case-insensitively and pins private kubeconfig", func(t *testing.T) {
+		input := []string{
+			"PATH=/usr/bin",
+			"HELM_NAMESPACE=ambient-ns",
+			"HELM_DEBUG=1",
+			"helm_driver=secret",
+			"KUBECONFIG=" + groupReadableKC,
+			"kubeconfig=/etc/rancher/k3s/k3s.yaml",
+			"KEEP_ME=ok",
+		}
+		got := cleanHelmCLIEnv(input, privateKC)
+		var kubeconfigs []string
+		sawKeep := false
+		for _, kv := range got {
+			key, val, _ := strings.Cut(kv, "=")
+			upper := strings.ToUpper(key)
+			if strings.HasPrefix(upper, "HELM_") {
+				t.Errorf("cleanHelmCLIEnv leaked %q", kv)
+			}
+			if upper == "KUBECONFIG" {
+				kubeconfigs = append(kubeconfigs, val)
+			}
+			if kv == "KEEP_ME=ok" {
+				sawKeep = true
+			}
+		}
+		if len(kubeconfigs) != 1 || kubeconfigs[0] != privateKC {
+			t.Errorf("cleanHelmCLIEnv KUBECONFIG entries = %v, want [%q]", kubeconfigs, privateKC)
+		}
+		if !sawKeep {
+			t.Errorf("cleanHelmCLIEnv dropped unrelated env var KEEP_ME")
+		}
+	})
+
+	t.Run("runHelmCLICommand keeps stderr warnings out of stdout YAML", func(t *testing.T) {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		t.Setenv("HELM_NAMESPACE", "ambient-helm-ns-override")
+		t.Setenv("HELM_DEBUG", "1")
+		t.Setenv("KUBECONFIG", groupReadableKC)
+		t.Setenv(helmCLIHelperModeEnv, "emit_warning_and_yaml")
+		t.Setenv(helmCLIHelperWantKubeconfigEnv, privateKC)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		stdout, stderr, err := runHelmCLICommand(ctx, t, exe, cleanHelmCLIEnv(os.Environ(), privateKC), "-test.run=^TestHelmCLIHelperProcess$")
+		if err != nil {
+			t.Fatalf("helper exited with error: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if !strings.Contains(stderr, "group-readable") {
+			t.Errorf("stderr = %q, want preserved group-readable warning", stderr)
+		}
+		docs := parseMultiDocYAML(t, "helper stdout YAML", stdout)
+		if len(docs) != 2 {
+			t.Fatalf("parsed %d YAML docs from stdout, want 2", len(docs))
+		}
+		if got := testsupport.YAMLPath(docs[0], "spec", "serviceName"); got != "123" {
+			t.Errorf("doc[0] spec.serviceName = %T(%v), want string(\"123\")", got, got)
+		}
+	})
+
+	t.Run("runHelmCLICommand surfaces stderr diagnostics on failure", func(t *testing.T) {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		t.Setenv(helmCLIHelperModeEnv, "emit_error")
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		stdout, stderr, err := runHelmCLICommand(ctx, t, exe, cleanHelmCLIEnv(os.Environ(), privateKC), "-test.run=^TestHelmCLIHelperProcess$")
+		if err == nil {
+			t.Fatalf("expected helper error, got nil (stdout=%q stderr=%q)", stdout, stderr)
+		}
+		if stdout != "" {
+			t.Errorf("stdout = %q, want empty on failure", stdout)
+		}
+		if !strings.Contains(stderr, "simulated failure") {
+			t.Errorf("stderr = %q, want error message containing %q", stderr, "simulated failure")
+		}
+	})
+}
+
+func TestHelmCLITemplateValidation(t *testing.T) {
+	helmBin, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found in PATH")
+	}
+	root := testsupport.RepoRoot(t)
+	chartPath := filepath.Join(root, helmChartDir)
+
+	privateKubeconfig := writeKubeconfigWithMode(t, "private-kubeconfig", 0o600)
+	groupReadableKubeconfig := writeKubeconfigWithMode(t, "group-readable-kubeconfig", 0o644)
+
+	t.Setenv("HELM_NAMESPACE", "ambient-helm-ns-override")
+	t.Setenv("HELM_DEBUG", "1")
+	t.Setenv("KUBECONFIG", groupReadableKubeconfig)
+
+	runHelmWithKubeconfig := func(kubeconfig string, args ...string) (string, string, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		return runHelmCLICommand(ctx, t, helmBin, cleanHelmCLIEnv(os.Environ(), kubeconfig), args...)
+	}
+	runHelm := func(args ...string) (string, string, error) {
+		return runHelmWithKubeconfig(privateKubeconfig, args...)
+	}
+
+	if stdout, stderr, err := runHelm("lint", chartPath); err != nil {
+		t.Fatalf("helm lint failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+
+	t.Run("group-readable kubeconfig stderr warning does not corrupt stdout YAML decode", func(t *testing.T) {
+		stdout, stderr, err := runHelmWithKubeconfig(groupReadableKubeconfig, "template", "bq-otel", chartPath)
+		if err != nil {
+			t.Fatalf("helm template with 0644 kubeconfig failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		docs := parseMultiDocYAML(t, "0644 kubeconfig helm template", stdout)
+		if len(docs) == 0 {
+			t.Fatalf("helm template with 0644 kubeconfig decoded 0 YAML documents (stderr=%s)", stderr)
+		}
+	})
+
+	t.Run("legacy digit-leading release pin accepted only when matching release name", func(t *testing.T) {
+		stdout, stderr, err := runHelm("template", "1-prod", chartPath,
+			"--set", "persistentQueue.enabled=true",
+			"--set", "persistentQueue.serviceName=1-prod",
+		)
+		if err != nil {
+			t.Fatalf("helm template 1-prod with matching pin failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if strings.Contains(stderr, "group-readable") {
+			t.Errorf("ambient 0644 KUBECONFIG leaked into helm stderr despite private kubeconfig override: %s", stderr)
+		}
+		docs := parseMultiDocYAML(t, "1-prod helm template", stdout)
+		var stsCount, svcCount int
+		for _, doc := range docs {
+			switch doc["kind"] {
+			case "StatefulSet":
+				stsCount++
+				if got := testsupport.YAMLPath(doc, "spec", "serviceName"); got != "1-prod" {
+					t.Errorf("StatefulSet spec.serviceName = %v, want 1-prod", got)
+				}
+			case "Service":
+				svcCount++
+				if got := testsupport.YAMLPath(doc, "metadata", "name"); got != "1-prod" {
+					t.Errorf("Service metadata.name = %v, want 1-prod", got)
+				}
+			}
+		}
+		if stsCount != 1 || svcCount != 1 {
+			t.Errorf("1-prod pinned render emitted %d StatefulSets and %d Services, want 1 and 1", stsCount, svcCount)
+		}
+
+		for _, numRelease := range []string{"123", "1e3"} {
+			numStdout, numStderr, err := runHelm("template", numRelease, chartPath,
+				"--set", "persistentQueue.enabled=true",
+				"--set-string", "persistentQueue.serviceName="+numRelease,
+			)
+			if err != nil {
+				t.Fatalf("helm template %q with matching pin failed: %v\nstdout:\n%s\nstderr:\n%s", numRelease, err, numStdout, numStderr)
+			}
+			for _, doc := range parseMultiDocYAML(t, numRelease+" helm template", numStdout) {
+				switch doc["kind"] {
+				case "StatefulSet":
+					for _, field := range []struct {
+						label string
+						val   any
+					}{
+						{label: "metadata.name", val: testsupport.YAMLPath(doc, "metadata", "name")},
+						{label: "metadata.labels.instance", val: testsupport.YAMLPath(doc, "metadata", "labels", "app.kubernetes.io/instance")},
+						{label: "spec.serviceName", val: testsupport.YAMLPath(doc, "spec", "serviceName")},
+					} {
+						if s, ok := field.val.(string); !ok || s != numRelease {
+							t.Errorf("release %q StatefulSet %s = %T(%v), want string(%q)", numRelease, field.label, field.val, field.val, numRelease)
+						}
+					}
+				case "Service":
+					for _, field := range []struct {
+						label string
+						val   any
+					}{
+						{label: "metadata.name", val: testsupport.YAMLPath(doc, "metadata", "name")},
+						{label: "metadata.labels.instance", val: testsupport.YAMLPath(doc, "metadata", "labels", "app.kubernetes.io/instance")},
+					} {
+						if s, ok := field.val.(string); !ok || s != numRelease {
+							t.Errorf("release %q Service %s = %T(%v), want string(%q)", numRelease, field.label, field.val, field.val, numRelease)
+						}
+					}
+				}
+			}
+		}
+
+		for _, badSvc := range []string{"1-prod-headless", "1-other"} {
+			badOut, badErr, err := runHelm("template", "1-prod", chartPath,
+				"--set", "persistentQueue.enabled=true",
+				"--set", "persistentQueue.serviceName="+badSvc,
+			)
+			if err == nil || !strings.Contains(badErr, "valid DNS-1035 label") {
+				t.Errorf("helm template 1-prod with serviceName=%q returned err=%v stdout=%s stderr=%s, want DNS-1035 error", badSvc, err, badOut, badErr)
+			}
+		}
+
+		badNilOut, badNilErr, err := runHelm("template", "bq-otel", chartPath,
+			"--set", "persistentQueue.enabled=true",
+			"--set-string", "persistentQueue.serviceName=<nil>",
+		)
+		if err == nil || !strings.Contains(badNilErr, "valid DNS-1035 label") {
+			t.Errorf("helm template with --set-string persistentQueue.serviceName=<nil> returned err=%v stdout=%s stderr=%s, want DNS-1035 error", err, badNilOut, badNilErr)
+		}
+	})
+
+	t.Run("healthCheck.enabled null vs literal <nil> and base-10 port guards", func(t *testing.T) {
+		nullStdout, nullStderr, err := runHelm("template", "bq-otel", chartPath,
+			"--set", "healthCheck.enabled=null",
+			"--set", "telemetry.metrics.port=13133",
+		)
+		if err != nil {
+			t.Fatalf("helm template with --set healthCheck.enabled=null failed: %v\nstdout:\n%s\nstderr:\n%s", err, nullStdout, nullStderr)
+		}
+		sawDeployment := false
+		for _, doc := range parseMultiDocYAML(t, "healthCheck null render", nullStdout) {
+			if ns := testsupport.YAMLPath(doc, "metadata", "namespace"); ns == "ambient-helm-ns-override" {
+				t.Errorf("ambient HELM_NAMESPACE leaked into helm template output: %v", doc)
+			}
+			if doc["kind"] == "Deployment" {
+				sawDeployment = true
+				containers, _ := testsupport.YAMLPath(doc, "spec", "template", "spec", "containers").([]any)
+				if len(containers) != 1 {
+					t.Fatalf("healthCheck null render Deployment containers = %d, want 1", len(containers))
+				}
+				cPorts, _ := testsupport.YAMLPath(containers[0], "ports").([]any)
+				if _, found := findPortEntry(cPorts, "health"); found {
+					t.Errorf("--set healthCheck.enabled=null still rendered health containerPort")
+				}
+				for _, probe := range []string{"startupProbe", "livenessProbe", "readinessProbe"} {
+					if testsupport.YAMLPath(containers[0], probe) != nil {
+						t.Errorf("--set healthCheck.enabled=null still rendered %s", probe)
+					}
+				}
+			}
+		}
+		if !sawDeployment {
+			t.Fatal("healthCheck null render emitted no Deployment document")
+		}
+
+		for _, tc := range []struct {
+			name    string
+			setArgs []string
+			wantErr string
+		}{
+			{
+				name:    "literal nil healthCheck.enabled",
+				setArgs: []string{"--set-string", "healthCheck.enabled=<nil>"},
+				wantErr: "must be a boolean",
+			},
+			{
+				name:    "literal nil telemetry.metrics.enabled",
+				setArgs: []string{"--set-string", "telemetry.metrics.enabled=<nil>"},
+				wantErr: "must be a boolean",
+			},
+			{
+				name:    "leading zero receivers.grpc.port",
+				setArgs: []string{"--set-string", "receivers.grpc.port=04317"},
+				wantErr: "without leading zeros",
+			},
+			{
+				name:    "leading zero receivers.http.port",
+				setArgs: []string{"--set-string", "receivers.http.port=04318"},
+				wantErr: "without leading zeros",
+			},
+			{
+				name:    "leading zero healthCheck.port",
+				setArgs: []string{"--set-string", "healthCheck.port=013133"},
+				wantErr: "without leading zeros",
+			},
+			{
+				name:    "leading zero telemetry.metrics.port",
+				setArgs: []string{"--set-string", "telemetry.metrics.port=08888"},
+				wantErr: "without leading zeros",
+			},
+			{
+				name:    "non-integer receivers.grpc.port",
+				setArgs: []string{"--set-string", "receivers.grpc.port=abc"},
+				wantErr: "not a base-10 integer",
+			},
+			{
+				name:    "literal nil healthCheck.port",
+				setArgs: []string{"--set-string", "healthCheck.port=<nil>"},
+				wantErr: "not a base-10 integer",
+			},
+			{
+				name:    "non-map receivers.grpc",
+				setArgs: []string{"--set", "receivers.grpc=false"},
+				wantErr: "receivers.grpc must be a mapping",
+			},
+			{
+				name:    "non-map receivers.http",
+				setArgs: []string{"--set", "receivers.http=false"},
+				wantErr: "receivers.http must be a mapping",
+			},
+			{
+				name:    "non-map receivers",
+				setArgs: []string{"--set", "receivers=false"},
+				wantErr: "receivers must be a mapping",
+			},
+		} {
+			args := append([]string{"template", "bq-otel", chartPath}, tc.setArgs...)
+			badOut, badErr, err := runHelm(args...)
+			if err == nil || !strings.Contains(badErr, tc.wantErr) {
+				t.Errorf("%s: helm template returned err=%v stdout=%s stderr=%s, want error containing %q", tc.name, err, badOut, badErr, tc.wantErr)
+			}
 		}
 	})
 }
