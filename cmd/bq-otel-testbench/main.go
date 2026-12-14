@@ -279,6 +279,10 @@ func writeJSONOutDir(path string) string {
 	if dir == filepath.VolumeName(dir) {
 		return dir + "."
 	}
+	// Keep filepath.Split's trailing separator: os.CreateTemp joins dir
+	// and pattern without cleaning them, so do not switch to
+	// filepath.Dir, filepath.Clean, or filepath.Join, which would
+	// lexically collapse symlink + ".." components before kernel lookup.
 	return dir
 }
 
