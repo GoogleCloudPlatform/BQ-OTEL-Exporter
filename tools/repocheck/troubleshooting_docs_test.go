@@ -598,12 +598,13 @@ func tsStripUnquotedShellComment(s string) string {
 func tsShellTokens(cmdText string) []string {
 	s := tsStripUnquotedShellComment(cmdText)
 	var (
-		tokens   []string
-		buf      strings.Builder
-		inWord   bool
-		inSingle bool
-		inDouble bool
-		escaped  bool
+		tokens        []string
+		buf           strings.Builder
+		inWord        bool
+		inSingle      bool
+		inDouble      bool
+		escaped       bool
+		cmdSubstDepth int
 	)
 	flush := func() {
 		if inWord {
@@ -671,6 +672,31 @@ func tsShellTokens(cmdText string) []string {
 				buf.WriteByte(c)
 				inWord = true
 			}
+		case '$':
+			if i+1 < len(s) && s[i+1] == '(' {
+				buf.WriteString("$(")
+				inWord = true
+				cmdSubstDepth++
+				i++
+			} else {
+				buf.WriteByte(c)
+				inWord = true
+			}
+		case '(':
+			if !inWord {
+				tokens = append(tokens, "(")
+			} else {
+				buf.WriteByte(c)
+			}
+		case ')':
+			if cmdSubstDepth > 0 {
+				cmdSubstDepth--
+				buf.WriteByte(c)
+				inWord = true
+			} else {
+				flush()
+				tokens = append(tokens, ")")
+			}
 		case '\\':
 			escaped = true
 			inWord = true
@@ -733,6 +759,9 @@ func tsMatchGoRunCLI(fields []string, start int, cliFlags map[string]tsCLIFlagSp
 		}
 		if strings.HasPrefix(tok, "-") && tok != "-" {
 			flagPart, valPart, hasEq := strings.Cut(tok, "=")
+			if strings.HasPrefix(flagPart, "---") || flagPart == "-" || flagPart == "--" {
+				return "", 0, false
+			}
 			flagKey := flagPart
 			if strings.HasPrefix(flagKey, "--") {
 				flagKey = flagKey[1:]
@@ -829,23 +858,56 @@ func tsMatchGoRunCLI(fields []string, start int, cliFlags map[string]tsCLIFlagSp
 	return name, next, true
 }
 
+var tsTimeoutDurationRE = regexp.MustCompile(`^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)[smhd]?$`)
+
 // tsAdvanceToCommandToken advances past leading shell control keywords/prefixes
 // (`if`, `then`, `elif`, `else`, `while`, `until`, `do`, `!`, `{`, `(`),
-// environment assignments (`VAR=val`), and standard single-command wrappers
-// (`command`, `env`, `exec`, `time`, `nohup`) to the executable token of a
-// single shell command segment. Wrappers with general positional/flag options
-// outside that set (such as `sudo`, `nice`, or `timeout`) are intentionally not
-// unwrapped so their own operands are never misread as exporter CLI arguments.
+// leading shell redirections (`< rows.jsonl`, `2>/dev/null`), environment
+// assignments (`VAR=val`), and standard single-command wrappers (`command`,
+// `env`, `exec`, `time`, `nohup [--]`, `timeout [--] <dur>`, and flagless
+// `sudo`/`nice`) to the executable token of a single shell command segment.
+// Flagged `sudo`/`nice`/`timeout` invocations are intentionally not unwrapped
+// so their own option operands are never misread as exporter CLI arguments.
 func tsAdvanceToCommandToken(seg []string) (int, bool) {
 	idx := 0
 	for idx < len(seg) {
 		w := seg[idx]
+		if isRedir, consumesNext := tsShellRedirOp(w); isRedir {
+			idx++
+			if consumesNext {
+				if idx >= len(seg) {
+					return 0, false
+				}
+				idx++
+			}
+			continue
+		}
 		if strings.Contains(w, "=") && !strings.HasPrefix(w, "-") {
 			idx++
 			continue
 		}
 		switch w {
-		case "then", "else", "do", "if", "elif", "while", "until", "!", "{", "(", "nohup":
+		case "then", "else", "do", "if", "elif", "while", "until", "!", "{", "(":
+			idx++
+			continue
+		case "nohup", "sudo", "nice":
+			idx++
+			if idx < len(seg) && seg[idx] == "--" {
+				idx++
+			} else if idx < len(seg) && strings.HasPrefix(seg[idx], "-") {
+				return 0, false
+			}
+			continue
+		case "timeout":
+			idx++
+			if idx < len(seg) && seg[idx] == "--" {
+				idx++
+			} else if idx < len(seg) && strings.HasPrefix(seg[idx], "-") {
+				return 0, false
+			}
+			if idx >= len(seg) || !tsTimeoutDurationRE.MatchString(seg[idx]) {
+				return 0, false
+			}
 			idx++
 			continue
 		case "command":
@@ -1734,10 +1796,10 @@ var (
 	tsRetryableTruncatedRequiresReplayRE = regexp.MustCompile(`(?:^|[.;]\s*)(?:[^.;]|\.[^ \t\n])*\bpossibly\s+truncated\b(?:[^.;]|\.[^ \t\n])*\bstill\s+requires?\s+replay\b`)
 	tsRetryableTruncatedErrorMessageRE   = regexp.MustCompile(`(?:^|[.;]\s*)(?:[^.;]|\.[^ \t\n])*\braw_payload\s+truncated\s+to\b(?:[^.;]|\.[^ \t\n])*\berror_message\b|(?:^|[.;]\s*)(?:[^.;]|\.[^ \t\n])*\berror_message\b(?:[^.;]|\.[^ \t\n])*\braw_payload\s+truncated\s+to\b`)
 	tsRetryableTruncatedPrefixRE         = regexp.MustCompile(`(?:^|[.;]\s*)(?:[^.;]|\.[^ \t\n])*\btruncat(?:ed|ion)\b(?:[^.;]|\.[^ \t\n])*\bprefix\b(?:[^.;]|\.[^ \t\n])*(?:cannot|can't|unable\s+to)\s+decode\b`)
-	tsRetryableTruncatedSourceRE         = regexp.MustCompile(`(?:^|[.;]\s*)(?:[^.;]|\.[^ \t\n])*\b(?:recover|re-emit|reingest|fetch)\b(?:[^.;]|\.[^ \t\n])*(?:incomplete|truncated)(?:[^.;]|\.[^ \t\n])*\boriginal\b(?:[^.;]|\.[^ \t\n])*\bsource\b`)
+	tsRetryableTruncatedSourceRE         = regexp.MustCompile(`(?:^|[.;]\s*)(?:(?:instead|otherwise),?\s+)?(?:please\s+|(?:operators?|you)\s+(?:must|should|need\s+to)\s+)?(?:recover|re-emit|reingest|fetch)\s+(?:any\s+|those\s+|the\s+)?(?:incomplete|truncated)(?:\s+(?:or\s+(?:incomplete|truncated)|fallback|quarantined))*\s+(?:records?|rows?|events?|data|payloads?)\s+from\s+(?:the\s+)?original(?:\s+telemetry)?\s+source\b`)
 	tsRetryableTrailingNarrowingRE       = regexp.MustCompile(`\b(?:unless|except|excluding|but\s+not|only\s+(?:if|when|for))\b`)
 	tsUnconditionalOffloadRetryRE        = regexp.MustCompile(`(?:^|[.;]\s*)(?:(?:all|every)\s+(?:gcs\s+)?offload\s+(?:errors?|uploads?)\s+(?:are|is)|these\s+errors\s+are)\s+(?:\*\*)?retryable\b`)
-	tsSpanFieldsNotOffloadedRE           = regexp.MustCompile(`(?:^|[.;(]\s*|,\s*(?:and|but|while|whereas|though|although)\s+)span names,\s*status messages,?\s+and\s+(?:(?:span\s+)?event names\s+are\s+never offloaded|span\s+event names\s+are\s+size-rejected before offload)\b`)
+	tsSpanFieldsNotOffloadedRE           = regexp.MustCompile(`(?:^|[.;(]\s*|,\s*(?:and|but|while|whereas|though|although)\s+)span names,\s*status messages,?\s+and\s+span\s+event names\s+(?:are\s+never offloaded|are\s+size-rejected before offload)\b`)
 	tsSpanFieldsBeforeOffloadRE          = regexp.MustCompile(`(?:^|[.;(]\s*|,\s*(?:and|but|while|whereas|though|although)\s+)span names,\s*status messages,?\s+and\s+span\s+event names\s+are\s+size-rejected before offload\b`)
 	tsOffloadableFieldsRE                = regexp.MustCompile(`(?:^|[.;(]\s*|\b(?:so|and|but|while|whereas|though|although)\s+)(?:(?:large|oversized)\s+)?string/bytes attributes and log bodies(?:\s+up\s+to\s+` + "`offload\\.max_object_bytes`" + `(?:\s*\([^()]*\))?\s+move to cloud storage|\s+are\s+offloaded)\b`)
 	tsMetricFieldsNotOffloadedRE         = regexp.MustCompile(`(?:^|[.;(]\s*|,\s*(?:and|but|while|whereas|though|although)\s+)metric signal fields\s+are\s+(?:never|not)\s+offloaded\b`)
@@ -1827,9 +1889,9 @@ func tsHasBalancedParensAndBackticks(s string) bool {
 
 // troubleshootingOffloadEligibilityProblems verifies that the row_bytes and
 // value_size offload guidance accurately scopes offload eligibility to span/log
-// attributes and log bodies (not span names, status messages, or event names)
-// and qualifies that metric signal fields are never offloaded while quarantine
-// can still upload a whole metric point as payload_ref.
+// attributes and log bodies (not span names, status messages, or span event
+// names) and qualifies that metric signal fields are never offloaded while
+// quarantine can still upload a whole metric point as payload_ref.
 func troubleshootingOffloadEligibilityProblems(docName, markdown string) []string {
 	var probs []string
 	inSection := false
@@ -1843,7 +1905,7 @@ func troubleshootingOffloadEligibilityProblems(docName, markdown string) []strin
 		if strings.Contains(lower, "metric values are never offloaded") {
 			probs = append(probs, fmt.Sprintf("%s: %s row must qualify metric offload (signal fields only; quarantine can still upload a metric point as payload_ref)", where, label))
 		}
-		for _, needle := range []string{"attributes", "log bodies", "span names", "status messages", "event names", "payload_ref", "quarantine"} {
+		for _, needle := range []string{"attributes", "log bodies", "span names", "status messages", "span event names", "payload_ref", "quarantine"} {
 			if !strings.Contains(lower, needle) {
 				probs = append(probs, fmt.Sprintf("%s: %s row must clarify %q in offload eligibility guidance", where, label, needle))
 			}
@@ -1852,7 +1914,7 @@ func troubleshootingOffloadEligibilityProblems(docName, markdown string) []strin
 			probs = append(probs, fmt.Sprintf("%s: %s row must clarify that string/bytes attributes and log bodies are offload-eligible", where, label))
 		}
 		if !tsMatchesWithoutTrailingException(tsSpanFieldsNotOffloadedRE, lower) {
-			probs = append(probs, fmt.Sprintf("%s: %s row must state that span names, status messages, and event names are never offloaded (or span event names are size-rejected before offload)", where, label))
+			probs = append(probs, fmt.Sprintf("%s: %s row must state that span names, status messages, and span event names are never offloaded (or size-rejected before offload)", where, label))
 		}
 		if requireBeforeOffload && !tsMatchesWithoutTrailingException(tsSpanFieldsBeforeOffloadRE, lower) {
 			probs = append(probs, fmt.Sprintf("%s: %s row must note that non-offloadable span fields are size-rejected before offload", where, label))
@@ -2330,9 +2392,17 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 		{
 			name: "offload_row_bytes_negated_span_fields_fails_closed",
 			mutate: func(doc, staged string) (string, string) {
-				return strings.Replace(doc, "span names, status messages, and event names are never offloaded", "span names, status messages, and event names are also offloaded", 1), staged
+				return strings.Replace(doc, "span names, status messages, and span event names are never offloaded", "span names, status messages, and span event names are also offloaded", 1), staged
 			},
-			wantSubs: `reason="row_bytes" row must state that span names, status messages, and event names are never offloaded`,
+			wantSubs: `reason="row_bytes" row must state that span names, status messages, and span event names are never offloaded`,
+		},
+		{
+			name: "offload_row_bytes_unqualified_event_names_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc, "span names, status messages, and span event names are never offloaded", "span names, status messages, and event names are never offloaded", 1), staged
+			},
+			wantSubs: `reason="row_bytes" row must clarify "span event names"`,
+			alsoWant: []string{`reason="row_bytes" row must state that span names, status messages, and span event names are never offloaded`},
 		},
 		{
 			name: "offload_value_size_drops_span_status_message_clarification_fails_closed",
@@ -2750,6 +2820,24 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 			wantSubs: "retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source",
 		},
 		{
+			name: "offload_retryable_row_negated_do_not_recover_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"; recover incomplete records from the original telemetry source",
+					"; do not recover incomplete records from the original telemetry source", 1), staged
+			},
+			wantSubs: "retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source",
+		},
+		{
+			name: "offload_retryable_row_conditional_only_if_retries_remain_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc,
+					"; recover incomplete records from the original telemetry source",
+					"; recover incomplete records only if retries remain from the original telemetry source", 1), staged
+			},
+			wantSubs: "retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source",
+		},
+		{
 			name: "offload_value_size_quarantine_can_not_upload_polarity_fails_closed",
 			mutate: func(doc, staged string) (string, string) {
 				re := regexp.MustCompile(`metric signal fields are (?:never|not) offloaded \(quarantine can still upload a whole quarantined metric point as ` + "`payload_ref`" + `\)`)
@@ -3125,6 +3213,30 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 		{name: "retryable_meaning_unrecoverable_does_not_satisfy_source_recovery_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
 			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records from the original telemetry source", "; unrecoverable incomplete records come from the original telemetry source", 1)
 		}},
+		{name: "retryable_meaning_negated_do_not_recover_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records from the original telemetry source", "; do not recover incomplete records from the original telemetry source", 1)
+		}},
+		{name: "retryable_meaning_negated_do_not_recover_short_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records from the original telemetry source", "; do not recover incomplete records", 1)
+		}},
+		{name: "retryable_meaning_conditional_only_if_before_source_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records from the original telemetry source", "; recover incomplete records only if retries remain from the original telemetry source", 1)
+		}},
+		{name: "retryable_meaning_conditional_only_if_short_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records from the original telemetry source", "; recover incomplete records only if retries remain", 1)
+		}},
+		{name: "retryable_meaning_trailing_only_if_on_original_source_recovery_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "from the original telemetry source.", "from the original telemetry source only if retries remain.", 1)
+		}},
+		{name: "retryable_meaning_leading_if_conditional_recovery_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records", "; if retries remain, recover incomplete records", 1)
+		}},
+		{name: "retryable_meaning_affirmative_operators_must_recover_passes", mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records from the original telemetry source.", "; operators must recover incomplete records from the original telemetry source.", 1)
+		}},
+		{name: "retryable_meaning_affirmative_reemit_truncated_rows_passes", mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records from the original telemetry source.", "; re-emit truncated rows from the original source.", 1)
+		}},
 		{name: "retryable_row_missing_http_429_fails", want: []string{"retryable offload row missing http_429"}, mutate: func(r *offloadRows) {
 			r.retryableClasses = strings.Replace(r.retryableClasses, ", `http_429`", "", 1)
 		}},
@@ -3420,6 +3532,83 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 			},
 		},
 		{
+			name: "nohup_double_dash_wrapper_conflict_fails_closed",
+			doc:  "```bash\nnohup -- bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+			},
+		},
+		{
+			name: "timeout_wrapper_conflict_fails_closed",
+			doc:  "```bash\ntimeout 60s bq-quarantine-replay -output=out.jsonl -otlp-endpoint=http://localhost:4318\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -output with -otlp-endpoint",
+			},
+		},
+		{
+			name: "timeout_double_dash_wrapper_conflict_fails_closed",
+			doc:  "```bash\ntimeout -- 5m bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+			},
+		},
+		{
+			name: "sudo_wrapper_conflict_fails_closed",
+			doc:  "```bash\nsudo bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+			},
+		},
+		{
+			name: "nice_wrapper_conflict_fails_closed",
+			doc:  "```bash\nnice bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+			},
+		},
+		{
+			name: "leading_redirect_conflict_fails_closed",
+			doc:  "```bash\n< rows.jsonl bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+			},
+		},
+		{
+			name: "leading_inline_redirects_conflict_fails_closed",
+			doc:  "```bash\n2>/dev/null <rows.jsonl bq-quarantine-replay -output=/tmp/replayed.jsonl -otlp-endpoint=http://localhost:4318\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -output with -otlp-endpoint",
+			},
+		},
+		{
+			name: "case_arm_unspaced_paren_conflict_fails_closed",
+			doc:  "```bash\ncase \"$action\" in\n  replay) bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project ;;\nesac\n```\n",
+			want: []string{
+				"synthetic.md:3: bq-quarantine-replay combines -input with -bq-project",
+			},
+		},
+		{
+			name: "case_arm_no_space_after_paren_conflict_fails_closed",
+			doc:  "```bash\ncase \"$action\" in\n  replay)bq-quarantine-replay -output=/tmp/replayed.jsonl -otlp-endpoint=http://localhost:4318;;\nesac\n```\n",
+			want: []string{
+				"synthetic.md:3: bq-quarantine-replay combines -output with -otlp-endpoint",
+			},
+		},
+		{
+			name: "chained_wrappers_and_redirect_with_go_run_conflict_fails_closed",
+			doc:  "```bash\n2>/dev/null timeout 60s sudo nice nohup -- go run ./cmd/bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+			},
+		},
+		{
+			name: "cmd_subst_paren_keeps_segment_intact_conflict_fails_closed",
+			doc:  "```bash\nbq-quarantine-replay -since=$(date) -dry-run -otlp-endpoint=http://localhost:4318\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -dry-run with -otlp-endpoint",
+			},
+		},
+		{
 			name: "go_run_module_path_with_version_fails_closed",
 			doc:  "```bash\ngo run github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/cmd/bq-quarantine-replay@v0.2.0 -input=/tmp/quarantine.jsonl -bq-project=my-project -bq-dataset=otel\n```\n",
 			want: []string{
@@ -3666,6 +3855,26 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 
 	t.Run("go_triple_dash_chdir_is_not_matched", func(t *testing.T) {
 		doc := "```bash\ngo run ---C=./cmd/bq-quarantine-replay . -input=/tmp/quarantine.jsonl -bq-project=my-project -bq-dataset=otel\n```\n"
+		require.Empty(t, conflicts(doc))
+	})
+
+	t.Run("go_triple_dash_chdir_with_explicit_pkg_is_not_matched", func(t *testing.T) {
+		doc := "```bash\ngo run ---C=.. ./cmd/bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project -bq-dataset=otel\n```\n"
+		require.Empty(t, conflicts(doc))
+	})
+
+	t.Run("flagged_wrappers_do_not_misread_operands", func(t *testing.T) {
+		doc := "```bash\n" +
+			"sudo -u bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n" +
+			"nice -n 10 bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n" +
+			"timeout -s bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n" +
+			"```\n"
+		require.Empty(t, conflicts(doc))
+	})
+
+	t.Run("cmd_subst_paren_with_valid_flags_passes", func(t *testing.T) {
+		doc := "```bash\nbq-quarantine-replay -bq-project=my-project -bq-dataset=otel -since=$(date) -dry-run\n```\n"
+		require.Empty(t, unknowns(doc))
 		require.Empty(t, conflicts(doc))
 	})
 
