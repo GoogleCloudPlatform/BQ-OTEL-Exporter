@@ -4295,9 +4295,172 @@ func dfxIsSetextUnderline(trimmed string) bool {
 	return true
 }
 
+var dfxHTMLType6Tags = map[string]bool{
+	"address": true, "article": true, "aside": true, "base": true,
+	"basefont": true, "blockquote": true, "body": true, "caption": true,
+	"center": true, "col": true, "colgroup": true, "dd": true,
+	"details": true, "dialog": true, "dir": true, "div": true,
+	"dl": true, "dt": true, "fieldset": true, "figcaption": true,
+	"figure": true, "footer": true, "form": true, "frame": true,
+	"frameset": true, "h1": true, "h2": true, "h3": true,
+	"h4": true, "h5": true, "h6": true, "head": true,
+	"header": true, "hr": true, "html": true, "iframe": true,
+	"legend": true, "li": true, "link": true, "main": true,
+	"menu": true, "menuitem": true, "nav": true, "noframes": true,
+	"ol": true, "optgroup": true, "option": true, "p": true,
+	"param": true, "search": true, "section": true, "summary": true,
+	"table": true, "tbody": true, "td": true, "tfoot": true,
+	"th": true, "thead": true, "title": true, "tr": true,
+	"track": true, "ul": true,
+}
+
+func dfxIsASCIILetter(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+func dfxIsHTMLTagNameChar(b byte) bool {
+	return dfxIsASCIILetter(b) || (b >= '0' && b <= '9') || b == '-'
+}
+
+func dfxIsHTMLAttrNameStart(b byte) bool {
+	return dfxIsASCIILetter(b) || b == '_' || b == ':'
+}
+
+func dfxIsHTMLAttrNameChar(b byte) bool {
+	return dfxIsHTMLAttrNameStart(b) || (b >= '0' && b <= '9') || b == '.' || b == '-'
+}
+
+func dfxIsHTMLRawTag(tag string) bool {
+	return tag == "pre" || tag == "script" || tag == "style" || tag == "textarea"
+}
+
+func dfxIsOnlySpacesTabs(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != ' ' && s[i] != '\t' {
+			return false
+		}
+	}
+	return true
+}
+
+func dfxSkipSpacesTabs(s string, i int) int {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	return i
+}
+
+func dfxIsType7HTMLTag(s string) bool {
+	if len(s) < 3 || s[0] != '<' {
+		return false
+	}
+	if s[1] == '/' {
+		if !dfxIsASCIILetter(s[2]) {
+			return false
+		}
+		i := 3
+		for i < len(s) && dfxIsHTMLTagNameChar(s[i]) {
+			i++
+		}
+		i = dfxSkipSpacesTabs(s, i)
+		return i < len(s) && s[i] == '>' && dfxIsOnlySpacesTabs(s[i+1:])
+	}
+	if !dfxIsASCIILetter(s[1]) {
+		return false
+	}
+	i := 2
+	for i < len(s) && dfxIsHTMLTagNameChar(s[i]) {
+		i++
+	}
+	if dfxIsHTMLRawTag(strings.ToLower(s[1:i])) {
+		return false
+	}
+	for {
+		j := dfxSkipSpacesTabs(s, i)
+		if j < len(s) && s[j] == '>' {
+			return dfxIsOnlySpacesTabs(s[j+1:])
+		}
+		if j+1 < len(s) && s[j] == '/' && s[j+1] == '>' {
+			return dfxIsOnlySpacesTabs(s[j+2:])
+		}
+		if j == i || j >= len(s) || !dfxIsHTMLAttrNameStart(s[j]) {
+			return false
+		}
+		i = j + 1
+		for i < len(s) && dfxIsHTMLAttrNameChar(s[i]) {
+			i++
+		}
+		k := dfxSkipSpacesTabs(s, i)
+		if k >= len(s) || s[k] != '=' {
+			continue
+		}
+		i = dfxSkipSpacesTabs(s, k+1)
+		if i >= len(s) {
+			return false
+		}
+		if s[i] == '\'' || s[i] == '"' {
+			q := s[i]
+			i++
+			for i < len(s) && s[i] != q {
+				i++
+			}
+			if i >= len(s) {
+				return false
+			}
+			i++
+			continue
+		}
+		start := i
+		for i < len(s) && !strings.ContainsRune(" \t\"'=<>`", rune(s[i])) {
+			i++
+		}
+		if i == start {
+			return false
+		}
+	}
+}
+
+// dfxStartsHTMLBlock reports whether a 0..3-space-trimmed line begins an HTML
+// block per CommonMark 0.31.2 section 4.6 (Types 1-6 always; Type 7 only when
+// not interrupting a paragraph).
+func dfxStartsHTMLBlock(s string, interrupting bool) bool {
+	if len(s) < 2 || s[0] != '<' {
+		return false
+	}
+	if strings.HasPrefix(s, "<!--") || strings.HasPrefix(s, "<?") || strings.HasPrefix(s, "<![CDATA[") {
+		return true
+	}
+	if s[1] == '!' && len(s) >= 3 && dfxIsASCIILetter(s[2]) {
+		return true
+	}
+	start := 1
+	isClose := false
+	if s[1] == '/' {
+		isClose = true
+		start = 2
+	}
+	if start < len(s) && dfxIsASCIILetter(s[start]) {
+		end := start + 1
+		for end < len(s) && (dfxIsASCIILetter(s[end]) || (s[end] >= '0' && s[end] <= '9')) {
+			end++
+		}
+		tag := strings.ToLower(s[start:end])
+		tail := s[end:]
+		isEndOrWS := tail == "" || tail[0] == ' ' || tail[0] == '\t' || tail[0] == '>'
+		if !isClose && dfxIsHTMLRawTag(tag) && isEndOrWS {
+			return true
+		}
+		if dfxHTMLType6Tags[tag] && (isEndOrWS || strings.HasPrefix(tail, "/>")) {
+			return true
+		}
+	}
+	return !interrupting && dfxIsType7HTMLTag(s)
+}
+
 // dfxOpensOrContinuesParagraph reports whether a non-blank prose line starts
-// or continues a paragraph (excluding ATX headings, thematic breaks, setext
-// underlines, <-led HTML blocks, and indented code when not in a paragraph).
+// or continues a paragraph (excluding ATX headings, thematic breaks, active
+// setext underlines, HTML blocks per CommonMark 4.6, and non-continuation
+// indented code).
 func dfxOpensOrContinuesParagraph(c dfxLineCursor, wasInParagraph bool) bool {
 	lead := c.leadingCols()
 	if lead > 3 {
@@ -4307,10 +4470,13 @@ func dfxOpensOrContinuesParagraph(c dfxLineCursor, wasInParagraph bool) bool {
 	if !ok || len(afterLead.s) == 0 {
 		return false
 	}
-	if dfxIsATXHeading(afterLead.s) || dfxIsThematicBreak(c) || dfxIsSetextUnderline(afterLead.s) {
+	if dfxIsATXHeading(afterLead.s) || dfxIsThematicBreak(c) {
 		return false
 	}
-	return afterLead.s[0] != '<'
+	if wasInParagraph && dfxIsSetextUnderline(afterLead.s) {
+		return false
+	}
+	return !dfxStartsHTMLBlock(afterLead.s, wasInParagraph)
 }
 
 func dfxCanLazyContinue(c dfxLineCursor) bool {
@@ -4332,6 +4498,9 @@ func dfxCanLazyContinue(c dfxLineCursor) bool {
 		return false
 	}
 	if _, _, ok := dfxParseListMarker(c, false); ok {
+		return false
+	}
+	if dfxStartsHTMLBlock(afterLead.s, true) {
 		return false
 	}
 	return !dfxIsThematicBreak(c)
@@ -6180,13 +6349,74 @@ func TestDataformRepricingCommandGuards(t *testing.T) {
 				"`dataform run --tags otel_marts --full-refresh`\n",
 		},
 		{
-			name: "indented_lazy_continuation_preserves_paragraph_for_non_one_marker",
+			name: "indented_paragraph_continuation_preserves_paragraph_for_non_one_marker",
 			md: "**Editing historical pricing rows.** Reprice with " +
 				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
 				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
 				"Steps:\n" +
 				"    lazy indented continuation\n" +
 				"2. Example:\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "lt_prose_opens_paragraph_and_blocks_non_one_marker",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"< 3 hours\n" +
+				"3. Example:\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "autolink_prose_opens_paragraph_and_blocks_non_one_marker",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"<https://example.com>\n" +
+				"3. Example:\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "inline_html_prose_opens_paragraph_and_blocks_non_one_marker",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"<em>Note:</em> keep window\n" +
+				"3. Example:\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "kbd_inline_html_opens_paragraph_and_blocks_non_one_marker",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"<kbd>Ctrl</kbd>\n" +
+				"3. Example:\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "type7_html_tag_does_not_interrupt_open_paragraph",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"Details:\n" +
+				"<custom-tag>\n" +
+				"3. Example:\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "type6_html_block_interrupts_lazy_continuation_before_heading",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice\n" +
+				"<div>note</div>\n" +
 				"   ### Next Section\n" +
 				"`dataform run --tags otel_marts --full-refresh`\n",
 		},
@@ -7111,12 +7341,54 @@ func TestDataformRepricingCommandGuards(t *testing.T) {
 			wantSub: "must not pass --full-refresh",
 		},
 		{
+			name: "html_comment_block_does_not_block_non_one_ordered_list",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"<!-- note -->\n" +
+				"2. Reprice:\n" +
+				"   ### Example\n" +
+				"   ```bash\n" +
+				"   dataform run --tags otel_marts --full-refresh\n" +
+				"   ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
 			name: "html_block_does_not_block_non_one_ordered_list",
 			md: "**Editing historical pricing rows.** Reprice with " +
 				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
 				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
 				"<div>note</div>\n" +
 				"2. Reprice:\n" +
+				"   ### Example\n" +
+				"   ```bash\n" +
+				"   dataform run --tags otel_marts --full-refresh\n" +
+				"   ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "type7_html_block_after_blank_does_not_block_non_one_ordered_list",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"<custom-tag />\n" +
+				"2. Reprice:\n" +
+				"   ### Example\n" +
+				"   ```bash\n" +
+				"   dataform run --tags otel_marts --full-refresh\n" +
+				"   ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "inline_html_lazy_continuation_keeps_item_open_for_heading",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice\n" +
+				"<kbd>Ctrl</kbd>\n" +
 				"   ### Example\n" +
 				"   ```bash\n" +
 				"   dataform run --tags otel_marts --full-refresh\n" +
@@ -7136,6 +7408,45 @@ func TestDataformRepricingCommandGuards(t *testing.T) {
 				"   ```bash\n" +
 				"   dataform run --tags otel_marts --full-refresh\n" +
 				"   ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "standalone_equals_setext_opens_paragraph_before_non_one_marker",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"===\n" +
+				"3. Example:\n\n" +
+				"   ```bash\n" +
+				"   echo ok\n" +
+				"```\n\n" +
+				"Then run `dataform run --tags otel_marts --full-refresh`.\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "standalone_dash_setext_opens_paragraph_before_non_one_marker",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"--\n" +
+				"3. Example:\n\n" +
+				"   ```bash\n" +
+				"   echo ok\n" +
+				"```\n\n" +
+				"Then run `dataform run --tags otel_marts --full-refresh`.\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "tab_after_numbered_marker_with_fenced_4space_body",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1.\t```bash\n" +
+				"    dataform run --tags otel_marts --full-refresh\n" +
+				"    ```\n\n" +
 				"**Upgrading an existing deployment.**\n",
 			wantSub: "must not pass --full-refresh",
 		},
