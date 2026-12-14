@@ -226,17 +226,8 @@ func opensGoModMultilineBlock(rest string) bool {
 	return afterParen == "" || strings.HasPrefix(afterParen, "//")
 }
 
-// parseGoModRequires returns the require entries of goModText whose versions
-// have the vMAJOR.MINOR.PATCH[-PRERELEASE] form. It accepts every require
-// spelling the go command accepts ("require (", "require(", space- or
-// tab-separated single lines, quoted module paths) and fails closed on
-// malformed require entries and on go.opentelemetry.io/ modules whose version
-// does not parse, so an OpenTelemetry requirement can never silently escape
-// the alignment checks. Outside require blocks, only the leading directive
-// token is peeked so non-require directives and blocks (retract, exclude,
-// replace, ...) with bracketed or quoted arguments are skipped without strict
-// require lexing. Other modules with versions outside vMAJOR.MINOR.PATCH form
-// (such as +incompatible releases) are skipped.
+// goModDirectiveArticle returns the indefinite article ("a" or "an") for a
+// go.mod directive.
 func goModDirectiveArticle(directive string) string {
 	if directive == "" {
 		return "a"
@@ -249,6 +240,17 @@ func goModDirectiveArticle(directive string) string {
 	}
 }
 
+// parseGoModRequires returns the require entries of goModText whose versions
+// have the vMAJOR.MINOR.PATCH[-PRERELEASE] form. It accepts every require
+// spelling the go command accepts ("require (", "require(", space- or
+// tab-separated single lines, quoted module paths) and fails closed on
+// malformed require entries and on go.opentelemetry.io/ modules whose version
+// does not parse, so an OpenTelemetry requirement can never silently escape
+// the alignment checks. Outside require blocks, only the leading directive
+// token is peeked so non-require directives and blocks (retract, exclude,
+// replace, ...) with bracketed or quoted arguments are skipped without strict
+// require lexing. Other modules with versions outside vMAJOR.MINOR.PATCH form
+// (such as +incompatible releases) are skipped.
 func parseGoModRequires(goModText string) ([]parsedModVersion, error) {
 	inBlock := false
 	inOtherBlock := false

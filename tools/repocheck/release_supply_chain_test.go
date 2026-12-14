@@ -5869,13 +5869,13 @@ func resolveAwkParityInterpreters(tb testing.TB) awkParityInterpreters {
 
 func resolveAwkParityInterpretersWithTimeouts(tb testing.TB, probeTimeout, waitDelay time.Duration) awkParityInterpreters {
 	tb.Helper()
-	return resolveAwkParityInterpretersWithContext(context.Background(), tb, probeTimeout, waitDelay)
+	return resolveAwkParityInterpretersWithContext(tb.Context(), tb, probeTimeout, waitDelay)
 }
 
 func resolveAwkParityInterpretersWithContext(parentCtx context.Context, tb testing.TB, probeTimeout, waitDelay time.Duration) awkParityInterpreters {
 	tb.Helper()
 	if parentCtx == nil {
-		parentCtx = context.Background()
+		parentCtx = tb.Context()
 	}
 	res := awkParityInterpreters{
 		requireGNU: os.Getenv(requireGawkEnv) == "1",
@@ -14545,31 +14545,34 @@ exec %s "$@"
 		}
 		verifyFailChangelogJQProbe := func(tb testing.TB, shimPath string, timeout time.Duration) {
 			tb.Helper()
-			failCtx, failCancel := context.WithTimeout(context.Background(), timeout)
+			failCtx, failCancel := context.WithTimeout(tb.Context(), timeout)
 			defer failCancel()
 			failOut, failErr := newBoundedCommand(failCtx, shimPath, `any(.[]; .fname == "EXIT_GATE_CHANGELOG")`).CombinedOutput()
 			failIfBoundedCommandTimedOut(failCtx, tb, "adv failChangelogJQ rejection", failErr, failOut)
 			var exitErr *exec.ExitError
-			if !errors.As(failErr, &exitErr) || exitErr.ExitCode() != 5 ||
-				!strings.Contains(string(failOut), "simulated changelog inspection error") {
-				tb.Fatalf("failChangelogJQ changelog check with adversarial path = (%v, %q), want exit code 5 with simulated error",
-					failErr, string(failOut))
+			isExit5 := errors.As(failErr, &exitErr) && exitErr.ExitCode() == 5
+			hasSimErr := strings.Contains(string(failOut), "simulated changelog inspection error")
+			if !isExit5 || !hasSimErr {
+				tb.Fatalf("got (%v, %q), want exit code 5 with simulated error", failErr, string(failOut))
 			}
 		}
 		verifyFailChangelogJQProbe(t, advJQShim, 10*time.Second)
 
-		// Prove a hanging shim that prints the marker and sleeps is caught as a
-		// bounded-command timeout rather than accepted as an exit-5 rejection.
+		// Prove a hanging shim that prints the marker and sleeps
+		// is caught as a bounded-command timeout rather than
+		// accepted as an exit-5 rejection.
 		timeoutJQShim := filepath.Join(advDir, "jq-timeout")
 		timeoutShimBody := strings.Replace(buildFailChangelogJQShim(advJQTarget), "exit 5", "sleep 30", 1)
 		if err := os.WriteFile(timeoutJQShim, []byte(timeoutShimBody), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		timeoutFatalled, timeoutMsg := runWithFatalCapture(t, func(tb testing.TB) {
-			verifyFailChangelogJQProbe(tb, timeoutJQShim, 150*time.Millisecond)
+			verifyFailChangelogJQProbe(tb, timeoutJQShim, 1*time.Second)
 		})
-		if !timeoutFatalled || !strings.Contains(timeoutMsg, "adv failChangelogJQ rejection timed out or was canceled") {
-			t.Fatalf("got fatalled=%v msg=%q, want loud Fatalf on hanging jq shim", timeoutFatalled, timeoutMsg)
+		hasTimeoutDiag := strings.Contains(timeoutMsg, "adv failChangelogJQ rejection timed out or was canceled")
+		hasTimeoutMarker := strings.Contains(timeoutMsg, "simulated changelog inspection error")
+		if !timeoutFatalled || !hasTimeoutDiag || !hasTimeoutMarker {
+			t.Fatalf("got fatalled=%v msg=%q, want loud timeout Fatalf with marker", timeoutFatalled, timeoutMsg)
 		}
 
 		// Mismatched STAGING_VERSION binding is rejected across all submit modes.
@@ -22361,7 +22364,7 @@ func TestAwkParityInterpreterSelection(t *testing.T) {
 				waitDelay      = 100 * time.Millisecond
 				pollInterval   = 5 * time.Millisecond
 			)
-			probeCtx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+			probeCtx, cancel := context.WithTimeout(t.Context(), probeTimeout)
 			type fatalCaptureResult struct {
 				fatalled bool
 				msg      string
@@ -22412,9 +22415,14 @@ func TestAwkParityInterpreterSelection(t *testing.T) {
 				}
 			}
 
+			cancelAt := time.Now()
 			cancel()
 			res := <-done
 			drained = true
+			teardownElapsed := time.Since(cancelAt)
+			if teardownElapsed >= 3*time.Second {
+				t.Fatalf("got teardownElapsed=%v after cancel for PID %d, want < 3s", teardownElapsed, pid)
+			}
 			if !errors.Is(probeCtx.Err(), context.Canceled) {
 				t.Fatalf("got probeCtx.Err()=%v after PID %d, want %v", probeCtx.Err(), pid, context.Canceled)
 			}
