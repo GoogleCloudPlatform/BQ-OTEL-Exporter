@@ -7449,6 +7449,9 @@ func TestWriterCloseContext(t *testing.T) {
 		}
 	})
 
+	// Pin existing three-slot pool teardown (concurrent slot close and
+	// deterministic slot error ordering); concurrent_close_waits_for_phase_one_cancellation
+	// covers the phase-one cancelDone barrier.
 	t.Run("multi_slot_concurrent_close_and_deterministic_error_joining", func(t *testing.T) {
 		errSlot0 := errors.New("slot 0 close failed")
 		errSlot2 := errors.New("slot 2 close failed")
@@ -7556,7 +7559,14 @@ func TestWriterCloseContext(t *testing.T) {
 			}
 		}
 
-		err := <-closeDone
+		closeTimer := time.NewTimer(2 * time.Second)
+		defer closeTimer.Stop()
+		var err error
+		select {
+		case err = <-closeDone:
+		case <-closeTimer.C:
+			t.Fatalf("CloseContext(200ms) did not return within 2s while slot 0 was blocked (closeCtx.Err()=%v)", closeCtx.Err())
+		}
 		elapsed := time.Since(start)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("CloseContext(200ms) = %v, want context.DeadlineExceeded", err)
@@ -7568,7 +7578,18 @@ func TestWriterCloseContext(t *testing.T) {
 		// Unblock slot 0 and verify deterministic fixed slot error ordering
 		// (slot 0 before slot 2, even though slot 2 returned before slot 0).
 		releaseSlot(0)
-		joinedErr := w.Close()
+		followUpDone := make(chan error, 1)
+		go func() {
+			followUpDone <- w.Close()
+		}()
+		followUpTimer := time.NewTimer(2 * time.Second)
+		defer followUpTimer.Stop()
+		var joinedErr error
+		select {
+		case joinedErr = <-followUpDone:
+		case <-followUpTimer.C:
+			t.Fatal("follow-up Close() did not return within 2s after releasing slot 0")
+		}
 		if !errors.Is(joinedErr, errSlot0) || !errors.Is(joinedErr, errSlot2) {
 			t.Fatalf("follow-up Close() = %v, want both %v and %v", joinedErr, errSlot0, errSlot2)
 		}
@@ -7576,7 +7597,19 @@ func TestWriterCloseContext(t *testing.T) {
 		if joinedErr.Error() != wantJoined {
 			t.Fatalf("follow-up Close() error order = %q, want %q", joinedErr.Error(), wantJoined)
 		}
-		if again := w.Close(); again == nil || again.Error() != wantJoined {
+		secondDone := make(chan error, 1)
+		go func() {
+			secondDone <- w.Close()
+		}()
+		secondTimer := time.NewTimer(2 * time.Second)
+		defer secondTimer.Stop()
+		var again error
+		select {
+		case again = <-secondDone:
+		case <-secondTimer.C:
+			t.Fatal("second follow-up Close() did not return within 2s")
+		}
+		if again == nil || again.Error() != wantJoined {
 			t.Fatalf("second follow-up Close() = %v, want %q", again, wantJoined)
 		}
 	})
@@ -7728,8 +7761,22 @@ func TestWriterCloseContext(t *testing.T) {
 	})
 }
 
+type firstMsgMultiErr struct {
+	errs []error
+}
+
+func (e firstMsgMultiErr) Error() string {
+	if len(e.errs) == 0 || e.errs[0] == nil {
+		return ""
+	}
+	return e.errs[0].Error()
+}
+
+func (e firstMsgMultiErr) Unwrap() []error { return e.errs }
+
 func TestNormalizeStreamCloseError(t *testing.T) {
 	otherErr := errors.New("transport reset")
+	detachErr := errors.New("writer not currently attached")
 	for _, tc := range []struct {
 		name    string
 		in      error
@@ -7739,8 +7786,16 @@ func TestNormalizeStreamCloseError(t *testing.T) {
 		{name: "eof", in: io.EOF, wantErr: nil},
 		{name: "wrapped_eof", in: fmt.Errorf("stream closed: %w", io.EOF), wantErr: nil},
 		{name: "canceled", in: context.Canceled, wantErr: nil},
-		{name: "simplex_already_detached", in: errors.New("writer not currently attached"), wantErr: nil},
-		{name: "wrapped_simplex_already_detached", in: fmt.Errorf("detach: %w", errors.New("writer not currently attached")), wantErr: nil},
+		{name: "simplex_already_detached", in: detachErr, wantErr: nil},
+		{name: "wrapped_simplex_already_detached", in: fmt.Errorf("detach: %w", detachErr), wantErr: nil},
+		{name: "multi_wrapped_simplex_already_detached", in: fmt.Errorf("outer: %w", fmt.Errorf("detach: %w", detachErr)), wantErr: nil},
+		{name: "joined_wrapped_detach_with_nil", in: errors.Join(fmt.Errorf("detach: %w", detachErr), nil), wantErr: nil},
+		{name: "first_msg_multi_only_detach", in: firstMsgMultiErr{errs: []error{fmt.Errorf("detach: %w", detachErr)}}, wantErr: nil},
+		{name: "first_msg_multi_with_other_error_preserved", in: firstMsgMultiErr{errs: []error{detachErr, otherErr}}, wantErr: otherErr},
+		{name: "multi_wrap_fmt_with_other_error_preserved", in: fmt.Errorf("wrap: %w: %w", detachErr, otherErr), wantErr: otherErr},
+		{name: "joined_detach_with_other_error_preserved", in: errors.Join(detachErr, otherErr), wantErr: otherErr},
+		{name: "wrapped_joined_detach_with_other_error_preserved", in: fmt.Errorf("close: %w", errors.Join(detachErr, otherErr)), wantErr: otherErr},
+		{name: "substring_detach_without_exact_match_preserved", in: fmt.Errorf("prefix: writer not currently attached: %w", otherErr), wantErr: otherErr},
 		{name: "unexpected_error_preserved", in: otherErr, wantErr: otherErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
