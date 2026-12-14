@@ -4149,6 +4149,24 @@ func TestStartFailsClosedWhenLimitsInvalid(t *testing.T) {
 			}
 		}
 	}
+
+	t.Run("invalid_limits_preserved_alongside_offloader_error", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Limits.MaxValueBytes = 0
+		cfg.Offload.Enabled = true
+		cfg.Offload.Bucket = ""
+		e, err := newTracesExporter(tel, cfg)
+		if err != nil {
+			t.Fatalf("newTracesExporter failed unexpectedly: %v", err)
+		}
+		startErr := e.start(context.Background(), componenttest.NewNopHost())
+		if startErr == nil {
+			t.Fatal("expected start to fail closed when both limits and offload are invalid")
+		}
+		if !strings.Contains(startErr.Error(), "validating limits:") || !strings.Contains(startErr.Error(), "building offloader:") {
+			t.Fatalf("start error = %v, want both validating limits: and building offloader:", startErr)
+		}
+	})
 }
 
 func TestStartLogsWarnWhenRetryOnFailureDisabled(t *testing.T) {

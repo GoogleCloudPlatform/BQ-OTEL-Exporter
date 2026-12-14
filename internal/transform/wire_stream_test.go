@@ -1118,6 +1118,97 @@ func TestStreamAndRowParityForMetricBucketsAndTopStrings(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("metric_top_strings_all_types_and_no_recorded_value", func(t *testing.T) {
+		const maxVal = 16
+		at := strings.Repeat("m", maxVal)
+		over := strings.Repeat("m", maxVal+1)
+		ts := pcommon.Timestamp(1_700_000_000_000_000_000)
+
+		addPoint := func(ms pmetric.MetricSlice, kind string, noVal bool, name, desc, unit string) {
+			m := ms.AppendEmpty()
+			m.SetName(name)
+			m.SetDescription(desc)
+			m.SetUnit(unit)
+			var flags pmetric.DataPointFlags
+			if noVal {
+				flags = pmetric.DefaultDataPointFlags.WithNoRecordedValue(true)
+			}
+			switch kind {
+			case "gauge":
+				dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+				dp.SetTimestamp(ts)
+				dp.SetFlags(flags)
+				dp.SetDoubleValue(1.5)
+			case "sum":
+				dp := m.SetEmptySum().DataPoints().AppendEmpty()
+				dp.SetTimestamp(ts)
+				dp.SetFlags(flags)
+				dp.SetIntValue(1)
+			case "histogram":
+				dp := m.SetEmptyHistogram().DataPoints().AppendEmpty()
+				dp.SetTimestamp(ts)
+				dp.SetFlags(flags)
+				dp.SetCount(1)
+				dp.BucketCounts().FromRaw([]uint64{1})
+			case "exponential_histogram":
+				dp := m.SetEmptyExponentialHistogram().DataPoints().AppendEmpty()
+				dp.SetTimestamp(ts)
+				dp.SetFlags(flags)
+				dp.SetCount(1)
+				dp.Positive().BucketCounts().FromRaw([]uint64{1})
+			case "summary":
+				dp := m.SetEmptySummary().DataPoints().AppendEmpty()
+				dp.SetTimestamp(ts)
+				dp.SetFlags(flags)
+				dp.SetCount(1)
+				qv := dp.QuantileValues().AppendEmpty()
+				qv.SetQuantile(0.5)
+				qv.SetValue(1.0)
+			}
+		}
+
+		md := pmetric.NewMetrics()
+		ms := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics()
+		var wantKept []int
+		var wantRej []transform.Rejection
+		idx := 0
+		for _, kind := range []string{"gauge", "sum", "histogram", "exponential_histogram", "summary"} {
+			for _, noVal := range []bool{false, true} {
+				addPoint(ms, kind, noVal, at, at, at)
+				wantKept = append(wantKept, idx)
+				idx++
+				addPoint(ms, kind, noVal, over, at, at)
+				wantRej = append(wantRej, transform.Rejection{Index: idx, Reason: transform.ReasonValueSize, FieldPath: "metric_name", Limit: maxVal, Actual: maxVal + 1})
+				idx++
+				addPoint(ms, kind, noVal, at, over, at)
+				wantRej = append(wantRej, transform.Rejection{Index: idx, Reason: transform.ReasonValueSize, FieldPath: "metric_description", Limit: maxVal, Actual: maxVal + 1})
+				idx++
+				addPoint(ms, kind, noVal, at, at, over)
+				wantRej = append(wantRej, transform.Rejection{Index: idx, Reason: transform.ReasonValueSize, FieldPath: "metric_unit", Limit: maxVal, Actual: maxVal + 1})
+				idx++
+			}
+		}
+
+		lim := transform.DefaultLimits()
+		lim.MaxValueBytes = maxVal
+		opts := transform.Options{
+			Limits:   lim,
+			Now:      func() time.Time { return fixed },
+			Contract: schema.ContractV1Candidate,
+		}
+		rows, rowRej := transform.MetricRows(md, opts)
+		enc, kept, streamRej, drops := transform.StreamMetricRows(md, opts, maxRowBytes, metEnc)
+		if len(drops) != 0 {
+			t.Fatalf("unexpected drops: %+v", drops)
+		}
+		if len(rows) != len(wantKept) || len(enc) != len(wantKept) || !slices.Equal(kept, wantKept) {
+			t.Fatalf("kept mismatch: rows=%d enc=%d kept=%v want=%v", len(rows), len(enc), kept, wantKept)
+		}
+		if !slices.Equal(rowRej, wantRej) || !slices.Equal(streamRej, wantRej) {
+			t.Fatalf("rejections mismatch:\nMetricRows:       %+v\nStreamMetricRows: %+v\nwant:             %+v", rowRej, streamRej, wantRej)
+		}
+	})
 }
 
 func TestStreamSpanRowsScrubsSpanFieldsBeforeWireEncoding(t *testing.T) {

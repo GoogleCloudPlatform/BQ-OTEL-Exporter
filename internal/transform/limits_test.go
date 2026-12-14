@@ -482,6 +482,106 @@ func TestMetricTopStringMaxValueBytes(t *testing.T) {
 			}
 		})
 	}
+
+	buildMetricOfType := func(kind string, noVal bool, name, desc, unit string) pmetric.Metrics {
+		md := pmetric.NewMetrics()
+		m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName(name)
+		m.SetDescription(desc)
+		m.SetUnit(unit)
+		ts := pcommon.Timestamp(1_700_000_000_000_000_000)
+		var flags pmetric.DataPointFlags
+		if noVal {
+			flags = pmetric.DefaultDataPointFlags.WithNoRecordedValue(true)
+		}
+		switch kind {
+		case "gauge":
+			dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+			dp.SetTimestamp(ts)
+			dp.SetFlags(flags)
+			dp.SetDoubleValue(1.5)
+		case "sum":
+			dp := m.SetEmptySum().DataPoints().AppendEmpty()
+			dp.SetTimestamp(ts)
+			dp.SetFlags(flags)
+			dp.SetIntValue(1)
+		case "histogram":
+			dp := m.SetEmptyHistogram().DataPoints().AppendEmpty()
+			dp.SetTimestamp(ts)
+			dp.SetFlags(flags)
+			dp.SetCount(1)
+			dp.BucketCounts().FromRaw([]uint64{1})
+		case "exponential_histogram":
+			dp := m.SetEmptyExponentialHistogram().DataPoints().AppendEmpty()
+			dp.SetTimestamp(ts)
+			dp.SetFlags(flags)
+			dp.SetCount(1)
+			dp.Positive().BucketCounts().FromRaw([]uint64{1})
+		case "summary":
+			dp := m.SetEmptySummary().DataPoints().AppendEmpty()
+			dp.SetTimestamp(ts)
+			dp.SetFlags(flags)
+			dp.SetCount(1)
+			qv := dp.QuantileValues().AppendEmpty()
+			qv.SetQuantile(0.5)
+			qv.SetValue(1.0)
+		}
+		return md
+	}
+
+	metricKinds := []string{"gauge", "sum", "histogram", "exponential_histogram", "summary"}
+	noValModes := []struct {
+		label string
+		noVal bool
+	}{
+		{"recorded", false},
+		{"no_recorded_value", true},
+	}
+	fields := []struct {
+		path  string
+		build func(kind string, noVal bool, v string) pmetric.Metrics
+	}{
+		{
+			path: "metric_name",
+			build: func(kind string, noVal bool, v string) pmetric.Metrics {
+				return buildMetricOfType(kind, noVal, v, "ok", "1")
+			},
+		},
+		{
+			path: "metric_description",
+			build: func(kind string, noVal bool, v string) pmetric.Metrics {
+				return buildMetricOfType(kind, noVal, "ok", v, "1")
+			},
+		},
+		{
+			path: "metric_unit",
+			build: func(kind string, noVal bool, v string) pmetric.Metrics {
+				return buildMetricOfType(kind, noVal, "ok", "ok", v)
+			},
+		},
+	}
+	for _, kind := range metricKinds {
+		for _, mode := range noValModes {
+			for _, f := range fields {
+				sub := kind + "_" + mode.label + "_" + f.path
+				t.Run(sub, func(t *testing.T) {
+					lim := DefaultLimits()
+					lim.MaxValueBytes = limit
+
+					rows, rejects := MetricRows(f.build(kind, mode.noVal, atLimit), Options{Limits: lim})
+					if len(rows) != 1 || len(rejects) != 0 {
+						t.Fatalf("at-limit %s: rows=%d rejects=%+v, want 1 row, 0 rejects", sub, len(rows), rejects)
+					}
+
+					rows, rejects = MetricRows(f.build(kind, mode.noVal, overLimit), Options{Limits: lim})
+					want := Rejection{Index: 0, Reason: ReasonValueSize, FieldPath: f.path, Limit: limit, Actual: limit + 1}
+					if len(rows) != 0 || len(rejects) != 1 || rejects[0] != want {
+						t.Fatalf("over-limit %s: rows=%d rejects=%+v, want %+v", sub, len(rows), rejects, want)
+					}
+				})
+			}
+		}
+	}
 }
 
 func TestMetricCollectionSizeLimits(t *testing.T) {
@@ -975,6 +1075,21 @@ func TestMultiByteUTF8ValueAndKeyLimits(t *testing.T) {
 		if len(rows) != 0 || len(rejects) != 1 || rejects[0] != want {
 			t.Fatalf("18-byte UTF-8 key: rows=%d rejects=%+v, want %+v", len(rows), rejects, want)
 		}
+
+		tdNestedOK := ptrace.NewTraces()
+		sNestedOK := validSpan(tdNestedOK.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty())
+		sNestedOK.Attributes().PutEmptyMap("m").PutStr(fiveEuro, "v")
+		if rows, rejects := SpanRows(tdNestedOK, Options{Limits: lim}); len(rows) != 1 || len(rejects) != 0 {
+			t.Fatalf("15-byte UTF-8 nested key: rows=%d rejects=%+v, want 1 row, 0 rejects", len(rows), rejects)
+		}
+
+		tdNestedBad := ptrace.NewTraces()
+		sNestedBad := validSpan(tdNestedBad.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty())
+		sNestedBad.Attributes().PutEmptyMap("m").PutStr(sixEuro, "v")
+		rows, rejects = SpanRows(tdNestedBad, Options{Limits: lim})
+		if len(rows) != 0 || len(rejects) != 1 || rejects[0] != want {
+			t.Fatalf("18-byte UTF-8 nested key: rows=%d rejects=%+v, want %+v", len(rows), rejects, want)
+		}
 	})
 }
 
@@ -1098,6 +1213,50 @@ func TestExpHistogramCollectionSizePrecedesInt64Overflow(t *testing.T) {
 	}
 }
 
+func TestExplicitHistogramCollectionSizePrecedesInt64Overflow(t *testing.T) {
+	const limit = 3
+	overUint64 := uint64(math.MaxInt64) + 1
+
+	build := func(bounds []float64, counts []uint64) pmetric.Metrics {
+		md := pmetric.NewMetrics()
+		m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("hist.overflow")
+		dp := m.SetEmptyHistogram().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		dp.SetCount(1)
+		dp.ExplicitBounds().FromRaw(bounds)
+		dp.BucketCounts().FromRaw(counts)
+		return md
+	}
+
+	lim := DefaultLimits()
+	lim.MaxCollectionSize = limit
+
+	t.Run("bucket_counts_over_limit_with_overflow", func(t *testing.T) {
+		rows, rejects := MetricRows(build([]float64{1, 2}, []uint64{1, 2, 3, overUint64}), Options{Limits: lim})
+		want := Rejection{Index: 0, Reason: ReasonCollectionSize, FieldPath: "bucket_counts", Limit: limit, Actual: limit + 1}
+		if len(rows) != 0 || len(rejects) != 1 || rejects[0] != want {
+			t.Fatalf("rows=%d rejects=%+v, want %+v", len(rows), rejects, want)
+		}
+	})
+
+	t.Run("explicit_bounds_over_limit_with_overflow_in_counts", func(t *testing.T) {
+		rows, rejects := MetricRows(build([]float64{1, 2, 3, 4}, []uint64{overUint64}), Options{Limits: lim})
+		want := Rejection{Index: 0, Reason: ReasonCollectionSize, FieldPath: "explicit_bounds", Limit: limit, Actual: limit + 1}
+		if len(rows) != 0 || len(rejects) != 1 || rejects[0] != want {
+			t.Fatalf("rows=%d rejects=%+v, want %+v", len(rows), rejects, want)
+		}
+	})
+
+	t.Run("within_limit_overflow_reports_serialization", func(t *testing.T) {
+		rows, rejects := MetricRows(build([]float64{1}, []uint64{1, overUint64}), Options{Limits: lim})
+		want := Rejection{Index: 0, Reason: ReasonSerialization, FieldPath: "bucket_counts"}
+		if len(rows) != 0 || len(rejects) != 1 || rejects[0] != want {
+			t.Fatalf("rows=%d rejects=%+v, want %+v", len(rows), rejects, want)
+		}
+	})
+}
+
 func TestStructuralLimitsPrecedeTopLevelStringValueSize(t *testing.T) {
 	const (
 		valLim  = 16
@@ -1150,6 +1309,61 @@ func TestStructuralLimitsPrecedeTopLevelStringValueSize(t *testing.T) {
 				want:     ReasonAttributeCount,
 				wantPath: "events.attributes",
 			},
+			{
+				name: "links_attr_count_over_span_name",
+				build: func(s ptrace.Span) {
+					s.SetName(overStr)
+					lk := s.Links().AppendEmpty()
+					lk.Attributes().PutStr("a", "1")
+					lk.Attributes().PutStr("b", "2")
+				},
+				want:     ReasonAttributeCount,
+				wantPath: "links.attributes",
+			},
+			{
+				name: "links_attr_count_over_status_message",
+				build: func(s ptrace.Span) {
+					s.Status().SetMessage(overStr)
+					lk := s.Links().AppendEmpty()
+					lk.Attributes().PutStr("a", "1")
+					lk.Attributes().PutStr("b", "2")
+				},
+				want:     ReasonAttributeCount,
+				wantPath: "links.attributes",
+			},
+			{
+				name: "links_attr_count_over_event_name",
+				build: func(s ptrace.Span) {
+					ev := s.Events().AppendEmpty()
+					ev.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+					ev.SetName(overStr)
+					lk := s.Links().AppendEmpty()
+					lk.Attributes().PutStr("a", "1")
+					lk.Attributes().PutStr("b", "2")
+				},
+				want:     ReasonAttributeCount,
+				wantPath: "links.attributes",
+			},
+			{
+				name: "event_timestamp_overflow_over_span_name",
+				build: func(s ptrace.Span) {
+					s.SetName(overStr)
+					ev := s.Events().AppendEmpty()
+					ev.SetTimestamp(pcommon.Timestamp(uint64(math.MaxInt64) + 1))
+				},
+				want:     ReasonTimestampOverflow,
+				wantPath: "events.time_unix_nano",
+			},
+			{
+				name: "event_timestamp_overflow_over_status_message",
+				build: func(s ptrace.Span) {
+					s.Status().SetMessage(overStr)
+					ev := s.Events().AppendEmpty()
+					ev.SetTimestamp(pcommon.Timestamp(uint64(math.MaxInt64) + 1))
+				},
+				want:     ReasonTimestampOverflow,
+				wantPath: "events.time_unix_nano",
+			},
 		}
 
 		for _, tc := range cases {
@@ -1157,10 +1371,14 @@ func TestStructuralLimitsPrecedeTopLevelStringValueSize(t *testing.T) {
 				td := ptrace.NewTraces()
 				s := validSpan(td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty())
 				tc.build(s)
-				off := &countingOffloader{}
-				rows, rejects := SpanRows(td, Options{Limits: lim, PayloadOffloader: off})
+				rows, rejects := SpanRows(td, Options{Limits: lim})
 				if len(rows) != 0 || len(rejects) != 1 || rejects[0].Reason != tc.want || rejects[0].FieldPath != tc.wantPath {
-					t.Fatalf("rows=%d rejects=%+v, want reason=%s path=%s", len(rows), rejects, tc.want, tc.wantPath)
+					t.Fatalf("no-offload rows=%d rejects=%+v, want reason=%s path=%s", len(rows), rejects, tc.want, tc.wantPath)
+				}
+				off := &countingOffloader{}
+				rows, rejects = SpanRows(td, Options{Limits: lim, PayloadOffloader: off})
+				if len(rows) != 0 || len(rejects) != 1 || rejects[0].Reason != tc.want || rejects[0].FieldPath != tc.wantPath {
+					t.Fatalf("with-offload rows=%d rejects=%+v, want reason=%s path=%s", len(rows), rejects, tc.want, tc.wantPath)
 				}
 				if got := off.calls.Load(); got != 0 {
 					t.Fatalf("offloader calls = %d, want 0", got)
@@ -1214,6 +1432,44 @@ func TestStructuralLimitsPrecedeTopLevelStringValueSize(t *testing.T) {
 			rows, rejects := MetricRows(md, Options{Limits: lim})
 			if len(rows) != 0 || len(rejects) != 1 || rejects[0].Reason != ReasonCollectionSize || rejects[0].FieldPath != "explicit_bounds" {
 				t.Fatalf("rows=%d rejects=%+v, want ReasonCollectionSize(explicit_bounds)", len(rows), rejects)
+			}
+		})
+
+		t.Run("exp_positive_collection_size_over_metric_strings", func(t *testing.T) {
+			md := pmetric.NewMetrics()
+			m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName(overStr)
+			m.SetDescription(overStr)
+			m.SetUnit(overStr)
+			dp := m.SetEmptyExponentialHistogram().DataPoints().AppendEmpty()
+			dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+			dp.SetCount(1)
+			dp.Positive().BucketCounts().FromRaw([]uint64{1, 2, 3})
+
+			rows, rejects := MetricRows(md, Options{Limits: lim})
+			if len(rows) != 0 || len(rejects) != 1 || rejects[0].Reason != ReasonCollectionSize || rejects[0].FieldPath != "exp_positive.bucket_counts" {
+				t.Fatalf("rows=%d rejects=%+v, want ReasonCollectionSize(exp_positive.bucket_counts)", len(rows), rejects)
+			}
+		})
+
+		t.Run("summary_quantiles_collection_size_over_metric_strings", func(t *testing.T) {
+			md := pmetric.NewMetrics()
+			m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName(overStr)
+			m.SetDescription(overStr)
+			m.SetUnit(overStr)
+			dp := m.SetEmptySummary().DataPoints().AppendEmpty()
+			dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+			dp.SetCount(1)
+			for i := range 3 {
+				qv := dp.QuantileValues().AppendEmpty()
+				qv.SetQuantile(float64(i) * 0.25)
+				qv.SetValue(float64(i))
+			}
+
+			rows, rejects := MetricRows(md, Options{Limits: lim})
+			if len(rows) != 0 || len(rejects) != 1 || rejects[0].Reason != ReasonCollectionSize || rejects[0].FieldPath != "summary_quantiles" {
+				t.Fatalf("rows=%d rejects=%+v, want ReasonCollectionSize(summary_quantiles)", len(rows), rejects)
 			}
 		})
 	})

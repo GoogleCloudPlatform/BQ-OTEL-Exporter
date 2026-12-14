@@ -60,7 +60,8 @@ func DefaultLimits() Limits {
 	}
 }
 
-// Validate rejects a limits configuration that could never accept a record.
+// Validate rejects non-positive bounds; limits are strict, so a zero bound
+// rejects every non-empty value it covers.
 func (l Limits) Validate() error {
 	fields := map[string]int{
 		"max_attribute_count":     l.MaxAttributeCount,

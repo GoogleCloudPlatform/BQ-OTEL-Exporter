@@ -205,7 +205,7 @@ func newSignalExporter(
 			},
 		})
 		if err != nil {
-			se.startErr = fmt.Errorf("building offloader: %w", err)
+			se.startErr = errors.Join(se.startErr, fmt.Errorf("building offloader: %w", err))
 		} else {
 			se.offloader = off
 			se.opts.PayloadOffloader = off
