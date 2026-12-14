@@ -584,10 +584,14 @@ partitioning):
   rows can be reclustered with `UPDATE ... SET col = col WHERE true` if desired).
   A tagged `--full-refresh` is unnecessary and drops expired mart history.
 - **Partitioning changes** (changing the partitioning column, granularity, or
-  kind) cannot be applied in place or through `CREATE OR REPLACE TABLE` (so
-  `--full-refresh` fails on an existing table with a different partitioning
-  spec) and instead require creating a new table (or dropping and recreating
-  the table, which drops history no longer in the raw tables).
+  kind) cannot be applied in place or through `CREATE OR REPLACE TABLE`:
+  `--full-refresh` fails on an existing unprotected table with a different
+  partitioning spec, while on an existing `protected: true` incremental table
+  Dataform runs incremental DML without re-creating the table or checking the
+  changed partitioning spec (so the old partitioning remains). Changing
+  partitioning on either unprotected or protected tables therefore requires
+  creating a new table (or dropping and recreating the table, which drops
+  history no longer in the raw tables).
 
 ## Troubleshooting
 
