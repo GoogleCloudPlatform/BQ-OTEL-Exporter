@@ -55,6 +55,27 @@ func newBoundedBashCommand(ctx context.Context, args ...string) *exec.Cmd {
 	return newBoundedCommand(ctx, "bash", args...)
 }
 
+// posixSingleQuote wraps s in POSIX single quotes so $, backticks, spaces,
+// and backslashes pass literally in sh/bash scripts even when cmd.Env is
+// scrubbed with cleanBashEnv. Embedded single quotes are escaped as:
+//
+//	'\''
+func posixSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func buildBoundedHelperShimBody(mode, pidFile, exe string, exitEarly bool) string {
+	exitEarlyLine := ""
+	if exitEarly {
+		exitEarlyLine = fmt.Sprintf("export %s=1\n", boundedHelperExitEarlyEnv)
+	}
+	return fmt.Sprintf("#!/bin/sh\nexport %s=%s\nexport %s=%s\n%sexec %s -test.run='^TestBoundedCommandHelperProcess$'\n",
+		boundedHelperModeEnv, posixSingleQuote(mode),
+		boundedHelperPIDFileEnv, posixSingleQuote(pidFile),
+		exitEarlyLine,
+		posixSingleQuote(exe))
+}
+
 // describeBoundedCommandError formats err while naming exec.ErrWaitDelay
 // explicitly whenever pipe teardown triggered WaitDelay.
 func describeBoundedCommandError(err error) string {
@@ -486,6 +507,37 @@ func TestFailIfBoundedCommandTimedOutDistinguishesTimeoutFromRejection(t *testin
 			t.Fatalf("ordinary rejection unexpectedly triggered Fatalf: %s", msg)
 		}
 	})
+}
+
+func TestPosixSingleQuote(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell test")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+	for _, tc := range []struct {
+		name string
+		val  string
+	}{
+		{name: "empty", val: ""},
+		{name: "dollar_backtick_quote_space", val: `/tmp/tmp$dollar ` + "`echo pwned`" + ` 'q' space\dir`},
+		{name: "double_quotes_and_glob", val: `"/path/with/*"?"[a]"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			script := fmt.Sprintf("v=%s\nprintf '%%s' \"$v\"", posixSingleQuote(tc.val))
+			out, err := newBoundedCommand(ctx, "sh", "-c", script).CombinedOutput()
+			if err != nil {
+				failIfBoundedCommandTimedOut(ctx, t, "sh posixSingleQuote", err, out)
+				t.Fatalf("sh failed: %v\n%s", err, out)
+			}
+			if string(out) != tc.val {
+				t.Fatalf("round-trip = %q, want %q", string(out), tc.val)
+			}
+		})
+	}
 }
 
 // deferredSliceBUnboundedRunnerFiles lists the tools/repocheck files that still
@@ -1032,8 +1084,15 @@ func unshadowedSibling() {
 		if err != nil {
 			t.Fatalf("findUnboundedCommandViolations: %v", err)
 		}
-		if len(got) != 5 {
-			t.Fatalf("violations = %d (%v), want 5 unshadowed calls flagged while shadowed calls pass", len(got), got)
+		want := []string{
+			`shadow_alias_test.go:16: raw runner.Command call (argv0 "sh"); use newBoundedCommand or newBoundedBashCommand`,
+			`shadow_alias_test.go:21: raw runner.CommandContext call (argv0 "sh"); use newBoundedCommand or newBoundedBashCommand`,
+			`shadow_alias_test.go:22: raw runner.Command call (argv0 "git"); use newBoundedCommand or newBoundedBashCommand`,
+			`shadow_alias_test.go:27: raw runner.Command call (argv0 "python3"); use newBoundedCommand or newBoundedBashCommand`,
+			`shadow_alias_test.go:32: raw runner.Command call (argv0 "go"); use newBoundedCommand or newBoundedBashCommand`,
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("violations = %q, want %q", got, want)
 		}
 	})
 

@@ -82,15 +82,11 @@ func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metric
 	}
 
 	decision := e.appendEncoded(ctx, encoded, pointIndex, opID)
-	if q := e.activeQuarantine(); q != nil {
-		entries := quarantineEntries(rejects, drops, rowToPoint, decision.rowErrors)
-		if len(entries) > 0 {
-			qCtx, cancel := e.quarantineContext(ctx)
-			qOpts := e.opts
-			qOpts.Context = qCtx
-			e.writeQuarantine(qCtx, q, entries, transform.MetricQuarantineRows(md, entries, qOpts), opID)
-			cancel()
-		}
+	if (len(rejects) > 0 || len(drops) > 0 || len(decision.rowErrors) > 0) &&
+		(e.quarantineEnabled() || e.activeQuarantine() != nil) {
+		e.quarantineOrRecordDetached(ctx, rejects, drops, rowToPoint, decision.rowErrors, opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
+			return transform.MetricQuarantineRows(md, entries, qOpts)
+		})
 	}
 	if decision.err == nil {
 		return nil

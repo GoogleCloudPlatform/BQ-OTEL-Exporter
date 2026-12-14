@@ -5569,66 +5569,127 @@ func TestTerraformGrantsWritePathOnDatasetOnly(t *testing.T) {
 	}
 }
 
-// TestTerraformViewQueriesMatchSchemaContract asserts that the dedup view SQL
-// in main.tf matches the schema contract: otel_spans_dedup must partition by
-// start_time_unix_nano (matching schema.SpansDedupViewQuery), otel_metrics_dedup
-// must partition by metric_type, and gen_ai views must use LIKE 'gen_ai.%'
-// (single %, not %%).
-func TestTerraformViewQueriesMatchSchemaContract(t *testing.T) {
-	text := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
-
-	// otel_spans_dedup must match schema.SpansDedupViewQuery (including start_time_unix_nano).
-	spansDedupSection := regexp.MustCompile(`(?s)resource "google_bigquery_table" "otel_spans_dedup" \{.*?query\s*=\s*<<-?EOT\n(.*?)\n\s*EOT`).FindStringSubmatch(text)
-	if spansDedupSection == nil {
-		t.Fatal("could not find otel_spans_dedup view query heredoc")
-	}
-	tfSpansDedup := strings.NewReplacer(
-		"${var.project_id}", "p",
-		"${google_bigquery_dataset.otel.dataset_id}", "d",
-		"${google_bigquery_table.otel_spans.table_id}", "otel_spans",
-	).Replace(spansDedupSection[1])
-	gotSpansDedup := strings.Join(strings.Fields(tfSpansDedup), " ")
-	wantSpansDedup := strings.Join(strings.Fields(fmt.Sprintf(schema.SpansDedupViewQuery, "p", "d", "otel_spans")), " ")
-	if gotSpansDedup != wantSpansDedup {
-		t.Errorf("otel_spans_dedup SQL in main.tf = %q, want %q", gotSpansDedup, wantSpansDedup)
-	}
-	if !strings.Contains(gotSpansDedup, "start_time_unix_nano") {
-		t.Error("otel_spans_dedup PARTITION BY must include start_time_unix_nano")
+func terraformViewSchemaContractProblems(mainTF string) []string {
+	var problems []string
+	for _, tc := range terraformDedupViewSpecs {
+		if problem := terraformViewSQLProblem(mainTF, tc); problem != "" {
+			problems = append(problems, problem)
+		}
 	}
 
-	// otel_metrics_dedup must partition by metric_type.
-	metricsDedupSection := regexp.MustCompile(`(?s)resource "google_bigquery_table" "otel_metrics_dedup" \{.*?PARTITION BY(.*?)ORDER BY`).FindStringSubmatch(text)
-	if metricsDedupSection == nil {
-		t.Fatal("could not find otel_metrics_dedup PARTITION BY clause")
+	// Verify explicit PARTITION BY keys for spans and metrics alongside full SQL parity.
+	spansDedupBlock := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_table" "otel_spans_dedup"`)
+	spansDedupSection := testsupport.FirstCapture(`(?s)PARTITION BY(.*?)ORDER BY`, spansDedupBlock)
+	if spansDedupSection == "" {
+		problems = append(problems, "could not find otel_spans_dedup PARTITION BY clause")
+	} else if !strings.Contains(spansDedupSection, "start_time_unix_nano") {
+		problems = append(problems, "otel_spans_dedup PARTITION BY must include start_time_unix_nano")
 	}
-	if !strings.Contains(metricsDedupSection[1], "metric_type") {
-		t.Error("otel_metrics_dedup PARTITION BY must include metric_type")
+
+	metricsDedupBlock := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_table" "otel_metrics_dedup"`)
+	metricsDedupSection := testsupport.FirstCapture(`(?s)PARTITION BY(.*?)ORDER BY`, metricsDedupBlock)
+	if metricsDedupSection == "" {
+		problems = append(problems, "could not find otel_metrics_dedup PARTITION BY clause")
+	} else if !strings.Contains(metricsDedupSection, "metric_type") {
+		problems = append(problems, "otel_metrics_dedup PARTITION BY must include metric_type")
 	}
 
 	// gen_ai views must use LIKE 'gen_ai.%' (single %), not 'gen_ai.%%'.
 	for _, view := range []string{"v_gen_ai_logs", "v_gen_ai_metrics"} {
-		section := regexp.MustCompile(`(?s)resource "google_bigquery_table" "` + view + `" \{.*?\n\}`).FindString(text)
+		section := regexp.MustCompile(`(?s)resource "google_bigquery_table" "` + view + `" \{.*?\n\}`).FindString(mainTF)
 		if section == "" {
-			t.Fatalf("could not find %s view in main.tf", view)
+			problems = append(problems, fmt.Sprintf("could not find %s view in main.tf", view))
+			continue
 		}
 		if strings.Contains(section, "gen_ai.%%") {
-			t.Errorf("%s must use LIKE 'gen_ai.%%' (single percent), not 'gen_ai.%%%%'", view)
+			problems = append(problems, fmt.Sprintf("%s must use LIKE 'gen_ai.%%' (single percent), not 'gen_ai.%%%%'", view))
 		}
 		if !strings.Contains(section, "gen_ai.%") {
-			t.Errorf("%s must contain LIKE 'gen_ai.%%'", view)
+			problems = append(problems, fmt.Sprintf("%s must contain LIKE 'gen_ai.%%'", view))
 		}
 	}
 
 	// v_gen_ai_spans must not have backslash-escaped error.type.
-	spansSection := regexp.MustCompile(`(?s)resource "google_bigquery_table" "v_gen_ai_spans" \{.*?\n\}`).FindString(text)
+	spansSection := regexp.MustCompile(`(?s)resource "google_bigquery_table" "v_gen_ai_spans" \{.*?\n\}`).FindString(mainTF)
 	if spansSection == "" {
-		t.Fatal("could not find v_gen_ai_spans view in main.tf")
+		problems = append(problems, "could not find v_gen_ai_spans view in main.tf")
+	} else {
+		if strings.Contains(spansSection, "\\") {
+			problems = append(problems, "v_gen_ai_spans must not backslash-escape JSON paths in heredocs")
+		}
+		if !strings.Contains(spansSection, "$.\"error.type\"") {
+			problems = append(problems, "v_gen_ai_spans must reference error.type with $.\"error.type\" (no backslash escaping in heredoc)")
+		}
 	}
-	if strings.Contains(spansSection, "\\") {
-		t.Error("v_gen_ai_spans must not backslash-escape JSON paths in heredocs")
+	return problems
+}
+
+// TestTerraformViewQueriesMatchSchemaContract asserts that all three dedup
+// views in main.tf match the schema contract (otel_spans_dedup,
+// otel_logs_dedup, and otel_metrics_dedup including ORDER BY), and that gen_ai
+// views use LIKE 'gen_ai.%' (single %, not %%).
+func TestTerraformViewQueriesMatchSchemaContract(t *testing.T) {
+	text := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
+	for _, p := range terraformViewSchemaContractProblems(text) {
+		t.Error(p)
 	}
-	if !strings.Contains(spansSection, "$.\"error.type\"") {
-		t.Error("v_gen_ai_spans must reference error.type with $.\"error.type\" (no backslash escaping in heredoc)")
+}
+
+func TestTerraformViewQueriesMatchSchemaContractRejectsMutations(t *testing.T) {
+	base := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
+	for _, tc := range []struct {
+		name     string
+		resource string
+		old      string
+		repl     string
+		wantSub  string
+	}{
+		{
+			name:     "rewrites_logs_dedup_order_by",
+			resource: "otel_logs_dedup",
+			old:      "receive_time_unix_nano DESC,\n          receive_time DESC",
+			repl:     "receive_time ASC",
+			wantSub:  "Terraform view otel_logs_dedup SQL does not match exporter view SQL",
+		},
+		{
+			name:     "rewrites_metrics_dedup_order_by",
+			resource: "otel_metrics_dedup",
+			old:      "receive_time_unix_nano DESC",
+			repl:     "receive_time ASC",
+			wantSub:  "Terraform view otel_metrics_dedup SQL does not match exporter view SQL",
+		},
+		{
+			name:     "rewrites_spans_dedup_order_by",
+			resource: "otel_spans_dedup",
+			old:      "end_time_unix_nano DESC,\n          receive_time_unix_nano DESC",
+			repl:     "receive_time ASC",
+			wantSub:  "Terraform view otel_spans_dedup SQL does not match exporter view SQL",
+		},
+		{
+			name:     "drops_logs_dedup_insert_id_null_guard",
+			resource: "otel_logs_dedup",
+			old:      "insert_id IS NULL OR ROW_NUMBER()",
+			repl:     "ROW_NUMBER()",
+			wantSub:  "Terraform view otel_logs_dedup SQL does not match exporter view SQL",
+		},
+		{
+			name:     "drops_metrics_dedup_metric_type",
+			resource: "otel_metrics_dedup",
+			old:      "metric_type,\n",
+			repl:     "",
+			wantSub:  "otel_metrics_dedup PARTITION BY must include metric_type",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := replaceTerraformViewBlock(base, tc.resource, tc.old, tc.repl)
+			if mutated == base {
+				t.Fatalf("mutation %s did not modify %s block in deploy/terraform/main.tf", tc.name, tc.resource)
+			}
+			got := terraformViewSchemaContractProblems(mutated)
+			if !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, tc.wantSub) }) {
+				t.Fatalf("terraformViewSchemaContractProblems(%s) = %v, want problem containing %q", tc.name, got, tc.wantSub)
+			}
+		})
 	}
 }
 
