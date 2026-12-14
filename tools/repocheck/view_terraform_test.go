@@ -408,31 +408,63 @@ func cqUpgradeReadmeProblems(cqReadme string) []string {
 
 				vars := map[string]string{}
 				missingVarValue := false
+				missingVarFileValue := false
+				varFileOverrodeProject := false
+				varFileOverrodeCQ := false
+				recordVar := func(assign string) {
+					k, val, hasEq := strings.Cut(assign, "=")
+					if !hasEq {
+						return
+					}
+					vars[k] = val
+					switch k {
+					case "project_id":
+						varFileOverrodeProject = false
+					case "enable_continuous_queries":
+						varFileOverrodeCQ = false
+					}
+				}
+				recordVarFile := func() {
+					if strings.TrimSpace(vars["project_id"]) != "" {
+						varFileOverrodeProject = true
+					}
+					if vars["enable_continuous_queries"] == "true" {
+						varFileOverrodeCQ = true
+					}
+					clear(vars)
+				}
 				for i := subIdx + 1; i < len(args); i++ {
 					w := args[i]
 					if w == "--" {
 						break
 					}
 					if v, ok := strings.CutPrefix(w, "-var="); ok {
-						if k, val, hasEq := strings.Cut(v, "="); hasEq {
-							vars[k] = val
-						}
+						recordVar(v)
 						continue
 					}
 					if v, ok := strings.CutPrefix(w, "--var="); ok {
-						if k, val, hasEq := strings.Cut(v, "="); hasEq {
-							vars[k] = val
-						}
+						recordVar(v)
 						continue
 					}
 					if w == "-var" || w == "--var" {
 						if i+1 < len(args) {
 							i++
-							if k, val, hasEq := strings.Cut(args[i], "="); hasEq {
-								vars[k] = val
-							}
+							recordVar(args[i])
 						} else {
 							missingVarValue = true
+						}
+						continue
+					}
+					if strings.HasPrefix(w, "-var-file=") || strings.HasPrefix(w, "--var-file=") {
+						recordVarFile()
+						continue
+					}
+					if w == "-var-file" || w == "--var-file" {
+						if i+1 < len(args) {
+							i++
+							recordVarFile()
+						} else {
+							missingVarFileValue = true
 						}
 						continue
 					}
@@ -440,11 +472,22 @@ func cqUpgradeReadmeProblems(cqReadme string) []string {
 				if missingVarValue {
 					probs = append(probs, "deploy/continuous-queries/README.md upgrade `terraform "+subcmd+"` command has dangling -var flag: "+stmt)
 				}
+				if missingVarFileValue {
+					probs = append(probs, "deploy/continuous-queries/README.md upgrade `terraform "+subcmd+"` command has dangling -var-file flag: "+stmt)
+				}
 				if strings.TrimSpace(vars["project_id"]) == "" {
-					probs = append(probs, "deploy/continuous-queries/README.md upgrade `terraform "+subcmd+"` command missing non-empty -var project_id: "+stmt)
+					suffix := ""
+					if varFileOverrodeProject {
+						suffix = " (overridden by later -var-file)"
+					}
+					probs = append(probs, "deploy/continuous-queries/README.md upgrade `terraform "+subcmd+"` command missing non-empty -var project_id"+suffix+": "+stmt)
 				}
 				if vars["enable_continuous_queries"] != "true" {
-					probs = append(probs, "deploy/continuous-queries/README.md upgrade `terraform "+subcmd+"` command missing -var enable_continuous_queries=true: "+stmt)
+					suffix := ""
+					if varFileOverrodeCQ {
+						suffix = " (overridden by later -var-file)"
+					}
+					probs = append(probs, "deploy/continuous-queries/README.md upgrade `terraform "+subcmd+"` command missing -var enable_continuous_queries=true"+suffix+": "+stmt)
 				}
 			}
 		}
@@ -458,6 +501,53 @@ func cqUpgradeReadmeProblems(cqReadme string) []string {
 	}
 	if applyBeforePlan {
 		probs = append(probs, "deploy/continuous-queries/README.md upgrade section must run `terraform plan` before `terraform apply`")
+	}
+	cancelIdx := strings.Index(upgradeSection, "bq cancel")
+	applyIdx := strings.Index(upgradeSection, "terraform -chdir=deploy/terraform apply")
+	preCancelCut := len(upgradeSection)
+	if cancelIdx >= 0 {
+		preCancelCut = cancelIdx
+	}
+	if applyIdx >= 0 && applyIdx < preCancelCut {
+		preCancelCut = applyIdx
+	}
+	beforeCancel := strings.ToLower(upgradeSection[:preCancelCut])
+	if !strings.Contains(beforeCancel, "record") {
+		probs = append(probs, "deploy/continuous-queries/README.md upgrade section must instruct recording a cutoff timestamp before cancelling jobs or running terraform apply")
+	}
+	if !strings.Contains(beforeCancel, "timestamp") {
+		probs = append(probs, "deploy/continuous-queries/README.md upgrade section must name a timestamp to record before cancelling jobs or running terraform apply")
+	}
+	if !strings.Contains(beforeCancel, "cutoff") && !strings.Contains(beforeCancel, "end timestamp") {
+		probs = append(probs, "deploy/continuous-queries/README.md upgrade section must specify a cutoff or end timestamp before cancelling jobs or running terraform apply")
+	}
+	if !strings.Contains(beforeCancel, "before cancelling") {
+		probs = append(probs, "deploy/continuous-queries/README.md upgrade section must instruct recording the timestamp before cancelling jobs")
+	}
+	if strings.Contains(strings.ToLower(upgradeSection), "bq show") || strings.Contains(upgradeSection, "statistics.endTime") {
+		bqShowWithJob := regexp.MustCompile(`(?m)\bbq\s+show\b[^` + "`" + `\n]*\s(?:-j|--job(?:=true)?)\b`)
+		if !bqShowWithJob.MatchString(upgradeSection) {
+			probs = append(probs, "deploy/continuous-queries/README.md upgrade section `bq show` command must pass -j or --job for job IDs")
+		}
+	}
+	afterCancel := upgradeSection
+	if cancelIdx >= 0 {
+		afterCancel = upgradeSection[cancelIdx:]
+	}
+	if !strings.Contains(afterCancel, "APPENDS") {
+		probs = append(probs, "deploy/continuous-queries/README.md upgrade section must document the APPENDS restart bound")
+	}
+	if !strings.Contains(afterCancel, "INTERVAL 10 MINUTE") {
+		probs = append(probs, "deploy/continuous-queries/README.md upgrade section must document the default INTERVAL 10 MINUTE lookback limit")
+	}
+	if !strings.Contains(afterCancel, "TIMESTAMP('") {
+		probs = append(probs, "deploy/continuous-queries/README.md upgrade section must document TIMESTAMP('...') for ISO-8601 restart bounds")
+	}
+	if !strings.Contains(afterCancel, "TIMESTAMP_MILLIS(") {
+		probs = append(probs, "deploy/continuous-queries/README.md upgrade section must document TIMESTAMP_MILLIS(...) for statistics.endTime epoch-millisecond bounds")
+	}
+	if !strings.Contains(afterCancel, "alert_id") {
+		probs = append(probs, "deploy/continuous-queries/README.md upgrade section must document alert_id deduplication for restart overlap")
 	}
 	return probs
 }
@@ -540,6 +630,108 @@ func TestContinuousQueriesUpgradeReadmeGuards(t *testing.T) {
 			new:     "terraform -chdir=deploy/terraform show \\\n     -var=\"project_id=my-project\"",
 			wantSub: "missing fenced `terraform -chdir=deploy/terraform apply` command",
 		},
+		{
+			name:    "apply_var_file_after_cq_rejected",
+			old:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			new:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\\n     -var-file=prod.tfvars \\",
+			wantSub: "upgrade `terraform apply` command missing -var enable_continuous_queries=true (overridden by later -var-file)",
+		},
+		{
+			name:    "apply_space_var_file_after_cq_rejected",
+			old:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			new:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\\n     -var-file prod.tfvars \\",
+			wantSub: "upgrade `terraform apply` command missing -var enable_continuous_queries=true (overridden by later -var-file)",
+		},
+		{
+			name:    "apply_double_dash_var_file_eq_after_cq_rejected",
+			old:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			new:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\\n     --var-file=prod.tfvars \\",
+			wantSub: "upgrade `terraform apply` command missing -var enable_continuous_queries=true (overridden by later -var-file)",
+		},
+		{
+			name:    "apply_double_dash_space_var_file_after_cq_rejected",
+			old:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			new:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\\n     --var-file prod.tfvars \\",
+			wantSub: "upgrade `terraform apply` command missing -var enable_continuous_queries=true (overridden by later -var-file)",
+		},
+		{
+			name:    "apply_dangling_var_file_rejected",
+			old:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\\n     -var=\"enable_alerts_dead_letter_topic=true\"",
+			new:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\\n     -var=\"enable_alerts_dead_letter_topic=true\" \\\n     -var-file",
+			wantSub: "upgrade `terraform apply` command has dangling -var-file flag",
+		},
+		{
+			name:    "apply_var_file_after_project_id_rejected",
+			old:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			new:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var-file=prod.tfvars \\\n     -var=\"enable_continuous_queries=true\" \\",
+			wantSub: "upgrade `terraform apply` command missing non-empty -var project_id (overridden by later -var-file)",
+		},
+		{
+			name:    "plan_var_file_after_cq_rejected",
+			old:     "terraform -chdir=deploy/terraform plan \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			new:     "terraform -chdir=deploy/terraform plan \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\\n     -var-file=prod.tfvars \\",
+			wantSub: "upgrade `terraform plan` command missing -var enable_continuous_queries=true (overridden by later -var-file)",
+		},
+		{
+			name:    "omits_record_verb_before_cancel",
+			old:     "Record a cutoff UTC timestamp",
+			new:     "Note a cutoff UTC timestamp",
+			wantSub: "must instruct recording a cutoff timestamp before cancelling jobs or running terraform apply",
+		},
+		{
+			name:    "omits_timestamp_noun_before_cancel",
+			old:     "Record a cutoff UTC timestamp",
+			new:     "Record a cutoff UTC marker",
+			wantSub: "must name a timestamp to record before cancelling jobs or running terraform apply",
+		},
+		{
+			name:    "omits_cutoff_or_end_noun_before_cancel",
+			old:     "Record a cutoff UTC timestamp",
+			new:     "Record a UTC timestamp",
+			wantSub: "must specify a cutoff or end timestamp before cancelling jobs or running terraform apply",
+		},
+		{
+			name:    "moves_timestamp_recording_after_cancel",
+			old:     "before cancelling the",
+			new:     "after cancelling the",
+			wantSub: "must instruct recording the timestamp before cancelling jobs",
+		},
+		{
+			name:    "drops_bq_show_job_flag",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq show --format=prettyjson <job_id>",
+			wantSub: "`bq show` command must pass -j or --job for job IDs",
+		},
+		{
+			name:    "omits_restart_appends",
+			old:     "   Because `continuous_queries_bq_cli_commands` and\n   `continuous_queries_rendered_sql` default each `APPENDS` call to\n   `CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE`, a pause longer than 10 minutes\n   between cancelling the v0.2.0 jobs and starting the replacement jobs will\n   skip spans committed while no job was publishing. If the maintenance pause\n   exceeded (or may exceed) 10 minutes, use the SQL from\n   `continuous_queries_rendered_sql` and replace\n   `CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE` in the initial `APPENDS` lower",
+			new:     "   Because `continuous_queries_bq_cli_commands` and\n   `continuous_queries_rendered_sql` default each stream call to\n   `CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE`, a pause longer than 10 minutes\n   between cancelling the v0.2.0 jobs and starting the replacement jobs will\n   skip spans committed while no job was publishing. If the maintenance pause\n   exceeded (or may exceed) 10 minutes, use the SQL from\n   `continuous_queries_rendered_sql` and replace\n   `CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE` in the initial stream lower",
+			wantSub: "must document the APPENDS restart bound",
+		},
+		{
+			name:    "omits_restart_interval_10_minute",
+			old:     "   `continuous_queries_rendered_sql` default each `APPENDS` call to\n   `CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE`, a pause longer than 10 minutes\n   between cancelling the v0.2.0 jobs and starting the replacement jobs will\n   skip spans committed while no job was publishing. If the maintenance pause\n   exceeded (or may exceed) 10 minutes, use the SQL from\n   `continuous_queries_rendered_sql` and replace\n   `CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE` in the initial `APPENDS` lower",
+			new:     "   `continuous_queries_rendered_sql` default each `APPENDS` call to\n   a 10-minute lookback, a pause longer than 10 minutes\n   between cancelling the v0.2.0 jobs and starting the replacement jobs will\n   skip spans committed while no job was publishing. If the maintenance pause\n   exceeded (or may exceed) 10 minutes, use the SQL from\n   `continuous_queries_rendered_sql` and replace\n   the default lookback in the initial `APPENDS` lower",
+			wantSub: "must document the default INTERVAL 10 MINUTE lookback limit",
+		},
+		{
+			name:    "omits_restart_iso_timestamp_helper",
+			old:     "TIMESTAMP('<recorded_timestamp>')",
+			new:     "DATETIME('<recorded_timestamp>')",
+			wantSub: "must document TIMESTAMP('...') for ISO-8601 restart bounds",
+		},
+		{
+			name:    "omits_restart_timestamp_millis_helper",
+			old:     "TIMESTAMP_MILLIS(<end_time_ms>)",
+			new:     "TIMESTAMP(<end_time_ms>)",
+			wantSub: "must document TIMESTAMP_MILLIS(...) for statistics.endTime epoch-millisecond bounds",
+		},
+		{
+			name:    "omits_restart_alert_id_dedup",
+			old:     "relying on `alert_id`",
+			new:     "relying on `span_id`",
+			wantSub: "must document alert_id deduplication for restart overlap",
+		},
 	}
 
 	for _, tc := range cases {
@@ -562,6 +754,19 @@ func TestContinuousQueriesUpgradeReadmeGuards(t *testing.T) {
 		})
 	}
 
+	t.Run("apply_var_false_after_var_file_does_not_claim_var_file_override", func(t *testing.T) {
+		mutated := strings.Replace(cqReadme,
+			"terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			"terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\\n     -var-file=prod.tfvars \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=false\" \\", 1)
+		if mutated == cqReadme {
+			t.Fatal("mutation did not change deploy/continuous-queries/README.md")
+		}
+		probs := cqUpgradeReadmeProblems(mutated)
+		if len(probs) != 1 || !strings.Contains(probs[0], "missing -var enable_continuous_queries=true:") || strings.Contains(probs[0], "overridden by later -var-file") {
+			t.Fatalf("cqUpgradeReadmeProblems() = %v, want single missing enable_continuous_queries=true error without -var-file suffix", probs)
+		}
+	})
+
 	t.Run("apply_before_plan", func(t *testing.T) {
 		mutated := strings.NewReplacer(
 			"terraform -chdir=deploy/terraform plan \\", "terraform -chdir=deploy/terraform apply \\",
@@ -582,18 +787,41 @@ func TestContinuousQueriesUpgradeReadmeGuards(t *testing.T) {
 			t.Fatalf("cqUpgradeReadmeProblems() = %v, want apply-before-plan error", probs)
 		}
 	})
+}
 
-	t.Run("accepts_single_quoted_and_space_separated_vars_and_env_prefix", func(t *testing.T) {
-		mutated := strings.Replace(cqReadme,
-			"terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
-			"TF_IN_AUTOMATION=1 terraform -chdir='deploy/terraform' apply \\\n     -var='project_id=my-project' \\\n     -var enable_continuous_queries=true \\", 1)
-		if mutated == cqReadme {
-			t.Fatal("mutation did not change deploy/continuous-queries/README.md")
-		}
-		if probs := cqUpgradeReadmeProblems(mutated); len(probs) != 0 {
-			t.Fatalf("cqUpgradeReadmeProblems() = %v, want empty for valid quoting/env prefix", probs)
-		}
-	})
+func TestContinuousQueriesUpgradeReadmeGuardsAcceptValidVariants(t *testing.T) {
+	cqReadme := testsupport.ReadRepoText(t, "deploy/continuous-queries/README.md")
+	const applyVars = "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\"
+
+	cases := []struct {
+		name        string
+		replacement string
+	}{
+		{
+			name:        "single_quoted_and_space_separated_vars_and_env_prefix",
+			replacement: "TF_IN_AUTOMATION=1 terraform -chdir='deploy/terraform' apply \\\n     -var='project_id=my-project' \\\n     -var enable_continuous_queries=true \\",
+		},
+		{
+			name:        "var_file_before_explicit_vars",
+			replacement: "terraform -chdir=deploy/terraform apply \\\n     -var-file=prod.tfvars \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+		},
+		{
+			name:        "vars_re_enabled_after_var_file",
+			replacement: "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\\n     -var-file=prod.tfvars \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := strings.Replace(cqReadme, applyVars, tc.replacement, 1)
+			if mutated == cqReadme {
+				t.Fatalf("mutation %q did not change deploy/continuous-queries/README.md", tc.name)
+			}
+			if probs := cqUpgradeReadmeProblems(mutated); len(probs) != 0 {
+				t.Fatalf("cqUpgradeReadmeProblems() for %q = %v, want empty", tc.replacement, probs)
+			}
+		})
+	}
 }
 
 func TestHasPayloadToJSONStringStruct(t *testing.T) {
