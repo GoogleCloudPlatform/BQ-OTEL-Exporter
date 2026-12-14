@@ -274,13 +274,30 @@ func (s *GCSBlobStore) WriteObject(
 	return meta.Version, err
 }
 
+// trimTrailingBaseSlash removes matching literal trailing "/" separators from
+// both u.Path and u.EscapedPath() in lockstep so percent-encoded slashes
+// ("%2F") in the endpoint base path do not desync u.Path from u.RawPath.
+func trimTrailingBaseSlash(u *url.URL) (basePath, baseEscaped string) {
+	basePath = u.Path
+	baseEscaped = u.EscapedPath()
+	for strings.HasSuffix(baseEscaped, "/") && strings.HasSuffix(basePath, "/") {
+		baseEscaped = strings.TrimSuffix(baseEscaped, "/")
+		basePath = strings.TrimSuffix(basePath, "/")
+	}
+	return basePath, baseEscaped
+}
+
+// buildGCSUploadURL builds the GCS JSON media upload URL from baseURL. It
+// parses and re-encodes valid query parameters (sorting keys via
+// url.Values.Encode, where "%20" becomes "+"; invalid pairs are dropped),
+// while GCS upload parameters (uploadType, ifGenerationMatch, name, fields)
+// override colliding keys.
 func buildGCSUploadURL(baseURL, bucket, object string) (string, error) {
 	u, err := url.Parse(baseURL)
 	if err != nil {
 		return "", err
 	}
-	basePath := strings.TrimRight(u.Path, "/")
-	baseEscaped := strings.TrimRight(u.EscapedPath(), "/")
+	basePath, baseEscaped := trimTrailingBaseSlash(u)
 	u.Path = basePath + "/upload/storage/v1/b/" + bucket + "/o"
 	u.RawPath = baseEscaped + "/upload/storage/v1/b/" + url.PathEscape(bucket) + "/o"
 
@@ -293,13 +310,16 @@ func buildGCSUploadURL(baseURL, bucket, object string) (string, error) {
 	return u.String(), nil
 }
 
+// buildGCSMetadataURL builds the GCS JSON object metadata GET URL from
+// baseURL. It parses and re-encodes valid query parameters (sorting keys via
+// url.Values.Encode, where "%20" becomes "+"; invalid pairs are dropped),
+// while the fields projection parameter overrides colliding keys.
 func buildGCSMetadataURL(baseURL, bucket, object string) (string, error) {
 	u, err := url.Parse(baseURL)
 	if err != nil {
 		return "", err
 	}
-	basePath := strings.TrimRight(u.Path, "/")
-	baseEscaped := strings.TrimRight(u.EscapedPath(), "/")
+	basePath, baseEscaped := trimTrailingBaseSlash(u)
 	u.Path = basePath + "/storage/v1/b/" + bucket + "/o/" + object
 	u.RawPath = baseEscaped + "/storage/v1/b/" + url.PathEscape(bucket) + "/o/" + url.PathEscape(object)
 
@@ -384,6 +404,9 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 	if err := json.Unmarshal(body, &meta); err != nil {
 		return ObjectMetadata{}, fmt.Errorf("decoding GCS upload response: %w", err)
 	}
+	if strings.TrimSpace(meta.Generation) == "" {
+		return ObjectMetadata{}, errors.New("decoding GCS upload response: missing generation")
+	}
 	return parseGCSObjectMetadata(meta.Generation, meta.Updated, meta.MD5Hash), nil
 }
 
@@ -426,6 +449,9 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 	}
 	if err := json.Unmarshal(body, &meta); err != nil {
 		return ObjectMetadata{}, fmt.Errorf("decoding existing GCS object metadata: %w", err)
+	}
+	if strings.TrimSpace(meta.Generation) == "" {
+		return ObjectMetadata{}, errors.New("decoding existing GCS object metadata: missing generation")
 	}
 	if meta.Size != "" {
 		gotSize, perr := strconv.ParseInt(meta.Size, 10, 64)
