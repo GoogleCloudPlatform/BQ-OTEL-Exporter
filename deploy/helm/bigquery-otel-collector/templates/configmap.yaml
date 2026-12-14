@@ -59,7 +59,7 @@ persistentQueue.mountPath is read through .Values only behind the guard below.
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ .Release.Name }}-config
+  name: {{ printf "%s-config" .Release.Name | quote }}
   namespace: {{ .Release.Namespace | quote }}
   labels:
     app.kubernetes.io/name: bigquery-otel-collector
