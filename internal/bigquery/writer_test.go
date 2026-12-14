@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"reflect"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -6999,13 +7000,14 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 		close(start)
 		assertSnapshot := func(c int64) {
 			t.Helper()
-			if s := w.LastUpdatedSchema(); s == nil {
+			wantLen := int64(iter + 1)
+			if s := w.LastUpdatedSchema(); s == nil || len(s.GetFields()) != 1 || s.GetFields()[0].GetMaxLength() != wantLen {
 				<-done
-				t.Fatalf("iter %d: UpdatedSchemaCount=%d while LastUpdatedSchema()==nil", iter, c)
+				t.Fatalf("iter %d: UpdatedSchemaCount=%d while LastUpdatedSchema()=%v, want 1 field with MaxLength=%d", iter, c, s, wantLen)
 			}
 			if d := w.LastUpdatedDescriptor(); d == nil {
 				<-done
-				t.Fatalf("iter %d: UpdatedSchemaCount=%d while LastUpdatedDescriptor()==nil", iter, c)
+				t.Fatalf("iter %d: UpdatedSchemaCount=%d while LastUpdatedDescriptor()==nil, want non-nil", iter, c)
 			}
 		}
 		deadline := time.Now().Add(5 * time.Second)
@@ -7024,6 +7026,9 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 				}
 				t.Fatalf("iter %d: observer finished without publishing positive UpdatedSchemaCount (got %d)", iter, c)
 			default:
+				if spins&63 == 63 {
+					runtime.Gosched()
+				}
 			}
 			if spins&1023 == 0 && time.Now().After(deadline) {
 				t.Fatalf("iter %d: timed out waiting for positive UpdatedSchemaCount", iter)
@@ -7040,23 +7045,28 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 	}
 	const updates = 64
 	stopReaders := make(chan struct{})
+	var readerSamples atomic.Int64
 	var readerErr atomic.Pointer[string]
 	var readerWG sync.WaitGroup
 	for range 4 {
 		readerWG.Add(1)
 		go func() {
 			defer readerWG.Done()
-			for {
+			for spins := 0; ; spins++ {
 				select {
 				case <-stopReaders:
 					return
 				default:
+					if spins&63 == 63 {
+						runtime.Gosched()
+					}
 				}
 				n := w.UpdatedSchemaNotifications()
 				c := w.UpdatedSchemaCount()
 				if n == 0 && c == 0 {
 					continue
 				}
+				readerSamples.Add(1)
 				if c < n {
 					msg := fmt.Sprintf("notifications outpaced count: notif=%d count=%d", n, c)
 					readerErr.CompareAndSwap(nil, &msg)
@@ -7065,7 +7075,7 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 				s := w.LastUpdatedSchema()
 				d := w.LastUpdatedDescriptor()
 				reqMin := max(n, c)
-				if s == nil || d == nil || len(s.GetFields()) == 0 || s.GetFields()[0].GetMaxLength() < reqMin {
+				if s == nil || d == nil || len(s.GetFields()) != 1 || s.GetFields()[0].GetMaxLength() < reqMin {
 					msg := fmt.Sprintf("inconsistent snapshot: notif=%d count=%d schema=%v desc=%v", n, c, s, d)
 					readerErr.CompareAndSwap(nil, &msg)
 					return
@@ -7076,17 +7086,43 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 
 	for v := int64(1); v <= updates; v++ {
 		w.observeUpdatedSchema(nil, schemaFor(v))
+		if v%8 == 0 {
+			runtime.Gosched()
+		}
+		// Yield at midpoint so single-core readers sample live updates.
+		if v == updates/2 {
+			deadline := time.Now().Add(5 * time.Second)
+			for spins := 0; readerSamples.Load() == 0 && readerErr.Load() == nil; spins++ {
+				if time.Now().After(deadline) {
+					break
+				}
+				runtime.Gosched()
+				if spins&63 == 63 {
+					time.Sleep(100 * time.Microsecond)
+				}
+			}
+		}
 	}
 	close(stopReaders)
 	readerWG.Wait()
 	if msg := readerErr.Load(); msg != nil {
 		t.Fatal(*msg)
 	}
+	if got := readerSamples.Load(); got == 0 {
+		t.Fatalf("Phase 2 readerSamples = %d, want > 0", got)
+	}
 	if got := w.UpdatedSchemaCount(); got != updates {
-		t.Fatalf("UpdatedSchemaCount = %d, want %d", got, updates)
+		t.Fatalf("UpdatedSchemaCount() = %d, want %d", got, updates)
 	}
 	if got := w.UpdatedSchemaNotifications(); got != updates {
-		t.Fatalf("UpdatedSchemaNotifications = %d, want %d", got, updates)
+		t.Fatalf("UpdatedSchemaNotifications() = %d, want %d", got, updates)
+	}
+	s := w.LastUpdatedSchema()
+	if s == nil || len(s.GetFields()) != 1 || s.GetFields()[0].GetMaxLength() != updates {
+		t.Fatalf("LastUpdatedSchema() = %v, want 1 field with MaxLength=%d", s, updates)
+	}
+	if d := w.LastUpdatedDescriptor(); d == nil {
+		t.Fatalf("LastUpdatedDescriptor() = nil, want non-nil")
 	}
 }
 
@@ -7821,6 +7857,8 @@ func TestNormalizeStreamCloseError(t *testing.T) {
 	customEOF := &customIsErr{target: io.EOF, inner: errors.New("underlying detail")}
 	customCanceled := &customIsErr{target: context.Canceled, inner: errors.New("underlying detail")}
 	customMissOverEOF := &customIsErr{target: otherErr, inner: io.EOF}
+	customEOFOverJoin := &customIsErr{target: io.EOF, inner: errors.Join(io.EOF, otherErr)}
+	customMissOverJoin := &customIsErr{target: errors.New("unrelated"), inner: errors.Join(io.EOF, otherErr)}
 	multiAndIs := &multiAndIsErr{errs: []error{io.EOF, otherErr}}
 
 	for _, tc := range []struct {
@@ -7837,6 +7875,9 @@ func TestNormalizeStreamCloseError(t *testing.T) {
 		{name: "custom_is_canceled_with_inner", in: fmt.Errorf("wrap: %w", customCanceled), wantErr: nil},
 		{name: "custom_is_canceled", in: &customIsErr{target: context.Canceled}, wantErr: nil},
 		{name: "custom_is_miss_over_expected_leaf_returns_nil", in: customMissOverEOF, wantErr: nil},
+		{name: "custom_is_eof_over_join_returns_nil", in: customEOFOverJoin, wantErr: nil},
+		{name: "wrapped_custom_is_eof_over_join_returns_nil", in: fmt.Errorf("close: %w", customEOFOverJoin), wantErr: nil},
+		{name: "wrapped_custom_is_miss_over_join_preserves_other_error", in: fmt.Errorf("close: %w", customMissOverJoin), wantErr: otherErr},
 		{name: "multi_and_custom_is_preserves_other_error", in: multiAndIs, wantErr: otherErr},
 		{name: "simplex_already_detached", in: detachErr, wantErr: nil},
 		{name: "wrapped_simplex_already_detached", in: fmt.Errorf("detach: %w", detachErr), wantErr: nil},
