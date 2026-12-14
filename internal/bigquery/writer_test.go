@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"reflect"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -7024,6 +7025,9 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 				}
 				t.Fatalf("iter %d: observer finished without publishing positive UpdatedSchemaCount (got %d)", iter, c)
 			default:
+				if spins&63 == 63 {
+					runtime.Gosched()
+				}
 			}
 			if spins&1023 == 0 && time.Now().After(deadline) {
 				t.Fatalf("iter %d: timed out waiting for positive UpdatedSchemaCount", iter)
@@ -7046,11 +7050,14 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 		readerWG.Add(1)
 		go func() {
 			defer readerWG.Done()
-			for {
+			for spins := 0; ; spins++ {
 				select {
 				case <-stopReaders:
 					return
 				default:
+					if spins&63 == 63 {
+						runtime.Gosched()
+					}
 				}
 				n := w.UpdatedSchemaNotifications()
 				c := w.UpdatedSchemaCount()
@@ -7821,6 +7828,8 @@ func TestNormalizeStreamCloseError(t *testing.T) {
 	customEOF := &customIsErr{target: io.EOF, inner: errors.New("underlying detail")}
 	customCanceled := &customIsErr{target: context.Canceled, inner: errors.New("underlying detail")}
 	customMissOverEOF := &customIsErr{target: otherErr, inner: io.EOF}
+	customEOFOverJoin := &customIsErr{target: io.EOF, inner: errors.Join(io.EOF, otherErr)}
+	customMissOverJoin := &customIsErr{target: errors.New("unrelated"), inner: errors.Join(io.EOF, otherErr)}
 	multiAndIs := &multiAndIsErr{errs: []error{io.EOF, otherErr}}
 
 	for _, tc := range []struct {
@@ -7837,6 +7846,9 @@ func TestNormalizeStreamCloseError(t *testing.T) {
 		{name: "custom_is_canceled_with_inner", in: fmt.Errorf("wrap: %w", customCanceled), wantErr: nil},
 		{name: "custom_is_canceled", in: &customIsErr{target: context.Canceled}, wantErr: nil},
 		{name: "custom_is_miss_over_expected_leaf_returns_nil", in: customMissOverEOF, wantErr: nil},
+		{name: "custom_is_eof_over_join_returns_nil", in: customEOFOverJoin, wantErr: nil},
+		{name: "wrapped_custom_is_eof_over_join_returns_nil", in: fmt.Errorf("close: %w", customEOFOverJoin), wantErr: nil},
+		{name: "wrapped_custom_is_miss_over_join_preserves_other_error", in: fmt.Errorf("close: %w", customMissOverJoin), wantErr: otherErr},
 		{name: "multi_and_custom_is_preserves_other_error", in: multiAndIs, wantErr: otherErr},
 		{name: "simplex_already_detached", in: detachErr, wantErr: nil},
 		{name: "wrapped_simplex_already_detached", in: fmt.Errorf("detach: %w", detachErr), wantErr: nil},
