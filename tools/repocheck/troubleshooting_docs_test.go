@@ -589,7 +589,7 @@ func tsPlaceholderEnd(s string, i int, afterPrefix bool) (int, bool) {
 		return j, true
 	}
 	switch tail[0] {
-	case ' ', '\t', ';', '|', '&', ')', ':', '.', '-', '_', ',':
+	case ' ', '\t', ';', '|', '&', ')', ':', '.', '-', '_', ',', '@':
 		return j, true
 	case '/':
 		if afterPrefix {
@@ -2151,7 +2151,7 @@ func tsMatchWithoutSentenceTrailingNarrowing(re *regexp.Regexp, lower string) bo
 
 func tsMatchWithoutSentenceSuffix(re, suffixRE *regexp.Regexp, lower string) bool {
 	for _, loc := range re.FindAllStringIndex(lower, -1) {
-		if !suffixRE.MatchString(tsClauseTail(lower[loc[1]:])) {
+		if !suffixRE.MatchString(tsClauseTail(lower, loc[1])) {
 			return true
 		}
 	}
@@ -2159,13 +2159,13 @@ func tsMatchWithoutSentenceSuffix(re, suffixRE *regexp.Regexp, lower string) boo
 }
 
 // tsClauseTail returns the remainder of the current semicolon- or
-// sentence-delimited clause starting at tail, skipping balanced parentheses and
-// inline code spans so semicolons inside parenthetical notes do not hide a
-// narrowing qualifier attached later in the clause (or right after a closing
-// parenthetical).
-func tsClauseTail(tail string) string {
-	inCode := false
+// sentence-delimited clause starting at s[start:], initializing inline-code
+// backtick parity from s[:start] so matches ending inside or right before a
+// closing backtick do not invert inCode and hide later `;` or `. ` boundaries.
+func tsClauseTail(s string, start int) string {
+	inCode := strings.Count(s[:start], "`")%2 == 1
 	depth := 0
+	tail := s[start:]
 	for i := 0; i < len(tail); i++ {
 		switch tail[i] {
 		case '`':
@@ -2193,7 +2193,7 @@ func tsClauseTail(tail string) string {
 
 func tsMatchesWithoutTrailingException(re *regexp.Regexp, lower string) bool {
 	for _, loc := range re.FindAllStringIndex(lower, -1) {
-		if !tsRetryableTrailingNarrowingRE.MatchString(tsClauseTail(lower[loc[1]:])) {
+		if !tsRetryableTrailingNarrowingRE.MatchString(tsClauseTail(lower, loc[1])) {
 			return true
 		}
 	}
@@ -3579,6 +3579,15 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 		{name: "retryable_meaning_next_sentence_if_after_recovery_passes", mutate: func(r *offloadRows) {
 			r.retryableMeaning = strings.Replace(r.retryableMeaning, "from the original telemetry source.", "from the original telemetry source. If retries remain, check IAM.", 1)
 		}},
+		{name: "retryable_meaning_next_sentence_only_if_after_backtick_clauses_passes", mutate: func(r *offloadRows) {
+			r.retryableMeaning += " Retry only if IAM changed."
+		}},
+		{name: "retryable_meaning_code_span_semicolon_before_trailing_if_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "from the original telemetry source.", "from the original telemetry source `a; b` if retries remain.", 1)
+		}},
+		{name: "retryable_meaning_code_span_semicolon_in_same_clause_before_period_passes", mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "from the original telemetry source.", "from the original telemetry source `a; b`. Retry only if IAM changed.", 1)
+		}},
 		{name: "retryable_meaning_leading_if_conditional_recovery_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
 			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records", "; if retries remain, recover incomplete records", 1)
 		}},
@@ -4646,6 +4655,54 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 			want: append([]string{`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`}, wantOtherMissing...),
 		},
 		{
+			name: "at_boundary_placeholders_preserve_conflicts_and_values",
+			doc: "```bash\n" +
+				"bq-quarantine-replay -dry-run -otlp-endpoint=<user>@<host>:4318\n" +
+				"bq-quarantine-replay -dry-run -otlp-endpoint=<sa>@<project>.iam\n" +
+				"bq-quarantine-replay -dry-run -checkpoint-file <user>@<host>.json\n" +
+				"bq-quarantine-replay -dry-run -checkpoint-file <sa-name>@<project-id>.iam.gserviceaccount.com\n" +
+				"bq-quarantine-replay -dry-run -checkpoint-file=<dir>/tmp/ckpt.json\n" +
+				"```\n",
+			want: append([]string{
+				"synthetic.md:2: bq-quarantine-replay combines -dry-run with -otlp-endpoint; the CLI rejects that pair with exit status 2",
+				"synthetic.md:3: bq-quarantine-replay combines -dry-run with -otlp-endpoint; the CLI rejects that pair with exit status 2",
+				"synthetic.md:4: bq-quarantine-replay combines -dry-run with -checkpoint-file; the CLI rejects that pair with exit status 2",
+				"synthetic.md:5: bq-quarantine-replay combines -dry-run with -checkpoint-file; the CLI rejects that pair with exit status 2",
+				"synthetic.md:6: bq-quarantine-replay combines -dry-run with -checkpoint-file; the CLI rejects that pair with exit status 2",
+			}, wantOtherMissing...),
+		},
+		{
+			name: "comment_stripper_skips_quoted_and_subst_hashes",
+			doc: "```bash\n" +
+				"echo \"foo #bar\" && bq-quarantine-replay -max-rps=200\n" +
+				"echo 'a #b' && bq-quarantine-replay -max-rps=200\n" +
+				"echo `echo a #1` && bq-quarantine-replay -max-rps=200\n" +
+				"echo $'it\\'s #b' && bq-quarantine-replay -max-rps=200\n" +
+				"echo ${X:-a #foo} && bq-quarantine-replay -max-rps=200\n" +
+				"echo \"foo #bar\" # bq-quarantine-replay -max-rps=200\n" +
+				"echo 'a #b' # bq-quarantine-replay -max-rps=200\n" +
+				"echo `echo \"#1\"` # bq-quarantine-replay -max-rps=200\n" +
+				"echo $'it\\'s #b' # bq-quarantine-replay -max-rps=200\n" +
+				"echo ${X:-#foo} # bq-quarantine-replay -max-rps=200\n" +
+				"```\n",
+			want: append([]string{
+				`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:3: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:4: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:5: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:6: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+			}, wantOtherMissing...),
+		},
+		{
+			name: "quoted_and_escaped_shell_keywords_do_not_unwrap_cli",
+			doc: "```bash\n" +
+				"\"then\" bq-quarantine-replay -max-rps=200\n" +
+				"\\then bq-quarantine-replay -max-rps=200\n" +
+				"\"{\" bq-quarantine-replay -max-rps=200\n" +
+				"```\n",
+			want: wantAllMissing,
+		},
+		{
 			name: "subshell_valid_invocation_passes",
 			doc:  "```bash\n( bq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl )\n```\n",
 			want: wantOtherMissing,
@@ -4701,6 +4758,16 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 					{text: "-dry-run"},
 				},
 			},
+			{
+				name: "at_boundary_service_account_placeholder",
+				line: "gcloud auth print-access-token --impersonate-service-account=<sa-name>@<project-id>.iam.gserviceaccount.com",
+				want: []tsShellTok{
+					{text: "gcloud"},
+					{text: "auth"},
+					{text: "print-access-token"},
+					{text: "--impersonate-service-account=<sa-name>@<project-id>.iam.gserviceaccount.com"},
+				},
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -4711,4 +4778,46 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestTroubleshootingClauseTail(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		start int
+		want  string
+	}{
+		{
+			name:  "closing_backtick_at_start_resets_inCode_before_semicolon",
+			input: "for `otel_quarantine`; rest only if",
+			start: len("for `otel_quarantine"),
+			want:  "`",
+		},
+		{
+			name:  "mid_backtick_match_closes_before_semicolon",
+			input: "noted as `raw_payload truncated to ...`); rest only if",
+			start: len("noted as `raw_payload truncated to"),
+			want:  " ...`)",
+		},
+		{
+			name:  "semicolon_inside_backticks_ignored_until_outer_semicolon",
+			input: "see `a; b`; more",
+			start: 0,
+			want:  "see `a; b`",
+		},
+		{
+			name:  "parenthetical_semicolon_ignored_until_period",
+			input: "source (note; docs) if retries remain. next",
+			start: len("source"),
+			want:  " (note; docs) if retries remain",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tsClauseTail(tc.input, tc.start)
+			if got != tc.want {
+				t.Errorf("tsClauseTail(%q, %d) = %q, want %q", tc.input, tc.start, got, tc.want)
+			}
+		})
+	}
 }
