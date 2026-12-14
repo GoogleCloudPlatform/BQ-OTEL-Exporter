@@ -3893,6 +3893,61 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 				}
 			})
 		}
+
+		falseSchemeCases := []struct {
+			name    string
+			ep      string
+			leakers []string
+		}{
+			{
+				name:    "userinfo_colon_before_https",
+				ep:      "user:pass@https://host",
+				leakers: []string{"user", "pass", "host", "https://host"},
+			},
+			{
+				name:    "token_userinfo_colon_before_https",
+				ep:      "key-AbC123:x@https://host",
+				leakers: []string{"key-abc123", "key-AbC123", "host", "https://host"},
+			},
+			{
+				name:    "userinfo_with_scheme_delimiter_before_at",
+				ep:      "alice:s3cr3t://x@host:443",
+				leakers: []string{"alice", "s3cr3t", "host"},
+			},
+			{
+				name:    "dotted_hostname_in_scheme_position",
+				ep:      "proxy.test://x",
+				leakers: []string{"proxy.test"},
+			},
+		}
+		for _, tc := range falseSchemeCases {
+			t.Run("omits_false_scheme_"+tc.name, func(t *testing.T) {
+				store, err := NewGCSBlobStore(
+					t.Context(),
+					option.WithEndpoint(tc.ep),
+					option.WithoutAuthentication(),
+				)
+				if err == nil {
+					_ = store.Close()
+					t.Fatalf("NewGCSBlobStore(%q) error = nil, want scheme error", tc.ep)
+				}
+				if store != nil {
+					_ = store.Close()
+					t.Fatalf("NewGCSBlobStore(%q) returned non-nil store on error", tc.ep)
+				}
+				if !strings.Contains(err.Error(), "scheme must be http:// or https://") {
+					t.Errorf("NewGCSBlobStore(%q) error = %q, want scheme error", tc.ep, err.Error())
+				}
+				if strings.Contains(err.Error(), "unsupported scheme") {
+					t.Errorf("NewGCSBlobStore(%q) error = %q unexpectedly echoed false scheme", tc.ep, err.Error())
+				}
+				for _, leak := range tc.leakers {
+					if strings.Contains(err.Error(), leak) {
+						t.Errorf("NewGCSBlobStore(%q) error = %q leaked %q", tc.ep, err.Error(), leak)
+					}
+				}
+			})
+		}
 	})
 
 	t.Run("redacts_endpoint_credentials_and_tokens_on_error", func(t *testing.T) {
@@ -4481,6 +4536,123 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 			assertNoURLMarkers(t, getErr)
 		})
 
+		t.Run("new_google_http_client_url_error_redacted", func(t *testing.T) {
+			origNewClient := newGoogleHTTPClient
+			newGoogleHTTPClient = func(_ context.Context, _ []string, _ ...option.ClientOption) (*http.Client, string, func(), error) {
+				rawURL := fmt.Sprintf("https://%s:%s@%s/%s?%s=%s", userMarker, passMarker, hostMarker, pathMarker, qKeyMarker, qValMarker)
+				return nil, "", nil, fmt.Errorf("client cert init: %w", &url.Error{
+					Op:  "Get",
+					URL: rawURL,
+					Err: context.DeadlineExceeded,
+				})
+			}
+			t.Cleanup(func() { newGoogleHTTPClient = origNewClient })
+
+			store, err := NewGCSBlobStore(t.Context(), option.WithoutAuthentication())
+			if store != nil {
+				_ = store.Close()
+				t.Fatal("NewGCSBlobStore() returned non-nil store on error")
+			}
+			assertNoURLMarkers(t, err)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("errors.Is(err, context.DeadlineExceeded) = false for %v", err)
+			}
+		})
+
+		t.Run("post_response_body_read_url_error_redacted", func(t *testing.T) {
+			rawURL := fmt.Sprintf("https://%s:%s@%s/%s?%s=%s", userMarker, passMarker, hostMarker, pathMarker, qKeyMarker, qValMarker)
+			client := &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if req.Method != http.MethodPost {
+						t.Fatalf("unexpected method %s", req.Method)
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Status:     "200 OK",
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body: &errReadCloser{readErr: &url.Error{
+							Op:  "Post",
+							URL: rawURL,
+							Err: context.Canceled,
+						}},
+					}, nil
+				}),
+			}
+			store, err := NewGCSBlobStore(
+				t.Context(),
+				option.WithEndpoint(endpoint),
+				option.WithHTTPClient(client),
+			)
+			if err != nil {
+				t.Fatalf("NewGCSBlobStore() error = %v", err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+
+			_, err = store.WriteObjectWithMetadata(t.Context(), bucketMarker, objectMarker, "text/plain", payload)
+			assertNoURLMarkers(t, err)
+			if !strings.Contains(err.Error(), "reading GCS upload response") {
+				t.Errorf("err = %q, want substring %q", err.Error(), "reading GCS upload response")
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("errors.Is(err, context.Canceled) = false for %v", err)
+			}
+			if code, perm := ClassifyOffloadError(err); code != "request_canceled" || perm {
+				t.Errorf("ClassifyOffloadError() = (%q, %v), want (\"request_canceled\", false)", code, perm)
+			}
+		})
+
+		t.Run("metadata_get_response_body_read_url_error_redacted", func(t *testing.T) {
+			rawURL := fmt.Sprintf("https://%s:%s@%s/%s?%s=%s", userMarker, passMarker, hostMarker, pathMarker, qKeyMarker, qValMarker)
+			client := &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					switch req.Method {
+					case http.MethodPost:
+						return &http.Response{
+							StatusCode: http.StatusPreconditionFailed,
+							Status:     "412 Precondition Failed",
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"error":{"code":412}}`)),
+						}, nil
+					case http.MethodGet:
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Status:     "200 OK",
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body: &errReadCloser{readErr: &url.Error{
+								Op:  "Get",
+								URL: rawURL,
+								Err: context.DeadlineExceeded,
+							}},
+						}, nil
+					default:
+						t.Fatalf("unexpected method %s", req.Method)
+						return nil, nil
+					}
+				}),
+			}
+			store, err := NewGCSBlobStore(
+				t.Context(),
+				option.WithEndpoint(endpoint),
+				option.WithHTTPClient(client),
+			)
+			if err != nil {
+				t.Fatalf("NewGCSBlobStore() error = %v", err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+
+			_, err = store.WriteObjectWithMetadata(t.Context(), bucketMarker, objectMarker, "text/plain", payload)
+			assertNoURLMarkers(t, err)
+			if !strings.Contains(err.Error(), "reading existing GCS object metadata") {
+				t.Errorf("err = %q, want substring %q", err.Error(), "reading existing GCS object metadata")
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("errors.Is(err, context.DeadlineExceeded) = false for %v", err)
+			}
+			if code, perm := ClassifyOffloadError(err); code != "request_canceled" || perm {
+				t.Errorf("ClassifyOffloadError() = (%q, %v), want (\"request_canceled\", false)", code, perm)
+			}
+		})
+
 		t.Run("offloader_preserves_retry_classification_without_leaking_url", func(t *testing.T) {
 			client := &http.Client{
 				Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
@@ -4518,6 +4690,142 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 		})
 	})
 }
+
+func TestRedactURLErrorEdgeCases(t *testing.T) {
+	const secretURL = "https://usr-edge:pwd-edge@host-edge.example.test/path-edge?tok=val-edge"
+	assertRedacted := func(t *testing.T, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("expected non-nil error")
+		}
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			t.Errorf("result still contains *url.Error: %v", err)
+		}
+		for _, m := range []string{"usr-edge", "pwd-edge", "host-edge", "path-edge", "val-edge", "https://"} {
+			if strings.Contains(err.Error(), m) {
+				t.Errorf("error %q leaked marker %q", err.Error(), m)
+			}
+		}
+	}
+
+	t.Run("url_error_with_nil_cause", func(t *testing.T) {
+		res := redactURLError(&url.Error{Op: "Post", URL: secretURL, Err: nil})
+		assertRedacted(t, res)
+		if res.Error() != "HTTP request failed" {
+			t.Errorf("res.Error() = %q, want %q", res.Error(), "HTTP request failed")
+		}
+	})
+
+	t.Run("typed_nil_url_error", func(t *testing.T) {
+		var typedNil *url.Error
+		res := redactURLError(typedNil)
+		assertRedacted(t, res)
+		if res.Error() != "HTTP request failed" {
+			t.Errorf("res.Error() = %q, want %q", res.Error(), "HTTP request failed")
+		}
+	})
+
+	t.Run("joined_typed_nil_url_error_only", func(t *testing.T) {
+		var typedNil *url.Error
+		res := redactURLError(errors.Join(typedNil))
+		assertRedacted(t, res)
+		if res.Error() != "HTTP request failed" {
+			t.Errorf("res.Error() = %q, want %q", res.Error(), "HTTP request failed")
+		}
+	})
+
+	t.Run("joined_typed_nil_url_error_preserves_sibling", func(t *testing.T) {
+		var typedNil *url.Error
+		res := redactURLError(errors.Join(typedNil, context.Canceled))
+		assertRedacted(t, res)
+		if !errors.Is(res, context.Canceled) {
+			t.Errorf("errors.Is(res, context.Canceled) = false for %v", res)
+		}
+	})
+
+	t.Run("custom_as_wrapper_without_unwrap", func(t *testing.T) {
+		inner := errors.New("inner-as-cause")
+		w := &urlErrorAsWrapper{
+			msg: "outer-msg-with-" + secretURL,
+			target: &url.Error{
+				Op:  "Get",
+				URL: secretURL,
+				Err: inner,
+			},
+		}
+		res := redactURLError(w)
+		assertRedacted(t, res)
+		if !errors.Is(res, inner) {
+			t.Errorf("errors.Is(res, inner) = false for %v", res)
+		}
+	})
+
+	t.Run("preserves_non_url_multi_errors_verbatim", func(t *testing.T) {
+		e1 := errors.New("e1")
+		e2 := errors.New("e2")
+		fmtMulti := fmt.Errorf("auth exchange failed (%w; %w)", e1, e2)
+		res := redactURLError(fmtMulti)
+		if !errors.Is(res, fmtMulti) || !errors.Is(res, e1) || !errors.Is(res, e2) {
+			t.Fatalf("redactURLError(fmtMulti) = %v, want verbatim %v", res, fmtMulti)
+		}
+		if res.Error() != "auth exchange failed (e1; e2)" {
+			t.Errorf("res.Error() = %q", res.Error())
+		}
+
+		concreteMulti := &customMultiError{
+			msg:  "concrete multi wrapper",
+			errs: []error{e1, e2},
+		}
+		resConcrete := redactURLError(concreteMulti)
+		var gotConcrete *customMultiError
+		if !errors.As(resConcrete, &gotConcrete) || gotConcrete != concreteMulti {
+			t.Errorf("errors.As(resConcrete, &gotConcrete) failed: got %v", resConcrete)
+		}
+		if resConcrete.Error() != "concrete multi wrapper" {
+			t.Errorf("resConcrete.Error() = %q, want %q", resConcrete.Error(), "concrete multi wrapper")
+		}
+
+		zeroChild := &customMultiError{msg: "summary with 0 children"}
+		resZero := redactURLError(zeroChild)
+		var gotZero *customMultiError
+		if !errors.As(resZero, &gotZero) || gotZero != zeroChild {
+			t.Fatalf("errors.As(resZero, &gotZero) failed: got %v", resZero)
+		}
+		if resZero.Error() != "summary with 0 children" {
+			t.Errorf("resZero.Error() = %q, want %q", resZero.Error(), "summary with 0 children")
+		}
+	})
+}
+
+type errReadCloser struct {
+	readErr error
+}
+
+func (e *errReadCloser) Read([]byte) (int, error) { return 0, e.readErr }
+func (e *errReadCloser) Close() error             { return nil }
+
+type urlErrorAsWrapper struct {
+	msg    string
+	target *url.Error
+}
+
+func (w *urlErrorAsWrapper) Error() string { return w.msg }
+func (w *urlErrorAsWrapper) As(target any) bool {
+	if ptr, ok := target.(**url.Error); ok {
+		*ptr = w.target
+		return true
+	}
+	return false
+}
+
+type customMultiError struct {
+	msg  string
+	errs []error
+}
+
+func (e *customMultiError) Error() string   { return e.msg }
+func (e *customMultiError) Unwrap() []error { return e.errs }
 
 type fakeOffloadNetError struct {
 	msg       string

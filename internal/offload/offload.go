@@ -246,6 +246,17 @@ func hasEndpointScheme(endpoint string) bool {
 	return !strings.ContainsAny(endpoint[:schemeIdx], "/?#")
 }
 
+func redactedScheme(base, parsedScheme string) string {
+	scheme := strings.ToLower(parsedScheme)
+	if scheme == "" || len(scheme) > 16 || strings.Contains(scheme, ".") {
+		return ""
+	}
+	if !strings.HasPrefix(strings.ToLower(base), scheme+"://") {
+		return ""
+	}
+	return scheme
+}
+
 // NewGCSBlobStore creates a GCSBlobStore configured with the provided client
 // options.
 func NewGCSBlobStore(ctx context.Context, opts ...option.ClientOption) (*GCSBlobStore, error) {
@@ -277,19 +288,25 @@ func NewGCSBlobStore(ctx context.Context, opts ...option.ClientOption) (*GCSBlob
 		if cleanup != nil {
 			cleanup()
 		}
-		return nil, fmt.Errorf(
-			"invalid GCS endpoint: unsupported scheme %q (scheme must be http:// or https://)",
-			strings.ToLower(parsed.Scheme),
-		)
+		if scheme := redactedScheme(base, parsed.Scheme); scheme != "" {
+			return nil, fmt.Errorf(
+				"invalid GCS endpoint: unsupported scheme %q (scheme must be http:// or https://)",
+				scheme,
+			)
+		}
+		return nil, errors.New("invalid GCS endpoint: scheme must be http:// or https://")
 	}
 	if parsed.Hostname() == "" {
 		if cleanup != nil {
 			cleanup()
 		}
-		return nil, fmt.Errorf(
-			"invalid GCS endpoint: empty host for scheme %q",
-			strings.ToLower(parsed.Scheme),
-		)
+		if scheme := redactedScheme(base, parsed.Scheme); scheme != "" {
+			return nil, fmt.Errorf(
+				"invalid GCS endpoint: empty host for scheme %q",
+				scheme,
+			)
+		}
+		return nil, errors.New("invalid GCS endpoint: empty host")
 	}
 	return &GCSBlobStore{
 		client:  client,
@@ -386,12 +403,18 @@ func readAndCloseGCSResponseBody(body io.ReadCloser) ([]byte, bool, error) {
 	return buf, truncated, err
 }
 
-// redactURLError strips *url.Error wrappers so request URLs (userinfo, host,
-// custom base paths, and query parameters) do not leak into error strings,
-// while preserving the underlying cause for cancellation, timeout, net.Error,
-// and retry classification.
+// redactURLError strips *url.Error wrappers (which embed the request URL,
+// including path, query, and userinfo) while preserving underlying causes.
+// Callers should note that non-*url.Error wrappers or underlying causes
+// (such as DNS, dial, or x509 errors) can still carry network details if
+// present in the cause itself, and errors.As(..., &netErr) only matches when
+// the preserved underlying cause implements net.Error.
 func redactURLError(err error) error {
 	for err != nil {
+		var urlErr *url.Error
+		if !errors.As(err, &urlErr) {
+			return err
+		}
 		if multi, ok := err.(interface{ Unwrap() []error }); ok {
 			parts := multi.Unwrap()
 			redacted := make([]error, 0, len(parts))
@@ -404,10 +427,6 @@ func redactURLError(err error) error {
 				return errors.New("HTTP request failed")
 			}
 			return errors.Join(redacted...)
-		}
-		var urlErr *url.Error
-		if !errors.As(err, &urlErr) {
-			return err
 		}
 		if urlErr == nil {
 			return errors.New("HTTP request failed")
