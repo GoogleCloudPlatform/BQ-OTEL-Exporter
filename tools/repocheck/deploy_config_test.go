@@ -2612,8 +2612,10 @@ func TestHelmTemplatesRenderWithMissingOrNullValueBlocks(t *testing.T) {
 		{name: "persistentQueue.serviceName null with persistentQueue enabled", edits: []helmValuesEdit{helmSet(nil, "persistentQueue", "serviceName"), helmSet(true, "persistentQueue", "enabled")}, kind: "StatefulSet", fileStorage: true},
 		{name: "receivers omitted falls back to default OTLP ports", edits: []helmValuesEdit{helmDrop("receivers")}, kind: "Deployment"},
 		{name: "receivers null falls back to default OTLP ports", edits: []helmValuesEdit{helmSet(nil, "receivers")}, kind: "Deployment"},
+		{name: "receivers null with persistentQueue enabled falls back to default OTLP ports", edits: []helmValuesEdit{helmSet(nil, "receivers"), helmSet(true, "persistentQueue", "enabled")}, kind: "StatefulSet", fileStorage: true},
 		{name: "receivers.grpc and receivers.http null fall back to default OTLP ports", edits: []helmValuesEdit{helmSet(nil, "receivers", "grpc"), helmSet(nil, "receivers", "http")}, kind: "Deployment"},
 		{name: "receivers.grpc and receivers.http empty maps fall back to default OTLP ports", edits: []helmValuesEdit{helmSet(map[string]any{}, "receivers", "grpc"), helmSet(map[string]any{}, "receivers", "http")}, kind: "Deployment"},
+		{name: "receivers.grpc and receivers.http empty maps with persistentQueue enabled fall back to default OTLP ports", edits: []helmValuesEdit{helmSet(map[string]any{}, "receivers", "grpc"), helmSet(map[string]any{}, "receivers", "http"), helmSet(true, "persistentQueue", "enabled")}, kind: "StatefulSet", fileStorage: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			values := helmValues(t, nil)
@@ -2631,9 +2633,50 @@ func TestHelmTemplatesRenderWithMissingOrNullValueBlocks(t *testing.T) {
 				}
 				rendered[tmpl] = out
 			}
-			if got := testsupport.ParseYAMLMap(t, "deployment.yaml", rendered["deployment.yaml"])["kind"]; got != tc.kind {
+			deployDoc := testsupport.ParseYAMLMap(t, "deployment.yaml", rendered["deployment.yaml"])
+			if got := deployDoc["kind"]; got != tc.kind {
 				t.Errorf("deployment.yaml kind = %v, want %s", got, tc.kind)
 			}
+			containers, _ := testsupport.YAMLPath(deployDoc, "spec", "template", "spec", "containers").([]any)
+			if len(containers) != 1 {
+				t.Fatalf("deployment.yaml containers = %d, want 1", len(containers))
+			}
+			cPorts, _ := testsupport.YAMLPath(containers[0], "ports").([]any)
+			for _, want := range []struct {
+				name string
+				port int
+			}{
+				{name: "otlp-grpc", port: 4317},
+				{name: "otlp-http", port: 4318},
+			} {
+				if mp, ok := findPortEntry(cPorts, want.name); !ok || mp["containerPort"] != want.port {
+					t.Errorf("deployment.yaml containerPort %s = %v (found=%v), want %d", want.name, mp, ok, want.port)
+				}
+			}
+
+			svcDocs := parseMultiDocYAML(t, tc.name+" service.yaml", rendered["service.yaml"])
+			wantSvcs := 1
+			if tc.kind == "StatefulSet" {
+				wantSvcs = 2
+			}
+			if len(svcDocs) != wantSvcs {
+				t.Fatalf("service.yaml rendered %d Services, want %d", len(svcDocs), wantSvcs)
+			}
+			for svcIdx, svcDoc := range svcDocs {
+				sPorts, _ := testsupport.YAMLPath(svcDoc, "spec", "ports").([]any)
+				for _, want := range []struct {
+					name string
+					port int
+				}{
+					{name: "otlp-grpc", port: 4317},
+					{name: "otlp-http", port: 4318},
+				} {
+					if mp, ok := findPortEntry(sPorts, want.name); !ok || mp["port"] != want.port || mp["targetPort"] != want.name {
+						t.Errorf("Service[%d] port %s = %v (found=%v), want port=%d targetPort=%s", svcIdx, want.name, mp, ok, want.port, want.name)
+					}
+				}
+			}
+
 			if tc.hpaKind == "" {
 				if got := strings.TrimSpace(rendered["hpa.yaml"]); got != "" {
 					t.Errorf("hpa.yaml rendered with autoscaling off:\n%s", got)
@@ -2642,6 +2685,12 @@ func TestHelmTemplatesRenderWithMissingOrNullValueBlocks(t *testing.T) {
 				t.Errorf("hpa.yaml scaleTargetRef.kind = %v, want %s", got, tc.hpaKind)
 			}
 			doc := helmCollectorConfigFromManifest(t, rendered["configmap.yaml"])
+			if got := testsupport.YAMLPath(doc, "receivers", "otlp", "protocols", "grpc", "endpoint"); got != "0.0.0.0:4317" {
+				t.Errorf("configmap.yaml grpc endpoint = %v, want 0.0.0.0:4317", got)
+			}
+			if got := testsupport.YAMLPath(doc, "receivers", "otlp", "protocols", "http", "endpoint"); got != "0.0.0.0:4318" {
+				t.Errorf("configmap.yaml http endpoint = %v, want 0.0.0.0:4318", got)
+			}
 			if got := testsupport.YAMLPath(doc, "exporters", "bigquery", "sending_queue", "storage") == "file_storage"; got != tc.fileStorage {
 				t.Errorf("sending_queue.storage is file_storage = %v, want %v", got, tc.fileStorage)
 			}
@@ -3871,6 +3920,110 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			}
 		}
 
+		// Live `helm upgrade` of an existing legacy digit-leading or
+		// >54-char StatefulSet release preserves spec.serviceName via
+		// `lookup` without hitting the fallback DNS-1035 guard.
+		long55Release := strings.Repeat("a", 55)
+		for _, legacyRel := range []string{"1-prod", long55Release} {
+			relLookup := func(apiVersion, kind, namespace, name string) map[string]any {
+				if apiVersion == "apps/v1" && kind == "StatefulSet" && namespace == "observability" && name == legacyRel {
+					return map[string]any{
+						"spec": map[string]any{"serviceName": legacyRel},
+					}
+				}
+				return nil
+			}
+			for _, unpinned := range []helmValuesEdit{
+				helmSet("", "persistentQueue", "serviceName"),
+				helmSet(nil, "persistentQueue", "serviceName"),
+				helmDrop("persistentQueue", "serviceName"),
+			} {
+				vals := helmValues(t, map[string]any{"persistentQueue": map[string]any{"enabled": true}})
+				unpinned(t, vals)
+				stsRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, legacyRel, "deployment.yaml", vals, relLookup)
+				if err != nil {
+					t.Fatalf("live lookup upgrade for %q failed: %v", legacyRel, err)
+				}
+				stsDoc := testsupport.ParseYAMLMap(t, legacyRel+" lookup deployment.yaml", stsRaw)
+				if got := testsupport.YAMLPath(stsDoc, "spec", "serviceName"); got != legacyRel {
+					t.Errorf("live lookup upgrade for %q spec.serviceName = %v, want %q", legacyRel, got, legacyRel)
+				}
+				svcRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, legacyRel, "service.yaml", vals, relLookup)
+				if err != nil {
+					t.Fatalf("live lookup upgrade service.yaml for %q failed: %v", legacyRel, err)
+				}
+				svcs := parseMultiDocYAML(t, legacyRel+" lookup service.yaml", svcRaw)
+				if len(svcs) != 1 {
+					t.Errorf("live lookup upgrade service.yaml for %q rendered %d Services, want 1", legacyRel, len(svcs))
+				}
+			}
+		}
+
+		// Fresh installs and offline `helm template` renders (empty
+		// lookup) must reject unpinned releases whose
+		// `<release>-headless` Service name is not a valid DNS-1035
+		// label (digit-leading, uppercase, or >54 chars -> >63 chars),
+		// while accepting the 54-char boundary (63-char
+		// `<release>-headless`) and explicit DNS-1035 overrides on
+		// digit-leading releases.
+		for _, badDefaultRel := range []string{"1-prod", "123", "1e3", "My-Prod", long55Release} {
+			for _, unpinned := range []helmValuesEdit{
+				helmSet("", "persistentQueue", "serviceName"),
+				helmSet(nil, "persistentQueue", "serviceName"),
+				helmDrop("persistentQueue", "serviceName"),
+			} {
+				vals := helmValues(t, map[string]any{"persistentQueue": map[string]any{"enabled": true}})
+				unpinned(t, vals)
+				for _, tmpl := range []string{"deployment.yaml", "service.yaml"} {
+					_, err := renderHelmTemplateWithReleaseAndLookupErr(t, badDefaultRel, tmpl, vals, nil)
+					if err == nil || !strings.Contains(err.Error(), "valid DNS-1035 label") {
+						t.Errorf("negative control failed: %s for unpinned release %q returned %v, want DNS-1035 error", tmpl, badDefaultRel, err)
+					} else if !strings.Contains(err.Error(), "pin persistentQueue.serviceName=") || !strings.Contains(err.Error(), "54 characters") {
+						t.Errorf("%s error for unpinned release %q = %v, want offline upgrade pin and fresh-install DNS-1035/54-char guidance", tmpl, badDefaultRel, err)
+					}
+				}
+			}
+		}
+		boundary54Rel := strings.Repeat("a", 54)
+		boundary54Vals := helmValues(t, map[string]any{"persistentQueue": map[string]any{"enabled": true, "serviceName": ""}})
+		b54StsRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, boundary54Rel, "deployment.yaml", boundary54Vals, nil)
+		if err != nil {
+			t.Fatalf("rendering deployment.yaml for 54-char release boundary: %v", err)
+		}
+		if got := testsupport.YAMLPath(testsupport.ParseYAMLMap(t, "54-char deployment.yaml", b54StsRaw), "spec", "serviceName"); got != boundary54Rel+"-headless" {
+			t.Errorf("54-char release spec.serviceName = %v, want %q", got, boundary54Rel+"-headless")
+		}
+		b54SvcRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, boundary54Rel, "service.yaml", boundary54Vals, nil)
+		if err != nil {
+			t.Fatalf("rendering service.yaml for 54-char release boundary: %v", err)
+		}
+		b54Svcs := parseMultiDocYAML(t, "54-char service.yaml", b54SvcRaw)
+		if len(b54Svcs) != 2 || testsupport.YAMLPath(b54Svcs[1], "metadata", "name") != boundary54Rel+"-headless" {
+			t.Errorf("54-char release service.yaml = %v, want 2 Services with headless name %q", b54Svcs, boundary54Rel+"-headless")
+		}
+
+		explicitHeadlessOnDigit := helmValues(t, map[string]any{
+			"persistentQueue": map[string]any{
+				"enabled":     true,
+				"serviceName": "my-headless",
+			},
+		})
+		expDigitStsRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, "1-prod", "deployment.yaml", explicitHeadlessOnDigit, nil)
+		if err != nil {
+			t.Fatalf("rendering deployment.yaml for 1-prod with explicit DNS-1035 serviceName: %v", err)
+		}
+		if got := testsupport.YAMLPath(testsupport.ParseYAMLMap(t, "1-prod explicit deployment.yaml", expDigitStsRaw), "spec", "serviceName"); got != "my-headless" {
+			t.Errorf("1-prod explicit spec.serviceName = %v, want my-headless", got)
+		}
+		expDigitSvcRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, "1-prod", "service.yaml", explicitHeadlessOnDigit, nil)
+		if err != nil {
+			t.Fatalf("rendering service.yaml for 1-prod with explicit DNS-1035 serviceName: %v", err)
+		}
+		expDigitSvcs := parseMultiDocYAML(t, "1-prod explicit service.yaml", expDigitSvcRaw)
+		if len(expDigitSvcs) != 2 || testsupport.YAMLPath(expDigitSvcs[1], "metadata", "name") != "my-headless" {
+			t.Errorf("1-prod explicit service.yaml = %v, want 2 Services with headless name my-headless", expDigitSvcs)
+		}
+
 		// Legacy digit-leading release names pinned equal to .Release.Name (DNS-1123)
 		// skip creating a new headless Service and stay upgradable, while any
 		// differing headless Service name still requires DNS-1035.
@@ -3920,9 +4073,10 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			t.Errorf("negative control failed: -bad release with matching pin returned %v, want DNS-1123 error", err)
 		}
 
-		// Numeric and scientific-notation release names pinned to themselves must
-		// render as quoted YAML strings (not integers or floats like 123 or 1000)
-		// across StatefulSet, Service, ConfigMap, HPA, PVC, and ServiceAccount.
+		// Numeric and scientific-notation release names pinned to
+		// themselves must render as quoted YAML strings (not integers
+		// or floats like 123 or 1000) across StatefulSet, Deployment,
+		// Service, ConfigMap, HPA, PVC, and ServiceAccount.
 		for _, numRelease := range []string{"123", "1e3"} {
 			numPinValues := helmValues(t, map[string]any{
 				"persistentQueue": map[string]any{
@@ -3936,6 +4090,10 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			stsRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, numRelease, "deployment.yaml", numPinValues, nil)
 			if err != nil {
 				t.Fatalf("rendering deployment.yaml for release %q: %v", numRelease, err)
+			}
+			wantConfigName := numRelease + "-config"
+			if !strings.Contains(stsRaw, fmt.Sprintf("name: %q", wantConfigName)) {
+				t.Errorf("release %q StatefulSet deployment.yaml did not quote configMap volume name %q:\n%s", numRelease, wantConfigName, stsRaw)
 			}
 			stsDoc := testsupport.ParseYAMLMap(t, numRelease+" deployment.yaml", stsRaw)
 			for _, check := range []struct {
@@ -3951,6 +4109,10 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 				if s, ok := check.val.(string); !ok || s != numRelease {
 					t.Errorf("release %q %s = %T(%v), want string(%q)", numRelease, check.label, check.val, check.val, numRelease)
 				}
+			}
+			stsVols, _ := testsupport.YAMLPath(stsDoc, "spec", "template", "spec", "volumes").([]any)
+			if cfgVol, ok := findPortEntry(stsVols, "config"); !ok || testsupport.YAMLPath(cfgVol, "configMap", "name") != wantConfigName {
+				t.Errorf("release %q StatefulSet config volume = %v (found=%v), want configMap.name=%q", numRelease, cfgVol, ok, wantConfigName)
 			}
 
 			svcRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, numRelease, "service.yaml", numPinValues, nil)
@@ -3978,7 +4140,13 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			if err != nil {
 				t.Fatalf("rendering configmap.yaml for release %q: %v", numRelease, err)
 			}
+			if !strings.Contains(cmRaw, fmt.Sprintf("name: %q", wantConfigName)) {
+				t.Errorf("release %q configmap.yaml did not quote metadata.name %q:\n%s", numRelease, wantConfigName, cmRaw)
+			}
 			cmDoc := testsupport.ParseYAMLMap(t, numRelease+" configmap.yaml", cmRaw)
+			if got := testsupport.YAMLPath(cmDoc, "metadata", "name"); got != wantConfigName {
+				t.Errorf("release %q ConfigMap metadata.name = %T(%v), want string(%q)", numRelease, got, got, wantConfigName)
+			}
 			if got := testsupport.YAMLPath(cmDoc, "metadata", "labels", "app.kubernetes.io/instance"); got != numRelease {
 				t.Errorf("release %q ConfigMap instance label = %T(%v), want string(%q)", numRelease, got, got, numRelease)
 			}
@@ -4006,9 +4174,34 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			if err != nil {
 				t.Fatalf("rendering pvc.yaml for release %q: %v", numRelease, err)
 			}
+			wantQueueName := numRelease + "-queue"
+			if !strings.Contains(pvcRaw, fmt.Sprintf("name: %q", wantQueueName)) {
+				t.Errorf("release %q pvc.yaml did not quote metadata.name %q:\n%s", numRelease, wantQueueName, pvcRaw)
+			}
 			pvcDoc := testsupport.ParseYAMLMap(t, numRelease+" pvc.yaml", pvcRaw)
+			if got := testsupport.YAMLPath(pvcDoc, "metadata", "name"); got != wantQueueName {
+				t.Errorf("release %q PVC metadata.name = %T(%v), want string(%q)", numRelease, got, got, wantQueueName)
+			}
 			if got := testsupport.YAMLPath(pvcDoc, "metadata", "labels", "app.kubernetes.io/instance"); got != numRelease {
 				t.Errorf("release %q PVC instance label = %T(%v), want string(%q)", numRelease, got, got, numRelease)
+			}
+			pvcDeployRaw, err := renderHelmTemplateWithReleaseAndLookupErr(t, numRelease, "deployment.yaml", pvcValues, nil)
+			if err != nil {
+				t.Fatalf("rendering persistence deployment.yaml for release %q: %v", numRelease, err)
+			}
+			if !strings.Contains(pvcDeployRaw, fmt.Sprintf("name: %q", wantConfigName)) {
+				t.Errorf("release %q persistence deployment.yaml did not quote configMap volume name %q:\n%s", numRelease, wantConfigName, pvcDeployRaw)
+			}
+			if !strings.Contains(pvcDeployRaw, fmt.Sprintf("claimName: %q", wantQueueName)) {
+				t.Errorf("release %q persistence deployment.yaml did not quote PVC claimName %q:\n%s", numRelease, wantQueueName, pvcDeployRaw)
+			}
+			pvcDeployDoc := testsupport.ParseYAMLMap(t, numRelease+" persistence deployment.yaml", pvcDeployRaw)
+			pvcVols, _ := testsupport.YAMLPath(pvcDeployDoc, "spec", "template", "spec", "volumes").([]any)
+			if cfgVol, ok := findPortEntry(pvcVols, "config"); !ok || testsupport.YAMLPath(cfgVol, "configMap", "name") != wantConfigName {
+				t.Errorf("release %q Deployment config volume = %v (found=%v), want configMap.name=%q", numRelease, cfgVol, ok, wantConfigName)
+			}
+			if qVol, ok := findPortEntry(pvcVols, "file-storage"); !ok || testsupport.YAMLPath(qVol, "persistentVolumeClaim", "claimName") != wantQueueName {
+				t.Errorf("release %q Deployment file-storage volume = %v (found=%v), want claimName=%q", numRelease, qVol, ok, wantQueueName)
 			}
 
 			saValues := helmValues(t, map[string]any{"serviceAccount": map[string]any{"create": true}})
@@ -4266,26 +4459,46 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			"DNS-1123",
 			"DNS-1035",
 			"1-prod",
+			"54 characters",
+			"fresh installs",
+			"offline upgrades",
 			"distinct from `<release>`",
 			"Leaving `persistentQueue.serviceName` empty on a digit-leading release",
+			"--set-string persistentQueue.serviceName=<release>",
+			"persistentQueue.serviceName: \"<release>\"",
 		} {
 			if !strings.Contains(readme, want) {
 				t.Errorf("deploy/README.md is missing required operator guidance %q", want)
 			}
 		}
-		serviceMonitorSnippet := regexp.MustCompile("(?s)```yaml\\r?\\n\\s*apiVersion: monitoring\\.coreos\\.com/v1\\r?\\n\\s*kind: ServiceMonitor\\r?\\n.*?app\\.kubernetes\\.io/component: collector\\r?\\n.*?endpoints:\\r?\\n\\s*- port: metrics\\r?\\n\\s*```")
+		for _, forbid := range []string{
+			"skips that explicit-name check and still renders",
+			"--set persistentQueue.serviceName=<release>",
+			"persistentQueue.serviceName: <release>",
+		} {
+			if strings.Contains(readme, forbid) {
+				t.Errorf("deploy/README.md still contains stale or unquoted snippet %q", forbid)
+			}
+		}
+		if unquotedYAML := regexp.MustCompile(`(?m)^\s*(?:name|app\.kubernetes\.io/instance|serviceName):\s*<release>(?:[[:space:]#]|$)`); unquotedYAML.MatchString(readme) {
+			t.Errorf("deploy/README.md contains unquoted YAML <release> placeholder: %q", unquotedYAML.FindString(readme))
+		}
+		serviceMonitorSnippet := regexp.MustCompile("(?s)```yaml\\r?\\n\\s*apiVersion: monitoring\\.coreos\\.com/v1\\r?\\n\\s*kind: ServiceMonitor\\r?\\n\\s*metadata:\\r?\\n\\s*name: \"<release>\"\\r?\\n.*?app\\.kubernetes\\.io/instance: \"<release>\"\\r?\\n\\s*app\\.kubernetes\\.io/component: collector\\r?\\n.*?endpoints:\\r?\\n\\s*- port: metrics\\r?\\n\\s*```")
 		if !serviceMonitorSnippet.MatchString(readme) {
-			t.Error("deploy/README.md is missing the fenced YAML ServiceMonitor example selecting app.kubernetes.io/component: collector and endpoints[].port: metrics")
+			t.Error("deploy/README.md is missing the fenced YAML ServiceMonitor example quoting \"<release>\" and selecting app.kubernetes.io/component: collector and endpoints[].port: metrics")
 		}
 		valuesYAML := testsupport.ReadRepoText(t, helmChartDir+"/values.yaml")
-		for _, want := range []string{"Flux", "HelmRelease", "Argo CD", "DNS-1123", "DNS-1035", `distinct from "<release>"`, "digit-leading release"} {
+		for _, want := range []string{"Flux", "HelmRelease", "Argo CD", "DNS-1123", "DNS-1035", `distinct from "<release>"`, "digit-leading release", "54 characters", "fresh installs", "1-prod"} {
 			if !strings.Contains(valuesYAML, want) {
 				t.Errorf("%s/values.yaml is missing %q in persistentQueue.serviceName guidance", helmChartDir, want)
 			}
 		}
-		gitOpsSnippet := regexp.MustCompile("(?m)^\\s*```yaml\\r?\\n\\s*persistentQueue:\\r?\\n\\s*enabled: true\\r?\\n\\s*serviceName: <release>[^\\n]*\\r?\\n\\s*```$")
+		if strings.Contains(valuesYAML, "skips that check and still renders") {
+			t.Errorf("%s/values.yaml still contains stale guidance claiming digit-leading empty serviceName renders -headless", helmChartDir)
+		}
+		gitOpsSnippet := regexp.MustCompile("(?m)^\\s*```yaml\\r?\\n\\s*persistentQueue:\\r?\\n\\s*enabled: true\\r?\\n\\s*serviceName: \"<release>\"[^\\n]*\\r?\\n\\s*```$")
 		if !gitOpsSnippet.MatchString(readme) {
-			t.Error("deploy/README.md is missing the fenced YAML values snippet for GitOps persistentQueue.serviceName: <release>")
+			t.Error("deploy/README.md is missing the fenced YAML values snippet for GitOps persistentQueue.serviceName: \"<release>\"")
 		}
 		for _, stale := range []string{
 			"ServiceMonitor` / `PodMonitoring`",
@@ -4411,8 +4624,8 @@ func TestHelmServiceNameMonitorPortAndLiteralNil(t *testing.T) {
 					{name: "otlp-http", port: wantHTTP},
 					{name: "health", port: wantHealth},
 				} {
-					if mp, ok := findPortEntry(sPorts, want.name); !ok || mp["port"] != want.port {
-						t.Errorf("%s: Service[%d] port %s = %v (found=%v), want %d", label, svcIdx, want.name, mp, ok, want.port)
+					if mp, ok := findPortEntry(sPorts, want.name); !ok || mp["port"] != want.port || mp["targetPort"] != want.name {
+						t.Errorf("%s: Service[%d] port %s = %v (found=%v), want port=%d targetPort=%s", label, svcIdx, want.name, mp, ok, want.port, want.name)
 					}
 				}
 			}
@@ -4810,6 +5023,10 @@ func TestHelmCLITemplateValidation(t *testing.T) {
 			}
 			for _, doc := range parseMultiDocYAML(t, numRelease+" helm template", numStdout) {
 				switch doc["kind"] {
+				case "ConfigMap":
+					if got := testsupport.YAMLPath(doc, "metadata", "name"); got != numRelease+"-config" {
+						t.Errorf("release %q ConfigMap metadata.name = %T(%v), want string(%q)", numRelease, got, got, numRelease+"-config")
+					}
 				case "StatefulSet":
 					for _, field := range []struct {
 						label string
@@ -4822,6 +5039,10 @@ func TestHelmCLITemplateValidation(t *testing.T) {
 						if s, ok := field.val.(string); !ok || s != numRelease {
 							t.Errorf("release %q StatefulSet %s = %T(%v), want string(%q)", numRelease, field.label, field.val, field.val, numRelease)
 						}
+					}
+					vols, _ := testsupport.YAMLPath(doc, "spec", "template", "spec", "volumes").([]any)
+					if cfgVol, ok := findPortEntry(vols, "config"); !ok || testsupport.YAMLPath(cfgVol, "configMap", "name") != numRelease+"-config" {
+						t.Errorf("release %q StatefulSet config volume = %v (found=%v), want configMap.name=%q", numRelease, cfgVol, ok, numRelease+"-config")
 					}
 				case "Service":
 					for _, field := range []struct {
@@ -4836,6 +5057,15 @@ func TestHelmCLITemplateValidation(t *testing.T) {
 						}
 					}
 				}
+			}
+		}
+
+		for _, unpinnedBadRel := range []string{"1-prod", "123", "1e3"} {
+			badDefaultOut, badDefaultErr, err := runHelm("template", unpinnedBadRel, chartPath,
+				"--set", "persistentQueue.enabled=true",
+			)
+			if err == nil || !strings.Contains(badDefaultErr, "valid DNS-1035 label") {
+				t.Errorf("helm template %q unpinned persistentQueue.enabled=true returned err=%v stdout=%s stderr=%s, want DNS-1035 error", unpinnedBadRel, err, badDefaultOut, badDefaultErr)
 			}
 		}
 

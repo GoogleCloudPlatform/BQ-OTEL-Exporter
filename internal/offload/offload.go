@@ -236,25 +236,50 @@ type GCSBlobStore struct {
 	cleanup func()
 }
 
+var newGoogleHTTPClient = googlehttp.NewClient
+
 // NewGCSBlobStore creates a GCSBlobStore configured with the provided client
 // options.
 func NewGCSBlobStore(ctx context.Context, opts ...option.ClientOption) (*GCSBlobStore, error) {
 	allOpts := make([]option.ClientOption, 0, len(opts)+1)
 	allOpts = append(allOpts, internaloption.WithDefaultEndpointTemplate(defaultGCSEndpointTemplate))
 	allOpts = append(allOpts, opts...)
-	client, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{gcsReadWriteScope}, allOpts...)
+	client, endpoint, cleanup, err := newGoogleHTTPClient(ctx, []string{gcsReadWriteScope}, allOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("creating GCS HTTP client: %w", err)
 	}
-	base := strings.TrimRight(endpoint, "/")
+	base := endpoint
 	if base == "" {
 		base = defaultGCSEndpoint
-	} else if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+	} else if !strings.Contains(base, "://") {
 		base = "https://" + base
+	}
+	// Validate after normalizing scheme-less endpoints so host:port values
+	// like "storage.googleapis.com:443" are not misparsed as a URL scheme.
+	// Omit raw input and *url.Error so credentials or query tokens in
+	// custom endpoints are never echoed in construction errors.
+	parsed, err := url.Parse(base)
+	if err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, errors.New("parsing GCS endpoint: malformed endpoint URL")
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, errors.New("invalid GCS endpoint: scheme must be http:// or https://")
+	}
+	if parsed.Hostname() == "" {
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, errors.New("invalid GCS endpoint: empty host")
 	}
 	return &GCSBlobStore{
 		client:  client,
-		baseURL: base,
+		baseURL: parsed.String(),
 		cleanup: cleanup,
 	}, nil
 }
@@ -404,10 +429,11 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 	if err := json.Unmarshal(body, &meta); err != nil {
 		return ObjectMetadata{}, fmt.Errorf("decoding GCS upload response: %w", err)
 	}
-	if strings.TrimSpace(meta.Generation) == "" {
+	gen := strings.TrimSpace(meta.Generation)
+	if gen == "" {
 		return ObjectMetadata{}, errors.New("decoding GCS upload response: missing generation")
 	}
-	return parseGCSObjectMetadata(meta.Generation, meta.Updated, meta.MD5Hash), nil
+	return parseGCSObjectMetadata(gen, meta.Updated, meta.MD5Hash), nil
 }
 
 func (s *GCSBlobStore) fetchExistingMetadata(
@@ -450,7 +476,8 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 	if err := json.Unmarshal(body, &meta); err != nil {
 		return ObjectMetadata{}, fmt.Errorf("decoding existing GCS object metadata: %w", err)
 	}
-	if strings.TrimSpace(meta.Generation) == "" {
+	gen := strings.TrimSpace(meta.Generation)
+	if gen == "" {
 		return ObjectMetadata{}, errors.New("decoding existing GCS object metadata: missing generation")
 	}
 	if meta.Size != "" {
@@ -470,7 +497,7 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 		return ObjectMetadata{}, fmt.Errorf("%w: existing=%q requested=%q",
 			errObjectContentTypeMismatch, meta.ContentType, wantContentType)
 	}
-	parsed := parseGCSObjectMetadata(meta.Generation, meta.Updated, meta.MD5Hash)
+	parsed := parseGCSObjectMetadata(gen, meta.Updated, meta.MD5Hash)
 	if parsed.MD5Hex != "" && wantMD5Hex != "" && parsed.MD5Hex != wantMD5Hex {
 		return ObjectMetadata{}, &ObjectMD5MismatchError{
 			Object:   object,
@@ -482,7 +509,7 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 }
 
 func parseGCSObjectMetadata(generation, updated, md5HashB64 string) ObjectMetadata {
-	out := ObjectMetadata{Version: generation}
+	out := ObjectMetadata{Version: strings.TrimSpace(generation)}
 	if updated != "" {
 		if ts, err := time.Parse(time.RFC3339Nano, updated); err == nil {
 			if micros := ts.UnixMicro(); micros > 0 {

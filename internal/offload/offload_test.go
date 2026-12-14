@@ -3342,6 +3342,53 @@ func TestBuildGCSURLs(t *testing.T) {
 			t.Errorf("upload uploadType = %q, want media", got)
 		}
 	})
+
+	t.Run("preserves_trailing_slash_in_query_value", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+
+		store, err := NewGCSBlobStore(
+			t.Context(),
+			option.WithEndpoint("https://gcs-proxy.test/proxy//?trace=tenant/"),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		uploadStr, err := buildGCSUploadURL(store.baseURL, bucket, object)
+		if err != nil {
+			t.Fatalf("buildGCSUploadURL(%q) error = %v", store.baseURL, err)
+		}
+		uploadURL, err := url.Parse(uploadStr)
+		if err != nil {
+			t.Fatalf("url.Parse(upload %q) error = %v", uploadStr, err)
+		}
+		if got, want := uploadURL.EscapedPath(), "/proxy/upload/storage/v1/b/"+bucket+"/o"; got != want {
+			t.Errorf("upload EscapedPath = %q, want %q", got, want)
+		}
+		if got := uploadURL.Query().Get("trace"); got != "tenant/" {
+			t.Errorf("upload trace = %q, want %q", got, "tenant/")
+		}
+
+		metaStr, err := buildGCSMetadataURL(store.baseURL, bucket, object)
+		if err != nil {
+			t.Fatalf("buildGCSMetadataURL(%q) error = %v", store.baseURL, err)
+		}
+		metaURL, err := url.Parse(metaStr)
+		if err != nil {
+			t.Fatalf("url.Parse(meta %q) error = %v", metaStr, err)
+		}
+		wantMetaEscaped := "/proxy/storage/v1/b/" + bucket + "/o/otel-offload%2Fspans%2F2026-10-11%2Fabc%2Fdef"
+		if metaURL.EscapedPath() != wantMetaEscaped {
+			t.Errorf("meta EscapedPath = %q, want %q", metaURL.EscapedPath(), wantMetaEscaped)
+		}
+		if got := metaURL.Query().Get("trace"); got != "tenant/" {
+			t.Errorf("meta trace = %q, want %q", got, "tenant/")
+		}
+	})
 }
 
 func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
@@ -3390,7 +3437,7 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 
 		store, err := NewGCSBlobStore(
 			t.Context(),
-			option.WithEndpoint(srv.URL+"/proxy/?trace=1"),
+			option.WithEndpoint(srv.URL+"/proxy//?trace=tenant/"),
 			option.WithoutAuthentication(),
 		)
 		if err != nil {
@@ -3412,11 +3459,11 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 		snapMetaFields := gotMetaFields
 		mu.Unlock()
 
-		if snapUploadPath != "/proxy/upload/storage/v1/b/"+bucket+"/o" || snapUploadTrace != "1" || snapUploadFields != gcsObjectMetadataFields {
+		if snapUploadPath != "/proxy/upload/storage/v1/b/"+bucket+"/o" || snapUploadTrace != "tenant/" || snapUploadFields != gcsObjectMetadataFields {
 			t.Errorf("upload request = (%q, trace=%q, fields=%q)", snapUploadPath, snapUploadTrace, snapUploadFields)
 		}
 		wantEscaped := "/proxy/storage/v1/b/" + bucket + "/o/otel-offload%2Fspans%2F2026-10-11%2Fabc%2Fdef"
-		if snapMetaPath != "/proxy/storage/v1/b/"+bucket+"/o/"+objectPath || snapMetaEscapedPath != wantEscaped || snapMetaTrace != "1" || snapMetaFields != gcsObjectMetadataFields {
+		if snapMetaPath != "/proxy/storage/v1/b/"+bucket+"/o/"+objectPath || snapMetaEscapedPath != wantEscaped || snapMetaTrace != "tenant/" || snapMetaFields != gcsObjectMetadataFields {
 			t.Errorf("meta GET = (path=%q, escaped=%q, trace=%q, fields=%q)", snapMetaPath, snapMetaEscapedPath, snapMetaTrace, snapMetaFields)
 		}
 		if meta.Version != "888" || meta.MD5Hex != wantMD5Hex {
@@ -3622,5 +3669,458 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 		if attempts.Load() != 2 {
 			t.Errorf("upload attempts = %d, want 2", attempts.Load())
 		}
+	})
+
+	t.Run("upload_200_padded_generation", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"generation":" 123 ","md5Hash":"`+wantMD5B64+`"}`)
+		}))
+		defer srv.Close()
+
+		store, err := NewGCSBlobStore(
+			t.Context(),
+			option.WithEndpoint(srv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		meta, err := store.WriteObjectWithMetadata(t.Context(), bucket, objectPath, "text/plain", payload)
+		if err != nil {
+			t.Fatalf("WriteObjectWithMetadata() error = %v", err)
+		}
+		if meta.Version != "123" || meta.MD5Hex != wantMD5Hex {
+			t.Errorf("meta = %+v, want Version=%q MD5Hex=%s", meta, "123", wantMD5Hex)
+		}
+	})
+
+	t.Run("meta_412_get_padded_generation", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodPost:
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_, _ = io.WriteString(w, `{"error":{"code":412}}`)
+			case http.MethodGet:
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"generation":  " 123 ",
+					"size":        fmt.Sprintf("%d", len(payload)),
+					"contentType": "text/plain",
+					"md5Hash":     wantMD5B64,
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		store, err := NewGCSBlobStore(
+			t.Context(),
+			option.WithEndpoint(srv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		meta, err := store.WriteObjectWithMetadata(t.Context(), bucket, objectPath, "text/plain", payload)
+		if err != nil {
+			t.Fatalf("WriteObjectWithMetadata() error = %v", err)
+		}
+		if meta.Version != "123" || meta.MD5Hex != wantMD5Hex {
+			t.Errorf("meta = %+v, want Version=%q MD5Hex=%s", meta, "123", wantMD5Hex)
+		}
+	})
+
+	t.Run("rejects_hostless_endpoints_and_cleans_up", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+
+		cases := []struct {
+			name     string
+			endpoint string
+		}{
+			{name: "single_slash", endpoint: "/"},
+			{name: "triple_slash", endpoint: "///"},
+			{name: "https_scheme_only", endpoint: "https://"},
+			{name: "http_scheme_only", endpoint: "http://"},
+			{name: "uppercase_https_scheme_only", endpoint: "HTTPS://"},
+			{name: "uppercase_http_scheme_only", endpoint: "HTTP://"},
+			{name: "https_port_only", endpoint: "https://:443"},
+			{name: "uppercase_http_port_only", endpoint: "HTTP://:443"},
+			{name: "mixed_case_https_port_only", endpoint: "HttpS://:443"},
+			{name: "port_only", endpoint: ":443"},
+			{name: "userinfo_only", endpoint: "https://user@"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				origNewClient := newGoogleHTTPClient
+				var cleanupCalls atomic.Int32
+				newGoogleHTTPClient = func(ctx context.Context, scopes []string, opts ...option.ClientOption) (*http.Client, string, func(), error) {
+					client, ep, cleanup, err := origNewClient(ctx, scopes, opts...)
+					if err != nil {
+						return client, ep, cleanup, err
+					}
+					return client, ep, func() {
+						cleanupCalls.Add(1)
+						cleanup()
+					}, nil
+				}
+				t.Cleanup(func() { newGoogleHTTPClient = origNewClient })
+
+				store, err := NewGCSBlobStore(
+					t.Context(),
+					option.WithEndpoint(tc.endpoint),
+					option.WithoutAuthentication(),
+				)
+				if err == nil {
+					_ = store.Close()
+					t.Fatalf("NewGCSBlobStore(%q) error = nil, want empty host error", tc.endpoint)
+				}
+				if store != nil {
+					_ = store.Close()
+					t.Fatalf("NewGCSBlobStore(%q) returned non-nil store on error", tc.endpoint)
+				}
+				if !strings.Contains(err.Error(), "empty host") {
+					t.Errorf("NewGCSBlobStore(%q) error = %q, want substring %q", tc.endpoint, err.Error(), "empty host")
+				}
+				if strings.Contains(err.Error(), tc.endpoint) {
+					t.Errorf("NewGCSBlobStore(%q) error = %q, must not echo raw endpoint", tc.endpoint, err.Error())
+				}
+				if got := cleanupCalls.Load(); got != 1 {
+					t.Errorf("NewGCSBlobStore(%q) cleanup calls = %d, want 1", tc.endpoint, got)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects_non_http_schemes_and_cleans_up", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+
+		cases := []struct {
+			name     string
+			endpoint string
+		}{
+			{name: "ftp_scheme", endpoint: "ftp://proxy.test"},
+			{name: "uppercase_ftp_scheme", endpoint: "FTP://proxy.test"},
+			{name: "gs_scheme", endpoint: "gs://my-bucket"},
+			{name: "ftp_with_secret_and_token", endpoint: "ftp://user:s3cr3t@proxy.test?token=tok123"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				origNewClient := newGoogleHTTPClient
+				var cleanupCalls atomic.Int32
+				newGoogleHTTPClient = func(ctx context.Context, scopes []string, opts ...option.ClientOption) (*http.Client, string, func(), error) {
+					client, ep, cleanup, err := origNewClient(ctx, scopes, opts...)
+					if err != nil {
+						return client, ep, cleanup, err
+					}
+					return client, ep, func() {
+						cleanupCalls.Add(1)
+						cleanup()
+					}, nil
+				}
+				t.Cleanup(func() { newGoogleHTTPClient = origNewClient })
+
+				store, err := NewGCSBlobStore(
+					t.Context(),
+					option.WithEndpoint(tc.endpoint),
+					option.WithoutAuthentication(),
+				)
+				if err == nil {
+					_ = store.Close()
+					t.Fatalf("NewGCSBlobStore(%q) error = nil, want scheme error", tc.endpoint)
+				}
+				if store != nil {
+					_ = store.Close()
+					t.Fatalf("NewGCSBlobStore(%q) returned non-nil store on error", tc.endpoint)
+				}
+				if !strings.Contains(err.Error(), "scheme must be http:// or https://") {
+					t.Errorf("NewGCSBlobStore(%q) error = %q, want scheme error", tc.endpoint, err.Error())
+				}
+				for _, secret := range []string{"s3cr3t", "tok123", "user", tc.endpoint} {
+					if strings.Contains(err.Error(), secret) {
+						t.Errorf("NewGCSBlobStore(%q) error = %q leaked %q", tc.endpoint, err.Error(), secret)
+					}
+				}
+				if got := cleanupCalls.Load(); got != 1 {
+					t.Errorf("NewGCSBlobStore(%q) cleanup calls = %d, want 1", tc.endpoint, got)
+				}
+			})
+		}
+	})
+
+	t.Run("redacts_endpoint_credentials_and_tokens_on_error", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+
+		cases := []struct {
+			name     string
+			endpoint string
+			wantSub  string
+		}{
+			{
+				name:     "empty_host_with_userinfo_and_token",
+				endpoint: "https://user:s3cr3t@/?token=tok123",
+				wantSub:  "empty host",
+			},
+			{
+				name:     "uppercase_empty_host_with_userinfo_and_token",
+				endpoint: "HTTPS://user:s3cr3t@:443?token=tok123",
+				wantSub:  "empty host",
+			},
+			{
+				name:     "malformed_port_with_userinfo_and_token",
+				endpoint: "https://user:s3cr3t@:bad?token=tok123",
+				wantSub:  "parsing GCS endpoint",
+			},
+			{
+				name:     "control_char_with_userinfo_and_token",
+				endpoint: "https://user:s3cr3t@bad\x7fhost?token=tok123",
+				wantSub:  "parsing GCS endpoint",
+			},
+			{
+				name:     "missing_scheme_separator_with_userinfo_and_token",
+				endpoint: "://user:s3cr3t@proxy.test?token=tok123",
+				wantSub:  "parsing GCS endpoint",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				origNewClient := newGoogleHTTPClient
+				var cleanupCalls atomic.Int32
+				newGoogleHTTPClient = func(ctx context.Context, scopes []string, opts ...option.ClientOption) (*http.Client, string, func(), error) {
+					client, ep, cleanup, err := origNewClient(ctx, scopes, opts...)
+					if err != nil {
+						return client, ep, cleanup, err
+					}
+					return client, ep, func() {
+						cleanupCalls.Add(1)
+						cleanup()
+					}, nil
+				}
+				t.Cleanup(func() { newGoogleHTTPClient = origNewClient })
+
+				store, err := NewGCSBlobStore(
+					t.Context(),
+					option.WithEndpoint(tc.endpoint),
+					option.WithoutAuthentication(),
+				)
+				if err == nil {
+					_ = store.Close()
+					t.Fatalf("NewGCSBlobStore(%q) error = nil, want %q", tc.endpoint, tc.wantSub)
+				}
+				if store != nil {
+					_ = store.Close()
+					t.Fatalf("NewGCSBlobStore(%q) returned non-nil store on error", tc.endpoint)
+				}
+				if got := err.Error(); !strings.Contains(got, tc.wantSub) {
+					t.Errorf("NewGCSBlobStore(%q) error = %q, want substring %q", tc.endpoint, got, tc.wantSub)
+				}
+				for _, secret := range []string{"s3cr3t", "tok123", "user", tc.endpoint} {
+					if got := err.Error(); strings.Contains(got, secret) {
+						t.Errorf("NewGCSBlobStore(%q) error = %q leaked %q", tc.endpoint, got, secret)
+					}
+				}
+				if got := cleanupCalls.Load(); got != 1 {
+					t.Errorf("NewGCSBlobStore(%q) cleanup calls = %d, want 1", tc.endpoint, got)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects_unparseable_endpoint_and_cleans_up", func(t *testing.T) {
+		origNewClient := newGoogleHTTPClient
+		var cleanupCalls atomic.Int32
+		newGoogleHTTPClient = func(_ context.Context, _ []string, _ ...option.ClientOption) (*http.Client, string, func(), error) {
+			return &http.Client{}, "https://user:s3cr3t@[::1?token=tok123", func() {
+				cleanupCalls.Add(1)
+			}, nil
+		}
+		t.Cleanup(func() { newGoogleHTTPClient = origNewClient })
+
+		store, err := NewGCSBlobStore(t.Context(), option.WithoutAuthentication())
+		if err == nil {
+			_ = store.Close()
+			t.Fatal("NewGCSBlobStore() error = nil, want parse error")
+		}
+		if store != nil {
+			_ = store.Close()
+			t.Fatal("NewGCSBlobStore() returned non-nil store on error")
+		}
+		if !strings.Contains(err.Error(), "parsing GCS endpoint") {
+			t.Errorf("NewGCSBlobStore() error = %q, want substring %q", err.Error(), "parsing GCS endpoint")
+		}
+		for _, secret := range []string{"s3cr3t", "tok123", "user", "[::1"} {
+			if got := err.Error(); strings.Contains(got, secret) {
+				t.Errorf("NewGCSBlobStore() error = %q leaked %q", got, secret)
+			}
+		}
+		if got := cleanupCalls.Load(); got != 1 {
+			t.Errorf("cleanup calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("normalizes_case_insensitive_http_and_https_schemes", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+
+		cases := []struct {
+			name     string
+			endpoint string
+			wantBase string
+		}{
+			{
+				name:     "uppercase_https",
+				endpoint: "HTTPS://proxy.test",
+				wantBase: "https://proxy.test",
+			},
+			{
+				name:     "uppercase_http",
+				endpoint: "HTTP://127.0.0.1:4443",
+				wantBase: "http://127.0.0.1:4443",
+			},
+			{
+				name:     "mixed_case_https_with_encoded_slash_and_query",
+				endpoint: "HttpS://gcs-proxy.test/proxy%2F/?trace=tenant/",
+				wantBase: "https://gcs-proxy.test/proxy%2F/?trace=tenant/",
+			},
+			{
+				name:     "mixed_case_http_with_path",
+				endpoint: "Http://localhost:4443/prefix",
+				wantBase: "http://localhost:4443/prefix",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				store, err := NewGCSBlobStore(
+					t.Context(),
+					option.WithEndpoint(tc.endpoint),
+					option.WithoutAuthentication(),
+				)
+				if err != nil {
+					t.Fatalf("NewGCSBlobStore(%q) error = %v", tc.endpoint, err)
+				}
+				t.Cleanup(func() { _ = store.Close() })
+				if got := store.baseURL; got != tc.wantBase {
+					t.Errorf("NewGCSBlobStore(%q) baseURL = %q, want %q", tc.endpoint, got, tc.wantBase)
+				}
+			})
+		}
+
+		t.Run("uppercase_http_endpoint_routes_upload", func(t *testing.T) {
+			var gotHost string
+			var gotPath string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotHost = r.Host
+				gotPath = r.URL.Path
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"generation":"42","md5Hash":"`+wantMD5B64+`"}`)
+			}))
+			defer srv.Close()
+
+			upperEndpoint := "HTTP://" + strings.TrimPrefix(srv.URL, "http://")
+			store, err := NewGCSBlobStore(
+				t.Context(),
+				option.WithEndpoint(upperEndpoint),
+				option.WithoutAuthentication(),
+			)
+			if err != nil {
+				t.Fatalf("NewGCSBlobStore(%q) error = %v", upperEndpoint, err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			if got := store.baseURL; got != srv.URL {
+				t.Fatalf("store.baseURL = %q, want %q", got, srv.URL)
+			}
+
+			meta, err := store.WriteObjectWithMetadata(t.Context(), bucket, objectPath, "text/plain", payload)
+			if err != nil {
+				t.Fatalf("WriteObjectWithMetadata() error = %v", err)
+			}
+			if got := meta.Version; got != "42" {
+				t.Errorf("meta.Version = %q, want 42", got)
+			}
+			if wantHost := strings.TrimPrefix(srv.URL, "http://"); gotHost != wantHost {
+				t.Errorf("request Host = %q, want %q", gotHost, wantHost)
+			}
+			if wantPath := "/upload/storage/v1/b/" + bucket + "/o"; gotPath != wantPath {
+				t.Errorf("request Path = %q, want %q", gotPath, wantPath)
+			}
+		})
+	})
+
+	t.Run("accepts_schemeless_host_port_endpoints", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+
+		cases := []struct {
+			name     string
+			endpoint string
+			wantBase string
+		}{
+			{
+				name:     "storage_host_port",
+				endpoint: "storage.googleapis.com:443",
+				wantBase: "https://storage.googleapis.com:443",
+			},
+			{
+				name:     "loopback_ipv4_port",
+				endpoint: "127.0.0.1:4443",
+				wantBase: "https://127.0.0.1:4443",
+			},
+			{
+				name:     "loopback_ipv6_port",
+				endpoint: "[::1]:4443",
+				wantBase: "https://[::1]:4443",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				store, err := NewGCSBlobStore(
+					t.Context(),
+					option.WithEndpoint(tc.endpoint),
+					option.WithoutAuthentication(),
+				)
+				if err != nil {
+					t.Fatalf("NewGCSBlobStore(%q) error = %v", tc.endpoint, err)
+				}
+				t.Cleanup(func() { _ = store.Close() })
+				if got := store.baseURL; got != tc.wantBase {
+					t.Errorf("NewGCSBlobStore(%q) baseURL = %q, want %q", tc.endpoint, got, tc.wantBase)
+				}
+			})
+		}
+
+		t.Run("raw_schemeless_client_endpoint", func(t *testing.T) {
+			origNewClient := newGoogleHTTPClient
+			newGoogleHTTPClient = func(_ context.Context, _ []string, _ ...option.ClientOption) (*http.Client, string, func(), error) {
+				return &http.Client{}, "storage.googleapis.com:443", func() {}, nil
+			}
+			t.Cleanup(func() { newGoogleHTTPClient = origNewClient })
+
+			store, err := NewGCSBlobStore(t.Context(), option.WithoutAuthentication())
+			if err != nil {
+				t.Fatalf("NewGCSBlobStore() error = %v", err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			const wantBase = "https://storage.googleapis.com:443"
+			if store.baseURL != wantBase {
+				t.Errorf("baseURL = %q, want %q", store.baseURL, wantBase)
+			}
+		})
 	})
 }
