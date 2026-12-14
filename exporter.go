@@ -1152,6 +1152,10 @@ func (e *signalExporter) activeQuarantine() rowAppender {
 	return q
 }
 
+func (e *signalExporter) quarantineEnabled() bool {
+	return e.cfg != nil && e.cfg.Quarantine.Enabled
+}
+
 func (e *signalExporter) shutdown(ctx context.Context) error {
 	return e.shutdownStatus(ctx, true)
 }
@@ -1650,6 +1654,65 @@ func (e *signalExporter) writeQuarantine(
 			append(diag.Fields(e.quarantineTableID(), opID), zap.Int("rows", unbuilt))...)
 	}
 	e.quarantineRowsWith(ctx, q, rows, opID)
+}
+
+// quarantineOrRecordDetached writes rejected, dropped, and service-errored
+// records when a quarantine writer is active, or accounts for them as dropped
+// without building payloads when opt-in quarantine was enabled and detached.
+func (e *signalExporter) quarantineOrRecordDetached(
+	ctx context.Context,
+	rejects []transform.Rejection,
+	drops []transform.QuarantineEntry,
+	rowToRecord []int,
+	rowErrors []transform.QuarantineEntry,
+	opID string,
+	buildRows func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row,
+) {
+	if len(rejects) == 0 && len(drops) == 0 && len(rowErrors) == 0 {
+		return
+	}
+	q := e.activeQuarantine()
+	if q == nil {
+		if e.quarantineEnabled() {
+			entries := quarantineEntries(rejects, drops, rowToRecord, rowErrors)
+			e.recordDetachedQuarantineEntries(ctx, entries, opID)
+		}
+		return
+	}
+	entries := quarantineEntries(rejects, drops, rowToRecord, rowErrors)
+	qCtx, cancel := e.quarantineContext(ctx)
+	defer cancel()
+	qOpts := e.opts
+	qOpts.Context = qCtx
+	e.writeQuarantine(qCtx, q, entries, buildRows(entries, qOpts), opID)
+}
+
+// recordDetachedQuarantineEntries accounts for quarantine entries that cannot
+// be written because opt-in quarantine was enabled but its writer has already
+// been detached during shutdown. It increments quarantine_failed_rows and logs
+// a warning without building or offloading quarantine payloads.
+func (e *signalExporter) recordDetachedQuarantineEntries(ctx context.Context, entries []transform.QuarantineEntry, opID string) {
+	if len(entries) == 0 {
+		return
+	}
+	signal := e.signalName()
+	counts := make(map[string]int, len(entries))
+	for _, entry := range entries {
+		counts[quarantineReasonLabel(entry.Reason)]++
+	}
+	reasons := slices.Sorted(maps.Keys(counts))
+	for _, reason := range reasons {
+		e.tel.RecordQuarantineFailed(ctx, signal, reason, counts[reason])
+	}
+	e.logger.Warn("quarantine append failed; unacknowledged quarantine rows are dropped",
+		append(diag.Fields(e.quarantineTableID(), opID),
+			zap.Int("rows", len(entries)),
+			zap.Int("acknowledged", 0),
+			zap.Int("row_errors", 0),
+			zap.String("error_code", bqi.LabelShutdown),
+			zap.String("class", bqi.Retryable.String()),
+			zap.Strings("reasons", reasons),
+		)...)
 }
 
 // quarantineReasonLabel is the reason label quarantineRowReason gives the
