@@ -11,6 +11,7 @@ import (
 	"math"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 )
 
@@ -3402,4 +3404,97 @@ func TestQuarantineRowsSkipsPayloadOffloaderOnPermanentOffloadFailure(t *testing
 			t.Errorf("rows[2] (ReasonRowError) expected offloaded payload_ref")
 		}
 	})
+}
+
+func TestDefaultLogIdentityAttributeListsCloneIsolation(t *testing.T) {
+	wantInsert := []string{"logging.googleapis.com/insertId", "gcp.insert.id", "gcp.insert_id", "log.record.uid"}
+	gotInsert := DefaultInsertIDAttributes()
+	if !slices.Equal(gotInsert, wantInsert) {
+		t.Fatalf("DefaultInsertIDAttributes() = %v, want %v", gotInsert, wantInsert)
+	}
+	gotInsert[0] = "mutated.insert_id"
+	if again := DefaultInsertIDAttributes(); !slices.Equal(again, wantInsert) {
+		t.Fatalf("mutating DefaultInsertIDAttributes() result affected future call: %v", again)
+	}
+
+	wantLogName := []string{"gcp.log_name", "logging.googleapis.com/logName", "log.iostream"}
+	gotLogName := DefaultLogNameAttributes()
+	if !slices.Equal(gotLogName, wantLogName) {
+		t.Fatalf("DefaultLogNameAttributes() = %v, want %v", gotLogName, wantLogName)
+	}
+	gotLogName[0] = "mutated.log_name"
+	if again := DefaultLogNameAttributes(); !slices.Equal(again, wantLogName) {
+		t.Fatalf("mutating DefaultLogNameAttributes() result affected future call: %v", again)
+	}
+}
+
+func TestLogRedactionEventNameAndSeverityTextReachInsertIDAndQuarantine(t *testing.T) {
+	const secret = "sk-live-secret-9988"
+	rd, err := redact.New(redact.Config{
+		BlockedValuePatterns: []string{`sk-live-[a-z0-9-]+`},
+		RedactLogBody:        false,
+	})
+	if err != nil {
+		t.Fatalf("redact.New: %v", err)
+	}
+
+	makeLogs := func(eventName, sevText string) plog.Logs {
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", "checkout")
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		lr.SetEventName(eventName)
+		lr.SetSeverityText(sevText)
+		lr.Body().SetStr("plain body")
+		return ld
+	}
+
+	raw := makeLogs("login."+secret, "ERR "+secret)
+	alreadyMasked := makeLogs("login."+redact.DefaultMaskReplacement, "ERR "+redact.DefaultMaskReplacement)
+
+	opts := testOpts()
+	opts.Redactor = rd
+	rows, rejects := LogRows(raw, opts)
+	if len(rejects) != 0 || len(rows) != 1 {
+		t.Fatalf("LogRows rows=%d rejects=%+v, want 1 row and 0 rejects", len(rows), rejects)
+	}
+	if got := rows[0]["event_name"]; got != "login."+redact.DefaultMaskReplacement {
+		t.Errorf("row event_name = %v, want redacted", got)
+	}
+	if got := rows[0]["severity_text"]; got != "ERR "+redact.DefaultMaskReplacement {
+		t.Errorf("row severity_text = %v, want redacted", got)
+	}
+
+	noRedactOpts := testOpts()
+	maskedRows, _ := LogRows(alreadyMasked, noRedactOpts)
+	unredactedRows, _ := LogRows(raw, noRedactOpts)
+	if rows[0]["insert_id"] != maskedRows[0]["insert_id"] {
+		t.Errorf("redacted insert_id = %v, want %v (matching pre-masked input)",
+			rows[0]["insert_id"], maskedRows[0]["insert_id"])
+	}
+	if rows[0]["insert_id"] == unredactedRows[0]["insert_id"] {
+		t.Errorf("redacted insert_id %v matched cleartext insert_id", rows[0]["insert_id"])
+	}
+
+	resolved := ResolveLogInsertIDs(raw, opts)
+	if len(resolved) != 1 || resolved[0] != rows[0]["insert_id"] {
+		t.Errorf("ResolveLogInsertIDs = %v, want [%v]", resolved, rows[0]["insert_id"])
+	}
+
+	qRows := LogQuarantineRows(raw, []QuarantineEntry{{
+		Rejection: Rejection{Index: 0, Reason: ReasonRowError},
+		Detail:    "row_error",
+	}}, opts)
+	if len(qRows) != 1 {
+		t.Fatalf("LogQuarantineRows = %d, want 1", len(qRows))
+	}
+	payload, _ := qRows[0]["raw_payload"].(string)
+	if strings.Contains(payload, secret) {
+		t.Fatalf("quarantine raw_payload leaked secret: %s", payload)
+	}
+	if !strings.Contains(payload, "login."+redact.DefaultMaskReplacement) ||
+		!strings.Contains(payload, "ERR "+redact.DefaultMaskReplacement) {
+		t.Fatalf("quarantine raw_payload missing masked event_name/severity_text: %s", payload)
+	}
 }

@@ -118,6 +118,11 @@ type Config struct {
 	// configuration can warn once per key. Shallow copies of Config share
 	// this pointer and its sync.Once. It is not a configuration key.
 	deprecations *configDeprecations `mapstructure:"-"`
+
+	// redactionFallbackWarn deduplicates fallback identity warnings across
+	// logs exporters or shallow Config copies sharing this block. It is not
+	// a configuration key.
+	redactionFallbackWarn *redactionFallbackWarnState `mapstructure:"-"`
 }
 
 // SearchIndexConfig configures the single create-only BigQuery search index

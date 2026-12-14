@@ -1669,6 +1669,217 @@ func TestTracesScrubSpanNameStatusMessageAndEventName(t *testing.T) {
 		if allocs != 0 {
 			t.Fatalf("allocs = %v, want 0", allocs)
 		}
+
+		var c counts
+		if allocs := testing.AllocsPerRun(100, func() {
+			if out, ok := r.scrubString("", true, &c); ok || out != "" {
+				t.Fatalf("scrubString(\"\") = (%q, %v), want (\"\", false)", out, ok)
+			}
+		}); allocs != 0 {
+			t.Fatalf("empty scrubString apply allocs = %v, want 0", allocs)
+		}
+	})
+
+	t.Run("non-empty clean span text dry-run and unmatched apply scrubString have zero allocations", func(t *testing.T) {
+		r := mustNew(t, Config{BlockedValuePatterns: []string{`sk-live-[0-9a-f]+`}})
+		clean := newBatch("GET /v1/healthz", "upstream ok", "cache.hit", "span.finished")
+
+		if out := r.Traces(clean); out != clean {
+			t.Fatal("clean batch with non-empty span strings must not clone")
+		}
+		// regexp.MatchString uses sync.Pool, which drops items under -race.
+		if !raceEnabled {
+			if allocs := testing.AllocsPerRun(100, func() {
+				if out := r.Traces(clean); out != clean {
+					t.Fatal("unexpected clone")
+				}
+			}); allocs != 0 {
+				t.Fatalf("non-empty clean Traces dry-run allocs = %v, want 0", allocs)
+			}
+		}
+
+		var c counts
+		if out, ok := r.scrubString("GET /v1/healthz upstream ok", true, &c); ok || out != "" {
+			t.Fatalf("unmatched scrubString = (%q, %v), want (\"\", false)", out, ok)
+		}
+		if !raceEnabled {
+			if allocs := testing.AllocsPerRun(100, func() {
+				if out, ok := r.scrubString("GET /v1/healthz upstream ok", true, &c); ok || out != "" {
+					t.Fatalf("unmatched scrubString = (%q, %v), want (\"\", false)", out, ok)
+				}
+			}); allocs != 0 {
+				t.Fatalf("unmatched non-empty scrubString apply allocs = %v, want 0", allocs)
+			}
+		}
+		if c.values != 0 {
+			t.Fatalf("unmatched scrubString incremented values count to %d", c.values)
+		}
+	})
+}
+
+func TestLogsScrubEventNameAndSeverityText(t *testing.T) {
+	const secret = "sk-live-deadbeef1234"
+
+	newBatch := func(eventName, severityText string) plog.Logs {
+		ld := plog.NewLogs()
+		lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetEventName(eventName)
+		lr.SetSeverityText(severityText)
+		lr.Body().SetStr("plain body")
+		return ld
+	}
+	marshalLogs := func(t *testing.T, ld plog.Logs) []byte {
+		t.Helper()
+		b, err := (&plog.JSONMarshaler{}).MarshalLogs(ld)
+		if err != nil {
+			t.Fatalf("MarshalLogs: %v", err)
+		}
+		return b
+	}
+
+	t.Run("copy-on-write, CloneLogs, CopyLogRecord, and in-place scrub both fields even with RedactLogBody false", func(t *testing.T) {
+		var gotKeys, gotValues int
+		r := mustNew(t, Config{
+			BlockedKeys:          DefaultBlockedKeys(),
+			BlockedValuePatterns: []string{`sk-live-[0-9a-f]+`, `(?i)bearer\s+\S+`},
+			RedactLogBody:        false,
+			OnRedact: func(mt string, n int) {
+				switch mt {
+				case MatchKey:
+					gotKeys += n
+				case MatchValue:
+					gotValues += n
+				}
+			},
+		})
+
+		in := newBatch("auth.fail?key="+secret, "WARN Bearer "+secret+" rejected")
+		before := marshalLogs(t, in)
+
+		out := r.Logs(in)
+		if out == in {
+			t.Fatal("expected matching log text fields to trigger clone")
+		}
+		if after := marshalLogs(t, in); !bytes.Equal(before, after) {
+			t.Fatal("input logs were mutated")
+		}
+		if gotKeys != 0 || gotValues != 2 {
+			t.Fatalf("OnRedact = (keys=%d, values=%d), want (0, 2)", gotKeys, gotValues)
+		}
+		lr := out.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+		if got := lr.EventName(); got != "auth.fail?key="+DefaultMaskReplacement {
+			t.Errorf("EventName = %q", got)
+		}
+		if got := lr.SeverityText(); got != "WARN "+DefaultMaskReplacement+" rejected" {
+			t.Errorf("SeverityText = %q", got)
+		}
+
+		cloned := r.CloneLogs(in)
+		if cloned == in || gotValues != 2 {
+			t.Fatalf("CloneLogs cloned=%v gotValues=%d, want true and 2", cloned != in, gotValues)
+		}
+		if !bytes.Equal(marshalLogs(t, cloned), marshalLogs(t, out)) {
+			t.Error("CloneLogs output disagrees with Logs")
+		}
+
+		copied := plog.NewLogRecord()
+		srcLR := in.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+		r.CopyLogRecord(copied, srcLR)
+		if gotValues != 2 {
+			t.Fatalf("CopyLogRecord fired OnRedact: gotValues=%d, want 2", gotValues)
+		}
+		if copied.EventName() != lr.EventName() || copied.SeverityText() != lr.SeverityText() {
+			t.Fatalf("CopyLogRecord got (%q, %q), want (%q, %q)",
+				copied.EventName(), copied.SeverityText(), lr.EventName(), lr.SeverityText())
+		}
+
+		// Aliasing CopyLogRecord(dst, dst) must scrub in place too.
+		aliased := plog.NewLogRecord()
+		srcLR.CopyTo(aliased)
+		r.CopyLogRecord(aliased, aliased)
+		if aliased.EventName() != lr.EventName() || aliased.SeverityText() != lr.SeverityText() {
+			t.Fatalf("in-place CopyLogRecord got (%q, %q), want (%q, %q)",
+				aliased.EventName(), aliased.SeverityText(), lr.EventName(), lr.SeverityText())
+		}
+
+		k, v := r.RedactLogs(in)
+		if k != 0 || v != 2 {
+			t.Errorf("RedactLogs = (%d, %d), want (0, 2)", k, v)
+		}
+		if !bytes.Equal(marshalLogs(t, in), marshalLogs(t, out)) {
+			t.Error("in-place RedactLogs disagrees with copy-on-write Logs")
+		}
+	})
+
+	t.Run("each log text field independently triggers clone", func(t *testing.T) {
+		r := mustNew(t, Config{BlockedValuePatterns: []string{`sk-live-[0-9a-f]+`}})
+		cases := []struct {
+			name    string
+			in      plog.Logs
+			checkLR func(t *testing.T, lr plog.LogRecord)
+		}{
+			{
+				name: "EventName only",
+				in:   newBatch("ev "+secret, "INFO"),
+				checkLR: func(t *testing.T, lr plog.LogRecord) {
+					if lr.EventName() != "ev "+DefaultMaskReplacement {
+						t.Fatalf("EventName = %q", lr.EventName())
+					}
+				},
+			},
+			{
+				name: "SeverityText only",
+				in:   newBatch("user.login", "ERR "+secret),
+				checkLR: func(t *testing.T, lr plog.LogRecord) {
+					if lr.SeverityText() != "ERR "+DefaultMaskReplacement {
+						t.Fatalf("SeverityText = %q", lr.SeverityText())
+					}
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				out := r.Logs(tc.in)
+				if out == tc.in {
+					t.Fatal("expected clone when log text field matches")
+				}
+				tc.checkLR(t, out.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0))
+			})
+		}
+	})
+
+	t.Run("literal mask expansion is prevented, keys-only leaves log text untouched, and clean dry-run has zero allocs", func(t *testing.T) {
+		lit := mustNew(t, Config{
+			BlockedValuePatterns: []string{`(sk-\w+)`},
+			MaskReplacement:      "$1<hidden>",
+		})
+		in := newBatch("sk-abc", "failed sk-abc")
+		out := lit.Logs(in)
+		lr := out.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+		if lr.EventName() != "$1<hidden>" || lr.SeverityText() != "failed $1<hidden>" {
+			t.Fatalf("unexpected literal mask output: event=%q sev=%q", lr.EventName(), lr.SeverityText())
+		}
+
+		keysOnly := mustNew(t, Config{BlockedKeys: DefaultBlockedKeys()})
+		cleanKeys := newBatch("password", "authorization")
+		if got := keysOnly.Logs(cleanKeys); got != cleanKeys {
+			t.Fatal("keys-only redactor must not alter or clone log event_name/severity_text")
+		}
+
+		pat := mustNew(t, Config{BlockedValuePatterns: []string{`sk-live-[0-9a-f]+`}})
+		clean := newBatch("user.login", "INFO")
+		if got := pat.Logs(clean); got != clean {
+			t.Fatal("unexpected clone")
+		}
+		if !raceEnabled {
+			if allocs := testing.AllocsPerRun(100, func() {
+				if got := pat.Logs(clean); got != clean {
+					t.Fatal("unexpected clone")
+				}
+			}); allocs != 0 {
+				t.Fatalf("clean Logs dry-run allocs = %v, want 0", allocs)
+			}
+		}
 	})
 }
 

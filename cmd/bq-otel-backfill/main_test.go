@@ -776,3 +776,49 @@ func TestEnterpriseAuthAndEndpointFlags(t *testing.T) {
 		}
 	})
 }
+
+func TestFallbackIdentityWarningOnStderr(t *testing.T) {
+	t.Run("warns on stderr for blocked fallback keys", func(t *testing.T) {
+		e := startEnv(t)
+		e.gcs.put("exports/logs.jsonl", jsonl(logsLine))
+		code, stdout, stderr := runCommand(
+			t,
+			withRequired(
+				"-signal=logs",
+				"-redact",
+				"-redact-keys=log.iostream,gcp.insert.id",
+				"-insert-id-attribute=custom.insert_id",
+				"-progress=false",
+			)...,
+		)
+		if code != 0 {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+		}
+		for _, want := range []string{
+			"bq-otel-backfill: warning:",
+			`records that omit logs.insert_id_attribute ("custom.insert_id") will fall back`,
+			"matched_attributes=gcp.insert.id",
+			"while logs.log_name_attribute is unset",
+			"matched_attributes=log.iostream",
+		} {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("stderr %q missing %q", stderr, want)
+			}
+		}
+	})
+
+	t.Run("default redaction emits no fallback warning on stderr", func(t *testing.T) {
+		e := startEnv(t)
+		e.gcs.put("exports/logs.jsonl", jsonl(logsLine))
+		code, stdout, stderr := runCommand(
+			t,
+			withRequired("-signal=logs", "-redact", "-progress=false")...,
+		)
+		if code != 0 {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+		}
+		if stderr != "" {
+			t.Fatalf("unexpected stderr with default redaction: %q", stderr)
+		}
+	})
+}
