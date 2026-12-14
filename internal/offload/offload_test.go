@@ -3342,6 +3342,40 @@ func TestBuildGCSURLs(t *testing.T) {
 			t.Errorf("upload uploadType = %q, want media", got)
 		}
 	})
+
+	t.Run("preserves_trailing_slash_in_query_value", func(t *testing.T) {
+		base := "https://gcs-proxy.test/proxy//?trace=tenant/"
+		uploadStr, err := buildGCSUploadURL(base, bucket, object)
+		if err != nil {
+			t.Fatalf("buildGCSUploadURL(%q) error = %v", base, err)
+		}
+		uploadURL, err := url.Parse(uploadStr)
+		if err != nil {
+			t.Fatalf("url.Parse(upload %q) error = %v", uploadStr, err)
+		}
+		if got, want := uploadURL.EscapedPath(), "/proxy/upload/storage/v1/b/"+bucket+"/o"; got != want {
+			t.Errorf("upload EscapedPath = %q, want %q", got, want)
+		}
+		if got := uploadURL.Query().Get("trace"); got != "tenant/" {
+			t.Errorf("upload trace = %q, want %q", got, "tenant/")
+		}
+
+		metaStr, err := buildGCSMetadataURL(base, bucket, object)
+		if err != nil {
+			t.Fatalf("buildGCSMetadataURL(%q) error = %v", base, err)
+		}
+		metaURL, err := url.Parse(metaStr)
+		if err != nil {
+			t.Fatalf("url.Parse(meta %q) error = %v", metaStr, err)
+		}
+		wantMetaEscaped := "/proxy/storage/v1/b/" + bucket + "/o/otel-offload%2Fspans%2F2026-10-11%2Fabc%2Fdef"
+		if metaURL.EscapedPath() != wantMetaEscaped {
+			t.Errorf("meta EscapedPath = %q, want %q", metaURL.EscapedPath(), wantMetaEscaped)
+		}
+		if got := metaURL.Query().Get("trace"); got != "tenant/" {
+			t.Errorf("meta trace = %q, want %q", got, "tenant/")
+		}
+	})
 }
 
 func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
@@ -3390,7 +3424,7 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 
 		store, err := NewGCSBlobStore(
 			t.Context(),
-			option.WithEndpoint(srv.URL+"/proxy/?trace=1"),
+			option.WithEndpoint(srv.URL+"/proxy//?trace=tenant/"),
 			option.WithoutAuthentication(),
 		)
 		if err != nil {
@@ -3412,11 +3446,11 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 		snapMetaFields := gotMetaFields
 		mu.Unlock()
 
-		if snapUploadPath != "/proxy/upload/storage/v1/b/"+bucket+"/o" || snapUploadTrace != "1" || snapUploadFields != gcsObjectMetadataFields {
+		if snapUploadPath != "/proxy/upload/storage/v1/b/"+bucket+"/o" || snapUploadTrace != "tenant/" || snapUploadFields != gcsObjectMetadataFields {
 			t.Errorf("upload request = (%q, trace=%q, fields=%q)", snapUploadPath, snapUploadTrace, snapUploadFields)
 		}
 		wantEscaped := "/proxy/storage/v1/b/" + bucket + "/o/otel-offload%2Fspans%2F2026-10-11%2Fabc%2Fdef"
-		if snapMetaPath != "/proxy/storage/v1/b/"+bucket+"/o/"+objectPath || snapMetaEscapedPath != wantEscaped || snapMetaTrace != "1" || snapMetaFields != gcsObjectMetadataFields {
+		if snapMetaPath != "/proxy/storage/v1/b/"+bucket+"/o/"+objectPath || snapMetaEscapedPath != wantEscaped || snapMetaTrace != "tenant/" || snapMetaFields != gcsObjectMetadataFields {
 			t.Errorf("meta GET = (path=%q, escaped=%q, trace=%q, fields=%q)", snapMetaPath, snapMetaEscapedPath, snapMetaTrace, snapMetaFields)
 		}
 		if meta.Version != "888" || meta.MD5Hex != wantMD5Hex {
@@ -3621,6 +3655,99 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 		}
 		if attempts.Load() != 2 {
 			t.Errorf("upload attempts = %d, want 2", attempts.Load())
+		}
+	})
+
+	t.Run("upload_200_padded_generation", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"generation":" 123 ","md5Hash":"`+wantMD5B64+`"}`)
+		}))
+		defer srv.Close()
+
+		store, err := NewGCSBlobStore(
+			t.Context(),
+			option.WithEndpoint(srv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		meta, err := store.WriteObjectWithMetadata(t.Context(), bucket, objectPath, "text/plain", payload)
+		if err != nil {
+			t.Fatalf("WriteObjectWithMetadata() error = %v", err)
+		}
+		if meta.Version != "123" || meta.MD5Hex != wantMD5Hex {
+			t.Errorf("meta = %+v, want Version=%q MD5Hex=%s", meta, "123", wantMD5Hex)
+		}
+	})
+
+	t.Run("meta_412_get_padded_generation", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodPost:
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_, _ = io.WriteString(w, `{"error":{"code":412}}`)
+			case http.MethodGet:
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"generation":  " 123 ",
+					"size":        fmt.Sprintf("%d", len(payload)),
+					"contentType": "text/plain",
+					"md5Hash":     wantMD5B64,
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		store, err := NewGCSBlobStore(
+			t.Context(),
+			option.WithEndpoint(srv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		meta, err := store.WriteObjectWithMetadata(t.Context(), bucket, objectPath, "text/plain", payload)
+		if err != nil {
+			t.Fatalf("WriteObjectWithMetadata() error = %v", err)
+		}
+		if meta.Version != "123" || meta.MD5Hex != wantMD5Hex {
+			t.Errorf("meta = %+v, want Version=%q MD5Hex=%s", meta, "123", wantMD5Hex)
+		}
+	})
+
+	t.Run("slash_only_endpoint_preserves_https_scheme", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+		for _, ep := range []string{"/", "///"} {
+			store, err := NewGCSBlobStore(
+				t.Context(),
+				option.WithEndpoint(ep),
+				option.WithoutAuthentication(),
+			)
+			if err != nil {
+				t.Fatalf("NewGCSBlobStore(%q) error = %v", ep, err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			wantBase := "https://" + ep
+			if store.baseURL != wantBase {
+				t.Errorf("WithEndpoint(%q) baseURL = %q, want %q", ep, store.baseURL, wantBase)
+			}
+			if strings.HasPrefix(store.baseURL, "https://https:") {
+				t.Errorf("WithEndpoint(%q) corrupted scheme to %q", ep, store.baseURL)
+			}
 		}
 	})
 }
