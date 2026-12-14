@@ -9301,6 +9301,41 @@ func TestRESTTableUpdateASCIICaseFolding(t *testing.T) {
 			t.Errorf("md2.Schema[1].Name = %q, want Service_Name", md2.Schema[1].Name)
 		}
 	})
+
+	// PATCH matching existing REQUIRED and nested RECORD fields only by
+	// ASCII case (Trace_Id -> trace_id, Group.ID -> group.id) returns 200.
+	// Real BigQuery preserves column casing on PATCH, so assert HTTP 200
+	// acceptance rather than stored casing mutation.
+	t.Run("case_differing_required_and_nested_patch_accepted", func(t *testing.T) {
+		subCtx := t.Context()
+		casePatchTbl := ds.Table("case_patch_tbl")
+		err := casePatchTbl.Create(subCtx, &bq.TableMetadata{
+			Schema: bq.Schema{
+				{Name: "Trace_Id", Type: bq.StringFieldType, Required: true},
+				{Name: "Group", Type: bq.RecordFieldType, Schema: bq.Schema{
+					{Name: "ID", Type: bq.IntegerFieldType},
+				}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Table.Create(case_patch_tbl) err = %v, want nil", err)
+		}
+		md, err := casePatchTbl.Metadata(subCtx)
+		if err != nil {
+			t.Fatalf("Table.Metadata(case_patch_tbl) err = %v, want nil", err)
+		}
+		_, err = casePatchTbl.Update(subCtx, bq.TableMetadataToUpdate{
+			Schema: bq.Schema{
+				{Name: "trace_id", Type: bq.StringFieldType, Required: true},
+				{Name: "group", Type: bq.RecordFieldType, Schema: bq.Schema{
+					{Name: "id", Type: bq.IntegerFieldType},
+				}},
+			},
+		}, md.ETag)
+		if err != nil {
+			t.Fatalf("Table.Update(case_differing) err = %v, want nil (HTTP 200)", err)
+		}
+	})
 }
 
 func TestAppendRowsMixedCaseWriterDescriptorAndRequiredValues(t *testing.T) {
@@ -9559,6 +9594,199 @@ func TestAppendRowsMixedCaseWriterDescriptorAndRequiredValues(t *testing.T) {
 			t.Errorf("AppendRows(dup_table_desc) message = %q, want substring %q", r.GetError().GetMessage(), "case-insensitive")
 		}
 	})
+
+	// Appending to an unregistered table (tableDesc == nil) with case-twin
+	// writer fields must still fail duplicate-name validation.
+	t.Run("unregistered_table_duplicate_case_twins_in_writer", func(t *testing.T) {
+		dupWriterDP := &descriptorpb.DescriptorProto{
+			Name: proto.String("UnregDupWriter"),
+			Field: []*descriptorpb.FieldDescriptorProto{
+				{
+					Name:   proto.String("A"),
+					Number: proto.Int32(1),
+					Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+					Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+				},
+				{
+					Name:   proto.String("a"),
+					Number: proto.Int32(2),
+					Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+					Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+				},
+			},
+		}
+		st := openAppendStream(t, srv)
+		const unregStream = "projects/proj/datasets/ds/tables/unregistered_dup_tbl/streams/_default"
+		r := appendProtoRows(t, st, unregStream, dupWriterDP, []byte{})
+		if r.GetError() == nil || codes.Code(r.GetError().GetCode()) != codes.InvalidArgument {
+			t.Errorf("AppendRows(unregistered_dup_tbl) error = %v, want InvalidArgument", r.GetError())
+			return
+		}
+		if !strings.Contains(r.GetError().GetMessage(), "case-insensitive") {
+			t.Errorf("AppendRows(unregistered_dup_tbl) message = %q, want substring %q", r.GetError().GetMessage(), "case-insensitive")
+		}
+	})
+
+	// Appending to an unregistered table with case-twin fields inside a
+	// nested RECORD must also fail duplicate-name validation.
+	t.Run("unregistered_table_nested_duplicate_case_twins_in_writer", func(t *testing.T) {
+		nestedDupDP := &descriptorpb.DescriptorProto{
+			Name: proto.String("UnregNestedDupWriter"),
+			NestedType: []*descriptorpb.DescriptorProto{
+				{
+					Name: proto.String("ExtraMsg"),
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{
+							Name:   proto.String("A"),
+							Number: proto.Int32(1),
+							Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+							Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						},
+						{
+							Name:   proto.String("a"),
+							Number: proto.Int32(2),
+							Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+							Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						},
+					},
+				},
+			},
+			Field: []*descriptorpb.FieldDescriptorProto{
+				{
+					Name:     proto.String("extra"),
+					Number:   proto.Int32(1),
+					Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+					Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+					TypeName: proto.String(".UnregNestedDupWriter.ExtraMsg"),
+				},
+			},
+		}
+		st := openAppendStream(t, srv)
+		const unregStream = "projects/proj/datasets/ds/tables/unregistered_nested_dup_tbl/streams/_default"
+		r := appendProtoRows(t, st, unregStream, nestedDupDP, []byte{})
+		if r.GetError() == nil || codes.Code(r.GetError().GetCode()) != codes.InvalidArgument {
+			t.Errorf("AppendRows(unregistered_nested_dup_tbl) error = %v, want InvalidArgument", r.GetError())
+			return
+		}
+		if !strings.Contains(r.GetError().GetMessage(), "case-insensitive") {
+			t.Errorf("AppendRows(unregistered_nested_dup_tbl) message = %q, want substring %q", r.GetError().GetMessage(), "case-insensitive")
+		}
+	})
+
+	// Cyclic self-recursive writer descriptors must terminate without
+	// hanging or stack overflow, while rejecting downstream case twins.
+	t.Run("unregistered_table_cyclic_writer_descriptor", func(t *testing.T) {
+		cyclicDP := &descriptorpb.DescriptorProto{
+			Name: proto.String("CyclicWriter"),
+			NestedType: []*descriptorpb.DescriptorProto{
+				{
+					Name: proto.String("Node"),
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{
+							Name:     proto.String("next"),
+							Number:   proto.Int32(1),
+							Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+							Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+							TypeName: proto.String(".CyclicWriter.Node"),
+						},
+						{
+							Name:   proto.String("val"),
+							Number: proto.Int32(2),
+							Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+							Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						},
+					},
+				},
+				{
+					Name: proto.String("Twin"),
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{
+							Name:   proto.String("A"),
+							Number: proto.Int32(1),
+							Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+							Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						},
+						{
+							Name:   proto.String("a"),
+							Number: proto.Int32(2),
+							Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+							Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						},
+					},
+				},
+			},
+			Field: []*descriptorpb.FieldDescriptorProto{
+				{
+					Name:     proto.String("node"),
+					Number:   proto.Int32(1),
+					Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+					Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+					TypeName: proto.String(".CyclicWriter.Node"),
+				},
+				{
+					Name:     proto.String("twin"),
+					Number:   proto.Int32(2),
+					Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+					Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+					TypeName: proto.String(".CyclicWriter.Twin"),
+				},
+			},
+		}
+		st := openAppendStream(t, srv)
+		const unregStream = "projects/proj/datasets/ds/tables/unregistered_cyclic_tbl/streams/_default"
+		r := appendProtoRows(t, st, unregStream, cyclicDP, []byte{})
+		if r.GetError() == nil || codes.Code(r.GetError().GetCode()) != codes.InvalidArgument {
+			t.Errorf("AppendRows(unregistered_cyclic_tbl) error = %v, want InvalidArgument", r.GetError())
+			return
+		}
+		if !strings.Contains(r.GetError().GetMessage(), "case-insensitive") {
+			t.Errorf("AppendRows(unregistered_cyclic_tbl) message = %q, want substring %q", r.GetError().GetMessage(), "case-insensitive")
+		}
+	})
+
+	// Appending to a registered table with case-twin fields inside an
+	// optional nested RECORD omitted by the writer must still fail.
+	t.Run("unreferenced_optional_nested_record_case_twins_in_table_schema", func(t *testing.T) {
+		nestedDupTable := &storagepb.TableSchema{
+			Fields: []*storagepb.TableFieldSchema{
+				{Name: "Trace_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+				{
+					Name: "Extra",
+					Type: storagepb.TableFieldSchema_STRUCT,
+					Mode: storagepb.TableFieldSchema_NULLABLE,
+					Fields: []*storagepb.TableFieldSchema{
+						{Name: "A", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+						{Name: "a", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					},
+				},
+			},
+		}
+		if err := srv.SeedTable("proj", "ds", "unreferenced_nested_dup", nestedDupTable); err != nil {
+			t.Fatalf("SeedTable(unreferenced_nested_dup) err = %v, want nil", err)
+		}
+		omitExtraEnc, err := protoenc.New(&storagepb.TableSchema{
+			Fields: []*storagepb.TableFieldSchema{
+				{Name: "trace_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+			},
+		})
+		if err != nil {
+			t.Fatalf("protoenc.New(omitExtraEnc) err = %v, want nil", err)
+		}
+		row, err := omitExtraEnc.Encode(transform.Row{"trace_id": "0123456789abcdef0123456789abcdef"})
+		if err != nil {
+			t.Fatalf("omitExtraEnc.Encode() err = %v, want nil", err)
+		}
+		st := openAppendStream(t, srv)
+		const streamPath = "projects/proj/datasets/ds/tables/unreferenced_nested_dup/streams/_default"
+		r := appendProtoRows(t, st, streamPath, omitExtraEnc.Descriptor(), row)
+		if r.GetError() == nil || codes.Code(r.GetError().GetCode()) != codes.InvalidArgument {
+			t.Errorf("AppendRows(unreferenced_nested_dup) error = %v, want InvalidArgument", r.GetError())
+			return
+		}
+		if !strings.Contains(r.GetError().GetMessage(), "case-insensitive") || !strings.Contains(r.GetError().GetMessage(), "Extra") {
+			t.Errorf("AppendRows(unreferenced_nested_dup) message = %q, want substrings %q and %q", r.GetError().GetMessage(), "case-insensitive", "Extra")
+		}
+	})
 }
 
 func TestAppendRowsMixedCaseSequenceKeysAndIngestionTimestamps(t *testing.T) {
@@ -9672,4 +9900,258 @@ func TestAppendRowsMixedCaseSequenceKeysAndIngestionTimestamps(t *testing.T) {
 			t.Errorf("UniqueAckedRowsForTable() = %d, want 1", got)
 		}
 	})
+}
+
+func TestAppendRowsUniqueTrackingUnexpectedFieldTypes(t *testing.T) {
+	srv := NewServer(t)
+	srv.SetTrackUniqueAcked(true)
+
+	cases := []struct {
+		name       string
+		table      string
+		schema     *storagepb.TableSchema
+		rows       []transform.Row
+		wantAcked  int64
+		wantUnique int64
+	}{
+		{
+			name:  "repeated_int64_time_unix_nano",
+			table: "rep_int64_time_nano",
+			schema: &storagepb.TableSchema{
+				Fields: []*storagepb.TableFieldSchema{
+					{Name: "Time_Unix_Nano", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_REPEATED},
+					{Name: "Insert_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Body", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				},
+			},
+			rows: []transform.Row{
+				{"Time_Unix_Nano": []int64{1000}, "Insert_Id": "id-1", "Body": "body-1"},
+				{"Time_Unix_Nano": []int64{2000}, "Insert_Id": "id-1", "Body": "body-2"},
+				{"Time_Unix_Nano": []int64{1000}, "Insert_Id": "id-1", "Body": "body-1"},
+			},
+			wantAcked:  3,
+			wantUnique: 2,
+		},
+		{
+			name:  "string_time_unix_nano",
+			table: "str_time_nano",
+			schema: &storagepb.TableSchema{
+				Fields: []*storagepb.TableFieldSchema{
+					{Name: "Time_Unix_Nano", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Insert_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Body", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				},
+			},
+			rows: []transform.Row{
+				{"Time_Unix_Nano": "1000", "Insert_Id": "id-1", "Body": "body-1"},
+				{"Time_Unix_Nano": "2000", "Insert_Id": "id-1", "Body": "body-2"},
+				{"Time_Unix_Nano": "1000", "Insert_Id": "id-1", "Body": "body-1"},
+			},
+			wantAcked:  3,
+			wantUnique: 2,
+		},
+		{
+			name:  "int64_insert_id",
+			table: "int64_insert_id",
+			schema: &storagepb.TableSchema{
+				Fields: []*storagepb.TableFieldSchema{
+					{Name: "Time_Unix_Nano", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Log_Name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Insert_Id", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Body", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				},
+			},
+			rows: []transform.Row{
+				{"Time_Unix_Nano": int64(1000), "Log_Name": "app", "Insert_Id": int64(1), "Body": "body-1"},
+				{"Time_Unix_Nano": int64(1000), "Log_Name": "app", "Insert_Id": int64(2), "Body": "body-2"},
+				{"Time_Unix_Nano": int64(1000), "Log_Name": "app", "Insert_Id": int64(1), "Body": "body-1"},
+			},
+			wantAcked:  3,
+			wantUnique: 2,
+		},
+		{
+			name:  "repeated_string_insert_id",
+			table: "rep_str_insert_id",
+			schema: &storagepb.TableSchema{
+				Fields: []*storagepb.TableFieldSchema{
+					{Name: "Time_Unix_Nano", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Insert_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REPEATED},
+					{Name: "Body", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				},
+			},
+			rows: []transform.Row{
+				{"Time_Unix_Nano": int64(1000), "Insert_Id": []string{"id-1"}, "Body": "body-1"},
+				{"Time_Unix_Nano": int64(1000), "Insert_Id": []string{"id-1"}, "Body": "body-1"},
+				{"Time_Unix_Nano": int64(1000), "Insert_Id": []string{"id-2"}, "Body": "body-1"},
+			},
+			wantAcked:  3,
+			wantUnique: 2,
+		},
+		{
+			name:  "repeated_int64_start_time_unix_nano",
+			table: "rep_int64_start_time",
+			schema: &storagepb.TableSchema{
+				Fields: []*storagepb.TableFieldSchema{
+					{Name: "Start_Time_Unix_Nano", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_REPEATED},
+					{Name: "Trace_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Span_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Body", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				},
+			},
+			rows: []transform.Row{
+				{"Start_Time_Unix_Nano": []int64{1000}, "Trace_Id": "t1", "Span_Id": "s1", "Body": "b1"},
+				{"Start_Time_Unix_Nano": []int64{2000}, "Trace_Id": "t1", "Span_Id": "s1", "Body": "b2"},
+				{"Start_Time_Unix_Nano": []int64{1000}, "Trace_Id": "t1", "Span_Id": "s1", "Body": "b1"},
+			},
+			wantAcked:  3,
+			wantUnique: 2,
+		},
+		{
+			name:  "repeated_int64_metric_time_unix_nano",
+			table: "rep_int64_metric_time",
+			schema: &storagepb.TableSchema{
+				Fields: []*storagepb.TableFieldSchema{
+					{Name: "Time_Unix_Nano", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_REPEATED},
+					{Name: "Metric_Name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Point_Fingerprint", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				},
+			},
+			rows: []transform.Row{
+				{"Time_Unix_Nano": []int64{1000}, "Metric_Name": "m1", "Point_Fingerprint": "fp1"},
+				{"Time_Unix_Nano": []int64{2000}, "Metric_Name": "m1", "Point_Fingerprint": "fp1"},
+				{"Time_Unix_Nano": []int64{1000}, "Metric_Name": "m1", "Point_Fingerprint": "fp1"},
+			},
+			wantAcked:  3,
+			wantUnique: 2,
+		},
+		{
+			name:  "repeated_int64_log_severity_number",
+			table: "rep_int64_log_severity",
+			schema: &storagepb.TableSchema{
+				Fields: []*storagepb.TableFieldSchema{
+					{Name: "Time_Unix_Nano", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Log_Name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Insert_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Severity_Number", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_REPEATED},
+				},
+			},
+			rows: []transform.Row{
+				{"Time_Unix_Nano": int64(1000), "Log_Name": "app", "Insert_Id": "id-1", "Severity_Number": []int64{9}},
+				{"Time_Unix_Nano": int64(1000), "Log_Name": "app", "Insert_Id": "id-1", "Severity_Number": []int64{17}},
+				{"Time_Unix_Nano": int64(1000), "Log_Name": "app", "Insert_Id": "id-1", "Severity_Number": []int64{9}},
+			},
+			wantAcked:  3,
+			wantUnique: 2,
+		},
+		{
+			name:  "int64_metric_service_name",
+			table: "int64_metric_service_name",
+			schema: &storagepb.TableSchema{
+				Fields: []*storagepb.TableFieldSchema{
+					{Name: "Time_Unix_Nano", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Metric_Name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Point_Fingerprint", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Service_Name", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+				},
+			},
+			rows: []transform.Row{
+				{"Time_Unix_Nano": int64(1000), "Metric_Name": "m1", "Point_Fingerprint": "fp1", "Service_Name": int64(1)},
+				{"Time_Unix_Nano": int64(1000), "Metric_Name": "m1", "Point_Fingerprint": "fp1", "Service_Name": int64(2)},
+				{"Time_Unix_Nano": int64(1000), "Metric_Name": "m1", "Point_Fingerprint": "fp1", "Service_Name": int64(1)},
+			},
+			wantAcked:  3,
+			wantUnique: 2,
+		},
+		{
+			name:  "int64_span_name",
+			table: "int64_span_name",
+			schema: &storagepb.TableSchema{
+				Fields: []*storagepb.TableFieldSchema{
+					{Name: "Start_Time_Unix_Nano", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Trace_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Span_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Name", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+				},
+			},
+			rows: []transform.Row{
+				{"Start_Time_Unix_Nano": int64(1000), "Trace_Id": "t1", "Span_Id": "s1", "Name": int64(1)},
+				{"Start_Time_Unix_Nano": int64(1000), "Trace_Id": "t1", "Span_Id": "s1", "Name": int64(2)},
+				{"Start_Time_Unix_Nano": int64(1000), "Trace_Id": "t1", "Span_Id": "s1", "Name": int64(1)},
+			},
+			wantAcked:  3,
+			wantUnique: 2,
+		},
+		{
+			name:  "int64_log_metric_name_discriminator",
+			table: "int64_log_metric_disc",
+			schema: &storagepb.TableSchema{
+				Fields: []*storagepb.TableFieldSchema{
+					{Name: "Time_Unix_Nano", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Log_Name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Insert_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Metric_Name", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+				},
+			},
+			rows: []transform.Row{
+				{"Time_Unix_Nano": int64(1000), "Log_Name": "app", "Insert_Id": "id-1", "Metric_Name": int64(1)},
+				{"Time_Unix_Nano": int64(1000), "Log_Name": "app", "Insert_Id": "id-1", "Metric_Name": int64(2)},
+				{"Time_Unix_Nano": int64(1000), "Log_Name": "app", "Insert_Id": "id-1", "Metric_Name": int64(1)},
+			},
+			wantAcked:  3,
+			wantUnique: 2,
+		},
+		{
+			name:  "string_log_start_time_unix_nano_discriminator",
+			table: "str_log_span_disc",
+			schema: &storagepb.TableSchema{
+				Fields: []*storagepb.TableFieldSchema{
+					{Name: "Time_Unix_Nano", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Log_Name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Insert_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+					{Name: "Start_Time_Unix_Nano", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				},
+			},
+			rows: []transform.Row{
+				{"Time_Unix_Nano": int64(1000), "Log_Name": "app", "Insert_Id": "id-1", "Start_Time_Unix_Nano": "1000"},
+				{"Time_Unix_Nano": int64(1000), "Log_Name": "app", "Insert_Id": "id-1", "Start_Time_Unix_Nano": "2000"},
+				{"Time_Unix_Nano": int64(1000), "Log_Name": "app", "Insert_Id": "id-1", "Start_Time_Unix_Nano": "1000"},
+			},
+			wantAcked:  3,
+			wantUnique: 2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := srv.SeedTable("proj", "ds", tc.table, tc.schema); err != nil {
+				t.Fatalf("SeedTable(%s) err = %v, want nil", tc.table, err)
+			}
+			enc, err := protoenc.New(tc.schema)
+			if err != nil {
+				t.Fatalf("protoenc.New(%s) err = %v, want nil", tc.table, err)
+			}
+			streamName := "projects/proj/datasets/ds/tables/" + tc.table + "/streams/_default"
+			st := openAppendStream(t, srv)
+			for i, row := range tc.rows {
+				b, err := enc.Encode(row)
+				if err != nil {
+					t.Fatalf("enc.Encode(row %d) err = %v, want nil", i, err)
+				}
+				var dp *descriptorpb.DescriptorProto
+				if i == 0 {
+					dp = enc.Descriptor()
+				}
+				if r := appendProtoRows(t, st, streamName, dp, b); r.GetError() != nil {
+					t.Fatalf("AppendRows(row %d) error = %v, want nil", i, r.GetError())
+				}
+			}
+			qual := CanonicalTableKey("proj", "ds", tc.table)
+			if got := srv.AckedRowsForTable(qual); got != tc.wantAcked {
+				t.Errorf("AckedRowsForTable(%s) = %d, want %d", tc.table, got, tc.wantAcked)
+			}
+			if got := srv.UniqueAckedRowsForTable(qual); got != tc.wantUnique {
+				t.Errorf("UniqueAckedRowsForTable(%s) = %d, want %d", tc.table, got, tc.wantUnique)
+			}
+		})
+	}
 }
