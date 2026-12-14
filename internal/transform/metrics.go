@@ -207,6 +207,16 @@ func hasNoRecordedValue(flags pmetric.DataPointFlags) bool {
 	return flags.NoRecordedValue()
 }
 
+func checkMetricTopStrings(desc metricDescriptor, l Limits) *Violation {
+	if bad := l.checkStringBytes(desc.rawName, "metric_name"); bad != nil {
+		return bad
+	}
+	if bad := l.checkStringBytes(desc.rawDesc, "metric_description"); bad != nil {
+		return bad
+	}
+	return l.checkStringBytes(desc.rawUnit, "metric_unit")
+}
+
 func checkCommonPoint(
 	ts, startTS pcommon.Timestamp,
 	attrs pcommon.Map,
@@ -225,15 +235,6 @@ func checkCommonPoint(
 		return &Violation{Reason: ReasonTimestampOverflow, FieldPath: "time_unix_nano"}
 	case overflowsInt64(startTS):
 		return &Violation{Reason: ReasonTimestampOverflow, FieldPath: "start_time_unix_nano"}
-	}
-	if bad := l.checkStringBytes(desc.rawName, "metric_name"); bad != nil {
-		return bad
-	}
-	if bad := l.checkStringBytes(desc.rawDesc, "metric_description"); bad != nil {
-		return bad
-	}
-	if bad := l.checkStringBytes(desc.rawUnit, "metric_unit"); bad != nil {
-		return bad
 	}
 	if bad := l.checkMap(resource.Attributes(), "resource.attributes"); bad != nil {
 		return bad
@@ -268,7 +269,10 @@ func checkNumberPoint(
 	scope pcommon.InstrumentationScope,
 	l Limits,
 ) *Violation {
-	return checkCommonPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Attributes(), dp.Exemplars(), desc, resource, scope, l)
+	if bad := checkCommonPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Attributes(), dp.Exemplars(), desc, resource, scope, l); bad != nil {
+		return bad
+	}
+	return checkMetricTopStrings(desc, l)
 }
 
 func checkHistogramPoint(
@@ -281,24 +285,23 @@ func checkHistogramPoint(
 	if bad := checkCommonPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Attributes(), dp.Exemplars(), desc, resource, scope, l); bad != nil {
 		return bad
 	}
-	if hasNoRecordedValue(dp.Flags()) {
-		return nil
-	}
-	if dp.Count() > math.MaxInt64 {
-		return &Violation{Reason: ReasonSerialization, FieldPath: "count"}
-	}
-	if bad := l.checkCollectionLen(dp.ExplicitBounds().Len(), "explicit_bounds"); bad != nil {
-		return bad
-	}
-	if bad := l.checkCollectionLen(dp.BucketCounts().Len(), "bucket_counts"); bad != nil {
-		return bad
-	}
-	for _, c := range dp.BucketCounts().All() {
-		if c > math.MaxInt64 {
-			return &Violation{Reason: ReasonSerialization, FieldPath: "bucket_counts"}
+	if !hasNoRecordedValue(dp.Flags()) {
+		if dp.Count() > math.MaxInt64 {
+			return &Violation{Reason: ReasonSerialization, FieldPath: "count"}
+		}
+		if bad := l.checkCollectionLen(dp.ExplicitBounds().Len(), "explicit_bounds"); bad != nil {
+			return bad
+		}
+		if bad := l.checkCollectionLen(dp.BucketCounts().Len(), "bucket_counts"); bad != nil {
+			return bad
+		}
+		for _, c := range dp.BucketCounts().All() {
+			if c > math.MaxInt64 {
+				return &Violation{Reason: ReasonSerialization, FieldPath: "bucket_counts"}
+			}
 		}
 	}
-	return nil
+	return checkMetricTopStrings(desc, l)
 }
 
 func checkExpHistogramPoint(
@@ -311,32 +314,31 @@ func checkExpHistogramPoint(
 	if bad := checkCommonPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Attributes(), dp.Exemplars(), desc, resource, scope, l); bad != nil {
 		return bad
 	}
-	if hasNoRecordedValue(dp.Flags()) {
-		return nil
-	}
-	if dp.Count() > math.MaxInt64 {
-		return &Violation{Reason: ReasonSerialization, FieldPath: "count"}
-	}
-	if dp.ZeroCount() > math.MaxInt64 {
-		return &Violation{Reason: ReasonSerialization, FieldPath: "exp_zero_count"}
-	}
-	if bad := l.checkCollectionLen(dp.Positive().BucketCounts().Len(), "exp_positive.bucket_counts"); bad != nil {
-		return bad
-	}
-	if bad := l.checkCollectionLen(dp.Negative().BucketCounts().Len(), "exp_negative.bucket_counts"); bad != nil {
-		return bad
-	}
-	for _, c := range dp.Positive().BucketCounts().All() {
-		if c > math.MaxInt64 {
-			return &Violation{Reason: ReasonSerialization, FieldPath: "exp_positive"}
+	if !hasNoRecordedValue(dp.Flags()) {
+		if dp.Count() > math.MaxInt64 {
+			return &Violation{Reason: ReasonSerialization, FieldPath: "count"}
+		}
+		if dp.ZeroCount() > math.MaxInt64 {
+			return &Violation{Reason: ReasonSerialization, FieldPath: "exp_zero_count"}
+		}
+		if bad := l.checkCollectionLen(dp.Positive().BucketCounts().Len(), "exp_positive.bucket_counts"); bad != nil {
+			return bad
+		}
+		if bad := l.checkCollectionLen(dp.Negative().BucketCounts().Len(), "exp_negative.bucket_counts"); bad != nil {
+			return bad
+		}
+		for _, c := range dp.Positive().BucketCounts().All() {
+			if c > math.MaxInt64 {
+				return &Violation{Reason: ReasonSerialization, FieldPath: "exp_positive.bucket_counts"}
+			}
+		}
+		for _, c := range dp.Negative().BucketCounts().All() {
+			if c > math.MaxInt64 {
+				return &Violation{Reason: ReasonSerialization, FieldPath: "exp_negative.bucket_counts"}
+			}
 		}
 	}
-	for _, c := range dp.Negative().BucketCounts().All() {
-		if c > math.MaxInt64 {
-			return &Violation{Reason: ReasonSerialization, FieldPath: "exp_negative"}
-		}
-	}
-	return nil
+	return checkMetricTopStrings(desc, l)
 }
 
 func checkSummaryPoint(
@@ -349,16 +351,15 @@ func checkSummaryPoint(
 	if bad := checkCommonPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Attributes(), pmetric.NewExemplarSlice(), desc, resource, scope, l); bad != nil {
 		return bad
 	}
-	if hasNoRecordedValue(dp.Flags()) {
-		return nil
+	if !hasNoRecordedValue(dp.Flags()) {
+		if dp.Count() > math.MaxInt64 {
+			return &Violation{Reason: ReasonSerialization, FieldPath: "count"}
+		}
+		if bad := l.checkCollectionLen(dp.QuantileValues().Len(), "summary_quantiles"); bad != nil {
+			return bad
+		}
 	}
-	if dp.Count() > math.MaxInt64 {
-		return &Violation{Reason: ReasonSerialization, FieldPath: "count"}
-	}
-	if bad := l.checkCollectionLen(dp.QuantileValues().Len(), "summary_quantiles"); bad != nil {
-		return bad
-	}
-	return nil
+	return checkMetricTopStrings(desc, l)
 }
 
 func expBucketsRow(b pmetric.ExponentialHistogramDataPointBuckets) Row {
