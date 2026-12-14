@@ -2611,7 +2611,7 @@ func TestHelmTemplatesRenderWithMissingOrNullValueBlocks(t *testing.T) {
 		{name: "persistentQueue.serviceName omitted with persistentQueue enabled", edits: []helmValuesEdit{helmDrop("persistentQueue", "serviceName"), helmSet(true, "persistentQueue", "enabled")}, kind: "StatefulSet", fileStorage: true},
 		{name: "persistentQueue.serviceName null with persistentQueue enabled", edits: []helmValuesEdit{helmSet(nil, "persistentQueue", "serviceName"), helmSet(true, "persistentQueue", "enabled")}, kind: "StatefulSet", fileStorage: true},
 		{name: "receivers omitted falls back to default OTLP ports", edits: []helmValuesEdit{helmDrop("receivers")}, kind: "Deployment"},
-		{name: "receivers omitted with persistentQueue enabled falls back to default OTLP ports", edits: []helmValuesEdit{helmDrop("receivers"), helmSet(true, "persistentQueue", "enabled")}, kind: "StatefulSet", fileStorage: true},
+		{name: "receivers_omitted_persistent_queue_enabled", edits: []helmValuesEdit{helmDrop("receivers"), helmSet(true, "persistentQueue", "enabled")}, kind: "StatefulSet", fileStorage: true},
 		{name: "receivers null falls back to default OTLP ports", edits: []helmValuesEdit{helmSet(nil, "receivers")}, kind: "Deployment"},
 		{name: "receivers null with persistentQueue enabled falls back to default OTLP ports", edits: []helmValuesEdit{helmSet(nil, "receivers"), helmSet(true, "persistentQueue", "enabled")}, kind: "StatefulSet", fileStorage: true},
 		{name: "receivers.grpc and receivers.http null fall back to default OTLP ports", edits: []helmValuesEdit{helmSet(nil, "receivers", "grpc"), helmSet(nil, "receivers", "http")}, kind: "Deployment"},
@@ -3969,8 +3969,8 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 		// boundary (63-char `<release>-headless`) and explicit DNS-1035
 		// overrides on digit-leading releases. Helm CLI itself enforces
 		// a 53-character release name limit, so the user-facing error
-		// recommends at most 53 characters and scopes the release-name
-		// pin advice to installs whose spec.serviceName already matches.
+		// recommends at most 53 characters and scopes the pin advice to
+		// installs whose existing spec.serviceName already matches.
 		for _, badDefaultRel := range []string{"1-prod", "123", "1e3", "My-Prod", long55Release} {
 			for _, unpinned := range []helmValuesEdit{
 				helmSet("", "persistentQueue", "serviceName"),
@@ -3983,12 +3983,25 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 					_, err := renderHelmTemplateWithReleaseAndLookupErr(t, badDefaultRel, tmpl, vals, nil)
 					if err == nil || !strings.Contains(err.Error(), "valid DNS-1035 label") {
 						t.Errorf("negative control failed: %s for unpinned release %q returned %v, want DNS-1035 error", tmpl, badDefaultRel, err)
-					} else if !strings.Contains(err.Error(), "pin persistentQueue.serviceName=") ||
-						!strings.Contains(err.Error(), "whose spec.serviceName already equals") ||
-						!strings.Contains(err.Error(), "--cascade=orphan") ||
-						!strings.Contains(err.Error(), "53 characters") ||
-						strings.Contains(err.Error(), "54 characters") {
-						t.Errorf("%s error for unpinned release %q = %v, want scoped offline upgrade pin, --cascade=orphan note, and 53-char DNS-1035 guidance without 54-char recommendation", tmpl, badDefaultRel, err)
+					} else {
+						errText := err.Error()
+						wantSubstrs := []string{
+							"pin persistentQueue.serviceName=",
+							"whose spec.serviceName already equals",
+							"--cascade=orphan",
+							"53 characters",
+							fmt.Sprintf("already equals %q", badDefaultRel),
+							fmt.Sprintf("pin persistentQueue.serviceName=%q", badDefaultRel),
+							fmt.Sprintf("already %q from an unreleased build", badDefaultRel+"-headless"),
+						}
+						for _, wantSubstr := range wantSubstrs {
+							if !strings.Contains(errText, wantSubstr) {
+								t.Errorf("%s error for unpinned release %q = %v, missing %q", tmpl, badDefaultRel, err, wantSubstr)
+							}
+						}
+						if strings.Contains(errText, "54 characters") {
+							t.Errorf("%s error for unpinned release %q = %v, unexpectedly recommends 54 characters", tmpl, badDefaultRel, err)
+						}
 					}
 				}
 			}
@@ -4476,7 +4489,13 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			"--set-string persistentQueue.serviceName=<release>",
 			"persistentQueue.serviceName: \"<release>\"",
 			"already equals `<release>`",
+			"Only when the existing `StatefulSet.spec.serviceName` already equals `<release>` (such as `v0.1.0`/`v0.2.0` installs), pin `persistentQueue.serviceName: \"<release>\"`",
+			"whose `StatefulSet.spec.serviceName` is already `<release>-headless`, do **not** pin `persistentQueue.serviceName: \"<release>\"`",
+			"offline `helm template` rejects `1-prod-headless` as non-DNS-1035",
+			"for offline upgrades of an existing digit-leading DNS-1123 release whose `StatefulSet.spec.serviceName` already equals `<release>`",
+			"53-character release-name limit",
 			"do **not** use `helm upgrade --dry-run=server`",
+			"helm get values <release> -n <namespace> -o yaml > current-values.yaml",
 			"helm template <release> deploy/helm/bigquery-otel-collector",
 			"collector-h",
 			"templates/service.yaml",
@@ -4485,16 +4504,28 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 				t.Errorf("deploy/README.md is missing required operator guidance %q", want)
 			}
 		}
+		getValuesIdx := strings.Index(readme, "helm get values <release> -n <namespace> -o yaml > current-values.yaml")
 		preCutoverIdx := strings.Index(readme, "helm template <release> deploy/helm/bigquery-otel-collector")
 		orphanIdx := strings.Index(readme, "kubectl delete statefulset <release> --cascade=orphan")
-		if preCutoverIdx < 0 || orphanIdx < 0 || preCutoverIdx > orphanIdx {
-			t.Errorf("deploy/README.md must document offline `helm template` pre-render (idx=%d) before `kubectl delete statefulset ... --cascade=orphan` (idx=%d)", preCutoverIdx, orphanIdx)
+		upgradeIdx := strings.Index(readme, "helm upgrade <release> deploy/helm/bigquery-otel-collector")
+		if getValuesIdx < 0 || preCutoverIdx < 0 || orphanIdx < 0 || upgradeIdx < 0 ||
+			getValuesIdx >= preCutoverIdx || preCutoverIdx >= orphanIdx || orphanIdx >= upgradeIdx {
+			t.Errorf("deploy/README.md cutover command order invalid (getValues=%d preRender=%d orphan=%d upgrade=%d)", getValuesIdx, preCutoverIdx, orphanIdx, upgradeIdx)
+		}
+		cutoverTemplateCmd := regexp.MustCompile(`(?s)helm template <release> deploy/helm/bigquery-otel-collector -n <namespace> \\\r?\n\s*-f current-values\.yaml \\\r?\n\s*--set persistentQueue\.enabled=true \\\r?\n\s*--set persistentQueue\.serviceName=""`)
+		if !cutoverTemplateCmd.MatchString(readme) {
+			t.Error("deploy/README.md cutover helm template pre-render must pass -f current-values.yaml, --set persistentQueue.enabled=true, and --set persistentQueue.serviceName=\"\"")
+		}
+		cutoverUpgradeCmd := regexp.MustCompile(`(?s)helm upgrade <release> deploy/helm/bigquery-otel-collector -n <namespace> \\\r?\n\s*-f current-values\.yaml \\\r?\n\s*--set persistentQueue\.enabled=true \\\r?\n\s*--set persistentQueue\.serviceName=""`)
+		if !cutoverUpgradeCmd.MatchString(readme) {
+			t.Error("deploy/README.md cutover helm upgrade must pass -f current-values.yaml, --set persistentQueue.enabled=true, and --set persistentQueue.serviceName=\"\"")
 		}
 		for _, forbid := range []string{
 			"skips that explicit-name check and still renders",
 			"--set persistentQueue.serviceName=<release>",
 			"persistentQueue.serviceName: <release>",
 			"54 characters",
+			"maxReleaseNameLength",
 		} {
 			if strings.Contains(readme, forbid) {
 				t.Errorf("deploy/README.md still contains stale or unquoted snippet %q", forbid)
@@ -4519,9 +4550,9 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 		if strings.Contains(valuesYAML, "skips that check and still renders") {
 			t.Errorf("%s/values.yaml still contains stale guidance claiming digit-leading empty serviceName renders -headless", helmChartDir)
 		}
-		gitOpsSnippet := regexp.MustCompile("(?m)^\\s*```yaml\\r?\\n\\s*persistentQueue:\\r?\\n\\s*enabled: true\\r?\\n\\s*serviceName: \"<release>\"[^\\n]*\\r?\\n\\s*```$")
+		gitOpsSnippet := regexp.MustCompile("(?m)^\\s*```yaml\\r?\\n\\s*persistentQueue:\\r?\\n\\s*enabled: true\\r?\\n\\s*serviceName: \"<release>\" # only when existing StatefulSet\\.spec\\.serviceName already equals \"<release>\"\\r?\\n\\s*```$")
 		if !gitOpsSnippet.MatchString(readme) {
-			t.Error("deploy/README.md is missing the fenced YAML values snippet for GitOps persistentQueue.serviceName: \"<release>\"")
+			t.Error("deploy/README.md is missing the fenced YAML values snippet for GitOps persistentQueue.serviceName: \"<release>\" scoped to existing spec.serviceName == \"<release>\"")
 		}
 		for _, stale := range []string{
 			"ServiceMonitor` / `PodMonitoring`",
@@ -4536,8 +4567,19 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 		if strings.Count(ci, reuseStripPattern) < 2 {
 			t.Errorf(".github/workflows/ci.yml must strip telemetry in both the awk filter and grep verification (found %d occurrences of %q, want >= 2)", strings.Count(ci, reuseStripPattern), reuseStripPattern)
 		}
-		if !strings.Contains(ci, "--set persistentQueue.enabled=true --set receivers=null") {
-			t.Error(".github/workflows/ci.yml is missing StatefulSet --set persistentQueue.enabled=true --set receivers=null render check")
+		activeCIRecvNull := false
+		for _, line := range strings.Split(strings.ReplaceAll(ci, "\r\n", "\n"), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			if strings.Contains(trimmed, `template bq-otel deploy/helm/bigquery-otel-collector --set persistentQueue.enabled=true --set receivers=null`) {
+				activeCIRecvNull = true
+				break
+			}
+		}
+		if !activeCIRecvNull {
+			t.Error(".github/workflows/ci.yml is missing uncommented StatefulSet --set persistentQueue.enabled=true --set receivers=null render check")
 		}
 	})
 }
@@ -5113,9 +5155,9 @@ func TestHelmCLITemplateValidation(t *testing.T) {
 			t.Errorf("helm template with --set-string persistentQueue.serviceName=<nil> returned err=%v stdout=%s stderr=%s, want DNS-1035 error", err, badNilOut, badNilErr)
 		}
 
-		// Helm enforces a 53-character release name ceiling, so a 53-char
-		// DNS-1035 release name renders cleanly with a 62-char
-		// `<release>-headless` StatefulSet Service.
+		// Helm enforces a 53-character release name ceiling, so a
+		// 53-char DNS-1035 release name renders cleanly with a
+		// 62-char `<release>-headless` StatefulSet Service.
 		rel53 := strings.Repeat("a", 53)
 		rel53Out, rel53Err, err := runHelm("template", rel53, chartPath,
 			"--set", "persistentQueue.enabled=true",
@@ -5137,7 +5179,7 @@ func TestHelmCLITemplateValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("receivers null with persistentQueue enabled keeps default OTLP ports on both Services", func(t *testing.T) {
+	t.Run("receivers_null_persistent_queue_enabled", func(t *testing.T) {
 		nullRecvOut, nullRecvErr, err := runHelm("template", "bq-otel", chartPath,
 			"--set", "persistentQueue.enabled=true",
 			"--set", "receivers=null",
