@@ -4,13 +4,19 @@
 package repocheck
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 )
@@ -196,17 +202,47 @@ func parseSemverParts(ver string) (parts [3]int, prerelease string, ok bool) {
 	return parts, m[4], true
 }
 
+func peekGoModDirective(rawLine string) (directive, rest string) {
+	i := 0
+	for i < len(rawLine) && (rawLine[i] == ' ' || rawLine[i] == '\t' || rawLine[i] == '\r') {
+		i++
+	}
+	if i >= len(rawLine) || (rawLine[i] == '/' && i+1 < len(rawLine) && rawLine[i+1] == '/') {
+		return "", ""
+	}
+	j := i
+	for !isGoModTokenDelimiter(rawLine, j) {
+		j++
+	}
+	return rawLine[i:j], rawLine[j:]
+}
+
+func opensGoModMultilineBlock(rest string) bool {
+	trimmed := strings.TrimLeft(rest, " \t\r")
+	if !strings.HasPrefix(trimmed, "(") {
+		return false
+	}
+	afterParen := strings.TrimLeft(trimmed[1:], " \t\r")
+	return afterParen == "" || strings.HasPrefix(afterParen, "//")
+}
+
 // parseGoModRequires returns the require entries of goModText whose versions
 // have the vMAJOR.MINOR.PATCH[-PRERELEASE] form. It accepts every require
 // spelling the go command accepts ("require (", "require(", space- or
 // tab-separated single lines, quoted module paths) and fails closed on
 // malformed require entries and on go.opentelemetry.io/ modules whose version
 // does not parse, so an OpenTelemetry requirement can never silently escape
-// the alignment checks. Other modules with versions outside that form (such as
-// +incompatible releases) are skipped.
+// the alignment checks. Outside require blocks, only the leading directive
+// token is peeked so non-require directives and blocks (retract, exclude,
+// replace, ...) with bracketed or quoted arguments are skipped without strict
+// require lexing. Other modules with versions outside vMAJOR.MINOR.PATCH form
+// (such as +incompatible releases) are skipped.
 func parseGoModRequires(goModText string) ([]parsedModVersion, error) {
 	inBlock := false
+	inOtherBlock := false
 	blockStart := 0
+	otherBlockStart := 0
+	otherBlockDirective := ""
 	var out []parsedModVersion
 
 	addEntry := func(lineNo int, fields []goModToken) error {
@@ -261,6 +297,31 @@ func parseGoModRequires(goModText string) ([]parsedModVersion, error) {
 			nextStart = lineStart + nlOffset + 1
 		}
 
+		if inOtherBlock {
+			lineStart = nextStart
+			trimmed := strings.TrimLeft(rawLine, " \t\r")
+			if strings.HasPrefix(trimmed, ")") {
+				afterParen := strings.TrimLeft(trimmed[1:], " \t\r")
+				if afterParen != "" && !strings.HasPrefix(afterParen, "//") {
+					return nil, fmt.Errorf("go.mod:%d: unexpected tokens after the closing paren of a %s block", lineNo, otherBlockDirective)
+				}
+				inOtherBlock = false
+			}
+			continue
+		}
+		if !inBlock {
+			directive, rest := peekGoModDirective(rawLine)
+			if directive != "require" {
+				lineStart = nextStart
+				if directive != "" && opensGoModMultilineBlock(rest) {
+					inOtherBlock = true
+					otherBlockStart = lineNo
+					otherBlockDirective = directive
+				}
+				continue
+			}
+		}
+
 		fields, err := lexGoModLineTokens(rawLine, lineStart, lineNo)
 		if err != nil {
 			return nil, err
@@ -301,6 +362,9 @@ func parseGoModRequires(goModText string) ([]parsedModVersion, error) {
 	}
 	if inBlock {
 		return nil, fmt.Errorf("go.mod:%d: unterminated require block", blockStart)
+	}
+	if inOtherBlock {
+		return nil, fmt.Errorf("go.mod:%d: unterminated %s block", otherBlockStart, otherBlockDirective)
 	}
 	return out, nil
 }
@@ -678,29 +742,50 @@ require (
 
 	t.Run("dynamic_patch_skew_mutates_quoted_tabbed_crlf_and_comment_decoy_requires", func(t *testing.T) {
 		for _, tc := range []struct {
-			name  string
-			goMod string
+			name        string
+			goMod       string
+			wantMutated string
+			wantOldVer  string
+			wantNewVer  string
 		}{
 			{
 				name: "quoted_module_path",
-				goMod: strings.Replace(fixtureGoMod,
+				goMod: mutateFixture(t, fixtureGoMod,
 					"\tgo.opentelemetry.io/otel v1.48.0\n",
-					"\t\"go.opentelemetry.io/otel\" v1.48.0\n", 1),
+					"\t\"go.opentelemetry.io/otel\" v1.48.0\n"),
+				wantMutated: mutateFixture(t, fixtureGoMod,
+					"\tgo.opentelemetry.io/otel v1.48.0\n",
+					"\t\"go.opentelemetry.io/otel\" v1.48.1\n"),
+				wantOldVer: "v1.48.0",
+				wantNewVer: "v1.48.1",
 			},
 			{
 				name: "quoted_module_and_quoted_version_with_tabs",
-				goMod: strings.Replace(fixtureGoMod,
+				goMod: mutateFixture(t, fixtureGoMod,
 					"\tgo.opentelemetry.io/otel v1.48.0\n",
-					"\t\"go.opentelemetry.io/otel\"\t\t\"v1.48.0\"\n", 1),
+					"\t\"go.opentelemetry.io/otel\"\t\t\"v1.48.0\"\n"),
+				wantMutated: mutateFixture(t, fixtureGoMod,
+					"\tgo.opentelemetry.io/otel v1.48.0\n",
+					"\t\"go.opentelemetry.io/otel\"\t\t\"v1.48.1\"\n"),
+				wantOldVer: "v1.48.0",
+				wantNewVer: "v1.48.1",
 			},
 			{
 				name: "crlf_with_leading_comment_decoy",
 				goMod: strings.ReplaceAll(
 					"// Decoy comment: go.opentelemetry.io/otel v1.48.0 must not be edited.\n"+
-						strings.Replace(fixtureGoMod,
+						mutateFixture(t, fixtureGoMod,
 							"\tgo.opentelemetry.io/otel v1.48.0\n",
-							"\t\"go.opentelemetry.io/otel\"   v1.48.0\n", 1),
+							"\t\"go.opentelemetry.io/otel\"   v1.48.0\n"),
 					"\n", "\r\n"),
+				wantMutated: strings.ReplaceAll(
+					"// Decoy comment: go.opentelemetry.io/otel v1.48.0 must not be edited.\n"+
+						mutateFixture(t, fixtureGoMod,
+							"\tgo.opentelemetry.io/otel v1.48.0\n",
+							"\t\"go.opentelemetry.io/otel\"   v1.48.1\n"),
+					"\n", "\r\n"),
+				wantOldVer: "v1.48.0",
+				wantNewVer: "v1.48.1",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -711,11 +796,180 @@ require (
 				if err != nil {
 					t.Fatalf("mutateFirstOTelV1PatchSkew: %v", err)
 				}
+				if oldVer != tc.wantOldVer || newVer != tc.wantNewVer {
+					t.Fatalf("versions = (%q -> %q), want (%q -> %q)", oldVer, newVer, tc.wantOldVer, tc.wantNewVer)
+				}
+				if mutated != tc.wantMutated {
+					t.Fatalf("mutated go.mod mismatch:\ngot:\n%q\nwant:\n%q", mutated, tc.wantMutated)
+				}
 				probs := checkOTelGoModAlignment(mutated)
 				if len(probs) == 0 || !strings.Contains(probs[0], "stable v1.x go.opentelemetry.io/otel modules") {
 					t.Fatalf("expected mutated skew (%s -> %s) to fail alignment, got %v\nmutated:\n%s",
 						oldVer, newVer, probs, mutated)
 				}
+			})
+		}
+	})
+
+	t.Run("accepts_retract_exclude_and_replace_directives", func(t *testing.T) {
+		type wantRetract struct {
+			Low  string
+			High string
+		}
+		cases := []struct {
+			name        string
+			directive   string
+			wantRetract []wantRetract
+		}{
+			{
+				name:        "single_line_retract_range",
+				directive:   `retract ["v1.2.0", "v1.2.1"] // bad builds`,
+				wantRetract: []wantRetract{{Low: "v1.2.0", High: "v1.2.1"}},
+			},
+			{
+				name:        "single_line_retract_range_spaced_brackets",
+				directive:   `retract [ "v1.2.0", "v1.2.1" ]`,
+				wantRetract: []wantRetract{{Low: "v1.2.0", High: "v1.2.1"}},
+			},
+			{
+				name: "multiline_retract_block",
+				directive: "retract (\n" +
+					"\t// ) comment inside retract block\n" +
+					"\t[\"v1.3.0\", \"v1.3.1\"] // bad\n" +
+					"\tv1.4.0\n" +
+					")",
+				wantRetract: []wantRetract{
+					{Low: "v1.3.0", High: "v1.3.1"},
+					{Low: "v1.4.0", High: "v1.4.0"},
+				},
+			},
+			{
+				name: "glued_paren_retract_block_and_empty_retract",
+				directive: "retract()\nretract ()\nretract(\n" +
+					"\t[\"v1.5.0\", \"v1.5.1\"]\n" +
+					")",
+				wantRetract: []wantRetract{{Low: "v1.5.0", High: "v1.5.1"}},
+			},
+			{
+				name: "exclude_and_replace_blocks_and_single_lines",
+				directive: "exclude go.opentelemetry.io/otel v1.46.0\n" +
+					"exclude (\n" +
+					"\tgo.opentelemetry.io/otel v1.47.0\n" +
+					")\n" +
+					"replace example.com/a v1.0.0 => \"./a(b)\"\n" +
+					"replace (\n" +
+					"\tgo.opentelemetry.io/otel/trace v1.47.0 => ./local/trace\n" +
+					")",
+			},
+			{
+				name:      "ignore_block_with_require_entry",
+				directive: "ignore (\n\trequire\n)",
+			},
+			{
+				name:      "exclude_block_with_comment_decoy_and_require_entry",
+				directive: "exclude (\n\t// ) decoy\n\trequire v1.0.0\n)",
+			},
+			{
+				name: "empty_retract_after_closed_retract_block",
+				directive: "retract (\n" +
+					"\tv1.5.0\n" +
+					")\nretract()\nretract ()",
+				wantRetract: []wantRetract{{Low: "v1.5.0", High: "v1.5.0"}},
+			},
+			{
+				name:      "exclude_block_with_opening_comment_and_require_entry",
+				directive: "exclude ( // note\n\trequire v1.0.0\n)",
+			},
+			{
+				name:        "retract_block_with_indented_closing_paren",
+				directive:   "retract (\n\tv1.0.0\n\t)",
+				wantRetract: []wantRetract{{Low: "v1.0.0", High: "v1.0.0"}},
+			},
+			{
+				name:        "retract_block_with_trailing_comment_after_closing_paren",
+				directive:   "retract (\n\tv1.0.0\n) // done",
+				wantRetract: []wantRetract{{Low: "v1.0.0", High: "v1.0.0"}},
+			},
+		}
+
+		goBin, goLookErr := exec.LookPath("go")
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				checkAlignedAndSkew := func(t *testing.T, alignedSuffix, skewSuffix string) {
+					t.Helper()
+					withDirectives := fixtureGoMod + "\n" + tc.directive + "\n" + alignedSuffix
+					if probs := checkOTelGoModAlignment(withDirectives); len(probs) > 0 {
+						t.Fatalf("expected valid non-require directives to align, got %v", probs)
+					}
+
+					skewAfterDirectives := fixtureGoMod + "\n" + tc.directive + "\n" + skewSuffix
+					skewProbs := checkOTelGoModAlignment(skewAfterDirectives)
+					if len(skewProbs) == 0 || !strings.Contains(skewProbs[0], "stable v1.x go.opentelemetry.io/otel modules") ||
+						!strings.Contains(skewProbs[0], "go.opentelemetry.io/otel/log") {
+						t.Fatalf("expected skew after non-require directives to fail alignment, got %v", skewProbs)
+					}
+
+					if goLookErr != nil {
+						t.Log("go binary not in PATH; skipping go mod edit -json cross-check")
+						return
+					}
+					modPath := filepath.Join(t.TempDir(), "go.mod")
+					if err := os.WriteFile(modPath, []byte(withDirectives), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					defer cancel()
+					cmd := newBoundedCommand(ctx, goBin, "mod", "edit", "-json", modPath)
+					out, err := cmd.CombinedOutput()
+					if err != nil {
+						failIfBoundedCommandTimedOut(ctx, t, "go mod edit -json", err, out)
+						t.Fatalf("go mod edit -json failed on valid fixture: %v\n%s", err, out)
+					}
+					var parsed struct {
+						Require []struct {
+							Path    string `json:"Path"`
+							Version string `json:"Version"`
+						} `json:"Require"`
+						Retract []struct {
+							Low  string `json:"Low"`
+							High string `json:"High"`
+						} `json:"Retract"`
+					}
+					if err := json.Unmarshal(out, &parsed); err != nil {
+						t.Fatalf("decoding go mod edit -json output: %v\n%s", err, out)
+					}
+					gotEntries, err := parseGoModRequires(withDirectives)
+					if err != nil {
+						t.Fatalf("parseGoModRequires: %v", err)
+					}
+					var gotPairs []string
+					for _, e := range gotEntries {
+						gotPairs = append(gotPairs, e.module+"@"+e.version)
+					}
+					var wantPairs []string
+					for _, r := range parsed.Require {
+						if _, _, ok := parseSemverParts(r.Version); ok {
+							wantPairs = append(wantPairs, r.Path+"@"+r.Version)
+						}
+					}
+					if !slices.Equal(gotPairs, wantPairs) {
+						t.Fatalf("parseGoModRequires pairs = %v, go mod edit -json = %v", gotPairs, wantPairs)
+					}
+					var gotRetracts []wantRetract
+					for _, r := range parsed.Retract {
+						gotRetracts = append(gotRetracts, wantRetract{Low: r.Low, High: r.High})
+					}
+					if !slices.Equal(gotRetracts, tc.wantRetract) {
+						t.Fatalf("go mod edit -json Retract = %+v, want %+v", gotRetracts, tc.wantRetract)
+					}
+				}
+
+				checkAlignedAndSkew(t,
+					"require(\n\tgo.opentelemetry.io/otel/log v1.48.0\n)\n",
+					"require(\n\tgo.opentelemetry.io/otel/log v1.47.0\n)\n")
+				checkAlignedAndSkew(t,
+					"\trequire go.opentelemetry.io/otel/log v1.48.0\n",
+					"\trequire go.opentelemetry.io/otel/log v1.47.0\n")
 			})
 		}
 	})
@@ -791,6 +1045,42 @@ require (
 		withIncompatible := fixtureGoMod + "\nrequire github.com/example/legacy v2.0.0+incompatible\n"
 		if probs := checkOTelGoModAlignment(withIncompatible); len(probs) > 0 {
 			t.Errorf("expected a non-OpenTelemetry +incompatible requirement to be ignored, got %v", probs)
+		}
+	})
+
+	t.Run("fails_closed_on_malformed_non_require_blocks", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			suffix      string
+			wantProblem string
+		}{
+			{
+				name:        "unterminated_retract_block",
+				suffix:      "\nretract (\n\tv1.0.0\n",
+				wantProblem: "unterminated retract block",
+			},
+			{
+				name:        "unterminated_exclude_block",
+				suffix:      "\nexclude (\n\tgo.opentelemetry.io/otel v1.47.0\n",
+				wantProblem: "unterminated exclude block",
+			},
+			{
+				name:        "trailing_token_after_retract_close",
+				suffix:      "\nretract (\n\tv1.0.0\n) extra\n",
+				wantProblem: "unexpected tokens after the closing paren of a retract block",
+			},
+			{
+				name:        "trailing_require_after_exclude_close",
+				suffix:      "\nexclude (\n\tgo.opentelemetry.io/otel v1.47.0\n) require go.opentelemetry.io/otel/log v1.47.0\n",
+				wantProblem: "unexpected tokens after the closing paren of a exclude block",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				probs := checkOTelGoModAlignment(fixtureGoMod + tc.suffix)
+				if len(probs) != 1 || !strings.Contains(probs[0], tc.wantProblem) {
+					t.Errorf("expected exactly one %q problem, got %v", tc.wantProblem, probs)
+				}
+			})
 		}
 	})
 
