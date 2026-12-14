@@ -684,6 +684,7 @@ func promAlertValidateExpr(
 		visitedSelectors:      map[int]bool{},
 		ratedSelectors:        map[int]bool{},
 		nonRatedRateSelectors: map[int]bool{},
+		absentSelectors:       map[int]bool{},
 		prefix:                prefix,
 	}
 	topVal := parser.parseExpr(1)
@@ -691,7 +692,7 @@ func promAlertValidateExpr(
 	parsedFullExpr := !parser.failed && parser.pos == len(masked)
 	if !parsedFullExpr {
 		problems = append(problems, fmt.Sprintf("%s: could not parse PromQL expression for join-key validation", prefix))
-	} else if topVal.hasRange && !topVal.isSubquery {
+	} else if topVal.hasRange {
 		problems = append(problems, fmt.Sprintf("%s: expression cannot evaluate to a bare range vector", prefix))
 	}
 	problems = append(problems, parser.problems...)
@@ -699,14 +700,16 @@ func promAlertValidateExpr(
 	for _, rc := range rateChecks {
 		isRated := parser.ratedSelectors[rc.start] ||
 			(!parsedFullExpr && !parser.visitedSelectors[rc.start] && rc.hasRateFn && rc.hasValidRangeTail)
-		isDirectAbsent := rc.hasAbsentFn && isPromAlertAbsentCloseTail(rc.after)
-		isDirectAbsentOverTime := rc.hasAbsentOverTimeFn && rc.hasValidRangeTail
+		isDirectAbsent := parser.absentSelectors[rc.start] ||
+			(!parsedFullExpr && !parser.visitedSelectors[rc.start] && rc.hasAbsentFn && isPromAlertAbsentCloseTail(rc.after))
+		isDirectAbsentOverTime := parser.absentSelectors[rc.start] ||
+			(!parsedFullExpr && !parser.visitedSelectors[rc.start] && rc.hasAbsentOverTimeFn && rc.hasValidRangeTail)
 		wantRated := rc.kind == "counter" || rc.kind == "histogram"
 		if wantRated && !isRated && !isDirectAbsent && !isDirectAbsentOverTime && (!rc.hasAbsentOverTimeFn || rc.hasAnyRange) && (!rc.hasAbsentFn || !rc.hasAnyRange) {
-			problems = append(problems, fmt.Sprintf("%s: %s is a %s and must be wrapped in rate(...[<duration>]) or increase(...[<duration>])", prefix, rc.baseName, rc.kind))
+			problems = append(problems, fmt.Sprintf("%s: %s is %s and must be wrapped in rate(...[<duration>]) or increase(...[<duration>])", prefix, rc.baseName, promAlertMetricKindPhrase(rc.kind)))
 		}
 		if !wantRated && (rc.hasRateFn || parser.nonRatedRateSelectors[rc.start]) {
-			problems = append(problems, fmt.Sprintf("%s: %s is a %s and must not be wrapped in rate() or increase()", prefix, rc.baseName, rc.kind))
+			problems = append(problems, fmt.Sprintf("%s: %s is %s and must not be wrapped in rate() or increase()", prefix, rc.baseName, promAlertMetricKindPhrase(rc.kind)))
 		}
 	}
 
@@ -807,13 +810,17 @@ func promAlertValidateExpr(
 
 type promAlertExprVal struct {
 	isScalar             bool
+	isString             bool
+	strVal               string
 	isDirectSelector     bool
 	hasRange             bool
 	isSubquery           bool
-	modifiersValid       bool
+	modifiersInvalid     bool
+	hasRatedResult       bool
 	selectorStart        int
 	selectorBaseName     string
 	selectorKind         string
+	rawSelectors         []int
 	directSelectorLabels map[string]bool
 	declaredLabels       map[string]bool
 	survivingLabels      map[string]bool
@@ -830,6 +837,7 @@ type promAlertJoinParser struct {
 	visitedSelectors      map[int]bool
 	ratedSelectors        map[int]bool
 	nonRatedRateSelectors map[int]bool
+	absentSelectors       map[int]bool
 	prefix                string
 	problems              []string
 	failed                bool
@@ -903,77 +911,437 @@ func isPromAlertLabelPreservingAggregationOp(lower string) bool {
 	return false
 }
 
-func isPromAlertRangeVectorFunc(lower string) bool {
-	if strings.HasSuffix(lower, "_over_time") {
-		return true
+func mergeRawSelectorIdxs(a, b []int) []int {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
 	}
-	switch lower {
-	case "rate", "increase", "irate", "delta", "idelta", "deriv",
-		"predict_linear", "resets", "changes", "holt_winters",
-		"double_exponential_smoothing":
-		return true
+	out := make([]int, 0, len(a)+len(b))
+	seen := make(map[int]bool, len(a)+len(b))
+	for _, id := range a {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
 	}
-	return false
+	for _, id := range b {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
-func evalPromAlertFunc(lower string, args []promAlertExprVal) promAlertExprVal {
-	switch lower {
-	case "vector":
+func promAlertMetricKindPhrase(kind string) string {
+	if kind == "updown" {
+		return "an updown"
+	}
+	return "a " + kind
+}
+
+type promAlertArgKind uint8
+
+const (
+	promArgVector promAlertArgKind = iota + 1
+	promArgMatrix
+	promArgScalar
+	promArgString
+)
+
+type promAlertFuncSig struct {
+	minArgs  int
+	maxArgs  int // -1 for variadic trailing args
+	params   []promAlertArgKind
+	variadic promAlertArgKind
+}
+
+var (
+	promSigVec1       = promAlertFuncSig{minArgs: 1, maxArgs: 1, params: []promAlertArgKind{promArgVector}}
+	promSigVec0Or1    = promAlertFuncSig{minArgs: 0, maxArgs: 1, params: []promAlertArgKind{promArgVector}}
+	promSigVecScalar  = promAlertFuncSig{minArgs: 2, maxArgs: 2, params: []promAlertArgKind{promArgVector, promArgScalar}}
+	promSigMat1       = promAlertFuncSig{minArgs: 1, maxArgs: 1, params: []promAlertArgKind{promArgMatrix}}
+	promSigMat2Scalar = promAlertFuncSig{minArgs: 3, maxArgs: 3, params: []promAlertArgKind{promArgMatrix, promArgScalar, promArgScalar}}
+
+	promAlertFuncSignatures = map[string]promAlertFuncSig{
+		"abs":                          promSigVec1,
+		"absent":                       promSigVec1,
+		"absent_over_time":             promSigMat1,
+		"acos":                         promSigVec1,
+		"acosh":                        promSigVec1,
+		"asin":                         promSigVec1,
+		"asinh":                        promSigVec1,
+		"atan":                         promSigVec1,
+		"atanh":                        promSigVec1,
+		"avg_over_time":                promSigMat1,
+		"ceil":                         promSigVec1,
+		"changes":                      promSigMat1,
+		"clamp":                        {minArgs: 3, maxArgs: 3, params: []promAlertArgKind{promArgVector, promArgScalar, promArgScalar}},
+		"clamp_max":                    promSigVecScalar,
+		"clamp_min":                    promSigVecScalar,
+		"cos":                          promSigVec1,
+		"cosh":                         promSigVec1,
+		"count_over_time":              promSigMat1,
+		"day_of_month":                 promSigVec0Or1,
+		"day_of_week":                  promSigVec0Or1,
+		"day_of_year":                  promSigVec0Or1,
+		"days_in_month":                promSigVec0Or1,
+		"deg":                          promSigVec1,
+		"delta":                        promSigMat1,
+		"deriv":                        promSigMat1,
+		"double_exponential_smoothing": promSigMat2Scalar,
+		"exp":                          promSigVec1,
+		"floor":                        promSigVec1,
+		"histogram_avg":                promSigVec1,
+		"histogram_count":              promSigVec1,
+		"histogram_fraction":           {minArgs: 3, maxArgs: 3, params: []promAlertArgKind{promArgScalar, promArgScalar, promArgVector}},
+		"histogram_quantile":           {minArgs: 2, maxArgs: 2, params: []promAlertArgKind{promArgScalar, promArgVector}},
+		"histogram_stddev":             promSigVec1,
+		"histogram_stdvar":             promSigVec1,
+		"histogram_sum":                promSigVec1,
+		"holt_winters":                 promSigMat2Scalar,
+		"hour":                         promSigVec0Or1,
+		"idelta":                       promSigMat1,
+		"increase":                     promSigMat1,
+		"info":                         {minArgs: 1, maxArgs: 2, params: []promAlertArgKind{promArgVector, promArgVector}},
+		"irate":                        promSigMat1,
+		"label_join":                   {minArgs: 4, maxArgs: -1, params: []promAlertArgKind{promArgVector, promArgString, promArgString}, variadic: promArgString},
+		"label_replace":                {minArgs: 5, maxArgs: 5, params: []promAlertArgKind{promArgVector, promArgString, promArgString, promArgString, promArgString}},
+		"last_over_time":               promSigMat1,
+		"ln":                           promSigVec1,
+		"log10":                        promSigVec1,
+		"log2":                         promSigVec1,
+		"mad_over_time":                promSigMat1,
+		"max_over_time":                promSigMat1,
+		"min_over_time":                promSigMat1,
+		"minute":                       promSigVec0Or1,
+		"month":                        promSigVec0Or1,
+		"pi":                           {minArgs: 0, maxArgs: 0},
+		"predict_linear":               {minArgs: 2, maxArgs: 2, params: []promAlertArgKind{promArgMatrix, promArgScalar}},
+		"present_over_time":            promSigMat1,
+		"quantile_over_time":           {minArgs: 2, maxArgs: 2, params: []promAlertArgKind{promArgScalar, promArgMatrix}},
+		"rad":                          promSigVec1,
+		"rate":                         promSigMat1,
+		"resets":                       promSigMat1,
+		"round":                        {minArgs: 1, maxArgs: 2, params: []promAlertArgKind{promArgVector, promArgScalar}},
+		"scalar":                       promSigVec1,
+		"sgn":                          promSigVec1,
+		"sin":                          promSigVec1,
+		"sinh":                         promSigVec1,
+		"sort":                         promSigVec1,
+		"sort_by_label":                {minArgs: 2, maxArgs: -1, params: []promAlertArgKind{promArgVector}, variadic: promArgString},
+		"sort_by_label_desc":           {minArgs: 2, maxArgs: -1, params: []promAlertArgKind{promArgVector}, variadic: promArgString},
+		"sort_desc":                    promSigVec1,
+		"sqrt":                         promSigVec1,
+		"stddev_over_time":             promSigMat1,
+		"stdvar_over_time":             promSigMat1,
+		"sum_over_time":                promSigMat1,
+		"tan":                          promSigVec1,
+		"tanh":                         promSigVec1,
+		"time":                         {minArgs: 0, maxArgs: 0},
+		"timestamp":                    promSigVec1,
+		"vector":                       {minArgs: 1, maxArgs: 1, params: []promAlertArgKind{promArgScalar}},
+		"year":                         promSigVec0Or1,
+	}
+)
+
+func promArgCountDesc(sig promAlertFuncSig) string {
+	if sig.maxArgs < 0 {
+		return fmt.Sprintf("at least %d arguments", sig.minArgs)
+	}
+	if sig.minArgs == sig.maxArgs {
+		if sig.minArgs == 1 {
+			return "1 argument"
+		}
+		return fmt.Sprintf("%d arguments", sig.minArgs)
+	}
+	return fmt.Sprintf("%d to %d arguments", sig.minArgs, sig.maxArgs)
+}
+
+func promValidateFuncArgs(p *promAlertJoinParser, fn string, sig promAlertFuncSig, args []promAlertExprVal) bool {
+	valid := true
+	if len(args) < sig.minArgs || (sig.maxArgs >= 0 && len(args) > sig.maxArgs) {
+		switch fn {
+		case "absent":
+			p.problems = append(p.problems, fmt.Sprintf("%s: absent() requires a single instant vector argument", p.prefix))
+		case "absent_over_time":
+			p.problems = append(p.problems, fmt.Sprintf("%s: absent_over_time() requires a single range vector or subquery argument", p.prefix))
+		case "rate", "increase", "irate":
+			p.problems = append(p.problems, fmt.Sprintf("%s: %s() requires a single range vector argument", p.prefix, fn))
+		default:
+			p.problems = append(p.problems, fmt.Sprintf("%s: function %s() expects %s, got %d", p.prefix, fn, promArgCountDesc(sig), len(args)))
+		}
+		valid = false
+	}
+	for i, a := range args {
+		var want promAlertArgKind
+		switch {
+		case i < len(sig.params):
+			want = sig.params[i]
+		case sig.variadic != 0:
+			want = sig.variadic
+		default:
+			continue
+		}
+		switch want {
+		case promArgVector:
+			if a.isScalar || a.isString || a.hasRange {
+				valid = false
+				switch {
+				case fn == "absent" && len(args) == 1:
+					p.problems = append(p.problems, fmt.Sprintf("%s: absent() requires a single instant vector argument", p.prefix))
+				case a.hasRange:
+					p.problems = append(p.problems, fmt.Sprintf("%s: function %s() cannot take a range vector argument", p.prefix, fn))
+				default:
+					p.problems = append(p.problems, fmt.Sprintf("%s: function %s() argument %d must be an instant vector", p.prefix, fn, i+1))
+				}
+			}
+		case promArgMatrix:
+			if a.isScalar || a.isString || !a.hasRange {
+				valid = false
+				switch fn {
+				case "absent_over_time":
+					if len(args) == 1 {
+						p.problems = append(p.problems, fmt.Sprintf("%s: absent_over_time() requires a single range vector or subquery argument", p.prefix))
+					} else {
+						p.problems = append(p.problems, fmt.Sprintf("%s: function %s() argument %d must be a range vector", p.prefix, fn, i+1))
+					}
+				case "rate", "increase", "irate":
+					if len(args) == 1 {
+						p.problems = append(p.problems, fmt.Sprintf("%s: %s() requires a single range vector argument", p.prefix, fn))
+					} else {
+						p.problems = append(p.problems, fmt.Sprintf("%s: function %s() argument %d must be a range vector", p.prefix, fn, i+1))
+					}
+				default:
+					p.problems = append(p.problems, fmt.Sprintf("%s: function %s() argument %d must be a range vector", p.prefix, fn, i+1))
+				}
+			}
+		case promArgScalar:
+			if !a.isScalar {
+				valid = false
+				p.problems = append(p.problems, fmt.Sprintf("%s: function %s() argument %d must be a scalar", p.prefix, fn, i+1))
+			}
+		case promArgString:
+			if !a.isString {
+				valid = false
+				p.problems = append(p.problems, fmt.Sprintf("%s: function %s() argument %d must be a string", p.prefix, fn, i+1))
+			}
+		}
+	}
+	return valid
+}
+
+// promReplacementCanBeEmpty reports whether a Go regexp replacement template
+// could expand to "" on a matching input (for example "" or "$1").
+func promReplacementCanBeEmpty(rep string) bool {
+	if rep == "" {
+		return true
+	}
+	for i := 0; i < len(rep); {
+		if rep[i] != '$' {
+			return false
+		}
+		if i+1 >= len(rep) {
+			return false
+		}
+		next := rep[i+1]
+		if next == '$' {
+			return false
+		}
+		if next == '{' {
+			closeIdx := strings.IndexByte(rep[i+2:], '}')
+			if closeIdx < 0 {
+				return false
+			}
+			i += 2 + closeIdx + 1
+			continue
+		}
+		if (next >= '0' && next <= '9') || (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || next == '_' {
+			i += 2
+			for i < len(rep) {
+				c := rep[i]
+				if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+					i++
+					continue
+				}
+				break
+			}
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func evalPromAlertFunc(p *promAlertJoinParser, fn string, args []promAlertExprVal) promAlertExprVal {
+	anyModInvalid := false
+	for _, a := range args {
+		if a.modifiersInvalid {
+			anyModInvalid = true
+		}
+	}
+	switch fn {
+	case "vector", "day_of_month", "day_of_week", "day_of_year",
+		"days_in_month", "hour", "minute", "month", "year":
+		if fn != "vector" && len(args) == 1 && !args[0].isScalar && !args[0].isString {
+			a := args[0]
+			return promAlertExprVal{
+				modifiersInvalid: anyModInvalid,
+				hasRatedResult:   a.hasRatedResult,
+				rawSelectors:     slices.Clone(a.rawSelectors),
+				declaredLabels:   copyLabelSet(a.declaredLabels),
+				survivingLabels:  copyLabelSet(a.survivingLabels),
+			}
+		}
 		return promAlertExprVal{
-			declaredLabels:  map[string]bool{},
-			survivingLabels: map[string]bool{},
+			modifiersInvalid: anyModInvalid,
+			declaredLabels:   map[string]bool{},
+			survivingLabels:  map[string]bool{},
 		}
 	case "absent":
 		if len(args) == 1 && args[0].isDirectSelector && !args[0].hasRange {
 			return promAlertExprVal{
-				declaredLabels:  copyLabelSet(args[0].directSelectorLabels),
-				survivingLabels: copyLabelSet(args[0].directSelectorLabels),
+				modifiersInvalid: anyModInvalid,
+				declaredLabels:   copyLabelSet(args[0].directSelectorLabels),
+				survivingLabels:  copyLabelSet(args[0].directSelectorLabels),
 			}
 		}
 		return promAlertExprVal{
-			declaredLabels:  map[string]bool{},
-			survivingLabels: map[string]bool{},
+			modifiersInvalid: anyModInvalid,
+			declaredLabels:   map[string]bool{},
+			survivingLabels:  map[string]bool{},
 		}
 	case "absent_over_time":
 		if len(args) == 1 && args[0].isDirectSelector && args[0].hasRange && !args[0].isSubquery {
 			return promAlertExprVal{
-				declaredLabels:  copyLabelSet(args[0].directSelectorLabels),
-				survivingLabels: copyLabelSet(args[0].directSelectorLabels),
+				modifiersInvalid: anyModInvalid,
+				declaredLabels:   copyLabelSet(args[0].directSelectorLabels),
+				survivingLabels:  copyLabelSet(args[0].directSelectorLabels),
 			}
 		}
 		return promAlertExprVal{
-			declaredLabels:  map[string]bool{},
-			survivingLabels: map[string]bool{},
+			modifiersInvalid: anyModInvalid,
+			declaredLabels:   map[string]bool{},
+			survivingLabels:  map[string]bool{},
 		}
-	case "scalar", "time":
-		return promAlertExprVal{isScalar: true}
+	case "scalar", "time", "pi":
+		return promAlertExprVal{
+			isScalar:         true,
+			modifiersInvalid: anyModInvalid,
+		}
 	case "histogram_quantile":
-		for _, a := range args {
-			if !a.isScalar {
-				surviving := copyLabelSet(a.survivingLabels)
-				delete(surviving, "le")
-				return promAlertExprVal{
-					declaredLabels:  copyLabelSet(a.declaredLabels),
-					survivingLabels: surviving,
+		if len(args) == 2 && !args[1].isScalar && !args[1].isString {
+			a := args[1]
+			surviving := copyLabelSet(a.survivingLabels)
+			delete(surviving, "le")
+			return promAlertExprVal{
+				modifiersInvalid: anyModInvalid,
+				hasRatedResult:   a.hasRatedResult,
+				rawSelectors:     slices.Clone(a.rawSelectors),
+				declaredLabels:   copyLabelSet(a.declaredLabels),
+				survivingLabels:  surviving,
+			}
+		}
+		return promAlertExprVal{modifiersInvalid: anyModInvalid}
+	case "rate", "increase", "irate":
+		if len(args) == 1 && !args[0].isScalar && !args[0].isString {
+			a := args[0]
+			return promAlertExprVal{
+				modifiersInvalid: anyModInvalid,
+				hasRatedResult:   true,
+				declaredLabels:   copyLabelSet(a.declaredLabels),
+				survivingLabels:  copyLabelSet(a.survivingLabels),
+			}
+		}
+		return promAlertExprVal{modifiersInvalid: anyModInvalid}
+	case "label_replace":
+		if len(args) != 5 {
+			return promAlertExprVal{modifiersInvalid: anyModInvalid}
+		}
+		a := args[0]
+		outDeclared := copyLabelSet(a.declaredLabels)
+		outSurviving := copyLabelSet(a.survivingLabels)
+		if args[1].isString && args[2].isString && args[4].isString {
+			dst := args[1].strVal
+			rep := args[2].strVal
+			reSrc := args[4].strVal
+			if dst == "" || !isPromGroupingIdent(dst) {
+				p.problems = append(p.problems, fmt.Sprintf("%s: label_replace() invalid destination label %q", p.prefix, dst))
+			} else if re, err := regexp.Compile("^(?s:" + reSrc + ")$"); err != nil {
+				p.problems = append(p.problems, fmt.Sprintf("%s: label_replace() invalid regex %q: %v", p.prefix, reSrc, err))
+			} else {
+				if rep != "" {
+					outDeclared[dst] = true
+				}
+				if promReplacementCanBeEmpty(rep) {
+					delete(outSurviving, dst)
+				} else if re.MatchString("") {
+					outSurviving[dst] = true
 				}
 			}
 		}
-		return promAlertExprVal{isScalar: true}
-	default:
-		for _, a := range args {
-			if !a.isScalar {
-				out := a
-				out.isDirectSelector = false
-				out.hasRange = false
-				out.isSubquery = false
-				out.selectorStart = -1
-				out.selectorBaseName = ""
-				out.selectorKind = ""
-				out.directSelectorLabels = nil
-				return out
+		return promAlertExprVal{
+			modifiersInvalid: anyModInvalid,
+			hasRatedResult:   a.hasRatedResult,
+			rawSelectors:     slices.Clone(a.rawSelectors),
+			declaredLabels:   outDeclared,
+			survivingLabels:  outSurviving,
+		}
+	case "label_join":
+		if len(args) < 4 {
+			return promAlertExprVal{modifiersInvalid: anyModInvalid}
+		}
+		a := args[0]
+		outDeclared := copyLabelSet(a.declaredLabels)
+		outSurviving := copyLabelSet(a.survivingLabels)
+		if args[1].isString && args[2].isString {
+			dst := args[1].strVal
+			sep := args[2].strVal
+			if dst == "" || !isPromGroupingIdent(dst) {
+				p.problems = append(p.problems, fmt.Sprintf("%s: label_join() invalid destination label %q", p.prefix, dst))
+			} else {
+				nonEmptySrcCount := 0
+				hasSurvivingSrc := false
+				for _, srcArg := range args[3:] {
+					if srcArg.isString && srcArg.strVal != "" {
+						nonEmptySrcCount++
+						if a.survivingLabels[srcArg.strVal] {
+							hasSurvivingSrc = true
+						}
+					}
+				}
+				if (len(args[3:]) >= 2 && sep != "") || nonEmptySrcCount > 0 {
+					outDeclared[dst] = true
+				}
+				if (len(args[3:]) >= 2 && sep != "") || hasSurvivingSrc {
+					outSurviving[dst] = true
+				} else {
+					delete(outSurviving, dst)
+				}
 			}
 		}
-		return promAlertExprVal{isScalar: true}
+		return promAlertExprVal{
+			modifiersInvalid: anyModInvalid,
+			hasRatedResult:   a.hasRatedResult,
+			rawSelectors:     slices.Clone(a.rawSelectors),
+			declaredLabels:   outDeclared,
+			survivingLabels:  outSurviving,
+		}
+	default:
+		for _, a := range args {
+			if !a.isScalar && !a.isString {
+				return promAlertExprVal{
+					modifiersInvalid: anyModInvalid,
+					hasRatedResult:   a.hasRatedResult,
+					rawSelectors:     slices.Clone(a.rawSelectors),
+					declaredLabels:   copyLabelSet(a.declaredLabels),
+					survivingLabels:  copyLabelSet(a.survivingLabels),
+				}
+			}
+		}
+		return promAlertExprVal{
+			isScalar:         true,
+			modifiersInvalid: anyModInvalid,
+		}
 	}
 }
 
@@ -988,57 +1356,90 @@ func combineBinaryVals(
 	hasGroupRight bool,
 	groupExtra []string,
 ) promAlertExprVal {
+	modInvalid := lhs.modifiersInvalid || rhs.modifiersInvalid
+	ratedResult := lhs.hasRatedResult || rhs.hasRatedResult
+	rawSelectors := mergeRawSelectorIdxs(lhs.rawSelectors, rhs.rawSelectors)
 	switch {
 	case lhs.isScalar && rhs.isScalar:
-		return promAlertExprVal{isScalar: true}
+		return promAlertExprVal{
+			isScalar:         true,
+			modifiersInvalid: modInvalid,
+		}
 	case lhs.isScalar:
 		return promAlertExprVal{
-			declaredLabels:  copyLabelSet(rhs.declaredLabels),
-			survivingLabels: copyLabelSet(rhs.survivingLabels),
+			modifiersInvalid: modInvalid,
+			hasRatedResult:   ratedResult,
+			rawSelectors:     rawSelectors,
+			declaredLabels:   copyLabelSet(rhs.declaredLabels),
+			survivingLabels:  copyLabelSet(rhs.survivingLabels),
 		}
 	case rhs.isScalar:
 		return promAlertExprVal{
-			declaredLabels:  copyLabelSet(lhs.declaredLabels),
-			survivingLabels: copyLabelSet(lhs.survivingLabels),
+			modifiersInvalid: modInvalid,
+			hasRatedResult:   ratedResult,
+			rawSelectors:     rawSelectors,
+			declaredLabels:   copyLabelSet(lhs.declaredLabels),
+			survivingLabels:  copyLabelSet(lhs.survivingLabels),
 		}
 	case op == "or":
 		return promAlertExprVal{
-			declaredLabels:  intersectLabelSets(lhs.declaredLabels, rhs.declaredLabels),
-			survivingLabels: intersectLabelSets(lhs.survivingLabels, rhs.survivingLabels),
+			modifiersInvalid: modInvalid,
+			hasRatedResult:   ratedResult,
+			rawSelectors:     rawSelectors,
+			declaredLabels:   intersectLabelSets(lhs.declaredLabels, rhs.declaredLabels),
+			survivingLabels:  intersectLabelSets(lhs.survivingLabels, rhs.survivingLabels),
 		}
 	case op == "and" || op == "unless":
 		return promAlertExprVal{
-			declaredLabels:  copyLabelSet(lhs.declaredLabels),
-			survivingLabels: copyLabelSet(lhs.survivingLabels),
+			modifiersInvalid: modInvalid,
+			hasRatedResult:   ratedResult,
+			rawSelectors:     rawSelectors,
+			declaredLabels:   copyLabelSet(lhs.declaredLabels),
+			survivingLabels:  copyLabelSet(lhs.survivingLabels),
 		}
 	case hasGroupLeft:
 		extraSet := sliceToLabelSet(groupExtra)
 		return promAlertExprVal{
-			declaredLabels:  unionLabelSets(diffLabelSets(lhs.declaredLabels, extraSet), intersectLabelSets(rhs.declaredLabels, extraSet)),
-			survivingLabels: unionLabelSets(diffLabelSets(lhs.survivingLabels, extraSet), intersectLabelSets(rhs.survivingLabels, extraSet)),
+			modifiersInvalid: modInvalid,
+			hasRatedResult:   ratedResult,
+			rawSelectors:     rawSelectors,
+			declaredLabels:   unionLabelSets(diffLabelSets(lhs.declaredLabels, extraSet), intersectLabelSets(rhs.declaredLabels, extraSet)),
+			survivingLabels:  unionLabelSets(diffLabelSets(lhs.survivingLabels, extraSet), intersectLabelSets(rhs.survivingLabels, extraSet)),
 		}
 	case hasGroupRight:
 		extraSet := sliceToLabelSet(groupExtra)
 		return promAlertExprVal{
-			declaredLabels:  unionLabelSets(diffLabelSets(rhs.declaredLabels, extraSet), intersectLabelSets(lhs.declaredLabels, extraSet)),
-			survivingLabels: unionLabelSets(diffLabelSets(rhs.survivingLabels, extraSet), intersectLabelSets(lhs.survivingLabels, extraSet)),
+			modifiersInvalid: modInvalid,
+			hasRatedResult:   ratedResult,
+			rawSelectors:     rawSelectors,
+			declaredLabels:   unionLabelSets(diffLabelSets(rhs.declaredLabels, extraSet), intersectLabelSets(lhs.declaredLabels, extraSet)),
+			survivingLabels:  unionLabelSets(diffLabelSets(rhs.survivingLabels, extraSet), intersectLabelSets(lhs.survivingLabels, extraSet)),
 		}
 	case hasOn:
 		onSet := sliceToLabelSet(onLabels)
 		return promAlertExprVal{
-			declaredLabels:  intersectLabelSets(lhs.declaredLabels, rhs.declaredLabels),
-			survivingLabels: intersectLabelSets(intersectLabelSets(lhs.survivingLabels, rhs.survivingLabels), onSet),
+			modifiersInvalid: modInvalid,
+			hasRatedResult:   ratedResult,
+			rawSelectors:     rawSelectors,
+			declaredLabels:   intersectLabelSets(lhs.declaredLabels, rhs.declaredLabels),
+			survivingLabels:  intersectLabelSets(intersectLabelSets(lhs.survivingLabels, rhs.survivingLabels), onSet),
 		}
 	case hasIgnoring:
 		ignSet := sliceToLabelSet(ignoringLabels)
 		return promAlertExprVal{
-			declaredLabels:  intersectLabelSets(lhs.declaredLabels, rhs.declaredLabels),
-			survivingLabels: diffLabelSets(intersectLabelSets(lhs.survivingLabels, rhs.survivingLabels), ignSet),
+			modifiersInvalid: modInvalid,
+			hasRatedResult:   ratedResult,
+			rawSelectors:     rawSelectors,
+			declaredLabels:   intersectLabelSets(lhs.declaredLabels, rhs.declaredLabels),
+			survivingLabels:  diffLabelSets(intersectLabelSets(lhs.survivingLabels, rhs.survivingLabels), ignSet),
 		}
 	default:
 		return promAlertExprVal{
-			declaredLabels:  intersectLabelSets(lhs.declaredLabels, rhs.declaredLabels),
-			survivingLabels: intersectLabelSets(lhs.survivingLabels, rhs.survivingLabels),
+			modifiersInvalid: modInvalid,
+			hasRatedResult:   ratedResult,
+			rawSelectors:     rawSelectors,
+			declaredLabels:   intersectLabelSets(lhs.declaredLabels, rhs.declaredLabels),
+			survivingLabels:  intersectLabelSets(lhs.survivingLabels, rhs.survivingLabels),
 		}
 	}
 }
@@ -1122,14 +1523,14 @@ func isPromGroupingIdent(s string) bool {
 	return true
 }
 
-func unquotePromGroupingLabel(rawMasked, rawOrig string) (string, bool) {
+func unquotePromStringLiteral(rawMasked, rawOrig string) (string, bool) {
 	if rawOrig == "" {
 		return "", false
 	}
 	switch rawOrig[0] {
 	case '"', '`':
 		u, err := strconv.Unquote(rawOrig)
-		if err != nil || u == "" || !utf8.ValidString(u) {
+		if err != nil || !utf8.ValidString(u) {
 			return "", false
 		}
 		return u, true
@@ -1158,7 +1559,23 @@ func unquotePromGroupingLabel(rawMasked, rawOrig string) (string, bool) {
 			}
 		}
 		u := b.String()
-		if u == "" || !utf8.ValidString(u) {
+		if !utf8.ValidString(u) {
+			return "", false
+		}
+		return u, true
+	default:
+		return "", false
+	}
+}
+
+func unquotePromGroupingLabel(rawMasked, rawOrig string) (string, bool) {
+	if rawOrig == "" {
+		return "", false
+	}
+	switch rawOrig[0] {
+	case '"', '\'', '`':
+		u, ok := unquotePromStringLiteral(rawMasked, rawOrig)
+		if !ok || u == "" {
 			return "", false
 		}
 		return u, true
@@ -1284,8 +1701,7 @@ func matchPromAlertRangeTail(after string) (string, bool) {
 	if closeIdx < 0 {
 		return "", false
 	}
-	rest := strings.TrimLeft(after[closeIdx+1:], " \t\n\r")
-	if !strings.HasPrefix(rest, ")") {
+	if !isPromAlertAbsentCloseTail(after[closeIdx+1:]) {
 		return "", false
 	}
 	inner := strings.TrimSpace(after[1:closeIdx])
@@ -1562,7 +1978,10 @@ func (p *promAlertJoinParser) parseExpr(minPrec int) promAlertExprVal {
 			return lhs
 		}
 
-		if (lhs.hasRange && !lhs.isSubquery) || (rhs.hasRange && !rhs.isSubquery) {
+		if lhs.isString || rhs.isString {
+			p.problems = append(p.problems, fmt.Sprintf("%s: binary operator %q cannot take a string operand", p.prefix, op))
+		}
+		if lhs.hasRange || rhs.hasRange {
 			p.problems = append(p.problems, fmt.Sprintf("%s: binary operator %q cannot take a range vector operand", p.prefix, op))
 		}
 		if hasOn {
@@ -1577,8 +1996,15 @@ func (p *promAlertJoinParser) parseExpr(minPrec int) promAlertExprVal {
 func (p *promAlertJoinParser) parseUnary() promAlertExprVal {
 	p.skipWS()
 	if p.pos < len(p.masked) && (p.masked[p.pos] == '+' || p.masked[p.pos] == '-') {
+		op := p.masked[p.pos : p.pos+1]
 		p.pos++
 		val := p.parseUnary()
+		if val.isString {
+			p.problems = append(p.problems, fmt.Sprintf("%s: unary operator %q cannot take a string operand", p.prefix, op))
+		}
+		if val.hasRange {
+			p.problems = append(p.problems, fmt.Sprintf("%s: unary operator %q cannot take a range vector operand", p.prefix, op))
+		}
 		val.isDirectSelector = false
 		val.directSelectorLabels = nil
 		return val
@@ -1670,7 +2096,7 @@ func (p *promAlertJoinParser) parseAggregation(op string) promAlertExprVal {
 	var inner promAlertExprVal
 	foundVec := false
 	for _, a := range args {
-		if !a.isScalar {
+		if !a.isScalar && !a.isString {
 			inner = a
 			foundVec = true
 		}
@@ -1678,8 +2104,25 @@ func (p *promAlertJoinParser) parseAggregation(op string) promAlertExprVal {
 	if !foundVec {
 		return promAlertExprVal{}
 	}
-	if inner.hasRange && !inner.isSubquery {
-		p.problems = append(p.problems, fmt.Sprintf("%s: aggregation %s() cannot take a range vector operand", p.prefix, op))
+	for _, a := range args {
+		if a.hasRange {
+			p.problems = append(p.problems, fmt.Sprintf("%s: aggregation %s() cannot take a range vector operand", p.prefix, op))
+			break
+		}
+	}
+	switch op {
+	case "count_values":
+		if len(args) != 2 || !args[0].isString || args[1].isScalar || args[1].isString {
+			p.problems = append(p.problems, fmt.Sprintf("%s: aggregation %s() expects (string, instant vector) arguments", p.prefix, op))
+		}
+	case "topk", "bottomk", "quantile", "limitk", "limit_ratio":
+		if len(args) != 2 || !args[0].isScalar || args[1].isScalar || args[1].isString {
+			p.problems = append(p.problems, fmt.Sprintf("%s: aggregation %s() expects (scalar, instant vector) arguments", p.prefix, op))
+		}
+	default:
+		if len(args) != 1 || args[0].isScalar || args[0].isString {
+			p.problems = append(p.problems, fmt.Sprintf("%s: aggregation %s() expects a single instant vector argument", p.prefix, op))
+		}
 	}
 
 	if hasBy {
@@ -1696,9 +2139,12 @@ func (p *promAlertJoinParser) parseAggregation(op string) promAlertExprVal {
 	}
 
 	out := promAlertExprVal{
-		hasRange:       hasRange,
-		isSubquery:     isSubquery,
-		declaredLabels: copyLabelSet(inner.declaredLabels),
+		hasRange:         hasRange,
+		isSubquery:       isSubquery,
+		modifiersInvalid: inner.modifiersInvalid || !modOK,
+		hasRatedResult:   inner.hasRatedResult,
+		rawSelectors:     slices.Clone(inner.rawSelectors),
+		declaredLabels:   copyLabelSet(inner.declaredLabels),
 	}
 	switch {
 	case isPromAlertLabelPreservingAggregationOp(op):
@@ -1709,6 +2155,10 @@ func (p *promAlertJoinParser) parseAggregation(op string) promAlertExprVal {
 		out.survivingLabels = diffLabelSets(inner.survivingLabels, sliceToLabelSet(clauseLabels))
 	default:
 		out.survivingLabels = map[string]bool{}
+	}
+	if op == "count_values" && len(args) == 2 && args[0].isString && args[0].strVal != "" {
+		out.declaredLabels[args[0].strVal] = true
+		out.survivingLabels[args[0].strVal] = true
 	}
 	return out
 }
@@ -1732,21 +2182,37 @@ func (p *promAlertJoinParser) parsePrimary() promAlertExprVal {
 			return val
 		}
 		p.pos++
+		p.skipWS()
+		modStart := p.pos
 		hasRange, isSubquery, modOK := p.parsePostfixModifiers(false)
 		if !modOK && p.failed {
 			return val
 		}
-		val.isDirectSelector = false
-		val.directSelectorLabels = nil
-		if hasRange {
-			val.hasRange = true
-		}
-		if isSubquery {
-			val.isSubquery = true
+		hadModifiers := p.pos != modStart || hasRange || isSubquery || !modOK
+		if hadModifiers {
+			if val.hasRange && hasRange {
+				p.problems = append(p.problems, fmt.Sprintf("%s: subquery cannot wrap a range vector", p.prefix))
+			}
+			if (val.isScalar || val.isString) && hasRange {
+				p.problems = append(p.problems, fmt.Sprintf("%s: subquery cannot wrap a scalar or string expression", p.prefix))
+				val.isScalar = false
+				val.isString = false
+			}
+			val.isDirectSelector = false
+			val.directSelectorLabels = nil
+			if hasRange {
+				val.hasRange = true
+			}
+			if isSubquery {
+				val.isSubquery = true
+			}
+			if !modOK {
+				val.modifiersInvalid = true
+			}
 		}
 		return val
 	case b == '{':
-		for _, sel := range p.selectors {
+		for selIdx, sel := range p.selectors {
 			if sel.start == p.pos {
 				p.pos = sel.end
 				p.visitedSelectors[sel.start] = true
@@ -1758,10 +2224,11 @@ func (p *promAlertJoinParser) parsePrimary() promAlertExprVal {
 					isDirectSelector:     true,
 					hasRange:             hasRange,
 					isSubquery:           isSubquery,
-					modifiersValid:       modOK,
+					modifiersInvalid:     !modOK,
 					selectorStart:        sel.start,
 					selectorBaseName:     sel.baseName,
 					selectorKind:         sel.kind,
+					rawSelectors:         []int{selIdx},
 					directSelectorLabels: copyLabelSet(sel.absentLabels),
 					declaredLabels:       copyLabelSet(sel.allowedLabels),
 					survivingLabels:      copyLabelSet(sel.allowedLabels),
@@ -1771,8 +2238,17 @@ func (p *promAlertJoinParser) parsePrimary() promAlertExprVal {
 		p.failed = true
 		return promAlertExprVal{}
 	case b == '"' || b == '\'' || b == '`':
+		start := p.pos
 		p.skipQuotedString()
-		return promAlertExprVal{isScalar: true}
+		if p.failed {
+			return promAlertExprVal{}
+		}
+		strVal, ok := unquotePromStringLiteral(p.masked[start:p.pos], p.expr[start:p.pos])
+		if !ok {
+			p.failed = true
+			return promAlertExprVal{}
+		}
+		return promAlertExprVal{isString: true, strVal: strVal}
 	case (b >= '0' && b <= '9') || b == '.':
 		p.skipNumber()
 		return promAlertExprVal{isScalar: true}
@@ -1804,33 +2280,48 @@ func (p *promAlertJoinParser) parsePrimary() promAlertExprVal {
 			p.failed = true
 			return promAlertExprVal{}
 		}
-		if lower == "absent" && (len(args) != 1 || args[0].isScalar || args[0].hasRange) {
-			p.problems = append(p.problems, fmt.Sprintf("%s: absent() requires a single instant vector argument", p.prefix))
+		sig, knownFn := promAlertFuncSignatures[word]
+		if !knownFn {
+			p.problems = append(p.problems, fmt.Sprintf("%s: unknown or non-lowercase PromQL function %q", p.prefix, word))
+			return promAlertExprVal{
+				hasRange:   hasRange,
+				isSubquery: isSubquery,
+			}
 		}
-		if lower == "absent_over_time" && (len(args) != 1 || args[0].isScalar || !args[0].hasRange) {
-			p.problems = append(p.problems, fmt.Sprintf("%s: absent_over_time() requires a single range vector or subquery argument", p.prefix))
+		sigValid := promValidateFuncArgs(p, word, sig, args)
+		if word == "absent" && sigValid && args[0].isDirectSelector && !args[0].hasRange && !args[0].modifiersInvalid && !p.failed {
+			p.absentSelectors[args[0].selectorStart] = true
 		}
-		if lower == "rate" || lower == "increase" || lower == "irate" {
+		if word == "absent_over_time" && sigValid && args[0].isDirectSelector && args[0].hasRange && !args[0].isSubquery && !args[0].modifiersInvalid && !p.failed {
+			p.absentSelectors[args[0].selectorStart] = true
+		}
+		if word == "rate" || word == "increase" || word == "irate" {
 			for _, a := range args {
-				if a.selectorKind != "" && a.selectorKind != "counter" && a.selectorKind != "histogram" {
-					p.nonRatedRateSelectors[a.selectorStart] = true
+				for _, selIdx := range a.rawSelectors {
+					sel := p.selectors[selIdx]
+					if sel.kind != "" && sel.kind != "counter" && sel.kind != "histogram" {
+						p.nonRatedRateSelectors[sel.start] = true
+					}
 				}
 			}
-			callValid := len(args) == 1 && !args[0].isScalar && args[0].hasRange && !args[0].isSubquery
-			if !callValid {
-				p.problems = append(p.problems, fmt.Sprintf("%s: %s() requires a single range vector argument", p.prefix, lower))
-			} else if args[0].isDirectSelector && args[0].modifiersValid && !p.failed {
-				p.ratedSelectors[args[0].selectorStart] = true
+			if len(args) == 1 && args[0].hasRatedResult {
+				p.problems = append(p.problems, fmt.Sprintf("%s: %s() cannot wrap an already-rated expression", p.prefix, word))
 			}
-		}
-		if !isPromAlertRangeVectorFunc(lower) && lower != "absent" {
-			for _, a := range args {
-				if a.hasRange && !a.isSubquery {
-					p.problems = append(p.problems, fmt.Sprintf("%s: function %s() cannot take a range vector argument", p.prefix, lower))
+			if sigValid && !args[0].modifiersInvalid && !args[0].hasRatedResult && !p.failed {
+				for _, selIdx := range args[0].rawSelectors {
+					sel := p.selectors[selIdx]
+					if sel.kind == "counter" || sel.kind == "histogram" {
+						p.ratedSelectors[sel.start] = true
+					}
 				}
 			}
 		}
-		val := evalPromAlertFunc(lower, args)
+		val := evalPromAlertFunc(p, word, args)
+		if (val.isScalar || val.isString) && hasRange {
+			p.problems = append(p.problems, fmt.Sprintf("%s: subquery cannot wrap a scalar or string expression", p.prefix))
+			val.isScalar = false
+			val.isString = false
+		}
 		if hasRange {
 			val.hasRange = true
 		}
@@ -1850,15 +2341,17 @@ func (p *promAlertJoinParser) parsePrimary() promAlertExprVal {
 			allowedLabels: copyLabelSet(promAlertStandardTargetLabels),
 		})
 		return promAlertExprVal{
-			hasRange:        hasRange,
-			isSubquery:      isSubquery,
-			declaredLabels:  copyLabelSet(promAlertStandardTargetLabels),
-			survivingLabels: copyLabelSet(promAlertStandardTargetLabels),
+			hasRange:         hasRange,
+			isSubquery:       isSubquery,
+			modifiersInvalid: !modOK,
+			declaredLabels:   copyLabelSet(promAlertStandardTargetLabels),
+			survivingLabels:  copyLabelSet(promAlertStandardTargetLabels),
 		}
 	}
 	return promAlertExprVal{
-		hasRange:   hasRange,
-		isSubquery: isSubquery,
+		hasRange:         hasRange,
+		isSubquery:       isSubquery,
+		modifiersInvalid: !modOK,
 	}
 }
 
@@ -2158,6 +2651,34 @@ func TestPrometheusAlertsConformance(t *testing.T) {
 			t.Fatalf("validatePrometheusAlerts(range @ start() offset) = %v, want no problems", problems)
 		}
 	})
+	t.Run("max_over_time_subquery_on_backpressure_gauge_passes_conformance", func(t *testing.T) {
+		mutRules := strings.Replace(
+			rulesYAML,
+			`{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}`,
+			`max_over_time(avg_over_time({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m])[1h:1m])`,
+			1,
+		)
+		if mutRules == rulesYAML {
+			t.Fatal("mutation did not change rulesYAML")
+		}
+		if problems := validatePrometheusAlerts(mutRules, alertsReadme, metadataYAML, repoFiles); len(problems) != 0 {
+			t.Fatalf("validatePrometheusAlerts(max_over_time subquery) = %v, want no problems", problems)
+		}
+	})
+	t.Run("max_over_time_rate_subquery_on_retries_counter_passes_conformance", func(t *testing.T) {
+		mutRules := strings.Replace(
+			rulesYAML,
+			`rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m])`,
+			`max_over_time(rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m])[1h:1m])`,
+			1,
+		)
+		if mutRules == rulesYAML {
+			t.Fatal("mutation did not change rulesYAML")
+		}
+		if problems := validatePrometheusAlerts(mutRules, alertsReadme, metadataYAML, repoFiles); len(problems) != 0 {
+			t.Fatalf("validatePrometheusAlerts(max_over_time(rate(...)[1h:1m])) = %v, want no problems", problems)
+		}
+	})
 }
 
 func TestPrometheusAlertsConformanceRejectsMutations(t *testing.T) {
@@ -2337,7 +2858,7 @@ func TestPrometheusAlertsConformanceRejectsMutations(t *testing.T) {
 					1,
 				)
 			},
-			wantSubs: `otelcol_exporter_bigquery_unresolved_results is a updown and must not be wrapped in rate() or increase()`,
+			wantSubs: `otelcol_exporter_bigquery_unresolved_results is an updown and must not be wrapped in rate() or increase()`,
 		},
 		{
 			name: "increase_with_parenthesized_selector_applied_to_updown_metric_fails",
@@ -2349,7 +2870,7 @@ func TestPrometheusAlertsConformanceRejectsMutations(t *testing.T) {
 					1,
 				)
 			},
-			wantSubs: `otelcol_exporter_bigquery_unresolved_results is a updown and must not be wrapped in rate() or increase()`,
+			wantSubs: `otelcol_exporter_bigquery_unresolved_results is an updown and must not be wrapped in rate() or increase()`,
 		},
 		{
 			name: "rate_with_whitespace_applied_to_updown_metric_fails",
@@ -2361,7 +2882,7 @@ func TestPrometheusAlertsConformanceRejectsMutations(t *testing.T) {
 					1,
 				)
 			},
-			wantSubs: `otelcol_exporter_bigquery_unresolved_results is a updown and must not be wrapped in rate() or increase()`,
+			wantSubs: `otelcol_exporter_bigquery_unresolved_results is an updown and must not be wrapped in rate() or increase()`,
 		},
 		{
 			name: "counter metric without rate() or increase() fails",
@@ -3138,6 +3659,78 @@ func TestPrometheusAlertsConformanceRejectsMutations(t *testing.T) {
 				)
 			},
 			wantSubs: `references undeclared BigQuery exporter metric "otelcol_exporter_bigquery_bogus"`,
+		},
+		{
+			name: "subquery_inside_aggregation_fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}`,
+					`avg_over_time({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m])[1h:1m]`,
+					1,
+				)
+			},
+			wantSubs: `aggregation max() cannot take a range vector operand`,
+		},
+		{
+			name: "scrape_subquery_in_binary_op_fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					"sum by (job, instance) (\n              rate({__name__=~\"otelcol_exporter_bigquery_timeouts_after_dispatch(_total)?\"}[5m])\n            ) > 0",
+					"sum by (job, instance) (\n              rate({__name__=~\"otelcol_exporter_bigquery_timeouts_after_dispatch(_total)?\"}[5m])\n            ) > 0 and on(job) scrape_duration_seconds[5m:]",
+					1,
+				)
+			},
+			wantSubs: `binary operator "and" cannot take a range vector operand`,
+		},
+		{
+			name: "unary_minus_range_vector_inside_avg_over_time_fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}`,
+					`avg_over_time(-{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m])`,
+					1,
+				)
+			},
+			wantSubs: `unary operator "-" cannot take a range vector operand`,
+		},
+		{
+			name: "uppercase_rate_function_fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`rate({__name__=~"otelcol_exporter_bigquery_offload_errors(_total)?"}[5m])`,
+					`RATE({__name__=~"otelcol_exporter_bigquery_offload_errors(_total)?"}[5m])`,
+					1,
+				)
+			},
+			wantSubs: `unknown or non-lowercase PromQL function "RATE"`,
+		},
+		{
+			name: "quantile_over_time_missing_quantile_arg_fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}`,
+					`quantile_over_time({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m])`,
+					1,
+				)
+			},
+			wantSubs: `function quantile_over_time() expects 2 arguments, got 1`,
+		},
+		{
+			name: "label_replace_deleting_instance_breaks_annotation_fails",
+			mutateRules: func(s string) string {
+				return strings.Replace(
+					s,
+					`{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}`,
+					`label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "instance", "", "instance", ".*")`,
+					1,
+				)
+			},
+			wantSubs: `annotation summary references {{ $labels.instance }}, which is not preserved`,
 		},
 	}
 
@@ -4308,12 +4901,11 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 			},
 		},
 		{
-			name: "rejects_absent_parenthesized_selector",
+			name: "valid_absent_parenthesized_selector",
 			expr: `absent(({__name__=~"otelcol_exporter_queue_size", exporter=~"bigquery(/.*)?", job="c", instance="i", exporter="bigquery", data_type="spans"}))
 			/ on(job, instance, exporter, data_type)
 			max by (job, instance, exporter, data_type) ({__name__=~"otelcol_exporter_queue_capacity", exporter=~"bigquery(/.*)?"})`,
 			annotations: annotations,
-			wantSub:     `joins on undeclared label "job"`,
 		},
 		{
 			name: "rejects_absent_unary_negated_selector",
@@ -4669,7 +5261,7 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 				irate({__name__=~"otelcol_exporter_bigquery_unresolved_results"}[5m])
 			) > 0`,
 			annotations: annotations,
-			wantSub:     `otelcol_exporter_bigquery_unresolved_results is a updown and must not be wrapped in rate() or increase()`,
+			wantSub:     `otelcol_exporter_bigquery_unresolved_results is an updown and must not be wrapped in rate() or increase()`,
 		},
 		{
 			name: "rejects_increase_parenthesized_selector_on_updown_metric",
@@ -4677,7 +5269,7 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 				increase(({__name__=~"otelcol_exporter_bigquery_unresolved_results"}[5m]))
 			) > 0`,
 			annotations: annotations,
-			wantSub:     `otelcol_exporter_bigquery_unresolved_results is a updown and must not be wrapped in rate() or increase()`,
+			wantSub:     `otelcol_exporter_bigquery_unresolved_results is an updown and must not be wrapped in rate() or increase()`,
 		},
 		{
 			name: "rejects_rate_with_space_on_updown_metric",
@@ -4685,7 +5277,7 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 				rate ({__name__=~"otelcol_exporter_bigquery_unresolved_results"}[5m])
 			) > 0`,
 			annotations: annotations,
-			wantSub:     `otelcol_exporter_bigquery_unresolved_results is a updown and must not be wrapped in rate() or increase()`,
+			wantSub:     `otelcol_exporter_bigquery_unresolved_results is an updown and must not be wrapped in rate() or increase()`,
 		},
 		{
 			name: "valid_irate_and_offset_rate_on_counter_metrics",
@@ -4991,6 +5583,481 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 				`invalid @ timestamp`,
 				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
 			},
+		},
+		{
+			name: "valid_max_over_time_subquery_on_gauge_avg_over_time",
+			expr: `max by (job, instance, signal, table) (
+				max_over_time(
+					avg_over_time({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m])[1h:1m]
+				)
+			) >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.signal }} -> {{ $labels.table }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "valid_max_over_time_subquery_over_rated_counter",
+			expr: `max by (job, instance, class) (
+				max_over_time(
+					rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m])[1h:1m]
+				)
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "valid_rate_subquery_over_counter_comparison",
+			expr: `sum by (job, instance, class) (
+				rate(({__name__=~"otelcol_exporter_bigquery_retries(_total)?"} > 0)[10m:1m])
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "valid_rate_subquery_over_counter_aggregation",
+			expr: `sum by (job, instance, class) (
+				rate(sum by (job, instance, class) ({__name__=~"otelcol_exporter_bigquery_retries(_total)?"})[10m:1m])
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "rejects_subquery_inside_aggregation",
+			expr: `max by (job, instance, signal, table) (
+				avg_over_time({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m])[1h:1m]
+			) >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.signal }} -> {{ $labels.table }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantSub: `aggregation max() cannot take a range vector operand`,
+		},
+		{
+			name:        "rejects_subquery_at_top_level",
+			expr:        `avg_over_time({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m])[1h:1m]`,
+			annotations: map[string]string{},
+			wantSub:     `expression cannot evaluate to a bare range vector`,
+		},
+		{
+			name: "rejects_subquery_in_binary_op",
+			expr: `sum by (job, instance) (
+				rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?"}[5m])
+			) > 0
+			and on(job) scrape_duration_seconds[5m:]`,
+			annotations: annotations,
+			wantSub:     `binary operator "and" cannot take a range vector operand`,
+		},
+		{
+			name: "rejects_subquery_in_instant_vector_func",
+			expr: `max by (job, instance, signal, table) (
+				abs(avg_over_time({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m])[1h:1m])
+			) >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.signal }} -> {{ $labels.table }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantSub: `function abs() cannot take a range vector argument`,
+		},
+		{
+			name: "rejects_rate_subquery_over_clamp_max_gauge",
+			expr: `max by (job, instance, signal, table) (
+				rate(clamp_max({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, 1)[10m:1m])
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.signal }} -> {{ $labels.table }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantSub: `otelcol_exporter_bigquery_backpressure_level is a gauge and must not be wrapped in rate() or increase()`,
+		},
+		{
+			name: "rejects_rate_subquery_over_already_rated_counter",
+			expr: `sum by (job, instance, class) (
+				rate(rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?"}[5m])[1h:1m])
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantSub: `rate() cannot wrap an already-rated expression`,
+		},
+		{
+			name: "rejects_subquery_wrapping_range_vector",
+			expr: `max by (job, instance, signal, table) (
+				max_over_time(({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m])[1h:1m])
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.signal }} -> {{ $labels.table }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantSub: `subquery cannot wrap a range vector`,
+		},
+		{
+			name: "rejects_unary_minus_range_vector_in_avg_over_time",
+			expr: `max by (job, instance, signal, table) (
+				avg_over_time(-{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m])
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.signal }} -> {{ $labels.table }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantSub: `unary operator "-" cannot take a range vector operand`,
+		},
+		{
+			name: "rejects_unary_plus_range_vector_in_avg_over_time",
+			expr: `max by (job, instance, signal, table) (
+				avg_over_time(+{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m])
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.signal }} -> {{ $labels.table }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantSub: `unary operator "+" cannot take a range vector operand`,
+		},
+		{
+			name: "rejects_unary_minus_subquery",
+			expr: `-avg_over_time({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m])[1h:1m] > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.signal }} -> {{ $labels.table }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantSub: `unary operator "-" cannot take a range vector operand`,
+		},
+		{
+			name: "rejects_uppercase_rate_function",
+			expr: `sum by (job, instance, class) (
+				RATE({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m])
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`unknown or non-lowercase PromQL function "RATE"`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
+		},
+		{
+			name: "rejects_uppercase_avg_over_time_and_absent",
+			expr: `(
+				max by (job, instance) (AVG_OVER_TIME({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m]))
+				or
+				ABSENT({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"})
+			) > 0`,
+			annotations: annotations,
+			wantAllSubs: []string{
+				`unknown or non-lowercase PromQL function "AVG_OVER_TIME"`,
+				`unknown or non-lowercase PromQL function "ABSENT"`,
+			},
+		},
+		{
+			name:        "rejects_colon_prefixed_absent_over_time_function",
+			expr:        `job:absent_over_time({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m]) > 0`,
+			annotations: map[string]string{},
+			wantSub:     `unknown or non-lowercase PromQL function "job:absent_over_time"`,
+		},
+		{
+			name: "rejects_unknown_over_time_function",
+			expr: `max by (job, instance) (
+				foo_over_time({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m])
+			) > 0`,
+			annotations: annotations,
+			wantSub:     `unknown or non-lowercase PromQL function "foo_over_time"`,
+		},
+		{
+			name: "rejects_quantile_over_time_missing_arg",
+			expr: `max by (job, instance) (
+				quantile_over_time({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m])
+			) > 0`,
+			annotations: annotations,
+			wantAllSubs: []string{
+				`function quantile_over_time() expects 2 arguments, got 1`,
+				`function quantile_over_time() argument 1 must be a scalar`,
+			},
+		},
+		{
+			name: "rejects_predict_linear_missing_arg",
+			expr: `max by (job, instance) (
+				predict_linear({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m])
+			) > 0`,
+			annotations: annotations,
+			wantSub:     `function predict_linear() expects 2 arguments, got 1`,
+		},
+		{
+			name: "rejects_avg_over_time_extra_arg",
+			expr: `max by (job, instance) (
+				avg_over_time({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m], 1)
+			) > 0`,
+			annotations: annotations,
+			wantSub:     `function avg_over_time() expects 1 argument, got 2`,
+		},
+		{
+			name: "rejects_predict_linear_string_scalar_arg",
+			expr: `max by (job, instance) (
+				predict_linear({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m], "300")
+			) > 0`,
+			annotations: annotations,
+			wantSub:     `function predict_linear() argument 2 must be a scalar`,
+		},
+		{
+			name: "rejects_abs_string_arg",
+			expr: `max by (job, instance) (
+				{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}
+			) > abs("1")`,
+			annotations: annotations,
+			wantSub:     `function abs() argument 1 must be an instant vector`,
+		},
+		{
+			name: "valid_variadic_and_optional_promql_functions",
+			expr: `(
+				max by (job, instance, signal, table) (
+					round(clamp({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, 0, 1), 0.1)
+				)
+				+ on(job, instance, signal, table)
+				max by (job, instance, signal, table) (
+					quantile_over_time(0.95, {__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m])
+				)
+				+ on(job, instance, signal, table)
+				max by (job, instance, signal, table) (
+					holt_winters({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m], 0.5, 0.5)
+				)
+				+ on(job, instance, signal, table)
+				max by (job, instance, signal, table) (
+					double_exponential_smoothing({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m], 0.5, 0.5)
+				)
+				+ on(job, instance, signal, table)
+				max by (job, instance, signal, table) (
+					sort_by_label({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "job", "instance")
+				)
+			) > bool 0
+			and on() (day_of_week() >= 0)
+			and (time() > 0)`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.signal }} -> {{ $labels.table }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "rejects_duplicate_unit_duration",
+			expr: `sum by (job, instance, class) (
+				rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m5m])
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`invalid range duration [5m5m]`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
+		},
+		{
+			name: "rejects_invalid_subquery_range_unit_order",
+			expr: `max by (job, instance) (
+				max_over_time({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[1m1h:1m])
+			) > 0`,
+			annotations: annotations,
+			wantSub:     `invalid range duration [1m1h:1m]`,
+		},
+		{
+			name: "rejects_invalid_subquery_step_unit_order",
+			expr: `max by (job, instance) (
+				max_over_time({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}[5m:1m1h])
+			) > 0`,
+			annotations: annotations,
+			wantSub:     `invalid range duration [5m:1m1h]`,
+		},
+		{
+			name: "rejects_mixed_offset_at_repeated_offset",
+			expr: `sum by (job, instance, class) (
+				rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m] offset 1m @ 100 offset 2m)
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`could not parse PromQL expression`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
+		},
+		{
+			name: "rejects_at_negative_start_modifier",
+			expr: `sum by (job, instance, class) (
+				rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m] @ -start())
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantAllSubs: []string{
+				`invalid @ timestamp`,
+				`otelcol_exporter_bigquery_retries is a counter and must be wrapped in rate`,
+			},
+		},
+		{
+			name: "valid_offset_zero_and_at_end_modifier",
+			expr: `sum by (job, instance, class) (
+				rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m] offset 0s @ end())
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "valid_absent_double_parenthesized_selector",
+			expr: `absent((({__name__=~"otelcol_exporter_queue_size", exporter=~"bigquery(/.*)?", job="c", instance="i", exporter="bigquery", data_type="spans"})))
+			/ on(job, instance, exporter, data_type)
+			max by (job, instance, exporter, data_type) ({__name__=~"otelcol_exporter_queue_capacity", exporter=~"bigquery(/.*)?"})`,
+			annotations: annotations,
+		},
+		{
+			name: "valid_absent_parenthesized_counter_selector",
+			expr: `absent(({__name__=~"otelcol_exporter_bigquery_retries(_total)?", job="c", instance="i", class="quota_exhausted"}))
+			/ on(job, instance, class)
+			sum by (job, instance, class) (rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?"}[5m]))`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "valid_absent_over_time_parenthesized_counter_selector",
+			expr: `absent_over_time(({__name__=~"otelcol_exporter_bigquery_retries(_total)?", job="c", instance="i", class="quota_exhausted"}[5m]))
+			/ on(job, instance, class)
+			sum by (job, instance, class) (rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?"}[5m]))`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "valid_rate_parenthesized_counter_range_selector",
+			expr: `sum by (job, instance, class) (
+				rate(({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}[5m]))
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "rejects_absent_parenthesized_range_selector",
+			expr: `absent(({__name__=~"otelcol_exporter_queue_size", exporter=~"bigquery(/.*)?", job="c", instance="i", exporter="bigquery", data_type="spans"}[5m]))
+			/ on(job, instance, exporter, data_type)
+			max by (job, instance, exporter, data_type) ({__name__=~"otelcol_exporter_queue_capacity", exporter=~"bigquery(/.*)?"})`,
+			annotations: annotations,
+			wantAllSubs: []string{
+				`absent() requires a single instant vector argument`,
+				`joins on undeclared label "job"`,
+			},
+		},
+		{
+			name: "rejects_absent_parenthesized_comparison",
+			expr: `absent(({__name__=~"otelcol_exporter_queue_size", exporter=~"bigquery(/.*)?", job="c", instance="i", exporter="bigquery", data_type="spans"} > 0))
+			/ on(job, instance, exporter, data_type)
+			max by (job, instance, exporter, data_type) ({__name__=~"otelcol_exporter_queue_capacity", exporter=~"bigquery(/.*)?"})`,
+			annotations: annotations,
+			wantSub:     `joins on undeclared label "job"`,
+		},
+		{
+			name: "valid_absent_over_time_counter_with_offset_and_at_start",
+			expr: `(
+				absent_over_time({__name__=~"otelcol_exporter_bigquery_retries(_total)?", job="c", instance="i", class="quota_exhausted"}[5m] offset 1m)
+				/ on(job, instance, class)
+				sum by (job, instance, class) (rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?"}[5m]))
+			)
+			or
+			(
+				absent_over_time({__name__=~"otelcol_exporter_bigquery_retries(_total)?", job="c", instance="i", class="quota_exhausted"}[5m] @ start())
+				/ on(job, instance, class)
+				sum by (job, instance, class) (rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?"}[5m]))
+			)
+			or
+			(
+				absent_over_time(({__name__=~"otelcol_exporter_bigquery_retries(_total)?", job="c", instance="i", class="quota_exhausted"}[5m] offset 1m))
+				/ on(job, instance, class)
+				sum by (job, instance, class) (rate({__name__=~"otelcol_exporter_bigquery_retries(_total)?"}[5m]))
+			)`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name:        "rejects_label_replace_deleting_instance_referenced_by_annotation",
+			expr:        `label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "instance", "", "instance", ".*") >= 0.80`,
+			annotations: annotations,
+			wantSub:     `annotation summary references {{ $labels.instance }}, which is not preserved`,
+		},
+		{
+			name:        "rejects_label_replace_capture_deletion_referenced_by_annotation",
+			expr:        `label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "instance", "$1", "signal", "(.*)") >= 0.80`,
+			annotations: annotations,
+			wantSub:     `annotation summary references {{ $labels.instance }}, which is not preserved`,
+		},
+		{
+			name: "rejects_label_replace_empty_replacement_grouped_by_deleted_label",
+			expr: `max by (job, instance) (
+				label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "instance", "", "instance", ".*")
+			) >= 0.80`,
+			annotations: annotations,
+			wantSub:     `groups by label "instance", which is dropped by aggregation`,
+		},
+		{
+			name: "rejects_label_replace_conditional_new_label_referenced_by_annotation",
+			expr: `label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "mytag", "v", "signal", "logs") >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.mytag }}",
+				"description": "Collector {{ $labels.instance }} (job {{ $labels.job }})",
+			},
+			wantSub: `annotation summary references {{ $labels.mytag }}, which is not preserved`,
+		},
+		{
+			name: "valid_label_replace_constant_nonempty_new_label_in_by_and_annotation",
+			expr: `max by (job, mytag) (
+				label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "mytag", "v", "signal", "(.*)")
+			) >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.mytag }}",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "valid_label_replace_prefix_capture_keeps_existing_label",
+			expr: `max by (job, instance) (
+				label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "instance", "prod-$1", "instance", "(.*)")
+			) >= 0.80`,
+			annotations: annotations,
+		},
+		{
+			name: "valid_label_join_adds_nonempty_dst_label",
+			expr: `max by (job, mytag) (
+				label_join({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "mytag", "-", "job", "instance")
+			) >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.mytag }}",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name:        "rejects_label_join_deleting_dst_from_empty_missing_src",
+			expr:        `label_join({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "instance", "", "nonexistent") >= 0.80`,
+			annotations: annotations,
+			wantSub:     `annotation summary references {{ $labels.instance }}, which is not preserved`,
+		},
+		{
+			name:        "rejects_label_replace_invalid_regex",
+			expr:        `label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "mytag", "v", "signal", "[unclosed") >= 0.80`,
+			annotations: annotations,
+			wantSub:     `label_replace() invalid regex`,
 		},
 	}
 
