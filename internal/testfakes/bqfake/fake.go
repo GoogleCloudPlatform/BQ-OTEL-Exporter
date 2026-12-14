@@ -2856,6 +2856,20 @@ func (s *Server) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error 
 			continue
 		}
 		if tableDesc != nil {
+			if verr := validateDescriptorFieldDuplicates(tableDesc, "destination table", make(map[protoreflect.MessageDescriptor]bool)); verr != nil {
+				if err := srv.Send(errorResponse(codes.InvalidArgument, verr.Error(), nil)); err != nil {
+					return nil
+				}
+				continue
+			}
+		}
+		if verr := validateDescriptorFieldDuplicates(streamDesc, "writer", make(map[protoreflect.MessageDescriptor]bool)); verr != nil {
+			if err := srv.Send(errorResponse(codes.InvalidArgument, verr.Error(), nil)); err != nil {
+				return nil
+			}
+			continue
+		}
+		if tableDesc != nil {
 			if verr := validateWriterDescriptor(streamDesc, tableDesc); verr != nil {
 				if err := srv.Send(errorResponse(codes.InvalidArgument, verr.Error(), nil)); err != nil {
 					return nil
@@ -3445,6 +3459,25 @@ func fieldByNameASCIILower(fields protoreflect.FieldDescriptors, name protorefle
 	return nil
 }
 
+func validateDescriptorFieldDuplicates(desc protoreflect.MessageDescriptor, role string, visited map[protoreflect.MessageDescriptor]bool) error {
+	if desc == nil || visited[desc] {
+		return nil
+	}
+	visited[desc] = true
+	if _, err := indexFieldsByASCIILower(desc.Fields(), role); err != nil {
+		return err
+	}
+	for i := 0; i < desc.Fields().Len(); i++ {
+		f := desc.Fields().Get(i)
+		if f.Kind() == protoreflect.MessageKind {
+			if err := validateDescriptorFieldDuplicates(f.Message(), role, visited); err != nil {
+				return fmt.Errorf("%s field %q: %w", role, f.Name(), err)
+			}
+		}
+	}
+	return nil
+}
+
 func validateWriterDescriptor(writerDesc, tableDesc protoreflect.MessageDescriptor) error {
 	tableByName, err := indexFieldsByASCIILower(tableDesc.Fields(), "destination table")
 	if err != nil {
@@ -3795,6 +3828,50 @@ type sequenceKeyFieldDescriptors struct {
 	traceID          protoreflect.FieldDescriptor
 	spanID           protoreflect.FieldDescriptor
 	insertID         protoreflect.FieldDescriptor
+	badLogField      bool
+	badMetricField   bool
+	badSpanField     bool
+	badMetricDisc    bool
+	badSpanDisc      bool
+}
+
+func isScalarIntField(fd protoreflect.FieldDescriptor) bool {
+	if fd == nil || fd.IsList() || fd.IsMap() {
+		return false
+	}
+	switch fd.Kind() {
+	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind,
+		protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
+		return true
+	default:
+		return false
+	}
+}
+
+func isScalarStringField(fd protoreflect.FieldDescriptor) bool {
+	return fd != nil && !fd.IsList() && !fd.IsMap() && fd.Kind() == protoreflect.StringKind
+}
+
+func lookupScalarIntField(fields protoreflect.FieldDescriptors, name protoreflect.Name) (protoreflect.FieldDescriptor, bool) {
+	fd := fieldByNameASCIILower(fields, name)
+	if fd == nil {
+		return nil, false
+	}
+	if !isScalarIntField(fd) {
+		return nil, true
+	}
+	return fd, false
+}
+
+func lookupScalarStringField(fields protoreflect.FieldDescriptors, name protoreflect.Name) (protoreflect.FieldDescriptor, bool) {
+	fd := fieldByNameASCIILower(fields, name)
+	if fd == nil {
+		return nil, false
+	}
+	if !isScalarStringField(fd) {
+		return nil, true
+	}
+	return fd, false
 }
 
 func lookupSequenceKeyFields(desc protoreflect.MessageDescriptor) sequenceKeyFieldDescriptors {
@@ -3802,42 +3879,58 @@ func lookupSequenceKeyFields(desc protoreflect.MessageDescriptor) sequenceKeyFie
 		return sequenceKeyFieldDescriptors{}
 	}
 	f := desc.Fields()
+	timestamp, badTimestamp := lookupScalarIntField(f, "timestamp")
+	startTime, badStartTime := lookupScalarIntField(f, "start_time")
+	serviceName, badServiceName := lookupScalarStringField(f, "service_name")
+	severityNumber, badSeverityNumber := lookupScalarIntField(f, "severity_number")
+	logName, badLogName := lookupScalarStringField(f, "log_name")
+	spanName, badSpanName := lookupScalarStringField(f, "name")
+	metricName, badMetricName := lookupScalarStringField(f, "metric_name")
+	metricType, badMetricType := lookupScalarStringField(f, "metric_type")
+	pointFingerprint, badPointFingerprint := lookupScalarStringField(f, "point_fingerprint")
+	startTimeNano, badStartTimeNano := lookupScalarIntField(f, "start_time_unix_nano")
+	timeNano, badTimeNano := lookupScalarIntField(f, "time_unix_nano")
+	traceID, badTraceID := lookupScalarStringField(f, "trace_id")
+	spanID, badSpanID := lookupScalarStringField(f, "span_id")
+	insertID, badInsertID := lookupScalarStringField(f, "insert_id")
 	return sequenceKeyFieldDescriptors{
-		timestamp:        fieldByNameASCIILower(f, "timestamp"),
-		startTime:        fieldByNameASCIILower(f, "start_time"),
-		serviceName:      fieldByNameASCIILower(f, "service_name"),
-		severityNumber:   fieldByNameASCIILower(f, "severity_number"),
-		logName:          fieldByNameASCIILower(f, "log_name"),
-		spanName:         fieldByNameASCIILower(f, "name"),
-		metricName:       fieldByNameASCIILower(f, "metric_name"),
-		metricType:       fieldByNameASCIILower(f, "metric_type"),
-		pointFingerprint: fieldByNameASCIILower(f, "point_fingerprint"),
-		startTimeNano:    fieldByNameASCIILower(f, "start_time_unix_nano"),
-		timeNano:         fieldByNameASCIILower(f, "time_unix_nano"),
-		traceID:          fieldByNameASCIILower(f, "trace_id"),
-		spanID:           fieldByNameASCIILower(f, "span_id"),
-		insertID:         fieldByNameASCIILower(f, "insert_id"),
+		timestamp:        timestamp,
+		startTime:        startTime,
+		serviceName:      serviceName,
+		severityNumber:   severityNumber,
+		logName:          logName,
+		spanName:         spanName,
+		metricName:       metricName,
+		metricType:       metricType,
+		pointFingerprint: pointFingerprint,
+		startTimeNano:    startTimeNano,
+		timeNano:         timeNano,
+		traceID:          traceID,
+		spanID:           spanID,
+		insertID:         insertID,
+		badLogField: badTimestamp || badTimeNano || badServiceName || badTraceID ||
+			badSpanID || badSeverityNumber || badLogName || badInsertID,
+		badMetricField: badTimestamp || badTimeNano || badServiceName ||
+			badMetricName || badMetricType || badPointFingerprint,
+		badSpanField: badStartTime || badStartTimeNano || badServiceName ||
+			badTraceID || badSpanID || badSpanName,
+		badMetricDisc: badMetricName || badPointFingerprint,
+		badSpanDisc:   badStartTimeNano,
 	}
 }
 
 func msgString(msg protoreflect.Message, fd protoreflect.FieldDescriptor) string {
-	if fd == nil || fd.Kind() != protoreflect.StringKind || !msg.Has(fd) {
+	if !isScalarStringField(fd) || !msg.Has(fd) {
 		return ""
 	}
 	return msg.Get(fd).String()
 }
 
 func msgInt64(msg protoreflect.Message, fd protoreflect.FieldDescriptor) (int64, bool) {
-	if fd == nil || !msg.Has(fd) {
+	if !isScalarIntField(fd) || !msg.Has(fd) {
 		return 0, false
 	}
-	switch fd.Kind() {
-	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind,
-		protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
-		return msg.Get(fd).Int(), true
-	default:
-		return 0, false
-	}
+	return msg.Get(fd).Int(), true
 }
 
 func parseLowerHexUint64(s string) (uint64, bool) {
@@ -4000,7 +4093,10 @@ func generatedMetricName(step uint64) string {
 }
 
 func isLogRowDescriptor(fds sequenceKeyFieldDescriptors) bool {
-	return fds.metricName == nil &&
+	return !fds.badLogField &&
+		!fds.badMetricDisc &&
+		!fds.badSpanDisc &&
+		fds.metricName == nil &&
 		fds.pointFingerprint == nil &&
 		fds.startTimeNano == nil &&
 		fds.timeNano != nil &&
@@ -4202,7 +4298,7 @@ func extractGeneratedSequenceKey(msg protoreflect.Message, fds sequenceKeyFieldD
 		}
 	}
 
-	if fds.metricName != nil && fds.timeNano != nil && fds.pointFingerprint != nil {
+	if !fds.badMetricField && fds.metricName != nil && fds.timeNano != nil && fds.pointFingerprint != nil {
 		tNano, hasTNano := msgInt64(msg, fds.timeNano)
 		if !hasTNano {
 			return extractedSequenceKey{}
@@ -4241,7 +4337,7 @@ func extractGeneratedSequenceKey(msg protoreflect.Message, fds sequenceKeyFieldD
 		}
 	}
 
-	if !isLogRowDescriptor(fds) && fds.metricName == nil && fds.startTimeNano != nil && fds.traceID != nil && fds.spanID != nil {
+	if !isLogRowDescriptor(fds) && !fds.badSpanField && !fds.badMetricDisc && fds.metricName == nil && fds.startTimeNano != nil && fds.traceID != nil && fds.spanID != nil {
 		treeID, step, ok := parseGeneratedTreeAndStepHex(msgString(msg, fds.traceID), msgString(msg, fds.spanID))
 		if !ok {
 			return extractedSequenceKey{}
@@ -4565,7 +4661,7 @@ func hashCanonicalMessageWithFallback(msg protoreflect.Message, raw []byte, igno
 }
 
 func msgStringPresence(msg protoreflect.Message, fd protoreflect.FieldDescriptor) (string, bool) {
-	if fd == nil || fd.Kind() != protoreflect.StringKind || !msg.Has(fd) {
+	if !isScalarStringField(fd) || !msg.Has(fd) {
 		return "", false
 	}
 	return msg.Get(fd).String(), true
@@ -4697,7 +4793,7 @@ func hashDedupIdentityWithFallback(
 				insertID, hasInsertID,
 			)
 		}
-		if fds.metricName != nil && fds.timeNano != nil && (fds.pointFingerprint != nil || fds.metricType != nil) {
+		if !fds.badMetricField && fds.metricName != nil && fds.timeNano != nil && (fds.pointFingerprint != nil || fds.metricType != nil) {
 			ts, hasTS := msgInt64(msg, fds.timestamp)
 			tNano, hasTNano := msgInt64(msg, fds.timeNano)
 			svc, hasSvc := msgStringPresence(msg, fds.serviceName)
@@ -4713,7 +4809,7 @@ func hashDedupIdentityWithFallback(
 				fp, hasFP,
 			)
 		}
-		if !isLogRowDescriptor(fds) && fds.metricName == nil && fds.startTimeNano != nil && fds.traceID != nil && fds.spanID != nil {
+		if !isLogRowDescriptor(fds) && !fds.badSpanField && !fds.badMetricDisc && fds.metricName == nil && fds.startTimeNano != nil && fds.traceID != nil && fds.spanID != nil {
 			st, hasST := msgInt64(msg, fds.startTime)
 			stNano, hasSTNano := msgInt64(msg, fds.startTimeNano)
 			svc, hasSvc := msgStringPresence(msg, fds.serviceName)
