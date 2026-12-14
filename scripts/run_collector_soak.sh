@@ -65,9 +65,29 @@ if [[ "${SOAK_VERIFY_THRESHOLDS}" == "1" ]]; then
     printf 'error: python3 is required when SOAK_VERIFY_THRESHOLDS=1\n' >&2
     exit 2
   fi
-  if [[ -n "${SOAK_EXPECTED_SIGNALS:-}" && -z "${SOAK_EXPECTED_SIGNALS//[[:space:],]/}" ]]; then
-    printf 'error: SOAK_EXPECTED_SIGNALS must list at least one signal when SOAK_VERIFY_THRESHOLDS=1\n' >&2
-    exit 2
+  if [[ -n "${SOAK_EXPECTED_SIGNALS:-}" ]]; then
+    python3 - "${SOAK_EXPECTED_SIGNALS}" <<'PY'
+import shlex
+import sys
+
+raw = sys.argv[1]
+seen = set()
+for part in raw.split(","):
+    sig = part.strip()
+    if not sig:
+        continue
+    if sig in seen:
+        label = shlex.quote(sig) if sig.isprintable() else repr(sig)
+        print(f"error: duplicate signal {label} in SOAK_EXPECTED_SIGNALS", file=sys.stderr)
+        sys.exit(2)
+    seen.add(sig)
+if not seen:
+    print(
+        "error: SOAK_EXPECTED_SIGNALS must list at least one signal when SOAK_VERIFY_THRESHOLDS=1",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+PY
   fi
 elif [[ -n "${SOAK_JSON_OUT:-}" && -z "${SOAK_JSON_OUT//[[:space:]]/}" ]]; then
   printf 'error: SOAK_JSON_OUT must not be whitespace-only\n' >&2
