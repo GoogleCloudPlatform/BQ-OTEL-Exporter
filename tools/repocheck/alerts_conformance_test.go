@@ -1185,15 +1185,15 @@ func promSyntaxIsAnyRune(re *syntax.Regexp) bool {
 	return false
 }
 
-func promSyntaxIsStartAnchor(op syntax.Op) bool {
-	return op == syntax.OpBeginLine || op == syntax.OpBeginText || op == syntax.OpEmptyMatch
+func promSyntaxIsStartAnchor(op syntax.Op, atStart bool) bool {
+	return op == syntax.OpEmptyMatch || (atStart && (op == syntax.OpBeginLine || op == syntax.OpBeginText))
 }
 
-func promSyntaxIsEndAnchor(op syntax.Op) bool {
-	return op == syntax.OpEndLine || op == syntax.OpEndText || op == syntax.OpEmptyMatch
+func promSyntaxIsEndAnchor(op syntax.Op, atEnd bool) bool {
+	return op == syntax.OpEmptyMatch || (atEnd && (op == syntax.OpEndLine || op == syntax.OpEndText))
 }
 
-func promSyntaxMatchesAll(re *syntax.Regexp, srcSurviving bool) bool {
+func promSyntaxMatchesAll(re *syntax.Regexp, srcSurviving, atStart, atEnd bool) bool {
 	for re.Op == syntax.OpCapture {
 		re = re.Sub[0]
 	}
@@ -1204,18 +1204,18 @@ func promSyntaxMatchesAll(re *syntax.Regexp, srcSurviving bool) bool {
 		return srcSurviving && promSyntaxIsAnyRune(re.Sub[0])
 	case syntax.OpAlternate:
 		for _, sub := range re.Sub {
-			if promSyntaxMatchesAll(sub, srcSurviving) {
+			if promSyntaxMatchesAll(sub, srcSurviving, atStart, atEnd) {
 				return true
 			}
 		}
 		return false
 	case syntax.OpConcat:
 		start := 0
-		for start < len(re.Sub) && promSyntaxIsStartAnchor(re.Sub[start].Op) {
+		for start < len(re.Sub) && promSyntaxIsStartAnchor(re.Sub[start].Op, atStart) {
 			start++
 		}
 		end := len(re.Sub)
-		for end > start && promSyntaxIsEndAnchor(re.Sub[end-1].Op) {
+		for end > start && promSyntaxIsEndAnchor(re.Sub[end-1].Op, atEnd) {
 			end--
 		}
 		var core []*syntax.Regexp
@@ -1225,17 +1225,19 @@ func promSyntaxMatchesAll(re *syntax.Regexp, srcSurviving bool) bool {
 			}
 		}
 		if len(core) == 1 {
-			return promSyntaxMatchesAll(core[0], srcSurviving)
+			return promSyntaxMatchesAll(core[0], srcSurviving, atStart, atEnd)
 		}
 		// Simplify() keeps OpPlus and rewrites x{n,} (n>=2);
 		// handle multi-part forms such as (.*)(.*), ..*, and .*. here.
 		minRunes := 0
 		hasZeroOrMoreAny := false
-		for _, sub := range core {
+		for i, sub := range core {
+			first := atStart && i == 0
+			last := atEnd && i == len(core)-1
 			switch {
-			case promSyntaxMatchesAll(sub, false):
+			case promSyntaxMatchesAll(sub, false, first, last):
 				hasZeroOrMoreAny = true
-			case srcSurviving && promSyntaxMatchesAll(sub, true):
+			case srcSurviving && promSyntaxMatchesAll(sub, true, first, last):
 				hasZeroOrMoreAny = true
 				minRunes++
 			case promSyntaxIsAnyRune(sub):
@@ -1254,7 +1256,7 @@ func promRegexMatchesAllValues(reSrc string, srcInSurvivingLabels bool) bool {
 	if err != nil {
 		return false
 	}
-	return promSyntaxMatchesAll(re.Simplify(), srcInSurvivingLabels)
+	return promSyntaxMatchesAll(re.Simplify(), srcInSurvivingLabels, true, true)
 }
 
 func evalPromAlertFunc(p *promAlertJoinParser, fn string, args []promAlertExprVal) promAlertExprVal {
@@ -6639,6 +6641,71 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 				"summary":     "Test alert on {{ $labels.mytag }}",
 				"description": "Collector job {{ $labels.job }}",
 			},
+		},
+		{
+			name: "rejects_label_replace_start_anchor_inside_later_group",
+			expr: `label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "mytag", "v", "signal", ".(^.*)") >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.mytag }}",
+				"description": "Collector {{ $labels.instance }} (job {{ $labels.job }})",
+			},
+			wantSub: `annotation summary references {{ $labels.mytag }}, which is not preserved`,
+		},
+		{
+			name: "rejects_label_replace_end_anchor_inside_earlier_group",
+			expr: `label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "mytag", "v", "signal", "(.*$).") >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.mytag }}",
+				"description": "Collector {{ $labels.instance }} (job {{ $labels.job }})",
+			},
+			wantSub: `annotation summary references {{ $labels.mytag }}, which is not preserved`,
+		},
+		{
+			name: "rejects_label_replace_end_and_start_anchors_on_inner_boundaries",
+			expr: `label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "mytag", "v", "signal", "(.*$)(^.*)") >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.mytag }}",
+				"description": "Collector {{ $labels.instance }} (job {{ $labels.job }})",
+			},
+			wantSub: `annotation summary references {{ $labels.mytag }}, which is not preserved`,
+		},
+		{
+			name: "valid_label_replace_anchors_on_outer_groups",
+			expr: `max by (job, mytag) (
+				label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "mytag", "v", "signal", "(^.*)(.*$)")
+			) >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.mytag }}",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "valid_label_replace_non_empty_plus_wildcard_concat",
+			expr: `max by (job, mytag) (
+				label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "mytag", "v", "signal", "(.+)(.*)")
+			) >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.mytag }}",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "rejects_label_replace_min_two_dot_repeat",
+			expr: `label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "mytag", "v", "signal", ".{2,}") >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.mytag }}",
+				"description": "Collector {{ $labels.instance }} (job {{ $labels.job }})",
+			},
+			wantSub: `annotation summary references {{ $labels.mytag }}, which is not preserved`,
+		},
+		{
+			name: "rejects_label_replace_no_dotnl_match_all",
+			expr: `label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "mytag", "v", "signal", "(?-s).*") >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.mytag }}",
+				"description": "Collector {{ $labels.instance }} (job {{ $labels.job }})",
+			},
+			wantSub: `annotation summary references {{ $labels.mytag }}, which is not preserved`,
 		},
 	}
 
