@@ -22538,6 +22538,87 @@ func TestAwkParityInterpreterSelection(t *testing.T) {
 				}
 			})
 		})
+
+		const (
+			parentTimeout        = 5 * time.Second
+			probeWaitDelay       = 100 * time.Millisecond
+			wantChildDeadlineMsg = "awk --version probe timed out or was canceled: context deadline exceeded"
+		)
+
+		t.Run("expired_child_deadline", func(t *testing.T) {
+			shimDir := t.TempDir()
+			writeShim(t, shimDir, "awk", "awk version 20200816")
+			t.Setenv("PATH", shimDir)
+			t.Setenv(requireGawkEnv, "")
+
+			parentCtx, parentCancel := context.WithTimeout(t.Context(), parentTimeout)
+			defer parentCancel()
+
+			fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+				_ = resolveAwkParityInterpretersWithContext(parentCtx, tb, 0, probeWaitDelay)
+			})
+			if parentCtx.Err() != nil {
+				t.Fatalf("got parentCtx.Err()=%v, want nil", parentCtx.Err())
+			}
+			if !fatalled || !strings.Contains(msg, wantChildDeadlineMsg) {
+				t.Fatalf("resolveAwkParityInterpretersWithContext(timeout=0) fatalled=%v msg=%q, want %q", fatalled, msg, wantChildDeadlineMsg)
+			}
+		})
+
+		t.Run("live_subprocess_child_deadline", func(t *testing.T) {
+			mvBin, err := exec.LookPath("mv")
+			if err != nil {
+				t.Skipf("mv not available: %v", err)
+			}
+			sleepBin, err := exec.LookPath("sleep")
+			if err != nil {
+				t.Skipf("sleep not available: %v", err)
+			}
+			shimDir := t.TempDir()
+			pidFile := filepath.Join(shimDir, "awk_deadline.pid")
+			cleanupRecordedPID(t, pidFile)
+			awkShim := filepath.Join(shimDir, "awk")
+			// Use a lightweight sh + exec sleep shim instead
+			// of re-execing the test binary so pidFile is
+			// recorded well before the 1s deadline fires.
+			shimBody := fmt.Sprintf("#!/bin/sh\nset -eu\nprintf '%%s\\n' \"$$\" > %s\n%s %s %s\nexec %s 30\n",
+				posixSingleQuote(pidFile+".tmp"),
+				posixSingleQuote(mvBin),
+				posixSingleQuote(pidFile+".tmp"),
+				posixSingleQuote(pidFile),
+				posixSingleQuote(sleepBin))
+			if err := os.WriteFile(awkShim, []byte(shimBody), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", shimDir)
+			t.Setenv(requireGawkEnv, "")
+
+			parentCtx, parentCancel := context.WithTimeout(t.Context(), parentTimeout)
+			defer parentCancel()
+
+			start := time.Now()
+			fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+				_ = resolveAwkParityInterpretersWithContext(parentCtx, tb, time.Second, probeWaitDelay)
+			})
+			elapsed := time.Since(start)
+			if parentCtx.Err() != nil {
+				t.Fatalf("got parentCtx.Err()=%v, want nil (elapsed=%v)", parentCtx.Err(), elapsed)
+			}
+			if elapsed >= 3*time.Second {
+				t.Fatalf("got elapsed=%v for 1s child deadline, want < 3s", elapsed)
+			}
+			if !fatalled || !strings.Contains(msg, wantChildDeadlineMsg) {
+				t.Fatalf("resolveAwkParityInterpretersWithContext(timeout=1s) fatalled=%v msg=%q, want %q", fatalled, msg, wantChildDeadlineMsg)
+			}
+			rawPID, err := os.ReadFile(pidFile)
+			if err != nil {
+				t.Fatalf("os.ReadFile(%q) = %v, want shim PID recorded before child deadline", pidFile, err)
+			}
+			pid, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+			if err != nil || pid <= 0 {
+				t.Fatalf("got recorded PID %q (%v), want positive integer", strings.TrimSpace(string(rawPID)), err)
+			}
+		})
 	}
 }
 
