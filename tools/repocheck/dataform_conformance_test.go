@@ -3875,7 +3875,7 @@ func dfxValidateDocs(files dashFileSet) []string {
 		"keeping `DATE(window_start)` intact through `02:59 UTC`, plus DAG execution time, requires more than 26 hours of raw retention: leave the default `spans_partition_expiration_days = 0` for no expiration, or set `spans_partition_expiration_days >= 2` if expiration is enabled",
 		"incremental runs execute `DELETE` + `INSERT` within the existing table definition without changing schema, clustering, or partitioning",
 		"**Clustering changes** can be applied in place via `bq update --clustering_fields=col1,col2 project:dataset.table` or the BigQuery `tables.update` / `tables.patch` API (matching how Terraform updates raw-table clustering in `deploy/README.md`), preserving expired mart history, and updating the mart's SQLX `bigquery.clusterBy` config to match (existing rows can be reclustered with `UPDATE ... SET col = col WHERE true` if desired).",
-		"**Partitioning changes** (changing the partitioning column, granularity, or kind) cannot be applied in place or through `CREATE OR REPLACE TABLE` (so `--full-refresh` fails on an existing table with a different partitioning spec) and instead require creating a new table",
+		"**Partitioning changes** (changing the partitioning column, granularity, or kind) cannot be applied in place or through `CREATE OR REPLACE TABLE`: `--full-refresh` fails on an existing unprotected table with a different partitioning spec, while on an existing `protected: true` incremental table Dataform runs incremental DML without re-creating the table or checking the changed partitioning spec (so the old partitioning remains). Changing partitioning on either unprotected or protected tables therefore requires creating a new table",
 		"ALTER TABLE ... ADD COLUMN IF NOT EXISTS",
 		"provider-agnostic",
 		"and `m_gen_ai_model_costs_hourly` appends the four `estimated_*_cost_usd` columns",
@@ -3958,6 +3958,7 @@ func dfxValidateDocs(files dashFileSet) []string {
 		"If you follow up with a targeted backfill",
 		"Other structural changes (partitioning or clustering) require recreating the table or a full refresh",
 		"SET OPTIONS (clustering_fields",
+		"fails on an existing table with a different partitioning spec",
 	} {
 		if strings.Contains(squashed, stale) {
 			p.addf("%s still contains stale retention/repricing/structural-change wording %q", dfxDoc, stale)
@@ -4017,10 +4018,153 @@ func dfxValidateDocs(files dashFileSet) []string {
 
 var (
 	dfxRepricingHeadingRE = regexp.MustCompile(`\*\*Editing\s+historical\s+pricing\s+rows\.\*\*`)
-	dfxRepricingEndRE     = regexp.MustCompile(`\r?\n(?:#{1,6}\s|[ \t]*\r?\n\*\*)`)
 	dfxInlineCodeRE       = regexp.MustCompile("`([^`]+)`")
 	dfxRunTimestampUTCRE  = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)$`)
 )
+
+func dfxNormalizeEOL(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(s, "\r", "\n")
+}
+
+// dfxStripBlockquoteCount strips up to maxDepth (or all when maxDepth < 0)
+// blockquote markers (leading spaces/tabs, '>', optional single space or
+// tab) so list-nested and tab-indented blockquotes stay fail-closed.
+func dfxStripBlockquoteCount(line string, maxDepth int) (int, string) {
+	s := line
+	depth := 0
+	for maxDepth < 0 || depth < maxDepth {
+		spaces := 0
+		for spaces < len(s) && (s[spaces] == ' ' || s[spaces] == '\t') {
+			spaces++
+		}
+		if spaces >= len(s) || s[spaces] != '>' {
+			break
+		}
+		s = s[spaces+1:]
+		if strings.HasPrefix(s, " ") || strings.HasPrefix(s, "\t") {
+			s = s[1:]
+		}
+		depth++
+	}
+	return depth, s
+}
+
+func dfxParseFenceOpener(trimmed string) (byte, int, string, bool) {
+	if len(trimmed) < 3 {
+		return 0, 0, "", false
+	}
+	ch := trimmed[0]
+	if ch != '`' && ch != '~' {
+		return 0, 0, "", false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, "", false
+	}
+	rest := strings.TrimSpace(trimmed[n:])
+	if ch == '`' && strings.Contains(rest, "`") {
+		return 0, 0, "", false
+	}
+	return ch, n, rest, true
+}
+
+func dfxIsFenceCloser(trimmed string, fenceChar byte, fenceLen int) bool {
+	if fenceLen == 0 || len(trimmed) < fenceLen || trimmed[0] != fenceChar {
+		return false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == fenceChar {
+		n++
+	}
+	return n >= fenceLen && strings.TrimSpace(trimmed[n:]) == ""
+}
+
+func dfxIsATXHeading(trimmed string) bool {
+	n := 0
+	for n < len(trimmed) && trimmed[n] == '#' {
+		n++
+	}
+	if n < 1 || n > 6 {
+		return false
+	}
+	return n == len(trimmed) || trimmed[n] == ' ' || trimmed[n] == '\t'
+}
+
+// dfxRepricingHeadingLine reports whether an un-fenced line ends the
+// repricing section: an unquoted ATX heading (0..3 leading spaces, never
+// inside a '>' blockquote) or a column-0 bold heading after a blank line.
+func dfxRepricingHeadingLine(raw string, prevBlank bool) bool {
+	if prevBlank && strings.HasPrefix(raw, "**") {
+		return true
+	}
+	spaces := 0
+	for spaces < len(raw) && raw[spaces] == ' ' {
+		spaces++
+	}
+	if spaces > 3 || spaces >= len(raw) {
+		return false
+	}
+	return dfxIsATXHeading(raw[spaces:])
+}
+
+// dfxExtractRepricingSection extracts the **Editing historical pricing rows.**
+// section up to the next unquoted ATX heading or column-0 blank-line bold
+// subheading outside fenced code blocks.
+func dfxExtractRepricingSection(text string) (string, bool) {
+	loc := dfxRepricingHeadingRE.FindStringIndex(text)
+	if loc == nil {
+		return "", false
+	}
+	lines := strings.Split(dfxNormalizeEOL(text[loc[0]:]), "\n")
+	inFence := false
+	var fenceChar byte
+	fenceLen := 0
+	fenceBQDepth := 0
+	prevBlank := false
+	end := len(lines)
+	for i := 1; i < len(lines); i++ {
+		raw := lines[i]
+		if inFence {
+			bqDepth, afterBQ := dfxStripBlockquoteCount(raw, fenceBQDepth)
+			if bqDepth < fenceBQDepth {
+				// Blockquote ended, closing the fenced block inside it.
+				inFence = false
+				fenceChar = 0
+				fenceLen = 0
+				fenceBQDepth = 0
+				prevBlank = false
+			} else {
+				if dfxIsFenceCloser(strings.TrimLeft(afterBQ, " \t"), fenceChar, fenceLen) {
+					inFence = false
+					fenceChar = 0
+					fenceLen = 0
+					fenceBQDepth = 0
+					prevBlank = false
+				}
+				continue
+			}
+		}
+		bqDepth, afterBQ := dfxStripBlockquoteCount(raw, -1)
+		if ch, n, _, ok := dfxParseFenceOpener(strings.TrimLeft(afterBQ, " \t")); ok {
+			inFence = true
+			fenceChar = ch
+			fenceLen = n
+			fenceBQDepth = bqDepth
+			prevBlank = false
+			continue
+		}
+		if dfxRepricingHeadingLine(raw, prevBlank) {
+			end = i
+			break
+		}
+		prevBlank = strings.TrimSpace(raw) == ""
+	}
+	return strings.Join(lines[:end], "\n"), true
+}
 
 func dfxIsShellEnvAssign(word string) bool {
 	k, _, ok := strings.Cut(word, "=")
@@ -4039,26 +4183,20 @@ func dfxIsShellEnvAssign(word string) bool {
 }
 
 // dfxRepricingStatements splits a Markdown section into fenced code blocks
-// (CommonMark 3+ backticks, tolerating indentation and blockquote prefixes)
-// and non-fence prose in a single pass, returning shell statements from both
-// fenced commands and inline backtick spans without double-counting.
+// (CommonMark 3+ backticks or tildes, tolerating indentation and blockquote
+// prefixes) and non-fence prose in a single pass, returning shell statements
+// from both fenced commands and inline backtick spans without double-counting.
 func dfxRepricingStatements(section string) []string {
 	var stmts []string
 	var proseBuf strings.Builder
-	lines := strings.Split(strings.ReplaceAll(section, "\r\n", "\n"), "\n")
+	lines := strings.Split(dfxNormalizeEOL(section), "\n")
 
 	inFence := false
+	var fenceChar byte
 	fenceLen := 0
+	fenceBQDepth := 0
 	fenceLang := ""
 	var fenceLines []string
-
-	stripBlockquote := func(line string) string {
-		s := strings.TrimLeft(line, " \t")
-		for strings.HasPrefix(s, ">") {
-			s = strings.TrimLeft(s[1:], " \t")
-		}
-		return s
-	}
 
 	flushFence := func() {
 		lang := strings.ToLower(strings.TrimSpace(fenceLang))
@@ -4070,54 +4208,51 @@ func dfxRepricingStatements(section string) []string {
 			}
 		}
 		inFence = false
+		fenceChar = 0
 		fenceLen = 0
+		fenceBQDepth = 0
 		fenceLang = ""
 		fenceLines = nil
 	}
 
 	for _, rawLine := range lines {
-		trimmed := stripBlockquote(rawLine)
-		if !inFence {
-			if strings.HasPrefix(trimmed, "```") {
-				n := 0
-				for n < len(trimmed) && trimmed[n] == '`' {
-					n++
-				}
-				rest := strings.TrimSpace(trimmed[n:])
-				if !strings.Contains(rest, "`") {
-					inFence = true
-					fenceLen = n
-					fields := strings.Fields(rest)
-					if len(fields) > 0 {
-						fenceLang = fields[0]
-					}
-					fenceLines = nil
-					proseBuf.WriteByte('\n')
+		if inFence {
+			bqDepth, afterBQ := dfxStripBlockquoteCount(rawLine, fenceBQDepth)
+			if bqDepth < fenceBQDepth {
+				flushFence()
+			} else {
+				trimmed := strings.TrimLeft(afterBQ, " \t")
+				if dfxIsFenceCloser(trimmed, fenceChar, fenceLen) {
+					flushFence()
 					continue
 				}
-			}
-			proseBuf.WriteString(rawLine)
-			proseBuf.WriteByte('\n')
-			continue
-		}
-		if strings.HasPrefix(trimmed, "```") {
-			n := 0
-			for n < len(trimmed) && trimmed[n] == '`' {
-				n++
-			}
-			if n >= fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
-				flushFence()
+				fenceLines = append(fenceLines, trimmed)
 				continue
 			}
 		}
-		fenceLines = append(fenceLines, trimmed)
+		bqDepth, afterBQ := dfxStripBlockquoteCount(rawLine, -1)
+		if ch, n, rest, ok := dfxParseFenceOpener(strings.TrimLeft(afterBQ, " \t")); ok {
+			inFence = true
+			fenceChar = ch
+			fenceLen = n
+			fenceBQDepth = bqDepth
+			fields := strings.Fields(rest)
+			if len(fields) > 0 {
+				fenceLang = fields[0]
+			}
+			fenceLines = nil
+			proseBuf.WriteByte('\n')
+			continue
+		}
+		proseBuf.WriteString(rawLine)
+		proseBuf.WriteByte('\n')
 	}
 	if inFence {
 		flushFence()
 	}
 
 	for _, m := range dfxInlineCodeRE.FindAllStringSubmatch(proseBuf.String(), -1) {
-		span := strings.ReplaceAll(m[1], "\r\n", "\n")
+		span := dfxNormalizeEOL(m[1])
 		if strings.Contains(span, "\n") {
 			// Preserve per-line comment boundaries in multi-line spans while
 			// still joining soft-wrapped command lines that lack `#` comments.
@@ -4136,10 +4271,48 @@ func dfxRepricingStatements(section string) []string {
 	return stmts
 }
 
+func dfxDataformFlagTakesValue(flagPart string) bool {
+	switch flagPart {
+	case "--tags", "--tag",
+		"--actions", "--action",
+		"--vars", "--var",
+		"--project-dir", "--projectDir",
+		"--credentials",
+		"--schema-suffix", "--schemaSuffix",
+		"--table-prefix", "--tablePrefix",
+		"--timeout":
+		return true
+	default:
+		return false
+	}
+}
+
+func dfxIsKnownDataformBoolFlag(flagPart string) bool {
+	switch flagPart {
+	case "--full-refresh", "--fullRefresh",
+		"--dry-run", "--dryRun",
+		"--include-deps", "--includeDeps",
+		"--include-dependents", "--includeDependents",
+		"--json", "--watch", "--help", "-h", "--version", "-v":
+		return true
+	default:
+		return false
+	}
+}
+
+func dfxIsDataformSubcommand(word string) bool {
+	switch word {
+	case "run", "compile", "test", "init", "init-creds", "install", "format", "help":
+		return true
+	default:
+		return false
+	}
+}
+
 // dfxFindDataformRunArgs locates a `dataform ... run` invocation (including
-// env prefixes, global flags before `run`, or `npx [-p @dataform/cli] ...`)
-// and returns the arguments following `run`.
-func dfxFindDataformRunArgs(words []string) ([]string, bool) {
+// env prefixes, options before `run`, or `npx [-p @dataform/cli] ...`) and
+// returns the arguments before `run` and following `run` separately.
+func dfxFindDataformRunArgs(words []string) ([]string, []string, bool) {
 	idx := 0
 	for idx < len(words) && dfxIsShellEnvAssign(words[idx]) {
 		idx++
@@ -4161,26 +4334,63 @@ func dfxFindDataformRunArgs(words []string) ([]string, bool) {
 		}
 	}
 	if idx >= len(words) {
-		return nil, false
+		return nil, nil, false
 	}
 	bin := words[idx]
 	base := path.Base(bin)
 	isDataform := base == "dataform" || bin == "@dataform/cli" || strings.HasPrefix(bin, "@dataform/cli@")
 	if !isDataform {
-		return nil, false
+		return nil, nil, false
 	}
-	idx++
-	for idx < len(words) && strings.HasPrefix(words[idx], "-") {
-		flagPart, _, hasEq := strings.Cut(words[idx], "=")
-		idx++
-		if !hasEq && flagPart != "--" && idx < len(words) && !strings.HasPrefix(words[idx], "-") && words[idx] != "run" {
-			idx++
+	rest := words[idx+1:]
+	for i := 0; i < len(rest); {
+		w := rest[i]
+		if w == "--" {
+			i++
+			continue
 		}
+		if !strings.HasPrefix(w, "-") || w == "-" {
+			if w == "run" {
+				return rest[:i], rest[i+1:], true
+			}
+			return nil, nil, false
+		}
+		flagPart, _, hasEq := strings.Cut(w, "=")
+		if hasEq {
+			i++
+			continue
+		}
+		hasNextVal := i+1 < len(rest) && !strings.HasPrefix(rest[i+1], "-")
+		if dfxIsKnownDataformBoolFlag(flagPart) {
+			hasExplicitBoolVal := hasNextVal &&
+				(rest[i+1] == "true" || rest[i+1] == "false")
+			if hasExplicitBoolVal {
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+		if dfxDataformFlagTakesValue(flagPart) {
+			runIsFlagVal := hasNextVal && rest[i+1] == "run" &&
+				i+2 < len(rest) && dfxIsDataformSubcommand(rest[i+2])
+			if hasNextVal && (rest[i+1] != "run" || runIsFlagVal) {
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+		hasLaterRun := i+2 < len(rest) && slices.Contains(rest[i+2:], "run")
+		unknownValBeforeRun := hasNextVal &&
+			rest[i+1] != "run" && hasLaterRun
+		if unknownValBeforeRun {
+			i += 2
+			continue
+		}
+		i++
 	}
-	if idx >= len(words) || words[idx] != "run" {
-		return nil, false
-	}
-	return words[idx+1:], true
+	return nil, nil, false
 }
 
 // dfxCheckRepricingCommand verifies that the historical pricing repricing
@@ -4189,45 +4399,34 @@ func dfxFindDataformRunArgs(words []string) ([]string, bool) {
 // `--vars=run_timestamp=...` override (matching the documented `window_start`)
 // and without `--full-refresh`, `--actions`, or unknown/filtering flags.
 func dfxCheckRepricingCommand(p *dashProblems, text string, lookback int) {
-	loc := dfxRepricingHeadingRE.FindStringIndex(text)
-	if loc == nil {
+	section, ok := dfxExtractRepricingSection(text)
+	if !ok {
 		p.addf("%s: missing **Editing historical pricing rows.** section", dfxDoc)
 		return
-	}
-	section := text[loc[0]:]
-	if endLoc := dfxRepricingEndRE.FindStringIndex(section[loc[1]-loc[0]:]); endLoc != nil {
-		section = section[:(loc[1]-loc[0])+endLoc[0]]
 	}
 
 	squashedSection := dashSquash(section)
 	foundCmds := 0
 	for _, stmt := range dfxRepricingStatements(section) {
 		words := splitQuickstartShellWords(stmt)
-		runArgs, ok := dfxFindDataformRunArgs(words)
+		preArgs, postArgs, ok := dfxFindDataformRunArgs(words)
 		if !ok {
 			continue
 		}
 		foundCmds++
-		dfxValidateRepricingInvocation(p, stmt, runArgs, squashedSection, lookback)
+		dfxValidateRepricingInvocation(p, stmt, preArgs, postArgs, squashedSection, lookback)
 	}
 	if foundCmds == 0 {
 		p.addf("%s: repricing section missing example `dataform run --tags %s --vars=run_timestamp=...` command", dfxDoc, dfxTag)
 	}
 }
 
-func dfxValidateRepricingInvocation(p *dashProblems, stmt string, args []string, squashedSection string, lookback int) {
+func dfxValidateRepricingInvocation(p *dashProblems, stmt string, preArgs, postArgs []string, squashedSection string, lookback int) {
 	tags := map[string]bool{}
 	vars := map[string]string{}
 	varsFlags := 0
 	hasFullRefresh := false
 	hasActions := false
-
-	normFlag := func(raw string) string {
-		s := strings.ToLower(strings.TrimLeft(raw, "-"))
-		s = strings.ReplaceAll(s, "-", "")
-		s = strings.ReplaceAll(s, "_", "")
-		return s
-	}
 
 	parseCSV := func(val string, out map[string]bool) bool {
 		added := false
@@ -4254,54 +4453,68 @@ func dfxValidateRepricingInvocation(p *dashProblems, stmt string, args []string,
 		return true
 	}
 
-	consumeValue := func(flagLabel, valPart string, hasEq bool, i *int) (string, bool) {
-		if hasEq {
-			return valPart, true
+	validateArgs := func(args []string) {
+		consumeValue := func(flagLabel, valPart string, hasEq bool, i *int) (string, bool) {
+			if hasEq {
+				return valPart, true
+			}
+			if *i+1 >= len(args) || strings.HasPrefix(args[*i+1], "-") {
+				p.addf("%s: repricing dataform run flag %s is missing its value: %s", dfxDoc, flagLabel, stmt)
+				return "", false
+			}
+			*i++
+			return args[*i], true
 		}
-		if *i+1 >= len(args) || strings.HasPrefix(args[*i+1], "-") {
-			p.addf("%s: repricing dataform run flag %s is missing its value: %s", dfxDoc, flagLabel, stmt)
-			return "", false
+
+		for i := 0; i < len(args); i++ {
+			w := args[i]
+			if w == "--" {
+				p.addf("%s: repricing dataform run command must not use -- argument separator: %s", dfxDoc, stmt)
+				continue
+			}
+			if !strings.HasPrefix(w, "-") || w == "-" {
+				p.addf("%s: repricing dataform run command has unexpected positional argument %q: %s", dfxDoc, w, stmt)
+				continue
+			}
+			flagPart, valPart, hasEq := strings.Cut(w, "=")
+			switch flagPart {
+			case "--full-refresh", "--fullRefresh":
+				hasFullRefresh = true
+				if !hasEq && i+1 < len(args) && (args[i+1] == "true" || args[i+1] == "false") {
+					i++
+				}
+			case "--actions", "--action":
+				hasActions = true
+				if !hasEq && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+					i++
+				}
+			case "--tags":
+				val, ok := consumeValue(flagPart, valPart, hasEq, &i)
+				if ok && !parseCSV(val, tags) {
+					p.addf("%s: repricing dataform run flag %s has empty tag list: %s", dfxDoc, flagPart, stmt)
+				}
+			case "--vars":
+				varsFlags++
+				val, ok := consumeValue(flagPart, valPart, hasEq, &i)
+				if ok && !parseVars(val, vars) {
+					p.addf("%s: repricing dataform run flag %s must contain non-empty key=value entries: %s", dfxDoc, flagPart, stmt)
+				}
+			case "--project-dir", "--credentials":
+				val, ok := consumeValue(flagPart, valPart, hasEq, &i)
+				if ok && strings.TrimSpace(val) == "" {
+					p.addf("%s: repricing dataform run flag %s is missing its value: %s", dfxDoc, flagPart, stmt)
+				}
+			default:
+				p.addf("%s: repricing dataform run command uses disallowed flag %q: %s", dfxDoc, flagPart, stmt)
+				if dfxIsKnownDataformBoolFlag(flagPart) && !hasEq && i+1 < len(args) && (args[i+1] == "true" || args[i+1] == "false") {
+					i++
+				}
+			}
 		}
-		*i++
-		return args[*i], true
 	}
 
-	for i := 0; i < len(args); i++ {
-		w := args[i]
-		if w == "--" {
-			p.addf("%s: repricing dataform run command must not use -- argument separator: %s", dfxDoc, stmt)
-			continue
-		}
-		if !strings.HasPrefix(w, "-") || w == "-" {
-			p.addf("%s: repricing dataform run command has unexpected positional argument %q: %s", dfxDoc, w, stmt)
-			continue
-		}
-		flagPart, valPart, hasEq := strings.Cut(w, "=")
-		switch normFlag(flagPart) {
-		case "fullrefresh":
-			hasFullRefresh = true
-		case "action", "actions":
-			hasActions = true
-			if !hasEq && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
-				i++
-			}
-		case "tag", "tags":
-			val, ok := consumeValue(flagPart, valPart, hasEq, &i)
-			if ok && !parseCSV(val, tags) {
-				p.addf("%s: repricing dataform run flag %s has empty tag list: %s", dfxDoc, flagPart, stmt)
-			}
-		case "vars":
-			varsFlags++
-			val, ok := consumeValue(flagPart, valPart, hasEq, &i)
-			if ok && !parseVars(val, vars) {
-				p.addf("%s: repricing dataform run flag %s must contain non-empty key=value entries: %s", dfxDoc, flagPart, stmt)
-			}
-		case "projectdir", "credentials":
-			_, _ = consumeValue(flagPart, valPart, hasEq, &i)
-		default:
-			p.addf("%s: repricing dataform run command uses disallowed flag %q: %s", dfxDoc, flagPart, stmt)
-		}
-	}
+	validateArgs(preArgs)
+	validateArgs(postArgs)
 
 	if hasFullRefresh {
 		p.addf("%s: repricing dataform run command must not pass --full-refresh: %s", dfxDoc, stmt)
@@ -4994,6 +5207,17 @@ var dfxMutations = []dfxMutation{
 		edit: dfxReplaceProse("`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z`", "`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00+05:30`"), want: "must be a valid ISO-8601 UTC timestamp"},
 	{area: "docs", name: "pricing_repricing_window_math_mismatch", file: dfxDoc,
 		edit: dfxReplaceProse("`window_start = 2026-01-14 12:00:00+00`", "`window_start = 2026-01-14 11:00:00+00`"), want: "repricing section must document window_start = 2026-01-14 12:00:00+00"},
+	{area: "docs", name: "pricing_repricing_commented_fence_hides_full_refresh", file: dfxDoc,
+		edit: dfxReplaceProse(
+			"(for example, `dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` sets `window_start = 2026-01-14 12:00:00+00` via `stg_run_window`).",
+			"(for example, `dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` sets `window_start = 2026-01-14 12:00:00+00` via `stg_run_window`).\n\n```bash\n# Accidental second command after comment\ndataform run --tags otel_marts --full-refresh\n```\n",
+		), want: "repricing dataform run command must not pass --full-refresh"},
+	{area: "docs", name: "pricing_repricing_singular_tag_flag", file: dfxDoc,
+		edit: dfxReplaceProse("`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z`", "`dataform run --tag otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z`"), want: `uses disallowed flag "--tag"`},
+	{area: "docs", name: "pricing_repricing_pre_run_full_refresh_true", file: dfxDoc,
+		edit: dfxReplaceProse("`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z`", "`dataform --full-refresh=true run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z`"), want: "repricing dataform run command must not pass --full-refresh"},
+	{area: "docs", name: "pricing_repricing_pre_run_dry_run_true", file: dfxDoc,
+		edit: dfxReplaceProse("`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z`", "`dataform --dry-run=true run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z`"), want: `uses disallowed flag "--dry-run"`},
 	{area: "docs", name: "pricing_repricing_example_command_removed", file: dfxDoc,
 		edit: dfxReplaceProse("(for example, `dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` sets `window_start = 2026-01-14 12:00:00+00` via `stg_run_window`)", "(see Dataform CLI docs for syntax)"), want: "repricing section missing example `dataform run --tags otel_marts --vars=run_timestamp=...` command"},
 	{area: "docs", name: "pricing_repricing_unbounded_window_caveat_omitted", file: dfxDoc,
@@ -5098,6 +5322,12 @@ var dfxMutations = []dfxMutation{
 		edit: dfxReplaceProse("`bq update --clustering_fields=col1,col2 project:dataset.table`", "`ALTER TABLE ... SET OPTIONS (clustering_fields = ...)`"), want: "still contains stale retention/repricing/structural-change wording"},
 	{area: "docs", name: "full_refresh_partitioning_new_table_omitted", file: dfxDoc,
 		edit: dfxReplaceProse("**Partitioning changes** (changing the partitioning column, granularity, or kind)", "**Partitioning changes** can be updated in place ("), want: "lacks \"**Partitioning changes** (changing the partitioning column, granularity, or kind)"},
+	{area: "docs", name: "full_refresh_partitioning_unprotected_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("fails on an existing unprotected table with a different partitioning spec", "fails on an existing table with a different partitioning spec"), want: "still contains stale retention/repricing/structural-change wording"},
+	{area: "docs", name: "full_refresh_partitioning_protected_behavior_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("while on an existing `protected: true` incremental table Dataform runs incremental DML without re-creating the table or checking the changed partitioning spec (so the old partitioning remains).", "and `protected: true` tables fail `--full-refresh` with the same error."), want: "lacks \"**Partitioning changes**"},
+	{area: "docs", name: "full_refresh_partitioning_protected_new_table_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("Changing partitioning on either unprotected or protected tables therefore requires creating a new table", "Protected tables update partitioning automatically on the next incremental run"), want: "lacks \"**Partitioning changes**"},
 	{area: "docs", name: "full_refresh_only_inserts_rows_reintroduced", file: dfxDoc,
 		edit: dfxReplaceProse("incremental runs execute `DELETE` + `INSERT` within the existing table definition", "incremental runs only inserts rows within the existing table definition"), want: "still claims incremental runs only insert rows"},
 	{area: "docs", name: "costs_mart_protected_schema_comment_removed", file: dfxFCosts,
@@ -5294,6 +5524,53 @@ func TestDataformRepricingCommandGuards(t *testing.T) {
 				"    ```\n\n" +
 				"**Upgrading an existing deployment.** Run `dataform run --tags otel_marts --full-refresh` once.\n",
 		},
+		{
+			name: "ignores_non_run_dataform_subcommands",
+			md: "**Editing historical pricing rows.** Run `dataform compile`, `dataform init-creds bigquery`, " +
+				"`dataform --project-dir run compile`, `dataform --version`, then " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n",
+		},
+		{
+			name: "pre_run_project_dir_with_value",
+			md: "**Editing historical pricing rows.** Run " +
+				"`dataform --project-dir deploy/dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n",
+		},
+		{
+			name: "control_column_0_bold_after_blank_ends_section",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"**Next section.**\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "three_space_indented_atx_heading_ends_section",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"   ## Next section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "empty_atx_heading_ends_section",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"###\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "blockquote_fence_implicit_close_before_next_section",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"> ```bash\n" +
+				"> echo safe\n\n" +
+				"**Upgrading an existing deployment.**\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
 	}
 	for _, tc := range acceptCases {
 		t.Run("accepts_"+tc.name, func(t *testing.T) {
@@ -5377,6 +5654,295 @@ func TestDataformRepricingCommandGuards(t *testing.T) {
 			md: "**Editing historical pricing rows.** Reprice with " +
 				"`# note\ndataform run --tags otel_marts --full-refresh` " +
 				"(sets `window_start = 2026-01-14 12:00:00+00`).\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "fenced_shell_comment_before_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"```bash\n" +
+				"dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z\n" +
+				"# Accidental second command after comment\n" +
+				"dataform run --tags otel_marts --full-refresh\n" +
+				"```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "fenced_blank_line_bold_before_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"```bash\n" +
+				"echo ok\n\n" +
+				"**not a heading**\n" +
+				"dataform run --tags otel_marts --full-refresh\n" +
+				"```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name:    "singular_tag_flag",
+			md:      strings.Replace(base, "--tags otel_marts", "--tag otel_marts", 1),
+			wantSub: `uses disallowed flag "--tag"`,
+		},
+		{
+			name:    "pre_run_singular_tag_flag",
+			md:      strings.Replace(base, "dataform run --tags otel_marts", "dataform --tag otel_marts run", 1),
+			wantSub: `uses disallowed flag "--tag"`,
+		},
+		{
+			name:    "single_dash_tags_flag",
+			md:      strings.Replace(base, "--tags otel_marts", "-tags otel_marts", 1),
+			wantSub: `uses disallowed flag "-tags"`,
+		},
+		{
+			name:    "uppercase_tags_flag",
+			md:      strings.Replace(base, "--tags otel_marts", "--TAGS otel_marts", 1),
+			wantSub: `uses disallowed flag "--TAGS"`,
+		},
+		{
+			name:    "pre_run_full_refresh_true",
+			md:      strings.Replace(base, "dataform run", "dataform --full-refresh=true run", 1),
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name:    "pre_run_full_refresh_flag",
+			md:      strings.Replace(base, "dataform run", "dataform --full-refresh run", 1),
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name:    "post_run_full_refresh_true",
+			md:      strings.Replace(base, "--vars=run_timestamp=2026-01-14T15:00:00Z", "--vars=run_timestamp=2026-01-14T15:00:00Z --full-refresh=true", 1),
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name:    "pre_run_dry_run_true",
+			md:      strings.Replace(base, "dataform run", "dataform --dry-run=true run", 1),
+			wantSub: `uses disallowed flag "--dry-run"`,
+		},
+		{
+			name:    "pre_run_dry_run_flag",
+			md:      strings.Replace(base, "dataform run", "dataform --dry-run run", 1),
+			wantSub: `uses disallowed flag "--dry-run"`,
+		},
+		{
+			name:    "post_run_dry_run_true",
+			md:      strings.Replace(base, "--vars=run_timestamp=2026-01-14T15:00:00Z", "--vars=run_timestamp=2026-01-14T15:00:00Z --dry-run=true", 1),
+			wantSub: `uses disallowed flag "--dry-run"`,
+		},
+		{
+			name:    "pre_run_unknown_flag_with_value_before_full_refresh",
+			md:      strings.Replace(base, "dataform run --tags otel_marts", "dataform --bogus val run --tags otel_marts --full-refresh", 1),
+			wantSub: `uses disallowed flag "--bogus"`,
+		},
+		{
+			name:    "pre_run_tags_missing_value_before_run",
+			md:      strings.Replace(base, "dataform run --tags otel_marts", "dataform --tags run", 1),
+			wantSub: "flag --tags is missing its value",
+		},
+		{
+			name:    "pre_run_full_refresh_space_true",
+			md:      strings.Replace(base, "dataform run", "dataform --full-refresh true run", 1),
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name:    "pre_run_json_space_false_before_full_refresh",
+			md:      strings.Replace(base, "dataform run --tags otel_marts", "dataform --json false run --tags otel_marts --full-refresh", 1),
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "blockquote_bold_tip_does_not_truncate_section",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"> **Tip:** avoid:\n\n" +
+				"```bash\n" +
+				"dataform run --tags otel_marts --full-refresh\n" +
+				"```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "indented_bold_subheading_does_not_truncate_section",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"  **Command:**\n\n" +
+				"```bash\n" +
+				"dataform run --tags otel_marts --full-refresh\n" +
+				"```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "blockquote_atx_note_does_not_truncate_section",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"> # Note\n\n" +
+				"```bash\n" +
+				"dataform run --tags otel_marts --full-refresh\n" +
+				"```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "lone_cr_eol_inside_fenced_shell_comment",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\r\r" +
+				"```bash\r" +
+				"# comment with lone CR\r" +
+				"dataform run --tags otel_marts --full-refresh\r" +
+				"```\r\r" +
+				"**Upgrading an existing deployment.**\r",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "tilde_fence_with_comment_before_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"~~~sh\n" +
+				"# shell comment inside tilde fence\n" +
+				"dataform run --tags otel_marts --full-refresh\n" +
+				"~~~\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "tilde_fence_containing_backticks_before_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"~~~sh\n" +
+				"```\n" +
+				"# comment after inner backticks\n" +
+				"dataform run --tags otel_marts --full-refresh\n" +
+				"~~~\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "backtick_in_info_string_not_treated_as_sql_fence",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n" +
+				"```sql `SELECT 1`\n" +
+				"```bash\n" +
+				"# comment inside real bash fence\n" +
+				"dataform run --tags otel_marts --full-refresh\n" +
+				"```\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "four_backtick_fence_containing_three_backticks",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"````bash\n" +
+				"```\n" +
+				"# comment inside 4-backtick fence\n" +
+				"dataform run --tags otel_marts --full-refresh\n" +
+				"````\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "four_space_indented_hash_not_atx_heading",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"    # 4-space indented comment outside fence\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "blockquote_fenced_shell_comment_before_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"> ```bash\n" +
+				"> # blockquote fence comment\n" +
+				"> dataform run --tags otel_marts --full-refresh\n" +
+				"> ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "nested_blockquote_fenced_shell_comment_before_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"> > ```bash\n" +
+				"> > # nested blockquote fence comment\n" +
+				"> > dataform run --tags otel_marts --full-refresh\n" +
+				"> > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "top_level_fence_containing_blockquoted_backticks",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"```bash\n" +
+				"> ```\n" +
+				"# comment after blockquoted backticks\n" +
+				"dataform run --tags otel_marts --full-refresh\n" +
+				"```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "list_nested_blockquote_fence_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1.  Reprice:\n\n" +
+				"    > ```bash\n" +
+				"    > dataform run --tags otel_marts --full-refresh\n" +
+				"    > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "tab_indented_list_blockquote_fence_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1.  Reprice:\n\n" +
+				"\t> ```bash\n" +
+				"\t> dataform run --tags otel_marts --full-refresh\n" +
+				"\t> ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name:    "pre_run_unknown_flag_value_is_subcommand_word",
+			md:      strings.Replace(base, "dataform run --tags otel_marts", "dataform --default-schema test run --tags otel_marts --full-refresh", 1),
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "blockquote_fence_implicit_close_then_inline_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"> ```bash\n> echo safe\n\n" +
+				"Then run `dataform run --tags otel_marts --full-refresh`.\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "info_string_fence_line_inside_fence_is_content",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"```bash\necho start\n```bash\n# comment\n" +
+				"dataform run --tags otel_marts --full-refresh\n```\n\n" +
+				"**Upgrading an existing deployment.**\n",
 			wantSub: "must not pass --full-refresh",
 		},
 	}
