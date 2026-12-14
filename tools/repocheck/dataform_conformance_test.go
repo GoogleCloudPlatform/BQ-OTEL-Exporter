@@ -4027,27 +4027,192 @@ func dfxNormalizeEOL(s string) string {
 	return strings.ReplaceAll(s, "\r", "\n")
 }
 
-// dfxStripBlockquoteCount strips up to maxDepth (or all when maxDepth < 0)
-// blockquote markers (leading spaces/tabs, '>', optional single space or
-// tab) so list-nested and tab-indented blockquotes stay fail-closed.
-func dfxStripBlockquoteCount(line string, maxDepth int) (int, string) {
-	s := line
-	depth := 0
-	for maxDepth < 0 || depth < maxDepth {
-		spaces := 0
-		for spaces < len(s) && (s[spaces] == ' ' || s[spaces] == '\t') {
-			spaces++
+type dfxContainerKind uint8
+
+const (
+	dfxContainerBlockquote dfxContainerKind = iota
+	dfxContainerListItem
+)
+
+type dfxContainer struct {
+	kind       dfxContainerKind
+	indent     int
+	hasContent bool
+	emptyBlank bool
+}
+
+type dfxLineCursor struct {
+	s       string
+	col     int
+	pending int
+}
+
+func (c dfxLineCursor) isBlank() bool {
+	for i := 0; i < len(c.s); i++ {
+		if c.s[i] != ' ' && c.s[i] != '\t' {
+			return false
 		}
-		if spaces >= len(s) || s[spaces] != '>' {
-			break
-		}
-		s = s[spaces+1:]
-		if strings.HasPrefix(s, " ") || strings.HasPrefix(s, "\t") {
-			s = s[1:]
-		}
-		depth++
 	}
-	return depth, s
+	return true
+}
+
+func (c dfxLineCursor) leadingCols() int {
+	cols := c.pending
+	col := c.col + c.pending
+	for i := 0; i < len(c.s); i++ {
+		switch c.s[i] {
+		case ' ':
+			cols++
+			col++
+		case '\t':
+			step := 4 - (col % 4)
+			cols += step
+			col += step
+		default:
+			return cols
+		}
+	}
+	return cols
+}
+
+func (c dfxLineCursor) tryConsumeCols(n int) (dfxLineCursor, bool) {
+	if n == 0 {
+		return c, true
+	}
+	rem := n
+	if c.pending > 0 {
+		if c.pending >= rem {
+			c.pending -= rem
+			c.col += rem
+			return c, true
+		}
+		rem -= c.pending
+		c.col += c.pending
+		c.pending = 0
+	}
+	i := 0
+	for i < len(c.s) && rem > 0 {
+		switch c.s[i] {
+		case ' ':
+			rem--
+			c.col++
+			i++
+		case '\t':
+			step := 4 - (c.col % 4)
+			if step <= rem {
+				rem -= step
+				c.col += step
+				i++
+			} else {
+				c.col += rem
+				c.pending = step - rem
+				rem = 0
+				i++
+			}
+		default:
+			return c, false
+		}
+	}
+	c.s = c.s[i:]
+	return c, rem == 0
+}
+
+func (c dfxLineCursor) text() string {
+	if c.pending == 0 {
+		return c.s
+	}
+	return strings.Repeat(" ", c.pending) + c.s
+}
+
+func dfxIsThematicBreak(c dfxLineCursor) bool {
+	lead := c.leadingCols()
+	if lead > 3 {
+		return false
+	}
+	next, ok := c.tryConsumeCols(lead)
+	if !ok || len(next.s) < 3 {
+		return false
+	}
+	ch := next.s[0]
+	if ch != '*' && ch != '-' && ch != '_' {
+		return false
+	}
+	count := 0
+	for i := 0; i < len(next.s); i++ {
+		switch next.s[i] {
+		case ch:
+			count++
+		case ' ', '\t':
+		default:
+			return false
+		}
+	}
+	return count >= 3
+}
+
+func dfxMatchBlockquote(c dfxLineCursor) (dfxLineCursor, bool) {
+	lead := c.leadingCols()
+	if lead > 3 {
+		return c, false
+	}
+	next, ok := c.tryConsumeCols(lead)
+	if !ok || len(next.s) == 0 || next.s[0] != '>' {
+		return c, false
+	}
+	next.s = next.s[1:]
+	next.col++
+	if next.leadingCols() > 0 {
+		next, _ = next.tryConsumeCols(1)
+	}
+	return next, true
+}
+
+// dfxParseListMarker parses a CommonMark list marker and returns the required
+// continuation indent C = leadSpaces + markerWidth + postSpaces (capped to +1
+// when blank or >= 5 spaces follow the marker), along with the cursor after it.
+func dfxParseListMarker(c dfxLineCursor) (int, dfxLineCursor, bool) {
+	lead := c.leadingCols()
+	if lead > 3 {
+		return 0, c, false
+	}
+	afterLead, ok := c.tryConsumeCols(lead)
+	if !ok || len(afterLead.s) == 0 {
+		return 0, c, false
+	}
+	markerLen := 0
+	switch afterLead.s[0] {
+	case '-', '*', '+':
+		if dfxIsThematicBreak(c) {
+			return 0, c, false
+		}
+		markerLen = 1
+	default:
+		d := 0
+		for d < len(afterLead.s) && d < 9 && afterLead.s[d] >= '0' && afterLead.s[d] <= '9' {
+			d++
+		}
+		if d == 0 || d >= len(afterLead.s) || (afterLead.s[d] != '.' && afterLead.s[d] != ')') {
+			return 0, c, false
+		}
+		markerLen = d + 1
+	}
+	afterMarker := afterLead
+	afterMarker.s = afterLead.s[markerLen:]
+	afterMarker.col += markerLen
+	if len(afterMarker.s) > 0 && afterMarker.s[0] != ' ' && afterMarker.s[0] != '\t' {
+		return 0, c, false
+	}
+	post := afterMarker.leadingCols()
+	if afterMarker.isBlank() {
+		next, _ := afterMarker.tryConsumeCols(post)
+		return lead + markerLen + 1, next, true
+	}
+	if post >= 5 {
+		next, _ := afterMarker.tryConsumeCols(1)
+		return lead + markerLen + 1, next, true
+	}
+	next, _ := afterMarker.tryConsumeCols(post)
+	return lead + markerLen + post, next, true
 }
 
 func dfxParseFenceOpener(trimmed string) (byte, int, string, bool) {
@@ -4094,74 +4259,279 @@ func dfxIsATXHeading(trimmed string) bool {
 	return n == len(trimmed) || trimmed[n] == ' ' || trimmed[n] == '\t'
 }
 
-// dfxRepricingHeadingLine reports whether an un-fenced line ends the
-// repricing section: an unquoted ATX heading (0..3 leading spaces, never
-// inside a '>' blockquote) or a column-0 bold heading after a blank line.
+func dfxIsATXHeadingCursor(c dfxLineCursor) bool {
+	lead := c.leadingCols()
+	if lead > 3 {
+		return false
+	}
+	next, ok := c.tryConsumeCols(lead)
+	if !ok || len(next.s) == 0 {
+		return false
+	}
+	return dfxIsATXHeading(next.s)
+}
+
+func dfxCanLazyContinue(c dfxLineCursor) bool {
+	lead := c.leadingCols()
+	if lead > 3 {
+		return true
+	}
+	afterLead, ok := c.tryConsumeCols(lead)
+	if !ok || len(afterLead.s) == 0 {
+		return false
+	}
+	if dfxIsATXHeading(afterLead.s) {
+		return false
+	}
+	if _, _, _, ok := dfxParseFenceOpener(afterLead.s); ok {
+		return false
+	}
+	if _, ok := dfxMatchBlockquote(c); ok {
+		return false
+	}
+	if _, _, ok := dfxParseListMarker(c); ok {
+		return false
+	}
+	return !dfxIsThematicBreak(c)
+}
+
+type dfxBlockEventKind uint8
+
+const (
+	dfxEventBlank dfxBlockEventKind = iota
+	dfxEventFenceOpen
+	dfxEventFenceLine
+	dfxEventFenceClose
+	dfxEventProse
+)
+
+type dfxBlockStep struct {
+	kind           dfxBlockEventKind
+	containerDepth int
+	prevBlank      bool
+	text           string
+	fenceLang      string
+	closedFence    bool
+}
+
+// dfxBlockParser tracks stacked CommonMark containers (blockquotes and list
+// items) alongside fenced code blocks so section extraction and statement
+// extraction share identical container-prefix and continuation semantics.
+type dfxBlockParser struct {
+	containers  []dfxContainer
+	inFence     bool
+	fenceChar   byte
+	fenceLen    int
+	fenceDepth  int
+	inParagraph bool
+	prevBlank   bool
+}
+
+func (p *dfxBlockParser) closeFence() {
+	p.inFence = false
+	p.fenceChar = 0
+	p.fenceLen = 0
+	p.fenceDepth = 0
+}
+
+func (p *dfxBlockParser) markInnerListContent() {
+	if n := len(p.containers); n > 0 && p.containers[n-1].kind == dfxContainerListItem {
+		p.containers[n-1].hasContent = true
+		p.containers[n-1].emptyBlank = false
+	}
+}
+
+func (p *dfxBlockParser) step(rawLine string) dfxBlockStep {
+	prevBlank := p.prevBlank
+	cur := dfxLineCursor{s: rawLine}
+
+	matched := 0
+	for matched < len(p.containers) {
+		c := &p.containers[matched]
+		if c.kind == dfxContainerBlockquote {
+			next, ok := dfxMatchBlockquote(cur)
+			if !ok {
+				break
+			}
+			cur = next
+			matched++
+			continue
+		}
+		if cur.isBlank() {
+			if !c.hasContent && c.emptyBlank {
+				break
+			}
+			c.emptyBlank = !c.hasContent
+			matched++
+			continue
+		}
+		next, ok := cur.tryConsumeCols(c.indent)
+		if !ok {
+			break
+		}
+		c.hasContent = true
+		c.emptyBlank = false
+		cur = next
+		matched++
+	}
+
+	closedFence := false
+	if matched < len(p.containers) {
+		if cur.isBlank() {
+			p.containers = p.containers[:matched]
+			if p.inFence && p.fenceDepth > matched {
+				p.closeFence()
+				closedFence = true
+			}
+			p.inParagraph = false
+			p.prevBlank = true
+			return dfxBlockStep{
+				kind:           dfxEventBlank,
+				containerDepth: len(p.containers),
+				prevBlank:      prevBlank,
+				closedFence:    closedFence,
+			}
+		}
+		if !p.inFence && p.inParagraph && dfxCanLazyContinue(cur) {
+			p.prevBlank = false
+			return dfxBlockStep{
+				kind:           dfxEventProse,
+				containerDepth: len(p.containers),
+				prevBlank:      prevBlank,
+				text:           cur.text(),
+			}
+		}
+		p.containers = p.containers[:matched]
+		if p.inFence && p.fenceDepth > matched {
+			p.closeFence()
+			closedFence = true
+		}
+	}
+
+	if p.inFence {
+		trimmed := strings.TrimLeft(cur.text(), " \t")
+		if dfxIsFenceCloser(trimmed, p.fenceChar, p.fenceLen) {
+			p.closeFence()
+			p.inParagraph = false
+			p.prevBlank = false
+			return dfxBlockStep{
+				kind:           dfxEventFenceClose,
+				containerDepth: len(p.containers),
+				prevBlank:      prevBlank,
+				closedFence:    closedFence,
+			}
+		}
+		p.inParagraph = false
+		p.prevBlank = false
+		return dfxBlockStep{
+			kind:           dfxEventFenceLine,
+			containerDepth: len(p.containers),
+			prevBlank:      prevBlank,
+			text:           trimmed,
+			closedFence:    closedFence,
+		}
+	}
+
+	if cur.isBlank() {
+		p.inParagraph = false
+		p.prevBlank = true
+		return dfxBlockStep{
+			kind:           dfxEventBlank,
+			containerDepth: len(p.containers),
+			prevBlank:      prevBlank,
+			closedFence:    closedFence,
+		}
+	}
+
+	for {
+		if next, ok := dfxMatchBlockquote(cur); ok {
+			p.markInnerListContent()
+			p.containers = append(p.containers, dfxContainer{kind: dfxContainerBlockquote})
+			cur = next
+			continue
+		}
+		if indent, next, ok := dfxParseListMarker(cur); ok {
+			p.markInnerListContent()
+			p.containers = append(p.containers, dfxContainer{
+				kind:       dfxContainerListItem,
+				indent:     indent,
+				hasContent: !next.isBlank(),
+			})
+			cur = next
+			continue
+		}
+		break
+	}
+
+	if cur.isBlank() {
+		p.inParagraph = false
+		p.prevBlank = true
+		return dfxBlockStep{
+			kind:           dfxEventBlank,
+			containerDepth: len(p.containers),
+			prevBlank:      prevBlank,
+			closedFence:    closedFence,
+		}
+	}
+
+	if ch, n, rest, ok := dfxParseFenceOpener(strings.TrimLeft(cur.text(), " \t")); ok {
+		p.inFence = true
+		p.fenceChar = ch
+		p.fenceLen = n
+		p.fenceDepth = len(p.containers)
+		p.inParagraph = false
+		p.prevBlank = false
+		lang := ""
+		if fields := strings.Fields(rest); len(fields) > 0 {
+			lang = fields[0]
+		}
+		return dfxBlockStep{
+			kind:           dfxEventFenceOpen,
+			containerDepth: len(p.containers),
+			prevBlank:      prevBlank,
+			fenceLang:      lang,
+			closedFence:    closedFence,
+		}
+	}
+
+	p.inParagraph = !dfxIsATXHeadingCursor(cur) && !dfxIsThematicBreak(cur)
+	p.prevBlank = false
+	return dfxBlockStep{
+		kind:           dfxEventProse,
+		containerDepth: len(p.containers),
+		prevBlank:      prevBlank,
+		text:           cur.text(),
+		closedFence:    closedFence,
+	}
+}
+
+// dfxRepricingHeadingLine reports whether a top-level un-fenced line ends the
+// repricing section: an ATX heading (0..3 leading spaces) or a column-0 bold
+// heading after a blank line.
 func dfxRepricingHeadingLine(raw string, prevBlank bool) bool {
 	if prevBlank && strings.HasPrefix(raw, "**") {
 		return true
 	}
-	spaces := 0
-	for spaces < len(raw) && raw[spaces] == ' ' {
-		spaces++
-	}
-	if spaces > 3 || spaces >= len(raw) {
-		return false
-	}
-	return dfxIsATXHeading(raw[spaces:])
+	return dfxIsATXHeadingCursor(dfxLineCursor{s: raw})
 }
 
 // dfxExtractRepricingSection extracts the **Editing historical pricing rows.**
-// section up to the next unquoted ATX heading or column-0 blank-line bold
-// subheading outside fenced code blocks.
+// section up to the next top-level ATX heading or column-0 blank-line bold
+// subheading outside fenced code blocks and active containers.
 func dfxExtractRepricingSection(text string) (string, bool) {
 	loc := dfxRepricingHeadingRE.FindStringIndex(text)
 	if loc == nil {
 		return "", false
 	}
 	lines := strings.Split(dfxNormalizeEOL(text[loc[0]:]), "\n")
-	inFence := false
-	var fenceChar byte
-	fenceLen := 0
-	fenceBQDepth := 0
-	prevBlank := false
+	parser := dfxBlockParser{inParagraph: true}
 	end := len(lines)
 	for i := 1; i < len(lines); i++ {
-		raw := lines[i]
-		if inFence {
-			bqDepth, afterBQ := dfxStripBlockquoteCount(raw, fenceBQDepth)
-			if bqDepth < fenceBQDepth {
-				// Blockquote ended, closing the fenced block inside it.
-				inFence = false
-				fenceChar = 0
-				fenceLen = 0
-				fenceBQDepth = 0
-				prevBlank = false
-			} else {
-				if dfxIsFenceCloser(strings.TrimLeft(afterBQ, " \t"), fenceChar, fenceLen) {
-					inFence = false
-					fenceChar = 0
-					fenceLen = 0
-					fenceBQDepth = 0
-					prevBlank = false
-				}
-				continue
-			}
-		}
-		bqDepth, afterBQ := dfxStripBlockquoteCount(raw, -1)
-		if ch, n, _, ok := dfxParseFenceOpener(strings.TrimLeft(afterBQ, " \t")); ok {
-			inFence = true
-			fenceChar = ch
-			fenceLen = n
-			fenceBQDepth = bqDepth
-			prevBlank = false
-			continue
-		}
-		if dfxRepricingHeadingLine(raw, prevBlank) {
+		step := parser.step(lines[i])
+		if step.kind == dfxEventProse && step.containerDepth == 0 && dfxRepricingHeadingLine(step.text, step.prevBlank) {
 			end = i
 			break
 		}
-		prevBlank = strings.TrimSpace(raw) == ""
 	}
 	return strings.Join(lines[:end], "\n"), true
 }
@@ -4183,18 +4553,17 @@ func dfxIsShellEnvAssign(word string) bool {
 }
 
 // dfxRepricingStatements splits a Markdown section into fenced code blocks
-// (CommonMark 3+ backticks or tildes, tolerating indentation and blockquote
-// prefixes) and non-fence prose in a single pass, returning shell statements
-// from both fenced commands and inline backtick spans without double-counting.
+// (CommonMark 3+ backticks or tildes, tolerating indentation and stacked
+// container prefixes) and non-fence prose in a single pass, returning shell
+// statements from both fenced commands and inline backtick spans without
+// double-counting.
 func dfxRepricingStatements(section string) []string {
 	var stmts []string
 	var proseBuf strings.Builder
 	lines := strings.Split(dfxNormalizeEOL(section), "\n")
 
+	var parser dfxBlockParser
 	inFence := false
-	var fenceChar byte
-	fenceLen := 0
-	fenceBQDepth := 0
 	fenceLang := ""
 	var fenceLines []string
 
@@ -4208,44 +4577,29 @@ func dfxRepricingStatements(section string) []string {
 			}
 		}
 		inFence = false
-		fenceChar = 0
-		fenceLen = 0
-		fenceBQDepth = 0
 		fenceLang = ""
 		fenceLines = nil
 	}
 
 	for _, rawLine := range lines {
-		if inFence {
-			bqDepth, afterBQ := dfxStripBlockquoteCount(rawLine, fenceBQDepth)
-			if bqDepth < fenceBQDepth {
-				flushFence()
-			} else {
-				trimmed := strings.TrimLeft(afterBQ, " \t")
-				if dfxIsFenceCloser(trimmed, fenceChar, fenceLen) {
-					flushFence()
-					continue
-				}
-				fenceLines = append(fenceLines, trimmed)
-				continue
-			}
+		step := parser.step(rawLine)
+		if step.closedFence && inFence {
+			flushFence()
 		}
-		bqDepth, afterBQ := dfxStripBlockquoteCount(rawLine, -1)
-		if ch, n, rest, ok := dfxParseFenceOpener(strings.TrimLeft(afterBQ, " \t")); ok {
+		switch step.kind {
+		case dfxEventFenceOpen:
 			inFence = true
-			fenceChar = ch
-			fenceLen = n
-			fenceBQDepth = bqDepth
-			fields := strings.Fields(rest)
-			if len(fields) > 0 {
-				fenceLang = fields[0]
-			}
+			fenceLang = step.fenceLang
 			fenceLines = nil
 			proseBuf.WriteByte('\n')
-			continue
+		case dfxEventFenceLine:
+			fenceLines = append(fenceLines, step.text)
+		case dfxEventFenceClose:
+			flushFence()
+		case dfxEventProse, dfxEventBlank:
+			proseBuf.WriteString(step.text)
+			proseBuf.WriteByte('\n')
 		}
-		proseBuf.WriteString(rawLine)
-		proseBuf.WriteByte('\n')
 	}
 	if inFence {
 		flushFence()
@@ -5571,6 +5925,114 @@ func TestDataformRepricingCommandGuards(t *testing.T) {
 				"**Upgrading an existing deployment.**\n" +
 				"`dataform run --tags otel_marts --full-refresh`\n",
 		},
+		{
+			name: "numbered_list_3space_heading_keeps_section_open",
+			md: "**Editing historical pricing rows.** Steps:\n\n" +
+				"1. Reprice\n" +
+				"   ### Example\n" +
+				"   `dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"**Upgrading an existing deployment.**\n",
+		},
+		{
+			name: "bullet_list_2space_heading_keeps_section_open",
+			md: "**Editing historical pricing rows.** Steps:\n\n" +
+				"- Reprice\n" +
+				"  ### Example\n" +
+				"  `dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"**Upgrading an existing deployment.**\n",
+		},
+		{
+			name: "ten_dot_list_4space_heading_keeps_section_open",
+			md: "**Editing historical pricing rows.** Steps:\n\n" +
+				"10. Reprice\n" +
+				"    ### Example\n" +
+				"    `dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"**Upgrading an existing deployment.**\n",
+		},
+		{
+			name: "ten_dot_list_3space_heading_closes_item_and_ends_section",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"10. Reprice\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "unindented_paragraph_after_blank_closes_list_before_3space_heading",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice\n\n" +
+				"Done.\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "blank_line_within_list_keeps_item_alive_for_3space_heading",
+			md: "**Editing historical pricing rows.** Steps:\n\n" +
+				"1. Reprice\n\n" +
+				"   ### Example\n" +
+				"   `dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"**Upgrading an existing deployment.**\n",
+		},
+		{
+			name: "tab_indented_list_heading_keeps_section_open",
+			md: "**Editing historical pricing rows.** Steps:\n\n" +
+				"1.\tReprice\n" +
+				"\t### Example\n" +
+				"\t`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n",
+		},
+		{
+			name: "tab_after_numbered_marker_3space_heading_closes_item_and_ends_section",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1.\tReprice\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "list_unindented_atx_heading_without_blank_ends_section",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice\n" +
+				"### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "compact_numbered_list_blockquote_safe_fence_and_next_section",
+			md: "**Editing historical pricing rows.** Steps:\n\n" +
+				"1. > ```bash\n" +
+				"   > dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z\n" +
+				"   > ```\n" +
+				"   (sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"**Upgrading an existing deployment.**\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "empty_list_item_single_blank_line_3space_heading_keeps_section_open",
+			md: "**Editing historical pricing rows.** Steps:\n\n" +
+				"1.\n\n" +
+				"   ### Example\n" +
+				"   `dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n",
+		},
+		{
+			name: "empty_list_item_two_blank_lines_closes_item_and_ends_section",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1.\n\n\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
 	}
 	for _, tc := range acceptCases {
 		t.Run("accepts_"+tc.name, func(t *testing.T) {
@@ -5942,6 +6404,173 @@ func TestDataformRepricingCommandGuards(t *testing.T) {
 				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
 				"```bash\necho start\n```bash\n# comment\n" +
 				"dataform run --tags otel_marts --full-refresh\n```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "numbered_list_3space_heading_before_quoted_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice\n" +
+				"   ### Example\n" +
+				"   > ```bash\n" +
+				"   > dataform run --tags otel_marts --full-refresh\n" +
+				"   > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "numbered_list_blank_line_3space_heading_before_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice\n\n" +
+				"   ### Example\n" +
+				"   ```bash\n" +
+				"   dataform run --tags otel_marts --full-refresh\n" +
+				"   ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "bullet_list_2space_heading_before_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"- Reprice\n" +
+				"  ### Example\n" +
+				"  ```bash\n" +
+				"  dataform run --tags otel_marts --full-refresh\n" +
+				"  ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "ten_dot_list_4space_heading_before_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"10. Reprice\n" +
+				"    ### Example\n" +
+				"    ```bash\n" +
+				"    dataform run --tags otel_marts --full-refresh\n" +
+				"    ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "five_post_spaces_list_3space_heading_before_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1.     Reprice\n" +
+				"   ### Example\n" +
+				"   ```bash\n" +
+				"   dataform run --tags otel_marts --full-refresh\n" +
+				"   ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "compact_numbered_list_blockquote_fence_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. > ```bash\n" +
+				"   > dataform run --tags otel_marts --full-refresh\n" +
+				"   > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "compact_paren_list_blockquote_fence_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1) > ```bash\n" +
+				"   > dataform run --tags otel_marts --full-refresh\n" +
+				"   > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "compact_bullet_list_blockquote_fence_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"- > ```bash\n" +
+				"  > dataform run --tags otel_marts --full-refresh\n" +
+				"  > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "compact_bullet_nested_blockquote_fence_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"- > > ```bash\n" +
+				"  > > dataform run --tags otel_marts --full-refresh\n" +
+				"  > > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "compact_numbered_bullet_blockquote_fence_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. - > ```bash\n" +
+				"     > dataform run --tags otel_marts --full-refresh\n" +
+				"     > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "compact_numbered_list_blockquote_fence_no_inversion",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. > ```bash\n" +
+				"   > echo ok\n" +
+				"   > ```\n\n" +
+				"Then run `dataform run --tags otel_marts --full-refresh`.\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "compact_blockquote_numbered_list_blockquote_fence_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"> 1. > ```bash\n" +
+				">    > dataform run --tags otel_marts --full-refresh\n" +
+				">    > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "compact_list_blockquote_fence_implicit_close_inline_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. > ```bash\n" +
+				"   > echo safe\n\n" +
+				"Then run `dataform run --tags otel_marts --full-refresh`.\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "tab_continuation_numbered_list_heading_and_quoted_fence",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice\n" +
+				"\t### Example\n" +
+				"\t> ```bash\n" +
+				"\t> dataform run --tags otel_marts --full-refresh\n" +
+				"\t> ```\n\n" +
 				"**Upgrading an existing deployment.**\n",
 			wantSub: "must not pass --full-refresh",
 		},
