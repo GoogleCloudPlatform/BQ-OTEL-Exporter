@@ -13972,6 +13972,9 @@ func applyOverlongCrossOmittedRedactions(
 }
 
 func (b *boundedDiagBuffer) String() string {
+	if b == nil {
+		return ""
+	}
 	b.mu.Lock()
 	retainedRaw := b.retained.String()
 	pendingRaw := b.pending.String()
@@ -41237,62 +41240,493 @@ func reserveLoopbackAddr(ctx context.Context) (net.Listener, string, error) {
 	return lis, lis.Addr().String(), nil
 }
 
-func containsBoundToken(msg, needle string, checkPrefixBoundary bool) bool {
-	if needle == "" {
-		return false
-	}
-	start := 0
-	for {
-		idx := strings.Index(msg[start:], needle)
-		if idx < 0 {
-			return false
-		}
-		absStart := start + idx
-		end := absStart + len(needle)
-		prefixOK := !checkPrefixBoundary || absStart == 0 || ((msg[absStart-1] < '0' || msg[absStart-1] > '9') && msg[absStart-1] != '.')
-		suffixOK := end == len(msg) || msg[end] < '0' || msg[end] > '9'
-		if prefixOK && suffixOK {
-			return true
-		}
-		start = end
-	}
-}
+const (
+	maxBindClauseLookbackBytes = 512
+	collectorPOSIXBindPhrase   = "address already in use"
+	collectorWinBindPhrase     = "only one usage of each socket address"
+)
 
-func hasCollectorBindPhrase(line string) bool {
-	lower := strings.ToLower(line)
-	return strings.Contains(lower, "address already in use") ||
-		strings.Contains(lower, "only one usage of each socket address")
-}
+var collectorBindClausePattern = regexp.MustCompile(`(?i)(?:listen\s+(?:tcp4|tcp6|tcp|udp4|udp6|udp)\s+|bind\s+to\s+address\s+)(?:\\?["'])?([^\s,;"'\\]+)(?:\\?["'])?:(?:\s|$)`)
 
-func lineMatchesReservedAddr(line string, reservedAddrs []string) bool {
-	for _, addr := range reservedAddrs {
-		if addr == "" {
+func indexFoldASCIICounted(s, lowerSub string) (int, int) {
+	if len(s) < len(lowerSub) || len(lowerSub) == 0 {
+		return -1, 0
+	}
+	first := lowerSub[0]
+	firstUpper := first - ('a' - 'A')
+	limit := len(s) - len(lowerSub)
+	inspected := 0
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		inspected++
+		if c != first && c != firstUpper {
 			continue
 		}
-		if containsBoundToken(line, addr, true) {
+		matched := true
+		for j := 1; j < len(lowerSub); j++ {
+			sc := s[i+j]
+			if sc >= 'A' && sc <= 'Z' {
+				sc += 'a' - 'A'
+			}
+			if sc != lowerSub[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i, inspected
+		}
+	}
+	return -1, inspected
+}
+
+func indexFoldASCII(s, lowerSub string) int {
+	idx, _ := indexFoldASCIICounted(s, lowerSub)
+	return idx
+}
+
+func containsFoldASCII(s, lowerSub string) bool {
+	return indexFoldASCII(s, lowerSub) >= 0
+}
+
+func hasCollectorBindPhrase(s string) bool {
+	return containsFoldASCII(s, collectorPOSIXBindPhrase) || containsFoldASCII(s, collectorWinBindPhrase)
+}
+
+func extractBindClauseAddrsCounted(line string) ([]string, int) {
+	var addrs []string
+	inspected := 0
+	scanPos := 0
+	structStart := 0
+	inQuote := false
+	escaped := false
+	lastOpenQuotePos := -1
+	openQuoteAttrBoundary := false
+	prevPhraseEnd := 0
+	nextP := -1
+	nextW := -1
+	noMorePOSIX := false
+	noMoreWin := false
+
+	for from := 0; from < len(line); {
+		if nextP < from {
+			nextP = -1
+			if !noMorePOSIX {
+				idx, scanned := indexFoldASCIICounted(line[from:], collectorPOSIXBindPhrase)
+				inspected += scanned
+				if idx >= 0 {
+					nextP = from + idx
+				} else {
+					noMorePOSIX = true
+				}
+			}
+		}
+		if nextW < from {
+			nextW = -1
+			if !noMoreWin && nextP != from {
+				idx, scanned := indexFoldASCIICounted(line[from:], collectorWinBindPhrase)
+				inspected += scanned
+				if idx >= 0 {
+					nextW = from + idx
+				} else {
+					noMoreWin = true
+				}
+			}
+		}
+
+		var phraseStart, phraseEnd int
+		switch {
+		case nextP < 0 && nextW < 0:
+			return addrs, inspected
+		case nextW < 0 || (nextP >= 0 && nextP <= nextW):
+			phraseStart = nextP
+			phraseEnd = phraseStart + len(collectorPOSIXBindPhrase)
+		default:
+			phraseStart = nextW
+			phraseEnd = phraseStart + len(collectorWinBindPhrase)
+		}
+
+		for ; scanPos < phraseStart; scanPos++ {
+			inspected++
+			ch := line[scanPos]
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			switch ch {
+			case ';', ',', '{', '}':
+				structStart = scanPos + 1
+				inQuote = false
+				lastOpenQuotePos = -1
+				openQuoteAttrBoundary = false
+			case '"':
+				if !inQuote {
+					inQuote = true
+					lastOpenQuotePos = scanPos
+					openQuoteAttrBoundary = scanPos > structStart && (line[scanPos-1] == '=' || line[scanPos-1] == ':')
+				} else {
+					inQuote = false
+					if openQuoteAttrBoundary {
+						structStart = scanPos + 1
+					}
+					openQuoteAttrBoundary = false
+				}
+			}
+		}
+
+		clauseStart := structStart
+		if inQuote && lastOpenQuotePos >= structStart {
+			clauseStart = lastOpenQuotePos + 1
+		}
+		searchStart := max(clauseStart, max(prevPhraseEnd, phraseStart-maxBindClauseLookbackBytes))
+		if searchStart < phraseStart {
+			seg := line[searchStart:phraseStart]
+			if len(seg) >= 12 && strings.IndexByte(seg, ':') >= 0 {
+				lIdx, lScanned := indexFoldASCIICounted(seg, "listen")
+				inspected += lScanned
+				hasKeyword := lIdx >= 0
+				if !hasKeyword {
+					bIdx, bScanned := indexFoldASCIICounted(seg, "bind")
+					inspected += bScanned
+					hasKeyword = bIdx >= 0
+				}
+				if hasKeyword {
+					inspected += len(seg)
+					matches := collectorBindClausePattern.FindAllStringSubmatch(seg, -1)
+					if len(matches) > 0 {
+						lastMatch := matches[len(matches)-1]
+						if len(lastMatch) >= 2 && lastMatch[1] != "" {
+							addrs = append(addrs, lastMatch[1])
+						}
+					}
+				}
+			}
+		}
+		prevPhraseEnd = phraseEnd
+		from = phraseEnd
+	}
+	return addrs, inspected
+}
+
+func isNumericPort(port string) bool {
+	if port == "" {
+		return false
+	}
+	for i := range len(port) {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isCanonicalLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil || addr.Zone() != "" {
+		return false
+	}
+	addr = addr.Unmap()
+	return addr == netip.AddrFrom4([4]byte{127, 0, 0, 1}) || addr == netip.IPv6Loopback()
+}
+
+func isWildcardHost(host string) bool {
+	if host == "" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil || addr.Zone() != "" {
+		return false
+	}
+	return addr.IsUnspecified()
+}
+
+func hostsCompatibleForBindMatch(clauseHost, reservedHost string) bool {
+	if isWildcardHost(clauseHost) {
+		return true
+	}
+	if strings.EqualFold(clauseHost, reservedHost) {
+		return true
+	}
+	if cAddr, cErr := netip.ParseAddr(clauseHost); cErr == nil && cAddr.Zone() == "" {
+		if rAddr, rErr := netip.ParseAddr(reservedHost); rErr == nil && rAddr.Zone() == "" && cAddr.Unmap() == rAddr.Unmap() {
 			return true
 		}
-		if _, port, splitErr := net.SplitHostPort(addr); splitErr == nil && port != "" && containsBoundToken(line, ":"+port, false) {
+	}
+	if (reservedHost == "" || isCanonicalLoopbackHost(reservedHost)) && isCanonicalLoopbackHost(clauseHost) {
+		return true
+	}
+	return false
+}
+
+func bindAddrMatchesReserved(clauseAddr string, reservedAddrs []string) bool {
+	cHost, cPort, err := net.SplitHostPort(clauseAddr)
+	if err != nil || !isNumericPort(cPort) {
+		return false
+	}
+	for _, reserved := range reservedAddrs {
+		if reserved == "" {
+			continue
+		}
+		rHost, rPort, rErr := net.SplitHostPort(reserved)
+		if rErr != nil || !isNumericPort(rPort) || cPort != rPort {
+			continue
+		}
+		if hostsCompatibleForBindMatch(cHost, rHost) {
 			return true
 		}
 	}
 	return false
+}
+
+func lineMatchesReservedAddrCounted(line string, reservedAddrs []string) (bool, int) {
+	addrs, inspected := extractBindClauseAddrsCounted(line)
+	for _, clauseAddr := range addrs {
+		if bindAddrMatchesReserved(clauseAddr, reservedAddrs) {
+			return true, inspected
+		}
+	}
+	return false, inspected
+}
+
+func isCollectorEarlyExitErr(err error) bool {
+	return err != nil && strings.HasPrefix(err.Error(), "collector exited before becoming ready")
+}
+
+func isCollectorStartupPortBindTextCounted(text string, reservedAddrs []string) (bool, int) {
+	if text == "" || len(reservedAddrs) == 0 {
+		return false, 0
+	}
+	totalInspected := 0
+	for line := range strings.SplitSeq(text, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		matched, inspected := lineMatchesReservedAddrCounted(line, reservedAddrs)
+		totalInspected += inspected
+		if matched {
+			return true, totalInspected
+		}
+	}
+	return false, totalInspected
+}
+
+func isCollectorStartupPortBindText(text string, reservedAddrs []string) bool {
+	matched, _ := isCollectorStartupPortBindTextCounted(text, reservedAddrs)
+	return matched
 }
 
 func isCollectorStartupPortBindErr(err error, reservedAddrs []string) bool {
-	if err == nil {
+	if !isCollectorEarlyExitErr(err) {
 		return false
 	}
-	msg := err.Error()
-	if !strings.Contains(msg, "collector exited before becoming ready") {
-		return false
+	return isCollectorStartupPortBindText(err.Error(), reservedAddrs)
+}
+
+func shouldRetryCollectorStartup(ctxErr, readyErr error, earlyExit bool, stderrTail string, reservedAddrs []string) bool {
+	return ctxErr == nil && readyErr != nil && earlyExit && isCollectorStartupPortBindText(stderrTail, reservedAddrs)
+}
+
+type boundedTailBuffer struct {
+	mu       sync.Mutex
+	maxBytes int
+	buf      []byte
+	head     int
+	full     bool
+}
+
+func newBoundedTailBuffer(maxBytes int) *boundedTailBuffer {
+	return &boundedTailBuffer{maxBytes: maxBytes}
+}
+
+func (b *boundedTailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.maxBytes <= 0 || len(p) == 0 {
+		return len(p), nil
 	}
-	for line := range strings.SplitSeq(msg, "\n") {
-		if hasCollectorBindPhrase(line) && lineMatchesReservedAddr(line, reservedAddrs) {
-			return true
+	if len(p) >= b.maxBytes {
+		if cap(b.buf) < b.maxBytes {
+			b.buf = make([]byte, b.maxBytes)
+		} else {
+			b.buf = b.buf[:b.maxBytes]
+		}
+		copy(b.buf, p[len(p)-b.maxBytes:])
+		b.head = 0
+		b.full = true
+		return len(p), nil
+	}
+	if !b.full && len(b.buf)+len(p) <= b.maxBytes {
+		b.buf = append(b.buf, p...)
+		if len(b.buf) == b.maxBytes {
+			b.full = true
+			b.head = 0
+		}
+		return len(p), nil
+	}
+	if !b.full {
+		prevLen := len(b.buf)
+		ring := make([]byte, b.maxBytes)
+		copy(ring, b.buf)
+		b.buf = ring
+		b.head = prevLen
+		b.full = true
+	}
+	first := min(len(p), b.maxBytes-b.head)
+	copy(b.buf[b.head:], p[:first])
+	if first < len(p) {
+		copy(b.buf[0:], p[first:])
+	}
+	b.head = (b.head + len(p)) % b.maxBytes
+	return len(p), nil
+}
+
+func (b *boundedTailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.full {
+		return string(b.buf)
+	}
+	out := make([]byte, b.maxBytes)
+	tail := b.maxBytes - b.head
+	copy(out, b.buf[b.head:])
+	copy(out[tail:], b.buf[:b.head])
+	return string(out)
+}
+
+type collectorDiagSource interface {
+	String() string
+}
+
+func readCollectorDiag(diag collectorDiagSource) string {
+	if diag == nil {
+		return ""
+	}
+	return diag.String()
+}
+
+type combinedCollectorDiag struct {
+	stdout *boundedDiagBuffer
+	stderr *boundedDiagBuffer
+}
+
+func (c *combinedCollectorDiag) String() string {
+	if c == nil {
+		return ""
+	}
+	return formatCombinedCollectorDiag(c.stdout, c.stderr)
+}
+
+const (
+	collectorDiagTruncatedMarker          = "[diagnostics truncated]"
+	collectorDiagOverlongOmittedMarker    = "[overlong diagnostic line omitted]"
+	collectorDiagOverlongPEMOmittedMarker = "[REDACTED_PRIVATE_KEY] [overlong diagnostic line omitted]"
+	minCombinedStdoutFragmentBytes        = 64
+)
+
+func diagTrailingMarker(s string) string {
+	switch {
+	case strings.HasSuffix(s, collectorDiagTruncatedMarker):
+		return collectorDiagTruncatedMarker
+	case strings.HasSuffix(s, collectorDiagOverlongPEMOmittedMarker):
+		return collectorDiagOverlongPEMOmittedMarker
+	case strings.HasSuffix(s, collectorDiagOverlongOmittedMarker):
+		return collectorDiagOverlongOmittedMarker
+	default:
+		return ""
+	}
+}
+
+func truncateDiagToBudget(s string, budget int) string {
+	if budget <= 0 || s == "" {
+		return ""
+	}
+	if len(s) <= budget {
+		return s
+	}
+	kept := s[:budget]
+	if lastNL := strings.LastIndexByte(kept, '\n'); lastNL >= 0 {
+		return kept[:lastNL+1]
+	}
+	if !utf8.RuneStart(s[budget]) {
+		i := budget - 1
+		for i > 0 && budget-i < utf8.UTFMax && !utf8.RuneStart(kept[i]) {
+			i--
+		}
+		if utf8.RuneStart(kept[i]) && !utf8.FullRuneInString(kept[i:]) {
+			kept = kept[:i]
 		}
 	}
-	return false
+	return kept
+}
+
+func truncateDiagPreservingMarker(s string, budget int) string {
+	if budget <= 0 || s == "" {
+		return ""
+	}
+	if len(s) <= budget {
+		return s
+	}
+	if marker := diagTrailingMarker(s); marker != "" && budget > len(marker)+1 {
+		body := strings.TrimRight(s[:len(s)-len(marker)], "\n")
+		if body == "" {
+			return marker
+		}
+		keptBody := strings.TrimRight(truncateDiagToBudget(body, budget-len(marker)-1), "\n")
+		if keptBody == "" {
+			return marker
+		}
+		return keptBody + "\n" + marker
+	}
+	return truncateDiagToBudget(s, budget)
+}
+
+func formatCombinedCollectorDiag(stdoutDiag, stderrDiag *boundedDiagBuffer) string {
+	outStr := stdoutDiag.String()
+	errStr := stderrDiag.String()
+	switch {
+	case outStr == "":
+		return truncateDiagPreservingMarker(errStr, collectorMaxDiagBytes)
+	case errStr == "":
+		return truncateDiagPreservingMarker(outStr, collectorMaxDiagBytes)
+	}
+	errPart := truncateDiagPreservingMarker(errStr, collectorMaxDiagBytes)
+	sep := ""
+	if !strings.HasSuffix(outStr, "\n") {
+		sep = "\n"
+	}
+	if len(outStr)+len(sep)+len(errPart) <= collectorMaxDiagBytes {
+		return outStr + sep + errPart
+	}
+	omitStdout := func() string {
+		if len(errPart) <= collectorMaxDiagBytes-len(collectorDiagTruncatedMarker)-1 {
+			return collectorDiagTruncatedMarker + "\n" + errPart
+		}
+		return errPart
+	}
+	outBudget := collectorMaxDiagBytes - len(errPart) - 1
+	bodyBudget := outBudget - len(collectorDiagTruncatedMarker) - 1
+	if bodyBudget <= 0 {
+		return omitStdout()
+	}
+	if m := diagTrailingMarker(outStr); m != "" {
+		outStr = strings.TrimSuffix(outStr, m)
+	}
+	outBody := strings.TrimRight(outStr, "\n")
+	if outBody == "" {
+		return omitStdout()
+	}
+	keptOut := truncateDiagToBudget(outBody, bodyBudget)
+	hasCompleteLine := strings.HasSuffix(keptOut, "\n") || len(keptOut) == len(outBody)
+	keptOut = strings.TrimRight(keptOut, "\n")
+	if keptOut == "" || (!hasCompleteLine && len(keptOut) < minCombinedStdoutFragmentBytes) {
+		return omitStdout()
+	}
+	return keptOut + "\n" + collectorDiagTruncatedMarker + "\n" + errPart
 }
 
 type collectorLaunchSpec struct {
@@ -41315,7 +41749,7 @@ type startedCollectorProcess struct {
 	cmd         *exec.Cmd
 	doneCh      <-chan struct{}
 	cmdWaitErr  *error
-	diag        *boundedDiagBuffer
+	diag        collectorDiagSource
 	meta        collectorRewriteMeta
 	otlpAddr    string
 	healthAddr  string
@@ -41365,11 +41799,15 @@ func (s *startedCollectorProcess) cleanup() {
 }
 
 func startCollectorWithLoopbackRetry(ctx context.Context, spec collectorLaunchSpec) (*startedCollectorProcess, error) {
+	return startCollectorWithLoopbackRetryWithMaxAttempts(ctx, spec, collectorPortBindMaxAttempts)
+}
+
+func startCollectorWithLoopbackRetryWithMaxAttempts(ctx context.Context, spec collectorLaunchSpec, maxAttempts int) (*startedCollectorProcess, error) {
 	binArg := spec.collectorBinArg
 	if binArg == "" {
 		binArg = spec.collectorBin
 	}
-	for attempt := 1; attempt <= collectorPortBindMaxAttempts; attempt++ {
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -41488,20 +41926,27 @@ func startCollectorWithLoopbackRetry(ctx context.Context, spec collectorLaunchSp
 
 		closeReservedListeners()
 
-		diag := &boundedDiagBuffer{}
-		if meta.activeExporterDiagnosticID == interpolatedExporterPlaceholder && meta.activeExporterID != "" {
-			diag.SetExporterIDRedaction(meta.activeExporterID)
+		configureDiagRedactions := func(d *boundedDiagBuffer) {
+			if meta.activeExporterDiagnosticID == interpolatedExporterPlaceholder && meta.activeExporterID != "" {
+				d.SetExporterIDRedaction(meta.activeExporterID)
+			}
+			diagSecrets := slices.Clone(meta.rawCredentialSecrets)
+			if spec.cfg.CollectorAllowLive {
+				diagSecrets = append(diagSecrets, collectEndpointURLSecrets(meta.effectiveEndpoint)...)
+			}
+			d.SetCredentialRedactions(meta.effectiveCredentials, diagSecrets...)
 		}
-		diagSecrets := slices.Clone(meta.rawCredentialSecrets)
-		if spec.cfg.CollectorAllowLive {
-			diagSecrets = append(diagSecrets, collectEndpointURLSecrets(meta.effectiveEndpoint)...)
-		}
-		diag.SetCredentialRedactions(meta.effectiveCredentials, diagSecrets...)
+		stdoutDiag := &boundedDiagBuffer{}
+		stderrDiag := &boundedDiagBuffer{}
+		configureDiagRedactions(stdoutDiag)
+		configureDiagRedactions(stderrDiag)
+		diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
 
+		stderrBuf := newBoundedTailBuffer(collectorMaxDiagBytes)
 		cmd := exec.CommandContext(ctx, spec.collectorBin, "--config="+tempCfgPath)
 		cmd.Env = buildCollectorEnv(spec.maxProcs)
-		cmd.Stdout = diag
-		cmd.Stderr = diag
+		cmd.Stdout = stdoutDiag
+		cmd.Stderr = io.MultiWriter(stderrDiag, stderrBuf)
 		cmd.Cancel = func() error {
 			stopCollectorProcess(cmd.Process)
 			return nil
@@ -41539,8 +41984,9 @@ func startCollectorWithLoopbackRetry(ctx context.Context, spec collectorLaunchSp
 			return proc, nil
 		}
 
+		earlyExit := isCollectorEarlyExitErr(readyErr)
 		proc.cleanup()
-		if attempt < collectorPortBindMaxAttempts && ctx.Err() == nil && isCollectorStartupPortBindErr(readyErr, reservedAddrs) {
+		if attempt < maxAttempts && shouldRetryCollectorStartup(ctx.Err(), readyErr, earlyExit, stderrBuf.String(), reservedAddrs) {
 			timer := time.NewTimer(collectorPortBindRetryDelay)
 			select {
 			case <-ctx.Done():
@@ -41552,7 +41998,10 @@ func startCollectorWithLoopbackRetry(ctx context.Context, spec collectorLaunchSp
 		}
 		return nil, readyErr
 	}
-	return nil, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, fmt.Errorf("collector startup port-bind retries exhausted (maxAttempts=%d)", maxAttempts)
 }
 
 func ensureInlineYAMLSubmap(parent map[string]any, key, pathDesc string) (map[string]any, error) {
@@ -43816,11 +44265,8 @@ func countActiveSignalOTLPReceivers(rawYAML []byte, signal string) int {
 	return len(recvIDs)
 }
 
-func formatCollectorExitErr(prefix string, waitErr error, diag *boundedDiagBuffer) error {
-	var diagStr string
-	if diag != nil {
-		diagStr = diag.String()
-	}
+func formatCollectorExitErr(prefix string, waitErr error, diag collectorDiagSource) error {
+	diagStr := readCollectorDiag(diag)
 	if waitErr == nil {
 		return fmt.Errorf("%s (exit status 0): %s", prefix, diagStr)
 	}
@@ -49754,7 +50200,7 @@ func finalizeCollectorShutdown(
 	doneCh <-chan struct{},
 	cmdWaitErr *error,
 	ctxErr error,
-	diag *boundedDiagBuffer,
+	diag collectorDiagSource,
 ) (childDone bool, err error) {
 	var killedByShutdown bool
 	select {
@@ -49774,11 +50220,7 @@ func finalizeCollectorShutdown(
 				_ = proc.Kill()
 			}
 			<-doneCh
-			var diagText string
-			if diag != nil {
-				diagText = diag.String()
-			}
-			return true, fmt.Errorf("collector did not exit within %s after SIGTERM: %s", collectorShutdownTimeout, diagText)
+			return true, fmt.Errorf("collector did not exit within %s after SIGTERM: %s", collectorShutdownTimeout, readCollectorDiag(diag))
 		}
 	}
 
@@ -49787,11 +50229,7 @@ func finalizeCollectorShutdown(
 		waitErr = *cmdWaitErr
 	}
 	if waitErr != nil && ctxErr == nil && !killedByShutdown {
-		var diagText string
-		if diag != nil {
-			diagText = diag.String()
-		}
-		return true, fmt.Errorf("collector exited with error (%w): %s", waitErr, diagText)
+		return true, fmt.Errorf("collector exited with error (%w): %s", waitErr, readCollectorDiag(diag))
 	}
 	return true, nil
 }
@@ -49821,7 +50259,7 @@ func probeCollectorReady(ctx context.Context, httpClient *http.Client, healthAdd
 	return true
 }
 
-func waitCollectorReady(ctx context.Context, doneCh <-chan struct{}, waitErr *error, diag *boundedDiagBuffer, healthAddr, healthPath, metricsAddr, otlpAddr string, hasHealthCheck bool) error {
+func waitCollectorReady(ctx context.Context, doneCh <-chan struct{}, waitErr *error, diag collectorDiagSource, healthAddr, healthPath, metricsAddr, otlpAddr string, hasHealthCheck bool) error {
 	httpClient := &http.Client{Timeout: 500 * time.Millisecond}
 	defer httpClient.CloseIdleConnections()
 
@@ -49844,11 +50282,7 @@ func waitCollectorReady(ctx context.Context, doneCh <-chan struct{}, waitErr *er
 			return ctx.Err()
 		case <-ticker.C:
 			if time.Now().After(deadline) {
-				var diagText string
-				if diag != nil {
-					diagText = diag.String()
-				}
-				return fmt.Errorf("timed out after %s waiting for collector readiness on %s: %s", collectorStartupTimeout, otlpAddr, diagText)
+				return fmt.Errorf("timed out after %s waiting for collector readiness on %s: %s", collectorStartupTimeout, otlpAddr, readCollectorDiag(diag))
 			}
 		}
 	}
@@ -50221,7 +50655,7 @@ func drainCollectorPipeline(
 	timeout time.Duration,
 	doneCh <-chan struct{},
 	waitErr *error,
-	diag *boundedDiagBuffer,
+	diag collectorDiagSource,
 ) (collectorMetricsSample, error) {
 	sample, _, err := drainCollectorPipelineWithUnique(
 		ctx, httpClient, metricsAddr, signal, exporterID,
@@ -50268,7 +50702,7 @@ func drainCollectorPipelineWithUnique(
 	timeout time.Duration,
 	doneCh <-chan struct{},
 	waitErr *error,
-	diag *boundedDiagBuffer,
+	diag collectorDiagSource,
 	uniqueAckedBefore int64,
 	uniqueAckedFn func() int64,
 	batchTimeout time.Duration,
@@ -50294,7 +50728,7 @@ func drainCollectorPipelineWithBatchWait(
 	timeout time.Duration,
 	doneCh <-chan struct{},
 	waitErr *error,
-	diag *boundedDiagBuffer,
+	diag collectorDiagSource,
 	uniqueAckedBefore int64,
 	uniqueAckedFn func() int64,
 	waitCfg collectorBatchWaitConfig,
