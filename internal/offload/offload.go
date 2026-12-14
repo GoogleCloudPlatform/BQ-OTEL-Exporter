@@ -238,6 +238,14 @@ type GCSBlobStore struct {
 
 var newGoogleHTTPClient = googlehttp.NewClient
 
+func hasEndpointScheme(endpoint string) bool {
+	schemeIdx := strings.Index(endpoint, "://")
+	if schemeIdx < 0 {
+		return false
+	}
+	return !strings.ContainsAny(endpoint[:schemeIdx], "/?#")
+}
+
 // NewGCSBlobStore creates a GCSBlobStore configured with the provided client
 // options.
 func NewGCSBlobStore(ctx context.Context, opts ...option.ClientOption) (*GCSBlobStore, error) {
@@ -246,12 +254,12 @@ func NewGCSBlobStore(ctx context.Context, opts ...option.ClientOption) (*GCSBlob
 	allOpts = append(allOpts, opts...)
 	client, endpoint, cleanup, err := newGoogleHTTPClient(ctx, []string{gcsReadWriteScope}, allOpts...)
 	if err != nil {
-		return nil, fmt.Errorf("creating GCS HTTP client: %w", err)
+		return nil, fmt.Errorf("creating GCS HTTP client: %w", redactURLError(err))
 	}
 	base := endpoint
 	if base == "" {
 		base = defaultGCSEndpoint
-	} else if !strings.Contains(base, "://") {
+	} else if !hasEndpointScheme(base) {
 		base = "https://" + base
 	}
 	// Validate after normalizing scheme-less endpoints so host:port values
@@ -269,13 +277,19 @@ func NewGCSBlobStore(ctx context.Context, opts ...option.ClientOption) (*GCSBlob
 		if cleanup != nil {
 			cleanup()
 		}
-		return nil, errors.New("invalid GCS endpoint: scheme must be http:// or https://")
+		return nil, fmt.Errorf(
+			"invalid GCS endpoint: unsupported scheme %q (scheme must be http:// or https://)",
+			strings.ToLower(parsed.Scheme),
+		)
 	}
 	if parsed.Hostname() == "" {
 		if cleanup != nil {
 			cleanup()
 		}
-		return nil, errors.New("invalid GCS endpoint: empty host")
+		return nil, fmt.Errorf(
+			"invalid GCS endpoint: empty host for scheme %q",
+			strings.ToLower(parsed.Scheme),
+		)
 	}
 	return &GCSBlobStore{
 		client:  client,
@@ -372,6 +386,48 @@ func readAndCloseGCSResponseBody(body io.ReadCloser) ([]byte, bool, error) {
 	return buf, truncated, err
 }
 
+// redactURLError strips *url.Error wrappers so request URLs (userinfo, host,
+// custom base paths, and query parameters) do not leak into error strings,
+// while preserving the underlying cause for cancellation, timeout, net.Error,
+// and retry classification.
+func redactURLError(err error) error {
+	for err != nil {
+		if multi, ok := err.(interface{ Unwrap() []error }); ok {
+			parts := multi.Unwrap()
+			redacted := make([]error, 0, len(parts))
+			for _, p := range parts {
+				if r := redactURLError(p); r != nil {
+					redacted = append(redacted, r)
+				}
+			}
+			if len(redacted) == 0 {
+				return errors.New("HTTP request failed")
+			}
+			return errors.Join(redacted...)
+		}
+		var urlErr *url.Error
+		if !errors.As(err, &urlErr) {
+			return err
+		}
+		if urlErr == nil {
+			return errors.New("HTTP request failed")
+		}
+		if single, ok := err.(interface{ Unwrap() error }); ok {
+			next := single.Unwrap()
+			if next == nil {
+				return errors.New("HTTP request failed")
+			}
+			err = next
+			continue
+		}
+		if urlErr.Err == nil {
+			return errors.New("HTTP request failed")
+		}
+		err = urlErr.Err
+	}
+	return nil
+}
+
 // WriteObjectWithMetadata uploads data to gs://bucket/object via the GCS JSON
 // media upload endpoint and returns verified object generation, update
 // timestamp (Unix microseconds), and lowercase-hex MD5 when provided by GCS.
@@ -383,11 +439,11 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 	}
 	uploadURL, err := buildGCSUploadURL(s.baseURL, bucket, object)
 	if err != nil {
-		return ObjectMetadata{}, fmt.Errorf("building GCS upload URL: %w", err)
+		return ObjectMetadata{}, fmt.Errorf("building GCS upload URL: %w", redactURLError(err))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(data))
 	if err != nil {
-		return ObjectMetadata{}, fmt.Errorf("building GCS upload request: %w", err)
+		return ObjectMetadata{}, fmt.Errorf("building GCS upload request: %w", redactURLError(err))
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
@@ -396,7 +452,7 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", err)
+		return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", redactURLError(err))
 	}
 	body, truncated, readErr := readAndCloseGCSResponseBody(resp.Body)
 
@@ -415,7 +471,7 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 		}
 	}
 	if readErr != nil {
-		return ObjectMetadata{}, fmt.Errorf("reading GCS upload response: %w", readErr)
+		return ObjectMetadata{}, fmt.Errorf("reading GCS upload response: %w", redactURLError(readErr))
 	}
 	if truncated {
 		return ObjectMetadata{}, fmt.Errorf("GCS upload response exceeded %d-byte limit", maxGCSResponseBytes)
@@ -441,15 +497,15 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 ) (ObjectMetadata, error) {
 	metaURL, err := buildGCSMetadataURL(s.baseURL, bucket, object)
 	if err != nil {
-		return ObjectMetadata{}, fmt.Errorf("building GCS metadata URL: %w", err)
+		return ObjectMetadata{}, fmt.Errorf("building GCS metadata URL: %w", redactURLError(err))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
 	if err != nil {
-		return ObjectMetadata{}, fmt.Errorf("building GCS metadata request: %w", err)
+		return ObjectMetadata{}, fmt.Errorf("building GCS metadata request: %w", redactURLError(err))
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return ObjectMetadata{}, fmt.Errorf("fetching existing GCS object metadata: %w", err)
+		return ObjectMetadata{}, fmt.Errorf("fetching existing GCS object metadata: %w", redactURLError(err))
 	}
 	body, truncated, readErr := readAndCloseGCSResponseBody(resp.Body)
 
@@ -461,7 +517,7 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 		})
 	}
 	if readErr != nil {
-		return ObjectMetadata{}, fmt.Errorf("reading existing GCS object metadata: %w", readErr)
+		return ObjectMetadata{}, fmt.Errorf("reading existing GCS object metadata: %w", redactURLError(readErr))
 	}
 	if truncated {
 		return ObjectMetadata{}, fmt.Errorf("existing GCS object metadata response exceeded %d-byte limit", maxGCSResponseBytes)
