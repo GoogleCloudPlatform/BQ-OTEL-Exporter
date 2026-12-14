@@ -5240,6 +5240,13 @@ func (s *Server) handleREST(w http.ResponseWriter, r *http.Request) {
 			writeRESTError(w, http.StatusConflict, "Already Exists: Table "+dsKey+"."+tableID)
 			return
 		}
+		if tbl.Schema != nil {
+			if err := validateRESTFieldDuplicates(tbl.Schema.Fields); err != nil {
+				s.mu.Unlock()
+				writeRESTError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
 		tbl.TableReference = &bigqueryapi.TableReference{
 			ProjectId: project,
 			DatasetId: datasetID,
@@ -5323,6 +5330,10 @@ func (s *Server) handleREST(w http.ResponseWriter, r *http.Request) {
 						writeRESTError(w, http.StatusBadRequest, err.Error())
 						return
 					}
+				} else if err := validateRESTFieldDuplicates(patch.Schema.Fields); err != nil {
+					s.mu.Unlock()
+					writeRESTError(w, http.StatusBadRequest, err.Error())
+					return
 				}
 				// The schema is stored exactly as sent, policy tags included.
 				// The fake keeps no tag that a request leaves out, so a test

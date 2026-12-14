@@ -4507,225 +4507,228 @@ func mixedCaseSpansBigQuerySchema(t *testing.T) bq.Schema {
 	return bqs
 }
 
-func TestPrepareDestinationMixedCaseTablesAndLiveAppend(t *testing.T) {
-	t.Run("complete mixed-case table admitted with zero REST updates", func(t *testing.T) {
-		mixedSchema := mixedCaseSpansBigQuerySchema(t)
+func TestPrepareDestinationMixedCaseCompleteTableNoOp(t *testing.T) {
+	mixedSchema := mixedCaseSpansBigQuerySchema(t)
 
-		// Unit check with fakeDestinationAdmin asserting zero UpdateTable calls.
-		cfg := validConfig()
-		cfg.AutoCreate.Tables = true
-		adminUnit := &fakeDestinationAdmin{
-			datasetMetadata: &bq.DatasetMetadata{},
-			tableMetadata: &bq.TableMetadata{
-				Schema:           mixedSchema,
-				Labels:           schema.ContractLabels(schema.ContractV1),
-				TimePartitioning: &bq.TimePartitioning{Type: bq.HourPartitioningType, Field: "Start_Time"},
-				Clustering:       &bq.Clustering{Fields: []string{"Service_Name", "Trace_Id", "name"}},
-			},
-			createViewErr: alreadyExists(),
-		}
-		expUnit := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
-		if err := expUnit.prepareDestination(context.Background(), adminUnit); err != nil {
-			t.Fatalf("prepareDestination (unit) failed: %v", err)
-		}
-		if len(adminUnit.updates) != 0 || len(adminUnit.updatedTables) != 0 {
-			t.Fatalf("expected zero UpdateTable calls on complete mixed-case table, got %+v", adminUnit.updates)
-		}
-
-		// REST wire check against bqfake asserting table ETag stays unchanged.
-		srv := bqfake.NewServer(t)
-		wireFakeHooks(t, srv)
-		ctx := context.Background()
-		admin, err := newDestinationAdmin(ctx, cfg.Project, cfg.Dataset)
-		if err != nil {
-			t.Fatalf("newDestinationAdmin: %v", err)
-		}
-		t.Cleanup(func() { _ = admin.Close() })
-
-		srv.SeedDataset(cfg.Project, cfg.Dataset, "US")
-		if err := admin.CreateTable(ctx, cfg.Traces.Table, &bq.TableMetadata{
+	// Unit check asserting zero UpdateTable calls on fakeDestinationAdmin.
+	cfg := validConfig()
+	cfg.AutoCreate.Tables = true
+	adminUnit := &fakeDestinationAdmin{
+		datasetMetadata: &bq.DatasetMetadata{},
+		tableMetadata: &bq.TableMetadata{
 			Schema:           mixedSchema,
 			Labels:           schema.ContractLabels(schema.ContractV1),
 			TimePartitioning: &bq.TimePartitioning{Type: bq.HourPartitioningType, Field: "Start_Time"},
 			Clustering:       &bq.Clustering{Fields: []string{"Service_Name", "Trace_Id", "name"}},
-		}); err != nil {
-			t.Fatalf("CreateTable(mixed otel_spans): %v", err)
-		}
-		if err := admin.CreateTable(ctx, cfg.Traces.Table+"_dedup", &bq.TableMetadata{
-			ViewQuery:    fmt.Sprintf(schema.SpansDedupViewQuery, cfg.Project, cfg.Dataset, cfg.Traces.Table),
-			UseLegacySQL: false,
-		}); err != nil {
-			t.Fatalf("CreateTable(dedup view): %v", err)
-		}
-		before, ok := srv.Table(cfg.Project, cfg.Dataset, cfg.Traces.Table)
-		if !ok {
-			t.Fatalf("missing seeded %s", cfg.Traces.Table)
-		}
+		},
+		createViewErr: alreadyExists(),
+	}
+	expUnit := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+	if err := expUnit.prepareDestination(t.Context(), adminUnit); err != nil {
+		t.Fatalf("prepareDestination() err = %v, want nil", err)
+	}
+	if len(adminUnit.updates) != 0 || len(adminUnit.updatedTables) != 0 {
+		t.Fatalf("prepareDestination() updates = %+v (updatedTables = %+v), want empty",
+			adminUnit.updates, adminUnit.updatedTables)
+	}
 
-		if err := expUnit.prepareDestination(ctx, admin); err != nil {
-			t.Fatalf("prepareDestination (bqfake) failed: %v", err)
-		}
-		after, ok := srv.Table(cfg.Project, cfg.Dataset, cfg.Traces.Table)
-		if !ok {
-			t.Fatalf("missing %s after prepareDestination", cfg.Traces.Table)
-		}
-		if after.Etag != before.Etag {
-			t.Fatalf("mixed-case table ETag changed from %q to %q, want zero REST patches", before.Etag, after.Etag)
-		}
-	})
+	// REST wire check against bqfake asserting table ETag stays unchanged.
+	srv := bqfake.NewServer(t)
+	wireFakeHooks(t, srv)
+	ctx := t.Context()
+	admin, err := newDestinationAdmin(ctx, cfg.Project, cfg.Dataset)
+	if err != nil {
+		t.Fatalf("newDestinationAdmin() err = %v, want nil", err)
+	}
+	t.Cleanup(func() { _ = admin.Close() })
 
-	t.Run("mixed-case table missing one additive column patches only that column and preserves mixed casing", func(t *testing.T) {
-		srv := bqfake.NewServer(t)
-		wireFakeHooks(t, srv)
-		ctx := context.Background()
-		cfg := validConfig()
-		cfg.AutoCreate.Tables = true
+	srv.SeedDataset(cfg.Project, cfg.Dataset, "US")
+	if err := admin.CreateTable(ctx, cfg.Traces.Table, &bq.TableMetadata{
+		Schema:           mixedSchema,
+		Labels:           schema.ContractLabels(schema.ContractV1),
+		TimePartitioning: &bq.TimePartitioning{Type: bq.HourPartitioningType, Field: "Start_Time"},
+		Clustering:       &bq.Clustering{Fields: []string{"Service_Name", "Trace_Id", "name"}},
+	}); err != nil {
+		t.Fatalf("admin.CreateTable(%q) err = %v, want nil", cfg.Traces.Table, err)
+	}
+	if err := admin.CreateTable(ctx, cfg.Traces.Table+"_dedup", &bq.TableMetadata{
+		ViewQuery:    fmt.Sprintf(schema.SpansDedupViewQuery, cfg.Project, cfg.Dataset, cfg.Traces.Table),
+		UseLegacySQL: false,
+	}); err != nil {
+		t.Fatalf("admin.CreateTable(%q) err = %v, want nil", cfg.Traces.Table+"_dedup", err)
+	}
+	before, ok := srv.Table(cfg.Project, cfg.Dataset, cfg.Traces.Table)
+	if !ok {
+		t.Fatalf("srv.Table(%q) ok = false, want true", cfg.Traces.Table)
+	}
 
-		admin, err := newDestinationAdmin(ctx, cfg.Project, cfg.Dataset)
-		if err != nil {
-			t.Fatalf("newDestinationAdmin: %v", err)
-		}
-		t.Cleanup(func() { _ = admin.Close() })
+	if err := expUnit.prepareDestination(ctx, admin); err != nil {
+		t.Fatalf("prepareDestination() err = %v, want nil", err)
+	}
+	after, ok := srv.Table(cfg.Project, cfg.Dataset, cfg.Traces.Table)
+	if !ok {
+		t.Fatalf("srv.Table(%q) ok = false, want true", cfg.Traces.Table)
+	}
+	if after.Etag != before.Etag {
+		t.Fatalf("prepareDestination() table ETag = %q, want %q (zero REST patches)", after.Etag, before.Etag)
+	}
+}
 
-		srv.SeedDataset(cfg.Project, cfg.Dataset, "US")
-		partialMixed := withoutBigQueryField(t, mixedCaseSpansBigQuerySchema(t), "scope_schema_url")
-		if err := admin.CreateTable(ctx, cfg.Traces.Table, &bq.TableMetadata{
-			Schema:           partialMixed,
-			Labels:           schema.ContractLabels(schema.ContractV1),
-			TimePartitioning: &bq.TimePartitioning{Type: bq.HourPartitioningType, Field: "Start_Time"},
-			Clustering:       &bq.Clustering{Fields: []string{"Service_Name", "Trace_Id", "name"}},
-		}); err != nil {
-			t.Fatalf("CreateTable(partial mixed otel_spans): %v", err)
-		}
-		seeded, ok := srv.Table(cfg.Project, cfg.Dataset, cfg.Traces.Table)
-		if !ok {
-			t.Fatalf("missing seeded %s", cfg.Traces.Table)
-		}
+func TestPrepareDestinationMixedCaseAdditiveReconcilePreservesCasing(t *testing.T) {
+	srv := bqfake.NewServer(t)
+	wireFakeHooks(t, srv)
+	ctx := t.Context()
+	cfg := validConfig()
+	cfg.AutoCreate.Tables = true
 
-		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
-		if err := e.prepareDestination(ctx, admin); err != nil {
-			t.Fatalf("prepareDestination failed: %v", err)
-		}
-		updated, ok := srv.Table(cfg.Project, cfg.Dataset, cfg.Traces.Table)
-		if !ok {
-			t.Fatalf("missing updated %s", cfg.Traces.Table)
-		}
-		if updated.Etag == seeded.Etag {
-			t.Fatalf("ETag stayed %q, want additive REST update for missing scope_schema_url", seeded.Etag)
-		}
-		if len(updated.Schema.Fields) != len(partialMixed)+1 {
-			t.Fatalf("updated field count = %d, want %d (only scope_schema_url added)", len(updated.Schema.Fields), len(partialMixed)+1)
-		}
-		if restFieldAt(updated.Schema.Fields, "scope_schema_url") == nil {
-			t.Fatalf("expected scope_schema_url to be added")
-		}
-		for _, path := range []string{
-			"Start_Time",
-			"Trace_Id",
-			"Span_Id",
-			"Service_Name",
-			"Status.Code",
-			"Status.Code_Name",
-			"Status.Message",
-			"Object_Refs.URI",
-			"Object_Refs.Details",
-			"Resource.Dropped_Attributes_Count",
-		} {
-			if restFieldAt(updated.Schema.Fields, path) == nil {
-				t.Errorf("existing mixed-case field %q was not preserved", path)
-			}
-		}
-		if restFieldAt(updated.Schema.Fields, "service_name") != nil {
-			t.Errorf("unexpected lowercase duplicate column service_name alongside Service_Name")
-		}
+	admin, err := newDestinationAdmin(ctx, cfg.Project, cfg.Dataset)
+	if err != nil {
+		t.Fatalf("newDestinationAdmin() err = %v, want nil", err)
+	}
+	t.Cleanup(func() { _ = admin.Close() })
 
-		// Restarting against the reconciled mixed-case table must perform zero patches.
-		if err := e.prepareDestination(ctx, admin); err != nil {
-			t.Fatalf("second prepareDestination failed: %v", err)
-		}
-		restarted, _ := srv.Table(cfg.Project, cfg.Dataset, cfg.Traces.Table)
-		if restarted.Etag != updated.Etag {
-			t.Fatalf("restart ETag changed from %q to %q, want no-op", updated.Etag, restarted.Etag)
-		}
-	})
+	srv.SeedDataset(cfg.Project, cfg.Dataset, "US")
+	partialMixed := withoutBigQueryField(t, mixedCaseSpansBigQuerySchema(t), "scope_schema_url")
+	if err := admin.CreateTable(ctx, cfg.Traces.Table, &bq.TableMetadata{
+		Schema:           partialMixed,
+		Labels:           schema.ContractLabels(schema.ContractV1),
+		TimePartitioning: &bq.TimePartitioning{Type: bq.HourPartitioningType, Field: "Start_Time"},
+		Clustering:       &bq.Clustering{Fields: []string{"Service_Name", "Trace_Id", "name"}},
+	}); err != nil {
+		t.Fatalf("admin.CreateTable(%q) err = %v, want nil", cfg.Traces.Table, err)
+	}
+	seeded, ok := srv.Table(cfg.Project, cfg.Dataset, cfg.Traces.Table)
+	if !ok {
+		t.Fatalf("srv.Table(%q) ok = false, want true", cfg.Traces.Table)
+	}
 
-	t.Run("live append into mixed-case table succeeds cleanly", func(t *testing.T) {
-		srv := bqfake.NewServer(t)
-		wireFakeHooks(t, srv)
-		ctx := context.Background()
-		cfg := validConfig()
-		cfg.AutoCreate.Tables = true
+	e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+	if err := e.prepareDestination(ctx, admin); err != nil {
+		t.Fatalf("prepareDestination() err = %v, want nil", err)
+	}
+	updated, ok := srv.Table(cfg.Project, cfg.Dataset, cfg.Traces.Table)
+	if !ok {
+		t.Fatalf("srv.Table(%q) ok = false, want true", cfg.Traces.Table)
+	}
+	if updated.Etag == seeded.Etag {
+		t.Fatalf("prepareDestination() table ETag = %q, want distinct ETag after adding scope_schema_url", updated.Etag)
+	}
+	if len(updated.Schema.Fields) != len(partialMixed)+1 {
+		t.Fatalf("prepareDestination() field count = %d, want %d", len(updated.Schema.Fields), len(partialMixed)+1)
+	}
+	if got := restFieldAt(updated.Schema.Fields, "scope_schema_url"); got == nil {
+		t.Fatalf("restFieldAt(scope_schema_url) = nil, want added field")
+	}
+	for _, path := range []string{
+		"Start_Time",
+		"Trace_Id",
+		"Span_Id",
+		"Service_Name",
+		"Status.Code",
+		"Status.Code_Name",
+		"Status.Message",
+		"Object_Refs.URI",
+		"Object_Refs.Details",
+		"Resource.Dropped_Attributes_Count",
+	} {
+		if got := restFieldAt(updated.Schema.Fields, path); got == nil {
+			t.Errorf("restFieldAt(%q) = nil, want existing mixed-case field preserved", path)
+		}
+	}
+	if got := restFieldAt(updated.Schema.Fields, "service_name"); got != nil {
+		t.Errorf("restFieldAt(service_name) = %+v, want nil alongside Service_Name", got)
+	}
 
-		admin, err := newDestinationAdmin(ctx, cfg.Project, cfg.Dataset)
-		if err != nil {
-			t.Fatalf("newDestinationAdmin: %v", err)
-		}
-		t.Cleanup(func() { _ = admin.Close() })
+	// Restarting against the reconciled table must perform zero patches.
+	if err := e.prepareDestination(ctx, admin); err != nil {
+		t.Fatalf("prepareDestination() on restart err = %v, want nil", err)
+	}
+	restarted, ok := srv.Table(cfg.Project, cfg.Dataset, cfg.Traces.Table)
+	if !ok {
+		t.Fatalf("srv.Table(%q) ok = false, want true", cfg.Traces.Table)
+	}
+	if restarted.Etag != updated.Etag {
+		t.Fatalf("prepareDestination() on restart ETag = %q, want %q", restarted.Etag, updated.Etag)
+	}
+}
 
-		srv.SeedDataset(cfg.Project, cfg.Dataset, "US")
-		partialMixed := withoutBigQueryField(t, mixedCaseSpansBigQuerySchema(t), "scope_schema_url")
-		if err := admin.CreateTable(ctx, cfg.Traces.Table, &bq.TableMetadata{
-			Schema:           partialMixed,
-			Labels:           schema.ContractLabels(schema.ContractV1),
-			TimePartitioning: &bq.TimePartitioning{Type: bq.HourPartitioningType, Field: "Start_Time"},
-			Clustering:       &bq.Clustering{Fields: []string{"Service_Name", "Trace_Id", "name"}},
-		}); err != nil {
-			t.Fatalf("CreateTable(mixed otel_spans): %v", err)
-		}
+func TestTracesExporterMixedCaseTableLiveAppend(t *testing.T) {
+	srv := bqfake.NewServer(t)
+	wireFakeHooks(t, srv)
+	ctx := t.Context()
+	cfg := validConfig()
+	cfg.AutoCreate.Tables = true
 
-		settings := component.TelemetrySettings{
-			Logger:        zap.NewNop(),
-			MeterProvider: noop.NewMeterProvider(),
-			Resource:      pcommon.NewResource(),
-		}
-		tracesExp, err := newTracesExporter(settings, cfg)
-		if err != nil {
-			t.Fatalf("newTracesExporter: %v", err)
-		}
-		tracesExp.opts.PayloadOffloader = testPayloadOffloader{}
-		if err := tracesExp.start(ctx, nil); err != nil {
-			t.Fatalf("tracesExporter.start on mixed-case table failed: %v", err)
-		}
-		t.Cleanup(func() { _ = tracesExp.shutdown(context.Background()) })
+	admin, err := newDestinationAdmin(ctx, cfg.Project, cfg.Dataset)
+	if err != nil {
+		t.Fatalf("newDestinationAdmin() err = %v, want nil", err)
+	}
+	t.Cleanup(func() { _ = admin.Close() })
 
-		td := ptrace.NewTraces()
-		rs := td.ResourceSpans().AppendEmpty()
-		rs.Resource().Attributes().PutStr("service.name", "mixed-case-svc")
-		rs.Resource().SetDroppedAttributesCount(2)
-		ss := rs.ScopeSpans().AppendEmpty()
-		ss.Scope().SetName("tracer")
-		sp := ss.Spans().AppendEmpty()
-		sp.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
-		sp.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, 7, 8})
-		sp.SetName("mixed_case_span")
-		start := time.Date(2026, 8, 12, 15, 42, 19, 0, time.UTC)
-		sp.SetStartTimestamp(pcommon.NewTimestampFromTime(start))
-		sp.SetEndTimestamp(pcommon.NewTimestampFromTime(start.Add(25 * time.Millisecond)))
-		sp.Status().SetCode(ptrace.StatusCodeOk)
-		sp.Status().SetMessage("ok")
-		sp.Attributes().PutStr("gen_ai.prompt.large", "payload-triggering-object-refs")
+	srv.SeedDataset(cfg.Project, cfg.Dataset, "US")
+	partialMixed := withoutBigQueryField(t, mixedCaseSpansBigQuerySchema(t), "scope_schema_url")
+	if err := admin.CreateTable(ctx, cfg.Traces.Table, &bq.TableMetadata{
+		Schema:           partialMixed,
+		Labels:           schema.ContractLabels(schema.ContractV1),
+		TimePartitioning: &bq.TimePartitioning{Type: bq.HourPartitioningType, Field: "Start_Time"},
+		Clustering:       &bq.Clustering{Fields: []string{"Service_Name", "Trace_Id", "name"}},
+	}); err != nil {
+		t.Fatalf("admin.CreateTable(%q) err = %v, want nil", cfg.Traces.Table, err)
+	}
 
-		if err := tracesExp.pushTraceData(ctx, td); err != nil {
-			t.Fatalf("pushTraceData into mixed-case table failed: %v", err)
-		}
-		if err := tracesExp.shutdown(ctx); err != nil {
-			t.Fatalf("tracesExporter.shutdown failed: %v", err)
-		}
+	settings := component.TelemetrySettings{
+		Logger:        zap.NewNop(),
+		MeterProvider: noop.NewMeterProvider(),
+		Resource:      pcommon.NewResource(),
+	}
+	tracesExp, err := newTracesExporter(settings, cfg)
+	if err != nil {
+		t.Fatalf("newTracesExporter() err = %v, want nil", err)
+	}
+	tracesExp.opts.PayloadOffloader = testPayloadOffloader{}
+	if err := tracesExp.start(ctx, nil); err != nil {
+		t.Fatalf("tracesExp.start() err = %v, want nil", err)
+	}
+	t.Cleanup(func() { _ = tracesExp.shutdown(context.Background()) })
 
-		_, reqs, acked := srv.Counts()
-		if reqs == 0 || acked != 1 {
-			t.Fatalf("srv.Counts() requests=%d ackedRows=%d, want >=1 request and 1 acked row", reqs, acked)
-		}
-		rows := srv.Rows(cfg.Traces.Table)
-		if len(rows) != 1 {
-			t.Fatalf("srv.Rows(%q) = %d rows, want 1", cfg.Traces.Table, len(rows))
-		}
-		if rows[0]["trace_id"] != "0102030405060708090a0b0c0d0e0f10" || rows[0]["service_name"] != "mixed-case-svc" {
-			t.Fatalf("row = %#v, want trace_id and service_name populated", rows[0])
-		}
-		refs, ok := rows[0]["object_refs"].([]map[string]any)
-		if !ok || len(refs) != 1 || refs[0]["uri"] != "gs://test-bucket/spans/prompt-001.json" {
-			t.Fatalf("object_refs = %#v, want 1 ref with gs://test-bucket/spans/prompt-001.json", rows[0]["object_refs"])
-		}
-	})
+	td := ptrace.NewTraces()
+	rs := td.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "mixed-case-svc")
+	rs.Resource().SetDroppedAttributesCount(2)
+	ss := rs.ScopeSpans().AppendEmpty()
+	ss.Scope().SetName("tracer")
+	sp := ss.Spans().AppendEmpty()
+	sp.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+	sp.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, 7, 8})
+	sp.SetName("mixed_case_span")
+	start := time.Date(2026, 8, 12, 15, 42, 19, 0, time.UTC)
+	sp.SetStartTimestamp(pcommon.NewTimestampFromTime(start))
+	sp.SetEndTimestamp(pcommon.NewTimestampFromTime(start.Add(25 * time.Millisecond)))
+	sp.Status().SetCode(ptrace.StatusCodeOk)
+	sp.Status().SetMessage("ok")
+	sp.Attributes().PutStr("gen_ai.prompt.large", "payload-triggering-object-refs")
+
+	if err := tracesExp.pushTraceData(ctx, td); err != nil {
+		t.Fatalf("tracesExp.pushTraceData() err = %v, want nil", err)
+	}
+	if err := tracesExp.shutdown(ctx); err != nil {
+		t.Fatalf("tracesExp.shutdown() err = %v, want nil", err)
+	}
+
+	_, reqs, acked := srv.Counts()
+	if reqs == 0 || acked != 1 {
+		t.Fatalf("srv.Counts() = (reqs=%d, acked=%d), want reqs>=1 and acked=1", reqs, acked)
+	}
+	rows := srv.Rows(cfg.Traces.Table)
+	if len(rows) != 1 {
+		t.Fatalf("len(srv.Rows(%q)) = %d, want 1", cfg.Traces.Table, len(rows))
+	}
+	if rows[0]["trace_id"] != "0102030405060708090a0b0c0d0e0f10" || rows[0]["service_name"] != "mixed-case-svc" {
+		t.Fatalf("srv.Rows(%q)[0] = %#v, want trace_id and service_name populated", cfg.Traces.Table, rows[0])
+	}
+	refs, ok := rows[0]["object_refs"].([]map[string]any)
+	if !ok || len(refs) != 1 || refs[0]["uri"] != "gs://test-bucket/spans/prompt-001.json" {
+		t.Fatalf("srv.Rows(%q)[0][object_refs] = %#v, want 1 ref with gs://test-bucket/spans/prompt-001.json",
+			cfg.Traces.Table, rows[0]["object_refs"])
+	}
 }

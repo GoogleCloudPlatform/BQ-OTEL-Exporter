@@ -9100,22 +9100,46 @@ func TestAppendRowsUpdateTableSchemaAndEnqueueUpdatedSchemaCoincide(t *testing.T
 	}
 }
 
+func TestASCIILower(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "upper_and_lower", in: "AZ_az", want: "az_az"},
+		{name: "upper_z_boundary", in: "Z", want: "z"},
+		{name: "before_upper_a", in: "@", want: "@"},
+		{name: "after_upper_z", in: "[", want: "["},
+		{name: "kelvin_sign", in: "\u212Aey", want: "\u212Aey"},
+		{name: "turkish_dotted_i", in: "\u0130", want: "\u0130"},
+		{name: "latin_long_s", in: "\u017F", want: "\u017F"},
+		{name: "empty", in: "", want: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := asciiLower(tc.in); got != tc.want {
+				t.Errorf("asciiLower(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRESTTableUpdateASCIICaseFolding(t *testing.T) {
 	srv := NewServer(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	httpClient, httpBase := srv.NewHTTPClient()
 	t.Cleanup(func() { httpBase.CloseIdleConnections() })
 
 	client, err := bq.NewClient(ctx, "test-project", option.WithHTTPClient(httpClient))
 	if err != nil {
-		t.Fatalf("bq.NewClient: %v", err)
+		t.Fatalf("bq.NewClient() err = %v, want nil", err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
 
 	ds := client.Dataset("case_ds")
 	if err := ds.Create(ctx, &bq.DatasetMetadata{Location: "US"}); err != nil {
-		t.Fatalf("Dataset.Create: %v", err)
+		t.Fatalf("Dataset.Create() err = %v, want nil", err)
 	}
 	tbl := ds.Table("mixed_case_tbl")
 	initialSchema := bq.Schema{
@@ -9128,75 +9152,160 @@ func TestRESTTableUpdateASCIICaseFolding(t *testing.T) {
 		{Name: "k", Type: bq.StringFieldType},
 	}
 	if err := tbl.Create(ctx, &bq.TableMetadata{Schema: initialSchema}); err != nil {
-		t.Fatalf("Table.Create: %v", err)
+		t.Fatalf("Table.Create(mixed_case_tbl) err = %v, want nil", err)
 	}
 	md1, err := tbl.Metadata(ctx)
 	if err != nil {
-		t.Fatalf("Table.Metadata: %v", err)
+		t.Fatalf("Table.Metadata(mixed_case_tbl) err = %v, want nil", err)
 	}
 
-	assertRejectsHTTP400 := func(name string, next bq.Schema) {
-		t.Helper()
-		_, err := tbl.Update(ctx, bq.TableMetadataToUpdate{Schema: next}, md1.ETag)
+	rejectTests := []struct {
+		name       string
+		next       bq.Schema
+		wantSubstr string
+	}{
+		{
+			name: "top_level_case_twin",
+			next: append(slices.Clone(initialSchema),
+				&bq.FieldSchema{Name: "service_name", Type: bq.StringFieldType},
+			),
+			wantSubstr: "service_name",
+		},
+		{
+			name: "nested_case_twin_in_existing_record",
+			next: bq.Schema{
+				{Name: "Trace_Id", Type: bq.StringFieldType, Required: true},
+				{Name: "Service_Name", Type: bq.StringFieldType},
+				{Name: "Status", Type: bq.RecordFieldType, Schema: bq.Schema{
+					{Name: "Code", Type: bq.IntegerFieldType},
+					{Name: "Message", Type: bq.StringFieldType},
+					{Name: "code", Type: bq.IntegerFieldType},
+				}},
+				{Name: "k", Type: bq.StringFieldType},
+			},
+			wantSubstr: "code",
+		},
+		{
+			name: "new_top_level_case_twins",
+			next: append(slices.Clone(initialSchema),
+				&bq.FieldSchema{Name: "Custom_Col", Type: bq.StringFieldType},
+				&bq.FieldSchema{Name: "custom_col", Type: bq.StringFieldType},
+			),
+			wantSubstr: "custom_col",
+		},
+		{
+			name: "nested_case_twins_in_new_record",
+			next: append(slices.Clone(initialSchema),
+				&bq.FieldSchema{Name: "Extra_Rec", Type: bq.RecordFieldType, Schema: bq.Schema{
+					{Name: "Sub_Field", Type: bq.StringFieldType},
+					{Name: "sub_field", Type: bq.StringFieldType},
+				}},
+			),
+			wantSubstr: "sub_field",
+		},
+		{
+			name: "deep_nested_case_twins_in_new_record",
+			next: append(slices.Clone(initialSchema),
+				&bq.FieldSchema{Name: "Extra_Rec", Type: bq.RecordFieldType, Schema: bq.Schema{
+					{Name: "Inner_Rec", Type: bq.RecordFieldType, Schema: bq.Schema{
+						{Name: "Sub_Field", Type: bq.StringFieldType},
+						{Name: "sub_field", Type: bq.StringFieldType},
+					}},
+				}},
+			),
+			wantSubstr: "Inner_Rec",
+		},
+	}
+	for _, tc := range rejectTests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tbl.Update(t.Context(), bq.TableMetadataToUpdate{Schema: tc.next}, md1.ETag)
+			var gerr *googleapi.Error
+			if !errors.As(err, &gerr) {
+				t.Errorf("Table.Update() err = %v, want *googleapi.Error", err)
+				return
+			}
+			if gerr.Code != 400 {
+				t.Errorf("Table.Update() HTTP status = %d, want 400 (err=%v)", gerr.Code, err)
+			}
+			if !strings.Contains(gerr.Message, "case-insensitive") || !strings.Contains(gerr.Message, tc.wantSubstr) {
+				t.Errorf("Table.Update() message = %q, want substrings %q and %q", gerr.Message, "case-insensitive", tc.wantSubstr)
+			}
+		})
+	}
+
+	// POST with duplicate case-twin columns must be rejected with HTTP 400.
+	t.Run("post_create_rejects_case_twins", func(t *testing.T) {
+		twinTbl := ds.Table("post_twin_tbl")
+		err := twinTbl.Create(t.Context(), &bq.TableMetadata{
+			Schema: bq.Schema{
+				{Name: "Service_Name", Type: bq.StringFieldType},
+				{Name: "service_name", Type: bq.StringFieldType},
+			},
+		})
 		var gerr *googleapi.Error
-		if !errors.As(err, &gerr) || gerr.Code != 400 {
-			t.Fatalf("%s: Table.Update err = %v, want googleapi.Error with HTTP 400", name, err)
+		if !errors.As(err, &gerr) {
+			t.Errorf("Table.Create() err = %v, want *googleapi.Error", err)
+			return
 		}
-	}
+		if gerr.Code != 400 {
+			t.Errorf("Table.Create() HTTP status = %d, want 400 (err=%v)", gerr.Code, err)
+		}
+		if !strings.Contains(gerr.Message, "case-insensitive") || !strings.Contains(gerr.Message, "service_name") {
+			t.Errorf("Table.Create() message = %q, want %q and %q", gerr.Message, "case-insensitive", "service_name")
+		}
+	})
 
-	// 1. Adding a top-level case twin (service_name alongside Service_Name) must fail.
-	assertRejectsHTTP400("top-level case twin", append(slices.Clone(initialSchema),
-		&bq.FieldSchema{Name: "service_name", Type: bq.StringFieldType},
-	))
+	// PATCH on an existing table with nil schema must reject case twins.
+	t.Run("patch_nil_existing_schema_rejects_case_twins", func(t *testing.T) {
+		schemaless := ds.Table("schemaless_tbl")
+		if err := schemaless.Create(t.Context(), &bq.TableMetadata{}); err != nil {
+			t.Fatalf("Table.Create(schemaless_tbl) err = %v, want nil", err)
+		}
+		md, err := schemaless.Metadata(t.Context())
+		if err != nil {
+			t.Fatalf("Table.Metadata(schemaless_tbl) err = %v, want nil", err)
+		}
+		_, err = schemaless.Update(t.Context(), bq.TableMetadataToUpdate{
+			Schema: bq.Schema{
+				{Name: "Service_Name", Type: bq.StringFieldType},
+				{Name: "service_name", Type: bq.StringFieldType},
+			},
+		}, md.ETag)
+		var gerr *googleapi.Error
+		if !errors.As(err, &gerr) {
+			t.Errorf("Table.Update(schemaless_tbl) err = %v, want *googleapi.Error", err)
+			return
+		}
+		if gerr.Code != 400 {
+			t.Errorf("Table.Update(schemaless_tbl) HTTP status = %d, want 400", gerr.Code)
+		}
+		if !strings.Contains(gerr.Message, "case-insensitive") || !strings.Contains(gerr.Message, "service_name") {
+			t.Errorf("Table.Update(schemaless_tbl) message = %q, want %q and %q", gerr.Message, "case-insensitive", "service_name")
+		}
+	})
 
-	// 2. Adding a nested case twin inside an existing RECORD must fail.
-	nestedTwin := bq.Schema{
-		{Name: "Trace_Id", Type: bq.StringFieldType, Required: true},
-		{Name: "Service_Name", Type: bq.StringFieldType},
-		{Name: "Status", Type: bq.RecordFieldType, Schema: bq.Schema{
-			{Name: "Code", Type: bq.IntegerFieldType},
-			{Name: "Message", Type: bq.StringFieldType},
-			{Name: "code", Type: bq.IntegerFieldType},
-		}},
-		{Name: "k", Type: bq.StringFieldType},
-	}
-	assertRejectsHTTP400("nested case twin in existing RECORD", nestedTwin)
-
-	// 3. Adding two new top-level columns that differ only by ASCII case must fail.
-	assertRejectsHTTP400("new top-level case twins", append(slices.Clone(initialSchema),
-		&bq.FieldSchema{Name: "Custom_Col", Type: bq.StringFieldType},
-		&bq.FieldSchema{Name: "custom_col", Type: bq.StringFieldType},
-	))
-
-	// 4. Adding a new RECORD whose nested sub-fields collide on ASCII case must fail.
-	assertRejectsHTTP400("nested case twins in new RECORD", append(slices.Clone(initialSchema),
-		&bq.FieldSchema{Name: "Extra_Rec", Type: bq.RecordFieldType, Schema: bq.Schema{
-			{Name: "Sub_Field", Type: bq.StringFieldType},
-			{Name: "sub_field", Type: bq.StringFieldType},
-		}},
-	))
-
-	// 5. Adding a genuinely distinct additive column and a non-ASCII Kelvin sign
-	// column (\u212A) alongside ASCII "k" must succeed (ASCII-only folding).
-	additive := append(slices.Clone(initialSchema),
-		&bq.FieldSchema{Name: "custom_note", Type: bq.StringFieldType},
-		&bq.FieldSchema{Name: "\u212a", Type: bq.StringFieldType},
-	)
-	md2, err := tbl.Update(ctx, bq.TableMetadataToUpdate{Schema: additive}, md1.ETag)
-	if err != nil {
-		t.Fatalf("Table.Update with distinct additive and Kelvin sign columns failed: %v", err)
-	}
-	if len(md2.Schema) != len(initialSchema)+2 {
-		t.Fatalf("len(md2.Schema) = %d, want %d", len(md2.Schema), len(initialSchema)+2)
-	}
-	if md2.Schema[1].Name != "Service_Name" {
-		t.Errorf("existing column casing mutated to %q, want Service_Name", md2.Schema[1].Name)
-	}
+	// Distinct additive column and Kelvin sign (\u212A) next to "k" pass.
+	t.Run("distinct_additive_and_kelvin_sign_columns", func(t *testing.T) {
+		additive := append(slices.Clone(initialSchema),
+			&bq.FieldSchema{Name: "custom_note", Type: bq.StringFieldType},
+			&bq.FieldSchema{Name: "\u212a", Type: bq.StringFieldType},
+		)
+		md2, err := tbl.Update(t.Context(), bq.TableMetadataToUpdate{Schema: additive}, md1.ETag)
+		if err != nil {
+			t.Fatalf("Table.Update(additive) err = %v, want nil", err)
+		}
+		if len(md2.Schema) != len(initialSchema)+2 {
+			t.Fatalf("len(Table.Update().Schema) = %d, want %d", len(md2.Schema), len(initialSchema)+2)
+		}
+		if md2.Schema[1].Name != "Service_Name" {
+			t.Errorf("md2.Schema[1].Name = %q, want Service_Name", md2.Schema[1].Name)
+		}
+	})
 }
 
 func TestAppendRowsMixedCaseWriterDescriptorAndRequiredValues(t *testing.T) {
 	srv := NewServer(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	mixedTable := &storagepb.TableSchema{
 		Fields: []*storagepb.TableFieldSchema{
@@ -9223,7 +9332,7 @@ func TestAppendRowsMixedCaseWriterDescriptorAndRequiredValues(t *testing.T) {
 		},
 	}
 	if err := srv.SeedTable("proj", "ds", "mixed_spans", mixedTable); err != nil {
-		t.Fatalf("SeedTable: %v", err)
+		t.Fatalf("SeedTable() err = %v, want nil", err)
 	}
 
 	lowerWriter := &storagepb.TableSchema{
@@ -9252,12 +9361,12 @@ func TestAppendRowsMixedCaseWriterDescriptorAndRequiredValues(t *testing.T) {
 	}
 	lowerEnc, err := protoenc.New(lowerWriter)
 	if err != nil {
-		t.Fatalf("protoenc.New(lowerWriter): %v", err)
+		t.Fatalf("protoenc.New(lowerWriter) err = %v, want nil", err)
 	}
 
 	client, err := managedwriter.NewClient(ctx, "proj", srv.WriteClientOptions()...)
 	if err != nil {
-		t.Fatalf("managedwriter.NewClient: %v", err)
+		t.Fatalf("managedwriter.NewClient() err = %v, want nil", err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
 
@@ -9268,7 +9377,7 @@ func TestAppendRowsMixedCaseWriterDescriptorAndRequiredValues(t *testing.T) {
 		managedwriter.WithSchemaDescriptor(lowerEnc.Descriptor()),
 	)
 	if err != nil {
-		t.Fatalf("NewManagedStream: %v", err)
+		t.Fatalf("NewManagedStream() err = %v, want nil", err)
 	}
 	t.Cleanup(func() { _ = stream.Close() })
 
@@ -9284,26 +9393,26 @@ func TestAppendRowsMixedCaseWriterDescriptorAndRequiredValues(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("Encode(validRow): %v", err)
+		t.Fatalf("lowerEnc.Encode(validRow) err = %v, want nil", err)
 	}
 	res, err := stream.AppendRows(ctx, [][]byte{validRow})
 	if err != nil {
-		t.Fatalf("AppendRows(validRow): %v", err)
+		t.Fatalf("AppendRows(validRow) err = %v, want nil", err)
 	}
 	if _, err := res.GetResult(ctx); err != nil {
-		t.Fatalf("AppendRows(validRow) result = %v, want nil", err)
+		t.Fatalf("AppendRows(validRow).GetResult() err = %v, want nil", err)
 	}
 
 	rows := srv.Rows("mixed_spans")
 	if len(rows) != 1 || rows[0]["trace_id"] != "0123456789abcdef0123456789abcdef" || rows[0]["service_name"] != "checkout-api" {
-		t.Fatalf("decoded rows = %#v, want trace_id and service_name populated", rows)
+		t.Fatalf("srv.Rows(mixed_spans) = %#v, want 1 row with trace_id and service_name", rows)
 	}
 
-	// Omitting a nested REQUIRED field (Object_Refs[0].URI) when the writer
-	// relaxes REQUIRED must still fail required-value validation case-insensitively.
+	// Omitting a nested REQUIRED field (Object_Refs[0].URI) under a relaxed
+	// writer must still fail required-value validation case-insensitively.
 	relaxedEnc, err := protoenc.New(relaxRequired(lowerWriter))
 	if err != nil {
-		t.Fatalf("protoenc.New(relaxed): %v", err)
+		t.Fatalf("protoenc.New(relaxed) err = %v, want nil", err)
 	}
 	missingNestedURI, err := relaxedEnc.Encode(transform.Row{
 		"trace_id": "0123456789abcdef0123456789abcdef",
@@ -9312,22 +9421,26 @@ func TestAppendRowsMixedCaseWriterDescriptorAndRequiredValues(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("Encode(missingNestedURI): %v", err)
+		t.Fatalf("relaxedEnc.Encode(missingNestedURI) err = %v, want nil", err)
 	}
 	rawSt := openAppendStream(t, srv)
 	resp := appendProtoRows(t, rawSt, tablePath+"/streams/_default", relaxedEnc.Descriptor(), missingNestedURI)
 	if resp.GetError() == nil || codes.Code(resp.GetError().GetCode()) != codes.InvalidArgument {
-		t.Fatalf("missing nested Object_Refs[0].URI response error = %v, want InvalidArgument", resp.GetError())
+		t.Fatalf("AppendRows(missingNestedURI) error = %v, want InvalidArgument", resp.GetError())
+	}
+	if len(resp.GetRowErrors()) != 1 || !strings.Contains(resp.GetRowErrors()[0].GetMessage(), "Object_Refs[0].URI") {
+		t.Errorf("AppendRows(missingNestedURI) rowErrors = %v, want message naming Object_Refs[0].URI", resp.GetRowErrors())
 	}
 
-	// A writer descriptor omitting a REQUIRED mixed-case column or duplicating
-	// case twins must be rejected with InvalidArgument.
+	// Writer descriptors omitting REQUIRED mixed-case columns or declaring
+	// top-level/nested case twins must fail with InvalidArgument.
 	for _, tc := range []struct {
-		name string
-		dp   *descriptorpb.DescriptorProto
+		name       string
+		dp         *descriptorpb.DescriptorProto
+		wantSubstr string
 	}{
 		{
-			name: "missing required mixed-case column",
+			name: "missing_required_mixed_case_column",
 			dp: &descriptorpb.DescriptorProto{
 				Name: proto.String("MissingReq"),
 				Field: []*descriptorpb.FieldDescriptorProto{
@@ -9339,9 +9452,10 @@ func TestAppendRowsMixedCaseWriterDescriptorAndRequiredValues(t *testing.T) {
 					},
 				},
 			},
+			wantSubstr: "Trace_Id",
 		},
 		{
-			name: "duplicate case-twin fields in writer descriptor",
+			name: "duplicate_case_twin_fields_in_writer_descriptor",
 			dp: &descriptorpb.DescriptorProto{
 				Name: proto.String("DupTwinWriter"),
 				Field: []*descriptorpb.FieldDescriptorProto{
@@ -9365,14 +9479,197 @@ func TestAppendRowsMixedCaseWriterDescriptorAndRequiredValues(t *testing.T) {
 					},
 				},
 			},
+			wantSubstr: "case-insensitive",
+		},
+		{
+			name: "nested_case_twin_fields_in_writer_descriptor",
+			dp: &descriptorpb.DescriptorProto{
+				Name: proto.String("NestedDupTwinWriter"),
+				NestedType: []*descriptorpb.DescriptorProto{
+					{
+						Name: proto.String("StatusMsg"),
+						Field: []*descriptorpb.FieldDescriptorProto{
+							{
+								Name:   proto.String("code"),
+								Number: proto.Int32(1),
+								Label:  descriptorpb.FieldDescriptorProto_LABEL_REQUIRED.Enum(),
+								Type:   descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(),
+							},
+							{
+								Name:   proto.String("Code"),
+								Number: proto.Int32(2),
+								Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+								Type:   descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(),
+							},
+						},
+					},
+				},
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:   proto.String("trace_id"),
+						Number: proto.Int32(1),
+						Label:  descriptorpb.FieldDescriptorProto_LABEL_REQUIRED.Enum(),
+						Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+					},
+					{
+						Name:     proto.String("status"),
+						Number:   proto.Int32(2),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+						TypeName: proto.String(".NestedDupTwinWriter.StatusMsg"),
+					},
+				},
+			},
+			wantSubstr: "case-insensitive",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := openAppendStream(t, srv)
 			r := appendProtoRows(t, st, tablePath+"/streams/_default", tc.dp, validRow)
 			if r.GetError() == nil || codes.Code(r.GetError().GetCode()) != codes.InvalidArgument {
-				t.Fatalf("%s response error = %v, want InvalidArgument", tc.name, r.GetError())
+				t.Errorf("AppendRows(%s) error = %v, want InvalidArgument", tc.name, r.GetError())
+				return
+			}
+			if !strings.Contains(r.GetError().GetMessage(), tc.wantSubstr) {
+				t.Errorf("AppendRows(%s) message = %q, want substring %q", tc.name, r.GetError().GetMessage(), tc.wantSubstr)
 			}
 		})
 	}
+
+	// Destination table schemas carrying case-twin columns via low-level
+	// RegisterTableSchema must fail validation with InvalidArgument.
+	t.Run("duplicate_case_twins_in_table_schema", func(t *testing.T) {
+		dupTable := &storagepb.TableSchema{
+			Fields: []*storagepb.TableFieldSchema{
+				{Name: "Service_Name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "service_name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+			},
+		}
+		if err := srv.RegisterTableSchema("dup_table_desc", dupTable); err != nil {
+			t.Fatalf("RegisterTableSchema(dup_table_desc) err = %v, want nil", err)
+		}
+		st := openAppendStream(t, srv)
+		const dupStream = "projects/proj/datasets/ds/tables/dup_table_desc/streams/_default"
+		r := appendProtoRows(t, st, dupStream, lowerEnc.Descriptor(), validRow)
+		if r.GetError() == nil || codes.Code(r.GetError().GetCode()) != codes.InvalidArgument {
+			t.Errorf("AppendRows(dup_table_desc) error = %v, want InvalidArgument", r.GetError())
+			return
+		}
+		if !strings.Contains(r.GetError().GetMessage(), "case-insensitive") {
+			t.Errorf("AppendRows(dup_table_desc) message = %q, want substring %q", r.GetError().GetMessage(), "case-insensitive")
+		}
+	})
+}
+
+func TestAppendRowsMixedCaseSequenceKeysAndIngestionTimestamps(t *testing.T) {
+	srv := NewServer(t)
+	srv.SetTrackUniqueAcked(true)
+
+	t.Run("mixed_case_span_sequence_key_tracking", func(t *testing.T) {
+		mixedSpanSchema := &storagepb.TableSchema{
+			Fields: []*storagepb.TableFieldSchema{
+				{Name: "Start_Time", Type: storagepb.TableFieldSchema_TIMESTAMP, Mode: storagepb.TableFieldSchema_REQUIRED},
+				{Name: "Start_Time_Unix_Nano", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_REQUIRED},
+				{Name: "Receive_Time", Type: storagepb.TableFieldSchema_TIMESTAMP, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "Receive_Time_Unix_Nano", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "Trace_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+				{Name: "Span_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+				{Name: "Service_Name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "Name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+			},
+		}
+		if err := srv.SeedTable("proj", "ds", "mixed_seq_spans", mixedSpanSchema); err != nil {
+			t.Fatalf("SeedTable(mixed_seq_spans) err = %v, want nil", err)
+		}
+		enc, err := protoenc.New(mixedSpanSchema)
+		if err != nil {
+			t.Fatalf("protoenc.New(mixedSpanSchema) err = %v, want nil", err)
+		}
+		stNano, ok := generatedSeqTimeNano(0)
+		if !ok {
+			t.Fatal("generatedSeqTimeNano(0) = false, want true")
+		}
+		traceID := fmt.Sprintf("%016x%016x", uint64(0x0102030405060708^1), uint64(1))
+		spanID := fmt.Sprintf("%016x", uint64(1<<4))
+		makeSpanRow := func(recvMicro int64) []byte {
+			b, err := enc.Encode(transform.Row{
+				"Start_Time":             stNano / 1000,
+				"Start_Time_Unix_Nano":   stNano,
+				"Receive_Time":           recvMicro,
+				"Receive_Time_Unix_Nano": recvMicro * 1000,
+				"Trace_Id":               traceID,
+				"Span_Id":                spanID,
+				"Service_Name":           generatedFrameworkServiceNames[0],
+				"Name":                   generatedSpanName(0, 0),
+			})
+			if err != nil {
+				t.Fatalf("enc.Encode(span) err = %v, want nil", err)
+			}
+			return b
+		}
+		const streamName = "projects/proj/datasets/ds/tables/mixed_seq_spans/streams/_default"
+		st := openAppendStream(t, srv)
+		if r := appendProtoRows(t, st, streamName, enc.Descriptor(), makeSpanRow(100)); r.GetError() != nil {
+			t.Fatalf("AppendRows(first span) error = %v, want nil", r.GetError())
+		}
+		if r := appendProtoRows(t, st, streamName, nil, makeSpanRow(200)); r.GetError() != nil {
+			t.Fatalf("AppendRows(replay span) error = %v, want nil", r.GetError())
+		}
+		qual := CanonicalTableKey("proj", "ds", "mixed_seq_spans")
+		if got := srv.AckedRowsForTable(qual); got != 2 {
+			t.Errorf("AckedRowsForTable() = %d, want 2", got)
+		}
+		if got := srv.UniqueAckedRowsForTable(qual); got != 1 {
+			t.Errorf("UniqueAckedRowsForTable() = %d, want 1", got)
+		}
+		tier1, tier2 := srv.UniqueAckedTierCountsForTable(qual)
+		if tier1 != 1 || tier2 != 0 {
+			t.Errorf("UniqueAckedTierCountsForTable() = (%d, %d), want (1, 0)", tier1, tier2)
+		}
+	})
+
+	t.Run("mixed_case_ingestion_timestamps_ignored_in_tier2_hash", func(t *testing.T) {
+		customSchema := &storagepb.TableSchema{
+			Fields: []*storagepb.TableFieldSchema{
+				{Name: "Event_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+				{Name: "Receive_Time", Type: storagepb.TableFieldSchema_TIMESTAMP, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "Receive_Time_Unix_Nano", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "Ingest_Time", Type: storagepb.TableFieldSchema_TIMESTAMP, Mode: storagepb.TableFieldSchema_NULLABLE},
+			},
+		}
+		if err := srv.SeedTable("proj", "ds", "mixed_ingest_events", customSchema); err != nil {
+			t.Fatalf("SeedTable(mixed_ingest_events) err = %v, want nil", err)
+		}
+		enc, err := protoenc.New(customSchema)
+		if err != nil {
+			t.Fatalf("protoenc.New(customSchema) err = %v, want nil", err)
+		}
+		makeEventRow := func(recvMicro int64) []byte {
+			b, err := enc.Encode(transform.Row{
+				"Event_Id":               "evt-1",
+				"Receive_Time":           recvMicro,
+				"Receive_Time_Unix_Nano": recvMicro * 1000,
+				"Ingest_Time":            recvMicro + 5,
+			})
+			if err != nil {
+				t.Fatalf("enc.Encode(event) err = %v, want nil", err)
+			}
+			return b
+		}
+		const streamName = "projects/proj/datasets/ds/tables/mixed_ingest_events/streams/_default"
+		st := openAppendStream(t, srv)
+		if r := appendProtoRows(t, st, streamName, enc.Descriptor(), makeEventRow(100)); r.GetError() != nil {
+			t.Fatalf("AppendRows(first event) error = %v, want nil", r.GetError())
+		}
+		if r := appendProtoRows(t, st, streamName, nil, makeEventRow(200)); r.GetError() != nil {
+			t.Fatalf("AppendRows(replay event) error = %v, want nil", r.GetError())
+		}
+		qual := CanonicalTableKey("proj", "ds", "mixed_ingest_events")
+		if got := srv.AckedRowsForTable(qual); got != 2 {
+			t.Errorf("AckedRowsForTable() = %d, want 2", got)
+		}
+		if got := srv.UniqueAckedRowsForTable(qual); got != 1 {
+			t.Errorf("UniqueAckedRowsForTable() = %d, want 1", got)
+		}
+	})
 }
