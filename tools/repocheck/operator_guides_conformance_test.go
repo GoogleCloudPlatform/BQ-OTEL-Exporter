@@ -42,8 +42,10 @@ var cliFlagDoc = map[string]string{
 }
 
 var (
-	quarantineGuideBacktickRe  = regexp.MustCompile("`([^`\n]+)`")
-	quarantineGuideEnableKeyRe = regexp.MustCompile(`(?i)\benable\s+` + "`" + `([a-z_]+(?:\.[a-z_]+)+)(?::[^` + "`" + `\n]+)?` + "`")
+	quarantineGuideBacktickRe            = regexp.MustCompile("`([^`\n]+)`")
+	quarantineGuideEnableKeyRe           = regexp.MustCompile(`(?i)\benable\s+` + "`" + `([a-z_]+(?:\.[a-z_]+)+)(?::[^` + "`" + `\n]+)?` + "`")
+	quarantineGuideFetchingDepthClauseRe = regexp.MustCompile("`redaction\\.enabled: false`[^;.]*\\bdeeper than\\s+`limits\\.max_nesting_depth`[^;.]*`\\[REDACTED\\]`")
+	quarantineGuideFetchingRaiseClauseRe = regexp.MustCompile("\\braising\\s+`limits\\.max_nesting_depth`\\s+later\\s+cannot\\s+restore\\b")
 )
 
 // extractFlags parses the Go source of cmd/<dir>/main.go and returns the
@@ -543,18 +545,25 @@ func validateQuarantineReplayGuide(doc string, validErrorCodes map[string]bool, 
 			if code == "OVERSIZE_ROW" && !strings.Contains(line, "write.max_row_bytes") {
 				problems = append(problems, "OVERSIZE_ROW row must reference write.max_row_bytes as the per-row size limit")
 			}
-			if code == "NESTING_DEPTH" && (!strings.Contains(line, "redaction.enabled: false") || !strings.Contains(line, "[REDACTED]")) {
-				problems = append(problems, "NESTING_DEPTH row must warn that over-depth values in quarantine copies are masked with [REDACTED] even when redaction.enabled: false")
+			if code == "NESTING_DEPTH" {
+				meaningCell := cells[2]
+				actionCell := cells[3]
+				meaningHasDepth := strings.Contains(meaningCell, "limits.max_nesting_depth")
+				actionHasWarning := strings.Contains(actionCell, "limits.max_nesting_depth") &&
+					strings.Contains(actionCell, "redaction.enabled: false") &&
+					strings.Contains(actionCell, "[REDACTED]")
+				if !meaningHasDepth || !actionHasWarning {
+					problems = append(problems, "NESTING_DEPTH row must warn that over-depth values exceeding limits.max_nesting_depth are masked with [REDACTED] even when redaction.enabled: false, and reference limits.max_nesting_depth in both meaning and suggested action")
+				}
 			}
 		}
 	}
 
-	fetchingOffloadedSection := strings.Join(fetchingOffloadedLines, "\n")
-	hasFetchingDepthWarning := strings.Contains(fetchingOffloadedSection, "redaction.enabled: false") &&
-		strings.Contains(fetchingOffloadedSection, "limits.max_nesting_depth") &&
-		strings.Contains(fetchingOffloadedSection, "[REDACTED]")
+	normalizedFetchingOffloaded := strings.Join(strings.Fields(strings.Join(fetchingOffloadedLines, "\n")), " ")
+	hasFetchingDepthWarning := quarantineGuideFetchingDepthClauseRe.MatchString(normalizedFetchingOffloaded) &&
+		quarantineGuideFetchingRaiseClauseRe.MatchString(normalizedFetchingOffloaded)
 	if !hasFetchingDepthWarning {
-		problems = append(problems, "Fetching Offloaded Payloads section must warn that values deeper than limits.max_nesting_depth are masked with [REDACTED] even when redaction.enabled: false")
+		problems = append(problems, "Fetching Offloaded Payloads section must warn that values deeper than limits.max_nesting_depth are masked with [REDACTED] even when redaction.enabled: false and note that raising limits.max_nesting_depth later cannot restore them")
 	}
 
 	var missingCodes []string
@@ -856,6 +865,20 @@ func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
 				want: "Fetching Offloaded Payloads section must warn",
 			},
 			{
+				name: "fetching_offloaded_payloads_threshold_clause_swapped_key_rejected",
+				mutate: func(s string) string {
+					return strings.Replace(s, "deeper than\n`limits.max_nesting_depth`", "deeper than\n`limits.max_collection_size`", 1)
+				},
+				want: "Fetching Offloaded Payloads section must warn",
+			},
+			{
+				name: "fetching_offloaded_payloads_raise_clause_swapped_key_rejected",
+				mutate: func(s string) string {
+					return strings.Replace(s, "raising `limits.max_nesting_depth` later", "raising `limits.max_collection_size` later", 1)
+				},
+				want: "Fetching Offloaded Payloads section must warn",
+			},
+			{
 				name: "fetching_offloaded_payloads_resets_at_h2_section_boundary",
 				mutate: func(s string) string {
 					const fetchMarker = "### Fetching Offloaded Payloads"
@@ -894,6 +917,45 @@ func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
 					for i, line := range lines {
 						if strings.HasPrefix(strings.TrimSpace(line), "| `NESTING_DEPTH` |") {
 							lines[i] = strings.Replace(line, "`[REDACTED]`", "`placeholder`", 1)
+						}
+					}
+					return strings.Join(lines, "\n")
+				},
+				want: "NESTING_DEPTH row must warn",
+			},
+			{
+				name: "nesting_depth_row_meaning_swapped_key_rejected",
+				mutate: func(s string) string {
+					lines := strings.Split(s, "\n")
+					for i, line := range lines {
+						if strings.HasPrefix(strings.TrimSpace(line), "| `NESTING_DEPTH` |") {
+							lines[i] = strings.Replace(line, "exceeded `limits.max_nesting_depth`", "exceeded `limits.max_collection_size`", 1)
+						}
+					}
+					return strings.Join(lines, "\n")
+				},
+				want: "NESTING_DEPTH row must warn",
+			},
+			{
+				name: "nesting_depth_row_action_swapped_key_rejected",
+				mutate: func(s string) string {
+					lines := strings.Split(s, "\n")
+					for i, line := range lines {
+						if strings.HasPrefix(strings.TrimSpace(line), "| `NESTING_DEPTH` |") {
+							lines[i] = strings.Replace(line, "raise `limits.max_nesting_depth`", "raise `limits.max_collection_size`", 1)
+						}
+					}
+					return strings.Join(lines, "\n")
+				},
+				want: "NESTING_DEPTH row must warn",
+			},
+			{
+				name: "nesting_depth_row_both_keys_swapped_rejected",
+				mutate: func(s string) string {
+					lines := strings.Split(s, "\n")
+					for i, line := range lines {
+						if strings.HasPrefix(strings.TrimSpace(line), "| `NESTING_DEPTH` |") {
+							lines[i] = strings.ReplaceAll(line, "limits.max_nesting_depth", "limits.max_collection_size")
 						}
 					}
 					return strings.Join(lines, "\n")
