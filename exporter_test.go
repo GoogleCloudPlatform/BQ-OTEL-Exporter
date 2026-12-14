@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	stdhttp "net/http"
 	"path/filepath"
@@ -2430,6 +2431,37 @@ func metricInt64SumOrZero(t *testing.T, reader *sdkmetric.ManualReader, name str
 		}
 	}
 	return 0
+}
+
+func metricInt64ByReasonForSignal(
+	t *testing.T, reader *sdkmetric.ManualReader, name, wantSignal string,
+) map[string]int64 {
+	t.Helper()
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	out := make(map[string]int64)
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != name {
+				continue
+			}
+			sum, ok := m.Data.(metricdata.Sum[int64])
+			if !ok {
+				t.Fatalf("%s is %T, want Sum[int64]", name, m.Data)
+			}
+			for _, dp := range sum.DataPoints {
+				sig, hasSig := dp.Attributes.Value(attribute.Key(metadata.AttrSignal))
+				if !hasSig || sig.AsString() != wantSignal {
+					continue
+				}
+				reason, _ := dp.Attributes.Value(attribute.Key(metadata.AttrReason))
+				out[reason.AsString()] += dp.Value
+			}
+		}
+	}
+	return out
 }
 
 func metricInt64ByAttr(t *testing.T, reader *sdkmetric.ManualReader, name, attrKey string) map[string]int64 {
@@ -5720,8 +5752,11 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 				}
 			}
 		}
-		if byReason["row_error"] != 2 {
-			t.Fatalf("quarantine_failed_rows[reason=row_error] = %d, want 2 (all reasons: %v)", byReason["row_error"], byReason)
+		// Expect 3 row_error quarantine failures: 1 from the in-flight push whose
+		// RowError resolved after shutdown detached quarantine, plus 2 from the
+		// direct quarantineRows calls above.
+		if byReason["row_error"] != 3 {
+			t.Fatalf("quarantine_failed_rows[reason=row_error] = %d, want 3 (all reasons: %v)", byReason["row_error"], byReason)
 		}
 		if byReason["serialization"] != 0 {
 			t.Fatalf("quarantine_failed_rows[reason=serialization] = %d, want 0 (all reasons: %v)", byReason["serialization"], byReason)
@@ -5879,6 +5914,309 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 			t.Fatalf("stable quarantine reference appended = %d, want 1", quarantine.appended.Load())
 		}
 	})
+}
+
+type detachedQuarantineResult struct {
+	appendedRows       int
+	quarantineOffloads int32
+	quarantineEncodes  int32
+	quarantineAppended int32
+}
+
+func newDetachedQuarantineExporter(
+	t *testing.T, signal string, set component.TelemetrySettings,
+) (*signalExporter, func(context.Context) error) {
+	t.Helper()
+	big := strings.Repeat("x", 8192)
+	cfg := validConfig()
+	cfg.Write.MaxRowBytes = 4096
+
+	switch signal {
+	case schema.SignalSpans:
+		te, err := newTracesExporter(set, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		enc, err := protoenc.New(schema.SpansTableSchema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		te.enc = enc
+
+		td := newTestTraces(5)
+		spans := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans()
+		spans.At(1).SetEndTimestamp(0)
+		spans.At(2).SetEndTimestamp(0)
+		spans.At(3).SetTraceID(pcommon.TraceID{})
+		spans.At(4).Attributes().PutStr("big", big)
+		return te.signalExporter, func(ctx context.Context) error {
+			return te.pushTraceData(ctx, td)
+		}
+	case schema.SignalLogs:
+		cfg.Limits.MaxAttributeCount = 1
+		le, err := newLogsExporter(set, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		enc, err := protoenc.New(schema.LogsTableSchema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		le.enc = enc
+
+		ld := plog.NewLogs()
+		records := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords()
+		for i := range 4 {
+			r := records.AppendEmpty()
+			r.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000 + uint64(i)*1_000_000))
+			r.Body().SetStr(fmt.Sprintf("log-%d", i))
+		}
+		for _, i := range []int{1, 2} {
+			records.At(i).Attributes().PutStr("k1", "v1")
+			records.At(i).Attributes().PutStr("k2", "v2")
+		}
+		records.At(3).Body().SetStr(big)
+		return le.signalExporter, func(ctx context.Context) error {
+			return le.pushLogData(ctx, ld)
+		}
+	case schema.SignalMetrics:
+		me, err := newMetricsExporter(set, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		enc, err := protoenc.New(schema.MetricsTableSchema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		me.enc = enc
+
+		md := newTestMetrics(4)
+		dps := md.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints()
+		dps.At(1).SetTimestamp(0)
+		dps.At(2).SetTimestamp(0)
+		dps.At(3).Attributes().PutStr("big", big)
+		return me.signalExporter, func(ctx context.Context) error {
+			return me.pushMetricsData(ctx, md)
+		}
+	default:
+		t.Fatalf("unexpected signal %q", signal)
+		return nil, nil
+	}
+}
+
+func runSignalCase(
+	ctx context.Context,
+	se *signalExporter,
+	push func(context.Context) error,
+	qEnc rowEncoder,
+	quarantineEnabled bool,
+) (detachedQuarantineResult, error) {
+	var quarantineOffloads atomic.Int32
+	var quarantineEncodes atomic.Int32
+	var appendedRows atomic.Int32
+
+	se.opts.MaxQuarantinePayloadBytes = 1
+	se.opts.QuarantinePayloadOffloader = func(context.Context, string, []byte) transform.ObjectRef {
+		quarantineOffloads.Add(1)
+		return transform.ObjectRef{}
+	}
+
+	appendEntered := make(chan struct{})
+	releaseAppend := make(chan struct{})
+	se.writer = &syncAppender{
+		appendFn: func(_ context.Context, rows [][]byte) bqi.AppendOutcome {
+			appendedRows.Store(int32(len(rows)))
+			close(appendEntered)
+			<-releaseAppend
+			return bqi.AppendOutcome{
+				RowErrors: []bqi.RowError{{Index: 0, Code: "INVALID_VALUE", Message: "bad row"}},
+			}
+		},
+	}
+
+	var quarantine *syncAppender
+	if quarantineEnabled {
+		se.cfg.Quarantine.Enabled = true
+		se.quarantineEnc = funcRowEncoder(func(row transform.Row) ([]byte, error) {
+			quarantineEncodes.Add(1)
+			return qEnc.Encode(row)
+		})
+		quarantine = &syncAppender{}
+		se.quarantine = quarantine
+	}
+
+	pushDone := make(chan error, 1)
+	go func() {
+		pushDone <- push(ctx)
+	}()
+
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-appendEntered:
+	case <-timer.C:
+		close(releaseAppend)
+		return detachedQuarantineResult{}, errors.New("primary.Append did not start within 5s")
+	}
+
+	shutdownErr := se.shutdown(ctx)
+	close(releaseAppend)
+	if shutdownErr != nil {
+		return detachedQuarantineResult{}, fmt.Errorf("shutdown(): %w", shutdownErr)
+	}
+
+	pushTimer := time.NewTimer(5 * time.Second)
+	defer pushTimer.Stop()
+	select {
+	case err := <-pushDone:
+		if err != nil {
+			return detachedQuarantineResult{}, fmt.Errorf("push(): %w", err)
+		}
+	case <-pushTimer.C:
+		return detachedQuarantineResult{}, errors.New("push() did not finish within 5s after releasing primary.Append")
+	}
+
+	var qAppended int32
+	if quarantine != nil {
+		qAppended = quarantine.appended.Load()
+	}
+	return detachedQuarantineResult{
+		appendedRows:       int(appendedRows.Load()),
+		quarantineOffloads: quarantineOffloads.Load(),
+		quarantineEncodes:  quarantineEncodes.Load(),
+		quarantineAppended: qAppended,
+	}, nil
+}
+
+func TestSignalExporterQuarantineDetachedDuringPrimaryAppend(t *testing.T) {
+	qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name        string
+		signal      string
+		wantReasons map[string]int64
+		wantRows    int64
+	}{
+		{
+			name:   "traces",
+			signal: schema.SignalSpans,
+			wantReasons: map[string]int64{
+				string(transform.ReasonInvalidID):        1,
+				string(transform.ReasonMissingTimestamp): 2,
+				string(transform.ReasonRowBytes):         1,
+				string(transform.ReasonRowError):         1,
+			},
+			wantRows: 5,
+		},
+		{
+			name:   "logs",
+			signal: schema.SignalLogs,
+			wantReasons: map[string]int64{
+				string(transform.ReasonAttributeCount): 2,
+				string(transform.ReasonRowBytes):       1,
+				string(transform.ReasonRowError):       1,
+			},
+			wantRows: 4,
+		},
+		{
+			name:   "metrics",
+			signal: schema.SignalMetrics,
+			wantReasons: map[string]int64{
+				string(transform.ReasonMissingTimestamp): 2,
+				string(transform.ReasonRowBytes):         1,
+				string(transform.ReasonRowError):         1,
+			},
+			wantRows: 4,
+		},
+	} {
+		for _, quarantineEnabled := range []bool{true, false} {
+			mode := "quarantine_disabled"
+			if quarantineEnabled {
+				mode = "quarantine_enabled"
+			}
+			t.Run(tc.name+"_"+mode, func(t *testing.T) {
+				reader := sdkmetric.NewManualReader()
+				mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+				t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+				core, logs := observer.New(zap.WarnLevel)
+				set := component.TelemetrySettings{
+					Logger:        zap.New(core),
+					MeterProvider: mp,
+				}
+
+				se, push := newDetachedQuarantineExporter(t, tc.signal, set)
+				res, err := runSignalCase(t.Context(), se, push, qEnc, quarantineEnabled)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if res.appendedRows != 1 {
+					t.Fatalf("primary appended rows = %d, want 1", res.appendedRows)
+				}
+				if res.quarantineOffloads != 0 {
+					t.Fatalf("QuarantinePayloadOffloader calls = %d, want 0", res.quarantineOffloads)
+				}
+				if res.quarantineEncodes != 0 {
+					t.Fatalf("quarantine encoder calls = %d, want 0", res.quarantineEncodes)
+				}
+				if res.quarantineAppended != 0 {
+					t.Fatalf("quarantine.appended = %d, want 0", res.quarantineAppended)
+				}
+
+				gotRejected := metricInt64ByReasonForSignal(t, reader, "otelcol_exporter_bigquery_rejected_rows", tc.signal)
+				if !maps.Equal(gotRejected, tc.wantReasons) {
+					t.Fatalf("rejected_rows[signal=%s] = %v, want %v", tc.signal, gotRejected, tc.wantReasons)
+				}
+				if totalRejected := metricInt64SumOrZero(t, reader, "otelcol_exporter_bigquery_rejected_rows"); totalRejected != tc.wantRows {
+					t.Fatalf("total rejected_rows = %d, want %d", totalRejected, tc.wantRows)
+				}
+				if got := metricInt64SumOrZero(t, reader, "otelcol_exporter_bigquery_quarantined_rows"); got != 0 {
+					t.Fatalf("quarantined_rows = %d, want 0", got)
+				}
+
+				warned := logs.FilterMessage("quarantine append failed; unacknowledged quarantine rows are dropped").All()
+				if !quarantineEnabled {
+					if got := metricInt64SumOrZero(t, reader, "otelcol_exporter_bigquery_quarantine_failed_rows"); got != 0 {
+						t.Fatalf("quarantine_failed_rows = %d, want 0 when quarantine disabled", got)
+					}
+					if len(warned) != 0 {
+						t.Fatalf("quarantine failure warnings = %d, want 0 when quarantine disabled", len(warned))
+					}
+					return
+				}
+
+				gotFailed := metricInt64ByReasonForSignal(t, reader, "otelcol_exporter_bigquery_quarantine_failed_rows", tc.signal)
+				if !maps.Equal(gotFailed, tc.wantReasons) {
+					t.Fatalf("quarantine_failed_rows[signal=%s] = %v, want %v", tc.signal, gotFailed, tc.wantReasons)
+				}
+				if totalFailed := metricInt64SumOrZero(t, reader, "otelcol_exporter_bigquery_quarantine_failed_rows"); totalFailed != tc.wantRows {
+					t.Fatalf("total quarantine_failed_rows = %d, want %d", totalFailed, tc.wantRows)
+				}
+				if len(warned) != 1 {
+					t.Fatalf("quarantine failure warnings = %d, want 1", len(warned))
+				}
+				fields := warned[0].ContextMap()
+				if fields["destination"] != quarantineTableID || fields["rows"] != tc.wantRows ||
+					fields["acknowledged"] != int64(0) || fields["row_errors"] != int64(0) ||
+					fields["error_code"] != bqi.LabelShutdown || fields["class"] != bqi.Retryable.String() {
+					t.Fatalf("warning fields = %v, want destination=%s rows=%d acknowledged=0 row_errors=0 error_code=%s class=%s",
+						fields, quarantineTableID, tc.wantRows, bqi.LabelShutdown, bqi.Retryable.String())
+				}
+				var gotReasons []string
+				if rawReasons, ok := fields["reasons"].([]any); ok {
+					for _, r := range rawReasons {
+						s, _ := r.(string)
+						gotReasons = append(gotReasons, s)
+					}
+				}
+				if wantReasons := slices.Sorted(maps.Keys(tc.wantReasons)); !slices.Equal(gotReasons, wantReasons) {
+					t.Fatalf("warning reasons = %v, want %v", gotReasons, wantReasons)
+				}
+			})
+		}
+	}
 }
 
 type funcRowEncoder func(transform.Row) ([]byte, error)
