@@ -173,12 +173,12 @@ For crash-replay durability, enable the `file_storage` extension:
 - **Helm (multi-replica / HPA `StatefulSet`)**: Set `persistentQueue.enabled: true`. Fresh installs render a `StatefulSet` paired with a dedicated headless Service `<release>-headless` (`clusterIP: None`, labeled `app.kubernetes.io/component: headless`) as `spec.serviceName`, with per-pod `volumeClaimTemplates` (`ReadWriteOnce` per pod ordinal) so replicas never contend on a shared claim or bbolt lock.
   - **Upgrading existing `v0.1.0`/`v0.2.0` StatefulSet releases (`spec.serviceName` is immutable)**:
     1. *In-place upgrade*: Live `helm upgrade`—including Flux `HelmRelease` (`helm-controller`), which performs live Helm upgrades so pinning `persistentQueue.serviceName` is optional—preserves an existing StatefulSet's `spec.serviceName` (for example `<release>`) automatically via `lookup`, omitting the duplicate headless Service when `serviceName` equals `<release>`.
-       - **Important for offline `helm template` pipelines (standard Argo CD, Kustomize)**: `helm template` does not query the cluster, so `lookup` returns empty and an unpinned upgrade renders `spec.serviceName: <release>-headless`, which Kubernetes rejects on the existing StatefulSet's immutable `spec.serviceName`. Pin `persistentQueue.serviceName` explicitly in your values file (or pass `--set persistentQueue.serviceName=<release>`). Explicit `persistentQueue.serviceName` values distinct from `<release>` create a dedicated headless Service and are validated as DNS-1035 labels (starting with a lowercase letter). Leaving `persistentQueue.serviceName` empty on a digit-leading release (such as `1-prod`) skips that explicit-name check and still renders a `<release>-headless` Service (for example `1-prod-headless`); pin `persistentQueue.serviceName: <release>` to keep upgrading an existing digit-leading DNS-1123 release without creating a new headless Service, or set an explicit DNS-1035 name for a new headless Service:
+       - **Important for offline `helm template` pipelines (standard Argo CD, Kustomize)**: `helm template` does not query the cluster, so `lookup` returns empty and an unpinned upgrade renders `spec.serviceName: <release>-headless`, which Kubernetes rejects on the existing StatefulSet's immutable `spec.serviceName`. Pin `persistentQueue.serviceName` explicitly in your values file (or pass `--set-string persistentQueue.serviceName=<release>` so numeric or scientific-notation release names such as `123` or `1e3` remain strings). Explicit `persistentQueue.serviceName` values distinct from `<release>` create a dedicated headless Service and are validated as DNS-1035 labels (starting with a lowercase letter). Leaving `persistentQueue.serviceName` empty on a digit-leading release (such as `1-prod`) or a release name longer than 54 characters fails fresh installs and offline `helm template` renders because `<release>-headless` is not a valid DNS-1035 Service name (1-63 characters starting with a lowercase letter), while live `helm upgrade` still preserves an existing StatefulSet's `spec.serviceName` via `lookup`: for offline upgrades of an existing digit-leading DNS-1123 release, pin `persistentQueue.serviceName: "<release>"` without creating a new headless Service; for fresh installs or a new dedicated headless Service, set an explicit DNS-1035 `persistentQueue.serviceName` (or use a lowercase-letter-starting release name of at most 54 characters):
 
          ```yaml
          persistentQueue:
            enabled: true
-           serviceName: <release> # match the existing StatefulSet's spec.serviceName
+           serviceName: "<release>" # match the existing StatefulSet's spec.serviceName
          ```
 
     2. *Optional one-time cutover to `<release>-headless`*: Delete only the StatefulSet controller object without stopping pods or deleting PVCs, then upgrade with `persistentQueue.serviceName: ""`:
@@ -196,12 +196,12 @@ For crash-replay durability, enable the `file_storage` extension:
       apiVersion: monitoring.coreos.com/v1
       kind: ServiceMonitor
       metadata:
-        name: <release>
+        name: "<release>"
       spec:
         selector:
           matchLabels:
             app.kubernetes.io/name: bigquery-otel-collector
-            app.kubernetes.io/instance: <release>
+            app.kubernetes.io/instance: "<release>"
             app.kubernetes.io/component: collector
         endpoints:
           - port: metrics

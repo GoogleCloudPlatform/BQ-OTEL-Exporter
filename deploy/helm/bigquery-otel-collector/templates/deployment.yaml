@@ -137,7 +137,7 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: {{ .Release.Name }}-config
+            name: {{ printf "%s-config" .Release.Name | quote }}
         {{- if and $persistence.enabled (not $persistentQueue.enabled) }}
         - name: file-storage
           persistentVolumeClaim:

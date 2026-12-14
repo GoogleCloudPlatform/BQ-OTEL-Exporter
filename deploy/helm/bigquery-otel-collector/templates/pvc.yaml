@@ -37,7 +37,7 @@
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: {{ .Release.Name }}-queue
+  name: {{ printf "%s-queue" .Release.Name | quote }}
   namespace: {{ .Release.Namespace | quote }}
   labels:
     app.kubernetes.io/name: bigquery-otel-collector
