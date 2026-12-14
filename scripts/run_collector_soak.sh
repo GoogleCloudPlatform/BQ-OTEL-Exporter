@@ -66,8 +66,8 @@ if [[ "${SOAK_VERIFY_THRESHOLDS}" == "1" ]]; then
     exit 2
   fi
   # Unset or empty SOAK_EXPECTED_SIGNALS falls back to SOAK_SIGNALS below.
-  # When non-empty, skip blank comma-separated segments (e.g. "a,,b" or
-  # ",logs,,") and fail only on duplicates or when no usable signals remain.
+  # When non-empty, skip blank comma-separated segments (e.g. ",logs,," or
+  # "traces,,logs"); config parsing fails only on duplicates or zero signals.
   if [[ -n "${SOAK_EXPECTED_SIGNALS:-}" ]]; then
     python3 - "${SOAK_EXPECTED_SIGNALS}" <<'PY'
 import sys

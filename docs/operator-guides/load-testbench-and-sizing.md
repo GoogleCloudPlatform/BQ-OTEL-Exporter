@@ -184,8 +184,10 @@ binary). When `SOAK_VERIFY_THRESHOLDS=1` (with `SOAK_JSON_OUT` set), it
 delegates report verification to `./scripts/check_soak_thresholds.sh`: an unset
 or empty `SOAK_EXPECTED_SIGNALS` falls back to `SOAK_SIGNALS`, and when
 non-empty, both scripts skip individual blank comma-separated entries (so
-`a,,b` or `,logs,,` passes) and fail closed only on duplicate trimmed entries or
-when no usable signals remain. Prebuilt `access-logs` worker slots use a 12-record pod/status cycle
+`,logs,,` or `traces,,logs` passes config validation) and fail config parsing
+(`exit 2`) only on duplicate trimmed entries or when no usable signals remain;
+after the soak finishes, each remaining listed signal must still appear in the
+report's `results` (otherwise `check_soak_thresholds.sh` exits `1`). Prebuilt `access-logs` worker slots use a 12-record pod/status cycle
 (`lcm(4 pods, 6 statuses) = 12` so small batch sizes down to `-batch-size=1`
 emit `503`/`ERROR` records and all 3 pod services), canonical `seq % 12`
 epoch restamping (preserving `(service_name, severity_number)` sequence alignment
