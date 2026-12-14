@@ -9744,6 +9744,52 @@ func TestAppendRowsMixedCaseWriterDescriptorAndRequiredValues(t *testing.T) {
 		}
 	})
 
+	// Proto2 groups on an unregistered stream must still be traversed so
+	// case-twin fields inside the group fail validation.
+	t.Run("unregistered_table_group_duplicate_case_twins_in_writer", func(t *testing.T) {
+		groupDupDP := &descriptorpb.DescriptorProto{
+			Name: proto.String("GroupTwinWriter"),
+			NestedType: []*descriptorpb.DescriptorProto{
+				{
+					Name: proto.String("Foo"),
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{
+							Name:   proto.String("A"),
+							Number: proto.Int32(2),
+							Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+							Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						},
+						{
+							Name:   proto.String("a"),
+							Number: proto.Int32(3),
+							Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+							Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						},
+					},
+				},
+			},
+			Field: []*descriptorpb.FieldDescriptorProto{
+				{
+					Name:     proto.String("foo"),
+					Number:   proto.Int32(1),
+					Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+					Type:     descriptorpb.FieldDescriptorProto_TYPE_GROUP.Enum(),
+					TypeName: proto.String(".GroupTwinWriter.Foo"),
+				},
+			},
+		}
+		st := openAppendStream(t, srv)
+		const unregStream = "projects/proj/datasets/ds/tables/unregistered_group_dup_tbl/streams/_default"
+		r := appendProtoRows(t, st, unregStream, groupDupDP, []byte{})
+		if r.GetError() == nil || codes.Code(r.GetError().GetCode()) != codes.InvalidArgument {
+			t.Errorf("AppendRows(unregistered_group_dup_tbl) error = %v, want InvalidArgument", r.GetError())
+			return
+		}
+		if !strings.Contains(r.GetError().GetMessage(), "case-insensitive") {
+			t.Errorf("AppendRows(unregistered_group_dup_tbl) message = %q, want substring %q", r.GetError().GetMessage(), "case-insensitive")
+		}
+	})
+
 	// Appending to a registered table with case-twin fields inside an
 	// optional nested RECORD omitted by the writer must still fail.
 	t.Run("unreferenced_optional_nested_record_case_twins_in_table_schema", func(t *testing.T) {
@@ -10153,5 +10199,561 @@ func TestAppendRowsUniqueTrackingUnexpectedFieldTypes(t *testing.T) {
 				t.Errorf("UniqueAckedRowsForTable(%s) = %d, want %d", tc.table, got, tc.wantUnique)
 			}
 		})
+	}
+}
+
+func TestDecodeProtoRowAndAppendMapAndGroupFields(t *testing.T) {
+	mapRowDP := &descriptorpb.DescriptorProto{
+		Name: proto.String("Row"),
+		NestedType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("TimeUnixNanoEntry"),
+				Options: &descriptorpb.MessageOptions{
+					MapEntry: proto.Bool(true),
+				},
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:   proto.String("key"),
+						Number: proto.Int32(1),
+						Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+					},
+					{
+						Name:   proto.String("value"),
+						Number: proto.Int32(2),
+						Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:   descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(),
+					},
+				},
+			},
+		},
+		Field: []*descriptorpb.FieldDescriptorProto{
+			{
+				Name:     proto.String("time_unix_nano"),
+				Number:   proto.Int32(1),
+				Label:    descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(),
+				Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+				TypeName: proto.String(".Row.TimeUnixNanoEntry"),
+			},
+		},
+	}
+	// Wire bytes for {time_unix_nano: {"t": 1}}:
+	// tag 1 (len-delim), len 5, entry {key="t", value=1}.
+	mapRowBytes := []byte{0x0a, 0x05, 0x0a, 0x01, 0x74, 0x10, 0x01}
+
+	t.Run("decode_populated_string_int64_map", func(t *testing.T) {
+		md, err := descriptorFromProto(mapRowDP)
+		if err != nil {
+			t.Fatalf("descriptorFromProto(Row) err = %v, want nil", err)
+		}
+		got, err := DecodeProtoRow(md, mapRowBytes)
+		if err != nil {
+			t.Fatalf("DecodeProtoRow(Row) err = %v, want nil", err)
+		}
+		entries, ok := got["time_unix_nano"].(map[string]any)
+		if !ok {
+			t.Fatalf("got[time_unix_nano] type = %T, want map[string]any", got["time_unix_nano"])
+		}
+		if entries["t"] != int64(1) {
+			t.Errorf("entries[t] = %v (%T), want int64(1)", entries["t"], entries["t"])
+		}
+	})
+
+	t.Run("decode_populated_int64_message_map_and_clone", func(t *testing.T) {
+		intMapDP := &descriptorpb.DescriptorProto{
+			Name: proto.String("IntMapRow"),
+			NestedType: []*descriptorpb.DescriptorProto{
+				{
+					Name: proto.String("Item"),
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{
+							Name:   proto.String("label"),
+							Number: proto.Int32(1),
+							Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+							Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						},
+					},
+				},
+				{
+					Name: proto.String("ItemsEntry"),
+					Options: &descriptorpb.MessageOptions{
+						MapEntry: proto.Bool(true),
+					},
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{
+							Name:   proto.String("key"),
+							Number: proto.Int32(1),
+							Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+							Type:   descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(),
+						},
+						{
+							Name:     proto.String("value"),
+							Number:   proto.Int32(2),
+							Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+							Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+							TypeName: proto.String(".IntMapRow.Item"),
+						},
+					},
+				},
+			},
+			Field: []*descriptorpb.FieldDescriptorProto{
+				{
+					Name:     proto.String("items"),
+					Number:   proto.Int32(1),
+					Label:    descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(),
+					Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+					TypeName: proto.String(".IntMapRow.ItemsEntry"),
+				},
+			},
+		}
+		md, err := descriptorFromProto(intMapDP)
+		if err != nil {
+			t.Fatalf("descriptorFromProto(IntMapRow) err = %v, want nil", err)
+		}
+		msg := dynamicpb.NewMessage(md)
+		itemsFD := md.Fields().ByName("items")
+		valMsg := msg.Mutable(itemsFD).Map().Mutable(protoreflect.ValueOfInt64(7).MapKey()).Message()
+		valMsg.Set(valMsg.Descriptor().Fields().ByName("label"), protoreflect.ValueOfString("ok"))
+		raw, err := proto.Marshal(msg)
+		if err != nil {
+			t.Fatalf("proto.Marshal(IntMapRow) err = %v, want nil", err)
+		}
+
+		got, err := DecodeProtoRow(md, raw)
+		if err != nil {
+			t.Fatalf("DecodeProtoRow(IntMapRow) err = %v, want nil", err)
+		}
+		cloned := cloneMap(got)
+		gotItems, ok := cloned["items"].(map[any]any)
+		if !ok {
+			t.Fatalf("cloned[items] type = %T, want map[any]any", cloned["items"])
+		}
+		gotItem, ok := gotItems[int64(7)].(map[string]any)
+		if !ok {
+			t.Fatalf("gotItems[7] type = %T, want map[string]any", gotItems[int64(7)])
+		}
+		if gotItem["label"] != "ok" {
+			t.Errorf("gotItem[label] = %v, want %q", gotItem["label"], "ok")
+		}
+		// Mutating the clone must not mutate the original decoded map.
+		gotItem["label"] = "mutated"
+		origItems := got["items"].(map[any]any)
+		if origLabel := origItems[int64(7)].(map[string]any)["label"]; origLabel != "ok" {
+			t.Errorf("original label = %v after clone mutation, want %q", origLabel, "ok")
+		}
+	})
+
+	t.Run("append_unregistered_table_populated_map_row", func(t *testing.T) {
+		srv := NewServer(t)
+		st := openAppendStream(t, srv)
+		const unregStream = "projects/proj/datasets/ds/tables/unregistered_map_tbl/streams/_default"
+		r := appendProtoRows(t, st, unregStream, mapRowDP, mapRowBytes)
+		if r.GetError() != nil {
+			t.Fatalf("AppendRows(unregistered_map_tbl) error = %v, want nil", r.GetError())
+		}
+		rows := srv.Rows("unregistered_map_tbl")
+		if len(rows) != 1 {
+			t.Fatalf("len(Rows) = %d, want 1", len(rows))
+		}
+		entries, ok := rows[0]["time_unix_nano"].(map[string]any)
+		if !ok {
+			t.Fatalf("rows[0][time_unix_nano] type = %T, want map[string]any", rows[0]["time_unix_nano"])
+		}
+		if entries["t"] != int64(1) {
+			t.Errorf("entries[t] = %v (%T), want int64(1)", entries["t"], entries["t"])
+		}
+	})
+
+	t.Run("reject_map_writer_against_registered_struct_table", func(t *testing.T) {
+		srv := NewServer(t)
+		tblSchema := &storagepb.TableSchema{
+			Fields: []*storagepb.TableFieldSchema{
+				{
+					Name: "time_unix_nano",
+					Type: storagepb.TableFieldSchema_STRUCT,
+					Mode: storagepb.TableFieldSchema_NULLABLE,
+					Fields: []*storagepb.TableFieldSchema{
+						{Name: "key", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+						{Name: "value", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+					},
+				},
+			},
+		}
+		if err := srv.SeedTable("proj", "ds", "map_vs_struct_tbl", tblSchema); err != nil {
+			t.Fatalf("SeedTable(map_vs_struct_tbl) err = %v, want nil", err)
+		}
+		st := openAppendStream(t, srv)
+		const streamPath = "projects/proj/datasets/ds/tables/map_vs_struct_tbl/streams/_default"
+		r := appendProtoRows(t, st, streamPath, mapRowDP, mapRowBytes)
+		if r.GetError() == nil || codes.Code(r.GetError().GetCode()) != codes.InvalidArgument {
+			t.Errorf("AppendRows(map_vs_struct_tbl) error = %v, want InvalidArgument", r.GetError())
+			return
+		}
+		if !strings.Contains(r.GetError().GetMessage(), "map=true") {
+			t.Errorf("AppendRows(map_vs_struct_tbl) message = %q, want substring %q", r.GetError().GetMessage(), "map=true")
+		}
+	})
+
+	t.Run("decode_and_append_populated_proto2_groups", func(t *testing.T) {
+		groupDP := &descriptorpb.DescriptorProto{
+			Name: proto.String("GroupRow"),
+			NestedType: []*descriptorpb.DescriptorProto{
+				{
+					Name: proto.String("Foo"),
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{
+							Name:   proto.String("val"),
+							Number: proto.Int32(2),
+							Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+							Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						},
+					},
+				},
+				{
+					Name: proto.String("Items"),
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{
+							Name:   proto.String("id"),
+							Number: proto.Int32(4),
+							Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+							Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						},
+					},
+				},
+			},
+			Field: []*descriptorpb.FieldDescriptorProto{
+				{
+					Name:     proto.String("foo"),
+					Number:   proto.Int32(1),
+					Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+					Type:     descriptorpb.FieldDescriptorProto_TYPE_GROUP.Enum(),
+					TypeName: proto.String(".GroupRow.Foo"),
+				},
+				{
+					Name:     proto.String("items"),
+					Number:   proto.Int32(3),
+					Label:    descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(),
+					Type:     descriptorpb.FieldDescriptorProto_TYPE_GROUP.Enum(),
+					TypeName: proto.String(".GroupRow.Items"),
+				},
+			},
+		}
+		// Wire bytes for foo { val: "x" } + items { id: "y" }:
+		// 0b 12 01 78 0c (start group 1, field 2="x", end group 1)
+		// 1b 22 01 79 1c (start group 3, field 4="y", end group 3)
+		raw := []byte{0x0b, 0x12, 0x01, 0x78, 0x0c, 0x1b, 0x22, 0x01, 0x79, 0x1c}
+
+		md, err := descriptorFromProto(groupDP)
+		if err != nil {
+			t.Fatalf("descriptorFromProto(GroupRow) err = %v, want nil", err)
+		}
+		decoded, err := DecodeProtoRow(md, raw)
+		if err != nil {
+			t.Fatalf("DecodeProtoRow(GroupRow) err = %v, want nil", err)
+		}
+		fooMap, ok := decoded["foo"].(map[string]any)
+		if !ok {
+			t.Fatalf("decoded[foo] type = %T, want map[string]any", decoded["foo"])
+		}
+		if fooMap["val"] != "x" {
+			t.Errorf("fooMap[val] = %v, want %q", fooMap["val"], "x")
+		}
+		itemsSlice, ok := decoded["items"].([]map[string]any)
+		if !ok {
+			t.Fatalf("decoded[items] type = %T, want []map[string]any", decoded["items"])
+		}
+		if len(itemsSlice) != 1 || itemsSlice[0]["id"] != "y" {
+			t.Errorf("decoded[items] = %v, want [{id: y}]", itemsSlice)
+		}
+
+		srv := NewServer(t)
+		st := openAppendStream(t, srv)
+		const unregStream = "projects/proj/datasets/ds/tables/unregistered_group_row/streams/_default"
+		r := appendProtoRows(t, st, unregStream, groupDP, raw)
+		if r.GetError() != nil {
+			t.Fatalf("AppendRows(unregistered_group_row) error = %v, want nil", r.GetError())
+		}
+		rows := srv.Rows("unregistered_group_row")
+		if len(rows) != 1 {
+			t.Fatalf("len(Rows) = %d, want 1", len(rows))
+		}
+		if gotFoo, ok := rows[0]["foo"].(map[string]any); !ok || gotFoo["val"] != "x" {
+			t.Errorf("rows[0][foo] = %v (%T), want map[string]any{val: x}", rows[0]["foo"], rows[0]["foo"])
+		}
+	})
+}
+
+func TestLookupSequenceKeyFieldsDiscriminatorGuards(t *testing.T) {
+	encodeRows := func(t *testing.T, tblSchema *storagepb.TableSchema, rows []transform.Row) (protoreflect.MessageDescriptor, [][]byte, []protoreflect.Message) {
+		t.Helper()
+		enc, err := protoenc.New(tblSchema)
+		if err != nil {
+			t.Fatalf("protoenc.New err = %v, want nil", err)
+		}
+		md, err := descriptorFromProto(enc.Descriptor())
+		if err != nil {
+			t.Fatalf("descriptorFromProto err = %v, want nil", err)
+		}
+		raws := make([][]byte, len(rows))
+		msgs := make([]protoreflect.Message, len(rows))
+		for i, row := range rows {
+			b, err := enc.Encode(row)
+			if err != nil {
+				t.Fatalf("enc.Encode(row %d) err = %v, want nil", i, err)
+			}
+			m, err := unmarshalRow(md, b)
+			if err != nil {
+				t.Fatalf("unmarshalRow(row %d) err = %v, want nil", i, err)
+			}
+			raws[i] = b
+			msgs[i] = m
+		}
+		return md, raws, msgs
+	}
+
+	t.Run("bad_metric_disc_isolates_int64_metric_name", func(t *testing.T) {
+		tblSchema := &storagepb.TableSchema{
+			Fields: []*storagepb.TableFieldSchema{
+				{Name: "Time_Unix_Nano", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "Log_Name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "Insert_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "Metric_Name", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+			},
+		}
+		md, raws, msgs := encodeRows(t, tblSchema, []transform.Row{
+			{"Time_Unix_Nano": int64(1000), "Log_Name": "app", "Insert_Id": "id-1", "Metric_Name": int64(1)},
+			{"Time_Unix_Nano": int64(1000), "Log_Name": "app", "Insert_Id": "id-1", "Metric_Name": int64(2)},
+		})
+		fds := lookupSequenceKeyFields(md)
+		if !fds.badMetricDisc || fds.badSpanDisc {
+			t.Fatalf("flags = (badMetricDisc=%v, badSpanDisc=%v), want (true, false)", fds.badMetricDisc, fds.badSpanDisc)
+		}
+		if isLogRowDescriptor(fds) {
+			t.Fatal("isLogRowDescriptor(fds) = true, want false when badMetricDisc is set")
+		}
+		ignore := ingestionTimestampFieldNumbers(md)
+		h0 := hashDedupIdentityWithFallback(msgs[0], fds, raws[0], ignore)
+		h1 := hashDedupIdentityWithFallback(msgs[1], fds, raws[1], ignore)
+		if h0 == h1 {
+			t.Fatal("hashDedupIdentityWithFallback collapsed rows differing in int64 Metric_Name")
+		}
+
+		// Clearing only badMetricDisc shows the flag alone blocks log
+		// misclassification after Metric_Name is nulled out.
+		mutated := fds
+		mutated.badMetricDisc = false
+		if !isLogRowDescriptor(mutated) {
+			t.Fatal("isLogRowDescriptor(mutated) = false, want true with badMetricDisc cleared")
+		}
+		mh0 := hashDedupIdentityWithFallback(msgs[0], mutated, raws[0], ignore)
+		mh1 := hashDedupIdentityWithFallback(msgs[1], mutated, raws[1], ignore)
+		if mh0 != mh1 {
+			t.Fatalf("mutated hashes differ (%x != %x), want log misclassification collapse", mh0, mh1)
+		}
+	})
+
+	t.Run("bad_metric_disc_isolates_int64_point_fingerprint", func(t *testing.T) {
+		tblSchema := &storagepb.TableSchema{
+			Fields: []*storagepb.TableFieldSchema{
+				{Name: "Time_Unix_Nano", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "Log_Name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "Insert_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "Point_Fingerprint", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+			},
+		}
+		md, raws, msgs := encodeRows(t, tblSchema, []transform.Row{
+			{"Time_Unix_Nano": int64(1000), "Log_Name": "app", "Insert_Id": "id-1", "Point_Fingerprint": int64(1)},
+			{"Time_Unix_Nano": int64(1000), "Log_Name": "app", "Insert_Id": "id-1", "Point_Fingerprint": int64(2)},
+		})
+		fds := lookupSequenceKeyFields(md)
+		if !fds.badMetricDisc || fds.badSpanDisc {
+			t.Fatalf("flags = (badMetricDisc=%v, badSpanDisc=%v), want (true, false)", fds.badMetricDisc, fds.badSpanDisc)
+		}
+		if isLogRowDescriptor(fds) {
+			t.Fatal("isLogRowDescriptor(fds) = true, want false when badMetricDisc is set")
+		}
+		ignore := ingestionTimestampFieldNumbers(md)
+		h0 := hashDedupIdentityWithFallback(msgs[0], fds, raws[0], ignore)
+		h1 := hashDedupIdentityWithFallback(msgs[1], fds, raws[1], ignore)
+		if h0 == h1 {
+			t.Fatal("hashDedupIdentityWithFallback collapsed rows differing in int64 Point_Fingerprint")
+		}
+
+		mutated := fds
+		mutated.badMetricDisc = false
+		if !isLogRowDescriptor(mutated) {
+			t.Fatal("isLogRowDescriptor(mutated) = false, want true with badMetricDisc cleared")
+		}
+		mh0 := hashDedupIdentityWithFallback(msgs[0], mutated, raws[0], ignore)
+		mh1 := hashDedupIdentityWithFallback(msgs[1], mutated, raws[1], ignore)
+		if mh0 != mh1 {
+			t.Fatalf("mutated hashes differ (%x != %x), want log misclassification collapse", mh0, mh1)
+		}
+	})
+
+	t.Run("bad_span_disc_isolates_string_start_time_unix_nano", func(t *testing.T) {
+		tblSchema := &storagepb.TableSchema{
+			Fields: []*storagepb.TableFieldSchema{
+				{Name: "Time_Unix_Nano", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "Log_Name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "Insert_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "Start_Time_Unix_Nano", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+			},
+		}
+		md, raws, msgs := encodeRows(t, tblSchema, []transform.Row{
+			{"Time_Unix_Nano": int64(1000), "Log_Name": "app", "Insert_Id": "id-1", "Start_Time_Unix_Nano": "1000"},
+			{"Time_Unix_Nano": int64(1000), "Log_Name": "app", "Insert_Id": "id-1", "Start_Time_Unix_Nano": "2000"},
+		})
+		fds := lookupSequenceKeyFields(md)
+		if !fds.badSpanDisc || fds.badMetricDisc {
+			t.Fatalf("flags = (badMetricDisc=%v, badSpanDisc=%v), want (false, true)", fds.badMetricDisc, fds.badSpanDisc)
+		}
+		if isLogRowDescriptor(fds) {
+			t.Fatal("isLogRowDescriptor(fds) = true, want false when badSpanDisc is set")
+		}
+		ignore := ingestionTimestampFieldNumbers(md)
+		h0 := hashDedupIdentityWithFallback(msgs[0], fds, raws[0], ignore)
+		h1 := hashDedupIdentityWithFallback(msgs[1], fds, raws[1], ignore)
+		if h0 == h1 {
+			t.Fatal("hashDedupIdentityWithFallback collapsed rows differing in string Start_Time_Unix_Nano")
+		}
+
+		// Clearing only badSpanDisc shows the flag alone blocks log
+		// misclassification after Start_Time_Unix_Nano is nulled out.
+		mutated := fds
+		mutated.badSpanDisc = false
+		if !isLogRowDescriptor(mutated) {
+			t.Fatal("isLogRowDescriptor(mutated) = false, want true with badSpanDisc cleared")
+		}
+		mh0 := hashDedupIdentityWithFallback(msgs[0], mutated, raws[0], ignore)
+		mh1 := hashDedupIdentityWithFallback(msgs[1], mutated, raws[1], ignore)
+		if mh0 != mh1 {
+			t.Fatalf("mutated hashes differ (%x != %x), want log misclassification collapse", mh0, mh1)
+		}
+	})
+
+	t.Run("bad_metric_disc_blocks_span_classification", func(t *testing.T) {
+		tblSchema := &storagepb.TableSchema{
+			Fields: []*storagepb.TableFieldSchema{
+				{Name: "Start_Time_Unix_Nano", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_REQUIRED},
+				{Name: "Trace_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+				{Name: "Span_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+				{Name: "Service_Name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "Name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+				{Name: "Metric_Name", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+			},
+		}
+		stNano, ok := generatedSeqTimeNano(0)
+		if !ok {
+			t.Fatal("generatedSeqTimeNano(0) = false, want true")
+		}
+		traceID := fmt.Sprintf("%016x%016x", uint64(0x0102030405060708^1), uint64(1))
+		spanID := fmt.Sprintf("%016x", uint64(1<<4))
+		md, raws, msgs := encodeRows(t, tblSchema, []transform.Row{
+			{
+				"Start_Time_Unix_Nano": stNano,
+				"Trace_Id":             traceID,
+				"Span_Id":              spanID,
+				"Service_Name":         generatedFrameworkServiceNames[0],
+				"Name":                 generatedSpanName(0, 0),
+				"Metric_Name":          int64(1),
+			},
+			{
+				"Start_Time_Unix_Nano": stNano,
+				"Trace_Id":             traceID,
+				"Span_Id":              spanID,
+				"Service_Name":         generatedFrameworkServiceNames[0],
+				"Name":                 generatedSpanName(0, 0),
+				"Metric_Name":          int64(2),
+			},
+		})
+		fds := lookupSequenceKeyFields(md)
+		if !fds.badMetricDisc {
+			t.Fatal("badMetricDisc = false, want true")
+		}
+		if sk := extractGeneratedSequenceKey(msgs[0], fds); sk.ok {
+			t.Fatalf("extractGeneratedSequenceKey(fds) = %+v, want ok=false", sk)
+		}
+		ignore := ingestionTimestampFieldNumbers(md)
+		h0 := hashDedupIdentityWithFallback(msgs[0], fds, raws[0], ignore)
+		h1 := hashDedupIdentityWithFallback(msgs[1], fds, raws[1], ignore)
+		if h0 == h1 {
+			t.Fatal("hashDedupIdentityWithFallback collapsed span-like rows differing in int64 Metric_Name")
+		}
+
+		mutated := fds
+		mutated.badMetricDisc = false
+		if sk := extractGeneratedSequenceKey(msgs[0], mutated); !sk.ok || sk.domain != seqDomainSpan {
+			t.Fatalf("extractGeneratedSequenceKey(mutated) = %+v, want seqDomainSpan ok=true", sk)
+		}
+	})
+}
+
+func TestAppendRowsUniqueTrackingGeneratedSpanRepeatedStartTime(t *testing.T) {
+	srv := NewServer(t)
+	srv.SetTrackUniqueAcked(true)
+
+	mixedSpanSchema := &storagepb.TableSchema{
+		Fields: []*storagepb.TableFieldSchema{
+			{Name: "Start_Time", Type: storagepb.TableFieldSchema_TIMESTAMP, Mode: storagepb.TableFieldSchema_REPEATED},
+			{Name: "Start_Time_Unix_Nano", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_REQUIRED},
+			{Name: "Trace_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+			{Name: "Span_Id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+			{Name: "Service_Name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+			{Name: "Name", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+		},
+	}
+	if err := srv.SeedTable("proj", "ds", "rep_start_time_gen_spans", mixedSpanSchema); err != nil {
+		t.Fatalf("SeedTable(rep_start_time_gen_spans) err = %v, want nil", err)
+	}
+	enc, err := protoenc.New(mixedSpanSchema)
+	if err != nil {
+		t.Fatalf("protoenc.New(mixedSpanSchema) err = %v, want nil", err)
+	}
+	stNano, ok := generatedSeqTimeNano(0)
+	if !ok {
+		t.Fatal("generatedSeqTimeNano(0) = false, want true")
+	}
+	traceID := fmt.Sprintf("%016x%016x", uint64(0x0102030405060708^1), uint64(1))
+	spanID := fmt.Sprintf("%016x", uint64(1<<4))
+	makeRow := func(startMicro int64) []byte {
+		b, err := enc.Encode(transform.Row{
+			"Start_Time":           []int64{startMicro},
+			"Start_Time_Unix_Nano": stNano,
+			"Trace_Id":             traceID,
+			"Span_Id":              spanID,
+			"Service_Name":         generatedFrameworkServiceNames[0],
+			"Name":                 generatedSpanName(0, 0),
+		})
+		if err != nil {
+			t.Fatalf("enc.Encode(span) err = %v, want nil", err)
+		}
+		return b
+	}
+
+	row1 := makeRow(stNano / 1000)
+	row2 := makeRow(stNano/1000 + 1000)
+	const streamName = "projects/proj/datasets/ds/tables/rep_start_time_gen_spans/streams/_default"
+	st := openAppendStream(t, srv)
+	if r := appendProtoRows(t, st, streamName, enc.Descriptor(), row1); r.GetError() != nil {
+		t.Fatalf("AppendRows(row1) error = %v, want nil", r.GetError())
+	}
+	if r := appendProtoRows(t, st, streamName, nil, row2); r.GetError() != nil {
+		t.Fatalf("AppendRows(row2) error = %v, want nil", r.GetError())
+	}
+	if r := appendProtoRows(t, st, streamName, nil, row1); r.GetError() != nil {
+		t.Fatalf("AppendRows(replay row1) error = %v, want nil", r.GetError())
+	}
+
+	qual := CanonicalTableKey("proj", "ds", "rep_start_time_gen_spans")
+	if got := srv.AckedRowsForTable(qual); got != 3 {
+		t.Errorf("AckedRowsForTable() = %d, want 3", got)
+	}
+	if got := srv.UniqueAckedRowsForTable(qual); got != 2 {
+		t.Errorf("UniqueAckedRowsForTable() = %d, want 2", got)
+	}
+	tier1, tier2 := srv.UniqueAckedTierCountsForTable(qual)
+	if tier1 != 0 || tier2 != 2 {
+		t.Errorf("UniqueAckedTierCountsForTable() = (%d, %d), want (0, 2)", tier1, tier2)
 	}
 }
