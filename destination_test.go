@@ -4507,6 +4507,9 @@ func mixedCaseSpansBigQuerySchema(t *testing.T) bq.Schema {
 	return bqs
 }
 
+// TestPrepareDestinationMixedCaseCompleteTableNoOp pins exporter no-op behavior
+// against a complete mixed-case table. REST schema case folding in bqfake is
+// covered separately by TestRESTTableUpdateASCIICaseFolding.
 func TestPrepareDestinationMixedCaseCompleteTableNoOp(t *testing.T) {
 	mixedSchema := mixedCaseSpansBigQuerySchema(t)
 
@@ -4574,6 +4577,10 @@ func TestPrepareDestinationMixedCaseCompleteTableNoOp(t *testing.T) {
 	}
 }
 
+// TestPrepareDestinationMixedCaseAdditiveReconcilePreservesCasing pins that
+// schema.ReconcileAdditiveSchema keeps existing mixed-case spellings before
+// calling UpdateTable. REST schema case folding in bqfake is covered separately
+// by TestRESTTableUpdateASCIICaseFolding.
 func TestPrepareDestinationMixedCaseAdditiveReconcilePreservesCasing(t *testing.T) {
 	srv := bqfake.NewServer(t)
 	wireFakeHooks(t, srv)
