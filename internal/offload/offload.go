@@ -236,13 +236,15 @@ type GCSBlobStore struct {
 	cleanup func()
 }
 
+var newGoogleHTTPClient = googlehttp.NewClient
+
 // NewGCSBlobStore creates a GCSBlobStore configured with the provided client
 // options.
 func NewGCSBlobStore(ctx context.Context, opts ...option.ClientOption) (*GCSBlobStore, error) {
 	allOpts := make([]option.ClientOption, 0, len(opts)+1)
 	allOpts = append(allOpts, internaloption.WithDefaultEndpointTemplate(defaultGCSEndpointTemplate))
 	allOpts = append(allOpts, opts...)
-	client, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{gcsReadWriteScope}, allOpts...)
+	client, endpoint, cleanup, err := newGoogleHTTPClient(ctx, []string{gcsReadWriteScope}, allOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("creating GCS HTTP client: %w", err)
 	}
@@ -251,6 +253,17 @@ func NewGCSBlobStore(ctx context.Context, opts ...option.ClientOption) (*GCSBlob
 		base = defaultGCSEndpoint
 	} else if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
 		base = "https://" + base
+	}
+	// Validate after normalizing scheme-less endpoints so host:port values
+	// like "storage.googleapis.com:443" are not misparsed as a URL scheme.
+	parsed, err := url.Parse(base)
+	if err != nil {
+		cleanup()
+		return nil, fmt.Errorf("parsing GCS endpoint %q: %w", base, err)
+	}
+	if parsed.Hostname() == "" {
+		cleanup()
+		return nil, fmt.Errorf("invalid GCS endpoint %q: empty host", base)
 	}
 	return &GCSBlobStore{
 		client:  client,
