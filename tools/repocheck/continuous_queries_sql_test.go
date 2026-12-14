@@ -261,6 +261,75 @@ func TestExtractContinuousQuerySQLVariants(t *testing.T) {
 			t.Fatalf("parseContinuousQuerySQLVariants() err = %v, want empty payload STRUCT error", err)
 		}
 	})
+
+	t.Run("rejects_omitted_comma_between_aliased_inner_payload_fields", func(t *testing.T) {
+		mutated := strings.Replace(baseSQL,
+			"            name AS span_name,\n            JSON_VALUE(attributes, '$.\"gen_ai.operation.name\"') AS operation_name,",
+			"            name AS span_name\n            JSON_VALUE(attributes, '$.\"gen_ai.operation.name\"') AS operation_name,", 1)
+		if mutated == baseSQL {
+			t.Fatal("mutation did not change tool_error_rate_alert.sql")
+		}
+		_, _, err := parseContinuousQuerySQLVariants("missing_inner_comma.sql", mutated, "test-project", "otel")
+		if err == nil || !strings.Contains(err.Error(), "payload STRUCT field 0 parse error") {
+			t.Fatalf("parseContinuousQuerySQLVariants() err = %v, want payload STRUCT parse error", err)
+		}
+	})
+
+	t.Run("rejects_omitted_comma_before_literal_aliased_outer_field", func(t *testing.T) {
+		mutated := strings.Replace(baseSQL,
+			"        CONCAT('TOOL_ERROR:', trace_id, ':', span_id) AS alert_id,\n        'TOOL_ERROR' AS alert_kind,",
+			"        CONCAT('TOOL_ERROR:', trace_id, ':', span_id) AS alert_id\n        'TOOL_ERROR' AS alert_kind,", 1)
+		if mutated == baseSQL {
+			t.Fatal("mutation did not change tool_error_rate_alert.sql")
+		}
+		_, _, err := parseContinuousQuerySQLVariants("missing_outer_literal_comma.sql", mutated, "test-project", "otel")
+		if err == nil || !strings.Contains(err.Error(), "outer STRUCT field 0 parse error") {
+			t.Fatalf("parseContinuousQuerySQLVariants() err = %v, want outer STRUCT parse error", err)
+		}
+	})
+
+	t.Run("accepts_trailing_line_comment_before_leading_comma", func(t *testing.T) {
+		mutated := strings.Replace(baseSQL,
+			"        CONCAT('TOOL_ERROR:', trace_id, ':', span_id) AS alert_id,\n        'TOOL_ERROR' AS alert_kind,\n        start_time AS event_time,\n        service_name,",
+			"        CONCAT('TOOL_ERROR:', trace_id, ':', span_id) AS alert_id -- key\n        , 'TOOL_ERROR' AS alert_kind,\n        start_time AS event_time,\n        `service_name` -- emitting service\n        ,", 1)
+		mutated = strings.Replace(mutated,
+			"        ) AS payload\n      )\n    ) AS message",
+			"        ) AS payload -- json details\n      )\n    ) AS message", 1)
+		if mutated == baseSQL {
+			t.Fatal("mutation did not change tool_error_rate_alert.sql")
+		}
+		_, insertSQL, err := parseContinuousQuerySQLVariants("leading_comma_comment.sql", mutated, "test-project", "otel")
+		if err != nil {
+			t.Fatalf("parseContinuousQuerySQLVariants() unexpected err = %v", err)
+		}
+		wantPrefix := "INSERT INTO `test-project.otel.otel_alerts` (\n  alert_id, alert_kind, event_time, service_name, trace_id, span_id, payload\n)\n"
+		if !strings.HasPrefix(insertSQL, wantPrefix) {
+			t.Fatalf("parseContinuousQuerySQLVariants() insertSQL missing prefix:\ngot:\n%s\nwant prefix:\n%s", insertSQL, wantPrefix)
+		}
+		q, err := dashParseSQL(strings.TrimPrefix(insertSQL, wantPrefix))
+		if err != nil {
+			t.Fatalf("generated INSERT SELECT failed to parse: %v\nSQL:\n%s", err, insertSQL)
+		}
+		if len(q.branches) != 1 {
+			t.Fatalf("generated INSERT SELECT has %d branches, want 1:\n%s", len(q.branches), insertSQL)
+		}
+		if len(q.branches[0].items) != len(cqAlertTargetColumns) {
+			t.Fatalf("generated INSERT SELECT parsed %d items, want %d:\n%s", len(q.branches[0].items), len(cqAlertTargetColumns), insertSQL)
+		}
+	})
+}
+
+// dashTokEnd returns the byte offset immediately after tok in the source string
+// from which tok was tokenized.
+func dashTokEnd(tok dashTok) int {
+	switch tok.kind {
+	case dashIdent:
+		return tok.pos + len(tok.text) + 2
+	case dashParam:
+		return tok.pos + len(tok.text) + 1
+	default:
+		return tok.pos + len(tok.text)
+	}
 }
 
 // parseContinuousQuerySQLVariants parses a rendered Continuous Queries EXPORT
@@ -359,10 +428,7 @@ func parseContinuousQuerySQLVariants(name, rendered, project, dataset string) (i
 		if it.name == "" {
 			return "", "", fmt.Errorf("%s outer STRUCT contains unnamed field at position %d", name, len(fields))
 		}
-		endPos := msgItem.body[structClose].pos
-		if k < len(outerSlice) {
-			endPos = outerSlice[k].pos
-		}
+		endPos := dashTokEnd(fToks[len(fToks)-1])
 		fields = append(fields, structField{
 			item:   it,
 			raw:    strings.TrimSpace(innerSelect[fToks[0].pos:endPos]),
