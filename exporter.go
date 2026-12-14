@@ -171,6 +171,9 @@ func newSignalExporter(
 			MaxQuarantinePayloadBytes: cfg.Quarantine.MaxRawPayloadBytes,
 		},
 	}
+	if err := se.opts.Limits.Validate(); err != nil {
+		se.startErr = errors.Join(se.startErr, fmt.Errorf("validating limits: %w", err))
+	}
 	if cfg.Offload.Enabled {
 		off, err := offload.New(nil, offload.Options{
 			Bucket:         cfg.Offload.Bucket,

@@ -950,12 +950,46 @@ func TestStreamAndRowParityForMetricBucketsAndTopStrings(t *testing.T) {
 			t.Fatalf("StreamSpanRows rejections =\n  %+v\nwant:\n  %+v", streamRej, wantRej)
 		}
 
-		// MaxValueBytes == 0 disables the bound identically on both paths.
-		opts.Limits.MaxValueBytes = 0
-		rows0, rowRej0 := transform.SpanRows(td, opts)
-		enc0, kept0, streamRej0, drops0 := transform.StreamSpanRows(td, opts, maxRowBytes, spanEnc)
-		if len(rows0) != 4 || len(rowRej0) != 0 || len(enc0) != 4 || len(streamRej0) != 0 || len(drops0) != 0 || len(kept0) != 4 {
-			t.Fatalf("MaxValueBytes=0 mismatch: rows=%d rowRej=%+v enc=%d streamRej=%+v drops=%+v", len(rows0), rowRej0, len(enc0), streamRej0, drops0)
+		// Zero and negative MaxValueBytes reject strictly on both
+		// paths.
+		for _, badLim := range []int{0, -1} {
+			opts.Limits.MaxValueBytes = badLim
+			rows0, rowRej0 := transform.SpanRows(td, opts)
+			enc0, kept0, streamRej0, drops0 := transform.StreamSpanRows(td, opts, maxRowBytes, spanEnc)
+			if len(rows0) != 0 || len(enc0) != 0 || len(drops0) != 0 || len(kept0) != 0 || !slices.Equal(rowRej0, streamRej0) || len(rowRej0) != 4 {
+				t.Fatalf("MaxValueBytes=%d mismatch: rows=%d rowRej=%+v enc=%d streamRej=%+v drops=%+v", badLim, len(rows0), rowRej0, len(enc0), streamRej0, drops0)
+			}
+		}
+
+		// Concurrent preOffloadSpans rejects oversized top-level
+		// strings without uploading payloads on StreamSpanRows either.
+		opts.Limits.MaxValueBytes = maxVal
+		tdPre := ptrace.NewTraces()
+		preSpans := tdPre.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans()
+		for i := range 3 {
+			sp := preSpans.AppendEmpty()
+			initSpan(sp, byte(i+1))
+			sp.SetName(over)
+			sp.Attributes().PutStr("large", strings.Repeat("z", 1024))
+		}
+		preStore := &countingBlobStore{inner: offload.NewMemoryBlobStore()}
+		preOff, err := offload.New(preStore, offload.Options{
+			Bucket:         "b",
+			MinBytes:       256,
+			MaxObjectBytes: 1 << 20,
+			MaxConcurrency: 4,
+		})
+		if err != nil {
+			t.Fatalf("offload.New: %v", err)
+		}
+		optsPre := opts
+		optsPre.PayloadOffloader = preOff
+		encPre, keptPre, rejPre, dropsPre := transform.StreamSpanRows(tdPre, optsPre, maxRowBytes, spanEnc)
+		if len(encPre) != 0 || len(keptPre) != 0 || len(dropsPre) != 0 || len(rejPre) != 3 {
+			t.Fatalf("StreamSpanRows preOffloadSpans: enc=%d kept=%v rej=%+v drops=%+v", len(encPre), keptPre, rejPre, dropsPre)
+		}
+		if got := preStore.puts.Load(); got != 0 {
+			t.Fatalf("StreamSpanRows preOffloadSpans wrote %d objects, want 0", got)
 		}
 	})
 
@@ -1061,13 +1095,27 @@ func TestStreamAndRowParityForMetricBucketsAndTopStrings(t *testing.T) {
 			t.Fatalf("StreamMetricRows rejections =\n  %+v\nwant:\n  %+v", streamRej, wantRej)
 		}
 
-		// Both limits disabled (0): all 9 points pass identically on both paths.
-		opts.Limits.MaxValueBytes = 0
-		opts.Limits.MaxCollectionSize = 0
-		rows0, rowRej0 := transform.MetricRows(md, opts)
-		enc0, kept0, streamRej0, drops0 := transform.StreamMetricRows(md, opts, maxRowBytes, metEnc)
-		if len(rows0) != 9 || len(rowRej0) != 0 || len(enc0) != 9 || len(streamRej0) != 0 || len(drops0) != 0 || len(kept0) != 9 {
-			t.Fatalf("disabled limits mismatch: rows=%d rowRej=%+v enc=%d streamRej=%+v drops=%+v", len(rows0), rowRej0, len(enc0), streamRej0, drops0)
+		// Zero and negative limits reject strictly on both paths.
+		for _, badLim := range []int{0, -1} {
+			opts.Limits.MaxValueBytes = badLim
+			opts.Limits.MaxCollectionSize = badLim
+			rows0, rowRej0 := transform.MetricRows(md, opts)
+			enc0, kept0, streamRej0, drops0 := transform.StreamMetricRows(md, opts, maxRowBytes, metEnc)
+			if len(rows0) != 0 || len(enc0) != 0 || len(drops0) != 0 || len(kept0) != 0 || !slices.Equal(rowRej0, streamRej0) || len(rowRej0) != 9 {
+				t.Fatalf("strict limits=%d mismatch: rows=%d rowRej=%+v enc=%d streamRej=%+v drops=%+v", badLim, len(rows0), rowRej0, len(enc0), streamRej0, drops0)
+			}
+		}
+
+		// MaxCollectionSize <= 0 with positive MaxValueBytes rejects
+		// all 5 collection-bearing points identically on both paths.
+		for _, badLim := range []int{0, -1} {
+			opts.Limits.MaxValueBytes = maxVal
+			opts.Limits.MaxCollectionSize = badLim
+			rowsC, rowRejC := transform.MetricRows(md, opts)
+			encC, keptC, streamRejC, dropsC := transform.StreamMetricRows(md, opts, maxRowBytes, metEnc)
+			if len(rowsC) != 1 || len(encC) != 1 || len(dropsC) != 0 || !slices.Equal(keptC, []int{0}) || !slices.Equal(rowRejC, streamRejC) || len(rowRejC) != 8 {
+				t.Fatalf("MaxCollectionSize=%d mismatch: rows=%d rowRej=%+v enc=%d streamRej=%+v drops=%+v", badLim, len(rowsC), rowRejC, len(encC), streamRejC, dropsC)
+			}
 		}
 	})
 }
