@@ -7793,6 +7793,16 @@ func (e *customIsErr) Is(target error) bool { return target == e.target }
 
 func (e *customIsErr) Unwrap() error { return e.inner }
 
+type multiAndIsErr struct {
+	errs []error
+}
+
+func (e *multiAndIsErr) Error() string { return "multi and is" }
+
+func (e *multiAndIsErr) Unwrap() []error { return e.errs }
+
+func (e *multiAndIsErr) Is(error) bool { return true }
+
 type cyclicErr struct {
 	next error
 }
@@ -7809,25 +7819,32 @@ func TestNormalizeStreamCloseError(t *testing.T) {
 	cyclic := &cyclicErr{}
 	cyclic.next = cyclic
 	customEOF := &customIsErr{target: io.EOF, inner: errors.New("underlying detail")}
-	customCanceled := &customIsErr{target: context.Canceled}
+	customCanceled := &customIsErr{target: context.Canceled, inner: errors.New("underlying detail")}
+	customMissOverEOF := &customIsErr{target: otherErr, inner: io.EOF}
+	multiAndIs := &multiAndIsErr{errs: []error{io.EOF, otherErr}}
 
 	for _, tc := range []struct {
 		name    string
 		in      error
 		wantErr error
+		bounded bool
 	}{
 		{name: "nil", in: nil, wantErr: nil},
 		{name: "eof", in: io.EOF, wantErr: nil},
 		{name: "wrapped_eof", in: fmt.Errorf("stream closed: %w", io.EOF), wantErr: nil},
 		{name: "canceled", in: context.Canceled, wantErr: nil},
 		{name: "custom_is_eof_with_inner", in: fmt.Errorf("wrap: %w", customEOF), wantErr: nil},
-		{name: "custom_is_canceled", in: customCanceled, wantErr: nil},
+		{name: "custom_is_canceled_with_inner", in: fmt.Errorf("wrap: %w", customCanceled), wantErr: nil},
+		{name: "custom_is_canceled", in: &customIsErr{target: context.Canceled}, wantErr: nil},
+		{name: "custom_is_miss_over_expected_leaf_returns_nil", in: customMissOverEOF, wantErr: nil},
+		{name: "multi_and_custom_is_preserves_other_error", in: multiAndIs, wantErr: otherErr},
 		{name: "simplex_already_detached", in: detachErr, wantErr: nil},
 		{name: "wrapped_simplex_already_detached", in: fmt.Errorf("detach: %w", detachErr), wantErr: nil},
 		{name: "multi_wrapped_simplex_already_detached", in: fmt.Errorf("outer: %w", fmt.Errorf("detach: %w", detachErr)), wantErr: nil},
 		{name: "joined_wrapped_detach_with_nil", in: errors.Join(fmt.Errorf("detach: %w", detachErr), nil), wantErr: nil},
 		{name: "joined_all_expected_sentinels", in: errors.Join(detachErr, io.EOF, context.Canceled), wantErr: nil},
 		{name: "first_msg_multi_only_detach", in: firstMsgMultiErr{errs: []error{fmt.Errorf("detach: %w", detachErr)}}, wantErr: nil},
+		{name: "first_msg_multi_detach_with_nil", in: firstMsgMultiErr{errs: []error{detachErr, nil}}, wantErr: nil},
 		{name: "first_msg_multi_with_other_error_preserved", in: firstMsgMultiErr{errs: []error{detachErr, otherErr}}, wantErr: otherErr},
 		{name: "wrapped_first_msg_multi_with_other_error_preserved", in: fmt.Errorf("%w", firstMsgMultiErr{errs: []error{detachErr, otherErr}}), wantErr: otherErr},
 		{name: "multi_wrap_fmt_with_other_error_preserved", in: fmt.Errorf("wrap: %w: %w", detachErr, otherErr), wantErr: otherErr},
@@ -7838,12 +7855,27 @@ func TestNormalizeStreamCloseError(t *testing.T) {
 		{name: "wrapped_joined_eof_with_other_error_preserved", in: fmt.Errorf("close: %w", errors.Join(io.EOF, otherErr)), wantErr: otherErr},
 		{name: "empty_multi_with_detach_msg_preserved", in: emptyMulti, wantErr: emptyMulti},
 		{name: "all_nil_multi_with_detach_msg_preserved", in: allNilMulti, wantErr: allNilMulti},
-		{name: "cyclic_detach_msg_preserved", in: cyclic, wantErr: cyclic},
+		{name: "cyclic_detach_msg_preserved", in: cyclic, wantErr: cyclic, bounded: true},
 		{name: "substring_detach_without_exact_match_preserved", in: fmt.Errorf("prefix: writer not currently attached: %w", otherErr), wantErr: otherErr},
 		{name: "unexpected_error_preserved", in: otherErr, wantErr: otherErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := normalizeStreamCloseError(tc.in)
+			var got error
+			if tc.bounded {
+				done := make(chan error, 1)
+				go func() {
+					done <- normalizeStreamCloseError(tc.in)
+				}()
+				timer := time.NewTimer(2 * time.Second)
+				defer timer.Stop()
+				select {
+				case got = <-done:
+				case <-timer.C:
+					t.Fatalf("normalizeStreamCloseError(%v) did not finish within 2s", tc.in)
+				}
+			} else {
+				got = normalizeStreamCloseError(tc.in)
+			}
 			if !errors.Is(got, tc.wantErr) {
 				t.Fatalf("normalizeStreamCloseError(%v) = %v, want %v", tc.in, got, tc.wantErr)
 			}

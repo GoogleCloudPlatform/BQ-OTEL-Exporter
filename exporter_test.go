@@ -6081,17 +6081,25 @@ func runSignalCase(
 		}
 	case <-shutdownTimer.C:
 		release()
-		drainTimer := time.NewTimer(2 * time.Second)
-		defer drainTimer.Stop()
+		drainCtx, cancelDrain := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelDrain()
+		var drainErrs []error
 		select {
 		case err := <-pushDone:
-			_ = err
-		case <-drainTimer.C:
+			if err != nil {
+				drainErrs = append(drainErrs, fmt.Errorf("push drain: %w", err))
+			}
+		case <-drainCtx.Done():
 		}
 		select {
 		case err := <-shutdownDone:
-			_ = err
-		case <-drainTimer.C:
+			if err != nil {
+				drainErrs = append(drainErrs, fmt.Errorf("shutdown drain: %w", err))
+			}
+		case <-drainCtx.Done():
+		}
+		if len(drainErrs) > 0 {
+			return detachedQuarantineResult{}, fmt.Errorf("shutdown() did not finish within 5s while primary.Append was blocked (drain errors: %w)", errors.Join(drainErrs...))
 		}
 		return detachedQuarantineResult{}, errors.New("shutdown() did not finish within 5s while primary.Append was blocked")
 	}

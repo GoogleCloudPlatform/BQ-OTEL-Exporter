@@ -2680,6 +2680,7 @@ func (r realStream) AppendRows(ctx context.Context, data [][]byte, opts ...manag
 
 const errMsgWriterNotAttached = "writer not currently attached"
 
+// maxCloseErrorDepth bounds close-error recursion; deeper chains fail closed.
 const maxCloseErrorDepth = 64
 
 // isExpectedStreamCloseError matches managedwriter's expected terminal close
@@ -2717,7 +2718,8 @@ func isExpectedStreamCloseErrorDepth(err error, depth int) bool {
 	if inner := errors.Unwrap(err); inner != nil {
 		return isExpectedStreamCloseErrorDepth(inner, depth+1)
 	}
-	return errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) || err.Error() == errMsgWriterNotAttached
+	//nolint:errorlint // Unwrap() []error, Is(error), and Unwrap() error are already handled above.
+	return err == io.EOF || err == context.Canceled || err.Error() == errMsgWriterNotAttached
 }
 
 // normalizeStreamCloseError maps expected managedwriter terminal close states
