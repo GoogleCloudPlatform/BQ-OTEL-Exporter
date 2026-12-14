@@ -30,8 +30,9 @@ type Limits struct {
 	MaxNestingDepth int
 	// MaxCollectionSize bounds elements in a single array or kvlist value, as
 	// well as repeated metric histogram bucket, explicit bound, and summary
-	// quantile slices. Zero or less disables this bound when Limits is used
-	// directly without Validate.
+	// quantile slices. Because a well-formed explicit histogram carries one
+	// more bucket than bound, the largest accepted explicit_bounds slice is
+	// MaxCollectionSize - 1.
 	MaxCollectionSize int
 	// MaxAttributeKeyBytes bounds one attribute or nested map key, measured in
 	// UTF-8 bytes before encoding.
@@ -40,8 +41,7 @@ type Limits struct {
 	// names, span status messages, span event names, and metric names,
 	// descriptions, and units), measured before encoding. When a
 	// PayloadOffloader is configured, attribute and log body bounds are
-	// enforced after eligible large values have been offloaded. Zero or less
-	// disables this bound when Limits is used directly without Validate.
+	// enforced after eligible large values have been offloaded.
 	MaxValueBytes int
 }
 
@@ -60,7 +60,8 @@ func DefaultLimits() Limits {
 	}
 }
 
-// Validate rejects a limits configuration that could never accept a record.
+// Validate rejects non-positive bounds; limits are strict, so a zero bound
+// rejects every non-empty value it covers.
 func (l Limits) Validate() error {
 	fields := map[string]int{
 		"max_attribute_count":     l.MaxAttributeCount,
@@ -130,20 +131,18 @@ func (v Violation) Error() string {
 }
 
 // checkStringBytes enforces MaxValueBytes on a string column (measured in raw
-// UTF-8 bytes before encoding). A non-positive MaxValueBytes disables the check.
+// UTF-8 bytes before encoding).
 func (l Limits) checkStringBytes(s, path string) *Violation {
-	if l.MaxValueBytes > 0 {
-		if n := len(s); n > l.MaxValueBytes {
-			return &Violation{ReasonValueSize, path, l.MaxValueBytes, n}
-		}
+	if n := len(s); n > l.MaxValueBytes {
+		return &Violation{ReasonValueSize, path, l.MaxValueBytes, n}
 	}
 	return nil
 }
 
 // checkCollectionLen enforces MaxCollectionSize on a repeated collection
-// length. A non-positive MaxCollectionSize disables the check.
+// length.
 func (l Limits) checkCollectionLen(n int, path string) *Violation {
-	if l.MaxCollectionSize > 0 && n > l.MaxCollectionSize {
+	if n > l.MaxCollectionSize {
 		return &Violation{ReasonCollectionSize, path, l.MaxCollectionSize, n}
 	}
 	return nil
@@ -197,7 +196,7 @@ func (l Limits) checkMapMode(m pcommon.Map, path string, checkValueBytes bool) *
 	m.Range(func(k string, v pcommon.Value) bool {
 		// The key is deliberately dropped from the path: it is telemetry
 		// content. The bag name alone tells an operator where to look.
-		if l.MaxAttributeKeyBytes > 0 && len(k) > l.MaxAttributeKeyBytes {
+		if len(k) > l.MaxAttributeKeyBytes {
 			found = &Violation{ReasonAttributeKeySize, path, l.MaxAttributeKeyBytes, len(k)}
 			return false
 		}
@@ -222,7 +221,7 @@ func (l Limits) checkValueMode(v pcommon.Value, path string, depth int, checkVal
 			}
 		}
 	case pcommon.ValueTypeBytes:
-		if checkValueBytes && l.MaxValueBytes > 0 {
+		if checkValueBytes {
 			if n := v.Bytes().Len(); n > l.MaxValueBytes {
 				return &Violation{ReasonValueSize, path, l.MaxValueBytes, n}
 			}
@@ -244,7 +243,7 @@ func (l Limits) checkValueMode(v pcommon.Value, path string, depth int, checkVal
 		}
 		var found *Violation
 		inner.Range(func(k string, iv pcommon.Value) bool {
-			if l.MaxAttributeKeyBytes > 0 && len(k) > l.MaxAttributeKeyBytes {
+			if len(k) > l.MaxAttributeKeyBytes {
 				found = &Violation{ReasonAttributeKeySize, path, l.MaxAttributeKeyBytes, len(k)}
 				return false
 			}
