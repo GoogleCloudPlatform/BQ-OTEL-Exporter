@@ -512,8 +512,17 @@ var tsGoRunValueFlags = map[string]bool{
 	"toolexec":      true,
 }
 
-func tsIsShellSep(tok string) bool {
-	return tok == "&&" || tok == "||" || tok == "|" || tok == ";" || tok == ";;" || tok == "&" || tok == ")"
+type tsShellTok struct {
+	text   string
+	quoted bool
+}
+
+func tsIsShellSep(tok tsShellTok) bool {
+	if tok.quoted {
+		return false
+	}
+	return tok.text == "&&" || tok.text == "||" || tok.text == "|" ||
+		tok.text == ";" || tok.text == ";;" || tok.text == "&" || tok.text == ")"
 }
 
 var (
@@ -521,37 +530,51 @@ var (
 	tsShellRedirInlineRE = regexp.MustCompile(`^[0-9]*(?:>&(?:[0-9]+|-)|<&(?:[0-9]+|-))$`)
 )
 
-// tsShellRedirOp reports whether tok is a shell redirection token and, if so,
-// whether it consumes the following token as its filename target. Process
+// tsShellRedirOp reports whether tok is an unquoted shell redirection token
+// and, if so, whether it consumes the following token as its target. Process
 // substitutions (`<(...)` / `>(...)`) and Markdown placeholders (`<project>`)
 // are word tokens, not redirections.
-func tsShellRedirOp(tok string) (isRedir, consumesNext bool) {
-	if strings.HasPrefix(tok, "<(") || strings.HasPrefix(tok, ">(") {
+func tsShellRedirOp(tok tsShellTok) (isRedir, consumesNext bool) {
+	if tok.quoted {
 		return false, false
 	}
-	if tsShellRedirOpOnlyRE.MatchString(tok) {
+	if strings.HasPrefix(tok.text, "<(") || strings.HasPrefix(tok.text, ">(") {
+		return false, false
+	}
+	if tsShellRedirOpOnlyRE.MatchString(tok.text) {
 		return true, true
 	}
-	if tsShellRedirInlineRE.MatchString(tok) {
+	if tsShellRedirInlineRE.MatchString(tok.text) {
 		return true, false
 	}
 	return false, false
 }
 
+func tsHasFileExt(s string) bool {
+	for _, ext := range []string{".jsonl", ".json", ".txt", ".log", ".gz", ".csv", ".yaml", ".yml"} {
+		if strings.HasSuffix(s, ext) {
+			return true
+		}
+	}
+	return false
+}
+
 // tsPlaceholderEnd checks whether s[i:] starts with an angle-bracket
-// placeholder `<name>` ending at a word or path boundary (`/`, whitespace,
-// shell separator, or end of string) so `<path-to>/cmd` and `-flag=<val>`
-// stay intact while adjacent redirects like `<in>out` split into operators.
-// If matched, it returns the index of the closing `>` and true.
-func tsPlaceholderEnd(s string, i int) (int, bool) {
-	if i >= len(s) || s[i] != '<' {
+// placeholder `<name>` (not starting with `/`) ending at a placeholder
+// boundary so `<host>:4318`, `<file>.json`, `-input=<path/to/file>`, and
+// `<path/to/bin>/cmd` stay intact while adjacent redirects like
+// `<rows.jsonl>replayed.jsonl`, `<rows.jsonl>/dev/null`, and
+// `</tmp/in.jsonl>/tmp/out.jsonl` split into redirect operators.
+func tsPlaceholderEnd(s string, i int, afterPrefix bool) (int, bool) {
+	if i+1 >= len(s) || s[i] != '<' || s[i+1] == '/' {
 		return 0, false
 	}
 	j := i + 1
 	for j < len(s) {
 		b := s[j]
 		isIdent := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
-			(b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-'
+			(b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' ||
+			b == '/' || b == ':' || b == '@'
 		if !isIdent {
 			break
 		}
@@ -560,11 +583,22 @@ func tsPlaceholderEnd(s string, i int) (int, bool) {
 	if j == i+1 || j >= len(s) || s[j] != '>' {
 		return 0, false
 	}
-	if j+1 == len(s) {
+	inner := s[i+1 : j]
+	tail := s[j+1:]
+	if tail == "" {
 		return j, true
 	}
-	switch s[j+1] {
-	case ' ', '\t', ';', '|', '&', ')', '/':
+	switch tail[0] {
+	case ' ', '\t', ';', '|', '&', ')', ':', '.', '-', '_', ',':
+		return j, true
+	case '/':
+		if afterPrefix {
+			return j, true
+		}
+		if strings.HasPrefix(tail, "/dev/") || strings.HasPrefix(tail, "/tmp/") ||
+			strings.HasPrefix(tail, "/var/") || tsHasFileExt(inner) {
+			return 0, false
+		}
 		return j, true
 	default:
 		return 0, false
@@ -572,9 +606,11 @@ func tsPlaceholderEnd(s string, i int) (int, bool) {
 }
 
 // tsStripUnquotedShellComment removes an unquoted `# ...` shell comment tail
-// starting at a word boundary while preserving `#` inside single/double quotes,
-// escaped `\#`, and mid-word `#` (such as URL fragments).
+// starting at a word boundary while preserving `#` inside quotes, ANSI-C `$'`,
+// parameter expansions, command/process substitutions, escaped `\#`, and
+// mid-word `#` (such as URL fragments).
 func tsStripUnquotedShellComment(s string) string {
+	var cache *bashLineIndex
 	inSingle := false
 	inDouble := false
 	escaped := false
@@ -599,6 +635,20 @@ func tsStripUnquotedShellComment(s string) string {
 				}
 			case '"':
 				inDouble = false
+			case '`':
+				i = scanBashBacktick(s, i, true, nil)
+			case '$':
+				if i+1 < len(s) {
+					switch s[i+1] {
+					case '{':
+						opts := bashParamScanOpts{allowSingleInDouble: true, lineCache: &cache}
+						i, _ = scanBashParamExpansionWithOpts(s, i, true, opts, nil, nil)
+					case '(':
+						if endIdx, _, ok := scanBashCmdSubstWithCache(s, &cache, i, true, nil); ok {
+							i = endIdx
+						}
+					}
+				}
 			}
 			continue
 		}
@@ -608,7 +658,7 @@ func tsStripUnquotedShellComment(s string) string {
 				return s[:i]
 			}
 			atWordStart = false
-		case ' ', '\t', ';', '|', '&':
+		case ' ', '\t', ';', '|', '&', '(', ')':
 			atWordStart = true
 		case '\\':
 			escaped = true
@@ -619,6 +669,36 @@ func tsStripUnquotedShellComment(s string) string {
 		case '"':
 			inDouble = true
 			atWordStart = false
+		case '`':
+			i = scanBashBacktick(s, i, false, nil)
+			atWordStart = false
+		case '$':
+			atWordStart = false
+			if i+1 < len(s) {
+				switch s[i+1] {
+				case '\'':
+					if _, nextIdx, ok := parseBashAnsiCDelim(s, i+2); ok {
+						i = nextIdx - 1
+					}
+				case '"':
+					inDouble = true
+					i++
+				case '{':
+					opts := bashParamScanOpts{allowSingleInDouble: true, lineCache: &cache}
+					i, _ = scanBashParamExpansionWithOpts(s, i, false, opts, nil, nil)
+				case '(':
+					if endIdx, _, ok := scanBashCmdSubstWithCache(s, &cache, i, true, nil); ok {
+						i = endIdx
+					}
+				}
+			}
+		case '<', '>':
+			if i+1 < len(s) && s[i+1] == '(' {
+				if endIdx, _, ok := scanBashCmdSubstWithCache(s, &cache, i, true, nil); ok {
+					i = endIdx
+				}
+			}
+			atWordStart = false
 		default:
 			atWordStart = false
 		}
@@ -626,28 +706,33 @@ func tsStripUnquotedShellComment(s string) string {
 	return s
 }
 
-// tsShellTokens splits a logical shell command line into unquoted words,
-// redirect operators, and shell separators (&&, ||, |, ;, ;;, &, )),
-// stripping unquoted `#` comments and preserving explicit empty quoted args.
-func tsShellTokens(cmdText string) []string {
+// tsShellTokens splits a logical shell command line into words (with quote
+// state), unquoted redirect operators, and unquoted shell separators (&&, ||,
+// |, ;, ;;, &, )), stripping unquoted `#` comments and keeping empty quotes.
+func tsShellTokens(cmdText string) []tsShellTok {
 	s := tsStripUnquotedShellComment(cmdText)
 	var (
-		tokens        []string
-		buf           strings.Builder
-		inWord        bool
-		wordQuoted    bool
-		inSingle      bool
-		inDouble      bool
-		escaped       bool
-		cmdSubstDepth int
+		tokens     []tsShellTok
+		cache      *bashLineIndex
+		buf        strings.Builder
+		inWord     bool
+		wordQuoted bool
+		inSingle   bool
+		inDouble   bool
+		escaped    bool
+		parenDepth int
 	)
 	flush := func() {
 		if inWord {
-			tokens = append(tokens, buf.String())
+			tokens = append(tokens, tsShellTok{text: buf.String(), quoted: wordQuoted})
 			buf.Reset()
 			inWord = false
 			wordQuoted = false
 		}
+	}
+	emitSep := func(sep string) {
+		flush()
+		tokens = append(tokens, tsShellTok{text: sep})
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -676,20 +761,24 @@ func tsShellTokens(cmdText string) []string {
 			case '"':
 				inDouble = false
 			case '`':
-				closeIdx, ok := findClosingRawBacktick(s, i+1)
-				if ok {
-					buf.WriteString(s[i : closeIdx+1])
-					i = closeIdx
-				} else {
-					buf.WriteString(s[i:])
-					i = len(s) - 1
-				}
+				endIdx := scanBashBacktick(s, i, true, nil)
+				buf.WriteString(s[i : endIdx+1])
+				i = endIdx
 			case '$':
-				if i+1 < len(s) && s[i+1] == '(' {
-					if endIdx, _, ok := scanBashCmdSubstWithCache(s, nil, i, true, nil); ok {
+				if i+1 < len(s) {
+					switch s[i+1] {
+					case '{':
+						opts := bashParamScanOpts{allowSingleInDouble: true, lineCache: &cache}
+						endIdx, _ := scanBashParamExpansionWithOpts(s, i, true, opts, nil, nil)
 						buf.WriteString(s[i : endIdx+1])
 						i = endIdx
 						continue
+					case '(':
+						if endIdx, _, ok := scanBashCmdSubstWithCache(s, &cache, i, true, nil); ok {
+							buf.WriteString(s[i : endIdx+1])
+							i = endIdx
+							continue
+						}
 					}
 				}
 				buf.WriteByte(c)
@@ -698,67 +787,35 @@ func tsShellTokens(cmdText string) []string {
 			}
 			continue
 		}
-		if cmdSubstDepth > 0 {
-			switch c {
-			case '\\':
-				escaped = true
-			case '\'':
-				inSingle = true
-			case '"':
-				inDouble = true
-			case '`':
-				closeIdx, ok := findClosingRawBacktick(s, i+1)
-				if ok {
-					buf.WriteString(s[i : closeIdx+1])
-					i = closeIdx
-				} else {
-					buf.WriteString(s[i:])
-					i = len(s) - 1
-				}
-			case '(':
-				cmdSubstDepth++
-				buf.WriteByte(c)
-			case ')':
-				cmdSubstDepth--
-				buf.WriteByte(c)
-			default:
-				buf.WriteByte(c)
-			}
-			inWord = true
-			continue
-		}
 		switch c {
 		case ' ', '\t':
 			flush()
 		case ';':
-			flush()
 			if i+1 < len(s) && s[i+1] == ';' {
-				tokens = append(tokens, ";;")
+				emitSep(";;")
 				i++
 			} else {
-				tokens = append(tokens, ";")
+				emitSep(";")
 			}
 		case '|':
-			flush()
 			if i+1 < len(s) && s[i+1] == '|' {
-				tokens = append(tokens, "||")
+				emitSep("||")
 				i++
 			} else {
-				tokens = append(tokens, "|")
+				emitSep("|")
 			}
 		case '&':
 			switch {
 			case i+1 < len(s) && s[i+1] == '&':
-				flush()
-				tokens = append(tokens, "&&")
+				emitSep("&&")
 				i++
 			case i+1 < len(s) && s[i+1] == '>':
 				flush()
 				if i+2 < len(s) && s[i+2] == '>' {
-					tokens = append(tokens, "&>>")
+					tokens = append(tokens, tsShellTok{text: "&>>"})
 					i += 2
 				} else {
-					tokens = append(tokens, "&>")
+					tokens = append(tokens, tsShellTok{text: "&>"})
 					i++
 				}
 			default:
@@ -767,15 +824,20 @@ func tsShellTokens(cmdText string) []string {
 			}
 		case '<', '>':
 			if i+1 < len(s) && s[i+1] == '(' {
-				buf.WriteByte(c)
-				buf.WriteByte('(')
-				cmdSubstDepth++
-				inWord = true
-				i++
-				continue
+				if endIdx, _, ok := scanBashCmdSubstWithCache(s, &cache, i, true, nil); ok {
+					buf.WriteString(s[i : endIdx+1])
+					inWord = true
+					i = endIdx
+					continue
+				}
 			}
 			if c == '<' && (!inWord || wordQuoted || !isAllASCIIDigits(buf.String())) {
-				if endIdx, ok := tsPlaceholderEnd(s, i); ok {
+				afterPrefix := false
+				if inWord && buf.Len() > 0 {
+					last := buf.String()[buf.Len()-1]
+					afterPrefix = strings.ContainsRune("=:/@,[", rune(last))
+				}
+				if endIdx, ok := tsPlaceholderEnd(s, i, afterPrefix); ok {
 					buf.WriteString(s[i : endIdx+1])
 					inWord = true
 					i = endIdx
@@ -812,14 +874,18 @@ func tsShellTokens(cmdText string) []string {
 			flush()
 		case '(':
 			if !inWord {
-				tokens = append(tokens, "(")
+				tokens = append(tokens, tsShellTok{text: "("})
 			} else {
-				cmdSubstDepth++
+				parenDepth++
 				buf.WriteByte(c)
 			}
 		case ')':
-			flush()
-			tokens = append(tokens, ")")
+			if parenDepth > 0 {
+				parenDepth--
+				buf.WriteByte(c)
+			} else {
+				emitSep(")")
+			}
 		case '\\':
 			escaped = true
 			inWord = true
@@ -835,14 +901,40 @@ func tsShellTokens(cmdText string) []string {
 		case '`':
 			inWord = true
 			wordQuoted = true
-			closeIdx, ok := findClosingRawBacktick(s, i+1)
-			if ok {
-				buf.WriteString(s[i : closeIdx+1])
-				i = closeIdx
-			} else {
-				buf.WriteString(s[i:])
-				i = len(s) - 1
+			endIdx := scanBashBacktick(s, i, false, nil)
+			buf.WriteString(s[i : endIdx+1])
+			i = endIdx
+		case '$':
+			inWord = true
+			if i+1 < len(s) {
+				switch s[i+1] {
+				case '\'':
+					if unescaped, nextIdx, ok := parseBashAnsiCDelim(s, i+2); ok {
+						buf.WriteString(unescaped)
+						wordQuoted = true
+						i = nextIdx - 1
+						continue
+					}
+				case '"':
+					inDouble = true
+					wordQuoted = true
+					i++
+					continue
+				case '{':
+					opts := bashParamScanOpts{allowSingleInDouble: true, lineCache: &cache}
+					endIdx, _ := scanBashParamExpansionWithOpts(s, i, false, opts, nil, nil)
+					buf.WriteString(s[i : endIdx+1])
+					i = endIdx
+					continue
+				case '(':
+					if endIdx, _, ok := scanBashCmdSubstWithCache(s, &cache, i, true, nil); ok {
+						buf.WriteString(s[i : endIdx+1])
+						i = endIdx
+						continue
+					}
+				}
 			}
+			buf.WriteByte(c)
 		default:
 			buf.WriteByte(c)
 			inWord = true
@@ -956,18 +1048,18 @@ func tsExtractShellSubstBodies(s string) []string {
 // known CLI name and returns the index of the first CLI flag/argument token.
 // Per Go CLI rules, `-C` / `--C` may appear at most once and only right after
 // `go` or right after `run`.
-func tsMatchGoRunCLI(fields []string, start int, cliFlags map[string]tsCLIFlagSpec) (cmd string, argStart int, ok bool) {
-	if start+2 >= len(fields) || fields[start] != "go" {
+func tsMatchGoRunCLI(fields []tsShellTok, start int, cliFlags map[string]tsCLIFlagSpec) (cmd string, argStart int, ok bool) {
+	if start+2 >= len(fields) || fields[start].text != "go" {
 		return "", 0, false
 	}
 	chdir := ""
 	hasChdir := false
 	subIdx := start + 1
 	if subIdx < len(fields) && !tsIsShellSep(fields[subIdx]) {
-		tok := fields[subIdx]
+		tok := fields[subIdx].text
 		switch {
 		case (tok == "-C" || tok == "--C") && subIdx+1 < len(fields) && !tsIsShellSep(fields[subIdx+1]):
-			chdir = fields[subIdx+1]
+			chdir = fields[subIdx+1].text
 			hasChdir = true
 			subIdx += 2
 		case strings.HasPrefix(tok, "-C="):
@@ -980,15 +1072,15 @@ func tsMatchGoRunCLI(fields []string, start int, cliFlags map[string]tsCLIFlagSp
 			subIdx++
 		}
 	}
-	if subIdx+1 >= len(fields) || fields[subIdx] != "run" {
+	if subIdx+1 >= len(fields) || fields[subIdx].text != "run" {
 		return "", 0, false
 	}
 	k := subIdx + 1
 	for k < len(fields) {
-		tok := fields[k]
-		if tsIsShellSep(tok) {
+		if tsIsShellSep(fields[k]) {
 			return "", 0, false
 		}
+		tok := fields[k].text
 		if tok == "--" {
 			k++
 			break
@@ -1023,7 +1115,7 @@ func tsMatchGoRunCLI(fields []string, start int, cliFlags map[string]tsCLIFlagSp
 					hasChdir = true
 				case k+1 < len(fields) && !tsIsShellSep(fields[k+1]):
 					k++
-					chdir = fields[k]
+					chdir = fields[k].text
 					hasChdir = true
 				default:
 					return "", 0, false
@@ -1043,7 +1135,7 @@ func tsMatchGoRunCLI(fields []string, start int, cliFlags map[string]tsCLIFlagSp
 	if k >= len(fields) || tsIsShellSep(fields[k]) {
 		return "", 0, false
 	}
-	pkg := fields[k]
+	pkg := fields[k].text
 	const modCmdPrefix = "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/cmd/"
 	modPkg := pkg
 	if slash := strings.LastIndexByte(modPkg, '/'); slash >= 0 {
@@ -1087,7 +1179,7 @@ func tsMatchGoRunCLI(fields []string, start int, cliFlags map[string]tsCLIFlagSp
 	}
 	next := k + 1
 	if isGoFile {
-		for next < len(fields) && !tsIsShellSep(fields[next]) && strings.HasSuffix(fields[next], ".go") {
+		for next < len(fields) && !tsIsShellSep(fields[next]) && strings.HasSuffix(fields[next].text, ".go") {
 			next++
 		}
 	}
@@ -1104,7 +1196,7 @@ var tsTimeoutDurationRE = regexp.MustCompile(`^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)[
 // `sudo`/`nice`) to the executable token of a single shell command segment.
 // Flagged `sudo`/`nice`/`timeout` invocations are intentionally not unwrapped
 // so their own option operands are never misread as exporter CLI arguments.
-func tsAdvanceToCommandToken(seg []string) (int, bool) {
+func tsAdvanceToCommandToken(seg []tsShellTok) (int, bool) {
 	idx := 0
 	for idx < len(seg) {
 		w := seg[idx]
@@ -1115,28 +1207,32 @@ func tsAdvanceToCommandToken(seg []string) (int, bool) {
 			}
 			continue
 		}
-		if strings.Contains(w, "=") && !strings.HasPrefix(w, "-") {
+		if strings.Contains(w.text, "=") && !strings.HasPrefix(w.text, "-") {
 			idx++
 			continue
 		}
-		switch w {
-		case "then", "else", "do", "if", "elif", "while", "until", "!", "{", "(":
-			idx++
-			continue
+		if !w.quoted {
+			switch w.text {
+			case "then", "else", "do", "if", "elif", "while", "until", "!", "{", "(":
+				idx++
+				continue
+			}
+		}
+		switch w.text {
 		case "nohup", "sudo", "nice":
 			idx++
-			if idx < len(seg) && seg[idx] == "--" {
+			if idx < len(seg) && seg[idx].text == "--" {
 				idx++
-			} else if idx < len(seg) && strings.HasPrefix(seg[idx], "-") {
+			} else if idx < len(seg) && strings.HasPrefix(seg[idx].text, "-") {
 				return 0, false
 			}
 			continue
 		case "timeout":
 			idx++
-			if idx < len(seg) && seg[idx] == "--" {
+			if idx < len(seg) && seg[idx].text == "--" {
 				idx++
 			}
-			if idx >= len(seg) || !tsTimeoutDurationRE.MatchString(seg[idx]) {
+			if idx >= len(seg) || !tsTimeoutDurationRE.MatchString(seg[idx].text) {
 				return 0, false
 			}
 			idx++
@@ -1144,7 +1240,7 @@ func tsAdvanceToCommandToken(seg []string) (int, bool) {
 		case "command":
 			idx++
 			for idx < len(seg) {
-				tok := seg[idx]
+				tok := seg[idx].text
 				if tok == "--" {
 					idx++
 					break
@@ -1162,7 +1258,7 @@ func tsAdvanceToCommandToken(seg []string) (int, bool) {
 		case "env":
 			idx++
 			for idx < len(seg) {
-				tok := seg[idx]
+				tok := seg[idx].text
 				if tok == "--" {
 					idx++
 					break
@@ -1196,7 +1292,7 @@ func tsAdvanceToCommandToken(seg []string) (int, bool) {
 		case "exec":
 			idx++
 			for idx < len(seg) {
-				tok := seg[idx]
+				tok := seg[idx].text
 				if tok == "--" {
 					idx++
 					break
@@ -1215,7 +1311,7 @@ func tsAdvanceToCommandToken(seg []string) (int, bool) {
 		case "time":
 			idx++
 			for idx < len(seg) {
-				tok := seg[idx]
+				tok := seg[idx].text
 				if tok == "--" {
 					idx++
 					break
@@ -1265,7 +1361,7 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]tsCLIFlagSpec, docName, 
 	var probs []string
 	seenCmds := map[string]bool{}
 
-	checkSegment := func(lineNo int, seg []string) {
+	checkSegment := func(lineNo int, seg []tsShellTok) {
 		idx, ok := tsAdvanceToCommandToken(seg)
 		if !ok {
 			return
@@ -1282,11 +1378,11 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]tsCLIFlagSpec, docName, 
 			argStart = nextIdx
 			isCLI = true
 		} else {
-			base := seg[idx]
+			base := seg[idx].text
 			if slash := strings.LastIndexByte(base, '/'); slash >= 0 {
 				base = base[slash+1:]
 			}
-			if s, known := cliFlags[base]; known && seg[idx] != "cmd/"+base && !strings.HasSuffix(seg[idx], "/cmd/"+base) {
+			if s, known := cliFlags[base]; known && seg[idx].text != "cmd/"+base && !strings.HasSuffix(seg[idx].text, "/cmd/"+base) {
 				cmd = base
 				spec = s
 				argStart = idx + 1
@@ -1301,8 +1397,9 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]tsCLIFlagSpec, docName, 
 		lastVal := map[string]string{}
 		endFlags := false
 		for j := argStart; j < len(seg); j++ {
-			tok := seg[j]
-			if isRedir, consumesNext := tsShellRedirOp(tok); isRedir {
+			shellTok := seg[j]
+			tok := shellTok.text
+			if isRedir, consumesNext := tsShellRedirOp(shellTok); isRedir {
 				if consumesNext && j+1 < len(seg) {
 					j++
 				}
@@ -1353,7 +1450,7 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]tsCLIFlagSpec, docName, 
 				lastVal[flagName] = valPart
 			case j+1 < len(seg) && !nextIsRedir:
 				j++
-				lastVal[flagName] = seg[j]
+				lastVal[flagName] = seg[j].text
 			default:
 				probs = append(probs, fmt.Sprintf("%s:%d: %s flag -%s is missing its value", docName, lineNo, cmd, flagName))
 				lastVal[flagName] = ""
@@ -2054,14 +2151,7 @@ func tsMatchWithoutSentenceTrailingNarrowing(re *regexp.Regexp, lower string) bo
 
 func tsMatchWithoutSentenceSuffix(re, suffixRE *regexp.Regexp, lower string) bool {
 	for _, loc := range re.FindAllStringIndex(lower, -1) {
-		tail := lower[loc[1]:]
-		for i := 0; i < len(tail); i++ {
-			if tail[i] == ';' || (tail[i] == '.' && (i+1 == len(tail) || tail[i+1] == ' ' || tail[i+1] == '\t' || tail[i+1] == '\n')) {
-				tail = tail[:i]
-				break
-			}
-		}
-		if !suffixRE.MatchString(tail) {
+		if !suffixRE.MatchString(tsClauseTail(lower[loc[1]:])) {
 			return true
 		}
 	}
@@ -3480,6 +3570,15 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 		{name: "retryable_meaning_trailing_when_on_original_source_recovery_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
 			r.retryableMeaning = strings.Replace(r.retryableMeaning, "from the original telemetry source.", "from the original telemetry source when GCS recovers.", 1)
 		}},
+		{name: "retryable_meaning_parenthetical_semicolon_before_trailing_if_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "from the original telemetry source.", "from the original telemetry source (for example, OTLP producers; see collector docs) if retries remain.", 1)
+		}},
+		{name: "retryable_meaning_trailing_bare_if_on_span_log_clause_passes", mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "written to `otel_quarantine`;", "written to `otel_quarantine` if temporary;", 1)
+		}},
+		{name: "retryable_meaning_next_sentence_if_after_recovery_passes", mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "from the original telemetry source.", "from the original telemetry source. If retries remain, check IAM.", 1)
+		}},
 		{name: "retryable_meaning_leading_if_conditional_recovery_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
 			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records", "; if retries remain, recover incomplete records", 1)
 		}},
@@ -4404,6 +4503,149 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 			want: wantOtherMissing,
 		},
 		{
+			name: "placeholder_variants_stay_intact_valid_passes",
+			doc: "```bash\n" +
+				"bq-quarantine-replay -bq-project=<project>-prod -bq-dataset=<project>:<dataset> -otlp-endpoint=<collector-host>:4318 -checkpoint-file=<run-id>.json\n" +
+				"bq-quarantine-replay -bq-project=my-project -bq-dataset=otel -otlp-endpoint=<host:port>\n" +
+				"bq-quarantine-replay -bq-project=my-project -bq-dataset=otel -otlp-endpoint=<user@host>\n" +
+				"```\n",
+			want: wantOtherMissing,
+		},
+		{
+			name: "placeholder_timestamp_and_path_flags_catch_errors",
+			doc: "```bash\n" +
+				"bq-quarantine-replay -since=<2026-01-01T00:00:00Z> -max-rps=200\n" +
+				"bq-quarantine-replay -input=<path/to/quarantine.jsonl> -bq-project=my-project\n" +
+				"GOOGLE_APPLICATION_CREDENTIALS=<path/to/key.json> bq-quarantine-replay -max-rps=200\n" +
+				"<path/to/bin>/bq-quarantine-replay -max-rps=200\n" +
+				"bq-quarantine-replay -dry-run -otlp-endpoint=<endpoint>\n" +
+				"bq-quarantine-replay -dry-run -otlp-endpoint=<collector-host>:4318\n" +
+				"bq-quarantine-replay -dry-run -checkpoint-file=<run-id>.json\n" +
+				"bq-quarantine-replay -input=/tmp/q.jsonl -bq-project=<project>-prod\n" +
+				"bq-quarantine-replay -input=/tmp/q.jsonl -bq-dataset=<project>:<dataset>\n" +
+				"bq-quarantine-replay -dry-run -otlp-endpoint=<host:port>\n" +
+				"bq-quarantine-replay -dry-run -otlp-endpoint=<user@host>\n" +
+				"```\n",
+			want: append([]string{
+				`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				"synthetic.md:3: bq-quarantine-replay combines -input with -bq-project; the CLI rejects that pair with exit status 2",
+				`synthetic.md:4: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:5: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				"synthetic.md:6: bq-quarantine-replay combines -dry-run with -otlp-endpoint; the CLI rejects that pair with exit status 2",
+				"synthetic.md:7: bq-quarantine-replay combines -dry-run with -otlp-endpoint; the CLI rejects that pair with exit status 2",
+				"synthetic.md:8: bq-quarantine-replay combines -dry-run with -checkpoint-file; the CLI rejects that pair with exit status 2",
+				"synthetic.md:9: bq-quarantine-replay combines -input with -bq-project; the CLI rejects that pair with exit status 2",
+				"synthetic.md:10: bq-quarantine-replay combines -input with -bq-dataset; the CLI rejects that pair with exit status 2",
+				"synthetic.md:11: bq-quarantine-replay combines -dry-run with -otlp-endpoint; the CLI rejects that pair with exit status 2",
+				"synthetic.md:12: bq-quarantine-replay combines -dry-run with -otlp-endpoint; the CLI rejects that pair with exit status 2",
+			}, wantOtherMissing...),
+		},
+		{
+			name: "adjacent_path_redirects_split_cleanly_passes",
+			doc: "```bash\n" +
+				"bq-quarantine-replay </tmp/in.jsonl>/tmp/out.jsonl\n" +
+				"bq-quarantine-replay <rows.jsonl>/dev/null\n" +
+				"bq-quarantine-replay <rows.jsonl>/tmp/replayed.jsonl\n" +
+				"bq-quarantine-replay <data/in.jsonl>out.jsonl\n" +
+				"```\n",
+			want: wantOtherMissing,
+		},
+		{
+			name: "leading_adjacent_path_redirects_before_cli_fails_closed",
+			doc: "```bash\n" +
+				"</tmp/in.jsonl>/tmp/out.jsonl bq-quarantine-replay -max-rps=200\n" +
+				"<rows.jsonl>/dev/null bq-quarantine-replay -max-rps=200\n" +
+				"<rows.jsonl>/tmp/replayed.jsonl bq-quarantine-replay -max-rps=200\n" +
+				"<data/in.jsonl>out.jsonl bq-quarantine-replay -max-rps=200\n" +
+				"```\n",
+			want: append([]string{
+				`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:3: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:4: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:5: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+			}, wantOtherMissing...),
+		},
+		{
+			name: "double_quoted_inner_quote_hash_does_not_truncate_fails_closed",
+			doc:  "```bash\nout=\"$(echo \"foo #bar\"; bq-quarantine-replay -max-rps=200)\"\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`}, wantOtherMissing...),
+		},
+		{
+			name: "quoted_redir_and_sep_tokens_are_positional_args_fails_closed",
+			doc: "```bash\n" +
+				"bq-quarantine-replay -dry-run \">\"\n" +
+				"bq-quarantine-replay -dry-run \"<\"\n" +
+				"bq-quarantine-replay -dry-run \"2>&1\"\n" +
+				"bq-quarantine-replay -dry-run \"|\"\n" +
+				"bq-quarantine-replay -dry-run \";\"\n" +
+				"bq-quarantine-replay -dry-run \"0\"<rows.jsonl\n" +
+				"bq-quarantine-replay -dry-run \"2\">/tmp/out\n" +
+				"```\n",
+			want: append([]string{
+				`synthetic.md:2: bq-quarantine-replay does not accept positional argument ">"`,
+				`synthetic.md:3: bq-quarantine-replay does not accept positional argument "<"`,
+				`synthetic.md:4: bq-quarantine-replay does not accept positional argument "2>&1"`,
+				`synthetic.md:5: bq-quarantine-replay does not accept positional argument "|"`,
+				`synthetic.md:6: bq-quarantine-replay does not accept positional argument ";"`,
+				`synthetic.md:7: bq-quarantine-replay does not accept positional argument "0"`,
+				`synthetic.md:8: bq-quarantine-replay does not accept positional argument "2"`,
+			}, wantOtherMissing...),
+		},
+		{
+			name: "quoted_fd_prefix_before_redir_does_not_hide_command_name",
+			doc:  "```bash\n\"0\"<rows.jsonl bq-quarantine-replay -max-rps=200\n```\n",
+			want: wantAllMissing,
+		},
+		{
+			name: "case_in_cmd_subst_and_param_expansions_handled_cleanly",
+			doc: "```bash\n" +
+				"v=$(case \"$x\" in a) bq-quarantine-replay -max-rps=200 ;; esac)\n" +
+				"bq-quarantine-replay -bq-project=${BQ_PROJECT:?set project} -bq-dataset=${CODES:-a|b} -dry-run\n" +
+				"bq-quarantine-replay -bq-project=$'my\\'proj 1' -bq-dataset=otel -dry-run\n" +
+				"echo ${CODES:-a|b} && echo $'it\\'s $(echo ok)' && bq-quarantine-replay -max-rps=200\n" +
+				"```\n",
+			want: append([]string{
+				`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:5: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+			}, wantOtherMissing...),
+		},
+		{
+			name: "arith_expansion_command_like_expr_ignored",
+			doc:  "```bash\nn=$((bq-quarantine-replay -max-rps))\n```\n",
+			want: wantAllMissing,
+		},
+		{
+			name: "double_quoted_backtick_unknown_flag_fails_closed",
+			doc:  "```bash\necho \"`bq-quarantine-replay -max-rps=200`\"\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`}, wantOtherMissing...),
+		},
+		{
+			name: "ansi_c_single_quoted_cmd_subst_ignored",
+			doc:  "```bash\necho $'it\\'s $(bq-quarantine-replay -max-rps=200)'\n```\n",
+			want: wantAllMissing,
+		},
+		{
+			name: "double_quoted_subst_flag_values_preserve_conflict_checks",
+			doc: "```bash\n" +
+				"bq-quarantine-replay -bq-project=\"$(echo \"my project\")\" -input=/tmp/q.jsonl\n" +
+				"bq-quarantine-replay -bq-project=\"`echo \"my project\"`\" -input=/tmp/q.jsonl\n" +
+				"```\n",
+			want: append([]string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project; the CLI rejects that pair with exit status 2",
+				"synthetic.md:3: bq-quarantine-replay combines -input with -bq-project; the CLI rejects that pair with exit status 2",
+			}, wantOtherMissing...),
+		},
+		{
+			name: "fd_dup_followed_by_adjacent_redir_passes",
+			doc:  "```bash\nbq-quarantine-replay -dry-run 2>&1>/dev/null\n```\n",
+			want: wantOtherMissing,
+		},
+		{
+			name: "amp_redir_consumes_target_and_catches_trailing_flag",
+			doc:  "```bash\nbq-quarantine-replay -dry-run &>/tmp/replay.log -max-rps=200\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`}, wantOtherMissing...),
+		},
+		{
 			name: "subshell_valid_invocation_passes",
 			doc:  "```bash\n( bq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl )\n```\n",
 			want: wantOtherMissing,
@@ -4422,4 +4664,51 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("tokenizer_preserves_placeholders_and_splits_redirects", func(t *testing.T) {
+		cases := []struct {
+			name string
+			line string
+			want []tsShellTok
+		}{
+			{
+				name: "placeholders_with_suffix_and_path",
+				line: "bq-quarantine-replay -otlp-endpoint=<collector-host>:4318 -checkpoint-file=<run-id>.json -bq-project=<project>-prod -bq-dataset=<project>:<dataset>",
+				want: []tsShellTok{
+					{text: "bq-quarantine-replay"},
+					{text: "-otlp-endpoint=<collector-host>:4318"},
+					{text: "-checkpoint-file=<run-id>.json"},
+					{text: "-bq-project=<project>-prod"},
+					{text: "-bq-dataset=<project>:<dataset>"},
+				},
+			},
+			{
+				name: "adjacent_path_redirects_split",
+				line: "bq-quarantine-replay </tmp/in.jsonl>/tmp/out.jsonl <rows.jsonl>/dev/null <data/in.jsonl>out.jsonl",
+				want: []tsShellTok{
+					{text: "bq-quarantine-replay"},
+					{text: "<"}, {text: "/tmp/in.jsonl"}, {text: ">"}, {text: "/tmp/out.jsonl"},
+					{text: "<"}, {text: "rows.jsonl"}, {text: ">"}, {text: "/dev/null"},
+					{text: "<"}, {text: "data/in.jsonl"}, {text: ">"}, {text: "out.jsonl"},
+				},
+			},
+			{
+				name: "ansi_c_quoted_word_with_escaped_quote_and_space",
+				line: "bq-quarantine-replay -bq-project=$'my\\'proj 1' -dry-run",
+				want: []tsShellTok{
+					{text: "bq-quarantine-replay"},
+					{text: "-bq-project=my'proj 1", quoted: true},
+					{text: "-dry-run"},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := tsShellTokens(tc.line)
+				if !slices.Equal(got, tc.want) {
+					t.Errorf("tsShellTokens(%q) = %+v, want %+v", tc.line, got, tc.want)
+				}
+			})
+		}
+	})
 }
