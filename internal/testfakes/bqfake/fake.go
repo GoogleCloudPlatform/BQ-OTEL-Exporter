@@ -3469,7 +3469,7 @@ func validateDescriptorFieldDuplicates(desc protoreflect.MessageDescriptor, role
 	}
 	for i := 0; i < desc.Fields().Len(); i++ {
 		f := desc.Fields().Get(i)
-		if f.Kind() == protoreflect.MessageKind {
+		if f.Message() != nil {
 			if err := validateDescriptorFieldDuplicates(f.Message(), role, visited); err != nil {
 				return fmt.Errorf("%s field %q: %w", role, f.Name(), err)
 			}
@@ -3493,13 +3493,16 @@ func validateWriterDescriptor(writerDesc, tableDesc protoreflect.MessageDescript
 		if tf == nil {
 			return fmt.Errorf("writer field %q does not exist in destination table schema", wf.Name())
 		}
+		if wf.IsMap() != tf.IsMap() {
+			return fmt.Errorf("writer field %q map=%v does not match destination table map=%v", wf.Name(), wf.IsMap(), tf.IsMap())
+		}
 		if wf.IsList() != tf.IsList() {
 			return fmt.Errorf("writer field %q repeated=%v does not match destination table repeated=%v", wf.Name(), wf.IsList(), tf.IsList())
 		}
 		if wf.Kind() != tf.Kind() {
 			return fmt.Errorf("writer field %q kind %v does not match destination table kind %v", wf.Name(), wf.Kind(), tf.Kind())
 		}
-		if wf.Kind() == protoreflect.MessageKind {
+		if wf.Message() != nil {
 			if err := validateWriterDescriptor(wf.Message(), tf.Message()); err != nil {
 				return fmt.Errorf("writer field %q: %w", wf.Name(), err)
 			}
@@ -3530,7 +3533,7 @@ func validateRequiredValues(msg protoreflect.Message, tableDesc protoreflect.Mes
 			}
 			continue
 		}
-		if tf.Kind() != protoreflect.MessageKind {
+		if tf.IsMap() || wf.IsMap() || tf.Message() == nil || wf.Message() == nil {
 			continue
 		}
 		if tf.IsList() {
@@ -5114,9 +5117,30 @@ func messageToMap(msg protoreflect.Message) map[string]any {
 	out := make(map[string]any)
 	msg.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
 		name := string(fd.Name())
+		if fd.IsMap() {
+			pm := v.Map()
+			keyFD := fd.MapKey()
+			valFD := fd.MapValue()
+			if keyFD.Kind() == protoreflect.StringKind {
+				m := make(map[string]any, pm.Len())
+				pm.Range(func(mk protoreflect.MapKey, mv protoreflect.Value) bool {
+					m[mk.String()] = mapValueToGo(valFD, mv)
+					return true
+				})
+				out[name] = m
+			} else {
+				m := make(map[any]any, pm.Len())
+				pm.Range(func(mk protoreflect.MapKey, mv protoreflect.Value) bool {
+					m[mapScalarToGo(keyFD, mk.Value())] = mapValueToGo(valFD, mv)
+					return true
+				})
+				out[name] = m
+			}
+			return true
+		}
 		if fd.IsList() {
 			list := v.List()
-			if fd.Kind() == protoreflect.MessageKind {
+			if fd.Message() != nil {
 				items := make([]map[string]any, list.Len())
 				for i := 0; i < list.Len(); i++ {
 					items[i] = messageToMap(list.Get(i).Message())
@@ -5131,7 +5155,7 @@ func messageToMap(msg protoreflect.Message) map[string]any {
 			}
 			return true
 		}
-		if fd.Kind() == protoreflect.MessageKind {
+		if fd.Message() != nil {
 			out[name] = messageToMap(v.Message())
 			return true
 		}
@@ -5139,6 +5163,25 @@ func messageToMap(msg protoreflect.Message) map[string]any {
 		return true
 	})
 	return out
+}
+
+func mapValueToGo(valFD protoreflect.FieldDescriptor, v protoreflect.Value) any {
+	if valFD.Message() != nil {
+		return messageToMap(v.Message())
+	}
+	return mapScalarToGo(valFD, v)
+}
+
+// mapScalarToGo preserves unsigned 64-bit protobuf map keys and values as
+// uint64 so entries above math.MaxInt64 do not wrap negative, while keeping
+// non-map BigQuery INT64 column decoding on int64 via scalarToGo.
+func mapScalarToGo(fd protoreflect.FieldDescriptor, v protoreflect.Value) any {
+	switch fd.Kind() {
+	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		return v.Uint()
+	default:
+		return scalarToGo(fd, v)
+	}
 }
 
 func scalarToGo(fd protoreflect.FieldDescriptor, v protoreflect.Value) any {
@@ -5172,26 +5215,54 @@ func StartTimeHour(row map[string]any) (time.Time, bool) {
 	return time.UnixMicro(us).UTC().Truncate(time.Hour), true
 }
 
+func cloneValue(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		return cloneMap(tv)
+	case map[any]any:
+		if tv == nil {
+			return tv
+		}
+		cp := make(map[any]any, len(tv))
+		for k, val := range tv {
+			cp[k] = cloneValue(val)
+		}
+		return cp
+	case []map[string]any:
+		if tv == nil {
+			return tv
+		}
+		cp := make([]map[string]any, len(tv))
+		for i, elem := range tv {
+			cp[i] = cloneMap(elem)
+		}
+		return cp
+	case []any:
+		if tv == nil {
+			return tv
+		}
+		cp := make([]any, len(tv))
+		for i, elem := range tv {
+			cp[i] = cloneValue(elem)
+		}
+		return cp
+	case []byte:
+		if tv == nil {
+			return tv
+		}
+		return append([]byte(nil), tv...)
+	default:
+		return v
+	}
+}
+
 func cloneMap(in map[string]any) map[string]any {
 	if in == nil {
 		return nil
 	}
 	out := make(map[string]any, len(in))
 	for k, v := range in {
-		switch tv := v.(type) {
-		case map[string]any:
-			out[k] = cloneMap(tv)
-		case []map[string]any:
-			cp := make([]map[string]any, len(tv))
-			for i, elem := range tv {
-				cp[i] = cloneMap(elem)
-			}
-			out[k] = cp
-		case []byte:
-			out[k] = append([]byte(nil), tv...)
-		default:
-			out[k] = v
-		}
+		out[k] = cloneValue(v)
 	}
 	return out
 }

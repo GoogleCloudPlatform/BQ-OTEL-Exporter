@@ -603,6 +603,9 @@ func TestMetricCollectionSizeLimits(t *testing.T) {
 		}
 		dp.ExplicitBounds().FromRaw(bounds)
 		counts := make([]uint64, countsN)
+		if countsN > 0 {
+			counts[0] = 1
+		}
 		dp.BucketCounts().FromRaw(counts)
 		return md
 	}
@@ -617,8 +620,18 @@ func TestMetricCollectionSizeLimits(t *testing.T) {
 			dp.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
 		}
 		dp.SetCount(1)
-		dp.Positive().BucketCounts().FromRaw(make([]uint64, posN))
-		dp.Negative().BucketCounts().FromRaw(make([]uint64, negN))
+		posCounts := make([]uint64, posN)
+		negCounts := make([]uint64, negN)
+		switch {
+		case posN > 0:
+			posCounts[0] = 1
+		case negN > 0:
+			negCounts[0] = 1
+		default:
+			dp.SetZeroCount(1)
+		}
+		dp.Positive().BucketCounts().FromRaw(posCounts)
+		dp.Negative().BucketCounts().FromRaw(negCounts)
 		return md
 	}
 
@@ -672,6 +685,57 @@ func TestMetricCollectionSizeLimits(t *testing.T) {
 		},
 	}
 
+	assertHistRowCountsConsistent := func(t *testing.T, row Row) {
+		t.Helper()
+		count, ok := row["count"].(int64)
+		if !ok {
+			t.Fatalf("row[count] = %T (%v), want int64", row["count"], row["count"])
+		}
+		buckets, ok := row["bucket_counts"].([]int64)
+		if !ok {
+			t.Fatalf("row[bucket_counts] = %T (%v), want []int64", row["bucket_counts"], row["bucket_counts"])
+		}
+		var sum int64
+		for _, c := range buckets {
+			sum += c
+		}
+		if sum != count {
+			t.Fatalf("sum(bucket_counts) = %d, want count = %d", sum, count)
+		}
+	}
+
+	assertExpHistRowCountsConsistent := func(t *testing.T, row Row) {
+		t.Helper()
+		count, ok := row["count"].(int64)
+		if !ok {
+			t.Fatalf("row[count] = %T (%v), want int64", row["count"], row["count"])
+		}
+		sum, ok := row["exp_zero_count"].(int64)
+		if !ok {
+			t.Fatalf("row[exp_zero_count] = %T (%v), want int64", row["exp_zero_count"], row["exp_zero_count"])
+		}
+		for _, field := range []string{"exp_positive", "exp_negative"} {
+			raw, exists := row[field]
+			if !exists {
+				continue
+			}
+			sub, ok := raw.(Row)
+			if !ok {
+				t.Fatalf("row[%s] = %T (%v), want Row", field, raw, raw)
+			}
+			buckets, ok := sub["bucket_counts"].([]int64)
+			if !ok {
+				t.Fatalf("row[%s][bucket_counts] = %T (%v), want []int64", field, sub["bucket_counts"], sub["bucket_counts"])
+			}
+			for _, c := range buckets {
+				sum += c
+			}
+		}
+		if sum != count {
+			t.Fatalf("exp_zero_count + sum(bucket_counts) = %d, want count = %d", sum, count)
+		}
+	}
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			lim := DefaultLimits()
@@ -681,6 +745,12 @@ func TestMetricCollectionSizeLimits(t *testing.T) {
 			rows, rejects := MetricRows(tc.build(limit, false), Options{Limits: lim})
 			if len(rows) != 1 || len(rejects) != 0 {
 				t.Fatalf("at-limit %s: rows=%d rejects=%+v, want 1 row, 0 rejects", tc.name, len(rows), rejects)
+			}
+			switch tc.wantPath {
+			case "bucket_counts":
+				assertHistRowCountsConsistent(t, rows[0])
+			case "exp_positive.bucket_counts", "exp_negative.bucket_counts":
+				assertExpHistRowCountsConsistent(t, rows[0])
 			}
 
 			// One element over limit: rejected with ReasonCollectionSize and exact path.
@@ -741,6 +811,7 @@ func TestMetricCollectionSizeLimits(t *testing.T) {
 		if len(rows) != 1 || len(rejects) != 0 {
 			t.Fatalf("bounds=%d buckets=%d: rows=%d rejects=%+v, want 1 row, 0 rejects", limit-1, limit, len(rows), rejects)
 		}
+		assertHistRowCountsConsistent(t, rows[0])
 		rows, rejects = MetricRows(buildHist(limit, limit+1, false), Options{Limits: lim})
 		want := Rejection{Index: 0, Reason: ReasonCollectionSize, FieldPath: "bucket_counts", Limit: limit, Actual: limit + 1}
 		if len(rows) != 0 || len(rejects) != 1 || rejects[0] != want {
