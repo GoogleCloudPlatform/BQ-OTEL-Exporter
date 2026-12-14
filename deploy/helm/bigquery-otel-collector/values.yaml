@@ -183,9 +183,15 @@ persistentQueue:
   # Explicit values distinct from "<release>" create a dedicated headless
   # Service and are validated as DNS-1035 labels (starting with a lowercase
   # letter). Leaving this empty on a digit-leading release (such as "1-prod")
-  # skips that check and still renders a "<release>-headless" Service. Pinning
-  # equal to "<release>" creates no new headless Service and accepts any valid
-  # DNS-1123 release name (including legacy digit-leading names like "1-prod").
+  # or a release name longer than 54 characters fails fresh installs and
+  # offline `helm template` renders because "<release>-headless" is not a
+  # valid DNS-1035 Service name (1-63 chars starting with a lowercase letter),
+  # while live `helm upgrade` still preserves an existing StatefulSet via
+  # `lookup`. For offline upgrades of an existing digit-leading DNS-1123
+  # release, pin equal to "<release>" (creates no new headless Service and
+  # accepts any valid DNS-1123 release name, such as "1-prod"); for fresh
+  # installs, set an explicit DNS-1035 label or use a lowercase-letter-starting
+  # release name of at most 54 characters.
   serviceName: ""
   storageClass: ""
   size: 1Gi

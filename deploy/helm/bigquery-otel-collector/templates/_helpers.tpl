@@ -192,7 +192,9 @@ Resolve the StatefulSet spec.serviceName when persistentQueue.enabled is true:
      spec.serviceName via `lookup` (for example `<release>` from v0.1.0/v0.2.0
      installs) so upgrades succeed in place.
   3. On fresh installs or offline `helm template` renders (where `lookup`
-     returns an empty map), defaults to `<release>-headless`.
+     returns an empty map), defaults to `<release>-headless`, which must be
+     a valid DNS-1035 label (1-63 chars starting with a lowercase letter, so a
+     lowercase-letter-starting release name of at most 54 characters).
 */ -}}
 {{- define "bigquery-otel-collector.statefulSetServiceName" -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
@@ -223,7 +225,11 @@ Resolve the StatefulSet spec.serviceName when persistentQueue.enabled is true:
 {{- if ne $existingSvc "" -}}
 {{- $existingSvc -}}
 {{- else -}}
-{{- printf "%s-headless" .Release.Name -}}
+{{- $defaultSvc := printf "%s-headless" .Release.Name -}}
+{{- if not (regexMatch "^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$" $defaultSvc) -}}
+{{- fail (printf "default headless Service name %q derived from release name %q is not a valid DNS-1035 label (1-63 lowercase alphanumeric characters or '-', starting with a lowercase letter and ending with an alphanumeric character): for an offline upgrade of an existing v0.1.0/v0.2.0 StatefulSet release, pin persistentQueue.serviceName=%q; for a fresh install or a new dedicated headless Service, set persistentQueue.serviceName to a valid DNS-1035 label (or use a lowercase-letter-starting release name of at most 54 characters)" $defaultSvc .Release.Name .Release.Name) -}}
+{{- end -}}
+{{- $defaultSvc -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
