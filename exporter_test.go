@@ -4118,6 +4118,57 @@ func TestStartFailsClosedWhenOffloaderCannotBeBuilt(t *testing.T) {
 	}
 }
 
+func TestStartFailsClosedWhenLimitsInvalid(t *testing.T) {
+	cases := []struct {
+		name string
+		set  func(*LimitsConfig, int)
+	}{
+		{"max_attribute_count", func(l *LimitsConfig, v int) { l.MaxAttributeCount = v }},
+		{"max_event_count", func(l *LimitsConfig, v int) { l.MaxEventCount = v }},
+		{"max_link_count", func(l *LimitsConfig, v int) { l.MaxLinkCount = v }},
+		{"max_nesting_depth", func(l *LimitsConfig, v int) { l.MaxNestingDepth = v }},
+		{"max_collection_size", func(l *LimitsConfig, v int) { l.MaxCollectionSize = v }},
+		{"max_attribute_key_bytes", func(l *LimitsConfig, v int) { l.MaxAttributeKeyBytes = v }},
+		{"max_value_bytes", func(l *LimitsConfig, v int) { l.MaxValueBytes = v }},
+	}
+	tel := component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()}
+	for _, tc := range cases {
+		for _, badVal := range []int{0, -1} {
+			cfg := validConfig()
+			tc.set(&cfg.Limits, badVal)
+			e, err := newTracesExporter(tel, cfg)
+			if err != nil {
+				t.Fatalf("%s=%d newTracesExporter failed unexpectedly: %v", tc.name, badVal, err)
+			}
+			startErr := e.start(context.Background(), componenttest.NewNopHost())
+			if startErr == nil {
+				t.Fatalf("%s=%d expected start to fail closed when Validate was skipped", tc.name, badVal)
+			}
+			if !strings.Contains(startErr.Error(), "validating limits") || !strings.Contains(startErr.Error(), tc.name) {
+				t.Fatalf("%s=%d start error = %v, want validating limits and %s", tc.name, badVal, startErr, tc.name)
+			}
+		}
+	}
+
+	t.Run("invalid_limits_preserved_alongside_offloader_error", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Limits.MaxValueBytes = 0
+		cfg.Offload.Enabled = true
+		cfg.Offload.Bucket = ""
+		e, err := newTracesExporter(tel, cfg)
+		if err != nil {
+			t.Fatalf("newTracesExporter failed unexpectedly: %v", err)
+		}
+		startErr := e.start(context.Background(), componenttest.NewNopHost())
+		if startErr == nil {
+			t.Fatal("expected start to fail closed when both limits and offload are invalid")
+		}
+		if !strings.Contains(startErr.Error(), "validating limits:") || !strings.Contains(startErr.Error(), "building offloader:") {
+			t.Fatalf("start error = %v, want both validating limits: and building offloader:", startErr)
+		}
+	})
+}
+
 func TestStartLogsWarnWhenRetryOnFailureDisabled(t *testing.T) {
 	srv := bqfake.NewServer(t)
 	cfg := validConfig()
