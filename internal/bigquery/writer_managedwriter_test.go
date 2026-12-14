@@ -1315,3 +1315,90 @@ func TestManagedWriterLiveAdditiveAlterTableAcrossStreamPool(t *testing.T) {
 		t.Fatalf("decoded v3 row extra_meta = %#v (row=%#v), want map[cluster:us-central1]", lastRow["extra_meta"], lastRow)
 	}
 }
+
+func TestManagedWriterSimplexDoubleCloseReturnsNil(t *testing.T) {
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", "")
+
+	srv := bqfake.NewServer(t)
+	ctx := t.Context()
+
+	tableSchema := &storagepb.TableSchema{
+		Fields: []*storagepb.TableFieldSchema{
+			{Name: "event_id", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_REQUIRED},
+		},
+	}
+	if err := srv.SeedTable("proj", "ds", "events", tableSchema); err != nil {
+		t.Fatalf("SeedTable: %v", err)
+	}
+	rawDesc, err := adapt.StorageSchemaToProto2Descriptor(tableSchema, "root")
+	if err != nil {
+		t.Fatalf("StorageSchemaToProto2Descriptor: %v", err)
+	}
+	md := rawDesc.(protoreflect.MessageDescriptor)
+	writerDP, err := adapt.NormalizeDescriptor(md)
+	if err != nil {
+		t.Fatalf("NormalizeDescriptor: %v", err)
+	}
+
+	m := dynamicpb.NewMessage(md)
+	m.Set(md.Fields().ByName("event_id"), protoreflect.ValueOfString("evt-1"))
+	rowBytes, err := proto.Marshal(m)
+	if err != nil {
+		t.Fatalf("proto.Marshal: %v", err)
+	}
+
+	client, err := managedwriter.NewClient(ctx, "proj", srv.WriteClientOptions()...)
+	if err != nil {
+		t.Fatalf("managedwriter.NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	multiplexed := false
+	w := NewWriter(ctx, client, WriterOptions{
+		Project:             "proj",
+		Dataset:             "ds",
+		Table:               "events",
+		Descriptor:          writerDP,
+		MaxRequestBytes:     1 << 20,
+		MaxInflightRequests: 10,
+		MaxInflightBytes:    1 << 20,
+		TraceID:             "writer-double-close-test",
+		Multiplexed:         &multiplexed,
+	})
+	if out := w.Append(ctx, [][]byte{rowBytes}); out.Err != nil || out.AcknowledgedRows != 1 {
+		t.Fatalf("w.Append() = %+v, want AcknowledgedRows=1 and Err=nil", out)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("first w.Close() = %v, want nil", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("second w.Close() = %v, want nil", err)
+	}
+
+	// Direct ManagedStream double-Close in simplex mode triggers managedwriter's
+	// "writer not currently attached" error on the second call, which realStream.Close
+	// must normalize to nil.
+	ms, err := client.NewManagedStream(ctx,
+		managedwriter.WithType(managedwriter.DefaultStream),
+		managedwriter.WithDestinationTable(managedwriter.TableParentFromParts("proj", "ds", "events")),
+		managedwriter.WithSchemaDescriptor(writerDP),
+	)
+	if err != nil {
+		t.Fatalf("NewManagedStream: %v", err)
+	}
+	res, err := ms.AppendRows(ctx, [][]byte{rowBytes})
+	if err != nil {
+		t.Fatalf("ms.AppendRows: %v", err)
+	}
+	if _, err := res.GetResult(ctx); err != nil {
+		t.Fatalf("res.GetResult: %v", err)
+	}
+	rs := realStream{ms: ms}
+	if err := rs.Close(); err != nil {
+		t.Fatalf("first realStream.Close() = %v, want nil", err)
+	}
+	if err := rs.Close(); err != nil {
+		t.Fatalf("second realStream.Close() = %v, want nil", err)
+	}
+}

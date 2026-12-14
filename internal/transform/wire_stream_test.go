@@ -1474,3 +1474,167 @@ func TestStreamRowsSharedAttributesExactMaxDepthBoundaryEmittedIntact(t *testing
 		}
 	})
 }
+
+func TestOffloadDuplicateKeysEmitSingleObjectRefAfterRedaction(t *testing.T) {
+	red, err := redact.New(redact.Config{
+		BlockedKeys:     []string{"password"},
+		MaxNestingDepth: 16,
+	})
+	if err != nil {
+		t.Fatalf("redact.New: %v", err)
+	}
+
+	store := offload.NewMemoryBlobStore()
+	off, err := offload.New(store, offload.Options{
+		Bucket:         "dedup-refs-bucket",
+		Prefix:         "otel",
+		MinBytes:       32,
+		MaxObjectBytes: 4096,
+		Now:            func() time.Time { return time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("offload.New: %v", err)
+	}
+
+	opts := transform.Options{
+		Limits:           transform.DefaultLimits(),
+		Now:              func() time.Time { return time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC) },
+		Redactor:         red,
+		PayloadOffloader: off,
+		Contract:         schema.ContractV1Candidate,
+	}
+
+	firstPrompt := strings.Repeat("A", 64)
+	secondPrompt := strings.Repeat("B", 64)
+
+	t.Run("logs_duplicate_prompt_plus_blocked_password", func(t *testing.T) {
+		raw := fmt.Sprintf(`{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"svc"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000000000000000","attributes":[`+
+			`{"key":"prompt","value":{"stringValue":%q}},`+
+			`{"key":"prompt","value":{"stringValue":%q}},`+
+			`{"key":"password","value":{"stringValue":"super-secret-value"}}`+
+			`]}]}]}]}`, firstPrompt, secondPrompt)
+		ld, err := (&plog.JSONUnmarshaler{}).UnmarshalLogs([]byte(raw))
+		if err != nil {
+			t.Fatalf("UnmarshalLogs: %v", err)
+		}
+
+		rows, rejects := transform.LogRows(ld, opts)
+		if len(rejects) != 0 || len(rows) != 1 {
+			t.Fatalf("LogRows = (rows=%d, rejects=%+v), want 1 row", len(rows), rejects)
+		}
+		rowRefs, ok := rows[0]["object_refs"].([]transform.Row)
+		if !ok || len(rowRefs) != 1 {
+			t.Fatalf("LogRows object_refs = %#v, want exactly 1 entry", rows[0]["object_refs"])
+		}
+		rowAttrs, _ := rows[0]["attributes"].(string)
+		if !strings.Contains(rowAttrs, "<offloaded:"+rowRefs[0]["uri"].(string)+">") {
+			t.Fatalf("LogRows attributes missing offloaded placeholder: %s", rowAttrs)
+		}
+		if strings.Contains(rowAttrs, "super-secret-value") || !strings.Contains(rowAttrs, redact.DefaultMaskReplacement) {
+			t.Fatalf("LogRows attributes did not redact password: %s", rowAttrs)
+		}
+
+		logEnc, err := protoenc.New(schema.LogsTableSchema())
+		if err != nil {
+			t.Fatalf("protoenc.New(logs): %v", err)
+		}
+		logMD := buildTestMessageDescriptor(t, "dup_offload_logs", logEnc.Descriptor())
+
+		enc, kept, sRej, drops := transform.StreamLogRows(ld, opts, 1<<20, logEnc)
+		if len(enc) != 1 || len(kept) != 1 || len(sRej) != 0 || len(drops) != 0 {
+			t.Fatalf("StreamLogRows = (enc=%d kept=%v rej=%+v drops=%+v)", len(enc), kept, sRej, drops)
+		}
+		msg := dynamicpb.NewMessage(logMD)
+		if err := proto.Unmarshal(enc[0], msg); err != nil {
+			t.Fatalf("proto.Unmarshal: %v", err)
+		}
+		refsList := msg.Get(logMD.Fields().ByName("object_refs")).List()
+		if refsList.Len() != 1 {
+			t.Fatalf("decoded StreamLogRows object_refs len = %d, want 1", refsList.Len())
+		}
+		refMsg := refsList.Get(0).Message()
+		gotURI := refMsg.Get(refMsg.Descriptor().Fields().ByName("uri")).String()
+		if gotURI != rowRefs[0]["uri"] {
+			t.Fatalf("decoded object_refs[0].uri = %q, want %q", gotURI, rowRefs[0]["uri"])
+		}
+		streamAttrs := msg.Get(logMD.Fields().ByName("attributes")).String()
+		if !strings.Contains(streamAttrs, "<offloaded:"+gotURI+">") || strings.Contains(streamAttrs, "super-secret-value") {
+			t.Fatalf("decoded StreamLogRows attributes unexpected: %s", streamAttrs)
+		}
+	})
+
+	t.Run("logs_distinct_keys_identical_content_keep_two_refs", func(t *testing.T) {
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", "svc")
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		lr.Attributes().PutStr("prompt_a", firstPrompt)
+		lr.Attributes().PutStr("prompt_b", firstPrompt)
+		lr.Attributes().PutStr("password", "super-secret-value")
+
+		rows, rejects := transform.LogRows(ld, opts)
+		if len(rejects) != 0 || len(rows) != 1 {
+			t.Fatalf("LogRows = (rows=%d, rejects=%+v), want 1 row", len(rows), rejects)
+		}
+		rowRefs, ok := rows[0]["object_refs"].([]transform.Row)
+		if !ok || len(rowRefs) != 2 {
+			t.Fatalf("LogRows object_refs = %#v, want 2 entries for distinct keys", rows[0]["object_refs"])
+		}
+
+		logEnc, err := protoenc.New(schema.LogsTableSchema())
+		if err != nil {
+			t.Fatalf("protoenc.New(logs): %v", err)
+		}
+		logMD := buildTestMessageDescriptor(t, "distinct_offload_logs", logEnc.Descriptor())
+		enc, _, sRej, drops := transform.StreamLogRows(ld, opts, 1<<20, logEnc)
+		if len(enc) != 1 || len(sRej) != 0 || len(drops) != 0 {
+			t.Fatalf("StreamLogRows = (enc=%d rej=%+v drops=%+v)", len(enc), sRej, drops)
+		}
+		msg := dynamicpb.NewMessage(logMD)
+		if err := proto.Unmarshal(enc[0], msg); err != nil {
+			t.Fatalf("proto.Unmarshal: %v", err)
+		}
+		if got := msg.Get(logMD.Fields().ByName("object_refs")).List().Len(); got != 2 {
+			t.Fatalf("decoded StreamLogRows object_refs len = %d, want 2", got)
+		}
+	})
+
+	t.Run("spans_duplicate_prompt_plus_blocked_password", func(t *testing.T) {
+		raw := fmt.Sprintf(`{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"svc"}}]},"scopeSpans":[{"spans":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0102030405060708","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000001000000000","attributes":[`+
+			`{"key":"prompt","value":{"stringValue":%q}},`+
+			`{"key":"prompt","value":{"stringValue":%q}},`+
+			`{"key":"password","value":{"stringValue":"super-secret-value"}}`+
+			`]}]}]}]}`, firstPrompt, secondPrompt)
+		td, err := (&ptrace.JSONUnmarshaler{}).UnmarshalTraces([]byte(raw))
+		if err != nil {
+			t.Fatalf("UnmarshalTraces: %v", err)
+		}
+
+		rows, rejects := transform.SpanRows(td, opts)
+		if len(rejects) != 0 || len(rows) != 1 {
+			t.Fatalf("SpanRows = (rows=%d, rejects=%+v), want 1 row", len(rows), rejects)
+		}
+		rowRefs, ok := rows[0]["object_refs"].([]transform.Row)
+		if !ok || len(rowRefs) != 1 {
+			t.Fatalf("SpanRows object_refs = %#v, want 1 entry", rows[0]["object_refs"])
+		}
+
+		spanEnc, err := protoenc.New(schema.SpansTableSchema())
+		if err != nil {
+			t.Fatalf("protoenc.New(spans): %v", err)
+		}
+		spanMD := buildTestMessageDescriptor(t, "dup_offload_spans", spanEnc.Descriptor())
+		enc, _, sRej, drops := transform.StreamSpanRows(td, opts, 1<<20, spanEnc)
+		if len(enc) != 1 || len(sRej) != 0 || len(drops) != 0 {
+			t.Fatalf("StreamSpanRows = (enc=%d rej=%+v drops=%+v)", len(enc), sRej, drops)
+		}
+		msg := dynamicpb.NewMessage(spanMD)
+		if err := proto.Unmarshal(enc[0], msg); err != nil {
+			t.Fatalf("proto.Unmarshal: %v", err)
+		}
+		if got := msg.Get(spanMD.Fields().ByName("object_refs")).List().Len(); got != 1 {
+			t.Fatalf("decoded StreamSpanRows object_refs len = %d, want 1", got)
+		}
+	})
+}
