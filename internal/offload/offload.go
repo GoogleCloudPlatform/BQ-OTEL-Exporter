@@ -246,7 +246,7 @@ func NewGCSBlobStore(ctx context.Context, opts ...option.ClientOption) (*GCSBlob
 	if err != nil {
 		return nil, fmt.Errorf("creating GCS HTTP client: %w", err)
 	}
-	base := strings.TrimRight(endpoint, "/")
+	base := endpoint
 	if base == "" {
 		base = defaultGCSEndpoint
 	} else if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
@@ -404,10 +404,11 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 	if err := json.Unmarshal(body, &meta); err != nil {
 		return ObjectMetadata{}, fmt.Errorf("decoding GCS upload response: %w", err)
 	}
-	if strings.TrimSpace(meta.Generation) == "" {
+	gen := strings.TrimSpace(meta.Generation)
+	if gen == "" {
 		return ObjectMetadata{}, errors.New("decoding GCS upload response: missing generation")
 	}
-	return parseGCSObjectMetadata(meta.Generation, meta.Updated, meta.MD5Hash), nil
+	return parseGCSObjectMetadata(gen, meta.Updated, meta.MD5Hash), nil
 }
 
 func (s *GCSBlobStore) fetchExistingMetadata(
@@ -450,7 +451,8 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 	if err := json.Unmarshal(body, &meta); err != nil {
 		return ObjectMetadata{}, fmt.Errorf("decoding existing GCS object metadata: %w", err)
 	}
-	if strings.TrimSpace(meta.Generation) == "" {
+	gen := strings.TrimSpace(meta.Generation)
+	if gen == "" {
 		return ObjectMetadata{}, errors.New("decoding existing GCS object metadata: missing generation")
 	}
 	if meta.Size != "" {
@@ -470,7 +472,7 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 		return ObjectMetadata{}, fmt.Errorf("%w: existing=%q requested=%q",
 			errObjectContentTypeMismatch, meta.ContentType, wantContentType)
 	}
-	parsed := parseGCSObjectMetadata(meta.Generation, meta.Updated, meta.MD5Hash)
+	parsed := parseGCSObjectMetadata(gen, meta.Updated, meta.MD5Hash)
 	if parsed.MD5Hex != "" && wantMD5Hex != "" && parsed.MD5Hex != wantMD5Hex {
 		return ObjectMetadata{}, &ObjectMD5MismatchError{
 			Object:   object,
@@ -482,7 +484,7 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 }
 
 func parseGCSObjectMetadata(generation, updated, md5HashB64 string) ObjectMetadata {
-	out := ObjectMetadata{Version: generation}
+	out := ObjectMetadata{Version: strings.TrimSpace(generation)}
 	if updated != "" {
 		if ts, err := time.Parse(time.RFC3339Nano, updated); err == nil {
 			if micros := ts.UnixMicro(); micros > 0 {
