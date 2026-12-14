@@ -175,7 +175,12 @@ messages before creating `otel_alerts_bq`:
    `-var="enable_continuous_queries=true"` (or your original var file) resets
    `enable_continuous_queries` to its default `false` and plans to destroy the
    alert table and topic (`alerts_deletion_protection` defaults to `false`).
-2. Cancel the running v0.2.0 Continuous Query jobs (`bq cancel <job_id>`).
+2. Record a cutoff UTC timestamp (for example
+   `UPGRADE_START="$(date -u +%Y-%m-%dT%H:%M:%SZ)"`) before cancelling the
+   running v0.2.0 Continuous Query jobs (`bq cancel <job_id>`), or record each
+   stopped job's epoch-millisecond end timestamp (`statistics.endTime` from
+   `bq show --format=prettyjson -j <job_id>`). You will need this cutoff if the
+   pause before starting the replacement jobs exceeds 10 minutes.
 3. Run `terraform -chdir=deploy/terraform apply` with the same var file or
    `-var` flags to update the rendered templates and create `otel_alerts_bq`:
 
@@ -193,6 +198,20 @@ messages before creating `otel_alerts_bq`:
    (note that `seek --time=...` acknowledges and skips unread backlog), run
    `gcloud pubsub subscriptions seek <subscription> --time=$(date -u +%Y-%m-%dT%H:%M:%SZ)`.
 5. Start the new Continuous Query jobs from `continuous_queries_bq_cli_commands`.
+   Because `continuous_queries_bq_cli_commands` and
+   `continuous_queries_rendered_sql` default each `APPENDS` call to
+   `CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE`, a pause longer than 10 minutes
+   between cancelling the v0.2.0 jobs and starting the replacement jobs will
+   skip spans committed while no job was publishing. If the maintenance pause
+   exceeded (or may exceed) 10 minutes, use the SQL from
+   `continuous_queries_rendered_sql` and replace
+   `CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE` in the initial `APPENDS` lower
+   bound with `TIMESTAMP('<recorded_timestamp>')` for an ISO-8601 UTC cutoff
+   (or `TIMESTAMP_MILLIS(<end_time_ms>)` when using `statistics.endTime`,
+   which BigQuery returns as epoch milliseconds; keep the bound within the
+   dataset's time-travel window, 7 days by default), relying on `alert_id`
+   deduplication by downstream subscribers or queries over `otel_alerts` for
+   any overlap.
 
 ## Running a Continuous Query with `bq`
 
