@@ -2685,10 +2685,13 @@ const maxCloseErrorDepth = 64
 
 // isExpectedStreamCloseError matches managedwriter's expected terminal close
 // sentinels (io.EOF, context.Canceled, and the exact non-multiplexed detach
-// message) through single-error wrappers and multi-error joins. Multi-error
-// wrappers are inspected before single-error unwrapping, custom Is, and Error()
-// so one expected branch or first-child message cannot mask unrelated siblings,
-// and single-error wrappers are unwrapped before matching bare Error() text.
+// message) through single-error wrappers and multi-error joins. Every non-nil
+// child of a multi-error reached during traversal must match, so multi-error
+// wrappers are inspected before custom Is, single-error Unwrap, and Error()
+// to prevent an expected branch or first-child message from masking unrelated
+// siblings. For a single-error wrapper, its own matching Is is authoritative
+// and stops traversal before unwrapping any inner errors.Join or multi-error;
+// otherwise single-error wrappers are unwrapped before matching bare Error().
 func isExpectedStreamCloseError(err error) bool {
 	return isExpectedStreamCloseErrorDepth(err, 0)
 }
