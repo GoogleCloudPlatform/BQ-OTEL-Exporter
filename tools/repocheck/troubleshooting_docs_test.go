@@ -518,7 +518,7 @@ func tsIsShellSep(tok string) bool {
 
 var (
 	tsShellRedirOpOnlyRE = regexp.MustCompile(`^(?:[0-9]*(?:>>|>\|?|<>|<)|&>>?)$`)
-	tsShellRedirInlineRE = regexp.MustCompile(`^(?:[0-9]*(?:>&[0-9-]+|<&[0-9-]+|>>?\S+|>\|\S+)|&>>?\S+|[0-9]+<\S+)$`)
+	tsShellRedirInlineRE = regexp.MustCompile(`^(?:[0-9]*(?:>&[0-9-]+|<&[0-9-]+|>>?\S+|>\|\S+|<>\S+)|&>>?\S+|[0-9]+<\S+)$`)
 )
 
 // tsShellRedirOp reports whether tok is a shell redirection token and, if so,
@@ -3662,6 +3662,15 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 			},
 		},
 		{
+			name: "cmd_subst_quoted_and_escaped_parens_conflict_fails_closed",
+			doc:  "```bash\nbq-quarantine-replay -bq-project=$(echo \")\") -bq-dataset=$(echo ')') -bq-table=$(echo \\)) -input=/tmp/quarantine.jsonl\n```\n",
+			want: []string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-dataset",
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-table",
+			},
+		},
+		{
 			name: "placeholder_path_before_cli_conflict_fails_closed",
 			doc:  "```bash\n<path-to>/bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
 			want: []string{
@@ -3917,9 +3926,24 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 			want: wantOtherMissing,
 		},
 		{
+			name: "rw_redir_and_stdin_redir_after_valid_invocation_passes",
+			doc:  "```bash\nbq-quarantine-replay -input=/tmp/q.jsonl -output=/tmp/q.jsonl <>/tmp/f </dev/null\n```\n",
+			want: wantOtherMissing,
+		},
+		{
+			name: "positional_argument_before_double_dash_fails_closed",
+			doc:  "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -dry-run true\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay does not accept positional argument "true"`}, wantOtherMissing...),
+		},
+		{
 			name: "go_build_output_binary_name_is_not_treated_as_running_cli",
 			doc:  "```bash\ngo build -o bq-quarantine-replay ./cmd/bq-quarantine-replay\n```\n",
 			want: wantAllMissing,
+		},
+		{
+			name: "go_build_then_run_built_binary_unknown_flag_fails_closed",
+			doc:  "```bash\ngo build -o bq-quarantine-replay ./cmd/bq-quarantine-replay && ./bq-quarantine-replay -bogus-flag=1\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay uses unknown flag "-bogus-flag=1"`}, wantOtherMissing...),
 		},
 		{
 			name: "command_v_query_is_not_treated_as_running_cli",
