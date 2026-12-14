@@ -321,6 +321,207 @@ func isShellEnvAssign(word string) bool {
 	return true
 }
 
+func cqUpgradeShellStatements(section string) []string {
+	var stmts []string
+	var proseBuf strings.Builder
+	lines := strings.Split(strings.ReplaceAll(section, "\r\n", "\n"), "\n")
+
+	inFence := false
+	fenceLen := 0
+	fenceLang := ""
+	var fenceLines []string
+
+	stripBlockquote := func(line string) string {
+		s := strings.TrimLeft(line, " \t")
+		for strings.HasPrefix(s, ">") {
+			s = strings.TrimLeft(s[1:], " \t")
+		}
+		return s
+	}
+
+	flushFence := func() {
+		lang := strings.ToLower(strings.TrimSpace(fenceLang))
+		switch lang {
+		case "", "bash", "sh", "shell":
+			for _, cmd := range logicalShellCommands(strings.Join(fenceLines, "\n")) {
+				stmts = append(stmts, splitSimpleShellStatements(cmd)...)
+			}
+		}
+		inFence = false
+		fenceLen = 0
+		fenceLang = ""
+		fenceLines = nil
+	}
+
+	for _, rawLine := range lines {
+		trimmed := stripBlockquote(rawLine)
+		if !inFence {
+			if strings.HasPrefix(trimmed, "```") {
+				n := 0
+				for n < len(trimmed) && trimmed[n] == '`' {
+					n++
+				}
+				rest := strings.TrimSpace(trimmed[n:])
+				if !strings.Contains(rest, "`") {
+					inFence = true
+					fenceLen = n
+					fields := strings.Fields(rest)
+					if len(fields) > 0 {
+						fenceLang = fields[0]
+					}
+					fenceLines = nil
+					proseBuf.WriteByte('\n')
+					continue
+				}
+			}
+			proseBuf.WriteString(rawLine)
+			proseBuf.WriteByte('\n')
+			continue
+		}
+		if strings.HasPrefix(trimmed, "```") {
+			n := 0
+			for n < len(trimmed) && trimmed[n] == '`' {
+				n++
+			}
+			if n >= fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
+				flushFence()
+				continue
+			}
+		}
+		fenceLines = append(fenceLines, trimmed)
+	}
+	if inFence {
+		flushFence()
+	}
+
+	for _, m := range dfxInlineCodeRE.FindAllStringSubmatch(proseBuf.String(), -1) {
+		span := strings.ReplaceAll(m[1], "\r\n", "\n")
+		if strings.Contains(span, "\n") {
+			var kept []string
+			for _, ln := range strings.Split(span, "\n") {
+				t := strings.TrimSpace(ln)
+				if t == "" || strings.HasPrefix(t, "#") {
+					continue
+				}
+				if hasTrailingUnescapedBackslash(t) {
+					t = strings.TrimRight(t[:len(t)-1], " \t")
+				}
+				if t != "" {
+					kept = append(kept, t)
+				}
+			}
+			span = strings.Join(kept, " ")
+		}
+		stmts = append(stmts, splitSimpleShellStatements(span)...)
+	}
+	return stmts
+}
+
+var cqBQBoolFlags = map[string]bool{
+	"-j":                        true,
+	"--job":                     true,
+	"--nojob":                   true,
+	"-q":                        true,
+	"--quiet":                   true,
+	"--headless":                true,
+	"--debug_mode":              true,
+	"--use_gce_service_account": true,
+	"--nosynchronous_mode":      true,
+	"--synchronous_mode":        true,
+	"-n":                        true,
+	"--nouse_legacy_sql":        true,
+	"--use_legacy_sql":          true,
+}
+
+func cqUpgradeBqShowProblems(upgradeSection string) []string {
+	var probs []string
+	bqShowCount := 0
+
+	for _, stmt := range cqUpgradeShellStatements(upgradeSection) {
+		words := splitQuickstartShellWords(stmt)
+		idx := 0
+		for idx < len(words) && isShellEnvAssign(words[idx]) {
+			idx++
+		}
+		if idx < len(words) && words[idx] == "env" {
+			idx++
+			for idx < len(words) && (isShellEnvAssign(words[idx]) || strings.HasPrefix(words[idx], "-")) {
+				idx++
+			}
+		}
+		if idx >= len(words) || path.Base(words[idx]) != "bq" {
+			continue
+		}
+
+		args := words[idx+1:]
+		jobFlagEnabled := false
+		jobFlagDisabled := false
+		applyJobFlag := func(w string) {
+			switch {
+			case w == "-j" || w == "--job" || w == "--job=true":
+				jobFlagEnabled = true
+			case w == "--nojob" || strings.HasPrefix(w, "--job="):
+				jobFlagEnabled = false
+				jobFlagDisabled = true
+			}
+		}
+
+		subcmd := ""
+		subIdx := -1
+		for i := 0; i < len(args); i++ {
+			w := args[i]
+			if w == "--" {
+				break
+			}
+			if strings.HasPrefix(w, "-") {
+				applyJobFlag(w)
+				if !strings.Contains(w, "=") && !cqBQBoolFlags[w] && i+1 < len(args) &&
+					!strings.HasPrefix(args[i+1], "-") && args[i+1] != "show" {
+					i++
+				}
+				continue
+			}
+			subcmd = w
+			subIdx = i
+			break
+		}
+		if subcmd != "show" {
+			continue
+		}
+		bqShowCount++
+
+		var jobIDs []string
+		afterDoubleDash := false
+		for i := subIdx + 1; i < len(args); i++ {
+			w := args[i]
+			if !afterDoubleDash && w == "--" {
+				afterDoubleDash = true
+				continue
+			}
+			if !afterDoubleDash && strings.HasPrefix(w, "-") {
+				applyJobFlag(w)
+				if !strings.Contains(w, "=") && !cqBQBoolFlags[w] && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+					i++
+				}
+				continue
+			}
+			if strings.TrimSpace(w) != "" {
+				jobIDs = append(jobIDs, w)
+			}
+		}
+		if !jobFlagEnabled || jobFlagDisabled {
+			probs = append(probs, "deploy/continuous-queries/README.md upgrade section `bq show` command must pass -j or --job for job IDs: "+stmt)
+		} else if len(jobIDs) == 0 {
+			probs = append(probs, "deploy/continuous-queries/README.md upgrade section `bq show` command must pass -j or --job for job IDs (missing job ID): "+stmt)
+		}
+	}
+
+	if bqShowCount == 0 && (strings.Contains(strings.ToLower(upgradeSection), "bq show") || strings.Contains(upgradeSection, "statistics.endTime")) {
+		probs = append(probs, "deploy/continuous-queries/README.md upgrade section `bq show` command must pass -j or --job for job IDs")
+	}
+	return probs
+}
+
 func cqUpgradeReadmeProblems(cqReadme string) []string {
 	_, afterUpgrade, hasUpgrade := strings.Cut(cqReadme, "### Upgrading from v0.2.0 Flat-Field Continuous Queries")
 	if !hasUpgrade {
@@ -409,6 +610,7 @@ func cqUpgradeReadmeProblems(cqReadme string) []string {
 				vars := map[string]string{}
 				missingVarValue := false
 				missingVarFileValue := false
+				emptyVarFileValue := false
 				varFileOverrodeProject := false
 				varFileOverrodeCQ := false
 				recordVar := func(assign string) {
@@ -433,6 +635,13 @@ func cqUpgradeReadmeProblems(cqReadme string) []string {
 					}
 					clear(vars)
 				}
+				handleVarFile := func(pathVal string) {
+					if strings.TrimSpace(pathVal) == "" {
+						emptyVarFileValue = true
+						return
+					}
+					recordVarFile()
+				}
 				for i := subIdx + 1; i < len(args); i++ {
 					w := args[i]
 					if w == "--" {
@@ -455,14 +664,18 @@ func cqUpgradeReadmeProblems(cqReadme string) []string {
 						}
 						continue
 					}
-					if strings.HasPrefix(w, "-var-file=") || strings.HasPrefix(w, "--var-file=") {
-						recordVarFile()
+					if v, ok := strings.CutPrefix(w, "-var-file="); ok {
+						handleVarFile(v)
+						continue
+					}
+					if v, ok := strings.CutPrefix(w, "--var-file="); ok {
+						handleVarFile(v)
 						continue
 					}
 					if w == "-var-file" || w == "--var-file" {
 						if i+1 < len(args) {
 							i++
-							recordVarFile()
+							handleVarFile(args[i])
 						} else {
 							missingVarFileValue = true
 						}
@@ -474,6 +687,9 @@ func cqUpgradeReadmeProblems(cqReadme string) []string {
 				}
 				if missingVarFileValue {
 					probs = append(probs, "deploy/continuous-queries/README.md upgrade `terraform "+subcmd+"` command has dangling -var-file flag: "+stmt)
+				}
+				if emptyVarFileValue {
+					probs = append(probs, "deploy/continuous-queries/README.md upgrade `terraform "+subcmd+"` command has empty -var-file value: "+stmt)
 				}
 				if strings.TrimSpace(vars["project_id"]) == "" {
 					suffix := ""
@@ -524,12 +740,7 @@ func cqUpgradeReadmeProblems(cqReadme string) []string {
 	if !strings.Contains(beforeCancel, "before cancelling") {
 		probs = append(probs, "deploy/continuous-queries/README.md upgrade section must instruct recording the timestamp before cancelling jobs")
 	}
-	if strings.Contains(strings.ToLower(upgradeSection), "bq show") || strings.Contains(upgradeSection, "statistics.endTime") {
-		bqShowWithJob := regexp.MustCompile(`(?m)\bbq\s+show\b[^` + "`" + `\n]*\s(?:-j|--job(?:=true)?)\b`)
-		if !bqShowWithJob.MatchString(upgradeSection) {
-			probs = append(probs, "deploy/continuous-queries/README.md upgrade section `bq show` command must pass -j or --job for job IDs")
-		}
-	}
+	probs = append(probs, cqUpgradeBqShowProblems(upgradeSection)...)
 	afterCancel := upgradeSection
 	if cancelIdx >= 0 {
 		afterCancel = upgradeSection[cancelIdx:]
@@ -673,6 +884,36 @@ func TestContinuousQueriesUpgradeReadmeGuards(t *testing.T) {
 			wantSub: "upgrade `terraform plan` command missing -var enable_continuous_queries=true (overridden by later -var-file)",
 		},
 		{
+			name:    "apply_empty_var_file_eq_before_vars_rejected",
+			old:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			new:     "terraform -chdir=deploy/terraform apply \\\n     -var-file= \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			wantSub: "upgrade `terraform apply` command has empty -var-file value",
+		},
+		{
+			name:    "apply_empty_double_dash_var_file_eq_before_vars_rejected",
+			old:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			new:     "terraform -chdir=deploy/terraform apply \\\n     --var-file= \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			wantSub: "upgrade `terraform apply` command has empty -var-file value",
+		},
+		{
+			name:    "apply_empty_space_var_file_before_vars_rejected",
+			old:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			new:     "terraform -chdir=deploy/terraform apply \\\n     -var-file \"\" \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			wantSub: "upgrade `terraform apply` command has empty -var-file value",
+		},
+		{
+			name:    "apply_empty_double_dash_space_var_file_before_vars_rejected",
+			old:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			new:     "terraform -chdir=deploy/terraform apply \\\n     --var-file \"\" \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			wantSub: "upgrade `terraform apply` command has empty -var-file value",
+		},
+		{
+			name:    "apply_empty_var_file_after_vars_rejected",
+			old:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+			new:     "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\\n     -var-file= \\",
+			wantSub: "upgrade `terraform apply` command has empty -var-file value",
+		},
+		{
 			name:    "omits_record_verb_before_cancel",
 			old:     "Record a cutoff UTC timestamp",
 			new:     "Note a cutoff UTC timestamp",
@@ -700,6 +941,42 @@ func TestContinuousQueriesUpgradeReadmeGuards(t *testing.T) {
 			name:    "drops_bq_show_job_flag",
 			old:     "bq show --format=prettyjson -j <job_id>",
 			new:     "bq show --format=prettyjson <job_id>",
+			wantSub: "`bq show` command must pass -j or --job for job IDs",
+		},
+		{
+			name:    "bq_show_job_false_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq show --format=prettyjson --job=false <job_id>",
+			wantSub: "`bq show` command must pass -j or --job for job IDs",
+		},
+		{
+			name:    "bq_show_missing_job_id_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq show --format=prettyjson -j",
+			wantSub: "(missing job ID)",
+		},
+		{
+			name:    "bq_show_global_flag_missing_job_flag_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq --location=US show --format=prettyjson <job_id>",
+			wantSub: "`bq show` command must pass -j or --job for job IDs",
+		},
+		{
+			name:    "bq_show_second_inline_lookup_missing_job_flag_rejected",
+			old:     "`bq show --format=prettyjson -j <job_id>`",
+			new:     "`bq show --format=prettyjson -j <job_id>` or `bq show <job_id_2>`",
+			wantSub: "bq show <job_id_2>",
+		},
+		{
+			name:    "bq_show_second_fenced_lookup_missing_job_flag_rejected",
+			old:     "`bq show --format=prettyjson -j <job_id>`).",
+			new:     "`bq show --format=prettyjson -j <job_id>`).\n\n   ```bash\n   bq --location=US show \\\n     --format=prettyjson <job_id_2>\n   ```",
+			wantSub: "bq --location=US show --format=prettyjson <job_id_2>",
+		},
+		{
+			name:    "bq_show_removed_while_statistics_endtime_remains",
+			old:     "`bq show --format=prettyjson -j <job_id>`",
+			new:     "the BigQuery jobs API",
 			wantSub: "`bq show` command must pass -j or --job for job IDs",
 		},
 		{
@@ -795,25 +1072,54 @@ func TestContinuousQueriesUpgradeReadmeGuardsAcceptValidVariants(t *testing.T) {
 
 	cases := []struct {
 		name        string
+		old         string
 		replacement string
 	}{
 		{
 			name:        "single_quoted_and_space_separated_vars_and_env_prefix",
+			old:         applyVars,
 			replacement: "TF_IN_AUTOMATION=1 terraform -chdir='deploy/terraform' apply \\\n     -var='project_id=my-project' \\\n     -var enable_continuous_queries=true \\",
 		},
 		{
 			name:        "var_file_before_explicit_vars",
+			old:         applyVars,
 			replacement: "terraform -chdir=deploy/terraform apply \\\n     -var-file=prod.tfvars \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
 		},
 		{
 			name:        "vars_re_enabled_after_var_file",
+			old:         applyVars,
 			replacement: "terraform -chdir=deploy/terraform apply \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\\n     -var-file=prod.tfvars \\\n     -var=\"project_id=my-project\" \\\n     -var=\"enable_continuous_queries=true\" \\",
+		},
+		{
+			name:        "bq_show_with_global_flag",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq --location=US show --format=prettyjson -j <job_id>",
+		},
+		{
+			name:        "bq_show_with_space_separated_global_and_show_flags",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq --location US show --format prettyjson -j <job_id>",
+		},
+		{
+			name:        "bq_show_with_job_equals_true",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq show --format=prettyjson --job=true <job_id>",
+		},
+		{
+			name:        "bq_show_with_double_dash_job",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq show --format=prettyjson --job <job_id>",
+		},
+		{
+			name:        "bq_show_fenced_multiline_continuation",
+			old:         "`bq show --format=prettyjson -j <job_id>`).",
+			replacement: "`bq show --format=prettyjson -j <job_id>`).\n\n   ```bash\n   bq --location=US show \\\n     --format=prettyjson \\\n     -j <job_id>\n   ```",
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			mutated := strings.Replace(cqReadme, applyVars, tc.replacement, 1)
+			mutated := strings.Replace(cqReadme, tc.old, tc.replacement, 1)
 			if mutated == cqReadme {
 				t.Fatalf("mutation %q did not change deploy/continuous-queries/README.md", tc.name)
 			}
