@@ -540,8 +540,29 @@ func dashParseBranch(toks []dashTok, owner *dashQuery) (*dashBranch, error) {
 func dashParseItem(toks []dashTok, base int) (dashItem, error) {
 	it := dashItem{toks: toks, body: toks}
 	n := len(toks)
-	if n >= 3 && toks[n-2].up == "AS" && toks[n-2].depth == base && toks[n-1].depth == base &&
+	if n >= 3 && toks[n-2].kind == dashWord && toks[n-2].up == "AS" && toks[n-2].depth == base && toks[n-1].depth == base &&
 		(toks[n-1].kind == dashWord || toks[n-1].kind == dashIdent) {
+		for _, t := range toks[:n-2] {
+			if t.depth == base && t.kind == dashWord && t.up == "AS" {
+				return dashItem{}, fmt.Errorf("unexpected AS at depth %d before alias %q (missing comma?)", base, toks[n-1].text)
+			}
+		}
+		for i := 0; i+1 < n-2; i++ {
+			cur, next := toks[i], toks[i+1]
+			if cur.depth != base || next.depth != base {
+				continue
+			}
+			nextIsIdent := (next.kind == dashWord && !dashSQLKeywords[next.up]) || next.kind == dashIdent
+			if !nextIsIdent {
+				continue
+			}
+			curEndsExpr := (cur.kind == dashWord && !dashSQLKeywords[cur.up]) ||
+				cur.kind == dashIdent || cur.kind == dashString ||
+				cur.is(")") || cur.is("]")
+			if curEndsExpr {
+				return dashItem{}, fmt.Errorf("unexpected identifier %q after %q at depth %d (missing comma?)", next.text, cur.text, base)
+			}
+		}
 		it.name = toks[n-1].text
 		it.body = toks[:n-2]
 		return it, nil
@@ -671,8 +692,8 @@ var dashSQLKeywords = func() map[string]bool {
 		SELECT FROM WHERE GROUP ORDER BY HAVING QUALIFY LIMIT UNION INTERSECT EXCEPT ALL DISTINCT
 		AS AND OR NOT NULL IS IN TRUE FALSE CASE WHEN THEN ELSE END BETWEEN LIKE EXISTS
 		OVER PARTITION ASC DESC ROWS RANGE UNBOUNDED PRECEDING FOLLOWING CURRENT ROW NULLS FIRST LAST
-		INTERVAL YEAR MONTH WEEK DAY HOUR MINUTE SECOND MILLISECOND MICROSECOND
-		STRING INT64 FLOAT64 BOOL BYTES NUMERIC BIGNUMERIC TIMESTAMP DATE DATETIME TIME JSON ARRAY STRUCT
+		INTERVAL YEAR QUARTER MONTH WEEK DAY HOUR MINUTE SECOND MILLISECOND MICROSECOND
+		STRING INT64 FLOAT64 BOOL BYTES NUMERIC BIGNUMERIC TIMESTAMP DATE DATETIME TIME JSON GEOGRAPHY ARRAY STRUCT
 		JOIN LEFT RIGHT INNER OUTER CROSS FULL ON USING UNNEST WITH RECURSIVE DECLARE DEFAULT
 		OFFSET ORDINAL IGNORE RESPECT`) {
 		m[w] = true
@@ -1363,7 +1384,8 @@ func dashIsToJSONStringStruct(body []dashTok) bool {
 // dashValidateInnerPayloadStructFields parses the inner STRUCT(...) fields of a
 // TO_JSON_STRING(STRUCT(...)) payload expression and reports every field name
 // plus any parse error, empty slot, wildcard, unnamed expression, or duplicate
-// field name (case-insensitive, matching BigQuery STRUCT field uniqueness).
+// field name (case-insensitive, enforced as a project/JSON-serialization rule
+// since BigQuery typeless STRUCT syntax permits duplicate field names).
 func dashValidateInnerPayloadStructFields(body []dashTok) ([]string, []string) {
 	if !dashIsToJSONStringStruct(body) {
 		return nil, []string{"payload field does not wrap alert details in TO_JSON_STRING(STRUCT(...))"}
@@ -3985,6 +4007,12 @@ var dashMutations = []dashMutation{
 	{"looker_studio", "a Continuous Queries template leaves an inner payload field unnamed", "deploy/continuous-queries/tool_error_rate_alert.sql",
 		dashReplaceFirst("            JSON_VALUE(attributes, '$.\"gen_ai.tool.name\"') AS tool_name,\n", "            'prod:' || s.tool_name,\n"),
 		"payload STRUCT contains unnamed field"},
+	{"looker_studio", "a Continuous Queries template omits a comma between aliased inner payload fields", "deploy/continuous-queries/agent_latency_p95.sql",
+		dashReplaceFirst("            name AS span_name,\n            ROUND(duration_nano / 1e6, 3) AS duration_ms,", "            name AS span_name\n            ROUND(duration_nano / 1e6, 3) AS duration_ms,"),
+		"payload STRUCT field 0 parse error"},
+	{"looker_studio", "a Continuous Queries template omits a comma between an unaliased and aliased inner payload field", "deploy/continuous-queries/agent_latency_p95.sql",
+		dashReplaceFirst("            name AS span_name,\n            ROUND(duration_nano / 1e6, 3) AS duration_ms,", "            name\n            ROUND(duration_nano / 1e6, 3) AS duration_ms,"),
+		"payload STRUCT field 0 parse error"},
 	{"looker_studio", "a Continuous Queries template is not SQL", "deploy/continuous-queries/tool_error_rate_alert.sql",
 		dashAppend("\n'unterminated\n"), "tool_error_rate_alert.sql: line break in string"},
 	{"looker_studio", "the Continuous Queries README stops documenting the error spans", "deploy/continuous-queries/README.md",
@@ -4410,13 +4438,20 @@ func TestDashSQLParser(t *testing.T) {
 			}
 		}
 		for name, src := range map[string]string{
-			"UNION without a modifier":  "SELECT 1 AS x UNION SELECT 2 AS x",
-			"INTERSECT without ALL":     "SELECT 1 AS x INTERSECT SELECT 2 AS x",
-			"no SELECT":                 "FROM t",
-			"empty select item":         "SELECT a, , b FROM t",
-			"WHERE twice":               "SELECT a FROM t WHERE a > 1 WHERE b > 1",
-			"malformed WITH table":      "WITH a (SELECT 1 AS x) SELECT x FROM a",
-			"unsupported star modifier": "SELECT * REPLACE (1 AS x) FROM t",
+			"UNION without a modifier":                    "SELECT 1 AS x UNION SELECT 2 AS x",
+			"INTERSECT without ALL":                       "SELECT 1 AS x INTERSECT SELECT 2 AS x",
+			"no SELECT":                                   "FROM t",
+			"empty select item":                           "SELECT a, , b FROM t",
+			"WHERE twice":                                 "SELECT a FROM t WHERE a > 1 WHERE b > 1",
+			"malformed WITH table":                        "WITH a (SELECT 1 AS x) SELECT x FROM a",
+			"unsupported star modifier":                   "SELECT * REPLACE (1 AS x) FROM t",
+			"omitted comma between aliased items":         "SELECT a AS x b AS y FROM t",
+			"omitted comma between unaliased and aliased": "SELECT a b AS y FROM t",
+			"omitted_comma_before_literal_aliased_item":   "SELECT 1 AS x 'b' AS y FROM t",
+			"omitted_comma_after_string_literal":          "SELECT 'a' b AS y FROM t",
+			"omitted_comma_after_closing_paren":           "SELECT COALESCE(a, 1) b AS y FROM t",
+			"omitted_comma_after_closing_bracket":         "SELECT a[0] b AS y FROM t",
+			"omitted_comma_before_backticked_ident":       "SELECT a `b` AS y FROM t",
 		} {
 			if _, err := dashParseSQL(src); err == nil {
 				t.Errorf("%s: %q was accepted", name, src)
@@ -4442,17 +4477,17 @@ func TestDashSQLParser(t *testing.T) {
 	})
 
 	t.Run("select items", func(t *testing.T) {
-		q := mustParse(t, "SELECT a, t.b, c AS d, COUNT(*), `e`, f.* FROM t")
+		q := mustParse(t, "SELECT a, t.b, c AS d, COUNT(*), `e`, f.*, `as` AS g FROM t")
 		var names []string
 		var stars []bool
 		for _, it := range q.branches[0].items {
 			names = append(names, it.name)
 			stars = append(stars, it.star)
 		}
-		if want := []string{"a", "b", "d", "", "e", ""}; !slices.Equal(names, want) {
+		if want := []string{"a", "b", "d", "", "e", "", "g"}; !slices.Equal(names, want) {
 			t.Errorf("item names are %q, want %q", names, want)
 		}
-		if want := []bool{false, false, false, false, false, true}; !slices.Equal(stars, want) {
+		if want := []bool{false, false, false, false, false, true, false}; !slices.Equal(stars, want) {
 			t.Errorf("stars are %v, want %v", stars, want)
 		}
 	})
