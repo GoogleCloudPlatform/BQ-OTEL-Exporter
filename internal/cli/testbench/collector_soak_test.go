@@ -29,6 +29,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
@@ -1796,32 +1797,53 @@ func runFakeCollectorHelperMain(mode string) {
 		tableID = "otel_logs"
 	}
 
-	if collideFile := os.Getenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FILE"); collideFile != "" {
-		f, fErr := os.OpenFile(collideFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-		if fErr != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "open collide state file: %v\n", fErr)
-			os.Exit(2)
-		}
-		_, _ = fmt.Fprintf(f, "%s|%s|%s\n", hcEndpoint, otlpEndpoint, metricsAddr)
-		_ = f.Close()
-
-		data, rErr := os.ReadFile(collideFile)
-		if rErr != nil {
+	collideFile := os.Getenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FILE")
+	var recordCollideAttempt func(outcome string)
+	var attemptNum int
+	if collideFile != "" {
+		if existing, rErr := os.ReadFile(collideFile); rErr == nil {
+			if trimmed := strings.TrimSpace(string(existing)); trimmed != "" {
+				attemptNum = len(strings.Split(trimmed, "\n"))
+			}
+		} else if !errors.Is(rErr, os.ErrNotExist) {
 			_, _ = fmt.Fprintf(os.Stderr, "read collide state file: %v\n", rErr)
 			os.Exit(2)
 		}
-		lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+		attemptNum++
+		recordCollideAttempt = func(outcome string) {
+			f, fErr := os.OpenFile(collideFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+			if fErr != nil {
+				_, _ = fmt.Fprintf(os.Stderr, "open collide state file: %v\n", fErr)
+				os.Exit(2)
+			}
+			_, _ = fmt.Fprintf(f, "%s|%s|%s|%s\n", hcEndpoint, otlpEndpoint, metricsAddr, outcome)
+			_ = f.Close()
+		}
+
 		failCount, _ := strconv.Atoi(os.Getenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FAIL_COUNT"))
-		if len(lines) <= failCount {
+		if attemptNum <= failCount {
 			target := os.Getenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_TARGET")
 			switch target {
 			case "cross_line_unrelated":
+				recordCollideAttempt("scripted_bind_fail")
 				_, _ = fmt.Fprintf(os.Stderr, "2026-12-13T00:00:00.000Z\tinfo\thealthcheckextension\tStarting healthcheck extension\t{\"Endpoint\": %q}\n", hcEndpoint)
 				_, _ = fmt.Fprintln(os.Stderr, "Error: failed to start receivers: listen tcp 127.0.0.1:4317: bind: address already in use")
 				os.Exit(1)
 			case "info_then_nonbind":
+				recordCollideAttempt("scripted_nonbind_fail")
 				_, _ = fmt.Fprintf(os.Stderr, "2026-12-13T00:00:00.000Z\tinfo\thealthcheckextension\tStarting healthcheck extension\t{\"Endpoint\": %q}\n", hcEndpoint)
 				_, _ = fmt.Fprintln(os.Stderr, "Error: cannot start pipelines: failed to resolve authenticator")
+				os.Exit(1)
+			case "stdout_only_bind_with_stderr_nonbind":
+				recordCollideAttempt("scripted_nonbind_fail")
+				_, _ = fmt.Fprintf(os.Stdout, "Error: failed to start extensions: failed to bind to address %s: listen tcp %s: bind: address already in use\n", hcEndpoint, hcEndpoint)
+				_, _ = fmt.Fprintln(os.Stderr, "Error: cannot start pipelines: failed to resolve authenticator")
+				os.Exit(1)
+			case "verbose_stderr_and_stdout_prefix":
+				recordCollideAttempt("scripted_bind_fail")
+				_, _ = os.Stdout.WriteString(strings.Repeat("stdout startup noise line for buffer pressure\n", 2000))
+				_, _ = os.Stderr.WriteString(strings.Repeat("2026-12-13T00:00:00.000Z\tinfo\tservice\tverbose startup log entry\n", 1400))
+				_, _ = fmt.Fprintf(os.Stderr, "Error: failed to start extensions: failed to bind to address %s: listen tcp %s: bind: address already in use\n", hcEndpoint, hcEndpoint)
 				os.Exit(1)
 			}
 			targetAddr := hcEndpoint
@@ -1837,12 +1859,16 @@ func runFakeCollectorHelperMain(mode string) {
 				targetAddr = "127.0.0.1:4317"
 				component = "receivers:"
 			}
+			recordCollideAttempt("scripted_bind_fail")
 			_, _ = fmt.Fprintf(os.Stderr, "Error: failed to start %s listen tcp %s: bind: address already in use\n", component, targetAddr)
 			os.Exit(1)
 		}
 	}
 
 	if mode == "fail_startup_with_exporter_id" {
+		if recordCollideAttempt != nil {
+			recordCollideAttempt("scripted_nonbind_fail")
+		}
 		_, _ = fmt.Fprintf(
 			os.Stderr,
 			"2026-11-23T00:00:00.000Z\tinfo\tbuilders/builders.go:28\tDevelopment component.\t{\"otelcol.component.id\": %q, \"otelcol.component.kind\": \"exporter\", \"otelcol.signal\": \"logs\"}\n"+
@@ -1889,8 +1915,18 @@ func runFakeCollectorHelperMain(mode string) {
 		helper.bqWriteCli = storagepb.NewBigQueryWriteClient(conn)
 	}
 
+	listenOutcome := func(listenErr error) string {
+		if errors.Is(listenErr, syscall.EADDRINUSE) || hasCollectorBindPhrase(listenErr.Error()) {
+			return "real_listen_bind_fail"
+		}
+		return "real_listen_other_fail"
+	}
+
 	otlpLis, err := net.Listen("tcp", otlpEndpoint)
 	if err != nil {
+		if recordCollideAttempt != nil {
+			recordCollideAttempt(listenOutcome(err))
+		}
 		_, _ = fmt.Fprintf(os.Stderr, "listen otlp: %v\n", err)
 		os.Exit(2)
 	}
@@ -1898,9 +1934,24 @@ func runFakeCollectorHelperMain(mode string) {
 	plogotlp.RegisterGRPCServer(grpcSrv, helper)
 	go func() { _ = grpcSrv.Serve(otlpLis) }()
 
+	var hcLis net.Listener
 	if hcEndpoint != "" {
-		hcLis, hcErr := net.Listen("tcp", hcEndpoint)
+		var simulatedRealHold net.Listener
+		if holdAttempt, _ := strconv.Atoi(os.Getenv("GO_WANT_FAKE_COLLECTOR_REAL_LISTEN_COLLIDE_ATTEMPT")); holdAttempt > 0 && attemptNum == holdAttempt {
+			if holdLis, holdErr := net.Listen("tcp", hcEndpoint); holdErr == nil {
+				simulatedRealHold = holdLis
+			}
+		}
+		var hcErr error
+		hcLis, hcErr = net.Listen("tcp", hcEndpoint)
+		if simulatedRealHold != nil {
+			_ = simulatedRealHold.Close()
+		}
 		if hcErr != nil {
+			_ = otlpLis.Close()
+			if recordCollideAttempt != nil {
+				recordCollideAttempt(listenOutcome(hcErr))
+			}
 			_, _ = fmt.Fprintf(os.Stderr, "listen health_check: %v\n", hcErr)
 			os.Exit(2)
 		}
@@ -1915,6 +1966,13 @@ func runFakeCollectorHelperMain(mode string) {
 	if metricsAddr != "" {
 		mLis, mErr := net.Listen("tcp", metricsAddr)
 		if mErr != nil {
+			_ = otlpLis.Close()
+			if hcLis != nil {
+				_ = hcLis.Close()
+			}
+			if recordCollideAttempt != nil {
+				recordCollideAttempt(listenOutcome(mErr))
+			}
 			_, _ = fmt.Fprintf(os.Stderr, "listen metrics: %v\n", mErr)
 			os.Exit(2)
 		}
@@ -1947,6 +2005,10 @@ func runFakeCollectorHelperMain(mode string) {
 		})
 		mSrv := &http.Server{Handler: mMux, ReadHeaderTimeout: 2 * time.Second}
 		go func() { _ = mSrv.Serve(mLis) }()
+	}
+
+	if recordCollideAttempt != nil {
+		recordCollideAttempt("started")
 	}
 
 	if mode == "crash_mid_phase" {
@@ -80768,10 +80830,166 @@ func TestIsCollectorStartupPortBindErr(t *testing.T) {
 			want:     true,
 		},
 		{
+			name:     "bare_colon_port_matches",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp :40451: bind: address already in use"),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "ipv4_wildcard_matches",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp 0.0.0.0:40451: bind: address already in use"),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "ipv6_wildcard_matches",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp6 [::]:40451: bind: address already in use"),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "localhost_matches",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp localhost:40451: bind: address already in use"),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "bind_to_address_clause_only_matches",
+			err:      errors.New("collector exited before becoming ready (exit status 1): Error: failed to start extensions: failed to bind to address 127.0.0.1:40451: address already in use"),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "json_escaped_quotes_around_clause_matches",
+			err:      errors.New(`collector exited before becoming ready (exit status 1): {"level":"error","error":"cannot start: \"listen tcp 127.0.0.1:40451: bind: address already in use\""}`),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "json_escaped_quotes_around_addr_matches",
+			err:      errors.New(`collector exited before becoming ready (exit status 1): {"level":"error","error":"listen tcp \"127.0.0.1:40451\": bind: address already in use"}`),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "udp6_bind_conflict_matches",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen udp6 [::1]:41903: bind: address already in use"),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "udp_bind_conflict_matches",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen udp 127.0.0.1:41903: bind: address already in use"),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "space_preceded_quoted_addr_matches",
+			err:      errors.New(`collector exited before becoming ready (exit status 1): Error: listen tcp "127.0.0.1:40451": bind: address already in use`),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "second_bind_clause_on_line_matches",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp 127.0.0.1:4317: bind: address already in use; listen tcp 127.0.0.1:40451: bind: address already in use"),
+			reserved: reserved,
+			want:     true,
+		},
+		{
 			name:     "windows_wsa_eaddrinuse",
 			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp 127.0.0.1:40451: bind: Only one usage of each socket address (protocol/network address/port) is normally permitted"),
 			reserved: reserved,
 			want:     true,
+		},
+		{
+			name:     "conflicting_explicit_ipv4_host_does_not_retry",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp 192.0.2.1:40451: bind: address already in use"),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "conflicting_loopback_sibling_host_does_not_retry",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp 127.0.0.2:40451: bind: address already in use"),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "conflicting_hostname_does_not_retry",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp example.com:40451: bind: address already in use"),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "json_msg_listen_separate_error_bind_does_not_retry",
+			err:      errors.New(`collector exited before becoming ready (exit status 1): {"level":"error","msg":"listen tcp 127.0.0.1:40451: starting","error":"bind: address already in use"}`),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "logfmt_msg_listen_separate_error_bind_does_not_retry",
+			err:      errors.New(`collector exited before becoming ready (exit status 1): msg="listen tcp 127.0.0.1:40451: starting" error="bind: address already in use"`),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "json_escaped_nested_msg_listen_separate_error_bind_does_not_retry",
+			err:      errors.New(`collector exited before becoming ready (exit status 1): {"error":"{\"msg\":\"listen tcp 127.0.0.1:40451: starting\",\"error\":\"bind: address already in use\"}"}`),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "logfmt_permission_denied_separate_err_bind_does_not_retry",
+			err:      errors.New(`collector exited before becoming ready (exit status 1): msg="listen tcp 127.0.0.1:40451: permission denied" err="bind: address already in use"`),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "semicolon_separated_permission_denied_then_bare_bind_does_not_retry",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp 127.0.0.1:40451: bind: permission denied; bind: address already in use"),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "json_reserved_endpoint_with_unrelated_bind_error_does_not_retry",
+			err:      errors.New(`collector exited before becoming ready (exit status 1): {"endpoint":"127.0.0.1:40451","error":"listen tcp 127.0.0.1:4317: bind: address already in use"}`),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "json_reserved_endpoint_with_bare_bind_error_does_not_retry",
+			err:      errors.New(`collector exited before becoming ready (exit status 1): {"endpoint":"127.0.0.1:40451","error":"bind: address already in use"}`),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "json_listen_token_in_separate_endpoint_field_does_not_retry",
+			err:      errors.New(`collector exited before becoming ready (exit status 1): {"endpoint":"listen tcp 127.0.0.1:40451","error":"bind: address already in use"}`),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "outer_bind_to_address_reserved_inner_listen_unrelated_does_not_retry",
+			err:      errors.New("collector exited before becoming ready (exit status 1): Error: failed to start extensions: failed to bind to address 127.0.0.1:40451: listen tcp 127.0.0.1:4317: bind: address already in use"),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "windows_wsa_conflicting_explicit_host_does_not_retry",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp 192.0.2.1:40451: bind: Only one usage of each socket address (protocol/network address/port) is normally permitted"),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "windows_wsa_json_reserved_endpoint_unrelated_error_does_not_retry",
+			err:      errors.New(`collector exited before becoming ready (exit status 1): {"endpoint":"127.0.0.1:40451","error":"listen tcp 127.0.0.1:4317: bind: Only one usage of each socket address (protocol/network address/port) is normally permitted"}`),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "earlier_non_eaddrinuse_clause_semicolon_unrelated_bind_does_not_retry",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp 127.0.0.1:40451: bind: permission denied; listen tcp 127.0.0.1:4317: bind: address already in use"),
+			reserved: reserved,
+			want:     false,
 		},
 		{
 			name:     "unrelated_port_does_not_retry",
@@ -80788,6 +81006,12 @@ func TestIsCollectorStartupPortBindErr(t *testing.T) {
 		{
 			name:     "readiness_timeout_does_not_retry",
 			err:      errors.New("timed out after 20s waiting for collector readiness on 127.0.0.1:39055: listen tcp 127.0.0.1:40451: bind: address already in use"),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "readiness_timeout_with_spoofed_prefix_in_diag_does_not_retry",
+			err:      errors.New("timed out after 20s waiting for collector readiness on 127.0.0.1:39055: collector exited before becoming ready: listen tcp 127.0.0.1:40451: bind: address already in use"),
 			reserved: reserved,
 			want:     false,
 		},
@@ -80809,12 +81033,939 @@ func TestIsCollectorStartupPortBindErr(t *testing.T) {
 			reserved: reserved,
 			want:     false,
 		},
+		{
+			name:     "within_512_byte_lookback_matches",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp 127.0.0.1:40451: " + strings.Repeat("x", maxBindClauseLookbackBytes-len("listen tcp 127.0.0.1:40451: ")) + "address already in use"),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "beyond_512_byte_lookback_does_not_retry",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp 127.0.0.1:40451: " + strings.Repeat("x", maxBindClauseLookbackBytes) + " address already in use"),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "closed_attr_quote_before_unquoted_bind_does_not_retry",
+			err:      errors.New(`collector exited before becoming ready (exit status 1): msg="listen tcp 127.0.0.1:40451: starting" bind: address already in use`),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "open_attr_quote_excludes_outer_listen_clause",
+			err:      errors.New(`collector exited before becoming ready (exit status 1): listen tcp 127.0.0.1:40451: note="bind: address already in use"`),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "posix_followed_by_windows_bind_clause_matches",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp 127.0.0.1:4317: bind: address already in use; listen tcp 127.0.0.1:40451: bind: Only one usage of each socket address (protocol/network address/port) is normally permitted"),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "windows_followed_by_posix_bind_clause_matches",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp 127.0.0.1:4317: bind: Only one usage of each socket address (protocol/network address/port) is normally permitted; listen tcp 127.0.0.1:40451: bind: address already in use"),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "windows_reserved_clause_before_posix_unrelated_matches",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp 127.0.0.1:40451: bind: Only one usage of each socket address (normally permitted); listen tcp 127.0.0.1:4317: bind: address already in use"),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "posix_reserved_clause_before_windows_unrelated_matches",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp 127.0.0.1:40451: bind: address already in use; listen tcp 127.0.0.1:4317: bind: Only one usage of each socket address (normally permitted)"),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "within_literal_400_byte_lookback_matches",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp 127.0.0.1:40451: " + strings.Repeat("x", 400) + " address already in use"),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "beyond_literal_600_byte_lookback_does_not_retry",
+			err:      errors.New("collector exited before becoming ready (exit status 1): listen tcp 127.0.0.1:40451: " + strings.Repeat("x", 600) + " address already in use"),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "quoted_phrase_followed_by_bare_phrase_does_not_retry",
+			err:      errors.New(`collector exited before becoming ready (exit status 1): listen tcp 127.0.0.1:40451: note "bind: address already in use" and address already in use`),
+			reserved: reserved,
+			want:     false,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			if got := isCollectorStartupPortBindErr(tc.err, tc.reserved); got != tc.want {
 				t.Fatalf("isCollectorStartupPortBindErr(%v, %v) = %v, want %v", tc.err, tc.reserved, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsCollectorStartupPortBindTextLinearTimeBudget(t *testing.T) {
+	t.Parallel()
+	const (
+		maxBytesPerInput = 4
+		maxScalingRatio  = 4.2
+		maxHangWallTime  = 5 * time.Second
+	)
+	smallPOSIX := strings.Repeat("address already in use ", 4000)
+	largePOSIX := strings.Repeat("address already in use ", 16000)
+	smallWin := strings.Repeat("Only one usage of each socket address ", 2500)
+	largeWin := strings.Repeat("Only one usage of each socket address ", 10000)
+
+	cases := []struct {
+		name      string
+		smallText string
+		largeText string
+		reserved  []string
+		want      bool
+	}{
+		{
+			name:      "dense_unrelated_bind_phrases_without_clause",
+			smallText: smallPOSIX,
+			largeText: largePOSIX,
+			reserved:  []string{"127.0.0.1:40451"},
+			want:      false,
+		},
+		{
+			name:      "dense_unrelated_phrases_followed_by_matching_clause",
+			smallText: smallPOSIX + "listen tcp 127.0.0.1:40451: bind: address already in use",
+			largeText: largePOSIX + "listen tcp 127.0.0.1:40451: bind: address already in use",
+			reserved:  []string{"127.0.0.1:40451"},
+			want:      true,
+		},
+		{
+			name:      "dense_windows_unrelated_phrases_without_clause",
+			smallText: smallWin,
+			largeText: largeWin,
+			reserved:  []string{"127.0.0.1:40451"},
+			want:      false,
+		},
+		{
+			name:      "dense_windows_unrelated_phrases_followed_by_posix_clause",
+			smallText: smallWin + "listen tcp 127.0.0.1:40451: bind: address already in use",
+			largeText: largeWin + "listen tcp 127.0.0.1:40451: bind: address already in use",
+			reserved:  []string{"127.0.0.1:40451"},
+			want:      true,
+		},
+		{
+			name:      "dense_posix_unrelated_phrases_followed_by_windows_clause",
+			smallText: smallPOSIX + "listen tcp 127.0.0.1:40451: bind: Only one usage of each socket address (protocol/network address/port) is normally permitted",
+			largeText: largePOSIX + "listen tcp 127.0.0.1:40451: bind: Only one usage of each socket address (protocol/network address/port) is normally permitted",
+			reserved:  []string{"127.0.0.1:40451"},
+			want:      true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gotSmall, inspectedSmall := isCollectorStartupPortBindTextCounted(tc.smallText, tc.reserved)
+			if gotSmall != tc.want {
+				t.Fatalf("small isCollectorStartupPortBindTextCounted(len=%d) = %v, want %v", len(tc.smallText), gotSmall, tc.want)
+			}
+			lStart := time.Now()
+			gotLarge, inspectedLarge := isCollectorStartupPortBindTextCounted(tc.largeText, tc.reserved)
+			largeElapsed := time.Since(lStart)
+			if gotLarge != tc.want {
+				t.Fatalf("large isCollectorStartupPortBindTextCounted(len=%d) = %v, want %v", len(tc.largeText), gotLarge, tc.want)
+			}
+			if inspectedLarge > maxBytesPerInput*len(tc.largeText) {
+				t.Fatalf("inspectedLarge = %d > %d*%d (%d), want O(n)", inspectedLarge, maxBytesPerInput, len(tc.largeText), maxBytesPerInput*len(tc.largeText))
+			}
+			if inspectedSmall <= 0 {
+				t.Fatalf("inspectedSmall = %d, want > 0", inspectedSmall)
+			}
+			ratio := float64(inspectedLarge) / float64(inspectedSmall)
+			if ratio > maxScalingRatio {
+				t.Fatalf("4n/n byte-inspection ratio = %.2fx (small=%d large=%d) > %.1fx, want O(n)", ratio, inspectedSmall, inspectedLarge, maxScalingRatio)
+			}
+			if testing.CoverMode() == "" && largeElapsed > maxHangWallTime {
+				t.Fatalf("4n wall-clock elapsed %s > %s (len=%d)", largeElapsed, maxHangWallTime, len(tc.largeText))
+			}
+		})
+	}
+}
+
+func TestSeparateStdoutStderrDiagBuffersCrossStreamPartialSecretNeverSplices(t *testing.T) {
+	t.Parallel()
+	const secret = "super-secret-token-12345"
+	stdoutDiag := &boundedDiagBuffer{}
+	stderrDiag := &boundedDiagBuffer{}
+	stdoutDiag.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secret)
+	stderrDiag.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secret)
+	diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+
+	if _, err := stdoutDiag.Write([]byte("Authorization: Bearer ")); err != nil {
+		t.Fatalf("stdoutDiag.Write(prefix) = %v, want nil", err)
+	}
+	if _, err := stderrDiag.Write([]byte("unrelated stderr line\n")); err != nil {
+		t.Fatalf("stderrDiag.Write(line) = %v, want nil", err)
+	}
+	if _, err := stdoutDiag.Write([]byte(secret + "\n")); err != nil {
+		t.Fatalf("stdoutDiag.Write(secret) = %v, want nil", err)
+	}
+	if _, err := stdoutDiag.Write([]byte("tail_no_nl_stdout ")); err != nil {
+		t.Fatalf("stdoutDiag.Write(tail) = %v, want nil", err)
+	}
+	if _, err := stderrDiag.Write([]byte("tail_no_nl_stderr " + secret)); err != nil {
+		t.Fatalf("stderrDiag.Write(tail secret) = %v, want nil", err)
+	}
+
+	got := diag.String()
+	if strings.Contains(got, secret) {
+		t.Fatalf("combinedCollectorDiag.String() leaked secret %q in %q", secret, got)
+	}
+	if !strings.Contains(got, "unrelated stderr line") {
+		t.Fatalf("combinedCollectorDiag.String() = %q, want substring %q", got, "unrelated stderr line")
+	}
+	if !strings.Contains(got, "[REDACTED]") {
+		t.Fatalf("combinedCollectorDiag.String() = %q, want redacted Bearer token", got)
+	}
+	if !strings.Contains(got, "tail_no_nl_stdout\n") || !strings.Contains(got, "\ntail_no_nl_stderr [REDACTED]") {
+		t.Fatalf("combinedCollectorDiag.String() = %q, want non-newline partial tails separated across streams", got)
+	}
+}
+
+func TestSeparateStdoutStderrDiagBuffersInterleavedStderrPreservesMultilineBearerRedaction(t *testing.T) {
+	t.Parallel()
+	const dynToken = "ya29." + "dynamic_adc_access_token_9876543210_secret"
+	stdoutDiag := &boundedDiagBuffer{}
+	stderrDiag := &boundedDiagBuffer{}
+	stdoutDiag.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+	stderrDiag.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+	diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+
+	if _, err := stdoutDiag.Write([]byte("Authorization: Bearer\n")); err != nil {
+		t.Fatalf("stdoutDiag.Write(bearer header) = %v, want nil", err)
+	}
+	if _, err := stderrDiag.Write([]byte("stderr info line between bearer header and token\n")); err != nil {
+		t.Fatalf("stderrDiag.Write(interleaved) = %v, want nil", err)
+	}
+	if _, err := stdoutDiag.Write([]byte(dynToken + "\n")); err != nil {
+		t.Fatalf("stdoutDiag.Write(dynToken) = %v, want nil", err)
+	}
+
+	got := diag.String()
+	if strings.Contains(got, dynToken) {
+		t.Fatalf("combinedCollectorDiag.String() leaked folded Bearer token %q in %q", dynToken, got)
+	}
+	if !strings.Contains(got, "[REDACTED]") {
+		t.Fatalf("combinedCollectorDiag.String() = %q, want [REDACTED] for folded Bearer token", got)
+	}
+	if !strings.Contains(got, "stderr info line between bearer header and token") {
+		t.Fatalf("combinedCollectorDiag.String() = %q, want interleaved stderr line preserved", got)
+	}
+}
+
+func TestSeparateStdoutStderrDiagBuffersOverlongChunkedPEMRedactedWithoutSeamDuplication(t *testing.T) {
+	t.Parallel()
+	const (
+		seamCanary = "SEAM_CANARY_88421"
+		keyCanary  = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSk_RAW_PRIVATE_KEY_LEAK_CANARY"
+	)
+	stdoutDiag := &boundedDiagBuffer{}
+	stderrDiag := &boundedDiagBuffer{}
+	stdoutDiag.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+	stderrDiag.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+	diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+
+	var overlong strings.Builder
+	overlong.WriteString(strings.Repeat("A", collectorMaxPendingDiagLineBytes-len(seamCanary)-128))
+	overlong.WriteString(seamCanary)
+	overlong.WriteString(strings.Repeat("B", 128+16*1024))
+	overlong.WriteString("-----BEGIN PRIVATE KEY-----")
+	overlong.WriteString(strings.Repeat("C", 16*1024))
+	overlong.WriteByte('\n')
+
+	raw := []byte(overlong.String())
+	const pipeChunk = 32 * 1024
+	for off := 0; off < len(raw); off += pipeChunk {
+		end := min(off+pipeChunk, len(raw))
+		if _, err := stdoutDiag.Write(raw[off:end]); err != nil {
+			t.Fatalf("stdoutDiag.Write(chunk[%d:%d]) = %v, want nil", off, end, err)
+		}
+	}
+	if _, err := stdoutDiag.Write([]byte(keyCanary + "\n-----END PRIVATE KEY-----\n")); err != nil {
+		t.Fatalf("stdoutDiag.Write(keyCanary) = %v, want nil", err)
+	}
+
+	got := diag.String()
+	if strings.Contains(got, keyCanary) {
+		t.Fatalf("combinedCollectorDiag.String() leaked PEM key body %q in %q", keyCanary, got)
+	}
+	if !strings.Contains(got, "[REDACTED_PRIVATE_KEY]") {
+		t.Fatalf("combinedCollectorDiag.String() = %q, want [REDACTED_PRIVATE_KEY]", got)
+	}
+	if cnt := strings.Count(got, seamCanary); cnt > 1 {
+		t.Fatalf("strings.Count(got, %q) = %d, want <= 1 (no seam duplication)", seamCanary, cnt)
+	}
+}
+
+func TestSeparateStdoutStderrDiagBuffersCombinedBudgetPrioritizesStderrOverNoisyStdout(t *testing.T) {
+	t.Parallel()
+	stdoutDiag := &boundedDiagBuffer{}
+	stderrDiag := &boundedDiagBuffer{}
+	diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+
+	noisyLine := strings.Repeat("stdout-noise-", 10) + "\n"
+	for i := 0; i < 600; i++ {
+		_, _ = stdoutDiag.Write([]byte(noisyLine))
+	}
+	const fatalLine = "Error: fatal stderr line"
+	if _, err := stderrDiag.Write([]byte(fatalLine + "\n")); err != nil {
+		t.Fatalf("stderrDiag.Write(fatalLine) = %v, want nil", err)
+	}
+
+	got := diag.String()
+	if len(got) > collectorMaxDiagBytes {
+		t.Fatalf("len(combinedCollectorDiag.String()) = %d, want <= %d", len(got), collectorMaxDiagBytes)
+	}
+	wantSuffix := "\n" + collectorDiagTruncatedMarker + "\n" + fatalLine
+	if !strings.HasSuffix(got, wantSuffix) {
+		t.Fatalf("combinedCollectorDiag.String() tail = %q, want suffix %q", got[max(0, len(got)-80):], wantSuffix)
+	}
+}
+
+func TestSeparateStdoutStderrDiagBuffersTypedNilDiagSourceIsSafe(t *testing.T) {
+	t.Parallel()
+	var nilBuf *boundedDiagBuffer
+	var nilCombined *combinedCollectorDiag
+	if got := formatCollectorExitErr("collector exited", errors.New("exit status 1"), nilBuf).Error(); !strings.Contains(got, "collector exited") {
+		t.Fatalf("formatCollectorExitErr(nilBuf) = %q, want prefix", got)
+	}
+	if got := formatCollectorExitErr("collector exited", errors.New("exit status 1"), nilCombined).Error(); !strings.Contains(got, "collector exited") {
+		t.Fatalf("formatCollectorExitErr(nilCombined) = %q, want prefix", got)
+	}
+}
+
+func TestTruncateDiagToBudget(t *testing.T) {
+	t.Parallel()
+	exactCases := []struct {
+		name   string
+		in     string
+		budget int
+		want   string
+	}{
+		{name: "zero_budget", in: "abc", budget: 0, want: ""},
+		{name: "empty_input", in: "", budget: 10, want: ""},
+		{name: "fits_within_budget", in: "aaaaa\u20ac", budget: 8, want: "aaaaa\u20ac"},
+		{name: "three_byte_rune_split_at_lead", in: "aaaaa\u20ac", budget: 6, want: "aaaaa"},
+		{name: "three_byte_rune_split_at_second_cont", in: "aaaaa\u20ac", budget: 7, want: "aaaaa"},
+		{name: "three_byte_rune_exact_with_trailing", in: "aaaaa\u20acz", budget: 8, want: "aaaaa\u20ac"},
+		{name: "two_byte_rune_split_after_budget_4", in: "aaaaa\u00f0", budget: 6, want: "aaaaa"},
+		{name: "four_byte_rune_split_at_cont_3", in: "aaaaa\U0001f600", budget: 8, want: "aaaaa"},
+		{name: "newline_boundary_truncation", in: "first line\nsecond line\n", budget: 15, want: "first line\n"},
+		{name: "newline_boundary_drops_partial_utf8_tail", in: "alpha\nbeta\u20ac\n", budget: 11, want: "alpha\n"},
+	}
+	for _, tc := range exactCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := truncateDiagToBudget(tc.in, tc.budget)
+			if got != tc.want {
+				t.Fatalf("truncateDiagToBudget(%q, %d) = %q, want %q", tc.in, tc.budget, got, tc.want)
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("truncateDiagToBudget(%q, %d) produced invalid UTF-8: % x", tc.in, tc.budget, got)
+			}
+		})
+	}
+
+	sweepInputs := []struct {
+		name string
+		s    string
+	}{
+		{name: "two_byte_runes", s: "aaaaa\u00f0\u00f0bc"},
+		{name: "three_byte_runes", s: "aaaaa\u20ac\u20acbc"},
+		{name: "four_byte_runes", s: "aaaaa\U0001f600\U0001f600bc"},
+		{name: "leading_four_byte_rune", s: "\U0001f600\U0001f600abc"},
+	}
+	for _, sw := range sweepInputs {
+		t.Run("valid_utf8_sweep_"+sw.name, func(t *testing.T) {
+			t.Parallel()
+			for budget := 0; budget <= len(sw.s)+1; budget++ {
+				got := truncateDiagToBudget(sw.s, budget)
+				if len(got) > budget {
+					t.Fatalf("budget=%d: len(%q)=%d > budget", budget, got, len(got))
+				}
+				if !utf8.ValidString(got) {
+					t.Fatalf("budget=%d: invalid UTF-8 % x", budget, got)
+				}
+				if !strings.HasPrefix(sw.s, got) {
+					t.Fatalf("budget=%d: %q is not a prefix of %q", budget, got, sw.s)
+				}
+			}
+		})
+	}
+}
+
+func TestFormatCombinedCollectorDiagPreservesMarkerAndDropsTinyStdoutFragment(t *testing.T) {
+	t.Parallel()
+
+	t.Run("preserves_truncation_marker_when_stderr_alone_overflows_budget", func(t *testing.T) {
+		t.Parallel()
+		stdoutDiag := &boundedDiagBuffer{}
+		stderrDiag := &boundedDiagBuffer{}
+		diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+
+		line := strings.Repeat("e", 63) + "\n"
+		for i := 0; i < 1023; i++ {
+			_, _ = stderrDiag.Write([]byte(line))
+		}
+		_, _ = stderrDiag.Write([]byte(strings.Repeat("f", 50) + "\n"))
+		_, _ = stderrDiag.Write([]byte(strings.Repeat("g", 60) + "\n"))
+		if rawLen := len(stderrDiag.String()); rawLen <= collectorMaxDiagBytes {
+			t.Fatalf("precondition: len(stderrDiag.String()) = %d, want > %d", rawLen, collectorMaxDiagBytes)
+		}
+		got := diag.String()
+		if len(got) > collectorMaxDiagBytes {
+			t.Fatalf("len(diag.String()) = %d, want <= %d", len(got), collectorMaxDiagBytes)
+		}
+		if !strings.HasSuffix(got, collectorDiagTruncatedMarker) {
+			t.Fatalf("diag.String() tail = %q, want suffix %q", got[max(0, len(got)-80):], collectorDiagTruncatedMarker)
+		}
+	})
+
+	t.Run("preserves_truncation_marker_when_stderr_overflows_with_nonempty_stdout", func(t *testing.T) {
+		t.Parallel()
+		stdoutDiag := &boundedDiagBuffer{}
+		stderrDiag := &boundedDiagBuffer{}
+		diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+
+		_, _ = stdoutDiag.Write([]byte("stdout line before stderr overflow\n"))
+		line := strings.Repeat("e", 63) + "\n"
+		for i := 0; i < 1023; i++ {
+			_, _ = stderrDiag.Write([]byte(line))
+		}
+		_, _ = stderrDiag.Write([]byte(strings.Repeat("f", 50) + "\n"))
+		_, _ = stderrDiag.Write([]byte(strings.Repeat("g", 60) + "\n"))
+		if rawLen := len(stderrDiag.String()); rawLen <= collectorMaxDiagBytes {
+			t.Fatalf("precondition: len(stderrDiag.String()) = %d, want > %d", rawLen, collectorMaxDiagBytes)
+		}
+		got := diag.String()
+		if len(got) > collectorMaxDiagBytes {
+			t.Fatalf("len(diag.String()) = %d, want <= %d", len(got), collectorMaxDiagBytes)
+		}
+		if !strings.HasSuffix(got, collectorDiagTruncatedMarker) {
+			t.Fatalf("diag.String() tail = %q, want suffix %q", got[max(0, len(got)-80):], collectorDiagTruncatedMarker)
+		}
+	})
+
+	t.Run("preserves_truncation_marker_when_stdout_alone_overflows_budget", func(t *testing.T) {
+		t.Parallel()
+		stdoutDiag := &boundedDiagBuffer{}
+		stderrDiag := &boundedDiagBuffer{}
+		diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+
+		line := strings.Repeat("o", 63) + "\n"
+		for i := 0; i < 1023; i++ {
+			_, _ = stdoutDiag.Write([]byte(line))
+		}
+		_, _ = stdoutDiag.Write([]byte(strings.Repeat("p", 50) + "\n"))
+		_, _ = stdoutDiag.Write([]byte(strings.Repeat("q", 60) + "\n"))
+		if rawLen := len(stdoutDiag.String()); rawLen <= collectorMaxDiagBytes {
+			t.Fatalf("precondition: len(stdoutDiag.String()) = %d, want > %d", rawLen, collectorMaxDiagBytes)
+		}
+		got := diag.String()
+		if len(got) > collectorMaxDiagBytes {
+			t.Fatalf("len(diag.String()) = %d, want <= %d", len(got), collectorMaxDiagBytes)
+		}
+		if !strings.HasSuffix(got, collectorDiagTruncatedMarker) {
+			t.Fatalf("diag.String() tail = %q, want suffix %q", got[max(0, len(got)-80):], collectorDiagTruncatedMarker)
+		}
+	})
+
+	t.Run("newline_free_stderr_overflow_preserves_marker", func(t *testing.T) {
+		t.Parallel()
+		stdoutDiag := &boundedDiagBuffer{}
+		stderrDiag := &boundedDiagBuffer{}
+		diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+
+		_, _ = stderrDiag.Write([]byte(strings.Repeat("e", 65530) + "\n" + strings.Repeat("f", 100)))
+		if rawLen := len(stderrDiag.String()); rawLen <= collectorMaxDiagBytes {
+			t.Fatalf("precondition: len(stderrDiag.String()) = %d, want > %d", rawLen, collectorMaxDiagBytes)
+		}
+		got := diag.String()
+		if len(got) > collectorMaxDiagBytes {
+			t.Fatalf("len(diag.String()) = %d, want <= %d", len(got), collectorMaxDiagBytes)
+		}
+		if !strings.HasSuffix(got, collectorDiagTruncatedMarker) {
+			t.Fatalf("diag.String() tail = %q, want suffix %q", got[max(0, len(got)-80):], collectorDiagTruncatedMarker)
+		}
+	})
+
+	t.Run("drops_tiny_partial_stdout_fragment_at_sub_64_body_budget", func(t *testing.T) {
+		t.Parallel()
+		stdoutDiag := &boundedDiagBuffer{}
+		stderrDiag := &boundedDiagBuffer{}
+		diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+
+		_, _ = stdoutDiag.Write([]byte("STDOUT_PARTIAL_" + strings.Repeat("x", 500) + "\n"))
+
+		const stderrTail = "STDERR_TAIL_MUST_STAY"
+		pad := strings.Repeat("s", collectorMaxDiagBytes-25-40-len(stderrTail)-1)
+		_, _ = stderrDiag.Write([]byte(pad + "\n" + stderrTail + "\n"))
+		errStr := stderrDiag.String()
+		if len(errStr) != collectorMaxDiagBytes-25-40 {
+			t.Fatalf("precondition: len(stderrDiag.String()) = %d, want %d", len(errStr), collectorMaxDiagBytes-25-40)
+		}
+
+		got := diag.String()
+		want := collectorDiagTruncatedMarker + "\n" + errStr
+		if got != want {
+			t.Fatalf("len(got)=%d want=%d, prefix=%q", len(got), len(want), got[:min(80, len(got))])
+		}
+		if strings.Contains(got, "STDOUT_PARTIAL_") {
+			t.Fatalf("diag.String() kept tiny stdout fragment: %q", got[:min(80, len(got))])
+		}
+	})
+
+	t.Run("drops_stdout_when_body_budget_nonpositive", func(t *testing.T) {
+		t.Parallel()
+		stdoutDiag := &boundedDiagBuffer{}
+		stderrDiag := &boundedDiagBuffer{}
+		diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+
+		_, _ = stdoutDiag.Write([]byte("STDOUT_DROPPED_" + strings.Repeat("x", 500) + "\n"))
+
+		const stderrTail = "STDERR_TAIL_MUST_STAY"
+		pad := strings.Repeat("s", collectorMaxDiagBytes-16-len(stderrTail)-1)
+		_, _ = stderrDiag.Write([]byte(pad + "\n" + stderrTail + "\n"))
+		errStr := stderrDiag.String()
+
+		got := diag.String()
+		if got != errStr {
+			t.Fatalf("len(got)=%d want=%d, prefix=%q", len(got), len(errStr), got[:min(80, len(got))])
+		}
+		if strings.Contains(got, "STDOUT_DROPPED_") {
+			t.Fatalf("diag.String() kept stdout when bodyBudget <= 0: %q", got[:min(80, len(got))])
+		}
+	})
+
+	t.Run("keeps_complete_short_stdout_line_when_body_budget_is_40", func(t *testing.T) {
+		t.Parallel()
+		stdoutDiag := &boundedDiagBuffer{}
+		stderrDiag := &boundedDiagBuffer{}
+		diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+
+		_, _ = stdoutDiag.Write([]byte("ok\n" + strings.Repeat("y", 500) + "\n"))
+
+		const stderrTail = "STDERR_TAIL_MUST_STAY"
+		pad := strings.Repeat("s", collectorMaxDiagBytes-25-40-len(stderrTail)-1)
+		_, _ = stderrDiag.Write([]byte(pad + "\n" + stderrTail + "\n"))
+		errStr := stderrDiag.String()
+
+		got := diag.String()
+		want := "ok\n" + collectorDiagTruncatedMarker + "\n" + errStr
+		if got != want {
+			t.Fatalf("len(got)=%d want=%d, prefix=%q", len(got), len(want), got[:min(80, len(got))])
+		}
+	})
+
+	t.Run("places_marker_between_streams_when_noisy_stdout_truncated", func(t *testing.T) {
+		t.Parallel()
+		stdoutDiag := &boundedDiagBuffer{}
+		stderrDiag := &boundedDiagBuffer{}
+		diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+
+		noisyLine := strings.Repeat("stdout-noise-", 10) + "x\n"
+		for range 600 {
+			_, _ = stdoutDiag.Write([]byte(noisyLine))
+		}
+		const stderrLine = "Error: single fatal stderr line"
+		_, _ = stderrDiag.Write([]byte(stderrLine + "\n"))
+
+		got := diag.String()
+		if len(got) > collectorMaxDiagBytes {
+			t.Fatalf("len(diag.String()) = %d, want <= %d", len(got), collectorMaxDiagBytes)
+		}
+		wantSuffix := "\n" + collectorDiagTruncatedMarker + "\n" + stderrLine
+		if !strings.HasSuffix(got, wantSuffix) {
+			t.Fatalf("diag.String() tail = %q, want suffix %q", got[max(0, len(got)-80):], wantSuffix)
+		}
+	})
+
+	t.Run("exact_fit_concatenates_without_truncation_or_marker", func(t *testing.T) {
+		t.Parallel()
+		stdoutDiag := &boundedDiagBuffer{}
+		stderrDiag := &boundedDiagBuffer{}
+		diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+
+		outPayload := strings.Repeat("o", 64535)
+		errPayload := strings.Repeat("e", 1000)
+		_, _ = stdoutDiag.Write([]byte(outPayload))
+		_, _ = stderrDiag.Write([]byte(errPayload))
+
+		got := diag.String()
+		want := outPayload + "\n" + errPayload
+		if len(want) != collectorMaxDiagBytes {
+			t.Fatalf("precondition: len(want) = %d, want %d", len(want), collectorMaxDiagBytes)
+		}
+		if got != want {
+			t.Fatalf("len(got)=%d want=%d, containsMarker=%v", len(got), len(want), strings.Contains(got, collectorDiagTruncatedMarker))
+		}
+	})
+
+	t.Run("exact_fit_minus_separator_truncates_instead_of_overflowing", func(t *testing.T) {
+		t.Parallel()
+		stdoutDiag := &boundedDiagBuffer{}
+		stderrDiag := &boundedDiagBuffer{}
+		diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+
+		outPayload := strings.Repeat("o", 64536)
+		errPayload := strings.Repeat("e", 1000)
+		_, _ = stdoutDiag.Write([]byte(outPayload))
+		_, _ = stderrDiag.Write([]byte(errPayload))
+
+		got := diag.String()
+		if len(got) > collectorMaxDiagBytes {
+			t.Fatalf("len(diag.String()) = %d, want <= %d", len(got), collectorMaxDiagBytes)
+		}
+		if !strings.Contains(got, collectorDiagTruncatedMarker) {
+			t.Fatalf("diag.String() missing %q when separator pushes combined size over budget", collectorDiagTruncatedMarker)
+		}
+	})
+
+	t.Run("newline_free_stdout_truncates_with_marker_before_stderr", func(t *testing.T) {
+		t.Parallel()
+		stdoutDiag := &boundedDiagBuffer{}
+		stderrDiag := &boundedDiagBuffer{}
+		diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+
+		_, _ = stdoutDiag.Write([]byte(strings.Repeat("x", 60000)))
+		errPayload := strings.Repeat("e", 10000)
+		_, _ = stderrDiag.Write([]byte(errPayload))
+
+		got := diag.String()
+		if len(got) > collectorMaxDiagBytes {
+			t.Fatalf("len(diag.String()) = %d, want <= %d", len(got), collectorMaxDiagBytes)
+		}
+		if !strings.HasPrefix(got, strings.Repeat("x", minCombinedStdoutFragmentBytes)) {
+			t.Fatalf("diag.String() dropped substantial newline-free stdout prefix")
+		}
+		wantSuffix := "\n" + collectorDiagTruncatedMarker + "\n" + errPayload
+		if !strings.HasSuffix(got, wantSuffix) {
+			t.Fatalf("diag.String() missing marker+stderr suffix")
+		}
+	})
+
+	t.Run("preserves_overlong_pem_omitted_marker_within_budget", func(t *testing.T) {
+		t.Parallel()
+		stdoutDiag := &boundedDiagBuffer{}
+		stderrDiag := &boundedDiagBuffer{}
+		diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+
+		line := strings.Repeat("x", 63) + "\n"
+		for range 1023 {
+			_, _ = stderrDiag.Write([]byte(line))
+		}
+		_, _ = stderrDiag.Write([]byte("1234567\n"))
+		_, _ = stderrDiag.Write([]byte("-----BEGIN PRIVATE KEY-----" + strings.Repeat("K", collectorMaxPendingDiagLineBytes)))
+
+		if rawLen := len(stderrDiag.String()); rawLen <= collectorMaxDiagBytes {
+			t.Fatalf("precondition: len(stderrDiag.String()) = %d, want > %d", rawLen, collectorMaxDiagBytes)
+		}
+		got := diag.String()
+		if len(got) > collectorMaxDiagBytes {
+			t.Fatalf("len(diag.String()) = %d, want <= %d", len(got), collectorMaxDiagBytes)
+		}
+		if !strings.HasSuffix(got, collectorDiagOverlongPEMOmittedMarker) {
+			t.Fatalf("diag.String() tail = %q, want suffix %q", got[max(0, len(got)-90):], collectorDiagOverlongPEMOmittedMarker)
+		}
+		if strings.Contains(got, "KKKK") {
+			t.Fatalf("diag.String() leaked overlong PEM body")
+		}
+	})
+
+	t.Run("preserves_overlong_non_pem_omitted_marker_within_budget", func(t *testing.T) {
+		t.Parallel()
+		stdoutDiag := &boundedDiagBuffer{}
+		stderrDiag := &boundedDiagBuffer{}
+		diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+
+		line := strings.Repeat("y", 63) + "\n"
+		for range 1023 {
+			_, _ = stderrDiag.Write([]byte(line))
+		}
+		_, _ = stderrDiag.Write([]byte(strings.Repeat("z", 37) + "\n"))
+		_, _ = stderrDiag.Write([]byte(strings.Repeat("K", collectorMaxPendingDiagLineBytes+1)))
+
+		if rawLen := len(stderrDiag.String()); rawLen <= collectorMaxDiagBytes {
+			t.Fatalf("precondition: len(stderrDiag.String()) = %d, want > %d", rawLen, collectorMaxDiagBytes)
+		}
+		got := diag.String()
+		if len(got) > collectorMaxDiagBytes {
+			t.Fatalf("len(diag.String()) = %d, want <= %d", len(got), collectorMaxDiagBytes)
+		}
+		if !strings.HasSuffix(got, collectorDiagOverlongOmittedMarker) {
+			t.Fatalf("diag.String() tail = %q, want suffix %q", got[max(0, len(got)-80):], collectorDiagOverlongOmittedMarker)
+		}
+	})
+
+	t.Run("omission_marker_emitted_exactly_while_it_fits", func(t *testing.T) {
+		t.Parallel()
+		const stderrTail = "STDERR_TAIL_MUST_STAY"
+		limit := collectorMaxDiagBytes - len(collectorDiagTruncatedMarker) - 1
+		for _, tc := range []struct {
+			errLen     int
+			wantMarker bool
+		}{
+			{limit - 1, true},
+			{limit, true},
+			{limit + 1, false},
+		} {
+			stdoutDiag := &boundedDiagBuffer{}
+			stderrDiag := &boundedDiagBuffer{}
+			diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+			_, _ = stdoutDiag.Write([]byte("STDOUT_DROPPED_" + strings.Repeat("x", 500) + "\n"))
+			pad := strings.Repeat("s", tc.errLen-len(stderrTail)-1)
+			_, _ = stderrDiag.Write([]byte(pad + "\n" + stderrTail + "\n"))
+			errStr := stderrDiag.String()
+			if len(errStr) != tc.errLen {
+				t.Fatalf("precondition: len(stderrDiag.String()) = %d, want %d", len(errStr), tc.errLen)
+			}
+			got := diag.String()
+			want := errStr
+			if tc.wantMarker {
+				want = collectorDiagTruncatedMarker + "\n" + errStr
+			}
+			if got != want {
+				t.Fatalf("errLen=%d: len(got)=%d markerHead=%v, want len=%d markerHead=%v (cap %d)", tc.errLen, len(got),
+					strings.HasPrefix(got, collectorDiagTruncatedMarker+"\n"), len(want), tc.wantMarker, collectorMaxDiagBytes)
+			}
+		}
+	})
+
+	t.Run("stdout_holding_only_an_omitted_line_marker_is_reported_as_truncated", func(t *testing.T) {
+		t.Parallel()
+		stdoutDiag := &boundedDiagBuffer{}
+		stderrDiag := &boundedDiagBuffer{}
+		diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+		_, _ = stdoutDiag.Write([]byte(strings.Repeat("Z", collectorMaxPendingDiagLineBytes+1)))
+		if got := stdoutDiag.String(); got != collectorDiagOverlongOmittedMarker {
+			t.Fatalf("precondition: stdoutDiag.String() = %q, want %q", got[:min(60, len(got))], collectorDiagOverlongOmittedMarker)
+		}
+		const stderrTail = "STDERR_TAIL_MUST_STAY"
+		pad := strings.Repeat("s", collectorMaxDiagBytes-31-len(stderrTail)-1)
+		_, _ = stderrDiag.Write([]byte(pad + "\n" + stderrTail + "\n"))
+		errStr := stderrDiag.String()
+		if got, want := diag.String(), collectorDiagTruncatedMarker+"\n"+errStr; got != want {
+			t.Fatalf("len(got)=%d markerHead=%v, want marker + stderr (len=%d)", len(got),
+				strings.HasPrefix(got, collectorDiagTruncatedMarker+"\n"), len(want))
+		}
+	})
+
+	t.Run("keeps_short_complete_stdout_body_after_omitted_marker_strip", func(t *testing.T) {
+		t.Parallel()
+		stdoutDiag := &boundedDiagBuffer{}
+		stderrDiag := &boundedDiagBuffer{}
+		diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+
+		const shortBody = "short complete stdout body"
+		_, _ = stdoutDiag.Write([]byte(shortBody + "\n"))
+		_, _ = stdoutDiag.Write([]byte(strings.Repeat("Z", collectorMaxPendingDiagLineBytes+1)))
+
+		const stderrTail = "STDERR_TAIL_MUST_STAY"
+		// 65,476 B stderr + 61 B stdout > 65,536 B cap, leaving 35 B bodyBudget > len(shortBody).
+		pad := strings.Repeat("s", collectorMaxDiagBytes-60-len(stderrTail)-1)
+		_, _ = stderrDiag.Write([]byte(pad + "\n" + stderrTail + "\n"))
+		errStr := stderrDiag.String()
+		want := shortBody + "\n" + collectorDiagTruncatedMarker + "\n" + errStr
+		if got := diag.String(); got != want {
+			t.Fatalf("len(got)=%d want=%d, prefix=%q", len(got), len(want), got[:min(80, len(got))])
+		}
+	})
+}
+
+func TestShouldRetryCollectorStartup(t *testing.T) {
+	t.Parallel()
+	reserved := []string{"127.0.0.1:40451"}
+	earlyExitErr := errors.New("collector exited before becoming ready (exit status 1): failed")
+	timeoutErr := errors.New("timed out after 20s waiting for collector readiness on 127.0.0.1:39055: failed")
+	matchingStderr := "Error: listen tcp 127.0.0.1:40451: bind: address already in use\n"
+
+	cases := []struct {
+		name       string
+		ctxErr     error
+		readyErr   error
+		earlyExit  bool
+		stderrTail string
+		reserved   []string
+		want       bool
+	}{
+		{
+			name:       "early_exit_matching_bind_retries",
+			ctxErr:     nil,
+			readyErr:   earlyExitErr,
+			earlyExit:  true,
+			stderrTail: matchingStderr,
+			reserved:   reserved,
+			want:       true,
+		},
+		{
+			name:       "non_early_exit_timeout_does_not_retry",
+			ctxErr:     nil,
+			readyErr:   timeoutErr,
+			earlyExit:  false,
+			stderrTail: matchingStderr,
+			reserved:   reserved,
+			want:       false,
+		},
+		{
+			name:       "canceled_ctx_does_not_retry",
+			ctxErr:     context.Canceled,
+			readyErr:   earlyExitErr,
+			earlyExit:  true,
+			stderrTail: matchingStderr,
+			reserved:   reserved,
+			want:       false,
+		},
+		{
+			name:       "nil_ready_err_does_not_retry",
+			ctxErr:     nil,
+			readyErr:   nil,
+			earlyExit:  true,
+			stderrTail: matchingStderr,
+			reserved:   reserved,
+			want:       false,
+		},
+		{
+			name:       "unrelated_stderr_does_not_retry",
+			ctxErr:     nil,
+			readyErr:   earlyExitErr,
+			earlyExit:  true,
+			stderrTail: "Error: listen tcp 127.0.0.1:4317: bind: address already in use\n",
+			reserved:   reserved,
+			want:       false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := shouldRetryCollectorStartup(tc.ctxErr, tc.readyErr, tc.earlyExit, tc.stderrTail, tc.reserved); got != tc.want {
+				t.Fatalf("shouldRetryCollectorStartup(ctxErr=%v, readyErr=%v, earlyExit=%v, stderr=%q, reserved=%v) = %v, want %v",
+					tc.ctxErr, tc.readyErr, tc.earlyExit, tc.stderrTail, tc.reserved, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBoundedTailBuffer(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		capBytes int
+		writes   []string
+		want     string
+	}{
+		{
+			name:     "retains_exact_tail_across_rolling_writes",
+			capBytes: 10,
+			writes:   []string{"abc", "defg", "hij", "klm", "nopqrs"},
+			want:     "jklmnopqrs",
+		},
+		{
+			name:     "ring_wraparound_across_multiple_full_cycles",
+			capBytes: 6,
+			writes:   []string{"1234", "5678", "90ab", "cd"},
+			want:     "90abcd",
+		},
+		{
+			name:     "single_write_exceeding_cap_retains_tail",
+			capBytes: 8,
+			writes:   []string{"0123456789abcdef"},
+			want:     "89abcdef",
+		},
+		{
+			name:     "partial_to_full_transition_preserves_pre_overflow_bytes",
+			capBytes: 10,
+			writes:   []string{"abcde", "fgh", "ijkl"},
+			want:     "cdefghijkl",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			buf := newBoundedTailBuffer(tc.capBytes)
+			for _, chunk := range tc.writes {
+				n, err := buf.Write([]byte(chunk))
+				if err != nil || n != len(chunk) {
+					t.Fatalf("buf.Write(%q) = (%d, %v), want (%d, nil)", chunk, n, err, len(chunk))
+				}
+			}
+			if got := buf.String(); got != tc.want {
+				t.Fatalf("buf.String() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBoundedTailBufferPreservesTrailingBindError(t *testing.T) {
+	t.Parallel()
+	buf := newBoundedTailBuffer(collectorMaxDiagBytes)
+	padding := strings.Repeat("2026-12-13T00:00:00.000Z\tinfo\tservice\tverbose startup log entry\n", 1400)
+	if _, err := buf.Write([]byte(padding)); err != nil {
+		t.Fatalf("buf.Write(padding) = %v, want nil", err)
+	}
+	finalErr := "Error: failed to start extensions: listen tcp 127.0.0.1:40451: bind: address already in use\n"
+	if _, err := buf.Write([]byte(finalErr)); err != nil {
+		t.Fatalf("buf.Write(finalErr) = %v, want nil", err)
+	}
+	tail := buf.String()
+	if got, want := len(tail), collectorMaxDiagBytes; got != want {
+		t.Fatalf("len(buf.String()) = %d, want %d", got, want)
+	}
+	reserved := []string{"127.0.0.1:40451"}
+	if got := isCollectorStartupPortBindText(tail, reserved); !got {
+		t.Fatalf("isCollectorStartupPortBindText(tail(%d bytes), %v) = %v, want true", len(tail), reserved, got)
+	}
+}
+
+func TestStartCollectorWithLoopbackRetryZeroMaxAttemptsReturnsError(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		cancelCtx  bool
+		wantErrSub string
+		wantIsErr  error
+	}{
+		{
+			name:       "uncanceled_ctx_returns_explicit_exhausted_error",
+			cancelCtx:  false,
+			wantErrSub: "retries exhausted",
+		},
+		{
+			name:      "canceled_ctx_returns_ctx_err",
+			cancelCtx: true,
+			wantIsErr: context.Canceled,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			if tc.cancelCtx {
+				cancel()
+			} else {
+				defer cancel()
+			}
+			proc, err := startCollectorWithLoopbackRetryWithMaxAttempts(ctx, collectorLaunchSpec{}, 0)
+			if proc != nil {
+				t.Fatalf("startCollectorWithLoopbackRetryWithMaxAttempts(cancel=%v, maxAttempts=0) proc = %v, want nil", tc.cancelCtx, proc)
+			}
+			if tc.wantIsErr != nil && !errors.Is(err, tc.wantIsErr) {
+				t.Fatalf("startCollectorWithLoopbackRetryWithMaxAttempts(cancel=%v, maxAttempts=0) err = %v, want errors.Is(..., %v)", tc.cancelCtx, err, tc.wantIsErr)
+			}
+			if tc.wantErrSub != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErrSub)) {
+				t.Fatalf("startCollectorWithLoopbackRetryWithMaxAttempts(cancel=%v, maxAttempts=0) err = %v, want non-nil error containing %q", tc.cancelCtx, err, tc.wantErrSub)
 			}
 		})
 	}
@@ -80848,7 +81999,12 @@ service:
 		t.Fatalf("write config: %v", err)
 	}
 
-	readAttempts := func(t *testing.T, stateFile string) []string {
+	type collideAttempt struct {
+		endpoints [3]string
+		outcome   string
+		raw       string
+	}
+	readAttempts := func(t *testing.T, stateFile string) []collideAttempt {
 		t.Helper()
 		raw, err := os.ReadFile(stateFile)
 		if err != nil {
@@ -80858,7 +82014,55 @@ service:
 		if trimmed == "" {
 			return nil
 		}
-		return strings.Split(trimmed, "\n")
+		lines := strings.Split(trimmed, "\n")
+		out := make([]collideAttempt, 0, len(lines))
+		for i, line := range lines {
+			parts := strings.Split(line, "|")
+			if len(parts) != 4 {
+				t.Fatalf("attempt[%d] = %q, want 4 pipe-separated fields (hc|otlp|metrics|outcome)", i, line)
+			}
+			out = append(out, collideAttempt{
+				endpoints: [3]string{parts[0], parts[1], parts[2]},
+				outcome:   parts[3],
+				raw:       line,
+			})
+		}
+		return out
+	}
+
+	checkRecoveryAttempts := func(attempts []collideAttempt, wantScriptedFails int) (int, error) {
+		var scriptedFails, realListenBindFails, startedCount int
+		for i, a := range attempts {
+			switch a.outcome {
+			case "scripted_bind_fail":
+				scriptedFails++
+			case "real_listen_bind_fail":
+				realListenBindFails++
+			case "started":
+				startedCount++
+				if i != len(attempts)-1 {
+					return 0, fmt.Errorf("attempt[%d] has outcome %q before final attempt %d: %v", i, a.outcome, len(attempts)-1, attempts)
+				}
+			default:
+				return 0, fmt.Errorf("attempt[%d] has unexpected outcome %q: %v", i, a.outcome, attempts)
+			}
+		}
+		if scriptedFails != wantScriptedFails {
+			return 0, fmt.Errorf("scripted_bind_fail count = %d, want %d: %v", scriptedFails, wantScriptedFails, attempts)
+		}
+		if startedCount != 1 {
+			return 0, fmt.Errorf("started count = %d, want 1: %v", startedCount, attempts)
+		}
+		wantTotal := wantScriptedFails + realListenBindFails + 1
+		if len(attempts) != wantTotal {
+			return 0, fmt.Errorf("attempt count = %d, want %d (scripted=%d + real_listen_bind_fail=%d + 1): %v",
+				len(attempts), wantTotal, wantScriptedFails, realListenBindFails, attempts)
+		}
+		if len(attempts) > collectorPortBindMaxAttempts {
+			return 0, fmt.Errorf("attempt count = %d, exceeds collectorPortBindMaxAttempts (%d): %v",
+				len(attempts), collectorPortBindMaxAttempts, attempts)
+		}
+		return realListenBindFails, nil
 	}
 
 	targetCol := map[string]int{
@@ -80899,17 +82103,13 @@ service:
 				t.Fatalf("res.DeliveredRows=%d res.UniqueDeliveryVerified=%v, want 4/true", res.DeliveredRows, res.UniqueDeliveryVerified)
 			}
 			attempts := readAttempts(t, stateFile)
-			if len(attempts) != 3 {
-				t.Fatalf("attempt count = %d, want 3 (2 bind failures + 1 success): %v", len(attempts), attempts)
+			if _, err := checkRecoveryAttempts(attempts, 2); err != nil {
+				t.Fatal(err)
 			}
 			colIdx := targetCol[target]
 			distinctAddrs := make(map[string]struct{}, len(attempts))
-			for i, line := range attempts {
-				parts := strings.Split(line, "|")
-				if len(parts) != 3 {
-					t.Fatalf("attempt[%d] = %q, want 3 pipe-separated endpoints", i, line)
-				}
-				distinctAddrs[parts[colIdx]] = struct{}{}
+			for _, a := range attempts {
+				distinctAddrs[a.endpoints[colIdx]] = struct{}{}
 			}
 			// The kernel can hand back a just-released port, so one repeat is
 			// legitimate; the same endpoint on every attempt means retries are
@@ -80997,14 +82197,95 @@ service:
 			t.Fatalf("beforeStart calls = %d, want 1", beforeCalls)
 		}
 		attempts := readAttempts(t, stateFile)
-		if len(attempts) != 2 {
-			t.Fatalf("attempt count = %d, want 2: %v", len(attempts), attempts)
+		if _, err := checkRecoveryAttempts(attempts, 1); err != nil {
+			t.Fatal(err)
 		}
-		if attempts[0] == attempts[1] {
-			t.Fatalf("retry attempts reused identical endpoints %q, want fresh reserved ports", attempts[0])
+		distinctTuples := make(map[string]struct{}, len(attempts))
+		for _, a := range attempts {
+			distinctTuples[strings.Join(a.endpoints[:], "|")] = struct{}{}
+		}
+		if len(distinctTuples) == 1 {
+			t.Fatalf("all %d attempts reused identical endpoints %q, want non-identical endpoints across retry attempts", len(attempts), attempts[0].raw)
 		}
 		if strings.Contains(started.diag.String(), "address already in use") {
 			t.Fatalf("successful retry diag = %q, want attempt 1 bind error excluded", started.diag.String())
+		}
+	})
+
+	t.Run("recovers_with_real_listen_bind_conflict", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "collide-real-listen.log")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FILE", stateFile)
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FAIL_COUNT", "1")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_TARGET", "health")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_REAL_LISTEN_COLLIDE_ATTEMPT", "2")
+
+		bin := configureCollectorHelperEnv(t, "ok")
+		cfg := RunnerConfig{
+			Mode:            ModeCollector,
+			CollectorBin:    bin,
+			CollectorConfig: cfgPath,
+			Signals:         []string{"logs"},
+			Workers:         1,
+			BatchSize:       4,
+			maxBatches:      1,
+			Duration:        5 * time.Second,
+		}
+		if err := cfg.Normalize(); err != nil {
+			t.Fatalf("Normalize: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+
+		res, softErr, hardErr := runCollectorSingleSignal(ctx, cfg, "logs")
+		if hardErr != nil || softErr != nil {
+			t.Fatalf("runCollectorSingleSignal() hardErr=%v softErr=%v, want nil/nil after real_listen_bind_fail recovery", hardErr, softErr)
+		}
+		if res.DeliveredRows != 4 || !res.UniqueDeliveryVerified {
+			t.Fatalf("res.DeliveredRows=%d res.UniqueDeliveryVerified=%v, want 4/true", res.DeliveredRows, res.UniqueDeliveryVerified)
+		}
+		attempts := readAttempts(t, stateFile)
+		realListenBindFails, err := checkRecoveryAttempts(attempts, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if realListenBindFails < 1 {
+			t.Fatalf("checkRecoveryAttempts(%v, 1) realListenBindFails = %d, want >= 1", attempts, realListenBindFails)
+		}
+	})
+
+	t.Run("retries_when_stderr_has_verbose_prefix_and_noisy_stdout", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "collide-verbose-stderr.log")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FILE", stateFile)
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FAIL_COUNT", "1")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_TARGET", "verbose_stderr_and_stdout_prefix")
+
+		bin := configureCollectorHelperEnv(t, "ok")
+		cfg := RunnerConfig{
+			Mode:            ModeCollector,
+			CollectorBin:    bin,
+			CollectorConfig: cfgPath,
+			Signals:         []string{"logs"},
+			Workers:         1,
+			BatchSize:       4,
+			maxBatches:      1,
+			Duration:        5 * time.Second,
+		}
+		if err := cfg.Normalize(); err != nil {
+			t.Fatalf("Normalize: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+
+		res, softErr, hardErr := runCollectorSingleSignal(ctx, cfg, "logs")
+		if hardErr != nil || softErr != nil {
+			t.Fatalf("runCollectorSingleSignal() hardErr=%v softErr=%v, want nil/nil after retry", hardErr, softErr)
+		}
+		if res.DeliveredRows != 4 || !res.UniqueDeliveryVerified {
+			t.Fatalf("res.DeliveredRows=%d res.UniqueDeliveryVerified=%v, want 4/true", res.DeliveredRows, res.UniqueDeliveryVerified)
+		}
+		attempts := readAttempts(t, stateFile)
+		if _, err := checkRecoveryAttempts(attempts, 1); err != nil {
+			t.Fatal(err)
 		}
 	})
 
@@ -81038,6 +82319,39 @@ service:
 		attempts := readAttempts(t, stateFile)
 		if len(attempts) != collectorPortBindMaxAttempts {
 			t.Fatalf("attempt count = %d, want %d", len(attempts), collectorPortBindMaxAttempts)
+		}
+	})
+
+	t.Run("does_not_retry_stdout_only_bind_conflict", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "collide-stdout-only.log")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FILE", stateFile)
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FAIL_COUNT", "1")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_TARGET", "stdout_only_bind_with_stderr_nonbind")
+
+		bin := configureCollectorHelperEnv(t, "ok")
+		cfg := RunnerConfig{
+			Mode:            ModeCollector,
+			CollectorBin:    bin,
+			CollectorConfig: cfgPath,
+			Signals:         []string{"logs"},
+			Workers:         1,
+			BatchSize:       4,
+			maxBatches:      1,
+			Duration:        5 * time.Second,
+		}
+		if err := cfg.Normalize(); err != nil {
+			t.Fatalf("Normalize: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+
+		_, _, hardErr := runCollectorSingleSignal(ctx, cfg, "logs")
+		if hardErr == nil || !strings.Contains(hardErr.Error(), "failed to resolve authenticator") {
+			t.Fatalf("runCollectorSingleSignal() hardErr = %v, want immediate failure containing %q", hardErr, "failed to resolve authenticator")
+		}
+		attempts := readAttempts(t, stateFile)
+		if len(attempts) != 1 {
+			t.Fatalf("attempt count = %d, want 1 (must not retry bind conflict emitted only to stdout)", len(attempts))
 		}
 	})
 
