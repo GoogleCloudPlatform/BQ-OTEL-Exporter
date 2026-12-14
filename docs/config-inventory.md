@@ -123,9 +123,9 @@ history before tagging is in `git log -S` over `config.go`.
 | `write.backpressure.decrease_factor` | `float64` | `0.5` | v0.0.1 | experimental | Multiplicative decrease applied on throttle or slow-ack signals; strictly between `0` and `1`. |
 | `write.backpressure.recovery_interval` | `time.Duration` | `10s` | v0.0.1 | experimental | Minimum time between additive recovery steps on clean acknowledgements; positive when enabled. |
 | `write.backpressure.latency_threshold` | `time.Duration` | `2s` | v0.0.1 | experimental | Acknowledgement latency that counts as a slow ack; `0s` disables latency-based decrease. |
-| `limits.max_attribute_count` | `int` | `1024` | v0.0.1 | stable | Attributes kept per record, event or link before truncation is recorded. |
-| `limits.max_event_count` | `int` | `1024` | v0.0.1 | stable | Span events kept per span. |
-| `limits.max_link_count` | `int` | `1024` | v0.0.1 | stable | Span links kept per span. |
+| `limits.max_attribute_count` | `int` | `1024` | v0.0.1 | stable | Maximum attributes per bag (record, `resource`, `instrumentation_scope`, `metric_metadata`, event, link, or `exemplars.filtered_attributes`); exceeding it rejects the record with `ATTRIBUTE_COUNT`. |
+| `limits.max_event_count` | `int` | `1024` | v0.0.1 | stable | Maximum span `events` per span or `exemplars` per metric data point; exceeding it rejects the record with `EVENT_COUNT`. |
+| `limits.max_link_count` | `int` | `1024` | v0.0.1 | stable | Maximum span `links` per span; exceeding it rejects the span with `LINK_COUNT`. |
 | `limits.max_nesting_depth` | `int` | `16` | v0.0.1 | stable | Maximum depth of nested attribute values. |
 | `limits.max_collection_size` | `int` | `4096` | v0.0.1 | stable | Maximum entries in a nested map or slice (attributes or structured log body), or in repeated metric histogram (`explicit_bounds`, `bucket_counts`, where a well-formed explicit histogram accepts up to `max_collection_size - 1` bounds), exponential histogram (`exp_positive.bucket_counts`, `exp_negative.bucket_counts`), and summary (`summary_quantiles`) slices. |
 | `limits.max_attribute_key_bytes` | `int` | `1024` | v0.0.1 | stable | Longest attribute key accepted, in bytes. |
