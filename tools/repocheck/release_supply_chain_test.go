@@ -5869,13 +5869,21 @@ func resolveAwkParityInterpreters(tb testing.TB) awkParityInterpreters {
 
 func resolveAwkParityInterpretersWithTimeouts(tb testing.TB, probeTimeout, waitDelay time.Duration) awkParityInterpreters {
 	tb.Helper()
+	return resolveAwkParityInterpretersWithContext(tb.Context(), tb, probeTimeout, waitDelay)
+}
+
+func resolveAwkParityInterpretersWithContext(parentCtx context.Context, tb testing.TB, probeTimeout, waitDelay time.Duration) awkParityInterpreters {
+	tb.Helper()
+	if parentCtx == nil {
+		parentCtx = tb.Context()
+	}
 	res := awkParityInterpreters{
 		requireGNU: os.Getenv(requireGawkEnv) == "1",
 	}
 	res.awkBin, res.awkLookErr = exec.LookPath("awk")
 	if res.awkLookErr == nil {
 		func() {
-			verCtx, verCancel := context.WithTimeout(context.Background(), probeTimeout)
+			verCtx, verCancel := context.WithTimeout(parentCtx, probeTimeout)
 			defer verCancel()
 			verOut, verErr := newBoundedCommandWithWaitDelay(verCtx, waitDelay, res.awkBin, "--version").CombinedOutput()
 			failIfBoundedCommandTimedOut(verCtx, tb, "awk --version probe", verErr, verOut)
@@ -14535,9 +14543,36 @@ exec %s "$@"
 		if strings.TrimSpace(string(passOut)) != "42" {
 			t.Fatalf("failChangelogJQ pass-through output = %q, want 42", string(passOut))
 		}
-		failOut, failErr := newBoundedCommand(passCtx, advJQShim, `any(.[]; .fname == "EXIT_GATE_CHANGELOG")`).CombinedOutput()
-		if failErr == nil || !strings.Contains(string(failOut), "simulated changelog inspection error") {
-			t.Fatalf("failChangelogJQ changelog check with adversarial path = (%v, %q), want simulated error", failErr, string(failOut))
+		verifyFailChangelogJQProbe := func(tb testing.TB, shimPath string, timeout time.Duration) {
+			tb.Helper()
+			failCtx, failCancel := context.WithTimeout(tb.Context(), timeout)
+			defer failCancel()
+			failOut, failErr := newBoundedCommand(failCtx, shimPath, `any(.[]; .fname == "EXIT_GATE_CHANGELOG")`).CombinedOutput()
+			failIfBoundedCommandTimedOut(failCtx, tb, "adv failChangelogJQ rejection", failErr, failOut)
+			var exitErr *exec.ExitError
+			isExit5 := errors.As(failErr, &exitErr) && exitErr.ExitCode() == 5
+			hasSimErr := strings.Contains(string(failOut), "simulated changelog inspection error")
+			if !isExit5 || !hasSimErr {
+				tb.Fatalf("got (%v, %q), want exit code 5 with simulated error", failErr, string(failOut))
+			}
+		}
+		verifyFailChangelogJQProbe(t, advJQShim, 10*time.Second)
+
+		// Prove a hanging shim that prints the marker and sleeps
+		// is caught as a bounded-command timeout rather than
+		// accepted as an exit-5 rejection.
+		timeoutJQShim := filepath.Join(advDir, "jq-timeout")
+		timeoutShimBody := strings.Replace(buildFailChangelogJQShim(advJQTarget), "exit 5", "sleep 30", 1)
+		if err := os.WriteFile(timeoutJQShim, []byte(timeoutShimBody), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		timeoutFatalled, timeoutMsg := runWithFatalCapture(t, func(tb testing.TB) {
+			verifyFailChangelogJQProbe(tb, timeoutJQShim, 1*time.Second)
+		})
+		hasTimeoutDiag := strings.Contains(timeoutMsg, "adv failChangelogJQ rejection timed out or was canceled")
+		hasTimeoutMarker := strings.Contains(timeoutMsg, "simulated changelog inspection error")
+		if !timeoutFatalled || !hasTimeoutDiag || !hasTimeoutMarker {
+			t.Fatalf("got fatalled=%v msg=%q, want loud timeout Fatalf with marker", timeoutFatalled, timeoutMsg)
 		}
 
 		// Mismatched STAGING_VERSION binding is rejected across all submit modes.
@@ -22321,6 +22356,82 @@ func TestAwkParityInterpreterSelection(t *testing.T) {
 			}
 		})
 
+		assertAwkVersionProbeTimesOutAfterPID := func(t *testing.T, pidFile string) {
+			t.Helper()
+			const (
+				startupTimeout = 10 * time.Second
+				probeTimeout   = 15 * time.Second
+				waitDelay      = 100 * time.Millisecond
+				pollInterval   = 5 * time.Millisecond
+			)
+			probeCtx, cancel := context.WithTimeout(t.Context(), probeTimeout)
+			type fatalCaptureResult struct {
+				fatalled bool
+				msg      string
+			}
+			done := make(chan fatalCaptureResult, 1)
+			drained := false
+			defer func() {
+				cancel()
+				if !drained {
+					<-done
+				}
+			}()
+
+			go func() {
+				fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+					_ = resolveAwkParityInterpretersWithContext(probeCtx, tb, probeTimeout, waitDelay)
+				})
+				done <- fatalCaptureResult{fatalled: fatalled, msg: msg}
+			}()
+
+			startupDeadline := time.NewTimer(startupTimeout)
+			defer startupDeadline.Stop()
+			ticker := time.NewTicker(pollInterval)
+			defer ticker.Stop()
+
+			pid := 0
+			for pid <= 0 {
+				select {
+				case res := <-done:
+					drained = true
+					t.Fatalf("awk --version probe exited before recording positive PID at %s: fatalled=%v msg=%q",
+						pidFile, res.fatalled, res.msg)
+				case <-startupDeadline.C:
+					cancel()
+					res := <-done
+					drained = true
+					t.Fatalf("timed out after %v waiting for positive PID at %s: fatalled=%v msg=%q",
+						startupTimeout, pidFile, res.fatalled, res.msg)
+				case <-ticker.C:
+					raw, err := os.ReadFile(pidFile)
+					if err != nil {
+						continue
+					}
+					parsed, perr := strconv.Atoi(strings.TrimSpace(string(raw)))
+					if perr == nil && parsed > 0 {
+						pid = parsed
+					}
+				}
+			}
+
+			cancelAt := time.Now()
+			cancel()
+			res := <-done
+			drained = true
+			teardownElapsed := time.Since(cancelAt)
+			if teardownElapsed >= 3*time.Second {
+				t.Fatalf("got teardownElapsed=%v after cancel for PID %d, want < 3s", teardownElapsed, pid)
+			}
+			if !errors.Is(probeCtx.Err(), context.Canceled) {
+				t.Fatalf("got probeCtx.Err()=%v after PID %d, want %v", probeCtx.Err(), pid, context.Canceled)
+			}
+			if !res.fatalled || !strings.Contains(res.msg, "awk --version probe timed out or was canceled") {
+				t.Fatalf("got fatalled=%v msg=%q after PID %d, want loud Fatalf on awk --version timeout",
+					res.fatalled, res.msg, pid)
+			}
+		}
+
 		t.Run("awk --version timeout fails loudly instead of silently skipping parity", func(t *testing.T) {
 			exe, err := os.Executable()
 			if err != nil {
@@ -22336,12 +22447,7 @@ func TestAwkParityInterpreterSelection(t *testing.T) {
 			}
 			t.Setenv("PATH", shimDir)
 			t.Setenv(requireGawkEnv, "")
-			fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
-				_ = resolveAwkParityInterpretersWithTimeouts(tb, 100*time.Millisecond, 100*time.Millisecond)
-			})
-			if !fatalled || !strings.Contains(msg, "awk --version probe timed out or was canceled") {
-				t.Fatalf("fatalled=%v msg=%q, want loud Fatalf on awk --version timeout", fatalled, msg)
-			}
+			assertAwkVersionProbeTimesOutAfterPID(t, pidFile)
 		})
 
 		t.Run("awk --version ErrWaitDelay fails loudly instead of silently skipping parity", func(t *testing.T) {
@@ -22407,12 +22513,7 @@ func TestAwkParityInterpreterSelection(t *testing.T) {
 				}
 				t.Setenv("PATH", shimDir)
 				t.Setenv(requireGawkEnv, "")
-				fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
-					_ = resolveAwkParityInterpretersWithTimeouts(tb, 100*time.Millisecond, 100*time.Millisecond)
-				})
-				if !fatalled || !strings.Contains(msg, "awk --version probe timed out or was canceled") {
-					t.Fatalf("fatalled=%v msg=%q, want loud Fatalf on awk --version timeout", fatalled, msg)
-				}
+				assertAwkVersionProbeTimesOutAfterPID(t, pidFile)
 			})
 
 			t.Run("ErrWaitDelay", func(t *testing.T) {
