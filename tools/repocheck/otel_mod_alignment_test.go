@@ -226,6 +226,20 @@ func opensGoModMultilineBlock(rest string) bool {
 	return afterParen == "" || strings.HasPrefix(afterParen, "//")
 }
 
+// goModDirectiveArticle returns the indefinite article ("a" or "an") for a
+// go.mod directive.
+func goModDirectiveArticle(directive string) string {
+	if directive == "" {
+		return "a"
+	}
+	switch strings.ToLower(directive[:1]) {
+	case "a", "e", "i", "o", "u":
+		return "an"
+	default:
+		return "a"
+	}
+}
+
 // parseGoModRequires returns the require entries of goModText whose versions
 // have the vMAJOR.MINOR.PATCH[-PRERELEASE] form. It accepts every require
 // spelling the go command accepts ("require (", "require(", space- or
@@ -303,7 +317,7 @@ func parseGoModRequires(goModText string) ([]parsedModVersion, error) {
 			if strings.HasPrefix(trimmed, ")") {
 				afterParen := strings.TrimLeft(trimmed[1:], " \t\r")
 				if afterParen != "" && !strings.HasPrefix(afterParen, "//") {
-					return nil, fmt.Errorf("go.mod:%d: unexpected tokens after the closing paren of a %s block", lineNo, otherBlockDirective)
+					return nil, fmt.Errorf("go.mod:%d: unexpected tokens after the closing paren of %s %s block", lineNo, goModDirectiveArticle(otherBlockDirective), otherBlockDirective)
 				}
 				inOtherBlock = false
 			}
@@ -1072,7 +1086,12 @@ require (
 			{
 				name:        "trailing_require_after_exclude_close",
 				suffix:      "\nexclude (\n\tgo.opentelemetry.io/otel v1.47.0\n) require go.opentelemetry.io/otel/log v1.47.0\n",
-				wantProblem: "unexpected tokens after the closing paren of a exclude block",
+				wantProblem: "unexpected tokens after the closing paren of an exclude block",
+			},
+			{
+				name:        "trailing_token_after_ignore_close",
+				suffix:      "\nignore (\n\t./scratch\n) extra\n",
+				wantProblem: "unexpected tokens after the closing paren of an ignore block",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
