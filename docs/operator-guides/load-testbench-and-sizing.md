@@ -180,7 +180,12 @@ bq-otel-testbench \
 
 `./scripts/run_collector_soak.sh` rebuilds `./otelcol-bq-dist/otelcol-bq` from
 current sources by default (set `REBUILD_COLLECTOR=0` to reuse an existing
-binary). Prebuilt `access-logs` worker slots use a 12-record pod/status cycle
+binary). When `SOAK_VERIFY_THRESHOLDS=1` (with `SOAK_JSON_OUT` set), it
+delegates report verification to `./scripts/check_soak_thresholds.sh`: an unset
+or empty `SOAK_EXPECTED_SIGNALS` falls back to `SOAK_SIGNALS`, and when
+non-empty, both scripts skip individual blank comma-separated entries (so
+`a,,b` or `,logs,,` passes) and fail closed only on duplicate trimmed entries or
+when no usable signals remain. Prebuilt `access-logs` worker slots use a 12-record pod/status cycle
 (`lcm(4 pods, 6 statuses) = 12` so small batch sizes down to `-batch-size=1`
 emit `503`/`ERROR` records and all 3 pod services), canonical `seq % 12`
 epoch restamping (preserving `(service_name, severity_number)` sequence alignment

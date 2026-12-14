@@ -572,73 +572,79 @@ func TestRunCollectorSoakScriptContract(t *testing.T) {
 				name:               "verify_thresholds_whitespace_expected_signals_spaces",
 				env:                map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_EXPECTED_SIGNALS": "   "},
 				useSentinelJSONOut: true,
-				wantSub:            "SOAK_EXPECTED_SIGNALS must list at least one signal",
+				wantSub:            "soak threshold config error: SOAK_EXPECTED_SIGNALS must list at least one signal",
 			},
 			{
 				name:               "verify_thresholds_whitespace_expected_signals_tab",
 				env:                map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_EXPECTED_SIGNALS": "\t"},
 				useSentinelJSONOut: true,
-				wantSub:            "SOAK_EXPECTED_SIGNALS must list at least one signal",
+				wantSub:            "soak threshold config error: SOAK_EXPECTED_SIGNALS must list at least one signal",
 			},
 			{
 				name:               "verify_thresholds_commas_only_expected_signals",
 				env:                map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_EXPECTED_SIGNALS": " , "},
 				useSentinelJSONOut: true,
-				wantSub:            "SOAK_EXPECTED_SIGNALS must list at least one signal",
+				wantSub:            "soak threshold config error: SOAK_EXPECTED_SIGNALS must list at least one signal",
 			},
 			{
 				name:               "verify_thresholds_duplicate_expected_signals",
 				env:                map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_EXPECTED_SIGNALS": "traces,logs,traces"},
 				useSentinelJSONOut: true,
-				wantSub:            "duplicate signal traces in SOAK_EXPECTED_SIGNALS",
+				wantSub:            "soak threshold config error: duplicate signal 'traces' in SOAK_EXPECTED_SIGNALS",
 			},
 			{
 				name:               "verify_thresholds_duplicate_expected_signals_with_whitespace",
 				env:                map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_EXPECTED_SIGNALS": " traces , logs , traces "},
 				useSentinelJSONOut: true,
-				wantSub:            "duplicate signal traces in SOAK_EXPECTED_SIGNALS",
+				wantSub:            "soak threshold config error: duplicate signal 'traces' in SOAK_EXPECTED_SIGNALS",
 			},
 			{
 				name:               "verify_thresholds_duplicate_expected_signals_across_newline",
 				env:                map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_EXPECTED_SIGNALS": "traces,\nlogs,\ntraces"},
 				useSentinelJSONOut: true,
-				wantSub:            "duplicate signal traces in SOAK_EXPECTED_SIGNALS",
+				wantSub:            "soak threshold config error: duplicate signal 'traces' in SOAK_EXPECTED_SIGNALS",
 			},
 			{
 				name:               "verify_thresholds_duplicate_expected_signals_newline_only",
 				env:                map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_EXPECTED_SIGNALS": "logs,\nlogs"},
 				useSentinelJSONOut: true,
-				wantSub:            "duplicate signal logs in SOAK_EXPECTED_SIGNALS",
+				wantSub:            "soak threshold config error: duplicate signal 'logs' in SOAK_EXPECTED_SIGNALS",
 			},
 			{
 				name:               "verify_thresholds_duplicate_expected_signals_at_later_index",
 				env:                map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_EXPECTED_SIGNALS": "traces,logs,logs"},
 				useSentinelJSONOut: true,
-				wantSub:            "duplicate signal logs in SOAK_EXPECTED_SIGNALS",
+				wantSub:            "soak threshold config error: duplicate signal 'logs' in SOAK_EXPECTED_SIGNALS",
 			},
 			{
 				name:               "verify_thresholds_duplicate_expected_signals_wildcard",
 				env:                map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_EXPECTED_SIGNALS": "*,*"},
 				useSentinelJSONOut: true,
-				wantSub:            "duplicate signal '*' in SOAK_EXPECTED_SIGNALS",
+				wantSub:            "soak threshold config error: duplicate signal '*' in SOAK_EXPECTED_SIGNALS",
 			},
 			{
 				name:               "verify_thresholds_duplicate_expected_signals_nbsp",
 				env:                map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_EXPECTED_SIGNALS": "traces,\u00a0traces"},
 				useSentinelJSONOut: true,
-				wantSub:            "duplicate signal traces in SOAK_EXPECTED_SIGNALS",
+				wantSub:            "soak threshold config error: duplicate signal 'traces' in SOAK_EXPECTED_SIGNALS",
+			},
+			{
+				name:               "verify_thresholds_duplicate_expected_signals_control_char_inside_label",
+				env:                map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_EXPECTED_SIGNALS": "lo\ngs,lo\ngs"},
+				useSentinelJSONOut: true,
+				wantSub:            `soak threshold config error: duplicate signal 'lo\ngs' in SOAK_EXPECTED_SIGNALS`,
 			},
 			{
 				name:               "verify_thresholds_control_char_only_expected_signals",
 				env:                map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_EXPECTED_SIGNALS": "\x1c"},
 				useSentinelJSONOut: true,
-				wantSub:            "SOAK_EXPECTED_SIGNALS must list at least one signal",
+				wantSub:            "soak threshold config error: SOAK_EXPECTED_SIGNALS must list at least one signal",
 			},
 			{
 				name:               "verify_thresholds_nbsp_only_expected_signals",
 				env:                map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_EXPECTED_SIGNALS": "\u00a0"},
 				useSentinelJSONOut: true,
-				wantSub:            "SOAK_EXPECTED_SIGNALS must list at least one signal",
+				wantSub:            "soak threshold config error: SOAK_EXPECTED_SIGNALS must list at least one signal",
 			},
 			{
 				name:    "whitespace_json_out_without_verify",
@@ -834,6 +840,7 @@ func TestRunCollectorSoakScriptContract(t *testing.T) {
 		const goodReport = `{"config":{"mode":"collector","collector_allow_live":false,"soak":true,"duration":65000000000,"signals":["logs"]},"results":[{"signal":"logs","elapsed_seconds":65.0,"batches_failed":0,"records_submitted":100,"delivered_rows":100,"reconciled":true,"unique_delivery_verified":true,"matched_rows":100,"memory":{"peak_rss_mb":50.0,"sys_mb":40.0},"telemetry":{"acknowledged_rows":100,"rejected_rows":0,"quarantined_rows":0}}]}`
 		for _, tc := range []struct {
 			name            string
+			soakSignals     string
 			expectedSignals string
 			wantPass        bool
 			wantSub         string
@@ -853,6 +860,29 @@ func TestRunCollectorSoakScriptContract(t *testing.T) {
 				expectedSignals: "\nlogs",
 				wantPass:        true,
 				wantSub:         "Soak threshold verification PASSED",
+			},
+			{
+				name:            "blank_comma_entries_around_logs",
+				expectedSignals: ",logs,,",
+				wantPass:        true,
+				wantSub:         "Soak threshold verification PASSED",
+			},
+			{
+				name:            "blank_middle_entry_not_rejected_in_preflight",
+				expectedSignals: "a,,b",
+				wantSub:         "missing expected signal 'a'",
+			},
+			{
+				name:            "empty_expected_signals_matches_default_soak_signals",
+				expectedSignals: "",
+				wantPass:        true,
+				wantSub:         "Soak threshold verification PASSED",
+			},
+			{
+				name:            "empty_expected_signals_falls_back_to_soak_signals",
+				soakSignals:     "traces,logs",
+				expectedSignals: "",
+				wantSub:         "missing expected signal 'traces'",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -875,6 +905,9 @@ func TestRunCollectorSoakScriptContract(t *testing.T) {
 					"SOAK_JSON_OUT=" + jsonOut,
 					"SOAK_VERIFY_THRESHOLDS=1",
 					"SOAK_EXPECTED_SIGNALS=" + tc.expectedSignals,
+				}
+				if tc.soakSignals != "" {
+					env = append(env, "SOAK_SIGNALS="+tc.soakSignals)
 				}
 				out, err := runBoundedSoakBash(t, env, scriptPath)
 				if tc.wantPass {
@@ -1392,6 +1425,28 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 		out, err := runCheckerRaw(t, raw, nil)
 		if err != nil {
 			t.Fatalf("standalone full report unexpectedly failed: %v\n%s", err, out)
+		}
+	})
+
+	t.Run("standalone_empty_expected_signals_passes", func(t *testing.T) {
+		raw, err := json.Marshal(makeRealReport(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := runCheckerRaw(t, raw, map[string]string{"SOAK_EXPECTED_SIGNALS": ""})
+		if err != nil {
+			t.Fatalf("empty SOAK_EXPECTED_SIGNALS unexpectedly failed: %v\n%s", err, out)
+		}
+	})
+
+	t.Run("standalone_expected_signals_skips_blank_comma_entries", func(t *testing.T) {
+		raw, err := json.Marshal(makeRealReport(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := runCheckerRaw(t, raw, map[string]string{"SOAK_EXPECTED_SIGNALS": ",logs,,traces,"})
+		if err != nil {
+			t.Fatalf("blank-entry SOAK_EXPECTED_SIGNALS unexpectedly failed: %v\n%s", err, out)
 		}
 	})
 
@@ -1959,28 +2014,35 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 			live:     true,
 			mutate:   func(map[string]any) {},
 			extraEnv: map[string]string{"SOAK_EXPECTED_SIGNALS": " , , "},
-			wantSub:  "SOAK_EXPECTED_SIGNALS must list at least one signal",
+			wantSub:  "soak threshold config error: SOAK_EXPECTED_SIGNALS must list at least one signal",
 		},
 		{
 			name:     "expected_signals_spaces_only_fails_closed",
 			live:     true,
 			mutate:   func(map[string]any) {},
 			extraEnv: map[string]string{"SOAK_EXPECTED_SIGNALS": "   "},
-			wantSub:  "SOAK_EXPECTED_SIGNALS must list at least one signal",
+			wantSub:  "soak threshold config error: SOAK_EXPECTED_SIGNALS must list at least one signal",
 		},
 		{
 			name:     "expected_signals_tab_only_fails_closed",
 			live:     true,
 			mutate:   func(map[string]any) {},
 			extraEnv: map[string]string{"SOAK_EXPECTED_SIGNALS": "\t"},
-			wantSub:  "SOAK_EXPECTED_SIGNALS must list at least one signal",
+			wantSub:  "soak threshold config error: SOAK_EXPECTED_SIGNALS must list at least one signal",
 		},
 		{
 			name:     "expected_signals_duplicate_entry_fails_closed",
 			live:     true,
 			mutate:   func(map[string]any) {},
 			extraEnv: map[string]string{"SOAK_EXPECTED_SIGNALS": "traces,logs,traces"},
-			wantSub:  "duplicate signal 'traces' in SOAK_EXPECTED_SIGNALS",
+			wantSub:  "soak threshold config error: duplicate signal 'traces' in SOAK_EXPECTED_SIGNALS",
+		},
+		{
+			name:     "expected_signals_duplicate_control_char_inside_label_fails_closed",
+			live:     true,
+			mutate:   func(map[string]any) {},
+			extraEnv: map[string]string{"SOAK_EXPECTED_SIGNALS": "lo\ngs,lo\ngs"},
+			wantSub:  `soak threshold config error: duplicate signal 'lo\ngs' in SOAK_EXPECTED_SIGNALS`,
 		},
 		{
 			name: "bqfake_acknowledged_rows_shortfall_fails_closed",

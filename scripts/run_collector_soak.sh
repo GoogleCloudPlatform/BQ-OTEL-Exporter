@@ -65,9 +65,11 @@ if [[ "${SOAK_VERIFY_THRESHOLDS}" == "1" ]]; then
     printf 'error: python3 is required when SOAK_VERIFY_THRESHOLDS=1\n' >&2
     exit 2
   fi
+  # Unset or empty SOAK_EXPECTED_SIGNALS falls back to SOAK_SIGNALS below.
+  # When non-empty, skip blank comma-separated segments (e.g. "a,,b" or
+  # ",logs,,") and fail only on duplicates or when no usable signals remain.
   if [[ -n "${SOAK_EXPECTED_SIGNALS:-}" ]]; then
     python3 - "${SOAK_EXPECTED_SIGNALS}" <<'PY'
-import shlex
 import sys
 
 raw = sys.argv[1]
@@ -77,13 +79,15 @@ for part in raw.split(","):
     if not sig:
         continue
     if sig in seen:
-        label = shlex.quote(sig) if sig.isprintable() else repr(sig)
-        print(f"error: duplicate signal {label} in SOAK_EXPECTED_SIGNALS", file=sys.stderr)
+        print(
+            f"soak threshold config error: duplicate signal {sig!r} in SOAK_EXPECTED_SIGNALS",
+            file=sys.stderr,
+        )
         sys.exit(2)
     seen.add(sig)
 if not seen:
     print(
-        "error: SOAK_EXPECTED_SIGNALS must list at least one signal when SOAK_VERIFY_THRESHOLDS=1",
+        f"soak threshold config error: SOAK_EXPECTED_SIGNALS must list at least one signal, got {raw!r}",
         file=sys.stderr,
     )
     sys.exit(2)
@@ -383,6 +387,7 @@ fi
 go run ./cmd/bq-otel-testbench "${TESTBENCH_ARGS[@]}" ${1+"$@"}
 
 if [[ "${SOAK_VERIFY_THRESHOLDS}" == "1" ]]; then
+  # Unset or empty SOAK_EXPECTED_SIGNALS falls back to SOAK_SIGNALS.
   SOAK_TARGET="${SOAK_TARGET}" \
     SOAK_EXPECTED_SIGNALS="${SOAK_EXPECTED_SIGNALS:-${SOAK_SIGNALS}}" \
     SOAK_REQUIRE_EXTENDED_METRICS="${SOAK_REQUIRE_EXTENDED_METRICS}" \

@@ -9,7 +9,9 @@
 #     in nanoseconds, and every signal's `elapsed_seconds` covers the
 #     configured measurement window).
 #   - Every signal listed in config.signals (required) and in
-#     SOAK_EXPECTED_SIGNALS (when set) is present in results.
+#     SOAK_EXPECTED_SIGNALS (when non-empty) is present in results. Blank
+#     comma-separated entries (such as "a,,b" or ",logs,,") are skipped; only
+#     non-empty values with no usable signals or duplicate trimmed entries fail.
 #   - Zero batch failures, zero rejected/quarantined rows, clean drain
 #     (incomplete_drain=false, empty drain_warning), zero missing/unexpected/
 #     unexplained-replay rows.
@@ -111,6 +113,10 @@ def main() -> int:
         print(f"soak threshold config error: SOAK_TARGET must be 'bqfake' or 'live', got {env_target!r}", file=sys.stderr)
         return 2
 
+    # Unset or empty SOAK_EXPECTED_SIGNALS is ignored (config.signals still
+    # applies). Individual blank comma-separated segments (e.g. "a,,b" or
+    # ",logs,,") are skipped; only non-empty values with no usable signals or
+    # duplicate trimmed entries fail.
     expected_raw = os.environ.get("SOAK_EXPECTED_SIGNALS", "")
     expected_signals = []
     if expected_raw:
