@@ -65,9 +65,27 @@ if [[ "${SOAK_VERIFY_THRESHOLDS}" == "1" ]]; then
     printf 'error: python3 is required when SOAK_VERIFY_THRESHOLDS=1\n' >&2
     exit 2
   fi
-  if [[ -n "${SOAK_EXPECTED_SIGNALS:-}" && -z "${SOAK_EXPECTED_SIGNALS//[[:space:],]/}" ]]; then
-    printf 'error: SOAK_EXPECTED_SIGNALS must list at least one signal when SOAK_VERIFY_THRESHOLDS=1\n' >&2
-    exit 2
+  if [[ -n "${SOAK_EXPECTED_SIGNALS:-}" ]]; then
+    _normalized_expected_signals="${SOAK_EXPECTED_SIGNALS//$'\n'/ }"
+    _normalized_expected_signals="${_normalized_expected_signals//$'\r'/ }"
+    IFS=',' read -r -a _raw_expected_signals <<< "${_normalized_expected_signals}"
+    _seen_expected_signals=()
+    for _raw_exp in "${_raw_expected_signals[@]}"; do
+      _exp="${_raw_exp#"${_raw_exp%%[![:space:]]*}"}"
+      _exp="${_exp%"${_exp##*[![:space:]]}"}"
+      [[ -z "${_exp}" ]] && continue
+      for _prev_exp in ${_seen_expected_signals[@]+"${_seen_expected_signals[@]}"}; do
+        if [[ "${_prev_exp}" == "${_exp}" ]]; then
+          printf 'error: duplicate signal %q in SOAK_EXPECTED_SIGNALS\n' "${_exp}" >&2
+          exit 2
+        fi
+      done
+      _seen_expected_signals+=("${_exp}")
+    done
+    if [[ "${#_seen_expected_signals[@]}" -eq 0 ]]; then
+      printf 'error: SOAK_EXPECTED_SIGNALS must list at least one signal when SOAK_VERIFY_THRESHOLDS=1\n' >&2
+      exit 2
+    fi
   fi
 elif [[ -n "${SOAK_JSON_OUT:-}" && -z "${SOAK_JSON_OUT//[[:space:]]/}" ]]; then
   printf 'error: SOAK_JSON_OUT must not be whitespace-only\n' >&2

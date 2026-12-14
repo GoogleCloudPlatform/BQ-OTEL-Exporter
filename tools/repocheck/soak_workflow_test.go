@@ -587,6 +587,18 @@ func TestRunCollectorSoakScriptContract(t *testing.T) {
 				wantSub:            "SOAK_EXPECTED_SIGNALS must list at least one signal",
 			},
 			{
+				name:               "verify_thresholds_duplicate_expected_signals",
+				env:                map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_EXPECTED_SIGNALS": "traces,logs,traces"},
+				useSentinelJSONOut: true,
+				wantSub:            "duplicate signal traces in SOAK_EXPECTED_SIGNALS",
+			},
+			{
+				name:               "verify_thresholds_duplicate_expected_signals_with_whitespace",
+				env:                map[string]string{"SOAK_VERIFY_THRESHOLDS": "1", "SOAK_EXPECTED_SIGNALS": " traces , logs , traces "},
+				useSentinelJSONOut: true,
+				wantSub:            "duplicate signal traces in SOAK_EXPECTED_SIGNALS",
+			},
+			{
 				name:    "whitespace_json_out_without_verify",
 				env:     map[string]string{"SOAK_JSON_OUT": "   "},
 				wantSub: "SOAK_JSON_OUT must not be whitespace-only",
@@ -772,6 +784,44 @@ func TestRunCollectorSoakScriptContract(t *testing.T) {
 		}
 		if !strings.Contains(string(out), "Soak threshold verification PASSED") {
 			t.Errorf("output = %q, want PASSED summary", string(out))
+		}
+	})
+
+	t.Run("verify_thresholds_expected_signals_wildcard_not_treated_as_duplicate", func(t *testing.T) {
+		requirePOSIXTool(t, "python3")
+		tmp := t.TempDir()
+		jsonOut := filepath.Join(tmp, "soak.json")
+		logPath := filepath.Join(tmp, "go_calls.log")
+		fakeBin := filepath.Join(tmp, "otelcol-bq")
+		if err := os.WriteFile(fakeBin, []byte("#!/usr/bin/env bash\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		goodReport := `{"config":{"mode":"collector","collector_allow_live":false,"soak":true,"duration":65000000000,"signals":["logs"]},"results":[{"signal":"logs","elapsed_seconds":65.0,"batches_failed":0,"records_submitted":100,"delivered_rows":100,"reconciled":true,"unique_delivery_verified":true,"matched_rows":100,"memory":{"peak_rss_mb":50.0,"sys_mb":40.0},"telemetry":{"acknowledged_rows":100,"rejected_rows":0,"quarantined_rows":0}}]}`
+		goStub := filepath.Join(tmp, "go")
+		stubScript := fmt.Sprintf("#!/usr/bin/env bash\nset -euo pipefail\nprintf '%%s\\0' \"$@\" >> %q\nprintf '%%s' %q > %q\n", logPath, goodReport, jsonOut)
+		if err := os.WriteFile(goStub, []byte(stubScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		env := []string{
+			"PATH=" + tmp + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"COLLECTOR_BIN=" + fakeBin,
+			"REBUILD_COLLECTOR=0",
+			"SOAK_JSON_OUT=" + jsonOut,
+			"SOAK_VERIFY_THRESHOLDS=1",
+			"SOAK_EXPECTED_SIGNALS=logs,*",
+		}
+		out, err := runBoundedSoakBash(t, env, scriptPath)
+		if err == nil {
+			t.Fatalf("expected missing '*' signal to fail threshold check, succeeded:\n%s", out)
+		}
+		if strings.Contains(string(out), "duplicate signal") {
+			t.Fatalf("glob wildcard '*' falsely matched as duplicate signal:\n%s", out)
+		}
+		if !strings.Contains(string(out), "missing expected signal '*'") {
+			t.Errorf("got output %q, want missing expected signal '*'", string(out))
+		}
+		if args := readLoggedArgs(t, logPath); len(args) == 0 {
+			t.Errorf("expected stub go to run before threshold check")
 		}
 	})
 
