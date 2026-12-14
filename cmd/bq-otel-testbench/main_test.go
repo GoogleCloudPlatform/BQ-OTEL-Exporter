@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1014,6 +1015,211 @@ func TestCLIJSONOutAtomicOverwriteAndPermissions(t *testing.T) {
 		}
 	})
 
+	t.Run("long_255_byte_basename_succeeds", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		tmpDir := t.TempDir()
+		longName := strings.Repeat("a", 250) + ".json"
+		if len(longName) != 255 {
+			t.Fatalf("len(longName) = %d, want 255", len(longName))
+		}
+		longPath := filepath.Join(tmpDir, longName)
+
+		var stdout, stderr bytes.Buffer
+		if err := run(ctx, []string{
+			"-mode=bqfake",
+			"-signals=traces",
+			"-duration=50ms",
+			"-batch-size=10",
+			"-workers=1",
+			"-stream-pool-size=1",
+			"-format=json",
+			"-json-out=" + longPath,
+		}, &stdout, &stderr); err != nil {
+			t.Fatalf("run(-json-out=<255-byte-name>) unexpected error: %v (stderr: %s)", err, stderr.String())
+		}
+
+		info, err := os.Lstat(longPath)
+		if err != nil {
+			t.Fatalf("Lstat(%s): %v", longPath, err)
+		}
+		if !info.Mode().IsRegular() {
+			t.Fatalf("%s mode = %v, want regular file", longPath, info.Mode())
+		}
+		if runtime.GOOS != "windows" {
+			if perm := info.Mode().Perm(); perm != 0o600 {
+				t.Errorf("%s mode = %o, want 0600", longPath, perm)
+			}
+		}
+		raw, err := os.ReadFile(longPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", longPath, err)
+		}
+		var report testbench.BenchmarkReport
+		if err := json.Unmarshal(raw, &report); err != nil {
+			t.Fatalf("unmarshaling %s: %v", longPath, err)
+		}
+		if len(report.Results) != 1 {
+			t.Fatalf("len(report.Results) = %d, want 1", len(report.Results))
+		}
+		if leftovers, err := leftoverTempFiles(tmpDir); err != nil {
+			t.Fatalf("leftoverTempFiles(%q): %v", tmpDir, err)
+		} else if len(leftovers) > 0 {
+			t.Errorf("leftoverTempFiles(%q) = %v, want none", tmpDir, leftovers)
+		}
+	})
+
+	t.Run("symlinked_parent_dotdot_resolves_through_kernel", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows normalizes .. lexically before resolving symlinks")
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		tmpDir := t.TempDir()
+		parentA := filepath.Join(tmpDir, "a")
+		if err := os.MkdirAll(parentA, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", parentA, err)
+		}
+		realDir := filepath.Join(tmpDir, "real")
+		realSubDir := filepath.Join(realDir, "sub")
+		if err := os.MkdirAll(realSubDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", realSubDir, err)
+		}
+		currentLink := filepath.Join(parentA, "current")
+		if err := os.Symlink(realSubDir, currentLink); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			if err := os.Chmod(parentA, 0o500); err != nil {
+				t.Fatalf("Chmod(%s, 0500): %v", parentA, err)
+			}
+			t.Cleanup(func() {
+				_ = os.Chmod(parentA, 0o755)
+			})
+		}
+
+		// Preserve "current/.." so filepath.Join/Clean does not
+		// collapse it lexically.
+		outPath := currentLink + string(filepath.Separator) + ".." + string(filepath.Separator) + "report.json"
+
+		var stdout, stderr bytes.Buffer
+		if err := run(ctx, []string{
+			"-mode=bqfake",
+			"-signals=traces",
+			"-duration=50ms",
+			"-batch-size=10",
+			"-workers=1",
+			"-stream-pool-size=1",
+			"-format=json",
+			"-json-out=" + outPath,
+		}, &stdout, &stderr); err != nil {
+			t.Fatalf("run(-json-out=%s) unexpected error: %v (stderr: %s)", outPath, err, stderr.String())
+		}
+
+		targetPath := filepath.Join(realDir, "report.json")
+		info, err := os.Lstat(targetPath)
+		if err != nil {
+			t.Fatalf("Lstat(%s): %v", targetPath, err)
+		}
+		if !info.Mode().IsRegular() {
+			t.Fatalf("%s mode = %v, want regular file", targetPath, info.Mode())
+		}
+		if runtime.GOOS != "windows" {
+			if perm := info.Mode().Perm(); perm != 0o600 {
+				t.Errorf("%s mode = %o, want 0600", targetPath, perm)
+			}
+		}
+		raw, err := os.ReadFile(targetPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", targetPath, err)
+		}
+		var report testbench.BenchmarkReport
+		if err := json.Unmarshal(raw, &report); err != nil {
+			t.Fatalf("unmarshaling %s: %v", targetPath, err)
+		}
+		if len(report.Results) != 1 {
+			t.Fatalf("len(report.Results) = %d, want 1", len(report.Results))
+		}
+		if _, err := os.Lstat(filepath.Join(parentA, "report.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("os.Lstat(%q) err = %v, want os.ErrNotExist", filepath.Join(parentA, "report.json"), err)
+		}
+		if leftovers, err := leftoverTempFiles(realDir); err != nil {
+			t.Fatalf("leftoverTempFiles(%q): %v", realDir, err)
+		} else if len(leftovers) > 0 {
+			t.Errorf("leftoverTempFiles(%q) = %v, want none", realDir, leftovers)
+		}
+		if leftovers, err := leftoverTempFiles(parentA); err != nil {
+			t.Fatalf("leftoverTempFiles(%q): %v", parentA, err)
+		} else if len(leftovers) > 0 {
+			t.Errorf("leftoverTempFiles(%q) = %v, want none", parentA, leftovers)
+		}
+	})
+
+	t.Run("bare_relative_filename_succeeds", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		if runtime.GOOS != "windows" {
+			t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "nonexistent-tmpdir"))
+		}
+		tmpDir := t.TempDir()
+		t.Chdir(tmpDir)
+
+		var stdout, stderr bytes.Buffer
+		if err := run(ctx, []string{
+			"-mode=bqfake",
+			"-signals=traces",
+			"-duration=50ms",
+			"-batch-size=10",
+			"-workers=1",
+			"-stream-pool-size=1",
+			"-format=json",
+			"-json-out=report.json",
+		}, &stdout, &stderr); err != nil {
+			t.Fatalf("run(-json-out=report.json) unexpected error: %v (stderr: %s)", err, stderr.String())
+		}
+
+		targetPath := filepath.Join(tmpDir, "report.json")
+		raw, err := os.ReadFile(targetPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", targetPath, err)
+		}
+		var report testbench.BenchmarkReport
+		if err := json.Unmarshal(raw, &report); err != nil {
+			t.Fatalf("unmarshaling %s: %v", targetPath, err)
+		}
+		if len(report.Results) != 1 {
+			t.Fatalf("len(report.Results) = %d, want 1", len(report.Results))
+		}
+		if leftovers, err := leftoverTempFiles(tmpDir); err != nil {
+			t.Fatalf("leftoverTempFiles(%q): %v", tmpDir, err)
+		} else if len(leftovers) > 0 {
+			t.Errorf("leftoverTempFiles(%q) = %v, want none", tmpDir, leftovers)
+		}
+	})
+
+	t.Run("write_json_out_dir_preserves_dotdot_and_volume_relativity", func(t *testing.T) {
+		if got := writeJSONOutDir("report.json"); got != "." {
+			t.Errorf("writeJSONOutDir(report.json) = %q, want %q", got, ".")
+		}
+		sep := string(filepath.Separator)
+		dotdotIn := "a" + sep + "current" + sep + ".." + sep + "report.json"
+		wantDotdot := "a" + sep + "current" + sep + ".." + sep
+		if got := writeJSONOutDir(dotdotIn); got != wantDotdot {
+			t.Errorf("writeJSONOutDir(%q) = %q, want %q", dotdotIn, got, wantDotdot)
+		}
+		if runtime.GOOS == "windows" {
+			if got := writeJSONOutDir(`C:report.json`); got != `C:.` {
+				t.Errorf("writeJSONOutDir(C:report.json) = %q, want %q", got, `C:.`)
+			}
+			if got := writeJSONOutDir(`C:\report.json`); got != `C:\` {
+				t.Errorf(`writeJSONOutDir(C:\report.json) = %q, want %q`, got, `C:\`)
+			}
+		}
+	})
+
 	t.Run("error_paths_leave_no_temp_files", func(t *testing.T) {
 		t.Run("missing_parent", func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -1156,20 +1362,31 @@ func TestCLIJSONOutAtomicOverwriteAndPermissions(t *testing.T) {
 				t.Fatalf("mkfifo %s: %v (%s)", fifoPath, err, string(out))
 			}
 
+			// Hold an O_RDWR handle across the run so opening the
+			// reader never blocks and closing rw guarantees EOF.
+			rw, err := os.OpenFile(fifoPath, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatalf("OpenFile(%s, O_RDWR): %v", fifoPath, err)
+			}
+			closeRW := sync.OnceFunc(func() {
+				_ = rw.Close()
+			})
+			defer closeRW()
+
+			rf, err := os.Open(fifoPath)
+			if err != nil {
+				t.Fatalf("Open(%s): %v", fifoPath, err)
+			}
+
 			type readResult struct {
 				data []byte
 				err  error
 			}
 			readCh := make(chan readResult, 1)
 			go func() {
-				f, err := os.Open(fifoPath)
-				if err != nil {
-					readCh <- readResult{err: err}
-					return
-				}
-				defer func() { _ = f.Close() }()
-				b, err := io.ReadAll(f)
-				readCh <- readResult{data: b, err: err}
+				defer func() { _ = rf.Close() }()
+				b, readErr := io.ReadAll(rf)
+				readCh <- readResult{data: b, err: readErr}
 			}()
 
 			var stdout, stderr bytes.Buffer
@@ -1183,13 +1400,15 @@ func TestCLIJSONOutAtomicOverwriteAndPermissions(t *testing.T) {
 				"-format=json",
 				"-json-out=" + fifoPath,
 			}, &stdout, &stderr)
+			closeRW()
+
+			var res readResult
+			select {
+			case res = <-readCh:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for FIFO %s reader", fifoPath)
+			}
 			if runErr != nil {
-				// Unblock FIFO reader if run failed before opening fifoPath.
-				if info, statErr := os.Lstat(fifoPath); statErr == nil && info.Mode()&os.ModeNamedPipe != 0 {
-					if w, wErr := os.OpenFile(fifoPath, os.O_WRONLY, 0); wErr == nil {
-						_ = w.Close()
-					}
-				}
 				t.Fatalf("run(-json-out=%s) unexpected error: %v (stderr: %s)", fifoPath, runErr, stderr.String())
 			}
 
@@ -1201,12 +1420,6 @@ func TestCLIJSONOutAtomicOverwriteAndPermissions(t *testing.T) {
 				t.Fatalf("%s mode = %v, want named pipe", fifoPath, info.Mode())
 			}
 
-			var res readResult
-			select {
-			case res = <-readCh:
-			case <-time.After(2 * time.Second):
-				t.Fatalf("timed out waiting for FIFO %s reader", fifoPath)
-			}
 			if res.err != nil {
 				t.Fatalf("reading FIFO %s: %v", fifoPath, res.err)
 			}
@@ -1221,6 +1434,154 @@ func TestCLIJSONOutAtomicOverwriteAndPermissions(t *testing.T) {
 				t.Fatalf("leftoverTempFiles(%q): %v", tmpDir, err)
 			} else if len(leftovers) > 0 {
 				t.Errorf("leftoverTempFiles(%q) = %v, want none", tmpDir, leftovers)
+			}
+		})
+
+		t.Run("named_pipe_failed_run_does_not_hang", func(t *testing.T) {
+			if _, err := exec.LookPath("mkfifo"); err != nil {
+				t.Skipf("mkfifo unavailable: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+
+			tmpDir := t.TempDir()
+			fifoPath := filepath.Join(tmpDir, "report.fifo")
+			if out, err := exec.CommandContext(ctx, "mkfifo", fifoPath).CombinedOutput(); err != nil {
+				t.Fatalf("mkfifo %s: %v (%s)", fifoPath, err, string(out))
+			}
+
+			rw, err := os.OpenFile(fifoPath, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatalf("OpenFile(%s, O_RDWR): %v", fifoPath, err)
+			}
+			closeRW := sync.OnceFunc(func() {
+				_ = rw.Close()
+			})
+			defer closeRW()
+
+			rf, err := os.Open(fifoPath)
+			if err != nil {
+				t.Fatalf("Open(%s): %v", fifoPath, err)
+			}
+
+			type readResult struct {
+				data []byte
+				err  error
+			}
+			readCh := make(chan readResult, 1)
+			go func() {
+				defer func() { _ = rf.Close() }()
+				b, readErr := io.ReadAll(rf)
+				readCh <- readResult{data: b, err: readErr}
+			}()
+
+			var stdout, stderr bytes.Buffer
+			code := runArgs(ctx, []string{
+				"-mode=bqfake",
+				"-signals=traces",
+				"-simulate-ack-delay=200ms",
+				"-call-timeout=40ms",
+				"-duration=350ms",
+				"-batch-size=10",
+				"-workers=1",
+				"-stream-pool-size=1",
+				"-format=json",
+				"-json-out=" + fifoPath,
+			}, &stdout, &stderr)
+			closeRW()
+
+			var res readResult
+			select {
+			case res = <-readCh:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for FIFO %s reader after failed run", fifoPath)
+			}
+			if code != 1 {
+				t.Fatalf("runArgs() = %d, want 1 (stderr=%q)", code, stderr.String())
+			}
+			if res.err != nil {
+				t.Fatalf("reading FIFO %s: %v", fifoPath, res.err)
+			}
+			var report testbench.BenchmarkReport
+			if err := json.Unmarshal(res.data, &report); err != nil {
+				t.Fatalf("unmarshaling failed-run FIFO JSON: %v", err)
+			}
+			if len(report.Results) != 1 || report.Results[0].BatchesFailed <= 0 {
+				t.Fatalf("unexpected failed-run FIFO report results: %+v", report.Results)
+			}
+			info, err := os.Lstat(fifoPath)
+			if err != nil {
+				t.Fatalf("Lstat(%s): %v", fifoPath, err)
+			}
+			if info.Mode()&os.ModeNamedPipe == 0 {
+				t.Fatalf("%s mode = %v, want named pipe", fifoPath, info.Mode())
+			}
+			if leftovers, err := leftoverTempFiles(tmpDir); err != nil {
+				t.Fatalf("leftoverTempFiles(%q): %v", tmpDir, err)
+			} else if len(leftovers) > 0 {
+				t.Errorf("leftoverTempFiles(%q) = %v, want none", tmpDir, leftovers)
+			}
+		})
+
+		t.Run("named_pipe_early_failure_does_not_hang", func(t *testing.T) {
+			if _, err := exec.LookPath("mkfifo"); err != nil {
+				t.Skipf("mkfifo unavailable: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+
+			tmpDir := t.TempDir()
+			fifoPath := filepath.Join(tmpDir, "report.fifo")
+			if out, err := exec.CommandContext(ctx, "mkfifo", fifoPath).CombinedOutput(); err != nil {
+				t.Fatalf("mkfifo %s: %v (%s)", fifoPath, err, string(out))
+			}
+
+			rw, err := os.OpenFile(fifoPath, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatalf("OpenFile(%s, O_RDWR): %v", fifoPath, err)
+			}
+			closeRW := sync.OnceFunc(func() {
+				_ = rw.Close()
+			})
+			defer closeRW()
+
+			rf, err := os.Open(fifoPath)
+			if err != nil {
+				t.Fatalf("Open(%s): %v", fifoPath, err)
+			}
+
+			type readResult struct {
+				data []byte
+				err  error
+			}
+			readCh := make(chan readResult, 1)
+			go func() {
+				defer func() { _ = rf.Close() }()
+				b, readErr := io.ReadAll(rf)
+				readCh <- readResult{data: b, err: readErr}
+			}()
+
+			var stdout, stderr bytes.Buffer
+			code := runArgs(ctx, []string{
+				"-format=bogus",
+				"-json-out=" + fifoPath,
+			}, &stdout, &stderr)
+			closeRW()
+
+			var res readResult
+			select {
+			case res = <-readCh:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for FIFO %s reader after early failure", fifoPath)
+			}
+			if code != 2 {
+				t.Fatalf("runArgs() = %d, want 2 (stderr=%q)", code, stderr.String())
+			}
+			if res.err != nil {
+				t.Fatalf("reading FIFO %s: %v", fifoPath, res.err)
+			}
+			if len(res.data) != 0 {
+				t.Fatalf("early failure wrote %d unexpected bytes to FIFO", len(res.data))
 			}
 		})
 	})
