@@ -347,7 +347,7 @@ func cqUpgradeShellStatements(section string) []string {
 		switch lang {
 		case "", "bash", "sh", "shell":
 			for _, cmd := range logicalShellCommands(strings.Join(fenceLines, "\n")) {
-				stmts = append(stmts, splitSimpleShellStatements(cmd)...)
+				stmts = cqAppendShellStatements(stmts, cmd)
 			}
 		}
 		inFence = false
@@ -415,9 +415,57 @@ func cqUpgradeShellStatements(section string) []string {
 			}
 			span = strings.Join(kept, " ")
 		}
-		stmts = append(stmts, splitSimpleShellStatements(span)...)
+		stmts = cqAppendShellStatements(stmts, span)
 	}
 	return stmts
+}
+
+func cqAppendShellStatements(dst []string, cmd string) []string {
+	stmts, backticks := splitBashStatementsForErrexitDepth(cmd, 0, bashParamScanOpts{allowSingleInDouble: true})
+	dst = append(dst, stmts...)
+	for _, bt := range backticks {
+		dst = cqAppendShellStatements(dst, bt)
+	}
+	return dst
+}
+
+func isCQDocPlaceholder(raw string) bool {
+	if len(raw) < 3 || raw[0] != '<' || raw[len(raw)-1] != '>' {
+		return false
+	}
+	return !strings.ContainsAny(raw[1:len(raw)-1], " \t\r\n<>")
+}
+
+func cqShellWordsWithoutRedirs(stmt string) []string {
+	rawWords := splitRawBashWords(stmt)
+	out := make([]string, 0, len(rawWords))
+	for i := 0; i < len(rawWords); i++ {
+		raw := rawWords[i].text
+		if strings.HasPrefix(raw, "<") && i+1 < len(rawWords) &&
+			rawWords[i+1].text == ">" &&
+			rawWords[i].start+len(raw) == rawWords[i+1].start {
+			merged := raw + ">"
+			if isCQDocPlaceholder(merged) {
+				out = append(out, merged)
+				i++
+				continue
+			}
+		}
+		w := decodeBashWord(raw)
+		if w.redir && !isCQDocPlaceholder(raw) {
+			if w.redirConsumesNext && i+1 < len(rawWords) {
+				i++
+			}
+			continue
+		}
+		out = append(out, w.text)
+	}
+	return out
+}
+
+func isCQBQJobFlag(w string) bool {
+	return w == "-j" || w == "--job" || w == "--nojob" ||
+		strings.HasPrefix(w, "--job=") || strings.HasPrefix(w, "-j=")
 }
 
 var cqBQBoolFlags = map[string]bool{
@@ -431,7 +479,6 @@ var cqBQBoolFlags = map[string]bool{
 	"--use_gce_service_account": true,
 	"--nosynchronous_mode":      true,
 	"--synchronous_mode":        true,
-	"-n":                        true,
 	"--nouse_legacy_sql":        true,
 	"--use_legacy_sql":          true,
 }
@@ -444,7 +491,7 @@ func cqUpgradeBQShowProblems(upgradeSection string) []string {
 	bqShowCount := 0
 
 	for _, stmt := range cqUpgradeShellStatements(upgradeSection) {
-		words := splitQuickstartShellWords(stmt)
+		words := cqShellWordsWithoutRedirs(stmt)
 		idx := 0
 		for idx < len(words) && isShellEnvAssign(words[idx]) {
 			idx++
@@ -463,17 +510,41 @@ func cqUpgradeBQShowProblems(upgradeSection string) []string {
 		subcmd := ""
 		subIdx := -1
 		danglingBeforeShow := false
+		preShowJobFlag := false
 		for i := 0; i < len(args); i++ {
 			w := args[i]
 			if w == "--" {
+				if i+1 < len(args) {
+					subcmd = args[i+1]
+					subIdx = i + 1
+				}
 				break
 			}
 			if strings.HasPrefix(w, "-") {
+				if isCQBQJobFlag(w) {
+					preShowJobFlag = true
+					continue
+				}
 				takesValue := !strings.Contains(w, "=") && !cqBQBoolFlags[w]
-				hasNextArg := i+1 < len(args) && !strings.HasPrefix(args[i+1], "-")
-				if takesValue && hasNextArg {
-					if args[i+1] == "show" {
+				if takesValue {
+					if i+1 >= len(args) {
 						danglingBeforeShow = true
+						continue
+					}
+					next := args[i+1]
+					if strings.HasPrefix(next, "-") {
+						danglingBeforeShow = true
+						continue
+					}
+					if strings.TrimSpace(next) == "" {
+						danglingBeforeShow = true
+						i++
+						continue
+					}
+					if next == "show" {
+						danglingBeforeShow = true
+						subcmd = "show"
+						subIdx = i + 1
 						break
 					}
 					i++
@@ -484,15 +555,18 @@ func cqUpgradeBQShowProblems(upgradeSection string) []string {
 			subIdx = i
 			break
 		}
-		if danglingBeforeShow {
-			bqShowCount++
-			probs = append(probs, "deploy/continuous-queries/README.md upgrade section `bq show` command has global flag missing value before show: "+stmt)
-			continue
-		}
 		if subcmd != "show" {
 			continue
 		}
 		bqShowCount++
+		if danglingBeforeShow {
+			probs = append(probs, "deploy/continuous-queries/README.md upgrade section `bq show` command has global flag missing value before show: "+stmt)
+			continue
+		}
+		if preShowJobFlag {
+			probs = append(probs, "deploy/continuous-queries/README.md upgrade section `bq show` command must pass -j or --job for job IDs (after `show`, not before): "+stmt)
+			continue
+		}
 
 		jobFlagEnabled := false
 		applyJobFlag := func(w string) {
@@ -1014,9 +1088,69 @@ func TestContinuousQueriesUpgradeReadmeGuards(t *testing.T) {
 			wantSub: "`bq show` command must pass -j or --job for job IDs",
 		},
 		{
+			name:    "bq_show_earlier_misplaced_double_dash_job_hidden_by_later_j_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq --job show --format=prettyjson -j <job_id>",
+			wantSub: "`bq show` command must pass -j or --job for job IDs",
+		},
+		{
+			name:    "bq_show_earlier_misplaced_short_j_hidden_by_later_j_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq -j show --format=prettyjson -j <job_id>",
+			wantSub: "`bq show` command must pass -j or --job for job IDs",
+		},
+		{
+			name:    "bq_show_earlier_misplaced_job_eq_true_hidden_by_later_j_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq --job=true show --format=prettyjson -j <job_id>",
+			wantSub: "`bq show` command must pass -j or --job for job IDs",
+		},
+		{
+			name:    "bq_show_earlier_misplaced_nojob_hidden_by_later_j_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq --nojob show --format=prettyjson -j <job_id>",
+			wantSub: "`bq show` command must pass -j or --job for job IDs",
+		},
+		{
 			name:    "bq_show_dangling_global_flag_before_show_rejected",
 			old:     "bq show --format=prettyjson -j <job_id>",
 			new:     "bq --location show --format=prettyjson -j <job_id>",
+			wantSub: "global flag missing value before show",
+		},
+		{
+			name:    "bq_show_value_global_flag_followed_by_option_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq --location --project_id=my-project show --format=prettyjson -j <job_id>",
+			wantSub: "global flag missing value before show",
+		},
+		{
+			name:    "bq_show_value_global_flag_empty_arg_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq --location \"\" show --format=prettyjson -j <job_id>",
+			wantSub: "global flag missing value before show",
+		},
+		{
+			name:    "bq_show_value_global_flag_whitespace_arg_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq --location \"   \" show --format=prettyjson -j <job_id>",
+			wantSub: "global flag missing value before show",
+		},
+		{
+			name:    "bq_show_value_global_flag_before_double_dash_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq --location -- show --format=prettyjson -j <job_id>",
+			wantSub: "global flag missing value before show",
+		},
+		{
+			name:    "bq_show_dangling_short_n_before_show_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq -n show --format=prettyjson -j <job_id>",
+			wantSub: "global flag missing value before show",
+		},
+		{
+			name:    "bq_show_dangling_max_rows_before_show_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq --max_rows show --format=prettyjson -j <job_id>",
 			wantSub: "global flag missing value before show",
 		},
 		{
@@ -1024,6 +1158,48 @@ func TestContinuousQueriesUpgradeReadmeGuards(t *testing.T) {
 			old:     "bq show --format=prettyjson -j <job_id>",
 			new:     "bq show --format=prettyjson -j",
 			wantSub: "(missing job ID)",
+		},
+		{
+			name:    "bq_show_output_redirect_spaced_not_job_id_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq show --format=prettyjson -j > job.json",
+			wantSub: "(missing job ID)",
+		},
+		{
+			name:    "bq_show_output_redirect_attached_not_job_id_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq show --format=prettyjson -j >job.json",
+			wantSub: "(missing job ID)",
+		},
+		{
+			name:    "bq_show_output_redirect_after_double_dash_not_job_id_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq show --format=prettyjson -j -- > job.json",
+			wantSub: "(missing job ID)",
+		},
+		{
+			name:    "bq_show_fd_redirect_not_job_id_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq show --format=prettyjson -j 2>err.log",
+			wantSub: "(missing job ID)",
+		},
+		{
+			name:    "bq_show_cmdsubst_assignment_missing_job_flag_rejected",
+			old:     "`bq show --format=prettyjson -j <job_id>`",
+			new:     "`END_MS=\"$(bq show --format=prettyjson \"$JOB_ID\" | jq -r .statistics.endTime)\"`",
+			wantSub: "`bq show` command must pass -j or --job for job IDs",
+		},
+		{
+			name:    "bq_show_secondary_cmdsubst_lookup_missing_job_flag_rejected",
+			old:     "`bq show --format=prettyjson -j <job_id>`).",
+			new:     "`bq show --format=prettyjson -j <job_id>`).\n\n   ```bash\n   BAD=\"$(bq show job123)\"\n   ```",
+			wantSub: "bq show job123",
+		},
+		{
+			name:    "bq_show_unquoted_cmdsubst_missing_job_flag_rejected",
+			old:     "`bq show --format=prettyjson -j <job_id>`).",
+			new:     "`bq show --format=prettyjson -j <job_id>`).\n\n   ```bash\n   BAD=$(bq show job123 | jq -r .id)\n   ```",
+			wantSub: "bq show job123",
 		},
 		{
 			name:    "bq_show_global_flag_missing_job_flag_rejected",
@@ -1248,6 +1424,31 @@ func TestContinuousQueriesUpgradeReadmeGuardsAcceptValidVariants(t *testing.T) {
 			old:         "`bq show --format=prettyjson -j <job_id>`).",
 			replacement: "`bq show --format=prettyjson -j <job_id>`).\n\n   ```bash\n   bq --location=US show \\\n     --format=prettyjson \\\n     -j <job_id>\n   ```",
 		},
+		{
+			name:        "bq_show_captured_in_cmdsubst_assignment",
+			old:         "`bq show --format=prettyjson -j <job_id>`",
+			replacement: "`END_MS=\"$(bq show --format=prettyjson -j \"$JOB_ID\" | jq -r .statistics.endTime)\"`",
+		},
+		{
+			name:        "bq_show_captured_in_unquoted_cmdsubst_assignment",
+			old:         "`bq show --format=prettyjson -j <job_id>`",
+			replacement: "`END_MS=$(bq show --format=prettyjson -j \"$JOB_ID\" | jq -r .statistics.endTime)`",
+		},
+		{
+			name:        "bq_show_with_value_taking_short_n",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq -n 10 show --format=prettyjson -j <job_id>",
+		},
+		{
+			name:        "bq_show_with_value_taking_max_rows",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq --max_rows 10 show --format=prettyjson -j <job_id>",
+		},
+		{
+			name:        "bq_show_with_job_id_and_output_redirect",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq show --format=prettyjson -j <job_id> > job.json",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1319,6 +1520,16 @@ func TestHasPayloadToJSONStringStruct(t *testing.T) {
 			sql:  "SELECT TO_JSON_STRING(STRUCT(alert_id, name AS span_name)) AS message",
 			want: false,
 		},
+		{
+			name: "typed_payload_struct_accepted",
+			sql:  "SELECT TO_JSON_STRING(STRUCT(alert_id, TO_JSON_STRING(STRUCT<span_name STRING>(name)) AS payload)) AS message",
+			want: true,
+		},
+		{
+			name: "empty_typed_payload_struct_rejected",
+			sql:  "SELECT TO_JSON_STRING(STRUCT(alert_id, TO_JSON_STRING(STRUCT<span_name STRING>()) AS payload)) AS message",
+			want: false,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1364,5 +1575,9 @@ func hasPayloadToJSONStringStruct(sql string) bool {
 		exprStart--
 	}
 	expr := toks[exprStart:asIdx]
-	return dashIsToJSONStringStruct(expr) && len(expr) > 6
+	if !dashIsToJSONStringStruct(expr) {
+		return false
+	}
+	openParen, _ := dashStructOpenParen(expr, 2)
+	return openParen >= 3 && dashClosing(expr, openParen) > openParen+1
 }

@@ -317,6 +317,21 @@ func TestExtractContinuousQuerySQLVariants(t *testing.T) {
 			t.Fatalf("generated INSERT SELECT parsed %d items, want %d:\n%s", len(q.branches[0].items), len(cqAlertTargetColumns), insertSQL)
 		}
 	})
+
+	t.Run("accepts_typed_struct_with_inner_commas_in_payload", func(t *testing.T) {
+		mutated := strings.Replace(baseSQL,
+			"            status.code AS status_code\n",
+			"            status.code AS status_code,\n            STRUCT<id STRING, title STRING>(trace_id, span_id) AS ref\n", 1)
+		mutated = strings.Replace(mutated,
+			"        service_name,\n",
+			"        STRUCT<id STRING, title STRING>(service_name, name).id AS service_name,\n", 1)
+		if mutated == baseSQL {
+			t.Fatal("mutation did not change tool_error_rate_alert.sql")
+		}
+		if _, _, err := parseContinuousQuerySQLVariants("typed_struct.sql", mutated, "test-project", "otel"); err != nil {
+			t.Fatalf("parseContinuousQuerySQLVariants() unexpected err = %v", err)
+		}
+	})
 }
 
 // dashTokEnd returns the byte offset immediately after tok in the source string
@@ -389,7 +404,7 @@ func parseContinuousQuerySQLVariants(name, rendered, project, dataset string) (i
 			return "", "", fmt.Errorf("%s inner SELECT must project only TO_JSON_STRING(STRUCT(...)) AS message", name)
 		}
 	}
-	msgItem, err := dashParseItem(selectToks, 0)
+	msgItem, err := dashParseItemShallow(selectToks, 0)
 	if err != nil || msgItem.name != "message" || !dashIsToJSONStringStruct(msgItem.body) {
 		return "", "", fmt.Errorf("%s inner SELECT must be TO_JSON_STRING(STRUCT(...)) AS message", name)
 	}
@@ -409,16 +424,23 @@ func parseContinuousQuerySQLVariants(name, rendered, project, dataset string) (i
 	}
 	var fields []structField
 	var fieldNames []string
+	inTypeSpec := dashTypeSpecMask(outerSlice)
 	start := 0
 	for k := 0; k <= len(outerSlice); k++ {
-		if k < len(outerSlice) && (outerSlice[k].depth != outerDepth || !outerSlice[k].is(",")) {
+		if k < len(outerSlice) && (outerSlice[k].depth != outerDepth || !outerSlice[k].is(",") || inTypeSpec[k]) {
 			continue
 		}
 		if k == start {
 			return "", "", fmt.Errorf("%s outer STRUCT contains empty field", name)
 		}
 		fToks := outerSlice[start:k]
-		it, parseErr := dashParseItem(fToks, outerDepth)
+		parseFn := dashParseItem
+		if len(fToks) >= 3 && fToks[len(fToks)-2].up == "AS" &&
+			fToks[len(fToks)-1].text == "payload" &&
+			dashIsToJSONStringStruct(fToks[:len(fToks)-2]) {
+			parseFn = dashParseItemShallow
+		}
+		it, parseErr := parseFn(fToks, outerDepth)
 		if parseErr != nil {
 			return "", "", fmt.Errorf("%s outer STRUCT field %d parse error: %w", name, len(fields), parseErr)
 		}
