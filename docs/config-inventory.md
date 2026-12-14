@@ -127,9 +127,9 @@ history before tagging is in `git log -S` over `config.go`.
 | `limits.max_event_count` | `int` | `1024` | v0.0.1 | stable | Span events kept per span. |
 | `limits.max_link_count` | `int` | `1024` | v0.0.1 | stable | Span links kept per span. |
 | `limits.max_nesting_depth` | `int` | `16` | v0.0.1 | stable | Maximum depth of nested attribute values. |
-| `limits.max_collection_size` | `int` | `4096` | v0.0.1 | stable | Maximum entries in a nested map or slice attribute value. |
+| `limits.max_collection_size` | `int` | `4096` | v0.0.1 | stable | Maximum entries in a nested map or slice (attributes or structured log body), or in repeated metric histogram (`explicit_bounds`, `bucket_counts`, where a well-formed explicit histogram accepts up to `max_collection_size - 1` bounds), exponential histogram (`exp_positive.bucket_counts`, `exp_negative.bucket_counts`), and summary (`summary_quantiles`) slices. |
 | `limits.max_attribute_key_bytes` | `int` | `1024` | v0.0.1 | stable | Longest attribute key accepted, in bytes. |
-| `limits.max_value_bytes` | `int` | `262144` | v0.0.1 | stable | Longest string or serialized attribute value kept inline (256 KiB) before truncation or offload. |
+| `limits.max_value_bytes` | `int` | `262144` | v0.0.1 | stable | Longest string or bytes value (256 KiB) in attributes, log bodies, top-level span `name`, `status.message`, and `events.name`, or metric `metric_name`, `metric_description`, and `metric_unit`; attribute and log body bounds apply after any eligible payload offload, while top-level span and metric strings are always checked inline. |
 | `quarantine.enabled` | `bool` | `false` | v0.0.1 | stable | Writes permanently rejected records to the dead-letter table instead of only counting them. |
 | `quarantine.table` | `string` | `"otel_quarantine"` | v0.0.1 | stable | Quarantine table ID in the dataset; must be non-empty when enabled. |
 | `quarantine.partition_expiration_days` | `int` | `30` | v0.0.1 | stable | Partition expiry for the auto-created quarantine table. |
