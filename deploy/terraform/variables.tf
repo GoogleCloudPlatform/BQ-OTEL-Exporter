@@ -471,7 +471,7 @@ variable "enable_alerts_dead_letter_topic" {
 }
 
 variable "alerts_dead_letter_max_delivery_attempts" {
-  description = "Maximum delivery attempts before otel_alerts_bq forwards an undeliverable alert message to the dead-letter topic when enable_alerts_dead_letter_topic is true (5 to 100)."
+  description = "Maximum delivery attempts before otel_alerts_bq forwards an undeliverable alert message to the dead-letter topic when enable_alerts_dead_letter_topic is true (5 to 100; always validated on plan even when enable_alerts_dead_letter_topic is false)."
   type        = number
   default     = 5
 
