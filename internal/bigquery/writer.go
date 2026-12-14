@@ -2678,6 +2678,35 @@ func (r realStream) AppendRows(ctx context.Context, data [][]byte, opts ...manag
 	return r.ms.AppendRows(ctx, data, opts...)
 }
 
+const errMsgWriterNotAttached = "writer not currently attached"
+
+// isStreamDetachedError matches managedwriter's exact non-multiplexed detach
+// message through single-error wrappers without swallowing unrelated causes in
+// multi-error joins. Multi-error wrappers are inspected before Error() so a
+// multi-error whose Error() formats only its first child cannot mask siblings.
+func isStreamDetachedError(err error) bool {
+	for err != nil {
+		if multi, ok := err.(interface{ Unwrap() []error }); ok {
+			hasChild := false
+			for _, sub := range multi.Unwrap() {
+				if sub == nil {
+					continue
+				}
+				hasChild = true
+				if !isStreamDetachedError(sub) {
+					return false
+				}
+			}
+			return hasChild
+		}
+		if err.Error() == errMsgWriterNotAttached {
+			return true
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
+}
+
 // normalizeStreamCloseError maps expected managedwriter terminal close states
 // to nil so clean shutdown is not reported as a failure. managedwriter records
 // io.EOF for an intentionally closed stream, context.Canceled after
@@ -2688,7 +2717,7 @@ func normalizeStreamCloseError(err error) error {
 	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) {
 		return nil
 	}
-	if strings.Contains(err.Error(), "writer not currently attached") {
+	if isStreamDetachedError(err) {
 		return nil
 	}
 	return err
