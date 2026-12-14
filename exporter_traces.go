@@ -92,15 +92,11 @@ func (e *tracesExporter) pushTraceData(ctx context.Context, td ptrace.Traces) er
 
 	decision := e.appendEncoded(ctx, encoded, spanIndex, opID)
 	decision, _ = e.mergeOutcomeWithOffloadFailures(ctx, decision, offloadFailures, opID)
-	if q := e.activeQuarantine(); q != nil {
-		entries := quarantineEntries(rejects, drops, rowToSpan, decision.rowErrors)
-		if len(entries) > 0 {
-			qCtx, cancel := e.quarantineContext(ctx)
-			qOpts := e.opts
-			qOpts.Context = qCtx
-			e.writeQuarantine(qCtx, q, entries, transform.SpanQuarantineRows(td, entries, qOpts), opID)
-			cancel()
-		}
+	if (len(rejects) > 0 || len(drops) > 0 || len(decision.rowErrors) > 0) &&
+		(e.quarantineEnabled() || e.activeQuarantine() != nil) {
+		e.quarantineOrRecordDetached(ctx, rejects, drops, rowToSpan, decision.rowErrors, opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
+			return transform.SpanQuarantineRows(td, entries, qOpts)
+		})
 	}
 	if decision.err == nil {
 		return nil

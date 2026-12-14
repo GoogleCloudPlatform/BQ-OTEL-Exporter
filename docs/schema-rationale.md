@@ -162,7 +162,7 @@ The promise is deliberately narrow: **the views remove retry duplicates**.
   `otel_logs_dedup`: `ORDER BY receive_time_unix_nano DESC, receive_time DESC`;
   `otel_metrics_dedup`: `ORDER BY receive_time_unix_nano DESC`),
   `ROW_NUMBER()` intentionally selects an arbitrary winner (see the settled
-  tie-ordering contract below, including the reserved
+  `ORDER BY` key contract below, including the reserved
   `COALESCE(is_truncated, FALSE) ASC` leading term for `v1.1` (`v0.5.0`)).
 - Duplicates from outside the retry window (fan-out to several pipelines,
   several collectors exporting the same telemetry, upstream SDK retries) are
@@ -402,7 +402,7 @@ WHERE service_name = 'checkout-agent';
   Settled in `v1.0.0` (staged in `v0alpha3`): upstream `insert_id` attributes bypass synthesis, and
   operators may set `logs.synthesize_insert_id: false` on high-volume access-log
   pipelines at the explicit cost of withdrawing retry deduplication for ID-less logs.
-- **Deterministic `*_dedup` full-tie ordering.**
+- **Settled `*_dedup` `ORDER BY` keys.**
   Settled in `v1.0.0`: each signal's `*_dedup` view orders candidates strictly
   on its documented window keys (`otel_spans_dedup`:
   `ORDER BY end_time_unix_nano DESC, receive_time_unix_nano DESC`;

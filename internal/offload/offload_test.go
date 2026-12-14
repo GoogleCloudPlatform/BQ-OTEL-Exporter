@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -237,18 +238,23 @@ func TestOffloadRespectsCallerContextDeadline(t *testing.T) {
 }
 
 func TestGCSBlobStoreUploadAndPreconditionPreservesGeneration(t *testing.T) {
+	var mu sync.Mutex
 	var uploadCalls, metaCalls int
 	var gotPath, gotQuery, gotContentType string
 	var gotBody []byte
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/upload/storage/v1/b/test-bucket/o":
+			bodyBytes, _ := io.ReadAll(r.Body)
+			mu.Lock()
 			uploadCalls++
+			calls := uploadCalls
 			gotPath = r.URL.Path
 			gotQuery = r.URL.RawQuery
 			gotContentType = r.Header.Get("Content-Type")
-			gotBody, _ = io.ReadAll(r.Body)
-			if uploadCalls > 1 {
+			gotBody = bodyBytes
+			mu.Unlock()
+			if calls > 1 {
 				w.WriteHeader(http.StatusPreconditionFailed)
 				_, _ = w.Write([]byte(`{"error":{"code":412,"message":"Precondition Failed"}}`))
 				return
@@ -257,7 +263,9 @@ func TestGCSBlobStoreUploadAndPreconditionPreservesGeneration(t *testing.T) {
 			_, _ = w.Write([]byte(`{"generation":"987654321"}`))
 
 		case r.Method == http.MethodGet && r.URL.Path == "/storage/v1/b/test-bucket/o/otel-offload/spans/2026-10-11/abc":
+			mu.Lock()
 			metaCalls++
+			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"generation":"987654321","size":"9"}`))
 
@@ -284,14 +292,20 @@ func TestGCSBlobStoreUploadAndPreconditionPreservesGeneration(t *testing.T) {
 	if ver != "987654321" {
 		t.Errorf("first version = %q, want 987654321", ver)
 	}
-	if gotPath != "/upload/storage/v1/b/test-bucket/o" {
-		t.Errorf("request path = %q, want /upload/storage/v1/b/test-bucket/o", gotPath)
+	mu.Lock()
+	snapPath := gotPath
+	snapQuery := gotQuery
+	snapContentType := gotContentType
+	snapBody := append([]byte(nil), gotBody...)
+	mu.Unlock()
+	if snapPath != "/upload/storage/v1/b/test-bucket/o" {
+		t.Errorf("request path = %q, want /upload/storage/v1/b/test-bucket/o", snapPath)
 	}
-	if !strings.Contains(gotQuery, "uploadType=media") || !strings.Contains(gotQuery, "ifGenerationMatch=0") || !strings.Contains(gotQuery, "name=otel-offload%2Fspans%2F2026-10-11%2Fabc") {
-		t.Errorf("request query = %q, want uploadType=media, ifGenerationMatch=0, and escaped name", gotQuery)
+	if !strings.Contains(snapQuery, "uploadType=media") || !strings.Contains(snapQuery, "ifGenerationMatch=0") || !strings.Contains(snapQuery, "name=otel-offload%2Fspans%2F2026-10-11%2Fabc") {
+		t.Errorf("request query = %q, want uploadType=media, ifGenerationMatch=0, and escaped name", snapQuery)
 	}
-	if gotContentType != "text/plain" || string(gotBody) != "hello-gcs" {
-		t.Errorf("content-type=%q body=%q", gotContentType, string(gotBody))
+	if snapContentType != "text/plain" || string(snapBody) != "hello-gcs" {
+		t.Errorf("content-type=%q body=%q", snapContentType, string(snapBody))
 	}
 
 	// Second upload of identical object receives 412 and fetches existing generation.
@@ -299,8 +313,11 @@ func TestGCSBlobStoreUploadAndPreconditionPreservesGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second WriteObject() error = %v", err)
 	}
-	if ver2 != "987654321" || metaCalls != 1 {
-		t.Errorf("second version = %q (metaCalls=%d), want 987654321 and metaCalls=1", ver2, metaCalls)
+	mu.Lock()
+	gotMetaCalls := metaCalls
+	mu.Unlock()
+	if ver2 != "987654321" || gotMetaCalls != 1 {
+		t.Errorf("second version = %q (metaCalls=%d), want 987654321 and metaCalls=1", ver2, gotMetaCalls)
 	}
 
 	// Size mismatch on existing object returns error.
@@ -1164,6 +1181,7 @@ func TestMemoryBlobStoreContentTypeCompatibility(t *testing.T) {
 
 func TestGCSBlobStorePreconditionContentTypeCheck(t *testing.T) {
 	const objectPath = "otel-offload/spans/2026-10-11/abc"
+	var mu sync.Mutex
 	var existingContentType string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -1171,11 +1189,14 @@ func TestGCSBlobStorePreconditionContentTypeCheck(t *testing.T) {
 			w.WriteHeader(http.StatusPreconditionFailed)
 			_, _ = w.Write([]byte(`{"error":{"code":412,"message":"Precondition Failed"}}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/storage/v1/b/test-bucket/o/"+objectPath:
+			mu.Lock()
+			ct := existingContentType
+			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]string{
 				"generation":  "424242",
 				"size":        "9",
-				"contentType": existingContentType,
+				"contentType": ct,
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -1193,12 +1214,16 @@ func TestGCSBlobStorePreconditionContentTypeCheck(t *testing.T) {
 	}
 	defer func() { _ = store.Close() }()
 
+	mu.Lock()
 	existingContentType = "application/octet-stream"
+	mu.Unlock()
 	if _, err := store.WriteObject(context.Background(), "test-bucket", objectPath, "text/plain; charset=utf-8", []byte("hello-gcs")); !errors.Is(err, errObjectContentTypeMismatch) {
 		t.Fatalf("412 with mismatched contentType: err = %v, want errObjectContentTypeMismatch", err)
 	}
 
+	mu.Lock()
 	existingContentType = "TEXT/PLAIN; charset=UTF-8"
+	mu.Unlock()
 	ver, err := store.WriteObject(context.Background(), "test-bucket", objectPath, "text/plain; charset=utf-8", []byte("hello-gcs"))
 	if err != nil {
 		t.Fatalf("412 with compatible contentType: err = %v", err)
@@ -1997,13 +2022,13 @@ func buildLargeCMEKGCSObjectJSON(generation, updated, md5B64, contentType string
 
 func TestGCSBlobStoreLargeCMEKResponsesAndFieldsProjection(t *testing.T) {
 	const (
-		bucket            = "cmek-bucket"
-		objectPath        = "otel-offload/spans/2026-10-11/abc/def"
-		wantGeneration    = "1733915400123456"
-		wantUpdatedRFC339 = "2026-12-11T10:30:00.654321Z"
-		wantFields        = "generation,updated,md5Hash,size,contentType"
+		bucket             = "cmek-bucket"
+		objectPath         = "otel-offload/spans/2026-10-11/abc/def"
+		wantGeneration     = "1733915400123456"
+		wantUpdatedRFC3339 = "2026-12-11T10:30:00.654321Z"
+		wantFields         = "generation,updated,md5Hash,size,contentType"
 	)
-	wantUpdatedTS, err := time.Parse(time.RFC3339Nano, wantUpdatedRFC339)
+	wantUpdatedTS, err := time.Parse(time.RFC3339Nano, wantUpdatedRFC3339)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2015,7 +2040,7 @@ func TestGCSBlobStoreLargeCMEKResponsesAndFieldsProjection(t *testing.T) {
 	wantMD5B64 := base64.StdEncoding.EncodeToString(md5Sum[:])
 
 	largeBody := buildLargeCMEKGCSObjectJSON(
-		wantGeneration, wantUpdatedRFC339, wantMD5B64,
+		wantGeneration, wantUpdatedRFC3339, wantMD5B64,
 		"text/plain; charset=utf-8", len(payload), 10*1024,
 	)
 	if len(largeBody) <= 8*1024 {
@@ -2023,12 +2048,15 @@ func TestGCSBlobStoreLargeCMEKResponsesAndFieldsProjection(t *testing.T) {
 	}
 
 	t.Run("200 upload >8KiB CMEK JSON preserves metadata and sends fields query", func(t *testing.T) {
+		var mu sync.Mutex
 		var gotFields, gotBaseParam, gotEscapedPath string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPost && r.URL.Path == "/proxy/upload/storage/v1/b/"+bucket+"/o" {
+				mu.Lock()
 				gotFields = r.URL.Query().Get("fields")
 				gotBaseParam = r.URL.Query().Get("trace")
 				gotEscapedPath = r.URL.EscapedPath()
+				mu.Unlock()
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = io.WriteString(w, largeBody)
 				return
@@ -2051,14 +2079,19 @@ func TestGCSBlobStoreLargeCMEKResponsesAndFieldsProjection(t *testing.T) {
 		if err != nil {
 			t.Fatalf("WriteObjectWithMetadata() error = %v", err)
 		}
-		if gotFields != wantFields {
-			t.Errorf("upload query fields = %q, want %q", gotFields, wantFields)
+		mu.Lock()
+		snapFields := gotFields
+		snapBaseParam := gotBaseParam
+		snapEscapedPath := gotEscapedPath
+		mu.Unlock()
+		if snapFields != wantFields {
+			t.Errorf("upload query fields = %q, want %q", snapFields, wantFields)
 		}
-		if gotBaseParam != "1" {
-			t.Errorf("preserved base query param trace = %q, want 1", gotBaseParam)
+		if snapBaseParam != "1" {
+			t.Errorf("preserved base query param trace = %q, want 1", snapBaseParam)
 		}
-		if gotEscapedPath != "/proxy/upload/storage/v1/b/"+bucket+"/o" {
-			t.Errorf("escaped upload path = %q", gotEscapedPath)
+		if snapEscapedPath != "/proxy/upload/storage/v1/b/"+bucket+"/o" {
+			t.Errorf("escaped upload path = %q", snapEscapedPath)
 		}
 		if meta.Version != wantGeneration || meta.UpdatedMicros != wantUpdatedMicros || meta.MD5Hex != wantMD5Hex {
 			t.Errorf("meta = %+v, want Version=%q UpdatedMicros=%d MD5Hex=%q",
@@ -2085,13 +2118,24 @@ func TestGCSBlobStoreLargeCMEKResponsesAndFieldsProjection(t *testing.T) {
 		if refs[0].ObjectRef.Version != wantGeneration {
 			t.Errorf("ObjectRef.Version = %q, want %q", refs[0].ObjectRef.Version, wantGeneration)
 		}
+		var details struct {
+			GCSMetadata struct {
+				Updated int64 `json:"updated"`
+			} `json:"gcs_metadata"`
+		}
+		if err := json.Unmarshal([]byte(refs[0].ObjectRef.Details), &details); err != nil {
+			t.Fatalf("unmarshal ObjectRef.Details %q: %v", refs[0].ObjectRef.Details, err)
+		}
+		if details.GCSMetadata.Updated != wantUpdatedMicros {
+			t.Errorf("gcs_metadata.updated = %d, want %d", details.GCSMetadata.Updated, wantUpdatedMicros)
+		}
 	})
 
 	t.Run("200 upload >8KiB CMEK JSON catches corrupt md5Hash past 4KiB boundary", func(t *testing.T) {
 		badSum := md5.Sum([]byte("corrupted-bytes"))
 		badMD5B64 := base64.StdEncoding.EncodeToString(badSum[:])
 		corruptLargeBody := buildLargeCMEKGCSObjectJSON(
-			wantGeneration, wantUpdatedRFC339, badMD5B64,
+			wantGeneration, wantUpdatedRFC3339, badMD5B64,
 			"text/plain; charset=utf-8", len(payload), 10*1024,
 		)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -2129,16 +2173,21 @@ func TestGCSBlobStoreLargeCMEKResponsesAndFieldsProjection(t *testing.T) {
 	})
 
 	t.Run("412 dedup >8KiB CMEK metadata GET preserves metadata and sends fields query", func(t *testing.T) {
+		var mu sync.Mutex
 		var gotUploadFields, gotMetaFields, gotMetaEscapedPath string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodPost && r.URL.Path == "/upload/storage/v1/b/"+bucket+"/o":
+				mu.Lock()
 				gotUploadFields = r.URL.Query().Get("fields")
+				mu.Unlock()
 				w.WriteHeader(http.StatusPreconditionFailed)
 				_, _ = io.WriteString(w, `{"error":{"code":412,"message":"Precondition Failed"}}`)
 			case r.Method == http.MethodGet && r.URL.Path == "/storage/v1/b/"+bucket+"/o/"+objectPath:
+				mu.Lock()
 				gotMetaFields = r.URL.Query().Get("fields")
 				gotMetaEscapedPath = r.URL.EscapedPath()
+				mu.Unlock()
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = io.WriteString(w, largeBody)
 			default:
@@ -2161,15 +2210,20 @@ func TestGCSBlobStoreLargeCMEKResponsesAndFieldsProjection(t *testing.T) {
 		if err != nil {
 			t.Fatalf("WriteObjectWithMetadata() on 412 error = %v", err)
 		}
-		if gotUploadFields != wantFields {
-			t.Errorf("upload query fields = %q, want %q", gotUploadFields, wantFields)
+		mu.Lock()
+		snapUploadFields := gotUploadFields
+		snapMetaFields := gotMetaFields
+		snapMetaEscapedPath := gotMetaEscapedPath
+		mu.Unlock()
+		if snapUploadFields != wantFields {
+			t.Errorf("upload query fields = %q, want %q", snapUploadFields, wantFields)
 		}
-		if gotMetaFields != wantFields {
-			t.Errorf("metadata GET query fields = %q, want %q", gotMetaFields, wantFields)
+		if snapMetaFields != wantFields {
+			t.Errorf("metadata GET query fields = %q, want %q", snapMetaFields, wantFields)
 		}
 		wantEscaped := "/storage/v1/b/" + bucket + "/o/otel-offload%2Fspans%2F2026-10-11%2Fabc%2Fdef"
-		if gotMetaEscapedPath != wantEscaped {
-			t.Errorf("metadata GET EscapedPath = %q, want %q", gotMetaEscapedPath, wantEscaped)
+		if snapMetaEscapedPath != wantEscaped {
+			t.Errorf("metadata GET EscapedPath = %q, want %q", snapMetaEscapedPath, wantEscaped)
 		}
 		if meta.Version != wantGeneration || meta.UpdatedMicros != wantUpdatedMicros || meta.MD5Hex != wantMD5Hex {
 			t.Errorf("412 meta = %+v, want Version=%q UpdatedMicros=%d MD5Hex=%q",
@@ -2207,6 +2261,24 @@ func TestGCSBlobStoreMalformedAndOversized2xxResponsesReturnErrors(t *testing.T)
 			wantSubstr: "decoding GCS upload response",
 		},
 		{
+			name:       "upload_200_empty_json_object",
+			statusCode: http.StatusOK,
+			uploadBody: `{}`,
+			wantSubstr: "missing generation",
+		},
+		{
+			name:       "upload_200_null_generation",
+			statusCode: http.StatusOK,
+			uploadBody: `{"generation":null}`,
+			wantSubstr: "missing generation",
+		},
+		{
+			name:       "upload_200_whitespace_generation",
+			statusCode: http.StatusOK,
+			uploadBody: `{"generation":"   "}`,
+			wantSubstr: "missing generation",
+		},
+		{
 			name:       "200 JSON exceeding 64KiB cap",
 			statusCode: http.StatusOK,
 			uploadBody: oversizedJSON,
@@ -2224,6 +2296,27 @@ func TestGCSBlobStoreMalformedAndOversized2xxResponsesReturnErrors(t *testing.T)
 			uploadBody: `{"error":{"code":412}}`,
 			metaBody:   oversizedJSON,
 			wantSubstr: "65536",
+		},
+		{
+			name:       "meta_412_get_empty_json_object",
+			statusCode: http.StatusPreconditionFailed,
+			uploadBody: `{"error":{"code":412}}`,
+			metaBody:   `{}`,
+			wantSubstr: "missing generation",
+		},
+		{
+			name:       "meta_412_get_null_generation",
+			statusCode: http.StatusPreconditionFailed,
+			uploadBody: `{"error":{"code":412}}`,
+			metaBody:   `{"generation":null}`,
+			wantSubstr: "missing generation",
+		},
+		{
+			name:       "meta_412_get_whitespace_generation",
+			statusCode: http.StatusPreconditionFailed,
+			uploadBody: `{"error":{"code":412}}`,
+			metaBody:   `{"generation":"   "}`,
+			wantSubstr: "missing generation",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2854,5 +2947,680 @@ func TestOffloaderQuarantineOffloadBoundsAndConcurrentPool(t *testing.T) {
 				t.Fatal("SpanQuarantineRows did not return after cancel")
 			}
 		})
+	})
+}
+
+func TestOffloadDeduplicatesDuplicateMapKeysWhileKeepingDistinctKeys(t *testing.T) {
+	store := NewMemoryBlobStore()
+	off, err := New(store, Options{
+		Bucket:         "dup-key-bucket",
+		Prefix:         "otel",
+		MinBytes:       32,
+		MaxObjectBytes: 4096,
+		Now:            func() time.Time { return fixedOffloadTime },
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	firstPrompt := strings.Repeat("P", 64)
+	secondPrompt := strings.Repeat("Q", 64)
+
+	t.Run("log_duplicate_prompt_keys_emit_single_ref", func(t *testing.T) {
+		raw := fmt.Sprintf(`{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000000000000000","body":{"kvlistValue":{"values":[`+
+			`{"key":"body_dup","value":{"stringValue":%q}},`+
+			`{"key":"body_dup","value":{"stringValue":%q}}`+
+			`]}},"attributes":[`+
+			`{"key":"prompt","value":{"stringValue":%q}},`+
+			`{"key":"prompt","value":{"stringValue":%q}},`+
+			`{"key":"nested","value":{"kvlistValue":{"values":[`+
+			`{"key":"dup","value":{"stringValue":%q}},`+
+			`{"key":"dup","value":{"stringValue":%q}}`+
+			`]}}}`+
+			`]}]}]}]}`, firstPrompt, secondPrompt, firstPrompt, secondPrompt, firstPrompt, secondPrompt)
+		ld, err := (&plog.JSONUnmarshaler{}).UnmarshalLogs([]byte(raw))
+		if err != nil {
+			t.Fatalf("UnmarshalLogs: %v", err)
+		}
+		rl := ld.ResourceLogs().At(0)
+		sl := rl.ScopeLogs().At(0)
+		lr := sl.LogRecords().At(0)
+
+		refs, err := off.OffloadLog(t.Context(), lr, rl.Resource(), sl.Scope())
+		if err != nil {
+			t.Fatalf("OffloadLog: %v", err)
+		}
+		if len(refs) != 3 {
+			t.Fatalf("OffloadLog refs len = %d, want 3 (body.body_dup, attributes.nested.dup, attributes.prompt): %+v", len(refs), refs)
+		}
+		if refs[0].AttributePath != "body.body_dup" || refs[1].AttributePath != "attributes.nested.dup" || refs[2].AttributePath != "attributes.prompt" {
+			t.Fatalf("refs paths = [%q, %q, %q], want [body.body_dup, attributes.nested.dup, attributes.prompt]", refs[0].AttributePath, refs[1].AttributePath, refs[2].AttributePath)
+		}
+		sum := sha256.Sum256([]byte(firstPrompt))
+		wantSHA := hex.EncodeToString(sum[:])
+		if refs[0].SHA256 != wantSHA || refs[1].SHA256 != wantSHA || refs[2].SHA256 != wantSHA {
+			t.Fatalf("refs SHAs = [%q, %q, %q], want first-entry SHA %q", refs[0].SHA256, refs[1].SHA256, refs[2].SHA256, wantSHA)
+		}
+	})
+
+	t.Run("span_duplicate_prompt_keys_emit_single_ref", func(t *testing.T) {
+		raw := fmt.Sprintf(`{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0102030405060708","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000001000000000","attributes":[`+
+			`{"key":"prompt","value":{"stringValue":%q}},`+
+			`{"key":"prompt","value":{"stringValue":%q}}`+
+			`],"events":[{"timeUnixNano":"1700000000500000000","name":"ev","attributes":[`+
+			`{"key":"ev_payload","value":{"stringValue":%q}},`+
+			`{"key":"ev_payload","value":{"stringValue":%q}}`+
+			`]}],"links":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0102030405060709","attributes":[`+
+			`{"key":"link_payload","value":{"stringValue":%q}},`+
+			`{"key":"link_payload","value":{"stringValue":%q}}`+
+			`]}]}]}]}]}`, firstPrompt, secondPrompt, firstPrompt, secondPrompt, firstPrompt, secondPrompt)
+		td, err := (&ptrace.JSONUnmarshaler{}).UnmarshalTraces([]byte(raw))
+		if err != nil {
+			t.Fatalf("UnmarshalTraces: %v", err)
+		}
+		rs := td.ResourceSpans().At(0)
+		ss := rs.ScopeSpans().At(0)
+		sp := ss.Spans().At(0)
+
+		refs, err := off.OffloadSpan(t.Context(), sp, rs.Resource(), ss.Scope())
+		if err != nil {
+			t.Fatalf("OffloadSpan: %v", err)
+		}
+		if len(refs) != 3 {
+			t.Fatalf("OffloadSpan refs len = %d, want 3 (attributes.prompt, events[0].attributes.ev_payload, links[0].attributes.link_payload): %+v", len(refs), refs)
+		}
+		if refs[0].AttributePath != "attributes.prompt" || refs[1].AttributePath != "events[0].attributes.ev_payload" || refs[2].AttributePath != "links[0].attributes.link_payload" {
+			t.Fatalf("refs paths = [%q, %q, %q], want [attributes.prompt, events[0].attributes.ev_payload, links[0].attributes.link_payload]", refs[0].AttributePath, refs[1].AttributePath, refs[2].AttributePath)
+		}
+		sum := sha256.Sum256([]byte(firstPrompt))
+		wantSHA := hex.EncodeToString(sum[:])
+		if refs[0].SHA256 != wantSHA || refs[1].SHA256 != wantSHA || refs[2].SHA256 != wantSHA {
+			t.Fatalf("refs SHAs = [%q, %q, %q], want first-entry SHA %q", refs[0].SHA256, refs[1].SHA256, refs[2].SHA256, wantSHA)
+		}
+	})
+
+	t.Run("distinct_keys_with_identical_content_emit_two_refs", func(t *testing.T) {
+		lr := plog.NewLogRecord()
+		lr.Attributes().PutStr("prompt_a", firstPrompt)
+		lr.Attributes().PutStr("prompt_b", firstPrompt)
+
+		refs, err := off.OffloadLog(t.Context(), lr, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+		if err != nil {
+			t.Fatalf("OffloadLog: %v", err)
+		}
+		if len(refs) != 2 {
+			t.Fatalf("OffloadLog distinct-key identical-content refs len = %d, want 2: %+v", len(refs), refs)
+		}
+		if refs[0].AttributePath != "attributes.prompt_a" || refs[1].AttributePath != "attributes.prompt_b" {
+			t.Fatalf("refs paths = [%q, %q], want [attributes.prompt_a, attributes.prompt_b]", refs[0].AttributePath, refs[1].AttributePath)
+		}
+		if refs[0].ObjectRef.URI != refs[1].ObjectRef.URI {
+			t.Fatalf("URIs = (%q, %q), want identical content-addressed URI", refs[0].ObjectRef.URI, refs[1].ObjectRef.URI)
+		}
+	})
+}
+
+type countingReadCloser struct {
+	reader           io.Reader
+	readBytes        int
+	readBytesAtClose int
+	closed           bool
+	closeCalls       int
+	closeErr         error
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	if c.closed {
+		return 0, io.ErrClosedPipe
+	}
+	n, err := c.reader.Read(p)
+	c.readBytes += n
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error {
+	c.closeCalls++
+	if !c.closed {
+		c.closed = true
+		c.readBytesAtClose = c.readBytes
+	}
+	return c.closeErr
+}
+
+type endlessByteReader byte
+
+func (b endlessByteReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = byte(b)
+	}
+	return len(p), nil
+}
+
+type errAfterReader struct {
+	prefix []byte
+	err    error
+	offset int
+}
+
+func (r *errAfterReader) Read(p []byte) (int, error) {
+	if r.offset < len(r.prefix) {
+		n := copy(p, r.prefix[r.offset:])
+		r.offset += n
+		if r.offset == len(r.prefix) {
+			return n, r.err
+		}
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func TestReadAndCloseGCSResponseBody(t *testing.T) {
+	t.Run("nil_body", func(t *testing.T) {
+		got, truncated, err := readAndCloseGCSResponseBody(nil)
+		if err != nil || truncated || got != nil {
+			t.Fatalf("readAndCloseGCSResponseBody(nil) = (%v, %v, %v), want (nil, false, nil)",
+				got, truncated, err)
+		}
+	})
+
+	t.Run("within_cap", func(t *testing.T) {
+		payload := strings.Repeat("a", 512)
+		rc := &countingReadCloser{reader: strings.NewReader(payload)}
+		got, truncated, err := readAndCloseGCSResponseBody(rc)
+		if err != nil || truncated || string(got) != payload {
+			t.Fatalf("readAndCloseGCSResponseBody(within_cap) = (len=%d, truncated=%v, err=%v), want len=%d truncated=false err=nil",
+				len(got), truncated, err, len(payload))
+		}
+		if rc.readBytes != len(payload) || rc.readBytesAtClose != len(payload) || rc.closeCalls != 1 {
+			t.Fatalf("readAndCloseGCSResponseBody(within_cap): readBytes=%d readBytesAtClose=%d closeCalls=%d, want (%d, %d, 1)",
+				rc.readBytes, rc.readBytesAtClose, rc.closeCalls, len(payload), len(payload))
+		}
+	})
+
+	t.Run("exact_cap_boundary", func(t *testing.T) {
+		payload := strings.Repeat("b", maxGCSResponseBytes)
+		rc := &countingReadCloser{reader: strings.NewReader(payload)}
+		got, truncated, err := readAndCloseGCSResponseBody(rc)
+		if err != nil || truncated || len(got) != maxGCSResponseBytes {
+			t.Fatalf("readAndCloseGCSResponseBody(exact_cap) = (len=%d, truncated=%v, err=%v), want len=%d truncated=false err=nil",
+				len(got), truncated, err, maxGCSResponseBytes)
+		}
+		if rc.readBytes != maxGCSResponseBytes || rc.readBytesAtClose != maxGCSResponseBytes || rc.closeCalls != 1 {
+			t.Fatalf("readAndCloseGCSResponseBody(exact_cap): readBytes=%d readBytesAtClose=%d closeCalls=%d, want (%d, %d, 1)",
+				rc.readBytes, rc.readBytesAtClose, rc.closeCalls, maxGCSResponseBytes, maxGCSResponseBytes)
+		}
+	})
+
+	t.Run("exceeds_cap_bounded_drain_finite", func(t *testing.T) {
+		const extra = 1024
+		total := maxGCSResponseBytes + extra
+		payload := strings.Repeat("c", total)
+		rc := &countingReadCloser{reader: strings.NewReader(payload)}
+		got, truncated, err := readAndCloseGCSResponseBody(rc)
+		if err != nil || !truncated || len(got) != maxGCSResponseBytes {
+			t.Fatalf("readAndCloseGCSResponseBody(finite_over_cap) = (len=%d, truncated=%v, err=%v), want len=%d truncated=true err=nil",
+				len(got), truncated, err, maxGCSResponseBytes)
+		}
+		if rc.readBytes != total || rc.closeCalls != 1 {
+			t.Fatalf("readAndCloseGCSResponseBody(finite_over_cap): readBytes=%d closeCalls=%d, want (%d, 1)",
+				rc.readBytes, rc.closeCalls, total)
+		}
+		if rc.readBytesAtClose != total {
+			t.Fatalf("readAndCloseGCSResponseBody(finite_over_cap): readBytesAtClose=%d, want %d (drain must finish before Close)",
+				rc.readBytesAtClose, total)
+		}
+	})
+
+	t.Run("exceeds_cap_bounded_drain_on_endless_body", func(t *testing.T) {
+		rc := &countingReadCloser{reader: endlessByteReader('x')}
+		got, truncated, err := readAndCloseGCSResponseBody(rc)
+		if err != nil || !truncated || len(got) != maxGCSResponseBytes {
+			t.Fatalf("readAndCloseGCSResponseBody(endless) = (len=%d, truncated=%v, err=%v), want len=%d truncated=true err=nil",
+				len(got), truncated, err, maxGCSResponseBytes)
+		}
+		const wantMaxRead = maxGCSResponseBytes + 1 + maxGCSDrainBytes
+		if rc.readBytes != wantMaxRead || rc.closeCalls != 1 {
+			t.Fatalf("readAndCloseGCSResponseBody(endless): readBytes=%d closeCalls=%d, want (%d, 1)",
+				rc.readBytes, rc.closeCalls, wantMaxRead)
+		}
+		if rc.readBytesAtClose != wantMaxRead {
+			t.Fatalf("readAndCloseGCSResponseBody(endless): readBytesAtClose=%d, want %d (drain must finish before Close)",
+				rc.readBytesAtClose, wantMaxRead)
+		}
+	})
+
+	t.Run("read_error_returns_error_and_closes_once", func(t *testing.T) {
+		readBoom := errors.New("stream reset")
+		rc := &countingReadCloser{
+			reader: &errAfterReader{prefix: []byte(`{"gen`), err: readBoom},
+		}
+		got, truncated, err := readAndCloseGCSResponseBody(rc)
+		if !errors.Is(err, readBoom) || truncated || string(got) != `{"gen` {
+			t.Fatalf("readAndCloseGCSResponseBody(read_error) = (%q, %v, %v), want (%q, false, %v)",
+				got, truncated, err, `{"gen`, readBoom)
+		}
+		if rc.readBytes != len(`{"gen`) || rc.readBytesAtClose != len(`{"gen`) || rc.closeCalls != 1 {
+			t.Fatalf("readAndCloseGCSResponseBody(read_error): readBytes=%d readBytesAtClose=%d closeCalls=%d, want (%d, %d, 1)",
+				rc.readBytes, rc.readBytesAtClose, rc.closeCalls, len(`{"gen`), len(`{"gen`))
+		}
+	})
+}
+
+func TestBuildGCSURLs(t *testing.T) {
+	const (
+		bucket = "my-bucket"
+		object = "otel-offload/spans/2026-10-11/abc/def"
+	)
+
+	t.Run("preserves_base_path_and_reencodes_query_params", func(t *testing.T) {
+		base := "https://gcs-proxy.test/prefix/?trace=1&msg=a%20b"
+
+		uploadStr, err := buildGCSUploadURL(base, bucket, object)
+		if err != nil {
+			t.Fatalf("buildGCSUploadURL() error = %v", err)
+		}
+		uploadURL, err := url.Parse(uploadStr)
+		if err != nil {
+			t.Fatalf("url.Parse(upload) error = %v", err)
+		}
+		if uploadURL.EscapedPath() != "/prefix/upload/storage/v1/b/"+bucket+"/o" {
+			t.Errorf("upload EscapedPath = %q", uploadURL.EscapedPath())
+		}
+		if uploadURL.Query().Get("trace") != "1" || uploadURL.Query().Get("msg") != "a b" {
+			t.Errorf("upload query = %q, want trace=1 and msg='a b'", uploadURL.RawQuery)
+		}
+		if !strings.Contains(uploadURL.RawQuery, "msg=a+b") {
+			t.Errorf("upload RawQuery = %q, expected url.Values re-encoding msg=a+b", uploadURL.RawQuery)
+		}
+		if uploadURL.Query().Get("fields") != gcsObjectMetadataFields || uploadURL.Query().Get("name") != object {
+			t.Errorf("upload query missing GCS params: %q", uploadURL.RawQuery)
+		}
+
+		metaStr, err := buildGCSMetadataURL(base, bucket, object)
+		if err != nil {
+			t.Fatalf("buildGCSMetadataURL() error = %v", err)
+		}
+		metaURL, err := url.Parse(metaStr)
+		if err != nil {
+			t.Fatalf("url.Parse(meta) error = %v", err)
+		}
+		wantMetaEscaped := "/prefix/storage/v1/b/" + bucket + "/o/otel-offload%2Fspans%2F2026-10-11%2Fabc%2Fdef"
+		if metaURL.EscapedPath() != wantMetaEscaped {
+			t.Errorf("meta EscapedPath = %q, want %q", metaURL.EscapedPath(), wantMetaEscaped)
+		}
+		if metaURL.Query().Get("trace") != "1" || !strings.Contains(metaURL.RawQuery, "msg=a+b") {
+			t.Errorf("meta RawQuery = %q, want trace=1 and msg=a+b", metaURL.RawQuery)
+		}
+		if metaURL.Query().Get("fields") != gcsObjectMetadataFields {
+			t.Errorf("meta query missing fields: %q", metaURL.RawQuery)
+		}
+	})
+
+	t.Run("preserves_trailing_encoded_slash_without_desync", func(t *testing.T) {
+		for _, base := range []string{
+			"https://gcs-proxy.test/proxy%2F",
+			"https://gcs-proxy.test/proxy%2F/",
+		} {
+			uploadStr, err := buildGCSUploadURL(base, bucket, object)
+			if err != nil {
+				t.Fatalf("buildGCSUploadURL(%q) error = %v", base, err)
+			}
+			uploadURL, err := url.Parse(uploadStr)
+			if err != nil {
+				t.Fatalf("url.Parse(upload %q) error = %v", uploadStr, err)
+			}
+			wantUploadEscaped := "/proxy%2F/upload/storage/v1/b/" + bucket + "/o"
+			if uploadURL.EscapedPath() != wantUploadEscaped {
+				t.Errorf("base=%q upload EscapedPath = %q, want %q", base, uploadURL.EscapedPath(), wantUploadEscaped)
+			}
+
+			metaStr, err := buildGCSMetadataURL(base, bucket, object)
+			if err != nil {
+				t.Fatalf("buildGCSMetadataURL(%q) error = %v", base, err)
+			}
+			metaURL, err := url.Parse(metaStr)
+			if err != nil {
+				t.Fatalf("url.Parse(meta %q) error = %v", metaStr, err)
+			}
+			wantMetaEscaped := "/proxy%2F/storage/v1/b/" + bucket + "/o/otel-offload%2Fspans%2F2026-10-11%2Fabc%2Fdef"
+			if metaURL.EscapedPath() != wantMetaEscaped {
+				t.Errorf("base=%q meta EscapedPath = %q, want %q", base, metaURL.EscapedPath(), wantMetaEscaped)
+			}
+			if metaURL.RawPath != wantMetaEscaped {
+				t.Errorf("base=%q meta RawPath = %q, want %q", base, metaURL.RawPath, wantMetaEscaped)
+			}
+		}
+	})
+
+	t.Run("trims_repeated_trailing_slashes_before_query", func(t *testing.T) {
+		for base, wantPrefix := range map[string]string{
+			"https://gcs-proxy.test/proxy//?trace=1":    "/proxy",
+			"https://gcs-proxy.test/proxy%2F//?trace=1": "/proxy%2F",
+		} {
+			uploadStr, err := buildGCSUploadURL(base, bucket, object)
+			if err != nil {
+				t.Fatalf("buildGCSUploadURL(%q) error = %v", base, err)
+			}
+			uploadURL, err := url.Parse(uploadStr)
+			if err != nil {
+				t.Fatalf("url.Parse(upload %q) error = %v", uploadStr, err)
+			}
+			if got, want := uploadURL.EscapedPath(), wantPrefix+"/upload/storage/v1/b/"+bucket+"/o"; got != want {
+				t.Errorf("base=%q upload EscapedPath = %q, want %q", base, got, want)
+			}
+			metaStr, err := buildGCSMetadataURL(base, bucket, object)
+			if err != nil {
+				t.Fatalf("buildGCSMetadataURL(%q) error = %v", base, err)
+			}
+			metaURL, err := url.Parse(metaStr)
+			if err != nil {
+				t.Fatalf("url.Parse(meta %q) error = %v", metaStr, err)
+			}
+			if got, want := metaURL.EscapedPath(), wantPrefix+"/storage/v1/b/"+bucket+"/o/otel-offload%2Fspans%2F2026-10-11%2Fabc%2Fdef"; got != want {
+				t.Errorf("base=%q meta EscapedPath = %q, want %q", base, got, want)
+			}
+		}
+	})
+
+	t.Run("gcs_params_override_base_query_collisions", func(t *testing.T) {
+		base := "https://gcs-proxy.test/p?fields=name&name=wrong&uploadType=resumable"
+		uploadStr, err := buildGCSUploadURL(base, bucket, object)
+		if err != nil {
+			t.Fatal(err)
+		}
+		uploadURL, err := url.Parse(uploadStr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := uploadURL.Query().Get("fields"); got != gcsObjectMetadataFields {
+			t.Errorf("upload fields = %q, want %q", got, gcsObjectMetadataFields)
+		}
+		if got := uploadURL.Query().Get("name"); got != object {
+			t.Errorf("upload name = %q, want %q", got, object)
+		}
+		if got := uploadURL.Query().Get("uploadType"); got != "media" {
+			t.Errorf("upload uploadType = %q, want media", got)
+		}
+	})
+}
+
+func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
+	const (
+		bucket     = "edge-bucket"
+		objectPath = "otel-offload/spans/2026-10-11/abc/def"
+	)
+	payload := []byte(strings.Repeat("R", 64))
+	md5Sum := md5.Sum(payload)
+	wantMD5Hex := hex.EncodeToString(md5Sum[:])
+	wantMD5B64 := base64.StdEncoding.EncodeToString(md5Sum[:])
+
+	t.Run("412_metadata_get_preserves_endpoint_prefix_and_query", func(t *testing.T) {
+		var mu sync.Mutex
+		var gotUploadPath, gotUploadTrace, gotUploadFields string
+		var gotMetaPath, gotMetaEscapedPath, gotMetaTrace, gotMetaFields string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/proxy/upload/storage/v1/b/"+bucket+"/o":
+				mu.Lock()
+				gotUploadPath = r.URL.Path
+				gotUploadTrace = r.URL.Query().Get("trace")
+				gotUploadFields = r.URL.Query().Get("fields")
+				mu.Unlock()
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_, _ = io.WriteString(w, `{"error":{"code":412}}`)
+			case r.Method == http.MethodGet && r.URL.Path == "/proxy/storage/v1/b/"+bucket+"/o/"+objectPath:
+				mu.Lock()
+				gotMetaPath = r.URL.Path
+				gotMetaEscapedPath = r.URL.EscapedPath()
+				gotMetaTrace = r.URL.Query().Get("trace")
+				gotMetaFields = r.URL.Query().Get("fields")
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"generation":  "888",
+					"size":        fmt.Sprintf("%d", len(payload)),
+					"contentType": "text/plain; charset=utf-8",
+					"md5Hash":     wantMD5B64,
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		store, err := NewGCSBlobStore(
+			t.Context(),
+			option.WithEndpoint(srv.URL+"/proxy/?trace=1"),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		meta, err := store.WriteObjectWithMetadata(t.Context(), bucket, objectPath, "text/plain; charset=utf-8", payload)
+		if err != nil {
+			t.Fatalf("WriteObjectWithMetadata() error = %v", err)
+		}
+		mu.Lock()
+		snapUploadPath := gotUploadPath
+		snapUploadTrace := gotUploadTrace
+		snapUploadFields := gotUploadFields
+		snapMetaPath := gotMetaPath
+		snapMetaEscapedPath := gotMetaEscapedPath
+		snapMetaTrace := gotMetaTrace
+		snapMetaFields := gotMetaFields
+		mu.Unlock()
+
+		if snapUploadPath != "/proxy/upload/storage/v1/b/"+bucket+"/o" || snapUploadTrace != "1" || snapUploadFields != gcsObjectMetadataFields {
+			t.Errorf("upload request = (%q, trace=%q, fields=%q)", snapUploadPath, snapUploadTrace, snapUploadFields)
+		}
+		wantEscaped := "/proxy/storage/v1/b/" + bucket + "/o/otel-offload%2Fspans%2F2026-10-11%2Fabc%2Fdef"
+		if snapMetaPath != "/proxy/storage/v1/b/"+bucket+"/o/"+objectPath || snapMetaEscapedPath != wantEscaped || snapMetaTrace != "1" || snapMetaFields != gcsObjectMetadataFields {
+			t.Errorf("meta GET = (path=%q, escaped=%q, trace=%q, fields=%q)", snapMetaPath, snapMetaEscapedPath, snapMetaTrace, snapMetaFields)
+		}
+		if meta.Version != "888" || meta.MD5Hex != wantMD5Hex {
+			t.Errorf("meta = %+v, want Version=888 MD5Hex=%s", meta, wantMD5Hex)
+		}
+	})
+
+	t.Run("upload_2xx_read_error_closes_body", func(t *testing.T) {
+		readBoom := errors.New("upload body read reset")
+		rc := &countingReadCloser{
+			reader: &errAfterReader{prefix: []byte(`{"generation":"1"`), err: readBoom},
+		}
+		client := &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       rc,
+				}, nil
+			}),
+		}
+		store, err := NewGCSBlobStore(t.Context(), option.WithHTTPClient(client))
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		_, err = store.WriteObjectWithMetadata(t.Context(), bucket, objectPath, "text/plain", payload)
+		if !errors.Is(err, readBoom) || !strings.Contains(err.Error(), "reading GCS upload response") {
+			t.Fatalf("WriteObjectWithMetadata() err = %v, want wrapped %v with reading GCS upload response", err, readBoom)
+		}
+		if rc.closeCalls != 1 {
+			t.Errorf("upload resp.Body.Close() calls = %d, want 1", rc.closeCalls)
+		}
+		if code, perm := ClassifyOffloadError(err); code != "unknown" || perm {
+			t.Errorf("ClassifyOffloadError = (%q, %v), want (unknown, false)", code, perm)
+		}
+	})
+
+	t.Run("metadata_get_read_error_closes_both_bodies", func(t *testing.T) {
+		readBoom := errors.New("metadata body read reset")
+		uploadRC := &countingReadCloser{reader: strings.NewReader(`{"error":{"code":412}}`)}
+		metaRC := &countingReadCloser{
+			reader: &errAfterReader{prefix: []byte(`{"generation":"1"`), err: readBoom},
+		}
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodPost {
+					return &http.Response{
+						StatusCode: http.StatusPreconditionFailed,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       uploadRC,
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       metaRC,
+				}, nil
+			}),
+		}
+		store, err := NewGCSBlobStore(t.Context(), option.WithHTTPClient(client))
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		_, err = store.WriteObjectWithMetadata(t.Context(), bucket, objectPath, "text/plain", payload)
+		if !errors.Is(err, readBoom) || !strings.Contains(err.Error(), "reading existing GCS object metadata") {
+			t.Fatalf("WriteObjectWithMetadata() err = %v, want wrapped %v with reading existing GCS object metadata", err, readBoom)
+		}
+		if uploadRC.closeCalls != 1 || metaRC.closeCalls != 1 {
+			t.Errorf("closeCalls = (upload=%d, meta=%d), want (1, 1)", uploadRC.closeCalls, metaRC.closeCalls)
+		}
+		if code, perm := ClassifyOffloadError(err); code != "unknown" || perm {
+			t.Errorf("ClassifyOffloadError = (%q, %v), want (unknown, false)", code, perm)
+		}
+	})
+
+	t.Run("non_2xx_response_closes_body", func(t *testing.T) {
+		rc := &countingReadCloser{reader: strings.NewReader(`{"error":{"code":503}}`)}
+		client := &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Status:     "503 Service Unavailable",
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       rc,
+				}, nil
+			}),
+		}
+		store, err := NewGCSBlobStore(t.Context(), option.WithHTTPClient(client))
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		_, err = store.WriteObjectWithMetadata(t.Context(), bucket, objectPath, "text/plain", payload)
+		var httpErr *GCSHTTPError
+		if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("WriteObjectWithMetadata() err = %v, want *GCSHTTPError 503", err)
+		}
+		if rc.closeCalls != 1 {
+			t.Errorf("non-2xx resp.Body.Close() calls = %d, want 1", rc.closeCalls)
+		}
+	})
+
+	t.Run("canceled_context_before_412_metadata_get_skips_get", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var getCalls atomic.Int32
+		rc := &countingReadCloser{reader: strings.NewReader(`{"error":{"code":412}}`)}
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodPost {
+					cancel()
+					return &http.Response{
+						StatusCode: http.StatusPreconditionFailed,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       rc,
+					}, nil
+				}
+				getCalls.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"generation":"1"}`)),
+				}, nil
+			}),
+		}
+		store, err := NewGCSBlobStore(t.Context(), option.WithHTTPClient(client))
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		_, err = store.WriteObjectWithMetadata(ctx, bucket, objectPath, "text/plain", payload)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("WriteObjectWithMetadata() err = %v, want context.Canceled", err)
+		}
+		if getCalls.Load() != 0 {
+			t.Errorf("follow-up metadata GET calls = %d, want 0 when context already canceled", getCalls.Load())
+		}
+		if rc.closeCalls != 1 {
+			t.Errorf("412 resp.Body.Close() calls = %d, want 1", rc.closeCalls)
+		}
+	})
+
+	t.Run("missing_generation_is_retryable_and_recovers_on_retry", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if attempts.Add(1) == 1 {
+				_, _ = io.WriteString(w, `{}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"generation":"789","md5Hash":"`+wantMD5B64+`"}`)
+		}))
+		defer srv.Close()
+
+		store, err := NewGCSBlobStore(
+			t.Context(),
+			option.WithEndpoint(srv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		off, err := New(store, Options{
+			Bucket:         bucket,
+			MinBytes:       16,
+			MaxObjectBytes: 512,
+			CacheSize:      8,
+			Now:            func() time.Time { return fixedOffloadTime },
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+
+		sp := ptrace.NewSpan()
+		sp.Attributes().PutStr("prompt", string(payload))
+		refs, err := off.OffloadSpan(t.Context(), sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+		if err == nil || len(refs) != 0 {
+			t.Fatalf("first OffloadSpan() = (%+v, %v), want retryable error", refs, err)
+		}
+		if IsPermanentOffloadError(err) {
+			t.Fatalf("missing generation error classified as permanent (%v), want retryable", err)
+		}
+		if got, _ := sp.Attributes().Get("prompt"); got.Str() != string(payload) {
+			t.Fatalf("failed upload mutated prompt attribute to %q", got.Str())
+		}
+
+		// Retry must not hit a poisoned LRU entry and must succeed.
+		refs2, err := off.OffloadSpan(t.Context(), sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+		if err != nil || len(refs2) != 1 || refs2[0].ObjectRef.Version != "789" {
+			t.Fatalf("retry OffloadSpan() = (%+v, %v), want 1 ref with Version=789", refs2, err)
+		}
+		if attempts.Load() != 2 {
+			t.Errorf("upload attempts = %d, want 2", attempts.Load())
+		}
 	})
 }
