@@ -441,9 +441,10 @@ func cqShellWordsWithoutRedirs(stmt string) []string {
 	out := make([]string, 0, len(rawWords))
 	for i := 0; i < len(rawWords); i++ {
 		raw := rawWords[i].text
-		if strings.HasPrefix(raw, "<") && i+1 < len(rawWords) &&
-			rawWords[i+1].text == ">" &&
-			rawWords[i].start+len(raw) == rawWords[i+1].start {
+		isAdjacentPlaceholder := strings.HasPrefix(raw, "<") &&
+			i+1 < len(rawWords) && rawWords[i+1].text == ">" &&
+			rawWords[i].start+len(raw) == rawWords[i+1].start
+		if isAdjacentPlaceholder {
 			merged := raw + ">"
 			if isCQDocPlaceholder(merged) {
 				out = append(out, merged)
@@ -469,18 +470,37 @@ func isCQBQJobFlag(w string) bool {
 }
 
 var cqBQBoolFlags = map[string]bool{
-	"-j":                        true,
-	"--job":                     true,
-	"--nojob":                   true,
-	"-q":                        true,
-	"--quiet":                   true,
-	"--headless":                true,
-	"--debug_mode":              true,
-	"--use_gce_service_account": true,
-	"--nosynchronous_mode":      true,
-	"--synchronous_mode":        true,
-	"--nouse_legacy_sql":        true,
-	"--use_legacy_sql":          true,
+	"-j":                          true,
+	"--job":                       true,
+	"--nojob":                     true,
+	"-q":                          true,
+	"--quiet":                     true,
+	"--noquiet":                   true,
+	"--headless":                  true,
+	"--noheadless":                true,
+	"--debug_mode":                true,
+	"--nodebug_mode":              true,
+	"--use_gce_service_account":   true,
+	"--nouse_gce_service_account": true,
+	"--nosynchronous_mode":        true,
+	"--synchronous_mode":          true,
+	"-sync":                       true,
+	"--sync":                      true,
+	"--nosync":                    true,
+	"--mtls":                      true,
+	"--nomtls":                    true,
+	"--enable_gdrive":             true,
+	"--noenable_gdrive":           true,
+	"--use_google_auth":           true,
+	"--nouse_google_auth":         true,
+	"--disable_ssl_validation":    true,
+	"--nodisable_ssl_validation":  true,
+	"--fingerprint_job_id":        true,
+	"--nofingerprint_job_id":      true,
+	"--use_regional_endpoints":    true,
+	"--nouse_regional_endpoints":  true,
+	"--nouse_legacy_sql":          true,
+	"--use_legacy_sql":            true,
 }
 
 // cqUpgradeBQShowProblems validates every `bq show` invocation across fenced
@@ -528,8 +548,7 @@ func cqUpgradeBQShowProblems(upgradeSection string) []string {
 				takesValue := !strings.Contains(w, "=") && !cqBQBoolFlags[w]
 				if takesValue {
 					if i+1 >= len(args) {
-						danglingBeforeShow = true
-						continue
+						break
 					}
 					next := args[i+1]
 					if strings.HasPrefix(next, "-") {
@@ -1106,6 +1125,12 @@ func TestContinuousQueriesUpgradeReadmeGuards(t *testing.T) {
 			wantSub: "`bq show` command must pass -j or --job for job IDs",
 		},
 		{
+			name:    "bq_show_earlier_misplaced_short_j_eq_true_hidden_by_later_j_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq -j=true show --format=prettyjson -j <job_id>",
+			wantSub: "`bq show` command must pass -j or --job for job IDs",
+		},
+		{
 			name:    "bq_show_earlier_misplaced_nojob_hidden_by_later_j_rejected",
 			old:     "bq show --format=prettyjson -j <job_id>",
 			new:     "bq --nojob show --format=prettyjson -j <job_id>",
@@ -1199,6 +1224,12 @@ func TestContinuousQueriesUpgradeReadmeGuards(t *testing.T) {
 			name:    "bq_show_unquoted_cmdsubst_missing_job_flag_rejected",
 			old:     "`bq show --format=prettyjson -j <job_id>`).",
 			new:     "`bq show --format=prettyjson -j <job_id>`).\n\n   ```bash\n   BAD=$(bq show job123 | jq -r .id)\n   ```",
+			wantSub: "bq show job123",
+		},
+		{
+			name:    "bq_show_secondary_backtick_cmdsubst_missing_job_flag_rejected",
+			old:     "`bq show --format=prettyjson -j <job_id>`).",
+			new:     "`bq show --format=prettyjson -j <job_id>`).\n\n   ```bash\n   BAD=`bq show job123`\n   ```",
 			wantSub: "bq show job123",
 		},
 		{
@@ -1448,6 +1479,16 @@ func TestContinuousQueriesUpgradeReadmeGuardsAcceptValidVariants(t *testing.T) {
 			name:        "bq_show_with_job_id_and_output_redirect",
 			old:         "bq show --format=prettyjson -j <job_id>",
 			replacement: "bq show --format=prettyjson -j <job_id> > job.json",
+		},
+		{
+			name:        "bq_show_captured_in_backtick_assignment",
+			old:         "`bq show --format=prettyjson -j <job_id>`",
+			replacement: "```bash\n   END_MS=`bq show --format=prettyjson -j \"$JOB_ID\" | jq -r .statistics.endTime`\n   ```",
+		},
+		{
+			name:        "bq_show_with_mtls_and_sync_bool_flags",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq --mtls --sync show --format=prettyjson -j <job_id>",
 		},
 	}
 

@@ -329,7 +329,23 @@ func TestExtractContinuousQuerySQLVariants(t *testing.T) {
 			t.Fatal("mutation did not change tool_error_rate_alert.sql")
 		}
 		if _, _, err := parseContinuousQuerySQLVariants("typed_struct.sql", mutated, "test-project", "otel"); err != nil {
-			t.Fatalf("parseContinuousQuerySQLVariants() unexpected err = %v", err)
+			t.Fatalf("parseContinuousQuerySQLVariants(%q) = %v, want nil", "typed_struct.sql", err)
+		}
+	})
+
+	t.Run("accepts_typed_outer_struct_with_nested_gt_gt", func(t *testing.T) {
+		mutated := strings.Replace(baseSQL,
+			"      STRUCT(\n        CONCAT('TOOL_ERROR:', trace_id, ':', span_id) AS alert_id,\n        'TOOL_ERROR' AS alert_kind,\n        start_time AS event_time,\n        service_name,\n        trace_id,\n        span_id,\n        TO_JSON_STRING(\n          STRUCT(\n            name AS span_name,\n            JSON_VALUE(attributes, '$.\"gen_ai.operation.name\"') AS operation_name,\n            COALESCE(\n              JSON_VALUE(attributes, '$.\"gen_ai.agent.name\"'),\n              JSON_VALUE(attributes, '$.\"gcp.vertex.agent.name\"'),\n              JSON_VALUE(attributes, '$.\"gen_ai.main_agent.name\"')\n            ) AS agent_name,\n            JSON_VALUE(attributes, '$.\"gen_ai.tool.name\"') AS tool_name,\n            JSON_VALUE(attributes, '$.\"mcp.method.name\"') AS mcp_method_name,\n            JSON_VALUE(attributes, '$.\"error.type\"') AS error_type,\n            status.code AS status_code\n          )\n        ) AS payload\n      )",
+			"      STRUCT<alert_id STRING, alert_kind STRING, event_time TIMESTAMP, service_name STRING, trace_id STRING, span_id STRING, payload STRING>(\n        CONCAT('TOOL_ERROR:', trace_id, ':', span_id),\n        'TOOL_ERROR',\n        start_time,\n        service_name,\n        trace_id,\n        span_id,\n        TO_JSON_STRING(STRUCT<span_name STRING, meta STRUCT<id STRING, title STRING>>(name, STRUCT('a', 'b')))\n      )", 1)
+		if mutated == baseSQL {
+			t.Fatal("mutation did not change tool_error_rate_alert.sql")
+		}
+		_, insertSQL, err := parseContinuousQuerySQLVariants("typed_outer_struct.sql", mutated, "test-project", "otel")
+		if err != nil {
+			t.Fatalf("parseContinuousQuerySQLVariants(%q) = %v, want nil", "typed_outer_struct.sql", err)
+		}
+		if !strings.Contains(insertSQL, "TO_JSON(STRUCT<span_name STRING, meta STRUCT<id STRING, title STRING>>(name, STRUCT('a', 'b')))") {
+			t.Fatalf("parseContinuousQuerySQLVariants(%q) insertSQL = %q, want TO_JSON(STRUCT<...>)", "typed_outer_struct.sql", insertSQL)
 		}
 	})
 }
@@ -409,10 +425,21 @@ func parseContinuousQuerySQLVariants(name, rendered, project, dataset string) (i
 		return "", "", fmt.Errorf("%s inner SELECT must be TO_JSON_STRING(STRUCT(...)) AS message", name)
 	}
 
-	structOpen := 3
+	structOpen, isTypedOuter := dashStructOpenParen(msgItem.body, 2)
+	if structOpen < 0 {
+		return "", "", fmt.Errorf("%s outer STRUCT is malformed", name)
+	}
 	structClose := dashClosing(msgItem.body, structOpen)
 	if structClose < 0 {
 		return "", "", fmt.Errorf("%s missing closing ')' for outer STRUCT", name)
+	}
+	var outerSpecNames []string
+	if isTypedOuter {
+		var specErr error
+		outerSpecNames, specErr = dashTypedStructSpecNames(msgItem.body, 2, structOpen)
+		if specErr != nil {
+			return "", "", fmt.Errorf("%s %s", name, specErr.Error())
+		}
 	}
 	outerSlice := msgItem.body[structOpen+1 : structClose]
 	outerDepth := msgItem.body[structOpen].depth + 1
@@ -435,19 +462,33 @@ func parseContinuousQuerySQLVariants(name, rendered, project, dataset string) (i
 		}
 		fToks := outerSlice[start:k]
 		parseFn := dashParseItem
-		if len(fToks) >= 3 && fToks[len(fToks)-2].up == "AS" &&
+		isNamedPayload := len(fToks) >= 3 && fToks[len(fToks)-2].up == "AS" &&
 			fToks[len(fToks)-1].text == "payload" &&
-			dashIsToJSONStringStruct(fToks[:len(fToks)-2]) {
+			dashIsToJSONStringStruct(fToks[:len(fToks)-2])
+		isTypedPayload := isTypedOuter && len(fields) < len(outerSpecNames) &&
+			outerSpecNames[len(fields)] == "payload" &&
+			dashIsToJSONStringStruct(fToks)
+		if isNamedPayload || isTypedPayload {
 			parseFn = dashParseItemShallow
 		}
 		it, parseErr := parseFn(fToks, outerDepth)
 		if parseErr != nil {
 			return "", "", fmt.Errorf("%s outer STRUCT field %d parse error: %w", name, len(fields), parseErr)
 		}
+		if isTypedOuter && !it.star && len(it.body) != len(fToks) {
+			return "", "", fmt.Errorf("%s outer STRUCT field %d in typed STRUCT must not use AS alias", name, len(fields))
+		}
 		if it.star {
 			return "", "", fmt.Errorf("%s outer STRUCT must not use wildcard *", name)
 		}
-		if it.name == "" {
+		fieldName := it.name
+		if isTypedOuter {
+			fieldName = ""
+			if len(fields) < len(outerSpecNames) {
+				fieldName = outerSpecNames[len(fields)]
+			}
+		}
+		if fieldName == "" {
 			return "", "", fmt.Errorf("%s outer STRUCT contains unnamed field at position %d", name, len(fields))
 		}
 		endPos := dashTokEnd(fToks[len(fToks)-1])
@@ -456,7 +497,7 @@ func parseContinuousQuerySQLVariants(name, rendered, project, dataset string) (i
 			raw:    strings.TrimSpace(innerSelect[fToks[0].pos:endPos]),
 			endPos: endPos,
 		})
-		fieldNames = append(fieldNames, it.name)
+		fieldNames = append(fieldNames, fieldName)
 		start = k + 1
 	}
 
