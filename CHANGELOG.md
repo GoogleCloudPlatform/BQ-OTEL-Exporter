@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Startup admission and additive schema reconciliation for existing BigQuery tables whose column or nested field names differ from the contract only in ASCII case: existing casing is kept and only missing columns are added (#296, #307). The `bqfake` backend (tests and `bq-otel-testbench -mode=bqfake`) now ignores ASCII case when matching field names in REST schema updates and in Storage Write descriptor and required-value checks, and rejects columns that differ only in case (#307).
 - Explicit Collector `v0.166.0` self-telemetry Prometheus pull-reader binding (`0.0.0.0:8888`, overriding Collector `v0.166.0`'s `localhost:8888` default) across `deploy/helm/bigquery-otel-collector` (ConfigMap, container `metrics` port, and Service `metrics` port), `example/otel-collector-config.yml`, `example/otel-collector-high-volume-logs.yaml`, and loopback host publishing (`127.0.0.1:8888:8888`) in `example/docker-compose.yml`, paired with a dedicated StatefulSet headless Service (`<release>-headless`, `clusterIP: None`) on fresh `persistentQueue.enabled: true` installs (#306).
 
 ## [0.2.0] - 2026-12-01
