@@ -251,23 +251,35 @@ func NewGCSBlobStore(ctx context.Context, opts ...option.ClientOption) (*GCSBlob
 	base := endpoint
 	if base == "" {
 		base = defaultGCSEndpoint
-	} else if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+	} else if !strings.Contains(base, "://") {
 		base = "https://" + base
 	}
 	// Validate after normalizing scheme-less endpoints so host:port values
 	// like "storage.googleapis.com:443" are not misparsed as a URL scheme.
+	// Omit raw input and *url.Error so credentials or query tokens in
+	// custom endpoints are never echoed in construction errors.
 	parsed, err := url.Parse(base)
 	if err != nil {
-		cleanup()
-		return nil, fmt.Errorf("parsing GCS endpoint %q: %w", base, err)
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, errors.New("parsing GCS endpoint: malformed endpoint URL")
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, errors.New("invalid GCS endpoint: scheme must be http:// or https://")
 	}
 	if parsed.Hostname() == "" {
-		cleanup()
-		return nil, fmt.Errorf("invalid GCS endpoint %q: empty host", base)
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, errors.New("invalid GCS endpoint: empty host")
 	}
 	return &GCSBlobStore{
 		client:  client,
-		baseURL: base,
+		baseURL: parsed.String(),
 		cleanup: cleanup,
 	}, nil
 }
