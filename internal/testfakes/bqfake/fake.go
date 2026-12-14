@@ -3400,10 +3400,63 @@ func (s *Server) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error 
 	}
 }
 
+// asciiLower returns s with ASCII A-Z lower-cased and all other bytes
+// unchanged, matching BigQuery column name case folding without folding
+// non-ASCII characters (such as U+212A Kelvin sign) onto ASCII letters.
+func asciiLower(s string) string {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; 'A' <= c && c <= 'Z' {
+			b := []byte(s)
+			for j := i; j < len(b); j++ {
+				if c := b[j]; 'A' <= c && c <= 'Z' {
+					b[j] = c + ('a' - 'A')
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
+func indexFieldsByASCIILower(fields protoreflect.FieldDescriptors, role string) (map[string]protoreflect.FieldDescriptor, error) {
+	byName := make(map[string]protoreflect.FieldDescriptor, fields.Len())
+	for i := 0; i < fields.Len(); i++ {
+		f := fields.Get(i)
+		key := asciiLower(string(f.Name()))
+		if prev, dup := byName[key]; dup {
+			return nil, fmt.Errorf("%s field %q duplicates %q (case-insensitive)", role, f.Name(), prev.Name())
+		}
+		byName[key] = f
+	}
+	return byName, nil
+}
+
+func fieldByNameASCIILower(fields protoreflect.FieldDescriptors, name protoreflect.Name) protoreflect.FieldDescriptor {
+	if fd := fields.ByName(name); fd != nil {
+		return fd
+	}
+	want := asciiLower(string(name))
+	for i := 0; i < fields.Len(); i++ {
+		fd := fields.Get(i)
+		if asciiLower(string(fd.Name())) == want {
+			return fd
+		}
+	}
+	return nil
+}
+
 func validateWriterDescriptor(writerDesc, tableDesc protoreflect.MessageDescriptor) error {
+	tableByName, err := indexFieldsByASCIILower(tableDesc.Fields(), "destination table")
+	if err != nil {
+		return err
+	}
+	writerByName, err := indexFieldsByASCIILower(writerDesc.Fields(), "writer")
+	if err != nil {
+		return err
+	}
 	for i := 0; i < writerDesc.Fields().Len(); i++ {
 		wf := writerDesc.Fields().Get(i)
-		tf := tableDesc.Fields().ByName(wf.Name())
+		tf := tableByName[asciiLower(string(wf.Name()))]
 		if tf == nil {
 			return fmt.Errorf("writer field %q does not exist in destination table schema", wf.Name())
 		}
@@ -3421,7 +3474,7 @@ func validateWriterDescriptor(writerDesc, tableDesc protoreflect.MessageDescript
 	}
 	for i := 0; i < tableDesc.Fields().Len(); i++ {
 		tf := tableDesc.Fields().Get(i)
-		if tf.Cardinality() == protoreflect.Required && writerDesc.Fields().ByName(tf.Name()) == nil {
+		if tf.Cardinality() == protoreflect.Required && writerByName[asciiLower(string(tf.Name()))] == nil {
 			return fmt.Errorf("required destination column %q is missing from writer schema", tf.Name())
 		}
 	}
@@ -3437,7 +3490,7 @@ func validateRequiredValues(msg protoreflect.Message, tableDesc protoreflect.Mes
 	for i := 0; i < tableDesc.Fields().Len(); i++ {
 		tf := tableDesc.Fields().Get(i)
 		path := prefix + string(tf.Name())
-		wf := writerFields.ByName(tf.Name())
+		wf := fieldByNameASCIILower(writerFields, tf.Name())
 		if wf == nil || !msg.Has(wf) {
 			if tf.Cardinality() == protoreflect.Required {
 				return fmt.Errorf("required destination column %q has no value", path)
@@ -3750,20 +3803,20 @@ func lookupSequenceKeyFields(desc protoreflect.MessageDescriptor) sequenceKeyFie
 	}
 	f := desc.Fields()
 	return sequenceKeyFieldDescriptors{
-		timestamp:        f.ByName("timestamp"),
-		startTime:        f.ByName("start_time"),
-		serviceName:      f.ByName("service_name"),
-		severityNumber:   f.ByName("severity_number"),
-		logName:          f.ByName("log_name"),
-		spanName:         f.ByName("name"),
-		metricName:       f.ByName("metric_name"),
-		metricType:       f.ByName("metric_type"),
-		pointFingerprint: f.ByName("point_fingerprint"),
-		startTimeNano:    f.ByName("start_time_unix_nano"),
-		timeNano:         f.ByName("time_unix_nano"),
-		traceID:          f.ByName("trace_id"),
-		spanID:           f.ByName("span_id"),
-		insertID:         f.ByName("insert_id"),
+		timestamp:        fieldByNameASCIILower(f, "timestamp"),
+		startTime:        fieldByNameASCIILower(f, "start_time"),
+		serviceName:      fieldByNameASCIILower(f, "service_name"),
+		severityNumber:   fieldByNameASCIILower(f, "severity_number"),
+		logName:          fieldByNameASCIILower(f, "log_name"),
+		spanName:         fieldByNameASCIILower(f, "name"),
+		metricName:       fieldByNameASCIILower(f, "metric_name"),
+		metricType:       fieldByNameASCIILower(f, "metric_type"),
+		pointFingerprint: fieldByNameASCIILower(f, "point_fingerprint"),
+		startTimeNano:    fieldByNameASCIILower(f, "start_time_unix_nano"),
+		timeNano:         fieldByNameASCIILower(f, "time_unix_nano"),
+		traceID:          fieldByNameASCIILower(f, "trace_id"),
+		spanID:           fieldByNameASCIILower(f, "span_id"),
+		insertID:         fieldByNameASCIILower(f, "insert_id"),
 	}
 }
 
@@ -4408,7 +4461,7 @@ func ingestionTimestampFieldNumbers(desc protoreflect.MessageDescriptor) [3]prot
 	fields := desc.Fields()
 	var out [3]protowire.Number
 	for i, name := range [3]protoreflect.Name{"receive_time", "receive_time_unix_nano", "ingest_time"} {
-		if fd := fields.ByName(name); fd != nil {
+		if fd := fieldByNameASCIILower(fields, name); fd != nil {
 			out[i] = fd.Number()
 		}
 	}
@@ -5312,17 +5365,23 @@ func (s *Server) handleREST(w http.ResponseWriter, r *http.Request) {
 func validateRESTSchemaUpdate(existing, next []*bigqueryapi.TableFieldSchema) error {
 	nextByName := make(map[string]*bigqueryapi.TableFieldSchema, len(next))
 	for _, f := range next {
-		if f != nil {
-			nextByName[f.Name] = f
+		if f == nil {
+			continue
 		}
+		key := asciiLower(f.Name)
+		if prev, dup := nextByName[key]; dup {
+			return fmt.Errorf("duplicate column %q (case-insensitive collision with %q)", f.Name, prev.Name)
+		}
+		nextByName[key] = f
 	}
 	existingNames := make(map[string]bool, len(existing))
 	for _, oldF := range existing {
 		if oldF == nil {
 			continue
 		}
-		existingNames[oldF.Name] = true
-		newF, ok := nextByName[oldF.Name]
+		key := asciiLower(oldF.Name)
+		existingNames[key] = true
+		newF, ok := nextByName[key]
 		if !ok {
 			return fmt.Errorf("cannot remove existing column %q", oldF.Name)
 		}
@@ -5331,11 +5390,32 @@ func validateRESTSchemaUpdate(existing, next []*bigqueryapi.TableFieldSchema) er
 		}
 	}
 	for _, newF := range next {
-		if newF == nil || existingNames[newF.Name] {
+		if newF == nil || existingNames[asciiLower(newF.Name)] {
 			continue
 		}
 		if err := rejectNewRequiredFields(newF); err != nil {
 			return err
+		}
+		if err := validateRESTFieldDuplicates(newF.Fields); err != nil {
+			return fmt.Errorf("column %q: %w", newF.Name, err)
+		}
+	}
+	return nil
+}
+
+func validateRESTFieldDuplicates(fields []*bigqueryapi.TableFieldSchema) error {
+	seen := make(map[string]string, len(fields))
+	for _, f := range fields {
+		if f == nil {
+			continue
+		}
+		key := asciiLower(f.Name)
+		if prev, dup := seen[key]; dup {
+			return fmt.Errorf("duplicate column %q (case-insensitive collision with %q)", f.Name, prev)
+		}
+		seen[key] = f.Name
+		if err := validateRESTFieldDuplicates(f.Fields); err != nil {
+			return fmt.Errorf("column %q: %w", f.Name, err)
 		}
 	}
 	return nil

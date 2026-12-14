@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Startup admission and additive schema reconciliation for existing BigQuery tables with mixed-case column or nested field names, preserving existing column casing while folding names over ASCII in schema reconciliation, REST schema updates, and Storage Write descriptor validation (#296, #307).
 - Explicit Collector `v0.166.0` self-telemetry Prometheus pull-reader binding (`0.0.0.0:8888`, overriding Collector `v0.166.0`'s `localhost:8888` default) across `deploy/helm/bigquery-otel-collector` (ConfigMap, container `metrics` port, and Service `metrics` port), `example/otel-collector-config.yml`, `example/otel-collector-high-volume-logs.yaml`, and loopback host publishing (`127.0.0.1:8888:8888`) in `example/docker-compose.yml`, paired with a dedicated StatefulSet headless Service (`<release>-headless`, `clusterIP: None`) on fresh `persistentQueue.enabled: true` installs (#306).
 
 ## [0.2.0] - 2026-12-01
