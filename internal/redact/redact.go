@@ -136,8 +136,8 @@ type Config struct {
 	BlockedKeys []string
 	// BlockedValuePatterns are RE2 regular expressions. Every match inside a
 	// string attribute value, span name, span status message, span event name,
-	// or (when RedactLogBody is set) string log body is replaced by
-	// MaskReplacement.
+	// log event name, log severity text, or (when RedactLogBody is set)
+	// string log body is replaced by MaskReplacement.
 	BlockedValuePatterns []string
 	// MaskReplacement is the replacement text. Empty means
 	// DefaultMaskReplacement.
@@ -492,12 +492,12 @@ func (r *Redactor) CopySpan(dst, src ptrace.Span) {
 	r.copySpan(dst, src, nil)
 }
 
-// CopyLogRecord overwrites dst with src while redacting and depth-capping its
-// attributes and body in a single bounded pass, without calling OnRedact. When
-// r is nil or a no-op, it falls back to src.CopyTo(dst). If dst aliases src
-// (dst == src), dst is redacted and depth-capped in place; dst must not
-// otherwise overlap src. Callers typically pass a fresh dst (from AppendEmpty
-// or NewLogRecord).
+// CopyLogRecord overwrites dst with src while scrubbing event name and
+// severity text and redacting and depth-capping its attributes and body in a
+// single bounded pass, without calling OnRedact. When r is nil or a no-op, it
+// falls back to src.CopyTo(dst). If dst aliases src (dst == src), dst is
+// redacted and depth-capped in place; dst must not otherwise overlap src.
+// Callers typically pass a fresh dst (from AppendEmpty or NewLogRecord).
 func (r *Redactor) CopyLogRecord(dst, src plog.LogRecord) {
 	if r.isNoOp() {
 		if dst == src {
@@ -706,13 +706,7 @@ func (r *Redactor) walkLogs(ld plog.Logs, apply bool, c *counts) (hit bool) {
 				hit = true
 			}
 			for _, lr := range sl.LogRecords().All() {
-				if r.walkMap(lr.Attributes(), apply, c) {
-					if !apply {
-						return true
-					}
-					hit = true
-				}
-				if r.walkValueAtDepth(lr.Body(), 1, r.logBody, apply, c) {
+				if r.walkLogRecord(lr, apply, c) {
 					if !apply {
 						return true
 					}
@@ -720,6 +714,38 @@ func (r *Redactor) walkLogs(ld plog.Logs, apply bool, c *counts) (hit bool) {
 				}
 			}
 		}
+	}
+	return hit
+}
+
+func (r *Redactor) walkLogRecord(lr plog.LogRecord, apply bool, c *counts) (hit bool) {
+	if r.valuePattern != nil {
+		if out, ok := r.scrubString(lr.EventName(), apply, c); ok {
+			if !apply {
+				return true
+			}
+			lr.SetEventName(out)
+			hit = true
+		}
+		if out, ok := r.scrubString(lr.SeverityText(), apply, c); ok {
+			if !apply {
+				return true
+			}
+			lr.SetSeverityText(out)
+			hit = true
+		}
+	}
+	if r.walkMap(lr.Attributes(), apply, c) {
+		if !apply {
+			return true
+		}
+		hit = true
+	}
+	if r.walkValueAtDepth(lr.Body(), 1, r.logBody, apply, c) {
+		if !apply {
+			return true
+		}
+		hit = true
 	}
 	return hit
 }
@@ -858,8 +884,11 @@ func (r *Redactor) scrubString(s string, apply bool, c *counts) (string, bool) {
 	if r.valuePattern == nil || s == "" {
 		return "", false
 	}
+	if !r.valuePattern.MatchString(s) {
+		return "", false
+	}
 	if !apply {
-		return "", r.valuePattern.MatchString(s)
+		return "", true
 	}
 	// Literal replacement: a mask such as "$1" must not expand.
 	out := r.valuePattern.ReplaceAllLiteralString(s, r.maskText())
@@ -1076,14 +1105,17 @@ func (r *Redactor) copySpan(dst, src ptrace.Span, c *counts) {
 
 func (r *Redactor) copyLogRecord(dst, src plog.LogRecord, c *counts) {
 	if dst == src {
-		r.walkMap(dst.Attributes(), true, c)
-		r.walkValueAtDepth(dst.Body(), 1, r.logBody, true, c)
+		r.walkLogRecord(dst, true, c)
 		return
 	}
 	dst.SetTimestamp(src.Timestamp())
 	dst.SetObservedTimestamp(src.ObservedTimestamp())
 	dst.SetSeverityNumber(src.SeverityNumber())
-	dst.SetSeverityText(src.SeverityText())
+	if out, ok := r.scrubString(src.SeverityText(), true, c); ok {
+		dst.SetSeverityText(out)
+	} else {
+		dst.SetSeverityText(src.SeverityText())
+	}
 	if dst.Body().Type() != pcommon.ValueTypeEmpty {
 		pcommon.NewValueEmpty().CopyTo(dst.Body())
 	}
@@ -1093,7 +1125,11 @@ func (r *Redactor) copyLogRecord(dst, src plog.LogRecord, c *counts) {
 	dst.SetFlags(src.Flags())
 	dst.SetTraceID(src.TraceID())
 	dst.SetSpanID(src.SpanID())
-	dst.SetEventName(src.EventName())
+	if out, ok := r.scrubString(src.EventName(), true, c); ok {
+		dst.SetEventName(out)
+	} else {
+		dst.SetEventName(src.EventName())
+	}
 }
 
 func (r *Redactor) copyMetric(dst, src pmetric.Metric, c *counts) {

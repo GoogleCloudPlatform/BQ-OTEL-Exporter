@@ -417,15 +417,90 @@ var (
 )
 
 // DefaultLogNameAttributes returns the well-known log record attribute keys
-// consulted, in order, for log_name when logs.log_name_attribute is unset.
+// consulted, in order, for log_name when logs.log_name_attribute is unset or
+// absent on a record.
 func DefaultLogNameAttributes() []string {
 	return slices.Clone(logNameAttrs)
 }
 
 // DefaultInsertIDAttributes returns the well-known log record attribute keys
-// consulted, in order, for insert_id when logs.insert_id_attribute is unset.
+// consulted, in order, for insert_id when logs.insert_id_attribute is unset or
+// absent on a record.
 func DefaultInsertIDAttributes() []string {
 	return slices.Clone(insertIDAttrs)
+}
+
+// RedactionFallbackCollision describes a built-in fallback log identity
+// attribute set that overlaps with a Redactor's blocked keys.
+type RedactionFallbackCollision struct {
+	Column            string
+	ConfigField       string
+	ExplicitAttribute string
+	MatchedAttributes []string
+}
+
+// Message returns a startup warning describing the fallback collision and
+// qualifying explicit-attribute mitigation.
+func (c RedactionFallbackCollision) Message() string {
+	if c.ExplicitAttribute == "" {
+		return fmt.Sprintf(
+			"redaction.blocked_keys matches built-in fallback %s attribute(s) while %s is unset; matching records will have those attributes masked before %s resolution (configure an explicit %s populated on every record or narrow redaction.blocked_keys)",
+			c.Column, c.ConfigField, c.Column, c.ConfigField,
+		)
+	}
+	return fmt.Sprintf(
+		"redaction.blocked_keys matches built-in fallback %s attribute(s); records that omit %s (%q) will fall back to those attributes and have them masked before %s resolution (ensure every record carries %s or narrow redaction.blocked_keys)",
+		c.Column, c.ConfigField, c.ExplicitAttribute, c.Column, c.ConfigField,
+	)
+}
+
+// RedactionFallbackCollisions reports built-in fallback log identity
+// attribute sets whose keys are matched by rd.
+func RedactionFallbackCollisions(
+	rd *redact.Redactor,
+	insertIDAttr, logNameAttr string,
+) []RedactionFallbackCollision {
+	if rd == nil {
+		return nil
+	}
+	checks := []struct {
+		column       string
+		configField  string
+		explicitAttr string
+		fallbacks    []string
+	}{
+		{
+			column:       "insert_id",
+			configField:  "logs.insert_id_attribute",
+			explicitAttr: insertIDAttr,
+			fallbacks:    insertIDAttrs,
+		},
+		{
+			column:       "log_name",
+			configField:  "logs.log_name_attribute",
+			explicitAttr: logNameAttr,
+			fallbacks:    logNameAttrs,
+		},
+	}
+	var out []RedactionFallbackCollision
+	for _, check := range checks {
+		var matched []string
+		for _, attr := range check.fallbacks {
+			if rd.KeyBlocked(attr) {
+				matched = append(matched, attr)
+			}
+		}
+		if len(matched) == 0 {
+			continue
+		}
+		out = append(out, RedactionFallbackCollision{
+			Column:            check.column,
+			ConfigField:       check.configField,
+			ExplicitAttribute: check.explicitAttr,
+			MatchedAttributes: matched,
+		})
+	}
+	return out
 }
 
 // SpanRows converts a traces batch into rows, dropping records that violate
