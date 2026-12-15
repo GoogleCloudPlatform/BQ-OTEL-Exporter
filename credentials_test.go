@@ -1729,6 +1729,184 @@ func TestCredentialsEmbeddedUniverseDomainPropagationAndConflict(t *testing.T) {
 		}
 	})
 
+	t.Run("ambient_adc_and_impersonation_uppercase_googleapis_yaml_and_env_normalize_to_canonical", func(t *testing.T) {
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+
+		tokenSTS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"gdch-ambient-src-tok","token_type":"Bearer","expires_in":3600}`))
+		}))
+		t.Cleanup(tokenSTS.Close)
+
+		tokenCAPath := filepath.Join(t.TempDir(), "gdch-ambient-ca.pem")
+		tokenCAPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tokenSTS.Certificate().Raw})
+		if err := os.WriteFile(tokenCAPath, tokenCAPEM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gdchADCJSON, _ := makeTestGDCHCredentials(t, tokenSTS.URL+"/token", tokenCAPath, "")
+		adcPath := writeCredentialsFile(t, gdchADCJSON)
+
+		var gotAdminAuth atomic.Value
+		adminSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAdminAuth.Store(r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"datasetReference":{"projectId":"my-gcp-project","datasetId":"otel_telemetry"},"location":"US"}`))
+		}))
+		t.Cleanup(adminSrv.Close)
+
+		iamKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("ecdsa.GenerateKey: %v", err)
+		}
+		const iamHost = "iamcredentials.googleapis.com"
+		iamTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(11),
+			Subject:      pkix.Name{CommonName: iamHost},
+			DNSNames:     []string{iamHost},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			IsCA:         true,
+		}
+		iamCertDER, err := x509.CreateCertificate(rand.Reader, iamTmpl, iamTmpl, &iamKey.PublicKey, iamKey)
+		if err != nil {
+			t.Fatalf("CreateCertificate: %v", err)
+		}
+		iamCert, err := x509.ParseCertificate(iamCertDER)
+		if err != nil {
+			t.Fatalf("ParseCertificate: %v", err)
+		}
+		iamPool := x509.NewCertPool()
+		iamPool.AddCert(iamCert)
+		iamPool.AddCert(tokenSTS.Certificate())
+
+		var gotIAMAuth atomic.Value
+		iamSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotIAMAuth.Store(r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "application/json")
+			exp := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+			_, _ = fmt.Fprintf(w, `{"accessToken":"impersonated-canonical-tok","expireTime":%q}`, exp)
+		}))
+		iamSrv.TLS = &tls.Config{
+			Certificates: []tls.Certificate{{
+				Certificate: [][]byte{iamCertDER},
+				PrivateKey:  iamKey,
+			}},
+		}
+		iamSrv.StartTLS()
+		t.Cleanup(iamSrv.Close)
+
+		origDefaultTransport := http.DefaultTransport
+		clonedTransport := origDefaultTransport.(*http.Transport).Clone()
+		clonedTransport.Proxy = nil
+		clonedTransport.TLSClientConfig = &tls.Config{RootCAs: iamPool}
+		baseDialer := &net.Dialer{Timeout: 5 * time.Second}
+		clonedTransport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr == iamHost+":443" {
+				return baseDialer.DialContext(ctx, network, iamSrv.Listener.Addr().String())
+			}
+			return baseDialer.DialContext(ctx, network, addr)
+		}
+		http.DefaultTransport = clonedTransport
+		t.Cleanup(func() {
+			clonedTransport.CloseIdleConnections()
+			http.DefaultTransport = origDefaultTransport
+		})
+
+		for _, tc := range []struct {
+			name        string
+			yamlUD      string
+			envUD       string
+			impersonate string
+			wantToken   string
+		}{
+			{
+				name:      "ambient_adc_uppercase_env",
+				yamlUD:    "",
+				envUD:     "GOOGLEAPIS.COM",
+				wantToken: "Bearer gdch-ambient-src-tok",
+			},
+			{
+				name:      "ambient_adc_uppercase_yaml",
+				yamlUD:    "GOOGLEAPIS.COM",
+				envUD:     "",
+				wantToken: "Bearer gdch-ambient-src-tok",
+			},
+			{
+				name:        "impersonation_uppercase_env",
+				yamlUD:      "",
+				envUD:       "GOOGLEAPIS.COM",
+				impersonate: "target-sa@my-gcp-project.iam.gserviceaccount.com",
+				wantToken:   "Bearer impersonated-canonical-tok",
+			},
+			{
+				name:        "impersonation_uppercase_yaml",
+				yamlUD:      "GOOGLEAPIS.COM",
+				envUD:       "",
+				impersonate: "target-sa@my-gcp-project.iam.gserviceaccount.com",
+				wantToken:   "Bearer impersonated-canonical-tok",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+				t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.envUD)
+				gotAdminAuth.Store("")
+				gotIAMAuth.Store("")
+
+				cfg := validConfig()
+				cfg.Credentials.UniverseDomain = tc.yamlUD
+				cfg.Credentials.STSAudience = testSTSAudience
+				cfg.Credentials.ImpersonateServiceAccount = tc.impersonate
+				cfg.Endpoint.AdminURL = adminSrv.URL
+
+				e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+				e.lifetimeCtx, e.lifetimeCancel = context.WithCancel(context.Background())
+				t.Cleanup(func() {
+					e.lifetimeCancel()
+					for i := len(e.authCleanup) - 1; i >= 0; i-- {
+						e.authCleanup[i]()
+					}
+				})
+
+				writerOpts, err := e.writerClientOptions(context.Background())
+				if err != nil {
+					t.Fatalf("writerClientOptions() error = %v", err)
+				}
+				if got, ok := findUniverseDomainOption(writerOpts); !ok || got != "googleapis.com" {
+					t.Fatalf("writerClientOptions() universe_domain = (%q, %v), want (\"googleapis.com\", true)", got, ok)
+				}
+
+				metaOpts, err := e.metadataClientOptions(context.Background())
+				if err != nil {
+					t.Fatalf("metadataClientOptions() error = %v", err)
+				}
+				if got, ok := findUniverseDomainOption(metaOpts); !ok || got != "googleapis.com" {
+					t.Fatalf("metadataClientOptions() universe_domain = (%q, %v), want (\"googleapis.com\", true)", got, ok)
+				}
+
+				admin, err := newDestinationAdmin(context.Background(), cfg.Project, cfg.Dataset, metaOpts...)
+				if err != nil {
+					t.Fatalf("newDestinationAdmin() error = %v", err)
+				}
+				t.Cleanup(func() { _ = admin.Close() })
+
+				if _, err := admin.DatasetMetadata(context.Background()); err != nil {
+					t.Fatalf("DatasetMetadata() failed under yaml=%q env=%q: %v", tc.yamlUD, tc.envUD, err)
+				}
+				if authHdr, _ := gotAdminAuth.Load().(string); authHdr != tc.wantToken {
+					t.Errorf("BigQuery Authorization = %q, want %q", authHdr, tc.wantToken)
+				}
+				if tc.impersonate != "" {
+					if iamHdr, _ := gotIAMAuth.Load().(string); iamHdr != "Bearer gdch-ambient-src-tok" {
+						t.Errorf("IAM Authorization = %q, want %q", iamHdr, "Bearer gdch-ambient-src-tok")
+					}
+				}
+			})
+		}
+	})
+
 	t.Run("matching YAML and embedded universe_domain still fails closed when GOOGLE_CLOUD_UNIVERSE_DOMAIN differs", func(t *testing.T) {
 		var stsCalls atomic.Int32
 		stsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

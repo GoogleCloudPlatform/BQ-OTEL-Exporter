@@ -20765,6 +20765,13 @@ func collectCollectorCredentialSecrets(creds bigqueryexporter.CredentialsConfig,
 		}
 		switch v := val.(type) {
 		case map[string]any:
+			if typ, _ := v["type"].(string); typ == "gdch_service_account" {
+				proj, _ := v["project"].(string)
+				saName, _ := v["name"].(string)
+				if proj != "" && saName != "" {
+					addLiteral(fmt.Sprintf("system:serviceaccount:%s:%s", proj, saName))
+				}
+			}
 			nestedForce := forceSecret || key == "credential_source" || key == "headers" || key == "format"
 			for k, child := range v {
 				inspectJSONValue(strings.ToLower(strings.TrimSpace(k)), child, nestedForce, depth+1)
@@ -20789,7 +20796,7 @@ func collectCollectorCredentialSecrets(creds bigqueryexporter.CredentialsConfig,
 			case "private_key", "private_key_id", "client_email", "client_id",
 				"client_secret", "refresh_token", "access_token", "id_token",
 				"audience", "subject_token_type", "service_account_impersonation_url",
-				"ca_cert_path", "service_identity_name", "token":
+				"ca_cert_path", "name", "service_identity_name", "token":
 				addLiteral(v)
 			default:
 				if forceSecret {
@@ -20812,7 +20819,7 @@ func collectCollectorCredentialSecrets(creds bigqueryexporter.CredentialsConfig,
 			return
 		}
 		if allowDiskRead && !strings.ContainsAny(trimmed, "\"\n\r") {
-			if info, err := os.Stat(trimmed); err == nil && !info.IsDir() && info.Size() > 0 && info.Size() <= 256*1024 {
+			if info, err := os.Stat(trimmed); err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= 256*1024 {
 				if data, readErr := os.ReadFile(trimmed); readErr == nil {
 					var doc map[string]any
 					if err := json.Unmarshal(data, &doc); err == nil {
@@ -20837,6 +20844,9 @@ func collectCollectorCredentialSecrets(creds bigqueryexporter.CredentialsConfig,
 	}
 	if creds.QuotaProject != "" {
 		addLiteral(creds.QuotaProject)
+	}
+	if creds.STSAudience != "" {
+		addLiteral(creds.STSAudience)
 	}
 	for _, del := range creds.ImpersonateDelegates {
 		if del != "" {

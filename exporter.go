@@ -535,7 +535,7 @@ func validateGDCHCACertPath(path string) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("gdch_service_account ca_cert_path must not be empty")
 	}
-	pemBytes, err := os.ReadFile(path)
+	pemBytes, err := readBoundedRegularFile(path, maxCredentialsFileBytes)
 	if err != nil {
 		return fmt.Errorf("gdch_service_account ca_cert_path: failed to read certificate: %w", err)
 	}

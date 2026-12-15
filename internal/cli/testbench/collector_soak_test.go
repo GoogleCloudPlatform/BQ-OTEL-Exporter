@@ -13300,6 +13300,120 @@ func TestCollectorCredentialsValidationRedactsSecretsAndRecursiveEnv(t *testing.
 			t.Fatalf("unclosed nested fallback error = %v, want unclosed error", err)
 		}
 	})
+
+	t.Run("GDCHServiceAccountIdentityAndKeyFieldsRedacted", func(t *testing.T) {
+		for _, nameCase := range []struct {
+			label  string
+			saName string
+		}{
+			{label: "long_name", saName: "gdch-secret-sa-identity-998"},
+			{label: "short_name", saName: "sa1"},
+		} {
+			t.Run(nameCase.label, func(t *testing.T) {
+				const (
+					proj        = "gdch-proj-998"
+					privKeyID   = "gdch-priv-key-id-998"
+					privKeyBody = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgGDCHSECRETKEY998\n-----END PRIVATE KEY-----\n"
+					caPath      = "/etc/gdch/secret-ca-bundle-998.pem"
+					tokenURI    = "https://sts.gdch-secret-998.internal/v1/token"
+					stsAud      = "https://bigquery.gdch-secret-aud-998.internal"
+				)
+				synthIdentity := fmt.Sprintf("system:serviceaccount:%s:%s", proj, nameCase.saName)
+				rawMap := map[string]string{
+					"type":           "gdch_service_account",
+					"format_version": "1",
+					"project":        proj,
+					"name":           nameCase.saName,
+					"private_key_id": privKeyID,
+					"private_key":    privKeyBody,
+					"ca_cert_path":   caPath,
+					"token_uri":      tokenURI,
+				}
+				rawBytes, err := json.Marshal(rawMap)
+				if err != nil {
+					t.Fatalf("json.Marshal: %v", err)
+				}
+				gdchJSON := string(rawBytes)
+				gdchFile := filepath.Join(t.TempDir(), "gdch-secret-file-998.json")
+				if err := os.WriteFile(gdchFile, rawBytes, 0o600); err != nil {
+					t.Fatalf("os.WriteFile: %v", err)
+				}
+
+				diagInput := strings.Join([]string{
+					`exporter startup failed for type=gdch_service_account:`,
+					`identity=` + synthIdentity + ` sa_name=` + nameCase.saName,
+					`key_id=` + privKeyID + ` ca=` + caPath,
+					`sts_endpoint=` + tokenURI + ` sts_aud=` + stsAud,
+					`pem=` + privKeyBody,
+					`after_diagnostic_marker_ok`,
+				}, "\n")
+
+				forbidden := []string{
+					synthIdentity,
+					privKeyID,
+					"GDCHSECRETKEY998",
+					caPath,
+					"secret-ca-bundle-998",
+					tokenURI,
+					"gdch-secret-998.internal",
+					stsAud,
+					"gdch-secret-aud-998",
+				}
+				if len(nameCase.saName) >= 4 {
+					forbidden = append(forbidden, nameCase.saName)
+				}
+
+				for _, src := range []struct {
+					name  string
+					creds bigqueryexporter.CredentialsConfig
+				}{
+					{
+						name: "inline_json",
+						creds: bigqueryexporter.CredentialsConfig{
+							JSON:        configopaque.String(gdchJSON),
+							STSAudience: stsAud,
+						},
+					},
+					{
+						name: "credentials_file",
+						creds: bigqueryexporter.CredentialsConfig{
+							File:        gdchFile,
+							STSAudience: stsAud,
+						},
+					},
+				} {
+					t.Run(src.name, func(t *testing.T) {
+						prepared := collectCollectorCredentialSecrets(src.creds)
+						direct := sanitizeCollectorDiagnosticsWithExporterID(diagInput, prepared, nil)
+						for _, sec := range forbidden {
+							if strings.Contains(direct, sec) {
+								t.Fatalf("direct sanitize leaked %q:\n%s", sec, direct)
+							}
+						}
+						if !strings.Contains(direct, "gdch_service_account") || !strings.Contains(direct, "after_diagnostic_marker_ok") {
+							t.Fatalf("direct sanitize over-redacted non-secret context:\n%s", direct)
+						}
+
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(src.creds)
+						for i := 0; i < len(diagInput); i += 13 {
+							end := min(len(diagInput), i+13)
+							_, _ = buf.Write([]byte(diagInput[i:end]))
+						}
+						streamed := buf.String()
+						for _, sec := range forbidden {
+							if strings.Contains(streamed, sec) {
+								t.Fatalf("streamed boundedDiagBuffer leaked %q:\n%s", sec, streamed)
+							}
+						}
+						if !strings.Contains(streamed, "gdch_service_account") || !strings.Contains(streamed, "after_diagnostic_marker_ok") {
+							t.Fatalf("streamed boundedDiagBuffer over-redacted non-secret context:\n%s", streamed)
+						}
+					})
+				}
+			})
+		}
+	})
 }
 
 func TestCollectorStrictModeDropPlusReplayFailsLossless(t *testing.T) {

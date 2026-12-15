@@ -10,7 +10,9 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -19,12 +21,14 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -8579,6 +8583,545 @@ func TestLiveRESTGDCHAndSTSAudience(t *testing.T) {
 					}
 				}
 			})
+		}
+	})
+
+	t.Run("AmbientADCAndImpersonationForwardSTSAudience", func(t *testing.T) {
+		var gotAdminAuth atomic.Value
+		adminSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAdminAuth.Store(r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"datasetReference":{"projectId":"gdch-test-proj","datasetId":"otel_ds"},"location":"US"}`))
+		}))
+		t.Cleanup(adminSrv.Close)
+
+		gdchPayload := makeGDCHJSON(sovereignUniverse)
+		gdchADCFile := filepath.Join(t.TempDir(), "gdch-ambient-adc.json")
+		if err := os.WriteFile(gdchADCFile, []byte(gdchPayload), 0o600); err != nil {
+			t.Fatalf("write gdchADCFile: %v", err)
+		}
+
+		t.Run("ambient_adc_forwards_sts_audience", func(t *testing.T) {
+			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", gdchADCFile)
+			stsCalls.Store(0)
+			stsMu.Lock()
+			gotAudience, gotJWT = "", ""
+			stsMu.Unlock()
+			gotAdminAuth.Store("")
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			opts, closeOpts, optErr := buildLiveRESTClientOptions(ctx, RunnerConfig{Mode: ModeLive}, adminSrv.URL, &bigqueryexporter.CredentialsConfig{
+				UniverseDomain: sovereignUniverse,
+				STSAudience:    stsAudience,
+			})
+			if optErr != nil {
+				t.Fatalf("buildLiveRESTClientOptions(ambient): %v", optErr)
+			}
+			defer closeOpts()
+
+			exists, dsErr := datasetExists(ctx, "gdch-test-proj", "otel_ds", opts...)
+			if dsErr != nil {
+				t.Fatalf("datasetExists(ambient) failed: %v", dsErr)
+			}
+			if !exists {
+				t.Fatal("datasetExists(ambient) = false, want true")
+			}
+			if stsCalls.Load() == 0 {
+				t.Fatal("expected GDCH STS exchange for ambient ADC, got 0 calls")
+			}
+			stsMu.Lock()
+			aud := gotAudience
+			stsMu.Unlock()
+			if aud != stsAudience {
+				t.Errorf("ambient ADC STS audience = %q, want %q", aud, stsAudience)
+			}
+			if authHdr, _ := gotAdminAuth.Load().(string); authHdr != "Bearer "+issuedToken {
+				t.Errorf("ambient ADC BigQuery Authorization = %q, want %q", authHdr, "Bearer "+issuedToken)
+			}
+
+			// Without STSAudience, ambient GDCH ADC must fail closed when queried.
+			optsNoAud, closeNoAud, noAudErr := buildLiveRESTClientOptions(ctx, RunnerConfig{Mode: ModeLive}, adminSrv.URL, &bigqueryexporter.CredentialsConfig{
+				UniverseDomain: sovereignUniverse,
+			})
+			if noAudErr != nil {
+				t.Fatalf("buildLiveRESTClientOptions(ambient without audience): %v", noAudErr)
+			}
+			defer closeNoAud()
+			if _, err := datasetExists(ctx, "gdch-test-proj", "otel_ds", optsNoAud...); err == nil {
+				t.Fatal("expected datasetExists(ambient without STSAudience) to fail, got nil")
+			}
+		})
+
+		t.Run("impersonation_source_forwards_sts_audience", func(t *testing.T) {
+			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", gdchADCFile)
+
+			iamKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			if err != nil {
+				t.Fatalf("ecdsa.GenerateKey: %v", err)
+			}
+			iamHost := "iamcredentials." + sovereignUniverse
+			iamTmpl := &x509.Certificate{
+				SerialNumber: big.NewInt(19),
+				Subject:      pkix.Name{CommonName: iamHost},
+				DNSNames:     []string{iamHost},
+				NotBefore:    time.Now().Add(-time.Hour),
+				NotAfter:     time.Now().Add(time.Hour),
+				KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+				ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+				IsCA:         true,
+			}
+			iamCertDER, err := x509.CreateCertificate(rand.Reader, iamTmpl, iamTmpl, &iamKey.PublicKey, iamKey)
+			if err != nil {
+				t.Fatalf("CreateCertificate: %v", err)
+			}
+			iamCert, err := x509.ParseCertificate(iamCertDER)
+			if err != nil {
+				t.Fatalf("ParseCertificate: %v", err)
+			}
+			iamPool := x509.NewCertPool()
+			iamPool.AddCert(iamCert)
+			iamPool.AddCert(stsSrv.Certificate())
+
+			var (
+				gotIAMAuth atomic.Value
+				gotIAMPath atomic.Value
+				gotIAMBody atomic.Value
+			)
+			iamSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotIAMAuth.Store(r.Header.Get("Authorization"))
+				gotIAMPath.Store(r.URL.Path)
+				rawBody, _ := io.ReadAll(r.Body)
+				gotIAMBody.Store(string(rawBody))
+				w.Header().Set("Content-Type", "application/json")
+				exp := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+				_, _ = fmt.Fprintf(w, `{"accessToken":"testbench-impersonated-bq-tok","expireTime":%q}`, exp)
+			}))
+			iamSrv.TLS = &tls.Config{
+				Certificates: []tls.Certificate{{
+					Certificate: [][]byte{iamCertDER},
+					PrivateKey:  iamKey,
+				}},
+			}
+			iamSrv.StartTLS()
+			t.Cleanup(iamSrv.Close)
+
+			origDefaultTransport := http.DefaultTransport
+			clonedTransport := origDefaultTransport.(*http.Transport).Clone()
+			clonedTransport.Proxy = nil
+			clonedTransport.TLSClientConfig = &tls.Config{RootCAs: iamPool}
+			baseDialer := &net.Dialer{Timeout: 5 * time.Second}
+			clonedTransport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if addr == iamHost+":443" {
+					return baseDialer.DialContext(ctx, network, iamSrv.Listener.Addr().String())
+				}
+				return baseDialer.DialContext(ctx, network, addr)
+			}
+			http.DefaultTransport = clonedTransport
+			t.Cleanup(func() {
+				clonedTransport.CloseIdleConnections()
+				http.DefaultTransport = origDefaultTransport
+			})
+
+			stsCalls.Store(0)
+			stsMu.Lock()
+			gotAudience, gotJWT = "", ""
+			stsMu.Unlock()
+			gotAdminAuth.Store("")
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			const targetSA = "target-sa@gdch-test-proj.iam.gserviceaccount.com"
+			const delegateSA = "delegate-sa@gdch-test-proj.iam.gserviceaccount.com"
+			opts, closeOpts, optErr := buildLiveRESTClientOptions(ctx, RunnerConfig{Mode: ModeLive}, adminSrv.URL, &bigqueryexporter.CredentialsConfig{
+				ImpersonateServiceAccount: targetSA,
+				ImpersonateDelegates:      []string{delegateSA},
+				UniverseDomain:            sovereignUniverse,
+				STSAudience:               stsAudience,
+			})
+			if optErr != nil {
+				t.Fatalf("buildLiveRESTClientOptions(impersonate): %v", optErr)
+			}
+			defer closeOpts()
+
+			exists, dsErr := datasetExists(ctx, "gdch-test-proj", "otel_ds", opts...)
+			if dsErr != nil {
+				t.Fatalf("datasetExists(impersonate) failed: %v", dsErr)
+			}
+			if !exists {
+				t.Fatal("datasetExists(impersonate) = false, want true")
+			}
+			if stsCalls.Load() == 0 {
+				t.Fatal("expected GDCH source STS exchange for impersonation, got 0 calls")
+			}
+			stsMu.Lock()
+			aud := gotAudience
+			stsMu.Unlock()
+			if aud != stsAudience {
+				t.Errorf("impersonation source STS audience = %q, want %q", aud, stsAudience)
+			}
+			if iamHdr, _ := gotIAMAuth.Load().(string); iamHdr != "Bearer "+issuedToken {
+				t.Errorf("IAM generateAccessToken Authorization = %q, want %q", iamHdr, "Bearer "+issuedToken)
+			}
+			if iamPath, _ := gotIAMPath.Load().(string); !strings.Contains(iamPath, targetSA+":generateAccessToken") {
+				t.Errorf("IAM path = %q, expected %s:generateAccessToken", iamPath, targetSA)
+			}
+			if iamBody, _ := gotIAMBody.Load().(string); !strings.Contains(iamBody, delegateSA) {
+				t.Errorf("IAM request body = %q, expected delegate %q", iamBody, delegateSA)
+			}
+			if authHdr, _ := gotAdminAuth.Load().(string); authHdr != "Bearer testbench-impersonated-bq-tok" {
+				t.Errorf("BigQuery REST Authorization = %q, want %q", authHdr, "Bearer testbench-impersonated-bq-tok")
+			}
+
+			// Without STSAudience, GDCH source impersonation must fail closed during
+			// source HTTP client creation (when lazyCredentials loads the GDCH key)
+			// without leaking key material or file paths.
+			_, closeNoAud, noAudErr := buildLiveRESTClientOptions(ctx, RunnerConfig{Mode: ModeLive}, adminSrv.URL, &bigqueryexporter.CredentialsConfig{
+				ImpersonateServiceAccount: targetSA,
+				UniverseDomain:            sovereignUniverse,
+			})
+			if closeNoAud != nil {
+				defer closeNoAud()
+			}
+			if noAudErr == nil {
+				t.Fatal("expected buildLiveRESTClientOptions(impersonate without STSAudience) to fail, got nil")
+			}
+			if !strings.Contains(noAudErr.Error(), "loading credentials.impersonate_service_account:") {
+				t.Errorf("impersonate without STSAudience error = %q, expected prefix %q", noAudErr.Error(), "loading credentials.impersonate_service_account:")
+			}
+			if strings.Contains(noAudErr.Error(), gdchADCFile) || strings.Contains(noAudErr.Error(), "BEGIN PRIVATE KEY") {
+				t.Errorf("impersonate without STSAudience error leaked path or key: %q", noAudErr.Error())
+			}
+		})
+	})
+
+	t.Run("UniverseDomainResolutionNormalizationAndConflicts", func(t *testing.T) {
+		var gotAdminAuth atomic.Value
+		adminSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAdminAuth.Store(r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"datasetReference":{"projectId":"gdch-test-proj","datasetId":"otel_ds"},"location":"US"}`))
+		}))
+		t.Cleanup(adminSrv.Close)
+
+		gdchOmittedUD := makeGDCHJSON("")
+		gdchOmittedFile := filepath.Join(t.TempDir(), "gdch-omitted-ud.json")
+		if err := os.WriteFile(gdchOmittedFile, []byte(gdchOmittedUD), 0o600); err != nil {
+			t.Fatalf("write gdchOmittedFile: %v", err)
+		}
+
+		gdchSovereignUD := makeGDCHJSON(sovereignUniverse)
+		gdchSovereignFile := filepath.Join(t.TempDir(), "gdch-sovereign-ud.json")
+		if err := os.WriteFile(gdchSovereignFile, []byte(gdchSovereignUD), 0o600); err != nil {
+			t.Fatalf("write gdchSovereignFile: %v", err)
+		}
+
+		makeCreds := func(source, filePath, jsonPayload, yamlUD string) *bigqueryexporter.CredentialsConfig {
+			if source == "file" {
+				return &bigqueryexporter.CredentialsConfig{
+					File:           filePath,
+					STSAudience:    stsAudience,
+					UniverseDomain: yamlUD,
+				}
+			}
+			return &bigqueryexporter.CredentialsConfig{
+				JSON:           configopaque.String(jsonPayload),
+				STSAudience:    stsAudience,
+				UniverseDomain: yamlUD,
+			}
+		}
+
+		// (a) Omitted-universe GDCH key must fail closed against sovereign YAML or env, never silently falling back to googleapis.com.
+		t.Run("omitted_universe_sovereign_conflict_fails_closed", func(t *testing.T) {
+			for _, source := range []string{"file", "json"} {
+				for _, tc := range []struct {
+					name   string
+					yamlUD string
+					envUD  string
+				}{
+					{name: "sovereign_yaml", yamlUD: sovereignUniverse, envUD: ""},
+					{name: "sovereign_env", yamlUD: "", envUD: sovereignUniverse},
+					{name: "matching_default_yaml_cannot_mask_sovereign_env", yamlUD: "googleapis.com", envUD: sovereignUniverse},
+				} {
+					t.Run(source+"_"+tc.name, func(t *testing.T) {
+						t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.envUD)
+						stsCalls.Store(0)
+						_, _, gotErr := buildLiveRESTClientOptions(
+							context.Background(),
+							RunnerConfig{Mode: ModeLive},
+							adminSrv.URL,
+							makeCreds(source, gdchOmittedFile, gdchOmittedUD, tc.yamlUD),
+						)
+						if gotErr == nil || !strings.Contains(gotErr.Error(), "universe_domain conflict") {
+							t.Fatalf("buildLiveRESTClientOptions(%s/%s) error = %v, want 'universe_domain conflict'", source, tc.name, gotErr)
+						}
+						if stsCalls.Load() != 0 {
+							t.Fatalf("expected 0 STS calls on universe conflict, got %d", stsCalls.Load())
+						}
+					})
+				}
+			}
+		})
+
+		// (b) Mixed-case normalization across GOOGLEAPIS.COM (env and YAML) and embedded sovereign universe_domain.
+		t.Run("mixed_case_normalization", func(t *testing.T) {
+			for _, source := range []string{"file", "json"} {
+				for _, tc := range []struct {
+					name        string
+					filePath    string
+					jsonPayload string
+					yamlUD      string
+					envUD       string
+					wantUD      string
+				}{
+					{
+						name:        "uppercase_env_googleapis",
+						filePath:    gdchOmittedFile,
+						jsonPayload: gdchOmittedUD,
+						yamlUD:      "",
+						envUD:       "GOOGLEAPIS.COM",
+						wantUD:      "googleapis.com",
+					},
+					{
+						name:        "uppercase_yaml_googleapis",
+						filePath:    gdchOmittedFile,
+						jsonPayload: gdchOmittedUD,
+						yamlUD:      "GOOGLEAPIS.COM",
+						envUD:       "",
+						wantUD:      "googleapis.com",
+					},
+					{
+						name:        "uppercase_yaml_matching_embedded_sovereign",
+						filePath:    gdchSovereignFile,
+						jsonPayload: gdchSovereignUD,
+						yamlUD:      strings.ToUpper(sovereignUniverse),
+						envUD:       "",
+						wantUD:      sovereignUniverse,
+					},
+				} {
+					t.Run(source+"_"+tc.name, func(t *testing.T) {
+						t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.envUD)
+						gotAdminAuth.Store("")
+
+						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+						defer cancel()
+
+						opts, closeOpts, optErr := buildLiveRESTClientOptions(
+							ctx,
+							RunnerConfig{Mode: ModeLive},
+							adminSrv.URL,
+							makeCreds(source, tc.filePath, tc.jsonPayload, tc.yamlUD),
+						)
+						if optErr != nil {
+							t.Fatalf("buildLiveRESTClientOptions: %v", optErr)
+						}
+						defer closeOpts()
+
+						if gotUD := extractUniverseDomain(ctx, opts); gotUD != tc.wantUD {
+							t.Fatalf("extractUniverseDomain = %q, want %q", gotUD, tc.wantUD)
+						}
+						exists, dsErr := datasetExists(ctx, "gdch-test-proj", "otel_ds", opts...)
+						if dsErr != nil || !exists {
+							t.Fatalf("datasetExists = (%v, %v), want (true, nil)", exists, dsErr)
+						}
+						if authHdr, _ := gotAdminAuth.Load().(string); authHdr != "Bearer "+issuedToken {
+							t.Errorf("BigQuery REST Authorization = %q, want %q", authHdr, "Bearer "+issuedToken)
+						}
+					})
+				}
+			}
+		})
+
+		// (c) GOOGLE_CLOUD_UNIVERSE_DOMAIN vs embedded universe_domain conflict fails closed even when YAML matches embedded.
+		t.Run("env_vs_embedded_universe_conflict", func(t *testing.T) {
+			for _, source := range []string{"file", "json"} {
+				for _, yamlUD := range []string{"", sovereignUniverse} {
+					label := "empty_yaml"
+					if yamlUD != "" {
+						label = "matching_yaml"
+					}
+					t.Run(source+"_"+label, func(t *testing.T) {
+						t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "other-sovereign.goog")
+						stsCalls.Store(0)
+						_, _, gotErr := buildLiveRESTClientOptions(
+							context.Background(),
+							RunnerConfig{Mode: ModeLive},
+							adminSrv.URL,
+							makeCreds(source, gdchSovereignFile, gdchSovereignUD, yamlUD),
+						)
+						if gotErr == nil || !strings.Contains(gotErr.Error(), "GOOGLE_CLOUD_UNIVERSE_DOMAIN conflicts with embedded universe_domain") {
+							t.Fatalf("error = %v, want 'GOOGLE_CLOUD_UNIVERSE_DOMAIN conflicts with embedded universe_domain'", gotErr)
+						}
+						if stsCalls.Load() != 0 {
+							t.Fatalf("expected 0 STS calls on env conflict, got %d", stsCalls.Load())
+						}
+					})
+				}
+			}
+		})
+
+		// (d) Invalid universe_domain values across YAML, environment, and embedded credential JSON are rejected without leaking values.
+		t.Run("invalid_universe_domain_values_rejected", func(t *testing.T) {
+			badEmbeddedJSON := makeGDCHJSON("https://SECRET_EMBEDDED_UNIVERSE.invalid/path")
+			badEmbeddedFile := filepath.Join(t.TempDir(), "gdch-bad-embedded.json")
+			if err := os.WriteFile(badEmbeddedFile, []byte(badEmbeddedJSON), 0o600); err != nil {
+				t.Fatalf("write badEmbeddedFile: %v", err)
+			}
+
+			for _, badYAML := range []string{
+				"https://SECRET_YAML_UNIVERSE.invalid",
+				".SECRET_YAML_UNIVERSE.invalid",
+				"SECRET_YAML_UNIVERSE.invalid.",
+				"SECRET_YAML_UNIVERSE..invalid",
+				" SECRET_YAML_UNIVERSE.invalid ",
+				"SECRET_YAML_UNIVERSE.invalid:443",
+			} {
+				t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+				_, _, gotErr := buildLiveRESTClientOptions(
+					context.Background(),
+					RunnerConfig{Mode: ModeLive},
+					"",
+					&bigqueryexporter.CredentialsConfig{UniverseDomain: badYAML},
+				)
+				if gotErr == nil || !strings.Contains(gotErr.Error(), "invalid credentials.universe_domain") {
+					t.Fatalf("badYAML %q: error = %v, want 'invalid credentials.universe_domain'", badYAML, gotErr)
+				}
+				if strings.Contains(gotErr.Error(), "SECRET_YAML_UNIVERSE") {
+					t.Fatalf("error %q leaked invalid YAML universe value", gotErr.Error())
+				}
+			}
+
+			t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "https://SECRET_ENV_UNIVERSE.invalid")
+			_, _, envErr := buildLiveRESTClientOptions(
+				context.Background(),
+				RunnerConfig{Mode: ModeLive},
+				"",
+				&bigqueryexporter.CredentialsConfig{},
+			)
+			if envErr == nil || !strings.Contains(envErr.Error(), "invalid GOOGLE_CLOUD_UNIVERSE_DOMAIN") {
+				t.Fatalf("envErr = %v, want 'invalid GOOGLE_CLOUD_UNIVERSE_DOMAIN'", envErr)
+			}
+			if strings.Contains(envErr.Error(), "SECRET_ENV_UNIVERSE") {
+				t.Fatalf("error %q leaked invalid env universe value", envErr.Error())
+			}
+
+			t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+			for _, src := range []struct {
+				name  string
+				creds *bigqueryexporter.CredentialsConfig
+			}{
+				{
+					name:  "file",
+					creds: &bigqueryexporter.CredentialsConfig{File: badEmbeddedFile, STSAudience: stsAudience},
+				},
+				{
+					name:  "json",
+					creds: &bigqueryexporter.CredentialsConfig{JSON: configopaque.String(badEmbeddedJSON), STSAudience: stsAudience},
+				},
+			} {
+				_, _, embErr := buildLiveRESTClientOptions(context.Background(), RunnerConfig{Mode: ModeLive}, "", src.creds)
+				if embErr == nil || !strings.Contains(embErr.Error(), "invalid embedded universe_domain") {
+					t.Fatalf("%s embErr = %v, want 'invalid embedded universe_domain'", src.name, embErr)
+				}
+				if strings.Contains(embErr.Error(), "SECRET_EMBEDDED_UNIVERSE") || strings.Contains(embErr.Error(), badEmbeddedFile) {
+					t.Fatalf("%s error %q leaked embedded secret or path", src.name, embErr.Error())
+				}
+			}
+		})
+	})
+
+	t.Run("NonRegularAndOversizedCACertAndCredentialsFilesRejectedCleanly", func(t *testing.T) {
+		hugeCAPath := filepath.Join(t.TempDir(), "secret-huge-ca.pem")
+		if err := os.WriteFile(hugeCAPath, bytes.Repeat([]byte("A"), maxLiveRESTCredentialFileBytes+1), 0o600); err != nil {
+			t.Fatalf("write hugeCAPath: %v", err)
+		}
+		hugeCAJSON, err := json.Marshal(map[string]any{
+			"type":           "gdch_service_account",
+			"format_version": "1",
+			"project":        "gdch-test-proj",
+			"name":           "otel-soak-sa",
+			"private_key_id": "gdch-key-id-huge-ca",
+			"private_key":    keyPEM,
+			"token_uri":      stsSrv.URL + "/v1/token",
+			"ca_cert_path":   hugeCAPath,
+		})
+		if err != nil {
+			t.Fatalf("json.Marshal(hugeCAJSON): %v", err)
+		}
+		_, _, gotErr := buildLiveRESTClientOptions(context.Background(), RunnerConfig{Mode: ModeLive}, "", &bigqueryexporter.CredentialsConfig{
+			JSON:        configopaque.String(hugeCAJSON),
+			STSAudience: stsAudience,
+		})
+		if gotErr == nil || !strings.Contains(gotErr.Error(), "invalid or rejected credentials") {
+			t.Fatalf("oversized ca_cert_path error = %v, want 'invalid or rejected credentials'", gotErr)
+		}
+		if strings.Contains(gotErr.Error(), "secret-huge-ca") {
+			t.Fatalf("oversized ca_cert_path error %q leaked file path", gotErr.Error())
+		}
+
+		hugeCredPath := filepath.Join(t.TempDir(), "secret-huge-cred.json")
+		if err := os.WriteFile(hugeCredPath, bytes.Repeat([]byte("B"), maxLiveRESTCredentialFileBytes+1), 0o600); err != nil {
+			t.Fatalf("write hugeCredPath: %v", err)
+		}
+		_, _, gotCredErr := buildLiveRESTClientOptions(context.Background(), RunnerConfig{Mode: ModeLive}, "", &bigqueryexporter.CredentialsConfig{
+			File: hugeCredPath,
+		})
+		if gotCredErr == nil || !strings.Contains(gotCredErr.Error(), "reading credentials.file: file exceeds maximum size") {
+			t.Fatalf("oversized credentials.file error = %v, want 'reading credentials.file: file exceeds maximum size'", gotCredErr)
+		}
+		if strings.Contains(gotCredErr.Error(), "secret-huge-cred") {
+			t.Fatalf("oversized credentials.file error %q leaked file path", gotCredErr.Error())
+		}
+
+		mkfifoBin, lookErr := exec.LookPath("mkfifo")
+		if lookErr != nil {
+			t.Skipf("mkfifo unavailable: %v", lookErr)
+		}
+		fifoCAPath := filepath.Join(t.TempDir(), "secret-fifo-ca.pem")
+		if err := exec.Command(mkfifoBin, fifoCAPath).Run(); err != nil {
+			t.Fatalf("mkfifo(%s): %v", fifoCAPath, err)
+		}
+		fifoCAJSON, err := json.Marshal(map[string]any{
+			"type":           "gdch_service_account",
+			"format_version": "1",
+			"project":        "gdch-test-proj",
+			"name":           "otel-soak-sa",
+			"private_key_id": "gdch-key-id-fifo-ca",
+			"private_key":    keyPEM,
+			"token_uri":      stsSrv.URL + "/v1/token",
+			"ca_cert_path":   fifoCAPath,
+		})
+		if err != nil {
+			t.Fatalf("json.Marshal(fifoCAJSON): %v", err)
+		}
+
+		done := make(chan error, 2)
+		go func() {
+			_, _, e1 := buildLiveRESTClientOptions(context.Background(), RunnerConfig{Mode: ModeLive}, "", &bigqueryexporter.CredentialsConfig{
+				JSON:        configopaque.String(fifoCAJSON),
+				STSAudience: stsAudience,
+			})
+			done <- e1
+			_, _, e2 := buildLiveRESTClientOptions(context.Background(), RunnerConfig{Mode: ModeLive}, "", &bigqueryexporter.CredentialsConfig{
+				File: fifoCAPath,
+			})
+			done <- e2
+		}()
+
+		for idx, wantSub := range []string{"invalid or rejected credentials", "reading credentials.file: not a regular file"} {
+			select {
+			case fErr := <-done:
+				if fErr == nil || !strings.Contains(fErr.Error(), wantSub) {
+					t.Fatalf("FIFO case %d error = %v, want %q", idx, fErr, wantSub)
+				}
+				if strings.Contains(fErr.Error(), "secret-fifo-ca") {
+					t.Fatalf("FIFO case %d error %q leaked path", idx, fErr.Error())
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("buildLiveRESTClientOptions blocked on named pipe (case %d)", idx)
+			}
 		}
 	})
 }

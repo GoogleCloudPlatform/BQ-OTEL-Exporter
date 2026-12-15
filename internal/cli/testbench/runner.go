@@ -16,6 +16,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"math/bits"
@@ -1630,6 +1631,44 @@ func resolveLiveRESTUniverseDomain(cfgUniverse, jsonUniverse string) (effective,
 	return "", "", nil
 }
 
+const maxLiveRESTCredentialFileBytes = 1 << 20 // 1 MiB upper bound for credentials JSON and CA bundle files
+
+func readBoundedLiveRESTRegularFile(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	if info.Size() > maxBytes {
+		return nil, errors.New("file exceeds maximum size")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	fInfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fInfo.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	if fInfo.Size() > maxBytes {
+		return nil, errors.New("file exceeds maximum size")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errors.New("file exceeds maximum size")
+	}
+	return data, nil
+}
+
 func validateLiveRESTGDCHPayload(rawJSON []byte) error {
 	var payload struct {
 		PrivateKey string `json:"private_key"`
@@ -1673,7 +1712,7 @@ func validateLiveRESTGDCHPayload(rawJSON []byte) error {
 	if strings.TrimSpace(payload.CACertPath) == "" {
 		return errors.New("empty gdch_service_account ca_cert_path")
 	}
-	pemBytes, err := os.ReadFile(payload.CACertPath)
+	pemBytes, err := readBoundedLiveRESTRegularFile(payload.CACertPath, maxLiveRESTCredentialFileBytes)
 	if err != nil {
 		return errors.New("unreadable gdch_service_account ca_cert_path")
 	}
@@ -1803,7 +1842,7 @@ func buildLiveRESTClientOptionsWithAuth(
 		if err := validateLiveRESTSTSAudience(credsCfg.STSAudience); err != nil {
 			return nil, func() {}, err
 		}
-		resolvedBaseUniverse, envUniverse, err := resolveLiveRESTUniverseDomain(credsCfg.UniverseDomain, "")
+		resolvedBaseUniverse, _, err := resolveLiveRESTUniverseDomain(credsCfg.UniverseDomain, "")
 		if err != nil {
 			return nil, func() {}, err
 		}
@@ -1829,6 +1868,7 @@ func buildLiveRESTClientOptionsWithAuth(
 				cleanupFn()
 				return nil, func() {}, errors.New("loading credentials.json: unsupported credentials type")
 			}
+			var envUniverse string
 			effectiveUniverse, envUniverse, err = resolveLiveRESTUniverseDomain(credsCfg.UniverseDomain, header.UniverseDomain)
 			if err != nil {
 				cleanupFn()
@@ -1869,6 +1909,16 @@ func buildLiveRESTClientOptionsWithAuth(
 			opts = append(opts, option.WithAuthCredentials(creds), option.WithScopes(scopes...))
 
 		case credsCfg.File != "":
+			if info, statErr := os.Stat(credsCfg.File); statErr == nil && !info.IsDir() {
+				if !info.Mode().IsRegular() {
+					cleanupFn()
+					return nil, func() {}, errors.New("reading credentials.file: not a regular file")
+				}
+				if info.Size() > maxLiveRESTCredentialFileBytes {
+					cleanupFn()
+					return nil, func() {}, errors.New("reading credentials.file: file exceeds maximum size")
+				}
+			}
 			data, err := os.ReadFile(credsCfg.File)
 			if err != nil {
 				cleanupFn()
@@ -1890,6 +1940,7 @@ func buildLiveRESTClientOptionsWithAuth(
 				cleanupFn()
 				return nil, func() {}, errors.New("loading credentials.file: unsupported credentials type")
 			}
+			var envUniverse string
 			effectiveUniverse, envUniverse, err = resolveLiveRESTUniverseDomain(credsCfg.UniverseDomain, declared.UniverseDomain)
 			if err != nil {
 				cleanupFn()
