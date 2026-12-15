@@ -6658,7 +6658,7 @@ func stepDiagCrossStreamState(entry diagCrossStreamState, step diagLineStep) dia
 	default:
 		next.pendingExplicitBearer = false
 		switch {
-		case next.pendingQuotedSecret != diagOpenQuoteNone || next.pendingBearerFold || next.pendingSecretArray.active() || next.pendingCredContainer.active:
+		case next.pendingQuotedSecret != diagOpenQuoteNone || next.pendingBearerFold || next.pendingSecretArray.active() || next.pendingSecretArray.hasTopPendingColon() || next.pendingCredContainer.active:
 			next.pendingExplicitAuthHeaderOnly = false
 			next.pendingExplicitAuthArray = pendingAuthArrayState{}
 		case trimRightJSONWhitespaceEndFrom(line, len(line), 0, false) == 0:
@@ -6747,21 +6747,23 @@ func stepDiagCrossStreamState(entry diagCrossStreamState, step diagLineStep) dia
 	return next
 }
 
+type diagCrossStreamLineResult struct {
+	clean             string
+	next              diagCrossStreamState
+	suppress          bool
+	continuedPrevFold bool
+	deferShortTok     string
+	resolvedShortFold bool
+	authClosed        bool
+	deferAuthTok      string
+}
+
 func sanitizeCrossStreamLineDetailed(
 	entry diagCrossStreamState,
 	line string,
 	eolBytes int,
 	preparedSecrets, redactedExporterForms []string,
-) (
-	clean string,
-	next diagCrossStreamState,
-	suppress bool,
-	continuedPrevFold bool,
-	deferShortTok string,
-	resolvedShortFold bool,
-	authClosed bool,
-	deferAuthTok string,
-) {
+) diagCrossStreamLineResult {
 	clean, nextInBlock, nextPendingBearer, nextPendingFold, nextPendingFoldMin, continuedPrevFold, deferShortFold, resolvedShortFold, nextQuotedSecret, nextAuthQuote, nextSecretArray, nextCredContainer, nextNonCredJSON, suppress, _, _, _, authClosed, deferAuthTok, nextFoldExplicit := sanitizePEMLineDetailedWithContainerArrayAuthAndNonCredOpts(
 		line,
 		entry.inPEMKeyBlock, entry.pendingBearer, entry.pendingBearerFold, entry.pendingBearerFoldMin,
@@ -6771,7 +6773,7 @@ func sanitizeCrossStreamLineDetailed(
 		preparedSecrets, redactedExporterForms, nil,
 		false, true, true, true,
 	)
-	next = stepDiagCrossStreamState(entry, diagLineStep{
+	next := stepDiagCrossStreamState(entry, diagLineStep{
 		line:         line,
 		clean:        clean,
 		eolBytes:     eolBytes,
@@ -6789,6 +6791,7 @@ func sanitizeCrossStreamLineDetailed(
 			pendingNonCredJSON:   nextNonCredJSON,
 		},
 	})
+	var deferShortTok string
 	if !suppress && !nextInBlock && deferShortFold != nil && next.pendingBearerFold {
 		tokLen := deferShortFold.end - deferShortFold.start
 		if tokLen > 0 && deferShortFold.end == len(line) && len(clean) >= tokLen {
@@ -6798,12 +6801,21 @@ func sanitizeCrossStreamLineDetailed(
 			}
 		}
 	}
-	return clean, next, suppress, continuedPrevFold, deferShortTok, resolvedShortFold, authClosed, deferAuthTok
+	return diagCrossStreamLineResult{
+		clean:             clean,
+		next:              next,
+		suppress:          suppress,
+		continuedPrevFold: continuedPrevFold,
+		deferShortTok:     deferShortTok,
+		resolvedShortFold: resolvedShortFold,
+		authClosed:        authClosed,
+		deferAuthTok:      deferAuthTok,
+	}
 }
 
 func sanitizeCrossStreamLine(entry diagCrossStreamState, line string, eolBytes int, preparedSecrets, redactedExporterForms []string) (clean string, next diagCrossStreamState, suppress bool) {
-	clean, next, suppress, _, _, _, _, _ = sanitizeCrossStreamLineDetailed(entry, line, eolBytes, preparedSecrets, redactedExporterForms)
-	return clean, next, suppress
+	r := sanitizeCrossStreamLineDetailed(entry, line, eolBytes, preparedSecrets, redactedExporterForms)
+	return r.clean, r.next, r.suppress
 }
 
 func extractSingleLinePreparedSecrets(prepared []string) []string {
@@ -14796,7 +14808,11 @@ func (b *boundedDiagBuffer) formatStringWithLineMeta(trim, extResolveShortFold, 
 			}
 		}
 		if len(omittedSecrets) > 0 {
-			res = applyDiagRedactionSpans(res, collectLiteralSecretSpans(res, omittedSecrets))
+			if omittedSpans := collectLiteralSecretSpans(res, omittedSecrets); len(omittedSpans) > 0 {
+				res, lineMeta, trailingMarker = applyOmittedSecretSpansWithLineMeta(
+					res, omittedSpans, lineMeta, trailingMarker, trackLineMeta,
+				)
+			}
 		}
 	}
 	if trim {
@@ -42241,6 +42257,7 @@ type collectorPortBindLatch struct {
 	overlongEntry          bindClauseScanState
 	overlongBytesSinceScan int
 	overlongFeedSteps      int
+	overlongCRScanBytes    int64
 	matched                bool
 }
 
@@ -42298,6 +42315,16 @@ func (l *collectorPortBindLatch) appendOverlongTailBytesLocked(data []byte) {
 	l.overlongTail = append(l.overlongTail, data...)
 }
 
+func (l *collectorPortBindLatch) indexByteCRLocked(s []byte) int {
+	idx := bytes.IndexByte(s, '\r')
+	if idx >= 0 {
+		l.overlongCRScanBytes += int64(idx + 1)
+	} else {
+		l.overlongCRScanBytes += int64(len(s))
+	}
+	return idx
+}
+
 func (l *collectorPortBindLatch) feedOverlongLocked(data []byte, endOfLine bool) bool {
 	const stepMax = 512
 	for len(data) > 0 {
@@ -42307,6 +42334,7 @@ func (l *collectorPortBindLatch) feedOverlongLocked(data []byte, endOfLine bool)
 			for i < len(data) && data[i] == '\r' {
 				i++
 			}
+			l.overlongCRScanBytes += int64(min(len(data), i+1))
 			data = data[i:]
 			l.overlongEntry = bindClauseScanState{}
 			l.overlongBytesSinceScan = 0
@@ -42316,7 +42344,7 @@ func (l *collectorPortBindLatch) feedOverlongLocked(data []byte, endOfLine bool)
 		if budget <= 0 {
 			budget = stepMax
 		}
-		crIdx := bytes.IndexByte(data[:min(len(data), budget)], '\r')
+		crIdx := l.indexByteCRLocked(data[:min(len(data), budget)])
 		if crIdx >= 0 {
 			if crIdx > 0 {
 				l.appendOverlongTailBytesLocked(data[:crIdx])
@@ -42734,6 +42762,191 @@ func enterCrossStreamPEM(cur diagCrossStreamState) diagCrossStreamState {
 	return cur
 }
 
+func applyOmittedSecretSpansWithLineMeta(
+	res string,
+	spans []diagSpan,
+	lineMeta []diagStderrLineMeta,
+	trailingMarker string,
+	trackLineMeta bool,
+) (string, []diagStderrLineMeta, string) {
+	merged := mergeDiagRedactionSpans(spans)
+	if len(merged) == 0 {
+		return res, lineMeta, trailingMarker
+	}
+	newTrailing := ""
+	if trailingMarker != "" && strings.HasSuffix(res, trailingMarker) {
+		markerStart := len(res) - len(trailingMarker)
+		if merged[len(merged)-1].end <= markerStart {
+			newTrailing = trailingMarker
+		}
+	}
+	newRes := applyDiagRedactionSpans(res, merged)
+	if !trackLineMeta || len(lineMeta) == 0 {
+		return newRes, lineMeta, newTrailing
+	}
+	origMeta := lineMeta
+	origBodyEnd := len(res)
+	if trailingMarker != "" && strings.HasSuffix(res, trailingMarker) {
+		if newTrailing != "" {
+			origBodyEnd = len(res) - len(trailingMarker)
+			if origBodyEnd > 0 && res[origBodyEnd-1] == '\n' {
+				origBodyEnd--
+			}
+		} else {
+			origMeta = append(slices.Clone(lineMeta), diagStderrLineMeta{omitted: true})
+			if origBodyEnd > 0 && res[origBodyEnd-1] == '\n' {
+				origBodyEnd--
+			}
+		}
+	} else if origBodyEnd > 0 && res[origBodyEnd-1] == '\n' {
+		origBodyEnd--
+	}
+	if origBodyEnd <= 0 {
+		return newRes, nil, newTrailing
+	}
+	origBody := res[:origBodyEnd]
+	var lineStarts, lineEnds []int
+	curStart := 0
+	for i := 0; i < len(origBody); i++ {
+		if origBody[i] == '\n' {
+			lineStarts = append(lineStarts, curStart)
+			lineEnds = append(lineEnds, i)
+			curStart = i + 1
+		}
+	}
+	lineStarts = append(lineStarts, curStart)
+	lineEnds = append(lineEnds, len(origBody))
+	if len(lineStarts) != len(origMeta) {
+		return newRes, nil, newTrailing
+	}
+	spanCoversByte := func(pos int) bool {
+		for _, sp := range merged {
+			if sp.end <= pos {
+				continue
+			}
+			return sp.start <= pos
+		}
+		return false
+	}
+	spanOverlapsRange := func(start, end int) bool {
+		for _, sp := range merged {
+			if sp.end <= start {
+				continue
+			}
+			return sp.start <= end
+		}
+		return false
+	}
+	remapped := make([]diagStderrLineMeta, 0, len(origMeta))
+	gStart := 0
+	for gStart < len(origMeta) {
+		gEnd := gStart
+		for gEnd+1 < len(origMeta) && spanCoversByte(lineEnds[gEnd]) {
+			gEnd++
+		}
+		if gStart == gEnd && !spanOverlapsRange(lineStarts[gStart], lineEnds[gStart]) {
+			remapped = append(remapped, origMeta[gStart])
+		} else {
+			remapped = append(remapped, diagStderrLineMeta{
+				entryInPEM: origMeta[gStart].entryInPEM,
+				exitInPEM:  origMeta[gEnd].exitInPEM,
+			})
+		}
+		gStart = gEnd + 1
+	}
+	return newRes, remapped, newTrailing
+}
+
+func mergeCrossStreamOverlongExit(
+	cur, stderrExit diagCrossStreamState,
+	sawPEM, nonSpace, bearerSepOnly bool,
+) diagCrossStreamState {
+	if !nonSpace && !sawPEM && !stderrExit.inPEMKeyBlock {
+		next := cur
+		next.pendingBearerFold = false
+		next.pendingBearerFoldMin = 0
+		if next.pendingExplicitAuthArray.active {
+			next.pendingExplicitAuthArray.distToEOL = maxJSONAuthArrayLookbackBytes
+		}
+		return next
+	}
+	next := stderrExit
+	switch {
+	case cur.pendingQuotedSecret != diagOpenQuoteNone:
+		next.pendingQuotedSecret = cur.pendingQuotedSecret
+		next.pendingLogfmtQuoted = cur.pendingLogfmtQuoted ||
+			cur.pendingQuotedSecret == diagOpenQuoteEscapedLogfmt ||
+			next.pendingLogfmtQuoted
+		next.pendingCredContainer = diagCredContainerState{}
+		next.pendingAuthQuote = diagOpenQuoteNone
+		if !next.pendingSecretArray.active() && !next.pendingSecretArray.hasTopPendingColon() &&
+			(cur.pendingSecretArray.active() || cur.pendingSecretArray.hasTopPendingColon()) {
+			next.pendingSecretArray = cur.pendingSecretArray
+		}
+		if cur.pendingQuotedSecret == diagOpenQuoteEscapedLogfmt || next.pendingSecretArray.isEscapedLogfmt() {
+			next.pendingNonCredJSON = diagNonCredJSONState{}
+		} else if !next.pendingNonCredJSON.active && cur.pendingNonCredJSON.active &&
+			(!next.inPEMKeyBlock || cur.pendingNonCredJSON.inString) {
+			next.pendingNonCredJSON = cur.pendingNonCredJSON
+		}
+	case cur.pendingCredContainer.active || next.pendingCredContainer.active:
+		if cur.pendingCredContainer.active {
+			next.pendingCredContainer = cur.pendingCredContainer
+		}
+		next.pendingSecretArray = diagSecretArrayState{}
+		next.pendingQuotedSecret = diagOpenQuoteNone
+		next.pendingAuthQuote = diagOpenQuoteNone
+		next.pendingLogfmtQuoted = false
+		next.pendingNonCredJSON = diagNonCredJSONState{}
+	default:
+		if !next.pendingSecretArray.active() && !next.pendingSecretArray.hasTopPendingColon() &&
+			(cur.pendingSecretArray.active() || cur.pendingSecretArray.hasTopPendingColon()) {
+			next.pendingSecretArray = cur.pendingSecretArray
+		}
+		if next.pendingQuotedSecret != diagOpenQuoteNone || next.pendingSecretArray.active() {
+			next.pendingAuthQuote = diagOpenQuoteNone
+		} else if next.pendingAuthQuote == diagOpenQuoteNone && cur.pendingAuthQuote != diagOpenQuoteNone {
+			next.pendingAuthQuote = cur.pendingAuthQuote
+			if next.pendingAuthQuote == diagOpenQuoteEscapedLogfmt {
+				next.pendingLogfmtQuoted = true
+			}
+		}
+		if next.pendingSecretArray.isEscapedLogfmt() ||
+			next.pendingQuotedSecret == diagOpenQuoteEscapedLogfmt ||
+			next.pendingAuthQuote == diagOpenQuoteEscapedLogfmt {
+			next.pendingNonCredJSON = diagNonCredJSONState{}
+		} else if !next.pendingNonCredJSON.active && cur.pendingNonCredJSON.active &&
+			(!next.inPEMKeyBlock || cur.pendingNonCredJSON.inString) {
+			next.pendingNonCredJSON = cur.pendingNonCredJSON
+		}
+	}
+	if next.inPEMKeyBlock {
+		return enterCrossStreamPEM(next)
+	}
+	if !cur.inPEMKeyBlock && !sawPEM {
+		hadBearerChain := cur.pendingBearer ||
+			cur.pendingBearerFold ||
+			cur.pendingExplicitAuthHeaderOnly ||
+			cur.pendingExplicitAuthArray.active ||
+			cur.pendingExplicitAuthArray.headerMode != pendingAuthHeaderNone
+		if hadBearerChain && !next.pendingBearer {
+			if cur.pendingBearer && bearerSepOnly && next.pendingQuotedSecret == diagOpenQuoteNone && !next.pendingCredContainer.active {
+				next.pendingBearer = true
+				next.pendingExplicitBearer = cur.pendingExplicitBearer
+			} else if next.pendingQuotedSecret == diagOpenQuoteNone {
+				next.pendingBearerFold = true
+				next.pendingBearerFoldMin = 0
+				next.pendingExplicitBearer = cur.pendingExplicitBearer ||
+					cur.pendingExplicitAuthHeaderOnly ||
+					cur.pendingExplicitAuthArray.active ||
+					cur.pendingExplicitAuthArray.headerMode != pendingAuthHeaderNone ||
+					next.pendingExplicitBearer
+			}
+		}
+	}
+	return next
+}
+
 func sanitizeCrossStreamStderrTail(stdoutDiag, stderrDiag *boundedDiagBuffer, errRaw string, lineMeta []diagStderrLineMeta, trailingMarker string) (res string, resolvedStdoutShortFold, resolvedStdoutAuthFold bool) {
 	if errRaw == "" {
 		return "", false, false
@@ -42746,9 +42959,9 @@ func sanitizeCrossStreamStderrTail(stdoutDiag, stderrDiag *boundedDiagBuffer, er
 		return strings.TrimSpace(errRaw), false, false
 	}
 	preparedSecrets, redactedExporterForms, stderrDroppingPEMEnd, stderrDroppingNonSpace := stderrDiag.redactionInputs()
-	marker := trailingMarker
-	if marker == "" || !strings.HasSuffix(errRaw, marker) {
-		marker = diagTrailingMarker(errRaw)
+	marker := ""
+	if trailingMarker != "" && strings.HasSuffix(errRaw, trailingMarker) {
+		marker = trailingMarker
 	}
 	body := errRaw
 	if marker != "" {
@@ -42773,10 +42986,12 @@ func sanitizeCrossStreamStderrTail(stdoutDiag, stderrDiag *boundedDiagBuffer, er
 		return marker, resolvedStdoutShortFold, resolvedStdoutAuthFold
 	}
 	lines := strings.Split(body, "\n")
+	metaAligned := len(lineMeta) == len(lines)
 	outLines := make([]string, 0, len(lines))
 	var stderrShortDefers []diagCrossDeferEntry
 	var stderrAuthDefers []diagCrossDeferEntry
 	prevStderrInPEM := false
+	sawOmittedAuthFold := false
 
 	failClosedDefers := func() {
 		if trackStdoutShortFold {
@@ -42797,11 +43012,30 @@ func sanitizeCrossStreamStderrTail(stdoutDiag, stderrDiag *boundedDiagBuffer, er
 		}
 	}
 
+	applyAuthResolution := func(authClosed bool) {
+		if authClosed {
+			if trackStdoutAuthFold {
+				resolvedStdoutAuthFold = true
+				trackStdoutAuthFold = false
+			}
+			if len(stderrAuthDefers) > 0 {
+				resolveCrossDeferSlice(outLines, stderrAuthDefers)
+				stderrAuthDefers = nil
+			}
+			sawOmittedAuthFold = false
+		} else if cur.pendingAuthQuote == diagOpenQuoteNone {
+			trackStdoutAuthFold = false
+			stderrAuthDefers = nil
+			sawOmittedAuthFold = false
+		}
+	}
+
 	for i, line := range lines {
 		var meta diagStderrLineMeta
-		if i < len(lineMeta) {
+		if metaAligned {
 			meta = lineMeta[i]
 		}
+		isOmittedMeta := meta.omitted && (line == collectorDiagOverlongOmittedMarker || line == collectorDiagOverlongPEMOmittedMarker)
 		if !cur.active() && !prevStderrInPEM && !trackStdoutShortFold && !trackStdoutAuthFold && len(stderrShortDefers) == 0 && len(stderrAuthDefers) == 0 {
 			outLines = append(outLines, lines[i:]...)
 			break
@@ -42811,16 +43045,13 @@ func sanitizeCrossStreamStderrTail(stdoutDiag, stderrDiag *boundedDiagBuffer, er
 			// any pure-PEM lines up through the closing END marker before emitting lines[i].
 			trackStdoutShortFold = false
 			stderrShortDefers = nil
-			if meta.omitted {
+			if isOmittedMeta {
 				outLines = append(outLines, collectorDiagOverlongPEMOmittedMarker)
 				prevStderrInPEM = meta.exitCross.inPEMKeyBlock
 				if meta.exitCross.inPEMKeyBlock {
-					cur = enterCrossStreamPEM(cur)
+					cur = mergeCrossStreamOverlongExit(cur, meta.exitCross, true, true, false)
 				} else {
-					cur = exitCrossStreamPEM(cur, false)
-					if !cur.active() {
-						cur = meta.exitCross
-					}
+					cur = mergeCrossStreamOverlongExit(exitCrossStreamPEM(cur, false), meta.exitCross, true, true, false)
 				}
 				continue
 			}
@@ -42828,19 +43059,16 @@ func sanitizeCrossStreamStderrTail(stdoutDiag, stderrDiag *boundedDiagBuffer, er
 			prevStderrInPEM = false
 		}
 		if cur.inPEMKeyBlock {
-			if meta.omitted {
+			if isOmittedMeta {
 				trackStdoutShortFold = false
 				stderrShortDefers = nil
 				if meta.sawPEM || meta.sawPEMEnd {
 					outLines = append(outLines, collectorDiagOverlongPEMOmittedMarker)
 					prevStderrInPEM = meta.exitCross.inPEMKeyBlock
 					if meta.exitCross.inPEMKeyBlock {
-						cur = enterCrossStreamPEM(cur)
+						cur = mergeCrossStreamOverlongExit(cur, meta.exitCross, true, true, false)
 					} else {
-						cur = exitCrossStreamPEM(cur, false)
-						if !cur.active() {
-							cur = meta.exitCross
-						}
+						cur = mergeCrossStreamOverlongExit(exitCrossStreamPEM(cur, false), meta.exitCross, true, true, false)
 					}
 				}
 				continue
@@ -42857,39 +43085,29 @@ func sanitizeCrossStreamStderrTail(stdoutDiag, stderrDiag *boundedDiagBuffer, er
 					}
 					baseCur := exitCrossStreamPEM(cur, findClosingDoubleQuoteOnLine(prefix) >= 0)
 					if keptPrefix != "" && baseCur.active() {
-						var supPref bool
-						keptPrefix, baseCur, supPref, _, _, _, _, _ = sanitizeCrossStreamLineDetailed(baseCur, keptPrefix, 0, preparedSecrets, redactedExporterForms)
-						if supPref {
+						prefRes := sanitizeCrossStreamLineDetailed(baseCur, keptPrefix, 0, preparedSecrets, redactedExporterForms)
+						baseCur = prefRes.next
+						keptPrefix = prefRes.clean
+						if prefRes.suppress {
 							keptPrefix = ""
 						}
 					}
-					var cleanRest string
-					var deferShort, deferAuth string
+					var cleanRest, deferShort, deferAuth string
 					var resShort, authClosed bool
 					if rest != "" {
-						var sup bool
-						cleanRest, cur, sup, _, deferShort, resShort, authClosed, deferAuth = sanitizeCrossStreamLineDetailed(baseCur, rest, 1, preparedSecrets, redactedExporterForms)
-						if sup {
-							cleanRest = ""
-							deferShort = ""
-							deferAuth = ""
+						restRes := sanitizeCrossStreamLineDetailed(baseCur, rest, 1, preparedSecrets, redactedExporterForms)
+						cur = restRes.next
+						resShort = restRes.resolvedShortFold
+						authClosed = restRes.authClosed
+						if !restRes.suppress {
+							cleanRest = restRes.clean
+							deferShort = restRes.deferShortTok
+							deferAuth = restRes.deferAuthTok
 						}
 					} else {
 						cur = baseCur
 					}
-					if authClosed {
-						if trackStdoutAuthFold {
-							resolvedStdoutAuthFold = true
-							trackStdoutAuthFold = false
-						}
-						if len(stderrAuthDefers) > 0 {
-							resolveCrossDeferSlice(outLines, stderrAuthDefers)
-							stderrAuthDefers = nil
-						}
-					} else if cur.pendingAuthQuote == diagOpenQuoteNone {
-						trackStdoutAuthFold = false
-						stderrAuthDefers = nil
-					}
+					applyAuthResolution(authClosed)
 					if resShort && len(stderrShortDefers) > 0 {
 						resolveCrossDeferSlice(outLines, stderrShortDefers)
 						stderrShortDefers = nil
@@ -42910,69 +43128,39 @@ func sanitizeCrossStreamStderrTail(stdoutDiag, stderrDiag *boundedDiagBuffer, er
 				}
 			}
 		}
-		if meta.omitted {
+		if isOmittedMeta {
 			outLines = append(outLines, line)
 			prevStderrInPEM = meta.exitCross.inPEMKeyBlock
 			switch {
 			case meta.sawPEM:
 				trackStdoutShortFold = false
 				stderrShortDefers = nil
-				if meta.exitCross.inPEMKeyBlock {
-					cur = enterCrossStreamPEM(cur)
-				} else {
-					cur = meta.exitCross
+				if cur.pendingAuthQuote != diagOpenQuoteNone {
+					failClosedDefers()
+					sawOmittedAuthFold = true
 				}
+				cur = mergeCrossStreamOverlongExit(cur, meta.exitCross, true, meta.nonSpace, meta.bearerSepOnly)
 			case !meta.nonSpace:
-				cur.pendingBearerFold = false
-				cur.pendingBearerFoldMin = 0
+				cur = mergeCrossStreamOverlongExit(cur, meta.exitCross, false, false, meta.bearerSepOnly)
 				trackStdoutShortFold = false
 				stderrShortDefers = nil
-				if cur.pendingExplicitAuthArray.active {
-					cur.pendingExplicitAuthArray.distToEOL = maxJSONAuthArrayLookbackBytes
-				}
 			default:
 				failClosedDefers()
-				next := meta.exitCross
-				hadBearerChain := cur.pendingBearer ||
-					cur.pendingBearerFold ||
-					cur.pendingExplicitAuthHeaderOnly ||
-					cur.pendingExplicitAuthArray.active ||
-					cur.pendingExplicitAuthArray.headerMode != pendingAuthHeaderNone
-				if hadBearerChain && !next.inPEMKeyBlock && !next.pendingBearer {
-					if cur.pendingBearer && meta.bearerSepOnly {
-						next.pendingBearer = true
-						next.pendingExplicitBearer = cur.pendingExplicitBearer
-					} else {
-						next.pendingBearerFold = true
-						next.pendingBearerFoldMin = 0
-						next.pendingExplicitBearer = cur.pendingExplicitBearer ||
-							cur.pendingExplicitAuthHeaderOnly ||
-							cur.pendingExplicitAuthArray.active ||
-							cur.pendingExplicitAuthArray.headerMode != pendingAuthHeaderNone ||
-							next.pendingExplicitBearer
-					}
+				if cur.pendingAuthQuote != diagOpenQuoteNone {
+					sawOmittedAuthFold = true
 				}
-				cur = next
+				cur = mergeCrossStreamOverlongExit(cur, meta.exitCross, false, true, meta.bearerSepOnly)
+			}
+			if cur.pendingAuthQuote == diagOpenQuoteNone {
+				sawOmittedAuthFold = false
 			}
 			continue
 		}
 
-		clean, next, suppress, continuedPrevFold, deferShortTok, resolvedShortFold, authClosed, deferAuthTok := sanitizeCrossStreamLineDetailed(cur, line, 1, preparedSecrets, redactedExporterForms)
-		cur = next
-		if authClosed {
-			if trackStdoutAuthFold {
-				resolvedStdoutAuthFold = true
-				trackStdoutAuthFold = false
-			}
-			if len(stderrAuthDefers) > 0 {
-				resolveCrossDeferSlice(outLines, stderrAuthDefers)
-				stderrAuthDefers = nil
-			}
-		} else if cur.pendingAuthQuote == diagOpenQuoteNone {
-			trackStdoutAuthFold = false
-			stderrAuthDefers = nil
-		}
-		if resolvedShortFold {
+		stepRes := sanitizeCrossStreamLineDetailed(cur, line, 1, preparedSecrets, redactedExporterForms)
+		cur = stepRes.next
+		applyAuthResolution(stepRes.authClosed)
+		if stepRes.resolvedShortFold {
 			if trackStdoutShortFold {
 				resolvedStdoutShortFold = true
 				trackStdoutShortFold = false
@@ -42981,18 +43169,18 @@ func sanitizeCrossStreamStderrTail(stdoutDiag, stderrDiag *boundedDiagBuffer, er
 				resolveCrossDeferSlice(outLines, stderrShortDefers)
 				stderrShortDefers = nil
 			}
-		} else if !continuedPrevFold || !cur.pendingBearerFold {
+		} else if !stepRes.continuedPrevFold || !cur.pendingBearerFold {
 			trackStdoutShortFold = false
 			stderrShortDefers = nil
 		}
-		if !suppress {
+		if !stepRes.suppress {
 			outIdx := len(outLines)
-			outLines = append(outLines, clean)
-			if deferShortTok != "" && !meta.exitInPEM {
-				stderrShortDefers = append(stderrShortDefers, diagCrossDeferEntry{lineIdx: outIdx, token: deferShortTok})
+			outLines = append(outLines, stepRes.clean)
+			if stepRes.deferShortTok != "" && !meta.exitInPEM {
+				stderrShortDefers = append(stderrShortDefers, diagCrossDeferEntry{lineIdx: outIdx, token: stepRes.deferShortTok})
 			}
-			if deferAuthTok != "" {
-				stderrAuthDefers = append(stderrAuthDefers, diagCrossDeferEntry{lineIdx: outIdx, token: deferAuthTok})
+			if stepRes.deferAuthTok != "" {
+				stderrAuthDefers = append(stderrAuthDefers, diagCrossDeferEntry{lineIdx: outIdx, token: stepRes.deferAuthTok})
 			}
 		}
 		prevStderrInPEM = meta.exitInPEM
@@ -43002,6 +43190,9 @@ func sanitizeCrossStreamStderrTail(stdoutDiag, stderrDiag *boundedDiagBuffer, er
 	}
 	if stderrDroppingNonSpace {
 		failClosedDefers()
+	} else if sawOmittedAuthFold && len(stderrAuthDefers) > 0 {
+		resolveCrossDeferSlice(outLines, stderrAuthDefers)
+		stderrAuthDefers = nil
 	}
 	res = strings.TrimSpace(strings.Join(outLines, "\n"))
 	if cur.inPEMKeyBlock && marker == collectorDiagOverlongOmittedMarker && (stderrDroppingPEMEnd || prevStderrInPEM) {

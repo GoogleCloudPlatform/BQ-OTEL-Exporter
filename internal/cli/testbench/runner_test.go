@@ -5294,7 +5294,7 @@ func TestAccessLogsCanonicalCycleAndSingleChunkReuse(t *testing.T) {
 		if err := cfg.Normalize(); err != nil {
 			t.Fatalf("Normalize: %v", err)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		defer cancel()
 		res, softErr, hardErr := runSingleSignalWithFake(ctx, cfg, "logs", fakeSrv)
 		if hardErr != nil || softErr != nil {
@@ -5362,7 +5362,7 @@ func TestAccessLogsCanonicalCycleAndSingleChunkReuse(t *testing.T) {
 		if err := cfg.Normalize(); err != nil {
 			t.Fatalf("Normalize: %v", err)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
 		res, softErr, hardErr := runSingleSignalWithFake(ctx, cfg, "logs", fakeSrv)
 		if hardErr != nil || softErr != nil {
