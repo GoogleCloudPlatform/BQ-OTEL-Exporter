@@ -118,9 +118,10 @@ func tsHeadingAnchors(markdown string) map[string]bool {
 
 // tsCodeBlock represents one fenced code block extracted from Markdown.
 type tsCodeBlock struct {
-	lang string
-	line int
-	body string
+	lang   string
+	line   int
+	indent string
+	body   string
 }
 
 func tsExtractCodeBlocks(markdown string) ([]tsCodeBlock, int) {
@@ -128,6 +129,7 @@ func tsExtractCodeBlocks(markdown string) ([]tsCodeBlock, int) {
 	lines := strings.Split(docsNormalizeEOL(markdown), "\n")
 	fenceLen := 0
 	lang := ""
+	indent := ""
 	openLine := 0
 	startLine := 0
 	var buf strings.Builder
@@ -137,6 +139,7 @@ func tsExtractCodeBlocks(markdown string) ([]tsCodeBlock, int) {
 		if fenceLen == 0 {
 			if runLen >= 3 {
 				fenceLen = runLen
+				indent = line[:len(line)-len(strings.TrimLeft(line, " \t"))]
 				lang = strings.ToLower(strings.TrimSpace(trimmed[runLen:]))
 				if sp := strings.IndexAny(lang, " \t"); sp >= 0 {
 					lang = lang[:sp]
@@ -148,9 +151,10 @@ func tsExtractCodeBlocks(markdown string) ([]tsCodeBlock, int) {
 			continue
 		}
 		if runLen >= fenceLen && strings.TrimSpace(trimmed[runLen:]) == "" {
-			out = append(out, tsCodeBlock{lang: lang, line: startLine, body: buf.String()})
+			out = append(out, tsCodeBlock{lang: lang, line: startLine, indent: indent, body: buf.String()})
 			fenceLen = 0
 			lang = ""
+			indent = ""
 			openLine = 0
 			continue
 		}
@@ -522,7 +526,8 @@ func tsIsShellSep(tok tsShellTok) bool {
 		return false
 	}
 	return tok.text == "&&" || tok.text == "||" || tok.text == "|" ||
-		tok.text == ";" || tok.text == ";;" || tok.text == "&" || tok.text == ")"
+		tok.text == ";" || tok.text == ";;" || tok.text == "&" || tok.text == ")" ||
+		tok.text == "\n"
 }
 
 var (
@@ -577,9 +582,14 @@ func tsPlaceholderEnd(s string, i int, afterPrefix, inFlagValue bool) (int, bool
 	j := i + 1
 	for j < len(s) {
 		b := s[j]
-		isIdent := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
-			(b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' ||
-			b == '/' || b == ':' || b == '@' || b == '+'
+		var isIdent bool
+		if afterPrefix || inFlagValue {
+			isIdent = !strings.ContainsRune(" \t\r\n'\"`;|&()<>", rune(b))
+		} else {
+			isIdent = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+				(b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' ||
+				b == '/' || b == ':' || b == '@' || b == '+'
+		}
 		if !isIdent {
 			break
 		}
@@ -594,8 +604,13 @@ func tsPlaceholderEnd(s string, i int, afterPrefix, inFlagValue bool) (int, bool
 		return j, true
 	}
 	switch tail[0] {
-	case ' ', '\t', ';', '|', '&', ')', ':', '.', '-', '_', ',', '@':
+	case ' ', '\t', '\n', ';', '|', '&', ')', ':', '.', '-', '_', ',', '@':
 		return j, true
+	case '=':
+		if afterPrefix || inFlagValue {
+			return j, true
+		}
+		return 0, false
 	case '/':
 		if afterPrefix || inFlagValue {
 			return j, true
@@ -610,12 +625,14 @@ func tsPlaceholderEnd(s string, i int, afterPrefix, inFlagValue bool) (int, bool
 	}
 }
 
-// tsStripUnquotedShellComment removes an unquoted `# ...` shell comment tail
-// starting at a word boundary while preserving `#` inside quotes, ANSI-C `$'`,
-// parameter expansions, command/process substitutions, escaped `\#`, and
-// mid-word `#` (such as URL fragments).
+// tsStripUnquotedShellComment removes unquoted `# ...` shell comment tails up
+// to the end of each line (`\n`) starting at a word boundary while preserving
+// `#` inside quotes, ANSI-C `$'`, parameter expansions, command/process
+// substitutions, escaped `\#`, and mid-word `#` (such as URL fragments).
 func tsStripUnquotedShellComment(s string) string {
 	var cache *bashLineIndex
+	var out strings.Builder
+	last := 0
 	inSingle := false
 	inDouble := false
 	escaped := false
@@ -660,10 +677,17 @@ func tsStripUnquotedShellComment(s string) string {
 		switch c {
 		case '#':
 			if atWordStart {
-				return s[:i]
+				out.WriteString(s[last:i])
+				nl := strings.IndexByte(s[i:], '\n')
+				if nl < 0 {
+					return out.String()
+				}
+				last = i + nl
+				i = last - 1
+				continue
 			}
 			atWordStart = false
-		case ' ', '\t', ';', '|', '&', '(', ')':
+		case ' ', '\t', '\n', ';', '|', '&', '(', ')':
 			atWordStart = true
 		case '\\':
 			escaped = true
@@ -708,7 +732,11 @@ func tsStripUnquotedShellComment(s string) string {
 			atWordStart = false
 		}
 	}
-	return s
+	if last == 0 {
+		return s
+	}
+	out.WriteString(s[last:])
+	return out.String()
 }
 
 // tsShellTokens splits a logical shell command line into words (with quote
@@ -752,8 +780,10 @@ func tsShellTokensWithCLIFlags(cmdText string, cliFlags map[string]tsCLIFlagSpec
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if escaped {
-			buf.WriteByte(c)
-			inWord = true
+			if c != '\n' {
+				buf.WriteByte(c)
+				inWord = true
+			}
 			escaped = false
 			continue
 		}
@@ -805,6 +835,8 @@ func tsShellTokensWithCLIFlags(cmdText string, cliFlags map[string]tsCLIFlagSpec
 		switch c {
 		case ' ', '\t':
 			flush()
+		case '\n':
+			emitSep("\n")
 		case ';':
 			if i+1 < len(s) && s[i+1] == ';' {
 				emitSep(";;")
@@ -882,7 +914,7 @@ func tsShellTokensWithCLIFlags(cmdText string, cliFlags map[string]tsCLIFlagSpec
 						k++
 					}
 				}
-				if k > i+1 && (k == len(s) || strings.ContainsRune(" \t;|&)<>", rune(s[k]))) {
+				if k > i+1 && (k == len(s) || strings.ContainsRune(" \t\n;|&)<>", rune(s[k]))) {
 					buf.WriteString(s[i+1 : k])
 					i = k - 1
 				}
@@ -1431,20 +1463,26 @@ func tsInFlagValuePos(seg []tsShellTok, cliFlags map[string]tsCLIFlagSpec) bool 
 		if j+1 == len(seg) {
 			return true
 		}
-		j++
+		if nextIsRedir, _ := tsShellRedirOp(seg[j+1]); !nextIsRedir {
+			j++
+		}
 	}
 	return false
 }
 
 // tsExtractHereDocs scans a comment-stripped logical shell command line
-// outside quotes and completed substitutions for heredoc redirections (`<<` and
-// `<<-`, excluding here-strings `<<<`), returning their parsed specs in order.
+// outside quotes, arithmetic `((...))` / `let` commands, and completed
+// substitutions for heredoc redirections (`<<` and `<<-`, excluding
+// here-strings `<<<`), returning their parsed specs in order.
 func tsExtractHereDocs(cmdLine string) []bashHeredocSpec {
 	var specs []bashHeredocSpec
 	var cache *bashLineIndex
 	inSingle := false
 	inDouble := false
 	escaped := false
+	atCmdPos := true
+	inLet := false
+	afterFor := false
 	for i := 0; i < len(cmdLine); i++ {
 		c := cmdLine[i]
 		if escaped {
@@ -1483,15 +1521,63 @@ func tsExtractHereDocs(cmdLine string) []bashHeredocSpec {
 			continue
 		}
 		switch c {
+		case ' ', '\t':
+			continue
+		case '\n', ';', '|':
+			atCmdPos = true
+			inLet = false
+			afterFor = false
+		case '&':
+			if i+1 < len(cmdLine) && cmdLine[i+1] == '>' {
+				i++
+				if i+1 < len(cmdLine) && cmdLine[i+1] == '>' {
+					i++
+				}
+				atCmdPos = false
+				afterFor = false
+				continue
+			}
+			if i+1 < len(cmdLine) && cmdLine[i+1] == '&' {
+				i++
+			}
+			atCmdPos = true
+			inLet = false
+			afterFor = false
+		case '(':
+			if i+1 < len(cmdLine) && cmdLine[i+1] == '(' {
+				if endIdx, _, arithClosed, ok := scanBashDoubleParenWithCache(cmdLine, &cache, i, afterFor, true, nil); ok && arithClosed {
+					i = endIdx
+					atCmdPos = false
+					afterFor = false
+					continue
+				}
+			}
+			atCmdPos = true
+			inLet = false
+			afterFor = false
+		case ')':
+			atCmdPos = true
+			inLet = false
+			afterFor = false
 		case '\\':
 			escaped = true
+			atCmdPos = false
+			afterFor = false
 		case '\'':
 			inSingle = true
+			atCmdPos = false
+			afterFor = false
 		case '"':
 			inDouble = true
+			atCmdPos = false
+			afterFor = false
 		case '`':
 			i = scanBashBacktick(cmdLine, i, false, nil)
+			atCmdPos = false
+			afterFor = false
 		case '$':
+			atCmdPos = false
+			afterFor = false
 			if i+1 < len(cmdLine) {
 				switch cmdLine[i+1] {
 				case '\'':
@@ -1510,14 +1596,28 @@ func tsExtractHereDocs(cmdLine string) []bashHeredocSpec {
 					}
 				}
 			}
-		case '<':
+		case '>':
+			atCmdPos = false
+			afterFor = false
 			if i+1 < len(cmdLine) && cmdLine[i+1] == '(' {
+				if endIdx, _, ok := scanBashCmdSubstWithCache(cmdLine, &cache, i, true, nil); ok {
+					i = endIdx
+				}
+			}
+		case '<':
+			afterFor = false
+			if i+1 < len(cmdLine) && cmdLine[i+1] == '(' {
+				atCmdPos = false
 				if endIdx, _, ok := scanBashCmdSubstWithCache(cmdLine, &cache, i, true, nil); ok {
 					i = endIdx
 				}
 				continue
 			}
+			if inLet {
+				continue
+			}
 			if i+1 < len(cmdLine) && cmdLine[i+1] == '<' {
+				atCmdPos = false
 				if i+2 < len(cmdLine) && cmdLine[i+2] == '<' {
 					for i+1 < len(cmdLine) && cmdLine[i+1] == '<' {
 						i++
@@ -1527,6 +1627,32 @@ func tsExtractHereDocs(cmdLine string) []bashHeredocSpec {
 				if spec, nextIdx, ok := parseBashHereDocSpec(cmdLine, i); ok {
 					specs = append(specs, spec)
 					i = nextIdx - 1
+				}
+			}
+		default:
+			if atCmdPos {
+				j := i
+				for j < len(cmdLine) && !strings.ContainsRune(" \t\n;|&()<>'\"`\\$", rune(cmdLine[j])) {
+					j++
+				}
+				word := cmdLine[i:j]
+				i = j - 1
+				afterFor = false
+				switch word {
+				case "let":
+					inLet = true
+					atCmdPos = false
+				case "for":
+					afterFor = true
+					atCmdPos = false
+				case "if", "then", "elif", "else", "while", "until", "do", "!", "{":
+					atCmdPos = true
+				default:
+					if strings.Contains(word, "=") && !strings.HasPrefix(word, "-") {
+						atCmdPos = true
+					} else {
+						atCmdPos = false
+					}
 				}
 			}
 		}
@@ -1709,13 +1835,20 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]tsCLIFlagSpec, docName, 
 	if unclosedLine > 0 {
 		probs = append(probs, fmt.Sprintf("%s:%d: unclosed fenced code block", docName, unclosedLine))
 	}
+	type tsHereDocEntry struct {
+		spec bashHeredocSpec
+		line int
+	}
 	for _, blk := range blocks {
 		if blk.lang != "bash" && blk.lang != "sh" && blk.lang != "shell" {
 			continue
 		}
-		rawLines := strings.Split(blk.body, "\n")
+		var rawLines []string
+		if blk.body != "" {
+			rawLines = strings.Split(strings.TrimSuffix(blk.body, "\n"), "\n")
+		}
 		var joined strings.Builder
-		var heredocQueue []bashHeredocSpec
+		var heredocQueue []tsHereDocEntry
 		var heredocLogicalLine string
 		var unquotedBody strings.Builder
 		unquotedStartLine := blk.line
@@ -1728,18 +1861,21 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]tsCLIFlagSpec, docName, 
 			}
 			if unquotedBody.Len() > 0 {
 				for _, sub := range tsExtractUnquotedHereDocSubstBodies(unquotedBody.String()) {
-					checkCmdLineDepth(unquotedStartLine+sub.lineOffset, sub.body, 0)
+					checkCmdLineDepth(unquotedStartLine+sub.lineOffset, sub.body, 1)
 				}
 				unquotedBody.Reset()
 			}
 		}
 		runCmdLine := func(lineNo int, cmdLine string) {
-			heredocQueue = append(heredocQueue, tsExtractHereDocs(cmdLine)...)
+			for _, spec := range tsExtractHereDocs(cmdLine) {
+				heredocQueue = append(heredocQueue, tsHereDocEntry{spec: spec, line: lineNo})
+			}
 			checkCmdLine(lineNo, cmdLine)
 		}
 		for idx, raw := range rawLines {
+			raw = strings.TrimPrefix(raw, blk.indent)
 			if len(heredocQueue) > 0 {
-				front := heredocQueue[0]
+				front := heredocQueue[0].spec
 				if front.quoted {
 					cmp := raw
 					if front.stripTabs {
@@ -1792,6 +1928,9 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]tsCLIFlagSpec, docName, 
 			runCmdLine(cmdStartLine, joined.String())
 		}
 		flushUnquotedHereDoc()
+		for _, entry := range heredocQueue {
+			probs = append(probs, fmt.Sprintf("%s:%d: unterminated here-document (expected %q)", docName, entry.line, entry.spec.delim))
+		}
 	}
 
 	// 2. Check inline code spans outside fenced code blocks.
@@ -5108,6 +5247,144 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 			doc:  "```bash\nbq-quarantine-replay -dry-run </tmp/in.jsonl>/tmp/out.jsonl -max-rps=200\n```\n",
 			want: append([]string{
 				`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+			}, wantOtherMissing...),
+		},
+		{
+			name: "broader_flag_value_placeholders_do_not_hide_next_flag_or_conflicts",
+			doc: "```bash\n" +
+				"bq-quarantine-replay -input=<~/ckpt.json> -max-rps=200\n" +
+				"bq-quarantine-replay -input=<$HOME/quarantine.jsonl> -max-rps=200\n" +
+				"bq-quarantine-replay -input=<*.jsonl> -max-rps=200\n" +
+				"bq-quarantine-replay -input=<spans,logs> -max-rps=200\n" +
+				"bq-quarantine-replay -input=<k=v> -max-rps=200\n" +
+				"bq-quarantine-replay -input=<http://host/%20> -max-rps=200\n" +
+				"bq-quarantine-replay -checkpoint-file <dir>=foo -max-rps=200\n" +
+				"bq-quarantine-replay -input=<~/q.jsonl> -bq-project=x\n" +
+				"```\n",
+			want: append([]string{
+				`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:3: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:4: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:5: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:6: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:7: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:8: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				"synthetic.md:9: bq-quarantine-replay combines -input with -bq-project; the CLI rejects that pair with exit status 2",
+			}, wantOtherMissing...),
+		},
+		{
+			name: "bare_command_glob_redirect_still_splits",
+			doc:  "```bash\nbq-quarantine-replay <*.jsonl>/dev/null -max-rps=200\n```\n",
+			want: append([]string{
+				`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+			}, wantOtherMissing...),
+		},
+		{
+			name: "list_indented_fence_heredoc_terminates_and_checks_following_commands",
+			doc: "  1. Run:\n\n" +
+				"     ```bash\n" +
+				"     cat <<'EOF'\n" +
+				"     bq-quarantine-replay -ignored-inside=1\n" +
+				"     EOF\n" +
+				"     bq-quarantine-replay -bad-after=1\n" +
+				"     ```\n",
+			want: append([]string{
+				`synthetic.md:7: bq-quarantine-replay uses unknown flag "-bad-after=1"`,
+			}, wantOtherMissing...),
+		},
+		{
+			name: "heredoc_trailing_space_delimiter_fails_closed_as_unterminated",
+			doc: "```bash\n" +
+				"cat <<'EOF'\n" +
+				"bq-quarantine-replay -ignored-inside=1\n" +
+				"EOF \n" +
+				"```\n",
+			want: append([]string{
+				`synthetic.md:2: unterminated here-document (expected "EOF")`,
+			}, wantAllMissing...),
+		},
+		{
+			name: "heredoc_dash_with_space_indented_terminator_fails_closed",
+			doc: "```bash\n" +
+				"cat <<-'EOF'\n" +
+				"bq-quarantine-replay -ignored-inside=1\n" +
+				"  EOF\n" +
+				"```\n",
+			want: append([]string{
+				`synthetic.md:2: unterminated here-document (expected "EOF")`,
+			}, wantAllMissing...),
+		},
+		{
+			name: "unterminated_heredoc_fails_closed",
+			doc: "```bash\n" +
+				"cat <<'EOF'\n" +
+				"bq-quarantine-replay -ignored-inside=1\n" +
+				"```\n",
+			want: append([]string{
+				`synthetic.md:2: unterminated here-document (expected "EOF")`,
+			}, wantAllMissing...),
+		},
+		{
+			name: "multiline_cmd_subst_inside_unquoted_heredoc_checks_all_lines",
+			doc: "```bash\n" +
+				"cat <<EOF\n" +
+				"$(\n" +
+				"bq-quarantine-replay -max-rps=200\n" +
+				")\n" +
+				"$(echo ok\n" +
+				"bq-quarantine-replay -max-rps=200)\n" +
+				"$(# comment\n" +
+				"bq-quarantine-replay -max-rps=200)\n" +
+				"EOF\n" +
+				"```\n",
+			want: append([]string{
+				`synthetic.md:3: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:6: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:8: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+			}, wantOtherMissing...),
+		},
+		{
+			name: "standalone_arith_let_and_proc_subst_do_not_start_heredocs",
+			doc: "```bash\n" +
+				"(( 1 << 2 ))\n" +
+				"let x=1<<2\n" +
+				"echo ok >(cat <<'INNER')\n" +
+				"bq-quarantine-replay -bad-after=1\n" +
+				"```\n",
+			want: append([]string{
+				`synthetic.md:5: bq-quarantine-replay uses unknown flag "-bad-after=1"`,
+			}, wantOtherMissing...),
+		},
+		{
+			name: "redirect_after_flag_does_not_desync_later_flag_value_placeholder",
+			doc: "```bash\n" +
+				"bq-quarantine-replay -input < /tmp/in.jsonl -checkpoint-file </path/to/ckpt.json> -max-rps=200\n" +
+				"```\n",
+			want: append([]string{
+				"synthetic.md:2: bq-quarantine-replay flag -input is missing its value",
+				`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+			}, wantOtherMissing...),
+		},
+		{
+			name: "unquoted_heredoc_nesting_depth_16_fails_closed",
+			doc: "```bash\n" +
+				"cat <<EOF\n" +
+				strings.Repeat("$(echo ", 15) + "$(bq-quarantine-replay -max-rps=200)" + strings.Repeat(")", 16) + "\n" +
+				"EOF\n" +
+				"```\n",
+			want: append([]string{
+				"synthetic.md:3: shell command substitution nesting exceeds maximum depth (16)",
+			}, wantAllMissing...),
+		},
+		{
+			name: "unquoted_heredoc_nesting_depth_15_still_reports_bad_flag",
+			doc: "```bash\n" +
+				"cat <<EOF\n" +
+				strings.Repeat("$(echo ", 14) + "$(bq-quarantine-replay -max-rps=200)" + strings.Repeat(")", 15) + "\n" +
+				"EOF\n" +
+				"```\n",
+			want: append([]string{
+				`synthetic.md:3: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
 			}, wantOtherMissing...),
 		},
 	}
