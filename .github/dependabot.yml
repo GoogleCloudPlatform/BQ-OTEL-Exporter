@@ -26,6 +26,11 @@ updates:
       # manifests, the builder version in example/Dockerfile, ci.yml and
       # release.yml, and the STOCK_IMAGE tag and digest in ci.yml to the same
       # release. TestCollectorPinsStayInLockstepWithGoMod fails until they match.
+      # The go.opentelemetry.io/otel SDK and API modules in this group can run
+      # ahead of the otel release the pinned Collector itself requires; Go's
+      # minimal version selection builds with the newer one, and
+      # TestOTelAndCollectorGoModVersionAlignment keeps each module family on a
+      # single version in go.mod.
       opentelemetry:
         patterns:
           - "go.opentelemetry.io/*"
