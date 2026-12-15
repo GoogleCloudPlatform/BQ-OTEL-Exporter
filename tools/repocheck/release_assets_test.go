@@ -5596,7 +5596,7 @@ func terraformViewSchemaContractProblems(mainTF string) []string {
 
 	// gen_ai views must use LIKE 'gen_ai.%' (single %), not 'gen_ai.%%'.
 	for _, view := range []string{"v_gen_ai_logs", "v_gen_ai_metrics"} {
-		section := regexp.MustCompile(`(?s)resource "google_bigquery_table" "` + view + `" \{.*?\n\}`).FindString(mainTF)
+		section := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_table" "`+view+`"`)
 		if section == "" {
 			problems = append(problems, fmt.Sprintf("could not find %s view in main.tf", view))
 			continue
@@ -5610,7 +5610,7 @@ func terraformViewSchemaContractProblems(mainTF string) []string {
 	}
 
 	// v_gen_ai_spans must not have backslash-escaped error.type.
-	spansSection := regexp.MustCompile(`(?s)resource "google_bigquery_table" "v_gen_ai_spans" \{.*?\n\}`).FindString(mainTF)
+	spansSection := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_table" "v_gen_ai_spans"`)
 	if spansSection == "" {
 		problems = append(problems, "could not find v_gen_ai_spans view in main.tf")
 	} else {
@@ -5637,6 +5637,19 @@ func TestTerraformViewQueriesMatchSchemaContract(t *testing.T) {
 
 func TestTerraformViewQueriesMatchSchemaContractRejectsMutations(t *testing.T) {
 	base := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
+	for _, tc := range terraformDedupOrderByMutations {
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := mutateTerraformDedupOrderBy(base, tc.spec.resource, tc.newOrder)
+			if mutated == base {
+				t.Fatalf("mutation %s did not modify %s block in deploy/terraform/main.tf", tc.name, tc.spec.resource)
+			}
+			wantSub := fmt.Sprintf("Terraform view %s SQL does not match exporter view SQL", tc.spec.resource)
+			got := terraformViewSchemaContractProblems(mutated)
+			if !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, wantSub) }) {
+				t.Fatalf("terraformViewSchemaContractProblems(%s) = %v, want problem containing %q", tc.name, got, wantSub)
+			}
+		})
+	}
 	for _, tc := range []struct {
 		name     string
 		resource string
@@ -5644,27 +5657,6 @@ func TestTerraformViewQueriesMatchSchemaContractRejectsMutations(t *testing.T) {
 		repl     string
 		wantSub  string
 	}{
-		{
-			name:     "rewrites_logs_dedup_order_by",
-			resource: "otel_logs_dedup",
-			old:      "receive_time_unix_nano DESC,\n          receive_time DESC",
-			repl:     "receive_time ASC",
-			wantSub:  "Terraform view otel_logs_dedup SQL does not match exporter view SQL",
-		},
-		{
-			name:     "rewrites_metrics_dedup_order_by",
-			resource: "otel_metrics_dedup",
-			old:      "receive_time_unix_nano DESC",
-			repl:     "receive_time ASC",
-			wantSub:  "Terraform view otel_metrics_dedup SQL does not match exporter view SQL",
-		},
-		{
-			name:     "rewrites_spans_dedup_order_by",
-			resource: "otel_spans_dedup",
-			old:      "end_time_unix_nano DESC,\n          receive_time_unix_nano DESC",
-			repl:     "receive_time ASC",
-			wantSub:  "Terraform view otel_spans_dedup SQL does not match exporter view SQL",
-		},
 		{
 			name:     "drops_logs_dedup_insert_id_null_guard",
 			resource: "otel_logs_dedup",

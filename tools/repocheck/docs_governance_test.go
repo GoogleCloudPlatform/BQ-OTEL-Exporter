@@ -455,7 +455,7 @@ func normalizeSQLClause(s string) string {
 // leading tie-breaker.
 func dedupTieOrderingProblems(schemaRationale string) []string {
 	doc := docsNormalizeEOL(schemaRationale)
-	normalizedDoc := strings.Join(strings.Fields(doc), " ")
+	normalizedDoc := strings.Join(strings.Fields(markdownUnfencedText(doc)), " ")
 	var problems []string
 
 	if strings.Contains(normalizedDoc, "Today a tie has no deterministic winner") {
@@ -507,10 +507,10 @@ func dedupTieOrderingProblems(schemaRationale string) []string {
 		}
 	}
 
-	dedupSection := testsupport.FirstCapture(`(?s)(?:^|\n)## Deduplication\n(.*?)(?:\n## |\z)`, doc)
-	if dedupSection == "" {
+	if start, end, ok := markdownSectionBounds(doc, "## Deduplication\n"); !ok {
 		problems = append(problems, "docs/schema-rationale.md missing \"## Deduplication\" section")
 	} else {
+		dedupSection := markdownUnfencedText(doc[start:end])
 		dedupBullet := testsupport.FirstCapture(`(?s)(?:^|\n)(- Equal ordering keys can still tie\..*?)(?:\n- |\n### |\z)`, dedupSection)
 		if dedupBullet == "" {
 			problems = append(problems, "docs/schema-rationale.md \"## Deduplication\" section missing tie-ordering bullet")
@@ -519,10 +519,10 @@ func dedupTieOrderingProblems(schemaRationale string) []string {
 		}
 	}
 
-	unsettledSection := testsupport.FirstCapture(`(?s)(?:^|\n)## What is not settled\n(.*?)(?:\n## |\z)`, doc)
-	if unsettledSection == "" {
+	if start, end, ok := markdownSectionBounds(doc, "## What is not settled\n"); !ok {
 		problems = append(problems, "docs/schema-rationale.md missing \"## What is not settled\" section")
 	} else {
+		unsettledSection := markdownUnfencedText(doc[start:end])
 		unsettledBullet := testsupport.FirstCapture("(?s)(?:^|\\n)(- \\*\\*Settled `\\*_dedup` `ORDER BY` keys\\.\\*\\*.*?)(?:\\n- \\*\\*|\\z)", unsettledSection)
 		if unsettledBullet == "" {
 			problems = append(problems, "docs/schema-rationale.md missing settled \"Settled `*_dedup` `ORDER BY` keys\" bullet")
@@ -608,12 +608,72 @@ func markdownSectionBounds(doc, heading string) (start, end int, ok bool) {
 	return start, len(doc), true
 }
 
+func markdownUnfencedSpans(text string) [][2]int {
+	var spans [][2]int
+	var fenceChar byte
+	var fenceLen int
+	spanStart := 0
+	pos := 0
+	for pos <= len(text) {
+		lineEnd := strings.IndexByte(text[pos:], '\n')
+		var rawLine string
+		var nextPos int
+		if lineEnd < 0 {
+			rawLine = text[pos:]
+			nextPos = len(text) + 1
+		} else {
+			rawLine = text[pos : pos+lineEnd]
+			nextPos = pos + lineEnd + 1
+		}
+		line := strings.TrimSuffix(rawLine, "\r")
+		if fenceChar == 0 {
+			if fc, fl, isOpen := parseMarkdownFenceOpen(line); isOpen {
+				if spanStart >= 0 && pos > spanStart {
+					spans = append(spans, [2]int{spanStart, pos})
+				}
+				fenceChar, fenceLen = fc, fl
+				spanStart = -1
+			}
+		} else if isMarkdownFenceClose(line, fenceChar, fenceLen) {
+			fenceChar, fenceLen = 0, 0
+			spanStart = min(nextPos, len(text))
+		}
+		pos = nextPos
+	}
+	if fenceChar == 0 && spanStart >= 0 && spanStart <= len(text) {
+		spans = append(spans, [2]int{spanStart, len(text)})
+	}
+	return spans
+}
+
+func markdownUnfencedText(text string) string {
+	spans := markdownUnfencedSpans(text)
+	if len(spans) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, s := range spans {
+		b.WriteString(text[s[0]:s[1]])
+	}
+	return b.String()
+}
+
 func replaceInSection(doc, heading, old, repl string) string {
+	if old == "" {
+		return doc
+	}
 	start, end, ok := markdownSectionBounds(doc, heading)
 	if !ok {
 		return doc
 	}
-	return doc[:start] + strings.Replace(doc[start:end], old, repl, 1) + doc[end:]
+	section := doc[start:end]
+	for _, span := range markdownUnfencedSpans(section) {
+		if idx := strings.Index(section[span[0]:span[1]], old); idx >= 0 {
+			abs := start + span[0] + idx
+			return doc[:abs] + repl + doc[abs+len(old):]
+		}
+	}
+	return doc
 }
 
 func TestReplaceInSectionBoundedToSection(t *testing.T) {
@@ -624,11 +684,15 @@ func TestReplaceInSectionBoundedToSection(t *testing.T) {
 		"## Target",
 		"```markdown",
 		"## Fake heading inside backtick fence",
+		"fenced_only_token",
+		"fenced_then_prose_token",
 		"```",
 		"~~~markdown",
 		"## Fake heading inside tilde fence",
+		"tilde_fenced_only_token",
 		"~~~",
 		"target_only_token",
+		"fenced_then_prose_token",
 		"",
 		"## Following",
 		"shared_token",
@@ -678,6 +742,51 @@ func TestReplaceInSectionBoundedToSection(t *testing.T) {
 			want:    strings.Replace(doc, "target_only_token", "updated_token", 1),
 		},
 		{
+			name:    "ignores_token_only_inside_backtick_fence",
+			input:   doc,
+			heading: "## Target\n",
+			old:     "fenced_only_token",
+			repl:    "corrupted_token",
+			want:    doc,
+		},
+		{
+			name:    "ignores_token_only_inside_tilde_fence",
+			input:   doc,
+			heading: "## Target\n",
+			old:     "tilde_fenced_only_token",
+			repl:    "corrupted_token",
+			want:    doc,
+		},
+		{
+			name:    "skips_fenced_occurrence_and_replaces_prose_occurrence",
+			input:   doc,
+			heading: "## Target\n",
+			old:     "fenced_then_prose_token",
+			repl:    "updated_prose_token",
+			want: strings.Join([]string{
+				"## Preceding",
+				"shared_token",
+				"",
+				"## Target",
+				"```markdown",
+				"## Fake heading inside backtick fence",
+				"fenced_only_token",
+				"fenced_then_prose_token",
+				"```",
+				"~~~markdown",
+				"## Fake heading inside tilde fence",
+				"tilde_fenced_only_token",
+				"~~~",
+				"target_only_token",
+				"updated_prose_token",
+				"",
+				"## Following",
+				"shared_token",
+				"following_only_token",
+				"",
+			}, "\n"),
+		},
+		{
 			name:    "does_not_spill_into_following_section",
 			input:   doc,
 			heading: "## Target\n",
@@ -708,6 +817,14 @@ func TestReplaceInSectionBoundedToSection(t *testing.T) {
 			old:     "target_only_token",
 			repl:    "updated_token",
 			want:    strings.Replace(crlfDoc, "target_only_token", "updated_token", 1),
+		},
+		{
+			name:    "crlf_ignores_token_inside_fenced_block",
+			input:   crlfDoc,
+			heading: "## Target\n",
+			old:     "fenced_only_token",
+			repl:    "corrupted_token",
+			want:    crlfDoc,
 		},
 		{
 			name:    "crlf_does_not_spill_into_following_section",
@@ -885,6 +1002,27 @@ func TestDocsSchemaRationaleDedupTieOrderingRejectsMutations(t *testing.T) {
 					"increases strictly across backoff retries")
 			},
 			wantSubs: "inaccurate wall-clock monotonicity claim \"increases strictly\"",
+		},
+		{
+			name: "ignores_fenced_headings_and_fenced_bullets_in_dedup_checks",
+			mutate: func(s string) string {
+				withPrefixFence := "```markdown\n## Deduplication\n- Equal ordering keys can still tie.\n```\n\n" + s
+				return replaceInSection(withPrefixFence, "## Deduplication\n",
+					"The promise is deliberately narrow:",
+					"```markdown\n## Fake Heading Inside Dedup\n- Equal ordering keys can still tie. broken\n```\n\nThe promise is deliberately narrow:")
+			},
+		},
+		{
+			name: "rejects_order_by_contract_satisfied_only_inside_fence",
+			mutate: func(s string) string {
+				drifted := replaceInSection(s, "## Deduplication\n",
+					"ORDER BY receive_time_unix_nano DESC, receive_time DESC",
+					"ORDER BY receive_time_unix_nano DESC")
+				return replaceInSection(drifted, "## Deduplication\n",
+					"The promise is deliberately narrow:",
+					"```markdown\n- Equal ordering keys can still tie.\n  `otel_logs_dedup`: `ORDER BY receive_time_unix_nano DESC, receive_time DESC`\n```\n\nThe promise is deliberately narrow:")
+			},
+			wantSubs: "## Deduplication tie-ordering bullet missing `otel_logs_dedup`: `ORDER BY receive_time_unix_nano DESC, receive_time DESC`",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
