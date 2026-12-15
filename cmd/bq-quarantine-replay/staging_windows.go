@@ -6,11 +6,19 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"syscall"
 
 	"golang.org/x/sys/windows"
 )
+
+func isStagingMetadataCapabilityErr(err error) bool {
+	return errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, errors.ErrUnsupported) ||
+		errors.Is(err, windows.ERROR_NOT_SUPPORTED) ||
+		errors.Is(err, windows.ERROR_INVALID_FUNCTION)
+}
 
 func hasMultipleHardLinks(os.FileInfo) bool {
 	return false
@@ -24,25 +32,25 @@ func supportsStagedACLVerification() bool {
 	return true
 }
 
-func verifyStagedOutputSecurity(_ string, targetFile *os.File, targetFI os.FileInfo, stagedFile outputFile, stagedFI os.FileInfo) bool {
+func verifyStagedOutputSecurity(_ string, targetFile *os.File, targetFI os.FileInfo, stagedFile outputFile, stagedFI os.FileInfo) (bool, error) {
 	if targetFile == nil || targetFI == nil || stagedFile == nil || stagedFI == nil {
-		return false
+		return false, nil
 	}
 	if stagedFI.Mode().Perm() != targetFI.Mode().Perm() {
-		return false
+		return false, nil
 	}
 	if hasMultipleWindowsHardLinks(targetFile) {
-		return false
+		return false, nil
 	}
 	targetSDDL, ok := readWindowsFileSDDL(targetFile)
 	if !ok {
-		return false
+		return false, nil
 	}
 	stagedSDDL, ok := readWindowsFileSDDL(stagedFile)
 	if !ok {
-		return false
+		return false, nil
 	}
-	return targetSDDL == stagedSDDL
+	return targetSDDL == stagedSDDL, nil
 }
 
 func hasMultipleWindowsHardLinks(f *os.File) bool {

@@ -344,15 +344,17 @@ func (zeroSizeFileInfo) Size() int64 { return 0 }
 // regular single-link non-symlink targets without setuid/setgid/sticky bits in
 // a writable directory, the first non-empty write stages in a sibling temp
 // file after verifying UID, GID, mode, and ACL/xattr/SDDL parity, syncs,
-// closes both handles, re-checks destination and temp identities and hard-link
-// counts right before atomically renaming into place, and reopens without
-// O_APPEND. If a Stat, write, sync, close, or pre-rename identity check fails,
-// the staged temp file is discarded without altering the original file (a
-// later succeeding record can still replace it when the original handle
-// remains valid). Platforms without staged ACL verification (such as
-// darwin/BSD), zero-size targets, special mode bits, symlinks, hard links,
-// unverified metadata/ACL mismatches, read-only/bind targets, and test
-// outputFile fakes fall back to in-place writes.
+// closes both handles, re-checks destination and temp identities and types
+// (plus hard-link counts on Unix; on Windows hard-link counts are checked via
+// the open target handle before staging because os.FileInfo does not expose
+// link counts) right before atomically renaming into place, and reopens
+// without O_APPEND. If a Stat, non-capability Chmod/xattr, write, sync, close,
+// or pre-rename identity check fails, the staged temp file is discarded
+// without altering the original file (a later succeeding record can still
+// replace it when the original handle remains valid). Platforms without staged
+// ACL verification (such as darwin/BSD), zero-size targets, special mode bits,
+// symlinks, hard links, unverified metadata/ACL mismatches, read-only/bind
+// targets, and test outputFile fakes fall back to in-place writes.
 type deferredTruncateFile struct {
 	mu        sync.Mutex
 	file      outputFile
@@ -497,7 +499,10 @@ func (w *deferredTruncateFile) stageFirstRegularWriteLocked(p []byte, fi os.File
 	wantPerm := fi.Mode().Perm()
 	if cerr := chmodder.Chmod(wantPerm); cerr != nil {
 		cleanupTmp()
-		return false, 0, nil
+		if isStagingMetadataCapabilityErr(cerr) {
+			return false, 0, nil
+		}
+		return true, 0, fmt.Errorf("chmod staged output %q: %w", w.name, cerr)
 	}
 	preWriteFI, err := tmp.Stat()
 	if err != nil {
@@ -508,7 +513,12 @@ func (w *deferredTruncateFile) stageFirstRegularWriteLocked(p []byte, fi os.File
 		cleanupTmp()
 		return false, 0, nil
 	}
-	if !verifyStagedOutputSecurity(targetDir, osFile, fi, tmp, preWriteFI) {
+	secOK, err := verifyStagedOutputSecurity(targetDir, osFile, fi, tmp, preWriteFI)
+	if err != nil {
+		cleanupTmp()
+		return true, 0, fmt.Errorf("verifying staged output security %q: %w", w.name, err)
+	}
+	if !secOK {
 		cleanupTmp()
 		return false, 0, nil
 	}

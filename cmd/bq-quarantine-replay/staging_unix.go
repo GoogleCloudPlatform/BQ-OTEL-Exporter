@@ -6,9 +6,23 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"syscall"
 )
+
+// isStagingMetadataCapabilityErr reports whether err indicates a permission or
+// unsupported-feature failure when adjusting or reading staged file metadata,
+// where falling back to in-place writes is safe. Unexpected or I/O errors
+// (such as EIO) return false so callers discard the temp file and fail closed.
+func isStagingMetadataCapabilityErr(err error) bool {
+	return errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, errors.ErrUnsupported) ||
+		errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.ENOTSUP) ||
+		errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.ENOSYS)
+}
 
 func hasMultipleHardLinks(fi os.FileInfo) bool {
 	if fi == nil {

@@ -16,7 +16,11 @@ import (
 	"strings"
 	"testing"
 
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/ptrace"
 	"golang.org/x/sys/unix"
+
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cli/quarantinereplay"
 )
 
 const umaskHelperEnv = "BQ_QUARANTINE_REPLAY_UMASK_HELPER"
@@ -432,6 +436,144 @@ func TestDeferredTruncateFileLinuxACLParity(t *testing.T) {
 				}
 				if want := "in-place\n"; string(got) != want {
 					t.Fatalf("out.jsonl = %q, want %q", got, want)
+				}
+				if leftover := leftoverTmpFiles(t, dir); len(leftover) > 0 {
+					t.Fatalf("leftover staging temp files %q in %q", leftover, dir)
+				}
+			})
+		}
+	})
+
+	t.Run("xattr_eio_fails_closed_and_preserves_original", func(t *testing.T) {
+		makeTraces := func(name string) ptrace.Traces {
+			td := ptrace.NewTraces()
+			sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+			sp.SetName(name)
+			sp.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+			sp.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, 7, 8})
+			return td
+		}
+		const orig = "preexisting-must-survive-xattr-eio\n"
+		for _, tc := range []struct {
+			name        string
+			fdXattrFn   func(targetFD, fd int, attr string) ([]byte, bool, error)
+			pathXattrFn func(path, attr string) ([]byte, bool, error)
+		}{
+			{
+				name: "posix_acl_fd_eio",
+				fdXattrFn: func(_, _ int, attr string) ([]byte, bool, error) {
+					if attr == "system.posix_acl_access" {
+						return nil, false, unix.EIO
+					}
+					return nil, false, unix.ENODATA
+				},
+			},
+			{
+				name: "optional_selinux_fd_eio",
+				fdXattrFn: func(_, _ int, attr string) ([]byte, bool, error) {
+					if attr == "security.selinux" {
+						return nil, false, unix.EIO
+					}
+					return nil, false, unix.ENODATA
+				},
+			},
+			{
+				name: "dir_default_acl_path_eio",
+				fdXattrFn: func(_, _ int, _ string) ([]byte, bool, error) {
+					return nil, false, unix.ENODATA
+				},
+				pathXattrFn: func(_, attr string) ([]byte, bool, error) {
+					if attr == "system.posix_acl_default" {
+						return nil, false, unix.EIO
+					}
+					return nil, false, unix.ENODATA
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				outPath := filepath.Join(dir, "out.jsonl")
+				if err := os.WriteFile(outPath, []byte(orig), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				w := newDeferredTruncateFile(origFile)
+				t.Cleanup(func() { _ = w.Close() })
+
+				targetFD := int(origFile.Fd())
+				var tmpSpy *spyTempFile
+				var stagedPath string
+				var removedPath string
+				renameCalled := false
+
+				origCreate := createTempOutput
+				origRemove := removeStagedOutput
+				origRename := renameStagedOutput
+				origFDXattr := readFDXattr
+				origPathXattr := readPathXattr
+				t.Cleanup(func() {
+					createTempOutput = origCreate
+					removeStagedOutput = origRemove
+					renameStagedOutput = origRename
+					readFDXattr = origFDXattr
+					readPathXattr = origPathXattr
+				})
+
+				createTempOutput = func(d, pattern string) (outputFile, error) {
+					tf, cerr := os.CreateTemp(d, pattern)
+					if cerr != nil {
+						return nil, cerr
+					}
+					stagedPath = tf.Name()
+					tmpSpy = &spyTempFile{File: tf}
+					return tmpSpy, nil
+				}
+				removeStagedOutput = func(p string) error {
+					removedPath = p
+					return os.Remove(p)
+				}
+				renameStagedOutput = func(oldPath, newPath string) error {
+					renameCalled = true
+					return os.Rename(oldPath, newPath)
+				}
+				readFDXattr = func(fd int, attr string) ([]byte, bool, error) {
+					return tc.fdXattrFn(targetFD, fd, attr)
+				}
+				if tc.pathXattrFn != nil {
+					readPathXattr = tc.pathXattrFn
+				} else {
+					readPathXattr = func(_, _ string) ([]byte, bool, error) { return nil, false, unix.ENODATA }
+				}
+
+				sink := quarantinereplay.NewJSONWriterSink(w)
+				exportErr := sink.ExportTraces(t.Context(), makeTraces("xattr-eio"))
+				if !errors.Is(exportErr, unix.EIO) {
+					t.Fatalf("ExportTraces() = %v, want unix.EIO", exportErr)
+				}
+				if strings.Contains(exportErr.Error(), "rollback") {
+					t.Fatalf("ExportTraces() = %v, unexpected rollback error", exportErr)
+				}
+				if tmpSpy == nil || tmpSpy.writeCalls != 0 || tmpSpy.closeCalls != 1 {
+					t.Fatalf("tmpSpy = %+v, want writeCalls=0 closeCalls=1", tmpSpy)
+				}
+				if renameCalled {
+					t.Fatal("renameStagedOutput called after xattr EIO")
+				}
+				if removedPath != stagedPath {
+					t.Fatalf("removedPath = %q, want %q", removedPath, stagedPath)
+				}
+				if cerr := w.Close(); cerr != nil {
+					t.Fatalf("Close() = %v, want nil", cerr)
+				}
+				got, err := os.ReadFile(outPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(got) != orig {
+					t.Fatalf("out.jsonl = %q, want original %q preserved", got, orig)
 				}
 				if leftover := leftoverTmpFiles(t, dir); len(leftover) > 0 {
 					t.Fatalf("leftover staging temp files %q in %q", leftover, dir)

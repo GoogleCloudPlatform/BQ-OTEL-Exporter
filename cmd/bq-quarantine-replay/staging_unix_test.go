@@ -662,6 +662,7 @@ func TestDeferredTruncateFileUnixStagingFallbacksAndHardLinks(t *testing.T) {
 				var stagedPath string
 				var removedPath string
 				renameCalled := false
+				origCloseCalls := 0
 
 				origCreate := createTempOutput
 				origClose := closeOutputFile
@@ -695,6 +696,7 @@ func TestDeferredTruncateFileUnixStagingFallbacksAndHardLinks(t *testing.T) {
 				closeOutputFile = func(f outputFile) error {
 					cerr := origClose(f)
 					if f == origFile {
+						origCloseCalls++
 						switch tc.linkTarget {
 						case "dest_before_rename":
 							if lerr := os.Link(outPath, extraLink); lerr != nil {
@@ -728,6 +730,14 @@ func TestDeferredTruncateFileUnixStagingFallbacksAndHardLinks(t *testing.T) {
 				if renameCalled {
 					t.Fatal("renameStagedOutput called despite concurrent hard link")
 				}
+				if tc.linkTarget == "tmp_before_stat" {
+					if origCloseCalls != 0 {
+						t.Fatalf("origFile close calls = %d, want 0 when post-sync hard-link guard fires", origCloseCalls)
+					}
+					if _, serr := w.Stat(); serr != nil {
+						t.Fatalf("w.Stat() after post-sync hard-link guard = %v, want nil (origFile still open)", serr)
+					}
+				}
 				if removedPath != stagedPath {
 					t.Fatalf("removedPath = %q, want %q", removedPath, stagedPath)
 				}
@@ -745,6 +755,101 @@ func TestDeferredTruncateFileUnixStagingFallbacksAndHardLinks(t *testing.T) {
 					t.Fatalf("out.jsonl = %q, want %q", got, orig)
 				}
 			})
+		}
+	})
+
+	t.Run("chmod_eio_discards_temp_and_preserves_original", func(t *testing.T) {
+		if !supportsStagedACLVerification() {
+			t.Skip("staged replacement requires platform ACL verification")
+		}
+		const orig = "preexisting-must-survive-chmod-eio\n"
+		dir := t.TempDir()
+		outPath := filepath.Join(dir, "out.jsonl")
+		if err := os.WriteFile(outPath, []byte(orig), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(outPath, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := newDeferredTruncateFile(origFile)
+		t.Cleanup(func() { _ = w.Close() })
+
+		var tmpSpy *spyTempFile
+		var stagedPath string
+		var removedPath string
+		renameCalled := false
+
+		origCreate := createTempOutput
+		origRemove := removeStagedOutput
+		origRename := renameStagedOutput
+		t.Cleanup(func() {
+			createTempOutput = origCreate
+			removeStagedOutput = origRemove
+			renameStagedOutput = origRename
+		})
+		createTempOutput = func(d, pattern string) (outputFile, error) {
+			tf, cerr := os.CreateTemp(d, pattern)
+			if cerr != nil {
+				return nil, cerr
+			}
+			stagedPath = tf.Name()
+			tmpSpy = &spyTempFile{
+				File:     tf,
+				chmodErr: &os.PathError{Op: "chmod", Path: tf.Name(), Err: syscall.EIO},
+			}
+			return tmpSpy, nil
+		}
+		removeStagedOutput = func(p string) error {
+			removedPath = p
+			return os.Remove(p)
+		}
+		renameStagedOutput = func(oldPath, newPath string) error {
+			renameCalled = true
+			return os.Rename(oldPath, newPath)
+		}
+
+		sink := quarantinereplay.NewJSONWriterSink(w)
+		exportErr := sink.ExportTraces(t.Context(), makeTraces("chmod-eio"))
+		if !errors.Is(exportErr, syscall.EIO) {
+			t.Fatalf("ExportTraces() = %v, want syscall.EIO", exportErr)
+		}
+		if strings.Contains(exportErr.Error(), "rollback") {
+			t.Fatalf("ExportTraces() = %v, unexpected rollback error", exportErr)
+		}
+		if tmpSpy == nil || tmpSpy.chmodCalls != 1 || tmpSpy.writeCalls != 0 || tmpSpy.closeCalls != 1 {
+			t.Fatalf("tmpSpy = %+v, want chmodCalls=1 writeCalls=0 closeCalls=1", tmpSpy)
+		}
+		if renameCalled {
+			t.Fatal("renameStagedOutput called after Chmod EIO")
+		}
+		if removedPath != stagedPath {
+			t.Fatalf("removedPath = %q, want %q", removedPath, stagedPath)
+		}
+		if _, serr := os.Stat(stagedPath); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("staged temp %q still exists: %v", stagedPath, serr)
+		}
+		if cerr := w.Close(); cerr != nil {
+			t.Fatalf("Close() = %v, want nil", cerr)
+		}
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != orig {
+			t.Fatalf("out.jsonl = %q, want original %q preserved", got, orig)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".bq-replay-tmp-") {
+				t.Fatalf("leftover staging temp file %q", entry.Name())
+			}
 		}
 	})
 }

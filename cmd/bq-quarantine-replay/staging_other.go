@@ -5,7 +5,14 @@
 
 package main
 
-import "os"
+import (
+	"errors"
+	"os"
+)
+
+func isStagingMetadataCapabilityErr(err error) bool {
+	return errors.Is(err, os.ErrPermission) || errors.Is(err, errors.ErrUnsupported)
+}
 
 func hasMultipleHardLinks(os.FileInfo) bool {
 	return false
@@ -19,6 +26,6 @@ func supportsStagedACLVerification() bool {
 	return false
 }
 
-func verifyStagedOutputSecurity(string, *os.File, os.FileInfo, outputFile, os.FileInfo) bool {
-	return false
+func verifyStagedOutputSecurity(string, *os.File, os.FileInfo, outputFile, os.FileInfo) (bool, error) {
+	return false, nil
 }

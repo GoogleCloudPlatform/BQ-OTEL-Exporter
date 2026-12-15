@@ -2735,7 +2735,7 @@ func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 					return nil, cerr
 				}
 				stagedPath = tf.Name()
-				tmpSpy = &spyTempFile{File: tf, chmodErr: errors.New("staged chmod denied")}
+				tmpSpy = &spyTempFile{File: tf, chmodErr: &os.PathError{Op: "chmod", Path: tf.Name(), Err: os.ErrPermission}}
 				return tmpSpy, nil
 			}
 			removed := ""
@@ -2923,6 +2923,107 @@ func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 					t.Fatalf("out.jsonl = %q, want %q", got, tc.wantDestContent)
 				}
 			})
+		}
+	})
+
+	t.Run("staging_prerename_destination_lstat_error_fails_closed", func(t *testing.T) {
+		if !supportsStagedACLVerification() {
+			t.Skip("staged replacement requires platform ACL verification")
+		}
+		const orig = "preexisting-before-prerename-lstat-err\n"
+		dir := t.TempDir()
+		outPath := filepath.Join(dir, "out.jsonl")
+		if err := os.WriteFile(outPath, []byte(orig), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := newDeferredTruncateFile(origFile)
+		t.Cleanup(func() { _ = w.Close() })
+
+		var stagedPath string
+		var removedPath string
+		renameCalled := false
+		destLstatCalls := 0
+		injectedErr := errors.New("prerename dest lstat io error")
+
+		origCreate := createTempOutput
+		origLstat := lstatOutputFile
+		origRemove := removeStagedOutput
+		origRename := renameStagedOutput
+		t.Cleanup(func() {
+			createTempOutput = origCreate
+			lstatOutputFile = origLstat
+			removeStagedOutput = origRemove
+			renameStagedOutput = origRename
+		})
+
+		createTempOutput = func(d, pattern string) (outputFile, error) {
+			tf, cerr := os.CreateTemp(d, pattern)
+			if cerr != nil {
+				return nil, cerr
+			}
+			stagedPath = tf.Name()
+			return tf, nil
+		}
+		lstatOutputFile = func(name string) (os.FileInfo, error) {
+			if name == outPath {
+				destLstatCalls++
+				if destLstatCalls == 2 {
+					return nil, injectedErr
+				}
+			}
+			return origLstat(name)
+		}
+		removeStagedOutput = func(p string) error {
+			removedPath = p
+			return os.Remove(p)
+		}
+		renameStagedOutput = func(oldPath, newPath string) error {
+			renameCalled = true
+			return os.Rename(oldPath, newPath)
+		}
+
+		sink := quarantinereplay.NewJSONWriterSink(w)
+		err = sink.ExportTraces(t.Context(), makeTraces("prerename-lstat-err"))
+		if !errors.Is(err, injectedErr) || !strings.Contains(err.Error(), "verifying output") {
+			t.Fatalf("ExportTraces() = %v, want verifying output error wrapping %v", err, injectedErr)
+		}
+		if strings.Contains(err.Error(), "rollback") {
+			t.Fatalf("ExportTraces() = %v, unexpected rollback error", err)
+		}
+		if destLstatCalls != 2 {
+			t.Fatalf("destLstatCalls = %d, want 2", destLstatCalls)
+		}
+		if renameCalled {
+			t.Fatal("renameStagedOutput called despite pre-rename destination Lstat error")
+		}
+		if removedPath != stagedPath {
+			t.Fatalf("removedPath = %q, want %q", removedPath, stagedPath)
+		}
+		if _, serr := os.Stat(stagedPath); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("staged temp %q still exists: %v", stagedPath, serr)
+		}
+		if cerr := w.Close(); cerr != nil {
+			t.Fatalf("Close() = %v, want nil", cerr)
+		}
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != orig {
+			t.Fatalf("out.jsonl = %q, want %q", got, orig)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".bq-replay-tmp-") {
+				t.Fatalf("leftover staging temp file %q", entry.Name())
+			}
 		}
 	})
 
