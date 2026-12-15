@@ -1167,50 +1167,26 @@ func promValidateFuncArgs(p *promAlertJoinParser, fn string, sig promAlertFuncSi
 	return valid
 }
 
-func isPromExpandVarRune(r rune) bool {
-	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
-}
-
-// promExtractExpandVar mirrors Go's regexp.extract for $name / ${name} templates.
-func promExtractExpandVar(str string) (name string, num int, rest string, ok bool) {
-	if str == "" {
-		return "", -1, "", false
+// promTemplateRefs expands rep with the standard library to find whether it
+// has literal text and which capture groups it references, so the template
+// grammar always matches the Go release in use.
+func promTemplateRefs(re *regexp.Regexp, rep string) (hasLiteral bool, refs []int) {
+	n := re.NumSubexp() + 1
+	unset := make([]int, 2*n)
+	for i := range unset {
+		unset[i] = -1
 	}
-	brace := false
-	if str[0] == '{' {
-		brace = true
-		str = str[1:]
+	if len(re.ExpandString(nil, rep, "", unset)) > 0 {
+		return true, nil
 	}
-	i := 0
-	for i < len(str) {
-		r, size := utf8.DecodeRuneInString(str[i:])
-		if !isPromExpandVarRune(r) {
-			break
+	for g := 0; g < n; g++ {
+		m := slices.Clone(unset)
+		m[2*g], m[2*g+1] = 0, 1
+		if len(re.ExpandString(nil, rep, "x", m)) > 0 {
+			refs = append(refs, g)
 		}
-		i += size
 	}
-	if i == 0 {
-		return "", -1, "", false
-	}
-	name = str[:i]
-	if brace {
-		if i >= len(str) || str[i] != '}' {
-			return "", -1, "", false
-		}
-		i++
-	}
-	num = 0
-	for j := 0; j < len(name); j++ {
-		if name[j] < '0' || name[j] > '9' || num >= 1e8 {
-			num = -1
-			break
-		}
-		num = num*10 + int(name[j]-'0')
-	}
-	if name[0] == '0' && len(name) > 1 {
-		num = -1
-	}
-	return name, num, str[i:], true
+	return false, refs
 }
 
 func promSyntaxRuneBounds(re *syntax.Regexp) (minRunes, maxRunes int, matchable bool) {
@@ -1443,50 +1419,32 @@ func promReplacementCanBeEmpty(rep string, re *regexp.Regexp, rawSyn *syntax.Reg
 		}
 		return len(re.ExpandString(nil, rep, "", re.FindStringSubmatchIndex(""))) == 0
 	}
-	if rep == "" {
-		return true
+	hasLiteral, refs := promTemplateRefs(re, rep)
+	if hasLiteral {
+		return false
 	}
-	subexpNames := re.SubexpNames()
-	numSubexp := re.NumSubexp()
-	template := rep
-	for len(template) > 0 {
-		before, after, ok := strings.Cut(template, "$")
-		if !ok {
-			return false
-		}
-		if before != "" {
-			return false
-		}
-		if after != "" && after[0] == '$' {
-			return false
-		}
-		name, num, rest, ok := promExtractExpandVar(after)
-		if !ok {
-			return false
-		}
-		template = rest
-		capIdx := -1
-		if num >= 0 {
-			if num <= numSubexp {
-				capIdx = num
-			}
-		} else {
-			matchCount := 0
-			for i := 1; i < len(subexpNames); i++ {
-				if subexpNames[i] == name {
-					capIdx = i
-					matchCount++
-				}
-			}
-			if matchCount != 1 {
-				capIdx = -1
-			}
-		}
-		if capIdx == 0 {
+	names := re.SubexpNames()
+	for _, g := range refs {
+		if g == 0 {
 			if srcSurviving || !re.MatchString("") {
 				return false
 			}
-		} else if capIdx > 0 && promCaptureMustBeNonEmpty(rawSyn, capIdx, srcSurviving) {
+			continue
+		}
+		// A name shared by several groups expands to whichever took part in
+		// the match, so one obligatory group does not make the output non-empty.
+		if names[g] != "" {
+			shared := 0
+			for _, nm := range names {
+				if nm == names[g] {
+					shared++
+				}
+			}
+			if shared > 1 {
+				continue
+			}
+		}
+		if promCaptureMustBeNonEmpty(rawSyn, g, srcSurviving) {
 			return false
 		}
 	}
@@ -2627,11 +2585,12 @@ func (p *promAlertJoinParser) parseInfoLabelSelector() (promAlertExprVal, bool) 
 			nonEmptyMatcher = val == ""
 		case "=~", "!~":
 			re, err := regexp.Compile("^(?s:" + val + ")$")
-			if err != nil {
+			switch {
+			case err != nil:
 				p.problems = append(p.problems, fmt.Sprintf("%s: info() label selector invalid regex %q: %v", p.prefix, val, err))
-			} else if op == "=~" {
+			case op == "=~":
 				nonEmptyMatcher = !re.MatchString("")
-			} else {
+			default:
 				nonEmptyMatcher = re.MatchString("")
 			}
 		}
@@ -7567,6 +7526,36 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 				"description": "Collector {{ $labels.instance }} (job {{ $labels.job }})",
 			},
 			wantSub:   `annotation summary references {{ $labels.service_name }}, which is not preserved by the expression`,
+			forbidSub: `could not parse PromQL expression`,
+		},
+		{
+			name: "rejects_info_neq_nonempty_data_label_in_annotation",
+			expr: `info({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, {env!="dev"}) >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.env }}",
+				"description": "Collector {{ $labels.instance }} (job {{ $labels.job }})",
+			},
+			wantSub:   `annotation summary references {{ $labels.env }}, which is not preserved by the expression`,
+			forbidSub: `could not parse PromQL expression`,
+		},
+		{
+			name: "rejects_info_eq_empty_data_label_in_annotation",
+			expr: `info({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, {service_name=~".+", env=""}) >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.env }}",
+				"description": "Collector {{ $labels.instance }} (job {{ $labels.job }})",
+			},
+			wantSub:   `annotation summary references {{ $labels.env }}, which is not preserved by the expression`,
+			forbidSub: `could not parse PromQL expression`,
+		},
+		{
+			name: "rejects_info_nre_nonempty_data_label_in_annotation",
+			expr: `info({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, {env!~"dev"}) >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.env }}",
+				"description": "Collector {{ $labels.instance }} (job {{ $labels.job }})",
+			},
+			wantSub:   `annotation summary references {{ $labels.env }}, which is not preserved by the expression`,
 			forbidSub: `could not parse PromQL expression`,
 		},
 		{
