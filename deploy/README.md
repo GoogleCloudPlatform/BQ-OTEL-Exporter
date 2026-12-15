@@ -182,26 +182,48 @@ For crash-replay durability, enable the `file_storage` extension:
          ```
 
          If an existing digit-leading release (such as `1-prod`) was installed from an unreleased build whose `StatefulSet.spec.serviceName` is already `<release>-headless`, do **not** pin `persistentQueue.serviceName: "<release>"` (that would try to mutate the immutable `spec.serviceName`), and note that offline `helm template` rejects `1-prod-headless` as non-DNS-1035; upgrade with a live `helm upgrade` (where `lookup` preserves the existing `spec.serviceName`) or run the `--cascade=orphan` cutover below with an explicit DNS-1035 `serviceName` (or re-create the release with a DNS-1035 release name).
-       - **Release-name and DNS-1035 Service requirements**: Explicit `persistentQueue.serviceName` values distinct from `<release>` create a dedicated headless Service and are validated as DNS-1035 labels (starting with a lowercase letter). Leaving `persistentQueue.serviceName` empty on a digit-leading release (such as `1-prod`) or a release whose `<release>-headless` exceeds 63 characters fails fresh installs and offline `helm template` renders because `<release>-headless` is not a valid DNS-1035 Service name (1-63 characters starting with a lowercase letter), while live `helm upgrade` still preserves an existing StatefulSet's `spec.serviceName` via `lookup`: for offline upgrades of an existing digit-leading DNS-1123 release whose `StatefulSet.spec.serviceName` already equals `<release>`, pin `persistentQueue.serviceName: "<release>"` without creating a new headless Service. Because `templates/service.yaml` still names the primary ClusterIP `Service` `<release>`, overriding `persistentQueue.serviceName` alone cannot make a digit-leading release such as `1-prod` valid on clusters that require a leading letter on `Service` names. For fresh installs or a new dedicated headless Service, use a lowercase-letter-starting DNS-1035 release name of at most 53 characters (Helm's 53-character release-name limit, which also keeps `<release>-headless` within 63 characters) and, if needed, set an explicit DNS-1035 `persistentQueue.serviceName`.
+       - **Release-name and DNS-1035 Service requirements**: Explicit `persistentQueue.serviceName` values distinct from `<release>` create a dedicated headless Service and are validated as DNS-1035 labels (starting with a lowercase letter). Leaving `persistentQueue.serviceName` empty on a digit-leading release (such as `1-prod`) or a release whose `<release>-headless` exceeds 63 characters fails fresh installs and offline `helm template` renders because `<release>-headless` is not a valid DNS-1035 Service name (1-63 characters starting with a lowercase letter), while live `helm upgrade` still preserves an existing StatefulSet's `spec.serviceName` via `lookup`: for offline upgrades of an existing digit-leading DNS-1123 release whose `StatefulSet.spec.serviceName` already equals `<release>`, pin `persistentQueue.serviceName: "<release>"` without creating a new headless Service. Because `templates/service.yaml` still names the primary ClusterIP `Service` `<release>`, overriding `persistentQueue.serviceName` alone cannot make a digit-leading release such as `1-prod` valid on clusters that require a leading letter on `Service` names. For fresh installs or a new dedicated headless Service, use a lowercase-letter-starting DNS-1035 release name of at most 52 characters and, if needed, set an explicit DNS-1035 `persistentQueue.serviceName`. Helm's 53-character release-name limit keeps `<release>-headless` within 63 characters, but it is one character too long for a StatefulSet: the StatefulSet controller labels each pod `controller-revision-hash: <release>-<hash>` with a hash of up to 10 characters, and Kubernetes rejects label values longer than 63 characters, so the pods of a 53-character release can fail to be created.
 
-    2. *Optional one-time cutover to `<release>-headless` (or an explicit DNS-1035 `serviceName`)*: First export the release's existing values and pre-render the intended post-orphan manifests offline with `helm template` **before** deleting anything (do **not** use `helm upgrade --dry-run=server` here: while the existing StatefulSet is still in the cluster, server dry-run takes the live `lookup` branch and masks failures in the post-orphan fallback path). Pass `-f current-values.yaml` to both `helm template` and `helm upgrade`, because passing `--set` without `-f` drops prior values such as `bigquery.project` and `replicaCount` and would delete StatefulSet pods `>= 1` right after orphan-deleting the StatefulSet. On a digit-leading release (such as `1-prod`), leaving `persistentQueue.serviceName` empty aborts once the StatefulSet is orphaned and can strand pods, so pass one explicit DNS-1035 `persistentQueue.serviceName` (for example `collector-h`) to both the pre-render check and `helm upgrade` (if your cluster requires a leading letter on the primary ClusterIP `Service` `<release>`, migrate to a DNS-1035 release name instead). Then delete only the StatefulSet controller object without stopping pods or deleting PVCs, and upgrade with the exact same `-f current-values.yaml` and `persistentQueue.serviceName`:
+    2. *Optional one-time cutover to `<release>-headless` (or an explicit DNS-1035 `serviceName`)*: This sequence is for Helm-managed releases only: an Argo CD `Application` renders the chart with `helm template` and has no Helm release for `helm history` or `helm get values` to read. Set `release`, `namespace`, and (only for an explicit name) `service_name` in the block below and run it as one unit; it needs `jq`. Because it runs in a `set -euo pipefail` subshell, it stops at the first failing step, so a failed export or pre-render never reaches `kubectl delete --cascade=orphan` or `helm upgrade`:
+       - *Export*: `helm get values` reads the latest revision, even a failed one, so after a failed upgrade attempt it would export that attempt's values; an attempt that passed only `--set persistentQueue.serviceName=...` leaves `replicaCount`, `persistentQueue.size`, and `bigquery.project` at chart defaults. The block exports the last `deployed` revision that `helm history` lists instead, and stops when there is none or when the export is empty.
+       - *Pre-render*: The block renders the intended post-orphan manifests offline with `helm template` **before** deleting anything (do **not** use `helm upgrade --dry-run=server` here: while the existing StatefulSet is still in the cluster, server dry-run takes the live `lookup` branch and masks failures in the post-orphan fallback path).
+       - *Orphan and upgrade*: The block deletes only the StatefulSet controller object, without stopping pods or deleting PVCs, and upgrades with the same `cutover_args` it pre-rendered, because passing `--set` without `-f` drops prior values such as `bigquery.project` and `replicaCount` and would delete StatefulSet pods `>= 1` right after orphan-deleting the StatefulSet.
+
+       On a digit-leading release (such as `1-prod`), an empty `service_name` fails the pre-render, because `<release>-headless` is not a DNS-1035 name, so set one explicit DNS-1035 `service_name` (for example `collector-h`); if your cluster requires a leading letter on the primary ClusterIP `Service` `<release>`, migrate to a DNS-1035 release name instead.
 
        ```bash
-       # Export current release values and pre-render the post-orphan state offline before deleting the StatefulSet:
-       helm get values <release> -n <namespace> -o yaml > current-values.yaml
-       helm template <release> deploy/helm/bigquery-otel-collector -n <namespace> \
-         -f current-values.yaml \
-         --set persistentQueue.enabled=true \
-         --set persistentQueue.serviceName="" # for digit-leading releases, use e.g. collector-h in both commands
+       (
+         set -euo pipefail
+         release="<release>"
+         namespace="<namespace>"
+         service_name="" # digit-leading releases: one explicit DNS-1035 name, for example collector-h
 
-       kubectl delete statefulset <release> --cascade=orphan -n <namespace>
-       helm upgrade <release> deploy/helm/bigquery-otel-collector -n <namespace> \
-         -f current-values.yaml \
-         --set persistentQueue.enabled=true \
-         --set persistentQueue.serviceName="" # use the same serviceName validated above
+         # 1. Export the values of the last deployed revision, not of a later failed attempt.
+         revision="$(helm history "$release" -n "$namespace" -o json |
+           jq -r '[.[] | select(.status == "deployed") | .revision] | max // empty')"
+         [ -n "$revision" ] || { echo "no deployed revision of $release to export" >&2; exit 1; }
+         helm get values "$release" -n "$namespace" --revision "$revision" -o yaml > current-values.yaml
+         [ -s current-values.yaml ] || { echo "current-values.yaml is empty" >&2; exit 1; }
+
+         # 2. Pre-render the post-orphan state offline with the arguments the upgrade reuses.
+         cutover_args=(
+           -f current-values.yaml
+           --set persistentQueue.enabled=true
+           --set persistentQueue.serviceName="$service_name"
+         )
+         helm template "$release" deploy/helm/bigquery-otel-collector -n "$namespace" "${cutover_args[@]}" > /dev/null
+
+         # 3. Orphan the StatefulSet (pods and PVCs keep running), then recreate it.
+         kubectl delete statefulset "$release" --cascade=orphan -n "$namespace"
+         helm upgrade "$release" deploy/helm/bigquery-otel-collector -n "$namespace" "${cutover_args[@]}"
+       )
        ```
 
-       Running pods and their `file-storage-<release>-<n>` PVCs are adopted intact by the recreated StatefulSet.
+       The recreated StatefulSet adopts the running pods and their `file-storage-<release>-<n>` PVCs, but it keeps every ordinal only when it renders at least as many replicas as are running:
+       - With `autoscaling.enabled: false`, the chart renders `spec.replicas` from the exported `replicaCount`, so every pod is adopted intact as long as `replicaCount` is not lower than the number of running pods.
+       - With `autoscaling.enabled: true`, the chart omits `spec.replicas` so that the HPA owns the replica count. The recreated StatefulSet therefore starts at the Kubernetes default of one replica, and the StatefulSet controller deletes pods from the highest ordinal down until the HPA scales it back out. The PVCs of deleted pods are retained and re-attached when their ordinals return, but batches queued on them wait until then. To limit this to one HPA sync period (15 seconds by default), add `--set autoscaling.minReplicas=<current-replicas>` to `cutover_args` (read the count before the cutover with `kubectl get statefulset <release> -n <namespace> -o jsonpath='{.spec.replicas}'`), so that the HPA's next sync scales the StatefulSet back to its previous size, and return to your usual `minReplicas` in a later upgrade (with `persistentQueue.enabled: true` the HPA never scales down on its own). If the highest ordinals must not restart at all, skip this optional cutover and keep the in-place upgrade.
+
+       If `helm upgrade` fails after the delete, the pods keep running without a controller (a pod that is deleted or evicted is not replaced): fix the reported error and run the block again without its `kubectl delete` line.
   - **Metrics scraping (`ServiceMonitor` vs. `PodMonitoring`)**:
     - *Service-based discovery (`ServiceMonitor` / Prometheus Service endpoints)*: The StatefulSet headless Service (`app.kubernetes.io/component: headless`) intentionally omits the `metrics` port so a `ServiceMonitor` selecting by Service port name (`spec.endpoints[].port: metrics`) matches only the primary ClusterIP Service (`app.kubernetes.io/component: collector`). However, both Services share the same pod selector (`app.kubernetes.io/name` and `app.kubernetes.io/instance`) and pods still expose containerPort `metrics`, so selecting by `targetPort: metrics` (or numeric port `8888`, or raw `role: endpoints` jobs filtering on container ports) still discovers pods through **both** Services when `persistentQueue.enabled: true` unless filtered by `app.kubernetes.io/component: collector`. Set `app.kubernetes.io/component: collector` in the `ServiceMonitor` selector and select `port: metrics`:
 
