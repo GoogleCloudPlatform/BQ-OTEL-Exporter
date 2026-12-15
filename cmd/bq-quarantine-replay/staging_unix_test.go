@@ -461,14 +461,14 @@ func TestDeferredTruncateFileUnixStagingFallbacksAndHardLinks(t *testing.T) {
 			_ = os.Remove(tf.Name())
 		}()
 
-		if chownStagingFile(nil, targetFI) {
-			t.Fatal("chownStagingFile(nil, targetFI) = true, want false")
+		if ok, err := chownStagingFile(nil, targetFI); ok || err != nil {
+			t.Fatalf("chownStagingFile(nil, targetFI) = (%v, %v), want (false, nil)", ok, err)
 		}
-		if chownStagingFile(tf, nil) {
-			t.Fatal("chownStagingFile(tf, nil) = true, want false")
+		if ok, err := chownStagingFile(tf, nil); ok || err != nil {
+			t.Fatalf("chownStagingFile(tf, nil) = (%v, %v), want (false, nil)", ok, err)
 		}
-		if !chownStagingFile(tf, targetFI) {
-			t.Fatal("chownStagingFile matching real temp file = false, want true")
+		if ok, err := chownStagingFile(tf, targetFI); !ok || err != nil {
+			t.Fatalf("chownStagingFile matching real temp file = (%v, %v), want (true, nil)", ok, err)
 		}
 		noChown := &noChownOutputFile{
 			name: tf.Name(),
@@ -480,8 +480,271 @@ func TestDeferredTruncateFileUnixStagingFallbacksAndHardLinks(t *testing.T) {
 				},
 			},
 		}
-		if chownStagingFile(noChown, targetFI) {
-			t.Fatal("chownStagingFile without Chown method on mismatch = true, want false")
+		if ok, err := chownStagingFile(noChown, targetFI); ok || err != nil {
+			t.Fatalf("chownStagingFile without Chown method on mismatch = (%v, %v), want (false, nil)", ok, err)
+		}
+		statErrFile := &chownTempSpy{
+			File:       tf,
+			initialUID: targetSt.Uid + 1,
+			initialGID: targetSt.Gid,
+			statErr:    syscall.EIO,
+			statErrAt:  1,
+		}
+		if ok, err := chownStagingFile(statErrFile, targetFI); ok || !errors.Is(err, syscall.EIO) {
+			t.Fatalf("chownStagingFile first Stat EIO = (%v, %v), want (false, EIO)", ok, err)
+		}
+		postChownStatErrFile := &chownTempSpy{
+			File:       tf,
+			initialUID: targetSt.Uid + 1,
+			initialGID: targetSt.Gid,
+			applyChown: true,
+			statErr:    syscall.EIO,
+			statErrAt:  2,
+		}
+		if ok, err := chownStagingFile(postChownStatErrFile, targetFI); ok || !errors.Is(err, syscall.EIO) {
+			t.Fatalf("chownStagingFile post-Chown Stat EIO = (%v, %v), want (false, EIO)", ok, err)
+		}
+	})
+
+	t.Run("staging_stat_eio_discards_temp_and_preserves_original", func(t *testing.T) {
+		if !supportsStagedACLVerification() {
+			t.Skip("staged replacement requires platform ACL verification")
+		}
+		const orig = "preexisting-must-survive-stat-eio\n"
+		for _, tc := range []struct {
+			name      string
+			statErrAt int // 1 = pre-Chown, 2 = post-Chown, 3 = post-Chmod
+		}{
+			{name: "first_stat_pre_chown", statErrAt: 1},
+			{name: "second_stat_post_chown", statErrAt: 2},
+			{name: "third_stat_post_chmod", statErrAt: 3},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				outPath := filepath.Join(dir, "out.jsonl")
+				if err := os.WriteFile(outPath, []byte(orig), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				w := newDeferredTruncateFile(origFile)
+				t.Cleanup(func() { _ = w.Close() })
+
+				fi, err := os.Stat(outPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				st, ok := fi.Sys().(*syscall.Stat_t)
+				if !ok {
+					t.Skip("Stat_t unavailable")
+				}
+
+				var spy *chownTempSpy
+				var stagedPath string
+				var removedPath string
+				renameCalled := false
+
+				origCreate := createTempOutput
+				origRemove := removeStagedOutput
+				origRename := renameStagedOutput
+				t.Cleanup(func() {
+					createTempOutput = origCreate
+					removeStagedOutput = origRemove
+					renameStagedOutput = origRename
+				})
+				createTempOutput = func(d, pattern string) (outputFile, error) {
+					tf, cerr := os.CreateTemp(d, pattern)
+					if cerr != nil {
+						return nil, cerr
+					}
+					stagedPath = tf.Name()
+					spy = &chownTempSpy{
+						File:       tf,
+						initialUID: st.Uid + 1,
+						initialGID: st.Gid,
+						applyChown: true,
+						statErr:    syscall.EIO,
+						statErrAt:  tc.statErrAt,
+					}
+					return spy, nil
+				}
+				removeStagedOutput = func(p string) error {
+					removedPath = p
+					return os.Remove(p)
+				}
+				renameStagedOutput = func(oldPath, newPath string) error {
+					renameCalled = true
+					return os.Rename(oldPath, newPath)
+				}
+
+				sink := quarantinereplay.NewJSONWriterSink(w)
+				err = sink.ExportTraces(t.Context(), makeTraces("stat-eio"))
+				if !errors.Is(err, syscall.EIO) {
+					t.Fatalf("ExportTraces() = %v, want syscall.EIO", err)
+				}
+				if strings.Contains(err.Error(), "rollback") {
+					t.Fatalf("ExportTraces() = %v, unexpected rollback error", err)
+				}
+				if spy == nil || spy.statCalls != tc.statErrAt {
+					t.Fatalf("spy statCalls = %v, want %d", spy, tc.statErrAt)
+				}
+				if spy.writeCalls != 0 {
+					t.Fatalf("staged writeCalls = %d, want 0 after Stat EIO", spy.writeCalls)
+				}
+				if spy.closeCalls != 1 {
+					t.Fatalf("staged closeCalls = %d, want 1", spy.closeCalls)
+				}
+				if renameCalled {
+					t.Fatal("renameStagedOutput called after Stat EIO")
+				}
+				if removedPath != stagedPath {
+					t.Fatalf("removedPath = %q, want %q", removedPath, stagedPath)
+				}
+				if _, serr := os.Stat(stagedPath); !errors.Is(serr, os.ErrNotExist) {
+					t.Fatalf("staged temp %q still exists: %v", stagedPath, serr)
+				}
+				if cerr := w.Close(); cerr != nil {
+					t.Fatalf("Close() = %v, want nil", cerr)
+				}
+				got, err := os.ReadFile(outPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(got) != orig {
+					t.Fatalf("out.jsonl = %q, want original %q preserved", got, orig)
+				}
+			})
+		}
+	})
+
+	t.Run("staging_prerename_hardlink_checks_fail_closed", func(t *testing.T) {
+		if !supportsStagedACLVerification() {
+			t.Skip("staged replacement requires platform ACL verification")
+		}
+		const orig = "preexisting-hardlink-race\n"
+		for _, tc := range []struct {
+			name        string
+			linkTarget  string // "dest_before_rename", "tmp_before_stat", "tmp_before_rename"
+			wantErrPart string
+		}{
+			{
+				name:        "destination_gains_hardlink_before_rename",
+				linkTarget:  "dest_before_rename",
+				wantErrPart: "gained extra hard links before commit",
+			},
+			{
+				name:        "staged_temp_gains_hardlink_before_post_sync_stat",
+				linkTarget:  "tmp_before_stat",
+				wantErrPart: "staged output",
+			},
+			{
+				name:        "staged_temp_gains_hardlink_after_close_before_rename",
+				linkTarget:  "tmp_before_rename",
+				wantErrPart: "staged output",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				outPath := filepath.Join(dir, "out.jsonl")
+				extraLink := filepath.Join(dir, "extra.link")
+				if err := os.WriteFile(outPath, []byte(orig), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				w := newDeferredTruncateFile(origFile)
+				t.Cleanup(func() { _ = w.Close() })
+
+				var stagedPath string
+				var removedPath string
+				renameCalled := false
+
+				origCreate := createTempOutput
+				origClose := closeOutputFile
+				origRemove := removeStagedOutput
+				origRename := renameStagedOutput
+				t.Cleanup(func() {
+					createTempOutput = origCreate
+					closeOutputFile = origClose
+					removeStagedOutput = origRemove
+					renameStagedOutput = origRename
+				})
+
+				createTempOutput = func(d, pattern string) (outputFile, error) {
+					tf, cerr := os.CreateTemp(d, pattern)
+					if cerr != nil {
+						return nil, cerr
+					}
+					stagedPath = tf.Name()
+					if tc.linkTarget == "tmp_before_stat" {
+						return &syncHookTempFile{
+							File: tf,
+							afterSync: func() {
+								if lerr := os.Link(stagedPath, extraLink); lerr != nil {
+									t.Errorf("os.Link staged temp: %v", lerr)
+								}
+							},
+						}, nil
+					}
+					return tf, nil
+				}
+				closeOutputFile = func(f outputFile) error {
+					cerr := origClose(f)
+					if f == origFile {
+						switch tc.linkTarget {
+						case "dest_before_rename":
+							if lerr := os.Link(outPath, extraLink); lerr != nil {
+								t.Errorf("os.Link destination: %v", lerr)
+							}
+						case "tmp_before_rename":
+							if lerr := os.Link(stagedPath, extraLink); lerr != nil {
+								t.Errorf("os.Link staged temp: %v", lerr)
+							}
+						}
+					}
+					return cerr
+				}
+				removeStagedOutput = func(p string) error {
+					removedPath = p
+					return os.Remove(p)
+				}
+				renameStagedOutput = func(oldPath, newPath string) error {
+					renameCalled = true
+					return os.Rename(oldPath, newPath)
+				}
+
+				sink := quarantinereplay.NewJSONWriterSink(w)
+				err = sink.ExportTraces(t.Context(), makeTraces("hardlink-race"))
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrPart) || !strings.Contains(err.Error(), "gained extra hard links before commit") {
+					t.Fatalf("ExportTraces() = %v, want %q and hard-link error", err, tc.wantErrPart)
+				}
+				if strings.Contains(err.Error(), "rollback") {
+					t.Fatalf("ExportTraces() = %v, unexpected rollback error", err)
+				}
+				if renameCalled {
+					t.Fatal("renameStagedOutput called despite concurrent hard link")
+				}
+				if removedPath != stagedPath {
+					t.Fatalf("removedPath = %q, want %q", removedPath, stagedPath)
+				}
+				if _, serr := os.Stat(stagedPath); !errors.Is(serr, os.ErrNotExist) {
+					t.Fatalf("staged temp %q still exists: %v", stagedPath, serr)
+				}
+				if cerr := w.Close(); cerr != nil {
+					t.Fatalf("Close() = %v, want nil", cerr)
+				}
+				got, err := os.ReadFile(outPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(got) != orig {
+					t.Fatalf("out.jsonl = %q, want %q", got, orig)
+				}
+			})
 		}
 	})
 }
@@ -515,16 +778,24 @@ type chownTempSpy struct {
 	applyChown bool
 	chownErr   error
 	nilStatSys bool
+	statErr    error
+	statErrAt  int // 1-based Stat call index to fail; 0 means never
 
 	called     bool
 	chowned    bool
 	uid        int
 	gid        int
+	statCalls  int
 	chmodCalls int
 	writeCalls int
+	closeCalls int
 }
 
 func (f *chownTempSpy) Stat() (os.FileInfo, error) {
+	f.statCalls++
+	if f.statErr != nil && f.statCalls == f.statErrAt {
+		return nil, f.statErr
+	}
 	fi, err := f.File.Stat()
 	if err != nil {
 		return nil, err
@@ -543,6 +814,26 @@ func (f *chownTempSpy) Stat() (os.FileInfo, error) {
 	clone.Uid = f.initialUID
 	clone.Gid = f.initialGID
 	return statOverrideFileInfo{FileInfo: fi, sys: &clone}, nil
+}
+
+func (f *chownTempSpy) Close() error {
+	f.closeCalls++
+	return f.File.Close()
+}
+
+type syncHookTempFile struct {
+	*os.File
+	afterSync func()
+}
+
+func (f *syncHookTempFile) Sync() error {
+	if err := f.File.Sync(); err != nil {
+		return err
+	}
+	if f.afterSync != nil {
+		f.afterSync()
+	}
+	return nil
 }
 
 func (f *chownTempSpy) Chown(uid, gid int) error {

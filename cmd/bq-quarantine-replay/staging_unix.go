@@ -19,41 +19,42 @@ func hasMultipleHardLinks(fi os.FileInfo) bool {
 }
 
 // chownStagingFile ensures the staged file's UID and GID match targetFI.
-// If ownership cannot be matched or verified, callers must discard the staged
-// file and fall back to in-place writes rather than changing permissions on a
-// mismatched file.
-func chownStagingFile(f outputFile, targetFI os.FileInfo) bool {
+// It returns (true, nil) when ownership matches, (false, nil) when ownership
+// cannot be matched or verified without a Stat error (so callers discard the
+// staged file and fall back to in-place writes), and (false, err) when Stat
+// fails with an I/O error (so callers discard the staged file and fail closed).
+func chownStagingFile(f outputFile, targetFI os.FileInfo) (bool, error) {
 	if f == nil || targetFI == nil {
-		return false
+		return false, nil
 	}
 	targetSt, ok := targetFI.Sys().(*syscall.Stat_t)
 	if !ok {
-		return false
+		return false, nil
 	}
 	stagedFI, err := f.Stat()
 	if err != nil {
-		return false
+		return false, err
 	}
 	stagedSt, ok := stagedFI.Sys().(*syscall.Stat_t)
 	if !ok {
-		return false
+		return false, nil
 	}
 	if stagedSt.Uid != targetSt.Uid || stagedSt.Gid != targetSt.Gid {
 		chowner, ok := f.(interface{ Chown(uid, gid int) error })
 		if !ok {
-			return false
+			return false, nil
 		}
 		if err := chowner.Chown(int(targetSt.Uid), int(targetSt.Gid)); err != nil {
-			return false
+			return false, nil
 		}
 		afterFI, err := f.Stat()
 		if err != nil {
-			return false
+			return false, err
 		}
 		afterSt, ok := afterFI.Sys().(*syscall.Stat_t)
 		if !ok || afterSt.Uid != targetSt.Uid || afterSt.Gid != targetSt.Gid {
-			return false
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }

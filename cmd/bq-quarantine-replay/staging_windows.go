@@ -16,8 +16,8 @@ func hasMultipleHardLinks(os.FileInfo) bool {
 	return false
 }
 
-func chownStagingFile(outputFile, os.FileInfo) bool {
-	return true
+func chownStagingFile(outputFile, os.FileInfo) (bool, error) {
+	return true, nil
 }
 
 func supportsStagedACLVerification() bool {
