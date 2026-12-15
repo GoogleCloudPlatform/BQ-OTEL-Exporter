@@ -235,15 +235,44 @@ func newSignalExporter(
 	return se
 }
 
-type redactionFallbackWarnState struct {
-	once sync.Once
+type redactionFallbackWarnKey struct {
+	column            string
+	explicitAttribute string
+	matchedAttributes string
 }
 
-// warnRedactionFallbackCollisions logs a startup warning once per config when
+type redactionFallbackWarnState struct {
+	mu   sync.Mutex
+	seen map[redactionFallbackWarnKey]struct{}
+}
+
+func (s *redactionFallbackWarnState) markSeen(c transform.RedactionFallbackCollision) bool {
+	key := redactionFallbackWarnKey{
+		column:            c.Column,
+		explicitAttribute: c.ExplicitAttribute,
+		matchedAttributes: strings.Join(c.MatchedAttributes, "\x00"),
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.seen[key]; ok {
+		return false
+	}
+	if s.seen == nil {
+		s.seen = make(map[redactionFallbackWarnKey]struct{})
+	}
+	s.seen[key] = struct{}{}
+	return true
+}
+
+// warnRedactionFallbackCollisions logs a startup warning when
 // redaction.blocked_keys masks a built-in fallback log identity attribute.
-// Even when logs.insert_id_attribute or logs.log_name_attribute is set,
-// records omitting it still fall through to the built-in fallback keys, so
-// both unset and explicit-attribute configs warn with distinct advice.
+// When cfg was initialized via CreateDefaultConfig or Unmarshal, identical
+// warnings (same column, explicit attribute, and matched keys) are logged once
+// per shared state; direct Config struct literals have nil state and warn on
+// every construction. Even when logs.insert_id_attribute or
+// logs.log_name_attribute is set, records without a non-empty string in that
+// attribute still fall through to the built-in fallback keys, so both unset
+// and explicit-attribute configs warn with distinct advice.
 func warnRedactionFallbackCollisions(logger *zap.Logger, cfg *Config, rd *redact.Redactor) {
 	if logger == nil || cfg == nil || rd == nil || !cfg.Redaction.Enabled {
 		return
@@ -256,24 +285,20 @@ func warnRedactionFallbackCollisions(logger *zap.Logger, cfg *Config, rd *redact
 	if len(collisions) == 0 {
 		return
 	}
-	emit := func() {
-		for _, c := range collisions {
-			fields := []zap.Field{
-				zap.String("column", c.Column),
-				zap.String("config_field", c.ConfigField),
-				zap.Strings("matched_attributes", c.MatchedAttributes),
-			}
-			if c.ExplicitAttribute != "" {
-				fields = append(fields, zap.String("explicit_attribute", c.ExplicitAttribute))
-			}
-			logger.Warn(c.Message(), fields...)
+	for _, c := range collisions {
+		if cfg.redactionFallbackWarn != nil && !cfg.redactionFallbackWarn.markSeen(c) {
+			continue
 		}
+		fields := []zap.Field{
+			zap.String("column", c.Column),
+			zap.String("config_field", c.ConfigField),
+			zap.Strings("matched_attributes", c.MatchedAttributes),
+		}
+		if c.ExplicitAttribute != "" {
+			fields = append(fields, zap.String("explicit_attribute", c.ExplicitAttribute))
+		}
+		logger.Warn(c.Message(), fields...)
 	}
-	if cfg.redactionFallbackWarn != nil {
-		cfg.redactionFallbackWarn.once.Do(emit)
-		return
-	}
-	emit()
 }
 
 // signalName returns the bounded self-telemetry signal label for e, falling
