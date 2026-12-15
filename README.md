@@ -324,17 +324,19 @@ default; add `*token*` to `redaction.blocked_keys` if you want them masked.
 Startup also refuses a configuration where `logs.insert_id_attribute` or
 `logs.log_name_attribute` names a key the redaction would mask: every record
 would then carry the same `insert_id` or `log_name`, and the deduplication view
-would treat distinct records as duplicates. Because records that omit an
-explicit `logs.insert_id_attribute` or `logs.log_name_attribute` still fall
-through to the built-in fallback identity attributes (`gcp.log_name`,
+would treat distinct records as duplicates. Because records without a non-empty
+string in `logs.insert_id_attribute` or `logs.log_name_attribute` (including
+when the attribute is unset, omitted, empty, or non-string) still fall through
+to the built-in fallback identity attributes (`gcp.log_name`,
 `logging.googleapis.com/logName`, `log.iostream`,
 `logging.googleapis.com/insertId`, `gcp.insert.id`, `gcp.insert_id`, and
-`log.record.uid`), startup (and `bq-otel-backfill`) logs a warning whenever
-`redaction.blocked_keys` matches any of those fallback keys (whether the
-explicit setting is unset or configured), naming the matched attributes.
-Configuring an explicit attribute avoids the fallback collision only on
-records that carry that attribute, so either ensure every record sets it or
-narrow `redaction.blocked_keys`.
+`log.record.uid`) and may use a masked fallback when no earlier unblocked
+fallback provides a non-empty string, startup (and `bq-otel-backfill`) logs a
+warning whenever `redaction.blocked_keys` matches any of those fallback keys
+(whether the explicit setting is unset or configured), naming the matched
+attributes. Configuring an explicit attribute avoids the fallback collision
+only on records where that attribute is a non-empty string, so either ensure
+every record sets it to a non-empty string or narrow `redaction.blocked_keys`.
 
 `otelcol_exporter_bigquery_redacted_values` (`{signal, match_type}`, where
 `match_type` is `key` or `value`) counts what was masked. It never records key
