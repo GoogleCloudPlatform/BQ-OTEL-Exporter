@@ -2280,6 +2280,139 @@ service:
 		}
 	})
 
+	t.Run("WarmupMaxBatchesPacedAndUnpaced", func(t *testing.T) {
+		t.Run("unpaced_warmup_and_steady_capped", func(t *testing.T) {
+			fakeSrv, err := bqfake.New()
+			if err != nil {
+				t.Fatalf("bqfake.New: %v", err)
+			}
+			defer func() { _ = fakeSrv.Close() }()
+			fakeSrv.SetDiscardRows(false)
+
+			bin := configureCollectorHelperEnv(t, "default")
+			cfg := RunnerConfig{
+				Mode:             ModeCollector,
+				CollectorBin:     bin,
+				CollectorConfig:  cfgPath,
+				Signals:          []string{"logs"},
+				Workers:          1,
+				BatchSize:        4,
+				TargetRate:       0,
+				WarmupDuration:   5 * time.Second,
+				warmupMaxBatches: 2,
+				Duration:         5 * time.Second,
+				maxBatches:       3,
+			}
+			if err := cfg.Normalize(); err != nil {
+				t.Fatalf("Normalize: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+
+			res, softErr, hardErr := runCollectorSingleSignalWithFake(ctx, cfg, "logs", fakeSrv)
+			if hardErr != nil || softErr != nil {
+				t.Fatalf("runCollectorSingleSignalWithFake hardErr=%v softErr=%v", hardErr, softErr)
+			}
+			if res.RecordsSubmitted != 12 || res.DeliveredRows != 12 {
+				t.Fatalf("submitted=%d delivered=%d, want 12/12", res.RecordsSubmitted, res.DeliveredRows)
+			}
+			if gotAcked := fakeSrv.AckedRowsForTable("otel_logs"); gotAcked != 20 {
+				t.Fatalf("AckedRowsForTable(otel_logs) = %d, want 20 (8 warmup + 12 steady)", gotAcked)
+			}
+			if gotRows := len(fakeSrv.Rows("otel_logs")); gotRows != 20 {
+				t.Fatalf("len(Rows(otel_logs)) = %d, want 20 (8 warmup + 12 steady)", gotRows)
+			}
+		})
+
+		t.Run("paced_both_phases_capped", func(t *testing.T) {
+			fakeSrv, err := bqfake.New()
+			if err != nil {
+				t.Fatalf("bqfake.New: %v", err)
+			}
+			defer func() { _ = fakeSrv.Close() }()
+			fakeSrv.SetDiscardRows(false)
+
+			bin := configureCollectorHelperEnv(t, "default")
+			cfg := RunnerConfig{
+				Mode:             ModeCollector,
+				CollectorBin:     bin,
+				CollectorConfig:  cfgPath,
+				Signals:          []string{"logs"},
+				Workers:          1,
+				BatchSize:        4,
+				TargetRate:       16,
+				WarmupDuration:   5 * time.Second,
+				warmupMaxBatches: 2,
+				Duration:         5 * time.Second,
+				maxBatches:       3,
+			}
+			if err := cfg.Normalize(); err != nil {
+				t.Fatalf("Normalize: %v", err)
+			}
+			if collectorUsesDynamicPacing(cfg) {
+				t.Fatal("collectorUsesDynamicPacing() = true when both warmup and steady are batch-capped, want false")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+
+			res, softErr, hardErr := runCollectorSingleSignalWithFake(ctx, cfg, "logs", fakeSrv)
+			if hardErr != nil || softErr != nil {
+				t.Fatalf("runCollectorSingleSignalWithFake hardErr=%v softErr=%v", hardErr, softErr)
+			}
+			if res.RecordsSubmitted != 12 || res.DeliveredRows != 12 {
+				t.Fatalf("submitted=%d delivered=%d, want 12/12", res.RecordsSubmitted, res.DeliveredRows)
+			}
+			if gotAcked := fakeSrv.AckedRowsForTable("otel_logs"); gotAcked != 20 {
+				t.Fatalf("AckedRowsForTable(otel_logs) = %d, want 20 (8 warmup + 12 steady)", gotAcked)
+			}
+		})
+
+		t.Run("paced_warmup_uncapped_steady_capped", func(t *testing.T) {
+			fakeSrv, err := bqfake.New()
+			if err != nil {
+				t.Fatalf("bqfake.New: %v", err)
+			}
+			defer func() { _ = fakeSrv.Close() }()
+			fakeSrv.SetDiscardRows(false)
+
+			bin := configureCollectorHelperEnv(t, "default")
+			cfg := RunnerConfig{
+				Mode:             ModeCollector,
+				CollectorBin:     bin,
+				CollectorConfig:  cfgPath,
+				Signals:          []string{"logs"},
+				Workers:          1,
+				BatchSize:        100,
+				TargetRate:       8,
+				WarmupDuration:   350 * time.Millisecond,
+				warmupMaxBatches: 0,
+				Duration:         5 * time.Second,
+				maxBatches:       1,
+			}
+			if err := cfg.Normalize(); err != nil {
+				t.Fatalf("Normalize: %v", err)
+			}
+			if !collectorUsesDynamicPacing(cfg) {
+				t.Fatal("collectorUsesDynamicPacing() = false for uncapped warmup with TargetRate>0, want true")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+
+			res, softErr, hardErr := runCollectorSingleSignalWithFake(ctx, cfg, "logs", fakeSrv)
+			if hardErr != nil || softErr != nil {
+				t.Fatalf("runCollectorSingleSignalWithFake hardErr=%v softErr=%v", hardErr, softErr)
+			}
+			if res.RecordsSubmitted != 100 || res.DeliveredRows != 100 {
+				t.Fatalf("steady submitted=%d delivered=%d, want 100/100 (steady maxBatches=1 uses BatchSize=100 while uncapped warmup is dynamically paced)", res.RecordsSubmitted, res.DeliveredRows)
+			}
+			totalAcked := fakeSrv.AckedRowsForTable("otel_logs")
+			warmupRows := totalAcked - res.DeliveredRows
+			if warmupRows <= 0 || warmupRows >= 20 {
+				t.Fatalf("warmupRows = %d (totalAcked=%d), want 0 < warmupRows < 20 under dynamic pacing (not 100-row static batch)", warmupRows, totalAcked)
+			}
+		})
+	})
+
 	t.Run("MidPhaseCrashCancelsPromptly", func(t *testing.T) {
 		bin := configureCollectorHelperEnv(t, "crash_mid_phase")
 		cfg := RunnerConfig{
@@ -81419,6 +81552,7 @@ func TestTruncateDiagToBudget(t *testing.T) {
 		{name: "four_byte_rune_split_at_cont_3", in: "aaaaa\U0001f600", budget: 8, want: "aaaaa"},
 		{name: "newline_boundary_truncation", in: "first line\nsecond line\n", budget: 15, want: "first line\n"},
 		{name: "newline_boundary_drops_partial_utf8_tail", in: "alpha\nbeta\u20ac\n", budget: 11, want: "alpha\n"},
+		{name: "exact_fit_second_line_at_newline_boundary", in: "first\nsecond\n", budget: 12, want: "first\nsecond"},
 	}
 	for _, tc := range exactCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -82545,13 +82679,11 @@ func TestCollectorPortBindLatch(t *testing.T) {
 		t.Parallel()
 		latch := newCollectorPortBindLatch(reserved)
 		crBurst := strings.Repeat("\r", 1024*1024)
-		start := time.Now()
 		if _, err := latch.Write([]byte(crBurst)); err != nil {
 			t.Fatalf("Write(1MiB CR): %v", err)
 		}
-		elapsed := time.Since(start)
-		if elapsed > 2*time.Second {
-			t.Fatalf("Write(1MiB CR) took %s > 2s, want O(N)", elapsed)
+		if latch.overlongFeedSteps != 1 {
+			t.Fatalf("overlongFeedSteps = %d for 1 MiB CR burst, want 1 (O(N) contiguous CR skip)", latch.overlongFeedSteps)
 		}
 		if _, err := latch.Write([]byte("listen tcp 127.0.0.1:4317: bind: address already in use\n")); err != nil {
 			t.Fatalf("Write(bind): %v", err)
@@ -82745,13 +82877,9 @@ func TestCollectorPortBindLatch(t *testing.T) {
 
 	t.Run("overlong_single_write_cr_search_scales_linearly", func(t *testing.T) {
 		t.Parallel()
-		if testing.CoverMode() != "" {
-			t.Skip("skip timing-sensitive scaling check under coverage instrumentation")
-		}
-		runBytes := func(n int) time.Duration {
+		runBytes := func(n int) int {
 			payload := []byte(strings.Repeat("x", n))
 			latch := newCollectorPortBindLatch(reserved)
-			start := time.Now()
 			if _, err := latch.Write(payload); err != nil {
 				t.Fatalf("Write(%d): %v", n, err)
 			}
@@ -82759,14 +82887,16 @@ func TestCollectorPortBindLatch(t *testing.T) {
 			if latch.Matched() {
 				t.Fatalf("Write(%d) unexpectedly matched plain 'x'", n)
 			}
-			return time.Since(start)
+			return latch.overlongFeedSteps
 		}
-		_ = runBytes(512 * 1024)
-		dur1M := runBytes(1024 * 1024)
-		dur8M := runBytes(8 * 1024 * 1024)
-		limit := max(400*time.Millisecond, 24*dur1M)
-		if dur8M > limit {
-			t.Fatalf("8 MiB single write took %v > limit %v (1 MiB=%v), want O(N) CR search", dur8M, limit, dur1M)
+		steps1M := runBytes(1024 * 1024)
+		steps8M := runBytes(8 * 1024 * 1024)
+		const stepMax = 512
+		if steps1M <= 0 || steps1M > (1024*1024)/stepMax+4 {
+			t.Fatalf("1 MiB single write overlongFeedSteps = %d, want <= %d", steps1M, (1024*1024)/stepMax+4)
+		}
+		if steps8M != 8*steps1M {
+			t.Fatalf("8 MiB single write overlongFeedSteps = %d, want 8 * steps1M (%d) for O(N) CR search", steps8M, 8*steps1M)
 		}
 	})
 
@@ -83523,6 +83653,352 @@ service:
 		attempts := readAttempts(t, stateFile)
 		if len(attempts) != 1 {
 			t.Fatalf("attempt count = %d, want 1 (must not retry non-bind failure)", len(attempts))
+		}
+	})
+}
+
+func TestIssue540CrossStreamPEMBindLatchAndDiagRegressions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("540_1_literal_pem_marker_on_earlier_line_does_not_inflate_later_pem_occ", func(t *testing.T) {
+		t.Parallel()
+		outBuf, errBuf := newCollectorDiagBuffers()
+		outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+		_, _ = outBuf.Write([]byte("-----BEGIN PRIVATE KEY-----\n"))
+		_, _ = errBuf.Write([]byte(
+			"earlier_literal=[REDACTED_PRIVATE_KEY]\n" +
+				"MID_KEY_BYTES -----BEGIN PRIVATE KEY-----INNER_KEY_BODY-----END PRIVATE KEY----- after_end_marker_ok\n" +
+				"line3=LATER_LITERAL_SECRET_540_1 status=ready_540_1\n",
+		))
+		// Setting credential redactions after Write forces retained-segment span merging
+		// (applyDiagRedactionMergedSpansWithTypedMetaAndPEMOcc) with a span on line 3.
+		errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "LATER_LITERAL_SECRET_540_1")
+
+		got := formatCombinedCollectorDiag(outBuf, errBuf)
+		if !strings.Contains(got, "after_end_marker_ok") || !strings.Contains(got, "status=ready_540_1") {
+			t.Fatalf("formatCombinedCollectorDiag dropped post-END text after earlier literal marker:\n%s", got)
+		}
+		for _, forbid := range []string{"earlier_literal", "MID_KEY_BYTES", "INNER_KEY_BODY", "LATER_LITERAL_SECRET_540_1"} {
+			if strings.Contains(got, forbid) {
+				t.Fatalf("formatCombinedCollectorDiag leaked %q:\n%s", forbid, got)
+			}
+		}
+	})
+
+	t.Run("540_2_later_unterminated_pem_block_does_not_cancel_earlier_end", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("inline_stderr_pem_before_unterminated_second_block", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("-----BEGIN PRIVATE KEY-----\nSTDOUT_KEY_BODY_LINE\n"))
+			_, _ = errBuf.Write([]byte(
+				"STDERR_KEY_TAIL -----BEGIN PRIVATE KEY-----INNER_PEM_1-----END PRIVATE KEY----- safe_between_blocks=visible_540_2\n" +
+					"Error: middle_diagnostic_540_2\n" +
+					"-----BEGIN RSA PRIVATE KEY-----\n" +
+					"SECOND_UNTERMINATED_KEY_BODY\n",
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, want := range []string{"safe_between_blocks=visible_540_2", "Error: middle_diagnostic_540_2"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q when later PEM block is unterminated:\n%s", want, got)
+				}
+			}
+			for _, forbid := range []string{"STDOUT_KEY_BODY_LINE", "STDERR_KEY_TAIL", "INNER_PEM_1", "SECOND_UNTERMINATED_KEY_BODY"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked PEM body %q:\n%s", forbid, got)
+				}
+			}
+		})
+
+		t.Run("overlong_stderr_pem_end_before_unterminated_second_block", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("-----BEGIN PRIVATE KEY-----\nSTDOUT_KEY_BODY_LINE\n"))
+			_, _ = errBuf.Write([]byte(
+				strings.Repeat("k", collectorMaxPendingDiagLineBytes+64) + " -----END PRIVATE KEY-----\n" +
+					"Error: visible_after_overlong_end_540_2\n" +
+					"-----BEGIN RSA PRIVATE KEY-----\n" +
+					"SECOND_UNTERMINATED_KEY_BODY\n",
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, want := range []string{collectorDiagOverlongPEMOmittedMarker, "Error: visible_after_overlong_end_540_2"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+			for _, forbid := range []string{"STDOUT_KEY_BODY_LINE", "SECOND_UNTERMINATED_KEY_BODY"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked PEM body %q:\n%s", forbid, got)
+				}
+			}
+		})
+	})
+
+	t.Run("540_3_bind_latch_and_startup_text_split_cr_overwritten_records", func(t *testing.T) {
+		t.Parallel()
+		reserved := []string{"127.0.0.1:4317"}
+		falsePosLine := "listen tcp 127.0.0.1:4317: ok\rError: unrelated socket 127.0.0.1:9999: bind: address already in use"
+
+		if isCollectorStartupPortBindText(falsePosLine+"\n", reserved) {
+			t.Fatal("isCollectorStartupPortBindText() = true across CR-overwritten non-bind prefix, want false")
+		}
+		posLine := "progress 10%\rlisten tcp 127.0.0.1:4317: bind: address already in use\rtrailing status\n"
+		if !isCollectorStartupPortBindText(posLine, reserved) {
+			t.Fatal("isCollectorStartupPortBindText() = false when valid bind error is in middle CR record, want true")
+		}
+
+		// 1. Single Write with newline (pending.Len() == 0 fast path).
+		latchSingle := newCollectorPortBindLatch(reserved)
+		_, _ = latchSingle.Write([]byte(falsePosLine + "\n"))
+		if latchSingle.Matched() {
+			t.Fatal("latchSingle.Matched() = true across CR-overwritten record in single Write, want false")
+		}
+
+		// 2. Chunked Write across pending buffer + newline.
+		latchChunked := newCollectorPortBindLatch(reserved)
+		_, _ = latchChunked.Write([]byte(falsePosLine[:20]))
+		_, _ = latchChunked.Write([]byte(falsePosLine[20:] + "\n"))
+		if latchChunked.Matched() {
+			t.Fatal("latchChunked.Matched() = true across CR-overwritten record in chunked Write, want false")
+		}
+
+		// 3. Unterminated pending checked via Matched() and Close()/flushLocked().
+		latchPending := newCollectorPortBindLatch(reserved)
+		_, _ = latchPending.Write([]byte(falsePosLine))
+		if latchPending.Matched() {
+			t.Fatal("latchPending.Matched() = true on unterminated CR-overwritten pending buffer, want false")
+		}
+		_ = latchPending.Close()
+		if latchPending.Matched() {
+			t.Fatal("latchPending.Matched() = true after Close() on CR-overwritten pending buffer, want false")
+		}
+
+		// Positive control in short-line latch.
+		latchPos := newCollectorPortBindLatch(reserved)
+		_, _ = latchPos.Write([]byte(posLine))
+		if !latchPos.Matched() {
+			t.Fatal("latchPos.Matched() = false when valid bind record sits between CRs, want true")
+		}
+	})
+
+	t.Run("540_4_attribute_opening_at_first_overlong_tail_byte_keeps_delimiter", func(t *testing.T) {
+		t.Parallel()
+		reserved := []string{"127.0.0.1:4317"}
+		for _, delim := range []string{"=", ":"} {
+			tailCore := `"listen tcp 127.0.0.1:4317: ok" bind: address already in use`
+			if len(tailCore) >= maxBindLatchOverlongTailBytes {
+				t.Fatalf("tailCore too long: %d", len(tailCore))
+			}
+			tailExact := tailCore + strings.Repeat(" ", maxBindLatchOverlongTailBytes-len(tailCore))
+			line := strings.Repeat("x", collectorMaxPendingDiagLineBytes+4096) + " msg" + delim + tailExact + "\n"
+
+			latch := newCollectorPortBindLatch(reserved)
+			if _, err := latch.Write([]byte(line)); err != nil {
+				t.Fatalf("delim=%q Write: %v", delim, err)
+			}
+			if latch.Matched() {
+				t.Fatalf("delim=%q Matched() = true when attribute quote opened at overlongTail[0], want false", delim)
+			}
+		}
+	})
+
+	t.Run("540_5_deferred_bearer_fragments_redacted_across_streams", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("stdout_retained_short_token_resolved_by_stderr_fold", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("note Bearer abcd\n"))
+			_, _ = errBuf.Write([]byte("  efgh_secret_540_5\nError: after_fold_540_5\n"))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, forbid := range []string{"abcd", "efgh_secret_540_5"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked deferred Bearer fragment %q:\n%s", forbid, got)
+				}
+			}
+			if !strings.Contains(got, "Error: after_fold_540_5") {
+				t.Fatalf("formatCombinedCollectorDiag missing post-fold diagnostic:\n%s", got)
+			}
+		})
+
+		t.Run("stderr_multi_hop_short_tokens_resolved_across_streams", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("note Bearer ab12\n"))
+			_, _ = errBuf.Write([]byte("  cd\n  efgh_resolving_both_540_5\nError: done_540_5\n"))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, forbid := range []string{"ab12", "cd", "efgh_resolving_both_540_5"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked multi-hop deferred fragment %q:\n%s", forbid, got)
+				}
+			}
+			if !strings.Contains(got, "Error: done_540_5") {
+				t.Fatalf("formatCombinedCollectorDiag missing trailing error:\n%s", got)
+			}
+		})
+
+		t.Run("stdout_pending_short_token_resolved_by_stderr_fold", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("note Bearer pnd1"))
+			_, _ = errBuf.Write([]byte("  efgh_pending_540_5\n"))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, forbid := range []string{"pnd1", "efgh_pending_540_5"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked pending deferred fragment %q:\n%s", forbid, got)
+				}
+			}
+		})
+
+		t.Run("quoted_auth_short_fragments_resolved_on_stderr_close_quote", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("{\"Authorization\":\"Bearer \n  q1\n"))
+			_, _ = errBuf.Write([]byte("  q2\n  q3\"}\nError: auth_quote_done_540_5\n"))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, forbid := range []string{"q1", "q2", "q3"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked quoted auth fragment %q:\n%s", forbid, got)
+				}
+			}
+			if !strings.Contains(got, "Error: auth_quote_done_540_5") {
+				t.Fatalf("formatCombinedCollectorDiag missing trailing error:\n%s", got)
+			}
+		})
+	})
+
+	t.Run("540_6_omitted_overlong_stderr_line_does_not_disarm_bearer_redaction", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("nonspace_overlong_stderr_line_preserves_fold_redaction", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("Authorization: Bearer\n"))
+			_, _ = errBuf.Write([]byte(strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + "\n"))
+			_, _ = errBuf.Write([]byte("  folded_secret_after_overlong_540_6\nError: after_overlong_540_6\n"))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			if strings.Contains(got, "folded_secret_after_overlong_540_6") {
+				t.Fatalf("formatCombinedCollectorDiag leaked folded Bearer continuation after omitted stderr line:\n%s", got)
+			}
+			for _, want := range []string{collectorDiagOverlongOmittedMarker, "Error: after_overlong_540_6"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+
+		t.Run("space_only_overlong_stderr_line_preserves_pending_bearer", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("Authorization: Bearer\n"))
+			_, _ = errBuf.Write([]byte(strings.Repeat(" ", collectorMaxPendingDiagLineBytes+128) + "\n"))
+			_, _ = errBuf.Write([]byte("direct_bearer_token_after_ws_overlong_540_6\n"))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			if strings.Contains(got, "direct_bearer_token_after_ws_overlong_540_6") {
+				t.Fatalf("formatCombinedCollectorDiag leaked Bearer token after whitespace-only overlong stderr line:\n%s", got)
+			}
+		})
+	})
+
+	t.Run("540_7_json_credential_key_waiting_for_colon_and_value_across_streams", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name   string
+			stdout string
+			stderr string
+			forbid string
+		}{
+			{
+				name:   "top_level_secret_key_ending_in_colon_string_value",
+				stdout: "\"client_secret\":\n",
+				stderr: "  \"super_secret_json_val_540_7\"\nError: json_done_540_7\n",
+				forbid: "super_secret_json_val_540_7",
+			},
+			{
+				name:   "top_level_secret_key_ending_in_colon_array_value",
+				stdout: "\"private_key\": \n",
+				stderr: "  [\n    \"arr_secret_val_540_7\"\n  ]\nError: json_done_540_7\n",
+				forbid: "arr_secret_val_540_7",
+			},
+			{
+				name:   "top_level_auth_key_ending_in_colon_bearer_value",
+				stdout: "\"Authorization\":\n",
+				stderr: "  \"Bearer auth_colon_secret_540_7\"\nError: json_done_540_7\n",
+				forbid: "auth_colon_secret_540_7",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				outBuf, errBuf := newCollectorDiagBuffers()
+				outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+				errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+				_, _ = outBuf.Write([]byte(tc.stdout))
+				_, _ = errBuf.Write([]byte(tc.stderr))
+
+				got := formatCombinedCollectorDiag(outBuf, errBuf)
+				if strings.Contains(got, tc.forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked %q across streams:\n%s", tc.forbid, got)
+				}
+				if !strings.Contains(got, "Error: json_done_540_7") {
+					t.Fatalf("formatCombinedCollectorDiag missing trailing error:\n%s", got)
+				}
+			})
+		}
+	})
+
+	t.Run("540_8_exact_fit_second_stdout_line_kept_in_combined_diag", func(t *testing.T) {
+		t.Parallel()
+		outBuf, errBuf := newCollectorDiagBuffers()
+		line1 := strings.Repeat("a", 40) + "\n"
+		line2 := strings.Repeat("b", 40) + "\n"
+		// Choose stderr length (no trailing newline stripped by TrimSpace) so bodyBudget in
+		// formatCombinedCollectorDiag equals len(line1+line2)-1 = 81, landing on line2's '\n'.
+		wantBodyBudget := len(line1) + len(line2) - 1 // 41 + 40 = 81
+		errLen := collectorMaxDiagBytes - 1 - (wantBodyBudget + len(collectorDiagTruncatedMarker) + 1)
+		errPayload := strings.Repeat("e", errLen)
+		line3 := strings.Repeat("c", 200) + "\n"
+
+		_, _ = outBuf.Write([]byte(line1 + line2 + line3))
+		_, _ = errBuf.Write([]byte(errPayload))
+
+		got := formatCombinedCollectorDiag(outBuf, errBuf)
+		wantPrefix := line1 + strings.TrimSuffix(line2, "\n") + "\n" + collectorDiagTruncatedMarker + "\n"
+		if !strings.HasPrefix(got, wantPrefix) {
+			t.Fatalf("formatCombinedCollectorDiag dropped exact-fit second stdout line:\ngot prefix:  %q\nwant prefix: %q", got[:min(len(got), len(wantPrefix)+20)], wantPrefix)
 		}
 	})
 }

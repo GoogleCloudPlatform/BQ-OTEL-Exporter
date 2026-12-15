@@ -4844,7 +4844,7 @@ func TestModeBQFakeBatchSizeOneCoversAllFrameworksAndValidParentTrees(t *testing
 	// Safe in parallel: bounded by maxBatches=28 single-row batches with
 	// generous Duration/timeout headroom under -race.
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 
 	for _, workers := range []int{1, 4} {
@@ -4925,6 +4925,152 @@ func TestModeBQFakeBatchSizeOneCoversAllFrameworksAndValidParentTrees(t *testing
 			}
 		})
 	}
+}
+
+func TestCollectorWarmupMaxBatchesPacingAndPrebuiltBudget(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name              string
+		mode              string
+		targetRate        int
+		batchSize         int
+		workers           int
+		maxBatches        int
+		warmupDuration    time.Duration
+		warmupMaxBatches  int
+		wantPacedCap      int
+		wantDynamicPacing bool
+		wantPrebuiltZero  bool
+	}{
+		{
+			name:              "collector_paced_steady_capped_warmup_uncapped_uses_dynamic_pacing",
+			mode:              ModeCollector,
+			targetRate:        8,
+			batchSize:         100,
+			workers:           1,
+			maxBatches:        5,
+			warmupDuration:    5 * time.Second,
+			warmupMaxBatches:  0,
+			wantPacedCap:      2,
+			wantDynamicPacing: true,
+			wantPrebuiltZero:  true,
+		},
+		{
+			name:              "collector_paced_both_phases_capped_uses_static_prebuilt_pool",
+			mode:              ModeCollector,
+			targetRate:        8,
+			batchSize:         100,
+			workers:           1,
+			maxBatches:        5,
+			warmupDuration:    5 * time.Second,
+			warmupMaxBatches:  2,
+			wantPacedCap:      100,
+			wantDynamicPacing: false,
+			wantPrebuiltZero:  false,
+		},
+		{
+			name:              "collector_paced_steady_uncapped_warmup_capped_uses_dynamic_pacing",
+			mode:              ModeCollector,
+			targetRate:        8,
+			batchSize:         100,
+			workers:           1,
+			maxBatches:        0,
+			warmupDuration:    5 * time.Second,
+			warmupMaxBatches:  2,
+			wantPacedCap:      2,
+			wantDynamicPacing: true,
+			wantPrebuiltZero:  true,
+		},
+		{
+			name:              "collector_unpaced_warmup_uncapped_uses_static_prebuilt_pool",
+			mode:              ModeCollector,
+			targetRate:        0,
+			batchSize:         100,
+			workers:           1,
+			maxBatches:        5,
+			warmupDuration:    5 * time.Second,
+			warmupMaxBatches:  0,
+			wantPacedCap:      100,
+			wantDynamicPacing: false,
+			wantPrebuiltZero:  false,
+		},
+		{
+			name:              "bq_fake_paced_warmup_uncapped_keeps_static_pool",
+			mode:              ModeBQFake,
+			targetRate:        8,
+			batchSize:         100,
+			workers:           1,
+			maxBatches:        5,
+			warmupDuration:    5 * time.Second,
+			warmupMaxBatches:  0,
+			wantPacedCap:      2,
+			wantDynamicPacing: false,
+			wantPrebuiltZero:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := RunnerConfig{
+				Mode:             tc.mode,
+				Signals:          []string{"logs"},
+				Workers:          tc.workers,
+				BatchSize:        tc.batchSize,
+				TargetRate:       tc.targetRate,
+				Duration:         5 * time.Second,
+				WarmupDuration:   tc.warmupDuration,
+				maxBatches:       tc.maxBatches,
+				warmupMaxBatches: tc.warmupMaxBatches,
+			}
+			if got := collectorPacedBatchCap(cfg); got != tc.wantPacedCap {
+				t.Fatalf("collectorPacedBatchCap() = %d, want %d", got, tc.wantPacedCap)
+			}
+			if got := collectorUsesDynamicPacing(cfg); got != tc.wantDynamicPacing {
+				t.Fatalf("collectorUsesDynamicPacing() = %v, want %v", got, tc.wantDynamicPacing)
+			}
+			slots := prebuiltSlotCount(cfg)
+			if tc.wantPrebuiltZero && slots != 0 {
+				t.Fatalf("prebuiltSlotCount() = %d, want 0", slots)
+			}
+			if !tc.wantPrebuiltZero && slots <= 0 {
+				t.Fatalf("prebuiltSlotCount() = %d, want > 0", slots)
+			}
+		})
+	}
+
+	t.Run("normalize_prebuilt_budget_depends_on_warmup_cap", func(t *testing.T) {
+		t.Parallel()
+		baseCfg := RunnerConfig{
+			Mode:            ModeCollector,
+			CollectorBin:    "/bin/true",
+			CollectorConfig: "/tmp/nonexistent-collector.yaml",
+			Signals:         []string{"logs"},
+			Workers:         64,
+			BatchSize:       50000,
+			TargetRate:      8,
+			Duration:        5 * time.Second,
+			WarmupDuration:  5 * time.Second,
+			maxBatches:      5,
+		}
+
+		uncappedWarmup := baseCfg
+		uncappedWarmup.warmupMaxBatches = 0
+		if err := uncappedWarmup.Normalize(); err != nil {
+			t.Fatalf("Normalize(warmupMaxBatches=0) unexpected error: %v", err)
+		}
+		if got := prebuiltSlotCount(uncappedWarmup); got != 0 {
+			t.Fatalf("prebuiltSlotCount(warmupMaxBatches=0) = %d, want 0", got)
+		}
+
+		cappedBoth := baseCfg
+		cappedBoth.warmupMaxBatches = 2
+		err := cappedBoth.Normalize()
+		if err == nil || !strings.Contains(err.Error(), "prebuilt worker batch pool") {
+			t.Fatalf("Normalize(warmupMaxBatches=2) err = %v, want prebuilt worker batch pool budget error", err)
+		}
+	})
 }
 
 func TestNewBigQueryClientForwardsUniverseDomainAndAdminURLPrecedence(t *testing.T) {
