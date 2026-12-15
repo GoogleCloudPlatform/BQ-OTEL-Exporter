@@ -96,6 +96,7 @@ func (cfg *Config) Unmarshal(conf *confmap.Conf) error {
 
 func (cfg *Config) unmarshalWithDeprecations(conf *confmap.Conf, rules []deprecatedConfigKey) error {
 	cfg.deprecations = nil
+	cfg.redactionFallbackWarn = &redactionFallbackWarnState{}
 	if err := validateDeprecationRules(rules); err != nil {
 		return err
 	}
