@@ -20,6 +20,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cli/validate"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/offload"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 )
 
@@ -41,12 +43,42 @@ var cliFlagDoc = map[string]string{
 	"cmd/bq-otel-testbench":    "docs/operator-guides/load-testbench-and-sizing.md",
 }
 
+// The depth-masking clauses below match the shape of the sentence, not just
+// the tokens it mentions: the affirmative condition ("even when
+// `redaction.enabled: false`"), then the affirmative outcome ("are masked
+// with `[REDACTED]`") inside the same clause. "except when ..." and "are not
+// masked ..." do not match. Whitespace is matched with \s+ so re-wrapping
+// the prose does not matter, and "raise"/"raising" may start a sentence.
+const (
+	quarantineGuideEvenRedactionOffPattern = "(?i:\\beven\\s+(?:when|with|if))\\s+`redaction\\.enabled: false`"
+	quarantineGuideMaskedPattern           = "\\b(?:are|is)\\s+masked\\s+with\\s+`\\[REDACTED\\]`"
+	quarantineGuideDepthKeyPattern         = "`limits\\.max_nesting_depth`"
+)
+
 var (
 	quarantineGuideBacktickRe            = regexp.MustCompile("`([^`\n]+)`")
 	quarantineGuideEnableKeyRe           = regexp.MustCompile(`(?i)\benable\s+` + "`" + `([a-z_]+(?:\.[a-z_]+)+)(?::[^` + "`" + `\n]+)?` + "`")
-	quarantineGuideFetchingDepthClauseRe = regexp.MustCompile("`redaction\\.enabled: false`[^;.]*\\bdeeper than\\s+`limits\\.max_nesting_depth`[^;.]*`\\[REDACTED\\]`")
-	quarantineGuideFetchingRaiseClauseRe = regexp.MustCompile("\\braising\\s+`limits\\.max_nesting_depth`\\s+later\\s+cannot\\s+restore\\b")
+	quarantineGuideFetchingDepthClauseRe = regexp.MustCompile(quarantineGuideEvenRedactionOffPattern +
+		"[^;.]*\\bdeeper\\s+than\\s+" + quarantineGuideDepthKeyPattern + "[^;.]*" + quarantineGuideMaskedPattern)
+	quarantineGuideFetchingRaiseClauseRe = regexp.MustCompile("(?i:\\braising)\\s+" + quarantineGuideDepthKeyPattern +
+		"\\s+later\\s+cannot\\s+restore\\b")
+	quarantineGuideNestingMeaningClauseRe = regexp.MustCompile("\\bexceeded\\s+" + quarantineGuideDepthKeyPattern)
+	quarantineGuideNestingRaiseClauseRe   = regexp.MustCompile("(?i:\\brais(?:e|ing))\\s+" + quarantineGuideDepthKeyPattern)
+	quarantineGuideNestingMaskClauseRe    = regexp.MustCompile(quarantineGuideEvenRedactionOffPattern +
+		"[^;.]*" + quarantineGuideMaskedPattern)
+
+	// guideConfigKeyTokenRe matches one configuration key token such as
+	// `timeout`, `offload.cache_size`, or `limits.*`.
+	guideConfigKeyTokenRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*(?:\.\*)?$`)
+
+	guideHTTPStatusRe = regexp.MustCompile("`([1-5][0-9]{2})`")
+	// guideRetryableStatusListRe captures the statuses a triage row lists as
+	// retried, for example "excluding retryable `401`/`408`/`429`".
+	guideRetryableStatusListRe    = regexp.MustCompile("(?i)\\bexcluding\\s+retryable\\s+((?:`[1-5][0-9]{2}`(?:\\s*[/,]\\s*|\\s+(?:and|or)\\s+)?)+)")
+	guideEncryptionServiceAgentRe = regexp.MustCompile(`(?i)\bBigQuery\s+encryption\s+service\s+agent\b`)
 )
+
+const validateCommandName = "bq-otel-validate"
 
 // extractFlags parses the Go source of cmd/<dir>/main.go and returns the
 // flag names defined via flag.NewFlagSet methods (fs.String, fs.Int, fs.Bool,
@@ -380,9 +412,17 @@ func extractQuarantineErrorCodesFromSource(
 			return true
 		})
 		for _, stmt := range fd.Body.List {
-			if ifStmt, ok := stmt.(*ast.IfStmt); ok && ifStmt.Body != nil && hasTopLevelStringReturn(ifStmt.Body.List) {
-				for _, ident := range unconditionalReasonMatches(ifStmt.Cond, reasonsByIdent) {
-					unconditionalReasons[ident] = true
+			if ifStmt, ok := stmt.(*ast.IfStmt); ok {
+				// Walk the whole if / else if chain: an else-if branch that
+				// returns a literal claims its Reason just like the first one.
+				for cur := ifStmt; cur != nil; {
+					if cur.Body != nil && hasTopLevelStringReturn(cur.Body.List) {
+						for _, ident := range unconditionalReasonMatches(cur.Cond, reasonsByIdent) {
+							unconditionalReasons[ident] = true
+						}
+					}
+					next, _ := cur.Else.(*ast.IfStmt)
+					cur = next
 				}
 				continue
 			}
@@ -425,34 +465,322 @@ func extractQuarantineErrorCodesFromSource(
 	return codes
 }
 
-func validateConfigValueForType(rawVal, goType string) bool {
-	val := strings.TrimSpace(rawVal)
-	if val == "" {
+// yamlScalarIsBool reports whether YAML decodes val as a boolean. It covers
+// every spelling the decoder accepts (true, True, TRUE, false, ...), not only
+// the lowercase ones.
+func yamlScalarIsBool(val string) bool {
+	var decoded any
+	if err := yaml.Unmarshal([]byte(val), &decoded); err != nil {
 		return false
 	}
-	switch goType {
-	case "bool":
-		return val == "true" || val == "false"
-	case "int":
+	_, ok := decoded.(bool)
+	return ok
+}
+
+func isYAMLFlowMapping(val string) bool {
+	return strings.HasPrefix(val, "{") && strings.HasSuffix(val, "}")
+}
+
+func isYAMLString(val string) bool {
+	// A bare YAML boolean unmarshals as bool, not string.
+	return !yamlScalarIsBool(val)
+}
+
+// configInventoryValueValidators lists every Go type docs/config-inventory.md
+// may declare, with the check an inline `key: value` literal must pass. A type
+// that is not listed here fails validation, so a new inventory type has to be
+// added on purpose.
+var configInventoryValueValidators = map[string]func(val string) bool{
+	"bool": yamlScalarIsBool,
+	"int": func(val string) bool {
 		_, err := strconv.ParseInt(val, 10, 64)
 		return err == nil
-	case "float64":
+	},
+	"float64": func(val string) bool {
 		f, err := strconv.ParseFloat(val, 64)
 		return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
-	case "time.Duration":
+	},
+	"time.Duration": func(val string) bool {
 		_, err := time.ParseDuration(val)
 		return err == nil
-	case "string", "configopaque.String":
-		// Reject bare YAML booleans (which unmarshal as bool, not string).
-		return val != "true" && val != "false"
-	case "[]string":
+	},
+	"string":              isYAMLString,
+	"configopaque.String": isYAMLString,
+	"[]string": func(val string) bool {
 		return strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]")
-	case "map[string]string":
-		return strings.HasPrefix(val, "{") && strings.HasSuffix(val, "}")
-	default:
-		// Opaque upstream struct/optional blocks (sending_queue, retry_on_failure).
-		return true
+	},
+	"map[string]string": isYAMLFlowMapping,
+	// Upstream Collector blocks (sending_queue, retry_on_failure) are
+	// mappings: a scalar such as `sending_queue: true` is never valid.
+	"configoptional.Optional[queuebatch.Config]": isYAMLFlowMapping,
+	"configretry.BackOffConfig":                  isYAMLFlowMapping,
+}
+
+func validateConfigValueForType(rawVal, goType string) bool {
+	val := strings.TrimSpace(rawVal)
+	check, known := configInventoryValueValidators[goType]
+	return known && val != "" && check(val)
+}
+
+// hasNativeSectionPrefix reports whether key is a dotted key under one of the
+// exporter's own configuration sections (offload., limits., write., ...).
+func hasNativeSectionPrefix(key string, nativeSectionPrefixes map[string]bool) bool {
+	dot := strings.IndexByte(key, '.')
+	return dot > 0 && nativeSectionPrefixes[key[:dot+1]]
+}
+
+// parseGuideConfigToken reads one backticked guide token and returns the
+// configuration key it names and, when the token is a `key: value` literal,
+// the value.
+//
+// A colon makes the token an assignment only when a key token stands right
+// before it: either the whole text before the colon is one key token
+// (`offload.timeout: 15s`), or prose is followed by a dotted native key
+// (`set offload.cache_size: true`). A log string such as
+// `timeout exceeded: retrying` is not an assignment.
+func parseGuideConfigToken(tokenText string, nativeSectionPrefixes map[string]bool) (key, rawVal string, hasValue bool) {
+	text := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(tokenText), "<>="))
+	if colon := strings.IndexByte(text, ':'); colon > 0 {
+		before := strings.TrimSpace(text[:colon])
+		val := strings.TrimSpace(text[colon+1:])
+		if guideConfigKeyTokenRe.MatchString(before) {
+			return before, val, true
+		}
+		if words := strings.Fields(before); len(words) > 1 {
+			last := words[len(words)-1]
+			if guideConfigKeyTokenRe.MatchString(last) && hasNativeSectionPrefix(last, nativeSectionPrefixes) {
+				return last, val, true
+			}
+		}
 	}
+	if sp := strings.IndexAny(text, " <=>"); sp > 0 {
+		text = text[:sp]
+	}
+	return strings.TrimSpace(text), "", false
+}
+
+// validateCommand is one `bq-otel-validate ...` invocation found in a guide.
+type validateCommand struct {
+	text  string
+	flags map[string]string
+}
+
+// validateFlagArgRe matches one flag argument: -name, --name, or -name=value.
+var validateFlagArgRe = regexp.MustCompile(`^--?([A-Za-z][A-Za-z0-9-]*)(?:=(.*))?$`)
+
+// parseValidateCommand parses text as a bq-otel-validate invocation with
+// flags. It returns false for prose that only names the tool.
+func parseValidateCommand(text string) (validateCommand, bool) {
+	fields := strings.Fields(text)
+	if len(fields) < 2 || fields[0] != validateCommandName || !validateFlagArgRe.MatchString(fields[1]) {
+		return validateCommand{}, false
+	}
+	cmd := validateCommand{text: strings.Join(fields, " "), flags: map[string]string{}}
+	args := fields[1:]
+	for i := 0; i < len(args); i++ {
+		m := validateFlagArgRe.FindStringSubmatch(args[i])
+		if m == nil {
+			continue
+		}
+		name, val := m[1], m[2]
+		if !strings.Contains(args[i], "=") && i+1 < len(args) && !validateFlagArgRe.MatchString(args[i+1]) {
+			i++
+			val = args[i]
+		}
+		cmd.flags[name] = strings.Trim(val, `"'`)
+	}
+	return cmd, true
+}
+
+// extractValidateCommands returns every bq-otel-validate invocation in doc:
+// inline backticked commands, and commands in fenced code blocks with their
+// backslash line continuations joined.
+func extractValidateCommands(doc string) []validateCommand {
+	var (
+		out      []validateCommand
+		inFence  bool
+		pending  string
+		proseBuf []string
+	)
+	for _, rawLine := range strings.Split(doc, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "```") {
+			inFence = !inFence
+			pending = ""
+			continue
+		}
+		if !inFence {
+			proseBuf = append(proseBuf, rawLine)
+			continue
+		}
+		if cont, ok := strings.CutSuffix(line, `\`); ok {
+			pending += cont + " "
+			continue
+		}
+		if cmd, ok := parseValidateCommand(pending + line); ok {
+			out = append(out, cmd)
+		}
+		pending = ""
+	}
+	for _, m := range quarantineGuideBacktickRe.FindAllStringSubmatch(strings.Join(proseBuf, "\n"), -1) {
+		if cmd, ok := parseValidateCommand(m[1]); ok {
+			out = append(out, cmd)
+		}
+	}
+	return out
+}
+
+// validateGuideValidateCommands checks every bq-otel-validate invocation in
+// doc against the CLI: each flag must exist, each required flag must be
+// passed, and -checks must name categories validate.ParseCategories accepts.
+func validateGuideValidateCommands(doc string, knownFlags, requiredFlags map[string]bool) []string {
+	var problems []string
+	for _, cmd := range extractValidateCommands(doc) {
+		names := make([]string, 0, len(cmd.flags))
+		for name := range cmd.flags {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if !knownFlags[name] {
+				problems = append(problems, fmt.Sprintf("`%s` passes unknown %s flag -%s", cmd.text, validateCommandName, name))
+			}
+		}
+		var missing []string
+		for name := range requiredFlags {
+			if _, ok := cmd.flags[name]; !ok {
+				missing = append(missing, "-"+name)
+			}
+		}
+		sort.Strings(missing)
+		if len(missing) > 0 {
+			problems = append(problems, fmt.Sprintf("`%s` omits required %s flags: %s", cmd.text, validateCommandName, strings.Join(missing, ", ")))
+		}
+		if checks, ok := cmd.flags["checks"]; ok {
+			if _, err := validate.ParseCategories(checks); err != nil {
+				problems = append(problems, fmt.Sprintf("`%s` has invalid -checks value: %v", cmd.text, err))
+			}
+		}
+	}
+	return problems
+}
+
+// extractValidateRequiredFlags returns the bq-otel-validate flags whose usage
+// text in cmd/bq-otel-validate/main.go says "(required)".
+func extractValidateRequiredFlags(t *testing.T) map[string]bool {
+	t.Helper()
+	src := filepath.Join(testsupport.RepoRoot(t), "cmd", validateCommandName, "main.go")
+	f, err := parser.ParseFile(token.NewFileSet(), src, nil, 0)
+	if err != nil {
+		t.Fatalf("parsing %s: %v", src, err)
+	}
+	required := map[string]bool{}
+	ast.Inspect(f, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) < 3 {
+			return true
+		}
+		if _, ok := call.Fun.(*ast.SelectorExpr); !ok {
+			return true
+		}
+		nameLit, ok := call.Args[0].(*ast.BasicLit)
+		if !ok || nameLit.Kind != token.STRING {
+			return true
+		}
+		usageLit, ok := call.Args[len(call.Args)-1].(*ast.BasicLit)
+		if !ok || usageLit.Kind != token.STRING {
+			return true
+		}
+		name, err := strconv.Unquote(nameLit.Value)
+		if err != nil {
+			t.Fatalf("unquoting flag name %s: %v", nameLit.Value, err)
+		}
+		usage, err := strconv.Unquote(usageLit.Value)
+		if err != nil {
+			t.Fatalf("unquoting usage of flag %s: %v", name, err)
+		}
+		if strings.Contains(usage, "(required)") {
+			required[name] = true
+		}
+		return true
+	})
+	if len(required) == 0 {
+		t.Fatalf("found no flags marked (required) in %s", src)
+	}
+	return required
+}
+
+// offloadHTTPStatusIsPermanent reports whether the exporter quarantines a GCS
+// offload upload that fails with the HTTP status, instead of retrying it.
+func offloadHTTPStatusIsPermanent(status int) bool {
+	_, permanent := offload.ClassifyOffloadError(&offload.GCSHTTPError{StatusCode: status})
+	return permanent
+}
+
+// validateOffloadPermanentStatuses checks the HTTP statuses the
+// OFFLOAD_PERMANENT row names against offload.ClassifyOffloadError: statuses
+// after "excluding retryable" must be retried, and every other status in the
+// cell must be permanent.
+func validateOffloadPermanentStatuses(meaningCell string) []string {
+	var problems []string
+	retryable := map[string]bool{}
+	if m := guideRetryableStatusListRe.FindStringSubmatch(meaningCell); m != nil {
+		for _, sm := range guideHTTPStatusRe.FindAllStringSubmatch(m[1], -1) {
+			retryable[sm[1]] = true
+		}
+	}
+	permanentCount := 0
+	for _, sm := range guideHTTPStatusRe.FindAllStringSubmatch(meaningCell, -1) {
+		status, err := strconv.Atoi(sm[1])
+		if err != nil {
+			continue
+		}
+		permanent := offloadHTTPStatusIsPermanent(status)
+		switch {
+		case retryable[sm[1]] && permanent:
+			problems = append(problems, fmt.Sprintf("OFFLOAD_PERMANENT row lists HTTP %d as retryable, but the exporter quarantines it as permanent", status))
+		case !retryable[sm[1]] && !permanent:
+			problems = append(problems, fmt.Sprintf("OFFLOAD_PERMANENT row lists HTTP %d as a permanent failure, but the exporter retries it (name retried statuses after \"excluding retryable\")", status))
+		case !retryable[sm[1]]:
+			permanentCount++
+		}
+	}
+	if permanentCount == 0 {
+		problems = append(problems, "OFFLOAD_PERMANENT row must name at least one permanent GCS HTTP status (for example `403`)")
+	}
+	return problems
+}
+
+// validateRequestPermanentAction checks the REQUEST_PERMANENT remediation: it
+// must give a bq-otel-validate command that runs the iam and storage-write
+// checks, and say that the Cloud KMS permissions belong to the BigQuery
+// encryption service agent.
+func validateRequestPermanentAction(actionCell string) []string {
+	var problems []string
+	runsAccessChecks := false
+	for _, m := range quarantineGuideBacktickRe.FindAllStringSubmatch(actionCell, -1) {
+		cmd, ok := parseValidateCommand(m[1])
+		if !ok {
+			continue
+		}
+		cats, err := validate.ParseCategories(cmd.flags["checks"])
+		if err != nil {
+			continue
+		}
+		hasIAM, hasStorageWrite := false, false
+		for _, cat := range cats {
+			hasIAM = hasIAM || cat == validate.CategoryIAM
+			hasStorageWrite = hasStorageWrite || cat == validate.CategoryStorageWrite
+		}
+		runsAccessChecks = runsAccessChecks || (hasIAM && hasStorageWrite)
+	}
+	if !runsAccessChecks {
+		problems = append(problems, "REQUEST_PERMANENT row must give a `bq-otel-validate ... -checks=iam,storage-write` command")
+	}
+	if !guideEncryptionServiceAgentRe.MatchString(actionCell) {
+		problems = append(problems, "REQUEST_PERMANENT row must say the Cloud KMS permissions belong to the BigQuery encryption service agent")
+	}
+	return problems
 }
 
 // parseConfigInventoryKeyTypes parses docs/config-inventory.md and maps each
@@ -548,13 +876,18 @@ func validateQuarantineReplayGuide(doc string, validErrorCodes map[string]bool, 
 			if code == "NESTING_DEPTH" {
 				meaningCell := cells[2]
 				actionCell := cells[3]
-				meaningHasDepth := strings.Contains(meaningCell, "limits.max_nesting_depth")
-				actionHasWarning := strings.Contains(actionCell, "limits.max_nesting_depth") &&
-					strings.Contains(actionCell, "redaction.enabled: false") &&
-					strings.Contains(actionCell, "[REDACTED]")
+				meaningHasDepth := quarantineGuideNestingMeaningClauseRe.MatchString(meaningCell)
+				actionHasWarning := quarantineGuideNestingRaiseClauseRe.MatchString(actionCell) &&
+					quarantineGuideNestingMaskClauseRe.MatchString(actionCell)
 				if !meaningHasDepth || !actionHasWarning {
 					problems = append(problems, "NESTING_DEPTH row must warn that over-depth values exceeding limits.max_nesting_depth are masked with [REDACTED] even when redaction.enabled: false, and reference limits.max_nesting_depth in both meaning and suggested action")
 				}
+			}
+			if code == "REQUEST_PERMANENT" {
+				problems = append(problems, validateRequestPermanentAction(cells[3])...)
+			}
+			if code == "OFFLOAD_PERMANENT" {
+				problems = append(problems, validateOffloadPermanentStatuses(cells[2])...)
 			}
 		}
 	}
@@ -595,18 +928,8 @@ func validateQuarantineReplayGuide(doc string, validErrorCodes map[string]bool, 
 	nonFencedDoc := strings.Join(nonFencedLines, "\n")
 	for _, m := range quarantineGuideBacktickRe.FindAllStringSubmatch(nonFencedDoc, -1) {
 		tokenText := strings.TrimSpace(m[1])
-		keyCandidate := strings.TrimSpace(strings.TrimLeft(tokenText, "<>="))
-		hasValue := false
-		rawVal := ""
-		if colon := strings.IndexByte(keyCandidate, ':'); colon > 0 {
-			rawVal = strings.TrimSpace(keyCandidate[colon+1:])
-			keyCandidate = strings.TrimSpace(keyCandidate[:colon])
-			hasValue = true
-		}
-		if sp := strings.IndexAny(keyCandidate, " <=>"); sp > 0 {
-			keyCandidate = strings.TrimSpace(keyCandidate[:sp])
-		}
-		if dot := strings.IndexByte(keyCandidate, '.'); dot > 0 && nativeSectionPrefixes[keyCandidate[:dot+1]] && !strings.HasSuffix(keyCandidate, ".*") {
+		keyCandidate, rawVal, hasValue := parseGuideConfigToken(tokenText, nativeSectionPrefixes)
+		if hasNativeSectionPrefix(keyCandidate, nativeSectionPrefixes) && !strings.HasSuffix(keyCandidate, ".*") {
 			if _, ok := configKeyTypes[keyCandidate]; !ok {
 				problems = append(problems, "unknown exporter configuration key in guide: "+keyCandidate)
 				continue
@@ -698,6 +1021,294 @@ func quarantineErrorCode(r Rejection) string {
 			}
 		}
 	})
+
+	t.Run("else_if_chain", func(t *testing.T) {
+		const rowsSrc = `package transform
+import "strings"
+func quarantineErrorCode(r Rejection) string {
+	if r.Reason == ReasonInvalidID && r.FieldPath == "trace_id" {
+		return "INVALID_TRACE_ID"
+	} else if r.Reason == ReasonRowBytes {
+		return "OVERSIZE_ROW"
+	} else if ReasonValueSize == r.Reason {
+		return "OVERSIZE_VALUE"
+	}
+	return strings.ToUpper(string(r.Reason))
+}
+`
+		got := extractQuarantineErrorCodesFromSource(t, "limits.go", []byte(limitsSrc), "rows.go", []byte(rowsSrc))
+		want := map[string]bool{
+			"OVERSIZE_ROW":     true,
+			"OVERSIZE_VALUE":   true,
+			"INVALID_TRACE_ID": true,
+			"INVALID_ID":       true,
+		}
+		if len(got) != len(want) {
+			t.Fatalf("got codes %v, want %v", got, want)
+		}
+		for k := range want {
+			if !got[k] {
+				t.Errorf("missing expected code %q in %v", k, got)
+			}
+		}
+	})
+}
+
+func TestValidateConfigValueForType(t *testing.T) {
+	for _, tc := range []struct {
+		goType string
+		val    string
+		want   bool
+	}{
+		{"bool", "true", true},
+		{"bool", "False", true},
+		{"bool", "TRUE", true},
+		{"bool", "1", false},
+		{"bool", "yes", false},
+		{"int", "4096", true},
+		{"int", "true", false},
+		{"float64", "0.5", true},
+		{"float64", "NaN", false},
+		{"time.Duration", "15s", true},
+		{"time.Duration", "15", false},
+		{"string", "my-bucket", true},
+		{"string", "true", false},
+		{"string", "True", false},
+		{"string", "FALSE", false},
+		{"configopaque.String", "False", false},
+		{"[]string", "[a, b]", true},
+		{"[]string", "a", false},
+		{"map[string]string", "{team: obs}", true},
+		{"map[string]string", "obs", false},
+		{"configoptional.Optional[queuebatch.Config]", "{queue_size: 2048}", true},
+		{"configoptional.Optional[queuebatch.Config]", "true", false},
+		{"configretry.BackOffConfig", "{max_elapsed_time: 900s}", true},
+		{"configretry.BackOffConfig", "42", false},
+		// Types the inventory does not use today fail closed.
+		{"int64", "42", false},
+		{"configcompression.Type", "gzip", false},
+		{"", "anything", false},
+		{"string", "  ", false},
+	} {
+		if got := validateConfigValueForType(tc.val, tc.goType); got != tc.want {
+			t.Errorf("validateConfigValueForType(%q, %q) = %v, want %v", tc.val, tc.goType, got, tc.want)
+		}
+	}
+}
+
+func TestParseGuideConfigToken(t *testing.T) {
+	native := map[string]bool{"offload.": true, "limits.": true}
+	for _, tc := range []struct {
+		token    string
+		wantKey  string
+		wantVal  string
+		wantHasV bool
+	}{
+		{"offload.timeout: 15s", "offload.timeout", "15s", true},
+		{"timeout: 5s", "timeout", "5s", true},
+		{"offload.enabled:true", "offload.enabled", "true", true},
+		{">= offload.min_bytes", "offload.min_bytes", "", false},
+		{"offload.cache_size", "offload.cache_size", "", false},
+		{"limits.*", "limits.*", "", false},
+		// A log string that starts with a top-level key name is not an
+		// assignment, even though it has a later colon.
+		{"timeout exceeded: retrying", "timeout", "", false},
+		// Prose before a dotted native key keeps the assignment.
+		{"set offload.cache_size: true", "offload.cache_size", "true", true},
+		{"then set offload.bogus: 1", "offload.bogus", "1", true},
+		// A dotted word outside the native sections is not a key.
+		{"see sending_queue.queue_size: 10", "see", "", false},
+		{"-since=2026-01-01T00:00:00Z", "-since", "", false},
+	} {
+		key, val, hasVal := parseGuideConfigToken(tc.token, native)
+		if key != tc.wantKey || val != tc.wantVal || hasVal != tc.wantHasV {
+			t.Errorf("parseGuideConfigToken(%q) = (%q, %q, %v), want (%q, %q, %v)",
+				tc.token, key, val, hasVal, tc.wantKey, tc.wantVal, tc.wantHasV)
+		}
+	}
+}
+
+func TestExtractValidateCommands(t *testing.T) {
+	doc := strings.Join([]string{
+		"Run `bq-otel-validate -project=p -dataset d --checks='iam,storage-write'` first.",
+		"The `bq-otel-validate` CLI and `bq-otel-validate then deploy` are prose.",
+		"```bash",
+		"# comment",
+		"bq-otel-validate \\",
+		"  -project=\"$PROJECT\" \\",
+		"  -dataset=otel \\",
+		"  -quarantine=false",
+		"bq-otel-validate  ->  deploy",
+		"```",
+	}, "\n")
+	got := extractValidateCommands(doc)
+	want := []map[string]string{
+		{"project": "$PROJECT", "dataset": "otel", "quarantine": "false"},
+		{"project": "p", "dataset": "d", "checks": "iam,storage-write"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("extractValidateCommands found %d commands (%+v), want %d", len(got), got, len(want))
+	}
+	for i := range want {
+		if len(got[i].flags) != len(want[i]) {
+			t.Errorf("command %d flags = %v, want %v", i, got[i].flags, want[i])
+			continue
+		}
+		for name, val := range want[i] {
+			if gotVal, ok := got[i].flags[name]; !ok || gotVal != val {
+				t.Errorf("command %d flags = %v, want %v", i, got[i].flags, want[i])
+				break
+			}
+		}
+	}
+}
+
+// TestOperatorGuidesValidateCommandsMatchCLI checks every bq-otel-validate
+// invocation in the operator guides, inline or in a code block, against the
+// CLI's flags and check categories.
+func TestOperatorGuidesValidateCommandsMatchCLI(t *testing.T) {
+	knownFlags := map[string]bool{}
+	for _, name := range extractFlags(t, "cmd/"+validateCommandName) {
+		knownFlags[name] = true
+	}
+	requiredFlags := extractValidateRequiredFlags(t)
+	commandsByGuide := map[string]int{}
+	for _, path := range operatorGuideFiles {
+		doc := testsupport.ReadRepoText(t, path)
+		commandsByGuide[path] = len(extractValidateCommands(doc))
+		for _, problem := range validateGuideValidateCommands(doc, knownFlags, requiredFlags) {
+			t.Errorf("%s: %s", path, problem)
+		}
+	}
+	for _, path := range []string{
+		"docs/operator-guides/quarantine-replay-and-dlq.md",
+		"docs/operator-guides/schema-validation-and-backfill.md",
+	} {
+		if commandsByGuide[path] == 0 {
+			t.Errorf("%s: found no %s command with flags to check", path, validateCommandName)
+		}
+	}
+}
+
+// replaceFirstRegexp replaces the first match of re in s with repl, which may
+// refer to capture groups as ${1}. It returns s unchanged when re does not
+// match.
+func replaceFirstRegexp(s string, re *regexp.Regexp, repl string) string {
+	loc := re.FindStringSubmatchIndex(s)
+	if loc == nil {
+		return s
+	}
+	return s[:loc[0]] + string(re.ExpandString(nil, repl, s, loc)) + s[loc[1]:]
+}
+
+// guidePhraseRe compiles phrase so that any run of whitespace, including a
+// line break, matches wherever phrase has a space.
+func guidePhraseRe(phrase string) *regexp.Regexp {
+	words := strings.Fields(phrase)
+	for i, w := range words {
+		words[i] = regexp.QuoteMeta(w)
+	}
+	return regexp.MustCompile(strings.Join(words, `\s+`))
+}
+
+const guideFetchingHeading = "### Fetching Offloaded Payloads\n"
+
+// mutateFetchingSection applies fn to the Fetching Offloaded Payloads section
+// (up to the next ### heading) and leaves the rest of the guide alone.
+func mutateFetchingSection(s string, fn func(string) string) string {
+	start := strings.Index(s, guideFetchingHeading)
+	if start < 0 {
+		return s
+	}
+	start += len(guideFetchingHeading)
+	rel := strings.Index(s[start:], "\n### ")
+	if rel < 0 {
+		return s
+	}
+	return s[:start] + fn(s[start:start+rel]) + s[start+rel:]
+}
+
+// mutateTriageRow applies fn to the Error Triage row of code.
+func mutateTriageRow(s, code string, fn func(string) string) string {
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "| `"+code+"` |") {
+			lines[i] = fn(line)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// rewrapFetchingProse re-wraps the prose that opens the Fetching Offloaded
+// Payloads section (everything before its code block) with tokensPerLine
+// words on each line, or on a single line when tokensPerLine is 0. Code spans
+// stay on one line. The rendered Markdown does not change.
+func rewrapFetchingProse(t *testing.T, s string, tokensPerLine int) string {
+	t.Helper()
+	start := strings.Index(s, guideFetchingHeading)
+	if start < 0 {
+		t.Fatalf("guide has no %q heading", strings.TrimSpace(guideFetchingHeading))
+	}
+	start += len(guideFetchingHeading)
+	rel := strings.Index(s[start:], "```")
+	if rel < 0 {
+		t.Fatal("Fetching Offloaded Payloads section has no code block")
+	}
+	end := start + rel
+	var tokens []string
+	inCodeSpan := false
+	for _, word := range strings.Fields(s[start:end]) {
+		if inCodeSpan {
+			tokens[len(tokens)-1] += " " + word
+		} else {
+			tokens = append(tokens, word)
+		}
+		if strings.Count(word, "`")%2 == 1 {
+			inCodeSpan = !inCodeSpan
+		}
+	}
+	if len(tokens) < 2 {
+		t.Fatalf("Fetching Offloaded Payloads prose has %d tokens, want a paragraph", len(tokens))
+	}
+	if tokensPerLine <= 0 {
+		tokensPerLine = len(tokens)
+	}
+	var lines []string
+	for i := 0; i < len(tokens); i += tokensPerLine {
+		lines = append(lines, strings.Join(tokens[i:min(i+tokensPerLine, len(tokens))], " "))
+	}
+	return s[:start] + "\n" + strings.Join(lines, "\n") + "\n\n" + s[end:]
+}
+
+var (
+	guideRaisingInitialRe    = regexp.MustCompile("(?i)\\b(r)aising\\s+" + quarantineGuideDepthKeyPattern)
+	guideEvenRedactionOffRe  = regexp.MustCompile("(?i)\\beven(\\s+(?:when|with|if)\\s+`redaction\\.enabled: false`)")
+	guideAreMaskedWithRe     = regexp.MustCompile(`\bare(\s+masked\s+with)\b`)
+	guideDeeperThanDepthRe   = regexp.MustCompile("(\\bdeeper\\s+than\\s+`)limits\\.max_nesting_depth(`)")
+	guideRaisingDepthLaterRe = regexp.MustCompile("(?i)(\\braising\\s+`)limits\\.max_nesting_depth(`\\s+later)")
+)
+
+// toggleFetchingRaisingCase flips the case of the first letter of "raising"
+// in the Fetching section's "raising `limits.max_nesting_depth`" clause, as
+// if the clause had been moved to or from the start of a sentence.
+func toggleFetchingRaisingCase(t *testing.T, s string) string {
+	t.Helper()
+	out := mutateFetchingSection(s, func(section string) string {
+		loc := guideRaisingInitialRe.FindStringSubmatchIndex(section)
+		if loc == nil {
+			return section
+		}
+		initial := section[loc[2]:loc[3]]
+		toggled := strings.ToUpper(initial)
+		if toggled == initial {
+			toggled = strings.ToLower(initial)
+		}
+		return section[:loc[2]] + toggled + section[loc[3]:]
+	})
+	if out == s {
+		t.Fatal("Fetching Offloaded Payloads section has no \"raising `limits.max_nesting_depth`\" clause")
+	}
+	return out
 }
 
 func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
@@ -705,9 +1316,39 @@ func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
 	invText := testsupport.ReadRepoText(t, "docs/config-inventory.md")
 	keyTypes := parseConfigInventoryKeyTypes(t, invText)
 	guideText := testsupport.ReadRepoText(t, "docs/operator-guides/quarantine-replay-and-dlq.md")
+	validateFlags := map[string]bool{}
+	for _, name := range extractFlags(t, "cmd/"+validateCommandName) {
+		validateFlags[name] = true
+	}
+	requiredValidateFlags := extractValidateRequiredFlags(t)
+	check := func(doc string) []string {
+		problems := validateQuarantineReplayGuide(doc, validCodes, keyTypes)
+		return append(problems, validateGuideValidateCommands(doc, validateFlags, requiredValidateFlags)...)
+	}
 
-	if problems := validateQuarantineReplayGuide(guideText, validCodes, keyTypes); len(problems) > 0 {
-		t.Fatalf("docs/operator-guides/quarantine-replay-and-dlq.md conformance failures:\n- %s", strings.Join(problems, "\n- "))
+	for key, typ := range keyTypes {
+		if _, ok := configInventoryValueValidators[typ]; !ok {
+			t.Errorf("docs/config-inventory.md declares %s as %s, a type configInventoryValueValidators does not cover", key, typ)
+		}
+	}
+
+	// Editing the prose without changing what it says must not break the
+	// checks: the guide also has to pass, and every negative probe below has
+	// to bite, with the Fetching Offloaded Payloads prose re-wrapped and with
+	// its "raising" clause in the other letter case.
+	bases := []struct{ name, text string }{
+		{"guide", guideText},
+		{"fetching_prose_on_one_line", rewrapFetchingProse(t, guideText, 0)},
+		{"fetching_prose_one_token_per_line", rewrapFetchingProse(t, guideText, 1)},
+		{"fetching_raising_case_toggled", toggleFetchingRaisingCase(t, guideText)},
+	}
+	if bases[1].text == bases[2].text {
+		t.Fatal("rewrapFetchingProse produced the same text for one line and one token per line")
+	}
+	for _, base := range bases {
+		if problems := check(base.text); len(problems) > 0 {
+			t.Fatalf("docs/operator-guides/quarantine-replay-and-dlq.md (%s) conformance failures:\n- %s", base.name, strings.Join(problems, "\n- "))
+		}
 	}
 
 	t.Run("positive_cases", func(t *testing.T) {
@@ -723,9 +1364,25 @@ func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
 				name:   "valid_typed_key_value_references_allowed",
 				append: "\nSet `offload.cache_size: 4096`, `offload.timeout: 15s`, and `write.backpressure.decrease_factor: 0.5`.\n",
 			},
+			{
+				name:   "log_string_starting_with_top_level_key_name_allowed",
+				append: "\nThe Collector logs `timeout exceeded: retrying` when an export is slow.\n",
+			},
+			{
+				name:   "upstream_blocks_as_mappings_allowed",
+				append: "\nSet `sending_queue: {queue_size: 2048}` or `retry_on_failure: {max_elapsed_time: 900s}`.\n",
+			},
+			{
+				name:   "capitalized_yaml_bool_on_bool_key_allowed",
+				append: "\nSet `offload.enabled: True`.\n",
+			},
+			{
+				name:   "validate_command_with_space_separated_values_allowed",
+				append: "\nRun `bq-otel-validate -project my-project -dataset otel -checks schema,views`.\n",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				if probs := validateQuarantineReplayGuide(guideText+tc.append, validCodes, keyTypes); len(probs) > 0 {
+				if probs := check(guideText + tc.append); len(probs) > 0 {
 					t.Fatalf("expected zero problems, got %v", probs)
 				}
 			})
@@ -838,14 +1495,18 @@ func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
 			{
 				name: "fetching_offloaded_payloads_missing_redacted_only_rejected",
 				mutate: func(s string) string {
-					return strings.Replace(s, "are masked with `[REDACTED]` to bound", "are masked with `placeholder` to bound", 1)
+					return mutateFetchingSection(s, func(section string) string {
+						return replaceFirstRegexp(section, guidePhraseRe("are masked with `[REDACTED]`"), "are masked with `placeholder`")
+					})
 				},
 				want: "Fetching Offloaded Payloads section must warn",
 			},
 			{
 				name: "fetching_offloaded_payloads_missing_redaction_enabled_false_only_rejected",
 				mutate: func(s string) string {
-					return strings.Replace(s, "when `redaction.enabled: false`, values nested deeper than", "when `redaction.enabled: true`, values nested deeper than", 1)
+					return mutateFetchingSection(s, func(section string) string {
+						return strings.Replace(section, "`redaction.enabled: false`", "`redaction.enabled: true`", 1)
+					})
 				},
 				want: "Fetching Offloaded Payloads section must warn",
 			},
@@ -867,14 +1528,18 @@ func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
 			{
 				name: "fetching_offloaded_payloads_threshold_clause_swapped_key_rejected",
 				mutate: func(s string) string {
-					return strings.Replace(s, "deeper than\n`limits.max_nesting_depth`", "deeper than\n`limits.max_collection_size`", 1)
+					return mutateFetchingSection(s, func(section string) string {
+						return replaceFirstRegexp(section, guideDeeperThanDepthRe, "${1}limits.max_collection_size${2}")
+					})
 				},
 				want: "Fetching Offloaded Payloads section must warn",
 			},
 			{
 				name: "fetching_offloaded_payloads_raise_clause_swapped_key_rejected",
 				mutate: func(s string) string {
-					return strings.Replace(s, "raising `limits.max_nesting_depth` later", "raising `limits.max_collection_size` later", 1)
+					return mutateFetchingSection(s, func(section string) string {
+						return replaceFirstRegexp(section, guideRaisingDepthLaterRe, "${1}limits.max_collection_size${2}")
+					})
 				},
 				want: "Fetching Offloaded Payloads section must warn",
 			},
@@ -962,24 +1627,185 @@ func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
 				},
 				want: "NESTING_DEPTH row must warn",
 			},
+			{
+				name: "fetching_offloaded_payloads_inverted_condition_rejected",
+				mutate: func(s string) string {
+					return mutateFetchingSection(s, func(section string) string {
+						return replaceFirstRegexp(section, guideEvenRedactionOffRe, "except${1}")
+					})
+				},
+				want: "Fetching Offloaded Payloads section must warn",
+			},
+			{
+				name: "fetching_offloaded_payloads_negated_masking_rejected",
+				mutate: func(s string) string {
+					return mutateFetchingSection(s, func(section string) string {
+						return replaceFirstRegexp(section, guideAreMaskedWithRe, "are not${1}")
+					})
+				},
+				want: "Fetching Offloaded Payloads section must warn",
+			},
+			{
+				name: "nesting_depth_row_inverted_condition_rejected",
+				mutate: func(s string) string {
+					return mutateTriageRow(s, "NESTING_DEPTH", func(row string) string {
+						return replaceFirstRegexp(row, guideEvenRedactionOffRe, "except${1}")
+					})
+				},
+				want: "NESTING_DEPTH row must warn",
+			},
+			{
+				name: "nesting_depth_row_negated_masking_rejected",
+				mutate: func(s string) string {
+					return mutateTriageRow(s, "NESTING_DEPTH", func(row string) string {
+						return replaceFirstRegexp(row, guideAreMaskedWithRe, "are not${1}")
+					})
+				},
+				want: "NESTING_DEPTH row must warn",
+			},
+			{
+				name: "nesting_depth_row_tokens_side_by_side_without_masking_clause_rejected",
+				mutate: func(s string) string {
+					return mutateTriageRow(s, "NESTING_DEPTH", func(string) string {
+						return "| `NESTING_DEPTH` | Nested depth exceeded `limits.max_nesting_depth` (default `16`). | Flatten upstream or raise `limits.max_nesting_depth`; see also `redaction.enabled: false` and `[REDACTED]`. |"
+					})
+				},
+				want: "NESTING_DEPTH row must warn",
+			},
+			{
+				name: "sending_queue_scalar_rejected",
+				mutate: func(s string) string {
+					return s + "\nSet `sending_queue: true`.\n"
+				},
+				want: "config key sending_queue has type configoptional.Optional[queuebatch.Config], incompatible with value \"true\"",
+			},
+			{
+				name: "retry_on_failure_scalar_rejected",
+				mutate: func(s string) string {
+					return s + "\nSet `retry_on_failure: 42`.\n"
+				},
+				want: "config key retry_on_failure has type configretry.BackOffConfig, incompatible with value \"42\"",
+			},
+			{
+				name: "set_string_key_to_capitalized_bool_rejected",
+				mutate: func(s string) string {
+					return s + "\nSet `offload.bucket: True`.\n"
+				},
+				want: "config key offload.bucket has type string, incompatible with value \"True\"",
+			},
+			{
+				name: "set_string_key_to_uppercase_bool_rejected",
+				mutate: func(s string) string {
+					return s + "\nSet `offload.bucket: FALSE`.\n"
+				},
+				want: "config key offload.bucket has type string, incompatible with value \"FALSE\"",
+			},
+			{
+				name: "prose_prefixed_assignment_type_checked",
+				mutate: func(s string) string {
+					return s + "\nUse `set offload.cache_size: true` to deduplicate uploads.\n"
+				},
+				want: "config key offload.cache_size has type int, incompatible with value \"true\"",
+			},
+			{
+				name: "prose_prefixed_assignment_unknown_key_rejected",
+				mutate: func(s string) string {
+					return s + "\nUse `set offload.dedup_cache_size: 4096` to deduplicate uploads.\n"
+				},
+				want: "unknown exporter configuration key in guide: offload.dedup_cache_size",
+			},
+			{
+				name: "request_permanent_validate_command_without_project_and_dataset_rejected",
+				mutate: func(s string) string {
+					return mutateTriageRow(s, "REQUEST_PERMANENT", func(row string) string {
+						return strings.Replace(row, " -project=my-project -dataset=otel", "", 1)
+					})
+				},
+				want: "omits required bq-otel-validate flags: -dataset, -project",
+			},
+			{
+				name: "request_permanent_validate_command_unknown_check_rejected",
+				mutate: func(s string) string {
+					return mutateTriageRow(s, "REQUEST_PERMANENT", func(row string) string {
+						return strings.Replace(row, "-checks=iam,storage-write`", "-checks=iam,storage`", 1)
+					})
+				},
+				want: "has invalid -checks value",
+			},
+			{
+				name: "request_permanent_validate_command_without_access_checks_rejected",
+				mutate: func(s string) string {
+					return mutateTriageRow(s, "REQUEST_PERMANENT", func(row string) string {
+						return strings.Replace(row, "-checks=iam,storage-write`", "-checks=schema,iam`", 1)
+					})
+				},
+				want: "REQUEST_PERMANENT row must give a `bq-otel-validate",
+			},
+			{
+				name: "request_permanent_kms_permissions_on_wrong_identity_rejected",
+				mutate: func(s string) string {
+					return mutateTriageRow(s, "REQUEST_PERMANENT", func(row string) string {
+						return strings.Replace(row, "BigQuery encryption service agent", "exporter service account", 1)
+					})
+				},
+				want: "REQUEST_PERMANENT row must say the Cloud KMS permissions belong to the BigQuery encryption service agent",
+			},
+			{
+				name: "validate_command_unknown_flag_rejected",
+				mutate: func(s string) string {
+					return s + "\nRun `bq-otel-validate -project=my-project -dataset=otel -check=iam`.\n"
+				},
+				want: "passes unknown bq-otel-validate flag -check",
+			},
+			{
+				name: "offload_permanent_row_lists_retried_401_as_permanent_rejected",
+				mutate: func(s string) string {
+					return mutateTriageRow(s, "OFFLOAD_PERMANENT", func(row string) string {
+						row = strings.Replace(row, "`400`/`403`", "`400`/`401`/`403`", 1)
+						return strings.Replace(row, "retryable `401`/`408`", "retryable `408`", 1)
+					})
+				},
+				want: "OFFLOAD_PERMANENT row lists HTTP 401 as a permanent failure",
+			},
+			{
+				name: "offload_permanent_row_lists_permanent_403_as_retryable_rejected",
+				mutate: func(s string) string {
+					return mutateTriageRow(s, "OFFLOAD_PERMANENT", func(row string) string {
+						row = strings.Replace(row, "`400`/`403`/`404`", "`400`/`404`", 1)
+						return strings.Replace(row, "retryable `401`/`408`", "retryable `401`/`403`/`408`", 1)
+					})
+				},
+				want: "OFFLOAD_PERMANENT row lists HTTP 403 as retryable",
+			},
+			{
+				name: "offload_permanent_row_without_permanent_status_rejected",
+				mutate: func(s string) string {
+					return mutateTriageRow(s, "OFFLOAD_PERMANENT", func(row string) string {
+						return strings.Replace(row, "`400`/`403`/`404`, excluding", "excluding", 1)
+					})
+				},
+				want: "OFFLOAD_PERMANENT row must name at least one permanent GCS HTTP status",
+			},
 		} {
-			t.Run(tc.name, func(t *testing.T) {
-				mutated := tc.mutate(guideText)
-				if mutated == guideText {
-					t.Fatalf("mutation %q did not change guideText", tc.name)
-				}
-				probs := validateQuarantineReplayGuide(mutated, validCodes, keyTypes)
-				matched := false
-				for _, p := range probs {
-					if strings.Contains(p, tc.want) {
-						matched = true
-						break
+			for _, base := range bases {
+				t.Run(tc.name+"/"+base.name, func(t *testing.T) {
+					mutated := tc.mutate(base.text)
+					if mutated == base.text {
+						t.Fatalf("mutation %q did not change the %s text", tc.name, base.name)
 					}
-				}
-				if !matched {
-					t.Fatalf("expected problem containing %q, got %v", tc.want, probs)
-				}
-			})
+					probs := check(mutated)
+					matched := false
+					for _, p := range probs {
+						if strings.Contains(p, tc.want) {
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						t.Fatalf("expected problem containing %q, got %v", tc.want, probs)
+					}
+				})
+			}
 		}
 	})
 }

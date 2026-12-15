@@ -7,8 +7,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"runtime/debug"
 	"slices"
@@ -1616,24 +1618,173 @@ func TestStreamRowsSharedAttributesExactMaxDepthBoundaryEmittedIntact(t *testing
 	})
 }
 
-func checkOffloadedMapJSON(gotJSON, wantURI, firstPayload, secondPayload string) error {
-	wantPlaceholder := "<offloaded:" + wantURI + ">"
-	if !strings.Contains(gotJSON, wantPlaceholder) {
-		return fmt.Errorf("got %s, want offloaded placeholder %q", gotJSON, wantPlaceholder)
+// decodeFlatStringObjectJSON decodes a JSON object whose values are all
+// strings into its ordered key/value pairs. Unlike json.Unmarshal into a map,
+// it keeps duplicate keys so callers can reject them.
+func decodeFlatStringObjectJSON(raw string) ([][2]string, error) {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("reading opening token: %w", err)
 	}
-	if strings.Contains(gotJSON, firstPayload) {
-		return fmt.Errorf("got %s, want first payload offloaded (not inline)", gotJSON)
+	if tok != json.Delim('{') {
+		return nil, fmt.Errorf("opening token = %v, want a JSON object", tok)
 	}
-	if strings.Contains(gotJSON, secondPayload) {
-		return fmt.Errorf("got %s, want duplicate second payload dropped (not inline)", gotJSON)
+	var pairs [][2]string
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("reading key: %w", err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, fmt.Errorf("key token = %v, want a string", keyTok)
+		}
+		valTok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("reading value of %q: %w", key, err)
+		}
+		val, ok := valTok.(string)
+		if !ok {
+			return nil, fmt.Errorf("value of %q = %v, want a string", key, valTok)
+		}
+		pairs = append(pairs, [2]string{key, val})
 	}
-	if strings.Contains(gotJSON, "super-secret-value") {
-		return fmt.Errorf("got %s, want raw secret %q redacted", gotJSON, "super-secret-value")
+	if _, err := dec.Token(); err != nil {
+		return nil, fmt.Errorf("reading closing token: %w", err)
 	}
-	if !strings.Contains(gotJSON, redact.DefaultMaskReplacement) {
-		return fmt.Errorf("got %s, want masked replacement %q", gotJSON, redact.DefaultMaskReplacement)
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("trailing data after the JSON object (err=%v)", err)
+	}
+	return pairs, nil
+}
+
+// checkOffloadedMapJSON verifies that gotJSON is exactly the two-field object
+// {payloadKey: "<offloaded:wantURI>", "password": mask}: the payload key holds
+// the offload placeholder, the blocked key holds the mask, and no duplicate
+// or extra field (such as an inline payload copy) remains.
+func checkOffloadedMapJSON(gotJSON, payloadKey, wantURI string) error {
+	pairs, err := decodeFlatStringObjectJSON(gotJSON)
+	if err != nil {
+		return fmt.Errorf("got %s: %w", gotJSON, err)
+	}
+	want := map[string]string{
+		payloadKey: "<offloaded:" + wantURI + ">",
+		"password": redact.DefaultMaskReplacement,
+	}
+	seen := map[string]bool{}
+	for _, kv := range pairs {
+		key, val := kv[0], kv[1]
+		if seen[key] {
+			return fmt.Errorf("got %s, want key %q exactly once", gotJSON, key)
+		}
+		seen[key] = true
+		wantVal, ok := want[key]
+		if !ok {
+			return fmt.Errorf("got %s, want no field %q", gotJSON, key)
+		}
+		if val != wantVal {
+			return fmt.Errorf("got %s, want %q = %q", gotJSON, key, wantVal)
+		}
+	}
+	for _, key := range []string{payloadKey, "password"} {
+		if !seen[key] {
+			return fmt.Errorf("got %s, want %q = %q", gotJSON, key, want[key])
+		}
 	}
 	return nil
+}
+
+func TestCheckOffloadedMapJSONChecksExactKeyValuePairs(t *testing.T) {
+	const (
+		uri         = "gs://bucket/otel/logs/2026-12-13/abc"
+		placeholder = "<offloaded:" + uri + ">"
+		mask        = redact.DefaultMaskReplacement
+	)
+	obj := func(kv ...string) string {
+		parts := make([]string, 0, len(kv)/2)
+		for i := 0; i+1 < len(kv); i += 2 {
+			parts = append(parts, fmt.Sprintf("%q:%q", kv[i], kv[i+1]))
+		}
+		return "{" + strings.Join(parts, ",") + "}"
+	}
+	for _, tc := range []struct {
+		name    string
+		gotJSON string
+		wantErr string
+	}{
+		{name: "exact_pairs", gotJSON: obj("body_dup", placeholder, "password", mask)},
+		{name: "exact_pairs_any_order", gotJSON: obj("password", mask, "body_dup", placeholder)},
+		{
+			name:    "swapped_values",
+			gotJSON: obj("body_dup", mask, "password", placeholder),
+			wantErr: `want "body_dup" = "` + placeholder + `"`,
+		},
+		{
+			name:    "placeholder_under_other_key",
+			gotJSON: obj("other", placeholder, "password", mask),
+			wantErr: `want no field "other"`,
+		},
+		{
+			name:    "placeholder_for_other_object",
+			gotJSON: obj("body_dup", "<offloaded:"+uri+"-other>", "password", mask),
+			wantErr: `want "body_dup" = "` + placeholder + `"`,
+		},
+		{
+			name:    "password_not_masked",
+			gotJSON: obj("body_dup", placeholder, "password", "super-secret-value"),
+			wantErr: `want "password" = "` + mask + `"`,
+		},
+		{
+			name:    "missing_password",
+			gotJSON: obj("body_dup", placeholder),
+			wantErr: `want "password" = "` + mask + `"`,
+		},
+		{
+			name:    "missing_payload_key",
+			gotJSON: obj("password", mask),
+			wantErr: `want "body_dup" = "` + placeholder + `"`,
+		},
+		{
+			name:    "duplicate_payload_key_kept_inline",
+			gotJSON: obj("body_dup", placeholder, "body_dup", "BBBB", "password", mask),
+			wantErr: `want key "body_dup" exactly once`,
+		},
+		{
+			name:    "extra_field",
+			gotJSON: obj("body_dup", placeholder, "password", mask, "extra", "x"),
+			wantErr: `want no field "extra"`,
+		},
+		{
+			name:    "non_string_value",
+			gotJSON: `{"body_dup":{"nested":"` + placeholder + `"},"password":"` + mask + `"}`,
+			wantErr: "want a string",
+		},
+		{
+			name:    "not_an_object",
+			gotJSON: `["` + placeholder + `","` + mask + `"]`,
+			wantErr: "want a JSON object",
+		},
+		{name: "empty", gotJSON: "", wantErr: "reading opening token"},
+		{
+			name:    "trailing_data",
+			gotJSON: obj("body_dup", placeholder, "password", mask) + `{"x":"y"}`,
+			wantErr: "trailing data",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkOffloadedMapJSON(tc.gotJSON, "body_dup", uri)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("checkOffloadedMapJSON(%s) = %v, want nil", tc.gotJSON, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("checkOffloadedMapJSON(%s) = %v, want error containing %q", tc.gotJSON, err, tc.wantErr)
+			}
+		})
+	}
 }
 
 func TestOffloadDuplicateKeysEmitSingleObjectRefAfterRedaction(t *testing.T) {
@@ -1724,7 +1875,7 @@ func TestOffloadDuplicateKeysEmitSingleObjectRefAfterRedaction(t *testing.T) {
 			t.Errorf("LogRows object_refs[0].uri = %q, want %q", rowRefs[0]["uri"], wantLogURI)
 		}
 		rowAttrs, _ := rows[0]["attributes"].(string)
-		if err := checkOffloadedMapJSON(rowAttrs, wantLogURI, firstPrompt, secondPrompt); err != nil {
+		if err := checkOffloadedMapJSON(rowAttrs, "prompt", wantLogURI); err != nil {
 			t.Errorf("LogRows attributes: %v", err)
 		}
 
@@ -1752,7 +1903,7 @@ func TestOffloadDuplicateKeysEmitSingleObjectRefAfterRedaction(t *testing.T) {
 			t.Errorf("decoded StreamLogRows object_refs[0].uri = %q, want %q", gotURI, wantLogURI)
 		}
 		streamAttrs := msg.Get(logMD.Fields().ByName("attributes")).String()
-		if err := checkOffloadedMapJSON(streamAttrs, wantLogURI, firstPrompt, secondPrompt); err != nil {
+		if err := checkOffloadedMapJSON(streamAttrs, "prompt", wantLogURI); err != nil {
 			t.Errorf("decoded StreamLogRows attributes: %v", err)
 		}
 	})
@@ -1781,7 +1932,7 @@ func TestOffloadDuplicateKeysEmitSingleObjectRefAfterRedaction(t *testing.T) {
 			t.Errorf("LogRows object_refs[0].uri = %q, want %q", rowRefs[0]["uri"], wantLogURI)
 		}
 		rowBody, _ := rows[0]["body"].(string)
-		if err := checkOffloadedMapJSON(rowBody, wantLogURI, firstPrompt, secondPrompt); err != nil {
+		if err := checkOffloadedMapJSON(rowBody, "body_dup", wantLogURI); err != nil {
 			t.Errorf("LogRows body: %v", err)
 		}
 
@@ -1809,7 +1960,7 @@ func TestOffloadDuplicateKeysEmitSingleObjectRefAfterRedaction(t *testing.T) {
 			t.Errorf("decoded StreamLogRows object_refs[0].uri = %q, want %q", gotURI, wantLogURI)
 		}
 		streamBody := msg.Get(logMD.Fields().ByName("body")).String()
-		if err := checkOffloadedMapJSON(streamBody, wantLogURI, firstPrompt, secondPrompt); err != nil {
+		if err := checkOffloadedMapJSON(streamBody, "body_dup", wantLogURI); err != nil {
 			t.Errorf("decoded StreamLogRows body: %v", err)
 		}
 	})
@@ -1874,7 +2025,7 @@ func TestOffloadDuplicateKeysEmitSingleObjectRefAfterRedaction(t *testing.T) {
 			t.Errorf("SpanRows object_refs[0].uri = %q, want %q", rowRefs[0]["uri"], wantSpanURI)
 		}
 		rowAttrs, _ := rows[0]["attributes"].(string)
-		if err := checkOffloadedMapJSON(rowAttrs, wantSpanURI, firstPrompt, secondPrompt); err != nil {
+		if err := checkOffloadedMapJSON(rowAttrs, "prompt", wantSpanURI); err != nil {
 			t.Errorf("SpanRows attributes: %v", err)
 		}
 
@@ -1901,7 +2052,7 @@ func TestOffloadDuplicateKeysEmitSingleObjectRefAfterRedaction(t *testing.T) {
 			t.Errorf("decoded StreamSpanRows object_refs[0].uri = %q, want %q", gotURI, wantSpanURI)
 		}
 		streamAttrs := msg.Get(spanMD.Fields().ByName("attributes")).String()
-		if err := checkOffloadedMapJSON(streamAttrs, wantSpanURI, firstPrompt, secondPrompt); err != nil {
+		if err := checkOffloadedMapJSON(streamAttrs, "prompt", wantSpanURI); err != nil {
 			t.Errorf("decoded StreamSpanRows attributes: %v", err)
 		}
 	})
@@ -1934,7 +2085,7 @@ func TestOffloadDuplicateKeysEmitSingleObjectRefAfterRedaction(t *testing.T) {
 			t.Fatalf("SpanRows events = %#v, want 1 event", rows[0]["events"])
 		}
 		rowEvAttrs, _ := rowEvents[0]["attributes"].(string)
-		if err := checkOffloadedMapJSON(rowEvAttrs, wantSpanURI, firstPrompt, secondPrompt); err != nil {
+		if err := checkOffloadedMapJSON(rowEvAttrs, "ev_payload", wantSpanURI); err != nil {
 			t.Errorf("SpanRows events[0].attributes: %v", err)
 		}
 
@@ -1966,7 +2117,7 @@ func TestOffloadDuplicateKeysEmitSingleObjectRefAfterRedaction(t *testing.T) {
 		}
 		evMsg := eventsList.Get(0).Message()
 		streamEvAttrs := evMsg.Get(evMsg.Descriptor().Fields().ByName("attributes")).String()
-		if err := checkOffloadedMapJSON(streamEvAttrs, wantSpanURI, firstPrompt, secondPrompt); err != nil {
+		if err := checkOffloadedMapJSON(streamEvAttrs, "ev_payload", wantSpanURI); err != nil {
 			t.Errorf("decoded StreamSpanRows events[0].attributes: %v", err)
 		}
 	})
@@ -1999,7 +2150,7 @@ func TestOffloadDuplicateKeysEmitSingleObjectRefAfterRedaction(t *testing.T) {
 			t.Fatalf("SpanRows links = %#v, want 1 link", rows[0]["links"])
 		}
 		rowLinkAttrs, _ := rowLinks[0]["attributes"].(string)
-		if err := checkOffloadedMapJSON(rowLinkAttrs, wantSpanURI, firstPrompt, secondPrompt); err != nil {
+		if err := checkOffloadedMapJSON(rowLinkAttrs, "link_payload", wantSpanURI); err != nil {
 			t.Errorf("SpanRows links[0].attributes: %v", err)
 		}
 
@@ -2031,7 +2182,7 @@ func TestOffloadDuplicateKeysEmitSingleObjectRefAfterRedaction(t *testing.T) {
 		}
 		lkMsg := linksList.Get(0).Message()
 		streamLinkAttrs := lkMsg.Get(lkMsg.Descriptor().Fields().ByName("attributes")).String()
-		if err := checkOffloadedMapJSON(streamLinkAttrs, wantSpanURI, firstPrompt, secondPrompt); err != nil {
+		if err := checkOffloadedMapJSON(streamLinkAttrs, "link_payload", wantSpanURI); err != nil {
 			t.Errorf("decoded StreamSpanRows links[0].attributes: %v", err)
 		}
 	})
