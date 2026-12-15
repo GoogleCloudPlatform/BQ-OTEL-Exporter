@@ -1471,9 +1471,9 @@ func tsInFlagValuePos(seg []tsShellTok, cliFlags map[string]tsCLIFlagSpec) bool 
 }
 
 // tsExtractHereDocs scans a comment-stripped logical shell command line
-// outside quotes, arithmetic `((...))` / `let` commands, and completed
-// substitutions for heredoc redirections (`<<` and `<<-`, excluding
-// here-strings `<<<`), returning their parsed specs in order.
+// outside quotes, arithmetic `((...))`, and completed substitutions for
+// heredoc redirections (`<<` and `<<-`, excluding here-strings `<<<`),
+// returning their parsed specs in order.
 func tsExtractHereDocs(cmdLine string) []bashHeredocSpec {
 	var specs []bashHeredocSpec
 	var cache *bashLineIndex
@@ -1481,7 +1481,6 @@ func tsExtractHereDocs(cmdLine string) []bashHeredocSpec {
 	inDouble := false
 	escaped := false
 	atCmdPos := true
-	inLet := false
 	afterFor := false
 	for i := 0; i < len(cmdLine); i++ {
 		c := cmdLine[i]
@@ -1525,7 +1524,6 @@ func tsExtractHereDocs(cmdLine string) []bashHeredocSpec {
 			continue
 		case '\n', ';', '|':
 			atCmdPos = true
-			inLet = false
 			afterFor = false
 		case '&':
 			if i+1 < len(cmdLine) && cmdLine[i+1] == '>' {
@@ -1541,7 +1539,6 @@ func tsExtractHereDocs(cmdLine string) []bashHeredocSpec {
 				i++
 			}
 			atCmdPos = true
-			inLet = false
 			afterFor = false
 		case '(':
 			if i+1 < len(cmdLine) && cmdLine[i+1] == '(' {
@@ -1553,11 +1550,9 @@ func tsExtractHereDocs(cmdLine string) []bashHeredocSpec {
 				}
 			}
 			atCmdPos = true
-			inLet = false
 			afterFor = false
 		case ')':
 			atCmdPos = true
-			inLet = false
 			afterFor = false
 		case '\\':
 			escaped = true
@@ -1613,9 +1608,6 @@ func tsExtractHereDocs(cmdLine string) []bashHeredocSpec {
 				}
 				continue
 			}
-			if inLet {
-				continue
-			}
 			if i+1 < len(cmdLine) && cmdLine[i+1] == '<' {
 				atCmdPos = false
 				if i+2 < len(cmdLine) && cmdLine[i+2] == '<' {
@@ -1639,9 +1631,6 @@ func tsExtractHereDocs(cmdLine string) []bashHeredocSpec {
 				i = j - 1
 				afterFor = false
 				switch word {
-				case "let":
-					inLet = true
-					atCmdPos = false
 				case "for":
 					afterFor = true
 					atCmdPos = false
@@ -5344,16 +5333,26 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 			}, wantOtherMissing...),
 		},
 		{
-			name: "standalone_arith_let_and_proc_subst_do_not_start_heredocs",
+			name: "standalone_arith_quoted_let_and_proc_subst_do_not_start_heredocs",
 			doc: "```bash\n" +
 				"(( 1 << 2 ))\n" +
-				"let x=1<<2\n" +
+				"let \"x=1<<2\"\n" +
 				"echo ok >(cat <<'INNER')\n" +
 				"bq-quarantine-replay -bad-after=1\n" +
 				"```\n",
 			want: append([]string{
 				`synthetic.md:5: bq-quarantine-replay uses unknown flag "-bad-after=1"`,
 			}, wantOtherMissing...),
+		},
+		{
+			name: "unquoted_let_bitshift_starts_heredoc_like_bash",
+			doc: "```bash\n" +
+				"let x=1<<2\n" +
+				"bq-quarantine-replay -ignored-after=1\n" +
+				"```\n",
+			want: append([]string{
+				`synthetic.md:2: unterminated here-document (expected "2")`,
+			}, wantAllMissing...),
 		},
 		{
 			name: "redirect_after_flag_does_not_desync_later_flag_value_placeholder",
