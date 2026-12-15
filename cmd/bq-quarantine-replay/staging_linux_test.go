@@ -356,6 +356,27 @@ func TestDeferredTruncateFileLinuxACLParity(t *testing.T) {
 					return nil, false, nil
 				},
 			},
+			{
+				name: "selinux_eperm_unconfirmable_falls_back",
+				fdXattrFn: func(_, _ int, attr string) ([]byte, bool, error) {
+					if attr == "security.selinux" {
+						return nil, false, unix.EPERM
+					}
+					return nil, false, unix.ENODATA
+				},
+			},
+			{
+				name: "dir_default_acl_eopnotsupp_falls_back",
+				fdXattrFn: func(_, _ int, _ string) ([]byte, bool, error) {
+					return nil, false, unix.ENODATA
+				},
+				pathXattrFn: func(_, attr string) ([]byte, bool, error) {
+					if attr == "system.posix_acl_default" {
+						return nil, false, unix.EOPNOTSUPP
+					}
+					return nil, false, unix.ENODATA
+				},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				dir := t.TempDir()
@@ -484,6 +505,24 @@ func TestDeferredTruncateFileLinuxACLParity(t *testing.T) {
 				},
 				pathXattrFn: func(_, attr string) ([]byte, bool, error) {
 					if attr == "system.posix_acl_default" {
+						return nil, false, unix.EIO
+					}
+					return nil, false, unix.ENODATA
+				},
+			},
+			{
+				name: "staged_posix_acl_fd_eio",
+				fdXattrFn: func(targetFD, fd int, attr string) ([]byte, bool, error) {
+					if fd != targetFD && attr == "system.posix_acl_access" {
+						return nil, false, unix.EIO
+					}
+					return nil, false, unix.ENODATA
+				},
+			},
+			{
+				name: "staged_optional_selinux_fd_eio",
+				fdXattrFn: func(targetFD, fd int, attr string) ([]byte, bool, error) {
+					if fd != targetFD && attr == "security.selinux" {
 						return nil, false, unix.EIO
 					}
 					return nil, false, unix.ENODATA
