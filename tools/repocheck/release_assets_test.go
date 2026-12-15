@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -209,50 +210,24 @@ func TestHelmDeploymentAndDockerComposeHealthcheck(t *testing.T) {
 // the dist.version the workflow stamps.
 func TestReleaseBuildUsesPinnedPatchedGoAndStampedVersion(t *testing.T) {
 	wf := testsupport.ReadRepoText(t, ".github/workflows/release.yml")
-	df := testsupport.ReadRepoText(t, "example/Dockerfile")
 	if strings.Contains(string(wf), "go-version-file") {
 		t.Error("release.yml must pin go-version instead of resolving the go.mod minimum")
 	}
-	got := regexp.MustCompile(`go-version: "?([0-9.]+)"?`).FindStringSubmatch(string(wf))
-	want := regexp.MustCompile(`golang:([0-9.]+)-`).FindStringSubmatch(string(df))
-	if got == nil || want == nil || got[1] != want[1] {
-		t.Errorf("release.yml go-version = %v, example/Dockerfile builder = %v, want the same patched release", got, want)
-	}
+	want := pinnedGoRelease(t)
 
-	// CI tests the toolchain that ships, so every setup-go step in ci.yml, and
-	// each of the four jobs that run Go code in particular, pins that release.
-	ciGo := workflowSetupGoVersions(t, ".github/workflows/ci.yml")
-	for _, job := range []string{"build", "lint", "vulncheck", "release-stamping"} {
-		if len(ciGo[job]) == 0 {
-			t.Errorf("ci.yml job %q has no actions/setup-go step", job)
-		}
-	}
-	for job, versions := range ciGo {
-		for _, version := range versions {
-			if want == nil || version != want[1] {
-				t.Errorf("ci.yml job %q sets up Go %q, example/Dockerfile builder = %v, want the same patched release", job, version, want)
-			}
-		}
-	}
-	// The prepare-release and release workflows also build Go code, so every
-	// setup-go step in them must pin the same patched release.
-	for _, wfPath := range []string{".github/workflows/prepare-release.yml", ".github/workflows/release.yml"} {
-		wfGo := workflowSetupGoVersions(t, wfPath)
-		for job, versions := range wfGo {
-			for _, version := range versions {
-				if want == nil || version != want[1] {
-					t.Errorf("%s job %q sets up Go %q, example/Dockerfile builder = %v, want the same patched release", wfPath, job, version, want)
-				}
-			}
-		}
+	// Every actions/setup-go step in every workflow sets up that release. CI
+	// tests the toolchain that ships, and the jobs in goPinnedWorkflowJobs
+	// build or test Go code, so they pin it themselves.
+	for _, problem := range checkWorkflowGoPins(readWorkflows(t, os.DirFS(testsupport.RepoRoot(t))), want) {
+		t.Error(problem)
 	}
 
 	// The toolchain line in go.mod names that release too, so local builds and
 	// the workflows that set up Go from go-version-file: go.mod use it. The go
 	// line stays the minimum for modules that require this one, which ignore
 	// the toolchain line.
-	if toolchain := testsupport.FirstCapture(`(?m)^toolchain go(\S+)$`, testsupport.ReadRepoText(t, "go.mod")); want == nil || toolchain != want[1] {
-		t.Errorf("go.mod toolchain = %q, example/Dockerfile builder = %v, want the same patched release", toolchain, want)
+	if toolchain := testsupport.FirstCapture(`(?m)^toolchain go(\S+)$`, testsupport.ReadRepoText(t, "go.mod")); toolchain != want {
+		t.Errorf("go.mod toolchain = %q, example/Dockerfile builder = %q, want the same patched release", toolchain, want)
 	}
 	if strings.Contains(string(wf), "/usr/local/bin") {
 		t.Error("release.yml must not install tools into the root-owned /usr/local/bin")
@@ -264,6 +239,144 @@ func TestReleaseBuildUsesPinnedPatchedGoAndStampedVersion(t *testing.T) {
 	}
 	if !strings.Contains(string(wf), "s/version: 0.2.0-dev/version: ${VERSION}/g") {
 		t.Error("release.yml must stamp the release version into the OCB manifest's dist.version")
+	}
+}
+
+// TestCheckWorkflowGoPinsRejectsLaggingSetups breaks the checked-in workflows
+// in the ways a Go bump can leave one behind, and requires checkWorkflowGoPins
+// to report each.
+func TestCheckWorkflowGoPinsRejectsLaggingSetups(t *testing.T) {
+	want := pinnedGoRelease(t)
+	repo := os.DirFS(testsupport.RepoRoot(t))
+	base := readWorkflows(t, repo)
+	if problems := checkWorkflowGoPins(base, want); len(problems) != 0 {
+		t.Fatalf("checked-in workflows: %q", problems)
+	}
+
+	// lagging is the go.mod minimum, which a step that stops pinning falls
+	// back to.
+	const lagging = "1.26.0"
+	pin := func(release string) string { return "go-version: '" + release + "'" }
+	laggingWorkflow := "jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7\n        with:\n          " + pin(lagging) + "\n"
+	const (
+		testbenchParity = ".github/workflows/testbench-parity.yml"
+		contribVerify   = ".github/workflows/contrib-verify.yml"
+	)
+	for _, tc := range []struct {
+		name    string
+		path    string
+		mutate  func(string) string // nil deletes the workflow
+		wantErr string
+	}{
+		{
+			name:    "testbench-parity.yml lags the bump",
+			path:    testbenchParity,
+			mutate:  func(s string) string { return strings.Replace(s, pin(want), pin(lagging), 1) },
+			wantErr: testbenchParity + ` job "testbench-parity" sets up Go "` + lagging + `"`,
+		},
+		{
+			name:    "one contrib-verify.yml job lags the bump",
+			path:    contribVerify,
+			mutate:  func(s string) string { return strings.Replace(s, pin(want), pin(lagging), 1) },
+			wantErr: contribVerify + ` job "verify-contrib-gates" sets up Go "` + lagging + `"`,
+		},
+		{
+			name:    "testbench-parity.yml reads go.mod instead of pinning",
+			path:    testbenchParity,
+			mutate:  func(s string) string { return strings.Replace(s, pin(want), "go-version-file: go.mod", 1) },
+			wantErr: testbenchParity + ` job "testbench-parity" has an actions/setup-go step without go-version`,
+		},
+		{
+			name: "testbench-parity.yml drops its setup-go step",
+			path: testbenchParity,
+			mutate: func(s string) string {
+				return regexp.MustCompile(`(?s)\n      - name: Set up Go\n.*?\n\n`).ReplaceAllString(s, "\n")
+			},
+			wantErr: testbenchParity + ` job "testbench-parity" has no actions/setup-go step pinning go-version`,
+		},
+		{
+			name: "live-integration.yml reads another go.mod",
+			path: ".github/workflows/live-integration.yml",
+			mutate: func(s string) string {
+				return strings.Replace(s, "go-version-file: go.mod", "go-version-file: tools/go.mod", 1)
+			},
+			wantErr: `live-integration.yml job "live-integration" has an actions/setup-go step with neither go-version`,
+		},
+		{
+			name:    "a new workflow pins a lagging release",
+			path:    ".github/workflows/new.yml",
+			mutate:  func(string) string { return laggingWorkflow },
+			wantErr: `new.yml job "build" sets up Go "` + lagging + `"`,
+		},
+		{
+			name:    "testbench-parity.yml is deleted",
+			path:    testbenchParity,
+			wantErr: testbenchParity + " is missing",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workflows := maps.Clone(base)
+			if tc.mutate == nil {
+				delete(workflows, tc.path)
+			} else if workflows[tc.path] = tc.mutate(base[tc.path]); workflows[tc.path] == base[tc.path] {
+				t.Fatalf("mutating %s had no effect", tc.path)
+			}
+			problems := checkWorkflowGoPins(workflows, want)
+			if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, tc.wantErr) }) {
+				t.Fatalf("problems = %q, want one containing %q", problems, tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("readWorkflows lists .yml and .yaml files only", func(t *testing.T) {
+		fsys := fstest.MapFS{
+			".github/workflows/added.yaml": &fstest.MapFile{Data: []byte(laggingWorkflow)},
+			".github/workflows/notes.md":   &fstest.MapFile{Data: []byte(laggingWorkflow)},
+		}
+		for name, raw := range base {
+			fsys[name] = &fstest.MapFile{Data: []byte(raw)}
+		}
+		workflows := readWorkflows(t, fsys)
+		if got, wantLen := len(workflows), len(base)+1; got != wantLen {
+			t.Fatalf("readWorkflows returned %d workflows, want %d (every checked-in workflow plus added.yaml)", got, wantLen)
+		}
+		wantErr := `added.yaml job "build" sets up Go "` + lagging + `"`
+		if problems := checkWorkflowGoPins(workflows, want); !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, wantErr) }) {
+			t.Fatalf("problems = %q, want one containing %q", problems, wantErr)
+		}
+	})
+}
+
+func TestGoBuilderRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name, dockerfile, want string
+	}{
+		{
+			name:       "platform flag, digest and stage name",
+			dockerfile: "ARG TARGETOS=linux\nFROM --platform=${TARGETOS}/${TARGETARCH} golang:1.28.1-bookworm@sha256:" + strings.Repeat("a", 64) + " AS builder\nFROM gcr.io/distroless/base-debian12:nonroot\n",
+			want:       "1.28.1",
+		},
+		{
+			name:       "comment naming another release is ignored",
+			dockerfile: "# Built with golang:9.9.9-bookworm before.\nFROM docker.io/library/golang:1.28.1-alpine AS builder\n",
+			want:       "1.28.1",
+		},
+		{name: "no golang builder", dockerfile: "FROM gcr.io/distroless/base-debian12:nonroot\n"},
+		{name: "floating minor tag", dockerfile: "FROM golang:1.28-bookworm AS builder\n"},
+		{name: "two golang builders", dockerfile: "FROM golang:1.28.1-bookworm AS a\nFROM golang:1.27.5-bookworm AS b\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := goBuilderRelease(tc.dockerfile)
+			if tc.want == "" {
+				if err == nil {
+					t.Fatalf("goBuilderRelease = %q, want an error", got)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("goBuilderRelease = %q, %v, want %q", got, err, tc.want)
+			}
+		})
 	}
 }
 
@@ -6288,11 +6401,81 @@ func builderManifestModules(t *testing.T, path string) []string {
 	return gomods
 }
 
-// workflowSetupGoVersions returns, per job, the go-version of every
-// actions/setup-go step in the workflow at path. A step that sets no go-version,
-// for example one that resolves the go.mod minimum, is reported as "(none)".
-func workflowSetupGoVersions(t *testing.T, path string) map[string][]string {
+// pinnedGoRelease returns the patched Go release that the example/Dockerfile
+// builder stage runs. Every workflow that sets up Go uses the same release
+// (TestReleaseBuildUsesPinnedPatchedGoAndStampedVersion), so tests compare
+// setup-go pins with it rather than with a literal that each bump must edit.
+func pinnedGoRelease(t testing.TB) string {
 	t.Helper()
+	release, err := goBuilderRelease(testsupport.ReadRepoText(t, "example/Dockerfile"))
+	if err != nil {
+		t.Fatalf("example/Dockerfile: %v", err)
+	}
+	return release
+}
+
+// goBuilderRelease returns the patched Go release of the golang builder stage
+// of a Dockerfile, which must have exactly one.
+func goBuilderRelease(dockerfile string) (string, error) {
+	builders := regexp.MustCompile(`(?m)^FROM\s.*\bgolang:(\d+\.\d+\.\d+)-`).FindAllStringSubmatch(dockerfile, -1)
+	if len(builders) != 1 {
+		return "", fmt.Errorf("found %d FROM golang:<major>.<minor>.<patch>-<variant> builder stages, want exactly 1", len(builders))
+	}
+	return builders[0][1], nil
+}
+
+// goPinnedWorkflowJobs lists the workflow jobs that build or test Go code. Each
+// pins the patched Go release in an actions/setup-go step of its own, and every
+// setup-go step in these workflows pins it, so none falls back to the go.mod
+// minimum or to the Go preinstalled on the runner.
+var goPinnedWorkflowJobs = []struct {
+	path string
+	jobs []string
+}{
+	{".github/workflows/ci.yml", []string{"build", "lint", "vulncheck", "release-stamping"}},
+	{".github/workflows/contrib-verify.yml", []string{"verify-contrib-gates", "verify-contrib-gates-pr", "verify-contrib-floating-main"}},
+	{".github/workflows/prepare-release.yml", []string{"prepare"}},
+	{".github/workflows/release.yml", []string{"release", "publish-go-package"}},
+	{".github/workflows/testbench-parity.yml", []string{"testbench-parity"}},
+}
+
+// readWorkflows returns the text of every workflow file in .github/workflows of
+// repo, keyed by its repository-relative path. Listing the directory, rather
+// than naming files, means a workflow added later is checked too.
+func readWorkflows(t *testing.T, repo fs.FS) map[string]string {
+	t.Helper()
+	const dir = ".github/workflows"
+	entries, err := fs.ReadDir(repo, dir)
+	if err != nil {
+		t.Fatalf("reading %s: %v", dir, err)
+	}
+	workflows := map[string]string{}
+	for _, entry := range entries {
+		if ext := filepath.Ext(entry.Name()); entry.IsDir() || (ext != ".yml" && ext != ".yaml") {
+			continue
+		}
+		name := dir + "/" + entry.Name()
+		raw, err := fs.ReadFile(repo, name)
+		if err != nil {
+			t.Fatalf("reading %s: %v", name, err)
+		}
+		workflows[name] = string(raw)
+	}
+	if len(workflows) == 0 {
+		t.Fatalf("found no workflow files in %s", dir)
+	}
+	return workflows
+}
+
+// setupGoStep is an actions/setup-go step of a workflow job, with the
+// go-version and go-version-file inputs it sets ("" when unset).
+type setupGoStep struct {
+	job, goVersion, goVersionFile string
+}
+
+// workflowSetupGoSteps returns every actions/setup-go step in a workflow,
+// ordered by job name and then by position within the job.
+func workflowSetupGoSteps(raw string) ([]setupGoStep, error) {
 	var workflow struct {
 		Jobs map[string]struct {
 			Steps []struct {
@@ -6301,23 +6484,72 @@ func workflowSetupGoVersions(t *testing.T, path string) map[string][]string {
 			} `yaml:"steps"`
 		} `yaml:"jobs"`
 	}
-	if err := yaml.Unmarshal([]byte(testsupport.ReadRepoText(t, path)), &workflow); err != nil {
-		t.Fatalf("unmarshaling %s: %v", path, err)
+	if err := yaml.Unmarshal([]byte(raw), &workflow); err != nil {
+		return nil, err
 	}
-	versions := map[string][]string{}
-	for name, job := range workflow.Jobs {
-		for _, step := range job.Steps {
+	var steps []setupGoStep
+	for _, name := range slices.Sorted(maps.Keys(workflow.Jobs)) {
+		for _, step := range workflow.Jobs[name].Steps {
 			if !strings.HasPrefix(step.Uses, "actions/setup-go@") {
 				continue
 			}
-			version := "(none)"
-			if v, ok := step.With["go-version"]; ok {
-				version = fmt.Sprint(v)
+			s := setupGoStep{job: name}
+			if v := step.With["go-version"]; v != nil {
+				s.goVersion = fmt.Sprint(v)
 			}
-			versions[name] = append(versions[name], version)
+			if v := step.With["go-version-file"]; v != nil {
+				s.goVersionFile = fmt.Sprint(v)
+			}
+			steps = append(steps, s)
 		}
 	}
-	return versions
+	return steps, nil
+}
+
+// checkWorkflowGoPins reports every actions/setup-go step in workflows (text
+// keyed by repository-relative path) that does not set up the Go release want.
+// A step pins go-version to want, or, outside the workflows listed in
+// goPinnedWorkflowJobs, reads go-version-file: go.mod, whose toolchain line
+// names want. Each job in goPinnedWorkflowJobs must also have a pinning step.
+func checkWorkflowGoPins(workflows map[string]string, want string) []string {
+	mustPin := map[string]bool{}
+	for _, w := range goPinnedWorkflowJobs {
+		mustPin[w.path] = true
+	}
+	var problems []string
+	pinnedJobs := map[[2]string]bool{}
+	for _, path := range slices.Sorted(maps.Keys(workflows)) {
+		steps, err := workflowSetupGoSteps(workflows[path])
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("unmarshaling %s: %v", path, err))
+			continue
+		}
+		for _, step := range steps {
+			switch {
+			case step.goVersion != "":
+				pinnedJobs[[2]string{path, step.job}] = true
+				if step.goVersion != want {
+					problems = append(problems, fmt.Sprintf("%s job %q sets up Go %q, example/Dockerfile builder = %q, want the same patched release", path, step.job, step.goVersion, want))
+				}
+			case mustPin[path]:
+				problems = append(problems, fmt.Sprintf("%s job %q has an actions/setup-go step without go-version, want go-version: %q", path, step.job, want))
+			case step.goVersionFile != "go.mod":
+				problems = append(problems, fmt.Sprintf("%s job %q has an actions/setup-go step with neither go-version: %q nor go-version-file: go.mod", path, step.job, want))
+			}
+		}
+	}
+	for _, w := range goPinnedWorkflowJobs {
+		if _, ok := workflows[w.path]; !ok {
+			problems = append(problems, fmt.Sprintf("%s is missing", w.path))
+			continue
+		}
+		for _, job := range w.jobs {
+			if !pinnedJobs[[2]string{w.path, job}] {
+				problems = append(problems, fmt.Sprintf("%s job %q has no actions/setup-go step pinning go-version", w.path, job))
+			}
+		}
+	}
+	return problems
 }
 
 // The Collector release is pinned in several places that no tool bumps
@@ -6538,8 +6770,37 @@ func TestDependabotAllowsIndirectOTelModules(t *testing.T) {
 // TestDependabotConfiguresCooldown verifies that every Dependabot update entry
 // configures a release cooldown of at least 7 days so automated dependency PRs
 // wait out supply-chain and regression windows (matching zizmor's
-// dependabot-cooldown check).
+// dependabot-cooldown check), and at most the 90 days Dependabot accepts.
 func TestDependabotConfiguresCooldown(t *testing.T) {
+	for _, problem := range checkDependabotCooldown(testsupport.ReadRepoText(t, ".github/dependabot.yml")) {
+		t.Error(problem)
+	}
+
+	entry := func(days string) string {
+		return "version: 2\nupdates:\n  - package-ecosystem: gomod\n    directory: /\n    cooldown:\n      default-days: " + days + "\n"
+	}
+	for _, tc := range []struct {
+		name, raw string
+		wantOK    bool
+	}{
+		{name: "7 days", raw: entry("7"), wantOK: true},
+		{name: "90 days", raw: entry("90"), wantOK: true},
+		{name: "6 days", raw: entry("6")},
+		{name: "91 days", raw: entry("91")},
+		{name: "no cooldown", raw: "version: 2\nupdates:\n  - package-ecosystem: gomod\n    directory: /\n"},
+		{name: "no updates", raw: "version: 2\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if problems := checkDependabotCooldown(tc.raw); (len(problems) == 0) != tc.wantOK {
+				t.Fatalf("checkDependabotCooldown = %q, want ok = %v", problems, tc.wantOK)
+			}
+		})
+	}
+}
+
+// checkDependabotCooldown reports every update entry of the dependabot.yml text
+// raw whose cooldown.default-days is outside 7 to 90 days.
+func checkDependabotCooldown(raw string) []string {
 	var doc struct {
 		Updates []struct {
 			PackageEcosystem string `yaml:"package-ecosystem"`
@@ -6548,17 +6809,19 @@ func TestDependabotConfiguresCooldown(t *testing.T) {
 			} `yaml:"cooldown"`
 		} `yaml:"updates"`
 	}
-	if err := yaml.Unmarshal([]byte(testsupport.ReadRepoText(t, ".github/dependabot.yml")), &doc); err != nil {
-		t.Fatalf("parsing .github/dependabot.yml: %v", err)
+	if err := yaml.Unmarshal([]byte(raw), &doc); err != nil {
+		return []string{fmt.Sprintf("parsing dependabot.yml: %v", err)}
 	}
 	if len(doc.Updates) == 0 {
-		t.Fatal(".github/dependabot.yml has no updates entries")
+		return []string{"dependabot.yml has no updates entries"}
 	}
+	var problems []string
 	for i, u := range doc.Updates {
-		if u.Cooldown.DefaultDays < 7 {
-			t.Errorf("updates[%d] (%s) cooldown.default-days = %d, want >= 7", i, u.PackageEcosystem, u.Cooldown.DefaultDays)
+		if days := u.Cooldown.DefaultDays; days < 7 || days > 90 {
+			problems = append(problems, fmt.Sprintf("updates[%d] (%s) cooldown.default-days = %d, want 7 to 90", i, u.PackageEcosystem, days))
 		}
 	}
+	return problems
 }
 
 // TestBenchFuzzWorkflowListsEveryFuzzTarget keeps the bounded fuzzing job in
