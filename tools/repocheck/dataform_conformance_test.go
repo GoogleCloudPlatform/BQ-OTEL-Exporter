@@ -5034,7 +5034,8 @@ func dfxRepricingStatements(section string) []string {
 		}
 		newContainers := step.closedContainers || step.openedContainers
 		sameHTMLBlock := step.kind == dfxEventHTML && !step.htmlStart
-		if !sameHTMLBlock && !(step.kind == dfxEventProse && step.continuesParagraph) {
+		sameParagraph := step.kind == dfxEventProse && step.continuesParagraph
+		if !sameHTMLBlock && !sameParagraph {
 			flushSpans()
 		}
 		rendersRaw := step.kind == dfxEventHTML && (step.htmlKind == 1 || step.htmlKind >= 6)
