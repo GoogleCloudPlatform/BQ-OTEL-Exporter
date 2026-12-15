@@ -5131,7 +5131,7 @@ func messageToMap(msg protoreflect.Message) map[string]any {
 			} else {
 				m := make(map[any]any, pm.Len())
 				pm.Range(func(mk protoreflect.MapKey, mv protoreflect.Value) bool {
-					m[scalarToGo(keyFD, mk.Value())] = mapValueToGo(valFD, mv)
+					m[mapScalarToGo(keyFD, mk.Value())] = mapValueToGo(valFD, mv)
 					return true
 				})
 				out[name] = m
@@ -5169,7 +5169,19 @@ func mapValueToGo(valFD protoreflect.FieldDescriptor, v protoreflect.Value) any 
 	if valFD.Message() != nil {
 		return messageToMap(v.Message())
 	}
-	return scalarToGo(valFD, v)
+	return mapScalarToGo(valFD, v)
+}
+
+// mapScalarToGo preserves unsigned 64-bit protobuf map keys and values as
+// uint64 so entries above math.MaxInt64 do not wrap negative, while keeping
+// non-map BigQuery INT64 column decoding on int64 via scalarToGo.
+func mapScalarToGo(fd protoreflect.FieldDescriptor, v protoreflect.Value) any {
+	switch fd.Kind() {
+	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		return v.Uint()
+	default:
+		return scalarToGo(fd, v)
+	}
 }
 
 func scalarToGo(fd protoreflect.FieldDescriptor, v protoreflect.Value) any {
@@ -5209,7 +5221,7 @@ func cloneValue(v any) any {
 		return cloneMap(tv)
 	case map[any]any:
 		if tv == nil {
-			return nil
+			return tv
 		}
 		cp := make(map[any]any, len(tv))
 		for k, val := range tv {
@@ -5217,6 +5229,9 @@ func cloneValue(v any) any {
 		}
 		return cp
 	case []map[string]any:
+		if tv == nil {
+			return tv
+		}
 		cp := make([]map[string]any, len(tv))
 		for i, elem := range tv {
 			cp[i] = cloneMap(elem)
@@ -5224,7 +5239,7 @@ func cloneValue(v any) any {
 		return cp
 	case []any:
 		if tv == nil {
-			return nil
+			return tv
 		}
 		cp := make([]any, len(tv))
 		for i, elem := range tv {
@@ -5232,6 +5247,9 @@ func cloneValue(v any) any {
 		}
 		return cp
 	case []byte:
+		if tv == nil {
+			return tv
+		}
 		return append([]byte(nil), tv...)
 	default:
 		return v

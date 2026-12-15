@@ -10394,6 +10394,322 @@ func TestDecodeProtoRowAndAppendMapAndGroupFields(t *testing.T) {
 		}
 	})
 
+	t.Run("reject_map_writer_against_registered_repeated_struct_table", func(t *testing.T) {
+		srv := NewServer(t)
+		tblSchema := &storagepb.TableSchema{
+			Fields: []*storagepb.TableFieldSchema{
+				{
+					Name: "time_unix_nano",
+					Type: storagepb.TableFieldSchema_STRUCT,
+					Mode: storagepb.TableFieldSchema_REPEATED,
+					Fields: []*storagepb.TableFieldSchema{
+						{Name: "key", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE},
+						{Name: "value", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE},
+					},
+				},
+			},
+		}
+		if err := srv.SeedTable("proj", "ds", "map_vs_repeated_struct_tbl", tblSchema); err != nil {
+			t.Fatalf("SeedTable(map_vs_repeated_struct_tbl) err = %v, want nil", err)
+		}
+		st := openAppendStream(t, srv)
+		const streamPath = "projects/proj/datasets/ds/tables/map_vs_repeated_struct_tbl/streams/_default"
+		r := appendProtoRows(t, st, streamPath, mapRowDP, mapRowBytes)
+		if r.GetError() == nil || codes.Code(r.GetError().GetCode()) != codes.InvalidArgument {
+			t.Errorf("AppendRows(map_vs_repeated_struct_tbl) error = %v, want InvalidArgument", r.GetError())
+			return
+		}
+		if !strings.Contains(r.GetError().GetMessage(), "map=true") {
+			t.Errorf("AppendRows(map_vs_repeated_struct_tbl) message = %q, want substring %q", r.GetError().GetMessage(), "map=true")
+		}
+	})
+
+	t.Run("decode_and_append_uint64_and_fixed64_maps", func(t *testing.T) {
+		makeUnsignedMapDP := func(msgName string, keyType, valType descriptorpb.FieldDescriptorProto_Type) *descriptorpb.DescriptorProto {
+			return &descriptorpb.DescriptorProto{
+				Name: proto.String(msgName),
+				NestedType: []*descriptorpb.DescriptorProto{
+					{
+						Name: proto.String("CountsEntry"),
+						Options: &descriptorpb.MessageOptions{
+							MapEntry: proto.Bool(true),
+						},
+						Field: []*descriptorpb.FieldDescriptorProto{
+							{
+								Name:   proto.String("key"),
+								Number: proto.Int32(1),
+								Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+								Type:   keyType.Enum(),
+							},
+							{
+								Name:   proto.String("value"),
+								Number: proto.Int32(2),
+								Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+								Type:   valType.Enum(),
+							},
+						},
+					},
+				},
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:     proto.String("counts"),
+						Number:   proto.Int32(1),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+						TypeName: proto.String("." + msgName + ".CountsEntry"),
+					},
+					{
+						Name:   proto.String("non_map_u64"),
+						Number: proto.Int32(2),
+						Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:   descriptorpb.FieldDescriptorProto_TYPE_UINT64.Enum(),
+					},
+				},
+			}
+		}
+
+		uint64MapDP := makeUnsignedMapDP(
+			"Uint64MapRow",
+			descriptorpb.FieldDescriptorProto_TYPE_UINT64,
+			descriptorpb.FieldDescriptorProto_TYPE_UINT64,
+		)
+		// Wire bytes for {counts: {MaxUint64: MaxUint64}}:
+		// tag 1 (len-delim), len 22, key=MaxUint64, value=MaxUint64.
+		wireMaxUint64 := []byte{
+			0x0a, 0x16,
+			0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+			0x10, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+		}
+		mdU64, err := descriptorFromProto(uint64MapDP)
+		if err != nil {
+			t.Fatalf("descriptorFromProto(Uint64MapRow) err = %v, want nil", err)
+		}
+		decoded, err := DecodeProtoRow(mdU64, wireMaxUint64)
+		if err != nil {
+			t.Fatalf("DecodeProtoRow(Uint64MapRow) err = %v, want nil", err)
+		}
+		entries, ok := decoded["counts"].(map[any]any)
+		if !ok {
+			t.Fatalf("decoded[counts] type = %T, want map[any]any", decoded["counts"])
+		}
+		if got, exists := entries[uint64(math.MaxUint64)]; !exists || got != uint64(math.MaxUint64) {
+			t.Errorf("entries[MaxUint64] = %v (%T), exists=%v, want uint64(MaxUint64)", got, got, exists)
+		}
+		if _, hasNeg := entries[int64(-1)]; hasNeg {
+			t.Errorf("entries[int64(-1)] unexpectedly present; unsigned entry wrapped negative")
+		}
+
+		// Verify AppendRows preserves uint64 keys/values for uint64 and
+		// fixed64 maps while keeping non-map scalarToGo on int64.
+		const aboveMaxInt64 = uint64(math.MaxInt64) + 1
+		msgU64 := dynamicpb.NewMessage(mdU64)
+		u64Map := msgU64.Mutable(mdU64.Fields().ByName("counts")).Map()
+		u64Map.Set(protoreflect.ValueOfUint64(math.MaxUint64).MapKey(), protoreflect.ValueOfUint64(math.MaxUint64))
+		u64Map.Set(protoreflect.ValueOfUint64(aboveMaxInt64).MapKey(), protoreflect.ValueOfUint64(aboveMaxInt64+1))
+		msgU64.Set(mdU64.Fields().ByName("non_map_u64"), protoreflect.ValueOfUint64(42))
+		rawU64, err := proto.Marshal(msgU64)
+		if err != nil {
+			t.Fatalf("proto.Marshal(Uint64MapRow) err = %v, want nil", err)
+		}
+
+		fixed64MapDP := makeUnsignedMapDP(
+			"Fixed64MapRow",
+			descriptorpb.FieldDescriptorProto_TYPE_FIXED64,
+			descriptorpb.FieldDescriptorProto_TYPE_FIXED64,
+		)
+		mdF64, err := descriptorFromProto(fixed64MapDP)
+		if err != nil {
+			t.Fatalf("descriptorFromProto(Fixed64MapRow) err = %v, want nil", err)
+		}
+		msgF64 := dynamicpb.NewMessage(mdF64)
+		f64Map := msgF64.Mutable(mdF64.Fields().ByName("counts")).Map()
+		f64Map.Set(protoreflect.ValueOfUint64(math.MaxUint64).MapKey(), protoreflect.ValueOfUint64(aboveMaxInt64))
+		rawF64, err := proto.Marshal(msgF64)
+		if err != nil {
+			t.Fatalf("proto.Marshal(Fixed64MapRow) err = %v, want nil", err)
+		}
+
+		srv := NewServer(t)
+		st := openAppendStream(t, srv)
+		rU64 := appendProtoRows(t, st, "projects/proj/datasets/ds/tables/unreg_uint64_map_tbl/streams/_default", uint64MapDP, rawU64)
+		if rU64.GetError() != nil {
+			t.Fatalf("AppendRows(unreg_uint64_map_tbl) error = %v, want nil", rU64.GetError())
+		}
+		rowsU64 := srv.Rows("unreg_uint64_map_tbl")
+		if len(rowsU64) != 1 {
+			t.Fatalf("len(Rows(unreg_uint64_map_tbl)) = %d, want 1", len(rowsU64))
+		}
+		gotU64, ok := rowsU64[0]["counts"].(map[any]any)
+		if !ok {
+			t.Fatalf("rowsU64[0][counts] type = %T, want map[any]any", rowsU64[0]["counts"])
+		}
+		if got := gotU64[uint64(math.MaxUint64)]; got != uint64(math.MaxUint64) {
+			t.Errorf("gotU64[MaxUint64] = %v (%T), want uint64(MaxUint64)", got, got)
+		}
+		if got := gotU64[aboveMaxInt64]; got != aboveMaxInt64+1 {
+			t.Errorf("gotU64[aboveMaxInt64] = %v (%T), want %d", got, got, aboveMaxInt64+1)
+		}
+		if nonMap, ok := rowsU64[0]["non_map_u64"].(int64); !ok || nonMap != 42 {
+			t.Errorf("rowsU64[0][non_map_u64] = %v (%T), want int64(42)", rowsU64[0]["non_map_u64"], rowsU64[0]["non_map_u64"])
+		}
+
+		rF64 := appendProtoRows(t, st, "projects/proj/datasets/ds/tables/unreg_fixed64_map_tbl/streams/_default", fixed64MapDP, rawF64)
+		if rF64.GetError() != nil {
+			t.Fatalf("AppendRows(unreg_fixed64_map_tbl) error = %v, want nil", rF64.GetError())
+		}
+		rowsF64 := srv.Rows("unreg_fixed64_map_tbl")
+		if len(rowsF64) != 1 {
+			t.Fatalf("len(Rows(unreg_fixed64_map_tbl)) = %d, want 1", len(rowsF64))
+		}
+		gotF64, ok := rowsF64[0]["counts"].(map[any]any)
+		if !ok {
+			t.Fatalf("rowsF64[0][counts] type = %T, want map[any]any", rowsF64[0]["counts"])
+		}
+		if got := gotF64[uint64(math.MaxUint64)]; got != aboveMaxInt64 {
+			t.Errorf("gotF64[MaxUint64] = %v (%T), want uint64(%d)", got, got, aboveMaxInt64)
+		}
+	})
+
+	t.Run("append_message_map_with_repeated_bytes_deep_clone", func(t *testing.T) {
+		bytesMapDP := &descriptorpb.DescriptorProto{
+			Name: proto.String("BytesMapRow"),
+			NestedType: []*descriptorpb.DescriptorProto{
+				{
+					Name: proto.String("ChunkItem"),
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{
+							Name:   proto.String("chunks"),
+							Number: proto.Int32(1),
+							Label:  descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(),
+							Type:   descriptorpb.FieldDescriptorProto_TYPE_BYTES.Enum(),
+						},
+						{
+							Name:   proto.String("labels"),
+							Number: proto.Int32(2),
+							Label:  descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(),
+							Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						},
+					},
+				},
+				{
+					Name: proto.String("ItemsEntry"),
+					Options: &descriptorpb.MessageOptions{
+						MapEntry: proto.Bool(true),
+					},
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{
+							Name:   proto.String("key"),
+							Number: proto.Int32(1),
+							Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+							Type:   descriptorpb.FieldDescriptorProto_TYPE_UINT64.Enum(),
+						},
+						{
+							Name:     proto.String("value"),
+							Number:   proto.Int32(2),
+							Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+							Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+							TypeName: proto.String(".BytesMapRow.ChunkItem"),
+						},
+					},
+				},
+			},
+			Field: []*descriptorpb.FieldDescriptorProto{
+				{
+					Name:     proto.String("items"),
+					Number:   proto.Int32(1),
+					Label:    descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(),
+					Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+					TypeName: proto.String(".BytesMapRow.ItemsEntry"),
+				},
+			},
+		}
+		md, err := descriptorFromProto(bytesMapDP)
+		if err != nil {
+			t.Fatalf("descriptorFromProto(BytesMapRow) err = %v, want nil", err)
+		}
+		msg := dynamicpb.NewMessage(md)
+		itemsFD := md.Fields().ByName("items")
+		valMsg := msg.Mutable(itemsFD).Map().Mutable(protoreflect.ValueOfUint64(math.MaxUint64).MapKey()).Message()
+		chunksList := valMsg.Mutable(valMsg.Descriptor().Fields().ByName("chunks")).List()
+		chunksList.Append(protoreflect.ValueOfBytes([]byte("alpha")))
+		chunksList.Append(protoreflect.ValueOfBytes([]byte("beta")))
+		labelsList := valMsg.Mutable(valMsg.Descriptor().Fields().ByName("labels")).List()
+		labelsList.Append(protoreflect.ValueOfString("one"))
+		labelsList.Append(protoreflect.ValueOfString("two"))
+		raw, err := proto.Marshal(msg)
+		if err != nil {
+			t.Fatalf("proto.Marshal(BytesMapRow) err = %v, want nil", err)
+		}
+
+		srv := NewServer(t)
+		st := openAppendStream(t, srv)
+		const unregStream = "projects/proj/datasets/ds/tables/unreg_msg_map_bytes_tbl/streams/_default"
+		r := appendProtoRows(t, st, unregStream, bytesMapDP, raw)
+		if r.GetError() != nil {
+			t.Fatalf("AppendRows(unreg_msg_map_bytes_tbl) error = %v, want nil", r.GetError())
+		}
+
+		rows1 := srv.Rows("unreg_msg_map_bytes_tbl")
+		if len(rows1) != 1 {
+			t.Fatalf("len(Rows) = %d, want 1", len(rows1))
+		}
+		items1, ok := rows1[0]["items"].(map[any]any)
+		if !ok {
+			t.Fatalf("rows1[0][items] type = %T, want map[any]any", rows1[0]["items"])
+		}
+		item1, ok := items1[uint64(math.MaxUint64)].(map[string]any)
+		if !ok {
+			t.Fatalf("items1[MaxUint64] type = %T, want map[string]any", items1[uint64(math.MaxUint64)])
+		}
+		chunks1, ok := item1["chunks"].([]any)
+		if !ok || len(chunks1) != 2 {
+			t.Fatalf("item1[chunks] = %#v, want len-2 []any", item1["chunks"])
+		}
+		labels1, ok := item1["labels"].([]any)
+		if !ok || len(labels1) != 2 {
+			t.Fatalf("item1[labels] = %#v, want len-2 []any", item1["labels"])
+		}
+
+		// Mutate the inner []byte, []any slice slots, and map itself.
+		chunks1[0].([]byte)[0] = 'X'
+		chunks1[1] = []byte("mutated")
+		labels1[0] = "changed"
+		items1[uint64(99)] = "extra"
+
+		rows2 := srv.Rows("unreg_msg_map_bytes_tbl")
+		items2 := rows2[0]["items"].(map[any]any)
+		if _, exists := items2[uint64(99)]; exists {
+			t.Errorf("mutated map entry key 99 leaked into stored server row")
+		}
+		item2 := items2[uint64(math.MaxUint64)].(map[string]any)
+		chunks2 := item2["chunks"].([]any)
+		if got0 := chunks2[0].([]byte); !bytes.Equal(got0, []byte("alpha")) {
+			t.Errorf("chunks2[0] = %q after slice element byte mutation, want %q", got0, "alpha")
+		}
+		if got1 := chunks2[1].([]byte); !bytes.Equal(got1, []byte("beta")) {
+			t.Errorf("chunks2[1] = %q after []any slot mutation, want %q", got1, "beta")
+		}
+		labels2 := item2["labels"].([]any)
+		if labels2[0] != "one" {
+			t.Errorf("labels2[0] = %v after []any slot mutation, want %q", labels2[0], "one")
+		}
+	})
+
+	t.Run("clone_value_preserves_typed_nil_containers", func(t *testing.T) {
+		if got, ok := cloneValue(map[any]any(nil)).(map[any]any); !ok || got != nil {
+			t.Errorf("cloneValue(nil map[any]any) = %#v (%T), want typed nil map[any]any", got, got)
+		}
+		if got, ok := cloneValue([]map[string]any(nil)).([]map[string]any); !ok || got != nil {
+			t.Errorf("cloneValue(nil []map[string]any) = %#v (%T), want typed nil []map[string]any", got, got)
+		}
+		if got, ok := cloneValue([]any(nil)).([]any); !ok || got != nil {
+			t.Errorf("cloneValue(nil []any) = %#v (%T), want typed nil []any", got, got)
+		}
+		if got, ok := cloneValue([]byte(nil)).([]byte); !ok || got != nil {
+			t.Errorf("cloneValue(nil []byte) = %#v (%T), want typed nil []byte", got, got)
+		}
+	})
+
 	t.Run("decode_and_append_populated_proto2_groups", func(t *testing.T) {
 		groupDP := &descriptorpb.DescriptorProto{
 			Name: proto.String("GroupRow"),
