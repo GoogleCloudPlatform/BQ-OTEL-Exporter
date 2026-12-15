@@ -455,9 +455,12 @@ func TestOffloadIntraBatchAndCrossBatchDedupMetricsAndLRU(t *testing.T) {
 func TestBatchUploadCacheWaiterCancellationDoesNotFailFollowers(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
+	var startedOnce, releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
 	store := &countingStore{
 		writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (string, error) {
-			close(started)
+			startedOnce.Do(func() { close(started) })
 			select {
 			case <-release:
 				return "gen-shared", nil
@@ -510,7 +513,7 @@ func TestBatchUploadCacheWaiterCancellationDoesNotFailFollowers(t *testing.T) {
 		t.Fatalf("waiter1 error = %v, want context.Canceled", err1)
 	}
 
-	close(release)
+	unblock()
 	if err2 := <-errCh2; err2 != nil {
 		t.Fatalf("waiter2 error = %v, want nil (detached leader context must finish)", err2)
 	}
@@ -534,7 +537,7 @@ func (s *blockingMetaStore) WriteObjectWithMetadata(ctx context.Context, bucket,
 func TestBatchUploadCacheWaiterTightDeadlineDoesNotFailFollowers(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
-	var releaseOnce sync.Once
+	var startedOnce, releaseOnce sync.Once
 	unblock := func() {
 		releaseOnce.Do(func() { close(release) })
 	}
@@ -545,7 +548,7 @@ func TestBatchUploadCacheWaiterTightDeadlineDoesNotFailFollowers(t *testing.T) {
 			if dl, ok := ctx.Deadline(); ok {
 				leaderDeadline.Store(dl)
 			}
-			close(started)
+			startedOnce.Do(func() { close(started) })
 			select {
 			case <-release:
 				return ObjectMetadata{
@@ -905,35 +908,225 @@ func TestOffloaderUploadDeadlineBounds(t *testing.T) {
 			t.Fatalf("store uploads = %d, want 1 (must not start .txt fallback after caller deadline expired)", got)
 		}
 	})
+
+	t.Run("exported_apis_honor_explicit_cancel_and_release_semaphore", func(t *testing.T) {
+		type apiCase struct {
+			name string
+			run  func(ctx context.Context, off *Offloader) error
+		}
+		cases := []apiCase{
+			{
+				name: "OffloadSpan_single_candidate",
+				run: func(ctx context.Context, off *Offloader) error {
+					sp := ptrace.NewSpan()
+					sp.Attributes().PutStr("k", strings.Repeat("A", 128))
+					_, err := off.OffloadSpan(ctx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+					return err
+				},
+			},
+			{
+				name: "OffloadSpan_multi_candidate",
+				run: func(ctx context.Context, off *Offloader) error {
+					sp := ptrace.NewSpan()
+					sp.Attributes().PutStr("k1", strings.Repeat("B", 128))
+					sp.Attributes().PutStr("k2", strings.Repeat("C", 128))
+					_, err := off.OffloadSpan(ctx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+					return err
+				},
+			},
+			{
+				name: "OffloadLog_single_candidate",
+				run: func(ctx context.Context, off *Offloader) error {
+					lr := plog.NewLogRecord()
+					lr.Body().SetStr(strings.Repeat("D", 128))
+					_, err := off.OffloadLog(ctx, lr, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+					return err
+				},
+			},
+			{
+				name: "OffloadLog_multi_candidate",
+				run: func(ctx context.Context, off *Offloader) error {
+					lr := plog.NewLogRecord()
+					lr.Body().SetStr(strings.Repeat("E", 128))
+					lr.Attributes().PutStr("extra", strings.Repeat("F", 128))
+					_, err := off.OffloadLog(ctx, lr, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+					return err
+				},
+			},
+			{
+				name: "OffloadQuarantine",
+				run: func(ctx context.Context, off *Offloader) error {
+					ref := off.OffloadQuarantine(ctx, "spans", []byte(strings.Repeat("G", 128)))
+					if ref.URI != "" {
+						return fmt.Errorf("unexpected quarantine URI %q", ref.URI)
+					}
+					return context.Canceled
+				},
+			},
+			{
+				name: "per_batch_WithBatchUploadCache",
+				run: func(ctx context.Context, off *Offloader) error {
+					batchCtx := transform.WithBatchUploadCache(ctx)
+					sp := ptrace.NewSpan()
+					sp.Attributes().PutStr("k", strings.Repeat("H", 128))
+					_, err := off.OffloadSpan(batchCtx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+					return err
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var blockFirst atomic.Bool
+				blockFirst.Store(true)
+				entered := make(chan struct{})
+				var enteredOnce sync.Once
+				storeAborted := make(chan error, 4)
+
+				store := &blockingMetaStore{
+					writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+						if blockFirst.Load() {
+							enteredOnce.Do(func() { close(entered) })
+							<-ctx.Done()
+							storeAborted <- ctx.Err()
+							return ObjectMetadata{}, ctx.Err()
+						}
+						return ObjectMetadata{Version: "recovered-after-cancel"}, nil
+					},
+				}
+				off, err := New(store, Options{
+					Bucket:         "shared-bucket",
+					MinBytes:       16,
+					MaxObjectBytes: 8192,
+					MaxConcurrency: 1,
+					Timeout:        10 * time.Second,
+					Now:            func() time.Time { return fixedOffloadTime },
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				cancelCtx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				done := make(chan error, 1)
+				go func() {
+					done <- tc.run(cancelCtx, off)
+				}()
+
+				select {
+				case <-entered:
+				case <-time.After(time.Second):
+					t.Fatalf("%s did not enter store upload", tc.name)
+				}
+				cancel()
+
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("%s error = %v, want context.Canceled", tc.name, err)
+					}
+				case <-time.After(time.Second):
+					t.Fatalf("%s did not return promptly after explicit cancel", tc.name)
+				}
+
+				select {
+				case storeErr := <-storeAborted:
+					if !errors.Is(storeErr, context.Canceled) {
+						t.Fatalf("store ctx err = %v, want context.Canceled", storeErr)
+					}
+				case <-time.After(time.Second):
+					t.Fatalf("%s left store upload running past explicit cancel", tc.name)
+				}
+
+				blockFirst.Store(false)
+				followCtx, followCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				defer followCancel()
+				sp2 := ptrace.NewSpan()
+				sp2.Attributes().PutStr("next", strings.Repeat("Z", 128))
+				refs, err := off.OffloadSpan(followCtx, sp2, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+				if err != nil || len(refs) != 1 || refs[0].ObjectRef.Version != "recovered-after-cancel" {
+					t.Fatalf("follow-up OffloadSpan after canceled %s = (%+v, %v), want immediate recovery", tc.name, refs, err)
+				}
+			})
+		}
+	})
+
+	t.Run("expired_deadline_skips_now_and_upload_work", func(t *testing.T) {
+		var nowCalls atomic.Int32
+		store := &blockingMetaStore{
+			writeFn: func(context.Context, string, string, string, []byte) (ObjectMetadata, error) {
+				return ObjectMetadata{Version: "unexpected"}, nil
+			},
+		}
+		off, err := New(store, Options{
+			Bucket:         "shared-bucket",
+			MinBytes:       16,
+			MaxObjectBytes: 8192,
+			Now: func() time.Time {
+				nowCalls.Add(1)
+				return fixedOffloadTime
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Past-deadline context whose Err() is still nil simulates timer lag.
+		expiredCtx := pastDeadlineNilErrContext{Context: context.Background()}
+		_, err = off.upload(expiredCtx, "spans", "text/plain", []byte(strings.Repeat("E", 128)), "k", "")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("upload() error = %v, want context.DeadlineExceeded", err)
+		}
+		if got := nowCalls.Load(); got != 0 {
+			t.Fatalf("Now() calls = %d, want 0 (expired deadline must exit before hashing/Now)", got)
+		}
+		if got := store.uploads.Load(); got != 0 {
+			t.Fatalf("store uploads = %d, want 0", got)
+		}
+	})
 }
+
+type pastDeadlineNilErrContext struct {
+	context.Context
+}
+
+func (pastDeadlineNilErrContext) Deadline() (time.Time, bool) {
+	return time.Now().Add(-time.Second), true
+}
+
+func (pastDeadlineNilErrContext) Err() error { return nil }
 
 func TestGCSHTTPErrorAndClassifyOffloadError(t *testing.T) {
 	cases := []struct {
 		err      error
 		wantCode string
 		wantPerm bool
+		wantOp   OffloadErrorOperation
 	}{
-		{&GCSHTTPError{StatusCode: http.StatusBadRequest, Status: "400 Bad Request"}, "http_400", true},
-		{&GCSHTTPError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"}, "http_401", false},
-		{&GCSHTTPError{StatusCode: http.StatusForbidden, Status: "403 Forbidden", Body: "access denied"}, "http_403", true},
-		{&GCSHTTPError{StatusCode: http.StatusNotFound, Status: "404 Not Found"}, "http_404", true},
-		{&GCSHTTPError{StatusCode: http.StatusRequestTimeout, Status: "408 Request Timeout"}, "http_408", false},
-		{&GCSHTTPError{StatusCode: http.StatusTooManyRequests, Status: "429 Too Many Requests"}, "http_429", false},
-		{&GCSHTTPError{StatusCode: http.StatusUnprocessableEntity, Status: "422 Unprocessable"}, "http_4xx", true},
-		{&GCSHTTPError{StatusCode: http.StatusServiceUnavailable, Status: "503 Service Unavailable"}, "http_5xx", false},
-		{errObjectContentTypeMismatch, "content_type_mismatch", true},
-		{fmt.Errorf("wrapped: %w", errObjectContentTypeMismatch), "content_type_mismatch", true},
-		{&ObjectMD5MismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreMD5: "1111", LocalMD5: "2222"}, "md5_mismatch", true},
-		{fmt.Errorf("wrapped: %w", &ObjectMD5MismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreMD5: "1111", LocalMD5: "2222"}), "md5_mismatch", true},
-		{(*ObjectMD5MismatchError)(nil), "unknown", false},
-		{errObjectMD5Mismatch, "md5_mismatch", true},
-		{&ObjectSizeMismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreSize: 128, LocalSize: 64}, "size_mismatch", true},
-		{fmt.Errorf("wrapped: %w", &ObjectSizeMismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreSize: 128, LocalSize: 64}), "size_mismatch", true},
-		{(*ObjectSizeMismatchError)(nil), "unknown", false},
-		{errObjectSizeMismatch, "size_mismatch", true},
-		{context.Canceled, "request_canceled", false},
-		{context.DeadlineExceeded, "request_canceled", false},
-		{errors.New("socket reset"), "unknown", false},
+		{&GCSHTTPError{StatusCode: http.StatusBadRequest, Status: "400 Bad Request"}, "http_400", true, OffloadOpUpload},
+		{&GCSHTTPError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"}, "http_401", false, OffloadOpUpload},
+		{fmt.Errorf("GCS metadata lookup after HTTP 412: %w", &GCSHTTPError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized", Operation: OffloadOpMetadataGet}), "http_401", false, OffloadOpMetadataGet},
+		{fmt.Errorf("GCS metadata lookup after HTTP 412: %w", &GCSHTTPError{StatusCode: http.StatusForbidden, Status: "403 Forbidden", Operation: OffloadOpMetadataGet}), "http_403", true, OffloadOpMetadataGet},
+		{(*GCSHTTPError)(nil), "unknown", false, OffloadOpUnknown},
+		{&GCSHTTPError{StatusCode: http.StatusForbidden, Status: "403 Forbidden", Body: "access denied"}, "http_403", true, OffloadOpUpload},
+		{&GCSHTTPError{StatusCode: http.StatusNotFound, Status: "404 Not Found"}, "http_404", true, OffloadOpUpload},
+		{&GCSHTTPError{StatusCode: http.StatusRequestTimeout, Status: "408 Request Timeout"}, "http_408", false, OffloadOpUpload},
+		{&GCSHTTPError{StatusCode: http.StatusTooManyRequests, Status: "429 Too Many Requests"}, "http_429", false, OffloadOpUpload},
+		{&GCSHTTPError{StatusCode: http.StatusUnprocessableEntity, Status: "422 Unprocessable"}, "http_4xx", true, OffloadOpUpload},
+		{&GCSHTTPError{StatusCode: http.StatusServiceUnavailable, Status: "503 Service Unavailable"}, "http_5xx", false, OffloadOpUpload},
+		{errObjectContentTypeMismatch, "content_type_mismatch", true, OffloadOpMetadataGet},
+		{fmt.Errorf("wrapped: %w", errObjectContentTypeMismatch), "content_type_mismatch", true, OffloadOpMetadataGet},
+		{&ObjectMD5MismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreMD5: "1111", LocalMD5: "2222"}, "md5_mismatch", true, OffloadOpUpload},
+		{fmt.Errorf("wrapped: %w", &ObjectMD5MismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreMD5: "1111", LocalMD5: "2222"}), "md5_mismatch", true, OffloadOpUpload},
+		{(*ObjectMD5MismatchError)(nil), "unknown", false, OffloadOpUnknown},
+		{errObjectMD5Mismatch, "md5_mismatch", true, OffloadOpUpload},
+		{&ObjectSizeMismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreSize: 128, LocalSize: 64}, "size_mismatch", true, OffloadOpMetadataGet},
+		{fmt.Errorf("wrapped: %w", &ObjectSizeMismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreSize: 128, LocalSize: 64}), "size_mismatch", true, OffloadOpMetadataGet},
+		{(*ObjectSizeMismatchError)(nil), "unknown", false, OffloadOpUnknown},
+		{errObjectSizeMismatch, "size_mismatch", true, OffloadOpMetadataGet},
+		{context.Canceled, "request_canceled", false, OffloadOpUnknown},
+		{context.DeadlineExceeded, "request_canceled", false, OffloadOpUnknown},
+		{errors.New("socket reset"), "unknown", false, OffloadOpUnknown},
 	}
 
 	for _, tc := range cases {
@@ -942,9 +1135,17 @@ func TestGCSHTTPErrorAndClassifyOffloadError(t *testing.T) {
 			t.Errorf("ClassifyOffloadError(%v) = (%q, %v), want (%q, %v)",
 				tc.err, gotCode, gotPerm, tc.wantCode, tc.wantPerm)
 		}
+		gotFailCode, gotFailPerm, gotOp := ClassifyOffloadFailure(tc.err)
+		if gotFailCode != tc.wantCode || gotFailPerm != tc.wantPerm || gotOp != tc.wantOp {
+			t.Errorf("ClassifyOffloadFailure(%v) = (%q, %v, %q), want (%q, %v, %q)",
+				tc.err, gotFailCode, gotFailPerm, gotOp, tc.wantCode, tc.wantPerm, tc.wantOp)
+		}
 		if IsPermanentOffloadError(tc.err) != tc.wantPerm {
 			t.Errorf("IsPermanentOffloadError(%v) = %v, want %v", tc.err, !tc.wantPerm, tc.wantPerm)
 		}
+	}
+	if msg := (*GCSHTTPError)(nil).Error(); msg == "" {
+		t.Error("(*GCSHTTPError)(nil).Error() returned empty string")
 	}
 }
 
@@ -3919,6 +4120,21 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 				ep:      "proxy.test://x",
 				leakers: []string{"proxy.test"},
 			},
+			{
+				name:    "long_token_in_scheme_position",
+				ep:      "secret-token-12345://proxy.test",
+				leakers: []string{"secret-token-12345", "proxy.test"},
+			},
+			{
+				name:    "mistyped_single_slash_ftp_with_nested_url",
+				ep:      "ftp:/gateway.example.test/gcs?target=https://origin.test",
+				leakers: []string{"gateway.example.test", "origin.test"},
+			},
+			{
+				name:    "mistyped_single_slash_ftp",
+				ep:      "ftp:/gateway.example.test/gcs",
+				leakers: []string{"gateway.example.test"},
+			},
 		}
 		for _, tc := range falseSchemeCases {
 			t.Run("omits_false_scheme_"+tc.name, func(t *testing.T) {
@@ -3987,6 +4203,26 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 				name:     "missing_scheme_separator_with_userinfo_and_token",
 				endpoint: "://user:s3cr3t@proxy.test?token=tok123",
 				wantSub:  "parsing GCS endpoint",
+			},
+			{
+				name:     "mistyped_single_slash_https_with_nested_url",
+				endpoint: "https:/gateway.example.test/gcs?target=https://origin.test&token=tok123",
+				wantSub:  "empty host",
+			},
+			{
+				name:     "mistyped_single_slash_https",
+				endpoint: "https:/gateway.example.test/gcs?token=tok123",
+				wantSub:  "empty host",
+			},
+			{
+				name:     "mistyped_single_slash_http",
+				endpoint: "http:/127.0.0.1:4443/gcs?token=tok123",
+				wantSub:  "empty host",
+			},
+			{
+				name:     "bare_https_colon_with_query",
+				endpoint: "https:?token=tok123",
+				wantSub:  "empty host",
 			},
 		}
 		for _, tc := range cases {
@@ -4224,6 +4460,16 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 				name:     "userinfo_ipv6_with_nested_url_in_query",
 				endpoint: "user:s3cr3t@[::1]:4443?upstream=https://storage.googleapis.com",
 				wantBase: "https://user:s3cr3t@[::1]:4443?upstream=https://storage.googleapis.com",
+			},
+			{
+				name:     "userinfo_empty_password_host_port",
+				endpoint: "user:@proxy.test:443/gcs",
+				wantBase: "https://user:@proxy.test:443/gcs",
+			},
+			{
+				name:     "bracketed_ipv6_without_port",
+				endpoint: "[::1]/gcs",
+				wantBase: "https://[::1]/gcs",
 			},
 		}
 		for _, tc := range cases {
@@ -4688,6 +4934,130 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 				t.Errorf("ClassifyOffloadError() = (%q, %v), want (\"request_canceled\", false)", code, perm)
 			}
 		})
+
+		t.Run("redacts_server_reflected_uri_on_post_404_get_after_412_and_307_redirect", func(t *testing.T) {
+			t.Run("post_404_echoing_request_uri_and_status", func(t *testing.T) {
+				client := &http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						reflected := req.URL.String()
+						return &http.Response{
+							StatusCode: http.StatusNotFound,
+							Status:     "404 Not Found " + reflected,
+							Header:     http.Header{"Content-Type": []string{"text/plain"}},
+							Body:       io.NopCloser(strings.NewReader("missing resource at " + reflected)),
+						}, nil
+					}),
+				}
+				store, err := NewGCSBlobStore(t.Context(), option.WithEndpoint(endpoint), option.WithHTTPClient(client))
+				if err != nil {
+					t.Fatalf("NewGCSBlobStore() error = %v", err)
+				}
+				t.Cleanup(func() { _ = store.Close() })
+
+				_, err = store.WriteObjectWithMetadata(t.Context(), bucketMarker, objectMarker, "text/plain", payload)
+				assertNoURLMarkers(t, err)
+				if !strings.Contains(err.Error(), "404") || !strings.Contains(err.Error(), "upload") {
+					t.Errorf("err = %q, want safe status 404 and upload description", err.Error())
+				}
+				if code, perm, op := ClassifyOffloadFailure(err); code != "http_404" || !perm || op != OffloadOpUpload {
+					t.Errorf("ClassifyOffloadFailure() = (%q, %v, %q), want (http_404, true, upload)", code, perm, op)
+				}
+			})
+
+			t.Run("metadata_get_after_412_echoing_request_uri", func(t *testing.T) {
+				client := &http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						if req.Method == http.MethodPost {
+							return &http.Response{
+								StatusCode: http.StatusPreconditionFailed,
+								Status:     "412 Precondition Failed",
+								Header:     http.Header{"Content-Type": []string{"application/json"}},
+								Body:       io.NopCloser(strings.NewReader(`{"error":{"code":412}}`)),
+							}, nil
+						}
+						reflected := req.URL.String()
+						return &http.Response{
+							StatusCode: http.StatusForbidden,
+							Status:     "403 Forbidden " + reflected,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"denied for ` + reflected + `"}}`)),
+						}, nil
+					}),
+				}
+				store, err := NewGCSBlobStore(t.Context(), option.WithEndpoint(endpoint), option.WithHTTPClient(client))
+				if err != nil {
+					t.Fatalf("NewGCSBlobStore() error = %v", err)
+				}
+				t.Cleanup(func() { _ = store.Close() })
+
+				_, err = store.WriteObjectWithMetadata(t.Context(), bucketMarker, objectMarker, "text/plain", payload)
+				assertNoURLMarkers(t, err)
+				if !strings.Contains(err.Error(), "403") || !strings.Contains(err.Error(), "metadata lookup") {
+					t.Errorf("err = %q, want safe status 403 and metadata lookup description", err.Error())
+				}
+				if code, perm, op := ClassifyOffloadFailure(err); code != "http_403" || !perm || op != OffloadOpMetadataGet {
+					t.Errorf("ClassifyOffloadFailure() = (%q, %v, %q), want (http_403, true, metadata_get)", code, perm, op)
+				}
+			})
+
+			t.Run("post_307_redirect_with_malformed_location_echoing_uri", func(t *testing.T) {
+				client := &http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						badLoc := req.URL.String() + "\x7f"
+						return &http.Response{
+							StatusCode: http.StatusTemporaryRedirect,
+							Status:     "307 Temporary Redirect",
+							Header:     http.Header{"Location": []string{badLoc}},
+							Body:       io.NopCloser(strings.NewReader("")),
+						}, nil
+					}),
+				}
+				store, err := NewGCSBlobStore(t.Context(), option.WithEndpoint(endpoint), option.WithHTTPClient(client))
+				if err != nil {
+					t.Fatalf("NewGCSBlobStore() error = %v", err)
+				}
+				t.Cleanup(func() { _ = store.Close() })
+
+				_, err = store.WriteObjectWithMetadata(t.Context(), bucketMarker, objectMarker, "text/plain", payload)
+				assertNoURLMarkers(t, err)
+				if !strings.Contains(err.Error(), "malformed HTTP redirect Location header") {
+					t.Errorf("err = %q, want safe malformed redirect description", err.Error())
+				}
+			})
+
+			t.Run("metadata_get_307_redirect_with_malformed_location_echoing_uri", func(t *testing.T) {
+				client := &http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						if req.Method == http.MethodPost {
+							return &http.Response{
+								StatusCode: http.StatusPreconditionFailed,
+								Status:     "412 Precondition Failed",
+								Header:     http.Header{"Content-Type": []string{"application/json"}},
+								Body:       io.NopCloser(strings.NewReader(`{"error":{"code":412}}`)),
+							}, nil
+						}
+						badLoc := "://" + nestedHost + "/" + nestedPath + "?" + nestedQKey + "=" + nestedQVal
+						return &http.Response{
+							StatusCode: http.StatusTemporaryRedirect,
+							Status:     "307 Temporary Redirect",
+							Header:     http.Header{"Location": []string{badLoc}},
+							Body:       io.NopCloser(strings.NewReader("")),
+						}, nil
+					}),
+				}
+				store, err := NewGCSBlobStore(t.Context(), option.WithEndpoint(endpoint), option.WithHTTPClient(client))
+				if err != nil {
+					t.Fatalf("NewGCSBlobStore() error = %v", err)
+				}
+				t.Cleanup(func() { _ = store.Close() })
+
+				_, err = store.WriteObjectWithMetadata(t.Context(), bucketMarker, objectMarker, "text/plain", payload)
+				assertNoURLMarkers(t, err)
+				if !strings.Contains(err.Error(), "malformed HTTP redirect Location header") {
+					t.Errorf("err = %q, want safe malformed redirect description", err.Error())
+				}
+			})
+		})
 	})
 }
 
@@ -4741,6 +5111,37 @@ func TestRedactURLErrorEdgeCases(t *testing.T) {
 		assertRedacted(t, res)
 		if !errors.Is(res, context.Canceled) {
 			t.Errorf("errors.Is(res, context.Canceled) = false for %v", res)
+		}
+	})
+
+	t.Run("wrapped_join_with_typed_nil_url_error_preserves_cancellation", func(t *testing.T) {
+		var typedNil *url.Error
+		for _, sentinel := range []error{context.Canceled, context.DeadlineExceeded} {
+			wrapped := fmt.Errorf("proxy: %w", errors.Join(sentinel, typedNil))
+			res := redactURLError(wrapped)
+			assertRedacted(t, res)
+			if !errors.Is(res, sentinel) {
+				t.Errorf("errors.Is(res, %v) = false for %v", sentinel, res)
+			}
+			if code, perm := ClassifyOffloadError(res); code != "request_canceled" || perm {
+				t.Errorf("ClassifyOffloadError(%v) = (%q, %v), want (request_canceled, false)", res, code, perm)
+			}
+		}
+	})
+
+	t.Run("malformed_redirect_location_error_redacted_and_preserves_siblings", func(t *testing.T) {
+		locErr := fmt.Errorf("failed to parse Location header %q: invalid control character", secretURL)
+		res := redactURLError(locErr)
+		assertRedacted(t, res)
+		if res.Error() != "malformed HTTP redirect Location header" {
+			t.Errorf("res.Error() = %q, want safe redirect error", res.Error())
+		}
+
+		joined := errors.Join(context.Canceled, locErr)
+		resJoined := redactURLError(joined)
+		assertRedacted(t, resJoined)
+		if !errors.Is(resJoined, context.Canceled) {
+			t.Errorf("errors.Is(resJoined, context.Canceled) = false for %v", resJoined)
 		}
 	})
 

@@ -771,4 +771,10 @@ func TestMetricQuarantineRowsHonorsDeadlinePassedBeforeTimerFires(t *testing.T) 
 	if msg, ok := rows[0]["error_message"].(string); !ok || msg == "" {
 		t.Fatalf("metric quarantine row missing REQUIRED error_message: %#v", rows[0]["error_message"])
 	}
+	if _, hasRef := rows[0]["payload_ref"]; hasRef {
+		t.Fatalf("metric quarantine row unexpectedly set payload_ref after deadline passed: %#v", rows[0]["payload_ref"])
+	}
+	if raw, ok := rows[0]["raw_payload"].(string); !ok || raw == "" {
+		t.Fatalf("metric quarantine row missing inline raw_payload fallback after deadline passed: %#v", rows[0]["raw_payload"])
+	}
 }
