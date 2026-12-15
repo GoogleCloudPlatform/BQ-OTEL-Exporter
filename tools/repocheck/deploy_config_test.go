@@ -3632,7 +3632,7 @@ func TestTerraformCompanionViewsRejectRefBypassesAndHeredocBraces(t *testing.T) 
 			name:     "rejects_literal_otel_logs_even_when_comment_mentions_interpolation",
 			resource: schema.LogsAsAllLogsViewName,
 			old:      "FROM `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs.table_id}`",
-			repl:     "FROM `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.otel_logs`",
+			repl:     "-- `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs.table_id}`\n      FROM `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.otel_logs`",
 			wantSub:  "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs.table_id}`",
 		},
 		{

@@ -455,7 +455,7 @@ func normalizeSQLClause(s string) string {
 // leading tie-breaker.
 func dedupTieOrderingProblems(schemaRationale string) []string {
 	doc := docsNormalizeEOL(schemaRationale)
-	normalizedDoc := strings.Join(strings.Fields(markdownUnfencedText(doc)), " ")
+	normalizedDoc := strings.Join(strings.Fields(doc), " ")
 	var problems []string
 
 	if strings.Contains(normalizedDoc, "Today a tie has no deterministic winner") {
@@ -1011,6 +1011,13 @@ func TestDocsSchemaRationaleDedupTieOrderingRejectsMutations(t *testing.T) {
 					"The promise is deliberately narrow:",
 					"```markdown\n## Fake Heading Inside Dedup\n- Equal ordering keys can still tie. broken\n```\n\nThe promise is deliberately narrow:")
 			},
+		},
+		{
+			name: "rejects_placeholder_reintroduced_inside_fence",
+			mutate: func(s string) string {
+				return s + "\n```markdown\nToday a tie has no deterministic winner.\n```\n"
+			},
+			wantSubs: "still contains unsettled tie-ordering placeholder",
 		},
 		{
 			name: "rejects_order_by_contract_satisfied_only_inside_fence",
