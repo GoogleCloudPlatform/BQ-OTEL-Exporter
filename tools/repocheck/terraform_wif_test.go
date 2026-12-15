@@ -235,6 +235,9 @@ func TestCollectorSoakWorkflowWIFAlignment(t *testing.T) {
 	}
 
 	soakWIFMember := testsupport.TerraformBlock(tf, `resource "google_service_account_iam_member" "github_soak_wif_user"`)
+	if got := testsupport.TerraformAttribute(soakWIFMember, "service_account_id"); got != "google_service_account.github_soak[0].name" {
+		t.Errorf("github_soak_wif_user service_account_id = %q, want google_service_account.github_soak[0].name", got)
+	}
 	if !strings.Contains(soakWIFMember, "google_iam_workload_identity_pool.github_soak[0].name") {
 		t.Errorf("github_soak_wif_user must bind exclusively to google_iam_workload_identity_pool.github_soak[0].name:\n%s", soakWIFMember)
 	}
@@ -242,6 +245,9 @@ func TestCollectorSoakWorkflowWIFAlignment(t *testing.T) {
 	soakBQMember := testsupport.TerraformBlock(tf, `resource "google_project_iam_member" "github_soak_bigquery_user"`)
 	if got := strings.Trim(testsupport.TerraformAttribute(soakBQMember, "role"), `"`); got != "roles/bigquery.user" {
 		t.Errorf("github_soak_bigquery_user role = %q, want roles/bigquery.user", got)
+	}
+	if got := testsupport.TerraformAttribute(soakBQMember, "member"); got != `"serviceAccount:${google_service_account.github_soak[0].email}"` {
+		t.Errorf(`github_soak_bigquery_user member = %q, want "serviceAccount:${google_service_account.github_soak[0].email}"`, got)
 	}
 	if strings.Contains(tf, "google_storage_bucket_iam_member\" \"github_soak") {
 		t.Error("github_soak must not receive GCS offload bucket IAM bindings")

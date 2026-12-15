@@ -1757,7 +1757,7 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 			t.Errorf("missing report stderr = %q, want exact %q", stderrMiss, wantMissStderr)
 		}
 
-		stdoutUsage, stderrUsage, errUsage := runBoundedSoakBash(t, cleanBashEnv(), checker)
+		stdoutUsage, stderrUsage, errUsage := runBoundedSoakBash(t, nil, checker)
 		assertExitCode(t, "usage_under_polluted_env", errUsage, 2, stdoutUsage, stderrUsage)
 		if stdoutUsage != "" {
 			t.Errorf("usage stdout = %q, want empty stdout", stdoutUsage)
