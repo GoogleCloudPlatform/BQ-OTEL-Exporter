@@ -4027,27 +4027,198 @@ func dfxNormalizeEOL(s string) string {
 	return strings.ReplaceAll(s, "\r", "\n")
 }
 
-// dfxStripBlockquoteCount strips up to maxDepth (or all when maxDepth < 0)
-// blockquote markers (leading spaces/tabs, '>', optional single space or
-// tab) so list-nested and tab-indented blockquotes stay fail-closed.
-func dfxStripBlockquoteCount(line string, maxDepth int) (int, string) {
-	s := line
-	depth := 0
-	for maxDepth < 0 || depth < maxDepth {
-		spaces := 0
-		for spaces < len(s) && (s[spaces] == ' ' || s[spaces] == '\t') {
-			spaces++
+type dfxContainerKind uint8
+
+const (
+	dfxContainerBlockquote dfxContainerKind = iota
+	dfxContainerListItem
+)
+
+type dfxContainer struct {
+	kind       dfxContainerKind
+	indent     int
+	hasContent bool
+}
+
+type dfxLineCursor struct {
+	s       string
+	col     int
+	pending int
+}
+
+func (c dfxLineCursor) isBlank() bool {
+	for i := 0; i < len(c.s); i++ {
+		if c.s[i] != ' ' && c.s[i] != '\t' {
+			return false
 		}
-		if spaces >= len(s) || s[spaces] != '>' {
-			break
-		}
-		s = s[spaces+1:]
-		if strings.HasPrefix(s, " ") || strings.HasPrefix(s, "\t") {
-			s = s[1:]
-		}
-		depth++
 	}
-	return depth, s
+	return true
+}
+
+func (c dfxLineCursor) leadingCols() int {
+	cols := c.pending
+	col := c.col + c.pending
+	for i := 0; i < len(c.s); i++ {
+		switch c.s[i] {
+		case ' ':
+			cols++
+			col++
+		case '\t':
+			step := 4 - (col % 4)
+			cols += step
+			col += step
+		default:
+			return cols
+		}
+	}
+	return cols
+}
+
+func (c dfxLineCursor) tryConsumeCols(n int) (dfxLineCursor, bool) {
+	if n == 0 {
+		return c, true
+	}
+	rem := n
+	if c.pending > 0 {
+		if c.pending >= rem {
+			c.pending -= rem
+			c.col += rem
+			return c, true
+		}
+		rem -= c.pending
+		c.col += c.pending
+		c.pending = 0
+	}
+	i := 0
+	for i < len(c.s) && rem > 0 {
+		switch c.s[i] {
+		case ' ':
+			rem--
+			c.col++
+			i++
+		case '\t':
+			step := 4 - (c.col % 4)
+			if step <= rem {
+				rem -= step
+				c.col += step
+				i++
+			} else {
+				c.col += rem
+				c.pending = step - rem
+				rem = 0
+				i++
+			}
+		default:
+			return c, false
+		}
+	}
+	c.s = c.s[i:]
+	return c, rem == 0
+}
+
+func (c dfxLineCursor) text() string {
+	if c.pending == 0 {
+		return c.s
+	}
+	return strings.Repeat(" ", c.pending) + c.s
+}
+
+func dfxIsThematicBreak(c dfxLineCursor) bool {
+	lead := c.leadingCols()
+	if lead > 3 {
+		return false
+	}
+	next, ok := c.tryConsumeCols(lead)
+	if !ok || len(next.s) < 3 {
+		return false
+	}
+	ch := next.s[0]
+	if ch != '*' && ch != '-' && ch != '_' {
+		return false
+	}
+	count := 0
+	for i := 0; i < len(next.s); i++ {
+		switch next.s[i] {
+		case ch:
+			count++
+		case ' ', '\t':
+		default:
+			return false
+		}
+	}
+	return count >= 3
+}
+
+func dfxMatchBlockquote(c dfxLineCursor) (dfxLineCursor, bool) {
+	lead := c.leadingCols()
+	if lead > 3 {
+		return c, false
+	}
+	next, ok := c.tryConsumeCols(lead)
+	if !ok || len(next.s) == 0 || next.s[0] != '>' {
+		return c, false
+	}
+	next.s = next.s[1:]
+	next.col++
+	if next.leadingCols() > 0 {
+		next, _ = next.tryConsumeCols(1)
+	}
+	return next, true
+}
+
+// dfxParseListMarker parses a CommonMark list marker and returns the required
+// continuation indent C = leadSpaces + markerWidth + postSpaces (capped to +1
+// when blank or >= 5 spaces follow the marker), along with the cursor after it.
+// When inParagraph is true, only non-empty bullets or ordered marker 1 qualify.
+func dfxParseListMarker(c dfxLineCursor, inParagraph bool) (int, dfxLineCursor, bool) {
+	lead := c.leadingCols()
+	if lead > 3 {
+		return 0, c, false
+	}
+	afterLead, ok := c.tryConsumeCols(lead)
+	if !ok || len(afterLead.s) == 0 {
+		return 0, c, false
+	}
+	markerLen := 0
+	canInterrupt := true
+	switch afterLead.s[0] {
+	case '-', '*', '+':
+		if dfxIsThematicBreak(c) {
+			return 0, c, false
+		}
+		markerLen = 1
+	default:
+		d := 0
+		for d < len(afterLead.s) && d < 9 && afterLead.s[d] >= '0' && afterLead.s[d] <= '9' {
+			d++
+		}
+		if d == 0 || d >= len(afterLead.s) || (afterLead.s[d] != '.' && afterLead.s[d] != ')') {
+			return 0, c, false
+		}
+		n, err := strconv.Atoi(afterLead.s[:d])
+		canInterrupt = err == nil && n == 1
+		markerLen = d + 1
+	}
+	afterMarker := afterLead
+	afterMarker.s = afterLead.s[markerLen:]
+	afterMarker.col += markerLen
+	if len(afterMarker.s) > 0 && afterMarker.s[0] != ' ' && afterMarker.s[0] != '\t' {
+		return 0, c, false
+	}
+	if inParagraph && (!canInterrupt || afterMarker.isBlank()) {
+		return 0, c, false
+	}
+	post := afterMarker.leadingCols()
+	if afterMarker.isBlank() {
+		next, _ := afterMarker.tryConsumeCols(post)
+		return lead + markerLen + 1, next, true
+	}
+	if post >= 5 {
+		next, _ := afterMarker.tryConsumeCols(1)
+		return lead + markerLen + 1, next, true
+	}
+	next, _ := afterMarker.tryConsumeCols(post)
+	return lead + markerLen + post, next, true
 }
 
 func dfxParseFenceOpener(trimmed string) (byte, int, string, bool) {
@@ -4094,74 +4265,470 @@ func dfxIsATXHeading(trimmed string) bool {
 	return n == len(trimmed) || trimmed[n] == ' ' || trimmed[n] == '\t'
 }
 
-// dfxRepricingHeadingLine reports whether an un-fenced line ends the
-// repricing section: an unquoted ATX heading (0..3 leading spaces, never
-// inside a '>' blockquote) or a column-0 bold heading after a blank line.
+func dfxIsATXHeadingCursor(c dfxLineCursor) bool {
+	lead := c.leadingCols()
+	if lead > 3 {
+		return false
+	}
+	next, ok := c.tryConsumeCols(lead)
+	if !ok || len(next.s) == 0 {
+		return false
+	}
+	return dfxIsATXHeading(next.s)
+}
+
+func dfxIsSetextUnderline(trimmed string) bool {
+	if len(trimmed) == 0 || (trimmed[0] != '=' && trimmed[0] != '-') {
+		return false
+	}
+	ch := trimmed[0]
+	i := 0
+	for i < len(trimmed) && trimmed[i] == ch {
+		i++
+	}
+	for i < len(trimmed) {
+		if trimmed[i] != ' ' && trimmed[i] != '\t' {
+			return false
+		}
+		i++
+	}
+	return true
+}
+
+var dfxHTMLType6Tags = map[string]bool{
+	"address": true, "article": true, "aside": true, "base": true,
+	"basefont": true, "blockquote": true, "body": true, "caption": true,
+	"center": true, "col": true, "colgroup": true, "dd": true,
+	"details": true, "dialog": true, "dir": true, "div": true,
+	"dl": true, "dt": true, "fieldset": true, "figcaption": true,
+	"figure": true, "footer": true, "form": true, "frame": true,
+	"frameset": true, "h1": true, "h2": true, "h3": true,
+	"h4": true, "h5": true, "h6": true, "head": true,
+	"header": true, "hr": true, "html": true, "iframe": true,
+	"legend": true, "li": true, "link": true, "main": true,
+	"menu": true, "menuitem": true, "nav": true, "noframes": true,
+	"ol": true, "optgroup": true, "option": true, "p": true,
+	"param": true, "search": true, "section": true, "summary": true,
+	"table": true, "tbody": true, "td": true, "tfoot": true,
+	"th": true, "thead": true, "title": true, "tr": true,
+	"track": true, "ul": true,
+}
+
+func dfxIsASCIILetter(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+func dfxIsHTMLTagNameChar(b byte) bool {
+	return dfxIsASCIILetter(b) || (b >= '0' && b <= '9') || b == '-'
+}
+
+func dfxIsHTMLAttrNameStart(b byte) bool {
+	return dfxIsASCIILetter(b) || b == '_' || b == ':'
+}
+
+func dfxIsHTMLAttrNameChar(b byte) bool {
+	return dfxIsHTMLAttrNameStart(b) || (b >= '0' && b <= '9') || b == '.' || b == '-'
+}
+
+func dfxIsHTMLRawTag(tag string) bool {
+	return tag == "pre" || tag == "script" || tag == "style" || tag == "textarea"
+}
+
+func dfxIsOnlySpacesTabs(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != ' ' && s[i] != '\t' {
+			return false
+		}
+	}
+	return true
+}
+
+func dfxSkipSpacesTabs(s string, i int) int {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	return i
+}
+
+func dfxIsType7HTMLTag(s string) bool {
+	if len(s) < 3 || s[0] != '<' {
+		return false
+	}
+	if s[1] == '/' {
+		if !dfxIsASCIILetter(s[2]) {
+			return false
+		}
+		i := 3
+		for i < len(s) && dfxIsHTMLTagNameChar(s[i]) {
+			i++
+		}
+		i = dfxSkipSpacesTabs(s, i)
+		return i < len(s) && s[i] == '>' && dfxIsOnlySpacesTabs(s[i+1:])
+	}
+	if !dfxIsASCIILetter(s[1]) {
+		return false
+	}
+	i := 2
+	for i < len(s) && dfxIsHTMLTagNameChar(s[i]) {
+		i++
+	}
+	if dfxIsHTMLRawTag(strings.ToLower(s[1:i])) {
+		return false
+	}
+	for {
+		j := dfxSkipSpacesTabs(s, i)
+		if j < len(s) && s[j] == '>' {
+			return dfxIsOnlySpacesTabs(s[j+1:])
+		}
+		if j+1 < len(s) && s[j] == '/' && s[j+1] == '>' {
+			return dfxIsOnlySpacesTabs(s[j+2:])
+		}
+		if j == i || j >= len(s) || !dfxIsHTMLAttrNameStart(s[j]) {
+			return false
+		}
+		i = j + 1
+		for i < len(s) && dfxIsHTMLAttrNameChar(s[i]) {
+			i++
+		}
+		k := dfxSkipSpacesTabs(s, i)
+		if k >= len(s) || s[k] != '=' {
+			continue
+		}
+		i = dfxSkipSpacesTabs(s, k+1)
+		if i >= len(s) {
+			return false
+		}
+		if s[i] == '\'' || s[i] == '"' {
+			q := s[i]
+			i++
+			for i < len(s) && s[i] != q {
+				i++
+			}
+			if i >= len(s) {
+				return false
+			}
+			i++
+			continue
+		}
+		start := i
+		for i < len(s) && !strings.ContainsRune(" \t\"'=<>`", rune(s[i])) {
+			i++
+		}
+		if i == start {
+			return false
+		}
+	}
+}
+
+// dfxStartsHTMLBlock reports whether a 0..3-space-trimmed line begins an HTML
+// block per CommonMark 0.31.2 section 4.6 (Types 1-6 always; Type 7 only when
+// not interrupting a paragraph).
+func dfxStartsHTMLBlock(s string, interrupting bool) bool {
+	if len(s) < 2 || s[0] != '<' {
+		return false
+	}
+	if strings.HasPrefix(s, "<!--") || strings.HasPrefix(s, "<?") || strings.HasPrefix(s, "<![CDATA[") {
+		return true
+	}
+	if s[1] == '!' && len(s) >= 3 && dfxIsASCIILetter(s[2]) {
+		return true
+	}
+	start := 1
+	isClose := false
+	if s[1] == '/' {
+		isClose = true
+		start = 2
+	}
+	if start < len(s) && dfxIsASCIILetter(s[start]) {
+		end := start + 1
+		for end < len(s) && (dfxIsASCIILetter(s[end]) || (s[end] >= '0' && s[end] <= '9')) {
+			end++
+		}
+		tag := strings.ToLower(s[start:end])
+		tail := s[end:]
+		isEndOrWS := tail == "" || tail[0] == ' ' || tail[0] == '\t' || tail[0] == '>'
+		if !isClose && dfxIsHTMLRawTag(tag) && isEndOrWS {
+			return true
+		}
+		if dfxHTMLType6Tags[tag] && (isEndOrWS || strings.HasPrefix(tail, "/>")) {
+			return true
+		}
+	}
+	return !interrupting && dfxIsType7HTMLTag(s)
+}
+
+// dfxOpensOrContinuesParagraph reports whether a non-blank prose line starts
+// or continues a paragraph (excluding ATX headings, thematic breaks, active
+// setext underlines, HTML blocks per CommonMark 4.6, and non-continuation
+// indented code).
+func dfxOpensOrContinuesParagraph(c dfxLineCursor, wasInParagraph bool) bool {
+	lead := c.leadingCols()
+	if lead > 3 {
+		return wasInParagraph
+	}
+	afterLead, ok := c.tryConsumeCols(lead)
+	if !ok || len(afterLead.s) == 0 {
+		return false
+	}
+	if dfxIsATXHeading(afterLead.s) || dfxIsThematicBreak(c) {
+		return false
+	}
+	if wasInParagraph && dfxIsSetextUnderline(afterLead.s) {
+		return false
+	}
+	return !dfxStartsHTMLBlock(afterLead.s, wasInParagraph)
+}
+
+func dfxCanLazyContinue(c dfxLineCursor) bool {
+	lead := c.leadingCols()
+	if lead > 3 {
+		return true
+	}
+	afterLead, ok := c.tryConsumeCols(lead)
+	if !ok || len(afterLead.s) == 0 {
+		return false
+	}
+	if dfxIsATXHeading(afterLead.s) {
+		return false
+	}
+	if _, _, _, ok := dfxParseFenceOpener(afterLead.s); ok {
+		return false
+	}
+	if _, ok := dfxMatchBlockquote(c); ok {
+		return false
+	}
+	if _, _, ok := dfxParseListMarker(c, false); ok {
+		return false
+	}
+	if dfxStartsHTMLBlock(afterLead.s, true) {
+		return false
+	}
+	return !dfxIsThematicBreak(c)
+}
+
+type dfxBlockEventKind uint8
+
+const (
+	dfxEventBlank dfxBlockEventKind = iota
+	dfxEventFenceOpen
+	dfxEventFenceLine
+	dfxEventFenceClose
+	dfxEventProse
+)
+
+type dfxBlockStep struct {
+	kind           dfxBlockEventKind
+	containerDepth int
+	prevBlank      bool
+	text           string
+	fenceLang      string
+	closedFence    bool
+}
+
+// dfxBlockParser tracks stacked CommonMark containers (blockquotes and list
+// items) alongside fenced code blocks so section extraction and statement
+// extraction share identical container-prefix and continuation semantics.
+type dfxBlockParser struct {
+	containers  []dfxContainer
+	inFence     bool
+	fenceChar   byte
+	fenceLen    int
+	fenceDepth  int
+	inParagraph bool
+	prevBlank   bool
+}
+
+func (p *dfxBlockParser) closeFence() {
+	p.inFence = false
+	p.fenceChar = 0
+	p.fenceLen = 0
+	p.fenceDepth = 0
+}
+
+func (p *dfxBlockParser) matchContainers(cur dfxLineCursor) (int, dfxLineCursor) {
+	matched := 0
+	for matched < len(p.containers) {
+		c := &p.containers[matched]
+		if c.kind == dfxContainerBlockquote {
+			next, ok := dfxMatchBlockquote(cur)
+			if !ok {
+				break
+			}
+			cur = next
+			matched++
+			continue
+		}
+		if cur.isBlank() {
+			// Empty list items close on the first blank line.
+			if !c.hasContent {
+				break
+			}
+			matched++
+			continue
+		}
+		next, ok := cur.tryConsumeCols(c.indent)
+		if !ok {
+			break
+		}
+		c.hasContent = true
+		cur = next
+		matched++
+	}
+	return matched, cur
+}
+
+func (p *dfxBlockParser) openContainers(cur dfxLineCursor) dfxLineCursor {
+	for {
+		if next, ok := dfxMatchBlockquote(cur); ok {
+			p.containers = append(p.containers, dfxContainer{kind: dfxContainerBlockquote})
+			p.inParagraph = false
+			cur = next
+			continue
+		}
+		if indent, next, ok := dfxParseListMarker(cur, p.inParagraph); ok {
+			p.containers = append(p.containers, dfxContainer{
+				kind:       dfxContainerListItem,
+				indent:     indent,
+				hasContent: !next.isBlank(),
+			})
+			p.inParagraph = false
+			cur = next
+			continue
+		}
+		break
+	}
+	return cur
+}
+
+func (p *dfxBlockParser) blankStep(prevBlank, closedFence bool) dfxBlockStep {
+	p.inParagraph = false
+	p.prevBlank = true
+	return dfxBlockStep{
+		kind:           dfxEventBlank,
+		containerDepth: len(p.containers),
+		prevBlank:      prevBlank,
+		closedFence:    closedFence,
+	}
+}
+
+func (p *dfxBlockParser) stepFenceLine(cur dfxLineCursor, prevBlank, closedFence bool) dfxBlockStep {
+	trimmed := strings.TrimLeft(cur.text(), " \t")
+	p.inParagraph = false
+	p.prevBlank = false
+	if dfxIsFenceCloser(trimmed, p.fenceChar, p.fenceLen) {
+		p.closeFence()
+		return dfxBlockStep{
+			kind:           dfxEventFenceClose,
+			containerDepth: len(p.containers),
+			prevBlank:      prevBlank,
+			closedFence:    closedFence,
+		}
+	}
+	return dfxBlockStep{
+		kind:           dfxEventFenceLine,
+		containerDepth: len(p.containers),
+		prevBlank:      prevBlank,
+		text:           trimmed,
+		closedFence:    closedFence,
+	}
+}
+
+func (p *dfxBlockParser) step(rawLine string) dfxBlockStep {
+	prevBlank := p.prevBlank
+	matched, cur := p.matchContainers(dfxLineCursor{s: rawLine})
+
+	closedFence := false
+	if matched < len(p.containers) {
+		if !cur.isBlank() && !p.inFence && p.inParagraph && dfxCanLazyContinue(cur) {
+			p.prevBlank = false
+			return dfxBlockStep{
+				kind:           dfxEventProse,
+				containerDepth: len(p.containers),
+				prevBlank:      prevBlank,
+				text:           cur.text(),
+			}
+		}
+		p.containers = p.containers[:matched]
+		p.inParagraph = false
+		if p.inFence && p.fenceDepth > matched {
+			p.closeFence()
+			closedFence = true
+		}
+		if cur.isBlank() {
+			return p.blankStep(prevBlank, closedFence)
+		}
+	}
+
+	if p.inFence {
+		return p.stepFenceLine(cur, prevBlank, closedFence)
+	}
+	if cur.isBlank() {
+		return p.blankStep(prevBlank, closedFence)
+	}
+
+	cur = p.openContainers(cur)
+	if cur.isBlank() {
+		return p.blankStep(prevBlank, closedFence)
+	}
+
+	if ch, n, rest, ok := dfxParseFenceOpener(strings.TrimLeft(cur.text(), " \t")); ok {
+		p.inFence = true
+		p.fenceChar = ch
+		p.fenceLen = n
+		p.fenceDepth = len(p.containers)
+		p.inParagraph = false
+		p.prevBlank = false
+		lang := ""
+		if fields := strings.Fields(rest); len(fields) > 0 {
+			lang = fields[0]
+		}
+		return dfxBlockStep{
+			kind:           dfxEventFenceOpen,
+			containerDepth: len(p.containers),
+			prevBlank:      prevBlank,
+			fenceLang:      lang,
+			closedFence:    closedFence,
+		}
+	}
+
+	p.inParagraph = dfxOpensOrContinuesParagraph(cur, p.inParagraph)
+	p.prevBlank = false
+	return dfxBlockStep{
+		kind:           dfxEventProse,
+		containerDepth: len(p.containers),
+		prevBlank:      prevBlank,
+		text:           cur.text(),
+		closedFence:    closedFence,
+	}
+}
+
+// dfxRepricingHeadingLine reports whether a top-level un-fenced line ends the
+// repricing section: an ATX heading (0..3 leading spaces) or a column-0 bold
+// heading after a blank line.
 func dfxRepricingHeadingLine(raw string, prevBlank bool) bool {
 	if prevBlank && strings.HasPrefix(raw, "**") {
 		return true
 	}
-	spaces := 0
-	for spaces < len(raw) && raw[spaces] == ' ' {
-		spaces++
-	}
-	if spaces > 3 || spaces >= len(raw) {
-		return false
-	}
-	return dfxIsATXHeading(raw[spaces:])
+	return dfxIsATXHeadingCursor(dfxLineCursor{s: raw})
 }
 
 // dfxExtractRepricingSection extracts the **Editing historical pricing rows.**
-// section up to the next unquoted ATX heading or column-0 blank-line bold
-// subheading outside fenced code blocks.
+// section up to the next top-level ATX heading or column-0 blank-line bold
+// subheading outside fenced code blocks and active containers.
 func dfxExtractRepricingSection(text string) (string, bool) {
 	loc := dfxRepricingHeadingRE.FindStringIndex(text)
 	if loc == nil {
 		return "", false
 	}
 	lines := strings.Split(dfxNormalizeEOL(text[loc[0]:]), "\n")
-	inFence := false
-	var fenceChar byte
-	fenceLen := 0
-	fenceBQDepth := 0
-	prevBlank := false
+	parser := dfxBlockParser{inParagraph: true}
 	end := len(lines)
 	for i := 1; i < len(lines); i++ {
-		raw := lines[i]
-		if inFence {
-			bqDepth, afterBQ := dfxStripBlockquoteCount(raw, fenceBQDepth)
-			if bqDepth < fenceBQDepth {
-				// Blockquote ended, closing the fenced block inside it.
-				inFence = false
-				fenceChar = 0
-				fenceLen = 0
-				fenceBQDepth = 0
-				prevBlank = false
-			} else {
-				if dfxIsFenceCloser(strings.TrimLeft(afterBQ, " \t"), fenceChar, fenceLen) {
-					inFence = false
-					fenceChar = 0
-					fenceLen = 0
-					fenceBQDepth = 0
-					prevBlank = false
-				}
-				continue
-			}
-		}
-		bqDepth, afterBQ := dfxStripBlockquoteCount(raw, -1)
-		if ch, n, _, ok := dfxParseFenceOpener(strings.TrimLeft(afterBQ, " \t")); ok {
-			inFence = true
-			fenceChar = ch
-			fenceLen = n
-			fenceBQDepth = bqDepth
-			prevBlank = false
-			continue
-		}
-		if dfxRepricingHeadingLine(raw, prevBlank) {
+		step := parser.step(lines[i])
+		if step.kind == dfxEventProse && step.containerDepth == 0 && dfxRepricingHeadingLine(step.text, step.prevBlank) {
 			end = i
 			break
 		}
-		prevBlank = strings.TrimSpace(raw) == ""
 	}
 	return strings.Join(lines[:end], "\n"), true
 }
@@ -4183,18 +4750,17 @@ func dfxIsShellEnvAssign(word string) bool {
 }
 
 // dfxRepricingStatements splits a Markdown section into fenced code blocks
-// (CommonMark 3+ backticks or tildes, tolerating indentation and blockquote
-// prefixes) and non-fence prose in a single pass, returning shell statements
-// from both fenced commands and inline backtick spans without double-counting.
+// (CommonMark 3+ backticks or tildes, tolerating indentation and stacked
+// container prefixes) and non-fence prose in a single pass, returning shell
+// statements from both fenced commands and inline backtick spans without
+// double-counting.
 func dfxRepricingStatements(section string) []string {
 	var stmts []string
 	var proseBuf strings.Builder
 	lines := strings.Split(dfxNormalizeEOL(section), "\n")
 
+	var parser dfxBlockParser
 	inFence := false
-	var fenceChar byte
-	fenceLen := 0
-	fenceBQDepth := 0
 	fenceLang := ""
 	var fenceLines []string
 
@@ -4208,44 +4774,29 @@ func dfxRepricingStatements(section string) []string {
 			}
 		}
 		inFence = false
-		fenceChar = 0
-		fenceLen = 0
-		fenceBQDepth = 0
 		fenceLang = ""
 		fenceLines = nil
 	}
 
 	for _, rawLine := range lines {
-		if inFence {
-			bqDepth, afterBQ := dfxStripBlockquoteCount(rawLine, fenceBQDepth)
-			if bqDepth < fenceBQDepth {
-				flushFence()
-			} else {
-				trimmed := strings.TrimLeft(afterBQ, " \t")
-				if dfxIsFenceCloser(trimmed, fenceChar, fenceLen) {
-					flushFence()
-					continue
-				}
-				fenceLines = append(fenceLines, trimmed)
-				continue
-			}
+		step := parser.step(rawLine)
+		if step.closedFence && inFence {
+			flushFence()
 		}
-		bqDepth, afterBQ := dfxStripBlockquoteCount(rawLine, -1)
-		if ch, n, rest, ok := dfxParseFenceOpener(strings.TrimLeft(afterBQ, " \t")); ok {
+		switch step.kind {
+		case dfxEventFenceOpen:
 			inFence = true
-			fenceChar = ch
-			fenceLen = n
-			fenceBQDepth = bqDepth
-			fields := strings.Fields(rest)
-			if len(fields) > 0 {
-				fenceLang = fields[0]
-			}
+			fenceLang = step.fenceLang
 			fenceLines = nil
 			proseBuf.WriteByte('\n')
-			continue
+		case dfxEventFenceLine:
+			fenceLines = append(fenceLines, step.text)
+		case dfxEventFenceClose:
+			flushFence()
+		case dfxEventProse, dfxEventBlank:
+			proseBuf.WriteString(step.text)
+			proseBuf.WriteByte('\n')
 		}
-		proseBuf.WriteString(rawLine)
-		proseBuf.WriteByte('\n')
 	}
 	if inFence {
 		flushFence()
@@ -5571,6 +6122,304 @@ func TestDataformRepricingCommandGuards(t *testing.T) {
 				"**Upgrading an existing deployment.**\n" +
 				"`dataform run --tags otel_marts --full-refresh`\n",
 		},
+		{
+			name: "numbered_list_3space_heading_keeps_section_open",
+			md: "**Editing historical pricing rows.** Steps:\n\n" +
+				"1. Reprice\n" +
+				"   ### Example\n" +
+				"   `dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"**Upgrading an existing deployment.**\n",
+		},
+		{
+			name: "bullet_list_2space_heading_keeps_section_open",
+			md: "**Editing historical pricing rows.** Steps:\n\n" +
+				"- Reprice\n" +
+				"  ### Example\n" +
+				"  `dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"**Upgrading an existing deployment.**\n",
+		},
+		{
+			name: "ten_dot_list_4space_heading_keeps_section_open",
+			md: "**Editing historical pricing rows.** Steps:\n\n" +
+				"10. Reprice\n" +
+				"    ### Example\n" +
+				"    `dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"**Upgrading an existing deployment.**\n",
+		},
+		{
+			name: "ten_dot_list_3space_heading_closes_item_and_ends_section",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"10. Reprice\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "unindented_paragraph_after_blank_closes_list_before_3space_heading",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice\n\n" +
+				"Done.\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "blank_line_within_list_keeps_item_alive_for_3space_heading",
+			md: "**Editing historical pricing rows.** Steps:\n\n" +
+				"1. Reprice\n\n" +
+				"   ### Example\n" +
+				"   `dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"**Upgrading an existing deployment.**\n",
+		},
+		{
+			name: "tab_indented_list_heading_keeps_section_open",
+			md: "**Editing historical pricing rows.** Steps:\n\n" +
+				"1.\tReprice\n" +
+				"\t### Example\n" +
+				"\t`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n",
+		},
+		{
+			name: "tab_after_numbered_marker_3space_heading_closes_item_and_ends_section",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1.\tReprice\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "list_unindented_atx_heading_without_blank_ends_section",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice\n" +
+				"### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "compact_numbered_list_blockquote_safe_fence_and_next_section",
+			md: "**Editing historical pricing rows.** Steps:\n\n" +
+				"1. > ```bash\n" +
+				"   > dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z\n" +
+				"   > ```\n" +
+				"   (sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"**Upgrading an existing deployment.**\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "empty_list_item_content_on_next_line_keeps_section_open",
+			md: "**Editing historical pricing rows.** Steps:\n\n" +
+				"1.\n" +
+				"   ### Example\n" +
+				"   `dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n",
+		},
+		{
+			name: "empty_list_item_blank_line_closes_item_and_ends_section",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1.\n\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "empty_list_item_two_blank_lines_closes_item_and_ends_section",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1.\n\n\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "empty_list_item_minimum_indent_boundary_closes_10dot",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"10.\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "empty_list_item_minimum_indent_boundary_closes_1dot",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1.\n" +
+				"  ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "non_one_ordered_marker_does_not_interrupt_paragraph_before_3space_heading",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"Follow step\n" +
+				"3. Example:\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "empty_list_marker_does_not_interrupt_paragraph_before_3space_heading",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"Follow step\n" +
+				"1.\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "container_only_blockquote_line_followed_by_bold_heading_ends_section",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				">\n" +
+				"**Upgrading an existing deployment.**\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "container_only_list_line_followed_by_bold_heading_ends_section",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1.\n" +
+				"**Upgrading an existing deployment.**\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "spaced_thematic_break_closes_list_before_3space_heading",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice\n" +
+				"- - -\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "asterisk_thematic_break_closes_list_before_3space_heading",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice\n" +
+				"* * *\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "container_only_first_list_line_with_blank_keeps_item_open",
+			md: "**Editing historical pricing rows.** Steps:\n\n" +
+				"1. >\n\n" +
+				"   ### Example\n" +
+				"   `dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n",
+		},
+		{
+			name: "star_bullet_list_2space_heading_keeps_section_open",
+			md: "**Editing historical pricing rows.** Steps:\n\n" +
+				"* Reprice\n" +
+				"  ### Example\n" +
+				"  `dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n",
+		},
+		{
+			name: "plus_bullet_list_2space_heading_keeps_section_open",
+			md: "**Editing historical pricing rows.** Steps:\n\n" +
+				"+ Reprice\n" +
+				"  ### Example\n" +
+				"  `dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n",
+		},
+		{
+			name: "initial_paragraph_blocks_immediate_non_one_marker_before_heading",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n" +
+				"3. Example:\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "indented_paragraph_continuation_preserves_paragraph_for_non_one_marker",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"Steps:\n" +
+				"    lazy indented continuation\n" +
+				"2. Example:\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "lt_prose_opens_paragraph_and_blocks_non_one_marker",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"< 3 hours\n" +
+				"3. Example:\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "autolink_prose_opens_paragraph_and_blocks_non_one_marker",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"<https://example.com>\n" +
+				"3. Example:\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "inline_html_prose_opens_paragraph_and_blocks_non_one_marker",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"<em>Note:</em> keep window\n" +
+				"3. Example:\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "kbd_inline_html_opens_paragraph_and_blocks_non_one_marker",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"<kbd>Ctrl</kbd>\n" +
+				"3. Example:\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "type7_html_tag_does_not_interrupt_open_paragraph",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"Details:\n" +
+				"<custom-tag>\n" +
+				"3. Example:\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			name: "type6_html_block_interrupts_lazy_continuation_before_heading",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice\n" +
+				"<div>note</div>\n" +
+				"   ### Next Section\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
 	}
 	for _, tc := range acceptCases {
 		t.Run("accepts_"+tc.name, func(t *testing.T) {
@@ -5942,6 +6791,662 @@ func TestDataformRepricingCommandGuards(t *testing.T) {
 				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
 				"```bash\necho start\n```bash\n# comment\n" +
 				"dataform run --tags otel_marts --full-refresh\n```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "numbered_list_3space_heading_before_quoted_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice\n" +
+				"   ### Example\n" +
+				"   > ```bash\n" +
+				"   > dataform run --tags otel_marts --full-refresh\n" +
+				"   > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "numbered_list_blank_line_3space_heading_before_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice\n\n" +
+				"   ### Example\n" +
+				"   ```bash\n" +
+				"   dataform run --tags otel_marts --full-refresh\n" +
+				"   ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "bullet_list_2space_heading_before_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"- Reprice\n" +
+				"  ### Example\n" +
+				"  ```bash\n" +
+				"  dataform run --tags otel_marts --full-refresh\n" +
+				"  ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "ten_dot_list_4space_heading_before_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"10. Reprice\n" +
+				"    ### Example\n" +
+				"    ```bash\n" +
+				"    dataform run --tags otel_marts --full-refresh\n" +
+				"    ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "five_post_spaces_list_3space_heading_before_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1.     Reprice\n" +
+				"   ### Example\n" +
+				"   ```bash\n" +
+				"   dataform run --tags otel_marts --full-refresh\n" +
+				"   ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "compact_numbered_list_blockquote_fence_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. > ```bash\n" +
+				"   > dataform run --tags otel_marts --full-refresh\n" +
+				"   > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "compact_paren_list_blockquote_fence_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1) > ```bash\n" +
+				"   > dataform run --tags otel_marts --full-refresh\n" +
+				"   > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "compact_bullet_list_blockquote_fence_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"- > ```bash\n" +
+				"  > dataform run --tags otel_marts --full-refresh\n" +
+				"  > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "compact_bullet_nested_blockquote_fence_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"- > > ```bash\n" +
+				"  > > dataform run --tags otel_marts --full-refresh\n" +
+				"  > > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "compact_numbered_bullet_blockquote_fence_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. - > ```bash\n" +
+				"     > dataform run --tags otel_marts --full-refresh\n" +
+				"     > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "compact_numbered_list_blockquote_fence_no_inversion",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. > ```bash\n" +
+				"   > echo ok\n" +
+				"   > ```\n\n" +
+				"Then run `dataform run --tags otel_marts --full-refresh`.\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "compact_blockquote_numbered_list_blockquote_fence_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"> 1. > ```bash\n" +
+				">    > dataform run --tags otel_marts --full-refresh\n" +
+				">    > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "compact_list_blockquote_fence_implicit_close_inline_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. > ```bash\n" +
+				"   > echo safe\n\n" +
+				"Then run `dataform run --tags otel_marts --full-refresh`.\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "tab_continuation_numbered_list_heading_and_quoted_fence",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice\n" +
+				"\t### Example\n" +
+				"\t> ```bash\n" +
+				"\t> dataform run --tags otel_marts --full-refresh\n" +
+				"\t> ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "empty_list_item_blank_line_does_not_invert_fence",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1.\n\n" +
+				"   ```bash\n" +
+				"   echo ok\n" +
+				"```\n\n" +
+				"Then run `dataform run --tags otel_marts --full-refresh`.\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "non_one_ordered_marker_does_not_interrupt_paragraph_or_invert_fence",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"Set vars for Lookback =\n" +
+				"3. Example:\n\n" +
+				"   ```bash\n" +
+				"   echo ok\n" +
+				"```\n\n" +
+				"Then run `dataform run --tags otel_marts --full-refresh`.\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "empty_list_marker_does_not_interrupt_paragraph_or_invert_fence",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"Set vars:\n" +
+				"1.\n" +
+				"   ```bash\n" +
+				"   echo ok\n" +
+				"```\n\n" +
+				"Then run `dataform run --tags otel_marts --full-refresh`.\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "list_paragraph_interrupted_by_unindented_fence",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice with:\n" +
+				"```bash\n" +
+				"dataform run --tags otel_marts --full-refresh\n" +
+				"```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "list_paragraph_interrupted_by_unindented_blockquote_fence",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice with:\n" +
+				"> ```bash\n" +
+				"> dataform run --tags otel_marts --full-refresh\n" +
+				"> ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "blockquote_paragraph_interrupted_by_bullet_fence",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"> Reprice with:\n" +
+				"- ```bash\n" +
+				"  dataform run --tags otel_marts --full-refresh\n" +
+				"  ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "lazy_continuation_keeps_item_open_for_nested_heading",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice with\n" +
+				"lazy continuation text\n" +
+				"   ### Example\n" +
+				"   ```bash\n" +
+				"   dataform run --tags otel_marts --full-refresh\n" +
+				"   ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "implicitly_closed_blockquote_fence_flushed_before_next_fence",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"> ```bash\n" +
+				"> dataform run --tags otel_marts --full-refresh\n\n" +
+				"```bash\n" +
+				"echo ok\n" +
+				"```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "nonempty_item_survives_two_blank_lines",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice\n\n\n" +
+				"   ### Example\n" +
+				"   ```bash\n" +
+				"   dataform run --tags otel_marts --full-refresh\n" +
+				"   ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "tab_after_marker_4space_continuation_heading_and_fence",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1.\tReprice\n" +
+				"    ### Example\n" +
+				"    ```bash\n" +
+				"    dataform run --tags otel_marts --full-refresh\n" +
+				"    ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "nonblank_line_without_quote_closes_compact_list_quote_fence",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. > ```bash\n" +
+				"   > echo safe\n" +
+				"Then run `dataform run --tags otel_marts --full-refresh`.\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "partial_tab_carryover_rejects_4col_nested_sql_fence",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				">\t  > ~~~sql\n" +
+				"> > `dataform run --tags otel_marts --full-refresh`\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "partial_tab_carryover_list_and_blockquote_fence",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice\n" +
+				"\t  > ```bash\n" +
+				"\t  > dataform run --tags otel_marts --full-refresh\n" +
+				"\t  > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "four_space_indented_gt_not_blockquote_fence",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"    > ~~~sql\n" +
+				"Then run `dataform run --tags otel_marts --full-refresh`.\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "multi_digit_ordered_list_blockquote_fence_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"10. > ```bash\n" +
+				"    > dataform run --tags otel_marts --full-refresh\n" +
+				"    > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "star_bullet_blockquote_fence_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"* > ```bash\n" +
+				"  > dataform run --tags otel_marts --full-refresh\n" +
+				"  > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "plus_bullet_blockquote_fence_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"+ > ```bash\n" +
+				"  > dataform run --tags otel_marts --full-refresh\n" +
+				"  > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "container_only_first_list_line_blockquote_fence_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. >\n" +
+				"   > ```bash\n" +
+				"   > dataform run --tags otel_marts --full-refresh\n" +
+				"   > ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "nonblank_dedent_auto_closes_list_fence",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. ```bash\n" +
+				"   echo safe\n" +
+				"Then run `dataform run --tags otel_marts --full-refresh`.\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "unclosed_container_bash_fence_dedents_onto_sql_fence",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. > ```bash\n" +
+				"   > echo ok\n" +
+				"```sql\n" +
+				"SELECT 1;\n" +
+				"```\n\n" +
+				"Then run `dataform run --tags otel_marts --full-refresh`.\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "unclosed_container_sql_fence_dedents_onto_bash_fence",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"> ```sql\n" +
+				"> SELECT 1;\n" +
+				"```bash\n" +
+				"dataform run --tags otel_marts --full-refresh\n" +
+				"```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "empty_first_line_10dot_4space_heading_before_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"10.\n" +
+				"    ### Example\n" +
+				"    ```bash\n" +
+				"    dataform run --tags otel_marts --full-refresh\n" +
+				"    ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "dedent_to_sibling_ordered_item_resets_paragraph_state",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice the rows:\n" +
+				"2. Example:\n" +
+				"   ### Example\n" +
+				"   ```bash\n" +
+				"   dataform run --tags otel_marts --full-refresh\n" +
+				"   ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "bullet_marker_interrupts_active_paragraph",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"Steps:\n" +
+				"- Reprice\n" +
+				"  ### Example\n" +
+				"  ```bash\n" +
+				"  dataform run --tags otel_marts --full-refresh\n" +
+				"  ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "ordered_one_marker_interrupts_active_paragraph",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"Steps:\n" +
+				"1. Reprice\n" +
+				"   ### Example\n" +
+				"   ```bash\n" +
+				"   dataform run --tags otel_marts --full-refresh\n" +
+				"   ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "leading_zero_one_ordered_marker_interrupts_paragraph",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"Steps:\n" +
+				"01. Reprice\n" +
+				"    ### Example\n" +
+				"    ```bash\n" +
+				"    dataform run --tags otel_marts --full-refresh\n" +
+				"    ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "paren_one_ordered_marker_interrupts_paragraph",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"Steps:\n" +
+				"1) Reprice\n" +
+				"   ### Example\n" +
+				"   ```bash\n" +
+				"   dataform run --tags otel_marts --full-refresh\n" +
+				"   ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "blockquote_wrapped_non_one_item_after_paragraph",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"Steps:\n" +
+				"> 2. ```bash\n" +
+				">    dataform run --tags otel_marts --full-refresh\n" +
+				">    ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "continuation_line_marks_empty_item_has_content",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1.\n" +
+				"   Reprice\n\n" +
+				"   ### Example\n" +
+				"   ```bash\n" +
+				"   dataform run --tags otel_marts --full-refresh\n" +
+				"   ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "indented_code_does_not_block_non_one_ordered_list",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"    indented code\n" +
+				"2. Reprice:\n" +
+				"   ### Example\n" +
+				"   ```bash\n" +
+				"   dataform run --tags otel_marts --full-refresh\n" +
+				"   ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "html_comment_block_does_not_block_non_one_ordered_list",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"<!-- note -->\n" +
+				"2. Reprice:\n" +
+				"   ### Example\n" +
+				"   ```bash\n" +
+				"   dataform run --tags otel_marts --full-refresh\n" +
+				"   ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "html_block_does_not_block_non_one_ordered_list",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"<div>note</div>\n" +
+				"2. Reprice:\n" +
+				"   ### Example\n" +
+				"   ```bash\n" +
+				"   dataform run --tags otel_marts --full-refresh\n" +
+				"   ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "type7_html_block_after_blank_does_not_block_non_one_ordered_list",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"<custom-tag />\n" +
+				"2. Reprice:\n" +
+				"   ### Example\n" +
+				"   ```bash\n" +
+				"   dataform run --tags otel_marts --full-refresh\n" +
+				"   ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "inline_html_lazy_continuation_keeps_item_open_for_heading",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Reprice\n" +
+				"<kbd>Ctrl</kbd>\n" +
+				"   ### Example\n" +
+				"   ```bash\n" +
+				"   dataform run --tags otel_marts --full-refresh\n" +
+				"   ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "setext_underline_does_not_block_non_one_ordered_list",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"Details\n" +
+				"===\n" +
+				"2. Reprice:\n" +
+				"   ### Example\n" +
+				"   ```bash\n" +
+				"   dataform run --tags otel_marts --full-refresh\n" +
+				"   ```\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "standalone_equals_setext_opens_paragraph_before_non_one_marker",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"===\n" +
+				"3. Example:\n\n" +
+				"   ```bash\n" +
+				"   echo ok\n" +
+				"```\n\n" +
+				"Then run `dataform run --tags otel_marts --full-refresh`.\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "standalone_dash_setext_opens_paragraph_before_non_one_marker",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"--\n" +
+				"3. Example:\n\n" +
+				"   ```bash\n" +
+				"   echo ok\n" +
+				"```\n\n" +
+				"Then run `dataform run --tags otel_marts --full-refresh`.\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			name: "tab_after_numbered_marker_with_fenced_4space_body",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1.\t```bash\n" +
+				"    dataform run --tags otel_marts --full-refresh\n" +
+				"    ```\n\n" +
 				"**Upgrading an existing deployment.**\n",
 			wantSub: "must not pass --full-refresh",
 		},
