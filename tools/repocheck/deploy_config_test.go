@@ -3419,45 +3419,61 @@ func TestTerraformRetentionMatchesExporter(t *testing.T) {
 
 var terraformViewHeredocRE = regexp.MustCompile(`(?s)query\s*=\s*<<-?EOT\n(.*?)\n\s*EOT`)
 
-var terraformViewReplacer = strings.NewReplacer(
-	"${var.project_id}", "p",
-	"${google_bigquery_dataset.otel.dataset_id}", "d",
-	"${google_bigquery_table.otel_spans.table_id}", "otel_spans",
-	"${google_bigquery_table.otel_logs.table_id}", "otel_logs",
-	"${google_bigquery_table.otel_metrics.table_id}", "otel_metrics",
-	"${google_bigquery_table.otel_spans_dedup.table_id}", "otel_spans_dedup",
-	"${google_bigquery_table.otel_logs_dedup.table_id}", "otel_logs_dedup",
-	"${google_bigquery_table.otel_metrics_dedup.table_id}", "otel_metrics_dedup",
-	"${google_bigquery_table.v_gen_ai_spans.table_id}", "v_gen_ai_spans",
-	"${google_bigquery_table.v_gen_ai_metrics.table_id}", "v_gen_ai_metrics",
-	"${google_bigquery_table.v_mcp_spans.table_id}", "v_mcp_spans",
+const (
+	tfTestProject      = "tf_test_project"
+	tfTestDataset      = "tf_test_dataset"
+	tfTestSpans        = "tf_test_spans"
+	tfTestLogs         = "tf_test_logs"
+	tfTestMetrics      = "tf_test_metrics"
+	tfTestGenAISpans   = "tf_test_v_gen_ai_spans"
+	tfTestGenAIMetrics = "tf_test_v_gen_ai_metrics"
+	tfTestMCPSpans     = "tf_test_v_mcp_spans"
+)
+
+var terraformTableRefSubstitutions = map[string]string{
+	"otel_spans":                tfTestSpans,
+	"otel_logs":                 tfTestLogs,
+	"otel_metrics":              tfTestMetrics,
+	"otel_spans_dedup":          tfTestSpans + "_dedup",
+	"otel_logs_dedup":           tfTestLogs + "_dedup",
+	"otel_metrics_dedup":        tfTestMetrics + "_dedup",
+	schema.GenAISpansViewName:   tfTestGenAISpans,
+	schema.GenAIMetricsViewName: tfTestGenAIMetrics,
+	schema.MCPSpansViewName:     tfTestMCPSpans,
+}
+
+var terraformExporterViewSubstitutions = strings.NewReplacer(
+	"`"+tfTestProject+"."+tfTestDataset+"."+schema.GenAISpansViewName+"`", "`"+tfTestProject+"."+tfTestDataset+"."+tfTestGenAISpans+"`",
+	"`"+tfTestProject+"."+tfTestDataset+"."+schema.GenAIMetricsViewName+"`", "`"+tfTestProject+"."+tfTestDataset+"."+tfTestGenAIMetrics+"`",
+	"`"+tfTestProject+"."+tfTestDataset+"."+schema.MCPSpansViewName+"`", "`"+tfTestProject+"."+tfTestDataset+"."+tfTestMCPSpans+"`",
 )
 
 type terraformViewSpec struct {
 	resource string
+	refs     []string
 	query    string
 	args     []any
 }
 
 var terraformDedupViewSpecs = []terraformViewSpec{
-	{resource: "otel_spans_dedup", query: schema.SpansDedupViewQuery, args: []any{"p", "d", "otel_spans"}},
-	{resource: "otel_logs_dedup", query: schema.LogsDedupViewQuery, args: []any{"p", "d", "otel_logs"}},
-	{resource: "otel_metrics_dedup", query: schema.MetricsDedupViewQuery, args: []any{"p", "d", "otel_metrics"}},
+	{resource: "otel_spans_dedup", refs: []string{"otel_spans"}, query: schema.SpansDedupViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestSpans}},
+	{resource: "otel_logs_dedup", refs: []string{"otel_logs"}, query: schema.LogsDedupViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestLogs}},
+	{resource: "otel_metrics_dedup", refs: []string{"otel_metrics"}, query: schema.MetricsDedupViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestMetrics}},
 }
 
 var terraformCompanionViewSpecs = []terraformViewSpec{
-	{resource: schema.SpansAsAllSpansViewName, query: schema.SpansAsAllSpansViewQuery, args: []any{"p", "d", "otel_spans"}},
-	{resource: schema.LogsAsAllLogsViewName, query: schema.LogsAsAllLogsViewQuery, args: []any{"p", "d", "otel_logs"}},
-	{resource: schema.GenAISpansViewName, query: schema.GenAISpansViewQuery, args: []any{"p", "d", "otel_spans"}},
-	{resource: schema.GenAILogsViewName, query: schema.GenAILogsViewQuery, args: []any{"p", "d", "otel_logs", "otel_spans"}},
-	{resource: schema.GenAIMetricsViewName, query: schema.GenAIMetricsViewQuery, args: []any{"p", "d", "otel_metrics"}},
-	{resource: schema.GenAIMetricExemplarsViewName, query: schema.GenAIMetricExemplarsViewQuery, args: []any{"p", "d", "otel_spans"}},
-	{resource: schema.GenAIModelCostsViewName, query: schema.GenAIModelCostsViewQuery, args: []any{"p", "d"}},
-	{resource: schema.GenAISessionsViewName, query: schema.GenAISessionsViewQuery, args: []any{"p", "d"}},
-	{resource: schema.GenAIToolUsageViewName, query: schema.GenAIToolUsageViewQuery, args: []any{"p", "d"}},
-	{resource: schema.GenAIAgentTrajectoryViewName, query: schema.GenAIAgentTrajectoryViewQuery, args: []any{"p", "d"}},
-	{resource: schema.MCPSpansViewName, query: schema.MCPSpansViewQuery, args: []any{"p", "d", "otel_spans"}},
-	{resource: schema.MCPToolUsageViewName, query: schema.MCPToolUsageViewQuery, args: []any{"p", "d"}},
+	{resource: schema.SpansAsAllSpansViewName, refs: []string{"otel_spans_dedup"}, query: schema.SpansAsAllSpansViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestSpans}},
+	{resource: schema.LogsAsAllLogsViewName, refs: []string{"otel_logs"}, query: schema.LogsAsAllLogsViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestLogs}},
+	{resource: schema.GenAISpansViewName, refs: []string{"otel_spans_dedup"}, query: schema.GenAISpansViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestSpans}},
+	{resource: schema.GenAILogsViewName, refs: []string{"otel_logs_dedup", "otel_spans_dedup"}, query: schema.GenAILogsViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestLogs, tfTestSpans}},
+	{resource: schema.GenAIMetricsViewName, refs: []string{"otel_metrics_dedup"}, query: schema.GenAIMetricsViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestMetrics}},
+	{resource: schema.GenAIMetricExemplarsViewName, refs: []string{schema.GenAIMetricsViewName, "otel_spans_dedup"}, query: schema.GenAIMetricExemplarsViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestSpans}},
+	{resource: schema.GenAIModelCostsViewName, refs: []string{schema.GenAISpansViewName}, query: schema.GenAIModelCostsViewQuery, args: []any{tfTestProject, tfTestDataset}},
+	{resource: schema.GenAISessionsViewName, refs: []string{schema.GenAISpansViewName}, query: schema.GenAISessionsViewQuery, args: []any{tfTestProject, tfTestDataset}},
+	{resource: schema.GenAIToolUsageViewName, refs: []string{schema.GenAISpansViewName}, query: schema.GenAIToolUsageViewQuery, args: []any{tfTestProject, tfTestDataset}},
+	{resource: schema.GenAIAgentTrajectoryViewName, refs: []string{schema.GenAISpansViewName}, query: schema.GenAIAgentTrajectoryViewQuery, args: []any{tfTestProject, tfTestDataset}},
+	{resource: schema.MCPSpansViewName, refs: []string{"otel_spans_dedup"}, query: schema.MCPSpansViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestSpans}},
+	{resource: schema.MCPToolUsageViewName, refs: []string{schema.MCPSpansViewName}, query: schema.MCPToolUsageViewQuery, args: []any{tfTestProject, tfTestDataset}},
 }
 
 func normalizeCompanionViewSQL(sql string) string {
@@ -3474,6 +3490,35 @@ func normalizeCompanionViewSQL(sql string) string {
 	return collapsed
 }
 
+func substituteTerraformQueryRefs(resource, rawQuery string, refs []string) (string, string) {
+	if len(refs) == 0 {
+		return "", fmt.Sprintf("%s has no expected Terraform table references configured", resource)
+	}
+	activeSQL := testsupport.StripSQLComments(rawQuery)
+	pairs := make([]string, 0, 4+2*len(refs))
+	pairs = append(pairs,
+		"${var.project_id}", tfTestProject,
+		"${google_bigquery_dataset.otel.dataset_id}", tfTestDataset,
+	)
+	for _, ref := range refs {
+		sub, ok := terraformTableRefSubstitutions[ref]
+		if !ok {
+			return "", fmt.Sprintf("%s configures unknown Terraform table reference %q", resource, ref)
+		}
+		wantRef := "`${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table." + ref + ".table_id}`"
+		if !strings.Contains(activeSQL, wantRef) {
+			return "", fmt.Sprintf("%s must reference %s directly via Terraform resource interpolation", resource, wantRef)
+		}
+		pairs = append(pairs, "${google_bigquery_table."+ref+".table_id}", sub)
+	}
+	substituted := strings.NewReplacer(pairs...).Replace(rawQuery)
+	if i := strings.Index(substituted, "${"); i >= 0 {
+		return "", fmt.Sprintf("%s contains an unexpected Terraform interpolation near %q",
+			resource, substituted[i:min(len(substituted), i+60)])
+	}
+	return substituted, ""
+}
+
 func terraformViewSQLProblem(mainTF string, tc terraformViewSpec) string {
 	block := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_table" "`+tc.resource+`"`)
 	if block == "" {
@@ -3483,13 +3528,12 @@ func terraformViewSQLProblem(mainTF string, tc terraformViewSpec) string {
 	if m == nil {
 		return fmt.Sprintf("google_bigquery_table.%s has no <<EOT or <<-EOT view query heredoc", tc.resource)
 	}
-	tfQuery := terraformViewReplacer.Replace(m[1])
-	if i := strings.Index(tfQuery, "${"); i >= 0 {
-		return fmt.Sprintf("google_bigquery_table.%s contains an unexpected Terraform interpolation near %q",
-			tc.resource, tfQuery[i:min(len(tfQuery), i+60)])
+	tfQuery, problem := substituteTerraformQueryRefs("google_bigquery_table."+tc.resource, m[1], tc.refs)
+	if problem != "" {
+		return problem
 	}
 	got := normalizeCompanionViewSQL(tfQuery)
-	want := normalizeCompanionViewSQL(fmt.Sprintf(tc.query, tc.args...))
+	want := normalizeCompanionViewSQL(terraformExporterViewSubstitutions.Replace(fmt.Sprintf(tc.query, tc.args...)))
 	if got != want {
 		return fmt.Sprintf("Terraform view %s SQL does not match exporter view SQL:\n--- terraform ---\n%s\n--- exporter ---\n%s",
 			tc.resource, got, want)
@@ -3498,17 +3542,50 @@ func terraformViewSQLProblem(mainTF string, tc terraformViewSpec) string {
 }
 
 func replaceTerraformViewBlock(mainTF, resource, old, repl string) string {
-	header := `resource "google_bigquery_table" "` + resource + `" {`
-	start := strings.Index(mainTF, header)
-	if start < 0 {
+	return testsupport.ReplaceTerraformBlock(mainTF, `resource "google_bigquery_table" "`+resource+`"`, old, repl)
+}
+
+var terraformDedupOrderByRE = regexp.MustCompile(`(?s)(ORDER BY\s+)(.*?)(\s*\)\s*=\s*1)`)
+
+type terraformDedupOrderByMutationCase struct {
+	name     string
+	spec     terraformViewSpec
+	newOrder string
+}
+
+var terraformDedupOrderByMutations = []terraformDedupOrderByMutationCase{
+	{
+		name:     "otel_spans_dedup_order_by_rewrite",
+		spec:     terraformDedupViewSpecs[0],
+		newOrder: "receive_time_unix_nano ASC",
+	},
+	{
+		name:     "otel_logs_dedup_order_by_rewrite",
+		spec:     terraformDedupViewSpecs[1],
+		newOrder: "receive_time ASC",
+	},
+	{
+		name:     "otel_metrics_dedup_order_by_rewrite",
+		spec:     terraformDedupViewSpecs[2],
+		newOrder: "receive_time ASC",
+	},
+}
+
+func mutateTerraformDedupOrderBy(mainTF, resource, newOrder string) string {
+	block := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_table" "`+resource+`"`)
+	if block == "" {
 		return mainTF
 	}
-	endRel := strings.Index(mainTF[start:], "\n}")
-	if endRel < 0 {
+	m := terraformViewHeredocRE.FindStringSubmatch(block)
+	if m == nil {
 		return mainTF
 	}
-	end := start + endRel + 2
-	return mainTF[:start] + strings.Replace(mainTF[start:end], old, repl, 1) + mainTF[end:]
+	loc := terraformDedupOrderByRE.FindStringSubmatchIndex(m[1])
+	if loc == nil {
+		return mainTF
+	}
+	mutatedQuery := m[1][:loc[4]] + newOrder + m[1][loc[5]:]
+	return replaceTerraformViewBlock(mainTF, resource, m[1], mutatedQuery)
 }
 
 // Each dedup and companion view in deploy/terraform/main.tf must match the SQL
@@ -3526,35 +3603,105 @@ func TestTerraformCompanionViewsMatchExporter(t *testing.T) {
 	}
 }
 
-func TestTerraformDedupCompanionViewsRejectOrderByMutations(t *testing.T) {
+func TestTerraformCompanionViewsRejectRefBypassesAndHeredocBraces(t *testing.T) {
 	mainTF := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
+	specByResource := make(map[string]terraformViewSpec)
+	for _, spec := range append(slices.Clone(terraformDedupViewSpecs), terraformCompanionViewSpecs...) {
+		specByResource[spec.resource] = spec
+	}
+
 	for _, tc := range []struct {
 		name     string
-		spec     terraformViewSpec
-		oldOrder string
-		newOrder string
+		resource string
+		old      string
+		repl     string
+		wantSub  string
 	}{
 		{
-			name:     "otel_spans_dedup_order_by_rewrite",
-			spec:     terraformDedupViewSpecs[0],
-			oldOrder: "end_time_unix_nano DESC,\n          receive_time_unix_nano DESC",
-			newOrder: "receive_time_unix_nano ASC",
+			name:     "rejects_literal_otel_logs_in_dedup_view",
+			resource: "otel_logs_dedup",
+			old:      "${google_bigquery_table.otel_logs.table_id}",
+			repl:     "otel_logs",
+			wantSub:  "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs.table_id}`",
 		},
 		{
-			name:     "otel_logs_dedup_order_by_rewrite",
-			spec:     terraformDedupViewSpecs[1],
-			oldOrder: "receive_time_unix_nano DESC,\n          receive_time DESC",
-			newOrder: "receive_time ASC",
+			name:     "rejects_literal_otel_metrics_in_dedup_view",
+			resource: "otel_metrics_dedup",
+			old:      "${google_bigquery_table.otel_metrics.table_id}",
+			repl:     "otel_metrics",
+			wantSub:  "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_metrics.table_id}`",
 		},
 		{
-			name:     "otel_metrics_dedup_order_by_rewrite",
-			spec:     terraformDedupViewSpecs[2],
-			oldOrder: "receive_time_unix_nano DESC",
-			newOrder: "receive_time ASC",
+			name:     "rejects_literal_otel_logs_even_when_comment_mentions_interpolation",
+			resource: schema.LogsAsAllLogsViewName,
+			old:      "FROM `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs.table_id}`",
+			repl:     "-- `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs.table_id}`\n      FROM `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.otel_logs`",
+			wantSub:  "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs.table_id}`",
+		},
+		{
+			name:     "rejects_suffix_built_dedup_ref_on_metrics_companion",
+			resource: schema.GenAIMetricsViewName,
+			old:      "${google_bigquery_table.otel_metrics_dedup.table_id}",
+			repl:     "${google_bigquery_table.otel_metrics.table_id}_dedup",
+			wantSub:  "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_metrics_dedup.table_id}`",
+		},
+		{
+			name:     "rejects_suffix_built_dedup_ref_on_spans_companion",
+			resource: schema.GenAISpansViewName,
+			old:      "${google_bigquery_table.otel_spans_dedup.table_id}",
+			repl:     "${google_bigquery_table.otel_spans.table_id}_dedup",
+			wantSub:  "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_spans_dedup.table_id}`",
+		},
+		{
+			name:     "rejects_literal_companion_view_name",
+			resource: schema.GenAIModelCostsViewName,
+			old:      "${google_bigquery_table.v_gen_ai_spans.table_id}",
+			repl:     "v_gen_ai_spans",
+			wantSub:  "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.v_gen_ai_spans.table_id}`",
+		},
+		{
+			name:     "column_zero_brace_inside_heredoc_does_not_truncate_parity_check",
+			resource: "otel_metrics_dedup",
+			old:      "SELECT *",
+			repl:     "SELECT *\n-- column-0 } inside heredoc\n}\n",
+			wantSub:  "Terraform view otel_metrics_dedup SQL does not match exporter view SQL",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mutated := replaceTerraformViewBlock(mainTF, tc.spec.resource, tc.oldOrder, tc.newOrder)
+			mutated := replaceTerraformViewBlock(mainTF, tc.resource, tc.old, tc.repl)
+			if mutated == mainTF {
+				t.Fatalf("mutation %s did not modify %s block", tc.name, tc.resource)
+			}
+			got := terraformViewSQLProblem(mutated, specByResource[tc.resource])
+			if !strings.Contains(got, tc.wantSub) {
+				t.Fatalf("terraformViewSQLProblem(%s, %q) = %q, want substring %q", tc.name, tc.resource, got, tc.wantSub)
+			}
+		})
+	}
+
+	t.Run("column_zero_brace_inside_heredoc_still_allows_valid_replacement_past_brace", func(t *testing.T) {
+		withBraceComment := replaceTerraformViewBlock(mainTF, "otel_metrics_dedup", "SELECT *", "/*\n}\n*/\n      SELECT *")
+		if withBraceComment == mainTF {
+			t.Fatal("failed to inject column-0 brace comment into otel_metrics_dedup")
+		}
+		// Replacing ORDER BY after the column-0 brace inside the heredoc must still
+		// succeed across both check and mutation helpers.
+		mutated := mutateTerraformDedupOrderBy(withBraceComment, "otel_metrics_dedup", "receive_time ASC")
+		if mutated == withBraceComment {
+			t.Fatal("mutateTerraformDedupOrderBy truncated at column-0 brace inside heredoc")
+		}
+		got := terraformViewSQLProblem(mutated, specByResource["otel_metrics_dedup"])
+		if !strings.Contains(got, "Terraform view otel_metrics_dedup SQL does not match exporter view SQL") {
+			t.Fatalf("got %q, want SQL mismatch after column-0 brace", got)
+		}
+	})
+}
+
+func TestTerraformDedupCompanionViewsRejectOrderByMutations(t *testing.T) {
+	mainTF := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
+	for _, tc := range terraformDedupOrderByMutations {
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := mutateTerraformDedupOrderBy(mainTF, tc.spec.resource, tc.newOrder)
 			if mutated == mainTF {
 				t.Fatalf("mutation %s did not modify %s block", tc.name, tc.spec.resource)
 			}
@@ -3565,6 +3712,21 @@ func TestTerraformDedupCompanionViewsRejectOrderByMutations(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("reformatted_order_by_whitespace_is_still_mutated_and_rejected", func(t *testing.T) {
+		reformatted := mutateTerraformDedupOrderBy(mainTF, "otel_spans_dedup", "end_time_unix_nano DESC, receive_time_unix_nano DESC")
+		if problem := terraformViewSQLProblem(reformatted, terraformDedupViewSpecs[0]); problem != "" {
+			t.Fatalf("harmlessly reformatted ORDER BY unexpectedly failed: %s", problem)
+		}
+		mutated := mutateTerraformDedupOrderBy(reformatted, "otel_spans_dedup", "receive_time_unix_nano ASC")
+		if mutated == reformatted {
+			t.Fatal("mutateTerraformDedupOrderBy failed to mutate reformatted ORDER BY clause")
+		}
+		got := terraformViewSQLProblem(mutated, terraformDedupViewSpecs[0])
+		if !strings.Contains(got, "Terraform view otel_spans_dedup SQL does not match exporter view SQL") {
+			t.Fatalf("got %q, want SQL mismatch", got)
+		}
+	})
 }
 
 // Strict Collector v0.166.0 service.telemetry schema (matching

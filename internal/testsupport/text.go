@@ -43,9 +43,148 @@ func FirstCapture(pattern, text string) string {
 // TerraformBlock returns the body of the top-level Terraform block that header
 // opens (for example `resource "google_bigquery_table" "otel_spans"`), or ""
 // when there is none. Nested blocks are indented, so the block ends at the
-// first closing brace in the first column.
+// first closing brace in the first column outside heredocs and comments.
 func TerraformBlock(text, header string) string {
-	return FirstCapture(`(?s)(?:^|\n)`+regexp.QuoteMeta(header)+` \{\n(.*?)\n\}`, text)
+	_, bodyStart, bodyEnd, _, ok := terraformBlockBounds(text, header)
+	if !ok {
+		return ""
+	}
+	return text[bodyStart:bodyEnd]
+}
+
+// ReplaceTerraformBlock replaces the first occurrence of old with repl inside
+// the top-level Terraform block opened by header. If the block is absent or
+// unclosed, text is returned unchanged.
+func ReplaceTerraformBlock(text, header, old, repl string) string {
+	blockStart, _, _, blockEnd, ok := terraformBlockBounds(text, header)
+	if !ok {
+		return text
+	}
+	return text[:blockStart] + strings.Replace(text[blockStart:blockEnd], old, repl, 1) + text[blockEnd:]
+}
+
+func terraformBlockBounds(text, header string) (blockStart, bodyStart, bodyEnd, blockEnd int, ok bool) {
+	openLine := header + " {"
+	var heredocMarker string
+	inBlockComment := false
+	pos := 0
+	for pos <= len(text) {
+		lineEnd := strings.IndexByte(text[pos:], '\n')
+		var rawLine string
+		var nextPos int
+		if lineEnd < 0 {
+			rawLine = text[pos:]
+			nextPos = len(text) + 1
+		} else {
+			rawLine = text[pos : pos+lineEnd]
+			nextPos = pos + lineEnd + 1
+		}
+		line := strings.TrimSuffix(rawLine, "\r")
+		lineContentEnd := pos + len(line)
+
+		if heredocMarker != "" {
+			if strings.TrimLeft(line, " \t") == heredocMarker {
+				heredocMarker = ""
+			}
+			pos = nextPos
+			continue
+		}
+
+		if !inBlockComment {
+			if !ok {
+				if line == openLine {
+					blockStart = pos
+					bodyStart = min(nextPos, len(text))
+					ok = true
+				}
+			} else if line == "}" || (len(line) > 1 && line[0] == '}' && (line[1] == ' ' || line[1] == '\t' || line[1] == '#')) {
+				bodyEnd = pos
+				if bodyEnd > bodyStart && text[bodyEnd-1] == '\n' {
+					bodyEnd--
+					if bodyEnd > bodyStart && text[bodyEnd-1] == '\r' {
+						bodyEnd--
+					}
+				}
+				return blockStart, bodyStart, bodyEnd, lineContentEnd, true
+			}
+		}
+
+		var marker string
+		var startsHeredoc bool
+		inBlockComment, marker, startsHeredoc = scanTerraformHCLLine(line, inBlockComment)
+		if startsHeredoc {
+			heredocMarker = marker
+		}
+		pos = nextPos
+	}
+	return 0, 0, 0, 0, false
+}
+
+func scanTerraformHCLLine(line string, inBlockComment bool) (nextBlockComment bool, heredocMarker string, hasHeredoc bool) {
+	var code strings.Builder
+	inString := false
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if inBlockComment {
+			if ch == '*' && i+1 < len(line) && line[i+1] == '/' {
+				inBlockComment = false
+				i++
+			}
+			continue
+		}
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inString = true
+			continue
+		}
+		if ch == '#' || (ch == '/' && i+1 < len(line) && line[i+1] == '/') {
+			break
+		}
+		if ch == '/' && i+1 < len(line) && line[i+1] == '*' {
+			inBlockComment = true
+			i++
+			continue
+		}
+		code.WriteByte(ch)
+	}
+	if inBlockComment {
+		return true, "", false
+	}
+	trimmed := strings.TrimRight(code.String(), " \t")
+	idx := strings.LastIndex(trimmed, "<<")
+	if idx < 0 {
+		return false, "", false
+	}
+	if idx > 0 && !strings.ContainsRune(" \t=([,{:>", rune(trimmed[idx-1])) {
+		return false, "", false
+	}
+	rest := strings.TrimPrefix(trimmed[idx+2:], "-")
+	if rest == "" {
+		return false, "", false
+	}
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && (i == 0 || !isDigit) {
+			return false, "", false
+		}
+	}
+	return false, rest, true
 }
 
 // TerraformAttribute returns the expression of the attribute name set in a
