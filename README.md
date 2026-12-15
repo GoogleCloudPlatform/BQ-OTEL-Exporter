@@ -236,7 +236,7 @@ See the [configuration inventory](docs/config-inventory.md) for the full option 
 
 Applied before serialization, these stop pathological payloads from becoming
 unqueryable rows or consuming unbounded memory. A breach rejects only the
-offending record, counted under `rejected_rows{reason}` and optionally written
+offending record, counted under `rejected_rows{reason, signal}` and optionally written
 to `otel_quarantine` when `quarantine.enabled` is `true`.
 
 | Option                      | Default  |

@@ -458,8 +458,8 @@
         "overrides": [
           {
             "matcher": {
-              "id": "byName",
-              "options": "quarantine write failed"
+              "id": "byRegexp",
+              "options": "/^quarantine write failed/"
             },
             "properties": [
               {
@@ -506,8 +506,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(rate({__name__=~\"otelcol_exporter_bigquery_quarantine_failed_rows(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "quarantine write failed",
+          "expr": "sum by (signal, reason) (rate({__name__=~\"otelcol_exporter_bigquery_quarantine_failed_rows(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "quarantine write failed {{signal}} {{reason}}",
           "range": true,
           "refId": "B"
         }
@@ -1002,8 +1002,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (signal) (rate({__name__=~\"otelcol_exporter_bigquery_append_bytes(_bytes)?(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{signal}}",
+          "expr": "sum by (instance, signal) (rate({__name__=~\"otelcol_exporter_bigquery_append_bytes(_bytes)?(_total)?\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} {{signal}}",
           "range": true,
           "refId": "A"
         }

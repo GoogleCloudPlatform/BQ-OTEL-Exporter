@@ -5018,6 +5018,8 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 				for _, dp := range d.DataPoints {
 					checkAttrs(m.Name, dp.Attributes)
 				}
+			default:
+				t.Errorf("metric %s has unhandled metricdata type %T", m.Name, m.Data)
 			}
 		}
 	}

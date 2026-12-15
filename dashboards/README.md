@@ -122,14 +122,14 @@ and **All** matches every instance.
 |:---|:---|
 | `acknowledged_rows` | Acknowledged rows per second, total and by `instance` and `signal` |
 | `rejected_rows` | Rejected rows per second, by `signal` and `reason` |
-| `quarantined_rows`, `quarantine_failed_rows` | Quarantined rows per second, by `signal` and `reason`, and quarantine writes that failed |
+| `quarantined_rows`, `quarantine_failed_rows` | Quarantined rows and quarantine write failures per second, by `signal` and `reason` |
 | `redacted_values` | Redacted values per second, by `signal` and `match_type` |
 | `append_result_wait` | p50, p95 and p99 of the wait for an append result, by `stream_role` |
 | `inflight_requests`, `unresolved_results` | Requests in flight and results not yet resolved, by `instance`, `signal`, and `stream_role` |
 | `backpressure_events` | Events per second, by `signal` and `trigger` (`latency`, `recovery` or `throttle`) |
 | `backpressure_level` | Current level, by `signal` and `table` |
 | `effective_request_bytes` | Current request size limit, by `signal` and `table` |
-| `append_bytes` | Appended bytes per second, by `signal` |
+| `append_bytes` | Appended bytes per second, by `instance` and `signal` |
 | `retries` | Retries per second, by `signal` and `class` |
 | `timeouts_after_dispatch`, `uncertain_ack_replays`, `stream_retirements` | Timeouts and retired streams by `signal` and `stream_role`, and uncertain acknowledgements replayed by `signal` |
 | `offloaded_payloads`, `offloaded_bytes`, `offload_dedup_hits`, `offload_errors` | Offload volume and deduplicated payloads, and offload errors by `signal` and `class` |

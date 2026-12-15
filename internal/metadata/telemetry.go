@@ -189,7 +189,7 @@ func NewTelemetry(mp metric.MeterProvider) (*Telemetry, error) {
 		return nil, fmt.Errorf("creating %s: %w", nameQuarantinedRows, err)
 	}
 	if t.QuarantineFailedRows, err = m.Int64Counter(nameQuarantineFailedRows,
-		metric.WithDescription("Rows targeted for quarantine that could not be written, by reason."),
+		metric.WithDescription("Rows targeted for quarantine that could not be written, by signal and reason."),
 		metric.WithUnit("{row}")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameQuarantineFailedRows, err)
 	}
@@ -352,7 +352,7 @@ func (t *Telemetry) RecordQuarantined(ctx context.Context, signal, reason string
 	))
 }
 
-// RecordQuarantineFailed records quarantine rows that could not be written under a bounded reason.
+// RecordQuarantineFailed records quarantine rows that could not be written under signal and bounded reason labels.
 func (t *Telemetry) RecordQuarantineFailed(ctx context.Context, signal, reason string, n int) {
 	if t == nil || n <= 0 {
 		return
