@@ -7000,13 +7000,14 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 		close(start)
 		assertSnapshot := func(c int64) {
 			t.Helper()
-			if s := w.LastUpdatedSchema(); s == nil {
+			wantLen := int64(iter + 1)
+			if s := w.LastUpdatedSchema(); s == nil || len(s.GetFields()) != 1 || s.GetFields()[0].GetMaxLength() != wantLen {
 				<-done
-				t.Fatalf("iter %d: UpdatedSchemaCount=%d while LastUpdatedSchema()==nil", iter, c)
+				t.Fatalf("iter %d: UpdatedSchemaCount=%d while LastUpdatedSchema()=%v, want 1 field with MaxLength=%d", iter, c, s, wantLen)
 			}
 			if d := w.LastUpdatedDescriptor(); d == nil {
 				<-done
-				t.Fatalf("iter %d: UpdatedSchemaCount=%d while LastUpdatedDescriptor()==nil", iter, c)
+				t.Fatalf("iter %d: UpdatedSchemaCount=%d while LastUpdatedDescriptor()==nil, want non-nil", iter, c)
 			}
 		}
 		deadline := time.Now().Add(5 * time.Second)
@@ -7044,8 +7045,15 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 	}
 	const updates = 64
 	stopReaders := make(chan struct{})
+	var readerSamples atomic.Int64
 	var readerErr atomic.Pointer[string]
 	var readerWG sync.WaitGroup
+	var stopOnce sync.Once
+	stopAllReaders := func() {
+		stopOnce.Do(func() { close(stopReaders) })
+		readerWG.Wait()
+	}
+	defer stopAllReaders()
 	for range 4 {
 		readerWG.Add(1)
 		go func() {
@@ -7072,10 +7080,15 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 				s := w.LastUpdatedSchema()
 				d := w.LastUpdatedDescriptor()
 				reqMin := max(n, c)
-				if s == nil || d == nil || len(s.GetFields()) == 0 || s.GetFields()[0].GetMaxLength() < reqMin {
+				if s == nil || d == nil || len(s.GetFields()) != 1 || s.GetFields()[0].GetMaxLength() < reqMin {
 					msg := fmt.Sprintf("inconsistent snapshot: notif=%d count=%d schema=%v desc=%v", n, c, s, d)
 					readerErr.CompareAndSwap(nil, &msg)
 					return
+				}
+				// Require an in-flight snapshot so
+				// final-version reads do not pass.
+				if s.GetFields()[0].GetMaxLength() < updates {
+					readerSamples.Add(1)
 				}
 			}
 		}()
@@ -7083,17 +7096,46 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 
 	for v := int64(1); v <= updates; v++ {
 		w.observeUpdatedSchema(nil, schemaFor(v))
+		if v%8 == 0 {
+			runtime.Gosched()
+		}
+		// Yield at midpoint so single-core readers sample live updates.
+		if v == updates/2 {
+			deadline := time.Now().Add(5 * time.Second)
+			for spins := 0; readerSamples.Load() == 0 && readerErr.Load() == nil; spins++ {
+				if time.Now().After(deadline) {
+					stopAllReaders()
+					if msg := readerErr.Load(); msg != nil {
+						t.Fatal(*msg)
+					}
+					t.Fatalf("Phase 2 readerSamples = 0, want > 0")
+				}
+				runtime.Gosched()
+				if spins&63 == 63 {
+					time.Sleep(100 * time.Microsecond)
+				}
+			}
+		}
 	}
-	close(stopReaders)
-	readerWG.Wait()
+	stopAllReaders()
 	if msg := readerErr.Load(); msg != nil {
 		t.Fatal(*msg)
 	}
+	if got := readerSamples.Load(); got == 0 {
+		t.Fatalf("Phase 2 readerSamples = %d, want > 0", got)
+	}
 	if got := w.UpdatedSchemaCount(); got != updates {
-		t.Fatalf("UpdatedSchemaCount = %d, want %d", got, updates)
+		t.Fatalf("UpdatedSchemaCount() = %d, want %d", got, updates)
 	}
 	if got := w.UpdatedSchemaNotifications(); got != updates {
-		t.Fatalf("UpdatedSchemaNotifications = %d, want %d", got, updates)
+		t.Fatalf("UpdatedSchemaNotifications() = %d, want %d", got, updates)
+	}
+	s := w.LastUpdatedSchema()
+	if s == nil || len(s.GetFields()) != 1 || s.GetFields()[0].GetMaxLength() != updates {
+		t.Fatalf("LastUpdatedSchema() = %v, want 1 field with MaxLength=%d", s, updates)
+	}
+	if d := w.LastUpdatedDescriptor(); d == nil {
+		t.Fatalf("LastUpdatedDescriptor() = nil, want non-nil")
 	}
 }
 

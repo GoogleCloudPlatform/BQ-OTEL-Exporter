@@ -208,6 +208,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	cfg.StorageClientOptions = storageOpts
 	cfg.WriteClientOptions = writeOpts
+	cfg.OnWarning = func(msg string) {
+		_, _ = fmt.Fprintf(stderr, "bq-otel-backfill: warning: %s\n", msg)
+	}
 	if *progress {
 		cfg.OnObject = func(r backfill.ObjectResult) {
 			status := "done"

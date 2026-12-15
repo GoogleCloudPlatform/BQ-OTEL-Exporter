@@ -171,6 +171,9 @@ func newSignalExporter(
 			MaxQuarantinePayloadBytes: cfg.Quarantine.MaxRawPayloadBytes,
 		},
 	}
+	if err := se.opts.Limits.Validate(); err != nil {
+		se.startErr = errors.Join(se.startErr, fmt.Errorf("validating limits: %w", err))
+	}
 	if cfg.Offload.Enabled {
 		off, err := offload.New(nil, offload.Options{
 			Bucket:         cfg.Offload.Bucket,
@@ -202,7 +205,7 @@ func newSignalExporter(
 			},
 		})
 		if err != nil {
-			se.startErr = fmt.Errorf("building offloader: %w", err)
+			se.startErr = errors.Join(se.startErr, fmt.Errorf("building offloader: %w", err))
 		} else {
 			se.offloader = off
 			se.opts.PayloadOffloader = off
@@ -232,55 +235,45 @@ func newSignalExporter(
 	return se
 }
 
-// warnRedactionFallbackCollisions logs a startup warning when redaction.blocked_keys
-// masks a built-in fallback log identity attribute while the corresponding
-// explicit logs.*_attribute setting is unset. Config.Validate permits this so
-// existing configs redacting attributes such as log.iostream keep working.
+type redactionFallbackWarnState struct {
+	once sync.Once
+}
+
+// warnRedactionFallbackCollisions logs a startup warning once per config when
+// redaction.blocked_keys masks a built-in fallback log identity attribute.
+// Even when logs.insert_id_attribute or logs.log_name_attribute is set,
+// records omitting it still fall through to the built-in fallback keys, so
+// both unset and explicit-attribute configs warn with distinct advice.
 func warnRedactionFallbackCollisions(logger *zap.Logger, cfg *Config, rd *redact.Redactor) {
 	if logger == nil || cfg == nil || rd == nil || !cfg.Redaction.Enabled {
 		return
 	}
-	for _, check := range []struct {
-		column       string
-		configField  string
-		explicitAttr string
-		fallbacks    []string
-	}{
-		{
-			column:       "insert_id",
-			configField:  "logs.insert_id_attribute",
-			explicitAttr: cfg.Logs.InsertIDAttribute,
-			fallbacks:    transform.DefaultInsertIDAttributes(),
-		},
-		{
-			column:       "log_name",
-			configField:  "logs.log_name_attribute",
-			explicitAttr: cfg.Logs.LogNameAttribute,
-			fallbacks:    transform.DefaultLogNameAttributes(),
-		},
-	} {
-		if check.explicitAttr != "" {
-			continue
-		}
-		var matched []string
-		for _, attr := range check.fallbacks {
-			if rd.KeyBlocked(attr) {
-				matched = append(matched, attr)
-			}
-		}
-		if len(matched) == 0 {
-			continue
-		}
-		logger.Warn(
-			fmt.Sprintf(
-				"redaction.blocked_keys matches built-in fallback %s attribute(s) while %s is unset; matching records will have those attributes masked before %s resolution (configure an explicit %s or narrow redaction.blocked_keys)",
-				check.column, check.configField, check.column, check.configField,
-			),
-			zap.String("column", check.column),
-			zap.String("config_field", check.configField),
-			zap.Strings("matched_attributes", matched),
-		)
+	collisions := transform.RedactionFallbackCollisions(
+		rd,
+		cfg.Logs.InsertIDAttribute,
+		cfg.Logs.LogNameAttribute,
+	)
+	if len(collisions) == 0 {
+		return
 	}
+	emit := func() {
+		for _, c := range collisions {
+			fields := []zap.Field{
+				zap.String("column", c.Column),
+				zap.String("config_field", c.ConfigField),
+				zap.Strings("matched_attributes", c.MatchedAttributes),
+			}
+			if c.ExplicitAttribute != "" {
+				fields = append(fields, zap.String("explicit_attribute", c.ExplicitAttribute))
+			}
+			logger.Warn(c.Message(), fields...)
+		}
+	}
+	if cfg.redactionFallbackWarn != nil {
+		cfg.redactionFallbackWarn.once.Do(emit)
+		return
+	}
+	emit()
 }
 
 // signalName returns the bounded self-telemetry signal label for e, falling
