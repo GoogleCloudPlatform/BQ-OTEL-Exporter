@@ -236,25 +236,81 @@ type GCSBlobStore struct {
 	cleanup func()
 }
 
+var newGoogleHTTPClient = googlehttp.NewClient
+
+func hasEndpointScheme(endpoint string) bool {
+	schemeIdx := strings.Index(endpoint, "://")
+	if schemeIdx < 0 {
+		return false
+	}
+	return !strings.ContainsAny(endpoint[:schemeIdx], "/?#")
+}
+
+func redactedScheme(base, parsedScheme string) string {
+	scheme := strings.ToLower(parsedScheme)
+	if scheme == "" || len(scheme) > 16 || strings.Contains(scheme, ".") {
+		return ""
+	}
+	if !strings.HasPrefix(strings.ToLower(base), scheme+"://") {
+		return ""
+	}
+	return scheme
+}
+
 // NewGCSBlobStore creates a GCSBlobStore configured with the provided client
 // options.
 func NewGCSBlobStore(ctx context.Context, opts ...option.ClientOption) (*GCSBlobStore, error) {
 	allOpts := make([]option.ClientOption, 0, len(opts)+1)
 	allOpts = append(allOpts, internaloption.WithDefaultEndpointTemplate(defaultGCSEndpointTemplate))
 	allOpts = append(allOpts, opts...)
-	client, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{gcsReadWriteScope}, allOpts...)
+	client, endpoint, cleanup, err := newGoogleHTTPClient(ctx, []string{gcsReadWriteScope}, allOpts...)
 	if err != nil {
-		return nil, fmt.Errorf("creating GCS HTTP client: %w", err)
+		return nil, fmt.Errorf("creating GCS HTTP client: %w", redactURLError(err))
 	}
-	base := strings.TrimRight(endpoint, "/")
+	base := endpoint
 	if base == "" {
 		base = defaultGCSEndpoint
-	} else if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+	} else if !hasEndpointScheme(base) {
 		base = "https://" + base
+	}
+	// Validate after normalizing scheme-less endpoints so host:port values
+	// like "storage.googleapis.com:443" are not misparsed as a URL scheme.
+	// Omit raw input and *url.Error so credentials or query tokens in
+	// custom endpoints are never echoed in construction errors.
+	parsed, err := url.Parse(base)
+	if err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, errors.New("parsing GCS endpoint: malformed endpoint URL")
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		if cleanup != nil {
+			cleanup()
+		}
+		if scheme := redactedScheme(base, parsed.Scheme); scheme != "" {
+			return nil, fmt.Errorf(
+				"invalid GCS endpoint: unsupported scheme %q (scheme must be http:// or https://)",
+				scheme,
+			)
+		}
+		return nil, errors.New("invalid GCS endpoint: scheme must be http:// or https://")
+	}
+	if parsed.Hostname() == "" {
+		if cleanup != nil {
+			cleanup()
+		}
+		if scheme := redactedScheme(base, parsed.Scheme); scheme != "" {
+			return nil, fmt.Errorf(
+				"invalid GCS endpoint: empty host for scheme %q",
+				scheme,
+			)
+		}
+		return nil, errors.New("invalid GCS endpoint: empty host")
 	}
 	return &GCSBlobStore{
 		client:  client,
-		baseURL: base,
+		baseURL: parsed.String(),
 		cleanup: cleanup,
 	}, nil
 }
@@ -347,6 +403,50 @@ func readAndCloseGCSResponseBody(body io.ReadCloser) ([]byte, bool, error) {
 	return buf, truncated, err
 }
 
+// redactURLError strips *url.Error wrappers (which embed the request URL,
+// including path, query, and userinfo) while preserving underlying causes.
+// Callers should note that non-*url.Error wrappers or underlying causes
+// (such as DNS, dial, or x509 errors) can still carry network details if
+// present in the cause itself, and errors.As(..., &netErr) only matches when
+// the preserved underlying cause implements net.Error.
+func redactURLError(err error) error {
+	for err != nil {
+		var urlErr *url.Error
+		if !errors.As(err, &urlErr) {
+			return err
+		}
+		if multi, ok := err.(interface{ Unwrap() []error }); ok {
+			parts := multi.Unwrap()
+			redacted := make([]error, 0, len(parts))
+			for _, p := range parts {
+				if r := redactURLError(p); r != nil {
+					redacted = append(redacted, r)
+				}
+			}
+			if len(redacted) == 0 {
+				return errors.New("HTTP request failed")
+			}
+			return errors.Join(redacted...)
+		}
+		if urlErr == nil {
+			return errors.New("HTTP request failed")
+		}
+		if single, ok := err.(interface{ Unwrap() error }); ok {
+			next := single.Unwrap()
+			if next == nil {
+				return errors.New("HTTP request failed")
+			}
+			err = next
+			continue
+		}
+		if urlErr.Err == nil {
+			return errors.New("HTTP request failed")
+		}
+		err = urlErr.Err
+	}
+	return nil
+}
+
 // WriteObjectWithMetadata uploads data to gs://bucket/object via the GCS JSON
 // media upload endpoint and returns verified object generation, update
 // timestamp (Unix microseconds), and lowercase-hex MD5 when provided by GCS.
@@ -358,11 +458,11 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 	}
 	uploadURL, err := buildGCSUploadURL(s.baseURL, bucket, object)
 	if err != nil {
-		return ObjectMetadata{}, fmt.Errorf("building GCS upload URL: %w", err)
+		return ObjectMetadata{}, fmt.Errorf("building GCS upload URL: %w", redactURLError(err))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(data))
 	if err != nil {
-		return ObjectMetadata{}, fmt.Errorf("building GCS upload request: %w", err)
+		return ObjectMetadata{}, fmt.Errorf("building GCS upload request: %w", redactURLError(err))
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
@@ -371,7 +471,7 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", err)
+		return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", redactURLError(err))
 	}
 	body, truncated, readErr := readAndCloseGCSResponseBody(resp.Body)
 
@@ -390,7 +490,7 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 		}
 	}
 	if readErr != nil {
-		return ObjectMetadata{}, fmt.Errorf("reading GCS upload response: %w", readErr)
+		return ObjectMetadata{}, fmt.Errorf("reading GCS upload response: %w", redactURLError(readErr))
 	}
 	if truncated {
 		return ObjectMetadata{}, fmt.Errorf("GCS upload response exceeded %d-byte limit", maxGCSResponseBytes)
@@ -404,10 +504,11 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 	if err := json.Unmarshal(body, &meta); err != nil {
 		return ObjectMetadata{}, fmt.Errorf("decoding GCS upload response: %w", err)
 	}
-	if strings.TrimSpace(meta.Generation) == "" {
+	gen := strings.TrimSpace(meta.Generation)
+	if gen == "" {
 		return ObjectMetadata{}, errors.New("decoding GCS upload response: missing generation")
 	}
-	return parseGCSObjectMetadata(meta.Generation, meta.Updated, meta.MD5Hash), nil
+	return parseGCSObjectMetadata(gen, meta.Updated, meta.MD5Hash), nil
 }
 
 func (s *GCSBlobStore) fetchExistingMetadata(
@@ -415,15 +516,15 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 ) (ObjectMetadata, error) {
 	metaURL, err := buildGCSMetadataURL(s.baseURL, bucket, object)
 	if err != nil {
-		return ObjectMetadata{}, fmt.Errorf("building GCS metadata URL: %w", err)
+		return ObjectMetadata{}, fmt.Errorf("building GCS metadata URL: %w", redactURLError(err))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
 	if err != nil {
-		return ObjectMetadata{}, fmt.Errorf("building GCS metadata request: %w", err)
+		return ObjectMetadata{}, fmt.Errorf("building GCS metadata request: %w", redactURLError(err))
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return ObjectMetadata{}, fmt.Errorf("fetching existing GCS object metadata: %w", err)
+		return ObjectMetadata{}, fmt.Errorf("fetching existing GCS object metadata: %w", redactURLError(err))
 	}
 	body, truncated, readErr := readAndCloseGCSResponseBody(resp.Body)
 
@@ -435,7 +536,7 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 		})
 	}
 	if readErr != nil {
-		return ObjectMetadata{}, fmt.Errorf("reading existing GCS object metadata: %w", readErr)
+		return ObjectMetadata{}, fmt.Errorf("reading existing GCS object metadata: %w", redactURLError(readErr))
 	}
 	if truncated {
 		return ObjectMetadata{}, fmt.Errorf("existing GCS object metadata response exceeded %d-byte limit", maxGCSResponseBytes)
@@ -450,7 +551,8 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 	if err := json.Unmarshal(body, &meta); err != nil {
 		return ObjectMetadata{}, fmt.Errorf("decoding existing GCS object metadata: %w", err)
 	}
-	if strings.TrimSpace(meta.Generation) == "" {
+	gen := strings.TrimSpace(meta.Generation)
+	if gen == "" {
 		return ObjectMetadata{}, errors.New("decoding existing GCS object metadata: missing generation")
 	}
 	if meta.Size != "" {
@@ -470,7 +572,7 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 		return ObjectMetadata{}, fmt.Errorf("%w: existing=%q requested=%q",
 			errObjectContentTypeMismatch, meta.ContentType, wantContentType)
 	}
-	parsed := parseGCSObjectMetadata(meta.Generation, meta.Updated, meta.MD5Hash)
+	parsed := parseGCSObjectMetadata(gen, meta.Updated, meta.MD5Hash)
 	if parsed.MD5Hex != "" && wantMD5Hex != "" && parsed.MD5Hex != wantMD5Hex {
 		return ObjectMetadata{}, &ObjectMD5MismatchError{
 			Object:   object,
@@ -482,7 +584,7 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 }
 
 func parseGCSObjectMetadata(generation, updated, md5HashB64 string) ObjectMetadata {
-	out := ObjectMetadata{Version: generation}
+	out := ObjectMetadata{Version: strings.TrimSpace(generation)}
 	if updated != "" {
 		if ts, err := time.Parse(time.RFC3339Nano, updated); err == nil {
 			if micros := ts.UnixMicro(); micros > 0 {

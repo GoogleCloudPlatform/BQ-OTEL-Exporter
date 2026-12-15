@@ -2856,6 +2856,20 @@ func (s *Server) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error 
 			continue
 		}
 		if tableDesc != nil {
+			if verr := validateDescriptorFieldDuplicates(tableDesc, "destination table", make(map[protoreflect.MessageDescriptor]bool)); verr != nil {
+				if err := srv.Send(errorResponse(codes.InvalidArgument, verr.Error(), nil)); err != nil {
+					return nil
+				}
+				continue
+			}
+		}
+		if verr := validateDescriptorFieldDuplicates(streamDesc, "writer", make(map[protoreflect.MessageDescriptor]bool)); verr != nil {
+			if err := srv.Send(errorResponse(codes.InvalidArgument, verr.Error(), nil)); err != nil {
+				return nil
+			}
+			continue
+		}
+		if tableDesc != nil {
 			if verr := validateWriterDescriptor(streamDesc, tableDesc); verr != nil {
 				if err := srv.Send(errorResponse(codes.InvalidArgument, verr.Error(), nil)); err != nil {
 					return nil
@@ -3400,12 +3414,87 @@ func (s *Server) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error 
 	}
 }
 
+// asciiLower returns s with ASCII A-Z lower-cased and all other bytes
+// unchanged, matching BigQuery column name case folding without folding
+// non-ASCII characters (such as U+212A Kelvin sign) onto ASCII letters.
+func asciiLower(s string) string {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; 'A' <= c && c <= 'Z' {
+			b := []byte(s)
+			for j := i; j < len(b); j++ {
+				if c := b[j]; 'A' <= c && c <= 'Z' {
+					b[j] = c + ('a' - 'A')
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
+func indexFieldsByASCIILower(fields protoreflect.FieldDescriptors, role string) (map[string]protoreflect.FieldDescriptor, error) {
+	byName := make(map[string]protoreflect.FieldDescriptor, fields.Len())
+	for i := 0; i < fields.Len(); i++ {
+		f := fields.Get(i)
+		key := asciiLower(string(f.Name()))
+		if prev, dup := byName[key]; dup {
+			return nil, fmt.Errorf("%s field %q duplicates %q (case-insensitive)", role, f.Name(), prev.Name())
+		}
+		byName[key] = f
+	}
+	return byName, nil
+}
+
+func fieldByNameASCIILower(fields protoreflect.FieldDescriptors, name protoreflect.Name) protoreflect.FieldDescriptor {
+	if fd := fields.ByName(name); fd != nil {
+		return fd
+	}
+	want := asciiLower(string(name))
+	for i := 0; i < fields.Len(); i++ {
+		fd := fields.Get(i)
+		if asciiLower(string(fd.Name())) == want {
+			return fd
+		}
+	}
+	return nil
+}
+
+func validateDescriptorFieldDuplicates(desc protoreflect.MessageDescriptor, role string, visited map[protoreflect.MessageDescriptor]bool) error {
+	if desc == nil || visited[desc] {
+		return nil
+	}
+	visited[desc] = true
+	if _, err := indexFieldsByASCIILower(desc.Fields(), role); err != nil {
+		return err
+	}
+	for i := 0; i < desc.Fields().Len(); i++ {
+		f := desc.Fields().Get(i)
+		if f.Message() != nil {
+			if err := validateDescriptorFieldDuplicates(f.Message(), role, visited); err != nil {
+				return fmt.Errorf("%s field %q: %w", role, f.Name(), err)
+			}
+		}
+	}
+	return nil
+}
+
 func validateWriterDescriptor(writerDesc, tableDesc protoreflect.MessageDescriptor) error {
+	tableByName, err := indexFieldsByASCIILower(tableDesc.Fields(), "destination table")
+	if err != nil {
+		return err
+	}
+	writerByName, err := indexFieldsByASCIILower(writerDesc.Fields(), "writer")
+	if err != nil {
+		return err
+	}
 	for i := 0; i < writerDesc.Fields().Len(); i++ {
 		wf := writerDesc.Fields().Get(i)
-		tf := tableDesc.Fields().ByName(wf.Name())
+		tf := tableByName[asciiLower(string(wf.Name()))]
 		if tf == nil {
 			return fmt.Errorf("writer field %q does not exist in destination table schema", wf.Name())
+		}
+		if wf.IsMap() != tf.IsMap() {
+			return fmt.Errorf("writer field %q map=%v does not match destination table map=%v", wf.Name(), wf.IsMap(), tf.IsMap())
 		}
 		if wf.IsList() != tf.IsList() {
 			return fmt.Errorf("writer field %q repeated=%v does not match destination table repeated=%v", wf.Name(), wf.IsList(), tf.IsList())
@@ -3413,7 +3502,7 @@ func validateWriterDescriptor(writerDesc, tableDesc protoreflect.MessageDescript
 		if wf.Kind() != tf.Kind() {
 			return fmt.Errorf("writer field %q kind %v does not match destination table kind %v", wf.Name(), wf.Kind(), tf.Kind())
 		}
-		if wf.Kind() == protoreflect.MessageKind {
+		if wf.Message() != nil {
 			if err := validateWriterDescriptor(wf.Message(), tf.Message()); err != nil {
 				return fmt.Errorf("writer field %q: %w", wf.Name(), err)
 			}
@@ -3421,7 +3510,7 @@ func validateWriterDescriptor(writerDesc, tableDesc protoreflect.MessageDescript
 	}
 	for i := 0; i < tableDesc.Fields().Len(); i++ {
 		tf := tableDesc.Fields().Get(i)
-		if tf.Cardinality() == protoreflect.Required && writerDesc.Fields().ByName(tf.Name()) == nil {
+		if tf.Cardinality() == protoreflect.Required && writerByName[asciiLower(string(tf.Name()))] == nil {
 			return fmt.Errorf("required destination column %q is missing from writer schema", tf.Name())
 		}
 	}
@@ -3437,14 +3526,14 @@ func validateRequiredValues(msg protoreflect.Message, tableDesc protoreflect.Mes
 	for i := 0; i < tableDesc.Fields().Len(); i++ {
 		tf := tableDesc.Fields().Get(i)
 		path := prefix + string(tf.Name())
-		wf := writerFields.ByName(tf.Name())
+		wf := fieldByNameASCIILower(writerFields, tf.Name())
 		if wf == nil || !msg.Has(wf) {
 			if tf.Cardinality() == protoreflect.Required {
 				return fmt.Errorf("required destination column %q has no value", path)
 			}
 			continue
 		}
-		if tf.Kind() != protoreflect.MessageKind {
+		if tf.IsMap() || wf.IsMap() || tf.Message() == nil || wf.Message() == nil {
 			continue
 		}
 		if tf.IsList() {
@@ -3742,6 +3831,50 @@ type sequenceKeyFieldDescriptors struct {
 	traceID          protoreflect.FieldDescriptor
 	spanID           protoreflect.FieldDescriptor
 	insertID         protoreflect.FieldDescriptor
+	badLogField      bool
+	badMetricField   bool
+	badSpanField     bool
+	badMetricDisc    bool
+	badSpanDisc      bool
+}
+
+func isScalarIntField(fd protoreflect.FieldDescriptor) bool {
+	if fd == nil || fd.IsList() || fd.IsMap() {
+		return false
+	}
+	switch fd.Kind() {
+	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind,
+		protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
+		return true
+	default:
+		return false
+	}
+}
+
+func isScalarStringField(fd protoreflect.FieldDescriptor) bool {
+	return fd != nil && !fd.IsList() && !fd.IsMap() && fd.Kind() == protoreflect.StringKind
+}
+
+func lookupScalarIntField(fields protoreflect.FieldDescriptors, name protoreflect.Name) (protoreflect.FieldDescriptor, bool) {
+	fd := fieldByNameASCIILower(fields, name)
+	if fd == nil {
+		return nil, false
+	}
+	if !isScalarIntField(fd) {
+		return nil, true
+	}
+	return fd, false
+}
+
+func lookupScalarStringField(fields protoreflect.FieldDescriptors, name protoreflect.Name) (protoreflect.FieldDescriptor, bool) {
+	fd := fieldByNameASCIILower(fields, name)
+	if fd == nil {
+		return nil, false
+	}
+	if !isScalarStringField(fd) {
+		return nil, true
+	}
+	return fd, false
 }
 
 func lookupSequenceKeyFields(desc protoreflect.MessageDescriptor) sequenceKeyFieldDescriptors {
@@ -3749,42 +3882,58 @@ func lookupSequenceKeyFields(desc protoreflect.MessageDescriptor) sequenceKeyFie
 		return sequenceKeyFieldDescriptors{}
 	}
 	f := desc.Fields()
+	timestamp, badTimestamp := lookupScalarIntField(f, "timestamp")
+	startTime, badStartTime := lookupScalarIntField(f, "start_time")
+	serviceName, badServiceName := lookupScalarStringField(f, "service_name")
+	severityNumber, badSeverityNumber := lookupScalarIntField(f, "severity_number")
+	logName, badLogName := lookupScalarStringField(f, "log_name")
+	spanName, badSpanName := lookupScalarStringField(f, "name")
+	metricName, badMetricName := lookupScalarStringField(f, "metric_name")
+	metricType, badMetricType := lookupScalarStringField(f, "metric_type")
+	pointFingerprint, badPointFingerprint := lookupScalarStringField(f, "point_fingerprint")
+	startTimeNano, badStartTimeNano := lookupScalarIntField(f, "start_time_unix_nano")
+	timeNano, badTimeNano := lookupScalarIntField(f, "time_unix_nano")
+	traceID, badTraceID := lookupScalarStringField(f, "trace_id")
+	spanID, badSpanID := lookupScalarStringField(f, "span_id")
+	insertID, badInsertID := lookupScalarStringField(f, "insert_id")
 	return sequenceKeyFieldDescriptors{
-		timestamp:        f.ByName("timestamp"),
-		startTime:        f.ByName("start_time"),
-		serviceName:      f.ByName("service_name"),
-		severityNumber:   f.ByName("severity_number"),
-		logName:          f.ByName("log_name"),
-		spanName:         f.ByName("name"),
-		metricName:       f.ByName("metric_name"),
-		metricType:       f.ByName("metric_type"),
-		pointFingerprint: f.ByName("point_fingerprint"),
-		startTimeNano:    f.ByName("start_time_unix_nano"),
-		timeNano:         f.ByName("time_unix_nano"),
-		traceID:          f.ByName("trace_id"),
-		spanID:           f.ByName("span_id"),
-		insertID:         f.ByName("insert_id"),
+		timestamp:        timestamp,
+		startTime:        startTime,
+		serviceName:      serviceName,
+		severityNumber:   severityNumber,
+		logName:          logName,
+		spanName:         spanName,
+		metricName:       metricName,
+		metricType:       metricType,
+		pointFingerprint: pointFingerprint,
+		startTimeNano:    startTimeNano,
+		timeNano:         timeNano,
+		traceID:          traceID,
+		spanID:           spanID,
+		insertID:         insertID,
+		badLogField: badTimestamp || badTimeNano || badServiceName || badTraceID ||
+			badSpanID || badSeverityNumber || badLogName || badInsertID,
+		badMetricField: badTimestamp || badTimeNano || badServiceName ||
+			badMetricName || badMetricType || badPointFingerprint,
+		badSpanField: badStartTime || badStartTimeNano || badServiceName ||
+			badTraceID || badSpanID || badSpanName,
+		badMetricDisc: badMetricName || badPointFingerprint,
+		badSpanDisc:   badStartTimeNano,
 	}
 }
 
 func msgString(msg protoreflect.Message, fd protoreflect.FieldDescriptor) string {
-	if fd == nil || fd.Kind() != protoreflect.StringKind || !msg.Has(fd) {
+	if !isScalarStringField(fd) || !msg.Has(fd) {
 		return ""
 	}
 	return msg.Get(fd).String()
 }
 
 func msgInt64(msg protoreflect.Message, fd protoreflect.FieldDescriptor) (int64, bool) {
-	if fd == nil || !msg.Has(fd) {
+	if !isScalarIntField(fd) || !msg.Has(fd) {
 		return 0, false
 	}
-	switch fd.Kind() {
-	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind,
-		protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
-		return msg.Get(fd).Int(), true
-	default:
-		return 0, false
-	}
+	return msg.Get(fd).Int(), true
 }
 
 func parseLowerHexUint64(s string) (uint64, bool) {
@@ -3947,7 +4096,10 @@ func generatedMetricName(step uint64) string {
 }
 
 func isLogRowDescriptor(fds sequenceKeyFieldDescriptors) bool {
-	return fds.metricName == nil &&
+	return !fds.badLogField &&
+		!fds.badMetricDisc &&
+		!fds.badSpanDisc &&
+		fds.metricName == nil &&
 		fds.pointFingerprint == nil &&
 		fds.startTimeNano == nil &&
 		fds.timeNano != nil &&
@@ -4149,7 +4301,7 @@ func extractGeneratedSequenceKey(msg protoreflect.Message, fds sequenceKeyFieldD
 		}
 	}
 
-	if fds.metricName != nil && fds.timeNano != nil && fds.pointFingerprint != nil {
+	if !fds.badMetricField && fds.metricName != nil && fds.timeNano != nil && fds.pointFingerprint != nil {
 		tNano, hasTNano := msgInt64(msg, fds.timeNano)
 		if !hasTNano {
 			return extractedSequenceKey{}
@@ -4188,7 +4340,7 @@ func extractGeneratedSequenceKey(msg protoreflect.Message, fds sequenceKeyFieldD
 		}
 	}
 
-	if !isLogRowDescriptor(fds) && fds.metricName == nil && fds.startTimeNano != nil && fds.traceID != nil && fds.spanID != nil {
+	if !isLogRowDescriptor(fds) && !fds.badSpanField && !fds.badMetricDisc && fds.metricName == nil && fds.startTimeNano != nil && fds.traceID != nil && fds.spanID != nil {
 		treeID, step, ok := parseGeneratedTreeAndStepHex(msgString(msg, fds.traceID), msgString(msg, fds.spanID))
 		if !ok {
 			return extractedSequenceKey{}
@@ -4408,7 +4560,7 @@ func ingestionTimestampFieldNumbers(desc protoreflect.MessageDescriptor) [3]prot
 	fields := desc.Fields()
 	var out [3]protowire.Number
 	for i, name := range [3]protoreflect.Name{"receive_time", "receive_time_unix_nano", "ingest_time"} {
-		if fd := fields.ByName(name); fd != nil {
+		if fd := fieldByNameASCIILower(fields, name); fd != nil {
 			out[i] = fd.Number()
 		}
 	}
@@ -4512,7 +4664,7 @@ func hashCanonicalMessageWithFallback(msg protoreflect.Message, raw []byte, igno
 }
 
 func msgStringPresence(msg protoreflect.Message, fd protoreflect.FieldDescriptor) (string, bool) {
-	if fd == nil || fd.Kind() != protoreflect.StringKind || !msg.Has(fd) {
+	if !isScalarStringField(fd) || !msg.Has(fd) {
 		return "", false
 	}
 	return msg.Get(fd).String(), true
@@ -4644,7 +4796,7 @@ func hashDedupIdentityWithFallback(
 				insertID, hasInsertID,
 			)
 		}
-		if fds.metricName != nil && fds.timeNano != nil && (fds.pointFingerprint != nil || fds.metricType != nil) {
+		if !fds.badMetricField && fds.metricName != nil && fds.timeNano != nil && (fds.pointFingerprint != nil || fds.metricType != nil) {
 			ts, hasTS := msgInt64(msg, fds.timestamp)
 			tNano, hasTNano := msgInt64(msg, fds.timeNano)
 			svc, hasSvc := msgStringPresence(msg, fds.serviceName)
@@ -4660,7 +4812,7 @@ func hashDedupIdentityWithFallback(
 				fp, hasFP,
 			)
 		}
-		if !isLogRowDescriptor(fds) && fds.metricName == nil && fds.startTimeNano != nil && fds.traceID != nil && fds.spanID != nil {
+		if !isLogRowDescriptor(fds) && !fds.badSpanField && !fds.badMetricDisc && fds.metricName == nil && fds.startTimeNano != nil && fds.traceID != nil && fds.spanID != nil {
 			st, hasST := msgInt64(msg, fds.startTime)
 			stNano, hasSTNano := msgInt64(msg, fds.startTimeNano)
 			svc, hasSvc := msgStringPresence(msg, fds.serviceName)
@@ -4965,9 +5117,30 @@ func messageToMap(msg protoreflect.Message) map[string]any {
 	out := make(map[string]any)
 	msg.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
 		name := string(fd.Name())
+		if fd.IsMap() {
+			pm := v.Map()
+			keyFD := fd.MapKey()
+			valFD := fd.MapValue()
+			if keyFD.Kind() == protoreflect.StringKind {
+				m := make(map[string]any, pm.Len())
+				pm.Range(func(mk protoreflect.MapKey, mv protoreflect.Value) bool {
+					m[mk.String()] = mapValueToGo(valFD, mv)
+					return true
+				})
+				out[name] = m
+			} else {
+				m := make(map[any]any, pm.Len())
+				pm.Range(func(mk protoreflect.MapKey, mv protoreflect.Value) bool {
+					m[mapScalarToGo(keyFD, mk.Value())] = mapValueToGo(valFD, mv)
+					return true
+				})
+				out[name] = m
+			}
+			return true
+		}
 		if fd.IsList() {
 			list := v.List()
-			if fd.Kind() == protoreflect.MessageKind {
+			if fd.Message() != nil {
 				items := make([]map[string]any, list.Len())
 				for i := 0; i < list.Len(); i++ {
 					items[i] = messageToMap(list.Get(i).Message())
@@ -4982,7 +5155,7 @@ func messageToMap(msg protoreflect.Message) map[string]any {
 			}
 			return true
 		}
-		if fd.Kind() == protoreflect.MessageKind {
+		if fd.Message() != nil {
 			out[name] = messageToMap(v.Message())
 			return true
 		}
@@ -4990,6 +5163,25 @@ func messageToMap(msg protoreflect.Message) map[string]any {
 		return true
 	})
 	return out
+}
+
+func mapValueToGo(valFD protoreflect.FieldDescriptor, v protoreflect.Value) any {
+	if valFD.Message() != nil {
+		return messageToMap(v.Message())
+	}
+	return mapScalarToGo(valFD, v)
+}
+
+// mapScalarToGo preserves unsigned 64-bit protobuf map keys and values as
+// uint64 so entries above math.MaxInt64 do not wrap negative, while keeping
+// non-map BigQuery INT64 column decoding on int64 via scalarToGo.
+func mapScalarToGo(fd protoreflect.FieldDescriptor, v protoreflect.Value) any {
+	switch fd.Kind() {
+	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		return v.Uint()
+	default:
+		return scalarToGo(fd, v)
+	}
 }
 
 func scalarToGo(fd protoreflect.FieldDescriptor, v protoreflect.Value) any {
@@ -5023,26 +5215,54 @@ func StartTimeHour(row map[string]any) (time.Time, bool) {
 	return time.UnixMicro(us).UTC().Truncate(time.Hour), true
 }
 
+func cloneValue(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		return cloneMap(tv)
+	case map[any]any:
+		if tv == nil {
+			return tv
+		}
+		cp := make(map[any]any, len(tv))
+		for k, val := range tv {
+			cp[k] = cloneValue(val)
+		}
+		return cp
+	case []map[string]any:
+		if tv == nil {
+			return tv
+		}
+		cp := make([]map[string]any, len(tv))
+		for i, elem := range tv {
+			cp[i] = cloneMap(elem)
+		}
+		return cp
+	case []any:
+		if tv == nil {
+			return tv
+		}
+		cp := make([]any, len(tv))
+		for i, elem := range tv {
+			cp[i] = cloneValue(elem)
+		}
+		return cp
+	case []byte:
+		if tv == nil {
+			return tv
+		}
+		return append([]byte(nil), tv...)
+	default:
+		return v
+	}
+}
+
 func cloneMap(in map[string]any) map[string]any {
 	if in == nil {
 		return nil
 	}
 	out := make(map[string]any, len(in))
 	for k, v := range in {
-		switch tv := v.(type) {
-		case map[string]any:
-			out[k] = cloneMap(tv)
-		case []map[string]any:
-			cp := make([]map[string]any, len(tv))
-			for i, elem := range tv {
-				cp[i] = cloneMap(elem)
-			}
-			out[k] = cp
-		case []byte:
-			out[k] = append([]byte(nil), tv...)
-		default:
-			out[k] = v
-		}
+		out[k] = cloneValue(v)
 	}
 	return out
 }
@@ -5187,6 +5407,13 @@ func (s *Server) handleREST(w http.ResponseWriter, r *http.Request) {
 			writeRESTError(w, http.StatusConflict, "Already Exists: Table "+dsKey+"."+tableID)
 			return
 		}
+		if tbl.Schema != nil {
+			if err := validateRESTFieldDuplicates(tbl.Schema.Fields); err != nil {
+				s.mu.Unlock()
+				writeRESTError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
 		tbl.TableReference = &bigqueryapi.TableReference{
 			ProjectId: project,
 			DatasetId: datasetID,
@@ -5270,6 +5497,10 @@ func (s *Server) handleREST(w http.ResponseWriter, r *http.Request) {
 						writeRESTError(w, http.StatusBadRequest, err.Error())
 						return
 					}
+				} else if err := validateRESTFieldDuplicates(patch.Schema.Fields); err != nil {
+					s.mu.Unlock()
+					writeRESTError(w, http.StatusBadRequest, err.Error())
+					return
 				}
 				// The schema is stored exactly as sent, policy tags included.
 				// The fake keeps no tag that a request leaves out, so a test
@@ -5312,17 +5543,23 @@ func (s *Server) handleREST(w http.ResponseWriter, r *http.Request) {
 func validateRESTSchemaUpdate(existing, next []*bigqueryapi.TableFieldSchema) error {
 	nextByName := make(map[string]*bigqueryapi.TableFieldSchema, len(next))
 	for _, f := range next {
-		if f != nil {
-			nextByName[f.Name] = f
+		if f == nil {
+			continue
 		}
+		key := asciiLower(f.Name)
+		if prev, dup := nextByName[key]; dup {
+			return fmt.Errorf("duplicate column %q (case-insensitive collision with %q)", f.Name, prev.Name)
+		}
+		nextByName[key] = f
 	}
 	existingNames := make(map[string]bool, len(existing))
 	for _, oldF := range existing {
 		if oldF == nil {
 			continue
 		}
-		existingNames[oldF.Name] = true
-		newF, ok := nextByName[oldF.Name]
+		key := asciiLower(oldF.Name)
+		existingNames[key] = true
+		newF, ok := nextByName[key]
 		if !ok {
 			return fmt.Errorf("cannot remove existing column %q", oldF.Name)
 		}
@@ -5331,11 +5568,32 @@ func validateRESTSchemaUpdate(existing, next []*bigqueryapi.TableFieldSchema) er
 		}
 	}
 	for _, newF := range next {
-		if newF == nil || existingNames[newF.Name] {
+		if newF == nil || existingNames[asciiLower(newF.Name)] {
 			continue
 		}
 		if err := rejectNewRequiredFields(newF); err != nil {
 			return err
+		}
+		if err := validateRESTFieldDuplicates(newF.Fields); err != nil {
+			return fmt.Errorf("column %q: %w", newF.Name, err)
+		}
+	}
+	return nil
+}
+
+func validateRESTFieldDuplicates(fields []*bigqueryapi.TableFieldSchema) error {
+	seen := make(map[string]string, len(fields))
+	for _, f := range fields {
+		if f == nil {
+			continue
+		}
+		key := asciiLower(f.Name)
+		if prev, dup := seen[key]; dup {
+			return fmt.Errorf("duplicate column %q (case-insensitive collision with %q)", f.Name, prev)
+		}
+		seen[key] = f.Name
+		if err := validateRESTFieldDuplicates(f.Fields); err != nil {
+			return fmt.Errorf("column %q: %w", f.Name, err)
 		}
 	}
 	return nil

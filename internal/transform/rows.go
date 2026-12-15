@@ -417,15 +417,90 @@ var (
 )
 
 // DefaultLogNameAttributes returns the well-known log record attribute keys
-// consulted, in order, for log_name when logs.log_name_attribute is unset.
+// consulted, in order, for log_name when logs.log_name_attribute is unset or
+// absent on a record.
 func DefaultLogNameAttributes() []string {
 	return slices.Clone(logNameAttrs)
 }
 
 // DefaultInsertIDAttributes returns the well-known log record attribute keys
-// consulted, in order, for insert_id when logs.insert_id_attribute is unset.
+// consulted, in order, for insert_id when logs.insert_id_attribute is unset or
+// absent on a record.
 func DefaultInsertIDAttributes() []string {
 	return slices.Clone(insertIDAttrs)
+}
+
+// RedactionFallbackCollision describes a built-in fallback log identity
+// attribute set that overlaps with a Redactor's blocked keys.
+type RedactionFallbackCollision struct {
+	Column            string
+	ConfigField       string
+	ExplicitAttribute string
+	MatchedAttributes []string
+}
+
+// Message returns a startup warning describing the fallback collision and
+// qualifying explicit-attribute mitigation.
+func (c RedactionFallbackCollision) Message() string {
+	if c.ExplicitAttribute == "" {
+		return fmt.Sprintf(
+			"redaction.blocked_keys matches built-in fallback %s attribute(s) while %s is unset; matching records will have those attributes masked before %s resolution (configure an explicit %s populated on every record or narrow redaction.blocked_keys)",
+			c.Column, c.ConfigField, c.Column, c.ConfigField,
+		)
+	}
+	return fmt.Sprintf(
+		"redaction.blocked_keys matches built-in fallback %s attribute(s); records that omit %s (%q) will fall back to those attributes and have them masked before %s resolution (ensure every record carries %s or narrow redaction.blocked_keys)",
+		c.Column, c.ConfigField, c.ExplicitAttribute, c.Column, c.ConfigField,
+	)
+}
+
+// RedactionFallbackCollisions reports built-in fallback log identity
+// attribute sets whose keys are matched by rd.
+func RedactionFallbackCollisions(
+	rd *redact.Redactor,
+	insertIDAttr, logNameAttr string,
+) []RedactionFallbackCollision {
+	if rd == nil {
+		return nil
+	}
+	checks := []struct {
+		column       string
+		configField  string
+		explicitAttr string
+		fallbacks    []string
+	}{
+		{
+			column:       "insert_id",
+			configField:  "logs.insert_id_attribute",
+			explicitAttr: insertIDAttr,
+			fallbacks:    insertIDAttrs,
+		},
+		{
+			column:       "log_name",
+			configField:  "logs.log_name_attribute",
+			explicitAttr: logNameAttr,
+			fallbacks:    logNameAttrs,
+		},
+	}
+	var out []RedactionFallbackCollision
+	for _, check := range checks {
+		var matched []string
+		for _, attr := range check.fallbacks {
+			if rd.KeyBlocked(attr) {
+				matched = append(matched, attr)
+			}
+		}
+		if len(matched) == 0 {
+			continue
+		}
+		out = append(out, RedactionFallbackCollision{
+			Column:            check.column,
+			ConfigField:       check.configField,
+			ExplicitAttribute: check.explicitAttr,
+			MatchedAttributes: matched,
+		})
+	}
+	return out
 }
 
 // SpanRows converts a traces batch into rows, dropping records that violate
@@ -709,15 +784,6 @@ func checkSpanMode(span ptrace.Span, resource pcommon.Resource, scope pcommon.In
 	if bad := l.checkMapMode(span.Attributes(), "attributes", checkValueBytes); bad != nil {
 		return bad
 	}
-	// Top-level span strings are never offloaded, so enforce MaxValueBytes
-	// in both pre-offload and post-offload checks to avoid uploading payloads
-	// for spans that will still be rejected.
-	if bad := l.checkStringBytes(span.Name(), "name"); bad != nil {
-		return bad
-	}
-	if bad := l.checkStringBytes(span.Status().Message(), "status.message"); bad != nil {
-		return bad
-	}
 	if n := span.Events().Len(); n > l.MaxEventCount {
 		return &Violation{ReasonEventCount, "events", l.MaxEventCount, n}
 	}
@@ -730,15 +796,27 @@ func checkSpanMode(span ptrace.Span, resource pcommon.Resource, scope pcommon.In
 		if overflowsInt64(e.Timestamp()) {
 			return &Violation{Reason: ReasonTimestampOverflow, FieldPath: "events.time_unix_nano"}
 		}
-		if bad := l.checkStringBytes(e.Name(), "events.name"); bad != nil {
-			return bad
-		}
 		if bad := l.checkMapMode(e.Attributes(), "events.attributes", checkValueBytes); bad != nil {
 			return bad
 		}
 	}
 	for _, lk := range span.Links().All() {
 		if bad := l.checkMapMode(lk.Attributes(), "links.attributes", checkValueBytes); bad != nil {
+			return bad
+		}
+	}
+	// Top-level span and event strings are never offloaded, so enforce
+	// MaxValueBytes in both pre-offload and post-offload checks after
+	// structural checks to avoid uploading payloads while preserving
+	// structural rejection reasons.
+	if bad := l.checkStringBytes(span.Name(), "name"); bad != nil {
+		return bad
+	}
+	if bad := l.checkStringBytes(span.Status().Message(), "status.message"); bad != nil {
+		return bad
+	}
+	for _, e := range span.Events().All() {
+		if bad := l.checkStringBytes(e.Name(), "events.name"); bad != nil {
 			return bad
 		}
 	}

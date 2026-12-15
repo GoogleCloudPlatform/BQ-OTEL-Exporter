@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"reflect"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -6999,13 +7000,14 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 		close(start)
 		assertSnapshot := func(c int64) {
 			t.Helper()
-			if s := w.LastUpdatedSchema(); s == nil {
+			wantLen := int64(iter + 1)
+			if s := w.LastUpdatedSchema(); s == nil || len(s.GetFields()) != 1 || s.GetFields()[0].GetMaxLength() != wantLen {
 				<-done
-				t.Fatalf("iter %d: UpdatedSchemaCount=%d while LastUpdatedSchema()==nil", iter, c)
+				t.Fatalf("iter %d: UpdatedSchemaCount=%d while LastUpdatedSchema()=%v, want 1 field with MaxLength=%d", iter, c, s, wantLen)
 			}
 			if d := w.LastUpdatedDescriptor(); d == nil {
 				<-done
-				t.Fatalf("iter %d: UpdatedSchemaCount=%d while LastUpdatedDescriptor()==nil", iter, c)
+				t.Fatalf("iter %d: UpdatedSchemaCount=%d while LastUpdatedDescriptor()==nil, want non-nil", iter, c)
 			}
 		}
 		deadline := time.Now().Add(5 * time.Second)
@@ -7024,6 +7026,9 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 				}
 				t.Fatalf("iter %d: observer finished without publishing positive UpdatedSchemaCount (got %d)", iter, c)
 			default:
+				if spins&63 == 63 {
+					runtime.Gosched()
+				}
 			}
 			if spins&1023 == 0 && time.Now().After(deadline) {
 				t.Fatalf("iter %d: timed out waiting for positive UpdatedSchemaCount", iter)
@@ -7040,17 +7045,27 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 	}
 	const updates = 64
 	stopReaders := make(chan struct{})
+	var readerSamples atomic.Int64
 	var readerErr atomic.Pointer[string]
 	var readerWG sync.WaitGroup
+	var stopOnce sync.Once
+	stopAllReaders := func() {
+		stopOnce.Do(func() { close(stopReaders) })
+		readerWG.Wait()
+	}
+	defer stopAllReaders()
 	for range 4 {
 		readerWG.Add(1)
 		go func() {
 			defer readerWG.Done()
-			for {
+			for spins := 0; ; spins++ {
 				select {
 				case <-stopReaders:
 					return
 				default:
+					if spins&63 == 63 {
+						runtime.Gosched()
+					}
 				}
 				n := w.UpdatedSchemaNotifications()
 				c := w.UpdatedSchemaCount()
@@ -7065,10 +7080,15 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 				s := w.LastUpdatedSchema()
 				d := w.LastUpdatedDescriptor()
 				reqMin := max(n, c)
-				if s == nil || d == nil || len(s.GetFields()) == 0 || s.GetFields()[0].GetMaxLength() < reqMin {
+				if s == nil || d == nil || len(s.GetFields()) != 1 || s.GetFields()[0].GetMaxLength() < reqMin {
 					msg := fmt.Sprintf("inconsistent snapshot: notif=%d count=%d schema=%v desc=%v", n, c, s, d)
 					readerErr.CompareAndSwap(nil, &msg)
 					return
+				}
+				// Require an in-flight snapshot so
+				// final-version reads do not pass.
+				if s.GetFields()[0].GetMaxLength() < updates {
+					readerSamples.Add(1)
 				}
 			}
 		}()
@@ -7076,17 +7096,46 @@ func TestWriterUpdatedSchemaCountAndSnapshotMoveAtomically(t *testing.T) {
 
 	for v := int64(1); v <= updates; v++ {
 		w.observeUpdatedSchema(nil, schemaFor(v))
+		if v%8 == 0 {
+			runtime.Gosched()
+		}
+		// Yield at midpoint so single-core readers sample live updates.
+		if v == updates/2 {
+			deadline := time.Now().Add(5 * time.Second)
+			for spins := 0; readerSamples.Load() == 0 && readerErr.Load() == nil; spins++ {
+				if time.Now().After(deadline) {
+					stopAllReaders()
+					if msg := readerErr.Load(); msg != nil {
+						t.Fatal(*msg)
+					}
+					t.Fatalf("Phase 2 readerSamples = 0, want > 0")
+				}
+				runtime.Gosched()
+				if spins&63 == 63 {
+					time.Sleep(100 * time.Microsecond)
+				}
+			}
+		}
 	}
-	close(stopReaders)
-	readerWG.Wait()
+	stopAllReaders()
 	if msg := readerErr.Load(); msg != nil {
 		t.Fatal(*msg)
 	}
+	if got := readerSamples.Load(); got == 0 {
+		t.Fatalf("Phase 2 readerSamples = %d, want > 0", got)
+	}
 	if got := w.UpdatedSchemaCount(); got != updates {
-		t.Fatalf("UpdatedSchemaCount = %d, want %d", got, updates)
+		t.Fatalf("UpdatedSchemaCount() = %d, want %d", got, updates)
 	}
 	if got := w.UpdatedSchemaNotifications(); got != updates {
-		t.Fatalf("UpdatedSchemaNotifications = %d, want %d", got, updates)
+		t.Fatalf("UpdatedSchemaNotifications() = %d, want %d", got, updates)
+	}
+	s := w.LastUpdatedSchema()
+	if s == nil || len(s.GetFields()) != 1 || s.GetFields()[0].GetMaxLength() != updates {
+		t.Fatalf("LastUpdatedSchema() = %v, want 1 field with MaxLength=%d", s, updates)
+	}
+	if d := w.LastUpdatedDescriptor(); d == nil {
+		t.Fatalf("LastUpdatedDescriptor() = nil, want non-nil")
 	}
 }
 
@@ -7774,32 +7823,113 @@ func (e firstMsgMultiErr) Error() string {
 
 func (e firstMsgMultiErr) Unwrap() []error { return e.errs }
 
+type detachTextMultiErr struct {
+	errs []error
+}
+
+func (e *detachTextMultiErr) Error() string { return errMsgWriterNotAttached }
+
+func (e *detachTextMultiErr) Unwrap() []error { return e.errs }
+
+type customIsErr struct {
+	target error
+	inner  error
+}
+
+func (e *customIsErr) Error() string { return "custom close error" }
+
+func (e *customIsErr) Is(target error) bool { return target == e.target }
+
+func (e *customIsErr) Unwrap() error { return e.inner }
+
+type multiAndIsErr struct {
+	errs []error
+}
+
+func (e *multiAndIsErr) Error() string { return "multi and is" }
+
+func (e *multiAndIsErr) Unwrap() []error { return e.errs }
+
+func (e *multiAndIsErr) Is(error) bool { return true }
+
+type cyclicErr struct {
+	next error
+}
+
+func (e *cyclicErr) Error() string { return errMsgWriterNotAttached }
+
+func (e *cyclicErr) Unwrap() error { return e.next }
+
 func TestNormalizeStreamCloseError(t *testing.T) {
 	otherErr := errors.New("transport reset")
 	detachErr := errors.New("writer not currently attached")
+	emptyMulti := &detachTextMultiErr{}
+	allNilMulti := &detachTextMultiErr{errs: []error{nil, nil}}
+	cyclic := &cyclicErr{}
+	cyclic.next = cyclic
+	customEOF := &customIsErr{target: io.EOF, inner: errors.New("underlying detail")}
+	customCanceled := &customIsErr{target: context.Canceled, inner: errors.New("underlying detail")}
+	customMissOverEOF := &customIsErr{target: otherErr, inner: io.EOF}
+	customEOFOverJoin := &customIsErr{target: io.EOF, inner: errors.Join(io.EOF, otherErr)}
+	customMissOverJoin := &customIsErr{target: errors.New("unrelated"), inner: errors.Join(io.EOF, otherErr)}
+	multiAndIs := &multiAndIsErr{errs: []error{io.EOF, otherErr}}
+
 	for _, tc := range []struct {
 		name    string
 		in      error
 		wantErr error
+		bounded bool
 	}{
 		{name: "nil", in: nil, wantErr: nil},
 		{name: "eof", in: io.EOF, wantErr: nil},
 		{name: "wrapped_eof", in: fmt.Errorf("stream closed: %w", io.EOF), wantErr: nil},
 		{name: "canceled", in: context.Canceled, wantErr: nil},
+		{name: "custom_is_eof_with_inner", in: fmt.Errorf("wrap: %w", customEOF), wantErr: nil},
+		{name: "custom_is_canceled_with_inner", in: fmt.Errorf("wrap: %w", customCanceled), wantErr: nil},
+		{name: "custom_is_canceled", in: &customIsErr{target: context.Canceled}, wantErr: nil},
+		{name: "custom_is_miss_over_expected_leaf_returns_nil", in: customMissOverEOF, wantErr: nil},
+		{name: "custom_is_eof_over_join_returns_nil", in: customEOFOverJoin, wantErr: nil},
+		{name: "wrapped_custom_is_eof_over_join_returns_nil", in: fmt.Errorf("close: %w", customEOFOverJoin), wantErr: nil},
+		{name: "wrapped_custom_is_miss_over_join_preserves_other_error", in: fmt.Errorf("close: %w", customMissOverJoin), wantErr: otherErr},
+		{name: "multi_and_custom_is_preserves_other_error", in: multiAndIs, wantErr: otherErr},
 		{name: "simplex_already_detached", in: detachErr, wantErr: nil},
 		{name: "wrapped_simplex_already_detached", in: fmt.Errorf("detach: %w", detachErr), wantErr: nil},
 		{name: "multi_wrapped_simplex_already_detached", in: fmt.Errorf("outer: %w", fmt.Errorf("detach: %w", detachErr)), wantErr: nil},
 		{name: "joined_wrapped_detach_with_nil", in: errors.Join(fmt.Errorf("detach: %w", detachErr), nil), wantErr: nil},
+		{name: "joined_all_expected_sentinels", in: errors.Join(detachErr, io.EOF, context.Canceled), wantErr: nil},
 		{name: "first_msg_multi_only_detach", in: firstMsgMultiErr{errs: []error{fmt.Errorf("detach: %w", detachErr)}}, wantErr: nil},
+		{name: "first_msg_multi_detach_with_nil", in: firstMsgMultiErr{errs: []error{detachErr, nil}}, wantErr: nil},
 		{name: "first_msg_multi_with_other_error_preserved", in: firstMsgMultiErr{errs: []error{detachErr, otherErr}}, wantErr: otherErr},
+		{name: "wrapped_first_msg_multi_with_other_error_preserved", in: fmt.Errorf("%w", firstMsgMultiErr{errs: []error{detachErr, otherErr}}), wantErr: otherErr},
 		{name: "multi_wrap_fmt_with_other_error_preserved", in: fmt.Errorf("wrap: %w: %w", detachErr, otherErr), wantErr: otherErr},
 		{name: "joined_detach_with_other_error_preserved", in: errors.Join(detachErr, otherErr), wantErr: otherErr},
+		{name: "joined_detach_eof_with_other_error_preserved", in: errors.Join(detachErr, io.EOF, otherErr), wantErr: otherErr},
+		{name: "joined_detach_canceled_with_other_error_preserved", in: errors.Join(detachErr, context.Canceled, otherErr), wantErr: otherErr},
 		{name: "wrapped_joined_detach_with_other_error_preserved", in: fmt.Errorf("close: %w", errors.Join(detachErr, otherErr)), wantErr: otherErr},
+		{name: "wrapped_joined_eof_with_other_error_preserved", in: fmt.Errorf("close: %w", errors.Join(io.EOF, otherErr)), wantErr: otherErr},
+		{name: "empty_multi_with_detach_msg_preserved", in: emptyMulti, wantErr: emptyMulti},
+		{name: "all_nil_multi_with_detach_msg_preserved", in: allNilMulti, wantErr: allNilMulti},
+		{name: "cyclic_detach_msg_preserved", in: cyclic, wantErr: cyclic, bounded: true},
 		{name: "substring_detach_without_exact_match_preserved", in: fmt.Errorf("prefix: writer not currently attached: %w", otherErr), wantErr: otherErr},
 		{name: "unexpected_error_preserved", in: otherErr, wantErr: otherErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := normalizeStreamCloseError(tc.in)
+			var got error
+			if tc.bounded {
+				done := make(chan error, 1)
+				go func() {
+					done <- normalizeStreamCloseError(tc.in)
+				}()
+				timer := time.NewTimer(2 * time.Second)
+				defer timer.Stop()
+				select {
+				case got = <-done:
+				case <-timer.C:
+					t.Fatalf("normalizeStreamCloseError(%v) did not finish within 2s", tc.in)
+				}
+			} else {
+				got = normalizeStreamCloseError(tc.in)
+			}
 			if !errors.Is(got, tc.wantErr) {
 				t.Fatalf("normalizeStreamCloseError(%v) = %v, want %v", tc.in, got, tc.wantErr)
 			}

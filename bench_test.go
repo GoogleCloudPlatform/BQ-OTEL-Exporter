@@ -847,11 +847,14 @@ func TestBenchWriteServerOpenStreamCleanupWatchdogRejectsExtraFailures(t *testin
 			// Set GOTRACEBACK=crash in the parent. On Unix, if
 			// the child inherited it, the panic would raise
 			// SIGABRT and the parent would see ExitCode() == -1
-			// instead of 2 (on Windows, crash() still exits
-			// with code 2). runWatchdogAbortSubprocess strips
-			// ambient GOTRACEBACK and forces GOTRACEBACK=single
-			// before exec; TestBuildWatchdogAbortSubprocessEnv
-			// pins those env contents.
+			// instead of 2; on Windows, crash() takes the
+			// dieFromException / RaiseFailFastException path
+			// (defaulting ExceptionCode to 2 for a plain panic)
+			// rather than producing ExitCode() == -1 / SIGABRT.
+			// runWatchdogAbortSubprocess strips ambient
+			// GOTRACEBACK and forces GOTRACEBACK=single before
+			// exec; TestBuildWatchdogAbortSubprocessEnv pins
+			// those env contents.
 			ambientEnv: map[string]string{"GOTRACEBACK": "crash"},
 			wantMarker: true,
 			wantErrSubstrs: []string{

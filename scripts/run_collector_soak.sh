@@ -65,9 +65,33 @@ if [[ "${SOAK_VERIFY_THRESHOLDS}" == "1" ]]; then
     printf 'error: python3 is required when SOAK_VERIFY_THRESHOLDS=1\n' >&2
     exit 2
   fi
-  if [[ -n "${SOAK_EXPECTED_SIGNALS:-}" && -z "${SOAK_EXPECTED_SIGNALS//[[:space:],]/}" ]]; then
-    printf 'error: SOAK_EXPECTED_SIGNALS must list at least one signal when SOAK_VERIFY_THRESHOLDS=1\n' >&2
-    exit 2
+  # Unset or empty SOAK_EXPECTED_SIGNALS falls back to SOAK_SIGNALS below.
+  # When non-empty, skip blank comma-separated segments (e.g. ",logs,," or
+  # "traces,,logs"); config parsing fails only on duplicates or zero signals.
+  if [[ -n "${SOAK_EXPECTED_SIGNALS:-}" ]]; then
+    python3 - "${SOAK_EXPECTED_SIGNALS}" <<'PY'
+import sys
+
+raw = sys.argv[1]
+seen = set()
+for part in raw.split(","):
+    sig = part.strip()
+    if not sig:
+        continue
+    if sig in seen:
+        print(
+            f"soak threshold config error: duplicate signal {sig!r} in SOAK_EXPECTED_SIGNALS",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    seen.add(sig)
+if not seen:
+    print(
+        f"soak threshold config error: SOAK_EXPECTED_SIGNALS must list at least one signal, got {raw!r}",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+PY
   fi
 elif [[ -n "${SOAK_JSON_OUT:-}" && -z "${SOAK_JSON_OUT//[[:space:]]/}" ]]; then
   printf 'error: SOAK_JSON_OUT must not be whitespace-only\n' >&2
@@ -363,6 +387,7 @@ fi
 go run ./cmd/bq-otel-testbench "${TESTBENCH_ARGS[@]}" ${1+"$@"}
 
 if [[ "${SOAK_VERIFY_THRESHOLDS}" == "1" ]]; then
+  # Unset or empty SOAK_EXPECTED_SIGNALS falls back to SOAK_SIGNALS.
   SOAK_TARGET="${SOAK_TARGET}" \
     SOAK_EXPECTED_SIGNALS="${SOAK_EXPECTED_SIGNALS:-${SOAK_SIGNALS}}" \
     SOAK_REQUIRE_EXTENDED_METRICS="${SOAK_REQUIRE_EXTENDED_METRICS}" \
