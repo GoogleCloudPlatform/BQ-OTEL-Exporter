@@ -1654,7 +1654,7 @@ func decodeFlatStringObjectJSON(raw string) ([][2]string, error) {
 		return nil, fmt.Errorf("reading closing token: %w", err)
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("trailing data after the JSON object (err=%v)", err)
+		return nil, fmt.Errorf("trailing data after the JSON object (err=%w)", err)
 	}
 	return pairs, nil
 }
