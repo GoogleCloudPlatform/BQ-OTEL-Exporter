@@ -3673,10 +3673,11 @@ func dashValidateGrafanaProm(files dashFileSet) []string {
 		p.addf("%s: every quarantine_failed_rows query must split by signal and reason", dashGrafanaProm)
 	}
 	for _, metricName := range []string{"inflight_requests", "unresolved_results"} {
-		if !slices.ContainsFunc(reads[testsupport.PromMetricPrefix+metricName], func(by []string) bool {
-			return slices.Contains(by, "instance") && slices.Contains(by, "signal") && slices.Contains(by, "stream_role")
+		metricReads := reads[testsupport.PromMetricPrefix+metricName]
+		if len(metricReads) == 0 || slices.ContainsFunc(metricReads, func(by []string) bool {
+			return !slices.Contains(by, "instance") || !slices.Contains(by, "signal") || !slices.Contains(by, "stream_role")
 		}) {
-			p.addf("%s: no panel splits %s by instance, signal, and stream_role", dashGrafanaProm, metricName)
+			p.addf("%s: every %s query must split by instance, signal, and stream_role", dashGrafanaProm, metricName)
 		}
 	}
 	return p
@@ -4748,7 +4749,26 @@ var dashMutations = []dashMutation{
 		"every quarantine_failed_rows query must split by signal and reason"},
 	{"grafana_prometheus", "inflight_requests drops instance grouping", dashGrafanaProm,
 		dashEditTarget("In-flight requests", "expr", `sum by (instance, signal, stream_role) ({__name__=~"otelcol_exporter_bigquery_inflight_requests"`, `sum by (signal, stream_role) ({__name__=~"otelcol_exporter_bigquery_inflight_requests"`),
-		"no panel splits inflight_requests by instance, signal, and stream_role"},
+		"every inflight_requests query must split by instance, signal, and stream_role"},
+	{"grafana_prometheus", "second inflight_requests query drops instance grouping", dashGrafanaProm,
+		dashEditPanel("In-flight requests", func(panel map[string]any) error {
+			targets, _ := panel["targets"].([]any)
+			if len(targets) == 0 {
+				return errors.New("In-flight requests panel has no targets")
+			}
+			first, _ := targets[0].(map[string]any)
+			extra := make(map[string]any, len(first))
+			for k, v := range first {
+				extra[k] = v
+			}
+			expr, _ := first["expr"].(string)
+			extra["expr"] = strings.Replace(expr, "sum by (instance, signal, stream_role)", "sum by (signal, stream_role)", 1)
+			extra["legendFormat"] = "in flight extra {{signal}} {{stream_role}}"
+			extra["refId"] = "C"
+			panel["targets"] = append(targets, extra)
+			return nil
+		}),
+		"every inflight_requests query must split by instance, signal, and stream_role"},
 	{"grafana_prometheus", "unresolved_results drops instance grouping", dashGrafanaProm,
 		dashEditPanel("In-flight requests", func(panel map[string]any) error {
 			targets, _ := panel["targets"].([]any)
@@ -4762,7 +4782,7 @@ var dashMutations = []dashMutation{
 			}
 			return errors.New("In-flight requests panel has no unresolved_results target")
 		}),
-		"no panel splits unresolved_results by instance, signal, and stream_role"},
+		"every unresolved_results query must split by instance, signal, and stream_role"},
 	{"grafana_prometheus", "the backpressure panel stops splitting by trigger", dashGrafanaProm,
 		dashEditTarget("Backpressure events per second by trigger", "expr", "sum by (signal, trigger)", "sum by (instance)"),
 		"no panel splits backpressure_events by trigger"},
