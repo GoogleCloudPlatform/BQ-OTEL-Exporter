@@ -517,8 +517,45 @@ var cqBQBoolFlags = map[string]bool{
 	"--nouse_regional_endpoints":  true,
 	"--nouse_legacy_sql":          true,
 	"--use_legacy_sql":            true,
-	"--use_cache":                 true,
-	"--nouse_cache":               true,
+}
+
+var cqBQShowBoolFlags = map[string]bool{
+	"-d":                             true,
+	"--dataset":                      true,
+	"--nodataset":                    true,
+	"-m":                             true,
+	"--model":                        true,
+	"--nomodel":                      true,
+	"--capacity_commitment":          true,
+	"--nocapacity_commitment":        true,
+	"--connection":                   true,
+	"--noconnection":                 true,
+	"--encryption_service_account":   true,
+	"--noencryption_service_account": true,
+	"--materialized_view":            true,
+	"--nomaterialized_view":          true,
+	"--migration_workflow":           true,
+	"--nomigration_workflow":         true,
+	"--reservation":                  true,
+	"--noreservation":                true,
+	"--reservation_assignment":       true,
+	"--noreservation_assignment":     true,
+	"--reservation_group":            true,
+	"--noreservation_group":          true,
+	"--routine":                      true,
+	"--noroutine":                    true,
+	"--row_access_policy":            true,
+	"--norow_access_policy":          true,
+	"--schema":                       true,
+	"--noschema":                     true,
+	"--table_replica":                true,
+	"--notable_replica":              true,
+	"--transfer_config":              true,
+	"--notransfer_config":            true,
+	"--transfer_run":                 true,
+	"--notransfer_run":               true,
+	"--view":                         true,
+	"--noview":                       true,
 }
 
 // cqUpgradeBQShowProblems validates every `bq show` invocation across fenced
@@ -650,7 +687,7 @@ func cqUpgradeBQShowProblems(upgradeSection string) []string {
 					continue
 				}
 				applyJobFlag(w)
-				takesValue := !cqBQBoolFlags[w]
+				takesValue := !cqBQBoolFlags[w] && !cqBQShowBoolFlags[w]
 				if takesValue {
 					if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") || strings.TrimSpace(args[i+1]) == "" {
 						danglingAfterShow = true
@@ -667,13 +704,14 @@ func cqUpgradeBQShowProblems(upgradeSection string) []string {
 				jobIDs = append(jobIDs, w)
 			}
 		}
-		if danglingAfterShow {
+		switch {
+		case danglingAfterShow:
 			probs = append(probs, "deploy/continuous-queries/README.md upgrade section `bq show` command has flag missing value after show: "+stmt)
-		} else if !jobFlagEnabled {
+		case !jobFlagEnabled:
 			probs = append(probs, "deploy/continuous-queries/README.md upgrade section `bq show` command must pass -j or --job for job IDs: "+stmt)
-		} else if len(jobIDs) == 0 {
+		case len(jobIDs) == 0:
 			probs = append(probs, "deploy/continuous-queries/README.md upgrade section `bq show` command must pass -j or --job for job IDs (missing job ID): "+stmt)
-		} else if len(jobIDs) > 1 {
+		case len(jobIDs) > 1:
 			probs = append(probs, "deploy/continuous-queries/README.md upgrade section `bq show` command must pass exactly one job ID: "+stmt)
 		}
 	}
@@ -1258,6 +1296,12 @@ func TestContinuousQueriesUpgradeReadmeGuards(t *testing.T) {
 			wantSub: "flag missing value after show",
 		},
 		{
+			name:    "bq_show_dangling_spaced_flag_after_show_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq show --format=prettyjson -j <job_id> --project_id",
+			wantSub: "flag missing value after show",
+		},
+		{
 			name:    "bq_show_multiple_job_ids_rejected",
 			old:     "bq show --format=prettyjson -j <job_id>",
 			new:     "bq show --format=prettyjson -j <job_id_1> <job_id_2>",
@@ -1555,9 +1599,14 @@ func TestContinuousQueriesUpgradeReadmeGuardsAcceptValidVariants(t *testing.T) {
 			replacement: "bq --project_id my-project show --format=prettyjson -j <job_id>",
 		},
 		{
-			name:        "bq_show_with_use_cache_bool_flags",
+			name:        "bq_show_with_global_bool_flags",
 			old:         "bq show --format=prettyjson -j <job_id>",
-			replacement: "bq --use_cache --nouse_cache show --format=prettyjson -j <job_id>",
+			replacement: "bq --headless -q --nosync show --format=prettyjson -j <job_id>",
+		},
+		{
+			name:        "bq_show_with_trailing_show_bool_flag",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq show --format=prettyjson -j <job_id> --schema",
 		},
 		{
 			name:        "bq_show_with_job_id_and_output_redirect",

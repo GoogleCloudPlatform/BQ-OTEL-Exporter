@@ -610,16 +610,8 @@ func dashCheckExprAdjacentTokens(toks []dashTok, base int, deep bool) error {
 		if isTypedLit && (i == 0 || !toks[i-1].is(".")) {
 			continue
 		}
-		// Exempt INTERVAL <expr> <part> (including <part1> TO <part2>) and WEEK(<weekday>).
+		// Exempt INTERVAL <expr> <part> and WEEK(<weekday>).
 		if next.kind == dashWord && dashIsDatePartAt(toks, i+1, intervalParts, nil) {
-			continue
-		}
-		// Exempt valid GoogleSQL keyword-like clauses that contain unreserved
-		// words: <expr> AT TIME ZONE <tz>, aggregate(... HAVING MAX|MIN <expr>),
-		// and CAST(<expr> AS <type> FORMAT <fmt>).
-		if dashIsAtTimeZoneAt(toks, i) || dashIsAtTimeZoneAt(toks, i+1) ||
-			dashIsHavingExtremumAt(toks, i) ||
-			dashIsCastFormatAt(toks, i) || dashIsCastFormatAt(toks, i+1) {
 			continue
 		}
 		nextIsWordExpr := next.kind == dashWord && (!dashSQLKeywords[next.up] || dashSQLExprStarterKeywords[next.up])
@@ -826,13 +818,6 @@ var (
 	dashLastDayParts       = dashWordSet(`YEAR QUARTER MONTH WEEK ISOWEEK ISOYEAR`)
 )
 
-var dashIntervalRangeEndParts = map[string]map[string]bool{
-	"YEAR":   dashWordSet(`MONTH`),
-	"DAY":    dashWordSet(`HOUR MINUTE SECOND`),
-	"HOUR":   dashWordSet(`MINUTE SECOND`),
-	"MINUTE": dashWordSet(`SECOND`),
-}
-
 var dashSQLWeekdays = dashWordSet(`SUNDAY MONDAY TUESDAY WEDNESDAY THURSDAY FRIDAY SATURDAY`)
 
 var dashSQLTypeNames = dashWordSet(`
@@ -950,15 +935,6 @@ func dashScanIntervals(toks []dashTok) ([]bool, error) {
 			return nil, fmt.Errorf("malformed INTERVAL expression at byte %d", toks[i].pos)
 		}
 		parts[found] = true
-		if found+2 < len(toks) &&
-			toks[found+1].depth == d && toks[found+1].kind == dashWord && toks[found+1].up == "TO" &&
-			toks[found+2].depth == d && toks[found+2].kind == dashWord &&
-			dashIntervalRangeEndParts[toks[found].up][toks[found+2].up] &&
-			allowedParts[toks[found+2].up] &&
-			(found+3 >= len(toks) || !toks[found+3].is("(")) {
-			parts[found+1] = true
-			parts[found+2] = true
-		}
 	}
 	return parts, nil
 }
@@ -1017,70 +993,6 @@ func dashIsDateLikeType(typ string) bool {
 
 func dashIsTimeLikeType(typ string) bool {
 	return typ == "TIME" || typ == "DATETIME" || typ == "TIMESTAMP"
-}
-
-func dashIsAtTimeZoneAt(toks []dashTok, i int) bool {
-	if i < 0 || i >= len(toks) || toks[i].kind != dashWord {
-		return false
-	}
-	d := toks[i].depth
-	switch toks[i].up {
-	case "AT":
-		return (i == 0 || !toks[i-1].is(".")) &&
-			i+3 < len(toks) &&
-			toks[i+1].depth == d && toks[i+1].kind == dashWord && toks[i+1].up == "TIME" &&
-			toks[i+2].depth == d && toks[i+2].kind == dashWord && toks[i+2].up == "ZONE" &&
-			toks[i+3].depth == d
-	case "TIME":
-		return i >= 1 && i+2 < len(toks) &&
-			(i-1 == 0 || !toks[i-2].is(".")) &&
-			toks[i-1].depth == d && toks[i-1].kind == dashWord && toks[i-1].up == "AT" &&
-			toks[i+1].depth == d && toks[i+1].kind == dashWord && toks[i+1].up == "ZONE" &&
-			toks[i+2].depth == d
-	case "ZONE":
-		return i >= 2 && i+1 < len(toks) &&
-			(i-2 == 0 || !toks[i-3].is(".")) &&
-			toks[i-2].depth == d && toks[i-2].kind == dashWord && toks[i-2].up == "AT" &&
-			toks[i-1].depth == d && toks[i-1].kind == dashWord && toks[i-1].up == "TIME" &&
-			toks[i+1].depth == d
-	default:
-		return false
-	}
-}
-
-func dashIsHavingExtremumAt(toks []dashTok, i int) bool {
-	if i < 1 || i >= len(toks) || toks[i].kind != dashWord || toks[i].depth <= 0 {
-		return false
-	}
-	if toks[i].up != "MAX" && toks[i].up != "MIN" {
-		return false
-	}
-	if i+1 < len(toks) && toks[i+1].is("(") {
-		return false
-	}
-	d := toks[i].depth
-	return toks[i-1].depth == d && toks[i-1].kind == dashWord && toks[i-1].up == "HAVING"
-}
-
-func dashIsCastFormatAt(toks []dashTok, i int) bool {
-	if i < 3 || i >= len(toks) || toks[i].kind != dashWord || toks[i].up != "FORMAT" || toks[i].depth <= 0 {
-		return false
-	}
-	if i+1 < len(toks) && toks[i+1].is("(") {
-		return false
-	}
-	d := toks[i].depth
-	sawAS := false
-	for k := i - 1; k >= 1; k-- {
-		if toks[k].depth < d {
-			return sawAS && toks[k].is("(") && toks[k-1].kind == dashWord &&
-				(toks[k-1].up == "CAST" || toks[k-1].up == "SAFE_CAST")
-		}
-		if toks[k].depth == d && toks[k].kind == dashWord && toks[k].up == "AS" {
-			sawAS = true
-		}
-	}
-	return false
 }
 
 // dashIsDatePartAt reports whether toks[i] sits in a GoogleSQL date-part
@@ -1243,8 +1155,8 @@ func dashIsDatePartAt(toks []dashTok, i int, intervalParts []bool, colTypes map[
 		if (t0 != "" && !dashIsDateLikeType(t0)) || (t1 != "" && !dashIsDateLikeType(t1)) {
 			return false
 		}
-		if t0 == "DATE" && t1 == "DATE" {
-			return dashDateTruncDiffParts[toks[i].up]
+		if (t0 == "DATE" || t0 == "DATETIME") && (t1 == "DATE" || t1 == "DATETIME") {
+			return dashDatetimeTruncDiffParts[toks[i].up]
 		}
 		return dashTimestampDiffParts[toks[i].up]
 	case "TIME_DIFF":
@@ -1280,9 +1192,6 @@ func dashIsSyntaxKeywordAt(toks []dashTok, i int, inTypeSpec, intervalParts []bo
 	}
 	isTypedLit := dashSQLTypedLiteralTypes[t.up] && i+1 < len(toks) && toks[i+1].kind == dashString
 	if isTypedLit && (i == 0 || !toks[i-1].is(".")) {
-		return true
-	}
-	if dashIsAtTimeZoneAt(toks, i) || dashIsHavingExtremumAt(toks, i) || dashIsCastFormatAt(toks, i) {
 		return true
 	}
 	return dashIsDatePartAt(toks, i, intervalParts, colTypes)
@@ -5698,13 +5607,7 @@ func TestDashSQLParser(t *testing.T) {
 			{"SELECT TIMESTAMP_DIFF(STRING(a), STRING(b), DAY) AS d FROM t", []string{"a", "b"}, "unknown identifier DAY"},
 			{"SELECT DATE_DIFF(ts, DATE_TRUNC(ts, DAY), HOUR) AS h FROM t", []string{"ts"}, ""},
 			{"SELECT TIMESTAMP_DIFF(DATE '2026-01-01', DATE '2026-02-01', MONTH) AS m FROM t", []string{"a"}, ""},
-			{"SELECT EXTRACT(HOUR FROM ts AT TIME ZONE 'UTC') AS h FROM t", []string{"ts"}, ""},
-			{"SELECT ANY_VALUE(a HAVING MAX b) AS v FROM t", []string{"a", "b"}, ""},
-			{"SELECT ANY_VALUE(a HAVING MIN b) AS v FROM t", []string{"a", "b"}, ""},
-			{"SELECT CAST(a AS STRING FORMAT 'YYYY-MM-DD') AS s FROM t", []string{"a"}, ""},
-			{"SELECT CAST(a AS STRING FORMAT 'YYYY-MM-DD' AT TIME ZONE 'UTC') AS s FROM t", []string{"a"}, ""},
-			{"SELECT INTERVAL '1-2' YEAR TO MONTH AS iv FROM t", []string{"a"}, ""},
-			{"SELECT INTERVAL '1 2:3:4' DAY TO SECOND AS iv FROM t", []string{"a"}, ""},
+			{"SELECT TIMESTAMP_DIFF(DATE '2026-01-01', DATE '2026-02-01', HOUR) AS h FROM t", []string{"a"}, ""},
 		} {
 			problems := check(tc.sql, nil, tc.cols...)
 			switch {
@@ -5712,16 +5615,6 @@ func TestDashSQLParser(t *testing.T) {
 				t.Errorf("%q: unexpected problems %v", tc.sql, problems)
 			case tc.want != "" && !containsText(problems, tc.want):
 				t.Errorf("%q: problems %v, want one with %q", tc.sql, problems, tc.want)
-			}
-		}
-		for _, badClauseSQL := range []string{
-			"SELECT INTERVAL '1-2' YEAR TO DAY AS iv FROM t",
-			"SELECT CAST(a AS STRING FORMAT 'YYYY-MM-DD' extra) AS s FROM t",
-			"SELECT ANY_VALUE(a HAVING MAX b c) AS v FROM t",
-			"SELECT EXTRACT(HOUR FROM ts AT TIME ZONE 'UTC' extra) AS h FROM t",
-		} {
-			if _, err := dashParseSQL(badClauseSQL); err == nil {
-				t.Errorf("dashParseSQL(%q) = nil, want syntax error", badClauseSQL)
 			}
 		}
 		typedCols := map[string]string{
@@ -5746,6 +5639,8 @@ func TestDashSQLParser(t *testing.T) {
 			{"SELECT DATE_DIFF(usage_hour, DATE_TRUNC(usage_hour, DAY), HOUR) AS h FROM t", ""},
 			{"SELECT DATE_DIFF(DATETIME(usage_hour), DATE_TRUNC(DATETIME(usage_hour), DAY), HOUR) AS h FROM t", ""},
 			{"SELECT TIMESTAMP_DIFF(usage_date, DATE '2026-02-01', MONTH) AS m FROM t", ""},
+			{"SELECT TIMESTAMP_DIFF(usage_date, DATE '2026-02-01', HOUR) AS h FROM t", ""},
+			{"SELECT TIMESTAMP_DIFF(DATETIME(usage_hour), DATETIME(usage_hour), MONTH) AS m FROM t", ""},
 			{"SELECT DATE_TRUNC(usage_date, HOUR) AS d FROM t", "unknown identifier HOUR"},
 			{"SELECT DATE_TRUNC(model, DAY) AS d FROM t", "unknown identifier DAY"},
 			{"SELECT DATE_DIFF(usage_date, usage_hour, HOUR) AS h FROM t", "unknown identifier HOUR"},
@@ -5763,18 +5658,56 @@ func TestDashSQLParser(t *testing.T) {
 		}
 		// End-to-end Looker check: mutating usage_date to DATE_TRUNC(STRING(usage_hour), DAY)
 		// must fail dashValidateLooker.
-		lookerFiles := dashLoadFileSet(t).clone()
+		baseFiles := dashLoadFileSet(t)
+		lookerFiles := baseFiles.clone()
 		const execSummary = "dashboards/looker_studio/queries/executive_summary.sql"
 		lookerFiles[execSummary] = strings.Replace(
 			lookerFiles[execSummary],
 			"  DATE(usage_hour) AS usage_date,",
 			"  DATE_TRUNC(STRING(usage_hour), DAY) AS usage_date,", 1,
 		)
-		if lookerFiles[execSummary] == dashLoadFileSet(t)[execSummary] {
+		if lookerFiles[execSummary] == baseFiles[execSummary] {
 			t.Fatalf("mutation did not change %s", execSummary)
 		}
 		if probs := dashValidateLooker(lookerFiles); len(probs) == 0 {
 			t.Errorf("dashValidateLooker accepted DATE_TRUNC(STRING(usage_hour), DAY) AS usage_date")
+		}
+		// End-to-end Looker column-type wiring check (both view and mart branches):
+		// DATE(DATE_TRUNC(model, DAY)) infers DATE so only dashCheckBranch with real
+		// column types catches model (STRING) passed to DATE_TRUNC.
+		lookerColTypeFiles := baseFiles.clone()
+		lookerColTypeFiles[execSummary] = strings.Replace(
+			lookerColTypeFiles[execSummary],
+			"  DATE(usage_hour) AS usage_date,",
+			"  DATE(DATE_TRUNC(model, DAY)) AS usage_date,", 1,
+		)
+		if lookerColTypeFiles[execSummary] == baseFiles[execSummary] {
+			t.Fatalf("column-type mutation did not change %s", execSummary)
+		}
+		lookerColProbs := dashValidateLooker(lookerColTypeFiles)
+		hasViewDayErr, hasMartDayErr := false, false
+		for _, prob := range lookerColProbs {
+			if strings.Contains(prob, "select item usage_date: unknown identifier DAY") {
+				if strings.Contains(prob, "mart m_gen_ai_model_costs_hourly") {
+					hasMartDayErr = true
+				} else {
+					hasViewDayErr = true
+				}
+			}
+		}
+		if !hasViewDayErr || !hasMartDayErr {
+			t.Errorf("dashValidateLooker(DATE(DATE_TRUNC(model, DAY))) = %v, want both view (%v) and mart (%v) unknown identifier DAY errors", lookerColProbs, hasViewDayErr, hasMartDayErr)
+		}
+		// End-to-end Grafana flat-branch column-type wiring check:
+		// DATE_TRUNC(model, DAY) must fail via dashSourceColumnTypes on v_gen_ai_model_costs.
+		grafanaColTypeFiles := baseFiles.clone()
+		mutGrafana, err := dashEditTarget("LLM calls", "rawSql", "SUM(call_count) AS llm_calls", "COUNT(DATE_TRUNC(model, DAY)) AS llm_calls")(grafanaColTypeFiles[dashGrafanaBQ])
+		if err != nil {
+			t.Fatalf("mutating Grafana LLM calls panel: %v", err)
+		}
+		grafanaColTypeFiles[dashGrafanaBQ] = mutGrafana
+		if probs := dashValidateGrafanaBQ(grafanaColTypeFiles); !containsText(probs, "unknown identifier DAY") {
+			t.Errorf("dashValidateGrafanaBQ(DATE_TRUNC(model, DAY)) = %v, want unknown identifier DAY", probs)
 		}
 		quals := map[string]map[string]bool{"t": {"a": true}}
 		if problems := check("SELECT t.a, t.nope FROM x AS t", quals, "a"); !containsText(problems, "t.nope is not a column") || containsText(problems, "t.a ") {
@@ -5819,6 +5752,7 @@ func TestDashSQLParser(t *testing.T) {
 			{"unaliased valid", "SELECT AVG(per_session.turns) AS avg_turns FROM per_session", ""},
 			{"aliased valid", "SELECT AVG(p.turns) AS avg_turns FROM per_session AS p", ""},
 			{"aliased nonexistent", "SELECT AVG(p.nonexistent_col) AS avg_turns FROM per_session AS p", "p.nonexistent_col is not a column"},
+			{"outer date_trunc on string CTE column", "SELECT DATE_TRUNC(service_name, DAY) AS bad_day FROM per_session", "unknown identifier DAY"},
 		} {
 			sql, err := dashExpandGrafanaSQL(baseCTE + tc.outer)
 			if err != nil {
