@@ -1714,9 +1714,22 @@ func (s *fakeCollectorHelperServer) Export(ctx context.Context, req plogotlp.Exp
 }
 
 func runFakeCollectorHelperMain(mode string) {
-	if mode == "exit_immediately_code3" {
+	switch mode {
+	case "exit_immediately_code3":
 		_, _ = os.Stderr.WriteString("child exited non-zero\n")
 		os.Exit(3)
+	case "exit1_split_bearer_across_streams":
+		_, _ = os.Stdout.WriteString("Authorization: Bearer\n")
+		_, _ = os.Stderr.WriteString("ya29." + "cross_stream_bearer_secret_987654\nError: bearer split failure\n")
+		os.Exit(1)
+	case "exit1_split_pem_across_streams":
+		_, _ = os.Stdout.WriteString("-----BEGIN PRIVATE KEY-----\n")
+		_, _ = os.Stderr.WriteString("MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSk_CROSS_STREAM_PEM_BODY\n-----END PRIVATE KEY-----\nError: pem split failure\n")
+		os.Exit(1)
+	case "exit1_split_benign_stderr_token":
+		_, _ = os.Stdout.WriteString("collector startup stdout ok\n")
+		_, _ = os.Stderr.WriteString("retryable_startup_status_token\nError: benign failure\n")
+		os.Exit(1)
 	}
 	var cfgPath string
 	for _, arg := range os.Args[1:] {
@@ -1844,6 +1857,11 @@ func runFakeCollectorHelperMain(mode string) {
 				_, _ = os.Stdout.WriteString(strings.Repeat("stdout startup noise line for buffer pressure\n", 2000))
 				_, _ = os.Stderr.WriteString(strings.Repeat("2026-12-13T00:00:00.000Z\tinfo\tservice\tverbose startup log entry\n", 1400))
 				_, _ = fmt.Fprintf(os.Stderr, "Error: failed to start extensions: failed to bind to address %s: listen tcp %s: bind: address already in use\n", hcEndpoint, hcEndpoint)
+				os.Exit(1)
+			case "early_bind_then_70kb_cleanup":
+				recordCollideAttempt("scripted_bind_fail")
+				_, _ = fmt.Fprintf(os.Stderr, "Error: failed to start extensions: failed to bind to address %s: listen tcp %s: bind: address already in use\n", hcEndpoint, hcEndpoint)
+				_, _ = os.Stderr.WriteString(strings.Repeat("2026-12-14T00:00:00.000Z\tinfo\tservice\tcleanup shutdown log line\n", 1200))
 				os.Exit(1)
 			}
 			targetAddr := hcEndpoint
@@ -81099,6 +81117,42 @@ func TestIsCollectorStartupPortBindErr(t *testing.T) {
 			reserved: reserved,
 			want:     false,
 		},
+		{
+			name:     "quoted_comma_inside_msg_does_not_reset_quote",
+			err:      errors.New(`collector exited before becoming ready (exit status 1): msg="starting, listen tcp 127.0.0.1:40451: ready" error="bind: address already in use"`),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "quoted_semicolon_inside_msg_does_not_reset_quote",
+			err:      errors.New(`collector exited before becoming ready (exit status 1): msg="starting; listen tcp 127.0.0.1:40451: ready" error="bind: address already in use"`),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "quoted_open_brace_inside_msg_does_not_reset_quote",
+			err:      errors.New(`collector exited before becoming ready (exit status 1): msg="starting {listen tcp 127.0.0.1:40451: ready" error="bind: address already in use"`),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "quoted_braces_inside_msg_does_not_reset_quote",
+			err:      errors.New(`collector exited before becoming ready (exit status 1): msg="starting {listen tcp 127.0.0.1:40451: ready}" error="bind: address already in use"`),
+			reserved: reserved,
+			want:     false,
+		},
+		{
+			name:     "unquoted_comma_before_real_bind_clause_matches",
+			err:      errors.New(`collector exited before becoming ready (exit status 1): msg="starting", listen tcp 127.0.0.1:40451: bind: address already in use`),
+			reserved: reserved,
+			want:     true,
+		},
+		{
+			name:     "quoted_braces_before_bind_in_same_error_matches",
+			err:      errors.New(`collector exited before becoming ready (exit status 1): error="listen tcp 127.0.0.1:40451: failed {port busy} bind: address already in use"`),
+			reserved: reserved,
+			want:     true,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -81783,6 +81837,1022 @@ func TestFormatCombinedCollectorDiagPreservesMarkerAndDropsTinyStdoutFragment(t 
 			t.Fatalf("len(got)=%d want=%d, prefix=%q", len(got), len(want), got[:min(80, len(got))])
 		}
 	})
+
+	t.Run("keeps_exact_fit_complete_short_stdout_line_when_body_budget_equals_line_len", func(t *testing.T) {
+		t.Parallel()
+		stdoutDiag := &boundedDiagBuffer{}
+		stderrDiag := &boundedDiagBuffer{}
+		diag := &combinedCollectorDiag{stdout: stdoutDiag, stderr: stderrDiag}
+
+		_, _ = stdoutDiag.Write([]byte("ok\n" + strings.Repeat("y", 500) + "\n"))
+
+		const stderrTail = "STDERR_TAIL_MUST_STAY"
+		// Leave bodyBudget == len("ok") == 2 bytes.
+		errLen := collectorMaxDiagBytes - len(collectorDiagTruncatedMarker) - 1 - len("ok") - 1
+		pad := strings.Repeat("s", errLen-len(stderrTail)-1)
+		_, _ = stderrDiag.Write([]byte(pad + "\n" + stderrTail + "\n"))
+		errStr := stderrDiag.String()
+		if len(errStr) != errLen {
+			t.Fatalf("precondition: len(stderrDiag.String()) = %d, want %d", len(errStr), errLen)
+		}
+
+		got := diag.String()
+		want := "ok\n" + collectorDiagTruncatedMarker + "\n" + errStr
+		if len(want) != collectorMaxDiagBytes {
+			t.Fatalf("precondition: len(want) = %d, want %d", len(want), collectorMaxDiagBytes)
+		}
+		if got != want {
+			t.Fatalf("len(got)=%d want=%d, prefix=%q", len(got), len(want), got[:min(80, len(got))])
+		}
+	})
+}
+
+func TestIndexFoldASCIICountedCountsInnerComparisons(t *testing.T) {
+	t.Parallel()
+	haystack := strings.Repeat("a", 10000)
+	needle := "aaaaaaaaaab"
+	idx, comparisons := indexFoldASCIICounted(haystack, needle)
+	if idx != -1 {
+		t.Fatalf("indexFoldASCIICounted(...) idx = %d, want -1", idx)
+	}
+	wantComparisons := (len(haystack) - len(needle) + 1) * len(needle)
+	if comparisons != wantComparisons {
+		t.Fatalf("indexFoldASCIICounted(...) comparisons = %d, want %d", comparisons, wantComparisons)
+	}
+}
+
+func TestTruncateDiagPreservingMarkerExactBoundaries(t *testing.T) {
+	t.Parallel()
+	markers := []struct {
+		name   string
+		marker string
+	}{
+		{name: "truncated_marker", marker: collectorDiagTruncatedMarker},
+		{name: "overlong_omitted_marker", marker: collectorDiagOverlongOmittedMarker},
+		{name: "overlong_pem_omitted_marker", marker: collectorDiagOverlongPEMOmittedMarker},
+	}
+	for _, mc := range markers {
+		t.Run(mc.name, func(t *testing.T) {
+			t.Parallel()
+			input := "alpha\nbeta\n" + mc.marker
+			mLen := len(mc.marker)
+
+			gotBelow := truncateDiagPreservingMarker(input, mLen-1)
+			if len(gotBelow) > mLen-1 || strings.Contains(gotBelow, mc.marker) {
+				t.Fatalf("budget=%d: got %q, want marker dropped within budget", mLen-1, gotBelow)
+			}
+			for _, budget := range []int{mLen, mLen + 1} {
+				if got := truncateDiagPreservingMarker(input, budget); got != mc.marker {
+					t.Fatalf("budget=%d: got %q, want %q", budget, got, mc.marker)
+				}
+			}
+			gotPlusTwo := truncateDiagPreservingMarker("a\n"+strings.Repeat("b", 10)+"\n"+mc.marker, mLen+2)
+			wantPlusTwo := "a\n" + mc.marker
+			if gotPlusTwo != wantPlusTwo {
+				t.Fatalf("budget=%d: got %q, want %q", mLen+2, gotPlusTwo, wantPlusTwo)
+			}
+		})
+	}
+}
+
+func TestSeparateStdoutStderrDiagBuffersCrossStreamRedactionAndSaturation(t *testing.T) {
+	t.Parallel()
+	const bearerSecret = "ya29." + "split_bearer_secret_token_42"
+	const pemSecret = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSk_SPLIT_PEM_BODY"
+	const benignTok = "retryable_startup_status_token"
+
+	cases := []struct {
+		name      string
+		extraSecs []string
+		outChunks []string
+		errChunks []string
+		wantSubs  []string
+		forbid    []string
+	}{
+		{
+			name:      "bearer_split_across_streams",
+			outChunks: []string{"Authorization: Bearer\n"},
+			errChunks: []string{bearerSecret + "\nError: bearer auth failed\n"},
+			wantSubs:  []string{"[REDACTED]", "Error: bearer auth failed"},
+			forbid:    []string{bearerSecret},
+		},
+		{
+			name:      "pem_split_across_streams",
+			outChunks: []string{"-----BEGIN PRIVATE KEY-----\n"},
+			errChunks: []string{pemSecret + "\n-----END PRIVATE KEY-----\nError: pem failed\n"},
+			wantSubs:  []string{"[REDACTED_PRIVATE_KEY]", "Error: pem failed"},
+			forbid:    []string{pemSecret, "END PRIVATE KEY"},
+		},
+		{
+			name:      "non_newline_bearer_opener_at_stdout_eof",
+			outChunks: []string{"Authorization: Bearer"},
+			errChunks: []string{bearerSecret + "\nError: eof bearer\n"},
+			wantSubs:  []string{"[REDACTED]", "Error: eof bearer"},
+			forbid:    []string{bearerSecret},
+		},
+		{
+			name:      "non_newline_pem_opener_at_stdout_eof",
+			outChunks: []string{"-----BEGIN PRIVATE KEY-----"},
+			errChunks: []string{pemSecret + "\n-----END PRIVATE KEY-----\nError: eof pem\n"},
+			wantSubs:  []string{"[REDACTED_PRIVATE_KEY]", "Error: eof pem"},
+			forbid:    []string{pemSecret, "END PRIVATE KEY"},
+		},
+		{
+			name:      "post_64kb_stdout_saturation_bearer_opener_single_write",
+			outChunks: []string{strings.Repeat("o", 65537) + "\nAuthorization: Bearer\n"},
+			errChunks: []string{bearerSecret + "\nError: post-64k bearer\n"},
+			wantSubs:  []string{"[REDACTED]", "Error: post-64k bearer"},
+			forbid:    []string{bearerSecret},
+		},
+		{
+			name:      "post_64kb_stdout_saturation_bearer_opener_two_writes",
+			outChunks: []string{strings.Repeat("o", 65537) + "\n", "Authorization: Bearer\n"},
+			errChunks: []string{bearerSecret + "\nError: post-64k two writes\n"},
+			wantSubs:  []string{"[REDACTED]", "Error: post-64k two writes"},
+			forbid:    []string{bearerSecret},
+		},
+		{
+			name: "post_64kb_stdout_saturation_closed_pem_keeps_stderr",
+			outChunks: []string{
+				strings.Repeat("o", 65537) + "\n",
+				"-----BEGIN PRIVATE KEY-----\nMII_POST_SAT_PEM\n-----END PRIVATE KEY-----\n",
+			},
+			errChunks: []string{"Error: post-64k pem closed\n"},
+			wantSubs:  []string{"Error: post-64k pem closed"},
+			forbid:    []string{"MII_POST_SAT_PEM"},
+		},
+		{
+			name: "post_64kb_stdout_saturation_unclosed_pem_redacts_stderr",
+			outChunks: []string{
+				strings.Repeat("o", 65537) + "\n",
+				"-----BEGIN PRIVATE KEY-----\n",
+			},
+			errChunks: []string{pemSecret + "\n-----END PRIVATE KEY-----\nError: post-64k pem split\n"},
+			wantSubs:  []string{"Error: post-64k pem split"},
+			forbid:    []string{pemSecret, "END PRIVATE KEY"},
+		},
+		{
+			name:      "stdout_saturated_on_opener_line",
+			outChunks: []string{strings.Repeat("o", collectorMaxDiagBytes-12) + "\n", "Authorization: Bearer\n"},
+			errChunks: []string{bearerSecret + "\nError: after saturated bearer\n"},
+			wantSubs:  []string{"[REDACTED]", "Error: after saturated bearer"},
+			forbid:    []string{bearerSecret},
+		},
+		{
+			name:      "omit_stdout_budget_exhausted_with_pem",
+			outChunks: []string{"-----BEGIN PRIVATE KEY-----\n"},
+			errChunks: []string{pemSecret + "\n-----END PRIVATE KEY-----\n" + strings.Repeat("e", collectorMaxDiagBytes-100) + "\n"},
+			forbid:    []string{pemSecret, "END PRIVATE KEY"},
+		},
+		{
+			name:      "obs_fold_space_continuation_across_streams",
+			outChunks: []string{"Authorization: Bearer tokPart1_1234\n"},
+			errChunks: []string{" Zq9xSecretContSpace\nError: fold space\n"},
+			wantSubs:  []string{"[REDACTED]", "Error: fold space"},
+			forbid:    []string{"Zq9xSecretContSpace"},
+		},
+		{
+			name:      "obs_fold_tab_continuation_across_streams",
+			outChunks: []string{"Authorization: Bearer tokPart1_1234\n"},
+			errChunks: []string{"\tZq9xSecretContTab\nError: fold tab\n"},
+			wantSubs:  []string{"[REDACTED]", "Error: fold tab"},
+			forbid:    []string{"Zq9xSecretContTab"},
+		},
+		{
+			name:      "pem_pre_marker_prefix_redacted_and_trailing_preserved",
+			outChunks: []string{"-----BEGIN PRIVATE KEY-----\n"},
+			errChunks: []string{"SECRET_PRE_MARKER_PREFIX -----BEGIN PRIVATE KEY-----\nMII_INNER_PEM\n-----END PRIVATE KEY-----\nError: after nested pem\n"},
+			wantSubs:  []string{"[REDACTED_PRIVATE_KEY]", "Error: after nested pem"},
+			forbid:    []string{"SECRET_PRE_MARKER_PREFIX", "MII_INNER_PEM", "END PRIVATE KEY"},
+		},
+		{
+			name:      "literal_redacted_marker_on_stderr_does_not_close_stdout_pem",
+			outChunks: []string{"-----BEGIN PRIVATE KEY-----\n"},
+			errChunks: []string{"note=[REDACTED_PRIVATE_KEY]\nRAW_PEM_SECRET_KEY_LINE\n-----END PRIVATE KEY-----\nError: pem failed\n"},
+			wantSubs:  []string{"[REDACTED_PRIVATE_KEY]", "Error: pem failed"},
+			forbid:    []string{"note=[REDACTED_PRIVATE_KEY]", "RAW_PEM_SECRET_KEY_LINE", "END PRIVATE KEY"},
+		},
+		{
+			name:      "pem_end_then_msg_key_then_complete_pem_preserves_msg_key",
+			outChunks: []string{"-----BEGIN PRIVATE KEY-----\n"},
+			errChunks: []string{"TAIL-----END PRIVATE KEY----- msg key=-----BEGIN PRIVATE KEY-----AAAA-----END PRIVATE KEY----- z\nError: x\n"},
+			wantSubs:  []string{"msg key=[REDACTED_PRIVATE_KEY] z", "Error: x"},
+			forbid:    []string{"TAIL", "AAAA"},
+		},
+		{
+			name:      "mixed_literal_and_real_pem_on_same_stderr_line",
+			outChunks: []string{"-----BEGIN PRIVATE KEY-----\n"},
+			errChunks: []string{"lit=[REDACTED_PRIVATE_KEY] real=-----BEGIN PRIVATE KEY-----AAAA-----END PRIVATE KEY----- z\nError: x\n"},
+			wantSubs:  []string{"[REDACTED_PRIVATE_KEY] z", "Error: x"},
+			forbid:    []string{"lit=", "real=", "AAAA"},
+		},
+		{
+			name:      "unclosed_overlong_stdout_bearer_opener",
+			outChunks: []string{strings.Repeat("x", collectorMaxPendingDiagLineBytes+64) + " Authorization: Bearer"},
+			errChunks: []string{bearerSecret + "\nError: overlong bearer\n"},
+			wantSubs:  []string{"[REDACTED]", "Error: overlong bearer"},
+			forbid:    []string{bearerSecret},
+		},
+		{
+			name:      "unclosed_overlong_stdout_quote_tracker",
+			outChunks: []string{`{"api_key":"` + strings.Repeat("x", collectorMaxPendingDiagLineBytes+64)},
+			errChunks: []string{"OVERLONG_QUOTE_SECRET\"\nError: overlong quote\n"},
+			wantSubs:  []string{"[REDACTED]", "Error: overlong quote"},
+			forbid:    []string{"OVERLONG_QUOTE_SECRET"},
+		},
+		{
+			name: "unclosed_overlong_stdout_active_start_fold",
+			outChunks: []string{
+				"Authorization: Bearer abcd\n",
+				strings.Repeat(" ", collectorMaxPendingDiagLineBytes+64) + "ef",
+			},
+			errChunks: []string{"  ghijkl\nError: overlong start fold\n"},
+			wantSubs:  []string{"[REDACTED]", "Error: overlong start fold"},
+			forbid:    []string{"ghijkl"},
+		},
+		{
+			name:      "unclosed_overlong_stdout_trailing_short_bearer",
+			outChunks: []string{strings.Repeat("x", collectorMaxPendingDiagLineBytes+64) + " Authorization: Bearer abcde"},
+			errChunks: []string{"  fghij\nError: overlong short bearer\n"},
+			wantSubs:  []string{"[REDACTED]", "Error: overlong short bearer"},
+			forbid:    []string{"fghij"},
+		},
+		{
+			name:      "unclosed_overlong_stdout_explicit_auth_header_only",
+			outChunks: []string{"Authorization:" + strings.Repeat(" ", collectorMaxPendingDiagLineBytes+64)},
+			errChunks: []string{"Bearer tok5\nError: overlong auth hdr\n"},
+			wantSubs:  []string{"[REDACTED]", "Error: overlong auth hdr"},
+			forbid:    []string{"tok5"},
+		},
+		{
+			name:      "benign_single_token_stderr_without_opener",
+			outChunks: []string{"collector startup stdout ok\n"},
+			errChunks: []string{benignTok + "\nError: status failure\n"},
+			wantSubs:  []string{benignTok, "Error: status failure"},
+		},
+		{
+			name:      "benign_single_token_stderr_after_closed_opener",
+			outChunks: []string{"Authorization: Bearer already_consumed_tok\nnormal line\n"},
+			errChunks: []string{benignTok + "\n"},
+			wantSubs:  []string{benignTok},
+		},
+		{
+			name:      "json_quoted_pem_after_literal_redacts_body_and_preserves_trailing",
+			outChunks: []string{"-----BEGIN PRIVATE KEY-----\n"},
+			errChunks: []string{`{"k":"literal=[REDACTED_PRIVATE_KEY] -----BEGIN PRIVATE KEY-----` + "\nBODYTOKQQQQ1\n-----END PRIVATE KEY-----\\n\"} tail_benign_s16\nError: after_s16\n"},
+			wantSubs:  []string{"Error: after_s16"},
+			forbid:    []string{"BODYTOKQQQQ1"},
+		},
+		{
+			name:      "stderr_overlong_pem_end_with_open_stdout_pem_preserves_trailing",
+			outChunks: []string{"-----BEGIN PRIVATE KEY-----\n"},
+			errChunks: []string{strings.Repeat("x", collectorMaxPendingDiagLineBytes+64) + " -----END PRIVATE KEY-----\n" + benignTok + "\n"},
+			wantSubs:  []string{"[REDACTED_PRIVATE_KEY] [overlong diagnostic line omitted]", benignTok},
+		},
+		{
+			name:      "pending_literal_before_real_pem_preserves_trailing",
+			outChunks: []string{"-----BEGIN PRIVATE KEY-----\n"},
+			errChunks: []string{"pre litmark_1 [REDACTED_PRIVATE_KEY] MID_SECRET_BEFORE_REAL_PEM -----BEGIN PRIVATE KEY-----BODY1-----END PRIVATE KEY----- tail_ok"},
+			wantSubs:  []string{"[REDACTED_PRIVATE_KEY] tail_ok"},
+			forbid:    []string{"pre litmark_1", "MID_SECRET_BEFORE_REAL_PEM", "BODY1"},
+		},
+		{
+			name:      "multiline_cred_merges_literal_and_real_lines",
+			extraSecs: []string{"CREDMLPART_1\nCREDMLPART_2"},
+			outChunks: []string{"-----BEGIN PRIVATE KEY-----\n"},
+			errChunks: []string{"line litmark_1 [REDACTED_PRIVATE_KEY] BODYTOKGGGG1 CREDMLPART_1\nCREDMLPART_2 BODYTOKGGGG2 realpem_1 -----BEGIN PRIVATE KEY-----INNER_PEM_1-----END PRIVATE KEY----- tail_benign_s6\nError: after_s6\n"},
+			wantSubs:  []string{"tail_benign_s6", "Error: after_s6"},
+			forbid:    []string{"BODYTOKGGGG1", "BODYTOKGGGG2", "INNER_PEM_1", "CREDMLPART"},
+		},
+		{
+			name:      "multiline_cred_with_embedded_literal_before_real_pem",
+			extraSecs: []string{"CRED_1\nCRED_[REDACTED_PRIVATE_KEY]_2"},
+			outChunks: []string{"-----BEGIN PRIVATE KEY-----\n"},
+			errChunks: []string{"CRED_1\nCRED_[REDACTED_PRIVATE_KEY]_2 realpem_1 -----BEGIN PRIVATE KEY-----INNER_A13-----END PRIVATE KEY----- tail_a13\nError: after_a13\n"},
+			wantSubs:  []string{"[REDACTED_PRIVATE_KEY] tail_a13", "Error: after_a13"},
+			forbid:    []string{"CRED_1", "INNER_A13"},
+		},
+		{
+			name:      "multiline_cred_merges_literal_into_pending_line",
+			extraSecs: []string{"CREDMLPART_1\nCREDMLPART_2"},
+			outChunks: []string{"-----BEGIN PRIVATE KEY-----\n"},
+			errChunks: []string{"line litmark_1 [REDACTED_PRIVATE_KEY] BODYTOKHHHH1 CREDMLPART_1\nCREDMLPART_2 BODYTOKHHHH2 realpem_1 -----BEGIN PRIVATE KEY-----INNER_PEM_2-----END PRIVATE KEY----- tail_benign_s7"},
+			wantSubs:  []string{"[REDACTED_PRIVATE_KEY] tail_benign_s7"},
+			forbid:    []string{"BODYTOKHHHH1", "BODYTOKHHHH2", "INNER_PEM_2", "CREDMLPART"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.extraSecs...)
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.extraSecs...)
+			for _, chunk := range tc.outChunks {
+				if _, err := outBuf.Write([]byte(chunk)); err != nil {
+					t.Fatalf("outBuf.Write: %v", err)
+				}
+			}
+			for _, chunk := range tc.errChunks {
+				if _, err := errBuf.Write([]byte(chunk)); err != nil {
+					t.Fatalf("errBuf.Write: %v", err)
+				}
+			}
+			got := (&combinedCollectorDiag{stdout: outBuf, stderr: errBuf}).String()
+			for _, bad := range tc.forbid {
+				if strings.Contains(got, bad) {
+					t.Fatalf("got leaked forbidden %q in %q", bad, got[max(0, len(got)-300):])
+				}
+			}
+			for _, want := range tc.wantSubs {
+				if !strings.Contains(got, want) {
+					t.Fatalf("got missing %q in %q", want, got[max(0, len(got)-300):])
+				}
+			}
+		})
+	}
+
+	t.Run("stderr_no_post_trunc_stays_nil_after_saturation", func(t *testing.T) {
+		t.Parallel()
+		_, errBuf := newCollectorDiagBuffers()
+		errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+		payload := strings.Repeat("Authorization: Bearer\n", 6000)
+		if _, err := errBuf.Write([]byte(payload)); err != nil {
+			t.Fatalf("errBuf.Write: %v", err)
+		}
+		if !errBuf.truncated {
+			t.Fatal("precondition: expected errBuf.truncated = true")
+		}
+		if errBuf.postTrunc != nil {
+			t.Fatalf("errBuf.postTrunc = %v, want nil when noPostTrunc=true", errBuf.postTrunc)
+		}
+	})
+
+	t.Run("post_trunc_forwarded_after_materialize_truncation", func(t *testing.T) {
+		t.Parallel()
+		const shrinkSec = "secret_long_tok_1234567890123456789012345678901234567890"
+		const omittedLineSecret = "ya29." + "omitted_line_secret_token_999"
+		outBuf, errBuf := newCollectorDiagBuffers()
+		outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "abcd\nefgh", shrinkSec)
+		errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "abcd\nefgh", shrinkSec)
+
+		line1 := "abcd\nefgh\n"
+		line2 := "Authorization: Bearer " + shrinkSec + "\n"
+		cleanLine2Len := len("Authorization: Bearer [REDACTED]\n")
+		remBytes := collectorMaxDiagBytes - len(line1) - cleanLine2Len
+		padLine := strings.Repeat("p", 63) + "\n"
+		padCount := remBytes / len(padLine)
+		remLast := remBytes - padCount*len(padLine)
+		var outPayload strings.Builder
+		outPayload.WriteString(line1)
+		outPayload.WriteString(line2)
+		for range padCount {
+			outPayload.WriteString(padLine)
+		}
+		if remLast > 0 {
+			outPayload.WriteString(strings.Repeat("q", remLast-1) + "\n")
+		}
+		outPayload.WriteString(strings.Repeat("x", collectorMaxPendingDiagLineBytes+64) + " Authorization: Bearer\n")
+
+		if _, err := outBuf.Write([]byte(outPayload.String())); err != nil {
+			t.Fatalf("outBuf.Write: %v", err)
+		}
+		if !outBuf.truncated {
+			t.Fatal("precondition: expected outBuf to truncate during overlong materialize")
+		}
+		if _, err := errBuf.Write([]byte(omittedLineSecret + "\nError: after_omitted_line\n")); err != nil {
+			t.Fatalf("errBuf.Write: %v", err)
+		}
+		got := (&combinedCollectorDiag{stdout: outBuf, stderr: errBuf}).String()
+		if strings.Contains(got, omittedLineSecret) {
+			t.Fatalf("leaked %q after materialize truncation: %q", omittedLineSecret, got[max(0, len(got)-200):])
+		}
+		if !strings.Contains(got, "[REDACTED]") || !strings.Contains(got, "Error: after_omitted_line") {
+			t.Fatalf("missing [REDACTED] or Error: after_omitted_line in %q", got[max(0, len(got)-200):])
+		}
+	})
+
+	t.Run("concurrent_redaction_setters_with_post_trunc_writes", func(t *testing.T) {
+		t.Parallel()
+		buf, _ := newCollectorDiagBuffers()
+		buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+		if _, err := buf.Write([]byte(strings.Repeat("o", collectorMaxDiagBytes+64) + "\n")); err != nil {
+			t.Fatalf("prefill Write: %v", err)
+		}
+		if !buf.truncated || buf.postTrunc == nil {
+			t.Fatalf("precondition: truncated=%v postTrunc=%v", buf.truncated, buf.postTrunc)
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 200 {
+				_, _ = buf.Write([]byte("line bigquery/east_exp\nAuthorization: Bearer\npost_trunc_sec\n"))
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 500 {
+				buf.SetExporterIDRedaction("bigquery/east_exp")
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 200 {
+				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "Bearer")
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 500 {
+				_ = buf.crossStreamExitState()
+			}
+		}()
+		close(start)
+		wg.Wait()
+		if _, err := buf.Write([]byte("foo Bearer\n")); err != nil {
+			t.Fatalf("final Write: %v", err)
+		}
+		if st := buf.crossStreamExitState(); st.pendingBearer {
+			t.Fatalf("post-trunc crossStreamExitState pendingBearer=%v after Bearer secret update, want false", st.pendingBearer)
+		}
+	})
+}
+
+func TestSeparateStdoutStderrDiagBuffersCrossStreamLauncherRedaction(t *testing.T) {
+	baseYAML := `
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+    path: /readyz
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+exporters:
+  bigquery:
+    project: orig-proj
+    dataset: orig_ds
+    location: US
+service:
+  extensions: [health_check]
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+	cfg := RunnerConfig{
+		Mode:      ModeCollector,
+		ProjectID: "bench-project",
+		DatasetID: "otel_bench",
+		Location:  "US",
+		Signals:   []string{"logs"},
+		Workers:   1,
+		BatchSize: 4,
+		Duration:  5 * time.Second,
+	}
+
+	cases := []struct {
+		name     string
+		mode     string
+		wantSubs []string
+		forbid   []string
+	}{
+		{
+			name:     "splits_bearer_token_across_stdout_and_stderr",
+			mode:     "exit1_split_bearer_across_streams",
+			wantSubs: []string{"[REDACTED]", "Error: bearer split failure"},
+			forbid:   []string{"ya29." + "cross_stream_bearer_secret_987654"},
+		},
+		{
+			name:     "splits_pem_block_across_stdout_and_stderr",
+			mode:     "exit1_split_pem_across_streams",
+			wantSubs: []string{"[REDACTED_PRIVATE_KEY]", "Error: pem split failure"},
+			forbid:   []string{"CROSS_STREAM_PEM_BODY", "END PRIVATE KEY"},
+		},
+		{
+			name:     "benign_single_token_stderr_preserved_without_opener",
+			mode:     "exit1_split_benign_stderr_token",
+			wantSubs: []string{"retryable_startup_status_token", "Error: benign failure"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := configureCollectorHelperEnv(t, tc.mode)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			_, err := startCollectorWithLoopbackRetryWithMaxAttempts(ctx, collectorLaunchSpec{
+				collectorBin:    bin,
+				collectorBinArg: bin,
+				rawYAML:         []byte(baseYAML),
+				cfg:             cfg,
+				signal:          "logs",
+			}, 1)
+			if err == nil {
+				t.Fatal("startCollectorWithLoopbackRetryWithMaxAttempts() err = nil, want non-nil")
+			}
+			msg := err.Error()
+			for _, bad := range tc.forbid {
+				if strings.Contains(msg, bad) {
+					t.Fatalf("launcher error leaked %q: %v", bad, err)
+				}
+			}
+			for _, want := range tc.wantSubs {
+				if !strings.Contains(msg, want) {
+					t.Fatalf("launcher error missing %q: %v", want, err)
+				}
+			}
+		})
+	}
+}
+
+func TestCollectorPortBindLatch(t *testing.T) {
+	t.Parallel()
+	reserved := []string{"127.0.0.1:4317", "127.0.0.1:40451"}
+
+	t.Run("early_bind_collision_followed_by_70kb_cleanup_matches", func(t *testing.T) {
+		t.Parallel()
+		latch := newCollectorPortBindLatch(reserved)
+		if _, err := latch.Write([]byte("listen tcp 127.0.0.1:4317: bind: address already in use\n")); err != nil {
+			t.Fatalf("Write(bind): %v", err)
+		}
+		cleanup := strings.Repeat("2026-12-14T00:00:00.000Z\tinfo\tservice\tcleanup shutdown log line\n", 1200)
+		if len(cleanup) <= 70*1024 {
+			t.Fatalf("precondition: len(cleanup) = %d, want > 70 KiB", len(cleanup))
+		}
+		if _, err := latch.Write([]byte(cleanup)); err != nil {
+			t.Fatalf("Write(cleanup): %v", err)
+		}
+		if !latch.Matched() {
+			t.Fatal("Matched() = false after >70 KB cleanup, want true")
+		}
+	})
+
+	t.Run("preserves_trailing_bind_error_after_64kb_padding", func(t *testing.T) {
+		t.Parallel()
+		latch := newCollectorPortBindLatch([]string{"127.0.0.1:40451"})
+		padding := strings.Repeat("2026-12-13T00:00:00.000Z\tinfo\tservice\tverbose startup log entry\n", 1400)
+		if _, err := latch.Write([]byte(padding)); err != nil {
+			t.Fatalf("Write(padding): %v", err)
+		}
+		finalErr := "Error: failed to start extensions: listen tcp 127.0.0.1:40451: bind: address already in use\n"
+		if _, err := latch.Write([]byte(finalErr)); err != nil {
+			t.Fatalf("Write(finalErr): %v", err)
+		}
+		if !latch.Matched() {
+			t.Fatal("Matched() = false after 64 KiB padding, want true")
+		}
+	})
+
+	t.Run("split_across_write_chunks_matches", func(t *testing.T) {
+		t.Parallel()
+		latch := newCollectorPortBindLatch(reserved)
+		for _, chunk := range []string{"listen tcp 127.0.0.1:431", "7: bind: address already in use\n"} {
+			if _, err := latch.Write([]byte(chunk)); err != nil {
+				t.Fatalf("Write(%q): %v", chunk, err)
+			}
+		}
+		if !latch.Matched() {
+			t.Fatal("Matched() = false across split Write chunks, want true")
+		}
+	})
+
+	t.Run("matched_before_close_latches_non_newline_fragment", func(t *testing.T) {
+		t.Parallel()
+		latch := newCollectorPortBindLatch(reserved)
+		if _, err := latch.Write([]byte("listen tcp 127.0.0.1:40451: bind: address already in use")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if !latch.Matched() {
+			t.Fatal("Matched() = false before Close() on non-newline fragment, want true")
+		}
+	})
+
+	t.Run("close_before_matched_latches_non_newline_fragment", func(t *testing.T) {
+		t.Parallel()
+		latch := newCollectorPortBindLatch(reserved)
+		if _, err := latch.Write([]byte("listen tcp 127.0.0.1:40451: bind: address already in use")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := latch.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if !latch.Matched() {
+			t.Fatal("Matched() = false when Close() runs before Matched(), want true")
+		}
+	})
+
+	t.Run("exact_max_line_bytes_vs_plus_one_boundary", func(t *testing.T) {
+		t.Parallel()
+		const maxLine = 3072
+		quoteGuardPrefix := `msg="start `
+		quoteGuardSuffix := ` listen tcp 127.0.0.1:4317: ok" error="bind: address already in use"`
+		padLen := maxLine - len(quoteGuardPrefix) - len(quoteGuardSuffix)
+		exactLine := quoteGuardPrefix + strings.Repeat("a", padLen) + quoteGuardSuffix
+		if len(exactLine) != maxLine {
+			t.Fatalf("precondition: len(exactLine) = %d, want %d", len(exactLine), maxLine)
+		}
+
+		exactLatch := newCollectorPortBindLatch(reserved)
+		exactLatch.maxLineBytes = maxLine
+		if _, err := exactLatch.Write([]byte(exactLine)); err != nil {
+			t.Fatalf("Write(exact): %v", err)
+		}
+		if exactLatch.droppingLine || exactLatch.pending.Len() != maxLine {
+			t.Fatalf("at maxLine: droppingLine=%v pending=%d, want false/%d", exactLatch.droppingLine, exactLatch.pending.Len(), maxLine)
+		}
+		if exactLatch.Matched() {
+			t.Fatal("Matched() = true for exact maxLine quoted false positive, want false")
+		}
+
+		overLatch := newCollectorPortBindLatch(reserved)
+		overLatch.maxLineBytes = maxLine
+		if _, err := overLatch.Write([]byte(strings.Repeat("x", maxLine+1))); err != nil {
+			t.Fatalf("Write(over): %v", err)
+		}
+		if !overLatch.droppingLine || overLatch.pending.Len() != 0 {
+			t.Fatalf("at maxLine+1: droppingLine=%v pending=%d, want true/0", overLatch.droppingLine, overLatch.pending.Len())
+		}
+		if _, err := overLatch.Write([]byte("\n" + exactLine[:2500])); err != nil {
+			t.Fatalf("Write(follow-up prefix): %v", err)
+		}
+		if overLatch.droppingLine || overLatch.pending.Len() != 2500 {
+			t.Fatalf("after newline: droppingLine=%v pending=%d, want false/2500", overLatch.droppingLine, overLatch.pending.Len())
+		}
+		if _, err := overLatch.Write([]byte(exactLine[2500:] + "\n")); err != nil {
+			t.Fatalf("Write(follow-up suffix): %v", err)
+		}
+		if overLatch.Matched() {
+			t.Fatal("Matched() = true on follow-up quoted line after overlong reset, want false")
+		}
+		if _, err := overLatch.Write([]byte("listen tcp 127.0.0.1:4317: bind: address already in use\n")); err != nil {
+			t.Fatalf("Write(next): %v", err)
+		}
+		if !overLatch.Matched() {
+			t.Fatal("Matched() = false after follow-up bind line, want true")
+		}
+	})
+
+	t.Run("overlong_padded_quoted_non_bind_clause_does_not_match", func(t *testing.T) {
+		t.Parallel()
+		latch := newCollectorPortBindLatch(reserved)
+		line := `msg="` + strings.Repeat("x", 300000) + ` listen tcp 127.0.0.1:4317: ok" error="bind: address already in use"` + "\n"
+		if _, err := latch.Write([]byte(line)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if latch.Matched() {
+			t.Fatal("Matched() = true for >256 KiB quoted non-bind clause, want false")
+		}
+	})
+
+	t.Run("overlong_padded_quoted_prefix_before_unquoted_bind_matches", func(t *testing.T) {
+		t.Parallel()
+		latch := newCollectorPortBindLatch(reserved)
+		line := `msg="foo ` + strings.Repeat("x", 300000) +
+			`" listen tcp 127.0.0.1:4317: note "x" bind: address already in use` + "\n"
+		if _, err := latch.Write([]byte(line)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if !latch.Matched() {
+			t.Fatal("Matched() = false for unquoted bind after >256 KiB quoted prefix, want true")
+		}
+	})
+
+	t.Run("overlong_cr_progress_segments_reset_across_cr", func(t *testing.T) {
+		t.Parallel()
+		latch := newCollectorPortBindLatch(reserved)
+		line := strings.Repeat("progress\r", 40000) +
+			"listen tcp 127.0.0.1:4317: ok\rError: unrelated socket: bind: address already in use\r"
+		if _, err := latch.Write([]byte(line)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := latch.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if latch.Matched() {
+			t.Fatal("Matched() = true across CR segment reset, want false")
+		}
+	})
+
+	t.Run("one_mib_empty_cr_stays_fast_and_resumes", func(t *testing.T) {
+		t.Parallel()
+		latch := newCollectorPortBindLatch(reserved)
+		crBurst := strings.Repeat("\r", 1024*1024)
+		start := time.Now()
+		if _, err := latch.Write([]byte(crBurst)); err != nil {
+			t.Fatalf("Write(1MiB CR): %v", err)
+		}
+		elapsed := time.Since(start)
+		if elapsed > 2*time.Second {
+			t.Fatalf("Write(1MiB CR) took %s > 2s, want O(N)", elapsed)
+		}
+		if _, err := latch.Write([]byte("listen tcp 127.0.0.1:4317: bind: address already in use\n")); err != nil {
+			t.Fatalf("Write(bind): %v", err)
+		}
+		if !latch.Matched() {
+			t.Fatal("Matched() = false after 1 MiB CR burst, want true")
+		}
+	})
+
+	t.Run("overlong_bind_followed_by_3000_bytes_across_512b_and_32kb_writes", func(t *testing.T) {
+		t.Parallel()
+		line := strings.Repeat("x", 300000) +
+			" listen tcp 127.0.0.1:4317: bind: address already in use " +
+			strings.Repeat("y", 3000) + "\n"
+		for _, chunkSize := range []int{512, 32 * 1024} {
+			latch := newCollectorPortBindLatch(reserved)
+			for off := 0; off < len(line); off += chunkSize {
+				end := min(off+chunkSize, len(line))
+				if _, err := latch.Write([]byte(line[off:end])); err != nil {
+					t.Fatalf("chunkSize=%d Write: %v", chunkSize, err)
+				}
+			}
+			if !latch.Matched() {
+				t.Fatalf("chunkSize=%d Matched() = false, want true", chunkSize)
+			}
+		}
+	})
+
+	t.Run("overlong_cr_clause_straddling_step_before_1kb_cr_padding", func(t *testing.T) {
+		t.Parallel()
+		latch := newCollectorPortBindLatch(reserved)
+		if _, err := latch.Write([]byte(strings.Repeat("x", 300000))); err != nil {
+			t.Fatalf("Write(prefix): %v", err)
+		}
+		tail := strings.Repeat("z", 480) + "listen tcp 127.0.0.1:4317: bind: address already in use\r" +
+			strings.Repeat("progress\r", 200)
+		if _, err := latch.Write([]byte(tail)); err != nil {
+			t.Fatalf("Write(tail): %v", err)
+		}
+		if !latch.Matched() {
+			t.Fatal("Matched() = false on straddling CR clause before >1 KiB CR padding, want true")
+		}
+	})
+
+	t.Run("overlong_300kb_unterminated_bind_clause_latches_on_close", func(t *testing.T) {
+		t.Parallel()
+		latch := newCollectorPortBindLatch(reserved)
+		line := strings.Repeat("x", 300000) + " listen tcp 127.0.0.1:4317: bind: address already in use"
+		if _, err := latch.Write([]byte(line)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := latch.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if !latch.Matched() {
+			t.Fatal("Matched() = false after Close() on unterminated >300 KB bind clause, want true")
+		}
+	})
+
+	t.Run("pending_early_bind_clause_then_256kb_write_without_newline", func(t *testing.T) {
+		t.Parallel()
+		latch := newCollectorPortBindLatch(reserved)
+		early := "listen tcp 127.0.0.1:4317: bind: address already in use " + strings.Repeat("a", 2048)
+		if _, err := latch.Write([]byte(early)); err != nil {
+			t.Fatalf("Write(early): %v", err)
+		}
+		if _, err := latch.Write([]byte(strings.Repeat("b", collectorMaxPendingDiagLineBytes+4096))); err != nil {
+			t.Fatalf("Write(over): %v", err)
+		}
+		if !latch.Matched() {
+			t.Fatal("Matched() = false when early bind in pending precedes >256 KiB write, want true")
+		}
+	})
+
+	t.Run("bind_clause_split_across_pending_overflow_seam", func(t *testing.T) {
+		t.Parallel()
+		const maxLine = 256
+		prefix := strings.Repeat("p", maxLine-len("listen tcp 127.0.0.1:431")) + "listen tcp 127.0.0.1:431"
+		for _, withNL := range []bool{true, false} {
+			latch := newCollectorPortBindLatch(reserved)
+			latch.maxLineBytes = maxLine
+			if _, err := latch.Write([]byte(prefix)); err != nil {
+				t.Fatalf("Write(prefix): %v", err)
+			}
+			suffix := "7: bind: address already in use " + strings.Repeat("y", 3000)
+			if withNL {
+				suffix += "\n"
+			}
+			if _, err := latch.Write([]byte(suffix)); err != nil {
+				t.Fatalf("Write(suffix): %v", err)
+			}
+			if !withNL {
+				_ = latch.Close()
+			}
+			if !latch.Matched() {
+				t.Fatalf("withNL=%v Matched() = false across pending/overflow seam, want true", withNL)
+			}
+		}
+	})
+
+	t.Run("overlong_256kb_line_ending_in_bind_error_matches", func(t *testing.T) {
+		t.Parallel()
+		latch := newCollectorPortBindLatch(reserved)
+		line := strings.Repeat("x", collectorMaxPendingDiagLineBytes+4096) +
+			" listen tcp 127.0.0.1:4317: bind: address already in use\n"
+		if _, err := latch.Write([]byte(line)); err != nil {
+			t.Fatalf("Write(overlong bind): %v", err)
+		}
+		if !latch.Matched() {
+			t.Fatal("Matched() = false for >256 KiB line ending in bind error, want true")
+		}
+	})
+
+	t.Run("overlong_256kb_cr_only_line_ending_in_bind_error_matches", func(t *testing.T) {
+		t.Parallel()
+		latch := newCollectorPortBindLatch(reserved)
+		line := strings.Repeat("progress\r", 40000) +
+			"listen tcp 127.0.0.1:4317: bind: address already in use\r"
+		if len(line) <= collectorMaxPendingDiagLineBytes {
+			t.Fatalf("precondition: len(line) = %d, want > %d", len(line), collectorMaxPendingDiagLineBytes)
+		}
+		if _, err := latch.Write([]byte(line)); err != nil {
+			t.Fatalf("Write(cr-only overlong): %v", err)
+		}
+		if err := latch.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if !latch.Matched() {
+			t.Fatal("Matched() = false for >256 KiB CR-only line ending in bind error, want true")
+		}
+	})
+
+	t.Run("overlong_pending_cr_tail_exceeding_window_before_overflow_matches", func(t *testing.T) {
+		t.Parallel()
+		bind := "listen tcp 127.0.0.1:4317: bind: address already in use "
+		payload := strings.Repeat("x", 230000) + "\r" + bind + strings.Repeat("a", 20000) +
+			strings.Repeat("b", 20000) + "\n"
+		for _, chunkSize := range []int{len(payload), 32 * 1024, 4 * 1024} {
+			latch := newCollectorPortBindLatch(reserved)
+			for off := 0; off < len(payload); off += chunkSize {
+				end := min(off+chunkSize, len(payload))
+				if _, err := latch.Write([]byte(payload[off:end])); err != nil {
+					t.Fatalf("chunkSize=%d Write: %v", chunkSize, err)
+				}
+			}
+			if !latch.Matched() {
+				t.Fatalf("chunkSize=%d Matched() = false for pendingTail > 2 KiB after lastCR, want true", chunkSize)
+			}
+		}
+	})
+
+	t.Run("overlong_pending_cr_tail_short_prefix_before_large_overflow_matches", func(t *testing.T) {
+		t.Parallel()
+		bind := "listen tcp 127.0.0.1:4317: bind: address already in use"
+		latch := newCollectorPortBindLatch(reserved)
+		if _, err := latch.Write([]byte(strings.Repeat("x", 1000) + "\r" + bind + " " + strings.Repeat("y", 5000))); err != nil {
+			t.Fatalf("Write(first): %v", err)
+		}
+		if _, err := latch.Write([]byte(strings.Repeat("w", 300000) + "\n")); err != nil {
+			t.Fatalf("Write(second): %v", err)
+		}
+		if !latch.Matched() {
+			t.Fatal("Matched() = false for short-prefix CR tail before large overflow, want true")
+		}
+	})
+
+	t.Run("overlong_pending_before_cr_then_large_overflow_matches", func(t *testing.T) {
+		t.Parallel()
+		bind := "listen tcp 127.0.0.1:4317: bind: address already in use"
+		for _, withNL := range []bool{true, false} {
+			latch := newCollectorPortBindLatch(reserved)
+			part1 := strings.Repeat("x", 1000) + " " + bind + " " + strings.Repeat("y", 2000) + "\r" + strings.Repeat("z", 3000)
+			if _, err := latch.Write([]byte(part1)); err != nil {
+				t.Fatalf("withNL=%v Write(1): %v", withNL, err)
+			}
+			part2 := strings.Repeat("w", 300000)
+			if withNL {
+				part2 += "\n"
+			}
+			if _, err := latch.Write([]byte(part2)); err != nil {
+				t.Fatalf("withNL=%v Write(2): %v", withNL, err)
+			}
+			if !withNL {
+				_ = latch.Close()
+			}
+			if !latch.Matched() {
+				t.Fatalf("withNL=%v Matched() = false for pending clause before CR + overflow, want true", withNL)
+			}
+		}
+	})
+
+	t.Run("overlong_single_write_cr_search_scales_linearly", func(t *testing.T) {
+		t.Parallel()
+		if testing.CoverMode() != "" {
+			t.Skip("skip timing-sensitive scaling check under coverage instrumentation")
+		}
+		runBytes := func(n int) time.Duration {
+			payload := []byte(strings.Repeat("x", n))
+			latch := newCollectorPortBindLatch(reserved)
+			start := time.Now()
+			if _, err := latch.Write(payload); err != nil {
+				t.Fatalf("Write(%d): %v", n, err)
+			}
+			_ = latch.Close()
+			if latch.Matched() {
+				t.Fatalf("Write(%d) unexpectedly matched plain 'x'", n)
+			}
+			return time.Since(start)
+		}
+		_ = runBytes(512 * 1024)
+		dur1M := runBytes(1024 * 1024)
+		dur8M := runBytes(8 * 1024 * 1024)
+		limit := max(400*time.Millisecond, 24*dur1M)
+		if dur8M > limit {
+			t.Fatalf("8 MiB single write took %v > limit %v (1 MiB=%v), want O(N) CR search", dur8M, limit, dur1M)
+		}
+	})
+
+	t.Run("large_pending_overflow_tracks_evicted_quote_state", func(t *testing.T) {
+		t.Parallel()
+		const maxLine = 3072
+		negLatch := newCollectorPortBindLatch(reserved)
+		negLatch.maxLineBytes = maxLine
+		if _, err := negLatch.Write([]byte(`msg="` + strings.Repeat("x", 2500))); err != nil {
+			t.Fatalf("Write(neg1): %v", err)
+		}
+		if _, err := negLatch.Write([]byte(strings.Repeat("y", 1000) + ` listen tcp 127.0.0.1:4317: ok" error="bind: address already in use"` + "\n")); err != nil {
+			t.Fatalf("Write(neg2): %v", err)
+		}
+		if negLatch.Matched() {
+			t.Fatal("Matched() = true for >2 KiB pending overflow quoted non-bind, want false")
+		}
+
+		posLatch := newCollectorPortBindLatch(reserved)
+		posLatch.maxLineBytes = maxLine
+		if _, err := posLatch.Write([]byte(`msg="` + strings.Repeat("x", 2500))); err != nil {
+			t.Fatalf("Write(pos1): %v", err)
+		}
+		if _, err := posLatch.Write([]byte(strings.Repeat("y", 1000) + `" listen tcp 127.0.0.1:4317: note "x" bind: address already in use` + "\n")); err != nil {
+			t.Fatalf("Write(pos2): %v", err)
+		}
+		if !posLatch.Matched() {
+			t.Fatal("Matched() = false for >2 KiB pending overflow unquoted bind, want true")
+		}
+	})
+
+	t.Run("overlong_evicted_escaped_quote_preserves_quote_parity", func(t *testing.T) {
+		t.Parallel()
+		posLatch := newCollectorPortBindLatch(reserved)
+		posLine := `msg="foo \"` + strings.Repeat("x", 300000) +
+			`" listen tcp 127.0.0.1:4317: note "x" bind: address already in use` + "\n"
+		if _, err := posLatch.Write([]byte(posLine)); err != nil {
+			t.Fatalf("Write(pos): %v", err)
+		}
+		if !posLatch.Matched() {
+			t.Fatal("Matched() = false after evicted escaped quote, want true")
+		}
+
+		negLatch := newCollectorPortBindLatch(reserved)
+		negLine := `msg="foo \"` + strings.Repeat("x", 300000) +
+			` listen tcp 127.0.0.1:4317: ok" error="bind: address already in use"` + "\n"
+		if _, err := negLatch.Write([]byte(negLine)); err != nil {
+			t.Fatalf("Write(neg): %v", err)
+		}
+		if negLatch.Matched() {
+			t.Fatal("Matched() = true after evicted escaped quote inside attr, want false")
+		}
+	})
+
+	t.Run("overlong_512_byte_lookback_survives_step_window", func(t *testing.T) {
+		t.Parallel()
+		latch := newCollectorPortBindLatch(reserved)
+		prefix := "listen tcp 127.0.0.1:4317: "
+		pad := strings.Repeat("x", maxBindClauseLookbackBytes-len(prefix))
+		// Align so a 512 B scan runs 1 B before the phrase ends,
+		// leaving 535 + 511 = 1046 B before the next scan (> 1024 B).
+		clauseNoLast := " " + prefix + pad + "address already in us"
+		fillLen := collectorMaxPendingDiagLineBytes + 38400 - len(clauseNoLast)%512
+		line := strings.Repeat("p", fillLen) + clauseNoLast + "e " +
+			strings.Repeat("y", 1000) + "\n"
+		if _, err := latch.Write([]byte(line)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if !latch.Matched() {
+			t.Fatal("Matched() = false for 512-byte lookback clause before 1000 trailing bytes, want true")
+		}
+	})
+
+	t.Run("unrelated_port_with_70kb_cleanup_does_not_match", func(t *testing.T) {
+		t.Parallel()
+		latch := newCollectorPortBindLatch([]string{"127.0.0.1:40451"})
+		if _, err := latch.Write([]byte("listen tcp 127.0.0.1:4317: bind: address already in use\n")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if _, err := latch.Write([]byte(strings.Repeat("cleanup line\n", 6000))); err != nil {
+			t.Fatalf("Write(cleanup): %v", err)
+		}
+		if latch.Matched() {
+			t.Fatal("Matched() = true for unrelated port, want false")
+		}
+	})
 }
 
 func TestShouldRetryCollectorStartup(t *testing.T) {
@@ -81850,82 +82920,16 @@ func TestShouldRetryCollectorStartup(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := shouldRetryCollectorStartup(tc.ctxErr, tc.readyErr, tc.earlyExit, tc.stderrTail, tc.reserved); got != tc.want {
-				t.Fatalf("shouldRetryCollectorStartup(ctxErr=%v, readyErr=%v, earlyExit=%v, stderr=%q, reserved=%v) = %v, want %v",
-					tc.ctxErr, tc.readyErr, tc.earlyExit, tc.stderrTail, tc.reserved, got, tc.want)
+			latch := newCollectorPortBindLatch(tc.reserved)
+			if _, err := latch.Write([]byte(tc.stderrTail)); err != nil {
+				t.Fatalf("latch.Write: %v", err)
+			}
+			_ = latch.Close()
+			if got := shouldRetryCollectorStartupMatched(tc.ctxErr, tc.readyErr, tc.earlyExit, latch.Matched()); got != tc.want {
+				t.Fatalf("shouldRetryCollectorStartupMatched(ctxErr=%v, readyErr=%v, earlyExit=%v, matched=%v) = %v, want %v",
+					tc.ctxErr, tc.readyErr, tc.earlyExit, latch.Matched(), got, tc.want)
 			}
 		})
-	}
-}
-
-func TestBoundedTailBuffer(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		name     string
-		capBytes int
-		writes   []string
-		want     string
-	}{
-		{
-			name:     "retains_exact_tail_across_rolling_writes",
-			capBytes: 10,
-			writes:   []string{"abc", "defg", "hij", "klm", "nopqrs"},
-			want:     "jklmnopqrs",
-		},
-		{
-			name:     "ring_wraparound_across_multiple_full_cycles",
-			capBytes: 6,
-			writes:   []string{"1234", "5678", "90ab", "cd"},
-			want:     "90abcd",
-		},
-		{
-			name:     "single_write_exceeding_cap_retains_tail",
-			capBytes: 8,
-			writes:   []string{"0123456789abcdef"},
-			want:     "89abcdef",
-		},
-		{
-			name:     "partial_to_full_transition_preserves_pre_overflow_bytes",
-			capBytes: 10,
-			writes:   []string{"abcde", "fgh", "ijkl"},
-			want:     "cdefghijkl",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			buf := newBoundedTailBuffer(tc.capBytes)
-			for _, chunk := range tc.writes {
-				n, err := buf.Write([]byte(chunk))
-				if err != nil || n != len(chunk) {
-					t.Fatalf("buf.Write(%q) = (%d, %v), want (%d, nil)", chunk, n, err, len(chunk))
-				}
-			}
-			if got := buf.String(); got != tc.want {
-				t.Fatalf("buf.String() = %q, want %q", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestBoundedTailBufferPreservesTrailingBindError(t *testing.T) {
-	t.Parallel()
-	buf := newBoundedTailBuffer(collectorMaxDiagBytes)
-	padding := strings.Repeat("2026-12-13T00:00:00.000Z\tinfo\tservice\tverbose startup log entry\n", 1400)
-	if _, err := buf.Write([]byte(padding)); err != nil {
-		t.Fatalf("buf.Write(padding) = %v, want nil", err)
-	}
-	finalErr := "Error: failed to start extensions: listen tcp 127.0.0.1:40451: bind: address already in use\n"
-	if _, err := buf.Write([]byte(finalErr)); err != nil {
-		t.Fatalf("buf.Write(finalErr) = %v, want nil", err)
-	}
-	tail := buf.String()
-	if got, want := len(tail), collectorMaxDiagBytes; got != want {
-		t.Fatalf("len(buf.String()) = %d, want %d", got, want)
-	}
-	reserved := []string{"127.0.0.1:40451"}
-	if got := isCollectorStartupPortBindText(tail, reserved); !got {
-		t.Fatalf("isCollectorStartupPortBindText(tail(%d bytes), %v) = %v, want true", len(tail), reserved, got)
 	}
 }
 
@@ -82258,6 +83262,42 @@ service:
 		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FILE", stateFile)
 		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FAIL_COUNT", "1")
 		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_TARGET", "verbose_stderr_and_stdout_prefix")
+
+		bin := configureCollectorHelperEnv(t, "ok")
+		cfg := RunnerConfig{
+			Mode:            ModeCollector,
+			CollectorBin:    bin,
+			CollectorConfig: cfgPath,
+			Signals:         []string{"logs"},
+			Workers:         1,
+			BatchSize:       4,
+			maxBatches:      1,
+			Duration:        5 * time.Second,
+		}
+		if err := cfg.Normalize(); err != nil {
+			t.Fatalf("Normalize: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+
+		res, softErr, hardErr := runCollectorSingleSignal(ctx, cfg, "logs")
+		if hardErr != nil || softErr != nil {
+			t.Fatalf("runCollectorSingleSignal() hardErr=%v softErr=%v, want nil/nil after retry", hardErr, softErr)
+		}
+		if res.DeliveredRows != 4 || !res.UniqueDeliveryVerified {
+			t.Fatalf("res.DeliveredRows=%d res.UniqueDeliveryVerified=%v, want 4/true", res.DeliveredRows, res.UniqueDeliveryVerified)
+		}
+		attempts := readAttempts(t, stateFile)
+		if _, err := checkRecoveryAttempts(attempts, 1); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("retries_when_early_bind_followed_by_70kb_stderr_cleanup", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "collide-early-70kb.log")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FILE", stateFile)
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_FAIL_COUNT", "1")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_PORT_COLLIDE_TARGET", "early_bind_then_70kb_cleanup")
 
 		bin := configureCollectorHelperEnv(t, "ok")
 		cfg := RunnerConfig{
