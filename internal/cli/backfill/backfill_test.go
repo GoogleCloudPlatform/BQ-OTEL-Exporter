@@ -937,13 +937,16 @@ func TestRedactionRejectsBlockedLogIdentityAttributes(t *testing.T) {
 }
 
 func TestRunWarnsOnRedactedFallbackIdentityAttrs(t *testing.T) {
-	t.Run("warns for unset and explicit attributes on logs and auto signals", func(t *testing.T) {
-		cases := []struct {
-			name       string
-			signal     string
-			edit       func(*Config)
-			wantSubs   []string
+	t.Run("warns once per affected column per run across multiple objects and repeated runs", func(t *testing.T) {
+		type wantWarning struct {
+			subs       []string
 			rejectSubs []string
+		}
+		cases := []struct {
+			name         string
+			signal       string
+			edit         func(*Config)
+			wantWarnings []wantWarning
 		}{
 			{
 				name:   "unset log_name_attribute with log.iostream blocked",
@@ -951,10 +954,15 @@ func TestRunWarnsOnRedactedFallbackIdentityAttrs(t *testing.T) {
 				edit: func(c *Config) {
 					c.BlockedKeys = []string{" LOG.IOSTREAM "}
 				},
-				wantSubs: []string{
-					"while logs.log_name_attribute is unset",
-					"populated on every record",
-					"matched_attributes=log.iostream",
+				wantWarnings: []wantWarning{
+					{
+						subs: []string{
+							"while logs.log_name_attribute is unset",
+							"may use a masked fallback for log_name",
+							"with a non-empty string on every record",
+							"matched_attributes=log.iostream",
+						},
+					},
 				},
 			},
 			{
@@ -963,11 +971,21 @@ func TestRunWarnsOnRedactedFallbackIdentityAttrs(t *testing.T) {
 				edit: func(c *Config) {
 					c.BlockedKeys = []string{"gcp.*"}
 				},
-				wantSubs: []string{
-					"while logs.insert_id_attribute is unset",
-					"matched_attributes=gcp.insert.id,gcp.insert_id",
-					"while logs.log_name_attribute is unset",
-					"matched_attributes=gcp.log_name",
+				wantWarnings: []wantWarning{
+					{
+						subs: []string{
+							"while logs.insert_id_attribute is unset",
+							"may use a masked fallback for insert_id",
+							"matched_attributes=gcp.insert.id,gcp.insert_id",
+						},
+					},
+					{
+						subs: []string{
+							"while logs.log_name_attribute is unset",
+							"may use a masked fallback for log_name",
+							"matched_attributes=gcp.log_name",
+						},
+					},
 				},
 			},
 			{
@@ -978,21 +996,35 @@ func TestRunWarnsOnRedactedFallbackIdentityAttrs(t *testing.T) {
 					c.InsertIDAttribute = "custom.insert_id"
 					c.LogNameAttribute = "custom.log_name"
 				},
-				wantSubs: []string{
-					`records that omit logs.insert_id_attribute ("custom.insert_id") will fall back`,
-					"ensure every record carries logs.insert_id_attribute",
-					"matched_attributes=gcp.insert.id",
-					`records that omit logs.log_name_attribute ("custom.log_name") will fall back`,
-					"ensure every record carries logs.log_name_attribute",
-					"matched_attributes=log.iostream",
+				wantWarnings: []wantWarning{
+					{
+						subs: []string{
+							`records without a non-empty string in logs.insert_id_attribute ("custom.insert_id") may use a masked fallback for insert_id`,
+							"ensure every record sets logs.insert_id_attribute to a non-empty string",
+							"matched_attributes=gcp.insert.id",
+						},
+						rejectSubs: []string{"is unset"},
+					},
+					{
+						subs: []string{
+							`records without a non-empty string in logs.log_name_attribute ("custom.log_name") may use a masked fallback for log_name`,
+							"ensure every record sets logs.log_name_attribute to a non-empty string",
+							"matched_attributes=log.iostream",
+						},
+						rejectSubs: []string{"is unset"},
+					},
 				},
-				rejectSubs: []string{"is unset"},
 			},
 		}
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				e := newTestEnv(t)
+				ld1, _ := newLogs(1, "first object", logTime)
+				ld2, _ := newLogs(1, "second object", logTime.Add(time.Second))
+				e.gcs.put("exports/logs-1.jsonl", jsonl(logsJSON(t, ld1)))
+				e.gcs.put("exports/logs-2.jsonl", jsonl(logsJSON(t, ld2)))
+
 				cfg := e.config()
 				cfg.Signal = tc.signal
 				cfg.Redact = true
@@ -1001,18 +1033,42 @@ func TestRunWarnsOnRedactedFallbackIdentityAttrs(t *testing.T) {
 				cfg.OnWarning = func(msg string) {
 					warnings = append(warnings, msg)
 				}
-				if rep := mustRun(t, cfg); !rep.Complete() {
-					t.Fatalf("Complete() = false: %+v", rep.Failures)
-				}
-				joined := strings.Join(warnings, "\n")
-				for _, want := range tc.wantSubs {
-					if !strings.Contains(joined, want) {
-						t.Errorf("warnings %q missing %q", joined, want)
+
+				for runNum := 1; runNum <= 2; runNum++ {
+					warnings = nil
+					rep := mustRun(t, cfg)
+					if !rep.Complete() {
+						t.Fatalf("run %d: Complete() = false: %+v", runNum, rep.Failures)
 					}
-				}
-				for _, reject := range tc.rejectSubs {
-					if strings.Contains(joined, reject) {
-						t.Errorf("warnings %q unexpectedly contained %q", joined, reject)
+					if rep.Objects != 2 {
+						t.Fatalf("run %d: Objects = %d, want 2", runNum, rep.Objects)
+					}
+					if len(warnings) != len(tc.wantWarnings) {
+						t.Fatalf("run %d: emitted %d warning(s), want %d: %q", runNum, len(warnings), len(tc.wantWarnings), warnings)
+					}
+					for _, want := range tc.wantWarnings {
+						matches := 0
+						for _, got := range warnings {
+							ok := true
+							for _, sub := range want.subs {
+								if !strings.Contains(got, sub) {
+									ok = false
+									break
+								}
+							}
+							if !ok {
+								continue
+							}
+							for _, reject := range want.rejectSubs {
+								if strings.Contains(got, reject) {
+									t.Errorf("run %d: warning %q unexpectedly contained %q", runNum, got, reject)
+								}
+							}
+							matches++
+						}
+						if matches != 1 {
+							t.Errorf("run %d: matched %d warnings for %v, want exactly 1 (warnings=%q)", runNum, matches, want.subs, warnings)
+						}
 					}
 				}
 			})

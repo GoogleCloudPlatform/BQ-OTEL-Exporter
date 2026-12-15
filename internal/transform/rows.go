@@ -444,12 +444,12 @@ type RedactionFallbackCollision struct {
 func (c RedactionFallbackCollision) Message() string {
 	if c.ExplicitAttribute == "" {
 		return fmt.Sprintf(
-			"redaction.blocked_keys matches built-in fallback %s attribute(s) while %s is unset; matching records will have those attributes masked before %s resolution (configure an explicit %s populated on every record or narrow redaction.blocked_keys)",
+			"redaction.blocked_keys matches built-in fallback %s attribute(s) while %s is unset; records without a non-empty string in an earlier unblocked fallback may use a masked fallback for %s (configure an explicit %s with a non-empty string on every record or narrow redaction.blocked_keys)",
 			c.Column, c.ConfigField, c.Column, c.ConfigField,
 		)
 	}
 	return fmt.Sprintf(
-		"redaction.blocked_keys matches built-in fallback %s attribute(s); records that omit %s (%q) will fall back to those attributes and have them masked before %s resolution (ensure every record carries %s or narrow redaction.blocked_keys)",
+		"redaction.blocked_keys matches built-in fallback %s attribute(s); records without a non-empty string in %s (%q) may use a masked fallback for %s (ensure every record sets %s to a non-empty string or narrow redaction.blocked_keys)",
 		c.Column, c.ConfigField, c.ExplicitAttribute, c.Column, c.ConfigField,
 	)
 }

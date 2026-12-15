@@ -119,9 +119,11 @@ type Config struct {
 	// this pointer and its sync.Once. It is not a configuration key.
 	deprecations *configDeprecations `mapstructure:"-"`
 
-	// redactionFallbackWarn deduplicates fallback identity warnings across
-	// logs exporters or shallow Config copies sharing this block. It is not
-	// a configuration key.
+	// redactionFallbackWarn deduplicates identical fallback identity warnings
+	// (keyed by column, explicit attribute, and matched fallback keys) across
+	// logs exporters or shallow Config copies sharing this block. Direct Config
+	// struct literals leave it nil and warn on every construction. It is not a
+	// configuration key.
 	redactionFallbackWarn *redactionFallbackWarnState `mapstructure:"-"`
 }
 
@@ -441,6 +443,12 @@ type OffloadConfig struct {
 // transform, on a copy of the batch, so the Storage Write API, the GCS
 // offloader, the record fingerprints, and the quarantine table only ever see
 // the masked form.
+//
+// Startup warnings for redaction.blocked_keys matching built-in fallback log
+// identity attributes are deduplicated per distinct warning (column, explicit
+// attribute, and matched keys) on Configs initialized by CreateDefaultConfig
+// or Unmarshal; direct Config struct literals leave the deduplication state
+// nil and warn on every logs exporter construction.
 type RedactionConfig struct {
 	Enabled bool `mapstructure:"enabled"`
 	// BlockedKeys are attribute keys whose whole value is replaced by
