@@ -3577,7 +3577,11 @@ func TestBatchUploadCacheCreatorDeadlineBounding(t *testing.T) {
 				cancel()
 			}()
 			cachedCtx, release := WithScopedBatchUploadCache(parentCtx)
+			wg.Wait()
 			cache := BatchUploadCacheFromContext(cachedCtx)
+			if cache == nil {
+				t.Fatal("BatchUploadCacheFromContext returned nil")
+			}
 			_, _, _ = cache.DoMeta(cachedCtx, "k-race", func(leaderCtx context.Context) (BatchUploadResult, error) {
 				if err := leaderCtx.Err(); err != nil {
 					return BatchUploadResult{}, err
@@ -3585,7 +3589,6 @@ func TestBatchUploadCacheCreatorDeadlineBounding(t *testing.T) {
 				return BatchUploadResult{Version: "ok"}, nil
 			})
 			release()
-			wg.Wait()
 		}
 	})
 }

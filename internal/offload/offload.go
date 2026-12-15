@@ -128,13 +128,14 @@ func contentTypesCompatible(existing, requested string) bool {
 	return true
 }
 
-// OffloadErrorOperation identifies the object-store operation that failed.
-type OffloadErrorOperation string
+// ErrorOperation identifies the object-store operation that failed.
+type ErrorOperation string
 
+// ErrorOperation values identifying which object-store operation failed.
 const (
-	OffloadOpUnknown     OffloadErrorOperation = ""
-	OffloadOpUpload      OffloadErrorOperation = "upload"
-	OffloadOpMetadataGet OffloadErrorOperation = "metadata_get"
+	OpUnknown     ErrorOperation = ""
+	OpUpload      ErrorOperation = "upload"
+	OpMetadataGet ErrorOperation = "metadata_get"
 )
 
 // GCSHTTPError is returned by GCSBlobStore when a GCS HTTP request returns a
@@ -147,7 +148,7 @@ type GCSHTTPError struct {
 	StatusCode int
 	Status     string
 	Body       string
-	Operation  OffloadErrorOperation
+	Operation  ErrorOperation
 }
 
 func (e *GCSHTTPError) Error() string {
@@ -156,9 +157,9 @@ func (e *GCSHTTPError) Error() string {
 	}
 	opDesc := "request"
 	switch e.Operation {
-	case OffloadOpUpload:
+	case OpUpload:
 		opDesc = "upload"
-	case OffloadOpMetadataGet:
+	case OpMetadataGet:
 		opDesc = "metadata lookup"
 	}
 	if statusText := http.StatusText(e.StatusCode); statusText != "" {
@@ -170,29 +171,29 @@ func (e *GCSHTTPError) Error() string {
 // ClassifyOffloadFailure maps an offload upload error to a bounded telemetry
 // error class label, reports whether the failure is permanent, and reports
 // which object-store operation failed.
-func ClassifyOffloadFailure(err error) (errorCode string, permanent bool, op OffloadErrorOperation) {
+func ClassifyOffloadFailure(err error) (errorCode string, permanent bool, op ErrorOperation) {
 	if err == nil {
-		return "", false, OffloadOpUnknown
+		return "", false, OpUnknown
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return "request_canceled", false, OffloadOpUnknown
+		return "request_canceled", false, OpUnknown
 	}
 	if errors.Is(err, errObjectContentTypeMismatch) {
-		return "content_type_mismatch", true, OffloadOpMetadataGet
+		return "content_type_mismatch", true, OpMetadataGet
 	}
 	var md5Err *ObjectMD5MismatchError
 	if (errors.As(err, &md5Err) && md5Err != nil) || errors.Is(err, errObjectMD5Mismatch) {
-		return "md5_mismatch", true, OffloadOpUpload
+		return "md5_mismatch", true, OpUpload
 	}
 	var sizeErr *ObjectSizeMismatchError
 	if (errors.As(err, &sizeErr) && sizeErr != nil) || errors.Is(err, errObjectSizeMismatch) {
-		return "size_mismatch", true, OffloadOpMetadataGet
+		return "size_mismatch", true, OpMetadataGet
 	}
 	var httpErr *GCSHTTPError
 	if errors.As(err, &httpErr) && httpErr != nil {
 		op = httpErr.Operation
-		if op == OffloadOpUnknown {
-			op = OffloadOpUpload
+		if op == OpUnknown {
+			op = OpUpload
 		}
 		switch httpErr.StatusCode {
 		case http.StatusBadRequest:
@@ -219,7 +220,7 @@ func ClassifyOffloadFailure(err error) (errorCode string, permanent bool, op Off
 			}
 		}
 	}
-	return "unknown", false, OffloadOpUnknown
+	return "unknown", false, OpUnknown
 }
 
 // ClassifyOffloadError maps an offload upload error to a bounded telemetry
@@ -489,10 +490,12 @@ type redactedNetError struct {
 	netErr net.Error
 }
 
-func (e *redactedNetError) Error() string   { return e.msg }
-func (e *redactedNetError) Timeout() bool   { return e.netErr.Timeout() }
-func (e *redactedNetError) Temporary() bool { return e.netErr.Temporary() }
-func (e *redactedNetError) Unwrap() error   { return e.netErr }
+func (e *redactedNetError) Error() string { return e.msg }
+func (e *redactedNetError) Timeout() bool { return e.netErr.Timeout() }
+func (e *redactedNetError) Temporary() bool {
+	return e.netErr.Temporary() //nolint:staticcheck // Required to satisfy net.Error.
+}
+func (e *redactedNetError) Unwrap() error { return e.netErr }
 
 // redactedLeafError replaces an arbitrary leaf error's string with a fixed
 // safe message while retaining identity matching (errors.Is) for callers that
@@ -534,17 +537,17 @@ func sanitizeTransportCause(err error) error {
 		// Guard a directly typed-nil *url.Error before calling Unwrap() or
 		// checking net.Error, because (*url.Error).Unwrap dereferences e.Err
 		// and *url.Error implements net.Error.
-		if direct, ok := err.(*url.Error); ok {
+		if direct, ok := err.(*url.Error); ok { //nolint:errorlint // Inspecting current unwrapped layer explicitly in walk loop.
 			if direct == nil || direct.Err == nil {
 				return errors.New("HTTP request failed")
 			}
 			err = direct.Err
 			continue
 		}
-		if err == context.Canceled || err == context.DeadlineExceeded || err == io.EOF || err == io.ErrUnexpectedEOF {
+		if err == context.Canceled || err == context.DeadlineExceeded || err == io.EOF || err == io.ErrUnexpectedEOF { //nolint:errorlint // Inspecting current unwrapped layer explicitly in walk loop.
 			return err
 		}
-		if ne, ok := err.(net.Error); ok {
+		if ne, ok := err.(net.Error); ok { //nolint:errorlint // Inspecting current unwrapped layer explicitly in walk loop.
 			// Ensure a nested *url.Error cannot hide inside a custom net.Error.
 			var nestedURL *url.Error
 			if !errors.As(err, &nestedURL) {
@@ -645,7 +648,7 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 		return ObjectMetadata{}, &GCSHTTPError{
 			StatusCode: resp.StatusCode,
 			Status:     http.StatusText(resp.StatusCode),
-			Operation:  OffloadOpUpload,
+			Operation:  OpUpload,
 		}
 	}
 	if readErr != nil {
@@ -691,7 +694,7 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 		return ObjectMetadata{}, fmt.Errorf("GCS metadata lookup after HTTP 412: %w", &GCSHTTPError{
 			StatusCode: resp.StatusCode,
 			Status:     http.StatusText(resp.StatusCode),
-			Operation:  OffloadOpMetadataGet,
+			Operation:  OpMetadataGet,
 		})
 	}
 	if readErr != nil {

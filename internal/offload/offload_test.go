@@ -1103,32 +1103,32 @@ func TestGCSHTTPErrorAndClassifyOffloadError(t *testing.T) {
 		err      error
 		wantCode string
 		wantPerm bool
-		wantOp   OffloadErrorOperation
+		wantOp   ErrorOperation
 	}{
-		{&GCSHTTPError{StatusCode: http.StatusBadRequest, Status: "400 Bad Request"}, "http_400", true, OffloadOpUpload},
-		{&GCSHTTPError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"}, "http_401", false, OffloadOpUpload},
-		{fmt.Errorf("GCS metadata lookup after HTTP 412: %w", &GCSHTTPError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized", Operation: OffloadOpMetadataGet}), "http_401", false, OffloadOpMetadataGet},
-		{fmt.Errorf("GCS metadata lookup after HTTP 412: %w", &GCSHTTPError{StatusCode: http.StatusForbidden, Status: "403 Forbidden", Operation: OffloadOpMetadataGet}), "http_403", true, OffloadOpMetadataGet},
-		{(*GCSHTTPError)(nil), "unknown", false, OffloadOpUnknown},
-		{&GCSHTTPError{StatusCode: http.StatusForbidden, Status: "403 Forbidden", Body: "access denied"}, "http_403", true, OffloadOpUpload},
-		{&GCSHTTPError{StatusCode: http.StatusNotFound, Status: "404 Not Found"}, "http_404", true, OffloadOpUpload},
-		{&GCSHTTPError{StatusCode: http.StatusRequestTimeout, Status: "408 Request Timeout"}, "http_408", false, OffloadOpUpload},
-		{&GCSHTTPError{StatusCode: http.StatusTooManyRequests, Status: "429 Too Many Requests"}, "http_429", false, OffloadOpUpload},
-		{&GCSHTTPError{StatusCode: http.StatusUnprocessableEntity, Status: "422 Unprocessable"}, "http_4xx", true, OffloadOpUpload},
-		{&GCSHTTPError{StatusCode: http.StatusServiceUnavailable, Status: "503 Service Unavailable"}, "http_5xx", false, OffloadOpUpload},
-		{errObjectContentTypeMismatch, "content_type_mismatch", true, OffloadOpMetadataGet},
-		{fmt.Errorf("wrapped: %w", errObjectContentTypeMismatch), "content_type_mismatch", true, OffloadOpMetadataGet},
-		{&ObjectMD5MismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreMD5: "1111", LocalMD5: "2222"}, "md5_mismatch", true, OffloadOpUpload},
-		{fmt.Errorf("wrapped: %w", &ObjectMD5MismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreMD5: "1111", LocalMD5: "2222"}), "md5_mismatch", true, OffloadOpUpload},
-		{(*ObjectMD5MismatchError)(nil), "unknown", false, OffloadOpUnknown},
-		{errObjectMD5Mismatch, "md5_mismatch", true, OffloadOpUpload},
-		{&ObjectSizeMismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreSize: 128, LocalSize: 64}, "size_mismatch", true, OffloadOpMetadataGet},
-		{fmt.Errorf("wrapped: %w", &ObjectSizeMismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreSize: 128, LocalSize: 64}), "size_mismatch", true, OffloadOpMetadataGet},
-		{(*ObjectSizeMismatchError)(nil), "unknown", false, OffloadOpUnknown},
-		{errObjectSizeMismatch, "size_mismatch", true, OffloadOpMetadataGet},
-		{context.Canceled, "request_canceled", false, OffloadOpUnknown},
-		{context.DeadlineExceeded, "request_canceled", false, OffloadOpUnknown},
-		{errors.New("socket reset"), "unknown", false, OffloadOpUnknown},
+		{&GCSHTTPError{StatusCode: http.StatusBadRequest, Status: "400 Bad Request"}, "http_400", true, OpUpload},
+		{&GCSHTTPError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"}, "http_401", false, OpUpload},
+		{fmt.Errorf("GCS metadata lookup after HTTP 412: %w", &GCSHTTPError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized", Operation: OpMetadataGet}), "http_401", false, OpMetadataGet},
+		{fmt.Errorf("GCS metadata lookup after HTTP 412: %w", &GCSHTTPError{StatusCode: http.StatusForbidden, Status: "403 Forbidden", Operation: OpMetadataGet}), "http_403", true, OpMetadataGet},
+		{(*GCSHTTPError)(nil), "unknown", false, OpUnknown},
+		{&GCSHTTPError{StatusCode: http.StatusForbidden, Status: "403 Forbidden", Body: "access denied"}, "http_403", true, OpUpload},
+		{&GCSHTTPError{StatusCode: http.StatusNotFound, Status: "404 Not Found"}, "http_404", true, OpUpload},
+		{&GCSHTTPError{StatusCode: http.StatusRequestTimeout, Status: "408 Request Timeout"}, "http_408", false, OpUpload},
+		{&GCSHTTPError{StatusCode: http.StatusTooManyRequests, Status: "429 Too Many Requests"}, "http_429", false, OpUpload},
+		{&GCSHTTPError{StatusCode: http.StatusUnprocessableEntity, Status: "422 Unprocessable"}, "http_4xx", true, OpUpload},
+		{&GCSHTTPError{StatusCode: http.StatusServiceUnavailable, Status: "503 Service Unavailable"}, "http_5xx", false, OpUpload},
+		{errObjectContentTypeMismatch, "content_type_mismatch", true, OpMetadataGet},
+		{fmt.Errorf("wrapped: %w", errObjectContentTypeMismatch), "content_type_mismatch", true, OpMetadataGet},
+		{&ObjectMD5MismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreMD5: "1111", LocalMD5: "2222"}, "md5_mismatch", true, OpUpload},
+		{fmt.Errorf("wrapped: %w", &ObjectMD5MismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreMD5: "1111", LocalMD5: "2222"}), "md5_mismatch", true, OpUpload},
+		{(*ObjectMD5MismatchError)(nil), "unknown", false, OpUnknown},
+		{errObjectMD5Mismatch, "md5_mismatch", true, OpUpload},
+		{&ObjectSizeMismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreSize: 128, LocalSize: 64}, "size_mismatch", true, OpMetadataGet},
+		{fmt.Errorf("wrapped: %w", &ObjectSizeMismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreSize: 128, LocalSize: 64}), "size_mismatch", true, OpMetadataGet},
+		{(*ObjectSizeMismatchError)(nil), "unknown", false, OpUnknown},
+		{errObjectSizeMismatch, "size_mismatch", true, OpMetadataGet},
+		{context.Canceled, "request_canceled", false, OpUnknown},
+		{context.DeadlineExceeded, "request_canceled", false, OpUnknown},
+		{errors.New("socket reset"), "unknown", false, OpUnknown},
 	}
 
 	for _, tc := range cases {
@@ -3001,6 +3001,9 @@ func TestOffloaderQuarantineOffloadBoundsAndConcurrentPool(t *testing.T) {
 			entered := make(chan struct{})
 			var enteredOnce sync.Once
 			aborted := make(chan error, 4)
+			var followArrivals atomic.Int32
+			bothFollowIn := make(chan struct{})
+			var bothFollowOnce sync.Once
 			deadlineStore := &blockingMetaStore{
 				writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
 					if blockUploads.Load() {
@@ -3009,7 +3012,15 @@ func TestOffloaderQuarantineOffloadBoundsAndConcurrentPool(t *testing.T) {
 						aborted <- ctx.Err()
 						return ObjectMetadata{}, ctx.Err()
 					}
-					return ObjectMetadata{Version: "recovered-after-q-deadline"}, nil
+					if followArrivals.Add(1) == 2 {
+						bothFollowOnce.Do(func() { close(bothFollowIn) })
+					}
+					select {
+					case <-bothFollowIn:
+						return ObjectMetadata{Version: "recovered-after-q-deadline"}, nil
+					case <-ctx.Done():
+						return ObjectMetadata{}, ctx.Err()
+					}
 				},
 			}
 			qOff, err := New(deadlineStore, Options{
@@ -3066,14 +3077,27 @@ func TestOffloaderQuarantineOffloadBoundsAndConcurrentPool(t *testing.T) {
 			}
 
 			blockUploads.Store(false)
+			// Launch both follow-up uploads concurrently and hold them in the
+			// fake store until both have entered simultaneously so leaking 1 of
+			// the 2 semaphore permits fails reliably.
+			var wg sync.WaitGroup
+			followErrs := make([]error, 2)
+			followRefs := make([][]transform.PayloadRef, 2)
 			for slot := range 2 {
-				followCtx, followCancel := context.WithTimeout(context.Background(), time.Second)
-				sp := ptrace.NewSpan()
-				sp.Attributes().PutStr("k", fmt.Sprintf("slot-%d-", slot)+strings.Repeat("R", subMinOffload))
-				refs, ferr := qOff.OffloadSpan(followCtx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
-				followCancel()
-				if ferr != nil || len(refs) != 1 || refs[0].ObjectRef.Version != "recovered-after-q-deadline" {
-					t.Fatalf("follow-up OffloadSpan[%d] = (%+v, %v), want immediate semaphore recovery", slot, refs, ferr)
+				wg.Add(1)
+				go func(slot int) {
+					defer wg.Done()
+					followCtx, followCancel := context.WithTimeout(context.Background(), time.Second)
+					defer followCancel()
+					sp := ptrace.NewSpan()
+					sp.Attributes().PutStr("k", fmt.Sprintf("slot-%d-", slot)+strings.Repeat("R", subMinOffload))
+					followRefs[slot], followErrs[slot] = qOff.OffloadSpan(followCtx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+				}(slot)
+			}
+			wg.Wait()
+			for slot := range 2 {
+				if followErrs[slot] != nil || len(followRefs[slot]) != 1 || followRefs[slot][0].ObjectRef.Version != "recovered-after-q-deadline" {
+					t.Fatalf("concurrent follow-up OffloadSpan[%d] = (%+v, %v), want immediate recovery of both semaphore permits", slot, followRefs[slot], followErrs[slot])
 				}
 			}
 		})
@@ -4961,7 +4985,7 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 				if !strings.Contains(err.Error(), "404") || !strings.Contains(err.Error(), "upload") {
 					t.Errorf("err = %q, want safe status 404 and upload description", err.Error())
 				}
-				if code, perm, op := ClassifyOffloadFailure(err); code != "http_404" || !perm || op != OffloadOpUpload {
+				if code, perm, op := ClassifyOffloadFailure(err); code != "http_404" || !perm || op != OpUpload {
 					t.Errorf("ClassifyOffloadFailure() = (%q, %v, %q), want (http_404, true, upload)", code, perm, op)
 				}
 			})
@@ -4997,7 +5021,7 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 				if !strings.Contains(err.Error(), "403") || !strings.Contains(err.Error(), "metadata lookup") {
 					t.Errorf("err = %q, want safe status 403 and metadata lookup description", err.Error())
 				}
-				if code, perm, op := ClassifyOffloadFailure(err); code != "http_403" || !perm || op != OffloadOpMetadataGet {
+				if code, perm, op := ClassifyOffloadFailure(err); code != "http_403" || !perm || op != OpMetadataGet {
 					t.Errorf("ClassifyOffloadFailure() = (%q, %v, %q), want (http_403, true, metadata_get)", code, perm, op)
 				}
 			})
@@ -5164,6 +5188,13 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 							_, _ = fmt.Fprintf(conn, "GARBAGE_STATUS %s %s=%s\r\n\r\n", reqLine, qKeyMarker, qValMarker)
 						},
 					},
+					{
+						name: "post_unsupported_transfer_encoding_echoing_uri",
+						respond: func(reqLine string, conn net.Conn) {
+							_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding: bogus-%s-%s=%s-%s\r\nConnection: close\r\n\r\n",
+								pathMarker, qKeyMarker, qValMarker, reqLine)
+						},
+					},
 				}
 
 				for _, tc := range rawCases {
@@ -5180,7 +5211,7 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 
 						_, err = store.WriteObjectWithMetadata(t.Context(), bucketMarker, objectMarker, "text/plain", payload)
 						assertNoURLMarkers(t, err)
-						for _, wireLeak := range []string{"Location:", "X-Reflected:", "NOT_HTTP_RESPONSE", "GARBAGE_STATUS"} {
+						for _, wireLeak := range []string{"Location:", "X-Reflected:", "NOT_HTTP_RESPONSE", "GARBAGE_STATUS", "bogus-"} {
 							if strings.Contains(err.Error(), wireLeak) {
 								t.Errorf("err %q leaked wire fragment %q", err.Error(), wireLeak)
 							}
