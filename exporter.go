@@ -110,6 +110,8 @@ type signalExporter struct {
 	lifetimeCtx    context.Context
 	lifetimeCancel context.CancelFunc
 	authCleanup    []func()
+	// tvfRetryDelay overrides companion TVF conflict backoff in unit tests.
+	tvfRetryDelay func(int) time.Duration
 
 	// writerMu guards writer and quarantine between concurrent push calls and
 	// shutdown detach. Always released before any network call or wait.

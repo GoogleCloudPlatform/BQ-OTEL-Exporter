@@ -1050,3 +1050,183 @@ func TestDocsSchemaRationaleDedupTieOrderingRejectsMutations(t *testing.T) {
 		})
 	}
 }
+
+func companionTVFDocsProblems(readme, configInventory, schemaRationale string) []string {
+	readme = docsNormalizeEOL(readme)
+	configInventory = docsNormalizeEOL(configInventory)
+	schemaRationale = docsNormalizeEOL(schemaRationale)
+	var problems []string
+
+	findRow := func(doc, prefix string) string {
+		for _, line := range docsLines(doc) {
+			if strings.HasPrefix(line, prefix) {
+				return line
+			}
+		}
+		return ""
+	}
+
+	// Scope config-inventory check to the exact auto_create.companion_tvfs row
+	// so sibling rows cannot mask missing permissions or prerequisite views.
+	invRow := findRow(configInventory, "| `auto_create.companion_tvfs` |")
+	if invRow == "" {
+		problems = append(problems, "docs/config-inventory.md missing auto_create.companion_tvfs table row")
+	} else {
+		for _, tok := range []string{
+			"`bigquery.jobs.create`",
+			"`bigquery.routines.create`",
+			"`bigquery.routines.update`",
+			"`v_gen_ai_spans`",
+			"`v_gen_ai_metrics`",
+		} {
+			if !strings.Contains(invRow, tok) {
+				problems = append(problems, fmt.Sprintf("docs/config-inventory.md auto_create.companion_tvfs row missing %s", tok))
+			}
+		}
+	}
+
+	const tvfRationaleHeading = "## Partition pruning, `allow_unprunable_views`, and bounded-window TVFs\n"
+	if start, end, ok := markdownSectionBounds(schemaRationale, tvfRationaleHeading); !ok {
+		problems = append(problems, docsSchemaRationaleRelPath+" missing bounded-window TVFs section")
+	} else {
+		norm := strings.Join(strings.Fields(schemaRationale[start:end]), " ")
+		for _, tok := range []string{
+			"`auto_create.companion_tvfs: true`",
+			"`bigquery.jobs.create`",
+			"`bigquery.routines.create`",
+			"`bigquery.routines.update`",
+			"`v_gen_ai_spans`",
+			"`v_gen_ai_metrics`",
+		} {
+			if !strings.Contains(norm, tok) {
+				problems = append(problems, fmt.Sprintf("%s bounded-window TVFs section missing %s", docsSchemaRationaleRelPath, tok))
+			}
+		}
+	}
+
+	// Scope README checks to the Configuration table row and the ## IAM table row
+	// so unrelated sections cannot mask missing config or IAM documentation.
+	for _, sec := range []struct {
+		heading   string
+		rowPrefix string
+		label     string
+		tokens    []string
+	}{
+		{
+			heading:   "## Configuration\n",
+			rowPrefix: "| `auto_create.companion_tvfs`",
+			label:     "README.md ## Configuration auto_create.companion_tvfs row",
+			tokens: []string{
+				"`bigquery.jobs.create`",
+				"`bigquery.routines.create`",
+				"`bigquery.routines.update`",
+				"`v_gen_ai_spans`",
+				"`v_gen_ai_metrics`",
+			},
+		},
+		{
+			heading:   "## IAM\n",
+			rowPrefix: "| Auto-create companion TVFs (`auto_create.companion_tvfs`)",
+			label:     "README.md ## IAM companion TVFs row",
+			tokens: []string{
+				"`bigquery.jobs.create`",
+				"`bigquery.routines.create`",
+				"`bigquery.routines.update`",
+				"`v_gen_ai_spans`",
+				"`v_gen_ai_metrics`",
+			},
+		},
+	} {
+		start, end, ok := markdownSectionBounds(readme, sec.heading)
+		if !ok {
+			problems = append(problems, sec.label+": section not found")
+			continue
+		}
+		row := findRow(readme[start:end], sec.rowPrefix)
+		if row == "" {
+			problems = append(problems, sec.label+" not found")
+			continue
+		}
+		for _, tok := range sec.tokens {
+			if !strings.Contains(row, tok) {
+				problems = append(problems, fmt.Sprintf("%s missing %s", sec.label, tok))
+			}
+		}
+	}
+
+	return problems
+}
+
+func TestDocsCompanionTVFAlignment(t *testing.T) {
+	problems := companionTVFDocsProblems(
+		testsupport.ReadRepoText(t, "README.md"),
+		testsupport.ReadRepoText(t, "docs/config-inventory.md"),
+		testsupport.ReadRepoText(t, docsSchemaRationaleRelPath),
+	)
+	for _, p := range problems {
+		t.Error(p)
+	}
+}
+
+func TestDocsCompanionTVFAlignmentRejectsMutations(t *testing.T) {
+	baseReadme := docsNormalizeEOL(testsupport.ReadRepoText(t, "README.md"))
+	baseInventory := docsNormalizeEOL(testsupport.ReadRepoText(t, "docs/config-inventory.md"))
+	baseRationale := docsNormalizeEOL(testsupport.ReadRepoText(t, docsSchemaRationaleRelPath))
+
+	cases := []struct {
+		name      string
+		readme    string
+		inventory string
+		rationale string
+		wantSubs  string
+	}{
+		{
+			name:      "clean_baseline",
+			readme:    baseReadme,
+			inventory: baseInventory,
+			rationale: baseRationale,
+		},
+		{
+			name:      "drops_routines_create_from_config_inventory",
+			readme:    baseReadme,
+			inventory: strings.ReplaceAll(baseInventory, "`bigquery.routines.create`", "`bigquery.jobs.create`"),
+			rationale: baseRationale,
+			wantSubs:  "docs/config-inventory.md auto_create.companion_tvfs row missing `bigquery.routines.create`",
+		},
+		{
+			name:      "drops_companion_tvfs_from_readme_iam",
+			readme:    replaceInSection(baseReadme, "## IAM\n", "`auto_create.companion_tvfs`", "`auto_create.search_indexes`"),
+			inventory: baseInventory,
+			rationale: baseRationale,
+			wantSubs:  "README.md ## IAM companion TVFs row not found",
+		},
+		{
+			name:      "drops_companion_tvfs_from_readme_config",
+			readme:    replaceInSection(baseReadme, "## Configuration\n", "`bigquery.routines.update`", "`bigquery.jobs.create`"),
+			inventory: baseInventory,
+			rationale: baseRationale,
+			wantSubs:  "README.md ## Configuration auto_create.companion_tvfs row missing `bigquery.routines.update`",
+		},
+		{
+			name:      "drops_companion_tvfs_from_schema_rationale",
+			readme:    baseReadme,
+			inventory: baseInventory,
+			rationale: strings.ReplaceAll(baseRationale, "`auto_create.companion_tvfs: true`", "`auto_create.companion_views`"),
+			wantSubs:  "docs/schema-rationale.md bounded-window TVFs section missing `auto_create.companion_tvfs: true`",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			problems := companionTVFDocsProblems(tc.readme, tc.inventory, tc.rationale)
+			if tc.wantSubs == "" {
+				for _, p := range problems {
+					t.Errorf("valid baseline rejected: %s", p)
+				}
+				return
+			}
+			if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, tc.wantSubs) }) {
+				t.Fatalf("expected problem containing %q, got %v", tc.wantSubs, problems)
+			}
+		})
+	}
+}
