@@ -4890,13 +4890,17 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = me.shutdown(ctx) })
 
-	// Traces: 1 valid span + 1 over-limit span routed to quarantine.
+	// Traces: 1 valid span + 1 over-limit span routed to quarantine, plus an
+	// extra valid-only batch so primary and quarantine append counts differ.
 	td := newTestTraces(2)
 	badSpan := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(1)
 	badSpan.Attributes().PutStr("k1", "v1")
 	badSpan.Attributes().PutStr("k2", "v2")
 	if err := te.pushTraceData(ctx, td); err != nil {
 		t.Fatalf("pushTraceData: %v", err)
+	}
+	if err := te.pushTraceData(ctx, newTestTraces(1)); err != nil {
+		t.Fatalf("pushTraceData extra valid-only: %v", err)
 	}
 
 	// Logs: 1 valid log + 1 over-limit log routed to quarantine.
@@ -4960,6 +4964,7 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 	}
 	seenSignals := map[string]map[string]bool{}
 	seenSigRoles := map[string]map[sigRole]bool{}
+	waitCounts := map[sigRole]uint64{}
 
 	checkAttrs := func(name string, attrs attribute.Set) {
 		sig, ok := attrs.Value(metadata.AttrSignal)
@@ -4997,6 +5002,13 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 			case metricdata.Histogram[float64]:
 				for _, dp := range d.DataPoints {
 					checkAttrs(m.Name, dp.Attributes)
+					if m.Name == "otelcol_exporter_bigquery_append_result_wait" {
+						sig, okSig := dp.Attributes.Value(metadata.AttrSignal)
+						role, okRole := dp.Attributes.Value(metadata.AttrStreamRole)
+						if okSig && okRole {
+							waitCounts[sigRole{signal: sig.AsString(), role: role.AsString()}] += dp.Count
+						}
+					}
 				}
 			case metricdata.Gauge[int64]:
 				for _, dp := range d.DataPoints {
@@ -5034,6 +5046,21 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 						lifecycleMetric, metadata.AttrSignal, sig, metadata.AttrStreamRole, role, seenSigRoles[lifecycleMetric])
 				}
 			}
+		}
+	}
+
+	wantWaitCounts := map[sigRole]uint64{
+		{signal: schema.SignalSpans, role: metadata.StreamRolePrimary}:      2,
+		{signal: schema.SignalSpans, role: metadata.StreamRoleQuarantine}:   1,
+		{signal: schema.SignalLogs, role: metadata.StreamRolePrimary}:       1,
+		{signal: schema.SignalLogs, role: metadata.StreamRoleQuarantine}:    1,
+		{signal: schema.SignalMetrics, role: metadata.StreamRolePrimary}:    1,
+		{signal: schema.SignalMetrics, role: metadata.StreamRoleQuarantine}: 1,
+	}
+	for sr, want := range wantWaitCounts {
+		if got := waitCounts[sr]; got != want {
+			t.Errorf("otelcol_exporter_bigquery_append_result_wait count for {%s=%q, %s=%q} = %d, want %d",
+				metadata.AttrSignal, sr.signal, metadata.AttrStreamRole, sr.role, got, want)
 		}
 	}
 }

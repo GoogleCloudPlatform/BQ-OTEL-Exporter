@@ -31,14 +31,14 @@ type Telemetry struct {
 	// compared against what the producer sent.
 	AcknowledgedRows metric.Int64Counter
 
-	// RejectedRows counts permanently rejected rows by reason. It is counted
+	// RejectedRows counts permanently rejected rows by signal and reason. It is counted
 	// whether or not quarantine is enabled. With quarantine disabled, the
 	// default, this counter is the only record that the data existed; with
 	// quarantine enabled the rejected record is also written to the
 	// otel_quarantine table.
 	RejectedRows metric.Int64Counter
 
-	// Retries counts retryable append failures by error class.
+	// Retries counts retryable append failures by signal and error class.
 	Retries metric.Int64Counter
 
 	// UncertainAckReplays counts in-loop replays triggered by an uncertain
@@ -143,12 +143,12 @@ func NewTelemetry(mp metric.MeterProvider) (*Telemetry, error) {
 		return nil, fmt.Errorf("creating %s: %w", nameAcknowledgedRows, err)
 	}
 	if t.RejectedRows, err = m.Int64Counter(nameRejectedRows,
-		metric.WithDescription("Rows permanently rejected and dropped, by reason."),
+		metric.WithDescription("Rows permanently rejected and dropped, by signal and reason."),
 		metric.WithUnit("{row}")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameRejectedRows, err)
 	}
 	if t.Retries, err = m.Int64Counter(nameRetries,
-		metric.WithDescription("Retryable append failures, by error class."),
+		metric.WithDescription("Retryable append failures, by signal and error class."),
 		metric.WithUnit("{failure}")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameRetries, err)
 	}
@@ -184,7 +184,7 @@ func NewTelemetry(mp metric.MeterProvider) (*Telemetry, error) {
 		return nil, fmt.Errorf("creating %s: %w", nameStreamRetirements, err)
 	}
 	if t.QuarantinedRows, err = m.Int64Counter(nameQuarantinedRows,
-		metric.WithDescription("Rows acknowledged by the BigQuery quarantine table stream, by reason."),
+		metric.WithDescription("Rows acknowledged by the BigQuery quarantine table stream, by signal and reason."),
 		metric.WithUnit("{row}")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameQuarantinedRows, err)
 	}
@@ -214,7 +214,7 @@ func NewTelemetry(mp metric.MeterProvider) (*Telemetry, error) {
 		return nil, fmt.Errorf("creating %s: %w", nameOffloadDedupHits, err)
 	}
 	if t.OffloadErrors, err = m.Int64Counter(nameOffloadErrors,
-		metric.WithDescription("Payload offload attempts to external object storage that failed, by error class."),
+		metric.WithDescription("Payload offload attempts to external object storage that failed, by signal and error class."),
 		metric.WithUnit("{error}")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameOffloadErrors, err)
 	}
@@ -249,7 +249,7 @@ func (t *Telemetry) RecordAcknowledged(ctx context.Context, signal string, n int
 	t.AcknowledgedRows.Add(ctx, int64(n), metric.WithAttributes(attribute.String(AttrSignal, signal)))
 }
 
-// RecordRejected records permanently dropped rows under a bounded reason.
+// RecordRejected records permanently dropped rows under signal and bounded reason labels.
 func (t *Telemetry) RecordRejected(ctx context.Context, signal, reason string, n int) {
 	if t == nil || n <= 0 {
 		return
@@ -260,7 +260,7 @@ func (t *Telemetry) RecordRejected(ctx context.Context, signal, reason string, n
 	))
 }
 
-// RecordRetry records a retryable failure under a bounded class label.
+// RecordRetry records a retryable failure under signal and bounded class labels.
 func (t *Telemetry) RecordRetry(ctx context.Context, signal, class string) {
 	if t == nil {
 		return
@@ -341,7 +341,7 @@ func (t *Telemetry) RecordStreamRetirement(ctx context.Context, signal, streamRo
 	))
 }
 
-// RecordQuarantined records rows acknowledged by the quarantine stream under a bounded reason.
+// RecordQuarantined records rows acknowledged by the quarantine stream under signal and bounded reason labels.
 func (t *Telemetry) RecordQuarantined(ctx context.Context, signal, reason string, n int) {
 	if t == nil || n <= 0 {
 		return
@@ -396,7 +396,7 @@ func (t *Telemetry) RecordOffloadDedupHit(ctx context.Context, signal string, n 
 	t.OffloadDedupHits.Add(ctx, int64(n), metric.WithAttributes(attribute.String(AttrSignal, signal)))
 }
 
-// RecordOffloadError records a payload offload failure under a bounded error class.
+// RecordOffloadError records a payload offload failure under signal and bounded error class labels.
 func (t *Telemetry) RecordOffloadError(ctx context.Context, signal, class string, n int) {
 	if t == nil || n <= 0 {
 		return

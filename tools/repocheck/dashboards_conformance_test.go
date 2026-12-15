@@ -3424,7 +3424,7 @@ var (
 	dashPromGroup       = regexp.MustCompile(`\(_[a-z]+\)\?`)
 	dashPromBy          = regexp.MustCompile(`\bby \(([a-z_, ]*)\)`)
 	dashPromLegend      = regexp.MustCompile(`\{\{([a-z_]+)\}\}`)
-	dashPromShape       = regexp.MustCompile(`^histogram_quantile\((0\.[0-9]+), sum by \(le\) \(rate\(SEL\[\$__rate_interval\]\)\)\)$`)
+	dashPromShape       = regexp.MustCompile(`^histogram_quantile\((0\.[0-9]+), sum by \((le(?:, *[a-z_, ]*)?)\) \(rate\(SEL\[\$__rate_interval\]\)\)\)$`)
 	dashPromWord        = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
 	dashPromLabelValues = regexp.MustCompile(`^label_values\(\{__name__=~"([^"]*)"\}, instance\)$`)
 
@@ -3523,10 +3523,16 @@ func dashCheckPromExpr(md *dashMetadata, expr, legend string) ([]dashPromRead, [
 	}
 	switch m := dashPromShape.FindStringSubmatch(shape); {
 	case histogram && m == nil:
-		p.addf("a histogram is read as histogram_quantile(<q>, sum by (le) (rate(<buckets>[$__rate_interval]))), not as %q", shape)
+		p.addf("a histogram is read as histogram_quantile(<q>, sum by (le, ...) (rate(<buckets>[$__rate_interval]))), not as %q", shape)
 	case histogram:
 		q, _ := strconv.ParseFloat(m[1], 64)
-		if want := fmt.Sprintf("p%d", int(math.Round(q*100))); legend != want {
+		want := fmt.Sprintf("p%d", int(math.Round(q*100)))
+		for _, lbl := range by {
+			if lbl != "le" {
+				want += fmt.Sprintf(" {{%s}}", lbl)
+			}
+		}
+		if legend != want {
 			p.addf("the legend of the quantile %s is %q, want %q", m[1], legend, want)
 		}
 	case strings.Contains(shape, "histogram_quantile"):
@@ -3649,6 +3655,16 @@ func dashValidateGrafanaProm(files dashFileSet) []string {
 	}
 	if !slices.ContainsFunc(reads[testsupport.PromMetricPrefix+"backpressure_events"], func(by []string) bool { return slices.Contains(by, "trigger") }) {
 		p.addf("%s: no panel splits backpressure_events by trigger", dashGrafanaProm)
+	}
+	if !slices.ContainsFunc(reads[testsupport.PromMetricPrefix+"append_result_wait"], func(by []string) bool { return slices.Contains(by, "stream_role") }) {
+		p.addf("%s: no panel splits append_result_wait by stream_role", dashGrafanaProm)
+	}
+	for _, metricName := range []string{"inflight_requests", "unresolved_results"} {
+		if !slices.ContainsFunc(reads[testsupport.PromMetricPrefix+metricName], func(by []string) bool {
+			return slices.Contains(by, "instance") && slices.Contains(by, "signal") && slices.Contains(by, "stream_role")
+		}) {
+			p.addf("%s: no panel splits %s by instance, signal, and stream_role", dashGrafanaProm, metricName)
+		}
 	}
 	return p
 }
@@ -4666,7 +4682,37 @@ var dashMutations = []dashMutation{
 	{"grafana_prometheus", "a legend uses a label that the query dropped", dashGrafanaProm,
 		dashSetTarget("Acknowledged rows per second", "legendFormat", "{{trigger}}"), "uses {{trigger}}, which the query does not group by"},
 	{"grafana_prometheus", "a histogram quantile gets the wrong legend", dashGrafanaProm,
-		dashSetTarget("Append result wait", "legendFormat", "p90"), `the legend of the quantile 0.5 is "p90", want "p50"`},
+		dashSetTarget("Append result wait", "legendFormat", "p90 {{stream_role}}"), `the legend of the quantile 0.5 is "p90 {{stream_role}}", want "p50 {{stream_role}}"`},
+	{"grafana_prometheus", "append_result_wait stops splitting by stream_role", dashGrafanaProm,
+		dashEditPanel("Append result wait", func(panel map[string]any) error {
+			targets, _ := panel["targets"].([]any)
+			for _, tg := range targets {
+				target, _ := tg.(map[string]any)
+				expr, _ := target["expr"].(string)
+				legend, _ := target["legendFormat"].(string)
+				target["expr"] = strings.Replace(expr, "sum by (le, stream_role)", "sum by (le)", 1)
+				target["legendFormat"] = strings.TrimSuffix(legend, " {{stream_role}}")
+			}
+			return nil
+		}),
+		"no panel splits append_result_wait by stream_role"},
+	{"grafana_prometheus", "inflight_requests drops instance grouping", dashGrafanaProm,
+		dashEditTarget("In-flight requests", "expr", `sum by (instance, signal, stream_role) ({__name__=~"otelcol_exporter_bigquery_inflight_requests"`, `sum by (signal, stream_role) ({__name__=~"otelcol_exporter_bigquery_inflight_requests"`),
+		"no panel splits inflight_requests by instance, signal, and stream_role"},
+	{"grafana_prometheus", "unresolved_results drops instance grouping", dashGrafanaProm,
+		dashEditPanel("In-flight requests", func(panel map[string]any) error {
+			targets, _ := panel["targets"].([]any)
+			for _, tg := range targets {
+				target, _ := tg.(map[string]any)
+				expr, _ := target["expr"].(string)
+				if strings.Contains(expr, "otelcol_exporter_bigquery_unresolved_results") {
+					target["expr"] = strings.Replace(expr, "sum by (instance, signal, stream_role)", "sum by (signal, stream_role)", 1)
+					return nil
+				}
+			}
+			return errors.New("In-flight requests panel has no unresolved_results target")
+		}),
+		"no panel splits unresolved_results by instance, signal, and stream_role"},
 	{"grafana_prometheus", "the backpressure panel stops splitting by trigger", dashGrafanaProm,
 		dashEditTarget("Backpressure events per second by trigger", "expr", "sum by (signal, trigger)", "sum by (instance)"),
 		"no panel splits backpressure_events by trigger"},
@@ -4735,7 +4781,7 @@ var dashMutations = []dashMutation{
 		dashReplaceFirst("| `acknowledged_rows` |", "| `acknowledged_rowz` |"),
 		"documents otelcol_exporter_bigquery_acknowledged_rowz, which metadata.yaml does not declare"},
 	{"docs", "the metric table forgets a metric that a panel reads", "dashboards/README.md",
-		dashReplaceFirst("| `acknowledged_rows` | Acknowledged rows per second |\n", ""),
+		dashReplaceFirst("| `acknowledged_rows` | Acknowledged rows per second, total and by `instance` and `signal` |\n", ""),
 		"does not document otelcol_exporter_bigquery_acknowledged_rows, which a panel reads"},
 	{"docs", "a README claims exactly-once delivery", "dashboards/README.md",
 		dashAppend("\nThe exporter delivers each row exactly-once.\n"), "claims exactly-once processing"},
