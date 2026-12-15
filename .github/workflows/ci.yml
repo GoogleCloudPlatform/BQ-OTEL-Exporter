@@ -165,6 +165,7 @@ jobs:
             done
             # Missing or null receiver blocks fall back to default ports.
             "$helm_bin" template bq-otel deploy/helm/bigquery-otel-collector --set receivers=null > /dev/null
+            "$helm_bin" template bq-otel deploy/helm/bigquery-otel-collector --set persistentQueue.enabled=true --set receivers=null > /dev/null
             "$helm_bin" template bq-otel deploy/helm/bigquery-otel-collector --set receivers.grpc=null --set receivers.http=null > /dev/null
             # null scaleDown.selectPolicy is treated as unset across stateless and StatefulSet charts.
             "$helm_bin" template bq-otel deploy/helm/bigquery-otel-collector --set autoscaling.enabled=true \
