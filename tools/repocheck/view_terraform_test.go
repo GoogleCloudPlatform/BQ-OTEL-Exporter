@@ -291,7 +291,7 @@ func TestTerraformOtelAlertsSchemaMatchesDDL(t *testing.T) {
 		"deploy/continuous-queries/tool_error_rate_alert.sql",
 	} {
 		sql := testsupport.StripSQLComments(testsupport.ReadRepoText(t, tmpl))
-		if !regexp.MustCompile(`TO_JSON_STRING\(\s*STRUCT\(`).MatchString(sql) {
+		if !hasOuterToJSONStringStruct(sql) {
 			t.Errorf("%s missing outer TO_JSON_STRING(STRUCT(...))", tmpl)
 		}
 		if !hasPayloadToJSONStringStruct(sql) {
@@ -439,6 +439,8 @@ func isCQDocPlaceholder(raw string) bool {
 func cqShellWordsWithoutRedirs(stmt string) []string {
 	rawWords := splitRawBashWords(stmt)
 	out := make([]string, 0, len(rawWords))
+	prevEnd := -1
+	prevPlaceholder := false
 	for i := 0; i < len(rawWords); i++ {
 		raw := rawWords[i].text
 		isAdjacentPlaceholder := strings.HasPrefix(raw, "<") &&
@@ -447,7 +449,13 @@ func cqShellWordsWithoutRedirs(stmt string) []string {
 		if isAdjacentPlaceholder {
 			merged := raw + ">"
 			if isCQDocPlaceholder(merged) {
-				out = append(out, merged)
+				if len(out) > 0 && prevEnd == rawWords[i].start {
+					out[len(out)-1] += merged
+				} else {
+					out = append(out, merged)
+				}
+				prevEnd = rawWords[i+1].start + 1
+				prevPlaceholder = true
 				i++
 				continue
 			}
@@ -457,9 +465,17 @@ func cqShellWordsWithoutRedirs(stmt string) []string {
 			if w.redirConsumesNext && i+1 < len(rawWords) {
 				i++
 			}
+			prevEnd = -1
+			prevPlaceholder = false
 			continue
 		}
-		out = append(out, w.text)
+		if prevPlaceholder && len(out) > 0 && prevEnd == rawWords[i].start {
+			out[len(out)-1] += w.text
+		} else {
+			out = append(out, w.text)
+		}
+		prevEnd = rawWords[i].start + len(raw)
+		prevPlaceholder = false
 	}
 	return out
 }
@@ -501,6 +517,8 @@ var cqBQBoolFlags = map[string]bool{
 	"--nouse_regional_endpoints":  true,
 	"--nouse_legacy_sql":          true,
 	"--use_legacy_sql":            true,
+	"--use_cache":                 true,
+	"--nouse_cache":               true,
 }
 
 // cqUpgradeBQShowProblems validates every `bq show` invocation across fenced
@@ -545,7 +563,13 @@ func cqUpgradeBQShowProblems(upgradeSection string) []string {
 					preShowJobFlag = true
 					continue
 				}
-				takesValue := !strings.Contains(w, "=") && !cqBQBoolFlags[w]
+				if _, val, hasEq := strings.Cut(w, "="); hasEq {
+					if strings.TrimSpace(val) == "" {
+						danglingBeforeShow = true
+					}
+					continue
+				}
+				takesValue := !cqBQBoolFlags[w]
 				if takesValue {
 					if i+1 >= len(args) {
 						break
@@ -608,6 +632,7 @@ func cqUpgradeBQShowProblems(upgradeSection string) []string {
 			}
 		}
 
+		danglingAfterShow := false
 		var jobIDs []string
 		afterDoubleDash := false
 		for i := subIdx + 1; i < len(args); i++ {
@@ -617,9 +642,23 @@ func cqUpgradeBQShowProblems(upgradeSection string) []string {
 				continue
 			}
 			if !afterDoubleDash && strings.HasPrefix(w, "-") {
+				if _, val, hasEq := strings.Cut(w, "="); hasEq {
+					if strings.TrimSpace(val) == "" {
+						danglingAfterShow = true
+					}
+					applyJobFlag(w)
+					continue
+				}
 				applyJobFlag(w)
-				takesValue := !strings.Contains(w, "=") && !cqBQBoolFlags[w]
-				if takesValue && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				takesValue := !cqBQBoolFlags[w]
+				if takesValue {
+					if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") || strings.TrimSpace(args[i+1]) == "" {
+						danglingAfterShow = true
+						if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+							i++
+						}
+						continue
+					}
 					i++
 				}
 				continue
@@ -628,10 +667,14 @@ func cqUpgradeBQShowProblems(upgradeSection string) []string {
 				jobIDs = append(jobIDs, w)
 			}
 		}
-		if !jobFlagEnabled {
+		if danglingAfterShow {
+			probs = append(probs, "deploy/continuous-queries/README.md upgrade section `bq show` command has flag missing value after show: "+stmt)
+		} else if !jobFlagEnabled {
 			probs = append(probs, "deploy/continuous-queries/README.md upgrade section `bq show` command must pass -j or --job for job IDs: "+stmt)
 		} else if len(jobIDs) == 0 {
 			probs = append(probs, "deploy/continuous-queries/README.md upgrade section `bq show` command must pass -j or --job for job IDs (missing job ID): "+stmt)
+		} else if len(jobIDs) > 1 {
+			probs = append(probs, "deploy/continuous-queries/README.md upgrade section `bq show` command must pass exactly one job ID: "+stmt)
 		}
 	}
 
@@ -1185,6 +1228,42 @@ func TestContinuousQueriesUpgradeReadmeGuards(t *testing.T) {
 			wantSub: "(missing job ID)",
 		},
 		{
+			name:    "bq_show_attached_placeholder_flag_not_job_id_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq show --format=prettyjson -j --project_id=<project_id>",
+			wantSub: "(missing job ID)",
+		},
+		{
+			name:    "bq_show_secondary_attached_placeholder_missing_j_rejected",
+			old:     "`bq show --format=prettyjson -j <job_id>`",
+			new:     "`bq show --format=prettyjson -j <job_id>` or `bq --location=<location> show <job_id>`",
+			wantSub: "bq --location=<location> show <job_id>",
+		},
+		{
+			name:    "bq_show_empty_attached_global_flag_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq --location= show --format=prettyjson -j <job_id>",
+			wantSub: "global flag missing value before show",
+		},
+		{
+			name:    "bq_show_empty_quoted_attached_global_flag_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq --location=\"\" show --format=prettyjson -j <job_id>",
+			wantSub: "global flag missing value before show",
+		},
+		{
+			name:    "bq_show_empty_attached_flag_after_show_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq show --format=prettyjson --project_id= -j <job_id>",
+			wantSub: "flag missing value after show",
+		},
+		{
+			name:    "bq_show_multiple_job_ids_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq show --format=prettyjson -j <job_id_1> <job_id_2>",
+			wantSub: "must pass exactly one job ID",
+		},
+		{
 			name:    "bq_show_output_redirect_spaced_not_job_id_rejected",
 			old:     "bq show --format=prettyjson -j <job_id>",
 			new:     "bq show --format=prettyjson -j > job.json",
@@ -1466,14 +1545,19 @@ func TestContinuousQueriesUpgradeReadmeGuardsAcceptValidVariants(t *testing.T) {
 			replacement: "`END_MS=$(bq show --format=prettyjson -j \"$JOB_ID\" | jq -r .statistics.endTime)`",
 		},
 		{
-			name:        "bq_show_with_value_taking_short_n",
+			name:        "bq_show_with_attached_placeholder_global_flag",
 			old:         "bq show --format=prettyjson -j <job_id>",
-			replacement: "bq -n 10 show --format=prettyjson -j <job_id>",
+			replacement: "bq --location=<location> show --format=prettyjson -j <job_id>",
 		},
 		{
-			name:        "bq_show_with_value_taking_max_rows",
+			name:        "bq_show_with_value_taking_project_id_global_flag",
 			old:         "bq show --format=prettyjson -j <job_id>",
-			replacement: "bq --max_rows 10 show --format=prettyjson -j <job_id>",
+			replacement: "bq --project_id my-project show --format=prettyjson -j <job_id>",
+		},
+		{
+			name:        "bq_show_with_use_cache_bool_flags",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq --use_cache --nouse_cache show --format=prettyjson -j <job_id>",
 		},
 		{
 			name:        "bq_show_with_job_id_and_output_redirect",
@@ -1571,6 +1655,41 @@ func TestHasPayloadToJSONStringStruct(t *testing.T) {
 			sql:  "SELECT TO_JSON_STRING(STRUCT(alert_id, TO_JSON_STRING(STRUCT<span_name STRING>()) AS payload)) AS message",
 			want: false,
 		},
+		{
+			name: "typed_outer_struct_with_typed_inner_payload_accepted",
+			sql:  "SELECT TO_JSON_STRING(STRUCT<alert_id STRING, payload STRING>(alert_id, TO_JSON_STRING(STRUCT<span_name STRING, meta STRUCT<id STRING, title STRING>>(name, STRUCT('a', 'b'))))) AS message",
+			want: true,
+		},
+		{
+			name: "typed_outer_struct_with_untyped_inner_payload_accepted",
+			sql:  "SELECT TO_JSON_STRING(STRUCT<alert_id STRING, payload STRING>(alert_id, TO_JSON_STRING(STRUCT(name AS span_name)))) AS message",
+			want: true,
+		},
+		{
+			name: "typed_outer_struct_arity_mismatch_rejected",
+			sql:  "SELECT TO_JSON_STRING(STRUCT<alert_id STRING, payload STRING, extra STRING>(alert_id, TO_JSON_STRING(STRUCT<span_name STRING>(name)))) AS message",
+			want: false,
+		},
+		{
+			name: "typed_inner_struct_extra_closing_bracket_rejected",
+			sql:  "SELECT TO_JSON_STRING(STRUCT(alert_id, TO_JSON_STRING(STRUCT<span_name STRING>>(name)) AS payload)) AS message",
+			want: false,
+		},
+		{
+			name: "typed_inner_struct_trailing_type_token_rejected",
+			sql:  "SELECT TO_JSON_STRING(STRUCT(alert_id, TO_JSON_STRING(STRUCT<span_name STRING INT64>(name)) AS payload)) AS message",
+			want: false,
+		},
+		{
+			name: "typed_inner_struct_arity_mismatch_rejected",
+			sql:  "SELECT TO_JSON_STRING(STRUCT(alert_id, TO_JSON_STRING(STRUCT<span_name STRING, status_code INT64>(name)) AS payload)) AS message",
+			want: false,
+		},
+		{
+			name: "typed_outer_struct_extra_closing_bracket_rejected",
+			sql:  "SELECT TO_JSON_STRING(STRUCT<alert_id STRING, payload STRING>>(alert_id, TO_JSON_STRING(STRUCT<span_name STRING>(name)))) AS message",
+			want: false,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1579,10 +1698,92 @@ func TestHasPayloadToJSONStringStruct(t *testing.T) {
 			}
 		})
 	}
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want bool
+	}{
+		{
+			name: "untyped_outer_struct",
+			sql:  "SELECT TO_JSON_STRING(STRUCT(alert_id)) AS message",
+			want: true,
+		},
+		{
+			name: "typed_outer_struct",
+			sql:  "SELECT TO_JSON_STRING(STRUCT<alert_id STRING, meta STRUCT<id STRING>>(alert_id, STRUCT('a'))) AS message",
+			want: true,
+		},
+		{
+			name: "typed_outer_struct_extra_bracket_rejected",
+			sql:  "SELECT TO_JSON_STRING(STRUCT<alert_id STRING>>(alert_id)) AS message",
+			want: false,
+		},
+		{
+			name: "typed_outer_struct_trailing_type_token_rejected",
+			sql:  "SELECT TO_JSON_STRING(STRUCT<alert_id STRING INT64>(alert_id)) AS message",
+			want: false,
+		},
+	} {
+		t.Run("outer_"+tc.name, func(t *testing.T) {
+			if got := hasOuterToJSONStringStruct(tc.sql); got != tc.want {
+				t.Errorf("hasOuterToJSONStringStruct(%q) = %v, want %v", tc.sql, got, tc.want)
+			}
+		})
+	}
 }
 
-// hasPayloadToJSONStringStruct reports whether the expression immediately
-// preceding "AS payload" is a non-empty TO_JSON_STRING(STRUCT(...)), using
+func isValidNonEmptyPayloadStruct(expr []dashTok) bool {
+	if !dashIsToJSONStringStruct(expr) {
+		return false
+	}
+	_, probs := dashValidateInnerPayloadStructFields(expr)
+	return len(probs) == 0
+}
+
+// hasOuterToJSONStringStruct reports whether sql projects a non-empty outer
+// TO_JSON_STRING(STRUCT(...)) or TO_JSON_STRING(STRUCT<...>(...)) expression
+// with valid type specification.
+func hasOuterToJSONStringStruct(sql string) bool {
+	toks, err := dashTokenize(dashPlaceholderPattern.ReplaceAllString(sql, "0"))
+	if err != nil {
+		return false
+	}
+	queryToks := toks
+	queryDepth := 0
+	for i := 0; i+1 < len(toks); i++ {
+		if toks[i].depth == 0 && toks[i].up == "AS" && toks[i+1].is("(") {
+			if closeIdx := dashClosing(toks, i+1); closeIdx > i+1 {
+				queryToks = toks[i+2 : closeIdx]
+				queryDepth = toks[i+1].depth + 1
+			}
+			break
+		}
+	}
+	for i := 0; i+4 < len(queryToks); i++ {
+		if queryToks[i].depth != queryDepth || queryToks[i].up != "TO_JSON_STRING" || !queryToks[i+1].is("(") || queryToks[i+2].up != "STRUCT" {
+			continue
+		}
+		openParen, isTyped := dashStructOpenParen(queryToks, i+2)
+		if openParen < 0 {
+			continue
+		}
+		end := dashClosing(queryToks, openParen)
+		if end <= openParen+1 || dashClosing(queryToks, i+1) != end+1 {
+			continue
+		}
+		if isTyped {
+			if _, err := dashTypedStructSpecNames(queryToks, i+2, openParen); err != nil {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// hasPayloadToJSONStringStruct reports whether the payload field (either via
+// `... AS payload` or via a `payload` declaration in a typed outer
+// `STRUCT<...>(...)`) is a non-empty TO_JSON_STRING(STRUCT(...)), using
 // dashTokenize so string literals and comments containing parentheses or
 // keywords cannot fool the check.
 func hasPayloadToJSONStringStruct(sql string) bool {
@@ -1600,25 +1801,76 @@ func hasPayloadToJSONStringStruct(sql string) bool {
 			break
 		}
 	}
-	if asIdx <= 0 {
-		return false
+	if asIdx > 0 {
+		d := toks[asIdx].depth
+		exprStart := asIdx
+		for exprStart > 0 {
+			prev := toks[exprStart-1]
+			if prev.depth < d {
+				break
+			}
+			if prev.depth == d && (prev.is(",") || prev.up == "SELECT" || prev.up == "DISTINCT" || prev.up == "ALL") {
+				break
+			}
+			exprStart--
+		}
+		return isValidNonEmptyPayloadStruct(toks[exprStart:asIdx])
 	}
-	d := toks[asIdx].depth
-	exprStart := asIdx
-	for exprStart > 0 {
-		prev := toks[exprStart-1]
-		if prev.depth < d {
+	// Typed outer STRUCT<..., payload STRING>(..., TO_JSON_STRING(STRUCT(...)))
+	// does not use `AS payload` on the positional argument.
+	queryToks := toks
+	queryDepth := 0
+	for i := 0; i+1 < len(toks); i++ {
+		if toks[i].depth == 0 && toks[i].up == "AS" && toks[i+1].is("(") {
+			if closeIdx := dashClosing(toks, i+1); closeIdx > i+1 {
+				queryToks = toks[i+2 : closeIdx]
+				queryDepth = toks[i+1].depth + 1
+			}
 			break
 		}
-		if prev.depth == d && (prev.is(",") || prev.up == "SELECT" || prev.up == "DISTINCT" || prev.up == "ALL") {
-			break
+	}
+	for i := 0; i+4 < len(queryToks); i++ {
+		if queryToks[i].depth != queryDepth || queryToks[i].up != "TO_JSON_STRING" || !queryToks[i+1].is("(") || queryToks[i+2].up != "STRUCT" {
+			continue
 		}
-		exprStart--
+		openParen, isTyped := dashStructOpenParen(queryToks, i+2)
+		if !isTyped || openParen < 0 {
+			continue
+		}
+		end := dashClosing(queryToks, openParen)
+		if end <= openParen+1 || dashClosing(queryToks, i+1) != end+1 {
+			continue
+		}
+		specNames, specErr := dashTypedStructSpecNames(queryToks, i+2, openParen)
+		if specErr != nil {
+			return false
+		}
+		payloadIdx := -1
+		for idx, name := range specNames {
+			if strings.EqualFold(name, "payload") {
+				payloadIdx = idx
+				break
+			}
+		}
+		if payloadIdx < 0 {
+			return false
+		}
+		inner := queryToks[openParen+1 : end]
+		innerDepth := queryToks[openParen].depth + 1
+		inTypeSpec := dashTypeSpecMask(inner)
+		var args [][]dashTok
+		start := 0
+		for k := 0; k <= len(inner); k++ {
+			if k < len(inner) && (inner[k].depth != innerDepth || !inner[k].is(",") || inTypeSpec[k]) {
+				continue
+			}
+			args = append(args, inner[start:k])
+			start = k + 1
+		}
+		if len(args) != len(specNames) {
+			return false
+		}
+		return isValidNonEmptyPayloadStruct(args[payloadIdx])
 	}
-	expr := toks[exprStart:asIdx]
-	if !dashIsToJSONStringStruct(expr) {
-		return false
-	}
-	openParen, _ := dashStructOpenParen(expr, 2)
-	return openParen >= 3 && dashClosing(expr, openParen) > openParen+1
+	return false
 }
