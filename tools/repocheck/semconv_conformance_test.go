@@ -26,7 +26,7 @@ import (
 )
 
 // semconvAllowlist documents every non-standard, vendor, pre-release, template,
-// or deprecated-fallback attribute key intentionally referenced across
+// renamed, or deprecated-fallback attribute key intentionally referenced across
 // internal/schema, internal/transform, and deploy/terraform/main.tf.
 //
 // TestSemConvConformanceBaseline enforces two invariants on this map:
@@ -77,7 +77,17 @@ var semconvAllowlist = map[string]string{
 	"http.user_agent":              "Legacy pre-v1.21 HTTP fallback in otel_logs_as_alllogs, superseded by user_agent.original",
 	"net.host.ip":                  "Legacy pre-v1.21 network fallback in otel_logs_as_alllogs, superseded by server.address",
 	"net.peer.ip":                  "Legacy pre-v1.21 network fallback in otel_logs_as_alllogs, superseded by client.address",
+
+	// Core keys that the MCP conventions still use but later semconv releases
+	// renamed.
+	"rpc.response.status_code": "Renamed to rpc.status_code in semconv v1.45.0; kept in v_mcp_spans because the v1.41.0 MCP conventions still emit this key",
 }
+
+// semconvSupplementalKeyPrefixes lists the attribute namespaces taken from the
+// supplemental semconv release, the newest one that still ships genaiconv.
+// Every other key that release publishes is ignored, so core keys that later
+// releases removed or renamed are not accepted as current standard keys.
+var semconvSupplementalKeyPrefixes = []string{"gen_ai.", "mcp."}
 
 type semconvAttrRef struct {
 	Key  string
@@ -92,27 +102,25 @@ type semconvVersion struct {
 	patch int
 }
 
+// semconvVersionDirRe matches semconv release directory names such as v1.45.0.
+// Each component is a plain decimal number: no sign and no leading zeros.
+var semconvVersionDirRe = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
+
 func parseSemconvVersion(name string) (semconvVersion, bool) {
-	if !strings.HasPrefix(name, "v") {
+	m := semconvVersionDirRe.FindStringSubmatch(name)
+	if m == nil {
 		return semconvVersion{}, false
 	}
-	parts := strings.Split(strings.TrimPrefix(name, "v"), ".")
-	if len(parts) != 3 {
-		return semconvVersion{}, false
+	var parts [3]int
+	for i := range parts {
+		// The pattern admits digits only, so Atoi can fail only on overflow.
+		n, err := strconv.Atoi(m[i+1])
+		if err != nil {
+			return semconvVersion{}, false
+		}
+		parts[i] = n
 	}
-	major, err := strconv.Atoi(parts[0])
-	if err != nil {
-		return semconvVersion{}, false
-	}
-	minor, err := strconv.Atoi(parts[1])
-	if err != nil {
-		return semconvVersion{}, false
-	}
-	patch, err := strconv.Atoi(parts[2])
-	if err != nil {
-		return semconvVersion{}, false
-	}
-	return semconvVersion{raw: name, major: major, minor: minor, patch: patch}, true
+	return semconvVersion{raw: name, major: parts[0], minor: parts[1], patch: parts[2]}, true
 }
 
 func compareSemconvVersion(a, b semconvVersion) int {
@@ -125,31 +133,110 @@ func compareSemconvVersion(a, b semconvVersion) int {
 	return a.patch - b.patch
 }
 
+// semconvRelease is the attribute key set parsed from one semconv/vX.Y.Z
+// directory of the pinned go.opentelemetry.io/otel module.
+type semconvRelease struct {
+	version string
+	keys    map[string]struct{}
+}
+
+// semconvBaseline is the set of attribute keys accepted as standard.
+type semconvBaseline struct {
+	// keys maps each standard key to the release it was taken from.
+	keys map[string]string
+	// versions lists the loaded releases, latest first.
+	versions []string
+	// outOfScope maps each key that only the supplemental release publishes,
+	// and that falls outside semconvSupplementalKeyPrefixes, to that release.
+	// These are not standard keys.
+	outOfScope map[string]string
+}
+
+// describe names the loaded releases for log messages, for example
+// "v1.45.0 + gen_ai.*, mcp.* from v1.41.0".
+func (b semconvBaseline) describe() string {
+	if len(b.versions) < 2 {
+		return strings.Join(b.versions, "")
+	}
+	return fmt.Sprintf("%s + %s* from %s",
+		b.versions[0], strings.Join(semconvSupplementalKeyPrefixes, "*, "), b.versions[1])
+}
+
+func inSupplementalSemconvScope(key string) bool {
+	for _, prefix := range semconvSupplementalKeyPrefixes {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// buildSemconvBaseline accepts every key of the latest release. From the
+// supplemental release, if there is one, it accepts only the keys under
+// semconvSupplementalKeyPrefixes; the rest are recorded in outOfScope.
+func buildSemconvBaseline(latest semconvRelease, supplemental *semconvRelease) semconvBaseline {
+	baseline := semconvBaseline{
+		keys:       make(map[string]string, len(latest.keys)+64),
+		versions:   []string{latest.version},
+		outOfScope: make(map[string]string),
+	}
+	for key := range latest.keys {
+		baseline.keys[key] = latest.version
+	}
+	if supplemental == nil {
+		return baseline
+	}
+	baseline.versions = append(baseline.versions, supplemental.version)
+	for key := range supplemental.keys {
+		if _, ok := baseline.keys[key]; ok {
+			continue
+		}
+		if inSupplementalSemconvScope(key) {
+			baseline.keys[key] = supplemental.version
+		} else {
+			baseline.outOfScope[key] = supplemental.version
+		}
+	}
+	return baseline
+}
+
 var (
 	pinnedSemConvOnce     sync.Once
-	pinnedSemConvKeys     map[string]string
-	pinnedSemConvVersions []string
+	pinnedSemConvBaseline semconvBaseline
 	pinnedSemConvErr      error
 )
 
-// loadPinnedSemConvKeys resolves the go.opentelemetry.io/otel module directory
-// pinned by go.mod and parses all attribute.Key("...") constants from the
-// latest semconv/v1.* package plus the latest semconv/v1.* package that still
-// ships genaiconv (upstream moved GenAI and MCP conventions out of core
-// semconv after v1.41.0). The returned map must be treated as read-only.
-func loadPinnedSemConvKeys(t *testing.T, repoRoot string) (keys map[string]string, versions []string) {
+// loadPinnedSemConvBaseline resolves the go.opentelemetry.io/otel module
+// directory pinned by go.mod and parses all attribute.Key("...") constants
+// from the latest semconv/v1.* package. Upstream moved the GenAI and MCP
+// conventions out of core semconv after v1.41.0, so the gen_ai.* and mcp.*
+// keys are taken from the latest semconv/v1.* package that still ships
+// genaiconv. The returned maps must be treated as read-only.
+func loadPinnedSemConvBaseline(t *testing.T, repoRoot string) semconvBaseline {
 	t.Helper()
 
 	pinnedSemConvOnce.Do(func() {
-		pinnedSemConvKeys, pinnedSemConvVersions, pinnedSemConvErr = parsePinnedSemConvKeys(repoRoot)
+		pinnedSemConvBaseline, pinnedSemConvErr = parsePinnedSemConvBaseline(repoRoot)
 	})
 	if pinnedSemConvErr != nil {
 		t.Fatal(pinnedSemConvErr)
 	}
-	return pinnedSemConvKeys, pinnedSemConvVersions
+	return pinnedSemConvBaseline
 }
 
-func parsePinnedSemConvKeys(repoRoot string) (keys map[string]string, versions []string, err error) {
+func parseSemconvRelease(semconvRoot, version string) (semconvRelease, error) {
+	dir := filepath.Join(semconvRoot, version)
+	keys, err := parseSemconvDirKeys(dir)
+	if err != nil {
+		return semconvRelease{}, fmt.Errorf("parse semconv keys from %s: %w", dir, err)
+	}
+	if len(keys) < 100 {
+		return semconvRelease{}, fmt.Errorf("parsed only %d attribute keys from %s; expected at least 100", len(keys), dir)
+	}
+	return semconvRelease{version: version, keys: keys}, nil
+}
+
+func parsePinnedSemConvBaseline(repoRoot string) (semconvBaseline, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -159,17 +246,17 @@ func parsePinnedSemConvKeys(repoRoot string) (keys map[string]string, versions [
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if runErr := cmd.Run(); runErr != nil {
-		return nil, nil, fmt.Errorf("resolve go.opentelemetry.io/otel module directory: %w\nstderr: %s", runErr, stderr.String())
+		return semconvBaseline{}, fmt.Errorf("resolve go.opentelemetry.io/otel module directory: %w\nstderr: %s", runErr, stderr.String())
 	}
 	otelDir := strings.TrimSpace(stdout.String())
 	if otelDir == "" {
-		return nil, nil, errors.New("go list -m returned empty directory for go.opentelemetry.io/otel")
+		return semconvBaseline{}, errors.New("go list -m returned empty directory for go.opentelemetry.io/otel")
 	}
 
 	semconvRoot := filepath.Join(otelDir, "semconv")
 	entries, readErr := os.ReadDir(semconvRoot)
 	if readErr != nil {
-		return nil, nil, fmt.Errorf("read pinned semconv directory %s: %w", semconvRoot, readErr)
+		return semconvBaseline{}, fmt.Errorf("read pinned semconv directory %s: %w", semconvRoot, readErr)
 	}
 
 	var allVersions []semconvVersion
@@ -182,12 +269,11 @@ func parsePinnedSemConvKeys(repoRoot string) (keys map[string]string, versions [
 		}
 	}
 	if len(allVersions) == 0 {
-		return nil, nil, fmt.Errorf("no semconv/v* directories found in %s", semconvRoot)
+		return semconvBaseline{}, fmt.Errorf("no semconv/v* directories found in %s", semconvRoot)
 	}
 	slices.SortFunc(allVersions, compareSemconvVersion)
 
 	latest := allVersions[len(allVersions)-1]
-	selected := []semconvVersion{latest}
 
 	// Find the highest semconv/v1.* release in the pinned module that includes
 	// genaiconv so GenAI and MCP attributes are validated directly against the
@@ -203,37 +289,30 @@ func parsePinnedSemConvKeys(repoRoot string) (keys map[string]string, versions [
 		}
 	}
 	if !foundGenAI {
-		return nil, nil, fmt.Errorf("no semconv/v*/genaiconv directory found in %s", semconvRoot)
-	}
-	if latestGenAI.raw != latest.raw {
-		selected = append(selected, latestGenAI)
+		return semconvBaseline{}, fmt.Errorf("no semconv/v*/genaiconv directory found in %s", semconvRoot)
 	}
 
-	keys = make(map[string]string, 1024)
-	for _, ver := range selected {
-		versions = append(versions, ver.raw)
-		verDir := filepath.Join(semconvRoot, ver.raw)
-		verKeys, parseErr := parseSemconvDirKeys(verDir)
-		if parseErr != nil {
-			return nil, nil, fmt.Errorf("parse semconv keys from %s: %w", verDir, parseErr)
-		}
-		if len(verKeys) < 100 {
-			return nil, nil, fmt.Errorf("parsed only %d attribute keys from %s; expected at least 100", len(verKeys), verDir)
-		}
-		for k := range verKeys {
-			if _, exists := keys[k]; !exists {
-				keys[k] = ver.raw
-			}
-		}
+	latestRelease, parseErr := parseSemconvRelease(semconvRoot, latest.raw)
+	if parseErr != nil {
+		return semconvBaseline{}, parseErr
 	}
+	var supplemental *semconvRelease
+	if latestGenAI.raw != latest.raw {
+		genAIRelease, genAIErr := parseSemconvRelease(semconvRoot, latestGenAI.raw)
+		if genAIErr != nil {
+			return semconvBaseline{}, genAIErr
+		}
+		supplemental = &genAIRelease
+	}
+	baseline := buildSemconvBaseline(latestRelease, supplemental)
 
 	// Sanity-check that both core and GenAI namespaces loaded cleanly.
 	for _, sentinel := range []string{"service.name", "http.request.method", "gen_ai.operation.name", "mcp.method.name"} {
-		if _, ok := keys[sentinel]; !ok {
-			return nil, nil, fmt.Errorf("pinned semconv (%s) missing expected sentinel key %q", strings.Join(versions, ", "), sentinel)
+		if _, ok := baseline.keys[sentinel]; !ok {
+			return semconvBaseline{}, fmt.Errorf("pinned semconv (%s) missing expected sentinel key %q", strings.Join(baseline.versions, ", "), sentinel)
 		}
 	}
-	return keys, versions, nil
+	return baseline, nil
 }
 
 func parseSemconvDirKeys(dir string) (map[string]struct{}, error) {
@@ -281,48 +360,89 @@ func parseSemconvDirKeys(dir string) (map[string]struct{}, error) {
 	return keys, nil
 }
 
-var (
-	// Matches quoted BigQuery JSONPath attribute lookups such as
-	// JSON_VALUE(attributes, '$."gen_ai.usage.input_tokens"') and
-	// JSON_VALUE(attributes, '$."gen_ai.response.finish_reasons"[0]').
-	sqlJSONPathQuotedAttrRe = regexp.MustCompile(`\$\."([^"]+)"`)
+const (
+	// sqlAttrBagPattern matches the name of an attribute bag: attributes itself
+	// or any identifier ending in _attributes, such as resource_attributes,
+	// scope_attributes, filtered_attributes (exemplars), and the
+	// exemplar_filtered_attributes view column. A qualified name such as
+	// s.resource.attributes matches on its last component.
+	sqlAttrBagPattern = `\b(?:[A-Za-z0-9_]*_)?attributes`
 
-	// Matches BigQuery JSON subscript lookups on attributes,
-	// resource_attributes, resource.attributes, or scope_attributes such as
-	// LAX_INT64(attributes['gen_ai.usage.input_tokens']).
-	sqlBracketAttrRe = regexp.MustCompile(`\b(?:[A-Za-z_][A-Za-z0-9_]*\.)?(?:resource_attributes|scope_attributes|attributes)\s*\[\s*(?:'([^']+)'|"([^"]+)")\s*\]`)
-
-	// Matches accidental unquoted BigQuery JSONPath lookups on attributes such
-	// as JSON_VALUE(attributes, '$.gen_ai.usage.input_tokens').
-	sqlJSONPathUnquotedAttrRe = regexp.MustCompile(`\b(?:[A-Za-z_][A-Za-z0-9_]*\.)?(?:resource_attributes|scope_attributes|attributes)\s*,\s*'\$\.([A-Za-z_][A-Za-z0-9_.]*)'`)
+	// sqlQuotedKeyPattern matches a single- or double-quoted key and captures
+	// it in one of two groups. A key never spans lines. The optional
+	// backslashes cover quotes escaped inside an enclosing string literal, such
+	// as a double-quoted SQL string or a quoted Terraform string.
+	sqlQuotedKeyPattern = `(?:\\?'([^'\\\n]+)\\?'|\\?"([^"\\\n]+)\\?")`
 )
 
-func extractSQLAttributeRefs(file, src string, baseLine int) []semconvAttrRef {
-	var refs []semconvAttrRef
-	lines := strings.Split(src, "\n")
+// sqlAttrRefRes are applied to whole SQL texts, so \s also matches the line
+// breaks of a lookup written across several lines. Each expression captures
+// the attribute key in exactly one group.
+var sqlAttrRefRes = []*regexp.Regexp{
+	// Quoted BigQuery JSONPath members such as
+	// JSON_VALUE(attributes, '$."gen_ai.usage.input_tokens"'),
+	// JSON_VALUE(attributes, '$."gen_ai.response.finish_reasons"[0]'), and the
+	// escaped form JSON_VALUE(attributes, "$.\"gen_ai.usage.input_tokens\"").
+	regexp.MustCompile(`\$\.\\?"([^"\\\n]+)\\?"`),
+
+	// Bracket JSONPath members such as
+	// JSON_EXTRACT_SCALAR(attributes, "$['gen_ai.usage.input_tokens']") and
+	// JSON_EXTRACT_SCALAR(attributes, '$["gen_ai.usage.input_tokens"]').
+	regexp.MustCompile(`\$\[\s*` + sqlQuotedKeyPattern + `\s*\]`),
+
+	// BigQuery JSON subscripts on an attribute bag such as
+	// LAX_INT64(attributes['gen_ai.usage.input_tokens']) and
+	// ex.filtered_attributes["gen_ai.usage.input_tokens"].
+	regexp.MustCompile(sqlAttrBagPattern + `\s*\[\s*` + sqlQuotedKeyPattern + `\s*\]`),
+
+	// Accidental unquoted BigQuery JSONPath lookups on an attribute bag such
+	// as JSON_VALUE(attributes, '$.gen_ai.usage.input_tokens'), in a single-,
+	// double-, or triple-quoted SQL string with an optional raw-string prefix.
+	regexp.MustCompile(sqlAttrBagPattern + `\s*,\s*[rR]?\\?['"]{1,3}\$\.([A-Za-z_][A-Za-z0-9_.]*)\\?['"]`),
+}
+
+// maskSQLCommentLines blanks every line that holds only a comment (--, #, or
+// //) and keeps all byte offsets and line breaks, so matches in the result
+// map straight back to positions in src.
+func maskSQLCommentLines(src string) string {
+	lines := strings.SplitAfter(src, "\n")
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "--") || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//") {
+		if !strings.HasPrefix(trimmed, "--") && !strings.HasPrefix(trimmed, "#") && !strings.HasPrefix(trimmed, "//") {
 			continue
 		}
-		lineNo := baseLine + i
-		for _, m := range sqlJSONPathQuotedAttrRe.FindAllStringSubmatch(line, -1) {
-			refs = append(refs, semconvAttrRef{Key: m[1], File: file, Line: lineNo})
-		}
-		for _, m := range sqlBracketAttrRe.FindAllStringSubmatch(line, -1) {
-			key := m[1]
-			if key == "" {
-				key = m[2]
+		body := strings.TrimSuffix(line, "\n")
+		lines[i] = strings.Repeat(" ", len(body)) + line[len(body):]
+	}
+	return strings.Join(lines, "")
+}
+
+// extractSQLAttributeRefs returns the attribute keys that the SQL text src
+// looks up. baseLine is the line number of the first line of src; each
+// reference is reported at the line that holds its key.
+func extractSQLAttributeRefs(file, src string, baseLine int) []semconvAttrRef {
+	masked := maskSQLCommentLines(src)
+	var refs []semconvAttrRef
+	for _, re := range sqlAttrRefRes {
+		line, scanned := baseLine, 0
+		for _, m := range re.FindAllStringSubmatchIndex(masked, -1) {
+			for group := 2; group < len(m); group += 2 {
+				start, end := m[group], m[group+1]
+				if start < 0 {
+					continue
+				}
+				line += strings.Count(masked[scanned:start], "\n")
+				scanned = start
+				refs = append(refs, semconvAttrRef{Key: masked[start:end], File: file, Line: line})
+				break
 			}
-			refs = append(refs, semconvAttrRef{Key: key, File: file, Line: lineNo})
-		}
-		for _, m := range sqlJSONPathUnquotedAttrRe.FindAllStringSubmatch(line, -1) {
-			refs = append(refs, semconvAttrRef{Key: m[1], File: file, Line: lineNo})
 		}
 	}
 	return refs
 }
 
+// extractGoSQLAttributeRefs returns the attribute keys looked up by the SQL
+// held in the string literals of the Go source src.
 func extractGoSQLAttributeRefs(file, src string) ([]semconvAttrRef, error) {
 	fset := token.NewFileSet()
 	parsed, err := parser.ParseFile(fset, file, src, 0)
@@ -340,7 +460,16 @@ func extractGoSQLAttributeRefs(file, src string) ([]semconvAttrRef, error) {
 			return true
 		}
 		startLine := fset.Position(lit.Pos()).Line
-		refs = append(refs, extractSQLAttributeRefs(file, unquoted, startLine)...)
+		litRefs := extractSQLAttributeRefs(file, unquoted, startLine)
+		if !strings.HasPrefix(lit.Value, "`") {
+			// An interpreted literal sits on one source line. A line break in
+			// its value comes from a "\n" escape, not from the source, so it
+			// must not move the reported line.
+			for i := range litRefs {
+				litRefs[i].Line = startLine
+			}
+		}
+		refs = append(refs, litRefs...)
 		return true
 	})
 	return refs, nil
@@ -350,6 +479,11 @@ func isAttrIdentifierName(name string) bool {
 	return strings.HasSuffix(name, "Attr") || strings.HasSuffix(name, "Attrs")
 }
 
+// extractStringLiteralsFromExpr returns the string literals that expr holds as
+// attribute keys: expr itself, the elements of a slice or array literal, and
+// the keys of a map literal such as map[string]struct{}{"service.name": {}}.
+// Map values are not collected, because they commonly hold column names or
+// defaults rather than attribute keys.
 func extractStringLiteralsFromExpr(fset *token.FileSet, file string, expr ast.Expr) []semconvAttrRef {
 	var refs []semconvAttrRef
 	switch e := expr.(type) {
@@ -364,24 +498,80 @@ func extractStringLiteralsFromExpr(fset *token.FileSet, file string, expr ast.Ex
 		for _, elt := range e.Elts {
 			refs = append(refs, extractStringLiteralsFromExpr(fset, file, elt)...)
 		}
+	case *ast.KeyValueExpr:
+		refs = append(refs, extractStringLiteralsFromExpr(fset, file, e.Key)...)
 	}
 	return refs
 }
 
+// isAttributesCallExpr reports whether expr calls a pdata accessor that
+// returns an attribute map, such as lr.Attributes() or
+// ex.FilteredAttributes().
 func isAttributesCallExpr(expr ast.Expr) bool {
 	call, ok := expr.(*ast.CallExpr)
 	if !ok {
 		return false
 	}
 	sel, ok := call.Fun.(*ast.SelectorExpr)
-	return ok && sel.Sel.Name == "Attributes"
+	if !ok {
+		return false
+	}
+	return sel.Sel.Name == "Attributes" || sel.Sel.Name == "FilteredAttributes"
+}
+
+// attributeMapNames returns the names that are bound, anywhere inside root, to
+// the result of an attribute-map accessor, such as m in
+// "m := lr.Attributes()" or "var m = ex.FilteredAttributes()".
+func attributeMapNames(root ast.Node) map[string]struct{} {
+	names := make(map[string]struct{})
+	ast.Inspect(root, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.AssignStmt:
+			if len(node.Lhs) != len(node.Rhs) {
+				return true
+			}
+			for i, rhs := range node.Rhs {
+				if ident, ok := node.Lhs[i].(*ast.Ident); ok && isAttributesCallExpr(rhs) {
+					names[ident.Name] = struct{}{}
+				}
+			}
+		case *ast.ValueSpec:
+			if len(node.Names) != len(node.Values) {
+				return true
+			}
+			for i, value := range node.Values {
+				if isAttributesCallExpr(value) {
+					names[node.Names[i].Name] = struct{}{}
+				}
+			}
+		}
+		return true
+	})
+	return names
+}
+
+// isAttributeMapExpr reports whether expr is an attribute-map accessor call or
+// one of the names bound to such a call.
+func isAttributeMapExpr(expr ast.Expr, names map[string]struct{}) bool {
+	if isAttributesCallExpr(expr) {
+		return true
+	}
+	ident, ok := expr.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	_, bound := names[ident.Name]
+	return bound
 }
 
 // extractTransformAttributeRefs extracts OTel attribute literals from
 // internal/transform Go source files:
-//   - package-level or local const/var declarations named *Attr or *Attrs
-//   - string literals passed directly to stringAttr, firstStringAttr, or
-//     <expr>.Attributes().Get(...)
+//   - const, var, and short variable declarations, and plain assignments,
+//     whose target is named *Attr or *Attrs
+//   - string literals passed directly to stringAttr, firstStringAttr,
+//     <expr>.Attributes().Get(...), or <expr>.FilteredAttributes().Get(...)
+//   - string literals passed to <name>.Get(...) where <name> is bound to the
+//     result of such an accessor in the same top-level declaration
 func extractTransformAttributeRefs(file, src string) ([]semconvAttrRef, error) {
 	fset := token.NewFileSet()
 	parsed, err := parser.ParseFile(fset, file, src, 0)
@@ -389,39 +579,59 @@ func extractTransformAttributeRefs(file, src string) ([]semconvAttrRef, error) {
 		return nil, fmt.Errorf("parse %s: %w", file, err)
 	}
 	var refs []semconvAttrRef
-	ast.Inspect(parsed, func(n ast.Node) bool {
-		switch node := n.(type) {
-		case *ast.ValueSpec:
-			for i, ident := range node.Names {
-				if !isAttrIdentifierName(ident.Name) || i >= len(node.Values) {
-					continue
+	addLiterals := func(expr ast.Expr) {
+		refs = append(refs, extractStringLiteralsFromExpr(fset, file, expr)...)
+	}
+	for _, decl := range parsed.Decls {
+		// Without type information, bound names are tracked per top-level
+		// declaration, so a name bound in one function does not turn an
+		// unrelated Get call in another function into an attribute lookup.
+		attrMaps := attributeMapNames(decl)
+		ast.Inspect(decl, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.ValueSpec:
+				for i, ident := range node.Names {
+					if !isAttrIdentifierName(ident.Name) || i >= len(node.Values) {
+						continue
+					}
+					addLiterals(node.Values[i])
 				}
-				refs = append(refs, extractStringLiteralsFromExpr(fset, file, node.Values[i])...)
+			case *ast.AssignStmt:
+				// Only := and = give the target a new value; a compound
+				// assignment such as += holds a fragment, not a key.
+				if (node.Tok != token.DEFINE && node.Tok != token.ASSIGN) || len(node.Lhs) != len(node.Rhs) {
+					return true
+				}
+				for i, lhs := range node.Lhs {
+					if ident, ok := lhs.(*ast.Ident); ok && isAttrIdentifierName(ident.Name) {
+						addLiterals(node.Rhs[i])
+					}
+				}
+			case *ast.CallExpr:
+				switch fn := node.Fun.(type) {
+				case *ast.Ident:
+					switch fn.Name {
+					case "stringAttr":
+						if len(node.Args) >= 2 {
+							addLiterals(node.Args[1])
+						}
+					case "firstStringAttr":
+						if len(node.Args) >= 2 {
+							addLiterals(node.Args[1])
+						}
+						if len(node.Args) >= 3 {
+							addLiterals(node.Args[2])
+						}
+					}
+				case *ast.SelectorExpr:
+					if fn.Sel.Name == "Get" && len(node.Args) == 1 && isAttributeMapExpr(fn.X, attrMaps) {
+						addLiterals(node.Args[0])
+					}
+				}
 			}
-		case *ast.CallExpr:
-			switch fn := node.Fun.(type) {
-			case *ast.Ident:
-				switch fn.Name {
-				case "stringAttr":
-					if len(node.Args) >= 2 {
-						refs = append(refs, extractStringLiteralsFromExpr(fset, file, node.Args[1])...)
-					}
-				case "firstStringAttr":
-					if len(node.Args) >= 2 {
-						refs = append(refs, extractStringLiteralsFromExpr(fset, file, node.Args[1])...)
-					}
-					if len(node.Args) >= 3 {
-						refs = append(refs, extractStringLiteralsFromExpr(fset, file, node.Args[2])...)
-					}
-				}
-			case *ast.SelectorExpr:
-				if fn.Sel.Name == "Get" && len(node.Args) == 1 && isAttributesCallExpr(fn.X) {
-					refs = append(refs, extractStringLiteralsFromExpr(fset, file, node.Args[0])...)
-				}
-			}
-		}
-		return true
-	})
+			return true
+		})
+	}
 	return refs, nil
 }
 
@@ -508,7 +718,8 @@ func listNonTestGoFiles(repoRoot, relDir string) ([]string, error) {
 
 func TestSemConvConformanceBaseline(t *testing.T) {
 	repoRoot := testsupport.RepoRoot(t)
-	standardKeys, pinnedVersions := loadPinnedSemConvKeys(t, repoRoot)
+	baseline := loadPinnedSemConvBaseline(t, repoRoot)
+	standardKeys := baseline.keys
 
 	var allRefs []semconvAttrRef
 
@@ -577,14 +788,14 @@ func TestSemConvConformanceBaseline(t *testing.T) {
 	}
 	t.Logf(
 		"verified %d unique attributes (%d pinned semconv [%s], %d explicitly allowlisted) across %d references (schema=%d, transform=%d, terraform=%d)",
-		len(uniqueKeys), standardCount, strings.Join(pinnedVersions, "+"), allowlistedCount,
+		len(uniqueKeys), standardCount, baseline.describe(), allowlistedCount,
 		len(allRefs), schemaRefCount, transformRefCount, len(tfRefs),
 	)
 }
 
 func TestSemConvConformanceRejectsTypo(t *testing.T) {
 	repoRoot := testsupport.RepoRoot(t)
-	standardKeys, _ := loadPinnedSemConvKeys(t, repoRoot)
+	standardKeys := loadPinnedSemConvBaseline(t, repoRoot).keys
 
 	tests := []struct {
 		name     string
@@ -712,7 +923,7 @@ func TestSemConvConformanceRejectsTypo(t *testing.T) {
 
 func TestSemConvConformanceRejectsStaleAllowlist(t *testing.T) {
 	repoRoot := testsupport.RepoRoot(t)
-	standardKeys, _ := loadPinnedSemConvKeys(t, repoRoot)
+	standardKeys := loadPinnedSemConvBaseline(t, repoRoot).keys
 
 	baseRefs := []semconvAttrRef{
 		{Key: "service.name", File: "internal/transform/rows.go", Line: 388},
@@ -753,4 +964,548 @@ func TestSemConvConformanceRejectsStaleAllowlist(t *testing.T) {
 			t.Fatalf("expected empty rationale violation for gcp.log_name, got: %q", joined)
 		}
 	})
+}
+
+func TestParseSemconvVersion(t *testing.T) {
+	valid := map[string]semconvVersion{
+		"v0.0.0":    {raw: "v0.0.0"},
+		"v1.6.1":    {raw: "v1.6.1", major: 1, minor: 6, patch: 1},
+		"v1.45.0":   {raw: "v1.45.0", major: 1, minor: 45},
+		"v10.20.30": {raw: "v10.20.30", major: 10, minor: 20, patch: 30},
+	}
+	for name, want := range valid {
+		got, ok := parseSemconvVersion(name)
+		if !ok || got != want {
+			t.Errorf("parseSemconvVersion(%q) = %+v, %t; want %+v, true", name, got, ok, want)
+		}
+	}
+
+	invalid := []string{
+		"", "v", "internal", "templates",
+		"1.45.0", "V1.45.0", "v1.45", "v1.45.0.1", "v1..0",
+		"v-1.2.3", "v1.-1.0", "v1.2.-3", "v+1.2.3", "v1.+1.0",
+		"v01.2.3", "v1.045.0", "v1.2.03",
+		"v1.45.x", "v1.45.0-rc1", " v1.45.0", "v1.45.0 ", "v1.45.0\n",
+		"v1.99999999999999999999.0",
+	}
+	for _, name := range invalid {
+		if got, ok := parseSemconvVersion(name); ok {
+			t.Errorf("parseSemconvVersion(%q) = %+v, true; want it rejected", name, got)
+		}
+	}
+}
+
+func TestBuildSemconvBaselineScopesSupplementalRelease(t *testing.T) {
+	keySet := func(keys ...string) map[string]struct{} {
+		set := make(map[string]struct{}, len(keys))
+		for _, key := range keys {
+			set[key] = struct{}{}
+		}
+		return set
+	}
+	latest := semconvRelease{
+		version: "v1.45.0",
+		keys:    keySet("service.name", "rpc.status_code", "gen_ai.kept.upstream"),
+	}
+	supplemental := semconvRelease{
+		version: "v1.41.0",
+		keys: keySet(
+			// Also published by the latest release.
+			"service.name", "gen_ai.kept.upstream",
+			// GenAI and MCP keys that only the supplemental release has.
+			"gen_ai.operation.name", "mcp.method.name",
+			// Core keys that the latest release removed or renamed, and
+			// near-miss prefixes.
+			"messaging.system", "rpc.response.status_code", "openai.api.type",
+			"gen_aix.operation.name", "mcpx.method.name", "gen_ai", "mcp",
+		),
+	}
+
+	t.Run("with_supplemental_release", func(t *testing.T) {
+		got := buildSemconvBaseline(latest, &supplemental)
+		wantKeys := map[string]string{
+			"service.name":          "v1.45.0",
+			"rpc.status_code":       "v1.45.0",
+			"gen_ai.kept.upstream":  "v1.45.0",
+			"gen_ai.operation.name": "v1.41.0",
+			"mcp.method.name":       "v1.41.0",
+		}
+		wantOutOfScope := map[string]string{
+			"messaging.system":         "v1.41.0",
+			"rpc.response.status_code": "v1.41.0",
+			"openai.api.type":          "v1.41.0",
+			"gen_aix.operation.name":   "v1.41.0",
+			"mcpx.method.name":         "v1.41.0",
+			"gen_ai":                   "v1.41.0",
+			"mcp":                      "v1.41.0",
+		}
+		if !maps.Equal(got.keys, wantKeys) {
+			t.Errorf("keys = %v, want %v", got.keys, wantKeys)
+		}
+		if !maps.Equal(got.outOfScope, wantOutOfScope) {
+			t.Errorf("outOfScope = %v, want %v", got.outOfScope, wantOutOfScope)
+		}
+		if want := []string{"v1.45.0", "v1.41.0"}; !slices.Equal(got.versions, want) {
+			t.Errorf("versions = %v, want %v", got.versions, want)
+		}
+		if want := "v1.45.0 + gen_ai.*, mcp.* from v1.41.0"; got.describe() != want {
+			t.Errorf("describe() = %q, want %q", got.describe(), want)
+		}
+	})
+
+	t.Run("without_supplemental_release", func(t *testing.T) {
+		got := buildSemconvBaseline(latest, nil)
+		wantKeys := map[string]string{
+			"service.name":         "v1.45.0",
+			"rpc.status_code":      "v1.45.0",
+			"gen_ai.kept.upstream": "v1.45.0",
+		}
+		if !maps.Equal(got.keys, wantKeys) {
+			t.Errorf("keys = %v, want %v", got.keys, wantKeys)
+		}
+		if len(got.outOfScope) != 0 {
+			t.Errorf("outOfScope = %v, want none", got.outOfScope)
+		}
+		if want := []string{"v1.45.0"}; !slices.Equal(got.versions, want) {
+			t.Errorf("versions = %v, want %v", got.versions, want)
+		}
+		if want := "v1.45.0"; got.describe() != want {
+			t.Errorf("describe() = %q, want %q", got.describe(), want)
+		}
+	})
+}
+
+// TestSemConvConformanceRejectsRemovedCoreKey checks against the pinned module
+// that a core key which the supplemental GenAI/MCP release still publishes,
+// but which the latest release removed or renamed, is not a standard key: a
+// view that reads it fails the baseline until the key is allowlisted.
+func TestSemConvConformanceRejectsRemovedCoreKey(t *testing.T) {
+	repoRoot := testsupport.RepoRoot(t)
+	baseline := loadPinnedSemConvBaseline(t, repoRoot)
+
+	removed := []string{
+		"enduser.id",
+		"faas.invocation_id",
+		"faas.time",
+		"messaging.gcp_pubsub.message.ack_id",
+		"messaging.system",
+		"rpc.response.status_code",
+		"system.device",
+	}
+	for _, key := range removed {
+		t.Run(key, func(t *testing.T) {
+			if len(baseline.versions) > 1 {
+				if _, ok := baseline.outOfScope[key]; !ok {
+					t.Fatalf("%q is not a key that only semconv %s publishes outside %v; replace it with one that is",
+						key, baseline.versions[1], semconvSupplementalKeyPrefixes)
+				}
+			}
+
+			sql := `SELECT JSON_VALUE(attributes, '$."` + key + `"') FROM t`
+			refs := extractSQLAttributeRefs("deploy/terraform/main.tf", sql, 7)
+
+			violations := checkSemConvConformance(refs, baseline.keys, map[string]string{})
+			joined := strings.Join(violations, "\n")
+			if len(violations) != 1 ||
+				!strings.Contains(joined, "unrecognized OpenTelemetry attribute "+strconv.Quote(key)) ||
+				!strings.Contains(joined, "deploy/terraform/main.tf:7)") {
+				t.Fatalf("violations = %q, want exactly one unrecognized-attribute violation for %q at deploy/terraform/main.tf:7", violations, key)
+			}
+
+			allow := map[string]string{key: "kept for instrumentations that still emit the older key"}
+			if violations := checkSemConvConformance(refs, baseline.keys, allow); len(violations) != 0 {
+				t.Fatalf("allowlisting %q must be accepted, got: %q", key, violations)
+			}
+		})
+	}
+
+	for key, version := range baseline.outOfScope {
+		if inSupplementalSemconvScope(key) {
+			t.Errorf("out-of-scope key %q (semconv %s) is under %v", key, version, semconvSupplementalKeyPrefixes)
+		}
+		if got, ok := baseline.keys[key]; ok {
+			t.Errorf("out-of-scope key %q (semconv %s) is also a standard key from %s", key, version, got)
+		}
+	}
+	if len(baseline.versions) > 1 {
+		for key, version := range baseline.keys {
+			if version == baseline.versions[1] && !inSupplementalSemconvScope(key) {
+				t.Errorf("standard key %q was taken from the supplemental semconv %s but is not under %v",
+					key, version, semconvSupplementalKeyPrefixes)
+			}
+		}
+	}
+}
+
+// requireSemconvRefs fails unless got holds exactly the references in want,
+// in any order. When want is not empty it also checks that the conformance
+// check reports every one of them as unrecognized.
+func requireSemconvRefs(t *testing.T, got, want []semconvAttrRef) {
+	t.Helper()
+
+	format := func(refs []semconvAttrRef) []string {
+		out := make([]string, 0, len(refs))
+		for _, ref := range refs {
+			out = append(out, fmt.Sprintf("%s:%d %s", ref.File, ref.Line, ref.Key))
+		}
+		slices.Sort(out)
+		return out
+	}
+	if gotRefs, wantRefs := format(got), format(want); !slices.Equal(gotRefs, wantRefs) {
+		t.Fatalf("extracted references = %q, want %q", gotRefs, wantRefs)
+	}
+	if len(want) == 0 {
+		return
+	}
+
+	standardKeys := map[string]string{"service.name": "v1.45.0"}
+	joined := strings.Join(checkSemConvConformance(got, standardKeys, map[string]string{}), "\n")
+	for _, ref := range want {
+		wantKey := "unrecognized OpenTelemetry attribute " + strconv.Quote(ref.Key)
+		wantLoc := fmt.Sprintf("%s:%d", ref.File, ref.Line)
+		if !strings.Contains(joined, wantKey) || !strings.Contains(joined, wantLoc) {
+			t.Fatalf("violations = %q, want one for %q at %s", joined, ref.Key, wantLoc)
+		}
+	}
+}
+
+func TestSemConvSQLExtractorLookupForms(t *testing.T) {
+	const (
+		file     = "deploy/terraform/main.tf"
+		baseLine = 40
+		typo     = "gen_ai.usge.input_tokens"
+	)
+	at := func(line int, key string) semconvAttrRef {
+		return semconvAttrRef{Key: key, File: file, Line: line}
+	}
+
+	tests := []struct {
+		name string
+		sql  string
+		want []semconvAttrRef
+	}{
+		{
+			name: "jsonpath_bracket_double_quoted_member",
+			sql:  `SELECT JSON_EXTRACT_SCALAR(attributes, '$["gen_ai.usge.input_tokens"]') FROM t`,
+			want: []semconvAttrRef{at(40, typo)},
+		},
+		{
+			name: "jsonpath_bracket_single_quoted_member",
+			sql:  `SELECT JSON_EXTRACT_SCALAR(attributes, "$['gen_ai.usge.input_tokens']") FROM t`,
+			want: []semconvAttrRef{at(40, typo)},
+		},
+		{
+			name: "jsonpath_bracket_padded_member",
+			sql:  `SELECT JSON_EXTRACT_SCALAR(attributes, "$[ 'gen_ai.usge.input_tokens' ]") FROM t`,
+			want: []semconvAttrRef{at(40, typo)},
+		},
+		{
+			name: "jsonpath_bracket_escaped_member",
+			sql:  `SELECT JSON_EXTRACT_SCALAR(attributes, "$[\"gen_ai.usge.input_tokens\"]") FROM t`,
+			want: []semconvAttrRef{at(40, typo)},
+		},
+		{
+			name: "jsonpath_bracket_member_with_array_index",
+			sql:  `SELECT JSON_EXTRACT_SCALAR(attributes, "$['gen_ai.respnse.finish_reasons'][0]") FROM t`,
+			want: []semconvAttrRef{at(40, "gen_ai.respnse.finish_reasons")},
+		},
+		{
+			name: "jsonpath_double_quoted_sql_string",
+			sql:  `SELECT JSON_VALUE(attributes, "$.gen_ai.usge.input_tokens") FROM t`,
+			want: []semconvAttrRef{at(40, typo)},
+		},
+		{
+			name: "jsonpath_double_quoted_sql_string_escaped_member",
+			sql:  `SELECT JSON_VALUE(attributes, "$.\"gen_ai.usge.input_tokens\"") FROM t`,
+			want: []semconvAttrRef{at(40, typo)},
+		},
+		{
+			name: "jsonpath_triple_quoted_sql_string",
+			sql:  `SELECT JSON_VALUE(attributes, """$.gen_ai.usge.input_tokens""") FROM t`,
+			want: []semconvAttrRef{at(40, typo)},
+		},
+		{
+			name: "jsonpath_raw_sql_string",
+			sql:  `SELECT JSON_VALUE(attributes, r'$.gen_ai.usge.input_tokens') FROM t`,
+			want: []semconvAttrRef{at(40, typo)},
+		},
+		{
+			name: "jsonpath_multi_line_arguments",
+			sql:  "SELECT JSON_VALUE(\n  attributes,\n  '$.gen_ai.usge.input_tokens'\n) FROM t",
+			want: []semconvAttrRef{at(42, typo)},
+		},
+		{
+			name: "jsonpath_multi_line_arguments_across_comment",
+			sql:  "SELECT JSON_VALUE(\n  attributes,\n  -- '$.gen_ai.usge.output_tokens'\n  '$.gen_ai.usge.input_tokens'\n) FROM t",
+			want: []semconvAttrRef{at(43, typo)},
+		},
+		{
+			name: "jsonpath_filtered_attributes",
+			sql:  `SELECT JSON_VALUE(ex.filtered_attributes, '$.gen_ai.usge.input_tokens') FROM UNNEST(exemplars) AS ex`,
+			want: []semconvAttrRef{at(40, typo)},
+		},
+		{
+			name: "subscript_filtered_attributes",
+			sql:  `SELECT ex.filtered_attributes['gen_ai.usge.input_tokens'] FROM UNNEST(exemplars) AS ex`,
+			want: []semconvAttrRef{at(40, typo)},
+		},
+		{
+			name: "subscript_exemplar_filtered_attributes_view_column",
+			sql:  `SELECT exemplar_filtered_attributes["gen_ai.usge.input_tokens"] FROM v`,
+			want: []semconvAttrRef{at(40, typo)},
+		},
+		{
+			name: "subscript_qualified_bag",
+			sql:  `SELECT s.resource.attributes['servce.name'], l.scope_attributes["scpe.key"] FROM t`,
+			want: []semconvAttrRef{at(40, "servce.name"), at(40, "scpe.key")},
+		},
+		{
+			name: "subscript_multi_line",
+			sql:  "SELECT LAX_INT64(attributes[\n  'gen_ai.usge.input_tokens'\n]) FROM t",
+			want: []semconvAttrRef{at(41, typo)},
+		},
+		{
+			name: "several_lookups_keep_their_own_lines",
+			sql: "SELECT\n" +
+				"  JSON_VALUE(attributes, '$.\"gen_ai.usge.input_tokens\"'),\n" +
+				"  attributes['gen_ai.usge.output_tokens'],\n" +
+				"\n" +
+				"  JSON_VALUE(attributes, '$.\"gen_ai.usge.total_tokens\"'),\n" +
+				"  attributes['gen_ai.usge.cached_tokens']\n" +
+				"FROM t",
+			want: []semconvAttrRef{
+				at(41, typo),
+				at(42, "gen_ai.usge.output_tokens"),
+				at(44, "gen_ai.usge.total_tokens"),
+				at(45, "gen_ai.usge.cached_tokens"),
+			},
+		},
+		{
+			name: "comment_only_lines_are_skipped",
+			sql: "-- JSON_VALUE(attributes, '$.\"gen_ai.usge.input_tokens\"')\n" +
+				"  # attributes['gen_ai.usge.input_tokens']\n" +
+				"\t// JSON_EXTRACT_SCALAR(attributes, \"$['gen_ai.usge.input_tokens']\")\n" +
+				"SELECT 1",
+		},
+		{
+			name: "key_does_not_span_lines",
+			sql:  "SELECT '$.\"gen_ai.usge\n.input_tokens\"', \"$['gen_ai.usge\n.input_tokens']\", attributes['gen_ai.usge\n.input_tokens']",
+		},
+		{
+			name: "subscript_on_other_identifiers",
+			sql:  `SELECT labels['gen_ai.usge.input_tokens'], xattributes['gen_ai.usge.input_tokens'], attributes_count['gen_ai.usge.input_tokens'] FROM t`,
+		},
+		{
+			name: "jsonpath_array_index_is_not_a_key",
+			sql:  `SELECT JSON_QUERY(body, '$[0]'), JSON_VALUE(attributes, '$') FROM t`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			requireSemconvRefs(t, extractSQLAttributeRefs(file, tc.sql, baseLine), tc.want)
+		})
+	}
+}
+
+func TestSemConvGoSQLExtractorReportsSourceLines(t *testing.T) {
+	const (
+		file = "internal/schema/schema.go"
+		typo = "gen_ai.usge.input_tokens"
+	)
+
+	tests := []struct {
+		name string
+		src  string
+		want []semconvAttrRef
+	}{
+		{
+			// The literal holds two "\n" escapes before the lookup but sits on
+			// source line 3.
+			name: "interpreted_literal_with_newline_escapes",
+			src: "package schema\n\n" +
+				`const q = "SELECT 1,\n  2,\n  JSON_VALUE(attributes, '$.\"gen_ai.usge.input_tokens\"')"` + "\n",
+			want: []semconvAttrRef{{Key: typo, File: file, Line: 3}},
+		},
+		{
+			name: "interpreted_literals_joined_across_lines",
+			src: "package schema\n\n" +
+				`const q = "SELECT 1,\n" +` + "\n" +
+				`	"  2,\n  attributes['gen_ai.usge.input_tokens'],\n" +` + "\n" +
+				`	"  3\n"` + "\n",
+			want: []semconvAttrRef{{Key: typo, File: file, Line: 4}},
+		},
+		{
+			name: "raw_literal_spanning_lines",
+			src: "package schema\n\n" +
+				"const q = `SELECT 1,\n  2,\n  JSON_VALUE(attributes, '$.\"gen_ai.usge.input_tokens\"')`\n",
+			want: []semconvAttrRef{{Key: typo, File: file, Line: 5}},
+		},
+		{
+			name: "raw_literal_multi_line_lookup",
+			src: "package schema\n\n" +
+				"const q = `SELECT JSON_VALUE(\n  attributes,\n  \"$.gen_ai.usge.input_tokens\"\n)`\n",
+			want: []semconvAttrRef{{Key: typo, File: file, Line: 5}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := extractGoSQLAttributeRefs(file, tc.src)
+			if err != nil {
+				t.Fatalf("extractGoSQLAttributeRefs: %v", err)
+			}
+			requireSemconvRefs(t, got, tc.want)
+		})
+	}
+}
+
+func TestSemConvTransformExtractorForms(t *testing.T) {
+	const file = "internal/transform/rows.go"
+	at := func(line int, key string) semconvAttrRef {
+		return semconvAttrRef{Key: key, File: file, Line: line}
+	}
+
+	tests := []struct {
+		name string
+		src  string
+		want []semconvAttrRef
+	}{
+		{
+			name: "map_literal_keys",
+			src: "package transform\n\n" +
+				"var knownAttrs = map[string]struct{}{\n" +
+				"\t\"servce.name\":    {},\n" +
+				"\t\"gcp.unknwn.key\": {},\n" +
+				"}\n",
+			want: []semconvAttrRef{at(4, "servce.name"), at(5, "gcp.unknwn.key")},
+		},
+		{
+			name: "map_literal_values_are_not_keys",
+			src: "package transform\n\n" +
+				"var columnAttrs = map[string]string{\"servce.name\": \"service_name\"}\n",
+			want: []semconvAttrRef{at(3, "servce.name")},
+		},
+		{
+			name: "filtered_attributes_get",
+			src: "package transform\n\n" +
+				"func f(ex exemplar) {\n" +
+				"\t_, _ = ex.FilteredAttributes().Get(\"gcp.unknwn.key\")\n" +
+				"}\n",
+			want: []semconvAttrRef{at(4, "gcp.unknwn.key")},
+		},
+		{
+			name: "short_declared_attributes_map_get",
+			src: "package transform\n\n" +
+				"func f(lr record) {\n" +
+				"\tm := lr.Attributes()\n" +
+				"\t_, _ = m.Get(\"gcp.unknwn.key\")\n" +
+				"}\n",
+			want: []semconvAttrRef{at(5, "gcp.unknwn.key")},
+		},
+		{
+			name: "var_declared_filtered_attributes_map_get",
+			src: "package transform\n\n" +
+				"func f(ex exemplar) {\n" +
+				"\tvar m = ex.FilteredAttributes()\n" +
+				"\t_, _ = m.Get(\"gcp.unknwn.key\")\n" +
+				"}\n",
+			want: []semconvAttrRef{at(5, "gcp.unknwn.key")},
+		},
+		{
+			name: "assigned_attributes_map_get",
+			src: "package transform\n\n" +
+				"func f(lr record) {\n" +
+				"\tvar m attrMap\n" +
+				"\tm = lr.Attributes()\n" +
+				"\t_, _ = m.Get(\"gcp.unknwn.key\")\n" +
+				"}\n",
+			want: []semconvAttrRef{at(6, "gcp.unknwn.key")},
+		},
+		{
+			name: "paired_declaration_binds_only_the_attributes_map",
+			src: "package transform\n\n" +
+				"func f(dp point) {\n" +
+				"\tattrs, exemplars := dp.Attributes(), dp.Exemplars()\n" +
+				"\t_, _ = attrs.Get(\"gcp.unknwn.key\")\n" +
+				"\t_ = exemplars.Get(\"not.an.attribute\")\n" +
+				"}\n",
+			want: []semconvAttrRef{at(5, "gcp.unknwn.key")},
+		},
+		{
+			name: "short_variable_declaration",
+			src: "package transform\n\n" +
+				"func f(m attrMap) string {\n" +
+				"\tbadServiceAttr := \"servce.name\"\n" +
+				"\treturn stringAttr(m, badServiceAttr)\n" +
+				"}\n",
+			want: []semconvAttrRef{at(4, "servce.name")},
+		},
+		{
+			name: "short_variable_declaration_list",
+			src: "package transform\n\n" +
+				"func f(m attrMap) string {\n" +
+				"\tfallbackAttrs := []string{\n" +
+				"\t\t\"gcp.unknwn.key\",\n" +
+				"\t\t\"log.recrd.uid\",\n" +
+				"\t}\n" +
+				"\treturn firstStringAttr(m, \"\", fallbackAttrs)\n" +
+				"}\n",
+			want: []semconvAttrRef{at(5, "gcp.unknwn.key"), at(6, "log.recrd.uid")},
+		},
+		{
+			name: "plain_assignment",
+			src: "package transform\n\n" +
+				"var serviceAttr string\n\n" +
+				"func init() {\n" +
+				"\tserviceAttr = \"servce.name\"\n" +
+				"}\n",
+			want: []semconvAttrRef{at(6, "servce.name")},
+		},
+		{
+			name: "get_on_other_receivers",
+			src: "package transform\n\n" +
+				"func f(h header, dp point) {\n" +
+				"\t_ = h.Get(\"Content-Type\")\n" +
+				"\t_ = dp.Exemplars().Get(\"not.an.attribute\")\n" +
+				"}\n",
+		},
+		{
+			name: "bound_name_does_not_leak_across_functions",
+			src: "package transform\n\n" +
+				"func f(lr record) {\n" +
+				"\tm := lr.Attributes()\n" +
+				"\t_ = m\n" +
+				"}\n\n" +
+				"func g(m header) {\n" +
+				"\t_ = m.Get(\"Content-Type\")\n" +
+				"}\n",
+		},
+		{
+			name: "short_declaration_with_other_name",
+			src: "package transform\n\n" +
+				"func f() string {\n" +
+				"\tname := \"servce.name\"\n" +
+				"\treturn name\n" +
+				"}\n",
+		},
+		{
+			name: "compound_assignment_is_not_a_key",
+			src: "package transform\n\n" +
+				"func f(prefixAttr string) string {\n" +
+				"\tprefixAttr += \".unknwn.suffix\"\n" +
+				"\treturn prefixAttr\n" +
+				"}\n",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := extractTransformAttributeRefs(file, tc.src)
+			if err != nil {
+				t.Fatalf("extractTransformAttributeRefs: %v", err)
+			}
+			requireSemconvRefs(t, got, tc.want)
+		})
+	}
 }
