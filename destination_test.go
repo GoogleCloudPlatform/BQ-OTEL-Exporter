@@ -4195,7 +4195,6 @@ func TestPrepareDestinationContractV1CandidateLabelsAndAdmission(t *testing.T) {
 				},
 			}
 			e := newTestSignalExporter(cfg, cfg.Logs.Table, schema.LogsTableSchema())
-			e.tvfRetryDelay = func(int) time.Duration { return 0 }
 			err := e.prepareDestination(context.Background(), admin)
 			if err == nil || !strings.Contains(err.Error(), "incompatible with writer") {
 				t.Fatalf("err = %v, want incompatible with writer error", err)
@@ -4538,6 +4537,9 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 			if logs.FilterMessage("prerequisite view metadata is unreadable; skipping companion TVF").Len() != 1 {
 				t.Fatalf("expected 1 warn log for unreadable v_gen_ai_spans, got %+v", logs.All())
 			}
+			if got := countReads(admin.tableReadIDs, schema.GenAISpansViewName); got != 1 {
+				t.Errorf("TableMetadata(%q) called %d times, want 1 (unreadable view should not be re-probed)", schema.GenAISpansViewName, got)
+			}
 		})
 
 		t.Run("traces unreadable v_gen_ai_metrics", func(t *testing.T) {
@@ -4578,6 +4580,9 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 			if logs.FilterMessage("prerequisite view metadata is unreadable; skipping companion TVF").Len() != 1 {
 				t.Fatalf("expected 1 warn log for unreadable v_gen_ai_metrics, got %+v", logs.All())
 			}
+			if got := countReads(admin.tableReadIDs, schema.GenAIMetricsViewName); got != 1 {
+				t.Errorf("TableMetadata(%q) called %d times, want 1 (unreadable view should not be re-probed)", schema.GenAIMetricsViewName, got)
+			}
 		})
 
 		t.Run("metrics unreadable v_gen_ai_metrics", func(t *testing.T) {
@@ -4614,9 +4619,12 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 			if logs.FilterMessage("prerequisite view metadata is unreadable; skipping companion TVF").Len() != 1 {
 				t.Fatalf("expected 1 warn log for unreadable v_gen_ai_metrics, got %+v", logs.All())
 			}
+			if got := countReads(admin.tableReadIDs, schema.GenAIMetricsViewName); got != 1 {
+				t.Errorf("TableMetadata(%q) called %d times, want 1 (unreadable view should not be re-probed)", schema.GenAIMetricsViewName, got)
+			}
 		})
 
-		t.Run("preserved readable view still probes and creates TVF matching companion_views=false", func(t *testing.T) {
+		t.Run("preserved compatible view still creates TVF without re-probing", func(t *testing.T) {
 			cfg := validConfig()
 			cfg.AutoCreate.Tables = true
 			cfg.AutoCreate.CompanionViews = true
@@ -4645,10 +4653,272 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 			if !equalStrings(admin.ranDDLs, want) {
 				t.Fatalf("ranDDLs = %v, want %v", admin.ranDDLs, want)
 			}
-			// ensureView read v_gen_ai_spans once, and createCompanionTVFs probed it again because it was preserved.
-			if got := countReads(admin.tableReadIDs, schema.GenAISpansViewName); got != 2 {
-				t.Errorf("TableMetadata(%q) called %d times, want 2 (preserved view must not be marked ensured)", schema.GenAISpansViewName, got)
+			// ensureView read v_gen_ai_spans once and recorded viewPreserved; createCompanionTVFs reuses it.
+			if got := countReads(admin.tableReadIDs, schema.GenAISpansViewName); got != 1 {
+				t.Errorf("TableMetadata(%q) called %d times, want 1", schema.GenAISpansViewName, got)
 			}
+		})
+
+		t.Run("preserved stale or non-view prerequisite tolerates non-context DDL error with warning", func(t *testing.T) {
+			invalidQueryErr := &bq.Error{Reason: "invalidQuery", Message: "Unrecognized name: missing_col"}
+
+			t.Run("traces stale v_gen_ai_spans", func(t *testing.T) {
+				cfg := validConfig()
+				cfg.AutoCreate.Tables = true
+				cfg.AutoCreate.CompanionViews = true
+				cfg.AutoCreate.CompanionTVFs = true
+				cfg.Traces.RequirePartitionFilter = true
+
+				core, logs := observer.New(zap.WarnLevel)
+				admin := &fakeDestinationAdmin{
+					datasetMetadata:  &bq.DatasetMetadata{},
+					tableMetadataErr: notFound(),
+					createErrByID: map[string]error{
+						schema.GenAISpansViewName: alreadyExists(),
+					},
+					updateErrByID: map[string]error{
+						schema.GenAISpansViewName: forbidden(),
+					},
+					tableMetadataByID: map[string]fakeTableMetadataResponse{
+						defaultSpansTable:           {err: notFound()},
+						schema.GenAISpansViewName:   {metadata: &bq.TableMetadata{ViewQuery: "SELECT stale"}},
+						defaultLogsTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+					},
+					runDDLFunc: func(_ context.Context, sql string) error {
+						if sql == wantDDLs[schema.GenAIAgentTrajectoryTVFName] {
+							return invalidQueryErr
+						}
+						return nil
+					},
+				}
+				e := newSignalExporter(
+					component.TelemetrySettings{Logger: zap.New(core)},
+					cfg, cfg.Traces.Table, schema.SpansTableSchema(),
+				)
+				if err := e.prepareDestination(context.Background(), admin); err != nil {
+					t.Fatalf("prepareDestination should tolerate invalidQuery over preserved v_gen_ai_spans, got %v", err)
+				}
+				want := []string{
+					wantDDLs[schema.GenAIAgentTrajectoryTVFName],
+					wantDDLs[schema.GenAILogsTVFName],
+				}
+				if !equalStrings(admin.ranDDLs, want) {
+					t.Fatalf("ranDDLs = %v, want %v", admin.ranDDLs, want)
+				}
+				if got := logs.FilterMessage("skipping companion TVF creation over preserved prerequisite view").Len(); got != 1 {
+					t.Fatalf("preserved TVF warn count = %d, want 1 (%+v)", got, logs.All())
+				}
+			})
+
+			t.Run("metrics non-view v_gen_ai_metrics", func(t *testing.T) {
+				cfg := validConfig()
+				cfg.AutoCreate.Tables = true
+				cfg.AutoCreate.CompanionViews = true
+				cfg.AutoCreate.CompanionTVFs = true
+				cfg.Traces.RequirePartitionFilter = true
+
+				core, logs := observer.New(zap.WarnLevel)
+				admin := &fakeDestinationAdmin{
+					datasetMetadata:  &bq.DatasetMetadata{},
+					tableMetadataErr: notFound(),
+					createErrByID: map[string]error{
+						schema.GenAIMetricsViewName: alreadyExists(),
+					},
+					tableMetadataByID: map[string]fakeTableMetadataResponse{
+						defaultMetricsTable:          {err: notFound()},
+						defaultSpansTable:            {metadata: &bq.TableMetadata{RequirePartitionFilter: true}},
+						defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+						// Existing object is a TABLE (empty ViewQuery), so ensureView reports viewPreserved.
+						schema.GenAIMetricsViewName: {metadata: &bq.TableMetadata{}},
+					},
+					runDDLErr: invalidQueryErr,
+				}
+				e := newSignalExporter(
+					component.TelemetrySettings{Logger: zap.New(core)},
+					cfg, cfg.Metrics.Table, schema.MetricsTableSchema(),
+				)
+				if err := e.prepareDestination(context.Background(), admin); err != nil {
+					t.Fatalf("prepareDestination should tolerate invalidQuery over preserved non-view v_gen_ai_metrics, got %v", err)
+				}
+				if got := logs.FilterMessage("skipping companion TVF creation over preserved prerequisite view").Len(); got != 1 {
+					t.Fatalf("preserved TVF warn count = %d, want 1 (%+v)", got, logs.All())
+				}
+			})
+
+			t.Run("logs stale otel_logs_dedup", func(t *testing.T) {
+				cfg := validConfig()
+				cfg.AutoCreate.Tables = true
+				cfg.AutoCreate.CompanionTVFs = true
+
+				core, logs := observer.New(zap.WarnLevel)
+				admin := &fakeDestinationAdmin{
+					datasetMetadata:  &bq.DatasetMetadata{},
+					tableMetadataErr: notFound(),
+					createErrByID: map[string]error{
+						defaultLogsTable + "_dedup": alreadyExists(),
+					},
+					updateErrByID: map[string]error{
+						defaultLogsTable + "_dedup": forbidden(),
+					},
+					tableMetadataByID: map[string]fakeTableMetadataResponse{
+						defaultLogsTable:             {err: notFound()},
+						defaultLogsTable + "_dedup":  {metadata: &bq.TableMetadata{ViewQuery: "SELECT stale"}},
+						defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+					},
+					runDDLErr: invalidQueryErr,
+				}
+				e := newSignalExporter(
+					component.TelemetrySettings{Logger: zap.New(core)},
+					cfg, cfg.Logs.Table, schema.LogsTableSchema(),
+				)
+				if err := e.prepareDestination(context.Background(), admin); err != nil {
+					t.Fatalf("prepareDestination should tolerate invalidQuery over preserved otel_logs_dedup, got %v", err)
+				}
+				if got := logs.FilterMessage("skipping companion TVF creation over preserved prerequisite view").Len(); got != 1 {
+					t.Fatalf("preserved TVF warn count = %d, want 1 (%+v)", got, logs.All())
+				}
+			})
+
+			t.Run("context error over preserved prerequisite still fails startup", func(t *testing.T) {
+				cfg := validConfig()
+				cfg.AutoCreate.Tables = true
+				cfg.AutoCreate.CompanionViews = true
+				cfg.AutoCreate.CompanionTVFs = true
+				cfg.Traces.RequirePartitionFilter = true
+
+				admin := &fakeDestinationAdmin{
+					datasetMetadata:  &bq.DatasetMetadata{},
+					tableMetadataErr: notFound(),
+					createErrByID: map[string]error{
+						schema.GenAISpansViewName: alreadyExists(),
+					},
+					updateErrByID: map[string]error{
+						schema.GenAISpansViewName: forbidden(),
+					},
+					tableMetadataByID: map[string]fakeTableMetadataResponse{
+						defaultSpansTable:         {err: notFound()},
+						schema.GenAISpansViewName: {metadata: &bq.TableMetadata{ViewQuery: "SELECT stale"}},
+					},
+					runDDLErr: context.DeadlineExceeded,
+				}
+				e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+				if err := e.prepareDestination(context.Background(), admin); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("prepareDestination err = %v, want context.DeadlineExceeded", err)
+				}
+			})
+		})
+
+		t.Run("unreadable active-signal dedup view skips companion TVFs without re-probing", func(t *testing.T) {
+			t.Run("logs unreadable otel_logs_dedup", func(t *testing.T) {
+				cfg := validConfig()
+				cfg.AutoCreate.Tables = true
+				cfg.AutoCreate.CompanionTVFs = true
+
+				core, logs := observer.New(zap.WarnLevel)
+				admin := &fakeDestinationAdmin{
+					datasetMetadata:  &bq.DatasetMetadata{},
+					tableMetadataErr: notFound(),
+					createErrByID: map[string]error{
+						defaultLogsTable + "_dedup": alreadyExists(),
+					},
+					tableMetadataByID: map[string]fakeTableMetadataResponse{
+						defaultLogsTable:             {err: notFound()},
+						defaultLogsTable + "_dedup":  {err: forbidden()},
+						defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+					},
+				}
+				e := newSignalExporter(
+					component.TelemetrySettings{Logger: zap.New(core)},
+					cfg, cfg.Logs.Table, schema.LogsTableSchema(),
+				)
+				if err := e.prepareDestination(context.Background(), admin); err != nil {
+					t.Fatalf("prepareDestination failed: %v", err)
+				}
+				if len(admin.ranDDLs) != 0 {
+					t.Fatalf("ranDDLs = %v, want none when active signal dedup view is unreadable", admin.ranDDLs)
+				}
+				if got := countReads(admin.tableReadIDs, defaultLogsTable+"_dedup"); got != 1 {
+					t.Errorf("TableMetadata(%q) called %d times, want 1", defaultLogsTable+"_dedup", got)
+				}
+				if got := logs.FilterMessage("prerequisite view metadata is unreadable; skipping companion TVF").Len(); got != 1 {
+					t.Fatalf("expected 1 warn log for unreadable otel_logs_dedup, got %+v", logs.All())
+				}
+			})
+
+			t.Run("traces unreadable otel_spans_dedup", func(t *testing.T) {
+				cfg := validConfig()
+				cfg.AutoCreate.Tables = true
+				cfg.AutoCreate.CompanionTVFs = true
+
+				core, logs := observer.New(zap.WarnLevel)
+				admin := &fakeDestinationAdmin{
+					datasetMetadata:  &bq.DatasetMetadata{},
+					tableMetadataErr: notFound(),
+					createErrByID: map[string]error{
+						defaultSpansTable + "_dedup": alreadyExists(),
+					},
+					tableMetadataByID: map[string]fakeTableMetadataResponse{
+						defaultSpansTable:            {err: notFound()},
+						defaultSpansTable + "_dedup": {err: forbidden()},
+						schema.GenAISpansViewName:    {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+						defaultLogsTable + "_dedup":  {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+						schema.GenAIMetricsViewName:  {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+					},
+				}
+				e := newSignalExporter(
+					component.TelemetrySettings{Logger: zap.New(core)},
+					cfg, cfg.Traces.Table, schema.SpansTableSchema(),
+				)
+				if err := e.prepareDestination(context.Background(), admin); err != nil {
+					t.Fatalf("prepareDestination failed: %v", err)
+				}
+				if len(admin.ranDDLs) != 0 {
+					t.Fatalf("ranDDLs = %v, want none when otel_spans_dedup is unreadable", admin.ranDDLs)
+				}
+				if got := countReads(admin.tableReadIDs, defaultSpansTable+"_dedup"); got != 1 {
+					t.Errorf("TableMetadata(%q) called %d times, want 1", defaultSpansTable+"_dedup", got)
+				}
+				if got := logs.FilterMessage("prerequisite view metadata is unreadable; skipping companion TVF").Len(); got != 3 {
+					t.Fatalf("expected 3 warn logs for unreadable otel_spans_dedup, got %+v", logs.All())
+				}
+			})
+
+			t.Run("metrics unreadable otel_metrics_dedup", func(t *testing.T) {
+				cfg := validConfig()
+				cfg.AutoCreate.Tables = true
+				cfg.AutoCreate.CompanionTVFs = true
+
+				core, logs := observer.New(zap.WarnLevel)
+				admin := &fakeDestinationAdmin{
+					datasetMetadata:  &bq.DatasetMetadata{},
+					tableMetadataErr: notFound(),
+					createErrByID: map[string]error{
+						defaultMetricsTable + "_dedup": alreadyExists(),
+					},
+					tableMetadataByID: map[string]fakeTableMetadataResponse{
+						defaultMetricsTable:            {err: notFound()},
+						defaultMetricsTable + "_dedup": {err: forbidden()},
+						schema.GenAIMetricsViewName:    {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+						defaultSpansTable + "_dedup":   {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+					},
+				}
+				e := newSignalExporter(
+					component.TelemetrySettings{Logger: zap.New(core)},
+					cfg, cfg.Metrics.Table, schema.MetricsTableSchema(),
+				)
+				if err := e.prepareDestination(context.Background(), admin); err != nil {
+					t.Fatalf("prepareDestination failed: %v", err)
+				}
+				if len(admin.ranDDLs) != 0 {
+					t.Fatalf("ranDDLs = %v, want none when otel_metrics_dedup is unreadable", admin.ranDDLs)
+				}
+				if got := countReads(admin.tableReadIDs, defaultMetricsTable+"_dedup"); got != 1 {
+					t.Errorf("TableMetadata(%q) called %d times, want 1", defaultMetricsTable+"_dedup", got)
+				}
+				if got := logs.FilterMessage("prerequisite view metadata is unreadable; skipping companion TVF").Len(); got != 1 {
+					t.Fatalf("expected 1 warn log for unreadable otel_metrics_dedup, got %+v", logs.All())
+				}
+			})
 		})
 	})
 

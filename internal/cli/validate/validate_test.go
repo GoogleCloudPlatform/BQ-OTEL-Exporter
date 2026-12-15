@@ -959,7 +959,7 @@ func TestRunRequirePartitionFilter(t *testing.T) {
 			expectCheck(t, r, CategoryViews, v, StatusFail,
 				"require_partition_filter conflict: Cannot query over table 'test-project.telemetry.otel_spans'",
 				"ALTER TABLE `test-project.telemetry.otel_spans` SET OPTIONS (require_partition_filter = false)",
-				"DROP VIEW `test-project.telemetry."+v+"`", "auto_create.allow_unprunable_views off")
+				"DROP VIEW `test-project.telemetry."+v+"`", "auto_create.allow_unprunable_views off", "auto_create.companion_tvfs")
 		}
 	})
 	t.Run("unprunable view missing without the filter", func(t *testing.T) {
@@ -999,7 +999,7 @@ func TestRunCustomTableNames(t *testing.T) {
 		}
 	}
 	expectCheck(t, r, CategoryViews, schema.GenAIAgentTrajectoryViewName, StatusWarn,
-		"test-project.telemetry.spans_v2 requires a partition filter", "start_time-bounded spans_v2_dedup subquery")
+		"test-project.telemetry.spans_v2 requires a partition filter", "auto_create.companion_tvfs", "start_time-bounded spans_v2_dedup subquery")
 	expectCheck(t, r, CategoryStorageWrite, "default stream", StatusPass, "tables/spans_v2/streams/_default")
 }
 

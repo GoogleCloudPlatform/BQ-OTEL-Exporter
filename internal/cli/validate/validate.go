@@ -1311,7 +1311,8 @@ func (v *validator) unprunableConflictRemediation(view string) string {
 		"the view joins spans on a time window that depends on each row. Either stop requiring the filter "+
 		"(ALTER TABLE `%[1]s` SET OPTIONS (require_partition_filter = false)), or drop the view "+
 		"(DROP VIEW `%[2]s`) and keep auto_create.allow_unprunable_views off so the exporter leaves it out; "+
-		"to correlate ad hoc, join a start_time-bounded %[3]s_dedup subquery directly.",
+		"use the bounded-window companion TVFs (auto_create.companion_tvfs or deploy/terraform) or join a "+
+		"start_time-bounded %[3]s_dedup subquery directly.",
 		spans, v.qualify(view), v.cfg.TracesTable)
 }
 
@@ -1320,7 +1321,8 @@ func (v *validator) unprunableSkippedRemediation() string {
 	return fmt.Sprintf("The exporter skips this view while %[1]s requires a partition filter (unless "+
 		"auto_create.allow_unprunable_views is set) because BigQuery would reject every query over it. To use it, "+
 		"stop requiring the filter (ALTER TABLE `%[1]s` SET OPTIONS (require_partition_filter = false)) and "+
-		"restart the exporter with auto_create.companion_views; otherwise join a start_time-bounded %[2]s_dedup "+
+		"restart the exporter with auto_create.companion_views; otherwise use the bounded-window companion TVFs "+
+		"(auto_create.companion_tvfs or deploy/terraform) or join a start_time-bounded %[2]s_dedup "+
 		"subquery directly.", spans, v.cfg.TracesTable)
 }
 
