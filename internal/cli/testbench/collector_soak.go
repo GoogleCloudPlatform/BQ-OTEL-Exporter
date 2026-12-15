@@ -6658,7 +6658,7 @@ func stepDiagCrossStreamState(entry diagCrossStreamState, step diagLineStep) dia
 	default:
 		next.pendingExplicitBearer = false
 		switch {
-		case next.pendingQuotedSecret != diagOpenQuoteNone || next.pendingBearerFold || next.pendingSecretArray.active() || next.pendingSecretArray.hasTopPendingColon() || next.pendingCredContainer.active:
+		case next.pendingQuotedSecret != diagOpenQuoteNone || next.pendingBearerFold || next.pendingSecretArray.active() || next.pendingCredContainer.active:
 			next.pendingExplicitAuthHeaderOnly = false
 			next.pendingExplicitAuthArray = pendingAuthArrayState{}
 		case trimRightJSONWhitespaceEndFrom(line, len(line), 0, false) == 0:

@@ -84114,6 +84114,18 @@ func TestIssue540CrossStreamPEMBindLatchAndDiagRegressions(t *testing.T) {
 				stderr: "  \"Bearer auth_colon_secret_540_7\"\nError: json_done_540_7\n",
 				forbid: "auth_colon_secret_540_7",
 			},
+			{
+				name:   "top_level_auth_key_ending_in_colon_blank_line_then_bearer_value",
+				stdout: "\"Authorization\":\n",
+				stderr: "\n  \"Bearer tokC2zz\"\nError: json_done_540_7\n",
+				forbid: "tokC2zz",
+			},
+			{
+				name:   "top_level_auth_key_ending_in_colon_folded_bearer_value",
+				stdout: "\"Authorization\":\n",
+				stderr: "  \"Bearer\n  tokC4zz\"\nError: json_done_540_7\n",
+				forbid: "tokC4zz",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				outBuf, errBuf := newCollectorDiagBuffers()
