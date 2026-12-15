@@ -9180,53 +9180,58 @@ func TestLiveRESTGDCHAndSTSAudience(t *testing.T) {
 			t.Fatalf("oversized credentials.file error %q leaked file path", gotCredErr.Error())
 		}
 
-		mkfifoBin, lookErr := exec.LookPath("mkfifo")
-		if lookErr != nil {
-			t.Skipf("mkfifo unavailable: %v", lookErr)
-		}
-		fifoCAPath := filepath.Join(t.TempDir(), "secret-fifo-ca.pem")
-		if err := exec.Command(mkfifoBin, fifoCAPath).Run(); err != nil {
-			t.Fatalf("mkfifo(%s): %v", fifoCAPath, err)
-		}
-		fifoCAJSON, err := json.Marshal(map[string]any{
-			"type":           "gdch_service_account",
-			"format_version": "1",
-			"project":        "gdch-test-proj",
-			"name":           "otel-soak-sa",
-			"private_key_id": "gdch-key-id-fifo-ca",
-			"private_key":    keyPEM,
-			"token_uri":      stsSrv.URL + "/v1/token",
-			"ca_cert_path":   fifoCAPath,
-		})
-		if err != nil {
-			t.Fatalf("json.Marshal(fifoCAJSON): %v", err)
-		}
-
-		done := make(chan error, 2)
-		go func() {
-			_, _, e1 := buildLiveRESTClientOptions(context.Background(), RunnerConfig{Mode: ModeLive}, "", &bigqueryexporter.CredentialsConfig{
-				JSON:        configopaque.String(fifoCAJSON),
-				STSAudience: stsAudience,
-			})
-			done <- e1
-			_, _, e2 := buildLiveRESTClientOptions(context.Background(), RunnerConfig{Mode: ModeLive}, "", &bigqueryexporter.CredentialsConfig{
-				File: fifoCAPath,
-			})
-			done <- e2
-		}()
-
-		for idx, wantSub := range []string{"invalid or rejected credentials", "reading credentials.file: not a regular file"} {
-			select {
-			case fErr := <-done:
-				if fErr == nil || !strings.Contains(fErr.Error(), wantSub) {
-					t.Fatalf("FIFO case %d error = %v, want %q", idx, fErr, wantSub)
-				}
-				if strings.Contains(fErr.Error(), "secret-fifo-ca") {
-					t.Fatalf("FIFO case %d error %q leaked path", idx, fErr.Error())
-				}
-			case <-time.After(3 * time.Second):
-				t.Fatalf("buildLiveRESTClientOptions blocked on named pipe (case %d)", idx)
+		t.Run("fifo_does_not_block", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("POSIX FIFOs are unsupported on Windows")
 			}
-		}
+			mkfifoBin, lookErr := exec.LookPath("mkfifo")
+			if lookErr != nil {
+				t.Skipf("mkfifo unavailable: %v", lookErr)
+			}
+			fifoCAPath := filepath.Join(t.TempDir(), "secret-fifo-ca.pem")
+			if err := exec.Command(mkfifoBin, fifoCAPath).Run(); err != nil {
+				t.Fatalf("mkfifo(%s): %v", fifoCAPath, err)
+			}
+			fifoCAJSON, err := json.Marshal(map[string]any{
+				"type":           "gdch_service_account",
+				"format_version": "1",
+				"project":        "gdch-test-proj",
+				"name":           "otel-soak-sa",
+				"private_key_id": "gdch-key-id-fifo-ca",
+				"private_key":    keyPEM,
+				"token_uri":      stsSrv.URL + "/v1/token",
+				"ca_cert_path":   fifoCAPath,
+			})
+			if err != nil {
+				t.Fatalf("json.Marshal(fifoCAJSON): %v", err)
+			}
+
+			done := make(chan error, 2)
+			go func() {
+				_, _, e1 := buildLiveRESTClientOptions(context.Background(), RunnerConfig{Mode: ModeLive}, "", &bigqueryexporter.CredentialsConfig{
+					JSON:        configopaque.String(fifoCAJSON),
+					STSAudience: stsAudience,
+				})
+				done <- e1
+				_, _, e2 := buildLiveRESTClientOptions(context.Background(), RunnerConfig{Mode: ModeLive}, "", &bigqueryexporter.CredentialsConfig{
+					File: fifoCAPath,
+				})
+				done <- e2
+			}()
+
+			for idx, wantSub := range []string{"invalid or rejected credentials", "reading credentials.file: not a regular file"} {
+				select {
+				case fErr := <-done:
+					if fErr == nil || !strings.Contains(fErr.Error(), wantSub) {
+						t.Fatalf("FIFO case %d error = %v, want %q", idx, fErr, wantSub)
+					}
+					if strings.Contains(fErr.Error(), "secret-fifo-ca") {
+						t.Fatalf("FIFO case %d error %q leaked path", idx, fErr.Error())
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatalf("buildLiveRESTClientOptions blocked on named pipe (case %d)", idx)
+				}
+			}
+		})
 	})
 }

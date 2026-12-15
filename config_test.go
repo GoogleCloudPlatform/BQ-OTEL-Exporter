@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -2059,6 +2060,9 @@ func TestValidateRejectsNonRegularAndOversizedCredentialsFile(t *testing.T) {
 	})
 
 	t.Run("named_pipe_fifo_does_not_hang", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX FIFOs are unsupported on Windows")
+		}
 		mkfifoBin, lookErr := exec.LookPath("mkfifo")
 		if lookErr != nil {
 			t.Skipf("mkfifo unavailable: %v", lookErr)

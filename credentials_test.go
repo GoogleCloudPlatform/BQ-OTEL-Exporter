@@ -28,6 +28,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -2337,6 +2338,9 @@ func TestCredentialsGDCHEndToEndStartupAndOffload(t *testing.T) {
 
 func TestCredentialsGDCHCACertAndFileBounds(t *testing.T) {
 	t.Run("ca_cert_path_fifo_does_not_block", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX FIFOs are unsupported on Windows")
+		}
 		mkfifo, err := exec.LookPath("mkfifo")
 		if err != nil {
 			t.Skipf("mkfifo unavailable: %v", err)
@@ -2401,26 +2405,31 @@ func TestCredentialsGDCHCACertAndFileBounds(t *testing.T) {
 			t.Fatalf("credentialsFileOption(oversized valid JSON) = %v, want size error", err)
 		}
 
-		mkfifo, lookErr := exec.LookPath("mkfifo")
-		if lookErr != nil {
-			t.Skipf("mkfifo unavailable: %v", lookErr)
-		}
-		fifoCredPath := filepath.Join(t.TempDir(), "fifo-creds.json")
-		if err := exec.Command(mkfifo, fifoCredPath).Run(); err != nil {
-			t.Fatalf("mkfifo: %v", err)
-		}
-		done := make(chan error, 1)
-		go func() {
-			_, cErr := credentialsFileOption(context.Background(), fifoCredPath, nil)
-			done <- cErr
-		}()
-		select {
-		case cErr := <-done:
-			if cErr == nil || !strings.Contains(cErr.Error(), "not a regular file") {
-				t.Fatalf("credentialsFileOption(FIFO) = %v, want non-regular file error", cErr)
+		t.Run("fifo_does_not_block", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("POSIX FIFOs are unsupported on Windows")
 			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("credentialsFileOption blocked on a FIFO credentials.file")
-		}
+			mkfifo, lookErr := exec.LookPath("mkfifo")
+			if lookErr != nil {
+				t.Skipf("mkfifo unavailable: %v", lookErr)
+			}
+			fifoCredPath := filepath.Join(t.TempDir(), "fifo-creds.json")
+			if err := exec.Command(mkfifo, fifoCredPath).Run(); err != nil {
+				t.Fatalf("mkfifo: %v", err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, cErr := credentialsFileOption(context.Background(), fifoCredPath, nil)
+				done <- cErr
+			}()
+			select {
+			case cErr := <-done:
+				if cErr == nil || !strings.Contains(cErr.Error(), "not a regular file") {
+					t.Fatalf("credentialsFileOption(FIFO) = %v, want non-regular file error", cErr)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("credentialsFileOption blocked on a FIFO credentials.file")
+			}
+		})
 	})
 }
