@@ -4,6 +4,7 @@
 package bigqueryexporter
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -24,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -2331,4 +2333,94 @@ func TestCredentialsGDCHEndToEndStartupAndOffload(t *testing.T) {
 			dialMu.Unlock()
 		})
 	}
+}
+
+func TestCredentialsGDCHCACertAndFileBounds(t *testing.T) {
+	t.Run("ca_cert_path_fifo_does_not_block", func(t *testing.T) {
+		mkfifo, err := exec.LookPath("mkfifo")
+		if err != nil {
+			t.Skipf("mkfifo unavailable: %v", err)
+		}
+		fifoPath := filepath.Join(t.TempDir(), "fifo-ca.pem")
+		if err := exec.Command(mkfifo, fifoPath).Run(); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- validateGDCHCACertPath(fifoPath) }()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("validateGDCHCACertPath(FIFO) = nil, want error")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("validateGDCHCACertPath blocked on a FIFO ca_cert_path")
+		}
+	})
+
+	t.Run("ca_cert_path_oversized_valid_pem_rejected", func(t *testing.T) {
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("ecdsa.GenerateKey: %v", err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(1),
+			Subject:      pkix.Name{CommonName: "test-ca"},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			IsCA:         true,
+			KeyUsage:     x509.KeyUsageCertSign,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+		if err != nil {
+			t.Fatalf("x509.CreateCertificate: %v", err)
+		}
+		// Valid PEM certificate followed by >1 MiB of non-PEM trailer that an unbounded reader would accept.
+		data := append(
+			pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+			bytes.Repeat([]byte("#"), maxCredentialsFileBytes)...,
+		)
+		bigCAPath := filepath.Join(t.TempDir(), "oversized-valid-ca.pem")
+		if err := os.WriteFile(bigCAPath, data, 0o600); err != nil {
+			t.Fatalf("os.WriteFile: %v", err)
+		}
+		err = validateGDCHCACertPath(bigCAPath)
+		if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("validateGDCHCACertPath(oversized valid PEM) = %v, want size error", err)
+		}
+	})
+
+	t.Run("startup_credentials_file_fifo_and_oversized_valid_json_rejected", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		bigCredData := append([]byte(authorizedUserFile), bytes.Repeat([]byte(" "), maxCredentialsFileBytes)...)
+		bigCredPath := filepath.Join(t.TempDir(), "oversized-valid-creds.json")
+		if err := os.WriteFile(bigCredPath, bigCredData, 0o600); err != nil {
+			t.Fatalf("os.WriteFile: %v", err)
+		}
+		_, err := credentialsFileOption(context.Background(), bigCredPath, nil)
+		if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("credentialsFileOption(oversized valid JSON) = %v, want size error", err)
+		}
+
+		mkfifo, lookErr := exec.LookPath("mkfifo")
+		if lookErr != nil {
+			t.Skipf("mkfifo unavailable: %v", lookErr)
+		}
+		fifoCredPath := filepath.Join(t.TempDir(), "fifo-creds.json")
+		if err := exec.Command(mkfifo, fifoCredPath).Run(); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, cErr := credentialsFileOption(context.Background(), fifoCredPath, nil)
+			done <- cErr
+		}()
+		select {
+		case cErr := <-done:
+			if cErr == nil || !strings.Contains(cErr.Error(), "not a regular file") {
+				t.Fatalf("credentialsFileOption(FIFO) = %v, want non-regular file error", cErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("credentialsFileOption blocked on a FIFO credentials.file")
+		}
+	})
 }

@@ -8716,6 +8716,13 @@ func TestLiveRESTGDCHAndSTSAudience(t *testing.T) {
 				if addr == iamHost+":443" {
 					return baseDialer.DialContext(ctx, network, iamSrv.Listener.Addr().String())
 				}
+				host, _, splitErr := net.SplitHostPort(addr)
+				if splitErr != nil {
+					return nil, fmt.Errorf("unexpected dial address %q: %w", addr, splitErr)
+				}
+				if ip := net.ParseIP(host); (ip == nil || !ip.IsLoopback()) && !strings.EqualFold(host, "localhost") {
+					return nil, fmt.Errorf("unexpected external dial to non-loopback host %s", addr)
+				}
 				return baseDialer.DialContext(ctx, network, addr)
 			}
 			http.DefaultTransport = clonedTransport
@@ -8934,6 +8941,102 @@ func TestLiveRESTGDCHAndSTSAudience(t *testing.T) {
 			}
 		})
 
+		// (b2) Non-GDCH mixed-case GOOGLEAPIS.COM normalization in resolveLiveRESTUniverseDomain
+		// and end-to-end service_account live REST options (where GDCH credUD re-canonicalization
+		// does not run and therefore cannot mask a resolver regression).
+		t.Run("non_gdch_mixed_case_googleapis_normalization", func(t *testing.T) {
+			t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+			for _, tc := range []struct {
+				name       string
+				cfgUD      string
+				jsonUD     string
+				envUD      string
+				wantEff    string
+				wantEnvOut string
+			}{
+				{name: "resolver_uppercase_yaml", cfgUD: "GOOGLEAPIS.COM", jsonUD: "", envUD: "", wantEff: "googleapis.com", wantEnvOut: ""},
+				{name: "resolver_mixed_case_yaml", cfgUD: "GoogleApis.Com", jsonUD: "", envUD: "", wantEff: "googleapis.com", wantEnvOut: ""},
+				{name: "resolver_uppercase_env", cfgUD: "", jsonUD: "", envUD: "GOOGLEAPIS.COM", wantEff: "googleapis.com", wantEnvOut: "GOOGLEAPIS.COM"},
+				{name: "resolver_lowercase_env_stays_implicit", cfgUD: "", jsonUD: "", envUD: "googleapis.com", wantEff: "", wantEnvOut: "googleapis.com"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.envUD)
+					gotEff, gotEnv, rErr := resolveLiveRESTUniverseDomain(tc.cfgUD, tc.jsonUD)
+					if rErr != nil {
+						t.Fatalf("resolveLiveRESTUniverseDomain(%q, %q) unexpected error: %v", tc.cfgUD, tc.jsonUD, rErr)
+					}
+					if gotEff != tc.wantEff || gotEnv != tc.wantEnvOut {
+						t.Fatalf("resolveLiveRESTUniverseDomain(%q, %q) = (%q, %q), want (%q, %q)",
+							tc.cfgUD, tc.jsonUD, gotEff, gotEnv, tc.wantEff, tc.wantEnvOut)
+					}
+				})
+			}
+
+			rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+			if err != nil {
+				t.Fatalf("rsa.GenerateKey: %v", err)
+			}
+			rsaDER, err := x509.MarshalPKCS8PrivateKey(rsaKey)
+			if err != nil {
+				t.Fatalf("MarshalPKCS8PrivateKey: %v", err)
+			}
+			saJSON, err := json.Marshal(map[string]any{
+				"type":           "service_account",
+				"project_id":     "gdch-test-proj",
+				"private_key_id": "sa-key-id-1",
+				"private_key":    string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: rsaDER})),
+				"client_email":   "soak-sa@gdch-test-proj.iam.gserviceaccount.com",
+				"client_id":      "1234567890",
+				"token_uri":      "https://oauth2.googleapis.com/token",
+			})
+			if err != nil {
+				t.Fatalf("json.Marshal(service_account): %v", err)
+			}
+			saFile := filepath.Join(t.TempDir(), "non-gdch-sa.json")
+			if err := os.WriteFile(saFile, saJSON, 0o600); err != nil {
+				t.Fatalf("os.WriteFile(saFile): %v", err)
+			}
+
+			for _, source := range []string{"file", "json"} {
+				for _, tc := range []struct {
+					name   string
+					yamlUD string
+					envUD  string
+				}{
+					{name: "uppercase_env", yamlUD: "", envUD: "GOOGLEAPIS.COM"},
+					{name: "uppercase_yaml", yamlUD: "GOOGLEAPIS.COM", envUD: ""},
+				} {
+					t.Run("service_account_"+source+"_"+tc.name, func(t *testing.T) {
+						t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.envUD)
+						ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+						defer cancel()
+
+						var cfg bigqueryexporter.CredentialsConfig
+						cfg.UniverseDomain = tc.yamlUD
+						if source == "file" {
+							cfg.File = saFile
+						} else {
+							cfg.JSON = configopaque.String(saJSON)
+						}
+
+						opts, closeOpts, optErr := buildLiveRESTClientOptions(ctx, RunnerConfig{Mode: ModeLive}, adminSrv.URL, &cfg)
+						if optErr != nil {
+							t.Fatalf("buildLiveRESTClientOptions: %v", optErr)
+						}
+						defer closeOpts()
+
+						if gotUD := extractUniverseDomain(ctx, opts); gotUD != "googleapis.com" {
+							t.Errorf("extractUniverseDomain = %q, want canonical %q", gotUD, "googleapis.com")
+						}
+						exists, dsErr := datasetExists(ctx, "gdch-test-proj", "otel_ds", opts...)
+						if dsErr != nil || !exists {
+							t.Errorf("datasetExists (first RPC) = (%v, %v), want (true, nil)", exists, dsErr)
+						}
+					})
+				}
+			}
+		})
+
 		// (c) GOOGLE_CLOUD_UNIVERSE_DOMAIN vs embedded universe_domain conflict fails closed even when YAML matches embedded.
 		t.Run("env_vs_embedded_universe_conflict", func(t *testing.T) {
 			for _, source := range []string{"file", "json"} {
@@ -9034,7 +9137,9 @@ func TestLiveRESTGDCHAndSTSAudience(t *testing.T) {
 
 	t.Run("NonRegularAndOversizedCACertAndCredentialsFilesRejectedCleanly", func(t *testing.T) {
 		hugeCAPath := filepath.Join(t.TempDir(), "secret-huge-ca.pem")
-		if err := os.WriteFile(hugeCAPath, bytes.Repeat([]byte("A"), maxLiveRESTCredentialFileBytes+1), 0o600); err != nil {
+		// Valid PEM certificate followed by >1 MiB of non-PEM trailer that an unbounded reader would accept.
+		hugeCABytes := append(slices.Clone(caCertPEM), bytes.Repeat([]byte("#"), maxLiveRESTCredentialFileBytes)...)
+		if err := os.WriteFile(hugeCAPath, hugeCABytes, 0o600); err != nil {
 			t.Fatalf("write hugeCAPath: %v", err)
 		}
 		hugeCAJSON, err := json.Marshal(map[string]any{

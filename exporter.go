@@ -828,7 +828,7 @@ func credentialsFileOption(
 func credentialsFileOptionAndData(
 	ctx context.Context, path string, scopes []string, universeDomain, stsAudience string,
 ) (option.ClientOption, []byte, string, error) {
-	data, err := os.ReadFile(path)
+	data, err := readBoundedRegularFile(path, maxCredentialsFileBytes)
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("reading credentials file: %w", err)
 	}
