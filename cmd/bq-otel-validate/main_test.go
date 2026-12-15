@@ -813,8 +813,69 @@ func TestEnterpriseAuthAndEndpointFlags(t *testing.T) {
 			"-credentials-file="+credFile,
 			"-bigquery-endpoint="+prefixSrv.URL+"/custom-prefix",
 		)
-		if code != 1 || stdout != "" || !strings.Contains(stderr, "must not include a URL path") {
-			t.Errorf("storage-write with path prefix: exit %d, stdout %q, stderr %q; want exit 1 with URL path error", code, stdout, stderr)
+		if code != 2 || stdout != "" || !strings.Contains(stderr, "must not include a URL path") {
+			t.Errorf("storage-write with path prefix: exit %d, stdout %q, stderr %q; want exit 2 with URL path error", code, stdout, stderr)
+		}
+	})
+
+	t.Run("bigquery_endpoint_with_url_path_exits_2_before_auth_setup", func(t *testing.T) {
+		const secretSentinel = "VALIDATE_ENDPOINT_PATH_SECRET_7731"
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "missing-adc.json"))
+
+		origBigQuery, origWrite := bigQueryClientOptions, writeClientOptions
+		restCalled, writeCalled := false, false
+		bigQueryClientOptions = func() []option.ClientOption {
+			restCalled = true
+			return nil
+		}
+		writeClientOptions = func() []option.ClientOption {
+			writeCalled = true
+			return nil
+		}
+		t.Cleanup(func() { bigQueryClientOptions, writeClientOptions = origBigQuery, origWrite })
+
+		for _, checks := range []string{"", "storage-write", "schema,storage-write"} {
+			for _, ep := range []string{
+				"https://proxy.example.com/v1",
+				"https://proxy.example.com/bigquery/v2/",
+				"http://127.0.0.1:8080/prefix",
+				"https://proxy.example.com/prefix/" + secretSentinel,
+			} {
+				args := []string{
+					"-project=" + testProject,
+					"-dataset=" + testDataset,
+					"-bigquery-endpoint=" + ep,
+				}
+				if checks != "" {
+					args = append(args, "-checks="+checks)
+				}
+				code, stdout, stderr := runCommand(t, args...)
+				if code != 2 || stdout != "" || !strings.Contains(stderr, "must not include a URL path") {
+					t.Errorf("checks=%q endpoint=%q: got exit %d, stdout %q, stderr %q; want exit 2 with URL path error", checks, ep, code, stdout, stderr)
+				}
+				if strings.Contains(stderr, secretSentinel) {
+					t.Fatalf("checks=%q endpoint=%q: stderr leaked secret sentinel: %q", checks, ep, stderr)
+				}
+				if restCalled || writeCalled {
+					t.Fatalf("checks=%q endpoint=%q: client option hooks called (rest=%v, write=%v) before write endpoint validation", checks, ep, restCalled, writeCalled)
+				}
+			}
+		}
+	})
+
+	t.Run("valid_storage_write_endpoints_pass_early_validation", func(t *testing.T) {
+		for _, ep := range []string{
+			"",
+			"https://bigquerystorage.googleapis.com",
+			"https://bigquerystorage.googleapis.com/",
+			"https://bigquerystorage.example.com:8443",
+			"bigquerystorage.example.com:443",
+			"http://127.0.0.1:8080",
+		} {
+			cfg := cliauth.Config{BigQueryEndpoint: ep}
+			if err := cfg.ValidateBigQueryWriteEndpoint(); err != nil {
+				t.Errorf("ValidateBigQueryWriteEndpoint(%q) = %v, want nil", ep, err)
+			}
 		}
 	})
 }
