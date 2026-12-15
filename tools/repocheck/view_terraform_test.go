@@ -4,6 +4,7 @@
 package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/tools/repocheck"
 
 import (
+	"fmt"
 	"path"
 	"regexp"
 	"slices"
@@ -14,41 +15,32 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 )
 
-func TestTerraformBoundedWindowTVFsMatchSchemaContract(t *testing.T) {
-	const (
-		confProject = "p"
-		confDataset = "d"
-		confSpans   = "otel_spans"
-		confLogs    = "otel_logs"
-	)
-	tf := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
-	replacer := strings.NewReplacer(
-		"${var.project_id}", confProject,
-		"${google_bigquery_dataset.otel.dataset_id}", confDataset,
-		"${google_bigquery_table.otel_spans_dedup.table_id}", confSpans+"_dedup",
-		"${google_bigquery_table.otel_logs_dedup.table_id}", confLogs+"_dedup",
-		"${google_bigquery_table.v_gen_ai_spans.table_id}", schema.GenAISpansViewName,
-		"${google_bigquery_table.v_gen_ai_metrics.table_id}", schema.GenAIMetricsViewName,
-	)
-	tf = replacer.Replace(tf)
+var terraformTVFRefs = map[string][]string{
+	schema.GenAILogsTVFName:            {"otel_logs_dedup", "otel_spans_dedup"},
+	schema.GenAIMetricExemplarsTVFName: {schema.GenAIMetricsViewName, "otel_spans_dedup"},
+	schema.GenAIAgentTrajectoryTVFName: {schema.GenAISpansViewName},
+}
 
-	wantQueries := schema.CompanionTVFQueries(confProject, confDataset, confSpans, confLogs)
+func terraformBoundedWindowTVFProblems(tf string) []string {
+	wantQueries := schema.CompanionTVFQueries(tfTestProject, tfTestDataset, tfTestSpans, tfTestLogs)
 	argRe := regexp.MustCompile(`(?s)arguments\s*\{\s*name\s*=\s*"([^"]+)"\s*data_type\s*=\s*jsonencode\(\{\s*typeKind\s*=\s*"([^"]+)"\s*\}\)\s*\}`)
+	bodyRe := regexp.MustCompile(`(?s)definition_body\s*=\s*<<-?EOT\n(.*?)\n\s*EOT`)
+
+	var problems []string
 	for tvfName, wantQuery := range wantQueries {
-		blockRe := regexp.MustCompile(`(?s)resource "google_bigquery_routine" "` + regexp.QuoteMeta(tvfName) + `" \{(.*?)\n\}`)
-		bm := blockRe.FindStringSubmatch(tf)
-		if bm == nil {
-			t.Fatalf("deploy/terraform/main.tf missing google_bigquery_routine %q", tvfName)
+		block := testsupport.TerraformBlock(tf, `resource "google_bigquery_routine" "`+tvfName+`"`)
+		if block == "" {
+			problems = append(problems, fmt.Sprintf("deploy/terraform/main.tf missing google_bigquery_routine %q", tvfName))
+			continue
 		}
-		block := bm[1]
 		if !regexp.MustCompile(`routine_id\s*=\s*"` + regexp.QuoteMeta(tvfName) + `"`).MatchString(block) {
-			t.Errorf("Terraform routine %s missing routine_id = %q", tvfName, tvfName)
+			problems = append(problems, fmt.Sprintf("Terraform routine %s missing routine_id = %q", tvfName, tvfName))
 		}
 		if !regexp.MustCompile(`routine_type\s*=\s*"TABLE_VALUED_FUNCTION"`).MatchString(block) {
-			t.Errorf("Terraform routine %s missing routine_type = \"TABLE_VALUED_FUNCTION\"", tvfName)
+			problems = append(problems, fmt.Sprintf("Terraform routine %s missing routine_type = \"TABLE_VALUED_FUNCTION\"", tvfName))
 		}
 		if !regexp.MustCompile(`language\s*=\s*"SQL"`).MatchString(block) {
-			t.Errorf("Terraform routine %s missing language = \"SQL\"", tvfName)
+			problems = append(problems, fmt.Sprintf("Terraform routine %s missing language = \"SQL\"", tvfName))
 		}
 		args := argRe.FindAllStringSubmatch(block, -1)
 		if tvfName == schema.GenAIAgentTrajectoryTVFName {
@@ -57,25 +49,82 @@ func TestTerraformBoundedWindowTVFsMatchSchemaContract(t *testing.T) {
 				args[1][1] != "end_ts" || args[1][2] != "TIMESTAMP" ||
 				args[2][1] != "context_start_ts" || args[2][2] != "TIMESTAMP" ||
 				args[3][1] != "context_end_ts" || args[3][2] != "TIMESTAMP" {
-				t.Errorf("Terraform routine %s arguments = %v, want [(start_ts TIMESTAMP), (end_ts TIMESTAMP), (context_start_ts TIMESTAMP), (context_end_ts TIMESTAMP)]", tvfName, args)
+				problems = append(problems, fmt.Sprintf("Terraform routine %s arguments = %v, want [(start_ts TIMESTAMP), (end_ts TIMESTAMP), (context_start_ts TIMESTAMP), (context_end_ts TIMESTAMP)]", tvfName, args))
 			}
 		} else if len(args) != 2 ||
 			args[0][1] != "start_ts" || args[0][2] != "TIMESTAMP" ||
 			args[1][1] != "end_ts" || args[1][2] != "TIMESTAMP" {
-			t.Errorf("Terraform routine %s arguments = %v, want [(start_ts TIMESTAMP), (end_ts TIMESTAMP)]", tvfName, args)
+			problems = append(problems, fmt.Sprintf("Terraform routine %s arguments = %v, want [(start_ts TIMESTAMP), (end_ts TIMESTAMP)]", tvfName, args))
 		}
 
-		bodyRe := regexp.MustCompile(`(?s)definition_body\s*=\s*<<-?EOT\n(.*?)\n\s*EOT`)
 		m := bodyRe.FindStringSubmatch(block)
 		if m == nil {
-			t.Fatalf("deploy/terraform/main.tf routine %q missing definition_body heredoc", tvfName)
+			problems = append(problems, fmt.Sprintf("deploy/terraform/main.tf routine %q missing definition_body heredoc", tvfName))
+			continue
 		}
-		gotTokens := strings.Fields(testsupport.StripSQLComments(m[1]))
-		wantTokens := strings.Fields(testsupport.StripSQLComments(wantQuery))
+		tfQuery, problem := substituteTerraformQueryRefs("google_bigquery_routine."+tvfName, m[1], terraformTVFRefs[tvfName])
+		if problem != "" {
+			problems = append(problems, problem)
+			continue
+		}
+		gotTokens := strings.Fields(testsupport.StripSQLComments(tfQuery))
+		wantTokens := strings.Fields(testsupport.StripSQLComments(terraformExporterViewSubstitutions.Replace(wantQuery)))
 		if !slices.Equal(gotTokens, wantTokens) {
-			t.Errorf("Terraform routine %s definition_body drifted from schema.CompanionTVFQueries:\ngot:\n%s\nwant:\n%s",
-				tvfName, strings.Join(gotTokens, " "), strings.Join(wantTokens, " "))
+			problems = append(problems, fmt.Sprintf("Terraform routine %s definition_body drifted from schema.CompanionTVFQueries:\ngot:\n%s\nwant:\n%s",
+				tvfName, strings.Join(gotTokens, " "), strings.Join(wantTokens, " ")))
 		}
+	}
+	return problems
+}
+
+func TestTerraformBoundedWindowTVFsMatchSchemaContract(t *testing.T) {
+	tf := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
+	for _, p := range terraformBoundedWindowTVFProblems(tf) {
+		t.Error(p)
+	}
+}
+
+func TestTerraformBoundedWindowTVFsRejectRefBypasses(t *testing.T) {
+	base := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
+	for _, tc := range []struct {
+		name    string
+		routine string
+		old     string
+		repl    string
+		wantSub string
+	}{
+		{
+			name:    "rejects_literal_otel_logs_dedup_in_tvf",
+			routine: schema.GenAILogsTVFName,
+			old:     "${google_bigquery_table.otel_logs_dedup.table_id}",
+			repl:    "otel_logs_dedup",
+			wantSub: "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs_dedup.table_id}`",
+		},
+		{
+			name:    "rejects_suffix_built_dedup_ref_in_tvf",
+			routine: schema.GenAILogsTVFName,
+			old:     "${google_bigquery_table.otel_logs_dedup.table_id}",
+			repl:    "${google_bigquery_table.otel_logs.table_id}_dedup",
+			wantSub: "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs_dedup.table_id}`",
+		},
+		{
+			name:    "rejects_literal_v_gen_ai_spans_in_tvf",
+			routine: schema.GenAIAgentTrajectoryTVFName,
+			old:     "${google_bigquery_table.v_gen_ai_spans.table_id}",
+			repl:    "v_gen_ai_spans",
+			wantSub: "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.v_gen_ai_spans.table_id}`",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := testsupport.ReplaceTerraformBlock(base, `resource "google_bigquery_routine" "`+tc.routine+`"`, tc.old, tc.repl)
+			if mutated == base {
+				t.Fatalf("mutation %s did not modify routine %s", tc.name, tc.routine)
+			}
+			got := terraformBoundedWindowTVFProblems(mutated)
+			if !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, tc.wantSub) }) {
+				t.Fatalf("terraformBoundedWindowTVFProblems(%s) = %v, want substring %q", tc.name, got, tc.wantSub)
+			}
+		})
 	}
 }
 
@@ -347,7 +396,7 @@ func cqUpgradeShellStatements(section string) []string {
 		switch lang {
 		case "", "bash", "sh", "shell":
 			for _, cmd := range logicalShellCommands(strings.Join(fenceLines, "\n")) {
-				stmts = append(stmts, splitSimpleShellStatements(cmd)...)
+				stmts = cqAppendShellStatements(stmts, cmd)
 			}
 		}
 		inFence = false
@@ -415,25 +464,92 @@ func cqUpgradeShellStatements(section string) []string {
 			}
 			span = strings.Join(kept, " ")
 		}
-		stmts = append(stmts, splitSimpleShellStatements(span)...)
+		stmts = cqAppendShellStatements(stmts, span)
 	}
 	return stmts
 }
 
+func cqAppendShellStatements(dst []string, cmd string) []string {
+	stmts, backticks := splitBashStatementsForErrexitDepth(cmd, 0, bashParamScanOpts{allowSingleInDouble: true})
+	dst = append(dst, stmts...)
+	for _, bt := range backticks {
+		dst = cqAppendShellStatements(dst, bt)
+	}
+	return dst
+}
+
+func isCQDocPlaceholder(raw string) bool {
+	if len(raw) < 3 || raw[0] != '<' || raw[len(raw)-1] != '>' {
+		return false
+	}
+	return !strings.ContainsAny(raw[1:len(raw)-1], " \t\r\n<>")
+}
+
+func cqShellWordsWithoutRedirs(stmt string) []string {
+	rawWords := splitRawBashWords(stmt)
+	out := make([]string, 0, len(rawWords))
+	for i := 0; i < len(rawWords); i++ {
+		raw := rawWords[i].text
+		isAdjacentPlaceholder := strings.HasPrefix(raw, "<") &&
+			i+1 < len(rawWords) && rawWords[i+1].text == ">" &&
+			rawWords[i].start+len(raw) == rawWords[i+1].start
+		if isAdjacentPlaceholder {
+			merged := raw + ">"
+			if isCQDocPlaceholder(merged) {
+				out = append(out, merged)
+				i++
+				continue
+			}
+		}
+		w := decodeBashWord(raw)
+		if w.redir && !isCQDocPlaceholder(raw) {
+			if w.redirConsumesNext && i+1 < len(rawWords) {
+				i++
+			}
+			continue
+		}
+		out = append(out, w.text)
+	}
+	return out
+}
+
+func isCQBQJobFlag(w string) bool {
+	return w == "-j" || w == "--job" || w == "--nojob" ||
+		strings.HasPrefix(w, "--job=") || strings.HasPrefix(w, "-j=")
+}
+
 var cqBQBoolFlags = map[string]bool{
-	"-j":                        true,
-	"--job":                     true,
-	"--nojob":                   true,
-	"-q":                        true,
-	"--quiet":                   true,
-	"--headless":                true,
-	"--debug_mode":              true,
-	"--use_gce_service_account": true,
-	"--nosynchronous_mode":      true,
-	"--synchronous_mode":        true,
-	"-n":                        true,
-	"--nouse_legacy_sql":        true,
-	"--use_legacy_sql":          true,
+	"-j":                          true,
+	"--job":                       true,
+	"--nojob":                     true,
+	"-q":                          true,
+	"--quiet":                     true,
+	"--noquiet":                   true,
+	"--headless":                  true,
+	"--noheadless":                true,
+	"--debug_mode":                true,
+	"--nodebug_mode":              true,
+	"--use_gce_service_account":   true,
+	"--nouse_gce_service_account": true,
+	"--nosynchronous_mode":        true,
+	"--synchronous_mode":          true,
+	"-sync":                       true,
+	"--sync":                      true,
+	"--nosync":                    true,
+	"--mtls":                      true,
+	"--nomtls":                    true,
+	"--enable_gdrive":             true,
+	"--noenable_gdrive":           true,
+	"--use_google_auth":           true,
+	"--nouse_google_auth":         true,
+	"--disable_ssl_validation":    true,
+	"--nodisable_ssl_validation":  true,
+	"--fingerprint_job_id":        true,
+	"--nofingerprint_job_id":      true,
+	"--use_regional_endpoints":    true,
+	"--nouse_regional_endpoints":  true,
+	"--nouse_legacy_sql":          true,
+	"--use_legacy_sql":            true,
 }
 
 // cqUpgradeBQShowProblems validates every `bq show` invocation across fenced
@@ -444,7 +560,7 @@ func cqUpgradeBQShowProblems(upgradeSection string) []string {
 	bqShowCount := 0
 
 	for _, stmt := range cqUpgradeShellStatements(upgradeSection) {
-		words := splitQuickstartShellWords(stmt)
+		words := cqShellWordsWithoutRedirs(stmt)
 		idx := 0
 		for idx < len(words) && isShellEnvAssign(words[idx]) {
 			idx++
@@ -463,17 +579,40 @@ func cqUpgradeBQShowProblems(upgradeSection string) []string {
 		subcmd := ""
 		subIdx := -1
 		danglingBeforeShow := false
+		preShowJobFlag := false
 		for i := 0; i < len(args); i++ {
 			w := args[i]
 			if w == "--" {
+				if i+1 < len(args) {
+					subcmd = args[i+1]
+					subIdx = i + 1
+				}
 				break
 			}
 			if strings.HasPrefix(w, "-") {
+				if isCQBQJobFlag(w) {
+					preShowJobFlag = true
+					continue
+				}
 				takesValue := !strings.Contains(w, "=") && !cqBQBoolFlags[w]
-				hasNextArg := i+1 < len(args) && !strings.HasPrefix(args[i+1], "-")
-				if takesValue && hasNextArg {
-					if args[i+1] == "show" {
+				if takesValue {
+					if i+1 >= len(args) {
+						break
+					}
+					next := args[i+1]
+					if strings.HasPrefix(next, "-") {
 						danglingBeforeShow = true
+						continue
+					}
+					if strings.TrimSpace(next) == "" {
+						danglingBeforeShow = true
+						i++
+						continue
+					}
+					if next == "show" {
+						danglingBeforeShow = true
+						subcmd = "show"
+						subIdx = i + 1
 						break
 					}
 					i++
@@ -484,15 +623,18 @@ func cqUpgradeBQShowProblems(upgradeSection string) []string {
 			subIdx = i
 			break
 		}
-		if danglingBeforeShow {
-			bqShowCount++
-			probs = append(probs, "deploy/continuous-queries/README.md upgrade section `bq show` command has global flag missing value before show: "+stmt)
-			continue
-		}
 		if subcmd != "show" {
 			continue
 		}
 		bqShowCount++
+		if danglingBeforeShow {
+			probs = append(probs, "deploy/continuous-queries/README.md upgrade section `bq show` command has global flag missing value before show: "+stmt)
+			continue
+		}
+		if preShowJobFlag {
+			probs = append(probs, "deploy/continuous-queries/README.md upgrade section `bq show` command must pass -j or --job for job IDs (after `show`, not before): "+stmt)
+			continue
+		}
 
 		jobFlagEnabled := false
 		applyJobFlag := func(w string) {
@@ -1014,9 +1156,75 @@ func TestContinuousQueriesUpgradeReadmeGuards(t *testing.T) {
 			wantSub: "`bq show` command must pass -j or --job for job IDs",
 		},
 		{
+			name:    "bq_show_earlier_misplaced_double_dash_job_hidden_by_later_j_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq --job show --format=prettyjson -j <job_id>",
+			wantSub: "`bq show` command must pass -j or --job for job IDs",
+		},
+		{
+			name:    "bq_show_earlier_misplaced_short_j_hidden_by_later_j_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq -j show --format=prettyjson -j <job_id>",
+			wantSub: "`bq show` command must pass -j or --job for job IDs",
+		},
+		{
+			name:    "bq_show_earlier_misplaced_job_eq_true_hidden_by_later_j_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq --job=true show --format=prettyjson -j <job_id>",
+			wantSub: "`bq show` command must pass -j or --job for job IDs",
+		},
+		{
+			name:    "bq_show_earlier_misplaced_short_j_eq_true_hidden_by_later_j_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq -j=true show --format=prettyjson -j <job_id>",
+			wantSub: "`bq show` command must pass -j or --job for job IDs",
+		},
+		{
+			name:    "bq_show_earlier_misplaced_nojob_hidden_by_later_j_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq --nojob show --format=prettyjson -j <job_id>",
+			wantSub: "`bq show` command must pass -j or --job for job IDs",
+		},
+		{
 			name:    "bq_show_dangling_global_flag_before_show_rejected",
 			old:     "bq show --format=prettyjson -j <job_id>",
 			new:     "bq --location show --format=prettyjson -j <job_id>",
+			wantSub: "global flag missing value before show",
+		},
+		{
+			name:    "bq_show_value_global_flag_followed_by_option_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq --location --project_id=my-project show --format=prettyjson -j <job_id>",
+			wantSub: "global flag missing value before show",
+		},
+		{
+			name:    "bq_show_value_global_flag_empty_arg_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq --location \"\" show --format=prettyjson -j <job_id>",
+			wantSub: "global flag missing value before show",
+		},
+		{
+			name:    "bq_show_value_global_flag_whitespace_arg_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq --location \"   \" show --format=prettyjson -j <job_id>",
+			wantSub: "global flag missing value before show",
+		},
+		{
+			name:    "bq_show_value_global_flag_before_double_dash_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq --location -- show --format=prettyjson -j <job_id>",
+			wantSub: "global flag missing value before show",
+		},
+		{
+			name:    "bq_show_dangling_short_n_before_show_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq -n show --format=prettyjson -j <job_id>",
+			wantSub: "global flag missing value before show",
+		},
+		{
+			name:    "bq_show_dangling_max_rows_before_show_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq --max_rows show --format=prettyjson -j <job_id>",
 			wantSub: "global flag missing value before show",
 		},
 		{
@@ -1024,6 +1232,54 @@ func TestContinuousQueriesUpgradeReadmeGuards(t *testing.T) {
 			old:     "bq show --format=prettyjson -j <job_id>",
 			new:     "bq show --format=prettyjson -j",
 			wantSub: "(missing job ID)",
+		},
+		{
+			name:    "bq_show_output_redirect_spaced_not_job_id_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq show --format=prettyjson -j > job.json",
+			wantSub: "(missing job ID)",
+		},
+		{
+			name:    "bq_show_output_redirect_attached_not_job_id_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq show --format=prettyjson -j >job.json",
+			wantSub: "(missing job ID)",
+		},
+		{
+			name:    "bq_show_output_redirect_after_double_dash_not_job_id_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq show --format=prettyjson -j -- > job.json",
+			wantSub: "(missing job ID)",
+		},
+		{
+			name:    "bq_show_fd_redirect_not_job_id_rejected",
+			old:     "bq show --format=prettyjson -j <job_id>",
+			new:     "bq show --format=prettyjson -j 2>err.log",
+			wantSub: "(missing job ID)",
+		},
+		{
+			name:    "bq_show_cmdsubst_assignment_missing_job_flag_rejected",
+			old:     "`bq show --format=prettyjson -j <job_id>`",
+			new:     "`END_MS=\"$(bq show --format=prettyjson \"$JOB_ID\" | jq -r .statistics.endTime)\"`",
+			wantSub: "`bq show` command must pass -j or --job for job IDs",
+		},
+		{
+			name:    "bq_show_secondary_cmdsubst_lookup_missing_job_flag_rejected",
+			old:     "`bq show --format=prettyjson -j <job_id>`).",
+			new:     "`bq show --format=prettyjson -j <job_id>`).\n\n   ```bash\n   BAD=\"$(bq show job123)\"\n   ```",
+			wantSub: "bq show job123",
+		},
+		{
+			name:    "bq_show_unquoted_cmdsubst_missing_job_flag_rejected",
+			old:     "`bq show --format=prettyjson -j <job_id>`).",
+			new:     "`bq show --format=prettyjson -j <job_id>`).\n\n   ```bash\n   BAD=$(bq show job123 | jq -r .id)\n   ```",
+			wantSub: "bq show job123",
+		},
+		{
+			name:    "bq_show_secondary_backtick_cmdsubst_missing_job_flag_rejected",
+			old:     "`bq show --format=prettyjson -j <job_id>`).",
+			new:     "`bq show --format=prettyjson -j <job_id>`).\n\n   ```bash\n   BAD=`bq show job123`\n   ```",
+			wantSub: "bq show job123",
 		},
 		{
 			name:    "bq_show_global_flag_missing_job_flag_rejected",
@@ -1248,6 +1504,41 @@ func TestContinuousQueriesUpgradeReadmeGuardsAcceptValidVariants(t *testing.T) {
 			old:         "`bq show --format=prettyjson -j <job_id>`).",
 			replacement: "`bq show --format=prettyjson -j <job_id>`).\n\n   ```bash\n   bq --location=US show \\\n     --format=prettyjson \\\n     -j <job_id>\n   ```",
 		},
+		{
+			name:        "bq_show_captured_in_cmdsubst_assignment",
+			old:         "`bq show --format=prettyjson -j <job_id>`",
+			replacement: "`END_MS=\"$(bq show --format=prettyjson -j \"$JOB_ID\" | jq -r .statistics.endTime)\"`",
+		},
+		{
+			name:        "bq_show_captured_in_unquoted_cmdsubst_assignment",
+			old:         "`bq show --format=prettyjson -j <job_id>`",
+			replacement: "`END_MS=$(bq show --format=prettyjson -j \"$JOB_ID\" | jq -r .statistics.endTime)`",
+		},
+		{
+			name:        "bq_show_with_value_taking_short_n",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq -n 10 show --format=prettyjson -j <job_id>",
+		},
+		{
+			name:        "bq_show_with_value_taking_max_rows",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq --max_rows 10 show --format=prettyjson -j <job_id>",
+		},
+		{
+			name:        "bq_show_with_job_id_and_output_redirect",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq show --format=prettyjson -j <job_id> > job.json",
+		},
+		{
+			name:        "bq_show_captured_in_backtick_assignment",
+			old:         "`bq show --format=prettyjson -j <job_id>`",
+			replacement: "```bash\n   END_MS=`bq show --format=prettyjson -j \"$JOB_ID\" | jq -r .statistics.endTime`\n   ```",
+		},
+		{
+			name:        "bq_show_with_mtls_and_sync_bool_flags",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq --mtls --sync show --format=prettyjson -j <job_id>",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1319,6 +1610,16 @@ func TestHasPayloadToJSONStringStruct(t *testing.T) {
 			sql:  "SELECT TO_JSON_STRING(STRUCT(alert_id, name AS span_name)) AS message",
 			want: false,
 		},
+		{
+			name: "typed_payload_struct_accepted",
+			sql:  "SELECT TO_JSON_STRING(STRUCT(alert_id, TO_JSON_STRING(STRUCT<span_name STRING>(name)) AS payload)) AS message",
+			want: true,
+		},
+		{
+			name: "empty_typed_payload_struct_rejected",
+			sql:  "SELECT TO_JSON_STRING(STRUCT(alert_id, TO_JSON_STRING(STRUCT<span_name STRING>()) AS payload)) AS message",
+			want: false,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1364,5 +1665,9 @@ func hasPayloadToJSONStringStruct(sql string) bool {
 		exprStart--
 	}
 	expr := toks[exprStart:asIdx]
-	return dashIsToJSONStringStruct(expr) && len(expr) > 6
+	if !dashIsToJSONStringStruct(expr) {
+		return false
+	}
+	openParen, _ := dashStructOpenParen(expr, 2)
+	return openParen >= 3 && dashClosing(expr, openParen) > openParen+1
 }

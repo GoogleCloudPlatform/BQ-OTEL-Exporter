@@ -117,6 +117,57 @@ func TestTextHelpers(t *testing.T) {
 	assert.Equal(t, `"inner"`, TerraformAttribute(block, "field"))
 	assert.Equal(t, "", TerraformAttribute(block, "absent"))
 
+	heredocTF := `resource "google_bigquery_table" "preceding" {
+  description = <<SQL
+resource "google_bigquery_table" "target" {
+  table_id = "decoy_inside_heredoc"
+}
+  SQL_trailing_text
+    SQL
+  after_first_heredoc = <<EOT
+}
+  EOT
+}
+
+resource "google_bigquery_table" "target" {
+  table_id = "target_view"
+  view {
+    query = <<-EOT
+      SELECT 1
+}
+      FROM t
+    EOT
+  }
+  trailing = "after_heredoc"
+}
+
+resource "google_bigquery_table" "following" {
+  trailing = "other_block"
+}
+`
+	targetBlock := TerraformBlock(heredocTF, `resource "google_bigquery_table" "target"`)
+	assert.Contains(t, targetBlock, `table_id = "target_view"`)
+	assert.Contains(t, targetBlock, `trailing = "after_heredoc"`)
+	assert.NotContains(t, targetBlock, `decoy_inside_heredoc`)
+	assert.NotContains(t, targetBlock, `other_block`)
+
+	replaced := ReplaceTerraformBlock(heredocTF, `resource "google_bigquery_table" "target"`, `trailing = "after_heredoc"`, `trailing = "updated"`)
+	assert.Contains(t, replaced, `trailing = "updated"`)
+	assert.Contains(t, replaced, `trailing = "other_block"`)
+	assert.Equal(t, heredocTF, ReplaceTerraformBlock(heredocTF, `resource "google_bigquery_table" "target"`, `other_block`, `mutated`))
+
+	crlfTarget := TerraformBlock(strings.ReplaceAll(heredocTF, "\n", "\r\n"), `resource "google_bigquery_table" "target"`)
+	assert.Contains(t, crlfTarget, `trailing = "after_heredoc"`)
+
+	commentTF := `resource "google_bigquery_table" "commented" {
+  /*
+}
+  */
+  table_id = "kept"
+}
+`
+	assert.Contains(t, TerraformBlock(commentTF, `resource "google_bigquery_table" "commented"`), `table_id = "kept"`)
+
 	var sev23 int64 = 23
 	name, num := AllLogsCanonicalSeverity(&sev23, "")
 	assert.Equal(t, "ALERT", name)

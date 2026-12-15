@@ -17615,14 +17615,15 @@ func TestPublishGoPackageJob(t *testing.T) {
 	// Both actions must use the same full-SHA pins as the release job.
 	checkoutPin := "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 	setupGoPin := "actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5"
+	goRelease := pinnedGoRelease(t)
 	foundCheckout, foundSetupGo := false, false
 	for _, step := range job.Steps {
 		if step.Uses == checkoutPin {
 			foundCheckout = true
 		}
 		if step.Uses == setupGoPin {
-			if step.With["go-version"] != "1.27.5" {
-				t.Errorf("publish-go-package setup-go go-version = %v, want 1.27.5", step.With["go-version"])
+			if step.With["go-version"] != goRelease {
+				t.Errorf("publish-go-package setup-go go-version = %v, want %s from example/Dockerfile", step.With["go-version"], goRelease)
 			}
 			foundSetupGo = true
 		}
@@ -20990,14 +20991,15 @@ func TestPrepareReleaseWorkflow(t *testing.T) {
 	// Both actions must use the same full-SHA pins as the release job.
 	checkoutPin := "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 	setupGoPin := "actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5"
+	goRelease := pinnedGoRelease(t)
 	foundCheckout, foundSetupGo := false, false
 	for _, step := range job.Steps {
 		if step.Uses == checkoutPin {
 			foundCheckout = true
 		}
 		if step.Uses == setupGoPin {
-			if step.With["go-version"] != "1.27.5" {
-				t.Errorf("prepare-release setup-go go-version = %v, want 1.27.5", step.With["go-version"])
+			if step.With["go-version"] != goRelease {
+				t.Errorf("prepare-release setup-go go-version = %v, want %s from example/Dockerfile", step.With["go-version"], goRelease)
 			}
 			foundSetupGo = true
 		}
