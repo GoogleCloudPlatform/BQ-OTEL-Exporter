@@ -4,6 +4,7 @@
 package offload
 
 import (
+	"bufio"
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
@@ -16,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"net/url"
 	"strings"
 	"sync"
@@ -5057,6 +5059,135 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 					t.Errorf("err = %q, want safe malformed redirect description", err.Error())
 				}
 			})
+
+			t.Run("raw_tcp_real_transport_wire_protocol_and_header_errors", func(t *testing.T) {
+				startRawTCPServer := func(t *testing.T, respond func(reqLine string, conn net.Conn)) string {
+					t.Helper()
+					ln, err := net.Listen("tcp", "127.0.0.1:0")
+					if err != nil {
+						t.Fatalf("net.Listen: %v", err)
+					}
+					var wg sync.WaitGroup
+					t.Cleanup(func() {
+						_ = ln.Close()
+						wg.Wait()
+					})
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for {
+							conn, err := ln.Accept()
+							if err != nil {
+								return
+							}
+							wg.Add(1)
+							go func(c net.Conn) {
+								defer wg.Done()
+								defer func() { _ = c.Close() }()
+								_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+								br := bufio.NewReader(c)
+								reqLine, rerr := br.ReadString('\n')
+								if rerr != nil {
+									return
+								}
+								var contentLen int
+								for {
+									line, lerr := br.ReadString('\n')
+									if lerr != nil || line == "\r\n" || line == "\n" {
+										break
+									}
+									if strings.HasPrefix(strings.ToLower(line), "content-length:") {
+										_, _ = fmt.Sscanf(strings.TrimSpace(line[len("content-length:"):]), "%d", &contentLen)
+									}
+								}
+								if contentLen > 0 {
+									_, _ = io.CopyN(io.Discard, br, int64(contentLen))
+								}
+								respond(strings.TrimSpace(reqLine), c)
+							}(conn)
+						}
+					}()
+					return fmt.Sprintf("http://%s/%s?%s=%s", ln.Addr().String(), pathMarker, qKeyMarker, qValMarker)
+				}
+
+				rawCases := []struct {
+					name    string
+					respond func(reqLine string, conn net.Conn)
+				}{
+					{
+						name: "post_307_location_with_0x7f",
+						respond: func(reqLine string, conn net.Conn) {
+							_, _ = fmt.Fprintf(conn, "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://%s/%s?%s=%s&req=%s\x7f\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+								hostMarker, pathMarker, qKeyMarker, qValMarker, reqLine)
+						},
+					},
+					{
+						name: "post_307_location_with_0x01",
+						respond: func(reqLine string, conn net.Conn) {
+							_, _ = fmt.Fprintf(conn, "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://%s/%s?%s=%s&req=%s\x01\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+								hostMarker, pathMarker, qKeyMarker, qValMarker, reqLine)
+						},
+					},
+					{
+						name: "post_404_control_char_in_other_header",
+						respond: func(reqLine string, conn net.Conn) {
+							_, _ = fmt.Fprintf(conn, "HTTP/1.1 404 Not Found\r\nX-Reflected: %s/%s?%s=%s\x01\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+								reqLine, pathMarker, qKeyMarker, qValMarker)
+						},
+					},
+					{
+						name: "post_malformed_status_line",
+						respond: func(reqLine string, conn net.Conn) {
+							_, _ = fmt.Fprintf(conn, "NOT_HTTP_RESPONSE %s %s=%s\r\n\r\n", reqLine, qKeyMarker, qValMarker)
+						},
+					},
+					{
+						name: "metadata_get_after_412_307_location_with_0x7f",
+						respond: func(reqLine string, conn net.Conn) {
+							if strings.HasPrefix(reqLine, "POST ") {
+								body := `{"error":{"code":412}}`
+								_, _ = fmt.Fprintf(conn, "HTTP/1.1 412 Precondition Failed\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+								return
+							}
+							_, _ = fmt.Fprintf(conn, "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://%s/%s?%s=%s&req=%s\x7f\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+								hostMarker, pathMarker, qKeyMarker, qValMarker, reqLine)
+						},
+					},
+					{
+						name: "metadata_get_after_412_malformed_status_line",
+						respond: func(reqLine string, conn net.Conn) {
+							if strings.HasPrefix(reqLine, "POST ") {
+								body := `{"error":{"code":412}}`
+								_, _ = fmt.Fprintf(conn, "HTTP/1.1 412 Precondition Failed\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+								return
+							}
+							_, _ = fmt.Fprintf(conn, "GARBAGE_STATUS %s %s=%s\r\n\r\n", reqLine, qKeyMarker, qValMarker)
+						},
+					},
+				}
+
+				for _, tc := range rawCases {
+					t.Run(tc.name, func(t *testing.T) {
+						ep := startRawTCPServer(t, tc.respond)
+						tr := &http.Transport{DisableKeepAlives: true}
+						t.Cleanup(tr.CloseIdleConnections)
+						client := &http.Client{Transport: tr}
+						store, err := NewGCSBlobStore(t.Context(), option.WithEndpoint(ep), option.WithHTTPClient(client))
+						if err != nil {
+							t.Fatalf("NewGCSBlobStore() error = %v", err)
+						}
+						t.Cleanup(func() { _ = store.Close() })
+
+						_, err = store.WriteObjectWithMetadata(t.Context(), bucketMarker, objectMarker, "text/plain", payload)
+						assertNoURLMarkers(t, err)
+						for _, wireLeak := range []string{"Location:", "X-Reflected:", "NOT_HTTP_RESPONSE", "GARBAGE_STATUS"} {
+							if strings.Contains(err.Error(), wireLeak) {
+								t.Errorf("err %q leaked wire fragment %q", err.Error(), wireLeak)
+							}
+						}
+					})
+				}
+			})
 		})
 	})
 }
@@ -5142,6 +5273,38 @@ func TestRedactURLErrorEdgeCases(t *testing.T) {
 		assertRedacted(t, resJoined)
 		if !errors.Is(resJoined, context.Canceled) {
 			t.Errorf("errors.Is(resJoined, context.Canceled) = false for %v", resJoined)
+		}
+
+		for _, sentinel := range []error{context.Canceled, context.DeadlineExceeded} {
+			wrappedJoined := fmt.Errorf("proxy: %w", errors.Join(sentinel, locErr))
+			resWrapped := redactURLError(wrappedJoined)
+			assertRedacted(t, resWrapped)
+			if !errors.Is(resWrapped, sentinel) {
+				t.Errorf("errors.Is(resWrapped, %v) = false for %v", sentinel, resWrapped)
+			}
+			if code, perm := ClassifyOffloadError(resWrapped); code != "request_canceled" || perm {
+				t.Errorf("ClassifyOffloadError(%v) = (%q, %v), want (request_canceled, false)", resWrapped, code, perm)
+			}
+		}
+	})
+
+	t.Run("textproto_and_malformed_http_wire_errors_redacted_and_preserve_cancellation", func(t *testing.T) {
+		wireErrs := []error{
+			textproto.ProtocolError(fmt.Sprintf("malformed MIME header line: %q", "Location: "+secretURL+"\x7f")),
+			fmt.Errorf("malformed HTTP response %q", secretURL),
+		}
+		for _, we := range wireErrs {
+			res := redactURLError(we)
+			assertRedacted(t, res)
+			if res.Error() != "HTTP protocol error" {
+				t.Errorf("redactURLError(%T) = %q, want %q", we, res.Error(), "HTTP protocol error")
+			}
+			wrappedJoined := fmt.Errorf("hop: %w", errors.Join(context.Canceled, we))
+			resJoined := redactURLError(wrappedJoined)
+			assertRedacted(t, resJoined)
+			if !errors.Is(resJoined, context.Canceled) {
+				t.Errorf("errors.Is(resJoined, context.Canceled) = false for %v", resJoined)
+			}
 		}
 	})
 

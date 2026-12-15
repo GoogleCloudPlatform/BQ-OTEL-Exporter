@@ -370,6 +370,9 @@ func TestOffloadHTTP401RetryableAndBoundedHorizon(t *testing.T) {
 		if got := metricInt64SumWithAttr(t, reader, "otelcol_exporter_bigquery_rejected_rows", "reason", "offload_permanent"); got != 0 {
 			t.Errorf("rejected_rows{reason=offload_permanent} = %d, want 0 (401 is retryable, not offload_permanent)", got)
 		}
+		if got := metricInt64SumWithAttr(t, reader, "otelcol_exporter_bigquery_offload_errors", "class", "http_401"); got < 2 {
+			t.Errorf("offload_errors{class=http_401} = %d, want >= 2 (each persistent 401 retry attempt must be recorded)", got)
+		}
 	})
 
 	t.Run("403 Forbidden remains fail-fast permanent without retrying", func(t *testing.T) {

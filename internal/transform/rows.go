@@ -276,9 +276,18 @@ func WithScopedBatchUploadCache(ctx context.Context) (context.Context, func()) {
 			c.creatorCanceled = true
 			c.creatorErr = err
 		} else {
-			c.stopAfterFunc = context.AfterFunc(ctx, func() {
+			stop := context.AfterFunc(ctx, func() {
 				c.cancelLeaders(ctx.Err())
 			})
+			c.mu.Lock()
+			if !c.creatorCanceled && !c.released {
+				c.stopAfterFunc = stop
+				stop = nil
+			}
+			c.mu.Unlock()
+			if stop != nil {
+				stop()
+			}
 		}
 	}
 	return context.WithValue(ctx, batchUploadCacheKey{}, c), c.release
@@ -293,7 +302,7 @@ func (c *BatchUploadCache) cancelLeaders(err error) {
 	c.creatorCanceled = true
 	c.creatorErr = err
 	c.stopAfterFunc = nil
-	if errors.Is(err, context.DeadlineExceeded) && c.hasDeadline {
+	if errors.Is(err, context.DeadlineExceeded) && c.hasDeadline && time.Until(c.deadline) <= 0 {
 		// Active leaders carry context.WithDeadline(..., c.deadline) and will
 		// report context.DeadlineExceeded directly without turning leaderCtx.Err()
 		// into context.Canceled.
@@ -1873,8 +1882,9 @@ func inlineQuarantinePayloadLimit(opts Options) int {
 // QuarantineOffloadBoundsProvider is an optional interface implemented by
 // PayloadOffloader implementations that expose the inclusive byte-size range
 // [minBytes, maxBytes] eligible for quarantine payload offloading. Returning
-// minBytes <= 0 falls back to deferring only payloads larger than the inline
-// payload limit; returning maxBytes <= 0 means no upper size bound.
+// minBytes <= 0 or inverted bounds (0 < maxBytes < minBytes) falls back to
+// deferring only payloads larger than the inline payload limit; returning
+// maxBytes <= 0 means no upper size bound.
 type QuarantineOffloadBoundsProvider interface {
 	QuarantineOffloadBounds() (minBytes, maxBytes int)
 }
@@ -1882,7 +1892,7 @@ type QuarantineOffloadBoundsProvider interface {
 func quarantineOffloadBounds(p PayloadOffloader) (minBytes, maxBytes int, ok bool) {
 	if bp, ok := p.(QuarantineOffloadBoundsProvider); ok {
 		minB, maxB := bp.QuarantineOffloadBounds()
-		if minB > 0 {
+		if minB > 0 && (maxB <= 0 || maxB >= minB) {
 			return minB, maxB, true
 		}
 	}
@@ -1935,14 +1945,14 @@ func newQuarantineRowBuilder(opts Options, numEntries int) *quarantineRowBuilder
 	}
 }
 
-func (b *quarantineRowBuilder) shouldDeferOffload(payloadLen int) bool {
+func (b *quarantineRowBuilder) shouldDeferOffload(payloadLen int, exceedsInlineBudget bool) bool {
 	if b.conc <= 1 || payloadLen == 0 {
 		return false
 	}
 	if b.hasOffloadBounds {
 		return payloadLen >= b.minOffloadBytes && (b.maxOffloadBytes <= 0 || payloadLen <= b.maxOffloadBytes)
 	}
-	return payloadLen > b.inlineLimit
+	return exceedsInlineBudget || payloadLen > b.inlineLimit
 }
 
 func isObjectSpecificOrMetadataReadOffloadFailure(e QuarantineEntry) bool {
@@ -1957,7 +1967,7 @@ func isObjectSpecificOrMetadataReadOffloadFailure(e QuarantineEntry) bool {
 	}
 }
 
-func groupCanDeferOffload(group []QuarantineEntry, payloadLen, inlineLimit int) bool {
+func groupCanDeferOffload(rec *quarantinedRecord, group []QuarantineEntry, opts Options) (canDefer, permTruncates bool) {
 	hasPermOffload := false
 	for _, e := range group {
 		if e.Reason != ReasonOffloadPermanent {
@@ -1965,20 +1975,24 @@ func groupCanDeferOffload(group []QuarantineEntry, payloadLen, inlineLimit int) 
 		}
 		hasPermOffload = true
 		if !isObjectSpecificOrMetadataReadOffloadFailure(e) {
-			return false
+			return false, false
+		}
+		if rec.payloadExceedsInlineBudget(e, opts) {
+			permTruncates = true
 		}
 	}
 	if hasPermOffload {
-		return payloadLen > inlineLimit
+		return permTruncates, permTruncates
 	}
-	return true
+	return true, false
 }
 
 func (b *quarantineRowBuilder) add(rec quarantinedRecord, group []QuarantineEntry) bool {
 	if contextExpired(b.opts.context()) {
 		return false
 	}
-	if groupCanDeferOffload(group, len(rec.payload), b.inlineLimit) && b.shouldDeferOffload(len(rec.payload)) {
+	canDefer, permTruncates := groupCanDeferOffload(&rec, group, b.opts)
+	if canDefer && b.shouldDeferOffload(len(rec.payload), permTruncates) {
 		slotIdx := len(b.slots)
 		b.slots = append(b.slots, quarantineSlot{
 			rec:      rec,
@@ -2077,6 +2091,39 @@ type quarantinedRecord struct {
 	hasPreOffload bool
 }
 
+func (q *quarantinedRecord) inlinePayloadBudget(e QuarantineEntry, opts Options) (rowBudget, payloadBudget int, message string) {
+	message = quarantineMessage(e)
+	rowBudget = math.MaxInt
+	if opts.MaxRowBytes > 0 {
+		rowBudget = opts.MaxRowBytes - quarantineRowOverhead - len(message) -
+			len(q.signal) -
+			len(quarantineErrorCode(e.Rejection)) -
+			len(truncateUTF8(sanitize(q.service), quarantineLabelBytes)) -
+			len(q.traceID) -
+			len(q.spanID) -
+			len(truncateUTF8(sanitize(opts.ExporterInstance), quarantineLabelBytes))
+	}
+	payloadBudget = rowBudget
+	if opts.MaxQuarantinePayloadBytes > 0 && opts.MaxQuarantinePayloadBytes < payloadBudget {
+		payloadBudget = opts.MaxQuarantinePayloadBytes
+	}
+	return rowBudget, payloadBudget, message
+}
+
+func (q *quarantinedRecord) payloadExceedsInlineBudget(e QuarantineEntry, opts Options) bool {
+	if q.payload == nil {
+		return false
+	}
+	_, payloadBudget, _ := q.inlinePayloadBudget(e, opts)
+	if len(q.payload) > payloadBudget {
+		return true
+	}
+	if !utf8.Valid(q.payload) {
+		return len(sanitize(string(q.payload))) > payloadBudget
+	}
+	return false
+}
+
 func (q *quarantinedRecord) row(e QuarantineEntry, ingest int64, opts Options) Row {
 	r := Row{
 		"ingest_time": ingest,
@@ -2095,36 +2142,18 @@ func (q *quarantinedRecord) row(e QuarantineEntry, ingest int64, opts Options) R
 		return r
 	}
 
-	message := quarantineMessage(e)
-
 	// raw_payload is the record itself, so it gets the row size budget
 	// first. raw_attributes repeats part of it in queryable form and is
 	// written only when the complete payload fits beside it.
-	budget := math.MaxInt
-	if opts.MaxRowBytes > 0 {
-		budget = opts.MaxRowBytes - quarantineRowOverhead - len(message)
-		for _, v := range r {
-			if s, ok := v.(string); ok {
-				budget -= len(s)
-			}
-		}
-	}
+	budget, payloadBudget, message := q.inlinePayloadBudget(e, opts)
 	r["error_message"] = message
 	if q.payload != nil {
-		payloadBudget := budget
-		if opts.MaxQuarantinePayloadBytes > 0 && opts.MaxQuarantinePayloadBytes < payloadBudget {
-			payloadBudget = opts.MaxQuarantinePayloadBytes
-		}
 		skipOffload := false
 		if e.Reason == ReasonOffloadPermanent {
 			if !isObjectSpecificOrMetadataReadOffloadFailure(e) {
 				skipOffload = true
 			} else {
-				wouldTruncate := len(q.payload) > payloadBudget
-				if !wouldTruncate && !utf8.Valid(q.payload) {
-					wouldTruncate = len(sanitize(string(q.payload))) > payloadBudget
-				}
-				skipOffload = !wouldTruncate
+				skipOffload = !q.payloadExceedsInlineBudget(e, opts)
 			}
 		}
 		if !skipOffload && !q.hasPreOffload && opts.QuarantinePayloadOffloader != nil && !contextExpired(opts.context()) {

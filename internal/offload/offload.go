@@ -19,7 +19,9 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"slices"
 	"strconv"
@@ -462,10 +464,51 @@ func isMalformedRedirectLocationError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "failed to parse Location header")
 }
 
-func redactMultiError(parts []error) error {
+func isMalformedHTTPWireError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var protoErr textproto.ProtocolError
+	if errors.As(err, &protoErr) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "malformed HTTP ") ||
+		strings.Contains(msg, "malformed MIME ") ||
+		strings.Contains(msg, "invalid Trailer key") ||
+		strings.Contains(msg, "bad trailer key") ||
+		strings.Contains(msg, "bad Content-Length") ||
+		strings.Contains(msg, "invalid empty Content-Length")
+}
+
+// redactedNetError preserves net.Error (and underlying net.OpError/sentinel
+// matching via Unwrap) while replacing Error() with a fixed safe description
+// so DNS names, addresses, or echoed server details never appear in logs.
+type redactedNetError struct {
+	msg    string
+	netErr net.Error
+}
+
+func (e *redactedNetError) Error() string   { return e.msg }
+func (e *redactedNetError) Timeout() bool   { return e.netErr.Timeout() }
+func (e *redactedNetError) Temporary() bool { return e.netErr.Temporary() }
+func (e *redactedNetError) Unwrap() error   { return e.netErr }
+
+// redactedLeafError replaces an arbitrary leaf error's string with a fixed
+// safe message while retaining identity matching (errors.Is) for callers that
+// inspect non-protocol sentinel errors.
+type redactedLeafError struct {
+	msg   string
+	cause error
+}
+
+func (e *redactedLeafError) Error() string { return e.msg }
+func (e *redactedLeafError) Unwrap() error { return e.cause }
+
+func sanitizeTransportMultiError(parts []error) error {
 	redacted := make([]error, 0, len(parts))
 	for _, p := range parts {
-		if r := redactURLError(p); r != nil {
+		if r := sanitizeTransportCause(p); r != nil {
 			redacted = append(redacted, r)
 		}
 	}
@@ -475,36 +518,42 @@ func redactMultiError(parts []error) error {
 	return errors.Join(redacted...)
 }
 
-// redactURLError strips *url.Error wrappers (which embed the request URL,
-// including path, query, and userinfo) and malformed redirect Location header
-// errors while preserving underlying causes. Callers should note that
-// non-*url.Error wrappers or underlying causes (such as DNS, dial, or x509
-// errors) can still carry network details if present in the cause itself, and
-// errors.As(..., &netErr) only matches when the preserved underlying cause
-// implements net.Error.
-func redactURLError(err error) error {
+// sanitizeTransportCause applies an allowlist to HTTP client/transport errors:
+// *url.Error wrappers are stripped, single and multi-error wrappers are
+// unwrapped so cancellation and timeout causes survive, allowlisted causes
+// (context.Canceled, context.DeadlineExceeded, io.EOF, io.ErrUnexpectedEOF,
+// and non-*url.Error net.Error implementations) are preserved with safe error
+// text, and all other transport or wire protocol errors (including
+// textproto.ProtocolError, malformed HTTP status lines, and malformed redirect
+// Location headers) are replaced with fixed safe messages.
+func sanitizeTransportCause(err error) error {
 	for err != nil {
-		var urlErr *url.Error
-		if !errors.As(err, &urlErr) {
-			if isMalformedRedirectLocationError(err) {
-				if multi, ok := err.(interface{ Unwrap() []error }); ok {
-					return redactMultiError(multi.Unwrap())
-				}
-				return errors.New("malformed HTTP redirect Location header")
-			}
-			return err
-		}
 		if multi, ok := err.(interface{ Unwrap() []error }); ok {
-			return redactMultiError(multi.Unwrap())
+			return sanitizeTransportMultiError(multi.Unwrap())
 		}
-		// Guard a directly typed-nil *url.Error before calling Unwrap(),
-		// because (*url.Error).Unwrap dereferences e.Err.
+		// Guard a directly typed-nil *url.Error before calling Unwrap() or
+		// checking net.Error, because (*url.Error).Unwrap dereferences e.Err
+		// and *url.Error implements net.Error.
 		if direct, ok := err.(*url.Error); ok {
 			if direct == nil || direct.Err == nil {
 				return errors.New("HTTP request failed")
 			}
 			err = direct.Err
 			continue
+		}
+		if err == context.Canceled || err == context.DeadlineExceeded || err == io.EOF || err == io.ErrUnexpectedEOF {
+			return err
+		}
+		if ne, ok := err.(net.Error); ok {
+			// Ensure a nested *url.Error cannot hide inside a custom net.Error.
+			var nestedURL *url.Error
+			if !errors.As(err, &nestedURL) {
+				msg := "HTTP transport error"
+				if ne.Timeout() {
+					msg = "HTTP transport timeout"
+				}
+				return &redactedNetError{msg: msg, netErr: ne}
+			}
 		}
 		if single, ok := err.(interface{ Unwrap() error }); ok {
 			next := single.Unwrap()
@@ -514,12 +563,47 @@ func redactURLError(err error) error {
 			err = next
 			continue
 		}
-		if urlErr == nil || urlErr.Err == nil {
-			return errors.New("HTTP request failed")
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			if urlErr == nil || urlErr.Err == nil {
+				return errors.New("HTTP request failed")
+			}
+			err = urlErr.Err
+			continue
 		}
-		err = urlErr.Err
+		if isMalformedRedirectLocationError(err) {
+			return errors.New("malformed HTTP redirect Location header")
+		}
+		if isMalformedHTTPWireError(err) {
+			return errors.New("HTTP protocol error")
+		}
+		return &redactedLeafError{msg: "HTTP request failed", cause: err}
 	}
 	return nil
+}
+
+// redactTransportError unconditionally applies the transport error allowlist to
+// errors returned by HTTP client round-trips and response body reads.
+func redactTransportError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return sanitizeTransportCause(err)
+}
+
+// redactURLError strips *url.Error wrappers (which embed the request URL,
+// including path, query, and userinfo) and malformed HTTP/redirect wire errors
+// while preserving allowlisted causes (context cancellation/deadlines,
+// net.Error timeouts, and non-URL client construction errors).
+func redactURLError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) || isMalformedRedirectLocationError(err) || isMalformedHTTPWireError(err) {
+		return sanitizeTransportCause(err)
+	}
+	return err
 }
 
 // WriteObjectWithMetadata uploads data to gs://bucket/object via the GCS JSON
@@ -546,7 +630,7 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", redactURLError(err))
+		return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", redactTransportError(err))
 	}
 	body, truncated, readErr := readAndCloseGCSResponseBody(resp.Body)
 
@@ -565,7 +649,7 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 		}
 	}
 	if readErr != nil {
-		return ObjectMetadata{}, fmt.Errorf("reading GCS upload response: %w", redactURLError(readErr))
+		return ObjectMetadata{}, fmt.Errorf("reading GCS upload response: %w", redactTransportError(readErr))
 	}
 	if truncated {
 		return ObjectMetadata{}, fmt.Errorf("GCS upload response exceeded %d-byte limit", maxGCSResponseBytes)
@@ -599,7 +683,7 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return ObjectMetadata{}, fmt.Errorf("fetching existing GCS object metadata: %w", redactURLError(err))
+		return ObjectMetadata{}, fmt.Errorf("fetching existing GCS object metadata: %w", redactTransportError(err))
 	}
 	body, truncated, readErr := readAndCloseGCSResponseBody(resp.Body)
 
@@ -611,7 +695,7 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 		})
 	}
 	if readErr != nil {
-		return ObjectMetadata{}, fmt.Errorf("reading existing GCS object metadata: %w", redactURLError(readErr))
+		return ObjectMetadata{}, fmt.Errorf("reading existing GCS object metadata: %w", redactTransportError(readErr))
 	}
 	if truncated {
 		return ObjectMetadata{}, fmt.Errorf("existing GCS object metadata response exceeded %d-byte limit", maxGCSResponseBytes)
@@ -1119,6 +1203,8 @@ func (o *Offloader) OffloadQuarantine(ctx context.Context, signal string, payloa
 	}
 	return ref.ObjectRef
 }
+
+var _ transform.QuarantineOffloadBoundsProvider = (*Offloader)(nil)
 
 // QuarantineOffloadBounds reports the inclusive [minBytes, maxObjectBytes]
 // payload size range that OffloadQuarantine uploads to object storage.
