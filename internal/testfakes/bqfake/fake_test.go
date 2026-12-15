@@ -14,6 +14,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -10568,6 +10569,131 @@ func TestDecodeProtoRowAndAppendMapAndGroupFields(t *testing.T) {
 		if got := gotF64[uint64(math.MaxUint64)]; got != aboveMaxInt64 {
 			t.Errorf("gotF64[MaxUint64] = %v (%T), want uint64(%d)", got, got, aboveMaxInt64)
 		}
+
+		// The fixtures above pair each unsigned 64-bit kind with itself, and
+		// only the uint64 one is decoded directly. Map keys and values are
+		// converted by separate calls and string-keyed maps take their own
+		// branch, so these rows also pair the two kinds with each other, with
+		// a string key, and with a signed kind. Every row has a small entry
+		// beside a large one: uint64 and fixed64 map entries are uint64 at
+		// every magnitude, so int64(7) is a different key from uint64(7). The
+		// uint32 row pins the contrast: 32-bit unsigned entries decode as
+		// int64, like every other integer.
+		const (
+			typeString  = descriptorpb.FieldDescriptorProto_TYPE_STRING
+			typeInt64   = descriptorpb.FieldDescriptorProto_TYPE_INT64
+			typeUint32  = descriptorpb.FieldDescriptorProto_TYPE_UINT32
+			typeFixed32 = descriptorpb.FieldDescriptorProto_TYPE_FIXED32
+			typeUint64  = descriptorpb.FieldDescriptorProto_TYPE_UINT64
+			typeFixed64 = descriptorpb.FieldDescriptorProto_TYPE_FIXED64
+		)
+		unsignedWant := map[any]any{uint64(math.MaxUint64): aboveMaxInt64, uint64(7): uint64(9)}
+		stringKeyWant := map[string]any{"large": uint64(math.MaxUint64), "small": uint64(7)}
+		mixedKindCases := []struct {
+			name    string
+			keyType descriptorpb.FieldDescriptorProto_Type
+			valType descriptorpb.FieldDescriptorProto_Type
+			want    any // the decoded map, with the exact Go type of each key and value
+		}{
+			{name: "uint64_key_fixed64_value", keyType: typeUint64, valType: typeFixed64, want: unsignedWant},
+			{name: "fixed64_key_uint64_value", keyType: typeFixed64, valType: typeUint64, want: unsignedWant},
+			{name: "fixed64_key_fixed64_value", keyType: typeFixed64, valType: typeFixed64, want: unsignedWant},
+			{name: "string_key_uint64_value", keyType: typeString, valType: typeUint64, want: stringKeyWant},
+			{name: "string_key_fixed64_value", keyType: typeString, valType: typeFixed64, want: stringKeyWant},
+			{
+				name: "uint64_key_int64_value", keyType: typeUint64, valType: typeInt64,
+				want: map[any]any{uint64(math.MaxUint64): int64(math.MinInt64), uint64(7): int64(9)},
+			},
+			{
+				name: "int64_key_uint64_value", keyType: typeInt64, valType: typeUint64,
+				want: map[any]any{int64(math.MinInt64): uint64(math.MaxUint64), int64(7): uint64(9)},
+			},
+			{
+				name: "uint32_key_fixed32_value", keyType: typeUint32, valType: typeFixed32,
+				want: map[any]any{int64(math.MaxUint32): int64(math.MaxUint32 - 1), int64(7): int64(9)},
+			},
+		}
+		type mapEntry struct{ key, val any }
+		// entriesOf flattens either decoded map shape, so one loop fills a
+		// fixture and one renders a result.
+		entriesOf := func(m any) ([]mapEntry, bool) {
+			var entries []mapEntry
+			switch m := m.(type) {
+			case map[any]any:
+				for k, v := range m {
+					entries = append(entries, mapEntry{k, v})
+				}
+			case map[string]any:
+				for k, v := range m {
+					entries = append(entries, mapEntry{k, v})
+				}
+			default:
+				return nil, false
+			}
+			return entries, true
+		}
+		// renderMap spells out the Go type of a decoded map and of each key
+		// and value, so a failure shows int64(7) where uint64(7) was wanted.
+		renderMap := func(m any) string {
+			entries, ok := entriesOf(m)
+			if !ok {
+				return fmt.Sprintf("%#v (%T)", m, m)
+			}
+			pairs := make([]string, len(entries))
+			for i, e := range entries {
+				pairs[i] = fmt.Sprintf("%T(%v): %T(%v)", e.key, e.key, e.val, e.val)
+			}
+			slices.Sort(pairs)
+			return fmt.Sprintf("%T{%s}", m, strings.Join(pairs, ", "))
+		}
+		// protoValue turns a wanted Go value into the protoreflect value its
+		// field kind holds. Only the 32-bit kinds differ: they hold uint32
+		// and decode as int64.
+		protoValue := func(kind descriptorpb.FieldDescriptorProto_Type, decoded any) protoreflect.Value {
+			if kind == typeUint32 || kind == typeFixed32 {
+				return protoreflect.ValueOfUint32(uint32(decoded.(int64)))
+			}
+			return protoreflect.ValueOf(decoded)
+		}
+		for _, tc := range mixedKindCases {
+			t.Run(tc.name, func(t *testing.T) {
+				dp := makeUnsignedMapDP("MixedKindMapRow", tc.keyType, tc.valType)
+				md, err := descriptorFromProto(dp)
+				if err != nil {
+					t.Fatalf("descriptorFromProto(%s) err = %v, want nil", tc.name, err)
+				}
+				wantEntries, _ := entriesOf(tc.want)
+				msg := dynamicpb.NewMessage(md)
+				counts := msg.Mutable(md.Fields().ByName("counts")).Map()
+				for _, e := range wantEntries {
+					counts.Set(protoValue(tc.keyType, e.key).MapKey(), protoValue(tc.valType, e.val))
+				}
+				raw, err := proto.Marshal(msg)
+				if err != nil {
+					t.Fatalf("proto.Marshal(%s) err = %v, want nil", tc.name, err)
+				}
+
+				decoded, err := DecodeProtoRow(md, raw)
+				if err != nil {
+					t.Fatalf("DecodeProtoRow(%s) err = %v, want nil", tc.name, err)
+				}
+				if got := decoded["counts"]; !reflect.DeepEqual(got, tc.want) {
+					t.Errorf("DecodeProtoRow(%s)[counts] = %s, want %s", tc.name, renderMap(got), renderMap(tc.want))
+				}
+
+				table := "unreg_" + tc.name + "_tbl"
+				if r := appendProtoRows(t, st, "projects/proj/datasets/ds/tables/"+table+"/streams/_default", dp, raw); r.GetError() != nil {
+					t.Fatalf("AppendRows(%s) error = %v, want nil", table, r.GetError())
+				}
+				rows := srv.Rows(table)
+				if len(rows) != 1 {
+					t.Fatalf("len(Rows(%s)) = %d, want 1", table, len(rows))
+				}
+				if got := rows[0]["counts"]; !reflect.DeepEqual(got, tc.want) {
+					t.Errorf("Rows(%s)[0][counts] = %s, want %s", table, renderMap(got), renderMap(tc.want))
+				}
+			})
+		}
 	})
 
 	t.Run("append_message_map_with_repeated_bytes_deep_clone", func(t *testing.T) {
@@ -10696,17 +10822,20 @@ func TestDecodeProtoRowAndAppendMapAndGroupFields(t *testing.T) {
 	})
 
 	t.Run("clone_value_preserves_typed_nil_containers", func(t *testing.T) {
-		if got, ok := cloneValue(map[any]any(nil)).(map[any]any); !ok || got != nil {
-			t.Errorf("cloneValue(nil map[any]any) = %#v (%T), want typed nil map[any]any", got, got)
-		}
-		if got, ok := cloneValue([]map[string]any(nil)).([]map[string]any); !ok || got != nil {
-			t.Errorf("cloneValue(nil []map[string]any) = %#v (%T), want typed nil []map[string]any", got, got)
-		}
-		if got, ok := cloneValue([]any(nil)).([]any); !ok || got != nil {
-			t.Errorf("cloneValue(nil []any) = %#v (%T), want typed nil []any", got, got)
-		}
-		if got, ok := cloneValue([]byte(nil)).([]byte); !ok || got != nil {
-			t.Errorf("cloneValue(nil []byte) = %#v (%T), want typed nil []byte", got, got)
+		// Compare and print the interface value cloneValue returned:
+		// reflect.DeepEqual tells a typed nil from an untyped nil and from an
+		// empty container, while the value of a failed type assertion would
+		// print as the wanted typed nil whatever the clone was.
+		for _, in := range []any{
+			map[string]any(nil),
+			map[any]any(nil),
+			[]map[string]any(nil),
+			[]any(nil),
+			[]byte(nil),
+		} {
+			if got := cloneValue(in); !reflect.DeepEqual(got, in) {
+				t.Errorf("cloneValue(%#v) = %#v (%T), want %#v (%T)", in, got, got, in, in)
+			}
 		}
 	})
 
