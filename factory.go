@@ -165,6 +165,7 @@ func createDefaultConfig() component.Config {
 		Redaction: RedactionConfig{
 			MaskReplacement: redact.DefaultMaskReplacement,
 		},
+		redactionFallbackWarn: &redactionFallbackWarnState{},
 	}
 }
 
