@@ -173,8 +173,8 @@ func (c *Config) Validate() error {
 
 // ValidateBigQueryWriteEndpoint checks that -bigquery-endpoint, when set, is
 // valid for the BigQuery Storage Write API gRPC client (which does not accept
-// a URL path). Callers that always use BigQueryWriteOptions can run this right
-// after Validate so invalid write endpoints exit as usage errors before any
+// a URL path). Callers that use BigQueryWriteOptions can run this during flag
+// validation so invalid write endpoints exit as usage errors before any
 // client or credential setup runs.
 func (c *Config) ValidateBigQueryWriteEndpoint() error {
 	if c == nil || c.BigQueryEndpoint == "" {
