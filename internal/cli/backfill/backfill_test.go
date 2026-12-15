@@ -936,6 +936,145 @@ func TestRedactionRejectsBlockedLogIdentityAttributes(t *testing.T) {
 	}
 }
 
+func TestRunWarnsOnRedactedFallbackIdentityAttrs(t *testing.T) {
+	t.Run("warns for unset and explicit attributes on logs and auto signals", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			signal     string
+			edit       func(*Config)
+			wantSubs   []string
+			rejectSubs []string
+		}{
+			{
+				name:   "unset log_name_attribute with log.iostream blocked",
+				signal: SignalLogs,
+				edit: func(c *Config) {
+					c.BlockedKeys = []string{" LOG.IOSTREAM "}
+				},
+				wantSubs: []string{
+					"while logs.log_name_attribute is unset",
+					"populated on every record",
+					"matched_attributes=log.iostream",
+				},
+			},
+			{
+				name:   "glob colliding with both fallback lists",
+				signal: SignalAuto,
+				edit: func(c *Config) {
+					c.BlockedKeys = []string{"gcp.*"}
+				},
+				wantSubs: []string{
+					"while logs.insert_id_attribute is unset",
+					"matched_attributes=gcp.insert.id,gcp.insert_id",
+					"while logs.log_name_attribute is unset",
+					"matched_attributes=gcp.log_name",
+				},
+			},
+			{
+				name:   "explicit attributes set while fallback keys are blocked",
+				signal: SignalLogs,
+				edit: func(c *Config) {
+					c.BlockedKeys = []string{"log.iostream", "gcp.insert.id"}
+					c.InsertIDAttribute = "custom.insert_id"
+					c.LogNameAttribute = "custom.log_name"
+				},
+				wantSubs: []string{
+					`records that omit logs.insert_id_attribute ("custom.insert_id") will fall back`,
+					"ensure every record carries logs.insert_id_attribute",
+					"matched_attributes=gcp.insert.id",
+					`records that omit logs.log_name_attribute ("custom.log_name") will fall back`,
+					"ensure every record carries logs.log_name_attribute",
+					"matched_attributes=log.iostream",
+				},
+				rejectSubs: []string{"is unset"},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				e := newTestEnv(t)
+				cfg := e.config()
+				cfg.Signal = tc.signal
+				cfg.Redact = true
+				tc.edit(&cfg)
+				var warnings []string
+				cfg.OnWarning = func(msg string) {
+					warnings = append(warnings, msg)
+				}
+				if rep := mustRun(t, cfg); !rep.Complete() {
+					t.Fatalf("Complete() = false: %+v", rep.Failures)
+				}
+				joined := strings.Join(warnings, "\n")
+				for _, want := range tc.wantSubs {
+					if !strings.Contains(joined, want) {
+						t.Errorf("warnings %q missing %q", joined, want)
+					}
+				}
+				for _, reject := range tc.rejectSubs {
+					if strings.Contains(joined, reject) {
+						t.Errorf("warnings %q unexpectedly contained %q", joined, reject)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("does not warn for default redaction, disabled redaction, or non-logs signals", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			edit func(*Config)
+		}{
+			{
+				name: "default redaction enabled",
+				edit: func(c *Config) {
+					c.Signal = SignalLogs
+					c.Redact = true
+				},
+			},
+			{
+				name: "redaction disabled",
+				edit: func(c *Config) {
+					c.Signal = SignalLogs
+					c.Redact = false
+					c.BlockedKeys = []string{"log.iostream", "gcp.insert.id"}
+				},
+			},
+			{
+				name: "traces signal only",
+				edit: func(c *Config) {
+					c.Signal = SignalTraces
+					c.Redact = true
+					c.BlockedKeys = []string{"log.iostream", "gcp.insert.id"}
+				},
+			},
+			{
+				name: "metrics signal only",
+				edit: func(c *Config) {
+					c.Signal = SignalMetrics
+					c.Redact = true
+					c.BlockedKeys = []string{"log.iostream", "gcp.insert.id"}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e := newTestEnv(t)
+				cfg := e.config()
+				tc.edit(&cfg)
+				var warnings []string
+				cfg.OnWarning = func(msg string) {
+					warnings = append(warnings, msg)
+				}
+				if rep := mustRun(t, cfg); !rep.Complete() {
+					t.Fatalf("Complete() = false: %+v", rep.Failures)
+				}
+				if len(warnings) != 0 {
+					t.Fatalf("unexpected warnings: %v", warnings)
+				}
+			})
+		}
+	})
+}
+
 func TestRunSignalSkipsOtherSignals(t *testing.T) {
 	e := newTestEnv(t)
 	e.gcs.put("exports/mixed.jsonl", jsonl(

@@ -512,36 +512,105 @@ var tsGoRunValueFlags = map[string]bool{
 	"toolexec":      true,
 }
 
-func tsIsShellSep(tok string) bool {
-	return tok == "&&" || tok == "||" || tok == "|" || tok == ";" || tok == ";;" || tok == "&" || tok == ")"
+type tsShellTok struct {
+	text   string
+	quoted bool
+}
+
+func tsIsShellSep(tok tsShellTok) bool {
+	if tok.quoted {
+		return false
+	}
+	return tok.text == "&&" || tok.text == "||" || tok.text == "|" ||
+		tok.text == ";" || tok.text == ";;" || tok.text == "&" || tok.text == ")"
 }
 
 var (
-	tsShellRedirOpOnlyRE = regexp.MustCompile(`^(?:[0-9]*(?:>>|>\|?|<>|<)|&>>?)$`)
-	tsShellRedirInlineRE = regexp.MustCompile(`^(?:[0-9]*(?:>&[0-9-]+|<&[0-9-]+|>>?\S+|>\|\S+|<>\S+)|&>>?\S+|[0-9]+<\S+)$`)
+	tsShellRedirOpOnlyRE = regexp.MustCompile(`^(?:[0-9]*(?:<<<|<<-|<<|>>|>\|?|<>|<|<&|>&)|&>>?|&>)$`)
+	tsShellRedirInlineRE = regexp.MustCompile(`^[0-9]*(?:>&(?:[0-9]+|-)|<&(?:[0-9]+|-))$`)
 )
 
-// tsShellRedirOp reports whether tok is a shell redirection token and, if so,
-// whether it consumes the following token as its filename target. Markdown
-// placeholders such as `<project>` or `<path-to>/cmd` are never treated as
-// stdin redirections.
-func tsShellRedirOp(tok string) (isRedir, consumesNext bool) {
-	if tsShellRedirOpOnlyRE.MatchString(tok) {
+// tsShellRedirOp reports whether tok is an unquoted shell redirection token
+// and, if so, whether it consumes the following token as its target. Process
+// substitutions (`<(...)` / `>(...)`) and Markdown placeholders (`<project>`)
+// are word tokens, not redirections.
+func tsShellRedirOp(tok tsShellTok) (isRedir, consumesNext bool) {
+	if tok.quoted {
+		return false, false
+	}
+	if strings.HasPrefix(tok.text, "<(") || strings.HasPrefix(tok.text, ">(") {
+		return false, false
+	}
+	if tsShellRedirOpOnlyRE.MatchString(tok.text) {
 		return true, true
 	}
-	if tsShellRedirInlineRE.MatchString(tok) {
-		return true, false
-	}
-	if strings.HasPrefix(tok, "<") && len(tok) > 1 && !strings.Contains(tok, ">") {
+	if tsShellRedirInlineRE.MatchString(tok.text) {
 		return true, false
 	}
 	return false, false
 }
 
+func tsHasFileExt(s string) bool {
+	for _, ext := range []string{".jsonl", ".json", ".txt", ".log", ".gz", ".csv", ".yaml", ".yml"} {
+		if strings.HasSuffix(s, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// tsPlaceholderEnd checks whether s[i:] starts with an angle-bracket
+// placeholder `<name>` (not starting with `/`) ending at a placeholder
+// boundary so `<host>:4318`, `<file>.json`, `-input=<path/to/file>`, and
+// `<path/to/bin>/cmd` stay intact while adjacent redirects like
+// `<rows.jsonl>replayed.jsonl`, `<rows.jsonl>/dev/null`, and
+// `</tmp/in.jsonl>/tmp/out.jsonl` split into redirect operators.
+func tsPlaceholderEnd(s string, i int, afterPrefix bool) (int, bool) {
+	if i+1 >= len(s) || s[i] != '<' || s[i+1] == '/' {
+		return 0, false
+	}
+	j := i + 1
+	for j < len(s) {
+		b := s[j]
+		isIdent := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+			(b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' ||
+			b == '/' || b == ':' || b == '@'
+		if !isIdent {
+			break
+		}
+		j++
+	}
+	if j == i+1 || j >= len(s) || s[j] != '>' {
+		return 0, false
+	}
+	inner := s[i+1 : j]
+	tail := s[j+1:]
+	if tail == "" {
+		return j, true
+	}
+	switch tail[0] {
+	case ' ', '\t', ';', '|', '&', ')', ':', '.', '-', '_', ',', '@':
+		return j, true
+	case '/':
+		if afterPrefix {
+			return j, true
+		}
+		if strings.HasPrefix(tail, "/dev/") || strings.HasPrefix(tail, "/tmp/") ||
+			strings.HasPrefix(tail, "/var/") || tsHasFileExt(inner) {
+			return 0, false
+		}
+		return j, true
+	default:
+		return 0, false
+	}
+}
+
 // tsStripUnquotedShellComment removes an unquoted `# ...` shell comment tail
-// starting at a word boundary while preserving `#` inside single/double quotes,
-// escaped `\#`, and mid-word `#` (such as URL fragments).
+// starting at a word boundary while preserving `#` inside quotes, ANSI-C `$'`,
+// parameter expansions, command/process substitutions, escaped `\#`, and
+// mid-word `#` (such as URL fragments).
 func tsStripUnquotedShellComment(s string) string {
+	var cache *bashLineIndex
 	inSingle := false
 	inDouble := false
 	escaped := false
@@ -566,6 +635,20 @@ func tsStripUnquotedShellComment(s string) string {
 				}
 			case '"':
 				inDouble = false
+			case '`':
+				i = scanBashBacktick(s, i, true, nil)
+			case '$':
+				if i+1 < len(s) {
+					switch s[i+1] {
+					case '{':
+						opts := bashParamScanOpts{allowSingleInDouble: true, lineCache: &cache}
+						i, _ = scanBashParamExpansionWithOpts(s, i, true, opts, nil, nil)
+					case '(':
+						if endIdx, _, ok := scanBashCmdSubstWithCache(s, &cache, i, true, nil); ok {
+							i = endIdx
+						}
+					}
+				}
 			}
 			continue
 		}
@@ -575,7 +658,7 @@ func tsStripUnquotedShellComment(s string) string {
 				return s[:i]
 			}
 			atWordStart = false
-		case ' ', '\t', ';', '|', '&':
+		case ' ', '\t', ';', '|', '&', '(', ')':
 			atWordStart = true
 		case '\\':
 			escaped = true
@@ -586,6 +669,36 @@ func tsStripUnquotedShellComment(s string) string {
 		case '"':
 			inDouble = true
 			atWordStart = false
+		case '`':
+			i = scanBashBacktick(s, i, false, nil)
+			atWordStart = false
+		case '$':
+			atWordStart = false
+			if i+1 < len(s) {
+				switch s[i+1] {
+				case '\'':
+					if _, nextIdx, ok := parseBashAnsiCDelim(s, i+2); ok {
+						i = nextIdx - 1
+					}
+				case '"':
+					inDouble = true
+					i++
+				case '{':
+					opts := bashParamScanOpts{allowSingleInDouble: true, lineCache: &cache}
+					i, _ = scanBashParamExpansionWithOpts(s, i, false, opts, nil, nil)
+				case '(':
+					if endIdx, _, ok := scanBashCmdSubstWithCache(s, &cache, i, true, nil); ok {
+						i = endIdx
+					}
+				}
+			}
+		case '<', '>':
+			if i+1 < len(s) && s[i+1] == '(' {
+				if endIdx, _, ok := scanBashCmdSubstWithCache(s, &cache, i, true, nil); ok {
+					i = endIdx
+				}
+			}
+			atWordStart = false
 		default:
 			atWordStart = false
 		}
@@ -593,26 +706,33 @@ func tsStripUnquotedShellComment(s string) string {
 	return s
 }
 
-// tsShellTokens splits a logical shell command line into unquoted words and
-// shell separators (&&, ||, |, ;, ;;, &, )), stripping unquoted `#` comments
-// and preserving explicit empty double- and single-quoted arguments.
-func tsShellTokens(cmdText string) []string {
+// tsShellTokens splits a logical shell command line into words (with quote
+// state), unquoted redirect operators, and unquoted shell separators (&&, ||,
+// |, ;, ;;, &, )), stripping unquoted `#` comments and keeping empty quotes.
+func tsShellTokens(cmdText string) []tsShellTok {
 	s := tsStripUnquotedShellComment(cmdText)
 	var (
-		tokens        []string
-		buf           strings.Builder
-		inWord        bool
-		inSingle      bool
-		inDouble      bool
-		escaped       bool
-		cmdSubstDepth int
+		tokens     []tsShellTok
+		cache      *bashLineIndex
+		buf        strings.Builder
+		inWord     bool
+		wordQuoted bool
+		inSingle   bool
+		inDouble   bool
+		escaped    bool
+		parenDepth int
 	)
 	flush := func() {
 		if inWord {
-			tokens = append(tokens, buf.String())
+			tokens = append(tokens, tsShellTok{text: buf.String(), quoted: wordQuoted})
 			buf.Reset()
 			inWord = false
+			wordQuoted = false
 		}
+	}
+	emitSep := func(sep string) {
+		flush()
+		tokens = append(tokens, tsShellTok{text: sep})
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -640,78 +760,181 @@ func tsShellTokens(cmdText string) []string {
 				}
 			case '"':
 				inDouble = false
+			case '`':
+				endIdx := scanBashBacktick(s, i, true, nil)
+				buf.WriteString(s[i : endIdx+1])
+				i = endIdx
+			case '$':
+				if i+1 < len(s) {
+					switch s[i+1] {
+					case '{':
+						opts := bashParamScanOpts{allowSingleInDouble: true, lineCache: &cache}
+						endIdx, _ := scanBashParamExpansionWithOpts(s, i, true, opts, nil, nil)
+						buf.WriteString(s[i : endIdx+1])
+						i = endIdx
+						continue
+					case '(':
+						if endIdx, _, ok := scanBashCmdSubstWithCache(s, &cache, i, true, nil); ok {
+							buf.WriteString(s[i : endIdx+1])
+							i = endIdx
+							continue
+						}
+					}
+				}
+				buf.WriteByte(c)
 			default:
 				buf.WriteByte(c)
 			}
-			continue
-		}
-		if cmdSubstDepth > 0 {
-			switch c {
-			case '\\':
-				escaped = true
-			case '\'':
-				inSingle = true
-			case '"':
-				inDouble = true
-			case '(':
-				cmdSubstDepth++
-				buf.WriteByte(c)
-			case ')':
-				cmdSubstDepth--
-				buf.WriteByte(c)
-			default:
-				buf.WriteByte(c)
-			}
-			inWord = true
 			continue
 		}
 		switch c {
 		case ' ', '\t':
 			flush()
 		case ';':
-			flush()
 			if i+1 < len(s) && s[i+1] == ';' {
-				tokens = append(tokens, ";;")
+				emitSep(";;")
 				i++
 			} else {
-				tokens = append(tokens, ";")
+				emitSep(";")
 			}
 		case '|':
-			flush()
 			if i+1 < len(s) && s[i+1] == '|' {
-				tokens = append(tokens, "||")
+				emitSep("||")
 				i++
 			} else {
-				tokens = append(tokens, "|")
+				emitSep("|")
 			}
 		case '&':
-			if i+1 < len(s) && s[i+1] == '&' {
-				flush()
-				tokens = append(tokens, "&&")
+			switch {
+			case i+1 < len(s) && s[i+1] == '&':
+				emitSep("&&")
 				i++
-			} else {
+			case i+1 < len(s) && s[i+1] == '>':
+				flush()
+				if i+2 < len(s) && s[i+2] == '>' {
+					tokens = append(tokens, tsShellTok{text: "&>>"})
+					i += 2
+				} else {
+					tokens = append(tokens, tsShellTok{text: "&>"})
+					i++
+				}
+			default:
 				buf.WriteByte(c)
 				inWord = true
 			}
+		case '<', '>':
+			if i+1 < len(s) && s[i+1] == '(' {
+				if endIdx, _, ok := scanBashCmdSubstWithCache(s, &cache, i, true, nil); ok {
+					buf.WriteString(s[i : endIdx+1])
+					inWord = true
+					i = endIdx
+					continue
+				}
+			}
+			if c == '<' && (!inWord || wordQuoted || !isAllASCIIDigits(buf.String())) {
+				afterPrefix := false
+				if inWord && buf.Len() > 0 {
+					last := buf.String()[buf.Len()-1]
+					afterPrefix = strings.ContainsRune("=:/@,[", rune(last))
+				}
+				if endIdx, ok := tsPlaceholderEnd(s, i, afterPrefix); ok {
+					buf.WriteString(s[i : endIdx+1])
+					inWord = true
+					i = endIdx
+					continue
+				}
+			}
+			if !inWord || wordQuoted || !isAllASCIIDigits(buf.String()) {
+				flush()
+			}
+			op := matchBashRedirOp(s[i:])
+			if op == "" {
+				op = s[i : i+1]
+			}
+			buf.WriteString(op)
+			inWord = true
+			i += len(op) - 1
+			if op == "<&" || op == ">&" {
+				// Attach inline fd targets (2>&1, 2>&-)
+				// when followed by a boundary so
+				// adjacent redirects split cleanly.
+				k := i + 1
+				if k < len(s) && s[k] == '-' {
+					k++
+				} else {
+					for k < len(s) && s[k] >= '0' && s[k] <= '9' {
+						k++
+					}
+				}
+				if k > i+1 && (k == len(s) || strings.ContainsRune(" \t;|&)<>", rune(s[k]))) {
+					buf.WriteString(s[i+1 : k])
+					i = k - 1
+				}
+			}
+			flush()
 		case '(':
 			if !inWord {
-				tokens = append(tokens, "(")
+				tokens = append(tokens, tsShellTok{text: "("})
 			} else {
-				cmdSubstDepth++
+				parenDepth++
 				buf.WriteByte(c)
 			}
 		case ')':
-			flush()
-			tokens = append(tokens, ")")
+			if parenDepth > 0 {
+				parenDepth--
+				buf.WriteByte(c)
+			} else {
+				emitSep(")")
+			}
 		case '\\':
 			escaped = true
 			inWord = true
+			wordQuoted = true
 		case '\'':
 			inSingle = true
 			inWord = true
+			wordQuoted = true
 		case '"':
 			inDouble = true
 			inWord = true
+			wordQuoted = true
+		case '`':
+			inWord = true
+			wordQuoted = true
+			endIdx := scanBashBacktick(s, i, false, nil)
+			buf.WriteString(s[i : endIdx+1])
+			i = endIdx
+		case '$':
+			inWord = true
+			if i+1 < len(s) {
+				switch s[i+1] {
+				case '\'':
+					if unescaped, nextIdx, ok := parseBashAnsiCDelim(s, i+2); ok {
+						buf.WriteString(unescaped)
+						wordQuoted = true
+						i = nextIdx - 1
+						continue
+					}
+				case '"':
+					inDouble = true
+					wordQuoted = true
+					i++
+					continue
+				case '{':
+					opts := bashParamScanOpts{allowSingleInDouble: true, lineCache: &cache}
+					endIdx, _ := scanBashParamExpansionWithOpts(s, i, false, opts, nil, nil)
+					buf.WriteString(s[i : endIdx+1])
+					i = endIdx
+					continue
+				case '(':
+					if endIdx, _, ok := scanBashCmdSubstWithCache(s, &cache, i, true, nil); ok {
+						buf.WriteString(s[i : endIdx+1])
+						i = endIdx
+						continue
+					}
+				}
+			}
+			buf.WriteByte(c)
 		default:
 			buf.WriteByte(c)
 			inWord = true
@@ -721,23 +944,122 @@ func tsShellTokens(cmdText string) []string {
 	return tokens
 }
 
+// tsExtractShellSubstBodies returns inner command bodies from unescaped
+// `$(...)`, backtick, and `<(...)` / `>(...)` substitutions in s, skipping
+// single-quoted literals and arithmetic `$((...))` expressions while still
+// scanning inside `$((...))` for nested substitutions.
+func tsExtractShellSubstBodies(s string) []string {
+	var out []string
+	var cache *bashLineIndex
+	inSingle := false
+	inDouble := false
+	scanDollar := func(idx int) int {
+		if idx+1 >= len(s) {
+			return idx
+		}
+		switch s[idx+1] {
+		case '\'':
+			if !inDouble {
+				if _, nextIdx, ok := parseBashAnsiCDelim(s, idx+2); ok {
+					return nextIdx - 1
+				}
+			}
+		case '"':
+			if !inDouble {
+				inDouble = true
+				return idx + 1
+			}
+		case '{':
+			opts := bashParamScanOpts{allowSingleInDouble: true, lineCache: &cache}
+			endIdx, _ := scanBashParamExpansionWithOpts(s, idx, inDouble, opts,
+				func(inner string) { out = append(out, inner) },
+				func(inner string) { out = append(out, inner) },
+			)
+			return endIdx
+		case '(':
+			if idx+2 < len(s) && s[idx+2] == '(' {
+				endIdx, innerArith, arithClosed, ok := scanBashDoubleParenWithCache(s, &cache, idx+1, false, true, nil)
+				if ok && arithClosed {
+					out = append(out, tsExtractShellSubstBodies(innerArith)...)
+					return endIdx
+				}
+			}
+			if endIdx, inner, ok := scanBashCmdSubstWithCache(s, &cache, idx, true, nil); ok {
+				out = append(out, inner)
+				return endIdx
+			}
+		}
+		return idx
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '\\':
+				if i+1 < len(s) {
+					i++
+				}
+			case '"':
+				inDouble = false
+			case '`':
+				i = scanBashBacktick(s, i, true, func(inner string) {
+					out = append(out, inner)
+				})
+			case '$':
+				i = scanDollar(i)
+			}
+			continue
+		}
+		switch c {
+		case '\\':
+			if i+1 < len(s) {
+				i++
+			}
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '`':
+			i = scanBashBacktick(s, i, false, func(inner string) {
+				out = append(out, inner)
+			})
+		case '$':
+			i = scanDollar(i)
+		case '<', '>':
+			if i+1 < len(s) && s[i+1] == '(' {
+				if endIdx, inner, ok := scanBashCmdSubstWithCache(s, &cache, i, true, nil); ok {
+					out = append(out, inner)
+					i = endIdx
+				}
+			}
+		}
+	}
+	return out
+}
+
 // tsMatchGoRunCLI normalizes `go [-C dir] run [-C dir] [build-flags...]`
 // `./cmd/<known CLI>` (and equivalent `.go` file or module-path forms) to the
 // known CLI name and returns the index of the first CLI flag/argument token.
 // Per Go CLI rules, `-C` / `--C` may appear at most once and only right after
 // `go` or right after `run`.
-func tsMatchGoRunCLI(fields []string, start int, cliFlags map[string]tsCLIFlagSpec) (cmd string, argStart int, ok bool) {
-	if start+2 >= len(fields) || fields[start] != "go" {
+func tsMatchGoRunCLI(fields []tsShellTok, start int, cliFlags map[string]tsCLIFlagSpec) (cmd string, argStart int, ok bool) {
+	if start+2 >= len(fields) || fields[start].text != "go" {
 		return "", 0, false
 	}
 	chdir := ""
 	hasChdir := false
 	subIdx := start + 1
 	if subIdx < len(fields) && !tsIsShellSep(fields[subIdx]) {
-		tok := fields[subIdx]
+		tok := fields[subIdx].text
 		switch {
 		case (tok == "-C" || tok == "--C") && subIdx+1 < len(fields) && !tsIsShellSep(fields[subIdx+1]):
-			chdir = fields[subIdx+1]
+			chdir = fields[subIdx+1].text
 			hasChdir = true
 			subIdx += 2
 		case strings.HasPrefix(tok, "-C="):
@@ -750,15 +1072,15 @@ func tsMatchGoRunCLI(fields []string, start int, cliFlags map[string]tsCLIFlagSp
 			subIdx++
 		}
 	}
-	if subIdx+1 >= len(fields) || fields[subIdx] != "run" {
+	if subIdx+1 >= len(fields) || fields[subIdx].text != "run" {
 		return "", 0, false
 	}
 	k := subIdx + 1
 	for k < len(fields) {
-		tok := fields[k]
-		if tsIsShellSep(tok) {
+		if tsIsShellSep(fields[k]) {
 			return "", 0, false
 		}
+		tok := fields[k].text
 		if tok == "--" {
 			k++
 			break
@@ -793,7 +1115,7 @@ func tsMatchGoRunCLI(fields []string, start int, cliFlags map[string]tsCLIFlagSp
 					hasChdir = true
 				case k+1 < len(fields) && !tsIsShellSep(fields[k+1]):
 					k++
-					chdir = fields[k]
+					chdir = fields[k].text
 					hasChdir = true
 				default:
 					return "", 0, false
@@ -813,7 +1135,7 @@ func tsMatchGoRunCLI(fields []string, start int, cliFlags map[string]tsCLIFlagSp
 	if k >= len(fields) || tsIsShellSep(fields[k]) {
 		return "", 0, false
 	}
-	pkg := fields[k]
+	pkg := fields[k].text
 	const modCmdPrefix = "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/cmd/"
 	modPkg := pkg
 	if slash := strings.LastIndexByte(modPkg, '/'); slash >= 0 {
@@ -857,7 +1179,7 @@ func tsMatchGoRunCLI(fields []string, start int, cliFlags map[string]tsCLIFlagSp
 	}
 	next := k + 1
 	if isGoFile {
-		for next < len(fields) && !tsIsShellSep(fields[next]) && strings.HasSuffix(fields[next], ".go") {
+		for next < len(fields) && !tsIsShellSep(fields[next]) && strings.HasSuffix(fields[next].text, ".go") {
 			next++
 		}
 	}
@@ -874,7 +1196,7 @@ var tsTimeoutDurationRE = regexp.MustCompile(`^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)[
 // `sudo`/`nice`) to the executable token of a single shell command segment.
 // Flagged `sudo`/`nice`/`timeout` invocations are intentionally not unwrapped
 // so their own option operands are never misread as exporter CLI arguments.
-func tsAdvanceToCommandToken(seg []string) (int, bool) {
+func tsAdvanceToCommandToken(seg []tsShellTok) (int, bool) {
 	idx := 0
 	for idx < len(seg) {
 		w := seg[idx]
@@ -885,28 +1207,32 @@ func tsAdvanceToCommandToken(seg []string) (int, bool) {
 			}
 			continue
 		}
-		if strings.Contains(w, "=") && !strings.HasPrefix(w, "-") {
+		if strings.Contains(w.text, "=") && !strings.HasPrefix(w.text, "-") {
 			idx++
 			continue
 		}
-		switch w {
-		case "then", "else", "do", "if", "elif", "while", "until", "!", "{", "(":
-			idx++
-			continue
+		if !w.quoted {
+			switch w.text {
+			case "then", "else", "do", "if", "elif", "while", "until", "!", "{", "(":
+				idx++
+				continue
+			}
+		}
+		switch w.text {
 		case "nohup", "sudo", "nice":
 			idx++
-			if idx < len(seg) && seg[idx] == "--" {
+			if idx < len(seg) && seg[idx].text == "--" {
 				idx++
-			} else if idx < len(seg) && strings.HasPrefix(seg[idx], "-") {
+			} else if idx < len(seg) && strings.HasPrefix(seg[idx].text, "-") {
 				return 0, false
 			}
 			continue
 		case "timeout":
 			idx++
-			if idx < len(seg) && seg[idx] == "--" {
+			if idx < len(seg) && seg[idx].text == "--" {
 				idx++
 			}
-			if idx >= len(seg) || !tsTimeoutDurationRE.MatchString(seg[idx]) {
+			if idx >= len(seg) || !tsTimeoutDurationRE.MatchString(seg[idx].text) {
 				return 0, false
 			}
 			idx++
@@ -914,7 +1240,7 @@ func tsAdvanceToCommandToken(seg []string) (int, bool) {
 		case "command":
 			idx++
 			for idx < len(seg) {
-				tok := seg[idx]
+				tok := seg[idx].text
 				if tok == "--" {
 					idx++
 					break
@@ -932,7 +1258,7 @@ func tsAdvanceToCommandToken(seg []string) (int, bool) {
 		case "env":
 			idx++
 			for idx < len(seg) {
-				tok := seg[idx]
+				tok := seg[idx].text
 				if tok == "--" {
 					idx++
 					break
@@ -966,7 +1292,7 @@ func tsAdvanceToCommandToken(seg []string) (int, bool) {
 		case "exec":
 			idx++
 			for idx < len(seg) {
-				tok := seg[idx]
+				tok := seg[idx].text
 				if tok == "--" {
 					idx++
 					break
@@ -985,7 +1311,7 @@ func tsAdvanceToCommandToken(seg []string) (int, bool) {
 		case "time":
 			idx++
 			for idx < len(seg) {
-				tok := seg[idx]
+				tok := seg[idx].text
 				if tok == "--" {
 					idx++
 					break
@@ -1035,7 +1361,7 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]tsCLIFlagSpec, docName, 
 	var probs []string
 	seenCmds := map[string]bool{}
 
-	checkSegment := func(lineNo int, seg []string) {
+	checkSegment := func(lineNo int, seg []tsShellTok) {
 		idx, ok := tsAdvanceToCommandToken(seg)
 		if !ok {
 			return
@@ -1052,11 +1378,11 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]tsCLIFlagSpec, docName, 
 			argStart = nextIdx
 			isCLI = true
 		} else {
-			base := seg[idx]
+			base := seg[idx].text
 			if slash := strings.LastIndexByte(base, '/'); slash >= 0 {
 				base = base[slash+1:]
 			}
-			if s, known := cliFlags[base]; known && seg[idx] != "cmd/"+base && !strings.HasSuffix(seg[idx], "/cmd/"+base) {
+			if s, known := cliFlags[base]; known && seg[idx].text != "cmd/"+base && !strings.HasSuffix(seg[idx].text, "/cmd/"+base) {
 				cmd = base
 				spec = s
 				argStart = idx + 1
@@ -1071,8 +1397,9 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]tsCLIFlagSpec, docName, 
 		lastVal := map[string]string{}
 		endFlags := false
 		for j := argStart; j < len(seg); j++ {
-			tok := seg[j]
-			if isRedir, consumesNext := tsShellRedirOp(tok); isRedir {
+			shellTok := seg[j]
+			tok := shellTok.text
+			if isRedir, consumesNext := tsShellRedirOp(shellTok); isRedir {
 				if consumesNext && j+1 < len(seg) {
 					j++
 				}
@@ -1123,7 +1450,7 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]tsCLIFlagSpec, docName, 
 				lastVal[flagName] = valPart
 			case j+1 < len(seg) && !nextIsRedir:
 				j++
-				lastVal[flagName] = seg[j]
+				lastVal[flagName] = seg[j].text
 			default:
 				probs = append(probs, fmt.Sprintf("%s:%d: %s flag -%s is missing its value", docName, lineNo, cmd, flagName))
 				lastVal[flagName] = ""
@@ -1136,7 +1463,11 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]tsCLIFlagSpec, docName, 
 		}
 	}
 
-	checkCmdLine := func(lineNo int, cmdText string) {
+	var checkCmdLineDepth func(lineNo int, cmdText string, depth int)
+	checkCmdLineDepth = func(lineNo int, cmdText string, depth int) {
+		if depth >= 16 {
+			return
+		}
 		fields := tsShellTokens(cmdText)
 		for segStart := 0; segStart < len(fields); {
 			segEnd := segStart
@@ -1148,6 +1479,12 @@ func troubleshootingCLIFlagProblems(cliFlags map[string]tsCLIFlagSpec, docName, 
 			}
 			segStart = segEnd + 1
 		}
+		for _, inner := range tsExtractShellSubstBodies(tsStripUnquotedShellComment(cmdText)) {
+			checkCmdLineDepth(lineNo, inner, depth+1)
+		}
+	}
+	checkCmdLine := func(lineNo int, cmdText string) {
+		checkCmdLineDepth(lineNo, cmdText, 0)
 	}
 
 	// 1. Check shell fenced code blocks (joining backslash line continuations).
@@ -1728,7 +2065,7 @@ func troubleshootingRetryableOffloadRowProblems(where string, cls tsOffloadClass
 	if !tsMatchWithoutSentenceTrailingNarrowing(tsRetryableTruncatedPrefixRE, lower) {
 		probs = append(probs, fmt.Sprintf("%s: retryable offload row must warn that a truncated fallback raw_payload keeps only a prefix that replay cannot decode", where))
 	}
-	if !tsMatchWithoutSentenceTrailingNarrowing(tsRetryableTruncatedSourceRE, lower) {
+	if !tsMatchWithoutSentenceSuffix(tsRetryableTruncatedSourceRE, tsRetryableSourceTrailingNarrowingRE, lower) {
 		probs = append(probs, fmt.Sprintf("%s: retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source", where))
 	}
 	return probs
@@ -1797,8 +2134,9 @@ var (
 	tsRetryableTruncatedRequiresReplayRE = regexp.MustCompile(`(?:^|[.;]\s*)(?:[^.;]|\.[^ \t\n])*\bpossibly\s+truncated\b(?:[^.;]|\.[^ \t\n])*\bstill\s+requires?\s+replay\b`)
 	tsRetryableTruncatedErrorMessageRE   = regexp.MustCompile(`(?:^|[.;]\s*)(?:[^.;]|\.[^ \t\n])*\braw_payload\s+truncated\s+to\b(?:[^.;]|\.[^ \t\n])*\berror_message\b|(?:^|[.;]\s*)(?:[^.;]|\.[^ \t\n])*\berror_message\b(?:[^.;]|\.[^ \t\n])*\braw_payload\s+truncated\s+to\b`)
 	tsRetryableTruncatedPrefixRE         = regexp.MustCompile(`(?:^|[.;]\s*)(?:[^.;]|\.[^ \t\n])*\btruncat(?:ed|ion)\b(?:[^.;]|\.[^ \t\n])*\bprefix\b(?:[^.;]|\.[^ \t\n])*(?:cannot|can't|unable\s+to)\s+decode\b`)
-	tsRetryableTruncatedSourceRE         = regexp.MustCompile(`(?:^|[.;]\s*)(?:(?:instead|otherwise),?\s+)?(?:(?:operators|you)\s+(?:must|should|need\s+to)\s+)?(?:recover|re-emit|reingest|fetch)\s+(?:the\s+|any\s+|those\s+)?(?:incomplete|truncated)(?:\s+(?:or\s+(?:incomplete|truncated)|fallback|quarantined))*\s+(?:records?|rows?|events?|data|payloads?)\s+from\s+(?:the\s+)?original(?:\s+telemetry)?\s+source\b`)
+	tsRetryableTruncatedSourceRE         = regexp.MustCompile(`(?:^|[.;]\s*)(?:(?:instead|otherwise),?\s+)?(?:(?:operators|you)\s+(?:must|should|can|may|need\s+to)\s+)?(?:recover|re-emit|reingest|fetch)\s+(?:the\s+|any\s+|those\s+)?(?:incomplete|truncated)(?:\s+(?:or\s+(?:incomplete|truncated)|fallback|quarantined))*\s+(?:records?|rows?|events?|data|payloads?)\s+from\s+(?:the\s+)?original(?:\s+telemetry)?\s+source\b`)
 	tsRetryableTrailingNarrowingRE       = regexp.MustCompile(`\b(?:unless|except|excluding|but\s+not|only\s+(?:if|when|for))\b`)
+	tsRetryableSourceTrailingNarrowingRE = regexp.MustCompile(`\b(?:unless|except|excluding|but\s+not|if|when|only\s+for)\b`)
 	tsUnconditionalOffloadRetryRE        = regexp.MustCompile(`(?:^|[.;]\s*)(?:(?:all|every)\s+(?:gcs\s+)?offload\s+(?:errors?|uploads?)\s+(?:are|is)|these\s+errors\s+are)\s+(?:\*\*)?retryable\b`)
 	tsSpanFieldsNotOffloadedRE           = regexp.MustCompile(`(?:^|[.;(]\s*|,\s*(?:and|but|while|whereas|though|although)\s+)span names,\s*status messages,?\s+and\s+span\s+event names\s+(?:are\s+never offloaded|are\s+size-rejected before offload)\b`)
 	tsSpanFieldsBeforeOffloadRE          = regexp.MustCompile(`(?:^|[.;(]\s*|,\s*(?:and|but|while|whereas|though|although)\s+)span names,\s*status messages,?\s+and\s+span\s+event names\s+are\s+size-rejected before offload\b`)
@@ -1808,15 +2146,12 @@ var (
 )
 
 func tsMatchWithoutSentenceTrailingNarrowing(re *regexp.Regexp, lower string) bool {
+	return tsMatchWithoutSentenceSuffix(re, tsRetryableTrailingNarrowingRE, lower)
+}
+
+func tsMatchWithoutSentenceSuffix(re, suffixRE *regexp.Regexp, lower string) bool {
 	for _, loc := range re.FindAllStringIndex(lower, -1) {
-		tail := lower[loc[1]:]
-		for i := 0; i < len(tail); i++ {
-			if tail[i] == ';' || (tail[i] == '.' && (i+1 == len(tail) || tail[i+1] == ' ' || tail[i+1] == '\t' || tail[i+1] == '\n')) {
-				tail = tail[:i]
-				break
-			}
-		}
-		if !tsRetryableTrailingNarrowingRE.MatchString(tail) {
+		if !suffixRE.MatchString(tsClauseTail(lower, loc[1])) {
 			return true
 		}
 	}
@@ -1824,13 +2159,13 @@ func tsMatchWithoutSentenceTrailingNarrowing(re *regexp.Regexp, lower string) bo
 }
 
 // tsClauseTail returns the remainder of the current semicolon- or
-// sentence-delimited clause starting at tail, skipping balanced parentheses and
-// inline code spans so semicolons inside parenthetical notes do not hide a
-// narrowing qualifier attached later in the clause (or right after a closing
-// parenthetical).
-func tsClauseTail(tail string) string {
-	inCode := false
+// sentence-delimited clause starting at s[start:], initializing inline-code
+// backtick parity from s[:start] so matches ending inside or right before a
+// closing backtick do not invert inCode and hide later `;` or `. ` boundaries.
+func tsClauseTail(s string, start int) string {
+	inCode := strings.Count(s[:start], "`")%2 == 1
 	depth := 0
+	tail := s[start:]
 	for i := 0; i < len(tail); i++ {
 		switch tail[i] {
 		case '`':
@@ -1858,7 +2193,7 @@ func tsClauseTail(tail string) string {
 
 func tsMatchesWithoutTrailingException(re *regexp.Regexp, lower string) bool {
 	for _, loc := range re.FindAllStringIndex(lower, -1) {
-		if !tsRetryableTrailingNarrowingRE.MatchString(tsClauseTail(lower[loc[1]:])) {
+		if !tsRetryableTrailingNarrowingRE.MatchString(tsClauseTail(lower, loc[1])) {
 			return true
 		}
 	}
@@ -3229,11 +3564,47 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 		{name: "retryable_meaning_trailing_only_if_on_original_source_recovery_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
 			r.retryableMeaning = strings.Replace(r.retryableMeaning, "from the original telemetry source.", "from the original telemetry source only if retries remain.", 1)
 		}},
+		{name: "retryable_meaning_trailing_if_on_original_source_recovery_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "from the original telemetry source.", "from the original telemetry source if retries remain.", 1)
+		}},
+		{name: "retryable_meaning_trailing_when_on_original_source_recovery_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "from the original telemetry source.", "from the original telemetry source when GCS recovers.", 1)
+		}},
+		{name: "retryable_meaning_parenthetical_semicolon_before_trailing_if_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "from the original telemetry source.", "from the original telemetry source (for example, OTLP producers; see collector docs) if retries remain.", 1)
+		}},
+		{name: "retryable_meaning_trailing_bare_if_on_span_log_clause_passes", mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "written to `otel_quarantine`;", "written to `otel_quarantine` if temporary;", 1)
+		}},
+		{name: "retryable_meaning_next_sentence_if_after_recovery_passes", mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "from the original telemetry source.", "from the original telemetry source. If retries remain, check IAM.", 1)
+		}},
+		{name: "retryable_meaning_next_sentence_only_if_after_backtick_clauses_passes", mutate: func(r *offloadRows) {
+			r.retryableMeaning += " Retry only if IAM changed."
+		}},
+		{name: "retryable_meaning_code_span_semicolon_before_trailing_if_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "from the original telemetry source.", "from the original telemetry source `a; b` if retries remain.", 1)
+		}},
+		{name: "retryable_meaning_code_span_semicolon_in_same_clause_before_period_passes", mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "from the original telemetry source.", "from the original telemetry source `a; b`. Retry only if IAM changed.", 1)
+		}},
 		{name: "retryable_meaning_leading_if_conditional_recovery_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
 			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records", "; if retries remain, recover incomplete records", 1)
 		}},
 		{name: "retryable_meaning_affirmative_operators_must_recover_passes", mutate: func(r *offloadRows) {
 			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records from the original telemetry source.", "; operators must recover incomplete records from the original telemetry source.", 1)
+		}},
+		{name: "retryable_meaning_affirmative_you_can_recover_passes", mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records from the original telemetry source.", "; you can recover incomplete records from the original telemetry source.", 1)
+		}},
+		{name: "retryable_meaning_affirmative_operators_may_recover_passes", mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records from the original telemetry source.", "; operators may recover incomplete records from the original telemetry source.", 1)
+		}},
+		{name: "retryable_meaning_negated_you_cannot_recover_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records from the original telemetry source.", "; you cannot recover incomplete records from the original telemetry source.", 1)
+		}},
+		{name: "retryable_meaning_negated_you_cant_recover_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records from the original telemetry source.", "; you can't recover incomplete records from the original telemetry source.", 1)
 		}},
 		{name: "retryable_meaning_affirmative_reemit_truncated_rows_passes", mutate: func(r *offloadRows) {
 			r.retryableMeaning = strings.Replace(r.retryableMeaning, "; recover incomplete records from the original telemetry source.", "; re-emit truncated rows from the original source.", 1)
@@ -3640,8 +4011,8 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 			},
 		},
 		{
-			name: "leading_process_subst_conflict_fails_closed",
-			doc:  "```bash\n<(cat rows.jsonl) bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
+			name: "leading_process_subst_redir_conflict_fails_closed",
+			doc:  "```bash\n< <(cat rows.jsonl) bq-quarantine-replay -input=/tmp/quarantine.jsonl -bq-project=my-project\n```\n",
 			want: []string{
 				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project",
 			},
@@ -3927,7 +4298,7 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 		},
 		{
 			name: "rw_redir_and_stdin_redir_after_valid_invocation_passes",
-			doc:  "```bash\nbq-quarantine-replay -input=/tmp/q.jsonl -output=/tmp/q.jsonl <>/tmp/f </dev/null\n```\n",
+			doc:  "```bash\nbq-quarantine-replay -input=/tmp/q.jsonl -output=/tmp/r.jsonl <>/tmp/f </dev/null\n```\n",
 			want: wantOtherMissing,
 		},
 		{
@@ -4027,8 +4398,309 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 		},
 		{
 			name: "cmd_subst_nested_parens_and_pipe_valid_passes",
-			doc:  "```bash\nbq-quarantine-replay -bq-project=$( (echo my-project) ) -bq-dataset=$(echo otel || echo fallback) -since=$((1+2)) -dry-run\n```\n",
+			doc:  "```bash\nbq-quarantine-replay -bq-project=$( (echo my-project) ) -bq-dataset=$(echo otel || echo fallback) -rate-limit=$((1+2)) -dry-run\n```\n",
 			want: wantOtherMissing,
+		},
+		{
+			name: "cmd_subst_assignment_unknown_flag_fails_closed",
+			doc:  "```bash\ncount=$(gzip -dc rows.jsonl.gz | bq-quarantine-replay -max-rps=200 | wc -l)\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`}, wantOtherMissing...),
+		},
+		{
+			name: "cmd_subst_assignment_conflict_fails_closed",
+			doc:  "```bash\nsummary=$(gzip -dc rows.jsonl.gz | bq-quarantine-replay -dry-run -otlp-endpoint=http://localhost:4318 2>&1)\n```\n",
+			want: append([]string{"synthetic.md:2: bq-quarantine-replay combines -dry-run with -otlp-endpoint; the CLI rejects that pair with exit status 2"}, wantOtherMissing...),
+		},
+		{
+			name: "double_quoted_cmd_subst_assignment_unknown_flag_fails_closed",
+			doc:  "```bash\nsummary=\"$(bq-quarantine-replay -max-rps=200)\"\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`}, wantOtherMissing...),
+		},
+		{
+			name: "backtick_assignment_unknown_flag_fails_closed",
+			doc:  "```bash\ncount=`gzip -dc rows.jsonl.gz | bq-quarantine-replay -max-rps=200`\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`}, wantOtherMissing...),
+		},
+		{
+			name: "proc_subst_inner_cli_unknown_flag_fails_closed",
+			doc:  "```bash\ncat <(bq-quarantine-replay -max-rps=200)\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`}, wantOtherMissing...),
+		},
+		{
+			name: "nested_subshell_inside_cmd_subst_unknown_flag_fails_closed",
+			doc:  "```bash\nout=$( (bq-quarantine-replay -max-rps=200) )\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`}, wantOtherMissing...),
+		},
+		{
+			name: "single_quoted_cmd_subst_literal_ignored",
+			doc:  "```bash\necho '$(bq-quarantine-replay -max-rps=200)'\n```\n",
+			want: wantAllMissing,
+		},
+		{
+			name: "arith_expansion_nested_cmd_subst_unknown_flag_fails_closed",
+			doc:  "```bash\nn=$(( $(bq-quarantine-replay -max-rps=200) + 1 ))\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`}, wantOtherMissing...),
+		},
+		{
+			name: "proc_subst_input_positional_fails_closed",
+			doc:  "```bash\nbq-quarantine-replay -dry-run <(gzip -dc rows.jsonl.gz)\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay does not accept positional argument "<(gzip -dc rows.jsonl.gz)"`}, wantOtherMissing...),
+		},
+		{
+			name: "proc_subst_after_double_dash_fails_closed",
+			doc:  "```bash\nbq-quarantine-replay -dry-run -- <(gzip -dc rows.jsonl.gz)\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay does not accept positional argument "<(gzip -dc rows.jsonl.gz)" after --`}, wantOtherMissing...),
+		},
+		{
+			name: "proc_subst_output_positional_fails_closed",
+			doc:  "```bash\nbq-quarantine-replay -dry-run >(cat)\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay does not accept positional argument ">(cat)"`}, wantOtherMissing...),
+		},
+		{
+			name: "proc_subst_input_flag_value_passes",
+			doc:  "```bash\nbq-quarantine-replay -input <(gzip -dc rows.jsonl.gz) -output=/tmp/replayed.jsonl\n```\n",
+			want: wantOtherMissing,
+		},
+		{
+			name: "proc_subst_output_flag_value_passes",
+			doc:  "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -output >(cat > /tmp/replayed.jsonl)\n```\n",
+			want: wantOtherMissing,
+		},
+		{
+			name: "proc_subst_equals_flag_values_pass",
+			doc:  "```bash\nbq-quarantine-replay -input=<(gzip -dc rows.jsonl.gz) -output=>(cat > /tmp/replayed.jsonl)\n```\n",
+			want: wantOtherMissing,
+		},
+		{
+			name: "stdin_redir_from_proc_subst_after_cli_passes",
+			doc:  "```bash\nbq-quarantine-replay -input=/tmp/quarantine.jsonl -output=/tmp/replayed.jsonl < <(gzip -dc rows.jsonl.gz)\n```\n",
+			want: wantOtherMissing,
+		},
+		{
+			name: "adjacent_redirects_after_cli_passes",
+			doc:  "```bash\nbq-quarantine-replay <rows.jsonl>replayed.jsonl 2>&1\n```\n",
+			want: wantOtherMissing,
+		},
+		{
+			name: "leading_adjacent_redirects_before_cli_fails_closed",
+			doc:  "```bash\n<rows.jsonl>replayed.jsonl bq-quarantine-replay -max-rps=200\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`}, wantOtherMissing...),
+		},
+		{
+			name: "placeholder_flag_value_passes",
+			doc:  "```bash\nbq-quarantine-replay -bq-project=<project> -bq-dataset=<dataset> -dry-run\n```\n",
+			want: wantOtherMissing,
+		},
+		{
+			name: "quoted_lt_argument_not_treated_as_redirect_fails_closed",
+			doc:  "```bash\nbq-quarantine-replay -dry-run \"<rows.jsonl\"\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay does not accept positional argument "<rows.jsonl"`}, wantOtherMissing...),
+		},
+		{
+			name: "leading_spaced_herestring_before_cli_fails_closed",
+			doc:  "```bash\n<<< \"$row\" bq-quarantine-replay -max-rps=200\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`}, wantOtherMissing...),
+		},
+		{
+			name: "leading_fd_herestring_before_cli_fails_closed",
+			doc:  "```bash\n0<<< \"$row\" bq-quarantine-replay -max-rps=200\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`}, wantOtherMissing...),
+		},
+		{
+			name: "trailing_spaced_herestring_after_cli_passes",
+			doc:  "```bash\nbq-quarantine-replay -dry-run <<< \"$row\"\n```\n",
+			want: wantOtherMissing,
+		},
+		{
+			name: "placeholder_variants_stay_intact_valid_passes",
+			doc: "```bash\n" +
+				"bq-quarantine-replay -bq-project=<project>-prod -bq-dataset=<project>:<dataset> -otlp-endpoint=<collector-host>:4318 -checkpoint-file=<run-id>.json\n" +
+				"bq-quarantine-replay -bq-project=my-project -bq-dataset=otel -otlp-endpoint=<host:port>\n" +
+				"bq-quarantine-replay -bq-project=my-project -bq-dataset=otel -otlp-endpoint=<user@host>\n" +
+				"```\n",
+			want: wantOtherMissing,
+		},
+		{
+			name: "placeholder_timestamp_and_path_flags_catch_errors",
+			doc: "```bash\n" +
+				"bq-quarantine-replay -since=<2026-01-01T00:00:00Z> -max-rps=200\n" +
+				"bq-quarantine-replay -input=<path/to/quarantine.jsonl> -bq-project=my-project\n" +
+				"GOOGLE_APPLICATION_CREDENTIALS=<path/to/key.json> bq-quarantine-replay -max-rps=200\n" +
+				"<path/to/bin>/bq-quarantine-replay -max-rps=200\n" +
+				"bq-quarantine-replay -dry-run -otlp-endpoint=<endpoint>\n" +
+				"bq-quarantine-replay -dry-run -otlp-endpoint=<collector-host>:4318\n" +
+				"bq-quarantine-replay -dry-run -checkpoint-file=<run-id>.json\n" +
+				"bq-quarantine-replay -input=/tmp/q.jsonl -bq-project=<project>-prod\n" +
+				"bq-quarantine-replay -input=/tmp/q.jsonl -bq-dataset=<project>:<dataset>\n" +
+				"bq-quarantine-replay -dry-run -otlp-endpoint=<host:port>\n" +
+				"bq-quarantine-replay -dry-run -otlp-endpoint=<user@host>\n" +
+				"```\n",
+			want: append([]string{
+				`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				"synthetic.md:3: bq-quarantine-replay combines -input with -bq-project; the CLI rejects that pair with exit status 2",
+				`synthetic.md:4: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:5: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				"synthetic.md:6: bq-quarantine-replay combines -dry-run with -otlp-endpoint; the CLI rejects that pair with exit status 2",
+				"synthetic.md:7: bq-quarantine-replay combines -dry-run with -otlp-endpoint; the CLI rejects that pair with exit status 2",
+				"synthetic.md:8: bq-quarantine-replay combines -dry-run with -checkpoint-file; the CLI rejects that pair with exit status 2",
+				"synthetic.md:9: bq-quarantine-replay combines -input with -bq-project; the CLI rejects that pair with exit status 2",
+				"synthetic.md:10: bq-quarantine-replay combines -input with -bq-dataset; the CLI rejects that pair with exit status 2",
+				"synthetic.md:11: bq-quarantine-replay combines -dry-run with -otlp-endpoint; the CLI rejects that pair with exit status 2",
+				"synthetic.md:12: bq-quarantine-replay combines -dry-run with -otlp-endpoint; the CLI rejects that pair with exit status 2",
+			}, wantOtherMissing...),
+		},
+		{
+			name: "adjacent_path_redirects_split_cleanly_passes",
+			doc: "```bash\n" +
+				"bq-quarantine-replay </tmp/in.jsonl>/tmp/out.jsonl\n" +
+				"bq-quarantine-replay <rows.jsonl>/dev/null\n" +
+				"bq-quarantine-replay <rows.jsonl>/tmp/replayed.jsonl\n" +
+				"bq-quarantine-replay <data/in.jsonl>out.jsonl\n" +
+				"```\n",
+			want: wantOtherMissing,
+		},
+		{
+			name: "leading_adjacent_path_redirects_before_cli_fails_closed",
+			doc: "```bash\n" +
+				"</tmp/in.jsonl>/tmp/out.jsonl bq-quarantine-replay -max-rps=200\n" +
+				"<rows.jsonl>/dev/null bq-quarantine-replay -max-rps=200\n" +
+				"<rows.jsonl>/tmp/replayed.jsonl bq-quarantine-replay -max-rps=200\n" +
+				"<data/in.jsonl>out.jsonl bq-quarantine-replay -max-rps=200\n" +
+				"```\n",
+			want: append([]string{
+				`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:3: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:4: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:5: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+			}, wantOtherMissing...),
+		},
+		{
+			name: "double_quoted_inner_quote_hash_does_not_truncate_fails_closed",
+			doc:  "```bash\nout=\"$(echo \"foo #bar\"; bq-quarantine-replay -max-rps=200)\"\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`}, wantOtherMissing...),
+		},
+		{
+			name: "quoted_redir_and_sep_tokens_are_positional_args_fails_closed",
+			doc: "```bash\n" +
+				"bq-quarantine-replay -dry-run \">\"\n" +
+				"bq-quarantine-replay -dry-run \"<\"\n" +
+				"bq-quarantine-replay -dry-run \"2>&1\"\n" +
+				"bq-quarantine-replay -dry-run \"|\"\n" +
+				"bq-quarantine-replay -dry-run \";\"\n" +
+				"bq-quarantine-replay -dry-run \"0\"<rows.jsonl\n" +
+				"bq-quarantine-replay -dry-run \"2\">/tmp/out\n" +
+				"```\n",
+			want: append([]string{
+				`synthetic.md:2: bq-quarantine-replay does not accept positional argument ">"`,
+				`synthetic.md:3: bq-quarantine-replay does not accept positional argument "<"`,
+				`synthetic.md:4: bq-quarantine-replay does not accept positional argument "2>&1"`,
+				`synthetic.md:5: bq-quarantine-replay does not accept positional argument "|"`,
+				`synthetic.md:6: bq-quarantine-replay does not accept positional argument ";"`,
+				`synthetic.md:7: bq-quarantine-replay does not accept positional argument "0"`,
+				`synthetic.md:8: bq-quarantine-replay does not accept positional argument "2"`,
+			}, wantOtherMissing...),
+		},
+		{
+			name: "quoted_fd_prefix_before_redir_does_not_hide_command_name",
+			doc:  "```bash\n\"0\"<rows.jsonl bq-quarantine-replay -max-rps=200\n```\n",
+			want: wantAllMissing,
+		},
+		{
+			name: "case_in_cmd_subst_and_param_expansions_handled_cleanly",
+			doc: "```bash\n" +
+				"v=$(case \"$x\" in a) bq-quarantine-replay -max-rps=200 ;; esac)\n" +
+				"bq-quarantine-replay -bq-project=${BQ_PROJECT:?set project} -bq-dataset=${CODES:-a|b} -dry-run\n" +
+				"bq-quarantine-replay -bq-project=$'my\\'proj 1' -bq-dataset=otel -dry-run\n" +
+				"echo ${CODES:-a|b} && echo $'it\\'s $(echo ok)' && bq-quarantine-replay -max-rps=200\n" +
+				"```\n",
+			want: append([]string{
+				`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:5: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+			}, wantOtherMissing...),
+		},
+		{
+			name: "arith_expansion_command_like_expr_ignored",
+			doc:  "```bash\nn=$((bq-quarantine-replay -max-rps))\n```\n",
+			want: wantAllMissing,
+		},
+		{
+			name: "double_quoted_backtick_unknown_flag_fails_closed",
+			doc:  "```bash\necho \"`bq-quarantine-replay -max-rps=200`\"\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`}, wantOtherMissing...),
+		},
+		{
+			name: "ansi_c_single_quoted_cmd_subst_ignored",
+			doc:  "```bash\necho $'it\\'s $(bq-quarantine-replay -max-rps=200)'\n```\n",
+			want: wantAllMissing,
+		},
+		{
+			name: "double_quoted_subst_flag_values_preserve_conflict_checks",
+			doc: "```bash\n" +
+				"bq-quarantine-replay -bq-project=\"$(echo \"my project\")\" -input=/tmp/q.jsonl\n" +
+				"bq-quarantine-replay -bq-project=\"`echo \"my project\"`\" -input=/tmp/q.jsonl\n" +
+				"```\n",
+			want: append([]string{
+				"synthetic.md:2: bq-quarantine-replay combines -input with -bq-project; the CLI rejects that pair with exit status 2",
+				"synthetic.md:3: bq-quarantine-replay combines -input with -bq-project; the CLI rejects that pair with exit status 2",
+			}, wantOtherMissing...),
+		},
+		{
+			name: "fd_dup_followed_by_adjacent_redir_passes",
+			doc:  "```bash\nbq-quarantine-replay -dry-run 2>&1>/dev/null\n```\n",
+			want: wantOtherMissing,
+		},
+		{
+			name: "amp_redir_consumes_target_and_catches_trailing_flag",
+			doc:  "```bash\nbq-quarantine-replay -dry-run &>/tmp/replay.log -max-rps=200\n```\n",
+			want: append([]string{`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`}, wantOtherMissing...),
+		},
+		{
+			name: "at_boundary_placeholders_preserve_conflicts_and_values",
+			doc: "```bash\n" +
+				"bq-quarantine-replay -dry-run -otlp-endpoint=<user>@<host>:4318\n" +
+				"bq-quarantine-replay -dry-run -otlp-endpoint=<sa>@<project>.iam\n" +
+				"bq-quarantine-replay -dry-run -checkpoint-file <user>@<host>.json\n" +
+				"bq-quarantine-replay -dry-run -checkpoint-file <sa-name>@<project-id>.iam.gserviceaccount.com\n" +
+				"bq-quarantine-replay -dry-run -checkpoint-file=<dir>/tmp/ckpt.json\n" +
+				"```\n",
+			want: append([]string{
+				"synthetic.md:2: bq-quarantine-replay combines -dry-run with -otlp-endpoint; the CLI rejects that pair with exit status 2",
+				"synthetic.md:3: bq-quarantine-replay combines -dry-run with -otlp-endpoint; the CLI rejects that pair with exit status 2",
+				"synthetic.md:4: bq-quarantine-replay combines -dry-run with -checkpoint-file; the CLI rejects that pair with exit status 2",
+				"synthetic.md:5: bq-quarantine-replay combines -dry-run with -checkpoint-file; the CLI rejects that pair with exit status 2",
+				"synthetic.md:6: bq-quarantine-replay combines -dry-run with -checkpoint-file; the CLI rejects that pair with exit status 2",
+			}, wantOtherMissing...),
+		},
+		{
+			name: "comment_stripper_skips_quoted_and_subst_hashes",
+			doc: "```bash\n" +
+				"echo \"foo #bar\" && bq-quarantine-replay -max-rps=200\n" +
+				"echo 'a #b' && bq-quarantine-replay -max-rps=200\n" +
+				"echo `echo a #1` && bq-quarantine-replay -max-rps=200\n" +
+				"echo $'it\\'s #b' && bq-quarantine-replay -max-rps=200\n" +
+				"echo ${X:-a #foo} && bq-quarantine-replay -max-rps=200\n" +
+				"echo \"foo #bar\" # bq-quarantine-replay -max-rps=200\n" +
+				"echo 'a #b' # bq-quarantine-replay -max-rps=200\n" +
+				"echo `echo \"#1\"` # bq-quarantine-replay -max-rps=200\n" +
+				"echo $'it\\'s #b' # bq-quarantine-replay -max-rps=200\n" +
+				"echo ${X:-#foo} # bq-quarantine-replay -max-rps=200\n" +
+				"```\n",
+			want: append([]string{
+				`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:3: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:4: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:5: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+				`synthetic.md:6: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
+			}, wantOtherMissing...),
+		},
+		{
+			name: "quoted_and_escaped_shell_keywords_do_not_unwrap_cli",
+			doc: "```bash\n" +
+				"\"then\" bq-quarantine-replay -max-rps=200\n" +
+				"\\then bq-quarantine-replay -max-rps=200\n" +
+				"\"{\" bq-quarantine-replay -max-rps=200\n" +
+				"```\n",
+			want: wantAllMissing,
 		},
 		{
 			name: "subshell_valid_invocation_passes",
@@ -4046,6 +4718,105 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 			got := troubleshootingCLIFlagProblems(cliFlags, "synthetic.md", tc.doc)
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("troubleshootingCLIFlagProblems(%q) = %v, want %v", tc.doc, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("tokenizer_preserves_placeholders_and_splits_redirects", func(t *testing.T) {
+		cases := []struct {
+			name string
+			line string
+			want []tsShellTok
+		}{
+			{
+				name: "placeholders_with_suffix_and_path",
+				line: "bq-quarantine-replay -otlp-endpoint=<collector-host>:4318 -checkpoint-file=<run-id>.json -bq-project=<project>-prod -bq-dataset=<project>:<dataset>",
+				want: []tsShellTok{
+					{text: "bq-quarantine-replay"},
+					{text: "-otlp-endpoint=<collector-host>:4318"},
+					{text: "-checkpoint-file=<run-id>.json"},
+					{text: "-bq-project=<project>-prod"},
+					{text: "-bq-dataset=<project>:<dataset>"},
+				},
+			},
+			{
+				name: "adjacent_path_redirects_split",
+				line: "bq-quarantine-replay </tmp/in.jsonl>/tmp/out.jsonl <rows.jsonl>/dev/null <data/in.jsonl>out.jsonl",
+				want: []tsShellTok{
+					{text: "bq-quarantine-replay"},
+					{text: "<"}, {text: "/tmp/in.jsonl"}, {text: ">"}, {text: "/tmp/out.jsonl"},
+					{text: "<"}, {text: "rows.jsonl"}, {text: ">"}, {text: "/dev/null"},
+					{text: "<"}, {text: "data/in.jsonl"}, {text: ">"}, {text: "out.jsonl"},
+				},
+			},
+			{
+				name: "ansi_c_quoted_word_with_escaped_quote_and_space",
+				line: "bq-quarantine-replay -bq-project=$'my\\'proj 1' -dry-run",
+				want: []tsShellTok{
+					{text: "bq-quarantine-replay"},
+					{text: "-bq-project=my'proj 1", quoted: true},
+					{text: "-dry-run"},
+				},
+			},
+			{
+				name: "at_boundary_service_account_placeholder",
+				line: "gcloud auth print-access-token --impersonate-service-account=<sa-name>@<project-id>.iam.gserviceaccount.com",
+				want: []tsShellTok{
+					{text: "gcloud"},
+					{text: "auth"},
+					{text: "print-access-token"},
+					{text: "--impersonate-service-account=<sa-name>@<project-id>.iam.gserviceaccount.com"},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := tsShellTokens(tc.line)
+				if !slices.Equal(got, tc.want) {
+					t.Errorf("tsShellTokens(%q) = %+v, want %+v", tc.line, got, tc.want)
+				}
+			})
+		}
+	})
+}
+
+func TestTroubleshootingClauseTail(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		start int
+		want  string
+	}{
+		{
+			name:  "closing_backtick_at_start_resets_inCode_before_semicolon",
+			input: "for `otel_quarantine`; rest only if",
+			start: len("for `otel_quarantine"),
+			want:  "`",
+		},
+		{
+			name:  "mid_backtick_match_closes_before_semicolon",
+			input: "noted as `raw_payload truncated to ...`); rest only if",
+			start: len("noted as `raw_payload truncated to"),
+			want:  " ...`)",
+		},
+		{
+			name:  "semicolon_inside_backticks_ignored_until_outer_semicolon",
+			input: "see `a; b`; more",
+			start: 0,
+			want:  "see `a; b`",
+		},
+		{
+			name:  "parenthetical_semicolon_ignored_until_period",
+			input: "source (note; docs) if retries remain. next",
+			start: len("source"),
+			want:  " (note; docs) if retries remain",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tsClauseTail(tc.input, tc.start)
+			if got != tc.want {
+				t.Errorf("tsClauseTail(%q, %d) = %q, want %q", tc.input, tc.start, got, tc.want)
 			}
 		})
 	}

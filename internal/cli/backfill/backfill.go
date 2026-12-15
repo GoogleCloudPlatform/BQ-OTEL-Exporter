@@ -193,6 +193,9 @@ type Config struct {
 	// OnObject, when set, is called as each object finishes, whether read
 	// to the end or stopped early. Calls are serialized.
 	OnObject func(ObjectResult)
+	// OnWarning, when set, receives startup warnings such as redaction and
+	// log-identity fallback collisions.
+	OnWarning func(string)
 	// Now supplies the receive time stamped on every row. Nil means
 	// time.Now.
 	Now func() time.Time
@@ -566,6 +569,11 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	rd, err := cfg.redactor()
 	if err != nil {
 		return nil, fmt.Errorf("redaction: %w", err)
+	}
+	if cfg.OnWarning != nil && rd != nil && (cfg.Signal == SignalLogs || cfg.Signal == SignalAuto) {
+		for _, c := range transform.RedactionFallbackCollisions(rd, cfg.InsertIDAttribute, cfg.LogNameAttribute) {
+			cfg.OnWarning(fmt.Sprintf("%s (matched_attributes=%s)", c.Message(), strings.Join(c.MatchedAttributes, ",")))
+		}
 	}
 
 	store := cfg.Store
