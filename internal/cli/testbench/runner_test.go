@@ -6,6 +6,8 @@ package testbench
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -8336,6 +8338,247 @@ func TestSignalResultJSONReconciledEmitsZeroMatchedRows(t *testing.T) {
 			if out.MatchedRows != 42 || out.Reconciled != reconciled {
 				t.Fatalf("round-trip = %+v, want MatchedRows=42 Reconciled=%v", out, reconciled)
 			}
+		}
+	})
+}
+
+func TestLiveRESTGDCHAndSTSAudience(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey(P256): %v", err)
+	}
+	pkcs8DER, err := x509.MarshalPKCS8PrivateKey(ecKey)
+	if err != nil {
+		t.Fatalf("MarshalPKCS8PrivateKey: %v", err)
+	}
+	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8DER}))
+
+	const (
+		sovereignUniverse = "apis-tpclp.goog"
+		stsAudience       = "https://bigquery." + sovereignUniverse
+		issuedToken       = "testbench-gdch-sts-token"
+	)
+
+	var (
+		stsCalls    atomic.Int32
+		stsMu       sync.Mutex
+		gotAudience string
+		gotJWT      string
+	)
+	stsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		if dErr := json.NewDecoder(r.Body).Decode(&body); dErr == nil {
+			stsMu.Lock()
+			gotAudience = body["audience"]
+			gotJWT = body["subject_token"]
+			stsMu.Unlock()
+		}
+		stsCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"access_token":%q,"token_type":"Bearer","expires_in":3600}`, issuedToken)
+	}))
+	t.Cleanup(stsSrv.Close)
+
+	caCertPath := filepath.Join(t.TempDir(), "gdch-testbench-ca.pem")
+	caCertPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: stsSrv.Certificate().Raw})
+	if err := os.WriteFile(caCertPath, caCertPEM, 0o600); err != nil {
+		t.Fatalf("write ca_cert_path: %v", err)
+	}
+
+	makeGDCHJSON := func(universe string) string {
+		doc := map[string]any{
+			"type":           "gdch_service_account",
+			"format_version": "1",
+			"project":        "gdch-test-proj",
+			"name":           "otel-soak-sa",
+			"private_key_id": "gdch-key-id-1",
+			"private_key":    keyPEM,
+			"token_uri":      stsSrv.URL + "/v1/token",
+			"ca_cert_path":   caCertPath,
+		}
+		if universe != "" {
+			doc["universe_domain"] = universe
+		}
+		raw, mErr := json.Marshal(doc)
+		if mErr != nil {
+			t.Fatalf("json.Marshal(GDCH): %v", mErr)
+		}
+		return string(raw)
+	}
+
+	t.Run("CredentialsEqualIncludesSTSAudience", func(t *testing.T) {
+		a := bigqueryexporter.CredentialsConfig{
+			File:        "/etc/gdch/key.json",
+			STSAudience: "https://bigquery.first.example.invalid",
+		}
+		b := a
+		if !credentialsEqual(a, b) {
+			t.Fatal("credentialsEqual returned false for identical STSAudience configs")
+		}
+		b.STSAudience = "https://bigquery.second.example.invalid"
+		if credentialsEqual(a, b) {
+			t.Fatal("credentialsEqual returned true when STSAudience differed")
+		}
+	})
+
+	t.Run("FileAndJSONExchangeSTSTokenAndPropagateEmbeddedUniverseDomain", func(t *testing.T) {
+		var gotAdminAuth atomic.Value
+		adminSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAdminAuth.Store(r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"datasetReference":{"projectId":"gdch-test-proj","datasetId":"otel_ds"},"location":"US"}`))
+		}))
+		t.Cleanup(adminSrv.Close)
+
+		gdchPayload := makeGDCHJSON(sovereignUniverse)
+		gdchFile := filepath.Join(t.TempDir(), "gdch-creds.json")
+		if err := os.WriteFile(gdchFile, []byte(gdchPayload), 0o600); err != nil {
+			t.Fatalf("write gdchFile: %v", err)
+		}
+
+		for _, tc := range []struct {
+			name  string
+			creds *bigqueryexporter.CredentialsConfig
+		}{
+			{
+				name: "file",
+				creds: &bigqueryexporter.CredentialsConfig{
+					File:        gdchFile,
+					STSAudience: stsAudience,
+				},
+			},
+			{
+				name: "json",
+				creds: &bigqueryexporter.CredentialsConfig{
+					JSON:        configopaque.String(gdchPayload),
+					STSAudience: stsAudience,
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				stsCalls.Store(0)
+				stsMu.Lock()
+				gotAudience, gotJWT = "", ""
+				stsMu.Unlock()
+				gotAdminAuth.Store("")
+
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+
+				opts, closeOpts, optErr := buildLiveRESTClientOptions(ctx, RunnerConfig{Mode: ModeLive}, adminSrv.URL, tc.creds)
+				if optErr != nil {
+					t.Fatalf("buildLiveRESTClientOptions(%s): %v", tc.name, optErr)
+				}
+				defer closeOpts()
+
+				if gotUD := extractUniverseDomain(ctx, opts); gotUD != sovereignUniverse {
+					t.Fatalf("extractUniverseDomain(%s) = %q, want %q", tc.name, gotUD, sovereignUniverse)
+				}
+
+				exists, dsErr := datasetExists(ctx, "gdch-test-proj", "otel_ds", opts...)
+				if dsErr != nil {
+					t.Fatalf("datasetExists(%s) failed: %v", tc.name, dsErr)
+				}
+				if !exists {
+					t.Fatalf("datasetExists(%s) = false, want true", tc.name)
+				}
+				if stsCalls.Load() == 0 {
+					t.Fatalf("expected GDCH STS exchange for %s, got 0 calls", tc.name)
+				}
+				stsMu.Lock()
+				aud, jwtTok := gotAudience, gotJWT
+				stsMu.Unlock()
+				if aud != stsAudience {
+					t.Errorf("STS audience = %q, want %q", aud, stsAudience)
+				}
+				if len(strings.Split(jwtTok, ".")) != 3 {
+					t.Errorf("STS subject_token = %q, want 3-part ES256 JWT", jwtTok)
+				}
+				if authHdr, _ := gotAdminAuth.Load().(string); authHdr != "Bearer "+issuedToken {
+					t.Errorf("BigQuery REST Authorization = %q, want %q", authHdr, "Bearer "+issuedToken)
+				}
+			})
+		}
+	})
+
+	t.Run("MissingOrInvalidSTSAudienceAndUniverseConflictsFailSanitized", func(t *testing.T) {
+		gdchPayload := makeGDCHJSON(sovereignUniverse)
+		gdchFile := filepath.Join(t.TempDir(), "gdch-secret-path.json")
+		if err := os.WriteFile(gdchFile, []byte(gdchPayload), 0o600); err != nil {
+			t.Fatalf("write gdchFile: %v", err)
+		}
+
+		p384Key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if err != nil {
+			t.Fatalf("ecdsa.GenerateKey(P384): %v", err)
+		}
+		p384DER, err := x509.MarshalPKCS8PrivateKey(p384Key)
+		if err != nil {
+			t.Fatalf("MarshalPKCS8PrivateKey(P384): %v", err)
+		}
+		p384PEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: p384DER}))
+		badCurveJSON, err := json.Marshal(map[string]any{
+			"type":           "gdch_service_account",
+			"format_version": "1",
+			"project":        "gdch-test-proj",
+			"name":           "otel-soak-sa",
+			"private_key_id": "gdch-key-id-p384",
+			"private_key":    p384PEM,
+			"token_uri":      stsSrv.URL + "/v1/token",
+			"ca_cert_path":   caCertPath,
+		})
+		if err != nil {
+			t.Fatalf("json.Marshal(badCurveJSON): %v", err)
+		}
+
+		secrets := []string{keyPEM, p384PEM, gdchFile, "gdch-secret-path", caCertPath, stsSrv.URL, "SECRET_WHITESPACE_AUD"}
+		ctx := context.Background()
+
+		for _, tc := range []struct {
+			name    string
+			creds   *bigqueryexporter.CredentialsConfig
+			wantSub string
+		}{
+			{
+				name:    "file_missing_sts_audience",
+				creds:   &bigqueryexporter.CredentialsConfig{File: gdchFile},
+				wantSub: "credentials.sts_audience must be set",
+			},
+			{
+				name:    "json_missing_sts_audience",
+				creds:   &bigqueryexporter.CredentialsConfig{JSON: configopaque.String(gdchPayload)},
+				wantSub: "credentials.sts_audience must be set",
+			},
+			{
+				name:    "whitespace_sts_audience",
+				creds:   &bigqueryexporter.CredentialsConfig{File: gdchFile, STSAudience: " https://SECRET_WHITESPACE_AUD "},
+				wantSub: "invalid credentials.sts_audience",
+			},
+			{
+				name:    "universe_conflict_file",
+				creds:   &bigqueryexporter.CredentialsConfig{File: gdchFile, STSAudience: stsAudience, UniverseDomain: "other-universe.goog"},
+				wantSub: "conflicts with embedded universe_domain",
+			},
+			{
+				name:    "non_p256_gdch_key_rejected_early",
+				creds:   &bigqueryexporter.CredentialsConfig{JSON: configopaque.String(badCurveJSON), STSAudience: stsAudience},
+				wantSub: "invalid or rejected credentials",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, _, gotErr := buildLiveRESTClientOptions(ctx, RunnerConfig{Mode: ModeLive}, "", tc.creds)
+				if gotErr == nil || !strings.Contains(gotErr.Error(), tc.wantSub) {
+					t.Fatalf("buildLiveRESTClientOptions error = %v, want substring %q", gotErr, tc.wantSub)
+				}
+				for _, sec := range secrets {
+					if sec != "" && strings.Contains(gotErr.Error(), sec) {
+						t.Fatalf("error %q leaked secret %q", gotErr.Error(), sec)
+					}
+				}
+			})
 		}
 	})
 }

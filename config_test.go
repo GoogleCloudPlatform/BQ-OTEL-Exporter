@@ -362,6 +362,9 @@ func TestValidateRejects(t *testing.T) {
 		"inline gdch json without sts_audience": {func(c *Config) {
 			c.Credentials.JSON = configopaque.String(`{"type":"gdch_service_account","private_key":"secret-must-not-leak"}`)
 		}, "credentials.sts_audience must be set when using gdch_service_account credentials"},
+		"file gdch without sts_audience": {func(c *Config) {
+			c.Credentials.File = writeCredentialsFile(t, `{"type":"gdch_service_account","private_key":"secret-must-not-leak"}`)
+		}, "credentials.sts_audience must be set when using gdch_service_account credentials"},
 		"insecure without endpoint": {func(c *Config) { c.Endpoint.Insecure = true }, "endpoint.insecure requires endpoint.url"},
 		"no-auth without endpoint":  {func(c *Config) { c.Endpoint.WithoutAuthentication = true }, "requires endpoint.url"},
 		"no-auth with dataset creation": {func(c *Config) {

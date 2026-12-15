@@ -634,13 +634,13 @@ func TestCredentialsGDCHFileAndJSONParity(t *testing.T) {
 					cfg.Credentials.File = writeCredentialsFile(t, gdchJSON)
 				} else {
 					cfg.Credentials.JSON = configopaque.String(gdchJSON)
-					valErr := cfg.Validate()
-					if valErr == nil || !strings.Contains(valErr.Error(), "credentials.sts_audience") {
-						t.Fatalf("Config.Validate() error = %v, want error mentioning credentials.sts_audience", valErr)
-					}
-					if strings.Contains(valErr.Error(), keyPEM) {
-						t.Errorf("Config.Validate() error leaked private key PEM")
-					}
+				}
+				valErr := cfg.Validate()
+				if valErr == nil || !strings.Contains(valErr.Error(), "credentials.sts_audience") {
+					t.Fatalf("Config.Validate() error = %v, want error mentioning credentials.sts_audience", valErr)
+				}
+				if strings.Contains(valErr.Error(), keyPEM) || (cfg.Credentials.File != "" && strings.Contains(valErr.Error(), cfg.Credentials.File)) {
+					t.Errorf("Config.Validate() error leaked private key PEM or file path")
 				}
 				e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
 				_, err := e.writerClientOptions(context.Background())
@@ -1553,9 +1553,13 @@ func TestCredentialsEmbeddedUniverseDomainPropagationAndConflict(t *testing.T) {
 					} {
 						_, optErr := item.fn(context.Background())
 						if optErr == nil || !strings.Contains(optErr.Error(), "conflicts with configured universe_domain") ||
+							!strings.Contains(optErr.Error(), "omits universe_domain") ||
 							!strings.Contains(optErr.Error(), tc.wantSubstr) {
-							t.Fatalf("%sClientOptions() error = %v, want GDCH universe_domain conflict mentioning %q",
+							t.Fatalf("%sClientOptions() error = %v, want GDCH missing-universe_domain conflict mentioning %q",
 								item.name, optErr, tc.wantSubstr)
+						}
+						if strings.Contains(optErr.Error(), `credential universe_domain "googleapis.com"`) {
+							t.Errorf("%sClientOptions() error = %q, must report omitted universe_domain rather than claiming key declared googleapis.com", item.name, optErr)
 						}
 						if strings.Contains(optErr.Error(), gdchKeyPEM) {
 							t.Errorf("%sClientOptions() error leaked private key material", item.name)
@@ -1564,9 +1568,13 @@ func TestCredentialsEmbeddedUniverseDomainPropagationAndConflict(t *testing.T) {
 
 					err := e.start(context.Background(), nil)
 					if err == nil || !strings.Contains(err.Error(), "conflicts with configured universe_domain") ||
+						!strings.Contains(err.Error(), "omits universe_domain") ||
 						!strings.Contains(err.Error(), tc.wantSubstr) {
-						t.Fatalf("start() error = %v, want load-time GDCH universe_domain conflict mentioning %q",
+						t.Fatalf("start() error = %v, want load-time GDCH missing-universe_domain conflict mentioning %q",
 							err, tc.wantSubstr)
+					}
+					if strings.Contains(err.Error(), `credential universe_domain "googleapis.com"`) {
+						t.Errorf("start() error = %q, must report omitted universe_domain rather than claiming key declared googleapis.com", err)
 					}
 					if strings.Contains(err.Error(), gdchKeyPEM) {
 						t.Errorf("start() error leaked private key material")
@@ -1620,6 +1628,102 @@ func TestCredentialsEmbeddedUniverseDomainPropagationAndConflict(t *testing.T) {
 				got, ok := findUniverseDomainOption(opts)
 				if !ok || got != "googleapis.com" {
 					t.Errorf("writerClientOptions() universe_domain = (%q, %v), want canonical (\"googleapis.com\", true)", got, ok)
+				}
+			})
+
+			t.Run("matching_uppercase_env_only_normalizes_and_succeeds_first_request/"+source, func(t *testing.T) {
+				t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "GOOGLEAPIS.COM")
+				t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+
+				tokenSTS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"access_token":"gdch-upper-env-tok","token_type":"Bearer","expires_in":3600}`))
+				}))
+				t.Cleanup(tokenSTS.Close)
+				tokenCAPath := filepath.Join(t.TempDir(), "gdch-upper-ca.pem")
+				tokenCAPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tokenSTS.Certificate().Raw})
+				if err := os.WriteFile(tokenCAPath, tokenCAPEM, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				gdchLiveDefaultUD, _ := makeTestGDCHCredentials(t, tokenSTS.URL+"/token", tokenCAPath, "")
+
+				var gotAdminAuth atomic.Value
+				adminSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotAdminAuth.Store(r.Header.Get("Authorization"))
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"datasetReference":{"projectId":"my-gcp-project","datasetId":"otel_telemetry"},"location":"US"}`))
+				}))
+				t.Cleanup(adminSrv.Close)
+
+				cfg := validConfig()
+				cfg.Credentials.UniverseDomain = ""
+				cfg.Credentials.STSAudience = testSTSAudience
+				cfg.Endpoint.AdminURL = adminSrv.URL
+				configureCred(t, cfg, source, gdchLiveDefaultUD)
+
+				e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+				e.lifetimeCtx, e.lifetimeCancel = context.WithCancel(context.Background())
+				t.Cleanup(func() {
+					e.lifetimeCancel()
+					for i := len(e.authCleanup) - 1; i >= 0; i-- {
+						e.authCleanup[i]()
+					}
+				})
+
+				metaOpts, err := e.metadataClientOptions(context.Background())
+				if err != nil {
+					t.Fatalf("metadataClientOptions() error = %v", err)
+				}
+				got, ok := findUniverseDomainOption(metaOpts)
+				if !ok || got != "googleapis.com" {
+					t.Fatalf("metadataClientOptions() universe_domain = (%q, %v), want canonical (\"googleapis.com\", true)", got, ok)
+				}
+
+				admin, err := newDestinationAdmin(context.Background(), cfg.Project, cfg.Dataset, metaOpts...)
+				if err != nil {
+					t.Fatalf("newDestinationAdmin() error = %v", err)
+				}
+				t.Cleanup(func() { _ = admin.Close() })
+
+				if _, err := admin.DatasetMetadata(context.Background()); err != nil {
+					t.Fatalf("first DatasetMetadata() request failed under GOOGLE_CLOUD_UNIVERSE_DOMAIN=GOOGLEAPIS.COM: %v", err)
+				}
+				if authHdr, _ := gotAdminAuth.Load().(string); authHdr != "Bearer gdch-upper-env-tok" {
+					t.Errorf("Authorization header = %q, want %q", authHdr, "Bearer gdch-upper-env-tok")
+				}
+			})
+
+			t.Run("non_gdch_uppercase_googleapis_yaml_and_env_normalize_to_canonical/"+source, func(t *testing.T) {
+				authorizedUserNoUniverse := `{
+					"type": "authorized_user",
+					"client_id": "example-client-id",
+					"client_secret": "example-client-secret",
+					"refresh_token": "example-refresh-token"
+				}`
+				for _, tc := range []struct {
+					name string
+					yaml string
+					env  string
+				}{
+					{name: "uppercase_env_only", yaml: "", env: "GOOGLEAPIS.COM"},
+					{name: "uppercase_yaml", yaml: "GOOGLEAPIS.COM", env: ""},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.env)
+						cfg := validConfig()
+						cfg.Credentials.UniverseDomain = tc.yaml
+						configureCred(t, cfg, source, authorizedUserNoUniverse)
+
+						e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+						opts, err := e.writerClientOptions(context.Background())
+						if err != nil {
+							t.Fatalf("writerClientOptions() error = %v", err)
+						}
+						got, ok := findUniverseDomainOption(opts)
+						if !ok || got != "googleapis.com" {
+							t.Errorf("writerClientOptions() universe_domain = (%q, %v), want canonical (\"googleapis.com\", true)", got, ok)
+						}
+					})
 				}
 			})
 		}
@@ -2000,15 +2104,16 @@ func TestCredentialsGDCHEndToEndStartupAndOffload(t *testing.T) {
 			stsMu.Unlock()
 
 			adminMu.Lock()
-			if len(adminAuthHdrs) < 2 {
-				t.Fatalf("admin calls = %d, want at least 2 (dataset + table)", len(adminAuthHdrs))
+			gotAdminHdrs := slices.Clone(adminAuthHdrs)
+			adminMu.Unlock()
+			if len(gotAdminHdrs) < 2 {
+				t.Fatalf("admin calls = %d, want at least 2 (dataset + table)", len(gotAdminHdrs))
 			}
-			for i, hdr := range adminAuthHdrs {
+			for i, hdr := range gotAdminHdrs {
 				if hdr != "Bearer "+issuedToken {
 					t.Errorf("admin call[%d] Authorization = %q, want %q", i, hdr, "Bearer "+issuedToken)
 				}
 			}
-			adminMu.Unlock()
 
 			// Exercise the REAL offload store built during e.start().
 			if e.offloader == nil || e.offloader.Store() == nil {

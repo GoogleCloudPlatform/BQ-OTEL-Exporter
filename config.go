@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -221,8 +222,8 @@ type CredentialsConfig struct {
 	UniverseDomain string `mapstructure:"universe_domain"`
 	// STSAudience is the target Security Token Service audience sent when
 	// exchanging tokens for gdch_service_account credentials. Required when
-	// using gdch_service_account credentials; ignored for other credential
-	// types.
+	// using gdch_service_account credentials; unused by other credential
+	// types, though any non-empty value is still validated.
 	STSAudience string `mapstructure:"sts_audience"`
 }
 
@@ -899,13 +900,22 @@ func (cfg *Config) validateCredentials() []error {
 	if err := validateSTSAudience("credentials.sts_audience", c.STSAudience); err != nil {
 		errs = append(errs, err)
 	}
-	if c.JSON != "" && c.STSAudience == "" {
-		var header struct {
-			Type string `json:"type"`
+	if c.STSAudience == "" {
+		var raw []byte
+		switch {
+		case c.JSON != "":
+			raw = []byte(c.JSON)
+		case c.File != "":
+			raw, _ = os.ReadFile(c.File)
 		}
-		if json.Unmarshal([]byte(c.JSON), &header) == nil && google.CredentialsType(header.Type) == google.GDCHServiceAccount {
-			errs = append(errs, errors.New(
-				"credentials.sts_audience must be set when using gdch_service_account credentials"))
+		if len(raw) > 0 {
+			var header struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(raw, &header) == nil && google.CredentialsType(header.Type) == google.GDCHServiceAccount {
+				errs = append(errs, errors.New(
+					"credentials.sts_audience must be set when using gdch_service_account credentials"))
+			}
 		}
 	}
 	return errs

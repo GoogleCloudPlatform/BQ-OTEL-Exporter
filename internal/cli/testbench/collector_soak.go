@@ -20779,7 +20779,7 @@ func collectCollectorCredentialSecrets(creds bigqueryexporter.CredentialsConfig,
 			}
 			switch key {
 			case "type":
-				if v != "service_account" && v != "authorized_user" && v != "external_account" {
+				if v != "service_account" && v != "authorized_user" && v != "external_account" && v != "gdch_service_account" {
 					addLiteral(v)
 				}
 			case "token_uri":
@@ -20789,7 +20789,7 @@ func collectCollectorCredentialSecrets(creds bigqueryexporter.CredentialsConfig,
 			case "private_key", "private_key_id", "client_email", "client_id",
 				"client_secret", "refresh_token", "access_token", "id_token",
 				"audience", "subject_token_type", "service_account_impersonation_url",
-				"token":
+				"ca_cert_path", "service_identity_name", "token":
 				addLiteral(v)
 			default:
 				if forceSecret {
@@ -44494,6 +44494,7 @@ func preserveResolvedCollectorStringPath(pathDesc string) bool {
 		".credentials.impersonate_service_account",
 		".credentials.quota_project",
 		".credentials.universe_domain",
+		".credentials.sts_audience",
 		".endpoint.url",
 		".endpoint.admin_url",
 		".write.compression",
@@ -44668,7 +44669,7 @@ func decodeCollectorCredentialsMap(
 			continue
 		}
 		switch k {
-		case "file", "json", "impersonate_service_account", "quota_project", "universe_domain":
+		case "file", "json", "impersonate_service_account", "quota_project", "universe_domain", "sts_audience":
 			if _, ok := val.(string); !ok {
 				return fmt.Errorf("decoding collector exporter %q credentials config: %s.credentials.%s must be a string, got %T", exporterID, exporterPath, k, val)
 			}

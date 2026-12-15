@@ -12499,6 +12499,7 @@ func TestCollectorLiveCredentialsPreservationAndValidation(t *testing.T) {
 		t.Setenv("TEST_LIVE_CREDS_FILE", credsFile)
 		t.Setenv("TEST_LIVE_QUOTA_PROJECT", "quota-proj-expanded")
 		t.Setenv("TEST_LIVE_UNIVERSE_DOMAIN", "apis-tpclp.goog")
+		t.Setenv("TEST_LIVE_STS_AUDIENCE", "https://bigquery.apis-tpclp.goog")
 
 		const rawYAML = `
 receivers:
@@ -12514,6 +12515,7 @@ exporters:
       file: "${env:TEST_LIVE_CREDS_FILE}"
       quota_project: "${env:TEST_LIVE_QUOTA_PROJECT}"
       universe_domain: "${env:TEST_LIVE_UNIVERSE_DOMAIN}"
+      sts_audience: "${env:TEST_LIVE_STS_AUDIENCE}"
 service:
   pipelines:
     logs:
@@ -12533,6 +12535,9 @@ service:
 		}
 		if meta.effectiveCredentials.UniverseDomain != "apis-tpclp.goog" {
 			t.Fatalf("effectiveCredentials.UniverseDomain = %q, want %q", meta.effectiveCredentials.UniverseDomain, "apis-tpclp.goog")
+		}
+		if meta.effectiveCredentials.STSAudience != "https://bigquery.apis-tpclp.goog" {
+			t.Fatalf("effectiveCredentials.STSAudience = %q, want %q", meta.effectiveCredentials.STSAudience, "https://bigquery.apis-tpclp.goog")
 		}
 		if pfErr := validateCollectorPreflightConfig(cfg, "logs"); pfErr != nil {
 			t.Fatalf("validateCollectorPreflightConfig unexpected error: %v", pfErr)
@@ -12587,6 +12592,7 @@ service:
 		t.Setenv("TEST_LIVE_BOOL_SA", "false")
 		t.Setenv("TEST_LIVE_NUM_DELEGATE", "7890")
 		t.Setenv("TEST_LIVE_NUM_UNIVERSE", "42")
+		t.Setenv("TEST_LIVE_NUM_STS_AUDIENCE", "998877")
 
 		const rawYAML = `
 receivers:
@@ -12605,6 +12611,7 @@ exporters:
       impersonate_delegates:
         - "${env:TEST_LIVE_NUM_DELEGATE}"
       universe_domain: "${env:TEST_LIVE_NUM_UNIVERSE}"
+      sts_audience: "${env:TEST_LIVE_NUM_STS_AUDIENCE}"
 service:
   pipelines:
     logs:
@@ -12627,6 +12634,9 @@ service:
 		}
 		if meta.effectiveCredentials.UniverseDomain != "42" {
 			t.Fatalf("effectiveCredentials.UniverseDomain = %q, want %q", meta.effectiveCredentials.UniverseDomain, "42")
+		}
+		if meta.effectiveCredentials.STSAudience != "998877" {
+			t.Fatalf("effectiveCredentials.STSAudience = %q, want %q", meta.effectiveCredentials.STSAudience, "998877")
 		}
 		if len(meta.effectiveCredentials.ImpersonateDelegates) != 1 || meta.effectiveCredentials.ImpersonateDelegates[0] != "7890" {
 			t.Fatalf("effectiveCredentials.ImpersonateDelegates = %v, want [7890]", meta.effectiveCredentials.ImpersonateDelegates)
@@ -12690,6 +12700,77 @@ service:
 		}
 		if metaLogs.effectiveTable != "20261120" || metaLogs.effectiveLogsLogNameAttr != "9001" {
 			t.Fatalf("meta = (table=%q, log_name_attr=%q), want (20261120, 9001)", metaLogs.effectiveTable, metaLogs.effectiveLogsLogNameAttr)
+		}
+	})
+
+	t.Run("GDCHAndSTSAudiencePreflightAndNonStringRejected", func(t *testing.T) {
+		const gdchSecret = "GDCH_SECRET_KEY_MARKER_DO_NOT_LEAK"
+		const gdchJSON = `{"type":"gdch_service_account","private_key":"` + gdchSecret + `"}`
+		gdchFile := filepath.Join(t.TempDir(), "gdch-secret-file.json")
+		if err := os.WriteFile(gdchFile, []byte(gdchJSON), 0o600); err != nil {
+			t.Fatalf("write gdch file: %v", err)
+		}
+		t.Setenv("TEST_LIVE_GDCH_FILE", gdchFile)
+		t.Setenv("TEST_LIVE_GDCH_JSON", gdchJSON)
+		t.Setenv("TEST_LIVE_GDCH_AUD", "https://bigquery.gdch.example.invalid")
+
+		for _, tc := range []struct {
+			name     string
+			credYAML string
+		}{
+			{
+				name:     "file",
+				credYAML: "      file: \"${env:TEST_LIVE_GDCH_FILE}\"",
+			},
+			{
+				name:     "json",
+				credYAML: "      json: \"${env:TEST_LIVE_GDCH_JSON}\"",
+			},
+		} {
+			t.Run(tc.name+"_with_sts_audience", func(t *testing.T) {
+				rawYAML := "receivers:\n  otlp: {}\nexporters:\n  bigquery:\n    project: live-proj\n    dataset: live_ds\n    location: US\n    credentials:\n" + tc.credYAML + "\n      sts_audience: \"${env:TEST_LIVE_GDCH_AUD}\"\nservice:\n  pipelines:\n    logs:\n      receivers: [otlp]\n      exporters: [bigquery]\n"
+				cfg := makeLiveCfg(t, rawYAML)
+				meta, pfErr := validateCollectorPreflightConfigWithMeta(cfg, "logs")
+				if pfErr != nil {
+					t.Fatalf("validateCollectorPreflightConfigWithMeta unexpected error: %v", pfErr)
+				}
+				if meta.effectiveCredentials.STSAudience != "https://bigquery.gdch.example.invalid" {
+					t.Fatalf("effectiveCredentials.STSAudience = %q, want %q", meta.effectiveCredentials.STSAudience, "https://bigquery.gdch.example.invalid")
+				}
+			})
+
+			t.Run(tc.name+"_missing_sts_audience_fails_preflight", func(t *testing.T) {
+				rawYAML := "receivers:\n  otlp: {}\nexporters:\n  bigquery:\n    project: live-proj\n    dataset: live_ds\n    location: US\n    credentials:\n" + tc.credYAML + "\nservice:\n  pipelines:\n    logs:\n      receivers: [otlp]\n      exporters: [bigquery]\n"
+				cfg := makeLiveCfg(t, rawYAML)
+				pfErr := validateCollectorPreflightConfig(cfg, "logs")
+				if pfErr == nil || !strings.Contains(pfErr.Error(), "credentials.sts_audience") {
+					t.Fatalf("validateCollectorPreflightConfig error = %v, want error mentioning credentials.sts_audience", pfErr)
+				}
+				if strings.Contains(pfErr.Error(), gdchSecret) || strings.Contains(pfErr.Error(), gdchFile) {
+					t.Fatalf("validateCollectorPreflightConfig leaked GDCH secret or file path: %v", pfErr)
+				}
+			})
+		}
+
+		const nonStringYAML = `
+receivers:
+  otlp: {}
+exporters:
+  bigquery:
+    project: live-proj
+    dataset: live_ds
+    location: US
+    credentials:
+      sts_audience: 12345
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+		badCfg := makeLiveCfg(t, nonStringYAML)
+		if _, _, err := rewriteCollectorLoopbackConfig([]byte(nonStringYAML), badCfg, "logs", ep); err == nil || !strings.Contains(err.Error(), "credentials.sts_audience must be a string") {
+			t.Fatalf("rewriteCollectorLoopbackConfig(non-string sts_audience) error = %v, want string type error", err)
 		}
 	})
 

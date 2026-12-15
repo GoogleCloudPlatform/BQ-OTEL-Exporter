@@ -6,10 +6,14 @@ package testbench
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"maps"
@@ -29,6 +33,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/auth/credentials"
@@ -1544,6 +1549,7 @@ var liveRESTCredentialFileTypes = []google.CredentialsType{
 	google.ExternalAccount,
 	google.ExternalAccountAuthorizedUser,
 	google.ImpersonatedServiceAccount,
+	google.GDCHServiceAccount,
 }
 
 func credentialsEqual(a, b bigqueryexporter.CredentialsConfig) bool {
@@ -1552,7 +1558,170 @@ func credentialsEqual(a, b bigqueryexporter.CredentialsConfig) bool {
 		a.ImpersonateServiceAccount == b.ImpersonateServiceAccount &&
 		slices.Equal(a.ImpersonateDelegates, b.ImpersonateDelegates) &&
 		a.QuotaProject == b.QuotaProject &&
-		a.UniverseDomain == b.UniverseDomain
+		a.UniverseDomain == b.UniverseDomain &&
+		a.STSAudience == b.STSAudience
+}
+
+func validateLiveRESTSTSAudience(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if raw != strings.TrimSpace(raw) {
+		return errors.New("invalid credentials.sts_audience: must not contain leading or trailing whitespace")
+	}
+	for _, r := range raw {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return errors.New("invalid credentials.sts_audience: must not contain whitespace or control characters")
+		}
+	}
+	return nil
+}
+
+func validateLiveRESTUniverseDomain(field, raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if raw != strings.TrimSpace(raw) || strings.HasPrefix(raw, ".") || strings.HasSuffix(raw, ".") || strings.Contains(raw, "..") {
+		return "", fmt.Errorf("invalid %s", field)
+	}
+	for _, r := range raw {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r == '/' || r == '?' || r == '#' || r == ':' || r == '@' || r == '\\' {
+			return "", fmt.Errorf("invalid %s", field)
+		}
+	}
+	return raw, nil
+}
+
+func resolveLiveRESTUniverseDomain(cfgUniverse, jsonUniverse string) (effective, envU string, err error) {
+	const defaultUniverse = "googleapis.com"
+	cfgU, err := validateLiveRESTUniverseDomain("credentials.universe_domain", cfgUniverse)
+	if err != nil {
+		return "", "", err
+	}
+	jsonU, err := validateLiveRESTUniverseDomain("embedded universe_domain", jsonUniverse)
+	if err != nil {
+		return "", "", err
+	}
+	envU, err = validateLiveRESTUniverseDomain("GOOGLE_CLOUD_UNIVERSE_DOMAIN", os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN"))
+	if err != nil {
+		return "", "", err
+	}
+	if jsonU != "" {
+		if cfgU != "" && !strings.EqualFold(cfgU, jsonU) {
+			return "", "", errors.New("credentials.universe_domain conflicts with embedded universe_domain")
+		}
+		if envU != "" && !strings.EqualFold(envU, jsonU) {
+			return "", "", errors.New("GOOGLE_CLOUD_UNIVERSE_DOMAIN conflicts with embedded universe_domain")
+		}
+		return jsonU, envU, nil
+	}
+	if cfgU != "" {
+		if strings.EqualFold(cfgU, defaultUniverse) {
+			return defaultUniverse, envU, nil
+		}
+		return cfgU, envU, nil
+	}
+	if envU != "" {
+		if strings.EqualFold(envU, defaultUniverse) && envU != defaultUniverse {
+			return defaultUniverse, envU, nil
+		}
+		return "", envU, nil
+	}
+	return "", "", nil
+}
+
+func validateLiveRESTGDCHPayload(rawJSON []byte) error {
+	var payload struct {
+		PrivateKey string `json:"private_key"`
+		TokenURI   string `json:"token_uri"`
+		CACertPath string `json:"ca_cert_path"`
+	}
+	if err := json.Unmarshal(rawJSON, &payload); err != nil {
+		return errors.New("invalid gdch_service_account JSON")
+	}
+	if strings.TrimSpace(payload.PrivateKey) == "" {
+		return errors.New("empty gdch_service_account private_key")
+	}
+	keyBytes := []byte(payload.PrivateKey)
+	if block, _ := pem.Decode(keyBytes); block != nil {
+		keyBytes = block.Bytes
+	}
+	var parsed any
+	if k, err := x509.ParsePKCS8PrivateKey(keyBytes); err == nil {
+		parsed = k
+	} else if k, err := x509.ParseECPrivateKey(keyBytes); err == nil {
+		parsed = k
+	} else {
+		return errors.New("invalid gdch_service_account private_key")
+	}
+	ecKey, ok := parsed.(*ecdsa.PrivateKey)
+	if !ok || ecKey.Curve != elliptic.P256() {
+		return errors.New("gdch_service_account private_key must use ECDSA P-256")
+	}
+	if payload.TokenURI == "" || payload.TokenURI != strings.TrimSpace(payload.TokenURI) {
+		return errors.New("invalid gdch_service_account token_uri")
+	}
+	for _, r := range payload.TokenURI {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return errors.New("invalid gdch_service_account token_uri")
+		}
+	}
+	u, err := url.Parse(payload.TokenURI)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.Hostname() == "" {
+		return errors.New("invalid gdch_service_account token_uri")
+	}
+	if strings.TrimSpace(payload.CACertPath) == "" {
+		return errors.New("empty gdch_service_account ca_cert_path")
+	}
+	pemBytes, err := os.ReadFile(payload.CACertPath)
+	if err != nil {
+		return errors.New("unreadable gdch_service_account ca_cert_path")
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return errors.New("invalid gdch_service_account ca_cert_path")
+	}
+	return nil
+}
+
+func loadLiveRESTGDCHCredentials(
+	ctx context.Context,
+	source string,
+	rawJSON []byte,
+	scopes []string,
+	effectiveUniverse string,
+	envUniverse string,
+	stsAudience string,
+) (*auth.Credentials, func(), string, error) {
+	if stsAudience == "" {
+		return nil, nil, "", fmt.Errorf("loading %s: credentials.sts_audience must be set when using gdch_service_account credentials", source)
+	}
+	if err := validateLiveRESTGDCHPayload(rawJSON); err != nil {
+		return nil, nil, "", fmt.Errorf("loading %s: invalid or rejected credentials", source)
+	}
+	creds, closeAuth, err := googlehttp.Credentials(credentials.DetectOptions{
+		Scopes:           scopes,
+		UseSelfSignedJWT: true,
+		UniverseDomain:   effectiveUniverse,
+		STSAudience:      stsAudience,
+	}, rawJSON)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("loading %s: invalid or rejected credentials", source)
+	}
+	credUD, udErr := creds.UniverseDomain(ctx)
+	if udErr != nil {
+		closeAuth()
+		return nil, nil, "", fmt.Errorf("loading %s: invalid or rejected credentials", source)
+	}
+	if (effectiveUniverse != "" && !strings.EqualFold(credUD, effectiveUniverse)) ||
+		(envUniverse != "" && !strings.EqualFold(credUD, envUniverse)) {
+		closeAuth()
+		return nil, nil, "", fmt.Errorf("loading %s: universe_domain conflict", source)
+	}
+	if effectiveUniverse != "" || (envUniverse != "" && envUniverse != credUD) {
+		effectiveUniverse = credUD
+	}
+	return creds, closeAuth, effectiveUniverse, nil
 }
 
 func sanitizePathErrorReason(err error) error {
@@ -1615,6 +1784,7 @@ func buildLiveRESTClientOptionsWithAuth(
 		}
 	})
 
+	effectiveUniverse := credsCfg.UniverseDomain
 	if withoutAuth {
 		opts = append(opts, option.WithoutAuthentication())
 	} else {
@@ -1630,12 +1800,21 @@ func buildLiveRESTClientOptionsWithAuth(
 		if len(credsCfg.ImpersonateDelegates) > 0 && credsCfg.ImpersonateServiceAccount == "" {
 			return nil, func() {}, errors.New("credentials.impersonate_delegates requires credentials.impersonate_service_account")
 		}
+		if err := validateLiveRESTSTSAudience(credsCfg.STSAudience); err != nil {
+			return nil, func() {}, err
+		}
+		resolvedBaseUniverse, envUniverse, err := resolveLiveRESTUniverseDomain(credsCfg.UniverseDomain, "")
+		if err != nil {
+			return nil, func() {}, err
+		}
+		effectiveUniverse = resolvedBaseUniverse
 
 		switch {
 		case credsCfg.JSON != "":
 			rawJSON := []byte(credsCfg.JSON)
 			var header struct {
-				Type string `json:"type"`
+				Type           string `json:"type"`
+				UniverseDomain string `json:"universe_domain"`
 			}
 			if err := json.Unmarshal(rawJSON, &header); err != nil {
 				cleanupFn()
@@ -1650,9 +1829,28 @@ func buildLiveRESTClientOptionsWithAuth(
 				cleanupFn()
 				return nil, func() {}, errors.New("loading credentials.json: unsupported credentials type")
 			}
+			effectiveUniverse, envUniverse, err = resolveLiveRESTUniverseDomain(credsCfg.UniverseDomain, header.UniverseDomain)
+			if err != nil {
+				cleanupFn()
+				return nil, func() {}, fmt.Errorf("loading credentials.json: %w", err)
+			}
+			if credType == google.GDCHServiceAccount {
+				creds, closeAuth, gdchUniverse, gdchErr := loadLiveRESTGDCHCredentials(
+					ctx, "credentials.json", rawJSON, scopes,
+					effectiveUniverse, envUniverse, credsCfg.STSAudience,
+				)
+				if gdchErr != nil {
+					cleanupFn()
+					return nil, func() {}, gdchErr
+				}
+				effectiveUniverse = gdchUniverse
+				cleanups = append(cleanups, closeAuth)
+				opts = append(opts, option.WithAuthCredentials(creds), option.WithScopes(scopes...))
+				break
+			}
 			if _, err := google.CredentialsFromJSONWithTypeAndParams(ctx, rawJSON, credType, google.CredentialsParams{
 				Scopes:         scopes,
-				UniverseDomain: credsCfg.UniverseDomain,
+				UniverseDomain: effectiveUniverse,
 			}); err != nil {
 				cleanupFn()
 				return nil, func() {}, errors.New("loading credentials.json: invalid or rejected credentials")
@@ -1660,7 +1858,8 @@ func buildLiveRESTClientOptionsWithAuth(
 			creds, closeAuth, err := googlehttp.Credentials(credentials.DetectOptions{
 				Scopes:           scopes,
 				UseSelfSignedJWT: true,
-				UniverseDomain:   credsCfg.UniverseDomain,
+				UniverseDomain:   effectiveUniverse,
+				STSAudience:      credsCfg.STSAudience,
 			}, rawJSON)
 			if err != nil {
 				cleanupFn()
@@ -1679,7 +1878,8 @@ func buildLiveRESTClientOptionsWithAuth(
 				return nil, func() {}, errors.New("reading credentials.file: failed to read file")
 			}
 			var declared struct {
-				Type string `json:"type"`
+				Type           string `json:"type"`
+				UniverseDomain string `json:"universe_domain"`
 			}
 			if err := json.Unmarshal(data, &declared); err != nil {
 				cleanupFn()
@@ -1690,14 +1890,37 @@ func buildLiveRESTClientOptionsWithAuth(
 				cleanupFn()
 				return nil, func() {}, errors.New("loading credentials.file: unsupported credentials type")
 			}
-			if _, err := google.CredentialsFromJSONWithType(ctx, data, credType, scopes...); err != nil {
+			effectiveUniverse, envUniverse, err = resolveLiveRESTUniverseDomain(credsCfg.UniverseDomain, declared.UniverseDomain)
+			if err != nil {
+				cleanupFn()
+				return nil, func() {}, fmt.Errorf("loading credentials.file: %w", err)
+			}
+			if credType == google.GDCHServiceAccount {
+				creds, closeAuth, gdchUniverse, gdchErr := loadLiveRESTGDCHCredentials(
+					ctx, "credentials.file", data, scopes,
+					effectiveUniverse, envUniverse, credsCfg.STSAudience,
+				)
+				if gdchErr != nil {
+					cleanupFn()
+					return nil, func() {}, gdchErr
+				}
+				effectiveUniverse = gdchUniverse
+				cleanups = append(cleanups, closeAuth)
+				opts = append(opts, option.WithAuthCredentials(creds), option.WithScopes(scopes...))
+				break
+			}
+			if _, err := google.CredentialsFromJSONWithTypeAndParams(ctx, data, credType, google.CredentialsParams{
+				Scopes:         scopes,
+				UniverseDomain: effectiveUniverse,
+			}); err != nil {
 				cleanupFn()
 				return nil, func() {}, errors.New("loading credentials.file: invalid or rejected credentials")
 			}
 			creds, closeAuth, err := googlehttp.Credentials(credentials.DetectOptions{
 				Scopes:           scopes,
 				UseSelfSignedJWT: true,
-				UniverseDomain:   credsCfg.UniverseDomain,
+				UniverseDomain:   effectiveUniverse,
+				STSAudience:      credsCfg.STSAudience,
 			}, data)
 			if err != nil {
 				cleanupFn()
@@ -1711,7 +1934,8 @@ func buildLiveRESTClientOptionsWithAuth(
 			srcCreds, closeAuth, err := googlehttp.Credentials(credentials.DetectOptions{
 				Scopes:           srcScopes,
 				UseSelfSignedJWT: true,
-				UniverseDomain:   credsCfg.UniverseDomain,
+				UniverseDomain:   effectiveUniverse,
+				STSAudience:      credsCfg.STSAudience,
 			}, nil)
 			if err != nil {
 				cleanupFn()
@@ -1719,8 +1943,8 @@ func buildLiveRESTClientOptionsWithAuth(
 			}
 			cleanups = append(cleanups, closeAuth)
 			srcOpts := []option.ClientOption{option.WithAuthCredentials(srcCreds)}
-			if credsCfg.UniverseDomain != "" {
-				srcOpts = append(srcOpts, option.WithUniverseDomain(credsCfg.UniverseDomain))
+			if effectiveUniverse != "" {
+				srcOpts = append(srcOpts, option.WithUniverseDomain(effectiveUniverse))
 			}
 			srcClient, _, closeSrcClient, err := googlehttp.NewClient(ctx, srcScopes, srcOpts...)
 			if err != nil {
@@ -1739,14 +1963,30 @@ func buildLiveRESTClientOptionsWithAuth(
 				scopes,
 			)
 			opts = append(opts, option.WithAuthCredentials(impCreds), option.WithScopes(scopes...))
+
+		default:
+			if credsCfg.STSAudience != "" {
+				creds, closeAuth, err := googlehttp.Credentials(credentials.DetectOptions{
+					Scopes:           scopes,
+					UseSelfSignedJWT: true,
+					UniverseDomain:   effectiveUniverse,
+					STSAudience:      credsCfg.STSAudience,
+				}, nil)
+				if err != nil {
+					cleanupFn()
+					return nil, func() {}, errors.New("loading ambient credentials: invalid or rejected credentials")
+				}
+				cleanups = append(cleanups, closeAuth)
+				opts = append(opts, option.WithAuthCredentials(creds), option.WithScopes(scopes...))
+			}
 		}
 	}
 
 	if credsCfg.QuotaProject != "" {
 		opts = append(opts, option.WithQuotaProject(credsCfg.QuotaProject))
 	}
-	if credsCfg.UniverseDomain != "" {
-		opts = append(opts, option.WithUniverseDomain(credsCfg.UniverseDomain))
+	if effectiveUniverse != "" {
+		opts = append(opts, option.WithUniverseDomain(effectiveUniverse))
 	}
 	if adminURL != "" {
 		opts = append(opts, option.WithEndpoint(adminURL))

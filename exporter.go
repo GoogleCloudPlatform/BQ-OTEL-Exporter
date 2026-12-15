@@ -352,6 +352,8 @@ func validateSTSAudience(field, raw string) error {
 	return nil
 }
 
+const defaultGoogleUniverseDomain = "googleapis.com"
+
 // resolveCredentialsUniverseDomain combines optional YAML
 // credentials.universe_domain and ambient GOOGLE_CLOUD_UNIVERSE_DOMAIN targets
 // with an optional universe_domain field embedded in credential JSON or a
@@ -361,9 +363,16 @@ func validateSTSAudience(field, raw string) error {
 // GOOGLE_CLOUD_UNIVERSE_DOMAIN. When an embedded value matches, it returns jsonU
 // verbatim so case-sensitive ValidateUniverseDomain checks in
 // cloud.google.com/go/auth match credential types that preserve f.UniverseDomain
-// verbatim. When YAML is unset, GOOGLE_CLOUD_UNIVERSE_DOMAIN is set, and the
-// credential omits universe_domain, effective is left empty so google.golang.org/api
-// preserves GOOGLE_CLOUD_UNIVERSE_DOMAIN fail-closed validation.
+// verbatim. When the credential omits universe_domain, an explicit YAML
+// credentials.universe_domain takes precedence over GOOGLE_CLOUD_UNIVERSE_DOMAIN
+// for non-GDCH credentials (while gdch_service_account also checks its resolved
+// default against GOOGLE_CLOUD_UNIVERSE_DOMAIN), and mixed-case "GOOGLEAPIS.COM"
+// in YAML or GOOGLE_CLOUD_UNIVERSE_DOMAIN is normalized to canonical
+// "googleapis.com" so case-sensitive runtime checks succeed. When YAML is unset,
+// GOOGLE_CLOUD_UNIVERSE_DOMAIN is set to a non-default universe (or canonical
+// "googleapis.com"), and the credential omits universe_domain, effective is left
+// empty so google.golang.org/api preserves GOOGLE_CLOUD_UNIVERSE_DOMAIN
+// fail-closed validation.
 func resolveCredentialsUniverseDomain(cfgUniverse, jsonUniverse string) (effective, envU string, err error) {
 	cfgU, err := validateUniverseDomain("credentials.universe_domain", cfgUniverse)
 	if err != nil {
@@ -393,9 +402,15 @@ func resolveCredentialsUniverseDomain(cfgUniverse, jsonUniverse string) (effecti
 		return jsonU, envU, nil
 	}
 	if cfgU != "" {
+		if strings.EqualFold(cfgU, defaultGoogleUniverseDomain) {
+			return defaultGoogleUniverseDomain, envU, nil
+		}
 		return cfgU, envU, nil
 	}
 	if envU != "" {
+		if strings.EqualFold(envU, defaultGoogleUniverseDomain) && envU != defaultGoogleUniverseDomain {
+			return defaultGoogleUniverseDomain, envU, nil
+		}
 		return "", envU, nil
 	}
 	return "", "", nil
@@ -612,13 +627,19 @@ func validateAndLoadCredentialsJSON(
 			{"GOOGLE_CLOUD_UNIVERSE_DOMAIN", envUniverse},
 		} {
 			if target.value != "" && !strings.EqualFold(credUD, target.value) {
+				if strings.TrimSpace(header.UniverseDomain) == "" {
+					return validatedCredentials{}, fmt.Errorf(
+						"gdch_service_account credential omits universe_domain (defaulting to %q) and conflicts with configured universe_domain %q (%s)",
+						credUD, target.value, target.label,
+					)
+				}
 				return validatedCredentials{}, fmt.Errorf(
 					"gdch_service_account credential universe_domain %q conflicts with configured universe_domain %q (%s)",
 					credUD, target.value, target.label,
 				)
 			}
 		}
-		if effectiveUniverse != "" {
+		if effectiveUniverse != "" || (envUniverse != "" && envUniverse != credUD) {
 			effectiveUniverse = credUD
 		}
 		return validatedCredentials{
@@ -646,7 +667,7 @@ func (e *signalExporter) authenticationOptions(
 ) ([]option.ClientOption, error) {
 	var opts []option.ClientOption
 	var rawJSON []byte
-	effectiveUniverse, err := validateUniverseDomain("credentials.universe_domain", e.cfg.Credentials.UniverseDomain)
+	effectiveUniverse, _, err := resolveCredentialsUniverseDomain(e.cfg.Credentials.UniverseDomain, "")
 	if err != nil {
 		return nil, err
 	}
