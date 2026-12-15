@@ -43,11 +43,14 @@ type fakeDestinationAdmin struct {
 	datasetMetadataErr error
 	tableMetadata      *bq.TableMetadata
 	tableMetadataErr   error
+	routineMetadata    *bq.RoutineMetadata
+	routineMetadataErr error
 	createDatasetErr   error
 	createTableErr     error
 	createViewErr      error
 	updateTableErr     error
 	runDDLErr          error
+	runDDLFunc         func(context.Context, string) error
 	closeErr           error
 	blockDatasetRead   bool
 	// tableMetadataByID answers reads of the listed IDs ahead of, and
@@ -57,6 +60,12 @@ type fakeDestinationAdmin struct {
 	// next response in order, repeating the last one once it is the only one
 	// left. It is consulted ahead of tableMetadataByID.
 	tableSequenceByID map[string][]fakeTableMetadataResponse
+	// routineMetadataByID answers routine metadata reads ahead of
+	// routineMetadata/routineMetadataErr.
+	routineMetadataByID map[string]fakeRoutineMetadataResponse
+	// routineSequenceByID answers successive routine reads in order,
+	// repeating the last entry once exhausted.
+	routineSequenceByID map[string][]fakeRoutineMetadataResponse
 	// createErrByID overrides the creation result for the listed IDs.
 	createErrByID map[string]error
 	// updateErrByID overrides the update result for the listed IDs.
@@ -78,10 +87,16 @@ type fakeDestinationAdmin struct {
 	tableResponses    []fakeTableMetadataResponse
 	tableReads        int
 	tableReadIDs      []string
+	routineReadIDs    []string
 }
 
 type fakeTableMetadataResponse struct {
 	metadata *bq.TableMetadata
+	err      error
+}
+
+type fakeRoutineMetadataResponse struct {
+	metadata *bq.RoutineMetadata
 	err      error
 }
 
@@ -196,11 +211,32 @@ func (f *fakeDestinationAdmin) UpdateTable(ctx context.Context, id string, md bq
 	return f.updateTableErr
 }
 
+func (f *fakeDestinationAdmin) RoutineMetadata(ctx context.Context, id string) (*bq.RoutineMetadata, error) {
+	if err := f.waitCall(ctx, ""); err != nil {
+		return nil, err
+	}
+	f.routineReadIDs = append(f.routineReadIDs, id)
+	if sequence := f.routineSequenceByID[id]; len(sequence) > 0 {
+		response := sequence[0]
+		if len(sequence) > 1 {
+			f.routineSequenceByID[id] = sequence[1:]
+		}
+		return response.metadata, response.err
+	}
+	if response, ok := f.routineMetadataByID[id]; ok {
+		return response.metadata, response.err
+	}
+	return f.routineMetadata, f.routineMetadataErr
+}
+
 func (f *fakeDestinationAdmin) RunDDL(ctx context.Context, sql string) error {
 	if err := f.waitCall(ctx, ""); err != nil {
 		return err
 	}
 	f.ranDDLs = append(f.ranDDLs, sql)
+	if f.runDDLFunc != nil {
+		return f.runDDLFunc(ctx, sql)
+	}
 	return f.runDDLErr
 }
 
@@ -4159,6 +4195,7 @@ func TestPrepareDestinationContractV1CandidateLabelsAndAdmission(t *testing.T) {
 				},
 			}
 			e := newTestSignalExporter(cfg, cfg.Logs.Table, schema.LogsTableSchema())
+			e.tvfRetryDelay = func(int) time.Duration { return 0 }
 			err := e.prepareDestination(context.Background(), admin)
 			if err == nil || !strings.Contains(err.Error(), "incompatible with writer") {
 				t.Fatalf("err = %v, want incompatible with writer error", err)
@@ -4172,6 +4209,15 @@ func TestPrepareDestinationContractV1CandidateLabelsAndAdmission(t *testing.T) {
 
 func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 	wantDDLs := schema.CompanionTVFDDLs("my-project", "otel", defaultSpansTable, defaultLogsTable)
+	countReads := func(ids []string, target string) int {
+		n := 0
+		for _, id := range ids {
+			if id == target {
+				n++
+			}
+		}
+		return n
+	}
 
 	t.Run("disabled by default runs no TVF DDL", func(t *testing.T) {
 		cfg := validConfig()
@@ -4181,7 +4227,8 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 			t.Fatal("AutoCreate.CompanionTVFs should default to false")
 		}
 		admin := &fakeDestinationAdmin{
-			datasetMetadata: &bq.DatasetMetadata{},
+			datasetMetadata:  &bq.DatasetMetadata{},
+			tableMetadataErr: notFound(),
 			tableMetadataByID: map[string]fakeTableMetadataResponse{
 				defaultSpansTable:              {err: notFound()},
 				defaultLogsTable + "_dedup":    {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
@@ -4208,7 +4255,8 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 		}
 
 		admin := &fakeDestinationAdmin{
-			datasetMetadata: &bq.DatasetMetadata{},
+			datasetMetadata:  &bq.DatasetMetadata{},
+			tableMetadataErr: notFound(),
 			tableMetadataByID: map[string]fakeTableMetadataResponse{
 				defaultSpansTable:              {err: notFound()},
 				defaultLogsTable + "_dedup":    {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
@@ -4227,6 +4275,18 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 		} {
 			if _, created := admin.createdTables[skippedView]; created {
 				t.Errorf("unprunable view %s should stay skipped when require_partition_filter is true", skippedView)
+			}
+		}
+		// Views created by createCompanionViews must not be re-probed by createCompanionTVFs,
+		// and peer *_dedup views must be probed only once across both phases.
+		for _, ensuredView := range []string{schema.GenAISpansViewName, schema.GenAIMetricsViewName} {
+			if got := countReads(admin.tableReadIDs, ensuredView); got != 0 {
+				t.Errorf("TableMetadata(%q) called %d times, want 0 (ensured view should be reused)", ensuredView, got)
+			}
+		}
+		for _, peerDedup := range []string{defaultLogsTable + "_dedup", defaultMetricsTable + "_dedup"} {
+			if got := countReads(admin.tableReadIDs, peerDedup); got != 1 {
+				t.Errorf("TableMetadata(%q) called %d times, want 1 (peer dedup probe should be reused)", peerDedup, got)
 			}
 		}
 		wantOrder := []string{
@@ -4262,6 +4322,9 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 		if !equalStrings(admin.ranDDLs, want) {
 			t.Fatalf("ranDDLs = %v, want only trajectory TVF", admin.ranDDLs)
 		}
+		if got := countReads(admin.tableReadIDs, defaultLogsTable+"_dedup"); got != 1 {
+			t.Errorf("TableMetadata(%q) called %d times, want 1 (missing peer dedup probe should be reused)", defaultLogsTable+"_dedup", got)
+		}
 		if logs.FilterMessage("prerequisite view does not exist; skipping companion TVF until a later start").Len() != 2 {
 			t.Fatalf("expected 2 info logs for skipped peer TVFs, got %+v", logs.All())
 		}
@@ -4283,7 +4346,8 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 
 		// Peer present: creates tvf_gen_ai_logs even with companion_views=false.
 		adminPresent := &fakeDestinationAdmin{
-			datasetMetadata: &bq.DatasetMetadata{},
+			datasetMetadata:  &bq.DatasetMetadata{},
+			tableMetadataErr: notFound(),
 			tableMetadataByID: map[string]fakeTableMetadataResponse{
 				defaultLogsTable:             {err: notFound()},
 				defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
@@ -4296,6 +4360,59 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 		if !equalStrings(adminPresent.ranDDLs, want) {
 			t.Fatalf("ranDDLs = %v, want %v", adminPresent.ranDDLs, want)
 		}
+
+		// With both companion_views and companion_tvfs enabled, spans dedup view is probed once.
+		cfgBoth := validConfig()
+		cfgBoth.AutoCreate.Tables = true
+		cfgBoth.AutoCreate.CompanionViews = true
+		cfgBoth.AutoCreate.CompanionTVFs = true
+		cfgBoth.Traces.RequirePartitionFilter = true
+		eBoth := newTestSignalExporter(cfgBoth, cfgBoth.Logs.Table, schema.LogsTableSchema())
+
+		adminBothPresent := &fakeDestinationAdmin{
+			datasetMetadata:  &bq.DatasetMetadata{},
+			tableMetadataErr: notFound(),
+			tableMetadataByID: map[string]fakeTableMetadataResponse{
+				defaultLogsTable:             {err: notFound()},
+				defaultSpansTable:            {metadata: &bq.TableMetadata{RequirePartitionFilter: true}},
+				defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+			},
+		}
+		if err := eBoth.prepareDestination(context.Background(), adminBothPresent); err != nil {
+			t.Fatalf("prepareDestination (both present) failed: %v", err)
+		}
+		if !equalStrings(adminBothPresent.ranDDLs, want) {
+			t.Fatalf("ranDDLs = %v, want %v", adminBothPresent.ranDDLs, want)
+		}
+		if got := countReads(adminBothPresent.tableReadIDs, defaultSpansTable+"_dedup"); got != 1 {
+			t.Errorf("TableMetadata(%q) called %d times, want 1", defaultSpansTable+"_dedup", got)
+		}
+
+		core, logs := observer.New(zap.WarnLevel)
+		eBothWarn := newSignalExporter(
+			component.TelemetrySettings{Logger: zap.New(core)},
+			cfgBoth, cfgBoth.Logs.Table, schema.LogsTableSchema(),
+		)
+		adminBothUnreadable := &fakeDestinationAdmin{
+			datasetMetadata:  &bq.DatasetMetadata{},
+			tableMetadataErr: notFound(),
+			tableMetadataByID: map[string]fakeTableMetadataResponse{
+				defaultLogsTable:             {err: notFound()},
+				defaultSpansTable + "_dedup": {err: forbidden()},
+			},
+		}
+		if err := eBothWarn.prepareDestination(context.Background(), adminBothUnreadable); err != nil {
+			t.Fatalf("prepareDestination (both unreadable peer) failed: %v", err)
+		}
+		if len(adminBothUnreadable.ranDDLs) != 0 {
+			t.Fatalf("ranDDLs = %v, want none when peer spans dedup is unreadable", adminBothUnreadable.ranDDLs)
+		}
+		if got := countReads(adminBothUnreadable.tableReadIDs, defaultSpansTable+"_dedup"); got != 1 {
+			t.Errorf("TableMetadata(%q) called %d times, want 1", defaultSpansTable+"_dedup", got)
+		}
+		if logs.FilterMessage("prerequisite view metadata is unreadable; skipping companion TVF").Len() != 1 {
+			t.Fatalf("expected 1 warn log for unreadable peer TVF prerequisite, got %+v", logs.All())
+		}
 	})
 
 	t.Run("metrics exporter creates tvf_gen_ai_metric_exemplars when prerequisites exist", func(t *testing.T) {
@@ -4305,7 +4422,7 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 		cfg.AutoCreate.CompanionTVFs = true
 		cfg.Traces.RequirePartitionFilter = true
 
-		// Without spans dedup view, TVF is skipped.
+		// Without spans dedup view, TVF is skipped and peer dedup is probed once.
 		adminNoSpans := &fakeDestinationAdmin{datasetMetadata: &bq.DatasetMetadata{}, tableMetadataErr: notFound()}
 		e := newTestSignalExporter(cfg, cfg.Metrics.Table, schema.MetricsTableSchema())
 		if err := e.prepareDestination(context.Background(), adminNoSpans); err != nil {
@@ -4314,10 +4431,15 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 		if len(adminNoSpans.ranDDLs) != 0 {
 			t.Fatalf("ranDDLs = %v, want none while spans dedup view is absent", adminNoSpans.ranDDLs)
 		}
+		if got := countReads(adminNoSpans.tableReadIDs, defaultSpansTable+"_dedup"); got != 1 {
+			t.Errorf("TableMetadata(%q) called %d times, want 1", defaultSpansTable+"_dedup", got)
+		}
 
-		// With spans dedup view present (and v_gen_ai_metrics ensured by companion_views), TVF is created.
+		// With spans dedup view present (and v_gen_ai_metrics ensured by companion_views), TVF is created
+		// without re-reading v_gen_ai_metrics or probing otel_spans_dedup a second time.
 		adminReady := &fakeDestinationAdmin{
-			datasetMetadata: &bq.DatasetMetadata{},
+			datasetMetadata:  &bq.DatasetMetadata{},
+			tableMetadataErr: notFound(),
 			tableMetadataByID: map[string]fakeTableMetadataResponse{
 				defaultMetricsTable:          {err: notFound()},
 				defaultSpansTable:            {metadata: &bq.TableMetadata{RequirePartitionFilter: true}},
@@ -4331,6 +4453,12 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 		if !equalStrings(adminReady.ranDDLs, want) {
 			t.Fatalf("ranDDLs = %v, want %v", adminReady.ranDDLs, want)
 		}
+		if got := countReads(adminReady.tableReadIDs, schema.GenAIMetricsViewName); got != 0 {
+			t.Errorf("TableMetadata(%q) called %d times, want 0 (ensured view should be reused)", schema.GenAIMetricsViewName, got)
+		}
+		if got := countReads(adminReady.tableReadIDs, defaultSpansTable+"_dedup"); got != 1 {
+			t.Errorf("TableMetadata(%q) called %d times, want 1 (peer dedup probe should be reused)", defaultSpansTable+"_dedup", got)
+		}
 
 		// With companion_views=false, v_gen_ai_metrics is probed: absent skips, externally present creates.
 		cfgNoViews := validConfig()
@@ -4339,7 +4467,8 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 		eNoViews := newTestSignalExporter(cfgNoViews, cfgNoViews.Metrics.Table, schema.MetricsTableSchema())
 
 		adminMissingMetricsView := &fakeDestinationAdmin{
-			datasetMetadata: &bq.DatasetMetadata{},
+			datasetMetadata:  &bq.DatasetMetadata{},
+			tableMetadataErr: notFound(),
 			tableMetadataByID: map[string]fakeTableMetadataResponse{
 				defaultMetricsTable:          {err: notFound()},
 				schema.GenAIMetricsViewName:  {err: notFound()},
@@ -4354,7 +4483,8 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 		}
 
 		adminExternalMetricsView := &fakeDestinationAdmin{
-			datasetMetadata: &bq.DatasetMetadata{},
+			datasetMetadata:  &bq.DatasetMetadata{},
+			tableMetadataErr: notFound(),
 			tableMetadataByID: map[string]fakeTableMetadataResponse{
 				defaultMetricsTable:          {err: notFound()},
 				schema.GenAIMetricsViewName:  {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
@@ -4369,6 +4499,264 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 		}
 	})
 
+	t.Run("preserved unreadable prerequisite view warns and skips TVF matching companion_views=false", func(t *testing.T) {
+		t.Run("traces unreadable v_gen_ai_spans", func(t *testing.T) {
+			cfg := validConfig()
+			cfg.AutoCreate.Tables = true
+			cfg.AutoCreate.CompanionViews = true
+			cfg.AutoCreate.CompanionTVFs = true
+			cfg.Traces.RequirePartitionFilter = true
+
+			core, logs := observer.New(zap.WarnLevel)
+			admin := &fakeDestinationAdmin{
+				datasetMetadata:  &bq.DatasetMetadata{},
+				tableMetadataErr: notFound(),
+				createErrByID: map[string]error{
+					schema.GenAISpansViewName: alreadyExists(),
+				},
+				tableMetadataByID: map[string]fakeTableMetadataResponse{
+					defaultSpansTable:              {err: notFound()},
+					schema.GenAISpansViewName:      {err: forbidden()},
+					defaultLogsTable + "_dedup":    {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+					defaultMetricsTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+				},
+			}
+			e := newSignalExporter(
+				component.TelemetrySettings{Logger: zap.New(core)},
+				cfg, cfg.Traces.Table, schema.SpansTableSchema(),
+			)
+			if err := e.prepareDestination(context.Background(), admin); err != nil {
+				t.Fatalf("prepareDestination failed: %v", err)
+			}
+			want := []string{
+				wantDDLs[schema.GenAILogsTVFName],
+				wantDDLs[schema.GenAIMetricExemplarsTVFName],
+			}
+			if !equalStrings(admin.ranDDLs, want) {
+				t.Fatalf("ranDDLs = %v, want logs + exemplars TVFs only (trajectory skipped)", admin.ranDDLs)
+			}
+			if logs.FilterMessage("prerequisite view metadata is unreadable; skipping companion TVF").Len() != 1 {
+				t.Fatalf("expected 1 warn log for unreadable v_gen_ai_spans, got %+v", logs.All())
+			}
+		})
+
+		t.Run("traces unreadable v_gen_ai_metrics", func(t *testing.T) {
+			cfg := validConfig()
+			cfg.AutoCreate.Tables = true
+			cfg.AutoCreate.CompanionViews = true
+			cfg.AutoCreate.CompanionTVFs = true
+			cfg.Traces.RequirePartitionFilter = true
+
+			core, logs := observer.New(zap.WarnLevel)
+			admin := &fakeDestinationAdmin{
+				datasetMetadata:  &bq.DatasetMetadata{},
+				tableMetadataErr: notFound(),
+				createErrByID: map[string]error{
+					schema.GenAIMetricsViewName: alreadyExists(),
+				},
+				tableMetadataByID: map[string]fakeTableMetadataResponse{
+					defaultSpansTable:              {err: notFound()},
+					schema.GenAIMetricsViewName:    {err: forbidden()},
+					defaultLogsTable + "_dedup":    {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+					defaultMetricsTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+				},
+			}
+			e := newSignalExporter(
+				component.TelemetrySettings{Logger: zap.New(core)},
+				cfg, cfg.Traces.Table, schema.SpansTableSchema(),
+			)
+			if err := e.prepareDestination(context.Background(), admin); err != nil {
+				t.Fatalf("prepareDestination failed: %v", err)
+			}
+			want := []string{
+				wantDDLs[schema.GenAIAgentTrajectoryTVFName],
+				wantDDLs[schema.GenAILogsTVFName],
+			}
+			if !equalStrings(admin.ranDDLs, want) {
+				t.Fatalf("ranDDLs = %v, want trajectory + logs TVFs only (exemplars skipped)", admin.ranDDLs)
+			}
+			if logs.FilterMessage("prerequisite view metadata is unreadable; skipping companion TVF").Len() != 1 {
+				t.Fatalf("expected 1 warn log for unreadable v_gen_ai_metrics, got %+v", logs.All())
+			}
+		})
+
+		t.Run("metrics unreadable v_gen_ai_metrics", func(t *testing.T) {
+			cfg := validConfig()
+			cfg.AutoCreate.Tables = true
+			cfg.AutoCreate.CompanionViews = true
+			cfg.AutoCreate.CompanionTVFs = true
+			cfg.Traces.RequirePartitionFilter = true
+
+			core, logs := observer.New(zap.WarnLevel)
+			admin := &fakeDestinationAdmin{
+				datasetMetadata:  &bq.DatasetMetadata{},
+				tableMetadataErr: notFound(),
+				createErrByID: map[string]error{
+					schema.GenAIMetricsViewName: alreadyExists(),
+				},
+				tableMetadataByID: map[string]fakeTableMetadataResponse{
+					defaultMetricsTable:          {err: notFound()},
+					defaultSpansTable:            {metadata: &bq.TableMetadata{RequirePartitionFilter: true}},
+					defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+					schema.GenAIMetricsViewName:  {err: forbidden()},
+				},
+			}
+			e := newSignalExporter(
+				component.TelemetrySettings{Logger: zap.New(core)},
+				cfg, cfg.Metrics.Table, schema.MetricsTableSchema(),
+			)
+			if err := e.prepareDestination(context.Background(), admin); err != nil {
+				t.Fatalf("prepareDestination failed: %v", err)
+			}
+			if len(admin.ranDDLs) != 0 {
+				t.Fatalf("ranDDLs = %v, want none when v_gen_ai_metrics is preserved unreadable", admin.ranDDLs)
+			}
+			if logs.FilterMessage("prerequisite view metadata is unreadable; skipping companion TVF").Len() != 1 {
+				t.Fatalf("expected 1 warn log for unreadable v_gen_ai_metrics, got %+v", logs.All())
+			}
+		})
+
+		t.Run("preserved readable view still probes and creates TVF matching companion_views=false", func(t *testing.T) {
+			cfg := validConfig()
+			cfg.AutoCreate.Tables = true
+			cfg.AutoCreate.CompanionViews = true
+			cfg.AutoCreate.CompanionTVFs = true
+			cfg.Traces.RequirePartitionFilter = true
+
+			admin := &fakeDestinationAdmin{
+				datasetMetadata:  &bq.DatasetMetadata{},
+				tableMetadataErr: notFound(),
+				createErrByID: map[string]error{
+					schema.GenAISpansViewName: alreadyExists(),
+				},
+				updateErrByID: map[string]error{
+					schema.GenAISpansViewName: forbidden(),
+				},
+				tableMetadataByID: map[string]fakeTableMetadataResponse{
+					defaultSpansTable:         {err: notFound()},
+					schema.GenAISpansViewName: {metadata: &bq.TableMetadata{ViewQuery: "SELECT stale"}},
+				},
+			}
+			e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+			if err := e.prepareDestination(context.Background(), admin); err != nil {
+				t.Fatalf("prepareDestination failed: %v", err)
+			}
+			want := []string{wantDDLs[schema.GenAIAgentTrajectoryTVFName]}
+			if !equalStrings(admin.ranDDLs, want) {
+				t.Fatalf("ranDDLs = %v, want %v", admin.ranDDLs, want)
+			}
+			// ensureView read v_gen_ai_spans once, and createCompanionTVFs probed it again because it was preserved.
+			if got := countReads(admin.tableReadIDs, schema.GenAISpansViewName); got != 2 {
+				t.Errorf("TableMetadata(%q) called %d times, want 2 (preserved view must not be marked ensured)", schema.GenAISpansViewName, got)
+			}
+		})
+	})
+
+	t.Run("concurrent DDL conflict retries boundedly and fails fast on permanent errors", func(t *testing.T) {
+		conflictCases := []struct {
+			name string
+			err  error
+		}{
+			{name: "http 409 conflict", err: alreadyExists()},
+			{name: "bq error conflict", err: &bq.Error{Reason: "conflict", Message: "Conflict"}},
+			{name: "bq error duplicate", err: &bq.Error{Reason: "duplicate", Message: "Already Exists: Routine"}},
+			{name: "bq error aborted", err: &bq.Error{Reason: "aborted", Message: "Aborted"}},
+			{name: "bq error serialization message", err: bq.Error{Reason: "invalid", Message: "Could not serialize access to my-project:otel.tvf_gen_ai_logs due to concurrent update"}},
+			{name: "grpc aborted", err: status.Error(codes.Aborted, "concurrent update")},
+			{name: "grpc already exists", err: status.Error(codes.AlreadyExists, "routine already exists")},
+		}
+		for _, tc := range conflictCases {
+			t.Run("retries and succeeds/"+tc.name, func(t *testing.T) {
+				cfg := validConfig()
+				cfg.AutoCreate.Tables = true
+				cfg.AutoCreate.CompanionTVFs = true
+				attempts := 0
+				admin := &fakeDestinationAdmin{
+					datasetMetadata:  &bq.DatasetMetadata{},
+					tableMetadataErr: notFound(),
+					tableMetadataByID: map[string]fakeTableMetadataResponse{
+						defaultLogsTable:             {err: notFound()},
+						defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+					},
+					runDDLFunc: func(context.Context, string) error {
+						attempts++
+						if attempts < 3 {
+							return tc.err
+						}
+						return nil
+					},
+				}
+				e := newTestSignalExporter(cfg, cfg.Logs.Table, schema.LogsTableSchema())
+				e.tvfRetryDelay = func(int) time.Duration { return 0 }
+				if err := e.prepareDestination(context.Background(), admin); err != nil {
+					t.Fatalf("prepareDestination failed after retryable conflict %v: %v", tc.err, err)
+				}
+				if attempts != 3 {
+					t.Fatalf("RunDDL attempts = %d, want 3", attempts)
+				}
+			})
+		}
+
+		t.Run("exhausts bounded retries on persistent 409", func(t *testing.T) {
+			cfg := validConfig()
+			cfg.AutoCreate.Tables = true
+			cfg.AutoCreate.CompanionTVFs = true
+			admin := &fakeDestinationAdmin{
+				datasetMetadata:  &bq.DatasetMetadata{},
+				tableMetadataErr: notFound(),
+				tableMetadataByID: map[string]fakeTableMetadataResponse{
+					defaultLogsTable:             {err: notFound()},
+					defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+				},
+				runDDLErr: alreadyExists(),
+			}
+			e := newTestSignalExporter(cfg, cfg.Logs.Table, schema.LogsTableSchema())
+			e.tvfRetryDelay = func(int) time.Duration { return 0 }
+			err := e.prepareDestination(context.Background(), admin)
+			if err == nil || !strings.Contains(err.Error(), schema.GenAILogsTVFName) {
+				t.Fatalf("prepareDestination err = %v, want error naming %s", err, schema.GenAILogsTVFName)
+			}
+			if len(admin.ranDDLs) != 3 {
+				t.Fatalf("RunDDL attempts = %d, want 3", len(admin.ranDDLs))
+			}
+		})
+
+		t.Run("does not retry non-conflict errors", func(t *testing.T) {
+			nonConflict := []struct {
+				name string
+				err  error
+			}{
+				{name: "403 forbidden", err: forbidden()},
+				{name: "404 not found", err: notFound()},
+				{name: "400 invalidQuery", err: &bq.Error{Reason: "invalidQuery", Message: "Unrecognized name: bad_col"}},
+				{name: "context deadline", err: context.DeadlineExceeded},
+			}
+			for _, tc := range nonConflict {
+				t.Run(tc.name, func(t *testing.T) {
+					cfg := validConfig()
+					cfg.AutoCreate.Tables = true
+					cfg.AutoCreate.CompanionTVFs = true
+					admin := &fakeDestinationAdmin{
+						datasetMetadata:  &bq.DatasetMetadata{},
+						tableMetadataErr: notFound(),
+						tableMetadataByID: map[string]fakeTableMetadataResponse{
+							defaultLogsTable:             {err: notFound()},
+							defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+						},
+						runDDLErr: tc.err,
+					}
+					e := newTestSignalExporter(cfg, cfg.Logs.Table, schema.LogsTableSchema())
+					if err := e.prepareDestination(context.Background(), admin); err == nil {
+						t.Fatalf("prepareDestination err = nil, want %v", tc.err)
+					}
+					if len(admin.ranDDLs) != 1 {
+						t.Fatalf("RunDDL attempts = %d, want 1 (non-conflict must not retry)", len(admin.ranDDLs))
+					}
+				})
+			}
+		})
+	})
+
 	t.Run("unreadable prerequisite warns and skips while context cancellation and DDL errors fail startup", func(t *testing.T) {
 		cfg := validConfig()
 		cfg.AutoCreate.Tables = true
@@ -4376,7 +4764,8 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 
 		core, logs := observer.New(zap.WarnLevel)
 		adminUnreadable := &fakeDestinationAdmin{
-			datasetMetadata: &bq.DatasetMetadata{},
+			datasetMetadata:  &bq.DatasetMetadata{},
+			tableMetadataErr: notFound(),
 			tableMetadataByID: map[string]fakeTableMetadataResponse{
 				defaultLogsTable:             {err: notFound()},
 				defaultSpansTable + "_dedup": {err: forbidden()},
@@ -4397,7 +4786,8 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 		}
 
 		adminCanceled := &fakeDestinationAdmin{
-			datasetMetadata: &bq.DatasetMetadata{},
+			datasetMetadata:  &bq.DatasetMetadata{},
+			tableMetadataErr: notFound(),
 			tableMetadataByID: map[string]fakeTableMetadataResponse{
 				defaultLogsTable:             {err: notFound()},
 				defaultSpansTable + "_dedup": {err: context.DeadlineExceeded},
@@ -4408,7 +4798,8 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 		}
 
 		adminDDLErr := &fakeDestinationAdmin{
-			datasetMetadata: &bq.DatasetMetadata{},
+			datasetMetadata:  &bq.DatasetMetadata{},
+			tableMetadataErr: notFound(),
 			tableMetadataByID: map[string]fakeTableMetadataResponse{
 				defaultLogsTable:             {err: notFound()},
 				defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
@@ -4432,7 +4823,8 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 			RequirePartitionFilter: true,
 		}
 		admin := &fakeDestinationAdmin{
-			datasetMetadata: &bq.DatasetMetadata{},
+			datasetMetadata:  &bq.DatasetMetadata{},
+			tableMetadataErr: notFound(),
 			tableMetadataByID: map[string]fakeTableMetadataResponse{
 				defaultSpansTable:            {metadata: spansMD},
 				defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: fmt.Sprintf(schema.SpansDedupViewQuery, "my-project", "otel", defaultSpansTable)}},
@@ -4455,6 +4847,412 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 		}
 		if !equalStrings(admin.ranDDLs, wantOrder) {
 			t.Fatalf("idempotent ranDDLs = %v, want %v", admin.ranDDLs, wantOrder)
+		}
+	})
+
+	wantQueries := schema.CompanionTVFQueries("my-project", "otel", defaultSpansTable, defaultLogsTable)
+	matchingRoutine := func(name string) *bq.RoutineMetadata {
+		argNames := []string{"start_ts", "end_ts"}
+		if name == schema.GenAIAgentTrajectoryTVFName {
+			argNames = append(argNames, "context_start_ts", "context_end_ts")
+		}
+		args := make([]*bq.RoutineArgument, len(argNames))
+		for i, argName := range argNames {
+			args[i] = &bq.RoutineArgument{
+				Name:     argName,
+				Kind:     "FIXED_TYPE",
+				DataType: &bq.StandardSQLDataType{TypeKind: "TIMESTAMP"},
+			}
+		}
+		return &bq.RoutineMetadata{
+			Type:      bq.TableValuedFunctionRoutine,
+			Language:  "SQL",
+			Arguments: args,
+			Body:      wantQueries[name],
+		}
+	}
+
+	t.Run("skips DDL when existing routine matches and reconciles drifted routines", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.AutoCreate.Tables = true
+		cfg.AutoCreate.CompanionViews = true
+		cfg.AutoCreate.CompanionTVFs = true
+		cfg.Traces.RequirePartitionFilter = true
+
+		// Matching routines (including whitespace differences, empty Language,
+		// ARGUMENT_KIND_UNSPECIFIED, and MODE_UNSPECIFIED) run zero DDL.
+		trajMD := matchingRoutine(schema.GenAIAgentTrajectoryTVFName)
+		trajMD.Language = ""
+		trajMD.Body = "\n  " + strings.ReplaceAll(trajMD.Body, "\n", "\n   ") + " \n"
+		trajMD.Arguments[0].Kind = "ARGUMENT_KIND_UNSPECIFIED"
+		trajMD.Arguments[0].Mode = "MODE_UNSPECIFIED"
+
+		logsMD := matchingRoutine(schema.GenAILogsTVFName)
+		logsMD.Arguments[0].Mode = "IN"
+
+		exemplarsMD := matchingRoutine(schema.GenAIMetricExemplarsTVFName)
+
+		adminMatch := &fakeDestinationAdmin{
+			datasetMetadata:  &bq.DatasetMetadata{},
+			tableMetadataErr: notFound(),
+			tableMetadataByID: map[string]fakeTableMetadataResponse{
+				defaultSpansTable:              {err: notFound()},
+				defaultLogsTable + "_dedup":    {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+				defaultMetricsTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+			},
+			routineMetadataErr: notFound(),
+			routineMetadataByID: map[string]fakeRoutineMetadataResponse{
+				schema.GenAIAgentTrajectoryTVFName: {metadata: trajMD},
+				schema.GenAILogsTVFName:            {metadata: logsMD},
+				schema.GenAIMetricExemplarsTVFName: {metadata: exemplarsMD},
+			},
+		}
+		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		if err := e.prepareDestination(context.Background(), adminMatch); err != nil {
+			t.Fatalf("prepareDestination (matching routines) failed: %v", err)
+		}
+		if len(adminMatch.ranDDLs) != 0 {
+			t.Fatalf("ranDDLs = %v, want 0 when all routines already match", adminMatch.ranDDLs)
+		}
+
+		// Each kind of routine drift triggers CREATE OR REPLACE TABLE FUNCTION.
+		driftCases := []struct {
+			name   string
+			mutate func(*bq.RoutineMetadata)
+		}{
+			{name: "stale body", mutate: func(rm *bq.RoutineMetadata) { rm.Body = "SELECT 1" }},
+			{name: "wrong type", mutate: func(rm *bq.RoutineMetadata) { rm.Type = bq.ScalarFunctionRoutine }},
+			{name: "wrong language", mutate: func(rm *bq.RoutineMetadata) { rm.Language = "JAVASCRIPT" }},
+			{name: "wrong arg count", mutate: func(rm *bq.RoutineMetadata) { rm.Arguments = rm.Arguments[:1] }},
+			{name: "wrong arg name", mutate: func(rm *bq.RoutineMetadata) { rm.Arguments[1].Name = "stop_ts" }},
+			{name: "wrong arg type", mutate: func(rm *bq.RoutineMetadata) { rm.Arguments[0].DataType.TypeKind = "DATETIME" }},
+			{name: "nil arg datatype", mutate: func(rm *bq.RoutineMetadata) { rm.Arguments[0].DataType = nil }},
+			{name: "any_type arg kind", mutate: func(rm *bq.RoutineMetadata) { rm.Arguments[0].Kind = "ANY_TYPE" }},
+			{name: "out arg mode", mutate: func(rm *bq.RoutineMetadata) { rm.Arguments[0].Mode = "OUT" }},
+			{name: "remote function", mutate: func(rm *bq.RoutineMetadata) {
+				rm.RemoteFunctionOptions = &bq.RemoteFunctionOptions{Endpoint: "https://example.invalid"}
+			}},
+			{name: "data governance", mutate: func(rm *bq.RoutineMetadata) { rm.DataGovernanceType = "DATA_MASKING" }},
+		}
+		for _, tc := range driftCases {
+			t.Run("reconciles/"+tc.name, func(t *testing.T) {
+				drifted := matchingRoutine(schema.GenAILogsTVFName)
+				tc.mutate(drifted)
+				cfgLogs := validConfig()
+				cfgLogs.AutoCreate.Tables = true
+				cfgLogs.AutoCreate.CompanionTVFs = true
+				adminDrift := &fakeDestinationAdmin{
+					datasetMetadata:  &bq.DatasetMetadata{},
+					tableMetadataErr: notFound(),
+					tableMetadataByID: map[string]fakeTableMetadataResponse{
+						defaultLogsTable:             {err: notFound()},
+						defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+					},
+					routineMetadataErr: notFound(),
+					routineMetadataByID: map[string]fakeRoutineMetadataResponse{
+						schema.GenAILogsTVFName: {metadata: drifted},
+					},
+				}
+				eLogs := newTestSignalExporter(cfgLogs, cfgLogs.Logs.Table, schema.LogsTableSchema())
+				if err := eLogs.prepareDestination(context.Background(), adminDrift); err != nil {
+					t.Fatalf("prepareDestination (%s) failed: %v", tc.name, err)
+				}
+				want := []string{wantDDLs[schema.GenAILogsTVFName]}
+				if !equalStrings(adminDrift.ranDDLs, want) {
+					t.Fatalf("ranDDLs = %v, want %v", adminDrift.ranDDLs, want)
+				}
+			})
+		}
+	})
+
+	t.Run("three-signal startup creates each TVF once and restart runs zero TVF DDL", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.AutoCreate.Tables = true
+		cfg.AutoCreate.CompanionViews = true
+		cfg.AutoCreate.CompanionTVFs = true
+		cfg.Traces.RequirePartitionFilter = true
+
+		// Simulate a shared dataset where tables/views/routines created by one
+		// signal exporter are immediately visible to the other signal exporters.
+		sharedTables := map[string]*bq.TableMetadata{}
+		sharedRoutines := map[string]*bq.RoutineMetadata{}
+		var ddlCount int
+		admin := &fakeDestinationAdmin{
+			datasetMetadata:     &bq.DatasetMetadata{},
+			tableMetadataErr:    notFound(),
+			tableMetadataByID:   map[string]fakeTableMetadataResponse{},
+			createErrByID:       map[string]error{},
+			routineMetadataErr:  notFound(),
+			routineMetadataByID: map[string]fakeRoutineMetadataResponse{},
+		}
+		recordCreatedTables := func() {
+			for id, md := range admin.createdTables {
+				if _, exists := sharedTables[id]; !exists {
+					sharedTables[id] = md
+					admin.tableMetadataByID[id] = fakeTableMetadataResponse{metadata: md}
+					admin.createErrByID[id] = alreadyExists()
+				}
+			}
+		}
+		admin.runDDLFunc = func(_ context.Context, sql string) error {
+			ddlCount++
+			for _, name := range []string{
+				schema.GenAIAgentTrajectoryTVFName,
+				schema.GenAILogsTVFName,
+				schema.GenAIMetricExemplarsTVFName,
+			} {
+				if sql == wantDDLs[name] {
+					rm := matchingRoutine(name)
+					sharedRoutines[name] = rm
+					admin.routineMetadataByID[name] = fakeRoutineMetadataResponse{metadata: rm}
+					return nil
+				}
+			}
+			return fmt.Errorf("unexpected DDL: %s", sql)
+		}
+
+		signals := []struct {
+			table string
+			s     *storagepb.TableSchema
+		}{
+			{cfg.Traces.Table, schema.SpansTableSchema()},
+			{cfg.Logs.Table, schema.LogsTableSchema()},
+			{cfg.Metrics.Table, schema.MetricsTableSchema()},
+		}
+		// Cold start across all 3 signals creates each of the 3 TVFs exactly once.
+		for _, sig := range signals {
+			e := newTestSignalExporter(cfg, sig.table, sig.s)
+			if err := e.prepareDestination(context.Background(), admin); err != nil {
+				t.Fatalf("cold start %s failed: %v", sig.table, err)
+			}
+			recordCreatedTables()
+		}
+		if ddlCount != 3 || len(sharedRoutines) != 3 {
+			t.Fatalf("cold start ddlCount=%d routines=%d, want 3 and 3", ddlCount, len(sharedRoutines))
+		}
+
+		// Three-signal restart runs zero companion TVF DDL.
+		ddlCount = 0
+		for _, sig := range signals {
+			e := newTestSignalExporter(cfg, sig.table, sig.s)
+			if err := e.prepareDestination(context.Background(), admin); err != nil {
+				t.Fatalf("restart %s failed: %v", sig.table, err)
+			}
+		}
+		if ddlCount != 0 {
+			t.Fatalf("three-signal restart ran %d TVF DDLs, want 0", ddlCount)
+		}
+	})
+
+	t.Run("conflict skips retry when concurrent winner installs matching routine", func(t *testing.T) {
+		t.Run("winner visible before second attempt", func(t *testing.T) {
+			cfg := validConfig()
+			cfg.AutoCreate.Tables = true
+			cfg.AutoCreate.CompanionTVFs = true
+			admin := &fakeDestinationAdmin{
+				datasetMetadata:  &bq.DatasetMetadata{},
+				tableMetadataErr: notFound(),
+				tableMetadataByID: map[string]fakeTableMetadataResponse{
+					defaultLogsTable:             {err: notFound()},
+					defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+				},
+				routineSequenceByID: map[string][]fakeRoutineMetadataResponse{
+					schema.GenAILogsTVFName: {
+						{err: notFound()},
+						{metadata: matchingRoutine(schema.GenAILogsTVFName)},
+					},
+				},
+				runDDLErr: alreadyExists(),
+			}
+			e := newTestSignalExporter(cfg, cfg.Logs.Table, schema.LogsTableSchema())
+			e.tvfRetryDelay = func(int) time.Duration { return 0 }
+			if err := e.prepareDestination(context.Background(), admin); err != nil {
+				t.Fatalf("prepareDestination failed when winner installed matching routine: %v", err)
+			}
+			if len(admin.ranDDLs) != 1 {
+				t.Fatalf("RunDDL calls = %d, want 1 (should skip retry after winner matched)", len(admin.ranDDLs))
+			}
+		})
+
+		t.Run("winner visible after final attempt conflict", func(t *testing.T) {
+			cfg := validConfig()
+			cfg.AutoCreate.Tables = true
+			cfg.AutoCreate.CompanionTVFs = true
+			admin := &fakeDestinationAdmin{
+				datasetMetadata:  &bq.DatasetMetadata{},
+				tableMetadataErr: notFound(),
+				tableMetadataByID: map[string]fakeTableMetadataResponse{
+					defaultLogsTable:             {err: notFound()},
+					defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+				},
+				routineSequenceByID: map[string][]fakeRoutineMetadataResponse{
+					schema.GenAILogsTVFName: {
+						{err: notFound()},
+						{err: notFound()},
+						{err: notFound()},
+						{metadata: matchingRoutine(schema.GenAILogsTVFName)},
+					},
+				},
+				runDDLErr: alreadyExists(),
+			}
+			e := newTestSignalExporter(cfg, cfg.Logs.Table, schema.LogsTableSchema())
+			e.tvfRetryDelay = func(int) time.Duration { return 0 }
+			if err := e.prepareDestination(context.Background(), admin); err != nil {
+				t.Fatalf("prepareDestination failed after final metadata re-check matched: %v", err)
+			}
+			if len(admin.ranDDLs) != 3 {
+				t.Fatalf("RunDDL calls = %d, want 3", len(admin.ranDDLs))
+			}
+		})
+
+		t.Run("unreadable routine metadata warns once and falls through to DDL and retry", func(t *testing.T) {
+			cfg := validConfig()
+			cfg.AutoCreate.Tables = true
+			cfg.AutoCreate.CompanionTVFs = true
+			core, logs := observer.New(zap.WarnLevel)
+			attempts := 0
+			admin := &fakeDestinationAdmin{
+				datasetMetadata:  &bq.DatasetMetadata{},
+				tableMetadataErr: notFound(),
+				tableMetadataByID: map[string]fakeTableMetadataResponse{
+					defaultLogsTable:             {err: notFound()},
+					defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+				},
+				routineMetadataErr: forbidden(),
+				runDDLFunc: func(context.Context, string) error {
+					attempts++
+					if attempts == 1 {
+						return alreadyExists()
+					}
+					return nil
+				},
+			}
+			e := newSignalExporter(
+				component.TelemetrySettings{Logger: zap.New(core)},
+				cfg, cfg.Logs.Table, schema.LogsTableSchema(),
+			)
+			e.tvfRetryDelay = func(int) time.Duration { return 0 }
+			if err := e.prepareDestination(context.Background(), admin); err != nil {
+				t.Fatalf("prepareDestination failed when RoutineMetadata returned 403: %v", err)
+			}
+			if attempts != 2 {
+				t.Fatalf("RunDDL attempts = %d, want 2", attempts)
+			}
+			if got := logs.FilterMessage("companion TVF metadata is unreadable; running CREATE OR REPLACE TABLE FUNCTION").Len(); got != 1 {
+				t.Fatalf("unreadable RoutineMetadata warning count = %d, want 1", got)
+			}
+		})
+
+		t.Run("context error reading routine metadata fails startup without running DDL", func(t *testing.T) {
+			cfg := validConfig()
+			cfg.AutoCreate.Tables = true
+			cfg.AutoCreate.CompanionTVFs = true
+			admin := &fakeDestinationAdmin{
+				datasetMetadata:  &bq.DatasetMetadata{},
+				tableMetadataErr: notFound(),
+				tableMetadataByID: map[string]fakeTableMetadataResponse{
+					defaultLogsTable:             {err: notFound()},
+					defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+				},
+				routineMetadataErr: context.DeadlineExceeded,
+			}
+			e := newTestSignalExporter(cfg, cfg.Logs.Table, schema.LogsTableSchema())
+			if err := e.prepareDestination(context.Background(), admin); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("prepareDestination err = %v, want context.DeadlineExceeded", err)
+			}
+			if len(admin.ranDDLs) != 0 {
+				t.Fatalf("ranDDLs = %v, want 0 when RoutineMetadata hit context deadline", admin.ranDDLs)
+			}
+		})
+
+		t.Run("context cancellation aborts retry backoff promptly", func(t *testing.T) {
+			cfg := validConfig()
+			cfg.AutoCreate.Tables = true
+			cfg.AutoCreate.CompanionTVFs = true
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			admin := &fakeDestinationAdmin{
+				datasetMetadata:  &bq.DatasetMetadata{},
+				tableMetadataErr: notFound(),
+				tableMetadataByID: map[string]fakeTableMetadataResponse{
+					defaultLogsTable:             {err: notFound()},
+					defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+				},
+				routineMetadataErr: notFound(),
+				runDDLFunc: func(context.Context, string) error {
+					cancel()
+					return alreadyExists()
+				},
+			}
+			e := newTestSignalExporter(cfg, cfg.Logs.Table, schema.LogsTableSchema())
+			e.tvfRetryDelay = func(int) time.Duration { return time.Minute }
+			err := e.prepareDestination(ctx, admin)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("prepareDestination err = %v, want context.Canceled", err)
+			}
+			if len(admin.ranDDLs) != 1 {
+				t.Fatalf("RunDDL calls = %d, want 1", len(admin.ranDDLs))
+			}
+		})
+	})
+
+	t.Run("RoutineMetadata wire deserialization matches companion TVF contract", func(t *testing.T) {
+		origHTTP := newBigQueryHTTPClient
+		t.Cleanup(func() { newBigQueryHTTPClient = origHTTP })
+
+		wantBody := wantQueries[schema.GenAILogsTVFName]
+		wireRoutine, err := json.Marshal(map[string]any{
+			"routineReference": map[string]string{
+				"projectId": "my-project",
+				"datasetId": "otel",
+				"routineId": schema.GenAILogsTVFName,
+			},
+			"routineType":    "TABLE_VALUED_FUNCTION",
+			"language":       "SQL",
+			"definitionBody": wantBody,
+			"arguments": []map[string]any{
+				{"name": "start_ts", "argumentKind": "FIXED_TYPE", "dataType": map[string]string{"typeKind": "TIMESTAMP"}},
+				{"name": "end_ts", "argumentKind": "FIXED_TYPE", "dataType": map[string]string{"typeKind": "TIMESTAMP"}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal wire routine: %v", err)
+		}
+		var routineGets int
+		newBigQueryHTTPClient = func(context.Context, ...option.ClientOption) (*stdhttp.Client, *stdhttp.Transport, error) {
+			client := &stdhttp.Client{
+				Transport: roundTripFunc(func(req *stdhttp.Request) (*stdhttp.Response, error) {
+					if req.Method == stdhttp.MethodGet && strings.HasSuffix(req.URL.Path, "/projects/my-project/datasets/otel/routines/"+schema.GenAILogsTVFName) {
+						routineGets++
+						return &stdhttp.Response{
+							StatusCode: stdhttp.StatusOK,
+							Header:     stdhttp.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(string(wireRoutine))),
+						}, nil
+					}
+					return nil, fmt.Errorf("unexpected HTTP request %s %s", req.Method, req.URL.Path)
+				}),
+			}
+			return client, &stdhttp.Transport{}, nil
+		}
+
+		rawAdmin, err := newDestinationAdmin(context.Background(), "my-project", "otel", option.WithoutAuthentication())
+		if err != nil {
+			t.Fatalf("newDestinationAdmin() error = %v", err)
+		}
+		defer func() { _ = rawAdmin.Close() }()
+
+		admin := withPerCallTimeout(rawAdmin, 5*time.Second)
+		md, err := admin.RoutineMetadata(context.Background(), schema.GenAILogsTVFName)
+		if err != nil {
+			t.Fatalf("RoutineMetadata() error = %v", err)
+		}
+		if routineGets != 1 {
+			t.Fatalf("routine GET count = %d, want 1", routineGets)
+		}
+		if !routineMatches(md, []string{"start_ts", "end_ts"}, wantBody) {
+			t.Fatalf("routineMatches(%+v) = false, want true", md)
 		}
 	})
 }

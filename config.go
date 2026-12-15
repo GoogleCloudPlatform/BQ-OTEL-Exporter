@@ -247,7 +247,7 @@ type EndpointConfig struct {
 }
 
 // AutoCreateConfig controls creation of the destination dataset, tables,
-// views, and search indexes.
+// views, search indexes, and companion table-valued functions.
 type AutoCreateConfig struct {
 	Dataset bool `mapstructure:"dataset"`
 	Tables  bool `mapstructure:"tables"`
@@ -278,18 +278,22 @@ type AutoCreateConfig struct {
 	// SearchIndexes runs CREATE SEARCH INDEX IF NOT EXISTS on signal tables
 	// at startup. Requires tables and bigquery.jobs.create.
 	SearchIndexes bool `mapstructure:"search_indexes"`
-	// CompanionTVFs runs CREATE OR REPLACE TABLE FUNCTION at startup to create
-	// and reconcile the bounded-window companion Table-Valued Functions
-	// (tvf_gen_ai_logs, tvf_gen_ai_metric_exemplars, and
-	// tvf_gen_ai_agent_trajectory), providing partition-prunable alternatives
-	// to the three unprunable companion views when require_partition_filter is
-	// enabled. Each TVF is created once its prerequisite views exist
+	// CompanionTVFs creates and reconciles the bounded-window companion
+	// Table-Valued Functions (tvf_gen_ai_logs, tvf_gen_ai_metric_exemplars,
+	// and tvf_gen_ai_agent_trajectory) at startup via CREATE OR REPLACE TABLE
+	// FUNCTION, providing partition-prunable alternatives to the three
+	// unprunable companion views when require_partition_filter is enabled.
+	// Each TVF is provisioned once its prerequisite views exist
 	// (v_gen_ai_spans for tvf_gen_ai_agent_trajectory, otel_logs_dedup and
 	// otel_spans_dedup for tvf_gen_ai_logs, and v_gen_ai_metrics and
-	// otel_spans_dedup for tvf_gen_ai_metric_exemplars); a missing prerequisite
-	// view is skipped with a notice so multi-signal exporters can start in any
-	// order. Requires tables and bigquery.jobs.create (plus routine
-	// create/update permissions on the dataset).
+	// otel_spans_dedup for tvf_gen_ai_metric_exemplars); a missing or
+	// unreadable prerequisite view is skipped with a notice/warning so
+	// multi-signal exporters can start in any order. Startup checks existing
+	// routine metadata so matching routines skip DDL without issuing a job,
+	// and retries transient 409 / serialization conflicts with a short bounded
+	// backoff. Requires tables, bigquery.jobs.create, bigquery.routines.create,
+	// and bigquery.routines.update (plus bigquery.routines.get to skip no-op
+	// DDL when an existing routine already matches).
 	CompanionTVFs bool `mapstructure:"companion_tvfs"`
 }
 

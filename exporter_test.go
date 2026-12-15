@@ -4499,6 +4499,10 @@ func (r *recordingFakeAdmin) UpdateTable(ctx context.Context, id string, md bq.T
 	return r.inner.UpdateTable(ctx, id, md, etag)
 }
 
+func (r *recordingFakeAdmin) RoutineMetadata(ctx context.Context, id string) (*bq.RoutineMetadata, error) {
+	return r.inner.RoutineMetadata(ctx, id)
+}
+
 func (r *recordingFakeAdmin) RunDDL(ctx context.Context, sql string) error {
 	return r.inner.RunDDL(ctx, sql)
 }

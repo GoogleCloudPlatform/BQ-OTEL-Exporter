@@ -974,7 +974,7 @@ func (v *validator) checkTVF(ctx context.Context, tvf companionTVF, jobsOK bool)
 		e := describe(err)
 		switch e.code {
 		case http.StatusNotFound:
-			// Companion TVFs are optional (Terraform/manual DDL deployments); omit when absent.
+			// Companion TVFs are optional (auto_create.companion_tvfs, Terraform, or manual DDL deployments); omit when absent.
 			return
 		case http.StatusForbidden:
 			// Dry run still probes whether the routine exists and compiles when routine read is restricted.
@@ -1273,7 +1273,7 @@ func (v *validator) iamRemediation(missing []string) string {
 func (v *validator) jobsCreateRemediation() string {
 	return fmt.Sprintf("The companion view dry runs run as query jobs in project %s, so the identity running this "+
 		"command needs %s there (for example roles/bigquery.jobUser). The collector needs it only for "+
-		"auto_create.search_indexes. Rerun as an identity that has it, or leave the view checks out "+
+		"auto_create.search_indexes or auto_create.companion_tvfs. Rerun as an identity that has it, or leave the view checks out "+
 		"(--checks=schema,iam,storage-write).", v.cfg.Project, permJobsCreate)
 }
 
@@ -1341,7 +1341,9 @@ const wrongTypeDedupViewRemediation = "Drop it and let the exporter (auto_create
 
 const wrongTypeViewRemediation = "Drop it and let the exporter (auto_create.companion_views) or deploy/terraform create the view."
 
-const recreateTVFRemediation = "Recreate the companion table function from internal/schema CompanionTVFDDLs or deploy/terraform. " +
+const recreateTVFRemediation = "Recreate the companion table function: restart the exporter with auto_create.tables and " +
+	"auto_create.companion_tvfs set to true (needs bigquery.jobs.create, bigquery.routines.create, and bigquery.routines.update), " +
+	"or re-apply deploy/terraform / internal/schema CompanionTVFDDLs. " +
 	"The underlying _dedup views and companion views must exist and match schema " + schema.Version + "."
 
 const recreateViewRemediation = "Recreate the view from the current definition: restart the exporter with " +

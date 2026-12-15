@@ -1090,7 +1090,7 @@ func TestRunJobsCreateProbe(t *testing.T) {
 		})
 		r := f.run(f.config())
 		expectCheck(t, r, CategoryIAM, "bigquery.jobs.create", StatusFail, "dry-run query jobs are denied: Access Denied",
-			"roles/bigquery.jobUser", "--checks=schema,iam,storage-write")
+			"roles/bigquery.jobUser", "auto_create.search_indexes", "auto_create.companion_tvfs", "--checks=schema,iam,storage-write")
 		for _, cv := range companionViews {
 			expectCheck(t, r, CategoryViews, cv.name, StatusSkip, "not checked: dry runs need bigquery.jobs.create")
 		}
@@ -1711,7 +1711,7 @@ func TestRunChecksDedupViewsAndOptionalTVFs(t *testing.T) {
 			t.Fatalf("Conforms = %v, Summary = %+v, want 1 failure", r.Conforms, r.Summary)
 		}
 		expectCheck(t, r, CategoryViews, schema.GenAILogsTVFName, StatusFail,
-			"does not compile", "CompanionTVFDDLs")
+			"does not compile", "auto_create.companion_tvfs", "bigquery.jobs.create", "bigquery.routines.create", "bigquery.routines.update", "CompanionTVFDDLs")
 	})
 
 	t.Run("deployed companion TVF skips missing signals", func(t *testing.T) {
