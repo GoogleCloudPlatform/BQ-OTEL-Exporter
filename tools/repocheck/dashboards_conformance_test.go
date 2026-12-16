@@ -394,12 +394,18 @@ func dashValidateTypedArrays(toks []dashTok) error {
 				angleDepth++
 			case toks[j].is(">"):
 				angleDepth--
+				if angleDepth < 0 {
+					return fmt.Errorf("malformed ARRAY<...> type specification at byte %d", toks[i].pos)
+				}
 				if angleDepth == 0 {
 					closeAngle = j
 				}
 			case toks[j].text == ">>":
 				angleDepth -= 2
-				if angleDepth <= 0 {
+				if angleDepth < 0 {
+					return fmt.Errorf("malformed ARRAY<...> type specification at byte %d", toks[i].pos)
+				}
+				if angleDepth == 0 {
 					closeAngle = j
 				}
 			}
@@ -571,14 +577,28 @@ func dashParseBranch(toks []dashTok, owner *dashQuery) (*dashBranch, error) {
 }
 
 // dashCheckExprAdjacentTokens rejects adjacent expression tokens at depth base
-// that lack a separating comma or operator, while exempting type specs, typed
-// string literals, and date-part keywords.
-func dashCheckExprAdjacentTokens(toks []dashTok, base int) error {
+// (and inside nested calls/expressions when deep is true, excluding nested
+// SELECT/WITH subqueries, type specs, typed string literals, and date-part
+// keywords) that lack a separating comma or operator.
+func dashCheckExprAdjacentTokens(toks []dashTok, base int, deep bool) error {
 	inTypeSpec := dashTypeSpecMask(toks)
 	intervalParts, _ := dashScanIntervals(toks)
 	for i := 0; i+1 < len(toks); i++ {
+		if deep && toks[i].is("(") && (toks[i+1].up == "SELECT" || toks[i+1].up == "WITH") {
+			if closeIdx := dashClosing(toks, i); closeIdx > i+1 {
+				if _, err := dashParseQuery(toks[i+1:closeIdx], nil); err != nil {
+					return err
+				}
+				i = closeIdx - 1
+				continue
+			}
+		}
 		cur, next := toks[i], toks[i+1]
-		if cur.depth != base || next.depth != base {
+		if deep {
+			if cur.depth < base || cur.depth != next.depth {
+				continue
+			}
+		} else if cur.depth != base || next.depth != base {
 			continue
 		}
 		if inTypeSpec[i] || inTypeSpec[i+1] {
@@ -591,7 +611,7 @@ func dashCheckExprAdjacentTokens(toks []dashTok, base int) error {
 			continue
 		}
 		// Exempt INTERVAL <expr> <part> and WEEK(<weekday>).
-		if next.kind == dashWord && dashIsDatePartAt(toks, i+1, intervalParts) {
+		if next.kind == dashWord && dashIsDatePartAt(toks, i+1, intervalParts, nil) {
 			continue
 		}
 		nextIsWordExpr := next.kind == dashWord && (!dashSQLKeywords[next.up] || dashSQLExprStarterKeywords[next.up])
@@ -600,18 +620,22 @@ func dashCheckExprAdjacentTokens(toks []dashTok, base int) error {
 		if !nextStartsExpr {
 			continue
 		}
-		curIsLiteralKw := cur.up == "TRUE" || cur.up == "FALSE" || cur.up == "NULL"
-		curIsWordExpr := cur.kind == dashWord && (!dashSQLKeywords[cur.up] || curIsLiteralKw)
-		curEndsExpr := curIsWordExpr || cur.kind == dashIdent || cur.kind == dashString ||
-			cur.kind == dashNumber || cur.kind == dashParam || cur.is(")") || cur.is("]")
-		if curEndsExpr {
-			return fmt.Errorf("unexpected token %q after %q at depth %d (missing comma?)", next.text, cur.text, base)
+		if dashTokenEndsExpr(cur) {
+			return fmt.Errorf("unexpected token %q after %q at depth %d (missing comma?)", next.text, cur.text, cur.depth)
 		}
 	}
 	return nil
 }
 
 func dashParseItem(toks []dashTok, base int) (dashItem, error) {
+	return dashParseItemWithDepth(toks, base, true)
+}
+
+func dashParseItemShallow(toks []dashTok, base int) (dashItem, error) {
+	return dashParseItemWithDepth(toks, base, false)
+}
+
+func dashParseItemWithDepth(toks []dashTok, base int, deep bool) (dashItem, error) {
 	it := dashItem{toks: toks, body: toks}
 	n := len(toks)
 	if n >= 3 && toks[n-2].kind == dashWord && toks[n-2].up == "AS" && toks[n-2].depth == base && toks[n-1].depth == base &&
@@ -621,7 +645,7 @@ func dashParseItem(toks []dashTok, base int) (dashItem, error) {
 				return dashItem{}, fmt.Errorf("unexpected AS at depth %d before alias %q (missing comma?)", base, toks[n-1].text)
 			}
 		}
-		if err := dashCheckExprAdjacentTokens(toks[:n-2], base); err != nil {
+		if err := dashCheckExprAdjacentTokens(toks[:n-2], base, deep); err != nil {
 			return dashItem{}, err
 		}
 		it.name = toks[n-1].text
@@ -651,7 +675,7 @@ func dashParseItem(toks []dashTok, base int) (dashItem, error) {
 		}
 		return it, nil
 	}
-	if err := dashCheckExprAdjacentTokens(toks, base); err != nil {
+	if err := dashCheckExprAdjacentTokens(toks, base, deep); err != nil {
 		return dashItem{}, err
 	}
 	if dashIsDottedPath(toks) {
@@ -767,71 +791,49 @@ var dashSQLKeywords = func() map[string]bool {
 	return m
 }()
 
-var dashSQLDateParts = func() map[string]bool {
+func dashWordSet(words string) map[string]bool {
 	m := map[string]bool{}
-	for _, w := range strings.Fields(`
-		YEAR QUARTER MONTH WEEK DAY HOUR MINUTE SECOND MILLISECOND MICROSECOND NANOSECOND
-		ISOWEEK ISOYEAR DATE TIME DATETIME`) {
+	for _, w := range strings.Fields(words) {
 		m[w] = true
 	}
 	return m
-}()
+}
 
-var dashSQLExtractOnlyParts = func() map[string]bool {
-	m := map[string]bool{}
-	for _, w := range strings.Fields(`DAYOFWEEK DAYOFYEAR`) {
-		m[w] = true
-	}
-	return m
-}()
+var (
+	dashIntervalDateParts = dashWordSet(`
+		YEAR QUARTER MONTH WEEK DAY HOUR MINUTE SECOND MILLISECOND MICROSECOND`)
+	dashDateIntervalDateParts      = dashWordSet(`YEAR QUARTER MONTH WEEK DAY`)
+	dashTimestampIntervalDateParts = dashWordSet(`DAY HOUR MINUTE SECOND MILLISECOND MICROSECOND`)
+	dashTimeIntervalDateParts      = dashWordSet(`HOUR MINUTE SECOND MILLISECOND MICROSECOND`)
+	dashExtractDateParts           = dashWordSet(`
+		YEAR QUARTER MONTH WEEK DAY HOUR MINUTE SECOND MILLISECOND MICROSECOND
+		ISOWEEK ISOYEAR DATE TIME DATETIME DAYOFWEEK DAYOFYEAR`)
+	dashDateTruncDiffParts     = dashWordSet(`YEAR QUARTER MONTH WEEK DAY ISOWEEK ISOYEAR`)
+	dashDatetimeTruncDiffParts = dashWordSet(`
+		YEAR QUARTER MONTH WEEK DAY HOUR MINUTE SECOND MILLISECOND MICROSECOND ISOWEEK ISOYEAR`)
+	dashTimestampTruncParts = dashWordSet(`
+		YEAR QUARTER MONTH WEEK DAY HOUR MINUTE SECOND MILLISECOND MICROSECOND ISOWEEK ISOYEAR`)
+	dashTimestampDiffParts = dashWordSet(`DAY HOUR MINUTE SECOND MILLISECOND MICROSECOND`)
+	dashTimeTruncDiffParts = dashWordSet(`HOUR MINUTE SECOND MILLISECOND MICROSECOND`)
+	dashLastDayParts       = dashWordSet(`YEAR QUARTER MONTH WEEK ISOWEEK ISOYEAR`)
+)
 
-var dashSQLWeekdays = func() map[string]bool {
-	m := map[string]bool{}
-	for _, w := range strings.Fields(`SUNDAY MONDAY TUESDAY WEDNESDAY THURSDAY FRIDAY SATURDAY`) {
-		m[w] = true
-	}
-	return m
-}()
+var dashSQLWeekdays = dashWordSet(`SUNDAY MONDAY TUESDAY WEDNESDAY THURSDAY FRIDAY SATURDAY`)
 
-var dashSQLTypeNames = func() map[string]bool {
-	m := map[string]bool{}
-	for _, w := range strings.Fields(`
-		STRING INT64 FLOAT64 BOOL BYTES NUMERIC BIGNUMERIC TIMESTAMP DATE DATETIME TIME JSON GEOGRAPHY`) {
-		m[w] = true
-	}
-	return m
-}()
+var dashSQLTypeNames = dashWordSet(`
+	STRING INT64 FLOAT64 BOOL BYTES NUMERIC BIGNUMERIC TIMESTAMP DATE DATETIME TIME JSON GEOGRAPHY`)
 
-var dashSQLTypedLiteralTypes = func() map[string]bool {
-	m := map[string]bool{}
-	for _, w := range strings.Fields(`
-		DATE DATETIME TIME TIMESTAMP NUMERIC BIGNUMERIC JSON`) {
-		m[w] = true
-	}
-	return m
-}()
+var dashSQLTypedLiteralTypes = dashWordSet(`DATE DATETIME TIME TIMESTAMP NUMERIC BIGNUMERIC JSON`)
 
-var dashSQLExprStarterKeywords = func() map[string]bool {
-	m := map[string]bool{}
-	for _, w := range strings.Fields(`TRUE FALSE NULL INTERVAL ARRAY STRUCT CASE EXISTS`) {
-		m[w] = true
-	}
-	return m
-}()
+var dashSQLExprStarterKeywords = dashWordSet(`TRUE FALSE NULL INTERVAL ARRAY STRUCT CASE EXISTS`)
 
-var dashIntervalStopKeywords = func() map[string]bool {
-	m := map[string]bool{}
-	for _, w := range strings.Fields(`
-		SELECT FROM WHERE GROUP ORDER HAVING QUALIFY LIMIT UNION INTERSECT EXCEPT
-		AS AND OR ON USING WHEN THEN ELSE END IN BETWEEN LIKE OVER IS NOT`) {
-		m[w] = true
-	}
-	return m
-}()
+var dashIntervalStopKeywords = dashWordSet(`
+	SELECT FROM WHERE GROUP ORDER HAVING QUALIFY LIMIT UNION INTERSECT EXCEPT
+	AS AND OR ON USING WHEN THEN ELSE END IN BETWEEN LIKE OVER IS NOT INTERVAL`)
 
 func dashTokenEndsExpr(t dashTok) bool {
 	if t.kind == dashWord {
-		return !dashSQLKeywords[t.up] || t.up == "TRUE" || t.up == "FALSE" || t.up == "NULL"
+		return !dashSQLKeywords[t.up] || t.up == "TRUE" || t.up == "FALSE" || t.up == "NULL" || t.up == "END"
 	}
 	return t.kind == dashIdent || t.kind == dashString || t.kind == dashNumber ||
 		t.kind == dashParam || t.is(")") || t.is("]")
@@ -848,18 +850,53 @@ func dashIsIntervalBoundary(t dashTok) bool {
 	return t.kind == dashWord && dashIntervalStopKeywords[t.up]
 }
 
+func dashIntervalPartsForCall(toks []dashTok, intervalIdx int) map[string]bool {
+	d := toks[intervalIdx].depth
+	if d <= 0 || intervalIdx == 0 || toks[intervalIdx-1].depth != d || !toks[intervalIdx-1].is(",") {
+		return dashIntervalDateParts
+	}
+	openIdx := -1
+	commas := 0
+	for k := intervalIdx - 1; k >= 0; k-- {
+		if toks[k].depth < d {
+			if toks[k].is("(") {
+				openIdx = k
+			}
+			break
+		}
+		if toks[k].depth == d && toks[k].is(",") {
+			commas++
+		}
+	}
+	if openIdx <= 0 || commas != 1 || toks[openIdx-1].kind != dashWord {
+		return dashIntervalDateParts
+	}
+	switch toks[openIdx-1].up {
+	case "TIMESTAMP_ADD", "TIMESTAMP_SUB":
+		return dashTimestampIntervalDateParts
+	case "DATE_ADD", "DATE_SUB":
+		return dashDateIntervalDateParts
+	case "TIME_ADD", "TIME_SUB":
+		return dashTimeIntervalDateParts
+	default:
+		return dashIntervalDateParts
+	}
+}
+
 // dashScanIntervals inspects every INTERVAL keyword in toks (outside type
-// specs) and returns the token indices of their trailing date parts, or an
-// error for malformed INTERVAL expressions lacking a date part.
+// specs and CAST/SAFE_CAST target types) and returns the token indices of
+// their trailing date parts, or an error for malformed INTERVAL expressions.
 func dashScanIntervals(toks []dashTok) ([]bool, error) {
 	inTypeSpec := dashTypeSpecMask(toks)
 	parts := make([]bool, len(toks))
 	for i := 0; i < len(toks); i++ {
-		if toks[i].kind != dashWord || toks[i].up != "INTERVAL" || inTypeSpec[i] {
+		if toks[i].kind != dashWord || toks[i].up != "INTERVAL" || inTypeSpec[i] || dashIsCastTargetAt(toks, i) {
 			continue
 		}
+		allowedParts := dashIntervalPartsForCall(toks, i)
 		d := toks[i].depth
 		found := -1
+		caseDepth := 0
 		for j := i + 1; j < len(toks); j++ {
 			if toks[j].depth < d {
 				break
@@ -867,10 +904,27 @@ func dashScanIntervals(toks []dashTok) ([]bool, error) {
 			if toks[j].depth > d {
 				continue
 			}
+			if toks[j].kind == dashWord {
+				if toks[j].up == "CASE" {
+					caseDepth++
+					continue
+				}
+				if caseDepth > 0 {
+					if toks[j].up == "END" {
+						caseDepth--
+					}
+					continue
+				}
+			}
+			if caseDepth > 0 {
+				continue
+			}
 			if dashIsIntervalBoundary(toks[j]) {
 				break
 			}
-			isPart := toks[j].kind == dashWord && dashSQLDateParts[toks[j].up]
+			isWordPart := toks[j].kind == dashWord && allowedParts[toks[j].up]
+			noCallOpen := j+1 >= len(toks) || !toks[j+1].is("(")
+			isPart := isWordPart && noCallOpen
 			hasExpr := j > i+1 && toks[j-1].depth == d && dashTokenEndsExpr(toks[j-1])
 			if isPart && hasExpr {
 				found = j
@@ -881,7 +935,6 @@ func dashScanIntervals(toks []dashTok) ([]bool, error) {
 			return nil, fmt.Errorf("malformed INTERVAL expression at byte %d", toks[i].pos)
 		}
 		parts[found] = true
-		i = found
 	}
 	return parts, nil
 }
@@ -900,22 +953,27 @@ func dashTypeSpecMask(toks []dashTok) []bool {
 		}
 		angleDepth := 0
 		closeAngle := -1
+		invalid := false
 		for j := i + 1; j < len(toks); j++ {
 			switch {
 			case toks[j].is("<"):
 				angleDepth++
 			case toks[j].is(">"):
 				angleDepth--
-				if angleDepth <= 0 {
+				if angleDepth < 0 {
+					invalid = true
+				} else if angleDepth == 0 {
 					closeAngle = j
 				}
 			case toks[j].is(">>"):
 				angleDepth -= 2
-				if angleDepth <= 0 {
+				if angleDepth < 0 {
+					invalid = true
+				} else if angleDepth == 0 {
 					closeAngle = j
 				}
 			}
-			if closeAngle >= 0 {
+			if invalid || closeAngle >= 0 {
 				break
 			}
 		}
@@ -929,25 +987,32 @@ func dashTypeSpecMask(toks []dashTok) []bool {
 	return mask
 }
 
+func dashIsDateLikeType(typ string) bool {
+	return typ == "DATE" || typ == "DATETIME" || typ == "TIMESTAMP"
+}
+
+func dashIsTimeLikeType(typ string) bool {
+	return typ == "TIME" || typ == "DATETIME" || typ == "TIMESTAMP"
+}
+
 // dashIsDatePartAt reports whether toks[i] sits in a GoogleSQL date-part
 // syntax position: INTERVAL <expr> <part>, EXTRACT(<part> FROM ...),
 // *_TRUNC(..., <part>), LAST_DAY(..., <part>), or *_DIFF(..., ..., <part>),
 // including WEEK(<weekday>).
-func dashIsDatePartAt(toks []dashTok, i int, intervalParts []bool) bool {
+func dashIsDatePartAt(toks []dashTok, i int, intervalParts []bool, colTypes map[string]string) bool {
 	if i < 0 || i >= len(toks) || toks[i].kind != dashWord {
 		return false
 	}
 	inWeekCall := i >= 2 && toks[i-2].kind == dashWord && toks[i-2].up == "WEEK" &&
 		toks[i-1].is("(") && i+1 < len(toks) && toks[i+1].is(")")
-	if dashSQLWeekdays[toks[i].up] && inWeekCall && dashIsDatePartAt(toks, i-2, intervalParts) {
-		return true
+	notIntervalWeek := i >= 2 && (len(intervalParts) <= i-2 || !intervalParts[i-2])
+	if dashSQLWeekdays[toks[i].up] && inWeekCall && notIntervalWeek {
+		if dashIsDatePartAt(toks, i-2, intervalParts, colTypes) {
+			return true
+		}
 	}
 	if len(intervalParts) > i && intervalParts[i] {
 		return true
-	}
-	isExtractPart := dashSQLDateParts[toks[i].up] || dashSQLExtractOnlyParts[toks[i].up]
-	if !isExtractPart {
-		return false
 	}
 	// Function argument positions: EXTRACT(<part> FROM ...),
 	// *_TRUNC / LAST_DAY (arg 1), and *_DIFF (arg 2).
@@ -974,38 +1039,147 @@ func dashIsDatePartAt(toks []dashTok, i int, intervalParts []bool) bool {
 	if i != openIdx+1 && (toks[i-1].depth != d || !toks[i-1].is(",")) {
 		return false
 	}
+	fn := toks[openIdx-1].up
+	allowWeekday := fn == "EXTRACT" || fn == "DATE_TRUNC" || fn == "DATETIME_TRUNC" ||
+		fn == "TIMESTAMP_TRUNC" || fn == "LAST_DAY" || fn == "DATE_DIFF" || fn == "DATETIME_DIFF"
 	afterPartIdx := i + 1
-	hasWeekday := toks[i].up == "WEEK" && i+3 < len(toks) && toks[i+1].is("(") &&
+	hasWeekday := allowWeekday && toks[i].up == "WEEK" && i+3 < len(toks) && toks[i+1].is("(") &&
 		toks[i+2].kind == dashWord && dashSQLWeekdays[toks[i+2].up] && toks[i+3].is(")")
 	if hasWeekday {
 		afterPartIdx = i + 4
 	}
-	fn := toks[openIdx-1].up
 	if fn == "EXTRACT" && commas == 0 && i == openIdx+1 {
 		hasFrom := afterPartIdx < len(toks) && toks[afterPartIdx].depth == d &&
 			toks[afterPartIdx].kind == dashWord && toks[afterPartIdx].up == "FROM"
-		return hasFrom
-	}
-	if !dashSQLDateParts[toks[i].up] {
-		return false
+		return hasFrom && dashExtractDateParts[toks[i].up]
 	}
 	endsArg := afterPartIdx < len(toks) &&
 		(toks[afterPartIdx].depth < d || (toks[afterPartIdx].depth == d && toks[afterPartIdx].is(",")))
 	if !endsArg {
 		return false
 	}
+	firstComma := func() int {
+		for k := openIdx + 1; k < i-1; k++ {
+			if toks[k].depth == d && toks[k].is(",") {
+				return k
+			}
+		}
+		return -1
+	}
 	switch fn {
-	case "DATE_TRUNC", "DATETIME_TRUNC", "TIME_TRUNC", "TIMESTAMP_TRUNC", "LAST_DAY":
-		return commas == 1
-	case "DATE_DIFF", "DATETIME_DIFF", "TIME_DIFF", "TIMESTAMP_DIFF":
-		return commas == 2
+	case "DATE_TRUNC":
+		if commas != 1 {
+			return false
+		}
+		argType := dashInferExprType(toks[openIdx+1:i-1], colTypes)
+		if argType != "" && !dashIsDateLikeType(argType) {
+			return false
+		}
+		if argType == "DATE" {
+			return dashDateTruncDiffParts[toks[i].up]
+		}
+		return dashDatetimeTruncDiffParts[toks[i].up]
+	case "DATETIME_TRUNC":
+		if commas != 1 {
+			return false
+		}
+		if argType := dashInferExprType(toks[openIdx+1:i-1], colTypes); argType != "" && !dashIsDateLikeType(argType) {
+			return false
+		}
+		return dashDatetimeTruncDiffParts[toks[i].up]
+	case "TIMESTAMP_TRUNC":
+		if commas != 1 {
+			return false
+		}
+		if argType := dashInferExprType(toks[openIdx+1:i-1], colTypes); argType != "" && !dashIsDateLikeType(argType) {
+			return false
+		}
+		return dashTimestampTruncParts[toks[i].up]
+	case "TIME_TRUNC":
+		if commas != 1 {
+			return false
+		}
+		if argType := dashInferExprType(toks[openIdx+1:i-1], colTypes); argType != "" && !dashIsTimeLikeType(argType) {
+			return false
+		}
+		return dashTimeTruncDiffParts[toks[i].up]
+	case "LAST_DAY":
+		if commas != 1 {
+			return false
+		}
+		if argType := dashInferExprType(toks[openIdx+1:i-1], colTypes); argType != "" && !dashIsDateLikeType(argType) {
+			return false
+		}
+		return dashLastDayParts[toks[i].up]
+	case "DATE_DIFF":
+		if commas != 2 {
+			return false
+		}
+		comma1 := firstComma()
+		if comma1 <= openIdx+1 {
+			return false
+		}
+		t0 := dashInferExprType(toks[openIdx+1:comma1], colTypes)
+		t1 := dashInferExprType(toks[comma1+1:i-1], colTypes)
+		if (t0 != "" && !dashIsDateLikeType(t0)) || (t1 != "" && !dashIsDateLikeType(t1)) {
+			return false
+		}
+		if t0 == "DATE" || t1 == "DATE" {
+			return dashDateTruncDiffParts[toks[i].up]
+		}
+		return dashDatetimeTruncDiffParts[toks[i].up]
+	case "DATETIME_DIFF":
+		if commas != 2 {
+			return false
+		}
+		comma1 := firstComma()
+		if comma1 <= openIdx+1 {
+			return false
+		}
+		t0 := dashInferExprType(toks[openIdx+1:comma1], colTypes)
+		t1 := dashInferExprType(toks[comma1+1:i-1], colTypes)
+		if (t0 != "" && !dashIsDateLikeType(t0)) || (t1 != "" && !dashIsDateLikeType(t1)) {
+			return false
+		}
+		return dashDatetimeTruncDiffParts[toks[i].up]
+	case "TIMESTAMP_DIFF":
+		if commas != 2 {
+			return false
+		}
+		comma1 := firstComma()
+		if comma1 <= openIdx+1 {
+			return false
+		}
+		t0 := dashInferExprType(toks[openIdx+1:comma1], colTypes)
+		t1 := dashInferExprType(toks[comma1+1:i-1], colTypes)
+		if (t0 != "" && !dashIsDateLikeType(t0)) || (t1 != "" && !dashIsDateLikeType(t1)) {
+			return false
+		}
+		if (t0 == "DATE" || t0 == "DATETIME") && (t1 == "DATE" || t1 == "DATETIME") {
+			return dashDatetimeTruncDiffParts[toks[i].up]
+		}
+		return dashTimestampDiffParts[toks[i].up]
+	case "TIME_DIFF":
+		if commas != 2 {
+			return false
+		}
+		comma1 := firstComma()
+		if comma1 <= openIdx+1 {
+			return false
+		}
+		t0 := dashInferExprType(toks[openIdx+1:comma1], colTypes)
+		t1 := dashInferExprType(toks[comma1+1:i-1], colTypes)
+		if (t0 != "" && !dashIsTimeLikeType(t0)) || (t1 != "" && !dashIsTimeLikeType(t1)) {
+			return false
+		}
+		return dashTimeTruncDiffParts[toks[i].up]
 	}
 	return false
 }
 
 // dashIsSyntaxKeywordAt reports whether toks[i] is acting as a SQL keyword,
 // type name in a type context, or date-part literal rather than an identifier.
-func dashIsSyntaxKeywordAt(toks []dashTok, i int, inTypeSpec, intervalParts []bool) bool {
+func dashIsSyntaxKeywordAt(toks []dashTok, i int, inTypeSpec, intervalParts []bool, colTypes map[string]string) bool {
 	t := toks[i]
 	if t.kind != dashWord {
 		return false
@@ -1020,7 +1194,7 @@ func dashIsSyntaxKeywordAt(toks []dashTok, i int, inTypeSpec, intervalParts []bo
 	if isTypedLit && (i == 0 || !toks[i-1].is(".")) {
 		return true
 	}
-	return dashIsDatePartAt(toks, i, intervalParts)
+	return dashIsDatePartAt(toks, i, intervalParts, colTypes)
 }
 
 // dashAllowedSQLFuncs are the GoogleSQL functions the dashboards, views and
@@ -1030,10 +1204,10 @@ var dashAllowedSQLFuncs = func() map[string]bool {
 	for _, fn := range strings.Fields(`
 		SUM AVG MIN MAX COUNT COUNTIF ANY_VALUE LOGICAL_OR ARRAY_AGG STRING_AGG APPROX_QUANTILES ROW_NUMBER
 		COALESCE IF IFNULL NULLIF CAST SAFE_CAST SAFE_DIVIDE DIV ROUND ABS LEAST GREATEST
-		DATE TIMESTAMP TIMESTAMP_TRUNC TIMESTAMP_SUB TIMESTAMP_ADD TIMESTAMP_DIFF TIMESTAMP_MILLIS UNIX_MICROS
+		DATE DATETIME TIME TIMESTAMP TIMESTAMP_TRUNC TIMESTAMP_SUB TIMESTAMP_ADD TIMESTAMP_DIFF TIMESTAMP_MILLIS UNIX_MICROS
 		PARSE_DATE DATE_ADD DATE_SUB DATE_TRUNC DATE_DIFF DATETIME_TRUNC DATETIME_ADD DATETIME_SUB DATETIME_DIFF
 		TIME_TRUNC TIME_ADD TIME_SUB TIME_DIFF EXTRACT LAST_DAY CURRENT_TIMESTAMP
-		CONCAT LOWER UPPER TRIM SUBSTR LENGTH TO_JSON_STRING JSON_VALUE JSON_QUERY JSON_EXTRACT_SCALAR
+		STRING CONCAT LOWER UPPER TRIM SUBSTR LENGTH TO_JSON_STRING JSON_VALUE JSON_QUERY JSON_EXTRACT_SCALAR
 		REGEXP_CONTAINS REGEXP_EXTRACT
 		ARRAY STRUCT UNNEST ARRAY_LENGTH ARRAY_TO_STRING ARRAY_CONCAT GENERATE_ARRAY SAFE_OFFSET SAFE_ORDINAL`) {
 		m[fn] = true
@@ -1049,6 +1223,9 @@ type dashSource struct {
 	// quals maps a FROM alias to its columns, for the qualified references
 	// that a column list has to resolve.
 	quals map[string]map[string]bool
+	// colTypes optionally maps lower-case column names to their GoogleSQL
+	// types so date-part checks can inspect operand types.
+	colTypes map[string]string
 }
 
 func dashSet(names []string, more ...string) map[string]bool {
@@ -1120,10 +1297,10 @@ func dashCheckBranch(b *dashBranch, src dashSource) []string {
 		intervalParts, _ := dashScanIntervals(toks)
 		inner := dashDefinedAliases(toks)
 		for i, t := range toks {
-			if t.kind != dashWord || dashIsSyntaxKeywordAt(toks, i, inTypeSpec, intervalParts) {
+			if t.kind != dashWord || dashIsSyntaxKeywordAt(toks, i, inTypeSpec, intervalParts, src.colTypes) {
 				continue
 			}
-			isCastTypeCall := i > 0 && toks[i-1].kind == dashWord && toks[i-1].up == "AS" && dashSQLTypeNames[t.up]
+			isCastTypeCall := dashIsCastTargetAt(toks, i) && dashSQLTypeNames[t.up]
 			if i+1 < len(toks) && toks[i+1].is("(") && !isCastTypeCall {
 				if !dashAllowedSQLFuncs[t.up] {
 					problems = append(problems, fmt.Sprintf("%s: unknown function %s", where, t.text))
@@ -1617,6 +1794,30 @@ func dashLookerOutputColumnTypes(files dashFileSet, view string) map[string]stri
 	return types
 }
 
+// dashCallArgs splits top-level comma-separated arguments of a function call
+// toks = fn(arg0, arg1, ...).
+func dashCallArgs(toks []dashTok) [][]dashTok {
+	if len(toks) < 3 || !toks[1].is("(") || dashClosing(toks, 1) != len(toks)-1 {
+		return nil
+	}
+	inner := toks[2 : len(toks)-1]
+	if len(inner) == 0 {
+		return nil
+	}
+	d := toks[1].depth + 1
+	inTypeSpec := dashTypeSpecMask(inner)
+	var args [][]dashTok
+	start := 0
+	for i := 0; i <= len(inner); i++ {
+		if i < len(inner) && (inner[i].depth != d || !inner[i].is(",") || inTypeSpec[i]) {
+			continue
+		}
+		args = append(args, inner[start:i])
+		start = i + 1
+	}
+	return args
+}
+
 // dashInferExprType infers the GoogleSQL scalar type of a SELECT item body.
 func dashInferExprType(toks []dashTok, colTypes map[string]string) string {
 	for len(toks) >= 2 && toks[0].is("(") && toks[len(toks)-1].is(")") && dashClosing(toks, 0) == len(toks)-1 {
@@ -1640,6 +1841,14 @@ func dashInferExprType(toks []dashTok, colTypes map[string]string) string {
 		case t.kind == dashWord:
 			return colTypes[strings.ToLower(t.text)]
 		}
+	}
+	if len(toks) == 3 && toks[0].kind == dashWord && toks[1].is(".") && (toks[2].kind == dashWord || toks[2].kind == dashIdent) {
+		if typ := colTypes[strings.ToLower(toks[2].text)]; typ != "" {
+			return typ
+		}
+	}
+	if len(toks) == 2 && toks[0].kind == dashWord && dashSQLTypedLiteralTypes[toks[0].up] && toks[1].kind == dashString {
+		return toks[0].up
 	}
 	if (toks[0].up == "CAST" || toks[0].up == "SAFE_CAST") && len(toks) >= 5 && toks[1].is("(") && toks[len(toks)-1].is(")") {
 		innerDepth := toks[1].depth + 1
@@ -1707,10 +1916,92 @@ func dashInferExprType(toks []dashTok, colTypes map[string]string) string {
 		}
 	}
 	if (toks[0].up == "SUM" || toks[0].up == "MIN" || toks[0].up == "MAX" || toks[0].up == "ANY_VALUE") && len(toks) >= 4 && toks[1].is("(") && toks[len(toks)-1].is(")") {
-		return dashInferExprType(toks[2:len(toks)-1], colTypes)
+		inner := toks[2 : len(toks)-1]
+		if toks[0].up == "ANY_VALUE" {
+			innerDepth := toks[1].depth + 1
+			for i, t := range inner {
+				if t.depth == innerDepth && t.kind == dashWord && t.up == "HAVING" {
+					inner = inner[:i]
+					break
+				}
+			}
+		}
+		return dashInferExprType(inner, colTypes)
+	}
+	if len(toks) >= 4 && toks[1].is("(") && dashClosing(toks, 1) == len(toks)-1 {
+		switch toks[0].up {
+		case "DATE_TRUNC":
+			args := dashCallArgs(toks)
+			if len(args) < 2 || len(args) > 3 {
+				return ""
+			}
+			inType := dashInferExprType(args[0], colTypes)
+			if dashIsDateLikeType(inType) {
+				return inType
+			}
+			return ""
+		case "DATETIME_TRUNC", "DATETIME_ADD", "DATETIME_SUB":
+			args := dashCallArgs(toks)
+			if len(args) < 2 {
+				return ""
+			}
+			if inType := dashInferExprType(args[0], colTypes); inType != "" && !dashIsDateLikeType(inType) {
+				return ""
+			}
+			return "DATETIME"
+		case "TIMESTAMP_TRUNC", "TIMESTAMP_ADD", "TIMESTAMP_SUB":
+			args := dashCallArgs(toks)
+			if len(args) < 2 {
+				return ""
+			}
+			if inType := dashInferExprType(args[0], colTypes); inType != "" && !dashIsDateLikeType(inType) {
+				return ""
+			}
+			return "TIMESTAMP"
+		case "TIME_TRUNC", "TIME_ADD", "TIME_SUB":
+			args := dashCallArgs(toks)
+			if len(args) < 2 {
+				return ""
+			}
+			if inType := dashInferExprType(args[0], colTypes); inType != "" && !dashIsTimeLikeType(inType) {
+				return ""
+			}
+			return "TIME"
+		case "DATE_ADD", "DATE_SUB", "LAST_DAY":
+			args := dashCallArgs(toks)
+			if len(args) < 1 {
+				return ""
+			}
+			if inType := dashInferExprType(args[0], colTypes); inType != "" && !dashIsDateLikeType(inType) {
+				return ""
+			}
+			return "DATE"
+		case "DATE_DIFF", "DATETIME_DIFF", "TIMESTAMP_DIFF":
+			args := dashCallArgs(toks)
+			if len(args) != 3 {
+				return ""
+			}
+			t0 := dashInferExprType(args[0], colTypes)
+			t1 := dashInferExprType(args[1], colTypes)
+			if (t0 != "" && !dashIsDateLikeType(t0)) || (t1 != "" && !dashIsDateLikeType(t1)) {
+				return ""
+			}
+			return "INT64"
+		case "TIME_DIFF":
+			args := dashCallArgs(toks)
+			if len(args) != 3 {
+				return ""
+			}
+			t0 := dashInferExprType(args[0], colTypes)
+			t1 := dashInferExprType(args[1], colTypes)
+			if (t0 != "" && !dashIsTimeLikeType(t0)) || (t1 != "" && !dashIsTimeLikeType(t1)) {
+				return ""
+			}
+			return "INT64"
+		}
 	}
 	switch toks[0].up {
-	case "CONCAT", "JSON_VALUE", "JSON_EXTRACT_SCALAR", "TO_JSON_STRING", "LOWER", "UPPER", "TRIM", "ARRAY_TO_STRING":
+	case "STRING", "CONCAT", "JSON_VALUE", "JSON_EXTRACT_SCALAR", "TO_JSON_STRING", "LOWER", "UPPER", "TRIM", "ARRAY_TO_STRING":
 		return "STRING"
 	case "COUNT", "COUNTIF", "ARRAY_LENGTH":
 		return "INT64"
@@ -1718,20 +2009,191 @@ func dashInferExprType(toks []dashTok, colTypes map[string]string) string {
 		return "FLOAT64"
 	case "LOGICAL_OR", "REGEXP_CONTAINS":
 		return "BOOL"
-	case "DATE", "PARSE_DATE", "DATE_ADD", "DATE_SUB", "DATE_TRUNC":
+	case "DATE", "PARSE_DATE", "CURRENT_DATE":
 		return "DATE"
-	case "TIMESTAMP", "TIMESTAMP_SUB", "TIMESTAMP_ADD", "TIMESTAMP_TRUNC", "TIMESTAMP_MILLIS", "CURRENT_TIMESTAMP":
+	case "DATETIME":
+		return "DATETIME"
+	case "TIME":
+		return "TIME"
+	case "TIMESTAMP", "TIMESTAMP_MILLIS", "CURRENT_TIMESTAMP":
 		return "TIMESTAMP"
 	}
 	return ""
 }
 
-// dashIsToJSONStringStruct reports whether body is TO_JSON_STRING(STRUCT(...)).
+// dashStructOpenParen returns the opening '(' index for a STRUCT(...) or
+// STRUCT<...>(...) constructor at toks[structIdx] and whether <...> exists.
+func dashStructOpenParen(toks []dashTok, structIdx int) (int, bool) {
+	if structIdx < 0 || structIdx+1 >= len(toks) || toks[structIdx].up != "STRUCT" {
+		return -1, false
+	}
+	if toks[structIdx+1].is("(") {
+		return structIdx + 1, false
+	}
+	if !toks[structIdx+1].is("<") {
+		return -1, false
+	}
+	angleDepth := 0
+	closeAngle := -1
+	for j := structIdx + 1; j < len(toks); j++ {
+		switch {
+		case toks[j].is("<"):
+			angleDepth++
+		case toks[j].is(">"):
+			angleDepth--
+			if angleDepth < 0 {
+				return -1, false
+			}
+			if angleDepth == 0 {
+				closeAngle = j
+			}
+		case toks[j].is(">>"):
+			angleDepth -= 2
+			if angleDepth < 0 {
+				return -1, false
+			}
+			if angleDepth == 0 {
+				closeAngle = j
+			}
+		}
+		if closeAngle >= 0 {
+			break
+		}
+	}
+	if closeAngle <= structIdx+2 || closeAngle+1 >= len(toks) || !toks[closeAngle+1].is("(") {
+		return -1, false
+	}
+	return closeAngle + 1, true
+}
+
+func dashTypedStructSpecNames(toks []dashTok, structIdx, openParen int) ([]string, error) {
+	closeIdx := openParen - 1
+	rawSpec := toks[structIdx+2 : closeIdx]
+	spec := rawSpec
+	if toks[closeIdx].is(">>") {
+		spec = make([]dashTok, len(rawSpec)+1)
+		copy(spec, rawSpec)
+		spec[len(rawSpec)] = dashTok{
+			kind:  dashPunct,
+			text:  ">",
+			up:    ">",
+			depth: toks[closeIdx].depth,
+			pos:   toks[closeIdx].pos,
+		}
+	}
+	return dashStructSpecFieldNames(spec, toks[structIdx].depth)
+}
+
+func dashValidateTypeExpr(toks []dashTok, base int) error {
+	if len(toks) == 0 || toks[0].kind != dashWord {
+		return errors.New("typed STRUCT field type must start with a type name")
+	}
+	head := toks[0].up
+	if head == "ARRAY" || head == "STRUCT" {
+		if len(toks) < 4 || !toks[1].is("<") {
+			return fmt.Errorf("generic type %s must use balanced <...>", head)
+		}
+		angleDepth := 0
+		closeAngle := -1
+		for j := 1; j < len(toks); j++ {
+			switch {
+			case toks[j].is("<"):
+				angleDepth++
+			case toks[j].is(">"):
+				angleDepth--
+				if angleDepth < 0 {
+					return fmt.Errorf("unbalanced '>' in %s type specification", head)
+				}
+				if angleDepth == 0 {
+					closeAngle = j
+				}
+			case toks[j].is(">>"):
+				angleDepth -= 2
+				if angleDepth < 0 {
+					return fmt.Errorf("unbalanced '>>' in %s type specification", head)
+				}
+				if angleDepth == 0 {
+					closeAngle = j
+				}
+			}
+			if closeAngle >= 0 {
+				break
+			}
+		}
+		if closeAngle != len(toks)-1 || closeAngle <= 2 {
+			return fmt.Errorf("malformed %s<...> type specification", head)
+		}
+		rawInner := toks[2:closeAngle]
+		inner := rawInner
+		if toks[closeAngle].is(">>") {
+			inner = make([]dashTok, len(rawInner)+1)
+			copy(inner, rawInner)
+			inner[len(rawInner)] = dashTok{
+				kind:  dashPunct,
+				text:  ">",
+				up:    ">",
+				depth: toks[closeAngle].depth,
+				pos:   toks[closeAngle].pos,
+			}
+		}
+		if head == "ARRAY" {
+			return dashValidateTypeExpr(inner, base)
+		}
+		_, err := dashStructSpecFieldNames(inner, base)
+		return err
+	}
+	if len(toks) == 1 {
+		if dashSQLKeywords[head] && head != "INTERVAL" {
+			return fmt.Errorf("invalid type name %q in typed STRUCT specification", toks[0].text)
+		}
+		return nil
+	}
+	// Parameterized scalar types such as STRING(10) or NUMERIC(10, 2).
+	if len(toks) >= 4 && toks[1].is("(") && dashClosing(toks, 1) == len(toks)-1 {
+		if dashSQLKeywords[head] && head != "INTERVAL" {
+			return fmt.Errorf("invalid type name %q in typed STRUCT specification", toks[0].text)
+		}
+		return nil
+	}
+	return fmt.Errorf("unexpected trailing token %q in typed STRUCT field type", toks[1].text)
+}
+
+func dashStructSpecFieldNames(spec []dashTok, base int) ([]string, error) {
+	if len(spec) == 0 {
+		return nil, errors.New("typed STRUCT specification must not be empty")
+	}
+	nestedMask := dashTypeSpecMask(spec)
+	var names []string
+	start := 0
+	for k := 0; k <= len(spec); k++ {
+		if k < len(spec) && (spec[k].depth != base || !spec[k].is(",") || nestedMask[k]) {
+			continue
+		}
+		if k == start {
+			return nil, fmt.Errorf("typed STRUCT specification has empty field at position %d", len(names))
+		}
+		field := spec[start:k]
+		validName := len(field) >= 2 && (field[0].kind == dashWord || field[0].kind == dashIdent)
+		if !validName || field[1].kind != dashWord || field[1].is("<") {
+			return nil, fmt.Errorf("typed STRUCT specification field %d must be `<name> <type>`", len(names))
+		}
+		if err := dashValidateTypeExpr(field[1:], base); err != nil {
+			return nil, fmt.Errorf("typed STRUCT specification field %d (%s): %w", len(names), field[0].text, err)
+		}
+		names = append(names, field[0].text)
+		start = k + 1
+	}
+	return names, nil
+}
+
+// dashIsToJSONStringStruct reports whether body is TO_JSON_STRING(STRUCT(...))
+// or TO_JSON_STRING(STRUCT<...>(...)).
 func dashIsToJSONStringStruct(body []dashTok) bool {
 	if len(body) < 5 || body[0].up != "TO_JSON_STRING" || !body[1].is("(") || dashClosing(body, 1) != len(body)-1 {
 		return false
 	}
-	return body[2].up == "STRUCT" && body[3].is("(") && dashClosing(body, 3) == len(body)-2
+	openParen, _ := dashStructOpenParen(body, 2)
+	return openParen >= 3 && dashClosing(body, openParen) == len(body)-2
 }
 
 // dashValidateInnerPayloadStructFields parses the inner STRUCT(...) fields of a
@@ -1743,42 +2205,69 @@ func dashValidateInnerPayloadStructFields(body []dashTok) ([]string, []string) {
 	if !dashIsToJSONStringStruct(body) {
 		return nil, []string{"payload field does not wrap alert details in TO_JSON_STRING(STRUCT(...))"}
 	}
-	pInner := body[4 : len(body)-2]
+	openParen, isTyped := dashStructOpenParen(body, 2)
+	var specNames []string
+	if isTyped {
+		var specErr error
+		specNames, specErr = dashTypedStructSpecNames(body, 2, openParen)
+		if specErr != nil {
+			return nil, []string{specErr.Error()}
+		}
+	}
+	pInner := body[openParen+1 : len(body)-2]
 	if len(pInner) == 0 {
 		return nil, []string{"payload STRUCT must not be empty"}
 	}
-	pDepth := body[3].depth + 1
+	pDepth := body[openParen].depth + 1
+	inTypeSpec := dashTypeSpecMask(pInner)
 	var names []string
 	var probs []string
 	seen := map[string]bool{}
+	argCount := 0
 	pStart := 0
 	for pk := 0; pk <= len(pInner); pk++ {
-		if pk < len(pInner) && (pInner[pk].depth != pDepth || !pInner[pk].is(",")) {
+		if pk < len(pInner) && (pInner[pk].depth != pDepth || !pInner[pk].is(",") || inTypeSpec[pk]) {
 			continue
 		}
 		if pk == pStart {
-			probs = append(probs, fmt.Sprintf("payload STRUCT contains empty field at position %d", len(names)))
+			probs = append(probs, fmt.Sprintf("payload STRUCT contains empty field at position %d", argCount))
+			argCount++
 			pStart = pk + 1
 			continue
 		}
-		pit, perr := dashParseItem(pInner[pStart:pk], pDepth)
-		switch {
-		case perr != nil:
-			probs = append(probs, fmt.Sprintf("payload STRUCT field %d parse error: %v", len(names), perr))
-		case pit.star:
-			probs = append(probs, "payload STRUCT must not use wildcard *")
-		case pit.name == "":
-			probs = append(probs, fmt.Sprintf("payload STRUCT contains unnamed field at position %d", len(names)))
-		default:
-			key := strings.ToLower(pit.name)
-			if seen[key] {
-				probs = append(probs, fmt.Sprintf("payload STRUCT contains duplicate field %q", pit.name))
-			} else {
-				seen[key] = true
-				names = append(names, pit.name)
+		argToks := pInner[pStart:pk]
+		pit, perr := dashParseItem(argToks, pDepth)
+		fieldName := pit.name
+		hasTypedAlias := isTyped && perr == nil && !pit.star && len(pit.body) != len(argToks)
+		if isTyped {
+			fieldName = ""
+			if argCount < len(specNames) {
+				fieldName = specNames[argCount]
 			}
 		}
+		switch {
+		case perr != nil:
+			probs = append(probs, fmt.Sprintf("payload STRUCT field %d parse error: %v", argCount, perr))
+		case hasTypedAlias:
+			probs = append(probs, fmt.Sprintf("payload STRUCT field %d in typed STRUCT must not use AS alias", argCount))
+		case pit.star:
+			probs = append(probs, "payload STRUCT must not use wildcard *")
+		case fieldName == "":
+			probs = append(probs, fmt.Sprintf("payload STRUCT contains unnamed field at position %d", argCount))
+		default:
+			key := strings.ToLower(fieldName)
+			if seen[key] {
+				probs = append(probs, fmt.Sprintf("payload STRUCT contains duplicate field %q", fieldName))
+			} else {
+				seen[key] = true
+				names = append(names, fieldName)
+			}
+		}
+		argCount++
 		pStart = pk + 1
+	}
+	if isTyped && argCount != len(specNames) {
+		probs = append(probs, fmt.Sprintf("payload STRUCT has %d argument(s), want %d for type specification", argCount, len(specNames)))
 	}
 	return names, probs
 }
@@ -1802,40 +2291,66 @@ func dashAlertPayload(files dashFileSet) (keys, kinds map[string]bool, problems 
 			continue
 		}
 		found := false
-		parseStructFields := func(slice []dashTok, depth int) (names []string, hasPayloadStruct bool, fieldProblems []string) {
+		parseStructFields := func(slice []dashTok, depth int, specNames []string) (names []string, hasPayloadStruct bool, fieldProblems []string) {
+			inTypeSpec := dashTypeSpecMask(slice)
+			isTyped := specNames != nil
+			argCount := 0
 			start := 0
 			for k := 0; k <= len(slice); k++ {
-				if k < len(slice) && (slice[k].depth != depth || !slice[k].is(",")) {
+				if k < len(slice) && (slice[k].depth != depth || !slice[k].is(",") || inTypeSpec[k]) {
 					continue
 				}
 				if k == start {
 					if len(slice) > 0 {
 						fieldProblems = append(fieldProblems, fmt.Sprintf("%s: outer STRUCT contains empty field", path))
+						argCount++
 					}
 					start = k + 1
 					continue
 				}
-				it, err := dashParseItem(slice[start:k], depth)
+				fieldToks := slice[start:k]
+				parseFn := dashParseItem
+				isNamedPayload := len(fieldToks) >= 3 && fieldToks[len(fieldToks)-2].up == "AS" &&
+					fieldToks[len(fieldToks)-1].text == "payload" &&
+					dashIsToJSONStringStruct(fieldToks[:len(fieldToks)-2])
+				isTypedPayload := isTyped && argCount < len(specNames) &&
+					specNames[argCount] == "payload" &&
+					dashIsToJSONStringStruct(fieldToks)
+				if isNamedPayload || isTypedPayload {
+					parseFn = dashParseItemShallow
+				}
+				it, err := parseFn(fieldToks, depth)
+				fieldName := it.name
+				hasTypedAlias := isTyped && err == nil && !it.star && len(it.body) != len(fieldToks)
+				if isTyped {
+					fieldName = ""
+					if argCount < len(specNames) {
+						fieldName = specNames[argCount]
+					}
+				}
 				switch {
 				case err != nil:
 					fieldProblems = append(fieldProblems, fmt.Sprintf("%s: outer STRUCT field parse error: %v", path, err))
 					names = append(names, "<invalid>")
+				case hasTypedAlias:
+					fieldProblems = append(fieldProblems, fmt.Sprintf("%s: outer STRUCT field %d in typed STRUCT must not use AS alias", path, argCount))
+					names = append(names, "<invalid>")
 				case it.star:
 					fieldProblems = append(fieldProblems, fmt.Sprintf("%s: outer STRUCT must not use wildcard *", path))
 					names = append(names, "*")
-				case it.name == "":
+				case fieldName == "":
 					fieldProblems = append(fieldProblems, fmt.Sprintf("%s: outer STRUCT contains unnamed field", path))
 					names = append(names, "<unnamed>")
 				default:
-					names = append(names, it.name)
-					if it.name == "alert_kind" {
+					names = append(names, fieldName)
+					if fieldName == "alert_kind" {
 						for _, t := range it.body {
 							if t.kind == dashString {
 								kinds[strings.Trim(t.text, "'")] = true
 							}
 						}
 					}
-					if it.name == "payload" && dashIsToJSONStringStruct(it.body) {
+					if fieldName == "payload" && dashIsToJSONStringStruct(it.body) {
 						hasPayloadStruct = true
 						pNames, pProbs := dashValidateInnerPayloadStructFields(it.body)
 						for _, pp := range pProbs {
@@ -1846,20 +2361,60 @@ func dashAlertPayload(files dashFileSet) (keys, kinds map[string]bool, problems 
 						}
 					}
 				}
+				argCount++
 				start = k + 1
+			}
+			if isTyped && argCount != len(specNames) {
+				fieldProblems = append(fieldProblems, fmt.Sprintf("%s: outer STRUCT has %d argument(s), want %d for type specification", path, argCount, len(specNames)))
 			}
 			return names, hasPayloadStruct, fieldProblems
 		}
-		for i := 0; i+1 < len(toks) && !found; i++ {
-			if toks[i].up != "STRUCT" || !toks[i+1].is("(") {
+		// Anchor to the exported outer query inside EXPORT DATA ... AS (...)
+		// at its base depth so helper CTEs aliasing `AS message` cannot shadow
+		// the exported projection.
+		queryToks := toks
+		queryDepth := 0
+		for i := 0; i+1 < len(toks); i++ {
+			if toks[i].depth == 0 && toks[i].up == "AS" && toks[i+1].is("(") {
+				if closeIdx := dashClosing(toks, i+1); closeIdx > i+1 {
+					queryToks = toks[i+2 : closeIdx]
+					queryDepth = toks[i+1].depth + 1
+				}
+				break
+			}
+		}
+		for i := 0; i+4 < len(queryToks) && !found; i++ {
+			if queryToks[i].depth != queryDepth || queryToks[i].up != "TO_JSON_STRING" || !queryToks[i+1].is("(") || queryToks[i+2].up != "STRUCT" {
 				continue
 			}
-			end := dashClosing(toks, i+1)
-			if end < 0 {
+			openParen, isTypedOuter := dashStructOpenParen(queryToks, i+2)
+			if openParen < 0 {
 				continue
+			}
+			end := dashClosing(queryToks, openParen)
+			if end < 0 || dashClosing(queryToks, i+1) != end+1 {
+				continue
+			}
+			hasSelectPrefix := i > 0 && queryToks[i-1].depth == queryDepth &&
+				(queryToks[i-1].up == "SELECT" || queryToks[i-1].up == "DISTINCT" || queryToks[i-1].up == "ALL")
+			hasMessageAlias := end+3 < len(queryToks) && queryToks[end+2].depth == queryDepth &&
+				queryToks[end+2].up == "AS" && queryToks[end+3].depth == queryDepth &&
+				strings.EqualFold(queryToks[end+3].text, "message")
+			if !hasSelectPrefix || !hasMessageAlias {
+				continue
+			}
+			var outerSpecNames []string
+			if isTypedOuter {
+				var specErr error
+				outerSpecNames, specErr = dashTypedStructSpecNames(queryToks, i+2, openParen)
+				if specErr != nil {
+					found = true
+					problems = append(problems, fmt.Sprintf("%s: %s", path, specErr.Error()))
+					break
+				}
 			}
 			found = true
-			outerNames, hasPayloadStruct, fieldProblems := parseStructFields(toks[i+2:end], toks[i+1].depth+1)
+			outerNames, hasPayloadStruct, fieldProblems := parseStructFields(queryToks[openParen+1:end], queryToks[openParen].depth+1, outerSpecNames)
 			problems = append(problems, fieldProblems...)
 			if len(wantCols) > 0 && !slices.Equal(outerNames, wantCols) {
 				problems = append(problems, fmt.Sprintf("%s: outer STRUCT fields %v do not match otel_alerts columns %v", path, outerNames, wantCols))
@@ -2105,10 +2660,10 @@ func (l *dashLooker) checkQueries() {
 				l.probs.addf("%s: %v", label, err)
 				continue
 			}
-			for _, msg := range dashCheckBranch(b, dashSource{cols: dashSet(viewCols)}) {
+			srcColTypes := dashSourceColumnTypes(l.files, view)
+			for _, msg := range dashCheckBranch(b, dashSource{cols: dashSet(viewCols), colTypes: srcColTypes}) {
 				l.probs.addf("%s: %s", label, msg)
 			}
-			srcColTypes := dashSourceColumnTypes(l.files, view)
 			outColTypes := dashLookerOutputColumnTypes(l.files, view)
 			for _, it := range b.items {
 				if it.name == "" {
@@ -2133,7 +2688,7 @@ func (l *dashLooker) checkQueries() {
 				if err != nil {
 					l.probs.addf("%s: mart %s: %v", label, mart, err)
 				} else {
-					for _, msg := range dashCheckBranch(b, dashSource{cols: dashSet(martCols)}) {
+					for _, msg := range dashCheckBranch(b, dashSource{cols: dashSet(martCols), colTypes: srcColTypes}) {
 						l.probs.addf("%s: mart %s lacks what the query reads, so the FROM clause cannot point at it: %s", label, mart, msg)
 					}
 				}
@@ -2989,7 +3544,7 @@ func dashCheckGrafanaBranch(files dashFileSet, b *dashBranch, source string, ser
 	if err != nil {
 		return append(p, err.Error())
 	}
-	p = append(p, dashCheckBranch(b, dashSource{cols: dashSet(cols)})...)
+	p = append(p, dashCheckBranch(b, dashSource{cols: dashSet(cols), colTypes: dashSourceColumnTypes(files, source)})...)
 	where := dashJoin(b.clauses["WHERE"])
 	timePred := dashGrafanaTimePredicate(source)
 	switch {
@@ -3134,7 +3689,17 @@ func dashCheckGrafanaCTEQuery(files dashFileSet, label, panelType, source string
 			quals[strings.ToUpper(alias)] = cteColSet
 		}
 	}
-	for _, msg := range dashCheckBranch(b, dashSource{cols: cteColSet, quals: quals}) {
+	cteColTypes := map[string]string{}
+	srcColTypes := dashSourceColumnTypes(files, source)
+	for _, it := range cb.items {
+		if it.name == "" {
+			continue
+		}
+		if typ := dashInferExprType(it.body, srcColTypes); typ != "" {
+			cteColTypes[strings.ToLower(it.name)] = typ
+		}
+	}
+	for _, msg := range dashCheckBranch(b, dashSource{cols: cteColSet, quals: quals, colTypes: cteColTypes}) {
 		p.addf("%s: %s", label, msg)
 	}
 	for _, msg := range dashCheckGrafanaForbidden(b.toks) {
@@ -3424,7 +3989,7 @@ var (
 	dashPromGroup       = regexp.MustCompile(`\(_[a-z]+\)\?`)
 	dashPromBy          = regexp.MustCompile(`\bby \(([a-z_, ]*)\)`)
 	dashPromLegend      = regexp.MustCompile(`\{\{([a-z_]+)\}\}`)
-	dashPromShape       = regexp.MustCompile(`^histogram_quantile\((0\.[0-9]+), sum by \(le\) \(rate\(SEL\[\$__rate_interval\]\)\)\)$`)
+	dashPromShape       = regexp.MustCompile(`^histogram_quantile\((0\.[0-9]+), sum by \((le(?:, *[a-z_]+)*)\) \(rate\(SEL\[\$__rate_interval\]\)\)\)$`)
 	dashPromWord        = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
 	dashPromLabelValues = regexp.MustCompile(`^label_values\(\{__name__=~"([^"]*)"\}, instance\)$`)
 
@@ -3523,10 +4088,16 @@ func dashCheckPromExpr(md *dashMetadata, expr, legend string) ([]dashPromRead, [
 	}
 	switch m := dashPromShape.FindStringSubmatch(shape); {
 	case histogram && m == nil:
-		p.addf("a histogram is read as histogram_quantile(<q>, sum by (le) (rate(<buckets>[$__rate_interval]))), not as %q", shape)
+		p.addf("a histogram is read as histogram_quantile(<q>, sum by (le, ...) (rate(<buckets>[$__rate_interval]))), not as %q", shape)
 	case histogram:
 		q, _ := strconv.ParseFloat(m[1], 64)
-		if want := fmt.Sprintf("p%d", int(math.Round(q*100))); legend != want {
+		want := fmt.Sprintf("p%d", int(math.Round(q*100)))
+		for _, lbl := range by {
+			if lbl != "le" {
+				want += fmt.Sprintf(" {{%s}}", lbl)
+			}
+		}
+		if legend != want {
 			p.addf("the legend of the quantile %s is %q, want %q", m[1], legend, want)
 		}
 	case strings.Contains(shape, "histogram_quantile"):
@@ -3649,6 +4220,30 @@ func dashValidateGrafanaProm(files dashFileSet) []string {
 	}
 	if !slices.ContainsFunc(reads[testsupport.PromMetricPrefix+"backpressure_events"], func(by []string) bool { return slices.Contains(by, "trigger") }) {
 		p.addf("%s: no panel splits backpressure_events by trigger", dashGrafanaProm)
+	}
+	waitReads := reads[testsupport.PromMetricPrefix+"append_result_wait"]
+	if len(waitReads) == 0 || slices.ContainsFunc(waitReads, func(by []string) bool { return !slices.Contains(by, "stream_role") }) {
+		p.addf("%s: every append_result_wait query must split by stream_role", dashGrafanaProm)
+	}
+	appendBytesReads := reads[testsupport.PromMetricPrefix+"append_bytes"]
+	if len(appendBytesReads) == 0 || slices.ContainsFunc(appendBytesReads, func(by []string) bool {
+		return !slices.Contains(by, "instance") || !slices.Contains(by, "signal")
+	}) {
+		p.addf("%s: every append_bytes query must split by instance and signal", dashGrafanaProm)
+	}
+	qFailedReads := reads[testsupport.PromMetricPrefix+"quarantine_failed_rows"]
+	if len(qFailedReads) == 0 || slices.ContainsFunc(qFailedReads, func(by []string) bool {
+		return !slices.Contains(by, "signal") || !slices.Contains(by, "reason")
+	}) {
+		p.addf("%s: every quarantine_failed_rows query must split by signal and reason", dashGrafanaProm)
+	}
+	for _, metricName := range []string{"inflight_requests", "unresolved_results"} {
+		metricReads := reads[testsupport.PromMetricPrefix+metricName]
+		if len(metricReads) == 0 || slices.ContainsFunc(metricReads, func(by []string) bool {
+			return !slices.Contains(by, "instance") || !slices.Contains(by, "signal") || !slices.Contains(by, "stream_role")
+		}) {
+			p.addf("%s: every %s query must split by instance, signal, and stream_role", dashGrafanaProm, metricName)
+		}
 	}
 	return p
 }
@@ -4666,7 +5261,93 @@ var dashMutations = []dashMutation{
 	{"grafana_prometheus", "a legend uses a label that the query dropped", dashGrafanaProm,
 		dashSetTarget("Acknowledged rows per second", "legendFormat", "{{trigger}}"), "uses {{trigger}}, which the query does not group by"},
 	{"grafana_prometheus", "a histogram quantile gets the wrong legend", dashGrafanaProm,
-		dashSetTarget("Append result wait", "legendFormat", "p90"), `the legend of the quantile 0.5 is "p90", want "p50"`},
+		dashSetTarget("Append result wait", "legendFormat", "p90 {{stream_role}}"), `the legend of the quantile 0.5 is "p90 {{stream_role}}", want "p50 {{stream_role}}"`},
+	{"grafana_prometheus", "a histogram quantile has a trailing comma in sum by", dashGrafanaProm,
+		dashEditTarget("Append result wait", "expr", "sum by (le, stream_role)", "sum by (le, )"),
+		"a histogram is read as histogram_quantile"},
+	{"grafana_prometheus", "append_result_wait stops splitting by stream_role", dashGrafanaProm,
+		dashEditPanel("Append result wait", func(panel map[string]any) error {
+			targets, _ := panel["targets"].([]any)
+			for _, tg := range targets {
+				target, _ := tg.(map[string]any)
+				expr, _ := target["expr"].(string)
+				legend, _ := target["legendFormat"].(string)
+				target["expr"] = strings.Replace(expr, "sum by (le, stream_role)", "sum by (le)", 1)
+				target["legendFormat"] = strings.TrimSuffix(legend, " {{stream_role}}")
+			}
+			return nil
+		}),
+		"every append_result_wait query must split by stream_role"},
+	{"grafana_prometheus", "append_result_wait p95-only revert drops stream_role", dashGrafanaProm,
+		dashEditPanel("Append result wait", func(panel map[string]any) error {
+			targets, _ := panel["targets"].([]any)
+			for _, tg := range targets {
+				target, _ := tg.(map[string]any)
+				if target["refId"] == "B" {
+					expr, _ := target["expr"].(string)
+					legend, _ := target["legendFormat"].(string)
+					target["expr"] = strings.Replace(expr, "sum by (le, stream_role)", "sum by (le)", 1)
+					target["legendFormat"] = strings.TrimSuffix(legend, " {{stream_role}}")
+					return nil
+				}
+			}
+			return errors.New("Append result wait panel has no refId B target")
+		}),
+		"every append_result_wait query must split by stream_role"},
+	{"grafana_prometheus", "append_bytes drops instance grouping", dashGrafanaProm,
+		dashEditTarget("Append bytes per second", "expr", "sum by (instance, signal)", "sum by (signal)"),
+		"every append_bytes query must split by instance and signal"},
+	{"grafana_prometheus", "quarantine_failed_rows drops signal and reason grouping", dashGrafanaProm,
+		dashEditPanel("Quarantined rows per second by reason", func(panel map[string]any) error {
+			targets, _ := panel["targets"].([]any)
+			for _, tg := range targets {
+				target, _ := tg.(map[string]any)
+				expr, _ := target["expr"].(string)
+				if strings.Contains(expr, "otelcol_exporter_bigquery_quarantine_failed_rows") {
+					target["expr"] = strings.Replace(expr, "sum by (signal, reason)", "sum", 1)
+					target["legendFormat"] = "quarantine write failed"
+					return nil
+				}
+			}
+			return errors.New("Quarantined rows panel has no quarantine_failed_rows target")
+		}),
+		"every quarantine_failed_rows query must split by signal and reason"},
+	{"grafana_prometheus", "inflight_requests drops instance grouping", dashGrafanaProm,
+		dashEditTarget("In-flight requests", "expr", `sum by (instance, signal, stream_role) ({__name__=~"otelcol_exporter_bigquery_inflight_requests"`, `sum by (signal, stream_role) ({__name__=~"otelcol_exporter_bigquery_inflight_requests"`),
+		"every inflight_requests query must split by instance, signal, and stream_role"},
+	{"grafana_prometheus", "second inflight_requests query drops instance grouping", dashGrafanaProm,
+		dashEditPanel("In-flight requests", func(panel map[string]any) error {
+			targets, _ := panel["targets"].([]any)
+			if len(targets) == 0 {
+				return errors.New("In-flight requests panel has no targets")
+			}
+			first, _ := targets[0].(map[string]any)
+			extra := make(map[string]any, len(first))
+			for k, v := range first {
+				extra[k] = v
+			}
+			expr, _ := first["expr"].(string)
+			extra["expr"] = strings.Replace(expr, "sum by (instance, signal, stream_role)", "sum by (signal, stream_role)", 1)
+			extra["legendFormat"] = "in flight extra {{signal}} {{stream_role}}"
+			extra["refId"] = "C"
+			panel["targets"] = append(targets, extra)
+			return nil
+		}),
+		"every inflight_requests query must split by instance, signal, and stream_role"},
+	{"grafana_prometheus", "unresolved_results drops instance grouping", dashGrafanaProm,
+		dashEditPanel("In-flight requests", func(panel map[string]any) error {
+			targets, _ := panel["targets"].([]any)
+			for _, tg := range targets {
+				target, _ := tg.(map[string]any)
+				expr, _ := target["expr"].(string)
+				if strings.Contains(expr, "otelcol_exporter_bigquery_unresolved_results") {
+					target["expr"] = strings.Replace(expr, "sum by (instance, signal, stream_role)", "sum by (signal, stream_role)", 1)
+					return nil
+				}
+			}
+			return errors.New("In-flight requests panel has no unresolved_results target")
+		}),
+		"every unresolved_results query must split by instance, signal, and stream_role"},
 	{"grafana_prometheus", "the backpressure panel stops splitting by trigger", dashGrafanaProm,
 		dashEditTarget("Backpressure events per second by trigger", "expr", "sum by (signal, trigger)", "sum by (instance)"),
 		"no panel splits backpressure_events by trigger"},
@@ -4735,7 +5416,7 @@ var dashMutations = []dashMutation{
 		dashReplaceFirst("| `acknowledged_rows` |", "| `acknowledged_rowz` |"),
 		"documents otelcol_exporter_bigquery_acknowledged_rowz, which metadata.yaml does not declare"},
 	{"docs", "the metric table forgets a metric that a panel reads", "dashboards/README.md",
-		dashReplaceFirst("| `acknowledged_rows` | Acknowledged rows per second |\n", ""),
+		dashReplaceFirst("| `acknowledged_rows` | Acknowledged rows per second, total and by `instance` and `signal` |\n", ""),
 		"does not document otelcol_exporter_bigquery_acknowledged_rows, which a panel reads"},
 	{"docs", "a README claims exactly-once delivery", "dashboards/README.md",
 		dashAppend("\nThe exporter delivers each row exactly-once.\n"), "claims exactly-once processing"},
@@ -4837,6 +5518,21 @@ func TestDashSQLParser(t *testing.T) {
 			"malformed_interval_no_part_in_select":        "SELECT INTERVAL (a) FROM t",
 			"malformed_interval_no_part_in_func":          "SELECT TIMESTAMP_ADD(a, INTERVAL (b)) FROM t",
 			"malformed_interval_missing_expr":             "SELECT INTERVAL DAY FROM t",
+			"malformed_interval_nanosecond":               "SELECT TIMESTAMP_ADD(a, INTERVAL 1 NANOSECOND) FROM t",
+			"malformed_interval_timestamp_add_year":       "SELECT TIMESTAMP_ADD(a, INTERVAL 1 YEAR) FROM t",
+			"malformed_interval_date_add_hour":            "SELECT DATE_ADD(a, INTERVAL 1 HOUR) FROM t",
+			"malformed_interval_time_add_day":             "SELECT TIME_ADD(a, INTERVAL 1 DAY) FROM t",
+			"malformed_interval_case_missing_part":        "SELECT INTERVAL CASE WHEN a = 1 THEN 1 ELSE 2 END FROM t",
+			"malformed_interval_week_weekday":             "SELECT INTERVAL 1 WEEK(MONDAY) FROM t",
+			"malformed_interval_double_interval":          "SELECT INTERVAL INTERVAL 1 DAY FROM t",
+			"omitted_comma_in_coalesce_args":              "SELECT COALESCE(service_name span_id) FROM t",
+			"omitted_comma_in_concat_args":                "SELECT CONCAT(service_name span_id) FROM t",
+			"omitted_comma_in_nested_func_args":           "SELECT COALESCE(a, CONCAT(b c)) FROM t",
+			"omitted_comma_after_case_end":                "SELECT CASE WHEN status_code = 2 THEN 'err' ELSE 'ok' END service_name FROM t",
+			"omitted_comma_after_case_end_in_func":        "SELECT COALESCE(CASE WHEN status_code = 2 THEN 'err' ELSE 'ok' END service_name, 'x') FROM t",
+			"omitted_comma_after_subquery_expr":           "SELECT ARRAY(SELECT 1) foo FROM t",
+			"omitted_comma_inside_subquery_select":        "SELECT ARRAY(SELECT a b FROM u) FROM t",
+			"omitted_comma_inside_subquery_func_args":     "SELECT ARRAY(SELECT COALESCE(a b) FROM u) FROM t",
 			"quoted_as_not_alias_keyword":                 "SELECT name `as` span_name FROM t",
 		} {
 			if q, err := dashParseSQL(src); err == nil {
@@ -4852,14 +5548,21 @@ func TestDashSQLParser(t *testing.T) {
 			"typed_numeric_literal":            "SELECT NUMERIC '1.25' AS price FROM t",
 			"typed_timestamp_literal":          "SELECT TIMESTAMP '2026-01-01 00:00:00+00' AS ts FROM t",
 			"typed_json_literal":               "SELECT JSON '{\"a\":1}' AS j FROM t",
+			"cast_as_interval":                 "SELECT CAST('1:0:0' AS INTERVAL) AS iv FROM t",
+			"safe_cast_as_interval":            "SELECT SAFE_CAST('1:0:0' AS INTERVAL) AS iv FROM t",
 			"interval_lookback":                "SELECT CURRENT_TIMESTAMP() - INTERVAL 10 MINUTE AS cutoff FROM t",
 			"interval_negative":                "SELECT CURRENT_TIMESTAMP() + INTERVAL -1 DAY AS cutoff FROM t",
 			"interval_cast_param":              "SELECT TIMESTAMP_SUB(ts, INTERVAL CAST(@n AS INT64) DAY) AS c FROM t",
 			"interval_mul_expr_nested":         "SELECT TIMESTAMP_SUB(ts, INTERVAL n * 2 DAY) AS c FROM t",
 			"interval_abs_expr":                "SELECT TIMESTAMP_SUB(ts, INTERVAL ABS(n) DAY) AS c FROM t",
 			"interval_paren_expr":              "SELECT DATE_ADD(a, INTERVAL (1 + 1) QUARTER) AS d FROM t",
+			"interval_case_end_hour":           "SELECT INTERVAL CASE WHEN status_code = 2 THEN 1 ELSE 2 END HOUR AS iv FROM t",
+			"interval_nested_case_end_day":     "SELECT TIMESTAMP_ADD(ts, INTERVAL CASE WHEN a = 1 THEN CASE WHEN b = 2 THEN 1 ELSE 2 END ELSE 3 END DAY) AS c FROM t",
+			"interval_case_with_inner_iv":      "SELECT INTERVAL CASE WHEN ts > CURRENT_TIMESTAMP() - INTERVAL 5 MINUTE THEN 1 ELSE 2 END HOUR AS iv FROM t",
 			"interval_mul_expr_top_level":      "SELECT ts - INTERVAL n * 60 SECOND AS c FROM t",
 			"typed_array_of_struct":            "SELECT ARRAY<STRUCT<a STRING, b INT64>>[STRUCT('x', 1)] AS arr FROM t",
+			"typed_struct_with_inner_commas":   "SELECT STRUCT<id STRING, title STRING>('a', 'b') AS s FROM t",
+			"subquery_unaliased_from_alias":    "SELECT ARRAY(SELECT a FROM u v) AS arr FROM t",
 		} {
 			if _, err := dashParseSQL(src); err != nil {
 				t.Errorf("dashParseSQL(%q) (%s) error = %v, want nil", src, name, err)
@@ -4988,6 +5691,39 @@ func TestDashSQLParser(t *testing.T) {
 			{"SELECT TIMESTAMP_SUB(a, INTERVAL ABS(n) DAY) AS c FROM t", []string{"a", "n"}, ""},
 			{"SELECT a - INTERVAL n * 60 SECOND AS c FROM t", []string{"a", "n"}, ""},
 			{"SELECT DATE '2026-01-01' AS d, NUMERIC '1.25' AS n, JSON '{}' AS j FROM t", []string{"a"}, ""},
+			{"SELECT DATE(DATETIME(a, 'America/Los_Angeles')) AS d FROM t", []string{"a"}, ""},
+			{"SELECT TIME(a, 'UTC') AS tm FROM t", []string{"a"}, ""},
+			{"SELECT STRING(a) AS s FROM t", []string{"a"}, ""},
+			{"SELECT CAST('1:0:0' AS INTERVAL) AS iv FROM t", []string{"a"}, ""},
+			{"SELECT SAFE_CAST('1:0:0' AS INTERVAL) AS iv FROM t", []string{"a"}, ""},
+			{"SELECT INTERVAL CASE WHEN a = 2 THEN 1 ELSE 2 END HOUR AS iv FROM t", []string{"a"}, ""},
+			{"SELECT INTERVAL CASE WHEN ts > CURRENT_TIMESTAMP() - INTERVAL 5 MINUTE THEN 1 ELSE 2 END HOUR AS iv FROM t", []string{"ts"}, ""},
+			{"SELECT DATE_TRUNC(ts, HOUR) AS h FROM t", []string{"ts"}, ""},
+			{"SELECT DATE_TRUNC(ts, HOUR, 'UTC') AS h FROM t", []string{"ts"}, ""},
+			{"SELECT DATE_DIFF(a, b, HOUR) AS h FROM t", []string{"a", "b"}, ""},
+			{"SELECT TIME_DIFF(t1, t2, HOUR) AS h FROM t", []string{"t1", "t2"}, ""},
+			{"SELECT LAST_DAY(a, HOUR) AS d FROM t", []string{"a"}, "unknown identifier HOUR"},
+			{"SELECT LAST_DAY(a, DATE) AS d FROM t", []string{"a"}, "unknown identifier DATE"},
+			{"SELECT DATE_TRUNC(DATE(a), NANOSECOND) AS d FROM t", []string{"a"}, "unknown identifier NANOSECOND"},
+			{"SELECT DATE_TRUNC(DATE(a), HOUR) AS d FROM t", []string{"a"}, "unknown identifier HOUR"},
+			{"SELECT DATE_DIFF(DATE '2026-01-01', d, HOUR) AS d FROM t", []string{"d"}, "unknown identifier HOUR"},
+			{"SELECT TIME_TRUNC(a, DAY) AS tm FROM t", []string{"a"}, "unknown identifier DAY"},
+			{"SELECT TIMESTAMP_DIFF(a, b, MONTH) AS d FROM t", []string{"a", "b"}, "unknown identifier MONTH"},
+			{"SELECT TIME_DIFF(t1, t2, DAY) AS d FROM t", []string{"t1", "t2"}, "unknown identifier DAY"},
+			{"SELECT TIME_DIFF(a, b, WEEK(MONDAY)) AS d FROM t", []string{"a", "b"}, "unknown function WEEK"},
+			{"SELECT DATE(time) AS d FROM t", []string{"a"}, "unknown identifier time"},
+			{"SELECT DATE(string) AS d FROM t", []string{"a"}, "unknown identifier string"},
+			{"SELECT DATE(datetime) AS d FROM t", []string{"a"}, "unknown identifier datetime"},
+			{"SELECT DATE_TRUNC(STRING(a), DAY) AS d FROM t", []string{"a"}, "unknown identifier DAY"},
+			{"SELECT DATE_DIFF(STRING(a), STRING(b), DAY) AS d FROM t", []string{"a", "b"}, "unknown identifier DAY"},
+			{"SELECT TIMESTAMP_TRUNC(STRING(a), HOUR) AS h FROM t", []string{"a"}, "unknown identifier HOUR"},
+			{"SELECT DATETIME_TRUNC(STRING(a), HOUR) AS h FROM t", []string{"a"}, "unknown identifier HOUR"},
+			{"SELECT TIME_TRUNC(STRING(a), HOUR) AS h FROM t", []string{"a"}, "unknown identifier HOUR"},
+			{"SELECT LAST_DAY(STRING(a), MONTH) AS d FROM t", []string{"a"}, "unknown identifier MONTH"},
+			{"SELECT TIMESTAMP_DIFF(STRING(a), STRING(b), DAY) AS d FROM t", []string{"a", "b"}, "unknown identifier DAY"},
+			{"SELECT DATE_DIFF(ts, DATE_TRUNC(ts, DAY), HOUR) AS h FROM t", []string{"ts"}, ""},
+			{"SELECT TIMESTAMP_DIFF(DATE '2026-01-01', DATE '2026-02-01', MONTH) AS m FROM t", []string{"a"}, ""},
+			{"SELECT TIMESTAMP_DIFF(DATE '2026-01-01', DATE '2026-02-01', HOUR) AS h FROM t", []string{"a"}, ""},
 		} {
 			problems := check(tc.sql, nil, tc.cols...)
 			switch {
@@ -4997,12 +5733,117 @@ func TestDashSQLParser(t *testing.T) {
 				t.Errorf("%q: problems %v, want one with %q", tc.sql, problems, tc.want)
 			}
 		}
+		typedCols := map[string]string{
+			"usage_hour": "TIMESTAMP",
+			"usage_date": "DATE",
+			"model":      "STRING",
+		}
+		checkTyped := func(sql string) []string {
+			t.Helper()
+			return dashCheckBranch(
+				mustParse(t, sql).branches[0],
+				dashSource{
+					cols:     dashSet([]string{"usage_hour", "usage_date", "model"}),
+					colTypes: typedCols,
+				},
+			)
+		}
+		for _, tc := range []struct {
+			sql  string
+			want string
+		}{
+			{"SELECT DATE_DIFF(usage_hour, DATE_TRUNC(usage_hour, DAY), HOUR) AS h FROM t", ""},
+			{"SELECT DATE_DIFF(DATETIME(usage_hour), DATE_TRUNC(DATETIME(usage_hour), DAY), HOUR) AS h FROM t", ""},
+			{"SELECT TIMESTAMP_DIFF(usage_date, DATE '2026-02-01', MONTH) AS m FROM t", ""},
+			{"SELECT TIMESTAMP_DIFF(usage_date, DATE '2026-02-01', HOUR) AS h FROM t", ""},
+			{"SELECT TIMESTAMP_DIFF(DATETIME(usage_hour), DATETIME(usage_hour), MONTH) AS m FROM t", ""},
+			{"SELECT DATE_TRUNC(usage_date, HOUR) AS d FROM t", "unknown identifier HOUR"},
+			{"SELECT DATE_TRUNC(model, DAY) AS d FROM t", "unknown identifier DAY"},
+			{"SELECT DATE_DIFF(usage_date, usage_hour, HOUR) AS h FROM t", "unknown identifier HOUR"},
+			{"SELECT TIMESTAMP_DIFF(usage_hour, usage_hour, MONTH) AS m FROM t", "unknown identifier MONTH"},
+			{"SELECT DATE_TRUNC(STRING(usage_hour), DAY) AS d FROM t", "unknown identifier DAY"},
+			{"SELECT DATE_DIFF(STRING(usage_hour), STRING(usage_hour), DAY) AS d FROM t", "unknown identifier DAY"},
+		} {
+			problems := checkTyped(tc.sql)
+			switch {
+			case tc.want == "" && len(problems) != 0:
+				t.Errorf("typed %q: unexpected problems %v", tc.sql, problems)
+			case tc.want != "" && !containsText(problems, tc.want):
+				t.Errorf("typed %q: problems %v, want one with %q", tc.sql, problems, tc.want)
+			}
+		}
+		// End-to-end Looker check: mutating usage_date to DATE_TRUNC(STRING(usage_hour), DAY)
+		// must fail dashValidateLooker.
+		baseFiles := dashLoadFileSet(t)
+		lookerFiles := baseFiles.clone()
+		const execSummary = "dashboards/looker_studio/queries/executive_summary.sql"
+		lookerFiles[execSummary] = strings.Replace(
+			lookerFiles[execSummary],
+			"  DATE(usage_hour) AS usage_date,",
+			"  DATE_TRUNC(STRING(usage_hour), DAY) AS usage_date,", 1,
+		)
+		if lookerFiles[execSummary] == baseFiles[execSummary] {
+			t.Fatalf("mutation did not change %s", execSummary)
+		}
+		if probs := dashValidateLooker(lookerFiles); len(probs) == 0 {
+			t.Errorf("dashValidateLooker accepted DATE_TRUNC(STRING(usage_hour), DAY) AS usage_date")
+		}
+		// End-to-end Looker column-type wiring check (both view and mart branches):
+		// DATE(DATE_TRUNC(model, DAY)) infers DATE so only dashCheckBranch with real
+		// column types catches model (STRING) passed to DATE_TRUNC.
+		lookerColTypeFiles := baseFiles.clone()
+		lookerColTypeFiles[execSummary] = strings.Replace(
+			lookerColTypeFiles[execSummary],
+			"  DATE(usage_hour) AS usage_date,",
+			"  DATE(DATE_TRUNC(model, DAY)) AS usage_date,", 1,
+		)
+		if lookerColTypeFiles[execSummary] == baseFiles[execSummary] {
+			t.Fatalf("column-type mutation did not change %s", execSummary)
+		}
+		lookerColProbs := dashValidateLooker(lookerColTypeFiles)
+		hasViewDayErr, hasMartDayErr := false, false
+		for _, prob := range lookerColProbs {
+			if strings.Contains(prob, "select item usage_date: unknown identifier DAY") {
+				if strings.Contains(prob, "mart m_gen_ai_model_costs_hourly") {
+					hasMartDayErr = true
+				} else {
+					hasViewDayErr = true
+				}
+			}
+		}
+		if !hasViewDayErr || !hasMartDayErr {
+			t.Errorf("dashValidateLooker(DATE(DATE_TRUNC(model, DAY))) = %v, want both view (%v) and mart (%v) unknown identifier DAY errors", lookerColProbs, hasViewDayErr, hasMartDayErr)
+		}
+		// End-to-end Grafana flat-branch column-type wiring check:
+		// DATE_TRUNC(model, DAY) must fail via dashSourceColumnTypes on v_gen_ai_model_costs.
+		grafanaColTypeFiles := baseFiles.clone()
+		mutGrafana, err := dashEditTarget("LLM calls", "rawSql", "SUM(call_count) AS llm_calls", "COUNT(DATE_TRUNC(model, DAY)) AS llm_calls")(grafanaColTypeFiles[dashGrafanaBQ])
+		if err != nil {
+			t.Fatalf("mutating Grafana LLM calls panel: %v", err)
+		}
+		grafanaColTypeFiles[dashGrafanaBQ] = mutGrafana
+		if probs := dashValidateGrafanaBQ(grafanaColTypeFiles); !containsText(probs, "unknown identifier DAY") {
+			t.Errorf("dashValidateGrafanaBQ(DATE_TRUNC(model, DAY)) = %v, want unknown identifier DAY", probs)
+		}
 		quals := map[string]map[string]bool{"t": {"a": true}}
 		if problems := check("SELECT t.a, t.nope FROM x AS t", quals, "a"); !containsText(problems, "t.nope is not a column") || containsText(problems, "t.a ") {
 			t.Errorf("qualified columns: problems %v, want only t.nope", problems)
 		}
-		if problems := check("SELECT COALESCE(t.date '2026-01-01', 'x') AS d FROM x AS t", quals, "a"); !containsText(problems, "t.date is not a column") {
-			t.Errorf("qualified typed-literal prefix: problems %v, want t.date is not a column", problems)
+		badLiteralSQL := "SELECT COALESCE(t.date '2026-01-01', 'x') AS d FROM x AS t"
+		if _, err := dashParseSQL(badLiteralSQL); err == nil {
+			t.Errorf("dashParseSQL(%q) = nil, want missing-comma error", badLiteralSQL)
+		}
+		qualDateSQL := "SELECT COALESCE(t.date, '2026-01-01') AS d FROM x AS t"
+		if problems := check(qualDateSQL, quals, "a"); !containsText(problems, "t.date is not a column") {
+			t.Errorf("dashCheckBranch(%q) = %v, want substring %q", qualDateSQL, problems, "t.date is not a column")
+		}
+		const dottedLit = "t.date '2026-01-01'"
+		toks, err := dashTokenize(dottedLit)
+		if err != nil {
+			t.Fatalf("dashTokenize(%q) error = %v, want nil", dottedLit, err)
+		}
+		if got := dashIsSyntaxKeywordAt(toks, 2, nil, nil, nil); got {
+			t.Errorf("dashIsSyntaxKeywordAt(%q, 2) = %v, want false", dottedLit, got)
 		}
 		if problems := check("SELECT x.a FROM x", map[string]map[string]bool{"x": {"a": true}}, "a"); len(problems) != 0 {
 			t.Errorf("unaliased qualified column: unexpected problems %v", problems)
@@ -5027,6 +5868,7 @@ func TestDashSQLParser(t *testing.T) {
 			{"unaliased valid", "SELECT AVG(per_session.turns) AS avg_turns FROM per_session", ""},
 			{"aliased valid", "SELECT AVG(p.turns) AS avg_turns FROM per_session AS p", ""},
 			{"aliased nonexistent", "SELECT AVG(p.nonexistent_col) AS avg_turns FROM per_session AS p", "p.nonexistent_col is not a column"},
+			{"outer date_trunc on string CTE column", "SELECT DATE_TRUNC(service_name, DAY) AS bad_day FROM per_session", "unknown identifier DAY"},
 		} {
 			sql, err := dashExpandGrafanaSQL(baseCTE + tc.outer)
 			if err != nil {
@@ -5085,6 +5927,21 @@ func TestDashSQLParser(t *testing.T) {
 			{"1e6", "FLOAT64"},
 			{"0x1e", "INT64"},
 			{"model + 1", ""},
+			{"DATETIME(model)", "DATETIME"},
+			{"TIME(model)", "TIME"},
+			{"STRING(total_input_tokens)", "STRING"},
+			{"DATE '2026-01-01'", "DATE"},
+			{"DATETIME '2026-01-01 00:00:00'", "DATETIME"},
+			{"TIME '12:00:00'", "TIME"},
+			{"DATE_TRUNC(DATE '2026-01-01', MONTH)", "DATE"},
+			{"DATE_TRUNC(TIMESTAMP '2026-01-01 00:00:00+00', DAY)", "TIMESTAMP"},
+			{"DATE_TRUNC(DATETIME '2026-01-01 00:00:00', HOUR)", "DATETIME"},
+			{"DATE_TRUNC(STRING(total_input_tokens), DAY)", ""},
+			{"DATE_DIFF(TIMESTAMP '2026-01-01 00:00:00+00', DATE_TRUNC(TIMESTAMP '2026-01-01 00:00:00+00', DAY), HOUR)", "INT64"},
+			{"DATE_DIFF(STRING(total_input_tokens), STRING(total_output_tokens), DAY)", ""},
+			{"DATE_ADD(STRING(total_input_tokens), INTERVAL 1 DAY)", ""},
+			{"ANY_VALUE(total_input_tokens HAVING MAX avg_duration_ms)", "INT64"},
+			{"CAST(total_input_tokens AS STRING FORMAT '999')", "STRING"},
 		} {
 			toks, err := dashTokenize(tc.expr)
 			if err != nil {
@@ -5092,6 +5949,164 @@ func TestDashSQLParser(t *testing.T) {
 			}
 			if got := dashInferExprType(toks, colTypes); got != tc.want {
 				t.Errorf("dashInferExprType(%q) = %q, want %q", tc.expr, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("alert_payload_typed_structs", func(t *testing.T) {
+		const alertFile = "deploy/continuous-queries/tool_error_rate_alert.sql"
+		files := dashLoadFileSet(t)
+		typedInner := files.clone()
+		typedInner[alertFile] = strings.Replace(
+			typedInner[alertFile],
+			"            status.code AS status_code\n",
+			"            status.code AS status_code,\n            STRUCT<id STRING, title STRING>(trace_id, span_id) AS ref\n", 1,
+		)
+		if typedInner[alertFile] == files[alertFile] {
+			t.Fatalf("mutation did not change %s for typedInner", alertFile)
+		}
+		keys, _, probs := dashAlertPayload(typedInner)
+		if len(probs) != 0 || !keys["ref"] {
+			t.Fatalf("dashAlertPayload(typedInner) = (keys=%v, probs=%v), want key ref and empty probs", keys, probs)
+		}
+
+		typedOuter := files.clone()
+		typedOuter[alertFile] = strings.Replace(
+			typedOuter[alertFile],
+			"        service_name,\n",
+			"        STRUCT<id STRING, title STRING>(service_name, name).id AS service_name,\n", 1,
+		)
+		if typedOuter[alertFile] == files[alertFile] {
+			t.Fatalf("mutation did not change %s for typedOuter", alertFile)
+		}
+		if _, _, probs := dashAlertPayload(typedOuter); len(probs) != 0 {
+			t.Fatalf("dashAlertPayload(typedOuter) = %v, want empty", probs)
+		}
+
+		directTyped := files.clone()
+		directTyped[alertFile] = strings.Replace(
+			directTyped[alertFile],
+			"        TO_JSON_STRING(\n          STRUCT(\n            name AS span_name,\n            JSON_VALUE(attributes, '$.\"gen_ai.operation.name\"') AS operation_name,\n            COALESCE(\n              JSON_VALUE(attributes, '$.\"gen_ai.agent.name\"'),\n              JSON_VALUE(attributes, '$.\"gcp.vertex.agent.name\"'),\n              JSON_VALUE(attributes, '$.\"gen_ai.main_agent.name\"')\n            ) AS agent_name,\n            JSON_VALUE(attributes, '$.\"gen_ai.tool.name\"') AS tool_name,\n            JSON_VALUE(attributes, '$.\"mcp.method.name\"') AS mcp_method_name,\n            JSON_VALUE(attributes, '$.\"error.type\"') AS error_type,\n            status.code AS status_code\n          )\n        ) AS payload",
+			"        TO_JSON_STRING(STRUCT<span_name STRING, status_code INT64>(name, status.code)) AS payload", 1,
+		)
+		if directTyped[alertFile] == files[alertFile] {
+			t.Fatalf("mutation did not change %s for directTyped", alertFile)
+		}
+		dKeys, _, dProbs := dashAlertPayload(directTyped)
+		if len(dProbs) != 0 || !dKeys["span_name"] || !dKeys["status_code"] {
+			t.Fatalf("dashAlertPayload(directTyped) = (keys=%v, probs=%v), want span_name & status_code and empty probs", dKeys, dProbs)
+		}
+
+		cteSpoof := files.clone()
+		cteSpoof[alertFile] = strings.Replace(
+			cteSpoof[alertFile],
+			"  SELECT\n",
+			"  WITH helper AS (\n    SELECT TO_JSON_STRING(STRUCT(1 AS x)) AS s FROM t\n  )\n  SELECT\n", 1,
+		)
+		if cteSpoof[alertFile] == files[alertFile] {
+			t.Fatalf("mutation did not change %s for cteSpoof", alertFile)
+		}
+		if _, _, probs := dashAlertPayload(cteSpoof); len(probs) != 0 {
+			t.Fatalf("dashAlertPayload(cteSpoof) = %v, want empty", probs)
+		}
+
+		typedOuterRoot := files.clone()
+		typedOuterRoot[alertFile] = strings.Replace(
+			typedOuterRoot[alertFile],
+			"      STRUCT(\n        CONCAT('TOOL_ERROR:', trace_id, ':', span_id) AS alert_id,\n        'TOOL_ERROR' AS alert_kind,\n        start_time AS event_time,\n        service_name,\n        trace_id,\n        span_id,\n        TO_JSON_STRING(\n          STRUCT(\n            name AS span_name,\n            JSON_VALUE(attributes, '$.\"gen_ai.operation.name\"') AS operation_name,\n            COALESCE(\n              JSON_VALUE(attributes, '$.\"gen_ai.agent.name\"'),\n              JSON_VALUE(attributes, '$.\"gcp.vertex.agent.name\"'),\n              JSON_VALUE(attributes, '$.\"gen_ai.main_agent.name\"')\n            ) AS agent_name,\n            JSON_VALUE(attributes, '$.\"gen_ai.tool.name\"') AS tool_name,\n            JSON_VALUE(attributes, '$.\"mcp.method.name\"') AS mcp_method_name,\n            JSON_VALUE(attributes, '$.\"error.type\"') AS error_type,\n            status.code AS status_code\n          )\n        ) AS payload\n      )",
+			"      STRUCT<alert_id STRING, alert_kind STRING, event_time TIMESTAMP, service_name STRING, trace_id STRING, span_id STRING, payload STRING>(\n        CONCAT('TOOL_ERROR:', trace_id, ':', span_id),\n        'TOOL_ERROR',\n        start_time,\n        service_name,\n        trace_id,\n        span_id,\n        TO_JSON_STRING(STRUCT<span_name STRING, status_code INT64>(name, status.code))\n      )", 1,
+		)
+		if typedOuterRoot[alertFile] == files[alertFile] {
+			t.Fatalf("mutation did not change %s for typedOuterRoot", alertFile)
+		}
+		tKeys, tKinds, tProbs := dashAlertPayload(typedOuterRoot)
+		if len(tProbs) != 0 || !tKeys["span_name"] || !tKinds["TOOL_ERROR"] {
+			t.Fatalf("dashAlertPayload(typedOuterRoot) = (keys=%v, kinds=%v, probs=%v), want empty probs", tKeys, tKinds, tProbs)
+		}
+
+		// Ensure typed STRUCT field names come from the type spec, not
+		// positional expression names like `name` or `status.code`.
+		const directSQL = "TO_JSON_STRING(STRUCT<span_name STRING, status_code INT64>(name, status.code))"
+		directToks, err := dashTokenize(directSQL)
+		if err != nil {
+			t.Fatalf("dashTokenize(%q) error = %v, want nil", directSQL, err)
+		}
+		directNames, directProbs := dashValidateInnerPayloadStructFields(directToks)
+		if len(directProbs) != 0 || !slices.Equal(directNames, []string{"span_name", "status_code"}) {
+			t.Fatalf("dashValidateInnerPayloadStructFields(%q) = (%v, %v), want ([span_name status_code], [])", directSQL, directNames, directProbs)
+		}
+
+		for _, nestedSQL := range []string{
+			"TO_JSON_STRING(STRUCT<span_name STRING, meta STRUCT<id STRING, title STRING>>(name, STRUCT('a', 'b')))",
+			"TO_JSON_STRING(STRUCT<span_name STRING, meta STRUCT<id STRING, title STRING> >(name, STRUCT('a', 'b')))",
+		} {
+			nestedToks, err := dashTokenize(nestedSQL)
+			if err != nil {
+				t.Fatalf("dashTokenize(%q) error = %v, want nil", nestedSQL, err)
+			}
+			nestedNames, nestedProbs := dashValidateInnerPayloadStructFields(nestedToks)
+			if len(nestedProbs) != 0 || !slices.Equal(nestedNames, []string{"span_name", "meta"}) {
+				t.Fatalf("dashValidateInnerPayloadStructFields(%q) = (%v, %v), want ([span_name meta], [])", nestedSQL, nestedNames, nestedProbs)
+			}
+		}
+
+		cteSpoofMessage := files.clone()
+		cteSpoofMessage[alertFile] = strings.Replace(
+			cteSpoofMessage[alertFile],
+			"  SELECT\n",
+			"  WITH helper AS (\n    SELECT TO_JSON_STRING(STRUCT(1 AS x)) AS message FROM t\n  )\n  SELECT\n", 1,
+		)
+		if cteSpoofMessage[alertFile] == files[alertFile] {
+			t.Fatalf("mutation did not change %s for cteSpoofMessage", alertFile)
+		}
+		if _, _, probs := dashAlertPayload(cteSpoofMessage); len(probs) != 0 {
+			t.Fatalf("dashAlertPayload(cteSpoofMessage) = %v, want empty", probs)
+		}
+
+		// Negative check: a valid helper CTE aliasing AS message must not mask
+		// an invalid exported outer query.
+		cteMaskingBrokenOuter := files.clone()
+		asIdx := strings.Index(cteMaskingBrokenOuter[alertFile], "AS (")
+		if asIdx < 0 {
+			t.Fatalf("%s missing AS (", alertFile)
+		}
+		cteMaskingBrokenOuter[alertFile] = cteMaskingBrokenOuter[alertFile][:asIdx] +
+			"AS (\n  WITH helper AS (\n    SELECT TO_JSON_STRING(STRUCT('a' AS alert_id, 'TOOL_ERROR' AS alert_kind, start_time AS event_time, service_name, trace_id, span_id, TO_JSON_STRING(STRUCT(name AS span_name)) AS payload)) AS message FROM t\n  )\n  SELECT 'broken' AS message FROM helper\n);"
+		if _, _, probs := dashAlertPayload(cteMaskingBrokenOuter); !containsText(probs, "no STRUCT of alert fields") {
+			t.Fatalf("dashAlertPayload(cteMaskingBrokenOuter) = %v, want missing-STRUCT error for broken exported query", probs)
+		}
+
+		// Negative check: outer typed STRUCT with 8 declarations and 7 arguments
+		// must fail arity validation.
+		typedOuterExtraDecl := files.clone()
+		typedOuterExtraDecl[alertFile] = strings.Replace(
+			typedOuterExtraDecl[alertFile],
+			"      STRUCT(\n        CONCAT('TOOL_ERROR:', trace_id, ':', span_id) AS alert_id,\n        'TOOL_ERROR' AS alert_kind,\n        start_time AS event_time,\n        service_name,\n        trace_id,\n        span_id,\n        TO_JSON_STRING(\n          STRUCT(\n            name AS span_name,\n            JSON_VALUE(attributes, '$.\"gen_ai.operation.name\"') AS operation_name,\n            COALESCE(\n              JSON_VALUE(attributes, '$.\"gen_ai.agent.name\"'),\n              JSON_VALUE(attributes, '$.\"gcp.vertex.agent.name\"'),\n              JSON_VALUE(attributes, '$.\"gen_ai.main_agent.name\"')\n            ) AS agent_name,\n            JSON_VALUE(attributes, '$.\"gen_ai.tool.name\"') AS tool_name,\n            JSON_VALUE(attributes, '$.\"mcp.method.name\"') AS mcp_method_name,\n            JSON_VALUE(attributes, '$.\"error.type\"') AS error_type,\n            status.code AS status_code\n          )\n        ) AS payload\n      )",
+			"      STRUCT<alert_id STRING, alert_kind STRING, event_time TIMESTAMP, service_name STRING, trace_id STRING, span_id STRING, payload STRING, extra STRING>(\n        CONCAT('TOOL_ERROR:', trace_id, ':', span_id),\n        'TOOL_ERROR',\n        start_time,\n        service_name,\n        trace_id,\n        span_id,\n        TO_JSON_STRING(STRUCT<span_name STRING, status_code INT64>(name, status.code))\n      )", 1,
+		)
+		if typedOuterExtraDecl[alertFile] == files[alertFile] {
+			t.Fatalf("mutation did not change %s for typedOuterExtraDecl", alertFile)
+		}
+		if _, _, probs := dashAlertPayload(typedOuterExtraDecl); !containsText(probs, "7 argument(s), want 8") {
+			t.Fatalf("dashAlertPayload(typedOuterExtraDecl) = %v, want arity error", probs)
+		}
+
+		for _, badSQL := range []string{
+			"TO_JSON_STRING(STRUCT<id STRING, title STRING>('only_one'))",
+			"TO_JSON_STRING(STRUCT<ARRAY<STRING>>(['a']))",
+			"TO_JSON_STRING(STRUCT<STRUCT<a STRING>>(STRUCT('a')))",
+			"TO_JSON_STRING(STRUCT<span_name STRING>(name AS wrong_alias))",
+			"TO_JSON_STRING(STRUCT<id STRING>>(name))",
+			"TO_JSON_STRING(STRUCT<id STRING INT64>(name))",
+			"TO_JSON_STRING(STRUCT<id ARRAY<STRING> INT64>(['a']))",
+			"TO_JSON_STRING(STRUCT<span_name STRING, meta STRUCT<id STRING INT64>>(name, STRUCT('a')))",
+		} {
+			badToks, err := dashTokenize(badSQL)
+			if err != nil {
+				t.Fatalf("dashTokenize(%q) error = %v, want nil", badSQL, err)
+			}
+			if gotNames, pProbs := dashValidateInnerPayloadStructFields(badToks); len(pProbs) == 0 {
+				t.Errorf("dashValidateInnerPayloadStructFields(%q) = (%v, %v), want non-empty problems", badSQL, gotNames, pProbs)
 			}
 		}
 	})

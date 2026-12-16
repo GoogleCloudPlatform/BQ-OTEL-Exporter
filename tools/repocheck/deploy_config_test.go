@@ -2610,6 +2610,9 @@ func TestHelmTemplatesRenderWithMissingOrNullValueBlocks(t *testing.T) {
 		{name: "telemetry.metrics null with persistentQueue enabled", edits: []helmValuesEdit{helmSet(nil, "telemetry", "metrics"), helmSet(true, "persistentQueue", "enabled")}, kind: "StatefulSet", fileStorage: true},
 		{name: "persistentQueue.serviceName omitted with persistentQueue enabled", edits: []helmValuesEdit{helmDrop("persistentQueue", "serviceName"), helmSet(true, "persistentQueue", "enabled")}, kind: "StatefulSet", fileStorage: true},
 		{name: "persistentQueue.serviceName null with persistentQueue enabled", edits: []helmValuesEdit{helmSet(nil, "persistentQueue", "serviceName"), helmSet(true, "persistentQueue", "enabled")}, kind: "StatefulSet", fileStorage: true},
+		// The receivers cases with persistentQueue enabled are regression
+		// coverage for the StatefulSet path: the templates already rendered
+		// them when the cases were added, so they do not prove a template fix.
 		{name: "receivers omitted falls back to default OTLP ports", edits: []helmValuesEdit{helmDrop("receivers")}, kind: "Deployment"},
 		{name: "receivers_omitted_persistent_queue_enabled", edits: []helmValuesEdit{helmDrop("receivers"), helmSet(true, "persistentQueue", "enabled")}, kind: "StatefulSet", fileStorage: true},
 		{name: "receivers null falls back to default OTLP ports", edits: []helmValuesEdit{helmSet(nil, "receivers")}, kind: "Deployment"},
@@ -3416,45 +3419,61 @@ func TestTerraformRetentionMatchesExporter(t *testing.T) {
 
 var terraformViewHeredocRE = regexp.MustCompile(`(?s)query\s*=\s*<<-?EOT\n(.*?)\n\s*EOT`)
 
-var terraformViewReplacer = strings.NewReplacer(
-	"${var.project_id}", "p",
-	"${google_bigquery_dataset.otel.dataset_id}", "d",
-	"${google_bigquery_table.otel_spans.table_id}", "otel_spans",
-	"${google_bigquery_table.otel_logs.table_id}", "otel_logs",
-	"${google_bigquery_table.otel_metrics.table_id}", "otel_metrics",
-	"${google_bigquery_table.otel_spans_dedup.table_id}", "otel_spans_dedup",
-	"${google_bigquery_table.otel_logs_dedup.table_id}", "otel_logs_dedup",
-	"${google_bigquery_table.otel_metrics_dedup.table_id}", "otel_metrics_dedup",
-	"${google_bigquery_table.v_gen_ai_spans.table_id}", "v_gen_ai_spans",
-	"${google_bigquery_table.v_gen_ai_metrics.table_id}", "v_gen_ai_metrics",
-	"${google_bigquery_table.v_mcp_spans.table_id}", "v_mcp_spans",
+const (
+	tfTestProject      = "tf_test_project"
+	tfTestDataset      = "tf_test_dataset"
+	tfTestSpans        = "tf_test_spans"
+	tfTestLogs         = "tf_test_logs"
+	tfTestMetrics      = "tf_test_metrics"
+	tfTestGenAISpans   = "tf_test_v_gen_ai_spans"
+	tfTestGenAIMetrics = "tf_test_v_gen_ai_metrics"
+	tfTestMCPSpans     = "tf_test_v_mcp_spans"
+)
+
+var terraformTableRefSubstitutions = map[string]string{
+	"otel_spans":                tfTestSpans,
+	"otel_logs":                 tfTestLogs,
+	"otel_metrics":              tfTestMetrics,
+	"otel_spans_dedup":          tfTestSpans + "_dedup",
+	"otel_logs_dedup":           tfTestLogs + "_dedup",
+	"otel_metrics_dedup":        tfTestMetrics + "_dedup",
+	schema.GenAISpansViewName:   tfTestGenAISpans,
+	schema.GenAIMetricsViewName: tfTestGenAIMetrics,
+	schema.MCPSpansViewName:     tfTestMCPSpans,
+}
+
+var terraformExporterViewSubstitutions = strings.NewReplacer(
+	"`"+tfTestProject+"."+tfTestDataset+"."+schema.GenAISpansViewName+"`", "`"+tfTestProject+"."+tfTestDataset+"."+tfTestGenAISpans+"`",
+	"`"+tfTestProject+"."+tfTestDataset+"."+schema.GenAIMetricsViewName+"`", "`"+tfTestProject+"."+tfTestDataset+"."+tfTestGenAIMetrics+"`",
+	"`"+tfTestProject+"."+tfTestDataset+"."+schema.MCPSpansViewName+"`", "`"+tfTestProject+"."+tfTestDataset+"."+tfTestMCPSpans+"`",
 )
 
 type terraformViewSpec struct {
 	resource string
+	refs     []string
 	query    string
 	args     []any
 }
 
 var terraformDedupViewSpecs = []terraformViewSpec{
-	{resource: "otel_spans_dedup", query: schema.SpansDedupViewQuery, args: []any{"p", "d", "otel_spans"}},
-	{resource: "otel_logs_dedup", query: schema.LogsDedupViewQuery, args: []any{"p", "d", "otel_logs"}},
-	{resource: "otel_metrics_dedup", query: schema.MetricsDedupViewQuery, args: []any{"p", "d", "otel_metrics"}},
+	{resource: "otel_spans_dedup", refs: []string{"otel_spans"}, query: schema.SpansDedupViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestSpans}},
+	{resource: "otel_logs_dedup", refs: []string{"otel_logs"}, query: schema.LogsDedupViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestLogs}},
+	{resource: "otel_metrics_dedup", refs: []string{"otel_metrics"}, query: schema.MetricsDedupViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestMetrics}},
 }
 
 var terraformCompanionViewSpecs = []terraformViewSpec{
-	{resource: schema.SpansAsAllSpansViewName, query: schema.SpansAsAllSpansViewQuery, args: []any{"p", "d", "otel_spans"}},
-	{resource: schema.LogsAsAllLogsViewName, query: schema.LogsAsAllLogsViewQuery, args: []any{"p", "d", "otel_logs"}},
-	{resource: schema.GenAISpansViewName, query: schema.GenAISpansViewQuery, args: []any{"p", "d", "otel_spans"}},
-	{resource: schema.GenAILogsViewName, query: schema.GenAILogsViewQuery, args: []any{"p", "d", "otel_logs", "otel_spans"}},
-	{resource: schema.GenAIMetricsViewName, query: schema.GenAIMetricsViewQuery, args: []any{"p", "d", "otel_metrics"}},
-	{resource: schema.GenAIMetricExemplarsViewName, query: schema.GenAIMetricExemplarsViewQuery, args: []any{"p", "d", "otel_spans"}},
-	{resource: schema.GenAIModelCostsViewName, query: schema.GenAIModelCostsViewQuery, args: []any{"p", "d"}},
-	{resource: schema.GenAISessionsViewName, query: schema.GenAISessionsViewQuery, args: []any{"p", "d"}},
-	{resource: schema.GenAIToolUsageViewName, query: schema.GenAIToolUsageViewQuery, args: []any{"p", "d"}},
-	{resource: schema.GenAIAgentTrajectoryViewName, query: schema.GenAIAgentTrajectoryViewQuery, args: []any{"p", "d"}},
-	{resource: schema.MCPSpansViewName, query: schema.MCPSpansViewQuery, args: []any{"p", "d", "otel_spans"}},
-	{resource: schema.MCPToolUsageViewName, query: schema.MCPToolUsageViewQuery, args: []any{"p", "d"}},
+	{resource: schema.SpansAsAllSpansViewName, refs: []string{"otel_spans_dedup"}, query: schema.SpansAsAllSpansViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestSpans}},
+	{resource: schema.LogsAsAllLogsViewName, refs: []string{"otel_logs"}, query: schema.LogsAsAllLogsViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestLogs}},
+	{resource: schema.GenAISpansViewName, refs: []string{"otel_spans_dedup"}, query: schema.GenAISpansViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestSpans}},
+	{resource: schema.GenAILogsViewName, refs: []string{"otel_logs_dedup", "otel_spans_dedup"}, query: schema.GenAILogsViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestLogs, tfTestSpans}},
+	{resource: schema.GenAIMetricsViewName, refs: []string{"otel_metrics_dedup"}, query: schema.GenAIMetricsViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestMetrics}},
+	{resource: schema.GenAIMetricExemplarsViewName, refs: []string{schema.GenAIMetricsViewName, "otel_spans_dedup"}, query: schema.GenAIMetricExemplarsViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestSpans}},
+	{resource: schema.GenAIModelCostsViewName, refs: []string{schema.GenAISpansViewName}, query: schema.GenAIModelCostsViewQuery, args: []any{tfTestProject, tfTestDataset}},
+	{resource: schema.GenAISessionsViewName, refs: []string{schema.GenAISpansViewName}, query: schema.GenAISessionsViewQuery, args: []any{tfTestProject, tfTestDataset}},
+	{resource: schema.GenAIToolUsageViewName, refs: []string{schema.GenAISpansViewName}, query: schema.GenAIToolUsageViewQuery, args: []any{tfTestProject, tfTestDataset}},
+	{resource: schema.GenAIAgentTrajectoryViewName, refs: []string{schema.GenAISpansViewName}, query: schema.GenAIAgentTrajectoryViewQuery, args: []any{tfTestProject, tfTestDataset}},
+	{resource: schema.MCPSpansViewName, refs: []string{"otel_spans_dedup"}, query: schema.MCPSpansViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestSpans}},
+	{resource: schema.MCPToolUsageViewName, refs: []string{schema.MCPSpansViewName}, query: schema.MCPToolUsageViewQuery, args: []any{tfTestProject, tfTestDataset}},
 }
 
 func normalizeCompanionViewSQL(sql string) string {
@@ -3471,6 +3490,35 @@ func normalizeCompanionViewSQL(sql string) string {
 	return collapsed
 }
 
+func substituteTerraformQueryRefs(resource, rawQuery string, refs []string) (string, string) {
+	if len(refs) == 0 {
+		return "", fmt.Sprintf("%s has no expected Terraform table references configured", resource)
+	}
+	activeSQL := testsupport.StripSQLComments(rawQuery)
+	pairs := make([]string, 0, 4+2*len(refs))
+	pairs = append(pairs,
+		"${var.project_id}", tfTestProject,
+		"${google_bigquery_dataset.otel.dataset_id}", tfTestDataset,
+	)
+	for _, ref := range refs {
+		sub, ok := terraformTableRefSubstitutions[ref]
+		if !ok {
+			return "", fmt.Sprintf("%s configures unknown Terraform table reference %q", resource, ref)
+		}
+		wantRef := "`${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table." + ref + ".table_id}`"
+		if !strings.Contains(activeSQL, wantRef) {
+			return "", fmt.Sprintf("%s must reference %s directly via Terraform resource interpolation", resource, wantRef)
+		}
+		pairs = append(pairs, "${google_bigquery_table."+ref+".table_id}", sub)
+	}
+	substituted := strings.NewReplacer(pairs...).Replace(rawQuery)
+	if i := strings.Index(substituted, "${"); i >= 0 {
+		return "", fmt.Sprintf("%s contains an unexpected Terraform interpolation near %q",
+			resource, substituted[i:min(len(substituted), i+60)])
+	}
+	return substituted, ""
+}
+
 func terraformViewSQLProblem(mainTF string, tc terraformViewSpec) string {
 	block := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_table" "`+tc.resource+`"`)
 	if block == "" {
@@ -3480,13 +3528,12 @@ func terraformViewSQLProblem(mainTF string, tc terraformViewSpec) string {
 	if m == nil {
 		return fmt.Sprintf("google_bigquery_table.%s has no <<EOT or <<-EOT view query heredoc", tc.resource)
 	}
-	tfQuery := terraformViewReplacer.Replace(m[1])
-	if i := strings.Index(tfQuery, "${"); i >= 0 {
-		return fmt.Sprintf("google_bigquery_table.%s contains an unexpected Terraform interpolation near %q",
-			tc.resource, tfQuery[i:min(len(tfQuery), i+60)])
+	tfQuery, problem := substituteTerraformQueryRefs("google_bigquery_table."+tc.resource, m[1], tc.refs)
+	if problem != "" {
+		return problem
 	}
 	got := normalizeCompanionViewSQL(tfQuery)
-	want := normalizeCompanionViewSQL(fmt.Sprintf(tc.query, tc.args...))
+	want := normalizeCompanionViewSQL(terraformExporterViewSubstitutions.Replace(fmt.Sprintf(tc.query, tc.args...)))
 	if got != want {
 		return fmt.Sprintf("Terraform view %s SQL does not match exporter view SQL:\n--- terraform ---\n%s\n--- exporter ---\n%s",
 			tc.resource, got, want)
@@ -3495,17 +3542,50 @@ func terraformViewSQLProblem(mainTF string, tc terraformViewSpec) string {
 }
 
 func replaceTerraformViewBlock(mainTF, resource, old, repl string) string {
-	header := `resource "google_bigquery_table" "` + resource + `" {`
-	start := strings.Index(mainTF, header)
-	if start < 0 {
+	return testsupport.ReplaceTerraformBlock(mainTF, `resource "google_bigquery_table" "`+resource+`"`, old, repl)
+}
+
+var terraformDedupOrderByRE = regexp.MustCompile(`(?s)(ORDER BY\s+)(.*?)(\s*\)\s*=\s*1)`)
+
+type terraformDedupOrderByMutationCase struct {
+	name     string
+	spec     terraformViewSpec
+	newOrder string
+}
+
+var terraformDedupOrderByMutations = []terraformDedupOrderByMutationCase{
+	{
+		name:     "otel_spans_dedup_order_by_rewrite",
+		spec:     terraformDedupViewSpecs[0],
+		newOrder: "receive_time_unix_nano ASC",
+	},
+	{
+		name:     "otel_logs_dedup_order_by_rewrite",
+		spec:     terraformDedupViewSpecs[1],
+		newOrder: "receive_time ASC",
+	},
+	{
+		name:     "otel_metrics_dedup_order_by_rewrite",
+		spec:     terraformDedupViewSpecs[2],
+		newOrder: "receive_time ASC",
+	},
+}
+
+func mutateTerraformDedupOrderBy(mainTF, resource, newOrder string) string {
+	block := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_table" "`+resource+`"`)
+	if block == "" {
 		return mainTF
 	}
-	endRel := strings.Index(mainTF[start:], "\n}")
-	if endRel < 0 {
+	m := terraformViewHeredocRE.FindStringSubmatch(block)
+	if m == nil {
 		return mainTF
 	}
-	end := start + endRel + 2
-	return mainTF[:start] + strings.Replace(mainTF[start:end], old, repl, 1) + mainTF[end:]
+	loc := terraformDedupOrderByRE.FindStringSubmatchIndex(m[1])
+	if loc == nil {
+		return mainTF
+	}
+	mutatedQuery := m[1][:loc[4]] + newOrder + m[1][loc[5]:]
+	return replaceTerraformViewBlock(mainTF, resource, m[1], mutatedQuery)
 }
 
 // Each dedup and companion view in deploy/terraform/main.tf must match the SQL
@@ -3523,35 +3603,105 @@ func TestTerraformCompanionViewsMatchExporter(t *testing.T) {
 	}
 }
 
-func TestTerraformDedupCompanionViewsRejectOrderByMutations(t *testing.T) {
+func TestTerraformCompanionViewsRejectRefBypassesAndHeredocBraces(t *testing.T) {
 	mainTF := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
+	specByResource := make(map[string]terraformViewSpec)
+	for _, spec := range append(slices.Clone(terraformDedupViewSpecs), terraformCompanionViewSpecs...) {
+		specByResource[spec.resource] = spec
+	}
+
 	for _, tc := range []struct {
 		name     string
-		spec     terraformViewSpec
-		oldOrder string
-		newOrder string
+		resource string
+		old      string
+		repl     string
+		wantSub  string
 	}{
 		{
-			name:     "otel_spans_dedup_order_by_rewrite",
-			spec:     terraformDedupViewSpecs[0],
-			oldOrder: "end_time_unix_nano DESC,\n          receive_time_unix_nano DESC",
-			newOrder: "receive_time_unix_nano ASC",
+			name:     "rejects_literal_otel_logs_in_dedup_view",
+			resource: "otel_logs_dedup",
+			old:      "${google_bigquery_table.otel_logs.table_id}",
+			repl:     "otel_logs",
+			wantSub:  "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs.table_id}`",
 		},
 		{
-			name:     "otel_logs_dedup_order_by_rewrite",
-			spec:     terraformDedupViewSpecs[1],
-			oldOrder: "receive_time_unix_nano DESC,\n          receive_time DESC",
-			newOrder: "receive_time ASC",
+			name:     "rejects_literal_otel_metrics_in_dedup_view",
+			resource: "otel_metrics_dedup",
+			old:      "${google_bigquery_table.otel_metrics.table_id}",
+			repl:     "otel_metrics",
+			wantSub:  "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_metrics.table_id}`",
 		},
 		{
-			name:     "otel_metrics_dedup_order_by_rewrite",
-			spec:     terraformDedupViewSpecs[2],
-			oldOrder: "receive_time_unix_nano DESC",
-			newOrder: "receive_time ASC",
+			name:     "rejects_literal_otel_logs_even_when_comment_mentions_interpolation",
+			resource: schema.LogsAsAllLogsViewName,
+			old:      "FROM `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs.table_id}`",
+			repl:     "-- `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs.table_id}`\n      FROM `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.otel_logs`",
+			wantSub:  "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs.table_id}`",
+		},
+		{
+			name:     "rejects_suffix_built_dedup_ref_on_metrics_companion",
+			resource: schema.GenAIMetricsViewName,
+			old:      "${google_bigquery_table.otel_metrics_dedup.table_id}",
+			repl:     "${google_bigquery_table.otel_metrics.table_id}_dedup",
+			wantSub:  "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_metrics_dedup.table_id}`",
+		},
+		{
+			name:     "rejects_suffix_built_dedup_ref_on_spans_companion",
+			resource: schema.GenAISpansViewName,
+			old:      "${google_bigquery_table.otel_spans_dedup.table_id}",
+			repl:     "${google_bigquery_table.otel_spans.table_id}_dedup",
+			wantSub:  "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_spans_dedup.table_id}`",
+		},
+		{
+			name:     "rejects_literal_companion_view_name",
+			resource: schema.GenAIModelCostsViewName,
+			old:      "${google_bigquery_table.v_gen_ai_spans.table_id}",
+			repl:     "v_gen_ai_spans",
+			wantSub:  "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.v_gen_ai_spans.table_id}`",
+		},
+		{
+			name:     "column_zero_brace_inside_heredoc_does_not_truncate_parity_check",
+			resource: "otel_metrics_dedup",
+			old:      "SELECT *",
+			repl:     "SELECT *\n-- column-0 } inside heredoc\n}\n",
+			wantSub:  "Terraform view otel_metrics_dedup SQL does not match exporter view SQL",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mutated := replaceTerraformViewBlock(mainTF, tc.spec.resource, tc.oldOrder, tc.newOrder)
+			mutated := replaceTerraformViewBlock(mainTF, tc.resource, tc.old, tc.repl)
+			if mutated == mainTF {
+				t.Fatalf("mutation %s did not modify %s block", tc.name, tc.resource)
+			}
+			got := terraformViewSQLProblem(mutated, specByResource[tc.resource])
+			if !strings.Contains(got, tc.wantSub) {
+				t.Fatalf("terraformViewSQLProblem(%s, %q) = %q, want substring %q", tc.name, tc.resource, got, tc.wantSub)
+			}
+		})
+	}
+
+	t.Run("column_zero_brace_inside_heredoc_still_allows_valid_replacement_past_brace", func(t *testing.T) {
+		withBraceComment := replaceTerraformViewBlock(mainTF, "otel_metrics_dedup", "SELECT *", "/*\n}\n*/\n      SELECT *")
+		if withBraceComment == mainTF {
+			t.Fatal("failed to inject column-0 brace comment into otel_metrics_dedup")
+		}
+		// Replacing ORDER BY after the column-0 brace inside the heredoc must still
+		// succeed across both check and mutation helpers.
+		mutated := mutateTerraformDedupOrderBy(withBraceComment, "otel_metrics_dedup", "receive_time ASC")
+		if mutated == withBraceComment {
+			t.Fatal("mutateTerraformDedupOrderBy truncated at column-0 brace inside heredoc")
+		}
+		got := terraformViewSQLProblem(mutated, specByResource["otel_metrics_dedup"])
+		if !strings.Contains(got, "Terraform view otel_metrics_dedup SQL does not match exporter view SQL") {
+			t.Fatalf("got %q, want SQL mismatch after column-0 brace", got)
+		}
+	})
+}
+
+func TestTerraformDedupCompanionViewsRejectOrderByMutations(t *testing.T) {
+	mainTF := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
+	for _, tc := range terraformDedupOrderByMutations {
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := mutateTerraformDedupOrderBy(mainTF, tc.spec.resource, tc.newOrder)
 			if mutated == mainTF {
 				t.Fatalf("mutation %s did not modify %s block", tc.name, tc.spec.resource)
 			}
@@ -3562,6 +3712,21 @@ func TestTerraformDedupCompanionViewsRejectOrderByMutations(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("reformatted_order_by_whitespace_is_still_mutated_and_rejected", func(t *testing.T) {
+		reformatted := mutateTerraformDedupOrderBy(mainTF, "otel_spans_dedup", "end_time_unix_nano DESC, receive_time_unix_nano DESC")
+		if problem := terraformViewSQLProblem(reformatted, terraformDedupViewSpecs[0]); problem != "" {
+			t.Fatalf("harmlessly reformatted ORDER BY unexpectedly failed: %s", problem)
+		}
+		mutated := mutateTerraformDedupOrderBy(reformatted, "otel_spans_dedup", "receive_time_unix_nano ASC")
+		if mutated == reformatted {
+			t.Fatal("mutateTerraformDedupOrderBy failed to mutate reformatted ORDER BY clause")
+		}
+		got := terraformViewSQLProblem(mutated, terraformDedupViewSpecs[0])
+		if !strings.Contains(got, "Terraform view otel_spans_dedup SQL does not match exporter view SQL") {
+			t.Fatalf("got %q, want SQL mismatch", got)
+		}
+	})
 }
 
 // Strict Collector v0.166.0 service.telemetry schema (matching
@@ -3968,9 +4133,11 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 		// the template helper), while accepting the 54-char helper
 		// boundary (63-char `<release>-headless`) and explicit DNS-1035
 		// overrides on digit-leading releases. Helm CLI itself enforces
-		// a 53-character release name limit, so the user-facing error
-		// recommends at most 53 characters and scopes the pin advice to
-		// installs whose existing spec.serviceName already matches.
+		// a 53-character release name limit, but a StatefulSet pod's
+		// controller-revision-hash label only fits a 52-character name,
+		// so the user-facing error recommends at most 52 characters and
+		// scopes the pin advice to installs whose existing
+		// spec.serviceName already matches.
 		for _, badDefaultRel := range []string{"1-prod", "123", "1e3", "My-Prod", long55Release} {
 			for _, unpinned := range []helmValuesEdit{
 				helmSet("", "persistentQueue", "serviceName"),
@@ -3989,7 +4156,8 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 							"pin persistentQueue.serviceName=",
 							"whose spec.serviceName already equals",
 							"--cascade=orphan",
-							"53 characters",
+							statefulSetNameAdvice,
+							"controller-revision-hash",
 							fmt.Sprintf("already equals %q", badDefaultRel),
 							fmt.Sprintf("pin persistentQueue.serviceName=%q", badDefaultRel),
 							fmt.Sprintf("already %q from an unreleased build", badDefaultRel+"-headless"),
@@ -3999,8 +4167,10 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 								t.Errorf("%s error for unpinned release %q = %v, missing %q", tmpl, badDefaultRel, err, wantSubstr)
 							}
 						}
-						if strings.Contains(errText, "54 characters") {
-							t.Errorf("%s error for unpinned release %q = %v, unexpectedly recommends 54 characters", tmpl, badDefaultRel, err)
+						for _, stale := range []string{"at most 53 characters", "54 characters"} {
+							if strings.Contains(errText, stale) {
+								t.Errorf("%s error for unpinned release %q = %v, unexpectedly recommends %s", tmpl, badDefaultRel, err, stale)
+							}
 						}
 					}
 				}
@@ -4481,7 +4651,8 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			"DNS-1123",
 			"DNS-1035",
 			"1-prod",
-			"53 characters",
+			statefulSetNameAdvice,
+			"controller-revision-hash",
 			"fresh installs",
 			"offline upgrades",
 			"distinct from `<release>`",
@@ -4495,8 +4666,6 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			"for offline upgrades of an existing digit-leading DNS-1123 release whose `StatefulSet.spec.serviceName` already equals `<release>`",
 			"53-character release-name limit",
 			"do **not** use `helm upgrade --dry-run=server`",
-			"helm get values <release> -n <namespace> -o yaml > current-values.yaml",
-			"helm template <release> deploy/helm/bigquery-otel-collector",
 			"collector-h",
 			"templates/service.yaml",
 		} {
@@ -4504,26 +4673,13 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 				t.Errorf("deploy/README.md is missing required operator guidance %q", want)
 			}
 		}
-		getValuesIdx := strings.Index(readme, "helm get values <release> -n <namespace> -o yaml > current-values.yaml")
-		preCutoverIdx := strings.Index(readme, "helm template <release> deploy/helm/bigquery-otel-collector")
-		orphanIdx := strings.Index(readme, "kubectl delete statefulset <release> --cascade=orphan")
-		upgradeIdx := strings.Index(readme, "helm upgrade <release> deploy/helm/bigquery-otel-collector")
-		if getValuesIdx < 0 || preCutoverIdx < 0 || orphanIdx < 0 || upgradeIdx < 0 ||
-			getValuesIdx >= preCutoverIdx || preCutoverIdx >= orphanIdx || orphanIdx >= upgradeIdx {
-			t.Errorf("deploy/README.md cutover command order invalid (getValues=%d preRender=%d orphan=%d upgrade=%d)", getValuesIdx, preCutoverIdx, orphanIdx, upgradeIdx)
-		}
-		cutoverTemplateCmd := regexp.MustCompile(`(?s)helm template <release> deploy/helm/bigquery-otel-collector -n <namespace> \\\r?\n\s*-f current-values\.yaml \\\r?\n\s*--set persistentQueue\.enabled=true \\\r?\n\s*--set persistentQueue\.serviceName=""`)
-		if !cutoverTemplateCmd.MatchString(readme) {
-			t.Error("deploy/README.md cutover helm template pre-render must pass -f current-values.yaml, --set persistentQueue.enabled=true, and --set persistentQueue.serviceName=\"\"")
-		}
-		cutoverUpgradeCmd := regexp.MustCompile(`(?s)helm upgrade <release> deploy/helm/bigquery-otel-collector -n <namespace> \\\r?\n\s*-f current-values\.yaml \\\r?\n\s*--set persistentQueue\.enabled=true \\\r?\n\s*--set persistentQueue\.serviceName=""`)
-		if !cutoverUpgradeCmd.MatchString(readme) {
-			t.Error("deploy/README.md cutover helm upgrade must pass -f current-values.yaml, --set persistentQueue.enabled=true, and --set persistentQueue.serviceName=\"\"")
-		}
+		// TestHelmStatefulSetCutoverRunbookStopsAtFirstFailure checks and
+		// runs the cutover block itself.
 		for _, forbid := range []string{
 			"skips that explicit-name check and still renders",
 			"--set persistentQueue.serviceName=<release>",
 			"persistentQueue.serviceName: <release>",
+			"at most 53 characters",
 			"54 characters",
 			"maxReleaseNameLength",
 		} {
@@ -4539,13 +4695,15 @@ func TestCollectorSelfTelemetryAndHeadlessService(t *testing.T) {
 			t.Error("deploy/README.md is missing the fenced YAML ServiceMonitor example quoting \"<release>\" and selecting app.kubernetes.io/component: collector and endpoints[].port: metrics")
 		}
 		valuesYAML := testsupport.ReadRepoText(t, helmChartDir+"/values.yaml")
-		for _, want := range []string{"Flux", "HelmRelease", "Argo CD", "DNS-1123", "DNS-1035", `distinct from "<release>"`, "digit-leading release", "53 characters", "fresh installs", "1-prod", `already equals "<release>"`, "--cascade=orphan", "templates/service.yaml"} {
+		for _, want := range []string{"Flux", "HelmRelease", "Argo CD", "DNS-1123", "DNS-1035", `distinct from "<release>"`, "digit-leading release", statefulSetNameAdvice, "controller-revision-hash", "fresh installs", "1-prod", `already equals "<release>"`, "--cascade=orphan", "templates/service.yaml"} {
 			if !strings.Contains(valuesYAML, want) {
 				t.Errorf("%s/values.yaml is missing %q in persistentQueue.serviceName guidance", helmChartDir, want)
 			}
 		}
-		if strings.Contains(valuesYAML, "54 characters") {
-			t.Errorf("%s/values.yaml still recommends 54 characters instead of Helm's 53-character limit", helmChartDir)
+		for _, stale := range []string{"at most 53 characters", "54 characters"} {
+			if strings.Contains(valuesYAML, stale) {
+				t.Errorf("%s/values.yaml still recommends %s for a StatefulSet release name instead of %s", helmChartDir, stale, statefulSetNameAdvice)
+			}
 		}
 		if strings.Contains(valuesYAML, "skips that check and still renders") {
 			t.Errorf("%s/values.yaml still contains stale guidance claiming digit-leading empty serviceName renders -headless", helmChartDir)
@@ -4833,6 +4991,559 @@ func TestHelmServiceNameMonitorPortAndLiteralNil(t *testing.T) {
 		}
 		if comp := testsupport.YAMLPath(svcDocs[0], "spec", "selector", "app.kubernetes.io/component"); comp != nil {
 			t.Errorf("primary Service pod selector must omit app.kubernetes.io/component, got %v", comp)
+		}
+	})
+}
+
+// A StatefulSet labels each of its pods controller-revision-hash
+// "<name>-<hash>". The hash is a 32-bit number in decimal, so it has at most
+// 10 characters, and a label value holds at most 63. Only a StatefulSet name
+// of up to 52 characters, one fewer than Helm's 53-character release name
+// limit, can therefore always be labeled.
+const (
+	k8sLabelValueMaxLen           = 63
+	statefulSetRevisionHashMaxLen = 10
+	statefulSetNameMaxLen         = k8sLabelValueMaxLen - len("-") - statefulSetRevisionHashMaxLen
+)
+
+// statefulSetNameAdvice is how the chart and deploy/README.md word that bound
+// for a release that renders a StatefulSet.
+var statefulSetNameAdvice = fmt.Sprintf("at most %d characters", statefulSetNameMaxLen)
+
+// The cutover notes in deploy/README.md rest on how deployment.yaml renders
+// spec.replicas, because a StatefulSet that is orphan-deleted and created
+// again keeps only as many pods as it renders replicas: the chart takes them
+// from replicaCount, and leaves the field out while an HPA owns the count.
+func TestHelmWorkloadReplicasFollowAutoscaling(t *testing.T) {
+	for _, tc := range []struct {
+		kind            string
+		persistentQueue bool
+	}{
+		{kind: "Deployment"},
+		{kind: "StatefulSet", persistentQueue: true},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			// --set delivers a count as int64 and a values file as float64.
+			for _, replicaCount := range []any{int64(4), float64(4)} {
+				values := helmValues(t, map[string]any{
+					"persistentQueue": map[string]any{"enabled": tc.persistentQueue},
+					"replicaCount":    replicaCount,
+				})
+				doc := testsupport.ParseYAMLMap(t, "deployment.yaml", renderHelmTemplateWithValues(t, "deployment.yaml", values))
+				if got := doc["kind"]; got != tc.kind {
+					t.Fatalf("deployment.yaml kind = %v, want %s", got, tc.kind)
+				}
+				if got := testsupport.YAMLPath(doc, "spec", "replicas"); got != 4 {
+					t.Errorf("%s spec.replicas with replicaCount %T(%v) and autoscaling off = %#v, want 4", tc.kind, replicaCount, replicaCount, got)
+				}
+			}
+
+			values := helmValues(t, map[string]any{
+				"persistentQueue": map[string]any{"enabled": tc.persistentQueue},
+				"replicaCount":    int64(4),
+				"autoscaling":     map[string]any{"enabled": true, "minReplicas": int64(6)},
+			})
+			doc := testsupport.ParseYAMLMap(t, "autoscaled deployment.yaml", renderHelmTemplateWithValues(t, "deployment.yaml", values))
+			spec, _ := doc["spec"].(map[string]any)
+			if spec == nil {
+				t.Fatalf("the autoscaled %s has no spec", tc.kind)
+			}
+			if got, ok := spec["replicas"]; ok {
+				t.Errorf("%s spec.replicas with autoscaling on = %#v, want the field left out so that the HPA owns the replica count", tc.kind, got)
+			}
+			hpa := testsupport.ParseYAMLMap(t, "hpa.yaml", renderHelmTemplateWithValues(t, "hpa.yaml", values))
+			if got := testsupport.YAMLPath(hpa, "spec", "scaleTargetRef", "kind"); got != tc.kind {
+				t.Errorf("hpa.yaml scaleTargetRef.kind = %v, want %s", got, tc.kind)
+			}
+			if got := testsupport.YAMLPath(hpa, "spec", "minReplicas"); got != 6 {
+				t.Errorf("hpa.yaml minReplicas with autoscaling.minReplicas=6 = %#v, want 6", got)
+			}
+		})
+	}
+}
+
+// statefulSetCutoverBlock returns the fenced shell block of deploy/README.md
+// that orphans the StatefulSet, without the indentation it has inside its
+// list item, so that it reads as an operator pastes it.
+func statefulSetCutoverBlock(readme string) (string, error) {
+	var bodies []string
+	for _, b := range extractFencedBlocks(readme) {
+		if (b.lang == "bash" || b.lang == "sh") && strings.Contains(b.body, "--cascade=orphan") {
+			bodies = append(bodies, b.body)
+		}
+	}
+	if len(bodies) != 1 {
+		return "", fmt.Errorf("deploy/README.md has %d fenced shell blocks that pass --cascade=orphan, want exactly 1", len(bodies))
+	}
+	lines := docsLines(bodies[0])
+	indent := -1
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if n := len(line) - len(strings.TrimLeft(line, " ")); indent < 0 || n < indent {
+			indent = n
+		}
+	}
+	for i, line := range lines {
+		if indent > 0 && len(line) >= indent {
+			lines[i] = line[indent:]
+		}
+	}
+	return strings.Join(lines, "\n") + "\n", nil
+}
+
+// cutoverBlockSteps are the commands of the cutover block in the order that
+// keeps the orphan delete behind every check: the export of the last deployed
+// revision, the refusal of an empty export, and the offline pre-render with
+// the arguments the upgrade then reuses.
+var cutoverBlockSteps = []string{
+	`helm history "$release" -n "$namespace" -o json`,
+	`helm get values "$release" -n "$namespace" --revision "$revision" -o yaml > current-values.yaml`,
+	`[ -s current-values.yaml ]`,
+	`helm template "$release" deploy/helm/bigquery-otel-collector -n "$namespace" "${cutover_args[@]}"`,
+	`kubectl delete statefulset "$release" --cascade=orphan -n "$namespace"`,
+	`helm upgrade "$release" deploy/helm/bigquery-otel-collector -n "$namespace" "${cutover_args[@]}"`,
+}
+
+// cutoverBlockProblems reports, from the text of the cutover block alone,
+// what would let it reach the orphan delete after a failed step: it has to be
+// one subshell that turns on errexit, nounset and pipefail before any other
+// command, and run cutoverBlockSteps in order. The check needs no shell, so
+// it also runs where the block cannot be executed.
+func cutoverBlockProblems(block string) []string {
+	var problems []string
+	var code []string
+	for _, line := range docsLines(block) {
+		if trimmed := strings.TrimSpace(line); trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			code = append(code, trimmed)
+		}
+	}
+	if len(code) < 3 || code[0] != "(" || code[len(code)-1] != ")" {
+		problems = append(problems, "the cutover block must be one ( ... ) subshell, so that a failed step ends all of it")
+	}
+	if len(code) < 2 || code[1] != "set -euo pipefail" {
+		problems = append(problems, "the cutover subshell must run `set -euo pipefail` before any other command")
+	}
+	at := 0
+	for _, step := range cutoverBlockSteps {
+		i := strings.Index(block[at:], step)
+		switch {
+		case i >= 0:
+			at += i + len(step)
+		case strings.Contains(block, step):
+			problems = append(problems, fmt.Sprintf("the cutover block runs `%s` out of order", step))
+		default:
+			problems = append(problems, fmt.Sprintf("the cutover block does not run `%s`", step))
+		}
+	}
+	if strings.Contains(block, "--dry-run") {
+		problems = append(problems, "the cutover block must pre-render offline with helm template, not with --dry-run")
+	}
+	return problems
+}
+
+// cutoverStandIns defines helm, kubectl and jq as shell functions for a run
+// of the cutover block. helm and kubectl record their arguments and exit 1
+// for the step named by CUTOVER_FAIL_STEP; jq is the real one, by absolute
+// path. The block runs with an empty PATH, so a command it gains later cannot
+// reach a real cluster from the test.
+const cutoverStandIns = `
+readonly PATH HOME CUTOVER_REC_DIR CUTOVER_JQ CUTOVER_FAIL_STEP CUTOVER_HISTORY_JSON CUTOVER_EXPORTED_VALUES
+cutover_record() {
+  local n=1
+  while [ -e "$CUTOVER_REC_DIR/call_${n}.args" ]; do n=$((n + 1)); done
+  printf '%s\0' "$@" > "$CUTOVER_REC_DIR/call_${n}.args"
+}
+helm() {
+  cutover_record helm "$@"
+  case "${1:-}" in
+    history)
+      if [ "$CUTOVER_FAIL_STEP" = history ]; then return 1; fi
+      printf '%s' "$CUTOVER_HISTORY_JSON"
+      ;;
+    get)
+      if [ "$CUTOVER_FAIL_STEP" = export ]; then return 1; fi
+      # Like helm, reject a --revision that is not a number.
+      local prev=
+      for arg in "$@"; do
+        if [ "$prev" = --revision ]; then
+          case "$arg" in
+            '' | *[!0-9]*) return 1 ;;
+          esac
+        fi
+        prev=$arg
+      done
+      printf '%s' "$CUTOVER_EXPORTED_VALUES"
+      ;;
+    template)
+      if [ "$CUTOVER_FAIL_STEP" = render ]; then return 1; fi
+      printf 'kind: StatefulSet\n'
+      ;;
+    upgrade)
+      if [ "$CUTOVER_FAIL_STEP" = upgrade ]; then return 1; fi
+      ;;
+    *)
+      return 64
+      ;;
+  esac
+}
+kubectl() {
+  cutover_record kubectl "$@"
+  if [ "$CUTOVER_FAIL_STEP" = orphan ]; then return 1; fi
+}
+jq() { "$CUTOVER_JQ" "$@"; }
+`
+
+// cutoverScenario is the state the stand-ins present to a cutover block.
+type cutoverScenario struct {
+	// history is what `helm history -o json` prints.
+	history string
+	// exported is what `helm get values` prints; "" is an export that
+	// succeeds without any output.
+	exported string
+	// failStep names the stand-in that exits 1: history, export, render,
+	// orphan or upgrade. Every step succeeds when it is empty.
+	failStep string
+}
+
+// cutoverRun is what one run of a cutover block did.
+type cutoverRun struct {
+	// calls holds the arguments of each helm and kubectl call, in order,
+	// with the command name first.
+	calls    [][]string
+	exitCode int
+	output   string
+}
+
+const (
+	cutoverRelease   = "bq-otel"
+	cutoverNamespace = "observability"
+)
+
+// cutoverShell returns the jq that a run of the cutover block uses, and skips
+// the test where the block cannot run: it is a bash block that reads
+// `helm history -o json` with jq.
+func cutoverShell(t *testing.T) (jqBin string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the cutover block runs in bash, which this test does not start on windows")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not found in PATH")
+	}
+	jqBin, err := exec.LookPath("jq")
+	if err != nil {
+		t.Skip("jq not found in PATH")
+	}
+	jqBin, err = filepath.Abs(jqBin)
+	if err != nil {
+		t.Fatalf("resolving jq: %v", err)
+	}
+	return jqBin
+}
+
+// runCutoverBlock runs block the way a non-interactive paste does, without
+// errexit from outside it, against the stand-ins in the given scenario.
+func runCutoverBlock(t *testing.T, jqBin, block string, sc cutoverScenario) cutoverRun {
+	t.Helper()
+	dir := t.TempDir()
+	recDir := filepath.Join(dir, "rec")
+	emptyBinDir := filepath.Join(dir, "empty-path")
+	homeDir := filepath.Join(dir, "home")
+	workDir := filepath.Join(dir, "work")
+	for _, d := range []string{recDir, emptyBinDir, homeDir, workDir} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatalf("creating %s: %v", d, err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := newBoundedBashCommand(ctx, "--noprofile", "--norc", "-c", cutoverStandIns+"\n"+block)
+	cmd.Dir = workDir
+	cmd.Env = []string{
+		"PATH=" + emptyBinDir,
+		"HOME=" + homeDir,
+		"LC_ALL=C",
+		"LANG=C",
+		"CUTOVER_REC_DIR=" + recDir,
+		"CUTOVER_JQ=" + jqBin,
+		"CUTOVER_FAIL_STEP=" + sc.failStep,
+		"CUTOVER_HISTORY_JSON=" + sc.history,
+		"CUTOVER_EXPORTED_VALUES=" + sc.exported,
+	}
+	out, err := cmd.CombinedOutput()
+	run := cutoverRun{output: string(out)}
+	if err != nil {
+		// A deadline or a held pipe is a harness failure, not a block that
+		// stopped itself.
+		failIfBoundedCommandTimedOut(ctx, t, "cutover block", err, out)
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("running the cutover block: %v\n%s", err, out)
+		}
+		run.exitCode = exitErr.ExitCode()
+	}
+	recorded, err := readRecordedInvocations(recDir, "call")
+	if err != nil {
+		t.Fatalf("reading the recorded helm and kubectl calls: %v", err)
+	}
+	for _, call := range recorded {
+		run.calls = append(run.calls, call.args)
+	}
+	return run
+}
+
+// cutoverCalls returns the helm and kubectl calls of a cutover that exports
+// the given revision and runs to the end.
+func cutoverCalls(revision, serviceName string) [][]string {
+	target := []string{cutoverRelease, helmChartDir, "-n", cutoverNamespace}
+	values := []string{"-f", "current-values.yaml", "--set", "persistentQueue.enabled=true", "--set", "persistentQueue.serviceName=" + serviceName}
+	return [][]string{
+		{"helm", "history", cutoverRelease, "-n", cutoverNamespace, "-o", "json"},
+		{"helm", "get", "values", cutoverRelease, "-n", cutoverNamespace, "--revision", revision, "-o", "yaml"},
+		slices.Concat([]string{"helm", "template"}, target, values),
+		{"kubectl", "delete", "statefulset", cutoverRelease, "--cascade=orphan", "-n", cutoverNamespace},
+		slices.Concat([]string{"helm", "upgrade"}, target, values),
+	}
+}
+
+// cutoverRunProblems compares a run with the calls it had to make and no
+// others, and requires a zero exit status exactly when wantCalls is a whole
+// cutover that nothing failed.
+func cutoverRunProblems(run cutoverRun, wantCalls [][]string, wantSuccess bool) []string {
+	var problems []string
+	describe := func(calls [][]string) string {
+		lines := make([]string, len(calls))
+		for i, call := range calls {
+			lines[i] = "  " + strings.Join(call, " ")
+		}
+		return strings.Join(lines, "\n")
+	}
+	if !slices.EqualFunc(run.calls, wantCalls, slices.Equal[[]string]) {
+		problems = append(problems, fmt.Sprintf("the block made these calls:\n%s\nwant:\n%s", describe(run.calls), describe(wantCalls)))
+	}
+	if success := run.exitCode == 0; success != wantSuccess {
+		problems = append(problems, fmt.Sprintf("the block exited %d, want success = %v", run.exitCode, wantSuccess))
+	}
+	return problems
+}
+
+// helmHistoryJSON returns what `helm history -o json` prints for a release
+// whose revisions 1, 2, ... have the given statuses.
+func helmHistoryJSON(statuses ...string) string {
+	entries := make([]string, len(statuses))
+	for i, status := range statuses {
+		entries[i] = fmt.Sprintf(`{"revision":%d,"updated":"2026-12-01T10:%02d:00.000000000Z","status":%q,"chart":"bigquery-otel-collector-0.2.0","app_version":"0.2.0","description":"revision %d"}`,
+			i+1, i, status, i+1)
+	}
+	return "[" + strings.Join(entries, ",") + "]"
+}
+
+// The --cascade=orphan cutover in deploy/README.md leaves the pods without a
+// controller between its delete and its upgrade, so nothing that can fail
+// before the delete may let it run. The block is executed here against
+// stand-ins for helm and kubectl, once with every step succeeding and once
+// per failing step, and each run has to make exactly the calls up to the
+// failure. Unsafe variants of the block go through the same runs, to show
+// that these catch them.
+func TestHelmStatefulSetCutoverRunbookStopsAtFirstFailure(t *testing.T) {
+	readme := docsNormalizeEOL(testsupport.ReadRepoText(t, deployReadMeRelPath))
+	documented, err := statefulSetCutoverBlock(readme)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutate := func(t *testing.T, block, old, replacement string) string {
+		t.Helper()
+		mutated := strings.Replace(block, old, replacement, 1)
+		if mutated == block {
+			t.Fatalf("test setup error: the cutover block has no %q to replace", old)
+		}
+		return mutated
+	}
+	dropLine := func(t *testing.T, block, needle string) string {
+		t.Helper()
+		var kept []string
+		for _, line := range docsLines(block) {
+			if !strings.Contains(line, needle) {
+				kept = append(kept, line)
+			}
+		}
+		mutated := strings.Join(kept, "\n") + "\n"
+		if mutated == block {
+			t.Fatalf("test setup error: the cutover block has no line with %q to drop", needle)
+		}
+		return mutated
+	}
+
+	t.Run("the block is one strict subshell that keeps the delete behind every check", func(t *testing.T) {
+		for _, p := range cutoverBlockProblems(documented) {
+			t.Error(p)
+		}
+		orphan := cutoverBlockSteps[4]
+		for _, tc := range []struct {
+			name    string
+			block   string
+			wantSub string
+		}{
+			{name: "errexit dropped", block: mutate(t, documented, "set -euo pipefail", "set -uo pipefail"), wantSub: "set -euo pipefail"},
+			{name: "strict mode after the first command", block: mutate(t, documented, "set -euo pipefail\n", "release=x\n  set -euo pipefail\n"), wantSub: "before any other command"},
+			{name: "a group instead of a subshell", block: mutate(t, documented, "(\n", "{\n"), wantSub: "subshell"},
+			{name: "export of the latest revision", block: mutate(t, documented, ` --revision "$revision"`, ""), wantSub: "helm get values"},
+			{name: "empty export not refused", block: dropLine(t, documented, "[ -s current-values.yaml ]"), wantSub: "[ -s current-values.yaml ]"},
+			{name: "delete before the pre-render", block: mutate(t, dropLine(t, documented, orphan), "  helm template ", "  "+orphan+"\n  helm template "), wantSub: "out of order"},
+			{name: "pre-render with different arguments", block: mutate(t, documented, `-n "$namespace" "${cutover_args[@]}" > /dev/null`, `-n "$namespace" -f current-values.yaml > /dev/null`), wantSub: "helm template"},
+			{name: "server dry run", block: mutate(t, documented, cutoverBlockSteps[5], cutoverBlockSteps[5]+" --dry-run=server"), wantSub: "--dry-run"},
+		} {
+			t.Run("rejects "+tc.name, func(t *testing.T) {
+				problems := cutoverBlockProblems(tc.block)
+				if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, tc.wantSub) }) {
+					t.Errorf("cutoverBlockProblems = %q, want a problem that mentions %q", problems, tc.wantSub)
+				}
+			})
+		}
+	})
+
+	t.Run("deploy/README.md states what the block needs and what the recreated StatefulSet keeps", func(t *testing.T) {
+		for _, want := range []string{
+			"This sequence is for Helm-managed releases only",
+			"has no Helm release for `helm history` or `helm get values` to read",
+			"it needs `jq`",
+			"`set -euo pipefail` subshell",
+			"reads the latest revision, even a failed one",
+			"the last `deployed` revision",
+			"the chart omits `spec.replicas`",
+			"--set autoscaling.minReplicas=<current-replicas>",
+			"without its `kubectl delete` line",
+		} {
+			if !strings.Contains(readme, want) {
+				t.Errorf("deploy/README.md is missing the cutover guidance %q", want)
+			}
+		}
+		// The recreated StatefulSet keeps every pod only when it renders
+		// enough replicas, which it does not while an HPA owns the count.
+		if stale := "are adopted intact by the recreated StatefulSet."; strings.Contains(readme, stale) {
+			t.Errorf("deploy/README.md still promises without conditions that pods %q", stale)
+		}
+	})
+
+	exported := "bigquery:\n  project: my-project\nreplicaCount: 4\n"
+	deployed := helmHistoryJSON("superseded", "deployed")
+	failedAttempt := helmHistoryJSON("superseded", "deployed", "failed")
+	block := strings.NewReplacer("<release>", cutoverRelease, "<namespace>", cutoverNamespace).Replace(documented)
+	if block == documented {
+		t.Fatal("the cutover block has no <release> or <namespace> placeholder to fill in")
+	}
+
+	t.Run("the documented block stops at the first failing step", func(t *testing.T) {
+		jqBin := cutoverShell(t)
+		whole := cutoverCalls("2", "")
+		for _, tc := range []struct {
+			name string
+			sc   cutoverScenario
+			// wantCalls is how many calls of the whole cutover the run makes.
+			wantCalls int
+		}{
+			{name: "every step succeeds", sc: cutoverScenario{history: deployed, exported: exported}, wantCalls: 5},
+			{name: "a later failed attempt is not the revision exported", sc: cutoverScenario{history: failedAttempt, exported: exported}, wantCalls: 5},
+			{name: "the newest of several deployed revisions is exported", sc: cutoverScenario{history: helmHistoryJSON("deployed", "deployed", "failed"), exported: exported}, wantCalls: 5},
+			{name: "helm history fails", sc: cutoverScenario{history: deployed, exported: exported, failStep: "history"}, wantCalls: 1},
+			{name: "no revision is deployed", sc: cutoverScenario{history: helmHistoryJSON("failed", "pending-upgrade"), exported: exported}, wantCalls: 1},
+			{name: "the history is empty", sc: cutoverScenario{history: "[]", exported: exported}, wantCalls: 1},
+			{name: "helm get values fails", sc: cutoverScenario{history: deployed, exported: exported, failStep: "export"}, wantCalls: 2},
+			{name: "helm get values prints nothing", sc: cutoverScenario{history: deployed}, wantCalls: 2},
+			{name: "the pre-render fails", sc: cutoverScenario{history: deployed, exported: exported, failStep: "render"}, wantCalls: 3},
+			{name: "the orphan delete fails", sc: cutoverScenario{history: deployed, exported: exported, failStep: "orphan"}, wantCalls: 4},
+			{name: "the upgrade fails", sc: cutoverScenario{history: deployed, exported: exported, failStep: "upgrade"}, wantCalls: 5},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				run := runCutoverBlock(t, jqBin, block, tc.sc)
+				wantSuccess := tc.wantCalls == len(whole) && tc.sc.failStep == ""
+				for _, p := range cutoverRunProblems(run, whole[:tc.wantCalls], wantSuccess) {
+					t.Errorf("%s\noutput:\n%s", p, run.output)
+				}
+			})
+		}
+
+		t.Run("an explicit service name reaches the pre-render and the upgrade", func(t *testing.T) {
+			named := mutate(t, block, `service_name=""`, `service_name="collector-h"`)
+			run := runCutoverBlock(t, jqBin, named, cutoverScenario{history: deployed, exported: exported})
+			for _, p := range cutoverRunProblems(run, cutoverCalls("2", "collector-h"), true) {
+				t.Errorf("%s\noutput:\n%s", p, run.output)
+			}
+		})
+	})
+
+	t.Run("the same runs catch an unsafe block", func(t *testing.T) {
+		jqBin := cutoverShell(t)
+		ran := func(run cutoverRun, name ...string) bool {
+			return slices.ContainsFunc(run.calls, func(call []string) bool {
+				return len(call) >= len(name) && slices.Equal(call[:len(name)], name)
+			})
+		}
+
+		// The four commands the block consisted of before it became one
+		// strict subshell do not depend on each other, so a failed export
+		// still orphans the StatefulSet and upgrades with an empty values
+		// file.
+		t.Run("independent commands run the delete after a failed export", func(t *testing.T) {
+			target := cutoverRelease + " " + helmChartDir + " -n " + cutoverNamespace
+			values := ` -f current-values.yaml --set persistentQueue.enabled=true --set persistentQueue.serviceName=""`
+			legacy := "helm get values " + cutoverRelease + " -n " + cutoverNamespace + " -o yaml > current-values.yaml\n" +
+				"helm template " + target + values + "\n\n" +
+				"kubectl delete statefulset " + cutoverRelease + " --cascade=orphan -n " + cutoverNamespace + "\n" +
+				"helm upgrade " + target + values + "\n"
+			run := runCutoverBlock(t, jqBin, legacy, cutoverScenario{history: deployed, exported: exported, failStep: "export"})
+			if !ran(run, "kubectl", "delete") || !ran(run, "helm", "upgrade") || run.exitCode != 0 {
+				t.Errorf("independent commands made the calls %q and exited %d, want the delete and the upgrade to run and exit 0 after the failed export:\n%s", run.calls, run.exitCode, run.output)
+			}
+		})
+
+		for _, tc := range []struct {
+			name  string
+			block string
+			sc    cutoverScenario
+			// wantCalls is how many calls of the whole cutover the documented
+			// block makes in this scenario.
+			wantCalls int
+		}{
+			{
+				name:      "without errexit a failed pre-render reaches the delete",
+				block:     mutate(t, block, "set -euo pipefail", "set -uo pipefail"),
+				sc:        cutoverScenario{history: deployed, exported: exported, failStep: "render"},
+				wantCalls: 3,
+			},
+			{
+				name:      "without the empty export check an empty export reaches the delete",
+				block:     dropLine(t, block, "[ -s current-values.yaml ]"),
+				sc:        cutoverScenario{history: deployed},
+				wantCalls: 2,
+			},
+			{
+				name:      "without --revision the export reads the latest revision",
+				block:     mutate(t, block, ` --revision "$revision"`, ""),
+				sc:        cutoverScenario{history: failedAttempt, exported: exported},
+				wantCalls: 5,
+			},
+			{
+				name:      "a filter that ignores the status exports the failed attempt",
+				block:     mutate(t, block, `select(.status == "deployed")`, "select(true)"),
+				sc:        cutoverScenario{history: failedAttempt, exported: exported},
+				wantCalls: 5,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				whole := cutoverCalls("2", "")
+				wantSuccess := tc.wantCalls == len(whole) && tc.sc.failStep == ""
+				sound := runCutoverBlock(t, jqBin, block, tc.sc)
+				if problems := cutoverRunProblems(sound, whole[:tc.wantCalls], wantSuccess); len(problems) != 0 {
+					t.Fatalf("the documented block fails this scenario itself: %q\n%s", problems, sound.output)
+				}
+				broken := runCutoverBlock(t, jqBin, tc.block, tc.sc)
+				if problems := cutoverRunProblems(broken, whole[:tc.wantCalls], wantSuccess); len(problems) == 0 {
+					t.Errorf("the unsafe block made the same calls as the documented one, so this scenario cannot tell them apart: %q", broken.calls)
+				}
+			})
 		}
 	})
 }
@@ -5157,7 +5868,9 @@ func TestHelmCLITemplateValidation(t *testing.T) {
 
 		// Helm enforces a 53-character release name ceiling, so a
 		// 53-char DNS-1035 release name renders cleanly with a
-		// 62-char `<release>-headless` StatefulSet Service.
+		// 62-char `<release>-headless` StatefulSet Service. The chart
+		// recommends at most 52 characters for a StatefulSet but does
+		// not reject 53.
 		rel53 := strings.Repeat("a", 53)
 		rel53Out, rel53Err, err := runHelm("template", rel53, chartPath,
 			"--set", "persistentQueue.enabled=true",
