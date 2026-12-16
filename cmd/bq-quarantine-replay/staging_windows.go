@@ -17,6 +17,7 @@ import (
 var (
 	queryWindowsFileLinkCount = getWindowsFileLinkCount
 	queryWindowsFileSDDL      = getWindowsFileSDDL
+	getWindowsSecurityInfo    = windows.GetSecurityInfo
 )
 
 func reopenPlatformOutputFile(name string) (outputFile, error) {
@@ -27,13 +28,9 @@ func isStagingMetadataCapabilityErr(err error) bool {
 	return errors.Is(err, os.ErrPermission) ||
 		errors.Is(err, errors.ErrUnsupported) ||
 		errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
-		errors.Is(err, syscall.Errno(windows.ERROR_ACCESS_DENIED)) ||
 		errors.Is(err, windows.ERROR_NOT_SUPPORTED) ||
-		errors.Is(err, syscall.Errno(windows.ERROR_NOT_SUPPORTED)) ||
 		errors.Is(err, windows.ERROR_CALL_NOT_IMPLEMENTED) ||
-		errors.Is(err, syscall.Errno(windows.ERROR_CALL_NOT_IMPLEMENTED)) ||
-		errors.Is(err, windows.ERROR_INVALID_FUNCTION) ||
-		errors.Is(err, syscall.Errno(windows.ERROR_INVALID_FUNCTION))
+		errors.Is(err, windows.ERROR_INVALID_FUNCTION)
 }
 
 func hasMultipleHardLinks(os.FileInfo) bool {
@@ -165,7 +162,7 @@ func getWindowsFileSDDL(handle windows.Handle) (string, bool, error) {
 	const infoMask = windows.OWNER_SECURITY_INFORMATION |
 		windows.GROUP_SECURITY_INFORMATION |
 		windows.DACL_SECURITY_INFORMATION
-	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, infoMask)
+	sd, err := getWindowsSecurityInfo(handle, windows.SE_FILE_OBJECT, infoMask)
 	if err != nil {
 		return "", false, err
 	}
@@ -188,6 +185,9 @@ func getWindowsFileSDDL(handle windows.Handle) (string, bool, error) {
 	}
 	dacl, _, err := sd.DACL()
 	if err != nil {
+		if errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) {
+			return "", false, nil
+		}
 		return "", false, err
 	}
 	if dacl == nil {

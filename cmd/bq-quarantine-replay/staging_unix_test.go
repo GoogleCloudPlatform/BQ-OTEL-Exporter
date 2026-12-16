@@ -341,6 +341,7 @@ func TestDeferredTruncateFileUnixStagingFallbacksAndHardLinks(t *testing.T) {
 		}{
 			{name: "gid_chown_eperm", gidDelta: 1, chownErr: syscall.EPERM},
 			{name: "uid_chown_eperm", uidDelta: 1, chownErr: syscall.EPERM},
+			{name: "uid_chown_einval_unmapped_id", uidDelta: 1, chownErr: syscall.EINVAL},
 			{name: "chown_noop_leaves_mismatch", uidDelta: 1, gidDelta: 1},
 			{name: "missing_stat_t", nilStat: true},
 		} {
@@ -521,6 +522,15 @@ func TestDeferredTruncateFileUnixStagingFallbacksAndHardLinks(t *testing.T) {
 		}
 		if ok, err := chownStagingFile(chownEnotsupFile, targetFI); ok || err != nil {
 			t.Fatalf("chownStagingFile Chown ENOTSUP = (%v, %v), want (false, nil)", ok, err)
+		}
+		chownEinvalFile := &chownTempSpy{
+			File:       tf,
+			initialUID: targetSt.Uid + 1,
+			initialGID: targetSt.Gid,
+			chownErr:   syscall.EINVAL,
+		}
+		if ok, err := chownStagingFile(chownEinvalFile, targetFI); ok || err != nil {
+			t.Fatalf("chownStagingFile Chown EINVAL = (%v, %v), want (false, nil)", ok, err)
 		}
 		chownEioFile := &chownTempSpy{
 			File:       tf,

@@ -42,6 +42,7 @@ func TestIsStagingMetadataCapabilityErrWindows(t *testing.T) {
 		{name: "windows_error_crc", err: windows.ERROR_CRC, want: false},
 		{name: "syscall_errno_crc", err: syscall.Errno(windows.ERROR_CRC), want: false},
 		{name: "windows_error_file_corrupt", err: windows.ERROR_FILE_CORRUPT, want: false},
+		{name: "windows_error_object_not_found", err: windows.ERROR_OBJECT_NOT_FOUND, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := isStagingMetadataCapabilityErr(tc.err); got != tc.want {
@@ -331,6 +332,92 @@ func TestWindowsStagingSecurityErrorsAndFallbacks(t *testing.T) {
 					t.Fatalf("out.jsonl = %q, want %q", got, "fallback\n")
 				}
 			})
+		}
+	})
+
+	t.Run("absent_dacl_security_descriptor_falls_back_in_place", func(t *testing.T) {
+		absentDACLSD, err := windows.SecurityDescriptorFromString("O:BAG:BA")
+		if err != nil {
+			t.Fatalf("SecurityDescriptorFromString(O:BAG:BA): %v", err)
+		}
+		if _, _, daclErr := absentDACLSD.DACL(); !errors.Is(daclErr, windows.ERROR_OBJECT_NOT_FOUND) {
+			t.Fatalf("absentDACLSD.DACL() err = %v, want ERROR_OBJECT_NOT_FOUND", daclErr)
+		}
+
+		origGetSec := getWindowsSecurityInfo
+		origLinkQ := queryWindowsFileLinkCount
+		origRename := renameStagedOutput
+		origCreate := createTempOutput
+		origRemove := removeStagedOutput
+		t.Cleanup(func() {
+			getWindowsSecurityInfo = origGetSec
+			queryWindowsFileLinkCount = origLinkQ
+			renameStagedOutput = origRename
+			createTempOutput = origCreate
+			removeStagedOutput = origRemove
+		})
+		getWindowsSecurityInfo = func(windows.Handle, windows.SE_OBJECT_TYPE, windows.SECURITY_INFORMATION) (*windows.SECURITY_DESCRIPTOR, error) {
+			return absentDACLSD, nil
+		}
+		queryWindowsFileLinkCount = func(windows.Handle) (uint32, error) {
+			return 1, nil
+		}
+
+		sddl, ok, err := getWindowsFileSDDL(0)
+		if sddl != "" || ok || err != nil {
+			t.Fatalf("getWindowsFileSDDL(absent DACL) = (%q, %v, %v), want (\"\", false, nil)", sddl, ok, err)
+		}
+
+		dir := t.TempDir()
+		outPath := filepath.Join(dir, "out.jsonl")
+		if err := os.WriteFile(outPath, []byte("older-longer-absent-dacl-content\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := newDeferredTruncateFile(origFile)
+		t.Cleanup(func() { _ = w.Close() })
+
+		var stagedPath string
+		var removedPath string
+		renameCalled := false
+		createTempOutput = func(d, pattern string) (outputFile, error) {
+			tf, cerr := os.CreateTemp(d, pattern)
+			if cerr != nil {
+				return nil, cerr
+			}
+			stagedPath = tf.Name()
+			return tf, nil
+		}
+		removeStagedOutput = func(p string) error {
+			removedPath = p
+			return os.Remove(p)
+		}
+		renameStagedOutput = func(oldPath, newPath string) error {
+			renameCalled = true
+			return os.Rename(oldPath, newPath)
+		}
+
+		if _, err := w.Write([]byte("absent-dacl\n")); err != nil {
+			t.Fatalf("Write() = %v, want nil in-place fallback for absent DACL", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close() = %v", err)
+		}
+		if renameCalled {
+			t.Fatal("renameStagedOutput called despite absent DACL fallback")
+		}
+		if removedPath != stagedPath {
+			t.Fatalf("removedPath = %q, want %q", removedPath, stagedPath)
+		}
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "absent-dacl\n" {
+			t.Fatalf("out.jsonl = %q, want %q", got, "absent-dacl\n")
 		}
 	})
 }

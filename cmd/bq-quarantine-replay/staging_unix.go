@@ -96,7 +96,10 @@ func chownStagingFile(f outputFile, targetFI os.FileInfo) (bool, error) {
 			return false, nil
 		}
 		if err := chowner.Chown(int(targetSt.Uid), int(targetSt.Gid)); err != nil {
-			if isStagingMetadataCapabilityErr(err) {
+			// fchown also returns EINVAL when targetSt's UID/GID is unmapped in a
+			// user namespace / rootless container (or NFSv4 BADOWNER); fall back to
+			// in-place writes rather than failing closed.
+			if isStagingMetadataCapabilityErr(err) || errors.Is(err, syscall.EINVAL) {
 				return false, nil
 			}
 			return false, err

@@ -943,5 +943,34 @@ func TestDeferredTruncateFilePreRenameFIFOSwapDoesNotHang(t *testing.T) {
 		if !errors.Is(err, unix.ELOOP) {
 			t.Fatalf("reopenPlatformOutputFile(symlink) = %v, want ELOOP", err)
 		}
+
+		regFile, err := reopenPlatformOutputFile(symTarget)
+		if err != nil {
+			t.Fatalf("reopenPlatformOutputFile(regular) = %v, want nil", err)
+		}
+		defer func() { _ = regFile.Close() }()
+		osReg, ok := regFile.(*os.File)
+		if !ok {
+			t.Fatalf("reopenPlatformOutputFile(regular) returned %T, want *os.File", regFile)
+		}
+		rawConn, err := osReg.SyscallConn()
+		if err != nil {
+			t.Fatalf("SyscallConn() = %v", err)
+		}
+		var (
+			fl    int
+			flErr error
+		)
+		if cerr := rawConn.Control(func(fd uintptr) {
+			fl, flErr = unix.FcntlInt(fd, unix.F_GETFL, 0)
+		}); cerr != nil {
+			t.Fatalf("rawConn.Control() = %v", cerr)
+		}
+		if flErr != nil {
+			t.Fatalf("FcntlInt(F_GETFL) = %v", flErr)
+		}
+		if fl&unix.O_NONBLOCK != 0 {
+			t.Fatalf("F_GETFL flags = %#x, want O_NONBLOCK (%#x) cleared on reopened regular file", fl, unix.O_NONBLOCK)
+		}
 	})
 }
