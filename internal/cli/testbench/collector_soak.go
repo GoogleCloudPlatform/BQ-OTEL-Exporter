@@ -1701,96 +1701,100 @@ func (k *overlongSecretKeyTracker) matches() bool {
 }
 
 type overlongQuotedSecretTracker struct {
-	plainOpen                 bool
-	escapedOpen               bool
-	escapedLogfmt             bool
-	plainEsc                  bool
-	escBSMod4                 uint8
-	escSawBS                  bool
-	pendingBareCloseCheck     uint8
-	bareCloseTailActive       bool
-	bareCloseTailFailed       bool
-	bareCloseTailHasKV        bool
-	bareCloseTailHasEmptyVal  bool
-	closedByLogfmtTail        bool
-	exitLogfmtQuoted          bool
-	logfmtPhase               logfmtQuoteTrackerPhase
-	logfmtQuoteInvalid        bool
-	logfmtEsc                 bool
-	logfmtTrailingCR          bool
-	logfmtContClosed          bool
-	logfmtSawCred             bool
-	logfmtSawPathOp           bool
-	logfmtKeyLen              uint8
-	logfmtKeyTruncated        bool
-	logfmtKeyInvalid          bool
-	logfmtKeySawUnsafeSub     bool
-	logfmtKeyTrailDotState    uint8
-	logfmtContKeyBrk          uint8
-	logfmtKeyBuf              [128]byte
-	logfmtContDepth           int
-	logfmtContInQuote         bool
-	logfmtContEsc             bool
-	logfmtPendContBrk         byte
-	logfmtPendFromExpectVal   bool
-	logfmtPendSawSpace        bool
-	logfmtPendFromPathOp      bool
-	logfmtPendDisallowNonCred bool
-	httpAuthPhase             overlongHTTPAuthPhase
-	httpAuthSchemeLen         uint8
-	httpAuthSchemeBuf         [32]byte
-	credContainer             diagCredContainerState
-	secretArr                 diagSecretArrayState
-	secretArrayElemQuote      bool
-	secretArrayElemEsc        bool
-	secretArrayElemBSMod4     uint8
-	secretArrayKeyBSRun       uint8
-	secretArrayBareCloseCheck uint8
-	secretArrayKey            overlongSecretKeyTracker
-	topPlainKeyPhase          uint8
-	topPlainKeyKind           overlongKeyMatchKind
-	topPlainKeyEsc            bool
-	topPlainKey               overlongSecretKeyTracker
-	topEscKeyPhase            uint8
-	topEscKeyKind             overlongKeyMatchKind
-	topEscKeyBS               uint8
-	topEscKeySawMultiBS       bool
-	topEscKeyWSBS             bool
-	topEscKey                 overlongSecretKeyTracker
-	topPendingColonKind       diagOpenQuoteKind
-	topPendingColonState      uint8
-	nonCredJSON               diagNonCredJSONState
-	nonCredKeySawEsc          bool
-	nonCredJSONDisabled       bool
-	nonCredOpenedAfterPathOp  bool
-	nonCredStrOpenPos         int64
-	lineBytePos               int64
-	hasPrevByte               bool
-	prevByte                  byte
-	authOpenQuote             diagOpenQuoteKind
-	authQuoteClosed           bool
-	authPlainEsc              bool
-	authEscBSMod4             uint8
-	authBareCloseCheck        uint8
-	passivePlainAuthOpen      bool
-	passivePlainAuthEsc       bool
-	passiveEscAuthOpen        bool
-	passiveEscAuthBSMod4      uint8
-	passiveEscAuthBareCheck   uint8
-	passiveEscAuthLogfmtKV    uint8
-	closedEntryAuthQuotes     uint8
-	plainAuthPending          bool
-	plainAuthLen              uint8
-	plainAuthWSMode           uint8
-	plainAuthUniIdx           uint8
-	escapedAuthPending        bool
-	escapedAuthLen            uint8
-	escapedAuthBS             uint8
-	escapedAuthUniIdx         uint8
-	plainRoll                 [overlongQuoteRollCapBytes]byte
-	plainRollLen              int
-	escapedRoll               [overlongQuoteRollCapBytes]byte
-	escapedRollLen            int
+	plainOpen                   bool
+	escapedOpen                 bool
+	escapedLogfmt               bool
+	plainEsc                    bool
+	escBSMod4                   uint8
+	escSawBS                    bool
+	pendingBareCloseCheck       uint8
+	bareCloseTailActive         bool
+	bareCloseTailFailed         bool
+	bareCloseTailHasKV          bool
+	bareCloseTailHasEmptyVal    bool
+	closedByLogfmtTail          bool
+	exitLogfmtQuoted            bool
+	logfmtPhase                 logfmtQuoteTrackerPhase
+	logfmtQuoteInvalid          bool
+	logfmtEsc                   bool
+	logfmtTrailingCR            bool
+	logfmtContClosed            bool
+	logfmtSawCred               bool
+	logfmtSawPathOp             bool
+	logfmtKeyLen                uint8
+	logfmtKeyTruncated          bool
+	logfmtKeyInvalid            bool
+	logfmtKeySawUnsafeSub       bool
+	logfmtKeyTrailDotState      uint8
+	logfmtContKeyBrk            uint8
+	logfmtKeyBuf                [128]byte
+	logfmtContDepth             int
+	logfmtContInQuote           bool
+	logfmtContEsc               bool
+	logfmtPendContBrk           byte
+	logfmtPendFromExpectVal     bool
+	logfmtPendSawSpace          bool
+	logfmtPendFromPathOp        bool
+	logfmtPendDisallowNonCred   bool
+	httpAuthPhase               overlongHTTPAuthPhase
+	httpAuthSchemeLen           uint8
+	httpAuthSchemeBuf           [32]byte
+	credContainer               diagCredContainerState
+	secretArr                   diagSecretArrayState
+	secretArrayElemQuote        bool
+	secretArrayElemEsc          bool
+	secretArrayElemBSMod4       uint8
+	secretArrayKeyBSRun         uint8
+	secretArrayBareCloseCheck   uint8
+	secretArrayKey              overlongSecretKeyTracker
+	topPlainKeyPhase            uint8
+	topPlainKeyKind             overlongKeyMatchKind
+	topPlainKeyEsc              bool
+	topPlainKey                 overlongSecretKeyTracker
+	topEscKeyPhase              uint8
+	topEscKeyKind               overlongKeyMatchKind
+	topEscKeyBS                 uint8
+	topEscKeySawMultiBS         bool
+	topEscKeyWSBS               bool
+	topEscKey                   overlongSecretKeyTracker
+	topPendingColonKind         diagOpenQuoteKind
+	topPendingColonState        uint8
+	nonCredJSON                 diagNonCredJSONState
+	nonCredKeySawEsc            bool
+	nonCredJSONDisabled         bool
+	nonCredOpenedAfterPathOp    bool
+	nonCredStrOpenPos           int64
+	lineBytePos                 int64
+	hasPrevByte                 bool
+	prevByte                    byte
+	authOpenQuote               diagOpenQuoteKind
+	authQuoteClosed             bool
+	authPlainEsc                bool
+	authEscBSMod4               uint8
+	authBareCloseCheck          uint8
+	passivePlainAuthOpen        bool
+	passivePlainAuthEsc         bool
+	passiveEscAuthOpen          bool
+	passiveEscAuthBSMod4        uint8
+	passiveEscAuthBareCheck     uint8
+	passiveEscAuthLogfmtKV      uint8
+	passiveEscAuthBareSawWS     bool
+	passiveEscAuthTrailingCR    bool
+	passiveEscAuthBareLogfmtBad bool
+	passiveEscAuthQuoteEsc      bool
+	closedEntryAuthQuotes       uint8
+	plainAuthPending            bool
+	plainAuthLen                uint8
+	plainAuthWSMode             uint8
+	plainAuthUniIdx             uint8
+	escapedAuthPending          bool
+	escapedAuthLen              uint8
+	escapedAuthBS               uint8
+	escapedAuthUniIdx           uint8
+	plainRoll                   [overlongQuoteRollCapBytes]byte
+	plainRollLen                int
+	escapedRoll                 [overlongQuoteRollCapBytes]byte
+	escapedRollLen              int
 }
 
 func (t *overlongQuotedSecretTracker) resetPlainAuth(pending bool) {
@@ -2814,15 +2818,19 @@ func (t *overlongQuotedSecretTracker) resolveEndOfLine() {
 		t.passivePlainAuthEsc = false
 	}
 	if t.passiveEscAuthOpen {
-		if t.passiveEscAuthBareCheck == 1 {
+		if t.passiveEscAuthBareCheck == 1 && !t.passiveEscAuthBareLogfmtBad {
 			t.passiveEscAuthOpen = false
 			t.closedEntryAuthQuotes |= (1 << uint(diagOpenQuoteEscaped-1)) | (1 << uint(diagOpenQuoteEscapedLogfmt-1))
-		} else if t.passiveEscAuthBareCheck == 2 && (t.passiveEscAuthLogfmtKV == 1 || t.passiveEscAuthLogfmtKV == 4) {
+		} else if t.passiveEscAuthBareCheck == 2 && (t.passiveEscAuthLogfmtKV == 1 || t.passiveEscAuthLogfmtKV == 4 || t.passiveEscAuthLogfmtKV == 6) {
 			t.closedEntryAuthQuotes |= 1 << uint(diagOpenQuoteEscapedLogfmt-1)
 		}
 		t.passiveEscAuthBSMod4 = 0
 		t.passiveEscAuthBareCheck = 0
 		t.passiveEscAuthLogfmtKV = 0
+		t.passiveEscAuthBareSawWS = false
+		t.passiveEscAuthTrailingCR = false
+		t.passiveEscAuthBareLogfmtBad = false
+		t.passiveEscAuthQuoteEsc = false
 	}
 	t.finishAuthBearerAtEOL()
 	if !t.nonCredJSONDisabled && !t.nonCredJSON.active && !t.credContainer.active && !t.plainOpen && !t.escapedOpen && !t.secretArr.active() && !t.authOpenQuote.active() &&
@@ -3007,62 +3015,132 @@ func (t *overlongQuotedSecretTracker) stepPassiveEntryAuthByte(b byte) {
 	switch t.passiveEscAuthBareCheck {
 	case 1:
 		switch b {
-		case ' ', '\t', '\r':
+		case ' ', '\t':
+			if t.passiveEscAuthTrailingCR {
+				t.passiveEscAuthBareLogfmtBad = true
+			}
+			t.passiveEscAuthBareSawWS = true
+			return
+		case '\r':
+			if t.passiveEscAuthTrailingCR {
+				t.passiveEscAuthBareLogfmtBad = true
+			}
+			t.passiveEscAuthTrailingCR = true
 			return
 		case '}', ',', ']':
 			t.passiveEscAuthOpen = false
 			t.passiveEscAuthBareCheck = 0
 			t.passiveEscAuthLogfmtKV = 0
 			t.passiveEscAuthBSMod4 = 0
+			t.passiveEscAuthBareSawWS = false
+			t.passiveEscAuthTrailingCR = false
+			t.passiveEscAuthBareLogfmtBad = false
+			t.passiveEscAuthQuoteEsc = false
 			t.closedEntryAuthQuotes |= (1 << uint(diagOpenQuoteEscaped-1)) | (1 << uint(diagOpenQuoteEscapedLogfmt-1))
 			return
 		default:
 			t.passiveEscAuthBareCheck = 2
-			if isLogfmtKeyByte(b) && b != '=' {
+			if t.passiveEscAuthBareSawWS && !t.passiveEscAuthTrailingCR && !t.passiveEscAuthBareLogfmtBad && isLogfmtKeyByte(b) && b != '=' {
 				t.passiveEscAuthLogfmtKV = 2
 			} else {
 				t.passiveEscAuthLogfmtKV = 0
-				t.passiveEscAuthBSMod4 = 0
-				return
 			}
+			t.passiveEscAuthBSMod4 = 0
+			return
 		}
 	case 2:
+		if t.passiveEscAuthTrailingCR {
+			t.passiveEscAuthLogfmtKV = 0
+			t.passiveEscAuthTrailingCR = false
+			t.passiveEscAuthBSMod4 = 0
+			return
+		}
 		switch t.passiveEscAuthLogfmtKV {
 		case 1:
-			if b != ' ' && b != '\t' && b != '\r' {
+			switch b {
+			case ' ', '\t':
+			case '\r':
+				t.passiveEscAuthTrailingCR = true
+			default:
 				if isLogfmtKeyByte(b) && b != '=' {
 					t.passiveEscAuthLogfmtKV = 2
 				} else {
 					t.passiveEscAuthLogfmtKV = 0
-					t.passiveEscAuthBSMod4 = 0
-					return
 				}
 			}
 		case 2:
-			if b == '=' {
+			switch b {
+			case '=':
 				t.passiveEscAuthLogfmtKV = 3
-			} else if !isLogfmtKeyByte(b) {
-				t.passiveEscAuthLogfmtKV = 0
-				t.passiveEscAuthBSMod4 = 0
-				return
+			case '[':
+				t.passiveEscAuthLogfmtKV = 7
+			default:
+				if !isLogfmtKeyByte(b) {
+					t.passiveEscAuthLogfmtKV = 0
+				}
 			}
 		case 3:
-			if b == ' ' || b == '\t' || b == '\r' || b == '"' {
+			switch b {
+			case '"':
+				t.passiveEscAuthLogfmtKV = 5
+				t.passiveEscAuthQuoteEsc = false
+			case ' ', '\t', '\r', '{', '[', '}', '\\':
 				t.passiveEscAuthLogfmtKV = 0
-				t.passiveEscAuthBSMod4 = 0
-				return
+			default:
+				t.passiveEscAuthLogfmtKV = 4
 			}
-			t.passiveEscAuthLogfmtKV = 4
 		case 4:
 			switch b {
-			case ' ', '\t', '\r':
+			case ' ', '\t':
 				t.passiveEscAuthLogfmtKV = 1
-			case '"':
+			case '\r':
+				t.passiveEscAuthTrailingCR = true
+			case '"', '{', '}', '\\':
 				t.passiveEscAuthLogfmtKV = 0
-				t.passiveEscAuthBSMod4 = 0
-				return
+			}
+		case 5:
+			if t.passiveEscAuthQuoteEsc {
+				t.passiveEscAuthQuoteEsc = false
+			} else {
+				switch b {
+				case '\\':
+					t.passiveEscAuthQuoteEsc = true
+				case '"':
+					t.passiveEscAuthLogfmtKV = 6
+				}
+			}
+		case 6:
+			switch b {
+			case ' ', '\t', ',':
+				t.passiveEscAuthLogfmtKV = 1
+			case '\r':
+				t.passiveEscAuthTrailingCR = true
+			default:
+				t.passiveEscAuthLogfmtKV = 0
+			}
+		case 7:
+			if b >= '0' && b <= '9' {
+				t.passiveEscAuthLogfmtKV = 8
+			} else {
+				t.passiveEscAuthLogfmtKV = 0
+			}
+		case 8:
+			switch {
+			case b >= '0' && b <= '9':
+			case b == ']':
+				t.passiveEscAuthLogfmtKV = 9
+			default:
+				t.passiveEscAuthLogfmtKV = 0
+			}
+		case 9:
+			if b == '=' {
+				t.passiveEscAuthLogfmtKV = 3
+			} else {
+				t.passiveEscAuthLogfmtKV = 0
 			}
 		}
+		t.passiveEscAuthBSMod4 = 0
+		return
 	}
 	switch b {
 	case '\\':
@@ -3082,6 +3160,10 @@ func (t *overlongQuotedSecretTracker) stepPassiveEntryAuthByte(b byte) {
 			if t.passiveEscAuthBareCheck == 0 {
 				t.passiveEscAuthBareCheck = 1
 				t.passiveEscAuthLogfmtKV = 0
+				t.passiveEscAuthBareSawWS = false
+				t.passiveEscAuthTrailingCR = false
+				t.passiveEscAuthBareLogfmtBad = false
+				t.passiveEscAuthQuoteEsc = false
 			}
 		}
 	default:
@@ -3134,6 +3216,10 @@ func (t *overlongQuotedSecretTracker) resetWithContainerAndNonCredJSONState(quot
 	t.passiveEscAuthBSMod4 = 0
 	t.passiveEscAuthBareCheck = 0
 	t.passiveEscAuthLogfmtKV = 0
+	t.passiveEscAuthBareSawWS = false
+	t.passiveEscAuthTrailingCR = false
+	t.passiveEscAuthBareLogfmtBad = false
+	t.passiveEscAuthQuoteEsc = false
 	t.closedEntryAuthQuotes = 0
 	t.resetPlainAuth(false)
 	t.resetEscapedAuth(false)
@@ -7782,7 +7868,6 @@ func (b *boundedDiagBuffer) initOverlongQuoteTrackerLocked(pendingBytes, chunk [
 	startLogfmt := b.pendingLogfmtQuoted || startQuote == diagOpenQuoteEscapedLogfmt || startAuthQuote == diagOpenQuoteEscapedLogfmt || startSecretArray.kind == diagOpenQuoteEscapedLogfmt
 	startCredContainer := b.pendingCredContainer
 	startNonCredJSON := b.pendingNonCredJSON
-	freshHeadRecord := false
 	if !b.inPEMKeyBlock {
 		headLen := min(len(pendingBytes)+len(chunk), overlongFreshPrefixBytes)
 		headBuf := make([]byte, 0, headLen)
@@ -7792,7 +7877,6 @@ func (b *boundedDiagBuffer) initOverlongQuoteTrackerLocked(pendingBytes, chunk [
 			headBuf = append(headBuf, chunk[:takeChunk]...)
 		}
 		if isFreshOverlongDiagRecordPrefix(string(headBuf)) {
-			freshHeadRecord = true
 			startQuote = diagOpenQuoteNone
 			startAuthQuote = diagOpenQuoteNone
 			startLogfmt = false
@@ -7803,12 +7887,8 @@ func (b *boundedDiagBuffer) initOverlongQuoteTrackerLocked(pendingBytes, chunk [
 		}
 	}
 	b.overlongQuoteTracker.resetWithContainerAndNonCredJSONState(startQuote, startLogfmt, startSecretArray, startCredContainer, startNonCredJSON)
-	if freshHeadRecord {
-		b.overlongQuoteTracker.closedEntryAuthQuotes = 0x7
-	} else {
-		b.overlongQuoteTracker.passivePlainAuthOpen = true
-		b.overlongQuoteTracker.passiveEscAuthOpen = true
-	}
+	b.overlongQuoteTracker.passivePlainAuthOpen = true
+	b.overlongQuoteTracker.passiveEscAuthOpen = true
 	b.overlongQuoteTracker.authOpenQuote = startAuthQuote
 	if startQuote == diagOpenQuoteNone && !startCredContainer.active && startAuthQuote.active() {
 		if startAuthQuote == diagOpenQuoteEscapedLogfmt {
@@ -43364,6 +43444,10 @@ func sanitizeCrossStreamStderrTail(stdoutDiag, stderrDiag *boundedDiagBuffer, er
 				} else {
 					cur = mergeCrossStreamOverlongExit(exitCrossStreamPEM(cur, false), meta.exitCross, true, true, false, closedAuth)
 				}
+				applyAuthResolution(closedAuth)
+				if cur.pendingAuthQuote != diagOpenQuoteNone {
+					sawOmittedAuthFold = true
+				}
 				continue
 			}
 			cur = exitCrossStreamPEM(cur, false)
@@ -43382,6 +43466,10 @@ func sanitizeCrossStreamStderrTail(stdoutDiag, stderrDiag *boundedDiagBuffer, er
 					} else {
 						cur = mergeCrossStreamOverlongExit(exitCrossStreamPEM(cur, false), meta.exitCross, true, true, false, closedAuth)
 					}
+					applyAuthResolution(closedAuth)
+				}
+				if cur.pendingAuthQuote != diagOpenQuoteNone {
+					sawOmittedAuthFold = true
 				}
 				continue
 			}
@@ -43398,11 +43486,10 @@ func sanitizeCrossStreamStderrTail(stdoutDiag, stderrDiag *boundedDiagBuffer, er
 						keptPrefix = prefix[endLoc[1]:]
 					}
 					baseCur := exitCrossStreamPEM(cur, findClosingDoubleQuoteOnLine(pemPrefix) >= 0)
-					var prefResShort, prefAuthClosed bool
+					var prefAuthClosed bool
 					if keptPrefix != "" && baseCur.active() {
 						prefRes := sanitizeCrossStreamLineDetailed(baseCur, keptPrefix, 0, preparedSecrets, redactedExporterForms)
 						baseCur = prefRes.next
-						prefResShort = prefRes.resolvedShortFold
 						prefAuthClosed = prefRes.authClosed
 						keptPrefix = prefRes.clean
 						if prefRes.suppress {
@@ -43410,11 +43497,10 @@ func sanitizeCrossStreamStderrTail(stdoutDiag, stderrDiag *boundedDiagBuffer, er
 						}
 					}
 					var cleanRest, deferShort, deferAuth string
-					var resShort, authClosed bool
+					var authClosed bool
 					if rest != "" {
 						restRes := sanitizeCrossStreamLineDetailed(baseCur, rest, 1, preparedSecrets, redactedExporterForms)
 						cur = restRes.next
-						resShort = restRes.resolvedShortFold
 						authClosed = restRes.authClosed
 						if !restRes.suppress {
 							cleanRest = restRes.clean
@@ -43424,13 +43510,8 @@ func sanitizeCrossStreamStderrTail(stdoutDiag, stderrDiag *boundedDiagBuffer, er
 					} else {
 						cur = baseCur
 					}
-					resShort = prefResShort || resShort
 					authClosed = prefAuthClosed || authClosed
 					applyAuthResolution(authClosed)
-					if resShort && len(stderrShortDefers) > 0 {
-						resolveCrossDeferSlice(outLines, stderrShortDefers)
-						stderrShortDefers = nil
-					}
 					outIdx := len(outLines)
 					outLines = append(outLines, keptPrefix+"[REDACTED_PRIVATE_KEY]"+cleanRest)
 					if deferShort != "" && !meta.exitInPEM {
@@ -43508,9 +43589,15 @@ func sanitizeCrossStreamStderrTail(stdoutDiag, stderrDiag *boundedDiagBuffer, er
 	}
 	if stderrDroppingNonSpace {
 		failClosedDefers()
-	} else if sawOmittedAuthFold && len(stderrAuthDefers) > 0 {
-		resolveCrossDeferSlice(outLines, stderrAuthDefers)
-		stderrAuthDefers = nil
+	} else if sawOmittedAuthFold {
+		if trackStdoutAuthFold {
+			resolvedStdoutAuthFold = true
+			trackStdoutAuthFold = false
+		}
+		if len(stderrAuthDefers) > 0 {
+			resolveCrossDeferSlice(outLines, stderrAuthDefers)
+			stderrAuthDefers = nil
+		}
 	}
 	res = strings.TrimSpace(strings.Join(outLines, "\n"))
 	if cur.inPEMKeyBlock && marker == collectorDiagOverlongOmittedMarker && (stderrDroppingPEMEnd || prevStderrInPEM) {
