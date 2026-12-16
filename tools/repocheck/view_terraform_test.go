@@ -502,7 +502,7 @@ func cqShellWordsWithoutRedirs(stmt string) []string {
 		start := rawWords[i].start
 		if strings.HasPrefix(raw, "<") {
 			afterPrefix := prevEnd == start && start > 0 && strings.ContainsRune("=:/@,[", rune(stmt[start-1]))
-			if endIdx, ok := tsPlaceholderEnd(stmt, start, afterPrefix); ok &&
+			if endIdx, ok := tsPlaceholderEnd(stmt, start, afterPrefix, false); ok &&
 				i+1 < len(rawWords) && rawWords[i+1].start == endIdx && matchBashRedirOp(rawWords[i+1].text) == ">" {
 				appendWord(stmt[start:endIdx+1], start, prevEnd == start)
 				rest := rawWords[i+1].text[1:]
