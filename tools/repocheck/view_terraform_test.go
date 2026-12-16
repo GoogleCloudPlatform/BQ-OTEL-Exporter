@@ -454,7 +454,7 @@ func cqShellWordsWithoutRedirs(stmt string) []string {
 		if strings.HasPrefix(raw, "<") {
 			afterPrefix := prevEnd == start && start > 0 && strings.ContainsRune("=:/@,[", rune(stmt[start-1]))
 			if endIdx, ok := tsPlaceholderEnd(stmt, start, afterPrefix); ok &&
-				i+1 < len(rawWords) && rawWords[i+1].start == endIdx && strings.HasPrefix(rawWords[i+1].text, ">") {
+				i+1 < len(rawWords) && rawWords[i+1].start == endIdx && matchBashRedirOp(rawWords[i+1].text) == ">" {
 				appendWord(stmt[start:endIdx+1], start, prevEnd == start)
 				rest := rawWords[i+1].text[1:]
 				if rest == "" {
@@ -1677,6 +1677,11 @@ func TestContinuousQueriesUpgradeReadmeGuardsAcceptValidVariants(t *testing.T) {
 			{
 				name: "adjacent_path_redirects_still_dropped",
 				stmt: "bq show --format=prettyjson -j <job_id> </tmp/in.jsonl>/tmp/out.json <rows.jsonl>/dev/null",
+				want: []string{"bq", "show", "--format=prettyjson", "-j", "<job_id>"},
+			},
+			{
+				name: "adjacent_fd_and_noclobber_redirects_dropped",
+				stmt: "bq show --format=prettyjson -j <job_id> <in>&2 <in>|out.txt",
 				want: []string{"bq", "show", "--format=prettyjson", "-j", "<job_id>"},
 			},
 		}

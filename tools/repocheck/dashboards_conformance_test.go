@@ -1147,12 +1147,13 @@ func dashResolveDiffSignature(fn string, arg0, arg1 []dashTok, colTypes map[stri
 			(t1 == "TIMESTAMP" && (t0 == "DATE" || t0 == "DATETIME" || lit0)) {
 			return nil, false, false
 		}
-		if (lit0 && (t1 == "DATETIME" || t1 == "TIMESTAMP")) ||
-			(lit1 && (t0 == "DATETIME" || t0 == "TIMESTAMP")) {
+		if (lit0 && t1 == "DATETIME") || (lit1 && t0 == "DATETIME") {
 			return nil, false, false
 		}
-		if lit0 || lit1 || (t0 == "DATE" && t1 == "DATE") ||
-			(t0 == "DATE" && t1 == "") || (t0 == "" && t1 == "DATE") {
+		if t0 == "TIMESTAMP" || t1 == "TIMESTAMP" {
+			return dashTimestampDiffParts, false, true
+		}
+		if lit0 || lit1 || t0 == "DATE" || (t0 == "" && t1 == "DATE") {
 			return dashDateTruncDiffParts, true, true
 		}
 		return dashDatetimeTruncDiffParts, true, true
@@ -1161,8 +1162,8 @@ func dashResolveDiffSignature(fn string, arg0, arg1 []dashTok, colTypes map[stri
 			(t1 == "TIMESTAMP" && (t0 == "DATE" || t0 == "DATETIME" || lit0)) {
 			return nil, false, false
 		}
-		if (lit0 && t1 == "TIMESTAMP") || (lit1 && t0 == "TIMESTAMP") {
-			return nil, false, false
+		if t0 == "TIMESTAMP" || t1 == "TIMESTAMP" {
+			return dashTimestampDiffParts, false, true
 		}
 		return dashDatetimeTruncDiffParts, true, true
 	case "TIMESTAMP_DIFF":
@@ -1174,7 +1175,7 @@ func dashResolveDiffSignature(fn string, arg0, arg1 []dashTok, colTypes map[stri
 			(lit1 && (t0 == "DATE" || t0 == "DATETIME")) {
 			return nil, false, false
 		}
-		if (t0 == "DATE" || t0 == "DATETIME") && (t1 == "DATE" || t1 == "DATETIME") {
+		if t0 == "DATE" || t0 == "DATETIME" || t1 == "DATE" || t1 == "DATETIME" {
 			return dashDatetimeTruncDiffParts, true, true
 		}
 		return dashTimestampDiffParts, false, true
@@ -5727,6 +5728,7 @@ func TestDashSQLParser(t *testing.T) {
 			{"SELECT DATE_DIFF(ts, DATE_TRUNC(ts, DAY), HOUR) AS h FROM t", []string{"ts"}, ""},
 			{"SELECT TIMESTAMP_DIFF(DATE '2026-01-01', DATE '2026-02-01', MONTH) AS m FROM t", []string{"a"}, ""},
 			{"SELECT TIMESTAMP_DIFF(DATE '2026-01-01', DATE '2026-02-01', HOUR) AS h FROM t", []string{"a"}, ""},
+			{"SELECT TIMESTAMP_DIFF(DATE '2026-01-01', d, MONTH) AS m FROM t", []string{"d"}, ""},
 			{"SELECT DATE_TRUNC('2015-06-15', ISOYEAR) AS y FROM t", []string{"a"}, ""},
 			{"SELECT DATE_DIFF('2017-12-30', '2014-12-30', YEAR) AS y FROM t", []string{"a"}, ""},
 			{"SELECT DATETIME_TRUNC('2008-12-25 15:30:00', HOUR) AS h FROM t", []string{"a"}, ""},
@@ -5783,7 +5785,15 @@ func TestDashSQLParser(t *testing.T) {
 			{"SELECT TIMESTAMP_DIFF(usage_date, usage_hour, HOUR) AS h FROM t", "unknown identifier HOUR"},
 			{"SELECT TIMESTAMP_DIFF(usage_hour, usage_date, MILLISECOND) AS ms FROM t", "unknown identifier MILLISECOND"},
 			{"SELECT DATETIME_DIFF(usage_date, usage_hour, HOUR) AS h FROM t", "unknown identifier HOUR"},
-			{"SELECT DATE_DIFF(DATE(usage_hour), DATETIME(usage_hour), HOUR) AS h FROM t", ""},
+			{"SELECT DATE_DIFF(DATE(usage_hour), DATETIME(usage_hour), HOUR) AS h FROM t", "unknown identifier HOUR"},
+			{"SELECT DATE_DIFF(DATETIME(usage_hour), DATE(usage_hour), HOUR) AS h FROM t", ""},
+			{"SELECT DATETIME_DIFF(DATE(usage_hour), DATETIME(usage_hour), HOUR) AS h FROM t", ""},
+			{"SELECT DATE_DIFF(usage_hour, usage_hour, MONTH) AS m FROM t", "unknown identifier MONTH"},
+			{"SELECT DATE_DIFF(usage_hour, usage_hour, WEEK) AS w FROM t", "unknown identifier WEEK"},
+			{"SELECT DATE_DIFF(usage_hour, usage_hour, WEEK(MONDAY)) AS w FROM t", "unknown function WEEK"},
+			{"SELECT DATE_DIFF(usage_hour, usage_hour, YEAR) AS y FROM t", "unknown identifier YEAR"},
+			{"SELECT DATETIME_DIFF(usage_hour, usage_hour, MONTH) AS m FROM t", "unknown identifier MONTH"},
+			{"SELECT DATETIME_DIFF(usage_hour, usage_hour, WEEK(MONDAY)) AS w FROM t", "unknown function WEEK"},
 			{"SELECT LAST_DAY(usage_hour, MONTH) AS d FROM t", "unknown identifier MONTH"},
 			{"SELECT DATE_TRUNC(usage_date, DAY, 'UTC') AS d FROM t", "unknown identifier DAY"},
 			{"SELECT DATE_TRUNC(DATETIME(usage_hour), DAY, 'UTC') AS d FROM t", "unknown identifier DAY"},
@@ -5823,6 +5833,7 @@ func TestDashSQLParser(t *testing.T) {
 		}{
 			{"mixed_timestamp_and_date", "TIMESTAMP_DIFF(session_end_time, session_start_date, MILLISECOND)", "MILLISECOND"},
 			{"invalid_timestamp_diff_part", "TIMESTAMP_DIFF(session_end_time, session_start_time, MONTH)", "MONTH"},
+			{"invalid_date_diff_timestamp_month", "DATE_DIFF(session_end_time, session_start_time, MONTH)", "MONTH"},
 		} {
 			brokenDurFiles := baseFiles.clone()
 			brokenDurFiles[agentSessions] = strings.Replace(
@@ -6009,8 +6020,15 @@ func TestDashSQLParser(t *testing.T) {
 			{"TIMESTAMP_DIFF(TIMESTAMP '2026-01-01 00:00:00+00', DATE '2026-01-02', MILLISECOND)", ""},
 			{"TIMESTAMP_DIFF(TIMESTAMP '2026-01-01 00:00:00+00', TIMESTAMP '2026-01-02 00:00:00+00', MONTH)", ""},
 			{"DATE_DIFF(DATE '2026-01-01', DATE '2026-01-02', HOUR)", ""},
-			{"DATE_DIFF(DATE '2026-01-01', DATETIME '2026-01-02 00:00:00', HOUR)", "INT64"},
+			{"DATE_DIFF(DATE '2026-01-01', DATETIME '2026-01-02 00:00:00', HOUR)", ""},
+			{"DATE_DIFF(DATETIME '2026-01-01 00:00:00', DATE '2026-01-02', HOUR)", "INT64"},
+			{"DATETIME_DIFF(DATE '2026-01-01', DATETIME '2026-01-02 00:00:00', HOUR)", "INT64"},
+			{"DATE_DIFF(TIMESTAMP '2026-01-01 00:00:00+00', TIMESTAMP '2026-01-02 00:00:00+00', MONTH)", ""},
+			{"DATE_DIFF(TIMESTAMP '2026-01-01 00:00:00+00', TIMESTAMP '2026-01-02 00:00:00+00', WEEK(MONDAY))", ""},
+			{"DATETIME_DIFF(TIMESTAMP '2026-01-01 00:00:00+00', TIMESTAMP '2026-01-02 00:00:00+00', WEEK(MONDAY))", ""},
 			{"TIMESTAMP_DIFF(DATE '2026-01-01', DATE '2026-02-01', MONTH)", "INT64"},
+			{"TIMESTAMP_DIFF(DATE '2026-01-01', unknown_col, MONTH)", "INT64"},
+			{"DATE_TRUNC(DATE_SUB(DATE '2026-01-15', INTERVAL 1 DAY), MONTH)", "DATE"},
 			{"TIMESTAMP_DIFF('2026-01-01 00:00:00', '2026-01-02 00:00:00', MILLISECOND)", "INT64"},
 			{"TIMESTAMP_DIFF('2026-01-01', '2026-02-01', MONTH)", ""},
 			{"TIME_DIFF('12:00:00', '10:00:00', HOUR)", "INT64"},
