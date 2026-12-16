@@ -918,6 +918,61 @@ func TestReplaceInSectionBoundedToSection(t *testing.T) {
 			t.Errorf("markdownUnfencedText(docs/migration.md) dropped quoted prose outside fence")
 		}
 	})
+
+	t.Run("markdown_section_bounds_handles_list_indented_fence_with_heading", func(t *testing.T) {
+		// Closed list-indented fence containing a `## ` heading before prose and
+		// the real `## Following` section.
+		closedListDoc := strings.Join([]string{
+			"## Target",
+			"- Example:",
+			"",
+			"  ```markdown",
+			"  ## Fake heading inside list fence",
+			"  list_fenced_only",
+			"  ```",
+			"target_after_list_fence",
+			"",
+			"## Following",
+			"following_only_token",
+			"",
+		}, "\n")
+		start, end, ok := markdownSectionBounds(closedListDoc, "## Target\n")
+		if !ok {
+			t.Fatal("markdownSectionBounds(closedListDoc) returned ok=false")
+		}
+		sec := closedListDoc[start:end]
+		if !strings.Contains(sec, "target_after_list_fence") {
+			t.Errorf("markdownSectionBounds(closedListDoc) truncated before target prose:\n%s", sec)
+		}
+		if strings.Contains(sec, "following_only_token") {
+			t.Errorf("markdownSectionBounds(closedListDoc) spilled into ## Following:\n%s", sec)
+		}
+
+		// Unclosed list-indented fence containing a `## ` heading before the real
+		// top-level `## Following` heading: leaving the list container must close
+		// the list-indented fence so `## Following` ends `## Target`.
+		unclosedListDoc := strings.Join([]string{
+			"## Target",
+			"- Example:",
+			"  ```markdown",
+			"  ## Fake heading inside unclosed list fence",
+			"  list_fenced_only",
+			"## Following",
+			"following_only_token",
+			"",
+		}, "\n")
+		uStart, uEnd, uOK := markdownSectionBounds(unclosedListDoc, "## Target\n")
+		if !uOK {
+			t.Fatal("markdownSectionBounds(unclosedListDoc) returned ok=false")
+		}
+		uSec := unclosedListDoc[uStart:uEnd]
+		if strings.Contains(uSec, "following_only_token") {
+			t.Errorf("markdownSectionBounds(unclosedListDoc) failed to close list-indented fence at ## Following:\n%s", uSec)
+		}
+		if got := replaceInSection(unclosedListDoc, "## Target\n", "following_only_token", "corrupted"); got != unclosedListDoc {
+			t.Errorf("replaceInSection(unclosedListDoc) spilled past ## Following:\n%s", got)
+		}
+	})
 }
 
 func TestDocsSchemaRationaleDedupTieOrdering(t *testing.T) {

@@ -186,6 +186,22 @@ func TestTerraformBoundedWindowTVFsRejectRefBypasses(t *testing.T) {
 				}
 			})
 		}
+
+		t.Run("header_line_block_comment_valid_body_does_not_mask_drifted_tvf_gen_ai_logs", func(t *testing.T) {
+			drifted := testsupport.ReplaceTerraformBlock(base, header, "${google_bigquery_table.otel_logs_dedup.table_id}", "otel_logs_dedup")
+			if drifted == base {
+				t.Fatalf("failed to drift active %s body", schema.GenAILogsTVFName)
+			}
+			headerComment := header + " { /*\n  definition_body = <<-EOT\n" + origBody + "\n  EOT\n  */\n"
+			tf := strings.Replace(drifted, header+" {\n", headerComment, 1)
+			if tf == drifted {
+				t.Fatalf("failed to inject header-line block comment into %s", schema.GenAILogsTVFName)
+			}
+			got := terraformBoundedWindowTVFProblems(tf)
+			if !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, wantRefSub) }) {
+				t.Fatalf("terraformBoundedWindowTVFProblems(header comment + drifted) = %v, want substring %q", got, wantRefSub)
+			}
+		})
 	})
 
 	t.Run("tvf_block_header_comments_close_comments_and_hyphenated_heredoc", func(t *testing.T) {

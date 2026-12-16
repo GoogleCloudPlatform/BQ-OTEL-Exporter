@@ -3863,12 +3863,13 @@ func TestTerraformCompanionViewsRejectRefBypassesAndHeredocBraces(t *testing.T) 
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				tf := replaceTerraformViewBlock(mainTF, "otel_metrics_dedup", "use_legacy_sql = false", tc.commented)
-				if tf == mainTF {
-					t.Fatalf("%s did not modify otel_metrics_dedup", tc.name)
-				}
+				tf := mainTF
 				if tc.breakActive {
 					tf = mutateTerraformDedupOrderBy(tf, "otel_metrics_dedup", "receive_time ASC")
+				}
+				tf = replaceTerraformViewBlock(tf, "otel_metrics_dedup", "use_legacy_sql = false", tc.commented)
+				if tf == mainTF {
+					t.Fatalf("%s did not modify otel_metrics_dedup", tc.name)
 				}
 				got := terraformViewSQLProblem(tf, specByResource["otel_metrics_dedup"])
 				if tc.wantSub == "" {
@@ -3880,6 +3881,44 @@ func TestTerraformCompanionViewsRejectRefBypassesAndHeredocBraces(t *testing.T) 
 				}
 			})
 		}
+
+		t.Run("header_line_block_comment_valid_query_does_not_mask_drifted_otel_spans_dedup", func(t *testing.T) {
+			spansHeader := `resource "google_bigquery_table" "otel_spans_dedup"`
+			spansStart, spansEnd, ok := testsupport.TerraformBlockHeredocSpan(mainTF, spansHeader, "query")
+			if !ok {
+				t.Fatal("missing active query heredoc in otel_spans_dedup")
+			}
+			origSpansQuery := mainTF[spansStart:spansEnd]
+			headerComment := spansHeader + " { /*\n  view {\n    query = <<-EOT\n" + origSpansQuery + "\n    EOT\n  }\n  */\n"
+
+			// Drift the active query first so the commented copy in the header stays valid.
+			driftedActive := mutateTerraformDedupOrderBy(mainTF, "otel_spans_dedup", "receive_time_unix_nano ASC")
+			if driftedActive == mainTF {
+				t.Fatal("failed to drift active otel_spans_dedup query")
+			}
+			tfDrifted := strings.Replace(driftedActive, spansHeader+" {\n", headerComment, 1)
+			if tfDrifted == driftedActive {
+				t.Fatal("failed to inject header-line block comment into drifted otel_spans_dedup")
+			}
+			wantSub := "Terraform view otel_spans_dedup SQL does not match exporter view SQL"
+			if got := terraformViewSQLProblem(tfDrifted, specByResource["otel_spans_dedup"]); !strings.Contains(got, wantSub) {
+				t.Fatalf("terraformViewSQLProblem(header comment + drifted active) = %q, want substring %q", got, wantSub)
+			}
+
+			// When active query is valid, header-line block comment passes and
+			// mutateTerraformDedupOrderBy splices only the active query (leaving the comment intact).
+			tfValid := strings.Replace(mainTF, spansHeader+" {\n", headerComment, 1)
+			if got := terraformViewSQLProblem(tfValid, specByResource["otel_spans_dedup"]); got != "" {
+				t.Fatalf("terraformViewSQLProblem(header comment + valid active) = %q, want empty", got)
+			}
+			spliced := mutateTerraformDedupOrderBy(tfValid, "otel_spans_dedup", "receive_time_unix_nano ASC")
+			if !strings.Contains(spliced, headerComment) {
+				t.Fatal("mutateTerraformDedupOrderBy mutated the commented copy inside the header-line block comment")
+			}
+			if got := terraformViewSQLProblem(spliced, specByResource["otel_spans_dedup"]); !strings.Contains(got, wantSub) {
+				t.Fatalf("terraformViewSQLProblem(header comment + spliced active) = %q, want substring %q", got, wantSub)
+			}
+		})
 	})
 }
 

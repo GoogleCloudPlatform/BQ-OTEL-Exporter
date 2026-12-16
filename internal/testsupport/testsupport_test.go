@@ -335,6 +335,58 @@ func TestTerraformHeredocAttributeSkipsCommentsAndDecoys(t *testing.T) {
 
 	_, ok = TerraformHeredocAttribute("  query = <<-EOT\n    SELECT 1\n", "query")
 	assert.False(t, ok)
+
+	t.Run("header_line_block_comment_does_not_shadow_active_heredoc", func(t *testing.T) {
+		headerCommentTF := `resource "google_bigquery_table" "v" { /* closed */ /*
+  view {
+    query = <<-EOT
+      SELECT 'shadowed_by_header_comment'
+    EOT
+  }
+  */
+  view {
+    query = <<-EOT
+      SELECT 'active_after_header_comment'
+    EOT
+  }
+}
+`
+		hdr := `resource "google_bigquery_table" "v"`
+		blk := TerraformBlock(headerCommentTF, hdr)
+		require.NotEmpty(t, blk)
+
+		active, ok := TerraformHeredocAttribute(blk, "query")
+		require.True(t, ok)
+		assert.Equal(t, "      SELECT 'active_after_header_comment'", active)
+
+		s, e, ok := TerraformBlockHeredocSpan(headerCommentTF, hdr, "query")
+		require.True(t, ok)
+		assert.Equal(t, active, headerCommentTF[s:e])
+
+		crlfHeaderComment := strings.ReplaceAll(headerCommentTF, "\n", "\r\n")
+		cs, ce, ok := TerraformBlockHeredocSpan(crlfHeaderComment, hdr, "query")
+		require.True(t, ok)
+		assert.Equal(t, active, crlfHeaderComment[cs:ce])
+
+		// When the only heredoc sits inside the header-line block comment, both
+		// TerraformHeredocAttribute and TerraformBlockHeredocSpan must report ok == false.
+		onlyCommentedTF := `resource "google_bigquery_table" "v" { /*
+  view {
+    query = <<-EOT
+      SELECT 'only_in_header_comment'
+    EOT
+  }
+  */
+  table_id = "v"
+}
+`
+		onlyBlk := TerraformBlock(onlyCommentedTF, hdr)
+		require.NotEmpty(t, onlyBlk)
+		_, ok = TerraformHeredocAttribute(onlyBlk, "query")
+		assert.False(t, ok)
+		_, _, ok = TerraformBlockHeredocSpan(onlyCommentedTF, hdr, "query")
+		assert.False(t, ok)
+	})
 }
 
 func TestMustBigQuerySchema(t *testing.T) {
