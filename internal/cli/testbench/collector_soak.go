@@ -43438,13 +43438,14 @@ func sanitizeCrossStreamStderrTail(stdoutDiag, stderrDiag *boundedDiagBuffer, er
 			if isOmittedMeta {
 				outLines = append(outLines, collectorDiagOverlongPEMOmittedMarker)
 				prevStderrInPEM = meta.exitCross.inPEMKeyBlock
+				hadAuth := cur.pendingAuthQuote != diagOpenQuoteNone
 				closedAuth := meta.closedEntryAuthQuote(cur.pendingAuthQuote)
 				if meta.exitCross.inPEMKeyBlock {
 					cur = mergeCrossStreamOverlongExit(cur, meta.exitCross, true, true, false, closedAuth)
 				} else {
 					cur = mergeCrossStreamOverlongExit(exitCrossStreamPEM(cur, false), meta.exitCross, true, true, false, closedAuth)
 				}
-				applyAuthResolution(closedAuth)
+				applyAuthResolution(closedAuth || (hadAuth && cur.pendingAuthQuote == diagOpenQuoteNone))
 				if cur.pendingAuthQuote != diagOpenQuoteNone {
 					sawOmittedAuthFold = true
 				}
@@ -43460,13 +43461,14 @@ func sanitizeCrossStreamStderrTail(stdoutDiag, stderrDiag *boundedDiagBuffer, er
 				if meta.sawPEM || meta.sawPEMEnd {
 					outLines = append(outLines, collectorDiagOverlongPEMOmittedMarker)
 					prevStderrInPEM = meta.exitCross.inPEMKeyBlock
+					hadAuth := cur.pendingAuthQuote != diagOpenQuoteNone
 					closedAuth := meta.closedEntryAuthQuote(cur.pendingAuthQuote)
 					if meta.exitCross.inPEMKeyBlock {
 						cur = mergeCrossStreamOverlongExit(cur, meta.exitCross, true, true, false, closedAuth)
 					} else {
 						cur = mergeCrossStreamOverlongExit(exitCrossStreamPEM(cur, false), meta.exitCross, true, true, false, closedAuth)
 					}
-					applyAuthResolution(closedAuth)
+					applyAuthResolution(closedAuth || (hadAuth && cur.pendingAuthQuote == diagOpenQuoteNone))
 				}
 				if cur.pendingAuthQuote != diagOpenQuoteNone {
 					sawOmittedAuthFold = true
