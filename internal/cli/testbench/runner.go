@@ -3946,7 +3946,8 @@ func (s *localDirBlobStore) WriteObject(ctx context.Context, bucket, object, _ s
 }
 
 func offloadTraceBatch(ctx context.Context, o *offload.Offloader, td ptrace.Traces) error {
-	ctx = transform.WithBatchUploadCache(ctx)
+	ctx, releaseCache := transform.WithScopedBatchUploadCache(ctx)
+	defer releaseCache()
 	rss := td.ResourceSpans()
 	for i := 0; i < rss.Len(); i++ {
 		res := rss.At(i).Resource()
@@ -3965,7 +3966,8 @@ func offloadTraceBatch(ctx context.Context, o *offload.Offloader, td ptrace.Trac
 }
 
 func offloadLogBatch(ctx context.Context, o *offload.Offloader, ld plog.Logs) error {
-	ctx = transform.WithBatchUploadCache(ctx)
+	ctx, releaseCache := transform.WithScopedBatchUploadCache(ctx)
+	defer releaseCache()
 	rls := ld.ResourceLogs()
 	for i := 0; i < rls.Len(); i++ {
 		res := rls.At(i).Resource()
