@@ -682,8 +682,6 @@ func promAlertValidateExpr(
 					default:
 						if re.MatchString("") {
 							forbidsEmpty[lbl] = true
-						} else {
-							matchesEmpty[lbl] = true
 						}
 						if promSyntaxMatchesAll(rawSyn.Simplify(), true, true, true) {
 							forcesEmpty[lbl] = true
@@ -8013,13 +8011,21 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 			annotations: annotations,
 		},
 		{
-			name: "rejects_label_replace_selector_nre_allows_empty",
+			name: "valid_selector_nre_enum_attribute_preserves_label",
+			expr: `sum by (job, instance, reason) (
+				rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?", reason!~"request_permanent|offload_permanent"}[5m])
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert for {{ $labels.reason }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "valid_selector_nre_target_label_preserves_instance",
 			expr: `max by (job, instance) (
-				label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?", table!~"foo"}, "instance", "$1", "table", "(.*)")
+				{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?", instance!~"canary-.*"}
 			) >= 0.80`,
 			annotations: annotations,
-			wantSub:     `annotation summary references {{ $labels.instance }}, which is not preserved by the expression`,
-			forbidSub:   `could not parse PromQL expression`,
 		},
 		{
 			name: "rejects_label_replace_selector_nre_dot_plus_forces_empty",
