@@ -778,31 +778,60 @@ func TestEnterpriseAuthAndEndpointFlags(t *testing.T) {
 }
 
 func TestFallbackIdentityWarningOnStderr(t *testing.T) {
-	t.Run("warns on stderr for blocked fallback keys", func(t *testing.T) {
+	t.Run("warns once per affected column per run across multiple objects and repeated runs", func(t *testing.T) {
 		e := startEnv(t)
-		e.gcs.put("exports/logs.jsonl", jsonl(logsLine))
-		code, stdout, stderr := runCommand(
-			t,
-			withRequired(
-				"-signal=logs",
-				"-redact",
-				"-redact-keys=log.iostream,gcp.insert.id",
-				"-insert-id-attribute=custom.insert_id",
-				"-progress=false",
-			)...,
+		e.gcs.put("exports/logs-1.jsonl", jsonl(logsLine))
+		e.gcs.put("exports/logs-2.jsonl", jsonl(logsLine))
+		args := withRequired(
+			"-signal=logs",
+			"-redact",
+			"-redact-keys=log.iostream,gcp.insert.id",
+			"-insert-id-attribute=custom.insert_id",
+			"-progress=false",
 		)
-		if code != 0 {
-			t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+		wantLines := [][]string{
+			{
+				"bq-otel-backfill: warning:",
+				`records without a non-empty string in logs.insert_id_attribute ("custom.insert_id") may use a masked fallback for insert_id`,
+				"matched_attributes=gcp.insert.id",
+			},
+			{
+				"bq-otel-backfill: warning:",
+				"while logs.log_name_attribute is unset",
+				"may use a masked fallback for log_name",
+				"matched_attributes=log.iostream",
+			},
 		}
-		for _, want := range []string{
-			"bq-otel-backfill: warning:",
-			`records that omit logs.insert_id_attribute ("custom.insert_id") will fall back`,
-			"matched_attributes=gcp.insert.id",
-			"while logs.log_name_attribute is unset",
-			"matched_attributes=log.iostream",
-		} {
-			if !strings.Contains(stderr, want) {
-				t.Errorf("stderr %q missing %q", stderr, want)
+		for runNum := 1; runNum <= 2; runNum++ {
+			code, stdout, stderr := runCommand(t, args...)
+			if code != 0 {
+				t.Fatalf("run %d: exit %d, stderr %q, stdout:\n%s", runNum, code, stderr, stdout)
+			}
+			trimmed := strings.TrimSpace(stderr)
+			if trimmed == "" {
+				t.Fatalf("run %d: expected warnings on stderr, got empty", runNum)
+			}
+			lines := strings.Split(trimmed, "\n")
+			if len(lines) != len(wantLines) {
+				t.Fatalf("run %d: stderr emitted %d warning line(s), want %d:\n%s", runNum, len(lines), len(wantLines), stderr)
+			}
+			for _, subs := range wantLines {
+				matches := 0
+				for _, line := range lines {
+					ok := true
+					for _, sub := range subs {
+						if !strings.Contains(line, sub) {
+							ok = false
+							break
+						}
+					}
+					if ok {
+						matches++
+					}
+				}
+				if matches != 1 {
+					t.Errorf("run %d: matched %d stderr lines for %v, want exactly 1:\n%s", runNum, matches, subs, stderr)
+				}
 			}
 		}
 	})
