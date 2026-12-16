@@ -19,7 +19,9 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"slices"
 	"strconv"
@@ -126,23 +128,99 @@ func contentTypesCompatible(existing, requested string) bool {
 	return true
 }
 
+// ErrorOperation identifies the object-store operation that failed.
+type ErrorOperation string
+
+// ErrorOperation values identifying which object-store operation failed.
+const (
+	OpUnknown     ErrorOperation = ""
+	OpUpload      ErrorOperation = "upload"
+	OpMetadataGet ErrorOperation = "metadata_get"
+)
+
 // GCSHTTPError is returned by GCSBlobStore when a GCS HTTP request returns a
 // non-2xx status code.
+//
+// Error() reports only the status code, standard HTTP status text, and
+// operation so untrusted server response bodies or status reasons that echo
+// request URIs, query tokens, or object keys are never emitted in error text.
 type GCSHTTPError struct {
 	StatusCode int
 	Status     string
 	Body       string
+	Operation  ErrorOperation
 }
 
 func (e *GCSHTTPError) Error() string {
-	msg := strings.TrimSpace(e.Body)
-	if msg != "" {
-		if len(msg) > 256 {
-			msg = msg[:256]
-		}
-		return fmt.Sprintf("GCS HTTP %d: %s", e.StatusCode, msg)
+	if e == nil {
+		return "GCS HTTP error"
 	}
-	return fmt.Sprintf("GCS HTTP %d (%s)", e.StatusCode, e.Status)
+	opDesc := "request"
+	switch e.Operation {
+	case OpUpload:
+		opDesc = "upload"
+	case OpMetadataGet:
+		opDesc = "metadata lookup"
+	}
+	if statusText := http.StatusText(e.StatusCode); statusText != "" {
+		return fmt.Sprintf("GCS %s failed with HTTP %d (%s)", opDesc, e.StatusCode, statusText)
+	}
+	return fmt.Sprintf("GCS %s failed with HTTP %d", opDesc, e.StatusCode)
+}
+
+// ClassifyOffloadFailure maps an offload upload error to a bounded telemetry
+// error class label, reports whether the failure is permanent, and reports
+// which object-store operation failed.
+func ClassifyOffloadFailure(err error) (errorCode string, permanent bool, op ErrorOperation) {
+	if err == nil {
+		return "", false, OpUnknown
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return "request_canceled", false, OpUnknown
+	}
+	if errors.Is(err, errObjectContentTypeMismatch) {
+		return "content_type_mismatch", true, OpMetadataGet
+	}
+	var md5Err *ObjectMD5MismatchError
+	if (errors.As(err, &md5Err) && md5Err != nil) || errors.Is(err, errObjectMD5Mismatch) {
+		return "md5_mismatch", true, OpUpload
+	}
+	var sizeErr *ObjectSizeMismatchError
+	if (errors.As(err, &sizeErr) && sizeErr != nil) || errors.Is(err, errObjectSizeMismatch) {
+		return "size_mismatch", true, OpMetadataGet
+	}
+	var httpErr *GCSHTTPError
+	if errors.As(err, &httpErr) && httpErr != nil {
+		op = httpErr.Operation
+		if op == OpUnknown {
+			op = OpUpload
+		}
+		switch httpErr.StatusCode {
+		case http.StatusBadRequest:
+			return "http_400", true, op
+		case http.StatusUnauthorized:
+			// Transient OAuth2 or Workload Identity token rotation races are
+			// retryable (matching BigQuery Storage Write API codes.Unauthenticated),
+			// whereas HTTP 403 Forbidden stays fail-fast permanent.
+			return "http_401", false, op
+		case http.StatusForbidden:
+			return "http_403", true, op
+		case http.StatusNotFound:
+			return "http_404", true, op
+		case http.StatusRequestTimeout:
+			return "http_408", false, op
+		case http.StatusTooManyRequests:
+			return "http_429", false, op
+		default:
+			if httpErr.StatusCode >= 400 && httpErr.StatusCode < 500 {
+				return "http_4xx", true, op
+			}
+			if httpErr.StatusCode >= 500 && httpErr.StatusCode < 600 {
+				return "http_5xx", false, op
+			}
+		}
+	}
+	return "unknown", false, OpUnknown
 }
 
 // ClassifyOffloadError maps an offload upload error to a bounded telemetry
@@ -150,51 +228,8 @@ func (e *GCSHTTPError) Error() string {
 // retrying the same upload will deterministically fail and the record should
 // be routed to quarantine rather than retried).
 func ClassifyOffloadError(err error) (errorCode string, permanent bool) {
-	if err == nil {
-		return "", false
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return "request_canceled", false
-	}
-	if errors.Is(err, errObjectContentTypeMismatch) {
-		return "content_type_mismatch", true
-	}
-	var md5Err *ObjectMD5MismatchError
-	if (errors.As(err, &md5Err) && md5Err != nil) || errors.Is(err, errObjectMD5Mismatch) {
-		return "md5_mismatch", true
-	}
-	var sizeErr *ObjectSizeMismatchError
-	if (errors.As(err, &sizeErr) && sizeErr != nil) || errors.Is(err, errObjectSizeMismatch) {
-		return "size_mismatch", true
-	}
-	var httpErr *GCSHTTPError
-	if errors.As(err, &httpErr) {
-		switch httpErr.StatusCode {
-		case http.StatusBadRequest:
-			return "http_400", true
-		case http.StatusUnauthorized:
-			// Transient OAuth2 or Workload Identity token rotation races are
-			// retryable (matching BigQuery Storage Write API codes.Unauthenticated),
-			// whereas HTTP 403 Forbidden stays fail-fast permanent.
-			return "http_401", false
-		case http.StatusForbidden:
-			return "http_403", true
-		case http.StatusNotFound:
-			return "http_404", true
-		case http.StatusRequestTimeout:
-			return "http_408", false
-		case http.StatusTooManyRequests:
-			return "http_429", false
-		default:
-			if httpErr.StatusCode >= 400 && httpErr.StatusCode < 500 {
-				return "http_4xx", true
-			}
-			if httpErr.StatusCode >= 500 && httpErr.StatusCode < 600 {
-				return "http_5xx", false
-			}
-		}
-	}
-	return "unknown", false
+	errorCode, permanent, _ = ClassifyOffloadFailure(err)
+	return errorCode, permanent
 }
 
 // IsPermanentOffloadError reports whether err is a permanent offload failure
@@ -246,6 +281,23 @@ func hasEndpointScheme(endpoint string) bool {
 	return !strings.ContainsAny(endpoint[:schemeIdx], "/?#")
 }
 
+// hasBareSchemeColon reports whether a schemeless endpoint candidate has a
+// host-like prefix ending in a bare colon before any "/", "?", or "#"
+// delimiter (such as a mistyped "https:/gateway.example.test/..." or
+// "ftp:/..."). Prepending "https://" to such inputs would misparse the scheme
+// token as a hostname with an empty port. Valid host:port, user:pass@host:port,
+// and bracketed IPv6 endpoints never end their host portion with a bare colon.
+func hasBareSchemeColon(endpoint string) bool {
+	authority := endpoint
+	if idx := strings.IndexAny(authority, "/?#"); idx >= 0 {
+		authority = authority[:idx]
+	}
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		authority = authority[at+1:]
+	}
+	return strings.HasSuffix(authority, ":")
+}
+
 func redactedScheme(base, parsedScheme string) string {
 	scheme := strings.ToLower(parsedScheme)
 	if scheme == "" || len(scheme) > 16 || strings.Contains(scheme, ".") {
@@ -270,7 +322,7 @@ func NewGCSBlobStore(ctx context.Context, opts ...option.ClientOption) (*GCSBlob
 	base := endpoint
 	if base == "" {
 		base = defaultGCSEndpoint
-	} else if !hasEndpointScheme(base) {
+	} else if !hasEndpointScheme(base) && !hasBareSchemeColon(base) {
 		base = "https://" + base
 	}
 	// Validate after normalizing scheme-less endpoints so host:port values
@@ -295,6 +347,12 @@ func NewGCSBlobStore(ctx context.Context, opts ...option.ClientOption) (*GCSBlob
 			)
 		}
 		return nil, errors.New("invalid GCS endpoint: scheme must be http:// or https://")
+	}
+	if strings.HasSuffix(parsed.Host, ":") {
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, errors.New("invalid GCS endpoint: empty host or malformed scheme (scheme must be http:// or https://)")
 	}
 	if parsed.Hostname() == "" {
 		if cleanup != nil {
@@ -403,33 +461,102 @@ func readAndCloseGCSResponseBody(body io.ReadCloser) ([]byte, bool, error) {
 	return buf, truncated, err
 }
 
-// redactURLError strips *url.Error wrappers (which embed the request URL,
-// including path, query, and userinfo) while preserving underlying causes.
-// Callers should note that non-*url.Error wrappers or underlying causes
-// (such as DNS, dial, or x509 errors) can still carry network details if
-// present in the cause itself, and errors.As(..., &netErr) only matches when
-// the preserved underlying cause implements net.Error.
-func redactURLError(err error) error {
-	for err != nil {
-		var urlErr *url.Error
-		if !errors.As(err, &urlErr) {
-			return err
+func isMalformedRedirectLocationError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "failed to parse Location header")
+}
+
+func isMalformedHTTPWireError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var protoErr textproto.ProtocolError
+	if errors.As(err, &protoErr) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "malformed HTTP ") ||
+		strings.Contains(msg, "malformed MIME ") ||
+		strings.Contains(msg, "invalid Trailer key") ||
+		strings.Contains(msg, "bad trailer key") ||
+		strings.Contains(msg, "bad Content-Length") ||
+		strings.Contains(msg, "invalid empty Content-Length")
+}
+
+// redactedNetError preserves net.Error (and underlying net.OpError/sentinel
+// matching via Unwrap) while replacing Error() with a fixed safe description
+// so DNS names, addresses, or echoed server details never appear in logs.
+type redactedNetError struct {
+	msg    string
+	netErr net.Error
+}
+
+func (e *redactedNetError) Error() string { return e.msg }
+func (e *redactedNetError) Timeout() bool { return e.netErr.Timeout() }
+func (e *redactedNetError) Temporary() bool {
+	return e.netErr.Temporary() //nolint:staticcheck // Required to satisfy net.Error.
+}
+func (e *redactedNetError) Unwrap() error { return e.netErr }
+
+// redactedLeafError replaces an arbitrary leaf error's string with a fixed
+// safe message while retaining identity matching (errors.Is) for callers that
+// inspect non-protocol sentinel errors.
+type redactedLeafError struct {
+	msg   string
+	cause error
+}
+
+func (e *redactedLeafError) Error() string { return e.msg }
+func (e *redactedLeafError) Unwrap() error { return e.cause }
+
+func sanitizeTransportMultiError(parts []error) error {
+	redacted := make([]error, 0, len(parts))
+	for _, p := range parts {
+		if r := sanitizeTransportCause(p); r != nil {
+			redacted = append(redacted, r)
 		}
+	}
+	if len(redacted) == 0 {
+		return errors.New("HTTP request failed")
+	}
+	return errors.Join(redacted...)
+}
+
+// sanitizeTransportCause applies an allowlist to HTTP client/transport errors:
+// *url.Error wrappers are stripped, single and multi-error wrappers are
+// unwrapped so cancellation and timeout causes survive, allowlisted causes
+// (context.Canceled, context.DeadlineExceeded, io.EOF, io.ErrUnexpectedEOF,
+// and non-*url.Error net.Error implementations) are preserved with safe error
+// text, and all other transport or wire protocol errors (including
+// textproto.ProtocolError, malformed HTTP status lines, and malformed redirect
+// Location headers) are replaced with fixed safe messages.
+func sanitizeTransportCause(err error) error {
+	for err != nil {
 		if multi, ok := err.(interface{ Unwrap() []error }); ok {
-			parts := multi.Unwrap()
-			redacted := make([]error, 0, len(parts))
-			for _, p := range parts {
-				if r := redactURLError(p); r != nil {
-					redacted = append(redacted, r)
-				}
-			}
-			if len(redacted) == 0 {
+			return sanitizeTransportMultiError(multi.Unwrap())
+		}
+		// Guard a directly typed-nil *url.Error before calling Unwrap() or
+		// checking net.Error, because (*url.Error).Unwrap dereferences e.Err
+		// and *url.Error implements net.Error.
+		if direct, ok := err.(*url.Error); ok { //nolint:errorlint // Inspecting current unwrapped layer explicitly in walk loop.
+			if direct == nil || direct.Err == nil {
 				return errors.New("HTTP request failed")
 			}
-			return errors.Join(redacted...)
+			err = direct.Err
+			continue
 		}
-		if urlErr == nil {
-			return errors.New("HTTP request failed")
+		if err == context.Canceled || err == context.DeadlineExceeded || err == io.EOF || err == io.ErrUnexpectedEOF { //nolint:errorlint // Inspecting current unwrapped layer explicitly in walk loop.
+			return err
+		}
+		if ne, ok := err.(net.Error); ok { //nolint:errorlint // Inspecting current unwrapped layer explicitly in walk loop.
+			// Ensure a nested *url.Error cannot hide inside a custom net.Error.
+			var nestedURL *url.Error
+			if !errors.As(err, &nestedURL) {
+				msg := "HTTP transport error"
+				if ne.Timeout() {
+					msg = "HTTP transport timeout"
+				}
+				return &redactedNetError{msg: msg, netErr: ne}
+			}
 		}
 		if single, ok := err.(interface{ Unwrap() error }); ok {
 			next := single.Unwrap()
@@ -439,12 +566,47 @@ func redactURLError(err error) error {
 			err = next
 			continue
 		}
-		if urlErr.Err == nil {
-			return errors.New("HTTP request failed")
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			if urlErr == nil || urlErr.Err == nil {
+				return errors.New("HTTP request failed")
+			}
+			err = urlErr.Err
+			continue
 		}
-		err = urlErr.Err
+		if isMalformedRedirectLocationError(err) {
+			return errors.New("malformed HTTP redirect Location header")
+		}
+		if isMalformedHTTPWireError(err) {
+			return errors.New("HTTP protocol error")
+		}
+		return &redactedLeafError{msg: "HTTP request failed", cause: err}
 	}
 	return nil
+}
+
+// redactTransportError unconditionally applies the transport error allowlist to
+// errors returned by HTTP client round-trips and response body reads.
+func redactTransportError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return sanitizeTransportCause(err)
+}
+
+// redactURLError strips *url.Error wrappers (which embed the request URL,
+// including path, query, and userinfo) and malformed HTTP/redirect wire errors
+// while preserving allowlisted causes (context cancellation/deadlines,
+// net.Error timeouts, and non-URL client construction errors).
+func redactURLError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) || isMalformedRedirectLocationError(err) || isMalformedHTTPWireError(err) {
+		return sanitizeTransportCause(err)
+	}
+	return err
 }
 
 // WriteObjectWithMetadata uploads data to gs://bucket/object via the GCS JSON
@@ -471,7 +633,7 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", redactURLError(err))
+		return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", redactTransportError(err))
 	}
 	body, truncated, readErr := readAndCloseGCSResponseBody(resp.Body)
 
@@ -485,12 +647,12 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return ObjectMetadata{}, &GCSHTTPError{
 			StatusCode: resp.StatusCode,
-			Status:     resp.Status,
-			Body:       string(body),
+			Status:     http.StatusText(resp.StatusCode),
+			Operation:  OpUpload,
 		}
 	}
 	if readErr != nil {
-		return ObjectMetadata{}, fmt.Errorf("reading GCS upload response: %w", redactURLError(readErr))
+		return ObjectMetadata{}, fmt.Errorf("reading GCS upload response: %w", redactTransportError(readErr))
 	}
 	if truncated {
 		return ObjectMetadata{}, fmt.Errorf("GCS upload response exceeded %d-byte limit", maxGCSResponseBytes)
@@ -524,19 +686,19 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return ObjectMetadata{}, fmt.Errorf("fetching existing GCS object metadata: %w", redactURLError(err))
+		return ObjectMetadata{}, fmt.Errorf("fetching existing GCS object metadata: %w", redactTransportError(err))
 	}
 	body, truncated, readErr := readAndCloseGCSResponseBody(resp.Body)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return ObjectMetadata{}, fmt.Errorf("GCS metadata lookup after HTTP 412: %w", &GCSHTTPError{
 			StatusCode: resp.StatusCode,
-			Status:     resp.Status,
-			Body:       string(body),
+			Status:     http.StatusText(resp.StatusCode),
+			Operation:  OpMetadataGet,
 		})
 	}
 	if readErr != nil {
-		return ObjectMetadata{}, fmt.Errorf("reading existing GCS object metadata: %w", redactURLError(readErr))
+		return ObjectMetadata{}, fmt.Errorf("reading existing GCS object metadata: %w", redactTransportError(readErr))
 	}
 	if truncated {
 		return ObjectMetadata{}, fmt.Errorf("existing GCS object metadata response exceeded %d-byte limit", maxGCSResponseBytes)
@@ -558,7 +720,7 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 	if meta.Size != "" {
 		gotSize, perr := strconv.ParseInt(meta.Size, 10, 64)
 		if perr != nil {
-			return ObjectMetadata{}, fmt.Errorf("parsing existing GCS object size %q: %w", meta.Size, perr)
+			return ObjectMetadata{}, errors.New("parsing existing GCS object size: invalid integer")
 		}
 		if gotSize != wantSize {
 			return ObjectMetadata{}, &ObjectSizeMismatchError{
@@ -569,8 +731,7 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 		}
 	}
 	if !contentTypesCompatible(meta.ContentType, wantContentType) {
-		return ObjectMetadata{}, fmt.Errorf("%w: existing=%q requested=%q",
-			errObjectContentTypeMismatch, meta.ContentType, wantContentType)
+		return ObjectMetadata{}, errObjectContentTypeMismatch
 	}
 	parsed := parseGCSObjectMetadata(gen, meta.Updated, meta.MD5Hash)
 	if parsed.MD5Hex != "" && wantMD5Hex != "" && parsed.MD5Hex != wantMD5Hex {
@@ -974,7 +1135,9 @@ func (o *Offloader) OffloadSpanTracked(
 		o.collectMap(span.Links().At(i).Attributes(), fmt.Sprintf("links[%d].attributes", i), &candidates)
 	}
 	if len(candidates) > 1 {
-		ctx = transform.WithBatchUploadCache(ctx)
+		var releaseCache func()
+		ctx, releaseCache = transform.WithScopedBatchUploadCache(ctx)
+		defer releaseCache()
 	}
 	refs, err := o.uploadCandidates(ctx, schema.SignalSpans, candidates)
 	if err != nil || len(refs) == 0 {
@@ -1014,7 +1177,9 @@ func (o *Offloader) OffloadLogTracked(
 	scopeCount := len(candidates) - beforeRes - resCount
 	o.collectMap(lr.Attributes(), "attributes", &candidates)
 	if len(candidates) > 1 {
-		ctx = transform.WithBatchUploadCache(ctx)
+		var releaseCache func()
+		ctx, releaseCache = transform.WithScopedBatchUploadCache(ctx)
+		defer releaseCache()
 	}
 	refs, err := o.uploadCandidates(ctx, schema.SignalLogs, candidates)
 	if err != nil || len(refs) == 0 {
@@ -1041,6 +1206,8 @@ func (o *Offloader) OffloadQuarantine(ctx context.Context, signal string, payloa
 	}
 	return ref.ObjectRef
 }
+
+var _ transform.QuarantineOffloadBoundsProvider = (*Offloader)(nil)
 
 // QuarantineOffloadBounds reports the inclusive [minBytes, maxObjectBytes]
 // payload size range that OffloadQuarantine uploads to object storage.
@@ -1176,6 +1343,9 @@ func (o *Offloader) upload(
 	if err := ctx.Err(); err != nil {
 		return transform.PayloadRef{}, err
 	}
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= 0 {
+		return transform.PayloadRef{}, context.DeadlineExceeded
+	}
 
 	sum := sha256.Sum256(data)
 	sumHex := hex.EncodeToString(sum[:])
@@ -1183,9 +1353,6 @@ func (o *Offloader) upload(
 	md5Hex := hex.EncodeToString(md5Sum[:])
 	datePart := o.now().UTC().Format("2006-01-02")
 
-	if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= 0 {
-		return transform.PayloadRef{}, context.DeadlineExceeded
-	}
 	timeout := o.timeout
 	if timeout <= 0 {
 		timeout = defaultTimeout

@@ -356,6 +356,7 @@ func TestRunThatDoesNotFinish(t *testing.T) {
 }
 
 func TestUsageErrors(t *testing.T) {
+	missingCreds := filepath.Join(t.TempDir(), "missing-creds.json")
 	for _, tc := range []struct {
 		name string
 		args []string
@@ -372,12 +373,24 @@ func TestUsageErrors(t *testing.T) {
 		{"probe timeout", []string{"-project=p", "-dataset=d", "-probe-timeout=-1s"}, "invalid -probe-timeout -1s"},
 		{"project ID", []string{"-project=Bad Project", "-dataset=d"}, `invalid BigQuery project ID "Bad Project"`},
 		{"table ID", []string{"-project=p", "-dataset=d", "-logs-table=a.b"}, `invalid BigQuery table ID "a.b"`},
+		{"whitespace-only table ID", []string{"-project=p", "-dataset=d", "-logs-table=   "}, `invalid BigQuery table ID "   "`},
+		{
+			"whitespace-only table ID fails before credentials loading",
+			[]string{"-project=" + testProject, "-dataset=" + testDataset, "-logs-table=   ", "-credentials-file=" + missingCreds},
+			`invalid BigQuery table ID "   "`,
+		},
+		{"colliding tables", []string{"-project=p", "-dataset=d", "-logs-table=OTEL_SPANS"}, `traces table "otel_spans" and logs table "OTEL_SPANS" must differ case-insensitively`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			f := startFake(t)
 			code, stdout, stderr := runCommand(t, tc.args...)
 			if code != 2 || stdout != "" || !strings.Contains(stderr, tc.want) {
 				t.Errorf("exit %d, stdout %q, stderr %q; want exit 2 and %q", code, stdout, stderr, tc.want)
 			}
+			if strings.Contains(stderr, "missing-creds.json") {
+				t.Errorf("stderr %q unexpectedly reached credentials file loading", stderr)
+			}
+			f.verify(t, 0)
 		})
 	}
 }
@@ -859,6 +872,28 @@ func TestEnterpriseAuthAndEndpointFlags(t *testing.T) {
 				if restCalled || writeCalled {
 					t.Fatalf("checks=%q endpoint=%q: client option hooks called (rest=%v, write=%v) before write endpoint validation", checks, ep, restCalled, writeCalled)
 				}
+			}
+		}
+	})
+
+	t.Run("bigquery_endpoint_with_url_path_rejects_before_reading_credentials_file", func(t *testing.T) {
+		missingCreds := filepath.Join(t.TempDir(), "does-not-exist-creds.json")
+		for _, checks := range []string{"", "storage-write", "schema,storage-write"} {
+			args := []string{
+				"-project=" + testProject,
+				"-dataset=" + testDataset,
+				"-credentials-file=" + missingCreds,
+				"-bigquery-endpoint=https://proxy.example.com/v1",
+			}
+			if checks != "" {
+				args = append(args, "-checks="+checks)
+			}
+			code, stdout, stderr := runCommand(t, args...)
+			if code != 2 || stdout != "" || !strings.Contains(stderr, "must not include a URL path") {
+				t.Errorf("checks=%q: exit %d, stdout %q, stderr %q; want exit 2 with URL path error before reading -credentials-file", checks, code, stdout, stderr)
+			}
+			if strings.Contains(stderr, "does-not-exist-creds.json") {
+				t.Errorf("checks=%q: stderr mentioned credentials file before endpoint-path check: %q", checks, stderr)
 			}
 		}
 	})
