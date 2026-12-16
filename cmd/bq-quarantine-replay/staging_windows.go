@@ -6,100 +6,196 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"syscall"
 
 	"golang.org/x/sys/windows"
 )
 
+var (
+	queryWindowsFileLinkCount = getWindowsFileLinkCount
+	queryWindowsFileSDDL      = getWindowsFileSDDL
+	getWindowsSecurityInfo    = windows.GetSecurityInfo
+)
+
+func reopenPlatformOutputFile(name string) (outputFile, error) {
+	return os.OpenFile(name, os.O_WRONLY, 0)
+}
+
+func isStagingMetadataCapabilityErr(err error) bool {
+	return errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, errors.ErrUnsupported) ||
+		errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
+		errors.Is(err, windows.ERROR_NOT_SUPPORTED) ||
+		errors.Is(err, windows.ERROR_CALL_NOT_IMPLEMENTED) ||
+		errors.Is(err, windows.ERROR_INVALID_FUNCTION)
+}
+
 func hasMultipleHardLinks(os.FileInfo) bool {
 	return false
 }
 
-func chownStagingFile(outputFile, os.FileInfo) bool {
-	return true
+func chownStagingFile(outputFile, os.FileInfo) (bool, error) {
+	return true, nil
 }
 
 func supportsStagedACLVerification() bool {
 	return true
 }
 
-func verifyStagedOutputSecurity(_ string, targetFile *os.File, targetFI os.FileInfo, stagedFile outputFile, stagedFI os.FileInfo) bool {
+func verifyStagedOutputSecurity(_ string, targetFile *os.File, targetFI os.FileInfo, stagedFile outputFile, stagedFI os.FileInfo) (bool, error) {
 	if targetFile == nil || targetFI == nil || stagedFile == nil || stagedFI == nil {
-		return false
+		return false, nil
 	}
 	if stagedFI.Mode().Perm() != targetFI.Mode().Perm() {
-		return false
+		return false, nil
 	}
-	if hasMultipleWindowsHardLinks(targetFile) {
-		return false
-	}
-	targetSDDL, ok := readWindowsFileSDDL(targetFile)
-	if !ok {
-		return false
-	}
-	stagedSDDL, ok := readWindowsFileSDDL(stagedFile)
-	if !ok {
-		return false
-	}
-	return targetSDDL == stagedSDDL
-}
-
-func hasMultipleWindowsHardLinks(f *os.File) bool {
-	rawConn, err := f.SyscallConn()
+	multiLinks, ok, err := hasMultipleWindowsHardLinks(targetFile)
 	if err != nil {
-		return true
+		return false, err
 	}
-	var (
-		info    windows.ByHandleFileInformation
-		infoErr error
-	)
-	if cerr := rawConn.Control(func(fd uintptr) {
-		infoErr = windows.GetFileInformationByHandle(windows.Handle(fd), &info)
-	}); cerr != nil || infoErr != nil {
-		return true
+	if !ok || multiLinks {
+		return false, nil
 	}
-	return info.NumberOfLinks > 1
+	targetSDDL, ok, err := readWindowsFileSDDL(targetFile)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, nil
+	}
+	stagedSDDL, ok, err := readWindowsFileSDDL(stagedFile)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, nil
+	}
+	return targetSDDL == stagedSDDL, nil
 }
 
-func readWindowsFileSDDL(f any) (string, bool) {
+func hasMultipleWindowsHardLinks(f any) (bool, bool, error) {
 	connProvider, ok := f.(interface {
 		SyscallConn() (syscall.RawConn, error)
 	})
 	if !ok {
-		return "", false
+		return false, false, nil
 	}
 	rawConn, err := connProvider.SyscallConn()
 	if err != nil {
-		return "", false
+		if isStagingMetadataCapabilityErr(err) {
+			return false, false, nil
+		}
+		return false, false, fmt.Errorf("accessing file handle for Windows link count: %w", err)
 	}
 	var (
-		sd    *windows.SECURITY_DESCRIPTOR
-		sdErr error
+		links   uint32
+		infoErr error
 	)
+	if cerr := rawConn.Control(func(fd uintptr) {
+		links, infoErr = queryWindowsFileLinkCount(windows.Handle(fd))
+	}); cerr != nil {
+		if isStagingMetadataCapabilityErr(cerr) {
+			return false, false, nil
+		}
+		return false, false, fmt.Errorf("controlling file handle for Windows link count: %w", cerr)
+	}
+	if infoErr != nil {
+		if isStagingMetadataCapabilityErr(infoErr) {
+			return false, false, nil
+		}
+		return false, false, fmt.Errorf("reading Windows file link count: %w", infoErr)
+	}
+	return links > 1, true, nil
+}
+
+func getWindowsFileLinkCount(handle windows.Handle) (uint32, error) {
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		return 0, err
+	}
+	return info.NumberOfLinks, nil
+}
+
+func readWindowsFileSDDL(f any) (string, bool, error) {
+	connProvider, ok := f.(interface {
+		SyscallConn() (syscall.RawConn, error)
+	})
+	if !ok {
+		return "", false, nil
+	}
+	rawConn, err := connProvider.SyscallConn()
+	if err != nil {
+		if isStagingMetadataCapabilityErr(err) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("accessing file handle for Windows security descriptor: %w", err)
+	}
+	var (
+		sddl   string
+		sddlOK bool
+		sdErr  error
+	)
+	if cerr := rawConn.Control(func(fd uintptr) {
+		sddl, sddlOK, sdErr = queryWindowsFileSDDL(windows.Handle(fd))
+	}); cerr != nil {
+		if isStagingMetadataCapabilityErr(cerr) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("controlling file handle for Windows security descriptor: %w", cerr)
+	}
+	if sdErr != nil {
+		if isStagingMetadataCapabilityErr(sdErr) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("reading Windows security descriptor: %w", sdErr)
+	}
+	if !sddlOK || sddl == "" {
+		return "", false, nil
+	}
+	return sddl, true, nil
+}
+
+func getWindowsFileSDDL(handle windows.Handle) (string, bool, error) {
 	const infoMask = windows.OWNER_SECURITY_INFORMATION |
 		windows.GROUP_SECURITY_INFORMATION |
 		windows.DACL_SECURITY_INFORMATION
-	if cerr := rawConn.Control(func(fd uintptr) {
-		sd, sdErr = windows.GetSecurityInfo(windows.Handle(fd), windows.SE_FILE_OBJECT, infoMask)
-	}); cerr != nil || sdErr != nil || sd == nil || !sd.IsValid() {
-		return "", false
+	sd, err := getWindowsSecurityInfo(handle, windows.SE_FILE_OBJECT, infoMask)
+	if err != nil {
+		return "", false, err
+	}
+	if sd == nil || !sd.IsValid() {
+		return "", false, nil
 	}
 	owner, _, err := sd.Owner()
-	if err != nil || owner == nil {
-		return "", false
+	if err != nil {
+		return "", false, err
+	}
+	if owner == nil {
+		return "", false, nil
 	}
 	group, _, err := sd.Group()
-	if err != nil || group == nil {
-		return "", false
+	if err != nil {
+		return "", false, err
+	}
+	if group == nil {
+		return "", false, nil
 	}
 	dacl, _, err := sd.DACL()
-	if err != nil || dacl == nil {
-		return "", false
+	if err != nil {
+		if errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	if dacl == nil {
+		return "", false, nil
 	}
 	s := sd.String()
 	if s == "" {
-		return "", false
+		return "", false, nil
 	}
-	return s, true
+	return s, true, nil
 }

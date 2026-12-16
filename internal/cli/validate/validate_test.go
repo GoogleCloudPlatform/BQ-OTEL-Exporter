@@ -1364,6 +1364,7 @@ func TestRunReturnsPartialReportWhenContextEnds(t *testing.T) {
 }
 
 func TestRunRejectsInvalidConfig(t *testing.T) {
+	f := newFake(t)
 	for _, tc := range []struct {
 		name   string
 		mutate func(*Config)
@@ -1373,12 +1374,15 @@ func TestRunRejectsInvalidConfig(t *testing.T) {
 		{"empty project", func(c *Config) { c.Project = "" }, `invalid BigQuery project ID ""`},
 		{"dataset", func(c *Config) { c.Dataset = "my-dataset" }, `invalid BigQuery dataset ID "my-dataset"`},
 		{"table", func(c *Config) { c.LogsTable = "logs.v2" }, `invalid BigQuery table ID "logs.v2"`},
+		{"whitespace-only table", func(c *Config) { c.TracesTable = "   " }, `invalid BigQuery table ID "   "`},
+		{"unicode whitespace-only table", func(c *Config) { c.LogsTable = "\u00a0\u3000" }, `invalid BigQuery table ID "\u00a0\u3000"`},
+		{"two whitespace-only tables fail as invalid ID not collision", func(c *Config) { c.TracesTable, c.LogsTable = "   ", "   " }, `invalid BigQuery table ID "   "`},
 		{"signal", func(c *Config) { c.Signals = []Signal{"profiles"} }, `unknown signal "profiles"`},
 		{"category", func(c *Config) { c.Checks = []Category{"quota"} }, `unknown check category "quota"`},
 		{"probe timeout", func(c *Config) { c.ProbeTimeout = -time.Second }, "probe timeout must not be negative"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := Config{Project: testProject, Dataset: testDataset}
+			cfg := f.config()
 			tc.mutate(&cfg)
 			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("Validate() = %v, want an error containing %q", err, tc.want)
@@ -1388,6 +1392,9 @@ func TestRunRejectsInvalidConfig(t *testing.T) {
 				t.Errorf("Run() = %v, %v; want no report and an error containing %q", r, err, tc.want)
 			}
 		})
+	}
+	if reqs, queries := f.recorded(); len(reqs) != 0 || len(queries) != 0 {
+		t.Errorf("unexpected fake traffic for invalid configs: requests=%q queries=%q", reqs, queries)
 	}
 }
 

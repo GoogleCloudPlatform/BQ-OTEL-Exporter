@@ -36,6 +36,19 @@ var newAPITransport = htransport.NewTransport
 var newAPIClient = htransport.NewClient
 var newAuthHTTPClient = httptransport.NewClient
 
+// detectDefaultCredentials is replaceable so tests can return a credential
+// file found by default detection itself, such as a relative well-known path.
+var detectDefaultCredentials = credentials.DetectDefault
+
+// CredentialsPolicy inspects credential JSON before it is loaded. It receives
+// the declared type and the exact bytes about to be parsed: explicit JSON,
+// application default credentials read from GOOGLE_APPLICATION_CREDENTIALS or
+// the gcloud well-known file (whatever the file name), a credential file found
+// by the remaining default detection, and the source_credentials nested in an
+// impersonated_service_account credential. A non-nil error stops loading before
+// any token exchange and is returned unchanged by every credential method.
+type CredentialsPolicy func(credType credentials.CredType, data []byte) error
+
 func newBase() (*http.Transport, error) {
 	base, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
@@ -50,6 +63,14 @@ func newBase() (*http.Transport, error) {
 // through the typed API. Nil JSON selects ADC. The returned cleanup must run
 // after all clients using the credentials close.
 func Credentials(detect credentials.DetectOptions, data []byte) (*auth.Credentials, func(), error) {
+	return CredentialsWithPolicy(detect, data, nil)
+}
+
+// CredentialsWithPolicy is Credentials with policy applied to the credential
+// JSON when it is first loaded. A nil policy accepts every supported credential.
+func CredentialsWithPolicy(
+	detect credentials.DetectOptions, data []byte, policy CredentialsPolicy,
+) (*auth.Credentials, func(), error) {
 	base, err := newBase()
 	if err != nil {
 		return nil, nil, err
@@ -79,7 +100,7 @@ func Credentials(detect credentials.DetectOptions, data []byte) (*auth.Credentia
 	detect.DisableAsyncRefresh = true
 	// Resolve ADC when the API constructor first asks for a credential
 	// property. Merely rendering client options must not consult ADC.
-	lazy := &lazyCredentials{detect: detect, data: data}
+	lazy := &lazyCredentials{detect: detect, data: data, policy: policy}
 	creds := auth.NewCredentials(&auth.CredentialsOptions{
 		TokenProvider:          auth.NewCachedTokenProvider(lazy, &auth.CachedTokenProviderOptions{DisableAsyncRefresh: true}),
 		JSON:                   data,
@@ -95,6 +116,7 @@ type lazyCredentials struct {
 	once                  sync.Once
 	detect                credentials.DetectOptions
 	data                  []byte
+	policy                CredentialsPolicy
 	creds                 *auth.Credentials
 	err                   error
 }
@@ -109,27 +131,16 @@ func (l *lazyCredentials) load() (*auth.Credentials, error) {
 					return
 				}
 			} else {
-				var filename string
-				if runtime.GOOS == "windows" {
-					if appData := os.Getenv("APPDATA"); appData != "" {
-						filename = filepath.Join(appData, "gcloud", "application_default_credentials.json")
-					}
-				} else {
-					homeDir := os.Getenv("HOME")
-					if homeDir == "" {
-						if current, err := user.Current(); err == nil {
-							homeDir = current.HomeDir
-						}
-					}
-					if homeDir != "" {
-						filename = filepath.Join(homeDir, ".config", "gcloud", "application_default_credentials.json")
-					}
-				}
-				if filename != "" {
+				if filename := WellKnownCredentialsFile(); filename != "" {
 					data, _ = os.ReadFile(filename)
 				}
 				if len(data) == 0 {
-					l.creds, l.err = credentials.DetectDefault(&l.detect)
+					l.creds, l.err = detectDefaultCredentials(&l.detect)
+					if l.err == nil {
+						if err := l.checkDetectedPolicy(l.creds.JSON()); err != nil {
+							l.creds, l.err = nil, err
+						}
+					}
 					return
 				}
 			}
@@ -163,6 +174,9 @@ func (l *lazyCredentials) load() (*auth.Credentials, error) {
 		case credentials.ServiceAccount, credentials.AuthorizedUser,
 			credentials.ExternalAccount, credentials.ExternalAccountAuthorizedUser,
 			credentials.ImpersonatedServiceAccount, credentials.GDCHServiceAccount:
+			if l.err = l.checkPolicy(header.Type, data); l.err != nil {
+				return
+			}
 			l.creds, l.err = credentials.NewCredentialsFromJSON(header.Type, data, &l.detect)
 		case "":
 			// Preserve the startup diagnostic for an ADC file that can be read
@@ -173,6 +187,78 @@ func (l *lazyCredentials) load() (*auth.Credentials, error) {
 		}
 	})
 	return l.creds, l.err
+}
+
+// WellKnownCredentialsFile returns the gcloud application default credentials
+// file that Credentials reads when GOOGLE_APPLICATION_CREDENTIALS is unset, or
+// "" when no home directory is known.
+func WellKnownCredentialsFile() string {
+	if runtime.GOOS == "windows" {
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			return filepath.Join(appData, "gcloud", "application_default_credentials.json")
+		}
+		return ""
+	}
+	homeDir := os.Getenv("HOME")
+	if homeDir == "" {
+		if current, err := user.Current(); err == nil {
+			homeDir = current.HomeDir
+		}
+	}
+	if homeDir == "" {
+		return ""
+	}
+	return filepath.Join(homeDir, ".config", "gcloud", "application_default_credentials.json")
+}
+
+// checkPolicy applies the policy to a credential and then to each source
+// nested in an impersonated_service_account chain, which the typed loader
+// otherwise loads without exposing the source bytes.
+func (l *lazyCredentials) checkPolicy(credType credentials.CredType, data []byte) error {
+	if l.policy == nil {
+		return nil
+	}
+	for {
+		if err := l.policy(credType, data); err != nil {
+			return err
+		}
+		if credType != credentials.ImpersonatedServiceAccount {
+			return nil
+		}
+		var file struct {
+			Source json.RawMessage `json:"source_credentials"`
+		}
+		if err := json.Unmarshal(data, &file); err != nil {
+			return fmt.Errorf("parsing credentials JSON: %w", err)
+		}
+		if len(file.Source) == 0 {
+			// The typed loader rejects an impersonated credential without a source.
+			return nil
+		}
+		var header struct {
+			Type credentials.CredType `json:"type"`
+		}
+		if err := json.Unmarshal(file.Source, &header); err != nil {
+			return fmt.Errorf("parsing source_credentials JSON: %w", err)
+		}
+		// Each nested source is strictly shorter than its parent, so the loop ends.
+		credType, data = header.Type, file.Source
+	}
+}
+
+// checkDetectedPolicy applies the policy to a credential file found by default
+// detection. Metadata server credentials carry no JSON and are not inspected.
+func (l *lazyCredentials) checkDetectedPolicy(data []byte) error {
+	if l.policy == nil || len(data) == 0 {
+		return nil
+	}
+	var header struct {
+		Type credentials.CredType `json:"type"`
+	}
+	if err := json.Unmarshal(data, &header); err != nil {
+		return fmt.Errorf("parsing credentials JSON: %w", err)
+	}
+	return l.checkPolicy(header.Type, data)
 }
 
 func (l *lazyCredentials) Token(ctx context.Context) (*auth.Token, error) {

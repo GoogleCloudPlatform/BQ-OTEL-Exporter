@@ -135,7 +135,8 @@ func StreamSpanRows(
 	sink SpanWireSink,
 ) (encoded [][]byte, keptIndex []int, rejects []Rejection, drops []QuarantineEntry) {
 	td = opts.Redactor.Traces(td)
-	ctx := WithBatchUploadCache(opts.context())
+	ctx, releaseCache := WithScopedBatchUploadCache(opts.context())
+	defer releaseCache()
 	received := opts.now()
 	receiveMicros := received.UnixMicro()
 	receiveNano := received.UnixNano()
@@ -244,7 +245,8 @@ func StreamLogRows(
 	sink LogWireSink,
 ) (encoded [][]byte, keptIndex []int, rejects []Rejection, drops []QuarantineEntry) {
 	ld = opts.Redactor.Logs(ld)
-	ctx := WithBatchUploadCache(opts.context())
+	ctx, releaseCache := WithScopedBatchUploadCache(opts.context())
+	defer releaseCache()
 	received := opts.now()
 	receiveMicros := received.UnixMicro()
 	receiveNano := received.UnixNano()
