@@ -1224,6 +1224,7 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 			Project:             e.cfg.Project,
 			Dataset:             e.cfg.Dataset,
 			Table:               e.cfg.Quarantine.Table,
+			Signal:              signal,
 			Descriptor:          qenc.Descriptor(),
 			MaxRequestBytes:     e.cfg.Write.MaxRequestBytes,
 			MaxInflightRequests: e.cfg.Write.MaxInflightRequests,
@@ -1628,8 +1629,7 @@ func (e *signalExporter) mergeOutcomeWithOffloadFailures(
 	var retryableIndices []int
 	var retryableErr error
 	for _, f := range failures {
-		if offload.IsPermanentOffloadError(f.err) {
-			errCode, _ := offload.ClassifyOffloadError(f.err)
+		if errCode, permanent, errOp := offload.ClassifyOffloadFailure(f.err); permanent {
 			e.tel.RecordRejected(ctx, signal, string(transform.ReasonOffloadPermanent), 1)
 			e.logger.Warn("dropping record due to permanent payload offload error",
 				append(diag.Fields(e.tableID(), opID),
@@ -1637,8 +1637,10 @@ func (e *signalExporter) mergeOutcomeWithOffloadFailures(
 					zap.String("error_code", errCode),
 				)...)
 			decision.rowErrors = append(decision.rowErrors, transform.QuarantineEntry{
-				Rejection: transform.Rejection{Index: f.index, Reason: transform.ReasonOffloadPermanent},
-				Detail:    errCode + ": " + f.err.Error(),
+				Rejection:         transform.Rejection{Index: f.index, Reason: transform.ReasonOffloadPermanent},
+				Detail:            errCode + ": " + f.err.Error(),
+				OffloadErrorClass: errCode,
+				OffloadErrorOp:    string(errOp),
 			})
 			continue
 		}
