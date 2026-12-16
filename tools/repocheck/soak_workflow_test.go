@@ -40,6 +40,8 @@ func runBoundedSoakBash(t *testing.T, env []string, args ...string) (string, str
 	cmd := newBoundedBashCommand(ctx, args...)
 	if env != nil {
 		cmd.Env = env
+	} else {
+		cmd.Env = cleanBashEnv()
 	}
 	var stdoutBuf, stderrBuf bytes.Buffer
 	cmd.Stdout = &stdoutBuf
@@ -80,7 +82,7 @@ func TestRunCollectorSoakScriptContract(t *testing.T) {
 	thresholdPath := filepath.Join(repoRoot, filepath.FromSlash(soakThresholdRelPath))
 
 	for _, sh := range []string{scriptPath, thresholdPath} {
-		if stdout, stderr, err := runBoundedSoakBash(t, nil, "-n", sh); err != nil {
+		if stdout, stderr, err := runBoundedSoakBash(t, cleanBashEnv(), "-n", sh); err != nil {
 			t.Fatalf("bash -n %s failed: %v\nstdout:\n%s\nstderr:\n%s", sh, err, stdout, stderr)
 		}
 	}
@@ -1167,49 +1169,83 @@ func TestRunCollectorSoakScriptContract(t *testing.T) {
 		}
 	})
 
-	t.Run("verify_thresholds_end_to_end_fails_with_exit_1_on_empty_results", func(t *testing.T) {
+	t.Run("verify_thresholds_end_to_end_fails_with_exit_1_on_empty_or_missing_results", func(t *testing.T) {
 		requirePOSIXTool(t, "python3")
-		const emptyResultsReport = `{"config":{"mode":"collector","collector_allow_live":false,"soak":true,"duration":65000000000,"signals":["logs"]},"results":[]}`
-		for _, tc := range []struct {
+		reportCases := []struct {
+			name        string
+			writeReport bool
+			reportJSON  string
+			wantStderr  func(jsonOut string) string
+		}{
+			{
+				name:        "empty_results_array",
+				writeReport: true,
+				reportJSON:  `{"config":{"mode":"collector","collector_allow_live":false,"soak":true,"duration":65000000000,"signals":["logs"]},"results":[]}`,
+				wantStderr:  func(string) string { return "soak report has no results\n" },
+			},
+			{
+				name:        "null_results",
+				writeReport: true,
+				reportJSON:  `{"config":{"mode":"collector","collector_allow_live":false,"soak":true,"duration":65000000000,"signals":["logs"]},"results":null}`,
+				wantStderr:  func(string) string { return "soak report has no results\n" },
+			},
+			{
+				name:        "missing_results_key",
+				writeReport: true,
+				reportJSON:  `{"config":{"mode":"collector","collector_allow_live":false,"soak":true,"duration":65000000000,"signals":["logs"]}}`,
+				wantStderr:  func(string) string { return "soak report has no results\n" },
+			},
+			{
+				name:        "missing_report_file",
+				writeReport: false,
+				wantStderr:  func(jsonOut string) string { return fmt.Sprintf("error: soak report file not found: %s\n", jsonOut) },
+			},
+		}
+		stdoutCases := []struct {
 			name       string
 			stubStdout string
 		}{
 			{name: "silent_testbench_stub", stubStdout: ""},
 			{name: "testbench_stub_writes_stdout", stubStdout: "testbench markdown summary\n"},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				tmp := t.TempDir()
-				jsonOut := filepath.Join(tmp, "soak.json")
-				fakeBin := filepath.Join(tmp, "otelcol-bq")
-				if err := os.WriteFile(fakeBin, []byte("#!/usr/bin/env bash\nexit 0\n"), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				goStub := filepath.Join(tmp, "go")
-				stubScript := fmt.Sprintf(
-					"#!/usr/bin/env bash\nset -euo pipefail\nprintf '%%s' %s\nprintf '%%s' %s > %s\n",
-					posixSingleQuote(tc.stubStdout),
-					posixSingleQuote(emptyResultsReport),
-					posixSingleQuote(jsonOut),
-				)
-				if err := os.WriteFile(goStub, []byte(stubScript), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				env := []string{
-					"PATH=" + tmp + string(os.PathListSeparator) + os.Getenv("PATH"),
-					"COLLECTOR_BIN=" + fakeBin,
-					"REBUILD_COLLECTOR=0",
-					"SOAK_JSON_OUT=" + jsonOut,
-					"SOAK_VERIFY_THRESHOLDS=1",
-				}
-				stdout, stderr, err := runBoundedSoakBash(t, env, scriptPath)
-				assertExitCode(t, tc.name, err, 1, stdout, stderr)
-				if stdout != tc.stubStdout {
-					t.Errorf("%s stdout = %q, want %q", tc.name, stdout, tc.stubStdout)
-				}
-				if !strings.Contains(stderr, "soak report has no results") {
-					t.Errorf("%s stderr = %q, want \"soak report has no results\"", tc.name, stderr)
-				}
-			})
+		}
+		for _, rc := range reportCases {
+			for _, sc := range stdoutCases {
+				caseName := rc.name + "/" + sc.name
+				t.Run(caseName, func(t *testing.T) {
+					tmp := t.TempDir()
+					jsonOut := filepath.Join(tmp, "soak.json")
+					fakeBin := filepath.Join(tmp, "otelcol-bq")
+					if err := os.WriteFile(fakeBin, []byte("#!/usr/bin/env bash\nexit 0\n"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					goStub := filepath.Join(tmp, "go")
+					var stubBuilder strings.Builder
+					stubBuilder.WriteString("#!/usr/bin/env bash\nset -euo pipefail\n")
+					fmt.Fprintf(&stubBuilder, "printf '%%s' %s\n", posixSingleQuote(sc.stubStdout))
+					if rc.writeReport {
+						fmt.Fprintf(&stubBuilder, "printf '%%s' %s > %s\n", posixSingleQuote(rc.reportJSON), posixSingleQuote(jsonOut))
+					}
+					if err := os.WriteFile(goStub, []byte(stubBuilder.String()), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					env := cleanBashEnv(
+						"PATH="+tmp+string(os.PathListSeparator)+os.Getenv("PATH"),
+						"COLLECTOR_BIN="+fakeBin,
+						"REBUILD_COLLECTOR=0",
+						"SOAK_JSON_OUT="+jsonOut,
+						"SOAK_VERIFY_THRESHOLDS=1",
+					)
+					stdout, stderr, err := runBoundedSoakBash(t, env, scriptPath)
+					assertExitCode(t, caseName, err, 1, stdout, stderr)
+					if stdout != sc.stubStdout {
+						t.Errorf("%s stdout = %q, want %q", caseName, stdout, sc.stubStdout)
+					}
+					wantStderr := fmt.Sprintf("Using custom Collector binary: %s\n%s", fakeBin, rc.wantStderr(jsonOut))
+					if stderr != wantStderr {
+						t.Errorf("%s stderr = %q, want exact %q", caseName, stderr, wantStderr)
+					}
+				})
+			}
 		}
 	})
 
@@ -1504,17 +1540,12 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 		if err := os.WriteFile(p, raw, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		var env []string
-		for _, kv := range os.Environ() {
-			if strings.HasPrefix(kv, "SOAK_") {
-				continue
-			}
-			env = append(env, kv)
-		}
+		extra := make([]string, 0, len(extraEnv))
 		for k, v := range extraEnv {
-			env = append(env, k+"="+v)
+			extra = append(extra, k+"="+v)
 		}
-		return runBoundedSoakBash(t, env, checker, p)
+		slices.Sort(extra)
+		return runBoundedSoakBash(t, cleanBashEnv(extra...), checker, p)
 	}
 
 	runCheckerMap := func(t *testing.T, m map[string]any, extraEnv map[string]string) (string, string, error) {
@@ -1645,7 +1676,7 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 
 	t.Run("standalone_missing_report_file_fails_with_exit_1", func(t *testing.T) {
 		missingPath := filepath.Join(t.TempDir(), "does-not-exist.json")
-		stdout, stderr, err := runBoundedSoakBash(t, nil, checker, missingPath)
+		stdout, stderr, err := runBoundedSoakBash(t, cleanBashEnv(), checker, missingPath)
 		assertExitCode(t, "standalone_missing_report_file_fails_with_exit_1", err, 1, stdout, stderr)
 		if stdout != "" {
 			t.Errorf("stdout = %q, want empty stdout", stdout)
@@ -1653,6 +1684,87 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 		wantStderr := fmt.Sprintf("error: soak report file not found: %s\n", missingPath)
 		if stderr != wantStderr {
 			t.Errorf("stderr = %q, want exact %q", stderr, wantStderr)
+		}
+	})
+
+	t.Run("standalone_wrong_arg_count_fails_with_exit_2_usage", func(t *testing.T) {
+		raw, err := json.Marshal(makeRealReport(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmp := t.TempDir()
+		p1 := filepath.Join(tmp, "report1.json")
+		p2 := filepath.Join(tmp, "report2.json")
+		for _, p := range []string{p1, p2} {
+			if err := os.WriteFile(p, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wantStderr := fmt.Sprintf("usage: %s <soak-report.json>\n", checker)
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{name: "zero_args", args: []string{checker}},
+			{name: "two_args", args: []string{checker, p1, p2}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				stdout, stderr, runErr := runBoundedSoakBash(t, cleanBashEnv(), tc.args...)
+				assertExitCode(t, tc.name, runErr, 2, stdout, stderr)
+				if stdout != "" {
+					t.Errorf("%s stdout = %q, want empty stdout", tc.name, stdout)
+				}
+				if stderr != wantStderr {
+					t.Errorf("%s stderr = %q, want exact %q", tc.name, stderr, wantStderr)
+				}
+			})
+		}
+	})
+
+	t.Run("isolated_from_ambient_bash_env_and_soak_vars", func(t *testing.T) {
+		noisyEnv := filepath.Join(t.TempDir(), "noisy_bash_env.sh")
+		if err := os.WriteFile(noisyEnv, []byte("echo 'ambient bash_env stdout'\necho 'ambient bash_env stderr' >&2\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("BASH_ENV", noisyEnv)
+		t.Setenv("SOAK_TARGET", "bogus")
+		t.Setenv("SOAK_EXPECTED_SIGNALS", "nonexistent")
+
+		raw, err := json.Marshal(makeRealReport(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, err := runCheckerRaw(t, raw, nil)
+		if err != nil {
+			t.Fatalf("passing report failed under polluted ambient env: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if stderr != "" {
+			t.Errorf("passing report stderr = %q, want empty stderr", stderr)
+		}
+		const wantPassStdout = "Soak threshold verification PASSED (live) for signals: logs,metrics,traces\n"
+		if stdout != wantPassStdout {
+			t.Errorf("passing report stdout = %q, want exact %q", stdout, wantPassStdout)
+		}
+
+		missingPath := filepath.Join(t.TempDir(), "missing.json")
+		stdoutMiss, stderrMiss, errMiss := runBoundedSoakBash(t, cleanBashEnv(), checker, missingPath)
+		assertExitCode(t, "missing_report_under_polluted_env", errMiss, 1, stdoutMiss, stderrMiss)
+		if stdoutMiss != "" {
+			t.Errorf("missing report stdout = %q, want empty stdout", stdoutMiss)
+		}
+		wantMissStderr := fmt.Sprintf("error: soak report file not found: %s\n", missingPath)
+		if stderrMiss != wantMissStderr {
+			t.Errorf("missing report stderr = %q, want exact %q", stderrMiss, wantMissStderr)
+		}
+
+		stdoutUsage, stderrUsage, errUsage := runBoundedSoakBash(t, nil, checker)
+		assertExitCode(t, "usage_under_polluted_env", errUsage, 2, stdoutUsage, stderrUsage)
+		if stdoutUsage != "" {
+			t.Errorf("usage stdout = %q, want empty stdout", stdoutUsage)
+		}
+		wantUsageStderr := fmt.Sprintf("usage: %s <soak-report.json>\n", checker)
+		if stderrUsage != wantUsageStderr {
+			t.Errorf("usage stderr = %q, want exact %q", stderrUsage, wantUsageStderr)
 		}
 	})
 
@@ -3035,18 +3147,11 @@ func TestCollectorSoakWorkflowCheckConfigBudgetContract(t *testing.T) {
 			t.Fatal(err)
 		}
 		ghOut := filepath.Join(tmp, "github_output")
-		var env []string
-		for _, kv := range os.Environ() {
-			if strings.HasPrefix(kv, "SOAK_") {
-				continue
-			}
-			env = append(env, kv)
-		}
 		effectiveTimeout := timeoutEnv
 		if timeoutOverride != "" {
 			effectiveTimeout = timeoutOverride
 		}
-		env = append(env,
+		env := cleanBashEnv(
 			"BQ_PROJECT=proj",
 			"WIF_PROVIDER=prov",
 			"WIF_SERVICE_ACCOUNT=sa@proj.iam.gserviceaccount.com",
@@ -3110,6 +3215,42 @@ func TestCollectorSoakWorkflowCheckConfigBudgetContract(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("isolated_from_ambient_bash_env_and_soak_vars", func(t *testing.T) {
+		noisyEnv := filepath.Join(t.TempDir(), "noisy_bash_env.sh")
+		if err := os.WriteFile(noisyEnv, []byte("echo 'ambient bash_env stdout'\necho 'ambient bash_env stderr' >&2\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("BASH_ENV", noisyEnv)
+		t.Setenv("SOAK_TARGET", "bogus")
+		t.Setenv("SOAK_DURATION", "1s")
+
+		stdoutPass, stderrPass, ghOutPass, errPass := runCheck(t, "15m", "traces,logs,metrics", "")
+		if errPass != nil {
+			t.Fatalf("passing check-config failed under polluted ambient env: %v\nstdout:\n%s\nstderr:\n%s", errPass, stdoutPass, stderrPass)
+		}
+		if stdoutPass != "" {
+			t.Errorf("passing check-config stdout = %q, want empty stdout", stdoutPass)
+		}
+		if stderrPass != "" {
+			t.Errorf("passing check-config stderr = %q, want empty stderr", stderrPass)
+		}
+		if checkErr := verifyGitHubOutputConfiguredTrue(ghOutPass); checkErr != nil {
+			t.Errorf("verifyGitHubOutputConfiguredTrue(%q) = %v, want nil", ghOutPass, checkErr)
+		}
+
+		stdoutFail, stderrFail, ghOutFail, errFail := runCheck(t, "59s", "logs", "")
+		assertExitCode(t, "59s_rejected_under_polluted_env", errFail, 2, stdoutFail, stderrFail)
+		if stdoutFail != "" {
+			t.Errorf("59s_rejected stdout = %q, want empty stdout (GITHUB_OUTPUT=%q)", stdoutFail, ghOutFail)
+		}
+		if strings.Contains(stderrFail, "ambient bash_env") {
+			t.Errorf("59s_rejected stderr leaked BASH_ENV output: %q", stderrFail)
+		}
+		if !strings.Contains(stderrFail, "must be finite and >= 60s") {
+			t.Errorf("59s_rejected stderr = %q, want duration floor diagnostic", stderrFail)
+		}
+	})
 
 	t.Run("rejects_mutated_github_output_contract", func(t *testing.T) {
 		const targetLine = `echo "configured=true" >> "$GITHUB_OUTPUT"`
