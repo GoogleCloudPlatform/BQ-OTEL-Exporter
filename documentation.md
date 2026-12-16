@@ -126,7 +126,7 @@ Payload offload requests satisfied from the intra-batch coalescing cache or cros
 
 ### otelcol_exporter_bigquery_offload_errors
 
-Payload offload attempts to external object storage that failed, by error class.
+Payload offload attempts to external object storage that failed, by signal and error class.
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
@@ -184,7 +184,7 @@ Rows targeted for quarantine that could not be written due to serialization, siz
 
 ### otelcol_exporter_bigquery_quarantined_rows
 
-Rows acknowledged by the BigQuery quarantine table stream, by reason.
+Rows acknowledged by the BigQuery quarantine table stream, by signal and reason.
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
@@ -214,7 +214,7 @@ Attribute keys and string values masked by the redaction step before the batch i
 
 ### otelcol_exporter_bigquery_rejected_rows
 
-Rows permanently rejected and dropped from the signal tables, by reason. Counted whether or not quarantine is enabled. With quarantine disabled, the default, this counter is the only record that the data existed; with quarantine.enabled the rejected record is also written to the otel_quarantine table.
+Rows permanently rejected and dropped from the signal tables, by signal and reason. Counted whether or not quarantine is enabled. With quarantine disabled, the default, this counter is the only record that the data existed; with quarantine.enabled the rejected record is also written to the otel_quarantine table.
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
@@ -229,7 +229,7 @@ Rows permanently rejected and dropped from the signal tables, by reason. Counted
 
 ### otelcol_exporter_bigquery_retries
 
-Retryable append failures, by error class.
+Retryable append failures, by signal and error class.
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
