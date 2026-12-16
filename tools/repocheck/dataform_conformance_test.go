@@ -5024,7 +5024,8 @@ func dfxStripRawHTMLCommentsLine(line string, inComment, maskWithSpaces bool) (s
 //     a closing `-->` or container close, while comments opened inside a
 //     Type 1/6/7 HTML block stay scoped to that block.
 //   - Comments in mid-paragraph prose strip only when `-->` closes within the
-//     same contiguous prose run (outside matched CommonMark code spans).
+//     same CommonMark paragraph (`continuesParagraph == true`, outside matched
+//     CommonMark code spans).
 func dfxWalkComments(lines []string, initialInParagraph, maskWithSpaces, useRawLine bool) []dfxWalkedLine {
 	parser := dfxBlockParser{inParagraph: initialInParagraph}
 	steps := make([]dfxBlockStep, len(lines))
@@ -5055,7 +5056,7 @@ func dfxWalkComments(lines []string, initialInParagraph, maskWithSpaces, useRawL
 			}
 			rawBlockComment = false
 			runEnd := i + 1
-			for runEnd < len(lines) && steps[runEnd].kind == dfxEventProse && !steps[runEnd].closedContainers && !steps[runEnd].openedContainers {
+			for runEnd < len(lines) && steps[runEnd].kind == dfxEventProse && steps[runEnd].continuesParagraph && !steps[runEnd].closedContainers && !steps[runEnd].openedContainers {
 				runEnd++
 			}
 			runTexts := make([]string, runEnd-i)
@@ -5363,11 +5364,33 @@ func dfxStripHTMLTags(s string, breakToSpace bool) string {
 	return b.String()
 }
 
+// dfxEndsWithHTMLTagOrSpaces reports whether prefix is empty/spaces/tabs after
+// stripping HTML tags, or ends with a valid HTML tag (such as
+// `<summary>Legacy</summary>`) ignoring trailing spaces/tabs.
+func dfxEndsWithHTMLTagOrSpaces(prefix string) bool {
+	if dfxIsOnlySpacesTabs(dfxStripHTMLTags(prefix, true)) {
+		return true
+	}
+	trimmed := strings.TrimRight(prefix, " \t")
+	if trimmed == "" || trimmed[len(trimmed)-1] != '>' {
+		return false
+	}
+	for i := len(trimmed) - 1; i >= 0; i-- {
+		if trimmed[i] == '<' {
+			end, _, _, ok := dfxMatchHTMLTag(trimmed, i)
+			if ok && end == len(trimmed) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // dfxIsFencedSpanInHTML reports whether a backtick span [openStart, closeEnd)
 // inside raw HTML text has the shape of a Markdown fenced code block (3+
-// backticks opening and closing on their own lines after stripping any HTML
-// tags such as `</details>`, spanning at least one newline) and returns its
-// info-string language and interior body.
+// backticks opening and closing on their own lines or immediately adjacent to
+// HTML tags such as `<summary>Legacy</summary>` or `</details>`, spanning at
+// least one newline) and returns its info-string language and interior body.
 func dfxIsFencedSpanInHTML(text string, openStart, openLen, contentStart, contentEnd, closeEnd int) (lang string, body string, ok bool) {
 	if openLen < 3 {
 		return "", "", false
@@ -5378,7 +5401,7 @@ func dfxIsFencedSpanInHTML(text string, openStart, openLen, contentStart, conten
 		return "", "", false
 	}
 	lineStart := strings.LastIndexByte(text[:openStart], '\n') + 1
-	if !dfxIsOnlySpacesTabs(dfxStripHTMLTags(text[lineStart:openStart], true)) {
+	if !dfxEndsWithHTMLTagOrSpaces(text[lineStart:openStart]) {
 		return "", "", false
 	}
 	closeStart := closeEnd - openLen
@@ -5432,17 +5455,52 @@ func dfxRepricingStatements(section string) []string {
 			stmts = append(stmts, splitSimpleShellStatements(cmd)...)
 		}
 	}
-	// scanHTMLOrTail scans raw HTML or tail text left-to-right: paired
-	// `<pre>`/`<code>`/`<kbd>`/`<samp>`/`<tt>` elements are scanned as shell
-	// commands without backtick splitting; outside them, matched backtick spans
-	// are scanned as fences (in Type 6/7 raw HTML) or inline code spans, and
-	// remaining text has HTML tags stripped and is scanned as shell commands.
-	scanHTMLOrTail := func(text string, respectBackslash, allowFence bool) {
+	// scanBlockInline scans prose, Type 2-5 tails, or Type 6/7 raw HTML in a
+	// single left-to-right pass: matched backtick spans take precedence when
+	// opened first (handled as fences in Type 6/7 raw HTML when applicable, or as
+	// inline code spans); paired `<pre>`/`<code>`/`<kbd>`/`<samp>`/`<tt>`
+	// elements are scanned intact as shell commands without backtick splitting;
+	// and when scanBareShell is true, remaining text has HTML tags stripped and
+	// is scanned as shell commands.
+	scanBlockInline := func(text string, respectBackslash, allowFence, scanBareShell bool) {
 		var shellBuf strings.Builder
 		for i := 0; i < len(text); {
 			if respectBackslash && text[i] == '\\' && i+1 < len(text) && dfxIsASCIIPunct(text[i+1]) {
-				shellBuf.WriteString(text[i : i+2])
+				if scanBareShell {
+					shellBuf.WriteString(text[i : i+2])
+				}
 				i += 2
+				continue
+			}
+			if text[i] == '`' {
+				open := i
+				for open < len(text) && text[open] == '`' {
+					open++
+				}
+				if closeEnd, ok := dfxFindClosingBackticks(text, open, open-i); ok {
+					if allowFence {
+						if lang, body, isFence := dfxIsFencedSpanInHTML(text, i, open-i, open, closeEnd-(open-i), closeEnd); isFence {
+							if !dfxIsSkippedFenceLang(lang) {
+								scanShell([]string{body})
+							}
+							if scanBareShell {
+								shellBuf.WriteByte('\n')
+							}
+							i = closeEnd
+							continue
+						}
+					}
+					stmts = append(stmts, dfxNormalizeCodeSpanStatements(text[open:closeEnd-(open-i)])...)
+					if scanBareShell {
+						shellBuf.WriteByte(' ')
+					}
+					i = closeEnd
+					continue
+				}
+				if scanBareShell {
+					shellBuf.WriteString(text[i:open])
+				}
+				i = open
 				continue
 			}
 			if text[i] == '<' {
@@ -5461,48 +5519,29 @@ func dfxRepricingStatements(section string) []string {
 						}
 						if closeStart >= 0 {
 							scanShell([]string{dfxStripHTMLTags(text[openEnd:closeStart], false)})
-							shellBuf.WriteByte('\n')
+							if scanBareShell {
+								shellBuf.WriteByte('\n')
+							}
 							i = closeEnd
 							continue
 						}
 					}
-					if dfxIsHTMLBreakTag(tag) {
+					if scanBareShell && dfxIsHTMLBreakTag(tag) {
 						shellBuf.WriteByte('\n')
 					}
 					i = openEnd
 					continue
 				}
 			}
-			if text[i] == '`' {
-				open := i
-				for open < len(text) && text[open] == '`' {
-					open++
-				}
-				if closeEnd, ok := dfxFindClosingBackticks(text, open, open-i); ok {
-					if allowFence {
-						if lang, body, isFence := dfxIsFencedSpanInHTML(text, i, open-i, open, closeEnd-(open-i), closeEnd); isFence {
-							if !dfxIsSkippedFenceLang(lang) {
-								scanShell([]string{body})
-							}
-							shellBuf.WriteByte('\n')
-							i = closeEnd
-							continue
-						}
-					}
-					stmts = append(stmts, dfxNormalizeCodeSpanStatements(text[open:closeEnd-(open-i)])...)
-					shellBuf.WriteByte(' ')
-					i = closeEnd
-					continue
-				}
-				shellBuf.WriteString(text[i:open])
-				i = open
-				continue
+			if scanBareShell {
+				shellBuf.WriteByte(text[i])
 			}
-			shellBuf.WriteByte(text[i])
 			i++
 		}
-		if rem := shellBuf.String(); strings.TrimSpace(rem) != "" {
-			scanShell([]string{rem})
+		if scanBareShell {
+			if rem := shellBuf.String(); strings.TrimSpace(rem) != "" {
+				scanShell([]string{rem})
+			}
 		}
 	}
 	flushFence := func() {
@@ -5525,7 +5564,7 @@ func dfxRepricingStatements(section string) []string {
 			if htmlKind == 1 {
 				scanShell([]string{dfxStripHTMLTags(joined, false)})
 			} else {
-				scanHTMLOrTail(joined, false, true)
+				scanBlockInline(joined, false, true, true)
 			}
 		}
 		htmlLines = nil
@@ -5533,63 +5572,7 @@ func dfxRepricingStatements(section string) []string {
 	}
 	flushSpans := func() {
 		if len(spanLines) > 0 {
-			joined := strings.Join(spanLines, "\n")
-			// In prose, backtick code spans take precedence over inline HTML tags,
-			// while inline `<code>...</code>` / `<pre>...</pre>` outside backticks
-			// are scanned without backtick splitting inside their bodies.
-			var outside strings.Builder
-			for i := 0; i < len(joined); {
-				switch {
-				case joined[i] == '\\' && i+1 < len(joined) && dfxIsASCIIPunct(joined[i+1]):
-					outside.WriteString(joined[i : i+2])
-					i += 2
-				case joined[i] == '`':
-					open := i
-					for open < len(joined) && joined[open] == '`' {
-						open++
-					}
-					if closeEnd, ok := dfxFindClosingBackticks(joined, open, open-i); ok {
-						stmts = append(stmts, dfxNormalizeCodeSpanStatements(joined[open:closeEnd-(open-i)])...)
-						outside.WriteByte(' ')
-						i = closeEnd
-					} else {
-						outside.WriteString(joined[i:open])
-						i = open
-					}
-				default:
-					outside.WriteByte(joined[i])
-					i++
-				}
-			}
-			outStr := outside.String()
-			for i := 0; i < len(outStr); {
-				if outStr[i] != '<' {
-					i++
-					continue
-				}
-				openEnd, tag, isClose, ok := dfxMatchHTMLTag(outStr, i)
-				if !ok || isClose || (!dfxIsHTMLCodeTag(tag) && tag != "pre") {
-					i++
-					continue
-				}
-				j := openEnd
-				closeStart, closeEnd := -1, -1
-				for j < len(outStr) {
-					if outStr[j] == '<' {
-						if cEnd, cTag, cClose, cOK := dfxMatchHTMLTag(outStr, j); cOK && cClose && cTag == tag {
-							closeStart, closeEnd = j, cEnd
-							break
-						}
-					}
-					j++
-				}
-				if closeStart < 0 {
-					i = openEnd
-					continue
-				}
-				scanShell([]string{dfxStripHTMLTags(outStr[openEnd:closeStart], false)})
-				i = closeEnd
-			}
+			scanBlockInline(strings.Join(spanLines, "\n"), true, false, false)
 		}
 		spanLines = nil
 	}
@@ -5635,7 +5618,7 @@ func dfxRepricingStatements(section string) []string {
 			}
 		case dfxEventHTML:
 			if step.htmlKind >= 2 && step.htmlKind <= 5 && strings.TrimSpace(w.visible) != "" {
-				scanHTMLOrTail(w.visible, true, false)
+				scanBlockInline(w.visible, true, false, true)
 			}
 		}
 	}
@@ -7393,14 +7376,39 @@ func TestDataformRepricingCommandGuards(t *testing.T) {
 				"**Upgrading an existing deployment.**\n",
 		},
 		{
-			// A comment opened on the heading line keeps following fake heading
-			// lines inside the comment without truncating the section.
-			name: "comment_opened_on_repricing_heading_line_hides_fake_heading",
+			// A comment opened on the heading line hides commented-out lines
+			// within that same paragraph, while an ATX heading starts a new
+			// GFM block and ends the repricing section cleanly.
+			name: "comment_opened_on_repricing_heading_line_hides_commented_prose",
 			md: "**Editing historical pricing rows.** Reprice with " +
 				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
 				"(sets `window_start = 2026-01-14 12:00:00+00`). <!--\n" +
-				"## Fake Heading\n" +
+				"Legacy note: `dataform run --tags otel_marts --full-refresh`\n" +
 				"-->\n\n" +
+				"**Upgrading an existing deployment.**\n",
+		},
+		{
+			// An ATX heading inside an unclosed comment on the heading line
+			// still starts a new GFM section, so commands after it are out of
+			// the repricing section.
+			name: "atx_heading_breaks_paragraph_comment_and_ends_section",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`). <!--\n" +
+				"## Upgrading an existing deployment\n" +
+				"-->\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n",
+		},
+		{
+			// An unmatched backtick in a preceding heading inside a list item
+			// does not pair across the heading boundary into a subsequent HTML
+			// comment.
+			name: "unmatched_backtick_in_heading_does_not_leak_into_next_comment",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. ### Heading with ` tick\n" +
+				"   Note <!-- <code>dataform run --tags otel_marts --full-refresh</code> ` -->\n\n" +
 				"**Upgrading an existing deployment.**\n",
 		},
 		{
@@ -9120,14 +9128,90 @@ func TestDataformRepricingCommandGuards(t *testing.T) {
 		},
 		{
 			// Comment opened on the heading line keeps subsequent commands in
-			// the section if a fake heading is inside the comment.
+			// the same paragraph/section once closed before any heading break.
 			name: "comment_opened_on_heading_line_does_not_truncate_later_full_refresh",
 			md: "**Editing historical pricing rows.** Reprice with " +
 				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
 				"(sets `window_start = 2026-01-14 12:00:00+00`). <!--\n" +
-				"## Fake Heading\n" +
+				"Legacy note\n" +
 				"-->\n" +
 				"`dataform run --tags otel_marts --full-refresh`\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			// In GFM an ATX heading inside a list item interrupts the preceding
+			// paragraph, so an unclosed `<!--` before it stays literal and does
+			// not hide a following command closed by `-->`.
+			name: "atx_heading_in_list_interrupts_mid_paragraph_comment",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"1. Note <!-- see below\n" +
+				"   ### Example\n" +
+				"   `dataform run --tags otel_marts --full-refresh`\n" +
+				"   -->\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			// A thematic break interrupts the preceding paragraph, so an
+			// unclosed `<!--` before it stays literal and does not hide a
+			// following command closed by `-->`.
+			name: "thematic_break_interrupts_mid_paragraph_comment",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"Note <!-- old guidance\n" +
+				"***\n" +
+				"`dataform run --tags otel_marts --full-refresh`\n" +
+				"-->\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			// Prose <code> and <pre> bodies must not split on backticks inside
+			// the HTML element.
+			name: "prose_code_tag_with_inline_backticks_is_not_split",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"Avoid <code>dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z `--full-refresh`</code>.\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "unexpected positional argument",
+		},
+		{
+			name: "prose_pre_tag_with_inline_backticks_is_not_split",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"Avoid <pre>dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z `--full-refresh`</pre>.\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "unexpected positional argument",
+		},
+		{
+			name: "prose_code_tag_with_multiline_backticks_scans_full_refresh",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"Run <code>echo `date\n" +
+				"dataform run --tags otel_marts --full-refresh\n" +
+				"echo done`</code>.\n\n" +
+				"**Upgrading an existing deployment.**\n",
+			wantSub: "must not pass --full-refresh",
+		},
+		{
+			// Inline `<summary>Legacy</summary>```bash` opens a fenced bash
+			// block inside `<details>` without gluing `bash` onto `dataform`.
+			name: "summary_tag_immediately_before_bash_fence_opener",
+			md: "**Editing historical pricing rows.** Reprice with " +
+				"`dataform run --tags otel_marts --vars=run_timestamp=2026-01-14T15:00:00Z` " +
+				"(sets `window_start = 2026-01-14 12:00:00+00`).\n\n" +
+				"<details>\n" +
+				"<summary>Legacy</summary>```bash\n" +
+				"dataform run --tags otel_marts --full-refresh\n" +
+				"```\n" +
+				"</details>\n\n" +
 				"**Upgrading an existing deployment.**\n",
 			wantSub: "must not pass --full-refresh",
 		},
