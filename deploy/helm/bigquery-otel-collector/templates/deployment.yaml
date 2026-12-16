@@ -27,6 +27,11 @@ kind: StatefulSet
 kind: Deployment
 {{- end }}
 metadata:
+  {{- /*
+  A StatefulSet labels its pods controller-revision-hash "<name>-<hash>" with
+  a hash of up to 10 characters, so a release name longer than 52 characters
+  can exceed the 63-character label value limit; see deploy/README.md.
+  */}}
   name: {{ .Release.Name | quote }}
   namespace: {{ .Release.Namespace | quote }}
   labels:
@@ -36,6 +41,12 @@ spec:
   {{- if $persistentQueue.enabled }}
   serviceName: {{ include "bigquery-otel-collector.statefulSetServiceName" . | quote }}
   {{- end }}
+  {{- /*
+  spec.replicas is left out while an HPA owns the replica count, so that an
+  upgrade never resets it. A StatefulSet that is deleted with --cascade=orphan
+  and created again therefore starts at one replica until the HPA scales it
+  out; see the cutover notes in deploy/README.md.
+  */}}
   {{- if not $autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
   {{- end }}
