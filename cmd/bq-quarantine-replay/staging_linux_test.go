@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
@@ -482,8 +483,8 @@ func TestDeferredTruncateFileLinuxACLParity(t *testing.T) {
 		}{
 			{
 				name: "posix_acl_fd_eio",
-				fdXattrFn: func(_, _ int, attr string) ([]byte, bool, error) {
-					if attr == "system.posix_acl_access" {
+				fdXattrFn: func(targetFD, fd int, attr string) ([]byte, bool, error) {
+					if fd == targetFD && attr == "system.posix_acl_access" {
 						return nil, false, unix.EIO
 					}
 					return nil, false, unix.ENODATA
@@ -491,8 +492,8 @@ func TestDeferredTruncateFileLinuxACLParity(t *testing.T) {
 			},
 			{
 				name: "optional_selinux_fd_eio",
-				fdXattrFn: func(_, _ int, attr string) ([]byte, bool, error) {
-					if attr == "security.selinux" {
+				fdXattrFn: func(targetFD, fd int, attr string) ([]byte, bool, error) {
+					if fd == targetFD && attr == "security.selinux" {
 						return nil, false, unix.EIO
 					}
 					return nil, false, unix.ENODATA
@@ -756,6 +757,191 @@ func TestCLIRestrictiveUmask0222Preserves0600AndWritesMultipleRecords(t *testing
 		}
 		if !strings.Contains(string(got), "umask-span-0") || !strings.Contains(string(got), "umask-span-1") {
 			t.Fatalf("new.ndjson = %q, want both replayed spans", string(got))
+		}
+	})
+}
+
+func TestDeferredTruncateFilePreRenameFIFOSwapDoesNotHang(t *testing.T) {
+	makeTraces := func(name string) ptrace.Traces {
+		td := ptrace.NewTraces()
+		sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetName(name)
+		sp.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+		sp.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, 7, 8})
+		return td
+	}
+
+	t.Run("prerename_fifo_swap_with_no_reader_fails_closed_without_blocking", func(t *testing.T) {
+		dir := t.TempDir()
+		outPath := filepath.Join(dir, "out.jsonl")
+		if err := os.WriteFile(outPath, []byte("preexisting-before-fifo-swap\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := newDeferredTruncateFile(origFile)
+		t.Cleanup(func() { _ = w.Close() })
+
+		var stagedPath string
+		var removedPath string
+		renameCalled := false
+		reopenCalls := 0
+
+		origCreate := createTempOutput
+		origClose := closeOutputFile
+		origRemove := removeStagedOutput
+		origRename := renameStagedOutput
+		origReopen := reopenOutputFile
+		t.Cleanup(func() {
+			createTempOutput = origCreate
+			closeOutputFile = origClose
+			removeStagedOutput = origRemove
+			renameStagedOutput = origRename
+			reopenOutputFile = origReopen
+		})
+
+		createTempOutput = func(d, pattern string) (outputFile, error) {
+			tf, cerr := os.CreateTemp(d, pattern)
+			if cerr != nil {
+				return nil, cerr
+			}
+			stagedPath = tf.Name()
+			return tf, nil
+		}
+		closeOutputFile = func(f outputFile) error {
+			cerr := origClose(f)
+			if f == origFile {
+				if rerr := os.Remove(outPath); rerr != nil {
+					t.Errorf("Remove outPath: %v", rerr)
+				} else if ferr := unix.Mkfifo(outPath, 0o600); ferr != nil {
+					t.Errorf("Mkfifo outPath: %v", ferr)
+				}
+			}
+			return cerr
+		}
+		removeStagedOutput = func(p string) error {
+			removedPath = p
+			return os.Remove(p)
+		}
+		renameStagedOutput = func(oldPath, newPath string) error {
+			renameCalled = true
+			return os.Rename(oldPath, newPath)
+		}
+		reopenOutputFile = func(name string) (outputFile, error) {
+			reopenCalls++
+			return origReopen(name)
+		}
+
+		sink := quarantinereplay.NewJSONWriterSink(w)
+		done := make(chan error, 1)
+		go func() {
+			done <- sink.ExportTraces(t.Context(), makeTraces("fifo-swap"))
+		}()
+
+		var exportErr error
+		select {
+		case exportErr = <-done:
+		case <-time.After(2 * time.Second):
+			// Unblock any wedged writer on the FIFO so test teardown does not leak goroutines.
+			if rf, oerr := os.OpenFile(outPath, os.O_RDONLY|unix.O_NONBLOCK, 0); oerr == nil {
+				_ = rf.Close()
+			}
+			exportErr = <-done
+			t.Fatalf("ExportTraces blocked on swapped-in FIFO without reader (err=%v)", exportErr)
+		}
+
+		if exportErr == nil || !strings.Contains(exportErr.Error(), "changed identity before commit") {
+			t.Fatalf("ExportTraces() = %v, want changed identity before commit", exportErr)
+		}
+		if renameCalled {
+			t.Fatal("renameStagedOutput called despite FIFO swap")
+		}
+		if reopenCalls != 0 {
+			t.Fatalf("reopenCalls = %d, want 0 when destination verification failed", reopenCalls)
+		}
+		if removedPath != stagedPath {
+			t.Fatalf("removedPath = %q, want %q", removedPath, stagedPath)
+		}
+		if _, serr := os.Stat(stagedPath); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("staged temp %q still exists: %v", stagedPath, serr)
+		}
+		lfi, lerr := os.Lstat(outPath)
+		if lerr != nil || lfi.Mode()&os.ModeNamedPipe == 0 {
+			t.Fatalf("outPath Lstat = %v (%v), want FIFO preserved", lfi, lerr)
+		}
+	})
+
+	t.Run("direct_reopen_on_fifo_and_symlink_fails_fast", func(t *testing.T) {
+		dir := t.TempDir()
+		fifoNoReader := filepath.Join(dir, "no-reader.fifo")
+		if err := unix.Mkfifo(fifoNoReader, 0o600); err != nil {
+			t.Fatalf("Mkfifo(no-reader): %v", err)
+		}
+
+		type reopenRes struct {
+			f   outputFile
+			err error
+		}
+		done := make(chan reopenRes, 1)
+		go func() {
+			f, err := reopenPlatformOutputFile(fifoNoReader)
+			done <- reopenRes{f: f, err: err}
+		}()
+
+		var res reopenRes
+		select {
+		case res = <-done:
+		case <-time.After(2 * time.Second):
+			if rf, oerr := os.OpenFile(fifoNoReader, os.O_RDONLY|unix.O_NONBLOCK, 0); oerr == nil {
+				_ = rf.Close()
+			}
+			<-done
+			t.Fatal("reopenPlatformOutputFile blocked on FIFO without reader")
+		}
+		if res.f != nil {
+			_ = res.f.Close()
+			t.Fatal("reopenPlatformOutputFile returned non-nil handle for FIFO without reader")
+		}
+		if !errors.Is(res.err, unix.ENXIO) {
+			t.Fatalf("reopenPlatformOutputFile(FIFO no reader) = %v, want ENXIO", res.err)
+		}
+
+		fifoWithReader := filepath.Join(dir, "with-reader.fifo")
+		if err := unix.Mkfifo(fifoWithReader, 0o600); err != nil {
+			t.Fatalf("Mkfifo(with-reader): %v", err)
+		}
+		reader, err := os.OpenFile(fifoWithReader, os.O_RDONLY|unix.O_NONBLOCK, 0)
+		if err != nil {
+			t.Fatalf("open FIFO reader: %v", err)
+		}
+		defer func() { _ = reader.Close() }()
+
+		rf, err := reopenPlatformOutputFile(fifoWithReader)
+		if rf != nil {
+			_ = rf.Close()
+			t.Fatal("reopenPlatformOutputFile accepted FIFO with active reader")
+		}
+		if err == nil || !strings.Contains(err.Error(), "changed identity while reopening") {
+			t.Fatalf("reopenPlatformOutputFile(FIFO with reader) = %v, want changed identity while reopening", err)
+		}
+
+		symTarget := filepath.Join(dir, "target.jsonl")
+		if err := os.WriteFile(symTarget, []byte("untouched\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		symPath := filepath.Join(dir, "link.jsonl")
+		if err := os.Symlink(symTarget, symPath); err != nil {
+			t.Fatal(err)
+		}
+		sf, err := reopenPlatformOutputFile(symPath)
+		if sf != nil {
+			_ = sf.Close()
+			t.Fatal("reopenPlatformOutputFile followed symlink")
+		}
+		if !errors.Is(err, unix.ELOOP) {
+			t.Fatalf("reopenPlatformOutputFile(symlink) = %v, want ELOOP", err)
 		}
 	})
 }

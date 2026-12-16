@@ -7,9 +7,45 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"syscall"
 )
+
+// reopenPlatformOutputFile opens an existing output path write-only without
+// following symlinks or blocking on a concurrently swapped FIFO or device node.
+func reopenPlatformOutputFile(name string) (outputFile, error) {
+	f, err := os.OpenFile(name, os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("output %q changed identity while reopening", name)
+	}
+	rawConn, err := f.SyscallConn()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	var setErr error
+	if cerr := rawConn.Control(func(fd uintptr) {
+		setErr = syscall.SetNonblock(int(fd), false)
+	}); cerr != nil {
+		_ = f.Close()
+		return nil, cerr
+	}
+	if setErr != nil {
+		_ = f.Close()
+		return nil, setErr
+	}
+	return f, nil
+}
 
 // isStagingMetadataCapabilityErr reports whether err indicates a permission or
 // unsupported-feature failure when adjusting or reading staged file metadata,
@@ -34,9 +70,10 @@ func hasMultipleHardLinks(fi os.FileInfo) bool {
 
 // chownStagingFile ensures the staged file's UID and GID match targetFI.
 // It returns (true, nil) when ownership matches, (false, nil) when ownership
-// cannot be matched or verified without a Stat error (so callers discard the
-// staged file and fall back to in-place writes), and (false, err) when Stat
-// fails with an I/O error (so callers discard the staged file and fail closed).
+// cannot be matched or verified due to a capability/permission mismatch (so
+// callers discard the staged file and fall back to in-place writes), and
+// (false, err) when Stat or Chown fails with a non-capability/I/O error (so
+// callers discard the staged file and fail closed).
 func chownStagingFile(f outputFile, targetFI os.FileInfo) (bool, error) {
 	if f == nil || targetFI == nil {
 		return false, nil
@@ -59,7 +96,10 @@ func chownStagingFile(f outputFile, targetFI os.FileInfo) (bool, error) {
 			return false, nil
 		}
 		if err := chowner.Chown(int(targetSt.Uid), int(targetSt.Gid)); err != nil {
-			return false, nil
+			if isStagingMetadataCapabilityErr(err) {
+				return false, nil
+			}
+			return false, err
 		}
 		afterFI, err := f.Stat()
 		if err != nil {

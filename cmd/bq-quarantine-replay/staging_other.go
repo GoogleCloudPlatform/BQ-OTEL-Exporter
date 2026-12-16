@@ -14,6 +14,10 @@ func isStagingMetadataCapabilityErr(err error) bool {
 	return errors.Is(err, os.ErrPermission) || errors.Is(err, errors.ErrUnsupported)
 }
 
+func reopenPlatformOutputFile(name string) (outputFile, error) {
+	return os.OpenFile(name, os.O_WRONLY, 0)
+}
+
 func hasMultipleHardLinks(os.FileInfo) bool {
 	return false
 }
