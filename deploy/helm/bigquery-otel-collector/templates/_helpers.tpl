@@ -197,7 +197,10 @@ Resolve the StatefulSet spec.serviceName when persistentQueue.enabled is true:
      a valid DNS-1035 label (1-63 chars starting with a lowercase letter; the
      helper boundary is 54 chars before "-headless" exceeds 63, while Helm
      caps release names at 53 characters and templates/service.yaml names the
-     primary Service `<release>`).
+     primary Service `<release>`). The failure message recommends at most 52
+     characters, because the StatefulSet controller labels each pod
+     controller-revision-hash `<release>-<hash>` with a hash of up to 10
+     characters and a label value holds at most 63 characters.
 */ -}}
 {{- define "bigquery-otel-collector.statefulSetServiceName" -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
@@ -230,7 +233,7 @@ Resolve the StatefulSet spec.serviceName when persistentQueue.enabled is true:
 {{- else -}}
 {{- $defaultSvc := printf "%s-headless" .Release.Name -}}
 {{- if not (regexMatch "^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$" $defaultSvc) -}}
-{{- fail (printf "default headless Service name %q derived from release name %q is not a valid DNS-1035 label (1-63 lowercase alphanumeric characters or '-', starting with a lowercase letter and ending with an alphanumeric character): for an offline upgrade of an existing StatefulSet whose spec.serviceName already equals %q (such as v0.1.0/v0.2.0), pin persistentQueue.serviceName=%q (if spec.serviceName is already %q from an unreleased build, use a live helm upgrade or --cascade=orphan cutover to a valid DNS-1035 label instead); for a fresh install or a new dedicated headless Service, set persistentQueue.serviceName to a valid DNS-1035 label (and use a lowercase-letter-starting DNS-1035 release name of at most 53 characters, since templates/service.yaml names the primary Service after the release)" $defaultSvc .Release.Name .Release.Name .Release.Name $defaultSvc) -}}
+{{- fail (printf "default headless Service name %q derived from release name %q is not a valid DNS-1035 label (1-63 lowercase alphanumeric characters or '-', starting with a lowercase letter and ending with an alphanumeric character): for an offline upgrade of an existing StatefulSet whose spec.serviceName already equals %q (such as v0.1.0/v0.2.0), pin persistentQueue.serviceName=%q (if spec.serviceName is already %q from an unreleased build, use a live helm upgrade or --cascade=orphan cutover to a valid DNS-1035 label instead); for a fresh install or a new dedicated headless Service, set persistentQueue.serviceName to a valid DNS-1035 label (and use a lowercase-letter-starting DNS-1035 release name of at most 52 characters: templates/service.yaml names the primary Service after the release, and the StatefulSet controller-revision-hash pod label, which is the release name plus a hyphen and a hash of up to 10 characters, must fit in 63 characters)" $defaultSvc .Release.Name .Release.Name .Release.Name $defaultSvc) -}}
 {{- end -}}
 {{- $defaultSvc -}}
 {{- end -}}

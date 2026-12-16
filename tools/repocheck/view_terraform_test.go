@@ -4,6 +4,7 @@
 package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/tools/repocheck"
 
 import (
+	"fmt"
 	"path"
 	"regexp"
 	"slices"
@@ -14,41 +15,32 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 )
 
-func TestTerraformBoundedWindowTVFsMatchSchemaContract(t *testing.T) {
-	const (
-		confProject = "p"
-		confDataset = "d"
-		confSpans   = "otel_spans"
-		confLogs    = "otel_logs"
-	)
-	tf := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
-	replacer := strings.NewReplacer(
-		"${var.project_id}", confProject,
-		"${google_bigquery_dataset.otel.dataset_id}", confDataset,
-		"${google_bigquery_table.otel_spans_dedup.table_id}", confSpans+"_dedup",
-		"${google_bigquery_table.otel_logs_dedup.table_id}", confLogs+"_dedup",
-		"${google_bigquery_table.v_gen_ai_spans.table_id}", schema.GenAISpansViewName,
-		"${google_bigquery_table.v_gen_ai_metrics.table_id}", schema.GenAIMetricsViewName,
-	)
-	tf = replacer.Replace(tf)
+var terraformTVFRefs = map[string][]string{
+	schema.GenAILogsTVFName:            {"otel_logs_dedup", "otel_spans_dedup"},
+	schema.GenAIMetricExemplarsTVFName: {schema.GenAIMetricsViewName, "otel_spans_dedup"},
+	schema.GenAIAgentTrajectoryTVFName: {schema.GenAISpansViewName},
+}
 
-	wantQueries := schema.CompanionTVFQueries(confProject, confDataset, confSpans, confLogs)
+func terraformBoundedWindowTVFProblems(tf string) []string {
+	wantQueries := schema.CompanionTVFQueries(tfTestProject, tfTestDataset, tfTestSpans, tfTestLogs)
 	argRe := regexp.MustCompile(`(?s)arguments\s*\{\s*name\s*=\s*"([^"]+)"\s*data_type\s*=\s*jsonencode\(\{\s*typeKind\s*=\s*"([^"]+)"\s*\}\)\s*\}`)
+	bodyRe := regexp.MustCompile(`(?s)definition_body\s*=\s*<<-?EOT\n(.*?)\n\s*EOT`)
+
+	var problems []string
 	for tvfName, wantQuery := range wantQueries {
-		blockRe := regexp.MustCompile(`(?s)resource "google_bigquery_routine" "` + regexp.QuoteMeta(tvfName) + `" \{(.*?)\n\}`)
-		bm := blockRe.FindStringSubmatch(tf)
-		if bm == nil {
-			t.Fatalf("deploy/terraform/main.tf missing google_bigquery_routine %q", tvfName)
+		block := testsupport.TerraformBlock(tf, `resource "google_bigquery_routine" "`+tvfName+`"`)
+		if block == "" {
+			problems = append(problems, fmt.Sprintf("deploy/terraform/main.tf missing google_bigquery_routine %q", tvfName))
+			continue
 		}
-		block := bm[1]
 		if !regexp.MustCompile(`routine_id\s*=\s*"` + regexp.QuoteMeta(tvfName) + `"`).MatchString(block) {
-			t.Errorf("Terraform routine %s missing routine_id = %q", tvfName, tvfName)
+			problems = append(problems, fmt.Sprintf("Terraform routine %s missing routine_id = %q", tvfName, tvfName))
 		}
 		if !regexp.MustCompile(`routine_type\s*=\s*"TABLE_VALUED_FUNCTION"`).MatchString(block) {
-			t.Errorf("Terraform routine %s missing routine_type = \"TABLE_VALUED_FUNCTION\"", tvfName)
+			problems = append(problems, fmt.Sprintf("Terraform routine %s missing routine_type = \"TABLE_VALUED_FUNCTION\"", tvfName))
 		}
 		if !regexp.MustCompile(`language\s*=\s*"SQL"`).MatchString(block) {
-			t.Errorf("Terraform routine %s missing language = \"SQL\"", tvfName)
+			problems = append(problems, fmt.Sprintf("Terraform routine %s missing language = \"SQL\"", tvfName))
 		}
 		args := argRe.FindAllStringSubmatch(block, -1)
 		if tvfName == schema.GenAIAgentTrajectoryTVFName {
@@ -57,25 +49,82 @@ func TestTerraformBoundedWindowTVFsMatchSchemaContract(t *testing.T) {
 				args[1][1] != "end_ts" || args[1][2] != "TIMESTAMP" ||
 				args[2][1] != "context_start_ts" || args[2][2] != "TIMESTAMP" ||
 				args[3][1] != "context_end_ts" || args[3][2] != "TIMESTAMP" {
-				t.Errorf("Terraform routine %s arguments = %v, want [(start_ts TIMESTAMP), (end_ts TIMESTAMP), (context_start_ts TIMESTAMP), (context_end_ts TIMESTAMP)]", tvfName, args)
+				problems = append(problems, fmt.Sprintf("Terraform routine %s arguments = %v, want [(start_ts TIMESTAMP), (end_ts TIMESTAMP), (context_start_ts TIMESTAMP), (context_end_ts TIMESTAMP)]", tvfName, args))
 			}
 		} else if len(args) != 2 ||
 			args[0][1] != "start_ts" || args[0][2] != "TIMESTAMP" ||
 			args[1][1] != "end_ts" || args[1][2] != "TIMESTAMP" {
-			t.Errorf("Terraform routine %s arguments = %v, want [(start_ts TIMESTAMP), (end_ts TIMESTAMP)]", tvfName, args)
+			problems = append(problems, fmt.Sprintf("Terraform routine %s arguments = %v, want [(start_ts TIMESTAMP), (end_ts TIMESTAMP)]", tvfName, args))
 		}
 
-		bodyRe := regexp.MustCompile(`(?s)definition_body\s*=\s*<<-?EOT\n(.*?)\n\s*EOT`)
 		m := bodyRe.FindStringSubmatch(block)
 		if m == nil {
-			t.Fatalf("deploy/terraform/main.tf routine %q missing definition_body heredoc", tvfName)
+			problems = append(problems, fmt.Sprintf("deploy/terraform/main.tf routine %q missing definition_body heredoc", tvfName))
+			continue
 		}
-		gotTokens := strings.Fields(testsupport.StripSQLComments(m[1]))
-		wantTokens := strings.Fields(testsupport.StripSQLComments(wantQuery))
+		tfQuery, problem := substituteTerraformQueryRefs("google_bigquery_routine."+tvfName, m[1], terraformTVFRefs[tvfName])
+		if problem != "" {
+			problems = append(problems, problem)
+			continue
+		}
+		gotTokens := strings.Fields(testsupport.StripSQLComments(tfQuery))
+		wantTokens := strings.Fields(testsupport.StripSQLComments(terraformExporterViewSubstitutions.Replace(wantQuery)))
 		if !slices.Equal(gotTokens, wantTokens) {
-			t.Errorf("Terraform routine %s definition_body drifted from schema.CompanionTVFQueries:\ngot:\n%s\nwant:\n%s",
-				tvfName, strings.Join(gotTokens, " "), strings.Join(wantTokens, " "))
+			problems = append(problems, fmt.Sprintf("Terraform routine %s definition_body drifted from schema.CompanionTVFQueries:\ngot:\n%s\nwant:\n%s",
+				tvfName, strings.Join(gotTokens, " "), strings.Join(wantTokens, " ")))
 		}
+	}
+	return problems
+}
+
+func TestTerraformBoundedWindowTVFsMatchSchemaContract(t *testing.T) {
+	tf := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
+	for _, p := range terraformBoundedWindowTVFProblems(tf) {
+		t.Error(p)
+	}
+}
+
+func TestTerraformBoundedWindowTVFsRejectRefBypasses(t *testing.T) {
+	base := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
+	for _, tc := range []struct {
+		name    string
+		routine string
+		old     string
+		repl    string
+		wantSub string
+	}{
+		{
+			name:    "rejects_literal_otel_logs_dedup_in_tvf",
+			routine: schema.GenAILogsTVFName,
+			old:     "${google_bigquery_table.otel_logs_dedup.table_id}",
+			repl:    "otel_logs_dedup",
+			wantSub: "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs_dedup.table_id}`",
+		},
+		{
+			name:    "rejects_suffix_built_dedup_ref_in_tvf",
+			routine: schema.GenAILogsTVFName,
+			old:     "${google_bigquery_table.otel_logs_dedup.table_id}",
+			repl:    "${google_bigquery_table.otel_logs.table_id}_dedup",
+			wantSub: "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs_dedup.table_id}`",
+		},
+		{
+			name:    "rejects_literal_v_gen_ai_spans_in_tvf",
+			routine: schema.GenAIAgentTrajectoryTVFName,
+			old:     "${google_bigquery_table.v_gen_ai_spans.table_id}",
+			repl:    "v_gen_ai_spans",
+			wantSub: "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.v_gen_ai_spans.table_id}`",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := testsupport.ReplaceTerraformBlock(base, `resource "google_bigquery_routine" "`+tc.routine+`"`, tc.old, tc.repl)
+			if mutated == base {
+				t.Fatalf("mutation %s did not modify routine %s", tc.name, tc.routine)
+			}
+			got := terraformBoundedWindowTVFProblems(mutated)
+			if !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, tc.wantSub) }) {
+				t.Fatalf("terraformBoundedWindowTVFProblems(%s) = %v, want substring %q", tc.name, got, tc.wantSub)
+			}
+		})
 	}
 }
 
