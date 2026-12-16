@@ -4,11 +4,15 @@
 package bigqueryexporter
 
 import (
+	"bytes"
 	"fmt"
 	"maps"
 	"math"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -361,6 +365,9 @@ func TestValidateRejects(t *testing.T) {
 		}, "credentials.impersonate_delegates requires credentials.impersonate_service_account"},
 		"inline gdch json without sts_audience": {func(c *Config) {
 			c.Credentials.JSON = configopaque.String(`{"type":"gdch_service_account","private_key":"secret-must-not-leak"}`)
+		}, "credentials.sts_audience must be set when using gdch_service_account credentials"},
+		"file gdch without sts_audience": {func(c *Config) {
+			c.Credentials.File = writeCredentialsFile(t, `{"type":"gdch_service_account","private_key":"secret-must-not-leak"}`)
 		}, "credentials.sts_audience must be set when using gdch_service_account credentials"},
 		"insecure without endpoint": {func(c *Config) { c.Endpoint.Insecure = true }, "endpoint.insecure requires endpoint.url"},
 		"no-auth without endpoint":  {func(c *Config) { c.Endpoint.WithoutAuthentication = true }, "requires endpoint.url"},
@@ -2014,6 +2021,61 @@ func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
 					t.Errorf("Validate() error = %q, want %q", msg, wantMsg)
 				}
 			})
+		}
+	})
+}
+
+func TestValidateRejectsNonRegularAndOversizedCredentialsFile(t *testing.T) {
+	t.Run("directory", func(t *testing.T) {
+		dirPath := filepath.Join(t.TempDir(), "secret-cred-dir")
+		require.NoError(t, os.MkdirAll(dirPath, 0o700))
+
+		cfg := validConfig()
+		cfg.Credentials.File = dirPath
+		err := cfg.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "credentials.file must point to a regular file")
+		assert.NotContains(t, err.Error(), "secret-cred-dir")
+	})
+
+	t.Run("oversized_regular_file", func(t *testing.T) {
+		hugePath := filepath.Join(t.TempDir(), "secret-huge-creds.json")
+		payload := bytes.Repeat([]byte("a"), maxCredentialsFileBytes+1)
+		require.NoError(t, os.WriteFile(hugePath, payload, 0o600))
+
+		cfg := validConfig()
+		cfg.Credentials.File = hugePath
+		err := cfg.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "credentials.file exceeds maximum size")
+		assert.NotContains(t, err.Error(), "secret-huge-creds")
+	})
+
+	t.Run("named_pipe_fifo_does_not_hang", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX FIFOs are unsupported on Windows")
+		}
+		mkfifoBin, lookErr := exec.LookPath("mkfifo")
+		if lookErr != nil {
+			t.Skipf("mkfifo unavailable: %v", lookErr)
+		}
+		fifoPath := filepath.Join(t.TempDir(), "secret-cred-fifo.json")
+		require.NoError(t, exec.Command(mkfifoBin, fifoPath).Run())
+
+		done := make(chan error, 1)
+		go func() {
+			cfg := validConfig()
+			cfg.Credentials.File = fifoPath
+			done <- cfg.Validate()
+		}()
+
+		select {
+		case err := <-done:
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "credentials.file must point to a regular file")
+			assert.NotContains(t, err.Error(), "secret-cred-fifo")
+		case <-time.After(3 * time.Second):
+			t.Fatal("Config.Validate() blocked on named pipe credentials.file")
 		}
 	})
 }
