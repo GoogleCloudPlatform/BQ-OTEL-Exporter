@@ -438,8 +438,6 @@ func TestMakefileMdatagenGuard(t *testing.T) {
 	}
 }
 
-var dedupOrderByClauseRE = regexp.MustCompile(`(?s)ORDER BY\s+(.*?)\s*\)\s*=\s*1`)
-
 func normalizeSQLClause(s string) string {
 	fields := strings.Join(strings.Fields(s), " ")
 	return strings.ReplaceAll(fields, " ,", ",")
@@ -471,12 +469,12 @@ func dedupTieOrderingProblems(schemaRationale string) []string {
 		{name: "otel_logs_dedup", query: schema.LogsDedupViewQuery},
 		{name: "otel_metrics_dedup", query: schema.MetricsDedupViewQuery},
 	} {
-		m := dedupOrderByClauseRE.FindStringSubmatch(view.query)
-		if m == nil {
+		start, end, ok := dedupOrderByKeysSpan(view.query)
+		if !ok {
 			problems = append(problems, fmt.Sprintf("internal/schema %s query missing ORDER BY clause", view.name))
 			continue
 		}
-		wantOrderBy := normalizeSQLClause(m[1])
+		wantOrderBy := normalizeSQLClause(view.query[start:end])
 		wantOrderSnippets = append(wantOrderSnippets, fmt.Sprintf("`%s`: `ORDER BY %s`", view.name, wantOrderBy))
 	}
 
@@ -534,47 +532,9 @@ func dedupTieOrderingProblems(schemaRationale string) []string {
 	return problems
 }
 
-func parseMarkdownFenceOpen(line string) (fenceChar byte, fenceLen int, ok bool) {
-	trimmed := line
-	for i := 0; i < 3 && strings.HasPrefix(trimmed, " "); i++ {
-		trimmed = trimmed[1:]
-	}
-	if len(trimmed) < 3 || (trimmed[0] != '`' && trimmed[0] != '~') {
-		return 0, 0, false
-	}
-	ch := trimmed[0]
-	n := 0
-	for n < len(trimmed) && trimmed[n] == ch {
-		n++
-	}
-	if n < 3 {
-		return 0, 0, false
-	}
-	if ch == '`' && strings.ContainsRune(trimmed[n:], '`') {
-		return 0, 0, false
-	}
-	return ch, n, true
-}
-
-func isMarkdownFenceClose(line string, fenceChar byte, fenceLen int) bool {
-	trimmed := line
-	for i := 0; i < 3 && strings.HasPrefix(trimmed, " "); i++ {
-		trimmed = trimmed[1:]
-	}
-	n := 0
-	for n < len(trimmed) && trimmed[n] == fenceChar {
-		n++
-	}
-	if n < fenceLen {
-		return false
-	}
-	return strings.Trim(trimmed[n:], " \t\r") == ""
-}
-
 func markdownSectionBounds(doc, heading string) (start, end int, ok bool) {
 	headingLine := strings.TrimSuffix(docsNormalizeEOL(heading), "\n")
-	var fenceChar byte
-	var fenceLen int
+	var parser dfxBlockParser
 	pos := 0
 	for pos <= len(doc) {
 		lineEnd := strings.IndexByte(doc[pos:], '\n')
@@ -588,17 +548,14 @@ func markdownSectionBounds(doc, heading string) (start, end int, ok bool) {
 			nextPos = pos + lineEnd + 1
 		}
 		line = strings.TrimSuffix(line, "\r")
-		if fenceChar == 0 {
-			if fc, fl, isOpen := parseMarkdownFenceOpen(line); isOpen {
-				fenceChar, fenceLen = fc, fl
-			} else if !ok && line == headingLine {
+		step := parser.step(line)
+		if step.kind == dfxEventProse && step.containerDepth == 0 {
+			if !ok && line == headingLine {
 				start = min(nextPos, len(doc))
 				ok = true
 			} else if ok && strings.HasPrefix(line, "## ") {
 				return start, pos, true
 			}
-		} else if isMarkdownFenceClose(line, fenceChar, fenceLen) {
-			fenceChar, fenceLen = 0, 0
 		}
 		pos = nextPos
 	}
@@ -610,8 +567,8 @@ func markdownSectionBounds(doc, heading string) (start, end int, ok bool) {
 
 func markdownUnfencedSpans(text string) [][2]int {
 	var spans [][2]int
-	var fenceChar byte
-	var fenceLen int
+	var parser dfxBlockParser
+	inFence := false
 	spanStart := 0
 	pos := 0
 	for pos <= len(text) {
@@ -626,21 +583,25 @@ func markdownUnfencedSpans(text string) [][2]int {
 			nextPos = pos + lineEnd + 1
 		}
 		line := strings.TrimSuffix(rawLine, "\r")
-		if fenceChar == 0 {
-			if fc, fl, isOpen := parseMarkdownFenceOpen(line); isOpen {
-				if spanStart >= 0 && pos > spanStart {
-					spans = append(spans, [2]int{spanStart, pos})
-				}
-				fenceChar, fenceLen = fc, fl
-				spanStart = -1
+		step := parser.step(line)
+		if step.closedFence && inFence {
+			inFence = false
+			spanStart = pos
+		}
+		switch step.kind {
+		case dfxEventFenceOpen:
+			if !inFence && spanStart >= 0 && pos > spanStart {
+				spans = append(spans, [2]int{spanStart, pos})
 			}
-		} else if isMarkdownFenceClose(line, fenceChar, fenceLen) {
-			fenceChar, fenceLen = 0, 0
+			inFence = true
+			spanStart = -1
+		case dfxEventFenceClose:
+			inFence = false
 			spanStart = min(nextPos, len(text))
 		}
 		pos = nextPos
 	}
-	if fenceChar == 0 && spanStart >= 0 && spanStart <= len(text) {
+	if !inFence && spanStart >= 0 && spanStart < len(text) {
 		spans = append(spans, [2]int{spanStart, len(text)})
 	}
 	return spans
@@ -879,6 +840,139 @@ func TestReplaceInSectionBoundedToSection(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("container_aware_quoted_and_list_indented_fences", func(t *testing.T) {
+		containerDoc := strings.Join([]string{
+			"## Target",
+			"> Example:",
+			">",
+			"> ```yaml",
+			"> ## Fake heading inside quoted fence",
+			"> quoted_fenced_only",
+			"> quoted_then_prose",
+			"> ```",
+			">",
+			"> quoted_then_prose",
+			"",
+			"- List item:",
+			"",
+			"  ```sql",
+			"  ## Fake heading inside list fence",
+			"  list_fenced_only",
+			"  list_then_prose",
+			"  ```",
+			"",
+			"  1. Nested ordered item:",
+			"     ~~~bash",
+			"     nested_list_fenced_only",
+			"     ~~~",
+			"  list_then_prose",
+			"",
+			"> ```yaml",
+			"> unclosed_quoted_fenced_only",
+			"after_unclosed_quoted_prose",
+			"",
+			"## Following",
+			"quoted_fenced_only",
+			"",
+		}, "\n")
+
+		// Tokens solely inside quoted, list-indented, nested-list, or unclosed-quoted
+		// fences must not be touched by replaceInSection.
+		for _, tok := range []string{
+			"quoted_fenced_only",
+			"list_fenced_only",
+			"nested_list_fenced_only",
+			"unclosed_quoted_fenced_only",
+		} {
+			if got := replaceInSection(containerDoc, "## Target\n", tok, "corrupted"); got != containerDoc {
+				t.Errorf("replaceInSection unexpectedly matched fenced token %q", tok)
+			}
+		}
+
+		// Tokens appearing first inside a container fence and then in prose must
+		// replace only the prose occurrence.
+		for _, tok := range []string{"quoted_then_prose", "list_then_prose"} {
+			got := replaceInSection(containerDoc, "## Target\n", tok, "UPDATED")
+			wantIdx := strings.LastIndex(containerDoc, tok)
+			want := containerDoc[:wantIdx] + "UPDATED" + containerDoc[wantIdx+len(tok):]
+			if got != want {
+				t.Errorf("replaceInSection(%q) did not skip container fence:\ngot:\n%s\nwant:\n%s", tok, got, want)
+			}
+		}
+
+		// Leaving an unclosed blockquote fence resumes unfenced prose scanning.
+		gotAfter := replaceInSection(containerDoc, "## Target\n", "after_unclosed_quoted_prose", "UPDATED")
+		if gotAfter != strings.Replace(containerDoc, "after_unclosed_quoted_prose", "UPDATED", 1) {
+			t.Errorf("replaceInSection failed to resume prose after unclosed quoted fence:\n%s", gotAfter)
+		}
+
+		// Verify docs/migration.md's real quoted YAML fences are excluded from
+		// markdownUnfencedText while keeping surrounding quoted prose.
+		migration := testsupport.ReadRepoText(t, "docs/migration.md")
+		unfencedMigration := markdownUnfencedText(migration)
+		if strings.Contains(unfencedMigration, "old_key: 4") || strings.Contains(unfencedMigration, "new_key: 4") {
+			t.Errorf("markdownUnfencedText(docs/migration.md) leaked quoted YAML fence contents")
+		}
+		if !strings.Contains(unfencedMigration, "`write.old_key` was renamed to `write.new_key`") {
+			t.Errorf("markdownUnfencedText(docs/migration.md) dropped quoted prose outside fence")
+		}
+	})
+
+	t.Run("markdown_section_bounds_handles_list_indented_fence_with_heading", func(t *testing.T) {
+		// Closed list-indented fence containing a `## ` heading before prose and
+		// the real `## Following` section.
+		closedListDoc := strings.Join([]string{
+			"## Target",
+			"- Example:",
+			"",
+			"  ```markdown",
+			"  ## Fake heading inside list fence",
+			"  list_fenced_only",
+			"  ```",
+			"target_after_list_fence",
+			"",
+			"## Following",
+			"following_only_token",
+			"",
+		}, "\n")
+		start, end, ok := markdownSectionBounds(closedListDoc, "## Target\n")
+		if !ok {
+			t.Fatal("markdownSectionBounds(closedListDoc) returned ok=false")
+		}
+		sec := closedListDoc[start:end]
+		if !strings.Contains(sec, "target_after_list_fence") {
+			t.Errorf("markdownSectionBounds(closedListDoc) truncated before target prose:\n%s", sec)
+		}
+		if strings.Contains(sec, "following_only_token") {
+			t.Errorf("markdownSectionBounds(closedListDoc) spilled into ## Following:\n%s", sec)
+		}
+
+		// Unclosed list-indented fence containing a `## ` heading before the real
+		// top-level `## Following` heading: leaving the list container must close
+		// the list-indented fence so `## Following` ends `## Target`.
+		unclosedListDoc := strings.Join([]string{
+			"## Target",
+			"- Example:",
+			"  ```markdown",
+			"  ## Fake heading inside unclosed list fence",
+			"  list_fenced_only",
+			"## Following",
+			"following_only_token",
+			"",
+		}, "\n")
+		uStart, uEnd, uOK := markdownSectionBounds(unclosedListDoc, "## Target\n")
+		if !uOK {
+			t.Fatal("markdownSectionBounds(unclosedListDoc) returned ok=false")
+		}
+		uSec := unclosedListDoc[uStart:uEnd]
+		if strings.Contains(uSec, "following_only_token") {
+			t.Errorf("markdownSectionBounds(unclosedListDoc) failed to close list-indented fence at ## Following:\n%s", uSec)
+		}
+		if got := replaceInSection(unclosedListDoc, "## Target\n", "following_only_token", "corrupted"); got != unclosedListDoc {
+			t.Errorf("replaceInSection(unclosedListDoc) spilled past ## Following:\n%s", got)
+		}
+	})
 }
 
 func TestDocsSchemaRationaleDedupTieOrdering(t *testing.T) {
@@ -1028,6 +1122,30 @@ func TestDocsSchemaRationaleDedupTieOrderingRejectsMutations(t *testing.T) {
 				return replaceInSection(drifted, "## Deduplication\n",
 					"The promise is deliberately narrow:",
 					"```markdown\n- Equal ordering keys can still tie.\n  `otel_logs_dedup`: `ORDER BY receive_time_unix_nano DESC, receive_time DESC`\n```\n\nThe promise is deliberately narrow:")
+			},
+			wantSubs: "## Deduplication tie-ordering bullet missing `otel_logs_dedup`: `ORDER BY receive_time_unix_nano DESC, receive_time DESC`",
+		},
+		{
+			name: "rejects_order_by_contract_satisfied_only_inside_quoted_fence",
+			mutate: func(s string) string {
+				drifted := replaceInSection(s, "## Deduplication\n",
+					"ORDER BY receive_time_unix_nano DESC, receive_time DESC",
+					"ORDER BY receive_time_unix_nano DESC")
+				return replaceInSection(drifted, "## Deduplication\n",
+					"The promise is deliberately narrow:",
+					"> ```markdown\n> - Equal ordering keys can still tie.\n>   `otel_logs_dedup`: `ORDER BY receive_time_unix_nano DESC, receive_time DESC`\n> ```\n\nThe promise is deliberately narrow:")
+			},
+			wantSubs: "## Deduplication tie-ordering bullet missing `otel_logs_dedup`: `ORDER BY receive_time_unix_nano DESC, receive_time DESC`",
+		},
+		{
+			name: "rejects_order_by_contract_satisfied_only_inside_list_indented_fence",
+			mutate: func(s string) string {
+				drifted := replaceInSection(s, "## Deduplication\n",
+					"ORDER BY receive_time_unix_nano DESC, receive_time DESC",
+					"ORDER BY receive_time_unix_nano DESC")
+				return replaceInSection(drifted, "## Deduplication\n",
+					"The promise is deliberately narrow:",
+					"- Example:\n\n  ```markdown\n  - Equal ordering keys can still tie.\n    `otel_logs_dedup`: `ORDER BY receive_time_unix_nano DESC, receive_time DESC`\n  ```\n\nThe promise is deliberately narrow:")
 			},
 			wantSubs: "## Deduplication tie-ordering bullet missing `otel_logs_dedup`: `ORDER BY receive_time_unix_nano DESC, receive_time DESC`",
 		},

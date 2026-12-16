@@ -339,17 +339,24 @@ func (zeroSizeFileInfo) Size() int64 { return 0 }
 // deferredTruncateFile wraps an eagerly opened non-checkpoint -output file
 // (opened without O_TRUNC so bad paths fail fast at startup) and preserves
 // existing regular-file contents until either a non-empty record writes
-// without error or a zero-record replay finishes cleanly. On Linux and
-// Windows, for non-empty regular single-link non-symlink targets without
-// setuid/setgid/sticky bits in a writable directory, the first non-empty write
-// stages in a sibling temp file after verifying UID, GID, mode, and
-// ACL/xattr/SDDL parity, then syncs, closes both handles, atomically renames
-// into place, and reopens without O_APPEND. If that first write or sync
-// fails, the staged temp file is discarded without altering the original file
-// (a later succeeding record can still replace it). Platforms without staged
-// ACL verification (such as darwin/BSD), zero-size targets, special mode bits,
-// symlinks, hard links, unverified metadata/ACL mismatches, read-only/bind
-// targets, and test outputFile fakes fall back to in-place writes.
+// without error or a zero-record replay finishes cleanly. Output files are
+// expected to have a single writer: on Linux and Windows, for non-empty
+// regular single-link non-symlink targets without setuid/setgid/sticky bits in
+// a writable directory, the first non-empty write stages in a sibling temp
+// file after verifying UID, GID, mode, and ACL/xattr/SDDL parity, syncs,
+// closes both handles, re-checks destination and temp identities and types
+// (plus hard-link counts on Unix; on Windows hard-link counts are checked via
+// the open target handle before staging because os.FileInfo does not expose
+// link counts) right before atomically renaming into place, and reopens
+// without O_APPEND (using O_NOFOLLOW|O_NONBLOCK on Unix). If a Stat,
+// non-capability Chown/Chmod/ACL/xattr/SDDL check, write, sync, close, or
+// pre-rename check fails, any verified staged temp file is removed without
+// altering the original file; the original path is reopened for subsequent
+// retries only when pre-rename verification confirmed the destination remained
+// the same regular file. Capability/permission metadata mismatches, create-temp
+// or rename fallback errors, platforms without staged ACL verification (such as
+// darwin/BSD), zero-size targets, special mode bits, symlinks, hard links, and
+// test outputFile fakes fall back to in-place writes.
 type deferredTruncateFile struct {
 	mu        sync.Mutex
 	file      outputFile
@@ -361,9 +368,10 @@ type deferredTruncateFile struct {
 var (
 	createTempOutput   = func(dir, pattern string) (outputFile, error) { return os.CreateTemp(dir, pattern) }
 	closeOutputFile    = func(f outputFile) error { return f.Close() }
+	lstatOutputFile    = os.Lstat
 	removeStagedOutput = os.Remove
 	renameStagedOutput = os.Rename
-	reopenOutputFile   = func(name string) (outputFile, error) { return os.OpenFile(name, os.O_WRONLY, 0) }
+	reopenOutputFile   = reopenPlatformOutputFile
 )
 
 func newDeferredTruncateFile(f outputFile) *deferredTruncateFile {
@@ -422,6 +430,43 @@ func reopenVerifiedOutput(name string, wantFI os.FileInfo) (outputFile, error) {
 	return rf, nil
 }
 
+func removeVerifiedStagedOutput(tmpName string, wantFI os.FileInfo) {
+	if tmpName == "" || wantFI == nil {
+		return
+	}
+	lfi, err := lstatOutputFile(tmpName)
+	if err != nil || !lfi.Mode().IsRegular() || lfi.Mode()&os.ModeSymlink != 0 || !os.SameFile(wantFI, lfi) {
+		return
+	}
+	_ = removeStagedOutput(tmpName)
+}
+
+func verifyPreRenamePaths(destName string, origDestFI os.FileInfo, tmpName string, stagedFI os.FileInfo) (bool, error) {
+	tmpLFI, tmpErr := lstatOutputFile(tmpName)
+	tmpIsOurs := tmpErr == nil && tmpLFI.Mode().IsRegular() && tmpLFI.Mode()&os.ModeSymlink == 0 && os.SameFile(stagedFI, tmpLFI)
+
+	destLFI, err := lstatOutputFile(destName)
+	if err != nil {
+		return false, fmt.Errorf("verifying output %q before commit: %w", destName, err)
+	}
+	if !destLFI.Mode().IsRegular() || destLFI.Mode()&os.ModeSymlink != 0 || !os.SameFile(origDestFI, destLFI) {
+		return false, fmt.Errorf("output %q changed identity before commit", destName)
+	}
+	if hasMultipleHardLinks(destLFI) {
+		return true, fmt.Errorf("output %q gained extra hard links before commit", destName)
+	}
+	if tmpErr != nil {
+		return true, fmt.Errorf("verifying staged output %q before commit: %w", destName, tmpErr)
+	}
+	if !tmpIsOurs {
+		return true, fmt.Errorf("staged output %q changed identity before commit", destName)
+	}
+	if hasMultipleHardLinks(tmpLFI) {
+		return true, fmt.Errorf("staged output %q gained extra hard links before commit", destName)
+	}
+	return true, nil
+}
+
 func (w *deferredTruncateFile) stageFirstRegularWriteLocked(p []byte, fi os.FileInfo) (bool, int, error) {
 	osFile, ok := w.file.(*os.File)
 	if !ok || w.name == "" || fi.Size() == 0 || !supportsStagedACLVerification() {
@@ -431,7 +476,7 @@ func (w *deferredTruncateFile) stageFirstRegularWriteLocked(p []byte, fi os.File
 	if fi.Mode()&specialModeBits != 0 {
 		return false, 0, nil
 	}
-	lfi, err := os.Lstat(w.name)
+	lfi, err := lstatOutputFile(w.name)
 	if err != nil || !lfi.Mode().IsRegular() || lfi.Mode()&os.ModeSymlink != 0 || !os.SameFile(fi, lfi) {
 		return false, 0, nil
 	}
@@ -446,11 +491,21 @@ func (w *deferredTruncateFile) stageFirstRegularWriteLocked(p []byte, fi os.File
 		return false, 0, nil
 	}
 	tmpName := tmp.Name()
+	knownTmpFI, _ := lstatOutputFile(tmpName)
 	cleanupTmp := func() {
 		_ = closeOutputFile(tmp)
-		_ = removeStagedOutput(tmpName)
+		if knownTmpFI == nil {
+			_ = removeStagedOutput(tmpName)
+			return
+		}
+		removeVerifiedStagedOutput(tmpName, knownTmpFI)
 	}
-	if !chownStagingFile(tmp, fi) {
+	chownOK, err := chownStagingFile(tmp, fi)
+	if err != nil {
+		cleanupTmp()
+		return true, 0, fmt.Errorf("matching staged output ownership %q: %w", w.name, err)
+	}
+	if !chownOK {
 		cleanupTmp()
 		return false, 0, nil
 	}
@@ -462,14 +517,27 @@ func (w *deferredTruncateFile) stageFirstRegularWriteLocked(p []byte, fi os.File
 	wantPerm := fi.Mode().Perm()
 	if cerr := chmodder.Chmod(wantPerm); cerr != nil {
 		cleanupTmp()
-		return false, 0, nil
+		if isStagingMetadataCapabilityErr(cerr) {
+			return false, 0, nil
+		}
+		return true, 0, fmt.Errorf("chmod staged output %q: %w", w.name, cerr)
 	}
 	preWriteFI, err := tmp.Stat()
-	if err != nil || preWriteFI.Mode()&specialModeBits != 0 || preWriteFI.Mode().Perm() != wantPerm {
+	if err != nil {
+		cleanupTmp()
+		return true, 0, fmt.Errorf("stat staged output %q: %w", w.name, err)
+	}
+	knownTmpFI = preWriteFI
+	if preWriteFI.Mode()&specialModeBits != 0 || preWriteFI.Mode().Perm() != wantPerm {
 		cleanupTmp()
 		return false, 0, nil
 	}
-	if !verifyStagedOutputSecurity(targetDir, osFile, fi, tmp, preWriteFI) {
+	secOK, err := verifyStagedOutputSecurity(targetDir, osFile, fi, tmp, preWriteFI)
+	if err != nil {
+		cleanupTmp()
+		return true, 0, fmt.Errorf("verifying staged output security %q: %w", w.name, err)
+	}
+	if !secOK {
 		cleanupTmp()
 		return false, 0, nil
 	}
@@ -490,12 +558,17 @@ func (w *deferredTruncateFile) stageFirstRegularWriteLocked(p []byte, fi os.File
 		cleanupTmp()
 		return true, 0, fmt.Errorf("stat staged output %q: %w", w.name, err)
 	}
+	knownTmpFI = stagedFI
+	if hasMultipleHardLinks(stagedFI) {
+		cleanupTmp()
+		return true, 0, fmt.Errorf("staged output %q gained extra hard links before commit", w.name)
+	}
 	if cerr := closeOutputFile(tmp); cerr != nil {
-		_ = removeStagedOutput(tmpName)
+		removeVerifiedStagedOutput(tmpName, stagedFI)
 		return true, 0, fmt.Errorf("closing staged output %q: %w", w.name, cerr)
 	}
 	if cerr := closeOutputFile(osFile); cerr != nil {
-		_ = removeStagedOutput(tmpName)
+		removeVerifiedStagedOutput(tmpName, stagedFI)
 		if rf, rerr := reopenVerifiedOutput(w.name, fi); rerr == nil {
 			w.file = rf
 		} else {
@@ -503,8 +576,26 @@ func (w *deferredTruncateFile) stageFirstRegularWriteLocked(p []byte, fi os.File
 		}
 		return true, 0, fmt.Errorf("closing output %q before commit: %w", w.name, cerr)
 	}
+	// Re-check both destination and staged temp identities and hard-link counts
+	// right before rename. A single writer is expected; if another process
+	// replaced or linked either path in the meantime, fail closed instead of
+	// overwriting the newer file, and only reopen the destination when it still
+	// matches our verified regular file.
+	if reopenDest, verr := verifyPreRenamePaths(w.name, fi, tmpName, stagedFI); verr != nil {
+		removeVerifiedStagedOutput(tmpName, stagedFI)
+		if reopenDest {
+			if rf, rerr := reopenVerifiedOutput(w.name, fi); rerr == nil {
+				w.file = rf
+			} else {
+				w.file = nil
+			}
+		} else {
+			w.file = nil
+		}
+		return true, 0, verr
+	}
 	if rerr := renameStagedOutput(tmpName, w.name); rerr != nil {
-		_ = removeStagedOutput(tmpName)
+		removeVerifiedStagedOutput(tmpName, stagedFI)
 		rf, oerr := reopenVerifiedOutput(w.name, fi)
 		if oerr != nil {
 			w.file = nil
@@ -562,11 +653,13 @@ func (w *deferredTruncateFile) writeFirstLocked(p []byte) (int, error) {
 		return n, werr
 	}
 	w.truncated = true
-	if err := w.file.Truncate(int64(n)); err != nil {
-		return n, fmt.Errorf("truncating output %q: %w", w.name, err)
-	}
-	if _, err := w.file.Seek(int64(n), io.SeekStart); err != nil {
-		return n, fmt.Errorf("seeking output %q: %w", w.name, err)
+	if int64(n) < fi.Size() {
+		if err := w.file.Truncate(int64(n)); err != nil {
+			return n, fmt.Errorf("truncating output %q: %w", w.name, err)
+		}
+		if _, err := w.file.Seek(int64(n), io.SeekStart); err != nil {
+			return n, fmt.Errorf("seeking output %q: %w", w.name, err)
+		}
 	}
 	return n, nil
 }

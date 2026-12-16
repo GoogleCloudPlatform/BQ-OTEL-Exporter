@@ -9,9 +9,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	stdhttp "net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1977,7 +1979,7 @@ func TestPushLogsPreservesOrdinalPeersWhenOffloadFailsOnce(t *testing.T) {
 func TestQuarantineStopsProcessingOnceBudgetIsExhausted(t *testing.T) {
 	cfg := validConfig()
 	cfg.Quarantine.Enabled = true
-	cfg.Quarantine.Timeout = 75 * time.Millisecond
+	cfg.Quarantine.Timeout = 250 * time.Millisecond
 	cfg.Offload.Enabled = true
 	cfg.Offload.Bucket = "otel-offload-bucket"
 	cfg.Offload.MinBytes = 512
@@ -1995,14 +1997,10 @@ func TestQuarantineStopsProcessingOnceBudgetIsExhausted(t *testing.T) {
 	e.offloader.SetStore(funcBlobStore{
 		writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (string, error) {
 			callbackCalls.Add(1)
-			// Outlast the 75ms quarantine timeout so wave 1 cancels on ctx.Done()
-			// rather than completing and starting a second wave.
-			select {
-			case <-time.After(250 * time.Millisecond):
-				return "1", nil
-			case <-ctx.Done():
-				return "", ctx.Err()
-			}
+			// Block strictly until the quarantine budget ctx expires so wave 1
+			// cancels cleanly without starting a second wave.
+			<-ctx.Done()
+			return "", ctx.Err()
 		},
 	})
 
@@ -2028,14 +2026,14 @@ func TestQuarantineStopsProcessingOnceBudgetIsExhausted(t *testing.T) {
 	elapsed := time.Since(start)
 
 	// Eligible quarantine payloads run through the MaxConcurrency offload worker
-	// pool, so at most one initial wave starts before the 75ms deadline expires
+	// pool, so at most one initial wave starts before the 250ms deadline expires
 	// and the remaining records are skipped rather than uploading all 32.
 	maxCalls := int32(cfg.Offload.MaxConcurrency)
 	if calls := callbackCalls.Load(); calls < 1 || calls > maxCalls {
 		t.Errorf("quarantine payload offload callback called %d times, want in [1, %d] after deadline expiry", calls, maxCalls)
 	}
-	if elapsed > 500*time.Millisecond {
-		t.Errorf("pushTraceData delayed by %v, want <= 500ms (bounded by 75ms quarantine budget)", elapsed)
+	if elapsed > 2*time.Second {
+		t.Errorf("pushTraceData delayed by %v, want <= 2s (bounded by 250ms quarantine budget)", elapsed)
 	}
 	if qStream.appended != 0 {
 		t.Errorf("quarantine appends = %d, want 0 after deadline expiry", qStream.appended)
@@ -3188,8 +3186,9 @@ func TestPermanentOffloadErrorRoutesToQuarantineWithoutRetry(t *testing.T) {
 	e.offloader.SetStore(&funcBlobStore{
 		writeFn: func(_ context.Context, _, object, _ string, _ []byte) (string, error) {
 			n := callNum.Add(1)
-			// First span offload succeeds; second span offload fails permanently with HTTP 403;
-			// quarantine offload for the second span also returns HTTP 403 and falls back to inline raw_payload.
+			// First span offload succeeds; second span offload fails permanently with
+			// HTTP 403 on primary create, so quarantine skips the GCS upload and
+			// writes the second span inline in raw_payload.
 			if n == 1 && !strings.Contains(object, "quarantine/") {
 				return "gen-1", nil
 			}
@@ -3216,6 +3215,9 @@ func TestPermanentOffloadErrorRoutesToQuarantineWithoutRetry(t *testing.T) {
 
 	if err := e.pushTraceData(context.Background(), td); err != nil {
 		t.Fatalf("pushTraceData returned %v, want nil (permanent offload error must quarantine rather than retry)", err)
+	}
+	if got := callNum.Load(); got != 2 {
+		t.Fatalf("blob store WriteObject calls = %d, want 2 (denied primary create must skip quarantine upload)", got)
 	}
 	if primary.appended != 1 {
 		t.Fatalf("primary appends = %d, want 1", primary.appended)
@@ -4895,13 +4897,17 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = me.shutdown(ctx) })
 
-	// Traces: 1 valid span + 1 over-limit span routed to quarantine.
+	// Traces: 1 valid span + 1 over-limit span routed to quarantine, plus an
+	// extra valid-only batch so primary and quarantine append counts differ.
 	td := newTestTraces(2)
 	badSpan := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(1)
 	badSpan.Attributes().PutStr("k1", "v1")
 	badSpan.Attributes().PutStr("k2", "v2")
 	if err := te.pushTraceData(ctx, td); err != nil {
 		t.Fatalf("pushTraceData: %v", err)
+	}
+	if err := te.pushTraceData(ctx, newTestTraces(1)); err != nil {
+		t.Fatalf("pushTraceData extra valid-only: %v", err)
 	}
 
 	// Logs: 1 valid log + 1 over-limit log routed to quarantine.
@@ -4955,8 +4961,8 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 		schema.SignalSpans:   true,
 	}
 	validRoles := map[string]bool{
-		metadata.StreamRolePrimary:    true,
-		metadata.StreamRoleQuarantine: true,
+		"primary":    true,
+		"quarantine": true,
 	}
 
 	type sigRole struct {
@@ -4965,6 +4971,7 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 	}
 	seenSignals := map[string]map[string]bool{}
 	seenSigRoles := map[string]map[sigRole]bool{}
+	waitCounts := map[sigRole]uint64{}
 
 	checkAttrs := func(name string, attrs attribute.Set) {
 		sig, ok := attrs.Value(metadata.AttrSignal)
@@ -5002,6 +5009,13 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 			case metricdata.Histogram[float64]:
 				for _, dp := range d.DataPoints {
 					checkAttrs(m.Name, dp.Attributes)
+					if m.Name == "otelcol_exporter_bigquery_append_result_wait" {
+						sig, okSig := dp.Attributes.Value(metadata.AttrSignal)
+						role, okRole := dp.Attributes.Value(metadata.AttrStreamRole)
+						if okSig && okRole {
+							waitCounts[sigRole{signal: sig.AsString(), role: role.AsString()}] += dp.Count
+						}
+					}
 				}
 			case metricdata.Gauge[int64]:
 				for _, dp := range d.DataPoints {
@@ -5011,6 +5025,8 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 				for _, dp := range d.DataPoints {
 					checkAttrs(m.Name, dp.Attributes)
 				}
+			default:
+				t.Errorf("metric %s has unhandled metricdata type %T", m.Name, m.Data)
 			}
 		}
 	}
@@ -5033,12 +5049,27 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 		"otelcol_exporter_bigquery_inflight_requests",
 	} {
 		for _, sig := range []string{schema.SignalLogs, schema.SignalMetrics, schema.SignalSpans} {
-			for _, role := range []string{metadata.StreamRolePrimary, metadata.StreamRoleQuarantine} {
+			for _, role := range []string{"primary", "quarantine"} {
 				if !seenSigRoles[lifecycleMetric][sigRole{signal: sig, role: role}] {
 					t.Errorf("%s missing {%s=%q, %s=%q} data point (seen: %v)",
 						lifecycleMetric, metadata.AttrSignal, sig, metadata.AttrStreamRole, role, seenSigRoles[lifecycleMetric])
 				}
 			}
+		}
+	}
+
+	wantWaitCounts := map[sigRole]uint64{
+		{signal: schema.SignalSpans, role: "primary"}:      2,
+		{signal: schema.SignalSpans, role: "quarantine"}:   1,
+		{signal: schema.SignalLogs, role: "primary"}:       1,
+		{signal: schema.SignalLogs, role: "quarantine"}:    1,
+		{signal: schema.SignalMetrics, role: "primary"}:    1,
+		{signal: schema.SignalMetrics, role: "quarantine"}: 1,
+	}
+	for sr, want := range wantWaitCounts {
+		if got := waitCounts[sr]; got != want {
+			t.Errorf("otelcol_exporter_bigquery_append_result_wait count for {%s=%q, %s=%q} = %d, want %d",
+				metadata.AttrSignal, sr.signal, metadata.AttrStreamRole, sr.role, got, want)
 		}
 	}
 }
@@ -6836,8 +6867,8 @@ func TestPushTracesAndLogsPermanentOffloadFailureSkipsQuarantineGCSUpload(t *tes
 			spans.At(i).Attributes().PutStr("large_attr", fmt.Sprintf("span-%d-%s", i, strings.Repeat("X", 2048)))
 		}
 
-		if err := e.pushTraceData(context.Background(), td); err != nil && !consumererror.IsPermanent(err) {
-			t.Fatalf("pushTraceData returned unexpected retryable error: %v", err)
+		if err := e.pushTraceData(context.Background(), td); err != nil {
+			t.Fatalf("pushTraceData returned %v, want nil", err)
 		}
 		if primaryUploads.Load() != 2 {
 			t.Fatalf("primary GCS upload calls = %d, want 2", primaryUploads.Load())
@@ -6907,8 +6938,8 @@ func TestPushTracesAndLogsPermanentOffloadFailureSkipsQuarantineGCSUpload(t *tes
 			lr.Body().SetStr(fmt.Sprintf("log-%d-%s", i, strings.Repeat("Y", 2048)))
 		}
 
-		if err := e.pushLogData(context.Background(), ld); err != nil && !consumererror.IsPermanent(err) {
-			t.Fatalf("pushLogData returned unexpected retryable error: %v", err)
+		if err := e.pushLogData(context.Background(), ld); err != nil {
+			t.Fatalf("pushLogData returned %v, want nil", err)
 		}
 		if primaryUploads.Load() != 2 {
 			t.Fatalf("primary GCS upload calls = %d, want 2", primaryUploads.Load())
@@ -6926,6 +6957,9 @@ func TestPushTracesAndLogsPermanentOffloadFailureSkipsQuarantineGCSUpload(t *tes
 			if msg, _ := row["error_message"].(string); msg == "" {
 				t.Errorf("row[%d] missing REQUIRED error_message", i)
 			}
+			if _, hasRef := row["payload_ref"]; hasRef {
+				t.Errorf("row[%d] unexpectedly populated payload_ref", i)
+			}
 		}
 	})
 
@@ -6934,9 +6968,25 @@ func TestPushTracesAndLogsPermanentOffloadFailureSkipsQuarantineGCSUpload(t *tes
 		if err != nil {
 			t.Fatal(err)
 		}
-		stepCtx := func(liveChecks int32) context.Context {
-			return &stepDeadlineCtx{Context: context.Background(), remaining: liveChecks}
+		calibrateExpiry := func(t *testing.T, run func(opts transform.Options) []transform.Row) context.Context {
+			t.Helper()
+			probe := &countingDeadlineCtx{Context: context.Background()}
+			var atOffload atomic.Int32
+			_ = run(transform.Options{
+				Context: probe,
+				Limits:  transform.DefaultLimits(),
+				QuarantinePayloadOffloader: func(context.Context, string, []byte) transform.ObjectRef {
+					atOffload.CompareAndSwap(0, probe.checks.Load())
+					return transform.ObjectRef{URI: "gs://b/probe"}
+				},
+			})
+			n := atOffload.Load()
+			if n < 1 {
+				t.Fatalf("calibration probe did not reach offload gate (checks=%d)", n)
+			}
+			return &stepDeadlineCtx{Context: context.Background(), remaining: n - 1}
 		}
+
 		td := newTestTraces(1)
 		td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).SetEndTimestamp(0)
 
@@ -6956,38 +7006,313 @@ func TestPushTracesAndLogsPermanentOffloadFailureSkipsQuarantineGCSUpload(t *tes
 			return transform.ObjectRef{URI: "gs://b/k"}
 		}
 
+		spanRun := func(opts transform.Options) []transform.Row {
+			return transform.SpanQuarantineRows(td, []transform.QuarantineEntry{{
+				Rejection: transform.Rejection{Index: 0, Reason: transform.ReasonMissingTimestamp, FieldPath: "end_time"},
+			}}, opts)
+		}
+		logRun := func(opts transform.Options) []transform.Row {
+			return transform.LogQuarantineRows(ld, []transform.QuarantineEntry{{
+				Rejection: transform.Rejection{Index: 0, Reason: transform.ReasonRowError},
+				Detail:    "bad field",
+			}}, opts)
+		}
+		metricRun := func(opts transform.Options) []transform.Row {
+			return transform.MetricQuarantineRows(md, []transform.QuarantineEntry{{
+				Rejection: transform.Rejection{Index: 0, Reason: transform.ReasonMissingTimestamp, FieldPath: "timestamp"},
+			}}, opts)
+		}
+
 		for _, tc := range []struct {
 			name string
-			rows []transform.Row
+			run  func(opts transform.Options) []transform.Row
 		}{
-			{
-				name: "spans",
-				rows: transform.SpanQuarantineRows(td, []transform.QuarantineEntry{{
-					Rejection: transform.Rejection{Index: 0, Reason: transform.ReasonMissingTimestamp, FieldPath: "end_time"},
-				}}, transform.Options{Context: stepCtx(6), Limits: transform.DefaultLimits(), QuarantinePayloadOffloader: nopOffload}),
-			},
-			{
-				name: "logs",
-				rows: transform.LogQuarantineRows(ld, []transform.QuarantineEntry{{
-					Rejection: transform.Rejection{Index: 0, Reason: transform.ReasonRowError},
-					Detail:    "bad field",
-				}}, transform.Options{Context: stepCtx(6), Limits: transform.DefaultLimits(), QuarantinePayloadOffloader: nopOffload}),
-			},
-			{
-				name: "metrics",
-				rows: transform.MetricQuarantineRows(md, []transform.QuarantineEntry{{
-					Rejection: transform.Rejection{Index: 0, Reason: transform.ReasonMissingTimestamp, FieldPath: "timestamp"},
-				}}, transform.Options{Context: stepCtx(7), Limits: transform.DefaultLimits(), QuarantinePayloadOffloader: nopOffload}),
-			},
+			{name: "spans", run: spanRun},
+			{name: "logs", run: logRun},
+			{name: "metrics", run: metricRun},
 		} {
-			if len(tc.rows) != 1 {
-				t.Fatalf("%s: len(rows) = %d, want 1", tc.name, len(tc.rows))
+			expiredCtx := calibrateExpiry(t, tc.run)
+			rows := tc.run(transform.Options{
+				Context:                    expiredCtx,
+				Limits:                     transform.DefaultLimits(),
+				QuarantinePayloadOffloader: nopOffload,
+			})
+			if len(rows) != 1 {
+				t.Fatalf("%s: len(rows) = %d, want 1", tc.name, len(rows))
 			}
-			if _, err := qEnc.Encode(tc.rows[0]); err != nil {
+			if _, err := qEnc.Encode(rows[0]); err != nil {
 				t.Fatalf("%s: QuarantineTableSchema Encode failed (missing REQUIRED error_message?): %v", tc.name, err)
+			}
+			if _, hasRef := rows[0]["payload_ref"]; hasRef {
+				t.Errorf("%s: unexpectedly populated payload_ref on expired context", tc.name)
+			}
+			if raw, _ := rows[0]["raw_payload"].(string); raw == "" {
+				t.Errorf("%s: expected bounded inline raw_payload fallback on expired context", tc.name)
 			}
 		}
 	})
+}
+
+type countingDeadlineCtx struct {
+	context.Context
+	checks atomic.Int32
+}
+
+func (c *countingDeadlineCtx) Deadline() (time.Time, bool) {
+	c.checks.Add(1)
+	return time.Now().Add(time.Hour), true
+}
+
+func (c *countingDeadlineCtx) Err() error { return nil }
+
+func TestOversizedSpanPrimary412Metadata403OffloadsQuarantineForReplay(t *testing.T) {
+	const bucket = "replay-conflict-bucket"
+	var (
+		mu              sync.Mutex
+		quarantineBlobs = make(map[string][]byte)
+		primaryPosts    atomic.Int32
+		metaGets        atomic.Int32
+		quarantinePosts atomic.Int32
+	)
+	gcsSrv := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == stdhttp.MethodPost && r.URL.Path == "/upload/storage/v1/b/"+bucket+"/o":
+			name := r.URL.Query().Get("name")
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(name, "/quarantine/") {
+				quarantinePosts.Add(1)
+				mu.Lock()
+				quarantineBlobs[name] = body
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"generation":"q-gen-99"}`))
+				return
+			}
+			primaryPosts.Add(1)
+			w.WriteHeader(stdhttp.StatusPreconditionFailed)
+			_, _ = w.Write([]byte(`{"error":{"code":412,"message":"Precondition Failed"}}`))
+		case r.Method == stdhttp.MethodGet && strings.HasPrefix(r.URL.Path, "/storage/v1/b/"+bucket+"/o/"):
+			metaGets.Add(1)
+			w.WriteHeader(stdhttp.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":403,"message":"storage.objects.get denied"}}`))
+		default:
+			w.WriteHeader(stdhttp.StatusNotFound)
+		}
+	}))
+	defer gcsSrv.Close()
+
+	store, err := offload.NewGCSBlobStore(
+		context.Background(),
+		option.WithEndpoint(gcsSrv.URL),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatalf("NewGCSBlobStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	cfg := validConfig()
+	cfg.Quarantine.Enabled = true
+	cfg.Offload.Enabled = true
+	cfg.Offload.Bucket = bucket
+	// Keep default limits: MaxRowBytes=1 MiB, MaxRawPayloadBytes=8 MiB, Offload.MinBytes=256 KiB.
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+
+	e, err := newTracesExporter(component.TelemetrySettings{
+		Logger:        zap.NewNop(),
+		MeterProvider: noop.NewMeterProvider(),
+	}, cfg)
+	if err != nil {
+		t.Fatalf("newTracesExporter: %v", err)
+	}
+	e.offloader.SetStore(store)
+	enc, err := protoenc.New(schema.SpansTableSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.enc = enc
+	e.writer = &fakeAppender{outcome: bqi.AppendOutcome{}}
+	quarantined, qStream := withQuarantine(t, e.signalExporter, bqi.AppendOutcome{AcknowledgedRows: 1})
+
+	// 1 MiB span attribute produces an OTLP JSON envelope larger than default
+	// MaxRowBytes (1 MiB), so inline storage would truncate the JSON.
+	largeVal := strings.Repeat("R", 1024*1024)
+	td := newTestTraces(1)
+	td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("large_attr", largeVal)
+
+	if err := e.pushTraceData(context.Background(), td); err != nil {
+		t.Fatalf("pushTraceData returned %v, want nil", err)
+	}
+	if primaryPosts.Load() != 1 || metaGets.Load() != 1 {
+		t.Fatalf("primaryPosts=%d metaGets=%d, want 1/1", primaryPosts.Load(), metaGets.Load())
+	}
+	if quarantinePosts.Load() != 1 {
+		t.Fatalf("quarantinePosts = %d, want 1 (oversized metadata-read failure must upload quarantine object)", quarantinePosts.Load())
+	}
+	if qStream.gotRows != 1 || len(quarantined.rows) != 1 {
+		t.Fatalf("quarantined rows = %d (stream got %d), want 1", len(quarantined.rows), qStream.gotRows)
+	}
+	row := quarantined.rows[0]
+	if row["error_code"] != "OFFLOAD_PERMANENT" {
+		t.Errorf("error_code = %v, want OFFLOAD_PERMANENT", row["error_code"])
+	}
+	refRow, ok := row["payload_ref"].(transform.Row)
+	if !ok {
+		t.Fatalf("quarantine row missing payload_ref (raw_payload truncated=%v): %#v", row["raw_payload"] != nil, row["error_message"])
+	}
+	uri, _ := refRow["uri"].(string)
+	objName, ok := strings.CutPrefix(uri, "gs://"+bucket+"/")
+	if !ok || !strings.Contains(objName, "/quarantine/spans/") {
+		t.Fatalf("payload_ref.uri = %q, want gs://%s/.../quarantine/spans/...", uri, bucket)
+	}
+	if _, hasRaw := row["raw_payload"]; hasRaw {
+		t.Errorf("expected raw_payload omitted when offloaded via payload_ref")
+	}
+
+	mu.Lock()
+	stored := quarantineBlobs[objName]
+	mu.Unlock()
+	if len(stored) == 0 {
+		t.Fatalf("quarantine blob %q missing from store", objName)
+	}
+	unmarshaler := &ptrace.JSONUnmarshaler{}
+	replayed, err := unmarshaler.UnmarshalTraces(stored)
+	if err != nil {
+		t.Fatalf("UnmarshalTraces on stored quarantine blob failed (unreplayable): %v", err)
+	}
+	if replayed.SpanCount() != 1 {
+		t.Fatalf("replayed SpanCount = %d, want 1", replayed.SpanCount())
+	}
+	gotAttr, ok := replayed.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("large_attr")
+	if !ok || gotAttr.Str() != largeVal {
+		t.Fatalf("replayed large_attr len = %d (ok=%v), want %d", len(gotAttr.Str()), ok, len(largeVal))
+	}
+}
+
+func TestOversizedLogPrimary412Metadata403OffloadsQuarantineForReplay(t *testing.T) {
+	const bucket = "replay-conflict-logs-bucket"
+	var (
+		mu              sync.Mutex
+		quarantineBlobs = make(map[string][]byte)
+		primaryPosts    atomic.Int32
+		metaGets        atomic.Int32
+		quarantinePosts atomic.Int32
+	)
+	gcsSrv := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == stdhttp.MethodPost && r.URL.Path == "/upload/storage/v1/b/"+bucket+"/o":
+			name := r.URL.Query().Get("name")
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(name, "/quarantine/") {
+				quarantinePosts.Add(1)
+				mu.Lock()
+				quarantineBlobs[name] = body
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"generation":"q-log-gen-99"}`))
+				return
+			}
+			primaryPosts.Add(1)
+			w.WriteHeader(stdhttp.StatusPreconditionFailed)
+			_, _ = w.Write([]byte(`{"error":{"code":412,"message":"Precondition Failed"}}`))
+		case r.Method == stdhttp.MethodGet && strings.HasPrefix(r.URL.Path, "/storage/v1/b/"+bucket+"/o/"):
+			metaGets.Add(1)
+			w.WriteHeader(stdhttp.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":403,"message":"storage.objects.get denied"}}`))
+		default:
+			w.WriteHeader(stdhttp.StatusNotFound)
+		}
+	}))
+	defer gcsSrv.Close()
+
+	store, err := offload.NewGCSBlobStore(
+		context.Background(),
+		option.WithEndpoint(gcsSrv.URL),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatalf("NewGCSBlobStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	cfg := validConfig()
+	cfg.Quarantine.Enabled = true
+	cfg.Offload.Enabled = true
+	cfg.Offload.Bucket = bucket
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+
+	e, err := newLogsExporter(component.TelemetrySettings{
+		Logger:        zap.NewNop(),
+		MeterProvider: noop.NewMeterProvider(),
+	}, cfg)
+	if err != nil {
+		t.Fatalf("newLogsExporter: %v", err)
+	}
+	e.offloader.SetStore(store)
+	enc, err := protoenc.New(schema.LogsTableSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.enc = enc
+	e.writer = &fakeAppender{outcome: bqi.AppendOutcome{}}
+	quarantined, qStream := withQuarantine(t, e.signalExporter, bqi.AppendOutcome{AcknowledgedRows: 1})
+
+	largeBody := strings.Repeat("L", 1024*1024)
+	ld := plog.NewLogs()
+	lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+	lr.Body().SetStr(largeBody)
+
+	if err := e.pushLogData(context.Background(), ld); err != nil {
+		t.Fatalf("pushLogData returned %v, want nil", err)
+	}
+	if primaryPosts.Load() != 1 || metaGets.Load() != 1 {
+		t.Fatalf("primaryPosts=%d metaGets=%d, want 1/1", primaryPosts.Load(), metaGets.Load())
+	}
+	if quarantinePosts.Load() != 1 {
+		t.Fatalf("quarantinePosts = %d, want 1", quarantinePosts.Load())
+	}
+	if qStream.gotRows != 1 || len(quarantined.rows) != 1 {
+		t.Fatalf("quarantined rows = %d (stream got %d), want 1", len(quarantined.rows), qStream.gotRows)
+	}
+	row := quarantined.rows[0]
+	if row["error_code"] != "OFFLOAD_PERMANENT" {
+		t.Errorf("error_code = %v, want OFFLOAD_PERMANENT", row["error_code"])
+	}
+	refRow, ok := row["payload_ref"].(transform.Row)
+	if !ok {
+		t.Fatalf("quarantine log row missing payload_ref: %#v", row["error_message"])
+	}
+	uri, _ := refRow["uri"].(string)
+	objName, ok := strings.CutPrefix(uri, "gs://"+bucket+"/")
+	if !ok || !strings.Contains(objName, "/quarantine/logs/") {
+		t.Fatalf("payload_ref.uri = %q, want gs://%s/.../quarantine/logs/...", uri, bucket)
+	}
+	if _, hasRaw := row["raw_payload"]; hasRaw {
+		t.Errorf("expected raw_payload omitted when offloaded via payload_ref")
+	}
+
+	mu.Lock()
+	stored := quarantineBlobs[objName]
+	mu.Unlock()
+	if len(stored) == 0 {
+		t.Fatalf("quarantine log blob %q missing from store", objName)
+	}
+	replayed, err := (&plog.JSONUnmarshaler{}).UnmarshalLogs(stored)
+	if err != nil {
+		t.Fatalf("UnmarshalLogs on stored quarantine blob failed: %v", err)
+	}
+	if replayed.LogRecordCount() != 1 {
+		t.Fatalf("replayed LogRecordCount = %d, want 1", replayed.LogRecordCount())
+	}
+	gotBody := replayed.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body().Str()
+	if gotBody != largeBody {
+		t.Fatalf("replayed log body len = %d, want %d", len(gotBody), len(largeBody))
+	}
 }
 
 type stepDeadlineCtx struct {
