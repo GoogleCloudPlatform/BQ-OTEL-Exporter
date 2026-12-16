@@ -83,8 +83,9 @@ exporters:
     # Optional GCS offload for large payloads (prompts, completions, images).
     # Offloaded payloads are referenced from object_refs via BigQuery
     # ObjectRef. Configure a GCS lifecycle policy to manage retention; the
-    # exporter does not delete offloaded objects. A 401/403/404 on upload is
-    # classified as a permanent error and routes the record to quarantine.
+    # exporter does not delete offloaded objects. A 403/404 on upload is
+    # classified as a permanent error and routes the record to quarantine; a
+    # 401 retries until retry_on_failure.max_elapsed_time.
     # offload:
     #   enabled: false
     #   bucket: my-otel-offload-bucket
