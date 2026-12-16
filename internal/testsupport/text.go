@@ -12,16 +12,95 @@ import (
 // BigQuery exporter's self-telemetry.
 const PromMetricPrefix = "otelcol_exporter_bigquery_"
 
-var (
-	sqlBlockCommentRE = regexp.MustCompile(`(?s)/\*.*?\*/`)
-	sqlLineCommentRE  = regexp.MustCompile(`(?m)--.*$`)
-)
+// MaskSQLComments replaces characters inside /* ... */ block comments and
+// -- ... line comments with spaces while preserving newlines (\n and \r) and
+// exact byte offsets. Comment-like sequences inside single-quoted,
+// double-quoted, triple-quoted, or backtick-quoted SQL literals are left
+// untouched.
+func MaskSQLComments(sql string) string {
+	buf := []byte(sql)
+	n := len(sql)
+	for i := 0; i < n; {
+		ch := sql[i]
+		if ch == '\'' || ch == '"' {
+			if i+2 < n && sql[i+1] == ch && sql[i+2] == ch {
+				i += 3
+				for i < n {
+					if sql[i] == '\\' && i+1 < n {
+						i += 2
+						continue
+					}
+					if i+2 < n && sql[i] == ch && sql[i+1] == ch && sql[i+2] == ch {
+						i += 3
+						break
+					}
+					i++
+				}
+				continue
+			}
+			i++
+			for i < n && sql[i] != '\n' {
+				if sql[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if sql[i] == ch {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if ch == '`' {
+			i++
+			for i < n && sql[i] != '\n' {
+				if sql[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if sql[i] == '`' {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if ch == '-' && i+1 < n && sql[i+1] == '-' {
+			for i < n && sql[i] != '\n' && sql[i] != '\r' {
+				buf[i] = ' '
+				i++
+			}
+			continue
+		}
+		if ch == '/' && i+1 < n && sql[i+1] == '*' {
+			buf[i] = ' '
+			buf[i+1] = ' '
+			i += 2
+			for i < n {
+				if sql[i] == '*' && i+1 < n && sql[i+1] == '/' {
+					buf[i] = ' '
+					buf[i+1] = ' '
+					i += 2
+					break
+				}
+				if sql[i] != '\n' && sql[i] != '\r' {
+					buf[i] = ' '
+				}
+				i++
+			}
+			continue
+		}
+		i++
+	}
+	return string(buf)
+}
 
 // StripSQLComments removes /* ... */ block comments and -- ... line comments
 // so tests can inspect the active SQL statement of a template.
 func StripSQLComments(sql string) string {
-	noBlocks := sqlBlockCommentRE.ReplaceAllString(sql, "")
-	return sqlLineCommentRE.ReplaceAllString(noBlocks, "")
+	return MaskSQLComments(sql)
 }
 
 // Squash removes all whitespace so SQL fragments can be compared regardless of
@@ -63,8 +142,147 @@ func ReplaceTerraformBlock(text, header, old, repl string) string {
 	return text[:blockStart] + strings.Replace(text[blockStart:blockEnd], old, repl, 1) + text[blockEnd:]
 }
 
+func isHCLIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+func isHCLIdentPart(c byte) bool {
+	return isHCLIdentStart(c) || (c >= '0' && c <= '9') || c == '-'
+}
+
+func isValidHCLIdentifier(s string) bool {
+	if s == "" || !isHCLIdentStart(s[0]) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if !isHCLIdentPart(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func skipHCLInlineWSAndComments(s string, i int) (int, bool) {
+	start := i
+	for i < len(s) {
+		if s[i] == ' ' || s[i] == '\t' {
+			i++
+			continue
+		}
+		if s[i] == '/' && i+1 < len(s) && s[i+1] == '*' {
+			end := strings.Index(s[i+2:], "*/")
+			if end < 0 {
+				break
+			}
+			i += 2 + end + 2
+			continue
+		}
+		break
+	}
+	return i, i > start
+}
+
+func isHCLTrailingWSOrComment(s string) bool {
+	i := 0
+	for i < len(s) {
+		switch s[i] {
+		case ' ', '\t':
+			i++
+		case '#':
+			return true
+		case '/':
+			if i+1 >= len(s) {
+				return false
+			}
+			if s[i+1] == '/' {
+				return true
+			}
+			if s[i+1] == '*' {
+				end := strings.Index(s[i+2:], "*/")
+				if end < 0 {
+					return true
+				}
+				i += 2 + end + 2
+				continue
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func splitHCLHeaderTokens(header string) []string {
+	var tokens []string
+	i := 0
+	for i < len(header) {
+		for i < len(header) && (header[i] == ' ' || header[i] == '\t') {
+			i++
+		}
+		if i >= len(header) {
+			break
+		}
+		start := i
+		if header[i] == '"' {
+			i++
+			for i < len(header) {
+				if header[i] == '\\' && i+1 < len(header) {
+					i += 2
+					continue
+				}
+				if header[i] == '"' {
+					i++
+					break
+				}
+				i++
+			}
+		} else {
+			for i < len(header) && header[i] != ' ' && header[i] != '\t' && header[i] != '"' {
+				i++
+			}
+		}
+		tokens = append(tokens, header[start:i])
+	}
+	return tokens
+}
+
+func isTerraformBlockOpenLine(line, header string) bool {
+	if len(line) == 0 || line[0] == ' ' || line[0] == '\t' {
+		return false
+	}
+	wantTokens := splitHCLHeaderTokens(header)
+	if len(wantTokens) == 0 {
+		return false
+	}
+	i := 0
+	prevQuoted := false
+	for idx, tok := range wantTokens {
+		if idx > 0 {
+			var skipped bool
+			i, skipped = skipHCLInlineWSAndComments(line, i)
+			if !skipped && !prevQuoted && tok[0] != '"' {
+				return false
+			}
+		}
+		if !strings.HasPrefix(line[i:], tok) {
+			return false
+		}
+		i += len(tok)
+		quoted := tok[len(tok)-1] == '"'
+		if !quoted && i < len(line) && isHCLIdentPart(line[i]) {
+			return false
+		}
+		prevQuoted = quoted
+	}
+	i, _ = skipHCLInlineWSAndComments(line, i)
+	if i >= len(line) || line[i] != '{' {
+		return false
+	}
+	return isHCLTrailingWSOrComment(line[i+1:])
+}
+
 func terraformBlockBounds(text, header string) (blockStart, bodyStart, bodyEnd, blockEnd int, ok bool) {
-	openLine := header + " {"
 	var heredocMarker string
 	inBlockComment := false
 	pos := 0
@@ -92,12 +310,12 @@ func terraformBlockBounds(text, header string) (blockStart, bodyStart, bodyEnd, 
 
 		if !inBlockComment {
 			if !ok {
-				if line == openLine {
+				if isTerraformBlockOpenLine(line, header) {
 					blockStart = pos
 					bodyStart = min(nextPos, len(text))
 					ok = true
 				}
-			} else if line == "}" || (len(line) > 1 && line[0] == '}' && (line[1] == ' ' || line[1] == '\t' || line[1] == '#')) {
+			} else if len(line) > 0 && line[0] == '}' && isHCLTrailingWSOrComment(line[1:]) {
 				bodyEnd = pos
 				if bodyEnd > bodyStart && text[bodyEnd-1] == '\n' {
 					bodyEnd--
@@ -111,7 +329,7 @@ func terraformBlockBounds(text, header string) (blockStart, bodyStart, bodyEnd, 
 
 		var marker string
 		var startsHeredoc bool
-		inBlockComment, marker, startsHeredoc = scanTerraformHCLLine(line, inBlockComment)
+		_, inBlockComment, marker, _, startsHeredoc = scanTerraformHCLLine(line, inBlockComment)
 		if startsHeredoc {
 			heredocMarker = marker
 		}
@@ -120,20 +338,23 @@ func terraformBlockBounds(text, header string) (blockStart, bodyStart, bodyEnd, 
 	return 0, 0, 0, 0, false
 }
 
-func scanTerraformHCLLine(line string, inBlockComment bool) (nextBlockComment bool, heredocMarker string, hasHeredoc bool) {
-	var code strings.Builder
+func scanTerraformHCLLine(line string, inBlockComment bool) (code string, nextBlockComment bool, heredocMarker string, heredocCodeIdx int, hasHeredoc bool) {
+	var buf strings.Builder
 	inString := false
 	escaped := false
+	lastHeredocIdx := -1
 	for i := 0; i < len(line); i++ {
 		ch := line[i]
 		if inBlockComment {
 			if ch == '*' && i+1 < len(line) && line[i+1] == '/' {
 				inBlockComment = false
+				buf.WriteByte(' ')
 				i++
 			}
 			continue
 		}
 		if inString {
+			buf.WriteByte(ch)
 			if escaped {
 				escaped = false
 				continue
@@ -149,6 +370,7 @@ func scanTerraformHCLLine(line string, inBlockComment bool) (nextBlockComment bo
 		}
 		if ch == '"' {
 			inString = true
+			buf.WriteByte(ch)
 			continue
 		}
 		if ch == '#' || (ch == '/' && i+1 < len(line) && line[i+1] == '/') {
@@ -159,32 +381,124 @@ func scanTerraformHCLLine(line string, inBlockComment bool) (nextBlockComment bo
 			i++
 			continue
 		}
-		code.WriteByte(ch)
-	}
-	if inBlockComment {
-		return true, "", false
-	}
-	trimmed := strings.TrimRight(code.String(), " \t")
-	idx := strings.LastIndex(trimmed, "<<")
-	if idx < 0 {
-		return false, "", false
-	}
-	if idx > 0 && !strings.ContainsRune(" \t=([,{:>", rune(trimmed[idx-1])) {
-		return false, "", false
-	}
-	rest := strings.TrimPrefix(trimmed[idx+2:], "-")
-	if rest == "" {
-		return false, "", false
-	}
-	for i := 0; i < len(rest); i++ {
-		c := rest[i]
-		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-		isDigit := c >= '0' && c <= '9'
-		if !isAlpha && (i == 0 || !isDigit) {
-			return false, "", false
+		if ch == '<' && i+1 < len(line) && line[i+1] == '<' {
+			lastHeredocIdx = buf.Len()
+			buf.WriteString("<<")
+			i++
+			continue
 		}
+		buf.WriteByte(ch)
 	}
-	return false, rest, true
+	codeStr := buf.String()
+	if inBlockComment {
+		return codeStr, true, "", -1, false
+	}
+	if lastHeredocIdx < 0 {
+		return codeStr, false, "", -1, false
+	}
+	trimmed := strings.TrimRight(codeStr, " \t")
+	if lastHeredocIdx >= len(trimmed) {
+		return codeStr, false, "", -1, false
+	}
+	if lastHeredocIdx > 0 && !strings.ContainsRune(" \t=([,{:>", rune(trimmed[lastHeredocIdx-1])) {
+		return codeStr, false, "", -1, false
+	}
+	rest := strings.TrimPrefix(trimmed[lastHeredocIdx+2:], "-")
+	if !isValidHCLIdentifier(rest) {
+		return codeStr, false, "", -1, false
+	}
+	return codeStr, false, rest, lastHeredocIdx, true
+}
+
+// TerraformHeredocAttributeSpan returns the byte span [start, end) of the body
+// of the first active (non-comment) heredoc attribute assignment `name = <<...`
+// inside a Terraform block body. Comments (#, //, /* ... */) and unrelated
+// heredocs are skipped so a commented-out or decoy assignment cannot shadow the
+// active one.
+func TerraformHeredocAttributeSpan(body, name string) (start, end int, ok bool) {
+	var skipHeredocMarker string
+	var captureMarker string
+	captureStart := -1
+	inBlockComment := false
+	pos := 0
+	for pos <= len(body) {
+		lineEnd := strings.IndexByte(body[pos:], '\n')
+		var rawLine string
+		var nextPos int
+		if lineEnd < 0 {
+			rawLine = body[pos:]
+			nextPos = len(body) + 1
+		} else {
+			rawLine = body[pos : pos+lineEnd]
+			nextPos = pos + lineEnd + 1
+		}
+		line := strings.TrimSuffix(rawLine, "\r")
+
+		if captureMarker != "" {
+			if strings.TrimLeft(line, " \t") == captureMarker {
+				end = pos
+				if end > captureStart && body[end-1] == '\n' {
+					end--
+					if end > captureStart && body[end-1] == '\r' {
+						end--
+					}
+				}
+				return captureStart, end, true
+			}
+			pos = nextPos
+			continue
+		}
+
+		if skipHeredocMarker != "" {
+			if strings.TrimLeft(line, " \t") == skipHeredocMarker {
+				skipHeredocMarker = ""
+			}
+			pos = nextPos
+			continue
+		}
+
+		var code string
+		var marker string
+		var heredocIdx int
+		var startsHeredoc bool
+		code, inBlockComment, marker, heredocIdx, startsHeredoc = scanTerraformHCLLine(line, inBlockComment)
+		if startsHeredoc {
+			lhs := strings.TrimSpace(code[:heredocIdx])
+			if strings.HasSuffix(lhs, "=") && strings.TrimSpace(lhs[:len(lhs)-1]) == name {
+				captureMarker = marker
+				captureStart = min(nextPos, len(body))
+			} else {
+				skipHeredocMarker = marker
+			}
+		}
+		pos = nextPos
+	}
+	return 0, 0, false
+}
+
+// TerraformHeredocAttribute returns the body of the first active (non-comment)
+// heredoc attribute assignment `name = <<...` inside a Terraform block body.
+func TerraformHeredocAttribute(body, name string) (string, bool) {
+	start, end, ok := TerraformHeredocAttributeSpan(body, name)
+	if !ok {
+		return "", false
+	}
+	return body[start:end], true
+}
+
+// TerraformBlockHeredocSpan returns the byte span [start, end) within text of
+// the first active (non-comment) heredoc attribute `name` inside the top-level
+// Terraform block opened by header.
+func TerraformBlockHeredocSpan(text, header, name string) (start, end int, ok bool) {
+	_, bodyStart, bodyEnd, _, ok := terraformBlockBounds(text, header)
+	if !ok {
+		return 0, 0, false
+	}
+	relStart, relEnd, ok := TerraformHeredocAttributeSpan(text[bodyStart:bodyEnd], name)
+	if !ok {
+		return 0, 0, false
+	}
+	return bodyStart + relStart, bodyStart + relEnd, true
 }
 
 // TerraformAttribute returns the expression of the attribute name set in a

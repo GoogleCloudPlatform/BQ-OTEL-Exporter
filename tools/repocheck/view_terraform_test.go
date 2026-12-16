@@ -24,7 +24,6 @@ var terraformTVFRefs = map[string][]string{
 func terraformBoundedWindowTVFProblems(tf string) []string {
 	wantQueries := schema.CompanionTVFQueries(tfTestProject, tfTestDataset, tfTestSpans, tfTestLogs)
 	argRe := regexp.MustCompile(`(?s)arguments\s*\{\s*name\s*=\s*"([^"]+)"\s*data_type\s*=\s*jsonencode\(\{\s*typeKind\s*=\s*"([^"]+)"\s*\}\)\s*\}`)
-	bodyRe := regexp.MustCompile(`(?s)definition_body\s*=\s*<<-?EOT\n(.*?)\n\s*EOT`)
 
 	var problems []string
 	for tvfName, wantQuery := range wantQueries {
@@ -57,17 +56,17 @@ func terraformBoundedWindowTVFProblems(tf string) []string {
 			problems = append(problems, fmt.Sprintf("Terraform routine %s arguments = %v, want [(start_ts TIMESTAMP), (end_ts TIMESTAMP)]", tvfName, args))
 		}
 
-		m := bodyRe.FindStringSubmatch(block)
-		if m == nil {
+		rawBody, ok := testsupport.TerraformHeredocAttribute(block, "definition_body")
+		if !ok {
 			problems = append(problems, fmt.Sprintf("deploy/terraform/main.tf routine %q missing definition_body heredoc", tvfName))
 			continue
 		}
-		tfQuery, problem := substituteTerraformQueryRefs("google_bigquery_routine."+tvfName, m[1], terraformTVFRefs[tvfName])
+		tfQuery, problem := substituteTerraformQueryRefs("google_bigquery_routine."+tvfName, rawBody, terraformTVFRefs[tvfName])
 		if problem != "" {
 			problems = append(problems, problem)
 			continue
 		}
-		gotTokens := strings.Fields(testsupport.StripSQLComments(tfQuery))
+		gotTokens := strings.Fields(tfQuery)
 		wantTokens := strings.Fields(testsupport.StripSQLComments(terraformExporterViewSubstitutions.Replace(wantQuery)))
 		if !slices.Equal(gotTokens, wantTokens) {
 			problems = append(problems, fmt.Sprintf("Terraform routine %s definition_body drifted from schema.CompanionTVFQueries:\ngot:\n%s\nwant:\n%s",
@@ -126,6 +125,95 @@ func TestTerraformBoundedWindowTVFsRejectRefBypasses(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("commented_definition_body_does_not_shadow_active_tvf", func(t *testing.T) {
+		header := `resource "google_bigquery_routine" "` + schema.GenAILogsTVFName + `"`
+		origStart, origEnd, ok := testsupport.TerraformBlockHeredocSpan(base, header, "definition_body")
+		if !ok {
+			t.Fatalf("missing active definition_body heredoc in %s", schema.GenAILogsTVFName)
+		}
+		origBody := base[origStart:origEnd]
+		wantRefSub := "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs_dedup.table_id}`"
+
+		for _, tc := range []struct {
+			name        string
+			commented   string
+			breakActive bool
+			wantSub     string
+		}{
+			{
+				name: "hash_commented_valid_body_does_not_mask_broken_active_body",
+				commented: "#   definition_body = <<-EOT\n# " +
+					strings.ReplaceAll(origBody, "\n", "\n# ") + "\n#   EOT\n  definition_body = <<-EOT",
+				breakActive: true,
+				wantSub:     wantRefSub,
+			},
+			{
+				name: "slash_commented_valid_body_does_not_mask_broken_active_body",
+				commented: "//   definition_body = <<-EOT\n// " +
+					strings.ReplaceAll(origBody, "\n", "\n// ") + "\n//   EOT\n  definition_body = <<-EOT",
+				breakActive: true,
+				wantSub:     wantRefSub,
+			},
+			{
+				name:        "block_commented_valid_body_does_not_mask_broken_active_body",
+				commented:   "/*\n  definition_body = <<-EOT\n" + origBody + "\n  EOT\n  */\n  definition_body = <<-EOT",
+				breakActive: true,
+				wantSub:     wantRefSub,
+			},
+			{
+				name:        "block_commented_broken_body_does_not_fail_valid_active_body",
+				commented:   "/*\n  definition_body = <<-EOT\n    SELECT 1\n  EOT\n  */\n  definition_body = <<-EOT",
+				breakActive: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tf := base
+				if tc.breakActive {
+					tf = testsupport.ReplaceTerraformBlock(tf, header, "${google_bigquery_table.otel_logs_dedup.table_id}", "otel_logs_dedup")
+				}
+				tf = testsupport.ReplaceTerraformBlock(tf, header, "  definition_body = <<-EOT", tc.commented)
+				if tf == base {
+					t.Fatalf("%s did not modify %s", tc.name, schema.GenAILogsTVFName)
+				}
+				got := terraformBoundedWindowTVFProblems(tf)
+				if tc.wantSub == "" {
+					if len(got) != 0 {
+						t.Fatalf("terraformBoundedWindowTVFProblems(%s) = %v, want empty", tc.name, got)
+					}
+				} else if !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, tc.wantSub) }) {
+					t.Fatalf("terraformBoundedWindowTVFProblems(%s) = %v, want substring %q", tc.name, got, tc.wantSub)
+				}
+			})
+		}
+	})
+
+	t.Run("tvf_block_header_comments_close_comments_and_hyphenated_heredoc", func(t *testing.T) {
+		header := `resource "google_bigquery_routine" "` + schema.GenAILogsTVFName + `"`
+		block := testsupport.TerraformBlock(base, header)
+		if block == "" {
+			t.Fatalf("missing %s block", header)
+		}
+		reformattedBlock := strings.Replace(block, "definition_body = <<-EOT", "definition_body = <<-SQL-BODY", 1)
+		reformattedBlock = strings.Replace(reformattedBlock, "    SELECT\n", "/*\n}\n*/\n    SELECT\n", 1)
+		reformattedBlock = strings.Replace(reformattedBlock, "\n  EOT", "\n  SQL-BODY", 1)
+		tf := strings.Replace(base, header+" {\n"+block+"\n}", header+"  { // routine header comment\n"+reformattedBlock+"\n}// end routine", 1)
+		if tf == base {
+			t.Fatal("failed to rewrite TVF block formatting")
+		}
+		if got := terraformBoundedWindowTVFProblems(tf); len(got) != 0 {
+			t.Fatalf("terraformBoundedWindowTVFProblems(reformatted) = %v, want empty", got)
+		}
+		// Ensure ref bypass is still caught under the reformatted header/heredoc/close.
+		drifted := testsupport.ReplaceTerraformBlock(tf, header, "${google_bigquery_table.otel_logs_dedup.table_id}", "otel_logs_dedup")
+		if drifted == tf {
+			t.Fatal("failed to mutate reformatted TVF block")
+		}
+		wantSub := "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs_dedup.table_id}`"
+		if got := terraformBoundedWindowTVFProblems(drifted); !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, wantSub) }) {
+			t.Fatalf("terraformBoundedWindowTVFProblems(reformatted+drifted) = %v, want substring %q", got, wantSub)
+		}
+	})
 }
 
 func TestTerraformOtelAlertsSchemaMatchesDDL(t *testing.T) {
