@@ -259,6 +259,15 @@ resource "google_storage_bucket_iam_member" "sneaky_soak_bucket" {
 			wantSub: "roles/iam.workloadIdentityUser",
 		},
 		{
+			name: "non_string_element_in_soak_event_name_list",
+			mutateTF: func(s string) string {
+				return testsupport.ReplaceTerraformBlock(s, `resource "google_iam_workload_identity_pool_provider" "github_soak"`,
+					`"attribute.event_name in [${join(", ", formatlist("%q", var.github_soak_allowed_events))}]",`,
+					`"attribute.event_name in [\"schedule\", \"workflow_dispatch\", attribute.actor]",`)
+			},
+			wantSub: "non-string element",
+		},
+		{
 			name: "extra_project_iam_role_for_soak",
 			mutateTF: func(s string) string {
 				return s + `
@@ -271,6 +280,113 @@ resource "google_project_iam_member" "github_soak_storage_admin" {
 `
 			},
 			wantSub: "github_soak_storage_admin",
+		},
+		{
+			name: "iam_policy_data_and_bucket_iam_policy_naming_soak",
+			mutateTF: func(s string) string {
+				return s + `
+data "google_iam_policy" "soak_bucket_policy" {
+  binding {
+    role    = "roles/storage.objectUser"
+    members = ["serviceAccount:${google_service_account.github_soak[0].email}"]
+  }
+}
+
+resource "google_storage_bucket_iam_policy" "ci_offload_override" {
+  bucket      = var.ci_offload_bucket
+  policy_data = data.google_iam_policy.soak_bucket_policy.policy_data
+}
+`
+			},
+			wantSub: "google_iam_policy.soak_bucket_policy",
+		},
+		{
+			name: "cross_file_locals_alias_in_main_tf",
+			otherTF: func(m map[string]string) map[string]string {
+				out := mapsCopy(m)
+				out["deploy/terraform/main.tf"] += `
+locals {
+  sneaky_soak_member = "serviceAccount:${google_service_account.github_soak[0].email}"
+}
+
+resource "google_storage_bucket_iam_member" "aliased_bucket" {
+  bucket = "some-bucket"
+  role   = "roles/storage.objectUser"
+  member = local.sneaky_soak_member
+}
+`
+				return out
+			},
+			wantSub: "deploy/terraform/main.tf",
+		},
+		{
+			name: "module_block_passing_soak_sa_email",
+			mutateTF: func(s string) string {
+				return s + `
+module "sneaky_bucket_grant" {
+  source = "./modules/bucket_iam"
+  member = "serviceAccount:${google_service_account.github_soak[0].email}"
+}
+`
+			},
+			wantSub: "module (sneaky_bucket_grant)",
+		},
+		{
+			name: "non_iam_bigquery_dataset_access_in_ci_wif",
+			mutateTF: func(s string) string {
+				return s + `
+resource "google_bigquery_dataset_access" "soak_dataset_writer" {
+  dataset_id    = "prod_dataset"
+  role          = "WRITER"
+  user_by_email = google_service_account.github_soak[0].email
+}
+`
+			},
+			wantSub: "google_bigquery_dataset_access.soak_dataset_writer",
+		},
+		{
+			name: "hardcoded_default_soak_sa_email_in_bucket_iam",
+			mutateTF: func(s string) string {
+				return s + `
+resource "google_storage_bucket_iam_member" "hardcoded_soak_sa" {
+  bucket = var.ci_offload_bucket
+  role   = "roles/storage.objectUser"
+  member = "serviceAccount:bq-otel-exporter-soak@my-project.iam.gserviceaccount.com"
+}
+`
+			},
+			wantSub: "google_storage_bucket_iam_member.hardcoded_soak_sa",
+		},
+		{
+			name: "soak_resource_gated_on_offload_bucket",
+			mutateTF: func(s string) string {
+				return testsupport.ReplaceTerraformBlock(s, `resource "google_service_account" "github_soak"`,
+					`count        = var.enable_github_soak_wif ? 1 : 0`,
+					`count        = var.enable_github_soak_wif && var.ci_offload_bucket != "" ? 1 : 0`)
+			},
+			wantSub: "[soak_only_no_bucket] google_service_account.github_soak",
+		},
+		{
+			name: "heredoc_with_unbalanced_braces_still_catches_subsequent_soak_resource",
+			otherTF: func(m map[string]string) map[string]string {
+				out := mapsCopy(m)
+				out["deploy/terraform/main.tf"] += `
+resource "google_bigquery_routine" "heredoc_brace_regression" {
+  definition_body = <<-EOT
+    SELECT '{' AS open_brace
+    }
+  EOT
+}
+
+resource "google_storage_bucket_iam_member" "after_heredoc_soak_grant" {
+  bucket = "some-bucket"
+  role   = "roles/storage.objectViewer"
+  member = "serviceAccount:${google_service_account.github_soak[0].email}"
+}
+`
+				return out
+			},
+			wantSub: "google_storage_bucket_iam_member.after_heredoc_soak_grant",
 		},
 		{
 			name: "pool_collision_precondition_negation_removed",
@@ -345,6 +461,38 @@ resource "google_project_iam_member" "github_soak_storage_admin" {
 			}
 		})
 	}
+}
+
+func TestTerraformWIFHCLScannerSkipsHeredocBraces(t *testing.T) {
+	baseTF := testsupport.ReadRepoText(t, "deploy/terraform/ci_wif.tf")
+	baseOtherTF := readOtherTerraformFiles(t, "deploy/terraform/ci_wif.tf")
+	baseSoakWF := testsupport.ReadRepoText(t, soakWorkflowRelPath)
+	baseCIWF := testsupport.ReadRepoText(t, ".github/workflows/live-integration.yml")
+
+	otherTF := mapsCopy(baseOtherTF)
+	otherTF["deploy/terraform/main.tf"] += `
+resource "google_bigquery_routine" "heredoc_with_braces" {
+  definition_body = <<-EOT
+    SELECT '{' AS open_brace
+    }
+  EOT
+  query_plain = <<SQL
+    SELECT '{' AS open_brace
+    }
+  SQL
+}
+`
+	if errs := checkTerraformWIFAlignment(baseTF, otherTF, baseSoakWF, baseCIWF); len(errs) > 0 {
+		t.Fatalf("expected heredoc braces in <<-EOT and <<SQL to parse cleanly, got %v", errs)
+	}
+}
+
+func mapsCopy(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 
 func readOtherTerraformFiles(t *testing.T, excludeRelPath string) map[string]string {
@@ -730,9 +878,16 @@ func checkTerraformWIFAlignment(tf string, otherTF map[string]string, soakWorkfl
 	errs = append(errs, checkProjectBigQueryMember(blocks, "github_soak_bigquery_user", "github_soak")...)
 	errs = append(errs, checkProjectBigQueryMember(blocks, "github_ci_bigquery_user", "github_ci")...)
 
-	// 5. Reject any bucket IAM binding referencing github_soak (regardless of resource label)
-	//    and reject any extra IAM resource targeting github_soak in ci_wif.tf or other *.tf files.
-	errs = append(errs, checkNoUnexpectedSoakGrants(blocks, "deploy/terraform/ci_wif.tf", true)...)
+	// 5. Strict positive allowlist for ALL soak references across ALL deploy/terraform/*.tf
+	//    block kinds (resource, data, locals, module, output, etc.).
+	var extraSoakTokens []string
+	if soakPoolDefault != "" && soakPoolDefault != ciPoolDefault && len(soakPoolDefault) >= 6 {
+		extraSoakTokens = append(extraSoakTokens, soakPoolDefault)
+	}
+	if soakSADefault != "" && soakSADefault != ciSADefault && len(soakSADefault) >= 6 {
+		extraSoakTokens = append(extraSoakTokens, soakSADefault)
+	}
+	errs = append(errs, checkNoUnexpectedSoakGrants(blocks, "deploy/terraform/ci_wif.tf", true, extraSoakTokens)...)
 	for relPath, raw := range otherTF {
 		otherClean := stripHCLComments(raw)
 		otherBlocks, parseErr := parseTopLevelHCLBlocks(otherClean)
@@ -740,7 +895,7 @@ func checkTerraformWIFAlignment(tf string, otherTF map[string]string, soakWorkfl
 			errs = append(errs, fmt.Sprintf("parsing %s: %v", relPath, parseErr))
 			continue
 		}
-		errs = append(errs, checkNoUnexpectedSoakGrants(otherBlocks, relPath, false)...)
+		errs = append(errs, checkNoUnexpectedSoakGrants(otherBlocks, relPath, false, extraSoakTokens)...)
 	}
 
 	// 6. 2x2 flag-gating matrix over neither / CI-only / Soak-only / both flags enabled,
@@ -903,43 +1058,88 @@ func checkProjectBigQueryMember(blocks []tfBlock, bindingName, targetPrefix stri
 	return errs
 }
 
-func isTerraformIAMResource(resType string) bool {
-	return strings.HasSuffix(resType, "_iam_member") ||
-		strings.HasSuffix(resType, "_iam_binding") ||
-		strings.HasSuffix(resType, "_iam_policy")
+func soakTokens(extra []string) []string {
+	tokens := []string{
+		"github_soak",
+		"ci_soak_",
+		"bq-otel-exporter-soak",
+	}
+	for _, tok := range extra {
+		if tok != "" && !slices.Contains(tokens, tok) {
+			tokens = append(tokens, tok)
+		}
+	}
+	return tokens
 }
 
-func checkNoUnexpectedSoakGrants(blocks []tfBlock, filePath string, isCIWIFFIle bool) []string {
+func blockContainsSoakToken(blk tfBlock, tokens []string) (string, bool) {
+	fields := []string{blk.kind, blk.resType, blk.resName, blk.body}
+	for _, tok := range tokens {
+		for _, field := range fields {
+			if strings.Contains(field, tok) {
+				return tok, true
+			}
+		}
+	}
+	return "", false
+}
+
+func formatBlockLabel(blk tfBlock) string {
+	switch {
+	case blk.resType != "" && blk.resName != "":
+		return fmt.Sprintf("%s (%s.%s)", blk.kind, blk.resType, blk.resName)
+	case blk.resType != "":
+		return fmt.Sprintf("%s (%s)", blk.kind, blk.resType)
+	default:
+		return blk.kind
+	}
+}
+
+func isAllowedCIWIFSoakBlock(blk tfBlock) bool {
+	switch blk.kind {
+	case "variable":
+		return true
+	case "resource":
+		switch blk.resType + "." + blk.resName {
+		case "google_iam_workload_identity_pool.github_soak",
+			"google_iam_workload_identity_pool_provider.github_soak",
+			"google_service_account.github_soak",
+			"google_service_account_iam_member.github_soak_wif_user",
+			"google_project_iam_member.github_soak_bigquery_user":
+			return true
+		default:
+			return false
+		}
+	case "output":
+		return blk.resType == "ci_soak_workload_identity_provider" ||
+			blk.resType == "ci_soak_service_account_email"
+	default:
+		return false
+	}
+}
+
+func checkNoUnexpectedSoakGrants(blocks []tfBlock, filePath string, isCIWIFFile bool, extraSoakTokens []string) []string {
+	tokens := soakTokens(extraSoakTokens)
 	var errs []string
 	for _, blk := range blocks {
-		if blk.kind == "locals" && isCIWIFFIle {
+		if isCIWIFFile && blk.kind == "locals" {
 			errs = append(errs, fmt.Sprintf("%s must not define locals blocks that could alias soak IAM bindings", filePath))
 			continue
 		}
-		if blk.kind != "resource" {
+		tok, hasSoak := blockContainsSoakToken(blk, tokens)
+		if !hasSoak {
 			continue
 		}
-		if strings.HasPrefix(blk.resType, "google_storage_bucket_iam_") {
-			if strings.Contains(blk.body, "github_soak") || strings.Contains(blk.body, "ci_soak_") {
-				errs = append(errs, fmt.Sprintf("%s %s.%s must not grant GCS bucket IAM access to github_soak", filePath, blk.resType, blk.resName))
-			}
+		if !isCIWIFFile {
+			errs = append(errs, fmt.Sprintf("%s unexpected %s referencing soak token %q", filePath, formatBlockLabel(blk), tok))
+			continue
 		}
-		if isTerraformIAMResource(blk.resType) {
-			if strings.Contains(blk.body, "github_soak") || strings.Contains(blk.body, "ci_soak_") {
-				allowed := isCIWIFFIle &&
-					((blk.resType == "google_service_account_iam_member" && blk.resName == "github_soak_wif_user") ||
-						(blk.resType == "google_project_iam_member" && blk.resName == "github_soak_bigquery_user"))
-				if !allowed {
-					errs = append(errs, fmt.Sprintf("%s unexpected IAM resource %s.%s targeting github_soak", filePath, blk.resType, blk.resName))
-				}
-			}
-		}
-		if !isCIWIFFIle && (strings.Contains(blk.body, "github_soak") || strings.Contains(blk.body, "ci_soak_")) {
-			errs = append(errs, fmt.Sprintf("%s unexpected resource %s.%s referencing github_soak", filePath, blk.resType, blk.resName))
+		if !isAllowedCIWIFSoakBlock(blk) {
+			errs = append(errs, fmt.Sprintf("%s unexpected %s referencing soak token %q", filePath, formatBlockLabel(blk), tok))
 		}
 	}
 
-	if isCIWIFFIle {
+	if isCIWIFFile {
 		offloadBlk, ok := findTFBlock(blocks, "resource", "google_storage_bucket_iam_member", "github_ci_offload_object_user")
 		if !ok {
 			errs = append(errs, "ci_wif.tf missing resource google_storage_bucket_iam_member.github_ci_offload_object_user")
@@ -1079,7 +1279,8 @@ func checkFlagGatingMatrix(blocks []tfBlock) []string {
 		{"neither", false, false, false},
 		{"ci_only_no_bucket", true, false, false},
 		{"ci_only_with_bucket", true, false, true},
-		{"soak_only", false, true, true},
+		{"soak_only_no_bucket", false, true, false},
+		{"soak_only_with_bucket", false, true, true},
 		{"both", true, true, true},
 	} {
 		bucket := ""
@@ -1228,26 +1429,9 @@ func stripHCLComments(src string) string {
 			continue
 		}
 		if ch == '<' && i+1 < len(src) && src[i+1] == '<' {
-			if marker, endLine, ok := matchHeredocOpener(src, i); ok {
-				out.WriteString(src[i:endLine])
-				i = endLine
-				for i < len(src) {
-					nextNL := strings.IndexByte(src[i:], '\n')
-					var line string
-					if nextNL < 0 {
-						line = src[i:]
-						out.WriteString(line)
-						i = len(src)
-					} else {
-						line = src[i : i+nextNL+1]
-						out.WriteString(line)
-						i += nextNL + 1
-					}
-					trimmed := strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
-					if strings.TrimLeft(trimmed, " \t") == marker {
-						break
-					}
-				}
+			if endIdx, _, ok := skipHeredoc(src, i); ok {
+				out.WriteString(src[i:endIdx])
+				i = endIdx
 				continue
 			}
 		}
@@ -1275,7 +1459,7 @@ func stripHCLComments(src string) string {
 }
 
 func matchHeredocOpener(src string, idx int) (marker string, afterNewline int, ok bool) {
-	if idx+2 >= len(src) {
+	if idx+2 >= len(src) || src[idx] != '<' || src[idx+1] != '<' {
 		return "", 0, false
 	}
 	p := idx + 2
@@ -1303,6 +1487,31 @@ func matchHeredocOpener(src string, idx int) (marker string, afterNewline int, o
 		return "", 0, false
 	}
 	return marker, p + 1, true
+}
+
+func skipHeredoc(src string, idx int) (endIdx int, closed, ok bool) {
+	marker, i, ok := matchHeredocOpener(src, idx)
+	if !ok {
+		return idx, false, false
+	}
+	for i < len(src) {
+		nextNL := strings.IndexByte(src[i:], '\n')
+		var line string
+		if nextNL < 0 {
+			line = src[i:]
+			i = len(src)
+		} else {
+			line = src[i : i+nextNL+1]
+			i += nextNL + 1
+		}
+		// HCL2 permits leading horizontal whitespace on the closing delimiter
+		// for both <<MARKER and <<-MARKER (the hyphen only strips body indent).
+		trimmed := strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+		if strings.TrimLeft(trimmed, " \t") == marker {
+			return i, true, true
+		}
+	}
+	return len(src), false, true
 }
 
 type tfBlock struct {
@@ -1477,6 +1686,15 @@ func findNextBraceAtZero(s string, start int) int {
 			i = nextIdx
 			continue
 		}
+		if s[i] == '<' && i+1 < len(s) && s[i+1] == '<' {
+			if endIdx, closed, ok := skipHeredoc(s, i); ok {
+				if !closed {
+					return -1
+				}
+				i = endIdx
+				continue
+			}
+		}
 		if s[i] == '{' {
 			return i
 		}
@@ -1499,6 +1717,15 @@ func findMatchingDelimiter(s string, openIdx int, openCh, closeCh byte) (int, er
 			}
 			i = nextIdx
 			continue
+		}
+		if s[i] == '<' && i+1 < len(s) && s[i+1] == '<' {
+			if endIdx, closed, ok := skipHeredoc(s, i); ok {
+				if !closed {
+					return -1, fmt.Errorf("unterminated heredoc")
+				}
+				i = endIdx
+				continue
+			}
 		}
 		switch s[i] {
 		case openCh:
@@ -1526,6 +1753,18 @@ func findHCLExprEnd(s string, start int) (int, error) {
 			}
 			i = nextIdx
 			continue
+		}
+		if ch == '<' && i+1 < len(s) && s[i+1] == '<' {
+			if endIdx, closed, ok := skipHeredoc(s, i); ok {
+				if !closed {
+					return -1, fmt.Errorf("unterminated heredoc")
+				}
+				if depth == 0 {
+					return endIdx, nil
+				}
+				i = endIdx
+				continue
+			}
 		}
 		switch ch {
 		case '(', '[', '{':
@@ -2438,11 +2677,12 @@ func verifyCELConjunctionStructure(root *celNode, cfgRepo, cfgRepoID, cfgOwnerID
 			}
 		case celIn:
 			if c.left.kind == celIdent && c.left.s == "attribute.event_name" && c.right.kind == celListLit {
-				var gotEvents []string
+				gotEvents := make([]string, 0, len(c.right.list))
 				for _, item := range c.right.list {
-					if item.kind == celStrLit {
-						gotEvents = append(gotEvents, item.s)
+					if item.kind != celStrLit {
+						return fmt.Errorf("attribute.event_name in [...] contains non-string element (kind=%d)", item.kind)
 					}
+					gotEvents = append(gotEvents, item.s)
 				}
 				if slices.Equal(gotEvents, allowedEvents) {
 					seenEventIn = true
