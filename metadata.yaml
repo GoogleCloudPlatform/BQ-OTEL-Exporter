@@ -144,7 +144,8 @@ telemetry:
       enabled: true
       stability: development
       description: >-
-        Payload offload attempts to external object storage that failed, by error class.
+        Payload offload attempts to external object storage that failed, by
+        signal and error class.
       unit: "{error}"
       sum:
         value_type: int
@@ -189,7 +190,8 @@ telemetry:
       enabled: true
       stability: development
       description: >-
-        Rows acknowledged by the BigQuery quarantine table stream, by reason.
+        Rows acknowledged by the BigQuery quarantine table stream, by signal and
+        reason.
       unit: "{row}"
       sum:
         value_type: int
@@ -213,11 +215,11 @@ telemetry:
       enabled: true
       stability: development
       description: >-
-        Rows permanently rejected and dropped from the signal tables, by
-        reason. Counted whether or not quarantine is enabled. With quarantine
-        disabled, the default, this counter is the only record that the data
-        existed; with quarantine.enabled the rejected record is also written
-        to the otel_quarantine table.
+        Rows permanently rejected and dropped from the signal tables, by signal
+        and reason. Counted whether or not quarantine is enabled. With
+        quarantine disabled, the default, this counter is the only record that
+        the data existed; with quarantine.enabled the rejected record is also
+        written to the otel_quarantine table.
       unit: "{row}"
       sum:
         value_type: int
@@ -227,7 +229,7 @@ telemetry:
     exporter_bigquery_retries:
       enabled: true
       stability: development
-      description: Retryable append failures, by error class.
+      description: Retryable append failures, by signal and error class.
       unit: "{failure}"
       sum:
         value_type: int

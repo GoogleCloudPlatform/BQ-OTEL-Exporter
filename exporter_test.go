@@ -28,6 +28,7 @@ import (
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/configopaque"
 	"go.opentelemetry.io/collector/config/configoptional"
+	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
@@ -4499,6 +4500,10 @@ func (r *recordingFakeAdmin) UpdateTable(ctx context.Context, id string, md bq.T
 	return r.inner.UpdateTable(ctx, id, md, etag)
 }
 
+func (r *recordingFakeAdmin) RoutineMetadata(ctx context.Context, id string) (*bq.RoutineMetadata, error) {
+	return r.inner.RoutineMetadata(ctx, id)
+}
+
 func (r *recordingFakeAdmin) RunDDL(ctx context.Context, sql string) error {
 	return r.inner.RunDDL(ctx, sql)
 }
@@ -4890,13 +4895,17 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = me.shutdown(ctx) })
 
-	// Traces: 1 valid span + 1 over-limit span routed to quarantine.
+	// Traces: 1 valid span + 1 over-limit span routed to quarantine, plus an
+	// extra valid-only batch so primary and quarantine append counts differ.
 	td := newTestTraces(2)
 	badSpan := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(1)
 	badSpan.Attributes().PutStr("k1", "v1")
 	badSpan.Attributes().PutStr("k2", "v2")
 	if err := te.pushTraceData(ctx, td); err != nil {
 		t.Fatalf("pushTraceData: %v", err)
+	}
+	if err := te.pushTraceData(ctx, newTestTraces(1)); err != nil {
+		t.Fatalf("pushTraceData extra valid-only: %v", err)
 	}
 
 	// Logs: 1 valid log + 1 over-limit log routed to quarantine.
@@ -4960,6 +4969,7 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 	}
 	seenSignals := map[string]map[string]bool{}
 	seenSigRoles := map[string]map[sigRole]bool{}
+	waitCounts := map[sigRole]uint64{}
 
 	checkAttrs := func(name string, attrs attribute.Set) {
 		sig, ok := attrs.Value(metadata.AttrSignal)
@@ -4997,6 +5007,13 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 			case metricdata.Histogram[float64]:
 				for _, dp := range d.DataPoints {
 					checkAttrs(m.Name, dp.Attributes)
+					if m.Name == "otelcol_exporter_bigquery_append_result_wait" {
+						sig, okSig := dp.Attributes.Value(metadata.AttrSignal)
+						role, okRole := dp.Attributes.Value(metadata.AttrStreamRole)
+						if okSig && okRole {
+							waitCounts[sigRole{signal: sig.AsString(), role: role.AsString()}] += dp.Count
+						}
+					}
 				}
 			case metricdata.Gauge[int64]:
 				for _, dp := range d.DataPoints {
@@ -5006,6 +5023,8 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 				for _, dp := range d.DataPoints {
 					checkAttrs(m.Name, dp.Attributes)
 				}
+			default:
+				t.Errorf("metric %s has unhandled metricdata type %T", m.Name, m.Data)
 			}
 		}
 	}
@@ -5034,6 +5053,21 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 						lifecycleMetric, metadata.AttrSignal, sig, metadata.AttrStreamRole, role, seenSigRoles[lifecycleMetric])
 				}
 			}
+		}
+	}
+
+	wantWaitCounts := map[sigRole]uint64{
+		{signal: schema.SignalSpans, role: metadata.StreamRolePrimary}:      2,
+		{signal: schema.SignalSpans, role: metadata.StreamRoleQuarantine}:   1,
+		{signal: schema.SignalLogs, role: metadata.StreamRolePrimary}:       1,
+		{signal: schema.SignalLogs, role: metadata.StreamRoleQuarantine}:    1,
+		{signal: schema.SignalMetrics, role: metadata.StreamRolePrimary}:    1,
+		{signal: schema.SignalMetrics, role: metadata.StreamRoleQuarantine}: 1,
+	}
+	for sr, want := range wantWaitCounts {
+		if got := waitCounts[sr]; got != want {
+			t.Errorf("otelcol_exporter_bigquery_append_result_wait count for {%s=%q, %s=%q} = %d, want %d",
+				metadata.AttrSignal, sr.signal, metadata.AttrStreamRole, sr.role, got, want)
 		}
 	}
 }
@@ -6347,7 +6381,8 @@ func TestLogsExporterStartupWarnsOnRedactedFallbackIdentityAttrs(t *testing.T) {
 			t.Fatalf("unexpected explicit_attribute on unset config: %+v", ctxMap)
 		}
 		if !strings.Contains(warns[0].Message, "while logs.log_name_attribute is unset") ||
-			!strings.Contains(warns[0].Message, "populated on every record") {
+			!strings.Contains(warns[0].Message, "may use a masked fallback for log_name") ||
+			!strings.Contains(warns[0].Message, "with a non-empty string on every record") {
 			t.Fatalf("unexpected unset warning wording: %q", warns[0].Message)
 		}
 		if gotAttrs, ok := ctxMap["matched_attributes"].([]any); !ok || len(gotAttrs) != 1 || gotAttrs[0] != "log.iostream" {
@@ -6455,8 +6490,8 @@ func TestLogsExporterStartupWarnsOnRedactedFallbackIdentityAttrs(t *testing.T) {
 		if !ok {
 			t.Fatalf("missing insert_id warning: %+v", warns)
 		}
-		if !strings.Contains(insertWarn.Message, `records that omit logs.insert_id_attribute ("custom.insert_id") will fall back`) ||
-			!strings.Contains(insertWarn.Message, "ensure every record carries logs.insert_id_attribute") ||
+		if !strings.Contains(insertWarn.Message, `records without a non-empty string in logs.insert_id_attribute ("custom.insert_id") may use a masked fallback for insert_id`) ||
+			!strings.Contains(insertWarn.Message, "ensure every record sets logs.insert_id_attribute to a non-empty string") ||
 			strings.Contains(insertWarn.Message, "is unset") {
 			t.Fatalf("unexpected insert_id explicit warning wording: %q", insertWarn.Message)
 		}
@@ -6470,8 +6505,8 @@ func TestLogsExporterStartupWarnsOnRedactedFallbackIdentityAttrs(t *testing.T) {
 		if !ok {
 			t.Fatalf("missing log_name warning: %+v", warns)
 		}
-		if !strings.Contains(logNameWarn.Message, `records that omit logs.log_name_attribute ("custom.log_name") will fall back`) ||
-			!strings.Contains(logNameWarn.Message, "ensure every record carries logs.log_name_attribute") ||
+		if !strings.Contains(logNameWarn.Message, `records without a non-empty string in logs.log_name_attribute ("custom.log_name") may use a masked fallback for log_name`) ||
+			!strings.Contains(logNameWarn.Message, "ensure every record sets logs.log_name_attribute to a non-empty string") ||
 			strings.Contains(logNameWarn.Message, "is unset") {
 			t.Fatalf("unexpected log_name explicit warning wording: %q", logNameWarn.Message)
 		}
@@ -6514,6 +6549,201 @@ func TestLogsExporterStartupWarnsOnRedactedFallbackIdentityAttrs(t *testing.T) {
 		}
 		if warns := logs.FilterLevelExact(zap.WarnLevel).All(); len(warns) != 1 {
 			t.Fatalf("warnings = %d, want 1 across shared config (%+v)", len(warns), warns)
+		}
+	})
+
+	t.Run("shallow copies warn again for distinct column, matched keys, or explicit attribute", func(t *testing.T) {
+		set, logs := newSet()
+		base := validConfig()
+		base.Redaction.Enabled = true
+
+		// Dataset A blocks a log_name fallback key.
+		cfgA := *base
+		cfgA.Dataset = "dataset_a"
+		cfgA.Redaction.BlockedKeys = []string{"log.iostream"}
+		if _, err := newLogsExporter(set, &cfgA); err != nil {
+			t.Fatalf("cfgA newLogsExporter(): %v", err)
+		}
+		if got := logs.FilterLevelExact(zap.WarnLevel).Len(); got != 1 {
+			t.Fatalf("after cfgA: warnings = %d, want 1", got)
+		}
+
+		// Dataset B (shallow copy sharing redactionFallbackWarn) blocks an insert_id fallback key.
+		cfgB := *base
+		cfgB.Dataset = "dataset_b"
+		cfgB.Redaction.BlockedKeys = []string{"gcp.insert.id"}
+		if _, err := newLogsExporter(set, &cfgB); err != nil {
+			t.Fatalf("cfgB newLogsExporter(): %v", err)
+		}
+		if got := logs.FilterLevelExact(zap.WarnLevel).Len(); got != 2 {
+			t.Fatalf("after cfgB (different column): warnings = %d, want 2", got)
+		}
+
+		// A copy combining already-seen collisions stays quiet.
+		cfgDup := *base
+		cfgDup.Redaction.BlockedKeys = []string{"log.iostream", "gcp.insert.id"}
+		if _, err := newLogsExporter(set, &cfgDup); err != nil {
+			t.Fatalf("cfgDup newLogsExporter(): %v", err)
+		}
+		if got := logs.FilterLevelExact(zap.WarnLevel).Len(); got != 2 {
+			t.Fatalf("after cfgDup (identical collisions): warnings = %d, want 2", got)
+		}
+
+		// Same column with different matched fallback keys warns only for the new key set.
+		cfgNewKey := *base
+		cfgNewKey.Redaction.BlockedKeys = []string{"log.iostream", "log.record.uid"}
+		if _, err := newLogsExporter(set, &cfgNewKey); err != nil {
+			t.Fatalf("cfgNewKey newLogsExporter(): %v", err)
+		}
+		if got := logs.FilterLevelExact(zap.WarnLevel).Len(); got != 3 {
+			t.Fatalf("after cfgNewKey (different matched key): warnings = %d, want 3", got)
+		}
+		last := logs.FilterLevelExact(zap.WarnLevel).All()[2]
+		if last.ContextMap()["column"] != "insert_id" {
+			t.Fatalf("cfgNewKey warning column = %v, want insert_id", last.ContextMap()["column"])
+		}
+		if gotAttrs, ok := last.ContextMap()["matched_attributes"].([]any); !ok || len(gotAttrs) != 1 || gotAttrs[0] != "log.record.uid" {
+			t.Fatalf("cfgNewKey matched_attributes = %#v, want [log.record.uid]", last.ContextMap()["matched_attributes"])
+		}
+
+		// Superset matched-key set for insert_id and new log_name key both warn.
+		cfgGlob := *base
+		cfgGlob.Redaction.BlockedKeys = []string{"gcp.*"}
+		if _, err := newLogsExporter(set, &cfgGlob); err != nil {
+			t.Fatalf("cfgGlob newLogsExporter(): %v", err)
+		}
+		if got := logs.FilterLevelExact(zap.WarnLevel).Len(); got != 5 {
+			t.Fatalf("after cfgGlob (new matched key sets): warnings = %d, want 5", got)
+		}
+
+		// Same column and matched key with an explicit attribute warns once per distinct explicit attribute.
+		cfgExplicitA := *base
+		cfgExplicitA.Redaction.BlockedKeys = []string{"gcp.insert.id"}
+		cfgExplicitA.Logs.InsertIDAttribute = "custom.insert_id"
+		if _, err := newLogsExporter(set, &cfgExplicitA); err != nil {
+			t.Fatalf("cfgExplicitA newLogsExporter(): %v", err)
+		}
+		if got := logs.FilterLevelExact(zap.WarnLevel).Len(); got != 6 {
+			t.Fatalf("after cfgExplicitA: warnings = %d, want 6", got)
+		}
+
+		cfgExplicitB := *base
+		cfgExplicitB.Redaction.BlockedKeys = []string{"gcp.insert.id"}
+		cfgExplicitB.Logs.InsertIDAttribute = "other.insert_id"
+		if _, err := newLogsExporter(set, &cfgExplicitB); err != nil {
+			t.Fatalf("cfgExplicitB newLogsExporter(): %v", err)
+		}
+		if got := logs.FilterLevelExact(zap.WarnLevel).Len(); got != 7 {
+			t.Fatalf("after cfgExplicitB (different explicit attribute): warnings = %d, want 7", got)
+		}
+
+		// Repeating an identical explicit-attribute copy stays quiet.
+		cfgExplicitADup := cfgExplicitA
+		if _, err := newLogsExporter(set, &cfgExplicitADup); err != nil {
+			t.Fatalf("cfgExplicitADup newLogsExporter(): %v", err)
+		}
+		if got := logs.FilterLevelExact(zap.WarnLevel).Len(); got != 7 {
+			t.Fatalf("after cfgExplicitADup: warnings = %d, want 7", got)
+		}
+	})
+
+	t.Run("concurrent logs exporters sharing config warn once per distinct collision", func(t *testing.T) {
+		set, logs := newSet()
+		cfg := validConfig()
+		cfg.Redaction.Enabled = true
+		cfg.Redaction.BlockedKeys = []string{"log.iostream", "gcp.insert.id"}
+
+		const workers = 8
+		var wg sync.WaitGroup
+		errs := make(chan error, workers)
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				c := *cfg
+				if _, err := newLogsExporter(set, &c); err != nil {
+					errs <- err
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("concurrent newLogsExporter(): %v", err)
+		}
+		if warns := logs.FilterLevelExact(zap.WarnLevel).All(); len(warns) != 2 {
+			t.Fatalf("concurrent warnings = %d, want 2 (%+v)", len(warns), warns)
+		}
+	})
+
+	t.Run("direct Config literal with nil dedupe state warns on every construction", func(t *testing.T) {
+		set, logs := newSet()
+		def := validConfig()
+		literalCfg := &Config{
+			TimeoutSettings: def.TimeoutSettings,
+			QueueSettings:   def.QueueSettings,
+			BackOffConfig:   def.BackOffConfig,
+			Project:         def.Project,
+			Dataset:         def.Dataset,
+			Traces:          def.Traces,
+			Logs:            def.Logs,
+			Metrics:         def.Metrics,
+			Write:           def.Write,
+			Limits:          def.Limits,
+			Quarantine:      def.Quarantine,
+			Offload:         def.Offload,
+			Redaction: RedactionConfig{
+				Enabled:     true,
+				BlockedKeys: []string{"log.iostream"},
+			},
+		}
+		if literalCfg.redactionFallbackWarn != nil {
+			t.Fatalf("expected nil redactionFallbackWarn on direct Config literal")
+		}
+		if err := literalCfg.Validate(); err != nil {
+			t.Fatalf("Validate(): %v", err)
+		}
+		if _, err := newLogsExporter(set, literalCfg); err != nil {
+			t.Fatalf("first newLogsExporter(): %v", err)
+		}
+		if _, err := newLogsExporter(set, literalCfg); err != nil {
+			t.Fatalf("second newLogsExporter(): %v", err)
+		}
+		if warns := logs.FilterLevelExact(zap.WarnLevel).All(); len(warns) != 2 {
+			t.Fatalf("direct literal warnings = %d, want 2 (%+v)", len(warns), warns)
+		}
+	})
+
+	t.Run("Unmarshal allocates fresh warning deduplication state", func(t *testing.T) {
+		set, logs := newSet()
+		cfg := validConfig()
+		cfg.Redaction.Enabled = true
+		cfg.Redaction.BlockedKeys = []string{"log.iostream"}
+		if _, err := newLogsExporter(set, cfg); err != nil {
+			t.Fatalf("initial newLogsExporter(): %v", err)
+		}
+		if got := logs.FilterLevelExact(zap.WarnLevel).Len(); got != 1 {
+			t.Fatalf("initial warnings = %d, want 1", got)
+		}
+
+		cfgCopy := *cfg
+		conf := confmap.NewFromStringMap(map[string]any{
+			"redaction": map[string]any{
+				"enabled":      true,
+				"blocked_keys": []any{"log.iostream"},
+			},
+		})
+		if err := cfgCopy.Unmarshal(conf); err != nil {
+			t.Fatalf("Unmarshal(): %v", err)
+		}
+		if _, err := newLogsExporter(set, &cfgCopy); err != nil {
+			t.Fatalf("post-Unmarshal first newLogsExporter(): %v", err)
+		}
+		if _, err := newLogsExporter(set, &cfgCopy); err != nil {
+			t.Fatalf("post-Unmarshal second newLogsExporter(): %v", err)
+		}
+		if got := logs.FilterLevelExact(zap.WarnLevel).Len(); got != 2 {
+			t.Fatalf("warnings after Unmarshal + duplicate build = %d, want 2", got)
 		}
 	})
 
