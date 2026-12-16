@@ -6,6 +6,7 @@ package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/too
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -3417,8 +3418,6 @@ func TestTerraformRetentionMatchesExporter(t *testing.T) {
 	}
 }
 
-var terraformViewHeredocRE = regexp.MustCompile(`(?s)query\s*=\s*<<-?EOT\n(.*?)\n\s*EOT`)
-
 const (
 	tfTestProject      = "tf_test_project"
 	tfTestDataset      = "tf_test_dataset"
@@ -3477,14 +3476,7 @@ var terraformCompanionViewSpecs = []terraformViewSpec{
 }
 
 func normalizeCompanionViewSQL(sql string) string {
-	var lines []string
-	for _, line := range strings.Split(sql, "\n") {
-		line, _, _ = strings.Cut(line, "--")
-		if trimmed := strings.TrimSpace(line); trimmed != "" {
-			lines = append(lines, trimmed)
-		}
-	}
-	collapsed := strings.Join(strings.Fields(strings.Join(lines, " ")), " ")
+	collapsed := strings.Join(strings.Fields(testsupport.StripSQLComments(sql)), " ")
 	collapsed = strings.ReplaceAll(collapsed, "( ", "(")
 	collapsed = strings.ReplaceAll(collapsed, " )", ")")
 	return collapsed
@@ -3511,7 +3503,7 @@ func substituteTerraformQueryRefs(resource, rawQuery string, refs []string) (str
 		}
 		pairs = append(pairs, "${google_bigquery_table."+ref+".table_id}", sub)
 	}
-	substituted := strings.NewReplacer(pairs...).Replace(rawQuery)
+	substituted := strings.NewReplacer(pairs...).Replace(activeSQL)
 	if i := strings.Index(substituted, "${"); i >= 0 {
 		return "", fmt.Sprintf("%s contains an unexpected Terraform interpolation near %q",
 			resource, substituted[i:min(len(substituted), i+60)])
@@ -3524,11 +3516,11 @@ func terraformViewSQLProblem(mainTF string, tc terraformViewSpec) string {
 	if block == "" {
 		return fmt.Sprintf("deploy/terraform/main.tf has no google_bigquery_table.%s resource", tc.resource)
 	}
-	m := terraformViewHeredocRE.FindStringSubmatch(block)
-	if m == nil {
-		return fmt.Sprintf("google_bigquery_table.%s has no <<EOT or <<-EOT view query heredoc", tc.resource)
+	rawQuery, ok := testsupport.TerraformHeredocAttribute(block, "query")
+	if !ok {
+		return fmt.Sprintf("google_bigquery_table.%s has no view query heredoc", tc.resource)
 	}
-	tfQuery, problem := substituteTerraformQueryRefs("google_bigquery_table."+tc.resource, m[1], tc.refs)
+	tfQuery, problem := substituteTerraformQueryRefs("google_bigquery_table."+tc.resource, rawQuery, tc.refs)
 	if problem != "" {
 		return problem
 	}
@@ -3545,7 +3537,140 @@ func replaceTerraformViewBlock(mainTF, resource, old, repl string) string {
 	return testsupport.ReplaceTerraformBlock(mainTF, `resource "google_bigquery_table" "`+resource+`"`, old, repl)
 }
 
-var terraformDedupOrderByRE = regexp.MustCompile(`(?s)(ORDER BY\s+)(.*?)(\s*\)\s*=\s*1)`)
+var (
+	dedupCloseEqOneRE = regexp.MustCompile(`\)\s*=\s*1\b`)
+	orderByKeywordRE  = regexp.MustCompile(`(?i)\bORDER\s+BY\b`)
+)
+
+func skipSQLQuotedLiteral(s string, i int) int {
+	n := len(s)
+	ch := s[i]
+	if (ch == '\'' || ch == '"') && i+2 < n && s[i+1] == ch && s[i+2] == ch {
+		i += 3
+		for i < n {
+			if s[i] == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if i+2 < n && s[i] == ch && s[i+1] == ch && s[i+2] == ch {
+				return i + 3
+			}
+			i++
+		}
+		return n
+	}
+	i++
+	for i < n && s[i] != '\n' {
+		if s[i] == '\\' && i+1 < n {
+			i += 2
+			continue
+		}
+		if s[i] == ch {
+			return i + 1
+		}
+		i++
+	}
+	return i
+}
+
+// matchingSQLOpenParen returns the byte index of the '(' matching the ')' at
+// closeIdx in comment-masked SQL, skipping quoted string and identifier literals.
+func matchingSQLOpenParen(masked string, closeIdx int) int {
+	var stack []int
+	for i := 0; i < closeIdx; {
+		switch masked[i] {
+		case '\'', '"', '`':
+			i = skipSQLQuotedLiteral(masked, i)
+		case '(':
+			stack = append(stack, i)
+			i++
+		case ')':
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	if len(stack) == 0 {
+		return -1
+	}
+	return stack[len(stack)-1]
+}
+
+// findTopLevelOrderBy returns the [start, end) byte span of the first
+// `ORDER\s+BY` clause at parenthesis depth 0 in comment-masked SQL.
+func findTopLevelOrderBy(masked string) []int {
+	// Mask nested parenthesized groups and quoted literals to spaces so the
+	// regex only inspects depth-0 SQL keywords while preserving byte offsets.
+	flat := []byte(masked)
+	depth := 0
+	for i := 0; i < len(masked); {
+		switch masked[i] {
+		case '\'', '"', '`':
+			end := skipSQLQuotedLiteral(masked, i)
+			for j := i; j < end; j++ {
+				if flat[j] != '\n' && flat[j] != '\r' {
+					flat[j] = ' '
+				}
+			}
+			i = end
+		case '(':
+			flat[i] = ' '
+			depth++
+			i++
+		case ')':
+			flat[i] = ' '
+			if depth > 0 {
+				depth--
+			}
+			i++
+		default:
+			if depth > 0 && flat[i] != '\n' && flat[i] != '\r' {
+				flat[i] = ' '
+			}
+			i++
+		}
+	}
+	return orderByKeywordRE.FindIndex(flat)
+}
+
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// dedupOrderByKeysSpan locates the byte span [start, end) of only the ordering
+// keys inside a dedup view's `OVER (... ORDER BY <keys>) = 1` window clause,
+// ignoring SQL comments (masked to spaces while preserving byte offsets).
+func dedupOrderByKeysSpan(rawQuery string) (start, end int, ok bool) {
+	masked := testsupport.MaskSQLComments(rawQuery)
+	for _, closeLoc := range dedupCloseEqOneRE.FindAllStringIndex(masked, -1) {
+		closeParen := closeLoc[0]
+		openParen := matchingSQLOpenParen(masked, closeParen)
+		if openParen < 0 {
+			continue
+		}
+		inner := masked[openParen+1 : closeParen]
+		orderLoc := findTopLevelOrderBy(inner)
+		if orderLoc == nil {
+			continue
+		}
+		keysStart := openParen + 1 + orderLoc[1]
+		keysEnd := closeParen
+		for keysStart < keysEnd && isASCIIWhitespace(masked[keysStart]) {
+			keysStart++
+		}
+		for keysEnd > keysStart && isASCIIWhitespace(masked[keysEnd-1]) {
+			keysEnd--
+		}
+		if keysStart >= keysEnd {
+			continue
+		}
+		return keysStart, keysEnd, true
+	}
+	return 0, 0, false
+}
 
 type terraformDedupOrderByMutationCase struct {
 	name     string
@@ -3572,20 +3697,17 @@ var terraformDedupOrderByMutations = []terraformDedupOrderByMutationCase{
 }
 
 func mutateTerraformDedupOrderBy(mainTF, resource, newOrder string) string {
-	block := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_table" "`+resource+`"`)
-	if block == "" {
+	start, end, ok := testsupport.TerraformBlockHeredocSpan(mainTF, `resource "google_bigquery_table" "`+resource+`"`, "query")
+	if !ok {
 		return mainTF
 	}
-	m := terraformViewHeredocRE.FindStringSubmatch(block)
-	if m == nil {
+	rawQuery := mainTF[start:end]
+	keysStart, keysEnd, ok := dedupOrderByKeysSpan(rawQuery)
+	if !ok {
 		return mainTF
 	}
-	loc := terraformDedupOrderByRE.FindStringSubmatchIndex(m[1])
-	if loc == nil {
-		return mainTF
-	}
-	mutatedQuery := m[1][:loc[4]] + newOrder + m[1][loc[5]:]
-	return replaceTerraformViewBlock(mainTF, resource, m[1], mutatedQuery)
+	mutatedQuery := rawQuery[:keysStart] + newOrder + rawQuery[keysEnd:]
+	return mainTF[:start] + mutatedQuery + mainTF[end:]
 }
 
 // Each dedup and companion view in deploy/terraform/main.tf must match the SQL
@@ -3684,6 +3806,12 @@ func TestTerraformCompanionViewsRejectRefBypassesAndHeredocBraces(t *testing.T) 
 		if withBraceComment == mainTF {
 			t.Fatal("failed to inject column-0 brace comment into otel_metrics_dedup")
 		}
+		// The injected block comment must be ignored by the parity check so the
+		// mismatch after mutateTerraformDedupOrderBy is strictly attributed to
+		// the ORDER BY change.
+		if problem := terraformViewSQLProblem(withBraceComment, specByResource["otel_metrics_dedup"]); problem != "" {
+			t.Fatalf("terraformViewSQLProblem(withBraceComment) unexpectedly failed before ORDER BY mutation: %s", problem)
+		}
 		// Replacing ORDER BY after the column-0 brace inside the heredoc must still
 		// succeed across both check and mutation helpers.
 		mutated := mutateTerraformDedupOrderBy(withBraceComment, "otel_metrics_dedup", "receive_time ASC")
@@ -3694,6 +3822,104 @@ func TestTerraformCompanionViewsRejectRefBypassesAndHeredocBraces(t *testing.T) 
 		if !strings.Contains(got, "Terraform view otel_metrics_dedup SQL does not match exporter view SQL") {
 			t.Fatalf("got %q, want SQL mismatch after column-0 brace", got)
 		}
+	})
+
+	t.Run("commented_out_query_does_not_shadow_active_view_query", func(t *testing.T) {
+		origStart, origEnd, ok := testsupport.TerraformBlockHeredocSpan(mainTF, `resource "google_bigquery_table" "otel_metrics_dedup"`, "query")
+		if !ok {
+			t.Fatal("missing active query heredoc in otel_metrics_dedup")
+		}
+		origQuery := mainTF[origStart:origEnd]
+
+		for _, tc := range []struct {
+			name        string
+			commented   string
+			breakActive bool
+			wantSub     string
+		}{
+			{
+				name: "hash_commented_valid_query_does_not_mask_broken_active_query",
+				commented: "#   query = <<-EOT\n# " +
+					strings.ReplaceAll(origQuery, "\n", "\n# ") + "\n#   EOT\n    use_legacy_sql = false",
+				breakActive: true,
+				wantSub:     "Terraform view otel_metrics_dedup SQL does not match exporter view SQL",
+			},
+			{
+				name: "slash_commented_valid_query_does_not_mask_broken_active_query",
+				commented: "//   query = <<-EOT\n// " +
+					strings.ReplaceAll(origQuery, "\n", "\n// ") + "\n//   EOT\n    use_legacy_sql = false",
+				breakActive: true,
+				wantSub:     "Terraform view otel_metrics_dedup SQL does not match exporter view SQL",
+			},
+			{
+				name:        "block_commented_valid_query_does_not_mask_broken_active_query",
+				commented:   "/*\n    query = <<-EOT\n" + origQuery + "\n    EOT\n    */\n    use_legacy_sql = false",
+				breakActive: true,
+				wantSub:     "Terraform view otel_metrics_dedup SQL does not match exporter view SQL",
+			},
+			{
+				name:        "block_commented_broken_query_does_not_fail_valid_active_query",
+				commented:   "/*\n    query = <<-EOT\n      SELECT 1\n    EOT\n    */\n    use_legacy_sql = false",
+				breakActive: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tf := mainTF
+				if tc.breakActive {
+					tf = mutateTerraformDedupOrderBy(tf, "otel_metrics_dedup", "receive_time ASC")
+				}
+				tf = replaceTerraformViewBlock(tf, "otel_metrics_dedup", "use_legacy_sql = false", tc.commented)
+				if tf == mainTF {
+					t.Fatalf("%s did not modify otel_metrics_dedup", tc.name)
+				}
+				got := terraformViewSQLProblem(tf, specByResource["otel_metrics_dedup"])
+				if tc.wantSub == "" {
+					if got != "" {
+						t.Fatalf("terraformViewSQLProblem(%s) = %q, want empty", tc.name, got)
+					}
+				} else if !strings.Contains(got, tc.wantSub) {
+					t.Fatalf("terraformViewSQLProblem(%s) = %q, want substring %q", tc.name, got, tc.wantSub)
+				}
+			})
+		}
+
+		t.Run("header_line_block_comment_valid_query_does_not_mask_drifted_otel_spans_dedup", func(t *testing.T) {
+			spansHeader := `resource "google_bigquery_table" "otel_spans_dedup"`
+			spansStart, spansEnd, ok := testsupport.TerraformBlockHeredocSpan(mainTF, spansHeader, "query")
+			if !ok {
+				t.Fatal("missing active query heredoc in otel_spans_dedup")
+			}
+			origSpansQuery := mainTF[spansStart:spansEnd]
+			headerComment := spansHeader + " { /*\n  view {\n    query = <<-EOT\n" + origSpansQuery + "\n    EOT\n  }\n  */\n"
+
+			// Drift the active query first so the commented copy in the header stays valid.
+			driftedActive := mutateTerraformDedupOrderBy(mainTF, "otel_spans_dedup", "receive_time_unix_nano ASC")
+			if driftedActive == mainTF {
+				t.Fatal("failed to drift active otel_spans_dedup query")
+			}
+			tfDrifted := strings.Replace(driftedActive, spansHeader+" {\n", headerComment, 1)
+			if tfDrifted == driftedActive {
+				t.Fatal("failed to inject header-line block comment into drifted otel_spans_dedup")
+			}
+			wantSub := "Terraform view otel_spans_dedup SQL does not match exporter view SQL"
+			if got := terraformViewSQLProblem(tfDrifted, specByResource["otel_spans_dedup"]); !strings.Contains(got, wantSub) {
+				t.Fatalf("terraformViewSQLProblem(header comment + drifted active) = %q, want substring %q", got, wantSub)
+			}
+
+			// When active query is valid, header-line block comment passes and
+			// mutateTerraformDedupOrderBy splices only the active query (leaving the comment intact).
+			tfValid := strings.Replace(mainTF, spansHeader+" {\n", headerComment, 1)
+			if got := terraformViewSQLProblem(tfValid, specByResource["otel_spans_dedup"]); got != "" {
+				t.Fatalf("terraformViewSQLProblem(header comment + valid active) = %q, want empty", got)
+			}
+			spliced := mutateTerraformDedupOrderBy(tfValid, "otel_spans_dedup", "receive_time_unix_nano ASC")
+			if !strings.Contains(spliced, headerComment) {
+				t.Fatal("mutateTerraformDedupOrderBy mutated the commented copy inside the header-line block comment")
+			}
+			if got := terraformViewSQLProblem(spliced, specByResource["otel_spans_dedup"]); !strings.Contains(got, wantSub) {
+				t.Fatalf("terraformViewSQLProblem(header comment + spliced active) = %q, want substring %q", got, wantSub)
+			}
+		})
 	})
 }
 
@@ -3725,6 +3951,64 @@ func TestTerraformDedupCompanionViewsRejectOrderByMutations(t *testing.T) {
 		got := terraformViewSQLProblem(mutated, terraformDedupViewSpecs[0])
 		if !strings.Contains(got, "Terraform view otel_spans_dedup SQL does not match exporter view SQL") {
 			t.Fatalf("got %q, want SQL mismatch", got)
+		}
+	})
+
+	t.Run("order_by_spacing_and_leading_comments_splice_only_active_ordering_keys", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			old  string
+			repl string
+		}{
+			{
+				name: "double_space_between_order_and_by",
+				old:  "ORDER BY",
+				repl: "ORDER  BY",
+			},
+			{
+				name: "inline_comment_between_order_and_by",
+				old:  "ORDER BY",
+				repl: "ORDER /* tie-break */ BY",
+			},
+			{
+				name: "leading_line_comment_mentioning_order_by",
+				old:  "SELECT *",
+				repl: "-- ORDER BY fake_col DESC\n      SELECT *",
+			},
+			{
+				name: "leading_block_comment_mentioning_order_by_and_close",
+				old:  "SELECT *",
+				repl: "/* ORDER BY fake_col ) = 1 */\n      SELECT *",
+			},
+			{
+				name: "trailing_comment_after_ordering_keys_preserved",
+				old:  "receive_time_unix_nano DESC",
+				repl: "receive_time_unix_nano DESC -- tie-break",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				prepared := replaceTerraformViewBlock(mainTF, "otel_spans_dedup", tc.old, tc.repl)
+				if prepared == mainTF {
+					t.Fatalf("setup %s did not modify otel_spans_dedup", tc.name)
+				}
+				if problem := terraformViewSQLProblem(prepared, terraformDedupViewSpecs[0]); problem != "" {
+					t.Fatalf("prepared %s unexpectedly failed parity: %s", tc.name, problem)
+				}
+				// Splicing equivalent keys must preserve surrounding SQL/comments and remain green.
+				sameKeys := mutateTerraformDedupOrderBy(prepared, "otel_spans_dedup", "end_time_unix_nano DESC, receive_time_unix_nano DESC")
+				if problem := terraformViewSQLProblem(sameKeys, terraformDedupViewSpecs[0]); problem != "" {
+					t.Fatalf("splicing equivalent keys on %s corrupted SQL: %s", tc.name, problem)
+				}
+				// Splicing drifted keys must fail parity.
+				drifted := mutateTerraformDedupOrderBy(prepared, "otel_spans_dedup", "receive_time_unix_nano ASC")
+				if drifted == prepared {
+					t.Fatalf("mutateTerraformDedupOrderBy(%s) did not modify SQL", tc.name)
+				}
+				got := terraformViewSQLProblem(drifted, terraformDedupViewSpecs[0])
+				if !strings.Contains(got, "Terraform view otel_spans_dedup SQL does not match exporter view SQL") {
+					t.Fatalf("got %q, want SQL mismatch for %s", got, tc.name)
+				}
+			})
 		}
 	})
 }
@@ -5062,6 +5346,110 @@ func TestHelmWorkloadReplicasFollowAutoscaling(t *testing.T) {
 	}
 }
 
+// TestHelmStatefulSetDefaultsAndConfigChecksum pins the StatefulSet template
+// behavior behind the cutover caveats in deploy/README.md: podManagementPolicy
+// and updateStrategy stay at Kubernetes defaults (OrderedReady and
+// RollingUpdate), and checksum/config hashes configmap.yaml so changing only
+// persistentQueue.serviceName leaves the pod template unchanged while any
+// ConfigMap change rolls the adopted pods.
+func TestHelmStatefulSetDefaultsAndConfigChecksum(t *testing.T) {
+	renderWithChecksum := func(t *testing.T, overrides map[string]any) map[string]any {
+		t.Helper()
+		values := helmValues(t, overrides)
+		funcMap := template.FuncMap{}
+		for k, v := range helmFuncs {
+			funcMap[k] = v
+		}
+		funcMap["default"] = func(def, val any) any {
+			if val == nil || val == "" || val == false || val == 0 || val == int64(0) || val == float64(0) {
+				return def
+			}
+			if m, ok := val.(map[string]any); ok && len(m) == 0 {
+				return def
+			}
+			return val
+		}
+		funcMap["lookup"] = func(string, string, string, string) map[string]any { return map[string]any{} }
+		var tmpl *template.Template
+		funcMap["include"] = func(name string, data any) (string, error) {
+			if name == "bigquery-otel-collector.serviceAccountName" {
+				return "bq-otel-sa", nil
+			}
+			if tmpl != nil && tmpl.Lookup(name) != nil {
+				var buf bytes.Buffer
+				if err := tmpl.ExecuteTemplate(&buf, name, data); err != nil {
+					return "", err
+				}
+				return buf.String(), nil
+			}
+			return "", fmt.Errorf("unexpected include %q", name)
+		}
+		funcMap["sha256sum"] = func(s string) string {
+			sum := sha256.Sum256([]byte(s))
+			return fmt.Sprintf("%x", sum)
+		}
+		tmpl = template.New("_root").Option("missingkey=zero").Funcs(funcMap)
+		for name, path := range map[string]string{
+			"_helpers.tpl": helmChartDir + "/templates/_helpers.tpl",
+			helmChartDir + "/templates/configmap.yaml": helmChartDir + "/templates/configmap.yaml",
+			"deployment.yaml":                          helmChartDir + "/templates/deployment.yaml",
+		} {
+			if _, err := tmpl.New(name).Parse(testsupport.ReadRepoText(t, path)); err != nil {
+				t.Fatalf("parsing %s: %v", path, err)
+			}
+		}
+		var out bytes.Buffer
+		data := map[string]any{
+			"Release":  map[string]any{"Name": "bq-otel", "Namespace": "observability"},
+			"Chart":    map[string]any{"AppVersion": "0.2.0"},
+			"Template": map[string]any{"BasePath": helmChartDir + "/templates"},
+			"Values":   values,
+		}
+		if err := tmpl.ExecuteTemplate(&out, "deployment.yaml", data); err != nil {
+			t.Fatalf("rendering deployment.yaml: %v", err)
+		}
+		return testsupport.ParseYAMLMap(t, "deployment.yaml", out.String())
+	}
+
+	legacySvc := renderWithChecksum(t, map[string]any{
+		"persistentQueue": map[string]any{"enabled": true, "serviceName": "bq-otel"},
+		"replicaCount":    int64(3),
+	})
+	headlessSvc := renderWithChecksum(t, map[string]any{
+		"persistentQueue": map[string]any{"enabled": true, "serviceName": "bq-otel-headless"},
+		"replicaCount":    int64(3),
+	})
+	changedConfig := renderWithChecksum(t, map[string]any{
+		"persistentQueue": map[string]any{"enabled": true, "serviceName": "bq-otel-headless"},
+		"replicaCount":    int64(3),
+		"telemetry":       map[string]any{"metrics": map[string]any{"enabled": false}},
+	})
+
+	spec, _ := headlessSvc["spec"].(map[string]any)
+	if spec == nil {
+		t.Fatal("rendered StatefulSet has no spec")
+	}
+	if got, ok := spec["podManagementPolicy"]; ok {
+		t.Errorf("StatefulSet spec.podManagementPolicy = %#v, want omitted (Kubernetes default OrderedReady)", got)
+	}
+	if got, ok := spec["updateStrategy"]; ok {
+		t.Errorf("StatefulSet spec.updateStrategy = %#v, want omitted (Kubernetes default RollingUpdate)", got)
+	}
+
+	sumLegacy, _ := testsupport.YAMLPath(legacySvc, "spec", "template", "metadata", "annotations", "checksum/config").(string)
+	sumHeadless, _ := testsupport.YAMLPath(headlessSvc, "spec", "template", "metadata", "annotations", "checksum/config").(string)
+	sumChanged, _ := testsupport.YAMLPath(changedConfig, "spec", "template", "metadata", "annotations", "checksum/config").(string)
+	if len(sumLegacy) != 64 || len(sumHeadless) != 64 || len(sumChanged) != 64 {
+		t.Fatalf("checksum/config digests = (%q, %q, %q), want 64-hex-char SHA-256 sums", sumLegacy, sumHeadless, sumChanged)
+	}
+	if !reflect.DeepEqual(testsupport.YAMLPath(legacySvc, "spec", "template"), testsupport.YAMLPath(headlessSvc, "spec", "template")) {
+		t.Error("changing only persistentQueue.serviceName unexpectedly altered StatefulSet spec.template")
+	}
+	if sumHeadless == sumChanged {
+		t.Errorf("changing configmap.yaml left checksum/config unchanged (%q), expected a different digest triggering RollingUpdate", sumHeadless)
+	}
+}
+
 // statefulSetCutoverBlock returns the fenced shell block of deploy/README.md
 // that orphans the StatefulSet, without the indentation it has inside its
 // list item, so that it reads as an operator pastes it.
@@ -5093,17 +5481,23 @@ func statefulSetCutoverBlock(readme string) (string, error) {
 	return strings.Join(lines, "\n") + "\n", nil
 }
 
+const (
+	cutoverStepOrphan  = `kubectl delete statefulset "$release" --cascade=orphan -n "$namespace"`
+	cutoverStepUpgrade = `helm upgrade "$release" deploy/helm/bigquery-otel-collector -n "$namespace" "${cutover_args[@]}"`
+)
+
 // cutoverBlockSteps are the commands of the cutover block in the order that
-// keeps the orphan delete behind every check: the export of the last deployed
-// revision, the refusal of an empty export, and the offline pre-render with
-// the arguments the upgrade then reuses.
+// keeps the orphan delete behind every check: the pending-operation check, the
+// export of the last deployed revision, the refusal of an empty export, and
+// the offline pre-render with the arguments the upgrade then reuses.
 var cutoverBlockSteps = []string{
 	`helm history "$release" -n "$namespace" -o json`,
+	`pending-*)`,
 	`helm get values "$release" -n "$namespace" --revision "$revision" -o yaml > current-values.yaml`,
 	`[ -s current-values.yaml ]`,
 	`helm template "$release" deploy/helm/bigquery-otel-collector -n "$namespace" "${cutover_args[@]}"`,
-	`kubectl delete statefulset "$release" --cascade=orphan -n "$namespace"`,
-	`helm upgrade "$release" deploy/helm/bigquery-otel-collector -n "$namespace" "${cutover_args[@]}"`,
+	cutoverStepOrphan,
+	cutoverStepUpgrade,
 }
 
 // cutoverBlockProblems reports, from the text of the cutover block alone,
@@ -5380,7 +5774,6 @@ func TestHelmStatefulSetCutoverRunbookStopsAtFirstFailure(t *testing.T) {
 		for _, p := range cutoverBlockProblems(documented) {
 			t.Error(p)
 		}
-		orphan := cutoverBlockSteps[4]
 		for _, tc := range []struct {
 			name    string
 			block   string
@@ -5389,11 +5782,13 @@ func TestHelmStatefulSetCutoverRunbookStopsAtFirstFailure(t *testing.T) {
 			{name: "errexit dropped", block: mutate(t, documented, "set -euo pipefail", "set -uo pipefail"), wantSub: "set -euo pipefail"},
 			{name: "strict mode after the first command", block: mutate(t, documented, "set -euo pipefail\n", "release=x\n  set -euo pipefail\n"), wantSub: "before any other command"},
 			{name: "a group instead of a subshell", block: mutate(t, documented, "(\n", "{\n"), wantSub: "subshell"},
+			{name: "pending operation check dropped", block: dropLine(t, documented, "pending-*)"), wantSub: "pending-*)"},
+			{name: "pending check after the orphan delete", block: mutate(t, dropLine(t, documented, "pending-*)"), cutoverStepOrphan, cutoverStepOrphan+"\n  pending-*) exit 1 ;;"), wantSub: "out of order"},
 			{name: "export of the latest revision", block: mutate(t, documented, ` --revision "$revision"`, ""), wantSub: "helm get values"},
 			{name: "empty export not refused", block: dropLine(t, documented, "[ -s current-values.yaml ]"), wantSub: "[ -s current-values.yaml ]"},
-			{name: "delete before the pre-render", block: mutate(t, dropLine(t, documented, orphan), "  helm template ", "  "+orphan+"\n  helm template "), wantSub: "out of order"},
+			{name: "delete before the pre-render", block: mutate(t, dropLine(t, documented, cutoverStepOrphan), "  helm template ", "  "+cutoverStepOrphan+"\n  helm template "), wantSub: "out of order"},
 			{name: "pre-render with different arguments", block: mutate(t, documented, `-n "$namespace" "${cutover_args[@]}" > /dev/null`, `-n "$namespace" -f current-values.yaml > /dev/null`), wantSub: "helm template"},
-			{name: "server dry run", block: mutate(t, documented, cutoverBlockSteps[5], cutoverBlockSteps[5]+" --dry-run=server"), wantSub: "--dry-run"},
+			{name: "server dry run", block: mutate(t, documented, cutoverStepUpgrade, cutoverStepUpgrade+" --dry-run=server"), wantSub: "--dry-run"},
 		} {
 			t.Run("rejects "+tc.name, func(t *testing.T) {
 				problems := cutoverBlockProblems(tc.block)
@@ -5411,25 +5806,43 @@ func TestHelmStatefulSetCutoverRunbookStopsAtFirstFailure(t *testing.T) {
 			"it needs `jq`",
 			"`set -euo pipefail` subshell",
 			"reads the latest revision, even a failed one",
+			"`pending-*` status",
 			"the last `deployed` revision",
+			"Adopted pods stay running without restarting only when `spec.template` and `configmap.yaml` (`checksum/config`) are unchanged",
+			"`RollingUpdate`",
 			"the chart omits `spec.replicas`",
 			"--set autoscaling.minReplicas=<current-replicas>",
+			"`OrderedReady`",
+			"takes longer than one HPA sync period",
+			"still triggers a rolling restart",
+			"kubectl get statefulset <release> -n <namespace>",
+			"may have recreated the StatefulSet",
 			"without its `kubectl delete` line",
 		} {
 			if !strings.Contains(readme, want) {
 				t.Errorf("deploy/README.md is missing the cutover guidance %q", want)
 			}
 		}
-		// The recreated StatefulSet keeps every pod only when it renders
-		// enough replicas, which it does not while an HPA owns the count.
-		if stale := "are adopted intact by the recreated StatefulSet."; strings.Contains(readme, stale) {
-			t.Errorf("deploy/README.md still promises without conditions that pods %q", stale)
+		// Reject stale unconditional promises about pod adoption, single-sync
+		// recovery, zero-restart in-place upgrades, and always-orphaned failures.
+		for _, stale := range []string{
+			"are adopted intact by the recreated StatefulSet.",
+			"every pod is adopted intact as long as",
+			"To limit this to one HPA sync period",
+			"If the highest ordinals must not restart at all, skip this optional cutover and keep the in-place upgrade.",
+			"If `helm upgrade` fails after the delete, the pods keep running without a controller",
+		} {
+			if strings.Contains(readme, stale) {
+				t.Errorf("deploy/README.md still contains overstated cutover claim %q", stale)
+			}
 		}
 	})
 
 	exported := "bigquery:\n  project: my-project\nreplicaCount: 4\n"
 	deployed := helmHistoryJSON("superseded", "deployed")
 	failedAttempt := helmHistoryJSON("superseded", "deployed", "failed")
+	pendingUpgrade := helmHistoryJSON("deployed", "pending-upgrade")
+	unsortedPending := `[{"revision":2,"updated":"2026-12-01T10:01:00.000000000Z","status":"pending-upgrade","chart":"bigquery-otel-collector-0.2.0","app_version":"0.2.0","description":"revision 2"},{"revision":1,"updated":"2026-12-01T10:00:00.000000000Z","status":"deployed","chart":"bigquery-otel-collector-0.2.0","app_version":"0.2.0","description":"revision 1"}]`
 	block := strings.NewReplacer("<release>", cutoverRelease, "<namespace>", cutoverNamespace).Replace(documented)
 	if block == documented {
 		t.Fatal("the cutover block has no <release> or <namespace> placeholder to fill in")
@@ -5447,8 +5860,13 @@ func TestHelmStatefulSetCutoverRunbookStopsAtFirstFailure(t *testing.T) {
 			{name: "every step succeeds", sc: cutoverScenario{history: deployed, exported: exported}, wantCalls: 5},
 			{name: "a later failed attempt is not the revision exported", sc: cutoverScenario{history: failedAttempt, exported: exported}, wantCalls: 5},
 			{name: "the newest of several deployed revisions is exported", sc: cutoverScenario{history: helmHistoryJSON("deployed", "deployed", "failed"), exported: exported}, wantCalls: 5},
+			{name: "an older pending revision superseded by a deployed revision proceeds", sc: cutoverScenario{history: helmHistoryJSON("pending-upgrade", "deployed"), exported: exported}, wantCalls: 5},
 			{name: "helm history fails", sc: cutoverScenario{history: deployed, exported: exported, failStep: "history"}, wantCalls: 1},
-			{name: "no revision is deployed", sc: cutoverScenario{history: helmHistoryJSON("failed", "pending-upgrade"), exported: exported}, wantCalls: 1},
+			{name: "latest revision is pending-upgrade after a deployed revision", sc: cutoverScenario{history: pendingUpgrade, exported: exported}, wantCalls: 1},
+			{name: "latest revision is pending-rollback after a deployed revision", sc: cutoverScenario{history: helmHistoryJSON("deployed", "pending-rollback"), exported: exported}, wantCalls: 1},
+			{name: "latest revision is pending-install after a deployed revision", sc: cutoverScenario{history: helmHistoryJSON("deployed", "pending-install"), exported: exported}, wantCalls: 1},
+			{name: "unsorted history with pending-upgrade as highest revision", sc: cutoverScenario{history: unsortedPending, exported: exported}, wantCalls: 1},
+			{name: "no revision is deployed", sc: cutoverScenario{history: helmHistoryJSON("superseded", "failed"), exported: exported}, wantCalls: 1},
 			{name: "the history is empty", sc: cutoverScenario{history: "[]", exported: exported}, wantCalls: 1},
 			{name: "helm get values fails", sc: cutoverScenario{history: deployed, exported: exported, failStep: "export"}, wantCalls: 2},
 			{name: "helm get values prints nothing", sc: cutoverScenario{history: deployed}, wantCalls: 2},
@@ -5512,6 +5930,18 @@ func TestHelmStatefulSetCutoverRunbookStopsAtFirstFailure(t *testing.T) {
 				block:     mutate(t, block, "set -euo pipefail", "set -uo pipefail"),
 				sc:        cutoverScenario{history: deployed, exported: exported, failStep: "render"},
 				wantCalls: 3,
+			},
+			{
+				name:      "without the pending check a pending-upgrade latest revision reaches the delete",
+				block:     dropLine(t, block, "pending-*)"),
+				sc:        cutoverScenario{history: pendingUpgrade, exported: exported},
+				wantCalls: 1,
+			},
+			{
+				name:      "checking the last JSON element instead of max revision misses unsorted pending-upgrade",
+				block:     mutate(t, block, "max_by(.revision)", ".[-1]"),
+				sc:        cutoverScenario{history: unsortedPending, exported: exported},
+				wantCalls: 1,
 			},
 			{
 				name:      "without the empty export check an empty export reaches the delete",

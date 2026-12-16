@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"net"
 	"net/url"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -31,7 +33,46 @@ import (
 // apiRequestLimitBytes is the hard per-AppendRows request limit imposed by the
 // BigQuery Storage Write API. It is not configurable; Write.MaxRequestBytes is
 // our own headroom threshold beneath it.
-const apiRequestLimitBytes = 10 * 1000 * 1000
+const (
+	apiRequestLimitBytes    = 10 * 1000 * 1000
+	maxCredentialsFileBytes = 1 << 20 // 1 MiB upper bound for credentials JSON and CA bundle files
+)
+
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("path is not a regular file")
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("file size %d exceeds maximum size of %d bytes", info.Size(), maxBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	fInfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fInfo.Mode().IsRegular() {
+		return nil, errors.New("path is not a regular file")
+	}
+	if fInfo.Size() > maxBytes {
+		return nil, fmt.Errorf("file size %d exceeds maximum size of %d bytes", fInfo.Size(), maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("content exceeds maximum size of %d bytes", maxBytes)
+	}
+	return data, nil
+}
 
 var (
 	// Dataset and table IDs accept letters, numbers and underscores.
@@ -223,8 +264,8 @@ type CredentialsConfig struct {
 	UniverseDomain string `mapstructure:"universe_domain"`
 	// STSAudience is the target Security Token Service audience sent when
 	// exchanging tokens for gdch_service_account credentials. Required when
-	// using gdch_service_account credentials; ignored for other credential
-	// types.
+	// using gdch_service_account credentials; unused by other credential
+	// types, though any non-empty value is still validated.
 	STSAudience string `mapstructure:"sts_audience"`
 }
 
@@ -911,13 +952,35 @@ func (cfg *Config) validateCredentials() []error {
 	if err := validateSTSAudience("credentials.sts_audience", c.STSAudience); err != nil {
 		errs = append(errs, err)
 	}
-	if c.JSON != "" && c.STSAudience == "" {
-		var header struct {
-			Type string `json:"type"`
+	canInspectFile := false
+	if c.File != "" {
+		if info, err := os.Stat(c.File); err == nil {
+			switch {
+			case !info.Mode().IsRegular():
+				errs = append(errs, errors.New("credentials.file must point to a regular file"))
+			case info.Size() > maxCredentialsFileBytes:
+				errs = append(errs, fmt.Errorf("credentials.file exceeds maximum size of %d bytes", maxCredentialsFileBytes))
+			default:
+				canInspectFile = info.Size() > 0
+			}
 		}
-		if json.Unmarshal([]byte(c.JSON), &header) == nil && google.CredentialsType(header.Type) == google.GDCHServiceAccount {
-			errs = append(errs, errors.New(
-				"credentials.sts_audience must be set when using gdch_service_account credentials"))
+	}
+	if c.STSAudience == "" {
+		var raw []byte
+		switch {
+		case c.JSON != "":
+			raw = []byte(c.JSON)
+		case canInspectFile:
+			raw, _ = readBoundedRegularFile(c.File, maxCredentialsFileBytes)
+		}
+		if len(raw) > 0 {
+			var header struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(raw, &header) == nil && google.CredentialsType(header.Type) == google.GDCHServiceAccount {
+				errs = append(errs, errors.New(
+					"credentials.sts_audience must be set when using gdch_service_account credentials"))
+			}
 		}
 	}
 	return errs

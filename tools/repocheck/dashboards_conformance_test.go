@@ -4104,14 +4104,15 @@ func (m dashMetric) promPattern(name string) string {
 }
 
 var (
-	dashPromSelector    = regexp.MustCompile(`\{__name__=~"([^"]*)"((?:, *[a-z_]+(?:=|=~|!=|!~)"[^"]*")*)\}`)
-	dashPromMatcher     = regexp.MustCompile(`, *([a-z_]+)(=|=~|!=|!~)"([^"]*)"`)
-	dashPromGroup       = regexp.MustCompile(`\(_[a-z]+\)\?`)
-	dashPromBy          = regexp.MustCompile(`\bby \(([a-z_, ]*)\)`)
-	dashPromLegend      = regexp.MustCompile(`\{\{([a-z_]+)\}\}`)
-	dashPromShape       = regexp.MustCompile(`^histogram_quantile\((0\.[0-9]+), sum by \((le(?:, *[a-z_]+)*)\) \(rate\(SEL\[\$__rate_interval\]\)\)\)$`)
-	dashPromWord        = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
-	dashPromLabelValues = regexp.MustCompile(`^label_values\(\{__name__=~"([^"]*)"\}, instance\)$`)
+	dashPromSelector     = regexp.MustCompile(`\{__name__=~"([^"]*)"((?:, *[a-z_]+(?:=|=~|!=|!~)"[^"]*")*)\}`)
+	dashPromMatcher      = regexp.MustCompile(`, *([a-z_]+)(=|=~|!=|!~)"([^"]*)"`)
+	dashPromGroup        = regexp.MustCompile(`\(_[a-z]+\)\?`)
+	dashPromBy           = regexp.MustCompile(`\bby \(([a-z_, ]*)\)`)
+	dashPromLegend       = regexp.MustCompile(`\{\{([a-z_]+)\}\}`)
+	dashPromShape        = regexp.MustCompile(`^histogram_quantile\((0\.[0-9]+), sum by \((le(?:, *[a-z_]+)*)\) \(rate\(SEL\[\$__rate_interval\]\)\)\)$`)
+	dashPromNonHistShape = regexp.MustCompile(`^(?:sum|max)(?: +by *\(([a-z_]+(?:, *[a-z_]+)*)\))? *\((?:rate\(SEL\[\$__rate_interval\]\)|SEL)\)$`)
+	dashPromWord         = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
+	dashPromLabelValues  = regexp.MustCompile(`^label_values\(\{__name__=~"([^"]*)"\}, instance\)$`)
 
 	// dashPromRequired are the metrics the acceptance criteria name.
 	dashPromRequired = []string{
@@ -4149,16 +4150,8 @@ func dashCheckPromExpr(md *dashMetadata, expr, legend string) ([]dashPromRead, [
 		return nil, []string{`reads no metric: the query is not built from selectors like {__name__=~"...", instance=~"$instance"}`}
 	}
 	shape := dashPromSelector.ReplaceAllString(expr, "SEL")
-	var by []string
-	if m := dashPromBy.FindStringSubmatch(shape); m != nil {
-		for _, l := range strings.Split(m[1], ",") {
-			if l = strings.TrimSpace(l); l != "" {
-				by = append(by, l)
-			}
-		}
-	}
 	allowed := map[string]bool{"instance": true}
-	var reads []dashPromRead
+	var readNames []string
 	histogram := false
 	for _, loc := range locs {
 		pattern, matchers := expr[loc[2]:loc[3]], expr[loc[4]:loc[5]]
@@ -4169,7 +4162,7 @@ func dashCheckPromExpr(md *dashMetadata, expr, legend string) ([]dashPromRead, [
 		if _, declared := md.Telemetry.Metrics[name]; !declared {
 			continue
 		}
-		reads = append(reads, dashPromRead{metric: name, by: by})
+		readNames = append(readNames, name)
 		for _, a := range metric.Attributes {
 			allowed[a] = true
 		}
@@ -4206,22 +4199,42 @@ func dashCheckPromExpr(md *dashMetadata, expr, legend string) ([]dashPromRead, [
 		}
 		histogram = histogram || metric.Histogram != nil
 	}
-	switch m := dashPromShape.FindStringSubmatch(shape); {
-	case histogram && m == nil:
-		p.addf("a histogram is read as histogram_quantile(<q>, sum by (le, ...) (rate(<buckets>[$__rate_interval]))), not as %q", shape)
-	case histogram:
-		q, _ := strconv.ParseFloat(m[1], 64)
-		want := fmt.Sprintf("p%d", int(math.Round(q*100)))
-		for _, lbl := range by {
-			if lbl != "le" {
-				want += fmt.Sprintf(" {{%s}}", lbl)
+	var by []string
+	parseBy := func(raw string) []string {
+		var out []string
+		for _, l := range strings.Split(raw, ",") {
+			if l = strings.TrimSpace(l); l != "" {
+				out = append(out, l)
 			}
 		}
-		if legend != want {
-			p.addf("the legend of the quantile %s is %q, want %q", m[1], legend, want)
+		return out
+	}
+	if histogram {
+		if m := dashPromShape.FindStringSubmatch(shape); m == nil {
+			p.addf("a histogram is read as histogram_quantile(<q>, sum by (le, ...) (rate(<buckets>[$__rate_interval]))), not as %q", shape)
+		} else {
+			by = parseBy(m[2])
+			q, _ := strconv.ParseFloat(m[1], 64)
+			want := fmt.Sprintf("p%d", int(math.Round(q*100)))
+			for _, lbl := range by {
+				if lbl != "le" {
+					want += fmt.Sprintf(" {{%s}}", lbl)
+				}
+			}
+			if legend != want {
+				p.addf("the legend of the quantile %s is %q, want %q", m[1], legend, want)
+			}
 		}
-	case strings.Contains(shape, "histogram_quantile"):
+	} else if strings.Contains(shape, "histogram_quantile") {
 		p.addf("histogram_quantile is applied to something that is not a histogram")
+	} else if m := dashPromNonHistShape.FindStringSubmatch(shape); m == nil {
+		p.addf("a non-histogram query is read as sum|max [by (...)] (rate(<metric>[$__rate_interval])) or sum|max [by (...)] (<metric>), not as %q", shape)
+	} else if m[1] != "" {
+		by = parseBy(m[1])
+	}
+	reads := make([]dashPromRead, 0, len(readNames))
+	for _, name := range readNames {
+		reads = append(reads, dashPromRead{metric: name, by: by})
 	}
 	allowed["le"] = histogram
 	for _, l := range by {
@@ -5417,6 +5430,29 @@ var dashMutations = []dashMutation{
 	{"grafana_prometheus", "append_bytes drops instance grouping", dashGrafanaProm,
 		dashEditTarget("Append bytes per second", "expr", "sum by (instance, signal)", "sum by (signal)"),
 		"every append_bytes query must split by instance and signal"},
+	{"grafana_prometheus", "append_bytes outer ungrouped sum erases grouping", dashGrafanaProm,
+		dashEditPanel("Append bytes per second", func(panel map[string]any) error {
+			target, err := dashFirstTarget(panel)
+			if err != nil {
+				return err
+			}
+			expr, _ := target["expr"].(string)
+			target["expr"] = "sum(" + expr + ")"
+			target["legendFormat"] = "total"
+			return nil
+		}),
+		"every append_bytes query must split by instance and signal"},
+	{"grafana_prometheus", "append_bytes nested aggregation rejects unsupported shape", dashGrafanaProm,
+		dashEditPanel("Append bytes per second", func(panel map[string]any) error {
+			target, err := dashFirstTarget(panel)
+			if err != nil {
+				return err
+			}
+			expr, _ := target["expr"].(string)
+			target["expr"] = "sum by (instance, signal) (" + expr + ")"
+			return nil
+		}),
+		"a non-histogram query is read as sum|max [by (...)]"},
 	{"grafana_prometheus", "quarantine_failed_rows drops signal and reason grouping", dashGrafanaProm,
 		dashEditPanel("Quarantined rows per second by reason", func(panel map[string]any) error {
 			targets, _ := panel["targets"].([]any)
@@ -5432,8 +5468,35 @@ var dashMutations = []dashMutation{
 			return errors.New("Quarantined rows panel has no quarantine_failed_rows target")
 		}),
 		"every quarantine_failed_rows query must split by signal and reason"},
+	{"grafana_prometheus", "quarantine_failed_rows outer ungrouped sum erases grouping", dashGrafanaProm,
+		dashEditPanel("Quarantined rows per second by reason", func(panel map[string]any) error {
+			targets, _ := panel["targets"].([]any)
+			for _, tg := range targets {
+				target, _ := tg.(map[string]any)
+				expr, _ := target["expr"].(string)
+				if strings.Contains(expr, "otelcol_exporter_bigquery_quarantine_failed_rows") {
+					target["expr"] = "sum(" + expr + ")"
+					target["legendFormat"] = "quarantine write failed"
+					return nil
+				}
+			}
+			return errors.New("Quarantined rows panel has no quarantine_failed_rows target")
+		}),
+		"every quarantine_failed_rows query must split by signal and reason"},
 	{"grafana_prometheus", "inflight_requests drops instance grouping", dashGrafanaProm,
 		dashEditTarget("In-flight requests", "expr", `sum by (instance, signal, stream_role) ({__name__=~"otelcol_exporter_bigquery_inflight_requests"`, `sum by (signal, stream_role) ({__name__=~"otelcol_exporter_bigquery_inflight_requests"`),
+		"every inflight_requests query must split by instance, signal, and stream_role"},
+	{"grafana_prometheus", "inflight_requests outer ungrouped sum erases grouping", dashGrafanaProm,
+		dashEditPanel("In-flight requests", func(panel map[string]any) error {
+			target, err := dashFirstTarget(panel)
+			if err != nil {
+				return err
+			}
+			expr, _ := target["expr"].(string)
+			target["expr"] = "sum(" + expr + ")"
+			target["legendFormat"] = "in flight"
+			return nil
+		}),
 		"every inflight_requests query must split by instance, signal, and stream_role"},
 	{"grafana_prometheus", "second inflight_requests query drops instance grouping", dashGrafanaProm,
 		dashEditPanel("In-flight requests", func(panel map[string]any) error {
@@ -5462,6 +5525,21 @@ var dashMutations = []dashMutation{
 				expr, _ := target["expr"].(string)
 				if strings.Contains(expr, "otelcol_exporter_bigquery_unresolved_results") {
 					target["expr"] = strings.Replace(expr, "sum by (instance, signal, stream_role)", "sum by (signal, stream_role)", 1)
+					return nil
+				}
+			}
+			return errors.New("In-flight requests panel has no unresolved_results target")
+		}),
+		"every unresolved_results query must split by instance, signal, and stream_role"},
+	{"grafana_prometheus", "unresolved_results outer ungrouped sum erases grouping", dashGrafanaProm,
+		dashEditPanel("In-flight requests", func(panel map[string]any) error {
+			targets, _ := panel["targets"].([]any)
+			for _, tg := range targets {
+				target, _ := tg.(map[string]any)
+				expr, _ := target["expr"].(string)
+				if strings.Contains(expr, "otelcol_exporter_bigquery_unresolved_results") {
+					target["expr"] = "sum(" + expr + ")"
+					target["legendFormat"] = "unresolved"
 					return nil
 				}
 			}
@@ -6982,6 +7060,31 @@ func TestGrafanaPromQLMatchesReadmeSelfTelemetry(t *testing.T) {
 				)
 			},
 			wantSubs: `is not filtered on instance=~"$instance"`,
+		},
+		{
+			name: "outer ungrouped sum on append_bytes fails shape check",
+			mutateGrafana: func(s string) string {
+				return readmeEditGrafana(s, func(root map[string]any) bool {
+					panels, _ := root["panels"].([]any)
+					for _, p := range panels {
+						panel, _ := p.(map[string]any)
+						if panel == nil || panel["title"] != "Append bytes per second" {
+							continue
+						}
+						targets, _ := panel["targets"].([]any)
+						if len(targets) == 0 {
+							return false
+						}
+						target, _ := targets[0].(map[string]any)
+						expr, _ := target["expr"].(string)
+						target["expr"] = "sum(" + expr + ")"
+						target["legendFormat"] = "total"
+						return true
+					}
+					return false
+				})
+			},
+			wantSubs: "a non-histogram query is read as sum|max [by (...)]",
 		},
 		{
 			name: "broken PromQL in a panel nested under a collapsed row fails",

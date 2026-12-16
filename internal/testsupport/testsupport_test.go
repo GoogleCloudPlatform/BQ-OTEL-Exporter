@@ -180,6 +180,215 @@ resource "google_bigquery_table" "following" {
 	assert.Equal(t, "otelcol_exporter_bigquery_", PromMetricPrefix)
 }
 
+func TestMaskSQLCommentsPreservesOffsetsAndStrings(t *testing.T) {
+	sql := "-- /* ORDER BY fake\r\nSELECT/*c*/1, '-- kept', \"/* kept */\", '''multi\n-- kept\n/* kept */''', `-- kept` /* block\nORDER BY fake */ FROM t -- tail"
+	masked := MaskSQLComments(sql)
+	assert.Len(t, masked, len(sql), "MaskSQLComments must preserve exact byte offsets")
+	assert.Equal(t, strings.Index(sql, "FROM t"), strings.Index(masked, "FROM t"))
+	assert.Equal(t, "SELECT 1, '-- kept', \"/* kept */\", '''multi -- kept /* kept */''', `-- kept` FROM t",
+		strings.Join(strings.Fields(masked), " "))
+	assert.NotContains(t, masked, "ORDER BY fake")
+
+	// Unclosed block comment masks to EOF while preserving newlines and length.
+	unclosed := "SELECT 1 /* unclosed\nORDER BY fake"
+	maskedUnclosed := MaskSQLComments(unclosed)
+	assert.Len(t, maskedUnclosed, len(unclosed))
+	assert.Equal(t, "SELECT 1", strings.TrimSpace(maskedUnclosed))
+	assert.Contains(t, maskedUnclosed, "\n")
+}
+
+func TestTerraformBlockCommentsSpacingAndHyphenatedHeredocs(t *testing.T) {
+	t.Run("flexible_open_and_adjacent_close_comments", func(t *testing.T) {
+		cases := []struct {
+			name string
+			tf   string
+		}{
+			{
+				name: "trailing_line_comment_on_open_and_adjacent_slash_comment_on_close",
+				tf: "resource \"google_bigquery_routine\" \"tvf\" { // routine block\n" +
+					"  routine_id = \"tvf\"\n" +
+					"}// end routine\n" +
+					"resource \"google_bigquery_routine\" \"next\" {\n" +
+					"  routine_id = \"next\"\n" +
+					"}\n",
+			},
+			{
+				name: "no_space_before_brace_and_adjacent_block_comment_on_close",
+				tf: "resource  \"google_bigquery_routine\"  \"tvf\"{# header comment\n" +
+					"  routine_id = \"tvf\"\n" +
+					"}/* end routine */\n" +
+					"resource \"google_bigquery_routine\" \"next\" {\n" +
+					"  routine_id = \"next\"\n" +
+					"}\n",
+			},
+			{
+				name: "multiline_block_comment_starting_on_open_line",
+				tf: "resource \"google_bigquery_routine\" \"tvf\" {/*\n" +
+					"}\n" +
+					"*/\n" +
+					"  routine_id = \"tvf\"\n" +
+					"}/*\n" +
+					"trailing\n" +
+					"*/\n" +
+					"resource \"google_bigquery_routine\" \"next\" {\n" +
+					"  routine_id = \"next\"\n" +
+					"}\n",
+			},
+			{
+				name: "inline_block_comment_in_header_and_trailing_spaces",
+				tf: "resource /* kind */ \"google_bigquery_routine\" \"tvf\" /* open */ {   \n" +
+					"  routine_id = \"tvf\"\n" +
+					"} // end\n",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := TerraformBlock(tc.tf, `resource "google_bigquery_routine" "tvf"`)
+				assert.Contains(t, got, `routine_id = "tvf"`)
+				assert.NotContains(t, got, `routine_id = "next"`)
+			})
+		}
+	})
+
+	t.Run("rejects_non_comment_trailing_code_and_indented_header", func(t *testing.T) {
+		indented := "  resource \"google_bigquery_table\" \"t\" {\n  table_id = \"t\"\n}\n"
+		assert.Empty(t, TerraformBlock(indented, `resource "google_bigquery_table" "t"`))
+
+		oneLiner := "resource \"google_bigquery_table\" \"t\" { table_id = \"t\" }\n"
+		assert.Empty(t, TerraformBlock(oneLiner, `resource "google_bigquery_table" "t"`))
+	})
+
+	t.Run("hyphenated_heredoc_markers_protect_column_zero_brace", func(t *testing.T) {
+		tf := `resource "google_bigquery_routine" "tvf" {
+  definition_body = <<-SQL-QUERY-1
+    SELECT 1
+}
+    FROM t
+  SQL-QUERY-1
+  trailing = "after_hyphen_heredoc"
+}
+`
+		got := TerraformBlock(tf, `resource "google_bigquery_routine" "tvf"`)
+		assert.Contains(t, got, `trailing = "after_hyphen_heredoc"`)
+		body, ok := TerraformHeredocAttribute(got, "definition_body")
+		require.True(t, ok)
+		assert.Contains(t, body, "SELECT 1")
+		assert.Contains(t, body, "FROM t")
+	})
+
+	t.Run("invalid_heredoc_markers_are_ignored", func(t *testing.T) {
+		_, _, _, _, okDoubleDash := scanTerraformHCLLine("  x = <<--SQL", false)
+		assert.False(t, okDoubleDash)
+		_, _, _, _, okDigitStart := scanTerraformHCLLine("  x = <<1SQL", false)
+		assert.False(t, okDigitStart)
+		_, _, marker, _, okHyphen := scanTerraformHCLLine("  x = <<-SQL-1", false)
+		assert.True(t, okHyphen)
+		assert.Equal(t, "SQL-1", marker)
+	})
+}
+
+func TestTerraformHeredocAttributeSkipsCommentsAndDecoys(t *testing.T) {
+	tf := `resource "google_bigquery_table" "v" {
+  # query = <<-EOT
+  #   SELECT 'hash_comment'
+  # EOT
+  // query = <<-EOT
+  //   SELECT 'slash_comment'
+  // EOT
+  /*
+  query = <<-EOT
+    SELECT 'block_comment'
+  EOT
+  */
+  description = <<-DESC-1
+    query = <<-EOT
+      SELECT 'decoy_in_description'
+    EOT
+  DESC-1
+  view {
+    query = <<-SQL-BODY // inline comment
+      SELECT 'active_query'
+    SQL-BODY
+  }
+}
+`
+	block := TerraformBlock(tf, `resource "google_bigquery_table" "v"`)
+	require.NotEmpty(t, block)
+
+	got, ok := TerraformHeredocAttribute(block, "query")
+	require.True(t, ok)
+	assert.Equal(t, "      SELECT 'active_query'", got)
+
+	start, end, ok := TerraformBlockHeredocSpan(tf, `resource "google_bigquery_table" "v"`, "query")
+	require.True(t, ok)
+	assert.Equal(t, got, tf[start:end])
+
+	crlf := strings.ReplaceAll(tf, "\n", "\r\n")
+	cStart, cEnd, ok := TerraformBlockHeredocSpan(crlf, `resource "google_bigquery_table" "v"`, "query")
+	require.True(t, ok)
+	assert.Equal(t, "      SELECT 'active_query'", crlf[cStart:cEnd])
+
+	// Empty and unclosed heredocs.
+	emptyBody, ok := TerraformHeredocAttribute("  query = <<-EOT\n  EOT\n", "query")
+	require.True(t, ok)
+	assert.Empty(t, emptyBody)
+
+	_, ok = TerraformHeredocAttribute("  query = <<-EOT\n    SELECT 1\n", "query")
+	assert.False(t, ok)
+
+	t.Run("header_line_block_comment_does_not_shadow_active_heredoc", func(t *testing.T) {
+		headerCommentTF := `resource "google_bigquery_table" "v" { /* closed */ /*
+  view {
+    query = <<-EOT
+      SELECT 'shadowed_by_header_comment'
+    EOT
+  }
+  */
+  view {
+    query = <<-EOT
+      SELECT 'active_after_header_comment'
+    EOT
+  }
+}
+`
+		hdr := `resource "google_bigquery_table" "v"`
+		blk := TerraformBlock(headerCommentTF, hdr)
+		require.NotEmpty(t, blk)
+
+		active, ok := TerraformHeredocAttribute(blk, "query")
+		require.True(t, ok)
+		assert.Equal(t, "      SELECT 'active_after_header_comment'", active)
+
+		s, e, ok := TerraformBlockHeredocSpan(headerCommentTF, hdr, "query")
+		require.True(t, ok)
+		assert.Equal(t, active, headerCommentTF[s:e])
+
+		crlfHeaderComment := strings.ReplaceAll(headerCommentTF, "\n", "\r\n")
+		cs, ce, ok := TerraformBlockHeredocSpan(crlfHeaderComment, hdr, "query")
+		require.True(t, ok)
+		assert.Equal(t, active, crlfHeaderComment[cs:ce])
+
+		// When the only heredoc sits inside the header-line block comment, both
+		// TerraformHeredocAttribute and TerraformBlockHeredocSpan must report ok == false.
+		onlyCommentedTF := `resource "google_bigquery_table" "v" { /*
+  view {
+    query = <<-EOT
+      SELECT 'only_in_header_comment'
+    EOT
+  }
+  */
+  table_id = "v"
+}
+`
+		onlyBlk := TerraformBlock(onlyCommentedTF, hdr)
+		require.NotEmpty(t, onlyBlk)
+		_, ok = TerraformHeredocAttribute(onlyBlk, "query")
+		assert.False(t, ok)
+		_, _, ok = TerraformBlockHeredocSpan(onlyCommentedTF, hdr, "query")
+		assert.False(t, ok)
+	})
+}
+
 func TestMustBigQuerySchema(t *testing.T) {
 	s := MustBigQuerySchema(t, schema.SpansTableSchema())
 	assert.NotEmpty(t, s)
