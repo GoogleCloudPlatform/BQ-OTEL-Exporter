@@ -668,7 +668,7 @@ func tsStripUnquotedShellComment(s string) string {
 				if i+1 < len(s) {
 					switch s[i+1] {
 					case '{':
-						opts := bashParamScanOpts{allowSingleInDouble: false, lineCache: &cache}
+						opts := bashParamScanOpts{allowSingleInDouble: true, lineCache: &cache}
 						if endIdx, closed := scanBashParamExpansionWithOpts(s, i, true, opts, nil, nil); closed {
 							i = endIdx
 						} else if subIdx := tsFindUnclosedCmdSubstInParam(s, i, true, &cache); subIdx >= 0 {
@@ -1046,11 +1046,8 @@ func tsExtractShellSubstBodies(s string) []string {
 				return idx + 1
 			}
 		case '{':
-			opts := bashParamScanOpts{allowSingleInDouble: false, lineCache: &cache}
-			endIdx, closed := scanBashParamExpansionWithOpts(s, idx, inDouble, opts,
-				func(inner string) { out = append(out, inner) },
-				func(inner string) { out = append(out, inner) },
-			)
+			endIdx, closed, substs := tsScanParamExpansion(s, idx, inDouble, &cache)
+			out = append(out, substs...)
 			if !closed {
 				if subIdx := tsFindUnclosedCmdSubstInParam(s, idx, inDouble, &cache); subIdx >= 0 {
 					if rest := s[subIdx+2:]; strings.TrimSpace(rest) != "" {
@@ -1547,7 +1544,7 @@ func tsExtractHereDocs(cmdLine string) []bashHeredocSpec {
 				if i+1 < len(cmdLine) {
 					switch cmdLine[i+1] {
 					case '{':
-						opts := bashParamScanOpts{allowSingleInDouble: false, lineCache: &cache}
+						opts := bashParamScanOpts{allowSingleInDouble: true, lineCache: &cache}
 						if endIdx, closed := scanBashParamExpansionWithOpts(cmdLine, i, true, opts, nil, nil); closed {
 							i = endIdx
 						} else if subIdx := tsFindUnclosedCmdSubstInParam(cmdLine, i, true, &cache); subIdx >= 0 {
@@ -1642,7 +1639,7 @@ func tsExtractHereDocs(cmdLine string) []bashHeredocSpec {
 					inDouble = true
 					i++
 				case '{':
-					opts := bashParamScanOpts{allowSingleInDouble: false, lineCache: &cache}
+					opts := bashParamScanOpts{allowSingleInDouble: true, lineCache: &cache}
 					if endIdx, closed := scanBashParamExpansionWithOpts(cmdLine, i, false, opts, nil, nil); closed {
 						i = endIdx
 					} else if subIdx := tsFindUnclosedCmdSubstInParam(cmdLine, i, false, &cache); subIdx >= 0 {
@@ -1747,14 +1744,15 @@ func tsFindUnclosedCmdSubstInParam(src string, dollarIdx int, inOuterDouble bool
 				}
 				switch src[k+1] {
 				case '{':
-					opts := bashParamScanOpts{allowSingleInDouble: false, lineCache: cache}
+					opts := bashParamScanOpts{allowSingleInDouble: true, lineCache: cache}
 					endIdx, closed := scanBashParamExpansionWithOpts(src, k, true, opts, nil, nil)
 					if !closed {
 						return len(src) - 1, tsFindUnclosedCmdSubstInParam(src, k, true, cache)
 					}
 					if strings.Contains(src[k:endIdx+1], "$(") {
-						if sub := tsFindUnclosedCmdSubstInParam(src, k, true, cache); sub >= 0 {
-							return endIdx, sub
+						var spanCache *bashLineIndex
+						if sub := tsFindUnclosedCmdSubstInParam(src[k:endIdx+1], 0, true, &spanCache); sub >= 0 {
+							return endIdx, k + sub
 						}
 					}
 					k = endIdx
@@ -1824,14 +1822,15 @@ func tsFindUnclosedCmdSubstInParam(src string, dollarIdx int, inOuterDouble bool
 					i = closeIdx
 				}
 			case '{':
-				opts := bashParamScanOpts{allowSingleInDouble: false, lineCache: cache}
+				opts := bashParamScanOpts{allowSingleInDouble: true, lineCache: cache}
 				endIdx, closed := scanBashParamExpansionWithOpts(src, i, inOuterDouble, opts, nil, nil)
 				if !closed {
 					return tsFindUnclosedCmdSubstInParam(src, i, inOuterDouble, cache)
 				}
 				if strings.Contains(src[i:endIdx+1], "$(") {
-					if sub := tsFindUnclosedCmdSubstInParam(src, i, inOuterDouble, cache); sub >= 0 {
-						return sub
+					var spanCache *bashLineIndex
+					if sub := tsFindUnclosedCmdSubstInParam(src[i:endIdx+1], 0, inOuterDouble, &spanCache); sub >= 0 {
+						return i + sub
 					}
 				}
 				i = endIdx
@@ -1886,6 +1885,62 @@ func tsHereDocPhysLine(spans []tsHereDocLineSpan, fallback, offset int) int {
 	return spans[lo-1].line
 }
 
+// tsScanParamExpansion determines a `${...}` parameter expansion's outer extent
+// and closed state via quote-aware scanning (allowSingleInDouble=true), then
+// runs an inner command/backtick substitution scan with
+// allowSingleInDouble=false strictly inside that bounded span whenever single
+// quotes appeared inside a double-quoted or unquoted-heredoc expansion. This
+// catches substitutions inside `'...'` (such as `"${v:-'$(cmd)'}"`) without
+// letting single-quoted literal quotes (such as `"${raw//'"'/}"` or `${x%'"'}`)
+// desynchronize outer quote tracking or produce false unclosed-expansion errors.
+func tsScanParamExpansion(src string, dollarIdx int, inOuterDouble bool, cache **bashLineIndex) (endIdx int, closed bool, substs []string) {
+	var sawSingle bool
+	quoteOpts := bashParamScanOpts{
+		allowSingleInDouble:    true,
+		sawSingleInDoubleParam: &sawSingle,
+		lineCache:              cache,
+	}
+	endIdx, closed = scanBashParamExpansionWithOpts(src, dollarIdx, inOuterDouble, quoteOpts,
+		func(inner string) { substs = append(substs, inner) },
+		func(inner string) { substs = append(substs, inner) },
+	)
+	if !inOuterDouble || !sawSingle {
+		return endIdx, closed, substs
+	}
+	span := src[dollarIdx : endIdx+1]
+	var spanCache *bashLineIndex
+	litOpts := bashParamScanOpts{
+		allowSingleInDouble: false,
+		lineCache:           &spanCache,
+	}
+	var litSubsts []string
+	litEnd, litClosed := scanBashParamExpansionWithOpts(span, 0, true, litOpts,
+		func(inner string) { litSubsts = append(litSubsts, inner) },
+		func(inner string) { litSubsts = append(litSubsts, inner) },
+	)
+	if litClosed && litEnd == len(span)-1 {
+		return endIdx, closed, litSubsts
+	}
+	if len(litSubsts) == 0 {
+		return endIdx, closed, substs
+	}
+	if len(substs) == 0 {
+		return endIdx, closed, litSubsts
+	}
+	seen := make(map[string]int, len(substs))
+	for _, sub := range substs {
+		seen[sub]++
+	}
+	for _, sub := range litSubsts {
+		if seen[sub] > 0 {
+			seen[sub]--
+			continue
+		}
+		substs = append(substs, sub)
+	}
+	return endIdx, closed, substs
+}
+
 // tsExtractUnquotedHereDocSubstBodies extracts command/process/parameter
 // substitutions from an unquoted heredoc body without treating single or double
 // quotes in the body as quote delimiters, and reports unclosed substitutions
@@ -1922,11 +1977,10 @@ func tsExtractUnquotedHereDocSubstBodies(body string) ([]tsHereDocSubst, []tsHer
 			start := i
 			switch body[i+1] {
 			case '{':
-				opts := bashParamScanOpts{allowSingleInDouble: false, lineCache: &cache}
-				endIdx, closed := scanBashParamExpansionWithOpts(body, i, true, opts,
-					func(inner string) { out = append(out, tsHereDocSubst{byteOffset: start, body: inner}) },
-					func(inner string) { out = append(out, tsHereDocSubst{byteOffset: start, body: inner}) },
-				)
+				endIdx, closed, substs := tsScanParamExpansion(body, i, true, &cache)
+				for _, inner := range substs {
+					out = append(out, tsHereDocSubst{byteOffset: start, body: inner})
+				}
 				if !closed {
 					if subIdx := tsFindUnclosedCmdSubstInParam(body, i, true, &cache); subIdx >= 0 {
 						syntaxErrs = append(syntaxErrs, tsHereDocSyntaxErr{
@@ -1942,9 +1996,10 @@ func tsExtractUnquotedHereDocSubstBodies(body string) ([]tsHereDocSubst, []tsHer
 					return out, syntaxErrs
 				}
 				if strings.Contains(body[i:endIdx+1], "$(") {
-					if subIdx := tsFindUnclosedCmdSubstInParam(body, i, true, &cache); subIdx >= 0 {
+					var spanCache *bashLineIndex
+					if subIdx := tsFindUnclosedCmdSubstInParam(body[i:endIdx+1], 0, true, &spanCache); subIdx >= 0 {
 						syntaxErrs = append(syntaxErrs, tsHereDocSyntaxErr{
-							byteOffset: subIdx,
+							byteOffset: i + subIdx,
 							msg:        `unclosed command substitution "$(" in here-document`,
 						})
 						return out, syntaxErrs
@@ -2825,8 +2880,11 @@ var (
 	tsRetryableTruncatedErrorMessageRE   = regexp.MustCompile(`(?:^|[.;]\s*)(?:[^.;]|\.[^ \t\n])*\braw_payload\s+truncated\s+to\b(?:[^.;]|\.[^ \t\n])*\berror_message\b|(?:^|[.;]\s*)(?:[^.;]|\.[^ \t\n])*\berror_message\b(?:[^.;]|\.[^ \t\n])*\braw_payload\s+truncated\s+to\b`)
 	tsRetryableTruncatedPrefixRE         = regexp.MustCompile(`(?:^|[.;]\s*)(?:[^.;]|\.[^ \t\n])*\btruncat(?:ed|ion)\b(?:[^.;]|\.[^ \t\n])*\bprefix\b(?:[^.;]|\.[^ \t\n])*(?:cannot|can't|unable\s+to)\s+decode\b`)
 	tsRetryableTruncatedSourceRE         = regexp.MustCompile(`(?:^|[.;]\s*)(?:(?:instead|otherwise),?\s+)?(?:(?:operators|you)\s+(?:must|should|can|may|need\s+to)\s+)?(?:recover|re-emit|reingest|fetch)\s+(?:the\s+|any\s+|those\s+)?(?:incomplete|truncated)(?:\s+(?:or\s+(?:incomplete|truncated)|fallback|quarantined))*\s+(?:records?|rows?|events?|data|payloads?)\s+from\s+(?:the\s+)?original(?:\s+telemetry)?\s+source\b`)
-	tsRetryableTrailingNarrowingRE       = regexp.MustCompile(`\b(?:unless|except|excluding|but\s+not|only\s+(?:if|when|for)|for\s+(?:[^\s,;()]+\s+)+only)\b|\bfor\s+[^.;()]+\bonly\b(?:\s*(?:$|[,)]))`)
-	tsRetryableSourceTrailingNarrowingRE = regexp.MustCompile(`\b(?:unless|except|excluding|but\s+not|if|when|only\s+for|for\s+(?:[^\s,;()]+\s+)+only)\b|\bfor\s+[^.;()]+\bonly\b(?:\s*(?:$|[,)]))`)
+	tsRetryableTrailingNarrowingRE       = regexp.MustCompile(`\b(?:unless|except|excluding|but\s+not|only\s+(?:if|when|for))\b`)
+	tsRetryableSourceTrailingNarrowingRE = regexp.MustCompile(`\b(?:unless|except|excluding|but\s+not|if|when|only\s+for)\b`)
+	tsForWordRE                          = regexp.MustCompile(`\bfor\b`)
+	tsForExampleIntroRE                  = regexp.MustCompile(`^\s+(?:example|instance)\b`)
+	tsForOnlyTargetSuffixRE              = regexp.MustCompile(`^\s+(?:[^\s.;(),]+(?:\s+|,\s*))*?([^\s.;(),]+)\s+only\b`)
 	tsEvenIfWhenRE                       = regexp.MustCompile(`\beven\s+(?:if|when)\b`)
 	tsUnconditionalOffloadRetryRE        = regexp.MustCompile(`(?:^|[.;]\s*)(?:(?:all|every)\s+(?:gcs\s+)?offload\s+(?:errors?|uploads?)\s+(?:are|is)|these\s+errors\s+are)\s+(?:\*\*)?retryable\b`)
 	tsSpanFieldsNotOffloadedRE           = regexp.MustCompile(`(?:^|[.;(]\s*|,\s*(?:and|but|while|whereas|though|although)\s+)span names,\s*status messages,?\s+and\s+span\s+event names\s+(?:are\s+never offloaded|are\s+size-rejected before offload)\b`)
@@ -2844,13 +2902,37 @@ func tsMatchWithoutSentenceSuffix(re, suffixRE *regexp.Regexp, lower string) boo
 	return tsMatchWithoutSentenceSuffixIgnoring(re, suffixRE, nil, lower)
 }
 
+// tsHasTrailingForOnlyNarrowing detects postpositive "for <target-or-list> only"
+// narrowing qualifiers (including when followed by trailing words such as
+// "while retries remain" or "even if retries remain") without flagging
+// exemplification phrases ("for example, ..., the only ...") or determiner
+// phrases ("the only authoritative copy").
+func tsHasTrailingForOnlyNarrowing(tail string) bool {
+	for _, loc := range tsForWordRE.FindAllStringIndex(tail, -1) {
+		rest := tail[loc[1]:]
+		if tsForExampleIntroRE.MatchString(rest) {
+			continue
+		}
+		m := tsForOnlyTargetSuffixRE.FindStringSubmatch(rest)
+		if len(m) < 2 {
+			continue
+		}
+		switch m[1] {
+		case "the", "a", "an", "my", "its", "our", "your", "their", "this", "that", "which", "whose":
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func tsMatchWithoutSentenceSuffixIgnoring(re, suffixRE, ignoreRE *regexp.Regexp, lower string) bool {
 	for _, loc := range re.FindAllStringIndex(lower, -1) {
 		tail := tsClauseTail(lower, loc[1])
 		if ignoreRE != nil {
 			tail = ignoreRE.ReplaceAllString(tail, ", ")
 		}
-		if !suffixRE.MatchString(tail) {
+		if !suffixRE.MatchString(tail) && !tsHasTrailingForOnlyNarrowing(tail) {
 			return true
 		}
 	}
@@ -2891,12 +2973,7 @@ func tsClauseTail(s string, start int) string {
 }
 
 func tsMatchesWithoutTrailingException(re *regexp.Regexp, lower string) bool {
-	for _, loc := range re.FindAllStringIndex(lower, -1) {
-		if !tsRetryableTrailingNarrowingRE.MatchString(tsClauseTail(lower, loc[1])) {
-			return true
-		}
-	}
-	return false
+	return tsMatchWithoutSentenceTrailingNarrowing(re, lower)
 }
 
 func tsHasBalancedParensAndBackticks(s string) bool {
@@ -4302,11 +4379,17 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 		{name: "retryable_meaning_for_comma_list_only_no_comma_even_if_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
 			r.retryableMeaning = strings.Replace(r.retryableMeaning, "from the original telemetry source.", "from the original telemetry source for spans, logs, and traces only even if retries remain.", 1)
 		}},
+		{name: "retryable_meaning_for_comma_list_only_trailing_while_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "from the original telemetry source.", "from the original telemetry source for spans, logs, and traces only while retries remain.", 1)
+		}},
 		{name: "retryable_meaning_for_example_the_only_copy_passes", mutate: func(r *offloadRows) {
 			r.retryableMeaning = strings.Replace(r.retryableMeaning, "from the original telemetry source.", "from the original telemetry source (for example, OTLP producers, the only authoritative copy).", 1)
 		}},
 		{name: "retryable_meaning_span_log_clause_for_logs_only_fails", want: []string{"retryable offload row must scope its retry/no-quarantine promise to span/log field uploads"}, mutate: func(r *offloadRows) {
 			r.retryableMeaning = strings.Replace(r.retryableMeaning, "written to `otel_quarantine`.", "written to `otel_quarantine` for logs only.", 1)
+		}},
+		{name: "retryable_meaning_span_log_clause_for_comma_list_only_trailing_while_fails", want: []string{"retryable offload row must scope its retry/no-quarantine promise to span/log field uploads"}, mutate: func(r *offloadRows) {
+			r.retryableMeaning = strings.Replace(r.retryableMeaning, "written to `otel_quarantine`.", "written to `otel_quarantine` for spans, logs, and traces only while retries remain.", 1)
 		}},
 		{name: "retryable_meaning_seven_if_still_fails", want: []string{"retryable offload row must direct operators to recover incomplete truncated records from the original telemetry source"}, mutate: func(r *offloadRows) {
 			r.retryableMeaning = strings.Replace(r.retryableMeaning, "from the original telemetry source.", "from the original telemetry source seven if retries remain.", 1)
@@ -5842,12 +5925,33 @@ func TestTroubleshootingCLIFlagConflicts(t *testing.T) {
 				"${var:-'`bq-quarantine-replay -bad-bt=1`'}\n" +
 				"EOF\n" +
 				"echo \"${var:-'$(bq-quarantine-replay -bad-dq=1)'}\"\n" +
+				"echo \"${var:-'$(bq-quarantine-replay -bad-both-a=1)' $(bq-quarantine-replay -bad-both-b=2)}\"\n" +
 				"echo ${var:-'$(bq-quarantine-replay -ignored-unquoted=1)'}\n" +
 				"```\n",
 			want: append([]string{
 				`synthetic.md:3: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
 				`synthetic.md:4: bq-quarantine-replay uses unknown flag "-bad-bt=1"`,
 				`synthetic.md:6: bq-quarantine-replay uses unknown flag "-bad-dq=1"`,
+				`synthetic.md:7: bq-quarantine-replay uses unknown flag "-bad-both-a=1"`,
+				`synthetic.md:7: bq-quarantine-replay uses unknown flag "-bad-both-b=2"`,
+			}, wantOtherMissing...),
+		},
+		{
+			name: "double_quoted_param_expansion_with_single_quoted_quote_preserves_outer_extent",
+			doc: "```bash\n" +
+				"clean=\"${raw//'\"'/}\"; diff <(bq-quarantine-replay -max-rps=200) x\n" +
+				"clean=\"${raw//'\"'/}\" # ; bq-quarantine-replay -ignored-comment=1 $(bq-quarantine-replay -ignored-comment-subst=1)\n" +
+				"clean=\"${raw//'\"'/}\"; echo 'bq-quarantine-replay -ignored-single=1'\n" +
+				"clean=\"${raw//'\"'/}\"; cat <<'EOF'\n" +
+				"bq-quarantine-replay -ignored-quoted-heredoc=1\n" +
+				"EOF\n" +
+				"cat <<EOF\n" +
+				"${x%'\"'}\n" +
+				"${v:-'}'}\n" +
+				"EOF\n" +
+				"```\n",
+			want: append([]string{
+				`synthetic.md:2: bq-quarantine-replay uses unknown flag "-max-rps=200"`,
 			}, wantOtherMissing...),
 		},
 		{
