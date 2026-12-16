@@ -1630,11 +1630,11 @@ func parseHCLBody(body string) (hclBody, error) {
 		}
 		stmtStart := i
 		// Read first identifier.
-		if !isIdentStart(body[i]) {
+		if !isTFWIFIdentStart(body[i]) {
 			return res, fmt.Errorf("expected HCL attribute or nested block near %q", preview(body[i:]))
 		}
 		i++
-		for i < len(body) && isIdentCont(body[i]) {
+		for i < len(body) && isTFWIFIdentCont(body[i]) {
 			i++
 		}
 		ident := body[stmtStart:i]
@@ -2166,7 +2166,7 @@ func (p *hclParser) parsePrimary() (hclVal, error) {
 		}
 		return hclVal{kind: hclKindInt, i: n}, nil
 	}
-	if !isIdentStart(ch) {
+	if !isTFWIFIdentStart(ch) {
 		return hclVal{}, fmt.Errorf("unexpected token near %q", preview(p.src[p.pos:]))
 	}
 	ident := p.readAttrPath()
@@ -2195,7 +2195,7 @@ func (p *hclParser) readAttrPath() string {
 	start := p.pos
 	for p.pos < len(p.src) {
 		c := p.src[p.pos]
-		if isIdentCont(c) || c == '.' {
+		if isTFWIFIdentCont(c) || c == '.' {
 			p.pos++
 			continue
 		}
@@ -2502,7 +2502,7 @@ func (p *celParser) parseRel() (*celNode, error) {
 			return nil, err
 		}
 		return &celNode{kind: celNeq, left: left, right: right}, nil
-	case strings.HasPrefix(p.src[p.pos:], "in") && (p.pos+2 == len(p.src) || !isIdentCont(p.src[p.pos+2])):
+	case strings.HasPrefix(p.src[p.pos:], "in") && (p.pos+2 == len(p.src) || !isTFWIFIdentCont(p.src[p.pos+2])):
 		p.pos += 2
 		right, err := p.parseUnary()
 		if err != nil {
@@ -2579,11 +2579,11 @@ func (p *celParser) parsePrimary() (*celNode, error) {
 		}
 		return &celNode{kind: celStrLit, s: s}, nil
 	}
-	if !isIdentStart(ch) {
+	if !isTFWIFIdentStart(ch) {
 		return nil, fmt.Errorf("unexpected CEL token near %q", preview(p.src[p.pos:]))
 	}
 	start := p.pos
-	for p.pos < len(p.src) && (isIdentCont(p.src[p.pos]) || p.src[p.pos] == '.') {
+	for p.pos < len(p.src) && (isTFWIFIdentCont(p.src[p.pos]) || p.src[p.pos] == '.') {
 		p.pos++
 	}
 	ident := p.src[start:p.pos]
@@ -2825,12 +2825,12 @@ func evalCELStr(n *celNode, attrs map[string]string) (string, error) {
 	}
 }
 
-func isIdentStart(c byte) bool {
+func isTFWIFIdentStart(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
 }
 
-func isIdentCont(c byte) bool {
-	return isIdentStart(c) || (c >= '0' && c <= '9') || c == '-'
+func isTFWIFIdentCont(c byte) bool {
+	return isTFWIFIdentStart(c) || (c >= '0' && c <= '9') || c == '-'
 }
 
 func preview(s string) string {
